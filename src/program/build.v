@@ -441,7 +441,7 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 	out.diagnostics = diags
 	out.stats = prog.stats
 	out.has_errors = has_error_diag(diags)
-	out.built = prog.outputs_emitted || !out.has_errors
+	out.built = prog.emitted_files.len > 0 || !out.has_errors
 	prog.free()
 	return out
 }
@@ -565,20 +565,21 @@ fn collect_project_output_files(node &BuildProjectNode, fsys fs.VFS) []string {
 
 fn compute_common_dir_from_names(names []string, opts &tsmod.CompilerOptions, fallback string) string {
 	if opts.root_dir != '' {
-		return fs.normalize_slashes(opts.root_dir)
+		return fs.ensure_trailing_directory_separator(fs.normalize_slashes(opts.root_dir))
 	}
-	mut common := ''
+	if opts.config_file_path != '' {
+		cfg_dir := fs.get_directory_path(fs.normalize_slashes(opts.config_file_path))
+		if cfg_dir != '' {
+			return fs.ensure_trailing_directory_separator(cfg_dir)
+		}
+	}
+	mut non_dts := []string{}
 	for name in names {
-		if fs.is_declaration_file_name(name) {
-			continue
-		}
-		dir := fs.get_directory_path(fs.normalize_slashes(name))
-		if common == '' {
-			common = dir
-		} else {
-			common = common_dir_prefix(common, dir)
+		if !fs.is_declaration_file_name(name) {
+			non_dts << name
 		}
 	}
+	common := compute_common_source_dir_of_files(non_dts, fallback, true)
 	return if common != '' { common } else { fallback }
 }
 

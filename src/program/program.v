@@ -217,6 +217,7 @@ pub mut:
 	emitted_files        []emit.EmittedFile
 	stats                ProgramStatistics
 	common_source_dir    string
+	default_lib_files    map[u32]bool
 	emit_skipped         bool = true
 	outputs_emitted      bool
 	cancelled            bool
@@ -434,6 +435,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	// 4. Parallel BFS waves: read + parse + bind across worker threads
+	lib_dir_canon := if lib_dir != '' {
+		fs.ensure_trailing_directory_separator(fs.get_canonical_file_name(lib_dir, case_sensitive))
+	} else {
+		''
+	}
 	workers := if prog.options.single_threaded.is_true() {
 		1
 	} else {
@@ -509,6 +515,10 @@ pub fn create_program(opts ProgramOptions) &Program {
 			prog.files << sf
 			prog.bound_files << bf
 			prog.file_by_path[r.job.canon_path] = f_idx
+			if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
+				|| sf.file_name.contains('__kestrel_builtin_lib__') {
+				prog.default_lib_files[u32(fid)] = true
+			}
 			prog.file_origins << FileOrigin{
 				file_name: sf.file_name
 				reason: r.job.reason
@@ -534,6 +544,12 @@ pub fn create_program(opts ProgramOptions) &Program {
 						next_wave << PendingFileJob{
 							file_name: target_abs
 							canon_path: target_canon
+							is_lib: r.job.is_lib
+							lib_base: if r.job.is_lib {
+								fs.get_base_file_name(target_abs)
+							} else {
+								''
+							}
 							reason: "Referenced via '${ref.file_name}' from file '${sf.file_name}'"
 						}
 					} else {
@@ -657,7 +673,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 	prog.stats.symbols = total_syms
 	prog.stats.parse_time_ns = total_parse_ns
 	prog.stats.bind_time_ns = total_bind_ns
-	prog.common_source_dir = compute_common_source_dir(prog.files, &prog.options, cur_dir)
+	prog.common_source_dir = compute_common_source_dir(prog.files, &prog.options, cur_dir,
+		case_sensitive)
+	prog.validate_program_options()
 	prog.stats.total_time_ns = time.sys_mono_now() - t_start
 	return prog
 }
@@ -844,50 +862,294 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 	return res
 }
 
-fn compute_common_source_dir(files []&ast.SourceFileData, opts &tsmod.CompilerOptions, current_dir string) string {
-	if opts.root_dir != '' {
-		return fs.normalize_slashes(opts.root_dir)
+fn compute_common_source_dir_of_files(file_names []string, current_dir string, case_sensitive bool) string {
+	mut common_parts := []string{}
+	mut has_any := false
+	for fn_str in file_names {
+		dir := fs.get_directory_path(fs.normalize_slashes(fn_str))
+		norm_dir := fs.remove_trailing_directory_separator(dir)
+		parts := norm_dir.split('/')
+		if !has_any {
+			common_parts = parts.clone()
+			has_any = true
+			continue
+		}
+		limit := if common_parts.len < parts.len { common_parts.len } else { parts.len }
+		mut matched := []string{cap: limit}
+		for i in 0 .. limit {
+			eq := if case_sensitive {
+				common_parts[i] == parts[i]
+			} else {
+				common_parts[i].to_lower() == parts[i].to_lower()
+			}
+			if eq {
+				matched << common_parts[i]
+			} else {
+				break
+			}
+		}
+		if matched.len == 0 {
+			return ''
+		}
+		common_parts = matched.clone()
 	}
-	mut common := ''
+	if !has_any || common_parts.len == 0 {
+		return fs.ensure_trailing_directory_separator(current_dir)
+	}
+	res := common_parts.join('/')
+	if res == '' {
+		return '/'
+	}
+	return fs.ensure_trailing_directory_separator(res)
+}
+
+fn compute_common_source_dir(files []&ast.SourceFileData, opts &tsmod.CompilerOptions, current_dir string, case_sensitive bool) string {
+	if opts.root_dir != '' {
+		return fs.ensure_trailing_directory_separator(fs.normalize_slashes(opts.root_dir))
+	}
+	if opts.config_file_path != '' {
+		cfg_dir := fs.get_directory_path(fs.normalize_slashes(opts.config_file_path))
+		if cfg_dir != '' {
+			return fs.ensure_trailing_directory_separator(cfg_dir)
+		}
+		return fs.ensure_trailing_directory_separator(current_dir)
+	}
+	mut non_dts := []string{}
 	for sf in files {
 		if sf.is_declaration_file {
 			continue
 		}
-		dir := fs.get_directory_path(fs.normalize_slashes(sf.file_name))
-		if common == '' {
-			common = dir
-		} else {
-			common = common_dir_prefix(common, dir)
-		}
+		non_dts << sf.file_name
 	}
-	if common == '' {
-		return current_dir
+	computed := compute_common_source_dir_of_files(non_dts, current_dir, case_sensitive)
+	if computed == '' {
+		return fs.ensure_trailing_directory_separator(current_dir)
 	}
-	return common
+	return computed
 }
 
-fn common_dir_prefix(a string, b string) string {
-	na := fs.remove_trailing_directory_separator(a)
-	nb := fs.remove_trailing_directory_separator(b)
-	parts_a := na.split('/')
-	parts_b := nb.split('/')
-	mut limit := if parts_a.len < parts_b.len { parts_a.len } else { parts_b.len }
-	mut matched := []string{}
-	for i in 0 .. limit {
-		if parts_a[i] == parts_b[i] {
-			matched << parts_a[i]
-		} else {
-			break
+fn (p &Program) find_tsconfig_option_span(option1 string, option2 string, on_key bool) (string, i32, i32) {
+	if p.options.config_file_path == '' {
+		return '', 0, 0
+	}
+	text := p.fsys.read_file(p.options.config_file_path) or { return '', 0, 0 }
+	parsed := tsmod.parse_jsonc(text, tsmod.JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: p.options.config_file_path
+	})
+	if parsed.root.kind != .object_kind {
+		return p.options.config_file_path, 0, 0
+	}
+	co := parsed.root.get('compilerOptions') or { return p.options.config_file_path, 0, 0 }
+	if co.kind != .object_kind {
+		return p.options.config_file_path, 0, 0
+	}
+	for name in [option1, option2] {
+		if name == '' {
+			continue
+		}
+		for i := co.properties.len - 1; i >= 0; i-- {
+			prop := co.properties[i]
+			if prop.key == name {
+				if on_key {
+					return p.options.config_file_path, prop.key_pos, prop.key_end - prop.key_pos
+				}
+				return p.options.config_file_path, prop.value.pos, prop.value.end - prop.value.pos
+			}
 		}
 	}
-	if matched.len == 0 {
-		return '/'
+	return p.options.config_file_path, 0, 0
+}
+
+fn (mut p Program) add_option_diagnostic(on_key bool, opt1 string, opt2 string, code u32, args ...string) int {
+	file_name, start, len := p.find_tsconfig_option_span(opt1, opt2, on_key)
+	d := diag.new_diagnostic_by_code(0, file_name, start, len, code, ...args)
+	p.program_diagnostics << d
+	return p.program_diagnostics.len - 1
+}
+
+fn (mut p Program) add_removed_option_diagnostic(name string, value string, use_instead string) {
+	idx := if value == '' {
+		p.add_option_diagnostic(true, name, '', 5102, name)
+	} else {
+		p.add_option_diagnostic(false, name, '', 5108, name, value)
 	}
-	res := matched.join('/')
-	if res == '' {
-		return '/'
+	if use_instead != '' && idx >= 0 && idx < p.program_diagnostics.len {
+		p.program_diagnostics[idx].message_chain << diag.new_diagnostic_by_code(0, '',
+			0, 0, 5106, use_instead)
 	}
-	return res
+}
+
+fn module_resolution_supports_pkg_exports(mr tsmod.ModuleResolutionKind) bool {
+	return mr == .node16 || mr == .nodenext || mr == .bundler
+}
+
+fn is_non_node_esm_module_kind(mk tsmod.ModuleKind) bool {
+	return int(mk) >= int(tsmod.ModuleKind.es2015) && int(mk) <= int(tsmod.ModuleKind.esnext)
+}
+
+fn (mut p Program) validate_program_options() {
+	opts := &p.options
+	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: case_sensitive
+		current_directory: p.current_dir
+	}
+
+	// TS7 removed options (TS5102 / TS5108)
+	if opts.base_url != '' {
+		mut use_instead := ''
+		if opts.config_file_path != '' {
+			mut rel := fs.get_relative_path_from_file(opts.config_file_path, opts.base_url,
+				cmp_opts)
+			if !rel.starts_with('./') && !rel.starts_with('../') {
+				rel = './' + rel
+			}
+			suggestion := fs.combine_paths(rel, '*')
+			escaped := suggestion.replace('\\', '\\\\').replace('"', '\\"')
+			use_instead = '"paths": {"*": ["${escaped}"]}'
+		}
+		p.add_removed_option_diagnostic('baseUrl', '', use_instead)
+	}
+
+	if opts.out_file != '' {
+		p.add_removed_option_diagnostic('outFile', '', '')
+	}
+
+	if opts.target == .es5 {
+		p.add_removed_option_diagnostic('target', 'ES5', '')
+	}
+
+	if opts.module == .amd {
+		p.add_removed_option_diagnostic('module', 'AMD', '')
+	} else if opts.module == .system {
+		p.add_removed_option_diagnostic('module', 'System', '')
+	} else if opts.module == .umd {
+		p.add_removed_option_diagnostic('module', 'UMD', '')
+	}
+
+	if opts.module_resolution == .classic {
+		p.add_removed_option_diagnostic('moduleResolution', 'Classic', '')
+	} else if opts.module_resolution == .node10 {
+		p.add_removed_option_diagnostic('moduleResolution', 'node10', '')
+	}
+
+	if opts.always_strict.is_false() {
+		p.add_removed_option_diagnostic('alwaysStrict', 'false', '')
+	}
+
+	if opts.es_module_interop.is_false() {
+		p.add_removed_option_diagnostic('esModuleInterop', 'false', '')
+	}
+
+	if opts.allow_synthetic_default_imports.is_false() {
+		p.add_removed_option_diagnostic('allowSyntheticDefaultImports', 'false', '')
+	}
+
+	if opts.downlevel_iteration != .unknown {
+		p.add_removed_option_diagnostic('downlevelIteration', '', '')
+	}
+
+	mk := opts.get_emit_module_kind()
+	mr := opts.get_module_resolution_kind()
+
+	if mr == .bundler && !is_non_node_esm_module_kind(mk) && mk != .preserve
+		&& mk != .commonjs {
+		p.add_option_diagnostic(false, 'moduleResolution', '', 5095, 'bundler')
+	}
+
+	if int(mk) >= int(tsmod.ModuleKind.node16) && int(mk) <= int(tsmod.ModuleKind.nodenext)
+		&& !(int(mr) >= int(tsmod.ModuleResolutionKind.node16)
+		&& int(mr) <= int(tsmod.ModuleResolutionKind.nodenext)) {
+		mr_name := if mk == .nodenext { 'NodeNext' } else { 'Node16' }
+		p.add_option_diagnostic(false, 'moduleResolution', '', 5109, mr_name, mk.str())
+	} else if int(mr) >= int(tsmod.ModuleResolutionKind.node16)
+		&& int(mr) <= int(tsmod.ModuleResolutionKind.nodenext)
+		&& !(int(mk) >= int(tsmod.ModuleKind.node16)
+		&& int(mk) <= int(tsmod.ModuleKind.nodenext)) {
+		p.add_option_diagnostic(false, 'module', '', 5110, mr.str(), mr.str())
+	}
+
+	if !opts.no_emit.is_true() && !opts.composite.is_true() && opts.root_dir == ''
+		&& opts.config_file_path != ''
+		&& (opts.out_dir != ''
+		|| (opts.get_emit_declarations() && opts.declaration_dir != '') || opts.out_file != '') {
+		mut non_dts := []string{}
+		for sf in p.files {
+			if !sf.is_declaration_file {
+				non_dts << sf.file_name
+			}
+		}
+		if non_dts.len > 0 {
+			dir59 := compute_common_source_dir_of_files(non_dts, p.current_dir, case_sensitive)
+			if dir59 != '' {
+				canon_dir := fs.get_canonical_file_name(p.common_source_dir, case_sensitive)
+				canon_59 := fs.get_canonical_file_name(dir59, case_sensitive)
+				if canon_dir != canon_59 {
+					opt1 := if opts.out_file != '' {
+						'outFile'
+					} else if opts.out_dir != '' {
+						'outDir'
+					} else {
+						'declarationDir'
+					}
+					opt2 := if opts.out_file == '' && opts.out_dir != '' {
+						'declarationDir'
+					} else {
+						''
+					}
+					rel59 := fs.get_relative_path_from_file(opts.config_file_path,
+						fs.remove_trailing_directory_separator(dir59), cmp_opts)
+					idx5011 := p.add_option_diagnostic(true, opt1, opt2, 5011,
+						fs.get_base_file_name(opts.config_file_path), rel59)
+					if idx5011 >= 0 && idx5011 < p.program_diagnostics.len {
+						p.program_diagnostics[idx5011].message_chain << diag.new_diagnostic_by_code(0,
+							'', 0, 0, 5111)
+					}
+				}
+			}
+		}
+	}
+
+	_ = module_resolution_supports_pkg_exports(mr)
+}
+
+fn (p &Program) should_skip_type_check(sf &ast.SourceFileData) bool {
+	if isnil(sf) {
+		return false
+	}
+	if p.options.no_check.is_true() {
+		return true
+	}
+	if p.options.skip_lib_check.is_true() && sf.is_declaration_file {
+		return true
+	}
+	if p.options.skip_default_lib_check.is_true() && (u32(sf.file_id) in p.default_lib_files) {
+		return true
+	}
+	return false
+}
+
+fn (p &Program) should_skip_type_check_by_id(fid mem.FileId) bool {
+	if fid == mem.nil_file_id {
+		return false
+	}
+	idx := int(fid) - 1
+	if idx < 0 || idx >= p.files.len {
+		return false
+	}
+	return p.should_skip_type_check(p.files[idx])
+}
+
+fn has_error_diag_in_list(diags []diag.Diagnostic) bool {
+	for d in diags {
+		if d.category == .error {
+			return true
+		}
+	}
+	return false
 }
 
 pub fn resolve_build_info_file_path(opts &tsmod.CompilerOptions, current_dir string) string {
@@ -906,8 +1168,8 @@ pub fn resolve_build_info_file_path(opts &tsmod.CompilerOptions, current_dir str
 pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	t_total_start := time.sys_mono_now()
 
-	// Collect syntactic + bind + program diagnostics
-	mut all_diags := p.program_diagnostics.clone()
+	// Collect syntactic diagnostics first
+	mut all_diags := []diag.Diagnostic{}
 	for sf in p.files {
 		for d in sf.parse_diagnostics {
 			all_diags << d
@@ -919,13 +1181,24 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			all_diags << d
 		}
 	}
-	for bf in p.bound_files {
+	has_syntactic_err := has_error_diag_in_list(all_diags)
+	if !has_syntactic_err {
+		for d in p.program_diagnostics {
+			all_diags << d
+		}
+	}
+	for i, bf in p.bound_files {
+		if p.should_skip_type_check(p.files[i]) {
+			continue
+		}
 		for d in bf.bind_diagnostics {
 			all_diags << d
 		}
 	}
 
 	if p.options.list_files_only.is_true() {
+		p.emit_skipped = true
+		p.outputs_emitted = false
 		p.finalize_diagnostics(all_diags)
 		p.stats.total_time_ns += time.sys_mono_now() - t_total_start
 		return p.all_diagnostics
@@ -948,10 +1221,11 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		p.stats.build_info_read_time_ns += time.sys_mono_now() - bi_t0
 	}
 
-	// Type Checking
+	// Type Checking (skipped if syntactic or program/option errors exist, matching TS7 GetDiagnosticsOfAnyProgram)
 	mut env := unsafe { &checker.ProgramEnv(nil) }
 	mut check_res := checker.CheckResult{}
-	if !p.options.no_check.is_true() {
+	has_pre_check_errors := has_error_diag_in_list(all_diags)
+	if !p.options.no_check.is_true() && !has_pre_check_errors {
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
 		pool_opts := checker.resolve_pool_options(p.options, p.cancel)
 		t_chk0 := time.sys_mono_now()
@@ -960,8 +1234,11 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if check_res.cancelled {
 			p.cancelled = true
 		}
-		p.semantic_diagnostics = check_res.diagnostics.clone()
 		for d in check_res.diagnostics {
+			if p.should_skip_type_check_by_id(d.file_id) {
+				continue
+			}
+			p.semantic_diagnostics << d
 			all_diags << d
 		}
 		p.stats.symbols = int(check_res.stats.symbols)
@@ -975,13 +1252,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	}
 
 	// Emit phase
-	mut has_error := false
-	for d in all_diags {
-		if d.category == .error {
-			has_error = true
-			break
-		}
-	}
+	has_error := has_error_diag_in_list(all_diags)
 
 	should_emit := emit_enabled && !p.options.no_emit.is_true() && !p.cancelled
 		&& !(p.options.no_emit_on_error.is_true() && has_error)
@@ -1026,7 +1297,6 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 						continue
 					}
 					p.emitted_files << ef
-					p.outputs_emitted = true
 				}
 			}
 		}
@@ -1035,11 +1305,14 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			emit_checker.store.free()
 			emit_checker.free()
 		}
-		p.emit_skipped = !p.outputs_emitted
 		p.stats.emit_time_ns = time.sys_mono_now() - t_emit0
-	} else {
-		p.emit_skipped = true
 	}
+
+	// TS7 HandleNoEmitOptions parity: EmitSkipped is true only when --noEmitOnError blocks emit (or listFilesOnly/cancelled/!emit_enabled)
+	emit_blocked := !emit_enabled || p.cancelled || (!p.options.no_emit.is_true()
+		&& p.options.no_emit_on_error.is_true() && has_error_diag_in_list(all_diags))
+	p.emit_skipped = emit_blocked
+	p.outputs_emitted = !emit_blocked
 
 	// Write .tsbuildinfo when incremental
 	if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled {

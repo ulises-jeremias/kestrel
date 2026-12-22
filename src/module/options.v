@@ -1014,7 +1014,6 @@ pub fn option_enum_entries(option_name string) []EnumEntry {
 		}
 		'module' {
 			[
-				EnumEntry{'none', int(ModuleKind.none_), true},
 				EnumEntry{'commonjs', int(ModuleKind.commonjs), false},
 				EnumEntry{'amd', int(ModuleKind.amd), true},
 				EnumEntry{'system', int(ModuleKind.system), true},

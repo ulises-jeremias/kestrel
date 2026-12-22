@@ -235,9 +235,9 @@ export const y: string = f(10);
 	c2, out2, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false'], tmp)
 	c3, out3, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false', '--fast'], tmp)
 
-	assert c1 == 1
-	assert c2 == 1
-	assert c3 == 1
+	assert c1 == 2
+	assert c2 == 2
+	assert c3 == 2
 	assert out1 == out2
 	assert out2 == out3
 	assert out1.contains('error TS2322:')
@@ -310,4 +310,80 @@ fn test_cli_binary_subprocess_execution() {
 
 	res_lsp := os.exec([bin_path, '--lsp', '--stdio'])
 	assert res_lsp.exit_code == 3
+}
+
+fn test_cli_ts5108_ts5102_rootdir_ts5011_exit_codes_and_skip_lib_check() {
+	tmp := make_tmp_dir('repair_prog_p1')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	src := fs.combine_paths(tmp, 'src')
+	dist := fs.combine_paths(tmp, 'dist')
+	os.mkdir_all(src) or { panic(err) }
+
+	// 1. noEmitOnError exits 1 vs --noEmit exits 2
+	err_ts := fs.combine_paths(tmp, 'err.ts')
+	os.write_file(err_ts, 'export const bad: number = "wrong";\n') or { panic(err) }
+	c_ne, out_ne, _ := run_cli_mem(['kestrel', err_ts, '--noEmit', '--pretty', 'false'],
+		tmp)
+	assert c_ne == 2
+	assert out_ne.contains('error TS2322:')
+
+	c_neoe, out_neoe, _ := run_cli_mem(['kestrel', err_ts, '--noEmitOnError', '--outDir',
+		dist, '--pretty', 'false'], tmp)
+	assert c_neoe == 1
+	assert out_neoe.contains('error TS2322:')
+
+	// 2. Removed TS7 options (TS5108 / TS5102) stop before semantic checking and exit 2
+	c_es5, out_es5, _ := run_cli_mem(['kestrel', err_ts, '--target', 'es5', '--noEmit',
+		'--pretty', 'false'], tmp)
+	assert c_es5 == 2
+	assert out_es5.contains("error TS5108: Option 'target=ES5' has been removed.")
+	assert !out_es5.contains('TS2322')
+
+	c_strict, out_strict, _ := run_cli_mem(['kestrel', err_ts, '--alwaysStrict', 'false',
+		'--noEmit', '--pretty', 'false'], tmp)
+	assert c_strict == 2
+	assert out_strict.contains("error TS5108: Option 'alwaysStrict=false' has been removed.")
+
+	c_dl, out_dl, _ := run_cli_mem(['kestrel', err_ts, '--downlevelIteration', '--noEmit',
+		'--pretty', 'false'], tmp)
+	assert c_dl == 2
+	assert out_dl.contains("error TS5102: Option 'downlevelIteration' has been removed.")
+
+	c_mod_none, out_mod_none, _ := run_cli_mem(['kestrel', err_ts, '--module', 'none',
+		'--noEmit', '--pretty', 'false'], tmp)
+	assert c_mod_none == 1
+	assert out_mod_none.contains('error TS6046:')
+
+	// 3. rootDir default = tsconfig dir (emits dist/src/a.*) + TS5011 warning/error
+	os.write_file(fs.combine_paths(tmp, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "strict": true,
+    "skipLibCheck": true,
+    "declaration": true,
+    "sourceMap": true,
+    "outDir": "./dist"
+  },
+  "include": ["src/**/*.ts"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(src, 'a.ts'), 'export const a: number = 1;\n') or {
+		panic(err)
+	}
+	c_rd, out_rd, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false'], tmp)
+	assert c_rd == 2
+	assert out_rd.contains("error TS5011: The common source directory of 'tsconfig.json' is './src'.")
+	assert out_rd.contains('Visit https://aka.ms/ts6 for migration information.')
+	assert os.exists(fs.combine_paths(dist, 'src/a.js'))
+	assert os.exists(fs.combine_paths(dist, 'src/a.d.ts'))
+	assert os.exists(fs.combine_paths(dist, 'src/a.js.map'))
+
+	// 4. skipDefaultLibCheck suppresses default lib diagnostics while keeping user errors
+	c_sdlc, out_sdlc, _ := run_cli_mem(['kestrel', err_ts, '--ignoreConfig', '--skipDefaultLibCheck',
+		'--noEmit', '--pretty', 'false'], tmp)
+	assert c_sdlc == 2
+	assert out_sdlc.contains('TS2322')
+	assert !out_sdlc.contains('lib.es')
 }
