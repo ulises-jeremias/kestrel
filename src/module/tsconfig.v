@@ -1,0 +1,1914 @@
+module module
+
+import diag
+import fs
+import sync
+
+// ============================================================================
+// Glob Matcher (TS7 vfsmatch semantics)
+// ============================================================================
+
+pub enum GlobUsage as u8 {
+	files
+	directories
+	exclude
+}
+
+pub const unlimited_depth = int(1_000_000_000)
+
+enum GlobComponentKind as u8 {
+	literal
+	wildcard
+	double_asterisk
+}
+
+enum GlobSegmentKind as u8 {
+	literal
+	star
+	question
+}
+
+struct GlobSegment {
+	kind    GlobSegmentKind
+	literal string
+}
+
+struct GlobComponent {
+	kind                 GlobComponentKind
+	literal              string
+	segments             []GlobSegment
+	skip_package_folders bool
+}
+
+struct GlobPattern {
+	components     []GlobComponent
+	is_exclude     bool
+	case_sensitive bool
+	exclude_min_js bool
+}
+
+pub fn is_implicit_glob(last_component string) bool {
+	return !last_component.contains('.') && !last_component.contains('*')
+		&& !last_component.contains('?')
+}
+
+fn compile_glob_pattern(spec string, base_path string, usage GlobUsage, case_sensitive bool) ?GlobPattern {
+	mut parts := fs.get_normalized_path_components(spec, base_path)
+	if parts.len == 0 {
+		return none
+	}
+	if usage != .exclude && parts[parts.len - 1] == '**' {
+		return none
+	}
+	parts[0] = fs.remove_trailing_directory_separator(parts[0])
+	if is_implicit_glob(parts[parts.len - 1]) {
+		parts << '**'
+		parts << '*'
+	}
+	mut comps := []GlobComponent{cap: parts.len}
+	for part in parts {
+		comps << parse_glob_component(part, usage != .exclude)
+	}
+	return GlobPattern{
+		components: comps
+		is_exclude: usage == .exclude
+		case_sensitive: case_sensitive
+		exclude_min_js: usage == .files
+	}
+}
+
+fn parse_glob_component(s string, is_include bool) GlobComponent {
+	if s == '**' {
+		return GlobComponent{
+			kind: .double_asterisk
+		}
+	}
+	if !s.contains('*') && !s.contains('?') {
+		return GlobComponent{
+			kind: .literal
+			literal: s
+		}
+	}
+	return GlobComponent{
+		kind: .wildcard
+		segments: parse_glob_segments(s)
+		skip_package_folders: is_include
+	}
+}
+
+fn parse_glob_segments(s string) []GlobSegment {
+	mut segs := []GlobSegment{}
+	mut start := 0
+	for i in 0 .. s.len {
+		if s[i] == `*` || s[i] == `?` {
+			if i > start {
+				segs << GlobSegment{
+					kind: .literal
+					literal: s[start..i]
+				}
+			}
+			segs << GlobSegment{
+				kind: if s[i] == `*` { GlobSegmentKind.star } else { GlobSegmentKind.question }
+			}
+			start = i + 1
+		}
+	}
+	if start < s.len {
+		segs << GlobSegment{
+			kind: .literal
+			literal: s[start..]
+		}
+	}
+	return segs
+}
+
+fn next_path_part(s string, offset_in int) (string, int, bool) {
+	mut offset := offset_in
+	if offset >= s.len {
+		return '', offset, false
+	}
+	if offset == 0 && s[0] == `/` {
+		return '', 1, true
+	}
+	for offset < s.len && s[offset] == `/` {
+		offset++
+	}
+	if offset >= s.len {
+		return '', offset, false
+	}
+	if slash := s[offset..].index('/') {
+		return s[offset..offset + slash], offset + slash, true
+	}
+	return s[offset..], s.len, true
+}
+
+fn (p &GlobPattern) pattern_satisfied(comp_idx int) bool {
+	for i in comp_idx .. p.components.len {
+		if p.components[i].kind != .double_asterisk {
+			return false
+		}
+	}
+	return true
+}
+
+fn (p &GlobPattern) strings_equal(a string, b string) bool {
+	if p.case_sensitive {
+		return a == b
+	}
+	return a.to_lower() == b.to_lower()
+}
+
+fn is_hidden_path_segment(name string) bool {
+	return name.len > 0 && name[0] == `.`
+}
+
+fn is_package_folder(name string) bool {
+	lower := name.to_lower()
+	return lower == 'node_modules' || lower == 'jspm_packages' || lower == 'bower_components'
+}
+
+fn (p &GlobPattern) match_segments(segs []GlobSegment, s string) bool {
+	mut seg_idx := 0
+	mut s_idx := 0
+	mut star_seg := -1
+	mut star_s := 0
+	for s_idx < s.len {
+		if seg_idx < segs.len {
+			seg := segs[seg_idx]
+			match seg.kind {
+				.literal {
+					end := s_idx + seg.literal.len
+					if end <= s.len && p.strings_equal(seg.literal, s[s_idx..end]) {
+						s_idx = end
+						seg_idx++
+						continue
+					}
+				}
+				.question {
+					if s[s_idx] != `/` {
+						_, sz := diag.decode_utf8_at(s, s_idx)
+						s_idx += if sz > 0 { sz } else { 1 }
+						seg_idx++
+						continue
+					}
+				}
+				.star {
+					star_seg = seg_idx
+					star_s = s_idx
+					seg_idx++
+					continue
+				}
+			}
+		}
+		if star_seg >= 0 && star_s < s.len && s[star_s] != `/` {
+			_, sz := diag.decode_utf8_at(s, star_s)
+			star_s += if sz > 0 { sz } else { 1 }
+			s_idx = star_s
+			seg_idx = star_seg + 1
+			continue
+		}
+		return false
+	}
+	for seg_idx < segs.len && segs[seg_idx].kind == .star {
+		seg_idx++
+	}
+	return seg_idx >= segs.len
+}
+
+fn (p &GlobPattern) should_include_min_js(filename string, segs []GlobSegment) bool {
+	if !p.exclude_min_js {
+		return true
+	}
+	has_min := if p.case_sensitive {
+		filename.ends_with('.min.js')
+	} else {
+		filename.to_lower().ends_with('.min.js')
+	}
+	if !has_min {
+		return true
+	}
+	for seg in segs {
+		if seg.kind == .literal {
+			lit := if p.case_sensitive { seg.literal } else { seg.literal.to_lower() }
+			if lit.contains('.min.js') || lit.contains('.min.') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (p &GlobPattern) match_wildcard(segs []GlobSegment, s string) bool {
+	if !p.is_exclude && segs.len > 0 && is_hidden_path_segment(s)
+		&& (segs[0].kind == .star || segs[0].kind == .question) {
+		return false
+	}
+	if segs.len == 2 && segs[0].kind == .star && segs[1].kind == .literal {
+		suffix := segs[1].literal
+		if s.len < suffix.len || !p.strings_equal(suffix, s[s.len - suffix.len..]) {
+			return false
+		}
+		return p.should_include_min_js(s, segs)
+	}
+	return p.match_segments(segs, s) && p.should_include_min_js(s, segs)
+}
+
+fn (p &GlobPattern) match_path(path string, path_offset_in int, comp_idx_in int, prefix_only bool) bool {
+	mut path_offset := path_offset_in
+	mut comp_idx := comp_idx_in
+	for {
+		part, next_off, ok := next_path_part(path, path_offset)
+		if !ok {
+			if prefix_only {
+				return true
+			}
+			return p.pattern_satisfied(comp_idx)
+		}
+		if comp_idx >= p.components.len {
+			return p.is_exclude && !prefix_only
+		}
+		comp := p.components[comp_idx]
+		match comp.kind {
+			.double_asterisk {
+				if p.match_path(path, path_offset, comp_idx + 1, prefix_only) {
+					return true
+				}
+				if !p.is_exclude
+					&& (is_hidden_path_segment(part) || is_package_folder(part)) {
+					return false
+				}
+				path_offset = next_off
+				continue
+			}
+			.literal {
+				if !p.strings_equal(comp.literal, part) {
+					return false
+				}
+			}
+			.wildcard {
+				if comp.skip_package_folders && is_package_folder(part) {
+					return false
+				}
+				if !p.match_wildcard(comp.segments, part) {
+					return false
+				}
+			}
+		}
+		path_offset = next_off
+		comp_idx++
+	}
+	return false
+}
+
+pub struct SpecMatcher {
+	includes     []GlobPattern
+	excludes     []GlobPattern
+	had_includes bool
+}
+
+pub fn new_spec_matcher(specs []string, base_path string, usage GlobUsage, case_sensitive bool) ?SpecMatcher {
+	if specs.len == 0 {
+		return none
+	}
+	mut includes := []GlobPattern{cap: specs.len}
+	for s in specs {
+		if p := compile_glob_pattern(s, base_path, usage, case_sensitive) {
+			includes << p
+		}
+	}
+	return SpecMatcher{
+		includes: includes
+		had_includes: true
+	}
+}
+
+pub fn (m &SpecMatcher) match_string(path string) bool {
+	return m.match_index(path) >= 0
+}
+
+pub fn (m &SpecMatcher) match_index(path string) int {
+	for ex in m.excludes {
+		if ex.match_path(path, 0, 0, false) {
+			return -1
+		}
+	}
+	if m.includes.len == 0 {
+		return if m.had_includes { -1 } else { 0 }
+	}
+	for i, inc in m.includes {
+		if inc.match_path(path, 0, 0, false) {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (m &SpecMatcher) match_directory(path string) bool {
+	for ex in m.excludes {
+		if ex.match_path(path, 0, 0, false) {
+			return false
+		}
+	}
+	if m.includes.len == 0 {
+		return !m.had_includes
+	}
+	for inc in m.includes {
+		if inc.match_path(path, 0, 0, true) {
+			return true
+		}
+	}
+	return false
+}
+
+fn new_glob_matcher(include_specs []string, exclude_specs []string, base_path string, case_sensitive bool, usage GlobUsage) SpecMatcher {
+	mut includes := []GlobPattern{cap: include_specs.len}
+	mut excludes := []GlobPattern{cap: exclude_specs.len}
+	for s in include_specs {
+		if p := compile_glob_pattern(s, base_path, usage, case_sensitive) {
+			includes << p
+		}
+	}
+	for s in exclude_specs {
+		if p := compile_glob_pattern(s, base_path, .exclude, case_sensitive) {
+			excludes << p
+		}
+	}
+	return SpecMatcher{
+		includes: includes
+		excludes: excludes
+		had_includes: include_specs.len > 0
+	}
+}
+
+fn get_include_base_path(absolute string) string {
+	star_idx := absolute.index('*') or { -1 }
+	q_idx := absolute.index('?') or { -1 }
+	mut w_idx := -1
+	if star_idx >= 0 && q_idx >= 0 {
+		w_idx = if star_idx < q_idx { star_idx } else { q_idx }
+	} else if star_idx >= 0 {
+		w_idx = star_idx
+	} else {
+		w_idx = q_idx
+	}
+	if w_idx < 0 {
+		if fs.extension(absolute) == '' {
+			return absolute
+		}
+		return fs.remove_trailing_directory_separator(fs.get_directory_path(absolute))
+	}
+	slash := absolute[..w_idx].last_index('/') or { 0 }
+	return absolute[..slash]
+}
+
+fn get_base_paths(path string, includes []string, use_case_sensitive bool) []string {
+	mut base_paths := [path]
+	if includes.len == 0 {
+		return base_paths
+	}
+	cmp_opts := fs.ComparePathsOptions{
+		current_directory: path
+		use_case_sensitive_file_names: use_case_sensitive
+	}
+	mut inc_bases := []string{cap: includes.len}
+	for inc in includes {
+		abs := if fs.is_rooted_disk_path(inc) {
+			inc
+		} else {
+			fs.normalize_path(fs.combine_paths(path, inc))
+		}
+		inc_bases << get_include_base_path(abs)
+	}
+	inc_bases.sort_with_compare(fn [cmp_opts] (a &string, b &string) int {
+		return fs.compare_paths(*a, *b, cmp_opts)
+	})
+	for ib in inc_bases {
+		mut covered := false
+		for bp in base_paths {
+			if fs.contains_path(bp, ib, cmp_opts) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			base_paths << ib
+		}
+	}
+	return base_paths
+}
+
+struct GlobVisitor {
+	host               fs.VFS
+	file_matcher       SpecMatcher
+	dir_matcher        SpecMatcher
+	extensions         []string
+	use_case_sensitive bool
+mut:
+	visited map[string]bool
+	results [][]string
+}
+
+fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_real string) {
+	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
+	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
+	if v.visited[canon] {
+		return
+	}
+	v.visited[canon] = true
+
+	mut mut_host := unsafe { v.host }
+	entries := mut_host.get_accessible_entries(abs_path)
+	path_prefix := fs.ensure_trailing_directory_separator(path)
+	abs_prefix := fs.ensure_trailing_directory_separator(abs_path)
+
+	for file in entries.files {
+		if v.extensions.len > 0 && !fs.file_extension_is_one_of(file, v.extensions) {
+			continue
+		}
+		full_abs := abs_prefix + file
+		idx := v.file_matcher.match_index(full_abs)
+		if idx >= 0 && idx < v.results.len {
+			v.results[idx] << path_prefix + file
+		}
+	}
+
+	mut next_depth := depth
+	if depth != unlimited_depth {
+		next_depth--
+		if next_depth <= 0 {
+			return
+		}
+	}
+
+	for dir in entries.directories {
+		full_dir := abs_prefix + dir
+		if !v.dir_matcher.match_directory(full_dir) {
+			continue
+		}
+		child_real := if dir in entries.symlinks {
+			''
+		} else {
+			fs.combine_paths(real_path, dir)
+		}
+		v.visit(path_prefix + dir, full_dir, next_depth, child_real)
+	}
+}
+
+pub fn read_directory(host fs.VFS, current_dir string, path_in string, extensions []string, excludes []string, includes []string, depth int) []string {
+	path := fs.normalize_path(path_in)
+	cur_dir := fs.normalize_path(current_dir)
+	case_sensitive := host.use_case_sensitive_file_names()
+	key_base := fs.get_normalized_absolute_path(path, cur_dir)
+
+	file_matcher := new_glob_matcher(includes, excludes, key_base, case_sensitive, .files)
+	dir_matcher := new_glob_matcher(includes, excludes, key_base, case_sensitive, .directories)
+
+	bucket_count := if includes.len > 0 { includes.len } else { 1 }
+	mut visitor := GlobVisitor{
+		host: host
+		file_matcher: file_matcher
+		dir_matcher: dir_matcher
+		extensions: extensions
+		use_case_sensitive: case_sensitive
+		results: [][]string{len: bucket_count}
+	}
+
+	base_paths := get_base_paths(path, includes, case_sensitive)
+	for bp in base_paths {
+		if bp != path && !host.directory_exists(bp) {
+			continue
+		}
+		abs_bp := fs.get_normalized_absolute_path(bp, cur_dir)
+		visitor.visit(bp, abs_bp, depth, '')
+	}
+
+	mut out := []string{}
+	for i in 0 .. visitor.results.len {
+		visitor.results[i].sort()
+		for item in visitor.results[i] {
+			out << item
+		}
+	}
+	return out
+}
+
+// ============================================================================
+// ExtendedConfigCache (Thread-Safe extends cache)
+// ============================================================================
+
+pub struct ExtendedConfigEntry {
+pub mut:
+	extended_source_files []string
+	options               CompilerOptions
+	type_acquisition      TypeAcquisition
+	raw                   JsonValue
+	errors                []diag.Diagnostic
+}
+
+pub struct ExtendedConfigCache {
+mut:
+	mu    sync.RwMutex
+	cache map[string]ExtendedConfigEntry
+}
+
+pub fn new_extended_config_cache() &ExtendedConfigCache {
+	return &ExtendedConfigCache{}
+}
+
+// ============================================================================
+// ParsedCommandLine & Config File Specs
+// ============================================================================
+
+pub struct ConfigFileSpecs {
+pub mut:
+	validated_files_spec   []string
+	validated_include_specs []string
+	validated_exclude_specs []string
+	is_default_include_spec bool
+	has_files              bool
+	has_include            bool
+	has_exclude            bool
+}
+
+pub struct ParsedCommandLine {
+pub mut:
+	compiler_options      CompilerOptions
+	type_acquisition      TypeAcquisition
+	watch_options         WatchOptions
+	file_names            []string
+	project_references    []ProjectReference
+	errors                []diag.Diagnostic
+	raw                   JsonValue
+	compile_on_save       bool
+	config_file_name      string
+	base_path             string
+	extended_source_files []string
+	config_specs          ConfigFileSpecs
+	wildcard_directories  map[string]bool
+	literal_file_names_len int
+}
+
+pub fn (p &ParsedCommandLine) has_errors() bool {
+	return p.errors.len > 0
+}
+
+// ============================================================================
+// TSConfig Loader (`parse_tsconfig` / `parse_tsconfig_from_text`)
+// ============================================================================
+
+pub fn parse_tsconfig(config_file_name string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache) ParsedCommandLine {
+	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
+	text := host.read_file(abs_config) or {
+		return ParsedCommandLine{
+			config_file_name: abs_config
+			base_path: fs.get_directory_path(abs_config)
+			errors: [diag.new_diagnostic_by_code(0, abs_config, 0, 0, 5083, abs_config)]
+		}
+	}
+	return parse_tsconfig_from_text(abs_config, text, host, current_dir, existing_options,
+		ext_cache)
+}
+
+pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache) ParsedCommandLine {
+	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
+	base_path := fs.get_directory_path(abs_config)
+	parsed := parse_jsonc(json_text, JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: abs_config
+	})
+	mut errors := parsed.diagnostics.clone()
+	mut root := parsed.root
+	if root.kind == .not_present {
+		root = JsonValue{
+			kind: .object_kind
+		}
+	} else if root.kind != .object_kind {
+		base_name := if fs.get_base_file_name(abs_config) == 'jsconfig.json' {
+			'jsconfig.json'
+		} else {
+			'tsconfig.json'
+		}
+		errors << diag.new_diagnostic_by_code(0, abs_config, root.pos, root.end - root.pos,
+			5092, base_name)
+		if root.kind == .array_kind && root.elements.len > 0
+			&& root.elements[0].kind == .object_kind {
+			root = root.elements[0]
+		} else {
+			root = JsonValue{
+				kind: .object_kind
+			}
+		}
+	}
+
+	mut resolution_stack := []string{}
+	mut compiler_opts, mut type_acq, mut watch_opts, mut raw, mut extended_files, cfg_errors := parse_config_recursive(
+		root, abs_config, base_path, host, current_dir, mut resolution_stack, ext_cache)
+	errors << cfg_errors
+
+	if existing := existing_options {
+		merge_compiler_options(mut compiler_opts, &existing, JsonValue{})
+	}
+	handle_config_dir_substitution(mut compiler_opts, base_path)
+	compiler_opts.config_file_path = fs.normalize_slashes(abs_config)
+
+	// Enforce composite: true => declaration: true and incremental: true
+	enforce_and_validate_compiler_options(mut compiler_opts, abs_config, mut errors)
+
+	// Extract files, include, exclude, references, compileOnSave
+	mut compile_on_save := false
+	if cos := raw.get('compileOnSave') {
+		if cos.kind == .bool_kind {
+			compile_on_save = cos.bool_val
+		}
+	}
+
+	mut specs := ConfigFileSpecs{}
+	mut raw_files := []string{}
+	if fval := raw.get('files') {
+		if fval.kind == .array_kind {
+			specs.has_files = true
+			for elem in fval.elements {
+				if elem.kind == .string_kind {
+					raw_files << elem.str_val
+				} else {
+					errors << diag.new_diagnostic_by_code(0, abs_config, elem.pos, elem.end - elem.pos,
+						5024, 'files', 'string')
+				}
+			}
+		} else if fval.kind != .null_kind {
+			errors << diag.new_diagnostic_by_code(0, abs_config, fval.pos, fval.end - fval.pos,
+				5024, 'files', 'Array')
+		}
+	}
+
+	mut refs := []ProjectReference{}
+	if rval := raw.get('references') {
+		if rval.kind == .array_kind {
+			for elem in rval.elements {
+				if elem.kind != .object_kind {
+					errors << diag.new_diagnostic_by_code(0, abs_config, elem.pos, elem.end - elem.pos,
+						5024, 'references', 'object')
+					continue
+				}
+				p_prop := elem.get('path') or {
+					errors << diag.new_diagnostic_by_code(0, abs_config, elem.pos, elem.end - elem.pos,
+						5024, 'reference.path', 'string')
+					continue
+				}
+				if p_prop.kind != .string_kind {
+					errors << diag.new_diagnostic_by_code(0, abs_config, p_prop.pos, p_prop.end - p_prop.pos,
+						5024, 'reference.path', 'string')
+					continue
+				}
+				if p_prop.str_val == '' {
+					errors << diag.new_diagnostic_by_code(0, abs_config, p_prop.pos, p_prop.end - p_prop.pos,
+						6368, 'reference.path')
+					continue
+				}
+				mut is_circ := false
+				if c_prop := elem.get('circular') {
+					if c_prop.kind == .bool_kind {
+						is_circ = c_prop.bool_val
+					} else {
+						errors << diag.new_diagnostic_by_code(0, abs_config, c_prop.pos,
+							c_prop.end - c_prop.pos, 5024, 'reference.circular', 'boolean')
+					}
+				}
+				refs << ProjectReference{
+					path: fs.get_normalized_absolute_path(p_prop.str_val, base_path)
+					original_path: p_prop.str_val
+					circular: is_circ
+				}
+			}
+		} else if rval.kind != .null_kind {
+			errors << diag.new_diagnostic_by_code(0, abs_config, rval.pos, rval.end - rval.pos,
+				5024, 'references', 'Array')
+		}
+	}
+
+	if specs.has_files && raw_files.len == 0 && refs.len == 0 && !raw.has('extends') {
+		errors << diag.new_diagnostic_by_code(0, abs_config, 0, 0, 18002, abs_config)
+	}
+
+	mut raw_include := []string{}
+	if ival := raw.get('include') {
+		if ival.kind == .array_kind {
+			specs.has_include = true
+			for elem in ival.elements {
+				if elem.kind == .string_kind {
+					raw_include << elem.str_val
+				}
+			}
+		} else if ival.kind != .null_kind {
+			errors << diag.new_diagnostic_by_code(0, abs_config, ival.pos, ival.end - ival.pos,
+				5024, 'include', 'Array')
+		}
+	}
+
+	mut raw_exclude := []string{}
+	if eval := raw.get('exclude') {
+		if eval.kind == .array_kind {
+			specs.has_exclude = true
+			for elem in eval.elements {
+				if elem.kind == .string_kind {
+					raw_exclude << elem.str_val
+				}
+			}
+		} else if eval.kind != .null_kind {
+			errors << diag.new_diagnostic_by_code(0, abs_config, eval.pos, eval.end - eval.pos,
+				5024, 'exclude', 'Array')
+		}
+	}
+
+	if !specs.has_exclude {
+		if compiler_opts.out_dir != '' {
+			raw_exclude << compiler_opts.out_dir
+			specs.has_exclude = true
+		}
+		if compiler_opts.declaration_dir != ''
+			&& compiler_opts.declaration_dir != compiler_opts.out_dir {
+			raw_exclude << compiler_opts.declaration_dir
+			specs.has_exclude = true
+		}
+	}
+	if !specs.has_files && !specs.has_include {
+		raw_include = ['**/*']
+		specs.has_include = true
+		specs.is_default_include_spec = true
+	}
+
+	// Validate include/exclude specs and substitute ${configDir}
+	if specs.has_include {
+		valid_inc := validate_specs(raw_include, true, abs_config, mut errors)
+		specs.validated_include_specs = substitute_config_dir_array(valid_inc, base_path)
+	}
+	if specs.has_exclude {
+		valid_exc := validate_specs(raw_exclude, false, abs_config, mut errors)
+		specs.validated_exclude_specs = substitute_config_dir_array(valid_exc, base_path)
+	}
+	if specs.has_files {
+		specs.validated_files_spec = substitute_config_dir_array(raw_files, base_path)
+	}
+
+	file_names, literal_len := get_file_names_from_config_specs(&specs, base_path, &compiler_opts,
+		host)
+	if file_names.len == 0 && !specs.has_files && refs.len == 0 {
+		inc_str := JsonValue{
+			kind: .array_kind
+			elements: raw_include.map(JsonValue{
+				kind: .string_kind
+				str_val: it
+			})
+		}.stringify()
+		exc_str := JsonValue{
+			kind: .array_kind
+			elements: raw_exclude.map(JsonValue{
+				kind: .string_kind
+				str_val: it
+			})
+		}.stringify()
+		errors << diag.new_diagnostic_by_code(0, abs_config, 0, 0, 18003, abs_config,
+			inc_str, exc_str)
+	}
+
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: host.use_case_sensitive_file_names()
+		current_directory: base_path
+	}
+	wildcard_dirs := get_wildcard_directories(specs.validated_include_specs, specs.validated_exclude_specs,
+		cmp_opts)
+
+	return ParsedCommandLine{
+		compiler_options: compiler_opts
+		type_acquisition: type_acq
+		watch_options: watch_opts
+		file_names: file_names
+		project_references: refs
+		errors: errors
+		raw: raw
+		compile_on_save: compile_on_save
+		config_file_name: abs_config
+		base_path: base_path
+		extended_source_files: extended_files
+		config_specs: specs
+		wildcard_directories: wildcard_dirs
+		literal_file_names_len: literal_len
+	}
+}
+
+fn default_compiler_options_for_config(config_file_name string) CompilerOptions {
+	if config_file_name != '' && fs.get_base_file_name(config_file_name) == 'jsconfig.json' {
+		return CompilerOptions{
+			allow_js: .ts_true
+			max_node_module_js_depth: 2
+			skip_lib_check: .ts_true
+			no_emit: .ts_true
+		}
+	}
+	return CompilerOptions{}
+}
+
+fn default_type_acquisition_for_config(config_file_name string) TypeAcquisition {
+	if config_file_name != '' && fs.get_base_file_name(config_file_name) == 'jsconfig.json' {
+		return TypeAcquisition{
+			enable: .ts_true
+		}
+	}
+	return TypeAcquisition{}
+}
+
+fn parse_config_recursive(root JsonValue, config_file_name string, base_path string, host fs.VFS, current_dir string, mut resolution_stack []string, ext_cache ?&ExtendedConfigCache) (CompilerOptions, TypeAcquisition, WatchOptions, JsonValue, []string, []diag.Diagnostic) {
+	norm_base := fs.normalize_slashes(base_path)
+	canon_path := fs.to_path(config_file_name, current_dir, host.use_case_sensitive_file_names())
+	mut errors := []diag.Diagnostic{}
+
+	if canon_path in resolution_stack {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 18000, config_file_name)
+		return default_compiler_options_for_config(config_file_name), default_type_acquisition_for_config(config_file_name), WatchOptions{}, root, []string{}, errors
+	}
+
+	mut own_opts, mut own_ta, own_watch, mut extended_paths, mut own_errors := parse_own_config(
+		root, config_file_name, norm_base, host)
+	errors << own_errors
+
+	if p := own_opts.paths {
+		if p.len() > 0 {
+			own_opts.paths_base_path = norm_base
+		}
+	}
+
+	mut out_raw := root
+	mut extended_files := []string{}
+
+	if extended_paths.len > 0 {
+		resolution_stack << canon_path
+		defer {
+			resolution_stack.pop()
+		}
+		mut base_opts := CompilerOptions{}
+		mut inherited_include := ?JsonValue(none)
+		mut inherited_exclude := ?JsonValue(none)
+		mut inherited_files := ?JsonValue(none)
+		mut inherited_cos := ?bool(none)
+
+		for ext_path in extended_paths {
+			ext_opts, ext_raw, ext_srcs, ext_errs := load_extended_config(ext_path, host,
+				current_dir, mut resolution_stack, ext_cache)
+			errors << ext_errs
+			for sf in ext_srcs {
+				if sf !in extended_files {
+					extended_files << sf
+				}
+			}
+			if ext_path !in extended_files {
+				extended_files << ext_path
+			}
+			if ext_raw.kind == .object_kind {
+				ext_dir := fs.get_directory_path(ext_path)
+				cmp_opts := fs.ComparePathsOptions{
+					use_case_sensitive_file_names: host.use_case_sensitive_file_names()
+					current_directory: norm_base
+				}
+				rel_diff := fs.convert_to_relative_path(ext_dir, cmp_opts)
+				if !out_raw.has('include') {
+					if inc := ext_raw.get('include') {
+						if inc.kind == .array_kind {
+							inherited_include = rebase_path_array(inc, rel_diff)
+						}
+					}
+				}
+				if !out_raw.has('exclude') {
+					if exc := ext_raw.get('exclude') {
+						if exc.kind == .array_kind {
+							inherited_exclude = rebase_path_array(exc, rel_diff)
+						}
+					}
+				}
+				if !out_raw.has('files') {
+					if fls := ext_raw.get('files') {
+						if fls.kind == .array_kind {
+							inherited_files = rebase_path_array(fls, rel_diff)
+						}
+					}
+				}
+				if !out_raw.has('compileOnSave') {
+					if cos := ext_raw.get('compileOnSave') {
+						if cos.kind == .bool_kind {
+							inherited_cos = cos.bool_val
+						}
+					}
+				}
+			}
+			ext_co_raw := ext_raw.get('compilerOptions') or { JsonValue{} }
+			merge_compiler_options(mut base_opts, &ext_opts, ext_co_raw)
+		}
+
+		if ii := inherited_include {
+			out_raw.set_prop('include', ii)
+		}
+		if ie := inherited_exclude {
+			out_raw.set_prop('exclude', ie)
+		}
+		if ifl := inherited_files {
+			out_raw.set_prop('files', ifl)
+		}
+		if icos := inherited_cos {
+			out_raw.set_prop('compileOnSave', JsonValue{
+				kind: .bool_kind
+				bool_val: icos
+			})
+		}
+		own_co_raw := root.get('compilerOptions') or { JsonValue{} }
+		merge_compiler_options(mut base_opts, &own_opts, own_co_raw)
+		own_opts = base_opts
+	}
+
+	return own_opts, own_ta, own_watch, out_raw, extended_files, errors
+}
+
+fn rebase_path_array(arr JsonValue, rel_diff string) JsonValue {
+	mut elems := []JsonValue{cap: arr.elements.len}
+	for el in arr.elements {
+		if el.kind == .string_kind {
+			s := el.str_val
+			if starts_with_config_dir_template(s) || fs.is_rooted_disk_path(s) {
+				elems << el
+			} else {
+				elems << JsonValue{
+					kind: .string_kind
+					str_val: fs.combine_paths(rel_diff, s)
+				}
+			}
+		} else {
+			elems << el
+		}
+	}
+	return JsonValue{
+		kind: .array_kind
+		elements: elems
+	}
+}
+
+fn load_extended_config(ext_file string, host fs.VFS, current_dir string, mut resolution_stack []string, ext_cache ?&ExtendedConfigCache) (CompilerOptions, JsonValue, []string, []diag.Diagnostic) {
+	canon := fs.to_path(ext_file, current_dir, host.use_case_sensitive_file_names())
+	if canon !in resolution_stack {
+		if mut cache := ext_cache {
+			cache.mu.rlock()
+			if cached := cache.cache[canon] {
+				cache.mu.runlock()
+				return cached.options, cached.raw, cached.extended_source_files, cached.errors
+			}
+			cache.mu.runlock()
+		}
+	}
+
+	text := host.read_file(ext_file) or {
+		errs := [diag.new_diagnostic_by_code(0, ext_file, 0, 0, 5083, ext_file)]
+		return CompilerOptions{}, JsonValue{}, []string{}, errs
+	}
+	parsed := parse_jsonc(text, JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: ext_file
+	})
+	mut errs := parsed.diagnostics.clone()
+	if errs.len > 0 {
+		return CompilerOptions{}, parsed.root, []string{}, errs
+	}
+	opts, _, _, raw, ext_srcs, rec_errs := parse_config_recursive(parsed.root, ext_file,
+		fs.get_directory_path(ext_file), host, current_dir, mut resolution_stack, ext_cache)
+	errs << rec_errs
+
+	if canon !in resolution_stack {
+		if mut cache := ext_cache {
+			cache.mu.lock()
+			cache.cache[canon] = ExtendedConfigEntry{
+				extended_source_files: ext_srcs
+				options: opts
+				raw: raw
+				errors: errs
+			}
+			cache.mu.unlock()
+		}
+	}
+	return opts, raw, ext_srcs, errs
+}
+
+fn parse_own_config(root JsonValue, config_file_name string, base_path string, host fs.VFS) (CompilerOptions, TypeAcquisition, WatchOptions, []string, []diag.Diagnostic) {
+	mut opts := default_compiler_options_for_config(config_file_name)
+	mut ta := default_type_acquisition_for_config(config_file_name)
+	mut watch_opts := WatchOptions{}
+	mut extended_paths := []string{}
+	mut errors := []diag.Diagnostic{}
+
+	compiler_map := new_option_name_map(options_declarations())
+	ta_map := new_option_name_map(type_acquisition_declarations())
+	watch_map := new_option_name_map(watch_options_declarations())
+
+	mut root_compiler_opt_props := []JsonProperty{}
+
+	if root.kind == .object_kind {
+		for prop in root.properties {
+			match prop.key {
+				'excludes' {
+					errors << diag.new_diagnostic_by_code(0, config_file_name, prop.key_pos,
+						prop.key_end - prop.key_pos, 6087)
+				}
+				'compilerOptions' {
+					if prop.value.kind == .object_kind {
+						for co in prop.value.properties {
+							decl := compiler_map.get(co.key) or {
+								if sug := compiler_map.get_spelling_suggestion(co.key) {
+									errors << diag.new_diagnostic_by_code(0, config_file_name,
+										co.key_pos, co.key_end - co.key_pos, 5025,
+										co.key, sug.name)
+								} else {
+									errors << diag.new_diagnostic_by_code(0, config_file_name,
+										co.key_pos, co.key_end - co.key_pos, 5023,
+										co.key)
+								}
+								continue
+							}
+							if decl.name != co.key {
+								errors << diag.new_diagnostic_by_code(0, config_file_name,
+									co.key_pos, co.key_end - co.key_pos, 5025, co.key,
+									decl.name)
+								continue
+							}
+							converted, ok := convert_json_option(decl, co.value, base_path,
+								config_file_name, mut errors)
+							if ok {
+								apply_compiler_option_value(mut opts, decl.name, converted)
+							}
+						}
+					} else if prop.value.kind != .null_kind {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, prop.value.pos,
+							prop.value.end - prop.value.pos, 5024, 'compilerOptions',
+							'object')
+					}
+				}
+				'typeAcquisition' {
+					if prop.value.kind == .object_kind {
+						for tp in prop.value.properties {
+							decl := ta_map.get(tp.key) or {
+								if sug := ta_map.get_spelling_suggestion(tp.key) {
+									errors << diag.new_diagnostic_by_code(0, config_file_name,
+										tp.key_pos, tp.key_end - tp.key_pos, 5025,
+										tp.key, sug.name)
+								} else {
+									errors << diag.new_diagnostic_by_code(0, config_file_name,
+										tp.key_pos, tp.key_end - tp.key_pos, 5023,
+										tp.key)
+								}
+								continue
+							}
+							converted, ok := convert_json_option(decl, tp.value, base_path,
+								config_file_name, mut errors)
+							if ok {
+								match decl.name {
+									'enable' { ta.enable = json_to_tristate(converted) }
+									'include' { ta.include = json_to_string_array(converted) }
+									'exclude' { ta.exclude = json_to_string_array(converted) }
+									'disableFilenameBasedTypeAcquisition' { ta.disable_filename_based_type_acquisition = json_to_tristate(converted) }
+									else {}
+								}
+							}
+						}
+					}
+				}
+				'watchOptions' {
+					if prop.value.kind == .object_kind {
+						for wp in prop.value.properties {
+							decl := watch_map.get(wp.key) or {
+								if sug := watch_map.get_spelling_suggestion(wp.key) {
+									errors << diag.new_diagnostic_by_code(0, config_file_name,
+										wp.key_pos, wp.key_end - wp.key_pos, 5079,
+										wp.key, sug.name)
+								} else {
+									errors << diag.new_diagnostic_by_code(0, config_file_name,
+										wp.key_pos, wp.key_end - wp.key_pos, 5078,
+										wp.key)
+								}
+								continue
+							}
+							converted, ok := convert_json_option(decl, wp.value, base_path,
+								config_file_name, mut errors)
+							if ok {
+								match decl.name {
+									'watchInterval' {
+										if converted.kind == .number_kind {
+											watch_opts.interval = int(converted.num_val)
+										}
+									}
+									'watchFile' {
+										if converted.kind == .number_kind {
+											watch_opts.file_kind = unsafe { WatchFileKind(int(converted.num_val)) }
+										}
+									}
+									'watchDirectory' {
+										if converted.kind == .number_kind {
+											watch_opts.directory_kind = unsafe { WatchDirectoryKind(int(converted.num_val)) }
+										}
+									}
+									'fallbackPolling' {
+										if converted.kind == .number_kind {
+											watch_opts.fallback_polling = unsafe { PollingKind(int(converted.num_val)) }
+										}
+									}
+									'synchronousWatchDirectory' {
+										watch_opts.sync_watch_dir = json_to_tristate(converted)
+									}
+									'excludeDirectories' {
+										watch_opts.exclude_dir = json_to_string_array(converted)
+									}
+									'excludeFiles' {
+										watch_opts.exclude_files = json_to_string_array(converted)
+									}
+									else {}
+								}
+							}
+						}
+					}
+				}
+				'extends' {
+					ext_dir := if config_file_name != '' {
+						fs.get_directory_path(fs.get_normalized_absolute_path(config_file_name,
+							base_path))
+					} else {
+						base_path
+					}
+					if prop.value.kind == .string_kind {
+						if p := resolve_extends_path(prop.value.str_val, host, ext_dir,
+							config_file_name, prop.value.pos, prop.value.end, mut errors) {
+							extended_paths << p
+						}
+					} else if prop.value.kind == .array_kind {
+						for elem in prop.value.elements {
+							if elem.kind == .string_kind {
+								if p := resolve_extends_path(elem.str_val, host, ext_dir,
+									config_file_name, elem.pos, elem.end, mut errors) {
+									extended_paths << p
+								}
+							} else {
+								errors << diag.new_diagnostic_by_code(0, config_file_name,
+									elem.pos, elem.end - elem.pos, 5024, 'extends', 'string')
+							}
+						}
+					} else {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, prop.value.pos,
+							prop.value.end - prop.value.pos, 5024, 'extends', 'string or Array')
+					}
+				}
+				else {
+					if _ := compiler_map.get(prop.key) {
+						root_compiler_opt_props << prop
+					}
+				}
+			}
+		}
+	}
+
+	if root_compiler_opt_props.len > 0 && !root.has('compilerOptions') {
+		p := root_compiler_opt_props[0]
+		errors << diag.new_diagnostic_by_code(0, config_file_name, p.key_pos, p.key_end - p.key_pos,
+			6258, p.key)
+	}
+
+	return opts, ta, watch_opts, extended_paths, errors
+}
+
+fn resolve_extends_path(raw_ext string, host fs.VFS, base_path string, config_file_name string, pos i32, end i32, mut errors []diag.Diagnostic) ?string {
+	ext := fs.normalize_slashes(raw_ext)
+	if ext == '' {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, pos, end - pos, 6368,
+			'extends')
+		return none
+	}
+	if fs.is_rooted_disk_path(ext) || ext.starts_with('./') || ext.starts_with('../') {
+		mut cand := fs.get_normalized_absolute_path(ext, base_path)
+		if !host.file_exists(cand) && !cand.ends_with(fs.ext_json) {
+			cand += fs.ext_json
+		}
+		if !host.file_exists(cand) {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, pos, end - pos,
+				6053, raw_ext)
+			return none
+		}
+		return cand
+	}
+	mut resolver := new_module_resolver(host, base_path, CompilerOptions{
+		module_resolution: .nodenext
+	})
+	resolved := resolver.resolve_config(ext, fs.combine_paths(base_path, 'tsconfig.json'))
+	if resolved.is_resolved() {
+		return resolved.resolved_file_name
+	}
+	errors << diag.new_diagnostic_by_code(0, config_file_name, pos, end - pos, 6053,
+		raw_ext)
+	return none
+}
+
+fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, config_file_name string, mut errors []diag.Diagnostic) (JsonValue, bool) {
+	if decl.is_command_line_only {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+			6066, decl.name)
+		return JsonValue{}, false
+	}
+	if val.kind == .null_kind {
+		return val, true
+	}
+	match decl.kind {
+		.boolean_kind {
+			if val.kind != .bool_kind {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					5024, decl.name, 'boolean')
+				return JsonValue{}, false
+			}
+			return val, true
+		}
+		.number_kind {
+			if val.kind != .number_kind {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					5024, decl.name, 'number')
+				return JsonValue{}, false
+			}
+			if int(val.num_val) < decl.min_value {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					6235, decl.name, '${decl.min_value}')
+				return JsonValue{}, false
+			}
+			return val, true
+		}
+		.string_kind {
+			if val.kind != .string_kind {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					5024, decl.name, 'string')
+				return JsonValue{}, false
+			}
+			mut s := val.str_val
+			if decl.is_file_path {
+				s = fs.normalize_slashes(s)
+				if !starts_with_config_dir_template(s) {
+					s = fs.get_normalized_absolute_path(s, base_path)
+				}
+				if s == '' {
+					s = '.'
+				}
+			}
+			return JsonValue{
+				kind: .string_kind
+				pos: val.pos
+				end: val.end
+				str_val: s
+			}, true
+		}
+		.enum_kind {
+			if val.kind != .string_kind {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					5024, decl.name, 'string')
+				return JsonValue{}, false
+			}
+			if val.str_val == '' {
+				return JsonValue{
+					kind: .null_kind
+				}, true
+			}
+			if enum_val := lookup_enum_value(decl.name, val.str_val) {
+				return JsonValue{
+					kind: .number_kind
+					pos: val.pos
+					end: val.end
+					num_val: f64(enum_val)
+				}, true
+			}
+			errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+				6046, '--${decl.name}', format_enum_valid_keys(decl.name))
+			return JsonValue{}, false
+		}
+		.list_kind {
+			if val.kind != .array_kind {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					5024, decl.name, 'Array')
+				return JsonValue{}, false
+			}
+			mut out_elems := []JsonValue{cap: val.elements.len}
+			for elem in val.elements {
+				if elem.kind == .null_kind {
+					continue
+				}
+				if decl.element_kind == .enum_kind && decl.name == 'lib' {
+					if elem.kind != .string_kind {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, elem.pos,
+							elem.end - elem.pos, 5024, 'lib', 'string')
+						continue
+					}
+					if lib_file := get_lib_file_name(elem.str_val) {
+						out_elems << JsonValue{
+							kind: .string_kind
+							str_val: lib_file
+						}
+					} else {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, elem.pos,
+							elem.end - elem.pos, 6046, '--lib', 'es5, es2015, es2020, es2022, esnext, dom, ...')
+					}
+				} else if decl.element_kind == .object_kind {
+					if elem.kind == .object_kind {
+						out_elems << elem
+					} else {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, elem.pos,
+							elem.end - elem.pos, 5024, decl.name, 'object')
+					}
+				} else {
+					if elem.kind != .string_kind {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, elem.pos,
+							elem.end - elem.pos, 5024, decl.name, 'string')
+						continue
+					}
+					mut s := elem.str_val
+					if s == '' && !decl.list_preserve_falsy_values {
+						continue
+					}
+					if decl.element_is_file_path {
+						s = fs.normalize_slashes(s)
+						if !starts_with_config_dir_template(s) {
+							s = fs.get_normalized_absolute_path(s, base_path)
+						}
+					}
+					out_elems << JsonValue{
+						kind: .string_kind
+						str_val: s
+					}
+				}
+			}
+			return JsonValue{
+				kind: .array_kind
+				elements: out_elems
+			}, true
+		}
+		.object_kind {
+			if val.kind != .object_kind {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
+					5024, decl.name, 'object')
+				return JsonValue{}, false
+			}
+			return val, true
+		}
+		.list_or_element_kind {
+			return val, true
+		}
+	}
+}
+
+// ============================================================================
+// Option Validation & Composite Enforcement
+// ============================================================================
+
+pub fn enforce_and_validate_compiler_options(mut opts CompilerOptions, config_file_name string, mut errors []diag.Diagnostic) {
+	if opts.composite.is_true() {
+		if opts.declaration.is_false() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 6304)
+		}
+		if opts.incremental.is_false() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 6379)
+		}
+		// Enforce composite implies declaration = true & incremental = true
+		opts.declaration = .ts_true
+		opts.incremental = .ts_true
+		if opts.no_emit.is_true() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5053,
+				'composite', 'noEmit')
+		}
+	}
+
+	if opts.exact_optional_property_types.is_true()
+		&& !opts.get_strict_option_value(opts.strict_null_checks) {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5052, 'exactOptionalPropertyTypes',
+			'strictNullChecks')
+	}
+
+	if opts.isolated_declarations.is_true() {
+		if opts.get_allow_js() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5053,
+				'allowJs', 'isolatedDeclarations')
+		}
+		if !opts.get_emit_declarations() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5069,
+				'isolatedDeclarations', 'declaration', 'composite')
+		}
+	}
+
+	if opts.inline_source_map.is_true() {
+		if opts.source_map.is_true() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5053,
+				'sourceMap', 'inlineSourceMap')
+		}
+		if opts.map_root != '' {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5053,
+				'mapRoot', 'inlineSourceMap')
+		}
+	}
+
+	if !opts.source_map.is_true() && !opts.inline_source_map.is_true() {
+		if opts.inline_sources.is_true() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5051,
+				'inlineSources')
+		}
+		if opts.source_root != '' {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5051,
+				'sourceRoot')
+		}
+	}
+
+	if opts.map_root != '' && !opts.source_map.is_true() && !opts.declaration_map.is_true() {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5069, 'mapRoot',
+			'sourceMap', 'declarationMap')
+	}
+
+	if opts.declaration_dir != '' && !opts.get_emit_declarations() {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5069, 'declarationDir',
+			'declaration', 'composite')
+	}
+
+	if opts.declaration_map.is_true() && !opts.get_emit_declarations() {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5069, 'declarationMap',
+			'declaration', 'composite')
+	}
+
+	if opts.emit_declaration_only.is_true() && !opts.get_emit_declarations() {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5069, 'emitDeclarationOnly',
+			'declaration', 'composite')
+	}
+
+	if _ := opts.lib {
+		if opts.no_lib.is_true() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5053,
+				'lib', 'noLib')
+		}
+	}
+
+	if opts.isolated_modules.is_true() || opts.verbatim_module_syntax.is_true() {
+		if opts.preserve_const_enums.is_false() {
+			opt_name := if opts.verbatim_module_syntax.is_true() {
+				'verbatimModuleSyntax'
+			} else {
+				'isolatedModules'
+			}
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5091, opt_name)
+		}
+	}
+
+	if opts.check_js.is_true() && !opts.get_allow_js() {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5052, 'checkJs',
+			'allowJs')
+	}
+
+	if opts.emit_decorator_metadata.is_true() && !opts.experimental_decorators.is_true() {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5052, 'emitDecoratorMetadata',
+			'experimentalDecorators')
+	}
+
+	if opts.allow_importing_ts_extensions.is_true() {
+		if !opts.no_emit.is_true() && !opts.emit_declaration_only.is_true()
+			&& !opts.rewrite_relative_import_extensions.is_true() {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5096)
+		}
+	}
+
+	if opts.resolve_json_module.is_true() {
+		if opts.module_resolution == .classic {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5070)
+		}
+	}
+
+	if opts.incremental.is_true() && opts.ts_build_info_file == '' && opts.config_file_path == '' {
+		errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5074)
+	}
+
+	if paths := opts.paths {
+		for entry in paths.entries {
+			if entry.pattern.count('*') > 1 {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5061,
+					entry.pattern)
+			}
+			if subs := entry.substitutions {
+				if subs.len == 0 {
+					errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5066,
+						entry.pattern)
+				}
+				for sub in subs {
+					if sub.count('*') > 1 {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, 0,
+							0, 5062, sub, entry.pattern)
+					}
+					if !fs.path_is_relative(sub) && !fs.path_is_absolute(sub)
+						&& !starts_with_config_dir_template(sub) {
+						errors << diag.new_diagnostic_by_code(0, config_file_name, 0,
+							0, 5090)
+					}
+				}
+			} else {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5063,
+					entry.pattern)
+			}
+		}
+	}
+}
+
+// ============================================================================
+// ${configDir} Substitution & Spec Validation
+// ============================================================================
+
+const config_dir_template = '\${configDir}'
+
+fn starts_with_config_dir_template(val string) bool {
+	if val.len < config_dir_template.len {
+		return false
+	}
+	return val[..config_dir_template.len].to_lower() == config_dir_template.to_lower()
+}
+
+fn substitute_config_dir_path(val string, base_path string) string {
+	if !starts_with_config_dir_template(val) {
+		return val
+	}
+	replaced := './' + val[config_dir_template.len..]
+	return fs.get_normalized_absolute_path(replaced, base_path)
+}
+
+fn substitute_config_dir_array(list []string, base_path string) []string {
+	mut out := []string{cap: list.len}
+	for s in list {
+		out << substitute_config_dir_path(s, base_path)
+	}
+	return out
+}
+
+fn handle_config_dir_substitution(mut opts CompilerOptions, base_path string) {
+	if p := opts.paths {
+		mut new_p := OrderedPaths{}
+		for entry in p.entries {
+			if subs := entry.substitutions {
+				new_p.set(entry.pattern, substitute_config_dir_array(subs, base_path))
+			} else {
+				new_p.set(entry.pattern, none)
+			}
+		}
+		opts.paths = new_p
+	}
+	if rd := opts.root_dirs {
+		opts.root_dirs = substitute_config_dir_array(rd, base_path)
+	}
+	if tr := opts.type_roots {
+		opts.type_roots = substitute_config_dir_array(tr, base_path)
+	}
+	if starts_with_config_dir_template(opts.generate_cpu_profile) {
+		opts.generate_cpu_profile = substitute_config_dir_path(opts.generate_cpu_profile,
+			base_path)
+	}
+	if starts_with_config_dir_template(opts.generate_trace) {
+		opts.generate_trace = substitute_config_dir_path(opts.generate_trace, base_path)
+	}
+	if starts_with_config_dir_template(opts.out_file) {
+		opts.out_file = substitute_config_dir_path(opts.out_file, base_path)
+	}
+	if starts_with_config_dir_template(opts.out_dir) {
+		opts.out_dir = substitute_config_dir_path(opts.out_dir, base_path)
+	}
+	if starts_with_config_dir_template(opts.root_dir) {
+		opts.root_dir = substitute_config_dir_path(opts.root_dir, base_path)
+	}
+	if starts_with_config_dir_template(opts.ts_build_info_file) {
+		opts.ts_build_info_file = substitute_config_dir_path(opts.ts_build_info_file,
+			base_path)
+	}
+	if starts_with_config_dir_template(opts.base_url) {
+		opts.base_url = substitute_config_dir_path(opts.base_url, base_path)
+	}
+	if starts_with_config_dir_template(opts.declaration_dir) {
+		opts.declaration_dir = substitute_config_dir_path(opts.declaration_dir, base_path)
+	}
+}
+
+fn validate_specs(specs []string, disallow_trailing_recursion bool, config_file_name string, mut errors []diag.Diagnostic) []string {
+	mut out := []string{}
+	for spec in specs {
+		if disallow_trailing_recursion && invalid_trailing_recursion(spec) {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5010,
+				spec)
+			continue
+		}
+		if invalid_dot_dot_after_recursive_wildcard(spec) {
+			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5065,
+				spec)
+			continue
+		}
+		out << spec
+	}
+	return out
+}
+
+fn invalid_trailing_recursion(spec string) bool {
+	s := spec.trim_right('/')
+	return s == '**' || s.ends_with('/**')
+}
+
+fn invalid_dot_dot_after_recursive_wildcard(s string) bool {
+	w_idx := if s.starts_with('**/') {
+		0
+	} else {
+		s.index('/**/') or { -1 }
+	}
+	if w_idx < 0 {
+		return false
+	}
+	last_dot := if s.ends_with('/..') {
+		s.len
+	} else {
+		s.last_index('/../') or { -1 }
+	}
+	return last_dot > w_idx
+}
+
+// ============================================================================
+// Config File Enumeration & Extension Priority
+// ============================================================================
+
+fn get_supported_extension_groups(opts &CompilerOptions) [][]string {
+	if opts.get_allow_js() {
+		return [
+			[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
+			[fs.ext_cts, fs.ext_dcts],
+			[fs.ext_mts, fs.ext_dmts],
+			[fs.ext_js, fs.ext_jsx],
+			[fs.ext_cjs],
+			[fs.ext_mjs],
+		]
+	}
+	return [
+		[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
+		[fs.ext_cts, fs.ext_dcts],
+		[fs.ext_mts, fs.ext_dmts],
+	]
+}
+
+fn flatten_ext_groups(groups [][]string, include_json bool) []string {
+	mut out := []string{}
+	for g in groups {
+		for ext in g {
+			out << ext
+		}
+	}
+	if include_json {
+		out << fs.ext_json
+	}
+	return out
+}
+
+fn has_file_with_higher_priority_extension(file string, groups [][]string, seen_map map[string]string, case_sensitive bool) bool {
+	mut ext_group := []string{}
+	for g in groups {
+		if fs.file_extension_is_one_of(file, g) {
+			ext_group << g
+		}
+	}
+	if ext_group.len == 0 {
+		return false
+	}
+	for ext in ext_group {
+		if fs.file_extension_is(file, ext)
+			&& (ext != fs.ext_ts || !fs.file_extension_is(file, fs.ext_dts)) {
+			return false
+		}
+		cand := fs.change_extension(file, ext)
+		key := fs.get_canonical_file_name(cand, case_sensitive)
+		if key in seen_map {
+			if ext == fs.ext_dts
+				&& (fs.file_extension_is(file, fs.ext_js)
+				|| fs.file_extension_is(file, fs.ext_jsx)) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+fn remove_lower_priority_wildcard_files(file string, mut wildcard_map map[string]string, groups [][]string, case_sensitive bool) {
+	mut ext_group := []string{}
+	for g in groups {
+		if fs.file_extension_is_one_of(file, g) {
+			ext_group << g
+		}
+	}
+	if ext_group.len == 0 {
+		return
+	}
+	for i := ext_group.len - 1; i >= 0; i-- {
+		ext := ext_group[i]
+		if fs.file_extension_is(file, ext) {
+			return
+		}
+		lower := fs.change_extension(file, ext)
+		key := fs.get_canonical_file_name(lower, case_sensitive)
+		if key in wildcard_map {
+			wildcard_map.delete(key)
+		}
+	}
+}
+
+fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string, opts &CompilerOptions, host fs.VFS) ([]string, int) {
+	base_path := fs.normalize_path(base_path_in)
+	case_sensitive := host.use_case_sensitive_file_names()
+
+	mut literal_map := map[string]string{}
+	mut literal_order := []string{}
+	for f in specs.validated_files_spec {
+		abs := fs.get_normalized_absolute_path(f, base_path)
+		key := fs.get_canonical_file_name(abs, case_sensitive)
+		if key !in literal_map {
+			literal_map[key] = abs
+			literal_order << key
+		}
+	}
+
+	mut wildcard_map := map[string]string{}
+	mut wildcard_order := []string{}
+	mut json_map := map[string]string{}
+	mut json_order := []string{}
+
+	groups := get_supported_extension_groups(opts)
+	all_exts := flatten_ext_groups(groups, opts.get_resolve_json_module())
+
+	if specs.validated_include_specs.len > 0 {
+		matched := read_directory(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
+			specs.validated_include_specs, unlimited_depth)
+		mut json_includes := []string{}
+		for inc in specs.validated_include_specs {
+			if inc.ends_with(fs.ext_json) {
+				json_includes << inc
+			}
+		}
+		json_matcher := new_spec_matcher(json_includes, base_path, .files, case_sensitive)
+
+		for file in matched {
+			key := fs.get_canonical_file_name(file, case_sensitive)
+			if fs.file_extension_is(file, fs.ext_json) {
+				if jm := json_matcher {
+					if jm.match_string(file) && key !in literal_map && key !in json_map {
+						json_map[key] = file
+						json_order << key
+					}
+				}
+				continue
+			}
+			mut combined_seen := literal_map.clone()
+			for k, v in wildcard_map {
+				combined_seen[k] = v
+			}
+			if has_file_with_higher_priority_extension(file, groups, combined_seen,
+				case_sensitive) {
+				continue
+			}
+			remove_lower_priority_wildcard_files(file, mut wildcard_map,
+				groups, case_sensitive)
+			if key !in literal_map && key !in wildcard_map {
+				wildcard_map[key] = file
+				wildcard_order << key
+			}
+		}
+	}
+
+	mut result := []string{cap: literal_order.len + wildcard_order.len + json_order.len}
+	for k in literal_order {
+		result << literal_map[k]
+	}
+	for k in wildcard_order {
+		if v := wildcard_map[k] {
+			result << v
+		}
+	}
+	for k in json_order {
+		result << json_map[k]
+	}
+	return result, literal_order.len
+}
+
+pub fn get_wildcard_directories(include []string, exclude []string, cmp_opts fs.ComparePathsOptions) map[string]bool {
+	mut dirs := map[string]bool{}
+	if include.len == 0 {
+		return dirs
+	}
+	exclude_matcher := new_spec_matcher(exclude, cmp_opts.current_directory, .exclude,
+		cmp_opts.use_case_sensitive_file_names)
+	mut key_to_path := map[string]string{}
+	mut recursive_keys := []string{}
+
+	for file in include {
+		spec := fs.normalize_path(fs.combine_paths(cmp_opts.current_directory, file))
+		if em := exclude_matcher {
+			if em.match_string(spec) {
+				continue
+			}
+		}
+		mut matched_path := ''
+		mut recursive := false
+		mut found := false
+
+		mut first_w := -1
+		for i in 0 .. spec.len {
+			if spec[i] == `*` || spec[i] == `?` {
+				first_w = i
+				break
+			}
+		}
+		if first_w >= 0 {
+			last_sep_before := spec[..first_w].last_index('/') or { -1 }
+			if last_sep_before >= 0 {
+				matched_path = spec[..last_sep_before]
+				last_sep := spec.last_index('/') or { -1 }
+				recursive = first_w < last_sep
+				found = true
+			}
+		} else if last_sep := spec.last_index('/') {
+			last_seg := spec[last_sep + 1..]
+			if is_implicit_glob(last_seg) {
+				matched_path = fs.remove_trailing_directory_separator(spec)
+				recursive = true
+				found = true
+			}
+		}
+		if found {
+			key := fs.get_canonical_file_name(matched_path, cmp_opts.use_case_sensitive_file_names)
+			existing_path := key_to_path[key] or { '' }
+			existing_rec := if existing_path != '' { dirs[existing_path] } else { false }
+			if existing_path == '' || (!existing_rec && recursive) {
+				use_path := if existing_path != '' { existing_path } else { matched_path }
+				dirs[use_path] = recursive
+				if existing_path == '' {
+					key_to_path[key] = matched_path
+				}
+				if recursive && key !in recursive_keys {
+					recursive_keys << key
+				}
+			}
+		}
+		// Prune subpaths under recursive parents
+		mut to_delete := []string{}
+		for p, _ in dirs {
+			k := fs.get_canonical_file_name(p, cmp_opts.use_case_sensitive_file_names)
+			for rk in recursive_keys {
+				if k != rk && fs.contains_path(rk, k, cmp_opts) {
+					to_delete << p
+					break
+				}
+			}
+		}
+		for d in to_delete {
+			dirs.delete(d)
+		}
+	}
+	return dirs
+}

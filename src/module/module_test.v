@@ -1,0 +1,523 @@
+module module
+
+import fs
+import sync
+
+fn make_test_vfs(root string) &fs.OverlayFS {
+	disk := fs.new_os_fs_with_case(true)
+	cached := fs.new_dir_cache(disk)
+	return fs.new_overlay_fs(cached, root)
+}
+
+fn test_jsonc_comments_trailing_commas_and_escapes() {
+	src := '// line comment\n{\n  /* block\n     comment */\n  "a": "hello\\n\\u0041\\uD83D\\uDE00",\n  "b": [1, -2.5e2, true, false, null,],\n}\n'
+	res := parse_jsonc(src, JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		file_name: 'tsconfig.json'
+	})
+	assert !res.has_errors()
+	assert res.root.kind == .object_kind
+	assert (res.root.get('a') or { JsonValue{} }).as_string() == 'hello\nA😀'
+	arr := (res.root.get('b') or { JsonValue{} }).as_array()
+	assert arr.len == 5
+	assert arr[0].as_number() == 1.0
+	assert arr[1].as_number() == -250.0
+	assert arr[2].as_bool() == true
+	assert arr[3].as_bool() == false
+	assert arr[4].is_null()
+
+	// Strict JSON must reject comments and trailing commas with spans
+	strict := parse_strict_json(src, 'package.json')
+	assert strict.has_errors()
+	assert strict.diagnostics[0].code == 1012
+}
+
+fn test_jsonc_error_recovery_and_unterminated() {
+	bad := '{\n  "k": "unterminated\n}'
+	res := parse_jsonc(bad, JsonParseOptions{
+		file_name: 'bad.json'
+	})
+	assert res.has_errors()
+	assert res.diagnostics[0].code == 1002
+
+	unclosed_comment := '/* oops'
+	res2 := parse_jsonc(unclosed_comment, JsonParseOptions{
+		file_name: 'bad.json'
+	})
+	assert res2.has_errors()
+	assert res2.diagnostics[0].code == 1010
+}
+
+fn test_compiler_options_defaults_and_table() {
+	mut opts := CompilerOptions{}
+	assert opts.get_emit_script_target() == .es2026
+	assert opts.get_emit_module_kind() == .es2022
+	assert opts.get_module_resolution_kind() == .bundler
+	assert opts.get_strict_option_value(opts.strict_null_checks)
+	opts.strict = .ts_false
+	assert !opts.get_strict_option_value(opts.strict_null_checks)
+	opts.strict_null_checks = .ts_true
+	assert opts.get_strict_option_value(opts.strict_null_checks)
+
+	opts.module = .nodenext
+	assert opts.get_module_resolution_kind() == .nodenext
+	assert opts.get_emit_module_detection_kind() == .force
+	assert opts.get_resolve_json_module()
+
+	decls := options_declarations()
+	nmap := new_option_name_map(decls)
+	assert (nmap.get('strictNullChecks') or { panic('missing') }).strict_flag
+	assert (nmap.get_from_short('d') or { panic('missing') }).name == 'declaration'
+	assert (nmap.get_from_short('p') or { panic('missing') }).name == 'project'
+	assert (nmap.get('fast') or { panic('missing') }).name == 'fast'
+	assert (nmap.get('singleThreaded') or { panic('missing') }).name == 'singleThreaded'
+	assert (nmap.get('checkers') or { panic('missing') }).name == 'checkers'
+	assert (nmap.get('erasableSyntaxOnly') or { panic('missing') }).name == 'erasableSyntaxOnly'
+	assert (nmap.get('isolatedDeclarations') or { panic('missing') }).name == 'isolatedDeclarations'
+	assert (nmap.get_spelling_suggestion('strictNulChecks') or { panic('missing') }).name == 'strictNullChecks'
+}
+
+fn test_cli_parsing_and_build_options() {
+	mut vfs := make_test_vfs('/proj')
+	vfs.set_overlay('/proj/args.rsp', '--strict --target es2022 "src/main.ts"', 1)
+
+	res := parse_command_line(['--noEmit', '--checkers', '4', '--fast', '@args.rsp', '-d',
+		'--lib', 'es2022,dom'], vfs, '/proj')
+	assert res.errors.len == 0
+	assert res.compiler_options.no_emit.is_true()
+	assert (res.compiler_options.checkers or { 0 }) == 4
+	assert res.compiler_options.fast.is_true()
+	assert res.compiler_options.strict.is_true()
+	assert res.compiler_options.target == .es2022
+	assert res.compiler_options.declaration.is_true()
+	assert res.file_names == ['src/main.ts']
+	assert (res.compiler_options.lib or { []string{} }) == ['lib.es2022.d.ts', 'lib.dom.d.ts']
+
+	bres := parse_build_command_line(['-b', '--verbose', '--builders', '2', 'packages/a'],
+		vfs, '/proj')
+	assert bres.errors.len == 0
+	assert bres.build_options.verbose.is_true()
+	assert (bres.build_options.builders or { 0 }) == 2
+	assert bres.projects == ['packages/a']
+}
+
+fn test_tsconfig_extends_chain_globs_and_composite() {
+	mut vfs := make_test_vfs('/ws')
+	vfs.set_overlay('/ws/tsconfig.base.json', '{
+		"compilerOptions": {
+			"strict": true,
+			"target": "es2022",
+			"module": "nodenext",
+			"paths": { "@app/*": ["./src/*"] }
+		},
+		"exclude": ["**/*.spec.ts"]
+	}', 1)
+	vfs.set_overlay('/ws/packages/core/node_modules/@my/preset/tsconfig.json', '{
+		"compilerOptions": {
+			"composite": true,
+			"declarationMap": true
+		}
+	}', 1)
+	vfs.set_overlay('/ws/packages/core/tsconfig.json', '{
+		"extends": ["../../tsconfig.base.json", "@my/preset"],
+		"compilerOptions": {
+			"outDir": "\${configDir}/dist",
+			"rootDir": "\${configDir}/src"
+		},
+		"include": ["src/**/*"],
+		"references": [{ "path": "../shared" }]
+	}', 1)
+	vfs.set_overlay('/ws/packages/core/src/index.ts', 'export const a = 1;', 1)
+	vfs.set_overlay('/ws/packages/core/src/util.ts', 'export const b = 2;', 1)
+	vfs.set_overlay('/ws/packages/core/src/util.spec.ts', 'export const t = 3;', 1)
+	vfs.set_overlay('/ws/packages/core/dist/index.js', 'export const a = 1;', 1)
+
+	cache := new_extended_config_cache()
+	parsed := parse_tsconfig('/ws/packages/core/tsconfig.json', vfs, '/ws', none, cache)
+	assert parsed.errors.len == 0
+	assert parsed.compiler_options.composite.is_true()
+	assert parsed.compiler_options.declaration.is_true()
+	assert parsed.compiler_options.incremental.is_true()
+	assert parsed.compiler_options.strict.is_true()
+	assert parsed.compiler_options.target == .es2022
+	assert parsed.compiler_options.module == .nodenext
+	assert parsed.compiler_options.out_dir == '/ws/packages/core/dist'
+	assert parsed.compiler_options.root_dir == '/ws/packages/core/src'
+	assert parsed.compiler_options.paths_base_path == '/ws'
+	assert parsed.project_references.len == 1
+	assert parsed.project_references[0].path == '/ws/packages/shared'
+	assert parsed.file_names == ['/ws/packages/core/src/index.ts', '/ws/packages/core/src/util.ts']
+
+	// Composite disabling declaration/incremental must error
+	bad := parse_tsconfig_from_text('/ws/bad.json', '{
+		"compilerOptions": { "composite": true, "declaration": false, "incremental": false }
+	}', vfs, '/ws', none, none)
+	assert bad.errors.any(it.code == 6304)
+	assert bad.errors.any(it.code == 6379)
+}
+
+fn test_tsconfig_circular_extends() {
+	mut vfs := make_test_vfs('/circ')
+	vfs.set_overlay('/circ/a.json', '{ "extends": "./b.json" }', 1)
+	vfs.set_overlay('/circ/b.json', '{ "extends": "./a.json" }', 1)
+	parsed := parse_tsconfig('/circ/a.json', vfs, '/circ', none, none)
+	assert parsed.errors.any(it.code == 18000)
+}
+
+fn test_package_json_and_semver_types_versions() {
+	raw := '{
+		"name": "@acme/pkg",
+		"version": "1.2.3",
+		"type": "module",
+		"exports": {
+			".": {
+				"types": "./dist/index.d.ts",
+				"import": "./dist/index.mjs"
+			},
+			"./sub/*": "./dist/sub/*.js"
+		},
+		"imports": {
+			"#internal/*": "./src/internal/*.ts"
+		},
+		"typesVersions": {
+			">=5.0": {
+				"*": ["ts5/*"]
+			}
+		}
+	}'
+	fields, ok := parse_package_json(raw)
+	assert ok
+	assert fields.name.value == '@acme/pkg'
+	assert fields.pkg_type.value == 'module'
+	assert classify_exports_or_imports(&fields.exports) == .subpaths
+	assert classify_exports_or_imports(&fields.imports) == .imports
+
+	mut pkg := PackageJson{
+		fields: fields
+		parseable: true
+	}
+	mut tr := []TraceEntry{}
+	vp := pkg.get_version_paths(mut tr, false)
+	assert vp.exists
+	assert (vp.paths.get('*') or { []string{} }) == ['ts5/*']
+}
+
+fn test_resolver_node16_nodenext_bundler_exports_imports_paths() {
+	mut vfs := make_test_vfs('/app')
+	vfs.set_overlay('/app/package.json', '{
+		"name": "my-app",
+		"version": "1.0.0",
+		"type": "module",
+		"imports": {
+			"#utils/*": "./src/utils/*.ts"
+		},
+		"exports": {
+			".": "./src/index.ts"
+		}
+	}', 1)
+	vfs.set_overlay('/app/src/index.ts', 'export const x = 1;', 1)
+	vfs.set_overlay('/app/src/helper.ts', 'export const h = 2;', 1)
+	vfs.set_overlay('/app/src/utils/fmt.ts', 'export const fmt = 3;', 1)
+	vfs.set_overlay('/app/src/shared/core.ts', 'export const c = 4;', 1)
+	vfs.set_overlay('/app/node_modules/cool-lib/package.json', '{
+		"name": "cool-lib",
+		"version": "2.0.0",
+		"exports": {
+			".": {
+				"types@>=6.0": "./dist/ts7.d.ts",
+				"types": "./dist/index.d.ts",
+				"import": "./dist/index.mjs",
+				"require": "./dist/index.cjs"
+			},
+			"./feature/*": {
+				"types": "./dist/features/*.d.ts",
+				"default": "./dist/features/*.js"
+			},
+			"./blocked": null
+		}
+	}', 1)
+	vfs.set_overlay('/app/node_modules/cool-lib/dist/ts7.d.ts', 'export declare const v: number;',
+		1)
+	vfs.set_overlay('/app/node_modules/cool-lib/dist/index.d.ts', 'export declare const old: number;',
+		1)
+	vfs.set_overlay('/app/node_modules/cool-lib/dist/features/auth.d.ts', 'export declare const auth: boolean;',
+		1)
+	vfs.set_overlay('/app/node_modules/@types/legacy/package.json', '{
+		"name": "@types/legacy",
+		"version": "1.0.0"
+	}', 1)
+	vfs.set_overlay('/app/node_modules/@types/legacy/index.d.ts', 'export declare const legacy: string;',
+		1)
+
+	mut paths := OrderedPaths{}
+	paths.set('@shared/*', ['./src/shared/*'])
+
+	opts := CompilerOptions{
+		module: .nodenext
+		module_resolution: .nodenext
+		paths: paths
+		paths_base_path: '/app'
+		allow_importing_ts_extensions: .ts_true
+		no_emit: .ts_true
+	}
+	mut resolver := new_module_resolver(vfs, '/app', opts)
+
+	// 1. Relative ESM .js -> .ts replacement
+	r1, _ := resolver.resolve_module_name('./helper.js', '/app/src/index.ts', .esnext, none)
+	assert r1.resolved_file_name == '/app/src/helper.ts'
+
+	// 2. #imports subpath pattern
+	r2, _ := resolver.resolve_module_name('#utils/fmt', '/app/src/index.ts', .esnext, none)
+	assert r2.resolved_file_name == '/app/src/utils/fmt.ts'
+
+	// 3. Conditional exports with versioned types@>=6.0
+	r3, _ := resolver.resolve_module_name('cool-lib', '/app/src/index.ts', .esnext, none)
+	assert r3.resolved_file_name == '/app/node_modules/cool-lib/dist/ts7.d.ts'
+	assert r3.package_id.name == 'cool-lib'
+
+	// 4. Subpath exports pattern
+	r4, _ := resolver.resolve_module_name('cool-lib/feature/auth', '/app/src/index.ts', .esnext,
+		none)
+	assert r4.resolved_file_name == '/app/node_modules/cool-lib/dist/features/auth.d.ts'
+
+	// 5. Blocked export ("./blocked": null)
+	r5, _ := resolver.resolve_module_name('cool-lib/blocked', '/app/src/index.ts', .esnext,
+		none)
+	assert !r5.is_resolved()
+
+	// 6. tsconfig paths (nodenext ESM requires extension, bundler allows extensionless)
+	r6, _ := resolver.resolve_module_name('@shared/core.js', '/app/src/index.ts', .esnext, none)
+	assert r6.resolved_file_name == '/app/src/shared/core.ts'
+
+	mut bundler_opts := opts.clone()
+	bundler_opts.module = .esnext
+	bundler_opts.module_resolution = .bundler
+	mut bundler_res := new_module_resolver(vfs, '/app', bundler_opts)
+	r6_bundler, _ := bundler_res.resolve_module_name('@shared/core', '/app/src/index.ts', .esnext,
+		none)
+	assert r6_bundler.resolved_file_name == '/app/src/shared/core.ts'
+
+	// 7. @types fallback
+	r7, _ := resolver.resolve_module_name('legacy', '/app/src/index.ts', .esnext, none)
+	assert r7.resolved_file_name == '/app/node_modules/@types/legacy/index.d.ts'
+
+	// 8. Self-name reference
+	r8, _ := resolver.resolve_module_name('my-app', '/app/src/helper.ts', .esnext, none)
+	assert r8.resolved_file_name == '/app/src/index.ts'
+}
+
+fn test_resolver_classic_and_node10_fallback() {
+	mut vfs := make_test_vfs('/legacy')
+	vfs.set_overlay('/legacy/a/b/c.ts', 'export const c = 1;', 1)
+	vfs.set_overlay('/legacy/a/shared.ts', 'export const s = 2;', 1)
+	vfs.set_overlay('/legacy/node_modules/oldpkg/package.json', '{
+		"name": "oldpkg",
+		"main": "lib/entry.js",
+		"exports": { ".": "./esm/ignored.js" }
+	}', 1)
+	vfs.set_overlay('/legacy/node_modules/oldpkg/lib/entry.d.ts', 'export declare const x: number;',
+		1)
+
+	mut classic_res := new_module_resolver(vfs, '/legacy', CompilerOptions{
+		module_resolution: .classic
+	})
+	rc, _ := classic_res.resolve_module_name('shared', '/legacy/a/b/c.ts', .none_, none)
+	assert rc.resolved_file_name == '/legacy/a/shared.ts'
+
+	mut node10_res := new_module_resolver(vfs, '/legacy', CompilerOptions{
+		module_resolution: .node10
+	})
+	rn, _ := node10_res.resolve_module_name('oldpkg', '/legacy/a/b/c.ts', .commonjs, none)
+	assert rn.resolved_file_name == '/legacy/node_modules/oldpkg/lib/entry.d.ts'
+}
+
+fn test_module_specifiers_generation() {
+	mut vfs := make_test_vfs('/spec')
+	vfs.set_overlay('/spec/src/index.ts', '', 1)
+	vfs.set_overlay('/spec/src/features/user.ts', '', 1)
+	vfs.set_overlay('/spec/node_modules/@types/lodash/index.d.ts', '', 1)
+	vfs.set_overlay('/spec/node_modules/pkg/package.json', '{
+		"name": "pkg",
+		"exports": {
+			"./sub": {
+				"types": "./dist/sub.d.ts",
+				"import": "./dist/sub.mjs"
+			}
+		}
+	}', 1)
+	vfs.set_overlay('/spec/node_modules/pkg/dist/sub.d.ts', '', 1)
+
+	mut paths := OrderedPaths{}
+	paths.set('@feat/*', ['./src/features/*'])
+	opts := CompilerOptions{
+		module: .esnext
+		module_resolution: .bundler
+		paths: paths
+		paths_base_path: '/spec'
+	}
+	mut host := new_specifier_host(vfs, '/spec', opts)
+	importing := SourceFileSpecifierInfo{
+		file_name: '/spec/src/index.ts'
+	}
+
+	s1 := get_module_specifier(&opts, mut host, importing, '/spec/src/index.ts', '', '/spec/src/features/user.ts',
+		ModuleSpecifierOptions{})
+	assert s1 == '@feat/user' || s1 == './features/user'
+
+	specs, kind := get_module_specifiers_for_file(importing, '/spec/src/features/user.ts',
+		&opts, mut host, UserPreferences{
+		import_module_specifier_preference: .non_relative
+	}, ModuleSpecifierOptions{})
+	assert kind == .paths
+	assert specs == ['@feat/user']
+
+	s_types := get_module_specifier(&opts, mut host, importing, '/spec/src/index.ts', '',
+		'/spec/node_modules/@types/lodash/index.d.ts', ModuleSpecifierOptions{})
+	assert s_types == 'lodash'
+
+	s_exp := get_module_specifier(&opts, mut host, importing, '/spec/src/index.ts', '',
+		'/spec/node_modules/pkg/dist/sub.d.ts', ModuleSpecifierOptions{})
+	assert s_exp == 'pkg/sub'
+}
+
+fn test_concurrent_resolver_race_free() {
+	mut vfs := make_test_vfs('/conc')
+	vfs.set_overlay('/conc/node_modules/dep/package.json', '{
+		"name": "dep",
+		"version": "1.0.0",
+		"exports": { ".": "./index.d.ts" }
+	}', 1)
+	vfs.set_overlay('/conc/node_modules/dep/index.d.ts', 'export const x: number;', 1)
+	vfs.set_overlay('/conc/src/a.ts', '', 1)
+
+	mut resolver := new_module_resolver(vfs, '/conc', CompilerOptions{
+		module: .nodenext
+		module_resolution: .nodenext
+	})
+
+	mut wg := sync.new_waitgroup()
+	for _ in 0 .. 8 {
+		wg.add(1)
+		spawn fn (mut r ModuleResolver, mut w sync.WaitGroup) {
+			defer {
+				w.done()
+			}
+			for _ in 0 .. 50 {
+				res, _ := r.resolve_module_name('dep', '/conc/src/a.ts', .esnext, none)
+				assert res.resolved_file_name == '/conc/node_modules/dep/index.d.ts'
+			}
+		}(mut resolver, mut wg)
+	}
+	wg.wait()
+}
+
+fn test_tsconfig_validation_and_jsconfig_defaults() {
+	mut vfs := make_test_vfs('/val')
+	vfs.set_overlay('/val/src/a.js', 'export const a = 1;', 1)
+	js_cfg := parse_tsconfig_from_text('/val/jsconfig.json', '{}', vfs, '/val', none,
+		none)
+	assert js_cfg.errors.len == 0
+	assert js_cfg.compiler_options.get_allow_js()
+	assert (js_cfg.compiler_options.max_node_module_js_depth or { 0 }) == 2
+	assert js_cfg.compiler_options.skip_lib_check.is_true()
+	assert js_cfg.compiler_options.no_emit.is_true()
+	assert js_cfg.type_acquisition.enable.is_true()
+
+	// Invalid option combinations
+	bad1 := parse_tsconfig_from_text('/val/bad1.json', '{
+		"compilerOptions": {
+			"strict": false,
+			"exactOptionalPropertyTypes": true,
+			"isolatedDeclarations": true,
+			"allowJs": true,
+			"allowImportingTsExtensions": true,
+			"paths": {
+				"a/*/*": ["./src/*"],
+				"b/*": [],
+				"c/*": ["src/*"]
+			}
+		},
+		"include": ["src/**", "a/**/.."],
+		"files": []
+	}', vfs, '/val', none, none)
+	assert bad1.errors.any(it.code == 5052)
+	assert bad1.errors.any(it.code == 5053)
+	assert bad1.errors.any(it.code == 5069)
+	assert bad1.errors.any(it.code == 5096)
+	assert bad1.errors.any(it.code == 5061)
+	assert bad1.errors.any(it.code == 5066)
+	assert bad1.errors.any(it.code == 5090)
+	assert bad1.errors.any(it.code == 5010)
+	assert bad1.errors.any(it.code == 5065)
+	assert bad1.errors.any(it.code == 18002)
+
+	// extends via package.json "tsconfig" field
+	vfs.set_overlay('/val/node_modules/cfg-pkg/package.json', '{"name":"cfg-pkg","tsconfig":"./base.tsconfig.json"}',
+		1)
+	vfs.set_overlay('/val/node_modules/cfg-pkg/base.tsconfig.json', '{"compilerOptions":{"noUncheckedIndexedAccess":true}}',
+		1)
+	ext_cfg := parse_tsconfig_from_text('/val/tsconfig.json', '{"extends":"cfg-pkg","files":["src/a.js"]}',
+		vfs, '/val', none, none)
+	assert ext_cfg.compiler_options.no_unchecked_indexed_access.is_true()
+}
+
+fn test_resolver_custom_conditions_types_versions_suffixes_and_typeref() {
+	mut vfs := make_test_vfs('/adv')
+	vfs.set_overlay('/adv/src/app.ts', '', 1)
+	vfs.set_overlay('/adv/src/btn.ios.ts', 'export const ios = true;', 1)
+	vfs.set_overlay('/adv/node_modules/cond-pkg/package.json', '{
+		"name": "cond-pkg",
+		"exports": {
+			".": {
+				"my-custom": "./src/custom.ts",
+				"default": "./dist/index.js"
+			}
+		}
+	}', 1)
+	vfs.set_overlay('/adv/node_modules/cond-pkg/src/custom.ts', 'export const c = 1;', 1)
+	vfs.set_overlay('/adv/node_modules/tv-pkg/package.json', '{
+		"name": "tv-pkg",
+		"typesVersions": {
+			">=5.0": {
+				"*": ["ts5/*"]
+			}
+		}
+	}', 1)
+	vfs.set_overlay('/adv/node_modules/tv-pkg/ts5/sub.d.ts', 'export declare const sub: number;',
+		1)
+	vfs.set_overlay('/adv/node_modules/@types/node/index.d.ts', 'declare module "fs" {}',
+		1)
+	vfs.set_overlay('/adv/node_modules/@types/skip-me/package.json', '{"name":"@types/skip-me","typings":null}',
+		1)
+
+	opts := CompilerOptions{
+		module: .esnext
+		module_resolution: .bundler
+		custom_conditions: ['my-custom']
+		module_suffixes: ['.ios', '']
+		trace_resolution: .ts_true
+		types: ['*']
+	}
+	mut resolver := new_module_resolver(vfs, '/adv', opts)
+
+	rc, tr := resolver.resolve_module_name('cond-pkg', '/adv/src/app.ts', .esnext, none)
+	assert rc.resolved_file_name == '/adv/node_modules/cond-pkg/src/custom.ts'
+	assert tr.len > 0
+
+	rs, _ := resolver.resolve_module_name('./btn', '/adv/src/app.ts', .esnext, none)
+	assert rs.resolved_file_name == '/adv/src/btn.ios.ts'
+
+	rtv, _ := resolver.resolve_module_name('tv-pkg/sub', '/adv/src/app.ts', .esnext, none)
+	assert rtv.resolved_file_name == '/adv/node_modules/tv-pkg/ts5/sub.d.ts'
+
+	trd, _ := resolver.resolve_type_reference_directive('node', '/adv/src/app.ts', .none_,
+		none)
+	assert trd.is_resolved()
+	assert trd.resolved_file_name == '/adv/node_modules/@types/node/index.d.ts'
+
+	auto_types := get_automatic_type_directive_names(&opts, vfs, '/adv')
+	assert 'node' in auto_types
+	assert 'skip-me' !in auto_types
+}
+
