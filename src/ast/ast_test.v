@@ -1,0 +1,96 @@
+module ast
+
+import diag
+import mem
+
+fn test_node_header_size_and_syntax_kind_count() {
+	assert sizeof(mem.NodeHeader) == 24
+	assert syntax_kind_count == 351
+	assert int(SyntaxKind.end_of_file) == 1
+	assert int(SyntaxKind.identifier) == 79
+	assert int(SyntaxKind.defer_keyword) == 166
+	assert int(SyntaxKind.source_file) == 307
+	assert int(SyntaxKind.not_emitted_type_element) == 350
+}
+
+fn test_ast_tree_slot_layout_and_typed_views() {
+	mut atoms := mem.new_atom_table()
+	mut tree := new_ast_tree(256, atoms)
+	mut f := new_node_factory(&tree, true)
+
+	// NodeListId 0 = nil, 1 = empty
+	assert tree.list_len(mem.nil_node_list_id) == 0
+	assert tree.list_len(mem.empty_node_list_id) == 0
+	empty_list := f.new_node_list([]mem.NodeId{}, -1, -1)
+	assert empty_list == mem.empty_node_list_id
+
+	// Build: function foo(x: number): number { return x; }
+	fn_name := f.new_identifier_str('foo', 9, 12, nf_none)
+	p_name := f.new_identifier_str('x', 13, 14, nf_none)
+	p_type := f.new_token(.number_keyword, 16, 22, nf_none)
+	param := f.new_parameter_declaration(mem.nil_node_list_id, mem.nil_node_id, p_name, mem.nil_node_id,
+		p_type, mem.nil_node_id, 13, 22, nf_none)
+	params := f.new_node_list([param], 13, 22)
+	ret_type := f.new_token(.number_keyword, 25, 31, nf_none)
+	ret_expr := f.new_identifier_str('x', 41, 42, nf_none)
+	ret_stmt := f.alloc(.return_statement, nb_none, nf_none, 34, 43)
+	tree.set_field(ret_stmt, slot_expression[..], u32(ret_expr))
+	f.set_parent_if_needed(ret_expr, ret_stmt)
+
+	stmts := f.new_node_list([ret_stmt], 34, 43)
+	body := f.new_block(stmts, false, 32, 45, nf_none)
+	fn_decl := f.new_function_declaration(mem.nil_node_list_id, mem.nil_node_id, fn_name,
+		mem.nil_node_list_id, params, ret_type, body, 0, 45, nf_none)
+	eof := f.new_token(.end_of_file, 45, 45, nf_none)
+	sf_stmts := f.new_node_list([fn_decl], 0, 45)
+	sf_node := f.new_source_file(sf_stmts, eof, 0, 45, nf_none)
+
+	// Verify typed accessors
+	id_view := tree.as_identifier(fn_name)
+	assert id_view.text == 'foo'
+	assert id_view.pos == 9
+	assert id_view.end == 12
+
+	fn_view := tree.as_function_decl(fn_decl)
+	assert fn_view.name == fn_name
+	assert fn_view.parameters == params
+	assert fn_view.return_type == ret_type
+	assert fn_view.body == body
+	assert tree.parent(fn_name) == fn_decl
+	assert tree.parent(param) == fn_decl
+
+	sf_view := tree.as_source_file(sf_node)
+	assert sf_view.statements == sf_stmts
+	assert sf_view.end_of_file_token == eof
+	assert tree.list_len(sf_stmts) == 1
+	assert tree.list_at(sf_stmts, 0) == fn_decl
+
+	// Visitor / collect_children
+	children := collect_children(&tree, fn_decl)
+	assert children.len == 4
+	assert children[0] == fn_name
+	assert children[1] == param
+	assert children[2] == ret_type
+	assert children[3] == body
+	assert count_subtree_nodes(&tree, sf_node) == 11
+
+	// Freeze enforces immutability
+	mut sf := SourceFileData{
+		file_id: mem.FileId(1)
+		file_name: 'test.ts'
+		path: 'test.ts'
+		text: 'function foo(x: number): number { return x; }'
+		line_map: diag.new_line_map('function foo(x: number): number { return x; }')
+		root: sf_node
+		script_kind: .ts
+		language_variant: .standard
+		tree: tree
+	}
+	sf.freeze()
+	assert sf.is_frozen()
+	assert sf.as_function_decl(fn_decl).name == fn_name
+	assert sf.as_identifier(fn_name).text == 'foo'
+
+	sf.free()
+	atoms.free()
+}

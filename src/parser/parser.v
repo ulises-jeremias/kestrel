@@ -1,0 +1,1051 @@
+module parser
+
+import ast
+import diag
+import mem
+import scanner
+
+pub const max_parse_depth = 1000
+
+pub enum ParsingContext as int {
+	source_elements           = 0
+	block_statements          = 1
+	switch_clauses            = 2
+	switch_clause_statements  = 3
+	type_members              = 4
+	class_members             = 5
+	enum_members              = 6
+	heritage_clause_element   = 7
+	variable_declarations     = 8
+	object_binding_elements   = 9
+	array_binding_elements    = 10
+	argument_expressions      = 11
+	object_literal_members    = 12
+	jsx_attributes            = 13
+	jsx_children              = 14
+	array_literal_members     = 15
+	parameters                = 16
+	jsdoc_parameters          = 17
+	rest_properties           = 18
+	type_parameters           = 19
+	type_arguments            = 20
+	tuple_element_types       = 21
+	heritage_clauses          = 22
+	import_or_export_specifiers = 23
+	import_attributes         = 24
+	jsdoc_comment             = 25
+	count                     = 26
+}
+
+struct ParserSnapshot {
+	scanner_state            scanner.ScannerMark
+	token                    ast.SyntaxKind
+	context_flags            ast.NodeFlags
+	parsing_contexts         u32
+	diag_len                 int
+	js_diag_len              int
+	jsdoc_diag_len           int
+	has_parse_error          bool
+	identifier_count         int
+	has_arguments_identifier bool
+}
+
+pub struct Parser {
+pub mut:
+	sc                         scanner.Scanner
+	tree                       ast.AstTree
+	factory                    ast.NodeFactory
+	opts                       ast.SourceFileParseOptions
+	source_text                string
+	script_kind                ast.ScriptKind
+	language_variant           ast.LanguageVariant
+	diagnostics                []diag.Diagnostic
+	js_diagnostics             []diag.Diagnostic
+	jsdoc_diagnostics          []diag.Diagnostic
+	token                      ast.SyntaxKind
+	source_flags               ast.NodeFlags
+	context_flags              ast.NodeFlags
+	parsing_contexts           u32
+	statement_has_await_ident  bool
+	has_deprecated_tag         bool
+	has_parse_error            bool
+	identifier_count           int
+	identifiers                []mem.AtomId
+	imports                    []mem.NodeId
+	module_augmentations       []mem.NodeId
+	ambient_module_names       []string
+	jsdoc_cache                map[u32][]mem.NodeId
+	has_decorated_parameter    bool
+	has_enum_declaration       bool
+	export_statements          int
+	has_arguments_identifier   bool
+	not_parenthesized_arrow    map[int]bool
+	parse_depth                int
+	cancel_token               &mem.CancelToken = unsafe { nil }
+	cancelled                  bool
+}
+
+pub fn parse_source_file(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind) ast.SourceFileData {
+	return parse_source_file_with(opts, source_text, script_kind, unsafe { nil }, unsafe { nil })
+}
+
+pub fn parse_json_source_file(opts ast.SourceFileParseOptions, source_text string) ast.SourceFileData {
+	return parse_source_file_with(opts, source_text, .json, unsafe { nil }, unsafe { nil })
+}
+
+pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) ast.SourceFileData {
+	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
+	variant := ast.get_language_variant(script_kind)
+	est_words := if source_text.len > 1024 { source_text.len / 2 } else { 512 }
+	mut p := Parser{
+		sc: scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
+		tree: ast.new_ast_tree(est_words, eff_atoms)
+		opts: opts
+		source_text: source_text
+		script_kind: script_kind
+		language_variant: variant
+		cancel_token: unsafe { cancel }
+	}
+	p.factory = ast.new_node_factory(&p.tree, true)
+	p.initialize_source_flags()
+
+	// Forward scanner errors into parser diagnostics
+	// (Scanner errors are also checked directly via token_flags & custom error handling)
+	p.next_token()
+
+	mut sf := if script_kind == .json {
+		p.parse_json_text()
+	} else {
+		p.parse_source_file_worker()
+	}
+	p.sc.free()
+	sf.freeze()
+	return sf
+}
+
+fn (mut p Parser) initialize_source_flags() {
+	mut sf_flags := ast.nf_none
+	if p.script_kind == .js || p.script_kind == .jsx {
+		sf_flags |= ast.nf_java_script_file
+	}
+	if p.script_kind == .json {
+		sf_flags |= ast.nf_json_file
+	}
+	if is_declaration_file_name(p.opts.file_name) {
+		sf_flags |= ast.nf_ambient
+	}
+	p.source_flags = sf_flags
+	p.context_flags = sf_flags
+}
+
+fn is_declaration_file_name(name string) bool {
+	lower := name.to_lower()
+	return lower.ends_with('.d.ts') || lower.ends_with('.d.mts') || lower.ends_with('.d.cts')
+}
+
+@[inline]
+fn (p &Parser) is_js() bool {
+	return p.script_kind == .js || p.script_kind == .jsx
+}
+
+@[inline]
+fn (p &Parser) is_declaration_file() bool {
+	return (p.source_flags & ast.nf_ambient) != 0 && p.script_kind != .json
+}
+
+@[inline]
+fn (p &Parser) in_context(flags ast.NodeFlags) bool {
+	return (p.context_flags & flags) != 0
+}
+
+@[inline]
+fn (mut p Parser) set_context_flag(val bool, flag ast.NodeFlags) ast.NodeFlags {
+	saved := p.context_flags
+	if val {
+		p.context_flags |= flag
+	} else {
+		p.context_flags &= ~flag
+	}
+	return saved
+}
+
+@[inline]
+fn (mut p Parser) set_parsing_context(ctx ParsingContext, on bool) {
+	mask := u32(1) << u32(ctx)
+	if on {
+		p.parsing_contexts |= mask
+	} else {
+		p.parsing_contexts &= ~mask
+	}
+}
+
+@[inline]
+fn (p &Parser) in_parsing_context(ctx ParsingContext) bool {
+	return (p.parsing_contexts & (u32(1) << u32(ctx))) != 0
+}
+
+@[inline]
+fn (mut p Parser) check_cancelled_and_depth() bool {
+	if !isnil(p.cancel_token) && p.cancel_token.is_cancelled() {
+		p.cancelled = true
+		return true
+	}
+	if p.parse_depth >= max_parse_depth {
+		p.parse_error_at_current_token(2859, 'Maximum parse recursion depth exceeded')
+		return true
+	}
+	return false
+}
+
+@[inline]
+fn (mut p Parser) enter_depth() bool {
+	if p.check_cancelled_and_depth() {
+		return false
+	}
+	p.parse_depth++
+	return true
+}
+
+@[inline]
+fn (mut p Parser) exit_depth() {
+	if p.parse_depth > 0 {
+		p.parse_depth--
+	}
+}
+
+// ── Snapshot / Lookahead / Speculation ────────────────────────────────────────
+
+fn (mut p Parser) save_snapshot() ParserSnapshot {
+	return ParserSnapshot{
+		scanner_state: p.sc.mark()
+		token: p.token
+		context_flags: p.context_flags
+		parsing_contexts: p.parsing_contexts
+		diag_len: p.diagnostics.len
+		js_diag_len: p.js_diagnostics.len
+		jsdoc_diag_len: p.jsdoc_diagnostics.len
+		has_parse_error: p.has_parse_error
+		identifier_count: p.identifier_count
+		has_arguments_identifier: p.has_arguments_identifier
+	}
+}
+
+fn (mut p Parser) restore_snapshot(snap ParserSnapshot) {
+	p.sc.rewind(snap.scanner_state)
+	p.token = snap.token
+	p.context_flags = snap.context_flags
+	p.parsing_contexts = snap.parsing_contexts
+	if p.diagnostics.len > snap.diag_len {
+		p.diagnostics.trim(snap.diag_len)
+	}
+	if p.js_diagnostics.len > snap.js_diag_len {
+		p.js_diagnostics.trim(snap.js_diag_len)
+	}
+	if p.jsdoc_diagnostics.len > snap.jsdoc_diag_len {
+		p.jsdoc_diagnostics.trim(snap.jsdoc_diag_len)
+	}
+	p.has_parse_error = snap.has_parse_error
+	p.identifier_count = snap.identifier_count
+	p.has_arguments_identifier = snap.has_arguments_identifier
+}
+
+fn (mut p Parser) look_ahead_bool(pred fn (mut Parser) bool) bool {
+	snap := p.save_snapshot()
+	res := pred(mut p)
+	p.restore_snapshot(snap)
+	return res
+}
+
+fn (mut p Parser) try_parse_bool(pred fn (mut Parser) bool) bool {
+	snap := p.save_snapshot()
+	res := pred(mut p)
+	if !res {
+		p.restore_snapshot(snap)
+	}
+	return res
+}
+
+fn (mut p Parser) try_parse_node(parse_fn fn (mut Parser) mem.NodeId) mem.NodeId {
+	snap := p.save_snapshot()
+	node := parse_fn(mut p)
+	if node == mem.nil_node_id || p.diagnostics.len > snap.diag_len {
+		p.restore_snapshot(snap)
+		return mem.nil_node_id
+	}
+	return node
+}
+
+// ── Token Movement & Positions ────────────────────────────────────────────────
+
+@[inline]
+fn (mut p Parser) next_token() ast.SyntaxKind {
+	p.token = p.sc.scan()
+	if (p.sc.token_flags() & ast.tok_preceding_jsdoc_with_deprecated) != 0 {
+		p.has_deprecated_tag = true
+	}
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) next_token_in_type_args() ast.SyntaxKind {
+	if p.token == .greater_than_greater_than_token
+		|| p.token == .greater_than_greater_than_greater_than_token
+		|| p.token == .greater_than_equals_token
+		|| p.token == .greater_than_greater_than_equals_token
+		|| p.token == .greater_than_greater_than_greater_than_equals_token {
+		p.sc.re_scan_greater_token()
+		p.token = p.sc.token()
+	}
+	return p.next_token()
+}
+
+@[inline]
+fn (mut p Parser) re_scan_greater_token() ast.SyntaxKind {
+	p.token = p.sc.re_scan_greater_token()
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) re_scan_slash_token(report_errors bool) ast.SyntaxKind {
+	p.token = p.sc.re_scan_slash_token(report_errors)
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) re_scan_template_token(is_tagged bool) ast.SyntaxKind {
+	p.token = p.sc.re_scan_template_token(is_tagged)
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) re_scan_less_than_token() ast.SyntaxKind {
+	p.token = p.sc.re_scan_less_than_token()
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) re_scan_asterisk_equals_token() ast.SyntaxKind {
+	p.token = p.sc.re_scan_asterisk_equals_token()
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) re_scan_hash_token() ast.SyntaxKind {
+	p.token = p.sc.re_scan_hash_token()
+	return p.token
+}
+
+@[inline]
+fn (mut p Parser) re_scan_question_token() ast.SyntaxKind {
+	p.token = p.sc.re_scan_question_token()
+	return p.token
+}
+
+@[inline]
+fn (p &Parser) node_pos() i32 {
+	return i32(p.sc.token_full_start())
+}
+
+@[inline]
+fn (p &Parser) token_pos() i32 {
+	return i32(p.sc.token_start())
+}
+
+@[inline]
+fn (mut p Parser) finish_node(id mem.NodeId, pos i32) mem.NodeId {
+	if id == mem.nil_node_id {
+		return id
+	}
+	end := i32(p.sc.token_full_start())
+	eff_end := if end < pos { pos } else { end }
+	p.tree.set_loc(id, pos, eff_end)
+	mut f := p.context_flags & ast.nf_context_flags
+	if p.has_parse_error {
+		f |= ast.nf_this_node_has_error
+		p.has_parse_error = false
+	}
+	if f != 0 {
+		p.tree.add_flags(id, f)
+	}
+	return id
+}
+
+@[inline]
+fn (mut p Parser) finish_node_with_end(id mem.NodeId, pos i32, end i32) mem.NodeId {
+	if id == mem.nil_node_id {
+		return id
+	}
+	p.tree.set_loc(id, pos, end)
+	mut f := p.context_flags & ast.nf_context_flags
+	if p.has_parse_error {
+		f |= ast.nf_this_node_has_error
+		p.has_parse_error = false
+	}
+	if f != 0 {
+		p.tree.add_flags(id, f)
+	}
+	return id
+}
+
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+fn (mut p Parser) parse_error_at(start int, length int, code u32, args ...string) {
+	p.has_parse_error = true
+	d := diag.new_diagnostic_by_code(mem.FileId(0), p.opts.file_name, i32(start), i32(length),
+		code, ...args)
+	p.diagnostics << d
+}
+
+fn (mut p Parser) parse_error_at_current_token(code u32, args ...string) {
+	start := p.sc.token_start()
+	len := p.sc.token_end() - start
+	p.parse_error_at(start, if len > 0 { len } else { 0 }, code, ...args)
+}
+
+fn (mut p Parser) parse_error_at_position(start int, length int, code u32, args ...string) {
+	p.parse_error_at(start, length, code, ...args)
+}
+
+// ── Token Expectations & Helpers ──────────────────────────────────────────────
+
+fn (mut p Parser) parse_optional(kind ast.SyntaxKind) bool {
+	if p.token == kind {
+		p.next_token()
+		return true
+	}
+	return false
+}
+
+fn (mut p Parser) parse_optional_token(kind ast.SyntaxKind) mem.NodeId {
+	if p.token == kind {
+		return p.parse_token_node()
+	}
+	return mem.nil_node_id
+}
+
+fn (mut p Parser) parse_token_node() mem.NodeId {
+	pos := p.node_pos()
+	k := p.token
+	p.next_token()
+	return p.finish_node(p.factory.new_token(k, pos, pos, ast.nf_none), pos)
+}
+
+fn (mut p Parser) create_missing_node(kind ast.SyntaxKind, report_at_current bool, code u32, args ...string) mem.NodeId {
+	if report_at_current {
+		p.parse_error_at_current_token(code, ...args)
+	}
+	pos := p.node_pos()
+	return p.finish_node_with_end(p.factory.new_token(kind, pos, pos, ast.nf_none), pos, pos)
+}
+
+fn (mut p Parser) parse_expected(kind ast.SyntaxKind) bool {
+	if p.token == kind {
+		p.next_token()
+		return true
+	}
+	tok_str := ast.token_to_string(kind)
+	if tok_str.len > 0 {
+		p.parse_error_at_current_token(1005, tok_str)
+	} else {
+		p.parse_error_at_current_token(1005, '${kind}')
+	}
+	return false
+}
+
+fn (mut p Parser) parse_expected_matching(kind ast.SyntaxKind, open_kind ast.SyntaxKind, open_pos i32) bool {
+	if p.token == kind {
+		p.next_token()
+		return true
+	}
+	_ = open_pos
+	tok_str := ast.token_to_string(kind)
+	open_str := ast.token_to_string(open_kind)
+	if tok_str.len > 0 && open_str.len > 0 {
+		p.parse_error_at_current_token(1005, tok_str)
+	} else {
+		p.parse_error_at_current_token(1005, '${kind}')
+	}
+	return false
+}
+
+fn (mut p Parser) parse_expected_token(kind ast.SyntaxKind) mem.NodeId {
+	if p.token == kind {
+		return p.parse_token_node()
+	}
+	tok_str := ast.token_to_string(kind)
+	return p.create_missing_node(kind, true, 1005, tok_str)
+}
+
+@[inline]
+fn (p &Parser) can_parse_semicolon() bool {
+	if p.token == .semicolon_token {
+		return true
+	}
+	return p.token == .close_brace_token || p.token == .end_of_file
+		|| p.sc.has_preceding_line_break()
+}
+
+fn (mut p Parser) parse_semicolon() bool {
+	if p.parse_optional(.semicolon_token) {
+		return true
+	}
+	if !p.can_parse_semicolon() {
+		p.parse_error_at_current_token(1005, ';')
+		return false
+	}
+	return true
+}
+
+fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
+	pos := p.node_pos()
+	if p.token == .identifier || ast.is_contextual_keyword_kind(p.token) {
+		atom := p.sc.token_atom()
+		txt := p.sc.token_value()
+		p.identifier_count++
+		if atom != mem.empty_atom_id {
+			p.identifiers << atom
+		}
+		if txt == 'arguments' {
+			p.has_arguments_identifier = true
+		}
+		has_ext := p.sc.has_extended_unicode_escape()
+		p.next_token()
+		mut flags := ast.nf_none
+		if has_ext {
+			flags |= ast.nf_identifier_has_extended_unicode_escape
+		}
+		id := p.factory.new_identifier(atom, pos, pos, flags)
+		return p.finish_node(id, pos)
+	}
+	// If it's a reserved word, still consume or report missing identifier
+	p.parse_error_at_current_token(code)
+	id := p.factory.new_identifier(mem.empty_atom_id, pos, pos, ast.nf_none)
+	return p.finish_node_with_end(id, pos, pos)
+}
+
+@[inline]
+fn (mut p Parser) parse_identifier() mem.NodeId {
+	return p.parse_identifier_with_error(1003) // Identifier expected.
+}
+
+fn (mut p Parser) parse_identifier_name() mem.NodeId {
+	pos := p.node_pos()
+	if p.token == .identifier || ast.is_keyword_kind(p.token) {
+		mut atom := p.sc.token_atom()
+		if atom == mem.empty_atom_id {
+			atom = p.tree.intern_atom(ast.token_to_string(p.token))
+		}
+		p.identifier_count++
+		p.identifiers << atom
+		p.next_token()
+		id := p.factory.new_identifier(atom, pos, pos, ast.nf_none)
+		return p.finish_node(id, pos)
+	}
+	p.parse_error_at_current_token(1003)
+	id := p.factory.new_identifier(mem.empty_atom_id, pos, pos, ast.nf_none)
+	return p.finish_node_with_end(id, pos, pos)
+}
+
+fn (mut p Parser) parse_private_identifier() mem.NodeId {
+	pos := p.node_pos()
+	if p.token == .private_identifier {
+		atom := p.sc.token_atom()
+		p.identifier_count++
+		p.next_token()
+		id := p.factory.new_private_identifier(atom, pos, pos, ast.nf_none)
+		return p.finish_node(id, pos)
+	}
+	p.parse_error_at_current_token(1003)
+	id := p.factory.new_private_identifier(mem.empty_atom_id, pos, pos, ast.nf_none)
+	return p.finish_node_with_end(id, pos, pos)
+}
+
+@[inline]
+fn (p &Parser) is_identifier() bool {
+	if p.token == .identifier {
+		return true
+	}
+	if p.token == .yield_keyword && !p.in_context(ast.nf_yield_context) {
+		return !p.is_strict_context()
+	}
+	if p.token == .await_keyword && !p.in_context(ast.nf_await_context) {
+		return true
+	}
+	return ast.is_contextual_keyword_kind(p.token)
+}
+
+@[inline]
+fn (p &Parser) is_strict_context() bool {
+	return !p.is_js()
+}
+
+fn (mut p Parser) parse_literal_node(kind ast.SyntaxKind) mem.NodeId {
+	pos := p.node_pos()
+	val := p.sc.token_value()
+	tflags := p.sc.token_flags()
+	p.next_token()
+	id := p.factory.new_literal(kind, val, tflags, pos, pos, ast.nf_none)
+	return p.finish_node(id, pos)
+}
+
+// ── List & Error Recovery ─────────────────────────────────────────────────────
+
+fn (p &Parser) is_list_terminator(ctx ParsingContext) bool {
+	if p.token == .end_of_file {
+		return true
+	}
+	return match ctx {
+		.block_statements, .switch_clauses, .type_members, .class_members, .enum_members,
+		.object_literal_members, .object_binding_elements, .import_or_export_specifiers,
+		.import_attributes {
+			p.token == .close_brace_token
+		}
+		.switch_clause_statements {
+			p.token == .case_keyword || p.token == .default_keyword || p.token == .close_brace_token
+		}
+		.variable_declarations {
+			p.can_parse_semicolon() || p.token == .in_keyword || p.token == .of_keyword
+		}
+		.argument_expressions, .parameters, .jsdoc_parameters {
+			p.token == .close_paren_token
+		}
+		.array_literal_members, .array_binding_elements, .tuple_element_types {
+			p.token == .close_bracket_token
+		}
+		.type_parameters, .type_arguments {
+			p.token == .greater_than_token || p.token == .greater_than_greater_than_token
+				|| p.token == .greater_than_greater_than_greater_than_token
+				|| p.token == .greater_than_equals_token
+		}
+		.heritage_clause_element {
+			p.token == .open_brace_token || p.token == .implements_keyword
+				|| p.token == .extends_keyword
+		}
+		.heritage_clauses {
+			p.token == .open_brace_token
+		}
+		.jsx_attributes {
+			p.token == .greater_than_token || p.token == .slash_token
+		}
+		.jsx_children {
+			p.token == .less_than_slash_token
+		}
+		else {
+			false
+		}
+	}
+}
+
+fn (mut p Parser) is_in_some_parsing_context() bool {
+	for i in 0 .. int(ParsingContext.count) {
+		ctx := unsafe { ParsingContext(i) }
+		if p.in_parsing_context(ctx) && (p.is_list_terminator(ctx) || p.is_list_element(ctx, true)) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bool {
+	return match ctx {
+		.source_elements {
+			!(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword
+				|| p.token == .close_brace_token || p.token == .close_paren_token
+				|| p.token == .close_bracket_token)
+				&& (p.is_start_of_statement() || !in_error_recovery)
+		}
+		.block_statements, .switch_clause_statements {
+			!(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword)
+				&& (p.is_start_of_statement() || !in_error_recovery)
+		}
+		.switch_clauses {
+			p.token == .case_keyword || p.token == .default_keyword
+		}
+		.type_members {
+			p.is_start_of_type_member()
+		}
+		.class_members {
+			p.is_start_of_class_member()
+		}
+		.enum_members {
+			p.token == .identifier || p.token == .string_literal || p.token == .computed_property_name
+				|| p.token == .open_bracket_token || ast.is_keyword_kind(p.token)
+		}
+		.variable_declarations {
+			p.is_identifier() || p.token == .open_brace_token || p.token == .open_bracket_token
+		}
+		.object_binding_elements, .array_binding_elements {
+			p.token == .dot_dot_dot_token || p.is_identifier() || p.token == .open_brace_token
+				|| p.token == .open_bracket_token || p.token == .comma_token
+				|| p.token == .string_literal || p.token == .numeric_literal
+		}
+		.parameters {
+			p.token == .dot_dot_dot_token || p.token == .at_token || p.is_identifier()
+				|| p.token == .open_brace_token || p.token == .open_bracket_token
+				|| p.token == .this_keyword || ast.is_modifier_kind(p.token)
+		}
+		.type_parameters {
+			p.is_identifier() || p.token == .const_keyword || p.token == .in_keyword
+				|| p.token == .out_keyword
+		}
+		.argument_expressions, .array_literal_members {
+			p.is_start_of_expression() || p.token == .dot_dot_dot_token || p.token == .comma_token
+		}
+		.object_literal_members {
+			p.token == .dot_dot_dot_token || p.is_start_of_property_name() || p.token == .asterisk_token
+				|| p.token == .async_keyword || p.token == .get_keyword || p.token == .set_keyword
+		}
+		.type_arguments, .tuple_element_types {
+			p.is_start_of_type(true) || p.token == .dot_dot_dot_token
+		}
+		.heritage_clause_element {
+			p.is_start_of_expression()
+		}
+		.import_or_export_specifiers {
+			p.is_identifier() || ast.is_keyword_kind(p.token) || p.token == .string_literal
+		}
+		.import_attributes {
+			p.is_identifier() || ast.is_keyword_kind(p.token) || p.token == .string_literal
+		}
+		else {
+			false
+		}
+	}
+}
+
+fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.NodeId) mem.NodeListId {
+	pos := p.node_pos()
+	saved := p.parsing_contexts
+	p.set_parsing_context(ctx, true)
+	mut nodes := []mem.NodeId{}
+	for !p.is_list_terminator(ctx) {
+		if p.cancelled {
+			break
+		}
+		if p.is_list_element(ctx, false) {
+			before := p.sc.token_start()
+			elem := parse_elem(mut p)
+			if elem != mem.nil_node_id {
+				nodes << elem
+			}
+			if p.sc.token_start() == before && !p.is_list_terminator(ctx) {
+				p.next_token()
+			}
+			continue
+		}
+		if p.abort_parsing_list_or_move_to_next_token(ctx) {
+			break
+		}
+	}
+	p.parsing_contexts = saved
+	end := i32(p.sc.token_full_start())
+	return p.factory.new_node_list(nodes, pos, if end < pos { pos } else { end })
+}
+
+fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.NodeId, consider_semicolon_recovery bool) mem.NodeListId {
+	pos := p.node_pos()
+	saved := p.parsing_contexts
+	p.set_parsing_context(ctx, true)
+	mut nodes := []mem.NodeId{}
+	mut comma_start := -1
+	for {
+		if p.cancelled || p.is_list_terminator(ctx) {
+			break
+		}
+		if p.is_list_element(ctx, false) {
+			before := p.sc.token_start()
+			elem := parse_elem(mut p)
+			if elem != mem.nil_node_id {
+				nodes << elem
+			}
+			if p.token == .comma_token {
+				comma_start = p.sc.token_start()
+				p.next_token()
+				continue
+			}
+			if p.is_list_terminator(ctx) {
+				break
+			}
+			if consider_semicolon_recovery && p.token == .semicolon_token
+				&& !p.sc.has_preceding_line_break() {
+				p.parse_error_at_current_token(1005, ',')
+				p.next_token()
+				continue
+			}
+			p.parse_error_at_current_token(1005, ',')
+			if p.sc.token_start() == before {
+				p.next_token()
+			}
+			continue
+		}
+		if p.abort_parsing_list_or_move_to_next_token(ctx) {
+			break
+		}
+	}
+	_ = comma_start
+	p.parsing_contexts = saved
+	end := i32(p.sc.token_full_start())
+	return p.factory.new_node_list(nodes, pos, if end < pos { pos } else { end })
+}
+
+fn (mut p Parser) abort_parsing_list_or_move_to_next_token(ctx ParsingContext) bool {
+	p.parse_error_at_current_token(1012) // Unexpected token.
+	if p.is_in_some_parsing_context() && !p.is_list_element(ctx, true) {
+		return true
+	}
+	p.next_token()
+	return false
+}
+
+// ── Top-level SourceFile & JSON parsing ───────────────────────────────────────
+
+fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
+	pos := p.node_pos()
+	stmts := p.parse_list(.source_elements, parse_statement_cb)
+	eof := p.parse_expected_token(.end_of_file)
+	sf_node := p.finish_node(p.factory.new_source_file(stmts, eof, pos, pos, ast.nf_none), pos)
+
+	// Detect external module indicator
+	mut ext_mod := mem.nil_node_id
+	stmt_slice := p.tree.list_slice(stmts)
+	for st in stmt_slice {
+		k := p.tree.kind(st)
+		if k == .import_declaration || k == .export_declaration || k == .export_assignment {
+			ext_mod = st
+			break
+		}
+		if (p.tree.modifier_flags_of(st) & ast.mf_export) != 0 {
+			ext_mod = st
+			break
+		}
+		if k == .import_equals_declaration {
+			mref := p.tree.get_node_field(st, ast.slot_module_reference[..])
+			if p.tree.kind(mref) == .external_module_reference {
+				ext_mod = st
+				break
+			}
+		}
+	}
+
+	line_map := diag.new_line_map(p.source_text)
+	// Extract triple-slash directives & pragmas
+	refs, type_refs, lib_refs, amd_deps, pragmas, check_js := scan_directives_and_pragmas(p.source_text)
+
+	return ast.SourceFileData{
+		file_id: mem.FileId(0)
+		file_name: p.opts.file_name
+		path: p.opts.path
+		text: p.source_text
+		line_map: line_map
+		line_starts: line_map.line_starts
+		root: sf_node
+		script_kind: p.script_kind
+		language_variant: p.language_variant
+		parse_diagnostics: p.diagnostics
+		js_diagnostics: p.js_diagnostics
+		jsdoc_diagnostics: p.jsdoc_diagnostics
+		identifiers: p.identifiers
+		referenced_files: refs
+		type_reference_directives: type_refs
+		lib_directives: lib_refs
+		amd_dependencies: amd_deps
+		imports: p.imports
+		module_augmentations: p.module_augmentations
+		ambient_module_names: p.ambient_module_names
+		comment_directives: p.sc.state.comment_directives
+		pragmas: pragmas
+		check_js_directive: check_js
+		is_declaration_file: p.is_declaration_file()
+		external_module_indicator: ext_mod
+		node_count: p.factory.node_count
+		identifier_count: p.identifier_count
+		has_decorated_parameter: p.has_decorated_parameter
+		has_enum_declaration: p.has_enum_declaration
+		export_statements: p.export_statements
+		has_arguments_identifier: p.has_arguments_identifier
+		jsdoc_cache: p.jsdoc_cache
+		tree: p.tree
+	}
+}
+
+fn (mut p Parser) parse_json_text() ast.SourceFileData {
+	pos := p.node_pos()
+	mut stmts := mem.empty_node_list_id
+	mut eof := mem.nil_node_id
+	if p.token == .end_of_file {
+		stmts = p.factory.new_node_list([]mem.NodeId{}, pos, pos)
+		eof = p.parse_token_node()
+	} else {
+		mut exprs := []mem.NodeId{}
+		for p.token != .end_of_file {
+			if p.cancelled {
+				break
+			}
+			expr := match p.token {
+				.open_bracket_token {
+					p.parse_array_literal_expression()
+				}
+				.true_keyword, .false_keyword, .null_keyword {
+					p.parse_token_node()
+				}
+				.minus_token {
+					if p.look_ahead_bool(fn (mut p Parser) bool {
+						return p.next_token() == .numeric_literal && p.next_token() != .colon_token
+					}) {
+						p.parse_prefix_unary_expression()
+					} else {
+						p.parse_object_literal_expression()
+					}
+				}
+				.numeric_literal, .string_literal {
+					if p.look_ahead_bool(fn (mut p Parser) bool {
+						return p.next_token() != .colon_token
+					}) {
+						p.parse_literal_node(p.token)
+					} else {
+						p.parse_object_literal_expression()
+					}
+				}
+				else {
+					p.parse_object_literal_expression()
+				}
+			}
+			exprs << expr
+			if exprs.len == 1 && p.token != .end_of_file {
+				p.parse_error_at_current_token(1012)
+			}
+		}
+		root_expr := if exprs.len == 1 {
+			exprs[0]
+		} else {
+			p.finish_node(p.factory.alloc(.array_literal_expression, ast.nb_none, ast.nf_none, pos,
+				pos), pos)
+		}
+		if exprs.len > 1 {
+			list_id := p.factory.new_node_list(exprs, pos, i32(p.sc.token_full_start()))
+			p.tree.set_field(root_expr, ast.slot_elements[..], u32(list_id))
+			p.factory.set_list_parents(list_id, root_expr)
+		}
+		stmt := p.finish_node(p.factory.new_expression_statement(root_expr, pos, pos, ast.nf_none),
+			pos)
+		stmts = p.factory.new_node_list([stmt], pos, i32(p.sc.token_full_start()))
+		eof = p.parse_expected_token(.end_of_file)
+	}
+	sf_node := p.finish_node(p.factory.new_source_file(stmts, eof, pos, pos, ast.nf_json_file), pos)
+	line_map := diag.new_line_map(p.source_text)
+	return ast.SourceFileData{
+		file_id: mem.FileId(0)
+		file_name: p.opts.file_name
+		path: p.opts.path
+		text: p.source_text
+		line_map: line_map
+		line_starts: line_map.line_starts
+		root: sf_node
+		script_kind: .json
+		language_variant: .standard
+		parse_diagnostics: p.diagnostics
+		node_count: p.factory.node_count
+		tree: p.tree
+	}
+}
+
+fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileReference, []ast.FileReference, []string, []ast.Pragma, ?ast.CheckJsDirective) {
+	mut refs := []ast.FileReference{}
+	mut type_refs := []ast.FileReference{}
+	mut lib_refs := []ast.FileReference{}
+	mut amd_deps := []string{}
+	mut pragmas := []ast.Pragma{}
+	mut check_js := ?ast.CheckJsDirective(none)
+
+	// Fast SWAR check: only scan leading lines or lines starting with /// or //@
+	if !text.contains('///') && !text.contains('@ts-') && !text.contains('@jsx') {
+		return refs, type_refs, lib_refs, amd_deps, pragmas, check_js
+	}
+	mut pos := 0
+	n := text.len
+	buf := unsafe { text.str.vbytes(n) }
+	for pos < n {
+		// Skip spaces/tabs
+		for pos < n && (text[pos] == ` ` || text[pos] == `\t`) {
+			pos++
+		}
+		if pos + 2 < n && text[pos] == `/` && text[pos + 1] == `/` {
+			nl := mem.find_newline_swar(buf, pos + 2)
+			line_end := if nl < 0 { n } else { nl }
+			line := text[pos..line_end]
+			if line.starts_with('///') {
+				if line.contains('<reference') {
+					if path_val := extract_attr(line, 'path') {
+						refs << ast.FileReference{
+							range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+							file_name: path_val
+						}
+					} else if types_val := extract_attr(line, 'types') {
+						mut res_mode := ast.ResolutionMode.none
+						if rm := extract_attr(line, 'resolution-mode') {
+							if rm == 'require' {
+								res_mode = .commonjs
+							} else if rm == 'import' {
+								res_mode = .esm
+							}
+						}
+						type_refs << ast.FileReference{
+							range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+							file_name: types_val
+							resolution_mode: res_mode
+						}
+					} else if lib_val := extract_attr(line, 'lib') {
+						lib_refs << ast.FileReference{
+							range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+							file_name: lib_val
+						}
+					}
+				} else if line.contains('<amd-dependency') {
+					if pval := extract_attr(line, 'path') {
+						amd_deps << pval
+					}
+				}
+			} else if line.contains('@ts-check') {
+				check_js = ast.CheckJsDirective{
+					enabled: true
+					range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+				}
+			} else if line.contains('@ts-nocheck') {
+				check_js = ast.CheckJsDirective{
+					enabled: false
+					range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+				}
+			}
+			pos = if line_end < n { line_end + 1 } else { n }
+			continue
+		}
+		nl := mem.find_newline_swar(buf, pos)
+		if nl < 0 {
+			break
+		}
+		pos = nl + 1
+	}
+	return refs, type_refs, lib_refs, amd_deps, pragmas, check_js
+}
+
+fn extract_attr(line string, attr string) ?string {
+	key1 := '${attr}="'
+	if idx := line.index(key1) {
+		start := idx + key1.len
+		if end := line.index_after('"', start) {
+			return line[start..end]
+		}
+	}
+	key2 := "${attr}='"
+	if idx := line.index(key2) {
+		start := idx + key2.len
+		if end := line.index_after("'", start) {
+			return line[start..end]
+		}
+	}
+	return none
+}
+
+fn parse_statement_cb(mut p Parser) mem.NodeId {
+	return p.parse_statement()
+}
