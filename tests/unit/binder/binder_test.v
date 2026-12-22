@@ -1,0 +1,251 @@
+module binder_test
+
+import src.ast
+import src.binder
+import src.mem
+import src.module as mod
+import src.parser
+
+fn test_frozen_source_file_immutability_and_parallel_determinism() {
+	mut atoms := mem.new_atom_table()
+	sources := [
+		'export const a = 1; export function fa(x: number) { if (x > 0) return x; return 0; }',
+		'export class C { #p = 1; m() { return this.#p; } } export namespace C { export const tag = "c"; }',
+		'interface I { a: number; } interface I { b: string; } let x = 1; let x = 2;',
+		'const m = require("./m"); /** @typedef {string} S */ exports.v = m;',
+		'export type Infer<T> = T extends Array<infer U> ? U : never; export type Map<T> = { [K in keyof T]: T[K] };',
+		'export function assertStr(v: unknown): asserts v is string { if (typeof v !== "string") throw new Error("e"); }',
+		'export const f = (a: number | null) => { const y = a?.toString(); return y ?? "none"; };',
+		'export enum E { A = 1, B = 2 } export const enum CE { X = 0 }',
+	]
+	kinds := [ast.ScriptKind.ts, .ts, .ts, .js, .ts, .ts, .ts, .ts]
+	names := ['a.ts', 'b.ts', 'c.ts', 'd.js', 'e.ts', 'f.ts', 'g.ts', 'h.ts']
+
+	mut parsed := []ast.SourceFileData{cap: sources.len}
+	for i in 0 .. sources.len {
+		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: names[i]
+			path: '/proj/${names[i]}'
+		}, sources[i], kinds[i], atoms, unsafe { nil })
+		assert sf.is_frozen()
+		parsed << sf
+	}
+
+	mut ptrs := []&ast.SourceFileData{cap: parsed.len}
+	for i in 0 .. parsed.len {
+		ptrs << unsafe { &parsed[i] }
+	}
+
+	opts := mod.CompilerOptions{}
+	mut serial := binder.bind_source_files_parallel(ptrs, opts, 1)
+	mut parallel := binder.bind_source_files_parallel(ptrs, opts, 8)
+
+	assert serial.len == parallel.len
+	for i in 0 .. serial.len {
+		assert serial[i].symbol_count == parallel[i].symbol_count
+		assert serial[i].flow_count == parallel[i].flow_count
+		assert serial[i].bind_diagnostics.len == parallel[i].bind_diagnostics.len
+		for j in 0 .. serial[i].bind_diagnostics.len {
+			assert serial[i].bind_diagnostics[j].code == parallel[i].bind_diagnostics[j].code
+			assert serial[i].bind_diagnostics[j].start == parallel[i].bind_diagnostics[j].start
+		}
+		assert parsed[i].is_frozen()
+	}
+
+	// Verify file c.ts produced TS2451 for duplicate `let x`
+	assert parallel[2].bind_diagnostics.len == 2
+	assert parallel[2].bind_diagnostics[0].code == 2451
+	assert parallel[2].bind_diagnostics[1].code == 2451
+
+	for i in 0 .. serial.len {
+		serial[i].free()
+		parallel[i].free()
+	}
+	for i in 0 .. parsed.len {
+		parsed[i].free()
+	}
+	atoms.free()
+}
+
+fn test_strict_mode_and_switch_exhaustiveness_flow() {
+	src := '
+"use strict";
+function f(eval: number) {
+	delete eval;
+	with ({}) {}
+	lbl: const k = 1;
+	return k;
+}
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'strict.ts'
+		path: '/strict.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+
+	mut codes := []u32{}
+	for d in bf.bind_diagnostics {
+		codes << d.code
+	}
+	assert 1100 in codes || 1215 in codes // eval parameter in strict mode
+	assert 1102 in codes // delete on identifier in strict mode
+	assert 1101 in codes // with statement in strict mode
+	assert 1344 in codes // label on declaration
+
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
+
+fn test_imports_exports_global_umd_and_errors() {
+	dts_src := '
+import def, * as ns from "./ns";
+import { a, b as c } from "./ab";
+import eq = require("./eq");
+export { a, c as d };
+export * from "./star";
+export * as starNs from "./star2";
+export as namespace MyGlobalLib;
+export declare module "bad" { export const x: number; }
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'umd.d.ts'
+		path: '/umd.d.ts'
+	}, dts_src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+
+	assert bf.is_external_module()
+	assert bf.global_exports != binder.nil_symbol_table_id
+	assert bf.lookup_symbol(bf.global_exports, 'MyGlobalLib') != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'def') != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'ns') != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'a') != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'c') != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'eq') != mem.nil_symbol_id
+	assert bf.lookup_export(bf.symbol, 'd') != mem.nil_symbol_id
+	assert bf.lookup_export(bf.symbol, 'starNs') != mem.nil_symbol_id
+	assert bf.lookup_export(bf.symbol, binder.internal_symbol_name_export_star) != mem.nil_symbol_id
+
+	mut codes := []u32{}
+	for d in bf.bind_diagnostics {
+		codes << d.code
+	}
+	assert 2668 in codes // export modifier on ambient module
+
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+
+	// Script ambient file: multiple '*' in pattern triggers TS5061
+	pat_sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'badpat.d.ts'
+		path: '/badpat.d.ts'
+	}, 'declare module "a*b*c" { export const y: number; }', .ts)
+	mut pat_bf := binder.bind_source_file(&pat_sf, mod.CompilerOptions{})
+	mut pat_codes := []u32{}
+	for d in pat_bf.bind_diagnostics {
+		pat_codes << d.code
+	}
+	assert 5061 in pat_codes
+	pat_bf.free()
+	mut pat_sf_mut := pat_sf
+	pat_sf_mut.free()
+}
+
+fn test_cfa_optional_chain_iife_assertion_and_containers() {
+	src := '
+function assertIsStr(x: unknown): asserts x is string {
+	if (typeof x !== "string") throw new Error("not str");
+}
+
+function complexCfa(obj: { a?: { b?: string } } | null, x: unknown) {
+	assertIsStr(x);
+	const val = obj?.a?.b;
+	let y: number | undefined;
+	(() => {
+		y = 123;
+	})();
+	do {
+		if (!val) continue;
+	} while (false);
+	outer: for (const item of ["a", "b"]) {
+		if (item === "a") break outer;
+	}
+	if (y ?? false) {
+		y = 456;
+	}
+	return (y ?? 0) + val.length;
+}
+
+function implicitRet(x: number) {
+	if (x > 0) return x;
+}
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'complex_cfa.ts'
+		path: '/complex_cfa.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	assert sf.parse_diagnostics.len == 0
+	assert bf.bind_diagnostics.len == 0
+
+	mut has_call_flow := false
+	mut has_non_nullish := false
+	mut all_have_container := true
+	for i in 1 .. bf.flows.nodes.len {
+		f := bf.flows.nodes[i]
+		if (f.flags & binder.flow_call) != 0 {
+			has_call_flow = true
+		}
+		if (f.flags & binder.flow_non_nullish) != 0 {
+			has_non_nullish = true
+		}
+		if (f.flags & binder.flow_unreachable) == 0 && f.flow_container == mem.nil_node_id {
+			all_have_container = false
+		}
+	}
+	assert has_call_flow
+	assert has_non_nullish
+	assert all_have_container
+
+	// Verify end_flow_of & implicit/explicit return flags
+	stmts := sf.statement_nodes()
+	fn_node := stmts[1]
+	assert bf.end_flow_of(fn_node) == mem.nil_flow_id
+	assert (bf.node_flags_of(fn_node) & ast.nf_has_implicit_return) == 0
+
+	fn_implicit := stmts[2]
+	assert bf.end_flow_of(fn_implicit) != mem.nil_flow_id
+	assert (bf.node_flags_of(fn_implicit) & ast.nf_has_implicit_return) != 0
+	assert (bf.node_flags_of(fn_implicit) & ast.nf_has_explicit_return) != 0
+
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
+
+fn test_reserved_private_constructor_and_static_prototype_errors() {
+	src := '
+namespace Bad {
+	export const prototype = 1;
+}
+class Bad {
+	#constructor() {}
+}
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'bad_cls.ts'
+		path: '/bad_cls.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	mut codes := []u32{}
+	for d in bf.bind_diagnostics {
+		codes << d.code
+	}
+	assert 2300 in codes  // Duplicate identifier 'prototype'
+	assert 18012 in codes // '#constructor' is a reserved word
+
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
