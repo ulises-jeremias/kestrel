@@ -1,0 +1,1298 @@
+module binder
+
+import ast
+import mem
+import scanner
+
+// ============================================================================
+// Trivia & Error Span Helpers (matching TS7 internal/scanner/scanner.go)
+// ============================================================================
+
+pub fn skip_trivia(text string, start_pos int) int {
+	if start_pos < 0 {
+		return 0
+	}
+	mut pos := start_pos
+	n := text.len
+	for pos < n {
+		c := text[pos]
+		if c == ` ` || c == `\t` || c == `\r` || c == `\n` || c == 0x0b || c == 0x0c {
+			pos++
+			continue
+		}
+		if c == `/` && pos + 1 < n {
+			c2 := text[pos + 1]
+			if c2 == `/` {
+				pos += 2
+				for pos < n && text[pos] != `\n` && text[pos] != `\r` {
+					pos++
+				}
+				continue
+			}
+			if c2 == `*` {
+				pos += 2
+				for pos + 1 < n && !(text[pos] == `*` && text[pos + 1] == `/`) {
+					pos++
+				}
+				if pos + 1 < n {
+					pos += 2
+				} else {
+					pos = n
+				}
+				continue
+			}
+		}
+		// UTF-8 BOM (EF BB BF) or NBSP / U+2028 / U+2029
+		if c == 0xef && pos + 2 < n && text[pos + 1] == 0xbb && text[pos + 2] == 0xbf {
+			pos += 3
+			continue
+		}
+		if c == 0xc2 && pos + 1 < n && text[pos + 1] == 0xa0 {
+			pos += 2
+			continue
+		}
+		if c == 0xe2 && pos + 2 < n && text[pos + 1] == 0x80 && (text[pos + 2] == 0xa8 || text[pos + 2] == 0xa9) {
+			pos += 3
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+pub fn get_range_of_token_at_position(sf &ast.SourceFileData, pos int) ast.TextRange {
+	mut sc := scanner.new_scanner(sf.text, sf.language_variant, .es_next, sf.tree.atoms)
+	sc.reset_state(pos)
+	sc.scan()
+	start := sc.token_start()
+	end := sc.token_end()
+	sc.free()
+	return ast.TextRange{
+		pos: i32(start)
+		end: i32(end)
+	}
+}
+
+pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.TextRange {
+	if node == mem.nil_node_id {
+		return ast.TextRange{
+			pos: 0
+			end: 0
+		}
+	}
+	k := sf.kind(node)
+	if k == .source_file {
+		pos := skip_trivia(sf.text, 0)
+		if pos == sf.text.len {
+			return ast.TextRange{
+				pos: 0
+				end: 0
+			}
+		}
+		return get_range_of_token_at_position(sf, pos)
+	}
+	mut error_node := node
+	flags := sf.tree.flags(node)
+	match k {
+		.function_declaration, .method_declaration {
+			if (flags & ast.nf_reparsed) == 0 {
+				error_node = get_name_of_declaration(sf, node)
+			}
+		}
+		.variable_declaration, .binding_element, .class_declaration, .interface_declaration,
+		.module_declaration, .enum_declaration, .enum_member, .function_expression,
+		.get_accessor, .set_accessor, .type_alias_declaration, .js_type_alias_declaration,
+		.property_declaration, .property_signature, .namespace_import, .jsdoc_typedef_tag,
+		.jsdoc_callback_tag {
+			error_node = get_name_of_declaration(sf, node)
+		}
+		.class_expression {
+			error_node = sf.tree.name_of(node)
+		}
+		.case_clause, .default_clause {
+			start := skip_trivia(sf.text, int(sf.pos(node)))
+			mut end := int(sf.end(node))
+			stmts := sf.tree.statements_of(node)
+			if sf.tree.list_len(stmts) > 0 {
+				end = int(sf.pos(sf.tree.list_at(stmts, 0)))
+			}
+			return ast.TextRange{
+				pos: i32(start)
+				end: i32(end)
+			}
+		}
+		.return_statement, .yield_expression {
+			pos := skip_trivia(sf.text, int(sf.pos(node)))
+			return get_range_of_token_at_position(sf, pos)
+		}
+		.constructor {
+			if (flags & ast.nf_reparsed) == 0 {
+				mut sc := scanner.new_scanner(sf.text, sf.language_variant, .es_next, sf.tree.atoms)
+				sc.reset_state(int(sf.pos(node)))
+				mut tok := sc.scan()
+				for tok != .constructor_keyword && tok != .string_literal && tok != .end_of_file {
+					tok = sc.scan()
+				}
+				tr := ast.TextRange{
+					pos: i32(sc.token_start())
+					end: i32(sc.token_end())
+				}
+				sc.free()
+				return tr
+			}
+		}
+		else {}
+	}
+	if error_node == mem.nil_node_id {
+		return get_range_of_token_at_position(sf, int(sf.pos(node)))
+	}
+	mut pos := int(sf.pos(error_node))
+	ek := sf.kind(error_node)
+	if !sf.tree.node_is_missing(error_node) && ek != .jsx_text && ek != .jsx_text_all_white_spaces {
+		pos = skip_trivia(sf.text, pos)
+	}
+	end := int(sf.end(error_node))
+	return ast.TextRange{
+		pos: i32(pos)
+		end: i32(if end < pos { pos } else { end })
+	}
+}
+
+// ============================================================================
+// Modifier, Flag, & Tree Navigation Helpers
+// ============================================================================
+
+@[inline]
+pub fn has_syntactic_modifier(sf &ast.SourceFileData, node mem.NodeId, flag ast.ModifierFlags) bool {
+	return (sf.tree.modifier_flags_of(node) & flag) != 0
+}
+
+pub fn get_root_declaration(sf &ast.SourceFileData, node_in mem.NodeId) mem.NodeId {
+	mut node := node_in
+	for node != mem.nil_node_id && sf.kind(node) == .binding_element {
+		parent := sf.tree.parent(node) // BindingPattern
+		if parent == mem.nil_node_id {
+			break
+		}
+		grandparent := sf.tree.parent(parent) // VariableDeclaration | Parameter | BindingElement
+		if grandparent == mem.nil_node_id {
+			break
+		}
+		node = grandparent
+	}
+	return node
+}
+
+pub fn get_combined_modifier_flags(sf &ast.SourceFileData, node_in mem.NodeId) ast.ModifierFlags {
+	mut node := get_root_declaration(sf, node_in)
+	mut flags := sf.tree.modifier_flags_of(node)
+	if sf.kind(node) == .variable_declaration {
+		node = sf.tree.parent(node) // VariableDeclarationList
+	}
+	if node != mem.nil_node_id && sf.kind(node) == .variable_declaration_list {
+		parent := sf.tree.parent(node) // VariableStatement or ForStatement
+		if parent != mem.nil_node_id {
+			flags |= sf.tree.modifier_flags_of(parent)
+		}
+	}
+	return flags
+}
+
+pub fn get_combined_node_flags(sf &ast.SourceFileData, node_in mem.NodeId) ast.NodeFlags {
+	mut node := get_root_declaration(sf, node_in)
+	mut flags := sf.tree.flags(node)
+	if sf.kind(node) == .variable_declaration {
+		node = sf.tree.parent(node) // VariableDeclarationList
+	}
+	if node != mem.nil_node_id && sf.kind(node) == .variable_declaration_list {
+		flags |= sf.tree.flags(node)
+		parent := sf.tree.parent(node)
+		if parent != mem.nil_node_id {
+			flags |= sf.tree.flags(parent)
+		}
+	}
+	return flags
+}
+
+pub fn skip_parentheses(sf &ast.SourceFileData, node_in mem.NodeId) mem.NodeId {
+	mut node := node_in
+	for node != mem.nil_node_id && sf.kind(node) == .parenthesized_expression {
+		node = sf.tree.expression_of(node)
+	}
+	return node
+}
+
+pub fn walk_up_parenthesized_expressions(sf &ast.SourceFileData, node_in mem.NodeId) mem.NodeId {
+	mut node := node_in
+	for node != mem.nil_node_id && sf.kind(node) == .parenthesized_expression {
+		node = sf.tree.parent(node)
+	}
+	return node
+}
+
+pub fn find_ancestor(sf &ast.SourceFileData, node_in mem.NodeId, pred fn (&ast.SourceFileData, mem.NodeId) bool) mem.NodeId {
+	mut node := node_in
+	for node != mem.nil_node_id {
+		if pred(sf, node) {
+			return node
+		}
+		node = sf.tree.parent(node)
+	}
+	return mem.nil_node_id
+}
+
+pub fn is_class_like(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	return k == .class_declaration || k == .class_expression
+}
+
+pub fn is_in_js_file(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return (sf.tree.flags(node) & ast.nf_java_script_file) != 0 || sf.is_js()
+}
+
+pub fn is_static(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return (sf.tree.modifier_flags_of(node) & ast.mf_static) != 0
+}
+
+pub fn is_enum_const(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return (get_combined_modifier_flags(sf, node) & ast.mf_const) != 0
+}
+
+pub fn is_auto_accessor_property_declaration(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return sf.kind(node) == .property_declaration
+		&& (sf.tree.modifier_flags_of(node) & ast.mf_accessor) != 0
+}
+
+pub fn is_object_literal_method(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return node != mem.nil_node_id && sf.kind(node) == .method_declaration
+		&& sf.kind(sf.tree.parent(node)) == .object_literal_expression
+}
+
+pub fn is_object_literal_or_class_expression_method_or_accessor(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	if k == .method_declaration || k == .get_accessor || k == .set_accessor {
+		pk := sf.kind(sf.tree.parent(node))
+		return pk == .object_literal_expression || pk == .class_expression
+	}
+	return false
+}
+
+pub fn is_async_function(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	return (k == .function_declaration || k == .function_expression || k == .arrow_function
+		|| k == .method_declaration) && (sf.tree.modifier_flags_of(node) & ast.mf_async) != 0
+}
+
+pub fn is_binding_pattern(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	return k == .object_binding_pattern || k == .array_binding_pattern
+}
+
+pub fn is_catch_clause_variable_declaration_or_binding_element(sf &ast.SourceFileData, decl mem.NodeId) bool {
+	root := get_root_declaration(sf, decl)
+	return sf.kind(root) == .variable_declaration && sf.kind(sf.tree.parent(root)) == .catch_clause
+}
+
+pub fn is_block_or_catch_scoped(sf &ast.SourceFileData, decl mem.NodeId) bool {
+	return (get_combined_node_flags(sf, decl) & ast.nf_block_scoped) != 0
+		|| is_catch_clause_variable_declaration_or_binding_element(sf, decl)
+}
+
+pub fn is_part_of_parameter_declaration(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return sf.kind(get_root_declaration(sf, node)) == .parameter
+}
+
+pub fn is_parameter_property_declaration(sf &ast.SourceFileData, node mem.NodeId, parent mem.NodeId) bool {
+	return sf.kind(node) == .parameter
+		&& has_syntactic_modifier(sf, node, ast.mf_parameter_property_modifier)
+		&& sf.kind(parent) == .constructor
+}
+
+pub fn is_property_name_literal(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	return k == .identifier || k == .string_literal || k == .no_substitution_template_literal
+		|| k == .numeric_literal
+}
+
+pub fn is_string_literal_like(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	return k == .string_literal || k == .no_substitution_template_literal
+}
+
+pub fn is_string_or_numeric_literal_like(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return is_string_literal_like(sf, node) || sf.kind(node) == .numeric_literal
+}
+
+pub fn is_signed_numeric_literal(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if sf.kind(node) == .prefix_unary_expression {
+		op := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_operator[..]))) }
+		operand := sf.tree.get_node_field(node, ast.slot_operand[..])
+		return (op == .plus_token || op == .minus_token) && sf.kind(operand) == .numeric_literal
+	}
+	return false
+}
+
+pub fn is_private_identifier_class_element_declaration(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	if k == .property_declaration || k == .method_declaration || k == .get_accessor
+		|| k == .set_accessor {
+		return sf.kind(sf.tree.name_of(node)) == .private_identifier
+	}
+	return false
+}
+
+pub fn get_containing_class(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
+	return find_ancestor(sf, sf.tree.parent(node), is_class_like)
+}
+
+// ============================================================================
+// JS / CommonJS / Expando / Declaration Name Helpers
+// ============================================================================
+
+pub enum JSDeclarationKind as u8 {
+	none_
+	module_exports
+	exports_property
+	this_property
+	property
+	object_define_property_value
+	object_define_property_exports
+}
+
+pub fn is_exports_identifier(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return sf.kind(node) == .identifier && sf.tree.identifier_text(node) == 'exports'
+}
+
+pub fn is_module_identifier(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return sf.kind(node) == .identifier && sf.tree.identifier_text(node) == 'module'
+}
+
+pub fn is_access_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	return k == .property_access_expression || k == .element_access_expression
+}
+
+pub fn get_element_or_property_access_name(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
+	k := sf.kind(node)
+	if k == .property_access_expression {
+		name := sf.tree.name_of(node)
+		if sf.kind(name) == .identifier {
+			return name
+		}
+		return mem.nil_node_id
+	}
+	if k == .element_access_expression {
+		arg := skip_parentheses(sf, sf.tree.get_node_field(node, ast.slot_argument_expression[..]))
+		if is_string_or_numeric_literal_like(sf, arg) {
+			return arg
+		}
+		return mem.nil_node_id
+	}
+	return mem.nil_node_id
+}
+
+pub fn is_module_exports_access_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if is_access_expression(sf, node) && is_module_identifier(sf, sf.tree.expression_of(node)) {
+		name := get_element_or_property_access_name(sf, node)
+		return name != mem.nil_node_id && sf.tree.text_of(name) == 'exports'
+	}
+	return false
+}
+
+pub fn is_entity_name_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return is_entity_name_expression_ex(sf, node, false)
+}
+
+pub fn is_entity_name_expression_ex(sf &ast.SourceFileData, node mem.NodeId, allow_js bool) bool {
+	k := sf.kind(node)
+	if k == .identifier {
+		return true
+	}
+	if k == .property_access_expression {
+		return sf.kind(sf.tree.name_of(node)) == .identifier
+			&& is_entity_name_expression_ex(sf, sf.tree.expression_of(node), allow_js)
+	}
+	if allow_js {
+		if k == .this_keyword {
+			return true
+		}
+		if k == .element_access_expression {
+			arg := sf.tree.get_node_field(node, ast.slot_argument_expression[..])
+			return is_string_or_numeric_literal_like(sf, arg)
+				&& is_entity_name_expression_ex(sf, sf.tree.expression_of(node), allow_js)
+		}
+	}
+	return false
+}
+
+pub fn is_bindable_static_name_expression(sf &ast.SourceFileData, node mem.NodeId, exclude_this bool) bool {
+	if is_entity_name_expression(sf, node) {
+		return true
+	}
+	if !exclude_this && sf.kind(node) == .this_keyword {
+		return true
+	}
+	if sf.kind(node) == .property_access_expression {
+		expr := sf.tree.expression_of(node)
+		return (!exclude_this && sf.kind(expr) == .this_keyword)
+			|| is_bindable_static_name_expression(sf, expr, true)
+	}
+	if sf.kind(node) == .element_access_expression {
+		expr := sf.tree.expression_of(node)
+		arg := skip_parentheses(sf, sf.tree.get_node_field(node, ast.slot_argument_expression[..]))
+		return is_string_or_numeric_literal_like(sf, arg)
+			&& ((!exclude_this && sf.kind(expr) == .this_keyword)
+			|| is_bindable_static_name_expression(sf, expr, true))
+	}
+	return false
+}
+
+pub fn is_bindable_object_define_property_call(sf &ast.SourceFileData, node mem.NodeId) bool {
+	args_id := sf.tree.arguments_of(node)
+	if sf.tree.list_len(args_id) == 3 {
+		expr := sf.tree.expression_of(node)
+		if sf.kind(expr) == .property_access_expression {
+			obj := sf.tree.expression_of(expr)
+			prop := sf.tree.name_of(expr)
+			if sf.kind(obj) == .identifier && sf.tree.identifier_text(obj) == 'Object'
+				&& sf.tree.text_of(prop) == 'defineProperty' {
+				arg0 := sf.tree.list_at(args_id, 0)
+				arg1 := sf.tree.list_at(args_id, 1)
+				return is_string_or_numeric_literal_like(sf, arg1)
+					&& is_bindable_static_name_expression(sf, arg0, true)
+			}
+		}
+	}
+	return false
+}
+
+pub fn get_assignment_declaration_kind(sf &ast.SourceFileData, node mem.NodeId) JSDeclarationKind {
+	k := sf.kind(node)
+	if k == .binary_expression {
+		op := sf.kind(sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+		left := sf.tree.get_node_field(node, ast.slot_left[..])
+		right := sf.tree.get_node_field(node, ast.slot_right[..])
+		if op == .equals_token && is_access_expression(sf, left) {
+			in_js := is_in_js_file(sf, left)
+			if in_js {
+				if is_module_exports_access_expression(sf, left)
+					&& !is_exports_identifier(sf, right) {
+					return .module_exports
+				}
+				left_expr := sf.tree.expression_of(left)
+				if (is_module_exports_access_expression(sf, left_expr)
+					|| is_exports_identifier(sf, left_expr))
+					&& get_element_or_property_access_name(sf, left) != mem.nil_node_id {
+					return .exports_property
+				}
+				if sf.kind(left_expr) == .this_keyword {
+					return .this_property
+				}
+			}
+			left_expr := sf.tree.expression_of(left)
+			lk := sf.kind(left)
+			if (lk == .property_access_expression
+				&& is_entity_name_expression_ex(sf, left_expr, in_js)
+				&& sf.kind(sf.tree.name_of(left)) == .identifier)
+				|| (lk == .element_access_expression
+				&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
+				return .property
+			}
+		}
+	} else if k == .call_expression {
+		if is_in_js_file(sf, node) && is_bindable_object_define_property_call(sf, node) {
+			entity_name := sf.tree.list_at(sf.tree.arguments_of(node), 0)
+			if is_exports_identifier(sf, entity_name)
+				|| is_module_exports_access_expression(sf, entity_name) {
+				return .object_define_property_exports
+			}
+			return .object_define_property_value
+		}
+	}
+	return .none_
+}
+
+pub fn is_dynamic_name(sf &ast.SourceFileData, name mem.NodeId) bool {
+	k := sf.kind(name)
+	mut expr := mem.nil_node_id
+	if k == .computed_property_name {
+		expr = sf.tree.expression_of(name)
+	} else if k == .element_access_expression {
+		expr = skip_parentheses(sf, sf.tree.get_node_field(name, ast.slot_argument_expression[..]))
+	} else {
+		return false
+	}
+	return !is_string_or_numeric_literal_like(sf, expr) && !is_signed_numeric_literal(sf, expr)
+}
+
+pub fn has_dynamic_name(sf &ast.SourceFileData, decl mem.NodeId) bool {
+	name := get_name_of_declaration(sf, decl)
+	return name != mem.nil_node_id && is_dynamic_name(sf, name)
+}
+
+pub fn get_non_assigned_name_of_declaration(sf &ast.SourceFileData, decl mem.NodeId) mem.NodeId {
+	k := sf.kind(decl)
+	if k == .binary_expression || k == .call_expression {
+		match get_assignment_declaration_kind(sf, decl) {
+			.property, .this_property, .exports_property {
+				left := sf.tree.get_node_field(decl, ast.slot_left[..])
+				name := get_element_or_property_access_name(sf, left)
+				if name != mem.nil_node_id {
+					return name
+				}
+				return left
+			}
+			.object_define_property_value, .object_define_property_exports {
+				return sf.tree.list_at(sf.tree.arguments_of(decl), 1)
+			}
+			else {}
+		}
+		return mem.nil_node_id
+	}
+	if k == .export_assignment {
+		expr := sf.tree.expression_of(decl)
+		if sf.kind(expr) == .identifier {
+			return expr
+		}
+		return mem.nil_node_id
+	}
+	return sf.tree.name_of(decl)
+}
+
+pub fn get_assigned_name(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
+	parent := sf.tree.parent(node)
+	if parent == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	match sf.kind(parent) {
+		.property_assignment {
+			return sf.tree.name_of(parent)
+		}
+		.binding_element {
+			return sf.tree.name_of(parent)
+		}
+		.binary_expression {
+			if node == sf.tree.get_node_field(parent, ast.slot_right[..]) {
+				left := sf.tree.get_node_field(parent, ast.slot_left[..])
+				lk := sf.kind(left)
+				if lk == .identifier {
+					return left
+				}
+				if lk == .property_access_expression {
+					return sf.tree.name_of(left)
+				}
+				if lk == .element_access_expression {
+					arg := skip_parentheses(sf, sf.tree.get_node_field(left, ast.slot_argument_expression[..]))
+					if is_string_or_numeric_literal_like(sf, arg) {
+						return arg
+					}
+				}
+			}
+		}
+		.variable_declaration {
+			name := sf.tree.name_of(parent)
+			if sf.kind(name) == .identifier {
+				return name
+			}
+		}
+		else {}
+	}
+	return mem.nil_node_id
+}
+
+pub fn get_name_of_declaration(sf &ast.SourceFileData, decl mem.NodeId) mem.NodeId {
+	if decl == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	non_assigned := get_non_assigned_name_of_declaration(sf, decl)
+	if non_assigned != mem.nil_node_id {
+		return non_assigned
+	}
+	k := sf.kind(decl)
+	if k == .function_expression || k == .arrow_function || k == .class_expression {
+		return get_assigned_name(sf, decl)
+	}
+	return mem.nil_node_id
+}
+
+pub fn declaration_name_to_string(sf &ast.SourceFileData, name mem.NodeId) string {
+	if name == mem.nil_node_id {
+		return '(Missing)'
+	}
+	k := sf.kind(name)
+	if k == .computed_property_name {
+		expr := sf.tree.expression_of(name)
+		if is_string_or_numeric_literal_like(sf, expr) {
+			return sf.tree.text_of(expr)
+		}
+		if is_signed_numeric_literal(sf, expr) {
+			op := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(expr, ast.slot_operator[..]))) }
+			operand := sf.tree.get_node_field(expr, ast.slot_operand[..])
+			return ast.token_to_string(op) + sf.tree.text_of(operand)
+		}
+		s := sf.pos(name)
+		e := sf.end(name)
+		if s >= 0 && int(e) <= sf.text.len && s <= e {
+			return sf.text[s..e].trim_space()
+		}
+		return '(computed)'
+	}
+	if k == .qualified_name {
+		left := declaration_name_to_string(sf, sf.tree.get_node_field(name, ast.slot_left[..]))
+		right := declaration_name_to_string(sf, sf.tree.get_node_field(name, ast.slot_right[..]))
+		return '${left}.${right}'
+	}
+	if k == .jsx_namespaced_name {
+		ns := sf.tree.text_of(sf.tree.get_node_field(name, ast.slot_namespace[..]))
+		nm := sf.tree.text_of(sf.tree.name_of(name))
+		return '${ns}:${nm}'
+	}
+	txt := sf.tree.text_of(name)
+	if txt.len > 0 {
+		return txt
+	}
+	return '(Missing)'
+}
+
+pub fn module_export_name_is_default(sf &ast.SourceFileData, name mem.NodeId) bool {
+	if name == mem.nil_node_id {
+		return false
+	}
+	k := sf.kind(name)
+	if k == .identifier {
+		return sf.tree.identifier_text(name) == 'default'
+	}
+	if is_string_literal_like(sf, name) {
+		return sf.tree.literal_text(name) == 'default'
+	}
+	return false
+}
+
+// ============================================================================
+// Module, Ambient Module, Augmentation & Instance State Helpers
+// ============================================================================
+
+pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if sf.kind(node) != .module_declaration {
+		return false
+	}
+	kw := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_keyword[..]))) }
+	if kw == .global_keyword {
+		return true
+	}
+	// Kestrel parser sets slot_keyword = .namespace_keyword for `declare global { ... }`
+	// while setting name to identifier("global"). Distinguish `declare global` from
+	// `declare namespace global` by checking whether `namespace` appears before `global`.
+	name := sf.tree.name_of(node)
+	if kw == .namespace_keyword && sf.kind(name) == .identifier
+		&& sf.tree.identifier_text(name) == 'global' {
+		npos := int(sf.pos(node))
+		name_pos := int(sf.pos(name))
+		if npos >= 0 && name_pos > npos && name_pos <= sf.text.len {
+			prefix := sf.text[npos..name_pos]
+			return !prefix.contains('namespace') && !prefix.contains('module')
+		}
+	}
+	return false
+}
+
+pub fn is_ambient_module(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if sf.kind(node) != .module_declaration {
+		return false
+	}
+	name := sf.tree.name_of(node)
+	return sf.kind(name) == .string_literal || is_global_scope_augmentation(sf, node)
+}
+
+pub fn is_external_module(sf &ast.SourceFileData) bool {
+	return sf.external_module_indicator != mem.nil_node_id
+}
+
+pub fn is_module_augmentation_external(sf &ast.SourceFileData, node mem.NodeId) bool {
+	parent := sf.tree.parent(node)
+	pk := sf.kind(parent)
+	if pk == .source_file {
+		return is_external_module(sf)
+	}
+	if pk == .module_block {
+		gp := sf.tree.parent(parent)
+		return is_ambient_module(sf, gp) && sf.kind(sf.tree.parent(gp)) == .source_file
+			&& !is_external_module(sf)
+	}
+	return false
+}
+
+pub enum ModuleInstanceState as u8 {
+	unknown          = 0
+	non_instantiated = 1
+	const_enum_only  = 2
+	instantiated     = 3
+}
+
+pub fn get_module_instance_state(sf &ast.SourceFileData, node mem.NodeId) ModuleInstanceState {
+	mut visited := map[u32]ModuleInstanceState{}
+	return get_module_instance_state_with(sf, node, []mem.NodeId{}, mut visited)
+}
+
+fn get_module_instance_state_with(sf &ast.SourceFileData, node mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
+	body := sf.tree.body_of(node)
+	if body != mem.nil_node_id {
+		mut next_anc := ancestors.clone()
+		next_anc << node
+		return get_module_instance_state_cached(sf, body, next_anc, mut visited)
+	}
+	return .instantiated
+}
+
+fn get_module_instance_state_cached(sf &ast.SourceFileData, node mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
+	if existing := visited[u32(node)] {
+		if existing != .unknown {
+			return existing
+		}
+		return .non_instantiated
+	}
+	visited[u32(node)] = .unknown
+	res := get_module_instance_state_worker(sf, node, ancestors, mut visited)
+	visited[u32(node)] = res
+	return res
+}
+
+fn get_module_instance_state_worker(sf &ast.SourceFileData, node mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
+	k := sf.kind(node)
+	match k {
+		.interface_declaration, .type_alias_declaration, .js_type_alias_declaration {
+			return .non_instantiated
+		}
+		.enum_declaration {
+			if is_enum_const(sf, node) {
+				return .const_enum_only
+			}
+			return .instantiated
+		}
+		.import_declaration, .js_import_declaration, .import_equals_declaration {
+			if !has_syntactic_modifier(sf, node, ast.mf_export) {
+				return .non_instantiated
+			}
+			return .instantiated
+		}
+		.export_declaration {
+			mod_spec := sf.tree.get_node_field(node, ast.slot_module_specifier[..])
+			exp_clause := sf.tree.get_node_field(node, ast.slot_export_clause[..])
+			if mod_spec == mem.nil_node_id && exp_clause != mem.nil_node_id
+				&& sf.kind(exp_clause) == .named_exports {
+				mut state := ModuleInstanceState.non_instantiated
+				mut next_anc := ancestors.clone()
+				next_anc << node
+				next_anc << exp_clause
+				elems := sf.tree.elements_of(exp_clause)
+				for spec in sf.tree.list_slice(elems) {
+					st := get_module_instance_state_for_alias_target(sf, spec, next_anc, mut visited)
+					if u8(st) > u8(state) {
+						state = st
+					}
+					if state == .instantiated {
+						return state
+					}
+				}
+				return state
+			}
+			return .instantiated
+		}
+		.module_block {
+			mut state := ModuleInstanceState.non_instantiated
+			mut next_anc := ancestors.clone()
+			next_anc << node
+			stmts := sf.tree.statements_of(node)
+			for st in sf.tree.list_slice(stmts) {
+				child_state := get_module_instance_state_cached(sf, st, next_anc, mut visited)
+				if child_state == .const_enum_only {
+					if state == .non_instantiated {
+						state = .const_enum_only
+					}
+				} else if child_state == .instantiated {
+					return .instantiated
+				}
+			}
+			return state
+		}
+		.module_declaration {
+			return get_module_instance_state_with(sf, node, ancestors, mut visited)
+		}
+		else {
+			return .instantiated
+		}
+	}
+}
+
+fn get_module_instance_state_for_alias_target(sf &ast.SourceFileData, spec mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
+	mut name := sf.tree.get_node_field(spec, ast.slot_property_name[..])
+	if name == mem.nil_node_id {
+		name = sf.tree.name_of(spec)
+	}
+	if sf.kind(name) != .identifier {
+		return .instantiated
+	}
+	target_name := sf.tree.identifier_text(name)
+	for i := ancestors.len - 1; i >= 0; i-- {
+		p := ancestors[i]
+		pk := sf.kind(p)
+		if pk == .block || pk == .module_block || pk == .source_file {
+			mut found := ModuleInstanceState.unknown
+			mut st_anc := ancestors[..i + 1].clone()
+			stmts := sf.tree.statements_of(p)
+			for stmt in sf.tree.list_slice(stmts) {
+				if node_has_name(sf, stmt, target_name) {
+					st := get_module_instance_state_cached(sf, stmt, st_anc, mut visited)
+					if found == .unknown || u8(st) > u8(found) {
+						found = st
+					}
+					if found == .instantiated {
+						return found
+					}
+					if sf.kind(stmt) == .import_equals_declaration {
+						found = .instantiated
+					}
+				}
+			}
+			if found != .unknown {
+				return found
+			}
+		}
+	}
+	return .instantiated
+}
+
+fn node_has_name(sf &ast.SourceFileData, stmt mem.NodeId, name string) bool {
+	k := sf.kind(stmt)
+	if k == .variable_statement {
+		decl_list := sf.tree.get_node_field(stmt, ast.slot_declaration_list[..])
+		decls := sf.tree.get_list_field(decl_list, ast.slot_declarations[..])
+		for d in sf.tree.list_slice(decls) {
+			dn := sf.tree.name_of(d)
+			if sf.kind(dn) == .identifier && sf.tree.identifier_text(dn) == name {
+				return true
+			}
+		}
+		return false
+	}
+	sn := sf.tree.name_of(stmt)
+	return sn != mem.nil_node_id && sf.kind(sn) == .identifier && sf.tree.identifier_text(sn) == name
+}
+
+// ============================================================================
+// Require, Alias, Expando & JSDoc Export Helpers
+// ============================================================================
+
+pub fn is_require_call(sf &ast.SourceFileData, node mem.NodeId, require_string_literal_like_arg bool) bool {
+	if sf.kind(node) != .call_expression {
+		return false
+	}
+	expr := sf.tree.expression_of(node)
+	if sf.kind(expr) != .identifier || sf.tree.identifier_text(expr) != 'require' {
+		return false
+	}
+	args := sf.tree.arguments_of(node)
+	if sf.tree.list_len(args) != 1 {
+		return false
+	}
+	if require_string_literal_like_arg {
+		return is_string_literal_like(sf, sf.tree.list_at(args, 0))
+	}
+	return true
+}
+
+pub fn is_variable_declaration_initialized_to_require(sf &ast.SourceFileData, node_in mem.NodeId) bool {
+	mut node := node_in
+	if sf.kind(node) == .binding_element {
+		parent := sf.tree.parent(node)
+		if parent == mem.nil_node_id {
+			return false
+		}
+		node = sf.tree.parent(parent)
+	}
+	if !is_in_js_file(sf, node) || sf.kind(node) != .variable_declaration {
+		return false
+	}
+	init := sf.tree.initializer_of(node)
+	if init == mem.nil_node_id {
+		return false
+	}
+	// Must not be exported and must not have a type annotation
+	vlist := sf.tree.parent(node)
+	vstmt := if vlist != mem.nil_node_id { sf.tree.parent(vlist) } else { mem.nil_node_id }
+	if vstmt != mem.nil_node_id && has_syntactic_modifier(sf, vstmt, ast.mf_export) {
+		return false
+	}
+	if sf.tree.type_of(node) != mem.nil_node_id {
+		return false
+	}
+	return is_require_call(sf, init, true)
+}
+
+pub fn is_expando_initializer(sf &ast.SourceFileData, decl mem.NodeId, init mem.NodeId) bool {
+	if init == mem.nil_node_id {
+		return false
+	}
+	k := sf.kind(init)
+	if k == .function_expression || k == .arrow_function {
+		return true
+	}
+	if is_in_js_file(sf, init) {
+		if k == .class_expression {
+			return true
+		}
+		if k == .object_literal_expression
+			&& sf.tree.list_len(sf.tree.properties_of(init)) == 0
+			&& sf.tree.type_of(decl) == mem.nil_node_id {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn expression_is_alias(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return is_entity_name_expression(sf, node) || sf.kind(node) == .class_expression
+}
+
+pub fn is_implicitly_exported_js_doc_declaration(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	parent := sf.tree.parent(node)
+	if k == .jsdoc_typedef_tag || k == .jsdoc_callback_tag {
+		// Parent of JSDoc tag is the .jsdoc comment node; top-level check is via binder context
+		return parent == mem.nil_node_id || sf.kind(parent) == .jsdoc
+			|| sf.kind(parent) == .source_file
+	}
+	if parent != mem.nil_node_id && sf.kind(parent) != .source_file {
+		return false
+	}
+	if k == .js_type_alias_declaration {
+		return true
+	}
+	return k == .module_declaration && (sf.tree.flags(node) & ast.nf_reparsed) != 0
+}
+
+// ============================================================================
+// Control-Flow & Narrowing Helpers
+// ============================================================================
+
+pub fn is_optional_chain(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if (sf.tree.flags(node) & ast.nf_optional_chain) == 0 {
+		return false
+	}
+	k := sf.kind(node)
+	return k == .property_access_expression || k == .element_access_expression
+		|| k == .call_expression || k == .non_null_expression
+}
+
+pub fn is_optional_chain_root(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return is_optional_chain(sf, node) && sf.kind(node) != .non_null_expression
+		&& sf.tree.get_node_field(node, ast.slot_question_dot_token[..]) != mem.nil_node_id
+}
+
+pub fn is_outermost_optional_chain(sf &ast.SourceFileData, node mem.NodeId) bool {
+	parent := sf.tree.parent(node)
+	return !is_optional_chain(sf, parent) || is_optional_chain_root(sf, parent)
+		|| node != sf.tree.expression_of(parent)
+}
+
+pub fn is_expression_of_optional_chain_root(sf &ast.SourceFileData, node mem.NodeId) bool {
+	parent := sf.tree.parent(node)
+	return is_optional_chain_root(sf, parent) && sf.tree.expression_of(parent) == node
+}
+
+pub fn is_nullish_coalesce(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return sf.kind(node) == .binary_expression
+		&& sf.kind(sf.tree.get_node_field(node, ast.slot_operator_token[..])) == .question_question_token
+}
+
+pub fn is_assignment_expression(sf &ast.SourceFileData, node mem.NodeId, exclude_compound bool) bool {
+	if sf.kind(node) != .binary_expression {
+		return false
+	}
+	op := sf.kind(sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+	if exclude_compound {
+		return op == .equals_token
+	}
+	return ast.is_assignment_operator_kind(op)
+}
+
+pub fn is_destructuring_assignment(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if is_assignment_expression(sf, node, true) {
+		lk := sf.kind(sf.tree.get_node_field(node, ast.slot_left[..]))
+		return lk == .object_literal_expression || lk == .array_literal_expression
+	}
+	return false
+}
+
+pub fn is_assignment_target(sf &ast.SourceFileData, node_in mem.NodeId) bool {
+	mut node := node_in
+	for {
+		parent := sf.tree.parent(node)
+		if parent == mem.nil_node_id {
+			return false
+		}
+		match sf.kind(parent) {
+			.binary_expression {
+				op := sf.kind(sf.tree.get_node_field(parent, ast.slot_operator_token[..]))
+				return ast.is_assignment_operator_kind(op)
+					&& sf.tree.get_node_field(parent, ast.slot_left[..]) == node
+			}
+			.prefix_unary_expression, .postfix_unary_expression {
+				op := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(parent, ast.slot_operator[..]))) }
+				return op == .plus_plus_token || op == .minus_minus_token
+			}
+			.for_in_statement, .for_of_statement {
+				return sf.tree.initializer_of(parent) == node
+			}
+			.parenthesized_expression, .array_literal_expression, .spread_element,
+			.non_null_expression {
+				node = parent
+			}
+			.spread_assignment {
+				node = sf.tree.parent(parent)
+			}
+			.shorthand_property_assignment {
+				if sf.tree.name_of(parent) != node {
+					return false
+				}
+				node = sf.tree.parent(parent)
+			}
+			.property_assignment {
+				if sf.tree.name_of(parent) == node {
+					return false
+				}
+				node = sf.tree.parent(parent)
+			}
+			else {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+pub fn is_logical_binary_operator(op ast.SyntaxKind) bool {
+	return op == .bar_bar_token || op == .ampersand_ampersand_token
+}
+
+pub fn is_logical_or_coalescing_binary_operator(op ast.SyntaxKind) bool {
+	return is_logical_binary_operator(op) || op == .question_question_token
+}
+
+pub fn is_logical_or_coalescing_binary_expression(sf &ast.SourceFileData, expr mem.NodeId) bool {
+	if sf.kind(expr) != .binary_expression {
+		return false
+	}
+	op := sf.kind(sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
+	return is_logical_or_coalescing_binary_operator(op)
+}
+
+pub fn is_logical_or_coalescing_assignment_expression(sf &ast.SourceFileData, expr mem.NodeId) bool {
+	if sf.kind(expr) != .binary_expression {
+		return false
+	}
+	op := sf.kind(sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
+	return ast.is_logical_or_coalescing_assignment_operator_kind(op)
+}
+
+pub fn is_logical_expression(sf &ast.SourceFileData, node_in mem.NodeId) bool {
+	mut node := node_in
+	for node != mem.nil_node_id {
+		k := sf.kind(node)
+		if k == .parenthesized_expression {
+			node = sf.tree.expression_of(node)
+		} else if k == .prefix_unary_expression
+			&& unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_operator[..]))) } == .exclamation_token {
+			node = sf.tree.get_node_field(node, ast.slot_operand[..])
+		} else {
+			return is_logical_or_coalescing_binary_expression(sf, node)
+		}
+	}
+	return false
+}
+
+pub fn is_dotted_name(sf &ast.SourceFileData, node mem.NodeId) bool {
+	match sf.kind(node) {
+		.identifier, .this_keyword, .super_keyword, .meta_property {
+			return true
+		}
+		.property_access_expression, .parenthesized_expression {
+			return is_dotted_name(sf, sf.tree.expression_of(node))
+		}
+		else {
+			return false
+		}
+	}
+}
+
+pub fn is_left_hand_side_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
+	mut cur := node
+	for cur != mem.nil_node_id && sf.kind(cur) == .partially_emitted_expression {
+		cur = sf.tree.expression_of(cur)
+	}
+	return match sf.kind(cur) {
+		.property_access_expression, .element_access_expression, .new_expression,
+		.call_expression, .jsx_element, .jsx_self_closing_element, .jsx_fragment,
+		.tagged_template_expression, .array_literal_expression, .parenthesized_expression,
+		.object_literal_expression, .class_expression, .function_expression, .identifier,
+		.private_identifier, .regular_expression_literal, .numeric_literal, .big_int_literal,
+		.string_literal, .no_substitution_template_literal, .template_expression,
+		.false_keyword, .null_keyword, .this_keyword, .true_keyword, .super_keyword,
+		.non_null_expression, .expression_with_type_arguments, .meta_property,
+		.import_keyword, .missing_declaration {
+			true
+		}
+		else {
+			false
+		}
+	}
+}
+
+pub fn is_push_or_unshift_identifier(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if sf.kind(node) != .identifier {
+		return false
+	}
+	t := sf.tree.identifier_text(node)
+	return t == 'push' || t == 'unshift'
+}
+
+pub fn is_potentially_executable_node(sf &ast.SourceFileData, node mem.NodeId) bool {
+	k := sf.kind(node)
+	if u16(k) >= u16(ast.kind_first_statement) && u16(k) <= u16(ast.kind_last_statement) {
+		if k == .variable_statement {
+			decl_list := sf.tree.get_node_field(node, ast.slot_declaration_list[..])
+			if (get_combined_node_flags(sf, decl_list) & ast.nf_block_scoped) != 0 {
+				return true
+			}
+			decls := sf.tree.get_list_field(decl_list, ast.slot_declarations[..])
+			for d in sf.tree.list_slice(decls) {
+				if sf.tree.initializer_of(d) != mem.nil_node_id {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	return k == .class_declaration || k == .enum_declaration || k == .module_declaration
+}
+
+pub fn is_declaration_statement(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return match sf.kind(node) {
+		.function_declaration, .missing_declaration, .class_declaration, .interface_declaration,
+		.type_alias_declaration, .js_type_alias_declaration, .enum_declaration,
+		.module_declaration, .import_declaration, .js_import_declaration,
+		.import_equals_declaration, .export_declaration, .export_assignment,
+		.namespace_export_declaration {
+			true
+		}
+		else {
+			false
+		}
+	}
+}
+
+pub fn is_immediately_invoked_function_expression(sf &ast.SourceFileData, fn_node mem.NodeId) mem.NodeId {
+	k := sf.kind(fn_node)
+	if k != .function_expression && k != .arrow_function {
+		return mem.nil_node_id
+	}
+	mut prev := fn_node
+	mut parent := sf.tree.parent(fn_node)
+	for parent != mem.nil_node_id && sf.kind(parent) == .parenthesized_expression {
+		prev = parent
+		parent = sf.tree.parent(parent)
+	}
+	if parent != mem.nil_node_id && sf.kind(parent) == .call_expression
+		&& sf.tree.expression_of(parent) == prev {
+		return parent
+	}
+	return mem.nil_node_id
+}
+
+pub fn is_identifier_name(sf &ast.SourceFileData, node mem.NodeId) bool {
+	parent := sf.tree.parent(node)
+	if parent == mem.nil_node_id {
+		return false
+	}
+	match sf.kind(parent) {
+		.property_declaration, .property_signature, .method_declaration, .method_signature,
+		.get_accessor, .set_accessor, .enum_member, .property_assignment,
+		.property_access_expression {
+			return sf.tree.name_of(parent) == node
+		}
+		.qualified_name {
+			return sf.tree.get_node_field(parent, ast.slot_right[..]) == node
+		}
+		.binding_element, .import_specifier {
+			return sf.tree.get_node_field(parent, ast.slot_property_name[..]) == node
+		}
+		.export_specifier, .jsx_attribute, .jsx_self_closing_element, .jsx_opening_element,
+		.jsx_closing_element {
+			return true
+		}
+		else {
+			return false
+		}
+	}
+}
+
+pub fn is_in_top_level_context(sf &ast.SourceFileData, node_in mem.NodeId) bool {
+	mut node := node_in
+	if sf.kind(node) == .identifier {
+		parent := sf.tree.parent(node)
+		pk := sf.kind(parent)
+		if (pk == .class_declaration || pk == .function_declaration)
+			&& sf.tree.name_of(parent) == node {
+			node = parent
+		}
+	}
+	mut cur := sf.tree.parent(node)
+	for cur != mem.nil_node_id {
+		k := sf.kind(cur)
+		match k {
+			.computed_property_name {
+				cur = sf.tree.parent(cur)
+				if cur != mem.nil_node_id {
+					cur = sf.tree.parent(cur)
+				}
+				continue
+			}
+			.decorator {
+				p := sf.tree.parent(cur)
+				if sf.kind(p) == .parameter {
+					cur = sf.tree.parent(p)
+				} else {
+					cur = p
+				}
+			}
+			.arrow_function, .function_declaration, .function_expression, .module_declaration,
+			.class_static_block_declaration, .property_declaration, .property_signature,
+			.method_declaration, .method_signature, .constructor, .get_accessor,
+			.set_accessor, .call_signature, .construct_signature, .index_signature,
+			.enum_declaration, .source_file {
+				return k == .source_file
+			}
+			else {}
+		}
+		cur = sf.tree.parent(cur)
+	}
+	return false
+}
+
+pub fn is_part_of_type_query(sf &ast.SourceFileData, node_in mem.NodeId) bool {
+	mut node := node_in
+	for node != mem.nil_node_id
+		&& (sf.kind(node) == .qualified_name || sf.kind(node) == .identifier) {
+		node = sf.tree.parent(node)
+	}
+	return sf.kind(node) == .type_query
+}
+
+pub fn get_symbol_name_for_private_identifier(containing_class_sym mem.SymbolId, description string) string {
+	return '${internal_symbol_name_prefix}#${u32(containing_class_sym)}@${description}'
+}
+
+pub fn is_locals_container(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return (get_container_flags(sf, node) & container_has_locals) != 0
+}

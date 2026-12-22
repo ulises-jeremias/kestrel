@@ -1,0 +1,428 @@
+module binder
+
+import ast
+import mem
+import module as mod
+import parser
+
+fn parse_and_bind(file_name string, src string, sk ast.ScriptKind) (ast.SourceFileData, BoundFile) {
+	mut atoms := mem.new_atom_table()
+	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: file_name
+		path: '/${file_name}'
+	}, src, sk, atoms, unsafe { nil })
+	bf := bind_source_file(&sf, mod.CompilerOptions{})
+	return sf, bf
+}
+
+fn has_diag_code(bf &BoundFile, code u32) bool {
+	for d in bf.bind_diagnostics {
+		if d.code == code {
+			return true
+		}
+	}
+	return false
+}
+
+fn count_diag_code(bf &BoundFile, code u32) int {
+	mut n := 0
+	for d in bf.bind_diagnostics {
+		if d.code == code {
+			n++
+		}
+	}
+	return n
+}
+
+fn test_declaration_merging_and_redeclaration_diagnostics() {
+	// Valid merges: interface+interface, namespace+function, namespace+class, enum+enum, var+var, get+set
+	valid_src := '
+interface Box { a: number; }
+interface Box { b: string; }
+
+function fnMerged() {}
+namespace fnMerged { export const v = 1; }
+
+class ClsMerged {}
+namespace ClsMerged { export const k = 2; }
+
+enum Color { Red }
+enum Color { Green = 1 }
+
+var x = 1;
+var x = 2;
+
+const obj = {
+	get p() { return 1; },
+	set p(v: number) {}
+};
+'
+	mut sf1, mut bf1 := parse_and_bind('valid.ts', valid_src, .ts)
+	assert sf1.parse_diagnostics.len == 0
+	assert bf1.bind_diagnostics.len == 0
+
+	box_sym := bf1.lookup_local(sf1.root, 'Box')
+	assert box_sym != mem.nil_symbol_id
+	assert (bf1.get_symbol(box_sym).flags & sym_interface) != 0
+	assert bf1.get_symbol(box_sym).declarations.len == 2
+
+	fn_sym := bf1.lookup_local(sf1.root, 'fnMerged')
+	assert fn_sym != mem.nil_symbol_id
+	assert (bf1.get_symbol(fn_sym).flags & (sym_function | sym_value_module)) == (sym_function | sym_value_module)
+
+	cls_sym := bf1.lookup_local(sf1.root, 'ClsMerged')
+	assert cls_sym != mem.nil_symbol_id
+	assert (bf1.get_symbol(cls_sym).flags & (sym_class | sym_value_module)) == (sym_class | sym_value_module)
+	assert bf1.lookup_export(cls_sym, 'prototype') != mem.nil_symbol_id
+
+	color_sym := bf1.lookup_local(sf1.root, 'Color')
+	assert color_sym != mem.nil_symbol_id
+	assert (bf1.get_symbol(color_sym).flags & sym_regular_enum) != 0
+	assert bf1.lookup_export(color_sym, 'Red') != mem.nil_symbol_id
+	assert bf1.lookup_export(color_sym, 'Green') != mem.nil_symbol_id
+
+	x_sym := bf1.lookup_local(sf1.root, 'x')
+	assert x_sym != mem.nil_symbol_id
+	assert (bf1.get_symbol(x_sym).flags & sym_function_scoped_variable) != 0
+	assert bf1.get_symbol(x_sym).declarations.len == 2
+
+	bf1.free()
+	sf1.free()
+
+	// Invalid redeclarations: TS2451, TS2300, TS2567, TS2528
+	err_src := '
+let a = 1;
+let a = 2;
+const b = 1;
+var b = 2;
+enum E { A }
+class E {}
+type T = number;
+type T = string;
+'
+	mut sf2, mut bf2 := parse_and_bind('errs.ts', err_src, .ts)
+	assert count_diag_code(&bf2, 2451) >= 2 // let a / const b
+	assert count_diag_code(&bf2, 2567) >= 2 // enum E + class E
+	assert count_diag_code(&bf2, 2300) >= 2 // type T
+	bf2.free()
+	sf2.free()
+
+	// Multiple default exports: TS2528 with related info TS2752/TS2753
+	def_src := '
+export default class C1 {}
+export default class C2 {}
+'
+	mut sf3, mut bf3 := parse_and_bind('def.ts', def_src, .ts)
+	assert count_diag_code(&bf3, 2528) >= 2
+	mut has_related := false
+	for d in bf3.bind_diagnostics {
+		if d.code == 2528 && d.related.len > 0 {
+			has_related = true
+		}
+	}
+	assert has_related
+	bf3.free()
+	sf3.free()
+
+	def_src2 := '
+export default 1;
+export default 2;
+'
+	mut sf4, mut bf4 := parse_and_bind('def2.ts', def_src2, .ts)
+	assert count_diag_code(&bf4, 2528) >= 2
+	bf4.free()
+	sf4.free()
+}
+
+fn test_hoisting_block_scoping_destructuring_and_private_names() {
+	src := '
+function outer(p: number, { a, b: [c, ...rest] }: { a: number; b: string[] }) {
+	var hoisted = 1;
+	{
+		let blockOnly = 2;
+		using res = getRes();
+		await using ares = getAsyncRes();
+		var hoisted = 3;
+	}
+	try {
+		throw new Error("x");
+	} catch (err) {
+		const msg = err;
+	}
+	return hoisted;
+}
+
+class Secret {
+	#val = 10;
+	constructor(public id: number, private tag?: string) {}
+	getVal() { return this.#val; }
+}
+'
+	mut sf, mut bf := parse_and_bind('scopes.ts', src, .ts)
+	assert sf.parse_diagnostics.len == 0
+	assert bf.bind_diagnostics.len == 0
+
+	stmts := sf.statement_nodes()
+	fn_node := stmts[0]
+	cls_node := stmts[1]
+
+	// var hoisted goes to function locals; let/using/await using go to block locals
+	assert bf.lookup_local(fn_node, 'hoisted') != mem.nil_symbol_id
+	assert bf.lookup_local(fn_node, 'a') != mem.nil_symbol_id
+	assert bf.lookup_local(fn_node, 'c') != mem.nil_symbol_id
+	assert bf.lookup_local(fn_node, 'rest') != mem.nil_symbol_id
+	assert bf.lookup_local(fn_node, 'blockOnly') == mem.nil_symbol_id
+
+	// Parameter properties go onto class members
+	cls_sym := bf.symbol_of(cls_node)
+	assert cls_sym != mem.nil_symbol_id
+	id_sym := bf.lookup_member(cls_sym, 'id')
+	tag_sym := bf.lookup_member(cls_sym, 'tag')
+	assert id_sym != mem.nil_symbol_id
+	assert tag_sym != mem.nil_symbol_id
+	assert (bf.get_symbol(tag_sym).flags & sym_optional) != 0
+
+	// Private #val is mangled with containing class symbol id
+	priv_name := get_symbol_name_for_private_identifier(cls_sym, '#val')
+	priv_sym := bf.lookup_member(cls_sym, priv_name)
+	assert priv_sym != mem.nil_symbol_id
+	assert bf.symbol_display_name(priv_sym) == '#val'
+
+	bf.free()
+	sf.free()
+}
+
+fn test_exports_ambient_modules_and_global_augmentation() {
+	src := '
+export const exportedVal = 42;
+export function exportedFn() {}
+export type ExportedType = string;
+declare module "custom/*" {
+	export const x: number;
+}
+declare global {
+	interface Window { myApp: boolean; }
+}
+'
+	mut sf, mut bf := parse_and_bind('mod.d.ts', src, .ts)
+	assert sf.parse_diagnostics.len == 0
+	assert bf.is_external_module()
+	assert bf.symbol != mem.nil_symbol_id
+
+	// Exported declaration gets both local (sym_export_value) and export symbol
+	exp_val_local := bf.lookup_local(sf.root, 'exportedVal')
+	assert exp_val_local != mem.nil_symbol_id
+	assert (bf.get_symbol(exp_val_local).flags & sym_export_value) != 0
+	exp_val_export := bf.get_symbol(exp_val_local).export_symbol
+	assert exp_val_export != mem.nil_symbol_id
+	assert (bf.get_symbol(exp_val_export).flags & sym_block_scoped_variable) != 0
+
+	// Ambient module augmentation tracked in BoundFile
+	assert bf.module_augmentations.len == 2
+
+	bf.free()
+	sf.free()
+
+	// Script ambient module & wildcard pattern
+	script_src := '
+declare module "my-pkg" {
+	export const v: number;
+}
+declare module "*.css" {
+	const styles: Record<string, string>;
+	export default styles;
+}
+'
+	mut sf2, mut bf2 := parse_and_bind('ambient.d.ts', script_src, .ts)
+	assert !bf2.is_external_module()
+	assert bf2.ambient_modules.len == 2
+	assert bf2.pattern_ambient_modules.len == 1
+	assert bf2.pattern_ambient_modules[0].pattern.text == '*.css'
+	assert bf2.pattern_ambient_modules[0].pattern.star_index == 0
+	assert bf2.pattern_ambient_modules[0].pattern.matches('styles.css')
+
+	bf2.free()
+	sf2.free()
+}
+
+fn test_commonjs_and_jsdoc_bindings() {
+	js_src := '
+const dep = require("./dep");
+/**
+ * @typedef {{ id: number }} User
+ * @callback OnDone
+ * @import { Helper } from "./helper"
+ * @throws {TypeError}
+ */
+function run(x) {
+	return x;
+}
+run.version = 1;
+exports.run = run;
+Object.defineProperty(exports, "extra", { value: 2 });
+void (module.exports = { run });
+'
+	mut sf, mut bf := parse_and_bind('index.js', js_src, .js)
+	assert sf.parse_diagnostics.len == 0
+	assert bf.is_external_or_commonjs_module()
+	assert bf.common_js_module_indicator != mem.nil_node_id
+	assert bf.has_expando_assignments
+	assert bf.js_doc_throws.len == 1
+
+	// require(...) creates an alias symbol
+	dep_sym := bf.lookup_local(sf.root, 'dep')
+	assert dep_sym != mem.nil_symbol_id
+	assert (bf.get_symbol(dep_sym).flags & sym_alias) != 0
+
+	// module and exports variables declared
+	mod_sym := bf.lookup_local(sf.root, 'module')
+	assert mod_sym != mem.nil_symbol_id
+	assert (bf.get_symbol(mod_sym).flags & sym_module_exports) != 0
+	assert bf.lookup_member(mod_sym, 'exports') != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'exports') != mem.nil_symbol_id
+
+	// @import { Helper } bound as alias
+	helper_sym := bf.lookup_local(sf.root, 'Helper')
+	assert helper_sym != mem.nil_symbol_id
+	assert (bf.get_symbol(helper_sym).flags & sym_alias) != 0
+
+	// @typedef User & @callback OnDone bound as type aliases & exported on CJS module
+	user_sym := bf.lookup_local(sf.root, 'User')
+	assert user_sym != mem.nil_symbol_id
+	user_exp := bf.get_symbol(user_sym).export_symbol
+	assert user_exp != mem.nil_symbol_id
+	assert (bf.get_symbol(user_exp).flags & sym_type_alias) != 0
+	assert bf.lookup_export(bf.symbol, 'OnDone') != mem.nil_symbol_id
+
+	// Expando run.version bound onto run symbol exports
+	run_sym := bf.lookup_local(sf.root, 'run')
+	assert run_sym != mem.nil_symbol_id
+	assert bf.lookup_export(run_sym, 'version') != mem.nil_symbol_id
+
+	// exports.run, Object.defineProperty(exports, "extra", ...), and module.exports = ...
+	assert bf.lookup_export(bf.symbol, 'run') != mem.nil_symbol_id
+	assert bf.lookup_export(bf.symbol, 'extra') != mem.nil_symbol_id
+	assert bf.lookup_export(bf.symbol, internal_symbol_name_export_equals) != mem.nil_symbol_id
+
+	bf.free()
+	sf.free()
+}
+
+fn test_control_flow_graph_and_narrowing() {
+	src := '
+function cfa(x: string | number | null, arr: string[]) {
+	if (typeof x === "string") {
+		arr.push(x);
+		return x.length;
+	} else if (x ?? false) {
+		arr[0] = "ok";
+	}
+	for (let i = 0; i < 2; i++) {
+		if (i === 1) break;
+	}
+	try {
+		x = "reset";
+	} catch (e) {
+		x = null;
+	} finally {
+		void x;
+	}
+	switch (x) {
+		case "reset":
+			return 1;
+		default:
+			return 0;
+	}
+	const dead = 1;
+}
+'
+	mut sf, mut bf := parse_and_bind('cfa.ts', src, .ts)
+	assert sf.parse_diagnostics.len == 0
+	assert bf.flow_count > 0
+
+	mut has_start := false
+	mut has_branch := false
+	mut has_loop := false
+	mut has_assign := false
+	mut has_cond := false
+	mut has_switch := false
+	mut has_array_mut := false
+	mut has_reduce := false
+	mut has_unreachable := false
+
+	for i in 1 .. bf.flows.nodes.len {
+		f := bf.flows.nodes[i]
+		if (f.flags & flow_start) != 0 {
+			has_start = true
+		}
+		if (f.flags & flow_branch_label) != 0 {
+			has_branch = true
+		}
+		if (f.flags & flow_loop_label) != 0 {
+			has_loop = true
+		}
+		if (f.flags & flow_assignment) != 0 {
+			has_assign = true
+		}
+		if (f.flags & flow_condition) != 0 {
+			has_cond = true
+		}
+		if (f.flags & flow_switch_clause) != 0 {
+			has_switch = true
+		}
+		if (f.flags & flow_array_mutation) != 0 {
+			has_array_mut = true
+		}
+		if (f.flags & flow_reduce_label) != 0 {
+			has_reduce = true
+		}
+		if (f.flags & flow_unreachable) != 0 {
+			has_unreachable = true
+		}
+	}
+
+	assert has_start
+	assert has_branch
+	assert has_loop
+	assert has_assign
+	assert has_cond
+	assert has_switch
+	assert has_array_mut
+	assert has_reduce
+	assert has_unreachable
+
+	// Verify `const dead = 1;` is marked unreachable
+	stmts := sf.statement_nodes()
+	fn_node := stmts[0]
+	fn_body := sf.tree.body_of(fn_node)
+	body_stmts := sf.tree.list_slice(sf.tree.statements_of(fn_body))
+	dead_stmt := body_stmts[body_stmts.len - 1]
+	assert (bf.node_flags_of(dead_stmt) & ast.nf_unreachable) != 0
+
+	bf.free()
+	sf.free()
+}
+
+fn test_name_and_reference_resolver() {
+	src := '
+export function helper() { return 1; }
+export function caller() {
+	const v = helper();
+	return v;
+}
+'
+	mut sf, mut bf := parse_and_bind('res.ts', src, .ts)
+	rr := new_reference_resolver(&bf, mod.CompilerOptions{}, nil_symbol_table_id)
+	stmts := sf.statement_nodes()
+	caller_fn := stmts[1]
+	body := sf.tree.body_of(caller_fn)
+	body_stmts := sf.tree.list_slice(sf.tree.statements_of(body))
+	ret_stmt := body_stmts[1]
+	ret_expr := sf.tree.expression_of(ret_stmt)
+	v_decl := rr.get_referenced_value_declaration(ret_expr)
+	assert v_decl != mem.nil_node_id
+	assert sf.kind(v_decl) == .variable_declaration
+
+	bf.free()
+	sf.free()
+}

@@ -1,0 +1,3390 @@
+module binder
+
+import ast
+import diag
+import fs
+import mem
+import module as mod
+import scanner
+import sync
+
+struct ActiveLabel {
+mut:
+	break_target    mem.FlowId
+	continue_target mem.FlowId
+	name            mem.AtomId
+	referenced      bool
+}
+
+struct ExpandoAssignmentInfo {
+	node                  mem.NodeId
+	container             mem.NodeId
+	block_scope_container mem.NodeId
+}
+
+struct DeferredJSTypedefInfo {
+	tag                   mem.NodeId
+	host                  mem.NodeId
+	container             mem.NodeId
+	block_scope_container mem.NodeId
+}
+
+pub struct Binder {
+pub mut:
+	sf                             &ast.SourceFileData = unsafe { nil }
+	bound                          BoundFile
+	container                      mem.NodeId
+	this_container                 mem.NodeId
+	block_scope_container          mem.NodeId
+	flow_container                 mem.NodeId
+	last_container                 mem.NodeId
+	current_flow                   mem.FlowId
+	current_break_target           mem.FlowId
+	current_continue_target        mem.FlowId
+	current_return_target          mem.FlowId
+	current_true_target            mem.FlowId
+	current_false_target           mem.FlowId
+	current_nullish_target         mem.FlowId
+	current_falsy_target           mem.FlowId
+	current_exception_target       mem.FlowId
+	pre_switch_case_flow           mem.FlowId
+	active_labels                  []ActiveLabel
+	emit_flags                     ast.NodeFlags
+	seen_this_keyword              bool
+	has_explicit_return            bool
+	has_flow_effects               bool
+	in_assignment_pattern          bool
+	seen_parse_error               bool
+	seen_common_js_module_indicator bool
+	not_const_enum_only_modules    map[u32]bool
+	free_labels                    []mem.FlowId
+	expando_assignments            []ExpandoAssignmentInfo
+	deferred_js_typedefs           []DeferredJSTypedefInfo
+	js_reparsed_by_pos             map[i64]mem.NodeId
+	js_imports_by_pos              map[i64]mem.NodeId
+}
+
+// ============================================================================
+// Public Entrypoints (Thread-safe per-file binding)
+// ============================================================================
+
+pub fn bind_source_file(sf &ast.SourceFileData, opts mod.CompilerOptions) BoundFile {
+	_ = opts
+	est_nodes := if sf.node_count > 64 { sf.node_count } else { 64 }
+	est_syms := if est_nodes / 4 > 32 { est_nodes / 4 } else { 32 }
+	eff_atoms := if isnil(sf.tree.atoms) {
+		mem.new_atom_table()
+	} else {
+		unsafe { sf.tree.atoms }
+	}
+
+	mut b := Binder{
+		sf: unsafe { sf }
+		bound: BoundFile{
+			sf: unsafe { sf }
+			atoms: eff_atoms
+			symbols: new_symbol_slab(est_syms)
+			symbol_tables: new_symbol_table_pool(32)
+			node_to_symbol: mem.new_flat_map_u32(est_syms)
+			node_to_local_symbol: mem.new_flat_map_u32(16)
+			node_to_locals: mem.new_flat_map_u32(16)
+			node_to_next_container: mem.new_flat_map_u32(16)
+			node_to_flow: mem.new_flat_map_u32(est_syms)
+			node_to_end_flow: mem.new_flat_map_u32(16)
+			node_to_return_flow: mem.new_flat_map_u32(8)
+			node_to_fallthrough_flow: mem.new_flat_map_u32(8)
+			added_node_flags: mem.new_flat_map_u32(16)
+			cleared_node_flags: mem.new_flat_map_u32(8)
+			flows: new_flow_pool(est_syms)
+			node_to_jsdoc_throws: mem.new_flat_map_u32(8)
+			external_module_indicator: sf.external_module_indicator
+			common_js_module_indicator: sf.common_js_module_indicator
+		}
+	}
+
+	if sf.is_js() && sf.jsdoc_cache.len > 0 {
+		for nid, _ in sf.jsdoc_cache {
+			n := mem.NodeId(nid)
+			k := sf.kind(n)
+			key := (i64(sf.pos(n)) << 32) | i64(u32(sf.end(n)))
+			if k == .js_type_alias_declaration {
+				b.js_reparsed_by_pos[key] = n
+			} else if k == .js_import_declaration {
+				b.js_imports_by_pos[key] = n
+			}
+		}
+	}
+
+	b.bound.unreachable_flow = b.new_flow_node(flow_unreachable)
+	b.bind(sf.root)
+	b.bind_deferred_expando_assignments()
+
+	if b.bound.symbol != mem.nil_symbol_id {
+		exports_tbl := b.bound.symbols.get(b.bound.symbol).exports
+		if exports_tbl != nil_symbol_table_id {
+			b.bound.module_export_symbols = b.bound.symbol_tables.values(exports_tbl)
+		}
+	}
+	b.bound.locals = b.bound.locals_of(sf.root)
+
+	if b.bound.assignments.len > 1 {
+		b.bound.assignments.sort(a.pos < b.pos)
+	}
+	b.bound.symbol_count = u32(b.bound.symbols.count())
+	b.bound.flow_count = u32(b.bound.flows.count())
+
+	unsafe {
+		b.active_labels.free()
+		b.free_labels.free()
+		b.expando_assignments.free()
+		b.deferred_js_typedefs.free()
+		b.not_const_enum_only_modules.free()
+		b.js_reparsed_by_pos.free()
+		b.js_imports_by_pos.free()
+	}
+	return b.bound
+}
+
+struct ParallelBindState {
+mut:
+	next_idx int
+	mu       &sync.Mutex
+	results  []BoundFile
+}
+
+// bind_source_files_parallel binds multiple frozen SourceFileData instances concurrently
+// across worker threads, preserving deterministic ordering in the returned slice.
+pub fn bind_source_files_parallel(files []&ast.SourceFileData, opts mod.CompilerOptions, worker_count int) []BoundFile {
+	if files.len == 0 {
+		return []BoundFile{}
+	}
+	mut results := []BoundFile{len: files.len}
+	if worker_count <= 1 || files.len <= 1 {
+		for i, f in files {
+			results[i] = bind_source_file(f, opts)
+		}
+		return results
+	}
+	n_workers := if worker_count < files.len { worker_count } else { files.len }
+	mut state := &ParallelBindState{
+		mu: sync.new_mutex()
+		results: results
+	}
+	mut threads := []thread{cap: n_workers}
+	for _ in 0 .. n_workers {
+		threads << spawn fn [files, opts, mut state] () {
+			for {
+				state.mu.lock()
+				idx := state.next_idx
+				if idx >= files.len {
+					state.mu.unlock()
+					break
+				}
+				state.next_idx++
+				state.mu.unlock()
+				bf := bind_source_file(files[idx], opts)
+				state.results[idx] = bf
+			}
+		}()
+	}
+	for t in threads {
+		t.wait()
+	}
+	return state.results
+}
+
+// ============================================================================
+// Internals: Atoms, Symbols, Tables, Flags
+// ============================================================================
+
+@[inline]
+fn (mut b Binder) intern(s string) mem.AtomId {
+	if s.len == 0 {
+		return mem.empty_atom_id
+	}
+	mut a := unsafe { b.bound.atoms }
+	return a.intern(s)
+}
+
+@[inline]
+fn (mut b Binder) atom_text(atom mem.AtomId) string {
+	if atom == mem.empty_atom_id {
+		return ''
+	}
+	mut a := unsafe { b.bound.atoms }
+	return a.text(atom)
+}
+
+@[inline]
+fn (mut b Binder) add_node_flags(node mem.NodeId, flags ast.NodeFlags) {
+	if node == mem.nil_node_id || flags == 0 {
+		return
+	}
+	cur_add := b.bound.added_node_flags.get(u32(node)) or { u32(0) }
+	b.bound.added_node_flags.set(u32(node), cur_add | flags)
+	if cur_clr := b.bound.cleared_node_flags.get(u32(node)) {
+		b.bound.cleared_node_flags.set(u32(node), cur_clr & ~flags)
+	}
+}
+
+@[inline]
+fn (mut b Binder) clear_node_flags(node mem.NodeId, flags ast.NodeFlags) {
+	if node == mem.nil_node_id || flags == 0 {
+		return
+	}
+	cur_clr := b.bound.cleared_node_flags.get(u32(node)) or { u32(0) }
+	b.bound.cleared_node_flags.set(u32(node), cur_clr | flags)
+	if cur_add := b.bound.added_node_flags.get(u32(node)) {
+		b.bound.added_node_flags.set(u32(node), cur_add & ~flags)
+	}
+}
+
+@[inline]
+fn (b &Binder) node_flags(node mem.NodeId) ast.NodeFlags {
+	return b.bound.node_flags_of(node)
+}
+
+fn (mut b Binder) new_symbol(flags SymbolFlags, name_atom mem.AtomId) mem.SymbolId {
+	return b.bound.symbols.alloc(flags, name_atom)
+}
+
+fn (mut b Binder) new_symbol_str(flags SymbolFlags, name string) mem.SymbolId {
+	atom := b.intern(name)
+	return b.bound.symbols.alloc(flags, atom)
+}
+
+fn (mut b Binder) get_locals(container mem.NodeId) SymbolTableId {
+	mut locals := b.bound.locals_of(container)
+	if locals == nil_symbol_table_id {
+		count := statement_count(b.sf, container)
+		locals = b.bound.symbol_tables.alloc(count)
+		b.bound.node_to_locals.set(u32(container), u32(locals))
+	}
+	return locals
+}
+
+fn (mut b Binder) get_members(sym_id mem.SymbolId, cap_hint int) SymbolTableId {
+	mut sym := b.bound.symbols.get_mut(sym_id)
+	if sym.members == nil_symbol_table_id {
+		sym.members = b.bound.symbol_tables.alloc(cap_hint)
+	}
+	return sym.members
+}
+
+fn (mut b Binder) get_exports(sym_id mem.SymbolId, cap_hint int) SymbolTableId {
+	mut sym := b.bound.symbols.get_mut(sym_id)
+	if sym.exports == nil_symbol_table_id {
+		sym.exports = b.bound.symbol_tables.alloc(cap_hint)
+	}
+	return sym.exports
+}
+
+fn (mut b Binder) get_container_members(container mem.NodeId) SymbolTableId {
+	sym_id := b.bound.symbol_of(container)
+	k := b.sf.kind(container)
+	hint := match k {
+		.class_declaration, .class_expression, .interface_declaration, .type_literal {
+			b.sf.tree.list_len(b.sf.tree.members_of(container))
+		}
+		.object_literal_expression, .jsx_attributes {
+			b.sf.tree.list_len(b.sf.tree.properties_of(container))
+		}
+		else {
+			4
+		}
+	}
+	return b.get_members(sym_id, hint)
+}
+
+fn (mut b Binder) get_container_exports(container mem.NodeId) SymbolTableId {
+	sym_id := b.bound.symbol_of(container)
+	hint := if b.sf.kind(container) == .enum_declaration {
+		b.sf.tree.list_len(b.sf.tree.members_of(container))
+	} else {
+		statement_count(b.sf, container)
+	}
+	return b.get_exports(sym_id, hint)
+}
+
+fn statement_count(sf &ast.SourceFileData, container mem.NodeId) int {
+	k := sf.kind(container)
+	if k == .source_file {
+		return sf.tree.list_len(sf.tree.statements_of(container))
+	}
+	if k == .module_declaration {
+		body := sf.tree.body_of(container)
+		if body != mem.nil_node_id {
+			return sf.tree.list_len(sf.tree.statements_of(body))
+		}
+	}
+	return 4
+}
+
+@[inline]
+fn (b &Binder) is_external_or_common_js_module() bool {
+	return b.sf.external_module_indicator != mem.nil_node_id || b.seen_common_js_module_indicator
+}
+
+// ============================================================================
+// Symbol Declaration & Merging (declareSymbol / declareSymbolEx)
+// ============================================================================
+
+fn (mut b Binder) declare_symbol(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags) mem.SymbolId {
+	return b.declare_symbol_ex(table, parent, node, includes, excludes, false, false)
+}
+
+fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
+	k := b.sf.kind(node)
+	is_default_export := has_syntactic_modifier(b.sf, node, ast.mf_default)
+		|| (k == .export_specifier && module_export_name_is_default(b.sf, b.sf.tree.name_of(node)))
+
+	mut name_atom := mem.empty_atom_id
+	if is_computed_name {
+		name_atom = b.intern(internal_symbol_name_computed)
+	} else if is_default_export && parent != mem.nil_symbol_id {
+		name_atom = b.intern(internal_symbol_name_default)
+	} else {
+		name_atom = b.get_declaration_name_atom(node)
+	}
+
+	missing_atom := b.intern(internal_symbol_name_missing)
+	mut symbol := mem.nil_symbol_id
+
+	if name_atom == missing_atom || name_atom == mem.empty_atom_id {
+		symbol = b.new_symbol(sym_none, missing_atom)
+	} else {
+		symbol = b.bound.symbol_tables.get(table, name_atom)
+		if symbol == mem.nil_symbol_id {
+			symbol = b.new_symbol(sym_none, name_atom)
+			b.bound.symbol_tables.add(table, name_atom, symbol)
+			if is_replaceable_by_method {
+				b.bound.symbols.get_mut(symbol).flags |= sym_replaceable_by_method
+			}
+		} else {
+			sym_flags := b.bound.symbols.get(symbol).flags
+			if is_replaceable_by_method && (sym_flags & sym_replaceable_by_method) == 0 {
+				return symbol
+			}
+			if (sym_flags & excludes) != 0 {
+				if (sym_flags & sym_replaceable_by_method) != 0 {
+					symbol = b.new_symbol(sym_none, name_atom)
+					b.bound.symbol_tables.set(table, name_atom, symbol)
+				} else if !(((includes & sym_variable) != 0 && (sym_flags & sym_assignment) != 0)
+					|| ((includes & sym_assignment) != 0 && (sym_flags & sym_variable) != 0)) {
+					// Conflict detected — emit exact TS7 redeclaration diagnostics
+					mut msg_code := if (sym_flags & sym_block_scoped_variable) != 0 {
+						u32(2451) // Cannot redeclare block-scoped variable '{0}'.
+					} else {
+						u32(2300) // Duplicate identifier '{0}'.
+					}
+					mut message_needs_name := true
+					if (sym_flags & sym_enum) != 0 || (includes & sym_enum) != 0 {
+						msg_code = 2567 // Enum declarations can only merge with namespace or other enum declarations.
+						message_needs_name = false
+					}
+
+					decls := b.bound.symbols.get(symbol).declarations.clone()
+					is_exp_assign_default := k == .export_assignment
+						&& !b.sf.tree.has_bit(node, ast.nb_is_export_equals)
+					multiple_default_exports := decls.len > 0
+						&& (is_default_export || is_exp_assign_default)
+					if multiple_default_exports {
+						msg_code = 2528 // A module cannot have multiple default exports.
+						message_needs_name = false
+					}
+
+					mut decl_name := get_name_of_declaration(b.sf, node)
+					if decl_name == mem.nil_node_id {
+						decl_name = node
+					}
+					mut d := if message_needs_name {
+						b.create_diagnostic_for_node(decl_name, msg_code, b.get_display_name(node))
+					} else {
+						b.create_diagnostic_for_node(decl_name, msg_code)
+					}
+
+					if k == .type_alias_declaration
+						&& b.sf.tree.node_is_missing(b.sf.tree.type_of(node))
+						&& has_syntactic_modifier(b.sf, node, ast.mf_export)
+						&& (sym_flags & (sym_alias | sym_type | sym_namespace)) != 0 {
+						tname := b.sf.tree.text_of(b.sf.tree.name_of(node))
+						d.related << b.create_diagnostic_for_node(node, 1369, 'export type { ${tname} }')
+					}
+
+					for index, prev_decl in decls {
+						mut pdecl_node := get_name_of_declaration(b.sf, prev_decl)
+						if pdecl_node == mem.nil_node_id {
+							pdecl_node = prev_decl
+						}
+						mut prev_d := if message_needs_name {
+							b.create_diagnostic_for_node(pdecl_node, msg_code, b.get_display_name(prev_decl))
+						} else {
+							b.create_diagnostic_for_node(pdecl_node, msg_code)
+						}
+						if multiple_default_exports {
+							rel_code := if index == 0 { u32(2753) } else { u32(6204) }
+							prev_d.related << b.create_diagnostic_for_node(decl_name, rel_code)
+						}
+						b.add_diagnostic(prev_d)
+						if multiple_default_exports {
+							d.related << b.create_diagnostic_for_node(pdecl_node, 2752)
+						}
+					}
+					b.add_diagnostic(d)
+
+					// When get/set accessor conflicts with non-accessor or different kind,
+					// mark existing symbol as full accessor so subsequent ones also conflict.
+					if (sym_flags & sym_accessor) != 0
+						&& (sym_flags & sym_accessor) != (includes & sym_accessor) {
+						b.bound.symbols.get_mut(symbol).flags |= sym_accessor
+					}
+					symbol = b.new_symbol(sym_none, name_atom)
+				}
+			}
+		}
+	}
+
+	b.add_declaration_to_symbol(symbol, node, includes)
+	mut sym_mut := b.bound.symbols.get_mut(symbol)
+	if sym_mut.parent == mem.nil_symbol_id {
+		sym_mut.parent = parent
+	}
+	return symbol
+}
+
+fn (mut b Binder) get_declaration_name_atom(node mem.NodeId) mem.AtomId {
+	return b.intern(b.get_declaration_name(node))
+}
+
+fn (mut b Binder) get_declaration_name(node mem.NodeId) string {
+	k := b.sf.kind(node)
+	if k == .export_assignment {
+		if b.sf.tree.has_bit(node, ast.nb_is_export_equals) {
+			return internal_symbol_name_export_equals
+		}
+		return internal_symbol_name_default
+	}
+	name := get_name_of_declaration(b.sf, node)
+	if name != mem.nil_node_id {
+		if is_ambient_module(b.sf, node) {
+			if is_global_scope_augmentation(b.sf, node) {
+				return internal_symbol_name_global
+			}
+			mod_name := b.sf.tree.text_of(name)
+			return '"${mod_name}"'
+		}
+		nk := b.sf.kind(name)
+		if nk == .private_identifier {
+			containing_class := get_containing_class(b.sf, node)
+			if containing_class == mem.nil_node_id {
+				return internal_symbol_name_missing
+			}
+			return b.get_private_name(containing_class, b.sf.tree.text_of(name))
+		}
+		if is_property_name_literal(b.sf, name) || nk == .jsx_namespaced_name {
+			return declaration_name_to_string(b.sf, name)
+		}
+		if nk == .computed_property_name {
+			name_expr := b.sf.tree.expression_of(name)
+			if is_string_or_numeric_literal_like(b.sf, name_expr) {
+				return b.sf.tree.text_of(name_expr)
+			}
+			if is_signed_numeric_literal(b.sf, name_expr) {
+				op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(name_expr, ast.slot_operator[..]))) }
+				operand := b.sf.tree.get_node_field(name_expr, ast.slot_operand[..])
+				return ast.token_to_string(op) + b.sf.tree.text_of(operand)
+			}
+			return internal_symbol_name_computed
+		}
+		// Dotted JSDoc @typedef / @callback name (e.g. `Foo.Bar` -> uses right-most or full)
+		if nk == .qualified_name {
+			return declaration_name_to_string(b.sf, name)
+		}
+		return internal_symbol_name_missing
+	}
+	return match k {
+		.constructor { internal_symbol_name_constructor }
+		.function_type, .call_signature { internal_symbol_name_call }
+		.constructor_type, .construct_signature { internal_symbol_name_new }
+		.index_signature { internal_symbol_name_index }
+		.export_declaration { internal_symbol_name_export_star }
+		.source_file, .binary_expression { internal_symbol_name_export_equals }
+		else { internal_symbol_name_missing }
+	}
+}
+
+fn (mut b Binder) get_private_name(containing_class mem.NodeId, description string) string {
+	mut idx := -1
+	for i, c in b.bound.private_name_classes {
+		if c == containing_class {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = b.bound.private_name_classes.len
+		b.bound.private_name_classes << containing_class
+	}
+	class_sym := b.bound.symbol_of(containing_class)
+	if class_sym != mem.nil_symbol_id {
+		return get_symbol_name_for_private_identifier(class_sym, description)
+	}
+	return '${internal_symbol_name_prefix}#c${idx}@${description}'
+}
+
+fn (mut b Binder) get_display_name(node mem.NodeId) string {
+	name_node := b.sf.tree.name_of(node)
+	if name_node != mem.nil_node_id {
+		return declaration_name_to_string(b.sf, name_node)
+	}
+	nm := b.get_declaration_name(node)
+	if nm != internal_symbol_name_missing {
+		return nm
+	}
+	return '(Missing)'
+}
+
+fn (mut b Binder) add_declaration_to_symbol(sym_id mem.SymbolId, node mem.NodeId, symbol_flags SymbolFlags) {
+	mut sym := b.bound.symbols.get_mut(sym_id)
+	sym.flags |= symbol_flags
+	b.bound.node_to_symbol.set(u32(node), u32(sym_id))
+	if node !in sym.declarations {
+		sym.declarations << node
+	}
+	if (sym.flags & sym_const_enum_only_module) != 0
+		&& (sym.flags & (sym_function | sym_class | sym_regular_enum)) != 0 {
+		sym.flags &= ~sym_const_enum_only_module
+		b.not_const_enum_only_modules[u32(sym_id)] = true
+	}
+	if (symbol_flags & sym_value) != 0 {
+		b.set_value_declaration(sym_id, node)
+	}
+}
+
+fn (mut b Binder) set_value_declaration(sym_id mem.SymbolId, node mem.NodeId) {
+	mut sym := b.bound.symbols.get_mut(sym_id)
+	vd := sym.value_declaration
+	if vd == mem.nil_node_id
+		|| (b.is_assignment_declaration(vd) && !b.is_assignment_declaration(node))
+		|| (b.sf.kind(vd) != b.sf.kind(node) && b.is_effective_module_declaration(vd)) {
+		sym.value_declaration = node
+	}
+}
+
+@[inline]
+fn (b &Binder) is_assignment_declaration(decl mem.NodeId) bool {
+	k := b.sf.kind(decl)
+	return k == .binary_expression || is_access_expression(b.sf, decl)
+		|| k == .identifier || k == .call_expression
+}
+
+@[inline]
+fn (b &Binder) is_effective_module_declaration(node mem.NodeId) bool {
+	k := b.sf.kind(node)
+	return k == .module_declaration || k == .identifier
+}
+
+// ============================================================================
+// Scope Declaration Dispatchers
+// ============================================================================
+
+fn (mut b Binder) declare_module_member(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) mem.SymbolId {
+	container := b.container
+	container_sym := b.bound.symbol_of(container)
+	has_export_mod := (get_combined_modifier_flags(b.sf, node) & ast.mf_export) != 0
+		|| (is_implicitly_exported_js_doc_declaration(b.sf, node)
+		&& b.block_scope_container == b.sf.root)
+
+	k := b.sf.kind(node)
+	if (symbol_flags & sym_alias) != 0 {
+		if k == .export_specifier || (k == .import_equals_declaration && has_export_mod) {
+			exports := b.get_container_exports(container)
+			return b.declare_symbol(exports, container_sym, node, symbol_flags, symbol_excludes)
+		}
+		locals := b.get_locals(container)
+		return b.declare_symbol(locals, mem.nil_symbol_id, node, symbol_flags, symbol_excludes)
+	}
+
+	if !is_ambient_module(b.sf, node)
+		&& (has_export_mod || (b.node_flags(container) & ast.nf_export_context) != 0) {
+		if !is_locals_container(b.sf, container)
+			|| (has_syntactic_modifier(b.sf, node, ast.mf_default)
+			&& b.get_declaration_name(node) == internal_symbol_name_missing) {
+			exports := b.get_container_exports(container)
+			return b.declare_symbol(exports, container_sym, node, symbol_flags, symbol_excludes)
+		}
+		export_kind := if (symbol_flags & sym_value) != 0 {
+			sym_export_value
+		} else {
+			sym_none
+		}
+		locals := b.get_locals(container)
+		local := b.declare_symbol(locals, mem.nil_symbol_id, node, export_kind, symbol_excludes)
+		exports := b.get_container_exports(container)
+		exp_sym := b.declare_symbol(exports, container_sym, node, symbol_flags, symbol_excludes)
+		b.bound.symbols.get_mut(local).export_symbol = exp_sym
+		b.bound.node_to_local_symbol.set(u32(node), u32(local))
+		return local
+	}
+	locals := b.get_locals(container)
+	return b.declare_symbol(locals, mem.nil_symbol_id, node, symbol_flags, symbol_excludes)
+}
+
+fn (mut b Binder) declare_class_member(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) mem.SymbolId {
+	class_sym := b.bound.symbol_of(b.container)
+	table := if is_static(b.sf, node) {
+		b.get_exports(class_sym, 4)
+	} else {
+		b.get_container_members(b.container)
+	}
+	return b.declare_symbol(table, class_sym, node, symbol_flags, symbol_excludes)
+}
+
+fn (mut b Binder) declare_source_file_member(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) mem.SymbolId {
+	if is_external_module(b.sf) {
+		return b.declare_module_member(node, symbol_flags, symbol_excludes)
+	}
+	locals := b.get_locals(b.sf.root)
+	return b.declare_symbol(locals, mem.nil_symbol_id, node, symbol_flags, symbol_excludes)
+}
+
+fn (mut b Binder) declare_symbol_and_add_to_symbol_table(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) mem.SymbolId {
+	container := b.container
+	ck := b.sf.kind(container)
+	match ck {
+		.module_declaration {
+			return b.declare_module_member(node, symbol_flags, symbol_excludes)
+		}
+		.source_file {
+			return b.declare_source_file_member(node, symbol_flags, symbol_excludes)
+		}
+		.class_expression, .class_declaration {
+			return b.declare_class_member(node, symbol_flags, symbol_excludes)
+		}
+		.enum_declaration {
+			exports := b.get_container_exports(container)
+			return b.declare_symbol(exports, b.bound.symbol_of(container), node, symbol_flags,
+				symbol_excludes)
+		}
+		.type_literal, .object_literal_expression, .interface_declaration, .jsx_attributes {
+			members := b.get_container_members(container)
+			return b.declare_symbol(members, b.bound.symbol_of(container), node, symbol_flags,
+				symbol_excludes)
+		}
+		else {
+			// FunctionLike, Signature, MappedType, TypeAlias, ClassStaticBlockDeclaration
+			locals := b.get_locals(container)
+			return b.declare_symbol(locals, mem.nil_symbol_id, node, symbol_flags, symbol_excludes)
+		}
+	}
+}
+
+// ============================================================================
+// Control-Flow Graph Allocation & Operations
+// ============================================================================
+
+@[inline]
+fn (mut b Binder) new_flow_node(flags FlowFlags) mem.FlowId {
+	return b.bound.flows.alloc(flags, b.flow_container)
+}
+
+@[inline]
+fn (mut b Binder) new_flow_node_ex(flags FlowFlags, node mem.NodeId, antecedent mem.FlowId) mem.FlowId {
+	return b.bound.flows.alloc_ex(flags, node, antecedent, b.flow_container)
+}
+
+@[inline]
+fn (mut b Binder) create_loop_label() mem.FlowId {
+	return b.new_flow_node(flow_loop_label)
+}
+
+fn (mut b Binder) create_branch_label() mem.FlowId {
+	if b.free_labels.len > 0 {
+		return b.free_labels.pop()
+	}
+	return b.new_flow_node(flow_branch_label)
+}
+
+fn (mut b Binder) create_reduce_label(target mem.FlowId, antecedents []mem.FlowId, antecedent mem.FlowId) mem.FlowId {
+	return b.bound.flows.alloc_reduce_label(target, antecedents, antecedent, b.flow_container)
+}
+
+fn (mut b Binder) set_flow_node_referenced(flow mem.FlowId) {
+	if flow == mem.nil_flow_id {
+		return
+	}
+	mut f := b.bound.flows.get_mut(flow)
+	if (f.flags & flow_referenced) == 0 {
+		f.flags |= flow_referenced
+	} else {
+		f.flags |= flow_shared
+	}
+}
+
+fn (mut b Binder) create_flow_condition(flags FlowFlags, antecedent mem.FlowId, expression mem.NodeId) mem.FlowId {
+	if antecedent == mem.nil_flow_id || (b.bound.flows.get(antecedent).flags & flow_unreachable) != 0 {
+		return antecedent
+	}
+	if expression == mem.nil_node_id {
+		if (flags & flow_true_condition) != 0 {
+			return antecedent
+		}
+		return b.bound.unreachable_flow
+	}
+	if (flags & flow_non_nullish) != 0 {
+		sk := b.sf.kind(skip_parentheses(b.sf, expression))
+		if sk == .true_keyword || sk == .null_keyword {
+			return b.bound.unreachable_flow
+		}
+	}
+	ek := b.sf.kind(expression)
+	if ((ek == .true_keyword && (flags & flow_false_condition) != 0)
+		|| (ek == .false_keyword && (flags & flow_true_condition) != 0))
+		&& !is_expression_of_optional_chain_root(b.sf, expression)
+		&& !is_nullish_coalesce(b.sf, b.sf.tree.parent(expression)) {
+		return b.bound.unreachable_flow
+	}
+	if !b.is_narrowing_expression(expression) {
+		return antecedent
+	}
+	b.set_flow_node_referenced(antecedent)
+	return b.new_flow_node_ex(flags, expression, antecedent)
+}
+
+fn (mut b Binder) create_flow_mutation(flags FlowFlags, antecedent mem.FlowId, node mem.NodeId) mem.FlowId {
+	b.set_flow_node_referenced(antecedent)
+	b.has_flow_effects = true
+	res := b.new_flow_node_ex(flags, node, antecedent)
+	if b.current_exception_target != mem.nil_flow_id {
+		b.add_antecedent(b.current_exception_target, res)
+	}
+	return res
+}
+
+fn (mut b Binder) create_flow_switch_clause(antecedent mem.FlowId, switch_stmt mem.NodeId, clause_start int, clause_end int) mem.FlowId {
+	b.set_flow_node_referenced(antecedent)
+	return b.bound.flows.alloc_switch_clause(antecedent, switch_stmt, i32(clause_start),
+		i32(clause_end), b.flow_container)
+}
+
+fn (mut b Binder) create_flow_call(antecedent mem.FlowId, node mem.NodeId) mem.FlowId {
+	b.set_flow_node_referenced(antecedent)
+	b.has_flow_effects = true
+	return b.new_flow_node_ex(flow_call, node, antecedent)
+}
+
+fn (mut b Binder) add_antecedent(label mem.FlowId, antecedent mem.FlowId) {
+	if label == mem.nil_flow_id || antecedent == mem.nil_flow_id {
+		return
+	}
+	if (b.bound.flows.get(antecedent).flags & flow_unreachable) != 0 {
+		return
+	}
+	mut lbl := b.bound.flows.get_mut(label)
+	for existing in lbl.antecedents {
+		if existing == antecedent {
+			return
+		}
+	}
+	lbl.antecedents << antecedent
+	b.set_flow_node_referenced(antecedent)
+}
+
+fn (mut b Binder) finish_flow_label(label mem.FlowId) mem.FlowId {
+	if label == mem.nil_flow_id {
+		return b.bound.unreachable_flow
+	}
+	mut lbl := b.bound.flows.get_mut(label)
+	if lbl.antecedents.len == 0 {
+		lbl.flow_container = b.flow_container
+		b.free_labels << label
+		return b.bound.unreachable_flow
+	}
+	if lbl.antecedents.len == 1 {
+		single := lbl.antecedents[0]
+		lbl.antecedents.clear()
+		lbl.flow_container = b.flow_container
+		b.free_labels << label
+		return single
+	}
+	return label
+}
+
+// ============================================================================
+// Core Node Binding Traversal
+// ============================================================================
+
+fn (mut b Binder) bind(node mem.NodeId) {
+	if node == mem.nil_node_id {
+		return
+	}
+
+	// Bind preceding JSDoc tags (including @typedef/@callback/@import/@throws) before binding host node.
+	if (b.sf.tree.flags(node) & ast.nf_has_jsdoc) != 0 {
+		b.bind_jsdoc_for_node(node)
+	}
+
+	k := b.sf.kind(node)
+	match k {
+		.identifier {
+			if b.current_flow != mem.nil_flow_id {
+				b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+			}
+			b.check_contextual_identifier(node)
+		}
+		.this_keyword, .super_keyword {
+			if k == .this_keyword {
+				b.seen_this_keyword = true
+			}
+			if b.current_flow != mem.nil_flow_id {
+				b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+			}
+		}
+		.qualified_name {
+			if b.current_flow != mem.nil_flow_id && is_part_of_type_query(b.sf, node) {
+				b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+			}
+		}
+		.meta_property {
+			if b.current_flow != mem.nil_flow_id {
+				b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+			}
+		}
+		.private_identifier {
+			b.check_private_identifier(node)
+		}
+		.property_access_expression, .element_access_expression {
+			if b.current_flow != mem.nil_flow_id && b.is_narrowable_reference(node) {
+				b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+			}
+		}
+		.binary_expression {
+			op := b.sf.kind(b.sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+			if ast.is_assignment_operator_kind(op) {
+				b.add_assignment(node)
+				match get_assignment_declaration_kind(b.sf, node) {
+					.module_exports { b.bind_module_exports_assignment(node) }
+					.exports_property { b.bind_exports_or_object_define_property(node) }
+					.property { b.bind_expando_property_assignment(node) }
+					.this_property { b.bind_this_property_assignment(node) }
+					else {}
+				}
+				b.check_strict_mode_binary_expression(node)
+			}
+		}
+		.catch_clause {
+			b.check_strict_mode_catch_clause(node)
+		}
+		.delete_expression {
+			b.check_strict_mode_delete_expression(node)
+		}
+		.postfix_unary_expression {
+			op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(node, ast.slot_operator[..]))) }
+			if op == .plus_plus_token || op == .minus_minus_token {
+				b.add_assignment(node)
+			}
+			b.check_strict_mode_postfix_unary_expression(node)
+		}
+		.prefix_unary_expression {
+			b.check_strict_mode_prefix_unary_expression(node)
+		}
+		.for_in_statement, .for_of_statement {
+			init := b.sf.tree.initializer_of(node)
+			if init != mem.nil_node_id && b.sf.kind(init) != .variable_declaration_list {
+				b.add_assignment(node)
+			}
+		}
+		.with_statement {
+			b.check_strict_mode_with_statement(node)
+		}
+		.labeled_statement {
+			b.check_strict_mode_labeled_statement(node)
+		}
+		.this_type {
+			b.seen_this_keyword = true
+		}
+		.type_parameter {
+			b.bind_type_parameter(node)
+		}
+		.parameter {
+			b.bind_parameter(node)
+		}
+		.variable_declaration {
+			b.bind_variable_declaration_or_binding_element(node)
+		}
+		.binding_element {
+			if b.current_flow != mem.nil_flow_id {
+				b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+			}
+			b.bind_variable_declaration_or_binding_element(node)
+		}
+		.property_declaration, .property_signature {
+			b.bind_property_worker(node)
+		}
+		.property_assignment, .shorthand_property_assignment {
+			b.bind_property_or_method_or_accessor(node, sym_property, sym_property_excludes)
+		}
+		.enum_member {
+			b.bind_property_or_method_or_accessor(node, sym_enum_member, sym_enum_member_excludes)
+		}
+		.call_signature, .construct_signature, .index_signature {
+			b.declare_symbol_and_add_to_symbol_table(node, sym_signature, sym_none)
+		}
+		.method_declaration, .method_signature {
+			excludes := if is_object_literal_method(b.sf, node) {
+				sym_value
+			} else {
+				sym_method_excludes
+			}
+			b.bind_property_or_method_or_accessor(node, sym_method | get_optional_symbol_flag_for_node(b.sf,
+				node), excludes)
+		}
+		.function_declaration {
+			b.bind_function_declaration(node)
+		}
+		.constructor {
+			b.declare_symbol_and_add_to_symbol_table(node, sym_constructor, sym_none)
+		}
+		.get_accessor {
+			b.bind_property_or_method_or_accessor(node, sym_get_accessor, sym_get_accessor_excludes)
+		}
+		.set_accessor {
+			b.bind_property_or_method_or_accessor(node, sym_set_accessor, sym_set_accessor_excludes)
+		}
+		.function_type, .constructor_type {
+			b.bind_function_or_constructor_type(node)
+		}
+		.type_literal, .mapped_type {
+			b.bind_anonymous_declaration(node, sym_type_literal, internal_symbol_name_type)
+		}
+		.object_literal_expression {
+			b.bind_anonymous_declaration(node, sym_object_literal, internal_symbol_name_object)
+		}
+		.function_expression, .arrow_function {
+			b.bind_function_expression(node)
+		}
+		.class_expression, .class_declaration {
+			b.bind_class_like_declaration(node)
+		}
+		.interface_declaration {
+			b.bind_block_scoped_declaration(node, sym_interface, sym_interface_excludes)
+		}
+		.call_expression {
+			match get_assignment_declaration_kind(b.sf, node) {
+				.object_define_property_value { b.bind_expando_property_assignment(node) }
+				.object_define_property_exports { b.bind_exports_or_object_define_property(node) }
+				else {}
+			}
+			if is_in_js_file(b.sf, node) {
+				b.bind_call_expression(node)
+			}
+		}
+		.type_alias_declaration {
+			b.bind_block_scoped_declaration(node, sym_type_alias, sym_type_alias_excludes)
+		}
+		.js_type_alias_declaration {
+			if b.sf.kind(b.block_scope_container) != .source_file {
+				b.bind_block_scoped_declaration(node, sym_type_alias, sym_type_alias_excludes)
+			}
+		}
+		.enum_declaration {
+			b.bind_enum_declaration(node)
+		}
+		.module_declaration {
+			b.bind_module_declaration(node)
+		}
+		.import_equals_declaration, .namespace_import, .import_specifier, .export_specifier {
+			if k == .export_specifier {
+				b.add_assignment(node)
+			}
+			b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
+		}
+		.namespace_export_declaration {
+			b.bind_namespace_export_declaration(node)
+		}
+		.import_clause {
+			b.bind_import_clause(node)
+		}
+		.export_declaration {
+			b.bind_export_declaration(node)
+		}
+		.export_assignment {
+			b.bind_export_assignment(node)
+		}
+		.source_file {
+			b.bind_source_file_if_external_module()
+		}
+		.jsx_attributes {
+			b.bind_jsx_attributes(node)
+		}
+		.jsx_attribute {
+			b.bind_jsx_attribute(node, sym_property, sym_property_excludes)
+		}
+		else {}
+	}
+
+	mut this_node_or_sub_has_err := (b.sf.tree.flags(node) & ast.nf_this_node_has_error) != 0
+	if u16(k) > u16(ast.kind_last_token) {
+		saved_err := b.seen_parse_error
+		b.seen_parse_error = false
+		cflags := get_container_flags(b.sf, node)
+		if cflags == container_none {
+			b.bind_children(node)
+		} else {
+			b.bind_container(node, cflags)
+		}
+		if b.seen_parse_error {
+			this_node_or_sub_has_err = true
+		}
+		b.seen_parse_error = saved_err
+	}
+	if this_node_or_sub_has_err {
+		b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
+		b.seen_parse_error = true
+	}
+}
+
+fn (mut b Binder) add_assignment(node mem.NodeId) {
+	b.bound.assignments << AssignmentInfo{
+		pos: b.sf.pos(node)
+		node: node
+	}
+}
+
+// ============================================================================
+// JSDoc Binding (@typedef, @callback, @type, @import, @throws, @template)
+// ============================================================================
+
+fn (mut b Binder) bind_jsdoc_for_node(host mem.NodeId) {
+	jsdocs := b.sf.jsdoc_cache[u32(host)] or { return }
+	for jd in jsdocs {
+		tags := b.sf.tree.get_list_field(jd, ast.slot_tags[..])
+		for tag in b.sf.tree.list_slice(tags) {
+			tk := b.sf.kind(tag)
+			match tk {
+				.jsdoc_throws_tag {
+					type_expr := b.sf.tree.get_node_field(tag, ast.slot_type_expression[..])
+					type_node := if type_expr != mem.nil_node_id {
+						b.sf.tree.type_of(type_expr)
+					} else {
+						mem.nil_node_id
+					}
+					idx := u32(b.bound.js_doc_throws.len + 1)
+					b.bound.js_doc_throws << JSDocThrowsInfo{
+						host_node: host
+						tag_node: tag
+						type_node: type_node
+					}
+					if !b.bound.node_to_jsdoc_throws.contains(u32(host)) {
+						b.bound.node_to_jsdoc_throws.set(u32(host), idx)
+					}
+					if type_expr != mem.nil_node_id {
+						b.bind(type_expr)
+					}
+				}
+				.jsdoc_typedef_tag, .jsdoc_callback_tag {
+					if b.sf.is_js() {
+						if b.sf.kind(b.block_scope_container) == .source_file {
+							b.deferred_js_typedefs << DeferredJSTypedefInfo{
+								tag: tag
+								host: host
+								container: b.container
+								block_scope_container: b.block_scope_container
+							}
+						} else {
+							b.bind_js_typedef_or_callback_tag(tag)
+						}
+					}
+				}
+				.jsdoc_import_tag {
+					if b.sf.is_js() {
+						b.bind_js_import_tag(tag)
+					}
+				}
+				.jsdoc_type_tag, .jsdoc_parameter_tag, .jsdoc_return_tag, .jsdoc_satisfies_tag,
+				.jsdoc_this_tag, .jsdoc_property_tag, .jsdoc_overload_tag {
+					if b.sf.is_js() {
+						type_expr := b.sf.tree.get_node_field(tag, ast.slot_type_expression[..])
+						if type_expr != mem.nil_node_id {
+							b.bind(type_expr)
+						}
+					}
+				}
+				else {}
+			}
+		}
+	}
+}
+
+fn (mut b Binder) bind_js_typedef_or_callback_tag(tag mem.NodeId) {
+	name_node := b.sf.tree.name_of(tag)
+	if name_node != mem.nil_node_id && !b.sf.tree.node_is_missing(name_node) {
+		sym := b.bind_block_scoped_declaration(tag, sym_type_alias, sym_type_alias_excludes)
+		// Also link any parser-synthesized js_type_alias_declaration for this tag
+		key := (i64(b.sf.pos(tag)) << 32) | i64(u32(b.sf.end(tag)))
+		if reparsed := b.js_reparsed_by_pos[key] {
+			b.bound.node_to_symbol.set(u32(reparsed), u32(sym))
+			if local := b.bound.node_to_local_symbol.get(u32(tag)) {
+				b.bound.node_to_local_symbol.set(u32(reparsed), local)
+			}
+		}
+	}
+	type_expr := b.sf.tree.get_node_field(tag, ast.slot_type_expression[..])
+	if type_expr != mem.nil_node_id {
+		b.bind(type_expr)
+	}
+}
+
+fn (mut b Binder) bind_js_import_tag(tag mem.NodeId) {
+	clause := b.sf.tree.get_node_field(tag, ast.slot_import_clause[..])
+	if clause != mem.nil_node_id {
+		b.bind(clause)
+	}
+	key := (i64(b.sf.pos(tag)) << 32) | i64(u32(b.sf.end(tag)))
+	if ji := b.js_imports_by_pos[key] {
+		if sym := b.bound.node_to_symbol.get(u32(clause)) {
+			b.bound.node_to_symbol.set(u32(ji), sym)
+		}
+	}
+}
+
+// ============================================================================
+// Declaration-Specific Binding Rules
+// ============================================================================
+
+fn (mut b Binder) note_async_function(node mem.NodeId) {
+	if !b.sf.is_declaration_file && (b.sf.tree.flags(node) & ast.nf_ambient) == 0
+		&& is_async_function(b.sf, node) {
+		b.emit_flags |= ast.nf_has_async_functions
+	}
+}
+
+fn (mut b Binder) bind_property_worker(node mem.NodeId) {
+	is_auto := is_auto_accessor_property_declaration(b.sf, node)
+	includes := if is_auto { sym_accessor } else { sym_property }
+	excludes := if is_auto { sym_accessor_excludes } else { sym_property_excludes }
+	b.bind_property_or_method_or_accessor(node, includes | get_optional_symbol_flag_for_node(b.sf,
+		node), excludes)
+}
+
+fn (mut b Binder) bind_source_file_if_external_module() {
+	b.set_export_context_flag(b.sf.root)
+	if b.is_external_or_common_js_module() {
+		b.bind_source_file_as_external_module()
+	} else if b.sf.script_kind == .json {
+		b.bind_source_file_as_external_module()
+		orig_sym := b.bound.symbol_of(b.sf.root)
+		exports := b.get_exports(orig_sym, 1)
+		b.declare_symbol(exports, orig_sym, b.sf.root, sym_property, sym_all)
+		b.bound.node_to_symbol.set(u32(b.sf.root), u32(orig_sym))
+		b.bound.symbol = orig_sym
+	}
+}
+
+fn (mut b Binder) bind_source_file_as_external_module() {
+	mod_name := '"${fs.remove_file_extension(b.sf.file_name)}"'
+	sym := b.bind_anonymous_declaration(b.sf.root, sym_value_module, mod_name)
+	b.bound.symbol = sym
+}
+
+fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
+	b.set_export_context_flag(node)
+	if is_ambient_module(b.sf, node) {
+		if has_syntactic_modifier(b.sf, node, ast.mf_export) {
+			b.error_on_first_token(node, 2668)
+		}
+		if is_module_augmentation_external(b.sf, node) {
+			b.declare_module_symbol(node)
+			b.bound.module_augmentations << node
+		} else {
+			name := b.sf.tree.name_of(node)
+			sym := b.declare_symbol_and_add_to_symbol_table(node, sym_value_module, sym_value_module_excludes)
+			mod_name := b.sf.tree.text_of(name)
+			if !is_global_scope_augmentation(b.sf, node) {
+				b.bound.ambient_modules << AmbientModuleInfo{
+					name: mod_name
+					node: node
+					symbol: sym
+				}
+			}
+			if b.sf.kind(name) == .string_literal {
+				pattern := mod.try_parse_pattern(mod_name)
+				if !pattern.is_valid() {
+					b.error_on_first_token(name, 5061, mod_name)
+				} else if pattern.star_index >= 0 {
+					b.bound.pattern_ambient_modules << PatternAmbientModule{
+						pattern: pattern
+						symbol: sym
+					}
+				}
+			}
+		}
+	} else {
+		state := b.declare_module_symbol(node)
+		if state != .non_instantiated {
+			sym_id := b.bound.symbol_of(node)
+			mut sym := b.bound.symbols.get_mut(sym_id)
+			const_enum_only := (sym.flags & (sym_function | sym_class | sym_regular_enum)) == 0
+				&& state == .const_enum_only && u32(sym_id) !in b.not_const_enum_only_modules
+			if const_enum_only {
+				sym.flags |= sym_const_enum_only_module
+			} else {
+				sym.flags &= ~sym_const_enum_only_module
+				b.not_const_enum_only_modules[u32(sym_id)] = true
+			}
+		}
+	}
+}
+
+fn (mut b Binder) declare_module_symbol(node mem.NodeId) ModuleInstanceState {
+	state := get_module_instance_state(b.sf, node)
+	instantiated := state != .non_instantiated
+	flags := if instantiated { sym_value_module } else { sym_namespace_module }
+	excludes := if instantiated { sym_value_module_excludes } else { sym_namespace_module_excludes }
+	b.declare_symbol_and_add_to_symbol_table(node, flags, excludes)
+	return state
+}
+
+fn (mut b Binder) bind_namespace_export_declaration(node mem.NodeId) {
+	if b.sf.tree.list_len(b.sf.tree.modifiers_of(node)) > 0 {
+		b.error_on_node(node, 1184)
+	}
+	parent := b.sf.tree.parent(node)
+	if b.sf.kind(parent) != .source_file {
+		b.error_on_node(node, 1316)
+	} else if !is_external_module(b.sf) {
+		b.error_on_node(node, 1314)
+	} else if !b.sf.is_declaration_file {
+		b.error_on_node(node, 1315)
+	} else {
+		if b.bound.global_exports == nil_symbol_table_id {
+			b.bound.global_exports = b.bound.symbol_tables.alloc(4)
+		}
+		b.declare_symbol(b.bound.global_exports, b.bound.symbol_of(b.sf.root), node, sym_alias,
+			sym_alias_excludes)
+	}
+}
+
+fn (mut b Binder) bind_import_clause(node mem.NodeId) {
+	if b.sf.tree.name_of(node) != mem.nil_node_id {
+		b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
+	}
+}
+
+fn (mut b Binder) bind_export_declaration(node mem.NodeId) {
+	export_clause := b.sf.tree.get_node_field(node, ast.slot_export_clause[..])
+	container_sym := b.bound.symbol_of(b.container)
+	if container_sym == mem.nil_symbol_id {
+		name := b.get_declaration_name(node)
+		b.bind_anonymous_declaration(node, sym_export_star, name)
+	} else if export_clause == mem.nil_node_id {
+		exports := b.get_container_exports(b.container)
+		b.declare_symbol(exports, container_sym, node, sym_export_star, sym_none)
+	} else if b.sf.kind(export_clause) == .namespace_export {
+		exports := b.get_container_exports(b.container)
+		b.declare_symbol(exports, container_sym, export_clause, sym_alias, sym_alias_excludes)
+	}
+}
+
+fn (mut b Binder) bind_export_assignment(node mem.NodeId) {
+	container_sym := b.bound.symbol_of(b.container)
+	if container_sym == mem.nil_symbol_id {
+		name := b.get_declaration_name(node)
+		b.bind_anonymous_declaration(node, sym_value, name)
+	} else {
+		expr := b.sf.tree.expression_of(node)
+		flags := if expression_is_alias(b.sf, expr) { sym_alias } else { sym_property }
+		exports := b.get_container_exports(b.container)
+		sym := b.declare_symbol(exports, container_sym, node, flags, sym_all)
+		if b.sf.tree.has_bit(node, ast.nb_is_export_equals) {
+			b.set_value_declaration(sym, node)
+		}
+	}
+}
+
+fn (mut b Binder) bind_jsx_attributes(node mem.NodeId) {
+	b.bind_anonymous_declaration(node, sym_object_literal, internal_symbol_name_jsx_attributes)
+}
+
+fn (mut b Binder) bind_jsx_attribute(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) {
+	b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
+}
+
+fn (mut b Binder) set_export_context_flag(node mem.NodeId) {
+	if (b.sf.tree.flags(node) & ast.nf_ambient) != 0 && !b.has_export_declarations(node) {
+		b.add_node_flags(node, ast.nf_export_context)
+	} else {
+		b.clear_node_flags(node, ast.nf_export_context)
+	}
+}
+
+fn (b &Binder) has_export_declarations(node mem.NodeId) bool {
+	k := b.sf.kind(node)
+	stmts := if k == .source_file {
+		b.sf.tree.statements_of(node)
+	} else if k == .module_declaration {
+		body := b.sf.tree.body_of(node)
+		if body != mem.nil_node_id && b.sf.kind(body) == .module_block {
+			b.sf.tree.statements_of(body)
+		} else {
+			mem.nil_node_list_id
+		}
+	} else {
+		mem.nil_node_list_id
+	}
+	for s in b.sf.tree.list_slice(stmts) {
+		sk := b.sf.kind(s)
+		if sk == .export_declaration || sk == .export_assignment {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut b Binder) bind_function_expression(node mem.NodeId) {
+	b.note_async_function(node)
+	if b.current_flow != mem.nil_flow_id {
+		b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+	}
+	mut binding_name := internal_symbol_name_function
+	if b.sf.kind(node) == .function_expression {
+		name_node := b.sf.tree.name_of(node)
+		if name_node != mem.nil_node_id {
+			b.check_strict_mode_function_name(node)
+			binding_name = b.sf.tree.text_of(name_node)
+		}
+	}
+	b.bind_anonymous_declaration(node, sym_function, binding_name)
+}
+
+fn (mut b Binder) bind_call_expression(node mem.NodeId) {
+	if !b.seen_common_js_module_indicator && is_require_call(b.sf, node, false) {
+		b.set_common_js_module_indicator(node)
+	}
+}
+
+fn (mut b Binder) set_common_js_module_indicator(node mem.NodeId) bool {
+	if b.sf.external_module_indicator != mem.nil_node_id
+		&& b.sf.external_module_indicator != b.sf.root {
+		return false
+	}
+	if !b.seen_common_js_module_indicator {
+		b.seen_common_js_module_indicator = true
+		b.bound.common_js_module_indicator = node
+		if b.sf.external_module_indicator == mem.nil_node_id {
+			b.bind_source_file_as_external_module()
+		}
+	}
+	return true
+}
+
+fn (mut b Binder) bind_class_like_declaration(node mem.NodeId) {
+	if (b.sf.tree.flags(node) & ast.nf_ambient) == 0 {
+		b.check_strict_mode_eval_or_arguments(node, b.sf.tree.name_of(node))
+	}
+	k := b.sf.kind(node)
+	if k == .class_declaration {
+		b.bind_block_scoped_declaration(node, sym_class, sym_class_excludes)
+	} else {
+		name_node := b.sf.tree.name_of(node)
+		cname := if name_node != mem.nil_node_id {
+			b.sf.tree.text_of(name_node)
+		} else {
+			internal_symbol_name_class
+		}
+		b.bind_anonymous_declaration(node, sym_class, cname)
+	}
+	sym_id := b.bound.symbol_of(node)
+	proto_atom := b.intern('prototype')
+	proto_sym := b.new_symbol(sym_property | sym_prototype, proto_atom)
+	exports := b.get_exports(sym_id, 4)
+	existing := b.bound.symbol_tables.get(exports, proto_atom)
+	if existing != mem.nil_symbol_id {
+		ed := b.bound.symbols.get(existing).declarations
+		if ed.len > 0 {
+			b.error_on_node(ed[0], 2300, 'prototype')
+		}
+	}
+	b.bound.symbol_tables.set(exports, proto_atom, proto_sym)
+	b.bound.symbols.get_mut(proto_sym).parent = sym_id
+}
+
+fn (mut b Binder) bind_property_or_method_or_accessor(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) {
+	b.note_async_function(node)
+	if b.current_flow != mem.nil_flow_id
+		&& is_object_literal_or_class_expression_method_or_accessor(b.sf, node) {
+		b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+	}
+	if has_dynamic_name(b.sf, node) {
+		b.bind_anonymous_declaration(node, symbol_flags, internal_symbol_name_computed)
+	} else {
+		b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
+	}
+}
+
+fn (mut b Binder) bind_function_or_constructor_type(node mem.NodeId) {
+	name_atom := b.get_declaration_name_atom(node)
+	sym := b.new_symbol(sym_signature, name_atom)
+	b.add_declaration_to_symbol(sym, node, sym_signature)
+	tl_sym := b.new_symbol_str(sym_type_literal, internal_symbol_name_type)
+	b.add_declaration_to_symbol(tl_sym, node, sym_type_literal)
+	members := b.bound.symbol_tables.alloc(1)
+	b.bound.symbol_tables.set(members, name_atom, sym)
+	b.bound.symbols.get_mut(tl_sym).members = members
+}
+
+fn (mut b Binder) add_late_bound_assignment_declaration_to_symbol(node mem.NodeId, sym_id mem.SymbolId) {
+	exports := b.get_exports(sym_id, 4)
+	assign_atom := b.intern(internal_symbol_name_assignment_declaration)
+	mut assign_sym := b.bound.symbol_tables.get(exports, assign_atom)
+	if assign_sym == mem.nil_symbol_id {
+		assign_sym = b.new_symbol(sym_none, assign_atom)
+		b.bound.symbol_tables.set(exports, assign_atom, assign_sym)
+	}
+	b.bound.symbols.get_mut(assign_sym).declarations << node
+}
+
+fn (mut b Binder) bind_module_exports_assignment(node mem.NodeId) {
+	if b.set_common_js_module_indicator(node) {
+		file_sym := b.bound.symbol_of(b.sf.root)
+		right := b.sf.tree.get_node_field(node, ast.slot_right[..])
+		flags := if expression_is_alias(b.sf, right) { sym_alias } else { sym_property }
+		exports := b.get_exports(file_sym, 4)
+		sym := b.declare_symbol(exports, file_sym, node, flags, sym_none)
+		b.set_value_declaration(sym, node)
+	}
+}
+
+fn (mut b Binder) bind_expando_property_assignment(node mem.NodeId) {
+	b.expando_assignments << ExpandoAssignmentInfo{
+		node: node
+		container: b.container
+		block_scope_container: b.block_scope_container
+	}
+}
+
+fn (mut b Binder) bind_deferred_expando_assignments() {
+	for info in b.expando_assignments {
+		b.container = info.container
+		b.block_scope_container = info.block_scope_container
+		b.bind_deferred_expando_assignment(info.node)
+	}
+}
+
+fn (mut b Binder) bind_common_js_type_exports(module_sym mem.SymbolId) {
+	if module_sym == mem.nil_symbol_id {
+		return
+	}
+	module_exports := b.bound.symbols.get(module_sym).exports
+	if module_exports == nil_symbol_table_id {
+		return
+	}
+	export_equals_atom := b.intern(internal_symbol_name_export_equals)
+	export_equals := b.bound.symbol_tables.get(module_exports, export_equals_atom)
+	if export_equals == mem.nil_symbol_id {
+		return
+	}
+	keys := b.bound.symbol_tables.keys(module_exports).clone()
+	for k in keys {
+		if k == export_equals_atom {
+			continue
+		}
+		sym_id := b.bound.symbol_tables.get(module_exports, k)
+		if sym_id == mem.nil_symbol_id {
+			continue
+		}
+		if (b.bound.symbols.get(sym_id).flags & (sym_type | sym_namespace)) != 0 {
+			ee_exports := b.get_exports(export_equals, 4)
+			b.bound.symbol_tables.set(ee_exports, k, sym_id)
+			b.bound.symbols.get_mut(export_equals).flags |= sym_namespace_module
+		}
+	}
+}
+
+fn (mut b Binder) bind_deferred_expando_assignment(node mem.NodeId) {
+	parent := b.get_parent_of_property_assignment(node)
+	mut sym := b.lookup_entity(parent, b.block_scope_container)
+	if sym == mem.nil_symbol_id {
+		sym = b.lookup_entity(parent, b.container)
+	}
+	sym = b.get_initializer_symbol(sym)
+	if sym != mem.nil_symbol_id {
+		b.bound.has_expando_assignments = true
+		if has_dynamic_name(b.sf, node) {
+			b.bind_anonymous_declaration(node, sym_property | sym_assignment, internal_symbol_name_computed)
+			b.add_late_bound_assignment_declaration_to_symbol(node, sym)
+		} else {
+			exports := b.get_exports(sym, 4)
+			name_atom := b.get_declaration_name_atom(node)
+			existing := b.bound.symbol_tables.get(exports, name_atom)
+			if existing == mem.nil_symbol_id
+				|| (b.bound.symbols.get(existing).flags & sym_assignment) != 0 {
+				b.declare_symbol(exports, sym, node, sym_property | sym_assignment, sym_property_excludes)
+			}
+		}
+	}
+}
+
+fn (b &Binder) get_parent_of_property_assignment(node mem.NodeId) mem.NodeId {
+	k := b.sf.kind(node)
+	if k == .binary_expression {
+		left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+		return b.sf.tree.expression_of(left)
+	}
+	if k == .call_expression {
+		return b.sf.tree.list_at(b.sf.tree.arguments_of(node), 0)
+	}
+	return mem.nil_node_id
+}
+
+fn (mut b Binder) bind_exports_or_object_define_property(node mem.NodeId) {
+	if b.set_common_js_module_indicator(node) {
+		file_sym := b.bound.symbol_of(b.sf.root)
+		mut flags := sym_function_scoped_variable
+		if b.sf.kind(node) == .binary_expression {
+			right := b.sf.tree.get_node_field(node, ast.slot_right[..])
+			if expression_is_alias(b.sf, right) {
+				flags = sym_alias
+			}
+		}
+		exports := b.get_exports(file_sym, 4)
+		b.declare_symbol(exports, file_sym, node, flags, sym_function_scoped_variable_excludes)
+	}
+}
+
+fn (b &Binder) get_initializer_symbol(sym_id mem.SymbolId) mem.SymbolId {
+	if sym_id == mem.nil_symbol_id {
+		return mem.nil_symbol_id
+	}
+	decl := b.bound.symbols.get(sym_id).value_declaration
+	if decl == mem.nil_node_id {
+		return mem.nil_symbol_id
+	}
+	dk := b.sf.kind(decl)
+	in_js := is_in_js_file(b.sf, decl)
+	if dk == .function_declaration || (in_js && dk == .class_declaration) {
+		return sym_id
+	}
+	mut init := mem.nil_node_id
+	if dk == .variable_declaration {
+		vlist := b.sf.tree.parent(decl)
+		is_const := vlist != mem.nil_node_id && (b.sf.tree.flags(vlist) & ast.nf_const) != 0
+		if in_js || is_const {
+			init = b.sf.tree.initializer_of(decl)
+		} else {
+			return mem.nil_symbol_id
+		}
+	} else if dk == .binary_expression && in_js {
+		init = b.sf.tree.get_node_field(decl, ast.slot_right[..])
+	} else {
+		return mem.nil_symbol_id
+	}
+	if is_expando_initializer(b.sf, decl, init) {
+		return b.bound.symbol_of(init)
+	}
+	return mem.nil_symbol_id
+}
+
+fn (mut b Binder) bind_this_property_assignment(node mem.NodeId) {
+	if !is_in_js_file(b.sf, node) {
+		return
+	}
+	left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+	if (b.sf.kind(left) == .property_access_expression
+		&& b.sf.kind(b.sf.tree.name_of(left)) == .private_identifier)
+		|| b.this_container == mem.nil_node_id {
+		return
+	}
+	class_sym, sym_table := b.get_this_class_and_symbol_table()
+	if sym_table != nil_symbol_table_id {
+		if has_dynamic_name(b.sf, node) {
+			b.declare_symbol_ex(sym_table, class_sym, node, sym_property, sym_none, true,
+				true)
+			b.add_late_bound_assignment_declaration_to_symbol(node, class_sym)
+		} else {
+			b.declare_symbol_ex(sym_table, class_sym, node, sym_property | sym_assignment,
+				sym_none, true, false)
+		}
+	}
+}
+
+fn (mut b Binder) get_this_class_and_symbol_table() (mem.SymbolId, SymbolTableId) {
+	if b.this_container == mem.nil_node_id {
+		return mem.nil_symbol_id, nil_symbol_table_id
+	}
+	match b.sf.kind(b.this_container) {
+		.constructor, .property_declaration, .method_declaration, .get_accessor, .set_accessor,
+		.class_static_block_declaration {
+			class_node := b.sf.tree.parent(b.this_container)
+			class_sym := b.bound.symbol_of(class_node)
+			if class_sym == mem.nil_symbol_id {
+				return mem.nil_symbol_id, nil_symbol_table_id
+			}
+			tbl := if is_static(b.sf, b.this_container) {
+				b.get_exports(class_sym, 4)
+			} else {
+				b.get_members(class_sym, 4)
+			}
+			return class_sym, tbl
+		}
+		else {
+			return mem.nil_symbol_id, nil_symbol_table_id
+		}
+	}
+}
+
+fn (mut b Binder) bind_enum_declaration(node mem.NodeId) {
+	if is_enum_const(b.sf, node) {
+		b.bind_block_scoped_declaration(node, sym_const_enum, sym_const_enum_excludes)
+	} else {
+		b.bind_block_scoped_declaration(node, sym_regular_enum, sym_regular_enum_excludes)
+	}
+}
+
+fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) {
+	name := b.sf.tree.name_of(node)
+	b.check_strict_mode_eval_or_arguments(node, name)
+	if name != mem.nil_node_id && !is_binding_pattern(b.sf, name) {
+		if is_variable_declaration_initialized_to_require(b.sf, node) {
+			b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
+		} else if is_block_or_catch_scoped(b.sf, node) {
+			b.bind_block_scoped_declaration(node, sym_block_scoped_variable, sym_block_scoped_variable_excludes)
+		} else if is_part_of_parameter_declaration(b.sf, node) {
+			b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable,
+				sym_parameter_excludes)
+		} else {
+			b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable,
+				sym_function_scoped_variable_excludes)
+		}
+	}
+}
+
+fn (mut b Binder) bind_parameter(node mem.NodeId) {
+	name := b.sf.tree.name_of(node)
+	parent := b.sf.tree.parent(node)
+	if (b.sf.tree.flags(node) & ast.nf_ambient) == 0 {
+		b.check_strict_mode_eval_or_arguments(node, name)
+	}
+	if name != mem.nil_node_id && is_binding_pattern(b.sf, name) {
+		params := b.sf.tree.list_slice(b.sf.tree.parameters_of(parent))
+		mut idx := -1
+		for i, p in params {
+			if p == node {
+				idx = i
+				break
+			}
+		}
+		b.bind_anonymous_declaration(node, sym_function_scoped_variable, '__${idx}')
+	} else {
+		b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable, sym_parameter_excludes)
+	}
+	if parent != mem.nil_node_id && is_parameter_property_declaration(b.sf, node, parent) {
+		class_decl := b.sf.tree.parent(parent)
+		class_sym := b.bound.symbol_of(class_decl)
+		qtok := b.sf.tree.get_node_field(node, ast.slot_question_token[..])
+		flags := sym_property | if qtok != mem.nil_node_id { sym_optional } else { sym_none }
+		members := b.get_members(class_sym, 4)
+		b.declare_symbol(members, class_sym, node, flags, sym_property_excludes)
+	}
+}
+
+fn (mut b Binder) bind_function_declaration(node mem.NodeId) {
+	b.note_async_function(node)
+	b.check_strict_mode_function_name(node)
+	b.bind_block_scoped_declaration(node, sym_function, sym_function_excludes)
+}
+
+fn (mut b Binder) get_infer_type_container(node mem.NodeId) mem.NodeId {
+	mut cur := node
+	for cur != mem.nil_node_id {
+		parent := b.sf.tree.parent(cur)
+		if parent != mem.nil_node_id && b.sf.kind(parent) == .conditional_type
+			&& b.sf.tree.get_node_field(parent, ast.slot_extends_type[..]) == cur {
+			return parent
+		}
+		cur = parent
+	}
+	return mem.nil_node_id
+}
+
+fn (mut b Binder) bind_anonymous_declaration(node mem.NodeId, symbol_flags SymbolFlags, name string) mem.SymbolId {
+	sym := b.new_symbol_str(symbol_flags, name)
+	if (symbol_flags & (sym_enum_member | sym_class_member)) != 0 {
+		b.bound.symbols.get_mut(sym).parent = b.bound.symbol_of(b.container)
+	}
+	b.add_declaration_to_symbol(sym, node, symbol_flags)
+	return sym
+}
+
+fn (mut b Binder) bind_block_scoped_declaration(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) mem.SymbolId {
+	bsc := b.block_scope_container
+	bsk := b.sf.kind(bsc)
+	if bsk == .module_declaration
+		|| (bsk == .source_file && b.is_external_or_common_js_module()) {
+		return b.declare_module_member(node, symbol_flags, symbol_excludes)
+	}
+	locals := b.get_locals(bsc)
+	return b.declare_symbol(locals, mem.nil_symbol_id, node, symbol_flags, symbol_excludes)
+}
+
+fn (mut b Binder) bind_type_parameter(node mem.NodeId) {
+	parent := b.sf.tree.parent(node)
+	if parent != mem.nil_node_id && b.sf.kind(parent) == .infer_type {
+		container := b.get_infer_type_container(parent)
+		if container != mem.nil_node_id {
+			locals := b.get_locals(container)
+			b.declare_symbol(locals, mem.nil_symbol_id, node, sym_type_parameter, sym_type_parameter_excludes)
+		} else {
+			name := b.get_declaration_name(node)
+			b.bind_anonymous_declaration(node, sym_type_parameter, name)
+		}
+	} else {
+		b.declare_symbol_and_add_to_symbol_table(node, sym_type_parameter, sym_type_parameter_excludes)
+	}
+}
+
+fn (mut b Binder) lookup_entity(node mem.NodeId, container mem.NodeId) mem.SymbolId {
+	if node == mem.nil_node_id {
+		return mem.nil_symbol_id
+	}
+	if b.sf.kind(node) == .identifier {
+		return b.lookup_name(b.sf.tree.identifier_atom(node), container)
+	}
+	expr := b.sf.tree.expression_of(node)
+	mut tbl := nil_symbol_table_id
+	if expr != mem.nil_node_id && b.sf.kind(expr) == .this_keyword {
+		_, tbl = b.get_this_class_and_symbol_table()
+	} else {
+		init_sym := b.get_initializer_symbol(b.lookup_entity(expr, container))
+		if init_sym != mem.nil_symbol_id {
+			tbl = b.bound.symbols.get(init_sym).exports
+		}
+	}
+	if tbl != nil_symbol_table_id {
+		name_node := get_element_or_property_access_name(b.sf, node)
+		if name_node != mem.nil_node_id {
+			atom := b.intern(b.sf.tree.text_of(name_node))
+			return b.bound.symbol_tables.get(tbl, atom)
+		}
+	}
+	return mem.nil_symbol_id
+}
+
+fn (mut b Binder) lookup_name(name mem.AtomId, start_container mem.NodeId) mem.SymbolId {
+	mut container := start_container
+	for container != mem.nil_node_id {
+		locals := b.bound.locals_of(container)
+		if locals != nil_symbol_table_id {
+			local := b.bound.symbol_tables.get(locals, name)
+			if local != mem.nil_symbol_id
+				&& (b.bound.symbols.get(local).flags & (sym_value | sym_export_value | sym_alias)) != 0 {
+				exp := b.bound.symbols.get(local).export_symbol
+				return if exp != mem.nil_symbol_id { exp } else { local }
+			}
+		}
+		csym := b.bound.symbol_of(container)
+		if csym != mem.nil_symbol_id {
+			exports := b.bound.symbols.get(csym).exports
+			if exports != nil_symbol_table_id {
+				sym := b.bound.symbol_tables.get(exports, name)
+				if sym != mem.nil_symbol_id {
+					return sym
+				}
+			}
+		}
+		if container == b.container {
+			break
+		}
+		container = b.sf.tree.parent(container)
+	}
+	return mem.nil_symbol_id
+}
+
+// ============================================================================
+// Strict-Mode & Contextual Identifier Checks
+// ============================================================================
+
+fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
+	flags := b.sf.tree.flags(node)
+	if b.sf.parse_diagnostics.len == 0 && (flags & (ast.nf_ambient | ast.nf_jsdoc)) == 0
+		&& !is_identifier_name(b.sf, node) {
+		txt := b.sf.tree.identifier_text(node)
+		orig_kw := scanner.lookup_keyword(txt)
+		if orig_kw == .identifier {
+			return
+		}
+		if u16(orig_kw) >= u16(ast.kind_first_future_reserved_word)
+			&& u16(orig_kw) <= u16(ast.kind_last_future_reserved_word) {
+			msg := b.get_strict_mode_identifier_message(node)
+			b.error_on_node(node, msg, declaration_name_to_string(b.sf, node))
+		} else if orig_kw == .await_keyword {
+			if is_external_module(b.sf) && is_in_top_level_context(b.sf, node) {
+				b.error_on_node(node, 1262, declaration_name_to_string(b.sf, node))
+			} else if (flags & ast.nf_await_context) != 0 {
+				b.error_on_node(node, 1359, declaration_name_to_string(b.sf, node))
+			}
+		} else if orig_kw == .yield_keyword && (flags & ast.nf_yield_context) != 0 {
+			b.error_on_node(node, 1359, declaration_name_to_string(b.sf, node))
+		}
+	}
+}
+
+fn (mut b Binder) check_private_identifier(node mem.NodeId) {
+	if b.sf.parse_diagnostics.len == 0 && b.sf.tree.identifier_text(node) == '#constructor' {
+		b.error_on_node(node, 18012, declaration_name_to_string(b.sf, node))
+	}
+}
+
+fn (b &Binder) get_strict_mode_identifier_message(node mem.NodeId) u32 {
+	if get_containing_class(b.sf, node) != mem.nil_node_id {
+		return 1213
+	}
+	if b.sf.external_module_indicator != mem.nil_node_id {
+		return 1214
+	}
+	return 1212
+}
+
+fn (mut b Binder) check_strict_mode_function_name(node mem.NodeId) {
+	if (b.sf.tree.flags(node) & ast.nf_ambient) == 0 {
+		b.check_strict_mode_eval_or_arguments(node, b.sf.tree.name_of(node))
+	}
+}
+
+fn (mut b Binder) check_strict_mode_binary_expression(node mem.NodeId) {
+	left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+	op := b.sf.kind(b.sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+	if is_left_hand_side_expression(b.sf, left) && ast.is_assignment_operator_kind(op) {
+		b.check_strict_mode_eval_or_arguments(node, left)
+	}
+}
+
+fn (mut b Binder) check_strict_mode_catch_clause(node mem.NodeId) {
+	vdecl := b.sf.tree.get_node_field(node, ast.slot_variable_declaration[..])
+	if vdecl != mem.nil_node_id {
+		b.check_strict_mode_eval_or_arguments(node, b.sf.tree.name_of(vdecl))
+	}
+}
+
+fn (mut b Binder) check_strict_mode_delete_expression(node mem.NodeId) {
+	expr := b.sf.tree.expression_of(node)
+	if expr != mem.nil_node_id && b.sf.kind(expr) == .identifier {
+		b.error_on_node(expr, 1102)
+	}
+}
+
+fn (mut b Binder) check_strict_mode_postfix_unary_expression(node mem.NodeId) {
+	op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(node, ast.slot_operator[..]))) }
+	if op == .plus_plus_token || op == .minus_minus_token {
+		b.check_strict_mode_eval_or_arguments(node, b.sf.tree.get_node_field(node, ast.slot_operand[..]))
+	}
+}
+
+fn (mut b Binder) check_strict_mode_prefix_unary_expression(node mem.NodeId) {
+	op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(node, ast.slot_operator[..]))) }
+	if op == .plus_plus_token || op == .minus_minus_token {
+		b.check_strict_mode_eval_or_arguments(node, b.sf.tree.get_node_field(node, ast.slot_operand[..]))
+	}
+}
+
+fn (mut b Binder) check_strict_mode_with_statement(node mem.NodeId) {
+	b.error_on_first_token(node, 1101)
+}
+
+fn (mut b Binder) check_strict_mode_labeled_statement(node mem.NodeId) {
+	stmt := b.sf.tree.get_node_field(node, ast.slot_statement[..])
+	if is_declaration_statement(b.sf, stmt) || b.sf.kind(stmt) == .variable_statement {
+		label := b.sf.tree.get_node_field(node, ast.slot_label[..])
+		b.error_on_first_token(label, 1344)
+	}
+}
+
+fn is_eval_or_arguments_identifier(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if node != mem.nil_node_id && sf.kind(node) == .identifier {
+		t := sf.tree.identifier_text(node)
+		return t == 'eval' || t == 'arguments'
+	}
+	return false
+}
+
+fn (mut b Binder) check_strict_mode_eval_or_arguments(context_node mem.NodeId, name mem.NodeId) {
+	if is_eval_or_arguments_identifier(b.sf, name) {
+		msg := b.get_strict_mode_eval_or_arguments_message(context_node)
+		b.error_on_node(name, msg, b.sf.tree.identifier_text(name))
+	}
+}
+
+fn (b &Binder) get_strict_mode_eval_or_arguments_message(node mem.NodeId) u32 {
+	if is_class_like(b.sf, node) || get_containing_class(b.sf, node) != mem.nil_node_id {
+		return 1210
+	}
+	if b.sf.external_module_indicator != mem.nil_node_id {
+		return 1215
+	}
+	return 1100
+}
+
+// ============================================================================
+// Container & Control-Flow Traversal
+// ============================================================================
+
+pub fn get_container_flags(sf &ast.SourceFileData, node mem.NodeId) ContainerFlags {
+	k := sf.kind(node)
+	match k {
+		.class_expression, .class_declaration, .enum_declaration, .object_literal_expression,
+		.type_literal, .jsx_attributes {
+			return container_is_container
+		}
+		.interface_declaration {
+			return container_is_container | container_is_interface
+		}
+		.module_declaration, .type_alias_declaration, .js_type_alias_declaration,
+		.mapped_type, .index_signature {
+			return container_is_container | container_has_locals
+		}
+		.source_file {
+			return container_is_container | container_is_control_flow_container | container_has_locals
+		}
+		.get_accessor, .set_accessor, .method_declaration {
+			mut f := container_is_container | container_is_control_flow_container
+				| container_has_locals | container_is_function_like | container_is_this_container
+			if is_object_literal_or_class_expression_method_or_accessor(sf, node) {
+				f |= container_is_object_literal_or_class_expr_method_or_accessor
+			}
+			return f
+		}
+		.constructor, .function_declaration, .class_static_block_declaration {
+			return container_is_container | container_is_control_flow_container
+				| container_has_locals | container_is_function_like | container_is_this_container
+		}
+		.method_signature, .call_signature, .function_type, .construct_signature,
+		.constructor_type {
+			return container_is_container | container_is_control_flow_container
+				| container_has_locals | container_is_function_like | container_propagates_this_keyword
+		}
+		.function_expression {
+			return container_is_container | container_is_control_flow_container
+				| container_has_locals | container_is_function_like | container_is_function_expression
+				| container_is_this_container
+		}
+		.arrow_function {
+			return container_is_container | container_is_control_flow_container
+				| container_has_locals | container_is_function_like | container_is_function_expression
+				| container_propagates_this_keyword
+		}
+		.module_block {
+			return container_is_control_flow_container
+		}
+		.property_declaration {
+			if sf.tree.initializer_of(node) != mem.nil_node_id {
+				return container_is_control_flow_container | container_is_this_container
+			}
+			return container_none
+		}
+		.catch_clause, .for_statement, .for_in_statement, .for_of_statement, .case_block {
+			return container_is_block_scoped_container | container_has_locals
+		}
+		.block {
+			parent := sf.tree.parent(node)
+			if parent != mem.nil_node_id && (ast.is_function_like_kind(sf.kind(parent))
+				|| sf.kind(parent) == .class_static_block_declaration) {
+				return container_none
+			}
+			return container_is_block_scoped_container | container_has_locals
+		}
+		else {
+			return container_none
+		}
+	}
+}
+
+fn (mut b Binder) add_to_container_chain(next mem.NodeId) {
+	if b.last_container != mem.nil_node_id {
+		b.bound.node_to_next_container.set(u32(b.last_container), u32(next))
+	}
+	b.last_container = next
+}
+
+fn (mut b Binder) bind_container(node mem.NodeId, container_flags ContainerFlags) {
+	save_container := b.container
+	save_this_container := b.this_container
+	save_block_scope_container := b.block_scope_container
+
+	if (container_flags & container_is_container) != 0 {
+		b.container = node
+		b.block_scope_container = node
+		if (container_flags & container_has_locals) != 0 {
+			b.add_to_container_chain(node)
+		}
+	} else if (container_flags & container_is_block_scoped_container) != 0 {
+		b.block_scope_container = node
+		b.add_to_container_chain(node)
+	}
+	if (container_flags & container_is_this_container) != 0 {
+		b.this_container = node
+	}
+
+	k := b.sf.kind(node)
+	if (container_flags & container_is_control_flow_container) != 0 {
+		save_flow_container := b.flow_container
+		save_current_flow := b.current_flow
+		save_break_target := b.current_break_target
+		save_continue_target := b.current_continue_target
+		save_return_target := b.current_return_target
+		save_exception_target := b.current_exception_target
+		save_active_labels := b.active_labels.clone()
+		save_has_explicit_return := b.has_explicit_return
+		save_seen_this_keyword := b.seen_this_keyword
+
+		is_gen_fn_expr := k == .function_expression
+			&& b.sf.tree.get_node_field(node, ast.slot_asterisk_token[..]) != mem.nil_node_id
+		is_immediately_invoked := ((container_flags & container_is_function_expression) != 0
+			&& !has_syntactic_modifier(b.sf, node, ast.mf_async) && !is_gen_fn_expr
+			&& is_immediately_invoked_function_expression(b.sf, node) != mem.nil_node_id)
+			|| k == .class_static_block_declaration
+
+		if !is_immediately_invoked {
+			b.flow_container = node
+			start_flow := b.new_flow_node(flow_start)
+			b.current_flow = start_flow
+			if (container_flags & (container_is_function_expression | container_is_object_literal_or_class_expr_method_or_accessor)) != 0 {
+				b.bound.flows.get_mut(start_flow).node = node
+			}
+		}
+
+		if is_immediately_invoked || k == .constructor {
+			b.current_return_target = b.create_branch_label()
+		} else {
+			b.current_return_target = mem.nil_flow_id
+		}
+		b.current_exception_target = mem.nil_flow_id
+		b.current_break_target = mem.nil_flow_id
+		b.current_continue_target = mem.nil_flow_id
+		b.active_labels.clear()
+		b.has_explicit_return = false
+		b.seen_this_keyword = false
+
+		b.bind_children(node)
+
+		b.clear_node_flags(node, ast.nf_reachability_and_emit_flags | ast.nf_contains_this)
+		if b.current_flow != mem.nil_flow_id
+			&& (b.bound.flows.get(b.current_flow).flags & flow_unreachable) == 0
+			&& (container_flags & container_is_function_like) != 0 {
+			body := b.sf.tree.body_of(node)
+			if body != mem.nil_node_id {
+				b.add_node_flags(node, ast.nf_has_implicit_return)
+				if b.has_explicit_return {
+					b.add_node_flags(node, ast.nf_has_explicit_return)
+				}
+				b.bound.node_to_end_flow.set(u32(node), u32(b.current_flow))
+			}
+		}
+		if b.seen_this_keyword {
+			b.add_node_flags(node, ast.nf_contains_this)
+		}
+		if k == .source_file && b.emit_flags != 0 {
+			b.add_node_flags(node, b.emit_flags)
+		}
+		if b.current_return_target != mem.nil_flow_id {
+			b.add_antecedent(b.current_return_target, b.current_flow)
+			b.current_flow = b.finish_flow_label(b.current_return_target)
+			if k == .constructor || k == .class_static_block_declaration {
+				b.bound.node_to_return_flow.set(u32(node), u32(b.current_flow))
+			}
+		}
+		if !is_immediately_invoked {
+			b.flow_container = save_flow_container
+			b.current_flow = save_current_flow
+		}
+		b.current_break_target = save_break_target
+		b.current_continue_target = save_continue_target
+		b.current_return_target = save_return_target
+		b.current_exception_target = save_exception_target
+		b.active_labels = save_active_labels
+		b.has_explicit_return = save_has_explicit_return
+		if (container_flags & container_propagates_this_keyword) != 0 {
+			b.seen_this_keyword = save_seen_this_keyword || b.seen_this_keyword
+		} else {
+			b.seen_this_keyword = save_seen_this_keyword
+		}
+	} else if (container_flags & container_is_interface) != 0 {
+		save_seen_this := b.seen_this_keyword
+		b.seen_this_keyword = false
+		b.bind_children(node)
+		if b.seen_this_keyword {
+			b.add_node_flags(node, ast.nf_contains_this)
+		} else {
+			b.clear_node_flags(node, ast.nf_contains_this)
+		}
+		b.seen_this_keyword = save_seen_this
+	} else {
+		b.bind_children(node)
+	}
+
+	if k == .source_file && b.sf.is_js() {
+		// Deferred top-level JS @typedef/@callback tags run after CommonJS indicators are detected
+		if b.deferred_js_typedefs.len > 0 {
+			deferred := b.deferred_js_typedefs.clone()
+			b.deferred_js_typedefs.clear()
+			for info in deferred {
+				b.container = info.container
+				b.block_scope_container = info.block_scope_container
+				b.bind_js_typedef_or_callback_tag(info.tag)
+			}
+		}
+		if b.seen_common_js_module_indicator {
+			b.declare_common_js_variable('module')
+			b.declare_common_js_variable('exports')
+		}
+	}
+
+	if (k == .source_file && b.is_external_or_common_js_module())
+		|| is_ambient_module(b.sf, node) {
+		b.bind_common_js_type_exports(b.bound.symbol_of(node))
+	}
+
+	b.container = save_container
+	b.this_container = save_this_container
+	b.block_scope_container = save_block_scope_container
+}
+
+fn (mut b Binder) declare_common_js_variable(name string) {
+	locals := b.get_locals(b.sf.root)
+	atom := b.intern(name)
+	if b.bound.symbol_tables.get(locals, atom) == mem.nil_symbol_id {
+		sym := b.new_symbol(sym_function_scoped_variable | sym_module_exports, atom)
+		mut s := b.bound.symbols.get_mut(sym)
+		s.declarations << b.sf.root
+		s.value_declaration = b.sf.root
+		if name == 'module' {
+			exp_atom := b.intern('exports')
+			exp_prop := b.new_symbol(sym_module_exports | sym_property, exp_atom)
+			mut ep := b.bound.symbols.get_mut(exp_prop)
+			ep.declarations << b.sf.root
+			ep.value_declaration = b.sf.root
+			ep.parent = sym
+			members := b.bound.symbol_tables.alloc(1)
+			b.bound.symbol_tables.set(members, exp_atom, exp_prop)
+			b.bound.symbols.get_mut(sym).members = members
+		}
+		b.bound.symbol_tables.set(locals, atom, sym)
+	}
+}
+
+fn (mut b Binder) bind_children(node mem.NodeId) {
+	save_in_assign := b.in_assignment_pattern
+	b.in_assignment_pattern = false
+
+	if b.current_flow == b.bound.unreachable_flow {
+		b.bound.node_to_flow.delete(u32(node))
+		if is_potentially_executable_node(b.sf, node) {
+			b.add_node_flags(node, ast.nf_unreachable)
+		}
+		b.bind_each_child(node)
+		b.in_assignment_pattern = save_in_assign
+		return
+	}
+
+	k := b.sf.kind(node)
+	if u16(k) >= u16(ast.kind_first_statement) && u16(k) <= u16(ast.kind_last_statement) {
+		if b.current_flow != mem.nil_flow_id {
+			b.bound.node_to_flow.set(u32(node), u32(b.current_flow))
+		}
+	}
+
+	match k {
+		.while_statement {
+			b.bind_while_statement(node)
+		}
+		.do_statement {
+			b.bind_do_statement(node)
+		}
+		.for_statement {
+			b.bind_for_statement(node)
+		}
+		.for_in_statement, .for_of_statement {
+			b.bind_for_in_or_for_of_statement(node)
+		}
+		.if_statement {
+			b.bind_if_statement(node)
+		}
+		.return_statement {
+			b.bind_return_statement(node)
+		}
+		.throw_statement {
+			b.bind_throw_statement(node)
+		}
+		.break_statement {
+			b.bind_break_statement(node)
+		}
+		.continue_statement {
+			b.bind_continue_statement(node)
+		}
+		.try_statement {
+			b.bind_try_statement(node)
+		}
+		.switch_statement {
+			b.bind_switch_statement(node)
+		}
+		.case_block {
+			b.bind_case_block(node)
+		}
+		.case_clause, .default_clause {
+			b.bind_case_or_default_clause(node)
+		}
+		.expression_statement {
+			b.bind_expression_statement(node)
+		}
+		.labeled_statement {
+			b.bind_labeled_statement(node)
+		}
+		.prefix_unary_expression {
+			b.bind_prefix_unary_expression_flow(node)
+		}
+		.postfix_unary_expression {
+			b.bind_postfix_unary_expression_flow(node)
+		}
+		.binary_expression {
+			if is_destructuring_assignment(b.sf, node) {
+				b.in_assignment_pattern = save_in_assign
+				b.bind_destructuring_assignment_flow(node)
+				return
+			}
+			b.bind_binary_expression_flow(node)
+		}
+		.delete_expression {
+			b.bind_delete_expression_flow(node)
+		}
+		.conditional_expression {
+			b.bind_conditional_expression_flow(node)
+		}
+		.variable_declaration {
+			b.bind_variable_declaration_flow(node)
+		}
+		.property_access_expression, .element_access_expression {
+			b.bind_access_expression_flow(node)
+		}
+		.call_expression {
+			b.bind_call_expression_flow(node)
+		}
+		.non_null_expression {
+			b.bind_non_null_expression_flow(node)
+		}
+		.source_file {
+			stmts := b.sf.tree.statements_of(node)
+			b.bind_each_statement_functions_first(stmts)
+			eof := b.sf.tree.get_node_field(node, ast.slot_end_of_file_token[..])
+			b.bind(eof)
+		}
+		.block, .module_block {
+			stmts := b.sf.tree.statements_of(node)
+			b.bind_each_statement_functions_first(stmts)
+		}
+		.binding_element {
+			b.bind_binding_element_flow(node)
+		}
+		.parameter {
+			b.bind_parameter_flow(node)
+		}
+		.object_literal_expression, .array_literal_expression, .property_assignment,
+		.spread_element {
+			b.in_assignment_pattern = save_in_assign
+			b.bind_each_child(node)
+		}
+		else {
+			b.bind_each_child(node)
+		}
+	}
+	b.in_assignment_pattern = save_in_assign
+}
+
+@[direct_array_access]
+fn (mut b Binder) bind_each_child(node mem.NodeId) {
+	if node == mem.nil_node_id {
+		return
+	}
+	cls := b.sf.tree.class(node)
+	mut walk := ast.class_walk[cls]
+	mut slot_idx := 0
+	for walk != 0 {
+		code := u8(walk & 0xf)
+		val := b.sf.tree.slot(node, slot_idx)
+		if val != 0 {
+			if code == ast.walk_node_list || code == ast.walk_modifier_list
+				|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+				list_id := mem.NodeListId(val)
+				if list_id > mem.empty_node_list_id {
+					meta := b.sf.tree.list_meta(list_id)
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for i in start .. end {
+						child := b.sf.tree.list_nodes[i]
+						if child != mem.nil_node_id {
+							b.bind(child)
+						}
+					}
+				}
+			} else if code != ast.walk_stop {
+				b.bind(mem.NodeId(val))
+			}
+		}
+		walk >>= 4
+		slot_idx++
+	}
+}
+
+fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
+	if list_id <= mem.empty_node_list_id {
+		return
+	}
+	meta := b.sf.tree.list_meta(list_id)
+	start := int(meta.start)
+	end := start + int(meta.len)
+	for i in start .. end {
+		child := b.sf.tree.list_nodes[i]
+		if child != mem.nil_node_id {
+			b.bind(child)
+		}
+	}
+}
+
+fn (mut b Binder) bind_each_statement_functions_first(statements mem.NodeListId) {
+	if statements <= mem.empty_node_list_id {
+		return
+	}
+	meta := b.sf.tree.list_meta(statements)
+	start := int(meta.start)
+	end := start + int(meta.len)
+	for i in start .. end {
+		n := b.sf.tree.list_nodes[i]
+		if n != mem.nil_node_id && b.sf.kind(n) == .function_declaration {
+			b.bind(n)
+		}
+	}
+	for i in start .. end {
+		n := b.sf.tree.list_nodes[i]
+		if n != mem.nil_node_id && b.sf.kind(n) != .function_declaration {
+			b.bind(n)
+		}
+	}
+}
+
+// ============================================================================
+// Control-Flow Graph Construction for Statements & Expressions
+// ============================================================================
+
+fn (mut b Binder) set_continue_target(node_in mem.NodeId, target mem.FlowId) mem.FlowId {
+	mut node := node_in
+	mut idx := b.active_labels.len - 1
+	for idx >= 0 {
+		parent := b.sf.tree.parent(node)
+		if parent == mem.nil_node_id || b.sf.kind(parent) != .labeled_statement {
+			break
+		}
+		b.active_labels[idx].continue_target = target
+		idx--
+		node = parent
+	}
+	return target
+}
+
+fn (mut b Binder) bind_condition(node mem.NodeId, true_target mem.FlowId, false_target mem.FlowId) {
+	saved_true := b.current_true_target
+	saved_false := b.current_false_target
+	b.current_true_target = true_target
+	b.current_false_target = false_target
+	b.bind(node)
+	b.current_true_target = saved_true
+	b.current_false_target = saved_false
+
+	if node == mem.nil_node_id
+		|| (!is_logical_assignment_expression(b.sf, node) && !is_logical_expression(b.sf, node)
+		&& !(is_optional_chain(b.sf, node) && is_outermost_optional_chain(b.sf, node))) {
+		tflow := b.create_flow_condition(flow_true_condition, b.current_flow, node)
+		b.add_antecedent(true_target, tflow)
+		fflow := b.create_flow_condition(flow_false_condition, b.current_flow, node)
+		b.add_antecedent(false_target, fflow)
+	}
+}
+
+fn is_logical_assignment_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
+	return is_logical_or_coalescing_assignment_expression(sf, skip_parentheses(sf, node))
+}
+
+fn (mut b Binder) bind_iterative_statement(node mem.NodeId, break_target mem.FlowId, continue_target mem.FlowId) {
+	save_break := b.current_break_target
+	save_continue := b.current_continue_target
+	b.current_break_target = break_target
+	b.current_continue_target = continue_target
+	b.bind(node)
+	b.current_break_target = save_break
+	b.current_continue_target = save_continue
+}
+
+fn (mut b Binder) bind_assignment_target_flow(node mem.NodeId) {
+	if node == mem.nil_node_id {
+		return
+	}
+	k := b.sf.kind(node)
+	if k == .array_literal_expression {
+		elems := b.sf.tree.elements_of(node)
+		for e in b.sf.tree.list_slice(elems) {
+			if b.sf.kind(e) == .spread_element {
+				b.bind_assignment_target_flow(b.sf.tree.expression_of(e))
+			} else {
+				b.bind_destructuring_target_flow(e)
+			}
+		}
+	} else if k == .object_literal_expression {
+		props := b.sf.tree.properties_of(node)
+		for p in b.sf.tree.list_slice(props) {
+			pk := b.sf.kind(p)
+			if pk == .property_assignment {
+				b.bind_destructuring_target_flow(b.sf.tree.initializer_of(p))
+			} else if pk == .shorthand_property_assignment {
+				b.bind_assignment_target_flow(b.sf.tree.name_of(p))
+			} else if pk == .spread_assignment {
+				b.bind_assignment_target_flow(b.sf.tree.expression_of(p))
+			}
+		}
+	} else if b.is_narrowable_reference(node) {
+		b.current_flow = b.create_flow_mutation(flow_assignment, b.current_flow, node)
+	}
+}
+
+fn (mut b Binder) bind_destructuring_target_flow(node mem.NodeId) {
+	if b.sf.kind(node) == .binary_expression
+		&& b.sf.kind(b.sf.tree.get_node_field(node, ast.slot_operator_token[..])) == .equals_token {
+		b.bind_assignment_target_flow(b.sf.tree.get_node_field(node, ast.slot_left[..]))
+	} else {
+		b.bind_assignment_target_flow(node)
+	}
+}
+
+fn (mut b Binder) bind_while_statement(node mem.NodeId) {
+	pre_while_label := b.set_continue_target(node, b.create_loop_label())
+	pre_body_label := b.create_branch_label()
+	post_while_label := b.create_branch_label()
+	b.add_antecedent(pre_while_label, b.current_flow)
+	b.current_flow = pre_while_label
+	b.bind_condition(b.sf.tree.expression_of(node), pre_body_label, post_while_label)
+	b.current_flow = b.finish_flow_label(pre_body_label)
+	b.bind_iterative_statement(b.sf.tree.get_node_field(node, ast.slot_statement[..]),
+		post_while_label, pre_while_label)
+	b.add_antecedent(pre_while_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(post_while_label)
+}
+
+fn (mut b Binder) bind_do_statement(node mem.NodeId) {
+	pre_do_label := b.create_loop_label()
+	pre_cond_label := b.set_continue_target(node, b.create_branch_label())
+	post_do_label := b.create_branch_label()
+	b.add_antecedent(pre_do_label, b.current_flow)
+	b.current_flow = pre_do_label
+	b.bind_iterative_statement(b.sf.tree.get_node_field(node, ast.slot_statement[..]),
+		post_do_label, pre_cond_label)
+	b.add_antecedent(pre_cond_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(pre_cond_label)
+	b.bind_condition(b.sf.tree.expression_of(node), pre_do_label, post_do_label)
+	b.current_flow = b.finish_flow_label(post_do_label)
+}
+
+fn (mut b Binder) bind_for_statement(node mem.NodeId) {
+	init := b.sf.tree.initializer_of(node)
+	cond := b.sf.tree.get_node_field(node, ast.slot_condition[..])
+	incr := b.sf.tree.get_node_field(node, ast.slot_incrementor[..])
+	stmt := b.sf.tree.get_node_field(node, ast.slot_statement[..])
+
+	b.bind(init)
+	if b.current_flow == b.bound.unreachable_flow {
+		b.bind(cond)
+		b.bind(stmt)
+		b.bind(incr)
+		return
+	}
+	pre_loop_label := b.set_continue_target(node, b.create_loop_label())
+	pre_body_label := b.create_branch_label()
+	pre_incr_label := b.create_branch_label()
+	post_loop_label := b.create_branch_label()
+	b.add_antecedent(pre_loop_label, b.current_flow)
+	b.current_flow = pre_loop_label
+	b.bind_condition(cond, pre_body_label, post_loop_label)
+	b.current_flow = b.finish_flow_label(pre_body_label)
+	b.bind_iterative_statement(stmt, post_loop_label, pre_incr_label)
+	b.add_antecedent(pre_incr_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(pre_incr_label)
+	b.bind(incr)
+	b.add_antecedent(pre_loop_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(post_loop_label)
+}
+
+fn (mut b Binder) bind_for_in_or_for_of_statement(node mem.NodeId) {
+	expr := b.sf.tree.expression_of(node)
+	init := b.sf.tree.initializer_of(node)
+	stmt := b.sf.tree.get_node_field(node, ast.slot_statement[..])
+	b.bind(expr)
+	if b.current_flow == b.bound.unreachable_flow {
+		b.bind(init)
+		b.bind(stmt)
+		return
+	}
+	pre_loop_label := b.set_continue_target(node, b.create_loop_label())
+	post_loop_label := b.create_branch_label()
+	b.add_antecedent(pre_loop_label, b.current_flow)
+	b.current_flow = pre_loop_label
+	if b.sf.kind(node) == .for_of_statement {
+		b.bind(b.sf.tree.get_node_field(node, ast.slot_await_modifier[..]))
+	}
+	b.add_antecedent(post_loop_label, b.current_flow)
+	b.bind(init)
+	if init != mem.nil_node_id && b.sf.kind(init) != .variable_declaration_list {
+		b.bind_assignment_target_flow(init)
+	}
+	b.bind_iterative_statement(stmt, post_loop_label, pre_loop_label)
+	b.add_antecedent(pre_loop_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(post_loop_label)
+}
+
+fn (mut b Binder) bind_if_statement(node mem.NodeId) {
+	then_label := b.create_branch_label()
+	else_label := b.create_branch_label()
+	post_if_label := b.create_branch_label()
+	b.bind_condition(b.sf.tree.expression_of(node), then_label, else_label)
+	b.current_flow = b.finish_flow_label(then_label)
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_then_statement[..]))
+	b.add_antecedent(post_if_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(else_label)
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_else_statement[..]))
+	b.add_antecedent(post_if_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(post_if_label)
+}
+
+fn (mut b Binder) bind_return_statement(node mem.NodeId) {
+	b.bind(b.sf.tree.expression_of(node))
+	if b.current_return_target != mem.nil_flow_id {
+		b.add_antecedent(b.current_return_target, b.current_flow)
+	}
+	b.current_flow = b.bound.unreachable_flow
+	b.has_explicit_return = true
+	b.has_flow_effects = true
+}
+
+fn (mut b Binder) bind_throw_statement(node mem.NodeId) {
+	b.bind(b.sf.tree.expression_of(node))
+	b.current_flow = b.bound.unreachable_flow
+	b.has_flow_effects = true
+}
+
+fn (mut b Binder) bind_break_statement(node mem.NodeId) {
+	b.bind_break_or_continue_statement(b.sf.tree.get_node_field(node, ast.slot_label[..]),
+		b.current_break_target, true)
+}
+
+fn (mut b Binder) bind_continue_statement(node mem.NodeId) {
+	b.bind_break_or_continue_statement(b.sf.tree.get_node_field(node, ast.slot_label[..]),
+		b.current_continue_target, false)
+}
+
+fn (mut b Binder) bind_break_or_continue_statement(label mem.NodeId, current_target mem.FlowId, is_break bool) {
+	b.bind(label)
+	if label != mem.nil_node_id {
+		atom := b.sf.tree.identifier_atom(label)
+		for i := b.active_labels.len - 1; i >= 0; i-- {
+			if b.active_labels[i].name == atom {
+				b.active_labels[i].referenced = true
+				target := if is_break {
+					b.active_labels[i].break_target
+				} else {
+					b.active_labels[i].continue_target
+				}
+				b.bind_break_or_continue_flow(target)
+				break
+			}
+		}
+	} else {
+		b.bind_break_or_continue_flow(current_target)
+	}
+}
+
+fn (mut b Binder) bind_break_or_continue_flow(flow_label mem.FlowId) {
+	if flow_label != mem.nil_flow_id {
+		b.add_antecedent(flow_label, b.current_flow)
+		b.current_flow = b.bound.unreachable_flow
+		b.has_flow_effects = true
+	}
+}
+
+fn (mut b Binder) bind_try_statement(node mem.NodeId) {
+	try_block := b.sf.tree.get_node_field(node, ast.slot_try_block[..])
+	catch_clause := b.sf.tree.get_node_field(node, ast.slot_catch_clause[..])
+	finally_block := b.sf.tree.get_node_field(node, ast.slot_finally_block[..])
+
+	save_return_target := b.current_return_target
+	save_exception_target := b.current_exception_target
+	normal_exit_label := b.create_branch_label()
+	return_label := b.create_branch_label()
+	mut exception_label := b.create_branch_label()
+	if finally_block != mem.nil_node_id {
+		b.current_return_target = return_label
+	}
+	b.add_antecedent(exception_label, b.current_flow)
+	b.current_exception_target = exception_label
+	b.bind(try_block)
+	b.add_antecedent(normal_exit_label, b.current_flow)
+
+	if catch_clause != mem.nil_node_id {
+		b.current_flow = b.finish_flow_label(exception_label)
+		exception_label = b.create_branch_label()
+		b.add_antecedent(exception_label, b.current_flow)
+		b.current_exception_target = exception_label
+		b.bind(catch_clause)
+		b.add_antecedent(normal_exit_label, b.current_flow)
+	}
+
+	b.current_return_target = save_return_target
+	b.current_exception_target = save_exception_target
+
+	if finally_block != mem.nil_node_id {
+		finally_label := b.create_branch_label()
+		normal_ants := b.bound.flows.get(normal_exit_label).antecedents.clone()
+		exc_ants := b.bound.flows.get(exception_label).antecedents.clone()
+		ret_ants := b.bound.flows.get(return_label).antecedents.clone()
+
+		mut combined := []mem.FlowId{cap: normal_ants.len + exc_ants.len + ret_ants.len}
+		for a in normal_ants {
+			combined << a
+		}
+		for a in exc_ants {
+			combined << a
+		}
+		for a in ret_ants {
+			combined << a
+		}
+		b.bound.flows.get_mut(finally_label).antecedents = combined
+		b.current_flow = finally_label
+		b.bind(finally_block)
+
+		if (b.bound.flows.get(b.current_flow).flags & flow_unreachable) != 0 {
+			b.current_flow = b.bound.unreachable_flow
+		} else {
+			if b.current_return_target != mem.nil_flow_id && ret_ants.len > 0 {
+				rl := b.create_reduce_label(finally_label, ret_ants, b.current_flow)
+				b.add_antecedent(b.current_return_target, rl)
+			}
+			if b.current_exception_target != mem.nil_flow_id && exc_ants.len > 0 {
+				rl := b.create_reduce_label(finally_label, exc_ants, b.current_flow)
+				b.add_antecedent(b.current_exception_target, rl)
+			}
+			if normal_ants.len > 0 {
+				b.current_flow = b.create_reduce_label(finally_label, normal_ants, b.current_flow)
+			} else {
+				b.current_flow = b.bound.unreachable_flow
+			}
+		}
+	} else {
+		b.current_flow = b.finish_flow_label(normal_exit_label)
+	}
+}
+
+fn (mut b Binder) bind_switch_statement(node mem.NodeId) {
+	post_switch_label := b.create_branch_label()
+	b.bind(b.sf.tree.expression_of(node))
+	save_break := b.current_break_target
+	save_pre_switch := b.pre_switch_case_flow
+	b.current_break_target = post_switch_label
+	b.pre_switch_case_flow = b.current_flow
+	case_block := b.sf.tree.get_node_field(node, ast.slot_case_block[..])
+	b.bind(case_block)
+	b.add_antecedent(post_switch_label, b.current_flow)
+
+	clauses := b.sf.tree.list_slice(b.sf.tree.get_list_field(case_block, ast.slot_clauses[..]))
+	mut has_default := false
+	for c in clauses {
+		if b.sf.kind(c) == .default_clause {
+			has_default = true
+			break
+		}
+	}
+	if !has_default {
+		sc := b.create_flow_switch_clause(b.pre_switch_case_flow, node, 0, 0)
+		b.add_antecedent(post_switch_label, sc)
+	}
+	b.current_break_target = save_break
+	b.pre_switch_case_flow = save_pre_switch
+	b.current_flow = b.finish_flow_label(post_switch_label)
+}
+
+fn (mut b Binder) bind_case_block(node mem.NodeId) {
+	switch_stmt := b.sf.tree.parent(node)
+	clauses := b.sf.tree.list_slice(b.sf.tree.get_list_field(node, ast.slot_clauses[..]))
+	sw_expr := b.sf.tree.expression_of(switch_stmt)
+	is_narrowing_switch := b.sf.kind(sw_expr) == .true_keyword
+		|| b.is_narrowing_expression(sw_expr)
+	mut fallthrough_flow := b.bound.unreachable_flow
+	mut i := 0
+	for i < clauses.len {
+		clause_start := i
+		for b.sf.tree.list_len(b.sf.tree.statements_of(clauses[i])) == 0 && i + 1 < clauses.len {
+			if fallthrough_flow == b.bound.unreachable_flow {
+				b.current_flow = b.pre_switch_case_flow
+			}
+			b.bind(clauses[i])
+			i++
+		}
+		pre_case_label := b.create_branch_label()
+		mut pre_case_flow := b.pre_switch_case_flow
+		if is_narrowing_switch {
+			pre_case_flow = b.create_flow_switch_clause(b.pre_switch_case_flow, switch_stmt,
+				clause_start, i + 1)
+		}
+		b.add_antecedent(pre_case_label, pre_case_flow)
+		b.add_antecedent(pre_case_label, fallthrough_flow)
+		b.current_flow = b.finish_flow_label(pre_case_label)
+		clause := clauses[i]
+		b.bind(clause)
+		fallthrough_flow = b.current_flow
+		if (b.bound.flows.get(b.current_flow).flags & flow_unreachable) == 0
+			&& i != clauses.len - 1 {
+			b.bound.node_to_fallthrough_flow.set(u32(clause), u32(b.current_flow))
+		}
+		i++
+	}
+}
+
+fn (mut b Binder) bind_case_or_default_clause(node mem.NodeId) {
+	expr := b.sf.tree.expression_of(node)
+	if expr != mem.nil_node_id {
+		save_flow := b.current_flow
+		b.current_flow = b.pre_switch_case_flow
+		b.bind(expr)
+		b.current_flow = save_flow
+	}
+	b.bind_node_list(b.sf.tree.statements_of(node))
+}
+
+fn (mut b Binder) bind_expression_statement(node mem.NodeId) {
+	expr := b.sf.tree.expression_of(node)
+	b.bind(expr)
+	b.maybe_bind_expression_flow_if_call(expr)
+}
+
+fn (mut b Binder) maybe_bind_expression_flow_if_call(node mem.NodeId) {
+	if node != mem.nil_node_id && b.sf.kind(node) == .call_expression {
+		expr := b.sf.tree.expression_of(node)
+		if b.sf.kind(expr) != .super_keyword && is_dotted_name(b.sf, expr) {
+			b.current_flow = b.create_flow_call(b.current_flow, node)
+		}
+	}
+}
+
+fn (mut b Binder) bind_labeled_statement(node mem.NodeId) {
+	label := b.sf.tree.get_node_field(node, ast.slot_label[..])
+	post_label := b.create_branch_label()
+	b.active_labels << ActiveLabel{
+		name: b.sf.tree.identifier_atom(label)
+		break_target: post_label
+		continue_target: mem.nil_flow_id
+		referenced: false
+	}
+	b.bind(label)
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_statement[..]))
+	popped := b.active_labels.pop()
+	if !popped.referenced {
+		b.add_node_flags(label, ast.nf_unreachable)
+	}
+	b.add_antecedent(post_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(post_label)
+}
+
+fn (mut b Binder) bind_prefix_unary_expression_flow(node mem.NodeId) {
+	op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(node, ast.slot_operator[..]))) }
+	if op == .exclamation_token {
+		save_true := b.current_true_target
+		b.current_true_target = b.current_false_target
+		b.current_false_target = save_true
+		b.bind_each_child(node)
+		b.current_false_target = b.current_true_target
+		b.current_true_target = save_true
+	} else {
+		b.bind_each_child(node)
+		if op == .plus_plus_token || op == .minus_minus_token {
+			b.bind_assignment_target_flow(b.sf.tree.get_node_field(node, ast.slot_operand[..]))
+		}
+	}
+}
+
+fn (mut b Binder) bind_postfix_unary_expression_flow(node mem.NodeId) {
+	op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(node, ast.slot_operator[..]))) }
+	b.bind_each_child(node)
+	if op == .plus_plus_token || op == .minus_minus_token {
+		b.bind_assignment_target_flow(b.sf.tree.get_node_field(node, ast.slot_operand[..]))
+	}
+}
+
+fn (mut b Binder) bind_destructuring_assignment_flow(node mem.NodeId) {
+	left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+	op_tok := b.sf.tree.get_node_field(node, ast.slot_operator_token[..])
+	right := b.sf.tree.get_node_field(node, ast.slot_right[..])
+	type_node := b.sf.tree.type_of(node)
+
+	if b.in_assignment_pattern {
+		b.in_assignment_pattern = false
+		b.bind(op_tok)
+		b.bind(right)
+		b.in_assignment_pattern = true
+		b.bind(left)
+		b.bind(type_node)
+	} else {
+		b.in_assignment_pattern = true
+		b.bind(left)
+		b.bind(type_node)
+		b.in_assignment_pattern = false
+		b.bind(op_tok)
+		b.bind(right)
+	}
+	b.bind_assignment_target_flow(left)
+}
+
+fn (mut b Binder) bind_binary_expression_flow(node mem.NodeId) {
+	op_tok := b.sf.tree.get_node_field(node, ast.slot_operator_token[..])
+	op := b.sf.kind(op_tok)
+	if is_logical_or_coalescing_binary_operator(op)
+		|| ast.is_logical_or_coalescing_assignment_operator_kind(op) {
+		if b.is_top_level_logical_expression(node) {
+			post_label := b.create_branch_label()
+			save_flow := b.current_flow
+			save_effects := b.has_flow_effects
+			b.has_flow_effects = false
+			b.bind_logical_like_expression(node, post_label, post_label)
+			if b.has_flow_effects {
+				b.current_flow = b.finish_flow_label(post_label)
+			} else {
+				b.current_flow = save_flow
+			}
+			b.has_flow_effects = b.has_flow_effects || save_effects
+		} else {
+			b.bind_logical_like_expression(node, b.current_true_target, b.current_false_target)
+		}
+	} else {
+		left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+		right := b.sf.tree.get_node_field(node, ast.slot_right[..])
+		type_node := b.sf.tree.type_of(node)
+		b.bind(left)
+		b.bind(type_node)
+		if op == .comma_token {
+			b.maybe_bind_expression_flow_if_call(left)
+		}
+		b.bind(op_tok)
+		b.bind(right)
+		if op == .comma_token {
+			b.maybe_bind_expression_flow_if_call(right)
+		}
+		if ast.is_assignment_operator_kind(op) && !is_assignment_target(b.sf, node) {
+			b.bind_assignment_target_flow(left)
+			if op == .equals_token && b.sf.kind(left) == .element_access_expression
+				&& b.is_narrowable_operand(b.sf.tree.expression_of(left)) {
+				b.current_flow = b.create_flow_mutation(flow_array_mutation, b.current_flow, node)
+			}
+		}
+	}
+}
+
+fn (mut b Binder) bind_logical_like_expression(node mem.NodeId, true_target mem.FlowId, false_target mem.FlowId) {
+	left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+	op_tok := b.sf.tree.get_node_field(node, ast.slot_operator_token[..])
+	right := b.sf.tree.get_node_field(node, ast.slot_right[..])
+	op := b.sf.kind(op_tok)
+	pre_right_label := b.create_branch_label()
+
+	is_nullish := op == .question_question_token || op == .question_question_equals_token
+	mut save_nullish_target := b.current_nullish_target
+	mut save_falsy_target := b.current_falsy_target
+	mut falsy_target := mem.nil_flow_id
+	if is_nullish {
+		parent := walk_up_parenthesized_expressions(b.sf, b.sf.tree.parent(node))
+		falsy_target = if parent != mem.nil_node_id && is_optional_chain_root(b.sf, parent)
+			&& skip_parentheses(b.sf, b.sf.tree.expression_of(parent)) == node {
+			true_target
+		} else if false_target == b.current_nullish_target {
+			b.current_falsy_target
+		} else {
+			false_target
+		}
+		b.current_nullish_target = pre_right_label
+		b.current_falsy_target = falsy_target
+	}
+
+	if op == .ampersand_ampersand_token || op == .ampersand_ampersand_equals_token {
+		b.bind_condition(left, pre_right_label, false_target)
+	} else {
+		b.bind_condition(left, true_target, pre_right_label)
+	}
+
+	pre_right_flow := b.finish_flow_label(pre_right_label)
+	if is_nullish {
+		b.current_nullish_target = save_nullish_target
+		b.current_falsy_target = save_falsy_target
+		if is_logical_assignment_expression(b.sf, left) || is_logical_expression(b.sf, left) {
+			b.add_antecedent(falsy_target, pre_right_flow)
+		} else if falsy_target != true_target {
+			fc := b.create_flow_condition(flow_false_condition | flow_non_nullish, b.current_flow,
+				left)
+			b.add_antecedent(falsy_target, fc)
+		}
+	}
+
+	b.current_flow = pre_right_flow
+	b.bind(op_tok)
+	if ast.is_logical_or_coalescing_assignment_operator_kind(op) {
+		saved_true := b.current_true_target
+		saved_false := b.current_false_target
+		b.current_true_target = true_target
+		b.current_false_target = false_target
+		b.bind(right)
+		b.current_true_target = saved_true
+		b.current_false_target = saved_false
+		b.bind_assignment_target_flow(left)
+		tf := b.create_flow_condition(flow_true_condition, b.current_flow, node)
+		b.add_antecedent(true_target, tf)
+		ff := b.create_flow_condition(flow_false_condition, b.current_flow, node)
+		b.add_antecedent(false_target, ff)
+	} else {
+		b.bind_condition(right, true_target, false_target)
+	}
+}
+
+fn (mut b Binder) bind_delete_expression_flow(node mem.NodeId) {
+	b.bind_each_child(node)
+	expr := b.sf.tree.expression_of(node)
+	if expr != mem.nil_node_id && b.sf.kind(expr) == .property_access_expression {
+		b.bind_assignment_target_flow(expr)
+	}
+}
+
+fn (mut b Binder) bind_conditional_expression_flow(node mem.NodeId) {
+	true_label := b.create_branch_label()
+	false_label := b.create_branch_label()
+	post_label := b.create_branch_label()
+	save_flow := b.current_flow
+	save_effects := b.has_flow_effects
+	b.has_flow_effects = false
+
+	b.bind_condition(b.sf.tree.get_node_field(node, ast.slot_condition[..]), true_label,
+		false_label)
+	b.current_flow = b.finish_flow_label(true_label)
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_question_token[..]))
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_when_true[..]))
+	b.add_antecedent(post_label, b.current_flow)
+	b.current_flow = b.finish_flow_label(false_label)
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_colon_token[..]))
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_when_false[..]))
+	b.add_antecedent(post_label, b.current_flow)
+	if b.has_flow_effects {
+		b.current_flow = b.finish_flow_label(post_label)
+	} else {
+		b.current_flow = save_flow
+	}
+	b.has_flow_effects = b.has_flow_effects || save_effects
+}
+
+fn (mut b Binder) bind_variable_declaration_flow(node mem.NodeId) {
+	b.bind_each_child(node)
+	init := b.sf.tree.initializer_of(node)
+	parent := b.sf.tree.parent(node)
+	gp := if parent != mem.nil_node_id { b.sf.tree.parent(parent) } else { mem.nil_node_id }
+	gpk := b.sf.kind(gp)
+	if init != mem.nil_node_id || gpk == .for_in_statement || gpk == .for_of_statement {
+		b.bind_initialized_variable_flow(node)
+	}
+}
+
+fn (mut b Binder) bind_initialized_variable_flow(node mem.NodeId) {
+	name := b.sf.tree.name_of(node)
+	if name != mem.nil_node_id && is_binding_pattern(b.sf, name) {
+		for child in b.sf.tree.list_slice(b.sf.tree.elements_of(name)) {
+			b.bind_initialized_variable_flow(child)
+		}
+	} else {
+		b.current_flow = b.create_flow_mutation(flow_assignment, b.current_flow, node)
+	}
+}
+
+fn (mut b Binder) bind_access_expression_flow(node mem.NodeId) {
+	if is_optional_chain(b.sf, node) {
+		b.bind_optional_chain_flow(node)
+	} else {
+		b.bind_each_child(node)
+	}
+}
+
+fn (mut b Binder) bind_optional_chain_flow(node mem.NodeId) {
+	if b.is_top_level_logical_expression(node) {
+		post_label := b.create_branch_label()
+		save_flow := b.current_flow
+		save_effects := b.has_flow_effects
+		b.bind_optional_chain(node, post_label, post_label)
+		if b.has_flow_effects {
+			b.current_flow = b.finish_flow_label(post_label)
+		} else {
+			b.current_flow = save_flow
+		}
+		b.has_flow_effects = b.has_flow_effects || save_effects
+	} else {
+		b.bind_optional_chain(node, b.current_true_target, b.current_false_target)
+	}
+}
+
+fn (mut b Binder) bind_optional_chain(node mem.NodeId, true_target mem.FlowId, false_target mem.FlowId) {
+	mut pre_chain_label := mem.nil_flow_id
+	if is_optional_chain_root(b.sf, node) {
+		pre_chain_label = b.create_branch_label()
+	}
+	eff_true := if pre_chain_label != mem.nil_flow_id { pre_chain_label } else { true_target }
+	b.bind_optional_expression(b.sf.tree.expression_of(node), eff_true, false_target)
+	if pre_chain_label != mem.nil_flow_id {
+		b.current_flow = b.finish_flow_label(pre_chain_label)
+	}
+	saved_true := b.current_true_target
+	saved_false := b.current_false_target
+	b.current_true_target = true_target
+	b.current_false_target = false_target
+	b.bind_optional_chain_rest(node)
+	b.current_true_target = saved_true
+	b.current_false_target = saved_false
+	if is_outermost_optional_chain(b.sf, node) {
+		tf := b.create_flow_condition(flow_true_condition, b.current_flow, node)
+		b.add_antecedent(true_target, tf)
+		ff := b.create_flow_condition(flow_false_condition, b.current_flow, node)
+		b.add_antecedent(false_target, ff)
+	}
+}
+
+fn (mut b Binder) bind_optional_expression(node mem.NodeId, true_target mem.FlowId, false_target mem.FlowId) {
+	saved_true := b.current_true_target
+	saved_false := b.current_false_target
+	b.current_true_target = true_target
+	b.current_false_target = false_target
+	b.bind(node)
+	b.current_true_target = saved_true
+	b.current_false_target = saved_false
+	if !is_optional_chain(b.sf, node) || is_outermost_optional_chain(b.sf, node) {
+		tf := b.create_flow_condition(flow_true_condition, b.current_flow, node)
+		b.add_antecedent(true_target, tf)
+		ff := b.create_flow_condition(flow_false_condition, b.current_flow, node)
+		b.add_antecedent(false_target, ff)
+	}
+}
+
+fn (mut b Binder) bind_optional_chain_rest(node mem.NodeId) {
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_question_dot_token[..]))
+	match b.sf.kind(node) {
+		.property_access_expression {
+			b.bind(b.sf.tree.name_of(node))
+		}
+		.element_access_expression {
+			b.bind(b.sf.tree.get_node_field(node, ast.slot_argument_expression[..]))
+		}
+		.call_expression {
+			b.bind_node_list(b.sf.tree.type_arguments_of(node))
+			b.bind_node_list(b.sf.tree.arguments_of(node))
+		}
+		else {}
+	}
+}
+
+fn (mut b Binder) bind_call_expression_flow(node mem.NodeId) {
+	call_expr := b.sf.tree.expression_of(node)
+	if is_optional_chain(b.sf, node) {
+		b.bind_optional_chain_flow(node)
+	} else {
+		expr := skip_parentheses(b.sf, call_expr)
+		ek := b.sf.kind(expr)
+		if ek == .function_expression || ek == .arrow_function {
+			b.bind_node_list(b.sf.tree.type_arguments_of(node))
+			b.bind_node_list(b.sf.tree.arguments_of(node))
+			b.bind(call_expr)
+		} else {
+			b.bind_each_child(node)
+			if b.sf.kind(call_expr) == .super_keyword {
+				b.current_flow = b.create_flow_call(b.current_flow, node)
+			}
+		}
+	}
+	if b.sf.kind(call_expr) == .property_access_expression {
+		name := b.sf.tree.name_of(call_expr)
+		if is_push_or_unshift_identifier(b.sf, name)
+			&& b.is_narrowable_operand(b.sf.tree.expression_of(call_expr)) {
+			b.current_flow = b.create_flow_mutation(flow_array_mutation, b.current_flow, node)
+		}
+	}
+}
+
+fn (mut b Binder) bind_non_null_expression_flow(node mem.NodeId) {
+	if is_optional_chain(b.sf, node) {
+		b.bind_optional_chain_flow(node)
+	} else {
+		b.bind_each_child(node)
+	}
+}
+
+fn (mut b Binder) bind_binding_element_flow(node mem.NodeId) {
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_dot_dot_dot_token[..]))
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_property_name[..]))
+	b.bind_initializer(b.sf.tree.initializer_of(node))
+	b.bind(b.sf.tree.name_of(node))
+}
+
+fn (mut b Binder) bind_parameter_flow(node mem.NodeId) {
+	b.bind_node_list(b.sf.tree.modifiers_of(node))
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_dot_dot_dot_token[..]))
+	b.bind(b.sf.tree.get_node_field(node, ast.slot_question_token[..]))
+	b.bind(b.sf.tree.type_of(node))
+	b.bind_initializer(b.sf.tree.initializer_of(node))
+	b.bind(b.sf.tree.name_of(node))
+}
+
+fn (mut b Binder) bind_initializer(node mem.NodeId) {
+	if node == mem.nil_node_id {
+		return
+	}
+	entry_flow := b.current_flow
+	b.bind(node)
+	if entry_flow == b.bound.unreachable_flow || entry_flow == b.current_flow {
+		return
+	}
+	exit_flow := b.create_branch_label()
+	b.add_antecedent(exit_flow, entry_flow)
+	b.add_antecedent(exit_flow, b.current_flow)
+	b.current_flow = b.finish_flow_label(exit_flow)
+}
+
+// ============================================================================
+// Narrowing Predicates
+// ============================================================================
+
+fn (b &Binder) is_narrowing_expression(expr mem.NodeId) bool {
+	if expr == mem.nil_node_id {
+		return false
+	}
+	match b.sf.kind(expr) {
+		.identifier, .this_keyword {
+			return true
+		}
+		.property_access_expression, .element_access_expression {
+			return b.contains_narrowable_reference(expr)
+		}
+		.call_expression {
+			return b.has_narrowable_argument(expr)
+		}
+		.parenthesized_expression, .non_null_expression, .type_of_expression {
+			return b.is_narrowing_expression(b.sf.tree.expression_of(expr))
+		}
+		.binary_expression {
+			return b.is_narrowing_binary_expression(expr)
+		}
+		.prefix_unary_expression {
+			op := unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(expr, ast.slot_operator[..]))) }
+			return op == .exclamation_token
+				&& b.is_narrowing_expression(b.sf.tree.get_node_field(expr, ast.slot_operand[..]))
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn (b &Binder) contains_narrowable_reference(expr mem.NodeId) bool {
+	if b.is_narrowable_reference(expr) {
+		return true
+	}
+	if (b.sf.tree.flags(expr) & ast.nf_optional_chain) != 0 {
+		match b.sf.kind(expr) {
+			.property_access_expression, .element_access_expression, .call_expression,
+			.non_null_expression {
+				return b.contains_narrowable_reference(b.sf.tree.expression_of(expr))
+			}
+			else {}
+		}
+	}
+	return false
+}
+
+fn (b &Binder) is_narrowable_reference(node mem.NodeId) bool {
+	if node == mem.nil_node_id {
+		return false
+	}
+	match b.sf.kind(node) {
+		.identifier, .this_keyword, .super_keyword, .meta_property {
+			return true
+		}
+		.property_access_expression, .parenthesized_expression, .non_null_expression {
+			return b.is_narrowable_reference(b.sf.tree.expression_of(node))
+		}
+		.element_access_expression {
+			arg := b.sf.tree.get_node_field(node, ast.slot_argument_expression[..])
+			return is_string_or_numeric_literal_like(b.sf, arg)
+				|| (is_entity_name_expression(b.sf, arg)
+				&& b.is_narrowable_reference(b.sf.tree.expression_of(node)))
+		}
+		.binary_expression {
+			op := b.sf.kind(b.sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+			left := b.sf.tree.get_node_field(node, ast.slot_left[..])
+			right := b.sf.tree.get_node_field(node, ast.slot_right[..])
+			return (op == .comma_token && b.is_narrowable_reference(right))
+				|| (ast.is_assignment_operator_kind(op) && is_left_hand_side_expression(b.sf, left))
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn (b &Binder) has_narrowable_argument(expr mem.NodeId) bool {
+	args := b.sf.tree.list_slice(b.sf.tree.arguments_of(expr))
+	for a in args {
+		if b.contains_narrowable_reference(a) {
+			return true
+		}
+	}
+	callee := b.sf.tree.expression_of(expr)
+	if b.sf.kind(callee) == .property_access_expression {
+		if b.contains_narrowable_reference(b.sf.tree.expression_of(callee)) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (b &Binder) is_narrowing_binary_expression(expr mem.NodeId) bool {
+	op := b.sf.kind(b.sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
+	left := b.sf.tree.get_node_field(expr, ast.slot_left[..])
+	right := b.sf.tree.get_node_field(expr, ast.slot_right[..])
+	match op {
+		.equals_token, .bar_bar_equals_token, .ampersand_ampersand_equals_token,
+		.question_question_equals_token {
+			return b.contains_narrowable_reference(left)
+		}
+		.equals_equals_token, .exclamation_equals_token, .equals_equals_equals_token,
+		.exclamation_equals_equals_token {
+			sl := skip_parentheses(b.sf, left)
+			sr := skip_parentheses(b.sf, right)
+			lk := b.sf.kind(sl)
+			rk := b.sf.kind(sr)
+			is_l_bool := lk == .true_keyword || lk == .false_keyword
+			is_r_bool := rk == .true_keyword || rk == .false_keyword
+			return b.is_narrowable_operand(sl) || b.is_narrowable_operand(sr)
+				|| b.is_narrowing_type_of_operands(sr, sl)
+				|| b.is_narrowing_type_of_operands(sl, sr)
+				|| (is_r_bool && b.is_narrowing_expression(sl))
+				|| (is_l_bool && b.is_narrowing_expression(sr))
+		}
+		.instance_of_keyword {
+			return b.is_narrowable_operand(left)
+		}
+		.in_keyword, .comma_token {
+			return b.is_narrowing_expression(right)
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn (b &Binder) is_narrowable_operand(expr mem.NodeId) bool {
+	k := b.sf.kind(expr)
+	if k == .parenthesized_expression {
+		return b.is_narrowable_operand(b.sf.tree.expression_of(expr))
+	}
+	if k == .binary_expression {
+		op := b.sf.kind(b.sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
+		if op == .equals_token {
+			return b.is_narrowable_operand(b.sf.tree.get_node_field(expr, ast.slot_left[..]))
+		}
+		if op == .comma_token {
+			return b.is_narrowable_operand(b.sf.tree.get_node_field(expr, ast.slot_right[..]))
+		}
+	}
+	return b.contains_narrowable_reference(expr)
+}
+
+fn (b &Binder) is_narrowing_type_of_operands(expr1 mem.NodeId, expr2 mem.NodeId) bool {
+	return b.sf.kind(expr1) == .type_of_expression
+		&& b.is_narrowable_operand(b.sf.tree.expression_of(expr1))
+		&& is_string_literal_like(b.sf, expr2)
+}
+
+fn (b &Binder) is_statement_condition(node mem.NodeId) bool {
+	parent := b.sf.tree.parent(node)
+	if parent == mem.nil_node_id {
+		return false
+	}
+	match b.sf.kind(parent) {
+		.if_statement, .while_statement, .do_statement {
+			return b.sf.tree.expression_of(parent) == node
+		}
+		.for_statement, .conditional_expression {
+			return b.sf.tree.get_node_field(parent, ast.slot_condition[..]) == node
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn (b &Binder) is_top_level_logical_expression(node_in mem.NodeId) bool {
+	mut node := node_in
+	for {
+		parent := b.sf.tree.parent(node)
+		if parent == mem.nil_node_id {
+			break
+		}
+		pk := b.sf.kind(parent)
+		if pk == .parenthesized_expression
+			|| (pk == .prefix_unary_expression
+			&& unsafe { ast.SyntaxKind(u16(b.sf.tree.get_field(parent, ast.slot_operator[..]))) } == .exclamation_token) {
+			node = parent
+			continue
+		}
+		break
+	}
+	parent := b.sf.tree.parent(node)
+	return !b.is_statement_condition(node) && !is_logical_expression(b.sf, parent)
+		&& !(is_optional_chain(b.sf, parent) && b.sf.tree.expression_of(parent) == node)
+}
+
+// ============================================================================
+// Diagnostic Helpers
+// ============================================================================
+
+fn (mut b Binder) error_on_node(node mem.NodeId, code u32, args ...string) {
+	b.add_diagnostic(b.create_diagnostic_for_node(node, code, ...args))
+}
+
+fn (mut b Binder) error_on_first_token(node mem.NodeId, code u32, args ...string) {
+	span := get_range_of_token_at_position(b.sf, int(b.sf.pos(node)))
+	len := if span.end > span.pos { span.end - span.pos } else { i32(0) }
+	b.add_diagnostic(diag.new_diagnostic_by_code(b.sf.file_id, b.sf.file_name, span.pos, len,
+		code, ...args))
+}
+
+fn (b &Binder) create_diagnostic_for_node(node mem.NodeId, code u32, args ...string) diag.Diagnostic {
+	span := get_error_range_for_node(b.sf, node)
+	len := if span.end > span.pos { span.end - span.pos } else { i32(0) }
+	return diag.new_diagnostic_by_code(b.sf.file_id, b.sf.file_name, span.pos, len, code, ...args)
+}
+
+fn (mut b Binder) add_diagnostic(d diag.Diagnostic) {
+	b.bound.bind_diagnostics << d
+}
+
+fn get_optional_symbol_flag_for_node(sf &ast.SourceFileData, node mem.NodeId) SymbolFlags {
+	pt := sf.tree.get_node_field(node, ast.slot_postfix_token[..])
+	if pt != mem.nil_node_id && sf.kind(pt) == .question_token {
+		return sym_optional
+	}
+	qt := sf.tree.get_node_field(node, ast.slot_question_token[..])
+	if qt != mem.nil_node_id && sf.kind(qt) == .question_token {
+		return sym_optional
+	}
+	return sym_none
+}
