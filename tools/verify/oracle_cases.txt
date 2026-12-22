@@ -1,0 +1,72 @@
+=== simple-error
+--- tsconfig.json
+{
+  "compilerOptions": { "strict": true, "noEmit": true, "pretty": false }
+}
+--- a.ts
+export const x: number = "bad";
+$ -p tsconfig.json --noEmit --pretty false
+
+=== interface-structural-ok
+--- tsconfig.json
+{
+  "compilerOptions": { "strict": true, "noEmit": true, "pretty": false }
+}
+--- a.ts
+export interface Point { readonly x: number; readonly y: number; }
+export function norm(p: Point): number { return p.x * p.x + p.y * p.y; }
+export const ok = norm({ x: 3, y: 4, z: 5 });
+$ -p tsconfig.json --noEmit --pretty false
+
+=== cfa-narrowing
+--- tsconfig.json
+{
+  "compilerOptions": { "strict": true, "noEmit": true, "pretty": false }
+}
+--- a.ts
+export function f(x: string | number | null): number {
+  if (x === null) return 0;
+  if (typeof x === "string") return x.length;
+  return x + 1;
+}
+export const bad: number = f("hi") as unknown as string;
+$ -p tsconfig.json --noEmit --pretty false
+
+=== module-resolution-exports
+--- tsconfig.json
+{
+  "compilerOptions": { "module": "nodenext", "moduleResolution": "nodenext", "strict": true, "noEmit": true, "pretty": false }
+}
+--- package.json
+{ "name": "app", "type": "module" }
+--- node_modules/pkg/package.json
+{
+  "name": "pkg",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } }
+}
+--- node_modules/pkg/dist/index.d.ts
+export declare function greet(name: string): string;
+--- src/index.ts
+import { greet } from "pkg";
+export const g: string = greet("kestrel");
+export const bad: number = greet("kestrel");
+$ -p tsconfig.json --noEmit --pretty false
+
+=== emit-dts-and-sourcemap
+--- tsconfig.json
+{
+  "compilerOptions": { "target": "es2022", "module": "esnext", "declaration": true, "sourceMap": true, "outDir": "dist", "strict": true, "pretty": false }
+}
+--- src/a.ts
+export function add(a: number, b: number): number { return a + b; }
+$ -p tsconfig.json --pretty false
+
+=== extended-diagnostics
+--- tsconfig.json
+{
+  "compilerOptions": { "strict": true, "noEmit": true, "pretty": false }
+}
+--- a.ts
+export type Deep<T> = T extends Array<infer U> ? Deep<U> : T;
+export const x: Deep<number[][]> = 42;
+$ -p tsconfig.json --noEmit --pretty false --extendedDiagnostics
