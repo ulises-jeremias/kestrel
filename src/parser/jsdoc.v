@@ -442,8 +442,18 @@ fn (mut p Parser) parse_jsdoc_overload_tag(pos i32, tag_name mem.NodeId, comment
 }
 
 fn (mut p Parser) parse_jsdoc_import_tag(pos i32, tag_name mem.NodeId, comment_end int) mem.NodeId {
-	// Parse `@import { Foo } from "mod"` using standard TS scanner for the import clause
-	p.next_token()
+	// Parse `@import { Foo } from "mod"` — parse_jsdoc_tag_name already advanced p.token to the start of the clause.
+	for p.token == .new_line_trivia {
+		p.next_jsdoc_token()
+		if p.token == .asterisk_token && p.sc.token_end() < comment_end
+			&& p.source_text[p.sc.token_end()] != `/` {
+			p.next_jsdoc_token()
+		}
+	}
+	if p.token == .jsdoc_comment_text_token {
+		p.sc.reset_state(p.sc.token_start())
+		p.next_token()
+	}
 	clause := if p.token != .from_keyword && p.token != .string_literal {
 		p.parse_import_clause()
 	} else {

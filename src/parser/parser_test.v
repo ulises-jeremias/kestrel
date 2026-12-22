@@ -173,6 +173,28 @@ const cfg = { a: 1 };
 	assert u32(stmts[0]) in sf.jsdoc_cache
 	assert sf.jsdoc_cache[u32(stmts[0])].len == 1
 
+	// Verify reparsed @typedef -> .js_type_alias_declaration and @import -> .js_import_declaration
+	mut found_js_typedef := false
+	mut found_js_import := false
+	for k_u32, _ in sf.jsdoc_cache {
+		nid := mem.NodeId(k_u32)
+		k := sf.kind(nid)
+		if k == .js_type_alias_declaration {
+			found_js_typedef = true
+			assert (sf.tree.flags(nid) & ast.nf_reparsed) != 0
+		} else if k == .js_import_declaration {
+			found_js_import = true
+			assert (sf.tree.flags(nid) & ast.nf_reparsed) != 0
+			imp := sf.tree.as_import_decl(nid)
+			assert imp.import_clause != mem.nil_node_id
+			assert imp.module_specifier != mem.nil_node_id
+			assert sf.tree.literal_text(imp.module_specifier) == './helper'
+		}
+	}
+	assert found_js_typedef
+	assert found_js_import
+	assert sf.imports.len == 1
+
 	sf.free()
 }
 
