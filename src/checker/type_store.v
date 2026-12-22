@@ -480,6 +480,15 @@ pub fn (st &TypeStore) get_members(id mem.TypeId) ?&ResolvedMembers {
 	return none
 }
 
+pub fn (mut st TypeStore) alloc_temp_members_for_cycle(props []PropertyInfo) &ResolvedMembers {
+	p_st, p_ln := st.props.alloc_slice(props)
+	mid := st.members.alloc_one(ResolvedMembers{
+		props_start: p_st
+		props_len: p_ln
+	})
+	return st.members.get(mid)
+}
+
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
 	if existing := st.get_members(id) {
 		return existing

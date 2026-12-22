@@ -406,3 +406,276 @@ export function double(n: number) { return n * 2; }
 	sf_ptr.free()
 	atoms.free()
 }
+
+fn test_regression_const_enum_member_access_and_emit_resolver() {
+	mut opts := strict_opts()
+	res := check_files([
+		FileSpec{
+			name: 'enum_ok.ts'
+			text: '
+const enum Direction {
+	Up = 1,
+	Down,
+	Label = "lbl",
+}
+const move: Direction = Direction.Up;
+const down: Direction = Direction.Down;
+const lbl: string = Direction.Label;
+const inferred_up = Direction.Up;
+export { move, down, lbl, inferred_up };
+'
+		},
+	], opts)
+	assert res.diagnostics.len == 0
+
+	err_res := check_files([
+		FileSpec{
+			name: 'enum_err.ts'
+			text: '
+const enum Direction { Up = 1, Down = 2 }
+const bad: Direction = "nope";
+export { bad };
+'
+		},
+	], opts)
+	assert err_res.diagnostics.len > 0
+
+	// Verify CheckerEmitResolver.get_constant_value on Direction.Up initializer without stack overflow
+	atoms := mem.new_atom_table()
+	mut sf_ptr := &ast.SourceFileData{}
+	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'const_enum.ts'
+		path: 'const_enum.ts'
+	}, '
+const enum Direction {
+	Up = 1,
+	Down,
+}
+export const move = Direction.Up;
+', .ts, atoms, unsafe { nil })
+	unsafe {
+		*sf_ptr = sf
+	}
+	sf_ptr.file_id = 1
+	bf := binder.bind_source_file(sf_ptr, opts)
+	mut bf_ptr := &binder.BoundFile{}
+	unsafe {
+		*bf_ptr = bf
+	}
+	env := checker.build_program_env([sf_ptr], [bf_ptr], opts, map[u64]mem.FileId{})
+	mut rels := [5]checker.RelationCache{}
+	mut c := checker.new_checker(env, unsafe { nil }, rels, unsafe { nil }, .single_threaded,
+		false, 0, unsafe { nil })
+	er := checker.new_checker_emit_resolver(c, 1)
+	iface := emit.EmitResolver(er)
+	stmts := sf_ptr.statement_nodes()
+	// stmts[0] = enum Direction, stmts[1] = export const move = Direction.Up
+	decl_list := sf_ptr.tree.get_node_field(stmts[1], ast.slot_declaration_list[..])
+	var_decl := sf_ptr.tree.list_at(sf_ptr.tree.get_list_field(decl_list, ast.slot_declarations[..]),
+		0)
+	init_expr := sf_ptr.tree.initializer_of(var_decl)
+	cv := iface.get_constant_value(init_expr)
+	assert cv.kind == .number_val
+	assert cv.num_val == 1.0
+	assert cv.raw == '1'
+
+	ed := sf_ptr.tree.as_enum_decl(stmts[0])
+	down_member := sf_ptr.tree.list_at(ed.members, 1)
+	cv_down := iface.get_enum_member_value(down_member)
+	assert cv_down.kind == .number_val
+	assert cv_down.num_val == 2.0
+	assert cv_down.raw == '2'
+
+	c.store.free()
+	c.free()
+	env.free()
+	bf_ptr.free()
+	sf_ptr.free()
+	atoms.free()
+}
+
+fn test_regression_jsx_class_component_this_props_in_render() {
+	mut opts := strict_opts()
+	opts.jsx = .react_jsx
+	ok := check_files([
+		FileSpec{
+			name: 'panel.tsx'
+			text: '
+declare namespace JSX {
+	interface Element {}
+	interface ElementAttributesProperty {
+		props: {};
+	}
+	interface IntrinsicElements {
+		span: { title?: string };
+	}
+}
+class Panel {
+	props: { heading: string };
+	constructor(props: { heading: string }) {
+		this.props = props;
+	}
+	render() {
+		return <span title={this.props.heading} />;
+	}
+}
+class Rec {
+	a(): number { return this.b(); }
+	b() { return this.a(); }
+}
+const okEl = <Panel heading="hello" />;
+'
+		},
+	], opts)
+	assert ok.diagnostics.len == 0, ok.diagnostics.map('${it.code}:${it.message}').join('; ')
+
+	bad := check_files([
+		FileSpec{
+			name: 'panel_bad.tsx'
+			text: '
+declare namespace JSX {
+	interface Element {}
+	interface ElementAttributesProperty {
+		props: {};
+	}
+	interface IntrinsicElements {
+		span: { title?: string };
+	}
+}
+class Panel {
+	props: { heading: string };
+	constructor(props: { heading: string }) {
+		this.props = props;
+	}
+	render() {
+		return <span title={this.props.heading} />;
+	}
+}
+const badEl = <Panel heading={42} />;
+'
+		},
+	], opts)
+	assert bad.diagnostics.len > 0
+}
+
+fn test_regression_branch_assigned_local_no_ts2454() {
+	opts := strict_opts()
+	ok := check_files([
+		FileSpec{
+			name: 'cfa_branch.ts'
+			text: '
+export function pick(flag: boolean): number {
+	let b: number;
+	if (flag) {
+		b = 10;
+	} else {
+		b = 20;
+	}
+	return b;
+}
+'
+		},
+	], opts)
+	assert ok.diagnostics.len == 0, ok.diagnostics.map('${it.code}:${it.message}').join('; ')
+
+	err_res := check_files([
+		FileSpec{
+			name: 'cfa_uninit.ts'
+			text: '
+export function maybe(flag: boolean): number {
+	let u: number;
+	if (flag) {
+		u = 10;
+	}
+	return u;
+}
+'
+		},
+	], opts)
+	assert err_res.diagnostics.any(it.code == 2454)
+}
+
+fn test_regression_object_literal_freshness_widening_and_nested_string_mapping() {
+	opts := strict_opts()
+	ok := check_files([
+		FileSpec{
+			name: 'fresh_and_str.ts'
+			text: '
+interface Point { x: number; y: number }
+const raw = { x: 1, y: 2, z: 3 };
+const p1: Point = raw;
+let raw2 = { x: 1, y: 2, z: 3 };
+const p2: Point = raw2;
+
+type LU = Lowercase<Uppercase<"HeLLo">>;
+const lu: LU = "hello";
+
+function compose<T extends string>(x: Lowercase<Uppercase<T>>): Lowercase<T> {
+	return x;
+}
+
+export { p1, p2, lu, compose };
+'
+		},
+	], opts)
+	assert ok.diagnostics.len == 0, ok.diagnostics.map('${it.code}:${it.message}').join('; ')
+
+	err_direct := check_files([
+		FileSpec{
+			name: 'direct_excess.ts'
+			text: '
+interface Point { x: number; y: number }
+const p: Point = { x: 1, y: 2, z: 3 };
+export { p };
+'
+		},
+	], opts)
+	assert err_direct.diagnostics.any(it.code == 2353)
+
+	err_str := check_files([
+		FileSpec{
+			name: 'str_bad.ts'
+			text: '
+type LU = Lowercase<Uppercase<"HeLLo">>;
+const bad: LU = "HELLO";
+export { bad };
+'
+		},
+	], opts)
+	assert err_str.diagnostics.len > 0
+
+	// Also verify type_to_string formats nested generic string mapping cleanly (not "object")
+	atoms := mem.new_atom_table()
+	mut sf_ptr := &ast.SourceFileData{}
+	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'str_fmt.ts'
+		path: 'str_fmt.ts'
+	}, '
+export type Fmt<T extends string> = Lowercase<Uppercase<T>>;
+', .ts, atoms, unsafe { nil })
+	unsafe {
+		*sf_ptr = sf
+	}
+	sf_ptr.file_id = 1
+	bf := binder.bind_source_file(sf_ptr, opts)
+	mut bf_ptr := &binder.BoundFile{}
+	unsafe {
+		*bf_ptr = bf
+	}
+	env := checker.build_program_env([sf_ptr], [bf_ptr], opts, map[u64]mem.FileId{})
+	mut rels := [5]checker.RelationCache{}
+	mut c := checker.new_checker(env, unsafe { nil }, rels, unsafe { nil }, .single_threaded,
+		false, 0, unsafe { nil })
+	stmts := sf_ptr.statement_nodes()
+	prev_sf, prev_bf, prev_idx := c.enter_file(1)
+	sym_id := c.get_resolved_symbol(stmts[0])
+	dt := c.get_declared_type_of_symbol(sym_id)
+	assert c.type_to_string(dt) == 'Lowercase<T>'
+	c.restore_file(prev_sf, prev_bf, prev_idx)
+	c.store.free()
+	c.free()
+	env.free()
+	bf_ptr.free()
+	sf_ptr.free()
+	atoms.free()
+}

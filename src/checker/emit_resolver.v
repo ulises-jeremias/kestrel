@@ -247,25 +247,67 @@ pub fn (r &CheckerEmitResolver) get_enum_member_value(node mem.NodeId) emit.Cons
 		return emit.ConstantValue{}
 	}
 	init := sf.tree.initializer_of(node)
-	if init == mem.nil_node_id {
-		return emit.ConstantValue{}
-	}
-	k := sf.kind(init)
-	if k == .numeric_literal {
-		txt := sf.tree.literal_text(init)
-		return emit.ConstantValue{
-			kind: .number_val
-			num_val: scanner.js_number_from_string(txt)
-			raw: txt
+	if init != mem.nil_node_id {
+		k := sf.kind(init)
+		if k == .numeric_literal {
+			txt := sf.tree.literal_text(init)
+			return emit.ConstantValue{
+				kind: .number_val
+				num_val: scanner.js_number_from_string(txt)
+				raw: txt
+			}
+		}
+		if k == .string_literal || k == .no_substitution_template_literal {
+			txt := sf.tree.literal_text(init)
+			return emit.ConstantValue{
+				kind: .string_val
+				str_val: txt
+				raw: txt
+			}
 		}
 	}
-	if k == .string_literal || k == .no_substitution_template_literal {
-		txt := sf.tree.literal_text(init)
-		return emit.ConstantValue{
-			kind: .string_val
-			str_val: txt
-			raw: txt
+	if sf.kind(node) == .enum_member {
+		mut c := unsafe { r.checker }
+		prev_sf, prev_bf, prev_idx := c.enter_file(r.file_id)
+		mut sym_id := c.get_resolved_symbol(node)
+		if sym_id == nil_global_symbol_id {
+			parent := sf.tree.parent(node)
+			if parent != mem.nil_node_id {
+				psym := c.get_resolved_symbol(parent)
+				if psym != nil_global_symbol_id {
+					m_name := sf.tree.text_of(sf.tree.name_of(node))
+					if m_name != '' {
+						sym_id = c.env.get_symbol(psym).exports[c.intern_atom(m_name)] or {
+							nil_global_symbol_id
+						}
+					}
+				}
+			}
 		}
+		mut cv := emit.ConstantValue{}
+		if sym_id != nil_global_symbol_id {
+			ty := c.get_declared_type_of_enum_member(sym_id)
+			d := c.store.get(ty)
+			if (d.flags & tf_enum_literal) != 0 && d.type0 != mem.nil_type_id {
+				base := c.store.get(d.type0)
+				if (base.flags & tf_number_literal) != 0 {
+					cv = emit.ConstantValue{
+						kind: .number_val
+						num_val: base.num_val
+						raw: scanner.js_number_to_string(base.num_val)
+					}
+				} else if (base.flags & tf_string_literal) != 0 {
+					txt := c.atom_text(mem.AtomId(base.scalar0))
+					cv = emit.ConstantValue{
+						kind: .string_val
+						str_val: txt
+						raw: txt
+					}
+				}
+			}
+		}
+		c.restore_file(prev_sf, prev_bf, prev_idx)
+		return cv
 	}
 	return emit.ConstantValue{}
 }
