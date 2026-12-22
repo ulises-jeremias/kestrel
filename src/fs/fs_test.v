@@ -1,0 +1,137 @@
+module fs
+
+import os
+import time
+
+fn test_tspath_operations() {
+	assert normalize_slashes('a\\b\\c.ts') == 'a/b/c.ts'
+	assert combine_paths('/a/b', 'c', 'd.ts') == '/a/b/c/d.ts'
+	assert combine_paths('/a/b', '/c/d.ts') == '/c/d.ts'
+	assert combine_paths('c:\\foo', 'bar\\baz.ts') == 'c:/foo/bar/baz.ts'
+
+	assert get_directory_path('/a/b/c.ts') == '/a/b'
+	assert get_directory_path('/') == '/'
+	assert get_base_file_name('/a/b/c.ts') == 'c.ts'
+	assert get_base_file_name('/a/b/') == 'b'
+
+	assert resolve_path('/a/b', '../c/./d.ts') == '/a/c/d.ts'
+	assert resolve_path('/a/b/', './c/') == '/a/b/c/'
+	assert path_is_absolute('/foo')
+	assert path_is_absolute('c:/foo')
+	assert !path_is_absolute('foo/bar')
+	assert path_is_relative('./foo')
+	assert path_is_relative('../foo')
+
+	assert extension('/a/b/file.ts') == '.ts'
+	assert extension('/a/b/file.d.ts') == '.ts'
+	assert is_declaration_file_name('foo.d.ts')
+	assert is_declaration_file_name('foo.d.mts')
+	assert is_declaration_file_name('foo.d.css.ts')
+	assert !is_declaration_file_name('foo.ts')
+
+	assert remove_file_extension('foo.d.ts') == 'foo'
+	assert remove_file_extension('foo.tsx') == 'foo'
+	assert change_extension('foo.ts', '.js') == 'foo.js'
+	assert change_full_extension('foo.d.ts', '.js') == 'foo.js'
+
+	// Case folding preserving \u0130
+	assert to_file_name_lower_case('Foo/Bar.TS') == 'foo/bar.ts'
+	assert to_file_name_lower_case('A\u0130B') == 'a\u0130b'
+
+	opts := ComparePathsOptions{
+		use_case_sensitive_file_names: true
+		current_directory: '/proj'
+	}
+	assert compare_paths('/proj/a/b.ts', 'a/b.ts', opts) == 0
+	assert contains_path('/proj/src', '/proj/src/index.ts', opts)
+	assert !contains_path('/proj/src', '/proj/tests/index.ts', opts)
+	assert get_relative_path_from_directory('/proj/src', '/proj/tests/a.ts', opts) == '../tests/a.ts'
+}
+
+fn test_os_fs_dir_cache_and_overlay_fs() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_fs_test_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	os.mkdir_all(os.join_path(tmp, 'sub')) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	mut osfs := new_os_fs()
+	file_a := os.join_path(tmp, 'a.ts')
+	file_b := os.join_path(tmp, 'sub', 'b.ts')
+	osfs.write_file(file_a, 'export const a = 1;') or { panic(err) }
+	osfs.write_file(file_b, 'export const b = 2;') or { panic(err) }
+
+	assert osfs.file_exists(file_a)
+	assert osfs.directory_exists(os.join_path(tmp, 'sub'))
+	assert (osfs.read_file(file_a) or { '' }) == 'export const a = 1;'
+
+	entries := osfs.get_accessible_entries(tmp)
+	assert entries.files == ['a.ts']
+	assert entries.directories == ['sub']
+
+	mut cached := new_dir_cache(osfs)
+	assert cached.file_exists(file_a)
+	assert cached.directory_exists(os.join_path(tmp, 'sub'))
+	c_entries := cached.get_accessible_entries(tmp)
+	assert c_entries.files == ['a.ts']
+	cached.invalidate(file_a)
+	cached.disable_and_clear()
+
+	mut ov := new_overlay_fs(osfs, tmp)
+	ov_file := os.join_path(tmp, 'virtual', 'v.ts')
+	ov.set_overlay(ov_file, 'export const v = 3;', 1)
+	ov.set_overlay(file_a, 'export const a = 99;', 2)
+
+	assert ov.has_overlay(ov_file)
+	assert (ov.get_overlay_version(file_a) or { 0 }) == 2
+	assert (ov.read_file(file_a) or { '' }) == 'export const a = 99;'
+	assert (ov.read_file(ov_file) or { '' }) == 'export const v = 3;'
+	assert ov.directory_exists(os.join_path(tmp, 'virtual'))
+
+	ov_entries := ov.get_accessible_entries(tmp)
+	assert 'a.ts' in ov_entries.files
+	assert 'sub' in ov_entries.directories
+	assert 'virtual' in ov_entries.directories
+
+	ov.remove_overlay(file_a)
+	assert (ov.read_file(file_a) or { '' }) == 'export const a = 1;'
+}
+
+fn test_file_watcher_polling_and_inotify() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_watch_test_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	mut osfs := new_os_fs()
+	mut ov := new_overlay_fs(osfs, tmp)
+	f1 := combine_paths(tmp, 'main.ts')
+	ov.set_overlay(f1, 'v1', 1)
+
+	// Polling watcher on OverlayFS
+	mut pw := new_polling_watcher(ov)
+	pw.watch_dir(tmp, true) or { panic(err) }
+	assert pw.poll_events().len == 0
+
+	f2 := combine_paths(tmp, 'extra.ts')
+	ov.set_overlay(f2, 'hello', 1)
+	ov.set_overlay(f1, 'v2_longer', 2)
+	evs := pw.poll_events()
+	assert evs.len == 2
+	pw.close()
+
+	// Real OS inotify watcher on Linux
+	$if linux {
+		disk_f := os.join_path(tmp, 'disk.ts')
+		mut iw := new_inotify_watcher(osfs) or { panic(err) }
+		iw.watch_dir(tmp, false) or { panic(err) }
+		osfs.write_file(disk_f, 'export const x = 1;') or { panic(err) }
+		time.sleep(5 * time.millisecond)
+		ievs := iw.poll_events()
+		assert ievs.len >= 1
+		iw.close()
+	}
+}
