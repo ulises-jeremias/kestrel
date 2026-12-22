@@ -27,7 +27,10 @@ pub mut:
 	symbol_links          map[GlobalSymbolId]SymbolLinks
 	node_checks           map[u64]NodeCheckFlags
 	contextual_type_stack map[u32]mem.TypeId
-	resolving_symbols     map[GlobalSymbolId]bool
+	resolving_symbols          map[GlobalSymbolId]bool
+	resolving_declared_symbols map[GlobalSymbolId]bool
+	resolving_members          map[mem.TypeId]bool
+	in_progress_props     map[mem.TypeId][]PropertyInfo
 	instantiation_depth   int
 	rules                 SharedRules
 	// Shared symbol declared/resolved type cache for --fast mode (indexed by GlobalSymbolId)
@@ -495,7 +498,7 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 			c.check_type_assignable_to(init_ty, declared_ty, v.name)
 		} else {
 			eff := if is_const {
-				c.store.get_regular_type_of_literal_type(init_ty)
+				c.get_regular_type_of_object_literal(c.store.get_regular_type_of_literal_type(init_ty))
 			} else {
 				c.get_widened_type(init_ty)
 			}

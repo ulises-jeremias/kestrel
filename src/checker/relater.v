@@ -550,8 +550,14 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		if (tf & tf_enum_literal) != 0 && sd.symbol == td.symbol {
 			return .true_
 		}
-		if (tf & tf_enum) != 0 && sd.type1 == target {
-			return .true_
+		if (tf & tf_enum) != 0 {
+			if sd.type1 == target {
+				return .true_
+			}
+			if sd.symbol != nil_global_symbol_id && td.symbol != nil_global_symbol_id
+				&& c.env.get_symbol(sd.symbol).parent == td.symbol {
+				return .true_
+			}
 		}
 		if sd.type0 != mem.nil_type_id {
 			return c.relate_types(sd.type0, target, mut state)
@@ -590,8 +596,17 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		if ev != source {
 			return c.relate_types(ev, target, mut state)
 		}
+		if td.kind == .string_mapping && sd.scalar0 == td.scalar0 {
+			return c.relate_types(sd.type0, td.type0, mut state)
+		}
 		if (tf & tf_string) != 0 {
 			return .true_
+		}
+	}
+	if td.kind == .string_mapping {
+		ev_t := c.evaluate_string_mapping(target)
+		if ev_t != target {
+			return c.relate_types(source, ev_t, mut state)
 		}
 	}
 

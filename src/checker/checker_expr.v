@@ -1147,11 +1147,18 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	if sym.is_builtin {
 		return c.resolve_builtin_interface_members(ty, sym.builtin_kind)
 	}
+	if ty in c.resolving_members {
+		c.rules.note_cycle()
+		partial := if p := c.in_progress_props[ty] { p } else { []PropertyInfo{} }
+		return c.store.alloc_temp_members_for_cycle(partial)
+	}
+	c.resolving_members[ty] = true
 
 	mut props := []PropertyInfo{}
 	mut calls := []mem.SignatureId{}
 	mut ctors := []mem.SignatureId{}
 	mut indices := []IndexInfo{}
+	mut deferred_methods := []SymbolDecl{}
 
 	// First inherit from base classes / extended interfaces
 	for d in sym.declarations {
@@ -1179,7 +1186,7 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
 
-	// Own declared members
+	// Phase 1: Own fields, accessors, parameter properties, signatures, and explicitly typed methods
 	for d in sym.declarations {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		for m in c.sf.tree.list_slice(c.sf.tree.members_of(d.node)) {
@@ -1214,22 +1221,30 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 					}
 				}
 				.method_signature, .method_declaration {
-					pname := c.sf.tree.name_of(m)
-					ptxt := c.get_property_name_text(pname)
-					if ptxt != '' {
-						sig := c.get_signature_from_declaration(m)
-						mty := c.create_function_type_from_sig(sig)
-						c.upsert_property_info(mut props, PropertyInfo{
-							name_atom: c.intern_atom(ptxt)
-							prop_type: mty
-							write_type: mty
-							is_optional: is_opt
-							is_method: true
-							is_private: is_priv
-							is_protected: is_prot
-							decl_file: d.file_id
-							decl_node: d.node
-						})
+					if mk == .method_declaration && c.sf.tree.type_of(m) == mem.nil_node_id
+						&& c.sf.tree.body_of(m) != mem.nil_node_id {
+						deferred_methods << SymbolDecl{
+							file_id: d.file_id
+							node: m
+						}
+					} else {
+						pname := c.sf.tree.name_of(m)
+						ptxt := c.get_property_name_text(pname)
+						if ptxt != '' {
+							sig := c.get_signature_from_declaration(m)
+							mty := c.create_function_type_from_sig(sig)
+							c.upsert_property_info(mut props, PropertyInfo{
+								name_atom: c.intern_atom(ptxt)
+								prop_type: mty
+								write_type: mty
+								is_optional: is_opt
+								is_method: true
+								is_private: is_priv
+								is_protected: is_prot
+								decl_file: d.file_id
+								decl_node: d.node
+							})
+						}
 					}
 				}
 				.get_accessor, .set_accessor {
@@ -1289,6 +1304,38 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
 
+	// Publish in-progress props so Phase 2 unannotated method bodies (`this.props`) resolve cleanly
+	c.in_progress_props[ty] = props.clone()
+	for dm in deferred_methods {
+		prev_sf, prev_bf, prev_idx := c.enter_file(dm.file_id)
+		m := dm.node
+		mods := c.sf.tree.modifier_flags_of(m)
+		is_priv := (mods & ast.mf_private) != 0
+			|| binder.is_private_identifier_class_element_declaration(c.sf, m)
+		is_prot := (mods & ast.mf_protected) != 0
+		is_opt := c.is_optional_member(m)
+		pname := c.sf.tree.name_of(m)
+		ptxt := c.get_property_name_text(pname)
+		if ptxt != '' {
+			sig := c.get_signature_from_declaration(m)
+			mty := c.create_function_type_from_sig(sig)
+			c.upsert_property_info(mut props, PropertyInfo{
+				name_atom: c.intern_atom(ptxt)
+				prop_type: mty
+				write_type: mty
+				is_optional: is_opt
+				is_method: true
+				is_private: is_priv
+				is_protected: is_prot
+				decl_file: dm.file_id
+				decl_node: m
+			})
+		}
+		c.restore_file(prev_sf, prev_bf, prev_idx)
+	}
+
+	c.in_progress_props.delete(ty)
+	c.resolving_members.delete(ty)
 	return c.store.publish_members(ty, props, calls, ctors, indices)
 }
 
@@ -1716,6 +1763,14 @@ fn (mut c Checker) wrap_in_promise_type(inner mem.TypeId) mem.TypeId {
 
 pub fn (mut c Checker) get_property_of_type(ty mem.TypeId, atom mem.AtomId) ?PropertyInfo {
 	if ty == mem.nil_type_id || atom == mem.empty_atom_id {
+		return none
+	}
+	if props := c.in_progress_props[ty] {
+		for p in props {
+			if p.name_atom == atom {
+				return p
+			}
+		}
 		return none
 	}
 	f := c.store.flags(ty)

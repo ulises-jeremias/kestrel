@@ -232,6 +232,28 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 				return c.get_union_type([non_null, rhs_ty])
 			}
 		}
+	} else if k == .identifier || k == .property_access_expression || k == .element_access_expression {
+		if c.is_matching_reference(node, state) {
+			parent := binder.walk_up_parenthesized_expressions(c.sf, c.sf.tree.parent(node))
+			if parent != mem.nil_node_id && c.sf.kind(parent) == .binary_expression {
+				op := c.sf.kind(c.sf.tree.get_node_field(parent, ast.slot_operator_token[..]))
+				right := c.sf.tree.get_node_field(parent, ast.slot_right[..])
+				if op == .equals_token {
+					rhs_ty := c.check_expression_with_contextual_type(right, state.declared_type)
+					return c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
+				}
+				if op == .question_question_equals_token || op == .bar_bar_equals_token {
+					ant_ty := c.get_type_at_flow_node(antecedent, mut state)
+					rhs_ty := c.check_expression(right)
+					non_null := if op == .question_question_equals_token {
+						c.get_non_nullable_type(ant_ty)
+					} else {
+						c.remove_falsy_types(ant_ty)
+					}
+					return c.get_union_type([non_null, rhs_ty])
+				}
+			}
+		}
 	} else if k == .variable_declaration {
 		name := c.sf.tree.name_of(node)
 		init := c.sf.tree.initializer_of(node)
@@ -968,17 +990,33 @@ fn (c &Checker) is_definitely_assigned_at_flow(flow_id mem.FlowId, sym_id Global
 		return false
 	}
 	if (f.flags & binder.flow_assignment) != 0 && f.node != mem.nil_node_id {
-		if c.sf.kind(f.node) == .binary_expression {
+		fk := c.sf.kind(f.node)
+		if fk == .binary_expression {
 			left := c.sf.tree.get_node_field(f.node, ast.slot_left[..])
 			if c.get_resolved_symbol(left) == sym_id {
 				return true
 			}
-		} else if c.sf.kind(f.node) == .variable_declaration {
-			if c.sf.tree.initializer_of(f.node) != mem.nil_node_id
-				&& c.get_resolved_symbol(c.sf.tree.name_of(f.node)) == sym_id {
+		} else if fk == .variable_declaration || fk == .binding_element {
+			if c.get_resolved_symbol(c.sf.tree.name_of(f.node)) == sym_id {
+				return true
+			}
+		} else if fk == .identifier || fk == .property_access_expression
+			|| fk == .element_access_expression {
+			if c.get_resolved_symbol(f.node) == sym_id {
 				return true
 			}
 		}
+	}
+	if (f.flags & binder.flow_reduce_label) != 0 {
+		if f.reduce_antecedents.len == 0 {
+			return c.is_definitely_assigned_at_flow(f.antecedent, sym_id, mut seen, depth + 1)
+		}
+		for ant in f.reduce_antecedents {
+			if !c.is_definitely_assigned_at_flow(ant, sym_id, mut seen, depth + 1) {
+				return false
+			}
+		}
+		return true
 	}
 	if (f.flags & binder.flow_label) != 0 {
 		if f.antecedents.len == 0 {

@@ -298,7 +298,7 @@ fn (mut c Checker) compute_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId {
 		return c.get_function_type_of_symbol(sym_id)
 	}
 	if (flags & binder.sym_enum) != 0 {
-		return c.get_declared_type_of_symbol(sym_id)
+		return c.get_enum_value_object_type(sym_id)
 	}
 	if (flags & binder.sym_enum_member) != 0 {
 		return c.get_declared_type_of_enum_member(sym_id)
@@ -323,7 +323,7 @@ fn (mut c Checker) compute_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId {
 					is_const := dk == .variable_declaration
 						&& (binder.get_combined_node_flags(c.sf, d0.node) & ast.nf_const) != 0
 					computed = if is_const {
-						c.store.get_regular_type_of_literal_type(init_ty)
+						c.get_regular_type_of_object_literal(c.store.get_regular_type_of_literal_type(init_ty))
 					} else {
 						c.get_widened_type(init_ty)
 					}
@@ -399,14 +399,14 @@ pub fn (mut c Checker) get_declared_type_of_symbol(sym_id_in GlobalSymbolId) mem
 		return tid
 	}
 	if (flags & binder.sym_type_alias) != 0 {
-		if sym_id in c.resolving_symbols {
+		if sym_id in c.resolving_declared_symbols {
 			c.rules.note_cycle()
 			// Circular type alias: return resolving marker (or error on direct self-cycle)
 			return c.store.resolving_type
 		}
-		c.resolving_symbols[sym_id] = true
+		c.resolving_declared_symbols[sym_id] = true
 		ty := c.get_declared_type_of_type_alias(sym_id)
-		c.resolving_symbols.delete(sym_id)
+		c.resolving_declared_symbols.delete(sym_id)
 		mut links := c.symbol_links[sym_id]
 		links.declared_type = ty
 		c.symbol_links[sym_id] = links
@@ -417,7 +417,20 @@ pub fn (mut c Checker) get_declared_type_of_symbol(sym_id_in GlobalSymbolId) mem
 		return ty
 	}
 	if (flags & binder.sym_enum) != 0 {
-		return c.get_declared_type_of_enum(sym_id)
+		if sym_id in c.resolving_declared_symbols {
+			return c.store.resolving_type
+		}
+		c.resolving_declared_symbols[sym_id] = true
+		et := c.get_declared_type_of_enum(sym_id)
+		c.resolving_declared_symbols.delete(sym_id)
+		mut links := c.symbol_links[sym_id]
+		links.declared_type = et
+		c.symbol_links[sym_id] = links
+		if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.declared_types.len {
+			stdatomic.compare_and_swap_u64(&c.shared_sym_types.declared_types[sym_id], 0,
+				u64(et))
+		}
+		return et
 	}
 	if (flags & binder.sym_enum_member) != 0 {
 		return c.get_declared_type_of_enum_member(sym_id)
@@ -485,11 +498,71 @@ fn (mut c Checker) get_declared_type_of_type_alias(sym_id GlobalSymbolId) mem.Ty
 fn (mut c Checker) get_declared_type_of_enum(sym_id GlobalSymbolId) mem.TypeId {
 	sym := c.env.get_symbol(sym_id)
 	mut member_types := []mem.TypeId{}
-	for _, m_gid in sym.exports {
-		m_sym := c.env.get_symbol(m_gid)
-		if (m_sym.flags & binder.sym_enum_member) != 0 {
-			member_types << c.get_declared_type_of_enum_member(m_gid)
+	for d in sym.declarations {
+		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
+		if c.sf.kind(d.node) == .enum_declaration {
+			ed := c.sf.tree.as_enum_decl(d.node)
+			mut next_auto := f64(0)
+			for m_node in c.sf.tree.list_slice(ed.members) {
+				mut m_gid := c.get_resolved_symbol(m_node)
+				if m_gid == nil_global_symbol_id {
+					m_name := c.sf.tree.text_of(c.sf.tree.name_of(m_node))
+					if m_name != '' {
+						m_gid = sym.exports[c.intern_atom(m_name)] or { nil_global_symbol_id }
+					}
+				}
+				if m_gid == nil_global_symbol_id {
+					continue
+				}
+				if existing := c.symbol_links[m_gid] {
+					if existing.declared_type != mem.nil_type_id {
+						dt_ex := existing.declared_type
+						member_types << dt_ex
+						ex_d := c.store.get(dt_ex)
+						if ex_d.type0 != mem.nil_type_id
+							&& (c.store.flags(ex_d.type0) & tf_number_literal) != 0 {
+							next_auto = c.store.get(ex_d.type0).num_val + 1
+						}
+						continue
+					}
+				}
+				init := c.sf.tree.initializer_of(m_node)
+				mut base_ty := c.store.number_type
+				if init != mem.nil_node_id {
+					ek := c.sf.kind(init)
+					if ek == .string_literal || ek == .no_substitution_template_literal {
+						base_ty = c.store.get_string_literal_type(c.sf.tree.literal_text(init),
+							false)
+					} else if ek == .numeric_literal {
+						val := scanner.js_number_from_string(c.sf.tree.literal_text(init))
+						base_ty = c.store.get_number_literal_type(val, false)
+						next_auto = val + 1
+					} else {
+						init_ty := c.check_expression(init)
+						base_ty = c.store.get_regular_type_of_literal_type(init_ty)
+						if (c.store.flags(base_ty) & tf_number_literal) != 0 {
+							next_auto = c.store.get(base_ty).num_val + 1
+						}
+					}
+				} else {
+					base_ty = c.store.get_number_literal_type(next_auto, false)
+					next_auto += 1
+				}
+				m_ty := c.store.alloc_raw_type(TypeData{
+					flags: tf_enum_literal | (c.store.flags(base_ty) & (tf_string_literal | tf_number_literal))
+					kind: .literal
+					literal_kind: .enum_literal
+					symbol: m_gid
+					type0: base_ty
+					type1: mem.nil_type_id
+				})
+				mut m_links := c.symbol_links[m_gid]
+				m_links.declared_type = m_ty
+				c.symbol_links[m_gid] = m_links
+				member_types << m_ty
+			}
 		}
+		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
 	if member_types.len == 0 {
 		return c.store.alloc_raw_type(TypeData{
@@ -512,16 +585,90 @@ fn (mut c Checker) get_declared_type_of_enum(sym_id GlobalSymbolId) mem.TypeId {
 	return u
 }
 
-fn (mut c Checker) get_declared_type_of_enum_member(sym_id GlobalSymbolId) mem.TypeId {
+fn (mut c Checker) get_enum_value_object_type(sym_id GlobalSymbolId) mem.TypeId {
+	// Ensure declared enum type and all member literal types are computed first.
+	c.get_declared_type_of_symbol(sym_id)
 	sym := c.env.get_symbol(sym_id)
+	mut member_atoms := []mem.AtomId{}
+	for name_atom, m_gid in sym.exports {
+		m_sym := c.env.get_symbol(m_gid)
+		if (m_sym.flags & binder.sym_enum_member) != 0 {
+			member_atoms << name_atom
+		}
+	}
+	member_atoms.sort(a < b)
+	mut props := []PropertyInfo{cap: member_atoms.len}
+	mut has_numeric := false
+	for name_atom in member_atoms {
+		m_gid := sym.exports[name_atom] or { continue }
+		m_ty := c.get_declared_type_of_enum_member(m_gid)
+		m_d := c.store.get(m_ty)
+		if m_d.type0 != mem.nil_type_id && (c.store.flags(m_d.type0) & tf_number_like) != 0 {
+			has_numeric = true
+		}
+		m_sym := c.env.get_symbol(m_gid)
+		mut decl_file := u32(0)
+		mut decl_node := mem.nil_node_id
+		if m_sym.declarations.len > 0 {
+			decl_file = m_sym.declarations[0].file_id
+			decl_node = m_sym.declarations[0].node
+		}
+		props << PropertyInfo{
+			name_atom: name_atom
+			prop_type: m_ty
+			write_type: m_ty
+			is_readonly: true
+			decl_file: decl_file
+			decl_node: decl_node
+		}
+	}
+	mut is_const := false
+	for d in sym.declarations {
+		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
+		if (c.sf.tree.modifier_flags_of(d.node) & ast.mf_const) != 0 {
+			is_const = true
+		}
+		c.restore_file(prev_sf, prev_bf, prev_idx)
+	}
+	mut indices := []IndexInfo{}
+	if has_numeric && !is_const {
+		indices << IndexInfo{
+			key_type: c.store.number_type
+			value_type: c.store.string_type
+			is_readonly: true
+		}
+	}
+	tid := c.store.alloc_raw_type(TypeData{
+		flags: tf_object
+		object_flags: of_anonymous | of_members_resolved
+		kind: .object
+		symbol: sym_id
+	})
+	c.store.publish_members(tid, props, []mem.SignatureId{}, []mem.SignatureId{}, indices)
+	return tid
+}
+
+fn (mut c Checker) get_declared_type_of_enum_member(sym_id GlobalSymbolId) mem.TypeId {
+	if links := c.symbol_links[sym_id] {
+		if links.declared_type != mem.nil_type_id {
+			return links.declared_type
+		}
+	}
+	sym := c.env.get_symbol(sym_id)
+	parent_sym := sym.parent
+	if parent_sym != nil_global_symbol_id && parent_sym !in c.resolving_declared_symbols {
+		c.get_declared_type_of_symbol(parent_sym)
+		if links := c.symbol_links[sym_id] {
+			if links.declared_type != mem.nil_type_id {
+				return links.declared_type
+			}
+		}
+	}
 	if sym.declarations.len == 0 {
 		return c.store.number_type
 	}
 	d0 := sym.declarations[0]
 	prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
-	defer {
-		c.restore_file(prev_sf, prev_bf, prev_idx)
-	}
 	init := c.sf.tree.initializer_of(d0.node)
 	mut base_ty := c.store.number_type
 	if init != mem.nil_node_id {
@@ -535,19 +682,24 @@ fn (mut c Checker) get_declared_type_of_enum_member(sym_id GlobalSymbolId) mem.T
 			base_ty = c.check_expression(init)
 		}
 	}
-	parent_sym := sym.parent
-	return c.store.alloc_raw_type(TypeData{
+	c.restore_file(prev_sf, prev_bf, prev_idx)
+	parent_dt := if parent_sym != nil_global_symbol_id && parent_sym !in c.resolving_declared_symbols {
+		c.get_declared_type_of_symbol(parent_sym)
+	} else {
+		mem.nil_type_id
+	}
+	m_ty := c.store.alloc_raw_type(TypeData{
 		flags: tf_enum_literal | (c.store.flags(base_ty) & (tf_string_literal | tf_number_literal))
 		kind: .literal
 		literal_kind: .enum_literal
 		symbol: sym_id
 		type0: base_ty
-		type1: if parent_sym != nil_global_symbol_id {
-			c.get_declared_type_of_symbol(parent_sym)
-		} else {
-			mem.nil_type_id
-		}
+		type1: parent_dt
 	})
+	mut links := c.symbol_links[sym_id]
+	links.declared_type = m_ty
+	c.symbol_links[sym_id] = links
+	return m_ty
 }
 
 fn (mut c Checker) get_constructor_type_of_class(sym_id GlobalSymbolId) mem.TypeId {
@@ -1864,6 +2016,14 @@ fn (mut c Checker) evaluate_string_mapping(ty mem.TypeId) mem.TypeId {
 }
 
 fn (mut c Checker) apply_string_mapping(kind StringMappingKind, arg mem.TypeId) mem.TypeId {
+	if (c.store.flags(arg) & tf_union) != 0 {
+		members := c.get_union_members(arg)
+		mut mapped := []mem.TypeId{cap: members.len}
+		for m in members {
+			mapped << c.apply_string_mapping(kind, m)
+		}
+		return c.get_union_type(mapped)
+	}
 	if (c.store.flags(arg) & tf_string_literal) != 0 {
 		txt := c.atom_text(mem.AtomId(c.store.get(arg).scalar0))
 		transformed := match kind {
@@ -1877,6 +2037,35 @@ fn (mut c Checker) apply_string_mapping(kind StringMappingKind, arg mem.TypeId) 
 			}
 		}
 		return c.store.get_string_literal_type(transformed, false)
+	}
+	ad := c.store.get(arg)
+	if ad.kind == .string_mapping {
+		inner_kind := unsafe { StringMappingKind(u8(ad.scalar0)) }
+		inner_arg := ad.type0
+		match kind {
+			.uppercase {
+				return c.store.get_string_mapping_type_raw(.uppercase, inner_arg)
+			}
+			.lowercase {
+				return c.store.get_string_mapping_type_raw(.lowercase, inner_arg)
+			}
+			.capitalize {
+				if inner_kind == .uppercase {
+					return arg
+				}
+				if inner_kind == .capitalize || inner_kind == .uncapitalize {
+					return c.store.get_string_mapping_type_raw(.capitalize, inner_arg)
+				}
+			}
+			.uncapitalize {
+				if inner_kind == .lowercase {
+					return arg
+				}
+				if inner_kind == .capitalize || inner_kind == .uncapitalize {
+					return c.store.get_string_mapping_type_raw(.uncapitalize, inner_arg)
+				}
+			}
+		}
 	}
 	return c.store.get_string_mapping_type_raw(kind, arg)
 }
@@ -2594,10 +2783,61 @@ fn (mut c Checker) get_base_constraint_of_type(ty mem.TypeId) mem.TypeId {
 	return mem.nil_type_id
 }
 
+fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId {
+	if ty == mem.nil_type_id {
+		return ty
+	}
+	d := c.store.get(ty)
+	if (d.flags & tf_union) != 0 {
+		members := c.get_union_members(ty)
+		mut out := []mem.TypeId{cap: members.len}
+		mut changed := false
+		for m in members {
+			rm := c.get_regular_type_of_object_literal(m)
+			if rm != m {
+				changed = true
+			}
+			out << rm
+		}
+		if changed {
+			return c.get_union_type(out)
+		}
+		return ty
+	}
+	if (d.flags & tf_object) == 0 || (d.object_flags & of_fresh_literal) == 0 {
+		return ty
+	}
+	if rm := c.store.get_members(ty) {
+		props := c.store.prop_slice(rm.props_start, rm.props_len)
+		calls := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
+		ctors := c.store.sig_list_slice(rm.ctor_sigs_start, rm.ctor_sigs_len)
+		indices := c.store.index_slice(rm.indices_start, rm.indices_len)
+		mut new_props := []PropertyInfo{cap: props.len}
+		for p in props {
+			mut np := p
+			np.prop_type = c.get_regular_type_of_object_literal(p.prop_type)
+			np.write_type = c.get_regular_type_of_object_literal(p.write_type)
+			new_props << np
+		}
+		return c.create_anonymous_object_type(new_props, calls, ctors, indices,
+			d.object_flags & ~of_fresh_literal)
+	}
+	return ty
+}
+
 fn (mut c Checker) get_widened_type(ty mem.TypeId) mem.TypeId {
 	d := c.store.get(ty)
-	if d.kind == .literal && (d.object_flags & of_fresh_literal) != 0 {
+	if d.kind == .literal && ((d.object_flags & of_fresh_literal) != 0 || d.literal_kind == .enum_literal) {
+		if d.literal_kind == .enum_literal && d.symbol != nil_global_symbol_id {
+			psym := c.env.get_symbol(d.symbol).parent
+			if psym != nil_global_symbol_id && psym !in c.resolving_declared_symbols {
+				return c.get_declared_type_of_symbol(psym)
+			}
+		}
 		return c.store.get_widened_literal_type(ty)
+	}
+	if (d.flags & tf_object) != 0 && (d.object_flags & of_fresh_literal) != 0 {
+		return c.get_regular_type_of_object_literal(ty)
 	}
 	if (d.flags & tf_union) != 0 {
 		members := c.get_union_members(ty)
@@ -2983,6 +3223,19 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 		}
 		.indexed_access {
 			return '${c.type_to_string_depth(d.type0, depth + 1)}[${c.type_to_string_depth(d.type1, depth + 1)}]'
+		}
+		.string_mapping {
+			sm_kind := unsafe { StringMappingKind(u8(d.scalar0)) }
+			kname := match sm_kind {
+				.uppercase { 'Uppercase' }
+				.lowercase { 'Lowercase' }
+				.capitalize { 'Capitalize' }
+				.uncapitalize { 'Uncapitalize' }
+			}
+			return '${kname}<${c.type_to_string_depth(d.type0, depth + 1)}>'
+		}
+		.conditional {
+			return '${c.type_to_string_depth(d.type0, depth + 1)} extends ${c.type_to_string_depth(d.type1, depth + 1)} ? ${c.type_to_string_depth(d.type2, depth + 1)} : ${c.type_to_string_depth(d.type3, depth + 1)}'
 		}
 		else {
 			return 'object'
