@@ -1,0 +1,109 @@
+module diag
+
+import mem
+
+fn test_catalog_lookup_and_formatting() {
+	assert diagnostic_catalog.len >= 2200
+	t1005 := diagnostic_by_code(1005) or { panic('missing TS1005') }
+	assert t1005.code == 1005
+	assert t1005.category == .error
+	assert t1005.text == "'{0}' expected."
+
+	t_by_key := diagnostic_by_key(t1005.key) or { panic('missing by key') }
+	assert t_by_key.code == 1005
+
+	assert diagnostic_by_code(9999999) == none
+
+	d := new_diagnostic(mem.FileId(1), 'src/app.ts', 12, 3, t1005, ';')
+	assert d.message == "';' expected."
+}
+
+fn test_line_map_swar_and_utf16() {
+	text := 'let a = 1;\nlet b = "😀";\r\nlet c = 3;\u2028let d = 4;\rlet e = 5;'
+	lm := new_line_map(text)
+	assert lm.line_count() == 5
+	assert !lm.is_ascii
+
+	// Line 0: "let a = 1;\n" -> bytes 0..11
+	l0, c0 := lm.line_and_utf16_column(text, 4)
+	assert l0 == 0 && c0 == 4
+
+	// Line 1: 'let b = "😀";\r\n'
+	// 'let b = "' is 9 bytes, '😀' is 4 UTF-8 bytes (2 UTF-16 units)
+	l1_start := int(lm.line_starts[1])
+	assert l1_start == 11
+	after_emoji := l1_start + 9 + 4
+	l1, c1 := lm.line_and_utf16_column(text, after_emoji)
+	assert l1 == 1 && c1 == 11 // 9 + 2 UTF-16 units
+
+	// Round-trip UTF-16 column back to byte offset
+	assert lm.position_of_line_and_utf16_column(text, 1, 11) == after_emoji
+
+	// U+2028 and lone '\r'
+	l3, c3 := lm.line_and_utf8_column(int(lm.line_starts[3]) + 4)
+	assert l3 == 3 && c3 == 4
+	l4, c4 := lm.line_and_utf8_column(int(lm.line_starts[4]) + 2)
+	assert l4 == 4 && c4 == 2
+
+	// Pure ASCII fast path
+	ascii_text := 'const x = 1;\nconst y = 2;\n'
+	alm := new_line_map(ascii_text)
+	assert alm.is_ascii
+	assert alm.line_count() == 3
+	al, ac := alm.line_and_utf16_column(ascii_text, 19)
+	assert al == 1 && ac == 6
+}
+
+fn test_formatter_sort_dedup_and_exit_status() {
+	t2322 := diagnostic_by_code(2322) or { panic('missing TS2322') }
+	t1005 := diagnostic_by_code(1005) or { panic('missing TS1005') }
+
+	text := 'const x: number = "hi";\nconst y = 1\n'
+	lm := new_line_map(text)
+
+	d1 := new_diagnostic(mem.FileId(1), '/proj/a.ts', 6, 1, t2322, 'string', 'number')
+	d2 := new_diagnostic(mem.FileId(1), '/proj/a.ts', 6, 1, t2322, 'string', 'number')
+	d3 := new_diagnostic(mem.FileId(1), '/proj/a.ts', 35, 1, t1005, ';')
+
+	mut list := [d3, d1, d2]
+	mut order := map[u32]int{}
+	order[1] = 0
+	sort_diagnostics(mut list, order)
+	assert list[0].start == 6
+	assert list[2].start == 35
+
+	deduped := deduplicate_diagnostics(list)
+	assert deduped.len == 2
+
+	plain := format_diagnostic(deduped[0], text, &lm, FormatOptions{
+		pretty: false
+		current_directory: '/proj'
+	})
+	assert plain.starts_with('a.ts(1,7): error TS2322: ')
+
+	pretty := format_diagnostic(deduped[0], text, &lm, FormatOptions{
+		pretty: true
+		current_directory: '/proj'
+	})
+	assert pretty.contains('\x1b[96ma.ts\x1b[0m')
+	assert pretty.contains('~')
+	assert pretty.contains('TS2322')
+
+	assert compute_exit_status(deduped, false) == .diagnostics_outputs_skipped
+	assert compute_exit_status(deduped, true) == .diagnostics_outputs_emitted
+	assert compute_exit_status([], false) == .success
+}
+
+fn test_locale_catalog_gzip() {
+	assert normalize_locale_tag('en_US') == 'en'
+	assert normalize_locale_tag('zh_cn') == 'zh-CN'
+	assert normalize_locale_tag('es') == 'es-ES'
+
+	cat := load_locale_catalog('es-ES', 'lib/loc') or { panic('failed to load es-ES.json.gz: ${err}') }
+	assert cat.tag == 'es-ES'
+	assert cat.messages.len > 100
+	t1005 := diagnostic_by_code(1005) or { panic('missing TS1005') }
+	loc_msg := localize_template(t1005, &cat, ';')
+	assert loc_msg.contains(';')
+	assert loc_msg != t1005.text
+}
