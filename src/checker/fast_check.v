@@ -1,0 +1,379 @@
+module checker
+
+import ast
+import diag
+import mem
+import sync
+import sync.stdatomic
+import time
+
+// ============================================================================
+// FileQueue: Dependency-aware & weight-prioritized work-stealing queue
+// ============================================================================
+
+pub struct FileQueue {
+mut:
+	mu           sync.Mutex
+	weights      []u64
+	imports      [][]int
+	importers    [][]int
+	open_imports []int // -1 means already taken
+	taken        []bool
+	in_order     []int
+	by_weight    []int
+	order_cursor int
+	weight_cursor int
+	remaining    int
+	left_weight  u64
+	threads      u64
+}
+
+pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
+	n := env.files.len
+	mut weights := []u64{len: n}
+	mut imports := [][]int{len: n}
+	mut importers := [][]int{len: n}
+	mut open_imports := []int{len: n}
+	mut in_order := []int{len: n}
+	mut by_weight := []int{len: n}
+	mut left := u64(0)
+
+	for i, sf in env.files {
+		w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(sf.text.len / 8 + 1) }
+		weights[i] = w
+		left += w
+		in_order[i] = i
+		by_weight[i] = i
+
+		for imp_node in sf.imports {
+			mod_spec := if sf.kind(imp_node) == .string_literal {
+				sf.tree.literal_text(imp_node)
+			} else {
+				ms := sf.tree.get_node_field(imp_node, ast.slot_module_specifier[..])
+				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+			}
+			if mod_spec != '' {
+				target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
+				t_idx := env.file_index(target_fid)
+				if t_idx >= 0 && t_idx != i && t_idx !in imports[i] {
+					imports[i] << t_idx
+					importers[t_idx] << i
+				}
+			}
+		}
+		open_imports[i] = imports[i].len
+	}
+
+	by_weight.sort_with_compare(fn [weights] (a &int, b &int) int {
+		wa := weights[*a]
+		wb := weights[*b]
+		if wa > wb {
+			return -1
+		}
+		if wa < wb {
+			return 1
+		}
+		return if *a < *b { -1 } else { 1 }
+	})
+
+	return &FileQueue{
+		weights: weights
+		imports: imports
+		importers: importers
+		open_imports: open_imports
+		taken: []bool{len: n}
+		in_order: in_order
+		by_weight: by_weight
+		remaining: n
+		left_weight: left
+		threads: u64(if worker_count > 0 { worker_count } else { 1 })
+	}
+}
+
+pub fn (mut q FileQueue) next() ?int {
+	q.mu.lock()
+	defer {
+		q.mu.unlock()
+	}
+	if q.remaining <= 0 {
+		return none
+	}
+	for q.weight_cursor < q.by_weight.len && q.taken[q.by_weight[q.weight_cursor]] {
+		q.weight_cursor++
+	}
+	for q.order_cursor < q.in_order.len && q.taken[q.in_order[q.order_cursor]] {
+		q.order_cursor++
+	}
+
+	mut chosen := -1
+	if q.weight_cursor < q.by_weight.len {
+		heaviest := q.by_weight[q.weight_cursor]
+		if q.weights[heaviest] * q.threads * 3 >= q.left_weight {
+			chosen = heaviest
+		}
+	}
+	if chosen < 0 {
+		// Prefer a ready file (open_imports == 0) with highest weight
+		for idx in q.by_weight {
+			if !q.taken[idx] && q.open_imports[idx] == 0 {
+				chosen = idx
+				break
+			}
+		}
+	}
+	if chosen < 0 && q.order_cursor < q.in_order.len {
+		chosen = q.in_order[q.order_cursor]
+	}
+	if chosen < 0 {
+		return none
+	}
+	q.taken[chosen] = true
+	q.open_imports[chosen] = -1
+	q.remaining--
+	if q.left_weight >= q.weights[chosen] {
+		q.left_weight -= q.weights[chosen]
+	} else {
+		q.left_weight = 0
+	}
+	return chosen
+}
+
+pub fn (mut q FileQueue) done(file_idx int) {
+	q.mu.lock()
+	defer {
+		q.mu.unlock()
+	}
+	if file_idx < 0 || file_idx >= q.importers.len {
+		return
+	}
+	for imp_idx in q.importers[file_idx] {
+		if !q.taken[imp_idx] && q.open_imports[imp_idx] > 0 {
+			q.open_imports[imp_idx]--
+		}
+	}
+}
+
+// ============================================================================
+// FilePartTracker: Large-file helper splitting for --fast tail latency
+// ============================================================================
+
+pub struct ActivePartJob {
+pub mut:
+	mu        sync.Mutex
+	file_idx  int = -1
+	start_pos i32
+	end_pos   i32
+	helped    bool
+}
+
+pub struct FilePartTracker {
+pub mut:
+	slots []&ActivePartJob
+}
+
+pub fn new_file_part_tracker(worker_count int) &FilePartTracker {
+	mut slots := []&ActivePartJob{cap: worker_count}
+	for _ in 0 .. worker_count {
+		slots << &ActivePartJob{}
+	}
+	return &FilePartTracker{
+		slots: slots
+	}
+}
+
+pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len i32) {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	s.file_idx = file_idx
+	s.start_pos = 0
+	s.end_pos = text_len
+	s.helped = false
+	s.mu.unlock()
+}
+
+pub fn (mut t FilePartTracker) end_file(worker_id int) i32 {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return -1
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	s.file_idx = -1
+	end_p := s.end_pos
+	s.mu.unlock()
+	return end_p
+}
+
+pub struct StolenPart {
+pub:
+	file_idx  int
+	start_pos i32
+	end_pos   i32
+}
+
+pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
+	for mut s in t.slots {
+		s.mu.lock()
+		if s.file_idx >= 0 && !s.helped && (s.end_pos - s.start_pos) >= min_bytes {
+			mid := s.start_pos + (s.end_pos - s.start_pos) / 2
+			orig_end := s.end_pos
+			fidx := s.file_idx
+			s.helped = true
+			s.mu.unlock()
+			return StolenPart{
+				file_idx: fidx
+				start_pos: mid
+				end_pos: orig_end
+			}
+		}
+		s.mu.unlock()
+	}
+	return none
+}
+
+// ============================================================================
+// FastCheck Runner (--fast mode)
+// ============================================================================
+
+struct FastFileOutcome {
+mut:
+	diags         []diag.Diagnostic
+	needs_recheck bool
+}
+
+struct FastWorkerShared {
+mut:
+	env           &ProgramEnv
+	store         &TypeStore
+	rels          [5]RelationCache
+	sym_cache     &SharedSymbolCache
+	queue         &FileQueue
+	tracker       &FilePartTracker
+	cancel        &mem.CancelToken
+	outcomes      []FastFileOutcome
+	outcomes_mu   sync.Mutex
+	parts_helped  u64
+}
+
+pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken) CheckResult {
+	t0 := time.ticks()
+	n := env.files.len
+	if n == 0 {
+		return CheckResult{
+			diagnostics: env.merge_diagnostics.clone()
+		}
+	}
+
+	eff_workers := if worker_count < 1 { 1 } else { worker_count }
+	mut store := new_type_store(true, env.atoms)
+	mut rels := [5]RelationCache{}
+	for i in 0 .. 5 {
+		rels[i] = new_relation_cache(true)
+	}
+	sym_cache := new_shared_symbol_cache(env.symbols.len)
+	queue := new_file_queue(env, eff_workers)
+	tracker := new_file_part_tracker(eff_workers)
+
+	mut shared_state := &FastWorkerShared{
+		env: unsafe { env }
+		store: store
+		rels: rels
+		sym_cache: sym_cache
+		queue: queue
+		tracker: tracker
+		cancel: unsafe { cancel }
+		outcomes: []FastFileOutcome{len: n}
+	}
+
+	if eff_workers == 1 {
+		fast_worker_loop(0, mut shared_state)
+	} else {
+		mut threads := []thread{cap: eff_workers}
+		for w in 0 .. eff_workers {
+			threads << spawn fast_worker_loop(w, mut shared_state)
+		}
+		for th in threads {
+			th.wait()
+		}
+	}
+
+	// Re-check any files flagged by SharedRules in clean isolated order so diagnostics
+	// are byte-identical to --singleThreaded and default 4c.
+	mut rechecked := u64(0)
+	mut recheck_indices := []int{}
+	for i in 0 .. n {
+		if shared_state.outcomes[i].needs_recheck {
+			recheck_indices << i
+		}
+	}
+	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
+		mut iso_rels := [5]RelationCache{}
+		mut iso := new_checker(env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
+			true, 0, cancel)
+		for fidx in recheck_indices {
+			if !isnil(cancel) && cancel.is_cancelled() {
+				break
+			}
+			shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
+			rechecked++
+		}
+		iso.store.free()
+		iso.free()
+	}
+
+	mut all_diags := env.merge_diagnostics.clone()
+	for i in 0 .. n {
+		for d in shared_state.outcomes[i].diags {
+			all_diags << d
+		}
+	}
+	sort_diagnostics_deterministically(mut all_diags, env)
+	all_diags = deduplicate_sorted_diagnostics(all_diags)
+
+	elapsed := u64(time.ticks() - t0)
+	stats := collect_checker_stats(env, store, rels, elapsed, u64(n), rechecked, stdatomic.load_u64(&shared_state.parts_helped))
+
+	for i in 0 .. 5 {
+		rels[i].free()
+	}
+	store.free()
+
+	return CheckResult{
+		diagnostics: all_diags
+		stats: stats
+		cancelled: !isnil(cancel) && cancel.is_cancelled()
+	}
+}
+
+fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
+	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
+		s.cancel)
+	defer {
+		c.free()
+	}
+	for {
+		if !isnil(s.cancel) && s.cancel.is_cancelled() {
+			break
+		}
+		if fidx := s.queue.next() {
+			sf := s.env.files[fidx]
+			s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
+			diags := c.check_source_file(fidx)
+			s.tracker.end_file(worker_id)
+			s.queue.done(fidx)
+			s.outcomes_mu.lock()
+			s.outcomes[fidx] = FastFileOutcome{
+				diags: diags
+				needs_recheck: c.rules.needs_recheck
+			}
+			s.outcomes_mu.unlock()
+		} else if part := s.tracker.steal_part(32768) {
+			stdatomic.add_u64(&s.parts_helped, 1)
+			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
+		} else {
+			break
+		}
+	}
+}

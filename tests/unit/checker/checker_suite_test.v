@@ -1,0 +1,408 @@
+module checker_unit_test
+
+import src.ast
+import src.binder
+import src.checker
+import src.emit
+import src.mem
+import src.module as tsmod
+import src.parser
+
+struct FileSpec {
+	name string
+	text string
+}
+
+fn check_files(specs []FileSpec, opts tsmod.CompilerOptions) checker.CheckResult {
+	atoms := mem.new_atom_table()
+	mut sfs := []&ast.SourceFileData{cap: specs.len}
+	mut bfs := []&binder.BoundFile{cap: specs.len}
+	for i, sp in specs {
+		sk := ast.script_kind_from_file_name(sp.name)
+		mut sf_ptr := &ast.SourceFileData{}
+		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: sp.name
+			path: sp.name
+		}, sp.text, sk, atoms, unsafe { nil })
+		unsafe {
+			*sf_ptr = sf
+		}
+		sf_ptr.file_id = mem.FileId(i + 1)
+		bf := binder.bind_source_file(sf_ptr, opts)
+		mut bf_ptr := &binder.BoundFile{}
+		unsafe {
+			*bf_ptr = bf
+		}
+		sfs << sf_ptr
+		bfs << bf_ptr
+	}
+	res := checker.check_program(sfs, bfs, opts, map[u64]mem.FileId{}, unsafe { nil })
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	atoms.free()
+	return res
+}
+
+fn strict_opts() tsmod.CompilerOptions {
+	return tsmod.CompilerOptions{
+		strict: .ts_true
+		target: .es2022
+		module: .esnext
+		jsx: .react
+	}
+}
+
+fn has_code(res checker.CheckResult, code u32) bool {
+	for d in res.diagnostics {
+		if d.code == code {
+			return true
+		}
+	}
+	return false
+}
+
+fn test_excess_property_weak_type_and_exact_optional() {
+	mut opts := strict_opts()
+	opts.exact_optional_property_types = .ts_true
+	res := check_files([
+		FileSpec{
+			name: 'rel.ts'
+			text: '
+interface Config { host: string; port?: number }
+const ok: Config = { host: "localhost" };
+const excess: Config = { host: "localhost", extra: true };
+const exactOpt: Config = { host: "localhost", port: undefined };
+
+interface WeakOpts { debug?: boolean; verbose?: boolean }
+const weakBad: WeakOpts = { unrelated: 1 };
+'
+		},
+	], opts)
+	assert has_code(res, 2353)
+	assert has_code(res, 2322)
+	assert has_code(res, 2559)
+}
+
+fn test_strict_function_types_and_readonly() {
+	res := check_files([
+		FileSpec{
+			name: 'fn_ro.ts'
+			text: '
+type Handler = (x: string | number) => void;
+const badHandler: Handler = (x: string) => {};
+const okHandler: Handler = (x: unknown) => {};
+
+interface Box { readonly value: number }
+const b: Box = { value: 1 };
+b.value = 2;
+'
+		},
+	], strict_opts())
+	assert has_code(res, 2322)
+	assert has_code(res, 2540)
+}
+
+fn test_const_type_params_and_no_infer() {
+	res := check_files([
+		FileSpec{
+			name: 'const_tp.ts'
+			text: '
+function makeReadonly<const T>(x: T): T { return x; }
+const r = makeReadonly({ a: "hello", b: 123 });
+const okStr: "hello" = r.a;
+const badStr: "world" = r.a;
+
+function pickDefault<T>(items: T[], dflt: NoInfer<T>): T { return dflt; }
+const picked: string = pickDefault(["a", "b"], "c");
+const badPicked: string = pickDefault(["a", "b"], 42);
+'
+		},
+	], strict_opts())
+	assert res.diagnostics.len == 2
+	assert res.diagnostics[0].code == 2322
+	assert res.diagnostics[1].code == 2345
+}
+
+fn test_mapped_types_key_remapping_and_distributive_conditional() {
+	res := check_files([
+		FileSpec{
+			name: 'mapped.ts'
+			text: '
+type Getters<T> = {
+	[K in keyof T as `get\${Capitalize<string & K>}`]: () => T[K];
+};
+interface Person { name: string; age: number }
+declare const g: Getters<Person>;
+const n: string = g.getName();
+const a: number = g.getAge();
+const bad: boolean = g.getAge();
+
+type Boxed<T> = T extends any ? { value: T } : never;
+const bx: Boxed<string | number> = { value: "hi" };
+const badBx: Boxed<string> = { value: 123 };
+'
+		},
+	], strict_opts())
+	assert res.diagnostics.len == 2
+}
+
+fn test_cfa_type_predicates_asserts_definite_assign_and_strict_prop_init() {
+	res := check_files([
+		FileSpec{
+			name: 'cfa_adv.ts'
+			text: '
+function isString(x: unknown): x is string {
+	return typeof x === "string";
+}
+function assertDefined<T>(x: T | undefined): asserts x is T {
+	if (x === undefined) throw new Error("missing");
+}
+function testGuards(v: string | number | undefined) {
+	if (isString(v)) {
+		const s: string = v;
+	}
+	assertDefined(v);
+	const nonUndef: string | number = v;
+}
+
+function uninitUse(): number {
+	let x: number;
+	return x;
+}
+
+class Holder {
+	a: number;
+	b: string = "ok";
+	constructor() {}
+}
+'
+		},
+	], strict_opts())
+	assert has_code(res, 2454)
+	assert has_code(res, 2564)
+}
+
+fn test_strict_flags_family() {
+	mut opts := strict_opts()
+	opts.no_implicit_override = .ts_true
+	opts.no_unchecked_indexed_access = .ts_true
+	opts.no_property_access_from_index_signature = .ts_true
+	opts.isolated_declarations = .ts_true
+	opts.erasable_syntax_only = .ts_true
+	opts.no_implicit_returns = .ts_true
+	opts.no_fallthrough_cases_in_switch = .ts_true
+
+	res := check_files([
+		FileSpec{
+			name: 'strict_all.ts'
+			text: '
+class Base { greet(): void {} }
+class Sub extends Base {
+	greet(): void {}
+}
+interface Dict { [k: string]: number }
+declare const d: Dict;
+const v1: number = d["foo"];
+const v2 = d.bar;
+
+export function missingRet(x: number) {
+	if (x > 0) return x;
+}
+enum E { A = 1 }
+function sw(n: number): number {
+	switch (n) {
+		case 1:
+			n = 2;
+		case 2:
+			return 3;
+		default:
+			return 0;
+	}
+}
+'
+		},
+	], opts)
+	assert has_code(res, 4114) // noImplicitOverride
+	assert has_code(res, 2322) // noUncheckedIndexedAccess
+	assert has_code(res, 4111) // noPropertyAccessFromIndexSignature
+	assert has_code(res, 9007) // isolatedDeclarations
+	assert has_code(res, 1294) // erasableSyntaxOnly
+	assert has_code(res, 7030) // noImplicitReturns
+	assert has_code(res, 7029) // noFallthroughCasesInSwitch
+}
+
+fn test_recursive_type_depth_guard() {
+	res := check_files([
+		FileSpec{
+			name: 'rec.ts'
+			text: '
+type Wrap<T, N extends any[]> = N["length"] extends 1000 ? T : Wrap<{ v: T }, [...N, 1]>;
+type Deep = Wrap<string, []>;
+const d: Deep = "x";
+'
+		},
+	], strict_opts())
+	// Must terminate cleanly without stack overflow
+	assert res.stats.types > 0
+}
+
+fn test_cross_file_global_merging_and_augmentation() {
+	res := check_files([
+		FileSpec{
+			name: '/app/global1.ts'
+			text: '
+interface GlobalBag { a: string }
+'
+		},
+		FileSpec{
+			name: '/app/global2.ts'
+			text: '
+interface GlobalBag { b: number }
+const bag: GlobalBag = { a: "ok", b: 1 };
+const badBag: GlobalBag = { a: "ok", b: "nope" };
+'
+		},
+		FileSpec{
+			name: '/app/mod.ts'
+			text: '
+export interface Item { id: number }
+'
+		},
+		FileSpec{
+			name: '/app/aug.ts'
+			text: '
+import { Item } from "./mod";
+declare module "./mod" {
+	interface Item { label: string }
+}
+const item: Item = { id: 1, label: "tag" };
+const badItem: Item = { id: 1 };
+'
+		},
+	], strict_opts())
+	assert res.diagnostics.len == 2
+	assert res.diagnostics[0].code == 2322
+	assert res.diagnostics[1].code == 2741
+}
+
+fn test_cancel_token_and_large_fast_check_parity() {
+	// Verify cancellation stops promptly
+	mut tok := mem.new_cancel_token()
+	tok.cancel()
+	atoms := mem.new_atom_table()
+	mut sf_ptr := &ast.SourceFileData{}
+	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'c.ts'
+		path: 'c.ts'
+	}, 'const x: number = "bad";', .ts, atoms, tok)
+	unsafe {
+		*sf_ptr = sf
+	}
+	sf_ptr.file_id = 1
+	opts := strict_opts()
+	bf := binder.bind_source_file(sf_ptr, opts)
+	mut bf_ptr := &binder.BoundFile{}
+	unsafe {
+		*bf_ptr = bf
+	}
+	cancelled_res := checker.check_program([sf_ptr], [bf_ptr], opts, map[u64]mem.FileId{},
+		tok)
+	assert cancelled_res.cancelled
+	bf_ptr.free()
+	sf_ptr.free()
+	atoms.free()
+
+	// Large multi-file parity across --singleThreaded, 4c, and --fast
+	mut specs := []FileSpec{cap: 12}
+	specs << FileSpec{
+		name: '/big/base.ts'
+		text: 'export interface Entity { id: number; name: string }\nexport type Box<T> = { val: T };'
+	}
+	for i in 0 .. 11 {
+		mut body := 'import { Entity, Box } from "./base";\n'
+		for j in 0 .. 20 {
+			body += 'export const v_${i}_${j}: Box<Entity> = { val: { id: ${j}, name: "n" } };\n'
+		}
+		if i % 3 == 0 {
+			body += 'export const err_${i}: number = "bad_${i}";\n'
+		}
+		specs << FileSpec{
+			name: '/big/mod_${i}.ts'
+			text: body
+		}
+	}
+
+	mut o1 := strict_opts()
+	o1.single_threaded = .ts_true
+	r1 := check_files(specs, o1)
+
+	mut o4 := strict_opts()
+	o4.checkers = 4
+	r4 := check_files(specs, o4)
+
+	mut ofast := strict_opts()
+	ofast.fast = .ts_true
+	rfast := check_files(specs, ofast)
+
+	assert r1.diagnostics.len == 4
+	assert r4.diagnostics.len == r1.diagnostics.len
+	assert rfast.diagnostics.len == r1.diagnostics.len
+	for i in 0 .. r1.diagnostics.len {
+		assert r1.diagnostics[i].file_id == r4.diagnostics[i].file_id
+		assert r1.diagnostics[i].code == r4.diagnostics[i].code
+		assert r1.diagnostics[i].start == r4.diagnostics[i].start
+		assert r1.diagnostics[i].message == r4.diagnostics[i].message
+
+		assert r1.diagnostics[i].file_id == rfast.diagnostics[i].file_id
+		assert r1.diagnostics[i].code == rfast.diagnostics[i].code
+		assert r1.diagnostics[i].start == rfast.diagnostics[i].start
+		assert r1.diagnostics[i].message == rfast.diagnostics[i].message
+	}
+}
+
+fn test_emit_resolver_with_emitter() {
+	opts := strict_opts()
+	atoms := mem.new_atom_table()
+	mut sf_ptr := &ast.SourceFileData{}
+	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'api.ts'
+		path: 'api.ts'
+	}, '
+export const answer = 42;
+export function double(n: number) { return n * 2; }
+', .ts, atoms, unsafe { nil })
+	unsafe {
+		*sf_ptr = sf
+	}
+	sf_ptr.file_id = 1
+	bf := binder.bind_source_file(sf_ptr, opts)
+	mut bf_ptr := &binder.BoundFile{}
+	unsafe {
+		*bf_ptr = bf
+	}
+	env := checker.build_program_env([sf_ptr], [bf_ptr], opts, map[u64]mem.FileId{})
+	mut rels := [5]checker.RelationCache{}
+	mut c := checker.new_checker(env, unsafe { nil }, rels, unsafe { nil }, .single_threaded,
+		false, 0, unsafe { nil })
+	er := checker.new_checker_emit_resolver(c, 1)
+	iface := emit.EmitResolver(er)
+	mut ctx := emit.new_emit_context(sf_ptr)
+	stmts := sf_ptr.statement_nodes()
+	// Verify inferred declaration type (`number`) and inferred return type (`number`)
+	decl_list := sf_ptr.tree.get_node_field(stmts[0], ast.slot_declaration_list[..])
+	var_decl := sf_ptr.tree.list_at(sf_ptr.tree.get_list_field(decl_list, ast.slot_declarations[..]),
+		0)
+	t_var := iface.create_type_of_declaration(mut ctx, var_decl, stmts[0], emit.nbf_none)
+	assert ctx.kind(t_var) == .literal_type
+	t_ret := iface.create_return_type_of_signature(mut ctx, stmts[1], stmts[1], emit.nbf_none)
+	assert ctx.kind(t_ret) == .number_keyword
+	ctx.free()
+	c.store.free()
+	c.free()
+	env.free()
+	bf_ptr.free()
+	sf_ptr.free()
+	atoms.free()
+}
