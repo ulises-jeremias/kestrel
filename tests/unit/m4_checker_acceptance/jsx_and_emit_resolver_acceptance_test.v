@@ -47,7 +47,7 @@ class Panel {
 		this.props = props;
 	}
 	render() {
-		return <span title="panel" />;
+		return <span title={this.props.heading} />;
 	}
 }
 
@@ -107,10 +107,12 @@ const enum Tag {
 export interface Point { x: number; y: number }
 export const origin = { x: 0, y: 0 };
 export const count = 42;
+export const move = Direction.Up;
+export const tag = Tag.Alpha;
 
 export function sum(a: number, b?: number): number;
 export function sum(a: number, b = 0): number {
-	return a + b;
+	return a + b + Direction.Down;
 }
 ', .ts, atoms, unsafe { nil })
 	sf.file_id = 1
@@ -119,6 +121,9 @@ export function sum(a: number, b = 0): number {
 	mut rels := [5]checker.RelationCache{}
 	mut c := checker.new_checker(env, unsafe { nil }, rels, unsafe { nil }, .single_threaded,
 		false, 0, unsafe { nil })
+	// Verify full check passes cleanly (including Direction.Up / Tag.Alpha / Direction.Down)
+	check_diags := c.check_source_file(0)
+	assert check_diags.len == 0
 	er := checker.new_checker_emit_resolver(c, 1)
 
 	emit_res := emit.emit_file(&sf, &opts, emit.EmitResolver(er), .all, '')
@@ -135,31 +140,47 @@ export function sum(a: number, b = 0): number {
 	assert js_text.len > 0
 	assert dts_text.len > 0
 
-	// Const enums are erased from JS output and types/overloads emit in .d.ts
+	// Const enums are erased and their usages are inlined to literal constants in JS output
 	assert !js_text.contains('const enum Direction')
 	assert js_text.contains('export const count = 42;')
+	assert js_text.contains('export const move = 1;')
+	assert js_text.contains('export const tag = "alpha";')
+	assert js_text.contains('a + b + 2')
 	assert dts_text.contains('export interface Point')
 	assert dts_text.contains('export declare const origin:')
 	assert dts_text.contains('export declare const count: 42;')
 	assert dts_text.contains('export declare function sum(')
 
-	// Direct CheckerEmitResolver checks including const enum member value resolution
+	// Direct CheckerEmitResolver checks including const enum value & member resolution
 	stmts := sf.statement_nodes()
-	// stmts: [0]=Direction, [1]=Tag, [2]=Point, [3]=origin, [4]=count, [5]=sum overload, [6]=sum impl
+	// stmts: [0]=Direction, [1]=Tag, [2]=Point, [3]=origin, [4]=count, [5]=move, [6]=tag, [7]=sum overload, [8]=sum impl
 	assert er.is_declaration_visible(stmts[2])
 	assert !er.is_declaration_visible(stmts[0])
-	assert er.is_implementation_of_overload(stmts[6])
-	assert !er.is_implementation_of_overload(stmts[5])
+	assert er.is_implementation_of_overload(stmts[8])
+	assert !er.is_implementation_of_overload(stmts[7])
 	origin_decl_list := sf.tree.get_node_field(stmts[3], ast.slot_declaration_list[..])
 	origin_decl := sf.tree.list_at(sf.tree.get_list_field(origin_decl_list, ast.slot_declarations[..]),
 		0)
 	count_decl_list := sf.tree.get_node_field(stmts[4], ast.slot_declaration_list[..])
 	count_decl := sf.tree.list_at(sf.tree.get_list_field(count_decl_list, ast.slot_declarations[..]),
 		0)
+	move_decl_list := sf.tree.get_node_field(stmts[5], ast.slot_declaration_list[..])
+	move_decl := sf.tree.list_at(sf.tree.get_list_field(move_decl_list, ast.slot_declarations[..]),
+		0)
+	tag_decl_list := sf.tree.get_node_field(stmts[6], ast.slot_declaration_list[..])
+	tag_decl := sf.tree.list_at(sf.tree.get_list_field(tag_decl_list, ast.slot_declarations[..]),
+		0)
 	assert er.is_literal_const_declaration(count_decl)
 	assert !er.is_literal_const_declaration(origin_decl)
 	assert er.get_type_text_of_declaration(origin_decl).contains('number')
-	assert er.get_return_type_text_of_signature(stmts[6]) == 'number'
+	assert er.get_return_type_text_of_signature(stmts[8]) == 'number'
+
+	move_cv := er.get_constant_value(sf.tree.initializer_of(move_decl))
+	assert move_cv.kind == .number_val
+	assert move_cv.num_val == 1.0
+	tag_cv := er.get_constant_value(sf.tree.initializer_of(tag_decl))
+	assert tag_cv.kind == .string_val
+	assert tag_cv.str_val == 'alpha'
 
 	dir_members := sf.tree.list_slice(sf.tree.members_of(stmts[0]))
 	up_cv := er.get_enum_member_value(dir_members[0])

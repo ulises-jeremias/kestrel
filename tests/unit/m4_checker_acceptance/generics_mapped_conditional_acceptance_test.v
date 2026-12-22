@@ -178,9 +178,9 @@ fn test_template_literal_string_mapping_keyof_and_indexed_access() {
 			text: '
 type HttpMethod = "get" | "post";
 type UpperMethod = Uppercase<HttpMethod>;
-type LowerMethod = Lowercase<"GET" | "POST">;
+type LowerMethod = Lowercase<UpperMethod>;
 type CapMethod = Capitalize<HttpMethod>;
-type UncapMethod = Uncapitalize<"Get" | "Post">;
+type UncapMethod = Uncapitalize<CapMethod>;
 
 const um: UpperMethod = "GET";
 const lm: LowerMethod = "post";

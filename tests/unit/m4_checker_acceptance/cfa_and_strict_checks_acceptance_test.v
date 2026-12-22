@@ -159,13 +159,17 @@ class Account {
 	}
 }
 
-function checkLocals(): number {
+function checkLocals(flag: boolean): number {
 	let a: number;
 	const badUse = a + 1;
 
-	let b!: number;
-	let c: number = 20;
-	return b + c + badUse;
+	let b: number;
+	if (flag) {
+		b = 10;
+	} else {
+		b = 20;
+	}
+	return b + badUse;
 }
 '
 		},

@@ -140,6 +140,10 @@ interface Point { x: number; y: number }
 const okPoint: Point = { x: 1, y: 2 };
 const extraProp: Point = { x: 1, y: 2, z: 3 };
 
+// Non-fresh variable bypasses excess property check
+const raw = { x: 1, y: 2, z: 3 };
+const nonFreshOk: Point = raw;
+
 // Target with index signature allows extra properties
 interface DictPoint { x: number; [k: string]: number }
 const dictOk: DictPoint = { x: 1, extra: 2 };
