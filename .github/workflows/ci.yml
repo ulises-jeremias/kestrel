@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build, Test, Race & Release (Linux x86-64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install V 0.5.3
+        run: |
+          git clone --depth 1 https://github.com/vlang/v /tmp/v
+          make -C /tmp/v
+          sudo /tmp/v/v symlink
+          v version
+
+      - name: Verify dev build
+        run: |
+          mkdir -p build
+          v build -o build/kestrel src/
+
+      - name: Run unit and microbenchmark tests
+        run: |
+          v test bench/micro/
+          if [ -d tests/unit ]; then v test tests/unit/; fi
+          if [ -d tests/integration ]; then v test tests/integration/; fi
+          if ls src/*/*_test.v >/dev/null 2>&1; then v test src/; fi
+
+      - name: Run race detector tests
+        run: |
+          v -race test bench/micro/
+          if ls src/mem/*_test.v >/dev/null 2>&1; then v -race test src/mem; fi
+          if ls src/checker/*_test.v >/dev/null 2>&1; then v -race test src/checker; fi
+          if ls src/program/*_test.v >/dev/null 2>&1; then v -race test src/program; fi
+
+      - name: Verify production release build
+        run: |
+          v -prod -cc gcc -o build/kestrel-release src/
+          ./build/kestrel-release --version || ./build/kestrel-release

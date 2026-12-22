@@ -1,0 +1,16 @@
+# Build artifacts and temporary compiler outputs
+build/
+.work/
+*.o
+*.so
+*.a
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+kestrel
+kestrel_*
+bench/micro/bin/
+*.tmp
+*.log
+.DS_Store
