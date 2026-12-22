@@ -51,18 +51,26 @@ const counts = { a: 1 };
 		assert u32(st) in sf.jsdoc_cache
 	}
 
-	// Verify reparsed JSDoc node (@typedef -> .js_type_alias_declaration)
-	// Note: @import tag is parsed (.jsdoc_import_tag), though parse_jsdoc_import_tag skips '{' so .js_import_declaration synthesis is tracked separately.
+	// Verify reparsed JSDoc nodes (@typedef -> .js_type_alias_declaration, @import -> .js_import_declaration)
 	mut found_js_typedef := false
+	mut found_js_import := false
 	for idx_u32, _ in sf.jsdoc_cache {
 		nid := mem.NodeId(idx_u32)
 		k := sf.kind(nid)
 		if k == .js_type_alias_declaration {
 			found_js_typedef = true
 			assert (sf.tree.flags(nid) & ast.nf_reparsed) != 0
+		} else if k == .js_import_declaration {
+			found_js_import = true
+			assert (sf.tree.flags(nid) & ast.nf_reparsed) != 0
+			imp := sf.tree.as_import_decl(nid)
+			assert imp.import_clause != mem.nil_node_id
+			assert imp.module_specifier != mem.nil_node_id
+			assert sf.tree.literal_text(imp.module_specifier) == './types'
 		}
 	}
 	assert found_js_typedef
+	assert found_js_import
 
 	// Verify @overload count on overloaded()
 	assert sf.jsdoc_cache[u32(stmts[1])].len == 2
