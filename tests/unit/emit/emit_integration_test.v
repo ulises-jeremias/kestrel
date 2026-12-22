@@ -1,0 +1,589 @@
+module emit_unit_test
+
+import src.ast
+import src.emit
+import src.mem
+import src.module as tsmod
+import src.parser
+
+fn parse_and_freeze(file_name string, src string, sk ast.ScriptKind) ast.SourceFileData {
+	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: file_name
+		path: file_name
+	}, src, sk)
+	sf.freeze()
+	return sf
+}
+
+struct MockConstEnumResolver {
+	inner emit.NoCheckerEmitResolver
+}
+
+fn (r &MockConstEnumResolver) is_referenced_alias_declaration(node mem.NodeId) bool {
+	return r.inner.is_referenced_alias_declaration(node)
+}
+
+fn (r &MockConstEnumResolver) is_value_alias_declaration(node mem.NodeId) bool {
+	return r.inner.is_value_alias_declaration(node)
+}
+
+fn (r &MockConstEnumResolver) is_top_level_value_import_equals_with_entity_name(node mem.NodeId) bool {
+	return r.inner.is_top_level_value_import_equals_with_entity_name(node)
+}
+
+fn (r &MockConstEnumResolver) get_referenced_export_container(node mem.NodeId, prefix_locals bool) string {
+	return r.inner.get_referenced_export_container(node, prefix_locals)
+}
+
+fn (r &MockConstEnumResolver) get_referenced_import_declaration(node mem.NodeId) mem.NodeId {
+	return r.inner.get_referenced_import_declaration(node)
+}
+
+fn (r &MockConstEnumResolver) get_external_module_file_name(node mem.NodeId) string {
+	return r.inner.get_external_module_file_name(node)
+}
+
+fn (r &MockConstEnumResolver) get_effective_declaration_flags(node mem.NodeId, flags ast.ModifierFlags) ast.ModifierFlags {
+	return r.inner.get_effective_declaration_flags(node, flags)
+}
+
+fn (r &MockConstEnumResolver) get_resolution_mode_override(node mem.NodeId) tsmod.ResolutionMode {
+	return r.inner.get_resolution_mode_override(node)
+}
+
+fn (r &MockConstEnumResolver) get_type_reference_serialization_kind(name mem.NodeId, serial_scope mem.NodeId) emit.TypeReferenceSerializationKind {
+	return r.inner.get_type_reference_serialization_kind(name, serial_scope)
+}
+
+fn (r &MockConstEnumResolver) get_constant_value(node mem.NodeId) emit.ConstantValue {
+	if !isnil(r.inner.ctx) && r.inner.ctx.kind(node) == .property_access_expression {
+		base := r.inner.ctx.expression_of(node)
+		prop := r.inner.ctx.name_of(node)
+		if r.inner.ctx.text_of(base) == 'Flags' && r.inner.ctx.text_of(prop) == 'Read' {
+			return emit.ConstantValue{
+				kind: .number_val
+				num_val: 1
+				raw: '1'
+			}
+		}
+	}
+	return emit.ConstantValue{}
+}
+
+fn (r &MockConstEnumResolver) get_enum_member_value(node mem.NodeId) emit.ConstantValue {
+	return r.inner.get_enum_member_value(node)
+}
+
+fn (r &MockConstEnumResolver) get_jsx_factory_entity(location mem.NodeId) string {
+	return r.inner.get_jsx_factory_entity(location)
+}
+
+fn (r &MockConstEnumResolver) get_jsx_fragment_factory_entity(location mem.NodeId) string {
+	return r.inner.get_jsx_fragment_factory_entity(location)
+}
+
+fn (r &MockConstEnumResolver) is_symbol_accessible(symbol mem.SymbolId, enclosing_decl mem.NodeId, meaning u32, compute_aliases bool) emit.SymbolAccessibilityResult {
+	return r.inner.is_symbol_accessible(symbol, enclosing_decl, meaning, compute_aliases)
+}
+
+fn (r &MockConstEnumResolver) is_entity_name_visible(entity_name mem.NodeId, enclosing_decl mem.NodeId) emit.SymbolAccessibilityResult {
+	return r.inner.is_entity_name_visible(entity_name, enclosing_decl)
+}
+
+fn (r &MockConstEnumResolver) is_declaration_visible(node mem.NodeId) bool {
+	return r.inner.is_declaration_visible(node)
+}
+
+fn (r &MockConstEnumResolver) is_implementation_of_overload(node mem.NodeId) bool {
+	return r.inner.is_implementation_of_overload(node)
+}
+
+fn (r &MockConstEnumResolver) is_expando_function_declaration(node mem.NodeId) bool {
+	return r.inner.is_expando_function_declaration(node)
+}
+
+fn (r &MockConstEnumResolver) is_literal_const_declaration(node mem.NodeId) bool {
+	return r.inner.is_literal_const_declaration(node)
+}
+
+fn (r &MockConstEnumResolver) is_late_bound(node mem.NodeId) bool {
+	return r.inner.is_late_bound(node)
+}
+
+fn (r &MockConstEnumResolver) is_optional_parameter(node mem.NodeId) bool {
+	return r.inner.is_optional_parameter(node)
+}
+
+fn (r &MockConstEnumResolver) is_import_required_by_augmentation(decl mem.NodeId) bool {
+	return r.inner.is_import_required_by_augmentation(decl)
+}
+
+fn (r &MockConstEnumResolver) create_type_of_declaration(mut ctx emit.EmitContext, decl mem.NodeId, enclosing mem.NodeId, flags emit.NodeBuilderFlags) mem.NodeId {
+	return r.inner.create_type_of_declaration(mut ctx, decl, enclosing, flags)
+}
+
+fn (r &MockConstEnumResolver) create_return_type_of_signature(mut ctx emit.EmitContext, sig_decl mem.NodeId, enclosing mem.NodeId, flags emit.NodeBuilderFlags) mem.NodeId {
+	return r.inner.create_return_type_of_signature(mut ctx, sig_decl, enclosing, flags)
+}
+
+fn (r &MockConstEnumResolver) create_type_parameters_of_signature(mut ctx emit.EmitContext, sig_decl mem.NodeId, enclosing mem.NodeId, flags emit.NodeBuilderFlags) []mem.NodeId {
+	return r.inner.create_type_parameters_of_signature(mut ctx, sig_decl, enclosing, flags)
+}
+
+fn (r &MockConstEnumResolver) create_literal_const_value(mut ctx emit.EmitContext, node mem.NodeId) mem.NodeId {
+	return r.inner.create_literal_const_value(mut ctx, node)
+}
+
+fn (r &MockConstEnumResolver) create_type_of_expression(mut ctx emit.EmitContext, expr mem.NodeId, enclosing mem.NodeId, flags emit.NodeBuilderFlags) mem.NodeId {
+	return r.inner.create_type_of_expression(mut ctx, expr, enclosing, flags)
+}
+
+fn test_typescript_erasure_enums_namespaces_param_props() {
+	src := '
+import type { Foo } from "./foo";
+import { type Bar, baz } from "./bar";
+export type { Foo };
+
+interface IPoint { x: number; y: number; }
+type ID = string | number;
+declare function extFn(a: string): void;
+
+abstract class Base {
+    abstract run(): void;
+}
+
+class Point extends Base implements IPoint {
+    constructor(public x: number, private readonly y: number = 0) {
+        super();
+    }
+    run(): void {}
+}
+
+export enum Color {
+    Red,
+    Green = 3,
+    Blue,
+    Name = "blue"
+}
+
+const enum Flags {
+    Read = 1
+}
+
+export namespace Utils.Math {
+    export const pi: number = 3.14;
+    export function double(n: number): number {
+        return n * 2;
+    }
+}
+
+const val = (<number>baz)! as number satisfies number;
+const flag = Flags.Read;
+'
+	mut sf := parse_and_freeze('erasure.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+
+	mut ctx := emit.new_emit_context(&sf)
+	defer {
+		ctx.free()
+	}
+	mock := MockConstEnumResolver{
+		inner: emit.new_no_checker_emit_resolver(ctx)
+	}
+	opts := tsmod.CompilerOptions{
+		target: .es2022
+		module: .esnext
+	}
+	res := emit.emit_file(&sf, &opts, emit.EmitResolver(mock), .js, '')
+	js := res.emitted_files[0].text
+
+	// Erased constructs
+	assert !js.contains('import type')
+	assert !js.contains('export type')
+	assert !js.contains('type Bar')
+	assert !js.contains('interface IPoint')
+	assert !js.contains('type ID')
+	assert !js.contains('declare function')
+	assert !js.contains('implements IPoint')
+	assert !js.contains('abstract ')
+	assert !js.contains('satisfies ')
+	assert !js.contains(' as number')
+	assert !js.contains('<number>')
+	assert !js.contains('const enum Flags')
+
+	// Preserved/lowered constructs
+	assert js.contains('import { baz } from "./bar";')
+	assert js.contains('constructor(x, y = 0)')
+	assert js.contains('this.x = x;')
+	assert js.contains('this.y = y;')
+	assert js.contains('export var Color;')
+	assert js.contains('Color[Color["Red"] = 0] = "Red";')
+	assert js.contains('Color[Color["Green"] = 3] = "Green";')
+	assert js.contains('Color[Color["Blue"] = 4] = "Blue";')
+	assert js.contains('Color["Name"] = "blue";')
+	assert js.contains('export var Utils;')
+	assert js.contains('Utils.Math')
+	assert js.contains('const flag = 1;')
+}
+
+fn test_jsx_react_and_react_jsx_and_preserve() {
+	src := '
+interface Props { title: string; active?: boolean; }
+export function App(props: Props) {
+    return (
+        <div className="box" active key="k1">
+            <span>{props.title}</span>
+            <>Hello</>
+        </div>
+    );
+}
+'
+	mut sf := parse_and_freeze('App.tsx', src, .tsx)
+	defer {
+		sf.free()
+	}
+
+	// 1. react (classic)
+	opts_classic := tsmod.CompilerOptions{
+		jsx: .react
+		target: .es2022
+		module: .esnext
+	}
+	js_classic := emit.emit_source_file_syntax_only(&sf, &opts_classic).emitted_files[0].text
+	assert js_classic.contains('React.createElement("div"')
+	assert js_classic.contains('className: "box"')
+	assert js_classic.contains('active: true')
+	assert js_classic.contains('React.createElement("span"')
+	assert js_classic.contains('React.createElement(React.Fragment')
+
+	// 2. react-jsx (automatic runtime)
+	opts_auto := tsmod.CompilerOptions{
+		jsx: .react_jsx
+		jsx_import_source: 'preact'
+		target: .es2022
+		module: .esnext
+	}
+	js_auto := emit.emit_source_file_syntax_only(&sf, &opts_auto).emitted_files[0].text
+	assert js_auto.contains('from "preact/jsx-runtime";')
+	assert js_auto.contains('_jsxs("div"')
+	assert js_auto.contains('_jsx("span"')
+	assert js_auto.contains('_jsx(_Fragment')
+	assert js_auto.contains('"k1"')
+
+	// 3. preserve -> .jsx extension
+	opts_pres := tsmod.CompilerOptions{
+		jsx: .preserve
+		target: .esnext
+		module: .esnext
+	}
+	res_pres := emit.emit_source_file_syntax_only(&sf, &opts_pres)
+	assert res_pres.paths.js_file_path == 'App.jsx'
+	assert res_pres.emitted_files[0].text.contains('<div className="box" active key="k1">')
+	assert !res_pres.emitted_files[0].text.contains('interface Props')
+}
+
+fn test_commonjs_vs_esm_and_rewrite_relative_extensions() {
+	src := '
+import def, { foo as f } from "./dep.ts";
+import * as ns from "./ns.mts";
+import req = require("./legacy");
+export const val = def + f + ns.x + req.y;
+export function greet() { return "hi"; }
+export default 123;
+'
+	mut sf := parse_and_freeze('mod.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+
+	// CommonJS
+	opts_cjs := tsmod.CompilerOptions{
+		module: .commonjs
+		target: .es2022
+		es_module_interop: .ts_true
+		rewrite_relative_import_extensions: .ts_true
+	}
+	cjs := emit.emit_source_file_syntax_only(&sf, &opts_cjs).emitted_files[0].text
+	assert cjs.contains('"use strict";')
+	assert cjs.contains('Object.defineProperty(exports, "__esModule", { value: true });')
+	assert cjs.contains('__importStar(require("./dep.js"))')
+	assert cjs.contains('__importStar(require("./ns.mjs"))')
+	assert cjs.contains('var req = require("./legacy");')
+	assert cjs.contains('exports.val = val;')
+	assert cjs.contains('exports.greet = greet;')
+	assert cjs.contains('exports.default = 123;')
+
+	// ESM with rewriteRelativeImportExtensions
+	opts_esm := tsmod.CompilerOptions{
+		module: .nodenext
+		target: .es2022
+		rewrite_relative_import_extensions: .ts_true
+	}
+	esm := emit.emit_source_file_syntax_only(&sf, &opts_esm).emitted_files[0].text
+	assert esm.contains('from "./dep.js";')
+	assert esm.contains('from "./ns.mjs";')
+	assert esm.contains('createRequire')
+	assert esm.contains('export const val =')
+	assert esm.contains('export default 123;')
+}
+
+fn test_es_downleveling_using_decorators_optional_chain_es5() {
+	src := '
+function sealed(ctor: any) { return ctor; }
+
+@sealed
+class Widget {
+    count: number = 1;
+    static { console.log("init"); }
+}
+
+async function load(obj: any) {
+    using res = getRes();
+    const v = obj?.nested ?? 42;
+    return await fetch(v);
+}
+'
+	mut sf := parse_and_freeze('downlevel.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+
+	opts_es5 := tsmod.CompilerOptions{
+		target: .es5
+		module: .es2015
+		experimental_decorators: .ts_true
+	}
+	js := emit.emit_source_file_syntax_only(&sf, &opts_es5).emitted_files[0].text
+	assert js.contains('var __decorate')
+	assert js.contains('var __awaiter')
+	assert js.contains('var __addDisposableResource')
+	assert js.contains('var __disposeResources')
+	assert js.contains('__decorate([sealed], Widget)')
+	assert js.contains('console.log("init");')
+	assert js.contains('obj === null || obj === void 0 ? void 0 : obj.nested')
+	assert js.contains('!== null &&')
+	assert js.contains('__awaiter(this, void 0, void 0')
+}
+
+fn test_declaration_emit_and_declaration_map_and_strip_internal() {
+	src := '
+/** Public greeting */
+export function greet(name: string, age = 10): string {
+    return name + age;
+}
+/** @internal */
+export function secret(): void {}
+export const version = "1.0.0" as const;
+export class Box {
+    constructor(public value: number, private hidden: string) {}
+    get item(): number { return this.value; }
+}
+'
+	mut sf := parse_and_freeze('/proj/src/api.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+
+	opts := tsmod.CompilerOptions{
+		declaration: .ts_true
+		declaration_map: .ts_true
+		source_map: .ts_true
+		inline_sources: .ts_true
+		strip_internal: .ts_true
+		isolated_declarations: .ts_true
+		out_dir: '/proj/dist'
+		root_dir: '/proj/src'
+	}
+	res := emit.emit_file(&sf, &opts, none, .all, '/proj/src')
+	assert !res.emit_skipped
+	assert res.paths.js_file_path == '/proj/dist/api.js'
+	assert res.paths.source_map_file_path == '/proj/dist/api.js.map'
+	assert res.paths.declaration_file_path == '/proj/dist/api.d.ts'
+	assert res.paths.declaration_map_file_path == '/proj/dist/api.d.ts.map'
+	assert res.emitted_files.len == 4
+
+	mut dts := ''
+	mut dmap := ''
+	for ef in res.emitted_files {
+		if ef.file_name == '/proj/dist/api.d.ts' {
+			dts = ef.text
+		} else if ef.file_name == '/proj/dist/api.d.ts.map' {
+			dmap = ef.text
+		}
+	}
+	assert dts.contains('export declare function greet(name: string, age?: number): string;')
+	assert !dts.contains('secret')
+	assert dts.contains('export declare const version: "1.0.0";')
+	assert dts.contains('export declare class Box')
+	assert dts.contains('public value: number;')
+	assert dts.contains('private hidden;')
+	assert dts.contains('get item(): number;')
+	assert dts.contains('//# sourceMappingURL=api.d.ts.map')
+	assert dmap.contains('"version":3')
+	assert dmap.contains('"file":"api.d.ts"')
+	assert dmap.contains('"sourcesContent":[')
+}
+
+fn test_concurrent_frozen_ast_emit_race_safe() {
+	src := '
+export interface Item { id: number; }
+export const fn1 = (x: number): number => x * 2;
+export enum Kind { A = 1, B = 2 }
+export class Holder { constructor(public item: Item) {} }
+'
+	mut sf := parse_and_freeze('concurrent.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+
+	opts := tsmod.CompilerOptions{
+		target: .es2020
+		module: .commonjs
+		declaration: .ts_true
+		source_map: .ts_true
+	}
+
+	mut threads := []thread emit.EmitResult{cap: 8}
+	for _ in 0 .. 8 {
+		threads << spawn fn (sf_ptr &ast.SourceFileData, o tsmod.CompilerOptions) emit.EmitResult {
+			return emit.emit_source_file_syntax_only(sf_ptr, &o)
+		}(&sf, opts)
+	}
+	mut first_js := ''
+	mut first_dts := ''
+	for th in threads {
+		r := th.wait()
+		assert r.emitted_files.len == 3
+		if first_js.len == 0 {
+			first_js = r.emitted_files[1].text
+			first_dts = r.emitted_files[2].text
+		} else {
+			assert r.emitted_files[1].text == first_js
+			assert r.emitted_files[2].text == first_dts
+		}
+	}
+}
+
+fn test_inline_sourcemap_map_root_dmts_dcts_and_es5_for_of_spread() {
+	// 1. .mts -> .mjs + .d.mts + inlineSourceMap
+	src_mts := 'export const hello = (x: string): string => `hi \${x}`;'
+	mut sf_mts := parse_and_freeze('/proj/src/mod.mts', src_mts, .ts)
+	defer {
+		sf_mts.free()
+	}
+	opts_mts := tsmod.CompilerOptions{
+		target: .es5
+		module: .nodenext
+		declaration: .ts_true
+		inline_source_map: .ts_true
+		inline_sources: .ts_true
+		source_root: 'src://'
+		out_dir: '/proj/dist'
+		root_dir: '/proj/src'
+	}
+	res_mts := emit.emit_file(&sf_mts, &opts_mts, none, .all, '/proj/src')
+	assert res_mts.paths.js_file_path == '/proj/dist/mod.mjs'
+	assert res_mts.paths.declaration_file_path == '/proj/dist/mod.d.mts'
+	mut js_mts := ''
+	for ef in res_mts.emitted_files {
+		if ef.file_name == '/proj/dist/mod.mjs' {
+			js_mts = ef.text
+		}
+	}
+	assert js_mts.contains('//# sourceMappingURL=data:application/json;base64,')
+	assert js_mts.contains('"hi ".concat(x)')
+	assert js_mts.contains('function (x)')
+
+	// 2. .cts -> .cjs + .d.cts + export = + preserveConstEnums
+	src_cts := 'const enum Mode { Fast = 1 }\nexport = Mode;\n'
+	mut sf_cts := parse_and_freeze('/proj/src/cfg.cts', src_cts, .ts)
+	defer {
+		sf_cts.free()
+	}
+	opts_cts := tsmod.CompilerOptions{
+		module: .nodenext
+		declaration: .ts_true
+		preserve_const_enums: .ts_true
+		source_map: .ts_true
+		map_root: 'https://maps.example.com'
+		out_dir: '/proj/dist'
+		root_dir: '/proj/src'
+	}
+	res_cts := emit.emit_file(&sf_cts, &opts_cts, none, .all, '/proj/src')
+	assert res_cts.paths.js_file_path == '/proj/dist/cfg.cjs'
+	assert res_cts.paths.declaration_file_path == '/proj/dist/cfg.d.cts'
+	mut js_cts := ''
+	for ef in res_cts.emitted_files {
+		if ef.file_name == '/proj/dist/cfg.cjs' {
+			js_cts = ef.text
+		}
+	}
+	assert js_cts.contains('Mode[Mode["Fast"] = 1] = "Fast";')
+	assert js_cts.contains('module.exports = Mode;')
+	assert js_cts.contains('//# sourceMappingURL=https://maps.example.com/cfg.cjs.map')
+
+	// 3. ES5 for..of, array/object spread, and logical assignments
+	src_es5 := '
+let a: any = null;
+a ??= 10;
+const arr = [1, ...[2, 3]];
+const obj = { ...{ x: 1 }, y: 2 };
+for (const item of arr) { console.log(item); }
+'
+	mut sf_es5 := parse_and_freeze('es5.ts', src_es5, .ts)
+	defer {
+		sf_es5.free()
+	}
+	opts_es5 := tsmod.CompilerOptions{
+		target: .es5
+		module: .es2015
+	}
+	js_es5 := emit.emit_source_file_syntax_only(&sf_es5, &opts_es5).emitted_files[0].text
+	assert js_es5.contains('__spreadArray')
+	assert js_es5.contains('__assign')
+	assert js_es5.contains('!== null &&')
+	assert js_es5.contains('.length;')
+}
+
+fn test_buildinfo_and_no_emit_and_emit_declaration_only() {
+	mut sf := parse_and_freeze('only.ts', 'export const k: number = 1;', .ts)
+	defer {
+		sf.free()
+	}
+	no_emit_opts := tsmod.CompilerOptions{
+		no_emit: .ts_true
+	}
+	assert emit.emit_source_file_syntax_only(&sf, &no_emit_opts).emit_skipped
+
+	dts_only_opts := tsmod.CompilerOptions{
+		declaration: .ts_true
+		emit_declaration_only: .ts_true
+	}
+	res_dts := emit.emit_source_file_syntax_only(&sf, &dts_only_opts)
+	assert !res_dts.emit_skipped
+	assert res_dts.emitted_files.len == 1
+	assert res_dts.emitted_files[0].file_name == 'only.d.ts'
+	assert res_dts.emitted_files[0].text.contains('export declare const k: number;')
+
+	bi := emit.BuildInfo{
+		version: emit.kestrel_compiler_version
+		program: emit.BuildInfoProgram{
+			file_names: ['only.ts']
+			file_infos: [
+				emit.BuildInfoFileInfo{
+					version: emit.compute_content_hash('export const k: number = 1;')
+					signature: emit.compute_content_hash('export declare const k: number;')
+				},
+			]
+			root: [emit.BuildInfoRoot{
+				start: 1
+			}]
+			latest_changed_dts_file: 'only.d.ts'
+		}
+	}
+	raw := bi.to_json()
+	dec := emit.parse_build_info(raw) or { panic(err) }
+	assert dec.to_json() == raw
+}
