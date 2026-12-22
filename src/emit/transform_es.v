@@ -594,6 +594,10 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 		if m_decs.len > 0 {
 			has_member_decs = true
 		}
+		if (mk == .method_declaration || mk == .constructor || mk == .set_accessor
+			|| mk == .get_accessor) && t.has_param_decorators(t.ctx.parameters_of(m)) {
+			has_member_decs = true
+		}
 		if mk == .class_static_block_declaration && need_lower_static_blocks {
 			has_static_blocks = true
 		}
@@ -617,6 +621,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	mut instance_inits := []mem.NodeId{}
 	mut static_stmts := []mem.NodeId{}
 	mut decorate_stmts := []mem.NodeId{}
+	mut ctor_param_dec_exprs := []mem.NodeId{}
 	mut kept_members := []mem.NodeId{}
 
 	for m in members {
@@ -640,7 +645,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			init := t.visit(t.ctx.initializer_of(m))
 			if m_decs.len > 0 {
 				decorate_stmts << t.build_legacy_member_decorate(class_name, prop_name,
-					m_decs, is_static, true)
+					m_decs, []mem.NodeId{}, is_static, true)
 			}
 			if need_lower_fields {
 				if init != mem.nil_node_id {
@@ -667,16 +672,34 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 		}
 
 		// Methods, accessors, constructor
-		if m_decs.len > 0 {
-			if mk == .method_declaration || mk == .get_accessor || mk == .set_accessor {
-				decorate_stmts << t.build_legacy_member_decorate(class_name, t.ctx.name_of(m),
-					m_decs, is_static, false)
-			}
-		}
 		mut cleaned := if m_decs.len > 0 {
 			clone_node_with_new_modifiers(mut t.ctx, m, m_rest_mods)
 		} else {
 			m
+		}
+		mut param_dec_exprs := []mem.NodeId{}
+		if mk == .method_declaration || mk == .get_accessor || mk == .set_accessor
+			|| mk == .constructor {
+			old_params := t.ctx.parameters_of(cleaned)
+			pdecs, cleaned_params := t.collect_param_decorators(old_params)
+			if pdecs.len > 0 {
+				param_dec_exprs = pdecs.clone()
+				cleaned = clone_node_setting_slot(mut t.ctx, cleaned, ast.slot_parameters[..],
+					u32(cleaned_params))
+			}
+		}
+		if mk == .constructor {
+			if t.experimental_decorators && param_dec_exprs.len > 0 {
+				for pd in param_dec_exprs {
+					ctor_param_dec_exprs << pd
+				}
+			}
+		} else if mk == .method_declaration || mk == .get_accessor || mk == .set_accessor {
+			if m_decs.len > 0 || (t.experimental_decorators && param_dec_exprs.len > 0) {
+				extra_p := if t.experimental_decorators { param_dec_exprs } else { []mem.NodeId{} }
+				decorate_stmts << t.build_legacy_member_decorate(class_name, t.ctx.name_of(m),
+					m_decs, extra_p, is_static, false)
+			}
 		}
 		cleaned = t.visit(cleaned)
 		kept_members << cleaned
@@ -690,7 +713,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	// Check ES5 class downleveling
 	if t.target == .es5 {
 		return t.lower_class_es5(node, stripped_class_mods, class_name, kept_members,
-			class_decs, static_stmts, decorate_stmts)
+			class_decs, ctor_param_dec_exprs, static_stmts, decorate_stmts)
 	}
 
 	new_class := t.f.new_class_declaration(stripped_class_mods, name_node, mem.nil_node_list_id,
@@ -705,9 +728,14 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	for ds in decorate_stmts {
 		out << ds
 	}
-	if class_decs.len > 0 {
-		if t.experimental_decorators {
-			out << t.build_legacy_class_decorate(class_name, class_decs)
+	if class_decs.len > 0 || (t.experimental_decorators && ctor_param_dec_exprs.len > 0) {
+		if t.experimental_decorators || class_decs.len == 0 {
+			extra_cp := if t.experimental_decorators {
+				ctor_param_dec_exprs
+			} else {
+				[]mem.NodeId{}
+			}
+			out << t.build_legacy_class_decorate(class_name, class_decs, extra_cp)
 		} else {
 			out << t.build_es_class_decorate(class_name, class_decs)
 		}
@@ -800,11 +828,54 @@ fn (mut t EsTransformer) inject_instance_inits_into_ctor(members []mem.NodeId, i
 	return out
 }
 
-fn (mut t EsTransformer) build_legacy_class_decorate(class_name string, decs []mem.NodeId) mem.NodeId {
+fn (t &EsTransformer) has_param_decorators(params mem.NodeListId) bool {
+	if params <= mem.empty_node_list_id {
+		return false
+	}
+	for p in t.ctx.list_slice(params) {
+		mods := t.ctx.modifiers_of(p)
+		if mods > mem.empty_node_list_id && (t.ctx.list_modifier_flags(mods) & ast.mf_decorator) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut t EsTransformer) collect_param_decorators(params mem.NodeListId) ([]mem.NodeId, mem.NodeListId) {
+	if params <= mem.empty_node_list_id || !t.has_param_decorators(params) {
+		return []mem.NodeId{}, params
+	}
+	items := t.ctx.list_slice(params)
+	mut param_decs := []mem.NodeId{}
+	mut cleaned := []mem.NodeId{cap: items.len}
+	for idx, p in items {
+		decs, rest_mods := filter_decorators(mut t.ctx, t.ctx.modifiers_of(p))
+		if decs.len > 0 {
+			for d in decs {
+				param_helper := t.f.new_helper_identifier('__param')
+				call := t.f.new_call_expression(param_helper, mem.nil_node_id, mem.nil_node_list_id,
+					t.f.new_node_list([
+					t.f.new_numeric_literal('${idx}'),
+					t.visit(t.ctx.expression_of(d)),
+				]))
+				param_decs << call
+			}
+			cleaned << clone_node_with_new_modifiers(mut t.ctx, p, rest_mods)
+		} else {
+			cleaned << p
+		}
+	}
+	return param_decs, t.f.new_node_list(cleaned)
+}
+
+fn (mut t EsTransformer) build_legacy_class_decorate(class_name string, decs []mem.NodeId, extra_param_exprs []mem.NodeId) mem.NodeId {
 	helper := t.f.new_helper_identifier('__decorate')
-	mut dec_exprs := []mem.NodeId{cap: decs.len}
+	mut dec_exprs := []mem.NodeId{cap: decs.len + extra_param_exprs.len}
 	for d in decs {
 		dec_exprs << t.visit(t.ctx.expression_of(d))
+	}
+	for pe in extra_param_exprs {
+		dec_exprs << pe
 	}
 	arr := t.f.new_array_literal_expression(t.f.new_node_list(dec_exprs), false)
 	call := t.f.new_call_expression(helper, mem.nil_node_id, mem.nil_node_list_id, t.f.new_node_list([
@@ -843,11 +914,14 @@ fn (mut t EsTransformer) build_es_class_decorate(class_name string, decs []mem.N
 	return t.f.new_expression_statement(call)
 }
 
-fn (mut t EsTransformer) build_legacy_member_decorate(class_name string, prop_name mem.NodeId, decs []mem.NodeId, is_static bool, is_prop bool) mem.NodeId {
+fn (mut t EsTransformer) build_legacy_member_decorate(class_name string, prop_name mem.NodeId, decs []mem.NodeId, extra_param_exprs []mem.NodeId, is_static bool, is_prop bool) mem.NodeId {
 	helper := t.f.new_helper_identifier('__decorate')
-	mut dec_exprs := []mem.NodeId{cap: decs.len}
+	mut dec_exprs := []mem.NodeId{cap: decs.len + extra_param_exprs.len}
 	for d in decs {
 		dec_exprs << t.visit(t.ctx.expression_of(d))
+	}
+	for pe in extra_param_exprs {
+		dec_exprs << pe
 	}
 	arr := t.f.new_array_literal_expression(t.f.new_node_list(dec_exprs), false)
 	target_expr := if is_static {
@@ -870,7 +944,7 @@ fn (mut t EsTransformer) build_legacy_member_decorate(class_name string, prop_na
 	return t.f.new_expression_statement(call)
 }
 
-fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, class_name string, members []mem.NodeId, class_decs []mem.NodeId, static_stmts []mem.NodeId, decorate_stmts []mem.NodeId) []mem.NodeId {
+fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, class_name string, members []mem.NodeId, class_decs []mem.NodeId, ctor_param_dec_exprs []mem.NodeId, static_stmts []mem.NodeId, decorate_stmts []mem.NodeId) []mem.NodeId {
 	mut base_expr := mem.nil_node_id
 	heritage := t.ctx.list_slice(t.ctx.get_list_field(node, ast.slot_heritage_clauses[..]))
 	for h in heritage {
@@ -952,8 +1026,8 @@ fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, c
 	for ds in decorate_stmts {
 		body_stmts << ds
 	}
-	if class_decs.len > 0 {
-		body_stmts << t.build_legacy_class_decorate(class_name, class_decs)
+	if class_decs.len > 0 || (t.experimental_decorators && ctor_param_dec_exprs.len > 0) {
+		body_stmts << t.build_legacy_class_decorate(class_name, class_decs, ctor_param_dec_exprs)
 	}
 	body_stmts << t.f.new_return_statement(t.f.new_identifier(class_name))
 

@@ -284,9 +284,9 @@ async function work(obj: any) {
 	}
 	js_2020 := emit.emit_source_file_syntax_only(&sf, &opts_2020).emitted_files[0].text
 	assert js_2020.contains('__decorate')
-	assert js_2020.contains('__decorate([dec], Service.prototype, "run"')
+	assert js_2020.contains('__param')
+	assert js_2020.contains('__decorate([dec, __param(0, dec)], Service.prototype, "run"')
 	assert js_2020.contains('__decorate([dec], Service)')
-	assert (emit.get_emit_helper('__param') or { panic('missing __param helper') }).text.contains('var __param =')
 	assert js_2020.contains('__addDisposableResource')
 	assert js_2020.contains('__disposeResources')
 	assert js_2020.contains('true)') // await using async=true

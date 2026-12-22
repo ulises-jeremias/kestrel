@@ -230,3 +230,41 @@ fn test_no_checker_strict_mode_panics_when_invoked() {
 	assert !r2.strict_off_checker
 	assert r2.get_jsx_factory_entity(mem.nil_node_id) == 'React.createElement'
 }
+
+fn test_legacy_parameter_decorators_emit_param_helper() {
+	src := '
+@clsDec
+class Controller {
+	constructor(@inject("db") db: any) {}
+	@mdec
+	handle(@p1 a: number, @p2 @p3 b: string) { return a; }
+	static ping(@p1 x: number) { return x; }
+}
+
+class PlainWithCtorParamDec {
+	constructor(@inject("cfg") cfg: any) {}
+	onlyParamDec(@p1 y: number) { return y; }
+}
+'
+	mut sf := parse_frozen('param_dec.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+	opts := tsmod.CompilerOptions{
+		target: .es2022
+		module: .esnext
+		experimental_decorators: .ts_true
+	}
+	res := emit_source_file_syntax_only(&sf, &opts)
+	js := res.emitted_files[0].text
+	assert js.contains('var __decorate =')
+	assert js.contains('var __param =')
+	assert js.contains('__decorate([mdec, __param(0, p1), __param(1, p2), __param(1, p3)], Controller.prototype, "handle", null);')
+	assert js.contains('__decorate([__param(0, p1)], Controller, "ping", null);')
+	assert js.contains('Controller = __decorate([clsDec, __param(0, inject("db"))], Controller);')
+	assert js.contains('__decorate([__param(0, p1)], PlainWithCtorParamDec.prototype, "onlyParamDec", null);')
+	assert js.contains('PlainWithCtorParamDec = __decorate([__param(0, inject("cfg"))], PlainWithCtorParamDec);')
+	assert js.contains('handle(a, b)')
+	assert !js.contains('@p1')
+	assert !js.contains('@inject')
+}
