@@ -132,42 +132,58 @@ fn (mut t DtsTransformer) ensure_declare_modifier(mods mem.NodeListId, in_namesp
 
 fn (mut t DtsTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	stmts := t.ctx.list_slice(t.ctx.statements_of(sf_node))
-	mut out := []mem.NodeId{cap: stmts.len}
+	mut transformed := []mem.NodeId{len: stmts.len, init: mem.nil_node_id}
 	mut has_export := false
+	mut used_names := map[string]bool{}
 
-	for stmt in stmts {
+	// Pass 1: transform non-import statements and collect referenced names in emitted .d.ts AST
+	for i, stmt in stmts {
 		k := t.ctx.kind(stmt)
 		match k {
-			.import_declaration {
-				// Keep imports that are referenced in type positions or side-effect/verbatim
-				if t.opts.compiler_options.verbatim_module_syntax.is_true()
-					|| t.resolver.is_referenced_alias_declaration(stmt) {
-					out << stmt
-				}
-			}
-			.import_equals_declaration {
-				if t.resolver.is_referenced_alias_declaration(stmt) {
-					out << stmt
-					if t.ctx.has_modifier(stmt, ast.mf_export) {
-						has_export = true
-					}
+			.import_declaration, .import_equals_declaration {
+				if k == .import_equals_declaration && t.ctx.has_modifier(stmt, ast.mf_export) {
+					transformed[i] = stmt
+					has_export = true
+					collect_dts_referenced_names(t.ctx, stmt, mut used_names)
 				}
 			}
 			.export_declaration, .export_assignment, .namespace_export_declaration {
 				if !t.is_internal_comment(stmt) {
-					out << stmt
+					transformed[i] = stmt
 					has_export = true
+					collect_dts_referenced_names(t.ctx, stmt, mut used_names)
 				}
 			}
 			else {
 				emitted := t.transform_declaration_statement(stmt, false)
 				if emitted != mem.nil_node_id && t.ctx.kind(emitted) != .not_emitted_statement {
-					out << emitted
+					transformed[i] = emitted
 					if t.ctx.has_modifier(emitted, ast.mf_export) {
 						has_export = true
 					}
+					collect_dts_referenced_names(t.ctx, emitted, mut used_names)
 				}
 			}
+		}
+	}
+
+	// Pass 2: assemble output statements, eliding imports unused in emitted .d.ts declarations
+	mut out := []mem.NodeId{cap: stmts.len}
+	verbatim := t.opts.compiler_options.verbatim_module_syntax.is_true()
+	for i, stmt in stmts {
+		k := t.ctx.kind(stmt)
+		if k == .import_declaration {
+			kept := t.prune_dts_import_declaration(stmt, used_names, verbatim)
+			if kept != mem.nil_node_id {
+				out << kept
+			}
+		} else if k == .import_equals_declaration && !t.ctx.has_modifier(stmt, ast.mf_export) {
+			iname := t.ctx.name_of(stmt)
+			if verbatim || (iname != mem.nil_node_id && t.ctx.text_of(iname) in used_names) {
+				out << stmt
+			}
+		} else if transformed[i] != mem.nil_node_id {
+			out << transformed[i]
 		}
 	}
 
@@ -182,6 +198,209 @@ fn (mut t DtsTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	res := t.f.new_source_file(t.f.new_node_list(out), eof)
 	t.ctx.set_original(res, sf_node)
 	return res
+}
+
+fn (mut t DtsTransformer) prune_dts_import_declaration(stmt mem.NodeId, used_names map[string]bool, verbatim bool) mem.NodeId {
+	clause := t.ctx.get_node_field(stmt, ast.slot_import_clause[..])
+	if clause == mem.nil_node_id || verbatim {
+		return stmt
+	}
+	def_name := t.ctx.name_of(clause)
+	bindings := t.ctx.get_node_field(clause, ast.slot_named_bindings[..])
+	keep_def := def_name != mem.nil_node_id && (t.ctx.text_of(def_name) in used_names)
+	mut new_bindings := mem.nil_node_id
+	if bindings != mem.nil_node_id {
+		bk := t.ctx.kind(bindings)
+		if bk == .namespace_import {
+			ns_name := t.ctx.name_of(bindings)
+			if ns_name != mem.nil_node_id && (t.ctx.text_of(ns_name) in used_names) {
+				new_bindings = bindings
+			}
+		} else if bk == .named_imports {
+			elems := t.ctx.list_slice(t.ctx.elements_of(bindings))
+			mut kept := []mem.NodeId{cap: elems.len}
+			for sp in elems {
+				sp_name := t.ctx.name_of(sp)
+				if sp_name != mem.nil_node_id && (t.ctx.text_of(sp_name) in used_names) {
+					kept << sp
+				}
+			}
+			if kept.len == elems.len && elems.len > 0 {
+				new_bindings = bindings
+			} else if kept.len > 0 {
+				new_bindings = t.f.new_named_imports(t.f.new_node_list(kept))
+			}
+		}
+	}
+	if !keep_def && new_bindings == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	if keep_def == (def_name != mem.nil_node_id) && new_bindings == bindings {
+		return stmt
+	}
+	pm := unsafe { ast.SyntaxKind(u16(t.ctx.get_field(clause, ast.slot_phase_modifier[..]))) }
+	final_def := if keep_def { def_name } else { mem.nil_node_id }
+	new_clause := t.f.new_import_clause(pm, final_def, new_bindings)
+	mod_spec := t.ctx.get_node_field(stmt, ast.slot_module_specifier[..])
+	attrs := t.ctx.get_node_field(stmt, ast.slot_attributes[..])
+	res := t.f.new_import_declaration(t.ctx.modifiers_of(stmt), new_clause, mod_spec, attrs)
+	t.ctx.set_original(res, stmt)
+	return res
+}
+
+fn record_entity_root_name(ctx &EmitContext, node mem.NodeId, mut used map[string]bool) {
+	mut cur := node
+	for cur != mem.nil_node_id {
+		k := ctx.kind(cur)
+		if k == .identifier {
+			txt := ctx.text_of(cur)
+			if txt.len > 0 {
+				used[txt] = true
+			}
+			return
+		}
+		if k == .qualified_name {
+			cur = ctx.get_node_field(cur, ast.slot_left[..])
+			continue
+		}
+		if k == .property_access_expression {
+			cur = ctx.expression_of(cur)
+			continue
+		}
+		break
+	}
+}
+
+fn collect_all_expr_identifiers(ctx &EmitContext, node mem.NodeId, mut used map[string]bool) {
+	if node == mem.nil_node_id {
+		return
+	}
+	k := ctx.kind(node)
+	if k == .identifier {
+		txt := ctx.text_of(node)
+		if txt.len > 0 {
+			used[txt] = true
+		}
+		return
+	}
+	if k == .property_access_expression {
+		collect_all_expr_identifiers(ctx, ctx.expression_of(node), mut used)
+		return
+	}
+	if k == .qualified_name {
+		collect_all_expr_identifiers(ctx, ctx.get_node_field(node, ast.slot_left[..]), mut used)
+		return
+	}
+	tree, raw := ctx.tree_for_node(node)
+	if isnil(tree) {
+		return
+	}
+	cls := tree.class(raw)
+	mut walk := ast.class_walk[cls]
+	if walk == 0 {
+		return
+	}
+	scount := int(ast.class_slots[cls])
+	for slot_idx := 0; slot_idx < scount; slot_idx++ {
+		val := tree.slot(raw, slot_idx)
+		code := u8(walk & 0xf)
+		if code == ast.walk_stop || val == 0 {
+			walk >>= 4
+			continue
+		}
+		if code == ast.walk_node_list || code == ast.walk_modifier_list
+			|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+			for item in ctx.list_slice(mem.NodeListId(val)) {
+				collect_all_expr_identifiers(ctx, item, mut used)
+			}
+		} else {
+			collect_all_expr_identifiers(ctx, mem.NodeId(val), mut used)
+		}
+		walk >>= 4
+	}
+}
+
+fn collect_dts_referenced_names(ctx &EmitContext, node mem.NodeId, mut used map[string]bool) {
+	if node == mem.nil_node_id {
+		return
+	}
+	k := ctx.kind(node)
+	match k {
+		.type_reference {
+			record_entity_root_name(ctx, ctx.get_node_field(node, ast.slot_type_name[..]),
+				mut used)
+		}
+		.type_query {
+			record_entity_root_name(ctx, ctx.get_node_field(node, ast.slot_expr_name[..]),
+				mut used)
+		}
+		.expression_with_type_arguments {
+			record_entity_root_name(ctx, ctx.expression_of(node), mut used)
+		}
+		.export_declaration {
+			// `export { A, B as C }` without module specifier references local/imported bindings
+			mod_spec := ctx.get_node_field(node, ast.slot_module_specifier[..])
+			if mod_spec == mem.nil_node_id {
+				clause := ctx.get_node_field(node, ast.slot_export_clause[..])
+				if clause != mem.nil_node_id && ctx.kind(clause) == .named_exports {
+					for sp in ctx.list_slice(ctx.elements_of(clause)) {
+						prop := ctx.get_node_field(sp, ast.slot_property_name[..])
+						target := if prop != mem.nil_node_id { prop } else { ctx.name_of(sp) }
+						if target != mem.nil_node_id {
+							txt := ctx.text_of(target)
+							if txt.len > 0 {
+								used[txt] = true
+							}
+						}
+					}
+				}
+			}
+			return
+		}
+		.export_assignment {
+			collect_all_expr_identifiers(ctx, ctx.expression_of(node), mut used)
+			return
+		}
+		.computed_property_name {
+			collect_all_expr_identifiers(ctx, ctx.expression_of(node), mut used)
+			return
+		}
+		.import_equals_declaration {
+			mref := ctx.get_node_field(node, ast.slot_module_reference[..])
+			if mref != mem.nil_node_id && ctx.kind(mref) != .external_module_reference {
+				record_entity_root_name(ctx, mref, mut used)
+			}
+			return
+		}
+		else {}
+	}
+	tree, raw := ctx.tree_for_node(node)
+	if isnil(tree) {
+		return
+	}
+	cls := tree.class(raw)
+	mut walk := ast.class_walk[cls]
+	if walk == 0 {
+		return
+	}
+	scount := int(ast.class_slots[cls])
+	for slot_idx := 0; slot_idx < scount; slot_idx++ {
+		val := tree.slot(raw, slot_idx)
+		code := u8(walk & 0xf)
+		if code == ast.walk_stop || val == 0 {
+			walk >>= 4
+			continue
+		}
+		if code == ast.walk_node_list || code == ast.walk_modifier_list
+			|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+			for item in ctx.list_slice(mem.NodeListId(val)) {
+				collect_dts_referenced_names(ctx, item, mut used)
+			}
+		} else {
+			collect_dts_referenced_names(ctx, mem.NodeId(val), mut used)
+		}
+		walk >>= 4
+	}
 }
 
 fn (mut t DtsTransformer) transform_declaration_statement(node mem.NodeId, in_namespace bool) mem.NodeId {

@@ -1,5 +1,6 @@
 module emit_unit_test
 
+import os
 import src.ast
 import src.emit
 import src.mem
@@ -317,7 +318,7 @@ export default 123;
 
 	// ESM with rewriteRelativeImportExtensions
 	opts_esm := tsmod.CompilerOptions{
-		module: .nodenext
+		module: .esnext
 		target: .es2022
 		rewrite_relative_import_extensions: .ts_true
 	}
@@ -327,6 +328,16 @@ export default 123;
 	assert esm.contains('createRequire')
 	assert esm.contains('export const val =')
 	assert esm.contains('export default 123;')
+
+	// Under nodenext without package.json "type": "module", .ts defaults to CommonJS
+	opts_nodenext_ts := tsmod.CompilerOptions{
+		module: .nodenext
+		target: .es2015
+	}
+	nn_ts := emit.emit_source_file_syntax_only(&sf, &opts_nodenext_ts).emitted_files[0].text
+	assert nn_ts.contains('"use strict";')
+	assert nn_ts.contains('Object.defineProperty(exports, "__esModule", { value: true });')
+	assert nn_ts.contains('require("./dep.ts")')
 }
 
 fn test_es_downleveling_using_decorators_optional_chain_es5() {
@@ -586,4 +597,107 @@ fn test_buildinfo_and_no_emit_and_emit_declaration_only() {
 	raw := bi.to_json()
 	dec := emit.parse_build_info(raw) or { panic(err) }
 	assert dec.to_json() == raw
+}
+
+fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
+	src_a := "export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n"
+	mut sf_a := parse_and_freeze('/proj_p2/a.ts', src_a, .ts)
+	defer {
+		sf_a.free()
+	}
+
+	// 1. With sourceMap + declarationMap: NO trailing newline after //# sourceMappingURL=
+	//    and SourceMap JSON omits empty sourceRoot and has empty names array.
+	opts_map := tsmod.CompilerOptions{
+		target: .es2015
+		module: .nodenext
+		out_dir: '/proj_p2/out'
+		root_dir: '/proj_p2'
+		source_map: .ts_true
+		declaration: .ts_true
+		declaration_map: .ts_true
+	}
+	res_a := emit.emit_file(&sf_a, &opts_map, none, .all, '/proj_p2')
+	mut js_a := ''
+	mut js_map_a := ''
+	mut dts_a := ''
+	mut dts_map_a := ''
+	for ef in res_a.emitted_files {
+		if ef.file_name == '/proj_p2/out/a.js' {
+			js_a = ef.text
+		} else if ef.file_name == '/proj_p2/out/a.js.map' {
+			js_map_a = ef.text
+		} else if ef.file_name == '/proj_p2/out/a.d.ts' {
+			dts_a = ef.text
+		} else if ef.file_name == '/proj_p2/out/a.d.ts.map' {
+			dts_map_a = ef.text
+		}
+	}
+	assert js_a.ends_with('//# sourceMappingURL=a.js.map')
+	assert !js_a.ends_with('\n')
+	assert dts_a.ends_with('//# sourceMappingURL=a.d.ts.map')
+	assert !dts_a.ends_with('\n')
+	assert !js_map_a.contains('"sourceRoot"')
+	assert js_map_a.contains('"names":[]')
+	assert js_map_a.contains('"mappings":";;;')
+	assert !dts_map_a.contains('"sourceRoot"')
+	assert dts_map_a.contains('"names":[]')
+
+	// 2. Without sourceMap: output ends with trailing newline
+	opts_nomap := tsmod.CompilerOptions{
+		target: .es2015
+		module: .nodenext
+		out_dir: '/proj_p2/out'
+		root_dir: '/proj_p2'
+	}
+	res_nomap := emit.emit_file(&sf_a, &opts_nomap, none, .all, '/proj_p2')
+	assert res_nomap.emitted_files[0].text.ends_with('\n')
+
+	// 3. .d.ts elides unused value import (`wrap`) while preserving used type import (`Box`)
+	src_b := "import { wrap, Box } from './a';\nexport const n: number = wrap(42).value;\n"
+	mut sf_b := parse_and_freeze('/proj_p2/b.ts', src_b, .ts)
+	defer {
+		sf_b.free()
+	}
+	res_b := emit.emit_file(&sf_b, &opts_map, none, .all, '/proj_p2')
+	mut js_b := ''
+	mut dts_b := ''
+	for ef in res_b.emitted_files {
+		if ef.file_name == '/proj_p2/out/b.js' {
+			js_b = ef.text
+		} else if ef.file_name == '/proj_p2/out/b.d.ts' {
+			dts_b = ef.text
+		}
+	}
+	assert js_b.contains('require("./a")')
+	assert !dts_b.contains('import ')
+	assert dts_b == "export declare const n: number;\n//# sourceMappingURL=b.d.ts.map"
+
+	// When Box is referenced in an exported signature, keep Box and drop unused wrap
+	src_c := "import { wrap, Box } from './a';\nexport const boxed: Box<number> = wrap(42);\n"
+	mut sf_c := parse_and_freeze('/proj_p2/c.ts', src_c, .ts)
+	defer {
+		sf_c.free()
+	}
+	res_c := emit.emit_file(&sf_c, &opts_map, none, .dts, '/proj_p2')
+	assert res_c.emitted_files.any(it.file_name == '/proj_p2/out/c.d.ts'
+		&& it.text.contains('import { Box } from \'./a\';') && !it.text.contains('wrap'))
+
+	// 4. Nearest package.json with "type": "module" switches .ts under nodenext to ESM
+	tmp_dir := os.join_path(os.temp_dir(), 'kestrel_p2_esm_pkg_${os.getpid()}')
+	sub_dir := os.join_path(tmp_dir, 'src')
+	os.mkdir_all(sub_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	os.write_file(os.join_path(tmp_dir, 'package.json'), '{"type":"module"}') or { panic(err) }
+	mod_file := os.join_path(sub_dir, 'index.ts')
+	mut sf_esm := parse_and_freeze(mod_file, "import { wrap } from './a.js';\nexport const x = wrap(1);\n",
+		.ts)
+	defer {
+		sf_esm.free()
+	}
+	res_esm := emit.emit_file(&sf_esm, &opts_nomap, none, .js, tmp_dir)
+	assert res_esm.emitted_files[0].text.contains("import { wrap } from './a.js';")
+	assert !res_esm.emitted_files[0].text.contains('Object.defineProperty(exports')
 }

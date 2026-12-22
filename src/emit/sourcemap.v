@@ -426,8 +426,10 @@ pub fn (mut gen SourceMapGenerator) to_json() string {
 	mut sb := strings.new_builder(256 + raw.mappings.len)
 	sb.write_string('{"version":3,"file":')
 	append_json_string(mut sb, raw.file)
-	sb.write_string(',"sourceRoot":')
-	append_json_string(mut sb, raw.source_root)
+	if raw.source_root.len > 0 {
+		sb.write_string(',"sourceRoot":')
+		append_json_string(mut sb, raw.source_root)
+	}
 	sb.write_string(',"sources":[')
 	for i, s in raw.sources {
 		if i > 0 {

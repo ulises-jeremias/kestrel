@@ -165,14 +165,12 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 			data_url := js_printer.sm.base64_data_url()
 			js_printer.writer.write_line_if_needed()
 			js_printer.writer.write('//# sourceMappingURL=${data_url}')
-			js_printer.writer.write_line()
 		} else if options.source_map.is_true() && paths.source_map_file_path.len > 0 {
 			sm_json := js_printer.sm.to_json()
 			url := format_source_map_url(paths.source_map_file_path, paths.js_file_path,
 				options.map_root)
 			js_printer.writer.write_line_if_needed()
 			js_printer.writer.write('//# sourceMappingURL=${url}')
-			js_printer.writer.write_line()
 			res.emitted_files << EmittedFile{
 				file_name: paths.source_map_file_path
 				text: sm_json
@@ -218,7 +216,6 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 				options.map_root)
 			dts_printer.writer.write_line_if_needed()
 			dts_printer.writer.write('//# sourceMappingURL=${url}')
-			dts_printer.writer.write_line()
 			res.emitted_files << EmittedFile{
 				file_name: paths.declaration_map_file_path
 				text: dmap_json

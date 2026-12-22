@@ -219,7 +219,6 @@ pub fn (mut p Printer) print_file(root mem.NodeId) string {
 	if p.source_map_url.len > 0 {
 		p.writer.write_line_if_needed()
 		p.writer.write('//# sourceMappingURL=${p.source_map_url}')
-		p.writer.write_line()
 	}
 	return p.writer.text()
 }
@@ -261,12 +260,7 @@ fn (mut p Printer) record_node_start(node mem.NodeId) {
 	rng := p.ctx.source_map_range(node)
 	if rng.pos >= 0 {
 		tok_pos := skip_trivia_pos(p.src_text, int(rng.pos), int(rng.end))
-		k := p.ctx.kind(node)
-		if k == .identifier {
-			p.record_named_source_pos(i32(tok_pos), p.ctx.text_of(node))
-		} else {
-			p.record_source_pos(i32(tok_pos))
-		}
+		p.record_source_pos(i32(tok_pos))
 	}
 }
 
@@ -520,7 +514,13 @@ pub fn (mut p Printer) emit_node(node mem.NodeId) {
 	}
 	p.emit_leading_comments(node)
 	p.record_node_start(node)
+	ef := p.ctx.emit_flags(node)
+	prev_has_sm := p.has_sm
+	if (ef & ef_no_nested_source_maps) != 0 {
+		p.has_sm = false
+	}
 	p.emit_node_core(node, k)
+	p.has_sm = prev_has_sm
 	p.record_node_end(node)
 	p.emit_trailing_comments(node)
 }

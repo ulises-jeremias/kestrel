@@ -4,6 +4,7 @@ import ast
 import fs
 import mem
 import module as tsmod
+import os
 
 struct CjsImportBinding {
 	module_var string
@@ -56,8 +57,34 @@ fn effective_module_kind_for_file(mk tsmod.ModuleKind, file_path string) tsmod.M
 		if fs.file_extension_is(file_path, fs.ext_mts) || fs.file_extension_is(file_path, fs.ext_mjs) {
 			return .esnext
 		}
+		return node_module_kind_from_package_json(file_path)
 	}
 	return mk
+}
+
+fn node_module_kind_from_package_json(file_path string) tsmod.ModuleKind {
+	norm := fs.normalize_slashes(file_path)
+	mut dir := fs.get_directory_path(norm)
+	if dir.len == 0 {
+		dir = fs.normalize_slashes(os.getwd())
+	}
+	for dir.len > 0 {
+		pkg_json := fs.combine_paths(dir, 'package.json')
+		if os.is_file(pkg_json) {
+			contents := os.read_file(pkg_json) or { return .commonjs }
+			fields, parseable := tsmod.parse_package_json(contents)
+			if parseable && fields.pkg_type.value == 'module' {
+				return .esnext
+			}
+			return .commonjs
+		}
+		parent := fs.get_directory_path(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return .commonjs
 }
 
 fn (mut t ModuleTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
@@ -315,7 +342,7 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 				mref := t.ctx.get_node_field(item, ast.slot_module_reference[..])
 				if t.ctx.kind(mref) == .external_module_reference {
 					name := t.ctx.name_of(item)
-					spec_node := t.maybe_rewrite_specifier(t.ctx.expression_of(mref))
+					spec_node := t.cjs_require_specifier(t.ctx.expression_of(mref))
 					req_call := t.f.new_call_expression(t.f.new_identifier('require'),
 						mem.nil_node_id, mem.nil_node_list_id, t.f.new_node_list([spec_node]))
 					vdecl := t.f.new_variable_declaration(name, mem.nil_node_id, mem.nil_node_id,
@@ -385,7 +412,7 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 						lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
 							nstr)
 						deferred_hoisted_exports << t.f.new_expression_statement(t.f.new_assignment(lhs,
-							name))
+							t.f.new_identifier(nstr)))
 					}
 				} else {
 					out << t.rewrite_cjs_expr(item)
@@ -407,7 +434,7 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 						}
 						lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
 							exp_name)
-						out << t.f.new_expression_statement(t.f.new_assignment(lhs, name))
+						out << t.f.new_expression_statement(t.f.new_assignment(lhs, t.f.new_identifier(nstr)))
 					}
 				} else {
 					out << t.rewrite_cjs_expr(item)
@@ -478,8 +505,16 @@ fn (mut t ModuleTransformer) make_module_var_name(specifier string) string {
 	return '${clean}_${t.import_counter}'
 }
 
+fn (mut t ModuleTransformer) cjs_require_specifier(spec_node mem.NodeId) mem.NodeId {
+	rewritten := t.maybe_rewrite_specifier(spec_node)
+	if rewritten == mem.nil_node_id || t.ctx.kind(rewritten) != .string_literal {
+		return rewritten
+	}
+	return t.f.new_string_literal(t.ctx.literal_text(rewritten), false)
+}
+
 fn (mut t ModuleTransformer) lower_cjs_import(node mem.NodeId) []mem.NodeId {
-	mod_spec := t.maybe_rewrite_specifier(t.ctx.get_node_field(node, ast.slot_module_specifier[..]))
+	mod_spec := t.cjs_require_specifier(t.ctx.get_node_field(node, ast.slot_module_specifier[..]))
 	spec_str := t.ctx.literal_text(mod_spec)
 	clause := t.ctx.get_node_field(node, ast.slot_import_clause[..])
 	req_call := t.f.new_call_expression(t.f.new_identifier('require'), mem.nil_node_id,
@@ -587,7 +622,7 @@ fn (mut t ModuleTransformer) lower_cjs_import(node mem.NodeId) []mem.NodeId {
 
 fn (mut t ModuleTransformer) lower_cjs_export(node mem.NodeId) []mem.NodeId {
 	clause := t.ctx.get_node_field(node, ast.slot_export_clause[..])
-	mod_spec := t.maybe_rewrite_specifier(t.ctx.get_node_field(node, ast.slot_module_specifier[..]))
+	mod_spec := t.cjs_require_specifier(t.ctx.get_node_field(node, ast.slot_module_specifier[..]))
 	decl_flag := if t.opts.target == .es5 { ast.nf_none } else { ast.nf_const }
 
 	// `export * from "m"`
