@@ -1,0 +1,313 @@
+module cli_integration_test
+
+import os
+import src.cli
+import src.fs
+
+struct OutCap {
+mut:
+	out string
+	err string
+}
+
+fn run_cli_mem(args []string, cwd string) (int, string, string) {
+	mut cap := &OutCap{}
+	fsys := fs.new_os_fs()
+	io := cli.CliIo{
+		out_fn: fn [mut cap] (s string) {
+			cap.out += s
+		}
+		err_fn: fn [mut cap] (s string) {
+			cap.err += s
+		}
+		is_tty: false
+	}
+	code := cli.run_with_io(args, cwd, fsys, io)
+	return code, cap.out, cap.err
+}
+
+fn make_tmp_dir(tag string) string {
+	dir := os.join_path(os.temp_dir(), 'kestrel_cli_int_${tag}_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	return fs.normalize_path(dir)
+}
+
+fn test_cli_version_help_init_and_show_config() {
+	tmp := make_tmp_dir('basic_flags')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// --version
+	c_ver, out_ver, _ := run_cli_mem(['kestrel', '--version'], tmp)
+	assert c_ver == 0
+	assert out_ver.trim_space() == 'Version 7.2.0-kestrel'
+
+	// --help & --help --all
+	c_help, out_help, _ := run_cli_mem(['kestrel', '--help'], tmp)
+	assert c_help == 0
+	assert out_help.contains('COMMON COMMANDS')
+	c_all, out_all, _ := run_cli_mem(['kestrel', '--help', '--all'], tmp)
+	assert c_all == 0
+	assert out_all.contains('ALL COMPILER OPTIONS')
+	assert out_all.contains('BUILD OPTIONS')
+
+	// --init
+	c_init, out_init, _ := run_cli_mem(['kestrel', '--init', '--strict', 'true', '--outDir',
+		'./dist'], tmp)
+	assert c_init == 0
+	assert out_init.contains('Created a new tsconfig.json')
+	cfg_path := fs.combine_paths(tmp, 'tsconfig.json')
+	assert os.exists(cfg_path)
+	cfg_txt := os.read_file(cfg_path) or { panic(err) }
+	assert cfg_txt.contains('"outDir": "./dist"')
+
+	// --init again fails with TS5054
+	c_init2, out_init2, _ := run_cli_mem(['kestrel', '--init'], tmp)
+	assert c_init2 == 1
+	assert out_init2.contains('TS5054')
+
+	// --showConfig
+	os.write_file(cfg_path, '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "strict": true,
+    "skipLibCheck": true,
+    "outDir": "./dist"
+  },
+  "include": ["src/**/*.ts"]
+}') or { panic(err) }
+	os.mkdir_all(fs.combine_paths(tmp, 'src')) or { panic(err) }
+	os.write_file(fs.combine_paths(tmp, 'src/a.ts'), 'export const a: number = 1;\n') or {
+		panic(err)
+	}
+
+	c_show, out_show, _ := run_cli_mem(['kestrel', '--showConfig'], tmp)
+	assert c_show == 0
+	assert out_show.contains('"compilerOptions"')
+	assert out_show.contains('"target": "es2022"')
+	assert out_show.contains('"module": "esnext"')
+	assert out_show.contains('"files"')
+
+	// --lsp & --api stubs exit 3
+	c_lsp, _, err_lsp := run_cli_mem(['kestrel', '--lsp', '--stdio'], tmp)
+	assert c_lsp == 3
+	assert err_lsp.contains('--lsp')
+	c_api, _, err_api := run_cli_mem(['kestrel', '--api'], tmp)
+	assert c_api == 3
+	assert err_api.contains('--api')
+
+	// -b not first -> TS6369
+	c_bad_b, out_bad_b, _ := run_cli_mem(['kestrel', '--noEmit', '-b'], tmp)
+	assert c_bad_b == 1
+	assert out_bad_b.contains('TS6369')
+}
+
+fn test_cli_multifile_ts_jsx_js_emit_and_extended_diagnostics() {
+	tmp := make_tmp_dir('ts_jsx_js')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	src := fs.combine_paths(tmp, 'src')
+	dist := fs.combine_paths(tmp, 'dist')
+	os.mkdir_all(src) or { panic(err) }
+
+	os.write_file(fs.combine_paths(src, 'helper.js'), '
+export function greet(name) {
+	return "hi " + name;
+}
+') or { panic(err) }
+
+	os.write_file(fs.combine_paths(src, 'jsx.d.ts'), '
+declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		span: { children?: any };
+	}
+}
+') or { panic(err) }
+
+	os.write_file(fs.combine_paths(src, 'comp.tsx'), '
+export interface Props { label: string; }
+export function Badge(p: Props) {
+	return <span>{p.label}</span>;
+}
+') or { panic(err) }
+
+	os.write_file(fs.combine_paths(src, 'main.ts'), '
+import { greet } from "./helper";
+import { Badge } from "./comp";
+export const msg: string = greet("kestrel");
+export const el = Badge({ label: msg });
+') or { panic(err) }
+
+	os.write_file(fs.combine_paths(tmp, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "jsx": "react-jsx",
+    "allowJs": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "declaration": true,
+    "sourceMap": true,
+    "incremental": true,
+    "rootDir": "./src",
+    "outDir": "./dist"
+  },
+  "include": ["src/**/*"]
+}') or { panic(err) }
+
+	// Run with emit + --extendedDiagnostics + --listEmittedFiles
+	c1, out1, _ := run_cli_mem(['kestrel', '-p', tmp, '--extendedDiagnostics', '--listEmittedFiles',
+		'--pretty', 'false'], tmp)
+	if c1 != 0 {
+		eprintln('CLI out1:\n${out1}')
+	}
+	assert c1 == 0
+	assert out1.contains('TSFILE:')
+	assert os.exists(fs.combine_paths(dist, 'main.js'))
+	assert os.exists(fs.combine_paths(dist, 'main.js.map'))
+	assert os.exists(fs.combine_paths(dist, 'main.d.ts'))
+	assert os.exists(fs.combine_paths(dist, 'comp.js'))
+	assert os.exists(fs.combine_paths(dist, 'comp.d.ts'))
+	assert os.exists(fs.combine_paths(dist, 'tsconfig.tsbuildinfo'))
+
+	// Verify exact bench/suite/run.py --extendedDiagnostics line format
+	required_int_labels := ['Files:', 'Lines:', 'Identifiers:', 'Symbols:', 'Types:',
+		'Instantiations:', 'Memory allocs:']
+	mut matched_count := 0
+	for line in out1.split_into_lines() {
+		for lbl in required_int_labels {
+			if line.starts_with(lbl) {
+				val := line[lbl.len..].trim_space()
+				assert val.len > 0
+				for ch in val {
+					assert ch >= `0` && ch <= `9`
+				}
+				matched_count++
+			}
+		}
+	}
+	assert matched_count == required_int_labels.len
+	assert out1.contains('Memory used:')
+	assert out1.contains('K\n')
+	assert out1.contains('Parse time:')
+	assert out1.contains('Total time:')
+
+	// --listFilesOnly & --explainFiles
+	c_lf, out_lf, _ := run_cli_mem(['kestrel', '-p', tmp, '--listFilesOnly'], tmp)
+	assert c_lf == 0
+	assert out_lf.contains('main.ts')
+	c_ef, out_ef, _ := run_cli_mem(['kestrel', '-p', tmp, '--noEmit', '--explainFiles'], tmp)
+	assert c_ef == 0
+	assert out_ef.contains('Root file') || out_ef.contains('Imported via')
+}
+
+fn test_cli_single_vs_4c_vs_fast_determinism() {
+	tmp := make_tmp_dir('modes_det')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(fs.combine_paths(tmp, 'a.ts'), '
+export const x: number = "bad";
+export function f(v: number): number { return v + 1; }
+') or { panic(err) }
+	os.write_file(fs.combine_paths(tmp, 'b.ts'), '
+import { f } from "./a";
+export const y: string = f(10);
+') or { panic(err) }
+	os.write_file(fs.combine_paths(tmp, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["*.ts"]
+}') or { panic(err) }
+
+	c1, out1, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false', '--singleThreaded'],
+		tmp)
+	c2, out2, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false'], tmp)
+	c3, out3, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false', '--fast'], tmp)
+
+	assert c1 == 1
+	assert c2 == 1
+	assert c3 == 1
+	assert out1 == out2
+	assert out2 == out3
+	assert out1.contains('error TS2322:')
+}
+
+fn test_cli_build_project_references_and_clean() {
+	tmp := make_tmp_dir('build_cli')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	core_dir := fs.combine_paths(tmp, 'core')
+	app_dir := fs.combine_paths(tmp, 'app')
+	os.mkdir_all(core_dir) or { panic(err) }
+	os.mkdir_all(app_dir) or { panic(err) }
+
+	os.write_file(fs.combine_paths(core_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "rootDir": ".",
+    "outDir": "./dist"
+  },
+  "include": ["index.ts"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(core_dir, 'index.ts'), 'export function id(x: number): number { return x; }\n') or {
+		panic(err)
+	}
+
+	os.write_file(fs.combine_paths(app_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "rootDir": ".",
+    "outDir": "./dist"
+  },
+  "references": [{ "path": "../core" }],
+  "include": ["main.ts"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(app_dir, 'main.ts'), 'import { id } from "../core/index";\nexport const v: number = id(42);\n') or {
+		panic(err)
+	}
+
+	// Build with --verbose and --extendedDiagnostics
+	c_b, out_b, _ := run_cli_mem(['kestrel', '-b', app_dir, '--verbose', '--extendedDiagnostics',
+		'--pretty', 'false'], tmp)
+	assert c_b == 0
+	assert out_b.contains('Projects in scope:')
+	assert out_b.contains('Projects built:')
+	assert out_b.contains('Aggregate Files:')
+	assert os.exists(fs.combine_paths(core_dir, 'dist/index.js'))
+	assert os.exists(fs.combine_paths(app_dir, 'dist/main.js'))
+
+	// Clean via CLI
+	c_cl, _, _ := run_cli_mem(['kestrel', '-b', app_dir, '--clean'], tmp)
+	assert c_cl == 0
+	assert !os.exists(fs.combine_paths(core_dir, 'dist/index.js'))
+	assert !os.exists(fs.combine_paths(app_dir, 'dist/main.js'))
+}
+
+fn test_cli_binary_subprocess_execution() {
+	// If build/kestrel exists, verify real process exit code and stdout
+	repo_root := fs.normalize_path(os.getwd())
+	bin_path := fs.combine_paths(repo_root, 'build/kestrel')
+	if !os.is_executable(bin_path) {
+		return
+	}
+	res := os.exec([bin_path, '--version'])
+	assert res.exit_code == 0
+	assert res.output.trim_space() == 'Version 7.2.0-kestrel'
+
+	res_lsp := os.exec([bin_path, '--lsp', '--stdio'])
+	assert res_lsp.exit_code == 3
+}

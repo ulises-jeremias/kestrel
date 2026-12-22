@@ -3551,7 +3551,7 @@ fn strip_leading_dashes(s string) string {
 }
 
 fn (mut s CliParseState) report_unknown_cli_option(opt_name string, raw_flag string) {
-	if other := s.build_map.get(opt_name) {
+	if other := s.build_map.get_option_declaration_from_name(opt_name, true) {
 		if !s.is_build_mode {
 			if other.name == 'build' {
 				s.errors << diag.new_diagnostic_by_code(0, '', 0, 0, 6369)

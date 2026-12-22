@@ -1,0 +1,319 @@
+module program
+
+import ast
+import binder
+import diag
+import fs
+import mem
+import module as tsmod
+import os
+import parser
+
+fn make_temp_dir(name string) string {
+	dir := os.join_path(os.temp_dir(), 'kestrel_prog_test_${name}_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	return fs.normalize_path(dir)
+}
+
+fn test_lib_snapshot_roundtrip_and_binary_codec() {
+	tmp := make_temp_dir('lib_snap')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	sample_lib := '
+interface MiniArray<T> {
+	readonly length: number;
+	push(item: T): number;
+}
+declare function miniLog(msg: string): void;
+declare const MINI_VERSION: 1;
+'
+	atoms1 := mem.new_atom_table()
+	defer {
+		atoms1.free()
+	}
+	sf1_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'lib.mini.d.ts'
+		path: 'lib.mini.d.ts'
+	}, sample_lib, .ts, atoms1, unsafe { nil })
+	mut sf1 := &ast.SourceFileData{}
+	unsafe {
+		*sf1 = sf1_val
+	}
+	bf1_val := binder.bind_source_file(sf1, tsmod.CompilerOptions{})
+	mut bf1 := &binder.BoundFile{}
+	unsafe {
+		*bf1 = bf1_val
+	}
+
+	mut store := &LibSnapshotStore{
+		cache_dir: tmp
+		enabled: true
+	}
+	store.save_snapshot('lib.mini.d.ts', sample_lib, int(tsmod.ScriptTarget.es2022),
+		sf1, bf1)
+
+	// Fresh store reading from disk .klib only into a fresh AtomTable
+	mut store2 := &LibSnapshotStore{
+		cache_dir: tmp
+		enabled: true
+	}
+	atoms2 := mem.new_atom_table()
+	defer {
+		atoms2.free()
+	}
+	sf2, bf2 := store2.try_instantiate('lib.mini.d.ts', '/virtual/lib.mini.d.ts', '/virtual/lib.mini.d.ts',
+		sample_lib, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(7)) or {
+		panic('expected .klib snapshot hit from disk')
+	}
+
+	assert sf2.file_id == mem.FileId(7)
+	assert sf2.is_frozen()
+	assert sf2.node_count == sf1.node_count
+	assert sf2.identifier_count == sf1.identifier_count
+	assert sf2.line_starts == sf1.line_starts
+	assert bf2.symbol_count == bf1.symbol_count
+	assert bf2.flow_count == bf1.flow_count
+	assert bf2.locals != binder.nil_symbol_table_id
+	assert bf2.lookup_symbol(bf2.locals, 'MiniArray') != mem.nil_symbol_id
+	assert bf2.lookup_symbol(bf2.locals, 'miniLog') != mem.nil_symbol_id
+	assert bf2.lookup_symbol(bf2.locals, 'MINI_VERSION') != mem.nil_symbol_id
+
+	// Verify content-hash mismatch misses cleanly
+	assert store2.try_instantiate('lib.mini.d.ts', '/virtual/lib.mini.d.ts', '/virtual/lib.mini.d.ts',
+		sample_lib + '\n// changed', int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(8)) == none
+
+	mut sf2_mut := unsafe { sf2 }
+	mut bf2_mut := unsafe { bf2 }
+	bf2_mut.free()
+	sf2_mut.free()
+	bf1.free()
+	sf1.free()
+}
+
+fn test_program_parallel_load_check_emit_and_modes_determinism() {
+	tmp := make_temp_dir('prog_modes')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	src_dir := fs.combine_paths(tmp, 'src')
+	out_dir := fs.combine_paths(tmp, 'dist')
+	os.mkdir_all(src_dir) or { panic(err) }
+
+	os.write_file(fs.combine_paths(src_dir, 'math.ts'), '
+export function add(a: number, b: number): number {
+	return a + b;
+}
+export const PI = 3.14;
+') or { panic(err) }
+
+	os.write_file(fs.combine_paths(src_dir, 'index.ts'), '
+import { add } from "./math";
+export const total: number = add(1, 2);
+export const bad: string = add(1, 2);
+') or { panic(err) }
+
+	mut diags_by_mode := [][]diag.Diagnostic{}
+	for mode_idx in 0 .. 3 {
+		mut opts := tsmod.CompilerOptions{
+			strict: .ts_true
+			skip_lib_check: .ts_true
+			target: .es2022
+			module: .esnext
+			out_dir: out_dir
+			root_dir: src_dir
+			declaration: .ts_true
+			source_map: .ts_true
+			no_emit: if mode_idx == 0 { tsmod.Tristate.ts_false } else { tsmod.Tristate.ts_true }
+		}
+		if mode_idx == 1 {
+			opts.single_threaded = .ts_true
+		} else if mode_idx == 2 {
+			opts.fast = .ts_true
+		}
+		mut prog := create_program(ProgramOptions{
+			root_names: [fs.combine_paths(src_dir, 'index.ts')]
+			options: opts
+			current_dir: tmp
+		})
+		ds := prog.check_and_emit(mode_idx == 0)
+		diags_by_mode << ds
+
+		assert prog.stats.files >= 2
+		assert prog.stats.lines > 0
+		assert prog.stats.identifiers > 0
+		assert prog.stats.symbols > 0
+		if mode_idx == 0 {
+			assert os.exists(fs.combine_paths(out_dir, 'index.js'))
+			assert os.exists(fs.combine_paths(out_dir, 'index.js.map'))
+			assert os.exists(fs.combine_paths(out_dir, 'index.d.ts'))
+			assert os.exists(fs.combine_paths(out_dir, 'math.js'))
+			assert os.exists(fs.combine_paths(out_dir, 'math.d.ts'))
+		}
+		prog.free()
+	}
+
+	if diags_by_mode[0].len != 1 {
+		for d in diags_by_mode[0] {
+			eprintln('[mode0] ${d.file_name}:${d.start} TS${d.code}: ${d.message}')
+		}
+	}
+	assert diags_by_mode[0].len == 1
+	assert diags_by_mode[0][0].code == 2322
+	assert diags_by_mode[1].len == diags_by_mode[0].len
+	assert diags_by_mode[2].len == diags_by_mode[0].len
+	assert diags_by_mode[1][0].code == diags_by_mode[0][0].code
+	assert diags_by_mode[2][0].code == diags_by_mode[0][0].code
+}
+
+fn test_build_dag_incremental_clean_and_cycle() {
+	tmp := make_temp_dir('build_dag')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	pkg_a := fs.combine_paths(tmp, 'a')
+	pkg_b := fs.combine_paths(tmp, 'b')
+	os.mkdir_all(pkg_a) or { panic(err) }
+	os.mkdir_all(pkg_b) or { panic(err) }
+
+	os.write_file(fs.combine_paths(pkg_a, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "outDir": "./dist",
+    "rootDir": "."
+  },
+  "include": ["index.ts"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(pkg_a, 'index.ts'), 'export const valA: number = 10;\n') or {
+		panic(err)
+	}
+
+	os.write_file(fs.combine_paths(pkg_b, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "outDir": "./dist",
+    "rootDir": "."
+  },
+  "references": [{ "path": "../a" }],
+  "include": ["index.ts"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(pkg_b, 'index.ts'), 'import { valA } from "../a/index";\nexport const valB: number = valA + 1;\n') or {
+		panic(err)
+	}
+
+	fsys := fs.new_os_fs()
+	// 1. Initial build
+	bcmd1 := tsmod.parse_build_command_line([pkg_b], fsys, tmp)
+	assert bcmd1.errors.len == 0
+	res1 := run_build(BuildRunOptions{
+		build_cmd: bcmd1
+		fsys: fsys
+		current_dir: tmp
+	})
+	if res1.status != .success {
+		for d in res1.diagnostics {
+			eprintln('[res1] ${d.file_name}:${d.start} TS${d.code}: ${d.message}')
+		}
+	}
+	assert res1.status == .success
+	assert res1.built_count == 2
+	assert res1.skipped_count == 0
+	assert os.exists(fs.combine_paths(pkg_a, 'dist/index.js'))
+	assert os.exists(fs.combine_paths(pkg_a, 'dist/index.d.ts'))
+	assert os.exists(fs.combine_paths(pkg_a, 'dist/tsconfig.tsbuildinfo'))
+	assert os.exists(fs.combine_paths(pkg_b, 'dist/index.js'))
+
+	// 2. Second build should skip both projects (up-to-date)
+	bcmd2 := tsmod.parse_build_command_line([pkg_b], fsys, tmp)
+	res2 := run_build(BuildRunOptions{
+		build_cmd: bcmd2
+		fsys: fsys
+		current_dir: tmp
+	})
+	assert res2.status == .success
+	assert res2.built_count == 0
+	assert res2.skipped_count == 2
+
+	// 3. --force builds both again
+	bcmd_force := tsmod.parse_build_command_line(['--force', pkg_b], fsys, tmp)
+	res_force := run_build(BuildRunOptions{
+		build_cmd: bcmd_force
+		fsys: fsys
+		current_dir: tmp
+	})
+	assert res_force.status == .success
+	assert res_force.built_count == 2
+
+	// 4. --clean removes emitted files
+	bcmd_clean := tsmod.parse_build_command_line(['--clean', pkg_b], fsys, tmp)
+	res_clean := run_build(BuildRunOptions{
+		build_cmd: bcmd_clean
+		fsys: fsys
+		current_dir: tmp
+	})
+	assert res_clean.status == .success
+	assert !os.exists(fs.combine_paths(pkg_a, 'dist/index.js'))
+	assert !os.exists(fs.combine_paths(pkg_b, 'dist/index.js'))
+
+	// 5. Cycle detection returns ExitStatus.project_reference_invalid (4)
+	os.write_file(fs.combine_paths(pkg_a, 'tsconfig.json'), '{
+  "compilerOptions": { "composite": true },
+  "references": [{ "path": "../b" }],
+  "include": ["index.ts"]
+}') or { panic(err) }
+	bcmd_cyc := tsmod.parse_build_command_line([pkg_b], fsys, tmp)
+	res_cyc := run_build(BuildRunOptions{
+		build_cmd: bcmd_cyc
+		fsys: fsys
+		current_dir: tmp
+	})
+	assert res_cyc.status == .project_reference_invalid
+	assert res_cyc.diagnostics.any(it.code == 6202)
+}
+
+fn test_watch_session_incremental_rebuild_and_cancel() {
+	tmp := make_temp_dir('watch_sess')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	file_a := fs.combine_paths(tmp, 'app.ts')
+	os.write_file(file_a, 'const x: number = 1;\n') or { panic(err) }
+	os.write_file(fs.combine_paths(tmp, 'tsconfig.json'), '{
+  "compilerOptions": { "noEmit": true, "strict": true, "skipLibCheck": true },
+  "include": ["app.ts"]
+}') or { panic(err) }
+
+	fsys := fs.new_os_fs()
+	mut cancel := mem.new_cancel_token()
+	mut poll_w := fs.new_polling_watcher(fsys)
+	mut logs := []string{}
+	mut ws := new_watch_session(WatchSessionConfig{
+		config_file_name: fs.combine_paths(tmp, 'tsconfig.json')
+		compiler_options: tsmod.CompilerOptions{
+			preserve_watch_output: .ts_true
+		}
+		fsys: fsys
+		current_dir: tmp
+		watcher: poll_w
+		cancel: cancel
+		debounce_ms: 0
+	})
+	ws.start()
+	assert ws.cycle_count == 1
+	assert ws.last_error_cnt == 0
+	assert !ws.do_cycle()
+
+	// Modify file_a to introduce a type error (ensure size changes for polling stat)
+	os.write_file(file_a, 'const x: number = "not a number";\n') or { panic(err) }
+	assert ws.do_cycle()
+	assert ws.cycle_count == 2
+	assert ws.last_error_cnt == 1
+
+	cancel.cancel()
+	assert !ws.do_cycle()
+	ws.close()
+	_ = logs
+}

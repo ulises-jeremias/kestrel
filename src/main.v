@@ -1,5 +1,8 @@
 module main
 
+import cli
+import os
+
 fn main() {
-	println('kestrel 0.1.0 (bootstrap)')
+	exit(cli.run(os.args))
 }

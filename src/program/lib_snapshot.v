@@ -1,0 +1,1465 @@
+module program
+
+import ast
+import binder
+import diag
+import mem
+import module as tsmod
+import os
+import sync
+
+const klib_magic = 'KLIB'
+const klib_version = u32(1)
+
+pub fn compute_text_fingerprint(text string) (u64, u64) {
+	mut h0 := u64(0xcbf29ce484222325)
+	for i in 0 .. text.len {
+		h0 ^= u64(text[i])
+		h0 *= u64(0x100000001b3)
+	}
+	h1 := (u64(mem.hash_string_32(text)) << 32) | u64(text.len)
+	return h0, h1
+}
+
+struct SnapshotSymbolTable {
+	keys []u32 // snapshot-local atom IDs
+	vals []u32 // mem.SymbolId
+}
+
+struct SnapshotPair {
+	key u32
+	val u32
+}
+
+pub struct LibSnapshot {
+pub:
+	lib_name           string
+	target             int
+	text_len           u64
+	hash0              u64
+	hash1              u64
+	snap_strings       []string
+	ident_word_offsets []u32
+	// AstTree
+	pool_words         []u32
+	pool_count         u32
+	next_id            u32
+	list_metas         []ast.NodeListMeta
+	list_nodes         []mem.NodeId
+	texts              []string
+	// SourceFileData metadata
+	sf_root                    mem.NodeId
+	line_starts                []i32
+	line_is_ascii              bool
+	script_kind                ast.ScriptKind
+	language_variant           ast.LanguageVariant
+	is_declaration_file        bool
+	node_count                 int
+	identifier_count           int
+	has_decorated_parameter    bool
+	has_enum_declaration       bool
+	export_statements          int
+	has_arguments_identifier   bool
+	external_module_indicator  mem.NodeId
+	common_js_module_indicator mem.NodeId
+	identifiers                []u32 // snapshot-local atom IDs
+	referenced_files           []ast.FileReference
+	type_reference_directives  []ast.FileReference
+	lib_directives             []ast.FileReference
+	amd_dependencies           []string
+	imports                    []mem.NodeId
+	module_augmentations       []mem.NodeId
+	ambient_module_names       []string
+	comment_directives         []ast.CommentDirective
+	pragmas                    []ast.Pragma
+	has_check_js_directive     bool
+	check_js_directive         ast.CheckJsDirective
+	parse_diagnostics          []diag.Diagnostic
+	// BoundFile metadata
+	symbols                  []binder.SymbolData // name_atom holds snapshot-local atom ID
+	symbol_tables            []SnapshotSymbolTable
+	node_to_symbol           []SnapshotPair
+	node_to_local_symbol     []SnapshotPair
+	node_to_locals           []SnapshotPair
+	node_to_next_container   []SnapshotPair
+	node_to_flow             []SnapshotPair
+	node_to_end_flow         []SnapshotPair
+	node_to_return_flow      []SnapshotPair
+	node_to_fallthrough_flow []SnapshotPair
+	added_node_flags         []SnapshotPair
+	cleared_node_flags       []SnapshotPair
+	node_to_jsdoc_throws     []SnapshotPair
+	flows                    []binder.FlowNode
+	bind_diagnostics         []diag.Diagnostic
+	bf_symbol                mem.SymbolId
+	bf_locals                binder.SymbolTableId
+	bf_global_exports        binder.SymbolTableId
+	ambient_modules          []binder.AmbientModuleInfo
+	pattern_ambient_modules  []binder.PatternAmbientModule
+	bf_module_augmentations  []mem.NodeId
+	module_export_symbols    []mem.SymbolId
+	js_doc_throws            []binder.JSDocThrowsInfo
+	bf_ext_mod_indicator     mem.NodeId
+	bf_cjs_mod_indicator     mem.NodeId
+	has_expando_assignments  bool
+	assignments              []binder.AssignmentInfo
+	private_name_classes     []mem.NodeId
+	symbol_count             u32
+	flow_count               u32
+	unreachable_flow         mem.FlowId
+}
+
+pub struct LibSnapshotStore {
+pub:
+	cache_dir string
+	enabled   bool = true
+mut:
+	mu    sync.RwMutex
+	cache map[string]&LibSnapshot
+}
+
+pub fn new_lib_snapshot_store(cache_dir string) &LibSnapshotStore {
+	if os.getenv('KESTREL_NO_LIB_SNAPSHOT') == '1' {
+		return &LibSnapshotStore{
+			enabled: false
+		}
+	}
+	mut dir := cache_dir
+	if dir == '' {
+		env_dir := os.getenv('KESTREL_LIB_CACHE')
+		if env_dir != '' {
+			dir = env_dir
+		} else {
+			xdg := os.getenv('XDG_CACHE_HOME')
+			if xdg != '' {
+				dir = os.join_path(xdg, 'kestrel', 'libs')
+			} else {
+				home := os.home_dir()
+				if home != '' {
+					dir = os.join_path(home, '.cache', 'kestrel', 'libs')
+				}
+			}
+		}
+	}
+	return &LibSnapshotStore{
+		cache_dir: dir
+		enabled: true
+	}
+}
+
+fn snapshot_key(lib_name string, target int, h0 u64, h1 u64) string {
+	return '${lib_name}:${target}:${h0:016x}:${h1:016x}'
+}
+
+fn snapshot_disk_path(cache_dir string, lib_name string, target int, h0 u64) string {
+	safe_name := lib_name.replace('/', '_').replace('\\', '_')
+	return os.join_path(cache_dir, '${safe_name}.${target}.${h0:016x}.klib')
+}
+
+pub fn (mut s LibSnapshotStore) try_instantiate(lib_name string, file_name string, path string, text string, target int, atoms &mem.AtomTable, file_id mem.FileId) ?(&ast.SourceFileData, &binder.BoundFile) {
+	if !s.enabled {
+		return none
+	}
+	h0, h1 := compute_text_fingerprint(text)
+	key := snapshot_key(lib_name, target, h0, h1)
+
+	s.mu.rlock()
+	mut snap := s.cache[key] or { unsafe { nil } }
+	s.mu.runlock()
+
+	if isnil(snap) && s.cache_dir != '' {
+		disk_path := snapshot_disk_path(s.cache_dir, lib_name, target, h0)
+		if bytes := os.read_bytes(disk_path) {
+			if decoded := decode_lib_snapshot(bytes) {
+				if decoded.target == target && decoded.text_len == u64(text.len)
+					&& decoded.hash0 == h0 && decoded.hash1 == h1 {
+					snap = decoded
+					s.mu.lock()
+					if existing := s.cache[key] {
+						snap = existing
+					} else {
+						s.cache[key] = snap
+					}
+					s.mu.unlock()
+				}
+			}
+		}
+	}
+
+	if isnil(snap) {
+		return none
+	}
+	return instantiate_snapshot(snap, file_name, path, text, atoms, file_id)
+}
+
+pub fn (mut s LibSnapshotStore) save_snapshot(lib_name string, text string, target int, sf &ast.SourceFileData, bf &binder.BoundFile) {
+	if !s.enabled {
+		return
+	}
+	h0, h1 := compute_text_fingerprint(text)
+	key := snapshot_key(lib_name, target, h0, h1)
+
+	s.mu.rlock()
+	already := key in s.cache
+	s.mu.runlock()
+	if already {
+		return
+	}
+
+	snap_ptr := build_lib_snapshot(lib_name, text, target, h0, h1, sf, bf)
+
+	s.mu.lock()
+	if key !in s.cache {
+		s.cache[key] = snap_ptr
+	}
+	s.mu.unlock()
+
+	if s.cache_dir != '' {
+		disk_path := snapshot_disk_path(s.cache_dir, lib_name, target, h0)
+		if !os.exists(disk_path) {
+			if !os.is_dir(s.cache_dir) {
+				os.mkdir_all(s.cache_dir) or { return }
+			}
+			encoded := encode_lib_snapshot(snap_ptr)
+			tmp_path := '${disk_path}.tmp.${os.getpid()}'
+			os.write_file_array(tmp_path, encoded) or {
+				os.rm(tmp_path) or {}
+				return
+			}
+			os.mv(tmp_path, disk_path) or {
+				os.rm(tmp_path) or {}
+			}
+		}
+	}
+}
+
+struct SnapAtomBuilder {
+mut:
+	src_atoms &mem.AtomTable
+	strings   []string
+	map_idx   map[u32]u32
+}
+
+fn new_snap_atom_builder(src &mem.AtomTable) SnapAtomBuilder {
+	mut strs := []string{cap: 256}
+	strs << ''
+	return SnapAtomBuilder{
+		src_atoms: unsafe { src }
+		strings: strs
+	}
+}
+
+fn clone_string_array(arr []string) []string {
+	mut out := []string{cap: arr.len}
+	for s in arr {
+		out << s.clone()
+	}
+	return out
+}
+
+fn clone_file_refs(refs []ast.FileReference) []ast.FileReference {
+	mut out := []ast.FileReference{cap: refs.len}
+	for r in refs {
+		out << ast.FileReference{
+			range: r.range
+			file_name: r.file_name.clone()
+			resolution_mode: r.resolution_mode
+			preserve: r.preserve
+		}
+	}
+	return out
+}
+
+fn clone_pragmas(pragmas []ast.Pragma) []ast.Pragma {
+	mut out := []ast.Pragma{cap: pragmas.len}
+	for p in pragmas {
+		mut args := []ast.PragmaArgument{cap: p.args.len}
+		for a in p.args {
+			args << ast.PragmaArgument{
+				name: a.name.clone()
+				value: a.value.clone()
+				range: a.range
+			}
+		}
+		out << ast.Pragma{
+			name: p.name.clone()
+			args: args
+			range: p.range
+			kind: p.kind
+		}
+	}
+	return out
+}
+
+fn clone_diags(ds []diag.Diagnostic, file_id mem.FileId, file_name string) []diag.Diagnostic {
+	mut out := []diag.Diagnostic{cap: ds.len}
+	for d in ds {
+		out << diag.Diagnostic{
+			file_id: file_id
+			file_name: file_name.clone()
+			start: d.start
+			length: d.length
+			code: d.code
+			category: d.category
+			source: d.source.clone()
+			message: d.message.clone()
+			message_key: d.message_key.clone()
+			message_args: clone_string_array(d.message_args)
+		}
+	}
+	return out
+}
+
+fn clone_ambient_modules(items []binder.AmbientModuleInfo) []binder.AmbientModuleInfo {
+	mut out := []binder.AmbientModuleInfo{cap: items.len}
+	for item in items {
+		out << binder.AmbientModuleInfo{
+			name: item.name.clone()
+			node: item.node
+			symbol: item.symbol
+		}
+	}
+	return out
+}
+
+fn clone_pattern_ambient_modules(items []binder.PatternAmbientModule) []binder.PatternAmbientModule {
+	mut out := []binder.PatternAmbientModule{cap: items.len}
+	for item in items {
+		out << binder.PatternAmbientModule{
+			pattern: tsmod.Pattern{
+				text: item.pattern.text.clone()
+				star_index: item.pattern.star_index
+			}
+			symbol: item.symbol
+		}
+	}
+	return out
+}
+
+fn (mut b SnapAtomBuilder) map_atom(atom mem.AtomId) u32 {
+	if atom == mem.empty_atom_id {
+		return 0
+	}
+	raw := u32(atom)
+	if idx := b.map_idx[raw] {
+		return idx
+	}
+	txt := b.src_atoms.text(atom)
+	idx := u32(b.strings.len)
+	b.strings << txt.clone()
+	b.map_idx[raw] = idx
+	return idx
+}
+
+@[direct_array_access]
+fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, sf &ast.SourceFileData, bf &binder.BoundFile) &LibSnapshot {
+	mut ab := new_snap_atom_builder(sf.tree.atoms)
+	mut words := sf.tree.pool.words.clone()
+	mut ident_offsets := []u32{cap: sf.identifier_count + 16}
+
+	// Collect all NodeIds in the slab and remap identifier slot_text atoms
+	mut node_ids := []mem.NodeId{cap: sf.node_count + 16}
+	mut word_off := mem.node_header_words
+	total_words := words.len
+	for word_off + mem.node_header_words <= total_words {
+		nid := mem.NodeId(word_off)
+		node_ids << nid
+		w0 := words[word_off]
+		kind := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
+		cls := u8((w0 >> 16) & 0xff)
+		scount := int(ast.class_slots[cls])
+		if kind == .identifier || kind == .private_identifier {
+			slot_idx := int(ast.slot_text[cls])
+			if slot_idx >= 0 && word_off + mem.node_header_words + slot_idx < total_words {
+				w_idx := u32(word_off + mem.node_header_words + slot_idx)
+				atom := mem.AtomId(words[w_idx])
+				words[w_idx] = ab.map_atom(atom)
+				ident_offsets << w_idx
+			}
+		}
+		word_off += mem.node_header_words + scount
+	}
+
+	mut snap_idents := []u32{cap: sf.identifiers.len}
+	for id_atom in sf.identifiers {
+		snap_idents << ab.map_atom(id_atom)
+	}
+
+	mut snap_syms := []binder.SymbolData{cap: bf.symbols.items.len}
+	for sym in bf.symbols.items {
+		mut s_copy := binder.SymbolData{
+			flags: sym.flags
+			check_flags: sym.check_flags
+			name_atom: mem.AtomId(ab.map_atom(sym.name_atom))
+			value_declaration: sym.value_declaration
+			declarations: sym.declarations.clone()
+			members: sym.members
+			exports: sym.exports
+			parent: sym.parent
+			export_symbol: sym.export_symbol
+		}
+		snap_syms << s_copy
+	}
+
+	mut snap_tables := []SnapshotSymbolTable{cap: bf.symbol_tables.tables.len}
+	for tbl in bf.symbol_tables.tables {
+		mut k_arr := []u32{cap: tbl.keys.len}
+		mut v_arr := []u32{cap: tbl.keys.len}
+		for k_atom in tbl.keys {
+			k_arr << ab.map_atom(k_atom)
+			v_arr << u32(tbl.entries.get(u32(k_atom)) or { 0 })
+		}
+		snap_tables << SnapshotSymbolTable{
+			keys: k_arr
+			vals: v_arr
+		}
+	}
+
+	mut flows_copy := []binder.FlowNode{cap: bf.flows.nodes.len}
+	for fl in bf.flows.nodes {
+		flows_copy << binder.FlowNode{
+			flags: fl.flags
+			node: fl.node
+			flow_container: fl.flow_container
+			antecedent: fl.antecedent
+			antecedents: fl.antecedents.clone()
+			switch_statement: fl.switch_statement
+			clause_start: fl.clause_start
+			clause_end: fl.clause_end
+			reduce_target: fl.reduce_target
+			reduce_antecedents: fl.reduce_antecedents.clone()
+		}
+	}
+
+	return &LibSnapshot{
+		lib_name: lib_name.clone()
+		target: target
+		text_len: u64(text.len)
+		hash0: h0
+		hash1: h1
+		snap_strings: ab.strings
+		ident_word_offsets: ident_offsets
+		pool_words: words
+		pool_count: sf.tree.pool.count
+		next_id: sf.tree.next_id
+		list_metas: sf.tree.list_metas.clone()
+		list_nodes: sf.tree.list_nodes.clone()
+		texts: clone_string_array(sf.tree.texts)
+		sf_root: sf.root
+		line_starts: sf.line_starts.clone()
+		line_is_ascii: sf.line_map.is_ascii
+		script_kind: sf.script_kind
+		language_variant: sf.language_variant
+		is_declaration_file: sf.is_declaration_file
+		node_count: sf.node_count
+		identifier_count: sf.identifier_count
+		has_decorated_parameter: sf.has_decorated_parameter
+		has_enum_declaration: sf.has_enum_declaration
+		export_statements: sf.export_statements
+		has_arguments_identifier: sf.has_arguments_identifier
+		external_module_indicator: sf.external_module_indicator
+		common_js_module_indicator: sf.common_js_module_indicator
+		identifiers: snap_idents
+		referenced_files: clone_file_refs(sf.referenced_files)
+		type_reference_directives: clone_file_refs(sf.type_reference_directives)
+		lib_directives: clone_file_refs(sf.lib_directives)
+		amd_dependencies: clone_string_array(sf.amd_dependencies)
+		imports: sf.imports.clone()
+		module_augmentations: sf.module_augmentations.clone()
+		ambient_module_names: clone_string_array(sf.ambient_module_names)
+		comment_directives: sf.comment_directives.clone()
+		pragmas: clone_pragmas(sf.pragmas)
+		has_check_js_directive: sf.check_js_directive != none
+		check_js_directive: sf.check_js_directive or { ast.CheckJsDirective{} }
+		parse_diagnostics: clone_diags(sf.parse_diagnostics, mem.FileId(0), '')
+		symbols: snap_syms
+		symbol_tables: snap_tables
+		node_to_symbol: extract_node_pairs(node_ids, &bf.node_to_symbol)
+		node_to_local_symbol: extract_node_pairs(node_ids, &bf.node_to_local_symbol)
+		node_to_locals: extract_node_pairs(node_ids, &bf.node_to_locals)
+		node_to_next_container: extract_node_pairs(node_ids, &bf.node_to_next_container)
+		node_to_flow: extract_node_pairs(node_ids, &bf.node_to_flow)
+		node_to_end_flow: extract_node_pairs(node_ids, &bf.node_to_end_flow)
+		node_to_return_flow: extract_node_pairs(node_ids, &bf.node_to_return_flow)
+		node_to_fallthrough_flow: extract_node_pairs(node_ids, &bf.node_to_fallthrough_flow)
+		added_node_flags: extract_node_pairs(node_ids, &bf.added_node_flags)
+		cleared_node_flags: extract_node_pairs(node_ids, &bf.cleared_node_flags)
+		node_to_jsdoc_throws: extract_node_pairs(node_ids, &bf.node_to_jsdoc_throws)
+		flows: flows_copy
+		bind_diagnostics: clone_diags(bf.bind_diagnostics, mem.FileId(0), '')
+		bf_symbol: bf.symbol
+		bf_locals: bf.locals
+		bf_global_exports: bf.global_exports
+		ambient_modules: clone_ambient_modules(bf.ambient_modules)
+		pattern_ambient_modules: clone_pattern_ambient_modules(bf.pattern_ambient_modules)
+		bf_module_augmentations: bf.module_augmentations.clone()
+		module_export_symbols: bf.module_export_symbols.clone()
+		js_doc_throws: bf.js_doc_throws.clone()
+		bf_ext_mod_indicator: bf.external_module_indicator
+		bf_cjs_mod_indicator: bf.common_js_module_indicator
+		has_expando_assignments: bf.has_expando_assignments
+		assignments: bf.assignments.clone()
+		private_name_classes: bf.private_name_classes.clone()
+		symbol_count: bf.symbol_count
+		flow_count: bf.flow_count
+		unreachable_flow: bf.unreachable_flow
+	}
+}
+
+@[direct_array_access]
+fn extract_node_pairs(node_ids []mem.NodeId, m &mem.FlatMapU32) []SnapshotPair {
+	if m.count() == 0 {
+		return []SnapshotPair{}
+	}
+	mut pairs := []SnapshotPair{cap: m.count()}
+	for nid in node_ids {
+		if v := m.get(u32(nid)) {
+			pairs << SnapshotPair{
+				key: u32(nid)
+				val: v
+			}
+		}
+	}
+	return pairs
+}
+
+@[direct_array_access]
+fn populate_node_pairs(pairs []SnapshotPair) mem.FlatMapU32 {
+	mut m := mem.new_flat_map_u32(pairs.len)
+	for p in pairs {
+		m.set(p.key, p.val)
+	}
+	return m
+}
+
+@[direct_array_access]
+fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId) (&ast.SourceFileData, &binder.BoundFile) {
+	mut eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
+	mut remap := []mem.AtomId{len: snap.snap_strings.len}
+	for i in 1 .. snap.snap_strings.len {
+		remap[i] = eff_atoms.intern(snap.snap_strings[i])
+	}
+
+	mut words := snap.pool_words.clone()
+	for w_idx in snap.ident_word_offsets {
+		snap_id := words[w_idx]
+		if snap_id < u32(remap.len) {
+			words[w_idx] = u32(remap[snap_id])
+		}
+	}
+
+	mut idents := []mem.AtomId{cap: snap.identifiers.len}
+	for sid in snap.identifiers {
+		if sid < u32(remap.len) {
+			idents << remap[sid]
+		}
+	}
+
+	diags_copy := clone_diags(snap.parse_diagnostics, file_id, file_name)
+
+	lm := diag.LineMap{
+		line_starts: snap.line_starts.clone()
+		is_ascii: snap.line_is_ascii
+	}
+
+	mut list_nodes_copy := snap.list_nodes.clone()
+	if list_nodes_copy.len > 0 {
+		unsafe {
+			_ = list_nodes_copy[0..0]
+		}
+	}
+
+	mut sf := &ast.SourceFileData{
+		file_id: file_id
+		file_name: file_name.clone()
+		path: path.clone()
+		text: text.clone()
+		line_map: lm
+		line_starts: lm.line_starts.clone()
+		root: snap.sf_root
+		script_kind: snap.script_kind
+		language_variant: snap.language_variant
+		parse_diagnostics: diags_copy
+		identifiers: idents
+		referenced_files: clone_file_refs(snap.referenced_files)
+		type_reference_directives: clone_file_refs(snap.type_reference_directives)
+		lib_directives: clone_file_refs(snap.lib_directives)
+		amd_dependencies: clone_string_array(snap.amd_dependencies)
+		imports: snap.imports.clone()
+		module_augmentations: snap.module_augmentations.clone()
+		ambient_module_names: clone_string_array(snap.ambient_module_names)
+		comment_directives: snap.comment_directives.clone()
+		pragmas: clone_pragmas(snap.pragmas)
+		check_js_directive: if snap.has_check_js_directive {
+			snap.check_js_directive
+		} else {
+			?ast.CheckJsDirective(none)
+		}
+		is_declaration_file: snap.is_declaration_file
+		external_module_indicator: snap.external_module_indicator
+		common_js_module_indicator: snap.common_js_module_indicator
+		node_count: snap.node_count
+		identifier_count: snap.identifier_count
+		has_decorated_parameter: snap.has_decorated_parameter
+		has_enum_declaration: snap.has_enum_declaration
+		export_statements: snap.export_statements
+		has_arguments_identifier: snap.has_arguments_identifier
+		tree: ast.AstTree{
+			pool: mem.NodeSlabPool{
+				words: words
+				count: snap.pool_count
+			}
+			list_metas: snap.list_metas.clone()
+			list_nodes: list_nodes_copy
+			texts: clone_string_array(snap.texts)
+			atoms: eff_atoms
+			next_id: snap.next_id
+			frozen: true
+		}
+		frozen: true
+	}
+
+	mut syms := []binder.SymbolData{cap: snap.symbols.len}
+	for sym in snap.symbols {
+		sid := u32(sym.name_atom)
+		mapped_atom := if sid < u32(remap.len) { remap[sid] } else { mem.empty_atom_id }
+		syms << binder.SymbolData{
+			flags: sym.flags
+			check_flags: sym.check_flags
+			name_atom: mapped_atom
+			value_declaration: sym.value_declaration
+			declarations: sym.declarations.clone()
+			members: sym.members
+			exports: sym.exports
+			parent: sym.parent
+			export_symbol: sym.export_symbol
+		}
+	}
+
+	mut tables := []binder.SymbolTableData{cap: snap.symbol_tables.len}
+	for st in snap.symbol_tables {
+		mut t_entries := mem.new_flat_map_u32(st.keys.len)
+		mut t_keys := []mem.AtomId{cap: st.keys.len}
+		for i, sk in st.keys {
+			mapped := if sk < u32(remap.len) { remap[sk] } else { mem.empty_atom_id }
+			t_keys << mapped
+			t_entries.set(u32(mapped), st.vals[i])
+		}
+		tables << binder.SymbolTableData{
+			entries: t_entries
+			keys: t_keys
+		}
+	}
+
+	mut flows := []binder.FlowNode{cap: snap.flows.len}
+	for fl in snap.flows {
+		flows << binder.FlowNode{
+			flags: fl.flags
+			node: fl.node
+			flow_container: fl.flow_container
+			antecedent: fl.antecedent
+			antecedents: fl.antecedents.clone()
+			switch_statement: fl.switch_statement
+			clause_start: fl.clause_start
+			clause_end: fl.clause_end
+			reduce_target: fl.reduce_target
+			reduce_antecedents: fl.reduce_antecedents.clone()
+		}
+	}
+
+	b_diags := clone_diags(snap.bind_diagnostics, file_id, file_name)
+
+	bf := &binder.BoundFile{
+		sf: sf
+		atoms: eff_atoms
+		symbols: binder.SymbolSlab{
+			items: syms
+		}
+		symbol_tables: binder.SymbolTablePool{
+			tables: tables
+		}
+		node_to_symbol: populate_node_pairs(snap.node_to_symbol)
+		node_to_local_symbol: populate_node_pairs(snap.node_to_local_symbol)
+		node_to_locals: populate_node_pairs(snap.node_to_locals)
+		node_to_next_container: populate_node_pairs(snap.node_to_next_container)
+		node_to_flow: populate_node_pairs(snap.node_to_flow)
+		node_to_end_flow: populate_node_pairs(snap.node_to_end_flow)
+		node_to_return_flow: populate_node_pairs(snap.node_to_return_flow)
+		node_to_fallthrough_flow: populate_node_pairs(snap.node_to_fallthrough_flow)
+		added_node_flags: populate_node_pairs(snap.added_node_flags)
+		cleared_node_flags: populate_node_pairs(snap.cleared_node_flags)
+		flows: binder.FlowPool{
+			nodes: flows
+		}
+		bind_diagnostics: b_diags
+		symbol: snap.bf_symbol
+		locals: snap.bf_locals
+		global_exports: snap.bf_global_exports
+		ambient_modules: clone_ambient_modules(snap.ambient_modules)
+		pattern_ambient_modules: clone_pattern_ambient_modules(snap.pattern_ambient_modules)
+		module_augmentations: snap.bf_module_augmentations.clone()
+		module_export_symbols: snap.module_export_symbols.clone()
+		js_doc_throws: snap.js_doc_throws.clone()
+		node_to_jsdoc_throws: populate_node_pairs(snap.node_to_jsdoc_throws)
+		external_module_indicator: snap.bf_ext_mod_indicator
+		common_js_module_indicator: snap.bf_cjs_mod_indicator
+		has_expando_assignments: snap.has_expando_assignments
+		assignments: snap.assignments.clone()
+		private_name_classes: snap.private_name_classes.clone()
+		symbol_count: snap.symbol_count
+		flow_count: snap.flow_count
+		unreachable_flow: snap.unreachable_flow
+	}
+
+	return sf, bf
+}
+
+// ============================================================================
+// Binary .klib Codec
+// ============================================================================
+
+struct BinWriter {
+mut:
+	buf []u8
+}
+
+@[inline]
+fn (mut w BinWriter) u8(v u8) {
+	w.buf << v
+}
+
+@[inline]
+fn (mut w BinWriter) bool(v bool) {
+	w.buf << if v { u8(1) } else { u8(0) }
+}
+
+@[inline]
+fn (mut w BinWriter) u16(v u16) {
+	w.buf << u8(v)
+	w.buf << u8(v >> 8)
+}
+
+@[inline]
+fn (mut w BinWriter) u32(v u32) {
+	w.buf << u8(v)
+	w.buf << u8(v >> 8)
+	w.buf << u8(v >> 16)
+	w.buf << u8(v >> 24)
+}
+
+@[inline]
+fn (mut w BinWriter) i32(v i32) {
+	w.u32(u32(v))
+}
+
+@[inline]
+fn (mut w BinWriter) u64(v u64) {
+	w.u32(u32(v))
+	w.u32(u32(v >> 32))
+}
+
+fn (mut w BinWriter) write_str(s string) {
+	w.u32(u32(s.len))
+	if s.len > 0 {
+		old := w.buf.len
+		unsafe {
+			w.buf.grow_len(s.len)
+			C.memcpy(&w.buf[old], s.str, s.len)
+		}
+	}
+}
+
+fn (mut w BinWriter) u32_arr(arr []u32) {
+	w.u32(u32(arr.len))
+	if arr.len > 0 {
+		bytes := arr.len * 4
+		old := w.buf.len
+		unsafe {
+			w.buf.grow_len(bytes)
+			C.memcpy(&w.buf[old], arr.data, bytes)
+		}
+	}
+}
+
+fn (mut w BinWriter) i32_arr(arr []i32) {
+	w.u32(u32(arr.len))
+	if arr.len > 0 {
+		bytes := arr.len * 4
+		old := w.buf.len
+		unsafe {
+			w.buf.grow_len(bytes)
+			C.memcpy(&w.buf[old], arr.data, bytes)
+		}
+	}
+}
+
+fn (mut w BinWriter) pairs(arr []SnapshotPair) {
+	w.u32(u32(arr.len))
+	for p in arr {
+		w.u32(p.key)
+		w.u32(p.val)
+	}
+}
+
+fn (mut w BinWriter) file_refs(refs []ast.FileReference) {
+	w.u32(u32(refs.len))
+	for r in refs {
+		w.i32(r.range.pos)
+		w.i32(r.range.end)
+		w.write_str(r.file_name)
+		w.i32(int(r.resolution_mode))
+		w.bool(r.preserve)
+	}
+}
+
+fn (mut w BinWriter) diags(ds []diag.Diagnostic) {
+	w.u32(u32(ds.len))
+	for d in ds {
+		w.i32(d.start)
+		w.i32(d.length)
+		w.u32(d.code)
+		w.u8(u8(d.category))
+		w.write_str(d.source)
+		w.write_str(d.message)
+		w.write_str(d.message_key)
+		w.u32(u32(d.message_args.len))
+		for a in d.message_args {
+			w.write_str(a)
+		}
+	}
+}
+
+pub fn encode_lib_snapshot(s &LibSnapshot) []u8 {
+	mut w := BinWriter{
+		buf: []u8{cap: 65536}
+	}
+	for b in klib_magic {
+		w.u8(b)
+	}
+	w.u32(klib_version)
+	w.write_str(s.lib_name)
+	w.i32(s.target)
+	w.u64(s.text_len)
+	w.u64(s.hash0)
+	w.u64(s.hash1)
+
+	w.u32(u32(s.snap_strings.len))
+	for st in s.snap_strings {
+		w.write_str(st)
+	}
+	w.u32_arr(s.ident_word_offsets)
+	w.u32_arr(s.pool_words)
+	w.u32(s.pool_count)
+	w.u32(s.next_id)
+
+	w.u32(u32(s.list_metas.len))
+	for lm in s.list_metas {
+		w.i32(lm.pos)
+		w.i32(lm.end)
+		w.u32(lm.start)
+		w.u32(lm.len)
+		w.u32(u32(lm.modifier_flags))
+	}
+	w.u32_arr(s.list_nodes)
+	w.u32(u32(s.texts.len))
+	for t in s.texts {
+		w.write_str(t)
+	}
+
+	w.u32(s.sf_root)
+	w.i32_arr(s.line_starts)
+	w.bool(s.line_is_ascii)
+	w.i32(int(s.script_kind))
+	w.u8(u8(s.language_variant))
+	w.bool(s.is_declaration_file)
+	w.i32(s.node_count)
+	w.i32(s.identifier_count)
+	w.bool(s.has_decorated_parameter)
+	w.bool(s.has_enum_declaration)
+	w.i32(s.export_statements)
+	w.bool(s.has_arguments_identifier)
+	w.u32(s.external_module_indicator)
+	w.u32(s.common_js_module_indicator)
+	w.u32_arr(s.identifiers)
+	w.file_refs(s.referenced_files)
+	w.file_refs(s.type_reference_directives)
+	w.file_refs(s.lib_directives)
+	w.u32(u32(s.amd_dependencies.len))
+	for ad in s.amd_dependencies {
+		w.write_str(ad)
+	}
+	w.u32_arr(s.imports)
+	w.u32_arr(s.module_augmentations)
+	w.u32(u32(s.ambient_module_names.len))
+	for am in s.ambient_module_names {
+		w.write_str(am)
+	}
+	w.u32(u32(s.comment_directives.len))
+	for cd in s.comment_directives {
+		w.i32(cd.loc.pos)
+		w.i32(cd.loc.end)
+		w.u8(u8(cd.kind))
+	}
+	w.u32(u32(s.pragmas.len))
+	for pr in s.pragmas {
+		w.write_str(pr.name)
+		w.i32(pr.range.pos)
+		w.i32(pr.range.end)
+		w.u16(u16(pr.kind))
+		w.u32(u32(pr.args.len))
+		for pa in pr.args {
+			w.write_str(pa.name)
+			w.write_str(pa.value)
+			w.i32(pa.range.pos)
+			w.i32(pa.range.end)
+		}
+	}
+	w.bool(s.has_check_js_directive)
+	if s.has_check_js_directive {
+		w.bool(s.check_js_directive.enabled)
+		w.i32(s.check_js_directive.range.pos)
+		w.i32(s.check_js_directive.range.end)
+	}
+	w.diags(s.parse_diagnostics)
+
+	// BoundFile
+	w.u32(u32(s.symbols.len))
+	for sym in s.symbols {
+		w.u32(u32(sym.flags))
+		w.u32(u32(sym.check_flags))
+		w.u32(u32(sym.name_atom))
+		w.u32(sym.value_declaration)
+		w.u32_arr(sym.declarations)
+		w.u32(u32(sym.members))
+		w.u32(u32(sym.exports))
+		w.u32(sym.parent)
+		w.u32(sym.export_symbol)
+	}
+	w.u32(u32(s.symbol_tables.len))
+	for st in s.symbol_tables {
+		w.u32_arr(st.keys)
+		w.u32_arr(st.vals)
+	}
+	w.pairs(s.node_to_symbol)
+	w.pairs(s.node_to_local_symbol)
+	w.pairs(s.node_to_locals)
+	w.pairs(s.node_to_next_container)
+	w.pairs(s.node_to_flow)
+	w.pairs(s.node_to_end_flow)
+	w.pairs(s.node_to_return_flow)
+	w.pairs(s.node_to_fallthrough_flow)
+	w.pairs(s.added_node_flags)
+	w.pairs(s.cleared_node_flags)
+	w.pairs(s.node_to_jsdoc_throws)
+	w.u32(u32(s.flows.len))
+	for fl in s.flows {
+		w.u32(u32(fl.flags))
+		w.u32(fl.node)
+		w.u32(fl.flow_container)
+		w.u32(fl.antecedent)
+		w.u32_arr(fl.antecedents)
+		w.u32(fl.switch_statement)
+		w.i32(fl.clause_start)
+		w.i32(fl.clause_end)
+		w.u32(fl.reduce_target)
+		w.u32_arr(fl.reduce_antecedents)
+	}
+	w.diags(s.bind_diagnostics)
+	w.u32(s.bf_symbol)
+	w.u32(u32(s.bf_locals))
+	w.u32(u32(s.bf_global_exports))
+	w.u32(u32(s.ambient_modules.len))
+	for am in s.ambient_modules {
+		w.write_str(am.name)
+		w.u32(am.node)
+		w.u32(am.symbol)
+	}
+	w.u32(u32(s.pattern_ambient_modules.len))
+	for pam in s.pattern_ambient_modules {
+		w.write_str(pam.pattern.text)
+		w.i32(pam.pattern.star_index)
+		w.u32(pam.symbol)
+	}
+	w.u32_arr(s.bf_module_augmentations)
+	w.u32_arr(s.module_export_symbols)
+	w.u32(u32(s.js_doc_throws.len))
+	for jt in s.js_doc_throws {
+		w.u32(jt.host_node)
+		w.u32(jt.tag_node)
+		w.u32(jt.type_node)
+	}
+	w.u32(s.bf_ext_mod_indicator)
+	w.u32(s.bf_cjs_mod_indicator)
+	w.bool(s.has_expando_assignments)
+	w.u32(u32(s.assignments.len))
+	for a in s.assignments {
+		w.i32(a.pos)
+		w.u32(a.node)
+	}
+	w.u32_arr(s.private_name_classes)
+	w.u32(s.symbol_count)
+	w.u32(s.flow_count)
+	w.u32(s.unreachable_flow)
+
+	return w.buf
+}
+
+struct BinReader {
+	data []u8
+mut:
+	pos int
+}
+
+fn (mut r BinReader) need(n int) ! {
+	if n < 0 || r.pos + n > r.data.len {
+		return error('klib: truncated snapshot')
+	}
+}
+
+fn (mut r BinReader) u8() !u8 {
+	r.need(1)!
+	v := r.data[r.pos]
+	r.pos++
+	return v
+}
+
+fn (mut r BinReader) bool() !bool {
+	return r.u8()! != 0
+}
+
+fn (mut r BinReader) u16() !u16 {
+	r.need(2)!
+	v := u16(r.data[r.pos]) | (u16(r.data[r.pos + 1]) << 8)
+	r.pos += 2
+	return v
+}
+
+fn (mut r BinReader) u32() !u32 {
+	r.need(4)!
+	v := u32(r.data[r.pos]) | (u32(r.data[r.pos + 1]) << 8) | (u32(r.data[r.pos + 2]) << 16) | (u32(r.data[r.pos + 3]) << 24)
+	r.pos += 4
+	return v
+}
+
+fn (mut r BinReader) i32() !i32 {
+	return i32(r.u32()!)
+}
+
+fn (mut r BinReader) u64() !u64 {
+	lo := u64(r.u32()!)
+	hi := u64(r.u32()!)
+	return lo | (hi << 32)
+}
+
+fn (mut r BinReader) read_str() !string {
+	n := int(r.u32()!)
+	r.need(n)!
+	if n == 0 {
+		return ''
+	}
+	s := r.data[r.pos..r.pos + n].bytestr()
+	r.pos += n
+	return s
+}
+
+fn (mut r BinReader) u32_arr() ![]u32 {
+	n := int(r.u32()!)
+	r.need(n * 4)!
+	mut arr := []u32{len: n}
+	if n > 0 {
+		unsafe {
+			C.memcpy(arr.data, &r.data[r.pos], n * 4)
+		}
+		r.pos += n * 4
+	}
+	return arr
+}
+
+fn (mut r BinReader) i32_arr() ![]i32 {
+	n := int(r.u32()!)
+	r.need(n * 4)!
+	mut arr := []i32{len: n}
+	if n > 0 {
+		unsafe {
+			C.memcpy(arr.data, &r.data[r.pos], n * 4)
+		}
+		r.pos += n * 4
+	}
+	return arr
+}
+
+fn (mut r BinReader) pairs() ![]SnapshotPair {
+	n := int(r.u32()!)
+	mut arr := []SnapshotPair{cap: n}
+	for _ in 0 .. n {
+		k := r.u32()!
+		v := r.u32()!
+		arr << SnapshotPair{
+			key: k
+			val: v
+		}
+	}
+	return arr
+}
+
+fn (mut r BinReader) file_refs() ![]ast.FileReference {
+	n := int(r.u32()!)
+	mut refs := []ast.FileReference{cap: n}
+	for _ in 0 .. n {
+		pos := r.i32()!
+		end := r.i32()!
+		fname := r.read_str()!
+		mode := unsafe { ast.ResolutionMode(r.i32()!) }
+		pres := r.bool()!
+		refs << ast.FileReference{
+			range: ast.TextRange{
+				pos: pos
+				end: end
+			}
+			file_name: fname
+			resolution_mode: mode
+			preserve: pres
+		}
+	}
+	return refs
+}
+
+fn (mut r BinReader) diags() ![]diag.Diagnostic {
+	n := int(r.u32()!)
+	mut ds := []diag.Diagnostic{cap: n}
+	for _ in 0 .. n {
+		start := r.i32()!
+		len := r.i32()!
+		code := r.u32()!
+		cat := unsafe { diag.DiagnosticCategory(r.u8()!) }
+		src := r.read_str()!
+		msg := r.read_str()!
+		key := r.read_str()!
+		an := int(r.u32()!)
+		mut args := []string{cap: an}
+		for _ in 0 .. an {
+			args << r.read_str()!
+		}
+		ds << diag.Diagnostic{
+			start: start
+			length: len
+			code: code
+			category: cat
+			source: src
+			message: msg
+			message_key: key
+			message_args: args
+		}
+	}
+	return ds
+}
+
+pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
+	mut r := BinReader{
+		data: data
+	}
+	r.need(4)!
+	if data[0] != klib_magic[0] || data[1] != klib_magic[1] || data[2] != klib_magic[2]
+		|| data[3] != klib_magic[3] {
+		return error('klib: bad magic')
+	}
+	r.pos = 4
+	ver := r.u32()!
+	if ver != klib_version {
+		return error('klib: unsupported version ${ver}')
+	}
+	lib_name := r.read_str()!
+	target := r.i32()!
+	text_len := r.u64()!
+	hash0 := r.u64()!
+	hash1 := r.u64()!
+
+	sn := int(r.u32()!)
+	mut snap_strings := []string{cap: sn}
+	for _ in 0 .. sn {
+		snap_strings << r.read_str()!
+	}
+	ident_word_offsets := r.u32_arr()!
+	pool_words := r.u32_arr()!
+	pool_count := r.u32()!
+	next_id := r.u32()!
+
+	lmn := int(r.u32()!)
+	mut list_metas := []ast.NodeListMeta{cap: lmn}
+	for _ in 0 .. lmn {
+		list_metas << ast.NodeListMeta{
+			pos: r.i32()!
+			end: r.i32()!
+			start: r.u32()!
+			len: r.u32()!
+			modifier_flags: ast.ModifierFlags(r.u32()!)
+		}
+	}
+	list_nodes := r.u32_arr()!
+	tn := int(r.u32()!)
+	mut texts := []string{cap: tn}
+	for _ in 0 .. tn {
+		texts << r.read_str()!
+	}
+
+	sf_root := mem.NodeId(r.u32()!)
+	line_starts := r.i32_arr()!
+	line_is_ascii := r.bool()!
+	script_kind := unsafe { ast.ScriptKind(r.i32()!) }
+	language_variant := unsafe { ast.LanguageVariant(r.u8()!) }
+	is_declaration_file := r.bool()!
+	node_count := r.i32()!
+	identifier_count := r.i32()!
+	has_decorated_parameter := r.bool()!
+	has_enum_declaration := r.bool()!
+	export_statements := r.i32()!
+	has_arguments_identifier := r.bool()!
+	external_module_indicator := r.u32()!
+	common_js_module_indicator := r.u32()!
+	identifiers := r.u32_arr()!
+	referenced_files := r.file_refs()!
+	type_reference_directives := r.file_refs()!
+	lib_directives := r.file_refs()!
+	adn := int(r.u32()!)
+	mut amd_deps := []string{cap: adn}
+	for _ in 0 .. adn {
+		amd_deps << r.read_str()!
+	}
+	imports := r.u32_arr()!
+	module_augmentations := r.u32_arr()!
+	amn := int(r.u32()!)
+	mut ambient_module_names := []string{cap: amn}
+	for _ in 0 .. amn {
+		ambient_module_names << r.read_str()!
+	}
+	cdn := int(r.u32()!)
+	mut comment_directives := []ast.CommentDirective{cap: cdn}
+	for _ in 0 .. cdn {
+		comment_directives << ast.CommentDirective{
+			loc: ast.TextRange{
+				pos: r.i32()!
+				end: r.i32()!
+			}
+			kind: unsafe { ast.CommentDirectiveKind(r.u8()!) }
+		}
+	}
+	prn := int(r.u32()!)
+	mut pragmas := []ast.Pragma{cap: prn}
+	for _ in 0 .. prn {
+		pname := r.read_str()!
+		ppos := r.i32()!
+		pend := r.i32()!
+		pkind := unsafe { ast.SyntaxKind(r.u16()!) }
+		pan := int(r.u32()!)
+		mut pargs := []ast.PragmaArgument{cap: pan}
+		for _ in 0 .. pan {
+			pargs << ast.PragmaArgument{
+				name: r.read_str()!
+				value: r.read_str()!
+				range: ast.TextRange{
+					pos: r.i32()!
+					end: r.i32()!
+				}
+			}
+		}
+		pragmas << ast.Pragma{
+			name: pname
+			args: pargs
+			range: ast.TextRange{
+				pos: ppos
+				end: pend
+			}
+			kind: pkind
+		}
+	}
+	has_check_js := r.bool()!
+	mut check_js := ast.CheckJsDirective{}
+	if has_check_js {
+		check_js = ast.CheckJsDirective{
+			enabled: r.bool()!
+			range: ast.TextRange{
+				pos: r.i32()!
+				end: r.i32()!
+			}
+		}
+	}
+	parse_diagnostics := r.diags()!
+
+	sym_n := int(r.u32()!)
+	mut symbols := []binder.SymbolData{cap: sym_n}
+	for _ in 0 .. sym_n {
+		symbols << binder.SymbolData{
+			flags: binder.SymbolFlags(r.u32()!)
+			check_flags: binder.CheckFlags(r.u32()!)
+			name_atom: mem.AtomId(r.u32()!)
+			value_declaration: mem.NodeId(r.u32()!)
+			declarations: r.u32_arr()!
+			members: binder.SymbolTableId(r.u32()!)
+			exports: binder.SymbolTableId(r.u32()!)
+			parent: mem.SymbolId(r.u32()!)
+			export_symbol: mem.SymbolId(r.u32()!)
+		}
+	}
+	tbl_n := int(r.u32()!)
+	mut symbol_tables := []SnapshotSymbolTable{cap: tbl_n}
+	for _ in 0 .. tbl_n {
+		symbol_tables << SnapshotSymbolTable{
+			keys: r.u32_arr()!
+			vals: r.u32_arr()!
+		}
+	}
+
+	node_to_symbol := r.pairs()!
+	node_to_local_symbol := r.pairs()!
+	node_to_locals := r.pairs()!
+	node_to_next_container := r.pairs()!
+	node_to_flow := r.pairs()!
+	node_to_end_flow := r.pairs()!
+	node_to_return_flow := r.pairs()!
+	node_to_fallthrough_flow := r.pairs()!
+	added_node_flags := r.pairs()!
+	cleared_node_flags := r.pairs()!
+	node_to_jsdoc_throws := r.pairs()!
+
+	fl_n := int(r.u32()!)
+	mut flows := []binder.FlowNode{cap: fl_n}
+	for _ in 0 .. fl_n {
+		flows << binder.FlowNode{
+			flags: binder.FlowFlags(r.u32()!)
+			node: mem.NodeId(r.u32()!)
+			flow_container: mem.NodeId(r.u32()!)
+			antecedent: mem.FlowId(r.u32()!)
+			antecedents: r.u32_arr()!
+			switch_statement: mem.NodeId(r.u32()!)
+			clause_start: r.i32()!
+			clause_end: r.i32()!
+			reduce_target: mem.FlowId(r.u32()!)
+			reduce_antecedents: r.u32_arr()!
+		}
+	}
+	bind_diagnostics := r.diags()!
+	bf_symbol := r.u32()!
+	bf_locals := binder.SymbolTableId(r.u32()!)
+	bf_global_exports := binder.SymbolTableId(r.u32()!)
+
+	am_info_n := int(r.u32()!)
+	mut ambient_modules := []binder.AmbientModuleInfo{cap: am_info_n}
+	for _ in 0 .. am_info_n {
+		ambient_modules << binder.AmbientModuleInfo{
+			name: r.read_str()!
+			node: r.u32()!
+			symbol: r.u32()!
+		}
+	}
+	pam_n := int(r.u32()!)
+	mut pattern_ambient_modules := []binder.PatternAmbientModule{cap: pam_n}
+	for _ in 0 .. pam_n {
+		pattern_ambient_modules << binder.PatternAmbientModule{
+			pattern: tsmod.Pattern{
+				text: r.read_str()!
+				star_index: r.i32()!
+			}
+			symbol: r.u32()!
+		}
+	}
+	bf_module_augmentations := r.u32_arr()!
+	module_export_symbols := r.u32_arr()!
+	jt_n := int(r.u32()!)
+	mut js_doc_throws := []binder.JSDocThrowsInfo{cap: jt_n}
+	for _ in 0 .. jt_n {
+		js_doc_throws << binder.JSDocThrowsInfo{
+			host_node: r.u32()!
+			tag_node: r.u32()!
+			type_node: r.u32()!
+		}
+	}
+	bf_ext_mod_indicator := r.u32()!
+	bf_cjs_mod_indicator := r.u32()!
+	has_expando_assignments := r.bool()!
+	asgn_n := int(r.u32()!)
+	mut assignments := []binder.AssignmentInfo{cap: asgn_n}
+	for _ in 0 .. asgn_n {
+		assignments << binder.AssignmentInfo{
+			pos: r.i32()!
+			node: r.u32()!
+		}
+	}
+	private_name_classes := r.u32_arr()!
+	symbol_count := r.u32()!
+	flow_count := r.u32()!
+	unreachable_flow := r.u32()!
+
+	return &LibSnapshot{
+		lib_name: lib_name
+		target: target
+		text_len: text_len
+		hash0: hash0
+		hash1: hash1
+		snap_strings: snap_strings
+		ident_word_offsets: ident_word_offsets
+		pool_words: pool_words
+		pool_count: pool_count
+		next_id: next_id
+		list_metas: list_metas
+		list_nodes: list_nodes
+		texts: texts
+		sf_root: sf_root
+		line_starts: line_starts
+		line_is_ascii: line_is_ascii
+		script_kind: script_kind
+		language_variant: language_variant
+		is_declaration_file: is_declaration_file
+		node_count: node_count
+		identifier_count: identifier_count
+		has_decorated_parameter: has_decorated_parameter
+		has_enum_declaration: has_enum_declaration
+		export_statements: export_statements
+		has_arguments_identifier: has_arguments_identifier
+		external_module_indicator: external_module_indicator
+		common_js_module_indicator: common_js_module_indicator
+		identifiers: identifiers
+		referenced_files: referenced_files
+		type_reference_directives: type_reference_directives
+		lib_directives: lib_directives
+		amd_dependencies: amd_deps
+		imports: imports
+		module_augmentations: module_augmentations
+		ambient_module_names: ambient_module_names
+		comment_directives: comment_directives
+		pragmas: pragmas
+		has_check_js_directive: has_check_js
+		check_js_directive: check_js
+		parse_diagnostics: parse_diagnostics
+		symbols: symbols
+		symbol_tables: symbol_tables
+		node_to_symbol: node_to_symbol
+		node_to_local_symbol: node_to_local_symbol
+		node_to_locals: node_to_locals
+		node_to_next_container: node_to_next_container
+		node_to_flow: node_to_flow
+		node_to_end_flow: node_to_end_flow
+		node_to_return_flow: node_to_return_flow
+		node_to_fallthrough_flow: node_to_fallthrough_flow
+		added_node_flags: added_node_flags
+		cleared_node_flags: cleared_node_flags
+		node_to_jsdoc_throws: node_to_jsdoc_throws
+		flows: flows
+		bind_diagnostics: bind_diagnostics
+		bf_symbol: bf_symbol
+		bf_locals: bf_locals
+		bf_global_exports: bf_global_exports
+		ambient_modules: ambient_modules
+		pattern_ambient_modules: pattern_ambient_modules
+		bf_module_augmentations: bf_module_augmentations
+		module_export_symbols: module_export_symbols
+		js_doc_throws: js_doc_throws
+		bf_ext_mod_indicator: bf_ext_mod_indicator
+		bf_cjs_mod_indicator: bf_cjs_mod_indicator
+		has_expando_assignments: has_expando_assignments
+		assignments: assignments
+		private_name_classes: private_name_classes
+		symbol_count: symbol_count
+		flow_count: flow_count
+		unreachable_flow: unreachable_flow
+	}
+}
