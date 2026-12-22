@@ -1,0 +1,860 @@
+module module
+
+import fs
+import strconv
+import sync
+
+pub const ts_version_string = '7.2.0'
+pub const ts_version_major_minor = '7.2'
+
+// ============================================================================
+// Pure-V Semver Version & Range Matcher (TS7 typesVersions & types@<range>)
+// ============================================================================
+
+pub struct SemverVersion {
+pub:
+	major      u32
+	minor      u32
+	patch      u32
+	prerelease []string
+	build      []string
+}
+
+pub fn (v SemverVersion) str() string {
+	mut base := '${v.major}.${v.minor}.${v.patch}'
+	if v.prerelease.len > 0 {
+		base += '-' + v.prerelease.join('.')
+	}
+	if v.build.len > 0 {
+		base += '+' + v.build.join('.')
+	}
+	return base
+}
+
+pub fn (v SemverVersion) increment_major() SemverVersion {
+	return SemverVersion{
+		major: v.major + 1
+	}
+}
+
+pub fn (v SemverVersion) increment_minor() SemverVersion {
+	return SemverVersion{
+		major: v.major
+		minor: v.minor + 1
+	}
+}
+
+pub fn (v SemverVersion) increment_patch() SemverVersion {
+	return SemverVersion{
+		major: v.major
+		minor: v.minor
+		patch: v.patch + 1
+	}
+}
+
+pub fn (a SemverVersion) compare(b SemverVersion) int {
+	if a.major != b.major {
+		return if a.major < b.major { -1 } else { 1 }
+	}
+	if a.minor != b.minor {
+		return if a.minor < b.minor { -1 } else { 1 }
+	}
+	if a.patch != b.patch {
+		return if a.patch < b.patch { -1 } else { 1 }
+	}
+	return compare_prerelease_list(a.prerelease, b.prerelease)
+}
+
+fn compare_prerelease_list(left []string, right []string) int {
+	if left.len == 0 && right.len == 0 {
+		return 0
+	}
+	if left.len == 0 {
+		return 1
+	}
+	if right.len == 0 {
+		return -1
+	}
+	n := if left.len < right.len { left.len } else { right.len }
+	for i in 0 .. n {
+		c := compare_prerelease_id(left[i], right[i])
+		if c != 0 {
+			return c
+		}
+	}
+	if left.len < right.len {
+		return -1
+	}
+	if left.len > right.len {
+		return 1
+	}
+	return 0
+}
+
+fn is_numeric_ident(s string) bool {
+	if s.len == 0 {
+		return false
+	}
+	if s.len > 1 && s[0] == `0` {
+		return false
+	}
+	for i in 0 .. s.len {
+		if s[i] < `0` || s[i] > `9` {
+			return false
+		}
+	}
+	return true
+}
+
+fn compare_prerelease_id(left string, right string) int {
+	if left == right {
+		return 0
+	}
+	ln := is_numeric_ident(left)
+	rn := is_numeric_ident(right)
+	if ln && rn {
+		lv := strconv.atoi(left) or { 0 }
+		rv := strconv.atoi(right) or { 0 }
+		if lv < rv {
+			return -1
+		}
+		if lv > rv {
+			return 1
+		}
+		return 0
+	}
+	if ln {
+		return -1
+	}
+	if rn {
+		return 1
+	}
+	return if left < right { -1 } else { 1 }
+}
+
+struct PartialVersion {
+	version   SemverVersion
+	major_str string
+	minor_str string
+	patch_str string
+}
+
+fn is_wildcard_str(s string) bool {
+	return s == '*' || s == 'x' || s == 'X'
+}
+
+fn parse_uint_component(s string) ?u32 {
+	if s.len == 0 {
+		return none
+	}
+	if s.len > 1 && s[0] == `0` {
+		return none
+	}
+	for i in 0 .. s.len {
+		if s[i] < `0` || s[i] > `9` {
+			return none
+		}
+	}
+	v := strconv.atoi(s) or { return none }
+	if v < 0 {
+		return none
+	}
+	return u32(v)
+}
+
+fn parse_partial_version(text string) ?PartialVersion {
+	if text.len == 0 {
+		return none
+	}
+	mut main_part := text
+	mut prerelease := []string{}
+	mut build := []string{}
+
+	if plus_idx := main_part.index('+') {
+		build_str := main_part[plus_idx + 1..]
+		if build_str.len == 0 {
+			return none
+		}
+		build = build_str.split('.')
+		main_part = main_part[..plus_idx]
+	}
+	if dash_idx := main_part.index('-') {
+		pre_str := main_part[dash_idx + 1..]
+		if pre_str.len == 0 {
+			return none
+		}
+		prerelease = pre_str.split('.')
+		main_part = main_part[..dash_idx]
+	}
+
+	parts := main_part.split('.')
+	if parts.len < 1 || parts.len > 3 {
+		return none
+	}
+	major_str := parts[0]
+	minor_str := if parts.len >= 2 { parts[1] } else { '*' }
+	patch_str := if parts.len >= 3 { parts[2] } else { '*' }
+
+	mut maj := u32(0)
+	mut min := u32(0)
+	mut pat := u32(0)
+	if !is_wildcard_str(major_str) {
+		maj = parse_uint_component(major_str) or { return none }
+		if !is_wildcard_str(minor_str) {
+			min = parse_uint_component(minor_str) or { return none }
+			if !is_wildcard_str(patch_str) {
+				pat = parse_uint_component(patch_str) or { return none }
+			}
+		}
+	}
+
+	return PartialVersion{
+		version: SemverVersion{
+			major: maj
+			minor: min
+			patch: pat
+			prerelease: prerelease
+			build: build
+		}
+		major_str: major_str
+		minor_str: minor_str
+		patch_str: patch_str
+	}
+}
+
+pub fn try_parse_version(text string) ?SemverVersion {
+	p := parse_partial_version(text.trim_space()) or { return none }
+	if is_wildcard_str(p.major_str) || is_wildcard_str(p.minor_str) || is_wildcard_str(p.patch_str) {
+		// Allow X or X.Y as X.0.0 / X.Y.0 if no wildcard chars
+		if p.major_str == '*' || p.major_str == 'x' || p.major_str == 'X' {
+			return none
+		}
+		if p.minor_str == 'x' || p.minor_str == 'X' || p.patch_str == 'x' || p.patch_str == 'X' {
+			return none
+		}
+	}
+	return p.version
+}
+
+enum ComparatorOp as u8 {
+	lt
+	le
+	eq
+	ge
+	gt
+}
+
+struct VersionComparator {
+	op      ComparatorOp
+	operand SemverVersion
+}
+
+pub struct SemverRange {
+	alternatives [][]VersionComparator
+}
+
+pub fn (r &SemverRange) test(ver SemverVersion) bool {
+	if r.alternatives.len == 0 {
+		return true
+	}
+	for alt in r.alternatives {
+		mut ok := true
+		for comp in alt {
+			c := ver.compare(comp.operand)
+			matched := match comp.op {
+				.lt { c < 0 }
+				.le { c <= 0 }
+				.eq { c == 0 }
+				.ge { c >= 0 }
+				.gt { c > 0 }
+			}
+			if !matched {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn try_parse_version_range(text string) ?SemverRange {
+	trimmed := text.trim_space()
+	or_parts := trimmed.split('||')
+	mut alternatives := [][]VersionComparator{}
+	for part in or_parts {
+		r := part.trim_space()
+		if r == '' {
+			continue
+		}
+		mut comps := []VersionComparator{}
+		if hy := r.index(' - ') {
+			left := r[..hy].trim_space()
+			right := r[hy + 3..].trim_space()
+			parsed_hy := parse_hyphen_range(left, right) or { return none }
+			comps << parsed_hy
+		} else {
+			tokens := split_whitespace(r)
+			for tok in tokens {
+				op, ver_str := split_range_op(tok)
+				parsed := parse_comparator(op, ver_str) or { return none }
+				comps << parsed
+			}
+		}
+		alternatives << comps
+	}
+	return SemverRange{
+		alternatives: alternatives
+	}
+}
+
+fn split_whitespace(s string) []string {
+	mut out := []string{}
+	mut start := -1
+	for i in 0 .. s.len {
+		is_ws := s[i] == ` ` || s[i] == `\t` || s[i] == `\n` || s[i] == `\r`
+		if is_ws {
+			if start >= 0 {
+				out << s[start..i]
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		out << s[start..]
+	}
+	return out
+}
+
+fn split_range_op(tok string) (string, string) {
+	if tok.starts_with('<=') || tok.starts_with('>=') {
+		return tok[..2], tok[2..].trim_space()
+	}
+	if tok.len > 0 && (tok[0] == `<` || tok[0] == `>` || tok[0] == `=` || tok[0] == `~`
+		|| tok[0] == `^`) {
+		return tok[..1], tok[1..].trim_space()
+	}
+	return '', tok
+}
+
+fn parse_hyphen_range(left string, right string) ?[]VersionComparator {
+	lr := parse_partial_version(left) or { return none }
+	rr := parse_partial_version(right) or { return none }
+	mut comps := []VersionComparator{}
+	if !is_wildcard_str(lr.major_str) {
+		comps << VersionComparator{
+			op: .ge
+			operand: lr.version
+		}
+	}
+	if !is_wildcard_str(rr.major_str) {
+		if is_wildcard_str(rr.minor_str) {
+			comps << VersionComparator{
+				op: .lt
+				operand: rr.version.increment_major()
+			}
+		} else if is_wildcard_str(rr.patch_str) {
+			comps << VersionComparator{
+				op: .lt
+				operand: rr.version.increment_minor()
+			}
+		} else {
+			comps << VersionComparator{
+				op: .le
+				operand: rr.version
+			}
+		}
+	}
+	return comps
+}
+
+fn parse_comparator(op string, ver_str string) ?[]VersionComparator {
+	p := parse_partial_version(ver_str) or { return none }
+	mut res := []VersionComparator{}
+	if is_wildcard_str(p.major_str) {
+		if op == '<' || op == '>' {
+			res << VersionComparator{
+				op: .lt
+				operand: SemverVersion{
+					prerelease: ['0']
+				}
+			}
+		}
+		return res
+	}
+	match op {
+		'~' {
+			second := if is_wildcard_str(p.minor_str) {
+				p.version.increment_major()
+			} else {
+				p.version.increment_minor()
+			}
+			res << VersionComparator{.ge, p.version}
+			res << VersionComparator{.lt, second}
+		}
+		'^' {
+			second := if p.version.major > 0 || is_wildcard_str(p.minor_str) {
+				p.version.increment_major()
+			} else if p.version.minor > 0 || is_wildcard_str(p.patch_str) {
+				p.version.increment_minor()
+			} else {
+				p.version.increment_patch()
+			}
+			res << VersionComparator{.ge, p.version}
+			res << VersionComparator{.lt, second}
+		}
+		'<', '>=' {
+			mut v := p.version
+			if is_wildcard_str(p.minor_str) || is_wildcard_str(p.patch_str) {
+				v = SemverVersion{
+					major: v.major
+					minor: v.minor
+					patch: v.patch
+					prerelease: ['0']
+					build: v.build
+				}
+			}
+			res << VersionComparator{if op == '<' { ComparatorOp.lt } else { ComparatorOp.ge }, v}
+		}
+		'<=', '>' {
+			mut v := p.version
+			mut final_op := if op == '<=' { ComparatorOp.le } else { ComparatorOp.gt }
+			if is_wildcard_str(p.minor_str) {
+				final_op = if op == '<=' { ComparatorOp.lt } else { ComparatorOp.ge }
+				inc := v.increment_major()
+				v = SemverVersion{
+					major: inc.major
+					prerelease: ['0']
+				}
+			} else if is_wildcard_str(p.patch_str) {
+				final_op = if op == '<=' { ComparatorOp.lt } else { ComparatorOp.ge }
+				inc := v.increment_minor()
+				v = SemverVersion{
+					major: inc.major
+					minor: inc.minor
+					prerelease: ['0']
+				}
+			}
+			res << VersionComparator{final_op, v}
+		}
+		'=', '' {
+			if is_wildcard_str(p.minor_str) || is_wildcard_str(p.patch_str) {
+				first := SemverVersion{
+					major: p.version.major
+					minor: p.version.minor
+					patch: p.version.patch
+					prerelease: ['0']
+				}
+				inc := if is_wildcard_str(p.minor_str) {
+					p.version.increment_major()
+				} else {
+					p.version.increment_minor()
+				}
+				second := SemverVersion{
+					major: inc.major
+					minor: inc.minor
+					patch: inc.patch
+					prerelease: ['0']
+				}
+				res << VersionComparator{.ge, first}
+				res << VersionComparator{.lt, second}
+			} else {
+				res << VersionComparator{.eq, p.version}
+			}
+		}
+		else {
+			return none
+		}
+	}
+	return res
+}
+
+pub fn get_ts_semver_version() SemverVersion {
+	return SemverVersion{
+		major: 7
+		minor: 2
+		patch: 0
+	}
+}
+
+// ============================================================================
+// Package.json Field Types & Exports/Imports
+// ============================================================================
+
+pub struct ExpectedString {
+pub mut:
+	present     bool
+	is_null     bool
+	valid       bool
+	actual_type string
+	value       string
+}
+
+pub fn (e &ExpectedString) get_value() (string, bool) {
+	return e.value, e.valid
+}
+
+pub struct ExpectedStringMap {
+pub mut:
+	present     bool
+	is_null     bool
+	valid       bool
+	actual_type string
+	value       map[string]string
+}
+
+pub fn (e &ExpectedStringMap) get_value() (map[string]string, bool) {
+	return e.value, e.valid
+}
+
+pub enum ExportsObjectKind as u8 {
+	unknown
+	subpaths
+	conditions
+	imports
+	invalid
+}
+
+pub fn classify_exports_or_imports(v &JsonValue) ExportsObjectKind {
+	if v.kind != .object_kind {
+		return .unknown
+	}
+	if v.properties.len == 0 {
+		return .conditions
+	}
+	mut seen_dot := false
+	mut seen_hash := false
+	mut seen_other := false
+	for prop in v.properties {
+		k := prop.key
+		if k.len > 0 {
+			if k[0] == `.` {
+				seen_dot = true
+			} else if k[0] == `#` {
+				seen_hash = true
+			} else {
+				seen_other = true
+			}
+			if seen_other && (seen_dot || seen_hash) {
+				return .invalid
+			}
+		}
+	}
+	if seen_dot {
+		return .subpaths
+	}
+	if seen_hash {
+		return .imports
+	}
+	return .conditions
+}
+
+pub struct VersionPaths {
+pub mut:
+	version string
+	paths   OrderedPaths
+	exists  bool
+}
+
+pub struct PackageJsonFields {
+pub mut:
+	name                  ExpectedString
+	version               ExpectedString
+	pkg_type              ExpectedString
+	tsconfig              ExpectedString
+	main                  ExpectedString
+	module_field          ExpectedString
+	types                 ExpectedString
+	typings               ExpectedString
+	side_effects          JsonValue
+	types_versions        JsonValue
+	imports               JsonValue
+	exports               JsonValue
+	dependencies          ExpectedStringMap
+	dev_dependencies      ExpectedStringMap
+	peer_dependencies     ExpectedStringMap
+	optional_dependencies ExpectedStringMap
+}
+
+pub fn (df &PackageJsonFields) has_dependency(name string) bool {
+	if df.dependencies.valid && name in df.dependencies.value {
+		return true
+	}
+	if df.dev_dependencies.valid && name in df.dev_dependencies.value {
+		return true
+	}
+	if df.peer_dependencies.valid && name in df.peer_dependencies.value {
+		return true
+	}
+	if df.optional_dependencies.valid && name in df.optional_dependencies.value {
+		return true
+	}
+	return false
+}
+
+@[heap]
+pub struct PackageJson {
+pub mut:
+	fields               PackageJsonFields
+	parseable            bool
+	version_paths_loaded bool
+	version_paths        VersionPaths
+	version_traces       []TraceEntry
+	mu                   sync.Mutex
+}
+
+pub fn (mut p PackageJson) get_version_paths(mut trace_out []TraceEntry, record_trace bool) VersionPaths {
+	p.mu.lock()
+	if !p.version_paths_loaded {
+		p.version_paths_loaded = true
+		p.compute_version_paths()
+	}
+	vp := p.version_paths
+	traces := p.version_traces.clone()
+	p.mu.unlock()
+
+	if record_trace {
+		for t in traces {
+			trace_out << t
+		}
+	}
+	return vp
+}
+
+fn (mut p PackageJson) compute_version_paths() {
+	tv := p.fields.types_versions
+	if tv.kind == .not_present {
+		p.version_traces << TraceEntry{
+			code: 6244 // package.json does not have a '{0}' field
+			args: ['typesVersions']
+		}
+		return
+	}
+	if tv.kind != .object_kind {
+		p.version_traces << TraceEntry{
+			code: 6105 // Expected type of '{0}' field in 'package.json' to be '{1}', got '{2}'
+			args: ['typesVersions', 'object', tv.kind.str()]
+		}
+		return
+	}
+	p.version_traces << TraceEntry{
+		code: 6260
+		args: ['typesVersions']
+	}
+	ts_ver := get_ts_semver_version()
+	for prop in tv.properties {
+		key := prop.key
+		val := prop.value
+		key_range := try_parse_version_range(key) or {
+			p.version_traces << TraceEntry{
+				code: 6261
+				args: [key]
+			}
+			continue
+		}
+		if key_range.test(ts_ver) {
+			if val.kind != .object_kind {
+				p.version_traces << TraceEntry{
+					code: 6105
+					args: ["typesVersions['${key}']", 'object', val.kind.str()]
+				}
+				return
+			}
+			mut op := OrderedPaths{}
+			for entry in val.properties {
+				if entry.value.kind != .array_kind {
+					continue
+				}
+				mut subs := []string{cap: entry.value.elements.len}
+				for elem in entry.value.elements {
+					if elem.kind == .string_kind {
+						subs << elem.str_val
+					}
+				}
+				op.set(entry.key, subs)
+			}
+			p.version_paths = VersionPaths{
+				version: key
+				paths: op
+				exists: true
+			}
+			return
+		}
+	}
+	p.version_traces << TraceEntry{
+		code: 6262
+		args: [ts_version_major_minor]
+	}
+}
+
+pub fn parse_package_json(data string) (PackageJsonFields, bool) {
+	parsed := parse_strict_json(data, 'package.json')
+	if parsed.has_errors() || parsed.root.kind != .object_kind {
+		return PackageJsonFields{}, false
+	}
+	mut fields := PackageJsonFields{}
+	for prop in parsed.root.properties {
+		match prop.key {
+			'name' { fields.name = parse_expected_string(prop.value) }
+			'version' { fields.version = parse_expected_string(prop.value) }
+			'type' { fields.pkg_type = parse_expected_string(prop.value) }
+			'tsconfig' { fields.tsconfig = parse_expected_string(prop.value) }
+			'main' { fields.main = parse_expected_string(prop.value) }
+			'module' { fields.module_field = parse_expected_string(prop.value) }
+			'types' { fields.types = parse_expected_string(prop.value) }
+			'typings' { fields.typings = parse_expected_string(prop.value) }
+			'sideEffects' { fields.side_effects = prop.value }
+			'typesVersions' { fields.types_versions = prop.value }
+			'imports' { fields.imports = prop.value }
+			'exports' { fields.exports = prop.value }
+			'dependencies' { fields.dependencies = parse_expected_string_map(prop.value) }
+			'devDependencies' { fields.dev_dependencies = parse_expected_string_map(prop.value) }
+			'peerDependencies' { fields.peer_dependencies = parse_expected_string_map(prop.value) }
+			'optionalDependencies' { fields.optional_dependencies = parse_expected_string_map(prop.value) }
+			else {}
+		}
+	}
+	return fields, true
+}
+
+fn parse_expected_string(v JsonValue) ExpectedString {
+	if v.kind == .not_present {
+		return ExpectedString{}
+	}
+	if v.kind == .null_kind {
+		return ExpectedString{
+			present: true
+			is_null: true
+			valid: false
+			actual_type: 'null'
+		}
+	}
+	if v.kind == .string_kind {
+		return ExpectedString{
+			present: true
+			valid: true
+			actual_type: 'string'
+			value: v.str_val
+		}
+	}
+	return ExpectedString{
+		present: true
+		valid: false
+		actual_type: v.kind.str()
+	}
+}
+
+fn parse_expected_string_map(v JsonValue) ExpectedStringMap {
+	if v.kind == .not_present {
+		return ExpectedStringMap{}
+	}
+	if v.kind == .null_kind {
+		return ExpectedStringMap{
+			present: true
+			is_null: true
+			valid: false
+			actual_type: 'null'
+		}
+	}
+	if v.kind == .object_kind {
+		mut m := map[string]string{}
+		for prop in v.properties {
+			if prop.value.kind == .string_kind {
+				m[prop.key] = prop.value.str_val
+			}
+		}
+		return ExpectedStringMap{
+			present: true
+			valid: true
+			actual_type: 'object'
+			value: m
+		}
+	}
+	return ExpectedStringMap{
+		present: true
+		valid: false
+		actual_type: v.kind.str()
+	}
+}
+
+// ============================================================================
+// Thread-Safe PackageJsonCache
+// ============================================================================
+
+@[heap]
+pub struct InfoCacheEntry {
+pub mut:
+	package_directory string
+	directory_exists  bool
+	contents          ?&PackageJson
+}
+
+pub fn (e &InfoCacheEntry) exists() bool {
+	if _ := e.contents {
+		return true
+	}
+	return false
+}
+
+pub fn (e &InfoCacheEntry) with_package_directory(pkg_dir string) &InfoCacheEntry {
+	if e.package_directory == pkg_dir {
+		return unsafe { e }
+	}
+	return &InfoCacheEntry{
+		package_directory: pkg_dir
+		directory_exists: e.directory_exists
+		contents: e.contents
+	}
+}
+
+@[heap]
+pub struct PackageJsonCache {
+pub:
+	current_directory             string
+	use_case_sensitive_file_names bool
+mut:
+	mu    sync.RwMutex
+	cache map[string]&InfoCacheEntry
+}
+
+pub fn new_package_json_cache(current_dir string, use_case_sensitive bool) &PackageJsonCache {
+	return &PackageJsonCache{
+		current_directory: current_dir
+		use_case_sensitive_file_names: use_case_sensitive
+	}
+}
+
+pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
+	key := fs.to_path(package_json_path, c.current_directory, c.use_case_sensitive_file_names)
+	c.mu.rlock()
+	defer {
+		c.mu.runlock()
+	}
+	if entry := c.cache[key] {
+		return entry
+	}
+	return none
+}
+
+pub fn (mut c PackageJsonCache) set(package_json_path string, info &InfoCacheEntry) &InfoCacheEntry {
+	key := fs.to_path(package_json_path, c.current_directory, c.use_case_sensitive_file_names)
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	if existing := c.cache[key] {
+		return existing
+	}
+	c.cache[key] = info
+	return info
+}
+
+pub fn (mut c PackageJsonCache) clear() {
+	c.mu.lock()
+	c.cache.clear()
+	c.mu.unlock()
+}

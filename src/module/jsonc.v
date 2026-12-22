@@ -1,0 +1,924 @@
+module module
+
+import diag
+import mem
+import strconv
+
+pub enum JsonKind as u8 {
+	not_present = 0
+	null_kind   = 1
+	bool_kind   = 2
+	number_kind = 3
+	string_kind = 4
+	array_kind  = 5
+	object_kind = 6
+}
+
+pub fn (k JsonKind) str() string {
+	return match k {
+		.not_present { 'undefined' }
+		.null_kind { 'null' }
+		.bool_kind { 'boolean' }
+		.number_kind { 'number' }
+		.string_kind { 'string' }
+		.array_kind { 'array' }
+		.object_kind { 'object' }
+	}
+}
+
+pub struct JsonProperty {
+pub mut:
+	key     string
+	key_pos i32
+	key_end i32
+	value   JsonValue
+}
+
+pub struct JsonValue {
+pub mut:
+	kind       JsonKind = .not_present
+	pos        i32
+	end        i32
+	bool_val   bool
+	num_val    f64
+	str_val    string
+	elements   []JsonValue
+	properties []JsonProperty
+}
+
+pub fn (v &JsonValue) is_present() bool {
+	return v.kind != .not_present
+}
+
+pub fn (v &JsonValue) is_null() bool {
+	return v.kind == .null_kind
+}
+
+pub fn (v &JsonValue) is_falsy() bool {
+	return match v.kind {
+		.not_present, .null_kind { true }
+		.bool_kind { !v.bool_val }
+		.number_kind { v.num_val == 0.0 }
+		.string_kind { v.str_val.len == 0 }
+		else { false }
+	}
+}
+
+pub fn (v &JsonValue) get(key string) ?JsonValue {
+	if v.kind != .object_kind {
+		return none
+	}
+	for i := v.properties.len - 1; i >= 0; i-- {
+		if v.properties[i].key == key {
+			return v.properties[i].value
+		}
+	}
+	return none
+}
+
+pub fn (v &JsonValue) get_prop(key string) ?JsonProperty {
+	if v.kind != .object_kind {
+		return none
+	}
+	for i := v.properties.len - 1; i >= 0; i-- {
+		if v.properties[i].key == key {
+			return v.properties[i]
+		}
+	}
+	return none
+}
+
+pub fn (v &JsonValue) has(key string) bool {
+	if v.kind != .object_kind {
+		return false
+	}
+	for p in v.properties {
+		if p.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (mut v JsonValue) set_prop(key string, val JsonValue) {
+	if v.kind != .object_kind {
+		v.kind = .object_kind
+	}
+	for i in 0 .. v.properties.len {
+		if v.properties[i].key == key {
+			v.properties[i].value = val
+			return
+		}
+	}
+	v.properties << JsonProperty{
+		key: key
+		value: val
+	}
+}
+
+pub fn (v &JsonValue) as_string() string {
+	if v.kind == .string_kind {
+		return v.str_val
+	}
+	return ''
+}
+
+pub fn (v &JsonValue) as_bool() bool {
+	if v.kind == .bool_kind {
+		return v.bool_val
+	}
+	return false
+}
+
+pub fn (v &JsonValue) as_number() f64 {
+	if v.kind == .number_kind {
+		return v.num_val
+	}
+	return 0.0
+}
+
+pub fn (v &JsonValue) as_array() []JsonValue {
+	if v.kind == .array_kind {
+		return v.elements
+	}
+	return []JsonValue{}
+}
+
+pub fn (v &JsonValue) as_properties() []JsonProperty {
+	if v.kind == .object_kind {
+		return v.properties
+	}
+	return []JsonProperty{}
+}
+
+pub fn (v &JsonValue) stringify() string {
+	mut out := []u8{cap: 64}
+	v.write_json(mut out)
+	return out.bytestr()
+}
+
+fn (v &JsonValue) write_json(mut out []u8) {
+	match v.kind {
+		.not_present, .null_kind {
+			append_str(mut out, 'null')
+		}
+		.bool_kind {
+			if v.bool_val {
+				append_str(mut out, 'true')
+			} else {
+				append_str(mut out, 'false')
+			}
+		}
+		.number_kind {
+			append_str(mut out, '${v.num_val}')
+		}
+		.string_kind {
+			write_json_string(mut out, v.str_val)
+		}
+		.array_kind {
+			out << `[`
+			for i, elem in v.elements {
+				if i > 0 {
+					out << `,`
+				}
+				elem.write_json(mut out)
+			}
+			out << `]`
+		}
+		.object_kind {
+			out << `{`
+			for i, prop in v.properties {
+				if i > 0 {
+					out << `,`
+				}
+				write_json_string(mut out, prop.key)
+				out << `:`
+				prop.value.write_json(mut out)
+			}
+			out << `}`
+		}
+	}
+}
+
+fn append_str(mut out []u8, s string) {
+	for i in 0 .. s.len {
+		out << s[i]
+	}
+}
+
+fn write_json_string(mut out []u8, s string) {
+	out << `"`
+	for i in 0 .. s.len {
+		c := s[i]
+		match c {
+			`"` {
+				out << `\\`
+				out << `"`
+			}
+			`\\` {
+				out << `\\`
+				out << `\\`
+			}
+			`\b` {
+				out << `\\`
+				out << `b`
+			}
+			`\f` {
+				out << `\\`
+				out << `f`
+			}
+			`\n` {
+				out << `\\`
+				out << `n`
+			}
+			`\r` {
+				out << `\\`
+				out << `r`
+			}
+			`\t` {
+				out << `\\`
+				out << `t`
+			}
+			else {
+				if c < 0x20 {
+					append_str(mut out, '\\u00')
+					hex := '0123456789abcdef'
+					out << hex[c >> 4]
+					out << hex[c & 0x0f]
+				} else {
+					out << c
+				}
+			}
+		}
+	}
+	out << `"`
+}
+
+pub struct JsonParseOptions {
+pub:
+	allow_comments        bool = true
+	allow_trailing_commas bool = true
+	allow_duplicate_keys  bool = true
+	file_id               mem.FileId
+	file_name             string
+}
+
+pub struct JsonParseResult {
+pub mut:
+	root        JsonValue
+	diagnostics []diag.Diagnostic
+}
+
+pub fn (r &JsonParseResult) has_errors() bool {
+	return r.diagnostics.len > 0
+}
+
+pub fn parse_jsonc(text string, opts JsonParseOptions) JsonParseResult {
+	buf := unsafe { text.bytes() }
+	mut p := JsoncParser{
+		buf: buf
+		n: buf.len
+		opts: opts
+	}
+	// Skip UTF-8 BOM if present
+	if p.n >= 3 && buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf {
+		p.pos = 3
+	}
+	p.skip_trivia()
+	if p.pos >= p.n {
+		return JsonParseResult{
+			root: JsonValue{
+				kind: .not_present
+				pos: i32(p.pos)
+				end: i32(p.pos)
+			}
+			diagnostics: p.diags
+		}
+	}
+	root := p.parse_value()
+	p.skip_trivia()
+	if p.pos < p.n {
+		p.emit_error(i32(p.pos), i32(p.n - p.pos), 1012)
+	}
+	return JsonParseResult{
+		root: root
+		diagnostics: p.diags
+	}
+}
+
+pub fn parse_strict_json(text string, file_name string) JsonParseResult {
+	return parse_jsonc(text, JsonParseOptions{
+		allow_comments: false
+		allow_trailing_commas: false
+		allow_duplicate_keys: true
+		file_name: file_name
+	})
+}
+
+struct JsoncParser {
+	buf  []u8
+	n    int
+	opts JsonParseOptions
+mut:
+	pos   int
+	depth int
+	diags []diag.Diagnostic
+}
+
+const max_json_depth = 512
+
+fn (mut p JsoncParser) emit_error(start i32, length i32, code u32, args ...string) {
+	len := if length <= 0 { i32(1) } else { length }
+	p.diags << diag.new_diagnostic_by_code(p.opts.file_id, p.opts.file_name, start, len,
+		code, ...args)
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) skip_trivia() {
+	for p.pos < p.n {
+		c := p.buf[p.pos]
+		if c == ` ` || c == `\t` || c == `\n` || c == `\r` {
+			p.pos++
+			continue
+		}
+		if c == `/` && p.pos + 1 < p.n {
+			next := p.buf[p.pos + 1]
+			if next == `/` {
+				if !p.opts.allow_comments {
+					p.emit_error(i32(p.pos), 2, 1012)
+				}
+				p.pos += 2
+				nl := mem.find_any_byte2(p.buf, p.pos, `\n`, `\r`)
+				if nl < 0 {
+					p.pos = p.n
+				} else {
+					p.pos = nl
+				}
+				continue
+			}
+			if next == `*` {
+				if !p.opts.allow_comments {
+					p.emit_error(i32(p.pos), 2, 1012)
+				}
+				comment_start := p.pos
+				p.pos += 2
+				mut closed := false
+				for p.pos + 1 < p.n {
+					star := mem.find_byte_swar(p.buf, p.pos, `*`)
+					if star < 0 || star + 1 >= p.n {
+						p.pos = p.n
+						break
+					}
+					if p.buf[star + 1] == `/` {
+						p.pos = star + 2
+						closed = true
+						break
+					}
+					p.pos = star + 1
+				}
+				if !closed {
+					p.pos = p.n
+					p.emit_error(i32(comment_start), 2, 1010)
+				}
+				continue
+			}
+		}
+		break
+	}
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_value() JsonValue {
+	p.skip_trivia()
+	if p.pos >= p.n {
+		p.emit_error(i32(p.n), 1, 1012)
+		return JsonValue{
+			kind: .null_kind
+			pos: i32(p.n)
+			end: i32(p.n)
+		}
+	}
+	if p.depth >= max_json_depth {
+		p.emit_error(i32(p.pos), 1, 1012)
+		p.pos = p.n
+		return JsonValue{
+			kind: .null_kind
+			pos: i32(p.pos)
+			end: i32(p.pos)
+		}
+	}
+	p.depth++
+	defer {
+		p.depth--
+	}
+
+	c := p.buf[p.pos]
+	match c {
+		`{` {
+			return p.parse_object()
+		}
+		`[` {
+			return p.parse_array()
+		}
+		`"` {
+			start := p.pos
+			s := p.parse_string()
+			return JsonValue{
+				kind: .string_kind
+				pos: i32(start)
+				end: i32(p.pos)
+				str_val: s
+			}
+		}
+		`t` {
+			start := p.pos
+			if p.pos + 4 <= p.n && p.buf[p.pos + 1] == `r` && p.buf[p.pos + 2] == `u`
+				&& p.buf[p.pos + 3] == `e` && (p.pos + 4 == p.n || !is_ident_cont(p.buf[p.pos + 4])) {
+				p.pos += 4
+				return JsonValue{
+					kind: .bool_kind
+					pos: i32(start)
+					end: i32(p.pos)
+					bool_val: true
+				}
+			}
+			p.emit_error(i32(start), 1, 1012)
+			p.skip_invalid_token()
+			return JsonValue{
+				kind: .null_kind
+				pos: i32(start)
+				end: i32(p.pos)
+			}
+		}
+		`f` {
+			start := p.pos
+			if p.pos + 5 <= p.n && p.buf[p.pos + 1] == `a` && p.buf[p.pos + 2] == `l`
+				&& p.buf[p.pos + 3] == `s` && p.buf[p.pos + 4] == `e`
+				&& (p.pos + 5 == p.n || !is_ident_cont(p.buf[p.pos + 5])) {
+				p.pos += 5
+				return JsonValue{
+					kind: .bool_kind
+					pos: i32(start)
+					end: i32(p.pos)
+					bool_val: false
+				}
+			}
+			p.emit_error(i32(start), 1, 1012)
+			p.skip_invalid_token()
+			return JsonValue{
+				kind: .null_kind
+				pos: i32(start)
+				end: i32(p.pos)
+			}
+		}
+		`n` {
+			start := p.pos
+			if p.pos + 4 <= p.n && p.buf[p.pos + 1] == `u` && p.buf[p.pos + 2] == `l`
+				&& p.buf[p.pos + 3] == `l` && (p.pos + 4 == p.n || !is_ident_cont(p.buf[p.pos + 4])) {
+				p.pos += 4
+				return JsonValue{
+					kind: .null_kind
+					pos: i32(start)
+					end: i32(p.pos)
+				}
+			}
+			p.emit_error(i32(start), 1, 1012)
+			p.skip_invalid_token()
+			return JsonValue{
+				kind: .null_kind
+				pos: i32(start)
+				end: i32(p.pos)
+			}
+		}
+		`-`, `0`...`9` {
+			return p.parse_number()
+		}
+		`'` {
+			start := p.pos
+			s := p.parse_single_quoted_string()
+			p.emit_error(i32(start), i32(p.pos - start), 1327)
+			return JsonValue{
+				kind: .string_kind
+				pos: i32(start)
+				end: i32(p.pos)
+				str_val: s
+			}
+		}
+		else {
+			start := p.pos
+			p.emit_error(i32(start), 1, 1012)
+			p.skip_invalid_token()
+			return JsonValue{
+				kind: .null_kind
+				pos: i32(start)
+				end: i32(p.pos)
+			}
+		}
+	}
+}
+
+@[inline]
+fn is_ident_cont(c u8) bool {
+	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+		|| c == `_` || c == `$`
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) skip_invalid_token() {
+	if p.pos >= p.n {
+		return
+	}
+	c := p.buf[p.pos]
+	if c == `,` || c == `}` || c == `]` || c == `:` {
+		p.pos++
+		return
+	}
+	for p.pos < p.n {
+		b := p.buf[p.pos]
+		if b == ` ` || b == `\t` || b == `\n` || b == `\r` || b == `,` || b == `}`
+			|| b == `]` || b == `:` || b == `"` {
+			break
+		}
+		p.pos++
+	}
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_object() JsonValue {
+	start := p.pos
+	p.pos++ // skip '{'
+	mut props := []JsonProperty{}
+	mut seen := map[string]int{}
+	p.skip_trivia()
+	if p.pos < p.n && p.buf[p.pos] == `}` {
+		p.pos++
+		return JsonValue{
+			kind: .object_kind
+			pos: i32(start)
+			end: i32(p.pos)
+			properties: props
+		}
+	}
+
+	for p.pos < p.n {
+		p.skip_trivia()
+		if p.pos >= p.n {
+			p.emit_error(i32(p.n), 1, 1005, '}')
+			break
+		}
+		if p.buf[p.pos] == `}` {
+			p.pos++
+			break
+		}
+		key_start := p.pos
+		mut key := ''
+		if p.buf[p.pos] == `"` {
+			key = p.parse_string()
+		} else if p.buf[p.pos] == `'` {
+			key = p.parse_single_quoted_string()
+			p.emit_error(i32(key_start), i32(p.pos - key_start), 1327)
+		} else {
+			p.emit_error(i32(p.pos), 1, 1136)
+			p.skip_invalid_token()
+			p.skip_trivia()
+			if p.pos < p.n && p.buf[p.pos] == `,` {
+				p.pos++
+				continue
+			}
+			if p.pos < p.n && p.buf[p.pos] == `}` {
+				p.pos++
+				break
+			}
+			continue
+		}
+		key_end := p.pos
+		p.skip_trivia()
+		if p.pos < p.n && p.buf[p.pos] == `:` {
+			p.pos++
+		} else {
+			p.emit_error(i32(p.pos), 1, 1005, ':')
+		}
+		val := p.parse_value()
+		if idx := seen[key] {
+			if p.opts.allow_duplicate_keys {
+				props[idx] = JsonProperty{
+					key: key
+					key_pos: i32(key_start)
+					key_end: i32(key_end)
+					value: val
+				}
+			}
+		} else {
+			seen[key] = props.len
+			props << JsonProperty{
+				key: key
+				key_pos: i32(key_start)
+				key_end: i32(key_end)
+				value: val
+			}
+		}
+		p.skip_trivia()
+		if p.pos >= p.n {
+			p.emit_error(i32(p.n), 1, 1005, '}')
+			break
+		}
+		if p.buf[p.pos] == `,` {
+			comma_pos := p.pos
+			p.pos++
+			p.skip_trivia()
+			if p.pos < p.n && p.buf[p.pos] == `}` {
+				if !p.opts.allow_trailing_commas {
+					p.emit_error(i32(comma_pos), 1, 1009)
+				}
+				p.pos++
+				break
+			}
+			continue
+		}
+		if p.buf[p.pos] == `}` {
+			p.pos++
+			break
+		}
+		p.emit_error(i32(p.pos), 1, 1005, ',')
+	}
+	return JsonValue{
+		kind: .object_kind
+		pos: i32(start)
+		end: i32(p.pos)
+		properties: props
+	}
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_array() JsonValue {
+	start := p.pos
+	p.pos++ // skip '['
+	mut elems := []JsonValue{}
+	p.skip_trivia()
+	if p.pos < p.n && p.buf[p.pos] == `]` {
+		p.pos++
+		return JsonValue{
+			kind: .array_kind
+			pos: i32(start)
+			end: i32(p.pos)
+			elements: elems
+		}
+	}
+
+	for p.pos < p.n {
+		p.skip_trivia()
+		if p.pos >= p.n {
+			p.emit_error(i32(p.n), 1, 1005, ']')
+			break
+		}
+		if p.buf[p.pos] == `]` {
+			p.pos++
+			break
+		}
+		elems << p.parse_value()
+		p.skip_trivia()
+		if p.pos >= p.n {
+			p.emit_error(i32(p.n), 1, 1005, ']')
+			break
+		}
+		if p.buf[p.pos] == `,` {
+			comma_pos := p.pos
+			p.pos++
+			p.skip_trivia()
+			if p.pos < p.n && p.buf[p.pos] == `]` {
+				if !p.opts.allow_trailing_commas {
+					p.emit_error(i32(comma_pos), 1, 1009)
+				}
+				p.pos++
+				break
+			}
+			continue
+		}
+		if p.buf[p.pos] == `]` {
+			p.pos++
+			break
+		}
+		p.emit_error(i32(p.pos), 1, 1005, ',')
+	}
+	return JsonValue{
+		kind: .array_kind
+		pos: i32(start)
+		end: i32(p.pos)
+		elements: elems
+	}
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_string() string {
+	return p.parse_quoted_string(`"`)
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_single_quoted_string() string {
+	return p.parse_quoted_string(`'`)
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_quoted_string(quote u8) string {
+	start := p.pos
+	p.pos++ // skip opening quote
+	// Fast path: scan with SWAR for closing quote, backslash, or newline
+	first_special := mem.find_any_byte4(p.buf, p.pos, quote, `\\`, `\n`, `\r`)
+	if first_special >= 0 && p.buf[first_special] == quote {
+		// Check for raw control chars (< 0x20) in fast slice if strict JSON
+		if !p.opts.allow_comments {
+			for i in p.pos .. first_special {
+				if p.buf[i] < 0x20 {
+					p.emit_error(i32(i), 1, 1012)
+					break
+				}
+			}
+		}
+		res := unsafe { tos(&p.buf[p.pos], first_special - p.pos).clone() }
+		p.pos = first_special + 1
+		return res
+	}
+
+	mut out := []u8{cap: 32}
+	for p.pos < p.n {
+		c := p.buf[p.pos]
+		if c == quote {
+			p.pos++
+			return out.bytestr()
+		}
+		if c == `\n` || c == `\r` {
+			p.emit_error(i32(start), i32(p.pos - start), 1002)
+			return out.bytestr()
+		}
+		if c < 0x20 {
+			p.emit_error(i32(p.pos), 1, 1012)
+		}
+		if c == `\\` {
+			p.pos++
+			if p.pos >= p.n {
+				p.emit_error(i32(start), i32(p.pos - start), 1002)
+				return out.bytestr()
+			}
+			esc := p.buf[p.pos]
+			p.pos++
+			match esc {
+				`"`, `\\`, `/`, `'` {
+					out << esc
+				}
+				`b` {
+					out << `\b`
+				}
+				`f` {
+					out << `\f`
+				}
+				`n` {
+					out << `\n`
+				}
+				`r` {
+					out << `\r`
+				}
+				`t` {
+					out << `\t`
+				}
+				`u` {
+					if p.pos + 4 <= p.n {
+						hi, ok := parse_hex4(p.buf, p.pos)
+						if ok {
+							p.pos += 4
+							mut cp := u32(hi)
+							// Check for UTF-16 surrogate pair
+							if cp >= 0xd800 && cp <= 0xdbff && p.pos + 6 <= p.n
+								&& p.buf[p.pos] == `\\` && p.buf[p.pos + 1] == `u` {
+								lo, ok2 := parse_hex4(p.buf, p.pos + 2)
+								if ok2 && lo >= 0xdc00 && lo <= 0xdfff {
+									cp = 0x10000 + (((cp - 0xd800) << 10) | (u32(lo) - 0xdc00))
+									p.pos += 6
+								}
+							}
+							append_utf8_rune(mut out, cp)
+							continue
+						}
+					}
+					p.emit_error(i32(p.pos - 2), 2, 1012)
+				}
+				else {
+					if !p.opts.allow_comments {
+						p.emit_error(i32(p.pos - 2), 2, 1012)
+					}
+					out << esc
+				}
+			}
+			continue
+		}
+		out << c
+		p.pos++
+	}
+	p.emit_error(i32(start), i32(p.pos - start), 1002)
+	return out.bytestr()
+}
+
+@[direct_array_access; inline]
+fn parse_hex4(buf []u8, pos int) (u16, bool) {
+	mut val := u16(0)
+	for i in 0 .. 4 {
+		c := buf[pos + i]
+		mut d := u16(0)
+		if c >= `0` && c <= `9` {
+			d = u16(c - `0`)
+		} else if c >= `a` && c <= `f` {
+			d = u16(c - `a` + 10)
+		} else if c >= `A` && c <= `F` {
+			d = u16(c - `A` + 10)
+		} else {
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return val, true
+}
+
+fn append_utf8_rune(mut out []u8, cp u32) {
+	if cp <= 0x7f {
+		out << u8(cp)
+	} else if cp <= 0x7ff {
+		out << u8(0xc0 | (cp >> 6))
+		out << u8(0x80 | (cp & 0x3f))
+	} else if cp <= 0xffff {
+		out << u8(0xe0 | (cp >> 12))
+		out << u8(0x80 | ((cp >> 6) & 0x3f))
+		out << u8(0x80 | (cp & 0x3f))
+	} else if cp <= 0x10ffff {
+		out << u8(0xf0 | (cp >> 18))
+		out << u8(0x80 | ((cp >> 12) & 0x3f))
+		out << u8(0x80 | ((cp >> 6) & 0x3f))
+		out << u8(0x80 | (cp & 0x3f))
+	} else {
+		// U+FFFD replacement char
+		out << 0xef
+		out << 0xbf
+		out << 0xbd
+	}
+}
+
+@[direct_array_access]
+fn (mut p JsoncParser) parse_number() JsonValue {
+	start := p.pos
+	if p.buf[p.pos] == `-` {
+		p.pos++
+		if p.pos >= p.n || p.buf[p.pos] < `0` || p.buf[p.pos] > `9` {
+			p.emit_error(i32(start), i32(p.pos - start), 1012)
+			return JsonValue{
+				kind: .number_kind
+				pos: i32(start)
+				end: i32(p.pos)
+			}
+		}
+	}
+	if p.buf[p.pos] == `0` {
+		p.pos++
+		if p.pos < p.n && p.buf[p.pos] >= `0` && p.buf[p.pos] <= `9` {
+			// Leading zero in strict JSON
+			if !p.opts.allow_comments {
+				p.emit_error(i32(start), 2, 1012)
+			}
+			for p.pos < p.n && p.buf[p.pos] >= `0` && p.buf[p.pos] <= `9` {
+				p.pos++
+			}
+		}
+	} else {
+		for p.pos < p.n && p.buf[p.pos] >= `0` && p.buf[p.pos] <= `9` {
+			p.pos++
+		}
+	}
+	if p.pos < p.n && p.buf[p.pos] == `.` {
+		p.pos++
+		if p.pos >= p.n || p.buf[p.pos] < `0` || p.buf[p.pos] > `9` {
+			p.emit_error(i32(start), i32(p.pos - start), 1012)
+		} else {
+			for p.pos < p.n && p.buf[p.pos] >= `0` && p.buf[p.pos] <= `9` {
+				p.pos++
+			}
+		}
+	}
+	if p.pos < p.n && (p.buf[p.pos] == `e` || p.buf[p.pos] == `E`) {
+		p.pos++
+		if p.pos < p.n && (p.buf[p.pos] == `+` || p.buf[p.pos] == `-`) {
+			p.pos++
+		}
+		if p.pos >= p.n || p.buf[p.pos] < `0` || p.buf[p.pos] > `9` {
+			p.emit_error(i32(start), i32(p.pos - start), 1012)
+		} else {
+			for p.pos < p.n && p.buf[p.pos] >= `0` && p.buf[p.pos] <= `9` {
+				p.pos++
+			}
+		}
+	}
+	num_str := unsafe { tos(&p.buf[start], p.pos - start).clone() }
+	num := strconv.atof64(num_str) or { 0.0 }
+	return JsonValue{
+		kind: .number_kind
+		pos: i32(start)
+		end: i32(p.pos)
+		num_val: num
+	}
+}
