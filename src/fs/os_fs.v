@@ -67,7 +67,63 @@ pub fn (f &OsFS) directory_exists(path string) bool {
 
 pub fn (f &OsFS) read_file(path string) ?string {
 	content := os.read_file(path) or { return none }
-	return content
+	return decode_source_bytes(content)
+}
+
+fn decode_source_bytes(raw string) string {
+	if raw.len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		return raw[3..]
+	}
+	if raw.len >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) {
+		is_le := raw[0] == 0xFF
+		mut out := []u8{cap: raw.len}
+		mut i := 2
+		for i + 1 < raw.len {
+			code := if is_le {
+				u32(raw[i]) | (u32(raw[i + 1]) << 8)
+			} else {
+				(u32(raw[i]) << 8) | u32(raw[i + 1])
+			}
+			i += 2
+			mut cp := code
+			if code >= 0xD800 && code <= 0xDBFF {
+				if i + 1 < raw.len {
+					low := if is_le {
+						u32(raw[i]) | (u32(raw[i + 1]) << 8)
+					} else {
+						(u32(raw[i]) << 8) | u32(raw[i + 1])
+					}
+					if low >= 0xDC00 && low <= 0xDFFF {
+						cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00))
+						i += 2
+					} else {
+						cp = 0xFFFD
+					}
+				} else {
+					cp = 0xFFFD
+				}
+			} else if code >= 0xDC00 && code <= 0xDFFF {
+				cp = 0xFFFD
+			}
+			if cp < 0x80 {
+				out << u8(cp)
+			} else if cp < 0x800 {
+				out << u8(0xC0 | (cp >> 6))
+				out << u8(0x80 | (cp & 0x3F))
+			} else if cp < 0x10000 {
+				out << u8(0xE0 | (cp >> 12))
+				out << u8(0x80 | ((cp >> 6) & 0x3F))
+				out << u8(0x80 | (cp & 0x3F))
+			} else {
+				out << u8(0xF0 | (cp >> 18))
+				out << u8(0x80 | ((cp >> 12) & 0x3F))
+				out << u8(0x80 | ((cp >> 6) & 0x3F))
+				out << u8(0x80 | (cp & 0x3F))
+			}
+		}
+		return out.bytestr()
+	}
+	return raw
 }
 
 pub fn (mut f OsFS) write_file(path string, data string) ! {

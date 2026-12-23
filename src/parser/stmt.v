@@ -224,6 +224,10 @@ fn (mut p Parser) is_start_of_declaration() bool {
 }
 
 fn (mut p Parser) parse_modifiers(allow_decorators bool, stop_on_async_without_fn bool) mem.NodeListId {
+	return p.parse_modifiers_ex(allow_decorators, stop_on_async_without_fn, false)
+}
+
+fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_without_fn bool, permit_const_as_modifier bool) mem.NodeListId {
 	mut mods := []mem.NodeId{}
 	start_pos := p.node_pos()
 	for {
@@ -248,7 +252,7 @@ fn (mut p Parser) parse_modifiers(allow_decorators bool, stop_on_async_without_f
 				break
 			}
 		}
-		if p.token == .const_keyword {
+		if p.token == .const_keyword && !permit_const_as_modifier {
 			is_const_enum := p.look_ahead_bool(fn (mut p Parser) bool {
 				return p.next_token() == .enum_keyword
 			})
@@ -852,10 +856,10 @@ fn parse_heritage_clause_element_cb(mut p Parser) mem.NodeId {
 fn (p &Parser) is_start_of_class_member() bool {
 	return match p.token {
 		.semicolon_token, .at_token, .asterisk_token, .open_bracket_token, .private_identifier,
-		.string_literal, .numeric_literal, .constructor_keyword, .get_keyword, .set_keyword,
-		.async_keyword, .static_keyword, .public_keyword, .private_keyword, .protected_keyword,
-		.readonly_keyword, .abstract_keyword, .override_keyword, .accessor_keyword,
-		.declare_keyword, .identifier {
+		.string_literal, .numeric_literal, .big_int_literal, .constructor_keyword,
+		.get_keyword, .set_keyword, .async_keyword, .static_keyword, .public_keyword,
+		.private_keyword, .protected_keyword, .readonly_keyword, .abstract_keyword,
+		.override_keyword, .accessor_keyword, .declare_keyword, .identifier {
 			true
 		}
 		else {
@@ -876,9 +880,10 @@ fn (mut p Parser) parse_class_member() mem.NodeId {
 			pos, pos), pos)
 	}
 	jsdoc_nodes := p.parse_preceding_jsdoc_comments()
-	mods := p.parse_modifiers(true, false)
+	mods := p.parse_modifiers_ex(true, false, true)
 	mflags := p.tree.list_modifier_flags(mods)
 
+	mut err_target := mem.nil_node_id
 	mut res := mem.nil_node_id
 
 	// Static block: `static { ... }`
@@ -912,8 +917,10 @@ fn (mut p Parser) parse_class_member() mem.NodeId {
 			} else {
 				ast.SyntaxKind.set_accessor
 			})
+			err_target = p.tree.get_node_field(res, ast.slot_name[..])
 		} else {
 			name := p.parse_property_name()
+			err_target = name
 			if asterisk != mem.nil_node_id || p.token == .open_paren_token
 				|| p.token == .less_than_token {
 				is_async := (mflags & ast.mf_async) != 0
@@ -966,6 +973,22 @@ fn (mut p Parser) parse_class_member() mem.NodeId {
 				p.factory.set_parent_if_needed(type_node, id)
 				p.factory.set_parent_if_needed(init, id)
 				res = p.finish_node(id, pos)
+			}
+		}
+	}
+
+	if res != mem.nil_node_id {
+		for m in p.tree.list_slice(mods) {
+			if p.tree.kind(m) == .const_keyword {
+				target := if err_target != mem.nil_node_id { err_target } else { res }
+				mut s := int(p.tree.pos(target))
+				e := int(p.tree.end(target))
+				for s < e && (p.source_text[s] == ` ` || p.source_text[s] == `\t`
+					|| p.source_text[s] == `\n` || p.source_text[s] == `\r`) {
+					s++
+				}
+				p.parse_error_at_position(s, if e > s { e - s } else { 0 }, 1248, 'const')
+				break
 			}
 		}
 	}

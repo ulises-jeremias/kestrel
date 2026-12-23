@@ -5,7 +5,7 @@ import diag
 import mem
 import scanner
 
-pub const max_parse_depth = 1000
+pub const max_parse_depth = 3072
 
 pub enum ParsingContext as int {
 	source_elements           = 0
@@ -110,7 +110,6 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	p.initialize_source_flags()
 
 	// Forward scanner errors into parser diagnostics
-	// (Scanner errors are also checked directly via token_flags & custom error handling)
 	p.next_token()
 
 	mut sf := if script_kind == .json {
@@ -118,6 +117,7 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	} else {
 		p.parse_source_file_worker()
 	}
+	p.flush_scanner_errors()
 	p.sc.free()
 	sf.freeze()
 	return sf
@@ -278,8 +278,18 @@ fn (mut p Parser) try_parse_node(parse_fn fn (mut Parser) mem.NodeId) mem.NodeId
 // ── Token Movement & Positions ────────────────────────────────────────────────
 
 @[inline]
+fn (mut p Parser) flush_scanner_errors() {
+	if p.sc.state.errors.len > 0 {
+		for err in p.sc.state.errors {
+			p.parse_error_at(err.start, err.length, err.code, ...err.args)
+		}
+		p.sc.state.errors.clear()
+	}
+}
+
 fn (mut p Parser) next_token() ast.SyntaxKind {
 	p.token = p.sc.scan()
+	p.flush_scanner_errors()
 	if (p.sc.token_flags() & ast.tok_preceding_jsdoc_with_deprecated) != 0 {
 		p.has_deprecated_tag = true
 	}
@@ -295,6 +305,7 @@ fn (mut p Parser) next_token_in_type_args() ast.SyntaxKind {
 		|| p.token == .greater_than_greater_than_greater_than_equals_token {
 		p.sc.re_scan_greater_token()
 		p.token = p.sc.token()
+		p.flush_scanner_errors()
 	}
 	return p.next_token()
 }
@@ -302,42 +313,49 @@ fn (mut p Parser) next_token_in_type_args() ast.SyntaxKind {
 @[inline]
 fn (mut p Parser) re_scan_greater_token() ast.SyntaxKind {
 	p.token = p.sc.re_scan_greater_token()
+	p.flush_scanner_errors()
 	return p.token
 }
 
 @[inline]
 fn (mut p Parser) re_scan_slash_token(report_errors bool) ast.SyntaxKind {
 	p.token = p.sc.re_scan_slash_token(report_errors)
+	p.flush_scanner_errors()
 	return p.token
 }
 
 @[inline]
 fn (mut p Parser) re_scan_template_token(is_tagged bool) ast.SyntaxKind {
 	p.token = p.sc.re_scan_template_token(is_tagged)
+	p.flush_scanner_errors()
 	return p.token
 }
 
 @[inline]
 fn (mut p Parser) re_scan_less_than_token() ast.SyntaxKind {
 	p.token = p.sc.re_scan_less_than_token()
+	p.flush_scanner_errors()
 	return p.token
 }
 
 @[inline]
 fn (mut p Parser) re_scan_asterisk_equals_token() ast.SyntaxKind {
 	p.token = p.sc.re_scan_asterisk_equals_token()
+	p.flush_scanner_errors()
 	return p.token
 }
 
 @[inline]
 fn (mut p Parser) re_scan_hash_token() ast.SyntaxKind {
 	p.token = p.sc.re_scan_hash_token()
+	p.flush_scanner_errors()
 	return p.token
 }
 
 @[inline]
 fn (mut p Parser) re_scan_question_token() ast.SyntaxKind {
 	p.token = p.sc.re_scan_question_token()
+	p.flush_scanner_errors()
 	return p.token
 }
 
@@ -391,6 +409,9 @@ fn (mut p Parser) finish_node_with_end(id mem.NodeId, pos i32, end i32) mem.Node
 
 fn (mut p Parser) parse_error_at(start int, length int, code u32, args ...string) {
 	p.has_parse_error = true
+	if p.diagnostics.len > 0 && p.diagnostics[p.diagnostics.len - 1].start == i32(start) {
+		return
+	}
 	d := diag.new_diagnostic_by_code(mem.FileId(0), p.opts.file_name, i32(start), i32(length),
 		code, ...args)
 	p.diagnostics << d
@@ -649,13 +670,15 @@ fn (mut p Parser) is_in_some_parsing_context() bool {
 fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bool {
 	return match ctx {
 		.source_elements {
-			!(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword
+			p.token != .unknown
+				&& !(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword
 				|| p.token == .close_brace_token || p.token == .close_paren_token
 				|| p.token == .close_bracket_token)
 				&& (p.is_start_of_statement() || !in_error_recovery)
 		}
 		.block_statements, .switch_clause_statements {
-			!(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword)
+			p.token != .unknown
+				&& !(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword)
 				&& (p.is_start_of_statement() || !in_error_recovery)
 		}
 		.switch_clauses {
@@ -674,10 +697,13 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 		.variable_declarations {
 			p.is_identifier() || p.token == .open_brace_token || p.token == .open_bracket_token
 		}
-		.object_binding_elements, .array_binding_elements {
+		.object_binding_elements {
+			p.token == .dot_dot_dot_token || p.is_start_of_property_name()
+				|| p.token == .comma_token
+		}
+		.array_binding_elements {
 			p.token == .dot_dot_dot_token || p.is_identifier() || p.token == .open_brace_token
 				|| p.token == .open_bracket_token || p.token == .comma_token
-				|| p.token == .string_literal || p.token == .numeric_literal
 		}
 		.parameters {
 			p.token == .dot_dot_dot_token || p.token == .at_token || p.is_identifier()
