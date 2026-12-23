@@ -62,10 +62,12 @@ fn test_cli_version_help_init_and_show_config() {
 	assert os.exists(cfg_path)
 	cfg_txt := os.read_file(cfg_path) or { panic(err) }
 	assert cfg_txt.contains('"outDir": "./dist"')
+	assert cfg_txt.contains('// Style Options')
+	assert out_init == '\nCreated a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig\n'
 
-	// --init again fails with TS5054
+	// --init again prints TS5054 and exits 0 (matching tsc 7.1.2)
 	c_init2, out_init2, _ := run_cli_mem(['kestrel', '--init'], tmp)
-	assert c_init2 == 1
+	assert c_init2 == 0
 	assert out_init2.contains('TS5054')
 
 	// --showConfig
@@ -395,4 +397,91 @@ fn test_cli_ts5108_ts5102_rootdir_ts5011_exit_codes_and_skip_lib_check() {
 	assert c_sdlc == 2
 	assert out_sdlc.contains('TS2322')
 	assert !out_sdlc.contains('lib.es')
+}
+
+fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
+	tmp := make_tmp_dir('wave2_cli_prog')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. --locale xx -> TS6048 + exit 1 (does not fall through to --version or help)
+	c_loc, out_loc, _ := run_cli_mem(['kestrel', '--locale', 'xx', '--version'], tmp)
+	assert c_loc == 1
+	assert out_loc.contains('TS6048')
+	assert !out_loc.contains('Version 7.2.0-kestrel')
+
+	c_loc_ok, out_loc_ok, _ := run_cli_mem(['kestrel', '--locale', 'es', '--version'], tmp)
+	assert c_loc_ok == 0
+	assert out_loc_ok.contains('7.2.0-kestrel')
+
+	// 2. -p empty directory -> TS5081
+	empty_dir := fs.combine_paths(tmp, 'empty_proj')
+	os.mkdir_all(empty_dir) or { panic(err) }
+	c_ed, out_ed, _ := run_cli_mem(['kestrel', '-p', empty_dir, '--pretty', 'false'], tmp)
+	assert c_ed == 1
+	assert out_ed.contains('TS5081')
+
+	// 3. Recoverable config error (TS5052) has exact (line, col) span, emits .js, exits 2
+	cfg_dir := fs.combine_paths(tmp, 'cfg_warn')
+	os.mkdir_all(cfg_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(cfg_dir, 'index.ts'), 'export const a: number = 1;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(cfg_dir, 'tsconfig.json'), '{\n  "compilerOptions": {\n    "exactOptionalPropertyTypes": true,\n    "strict": false,\n    "skipLibCheck": true\n  }\n}\n') or {
+		panic(err)
+	}
+	c_5052, out_5052, _ := run_cli_mem(['kestrel', '-p', cfg_dir, '--pretty', 'false'], tmp)
+	assert c_5052 == 2
+	assert out_5052.contains('tsconfig.json(3,5): error TS5052:')
+	assert os.exists(fs.combine_paths(cfg_dir, 'index.js'))
+
+	// 4. Syntactic parse error does NOT skip type checking (Types > 0 + semantic TS2322 still reported)
+	syn_dir := fs.combine_paths(tmp, 'syn_sem')
+	os.mkdir_all(syn_dir) or { panic(err) }
+	f_bad_syn := fs.combine_paths(syn_dir, 'a.ts')
+	f_bad_sem := fs.combine_paths(syn_dir, 'b.ts')
+	os.write_file(f_bad_syn, 'export const broken = ;\n') or { panic(err) }
+	os.write_file(f_bad_sem, 'export const num: number = "not_a_number";\n') or { panic(err) }
+	c_ss, out_ss, _ := run_cli_mem(['kestrel', f_bad_syn, f_bad_sem, '--noEmit',
+		'--skipLibCheck', '--extendedDiagnostics', '--pretty', 'false'], syn_dir)
+	assert c_ss == 2
+	assert out_ss.contains('error TS1109:')
+	assert out_ss.contains('error TS2322:')
+	assert out_ss.contains('Check time:')
+	assert !out_ss.contains('Types:               0\n')
+
+	// 5. Missing root file -> TS6053 + elaboration; extensionless -> TS6231 + elaboration
+	noext := fs.combine_paths(syn_dir, 'noext')
+	os.write_file(noext, 'export const z = 1;\n') or { panic(err) }
+	c_miss, out_miss, _ := run_cli_mem(['kestrel', fs.combine_paths(syn_dir, 'nope.ts'),
+		noext, '--noEmit', '--pretty', 'false'], syn_dir)
+	assert c_miss == 2
+	assert out_miss.contains('TS6053')
+	assert out_miss.contains('TS6231')
+	assert out_miss.contains('The file is in the program because:')
+	assert out_miss.contains('Root file specified for compilation')
+
+	// 6. Readonly output dir -> TS5033 instead of crashing
+	ro_dir := fs.combine_paths(tmp, 'ro_out')
+	os.mkdir_all(ro_dir) or { panic(err) }
+	f_ok := fs.combine_paths(syn_dir, 'ok.ts')
+	os.write_file(f_ok, 'export const ok = 1;\n') or { panic(err) }
+	os.chmod(ro_dir, 0o555) or { panic(err) }
+	c_ro, out_ro, _ := run_cli_mem(['kestrel', f_ok, '--outDir', ro_dir, '--skipLibCheck',
+		'--pretty', 'false'], syn_dir)
+	os.chmod(ro_dir, 0o755) or {}
+	assert c_ro == 2
+	assert out_ro.contains('TS5033')
+
+	// 7. Unreadable source file skips cleanly and still checks readable sibling files
+	f_unreadable := fs.combine_paths(syn_dir, 'secret.ts')
+	os.write_file(f_unreadable, 'export const hidden = 1;\n') or { panic(err) }
+	os.chmod(f_unreadable, 0o000) or { panic(err) }
+	c_ur, out_ur, _ := run_cli_mem(['kestrel', f_unreadable, f_bad_sem, '--noEmit',
+		'--skipLibCheck', '--pretty', 'false'], syn_dir)
+	os.chmod(f_unreadable, 0o644) or {}
+	assert c_ur == 2
+	assert !out_ur.contains('TS6053')
+	assert out_ur.contains('TS2322')
 }
