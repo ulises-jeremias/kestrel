@@ -90,6 +90,7 @@ mut:
 	error_args          []string
 	error_node          mem.NodeId
 	error_node_override mem.NodeId
+	in_signature        bool
 }
 
 // ============================================================================
@@ -173,6 +174,21 @@ fn (mut c Checker) get_widened_type_for_error_reporting(source mem.TypeId, targe
 	if sd.kind == .literal && (sd.object_flags & of_fresh_literal) != 0
 		&& !c.type_contains_literal_like(target) {
 		return c.store.get_widened_literal_type(source)
+	}
+	if sd.kind == .union && !c.type_contains_literal_like(target) {
+		members := c.store.type_list_slice(sd.scalar0, sd.scalar1)
+		mut widened := []mem.TypeId{cap: members.len}
+		mut changed := false
+		for m in members {
+			wm := c.get_widened_type_for_error_reporting(m, target)
+			if wm != m {
+				changed = true
+			}
+			widened << wm
+		}
+		if changed {
+			return c.get_union_type(widened)
+		}
 	}
 	return source
 }
@@ -783,29 +799,48 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		// Tuple-to-Array / ReadonlyArray relation
 		if sd.kind == .tuple && c.is_array_type(target) {
 			if (sd.object_flags & of_is_readonly) != 0 && !c.is_readonly_array_type(target) {
-				return .false_
-			}
-			t_elem := c.get_element_type_of_array_type(target)
-			for se in c.store.tuple_elem_slice(sd.scalar4, sd.scalar1) {
-				if c.relate_types(se.element_type, t_elem, mut state) == .false_ {
+				if state.kind != .comparable {
+					return .false_
+				}
+			} else {
+				t_elem := c.get_element_type_of_array_type(target)
+				mut tup_ok := true
+				for se in c.store.tuple_elem_slice(sd.scalar4, sd.scalar1) {
+					if c.relate_types(se.element_type, t_elem, mut state) == .false_ {
+						tup_ok = false
+						break
+					}
+				}
+				if tup_ok {
+					return .true_
+				}
+				if state.kind != .comparable {
 					return .false_
 				}
 			}
-			return .true_
 		}
 
 		// Array-to-Array / Array-to-ReadonlyArray covariance
 		if sd.kind == .type_reference && td.kind == .type_reference
 			&& c.is_array_type(source) && c.is_array_type(target) {
 			if c.is_readonly_array_type(source) && !c.is_readonly_array_type(target) {
-				return .false_
+				if state.kind != .comparable {
+					return .false_
+				}
+			} else {
+				s_elem := c.get_element_type_of_array_type(source)
+				t_elem := c.get_element_type_of_array_type(target)
+				r := c.relate_types(s_elem, t_elem, mut state)
+				if r != .false_ || state.kind != .comparable {
+					return r
+				}
 			}
-			s_elem := c.get_element_type_of_array_type(source)
-			t_elem := c.get_element_type_of_array_type(target)
-			return c.relate_types(s_elem, t_elem, mut state)
 		}
 
-		return c.relate_structured_types(source, target, mut state)
+		r := c.relate_structured_types(source, target, mut state)
+		if r != .false_ || state.kind != .comparable {
+			return r
+		}
 	}
 
 	if state.kind == .comparable {
@@ -1035,7 +1070,11 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					}
 					continue
 				}
-				if state.error_node != mem.nil_node_id && state.error_code == 0 {
+				is_s_arr_or_tup := c.is_array_type(source) || sd.kind == .tuple
+				is_t_arr_or_tup := c.is_array_type(target) || td.kind == .tuple
+				is_fn_to_non_fn := s_calls.len > 0 && t_calls.len == 0
+				if state.error_node != mem.nil_node_id && state.error_code == 0
+					&& !state.in_signature && !is_fn_to_non_fn && is_s_arr_or_tup == is_t_arr_or_tup {
 					state.error_code = 2741
 					state.error_args = [
 						c.atom_text(tp.name_atom),
@@ -1156,19 +1195,40 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 	s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
 	t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
 
-	// Instantiate generic source signature with target's type params or erased constraints
+	// Instantiate generic source signature with target's type params or inferred from target signature
 	if s_tp.len > 0 {
 		if t_tp.len == s_tp.len {
 			mapper := c.store.create_type_mapper(s_tp, t_tp)
 			inst := c.instantiate_signature(source_id, mapper)
 			eff_ssig = *c.store.get_sig(inst)
 		} else if t_tp.len == 0 {
-			mut targets := []mem.TypeId{cap: s_tp.len}
-			for tp_id in s_tp {
-				con := c.get_constraint_of_type_parameter(tp_id)
-				targets << if con != mem.nil_type_id { con } else { c.store.unknown_type }
+			raw_s_params := c.store.sig_param_slice(ssig.params_start, ssig.params_len)
+			raw_t_params := c.store.sig_param_slice(tsig.params_start, tsig.params_len)
+			mut s_ctx := c.create_inference_context(s_tp)
+			np := if raw_s_params.len < raw_t_params.len {
+				raw_s_params.len
+			} else {
+				raw_t_params.len
 			}
-			mapper := c.store.create_type_mapper(s_tp, targets)
+			for i in 0 .. np {
+				c.infer_types(mut s_ctx, raw_t_params[i].param_type, raw_s_params[i].param_type,
+					false, 0)
+			}
+			if ssig.resolved_ret_type != mem.nil_type_id && tsig.resolved_ret_type != mem.nil_type_id {
+				mut has_missing := false
+				for info in s_ctx.inferences {
+					if info.candidates.len == 0 && info.contra_candidates.len == 0 {
+						has_missing = true
+						break
+					}
+				}
+				if has_missing {
+					c.infer_types(mut s_ctx, tsig.resolved_ret_type, ssig.resolved_ret_type, false,
+						0)
+				}
+			}
+			inferred := c.get_inferred_types(mut s_ctx)
+			mapper := c.store.create_type_mapper(s_tp, inferred)
 			inst := c.instantiate_signature(source_id, mapper)
 			eff_ssig = *c.store.get_sig(inst)
 		} else {
@@ -1176,12 +1236,16 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 		}
 	}
 
+	was_in_sig := state.in_signature
+	state.in_signature = true
+
 	s_params := c.store.sig_param_slice(eff_ssig.params_start, eff_ssig.params_len)
 	t_params := c.store.sig_param_slice(tsig.params_start, tsig.params_len)
 
 	// Source cannot require more parameters than target provides (unless target has rest)
 	t_has_rest := t_params.len > 0 && t_params[t_params.len - 1].is_rest
 	if int(eff_ssig.min_arg_count) > t_params.len && !t_has_rest {
+		state.in_signature = was_in_sig
 		return .false_
 	}
 
@@ -1199,12 +1263,14 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 		if strict_fn {
 			// Contravariant: target param assignable to source param
 			if c.relate_types(t_ty, s_ty, mut state) == .false_ {
+				state.in_signature = was_in_sig
 				return .false_
 			}
 		} else {
 			// Bivariant
 			if c.relate_types(t_ty, s_ty, mut state) == .false_
 				&& c.relate_types(s_ty, t_ty, mut state) == .false_ {
+				state.in_signature = was_in_sig
 				return .false_
 			}
 		}
@@ -1215,12 +1281,15 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 	s_ret := eff_ssig.resolved_ret_type
 	if t_ret != mem.nil_type_id && s_ret != mem.nil_type_id {
 		if (c.store.flags(t_ret) & tf_void) != 0 {
+			state.in_signature = was_in_sig
 			return .true_
 		}
 		if c.relate_types(s_ret, t_ret, mut state) == .false_ {
+			state.in_signature = was_in_sig
 			return .false_
 		}
 	}
+	state.in_signature = was_in_sig
 	return .true_
 }
 

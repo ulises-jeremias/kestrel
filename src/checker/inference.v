@@ -2,6 +2,7 @@ module checker
 
 import ast
 import binder
+import diag
 import mem
 
 pub struct InferenceInfo {
@@ -181,9 +182,12 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		return
 	}
 
-	// Tuple to Array<T> inference
-	if sd.kind == .tuple && c.is_array_type(target) {
-		elem_target := c.get_element_type_of_array_type(target)
+	// Tuple to Array<T> / ReadonlyArray<T> / Iterable<T> / ArrayLike<T> inference
+	if sd.kind == .tuple && (c.is_array_type(target) || c.is_iterable_like_type_ref(target)) {
+		mut elem_target := c.get_element_type_of_array_type(target)
+		if elem_target == mem.nil_type_id || (elem_target == c.store.any_type && td.kind == .type_reference && td.scalar1 >= 1) {
+			elem_target = c.store.type_list_at(td.scalar0)
+		}
 		s_elems := c.store.tuple_elem_slice(sd.scalar4, sd.scalar1)
 		for se in s_elems {
 			c.infer_types(mut ctx, se.element_type, elem_target, contravariant, depth + 1)
@@ -247,7 +251,23 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		if s_calls.len > 0 && t_calls.len > 0 {
 			ssig := c.store.get_sig(s_calls[0])
 			tsig := c.store.get_sig(t_calls[0])
-			s_params := c.store.sig_param_slice(ssig.params_start, ssig.params_len)
+			mut eff_ssig := *ssig
+			s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
+			t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
+			if s_tp.len > 0 && t_tp.len == 0 {
+				raw_s_params := c.store.sig_param_slice(ssig.params_start, ssig.params_len)
+				t_params_0 := c.store.sig_param_slice(tsig.params_start, tsig.params_len)
+				mut s_ctx := c.create_inference_context(s_tp)
+				np := if raw_s_params.len < t_params_0.len { raw_s_params.len } else { t_params_0.len }
+				for i in 0 .. np {
+					c.infer_types(mut s_ctx, t_params_0[i].param_type, raw_s_params[i].param_type,
+						false, depth + 1)
+				}
+				s_inferred := c.get_inferred_types(mut s_ctx)
+				s_mapper := c.store.create_type_mapper(s_tp, s_inferred)
+				eff_ssig = *c.store.get_sig(c.instantiate_signature(s_calls[0], s_mapper))
+			}
+			s_params := c.store.sig_param_slice(eff_ssig.params_start, eff_ssig.params_len)
 			t_params := c.store.sig_param_slice(tsig.params_start, tsig.params_len)
 			n := if s_params.len < t_params.len { s_params.len } else { t_params.len }
 			for i in 0 .. n {
@@ -255,9 +275,9 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				c.infer_types(mut ctx, s_params[i].param_type, t_params[i].param_type, !contravariant,
 					depth + 1)
 			}
-			if ssig.resolved_ret_type != mem.nil_type_id && tsig.resolved_ret_type != mem.nil_type_id {
-				c.infer_types(mut ctx, ssig.resolved_ret_type, tsig.resolved_ret_type, contravariant,
-					depth + 1)
+			if eff_ssig.resolved_ret_type != mem.nil_type_id && tsig.resolved_ret_type != mem.nil_type_id {
+				c.infer_types(mut ctx, eff_ssig.resolved_ret_type, tsig.resolved_ret_type,
+					contravariant, depth + 1)
 			}
 		}
 	}
@@ -267,6 +287,22 @@ fn (c &Checker) same_target_symbol(a mem.TypeId, b mem.TypeId) bool {
 	sa := c.store.get(a).symbol
 	sb := c.store.get(b).symbol
 	return sa != nil_global_symbol_id && sa == sb
+}
+
+fn (c &Checker) is_iterable_like_type_ref(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return false
+	}
+	d := c.store.get(ty)
+	if d.kind != .type_reference || d.type0 == mem.nil_type_id || d.scalar1 < 1 {
+		return false
+	}
+	sym_id := c.store.get(d.type0).symbol
+	if sym_id == nil_global_symbol_id {
+		return false
+	}
+	return c.env.get_symbol(sym_id).name in ['Iterable', 'IterableIterator', 'Iterator', 'ArrayLike',
+		'ReadonlyArray', 'Array']
 }
 
 fn (mut c Checker) infer_from_template_literal(mut ctx InferenceContext, str_val string, target mem.TypeId, contravariant bool, depth int) {
@@ -476,7 +512,11 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 	}
 
 	// Single signature fast path
+	is_super := c.sf.kind(binder.skip_parentheses(c.sf, c.sf.tree.expression_of(expr))) == .super_keyword
 	if sigs.len == 1 {
+		if is_new && !is_super && (c.store.get_sig(sigs[0]).flags & sig_abstract) != 0 {
+			c.error_at_node(expr, 2511)
+		}
 		res_sig, ret_ty, _ := c.try_resolve_signature(expr, sigs[0], type_args, args, true)
 		return res_sig, ret_ty
 	}
@@ -485,21 +525,42 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 	for sig_id in sigs {
 		res_sig, ret_ty, ok := c.try_resolve_signature(expr, sig_id, type_args, args, false)
 		if ok {
+			if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
+				c.error_at_node(expr, 2511)
+			}
 			// Re-run on winning overload with diagnostics/contextual checking enabled if needed
 			return res_sig, ret_ty
 		}
 	}
 
-	// None matched: check arguments for inner errors and report overload mismatch
+	// None matched: check arguments for inner errors and report overload mismatch with elaboration
 	for arg in args {
 		c.check_expression(arg)
 	}
-	if sigs.len == 1 {
-		_, ret_ty, _ := c.try_resolve_signature(expr, sigs[0], type_args, args, true)
-		return sigs[0], ret_ty
+	err_node := if args.len > 0 { args[0] } else { expr }
+	last_sig := sigs[sigs.len - 1]
+	prev_count := c.file_diagnostics.len
+	_, last_ret, _ := c.try_resolve_signature(expr, last_sig, type_args, args, true)
+	mut last_err := []diag.Diagnostic{}
+	if c.file_diagnostics.len > prev_count {
+		for idx in prev_count .. c.file_diagnostics.len {
+			last_err << c.file_diagnostics[idx]
+		}
+		c.file_diagnostics = c.file_diagnostics[..prev_count].clone()
 	}
-	c.error_at_node(expr, 2769)
-	return sigs[0], c.store.get_sig(sigs[0]).resolved_ret_type
+	r := binder.get_error_range_for_node(c.sf, err_node)
+	dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
+	mut top_diag := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, r.pos, dlen, 2769)
+	if last_err.len > 0 && !c.should_skip_file_diagnostics(c.sf) && !c.is_part_worker {
+		mut chain_hdr := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, r.pos, dlen,
+			2770)
+		chain_hdr.message_chain << last_err[0]
+		top_diag.message_chain << chain_hdr
+	}
+	if !c.is_part_worker && !c.should_skip_file_diagnostics(c.sf) {
+		c.file_diagnostics << top_diag
+	}
+	return last_sig, last_ret
 }
 
 fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, args []mem.NodeId, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {

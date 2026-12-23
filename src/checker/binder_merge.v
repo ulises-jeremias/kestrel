@@ -521,6 +521,23 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 }
 
 fn (mut env ProgramEnv) register_builtin_globals() {
+	mut has_lib_files := false
+	for sf in env.files {
+		if sf.is_declaration_file && fs.get_base_file_name(sf.file_name).starts_with('lib.') {
+			has_lib_files = true
+			break
+		}
+	}
+	if has_lib_files {
+		gt_atom := env.intern_atom('globalThis')
+		if gt_atom !in env.globals {
+			gid := env.alloc_global_symbol(binder.sym_block_scoped_variable, gt_atom, 'globalThis')
+			env.symbols[gid].is_builtin = true
+			env.symbols[gid].builtin_kind = 'globalThis'
+			env.globals[gt_atom] = gid
+		}
+		return
+	}
 	builtins := [
 		// Core value + type globals
 		['Array', 'type_value'],

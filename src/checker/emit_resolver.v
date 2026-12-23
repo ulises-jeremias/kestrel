@@ -476,6 +476,12 @@ pub fn (r &CheckerEmitResolver) create_type_of_declaration(mut ctx emit.EmitCont
 		} else {
 			c.get_widened_type(raw_ty)
 		}
+	} else if sf.kind(decl) == .get_accessor {
+		sig := c.get_signature_from_declaration(decl)
+		ret_ty := c.store.get_sig(sig).resolved_ret_type
+		if ret_ty != mem.nil_type_id {
+			ty = ret_ty
+		}
 	}
 	node := r.type_to_ast_node(mut ctx, ty, 0)
 	c.restore_file(prev_sf, prev_bf, prev_idx)
@@ -571,10 +577,20 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 					})
 					f.new_literal_type_node(tok)
 				}
+				.big_int {
+					f.new_verbatim_node(c.atom_text(mem.AtomId(d.scalar0)) + 'n')
+				}
 				else {
 					f.new_keyword_type_node(.any_keyword)
 				}
 			}
+		}
+		.type_parameter {
+			if d.symbol != nil_global_symbol_id {
+				return f.new_type_reference_node(f.new_identifier(c.env.get_symbol(d.symbol).name),
+					mem.empty_node_list_id)
+			}
+			return f.new_keyword_type_node(.any_keyword)
 		}
 		.union {
 			members := c.store.type_list_slice(d.scalar0, d.scalar1)
@@ -583,6 +599,9 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 				nodes << r.type_to_ast_node(mut ctx, m, depth + 1)
 			}
 			return f.new_union_type_node(f.new_node_list(nodes))
+		}
+		.intersection {
+			return f.new_verbatim_node(c.type_to_string(ty))
 		}
 		.tuple {
 			elems := c.store.tuple_elem_slice(d.scalar4, d.scalar1)
