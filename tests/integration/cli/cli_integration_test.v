@@ -871,3 +871,78 @@ fn test_cli_ts2688_and_incremental_tsbuildinfo_parity() {
 	assert out_s1.contains('error TS2322:')
 	assert !out_s1.contains('TSFILE:')
 }
+
+fn test_cli_wave7_parity_extensions_config_refs_and_build_verbose() {
+	tmp := make_tmp_dir('wave7_parity')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. allowArbitraryExtensions: false -> TS6263 at exact specifier span, no duplicate TS2307
+	arb_dir := fs.combine_paths(tmp, 'arb')
+	os.mkdir_all(arb_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(arb_dir, 'styles.d.css.ts'), 'export declare const cls: string;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(arb_dir, 'index.ts'), 'import { cls } from "./styles.css";\nexport { cls };\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(arb_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["index.ts"]
+}') or { panic(err) }
+	c_arb, out_arb, _ := run_cli_mem(['kestrel', '-p', arb_dir, '--pretty', 'false'],
+		arb_dir)
+	assert c_arb == 2
+	assert out_arb.contains('index.ts(1,21): error TS6263:')
+	assert !out_arb.contains('TS2307')
+
+	// 2. Non-object tsconfig root -> TS18003 ordered before TS5092
+	bad_cfg := fs.combine_paths(tmp, 'bad_root')
+	os.mkdir_all(bad_cfg) or { panic(err) }
+	os.write_file(fs.combine_paths(bad_cfg, 'tsconfig.json'), '["not-an-object"]') or {
+		panic(err)
+	}
+	c_bad, out_bad, _ := run_cli_mem(['kestrel', '-p', bad_cfg, '--pretty', 'false'],
+		bad_cfg)
+	assert c_bad != 0
+	idx_18003 := out_bad.index('TS18003') or { -1 }
+	idx_5092 := out_bad.index('TS5092') or { -1 }
+	assert idx_18003 >= 0 && idx_5092 > idx_18003
+
+	// 3. /// <reference path="..." /> TS6053 exact column (1,22)
+	refp := fs.combine_paths(tmp, 'refpath')
+	os.mkdir_all(refp) or { panic(err) }
+	os.write_file(fs.combine_paths(refp, 'a.ts'), '/// <reference path="./missing.d.ts" />\nexport const v = 1;\n') or {
+		panic(err)
+	}
+	c_refp, out_refp, _ := run_cli_mem(['kestrel', '--noEmit', '--pretty', 'false', 'a.ts'],
+		refp)
+	assert c_refp == 2
+	assert out_refp.contains('a.ts(1,22): error TS6053:')
+
+	// 4. -b --verbose prints TS7 header & force rebuild status
+	bdir := fs.combine_paths(tmp, 'bverb')
+	os.mkdir_all(bdir) or { panic(err) }
+	os.write_file(fs.combine_paths(bdir, 'index.ts'), 'export const x = 42;\n') or { panic(err) }
+	os.write_file(fs.combine_paths(bdir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "outDir": "dist"
+  },
+  "include": ["index.ts"]
+}') or { panic(err) }
+	c_bv, out_bv, _ := run_cli_mem(['kestrel', '-b', '.', '--verbose', '--force', '--pretty', 'false'],
+		bdir)
+	assert c_bv == 0
+	assert out_bv.contains('Projects in this build:')
+	assert out_bv.contains('is being forcibly rebuilt')
+	assert out_bv.contains('Building project')
+}

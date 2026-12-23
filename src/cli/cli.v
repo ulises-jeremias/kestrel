@@ -173,10 +173,14 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		file_names: root_files
 	}
 
+	mut sharded_fs := program.new_sharded_dir_cache(fsys)
+	cached_fs := fs.VFS(sharded_fs)
+
 	if config_file_name != '' {
 		t_cfg0 := time.sys_mono_now()
 		ext_cache := tsmod.new_extended_config_cache()
-		parsed_cfg = tsmod.parse_tsconfig(config_file_name, fsys, cur_dir, opts, ext_cache)
+		parsed_cfg = tsmod.parse_tsconfig(config_file_name, cached_fs, cur_dir, opts,
+			ext_cache)
 		config_time_ns = time.sys_mono_now() - t_cfg0
 		effective_opts = parsed_cfg.compiler_options
 		if !opts.list_files_only.is_unknown() {
@@ -185,7 +189,8 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		root_files = parsed_cfg.file_names.clone()
 		config_errors = parsed_cfg.errors.clone()
 		if config_errors.len > 0 {
-			enrich_config_diagnostic_spans(config_file_name, fsys, mut config_errors)
+			enrich_config_diagnostic_spans(config_file_name, cached_fs, mut config_errors)
+			diag.sort_diagnostics(mut config_errors, map[u32]int{})
 		}
 	}
 
@@ -227,7 +232,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	}
 
 	// 6. Standard single compilation
-	lib_cache := new_cli_lib_cache()
+	mut lib_cache := new_cli_lib_cache()
 	mut prog := program.create_program(program.ProgramOptions{
 		root_names: root_files
 		literal_file_names_len: if config_file_name != '' {
@@ -236,13 +241,25 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 			-1
 		}
 		options: effective_opts
-		fsys: fsys
+		fsys: cached_fs
+		sharded_fs_cache: sharded_fs
 		current_dir: cur_dir
 		lib_cache: lib_cache
 		config_diagnostics: config_errors
 		config_time_ns: config_time_ns
+		explain_files: effective_opts.explain_files.is_true()
 	})
+	lib_cache.clear_memory()
 	diags := prog.check_and_emit(true)
+
+	if effective_opts.trace_resolution.is_true() && prog.trace_lines.len > 0 {
+		mut tsb := strings.new_builder(prog.trace_lines.len * 64)
+		for tl in prog.trace_lines {
+			tsb.write_string(tl)
+			tsb.write_u8(`\n`)
+		}
+		io.write_out(tsb.str())
+	}
 
 	print_diagnostics(diags, prog, cur_dir, fsys, eff_pretty, io)
 	if eff_pretty {
@@ -252,25 +269,38 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		}
 	}
 
-	if effective_opts.list_emitted_files.is_true() {
+	if effective_opts.list_emitted_files.is_true() && prog.emitted_files.len > 0 {
+		mut sb := strings.new_builder(prog.emitted_files.len * 64)
 		for ef in prog.emitted_files {
-			io.write_out('TSFILE: ${ef.file_name}\n')
+			sb.write_string('TSFILE: ')
+			sb.write_string(ef.file_name)
+			sb.write_u8(`\n`)
 		}
+		io.write_out(sb.str())
 	}
 
-	if effective_opts.list_files.is_true() || effective_opts.list_files_only.is_true() {
+	if (effective_opts.list_files.is_true() || effective_opts.list_files_only.is_true())
+		&& prog.files.len > 0 {
+		mut sb := strings.new_builder(prog.files.len * 80)
 		for sf in prog.files {
-			io.write_out('${sf.file_name}\n')
+			sb.write_string(sf.file_name)
+			sb.write_u8(`\n`)
 		}
+		io.write_out(sb.str())
 	}
 
-	if effective_opts.explain_files.is_true() {
+	if effective_opts.explain_files.is_true() && prog.file_origins.len > 0 {
+		mut sb := strings.new_builder(prog.file_origins.len * 96)
 		for origin in prog.file_origins {
-			io.write_out('${origin.file_name}\n')
+			sb.write_string(origin.file_name)
+			sb.write_u8(`\n`)
 			if origin.reason != '' {
-				io.write_out('  ${origin.reason}\n')
+				sb.write_string('  ')
+				sb.write_string(origin.reason)
+				sb.write_u8(`\n`)
 			}
 		}
+		io.write_out(sb.str())
 	}
 
 	if effective_opts.diagnostics.is_true() || effective_opts.extended_diagnostics.is_true() {

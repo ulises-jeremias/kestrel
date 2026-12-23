@@ -88,7 +88,7 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 	} else {
 		fs.normalize_path(os.getwd())
 	}
-	dir_cache := fs.new_dir_cache(opts.fsys)
+	dir_cache := new_sharded_dir_cache(opts.fsys)
 	eff_fs := fs.VFS(dir_cache)
 	case_sensitive := eff_fs.use_case_sensitive_file_names()
 	ext_cache := tsmod.new_extended_config_cache()
@@ -197,6 +197,22 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 		return result
 	}
 
+	if opts.build_cmd.build_options.verbose.is_true() && !opts.build_cmd.build_options.clean.is_true()
+		&& nodes.len > 0 {
+		mut proj_lines := []string{cap: nodes.len}
+		for i in topo_order {
+			rel := fs.get_relative_path_from_directory(cur_dir, nodes[i].config_path,
+				fs.ComparePathsOptions{
+				use_case_sensitive_file_names: case_sensitive
+				current_directory: cur_dir
+			})
+			proj_lines << '\n    * ${rel}'
+		}
+		d_hdr := diag.new_diagnostic_by_code(0, '', 0, 0, 6355, proj_lines.join(''))
+		ts := format_watch_time(time.now())
+		log_msg(&opts, '${ts} - ${d_hdr.message}\n')
+	}
+
 	// Group topo_order by DAG depth so each depth level can execute concurrently
 	mut max_depth := 0
 	for i in topo_order {
@@ -233,7 +249,7 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 				}
 				n_item := nodes[idx]
 				outcomes[idx] = build_single_project(&n_item, &failed_upstream, stop_on_errors,
-					&opts, eff_fs, cur_dir, lib_dir, eff_lib_cache)
+					&opts, eff_fs, dir_cache, cur_dir, lib_dir, eff_lib_cache)
 				if outcomes[idx].has_errors || nodes[idx].has_errors {
 					mark_dependents_failed(idx, &nodes, mut failed_upstream)
 				}
@@ -247,7 +263,7 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 			opts_ref := &opts
 			mut threads := []thread{cap: eff_b}
 			for _ in 0 .. eff_b {
-				threads << spawn fn [lvl, nodes_ref, failed_ref, stop_on_errors, opts_ref, eff_fs, cur_dir, lib_dir, eff_lib_cache, mut lvl_cursor, mut lvl_mu, mut outcomes] () {
+				threads << spawn fn [lvl, nodes_ref, failed_ref, stop_on_errors, opts_ref, eff_fs, dir_cache, cur_dir, lib_dir, eff_lib_cache, mut lvl_cursor, mut lvl_mu, mut outcomes] () {
 					for {
 						lvl_mu.lock()
 						pos := lvl_cursor
@@ -259,7 +275,7 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 						lvl_mu.unlock()
 						idx := lvl[pos]
 						out := build_single_project(&(*nodes_ref)[idx], failed_ref, stop_on_errors,
-							opts_ref, eff_fs, cur_dir, lib_dir, eff_lib_cache)
+							opts_ref, eff_fs, dir_cache, cur_dir, lib_dir, eff_lib_cache)
 						lvl_mu.lock()
 						outcomes[idx] = out
 						lvl_mu.unlock()
@@ -378,7 +394,7 @@ fn visit_project_dfs(config_path string, is_referenced bool, cur_dir string, fsy
 	return idx
 }
 
-fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on_errors bool, opts &BuildRunOptions, fsys fs.VFS, cur_dir string, lib_dir string, lib_cache &LibSnapshotStore) BuildProjectOutcome {
+fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on_errors bool, opts &BuildRunOptions, fsys fs.VFS, dir_cache &ShardedDirCache, cur_dir string, lib_dir string, lib_cache &LibSnapshotStore) BuildProjectOutcome {
 	mut out := BuildProjectOutcome{}
 	verbose := opts.build_cmd.build_options.verbose.is_true()
 	force := opts.build_cmd.build_options.force.is_true()
@@ -402,10 +418,16 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 		return out
 	}
 
+	rel_cfg := fs.get_relative_path_from_directory(cur_dir, node.config_path, fs.ComparePathsOptions{
+		use_case_sensitive_file_names: fsys.use_case_sensitive_file_names()
+		current_directory: cur_dir
+	})
+
 	if node.parsed.file_names.len == 0 && node.parsed.project_references.len > 0 {
 		// Solution tsconfig.json (references only, no files)
 		if verbose {
-			out.log_lines << "Project '${node.config_path}' is a solution config with no source files"
+			ts := format_watch_time(time.now())
+			out.log_lines << "${ts} - Project '${rel_cfg}' is a solution config with no source files\n"
 		}
 		out.up_to_date = true
 		return out
@@ -417,7 +439,10 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 		up_to_date, why := is_project_up_to_date(node, fsys, cur_dir)
 		if up_to_date {
 			if verbose {
-				out.log_lines << "Project '${node.config_path}' is up to date because newest input is older than output"
+				ts := format_watch_time(time.now())
+				d_utd := diag.new_diagnostic_by_code(0, '', 0, 0, 6361, rel_cfg)
+				_ = why
+				out.log_lines << '${ts} - ${d_utd.message}\n'
 			}
 			out.up_to_date = true
 			return out
@@ -426,12 +451,20 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 	}
 
 	if verbose || dry {
-		msg := "Project '${node.config_path}' is out of date because ${reason}"
-		out.log_lines << msg
+		ts := format_watch_time(time.now())
+		if force {
+			d_force := diag.new_diagnostic_by_code(0, '', 0, 0, 6388, rel_cfg)
+			out.log_lines << '${ts} - ${d_force.message}\n'
+		} else {
+			out.log_lines << "${ts} - Project '${rel_cfg}' is out of date because ${reason}\n"
+		}
 		if dry {
-			out.dry_lines << "Would build project '${node.config_path}'"
+			d_dry := diag.new_diagnostic_by_code(0, '', 0, 0, 6357, rel_cfg)
+			out.dry_lines << d_dry.message
 			return out
 		}
+		d_bld := diag.new_diagnostic_by_code(0, '', 0, 0, 6358, rel_cfg)
+		out.log_lines << '${ts} - ${d_bld.message}\n'
 	}
 
 	mut prog_opts := node.parsed.compiler_options.clone()
@@ -440,11 +473,13 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 		root_names: node.parsed.file_names
 		options: prog_opts
 		fsys: fsys
+		sharded_fs_cache: dir_cache
 		current_dir: cur_dir
 		lib_dir: lib_dir
 		lib_cache: unsafe { lib_cache }
 		cancel: opts.cancel
 		ignore_incremental_skip: force
+		explain_files: prog_opts.explain_files.is_true()
 	})
 	diags := prog.check_and_emit(true)
 	out.diagnostics = diags

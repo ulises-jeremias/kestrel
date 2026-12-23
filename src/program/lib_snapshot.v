@@ -184,7 +184,13 @@ fn snapshot_key(lib_name string, target int, h0 u64, h1 u64) string {
 
 fn snapshot_disk_path(cache_dir string, lib_name string, target int, h0 u64) string {
 	safe_name := lib_name.replace('/', '_').replace('\\', '_')
-	return os.join_path(cache_dir, '${safe_name}.${target}.${h0:016x}.klib')
+	return os.join_path(cache_dir, '${safe_name}.${target}.v${klib_version}.${h0:016x}.klib')
+}
+
+pub fn (mut s LibSnapshotStore) clear_memory() {
+	s.mu.lock()
+	s.cache.clear()
+	s.mu.unlock()
 }
 
 pub fn (mut s LibSnapshotStore) try_instantiate(lib_name string, file_name string, path string, text string, target int, atoms &mem.AtomTable, file_id mem.FileId) ?(&ast.SourceFileData, &binder.BoundFile) {
