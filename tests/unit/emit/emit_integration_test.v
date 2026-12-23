@@ -813,3 +813,40 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 	parsed_legacy := emit.parse_build_info(legacy_json) or { panic(err) }
 	assert parsed_legacy.program or { panic('missing program') }.file_names == ['../a.ts']
 }
+
+fn test_empty_and_script_use_strict_emit_parity() {
+	// Empty file emits `"use strict";\n` (14B) under default/strict/esnext
+	mut sf_empty := parse_and_freeze('/proj_us/index.ts', '', .ts)
+	defer {
+		sf_empty.free()
+	}
+	res_def := emit.emit_source_file_syntax_only(&sf_empty, &tsmod.CompilerOptions{})
+	assert res_def.emitted_files[0].text == '"use strict";\n'
+
+	res_esm_empty := emit.emit_source_file_syntax_only(&sf_empty, &tsmod.CompilerOptions{
+		module: .esnext
+		strict: .ts_true
+	})
+	assert res_esm_empty.emitted_files[0].text == '"use strict";\n'
+
+	// ESM module with `export` does NOT duplicate `"use strict";`
+	mut sf_esm := parse_and_freeze('/proj_us/mod.ts', 'export const x = 1;\n', .ts)
+	defer {
+		sf_esm.free()
+	}
+	res_esm_mod := emit.emit_source_file_syntax_only(&sf_esm, &tsmod.CompilerOptions{
+		module: .esnext
+		strict: .ts_true
+	})
+	assert res_esm_mod.emitted_files[0].text == 'export const x = 1;\n'
+
+	// Explicit "use strict"; already present is not duplicated
+	mut sf_dup := parse_and_freeze('/proj_us/dup.ts', '"use strict";\nconst a = 1;\n', .ts)
+	defer {
+		sf_dup.free()
+	}
+	res_dup := emit.emit_source_file_syntax_only(&sf_dup, &tsmod.CompilerOptions{
+		strict: .ts_true
+	})
+	assert res_dup.emitted_files[0].text == '"use strict";\nconst a = 1;\n'
+}

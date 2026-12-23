@@ -123,10 +123,33 @@ fn (mut t ModuleTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 		}
 	}
 
+	// Match TS7 estransforms.NewUseStrictTransformer:
+	// ESM external modules are inherently strict when emitted as ESM;
+	// scripts (including empty files) and CJS outputs emit `"use strict";` when alwaysStrict is enabled/default.
+	skip_use_strict := t.has_module_syntax && int(t.opts.module_kind) >= int(tsmod.ModuleKind.es2015)
+		&& (t.opts.module_kind == .preserve || int(t.effective_module_kind) >= int(tsmod.ModuleKind.es2015))
+	if !skip_use_strict && t.opts.compiler_options.always_strict.is_true_or_unknown()
+		&& !starts_with_use_strict_directive(t.ctx, items) {
+		t.ctx.need_use_strict = true
+	}
+
 	if t.effective_module_kind == .commonjs {
 		return t.transform_commonjs_source_file(sf_node, items)
 	}
 	return t.transform_esm_source_file(sf_node, stmts, items)
+}
+
+fn starts_with_use_strict_directive(ctx &EmitContext, items []mem.NodeId) bool {
+	if items.len == 0 {
+		return false
+	}
+	first := items[0]
+	if ctx.kind(first) != .expression_statement {
+		return false
+	}
+	expr := ctx.expression_of(first)
+	return expr != mem.nil_node_id && ctx.kind(expr) == .string_literal
+		&& ctx.literal_text(expr) == 'use strict'
 }
 
 // ── ESM & Relative Extension Rewriting ────────────────────────────────────────
