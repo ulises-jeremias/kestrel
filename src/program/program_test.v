@@ -317,3 +317,43 @@ fn test_watch_session_incremental_rebuild_and_cancel() {
 	ws.close()
 	_ = logs
 }
+
+fn test_require_extra_imports_js_only() {
+	tmp := make_temp_dir('req_js_only')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(fs.combine_paths(tmp, 'only_ts.ts'), 'const m = require("./ignored_from_ts");\nexport const a = m;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'ignored_from_ts.ts'), 'export const ig = 1;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'only_js.js'), 'const m = require("./loaded_from_js");\nmodule.exports = m;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'loaded_from_js.ts'), 'export const ld = 2;\n') or {
+		panic(err)
+	}
+
+	mut prog := create_program(ProgramOptions{
+		root_names: [fs.combine_paths(tmp, 'only_ts.ts'), fs.combine_paths(tmp, 'only_js.js')]
+		options: tsmod.CompilerOptions{
+			target: .es2022
+			module: .commonjs
+			allow_js: .ts_true
+			no_lib: .ts_true
+			no_emit: .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	mut names := []string{}
+	for sf in prog.files {
+		names << fs.get_base_file_name(sf.file_name)
+	}
+	assert 'ignored_from_ts.ts' !in names
+	assert 'loaded_from_js.ts' in names
+}
