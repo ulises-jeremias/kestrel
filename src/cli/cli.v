@@ -230,6 +230,11 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	lib_cache := new_cli_lib_cache()
 	mut prog := program.create_program(program.ProgramOptions{
 		root_names: root_files
+		literal_file_names_len: if config_file_name != '' {
+			parsed_cfg.literal_file_names_len
+		} else {
+			-1
+		}
 		options: effective_opts
 		fsys: fsys
 		current_dir: cur_dir
@@ -700,6 +705,11 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 	if config_file == '' {
 		return
 	}
+	for mut d in errs {
+		if d.start == 0 && d.length == 0 && d.code in [u32(5083), 18003] {
+			d.file_name = ''
+		}
+	}
 	text := fsys.read_file(config_file) or { return }
 	parsed := tsmod.parse_jsonc(text, tsmod.JsonParseOptions{
 		allow_comments: true
@@ -713,6 +723,10 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 	co := parsed.root.get('compilerOptions') or { tsmod.JsonValue{} }
 	for mut d in errs {
 		if d.start != 0 || d.length != 0 {
+			continue
+		}
+		if d.code in [u32(5083), 18003] {
+			d.file_name = ''
 			continue
 		}
 		if d.file_name == '' {
@@ -762,6 +776,10 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 			if ok2 {
 				d.start = p2
 				d.length = l2
+				continue
+			}
+			if d.code in [u32(5102), 5108] {
+				d.file_name = ''
 			}
 		}
 	}

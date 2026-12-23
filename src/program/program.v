@@ -96,6 +96,7 @@ pub fn (mut c ProgramFileCache) free() {
 pub struct ProgramOptions {
 pub mut:
 	root_names              []string
+	literal_file_names_len  int                = -1
 	options                 tsmod.CompilerOptions
 	fsys                    fs.VFS             = fs.new_os_fs()
 	current_dir             string
@@ -403,38 +404,49 @@ pub fn create_program(opts ProgramOptions) &Program {
 	// 1. Validate & queue root files
 	allow_js := prog.options.get_allow_js()
 	resolve_json := prog.options.resolve_json_module.is_true()
-	for raw_root in opts.root_names {
+	for idx, raw_root in opts.root_names {
+		from_tsconfig_files := opts.literal_file_names_len >= 0
+			&& idx < opts.literal_file_names_len
 		abs := fs.get_normalized_absolute_path(raw_root, cur_dir)
+		display_path := if from_tsconfig_files { abs } else { raw_root }
+		reason_code := if from_tsconfig_files { u32(1409) } else { u32(1427) }
 		canon := fs.get_canonical_file_name(abs, case_sensitive)
 		is_dir := eff_fs.directory_exists(abs)
 		exists := !is_dir && eff_fs.file_exists(abs)
 		if is_dir {
-			prog.program_diagnostics << make_root_file_diag(6231, abs,
-				"'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
+			if fs.has_ts_file_extension(abs) || fs.has_js_file_extension(abs) {
+				prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6053,
+					display_path)
+			} else {
+				prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6231,
+					display_path, "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
+			}
 			continue
 		}
 		if !exists {
 			if fs.extension(abs) == '' {
-				prog.program_diagnostics << make_root_file_diag(6231, abs,
-					"'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
+				prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6231,
+					display_path, "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
 			} else {
-				prog.program_diagnostics << make_root_file_diag(6053, abs)
+				prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6053,
+					display_path)
 			}
 			continue
 		}
 		if fs.has_js_file_extension(abs) && !allow_js {
-			prog.program_diagnostics << make_root_file_diag(6504, abs)
+			prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6504,
+				display_path)
 			continue
 		}
 		is_json := fs.has_json_file_extension(abs)
 		if !fs.has_ts_file_extension(abs) && !fs.has_js_file_extension(abs)
 			&& !(resolve_json && is_json) {
 			if fs.extension(abs) == '' {
-				prog.program_diagnostics << make_root_file_diag(6231, abs,
-					"'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
+				prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6231,
+					display_path, "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
 			} else {
-				prog.program_diagnostics << make_root_file_diag(6054, abs,
-					"'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
+				prog.program_diagnostics << make_root_file_diag_with_reason(reason_code, 6054,
+					display_path, "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'")
 			}
 			continue
 		}
@@ -444,7 +456,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 				file_name: abs
 				canon_path: canon
 				is_root: true
-				reason: 'Root file specified for compilation'
+				reason: if from_tsconfig_files {
+					"Part of 'files' list in tsconfig.json"
+				} else {
+					'Root file specified for compilation'
+				}
 			}
 		}
 	}
@@ -693,33 +709,17 @@ pub fn create_program(opts ProgramOptions) &Program {
 	return prog
 }
 
-fn default_resolution_mode_for_file(file_name string, opts &tsmod.CompilerOptions) tsmod.ResolutionMode {
-	if fs.file_extension_is(file_name, fs.ext_mts) || fs.file_extension_is(file_name, fs.ext_dmts)
-		|| fs.file_extension_is(file_name, fs.ext_mjs) {
-		return .esnext
-	}
-	if fs.file_extension_is(file_name, fs.ext_cts) || fs.file_extension_is(file_name, fs.ext_dcts)
-		|| fs.file_extension_is(file_name, fs.ext_cjs) {
-		return .commonjs
-	}
-	mk := opts.get_emit_module_kind()
-	if mk == .commonjs {
-		return .commonjs
-	}
-	return .esnext
-}
-
 fn extract_import_specifier(sf &ast.SourceFileData, imp_node mem.NodeId) string {
 	k := sf.kind(imp_node)
 	if k == .string_literal || k == .no_substitution_template_literal {
 		return sf.tree.literal_text(imp_node)
 	}
-	ms := sf.tree.get_node_field(imp_node, ast.slot_module_specifier[..])
+	ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
 	if ms != mem.nil_node_id {
 		return sf.tree.literal_text(ms)
 	}
 	if k == .import_equals_declaration {
-		mref := sf.tree.get_node_field(imp_node, ast.slot_module_reference[..])
+		mref := sf.tree.get_node_field_row(imp_node, &ast.slot_module_reference)
 		if sf.kind(mref) == .external_module_reference {
 			expr := sf.tree.expression_of(mref)
 			if expr != mem.nil_node_id {
@@ -803,9 +803,9 @@ fn extract_extra_imports(sf &ast.SourceFileData) []ExtraImportSpec {
 		cls := u8((w0 >> 16) & 0xff)
 		scount := int(ast.class_slots[cls])
 		if kind == .import_type {
-			arg := sf.tree.get_node_field(nid, ast.slot_argument[..])
+			arg := sf.tree.get_node_field_row(nid, &ast.slot_argument)
 			if sf.kind(arg) == .literal_type {
-				lit := sf.tree.get_node_field(arg, ast.slot_literal[..])
+				lit := sf.tree.get_node_field_row(arg, &ast.slot_literal)
 				lk := sf.kind(lit)
 				if lk == .string_literal || lk == .no_substitution_template_literal {
 					spec := sf.tree.literal_text(lit)
@@ -823,7 +823,7 @@ fn extract_extra_imports(sf &ast.SourceFileData) []ExtraImportSpec {
 			is_dyn_imp := ck == .import_keyword
 			is_req := ck == .identifier && sf.tree.identifier_text(callee) == 'require'
 			if is_dyn_imp || is_req {
-				args_list := sf.tree.get_list_field(nid, ast.slot_arguments[..])
+				args_list := sf.tree.get_list_field_row(nid, &ast.slot_arguments)
 				if sf.tree.list_len(args_list) >= 1 {
 					arg0 := sf.tree.list_at(args_list, 0)
 					ak := sf.kind(arg0)
@@ -1049,6 +1049,34 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					reason: "Type library referenced via '${tref.file_name}' from file '${sf.file_name}'"
 				}
 				is_file_dep: true
+			}
+		}
+	}
+
+	// Synthetic tslib import when --importHelpers is enabled (matching TS7 fileloader.go)
+	if opts.import_helpers.is_true() {
+		is_js := fs.has_js_file_extension(sf.file_name)
+		is_ext_mod := sf.external_module_indicator != mem.nil_node_id
+		if is_js || (!sf.is_declaration_file && (opts.get_isolated_modules() || is_ext_mod)) {
+			resolved_tslib, _ := eff_res.resolve_module_name('tslib', sf.file_name, res_mode,
+				none)
+			if resolved_tslib.is_resolved() {
+				target_abs := fs.normalize_path(resolved_tslib.resolved_file_name)
+				skip, next_depth := should_elide_or_skip_resolved_module(&resolved_tslib,
+					target_abs, opts, job.depth, allow_js)
+				if !skip {
+					target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
+					res.next_refs << ResolvedRefJob{
+						job: PendingFileJob{
+							file_name: target_abs
+							canon_path: target_canon
+							depth: next_depth
+							package_id_key: resolved_tslib.package_id.str()
+							reason: "Imported via 'tslib' from file '${sf.file_name}'"
+						}
+						is_file_dep: true
+					}
+				}
 			}
 		}
 	}
@@ -1319,7 +1347,7 @@ fn compute_common_source_dir(files []&ast.SourceFileData, opts &tsmod.CompilerOp
 	return computed
 }
 
-fn (p &Program) find_tsconfig_option_span(option1 string, option2 string, on_key bool) (string, i32, i32) {
+fn (p &Program) find_tsconfig_option_span(option1 string, option2 string, on_key bool, fallback_to_co bool) (string, i32, i32) {
 	if p.options.config_file_path == '' {
 		return '', 0, 0
 	}
@@ -1331,43 +1359,59 @@ fn (p &Program) find_tsconfig_option_span(option1 string, option2 string, on_key
 		file_name: p.options.config_file_path
 	})
 	if parsed.root.kind != .object_kind {
-		return p.options.config_file_path, 0, 0
+		return '', 0, 0
 	}
-	co := parsed.root.get('compilerOptions') or { return p.options.config_file_path, 0, 0 }
-	if co.kind != .object_kind {
-		return p.options.config_file_path, 0, 0
-	}
-	for name in [option1, option2] {
-		if name == '' {
-			continue
-		}
-		for i := co.properties.len - 1; i >= 0; i-- {
-			prop := co.properties[i]
-			if prop.key == name {
-				if on_key {
-					return p.options.config_file_path, prop.key_pos, prop.key_end - prop.key_pos
+	if co := parsed.root.get('compilerOptions') {
+		if co.kind == .object_kind {
+			for name in [option1, option2] {
+				if name == '' {
+					continue
 				}
-				return p.options.config_file_path, prop.value.pos, prop.value.end - prop.value.pos
+				for i := co.properties.len - 1; i >= 0; i-- {
+					prop := co.properties[i]
+					if prop.key == name {
+						if on_key {
+							return p.options.config_file_path, prop.key_pos, prop.key_end - prop.key_pos
+						}
+						return p.options.config_file_path, prop.value.pos, prop.value.end - prop.value.pos
+					}
+				}
 			}
 		}
 	}
-	return p.options.config_file_path, 0, 0
+	if fallback_to_co {
+		for i := parsed.root.properties.len - 1; i >= 0; i-- {
+			prop := parsed.root.properties[i]
+			if prop.key == 'compilerOptions' {
+				return p.options.config_file_path, prop.key_pos, prop.key_end - prop.key_pos
+			}
+		}
+	}
+	return '', 0, 0
 }
 
-fn make_root_file_diag(code u32, args ...string) diag.Diagnostic {
+fn make_root_file_diag_with_reason(reason_code u32, code u32, args ...string) diag.Diagnostic {
 	mut d := diag.new_diagnostic_by_code(0, '', 0, 0, code, ...args)
 	mut chain := diag.new_diagnostic_by_code(0, '', 0, 0, 1430)
-	chain.message_chain << diag.new_diagnostic_by_code(0, '', 0, 0, 1427)
+	chain.message_chain << diag.new_diagnostic_by_code(0, '', 0, 0, reason_code)
 	d.message_chain << chain
 	return d
 }
 
-fn (mut p Program) add_option_diagnostic(on_key bool, opt1 string, opt2 string, code u32, args ...string) int {
-	file_name, start, len := p.find_tsconfig_option_span(opt1, opt2, on_key)
+fn make_root_file_diag(code u32, args ...string) diag.Diagnostic {
+	return make_root_file_diag_with_reason(1427, code, ...args)
+}
+
+fn (mut p Program) add_option_diagnostic_ex(on_key bool, opt1 string, opt2 string, fallback_to_co bool, code u32, args ...string) int {
+	file_name, start, len := p.find_tsconfig_option_span(opt1, opt2, on_key, fallback_to_co)
 	d := diag.new_diagnostic_by_code(0, file_name, start, len, code, ...args)
 	p.program_diagnostics << d
 	p.has_option_errors = true
 	return p.program_diagnostics.len - 1
+}
+
+fn (mut p Program) add_option_diagnostic(on_key bool, opt1 string, opt2 string, code u32, args ...string) int {
+	return p.add_option_diagnostic_ex(on_key, opt1, opt2, false, code, ...args)
 }
 
 fn (mut p Program) add_removed_option_diagnostic(name string, value string, use_instead string) {
@@ -1502,7 +1546,7 @@ fn (mut p Program) validate_program_options() {
 					}
 					rel59 := fs.get_relative_path_from_file(opts.config_file_path,
 						fs.remove_trailing_directory_separator(dir59), cmp_opts)
-					idx5011 := p.add_option_diagnostic(true, opt1, opt2, 5011,
+					idx5011 := p.add_option_diagnostic_ex(true, opt1, opt2, true, 5011,
 						fs.get_base_file_name(opts.config_file_path), rel59)
 					if idx5011 >= 0 && idx5011 < p.program_diagnostics.len {
 						p.program_diagnostics[idx5011].message_chain << diag.new_diagnostic_by_code(0,
@@ -1568,28 +1612,39 @@ pub fn resolve_build_info_file_path(opts &tsmod.CompilerOptions, current_dir str
 pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	t_total_start := time.sys_mono_now()
 
-	// Collect config + syntactic + program diagnostics
+	// Collect config + syntactic diagnostics (matching TS7 GetDiagnosticsOfAnyProgram)
 	mut all_diags := p.config_diagnostics.clone()
+	mut has_syntactic := false
 	for sf in p.files {
 		for d in sf.parse_diagnostics {
 			all_diags << d
+			if d.category == .error {
+				has_syntactic = true
+			}
 		}
 		for d in sf.js_diagnostics {
 			all_diags << d
-		}
-		for d in sf.jsdoc_diagnostics {
-			all_diags << d
+			if d.category == .error {
+				has_syntactic = true
+			}
 		}
 	}
-	for d in p.program_diagnostics {
-		all_diags << d
-	}
-	for i, bf in p.bound_files {
-		if p.should_skip_type_check(p.files[i]) {
-			continue
+	if !has_syntactic {
+		for sf in p.files {
+			for d in sf.jsdoc_diagnostics {
+				all_diags << d
+			}
 		}
-		for d in bf.bind_diagnostics {
+		for d in p.program_diagnostics {
 			all_diags << d
+		}
+		for i, bf in p.bound_files {
+			if p.should_skip_type_check(p.files[i]) {
+				continue
+			}
+			for d in bf.bind_diagnostics {
+				all_diags << d
+			}
 		}
 	}
 
@@ -1618,11 +1673,11 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		p.stats.build_info_read_time_ns += time.sys_mono_now() - bi_t0
 	}
 
-	// Type Checking: continue checking even when syntactic parse diagnostics exist;
-	// only skip type checking on blocking program/CLI option errors (e.g. TS5108/TS5102/TS5011).
+	// Type Checking: matches TS7 GetDiagnosticsOfAnyProgram — skip semantic checking when
+	// syntactic parse diagnostics or blocking program/CLI option errors exist.
 	mut env := unsafe { &checker.ProgramEnv(nil) }
 	mut check_res := checker.CheckResult{}
-	if !p.options.no_check.is_true() && !p.has_option_errors {
+	if !has_syntactic && !p.options.no_check.is_true() && !p.has_option_errors {
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
 		pool_opts := checker.resolve_pool_options(p.options, p.cancel)
 		t_chk0 := time.sys_mono_now()
@@ -1728,8 +1783,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 
 	// Write .tsbuildinfo when incremental
 	if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled {
-		_ = prev_build_info
-		bi := p.build_incremental_info(&all_diags, has_error)
+		bi := p.build_incremental_info(bi_path, prev_build_info != none, &all_diags, has_error)
 		p.fsys.write_file(bi_path, bi.to_json()) or {}
 	}
 
@@ -1744,23 +1798,67 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	return p.all_diagnostics
 }
 
-fn (p &Program) build_incremental_info(all_diags &[]diag.Diagnostic, has_error bool) emit.BuildInfo {
+fn rel_to_build_info(bi_dir string, path string, cmp_opts fs.ComparePathsOptions) string {
+	if path == '' {
+		return ''
+	}
+	return fs.ensure_path_is_non_module_name(fs.get_relative_path_from_directory(bi_dir,
+		path, cmp_opts))
+}
+
+fn file_affects_global_scope(sf &ast.SourceFileData) bool {
+	if sf.external_module_indicator != mem.nil_node_id
+		|| sf.common_js_module_indicator != mem.nil_node_id
+		|| fs.has_json_file_extension(sf.file_name) {
+		return false
+	}
+	if sf.root == mem.nil_node_id {
+		return false
+	}
+	stmts := sf.tree.get_list_field_row(sf.root, &ast.slot_statements)
+	if stmts == mem.nil_node_list_id {
+		return false
+	}
+	n := sf.tree.list_len(stmts)
+	for i in 0 .. n {
+		st := sf.tree.list_at(stmts, i)
+		if sf.kind(st) != .module_declaration {
+			return true
+		}
+		name_id := sf.tree.name_of(st)
+		if sf.kind(name_id) != .string_literal {
+			return true
+		}
+	}
+	return false
+}
+
+fn (p &Program) build_incremental_info(bi_path string, has_prev_bi bool, all_diags &[]diag.Diagnostic, has_error bool) emit.BuildInfo {
 	mut file_names := []string{cap: p.files.len}
 	mut file_infos := []emit.BuildInfoFileInfo{cap: p.files.len}
 	mut roots := []emit.BuildInfoRoot{}
 	mut run_start := 0
 	mut run_end := 0
 	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	bi_dir := fs.get_directory_path(bi_path)
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: case_sensitive
+		current_directory: p.current_dir
+	}
 	for i, sf in p.files {
 		fid := i + 1
-		file_names << sf.file_name
+		if u32(fid) in p.default_lib_files {
+			file_names << fs.get_base_file_name(sf.file_name)
+		} else {
+			file_names << rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
+		}
 		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
 		h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
 		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
 		file_infos << emit.BuildInfoFileInfo{
 			version: h
 			signature: h
-			affects_global_scope: !sf.is_declaration_file && sf.external_module_indicator == mem.nil_node_id
+			affects_global_scope: file_affects_global_scope(sf)
 			implied_node_format: fmt
 		}
 		if u32(fid) in p.root_file_ids {
@@ -1840,18 +1938,20 @@ fn (p &Program) build_incremental_info(all_diags &[]diag.Diagnostic, has_error b
 		}
 	}
 	mut sem_diags := []emit.BuildInfoSemanticDiagnostic{}
-	for i in 0 .. p.files.len {
-		fid := i + 1
-		if ds := diags_by_file[fid] {
-			sem_diags << emit.BuildInfoSemanticDiagnostic{
-				diagnostics: emit.BuildInfoDiagnosticsOfFile{
-					file_id: fid
-					diagnostics: ds
+	if has_prev_bi || diags_by_file.len > 0 {
+		for i in 0 .. p.files.len {
+			fid := i + 1
+			if ds := diags_by_file[fid] {
+				sem_diags << emit.BuildInfoSemanticDiagnostic{
+					diagnostics: emit.BuildInfoDiagnosticsOfFile{
+						file_id: fid
+						diagnostics: ds
+					}
 				}
-			}
-		} else {
-			sem_diags << emit.BuildInfoSemanticDiagnostic{
-				file_id: fid
+			} else if has_prev_bi {
+				sem_diags << emit.BuildInfoSemanticDiagnostic{
+					file_id: fid
+				}
 			}
 		}
 	}
@@ -1859,8 +1959,23 @@ fn (p &Program) build_incremental_info(all_diags &[]diag.Diagnostic, has_error b
 	mut latest_dts := ''
 	for ef in p.emitted_files {
 		if fs.is_declaration_file_name(ef.file_name) {
-			latest_dts = ef.file_name
+			latest_dts = rel_to_build_info(bi_dir, ef.file_name, cmp_opts)
 		}
+	}
+
+	mut rel_opts := p.options.clone()
+	if rel_opts.out_dir != '' {
+		rel_opts.out_dir = rel_to_build_info(bi_dir, rel_opts.out_dir, cmp_opts)
+	}
+	if rel_opts.root_dir != '' {
+		rel_opts.root_dir = rel_to_build_info(bi_dir, rel_opts.root_dir, cmp_opts)
+	}
+	if rel_opts.declaration_dir != '' {
+		rel_opts.declaration_dir = rel_to_build_info(bi_dir, rel_opts.declaration_dir, cmp_opts)
+	}
+	if rel_opts.ts_build_info_file != '' {
+		rel_opts.ts_build_info_file = rel_to_build_info(bi_dir, rel_opts.ts_build_info_file,
+			cmp_opts)
 	}
 
 	return emit.BuildInfo{
@@ -1869,7 +1984,7 @@ fn (p &Program) build_incremental_info(all_diags &[]diag.Diagnostic, has_error b
 			file_names: file_names
 			file_infos: file_infos
 			root: roots
-			options: emit.compiler_options_to_build_info_map(&p.options)
+			options: emit.compiler_options_to_build_info_map(&rel_opts)
 			file_ids_list: file_ids_list
 			referenced_map: referenced_map
 			semantic_diagnostics_per_file: sem_diags
