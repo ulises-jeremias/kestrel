@@ -688,12 +688,25 @@ pub fn (mut r ModuleResolver) resolve_config(module_name string, containing_file
 }
 
 pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name string, containing_file string, resolution_mode ResolutionMode, redirect ?ResolvedProjectRef) (ResolvedTypeReferenceDirective, []TraceEntry) {
-	containing_dir := fs.get_directory_path(containing_file)
+	opts := if red := redirect { red.compiler_options } else { r.compiler_options }
 	redirect_name := if red := redirect { red.config_name } else { '' }
 	from_inferred := containing_file.ends_with('__inferred type names__.ts')
+	mut containing_dir := fs.get_directory_path(containing_file)
+	if from_inferred && opts.config_file_path != '' {
+		cfg_dir := fs.get_directory_path(opts.config_file_path)
+		if cfg_dir != '' {
+			containing_dir = cfg_dir
+		}
+	}
+	mr := opts.get_module_resolution_kind()
+	effective_mode := if from_inferred && resolution_mode == .commonjs && mr == .bundler {
+		ResolutionMode.none_
+	} else {
+		resolution_mode
+	}
 	trace_enabled := r.compiler_options.trace_resolution.is_true()
 
-	key := '${containing_dir}\x00${type_ref_name}\x00${int(resolution_mode)}\x00${redirect_name}\x00${from_inferred}'
+	key := '${containing_dir}\x00${type_ref_name}\x00${int(effective_mode)}\x00${redirect_name}\x00${from_inferred}'
 	si := shard_for_key(key)
 	if !trace_enabled {
 		r.type_shards[si].mu.rlock()
@@ -704,7 +717,6 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 		r.type_shards[si].mu.runlock()
 	}
 
-	opts := if red := redirect { red.compiler_options } else { r.compiler_options }
 	type_roots, from_config := opts.get_effective_type_roots(r.current_directory)
 	mut state := ResolutionState{
 		resolver: unsafe { r }
@@ -714,15 +726,14 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 		extensions: ext_flag_dts
 		compiler_options: opts
 	}
-	mr := opts.get_module_resolution_kind()
 	if mr == .node16 || mr == .nodenext || mr == .bundler {
 		state.features = match mr {
 			.node16 { feature_node16_default }
 			.nodenext { feature_nodenext_default }
 			else { get_node_resolution_features(&opts) }
 		}
-		state.esm_mode = (mr == .node16 || mr == .nodenext) && resolution_mode == .esnext
-		state.conditions = get_conditions(&opts, resolution_mode)
+		state.esm_mode = (mr == .node16 || mr == .nodenext) && effective_mode == .esnext
+		state.conditions = get_conditions(&opts, effective_mode)
 	}
 
 	res := state.resolve_type_reference_directive(type_roots, from_config, from_inferred)

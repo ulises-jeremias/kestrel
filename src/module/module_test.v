@@ -631,3 +631,37 @@ fn test_exports_types_condition_and_malformed_package_json() {
 	assert r_ok2.resolved_file_name == '/pkgtest/node_modules/pkg/dist/index.d.ts'
 }
 
+fn test_subpath_types_directive_uses_config_dir_across_cwds() {
+	mut vfs := make_test_vfs('/outer')
+	vfs.set_overlay('/outer/repo/packages/server/tsconfig.json', '{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","types":["vitest/globals","@rspack/core/module"]}}',
+		1)
+	vfs.set_overlay('/outer/repo/node_modules/vitest/package.json', '{"name":"vitest","exports":{"./globals":{"import":{"types":"./globals.d.ts"}}}}',
+		1)
+	vfs.set_overlay('/outer/repo/node_modules/vitest/globals.d.ts', 'declare global { const vi: unknown; }',
+		1)
+	vfs.set_overlay('/outer/repo/node_modules/@rspack/core/package.json', '{"name":"@rspack/core","exports":{"./module":"./module.d.ts"}}',
+		1)
+	vfs.set_overlay('/outer/repo/node_modules/@rspack/core/module.d.ts', 'declare module "*.css" {}',
+		1)
+
+	opts := CompilerOptions{
+		module: .preserve
+		module_resolution: .bundler
+		types: ['vitest/globals', '@rspack/core/module']
+		config_file_path: '/outer/repo/packages/server/tsconfig.json'
+	}
+	// Simulate invoking kestrel from /outer instead of /outer/repo/packages/server
+	mut resolver := new_module_resolver(vfs, '/outer', opts)
+	dummy_inferred := '/outer/__inferred type names__.ts'
+
+	r_vit, _ := resolver.resolve_type_reference_directive('vitest/globals', dummy_inferred,
+		.commonjs, none)
+	assert r_vit.is_resolved()
+	assert r_vit.resolved_file_name == '/outer/repo/node_modules/vitest/globals.d.ts'
+
+	r_rsp, _ := resolver.resolve_type_reference_directive('@rspack/core/module', dummy_inferred,
+		.commonjs, none)
+	assert r_rsp.is_resolved()
+	assert r_rsp.resolved_file_name == '/outer/repo/node_modules/@rspack/core/module.d.ts'
+}
+
