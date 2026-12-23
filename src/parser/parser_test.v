@@ -248,3 +248,50 @@ fn test_incremental_update_and_cancel_token() {
 	sf2.free()
 	sf3.free()
 }
+
+fn test_collect_dynamic_import_type_and_cjs_require_imports() {
+	ts_src := '
+type T1 = import("./type-only").Foo;
+type T2 = typeof import("./type-of-mod");
+async function load() {
+	const a = await import("./dyn-mod");
+	const b = await import.defer("./defer-mod");
+	const c = await import.source("./source-mod");
+	const d = require("./not-cjs-in-ts");
+	const x = (z: import("./arrow-arg").Z) => z;
+	return [a, b, c, d, x];
+}
+'
+	mut tsf := parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'mod.ts'
+		path: 'mod.ts'
+	}, ts_src, .ts)
+	assert tsf.parse_diagnostics.len == 0
+	mut ts_specs := []string{}
+	for imp in tsf.imports {
+		ts_specs << tsf.tree.literal_text(imp)
+	}
+	assert ts_specs == ['./type-only', './type-of-mod', './dyn-mod', './defer-mod', './source-mod',
+		'./arrow-arg']
+	tsf.free()
+
+	cjs_src := '
+const fs = require("node:fs");
+const helper = require("./helper.cjs");
+const notCjs = require("./too", "many");
+async function dyn() {
+	return import("./esm-in-cjs.mjs");
+}
+'
+	mut csf := parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'entry.cjs'
+		path: 'entry.cjs'
+	}, cjs_src, .js)
+	assert csf.parse_diagnostics.len == 0
+	mut cjs_specs := []string{}
+	for imp in csf.imports {
+		cjs_specs << csf.tree.literal_text(imp)
+	}
+	assert cjs_specs == ['node:fs', './helper.cjs', './esm-in-cjs.mjs']
+	csf.free()
+}

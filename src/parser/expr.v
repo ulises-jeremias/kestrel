@@ -101,8 +101,8 @@ fn (mut p Parser) parse_binary_expression_rest(pos i32, left_init mem.NodeId, mi
 			p.next_token()
 			t := p.parse_type()
 			id := p.factory.alloc(.as_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_expression[..], u32(left))
-			p.tree.set_field(id, ast.slot_type[..], u32(t))
+			p.tree.set_field_row(id, &ast.slot_expression, u32(left))
+			p.tree.set_field_row(id, &ast.slot_type, u32(t))
 			p.factory.set_parent_if_needed(left, id)
 			p.factory.set_parent_if_needed(t, id)
 			left = p.finish_node(id, pos)
@@ -112,8 +112,8 @@ fn (mut p Parser) parse_binary_expression_rest(pos i32, left_init mem.NodeId, mi
 			p.next_token()
 			t := p.parse_type()
 			id := p.factory.alloc(.satisfies_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_expression[..], u32(left))
-			p.tree.set_field(id, ast.slot_type[..], u32(t))
+			p.tree.set_field_row(id, &ast.slot_expression, u32(left))
+			p.tree.set_field_row(id, &ast.slot_type, u32(t))
 			p.factory.set_parent_if_needed(left, id)
 			p.factory.set_parent_if_needed(t, id)
 			left = p.finish_node(id, pos)
@@ -141,7 +141,7 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 			p.next_token()
 			operand := p.parse_unary_expression_or_higher()
 			id := p.factory.alloc(.delete_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_expression[..], u32(operand))
+			p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
 			p.factory.set_parent_if_needed(operand, id)
 			return p.finish_node(id, pos)
 		}
@@ -150,7 +150,7 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 			p.next_token()
 			operand := p.parse_unary_expression_or_higher()
 			id := p.factory.alloc(.type_of_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_expression[..], u32(operand))
+			p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
 			p.factory.set_parent_if_needed(operand, id)
 			return p.finish_node(id, pos)
 		}
@@ -159,7 +159,7 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 			p.next_token()
 			operand := p.parse_unary_expression_or_higher()
 			id := p.factory.alloc(.void_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_expression[..], u32(operand))
+			p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
 			p.factory.set_parent_if_needed(operand, id)
 			return p.finish_node(id, pos)
 		}
@@ -175,7 +175,7 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 				p.next_token()
 				operand := p.parse_unary_expression_or_higher()
 				id := p.factory.alloc(.await_expression, ast.nb_none, ast.nf_none, pos, pos)
-				p.tree.set_field(id, ast.slot_expression[..], u32(operand))
+				p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
 				p.factory.set_parent_if_needed(operand, id)
 				return p.finish_node(id, pos)
 			}
@@ -217,8 +217,8 @@ fn (mut p Parser) parse_type_assertion() mem.NodeId {
 	p.parse_expected(.greater_than_token)
 	expr := p.parse_unary_expression_or_higher()
 	id := p.factory.alloc(.type_assertion_expression, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_type[..], u32(t))
-	p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+	p.tree.set_field_row(id, &ast.slot_type, u32(t))
+	p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 	p.factory.set_parent_if_needed(t, id)
 	p.factory.set_parent_if_needed(expr, id)
 	return p.finish_node(id, pos)
@@ -300,7 +300,7 @@ fn (mut p Parser) parse_call_expression_rest(pos i32, expr_init mem.NodeId) mem.
 				}
 				p.next_token()
 				id := p.factory.alloc(.non_null_expression, ast.nb_none, ast.nf_none, pos, pos)
-				p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+				p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 				p.factory.set_parent_if_needed(expr, id)
 				expr = p.finish_node(id, pos)
 			}
@@ -320,6 +320,16 @@ fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.N
 	args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
 	p.context_flags = saved_dec
 	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+	if !is_opt && qdot == mem.nil_node_id && targs == mem.nil_node_list_id && p.is_js()
+		&& expr != mem.nil_node_id && p.tree.kind(expr) == .identifier
+		&& p.tree.list_len(args) == 1 && p.tree.identifier_text(expr) == 'require' {
+		arg0 := p.tree.list_at(args, 0)
+		if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
+			|| p.tree.kind(arg0) == .no_substitution_template_literal)
+			&& p.tree.literal_text(arg0).len > 0 {
+			p.imports << arg0
+		}
+	}
 	flags := if is_opt { ast.nf_optional_chain } else { ast.nf_none }
 	return p.finish_node(p.factory.new_call_expression(expr, qdot, targs, args, pos, pos, flags),
 		pos)
@@ -369,8 +379,8 @@ fn (mut p Parser) parse_type_arg_call_rest(pos i32, expr mem.NodeId, in_optional
 			return p.parse_tagged_template_rest(pos, expr, targs)
 		}
 		id := p.factory.alloc(.expression_with_type_arguments, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_expression[..], u32(expr))
-		p.tree.set_field(id, ast.slot_type_arguments[..], u32(targs))
+		p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
+		p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 		p.factory.set_parent_if_needed(expr, id)
 		p.factory.set_list_parents(targs, id)
 		return p.finish_node(id, pos)
@@ -382,12 +392,12 @@ fn (mut p Parser) parse_type_arg_call_rest(pos i32, expr mem.NodeId, in_optional
 fn (mut p Parser) parse_tagged_template_rest(pos i32, expr mem.NodeId, targs mem.NodeListId) mem.NodeId {
 	tmpl := p.parse_template_literal(true)
 	id := p.factory.alloc(.tagged_template_expression, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_tag[..], u32(expr))
+	p.tree.set_field_row(id, &ast.slot_tag, u32(expr))
 	if targs != mem.nil_node_list_id {
-		p.tree.set_field(id, ast.slot_type_arguments[..], u32(targs))
+		p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 		p.factory.set_list_parents(targs, id)
 	}
-	p.tree.set_field(id, ast.slot_template[..], u32(tmpl))
+	p.tree.set_field_row(id, &ast.slot_template, u32(tmpl))
 	p.factory.set_parent_if_needed(expr, id)
 	p.factory.set_parent_if_needed(tmpl, id)
 	return p.finish_node(id, pos)
@@ -441,8 +451,8 @@ fn (mut p Parser) parse_new_expression_or_meta_property() mem.NodeId {
 	if p.parse_optional(.dot_token) {
 		name := p.parse_identifier_name()
 		id := p.factory.alloc(.meta_property, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_keyword_token[..], u32(ast.SyntaxKind.new_keyword))
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
+		p.tree.set_field_row(id, &ast.slot_keyword_token, u32(ast.SyntaxKind.new_keyword))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
 		p.factory.set_parent_if_needed(name, id)
 		return p.finish_node(id, pos)
 	}
@@ -505,6 +515,14 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 				args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
 				p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
 				p.source_flags |= ast.nf_possibly_contains_dynamic_import
+				if p.tree.list_len(args) > 0 {
+					arg0 := p.tree.list_at(args, 0)
+					if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
+						|| p.tree.kind(arg0) == .no_substitution_template_literal)
+						&& p.tree.literal_text(arg0).len > 0 {
+						p.imports << arg0
+					}
+				}
 				return p.finish_node(p.factory.new_call_expression(prop_acc, mem.nil_node_id,
 					mem.nil_node_list_id, args, pos, pos, ast.nf_none), pos)
 			}
@@ -512,8 +530,8 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 		name := p.parse_identifier_name()
 		p.source_flags |= ast.nf_possibly_contains_import_meta
 		id := p.factory.alloc(.meta_property, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_keyword_token[..], u32(ast.SyntaxKind.import_keyword))
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
+		p.tree.set_field_row(id, &ast.slot_keyword_token, u32(ast.SyntaxKind.import_keyword))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
 		p.factory.set_parent_if_needed(name, id)
 		return p.finish_node(id, pos)
 	}
@@ -523,6 +541,14 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 		p.next_token()
 		args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
 		p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+		if p.tree.list_len(args) > 0 {
+			arg0 := p.tree.list_at(args, 0)
+			if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
+				|| p.tree.kind(arg0) == .no_substitution_template_literal)
+				&& p.tree.literal_text(arg0).len > 0 {
+				p.imports << arg0
+			}
+		}
 		return p.finish_node(p.factory.new_call_expression(imp_tok, mem.nil_node_id,
 			mem.nil_node_list_id, args, pos, pos, ast.nf_none), pos)
 	}
@@ -542,7 +568,7 @@ fn parse_argument_cb(mut p Parser) mem.NodeId {
 		p.next_token()
 		expr := p.parse_assignment_expression_or_higher()
 		id := p.factory.alloc(.spread_element, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+		p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 		p.factory.set_parent_if_needed(expr, id)
 		return p.finish_node(id, pos)
 	}
@@ -616,7 +642,7 @@ fn (mut p Parser) parse_parenthesized_expression() mem.NodeId {
 	p.context_flags = saved_dec
 	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
 	id := p.factory.alloc(.parenthesized_expression, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+	p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 	p.factory.set_parent_if_needed(expr, id)
 	return p.finish_node(id, pos)
 }
@@ -631,7 +657,7 @@ fn (mut p Parser) parse_array_literal_expression() mem.NodeId {
 	multi_line := p.source_text[int(pos)..int(end)].contains('\n')
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := p.factory.alloc(.array_literal_expression, bits, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_elements[..], u32(elems))
+	p.tree.set_field_row(id, &ast.slot_elements, u32(elems))
 	p.factory.set_list_parents(elems, id)
 	return p.finish_node(id, pos)
 }
@@ -647,7 +673,7 @@ fn parse_array_element_cb(mut p Parser) mem.NodeId {
 		p.next_token()
 		expr := p.parse_assignment_expression_or_higher()
 		id := p.factory.alloc(.spread_element, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+		p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 		p.factory.set_parent_if_needed(expr, id)
 		return p.finish_node(id, pos)
 	}
@@ -664,7 +690,7 @@ fn (mut p Parser) parse_object_literal_expression() mem.NodeId {
 	multi_line := p.source_text[int(pos)..int(end)].contains('\n')
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := p.factory.alloc(.object_literal_expression, bits, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_properties[..], u32(props))
+	p.tree.set_field_row(id, &ast.slot_properties, u32(props))
 	p.factory.set_list_parents(props, id)
 	return p.finish_node(id, pos)
 }
@@ -675,7 +701,7 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 		p.next_token()
 		expr := p.parse_assignment_expression_or_higher()
 		id := p.factory.alloc(.spread_assignment, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+		p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 		p.factory.set_parent_if_needed(expr, id)
 		return p.finish_node(id, pos)
 	}
@@ -689,7 +715,7 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 	}) {
 		mpos := p.node_pos()
 		mtok := p.parse_token_node()
-		mods = p.factory.new_modifier_list([mtok], mpos, i32(p.sc.token_full_start()))
+		mods = p.factory.new_modifier_list_1(mtok, mpos, i32(p.sc.token_full_start()))
 	}
 	asterisk := p.parse_optional_token(.asterisk_token)
 	if asterisk == mem.nil_node_id && (p.token == .get_keyword || p.token == .set_keyword)
@@ -714,13 +740,13 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 		ret_type := p.parse_return_type(.colon_token)
 		body := p.parse_function_body(is_async, is_gen, false)
 		id := p.factory.alloc(.method_declaration, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-		p.tree.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
-		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-		p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
-		p.tree.set_field(id, ast.slot_body[..], u32(body))
+		p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+		p.tree.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
+		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
+		p.tree.set_field_row(id, &ast.slot_body, u32(body))
 		p.factory.set_list_parents(mods, id)
 		p.factory.set_parent_if_needed(asterisk, id)
 		p.factory.set_parent_if_needed(name, id)
@@ -733,8 +759,8 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 	if p.parse_optional(.colon_token) {
 		init := p.parse_assignment_expression_or_higher()
 		id := p.factory.alloc(.property_assignment, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
-		p.tree.set_field(id, ast.slot_initializer[..], u32(init))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
+		p.tree.set_field_row(id, &ast.slot_initializer, u32(init))
 		p.factory.set_parent_if_needed(name, id)
 		p.factory.set_parent_if_needed(init, id)
 		return p.finish_node(id, pos)
@@ -745,8 +771,8 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 		mem.nil_node_id
 	}
 	id := p.factory.alloc(.shorthand_property_assignment, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_name[..], u32(name))
-	p.tree.set_field(id, ast.slot_object_assignment_initializer[..], u32(obj_init))
+	p.tree.set_field_row(id, &ast.slot_name, u32(name))
+	p.tree.set_field_row(id, &ast.slot_object_assignment_initializer, u32(obj_init))
 	p.factory.set_parent_if_needed(name, id)
 	p.factory.set_parent_if_needed(obj_init, id)
 	return p.finish_node(id, pos)
@@ -782,8 +808,8 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 			p.parse_literal_node(.template_tail)
 		}
 		span := p.factory.alloc(.template_span, ast.nb_none, ast.nf_none, spos, spos)
-		p.tree.set_field(span, ast.slot_expression[..], u32(expr))
-		p.tree.set_field(span, ast.slot_literal[..], u32(lit))
+		p.tree.set_field_row(span, &ast.slot_expression, u32(expr))
+		p.tree.set_field_row(span, &ast.slot_literal, u32(lit))
 		p.factory.set_parent_if_needed(expr, span)
 		p.factory.set_parent_if_needed(lit, span)
 		spans << p.finish_node(span, spos)
@@ -793,8 +819,8 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 	}
 	span_list := p.factory.new_node_list(spans, spans_pos, i32(p.sc.token_full_start()))
 	id := p.factory.alloc(.template_expression, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_head[..], u32(head))
-	p.tree.set_field(id, ast.slot_template_spans[..], u32(span_list))
+	p.tree.set_field_row(id, &ast.slot_head, u32(head))
+	p.tree.set_field_row(id, &ast.slot_template_spans, u32(span_list))
 	p.factory.set_parent_if_needed(head, id)
 	p.factory.set_list_parents(span_list, id)
 	return p.finish_node(id, pos)
@@ -812,13 +838,13 @@ fn (mut p Parser) parse_function_expression(mods mem.NodeListId) mem.NodeId {
 	ret_type := p.parse_return_type(.colon_token)
 	body := p.parse_function_body(is_async, is_gen, false)
 	id := p.factory.alloc(.function_expression, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-	p.tree.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-	p.tree.set_field(id, ast.slot_name[..], u32(name))
-	p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-	p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-	p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
-	p.tree.set_field(id, ast.slot_body[..], u32(body))
+	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+	p.tree.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	p.tree.set_field_row(id, &ast.slot_name, u32(name))
+	p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+	p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+	p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
+	p.tree.set_field_row(id, &ast.slot_body, u32(body))
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_parent_if_needed(asterisk, id)
 	p.factory.set_parent_if_needed(name, id)
@@ -844,8 +870,8 @@ fn (mut p Parser) parse_yield_expression() mem.NodeId {
 	asterisk := p.parse_optional_token(.asterisk_token)
 	expr := p.parse_assignment_expression_or_higher()
 	id := p.factory.alloc(.yield_expression, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-	p.tree.set_field(id, ast.slot_expression[..], u32(expr))
+	p.tree.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 	p.factory.set_parent_if_needed(asterisk, id)
 	p.factory.set_parent_if_needed(expr, id)
 	return p.finish_node(id, pos)
@@ -939,7 +965,7 @@ fn (mut p Parser) parse_arrow_function() mem.NodeId {
 	pos := p.node_pos()
 	mods := if p.token == .async_keyword {
 		tok := p.parse_token_node()
-		p.factory.new_modifier_list([tok], pos, i32(p.sc.token_full_start()))
+		p.factory.new_modifier_list_1(tok, pos, i32(p.sc.token_full_start()))
 	} else {
 		mem.nil_node_list_id
 	}
@@ -953,7 +979,7 @@ fn (mut p Parser) parse_arrow_function() mem.NodeId {
 		param := p.finish_node(p.factory.new_parameter_declaration(mem.nil_node_list_id,
 			mem.nil_node_id, pname, mem.nil_node_id, mem.nil_node_id, mem.nil_node_id, ppos,
 			ppos, ast.nf_none), ppos)
-		p.factory.new_node_list([param], ppos, i32(p.sc.token_full_start()))
+		p.factory.new_node_list_1(param, ppos, i32(p.sc.token_full_start()))
 	}
 	ret_type := p.parse_return_type(.colon_token)
 	arrow_tok := p.parse_expected_token(.equals_greater_than_token)
@@ -1055,7 +1081,7 @@ fn (mut p Parser) parse_object_binding_pattern() mem.NodeId {
 	elems := p.parse_delimited_list(.object_binding_elements, parse_object_binding_element_cb, false)
 	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
 	id := p.factory.alloc(.object_binding_pattern, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_elements[..], u32(elems))
+	p.tree.set_field_row(id, &ast.slot_elements, u32(elems))
 	p.factory.set_list_parents(elems, id)
 	return p.finish_node(id, pos)
 }
@@ -1087,10 +1113,10 @@ fn parse_object_binding_element_cb(mut p Parser) mem.NodeId {
 		mem.nil_node_id
 	}
 	id := p.factory.alloc(.binding_element, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_dot_dot_dot_token[..], u32(dot_dot_dot))
-	p.tree.set_field(id, ast.slot_property_name[..], u32(prop_name))
-	p.tree.set_field(id, ast.slot_name[..], u32(name))
-	p.tree.set_field(id, ast.slot_initializer[..], u32(init))
+	p.tree.set_field_row(id, &ast.slot_dot_dot_dot_token, u32(dot_dot_dot))
+	p.tree.set_field_row(id, &ast.slot_property_name, u32(prop_name))
+	p.tree.set_field_row(id, &ast.slot_name, u32(name))
+	p.tree.set_field_row(id, &ast.slot_initializer, u32(init))
 	p.factory.set_parent_if_needed(dot_dot_dot, id)
 	p.factory.set_parent_if_needed(prop_name, id)
 	p.factory.set_parent_if_needed(name, id)
@@ -1105,7 +1131,7 @@ fn (mut p Parser) parse_array_binding_pattern() mem.NodeId {
 	elems := p.parse_delimited_list(.array_binding_elements, parse_array_binding_element_cb, false)
 	p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
 	id := p.factory.alloc(.array_binding_pattern, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_elements[..], u32(elems))
+	p.tree.set_field_row(id, &ast.slot_elements, u32(elems))
 	p.factory.set_list_parents(elems, id)
 	return p.finish_node(id, pos)
 }
@@ -1125,9 +1151,9 @@ fn parse_array_binding_element_cb(mut p Parser) mem.NodeId {
 		mem.nil_node_id
 	}
 	id := p.factory.alloc(.binding_element, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_dot_dot_dot_token[..], u32(dot_dot_dot))
-	p.tree.set_field(id, ast.slot_name[..], u32(name))
-	p.tree.set_field(id, ast.slot_initializer[..], u32(init))
+	p.tree.set_field_row(id, &ast.slot_dot_dot_dot_token, u32(dot_dot_dot))
+	p.tree.set_field_row(id, &ast.slot_name, u32(name))
+	p.tree.set_field_row(id, &ast.slot_initializer, u32(init))
 	p.factory.set_parent_if_needed(dot_dot_dot, id)
 	p.factory.set_parent_if_needed(name, id)
 	p.factory.set_parent_if_needed(init, id)
