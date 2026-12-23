@@ -4,6 +4,7 @@ import ast
 import binder
 import diag
 import mem
+import os
 import sync.stdatomic
 import time
 
@@ -23,6 +24,41 @@ struct FlowRefCacheEntry {
 	result_type   mem.TypeId
 }
 
+struct FlowStateCacheEntry {
+	file_idx      int
+	flow_id       mem.FlowId
+	target_sym    GlobalSymbolId
+	declared_type mem.TypeId
+	initial_type  mem.TypeId
+	prop_len      int
+	atom0         mem.AtomId
+	atom1         mem.AtomId
+	result_type   mem.TypeId
+}
+
+pub struct CallArgCacheEntry {
+pub:
+	node           mem.NodeId
+	contextual     mem.TypeId
+	res_ty         mem.TypeId
+	diags          []diag.Diagnostic
+	has_fn_key     bool
+	suppressed_hit bool
+	fn_param_types []mem.TypeId
+	fn_ctx_ret     mem.TypeId
+	fn_ret_ty      mem.TypeId
+pub mut:
+	gen int
+}
+
+pub struct CallArgCache {
+pub mut:
+	args         []mem.NodeId
+	entries      []CallArgCacheEntry
+	trim_gen     int
+	can_rollback bool
+}
+
 pub struct Checker {
 pub:
 	worker_id int
@@ -34,6 +70,7 @@ pub mut:
 	sf                    &ast.SourceFileData = unsafe { nil }
 	bf                    &binder.BoundFile   = unsafe { nil }
 	file_idx              int
+	checking_file_idx     int = -1
 	diagnostics           []diag.Diagnostic
 	file_diagnostics      []diag.Diagnostic
 	node_types                 map[u64]mem.TypeId
@@ -50,17 +87,50 @@ pub mut:
 	instantiation_cache        mem.FlatMapU64[mem.TypeId]
 	sig_inst_cache             mem.FlatMapU64[mem.SignatureId]
 	object_has_tp_cache        mem.FlatMapU64[u8]
+	object_free_tp_cache       mem.FlatMapU64[u8]
 	active_instantiations      mem.FlatMapU64[mem.TypeId]
+	active_sig_insts           mem.FlatMapU64[mem.SignatureId]
+	active_sig_inst_ids        mem.FlatMapU64[u8]
+	mapped_eval_depth          int
+	in_free_vars_check         bool
+	active_collect_fn          mem.NodeId
+	collected_rets             []mem.TypeId
+	collected_yields           []mem.TypeId
+	active_call_cache          &CallArgCache = unsafe { nil }
 	alias_targets              mem.FlatMapU64[mem.TypeId]
 	active_alias_insts         map[u64][]AliasInstEntry
 	this_types                 mem.FlatMapU64[mem.TypeId]
 	global_this_type           mem.TypeId
+	jsx_ns_cache          mem.FlatMapU64[u32]
+	jsx_merged_props      mem.FlatMapU64[mem.TypeId]
+	jsx_intrinsic_cache   mem.FlatMapU64[mem.TypeId]
+	jsx_comp_props_cache  mem.FlatMapU64[mem.TypeId]
+	jsx_attr_prop_cache   mem.FlatMapU64[mem.AtomId]
+	outer_tp_cache        mem.FlatMapU64[u8]
+	has_tp_cache          mem.FlatMapU64[u8]
+	suppress_errors       bool
+	suppressed_diag_hit   bool
+	optional_types             mem.FlatMapU64[mem.TypeId]
+	lazy_props                 []PropertyInfo
+	lazy_prop_map              mem.FlatMapU64[u32]
+	resolving_lazy_props       mem.FlatMapU64[u8]
 	in_progress_props          map[mem.TypeId][]PropertyInfo
 	active_flow_refs           mem.FlatMapU64[u8]
 	active_flow_calls          mem.FlatMapU64[u8]
 	active_flow_assigns        mem.FlatMapU64[u8]
 	flow_ref_cache             mem.FlatMapU64[FlowRefCacheEntry]
+	flow_state_map             mem.FlatMapU64[u32]
+	flow_state_entries         []FlowStateCacheEntry
+	type_variances             mem.FlatMapU64[u64]
+	heritage_expr_types        mem.FlatMapU64[mem.TypeId]
+	heritage_clause_types      mem.FlatMapU64[mem.TypeId]
+	in_variance_probe          bool
+	variance_unmeasurable      bool
+	var_marker_super           mem.TypeId
+	var_marker_sub             mem.TypeId
+	var_marker_other           mem.TypeId
 	flow_depth                 int
+	in_return_expr             bool
 	inferring_return_syms      mem.FlatMapU64[mem.NodeId]
 	cyclic_return_hit          mem.FlatMapU64[u8]
 	active_fn_expr_nodes       []u64
@@ -74,6 +144,22 @@ pub mut:
 	rel_write_count       u64
 	instantiation_depth   int
 	alias_expand_depth    int
+	sig_rel_depth         int
+	sig_cycle_hit         bool
+	infer_depth           int
+	active_sig_rels       mem.FlatMapU64[u8]
+	sig_rel_cache         mem.FlatMapU64[u8]
+	resolved_call_sigs    mem.FlatMapU64[mem.SignatureId]
+	jsx_member_types      mem.FlatMapU64[mem.TypeId]
+	jsx_atoms_init        bool
+	jsx_member_atoms      [5]mem.AtomId
+	global_object_ty      mem.TypeId
+	global_function_ty    mem.TypeId
+	fn_prop_atoms_init    bool
+	fn_prop_atoms         [7]mem.AtomId
+	object_prop_cache     mem.FlatMapU64[u32]
+	object_prop_ready     bool
+	owns_store            bool
 	current_inst_count    int
 	local_inst_count      u64
 	rules                 SharedRules
@@ -83,6 +169,30 @@ pub mut:
 	// Per-file statement limit for FileParts
 	part_end_pos          i32 = -1
 	is_part_worker        bool
+	prof_rels             u64
+	prof_members          u64
+	prof_mem_miss         u64
+	prof_mem_miss_kind    [32]u64
+	prof_flows            u64
+	prof_sym_res          u64
+	prof_t2s              u64
+	prof_call_depth       int
+	prof_call_ms          i64
+	prof_jsx_depth        int
+	prof_jsx_ms           i64
+	prof_flow_ref_hits    u64
+	prof_flow_state_hits  u64
+	prof_flow_walks       u64
+	prof_flow_deep        u64
+	prof_call_count       u64
+	prof_call_cands       u64
+	prof_call_retries     u64
+	prof_sig_insts        u64
+	prof_call_in_flow     u64
+	prof_call_in_sup      u64
+	prof_call_retry_depth int
+	prof_call_in_retry    u64
+	prof_call_pass3       u64
 }
 
 pub struct SharedSymbolCache {
@@ -124,6 +234,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		env: unsafe { env }
 		cancel: unsafe { cancel }
 		store: eff_store
+		owns_store: isnil(store)
 		relations: rels
 		rules: new_shared_rules(mode, alone)
 		shared_sym_types: unsafe { shared_syms }
@@ -131,6 +242,9 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 }
 
 pub fn (mut c Checker) free() {
+	if c.owns_store && !isnil(c.store) {
+		c.store.free()
+	}
 	if !c.relations[0].shared {
 		for i in 0 .. 5 {
 			c.relations[i].free()
@@ -152,19 +266,47 @@ pub fn (mut c Checker) free() {
 	c.instantiation_cache.free()
 	c.sig_inst_cache.free()
 	c.object_has_tp_cache.free()
+	c.object_free_tp_cache.free()
 	c.active_instantiations.free()
+	c.active_sig_insts.free()
+	c.active_sig_inst_ids.free()
 	c.alias_targets.free()
 	c.this_types.free()
+	c.jsx_ns_cache.free()
+	c.jsx_merged_props.free()
+	c.jsx_intrinsic_cache.free()
+	c.jsx_comp_props_cache.free()
+	c.jsx_attr_prop_cache.free()
+	c.outer_tp_cache.free()
+	c.has_tp_cache.free()
+	c.optional_types.free()
+	unsafe {
+		c.lazy_props.free()
+	}
+	c.lazy_prop_map.free()
+	c.resolving_lazy_props.free()
 	c.active_flow_refs.free()
 	c.active_flow_calls.free()
 	c.active_flow_assigns.free()
 	c.flow_ref_cache.free()
+	c.flow_state_map.free()
+	unsafe {
+		c.flow_state_entries.free()
+	}
+	c.type_variances.free()
+	c.heritage_expr_types.free()
+	c.heritage_clause_types.free()
 	c.inferring_return_syms.free()
 	c.cyclic_return_hit.free()
 	c.cyclic_fn_expr_hit.free()
 	c.tp_seen_scratch.free()
 	c.infer_seen_scratch.free()
 	c.flow_seen_scratch.free()
+	c.active_sig_rels.free()
+	c.sig_rel_cache.free()
+	c.resolved_call_sigs.free()
+	c.jsx_member_types.free()
+	c.object_prop_cache.free()
 	for i in 0 .. c.flow_visited_pool.len {
 		c.flow_visited_pool[i].free()
 	}
@@ -300,8 +442,24 @@ pub fn (mut c Checker) restore_file(sf &ast.SourceFileData, bf &binder.BoundFile
 	c.file_idx = idx
 }
 
+@[inline]
+fn (mut c Checker) can_emit_diag() bool {
+	if c.suppress_errors {
+		c.suppressed_diag_hit = true
+		return false
+	}
+	return !c.is_part_worker && c.flow_depth == 0
+}
+
 pub fn (mut c Checker) error_at_node(node mem.NodeId, code u32, args ...string) {
+	if c.suppress_errors {
+		c.suppressed_diag_hit = true
+		return
+	}
 	if c.is_part_worker || isnil(c.sf) || c.flow_depth > 0 {
+		return
+	}
+	if c.checking_file_idx >= 0 && c.file_idx != c.checking_file_idx {
 		return
 	}
 	if c.should_skip_file_diagnostics(c.sf) {
@@ -321,7 +479,14 @@ pub fn (mut c Checker) error_at_node(node mem.NodeId, code u32, args ...string) 
 }
 
 pub fn (mut c Checker) error_at_range(pos i32, end i32, code u32, args ...string) {
+	if c.suppress_errors {
+		c.suppressed_diag_hit = true
+		return
+	}
 	if c.is_part_worker || isnil(c.sf) || c.flow_depth > 0 {
+		return
+	}
+	if c.checking_file_idx >= 0 && c.file_idx != c.checking_file_idx {
 		return
 	}
 	if c.should_skip_file_diagnostics(c.sf) {
@@ -352,25 +517,66 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 		return []diag.Diagnostic{}
 	}
 	t0 := time.ticks()
+	p_rels0 := c.prof_rels
+	p_mem0 := c.prof_members
+	p_mm0 := c.prof_mem_miss
+	if c.prof_mem_miss > 0 {
+		for ki in 0 .. 32 {
+			c.prof_mem_miss_kind[ki] = 0
+		}
+	}
+	p_flo0 := c.prof_flows
+	p_sym0 := c.prof_sym_res
+	p_t2s0 := c.prof_t2s
+	p_cms0 := c.prof_call_ms
+	p_jms0 := c.prof_jsx_ms
+	p_frh0 := c.prof_flow_ref_hits
+	p_fsh0 := c.prof_flow_state_hits
+	p_fw0 := c.prof_flow_walks
+	p_fd0 := c.prof_flow_deep
+	p_cc0 := c.prof_call_count
+	p_cd0 := c.prof_call_cands
+	p_cr0 := c.prof_call_retries
+	p_si0 := c.prof_sig_insts
+	p_cf0 := c.prof_call_in_flow
+	p_cs0 := c.prof_call_in_sup
+	p_cre0 := c.prof_call_in_retry
+	p_cp30 := c.prof_call_pass3
+	p_ty0 := c.store.types.count()
+	p_sig0 := c.store.signatures.count()
+	p_inst0 := c.local_inst_count
 	c.sf = c.env.files[file_idx]
 	c.bf = c.env.bound_files[file_idx]
 	c.file_idx = file_idx
+	prev_checking := c.checking_file_idx
+	c.checking_file_idx = file_idx
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
+	if c.flow_depth == 0 {
+		c.flow_ref_cache.clear()
+		c.flow_state_map.clear()
+		c.flow_state_entries.clear()
+	}
 
+	if os.getenv('KESTREL_TRACE') != '' {
+		eprintln('FILE_ENTER idx=${file_idx} ${c.sf.file_name}')
+	}
 	// Skip JS files unless allowJs + (checkJs or @ts-check)
 	if c.sf.is_js() && !c.should_check_js_file(c.sf) {
+		c.checking_file_idx = prev_checking
 		c.stats.files_checked++
-		c.stats.check_time_ns += u64(time.ticks() - t0)
+		c.stats.check_time_ns += u64(time.ticks() - t0) * 1_000_000
 		return []diag.Diagnostic{}
 	}
-	if c.sf.script_kind == .json {
+	if c.sf.script_kind == .json || c.should_skip_file_diagnostics(c.sf) {
+		c.checking_file_idx = prev_checking
 		c.stats.files_checked++
-		c.stats.check_time_ns += u64(time.ticks() - t0)
+		c.stats.check_time_ns += u64(time.ticks() - t0) * 1_000_000
 		return []diag.Diagnostic{}
 	}
 
 	// Check each top-level statement
+	prof_on := os.getenv('KESTREL_PROFILE') != ''
 	stmts := c.sf.statement_nodes()
 	for stmt in stmts {
 		if c.is_cancelled() {
@@ -379,11 +585,27 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 		if c.part_end_pos >= 0 && c.sf.pos(stmt) >= c.part_end_pos {
 			break
 		}
+		t_st0 := if prof_on { time.ticks() } else { 0 }
 		c.check_source_element(stmt)
+		if prof_on {
+			st_ms := time.ticks() - t_st0
+			if st_ms > 40 {
+				sline := c.sf.line_map.line_of_position(int(c.sf.pos(stmt))) + 1
+				eprintln('SLOW_STMT ${st_ms}ms kind=${c.sf.kind(stmt)} line=${sline} ${c.sf.file_name}')
+			}
+		}
 	}
 
 	// Apply comment directives (@ts-ignore / @ts-expect-error)
+	t_cd0 := if prof_on { time.ticks() } else { 0 }
 	filtered := c.apply_comment_directives(c.sf, c.file_diagnostics)
+	if prof_on {
+		cd_ms := time.ticks() - t_cd0
+		if cd_ms > 40 {
+			eprintln('SLOW_DIRECTIVE ${cd_ms}ms ${c.sf.file_name}')
+		}
+	}
+	c.checking_file_idx = prev_checking
 	if c.local_inst_count > 0 {
 		if c.store.shared {
 			stdatomic.add_u64(&c.store.instantiation_count, int(c.local_inst_count))
@@ -392,8 +614,29 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 		}
 		c.local_inst_count = 0
 	}
+	dt_ms := u64(time.ticks() - t0)
 	c.stats.files_checked++
-	c.stats.check_time_ns += u64(time.ticks() - t0)
+	c.stats.check_time_ns += dt_ms * 1_000_000
+	if dt_ms > 100 && os.getenv('KESTREL_PROFILE') != '' {
+		mut top_k := 0
+		mut top_kc := u64(0)
+		for ki in 0 .. 32 {
+			if c.prof_mem_miss_kind[ki] > top_kc {
+				top_kc = c.prof_mem_miss_kind[ki]
+				top_k = ki
+			}
+		}
+		eprintln('SLOW_FILE ${dt_ms}ms types=+${c.store.types.count() - p_ty0} sigs=+${c.store.signatures.count() - p_sig0} inst=+${c.local_inst_count - p_inst0} rels=+${c.prof_rels - p_rels0} mem=+${c.prof_members - p_mem0} miss=+${c.prof_mem_miss - p_mm0}(top_k=${top_k}:${top_kc}) flow=+${c.prof_flows - p_flo0} sym=+${c.prof_sym_res - p_sym0} t2s=+${c.prof_t2s - p_t2s0} call=${c.prof_call_ms - p_cms0}ms jsx=${c.prof_jsx_ms - p_jms0}ms ${c.sf.file_name}')
+		if os.getenv('KESTREL_PROFILE') == '2' {
+			mut kinds_str := ''
+			for ki in 0 .. 32 {
+				if c.prof_mem_miss_kind[ki] > 0 {
+					kinds_str += '${ki}:${c.prof_mem_miss_kind[ki]} '
+				}
+			}
+			eprintln('  DETAIL flow_ref_hit=${c.prof_flow_ref_hits - p_frh0} flow_state_hit=${c.prof_flow_state_hits - p_fsh0} flow_walk=${c.prof_flow_walks - p_fw0} flow_deep=${c.prof_flow_deep - p_fd0} calls=${c.prof_call_count - p_cc0} cands=${c.prof_call_cands - p_cd0} retries=${c.prof_call_retries - p_cr0} in_flow=${c.prof_call_in_flow - p_cf0} in_sup=${c.prof_call_in_sup - p_cs0} in_retry=${c.prof_call_in_retry - p_cre0} pass3=${c.prof_call_pass3 - p_cp30} sig_insts=${c.prof_sig_insts - p_si0} miss_kinds=[${kinds_str}]')
+		}
+	}
 	return filtered
 }
 
@@ -403,6 +646,9 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	}
 	c.sf = c.env.files[file_idx]
 	c.bf = c.env.bound_files[file_idx]
+	if c.should_skip_file_diagnostics(c.sf) {
+		return
+	}
 	c.file_idx = file_idx
 	c.is_part_worker = true
 	c.file_diagnostics = []diag.Diagnostic{}
@@ -609,6 +855,21 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 			} else {
 				c.get_widened_type(init_ty)
 			}
+			if is_const && (c.store.flags(eff) & tf_es_symbol) != 0
+				&& (c.store.flags(eff) & tf_unique_es_symbol) == 0
+				&& !binder.is_binding_pattern(c.sf, v.name) {
+				if c.is_symbol_factory_call(v.initializer) {
+					vsym := c.get_resolved_symbol(v.name)
+					if vsym != nil_global_symbol_id {
+						eff = c.store.alloc_raw_type(TypeData{
+							flags: tf_unique_es_symbol
+							kind: .unique_es_symbol
+							symbol: vsym
+							scalar0: u32(v.name)
+						})
+					}
+				}
+			}
 			// Evolving empty array `let arr = []` when `!noImplicitAny` or followed by `.push(...)`
 			if !is_const && c.sf.kind(binder.skip_parentheses(c.sf, v.initializer)) == .array_literal_expression {
 				arr_expr := binder.skip_parentheses(c.sf, v.initializer)
@@ -657,6 +918,24 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 		}
 		c.check_binding_pattern(v.name, rhs_ty)
 	}
+}
+
+fn (c &Checker) is_symbol_factory_call(expr mem.NodeId) bool {
+	unwrapped := binder.skip_parentheses(c.sf, expr)
+	if c.sf.kind(unwrapped) != .call_expression {
+		return false
+	}
+	callee := binder.skip_parentheses(c.sf, c.sf.tree.expression_of(unwrapped))
+	if c.sf.kind(callee) == .identifier {
+		return c.sf.tree.identifier_text(callee) == 'Symbol'
+	}
+	if c.sf.kind(callee) == .property_access_expression {
+		recv := binder.skip_parentheses(c.sf, c.sf.tree.expression_of(callee))
+		name := c.sf.tree.text_of(c.sf.tree.name_of(callee))
+		return c.sf.kind(recv) == .identifier && c.sf.tree.identifier_text(recv) == 'Symbol'
+			&& name == 'for'
+	}
+	return false
 }
 
 fn (c &Checker) is_variable_evolved_by_push(decl mem.NodeId, name_node mem.NodeId) bool {
@@ -866,6 +1145,11 @@ fn (mut c Checker) is_overload_compatible_with_impl(ov_id mem.SignatureId, impl_
 }
 
 fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, return_type_node mem.NodeId) {
+	prev_in_ret_expr := c.in_return_expr
+	c.in_return_expr = false
+	defer {
+		c.in_return_expr = prev_in_ret_expr
+	}
 	is_async := binder.is_async_function(c.sf, fn_node)
 	is_gen := c.sf.tree.get_node_field_row(fn_node, &ast.slot_asterisk_token) != mem.nil_node_id
 	if c.sf.kind(body) == .block {
@@ -896,11 +1180,13 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 				}
 			}
 		}
+		c.in_return_expr = true
 		mut expr_ty := if ctx_ret != mem.nil_type_id {
 			c.check_expression_with_contextual_type(body, ctx_ret)
 		} else {
 			c.check_expression(body)
 		}
+		c.in_return_expr = false
 		if is_async {
 			expr_ty = c.unwrap_awaited_type(expr_ty)
 		}
@@ -1429,7 +1715,7 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 				if t_idx >= 0 {
 					mod_gid := c.env.module_symbols[t_idx]
 					if mod_gid != nil_global_symbol_id {
-						if exp_sym := c.env.symbols[mod_gid].exports[c.intern_atom(exp_name)] {
+						if exp_sym := c.env.get_export(mod_gid, c.intern_atom(exp_name)) {
 							sflags := c.env.get_symbol(exp_sym).flags
 							if (sflags & binder.sym_value) == 0 && (sflags & binder.sym_type) != 0 {
 								c.error_at_node(sp, 1484, exp_name)
@@ -1674,19 +1960,34 @@ fn (mut c Checker) check_return_statement(node mem.NodeId) {
 		}
 	}
 	if expr != mem.nil_node_id {
+		prev_ret_expr := c.in_return_expr
+		c.in_return_expr = true
 		mut ret_ty := if expected_ret != mem.nil_type_id {
 			c.check_expression_with_contextual_type(expr, expected_ret)
 		} else {
 			c.check_expression(expr)
 		}
+		c.in_return_expr = prev_ret_expr
 		if is_async {
 			ret_ty = c.unwrap_awaited_type(ret_ty)
+		}
+		if c.active_collect_fn != mem.nil_node_id && c.active_collect_fn == fn_node {
+			c.collected_rets << if expected_ret != mem.nil_type_id {
+				c.store.get_regular_type_of_literal_type(ret_ty)
+			} else {
+				c.get_widened_type(ret_ty)
+			}
 		}
 		if expected_ret != mem.nil_type_id && (c.store.flags(expected_ret) & tf_void) == 0 {
 			c.check_type_assignable_to(ret_ty, expected_ret, node)
 		}
-	} else if expected_ret != mem.nil_type_id && !c.type_allows_empty_return(expected_ret) {
-		c.error_at_node(node, 2355)
+	} else {
+		if c.active_collect_fn != mem.nil_node_id && c.active_collect_fn == fn_node {
+			c.collected_rets << c.store.undefined_type
+		}
+		if expected_ret != mem.nil_type_id && !c.type_allows_empty_return(expected_ret) {
+			c.error_at_node(node, 2355)
+		}
 	}
 }
 

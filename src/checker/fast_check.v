@@ -3,6 +3,7 @@ module checker
 import ast
 import diag
 import mem
+import os
 import sync
 import sync.stdatomic
 import time
@@ -275,6 +276,9 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	sym_cache := new_shared_symbol_cache(env.symbols.len)
 	queue := new_file_queue(env, eff_workers)
 	tracker := new_file_part_tracker(eff_workers)
+	if os.getenv('KESTREL_PROFILE') != '' {
+		eprintln('FAST_START files=${n} workers=${eff_workers} setup=${u64(time.ticks() - t0) / 1_000_000}ms')
+	}
 
 	mut shared_state := &FastWorkerShared{
 		env: unsafe { env }
@@ -311,6 +315,9 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
 	recheck_count := u64(recheck_indices.len)
 	elapsed_shared := u64(time.ticks() - t0)
+	if os.getenv('KESTREL_PROFILE') != '' {
+		eprintln('FAST_PHASE parallel=${elapsed_shared / 1_000_000}ms rechecks=${recheck_count}/${n} parts=${parts_helped_val}')
+	}
 	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
 		parts_helped_val)
 	for i in 0 .. 5 {
@@ -358,16 +365,30 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	defer {
 		c.free()
 	}
+	mut checked_cnt := 0
+	prof := os.getenv('KESTREL_PROFILE') != ''
 	for {
 		if !isnil(s.cancel) && s.cancel.is_cancelled() {
 			break
 		}
 		if fidx := s.queue.next() {
 			sf := s.env.files[fidx]
-			s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
+			if prof && s.queue.remaining < 4600 {
+				eprintln('W${worker_id}_ENTER rem=${s.queue.remaining} ${sf.file_name}')
+			}
+			skip_d := c.should_skip_file_diagnostics(sf)
+			if !skip_d {
+				s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
+			}
 			diags := c.check_source_file(fidx)
-			s.tracker.end_file(worker_id)
+			if !skip_d {
+				s.tracker.end_file(worker_id)
+			}
 			s.queue.done(fidx)
+			checked_cnt++
+			if prof && checked_cnt % 500 == 0 {
+				eprintln('W${worker_id}_PROG checked=${checked_cnt} rem=${s.queue.remaining}')
+			}
 			s.outcomes_mu.lock()
 			s.outcomes[fidx] = FastFileOutcome{
 				diags: diags
@@ -375,9 +396,15 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			}
 			s.outcomes_mu.unlock()
 		} else if part := s.tracker.steal_part(131072) {
+			if prof {
+				eprintln('W${worker_id}_STEAL f=${part.file_idx} ${part.start_pos}..${part.end_pos}')
+			}
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
 		} else {
+			if prof {
+				eprintln('W${worker_id}_EXIT checked=${checked_cnt}')
+			}
 			break
 		}
 	}

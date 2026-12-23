@@ -277,7 +277,7 @@ pub fn (r &CheckerEmitResolver) get_enum_member_value(node mem.NodeId) emit.Cons
 				if psym != nil_global_symbol_id {
 					m_name := sf.tree.text_of(sf.tree.name_of(node))
 					if m_name != '' {
-						sym_id = c.env.get_symbol(psym).exports[c.intern_atom(m_name)] or {
+						sym_id = c.env.get_export(psym, c.intern_atom(m_name)) or {
 							nil_global_symbol_id
 						}
 					}

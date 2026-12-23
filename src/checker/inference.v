@@ -20,18 +20,21 @@ pub mut:
 
 pub struct InferenceContext {
 pub mut:
-	inferences   []InferenceInfo
-	mapper       MapperId
-	blocked      bool
-	visited_pos  mem.FlatMapU64[u8]
-	visited_neg  mem.FlatMapU64[u8]
-	has_tp_cache mem.FlatMapU64[u8]
+	inferences    []InferenceInfo
+	mapper        MapperId
+	erased_mapper MapperId
+	blocked       bool
+	visited_pos   mem.FlatMapU64[u8]
+	visited_neg   mem.FlatMapU64[u8]
+	has_tp_cache  mem.FlatMapU64[u8]
+	tp_seen       mem.FlatMapU64[u8]
 }
 
 pub fn (mut ctx InferenceContext) free() {
 	ctx.visited_pos.free()
 	ctx.visited_neg.free()
 	ctx.has_tp_cache.free()
+	ctx.tp_seen.free()
 }
 
 pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) InferenceContext {
@@ -70,15 +73,24 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 	if cached := ctx.has_tp_cache.get(u64(ty)) {
 		return cached == 2
 	}
-	mut seen := []mem.TypeId{}
-	res := c.ctx_has_tp_worker(ctx, ty, mut seen, 0)
+	ctx.tp_seen.clear()
+	res := c.ctx_has_tp_worker(mut ctx, ty, 0)
 	ctx.has_tp_cache.set(u64(ty), u8(if res { 2 } else { 1 }))
 	return res
 }
 
-fn (mut c Checker) ctx_has_tp_worker(ctx &InferenceContext, ty mem.TypeId, mut seen []mem.TypeId, depth int) bool {
+fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 8 {
 		return false
+	}
+	if depth >= 1 {
+		if cached := ctx.has_tp_cache.get(u64(ty)) {
+			return cached == 2
+		}
+		if ctx.tp_seen.contains(u64(ty)) {
+			return false
+		}
+		ctx.tp_seen.set(u64(ty), 1)
 	}
 	d := c.store.get(ty)
 	if d.kind == .type_parameter {
@@ -87,16 +99,14 @@ fn (mut c Checker) ctx_has_tp_worker(ctx &InferenceContext, ty mem.TypeId, mut s
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return false
 	}
-	if depth >= 3 {
-		if ty in seen {
-			return false
-		}
-		seen << ty
+	if (d.object_flags & of_could_contain_type_variables_computed) != 0
+		&& (d.object_flags & of_could_contain_type_variables) == 0 {
+		return false
 	}
 	match d.kind {
 		.union, .intersection, .template_literal {
 			for i in 0 .. d.scalar1 {
-				if c.ctx_has_tp_worker(ctx, c.store.type_list_at(d.scalar0 + i), mut seen, depth + 1) {
+				if c.ctx_has_tp_worker(mut ctx, c.store.type_list_at(d.scalar0 + i), depth + 1) {
 					return true
 				}
 			}
@@ -104,7 +114,8 @@ fn (mut c Checker) ctx_has_tp_worker(ctx &InferenceContext, ty mem.TypeId, mut s
 		}
 		.tuple {
 			for i in 0 .. d.scalar1 {
-				if c.ctx_has_tp_worker(ctx, c.store.tuple_elem_at(d.scalar4 + i).element_type, mut seen, depth + 1) {
+				if c.ctx_has_tp_worker(mut ctx, c.store.tuple_elem_at(d.scalar4 + i).element_type,
+					depth + 1) {
 					return true
 				}
 			}
@@ -112,29 +123,29 @@ fn (mut c Checker) ctx_has_tp_worker(ctx &InferenceContext, ty mem.TypeId, mut s
 		}
 		.type_reference {
 			for i in 0 .. d.scalar1 {
-				if c.ctx_has_tp_worker(ctx, c.store.type_list_at(d.scalar0 + i), mut seen, depth + 1) {
+				if c.ctx_has_tp_worker(mut ctx, c.store.type_list_at(d.scalar0 + i), depth + 1) {
 					return true
 				}
 			}
 			return false
 		}
 		.index, .string_mapping, .evolving_array {
-			return c.ctx_has_tp_worker(ctx, d.type0, mut seen, depth + 1)
+			return c.ctx_has_tp_worker(mut ctx, d.type0, depth + 1)
 		}
 		.indexed_access, .substitution {
-			return c.ctx_has_tp_worker(ctx, d.type0, mut seen, depth + 1)
-				|| c.ctx_has_tp_worker(ctx, d.type1, mut seen, depth + 1)
+			return c.ctx_has_tp_worker(mut ctx, d.type0, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
 		}
 		.conditional {
-			return c.ctx_has_tp_worker(ctx, d.type0, mut seen, depth + 1)
-				|| c.ctx_has_tp_worker(ctx, d.type1, mut seen, depth + 1)
-				|| c.ctx_has_tp_worker(ctx, d.type2, mut seen, depth + 1)
-				|| c.ctx_has_tp_worker(ctx, d.type3, mut seen, depth + 1)
+			return c.ctx_has_tp_worker(mut ctx, d.type0, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type2, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type3, depth + 1)
 		}
 		.mapped {
-			return c.ctx_has_tp_worker(ctx, d.type1, mut seen, depth + 1)
-				|| c.ctx_has_tp_worker(ctx, d.type2, mut seen, depth + 1)
-				|| c.ctx_has_tp_worker(ctx, d.type3, mut seen, depth + 1)
+			return c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type2, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type3, depth + 1)
 		}
 		.object, .interface {
 			if !c.object_could_contain_type_vars(ty) {
@@ -142,23 +153,34 @@ fn (mut c Checker) ctx_has_tp_worker(ctx &InferenceContext, ty mem.TypeId, mut s
 			}
 			if rm := c.store.get_members(ty) {
 				for i in 0 .. rm.props_len {
-					if c.ctx_has_tp_worker(ctx, c.store.prop_at(rm.props_start + i).prop_type, mut seen, depth + 1) {
+					if c.ctx_has_tp_worker(mut ctx, c.store.prop_at(rm.props_start + i).prop_type,
+						depth + 1) {
 						return true
 					}
 				}
 				for i in 0 .. rm.indices_len {
-					if c.ctx_has_tp_worker(ctx, c.store.index_at(rm.indices_start + i).value_type, mut seen, depth + 1) {
+					if c.ctx_has_tp_worker(mut ctx, c.store.index_at(rm.indices_start + i).value_type,
+						depth + 1) {
 						return true
 					}
 				}
 				for i in 0 .. rm.call_sigs_len {
 					sig := c.store.get_sig(c.store.sig_list_at(rm.call_sigs_start + i))
+					if sig.this_param_type != mem.nil_type_id
+						&& c.ctx_has_tp_worker(mut ctx, sig.this_param_type, depth + 1) {
+						return true
+					}
 					for pi in 0 .. sig.params_len {
-						if c.ctx_has_tp_worker(ctx, c.store.sig_param_at(sig.params_start + pi).param_type, mut seen, depth + 1) {
+						if c.ctx_has_tp_worker(mut ctx, c.store.sig_param_at(sig.params_start + pi).param_type,
+							depth + 1) {
 							return true
 						}
 					}
-					if c.ctx_has_tp_worker(ctx, sig.resolved_ret_type, mut seen, depth + 1) {
+					if c.ctx_has_tp_worker(mut ctx, sig.resolved_ret_type, depth + 1) {
+						return true
+					}
+					if sig.has_type_predicate && sig.predicate.target_type != mem.nil_type_id
+						&& c.ctx_has_tp_worker(mut ctx, sig.predicate.target_type, depth + 1) {
 						return true
 					}
 				}
@@ -172,8 +194,27 @@ fn (mut c Checker) ctx_has_tp_worker(ctx &InferenceContext, ty mem.TypeId, mut s
 	}
 }
 
+fn (mut c Checker) get_erased_ctx_mapper(mut ctx InferenceContext) MapperId {
+	if ctx.erased_mapper != nil_mapper_id {
+		return ctx.erased_mapper
+	}
+	mut tps := []mem.TypeId{cap: ctx.inferences.len}
+	mut vals := []mem.TypeId{cap: ctx.inferences.len}
+	for info in ctx.inferences {
+		tps << info.type_parameter
+		if info.has_constraint && info.constraint != mem.nil_type_id
+			&& !c.ctx_has_type_param(mut ctx, info.constraint) {
+			vals << info.constraint
+		} else {
+			vals << c.store.any_type
+		}
+	}
+	ctx.erased_mapper = c.store.create_type_mapper(tps, vals)
+	return ctx.erased_mapper
+}
+
 pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
-	if depth > 10 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
+	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
 		return
 	}
 	if source == target {
@@ -190,6 +231,9 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			return
 		}
 		ctx.visited_pos.set(vkey, 1)
+	}
+	if !c.ctx_has_type_param(mut ctx, target) {
+		return
 	}
 	// Check if target is a `NoInfer<T>` marker
 	td := c.store.get(target)
@@ -226,6 +270,68 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 
 	sd := c.store.get(source)
 
+	// Union-to-union: pair identical-target TypeReferences (e.g. Transform<T, E> in Getter union)
+	// before falling back to cartesian union splitting.
+	if (td.flags & tf_union) != 0 && (sd.flags & tf_union) != 0 {
+		mut other_targets := []mem.TypeId{}
+		for ti in 0 .. td.scalar1 {
+			tm := c.store.type_list_at(td.scalar0 + ti)
+			if !c.ctx_has_type_param(mut ctx, tm) {
+				other_targets << tm
+			}
+		}
+		mut rem_for_tp := mem.nil_type_id
+		for ti in 0 .. td.scalar1 {
+			tm := c.store.type_list_at(td.scalar0 + ti)
+			if !c.ctx_has_type_param(mut ctx, tm) {
+				continue
+			}
+			tmd := c.store.get(tm)
+			mut paired := false
+			if tmd.kind == .type_reference {
+				for si in 0 .. sd.scalar1 {
+					sm := c.store.type_list_at(sd.scalar0 + si)
+					smd := c.store.get(sm)
+					if smd.kind == .type_reference
+						&& (smd.type0 == tmd.type0 || c.same_target_symbol(smd.type0, tmd.type0)) {
+						c.infer_types(mut ctx, sm, tm, contravariant, depth + 1)
+						paired = true
+					}
+				}
+			}
+			if !paired {
+				if tmd.kind == .type_parameter && ctx.find_param_index(tm) >= 0
+					&& other_targets.len > 0 {
+					if rem_for_tp == mem.nil_type_id {
+						mut remaining := []mem.TypeId{}
+						for si in 0 .. sd.scalar1 {
+							sm := c.store.type_list_at(sd.scalar0 + si)
+							mut matched_other := false
+							for om in other_targets {
+								if c.is_type_assignable_to(sm, om) {
+									matched_other = true
+									break
+								}
+							}
+							if !matched_other {
+								remaining << sm
+							}
+						}
+						rem_for_tp = if remaining.len > 0 {
+							c.get_union_type(remaining)
+						} else {
+							source
+						}
+					}
+					c.infer_types(mut ctx, rem_for_tp, tm, contravariant, depth + 1)
+				} else {
+					c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
+				}
+			}
+		}
+		return
+	}
+
 	// Target union: subtract non-matching literal/nullable types when inferring type param
 	if (td.flags & tf_union) != 0 {
 		mut tp_targets := []mem.TypeId{}
@@ -261,6 +367,31 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 			return
 		}
+		if !contravariant && (sd.flags & tf_union) == 0 && td.scalar1 > 1 {
+			em := c.get_erased_ctx_mapper(mut ctx)
+			mut matched := []mem.TypeId{}
+			for ti in 0 .. td.scalar1 {
+				tm := c.store.type_list_at(td.scalar0 + ti)
+				if !c.ctx_has_type_param(mut ctx, tm) {
+					if c.is_type_assignable_to(source, tm) {
+						matched << tm
+					}
+					continue
+				}
+				erased_tm := c.instantiate_type(tm, em)
+				if c.is_type_assignable_to(source, erased_tm) {
+					matched << tm
+				}
+			}
+			if matched.len > 0 && matched.len < int(td.scalar1) {
+				for tm in matched {
+					if c.ctx_has_type_param(mut ctx, tm) {
+						c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
+					}
+				}
+				return
+			}
+		}
 		for ti in 0 .. td.scalar1 {
 			tm := c.store.type_list_at(td.scalar0 + ti)
 			if c.ctx_has_type_param(mut ctx, tm) {
@@ -279,6 +410,31 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	}
 
 	if (td.flags & tf_intersection) != 0 {
+		if !contravariant && (sd.flags & tf_union) == 0 && td.scalar1 > 1 {
+			em := c.get_erased_ctx_mapper(mut ctx)
+			mut matched := []mem.TypeId{}
+			for ti in 0 .. td.scalar1 {
+				tm := c.store.type_list_at(td.scalar0 + ti)
+				if !c.ctx_has_type_param(mut ctx, tm) {
+					if c.is_type_assignable_to(source, tm) {
+						matched << tm
+					}
+					continue
+				}
+				erased_tm := c.instantiate_type(tm, em)
+				if c.is_type_assignable_to(source, erased_tm) {
+					matched << tm
+				}
+			}
+			if matched.len > 0 && matched.len < int(td.scalar1) {
+				for tm in matched {
+					if c.ctx_has_type_param(mut ctx, tm) {
+						c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
+					}
+				}
+				return
+			}
+		}
 		for ti in 0 .. td.scalar1 {
 			tm := c.store.type_list_at(td.scalar0 + ti)
 			if c.ctx_has_type_param(mut ctx, tm) {
@@ -366,14 +522,47 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0 {
 			return
 		}
+		mut any_tp := tm.call_sigs_len > 0
+		if !any_tp {
+			for ti in 0 .. tm.props_len {
+				if c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
+					any_tp = true
+					break
+				}
+			}
+		}
+		if !any_tp {
+			for t_ix_i in 0 .. tm.indices_len {
+				if c.ctx_has_type_param(mut ctx, c.store.index_at(tm.indices_start + t_ix_i).value_type) {
+					any_tp = true
+					break
+				}
+			}
+		}
+		if !any_tp {
+			return
+		}
 		sm := c.resolve_structured_type_members(source)
+
+		// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
+		for ti in 0 .. tm.props_len {
+			tp := c.store.prop_at(tm.props_start + ti)
+			if (c.store.flags(tp.prop_type) & tf_unit) != 0 {
+				if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+					if (c.store.flags(sp.prop_type) & tf_unit) != 0 && sp.prop_type != tp.prop_type
+						&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
+						return
+					}
+				}
+			}
+		}
 
 		for ti in 0 .. tm.props_len {
 			tp := c.store.prop_at(tm.props_start + ti)
 			if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
 				continue
 			}
-			if sp := c.store.find_property(sm.props_start, sm.props_len, tp.name_atom) {
+			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
 				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
 			}
 		}
@@ -412,25 +601,89 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			mut eff_ssig := *ssig
 			if ssig.type_params_len > 0 && tsig.type_params_len == 0 {
 				s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
-				mut s_ctx := c.create_inference_context(s_tp)
 				np := if ssig.params_len < tsig.params_len { ssig.params_len } else { tsig.params_len }
+				mut p_tps := []mem.TypeId{}
+				mut p_vals := []mem.TypeId{}
+				for ci in 0 .. ctx.inferences.len {
+					cinfo := ctx.inferences[ci]
+					if cinfo.is_fixed && cinfo.inferred_type != mem.nil_type_id {
+						p_tps << cinfo.type_parameter
+						p_vals << cinfo.inferred_type
+					} else if cinfo.candidates.len > 0 || cinfo.contra_candidates.len > 0 {
+						p_tps << cinfo.type_parameter
+						p_vals << c.get_inferred_type_at(mut ctx, ci)
+					}
+				}
+				partial_mapper := if p_tps.len > 0 {
+					c.store.create_type_mapper(p_tps, p_vals)
+				} else {
+					nil_mapper_id
+				}
+				mut s_ctx := c.create_inference_context(s_tp)
 				for i in 0 .. np {
 					sp0 := c.store.sig_param_at(ssig.params_start + i)
 					tp0 := c.store.sig_param_at(tsig.params_start + i)
-					c.infer_types(mut s_ctx, tp0.param_type, sp0.param_type,
+					eff_tp0 := if partial_mapper != nil_mapper_id {
+						c.instantiate_type(tp0.param_type, partial_mapper)
+					} else {
+						tp0.param_type
+					}
+					c.infer_types(mut s_ctx, eff_tp0, sp0.param_type,
 						false, depth + 1)
 				}
 				s_inferred := c.get_inferred_types(mut s_ctx)
+				s_ctx.free()
 				s_mapper := c.store.create_type_mapper(s_tp, s_inferred)
 				eff_ssig = *c.store.get_sig(c.instantiate_signature(s_call0, s_mapper))
 			}
-			n := if eff_ssig.params_len < tsig.params_len { eff_ssig.params_len } else { tsig.params_len }
-			for i in 0 .. n {
-				sp := c.store.sig_param_at(eff_ssig.params_start + i)
-				tp := c.store.sig_param_at(tsig.params_start + i)
-				// Parameter position flips variance!
-				c.infer_types(mut ctx, sp.param_type, tp.param_type, !contravariant,
-					depth + 1)
+			t_has_rest := tsig.params_len > 0
+				&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest
+			if t_has_rest {
+				rest_i := int(tsig.params_len) - 1
+				s_len := int(eff_ssig.params_len)
+				fixed_n := if s_len < rest_i { s_len } else { rest_i }
+				for i in 0 .. fixed_n {
+					sp := c.store.sig_param_at(eff_ssig.params_start + u32(i))
+					tp := c.store.sig_param_at(tsig.params_start + u32(i))
+					c.infer_types(mut ctx, sp.param_type, tp.param_type, !contravariant,
+						depth + 1)
+				}
+				tp_rest := c.store.sig_param_at(tsig.params_start + u32(rest_i))
+				if s_len == int(tsig.params_len)
+					&& c.store.sig_param_at(eff_ssig.params_start + u32(rest_i)).is_rest {
+					sp_rest := c.store.sig_param_at(eff_ssig.params_start + u32(rest_i))
+					c.infer_types(mut ctx, sp_rest.param_type, tp_rest.param_type, !contravariant,
+						depth + 1)
+				} else {
+					mut rest_elems := []TupleElementInfo{}
+					if s_len > rest_i {
+						rest_elems = []TupleElementInfo{cap: s_len - rest_i}
+						for i in rest_i .. s_len {
+							sp := c.store.sig_param_at(eff_ssig.params_start + u32(i))
+							mut elem_ty := sp.param_type
+							if sp.is_rest {
+								elem_ty = c.get_element_type_of_array_type(elem_ty)
+							}
+							rest_elems << TupleElementInfo{
+								element_type: elem_ty
+								is_optional: sp.is_optional
+								is_rest: sp.is_rest
+							}
+						}
+					}
+					rest_tup := c.store.create_tuple_type(rest_elems, false, mem.nil_type_id)
+					c.infer_types(mut ctx, rest_tup, tp_rest.param_type, !contravariant,
+						depth + 1)
+				}
+			} else {
+				n := if eff_ssig.params_len < tsig.params_len { eff_ssig.params_len } else { tsig.params_len }
+				for i in 0 .. n {
+					sp := c.store.sig_param_at(eff_ssig.params_start + i)
+					tp := c.store.sig_param_at(tsig.params_start + i)
+					// Parameter position flips variance!
+					c.infer_types(mut ctx, sp.param_type, tp.param_type, !contravariant,
+						depth + 1)
+				}
 			}
 			if eff_ssig.resolved_ret_type != mem.nil_type_id && tsig.resolved_ret_type != mem.nil_type_id {
 				c.infer_types(mut ctx, eff_ssig.resolved_ret_type, tsig.resolved_ret_type,
@@ -514,6 +767,10 @@ fn (mut c Checker) infer_from_template_literal(mut ctx InferenceContext, str_val
 }
 
 pub fn (mut c Checker) get_inferred_types(mut ctx InferenceContext) []mem.TypeId {
+	c.infer_depth++
+	defer {
+		c.infer_depth--
+	}
 	mut result := []mem.TypeId{cap: ctx.inferences.len}
 	for i in 0 .. ctx.inferences.len {
 		ty := c.get_inferred_type_at(mut ctx, i)
@@ -545,8 +802,12 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 				cands << c.get_widened_type(cand)
 			}
 		}
-		mut inferred := c.get_best_common_type(cands)
-		if info.has_constraint && info.constraint != mem.nil_type_id {
+		mut inferred := if c.infer_depth >= 8 {
+			cands[0]
+		} else {
+			c.get_best_common_type(cands)
+		}
+		if c.infer_depth < 8 && info.has_constraint && info.constraint != mem.nil_type_id {
 			inst_con := c.instantiate_type_with_inferences(info.constraint, ctx)
 			if !c.is_type_assignable_to(inferred, inst_con) && c.is_type_assignable_to(inst_con, inferred) {
 				inferred = inst_con
@@ -587,7 +848,7 @@ fn (c &Checker) constraint_preserves_literals(con mem.TypeId) bool {
 		return false
 	}
 	cf := c.store.flags(con)
-	if (cf & (tf_string_like | tf_number_like | tf_boolean_like | tf_big_int_like | tf_index)) != 0 {
+	if (cf & (tf_string_like | tf_number_like | tf_boolean_like | tf_big_int_like | tf_index | tf_conditional | tf_indexed_access | tf_type_parameter | tf_substitution | tf_template_literal | tf_string_mapping)) != 0 {
 		return true
 	}
 	if (cf & tf_union) != 0 {
@@ -608,23 +869,46 @@ pub fn (mut c Checker) get_best_common_type(types []mem.TypeId) mem.TypeId {
 	if types.len == 1 {
 		return types[0]
 	}
+	// Deduplicate candidate types first so repeated element types in large arrays are O(1)
+	uniq := if types.len <= 8 {
+		types
+	} else {
+		mut seen_u := mem.new_flat_map_u64[u8](types.len * 2)
+		mut dedup := []mem.TypeId{cap: types.len}
+		for t in types {
+			if !seen_u.contains(u64(t)) {
+				seen_u.set(u64(t), 1)
+				dedup << t
+			}
+		}
+		seen_u.free()
+		dedup
+	}
+	if uniq.len == 1 {
+		return uniq[0]
+	}
 	// Check if there is a single supertype among candidates
-	mut best := types[0]
+	mut best := uniq[0]
 	mut all_subtype_of_best := true
-	for i in 1 .. types.len {
-		if !c.is_type_subtype_of(types[i], best) {
-			if c.is_type_subtype_of(best, types[i]) {
-				best = types[i]
+	for i in 1 .. uniq.len {
+		cand := uniq[i]
+		if cand == best {
+			continue
+		}
+		if !c.is_type_subtype_of(cand, best) {
+			if c.is_type_subtype_of(best, cand) {
+				best = cand
 			} else {
 				all_subtype_of_best = false
+				break
 			}
 		}
 	}
 	if all_subtype_of_best {
 		// Verify all elements before best are also subtypes of best
 		mut valid := true
-		for t in types {
-			if !c.is_type_subtype_of(t, best) {
+		for t in uniq {
+			if t != best && !c.is_type_subtype_of(t, best) {
 				valid = false
 				break
 			}
@@ -633,7 +917,7 @@ pub fn (mut c Checker) get_best_common_type(types []mem.TypeId) mem.TypeId {
 			return best
 		}
 	}
-	return c.get_union_type(types)
+	return c.get_union_type(uniq)
 }
 
 // ============================================================================
@@ -672,10 +956,12 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 		for arg in args {
 			c.check_expression(arg)
 		}
-		if is_new {
-			c.error_at_node(expr, 2351, c.type_to_string(callee_type))
-		} else {
-			c.error_at_node(expr, 2349, c.type_to_string(callee_type))
+		if c.can_emit_diag() {
+			if is_new {
+				c.error_at_node(expr, 2351, c.type_to_string(callee_type))
+			} else {
+				c.error_at_node(expr, 2349, c.type_to_string(callee_type))
+			}
 		}
 		return mem.nil_signature_id, c.store.error_type
 	}
@@ -686,42 +972,158 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 		if is_new && !is_super && (c.store.get_sig(sigs[0]).flags & sig_abstract) != 0 {
 			c.error_at_node(expr, 2511)
 		}
-		res_sig, ret_ty, _ := c.try_resolve_signature(expr, sigs[0], type_args, args,
+		if args.len > 0 && c.store.get_sig(sigs[0]).type_params_len > 0
+			&& args.any(c.is_context_sensitive_for_call_cache(it) || c.sf.kind(it) == .call_expression) {
+			mut call_cache := CallArgCache{
+				args: args
+			}
+			prev_cc := c.active_call_cache
+			c.active_call_cache = unsafe { &call_cache }
+			res_sig, ret_ty, ok := c.try_resolve_signature(expr, sigs[0], type_args, args,
+				[]mem.TypeId{}, true)
+			c.active_call_cache = prev_cc
+			if ok {
+				c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
+			}
+			return res_sig, ret_ty
+		}
+		res_sig, ret_ty, ok := c.try_resolve_signature(expr, sigs[0], type_args, args,
 			[]mem.TypeId{}, true)
+		if ok {
+			c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
+		}
 		return res_sig, ret_ty
 	}
 
 	// Pre-check non-context-sensitive arguments ONCE across all overload candidates
 	// so nested overloaded calls (e.g. Effect `pipe`/`dual`) remain O(N) instead of O(M^D).
 	mut has_const_tp := false
+	mut cand_count := 0
+	mut only_sig := mem.nil_signature_id
+	eff_arg_count_pre := c.count_expanded_args(args)
 	for sid in sigs {
 		sd := c.store.get_sig(sid)
-		for ti in 0 .. sd.type_params_len {
-			tp := c.store.type_list_at(sd.type_params_start + ti)
-			if (c.store.get(tp).extra_u8 & 2) != 0 {
-				has_const_tp = true
-				break
+		has_rest_sd := (sd.flags & sig_has_rest_parameter) != 0
+		if eff_arg_count_pre >= int(sd.min_arg_count)
+			&& (has_rest_sd || eff_arg_count_pre <= int(sd.params_len)) {
+			cand_count++
+			only_sig = sid
+		}
+		if !has_const_tp {
+			for ti in 0 .. sd.type_params_len {
+				tp := c.store.type_list_at(sd.type_params_start + ti)
+				if (c.store.get(tp).extra_u8 & 2) != 0 {
+					has_const_tp = true
+					break
+				}
 			}
 		}
-		if has_const_tp {
-			break
+	}
+	if cand_count == 1 && only_sig != mem.nil_signature_id {
+		if is_new && !is_super && (c.store.get_sig(only_sig).flags & sig_abstract) != 0 {
+			c.error_at_node(expr, 2511)
 		}
+		if args.len > 0 && c.store.get_sig(only_sig).type_params_len > 0
+			&& args.any(c.is_context_sensitive_for_call_cache(it) || c.sf.kind(it) == .call_expression) {
+			mut call_cache1 := CallArgCache{
+				args: args
+			}
+			prev_cc1 := c.active_call_cache
+			c.active_call_cache = unsafe { &call_cache1 }
+			res_sig, ret_ty, ok := c.try_resolve_signature(expr, only_sig, type_args,
+				args, []mem.TypeId{}, true)
+			c.active_call_cache = prev_cc1
+			if ok {
+				c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
+			}
+			return res_sig, ret_ty
+		}
+		res_sig, ret_ty, ok := c.try_resolve_signature(expr, only_sig, type_args, args,
+			[]mem.TypeId{}, true)
+		if ok {
+			c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
+		}
+		return res_sig, ret_ty
 	}
 	mut pre_arg_types := []mem.TypeId{len: args.len}
 	if !has_const_tp {
 		for i, arg in args {
-			if !c.is_context_sensitive_for_call_cache(arg) {
+			mut skip_pre := c.is_context_sensitive_for_call_cache(arg)
+				|| (sigs.len <= 12
+				&& c.sf.kind(arg) in [.object_literal_expression, .array_literal_expression])
+			if !skip_pre && c.sf.kind(arg) == .call_expression {
+				for sid in sigs {
+					sd := c.store.get_sig(sid)
+					has_r := (sd.flags & sig_has_rest_parameter) != 0
+					if i < int(sd.params_len) || has_r {
+						pi := if i < int(sd.params_len) { i } else { int(sd.params_len) - 1 }
+						if pi >= 0
+							&& c.is_callable_param_type(c.store.sig_param_at(sd.params_start + u32(pi)).param_type) {
+							skip_pre = true
+							break
+						}
+					}
+				}
+			}
+			if !skip_pre {
 				pre_arg_types[i] = c.check_expression(arg)
 			}
 		}
 	}
 
+	mut call_cache := CallArgCache{
+		args: args
+		can_rollback: cand_count > 1
+	}
+	prev_cc := c.active_call_cache
+	c.active_call_cache = unsafe { &call_cache }
+	prev_sup := c.suppress_errors
+	prev_sup_hit := c.suppressed_diag_hit
+	c.prof_call_count++
+	if c.flow_depth > 0 {
+		c.prof_call_in_flow++
+	}
+	if prev_sup {
+		c.prof_call_in_sup++
+	}
+	if c.prof_call_retry_depth > 0 {
+		c.prof_call_in_retry++
+	}
+	c.suppress_errors = true
 	// Overload resolution: try candidates silently until one succeeds!
 	for sig_id in sigs {
+		sd0 := c.store.get_sig(sig_id)
+		has_rest0 := (sd0.flags & sig_has_rest_parameter) != 0
+		if eff_arg_count_pre < int(sd0.min_arg_count)
+			|| (!has_rest0 && eff_arg_count_pre > int(sd0.params_len)) {
+			continue
+		}
+		c.prof_call_cands++
 		diag_mark := c.file_diagnostics.len
+		c.suppressed_diag_hit = false
 		res_sig, ret_ty, ok := c.try_resolve_signature(expr, sig_id, type_args, args,
 			pre_arg_types, false)
 		if ok {
+			had_sup := c.suppressed_diag_hit
+			c.suppress_errors = prev_sup
+			c.suppressed_diag_hit = prev_sup_hit || had_sup
+			if had_sup && !prev_sup {
+				c.prof_call_retries++
+				c.prof_call_retry_depth++
+				call_cache.can_rollback = false
+				call_cache.entries.clear()
+				res_sig2, ret_ty2, _ := c.try_resolve_signature(expr, sig_id, type_args,
+					args, pre_arg_types, true)
+				c.prof_call_retry_depth--
+				c.active_call_cache = prev_cc
+				c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig2)
+				if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
+					c.error_at_node(expr, 2511)
+				}
+				return res_sig2, ret_ty2
+			}
+			c.active_call_cache = prev_cc
+			c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
 			if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
 				c.error_at_node(expr, 2511)
 			}
@@ -729,8 +1131,13 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 		}
 		if c.file_diagnostics.len > diag_mark {
 			c.file_diagnostics.trim(diag_mark)
+			call_cache.trim_gen++
 		}
 	}
+	c.suppress_errors = prev_sup
+	c.suppressed_diag_hit = prev_sup_hit
+	call_cache.can_rollback = false
+	call_cache.entries.clear()
 
 	// None matched: check remaining un-checked arguments and report overload mismatch with elaboration
 	for i, arg in args {
@@ -753,6 +1160,7 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 	prev_count := c.file_diagnostics.len
 	_, last_ret, _ := c.try_resolve_signature(expr, last_sig, type_args, args, pre_arg_types,
 		true)
+	c.active_call_cache = prev_cc
 	mut last_err := []diag.Diagnostic{}
 	if c.file_diagnostics.len > prev_count {
 		for idx in prev_count .. c.file_diagnostics.len {
@@ -794,9 +1202,11 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		return sig_id, sig.resolved_ret_type, false
 	}
 
-	type_params := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-	params := c.store.sig_param_slice(sig.params_start, sig.params_len)
-
+	type_params := if sig.type_params_len > 0 {
+		c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+	} else {
+		[]mem.TypeId{}
+	}
 	// Type argument count check (honoring default type arguments)
 	mut min_type_args := type_params.len
 	for min_type_args > 0 && c.store.get(type_params[min_type_args - 1]).type1 != mem.nil_type_id {
@@ -831,7 +1241,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				if con != mem.nil_type_id {
 					inst_con := c.instantiate_type(con, mapper)
 					if !c.is_type_assignable_to(eff_type_args[i], inst_con) {
-						if report_errors {
+						if report_errors && c.can_emit_diag() {
 							c.error_at_node(call_expr, 2344, c.type_to_string(eff_type_args[i]),
 								c.type_to_string(inst_con))
 						}
@@ -843,13 +1253,24 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		} else {
 			// Two-pass generic type inference!
 			mut ctx := c.create_inference_context(type_params)
+			if sig.this_param_type != mem.nil_type_id {
+				callee_expr := binder.skip_parentheses(c.sf, c.sf.tree.expression_of(call_expr))
+				if c.sf.kind(callee_expr) == .property_access_expression
+					|| c.sf.kind(callee_expr) == .element_access_expression {
+					recv_ty := c.check_expression(c.sf.tree.expression_of(callee_expr))
+					c.infer_types(mut ctx, recv_ty, sig.this_param_type, false, 0)
+				}
+			}
 			pass1_args = []mem.TypeId{len: args.len}
 			// Pass 1: infer from non-context-sensitive arguments
+			mut deferred_generic := []bool{len: args.len}
 			for i, arg in args {
-				if c.is_context_sensitive_expr(arg) {
+				p_ty := c.get_param_type_for_sig_arg(sig, i, has_rest)
+				if c.is_context_sensitive_expr(arg)
+					|| (c.sf.kind(arg) == .call_expression && p_ty != mem.nil_type_id
+					&& c.is_callable_param_type(p_ty)) {
 					continue
 				}
-				p_ty := c.get_param_type_for_arg(params, i, has_rest)
 				if p_ty == mem.nil_type_id {
 					continue
 				}
@@ -860,9 +1281,15 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				} else if use_const {
 					c.check_const_assertion_expr(arg)
 				} else {
-					c.check_expression_for_call(arg, mem.nil_type_id, report_errors)
+					ctx_p1 := if !c.ctx_has_type_param(mut ctx, p_ty) { p_ty } else { mem.nil_type_id }
+					c.check_expression_for_call(arg, ctx_p1, report_errors)
 				}
 				pass1_args[i] = arg_ty
+				if c.is_callable_param_type(p_ty) && c.ctx_has_type_param(mut ctx, p_ty)
+					&& c.has_generic_call_signature(arg_ty) {
+					deferred_generic[i] = true
+					continue
+				}
 				c.infer_types(mut ctx, arg_ty, p_ty, false, 0)
 			}
 			// Fallback: infer from contextual return type only for type params with no arg candidates
@@ -883,8 +1310,10 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 						if ctx.inferences[idx].candidates.len == 0
 							&& ctx.inferences[idx].contra_candidates.len == 0 {
 							ctx.inferences[idx].candidates = ret_ctx.inferences[idx].candidates.clone()
+							ctx.inferences[idx].contra_candidates = ret_ctx.inferences[idx].contra_candidates.clone()
 						}
 					}
+					ret_ctx.free()
 				}
 			}
 			inferred_pass1 := c.get_inferred_types(mut ctx)
@@ -895,16 +1324,22 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			pass2_args = []mem.TypeId{len: args.len}
 			pass2_ptys = []mem.TypeId{len: args.len}
 			for i, arg in args {
-				if !c.is_context_sensitive_expr(arg) {
-					continue
-				}
-				had_ctx_sensitive = true
-				p_ty := c.get_param_type_for_arg(params, i, has_rest)
+				p_ty := c.get_param_type_for_sig_arg(sig, i, has_rest)
 				if p_ty == mem.nil_type_id {
 					continue
 				}
+				is_def_gen := deferred_generic[i]
+				if !is_def_gen && !c.is_context_sensitive_expr(arg)
+					&& !(c.sf.kind(arg) == .call_expression && c.is_callable_param_type(p_ty)) {
+					continue
+				}
+				had_ctx_sensitive = true
 				ctx_p_ty := c.instantiate_type(p_ty, mapper1)
-				arg_ty := c.check_expression_with_contextual_type(arg, ctx_p_ty)
+				arg_ty := if is_def_gen {
+					pass1_args[i]
+				} else {
+					c.check_expression_with_contextual_type(arg, ctx_p_ty)
+				}
 				pass2_args[i] = arg_ty
 				pass2_ptys[i] = ctx_p_ty
 				mut had_empty := false
@@ -918,7 +1353,10 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				if had_empty && i + 1 < args.len {
 					mut has_more_ctx := false
 					for j in i + 1 .. args.len {
-						if c.is_context_sensitive_expr(args[j]) {
+						jp := c.get_param_type_for_sig_arg(sig, j, has_rest)
+						if deferred_generic[j] || c.is_context_sensitive_expr(args[j])
+							|| (c.sf.kind(args[j]) == .call_expression && jp != mem.nil_type_id
+							&& c.is_callable_param_type(jp)) {
 							has_more_ctx = true
 							break
 						}
@@ -941,7 +1379,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				if con != mem.nil_type_id {
 					inst_con := c.instantiate_type(con, mapper)
 					if !c.is_type_assignable_to(inferred[i], inst_con) {
-						if report_errors {
+						if report_errors && c.can_emit_diag() {
 							err_node := if args.len > 0 { args[0] } else { call_expr }
 							c.error_at_node(err_node, 2345, c.type_to_string(inferred[i]),
 								c.type_to_string(inst_con))
@@ -956,15 +1394,16 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 
 	// Check `this` parameter if present
 	eff_sig := c.store.get_sig(inst_sig_id)
-	if eff_sig.this_param_type != mem.nil_type_id {
+	if eff_sig.this_param_type != mem.nil_type_id
+		&& (c.store.flags(eff_sig.this_param_type) & tf_void) == 0 {
 		callee := c.sf.tree.expression_of(call_expr)
 		if c.sf.kind(callee) == .property_access_expression {
 			recv := c.sf.tree.expression_of(callee)
 			recv_ty := c.check_expression(recv)
 			if !c.is_type_assignable_to(recv_ty, eff_sig.this_param_type) {
-				if report_errors {
-					c.error_at_node(call_expr, 2684, c.type_to_string(eff_sig.this_param_type),
-						c.type_to_string(recv_ty))
+				if report_errors && c.can_emit_diag() {
+					c.error_at_node(call_expr, 2684, c.type_to_string(recv_ty),
+						c.type_to_string(eff_sig.this_param_type))
 				}
 				return inst_sig_id, eff_sig.resolved_ret_type, false
 			}
@@ -972,7 +1411,6 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 	}
 
 	// Check arguments against instantiated parameter types
-	eff_params := c.store.sig_param_slice(eff_sig.params_start, eff_sig.params_len)
 	mut all_ok := true
 	for i, arg in args {
 		if c.sf.kind(arg) == .spread_element {
@@ -986,7 +1424,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			}
 			continue
 		}
-		p_ty := c.get_param_type_for_arg(eff_params, i, has_rest)
+		p_ty := c.get_param_type_for_sig_arg(eff_sig, i, has_rest)
 		if p_ty == mem.nil_type_id {
 			continue
 		}
@@ -996,9 +1434,16 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			&& !c.is_context_sensitive_for_call_cache(arg) {
 			pass1_args[i]
 		} else if pass2_args.len == args.len && pass2_args[i] != mem.nil_type_id
-			&& pass2_ptys[i] == p_ty {
+			&& (pass2_ptys[i] == p_ty
+			|| ((c.sf.kind(arg) == .call_expression
+			|| (c.sf.kind(arg) in [.arrow_function, .function_expression]
+			&& !c.suppressed_diag_hit))
+			&& (((c.store.flags(pass2_ptys[i]) & (tf_unknown | tf_any)) != 0)
+			|| c.same_callable_param_types(pass2_ptys[i], p_ty))
+			&& c.is_type_assignable_to(pass2_args[i], p_ty))) {
 			pass2_args[i]
 		} else {
+			c.prof_call_pass3++
 			c.check_expression_with_contextual_type(arg, p_ty)
 		}
 		if report_errors {
@@ -1039,6 +1484,26 @@ fn (c &Checker) count_expanded_args(args []mem.NodeId) int {
 	return n
 }
 
+fn (mut c Checker) get_param_type_for_sig_arg(sig &SignatureData, idx int, has_rest bool) mem.TypeId {
+	plen := int(sig.params_len)
+	if idx < plen {
+		p := c.store.sig_param_at(sig.params_start + u32(idx))
+		if p.is_rest {
+			return c.get_element_type_of_array_type(p.param_type)
+		}
+		mut ty := p.param_type
+		if p.is_optional && c.strict_null_checks() {
+			ty = c.get_optional_type(ty, true)
+		}
+		return ty
+	}
+	if has_rest && plen > 0 {
+		last := c.store.sig_param_at(sig.params_start + u32(plen - 1))
+		return c.get_element_type_of_array_type(last.param_type)
+	}
+	return mem.nil_type_id
+}
+
 fn (c &Checker) get_param_type_for_arg(params []SignatureParam, idx int, has_rest bool) mem.TypeId {
 	if idx < params.len {
 		p := params[idx]
@@ -1065,6 +1530,53 @@ fn (mut c Checker) check_expression_for_call(expr mem.NodeId, contextual mem.Typ
 	return c.check_expression(expr)
 }
 
+fn (mut c Checker) has_generic_call_signature(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id || (c.store.flags(ty) & tf_object) == 0 {
+		return false
+	}
+	for sid in c.get_call_signatures_of_type(ty) {
+		if c.store.get_sig(sid).type_params_len > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) is_callable_param_type(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id || (c.store.flags(ty) & (tf_object | tf_intersection | tf_union)) == 0 {
+		return false
+	}
+	if rm := c.store.get_members(ty) {
+		return rm.call_sigs_len > 0
+	}
+	return c.get_call_signatures_of_type(ty).len > 0
+}
+
+fn (mut c Checker) same_callable_param_types(a mem.TypeId, b mem.TypeId) bool {
+	if a == mem.nil_type_id || b == mem.nil_type_id {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	sa := c.get_call_signatures_of_type(a)
+	sb := c.get_call_signatures_of_type(b)
+	if sa.len == 0 || sb.len == 0 {
+		return false
+	}
+	s0 := c.store.get_sig(sa[0])
+	s1 := c.store.get_sig(sb[0])
+	if s0.params_len != s1.params_len {
+		return false
+	}
+	for i in 0 .. int(s0.params_len) {
+		if c.store.sig_param_at(s0.params_start + u32(i)).param_type != c.store.sig_param_at(s1.params_start + u32(i)).param_type {
+			return false
+		}
+	}
+	return true
+}
+
 fn (c &Checker) is_context_sensitive_expr(node mem.NodeId) bool {
 	return c.is_context_sensitive_expr_depth(node, 0)
 }
@@ -1075,8 +1587,10 @@ fn (c &Checker) is_context_sensitive_expr_depth(node mem.NodeId, depth int) bool
 	}
 	k := c.sf.kind(node)
 	if k == .arrow_function || k == .function_expression {
-		params := c.sf.tree.list_slice(c.sf.tree.parameters_of(node))
-		for p in params {
+		p_list := c.sf.tree.parameters_of(node)
+		p_len := c.sf.tree.list_len(p_list)
+		for i in 0 .. p_len {
+			p := c.sf.tree.list_at(p_list, i)
 			if c.sf.tree.type_of(p) == mem.nil_node_id {
 				return true
 			}
@@ -1087,7 +1601,10 @@ fn (c &Checker) is_context_sensitive_expr_depth(node mem.NodeId, depth int) bool
 		return c.is_context_sensitive_expr_depth(c.sf.tree.expression_of(node), depth + 1)
 	}
 	if k == .object_literal_expression {
-		for p in c.sf.tree.list_slice(c.sf.tree.properties_of(node)) {
+		prop_list := c.sf.tree.properties_of(node)
+		prop_len := c.sf.tree.list_len(prop_list)
+		for i in 0 .. prop_len {
+			p := c.sf.tree.list_at(prop_list, i)
 			pk := c.sf.kind(p)
 			if pk == .property_assignment {
 				if c.is_context_sensitive_expr_depth(c.sf.tree.initializer_of(p), depth + 1) {
@@ -1097,13 +1614,27 @@ fn (c &Checker) is_context_sensitive_expr_depth(node mem.NodeId, depth int) bool
 				if c.is_context_sensitive_expr_depth(c.sf.tree.expression_of(p), depth + 1) {
 					return true
 				}
+			} else if pk == .method_declaration {
+				mp_list := c.sf.tree.parameters_of(p)
+				mp_len := c.sf.tree.list_len(mp_list)
+				for mi in 0 .. mp_len {
+					mp := c.sf.tree.list_at(mp_list, mi)
+					if c.sf.tree.type_of(mp) == mem.nil_node_id {
+						return true
+					}
+				}
+				if c.sf.tree.type_of(p) == mem.nil_node_id {
+					return true
+				}
 			}
 		}
 		return false
 	}
 	if k == .array_literal_expression {
-		for el in c.sf.tree.list_slice(c.sf.tree.elements_of(node)) {
-			if c.is_context_sensitive_expr_depth(el, depth + 1) {
+		el_list := c.sf.tree.elements_of(node)
+		el_len := c.sf.tree.list_len(el_list)
+		for i in 0 .. el_len {
+			if c.is_context_sensitive_expr_depth(c.sf.tree.list_at(el_list, i), depth + 1) {
 				return true
 			}
 		}
@@ -1117,9 +1648,11 @@ fn (c &Checker) is_context_sensitive_expr_depth(node mem.NodeId, depth int) bool
 	}
 	if k == .call_expression {
 		cv := c.sf.tree.as_call_expr(node)
-		if c.sf.tree.list_slice(cv.type_arguments).len == 0 {
-			for arg in c.sf.tree.list_slice(cv.arguments) {
-				if c.is_context_sensitive_expr_depth(arg, depth + 1) {
+		if c.sf.tree.list_len(cv.type_arguments) == 0 {
+			arg_len := c.sf.tree.list_len(cv.arguments)
+			for i in 0 .. arg_len {
+				if c.is_context_sensitive_expr_depth(c.sf.tree.list_at(cv.arguments, i),
+					depth + 1) {
 					return true
 				}
 			}
@@ -1131,12 +1664,11 @@ fn (c &Checker) is_context_sensitive_expr_depth(node mem.NodeId, depth int) bool
 
 fn (c &Checker) is_context_sensitive_for_call_cache(node mem.NodeId) bool {
 	k := c.sf.kind(node)
-	if k == .arrow_function || k == .function_expression || k == .object_literal_expression
-		|| k == .array_literal_expression || k == .spread_element
-		|| k == .conditional_expression {
+	if k == .arrow_function || k == .function_expression || k == .spread_element {
 		return true
 	}
-	if k == .call_expression {
+	if k == .object_literal_expression || k == .array_literal_expression
+		|| k == .conditional_expression || k == .call_expression {
 		return c.is_context_sensitive_expr(node)
 	}
 	if k == .parenthesized_expression {
@@ -1273,6 +1805,21 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 				return c.get_contextual_type_for_node(parent)
 			}
 		}
+		.object_literal_expression {
+			if c.sf.kind(node) == .method_declaration {
+				obj_ctx := c.get_contextual_type_for_node(parent)
+				if obj_ctx != mem.nil_type_id {
+					pname := c.sf.tree.name_of(node)
+					if pname != mem.nil_node_id {
+						prop_txt := c.get_property_name_text(pname)
+						if prop_txt != '' {
+							return c.get_type_of_property_of_contextual_type(obj_ctx,
+								prop_txt)
+						}
+					}
+				}
+			}
+		}
 		.arrow_function {
 			if c.sf.tree.body_of(parent) == node {
 				fn_ctx := c.get_contextual_type_for_node(parent)
@@ -1295,11 +1842,16 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 
 fn (mut c Checker) get_type_of_property_of_contextual_type(ctx_ty mem.TypeId, prop_name string) mem.TypeId {
 	atom := c.intern_atom(prop_name)
+	return c.get_type_of_property_of_contextual_type_atom(ctx_ty, atom)
+}
+
+fn (mut c Checker) get_type_of_property_of_contextual_type_atom(ctx_ty mem.TypeId, atom mem.AtomId) mem.TypeId {
 	d := c.store.get(ctx_ty)
 	if (d.flags & tf_union) != 0 {
 		mut parts := []mem.TypeId{}
-		for m in c.store.type_list_slice(d.scalar0, d.scalar1) {
-			pt := c.get_type_of_property_of_contextual_type(m, prop_name)
+		for i in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + i)
+			pt := c.get_type_of_property_of_contextual_type_atom(m, atom)
 			if pt != mem.nil_type_id {
 				parts << pt
 			}
@@ -1322,7 +1874,8 @@ fn (mut c Checker) get_contextual_element_type(arr_ctx mem.TypeId, idx int) mem.
 	d := c.store.get(arr_ctx)
 	if (d.flags & tf_union) != 0 {
 		mut parts := []mem.TypeId{}
-		for m in c.store.type_list_slice(d.scalar0, d.scalar1) {
+		for i in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + i)
 			et := c.get_contextual_element_type(m, idx)
 			if et != mem.nil_type_id {
 				parts << et

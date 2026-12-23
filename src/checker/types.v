@@ -484,12 +484,15 @@ pub mut:
 	ctor_sigs_len    u32
 	indices_start    u32
 	indices_len      u32
-	has_string_index bool
+	has_required_prop bool
+	has_string_index  bool
 	has_number_index bool
 	string_index_ty  mem.TypeId
 	number_index_ty  mem.TypeId
-	string_readonly  bool
-	number_readonly  bool
+	string_readonly   bool
+	number_readonly   bool
+	prop_map_start    u32
+	prop_map_mask     u32
 }
 
 pub enum MapperKind as u8 {
@@ -528,6 +531,7 @@ pub mut:
 	type_only_decl     mem.NodeId
 	is_checked         bool
 	is_resolving       bool
+	type_params_cached bool
 	has_definite_assign bool
 	referenced_value   bool
 	is_constructor_prop bool

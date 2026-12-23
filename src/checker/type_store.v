@@ -72,7 +72,11 @@ fn (mut s PageSlab[T]) ensure_page_locked(p_idx int) {
 	} else {
 		s.page_count
 	})
-	for cur_count <= p_idx {
+	if cur_count > p_idx {
+		return
+	}
+	target_count := if s.shared { p_idx + 8 } else { p_idx + 1 }
+	for cur_count < target_count {
 		np := mem.alloc_noscan_item[SlabPage[T]]()
 		idx := cur_count
 		if idx >= s.dir_cap {
@@ -275,8 +279,9 @@ pub mut:
 	sig_lists    PageSlab[u32]
 	tuple_elems  PageSlab[TupleElementInfo]
 	sig_params   PageSlab[SignatureParam]
-	props        PageSlab[PropertyInfo]
-	indices      PageSlab[IndexInfo]
+	props            PageSlab[PropertyInfo]
+	prop_map_entries PageSlab[u64]
+	indices          PageSlab[IndexInfo]
 	members      PageSlab[ResolvedMembers]
 	mappers      PageSlab[MapperData]
 	mapper_pairs PageSlab[MapperPair]
@@ -361,6 +366,7 @@ pub mut:
 
 	// Instantiation counter
 	instantiation_count u64
+	freed               bool
 }
 
 pub struct AliasInstData {
@@ -384,6 +390,7 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 		tuple_elems: new_page_slab[TupleElementInfo](shared)
 		sig_params: new_page_slab[SignatureParam](shared)
 		props: new_page_slab[PropertyInfo](shared)
+		prop_map_entries: new_page_slab[u64](shared)
 		indices: new_page_slab[IndexInfo](shared)
 		members: new_page_slab[ResolvedMembers](shared)
 		mappers: new_page_slab[MapperData](shared)
@@ -400,13 +407,13 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 		st.shared_indexed_access = mem.new_shared_pair_map(128)
 		st.shared_string_map = mem.new_shared_pair_map(64)
 		st.shared_substitution_map = mem.new_shared_pair_map(64)
-		st.shared_type_ref_set = mem.new_shared_handle_set(256)
-		st.shared_inst_cache = mem.new_shared_pair_map(512)
-		st.shared_sig_inst_cache = mem.new_shared_pair_map(256)
-		st.shared_union_set = mem.new_shared_handle_set(256)
-		st.shared_intersection_set = mem.new_shared_handle_set(128)
+		st.shared_type_ref_set = mem.new_shared_handle_set(512)
+		st.shared_inst_cache = mem.new_shared_pair_map(1024)
+		st.shared_sig_inst_cache = mem.new_shared_pair_map(512)
+		st.shared_union_set = mem.new_shared_handle_set(512)
+		st.shared_intersection_set = mem.new_shared_handle_set(256)
 		st.shared_tuple_set = mem.new_shared_handle_set(128)
-		st.shared_members_map = mem.new_shared_pair_map(256)
+		st.shared_members_map = mem.new_shared_pair_map(1024)
 		st.shared_simple_mapper = mem.new_shared_pair_map(256)
 		st.shared_merged_mapper = mem.new_shared_pair_map(256)
 		st.shared_array_mapper = mem.new_shared_handle_set(128)
@@ -424,11 +431,11 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 		st.indexed_access_map = mem.new_flat_map_u64[mem.TypeId](64)
 		st.string_map_cache = mem.new_flat_map_u64[mem.TypeId](16)
 		st.substitution_map = mem.new_flat_map_u64[mem.TypeId](32)
-		st.instantiated_map = mem.new_flat_map_u64[mem.TypeId](256)
-		st.union_set = mem.new_flat_map_u64[mem.TypeId](256)
-		st.intersection_set = mem.new_flat_map_u64[mem.TypeId](128)
+		st.instantiated_map = mem.new_flat_map_u64[mem.TypeId](1024)
+		st.union_set = mem.new_flat_map_u64[mem.TypeId](1024)
+		st.intersection_set = mem.new_flat_map_u64[mem.TypeId](256)
 		st.tuple_set = mem.new_flat_map_u64[mem.TypeId](128)
-		st.members_map = mem.new_flat_map_u32(64)
+		st.members_map = mem.new_flat_map_u32(1024)
 		st.simple_mapper_map = mem.new_flat_map_u64[MapperId](128)
 		st.merged_mapper_map = mem.new_flat_map_u64[MapperId](128)
 		st.array_mapper_map = mem.new_flat_map_u64[MapperId](64)
@@ -534,12 +541,42 @@ pub fn (st &TypeStore) get_sig(id mem.SignatureId) &SignatureData {
 	return st.signatures.get(u32(id))
 }
 
+pub fn (mut st TypeStore) set_signature_ret_type(id mem.SignatureId, ret mem.TypeId) {
+	if id == mem.nil_signature_id {
+		return
+	}
+	if st.shared {
+		st.signatures.mu.lock()
+	}
+	mut sd := unsafe { &SignatureData(st.signatures.get(u32(id))) }
+	sd.resolved_ret_type = ret
+	if st.shared {
+		st.signatures.mu.unlock()
+	}
+}
+
+@[inline]
+pub fn (mut st TypeStore) alloc_type_list_raw(ptr &mem.TypeId, len int) (u32, u32) {
+	if len <= 0 {
+		return 0, 0
+	}
+	return st.type_lists.alloc_slice_raw(unsafe { &u32(ptr) }, len)
+}
+
 @[inline]
 pub fn (mut st TypeStore) alloc_type_list(vals []mem.TypeId) (u32, u32) {
 	if vals.len == 0 {
 		return 0, 0
 	}
 	return st.type_lists.alloc_slice_raw(unsafe { &u32(vals.data) }, vals.len)
+}
+
+@[inline]
+pub fn (mut st TypeStore) alloc_sig_list_raw(ptr &mem.SignatureId, len int) (u32, u32) {
+	if len <= 0 {
+		return 0, 0
+	}
+	return st.sig_lists.alloc_slice_raw(unsafe { &u32(ptr) }, len)
 }
 
 @[inline]
@@ -638,6 +675,27 @@ pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?Prope
 	return none
 }
 
+@[direct_array_access; inline]
+pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
+	if rm.props_len == 0 || atom == mem.empty_atom_id {
+		return none
+	}
+	if rm.prop_map_mask != 0 {
+		mut idx := mem.hash_u32(u32(atom)) & rm.prop_map_mask
+		for {
+			entry := *st.prop_map_entries.get(rm.prop_map_start + idx)
+			if entry == 0 {
+				return none
+			}
+			if mem.AtomId(entry >> 32) == atom {
+				return *st.props.get(u32(entry))
+			}
+			idx = (idx + 1) & rm.prop_map_mask
+		}
+	}
+	return st.find_property(rm.props_start, rm.props_len, atom)
+}
+
 @[inline]
 pub fn (st &TypeStore) prop_slice(start u32, len u32) []PropertyInfo {
 	if len == 0 {
@@ -691,10 +749,18 @@ pub fn (st &TypeStore) get_members(id mem.TypeId) ?&ResolvedMembers {
 }
 
 pub fn (mut st TypeStore) alloc_temp_members_for_cycle(props []PropertyInfo) &ResolvedMembers {
+	mut has_req := false
+	for p in props {
+		if !p.is_optional {
+			has_req = true
+			break
+		}
+	}
 	p_st, p_ln := st.props.alloc_slice(props)
 	mid := st.members.alloc_one(ResolvedMembers{
 		props_start: p_st
 		props_len: p_ln
+		has_required_prop: has_req
 	})
 	return st.members.get(mid)
 }
@@ -726,11 +792,28 @@ pub fn (mut st TypeStore) alias_members(id mem.TypeId, mid u32) &ResolvedMembers
 	return st.members.get(mid)
 }
 
+pub fn (mut st TypeStore) set_type_object_flags(id mem.TypeId, bits ObjectFlags) {
+	if id == mem.nil_type_id || st.shared {
+		return
+	}
+	mut td := unsafe { &TypeData(st.types.get(u32(id))) }
+	td.object_flags |= bits
+}
+
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
+	props_ptr := if props.len > 0 { &props[0] } else { unsafe { &PropertyInfo(nil) } }
+	calls_ptr := if call_sigs.len > 0 { &call_sigs[0] } else { unsafe { &mem.SignatureId(nil) } }
+	ctors_ptr := if ctor_sigs.len > 0 { &ctor_sigs[0] } else { unsafe { &mem.SignatureId(nil) } }
+	idx_ptr := if indices.len > 0 { &indices[0] } else { unsafe { &IndexInfo(nil) } }
+	return st.publish_members_raw(id, props_ptr, props.len, calls_ptr, call_sigs.len,
+		ctors_ptr, ctor_sigs.len, idx_ptr, indices.len)
+}
+
+pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &PropertyInfo, props_len int, calls_ptr &mem.SignatureId, calls_len int, ctors_ptr &mem.SignatureId, ctors_len int, idx_ptr &IndexInfo, idx_len int) &ResolvedMembers {
 	if existing := st.get_members(id) {
 		return existing
 	}
-	if props.len == 0 && call_sigs.len == 0 && ctor_sigs.len == 0 && indices.len == 0 {
+	if props_len == 0 && calls_len == 0 && ctors_len == 0 && idx_len == 0 {
 		if st.shared {
 			winner := st.shared_members_map.insert_or_get(u64(id), st.empty_members_id)
 			return st.members.get(winner)
@@ -738,10 +821,63 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 		st.members_map.set(u32(id), st.empty_members_id)
 		return st.members.get(st.empty_members_id)
 	}
-	p_st, p_ln := st.props.alloc_slice(props)
-	cs_st, cs_ln := st.alloc_sig_list(call_sigs)
-	ct_st, ct_ln := st.alloc_sig_list(ctor_sigs)
-	ix_st, ix_ln := st.indices.alloc_slice(indices)
+	p_st, p_ln := if props_len > 0 {
+		st.props.alloc_slice_raw(props_ptr, props_len)
+	} else {
+		u32(0), u32(0)
+	}
+	cs_st, cs_ln := if calls_len > 0 {
+		st.sig_lists.alloc_slice_raw(unsafe { &u32(calls_ptr) }, calls_len)
+	} else {
+		u32(0), u32(0)
+	}
+	ct_st, ct_ln := if ctors_len > 0 {
+		st.sig_lists.alloc_slice_raw(unsafe { &u32(ctors_ptr) }, ctors_len)
+	} else {
+		u32(0), u32(0)
+	}
+	ix_st, ix_ln := if idx_len > 0 {
+		st.indices.alloc_slice_raw(idx_ptr, idx_len)
+	} else {
+		u32(0), u32(0)
+	}
+	mut has_req := false
+	for i in 0 .. props_len {
+		if !unsafe { props_ptr[i] }.is_optional {
+			has_req = true
+			break
+		}
+	}
+	mut pm_start := u32(0)
+	mut pm_mask := u32(0)
+	if props_len >= 12 {
+		mut cap := u32(32)
+		for int(cap) < props_len * 2 {
+			cap <<= 1
+		}
+		pm_mask = cap - 1
+		mut tbl := []u64{len: int(cap)}
+		for i in 0 .. props_len {
+			pa := unsafe { props_ptr[i] }.name_atom
+			if pa == mem.empty_atom_id {
+				continue
+			}
+			mut idx := mem.hash_u32(u32(pa)) & pm_mask
+			for tbl[idx] != 0 {
+				if mem.AtomId(tbl[idx] >> 32) == pa {
+					break
+				}
+				idx = (idx + 1) & pm_mask
+			}
+			if tbl[idx] == 0 {
+				tbl[idx] = (u64(pa) << 32) | u64(p_st + u32(i))
+			}
+		}
+		pm_start, _ = st.prop_map_entries.alloc_slice(tbl)
+		unsafe {
+			tbl.free()
+		}
+	}
 	mut rm := ResolvedMembers{
 		props_start: p_st
 		props_len: p_ln
@@ -751,8 +887,12 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 		ctor_sigs_len: ct_ln
 		indices_start: ix_st
 		indices_len: ix_ln
+		has_required_prop: has_req
+		prop_map_start: pm_start
+		prop_map_mask: pm_mask
 	}
-	for ix in indices {
+	for i in 0 .. idx_len {
+		ix := unsafe { idx_ptr[i] }
 		kt := st.get(ix.key_type)
 		if (kt.flags & tf_string) != 0 {
 			rm.has_string_index = true
@@ -1162,6 +1302,36 @@ fn create_merged_mapper_cb(raw voidptr) u32 {
 		mapper1: MapperId(ctx.a)
 		mapper2: MapperId(ctx.b)
 	}))
+}
+
+pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.TypeId) MapperId {
+	if src == mem.nil_type_id {
+		return nil_mapper_id
+	}
+	eff_tgt := if tgt != mem.nil_type_id { tgt } else { st.any_type }
+	key := (u64(src) << 32) | u64(eff_tgt)
+	if st.shared {
+		if existing := st.shared_simple_mapper.get(key) {
+			return MapperId(existing)
+		}
+		mut ctx := StoreU32PairCtx{
+			st: unsafe { st }
+			a: u32(src)
+			b: u32(eff_tgt)
+		}
+		return MapperId(st.shared_simple_mapper.reserve_or_get(key, voidptr(&ctx),
+			create_simple_mapper_cb))
+	}
+	if existing := st.simple_mapper_map.get(key) {
+		return existing
+	}
+	mid := st.alloc_mapper(MapperData{
+		kind: .simple
+		source: src
+		target: eff_tgt
+	})
+	st.simple_mapper_map.set(key, mid)
+	return mid
 }
 
 pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem.TypeId) MapperId {
@@ -1972,6 +2142,10 @@ pub fn (mut st TypeStore) get_mapped_type_raw(object_flags ObjectFlags, alias_sy
 }
 
 pub fn (mut st TypeStore) free() {
+	if st.freed {
+		return
+	}
+	st.freed = true
 	st.types.free()
 	st.signatures.free()
 	st.type_lists.free()
@@ -1979,6 +2153,7 @@ pub fn (mut st TypeStore) free() {
 	st.tuple_elems.free()
 	st.sig_params.free()
 	st.props.free()
+	st.prop_map_entries.free()
 	st.indices.free()
 	st.members.free()
 	st.mappers.free()
@@ -1986,52 +2161,29 @@ pub fn (mut st TypeStore) free() {
 	st.alias_insts.free()
 	if st.shared {
 		unsafe {
-			st.shared_str_lit_map.free()
-			free(st.shared_str_lit_map)
-			st.shared_fresh_str_lit_map.free()
-			free(st.shared_fresh_str_lit_map)
-			st.shared_num_lit_map.free()
-			free(st.shared_num_lit_map)
-			st.shared_fresh_num_lit_map.free()
-			free(st.shared_fresh_num_lit_map)
-			st.shared_bigint_lit_map.free()
-			free(st.shared_bigint_lit_map)
-			st.shared_index_map.free()
-			free(st.shared_index_map)
-			st.shared_indexed_access.free()
-			free(st.shared_indexed_access)
-			st.shared_string_map.free()
-			free(st.shared_string_map)
-			st.shared_substitution_map.free()
-			free(st.shared_substitution_map)
-			st.shared_type_ref_set.free()
-			free(st.shared_type_ref_set)
-			st.shared_inst_cache.free()
-			free(st.shared_inst_cache)
-			st.shared_sig_inst_cache.free()
-			free(st.shared_sig_inst_cache)
-			st.shared_union_set.free()
-			free(st.shared_union_set)
-			st.shared_intersection_set.free()
-			free(st.shared_intersection_set)
-			st.shared_tuple_set.free()
-			free(st.shared_tuple_set)
-			st.shared_members_map.free()
-			free(st.shared_members_map)
-			st.shared_simple_mapper.free()
-			free(st.shared_simple_mapper)
-			st.shared_merged_mapper.free()
-			free(st.shared_merged_mapper)
-			st.shared_array_mapper.free()
-			free(st.shared_array_mapper)
-			st.shared_alias_inst_set.free()
-			free(st.shared_alias_inst_set)
-			st.shared_mapped_set.free()
-			free(st.shared_mapped_set)
-			st.shared_evaluated_mapped.free()
-			free(st.shared_evaluated_mapped)
-			st.shared_object_has_tp.free()
-			free(st.shared_object_has_tp)
+			if !isnil(st.shared_str_lit_map) { st.shared_str_lit_map.free(); free(st.shared_str_lit_map); st.shared_str_lit_map = nil }
+			if !isnil(st.shared_fresh_str_lit_map) { st.shared_fresh_str_lit_map.free(); free(st.shared_fresh_str_lit_map); st.shared_fresh_str_lit_map = nil }
+			if !isnil(st.shared_num_lit_map) { st.shared_num_lit_map.free(); free(st.shared_num_lit_map); st.shared_num_lit_map = nil }
+			if !isnil(st.shared_fresh_num_lit_map) { st.shared_fresh_num_lit_map.free(); free(st.shared_fresh_num_lit_map); st.shared_fresh_num_lit_map = nil }
+			if !isnil(st.shared_bigint_lit_map) { st.shared_bigint_lit_map.free(); free(st.shared_bigint_lit_map); st.shared_bigint_lit_map = nil }
+			if !isnil(st.shared_index_map) { st.shared_index_map.free(); free(st.shared_index_map); st.shared_index_map = nil }
+			if !isnil(st.shared_indexed_access) { st.shared_indexed_access.free(); free(st.shared_indexed_access); st.shared_indexed_access = nil }
+			if !isnil(st.shared_string_map) { st.shared_string_map.free(); free(st.shared_string_map); st.shared_string_map = nil }
+			if !isnil(st.shared_substitution_map) { st.shared_substitution_map.free(); free(st.shared_substitution_map); st.shared_substitution_map = nil }
+			if !isnil(st.shared_type_ref_set) { st.shared_type_ref_set.free(); free(st.shared_type_ref_set); st.shared_type_ref_set = nil }
+			if !isnil(st.shared_inst_cache) { st.shared_inst_cache.free(); free(st.shared_inst_cache); st.shared_inst_cache = nil }
+			if !isnil(st.shared_sig_inst_cache) { st.shared_sig_inst_cache.free(); free(st.shared_sig_inst_cache); st.shared_sig_inst_cache = nil }
+			if !isnil(st.shared_union_set) { st.shared_union_set.free(); free(st.shared_union_set); st.shared_union_set = nil }
+			if !isnil(st.shared_intersection_set) { st.shared_intersection_set.free(); free(st.shared_intersection_set); st.shared_intersection_set = nil }
+			if !isnil(st.shared_tuple_set) { st.shared_tuple_set.free(); free(st.shared_tuple_set); st.shared_tuple_set = nil }
+			if !isnil(st.shared_members_map) { st.shared_members_map.free(); free(st.shared_members_map); st.shared_members_map = nil }
+			if !isnil(st.shared_simple_mapper) { st.shared_simple_mapper.free(); free(st.shared_simple_mapper); st.shared_simple_mapper = nil }
+			if !isnil(st.shared_merged_mapper) { st.shared_merged_mapper.free(); free(st.shared_merged_mapper); st.shared_merged_mapper = nil }
+			if !isnil(st.shared_array_mapper) { st.shared_array_mapper.free(); free(st.shared_array_mapper); st.shared_array_mapper = nil }
+			if !isnil(st.shared_alias_inst_set) { st.shared_alias_inst_set.free(); free(st.shared_alias_inst_set); st.shared_alias_inst_set = nil }
+			if !isnil(st.shared_mapped_set) { st.shared_mapped_set.free(); free(st.shared_mapped_set); st.shared_mapped_set = nil }
+			if !isnil(st.shared_evaluated_mapped) { st.shared_evaluated_mapped.free(); free(st.shared_evaluated_mapped); st.shared_evaluated_mapped = nil }
+			if !isnil(st.shared_object_has_tp) { st.shared_object_has_tp.free(); free(st.shared_object_has_tp); st.shared_object_has_tp = nil }
 		}
 	} else {
 		st.str_lit_map.free()
