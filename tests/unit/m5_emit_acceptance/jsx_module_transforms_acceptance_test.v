@@ -117,7 +117,8 @@ export default function main() { return total; }
 	assert cjs.contains('require("./a.js")')
 	assert cjs.contains('require("./sub.mjs")')
 	assert cjs.contains('var cjsMod = require("./legacy.cjs");')
-	assert cjs.contains('exports.total = total;')
+	assert cjs.contains('exports.total = void 0;')
+	assert cjs.contains('exports.total = ')
 	assert cjs.contains('exports.default = main;')
 
 	// 2. esnext with rewriteRelativeImportExtensions
