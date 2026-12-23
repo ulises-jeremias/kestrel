@@ -70,3 +70,10 @@ Copyright (c) 2019-2024 Alexander Medvednikov and V contributors. Licensed under
 Kestrel is written in V and compiles against V `0.5.3` and `vlib`.
 
 License: [licenses/v-LICENSE.txt](licenses/v-LICENSE.txt)
+
+## Visual Branding & Logo (`assets/kestrel-logo.svg`)
+
+`assets/kestrel-logo.svg` and `assets/kestrel-logo.png` are original vector artwork created for Kestrel and released under the [MIT License](LICENSE). Their visual design draws inspiration from:
+- The TypeScript rounded square badge and `TS` corner motif (`#3178C6`).
+- [vlang/v-logo](https://github.com/vlang/v-logo) (MIT License, Copyright (c) 2019 Don Alfons Nisnoni) for the overlapping two-tone geometric `V` geometry and blue slate palette.
+- [vlang/v-mascot](https://github.com/vlang/v-mascot) (Veasel) for the slate-blue and white cartoon character palette and outline style (no verbatim `v-mascot` assets are redistributed).
