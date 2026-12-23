@@ -107,7 +107,7 @@ pub mut:
 }
 
 pub fn compute_content_hash(content string) string {
-	return sha256.hexhash(content)
+	return sha256.hexhash(content)[..32]
 }
 
 pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[string]json2.Any {
@@ -151,14 +151,8 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.composite.is_unknown() {
 		m['composite'] = json2.Any(opts.composite.is_true())
 	}
-	if !opts.incremental.is_unknown() {
-		m['incremental'] = json2.Any(opts.incremental.is_true())
-	}
 	if !opts.isolated_declarations.is_unknown() {
 		m['isolatedDeclarations'] = json2.Any(opts.isolated_declarations.is_true())
-	}
-	if !opts.no_emit.is_unknown() {
-		m['noEmit'] = json2.Any(opts.no_emit.is_true())
 	}
 	if !opts.emit_declaration_only.is_unknown() {
 		m['emitDeclarationOnly'] = json2.Any(opts.emit_declaration_only.is_true())
@@ -167,7 +161,7 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 }
 
 // ============================================================================
-// JSON Serialization (matches TS7 buildInfo.go compact schema)
+// JSON Serialization (matches TS7 buildInfo.go flat compact schema)
 // ============================================================================
 
 pub fn (b &BuildInfo) to_json() string {
@@ -175,24 +169,18 @@ pub fn (b &BuildInfo) to_json() string {
 	sb.write_u8(`{`)
 	mut first := true
 	if prog := b.program {
-		first = false
-		sb.write_string('"program":')
-		prog.write_json(mut sb)
+		first = prog.write_fields_json(mut sb, first)
 	}
 	if b.version.len > 0 {
-		if !first {
-			sb.write_u8(`,`)
-		}
-		sb.write_string('"version":')
+		first = write_key_sep(mut sb, first, 'version')
 		append_json_string(mut sb, b.version)
 	}
 	sb.write_u8(`}`)
 	return sb.str()
 }
 
-fn (p &BuildInfoProgram) write_json(mut sb strings.Builder) {
-	sb.write_u8(`{`)
-	mut first := true
+fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first bool) bool {
+	mut first := start_first
 
 	if p.file_names.len > 0 {
 		first = write_key_sep(mut sb, first, 'fileNames')
@@ -358,7 +346,7 @@ fn (p &BuildInfoProgram) write_json(mut sb strings.Builder) {
 		sb.write_string('true')
 	}
 
-	sb.write_u8(`}`)
+	return first
 }
 
 fn write_key_sep(mut sb strings.Builder, first bool, key string) bool {
@@ -501,8 +489,18 @@ pub fn parse_build_info(raw_json string) !BuildInfo {
 	}
 	if p_val := obj['program'] {
 		info.program = parse_build_info_program(p_val)!
+	} else if has_top_level_build_info_program_fields(obj) {
+		info.program = parse_build_info_program(val)!
 	}
 	return info
+}
+
+fn has_top_level_build_info_program_fields(obj map[string]json2.Any) bool {
+	return 'fileNames' in obj || 'fileInfos' in obj || 'root' in obj || 'options' in obj
+		|| 'fileIdsList' in obj || 'referencedMap' in obj
+		|| 'semanticDiagnosticsPerFile' in obj || 'emitDiagnosticsPerFile' in obj
+		|| 'affectedFilesPendingEmit' in obj || 'changeFileSet' in obj
+		|| 'latestChangedDtsFile' in obj || 'emitSignatures' in obj || 'errors' in obj
 }
 
 fn parse_build_info_program(val json2.Any) !BuildInfoProgram {

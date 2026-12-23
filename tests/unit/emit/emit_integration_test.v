@@ -701,3 +701,106 @@ fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
 	assert res_esm.emitted_files[0].text.contains("import { wrap } from './a.js';")
 	assert !res_esm.emitted_files[0].text.contains('Object.defineProperty(exports')
 }
+
+fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
+	// 1. ESM function body VLQ mapping parity (`own/emit-dts-and-sourcemap`)
+	src_add := 'export function add(a: number, b: number): number { return a + b; }\n'
+	mut sf_add := parse_and_freeze('/proj_w2/src/a.ts', src_add, .ts)
+	defer {
+		sf_add.free()
+	}
+	opts_esm := tsmod.CompilerOptions{
+		target: .es2022
+		module: .esnext
+		declaration: .ts_true
+		source_map: .ts_true
+		out_dir: '/proj_w2/dist'
+		root_dir: '/proj_w2'
+	}
+	res_add := emit.emit_file(&sf_add, &opts_esm, none, .all, '/proj_w2')
+	mut add_map := ''
+	for ef in res_add.emitted_files {
+		if ef.file_name == '/proj_w2/dist/src/a.js.map' {
+			add_map = ef.text
+		}
+	}
+	assert add_map == '{"version":3,"file":"a.js","sources":["../../src/a.ts"],"names":[],"mappings":"AAAA,MAAM,UAAU,GAAG,CAAC,CAAS,EAAE,CAAS,IAAY,OAAO,CAAC,GAAG,CAAC,CAAC,CAAC,CAAC"}'
+
+	// 2. CJS exported function + .d.ts variable declaration VLQ mapping parity (`matrix-0-*`)
+	src_a := "export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n"
+	mut sf_a := parse_and_freeze('/proj_w2/a.ts', src_a, .ts)
+	defer {
+		sf_a.free()
+	}
+	src_b := "import { wrap } from './a';\nexport const n: number = wrap(42).value;\n"
+	mut sf_b := parse_and_freeze('/proj_w2/b.ts', src_b, .ts)
+	defer {
+		sf_b.free()
+	}
+	opts_cjs := tsmod.CompilerOptions{
+		target: .es2015
+		module: .nodenext
+		declaration: .ts_true
+		declaration_map: .ts_true
+		source_map: .ts_true
+		out_dir: '/proj_w2/out'
+		root_dir: '/proj_w2'
+	}
+	res_a := emit.emit_file(&sf_a, &opts_cjs, none, .all, '/proj_w2')
+	mut a_js_map := ''
+	for ef in res_a.emitted_files {
+		if ef.file_name == '/proj_w2/out/a.js.map' {
+			a_js_map = ef.text
+		}
+	}
+	assert a_js_map == '{"version":3,"file":"a.js","sources":["../a.ts"],"names":[],"mappings":";;;AACA,cAAwB,CAAI,IAAY,OAAO,EAAE,KAAK,EAAE,CAAC,EAAE,CAAC,CAAC,CAAC"}'
+
+	res_b := emit.emit_file(&sf_b, &opts_cjs, none, .dts, '/proj_w2')
+	mut b_dts_map := ''
+	for ef in res_b.emitted_files {
+		if ef.file_name == '/proj_w2/out/b.d.ts.map' {
+			b_dts_map = ef.text
+		}
+	}
+	assert b_dts_map == '{"version":3,"file":"b.d.ts","sources":["../b.ts"],"names":[],"mappings":"AACA,eAAO,MAAM,CAAC,EAAE,MAAuB,CAAC"}'
+
+	// 3. BuildInfo flat TS7 JSON format + 32-hex-char hash + AffectsBuildInfo options
+	h := emit.compute_content_hash('export const x = 1;')
+	assert h.len == 32
+	opts_bi := tsmod.CompilerOptions{
+		target: .es2015
+		module: .nodenext
+		strict: .ts_true
+		declaration: .ts_true
+		declaration_map: .ts_true
+		incremental: .ts_true
+		no_emit: .ts_true
+		out_dir: './out'
+		ts_build_info_file: './out/b.tsbuildinfo'
+	}
+	opt_map := emit.compiler_options_to_build_info_map(&opts_bi)
+	assert 'incremental' !in opt_map
+	assert 'noEmit' !in opt_map
+	assert 'declaration' in opt_map
+
+	bi := emit.BuildInfo{
+		version: emit.kestrel_compiler_version
+		program: emit.BuildInfoProgram{
+			file_names: ['../a.ts']
+			file_infos: [emit.BuildInfoFileInfo{
+				version: h
+				signature: h
+			}]
+			options: opt_map
+		}
+	}
+	flat_json := bi.to_json()
+	assert !flat_json.contains('"program":')
+	assert flat_json.starts_with('{"fileNames":')
+	parsed_flat := emit.parse_build_info(flat_json) or { panic(err) }
+	assert parsed_flat.to_json() == flat_json
+	// Backward compatibility with legacy {"program":{...}} JSON
+	legacy_json := '{"program":{"fileNames":["../a.ts"],"fileInfos":["${h}"]},"version":"${emit.kestrel_compiler_version}"}'
+	parsed_legacy := emit.parse_build_info(legacy_json) or { panic(err) }
+	assert parsed_legacy.program or { panic('missing program') }.file_names == ['../a.ts']
+}

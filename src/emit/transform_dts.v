@@ -478,10 +478,13 @@ fn (mut t DtsTransformer) transform_variable_dts(node mem.NodeId, in_namespace b
 				tn = t.f.new_keyword_type_node(.any_keyword)
 			}
 		}
-		out_decls << t.f.new_variable_declaration(t.ctx.name_of(d), mem.nil_node_id, tn,
+		vdecl := t.f.new_variable_declaration(t.ctx.name_of(d), mem.nil_node_id, tn,
 			mem.nil_node_id)
+		t.ctx.set_original(vdecl, d)
+		out_decls << vdecl
 	}
 	new_vlist := t.f.new_variable_declaration_list(t.f.new_node_list(out_decls), vflags)
+	t.ctx.set_original(new_vlist, vlist)
 	res := t.f.new_variable_statement(final_mods, new_vlist)
 	t.ctx.set_original(res, node)
 	return res

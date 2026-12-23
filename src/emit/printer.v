@@ -1381,10 +1381,25 @@ fn (mut p Printer) emit_modifiers(mods mem.NodeListId) {
 	}
 }
 
-fn (mut p Printer) emit_block(node mem.NodeId) {
+fn (mut p Printer) emit_block_close_brace(node mem.NodeId) {
+	if p.has_sm {
+		rng := p.ctx.source_map_range(node)
+		if rng.pos >= 0 && rng.end > rng.pos && int(rng.end) <= p.src_text.len
+			&& p.src_text[int(rng.end) - 1] == `}` {
+			p.record_source_pos(rng.end - 1)
+			p.writer.write('}')
+			p.record_source_pos(rng.end)
+			return
+		}
+	}
+	p.writer.write('}')
+}
+
+fn (mut p Printer) emit_block_inner(node mem.NodeId) {
 	stmts := p.ctx.list_slice(p.ctx.statements_of(node))
 	if stmts.len == 0 {
-		p.writer.write('{ }')
+		p.writer.write('{ ')
+		p.emit_block_close_brace(node)
 		return
 	}
 	multi := p.ctx.has_bit(node, ast.nb_multi_line) || stmts.len > 1
@@ -1392,7 +1407,8 @@ fn (mut p Printer) emit_block(node mem.NodeId) {
 	if !multi {
 		p.writer.write('{ ')
 		p.emit_node(stmts[0])
-		p.writer.write(' }')
+		p.writer.write(' ')
+		p.emit_block_close_brace(node)
 		return
 	}
 	p.writer.write('{')
@@ -1407,7 +1423,24 @@ fn (mut p Printer) emit_block(node mem.NodeId) {
 	}
 	p.writer.decrease_indent()
 	p.writer.write_line()
-	p.writer.write('}')
+	p.emit_block_close_brace(node)
+}
+
+fn (mut p Printer) emit_block(node mem.NodeId) {
+	p.emit_block_inner(node)
+}
+
+fn (mut p Printer) emit_function_body(body mem.NodeId) {
+	if body == mem.nil_node_id {
+		return
+	}
+	if p.ctx.kind(body) != .block {
+		p.emit_node(body)
+		return
+	}
+	// Match TS7 emitFunctionBody: suppress `{` source map on the block node,
+	// while still mapping closing `}` start/end positions.
+	p.emit_block_inner(body)
 }
 
 fn (mut p Printer) emit_embedded_statement(stmt mem.NodeId) {
@@ -1535,7 +1568,7 @@ fn (mut p Printer) emit_function_declaration(node mem.NodeId) {
 	body := p.ctx.body_of(node)
 	if body != mem.nil_node_id {
 		p.writer.write_space()
-		p.emit_node(body)
+		p.emit_function_body(body)
 	} else {
 		p.writer.write(';')
 	}
@@ -1564,7 +1597,7 @@ fn (mut p Printer) emit_function_expression(node mem.NodeId) {
 	body := p.ctx.body_of(node)
 	if body != mem.nil_node_id {
 		p.writer.write_space()
-		p.emit_node(body)
+		p.emit_function_body(body)
 	}
 }
 
@@ -1583,6 +1616,8 @@ fn (mut p Printer) emit_arrow_function(node mem.NodeId) {
 		p.writer.write('(')
 		p.emit_node(body)
 		p.writer.write(')')
+	} else if p.ctx.kind(body) == .block {
+		p.emit_function_body(body)
 	} else {
 		p.emit_node(body)
 	}
@@ -1659,7 +1694,7 @@ fn (mut p Printer) emit_method_declaration(node mem.NodeId) {
 	body := p.ctx.body_of(node)
 	if body != mem.nil_node_id {
 		p.writer.write_space()
-		p.emit_node(body)
+		p.emit_function_body(body)
 	} else {
 		p.writer.write(';')
 	}
@@ -1672,7 +1707,7 @@ fn (mut p Printer) emit_constructor(node mem.NodeId) {
 	body := p.ctx.body_of(node)
 	if body != mem.nil_node_id {
 		p.writer.write_space()
-		p.emit_node(body)
+		p.emit_function_body(body)
 	} else {
 		p.writer.write(';')
 	}
@@ -1691,7 +1726,7 @@ fn (mut p Printer) emit_accessor(node mem.NodeId, is_get bool) {
 	body := p.ctx.body_of(node)
 	if body != mem.nil_node_id {
 		p.writer.write_space()
-		p.emit_node(body)
+		p.emit_function_body(body)
 	} else {
 		p.writer.write(';')
 	}

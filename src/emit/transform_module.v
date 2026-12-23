@@ -394,10 +394,15 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 				is_exp := t.ctx.has_modifier(item, ast.mf_export)
 				is_def := t.ctx.has_modifier(item, ast.mf_default)
 				if is_exp {
-					stripped := clone_node_with_new_modifiers(mut t.ctx, item, strip_modifiers(mut t.ctx,
-						t.ctx.modifiers_of(item), ast.mf_export | ast.mf_default))
-					out << t.rewrite_cjs_expr(stripped)
 					name := t.ctx.name_of(item)
+					mut stripped := clone_node_with_new_modifiers(mut t.ctx, item, strip_modifiers(mut t.ctx,
+						t.ctx.modifiers_of(item), ast.mf_export | ast.mf_default))
+					if name != mem.nil_node_id {
+						stripped = clone_node_setting_slot(mut t.ctx, stripped, ast.slot_name[..],
+							u32(t.f.new_identifier(t.ctx.text_of(name))))
+						t.ctx.set_original(stripped, item)
+					}
+					out << t.rewrite_cjs_expr(stripped)
 					if is_def {
 						lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
 							'default')
