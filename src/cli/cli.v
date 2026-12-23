@@ -2,6 +2,7 @@ module cli
 
 import diag
 import fs
+import lsp
 import mem
 import module as tsmod
 import os
@@ -46,13 +47,26 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	cur_dir := fs.normalize_path(current_dir)
 	raw_args := if args.len > 1 { args[1..] } else { []string{} }
 
-	// 1. Check --lsp and --api (M7 integration stub returning ExitStatus 3)
+	// 1. Check --lsp and --api modes (M7 Language Server & Programmatic Compiler API)
+	mut is_lsp := false
+	mut is_api := false
 	for a in raw_args {
 		lower := a.to_lower()
-		if lower == '--lsp' || lower == '--api' {
-			io.write_err("kestrel: '${a}' mode is not yet enabled in this build (pending M7 src/lsp integration).\n")
-			return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+		if lower == '--lsp' {
+			is_lsp = true
+		} else if lower == '--api' {
+			is_api = true
 		}
+	}
+	if is_lsp && is_api {
+		io.write_err("kestrel: '--lsp' and '--api' cannot be used together.\n")
+		return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+	}
+	if is_lsp {
+		return run_lsp_cli(raw_args, cur_dir, io)
+	}
+	if is_api {
+		return run_api_cli(raw_args, cur_dir, io)
 	}
 
 	// 2. Check -b / --build as first command-line argument (matching TS7 execute/tsc.go)
@@ -477,4 +491,146 @@ fn on_watch_sig(_ os.Signal) {
 fn install_watch_cancel_signals() {
 	os.signal_opt(.int, on_watch_sig) or {}
 	os.signal_opt(.term, on_watch_sig) or {}
+}
+
+struct ServerCliFlags {
+mut:
+	stdio     bool
+	async     bool
+	pipe_path string
+	cwd       string
+	callbacks []string
+	err_msg   string
+}
+
+fn parse_server_cli_flags(raw_args []string, default_cwd string) ServerCliFlags {
+	mut f := ServerCliFlags{
+		cwd: default_cwd
+	}
+	mut i := 0
+	for i < raw_args.len {
+		arg := raw_args[i]
+		lower := arg.to_lower()
+		if lower == '--lsp' || lower == '--api' {
+			i++
+			continue
+		}
+		if lower == '--stdio' {
+			f.stdio = true
+			i++
+			continue
+		}
+		if lower == '--async' {
+			f.async = true
+			i++
+			continue
+		}
+		if lower == '--pipe' {
+			if i + 1 >= raw_args.len {
+				f.err_msg = "kestrel: '--pipe' requires a socket/pipe path.\n"
+				return f
+			}
+			f.pipe_path = raw_args[i + 1]
+			i += 2
+			continue
+		}
+		if lower.starts_with('--pipe=') {
+			f.pipe_path = arg['--pipe='.len..]
+			i++
+			continue
+		}
+		if lower == '--cwd' {
+			if i + 1 >= raw_args.len {
+				f.err_msg = "kestrel: '--cwd' requires a directory path.\n"
+				return f
+			}
+			f.cwd = fs.get_normalized_absolute_path(raw_args[i + 1], default_cwd)
+			i += 2
+			continue
+		}
+		if lower.starts_with('--cwd=') {
+			f.cwd = fs.get_normalized_absolute_path(arg['--cwd='.len..], default_cwd)
+			i++
+			continue
+		}
+		if lower == '--callbacks' {
+			if i + 1 >= raw_args.len {
+				f.err_msg = "kestrel: '--callbacks' requires a comma-separated list of callback names.\n"
+				return f
+			}
+			for part in raw_args[i + 1].split(',') {
+				p := part.trim_space()
+				if p != '' {
+					f.callbacks << p
+				}
+			}
+			i += 2
+			continue
+		}
+		if lower.starts_with('--callbacks=') {
+			for part in arg['--callbacks='.len..].split(',') {
+				p := part.trim_space()
+				if p != '' {
+					f.callbacks << p
+				}
+			}
+			i++
+			continue
+		}
+		i++
+	}
+	return f
+}
+
+fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
+	flags := parse_server_cli_flags(raw_args, cur_dir)
+	if flags.err_msg != '' {
+		io.write_err(flags.err_msg)
+		return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+	}
+	if !flags.stdio && flags.pipe_path == '' {
+		io.write_err("kestrel: '--lsp' requires '--stdio' or '--pipe <path>'.\n")
+		return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+	}
+	opts := lsp.LspRunOptions{
+		current_dir: flags.cwd
+		pipe_path: flags.pipe_path
+	}
+	if flags.pipe_path != '' {
+		return lsp.run_lsp_pipe(opts) or {
+			io.write_err('kestrel: --lsp --pipe error: ${err}\n')
+			return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+		}
+	}
+	return lsp.run_lsp_stdio(opts)
+}
+
+fn run_api_cli(raw_args []string, cur_dir string, io CliIo) int {
+	flags := parse_server_cli_flags(raw_args, cur_dir)
+	if flags.err_msg != '' {
+		io.write_err(flags.err_msg)
+		return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+	}
+	for cb in flags.callbacks {
+		if !lsp.is_valid_callback_name(cb) {
+			io.write_err("kestrel: unknown callback '${cb}'\n")
+			return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+		}
+	}
+	opts := lsp.ApiRunOptions{
+		current_dir: flags.cwd
+		pipe_path: flags.pipe_path
+		async_mode: flags.async
+		callbacks: flags.callbacks
+	}
+	if flags.pipe_path != '' {
+		return lsp.run_api_pipe(opts) or {
+			io.write_err('kestrel: --api --pipe error: ${err}\n')
+			return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+		}
+	}
+	return lsp.run_api_stdio(opts) or {
+		io.write_err('kestrel: --api error: ${err}\n')
+		return int(diag.ExitStatus.invalid_cli_or_unimplemented)
+	}
 }
