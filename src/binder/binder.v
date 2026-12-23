@@ -152,6 +152,7 @@ pub mut:
 	seen_parse_error               bool
 	seen_common_js_module_indicator bool
 	has_module_cache               bool
+	file_is_strict                 bool
 	not_const_enum_only_modules    []mem.SymbolId
 	module_instance_cache          mem.FlatMapU32
 	module_ancestors               []mem.NodeId
@@ -177,7 +178,9 @@ pub fn bind_source_file(sf &ast.SourceFileData, opts mod.CompilerOptions) BoundF
 }
 
 pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) BoundFile {
-	_ = opts
+	file_strict := opts.always_strict != .ts_false
+		|| sf.external_module_indicator != mem.nil_node_id
+		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
 	est_nodes := if sf.node_count > 64 { sf.node_count } else { 64 }
 	est_syms := if sf.is_declaration_file {
 		if est_nodes / 4 > 16 { est_nodes / 4 } else { 16 }
@@ -202,6 +205,7 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	mut b := Binder{
 		sf: unsafe { sf }
 		cached: cached
+		file_is_strict: file_strict
 		bound: BoundFile{
 			sf: unsafe { sf }
 			atoms: unsafe { eff_atoms }
@@ -2142,6 +2146,56 @@ fn (mut b Binder) lookup_name(name mem.AtomId, start_container mem.NodeId) mem.S
 // Strict-Mode & Contextual Identifier Checks
 // ============================================================================
 
+fn find_use_strict_prologue(sf &ast.SourceFileData, stmts mem.NodeListId) bool {
+	if stmts <= mem.empty_node_list_id {
+		return false
+	}
+	for stmt in sf.tree.list_slice(stmts) {
+		if sf.kind(stmt) != .expression_statement {
+			return false
+		}
+		expr := fast_expr_of(sf, stmt)
+		if expr == mem.nil_node_id || sf.kind(expr) != .string_literal {
+			return false
+		}
+		pos := skip_trivia(sf.text, int(sf.pos(expr)))
+		end := int(sf.end(expr))
+		if pos >= 0 && end <= sf.text.len && pos < end {
+			raw := sf.text[pos..end]
+			if raw == '"use strict"' || raw == "'use strict'" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@[inline]
+fn (b &Binder) is_in_strict_mode(node mem.NodeId) bool {
+	if b.file_is_strict {
+		return true
+	}
+	mut cur := node
+	for cur != mem.nil_node_id {
+		k := b.sf.kind(cur)
+		if k == .class_declaration || k == .class_expression {
+			return true
+		}
+		if ast.is_function_like_kind(k) {
+			body := fast_body_of(b.sf, cur)
+			if body != mem.nil_node_id && b.sf.kind(body) == .block
+				&& find_use_strict_prologue(b.sf, fast_stmts_of(b.sf, body)) {
+				return true
+			}
+		}
+		if k == .source_file {
+			break
+		}
+		cur = b.sf.tree.parent(cur)
+	}
+	return false
+}
+
 fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
 	atom := fast_ident_atom(b.sf, node)
 	c := &b.cached
@@ -2162,8 +2216,13 @@ fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
 	if b.sf.parse_diagnostics.len == 0 && (flags & (ast.nf_ambient | ast.nf_jsdoc)) == 0
 		&& !is_identifier_name(b.sf, node) {
 		if is_future {
-			msg := b.get_strict_mode_identifier_message(node)
-			b.error_on_node(node, msg, declaration_name_to_string(b.sf, node))
+			if b.is_in_strict_mode(node) {
+				msg := b.get_strict_mode_identifier_message(node)
+				b.error_on_node(node, msg, declaration_name_to_string(b.sf, node))
+			} else if c.kw_yield != mem.empty_atom_id && atom == c.kw_yield
+				&& (flags & ast.nf_yield_context) != 0 {
+				b.error_on_node(node, 1359, declaration_name_to_string(b.sf, node))
+			}
 		} else if is_await {
 			if is_external_module(b.sf) && is_in_top_level_context(b.sf, node) {
 				b.error_on_node(node, 1262, declaration_name_to_string(b.sf, node))
@@ -2216,7 +2275,7 @@ fn (mut b Binder) check_strict_mode_catch_clause(node mem.NodeId) {
 
 fn (mut b Binder) check_strict_mode_delete_expression(node mem.NodeId) {
 	expr := fast_expr_of(b.sf, node)
-	if expr != mem.nil_node_id && b.sf.kind(expr) == .identifier {
+	if expr != mem.nil_node_id && b.sf.kind(expr) == .identifier && b.is_in_strict_mode(node) {
 		b.error_on_node(expr, 1102)
 	}
 }
@@ -2236,7 +2295,9 @@ fn (mut b Binder) check_strict_mode_prefix_unary_expression(node mem.NodeId) {
 }
 
 fn (mut b Binder) check_strict_mode_with_statement(node mem.NodeId) {
-	b.error_on_first_token(node, 1101)
+	if b.is_in_strict_mode(node) {
+		b.error_on_first_token(node, 1101)
+	}
 }
 
 fn (mut b Binder) check_strict_mode_labeled_statement(node mem.NodeId) {
@@ -2260,7 +2321,7 @@ fn (b &Binder) is_eval_or_arguments_atom(node mem.NodeId) bool {
 
 @[inline]
 fn (mut b Binder) check_strict_mode_eval_or_arguments(context_node mem.NodeId, name mem.NodeId) {
-	if b.is_eval_or_arguments_atom(name) {
+	if b.is_eval_or_arguments_atom(name) && b.is_in_strict_mode(context_node) {
 		msg := b.get_strict_mode_eval_or_arguments_message(context_node)
 		b.error_on_node(name, msg, b.sf.tree.identifier_text(name))
 	}
