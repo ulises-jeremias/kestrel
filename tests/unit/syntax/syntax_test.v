@@ -264,6 +264,92 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	sf_src.free()
 }
 
+fn test_wave5_ts1110_json_validation_and_context_errors() {
+	// 1. Missing type emits TS1110 without creating empty-name type reference
+	for src in ['const x: = 1;', 'function f(a: ) {}'] {
+		mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
+			file_name: 't.ts'
+			path: 't.ts'
+		}, src, .ts)
+		assert sf.parse_diagnostics.len == 1
+		assert sf.parse_diagnostics[0].code == 1110
+		mut flag := &EmptyIdentFlag{}
+		ast.walk_preorder(&sf.tree, sf.root, fn [sf, mut flag] (nid mem.NodeId) bool {
+			if sf.kind(nid) == .identifier && sf.tree.identifier_text(nid) == '' {
+				flag.found = true
+				return true
+			}
+			return false
+		})
+		assert !flag.found
+		sf.free()
+	}
+
+	// 2. JSON AST validation (TS1327, TS1328, TS1136)
+	mut j_ok := parser.parse_json_source_file(ast.SourceFileParseOptions{
+		file_name: 'ok.json'
+		path: 'ok.json'
+	}, '{"a": 1, "b": -2, "c": [true, false, null, "x"]}')
+	assert j_ok.parse_diagnostics.len == 0
+	j_ok.free()
+
+	mut j_comp := parser.parse_json_source_file(ast.SourceFileParseOptions{
+		file_name: 'b.json'
+		path: 'b.json'
+	}, '{\n    [a]: 10\n}')
+	assert j_comp.parse_diagnostics.any(it.code == 1327)
+	j_comp.free()
+
+	mut j_val := parser.parse_json_source_file(ast.SourceFileParseOptions{
+		file_name: 'v.json'
+		path: 'v.json'
+	}, '{"a": foo}')
+	assert j_val.parse_diagnostics.any(it.code == 1328)
+	j_val.free()
+
+	mut j_short := parser.parse_json_source_file(ast.SourceFileParseOptions{
+		file_name: 's.json'
+		path: 's.json'
+	}, '{ a }')
+	assert j_short.parse_diagnostics.any(it.code == 1136)
+	j_short.free()
+
+	// 3. TS1436: decorator after property name/modifiers
+	mut sf_dec := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'dec.ts'
+		path: 'dec.ts'
+	}, 'class Foo {\n  private prop @decorator\n  foo() {}\n}', .ts)
+	assert sf_dec.parse_diagnostics.any(it.code == 1436)
+	sf_dec.free()
+
+	// 4. TS1011: empty element access
+	mut sf_elem := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'elem.ts'
+		path: 'elem.ts'
+	}, 'const a = arr[];\nconst b = obj?.[];', .ts)
+	assert sf_elem.parse_diagnostics.filter(it.code == 1011).len == 2
+	sf_elem.free()
+
+	// 5. ParsingContext-specific errors (TS1135, TS1068, TS1128)
+	mut sf_ctx := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ctx.ts'
+		path: 'ctx.ts'
+	}, 'f(,);\nclass C { % }\n}', .ts)
+	assert sf_ctx.parse_diagnostics.any(it.code == 1135)
+	assert sf_ctx.parse_diagnostics.any(it.code == 1068)
+	assert sf_ctx.parse_diagnostics.any(it.code == 1128)
+	sf_ctx.free()
+
+	// 6. JS files parse with JSX language variant
+	mut sf_js := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'a.js'
+		path: 'a.js'
+	}, '!< {:>', .js)
+	assert sf_js.language_variant == .jsx
+	assert sf_js.parse_diagnostics.any(it.code == 1003)
+	sf_js.free()
+}
+
 fn test_deep_nesting_2000_and_paren_arrow_cache() {
 	depth := 2000
 	cases := [

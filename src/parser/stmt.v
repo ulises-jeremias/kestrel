@@ -1025,7 +1025,11 @@ fn (mut p Parser) parse_class_member() mem.NodeId {
 				} else {
 					mem.nil_node_id
 				}
-				p.parse_semicolon()
+				if p.token == .at_token && !p.sc.has_preceding_line_break() {
+					p.parse_error_at_current_token(1436) // Decorators must precede the name and all keywords of property declarations.
+				} else {
+					p.parse_semicolon()
+				}
 				id := p.factory.alloc(.property_declaration, ast.nb_none, ast.nf_none, pos, pos)
 				p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 				p.tree.set_field_row(id, &ast.slot_name, u32(name))
