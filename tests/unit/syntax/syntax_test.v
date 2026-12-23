@@ -572,3 +572,69 @@ fn test_parser_wave2_11_repo_fixes() {
 	assert sf11_cast.parse_diagnostics.len == 0
 	sf11_cast.free()
 }
+
+fn test_wave7_speed_and_corpus_parity_fixes() {
+	// 1. Source phase import static forms parse cleanly without TS1005
+	src_phase := '
+import source "./mod";
+import source * as namespaceImport from "./mod";
+import source { value } from "./mod";
+import source defaultImport, { value as renamedValue } from "./mod";
+import source sourceImport from "./mod";
+import source from from "./mod";
+import source from "./mod2";
+'
+	mut sf_sp := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'source_phase.ts'
+		path: 'source_phase.ts'
+	}, src_phase, .ts)
+	assert sf_sp.parse_diagnostics.len == 0
+	sf_sp.free()
+
+	// 2. Private identifier as parameter emits TS18009 without cascading syntax errors
+	mut sf_priv := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'priv_param.ts'
+		path: 'priv_param.ts'
+	}, 'class A { setFoo(#foo: string) {} }', .ts)
+	assert sf_priv.parse_diagnostics.len == 1
+	assert sf_priv.parse_diagnostics[0].code == 18009
+	sf_priv.free()
+
+	// 3. JSX unary element recovery emits TS17008 without bogus col-6 TS1003
+	mut sf_jsx := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'unary_jsx.jsx'
+		path: 'unary_jsx.jsx'
+	}, '!< {:>\n\n', .jsx)
+	codes := sf_jsx.parse_diagnostics.map(it.code)
+	assert codes == [u32(1003), 1005, 17008, 1005]
+	sf_jsx.free()
+
+	// 4. Non-LHS expression does not consume `^=` as assignment inside if-condition
+	mut sf_lhs := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'non_lhs_assign.ts'
+		path: 'non_lhs_assign.ts'
+	}, 'try { if (retValue != 0 ^= { return 1; } } catch (e) {}', .ts)
+	assert !sf_lhs.parse_diagnostics.any(it.code == 1128)
+	sf_lhs.free()
+
+	// 5. `import_attributes` populates `slot_attributes` (aligning with printer.v)
+	mut sf_attrs := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'attrs.ts'
+		path: 'attrs.ts'
+	}, 'import data from "./data.json" with { type: "json" };', .ts)
+	assert sf_attrs.parse_diagnostics.len == 0
+	imp := sf_attrs.statement_nodes()[0]
+	attrs_node := sf_attrs.tree.get_node_field_row(imp, &ast.slot_attributes)
+	assert attrs_node != 0
+	attrs_list := mem.NodeListId(sf_attrs.tree.get_field_row(attrs_node, &ast.slot_attributes))
+	assert sf_attrs.tree.list_len(attrs_list) == 1
+	sf_attrs.free()
+
+	// 6. `declare = ...` inside static block parses as assignment expression
+	mut sf_decl := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'declare_assign.ts'
+		path: 'declare_assign.ts'
+	}, 'class C { static { declare = (x) => x; } }', .ts)
+	assert sf_decl.parse_diagnostics.len == 0
+	sf_decl.free()
+}

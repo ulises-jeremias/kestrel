@@ -80,11 +80,103 @@ pub mut:
 	has_enum_declaration       bool
 	export_statements          int
 	has_arguments_identifier   bool
-	not_parenthesized_arrow    map[int]bool
-	not_type_arguments         map[int]bool
+	not_parenthesized_arrow    PosSet
+	not_type_arguments         PosSet
+	list_scratch               []mem.NodeId
 	parse_depth                int
 	cancel_token               &mem.CancelToken = unsafe { nil }
 	cancelled                  bool
+}
+
+struct PosSet {
+mut:
+	slots    []u32
+	count    int
+	cap_mask u32
+}
+
+@[direct_array_access; inline]
+fn (s &PosSet) contains(pos int) bool {
+	if s.slots.len == 0 {
+		return false
+	}
+	key := u32(pos) + 1
+	mask := s.cap_mask
+	mut idx := int(((key * u32(2654435761)) ^ (key >> 16)) & mask)
+	for {
+		cur := s.slots[idx]
+		if cur == key {
+			return true
+		}
+		if cur == 0 {
+			return false
+		}
+		idx = (idx + 1) & int(mask)
+	}
+	return false
+}
+
+@[direct_array_access]
+fn (mut s PosSet) insert(pos int) {
+	if s.slots.len == 0 {
+		s.slots = []u32{len: 32}
+		s.cap_mask = 31
+	} else if (s.count + 1) * 4 >= s.slots.len * 3 {
+		old := s.slots
+		new_cap := old.len * 2
+		s.slots = []u32{len: new_cap}
+		s.cap_mask = u32(new_cap - 1)
+		for k in old {
+			if k != 0 {
+				mut idx := int(((k * u32(2654435761)) ^ (k >> 16)) & s.cap_mask)
+				for s.slots[idx] != 0 {
+					idx = (idx + 1) & int(s.cap_mask)
+				}
+				s.slots[idx] = k
+			}
+		}
+	}
+	key := u32(pos) + 1
+	mut idx := int(((key * u32(2654435761)) ^ (key >> 16)) & s.cap_mask)
+	for {
+		cur := s.slots[idx]
+		if cur == key {
+			return
+		}
+		if cur == 0 {
+			s.slots[idx] = key
+			s.count++
+			return
+		}
+		idx = (idx + 1) & int(s.cap_mask)
+	}
+}
+
+@[direct_array_access; inline]
+fn (p &Parser) has_line_break_between(start i32, end i32) bool {
+	if start >= end || int(start) < 0 {
+		return false
+	}
+	lim := if int(end) > p.sc.end { p.sc.end } else { int(end) }
+	nl := mem.find_newline_swar(p.sc.buf, int(start))
+	return nl >= 0 && nl < lim
+}
+
+@[inline]
+fn (mut p Parser) peek_token() ast.SyntaxKind {
+	m := p.sc.mark()
+	nt := p.sc.scan()
+	p.sc.rewind(m)
+	return nt
+}
+
+@[inline]
+fn (mut p Parser) peek_token_lb() (ast.SyntaxKind, bool) {
+	m := p.sc.mark()
+	nt := p.sc.scan()
+	lb := p.sc.has_preceding_line_break()
+	p.sc.rewind(m)
+	return nt, lb
 }
 
 pub fn parse_source_file(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind) ast.SourceFileData {
@@ -104,6 +196,7 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 		ast.LanguageVariant.standard
 	}
 	est_words := if source_text.len > 1024 { source_text.len / 2 } else { 512 }
+	est_idents := if source_text.len > 512 { source_text.len / 24 } else { 16 }
 	mut p := Parser{
 		sc: scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
 		tree: ast.new_ast_tree(est_words, eff_atoms)
@@ -111,6 +204,7 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 		source_text: source_text
 		script_kind: script_kind
 		language_variant: variant
+		identifiers: []mem.AtomId{cap: est_idents}
 		cancel_token: unsafe { cancel }
 	}
 	p.factory = ast.new_node_factory(&p.tree, true)
@@ -145,9 +239,27 @@ fn (mut p Parser) initialize_source_flags() {
 	p.context_flags = sf_flags
 }
 
+@[direct_array_access; inline]
+fn ends_with_ascii_ci(s string, suffix string) bool {
+	if s.len < suffix.len {
+		return false
+	}
+	off := s.len - suffix.len
+	for i in 0 .. suffix.len {
+		mut c := s[off + i]
+		if c >= `A` && c <= `Z` {
+			c += 32
+		}
+		if c != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 fn is_declaration_file_name(name string) bool {
-	lower := name.to_lower()
-	return lower.ends_with('.d.ts') || lower.ends_with('.d.mts') || lower.ends_with('.d.cts')
+	return ends_with_ascii_ci(name, '.d.ts') || ends_with_ascii_ci(name, '.d.mts')
+		|| ends_with_ascii_ci(name, '.d.cts')
 }
 
 @[inline]
@@ -539,12 +651,11 @@ fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 		if atom == mem.empty_atom_id {
 			atom = p.tree.intern_atom(ast.token_to_string(p.token))
 		}
-		txt := p.sc.token_value()
 		p.identifier_count++
 		if atom != mem.empty_atom_id {
 			p.identifiers << atom
 		}
-		if txt == 'arguments' {
+		if p.sc.token_equals('arguments') {
 			p.has_arguments_identifier = true
 		}
 		has_ext := p.sc.has_extended_unicode_escape()
@@ -725,6 +836,7 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 		}
 		.parameters {
 			p.token == .dot_dot_dot_token || p.token == .at_token || p.is_identifier()
+				|| p.token == .private_identifier
 				|| p.token == .open_brace_token || p.token == .open_bracket_token
 				|| p.token == .this_keyword || ast.is_modifier_kind(p.token)
 		}
@@ -766,7 +878,7 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 	p.set_parsing_context(ctx, true)
 	mut small := [8]mem.NodeId{}
 	mut count := 0
-	mut overflow := []mem.NodeId{}
+	scratch_base := p.list_scratch.len
 	for !p.is_list_terminator(ctx) {
 		if p.cancelled {
 			break
@@ -778,13 +890,12 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 				if count < 8 {
 					small[count] = elem
 				} else {
-					if overflow.len == 0 {
-						overflow = []mem.NodeId{cap: 16}
+					if count == 8 {
 						for k in 0 .. 8 {
-							overflow << small[k]
+							p.list_scratch << small[k]
 						}
 					}
-					overflow << elem
+					p.list_scratch << elem
 				}
 				count++
 			}
@@ -809,7 +920,9 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 	if count <= 8 {
 		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
 	}
-	return p.factory.new_node_list(overflow, pos, eff_end)
+	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
+	p.list_scratch.trim(scratch_base)
+	return res
 }
 
 @[inline]
@@ -833,7 +946,7 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 	p.set_parsing_context(ctx, true)
 	mut small := [8]mem.NodeId{}
 	mut count := 0
-	mut overflow := []mem.NodeId{}
+	scratch_base := p.list_scratch.len
 	mut comma_start := -1
 	mut after_comma := false
 	is_var_decls := ctx == .variable_declarations
@@ -856,13 +969,12 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 				if count < 8 {
 					small[count] = elem
 				} else {
-					if overflow.len == 0 {
-						overflow = []mem.NodeId{cap: 16}
+					if count == 8 {
 						for k in 0 .. 8 {
-							overflow << small[k]
+							p.list_scratch << small[k]
 						}
 					}
-					overflow << elem
+					p.list_scratch << elem
 				}
 				count++
 			}
@@ -909,7 +1021,9 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 	if count <= 8 {
 		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
 	}
-	return p.factory.new_node_list(overflow, pos, eff_end)
+	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
+	p.list_scratch.trim(scratch_base)
+	return res
 }
 
 fn (mut p Parser) parsing_context_errors(ctx ParsingContext) {
@@ -1115,9 +1229,7 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 					}
 				}
 				.numeric_literal, .string_literal {
-					if p.look_ahead_bool(fn (mut p Parser) bool {
-						return p.next_token() != .colon_token
-					}) {
+					if p.peek_token() != .colon_token {
 						p.parse_literal_node(p.token)
 					} else {
 						p.parse_object_literal_expression()
@@ -1243,37 +1355,53 @@ fn (mut p Parser) validate_json_object_literal(obj mem.NodeId) {
 	}
 }
 
+@[direct_array_access]
 fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileReference, []ast.FileReference, []string, []ast.Pragma, ?ast.CheckJsDirective) {
 	mut refs := []ast.FileReference{}
 	mut type_refs := []ast.FileReference{}
 	mut lib_refs := []ast.FileReference{}
 	mut amd_deps := []string{}
-	mut pragmas := []ast.Pragma{}
 	mut check_js := ?ast.CheckJsDirective(none)
 
-	// Fast SWAR check: only scan leading lines or lines starting with /// or //@
-	if !text.contains('///') && !text.contains('@ts-') && !text.contains('@jsx') {
-		return refs, type_refs, lib_refs, amd_deps, pragmas, check_js
-	}
-	mut pos := 0
 	n := text.len
+	if n < 3 {
+		return []ast.FileReference{}, []ast.FileReference{}, []ast.FileReference{}, []string{}, []ast.Pragma{}, none
+	}
 	buf := unsafe { text.str.vbytes(n) }
-	for pos < n {
-		// Skip spaces/tabs
-		for pos < n && (text[pos] == ` ` || text[pos] == `\t`) {
-			pos++
+	mut has_any := false
+	mut cur := 0
+	for cur < n {
+		slash := mem.find_byte_swar(buf, cur, `/`)
+		if slash < 0 || slash + 1 >= n {
+			break
 		}
-		if pos + 2 < n && text[pos] == `/` && text[pos + 1] == `/` {
-			nl := mem.find_newline_swar(buf, pos + 2)
-			line_end := if nl < 0 { n } else { nl }
-			line := text[pos..line_end]
-			if line.starts_with('///') {
+		if buf[slash + 1] != `/` {
+			cur = slash + 1
+			continue
+		}
+		// Only directives/pragmas starting at line begin (after optional spaces/tabs)
+		mut k := slash - 1
+		for k >= 0 && (buf[k] == ` ` || buf[k] == `\t`) {
+			k--
+		}
+		if k >= 0 && buf[k] != `\n` && buf[k] != `\r` {
+			nl := mem.find_newline_swar(buf, slash + 2)
+			cur = if nl < 0 { n } else { nl + 1 }
+			continue
+		}
+		nl := mem.find_newline_swar(buf, slash + 2)
+		line_end := if nl < 0 { n } else { nl }
+		if slash + 2 < line_end && buf[slash + 2] == `/` {
+			lt := mem.find_byte_swar(buf, slash + 3, `<`)
+			if lt >= 0 && lt < line_end {
+				line := text[slash..line_end]
 				if line.contains('<reference') {
 					if path_val := extract_attr(line, 'path') {
 						refs << ast.FileReference{
-							range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
 							file_name: path_val
 						}
+						has_any = true
 					} else if types_val := extract_attr(line, 'types') {
 						mut res_mode := ast.ResolutionMode.none
 						if rm := extract_attr(line, 'resolution-mode') {
@@ -1284,42 +1412,50 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 							}
 						}
 						type_refs << ast.FileReference{
-							range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
 							file_name: types_val
 							resolution_mode: res_mode
 						}
+						has_any = true
 					} else if lib_val := extract_attr(line, 'lib') {
 						lib_refs << ast.FileReference{
-							range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
 							file_name: lib_val
 						}
+						has_any = true
 					}
 				} else if line.contains('<amd-dependency') {
 					if pval := extract_attr(line, 'path') {
 						amd_deps << pval
+						has_any = true
 					}
 				}
-			} else if line.contains('@ts-check') {
-				check_js = ast.CheckJsDirective{
-					enabled: true
-					range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
-				}
-			} else if line.contains('@ts-nocheck') {
-				check_js = ast.CheckJsDirective{
-					enabled: false
-					range: ast.TextRange{pos: i32(pos), end: i32(line_end)}
+			}
+		} else if slash + 2 < line_end {
+			at := mem.find_byte_swar(buf, slash + 2, `@`)
+			if at >= 0 && at < line_end {
+				line := text[slash..line_end]
+				if line.contains('@ts-check') {
+					check_js = ast.CheckJsDirective{
+						enabled: true
+						range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
+					}
+					has_any = true
+				} else if line.contains('@ts-nocheck') {
+					check_js = ast.CheckJsDirective{
+						enabled: false
+						range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
+					}
+					has_any = true
 				}
 			}
-			pos = if line_end < n { line_end + 1 } else { n }
-			continue
 		}
-		nl := mem.find_newline_swar(buf, pos)
-		if nl < 0 {
-			break
-		}
-		pos = nl + 1
+		cur = if line_end < n { line_end + 1 } else { n }
 	}
-	return refs, type_refs, lib_refs, amd_deps, pragmas, check_js
+	if !has_any {
+		return []ast.FileReference{}, []ast.FileReference{}, []ast.FileReference{}, []string{}, []ast.Pragma{}, none
+	}
+	return refs, type_refs, lib_refs, amd_deps, []ast.Pragma{}, check_js
 }
 
 fn extract_attr(line string, attr string) ?string {

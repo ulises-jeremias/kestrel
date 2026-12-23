@@ -59,7 +59,7 @@ fn (mut p Parser) parse_assignment_expression_or_higher_inner() mem.NodeId {
 		&& !p.sc.has_preceding_line_break()) {
 		expr = p.parse_binary_expression_rest(pos, expr, int(ast.OperatorPrecedence.lowest))
 	}
-	if ast.is_assignment_operator_kind(p.token) {
+	if is_lhs_expression_kind(p.tree.kind(expr)) && ast.is_assignment_operator_kind(p.token) {
 		op := p.parse_token_node()
 		right := p.parse_assignment_expression_or_higher()
 		return p.finish_node(p.factory.new_binary_expression(expr, op, right, pos, pos, ast.nf_none),
@@ -165,13 +165,15 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 		}
 		.await_keyword {
 			pos := p.node_pos()
-			if p.in_context(ast.nf_await_context) || p.look_ahead_bool(fn (mut p Parser) bool {
-				nt := p.next_token()
-				return nt != .comma_token && nt != .close_paren_token && nt != .semicolon_token
-					&& nt != .colon_token && nt != .close_bracket_token && nt != .close_brace_token
-					&& nt != .equals_greater_than_token && nt != .equals_token
-					&& !ast.is_binary_operator_kind(nt)
-			}) {
+			mut is_await_expr := p.in_context(ast.nf_await_context)
+			if !is_await_expr {
+				nt := p.peek_token()
+				is_await_expr = nt != .comma_token && nt != .close_paren_token
+					&& nt != .semicolon_token && nt != .colon_token && nt != .close_bracket_token
+					&& nt != .close_brace_token && nt != .equals_greater_than_token
+					&& nt != .equals_token && !ast.is_binary_operator_kind(nt)
+			}
+			if is_await_expr {
 				p.next_token()
 				operand := p.parse_unary_expression_or_higher()
 				id := p.factory.alloc(.await_expression, ast.nb_none, ast.nf_none, pos, pos)
@@ -413,7 +415,7 @@ fn (mut p Parser) try_parse_call_type_arguments() ?mem.NodeListId {
 		return none
 	}
 	start_pos := p.sc.token_start()
-	if start_pos in p.not_type_arguments {
+	if p.not_type_arguments.contains(start_pos) {
 		return none
 	}
 	snap := p.save_snapshot()
@@ -422,13 +424,13 @@ fn (mut p Parser) try_parse_call_type_arguments() ?mem.NodeListId {
 	}
 	if p.token != .less_than_token {
 		p.restore_snapshot(snap)
-		p.not_type_arguments[start_pos] = true
+		p.not_type_arguments.insert(start_pos)
 		return none
 	}
 	targs := p.parse_type_arguments()
 	if p.diagnostics.len > snap.diag_len || !p.can_follow_type_arguments_in_expression() {
 		p.restore_snapshot(snap)
-		p.not_type_arguments[start_pos] = true
+		p.not_type_arguments.insert(start_pos)
 		return none
 	}
 	return targs
@@ -518,7 +520,7 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 	imp_tok := p.parse_token_node()
 	if p.parse_optional(.dot_token) {
 		if p.token == .defer_keyword || p.source_keyword_check() != .unknown
-			|| (p.token == .identifier && p.sc.token_value() == 'defer') {
+			|| (p.token == .identifier && p.sc.token_equals('defer')) {
 			// `import.defer(...)` or `import.source(...)`
 			if p.sc.has_unicode_escape() {
 				p.parse_error_at_current_token(1260) // Keywords cannot contain escape characters.
@@ -573,7 +575,7 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 }
 
 fn (p &Parser) source_keyword_check() ast.SyntaxKind {
-	if p.token == .identifier && p.sc.token_value() == 'source' {
+	if p.token == .identifier && p.sc.token_equals('source') {
 		return .identifier
 	}
 	return .unknown
@@ -619,9 +621,8 @@ fn (mut p Parser) parse_primary_expression() mem.NodeId {
 			return p.parse_function_expression(mem.nil_node_list_id)
 		}
 		.async_keyword {
-			if p.look_ahead_bool(fn (mut p Parser) bool {
-				return p.next_token() == .function_keyword && !p.sc.has_preceding_line_break()
-			}) {
+			nt, lb := p.peek_token_lb()
+			if nt == .function_keyword && !lb {
 				mods := p.parse_modifiers(false, false)
 				return p.parse_function_expression(mods)
 			}
@@ -674,7 +675,7 @@ fn (mut p Parser) parse_array_literal_expression() mem.NodeId {
 	elems := p.parse_delimited_list(.array_literal_members, parse_array_element_cb, false)
 	p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
 	end := i32(p.sc.token_full_start())
-	multi_line := p.source_text[int(pos)..int(end)].contains('\n')
+	multi_line := p.has_line_break_between(pos, end)
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := p.factory.alloc(.array_literal_expression, bits, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_elements, u32(elems))
@@ -707,7 +708,7 @@ fn (mut p Parser) parse_object_literal_expression() mem.NodeId {
 	props := p.parse_delimited_list(.object_literal_members, parse_object_property_cb, true)
 	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
 	end := i32(p.sc.token_full_start())
-	multi_line := p.source_text[int(pos)..int(end)].contains('\n')
+	multi_line := p.has_line_break_between(pos, end)
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := p.factory.alloc(.object_literal_expression, bits, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_properties, u32(props))
@@ -726,23 +727,19 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 		return p.finish_node(id, pos)
 	}
 	mut mods := mem.nil_node_list_id
-	if p.token == .async_keyword && p.look_ahead_bool(fn (mut p Parser) bool {
-		nt := p.next_token()
-		return !p.sc.has_preceding_line_break()
-			&& (nt == .asterisk_token || p.is_start_of_property_name())
+	if p.token == .async_keyword {
+		nt, lb := p.peek_token_lb()
+		if !lb && (nt == .asterisk_token || is_start_of_property_name_kind(nt))
 			&& nt != .colon_token && nt != .open_paren_token && nt != .comma_token
-			&& nt != .close_brace_token && nt != .equals_token && nt != .semicolon_token
-	}) {
-		mpos := p.node_pos()
-		mtok := p.parse_token_node()
-		mods = p.factory.new_modifier_list_1(mtok, mpos, i32(p.sc.token_full_start()))
+			&& nt != .close_brace_token && nt != .equals_token && nt != .semicolon_token {
+			mpos := p.node_pos()
+			mtok := p.parse_token_node()
+			mods = p.factory.new_modifier_list_1(mtok, mpos, i32(p.sc.token_full_start()))
+		}
 	}
 	asterisk := p.parse_optional_token(.asterisk_token)
 	if asterisk == mem.nil_node_id && (p.token == .get_keyword || p.token == .set_keyword)
-		&& p.look_ahead_bool(fn (mut p Parser) bool {
-		p.next_token()
-		return p.is_start_of_property_name()
-	}) {
+		&& is_start_of_property_name_kind(p.peek_token()) {
 		is_get := p.token == .get_keyword
 		p.next_token()
 		return p.parse_accessor_declaration(pos, mods, if is_get {
@@ -816,7 +813,9 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 		p.re_scan_template_token(false)
 	}
 	head := p.parse_literal_node(.template_head)
-	mut spans := []mem.NodeId{}
+	mut small := [4]mem.NodeId{}
+	mut count := 0
+	scratch_base := p.list_scratch.len
 	spans_pos := p.node_pos()
 	for {
 		spos := p.node_pos()
@@ -837,12 +836,35 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 		p.tree.set_field_row(span, &ast.slot_literal, u32(lit))
 		p.factory.set_parent_if_needed(expr, span)
 		p.factory.set_parent_if_needed(lit, span)
-		spans << p.finish_node(span, spos)
+		fspan := p.finish_node(span, spos)
+		if count < 4 {
+			small[count] = fspan
+		} else {
+			if count == 4 {
+				for k in 0 .. 4 {
+					p.list_scratch << small[k]
+				}
+			}
+			p.list_scratch << fspan
+		}
+		count++
 		if p.tree.kind(lit) == .template_tail || p.token == .end_of_file {
 			break
 		}
 	}
-	span_list := p.factory.new_node_list(spans, spans_pos, i32(p.sc.token_full_start()))
+	end := i32(p.sc.token_full_start())
+	span_list := if count == 0 {
+		p.factory.new_empty_node_list(spans_pos, end)
+	} else if count == 1 {
+		p.factory.new_node_list_1(small[0], spans_pos, end)
+	} else if count <= 4 {
+		p.factory.new_node_list_ptr(&small[0], count, spans_pos, end)
+	} else {
+		sl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, spans_pos,
+			end)
+		p.list_scratch.trim(scratch_base)
+		sl
+	}
 	id := p.factory.alloc(.template_expression, ast.nb_none, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_head, u32(head))
 	p.tree.set_field_row(id, &ast.slot_template_spans, u32(span_list))
@@ -915,14 +937,12 @@ fn (mut p Parser) is_arrow_function() bool {
 				return p.is_arrow_function_after_async()
 			})
 		}
-		return p.look_ahead_bool(fn (mut p Parser) bool {
-			return p.next_token() == .equals_greater_than_token && !p.sc.has_preceding_line_break()
-		})
+		return p.sc.peek_next_is_equals_greater_same_line()
 	}
 	if p.token == .open_paren_token || p.token == .less_than_token {
 		is_paren := p.token == .open_paren_token
 		start_pos := p.sc.token_start()
-		if is_paren && start_pos in p.not_parenthesized_arrow {
+		if is_paren && p.not_parenthesized_arrow.contains(start_pos) {
 			return false
 		}
 		is_arrow := p.look_ahead_bool(fn (mut p Parser) bool {
@@ -958,7 +978,7 @@ fn (mut p Parser) is_arrow_function() bool {
 			return p.token == .equals_greater_than_token && !p.sc.has_preceding_line_break()
 		})
 		if is_paren && !is_arrow {
-			p.not_parenthesized_arrow[start_pos] = true
+			p.not_parenthesized_arrow.insert(start_pos)
 		}
 		return is_arrow
 	}
@@ -1055,6 +1075,16 @@ fn parse_parameter_cb(mut p Parser) mem.NodeId {
 	dot_dot_dot := p.parse_optional_token(.dot_dot_dot_token)
 	name := if p.token == .this_keyword {
 		p.parse_token_node()
+	} else if p.token == .private_identifier {
+		npos := p.node_pos()
+		p.parse_error_at_current_token(18009) // Private identifiers cannot be used as parameters.
+		atom := p.sc.token_atom()
+		p.identifier_count++
+		if atom != mem.empty_atom_id {
+			p.identifiers << atom
+		}
+		p.next_token()
+		p.finish_node(p.factory.new_identifier(atom, npos, npos, ast.nf_none), npos)
 	} else {
 		p.parse_binding_name()
 	}
@@ -1069,10 +1099,37 @@ fn parse_parameter_cb(mut p Parser) mem.NodeId {
 		type_node, init, pos, pos, ast.nf_none), pos)
 }
 
+@[inline]
+fn is_lhs_expression_kind(kind ast.SyntaxKind) bool {
+	return match kind {
+		.property_access_expression, .element_access_expression, .new_expression,
+		.call_expression, .jsx_element, .jsx_self_closing_element, .jsx_fragment,
+		.tagged_template_expression, .array_literal_expression, .parenthesized_expression,
+		.object_literal_expression, .class_expression, .function_expression, .identifier,
+		.private_identifier, .regular_expression_literal, .numeric_literal,
+		.big_int_literal, .string_literal, .no_substitution_template_literal,
+		.template_expression, .false_keyword, .null_keyword, .this_keyword,
+		.true_keyword, .super_keyword, .non_null_expression,
+		.expression_with_type_arguments, .meta_property, .import_keyword,
+		.missing_declaration {
+			true
+		}
+		else {
+			false
+		}
+	}
+}
+
+@[inline]
+fn is_start_of_property_name_kind(tok ast.SyntaxKind) bool {
+	return tok == .identifier || tok == .private_identifier || tok == .string_literal
+		|| tok == .numeric_literal || tok == .big_int_literal
+		|| tok == .open_bracket_token || ast.is_keyword_kind(tok)
+}
+
+@[inline]
 fn (p &Parser) is_start_of_property_name() bool {
-	return p.token == .identifier || p.token == .private_identifier || p.token == .string_literal
-		|| p.token == .numeric_literal || p.token == .big_int_literal
-		|| p.token == .open_bracket_token || ast.is_keyword_kind(p.token)
+	return is_start_of_property_name_kind(p.token)
 }
 
 fn (mut p Parser) parse_property_name() mem.NodeId {
@@ -1120,16 +1177,9 @@ fn parse_object_binding_element_cb(mut p Parser) mem.NodeId {
 	dot_dot_dot := p.parse_optional_token(.dot_dot_dot_token)
 	mut prop_name := mem.nil_node_id
 	mut name := mem.nil_node_id
-	if dot_dot_dot == mem.nil_node_id && p.look_ahead_bool(fn (mut p Parser) bool {
-		if p.token == .open_bracket_token {
-			return true
-		}
-		if p.token == .string_literal || p.token == .numeric_literal || p.token == .big_int_literal {
-			return true
-		}
-		p.next_token()
-		return p.token == .colon_token
-	}) {
+	if dot_dot_dot == mem.nil_node_id && (p.token == .open_bracket_token
+		|| p.token == .string_literal || p.token == .numeric_literal || p.token == .big_int_literal
+		|| p.peek_token() == .colon_token) {
 		prop_name = p.parse_property_name()
 		p.parse_expected(.colon_token)
 		name = p.parse_binding_name()

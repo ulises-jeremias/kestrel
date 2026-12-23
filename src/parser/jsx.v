@@ -50,6 +50,18 @@ fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment(in_child
 	opening_finished := p.finish_node_with_end(opening, pos, i32(p.sc.token_end()))
 
 	children := p.parse_jsx_children()
+	if p.token == .end_of_file {
+		tpos := int(p.tree.pos(tag_name))
+		tend := int(p.tree.end(tag_name))
+		mut tstart := tpos
+		for tstart < tend && (p.source_text[tstart] == ` ` || p.source_text[tstart] == `\t`
+			|| p.source_text[tstart] == `\n` || p.source_text[tstart] == `\r`) {
+			tstart++
+		}
+		tag_text := if tend > tstart { p.source_text[tstart..tend] } else { '' }
+		p.parse_error_at_position(tstart, if tend > tstart { tend - tstart } else { 0 },
+			17008, tag_text)
+	}
 	closing, closing_end := p.parse_jsx_closing_element(in_children)
 	elem := p.factory.alloc(.jsx_element, ast.nb_none, ast.nf_none, pos, closing_end)
 	p.tree.set_field_row(elem, &ast.slot_opening_element, u32(opening_finished))
@@ -105,7 +117,7 @@ fn (mut p Parser) parse_jsx_element_name() mem.NodeId {
 	p.sc.scan_jsx_identifier()
 	p.token = p.sc.token()
 	mut expr := p.parse_identifier_name()
-	if p.parse_optional(.colon_token) {
+	if p.tree.end(expr) > p.tree.pos(expr) && p.parse_optional(.colon_token) {
 		p.sc.scan_jsx_identifier()
 		p.token = p.sc.token()
 		name := p.parse_identifier_name()
@@ -116,19 +128,23 @@ fn (mut p Parser) parse_jsx_element_name() mem.NodeId {
 		p.factory.set_parent_if_needed(name, ns)
 		return p.finish_node(ns, pos)
 	}
-	for p.parse_optional(.dot_token) {
-		p.sc.scan_jsx_identifier()
-		p.token = p.sc.token()
-		name := p.parse_identifier_name()
-		expr = p.finish_node(p.factory.new_property_access_expression(expr, mem.nil_node_id, name,
-			pos, pos, ast.nf_none), pos)
+	if p.tree.end(expr) > p.tree.pos(expr) {
+		for p.parse_optional(.dot_token) {
+			p.sc.scan_jsx_identifier()
+			p.token = p.sc.token()
+			name := p.parse_identifier_name()
+			expr = p.finish_node(p.factory.new_property_access_expression(expr, mem.nil_node_id,
+				name, pos, pos, ast.nf_none), pos)
+		}
 	}
 	return expr
 }
 
 fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 	pos := p.node_pos()
-	mut props := []mem.NodeId{}
+	mut small := [8]mem.NodeId{}
+	mut count := 0
+	scratch_base := p.list_scratch.len
 	for {
 		p.jsx_re_scan_greater_token()
 		if p.token == .greater_than_token || p.token == .slash_token || p.token == .end_of_file {
@@ -145,7 +161,18 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 			sa := p.factory.alloc(.jsx_spread_attribute, ast.nb_none, ast.nf_none, apos, apos)
 			p.tree.set_field_row(sa, &ast.slot_expression, u32(expr))
 			p.factory.set_parent_if_needed(expr, sa)
-			props << p.finish_node(sa, apos)
+			fsa := p.finish_node(sa, apos)
+			if count < 8 {
+				small[count] = fsa
+			} else {
+				if count == 8 {
+					for k in 0 .. 8 {
+						p.list_scratch << small[k]
+					}
+				}
+				p.list_scratch << fsa
+			}
+			count++
 			continue
 		}
 		apos := p.node_pos()
@@ -174,12 +201,34 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 		p.tree.set_field_row(attr, &ast.slot_initializer, u32(init))
 		p.factory.set_parent_if_needed(attr_name, attr)
 		p.factory.set_parent_if_needed(init, attr)
-		props << p.finish_node(attr, apos)
+		fattr := p.finish_node(attr, apos)
+		if count < 8 {
+			small[count] = fattr
+		} else {
+			if count == 8 {
+				for k in 0 .. 8 {
+					p.list_scratch << small[k]
+				}
+			}
+			p.list_scratch << fattr
+		}
+		count++
 		if p.sc.token_start() == before {
 			p.next_token()
 		}
 	}
-	prop_list := p.factory.new_node_list(props, pos, i32(p.sc.token_full_start()))
+	end := i32(p.sc.token_full_start())
+	prop_list := if count == 0 {
+		p.factory.new_empty_node_list(pos, end)
+	} else if count == 1 {
+		p.factory.new_node_list_1(small[0], pos, end)
+	} else if count <= 8 {
+		p.factory.new_node_list_ptr(&small[0], count, pos, end)
+	} else {
+		pl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, end)
+		p.list_scratch.trim(scratch_base)
+		pl
+	}
 	attrs := p.factory.alloc(.jsx_attributes, ast.nb_none, ast.nf_none, pos, pos)
 	p.tree.set_field_row(attrs, &ast.slot_properties, u32(prop_list))
 	p.factory.set_list_parents(prop_list, attrs)
@@ -191,7 +240,7 @@ fn (mut p Parser) parse_jsx_attribute_name() mem.NodeId {
 	p.sc.scan_jsx_identifier()
 	p.token = p.sc.token()
 	name := p.parse_identifier_name()
-	if p.parse_optional(.colon_token) {
+	if p.tree.end(name) > p.tree.pos(name) && p.parse_optional(.colon_token) {
 		p.sc.scan_jsx_identifier()
 		p.token = p.sc.token()
 		local := p.parse_identifier_name()
@@ -207,31 +256,53 @@ fn (mut p Parser) parse_jsx_attribute_name() mem.NodeId {
 
 fn (mut p Parser) parse_jsx_children() mem.NodeListId {
 	pos := p.node_pos()
-	mut children := []mem.NodeId{}
+	mut small := [8]mem.NodeId{}
+	mut count := 0
+	scratch_base := p.list_scratch.len
 	for {
 		p.token = p.sc.scan_jsx_token(true)
 		if p.token == .end_of_file || p.token == .less_than_slash_token {
 			break
 		}
+		mut child := mem.nil_node_id
 		if p.token == .jsx_text || p.token == .jsx_text_all_white_spaces {
 			cpos := p.node_pos()
 			txt := p.sc.token_value()
 			only_ws := p.token == .jsx_text_all_white_spaces
-			children << p.finish_node_with_end(p.factory.new_jsx_text(txt, only_ws, cpos,
+			child = p.finish_node_with_end(p.factory.new_jsx_text(txt, only_ws, cpos,
 				i32(p.sc.token_end()), ast.nf_none), cpos, i32(p.sc.token_end()))
-			continue
+		} else if p.token == .open_brace_token {
+			child = p.parse_jsx_expression(true)
+		} else if p.token == .less_than_token {
+			child = p.parse_jsx_element_or_self_closing_element_or_fragment(true)
+		} else {
+			break
 		}
-		if p.token == .open_brace_token {
-			children << p.parse_jsx_expression(true)
-			continue
+		if count < 8 {
+			small[count] = child
+		} else {
+			if count == 8 {
+				for k in 0 .. 8 {
+					p.list_scratch << small[k]
+				}
+			}
+			p.list_scratch << child
 		}
-		if p.token == .less_than_token {
-			children << p.parse_jsx_element_or_self_closing_element_or_fragment(true)
-			continue
-		}
-		break
+		count++
 	}
-	return p.factory.new_node_list(children, pos, i32(p.sc.token_full_start()))
+	end := i32(p.sc.token_full_start())
+	if count == 0 {
+		return p.factory.new_empty_node_list(pos, end)
+	}
+	if count == 1 {
+		return p.factory.new_node_list_1(small[0], pos, end)
+	}
+	if count <= 8 {
+		return p.factory.new_node_list_ptr(&small[0], count, pos, end)
+	}
+	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, end)
+	p.list_scratch.trim(scratch_base)
+	return res
 }
 
 fn (mut p Parser) parse_jsx_expression(in_children bool) mem.NodeId {
