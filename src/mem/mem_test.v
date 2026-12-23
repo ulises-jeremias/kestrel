@@ -1,5 +1,6 @@
 module mem
 
+import sync
 import sync.stdatomic
 
 fn test_handles_and_id_allocator() {
@@ -243,4 +244,203 @@ fn test_shared_handle_set_and_pair_map_concurrent() {
 
 	set.free()
 	pmap.free()
+}
+
+struct TestNoscanPage {
+mut:
+	items [1024]u64
+}
+
+struct SetCtx {
+mut:
+	key    u32
+	allocs &AtomicIdAllocator
+	vals   &NoscanSlab[u32]
+	mu     &sync.Mutex
+}
+
+fn test_noscan_helpers_and_slab() {
+	raw := alloc_noscan_zero(128)
+	assert raw != unsafe { nil }
+	unsafe {
+		p := &u64(raw)
+		assert p[0] == 0 && p[15] == 0
+		p[0] = 0x1234_5678_9abc_def0
+		assert p[0] == 0x1234_5678_9abc_def0
+	}
+	free_noscan(raw)
+	free_noscan(unsafe { nil })
+
+	mut pg := alloc_noscan_item[TestNoscanPage]()
+	assert pg.items[0] == 0 && pg.items[1023] == 0
+	pg.items[512] = 999
+	assert pg.items[512] == 999
+	free_noscan(pg)
+
+	mut slab := new_noscan_slab[u64](16)
+	assert slab.active_count() == 0
+	assert slab.get(0) == 0
+	for i in u64(1) .. u64(300) {
+		id := slab.push(i * 17)
+		assert id == u32(i)
+	}
+	assert slab.active_count() == 299
+	assert slab.get(299) == 299 * 17
+	z := slab.alloc_zero()
+	assert z == 300 && slab.get(z) == 0
+	slab.set(z, 42)
+	assert *slab.get_ptr(z) == 42
+	slab.reset()
+	assert slab.active_count() == 0
+	slab.free()
+}
+
+fn test_flat_map_u64_operations_and_reuse() {
+	// Start lazy (cap = 0)
+	mut m := new_flat_map_u64[u8](0)
+	assert m.count() == 0
+	assert m.get(123) == none
+	assert m.get_or_default(123, 7) == 7
+	assert !m.contains(123)
+	assert !m.delete(123)
+
+	// Insert edge keys and many regular keys forcing growth
+	m.set(0, 1)
+	m.set(0xffff_ffff_ffff_ffff, 2)
+	m.set(0xffff_ffff_ffff_fffe, 3)
+	for i in u64(1) .. u64(1500) {
+		m.set((i << 32) | (i * 3), u8(i & 0xff))
+	}
+	assert m.count() == 1502
+	assert (m.get(0) or { 0 }) == 1
+	assert (m.get(0xffff_ffff_ffff_ffff) or { 0 }) == 2
+	assert (m.get(0xffff_ffff_ffff_fffe) or { 0 }) == 3
+	for i in u64(1) .. u64(1500) {
+		assert m.get_or_default((i << 32) | (i * 3), 255) == u8(i & 0xff)
+	}
+
+	// Delete half to exercise tombstones & rehash-without-doubling
+	for i in u64(1) .. u64(750) {
+		assert m.delete((i << 32) | (i * 3))
+	}
+	assert m.count() == 753
+	for i in u64(750) .. u64(1500) {
+		m.set((i << 32) | (i * 7 + 1), 99)
+	}
+	assert m.count() == 1503
+
+	// Fast clear in place without freeing, then reuse
+	m.clear()
+	assert m.count() == 0
+	assert m.get(0) == none
+	m.set(42, 77)
+	assert m.count() == 1
+	assert m.get_or_default(42, 0) == 77
+	m.free()
+}
+
+struct PairCreateCtx {
+mut:
+	calls u64
+	val   u32
+}
+
+fn test_shared_speculative_avoidance_and_reservation_race() {
+	mut pmap := new_shared_pair_map(16)
+	defer {
+		pmap.free()
+	}
+
+	// Test special keys with reserve_or_get & get_or_insert
+	mut ctx0 := PairCreateCtx{
+		val: 101
+	}
+	v0 := pmap.reserve_or_get(0, &ctx0, fn (raw voidptr) u32 {
+		mut c := unsafe { &PairCreateCtx(raw) }
+		stdatomic.add_u64(&c.calls, 1)
+		return c.val
+	})
+	assert v0 == 101 && ctx0.calls == 1
+	// Hit must NOT call create again
+	v0_again := pmap.reserve_or_get(0, &ctx0, fn (raw voidptr) u32 {
+		mut c := unsafe { &PairCreateCtx(raw) }
+		stdatomic.add_u64(&c.calls, 1)
+		return 999
+	})
+	assert v0_again == 101 && ctx0.calls == 1
+
+	assert pmap.insert_or_get(pair_frozen_key, 202) == 202
+	assert pmap.insert_or_get(pair_end_key, 303) == 303
+	assert (pmap.get(pair_frozen_key) or { 0 }) == 202
+	assert (pmap.get(pair_end_key) or { 0 }) == 303
+
+	// Multi-threaded reserve_or_get: 8 threads hammer the same 256 keys across shard growths
+	mut total_creates := &PairCreateCtx{}
+	mut threads := []thread{}
+	for _ in 0 .. 8 {
+		threads << spawn fn [mut pmap, mut total_creates] () {
+			for round in 0 .. 4 {
+				for k in u64(1) .. u64(257) {
+					key := (k << 32) | u64(k * 13 + 7)
+					expected := u32(k * 11 + 3)
+					// Pack create counter + value in stack context
+					mut local := PairCreateCtx{
+						val: expected
+					}
+					got := pmap.reserve_or_get(key, &local, fn (raw voidptr) u32 {
+						mut c := unsafe { &PairCreateCtx(raw) }
+						c.calls++
+						return c.val
+					})
+					assert got == expected
+					if local.calls > 0 {
+						stdatomic.add_u64(&total_creates.calls, int(local.calls))
+					}
+					// get_or_insert_ctx hit must never call create
+					got2 := pmap.get_or_insert_ctx(key, &local, fn (raw voidptr) u32 {
+						panic('should not create on cached key')
+					})
+					assert got2 == expected
+					_ = round
+				}
+			}
+		}()
+	}
+	threads.wait()
+	// Because reserve_or_get claims the slot BEFORE calling create(), create runs AT MOST ONCE per key!
+	assert stdatomic.load_u64(&total_creates.calls) == 256
+	assert pmap.count() == 259
+
+	// SharedHandleSet find_or_insert_ctx concurrent deduplication + hit avoidance
+	mut set := new_shared_handle_set(16)
+	defer {
+		set.free()
+	}
+	mut vals := []u64{len: 512}
+	mut id_gen := u64(1)
+	mut set_threads := []thread{}
+	for _ in 0 .. 8 {
+		set_threads << spawn fn [mut set, mut vals, mut id_gen] () {
+			for k in u32(1) .. u32(300) {
+				h := hash_u32(k)
+				id := set.find_or_insert_ctx(h, unsafe { voidptr(&k) }, fn (raw voidptr, existing u32) bool {
+					kp := unsafe { &u32(raw) }
+					return existing == *kp
+				}, fn (raw voidptr) u32 {
+					kp := unsafe { &u32(raw) }
+					return *kp
+				})
+				assert id == k
+				found := set.find_ctx(h, unsafe { voidptr(&k) }, fn (raw voidptr, existing u32) bool {
+					kp := unsafe { &u32(raw) }
+					return existing == *kp
+				})
+				assert found == k
+			}
+		}()
+	}
+	set_threads.wait()
+	assert set.count() == 299
+	_ = vals
+	_ = id_gen
 }

@@ -123,3 +123,32 @@ fn test_tspath_declaration_and_relative_edge_cases() {
 	assert fs.starts_with_directory('/workspace/packages/core/index.ts', '/workspace/packages/core',
 		true)
 }
+
+fn test_wave5_flat_map_u64_and_noscan_cross_module() {
+	mut fmap64 := mem.new_flat_map_u64[u8](0)
+	fmap64.set((u64(10) << 32) | 20, 1)
+	fmap64.set((u64(10) << 32) | 21, 2)
+	assert fmap64.get_or_default((u64(10) << 32) | 20, 0) == 1
+	assert fmap64.get_or_default((u64(10) << 32) | 21, 0) == 2
+	fmap64.clear()
+	assert fmap64.count() == 0
+	assert fmap64.get((u64(10) << 32) | 20) == none
+	fmap64.free()
+
+	mut slab := mem.new_noscan_slab[u32](16)
+	id := slab.push(42)
+	assert slab.get(id) == 42
+	slab.free()
+
+	mut pmap := mem.new_shared_pair_map(16)
+	mut expected := u32(777)
+	got := pmap.reserve_or_get(987654321, unsafe { voidptr(&expected) }, fn (raw voidptr) u32 {
+		return *unsafe { &u32(raw) }
+	})
+	assert got == 777
+	got2 := pmap.get_or_insert_ctx(987654321, unsafe { nil }, fn (_ voidptr) u32 {
+		panic('unexpected create')
+	})
+	assert got2 == 777
+	pmap.free()
+}

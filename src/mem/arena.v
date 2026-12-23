@@ -1,5 +1,155 @@
 module mem
 
+// ============================================================================
+// Unmanaged C-Heap Noscan Allocators (zero Boehm GC scanning & zero lock)
+// ============================================================================
+
+// alloc_noscan_zero allocates `bytes` zero-initialized bytes via C.calloc.
+// Memory is outside Boehm GC tracing and must be released with free_noscan.
+@[inline]
+pub fn alloc_noscan_zero(bytes uint) voidptr {
+	sz := if bytes == 0 { uint(1) } else { bytes }
+	ptr := unsafe { C.calloc(1, sz) }
+	if ptr == unsafe { nil } {
+		panic('alloc_noscan_zero: out of memory')
+	}
+	return ptr
+}
+
+// free_noscan releases memory allocated by alloc_noscan_zero / alloc_noscan_*.
+@[inline]
+pub fn free_noscan(ptr voidptr) {
+	if ptr != unsafe { nil } {
+		unsafe {
+			C.free(ptr)
+		}
+	}
+}
+
+// alloc_noscan_item allocates a zeroed struct T on the unmanaged C heap
+// without generating a stack literal initializer in C.
+@[inline]
+pub fn alloc_noscan_item[T]() &T {
+	return unsafe { &T(alloc_noscan_zero(uint(sizeof(T)))) }
+}
+
+// alloc_noscan_array allocates `count` zeroed T elements on the unmanaged C heap.
+@[inline]
+pub fn alloc_noscan_array[T](count int) &T {
+	n := if count <= 0 { 1 } else { count }
+	ptr := unsafe { C.calloc(uint(n), uint(sizeof(T))) }
+	if ptr == unsafe { nil } {
+		panic('alloc_noscan_array: out of memory')
+	}
+	return unsafe { &T(ptr) }
+}
+
+// NoscanSlab[T] stores flat unmanaged records on C heap indexed by 32-bit handles.
+// Index 0 is reserved as the zeroed nil sentinel. Zero Boehm GC overhead.
+pub struct NoscanSlab[T] {
+pub mut:
+	data &T = unsafe { nil }
+	len  int
+	cap  int
+}
+
+pub fn new_noscan_slab[T](initial_cap int) NoscanSlab[T] {
+	cap := if initial_cap < 16 { 16 } else { initial_cap }
+	return NoscanSlab[T]{
+		data: alloc_noscan_array[T](cap)
+		len: 1 // index 0 reserved as nil
+		cap: cap
+	}
+}
+
+@[inline]
+fn (mut s NoscanSlab[T]) ensure_cap(min_cap int) {
+	if s.data == unsafe { nil } {
+		cap := if min_cap < 16 { 16 } else { min_cap }
+		s.data = alloc_noscan_array[T](cap)
+		s.len = 1
+		s.cap = cap
+		return
+	}
+	if min_cap <= s.cap {
+		return
+	}
+	mut new_cap := s.cap * 2
+	for new_cap < min_cap {
+		new_cap *= 2
+	}
+	next := alloc_noscan_array[T](new_cap)
+	unsafe {
+		C.memcpy(next, s.data, uint(s.len) * uint(sizeof(T)))
+		C.free(s.data)
+	}
+	s.data = next
+	s.cap = new_cap
+}
+
+@[inline]
+pub fn (mut s NoscanSlab[T]) push(item T) u32 {
+	s.ensure_cap(s.len + 1)
+	idx := u32(s.len)
+	unsafe {
+		s.data[s.len] = item
+	}
+	s.len++
+	return idx
+}
+
+@[inline]
+pub fn (mut s NoscanSlab[T]) alloc_zero() u32 {
+	s.ensure_cap(s.len + 1)
+	idx := u32(s.len)
+	unsafe {
+		C.memset(&s.data[s.len], 0, uint(sizeof(T)))
+	}
+	s.len++
+	return idx
+}
+
+@[inline]
+pub fn (s &NoscanSlab[T]) get(id u32) T {
+	return unsafe { s.data[id] }
+}
+
+@[inline]
+pub fn (s &NoscanSlab[T]) get_ptr(id u32) &T {
+	return unsafe { &s.data[id] }
+}
+
+@[inline]
+pub fn (mut s NoscanSlab[T]) set(id u32, item T) {
+	unsafe {
+		s.data[id] = item
+	}
+}
+
+@[inline]
+pub fn (s &NoscanSlab[T]) active_count() int {
+	return if s.len > 0 { s.len - 1 } else { 0 }
+}
+
+@[inline]
+pub fn (mut s NoscanSlab[T]) reset() {
+	if s.data != unsafe { nil } {
+		s.len = 1
+		unsafe {
+			C.memset(s.data, 0, uint(sizeof(T)))
+		}
+	} else {
+		s.len = 0
+	}
+}
+
+pub fn (mut s NoscanSlab[T]) free() {
+	free_noscan(s.data)
+	s.data = unsafe { nil }
+	s.len = 0
+	s.cap = 0
+}
+
 // BumpArena is a flat contiguous byte arena with 32-bit offset addressing
 // and zero V-managed pointers inside stored records.
 pub struct BumpArena {
