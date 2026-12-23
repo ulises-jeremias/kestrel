@@ -665,3 +665,14 @@ fn test_subpath_types_directive_uses_config_dir_across_cwds() {
 	assert r_rsp.resolved_file_name == '/outer/repo/node_modules/@rspack/core/module.d.ts'
 }
 
+fn test_ts6046_lib_valid_keys_matches_lib_map() {
+	keys_str := format_enum_valid_keys('lib')
+	assert keys_str.starts_with("'es5', 'es6', 'es2015', 'es7'")
+	assert keys_str.contains("'es2026', 'esnext'")
+	assert keys_str.contains("'esnext.modulesource'")
+	assert keys_str.ends_with("'decorators', 'decorators.legacy'")
+	parsed := parse_command_line(['--lib', 'bogus_lib'], make_test_vfs('/'), '/')
+	assert parsed.errors.any(it.code == 6046 && it.message.contains('--lib')
+		&& it.message.contains(keys_str))
+}
+

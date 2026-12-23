@@ -1387,7 +1387,7 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 						}
 					} else {
 						errors << diag.new_diagnostic_by_code(0, config_file_name, elem.pos,
-							elem.end - elem.pos, 6046, '--lib', 'es5, es2015, es2020, es2022, esnext, dom, ...')
+							elem.end - elem.pos, 6046, '--lib', format_enum_valid_keys('lib'))
 					}
 				} else if decl.element_kind == .object_kind {
 					if elem.kind == .object_kind {
