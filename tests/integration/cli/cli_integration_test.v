@@ -789,3 +789,85 @@ fn test_cli_wave5_dfs_package_order_and_tsbuildinfo_list_emitted() {
 	assert out_bi.contains('TSFILE: ')
 	assert out_bi.contains('dist/tsconfig.tsbuildinfo')
 }
+
+fn test_cli_ts2688_and_incremental_tsbuildinfo_parity() {
+	tmp := make_tmp_dir('wave5b_parity')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. Unresolved /// <reference types="pkg" /> emits TS2688 at exact column 23
+	ref_dir := fs.combine_paths(tmp, 'ref2688')
+	os.mkdir_all(ref_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(ref_dir, 'usage.ts'), '/// <reference types="pkg" />\nexport const x = 1;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(ref_dir, 'lib.d.ts'), '/// <reference types="missing_in_dts" />\nexport declare const y: number;\n') or {
+		panic(err)
+	}
+	c_ref, out_ref, _ := run_cli_mem(['kestrel', '--noEmit', '--pretty', 'false', 'usage.ts'],
+		ref_dir)
+	assert c_ref == 2
+	assert out_ref.contains("usage.ts(1,23): error TS2688: Cannot find type definition file for 'pkg'.")
+
+	// --skipLibCheck skips TS2688 inside .d.ts
+	c_dts_noskip, out_dts_noskip, _ := run_cli_mem([
+		'kestrel',
+		'--noEmit',
+		'--pretty',
+		'false',
+		'lib.d.ts',
+	], ref_dir)
+	assert c_dts_noskip == 2
+	assert out_dts_noskip.contains('lib.d.ts(1,23): error TS2688:')
+	c_dts_skip, out_dts_skip, _ := run_cli_mem([
+		'kestrel',
+		'--noEmit',
+		'--skipLibCheck',
+		'--pretty',
+		'false',
+		'lib.d.ts',
+	], ref_dir)
+	assert c_dts_skip == 0
+	assert !out_dts_skip.contains('TS2688')
+
+	// 2. --declaration --declarationMap --incremental .tsbuildinfo parity & step-1 skip
+	inc_dir := fs.combine_paths(tmp, 'inc_decl')
+	os.mkdir_all(inc_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(inc_dir, 'a.ts'), 'export interface Box<T> { value: T }\nexport const bad: number = "err";\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(inc_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2020",
+    "module": "commonjs",
+    "outDir": "out",
+    "strict": true,
+    "declaration": true,
+    "declarationMap": true,
+    "incremental": true,
+    "skipLibCheck": true,
+    "tsBuildInfoFile": "out/b.tsbuildinfo"
+  },
+  "files": ["a.ts"]
+}') or { panic(err) }
+
+	c_s0, out_s0, _ := run_cli_mem(['kestrel', '-p', inc_dir, '--listEmittedFiles', '--pretty', 'false'],
+		inc_dir)
+	assert c_s0 == 2
+	assert out_s0.contains('TSFILE:')
+	assert out_s0.contains('out/a.d.ts')
+	assert out_s0.contains('out/b.tsbuildinfo')
+	bi_raw := os.read_file(fs.combine_paths(inc_dir, 'out/b.tsbuildinfo')) or { panic(err) }
+	assert bi_raw.contains('"signature":"')
+	assert !bi_raw.contains('"latestChangedDtsFile"')
+	assert !bi_raw.contains('"errors":true')
+	assert !bi_raw.contains('{"file":')
+
+	// Step 1 with no edits: incremental build skips re-emit and emits no TSFILE lines
+	c_s1, out_s1, _ := run_cli_mem(['kestrel', '-p', inc_dir, '--listEmittedFiles', '--pretty', 'false'],
+		inc_dir)
+	assert c_s1 == 2
+	assert out_s1.contains('error TS2322:')
+	assert !out_s1.contains('TSFILE:')
+}

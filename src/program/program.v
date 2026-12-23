@@ -13,6 +13,7 @@ import parser
 import runtime
 import sync
 import time
+import x.json2
 
 pub const fallback_minimal_lib_dts = '
 interface Boolean {}
@@ -108,6 +109,7 @@ pub mut:
 	config_time_ns          u64
 	build_info_read_time_ns u64
 	changes_compute_time_ns u64
+	ignore_incremental_skip bool
 }
 
 pub fn default_lib_cache_dir() string {
@@ -201,6 +203,7 @@ struct MissingRefDiagInfo {
 	pos  i32
 	len  i32
 	path string
+	code u32 = 6053
 }
 
 struct ParsedFileJobResult {
@@ -261,8 +264,10 @@ pub mut:
 	has_option_errors    bool
 	emit_skipped         bool = true
 	outputs_emitted      bool
-	cancelled            bool
-	file_hashes          map[string]string
+	cancelled               bool
+	ignore_incremental_skip bool
+	file_hashes             map[string]string
+	dts_signatures          map[u32]string
 }
 
 fn has_lib_files(dir string, fsys fs.VFS) bool {
@@ -392,6 +397,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		lib_cache: eff_lib_cache
 		cancel: unsafe { opts.cancel }
 		config_diagnostics: opts.config_diagnostics.clone()
+		ignore_incremental_skip: opts.ignore_incremental_skip
 	}
 	prog.stats.config_time_ns = opts.config_time_ns
 	prog.stats.build_info_read_time_ns = opts.build_info_read_time_ns
@@ -502,6 +508,10 @@ pub fn create_program(opts ProgramOptions) &Program {
 	if !prog.options.no_resolve.is_true() && opts.root_names.len > 0 {
 		type_names := tsmod.get_automatic_type_directive_names(&prog.options, eff_fs, cur_dir)
 		dummy_containing := fs.combine_paths(cur_dir, '__inferred type names__.ts')
+		mut has_explicit_types := false
+		if _ := prog.options.types {
+			has_explicit_types = true
+		}
 		for tname in type_names {
 			resolved, _ := prog.resolver.resolve_type_reference_directive(tname, dummy_containing,
 				.commonjs, none)
@@ -516,6 +526,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 						reason: "Entry point for implicit type library '${tname}'"
 					}
 				}
+			} else if has_explicit_types {
+				prog.program_diagnostics << diag.new_diagnostic_by_code(0, '', 0, 0, 2688,
+					tname)
 			}
 		}
 	}
@@ -663,7 +676,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 		for mr in r.missing_refs {
 			prog.program_diagnostics << diag.new_diagnostic_by_code(fid, sf.file_name,
-				mr.pos, mr.len, 6053, mr.path)
+				mr.pos, mr.len, mr.code, mr.path)
 		}
 	}
 
@@ -1002,6 +1015,35 @@ fn get_jsx_runtime_specifier(sf &ast.SourceFileData, opts &tsmod.CompilerOptions
 	return '${base}/${suffix}'
 }
 
+fn compute_type_ref_span(sf &ast.SourceFileData, tref ast.FileReference) (i32, i32) {
+	start := int(tref.range.pos)
+	end := int(tref.range.end)
+	if start >= 0 && end <= sf.text.len && start < end {
+		slice := sf.text[start..end]
+		if idx := slice.index('types') {
+			mut i := idx + 5
+			for i < slice.len && (slice[i] == ` ` || slice[i] == `\t`) {
+				i++
+			}
+			if i < slice.len && slice[i] == `=` {
+				i++
+				for i < slice.len && (slice[i] == ` ` || slice[i] == `\t`) {
+					i++
+				}
+				if i < slice.len && (slice[i] == `"` || slice[i] == `'`) {
+					q := slice[i]
+					vstart := i + 1
+					vend_rel := slice[vstart..].index_u8(q)
+					if vend_rel >= 0 {
+						return i32(start + vstart), i32(vend_rel)
+					}
+				}
+			}
+		}
+	}
+	return tref.range.pos, tref.range.end - tref.range.pos
+}
+
 fn should_elide_or_skip_resolved_module(resolved_m &tsmod.ResolvedModule, target_abs string, opts &tsmod.CompilerOptions, job_depth int, allow_js bool) (bool, int) {
 	is_from_nm := resolved_m.is_external_library_import
 	next_depth := if is_from_nm { job_depth + 1 } else { job_depth }
@@ -1113,6 +1155,14 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					reason: "Type library referenced via '${tref.file_name}' from file '${sf.file_name}'"
 				}
 				is_file_dep: true
+			}
+		} else {
+			dpos, dlen := compute_type_ref_span(sf, tref)
+			res.missing_refs << MissingRefDiagInfo{
+				pos: dpos
+				len: dlen
+				path: tref.file_name
+				code: 2688
 			}
 		}
 	}
@@ -1703,29 +1753,39 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 
 	// Collect config + syntactic diagnostics (matching TS7 GetDiagnosticsOfAnyProgram)
 	mut all_diags := p.config_diagnostics.clone()
+	mut has_global_or_syntax_error := p.has_option_errors || has_error_diag_in_list(p.config_diagnostics)
 	mut has_syntactic := false
 	for sf in p.files {
 		for d in sf.parse_diagnostics {
 			all_diags << d
 			if d.category == .error {
 				has_syntactic = true
+				has_global_or_syntax_error = true
 			}
 		}
 		for d in sf.js_diagnostics {
 			all_diags << d
 			if d.category == .error {
 				has_syntactic = true
+				has_global_or_syntax_error = true
 			}
 		}
 	}
+	for d in p.program_diagnostics {
+		if d.file_id != mem.nil_file_id && p.should_skip_type_check_by_id(d.file_id) {
+			continue
+		}
+		all_diags << d
+		if d.category == .error {
+			has_global_or_syntax_error = true
+		}
+	}
+	mut bind_and_sem_diags := []diag.Diagnostic{}
 	if !has_syntactic {
 		for sf in p.files {
 			for d in sf.jsdoc_diagnostics {
 				all_diags << d
 			}
-		}
-		for d in p.program_diagnostics {
-			all_diags << d
 		}
 		for i, bf in p.bound_files {
 			if p.should_skip_type_check(p.files[i]) {
@@ -1733,6 +1793,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			}
 			for d in bf.bind_diagnostics {
 				all_diags << d
+				bind_and_sem_diags << d
 			}
 		}
 	}
@@ -1781,6 +1842,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			}
 			p.semantic_diagnostics << d
 			all_diags << d
+			bind_and_sem_diags << d
 		}
 		p.stats.symbols = int(check_res.stats.symbols)
 		p.stats.types = int(check_res.stats.types)
@@ -1795,8 +1857,17 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	// Emit phase
 	has_error := has_error_diag_in_list(all_diags)
 
+	mut incremental_up_to_date := false
+	if bi_path != '' && emit_enabled && !p.options.no_emit.is_true() && !p.cancelled
+		&& !p.ignore_incremental_skip && !(p.options.no_emit_on_error.is_true() && has_error) {
+		if prev := prev_build_info {
+			incremental_up_to_date = p.can_skip_incremental_emit(bi_path, &prev, &bind_and_sem_diags,
+				has_global_or_syntax_error)
+		}
+	}
+
 	should_emit := emit_enabled && !p.options.no_emit.is_true() && !p.cancelled
-		&& !(p.options.no_emit_on_error.is_true() && has_error)
+		&& !(p.options.no_emit_on_error.is_true() && has_error) && !incremental_up_to_date
 
 	if should_emit {
 		t_emit0 := time.sys_mono_now()
@@ -1831,6 +1902,16 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 						'\xef\xbb\xbf' + ef.text
 					} else {
 						ef.text
+					}
+					if p.options.get_emit_declarations()
+						&& fs.is_declaration_file_name(ef.file_name) {
+						mut sig_buf := strip_dts_source_map_comment(out_text)
+						if eres.diagnostics.len > 0 {
+							for d in eres.diagnostics {
+								sig_buf += '\n(${d.start},${d.length}): ${int(d.category)} ${d.code}: ${d.message}'
+							}
+						}
+						p.dts_signatures[u32(sf.file_id)] = emit.compute_content_hash(sig_buf)
 					}
 					mut write_failed := false
 					mut write_err_msg := ''
@@ -1870,9 +1951,10 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	p.emit_skipped = emit_blocked
 	p.outputs_emitted = !emit_blocked
 
-	// Write .tsbuildinfo when incremental
-	if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled {
-		bi := p.build_incremental_info(bi_path, prev_build_info != none, &all_diags, has_error)
+	// Write .tsbuildinfo when incremental (skip rewrite if incremental state is already up to date)
+	if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled && !incremental_up_to_date {
+		bi := p.build_incremental_info(bi_path, prev_build_info, &bind_and_sem_diags,
+			has_global_or_syntax_error)
 		bi_json := bi.to_json()
 		mut write_ok := true
 		p.fsys.write_file(bi_path, bi_json) or { write_ok = false }
@@ -1930,34 +2012,67 @@ fn file_affects_global_scope(sf &ast.SourceFileData) bool {
 	return false
 }
 
-fn (p &Program) build_incremental_info(bi_path string, has_prev_bi bool, all_diags &[]diag.Diagnostic, has_error bool) emit.BuildInfo {
-	mut file_names := []string{cap: p.files.len}
-	mut file_infos := []emit.BuildInfoFileInfo{cap: p.files.len}
+fn strip_dts_source_map_comment(text string) string {
+	if idx := text.last_index('//# sourceMappingURL=') {
+		return text[..idx]
+	}
+	return text
+}
+
+fn build_relative_build_info_options(opts &tsmod.CompilerOptions, bi_dir string, cmp_opts fs.ComparePathsOptions) map[string]json2.Any {
+	mut rel_opts := opts.clone()
+	if rel_opts.out_dir != '' {
+		rel_opts.out_dir = rel_to_build_info(bi_dir, rel_opts.out_dir, cmp_opts)
+	}
+	if rel_opts.root_dir != '' {
+		rel_opts.root_dir = rel_to_build_info(bi_dir, rel_opts.root_dir, cmp_opts)
+	}
+	if rel_opts.declaration_dir != '' {
+		rel_opts.declaration_dir = rel_to_build_info(bi_dir, rel_opts.declaration_dir, cmp_opts)
+	}
+	if rel_opts.ts_build_info_file != '' {
+		rel_opts.ts_build_info_file = rel_to_build_info(bi_dir, rel_opts.ts_build_info_file,
+			cmp_opts)
+	}
+	return emit.compiler_options_to_build_info_map(&rel_opts)
+}
+
+fn (p &Program) build_sem_diags_by_file(sem_diags_src &[]diag.Diagnostic) []emit.BuildInfoSemanticDiagnostic {
+	mut diags_by_file := map[int][]emit.BuildInfoDiagnostic{}
+	for d in *sem_diags_src {
+		fid := int(d.file_id)
+		diags_by_file[fid] << emit.BuildInfoDiagnostic{
+			file: 0
+			no_file: fid == 0
+			pos: int(d.start)
+			end: int(d.start + d.length)
+			code: i32(d.code)
+			category: int(d.category)
+			source: d.source
+			message_text: d.message
+		}
+	}
+	mut sem_diags := []emit.BuildInfoSemanticDiagnostic{}
+	for i in 0 .. p.files.len {
+		fid := i + 1
+		if ds := diags_by_file[fid] {
+			sem_diags << emit.BuildInfoSemanticDiagnostic{
+				diagnostics: emit.BuildInfoDiagnosticsOfFile{
+					file_id: fid
+					diagnostics: ds
+				}
+			}
+		}
+	}
+	return sem_diags
+}
+
+fn (p &Program) build_roots_and_refs() ([]emit.BuildInfoRoot, [][]emit.BuildInfoFileId, []emit.BuildInfoReferenceMapEntry) {
 	mut roots := []emit.BuildInfoRoot{}
 	mut run_start := 0
 	mut run_end := 0
-	case_sensitive := p.fsys.use_case_sensitive_file_names()
-	bi_dir := fs.get_directory_path(bi_path)
-	cmp_opts := fs.ComparePathsOptions{
-		use_case_sensitive_file_names: case_sensitive
-		current_directory: p.current_dir
-	}
-	for i, sf in p.files {
+	for i in 0 .. p.files.len {
 		fid := i + 1
-		if u32(fid) in p.default_lib_files {
-			file_names << fs.get_base_file_name(sf.file_name)
-		} else {
-			file_names << rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
-		}
-		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
-		h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
-		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
-		file_infos << emit.BuildInfoFileInfo{
-			version: h
-			signature: h
-			affects_global_scope: file_affects_global_scope(sf)
-			implied_node_format: fmt
-		}
 		if u32(fid) in p.root_file_ids {
 			if run_start == 0 {
 				run_start = fid
@@ -2025,60 +2140,195 @@ fn (p &Program) build_incremental_info(bi_path string, has_prev_bi bool, all_dia
 			file_id_list_id: emit.BuildInfoFileIdListId(list_id)
 		}
 	}
+	return roots, file_ids_list, referenced_map
+}
 
-	mut diags_by_file := map[int][]emit.BuildInfoDiagnostic{}
-	for d in *all_diags {
-		fid := int(d.file_id)
-		diags_by_file[fid] << emit.BuildInfoDiagnostic{
-			file: fid
-			no_file: fid == 0
-			pos: int(d.start)
-			end: int(d.start + d.length)
-			code: i32(d.code)
-			category: int(d.category)
-			source: d.source
-			message_text: d.message
+fn (p &Program) can_skip_incremental_emit(bi_path string, prev &emit.BuildInfo, sem_diags_src &[]diag.Diagnostic, has_global_or_syntax_error bool) bool {
+	if prev.version != emit.kestrel_compiler_version {
+		return false
+	}
+	prev_prog := prev.program or { return false }
+	if prev_prog.affected_files_pending_emit.len > 0 || prev_prog.change_file_set.len > 0 {
+		return false
+	}
+	if prev_prog.errors != has_global_or_syntax_error {
+		return false
+	}
+	if prev_prog.file_names.len != p.files.len || prev_prog.file_infos.len != p.files.len {
+		return false
+	}
+
+	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	bi_dir := fs.get_directory_path(bi_path)
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: case_sensitive
+		current_directory: p.current_dir
+	}
+	cur_opts := build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
+	if cur_opts.len != prev_prog.options.len {
+		return false
+	}
+	for k, v in cur_opts {
+		pv := prev_prog.options[k] or { return false }
+		if pv.json_str() != v.json_str() {
+			return false
 		}
 	}
-	mut sem_diags := []emit.BuildInfoSemanticDiagnostic{}
-	if has_prev_bi || diags_by_file.len > 0 {
-		for i in 0 .. p.files.len {
-			fid := i + 1
-			if ds := diags_by_file[fid] {
-				sem_diags << emit.BuildInfoSemanticDiagnostic{
-					diagnostics: emit.BuildInfoDiagnosticsOfFile{
-						file_id: fid
-						diagnostics: ds
-					}
+
+	for i, sf in p.files {
+		fid := i + 1
+		rel_name := if u32(fid) in p.default_lib_files {
+			fs.get_base_file_name(sf.file_name)
+		} else {
+			rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
+		}
+		if prev_prog.file_names[i] != rel_name {
+			return false
+		}
+		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
+		h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
+		pfi := prev_prog.file_infos[i]
+		if pfi.version != h || pfi.affects_global_scope != file_affects_global_scope(sf) {
+			return false
+		}
+		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
+		if pfi.implied_node_format != fmt {
+			return false
+		}
+	}
+
+	roots, file_ids_list, referenced_map := p.build_roots_and_refs()
+	if roots.len != prev_prog.root.len {
+		return false
+	}
+	for i, r in roots {
+		pr := prev_prog.root[i]
+		if r.start != pr.start || r.end != pr.end || r.non_incremental != pr.non_incremental {
+			return false
+		}
+	}
+	if file_ids_list.len != prev_prog.file_ids_list.len
+		|| referenced_map.len != prev_prog.referenced_map.len {
+		return false
+	}
+	for i, list in file_ids_list {
+		if list != prev_prog.file_ids_list[i] {
+			return false
+		}
+	}
+	for i, entry in referenced_map {
+		pe := prev_prog.referenced_map[i]
+		if entry.file_id != pe.file_id || entry.file_id_list_id != pe.file_id_list_id {
+			return false
+		}
+	}
+
+	sem_diags := p.build_sem_diags_by_file(sem_diags_src)
+	if sem_diags.len != prev_prog.semantic_diagnostics_per_file.len {
+		return false
+	}
+	for i, sd in sem_diags {
+		psd := prev_prog.semantic_diagnostics_per_file[i]
+		if sd.file_id != psd.file_id {
+			return false
+		}
+		if d := sd.diagnostics {
+			pd := psd.diagnostics or { return false }
+			if d.file_id != pd.file_id || d.diagnostics.len != pd.diagnostics.len {
+				return false
+			}
+			for j, dd in d.diagnostics {
+				pdd := pd.diagnostics[j]
+				if dd.file != pdd.file || dd.pos != pdd.pos || dd.end != pdd.end
+					|| dd.code != pdd.code || dd.category != pdd.category
+					|| dd.message_text != pdd.message_text {
+					return false
 				}
-			} else if has_prev_bi {
-				sem_diags << emit.BuildInfoSemanticDiagnostic{
-					file_id: fid
+			}
+		} else if _ := psd.diagnostics {
+			return false
+		}
+	}
+
+	for sf in p.files {
+		if sf.is_declaration_file {
+			continue
+		}
+		paths := emit.get_output_paths_for_source_file(sf.file_name, &p.options,
+			p.common_source_dir)
+		if !p.options.emit_declaration_only.is_true() && paths.js_file_path != ''
+			&& !p.fsys.file_exists(paths.js_file_path) {
+			return false
+		}
+		if paths.source_map_file_path != '' && !p.fsys.file_exists(paths.source_map_file_path) {
+			return false
+		}
+		if paths.declaration_file_path != '' && !p.fsys.file_exists(paths.declaration_file_path) {
+			return false
+		}
+		if paths.declaration_map_file_path != ''
+			&& !p.fsys.file_exists(paths.declaration_map_file_path) {
+			return false
+		}
+	}
+
+	return true
+}
+
+fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.BuildInfo, sem_diags_src &[]diag.Diagnostic, has_global_or_syntax_error bool) emit.BuildInfo {
+	mut file_names := []string{cap: p.files.len}
+	mut file_infos := []emit.BuildInfoFileInfo{cap: p.files.len}
+	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	bi_dir := fs.get_directory_path(bi_path)
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: case_sensitive
+		current_directory: p.current_dir
+	}
+	mut prev_sigs := map[string]string{}
+	if prev := prev_build_info {
+		if prev_prog := prev.program {
+			for i, fname in prev_prog.file_names {
+				if i < prev_prog.file_infos.len {
+					pfi := prev_prog.file_infos[i]
+					if pfi.signature != '' && pfi.signature != pfi.version {
+						prev_sigs[fname + '\x00' + pfi.version] = pfi.signature
+					}
 				}
 			}
 		}
 	}
-
-	mut latest_dts := ''
-	for ef in p.emitted_files {
-		if fs.is_declaration_file_name(ef.file_name) {
-			latest_dts = rel_to_build_info(bi_dir, ef.file_name, cmp_opts)
+	for i, sf in p.files {
+		fid := i + 1
+		rel_name := if u32(fid) in p.default_lib_files {
+			fs.get_base_file_name(sf.file_name)
+		} else {
+			rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
+		}
+		file_names << rel_name
+		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
+		h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
+		sig := p.dts_signatures[u32(fid)] or {
+			prev_sigs[rel_name + '\x00' + h] or { h }
+		}
+		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
+		file_infos << emit.BuildInfoFileInfo{
+			version: h
+			signature: sig
+			affects_global_scope: file_affects_global_scope(sf)
+			implied_node_format: fmt
 		}
 	}
 
-	mut rel_opts := p.options.clone()
-	if rel_opts.out_dir != '' {
-		rel_opts.out_dir = rel_to_build_info(bi_dir, rel_opts.out_dir, cmp_opts)
-	}
-	if rel_opts.root_dir != '' {
-		rel_opts.root_dir = rel_to_build_info(bi_dir, rel_opts.root_dir, cmp_opts)
-	}
-	if rel_opts.declaration_dir != '' {
-		rel_opts.declaration_dir = rel_to_build_info(bi_dir, rel_opts.declaration_dir, cmp_opts)
-	}
-	if rel_opts.ts_build_info_file != '' {
-		rel_opts.ts_build_info_file = rel_to_build_info(bi_dir, rel_opts.ts_build_info_file,
-			cmp_opts)
+	roots, file_ids_list, referenced_map := p.build_roots_and_refs()
+	sem_diags := p.build_sem_diags_by_file(sem_diags_src)
+
+	mut latest_dts := ''
+	if p.options.composite.is_true() {
+		for ef in p.emitted_files {
+			if fs.is_declaration_file_name(ef.file_name) {
+				latest_dts = rel_to_build_info(bi_dir, ef.file_name, cmp_opts)
+			}
+		}
 	}
 
 	return emit.BuildInfo{
@@ -2087,12 +2337,12 @@ fn (p &Program) build_incremental_info(bi_path string, has_prev_bi bool, all_dia
 			file_names: file_names
 			file_infos: file_infos
 			root: roots
-			options: emit.compiler_options_to_build_info_map(&rel_opts)
+			options: build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
 			file_ids_list: file_ids_list
 			referenced_map: referenced_map
 			semantic_diagnostics_per_file: sem_diags
 			latest_changed_dts_file: latest_dts
-			errors: has_error
+			errors: has_global_or_syntax_error
 		}
 	}
 }

@@ -57,13 +57,14 @@ mut:
 
 struct BuildProjectOutcome {
 mut:
-	built       bool
-	up_to_date  bool
-	has_errors  bool
-	diagnostics []diag.Diagnostic
-	stats       ProgramStatistics
-	log_lines   []string
-	dry_lines   []string
+	built           bool
+	outputs_emitted bool
+	up_to_date      bool
+	has_errors      bool
+	diagnostics     []diag.Diagnostic
+	stats           ProgramStatistics
+	log_lines       []string
+	dry_lines       []string
 }
 
 fn log_msg(opts &BuildRunOptions, msg string) {
@@ -293,9 +294,11 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 		if out.built {
 			result.built_count++
 			result.statistics.projects_built++
-			any_emitted = true
 		} else if out.up_to_date {
 			result.skipped_count++
+		}
+		if out.outputs_emitted {
+			any_emitted = true
 		}
 		result.statistics.aggregate(&out.stats)
 	}
@@ -441,11 +444,13 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 		lib_dir: lib_dir
 		lib_cache: unsafe { lib_cache }
 		cancel: opts.cancel
+		ignore_incremental_skip: force
 	})
 	diags := prog.check_and_emit(true)
 	out.diagnostics = diags
 	out.stats = prog.stats
 	out.has_errors = has_error_diag(diags)
+	out.outputs_emitted = prog.outputs_emitted
 	out.built = prog.emitted_files.len > 0 || !out.has_errors
 	prog.free()
 	return out
@@ -467,6 +472,13 @@ fn is_project_up_to_date(node &BuildProjectNode, fsys fs.VFS, cur_dir string) (b
 	}
 	if bip.errors {
 		return false, 'previous build had errors'
+	}
+	for sd in bip.semantic_diagnostics_per_file {
+		if d := sd.diagnostics {
+			if d.diagnostics.len > 0 {
+				return false, 'previous build had errors'
+			}
+		}
 	}
 
 	// Check compiler options match
