@@ -465,29 +465,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 	}
 
-	// 2. Automatic @types directives
-	if !prog.options.no_resolve.is_true() && opts.root_names.len > 0 {
-		type_names := tsmod.get_automatic_type_directive_names(&prog.options, eff_fs, cur_dir)
-		dummy_containing := fs.combine_paths(cur_dir, '__inferred type names__.ts')
-		for tname in type_names {
-			resolved, _ := prog.resolver.resolve_type_reference_directive(tname, dummy_containing,
-				.commonjs, none)
-			if resolved.is_resolved() {
-				abs := fs.normalize_path(resolved.resolved_file_name)
-				canon := fs.get_canonical_file_name(abs, case_sensitive)
-				if canon !in seen {
-					seen[canon] = true
-					initial_queue << PendingFileJob{
-						file_name: abs
-						canon_path: canon
-						reason: "Entry point for implicit type library '${tname}'"
-					}
-				}
-			}
-		}
-	}
-
-	// 3. Initial default / --lib declaration files
+	// 2. Initial default / --lib declaration files (matching TS7 fileloader.go order)
 	if !prog.options.no_lib.is_true() {
 		mut lib_files := []string{}
 		if explicit_libs := prog.options.lib {
@@ -520,6 +498,28 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 	}
 
+	// 3. Automatic @types directives (after root files + libs, matching TS7 fileloader.go)
+	if !prog.options.no_resolve.is_true() && opts.root_names.len > 0 {
+		type_names := tsmod.get_automatic_type_directive_names(&prog.options, eff_fs, cur_dir)
+		dummy_containing := fs.combine_paths(cur_dir, '__inferred type names__.ts')
+		for tname in type_names {
+			resolved, _ := prog.resolver.resolve_type_reference_directive(tname, dummy_containing,
+				.commonjs, none)
+			if resolved.is_resolved() {
+				abs := fs.normalize_path(resolved.resolved_file_name)
+				canon := fs.get_canonical_file_name(abs, case_sensitive)
+				if canon !in seen {
+					seen[canon] = true
+					initial_queue << PendingFileJob{
+						file_name: abs
+						canon_path: canon
+						reason: "Entry point for implicit type library '${tname}'"
+					}
+				}
+			}
+		}
+	}
+
 	// 4. Parallel BFS waves: read + parse + bind across worker threads
 	lib_dir_canon := if lib_dir != '' {
 		fs.ensure_trailing_directory_separator(fs.get_canonical_file_name(lib_dir, case_sensitive))
@@ -533,14 +533,14 @@ pub fn create_program(opts ProgramOptions) &Program {
 		if cpus > 1 { cpus } else { 1 }
 	}
 	target_int := int(prog.options.get_emit_script_target())
-	mut pending_links := []PendingImportLink{}
+	mut parsed_pool := []ParsedFileJobResult{}
+	mut canon_to_pool_idx := map[string]int{}
 	mut total_parse_ns := u64(0)
 	mut total_bind_ns := u64(0)
 	mut wave := initial_queue
 
 	is_inc := prog.options.is_incremental()
 	dedup_pkgs := !prog.options.deduplicate_packages.is_false()
-	mut pkg_to_file_idx := map[string]int{}
 	for wave.len > 0 {
 		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 			prog.cancelled = true
@@ -572,97 +572,105 @@ pub fn create_program(opts ProgramOptions) &Program {
 
 		mut next_wave := []PendingFileJob{}
 		for r in results {
-			if r.unreadable {
-				continue
-			}
-			if r.missing {
-				if r.job.is_root {
-					prog.program_diagnostics << make_root_file_diag(6053, r.job.file_name)
-				}
-				continue
-			}
-			if !r.ok || isnil(r.sf) || isnil(r.bf) {
-				continue
-			}
-			if dedup_pkgs && r.job.package_id_key != '' {
-				if existing_idx := pkg_to_file_idx[r.job.package_id_key] {
-					prog.file_by_path[r.job.canon_path] = existing_idx
-					if prog.owns_atoms {
-						mut bf_dup := r.bf
-						mut sf_dup := r.sf
-						bf_dup.free()
-						sf_dup.free()
+			p_idx := parsed_pool.len
+			parsed_pool << r
+			canon_to_pool_idx[r.job.canon_path] = p_idx
+			if r.ok {
+				for rr in r.next_refs {
+					if rr.job.canon_path !in seen {
+						seen[rr.job.canon_path] = true
+						next_wave << rr.job
 					}
-					continue
-				}
-			}
-			f_idx := prog.files.len
-			fid := mem.FileId(f_idx + 1)
-			mut sf := r.sf
-			mut bf := r.bf
-			sf.file_id = fid
-			if sf.tree.list_nodes.len > 0 {
-				_ = sf.tree.list_nodes[0..0]
-			}
-			for mut d in sf.parse_diagnostics {
-				d.file_id = fid
-				d.file_name = sf.file_name
-			}
-			for mut d in sf.js_diagnostics {
-				d.file_id = fid
-				d.file_name = sf.file_name
-			}
-			for mut d in sf.jsdoc_diagnostics {
-				d.file_id = fid
-				d.file_name = sf.file_name
-			}
-			for mut d in bf.bind_diagnostics {
-				d.file_id = fid
-				d.file_name = sf.file_name
-			}
-			prog.files << sf
-			prog.bound_files << bf
-			prog.file_by_path[r.job.canon_path] = f_idx
-			if dedup_pkgs && r.job.package_id_key != '' {
-				pkg_to_file_idx[r.job.package_id_key] = f_idx
-			}
-			if r.job.is_root {
-				prog.root_file_ids[u32(fid)] = true
-			}
-			prog.file_implied_formats[u32(fid)] = r.implied_format
-			if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
-				|| sf.file_name.contains('__kestrel_builtin_lib__') {
-				prog.default_lib_files[u32(fid)] = true
-			}
-			prog.file_origins << FileOrigin{
-				file_name: sf.file_name
-				reason: r.job.reason
-			}
-			if r.content_hash != '' {
-				prog.file_hashes[r.job.canon_path] = r.content_hash
-			}
-
-			for mr in r.missing_refs {
-				prog.program_diagnostics << diag.new_diagnostic_by_code(fid, sf.file_name,
-					mr.pos, mr.len, 6053, mr.path)
-			}
-			for rr in r.next_refs {
-				if rr.is_import || rr.is_file_dep {
-					pending_links << PendingImportLink{
-						src_idx: f_idx
-						node: rr.imp_node
-						dst_path: rr.job.canon_path
-						is_dep: rr.is_file_dep || rr.is_import
-					}
-				}
-				if rr.job.canon_path !in seen {
-					seen[rr.job.canon_path] = true
-					next_wave << rr.job
 				}
 			}
 		}
 
-		wave = next_wave.clone()
+		unsafe {
+			wave = next_wave
+		}
+	}
+
+	// Deterministic post-order DFS collection + PackageId deduplication (matching TS7 filesParser.getProcessedFiles)
+	mut dfs_state := DfsCollectState{}
+	for job in initial_queue {
+		collect_dfs_job(job, mut parsed_pool, &canon_to_pool_idx, lib_dir_canon, dedup_pkgs,
+			prog.owns_atoms, mut dfs_state)
+	}
+	for mj in dfs_state.missing_roots {
+		prog.program_diagnostics << make_root_file_diag(6053, mj.file_name)
+	}
+
+	// Sort lib files by TS7 priority and place libs before non-lib files (matching TS7 sortLibs)
+	dfs_state.lib_pool_idxs.sort_with_compare(fn [parsed_pool, lib_dir_canon, case_sensitive] (a &int, b &int) int {
+		pa := default_lib_file_priority(parsed_pool[*a].sf.file_name, lib_dir_canon, case_sensitive)
+		pb := default_lib_file_priority(parsed_pool[*b].sf.file_name, lib_dir_canon, case_sensitive)
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+
+	mut ordered_pool_idxs := []int{cap: dfs_state.lib_pool_idxs.len + dfs_state.usr_pool_idxs.len}
+	ordered_pool_idxs << dfs_state.lib_pool_idxs
+	ordered_pool_idxs << dfs_state.usr_pool_idxs
+
+	for p_idx in ordered_pool_idxs {
+		r := unsafe { &parsed_pool[p_idx] }
+		f_idx := prog.files.len
+		fid := mem.FileId(f_idx + 1)
+		mut sf := r.sf
+		mut bf := r.bf
+		sf.file_id = fid
+		if sf.tree.list_nodes.len > 0 {
+			_ = sf.tree.list_nodes[0..0]
+		}
+		for mut d in sf.parse_diagnostics {
+			d.file_id = fid
+			d.file_name = sf.file_name
+		}
+		for mut d in sf.js_diagnostics {
+			d.file_id = fid
+			d.file_name = sf.file_name
+		}
+		for mut d in sf.jsdoc_diagnostics {
+			d.file_id = fid
+			d.file_name = sf.file_name
+		}
+		for mut d in bf.bind_diagnostics {
+			d.file_id = fid
+			d.file_name = sf.file_name
+		}
+		prog.files << sf
+		prog.bound_files << bf
+		prog.file_by_path[r.job.canon_path] = f_idx
+		if r.job.is_root {
+			prog.root_file_ids[u32(fid)] = true
+		}
+		prog.file_implied_formats[u32(fid)] = r.implied_format
+		if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
+			|| sf.file_name.contains('__kestrel_builtin_lib__') {
+			prog.default_lib_files[u32(fid)] = true
+		}
+		prog.file_origins << FileOrigin{
+			file_name: sf.file_name
+			reason: r.job.reason
+		}
+		if r.content_hash != '' {
+			prog.file_hashes[r.job.canon_path] = r.content_hash
+		}
+		for mr in r.missing_refs {
+			prog.program_diagnostics << diag.new_diagnostic_by_code(fid, sf.file_name,
+				mr.pos, mr.len, 6053, mr.path)
+		}
+	}
+
+	for red in dfs_state.redirects {
+		if target_idx := prog.file_by_path[red[1]] {
+			prog.file_by_path[red[0]] = target_idx
+		}
 	}
 
 	// Free temporary FS/directory caches accumulated during BFS graph resolution
@@ -671,16 +679,19 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	// Wire resolved_imports map and file_deps using final FileIds
-	for link in pending_links {
-		if dst_idx := prog.file_by_path[link.dst_path] {
-			src_fid := prog.files[link.src_idx].file_id
-			dst_fid := prog.files[dst_idx].file_id
-			if link.node != mem.nil_node_id {
-				key := (u64(src_fid) << 32) | u64(link.node)
-				prog.resolved_imports[key] = dst_fid
-			}
-			if link.is_dep {
-				prog.file_deps[u32(src_fid)] << u32(dst_fid)
+	for f_idx, p_idx in ordered_pool_idxs {
+		r := unsafe { &parsed_pool[p_idx] }
+		src_fid := prog.files[f_idx].file_id
+		for rr in r.next_refs {
+			if rr.is_import || rr.is_file_dep {
+				if dst_idx := prog.file_by_path[rr.job.canon_path] {
+					dst_fid := prog.files[dst_idx].file_id
+					if rr.imp_node != mem.nil_node_id {
+						key := (u64(src_fid) << 32) | u64(rr.imp_node)
+						prog.resolved_imports[key] = dst_fid
+					}
+					prog.file_deps[u32(src_fid)] << u32(dst_fid)
+				}
 			}
 		}
 	}
@@ -707,6 +718,81 @@ pub fn create_program(opts ProgramOptions) &Program {
 	prog.validate_program_options()
 	prog.stats.total_time_ns = time.sys_mono_now() - t_start
 	return prog
+}
+
+struct DfsCollectState {
+mut:
+	visited       map[string]bool
+	pkg_to_canon  map[string]string
+	redirects     [][2]string
+	lib_pool_idxs []int
+	usr_pool_idxs []int
+	missing_roots []PendingFileJob
+	missing_seen  map[string]bool
+}
+
+fn default_lib_file_priority(file_name string, lib_dir_canon string, case_sensitive bool) int {
+	base := fs.get_base_file_name(file_name).to_lower()
+	if base == 'lib.d.ts' || base == 'lib.es6.d.ts' {
+		return 0
+	}
+	_ = lib_dir_canon
+	_ = case_sensitive
+	for idx, entry in tsmod.lib_map_entries {
+		if entry[1] == base {
+			return idx + 1
+		}
+	}
+	return tsmod.lib_map_entries.len + 2
+}
+
+fn collect_dfs_job(job PendingFileJob, mut parsed_pool []ParsedFileJobResult, canon_to_pool_idx &map[string]int, lib_dir_canon string, dedup_pkgs bool, owns_atoms bool, mut st DfsCollectState) {
+	p_idx := (*canon_to_pool_idx)[job.canon_path] or { return }
+	mut r := unsafe { &parsed_pool[p_idx] }
+	if r.unreadable {
+		return
+	}
+	if r.missing {
+		if job.is_root && job.canon_path !in st.missing_seen {
+			st.missing_seen[job.canon_path] = true
+			st.missing_roots << job
+		}
+		return
+	}
+	if !r.ok || isnil(r.sf) || isnil(r.bf) {
+		return
+	}
+	if job.canon_path in st.visited {
+		return
+	}
+	st.visited[job.canon_path] = true
+	eff_pkg := if job.package_id_key != '' { job.package_id_key } else { r.job.package_id_key }
+	if dedup_pkgs && eff_pkg != '' {
+		if existing_canon := st.pkg_to_canon[eff_pkg] {
+			st.redirects << [job.canon_path, existing_canon]!
+			if owns_atoms {
+				mut bf_dup := r.bf
+				mut sf_dup := r.sf
+				bf_dup.free()
+				sf_dup.free()
+			}
+			r.ok = false
+			return
+		}
+		st.pkg_to_canon[eff_pkg] = job.canon_path
+	}
+	for rr in r.next_refs {
+		collect_dfs_job(rr.job, mut parsed_pool, canon_to_pool_idx, lib_dir_canon, dedup_pkgs,
+			owns_atoms, mut st)
+	}
+	is_lib_entry := r.job.is_lib
+		|| (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
+		|| r.sf.file_name.contains('__kestrel_builtin_lib__')
+	if is_lib_entry {
+		st.lib_pool_idxs << p_idx
+	} else {
+		st.usr_pool_idxs << p_idx
+	}
 }
 
 fn extract_import_specifier(sf &ast.SourceFileData, imp_node mem.NodeId) string {
@@ -996,29 +1082,6 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		}
 	}
 
-	// Triple-slash /// <reference lib="..." />
-	if !opts.no_lib.is_true() && lib_dir != '' {
-		for lref in sf.lib_directives {
-			if lref.file_name == '' {
-				continue
-			}
-			if mapped := tsmod.get_lib_file_name(lref.file_name) {
-				target_abs := fs.combine_paths(lib_dir, mapped)
-				target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
-				res.next_refs << ResolvedRefJob{
-					job: PendingFileJob{
-						file_name: target_abs
-						canon_path: target_canon
-						is_lib: true
-						lib_base: mapped
-						depth: job.depth
-						reason: "Library referenced via '${lref.file_name}' from file '${sf.file_name}'"
-					}
-				}
-			}
-		}
-	}
-
 	// Triple-slash /// <reference types="..." />
 	for tref in sf.type_reference_directives {
 		if tref.file_name == '' {
@@ -1050,6 +1113,29 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					reason: "Type library referenced via '${tref.file_name}' from file '${sf.file_name}'"
 				}
 				is_file_dep: true
+			}
+		}
+	}
+
+	// Triple-slash /// <reference lib="..." />
+	if !opts.no_lib.is_true() && lib_dir != '' {
+		for lref in sf.lib_directives {
+			if lref.file_name == '' {
+				continue
+			}
+			if mapped := tsmod.get_lib_file_name(lref.file_name) {
+				target_abs := fs.combine_paths(lib_dir, mapped)
+				target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
+				res.next_refs << ResolvedRefJob{
+					job: PendingFileJob{
+						file_name: target_abs
+						canon_path: target_canon
+						is_lib: true
+						lib_base: mapped
+						depth: job.depth
+						reason: "Library referenced via '${lref.file_name}' from file '${sf.file_name}'"
+					}
+				}
 			}
 		}
 	}
@@ -1288,14 +1374,16 @@ fn compute_common_source_dir_of_files(file_names []string, current_dir string, c
 	for fn_str in file_names {
 		dir := fs.get_directory_path(fs.normalize_slashes(fn_str))
 		norm_dir := fs.remove_trailing_directory_separator(dir)
-		parts := norm_dir.split('/')
+		mut parts := norm_dir.split('/')
 		if !has_any {
-			common_parts = parts.clone()
+			unsafe {
+				common_parts = parts
+			}
 			has_any = true
 			continue
 		}
 		limit := if common_parts.len < parts.len { common_parts.len } else { parts.len }
-		mut matched := []string{cap: limit}
+		mut match_len := 0
 		for i in 0 .. limit {
 			eq := if case_sensitive {
 				common_parts[i] == parts[i]
@@ -1303,15 +1391,15 @@ fn compute_common_source_dir_of_files(file_names []string, current_dir string, c
 				common_parts[i].to_lower() == parts[i].to_lower()
 			}
 			if eq {
-				matched << common_parts[i]
+				match_len++
 			} else {
 				break
 			}
 		}
-		if matched.len == 0 {
+		if match_len == 0 {
 			return ''
 		}
-		common_parts = matched.clone()
+		common_parts.trim(match_len)
 	}
 	if !has_any || common_parts.len == 0 {
 		return fs.ensure_trailing_directory_separator(current_dir)
@@ -1652,7 +1740,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	if p.options.list_files_only.is_true() {
 		p.emit_skipped = true
 		p.outputs_emitted = false
-		p.finalize_diagnostics(all_diags)
+		p.finalize_diagnostics(mut all_diags)
 		p.stats.total_time_ns += time.sys_mono_now() - t_total_start
 		return p.all_diagnostics
 	}
@@ -1785,14 +1873,22 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	// Write .tsbuildinfo when incremental
 	if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled {
 		bi := p.build_incremental_info(bi_path, prev_build_info != none, &all_diags, has_error)
-		p.fsys.write_file(bi_path, bi.to_json()) or {}
+		bi_json := bi.to_json()
+		mut write_ok := true
+		p.fsys.write_file(bi_path, bi_json) or { write_ok = false }
+		if write_ok {
+			p.emitted_files << emit.EmittedFile{
+				file_name: bi_path
+				text: bi_json
+			}
+		}
 	}
 
 	if !isnil(env) {
 		env.free()
 	}
 
-	p.finalize_diagnostics(all_diags)
+	p.finalize_diagnostics(mut all_diags)
 	p.stats.memory_used_bytes = read_process_memory_bytes()
 	p.stats.memory_allocs = read_memory_allocs_estimate(p.files, p.bound_files, p.stats.types)
 	p.stats.total_time_ns += time.sys_mono_now() - t_total_start
@@ -1894,14 +1990,20 @@ fn (p &Program) build_incremental_info(bi_path string, has_prev_bi bool, all_dia
 		if raw_deps.len == 0 {
 			continue
 		}
-		mut sorted_deps := raw_deps.clone()
-		sorted_deps.sort()
-		mut deduped := []emit.BuildInfoFileId{cap: sorted_deps.len}
-		mut prev := u32(0)
-		for d_id in sorted_deps {
-			if d_id != prev && d_id != fid {
-				deduped << emit.BuildInfoFileId(d_id)
-				prev = d_id
+		mut deduped := []emit.BuildInfoFileId{cap: raw_deps.len}
+		if raw_deps.len == 1 {
+			if raw_deps[0] != fid {
+				deduped << emit.BuildInfoFileId(raw_deps[0])
+			}
+		} else {
+			mut sorted_deps := raw_deps.clone()
+			sorted_deps.sort()
+			mut prev := u32(0)
+			for d_id in sorted_deps {
+				if d_id != prev && d_id != fid {
+					deduped << emit.BuildInfoFileId(d_id)
+					prev = d_id
+				}
 			}
 		}
 		if deduped.len == 0 {
@@ -1995,12 +2097,11 @@ fn (p &Program) build_incremental_info(bi_path string, has_prev_bi bool, all_dia
 	}
 }
 
-fn (mut p Program) finalize_diagnostics(raw []diag.Diagnostic) {
+fn (mut p Program) finalize_diagnostics(mut sorted []diag.Diagnostic) {
 	mut file_order := map[u32]int{}
 	for i, sf in p.files {
 		file_order[u32(sf.file_id)] = i
 	}
-	mut sorted := raw.clone()
 	diag.sort_diagnostics(mut sorted, file_order)
 	// Linear-time deduplication over sorted diagnostics (duplicates are adjacent per (file_id, start))
 	mut out := []diag.Diagnostic{cap: sorted.len}

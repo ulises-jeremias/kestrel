@@ -713,3 +713,79 @@ fn test_cli_wave4_limits_fuzz_scenario_and_init_parity() {
 	assert idx_lib > idx_types
 	assert init_txt.contains('\n    "pretty": false,\n')
 }
+
+fn test_cli_wave5_dfs_package_order_and_tsbuildinfo_list_emitted() {
+	tmp := make_tmp_dir('wave5_cli_prog')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. Deterministic post-order DFS PackageId deduplication:
+	// a.ts (first root) -> pkg-a (hop 1) -> shared@1.0.0 (hop 2) must win over
+	// b.ts (second root) -> shared@1.0.0 (hop 1)
+	proj := fs.combine_paths(tmp, 'dfs_pkg')
+	shared_a := fs.combine_paths(proj, 'node_modules/pkg-a/node_modules/shared')
+	pkg_a := fs.combine_paths(proj, 'node_modules/pkg-a')
+	shared_b := fs.combine_paths(proj, 'node_modules/shared')
+	os.mkdir_all(shared_a) or { panic(err) }
+	os.mkdir_all(pkg_a) or { panic(err) }
+	os.mkdir_all(shared_b) or { panic(err) }
+	os.write_file(fs.combine_paths(shared_a, 'package.json'), '{"name":"shared","version":"1.0.0","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(shared_a, 'index.d.ts'), 'export declare const s: number;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(pkg_a, 'package.json'), '{"name":"pkg-a","version":"1.0.0","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(pkg_a, 'index.d.ts'), 'export { s } from "shared";\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(shared_b, 'package.json'), '{"name":"shared","version":"1.0.0","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(shared_b, 'index.d.ts'), 'export declare const s: number;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(proj, 'a.ts'), 'import { s } from "pkg-a";\nexport const x: number = s;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(proj, 'b.ts'), 'import { s } from "shared";\nexport const y: number = s;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(proj, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "files": ["a.ts", "b.ts"]
+}') or { panic(err) }
+
+	c_dfs, out_dfs, _ := run_cli_mem(['kestrel', '-p', proj, '--listFilesOnly', '--pretty', 'false'],
+		proj)
+	assert c_dfs == 0
+	assert out_dfs.contains('pkg-a/node_modules/shared/index.d.ts')
+	assert !out_dfs.contains('dfs_pkg/node_modules/shared/index.d.ts')
+
+	// 2. --listEmittedFiles reports TSFILE for .tsbuildinfo
+	bi_dir := fs.combine_paths(tmp, 'bi_list')
+	os.mkdir_all(bi_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(bi_dir, 'a.ts'), 'export const a = 1;\n') or { panic(err) }
+	os.write_file(fs.combine_paths(bi_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "incremental": true,
+    "skipLibCheck": true,
+    "outDir": "dist"
+  },
+  "include": ["a.ts"]
+}') or { panic(err) }
+	c_bi, out_bi, _ := run_cli_mem(['kestrel', '-p', bi_dir, '--listEmittedFiles', '--pretty', 'false'],
+		bi_dir)
+	assert c_bi == 0
+	assert out_bi.contains('TSFILE: ')
+	assert out_bi.contains('dist/tsconfig.tsbuildinfo')
+}
