@@ -151,8 +151,13 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 			}
 		}
 		for e in nodes[i].parsed.errors {
-			graph_diags << e
-			if e.category == .error {
+			mut fixed_e := e
+			if fixed_e.start == 0 && fixed_e.length == 0
+				&& fixed_e.code in [u32(5083), 18003] {
+				fixed_e.file_name = ''
+			}
+			graph_diags << fixed_e
+			if fixed_e.category == .error {
 				nodes[i].has_errors = true
 			}
 		}
@@ -465,7 +470,27 @@ fn is_project_up_to_date(node &BuildProjectNode, fsys fs.VFS, cur_dir string) (b
 	}
 
 	// Check compiler options match
-	cur_opts := emit.compiler_options_to_build_info_map(&node.parsed.compiler_options)
+	bi_dir := fs.get_directory_path(bi_path)
+	case_sensitive := fsys.use_case_sensitive_file_names()
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: case_sensitive
+		current_directory: cur_dir
+	}
+	mut rel_opts := node.parsed.compiler_options.clone()
+	if rel_opts.out_dir != '' {
+		rel_opts.out_dir = rel_to_build_info(bi_dir, rel_opts.out_dir, cmp_opts)
+	}
+	if rel_opts.root_dir != '' {
+		rel_opts.root_dir = rel_to_build_info(bi_dir, rel_opts.root_dir, cmp_opts)
+	}
+	if rel_opts.declaration_dir != '' {
+		rel_opts.declaration_dir = rel_to_build_info(bi_dir, rel_opts.declaration_dir, cmp_opts)
+	}
+	if rel_opts.ts_build_info_file != '' {
+		rel_opts.ts_build_info_file = rel_to_build_info(bi_dir, rel_opts.ts_build_info_file,
+			cmp_opts)
+	}
+	cur_opts := emit.compiler_options_to_build_info_map(&rel_opts)
 	if cur_opts.len != bip.options.len {
 		return false, 'compiler options changed'
 	}
@@ -480,17 +505,22 @@ fn is_project_up_to_date(node &BuildProjectNode, fsys fs.VFS, cur_dir string) (b
 
 	// Verify file hashes match current files on disk (including imported upstream .d.ts)
 	mut stored_hashes := map[string]string{}
-	case_sensitive := fsys.use_case_sensitive_file_names()
 	for i, fname in bip.file_names {
 		if i < bip.file_infos.len {
-			canon := fs.get_canonical_file_name(fs.normalize_path(fname), case_sensitive)
+			is_lib_name := fs.get_base_file_name(fname).starts_with('lib.') && !fname.contains('/')
+			abs_fname := if is_lib_name {
+				fname
+			} else {
+				fs.get_normalized_absolute_path(fname, bi_dir)
+			}
+			canon := fs.get_canonical_file_name(fs.normalize_path(abs_fname), case_sensitive)
 			stored_hashes[canon] = bip.file_infos[i].version
-			if !fs.get_base_file_name(fname).starts_with('lib.') {
-				text := fsys.read_file(fname) or {
-					return false, "dependency file '${fname}' could not be read"
+			if !is_lib_name {
+				text := fsys.read_file(abs_fname) or {
+					return false, "dependency file '${abs_fname}' could not be read"
 				}
 				if emit.compute_content_hash(text) != bip.file_infos[i].version {
-					return false, "dependency file '${fname}' changed"
+					return false, "dependency file '${abs_fname}' changed"
 				}
 			}
 		}

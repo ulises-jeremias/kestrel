@@ -436,7 +436,7 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	assert out_5052.contains('tsconfig.json(3,5): error TS5052:')
 	assert os.exists(fs.combine_paths(cfg_dir, 'index.js'))
 
-	// 4. Syntactic parse error does NOT skip type checking (Types > 0 + semantic TS2322 still reported)
+	// 4. Syntactic parse error suppresses semantic & option diagnostics (matching TS7 GetDiagnosticsOfAnyProgram)
 	syn_dir := fs.combine_paths(tmp, 'syn_sem')
 	os.mkdir_all(syn_dir) or { panic(err) }
 	f_bad_syn := fs.combine_paths(syn_dir, 'a.ts')
@@ -447,9 +447,17 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 		'--skipLibCheck', '--extendedDiagnostics', '--pretty', 'false'], syn_dir)
 	assert c_ss == 2
 	assert out_ss.contains('error TS1109:')
-	assert out_ss.contains('error TS2322:')
-	assert out_ss.contains('Check time:')
-	assert !out_ss.contains('Types:               0\n')
+	assert !out_ss.contains('error TS2322:')
+	assert !out_ss.contains('Check time:')
+
+	// 4b. NUL-byte lexical error (TS1127) suppresses subsequent TS2322
+	f_nul := fs.combine_paths(syn_dir, 'nul.ts')
+	os.write_file(f_nul, 'export const a = 1;\x00export const b: number = "x";\n') or { panic(err) }
+	c_nul, out_nul, _ := run_cli_mem(['kestrel', f_nul, '--noEmit', '--skipLibCheck',
+		'--pretty', 'false'], syn_dir)
+	assert c_nul == 2
+	assert out_nul.contains('error TS1127:')
+	assert !out_nul.contains('error TS2322:')
 
 	// 5. Missing root file -> TS6053 + elaboration; extensionless -> TS6231 + elaboration
 	noext := fs.combine_paths(syn_dir, 'noext')
@@ -604,4 +612,104 @@ fn test_cli_wave3_nm_js_elision_pkg_dedup_jsx_runtime_and_tsbuildinfo() {
 	assert bi_txt.contains('"root":[')
 	assert bi_txt.contains('"fileIdsList":[')
 	assert bi_txt.contains('"referencedMap":[')
+	assert !bi_txt.contains('"semanticDiagnosticsPerFile"')
+	assert bi_txt.contains('"../a.ts"')
+}
+
+fn test_cli_wave4_limits_fuzz_scenario_and_init_parity() {
+	tmp := make_tmp_dir('wave4_cli_prog')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. Unreadable tsconfig.json -> unspanned TS5083 (no tsconfig.json(1,1): prefix)
+	ur_cfg_dir := fs.combine_paths(tmp, 'ur_cfg')
+	os.mkdir_all(ur_cfg_dir) or { panic(err) }
+	ur_cfg_path := fs.combine_paths(ur_cfg_dir, 'tsconfig.json')
+	os.write_file(ur_cfg_path, '{}') or { panic(err) }
+	os.chmod(ur_cfg_path, 0o000) or { panic(err) }
+	c_ur_cfg, out_ur_cfg, _ := run_cli_mem(['kestrel', '-p', '.', '--noEmit', '--pretty', 'false'],
+		ur_cfg_dir)
+	os.chmod(ur_cfg_path, 0o644) or {}
+	assert c_ur_cfg == 2
+	assert out_ur_cfg.starts_with('error TS5083:')
+	assert !out_ur_cfg.contains('tsconfig.json(1,1):')
+
+	// 2. Folder named a.ts passed as source -> TS6053 (not TS6231)
+	dir_src := fs.combine_paths(tmp, 'dir_src')
+	os.mkdir_all(fs.combine_paths(dir_src, 'a.ts')) or { panic(err) }
+	c_ds, out_ds, _ := run_cli_mem(['kestrel', 'a.ts', '--noEmit', '--pretty', 'false'],
+		dir_src)
+	assert c_ds == 2
+	assert out_ds.contains("error TS6053: File 'a.ts' not found.")
+	assert out_ds.contains('Root file specified for compilation')
+
+	// 3. Fuzz TS5011 when --outDir is passed on CLI -> span on "compilerOptions" (2,3)
+	fuzz_dir := fs.combine_paths(tmp, 'fuzz_5011')
+	os.mkdir_all(fs.combine_paths(fuzz_dir, 'src')) or { panic(err) }
+	os.write_file(fs.combine_paths(fuzz_dir, 'tsconfig.json'), '{\n  "compilerOptions": {\n    "target": "es2022"\n  }\n}\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(fuzz_dir, 'src/a.ts'), 'export const a = 1;\n') or {
+		panic(err)
+	}
+	c_5011, out_5011, _ := run_cli_mem(['kestrel', '-p', 'tsconfig.json', '--outDir', 'dist',
+		'--skipLibCheck', '--pretty', 'false'], fuzz_dir)
+	assert c_5011 == 2
+	assert out_5011.contains('tsconfig.json(2,3): error TS5011:')
+
+	// 4. Inherited baseUrl -> unspanned TS5102 (no tsconfig.json(1,1): prefix)
+	inh_dir := fs.combine_paths(tmp, 'inh_baseurl')
+	os.mkdir_all(inh_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(inh_dir, 'base.json'), '{"compilerOptions":{"baseUrl":"."}}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(inh_dir, 'tsconfig.json'), '{"extends":"./base.json"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(inh_dir, 'a.ts'), 'export const a = 1;\n') or { panic(err) }
+	c_inh, out_inh, _ := run_cli_mem(['kestrel', '--noEmit', '--skipLibCheck', '--pretty', 'false'],
+		inh_dir)
+	assert c_inh == 2
+	assert out_inh.starts_with("error TS5102: Option 'baseUrl' has been removed.")
+
+	// 5. "files" list missing file -> Part of 'files' list in tsconfig.json
+	files_dir := fs.combine_paths(tmp, 'files_list')
+	os.mkdir_all(files_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(files_dir, 'tsconfig.json'), '{"files":["./missing.ts"]}') or {
+		panic(err)
+	}
+	c_fl, out_fl, _ := run_cli_mem(['kestrel', '-p', 'tsconfig.json', '--pretty', 'false'],
+		files_dir)
+	assert c_fl == 2
+	assert out_fl.contains('error TS6053:')
+	assert out_fl.contains("Part of 'files' list in tsconfig.json")
+
+	// 6. Top-level compiler option -> emits JS with exit=2
+	tl_dir := fs.combine_paths(tmp, 'top_level_opt')
+	os.mkdir_all(tl_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(tl_dir, 'tsconfig.json'), '{ "target": "es2022" }') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tl_dir, 'index.ts'), 'export const a = 1;\n') or {
+		panic(err)
+	}
+	c_tl, out_tl, _ := run_cli_mem(['kestrel', '--skipLibCheck', '--pretty', 'false'],
+		tl_dir)
+	assert c_tl == 2
+	assert out_tl.contains('error TS6258:')
+	assert os.exists(fs.combine_paths(tl_dir, 'index.js'))
+
+	// 7. --init with --lib and --pretty false matches tsc layout
+	init_dir := fs.combine_paths(tmp, 'init_flags')
+	os.mkdir_all(init_dir) or { panic(err) }
+	c_init, _, _ := run_cli_mem(['kestrel', '--init', '--lib', 'es5,es2015.core', '--pretty', 'false'],
+		init_dir)
+	assert c_init == 0
+	init_txt := os.read_file(fs.combine_paths(init_dir, 'tsconfig.json')) or { panic(err) }
+	idx_types := init_txt.index('"types": [],') or { -1 }
+	idx_lib := init_txt.index('"lib": ["es5", "es2015.core"],') or { -1 }
+	assert idx_types > 0
+	assert idx_lib > idx_types
+	assert init_txt.contains('\n    "pretty": false,\n')
 }
