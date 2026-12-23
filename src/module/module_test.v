@@ -676,3 +676,24 @@ fn test_ts6046_lib_valid_keys_matches_lib_map() {
 		&& it.message.contains(keys_str))
 }
 
+fn test_bundler_ignores_package_json_module_field_prefers_root_index_dts() {
+	mut vfs := make_test_vfs('/popper')
+	vfs.set_overlay('/popper/src/app.ts', 'import { createPopper } from "@popperjs/core";',
+		1)
+	vfs.set_overlay('/popper/node_modules/@popperjs/core/package.json', '{"name":"@popperjs/core","main":"dist/cjs/popper.js","module":"lib/index.js"}',
+		1)
+	vfs.set_overlay('/popper/node_modules/@popperjs/core/index.d.ts', 'export * from "./lib";',
+		1)
+	vfs.set_overlay('/popper/node_modules/@popperjs/core/lib/index.d.ts', 'export declare function createPopper(): void;',
+		1)
+
+	mut resolver := new_module_resolver(vfs, '/popper', CompilerOptions{
+		module: .preserve
+		module_resolution: .bundler
+	})
+	res, _ := resolver.resolve_module_name('@popperjs/core', '/popper/src/app.ts', .esnext,
+		none)
+	assert res.is_resolved()
+	assert res.resolved_file_name == '/popper/node_modules/@popperjs/core/index.d.ts'
+}
+
