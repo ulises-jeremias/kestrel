@@ -197,7 +197,6 @@ fn test_deep_nesting_2000_and_paren_arrow_cache() {
 	cases := [
 		'['.repeat(depth) + '0' + ']'.repeat(depth) + ';',
 		'{'.repeat(depth) + 'const x = 1;' + '}'.repeat(depth),
-		'if (true) '.repeat(depth) + ';',
 		'('.repeat(depth) + '1' + ')'.repeat(depth) + ';',
 		'f' + '()'.repeat(depth) + ';',
 		'type T = ' + '1 extends 2 ? 3 : '.repeat(depth) + '4;',
@@ -211,6 +210,23 @@ fn test_deep_nesting_2000_and_paren_arrow_cache() {
 		assert sf.parse_diagnostics.len == 0
 		sf.free()
 	}
+
+	// Empty if body emits TS1313 at depth 2000 without TS2859
+	mut sf_if := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'deep_if.ts'
+		path: 'deep_if.ts'
+	}, 'if (true) '.repeat(depth) + ';', .ts)
+	assert sf_if.parse_diagnostics.len == 1
+	assert sf_if.parse_diagnostics[0].code == 1313
+	sf_if.free()
+
+	// Unclosed type arguments (deep/open-types) parses in linear time without hang
+	mut sf_open := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'open_types.ts'
+		path: 'open_types.ts'
+	}, 'type A = ' + 'A<'.repeat(depth), .ts)
+	assert sf_open.parse_diagnostics.len > 0
+	sf_open.free()
 }
 
 fn test_parser_p1_corpus_fixes() {
@@ -289,4 +305,112 @@ fn test_parser_p1_corpus_fixes() {
 	}, 'declare function fn1({}?: { x: string }): void;\ntype T1 = ({}?: { x: string }) => void;\ntype T2 = ([]?: [string]) => void;', .ts)
 	assert sf8.parse_diagnostics.len == 0
 	sf8.free()
+}
+
+fn test_parser_wave2_11_repo_fixes() {
+	// 1. Contextual `type` / `module` inside expressions & statements
+	mut sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ctx_kw.tsx'
+		path: 'ctx_kw.tsx'
+	}, 'type = "video";\nmodule.hot.accept(() => {});\nmodule.exports = { ok: true };\nlet of = 1;', .tsx)
+	assert sf1.parse_diagnostics.len == 0
+	sf1.free()
+
+	// 2. Reserved keywords as object property keys, class/interface methods, and ambient namespace vars
+	mut sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'kw_members.d.ts'
+		path: 'kw_members.d.ts'
+	}, 'declare namespace e {\n  var static: number;\n}\ninterface C {\n  export(options: string): void;\n}\nexport as namespace MyLib;', .ts)
+	assert sf2.parse_diagnostics.len == 0
+	sf2.free()
+
+	mut sf2b := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'kw_obj.ts'
+		path: 'kw_obj.ts'
+	}, 'const o = { url: "x", export: 1, static: 2 };\nclass R { async export(m: string) {} }', .ts)
+	assert sf2b.parse_diagnostics.len == 0
+	sf2b.free()
+
+	// 3. `readonly [key: string | number]` index signature vs mapped type
+	mut sf3 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'idx_sig.ts'
+		path: 'idx_sig.ts'
+	}, 'type JsonObject = { readonly [key: string | number]: unknown; [key: symbol]: never; };\ntype M<T> = { readonly [K in keyof T]: T[K] };', .ts)
+	assert sf3.parse_diagnostics.len == 0
+	sf3.free()
+
+	// 4. Parenthesized generic arrow types inside conditional `extends`
+	mut sf4 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'cond_arrow.ts'
+		path: 'cond_arrow.ts'
+	}, 'type Eq<X, Y> = (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;', .ts)
+	assert sf4.parse_diagnostics.len == 0
+	sf4.free()
+
+	// 5. Optional class methods & optional generic computed methods
+	mut sf5 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'opt_methods.ts'
+		path: 'opt_methods.ts'
+	}, 'class W {\n  getDragLabel?(a: string[]): string | undefined { return a[0]; }\n  [Symbol.iterator]?<K>(x: K): void {}\n}', .ts)
+	assert sf5.parse_diagnostics.len == 0
+	sf5.free()
+
+	// 6. Nested `global { ... }` inside ambient modules
+	mut sf6 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'buf.d.ts'
+		path: 'buf.d.ts'
+	}, 'declare module "buffer" {\n  global {\n    interface BufferConstructor { ok: true; }\n  }\n}', .ts)
+	assert sf6.parse_diagnostics.len == 0
+	sf6.free()
+
+	// 7. Tagged template raw escapes (`String.raw`) vs untagged invalid escape (TS1125)
+	mut sf7 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'raw_tpl.ts'
+		path: 'raw_tpl.ts'
+	}, 'const p = String.raw`C:\\Users\\a\\.t3\\x\\prompt.md`;\nconst bad = `C:\\Users\\x`;', .ts)
+	assert sf7.parse_diagnostics.len == 1
+	assert sf7.parse_diagnostics[0].code == 1125
+	sf7.free()
+
+	// 8. Multi-line comma-separated variable declarations & TS1385 / TS1434
+	mut sf8 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'vars_union.ts'
+		path: 'vars_union.ts'
+	}, 'const a: string[] = [],\n  b: string[] = [];\ntype U = number | () => void;\ng.2n;', .ts)
+	assert sf8.parse_diagnostics.len == 3
+	assert sf8.parse_diagnostics[0].code == 1385
+	assert sf8.parse_diagnostics[1].code == 1353
+	assert sf8.parse_diagnostics[2].code == 1434
+	sf8.free()
+
+	// 9. Nested `<<` in type arguments & `export default (): T => ...`
+	mut sf9 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'nested_targs.ts'
+		path: 'nested_targs.ts'
+	}, 'export declare const mk: <R>() => Effect<<XE>(e: XE) => R>;\nexport default (): number => 1;', .ts)
+	assert sf9.parse_diagnostics.len == 0
+	sf9.free()
+
+	// 10. Shorthand ambient module without `{ ... }` & `override` as parameter name
+	mut sf10 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'shorthand_override.ts'
+		path: 'shorthand_override.ts'
+	}, 'declare module "next/devtools"\ndeclare module "next/webpack" {}\nconst f = (override) => override;\nfunction g(a: number, override: string) { return override; }', .ts)
+	assert sf10.parse_diagnostics.len == 0
+	sf10.free()
+
+	// 11. JSX `>=` child text rescan & function-type angle-bracket type assertion
+	mut sf11_jsx := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'jsx_eq.tsx'
+		path: 'jsx_eq.tsx'
+	}, 'const x = <Text monospace>=</Text>;', .tsx)
+	assert sf11_jsx.parse_diagnostics.len == 0
+	sf11_jsx.free()
+
+	mut sf11_cast := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'fn_cast.ts'
+		path: 'fn_cast.ts'
+	}, 'const s = JSON.stringify(obj, <(key: string, value: any) => any>replacer);', .ts)
+	assert sf11_cast.parse_diagnostics.len == 0
+	sf11_cast.free()
 }

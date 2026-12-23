@@ -14,8 +14,10 @@ fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment(in_child
 	tag_name := p.parse_jsx_element_name()
 	targs := p.try_parse_type_arguments()
 	attrs := p.parse_jsx_attributes()
+	p.jsx_re_scan_greater_token()
 	if p.token == .slash_token {
 		p.next_token()
+		p.jsx_re_scan_greater_token()
 		end := i32(p.sc.token_end())
 		if in_children {
 			if p.token != .greater_than_token {
@@ -127,7 +129,11 @@ fn (mut p Parser) parse_jsx_element_name() mem.NodeId {
 fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 	pos := p.node_pos()
 	mut props := []mem.NodeId{}
-	for p.token != .greater_than_token && p.token != .slash_token && p.token != .end_of_file {
+	for {
+		p.jsx_re_scan_greater_token()
+		if p.token == .greater_than_token || p.token == .slash_token || p.token == .end_of_file {
+			break
+		}
 		before := p.sc.token_start()
 		if p.token == .open_brace_token {
 			apos := p.node_pos()
@@ -268,6 +274,7 @@ fn (mut p Parser) parse_jsx_closing_element(in_children bool) (mem.NodeId, i32) 
 		p.parse_error_at_current_token(1005, '</')
 	}
 	tag_name := p.parse_jsx_element_name()
+	p.jsx_re_scan_greater_token()
 	end := i32(p.sc.token_end())
 	if in_children {
 		if p.token != .greater_than_token {
@@ -281,4 +288,14 @@ fn (mut p Parser) parse_jsx_closing_element(in_children bool) (mem.NodeId, i32) 
 	p.factory.set_parent_if_needed(tag_name, id)
 	node := if in_children { p.finish_node_with_end(id, pos, end) } else { p.finish_node(id, pos) }
 	return node, end
+}
+
+@[inline]
+fn (mut p Parser) jsx_re_scan_greater_token() {
+	if p.token == .greater_than_equals_token || p.token == .greater_than_greater_than_token
+		|| p.token == .greater_than_greater_than_greater_than_token
+		|| p.token == .greater_than_greater_than_equals_token
+		|| p.token == .greater_than_greater_than_greater_than_equals_token {
+		p.re_scan_greater_token()
+	}
 }

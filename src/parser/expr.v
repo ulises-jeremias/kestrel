@@ -398,17 +398,23 @@ fn (mut p Parser) try_parse_call_type_arguments() ?mem.NodeListId {
 		|| (p.token != .less_than_token && p.token != .less_than_less_than_token) {
 		return none
 	}
+	start_pos := p.sc.token_start()
+	if start_pos in p.not_type_arguments {
+		return none
+	}
 	snap := p.save_snapshot()
 	if p.token == .less_than_less_than_token {
 		p.re_scan_less_than_token()
 	}
 	if p.token != .less_than_token {
 		p.restore_snapshot(snap)
+		p.not_type_arguments[start_pos] = true
 		return none
 	}
 	targs := p.parse_type_arguments()
 	if p.diagnostics.len > snap.diag_len || !p.can_follow_type_arguments_in_expression() {
 		p.restore_snapshot(snap)
+		p.not_type_arguments[start_pos] = true
 		return none
 	}
 	return targs
@@ -545,8 +551,14 @@ fn parse_argument_cb(mut p Parser) mem.NodeId {
 
 fn (mut p Parser) parse_primary_expression() mem.NodeId {
 	match p.token {
-		.numeric_literal, .big_int_literal, .string_literal, .no_substitution_template_literal {
+		.numeric_literal, .big_int_literal, .string_literal {
 			return p.parse_literal_node(p.token)
+		}
+		.no_substitution_template_literal {
+			if (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
+				p.re_scan_template_token(false)
+			}
+			return p.parse_literal_node(.no_substitution_template_literal)
 		}
 		.this_keyword, .super_keyword, .null_keyword, .true_keyword, .false_keyword {
 			return p.parse_token_node()
@@ -667,7 +679,18 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 		p.factory.set_parent_if_needed(expr, id)
 		return p.finish_node(id, pos)
 	}
-	mods := p.parse_modifiers(false, true)
+	mut mods := mem.nil_node_list_id
+	if p.token == .async_keyword && p.look_ahead_bool(fn (mut p Parser) bool {
+		nt := p.next_token()
+		return !p.sc.has_preceding_line_break()
+			&& (nt == .asterisk_token || p.is_start_of_property_name())
+			&& nt != .colon_token && nt != .open_paren_token && nt != .comma_token
+			&& nt != .close_brace_token && nt != .equals_token && nt != .semicolon_token
+	}) {
+		mpos := p.node_pos()
+		mtok := p.parse_token_node()
+		mods = p.factory.new_modifier_list([mtok], mpos, i32(p.sc.token_full_start()))
+	}
 	asterisk := p.parse_optional_token(.asterisk_token)
 	if asterisk == mem.nil_node_id && (p.token == .get_keyword || p.token == .set_keyword)
 		&& p.look_ahead_bool(fn (mut p Parser) bool {
@@ -731,6 +754,9 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 
 fn (mut p Parser) parse_template_literal(is_tagged bool) mem.NodeId {
 	if p.token == .no_substitution_template_literal {
+		if !is_tagged && (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
+			p.re_scan_template_token(false)
+		}
 		return p.parse_literal_node(.no_substitution_template_literal)
 	}
 	return p.parse_template_expression(is_tagged)
@@ -738,6 +764,9 @@ fn (mut p Parser) parse_template_literal(is_tagged bool) mem.NodeId {
 
 fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 	pos := p.node_pos()
+	if !is_tagged && (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
+		p.re_scan_template_token(false)
+	}
 	head := p.parse_literal_node(.template_head)
 	mut spans := []mem.NodeId{}
 	spans_pos := p.node_pos()
@@ -862,7 +891,11 @@ fn (mut p Parser) is_arrow_function() bool {
 						return false
 					}
 				}
+				prev_diags := p.diagnostics.len
 				p.try_parse_type_parameters()
+				if p.diagnostics.len > prev_diags {
+					return false
+				}
 			}
 			if p.token != .open_paren_token {
 				return false
@@ -886,7 +919,11 @@ fn (mut p Parser) is_arrow_function_after_async() bool {
 		return p.next_token() == .equals_greater_than_token && !p.sc.has_preceding_line_break()
 	}
 	if p.token == .less_than_token {
+		prev_diags := p.diagnostics.len
 		p.try_parse_type_parameters()
+		if p.diagnostics.len > prev_diags {
+			return false
+		}
 	}
 	if p.token != .open_paren_token {
 		return false

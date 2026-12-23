@@ -80,6 +80,7 @@ pub mut:
 	export_statements          int
 	has_arguments_identifier   bool
 	not_parenthesized_arrow    map[int]bool
+	not_type_arguments         map[int]bool
 	parse_depth                int
 	cancel_token               &mem.CancelToken = unsafe { nil }
 	cancelled                  bool
@@ -519,8 +520,11 @@ fn (mut p Parser) parse_semicolon() bool {
 
 fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 	pos := p.node_pos()
-	if p.token == .identifier || ast.is_contextual_keyword_kind(p.token) {
-		atom := p.sc.token_atom()
+	if p.is_identifier() {
+		mut atom := p.sc.token_atom()
+		if atom == mem.empty_atom_id {
+			atom = p.tree.intern_atom(ast.token_to_string(p.token))
+		}
 		txt := p.sc.token_value()
 		p.identifier_count++
 		if atom != mem.empty_atom_id {
@@ -586,13 +590,14 @@ fn (p &Parser) is_identifier() bool {
 	if p.token == .identifier {
 		return true
 	}
-	if p.token == .yield_keyword && !p.in_context(ast.nf_yield_context) {
-		return !p.is_strict_context()
+	if p.token == .yield_keyword && p.in_context(ast.nf_yield_context) {
+		return false
 	}
-	if p.token == .await_keyword && !p.in_context(ast.nf_await_context) {
-		return true
+	if p.token == .await_keyword && p.in_context(ast.nf_await_context) {
+		return false
 	}
 	return ast.is_contextual_keyword_kind(p.token)
+		|| ast.is_strict_mode_reserved_word_kind(p.token)
 }
 
 @[inline]
@@ -743,7 +748,9 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 	pos := p.node_pos()
 	saved := p.parsing_contexts
 	p.set_parsing_context(ctx, true)
-	mut nodes := []mem.NodeId{}
+	mut small := [8]mem.NodeId{}
+	mut count := 0
+	mut overflow := []mem.NodeId{}
 	for !p.is_list_terminator(ctx) {
 		if p.cancelled {
 			break
@@ -752,7 +759,18 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 			before := p.sc.token_start()
 			elem := parse_elem(mut p)
 			if elem != mem.nil_node_id {
-				nodes << elem
+				if count < 8 {
+					small[count] = elem
+				} else {
+					if overflow.len == 0 {
+						overflow = []mem.NodeId{cap: 16}
+						for k in 0 .. 8 {
+							overflow << small[k]
+						}
+					}
+					overflow << elem
+				}
+				count++
 			}
 			if p.sc.token_start() == before && !p.is_list_terminator(ctx) {
 				p.next_token()
@@ -765,31 +783,81 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 	}
 	p.parsing_contexts = saved
 	end := i32(p.sc.token_full_start())
-	return p.factory.new_node_list(nodes, pos, if end < pos { pos } else { end })
+	eff_end := if end < pos { pos } else { end }
+	if count == 0 {
+		return p.factory.new_node_list([]mem.NodeId{}, pos, eff_end)
+	}
+	if count <= 8 {
+		return p.factory.new_node_list(small[..count], pos, eff_end)
+	}
+	return p.factory.new_node_list(overflow, pos, eff_end)
+}
+
+@[inline]
+fn (p &Parser) is_variable_decl_list_terminator(count int, after_comma bool) bool {
+	if p.token == .end_of_file || p.token == .semicolon_token || p.token == .close_brace_token {
+		return true
+	}
+	if after_comma || count == 0 {
+		return false
+	}
+	if p.can_parse_semicolon() || p.token == .equals_greater_than_token {
+		return true
+	}
+	return p.in_context(ast.nf_disallow_in_context)
+		&& (p.token == .in_keyword || p.token == .of_keyword)
 }
 
 fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.NodeId, consider_semicolon_recovery bool) mem.NodeListId {
 	pos := p.node_pos()
 	saved := p.parsing_contexts
 	p.set_parsing_context(ctx, true)
-	mut nodes := []mem.NodeId{}
+	mut small := [8]mem.NodeId{}
+	mut count := 0
+	mut overflow := []mem.NodeId{}
 	mut comma_start := -1
+	mut after_comma := false
+	is_var_decls := ctx == .variable_declarations
 	for {
-		if p.cancelled || p.is_list_terminator(ctx) {
+		if p.cancelled {
+			break
+		}
+		if is_var_decls {
+			if p.is_variable_decl_list_terminator(count, after_comma) {
+				break
+			}
+		} else if p.is_list_terminator(ctx) {
 			break
 		}
 		if p.is_list_element(ctx, false) {
 			before := p.sc.token_start()
 			elem := parse_elem(mut p)
+			after_comma = false
 			if elem != mem.nil_node_id {
-				nodes << elem
+				if count < 8 {
+					small[count] = elem
+				} else {
+					if overflow.len == 0 {
+						overflow = []mem.NodeId{cap: 16}
+						for k in 0 .. 8 {
+							overflow << small[k]
+						}
+					}
+					overflow << elem
+				}
+				count++
 			}
 			if p.token == .comma_token {
 				comma_start = p.sc.token_start()
 				p.next_token()
+				after_comma = true
 				continue
 			}
-			if p.is_list_terminator(ctx) {
+			if is_var_decls {
+				if p.is_variable_decl_list_terminator(count, false) {
+					break
+				}
+			} else if p.is_list_terminator(ctx) {
 				break
 			}
 			if consider_semicolon_recovery && p.token == .semicolon_token
@@ -804,6 +872,7 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 			}
 			continue
 		}
+		after_comma = false
 		if p.abort_parsing_list_or_move_to_next_token(ctx) {
 			break
 		}
@@ -811,7 +880,14 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 	_ = comma_start
 	p.parsing_contexts = saved
 	end := i32(p.sc.token_full_start())
-	return p.factory.new_node_list(nodes, pos, if end < pos { pos } else { end })
+	eff_end := if end < pos { pos } else { end }
+	if count == 0 {
+		return p.factory.new_node_list([]mem.NodeId{}, pos, eff_end)
+	}
+	if count <= 8 {
+		return p.factory.new_node_list(small[..count], pos, eff_end)
+	}
+	return p.factory.new_node_list(overflow, pos, eff_end)
 }
 
 fn (mut p Parser) abort_parsing_list_or_move_to_next_token(ctx ParsingContext) bool {

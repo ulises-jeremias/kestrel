@@ -4,6 +4,7 @@ import ast
 import diag
 import mem
 import strconv
+import sync
 
 pub type ErrorCallback = fn (code u32, start int, length int, args []string)
 
@@ -44,9 +45,98 @@ pub mut:
 	state            ScannerState
 }
 
+struct PooledNameCache {
+mut:
+	cache       mem.NameCache
+	atoms_ptr   u64
+	min_count   int
+	sample_atom mem.AtomId
+	sample_text string
+}
+
+struct NameCachePool {
+mut:
+	mu    sync.Mutex
+	items []PooledNameCache
+}
+
+const max_pooled_name_caches = 64
+const g_name_cache_pool = &NameCachePool{}
+
+fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
+	aptr := u64(voidptr(atoms))
+	mut pool := unsafe { g_name_cache_pool }
+	pool.mu.@lock()
+	if pool.items.len > 0 {
+		// Prefer a cache already warmed for the same AtomTable.
+		mut match_idx := pool.items.len - 1
+		for i := pool.items.len - 1; i >= 0; i-- {
+			if pool.items[i].atoms_ptr == aptr {
+				match_idx = i
+				break
+			}
+		}
+		mut entry := pool.items[match_idx]
+		if match_idx != pool.items.len - 1 {
+			pool.items[match_idx] = pool.items[pool.items.len - 1]
+		}
+		pool.items.delete_last()
+		pool.mu.unlock()
+		acount := atoms.count()
+		is_warm := entry.atoms_ptr == aptr && entry.sample_atom != mem.empty_atom_id
+			&& acount > 64 && acount >= entry.min_count
+			&& atoms.text(entry.sample_atom) == entry.sample_text
+		if !is_warm {
+			unsafe {
+				C.memset(entry.cache.short.data, 0, u64(entry.cache.short.len) * sizeof(mem.ShortNameSlot))
+				C.memset(entry.cache.long.data, 0, u64(entry.cache.long.len) * sizeof(mem.LongNameSlot))
+			}
+		}
+		return entry.cache
+	}
+	pool.mu.unlock()
+	return mem.new_name_cache()
+}
+
+fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
+	if nc.short.len == 0 || isnil(atoms) {
+		nc.free()
+		return
+	}
+	aptr := u64(voidptr(atoms))
+	acount := atoms.count()
+	mut sample_atom := mem.empty_atom_id
+	mut sample_text := ''
+	if acount > 64 {
+		for s in nc.short {
+			if s.atom != mem.empty_atom_id {
+				sample_atom = s.atom
+				sample_text = atoms.text(sample_atom).clone()
+				break
+			}
+		}
+	}
+	mut pool := unsafe { g_name_cache_pool }
+	pool.mu.@lock()
+	if pool.items.len < max_pooled_name_caches {
+		pool.items << PooledNameCache{
+			cache: nc
+			atoms_ptr: aptr
+			min_count: acount
+			sample_atom: sample_atom
+			sample_text: sample_text
+		}
+		pool.mu.unlock()
+		return
+	}
+	pool.mu.unlock()
+	nc.free()
+}
+
 pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_target ast.ScriptTarget, atoms &mem.AtomTable) Scanner {
 	owns := isnil(atoms)
 	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
+	nc := if owns { mem.new_name_cache() } else { acquire_name_cache(eff_atoms) }
 	return Scanner{
 		text: text
 		buf: unsafe { text.str.vbytes(text.len) }
@@ -56,7 +146,7 @@ pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_tar
 		skip_trivia: true
 		atoms: eff_atoms
 		owns_atoms: owns
-		name_cache: mem.new_name_cache()
+		name_cache: nc
 		state: ScannerState{}
 	}
 }
@@ -84,11 +174,15 @@ pub fn (mut s Scanner) reset_state(pos int) {
 }
 
 pub fn (mut s Scanner) free() {
-	s.name_cache.free()
-	if s.owns_atoms && !isnil(s.atoms) {
-		mut a := unsafe { s.atoms }
-		a.free()
-		s.atoms = unsafe { nil }
+	if s.owns_atoms {
+		s.name_cache.free()
+		if !isnil(s.atoms) {
+			mut a := unsafe { s.atoms }
+			a.free()
+			s.atoms = unsafe { nil }
+		}
+	} else {
+		release_name_cache(mut s.name_cache, s.atoms)
 	}
 }
 
@@ -334,7 +428,7 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				return .string_literal
 			}
 			`\`` {
-				return s.scan_template_and_set_token_value(false)
+				return s.scan_template_and_set_token_value(true)
 			}
 			`0` ... `9` {
 				return s.scan_number()
@@ -1722,6 +1816,7 @@ pub fn (mut s Scanner) re_scan_question_token() ast.SyntaxKind {
 @[direct_array_access]
 pub fn (mut s Scanner) re_scan_template_token(is_tagged bool) ast.SyntaxKind {
 	s.state.pos = s.state.token_start
+	s.state.token_flags &= ~(ast.tok_contains_invalid_escape | ast.tok_hex_escape | ast.tok_unicode_escape | ast.tok_extended_unicode_escape | ast.tok_unterminated)
 	return s.scan_template_and_set_token_value(is_tagged)
 }
 

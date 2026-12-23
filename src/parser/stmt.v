@@ -121,8 +121,8 @@ fn (mut p Parser) parse_statement() mem.NodeId {
 			res = p.parse_declaration()
 		}
 		.at_token, .const_keyword, .enum_keyword, .interface_keyword, .type_keyword,
-		.module_keyword, .namespace_keyword, .declare_keyword, .abstract_keyword,
-		.async_keyword {
+		.module_keyword, .namespace_keyword, .global_keyword, .declare_keyword,
+		.abstract_keyword, .async_keyword {
 			if p.is_start_of_declaration() {
 				res = p.parse_declaration()
 			} else {
@@ -150,8 +150,7 @@ fn (mut p Parser) is_let_declaration() bool {
 	}
 	return p.look_ahead_bool(fn (mut p Parser) bool {
 		nt := p.next_token()
-		return nt == .identifier || nt == .open_brace_token || nt == .open_bracket_token
-			|| ast.is_contextual_keyword_kind(nt)
+		return nt == .open_brace_token || nt == .open_bracket_token || p.is_identifier()
 	})
 }
 
@@ -160,11 +159,11 @@ fn (mut p Parser) is_using_declaration() bool {
 		return false
 	}
 	return p.look_ahead_bool(fn (mut p Parser) bool {
-		nt := p.next_token()
+		_ = p.next_token()
 		if p.sc.has_preceding_line_break() {
 			return false
 		}
-		return nt == .identifier || ast.is_contextual_keyword_kind(nt)
+		return p.is_identifier()
 	})
 }
 
@@ -176,20 +175,24 @@ fn (mut p Parser) is_await_using_declaration() bool {
 		if p.next_token() != .using_keyword || p.sc.has_preceding_line_break() {
 			return false
 		}
-		nt := p.next_token()
+		_ = p.next_token()
 		if p.sc.has_preceding_line_break() {
 			return false
 		}
-		return nt == .identifier || ast.is_contextual_keyword_kind(nt)
+		return p.is_identifier()
 	})
 }
 
 fn (mut p Parser) is_start_of_declaration() bool {
 	return p.look_ahead_bool(fn (mut p Parser) bool {
+		mut has_modifiers := false
 		for p.token == .at_token {
 			p.parse_decorator()
+			has_modifiers = true
 		}
+		mut has_ambient_or_export := false
 		for ast.is_modifier_kind(p.token) {
+			has_modifiers = true
 			if p.token == .async_keyword {
 				nt := p.next_token()
 				if nt == .function_keyword && !p.sc.has_preceding_line_break() {
@@ -203,21 +206,39 @@ fn (mut p Parser) is_start_of_declaration() bool {
 			if p.token == .default_keyword {
 				return true
 			}
-			if p.token == .export_keyword || p.token == .declare_keyword
-				|| p.token == .abstract_keyword {
+			if p.token == .export_keyword || p.token == .declare_keyword {
+				has_ambient_or_export = true
 				p.next_token()
 				continue
 			}
 			p.next_token()
 		}
-		return match p.token {
-			.function_keyword, .class_keyword, .interface_keyword, .type_keyword, .enum_keyword,
-			.module_keyword, .namespace_keyword, .var_keyword, .let_keyword, .const_keyword,
-			.using_keyword, .import_keyword, .export_keyword, .global_keyword {
-				true
+		match p.token {
+			.function_keyword, .class_keyword, .enum_keyword, .var_keyword, .let_keyword,
+			.const_keyword, .using_keyword, .import_keyword, .export_keyword {
+				return true
+			}
+			.interface_keyword {
+				nt := p.next_token()
+				return has_modifiers || (!p.sc.has_preceding_line_break() && p.is_identifier()
+					&& nt != .unknown)
+			}
+			.type_keyword {
+				_ = p.next_token()
+				return has_modifiers || (!p.sc.has_preceding_line_break() && p.is_identifier())
+			}
+			.module_keyword, .namespace_keyword {
+				nt := p.next_token()
+				return has_modifiers || (!p.sc.has_preceding_line_break()
+					&& (nt == .string_literal || p.is_identifier()))
+			}
+			.global_keyword {
+				nt := p.next_token()
+				return has_ambient_or_export
+					|| (!p.sc.has_preceding_line_break() && nt == .open_brace_token)
 			}
 			else {
-				false
+				return false
 			}
 		}
 	})
@@ -264,13 +285,14 @@ fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_withou
 			// Only modifiers inside type parameter lists
 			break
 		}
-		// A modifier keyword followed by `:`, `(`, `<`, `?`, `=`, `;`, `,`, `}`, `!` is a member name, not a modifier.
-		if p.token != .export_keyword {
+		// Inside class/interface/parameter members, a modifier keyword followed by `:`, `(`, `<`, `?`, `=`, `;`, `,`, `}`, `)`, `!` is a member/param name, not a modifier.
+		if !stop_on_async_without_fn {
 			is_member_name := p.look_ahead_bool(fn (mut p Parser) bool {
 				nt := p.next_token()
 				return nt == .colon_token || nt == .open_paren_token || nt == .less_than_token
 					|| nt == .question_token || nt == .equals_token || nt == .semicolon_token
-					|| nt == .comma_token || nt == .close_brace_token || nt == .exclamation_token
+					|| nt == .comma_token || nt == .close_brace_token || nt == .close_paren_token
+					|| nt == .exclamation_token
 			})
 			if is_member_name {
 				break
@@ -452,6 +474,17 @@ fn (mut p Parser) parse_if_statement() mem.NodeId {
 	expr := p.parse_expression()
 	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
 	then_stmt := p.parse_statement()
+	if !p.is_js() && !p.is_declaration_file() && p.tree.kind(then_stmt) == .empty_statement {
+		mut s := int(p.tree.pos(then_stmt))
+		e := int(p.tree.end(then_stmt))
+		for s < e && (p.source_text[s] == ` ` || p.source_text[s] == `\t`
+			|| p.source_text[s] == `\n` || p.source_text[s] == `\r`) {
+			s++
+		}
+		if e > s {
+			p.parse_error_at_position(s, e - s, 1313)
+		}
+	}
 	else_stmt := if p.parse_optional(.else_keyword) {
 		p.parse_statement()
 	} else {
@@ -740,8 +773,33 @@ fn (mut p Parser) parse_expression_or_labeled_statement() mem.NodeId {
 		p.factory.set_parent_if_needed(stmt, id)
 		return p.finish_node(id, pos)
 	}
-	p.parse_semicolon()
+	p.parse_error_for_missing_semicolon(expr)
 	return p.finish_node(p.factory.new_expression_statement(expr, pos, pos, ast.nf_none), pos)
+}
+
+fn (mut p Parser) parse_error_for_missing_semicolon(expr mem.NodeId) {
+	if p.parse_optional(.semicolon_token) || p.can_parse_semicolon() {
+		return
+	}
+	if p.tree.kind(expr) == .identifier && p.tree.end(expr) > p.tree.pos(expr)
+		&& p.token != .unknown {
+		mut s := int(p.tree.pos(expr))
+		e := int(p.tree.end(expr))
+		for s < e && (p.source_text[s] == ` ` || p.source_text[s] == `\t`
+			|| p.source_text[s] == `\n` || p.source_text[s] == `\r`) {
+			s++
+		}
+		if e > s {
+			txt := p.source_text[s..e]
+			if txt == 'const' || txt == 'let' || txt == 'var' {
+				p.parse_error_at_position(s, e - s, 1435)
+				return
+			}
+			p.parse_error_at_position(s, e - s, 1434)
+			return
+		}
+	}
+	p.parse_semicolon()
 }
 
 // ── Functions, Classes, Interfaces, Type Aliases, Enums, Modules ──────────────
@@ -921,8 +979,12 @@ fn (mut p Parser) parse_class_member() mem.NodeId {
 		} else {
 			name := p.parse_property_name()
 			err_target = name
+			is_opt_method := p.token == .question_token && p.look_ahead_bool(fn (mut p Parser) bool {
+				nt := p.next_token()
+				return nt == .open_paren_token || nt == .less_than_token
+			})
 			if asterisk != mem.nil_node_id || p.token == .open_paren_token
-				|| p.token == .less_than_token {
+				|| p.token == .less_than_token || is_opt_method {
 				is_async := (mflags & ast.mf_async) != 0
 				is_gen := asterisk != mem.nil_node_id
 				qtok := p.parse_optional_token(.question_token)
@@ -1166,8 +1228,8 @@ fn (mut p Parser) parse_module_body(parent_pos i32, _flags ast.NodeFlags) mem.No
 		p.factory.set_parent_if_needed(body, id)
 		return p.finish_node(id, npos)
 	}
-	if p.token == .semicolon_token {
-		p.next_token()
+	if p.token != .open_brace_token && p.can_parse_semicolon() {
+		p.parse_optional(.semicolon_token)
 		return mem.nil_node_id
 	}
 	_ = parent_pos
@@ -1436,10 +1498,22 @@ fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) me
 		p.next_token() // namespace
 		name := p.parse_identifier()
 		p.parse_semicolon()
+		// Export keyword is consumed by the `export as namespace` form itself, not as a modifier on NamespaceExportDeclaration.
+		mut extra_mods := []mem.NodeId{}
+		for m in p.tree.list_slice(mods) {
+			if p.tree.kind(m) != .export_keyword {
+				extra_mods << m
+			}
+		}
+		ns_mods := if extra_mods.len > 0 {
+			p.factory.new_modifier_list(extra_mods, pos, pos)
+		} else {
+			mem.nil_node_list_id
+		}
 		id := p.factory.alloc(.namespace_export_declaration, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
+		p.tree.set_field(id, ast.slot_modifiers[..], u32(ns_mods))
 		p.tree.set_field(id, ast.slot_name[..], u32(name))
-		p.factory.set_list_parents(mods, id)
+		p.factory.set_list_parents(ns_mods, id)
 		p.factory.set_parent_if_needed(name, id)
 		return p.finish_node(id, pos)
 	}
