@@ -45,6 +45,7 @@ struct ParserSnapshot {
 	diag_len                 int
 	js_diag_len              int
 	jsdoc_diag_len           int
+	imports_len              int
 	has_parse_error          bool
 	identifier_count         int
 	has_arguments_identifier bool
@@ -225,6 +226,7 @@ fn (mut p Parser) save_snapshot() ParserSnapshot {
 		diag_len: p.diagnostics.len
 		js_diag_len: p.js_diagnostics.len
 		jsdoc_diag_len: p.jsdoc_diagnostics.len
+		imports_len: p.imports.len
 		has_parse_error: p.has_parse_error
 		identifier_count: p.identifier_count
 		has_arguments_identifier: p.has_arguments_identifier
@@ -232,6 +234,13 @@ fn (mut p Parser) save_snapshot() ParserSnapshot {
 }
 
 fn (mut p Parser) restore_snapshot(snap ParserSnapshot) {
+	p.restore_jsdoc_snapshot(snap)
+	if p.imports.len > snap.imports_len {
+		p.imports.trim(snap.imports_len)
+	}
+}
+
+fn (mut p Parser) restore_jsdoc_snapshot(snap ParserSnapshot) {
 	p.sc.rewind(snap.scanner_state)
 	p.token = snap.token
 	p.context_flags = snap.context_flags
@@ -785,10 +794,13 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 	end := i32(p.sc.token_full_start())
 	eff_end := if end < pos { pos } else { end }
 	if count == 0 {
-		return p.factory.new_node_list([]mem.NodeId{}, pos, eff_end)
+		return p.factory.new_empty_node_list(pos, eff_end)
+	}
+	if count == 1 {
+		return p.factory.new_node_list_1(small[0], pos, eff_end)
 	}
 	if count <= 8 {
-		return p.factory.new_node_list(small[..count], pos, eff_end)
+		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
 	}
 	return p.factory.new_node_list(overflow, pos, eff_end)
 }
@@ -882,10 +894,13 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 	end := i32(p.sc.token_full_start())
 	eff_end := if end < pos { pos } else { end }
 	if count == 0 {
-		return p.factory.new_node_list([]mem.NodeId{}, pos, eff_end)
+		return p.factory.new_empty_node_list(pos, eff_end)
+	}
+	if count == 1 {
+		return p.factory.new_node_list_1(small[0], pos, eff_end)
 	}
 	if count <= 8 {
-		return p.factory.new_node_list(small[..count], pos, eff_end)
+		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
 	}
 	return p.factory.new_node_list(overflow, pos, eff_end)
 }
@@ -921,7 +936,7 @@ fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
 			break
 		}
 		if k == .import_equals_declaration {
-			mref := p.tree.get_node_field(st, ast.slot_module_reference[..])
+			mref := p.tree.get_node_field_row(st, &ast.slot_module_reference)
 			if p.tree.kind(mref) == .external_module_reference {
 				ext_mod = st
 				break
@@ -975,7 +990,7 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 	mut stmts := mem.empty_node_list_id
 	mut eof := mem.nil_node_id
 	if p.token == .end_of_file {
-		stmts = p.factory.new_node_list([]mem.NodeId{}, pos, pos)
+		stmts = p.factory.new_empty_node_list(pos, pos)
 		eof = p.parse_token_node()
 	} else {
 		mut exprs := []mem.NodeId{}
@@ -1025,12 +1040,12 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 		}
 		if exprs.len > 1 {
 			list_id := p.factory.new_node_list(exprs, pos, i32(p.sc.token_full_start()))
-			p.tree.set_field(root_expr, ast.slot_elements[..], u32(list_id))
+			p.tree.set_field_row(root_expr, &ast.slot_elements, u32(list_id))
 			p.factory.set_list_parents(list_id, root_expr)
 		}
 		stmt := p.finish_node(p.factory.new_expression_statement(root_expr, pos, pos, ast.nf_none),
 			pos)
-		stmts = p.factory.new_node_list([stmt], pos, i32(p.sc.token_full_start()))
+		stmts = p.factory.new_node_list_1(stmt, pos, i32(p.sc.token_full_start()))
 		eof = p.parse_expected_token(.end_of_file)
 	}
 	sf_node := p.finish_node(p.factory.new_source_file(stmts, eof, pos, pos, ast.nf_json_file), pos)

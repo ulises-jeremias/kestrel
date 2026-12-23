@@ -34,7 +34,7 @@ fn test_ast_tree_slot_layout_and_typed_views() {
 	ret_type := f.new_token(.number_keyword, 25, 31, nf_none)
 	ret_expr := f.new_identifier_str('x', 41, 42, nf_none)
 	ret_stmt := f.alloc(.return_statement, nb_none, nf_none, 34, 43)
-	tree.set_field(ret_stmt, slot_expression[..], u32(ret_expr))
+	tree.set_field_row(ret_stmt, &slot_expression, u32(ret_expr))
 	f.set_parent_if_needed(ret_expr, ret_stmt)
 
 	stmts := f.new_node_list([ret_stmt], 34, 43)
@@ -91,6 +91,48 @@ fn test_ast_tree_slot_layout_and_typed_views() {
 	assert sf.as_function_decl(fn_decl).name == fn_name
 	assert sf.as_identifier(fn_name).text == 'foo'
 
+	// Verify walk_preorder and direct list_ptr / list_1 helpers
+	mut cnt := &WalkCounter{}
+	assert !walk_preorder(&sf.tree, sf_node, fn [mut cnt] (nid mem.NodeId) bool {
+		cnt.n++
+		return false
+	})
+	assert cnt.n == 11
+
 	sf.free()
+	atoms.free()
+}
+
+struct WalkCounter {
+mut:
+	n int
+}
+
+fn test_zero_alloc_list_and_row_helpers() {
+	mut atoms := mem.new_atom_table()
+	mut tree := new_ast_tree(64, atoms)
+	mut f := new_node_factory(&tree, true)
+
+	empty_id := f.new_empty_node_list(0, 0)
+	assert tree.list_len(empty_id) == 0
+
+	t1 := f.new_token(.export_keyword, 0, 6, nf_none)
+	one_id := f.new_modifier_list_1(t1, 0, 6)
+	assert tree.list_len(one_id) == 1
+	assert tree.list_at(one_id, 0) == t1
+	assert tree.list_modifier_flags(one_id) == mf_export
+
+	mut arr := [3]mem.NodeId{}
+	arr[0] = f.new_token(.public_keyword, 0, 6, nf_none)
+	arr[1] = f.new_token(.async_keyword, 7, 12, nf_none)
+	arr[2] = mem.nil_node_id
+	ptr_id := f.new_modifier_list_ptr(&arr[0], 2, 0, 12)
+	assert tree.list_len(ptr_id) == 2
+	assert tree.list_modifier_flags(ptr_id) == (mf_public | mf_async)
+
+	id_node := f.new_identifier_str('bar', 0, 3, nf_none)
+	assert tree.get_field_row(id_node, &slot_text) == u32(tree.identifier_atom(id_node))
+
+	tree.free()
 	atoms.free()
 }

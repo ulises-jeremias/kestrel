@@ -102,19 +102,45 @@ pub fn collect_children(tree &AstTree, node mem.NodeId) []mem.NodeId {
 }
 
 // count_subtree_nodes counts all nodes in the subtree rooted at node (inclusive).
+@[direct_array_access]
 pub fn count_subtree_nodes(tree &AstTree, node mem.NodeId) int {
 	if node == mem.nil_node_id {
 		return 0
 	}
 	mut total := 1
-	children := collect_children(tree, node)
-	for child in children {
-		total += count_subtree_nodes(tree, child)
+	cls := tree.class(node)
+	mut walk := class_walk[cls]
+	mut slot_idx := 0
+	for walk != 0 {
+		code := u8(walk & 0xf)
+		val := tree.slot(node, slot_idx)
+		if val != 0 {
+			if code == walk_node_list || code == walk_modifier_list || code == walk_parameters
+				|| code == walk_top_level_statements {
+				list_id := mem.NodeListId(val)
+				if list_id > mem.empty_node_list_id {
+					meta := tree.list_meta(list_id)
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for i in start .. end {
+						child := tree.list_nodes[i]
+						if child != mem.nil_node_id {
+							total += count_subtree_nodes(tree, child)
+						}
+					}
+				}
+			} else if code != walk_stop {
+				total += count_subtree_nodes(tree, mem.NodeId(val))
+			}
+		}
+		walk >>= 4
+		slot_idx++
 	}
 	return total
 }
 
 // walk_preorder traverses the subtree rooted at node in pre-order.
+@[direct_array_access]
 pub fn walk_preorder(tree &AstTree, node mem.NodeId, visit NodeVisitFn) bool {
 	if node == mem.nil_node_id {
 		return false
@@ -122,11 +148,35 @@ pub fn walk_preorder(tree &AstTree, node mem.NodeId, visit NodeVisitFn) bool {
 	if visit(node) {
 		return true
 	}
-	children := collect_children(tree, node)
-	for child in children {
-		if walk_preorder(tree, child, visit) {
-			return true
+	cls := tree.class(node)
+	mut walk := class_walk[cls]
+	mut slot_idx := 0
+	for walk != 0 {
+		code := u8(walk & 0xf)
+		val := tree.slot(node, slot_idx)
+		if val != 0 {
+			if code == walk_node_list || code == walk_modifier_list || code == walk_parameters
+				|| code == walk_top_level_statements {
+				list_id := mem.NodeListId(val)
+				if list_id > mem.empty_node_list_id {
+					meta := tree.list_meta(list_id)
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for i in start .. end {
+						child := tree.list_nodes[i]
+						if child != mem.nil_node_id && walk_preorder(tree, child, visit) {
+							return true
+						}
+					}
+				}
+			} else if code != walk_stop {
+				if walk_preorder(tree, mem.NodeId(val), visit) {
+					return true
+				}
+			}
 		}
+		walk >>= 4
+		slot_idx++
 	}
 	return false
 }

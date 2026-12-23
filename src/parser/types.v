@@ -98,9 +98,9 @@ fn (mut p Parser) parse_type_predicate() mem.NodeId {
 		type_node = p.parse_type()
 	}
 	id := p.factory.alloc(.type_predicate, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_asserts_modifier[..], u32(asserts_mod))
-	p.tree.set_field(id, ast.slot_parameter_name[..], u32(param_name))
-	p.tree.set_field(id, ast.slot_type[..], u32(type_node))
+	p.tree.set_field_row(id, &ast.slot_asserts_modifier, u32(asserts_mod))
+	p.tree.set_field_row(id, &ast.slot_parameter_name, u32(param_name))
+	p.tree.set_field_row(id, &ast.slot_type, u32(type_node))
 	p.factory.set_parent_if_needed(asserts_mod, id)
 	p.factory.set_parent_if_needed(param_name, id)
 	p.factory.set_parent_if_needed(type_node, id)
@@ -140,10 +140,10 @@ fn (mut p Parser) parse_conditional_type_rest(pos i32, check_type mem.NodeId) me
 	p.parse_expected(.colon_token)
 	false_type := p.parse_type()
 	id := p.factory.alloc(.conditional_type, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_check_type[..], u32(check_type))
-	p.tree.set_field(id, ast.slot_extends_type[..], u32(extends_type))
-	p.tree.set_field(id, ast.slot_true_type[..], u32(true_type))
-	p.tree.set_field(id, ast.slot_false_type[..], u32(false_type))
+	p.tree.set_field_row(id, &ast.slot_check_type, u32(check_type))
+	p.tree.set_field_row(id, &ast.slot_extends_type, u32(extends_type))
+	p.tree.set_field_row(id, &ast.slot_true_type, u32(true_type))
+	p.tree.set_field_row(id, &ast.slot_false_type, u32(false_type))
 	p.factory.set_parent_if_needed(check_type, id)
 	p.factory.set_parent_if_needed(extends_type, id)
 	p.factory.set_parent_if_needed(true_type, id)
@@ -154,13 +154,33 @@ fn (mut p Parser) parse_conditional_type_rest(pos i32, check_type mem.NodeId) me
 @[noinline]
 fn (mut p Parser) parse_union_or_intersection_tail(kind ast.SyntaxKind, sep ast.SyntaxKind, first mem.NodeId, pos i32, parse_constituent fn (mut Parser) mem.NodeId) mem.NodeId {
 	is_union := kind == .union_type
-	mut types := [first]
+	mut small := [8]mem.NodeId{}
+	small[0] = first
+	mut count := 1
+	mut overflow := []mem.NodeId{}
 	for p.parse_optional(sep) {
-		types << p.parse_union_or_intersection_constituent(is_union, parse_constituent)
+		item := p.parse_union_or_intersection_constituent(is_union, parse_constituent)
+		if count < 8 {
+			small[count] = item
+		} else {
+			if overflow.len == 0 {
+				overflow = []mem.NodeId{cap: 16}
+				for k in 0 .. 8 {
+					overflow << small[k]
+				}
+			}
+			overflow << item
+		}
+		count++
 	}
-	list_id := p.factory.new_node_list(types, pos, i32(p.sc.token_full_start()))
+	end_pos := i32(p.sc.token_full_start())
+	list_id := if count <= 8 {
+		p.factory.new_node_list_ptr(&small[0], count, pos, end_pos)
+	} else {
+		p.factory.new_node_list(overflow, pos, end_pos)
+	}
 	id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_types[..], u32(list_id))
+	p.tree.set_field_row(id, &ast.slot_types, u32(list_id))
 	p.factory.set_list_parents(list_id, id)
 	return p.finish_node(id, pos)
 }
@@ -195,15 +215,7 @@ fn (mut p Parser) parse_union_or_intersection_type(kind ast.SyntaxKind, sep ast.
 		parse_constituent(mut p)
 	}
 	if p.token == sep || has_leading {
-		mut types := [first]
-		for p.parse_optional(sep) {
-			types << p.parse_union_or_intersection_constituent(is_union, parse_constituent)
-		}
-		list_id := p.factory.new_node_list(types, pos, i32(p.sc.token_full_start()))
-		id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_types[..], u32(list_id))
-		p.factory.set_list_parents(list_id, id)
-		return p.finish_node(id, pos)
+		return p.parse_union_or_intersection_tail(kind, sep, first, pos, parse_constituent)
 	}
 	return first
 }
@@ -235,8 +247,8 @@ fn (mut p Parser) parse_type_operator_or_higher() mem.NodeId {
 		p.next_token()
 		t := p.parse_type_operator_or_higher()
 		id := p.factory.alloc(.type_operator, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_operator[..], u32(op))
-		p.tree.set_field(id, ast.slot_type[..], u32(t))
+		p.tree.set_field_row(id, &ast.slot_operator, u32(op))
+		p.tree.set_field_row(id, &ast.slot_type, u32(t))
 		p.factory.set_parent_if_needed(t, id)
 		return p.finish_node(id, pos)
 	}
@@ -244,7 +256,7 @@ fn (mut p Parser) parse_type_operator_or_higher() mem.NodeId {
 		p.next_token()
 		tparam := p.parse_infer_type_parameter()
 		id := p.factory.alloc(.infer_type, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_type_parameter[..], u32(tparam))
+		p.tree.set_field_row(id, &ast.slot_type_parameter, u32(tparam))
 		p.factory.set_parent_if_needed(tparam, id)
 		return p.finish_node(id, pos)
 	}
@@ -281,15 +293,15 @@ fn (mut p Parser) parse_array_or_indexed_access_type() mem.NodeId {
 		if p.token == .close_bracket_token {
 			p.next_token()
 			id := p.factory.alloc(.array_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_element_type[..], u32(t))
+			p.tree.set_field_row(id, &ast.slot_element_type, u32(t))
 			p.factory.set_parent_if_needed(t, id)
 			t = p.finish_node(id, pos)
 		} else {
 			idx_type := p.parse_type()
 			p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
 			id := p.factory.alloc(.indexed_access_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_object_type[..], u32(t))
-			p.tree.set_field(id, ast.slot_index_type[..], u32(idx_type))
+			p.tree.set_field_row(id, &ast.slot_object_type, u32(t))
+			p.tree.set_field_row(id, &ast.slot_index_type, u32(idx_type))
 			p.factory.set_parent_if_needed(t, id)
 			p.factory.set_parent_if_needed(idx_type, id)
 			t = p.finish_node(id, pos)
@@ -312,14 +324,14 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 		.null_keyword, .true_keyword, .false_keyword {
 			tok := p.parse_token_node()
 			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_literal[..], u32(tok))
+			p.tree.set_field_row(id, &ast.slot_literal, u32(tok))
 			p.factory.set_parent_if_needed(tok, id)
 			return p.finish_node(id, pos)
 		}
 		.string_literal, .numeric_literal, .big_int_literal {
 			lit := p.parse_literal_node(p.token)
 			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_literal[..], u32(lit))
+			p.tree.set_field_row(id, &ast.slot_literal, u32(lit))
 			p.factory.set_parent_if_needed(lit, id)
 			return p.finish_node(id, pos)
 		}
@@ -329,7 +341,7 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			}
 			lit := p.parse_literal_node(.no_substitution_template_literal)
 			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_literal[..], u32(lit))
+			p.tree.set_field_row(id, &ast.slot_literal, u32(lit))
 			p.factory.set_parent_if_needed(lit, id)
 			return p.finish_node(id, pos)
 		}
@@ -340,7 +352,7 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			pref := p.finish_node(p.factory.new_prefix_unary_expression(.minus_token, operand,
 				op_pos, op_pos, ast.nf_none), op_pos)
 			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_literal[..], u32(pref))
+			p.tree.set_field_row(id, &ast.slot_literal, u32(pref))
 			p.factory.set_parent_if_needed(pref, id)
 			return p.finish_node(id, pos)
 		}
@@ -361,7 +373,7 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			p.context_flags = saved_cond
 			p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
 			id := p.factory.alloc(.parenthesized_type, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field(id, ast.slot_type[..], u32(inner))
+			p.tree.set_field_row(id, &ast.slot_type, u32(inner))
 			p.factory.set_parent_if_needed(inner, id)
 			return p.finish_node(id, pos)
 		}
@@ -397,8 +409,8 @@ fn (mut p Parser) parse_type_reference() mem.NodeId {
 		mem.nil_node_list_id
 	}
 	id := p.factory.alloc(.type_reference, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_type_name[..], u32(type_name))
-	p.tree.set_field(id, ast.slot_type_arguments[..], u32(targs))
+	p.tree.set_field_row(id, &ast.slot_type_name, u32(type_name))
+	p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 	p.factory.set_parent_if_needed(type_name, id)
 	p.factory.set_list_parents(targs, id)
 	return p.finish_node(id, pos)
@@ -428,8 +440,8 @@ fn (mut p Parser) parse_type_query() mem.NodeId {
 		mem.nil_node_list_id
 	}
 	id := p.factory.alloc(.type_query, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_expr_name[..], u32(expr_name))
-	p.tree.set_field(id, ast.slot_type_arguments[..], u32(targs))
+	p.tree.set_field_row(id, &ast.slot_expr_name, u32(expr_name))
+	p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 	p.factory.set_parent_if_needed(expr_name, id)
 	p.factory.set_list_parents(targs, id)
 	return p.finish_node(id, pos)
@@ -444,6 +456,14 @@ fn (mut p Parser) parse_import_type_at(pos i32, is_type_of bool) mem.NodeId {
 	open_pos := p.token_pos()
 	p.parse_expected(.open_paren_token)
 	arg := p.parse_type()
+	p.source_flags |= ast.nf_possibly_contains_dynamic_import
+	if p.tree.kind(arg) == .literal_type {
+		lit := p.tree.get_node_field_row(arg, &ast.slot_literal)
+		if lit != mem.nil_node_id && p.tree.kind(lit) == .string_literal
+			&& p.tree.literal_text(lit).len > 0 {
+			p.imports << lit
+		}
+	}
 	mut attrs := mem.nil_node_id
 	if p.parse_optional(.comma_token) && p.token != .close_paren_token {
 		// `{ with: { ... } }` or `{ assert: { ... } }`
@@ -462,10 +482,10 @@ fn (mut p Parser) parse_import_type_at(pos i32, is_type_of bool) mem.NodeId {
 	}
 	bits := if is_type_of { ast.nb_is_type_of } else { ast.nb_none }
 	id := p.factory.alloc(.import_type, bits, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_argument[..], u32(arg))
-	p.tree.set_field(id, ast.slot_attributes[..], u32(attrs))
-	p.tree.set_field(id, ast.slot_qualifier[..], u32(qualifier))
-	p.tree.set_field(id, ast.slot_type_arguments[..], u32(targs))
+	p.tree.set_field_row(id, &ast.slot_argument, u32(arg))
+	p.tree.set_field_row(id, &ast.slot_attributes, u32(attrs))
+	p.tree.set_field_row(id, &ast.slot_qualifier, u32(qualifier))
+	p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 	p.factory.set_parent_if_needed(arg, id)
 	p.factory.set_parent_if_needed(attrs, id)
 	p.factory.set_parent_if_needed(qualifier, id)
@@ -491,8 +511,8 @@ fn (mut p Parser) parse_import_type_options() mem.NodeId {
 	p.parse_optional(.comma_token)
 	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
 	id := p.factory.alloc(.import_attributes, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_token[..], u32(kw))
-	p.tree.set_field(id, ast.slot_elements[..], u32(elems))
+	p.tree.set_field_row(id, &ast.slot_token, u32(kw))
+	p.tree.set_field_row(id, &ast.slot_elements, u32(elems))
 	p.factory.set_list_parents(elems, id)
 	return p.finish_node(id, pos)
 }
@@ -517,8 +537,8 @@ fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 			p.parse_literal_node(.template_tail)
 		}
 		span := p.factory.alloc(.template_literal_type_span, ast.nb_none, ast.nf_none, spos, spos)
-		p.tree.set_field(span, ast.slot_type[..], u32(t))
-		p.tree.set_field(span, ast.slot_literal[..], u32(lit))
+		p.tree.set_field_row(span, &ast.slot_type, u32(t))
+		p.tree.set_field_row(span, &ast.slot_literal, u32(lit))
 		p.factory.set_parent_if_needed(t, span)
 		p.factory.set_parent_if_needed(lit, span)
 		spans << p.finish_node(span, spos)
@@ -528,8 +548,8 @@ fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 	}
 	span_list := p.factory.new_node_list(spans, spans_pos, i32(p.sc.token_full_start()))
 	id := p.factory.alloc(.template_literal_type, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_head[..], u32(head))
-	p.tree.set_field(id, ast.slot_template_spans[..], u32(span_list))
+	p.tree.set_field_row(id, &ast.slot_head, u32(head))
+	p.tree.set_field_row(id, &ast.slot_template_spans, u32(span_list))
 	p.factory.set_parent_if_needed(head, id)
 	p.factory.set_list_parents(span_list, id)
 	return p.finish_node(id, pos)
@@ -542,7 +562,7 @@ fn (mut p Parser) parse_tuple_type() mem.NodeId {
 	elems := p.parse_delimited_list(.tuple_element_types, parse_tuple_element_cb, false)
 	p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
 	id := p.factory.alloc(.tuple_type, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_elements[..], u32(elems))
+	p.tree.set_field_row(id, &ast.slot_elements, u32(elems))
 	p.factory.set_list_parents(elems, id)
 	return p.finish_node(id, pos)
 }
@@ -570,10 +590,10 @@ fn parse_tuple_element_cb(mut p Parser) mem.NodeId {
 		p.parse_expected(.colon_token)
 		t := p.parse_type()
 		id := p.factory.alloc(.named_tuple_member, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_dot_dot_dot_token[..], u32(dot_dot_dot))
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
-		p.tree.set_field(id, ast.slot_question_token[..], u32(qtok))
-		p.tree.set_field(id, ast.slot_type[..], u32(t))
+		p.tree.set_field_row(id, &ast.slot_dot_dot_dot_token, u32(dot_dot_dot))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
+		p.tree.set_field_row(id, &ast.slot_question_token, u32(qtok))
+		p.tree.set_field_row(id, &ast.slot_type, u32(t))
 		p.factory.set_parent_if_needed(dot_dot_dot, id)
 		p.factory.set_parent_if_needed(name, id)
 		p.factory.set_parent_if_needed(qtok, id)
@@ -584,14 +604,14 @@ fn parse_tuple_element_cb(mut p Parser) mem.NodeId {
 		p.next_token()
 		inner := p.parse_type()
 		id := p.factory.alloc(.rest_type, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_type[..], u32(inner))
+		p.tree.set_field_row(id, &ast.slot_type, u32(inner))
 		p.factory.set_parent_if_needed(inner, id)
 		return p.finish_node(id, pos)
 	}
 	inner := p.parse_type()
 	if p.parse_optional(.question_token) {
 		id := p.factory.alloc(.optional_type, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_type[..], u32(inner))
+		p.tree.set_field_row(id, &ast.slot_type, u32(inner))
 		p.factory.set_parent_if_needed(inner, id)
 		return p.finish_node(id, pos)
 	}
@@ -647,11 +667,11 @@ fn (mut p Parser) parse_mapped_type() mem.NodeId {
 	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
 
 	id := p.factory.alloc(.mapped_type, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_readonly_token[..], u32(readonly_tok))
-	p.tree.set_field(id, ast.slot_type_parameter[..], u32(tparam))
-	p.tree.set_field(id, ast.slot_name_type[..], u32(name_type))
-	p.tree.set_field(id, ast.slot_question_token[..], u32(qtok))
-	p.tree.set_field(id, ast.slot_type[..], u32(type_node))
+	p.tree.set_field_row(id, &ast.slot_readonly_token, u32(readonly_tok))
+	p.tree.set_field_row(id, &ast.slot_type_parameter, u32(tparam))
+	p.tree.set_field_row(id, &ast.slot_name_type, u32(name_type))
+	p.tree.set_field_row(id, &ast.slot_question_token, u32(qtok))
+	p.tree.set_field_row(id, &ast.slot_type, u32(type_node))
 	p.factory.set_parent_if_needed(readonly_tok, id)
 	p.factory.set_parent_if_needed(tparam, id)
 	p.factory.set_parent_if_needed(name_type, id)
@@ -667,7 +687,7 @@ fn (mut p Parser) parse_type_literal() mem.NodeId {
 	members := p.parse_list(.type_members, parse_type_member_cb)
 	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
 	id := p.factory.alloc(.type_literal, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_members[..], u32(members))
+	p.tree.set_field_row(id, &ast.slot_members, u32(members))
 	p.factory.set_list_parents(members, id)
 	return p.finish_node(id, pos)
 }
@@ -698,9 +718,9 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 			p.parse_type_member_semicolon()
 		}
 		id := p.factory.alloc(.call_signature, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-		p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
+		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
 		p.factory.set_list_parents(tparams, id)
 		p.factory.set_list_parents(params, id)
 		p.factory.set_parent_if_needed(ret_type, id)
@@ -722,9 +742,9 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 			p.parse_type_member_semicolon()
 		}
 		id := p.factory.alloc(.construct_signature, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-		p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
+		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
 		p.factory.set_list_parents(tparams, id)
 		p.factory.set_list_parents(params, id)
 		p.factory.set_parent_if_needed(ret_type, id)
@@ -741,7 +761,7 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		if !is_prop_name {
 			mpos := p.node_pos()
 			mtok := p.parse_token_node()
-			mods = p.factory.new_modifier_list([mtok], mpos, i32(p.sc.token_full_start()))
+			mods = p.factory.new_modifier_list_1(mtok, mpos, i32(p.sc.token_full_start()))
 		}
 	}
 	if p.token == .open_bracket_token && p.is_index_signature() {
@@ -770,12 +790,12 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		} else {
 			ast.SyntaxKind.set_accessor
 		}, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
-		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-		p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
-		p.tree.set_field(id, ast.slot_body[..], u32(body))
+		p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
+		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
+		p.tree.set_field_row(id, &ast.slot_body, u32(body))
 		p.factory.set_list_parents(mods, id)
 		p.factory.set_parent_if_needed(name, id)
 		p.factory.set_list_parents(tparams, id)
@@ -799,12 +819,12 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 			p.parse_type_member_semicolon()
 		}
 		id := p.factory.alloc(.method_signature, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-		p.tree.set_field(id, ast.slot_name[..], u32(name))
-		p.tree.set_field(id, ast.slot_question_token[..], u32(qtok))
-		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-		p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
+		p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+		p.tree.set_field_row(id, &ast.slot_name, u32(name))
+		p.tree.set_field_row(id, &ast.slot_question_token, u32(qtok))
+		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
 		p.factory.set_list_parents(mods, id)
 		p.factory.set_parent_if_needed(name, id)
 		p.factory.set_parent_if_needed(qtok, id)
@@ -816,10 +836,10 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 	type_node := p.parse_type_annotation()
 	p.parse_type_member_semicolon()
 	id := p.factory.alloc(.property_signature, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-	p.tree.set_field(id, ast.slot_name[..], u32(name))
-	p.tree.set_field(id, ast.slot_postfix_token[..], u32(qtok))
-	p.tree.set_field(id, ast.slot_type[..], u32(type_node))
+	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+	p.tree.set_field_row(id, &ast.slot_name, u32(name))
+	p.tree.set_field_row(id, &ast.slot_postfix_token, u32(qtok))
+	p.tree.set_field_row(id, &ast.slot_type, u32(type_node))
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_parent_if_needed(name, id)
 	p.factory.set_parent_if_needed(qtok, id)
@@ -876,9 +896,9 @@ fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId
 	type_node := p.parse_type_annotation()
 	p.parse_type_member_semicolon()
 	id := p.factory.alloc(.index_signature, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-	p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-	p.tree.set_field(id, ast.slot_type[..], u32(type_node))
+	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+	p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+	p.tree.set_field_row(id, &ast.slot_type, u32(type_node))
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_list_parents(params, id)
 	p.factory.set_parent_if_needed(type_node, id)
@@ -944,10 +964,10 @@ fn (mut p Parser) parse_function_or_constructor_type() mem.NodeId {
 	ret_type := p.parse_return_type(.equals_greater_than_token)
 	kind := if is_ctor { ast.SyntaxKind.constructor_type } else { ast.SyntaxKind.function_type }
 	id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
-	p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
-	p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
-	p.tree.set_field(id, ast.slot_parameters[..], u32(params))
-	p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
+	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+	p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+	p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+	p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_list_parents(tparams, id)
 	p.factory.set_list_parents(params, id)

@@ -1457,31 +1457,39 @@ const unicode_ident_part_r32 = [
 ]!
 
 @[direct_array_access; inline]
-fn in_range16(ranges []UnicodeRange16, cp u32) bool {
-	c := u16(cp)
-	mut lo := 0
-	mut hi := ranges.len
-	for lo < hi {
-		mid := lo + ((hi - lo) >> 1)
-		r := ranges[mid]
-		if c < r.lo {
-			hi = mid
-		} else if c > r.hi {
-			lo = mid + 1
-		} else {
-			return r.stride == 1 || ((c - r.lo) % r.stride) == 0
-		}
-	}
-	return false
+pub fn is_ascii_ident_start(b u8) bool {
+	return ident_start_ascii[b] != 0
 }
 
 @[direct_array_access; inline]
-fn in_range32(ranges []UnicodeRange32, cp u32) bool {
+pub fn is_ascii_ident_part(b u8) bool {
+	return ident_part_ascii[b] != 0
+}
+
+@[direct_array_access]
+pub fn is_unicode_identifier_start(cp u32) bool {
+	if cp <= 0xffff {
+		c := u16(cp)
+		mut lo := 0
+		mut hi := unicode_ident_start_r16.len
+		for lo < hi {
+			mid := lo + ((hi - lo) >> 1)
+			r := unicode_ident_start_r16[mid]
+			if c < r.lo {
+				hi = mid
+			} else if c > r.hi {
+				lo = mid + 1
+			} else {
+				return r.stride == 1 || ((c - r.lo) % r.stride) == 0
+			}
+		}
+		return false
+	}
 	mut lo := 0
-	mut hi := ranges.len
+	mut hi := unicode_ident_start_r32.len
 	for lo < hi {
 		mid := lo + ((hi - lo) >> 1)
-		r := ranges[mid]
+		r := unicode_ident_start_r32[mid]
 		if cp < r.lo {
 			hi = mid
 		} else if cp > r.hi {
@@ -1493,30 +1501,39 @@ fn in_range32(ranges []UnicodeRange32, cp u32) bool {
 	return false
 }
 
-@[direct_array_access; inline]
-pub fn is_ascii_ident_start(b u8) bool {
-	return ident_start_ascii[b] != 0
-}
-
-@[direct_array_access; inline]
-pub fn is_ascii_ident_part(b u8) bool {
-	return ident_part_ascii[b] != 0
-}
-
-@[inline]
-pub fn is_unicode_identifier_start(cp u32) bool {
-	if cp <= 0xffff {
-		return in_range16(unicode_ident_start_r16[..], cp)
-	}
-	return in_range32(unicode_ident_start_r32[..], cp)
-}
-
-@[inline]
+@[direct_array_access]
 pub fn is_unicode_identifier_part(cp u32) bool {
 	if cp <= 0xffff {
-		return in_range16(unicode_ident_part_r16[..], cp)
+		c := u16(cp)
+		mut lo := 0
+		mut hi := unicode_ident_part_r16.len
+		for lo < hi {
+			mid := lo + ((hi - lo) >> 1)
+			r := unicode_ident_part_r16[mid]
+			if c < r.lo {
+				hi = mid
+			} else if c > r.hi {
+				lo = mid + 1
+			} else {
+				return r.stride == 1 || ((c - r.lo) % r.stride) == 0
+			}
+		}
+		return false
 	}
-	return in_range32(unicode_ident_part_r32[..], cp)
+	mut lo := 0
+	mut hi := unicode_ident_part_r32.len
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		r := unicode_ident_part_r32[mid]
+		if cp < r.lo {
+			hi = mid
+		} else if cp > r.hi {
+			lo = mid + 1
+		} else {
+			return r.stride == 1 || ((cp - r.lo) % r.stride) == 0
+		}
+	}
+	return false
 }
 
 @[inline]
