@@ -7,6 +7,14 @@ import strconv
 
 pub type ErrorCallback = fn (code u32, start int, length int, args []string)
 
+pub struct ScannerError {
+pub:
+	code   u32
+	start  int
+	length int
+	args   []string
+}
+
 pub struct ScannerState {
 pub mut:
 	pos                          int
@@ -17,6 +25,7 @@ pub mut:
 	token_atom                   mem.AtomId
 	token_flags                  ast.TokenFlags
 	comment_directives           []ast.CommentDirective
+	errors                       []ScannerError
 	skip_jsdoc_leading_asterisks int
 }
 
@@ -93,6 +102,7 @@ pub:
 	token_atom                   mem.AtomId
 	token_flags                  ast.TokenFlags
 	comment_directives_len       int
+	errors_len                   int
 	skip_jsdoc_leading_asterisks int
 }
 
@@ -107,6 +117,7 @@ pub fn (s &Scanner) mark() ScannerMark {
 		token_atom: s.state.token_atom
 		token_flags: s.state.token_flags
 		comment_directives_len: s.state.comment_directives.len
+		errors_len: s.state.errors.len
 		skip_jsdoc_leading_asterisks: s.state.skip_jsdoc_leading_asterisks
 	}
 }
@@ -122,6 +133,9 @@ pub fn (mut s Scanner) rewind(m ScannerMark) {
 	s.state.token_flags = m.token_flags
 	if s.state.comment_directives.len > m.comment_directives_len {
 		s.state.comment_directives.trim(m.comment_directives_len)
+	}
+	if s.state.errors.len > m.errors_len {
+		s.state.errors.trim(m.errors_len)
 	}
 	s.state.skip_jsdoc_leading_asterisks = m.skip_jsdoc_leading_asterisks
 }
@@ -205,6 +219,12 @@ pub fn (s &Scanner) is_reserved_word() bool {
 }
 
 fn (mut s Scanner) err(code u32, start int, length int, args ...string) {
+	s.state.errors << ScannerError{
+		code: code
+		start: start
+		length: length
+		args: args.clone()
+	}
 	if cb := s.on_error {
 		cb(code, start, length, args)
 	}
@@ -1554,9 +1574,9 @@ fn (mut s Scanner) scan_number() ast.SyntaxKind {
 			s.err_at_cur(1124) // Digit expected.
 		}
 	}
-	if !is_float && s.state.pos < s.end && s.buf[s.state.pos] == `n` {
+	if s.state.pos < s.end && s.buf[s.state.pos] == `n` {
 		s.state.pos++
-		if (s.state.token_flags & ast.tok_contains_leading_zero) != 0 {
+		if is_float || (s.state.token_flags & ast.tok_contains_leading_zero) != 0 {
 			s.err(1353, start, s.state.pos - start)
 		}
 		s.state.token_value = s.text[start..s.state.pos]

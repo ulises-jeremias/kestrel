@@ -48,13 +48,13 @@ fn (mut p Parser) parse_type() mem.NodeId {
 	if !p.enter_depth() {
 		return p.parse_token_node()
 	}
-	defer {
-		p.exit_depth()
+	res := if p.is_start_of_function_or_constructor_type() {
+		p.parse_function_or_constructor_type()
+	} else {
+		p.parse_conditional_type()
 	}
-	if p.is_start_of_function_or_constructor_type() {
-		return p.parse_function_or_constructor_type()
-	}
-	return p.parse_conditional_type()
+	p.exit_depth()
+	return res
 }
 
 fn (mut p Parser) parse_type_or_type_predicate() mem.NodeId {
@@ -606,7 +606,13 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		tparams := p.parse_type_parameters()
 		params := p.parse_parameter_list()
 		ret_type := p.parse_return_type(.colon_token)
-		p.parse_type_member_semicolon()
+		if p.token == .open_brace_token {
+			p.parse_error_at_current_token(1183)
+			_ = p.parse_block(true)
+			_ = p.parse_optional(.comma_token) || p.parse_optional(.semicolon_token)
+		} else {
+			p.parse_type_member_semicolon()
+		}
 		id := p.factory.alloc(.call_signature, ast.nb_none, ast.nf_none, pos, pos)
 		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
 		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
@@ -624,7 +630,13 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		tparams := p.parse_type_parameters()
 		params := p.parse_parameter_list()
 		ret_type := p.parse_return_type(.colon_token)
-		p.parse_type_member_semicolon()
+		if p.token == .open_brace_token {
+			p.parse_error_at_current_token(1183)
+			_ = p.parse_block(true)
+			_ = p.parse_optional(.comma_token) || p.parse_optional(.semicolon_token)
+		} else {
+			p.parse_type_member_semicolon()
+		}
 		id := p.factory.alloc(.construct_signature, ast.nb_none, ast.nf_none, pos, pos)
 		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
 		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
@@ -661,7 +673,14 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		tparams := p.parse_type_parameters()
 		params := p.parse_parameter_list()
 		ret_type := p.parse_return_type(.colon_token)
-		p.parse_type_member_semicolon()
+		mut body := mem.nil_node_id
+		if p.token == .open_brace_token {
+			p.parse_error_at_current_token(1183)
+			body = p.parse_block(true)
+			_ = p.parse_optional(.comma_token) || p.parse_optional(.semicolon_token)
+		} else {
+			p.parse_type_member_semicolon()
+		}
 		id := p.factory.alloc(if is_get {
 			ast.SyntaxKind.get_accessor
 		} else {
@@ -672,11 +691,13 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		p.tree.set_field(id, ast.slot_type_parameters[..], u32(tparams))
 		p.tree.set_field(id, ast.slot_parameters[..], u32(params))
 		p.tree.set_field(id, ast.slot_type[..], u32(ret_type))
+		p.tree.set_field(id, ast.slot_body[..], u32(body))
 		p.factory.set_list_parents(mods, id)
 		p.factory.set_parent_if_needed(name, id)
 		p.factory.set_list_parents(tparams, id)
 		p.factory.set_list_parents(params, id)
 		p.factory.set_parent_if_needed(ret_type, id)
+		p.factory.set_parent_if_needed(body, id)
 		return p.finish_node(id, pos)
 	}
 
@@ -686,7 +707,13 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		tparams := p.parse_type_parameters()
 		params := p.parse_parameter_list()
 		ret_type := p.parse_return_type(.colon_token)
-		p.parse_type_member_semicolon()
+		if p.token == .open_brace_token {
+			p.parse_error_at_current_token(1183)
+			_ = p.parse_block(true)
+			_ = p.parse_optional(.comma_token) || p.parse_optional(.semicolon_token)
+		} else {
+			p.parse_type_member_semicolon()
+		}
 		id := p.factory.alloc(.method_signature, ast.nb_none, ast.nf_none, pos, pos)
 		p.tree.set_field(id, ast.slot_modifiers[..], u32(mods))
 		p.tree.set_field(id, ast.slot_name[..], u32(name))
@@ -789,20 +816,37 @@ fn (mut p Parser) is_start_of_function_or_constructor_type() bool {
 	if p.token == .open_paren_token {
 		return p.look_ahead_bool(fn (mut p Parser) bool {
 			p.next_token()
-			if p.token == .close_paren_token {
-				return p.next_token() == .equals_greater_than_token
-			}
-			if p.token == .dot_dot_dot_token || p.token == .this_keyword {
+			if p.token == .close_paren_token || p.token == .dot_dot_dot_token {
 				return true
 			}
-			if p.is_identifier() || ast.is_keyword_kind(p.token) {
-				nt := p.next_token()
-				return nt == .colon_token || nt == .question_token || nt == .comma_token
-					|| (nt == .close_paren_token
-					&& p.next_token() == .equals_greater_than_token)
+			if p.skip_parameter_start() {
+				if p.token == .colon_token || p.token == .comma_token || p.token == .question_token
+					|| p.token == .equals_token {
+					return true
+				}
+				if p.token == .close_paren_token && p.next_token() == .equals_greater_than_token {
+					return true
+				}
 			}
 			return false
 		})
+	}
+	return false
+}
+
+fn (mut p Parser) skip_parameter_start() bool {
+	if ast.is_modifier_kind(p.token) {
+		p.parse_modifiers(false, false)
+	}
+	p.parse_optional(.dot_dot_dot_token)
+	if p.is_identifier() || p.token == .this_keyword || ast.is_keyword_kind(p.token) {
+		p.next_token()
+		return true
+	}
+	if p.token == .open_bracket_token || p.token == .open_brace_token {
+		prev_diags := p.diagnostics.len
+		p.parse_binding_name()
+		return p.diagnostics.len == prev_diags
 	}
 	return false
 }
