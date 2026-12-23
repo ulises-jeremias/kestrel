@@ -1000,106 +1000,104 @@ pub:
 	deprecated bool
 }
 
+const enum_entries_target = [
+	EnumEntry{'es5', int(ScriptTarget.es5), true},
+	EnumEntry{'es6', int(ScriptTarget.es2015), false},
+	EnumEntry{'es2015', int(ScriptTarget.es2015), false},
+	EnumEntry{'es2016', int(ScriptTarget.es2016), false},
+	EnumEntry{'es2017', int(ScriptTarget.es2017), false},
+	EnumEntry{'es2018', int(ScriptTarget.es2018), false},
+	EnumEntry{'es2019', int(ScriptTarget.es2019), false},
+	EnumEntry{'es2020', int(ScriptTarget.es2020), false},
+	EnumEntry{'es2021', int(ScriptTarget.es2021), false},
+	EnumEntry{'es2022', int(ScriptTarget.es2022), false},
+	EnumEntry{'es2023', int(ScriptTarget.es2023), false},
+	EnumEntry{'es2024', int(ScriptTarget.es2024), false},
+	EnumEntry{'es2025', int(ScriptTarget.es2025), false},
+	EnumEntry{'es2026', int(ScriptTarget.es2026), false},
+	EnumEntry{'esnext', int(ScriptTarget.esnext), false},
+]
+
+const enum_entries_module = [
+	EnumEntry{'commonjs', int(ModuleKind.commonjs), false},
+	EnumEntry{'amd', int(ModuleKind.amd), true},
+	EnumEntry{'system', int(ModuleKind.system), true},
+	EnumEntry{'umd', int(ModuleKind.umd), true},
+	EnumEntry{'es6', int(ModuleKind.es2015), false},
+	EnumEntry{'es2015', int(ModuleKind.es2015), false},
+	EnumEntry{'es2020', int(ModuleKind.es2020), false},
+	EnumEntry{'es2022', int(ModuleKind.es2022), false},
+	EnumEntry{'esnext', int(ModuleKind.esnext), false},
+	EnumEntry{'node16', int(ModuleKind.node16), false},
+	EnumEntry{'node18', int(ModuleKind.node18), false},
+	EnumEntry{'node20', int(ModuleKind.node20), false},
+	EnumEntry{'nodenext', int(ModuleKind.nodenext), false},
+	EnumEntry{'preserve', int(ModuleKind.preserve), false},
+]
+
+const enum_entries_module_resolution = [
+	EnumEntry{'node16', int(ModuleResolutionKind.node16), false},
+	EnumEntry{'nodenext', int(ModuleResolutionKind.nodenext), false},
+	EnumEntry{'bundler', int(ModuleResolutionKind.bundler), false},
+	EnumEntry{'classic', int(ModuleResolutionKind.classic), true},
+	EnumEntry{'node', int(ModuleResolutionKind.node10), true},
+	EnumEntry{'node10', int(ModuleResolutionKind.node10), true},
+]
+
+const enum_entries_module_detection = [
+	EnumEntry{'auto', int(ModuleDetectionKind.auto), false},
+	EnumEntry{'legacy', int(ModuleDetectionKind.legacy), false},
+	EnumEntry{'force', int(ModuleDetectionKind.force), false},
+]
+
+const enum_entries_jsx = [
+	EnumEntry{'preserve', int(JsxEmit.preserve), false},
+	EnumEntry{'react-native', int(JsxEmit.react_native), false},
+	EnumEntry{'react-jsx', int(JsxEmit.react_jsx), false},
+	EnumEntry{'react-jsxdev', int(JsxEmit.react_jsxdev), false},
+	EnumEntry{'react', int(JsxEmit.react), false},
+]
+
+const enum_entries_new_line = [
+	EnumEntry{'crlf', int(NewLineKind.crlf), false},
+	EnumEntry{'lf', int(NewLineKind.lf), false},
+]
+
+const enum_entries_watch_file = [
+	EnumEntry{'fixedpollinginterval', int(WatchFileKind.fixed_polling_interval), false},
+	EnumEntry{'prioritypollinginterval', int(WatchFileKind.priority_polling_interval), false},
+	EnumEntry{'dynamicprioritypolling', int(WatchFileKind.dynamic_priority_polling), false},
+	EnumEntry{'fixedchunksizepolling', int(WatchFileKind.fixed_chunk_size_polling), false},
+	EnumEntry{'usefsevents', int(WatchFileKind.use_fs_events), false},
+	EnumEntry{'usefseventsonparentdirectory', int(WatchFileKind.use_fs_events_on_parent_dir), false},
+]
+
+const enum_entries_watch_directory = [
+	EnumEntry{'usefsevents', int(WatchDirectoryKind.use_fs_events), false},
+	EnumEntry{'fixedpollinginterval', int(WatchDirectoryKind.fixed_polling_interval), false},
+	EnumEntry{'dynamicprioritypolling', int(WatchDirectoryKind.dynamic_priority_polling), false},
+	EnumEntry{'fixedchunksizepolling', int(WatchDirectoryKind.fixed_chunk_size_polling), false},
+]
+
+const enum_entries_fallback_polling = [
+	EnumEntry{'fixedinterval', int(PollingKind.fixed_interval), false},
+	EnumEntry{'priorityinterval', int(PollingKind.priority_interval), false},
+	EnumEntry{'dynamicpriority', int(PollingKind.dynamic_priority), false},
+	EnumEntry{'fixedchunksize', int(PollingKind.fixed_chunk_size), false},
+]
+
 pub fn option_enum_entries(option_name string) []EnumEntry {
 	return match option_name {
-		'target' {
-			[
-				EnumEntry{'es5', int(ScriptTarget.es5), true},
-				EnumEntry{'es6', int(ScriptTarget.es2015), false},
-				EnumEntry{'es2015', int(ScriptTarget.es2015), false},
-				EnumEntry{'es2016', int(ScriptTarget.es2016), false},
-				EnumEntry{'es2017', int(ScriptTarget.es2017), false},
-				EnumEntry{'es2018', int(ScriptTarget.es2018), false},
-				EnumEntry{'es2019', int(ScriptTarget.es2019), false},
-				EnumEntry{'es2020', int(ScriptTarget.es2020), false},
-				EnumEntry{'es2021', int(ScriptTarget.es2021), false},
-				EnumEntry{'es2022', int(ScriptTarget.es2022), false},
-				EnumEntry{'es2023', int(ScriptTarget.es2023), false},
-				EnumEntry{'es2024', int(ScriptTarget.es2024), false},
-				EnumEntry{'es2025', int(ScriptTarget.es2025), false},
-				EnumEntry{'es2026', int(ScriptTarget.es2026), false},
-				EnumEntry{'esnext', int(ScriptTarget.esnext), false},
-			]
-		}
-		'module' {
-			[
-				EnumEntry{'commonjs', int(ModuleKind.commonjs), false},
-				EnumEntry{'amd', int(ModuleKind.amd), true},
-				EnumEntry{'system', int(ModuleKind.system), true},
-				EnumEntry{'umd', int(ModuleKind.umd), true},
-				EnumEntry{'es6', int(ModuleKind.es2015), false},
-				EnumEntry{'es2015', int(ModuleKind.es2015), false},
-				EnumEntry{'es2020', int(ModuleKind.es2020), false},
-				EnumEntry{'es2022', int(ModuleKind.es2022), false},
-				EnumEntry{'esnext', int(ModuleKind.esnext), false},
-				EnumEntry{'node16', int(ModuleKind.node16), false},
-				EnumEntry{'node18', int(ModuleKind.node18), false},
-				EnumEntry{'node20', int(ModuleKind.node20), false},
-				EnumEntry{'nodenext', int(ModuleKind.nodenext), false},
-				EnumEntry{'preserve', int(ModuleKind.preserve), false},
-			]
-		}
-		'moduleResolution' {
-			[
-				EnumEntry{'node16', int(ModuleResolutionKind.node16), false},
-				EnumEntry{'nodenext', int(ModuleResolutionKind.nodenext), false},
-				EnumEntry{'bundler', int(ModuleResolutionKind.bundler), false},
-				EnumEntry{'classic', int(ModuleResolutionKind.classic), true},
-				EnumEntry{'node', int(ModuleResolutionKind.node10), true},
-				EnumEntry{'node10', int(ModuleResolutionKind.node10), true},
-			]
-		}
-		'moduleDetection' {
-			[
-				EnumEntry{'auto', int(ModuleDetectionKind.auto), false},
-				EnumEntry{'legacy', int(ModuleDetectionKind.legacy), false},
-				EnumEntry{'force', int(ModuleDetectionKind.force), false},
-			]
-		}
-		'jsx' {
-			[
-				EnumEntry{'preserve', int(JsxEmit.preserve), false},
-				EnumEntry{'react-native', int(JsxEmit.react_native), false},
-				EnumEntry{'react-jsx', int(JsxEmit.react_jsx), false},
-				EnumEntry{'react-jsxdev', int(JsxEmit.react_jsxdev), false},
-				EnumEntry{'react', int(JsxEmit.react), false},
-			]
-		}
-		'newLine' {
-			[
-				EnumEntry{'crlf', int(NewLineKind.crlf), false},
-				EnumEntry{'lf', int(NewLineKind.lf), false},
-			]
-		}
-		'watchFile' {
-			[
-				EnumEntry{'fixedpollinginterval', int(WatchFileKind.fixed_polling_interval), false},
-				EnumEntry{'prioritypollinginterval', int(WatchFileKind.priority_polling_interval), false},
-				EnumEntry{'dynamicprioritypolling', int(WatchFileKind.dynamic_priority_polling), false},
-				EnumEntry{'fixedchunksizepolling', int(WatchFileKind.fixed_chunk_size_polling), false},
-				EnumEntry{'usefsevents', int(WatchFileKind.use_fs_events), false},
-				EnumEntry{'usefseventsonparentdirectory', int(WatchFileKind.use_fs_events_on_parent_dir), false},
-			]
-		}
-		'watchDirectory' {
-			[
-				EnumEntry{'usefsevents', int(WatchDirectoryKind.use_fs_events), false},
-				EnumEntry{'fixedpollinginterval', int(WatchDirectoryKind.fixed_polling_interval), false},
-				EnumEntry{'dynamicprioritypolling', int(WatchDirectoryKind.dynamic_priority_polling), false},
-				EnumEntry{'fixedchunksizepolling', int(WatchDirectoryKind.fixed_chunk_size_polling), false},
-			]
-		}
-		'fallbackPolling' {
-			[
-				EnumEntry{'fixedinterval', int(PollingKind.fixed_interval), false},
-				EnumEntry{'priorityinterval', int(PollingKind.priority_interval), false},
-				EnumEntry{'dynamicpriority', int(PollingKind.dynamic_priority), false},
-				EnumEntry{'fixedchunksize', int(PollingKind.fixed_chunk_size), false},
-			]
-		}
-		else {
-			[]EnumEntry{}
-		}
+		'target' { enum_entries_target }
+		'module' { enum_entries_module }
+		'moduleResolution' { enum_entries_module_resolution }
+		'moduleDetection' { enum_entries_module_detection }
+		'jsx' { enum_entries_jsx }
+		'newLine' { enum_entries_new_line }
+		'watchFile' { enum_entries_watch_file }
+		'watchDirectory' { enum_entries_watch_directory }
+		'fallbackPolling' { enum_entries_fallback_polling }
+		else { []EnumEntry{} }
 	}
 }
 
@@ -1113,7 +1111,7 @@ pub fn lookup_enum_value(option_name string, raw string) ?int {
 	return none
 }
 
-pub fn format_enum_valid_keys(option_name string) string {
+fn build_enum_valid_keys_uncached(option_name string) string {
 	if option_name == 'lib' {
 		mut lib_keys := []string{cap: lib_map_entries.len}
 		for e in lib_map_entries {
@@ -1131,7 +1129,18 @@ pub fn format_enum_valid_keys(option_name string) string {
 	return keys.join(', ')
 }
 
+pub fn format_enum_valid_keys(option_name string) string {
+	if s := cached_option_tables.enum_valid_keys[option_name] {
+		return s
+	}
+	return ''
+}
+
 pub fn common_options_with_build() []OptionDeclaration {
+	return cached_option_tables.common_decls.clone()
+}
+
+fn build_common_options_with_build() []OptionDeclaration {
 	return [
 		OptionDeclaration{
 			name: 'help'
@@ -1377,7 +1386,11 @@ pub fn common_options_with_build() []OptionDeclaration {
 }
 
 pub fn options_declarations() []OptionDeclaration {
-	mut res := common_options_with_build()
+	return cached_option_tables.compiler_decls.clone()
+}
+
+fn build_compiler_options_declarations(common []OptionDeclaration) []OptionDeclaration {
+	mut res := common.clone()
 	res << [
 		OptionDeclaration{
 			name: 'all'
@@ -2285,12 +2298,14 @@ pub fn options_declarations() []OptionDeclaration {
 }
 
 pub fn build_options_declarations() []OptionDeclaration {
-	mut res := common_options_with_build()
-	res << options_for_build()
-	return res
+	return cached_option_tables.build_decls.clone()
 }
 
 pub fn options_for_build() []OptionDeclaration {
+	return cached_option_tables.build_only_decls.clone()
+}
+
+fn build_options_for_build() []OptionDeclaration {
 	return [
 		OptionDeclaration{
 			name: 'build'
@@ -2351,6 +2366,10 @@ pub fn options_for_build() []OptionDeclaration {
 }
 
 pub fn watch_options_declarations() []OptionDeclaration {
+	return cached_option_tables.watch_decls.clone()
+}
+
+fn build_watch_options_declarations() []OptionDeclaration {
 	return [
 		OptionDeclaration{
 			name: 'watchInterval'
@@ -2403,6 +2422,10 @@ pub fn watch_options_declarations() []OptionDeclaration {
 }
 
 pub fn type_acquisition_declarations() []OptionDeclaration {
+	return cached_option_tables.ta_decls.clone()
+}
+
+fn build_type_acquisition_declarations() []OptionDeclaration {
 	return [
 		OptionDeclaration{
 			name: 'enable'
@@ -2425,6 +2448,74 @@ pub fn type_acquisition_declarations() []OptionDeclaration {
 			default_value_desc: 'false'
 		},
 	]
+}
+
+struct ExplicitNullSet {
+	items map[string]bool
+}
+
+struct OptionTablesCache {
+	common_decls          []OptionDeclaration
+	compiler_decls        []OptionDeclaration
+	build_only_decls      []OptionDeclaration
+	build_decls           []OptionDeclaration
+	watch_decls           []OptionDeclaration
+	ta_decls              []OptionDeclaration
+	compiler_map          OptionNameMap
+	build_map             OptionNameMap
+	options_for_build_map OptionNameMap
+	watch_map             OptionNameMap
+	ta_map                OptionNameMap
+	enum_valid_keys       map[string]string
+	empty_nulls           ExplicitNullSet
+}
+
+fn init_option_tables() OptionTablesCache {
+	common := build_common_options_with_build()
+	compiler := build_compiler_options_declarations(common)
+	build_only := build_options_for_build()
+	mut build_all := common.clone()
+	build_all << build_only
+	watch := build_watch_options_declarations()
+	ta := build_type_acquisition_declarations()
+
+	mut valid_keys := map[string]string{}
+	for k in ['lib', 'target', 'module', 'moduleResolution', 'moduleDetection', 'jsx', 'newLine',
+		'watchFile', 'watchDirectory', 'fallbackPolling'] {
+		valid_keys[k] = build_enum_valid_keys_uncached(k)
+	}
+
+	return OptionTablesCache{
+		common_decls: common
+		compiler_decls: compiler
+		build_only_decls: build_only
+		build_decls: build_all
+		watch_decls: watch
+		ta_decls: ta
+		compiler_map: new_option_name_map(compiler)
+		build_map: new_option_name_map(build_all)
+		options_for_build_map: new_option_name_map(build_only)
+		watch_map: new_option_name_map(watch)
+		ta_map: new_option_name_map(ta)
+		enum_valid_keys: valid_keys
+		empty_nulls: ExplicitNullSet{
+			items: map[string]bool{}
+		}
+	}
+}
+
+const cached_option_tables = init_option_tables()
+
+fn get_compiler_option_name_map() &OptionNameMap {
+	return &cached_option_tables.compiler_map
+}
+
+fn get_watch_option_name_map() &OptionNameMap {
+	return &cached_option_tables.watch_map
+}
+
+fn get_ta_option_name_map() &OptionNameMap {
+	return &cached_option_tables.ta_map
 }
 
 // ============================================================================
@@ -2799,431 +2890,444 @@ fn json_to_string_array(val JsonValue) ?[]string {
 
 // merge_compiler_options merges source into target, respecting explicit nulls in raw_compiler_options.
 pub fn merge_compiler_options(mut target CompilerOptions, source &CompilerOptions, raw_compiler_options JsonValue) {
-	mut explicit_nulls := map[string]bool{}
+	mut has_nulls := false
+	mut explicit_nulls := &cached_option_tables.empty_nulls
 	if raw_compiler_options.kind == .object_kind {
 		for prop in raw_compiler_options.properties {
 			if prop.value.kind == .null_kind {
-				explicit_nulls[prop.key] = true
+				has_nulls = true
+				break
+			}
+		}
+		if has_nulls {
+			mut local_nulls := map[string]bool{}
+			for prop in raw_compiler_options.properties {
+				if prop.value.kind == .null_kind {
+					local_nulls[prop.key] = true
+				}
+			}
+			explicit_nulls = &ExplicitNullSet{
+				items: local_nulls
 			}
 		}
 	}
 
-	if explicit_nulls['allowJs'] {
+	if has_nulls && explicit_nulls.items['allowJs'] {
 		target.allow_js = .unknown
 	} else if source.allow_js != .unknown {
 		target.allow_js = source.allow_js
 	}
-	if explicit_nulls['allowArbitraryExtensions'] {
+	if has_nulls && explicit_nulls.items['allowArbitraryExtensions'] {
 		target.allow_arbitrary_extensions = .unknown
 	} else if source.allow_arbitrary_extensions != .unknown {
 		target.allow_arbitrary_extensions = source.allow_arbitrary_extensions
 	}
-	if explicit_nulls['allowImportingTsExtensions'] {
+	if has_nulls && explicit_nulls.items['allowImportingTsExtensions'] {
 		target.allow_importing_ts_extensions = .unknown
 	} else if source.allow_importing_ts_extensions != .unknown {
 		target.allow_importing_ts_extensions = source.allow_importing_ts_extensions
 	}
-	if explicit_nulls['allowNonTsExtensions'] {
+	if has_nulls && explicit_nulls.items['allowNonTsExtensions'] {
 		target.allow_non_ts_extensions = .unknown
 	} else if source.allow_non_ts_extensions != .unknown {
 		target.allow_non_ts_extensions = source.allow_non_ts_extensions
 	}
-	if explicit_nulls['allowSyntheticDefaultImports'] {
+	if has_nulls && explicit_nulls.items['allowSyntheticDefaultImports'] {
 		target.allow_synthetic_default_imports = .unknown
 	} else if source.allow_synthetic_default_imports != .unknown {
 		target.allow_synthetic_default_imports = source.allow_synthetic_default_imports
 	}
-	if explicit_nulls['allowUmdGlobalAccess'] {
+	if has_nulls && explicit_nulls.items['allowUmdGlobalAccess'] {
 		target.allow_umd_global_access = .unknown
 	} else if source.allow_umd_global_access != .unknown {
 		target.allow_umd_global_access = source.allow_umd_global_access
 	}
-	if explicit_nulls['allowUnreachableCode'] {
+	if has_nulls && explicit_nulls.items['allowUnreachableCode'] {
 		target.allow_unreachable_code = .unknown
 	} else if source.allow_unreachable_code != .unknown {
 		target.allow_unreachable_code = source.allow_unreachable_code
 	}
-	if explicit_nulls['allowUnusedLabels'] {
+	if has_nulls && explicit_nulls.items['allowUnusedLabels'] {
 		target.allow_unused_labels = .unknown
 	} else if source.allow_unused_labels != .unknown {
 		target.allow_unused_labels = source.allow_unused_labels
 	}
-	if explicit_nulls['alwaysStrict'] {
+	if has_nulls && explicit_nulls.items['alwaysStrict'] {
 		target.always_strict = .unknown
 	} else if source.always_strict != .unknown {
 		target.always_strict = source.always_strict
 	}
-	if explicit_nulls['assumeChangesOnlyAffectDirectDependencies'] {
+	if has_nulls && explicit_nulls.items['assumeChangesOnlyAffectDirectDependencies'] {
 		target.assume_changes_only_affect_direct_dependencies = .unknown
 	} else if source.assume_changes_only_affect_direct_dependencies != .unknown {
 		target.assume_changes_only_affect_direct_dependencies = source.assume_changes_only_affect_direct_dependencies
 	}
-	if explicit_nulls['baseUrl'] {
+	if has_nulls && explicit_nulls.items['baseUrl'] {
 		target.base_url = ''
 	} else if source.base_url != '' {
 		target.base_url = source.base_url
 	}
-	if explicit_nulls['build'] {
+	if has_nulls && explicit_nulls.items['build'] {
 		target.build = .unknown
 	} else if source.build != .unknown {
 		target.build = source.build
 	}
-	if explicit_nulls['checkJs'] {
+	if has_nulls && explicit_nulls.items['checkJs'] {
 		target.check_js = .unknown
 	} else if source.check_js != .unknown {
 		target.check_js = source.check_js
 	}
-	if explicit_nulls['customConditions'] {
+	if has_nulls && explicit_nulls.items['customConditions'] {
 		target.custom_conditions = none
 	} else if cc := source.custom_conditions {
 		target.custom_conditions = cc.clone()
 	}
-	if explicit_nulls['composite'] {
+	if has_nulls && explicit_nulls.items['composite'] {
 		target.composite = .unknown
 	} else if source.composite != .unknown {
 		target.composite = source.composite
 	}
-	if explicit_nulls['declaration'] {
+	if has_nulls && explicit_nulls.items['declaration'] {
 		target.declaration = .unknown
 	} else if source.declaration != .unknown {
 		target.declaration = source.declaration
 	}
-	if explicit_nulls['declarationDir'] {
+	if has_nulls && explicit_nulls.items['declarationDir'] {
 		target.declaration_dir = ''
 	} else if source.declaration_dir != '' {
 		target.declaration_dir = source.declaration_dir
 	}
-	if explicit_nulls['declarationMap'] {
+	if has_nulls && explicit_nulls.items['declarationMap'] {
 		target.declaration_map = .unknown
 	} else if source.declaration_map != .unknown {
 		target.declaration_map = source.declaration_map
 	}
-	if explicit_nulls['deduplicatePackages'] {
+	if has_nulls && explicit_nulls.items['deduplicatePackages'] {
 		target.deduplicate_packages = .unknown
 	} else if source.deduplicate_packages != .unknown {
 		target.deduplicate_packages = source.deduplicate_packages
 	}
-	if explicit_nulls['diagnostics'] {
+	if has_nulls && explicit_nulls.items['diagnostics'] {
 		target.diagnostics = .unknown
 	} else if source.diagnostics != .unknown {
 		target.diagnostics = source.diagnostics
 	}
-	if explicit_nulls['disableDynamicImportExtensionRewriting'] {
+	if has_nulls && explicit_nulls.items['disableDynamicImportExtensionRewriting'] {
 		target.disable_dynamic_import_extension_rewriting = .unknown
 	} else if source.disable_dynamic_import_extension_rewriting != .unknown {
 		target.disable_dynamic_import_extension_rewriting = source.disable_dynamic_import_extension_rewriting
 	}
-	if explicit_nulls['disableReferencedProjectLoad'] {
+	if has_nulls && explicit_nulls.items['disableReferencedProjectLoad'] {
 		target.disable_referenced_project_load = .unknown
 	} else if source.disable_referenced_project_load != .unknown {
 		target.disable_referenced_project_load = source.disable_referenced_project_load
 	}
-	if explicit_nulls['disableSizeLimit'] {
+	if has_nulls && explicit_nulls.items['disableSizeLimit'] {
 		target.disable_size_limit = .unknown
 	} else if source.disable_size_limit != .unknown {
 		target.disable_size_limit = source.disable_size_limit
 	}
-	if explicit_nulls['disableSolutionSearching'] {
+	if has_nulls && explicit_nulls.items['disableSolutionSearching'] {
 		target.disable_solution_searching = .unknown
 	} else if source.disable_solution_searching != .unknown {
 		target.disable_solution_searching = source.disable_solution_searching
 	}
-	if explicit_nulls['disableSourceOfProjectReferenceRedirect'] {
+	if has_nulls && explicit_nulls.items['disableSourceOfProjectReferenceRedirect'] {
 		target.disable_source_of_project_reference_redirect = .unknown
 	} else if source.disable_source_of_project_reference_redirect != .unknown {
 		target.disable_source_of_project_reference_redirect = source.disable_source_of_project_reference_redirect
 	}
-	if explicit_nulls['downlevelIteration'] {
+	if has_nulls && explicit_nulls.items['downlevelIteration'] {
 		target.downlevel_iteration = .unknown
 	} else if source.downlevel_iteration != .unknown {
 		target.downlevel_iteration = source.downlevel_iteration
 	}
-	if explicit_nulls['emitBOM'] {
+	if has_nulls && explicit_nulls.items['emitBOM'] {
 		target.emit_bom = .unknown
 	} else if source.emit_bom != .unknown {
 		target.emit_bom = source.emit_bom
 	}
-	if explicit_nulls['emitDeclarationOnly'] {
+	if has_nulls && explicit_nulls.items['emitDeclarationOnly'] {
 		target.emit_declaration_only = .unknown
 	} else if source.emit_declaration_only != .unknown {
 		target.emit_declaration_only = source.emit_declaration_only
 	}
-	if explicit_nulls['emitDecoratorMetadata'] {
+	if has_nulls && explicit_nulls.items['emitDecoratorMetadata'] {
 		target.emit_decorator_metadata = .unknown
 	} else if source.emit_decorator_metadata != .unknown {
 		target.emit_decorator_metadata = source.emit_decorator_metadata
 	}
-	if explicit_nulls['erasableSyntaxOnly'] {
+	if has_nulls && explicit_nulls.items['erasableSyntaxOnly'] {
 		target.erasable_syntax_only = .unknown
 	} else if source.erasable_syntax_only != .unknown {
 		target.erasable_syntax_only = source.erasable_syntax_only
 	}
-	if explicit_nulls['esModuleInterop'] {
+	if has_nulls && explicit_nulls.items['esModuleInterop'] {
 		target.es_module_interop = .unknown
 	} else if source.es_module_interop != .unknown {
 		target.es_module_interop = source.es_module_interop
 	}
-	if explicit_nulls['exactOptionalPropertyTypes'] {
+	if has_nulls && explicit_nulls.items['exactOptionalPropertyTypes'] {
 		target.exact_optional_property_types = .unknown
 	} else if source.exact_optional_property_types != .unknown {
 		target.exact_optional_property_types = source.exact_optional_property_types
 	}
-	if explicit_nulls['experimentalDecorators'] {
+	if has_nulls && explicit_nulls.items['experimentalDecorators'] {
 		target.experimental_decorators = .unknown
 	} else if source.experimental_decorators != .unknown {
 		target.experimental_decorators = source.experimental_decorators
 	}
-	if explicit_nulls['explainFiles'] {
+	if has_nulls && explicit_nulls.items['explainFiles'] {
 		target.explain_files = .unknown
 	} else if source.explain_files != .unknown {
 		target.explain_files = source.explain_files
 	}
-	if explicit_nulls['extendedDiagnostics'] {
+	if has_nulls && explicit_nulls.items['extendedDiagnostics'] {
 		target.extended_diagnostics = .unknown
 	} else if source.extended_diagnostics != .unknown {
 		target.extended_diagnostics = source.extended_diagnostics
 	}
-	if explicit_nulls['fast'] {
+	if has_nulls && explicit_nulls.items['fast'] {
 		target.fast = .unknown
 	} else if source.fast != .unknown {
 		target.fast = source.fast
 	}
-	if explicit_nulls['forceConsistentCasingInFileNames'] {
+	if has_nulls && explicit_nulls.items['forceConsistentCasingInFileNames'] {
 		target.force_consistent_casing_in_file_names = .unknown
 	} else if source.force_consistent_casing_in_file_names != .unknown {
 		target.force_consistent_casing_in_file_names = source.force_consistent_casing_in_file_names
 	}
-	if explicit_nulls['generateCpuProfile'] {
+	if has_nulls && explicit_nulls.items['generateCpuProfile'] {
 		target.generate_cpu_profile = ''
 	} else if source.generate_cpu_profile != '' {
 		target.generate_cpu_profile = source.generate_cpu_profile
 	}
-	if explicit_nulls['generateTrace'] {
+	if has_nulls && explicit_nulls.items['generateTrace'] {
 		target.generate_trace = ''
 	} else if source.generate_trace != '' {
 		target.generate_trace = source.generate_trace
 	}
-	if explicit_nulls['ignoreDeprecations'] {
+	if has_nulls && explicit_nulls.items['ignoreDeprecations'] {
 		target.ignore_deprecations = ''
 	} else if source.ignore_deprecations != '' {
 		target.ignore_deprecations = source.ignore_deprecations
 	}
-	if explicit_nulls['importHelpers'] {
+	if has_nulls && explicit_nulls.items['importHelpers'] {
 		target.import_helpers = .unknown
 	} else if source.import_helpers != .unknown {
 		target.import_helpers = source.import_helpers
 	}
-	if explicit_nulls['incremental'] {
+	if has_nulls && explicit_nulls.items['incremental'] {
 		target.incremental = .unknown
 	} else if source.incremental != .unknown {
 		target.incremental = source.incremental
 	}
-	if explicit_nulls['inlineSourceMap'] {
+	if has_nulls && explicit_nulls.items['inlineSourceMap'] {
 		target.inline_source_map = .unknown
 	} else if source.inline_source_map != .unknown {
 		target.inline_source_map = source.inline_source_map
 	}
-	if explicit_nulls['inlineSources'] {
+	if has_nulls && explicit_nulls.items['inlineSources'] {
 		target.inline_sources = .unknown
 	} else if source.inline_sources != .unknown {
 		target.inline_sources = source.inline_sources
 	}
-	if explicit_nulls['isolatedDeclarations'] {
+	if has_nulls && explicit_nulls.items['isolatedDeclarations'] {
 		target.isolated_declarations = .unknown
 	} else if source.isolated_declarations != .unknown {
 		target.isolated_declarations = source.isolated_declarations
 	}
-	if explicit_nulls['isolatedModules'] {
+	if has_nulls && explicit_nulls.items['isolatedModules'] {
 		target.isolated_modules = .unknown
 	} else if source.isolated_modules != .unknown {
 		target.isolated_modules = source.isolated_modules
 	}
-	if explicit_nulls['jsx'] {
+	if has_nulls && explicit_nulls.items['jsx'] {
 		target.jsx = .none_
 	} else if source.jsx != .none_ {
 		target.jsx = source.jsx
 	}
-	if explicit_nulls['jsxFactory'] {
+	if has_nulls && explicit_nulls.items['jsxFactory'] {
 		target.jsx_factory = ''
 	} else if source.jsx_factory != '' {
 		target.jsx_factory = source.jsx_factory
 	}
-	if explicit_nulls['jsxFragmentFactory'] {
+	if has_nulls && explicit_nulls.items['jsxFragmentFactory'] {
 		target.jsx_fragment_factory = ''
 	} else if source.jsx_fragment_factory != '' {
 		target.jsx_fragment_factory = source.jsx_fragment_factory
 	}
-	if explicit_nulls['jsxImportSource'] {
+	if has_nulls && explicit_nulls.items['jsxImportSource'] {
 		target.jsx_import_source = ''
 	} else if source.jsx_import_source != '' {
 		target.jsx_import_source = source.jsx_import_source
 	}
-	if explicit_nulls['lib'] {
+	if has_nulls && explicit_nulls.items['lib'] {
 		target.lib = none
 	} else if lib := source.lib {
 		target.lib = lib.clone()
 	}
-	if explicit_nulls['libReplacement'] {
+	if has_nulls && explicit_nulls.items['libReplacement'] {
 		target.lib_replacement = .unknown
 	} else if source.lib_replacement != .unknown {
 		target.lib_replacement = source.lib_replacement
 	}
-	if explicit_nulls['listEmittedFiles'] {
+	if has_nulls && explicit_nulls.items['listEmittedFiles'] {
 		target.list_emitted_files = .unknown
 	} else if source.list_emitted_files != .unknown {
 		target.list_emitted_files = source.list_emitted_files
 	}
-	if explicit_nulls['listFiles'] {
+	if has_nulls && explicit_nulls.items['listFiles'] {
 		target.list_files = .unknown
 	} else if source.list_files != .unknown {
 		target.list_files = source.list_files
 	}
-	if explicit_nulls['locale'] {
+	if has_nulls && explicit_nulls.items['locale'] {
 		target.locale = ''
 	} else if source.locale != '' {
 		target.locale = source.locale
 	}
-	if explicit_nulls['mapRoot'] {
+	if has_nulls && explicit_nulls.items['mapRoot'] {
 		target.map_root = ''
 	} else if source.map_root != '' {
 		target.map_root = source.map_root
 	}
-	if explicit_nulls['maxNodeModuleJsDepth'] {
+	if has_nulls && explicit_nulls.items['maxNodeModuleJsDepth'] {
 		target.max_node_module_js_depth = none
 	} else if d := source.max_node_module_js_depth {
 		target.max_node_module_js_depth = d
 	}
-	if explicit_nulls['module'] {
+	if has_nulls && explicit_nulls.items['module'] {
 		target.module = .none_
 	} else if source.module != .none_ {
 		target.module = source.module
 	}
-	if explicit_nulls['moduleDetection'] {
+	if has_nulls && explicit_nulls.items['moduleDetection'] {
 		target.module_detection = .none_
 	} else if source.module_detection != .none_ {
 		target.module_detection = source.module_detection
 	}
-	if explicit_nulls['moduleResolution'] {
+	if has_nulls && explicit_nulls.items['moduleResolution'] {
 		target.module_resolution = .unknown
 	} else if source.module_resolution != .unknown {
 		target.module_resolution = source.module_resolution
 	}
-	if explicit_nulls['moduleSuffixes'] {
+	if has_nulls && explicit_nulls.items['moduleSuffixes'] {
 		target.module_suffixes = none
 	} else if ms := source.module_suffixes {
 		target.module_suffixes = ms.clone()
 	}
-	if explicit_nulls['newLine'] {
+	if has_nulls && explicit_nulls.items['newLine'] {
 		target.new_line = .none_
 	} else if source.new_line != .none_ {
 		target.new_line = source.new_line
 	}
-	if explicit_nulls['noCheck'] {
+	if has_nulls && explicit_nulls.items['noCheck'] {
 		target.no_check = .unknown
 	} else if source.no_check != .unknown {
 		target.no_check = source.no_check
 	}
-	if explicit_nulls['noDtsResolution'] {
+	if has_nulls && explicit_nulls.items['noDtsResolution'] {
 		target.no_dts_resolution = .unknown
 	} else if source.no_dts_resolution != .unknown {
 		target.no_dts_resolution = source.no_dts_resolution
 	}
-	if explicit_nulls['noEmit'] {
+	if has_nulls && explicit_nulls.items['noEmit'] {
 		target.no_emit = .unknown
 	} else if source.no_emit != .unknown {
 		target.no_emit = source.no_emit
 	}
-	if explicit_nulls['noEmitForJsFiles'] {
+	if has_nulls && explicit_nulls.items['noEmitForJsFiles'] {
 		target.no_emit_for_js_files = .unknown
 	} else if source.no_emit_for_js_files != .unknown {
 		target.no_emit_for_js_files = source.no_emit_for_js_files
 	}
-	if explicit_nulls['noEmitHelpers'] {
+	if has_nulls && explicit_nulls.items['noEmitHelpers'] {
 		target.no_emit_helpers = .unknown
 	} else if source.no_emit_helpers != .unknown {
 		target.no_emit_helpers = source.no_emit_helpers
 	}
-	if explicit_nulls['noEmitOnError'] {
+	if has_nulls && explicit_nulls.items['noEmitOnError'] {
 		target.no_emit_on_error = .unknown
 	} else if source.no_emit_on_error != .unknown {
 		target.no_emit_on_error = source.no_emit_on_error
 	}
-	if explicit_nulls['noErrorTruncation'] {
+	if has_nulls && explicit_nulls.items['noErrorTruncation'] {
 		target.no_error_truncation = .unknown
 	} else if source.no_error_truncation != .unknown {
 		target.no_error_truncation = source.no_error_truncation
 	}
-	if explicit_nulls['noFallthroughCasesInSwitch'] {
+	if has_nulls && explicit_nulls.items['noFallthroughCasesInSwitch'] {
 		target.no_fallthrough_cases_in_switch = .unknown
 	} else if source.no_fallthrough_cases_in_switch != .unknown {
 		target.no_fallthrough_cases_in_switch = source.no_fallthrough_cases_in_switch
 	}
-	if explicit_nulls['noImplicitAny'] {
+	if has_nulls && explicit_nulls.items['noImplicitAny'] {
 		target.no_implicit_any = .unknown
 	} else if source.no_implicit_any != .unknown {
 		target.no_implicit_any = source.no_implicit_any
 	}
-	if explicit_nulls['noImplicitOverride'] {
+	if has_nulls && explicit_nulls.items['noImplicitOverride'] {
 		target.no_implicit_override = .unknown
 	} else if source.no_implicit_override != .unknown {
 		target.no_implicit_override = source.no_implicit_override
 	}
-	if explicit_nulls['noImplicitReturns'] {
+	if has_nulls && explicit_nulls.items['noImplicitReturns'] {
 		target.no_implicit_returns = .unknown
 	} else if source.no_implicit_returns != .unknown {
 		target.no_implicit_returns = source.no_implicit_returns
 	}
-	if explicit_nulls['noImplicitThis'] {
+	if has_nulls && explicit_nulls.items['noImplicitThis'] {
 		target.no_implicit_this = .unknown
 	} else if source.no_implicit_this != .unknown {
 		target.no_implicit_this = source.no_implicit_this
 	}
-	if explicit_nulls['noLib'] {
+	if has_nulls && explicit_nulls.items['noLib'] {
 		target.no_lib = .unknown
 	} else if source.no_lib != .unknown {
 		target.no_lib = source.no_lib
 	}
-	if explicit_nulls['noPropertyAccessFromIndexSignature'] {
+	if has_nulls && explicit_nulls.items['noPropertyAccessFromIndexSignature'] {
 		target.no_property_access_from_index_signature = .unknown
 	} else if source.no_property_access_from_index_signature != .unknown {
 		target.no_property_access_from_index_signature = source.no_property_access_from_index_signature
 	}
-	if explicit_nulls['noResolve'] {
+	if has_nulls && explicit_nulls.items['noResolve'] {
 		target.no_resolve = .unknown
 	} else if source.no_resolve != .unknown {
 		target.no_resolve = source.no_resolve
 	}
-	if explicit_nulls['noUncheckedIndexedAccess'] {
+	if has_nulls && explicit_nulls.items['noUncheckedIndexedAccess'] {
 		target.no_unchecked_indexed_access = .unknown
 	} else if source.no_unchecked_indexed_access != .unknown {
 		target.no_unchecked_indexed_access = source.no_unchecked_indexed_access
 	}
-	if explicit_nulls['noUncheckedSideEffectImports'] {
+	if has_nulls && explicit_nulls.items['noUncheckedSideEffectImports'] {
 		target.no_unchecked_side_effect_imports = .unknown
 	} else if source.no_unchecked_side_effect_imports != .unknown {
 		target.no_unchecked_side_effect_imports = source.no_unchecked_side_effect_imports
 	}
-	if explicit_nulls['noUnusedLocals'] {
+	if has_nulls && explicit_nulls.items['noUnusedLocals'] {
 		target.no_unused_locals = .unknown
 	} else if source.no_unused_locals != .unknown {
 		target.no_unused_locals = source.no_unused_locals
 	}
-	if explicit_nulls['noUnusedParameters'] {
+	if has_nulls && explicit_nulls.items['noUnusedParameters'] {
 		target.no_unused_parameters = .unknown
 	} else if source.no_unused_parameters != .unknown {
 		target.no_unused_parameters = source.no_unused_parameters
 	}
-	if explicit_nulls['outDir'] {
+	if has_nulls && explicit_nulls.items['outDir'] {
 		target.out_dir = ''
 	} else if source.out_dir != '' {
 		target.out_dir = source.out_dir
 	}
-	if explicit_nulls['outFile'] {
+	if has_nulls && explicit_nulls.items['outFile'] {
 		target.out_file = ''
 	} else if source.out_file != '' {
 		target.out_file = source.out_file
 	}
-	if explicit_nulls['paths'] {
+	if has_nulls && explicit_nulls.items['paths'] {
 		target.paths = none
 		target.paths_base_path = ''
 	} else if p := source.paths {
@@ -3232,197 +3336,197 @@ pub fn merge_compiler_options(mut target CompilerOptions, source &CompilerOption
 			target.paths_base_path = source.paths_base_path
 		}
 	}
-	if explicit_nulls['plugins'] {
+	if has_nulls && explicit_nulls.items['plugins'] {
 		target.plugins = none
 	} else if pl := source.plugins {
 		target.plugins = pl.clone()
 	}
-	if explicit_nulls['pprofDir'] {
+	if has_nulls && explicit_nulls.items['pprofDir'] {
 		target.pprof_dir = ''
 	} else if source.pprof_dir != '' {
 		target.pprof_dir = source.pprof_dir
 	}
-	if explicit_nulls['preserveConstEnums'] {
+	if has_nulls && explicit_nulls.items['preserveConstEnums'] {
 		target.preserve_const_enums = .unknown
 	} else if source.preserve_const_enums != .unknown {
 		target.preserve_const_enums = source.preserve_const_enums
 	}
-	if explicit_nulls['preserveSymlinks'] {
+	if has_nulls && explicit_nulls.items['preserveSymlinks'] {
 		target.preserve_symlinks = .unknown
 	} else if source.preserve_symlinks != .unknown {
 		target.preserve_symlinks = source.preserve_symlinks
 	}
-	if explicit_nulls['preserveWatchOutput'] {
+	if has_nulls && explicit_nulls.items['preserveWatchOutput'] {
 		target.preserve_watch_output = .unknown
 	} else if source.preserve_watch_output != .unknown {
 		target.preserve_watch_output = source.preserve_watch_output
 	}
-	if explicit_nulls['pretty'] {
+	if has_nulls && explicit_nulls.items['pretty'] {
 		target.pretty = .unknown
 	} else if source.pretty != .unknown {
 		target.pretty = source.pretty
 	}
-	if explicit_nulls['project'] {
+	if has_nulls && explicit_nulls.items['project'] {
 		target.project = ''
 	} else if source.project != '' {
 		target.project = source.project
 	}
-	if explicit_nulls['quiet'] {
+	if has_nulls && explicit_nulls.items['quiet'] {
 		target.quiet = .unknown
 	} else if source.quiet != .unknown {
 		target.quiet = source.quiet
 	}
-	if explicit_nulls['reactNamespace'] {
+	if has_nulls && explicit_nulls.items['reactNamespace'] {
 		target.react_namespace = ''
 	} else if source.react_namespace != '' {
 		target.react_namespace = source.react_namespace
 	}
-	if explicit_nulls['removeComments'] {
+	if has_nulls && explicit_nulls.items['removeComments'] {
 		target.remove_comments = .unknown
 	} else if source.remove_comments != .unknown {
 		target.remove_comments = source.remove_comments
 	}
-	if explicit_nulls['resolveJsonModule'] {
+	if has_nulls && explicit_nulls.items['resolveJsonModule'] {
 		target.resolve_json_module = .unknown
 	} else if source.resolve_json_module != .unknown {
 		target.resolve_json_module = source.resolve_json_module
 	}
-	if explicit_nulls['resolvePackageJsonExports'] {
+	if has_nulls && explicit_nulls.items['resolvePackageJsonExports'] {
 		target.resolve_package_json_exports = .unknown
 	} else if source.resolve_package_json_exports != .unknown {
 		target.resolve_package_json_exports = source.resolve_package_json_exports
 	}
-	if explicit_nulls['resolvePackageJsonImports'] {
+	if has_nulls && explicit_nulls.items['resolvePackageJsonImports'] {
 		target.resolve_package_json_imports = .unknown
 	} else if source.resolve_package_json_imports != .unknown {
 		target.resolve_package_json_imports = source.resolve_package_json_imports
 	}
-	if explicit_nulls['rewriteRelativeImportExtensions'] {
+	if has_nulls && explicit_nulls.items['rewriteRelativeImportExtensions'] {
 		target.rewrite_relative_import_extensions = .unknown
 	} else if source.rewrite_relative_import_extensions != .unknown {
 		target.rewrite_relative_import_extensions = source.rewrite_relative_import_extensions
 	}
-	if explicit_nulls['rootDir'] {
+	if has_nulls && explicit_nulls.items['rootDir'] {
 		target.root_dir = ''
 	} else if source.root_dir != '' {
 		target.root_dir = source.root_dir
 	}
-	if explicit_nulls['rootDirs'] {
+	if has_nulls && explicit_nulls.items['rootDirs'] {
 		target.root_dirs = none
 	} else if rd := source.root_dirs {
 		target.root_dirs = rd.clone()
 	}
-	if explicit_nulls['singleThreaded'] {
+	if has_nulls && explicit_nulls.items['singleThreaded'] {
 		target.single_threaded = .unknown
 	} else if source.single_threaded != .unknown {
 		target.single_threaded = source.single_threaded
 	}
-	if explicit_nulls['skipDefaultLibCheck'] {
+	if has_nulls && explicit_nulls.items['skipDefaultLibCheck'] {
 		target.skip_default_lib_check = .unknown
 	} else if source.skip_default_lib_check != .unknown {
 		target.skip_default_lib_check = source.skip_default_lib_check
 	}
-	if explicit_nulls['skipLibCheck'] {
+	if has_nulls && explicit_nulls.items['skipLibCheck'] {
 		target.skip_lib_check = .unknown
 	} else if source.skip_lib_check != .unknown {
 		target.skip_lib_check = source.skip_lib_check
 	}
-	if explicit_nulls['sourceMap'] {
+	if has_nulls && explicit_nulls.items['sourceMap'] {
 		target.source_map = .unknown
 	} else if source.source_map != .unknown {
 		target.source_map = source.source_map
 	}
-	if explicit_nulls['sourceRoot'] {
+	if has_nulls && explicit_nulls.items['sourceRoot'] {
 		target.source_root = ''
 	} else if source.source_root != '' {
 		target.source_root = source.source_root
 	}
-	if explicit_nulls['stableTypeOrdering'] {
+	if has_nulls && explicit_nulls.items['stableTypeOrdering'] {
 		target.stable_type_ordering = .unknown
 	} else if source.stable_type_ordering != .unknown {
 		target.stable_type_ordering = source.stable_type_ordering
 	}
-	if explicit_nulls['strict'] {
+	if has_nulls && explicit_nulls.items['strict'] {
 		target.strict = .unknown
 	} else if source.strict != .unknown {
 		target.strict = source.strict
 	}
-	if explicit_nulls['strictBindCallApply'] {
+	if has_nulls && explicit_nulls.items['strictBindCallApply'] {
 		target.strict_bind_call_apply = .unknown
 	} else if source.strict_bind_call_apply != .unknown {
 		target.strict_bind_call_apply = source.strict_bind_call_apply
 	}
-	if explicit_nulls['strictBuiltinIteratorReturn'] {
+	if has_nulls && explicit_nulls.items['strictBuiltinIteratorReturn'] {
 		target.strict_builtin_iterator_return = .unknown
 	} else if source.strict_builtin_iterator_return != .unknown {
 		target.strict_builtin_iterator_return = source.strict_builtin_iterator_return
 	}
-	if explicit_nulls['strictFunctionTypes'] {
+	if has_nulls && explicit_nulls.items['strictFunctionTypes'] {
 		target.strict_function_types = .unknown
 	} else if source.strict_function_types != .unknown {
 		target.strict_function_types = source.strict_function_types
 	}
-	if explicit_nulls['strictNullChecks'] {
+	if has_nulls && explicit_nulls.items['strictNullChecks'] {
 		target.strict_null_checks = .unknown
 	} else if source.strict_null_checks != .unknown {
 		target.strict_null_checks = source.strict_null_checks
 	}
-	if explicit_nulls['strictPropertyInitialization'] {
+	if has_nulls && explicit_nulls.items['strictPropertyInitialization'] {
 		target.strict_property_initialization = .unknown
 	} else if source.strict_property_initialization != .unknown {
 		target.strict_property_initialization = source.strict_property_initialization
 	}
-	if explicit_nulls['stripInternal'] {
+	if has_nulls && explicit_nulls.items['stripInternal'] {
 		target.strip_internal = .unknown
 	} else if source.strip_internal != .unknown {
 		target.strip_internal = source.strip_internal
 	}
-	if explicit_nulls['suppressOutputPathCheck'] {
+	if has_nulls && explicit_nulls.items['suppressOutputPathCheck'] {
 		target.suppress_output_path_check = .unknown
 	} else if source.suppress_output_path_check != .unknown {
 		target.suppress_output_path_check = source.suppress_output_path_check
 	}
-	if explicit_nulls['target'] {
+	if has_nulls && explicit_nulls.items['target'] {
 		target.target = .none_
 	} else if source.target != .none_ {
 		target.target = source.target
 	}
-	if explicit_nulls['traceResolution'] {
+	if has_nulls && explicit_nulls.items['traceResolution'] {
 		target.trace_resolution = .unknown
 	} else if source.trace_resolution != .unknown {
 		target.trace_resolution = source.trace_resolution
 	}
-	if explicit_nulls['tsBuildInfoFile'] {
+	if has_nulls && explicit_nulls.items['tsBuildInfoFile'] {
 		target.ts_build_info_file = ''
 	} else if source.ts_build_info_file != '' {
 		target.ts_build_info_file = source.ts_build_info_file
 	}
-	if explicit_nulls['typeRoots'] {
+	if has_nulls && explicit_nulls.items['typeRoots'] {
 		target.type_roots = none
 	} else if tr := source.type_roots {
 		target.type_roots = tr.clone()
 	}
-	if explicit_nulls['types'] {
+	if has_nulls && explicit_nulls.items['types'] {
 		target.types = none
 	} else if ty := source.types {
 		target.types = ty.clone()
 	}
-	if explicit_nulls['useDefineForClassFields'] {
+	if has_nulls && explicit_nulls.items['useDefineForClassFields'] {
 		target.use_define_for_class_fields = .unknown
 	} else if source.use_define_for_class_fields != .unknown {
 		target.use_define_for_class_fields = source.use_define_for_class_fields
 	}
-	if explicit_nulls['useUnknownInCatchVariables'] {
+	if has_nulls && explicit_nulls.items['useUnknownInCatchVariables'] {
 		target.use_unknown_in_catch_variables = .unknown
 	} else if source.use_unknown_in_catch_variables != .unknown {
 		target.use_unknown_in_catch_variables = source.use_unknown_in_catch_variables
 	}
-	if explicit_nulls['verbatimModuleSyntax'] {
+	if has_nulls && explicit_nulls.items['verbatimModuleSyntax'] {
 		target.verbatim_module_syntax = .unknown
 	} else if source.verbatim_module_syntax != .unknown {
 		target.verbatim_module_syntax = source.verbatim_module_syntax
 	}
-	if explicit_nulls['checkers'] {
+	if has_nulls && explicit_nulls.items['checkers'] {
 		target.checkers = none
 	} else if ch := source.checkers {
 		target.checkers = ch
@@ -3454,13 +3558,10 @@ pub mut:
 }
 
 pub fn parse_command_line(args []string, host fs.VFS, current_dir string) ParsedCliResult {
-	compiler_map := new_option_name_map(options_declarations())
-	watch_map := new_option_name_map(watch_options_declarations())
-	build_map := new_option_name_map(options_for_build())
 	mut state := CliParseState{
-		compiler_map: compiler_map
-		watch_map: watch_map
-		build_map: build_map
+		compiler_map: cached_option_tables.compiler_map
+		watch_map: cached_option_tables.watch_map
+		build_map: cached_option_tables.options_for_build_map
 		is_build_mode: false
 		host: host
 		current_dir: current_dir
@@ -3475,13 +3576,10 @@ pub fn parse_command_line(args []string, host fs.VFS, current_dir string) Parsed
 }
 
 pub fn parse_build_command_line(args []string, host fs.VFS, current_dir string) ParsedBuildCommandLine {
-	build_map := new_option_name_map(build_options_declarations())
-	watch_map := new_option_name_map(watch_options_declarations())
-	compiler_map := new_option_name_map(options_declarations())
 	mut state := CliParseState{
-		compiler_map: build_map
-		watch_map: watch_map
-		build_map: compiler_map
+		compiler_map: cached_option_tables.build_map
+		watch_map: cached_option_tables.watch_map
+		build_map: cached_option_tables.compiler_map
 		is_build_mode: true
 		host: host
 		current_dir: current_dir

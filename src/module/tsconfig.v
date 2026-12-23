@@ -667,7 +667,8 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	compiler_opts.config_file_path = fs.normalize_slashes(abs_config)
 
 	// Enforce composite: true => declaration: true and incremental: true
-	enforce_and_validate_compiler_options(mut compiler_opts, abs_config, mut errors)
+	enforce_and_validate_compiler_options_with_raw(mut compiler_opts, abs_config, raw, mut
+		errors)
 
 	// Extract files, include, exclude, references, compileOnSave
 	mut compile_on_save := false
@@ -1079,9 +1080,9 @@ fn parse_own_config(root JsonValue, config_file_name string, base_path string, h
 	mut extended_paths := []string{}
 	mut errors := []diag.Diagnostic{}
 
-	compiler_map := new_option_name_map(options_declarations())
-	ta_map := new_option_name_map(type_acquisition_declarations())
-	watch_map := new_option_name_map(watch_options_declarations())
+	compiler_map := get_compiler_option_name_map()
+	ta_map := get_ta_option_name_map()
+	watch_map := get_watch_option_name_map()
 
 	mut root_compiler_opt_props := []JsonProperty{}
 
@@ -1442,6 +1443,43 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 // ============================================================================
 
 pub fn enforce_and_validate_compiler_options(mut opts CompilerOptions, config_file_name string, mut errors []diag.Diagnostic) {
+	enforce_and_validate_compiler_options_with_raw(mut opts, config_file_name, JsonValue{}, mut
+		errors)
+}
+
+fn find_paths_prop(paths_json JsonValue, pattern string) ?JsonProperty {
+	if paths_json.kind != .object_kind {
+		return none
+	}
+	for prop in paths_json.properties {
+		if prop.key == pattern {
+			return prop
+		}
+	}
+	return none
+}
+
+fn find_paths_sub_span(prop ?JsonProperty, sub_idx int) (i32, i32) {
+	if p := prop {
+		if p.value.kind == .array_kind {
+			mut str_i := 0
+			for elem in p.value.elements {
+				if elem.kind == .null_kind {
+					continue
+				}
+				if elem.kind == .string_kind {
+					if str_i == sub_idx {
+						return elem.pos, elem.end - elem.pos
+					}
+					str_i++
+				}
+			}
+		}
+	}
+	return 0, 0
+}
+
+fn enforce_and_validate_compiler_options_with_raw(mut opts CompilerOptions, config_file_name string, raw JsonValue, mut errors []diag.Diagnostic) {
 	if opts.composite.is_true() {
 		if opts.declaration.is_false() {
 			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 6304)
@@ -1563,30 +1601,48 @@ pub fn enforce_and_validate_compiler_options(mut opts CompilerOptions, config_fi
 	}
 
 	if paths := opts.paths {
+		mut paths_json := JsonValue{}
+		if co := raw.get('compilerOptions') {
+			if pval := co.get('paths') {
+				paths_json = pval
+			}
+		}
 		for entry in paths.entries {
+			prop := find_paths_prop(paths_json, entry.pattern)
+			key_pos, key_len := if p := prop {
+				p.key_pos, p.key_end - p.key_pos
+			} else {
+				i32(0), i32(0)
+			}
+			val_pos, val_len := if p := prop {
+				p.value.pos, p.value.end - p.value.pos
+			} else {
+				i32(0), i32(0)
+			}
 			if entry.pattern.count('*') > 1 {
-				errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5061,
-					entry.pattern)
+				errors << diag.new_diagnostic_by_code(0, config_file_name, key_pos, key_len,
+					5061, entry.pattern)
 			}
 			if subs := entry.substitutions {
 				if subs.len == 0 {
-					errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5066,
-						entry.pattern)
+					errors << diag.new_diagnostic_by_code(0, config_file_name, val_pos,
+						val_len, 5066, entry.pattern)
 				}
-				for sub in subs {
+				for sub_idx, sub in subs {
+					sub_pos, sub_len := find_paths_sub_span(prop, sub_idx)
 					if sub.count('*') > 1 {
-						errors << diag.new_diagnostic_by_code(0, config_file_name, 0,
-							0, 5062, sub, entry.pattern)
+						errors << diag.new_diagnostic_by_code(0, config_file_name, sub_pos,
+							sub_len, 5062, sub, entry.pattern)
 					}
 					if !fs.path_is_relative(sub) && !fs.path_is_absolute(sub)
 						&& !starts_with_config_dir_template(sub) {
-						errors << diag.new_diagnostic_by_code(0, config_file_name, 0,
-							0, 5090)
+						errors << diag.new_diagnostic_by_code(0, config_file_name, sub_pos,
+							sub_len, 5090)
 					}
 				}
 			} else {
-				errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5063,
-					entry.pattern)
+				errors << diag.new_diagnostic_by_code(0, config_file_name, val_pos, val_len,
+					5063, entry.pattern)
 			}
 		}
 	}
