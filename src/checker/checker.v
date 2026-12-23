@@ -4,7 +4,6 @@ import ast
 import binder
 import diag
 import mem
-import os
 import sync.stdatomic
 import time
 
@@ -38,7 +37,6 @@ struct FlowStateCacheEntry {
 
 pub struct CallArgCacheEntry {
 pub:
-	node           mem.NodeId
 	contextual     mem.TypeId
 	res_ty         mem.TypeId
 	diags          []diag.Diagnostic
@@ -48,7 +46,8 @@ pub:
 	fn_ctx_ret     mem.TypeId
 	fn_ret_ty      mem.TypeId
 pub mut:
-	gen int
+	node mem.NodeId
+	gen  int
 }
 
 pub struct CallArgCache {
@@ -57,6 +56,12 @@ pub mut:
 	entries      []CallArgCacheEntry
 	trim_gen     int
 	can_rollback bool
+}
+
+struct AtomInternCacheEntry {
+	hash u64
+	atom mem.AtomId
+	text string
 }
 
 pub struct Checker {
@@ -118,7 +123,9 @@ pub mut:
 	active_flow_refs           mem.FlatMapU64[u8]
 	active_flow_calls          mem.FlatMapU64[u8]
 	active_flow_assigns        mem.FlatMapU64[u8]
+	active_call_exprs          mem.FlatMapU64[u8]
 	flow_ref_cache             mem.FlatMapU64[FlowRefCacheEntry]
+	flow_assign_cache          mem.FlatMapU64[mem.TypeId]
 	flow_state_map             mem.FlatMapU64[u32]
 	flow_state_entries         []FlowStateCacheEntry
 	type_variances             mem.FlatMapU64[u64]
@@ -166,53 +173,71 @@ pub mut:
 	// Shared symbol declared/resolved type cache for --fast mode (indexed by GlobalSymbolId)
 	shared_sym_types      &SharedSymbolCache = unsafe { nil }
 	stats                 CheckerStats
+	atom_text_cache       [1024]AtomTextCacheEntry
+	atom_intern_cache     [1024]AtomInternCacheEntry
 	// Per-file statement limit for FileParts
 	part_end_pos          i32 = -1
 	is_part_worker        bool
-	prof_rels             u64
-	prof_members          u64
-	prof_mem_miss         u64
-	prof_mem_miss_kind    [32]u64
-	prof_flows            u64
-	prof_sym_res          u64
-	prof_t2s              u64
-	prof_call_depth       int
-	prof_call_ms          i64
-	prof_jsx_depth        int
-	prof_jsx_ms           i64
-	prof_flow_ref_hits    u64
-	prof_flow_state_hits  u64
-	prof_flow_walks       u64
-	prof_flow_deep        u64
-	prof_call_count       u64
-	prof_call_cands       u64
-	prof_call_retries     u64
-	prof_sig_insts        u64
-	prof_call_in_flow     u64
-	prof_call_in_sup      u64
-	prof_call_retry_depth int
-	prof_call_in_retry    u64
-	prof_call_pass3       u64
 }
 
 pub struct SharedSymbolCache {
+pub:
+	len int
 pub mut:
-	resolved_types      []u64 // atomic TypeId per GlobalSymbolId
-	declared_types      []u64 // atomic TypeId per GlobalSymbolId
-	this_types          []u64 // atomic TypeId per GlobalSymbolId
-	alias_targets       []u64 // atomic TypeId per GlobalSymbolId
-	builtin_type_params []u64 // atomic packed (start << 32) | len per GlobalSymbolId
+	buf                 &u64 = unsafe { nil }
+	resolved_types      &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
+	declared_types      &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
+	this_types          &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
+	alias_targets       &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
+	builtin_type_params &u64 = unsafe { nil } // atomic packed (start << 32) | len per GlobalSymbolId
 }
 
 pub fn new_shared_symbol_cache(num_symbols int) &SharedSymbolCache {
 	n := if num_symbols < 16 { 16 } else { num_symbols + 1 }
+	buf := mem.alloc_noscan_array[u64](n * 5)
 	return &SharedSymbolCache{
-		resolved_types: []u64{len: n}
-		declared_types: []u64{len: n}
-		this_types: []u64{len: n}
-		alias_targets: []u64{len: n}
-		builtin_type_params: []u64{len: n}
+		len: n
+		buf: buf
+		resolved_types: buf
+		declared_types: unsafe { buf + n }
+		this_types: unsafe { buf + n * 2 }
+		alias_targets: unsafe { buf + n * 3 }
+		builtin_type_params: unsafe { buf + n * 4 }
 	}
+}
+
+pub fn (mut s SharedSymbolCache) free() {
+	if !isnil(s.buf) {
+		mem.free_noscan(s.buf)
+		s.buf = unsafe { nil }
+		s.resolved_types = unsafe { nil }
+		s.declared_types = unsafe { nil }
+		s.this_types = unsafe { nil }
+		s.alias_targets = unsafe { nil }
+		s.builtin_type_params = unsafe { nil }
+	}
+}
+
+@[inline]
+fn (s &SharedSymbolCache) load_slot(arr &u64, sym_id GlobalSymbolId) u64 {
+	if isnil(arr) || int(sym_id) >= s.len {
+		return 0
+	}
+	return stdatomic.load_u64(unsafe { &arr[sym_id] })
+}
+
+@[inline]
+fn (mut s SharedSymbolCache) cas_slot(arr &u64, sym_id GlobalSymbolId, val u64) u64 {
+	if isnil(arr) || int(sym_id) >= s.len {
+		return val
+	}
+	if !stdatomic.compare_and_swap_u64(unsafe { &arr[sym_id] }, 0, val) {
+		winner := stdatomic.load_u64(unsafe { &arr[sym_id] })
+		if winner != 0 {
+			return winner
+		}
+	}
+	return val
 }
 
 pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]RelationCache, shared_syms &SharedSymbolCache, mode CheckExecutionMode, alone bool, worker_id int, cancel &mem.CancelToken) &Checker {
@@ -288,7 +313,9 @@ pub fn (mut c Checker) free() {
 	c.active_flow_refs.free()
 	c.active_flow_calls.free()
 	c.active_flow_assigns.free()
+	c.active_call_exprs.free()
 	c.flow_ref_cache.free()
+	c.flow_assign_cache.free()
 	c.flow_state_map.free()
 	unsafe {
 		c.flow_state_entries.free()
@@ -403,8 +430,28 @@ fn (c &Checker) is_cancelled() bool {
 
 @[inline]
 fn (mut c Checker) intern_atom(s string) mem.AtomId {
+	if s.len == 0 {
+		return mem.empty_atom_id
+	}
+	mut h := u64(14695981039346656037)
+	for i in 0 .. s.len {
+		h ^= u64(unsafe { s.str[i] })
+		h *= u64(1099511628211)
+	}
+	idx := int(h & 1023)
+	if c.atom_intern_cache[idx].atom != mem.empty_atom_id
+		&& c.atom_intern_cache[idx].hash == h
+		&& c.atom_intern_cache[idx].text == s {
+		return c.atom_intern_cache[idx].atom
+	}
 	mut a := unsafe { c.store.atoms }
-	return a.intern(s)
+	id := a.intern(s)
+	c.atom_intern_cache[idx] = AtomInternCacheEntry{
+		hash: h
+		atom: id
+		text: s.clone()
+	}
+	return id
 }
 
 @[inline]
@@ -412,8 +459,18 @@ fn (c &Checker) atom_text(atom mem.AtomId) string {
 	if atom == mem.empty_atom_id {
 		return ''
 	}
+	idx := u32(atom) & 1023
+	if c.atom_text_cache[idx].atom == atom {
+		return c.atom_text_cache[idx].text
+	}
 	mut a := unsafe { c.store.atoms }
-	return a.text(atom)
+	txt := a.text(atom)
+	mut self := unsafe { c }
+	self.atom_text_cache[idx] = AtomTextCacheEntry{
+		atom: atom
+		text: txt
+	}
+	return txt
 }
 
 @[inline]
@@ -517,34 +574,6 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 		return []diag.Diagnostic{}
 	}
 	t0 := time.ticks()
-	p_rels0 := c.prof_rels
-	p_mem0 := c.prof_members
-	p_mm0 := c.prof_mem_miss
-	if c.prof_mem_miss > 0 {
-		for ki in 0 .. 32 {
-			c.prof_mem_miss_kind[ki] = 0
-		}
-	}
-	p_flo0 := c.prof_flows
-	p_sym0 := c.prof_sym_res
-	p_t2s0 := c.prof_t2s
-	p_cms0 := c.prof_call_ms
-	p_jms0 := c.prof_jsx_ms
-	p_frh0 := c.prof_flow_ref_hits
-	p_fsh0 := c.prof_flow_state_hits
-	p_fw0 := c.prof_flow_walks
-	p_fd0 := c.prof_flow_deep
-	p_cc0 := c.prof_call_count
-	p_cd0 := c.prof_call_cands
-	p_cr0 := c.prof_call_retries
-	p_si0 := c.prof_sig_insts
-	p_cf0 := c.prof_call_in_flow
-	p_cs0 := c.prof_call_in_sup
-	p_cre0 := c.prof_call_in_retry
-	p_cp30 := c.prof_call_pass3
-	p_ty0 := c.store.types.count()
-	p_sig0 := c.store.signatures.count()
-	p_inst0 := c.local_inst_count
 	c.sf = c.env.files[file_idx]
 	c.bf = c.env.bound_files[file_idx]
 	c.file_idx = file_idx
@@ -552,15 +581,32 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	c.checking_file_idx = file_idx
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
-	if c.flow_depth == 0 {
+	if prev_checking < 0 && c.flow_depth == 0 {
 		c.flow_ref_cache.clear()
+		c.flow_assign_cache.clear()
 		c.flow_state_map.clear()
 		c.flow_state_entries.clear()
+		c.resolved_call_sigs.clear()
+		c.active_call_exprs.clear()
+		if c.instantiation_cache.count() > 524288 {
+			c.instantiation_cache.clear()
+		}
+		if c.sig_inst_cache.count() > 262144 {
+			c.sig_inst_cache.clear()
+		}
+		if c.store.shared {
+			if c.lazy_props.len > 65536 {
+				c.lazy_props.clear()
+				c.lazy_prop_map.clear()
+			}
+		} else {
+			if c.lazy_props.len > 131072 {
+				c.lazy_props.clear()
+				c.lazy_prop_map.clear()
+			}
+		}
 	}
 
-	if os.getenv('KESTREL_TRACE') != '' {
-		eprintln('FILE_ENTER idx=${file_idx} ${c.sf.file_name}')
-	}
 	// Skip JS files unless allowJs + (checkJs or @ts-check)
 	if c.sf.is_js() && !c.should_check_js_file(c.sf) {
 		c.checking_file_idx = prev_checking
@@ -576,7 +622,6 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	}
 
 	// Check each top-level statement
-	prof_on := os.getenv('KESTREL_PROFILE') != ''
 	stmts := c.sf.statement_nodes()
 	for stmt in stmts {
 		if c.is_cancelled() {
@@ -585,26 +630,11 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 		if c.part_end_pos >= 0 && c.sf.pos(stmt) >= c.part_end_pos {
 			break
 		}
-		t_st0 := if prof_on { time.ticks() } else { 0 }
 		c.check_source_element(stmt)
-		if prof_on {
-			st_ms := time.ticks() - t_st0
-			if st_ms > 40 {
-				sline := c.sf.line_map.line_of_position(int(c.sf.pos(stmt))) + 1
-				eprintln('SLOW_STMT ${st_ms}ms kind=${c.sf.kind(stmt)} line=${sline} ${c.sf.file_name}')
-			}
-		}
 	}
 
 	// Apply comment directives (@ts-ignore / @ts-expect-error)
-	t_cd0 := if prof_on { time.ticks() } else { 0 }
 	filtered := c.apply_comment_directives(c.sf, c.file_diagnostics)
-	if prof_on {
-		cd_ms := time.ticks() - t_cd0
-		if cd_ms > 40 {
-			eprintln('SLOW_DIRECTIVE ${cd_ms}ms ${c.sf.file_name}')
-		}
-	}
 	c.checking_file_idx = prev_checking
 	if c.local_inst_count > 0 {
 		if c.store.shared {
@@ -617,26 +647,6 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	dt_ms := u64(time.ticks() - t0)
 	c.stats.files_checked++
 	c.stats.check_time_ns += dt_ms * 1_000_000
-	if dt_ms > 100 && os.getenv('KESTREL_PROFILE') != '' {
-		mut top_k := 0
-		mut top_kc := u64(0)
-		for ki in 0 .. 32 {
-			if c.prof_mem_miss_kind[ki] > top_kc {
-				top_kc = c.prof_mem_miss_kind[ki]
-				top_k = ki
-			}
-		}
-		eprintln('SLOW_FILE ${dt_ms}ms types=+${c.store.types.count() - p_ty0} sigs=+${c.store.signatures.count() - p_sig0} inst=+${c.local_inst_count - p_inst0} rels=+${c.prof_rels - p_rels0} mem=+${c.prof_members - p_mem0} miss=+${c.prof_mem_miss - p_mm0}(top_k=${top_k}:${top_kc}) flow=+${c.prof_flows - p_flo0} sym=+${c.prof_sym_res - p_sym0} t2s=+${c.prof_t2s - p_t2s0} call=${c.prof_call_ms - p_cms0}ms jsx=${c.prof_jsx_ms - p_jms0}ms ${c.sf.file_name}')
-		if os.getenv('KESTREL_PROFILE') == '2' {
-			mut kinds_str := ''
-			for ki in 0 .. 32 {
-				if c.prof_mem_miss_kind[ki] > 0 {
-					kinds_str += '${ki}:${c.prof_mem_miss_kind[ki]} '
-				}
-			}
-			eprintln('  DETAIL flow_ref_hit=${c.prof_flow_ref_hits - p_frh0} flow_state_hit=${c.prof_flow_state_hits - p_fsh0} flow_walk=${c.prof_flow_walks - p_fw0} flow_deep=${c.prof_flow_deep - p_fd0} calls=${c.prof_call_count - p_cc0} cands=${c.prof_call_cands - p_cd0} retries=${c.prof_call_retries - p_cr0} in_flow=${c.prof_call_in_flow - p_cf0} in_sup=${c.prof_call_in_sup - p_cs0} in_retry=${c.prof_call_in_retry - p_cre0} pass3=${c.prof_call_pass3 - p_cp30} sig_insts=${c.prof_sig_insts - p_si0} miss_kinds=[${kinds_str}]')
-		}
-	}
 	return filtered
 }
 
@@ -853,7 +863,7 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 			mut eff := if is_const {
 				c.get_regular_type_of_object_literal(c.store.get_regular_type_of_literal_type(init_ty))
 			} else {
-				c.get_widened_type(init_ty)
+				c.get_widened_mutable_type(init_ty)
 			}
 			if is_const && (c.store.flags(eff) & tf_es_symbol) != 0
 				&& (c.store.flags(eff) & tf_unique_es_symbol) == 0
@@ -861,12 +871,18 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 				if c.is_symbol_factory_call(v.initializer) {
 					vsym := c.get_resolved_symbol(v.name)
 					if vsym != nil_global_symbol_id {
-						eff = c.store.alloc_raw_type(TypeData{
-							flags: tf_unique_es_symbol
-							kind: .unique_es_symbol
-							symbol: vsym
-							scalar0: u32(v.name)
-						})
+						prev_rt := c.symbol_links.get_or_default(u64(vsym), SymbolLinks{}).resolved_type
+						if prev_rt != mem.nil_type_id
+							&& (c.store.flags(prev_rt) & tf_unique_es_symbol) != 0 {
+							eff = prev_rt
+						} else {
+							eff = c.store.alloc_raw_type(TypeData{
+								flags: tf_unique_es_symbol
+								kind: .unique_es_symbol
+								symbol: vsym
+								scalar0: u32(v.name)
+							})
+						}
 					}
 				}
 			}
@@ -2090,7 +2106,7 @@ fn (c &Checker) get_containing_function(node_in mem.NodeId) mem.NodeId {
 	return mem.nil_node_id
 }
 
-fn (c &Checker) get_property_name_text(name_node mem.NodeId) string {
+fn (mut c Checker) get_property_name_text(name_node mem.NodeId) string {
 	if name_node == mem.nil_node_id {
 		return ''
 	}
@@ -2114,6 +2130,50 @@ fn (c &Checker) get_property_name_text(name_node mem.NodeId) string {
 				return '[Symbol.${c.sf.tree.text_of(pv.name)}]'
 			}
 		}
+		if ek == .identifier || ek == .property_access_expression {
+			sym_id := c.get_resolved_symbol(expr)
+			if sym_id != nil_global_symbol_id {
+				rsym := c.resolve_alias(sym_id)
+				if rsym != nil_global_symbol_id {
+					sym := c.env.get_symbol(rsym)
+					if sym.value_decl != mem.nil_node_id {
+						dsf := c.env.source_file(sym.value_file)
+						if !isnil(dsf) && dsf.kind(sym.value_decl) == .variable_declaration {
+							vd := sym.value_decl
+							vparent := dsf.tree.parent(vd)
+							is_const := vparent != mem.nil_node_id
+								&& (dsf.tree.flags(vparent) & ast.nf_const) != 0
+							if is_const {
+								init := dsf.tree.initializer_of(vd)
+								if init != mem.nil_node_id {
+									ik := dsf.kind(init)
+									if ik == .string_literal || ik == .no_substitution_template_literal
+										|| ik == .numeric_literal {
+										return dsf.tree.literal_text(init)
+									}
+								}
+								tn := dsf.tree.type_of(vd)
+								if tn != mem.nil_node_id {
+									tk := dsf.kind(tn)
+									if tk == .literal_type {
+										lit := dsf.tree.get_node_field_row(tn, &ast.slot_literal)
+										if lit != mem.nil_node_id
+											&& dsf.kind(lit) in [.string_literal, .no_substitution_template_literal, .numeric_literal] {
+											return dsf.tree.literal_text(lit)
+										}
+									} else if tk == .type_operator {
+										op := unsafe { ast.SyntaxKind(u16(dsf.tree.get_field_row(tn, &ast.slot_operator))) }
+										if op == .unique_keyword {
+											return '__usym_${rsym}'
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	return ''
 }
@@ -2134,8 +2194,8 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
 		links.resolved_type = ty
 		c.symbol_links.set(u64(sym_id), links)
-		if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.resolved_types.len {
-			stdatomic.compare_and_swap_u64(&c.shared_sym_types.resolved_types[sym_id], 0, u64(ty))
+		if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.len {
+			c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types, sym_id, u64(ty))
 		}
 	}
 }

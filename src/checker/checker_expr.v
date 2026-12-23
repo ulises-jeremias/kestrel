@@ -5,7 +5,6 @@ import binder
 import mem
 import scanner
 import sync.stdatomic
-import time
 
 // ============================================================================
 // Expression Type Checking
@@ -210,14 +209,7 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 			return c.check_element_access(node)
 		}
 		.call_expression {
-			t_c0 := if c.prof_call_depth == 0 { time.ticks() } else { 0 }
-			c.prof_call_depth++
-			r := c.check_call_expression(node)
-			c.prof_call_depth--
-			if c.prof_call_depth == 0 {
-				c.prof_call_ms += time.ticks() - t_c0
-			}
-			return r
+			return c.check_call_expression(node)
 		}
 		.new_expression {
 			return c.check_new_expression(node)
@@ -328,24 +320,10 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 			return c.store.any_type
 		}
 		.jsx_element {
-			t_j0 := if c.prof_jsx_depth == 0 { time.ticks() } else { 0 }
-			c.prof_jsx_depth++
-			r := c.check_jsx_element(node)
-			c.prof_jsx_depth--
-			if c.prof_jsx_depth == 0 {
-				c.prof_jsx_ms += time.ticks() - t_j0
-			}
-			return r
+			return c.check_jsx_element(node)
 		}
 		.jsx_self_closing_element {
-			t_j0 := if c.prof_jsx_depth == 0 { time.ticks() } else { 0 }
-			c.prof_jsx_depth++
-			r := c.check_jsx_self_closing_element(node)
-			c.prof_jsx_depth--
-			if c.prof_jsx_depth == 0 {
-				c.prof_jsx_ms += time.ticks() - t_j0
-			}
-			return r
+			return c.check_jsx_self_closing_element(node)
 		}
 		.jsx_fragment {
 			return c.check_jsx_fragment(node)
@@ -1069,6 +1047,16 @@ fn (mut c Checker) check_element_access(node mem.NodeId) mem.TypeId {
 }
 
 fn (mut c Checker) check_call_expression(node mem.NodeId) mem.TypeId {
+	ckey := node_key(c.sf.file_id, node)
+	prev_ac := c.active_call_exprs.get_or_default(ckey, 0)
+	if prev_ac == 0 {
+		c.active_call_exprs.set(ckey, 1)
+	}
+	defer {
+		if prev_ac == 0 {
+			c.active_call_exprs.delete(ckey)
+		}
+	}
 	cv := c.sf.tree.as_call_expr(node)
 	ta_nodes := c.sf.tree.list_slice(cv.type_arguments)
 	mut targs := []mem.TypeId{cap: ta_nodes.len}
@@ -1746,7 +1734,7 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 		p_ty := if pv.type_node != mem.nil_node_id {
 			c.get_type_from_type_node(pv.type_node)
 		} else if pv.initializer != mem.nil_node_id {
-			c.get_widened_type(c.check_expression(pv.initializer))
+			c.get_widened_mutable_type(c.check_expression(pv.initializer))
 		} else {
 			c.store.any_type
 		}
@@ -1760,6 +1748,7 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 		}
 	}
 	ps, pl := c.store.sig_params.alloc_slice(sig_params)
+	min_args = c.compute_min_arg_count(sig_params)
 	mut sflags := sig_none
 	if has_rest {
 		sflags |= sig_has_rest_parameter
@@ -1787,15 +1776,10 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 // ============================================================================
 
 pub fn (mut c Checker) resolve_structured_type_members(ty mem.TypeId) &ResolvedMembers {
-	c.prof_members++
 	if existing := c.store.get_members(ty) {
 		return existing
 	}
 	d := c.store.get(ty)
-	c.prof_mem_miss++
-	if int(d.kind) < 32 {
-		c.prof_mem_miss_kind[int(d.kind)]++
-	}
 	match d.kind {
 		.type_reference {
 			target := d.type0
@@ -1859,6 +1843,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty mem.TypeId) &ResolvedM
 				return c.store.alloc_temp_members_for_cycle([]PropertyInfo{})
 			}
 			limit0 := c.rules.limit_seq
+			cycle0 := c.rules.cycle_seq
 			c.resolving_members.set(u64(ty), 1)
 			t_d := c.store.get(target)
 			if (t_d.object_flags & of_alias_target) != 0 && t_d.symbol != nil_global_symbol_id {
@@ -1913,7 +1898,11 @@ pub fn (mut c Checker) resolve_structured_type_members(ty mem.TypeId) &ResolvedM
 			for i in 0 .. t_rm.props_len {
 				p := c.store.prop_at(t_rm.props_start + i)
 				pt := c.instantiate_type(p.prop_type, mapper)
-				wt := c.instantiate_type(p.write_type, mapper)
+				wt := if p.write_type == p.prop_type {
+					pt
+				} else {
+					c.instantiate_type(p.write_type, mapper)
+				}
 				pi_out := PropertyInfo{
 					name_atom: p.name_atom
 					symbol: p.symbol
@@ -1978,7 +1967,9 @@ pub fn (mut c Checker) resolve_structured_type_members(ty mem.TypeId) &ResolvedM
 				}
 			}
 			c.resolving_members.delete(u64(ty))
-			if c.resolving_members.count() > 0 && (!target_published || c.rules.limit_seq != limit0) {
+			if c.resolving_members.count() > 0
+				&& ((!target_published && c.rules.cycle_seq != cycle0)
+				|| c.rules.limit_seq != limit0) {
 				if p_len == 0 {
 					return c.store.alloc_temp_members_for_cycle([]PropertyInfo{})
 				}
@@ -2426,13 +2417,34 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	mut incomplete_base := false
 
 	// First inherit from base classes / extended interfaces
-	for d in sym.declarations {
+	canonical_tps := c.get_type_parameters_of_type(ty)
+	for di, d in sym.declarations {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
+		mut decl_tp_mapper := nil_mapper_id
+		if di > 0 && canonical_tps.len > 0 {
+			d_tps := c.get_type_parameters_of_declaration(d.node)
+			if d_tps.len > 0 {
+				n_tp := if d_tps.len < canonical_tps.len { d_tps.len } else { canonical_tps.len }
+				mut diff_tp := false
+				for ti in 0 .. n_tp {
+					if d_tps[ti] != canonical_tps[ti] {
+						diff_tp = true
+						break
+					}
+				}
+				if diff_tp {
+					decl_tp_mapper = c.store.create_type_mapper(d_tps[..n_tp], canonical_tps[..n_tp])
+				}
+			}
+		}
 		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
 			tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
 			if tok == .extends_keyword {
 				for ht in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types)) {
-					base_ty := c.get_type_from_heritage_clause_element(ht)
+					mut base_ty := c.get_type_from_heritage_clause_element(ht)
+					if decl_tp_mapper != nil_mapper_id && base_ty != mem.nil_type_id {
+						base_ty = c.instantiate_type(base_ty, decl_tp_mapper)
+					}
 					if base_ty != ty && base_ty != mem.nil_type_id
 						&& (c.store.flags(base_ty) & tf_structured_type) != 0 {
 						base_decl := if c.store.kind(base_ty) == .type_reference {
@@ -2535,7 +2547,6 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	if base_props.len > 0 {
 		c.in_progress_props[ty] = base_props.clone()
 	}
-	canonical_tps := c.get_type_parameters_of_type(ty)
 	for di, d in sym.declarations {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		mut decl_tp_mapper := nil_mapper_id
@@ -3179,9 +3190,9 @@ fn (mut c Checker) get_type_parameters_of_type(ty mem.TypeId) []mem.TypeId {
 					return c.store.type_list_slice(links.type_params_start, links.type_params_len)
 				}
 			}
-			if !isnil(c.shared_sym_types)
-				&& int(d.symbol) < c.shared_sym_types.builtin_type_params.len {
-				packed := stdatomic.load_u64(&c.shared_sym_types.builtin_type_params[d.symbol])
+			if !isnil(c.shared_sym_types) {
+				packed := c.shared_sym_types.load_slot(c.shared_sym_types.builtin_type_params,
+					d.symbol)
 				if packed != 0 {
 					ts := u32(packed >> 32)
 					tl := u32(packed)
@@ -3197,16 +3208,13 @@ fn (mut c Checker) get_type_parameters_of_type(ty mem.TypeId) []mem.TypeId {
 				kind: .type_parameter
 			})
 			mut ts, mut tl := c.store.alloc_type_list([t_param])
-			if !isnil(c.shared_sym_types)
-				&& int(d.symbol) < c.shared_sym_types.builtin_type_params.len {
+			if !isnil(c.shared_sym_types) {
 				packed := (u64(ts) << 32) | u64(tl)
-				if !stdatomic.compare_and_swap_u64(&c.shared_sym_types.builtin_type_params[d.symbol],
-					0, packed) {
-					winner := stdatomic.load_u64(&c.shared_sym_types.builtin_type_params[d.symbol])
-					if winner != 0 {
-						ts = u32(winner >> 32)
-						tl = u32(winner)
-					}
+				winner := c.shared_sym_types.cas_slot(c.shared_sym_types.builtin_type_params,
+					d.symbol, packed)
+				if winner != packed && winner != 0 {
+					ts = u32(winner >> 32)
+					tl = u32(winner)
 				}
 			}
 			mut links := c.symbol_links.get_or_default(u64(d.symbol), SymbolLinks{})
@@ -3333,7 +3341,7 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 		if pv.type_node != mem.nil_node_id {
 			p_ty = c.get_type_from_type_node(pv.type_node)
 		} else if pv.initializer != mem.nil_node_id {
-			p_ty = c.get_widened_type(c.check_expression(pv.initializer))
+			p_ty = c.get_widened_mutable_type(c.check_expression(pv.initializer))
 		} else if i < ctx_params.len {
 			p_ty = ctx_params[i].param_type
 		} else {
@@ -3350,6 +3358,7 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 	}
 
 	ps, pl := c.store.sig_params.alloc_slice(sig_params)
+	min_args = c.compute_min_arg_count(sig_params)
 
 	// Return type & type predicate extraction
 	ret_node := c.sf.tree.type_of(decl)
@@ -4121,6 +4130,9 @@ pub fn (mut c Checker) get_property_of_type(ty mem.TypeId, atom mem.AtomId) ?Pro
 	}
 	rm := c.resolve_structured_type_members(ty)
 	if prop := c.store.find_property_in_members(rm, atom) {
+		if c.store.kind(ty) == .type_reference && c.store.get(ty).scalar1 > 0 {
+			return prop
+		}
 		return c.instantiate_this_in_prop(ty, prop)
 	}
 	if (f & tf_intersection) != 0 {
@@ -4638,6 +4650,9 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty mem.TypeId) []mem.Signatur
 		return []mem.SignatureId{}
 	}
 	sigs := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
+	if c.store.kind(ty) == .type_reference && c.store.get(ty).scalar1 > 0 {
+		return sigs
+	}
 	return c.instantiate_this_in_sigs(ty, sigs)
 }
 
@@ -4685,7 +4700,7 @@ fn (mut c Checker) instantiate_this_in_prop(recv_ty mem.TypeId, prop PropertyInf
 	}
 	if this_tp := c.get_this_type_if_present(recv_decl) {
 		if recv_ty != this_tp {
-			mapper := c.store.create_type_mapper([this_tp], [recv_ty])
+			mapper := c.store.create_simple_type_mapper(this_tp, recv_ty)
 			return PropertyInfo{
 				name_atom: prop.name_atom
 				symbol: prop.symbol
@@ -4717,7 +4732,7 @@ fn (mut c Checker) instantiate_this_in_sigs(recv_ty mem.TypeId, sigs []mem.Signa
 	}
 	if this_tp := c.get_this_type_if_present(recv_decl) {
 		if recv_ty != this_tp {
-			mapper := c.store.create_type_mapper([this_tp], [recv_ty])
+			mapper := c.store.create_simple_type_mapper(this_tp, recv_ty)
 			mut out := []mem.SignatureId{cap: sigs.len}
 			for sid in sigs {
 				out << c.instantiate_signature(sid, mapper)

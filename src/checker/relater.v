@@ -2,6 +2,7 @@ module checker
 
 import ast
 import mem
+import sync.stdatomic
 
 pub const max_structural_depth = 50
 pub const max_relation_depth = 100
@@ -11,14 +12,14 @@ pub:
 	shared bool
 pub mut:
 	local_map   mem.FlatMapU64[u8]
-	shared_map  &mem.SharedPairMap = unsafe { nil }
+	shared_map  &FastSharedPairCache = unsafe { nil }
 	entry_count u64
 }
 
 pub fn new_relation_cache(shared bool) RelationCache {
 	return RelationCache{
 		shared: shared
-		shared_map: if shared { mem.new_shared_pair_map(256) } else { unsafe { nil } }
+		shared_map: if shared { new_fast_shared_pair_cache(262144) } else { unsafe { nil } }
 	}
 }
 
@@ -61,7 +62,7 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 @[inline]
 pub fn (rc &RelationCache) count() u64 {
 	if rc.shared {
-		return u64(rc.shared_map.count())
+		return stdatomic.load_u64(&rc.shared_map.entry_count)
 	}
 	return rc.entry_count
 }
@@ -83,7 +84,7 @@ const ef_source = u8(1)
 const ef_target = u8(2)
 const ef_both = u8(3)
 const default_relation_budget = 25000
-const max_relation_cache_entries = u64(250000)
+const max_relation_cache_entries = u64(2_000_000)
 const tf_cacheable_rel = tf_structured_type | tf_conditional | tf_indexed_access
 
 struct RelationState {
@@ -500,7 +501,6 @@ fn (c &Checker) type_contains_literal_like(ty mem.TypeId) bool {
 }
 
 fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, kind RelationKind, error_node mem.NodeId, report_errors bool) bool {
-	c.prof_rels++
 	if source == mem.nil_type_id || target == mem.nil_type_id {
 		return true
 	}
@@ -922,6 +922,13 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 3. Union target: source must be related to at least one member of target
 	if (tf & tf_union) != 0 {
+		rel_idx := int(state.kind)
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if m == source || c.relations[rel_idx].get(source, m) == .true_ {
+				return .true_
+			}
+		}
 		// Save error state so failed union branch probes don't clobber unless all fail
 		saved_code := state.error_code
 		saved_src := state.error_src_ty
@@ -1254,6 +1261,13 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		}
 	}
 
+	if sd.kind == .indexed_access && td.kind == .indexed_access && state.kind != .identical {
+		if c.relate_types(sd.type0, td.type0, mut state) != .false_
+			&& c.relate_types(sd.type1, td.type1, mut state) != .false_ {
+			return .true_
+		}
+	}
+
 	if sd.kind == .indexed_access {
 		if (c.store.flags(sd.type1) & (tf_string_literal | tf_number_literal)) != 0
 			&& c.store.kind(sd.type0) in [.interface, .object, .type_reference, .tuple, .intersection] {
@@ -1291,7 +1305,16 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				return .true_
 			}
 			if vr == .false_ && state.kind != .comparable {
-				return .false_
+				mut has_void_targ := false
+				for ti in 0 .. td.scalar1 {
+					if c.type_contains_void(c.store.type_list_at(td.scalar0 + ti)) {
+						has_void_targ = true
+						break
+					}
+				}
+				if !has_void_targ {
+					return .false_
+				}
 			}
 		}
 
@@ -1408,7 +1431,6 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	}
 	if cached := c.type_variances.get(u64(target_type)) {
 		if (cached & u64(0x4000000000000000)) != 0 {
-			c.variance_unmeasurable = true
 			return 0
 		}
 		return cached
@@ -1541,6 +1563,9 @@ fn (mut c Checker) relate_same_target_type_args(target_type mem.TypeId, s_start 
 		v := (packed >> u32(i * 4)) & u64(0xf)
 		sa := c.store.type_list_at(s_start + u32(i))
 		ta := c.store.type_list_at(t_start + u32(i))
+		if sa == ta {
+			continue
+		}
 		match v {
 			1 {
 				if c.relate_types(sa, ta, mut state) == .false_ {
@@ -1829,13 +1854,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	mut s_this_mapper := nil_mapper_id
 	if sd.kind == .interface {
 		if s_this := c.get_this_type_if_present(source) {
-			s_this_mapper = c.store.create_type_mapper([s_this], [source])
+			s_this_mapper = c.store.create_simple_type_mapper(s_this, source)
 		}
 	}
 	mut t_this_mapper := nil_mapper_id
 	if td.kind == .interface {
 		if t_this := c.get_this_type_if_present(target) {
-			t_this_mapper = c.store.create_type_mapper([t_this], [target])
+			t_this_mapper = c.store.create_simple_type_mapper(t_this, target)
 		}
 	}
 	if !tm.has_required_prop && tm.props_len >= 16 && sm.props_len < tm.props_len {

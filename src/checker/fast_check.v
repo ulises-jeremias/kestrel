@@ -3,7 +3,6 @@ module checker
 import ast
 import diag
 import mem
-import os
 import sync
 import sync.stdatomic
 import time
@@ -14,19 +13,76 @@ import time
 
 pub struct FileQueue {
 mut:
-	mu           sync.Mutex
-	weights      []u64
-	imports      [][]int
-	importers    [][]int
-	open_imports []int // -1 means already taken
-	taken        []bool
-	in_order     []int
-	by_weight    []int
-	order_cursor int
+	mu            sync.Mutex
+	weights       []u64
+	importers     [][]int
+	open_imports  []int // -1 means already taken
+	taken         []bool
+	in_order      []int
+	by_weight     []int
+	weight_rank   []int
+	ready_heap    []int
+	order_cursor  int
 	weight_cursor int
-	remaining    int
-	left_weight  u64
-	threads      u64
+	remaining     int
+	left_weight   u64
+	threads       u64
+}
+
+@[inline]
+fn (mut q FileQueue) ready_push(idx int) {
+	q.ready_heap << idx
+	mut pos := q.ready_heap.len - 1
+	rank := q.weight_rank[idx]
+	for pos > 0 {
+		parent := (pos - 1) >> 1
+		p_idx := q.ready_heap[parent]
+		if q.weight_rank[p_idx] <= rank {
+			break
+		}
+		q.ready_heap[pos] = p_idx
+		pos = parent
+	}
+	q.ready_heap[pos] = idx
+}
+
+@[inline]
+fn (mut q FileQueue) ready_pop() int {
+	n := q.ready_heap.len
+	if n == 0 {
+		return -1
+	}
+	top := q.ready_heap[0]
+	last := q.ready_heap[n - 1]
+	q.ready_heap.delete_last()
+	m := q.ready_heap.len
+	if m > 0 {
+		mut pos := 0
+		l_rank := q.weight_rank[last]
+		for {
+			left := (pos * 2) + 1
+			if left >= m {
+				break
+			}
+			mut best := left
+			mut b_rank := q.weight_rank[q.ready_heap[left]]
+			right := left + 1
+			if right < m {
+				r_rank := q.weight_rank[q.ready_heap[right]]
+				if r_rank < b_rank {
+					best = right
+					b_rank = r_rank
+				}
+			}
+			if l_rank <= b_rank {
+				break
+			}
+			q.ready_heap[pos] = q.ready_heap[best]
+			pos = best
+		}
+		q.ready_heap[pos] = last
+	}
+	return top
 }
 
 pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
@@ -77,18 +133,30 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 		return if *a < *b { -1 } else { 1 }
 	})
 
-	return &FileQueue{
+	mut weight_rank := []int{len: n}
+	for r, idx in by_weight {
+		weight_rank[idx] = r
+	}
+
+	mut q := &FileQueue{
 		weights: weights
-		imports: imports
 		importers: importers
 		open_imports: open_imports
 		taken: []bool{len: n}
 		in_order: in_order
 		by_weight: by_weight
+		weight_rank: weight_rank
+		ready_heap: []int{cap: n}
 		remaining: n
 		left_weight: left
 		threads: u64(if worker_count > 0 { worker_count } else { 1 })
 	}
+	for idx in by_weight {
+		if q.open_imports[idx] == 0 {
+			q.ready_heap << idx
+		}
+	}
+	return q
 }
 
 pub fn (mut q FileQueue) next() ?int {
@@ -114,10 +182,10 @@ pub fn (mut q FileQueue) next() ?int {
 		}
 	}
 	if chosen < 0 {
-		// Prefer a ready file (open_imports == 0) with highest weight
-		for idx in q.by_weight {
-			if !q.taken[idx] && q.open_imports[idx] == 0 {
-				chosen = idx
+		for q.ready_heap.len > 0 {
+			cand := q.ready_pop()
+			if cand >= 0 && !q.taken[cand] && q.open_imports[cand] == 0 {
+				chosen = cand
 				break
 			}
 		}
@@ -150,6 +218,9 @@ pub fn (mut q FileQueue) done(file_idx int) {
 	for imp_idx in q.importers[file_idx] {
 		if !q.taken[imp_idx] && q.open_imports[imp_idx] > 0 {
 			q.open_imports[imp_idx]--
+			if q.open_imports[imp_idx] == 0 {
+				q.ready_push(imp_idx)
+			}
 		}
 	}
 }
@@ -273,12 +344,9 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	for i in 0 .. 5 {
 		rels[i] = new_relation_cache(true)
 	}
-	sym_cache := new_shared_symbol_cache(env.symbols.len)
+	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
 	queue := new_file_queue(env, eff_workers)
 	tracker := new_file_part_tracker(eff_workers)
-	if os.getenv('KESTREL_PROFILE') != '' {
-		eprintln('FAST_START files=${n} workers=${eff_workers} setup=${u64(time.ticks() - t0) / 1_000_000}ms')
-	}
 
 	mut shared_state := &FastWorkerShared{
 		env: unsafe { env }
@@ -315,15 +383,13 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
 	recheck_count := u64(recheck_indices.len)
 	elapsed_shared := u64(time.ticks() - t0)
-	if os.getenv('KESTREL_PROFILE') != '' {
-		eprintln('FAST_PHASE parallel=${elapsed_shared / 1_000_000}ms rechecks=${recheck_count}/${n} parts=${parts_helped_val}')
-	}
 	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
 		parts_helped_val)
 	for i in 0 .. 5 {
 		rels[i].free()
 	}
 	store.free()
+	sym_cache.free()
 
 	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
 		mut iso_rels := [5]RelationCache{}
@@ -365,30 +431,24 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	defer {
 		c.free()
 	}
-	mut checked_cnt := 0
-	prof := os.getenv('KESTREL_PROFILE') != ''
 	for {
 		if !isnil(s.cancel) && s.cancel.is_cancelled() {
 			break
 		}
 		if fidx := s.queue.next() {
 			sf := s.env.files[fidx]
-			if prof && s.queue.remaining < 4600 {
-				eprintln('W${worker_id}_ENTER rem=${s.queue.remaining} ${sf.file_name}')
-			}
 			skip_d := c.should_skip_file_diagnostics(sf)
 			if !skip_d {
 				s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
 			}
 			diags := c.check_source_file(fidx)
+			if c.node_types.len > 32768 {
+				c.node_types.clear()
+			}
 			if !skip_d {
 				s.tracker.end_file(worker_id)
 			}
 			s.queue.done(fidx)
-			checked_cnt++
-			if prof && checked_cnt % 500 == 0 {
-				eprintln('W${worker_id}_PROG checked=${checked_cnt} rem=${s.queue.remaining}')
-			}
 			s.outcomes_mu.lock()
 			s.outcomes[fidx] = FastFileOutcome{
 				diags: diags
@@ -396,15 +456,9 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			}
 			s.outcomes_mu.unlock()
 		} else if part := s.tracker.steal_part(131072) {
-			if prof {
-				eprintln('W${worker_id}_STEAL f=${part.file_idx} ${part.start_pos}..${part.end_pos}')
-			}
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
 		} else {
-			if prof {
-				eprintln('W${worker_id}_EXIT checked=${checked_cnt}')
-			}
 			break
 		}
 	}

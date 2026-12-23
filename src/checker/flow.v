@@ -34,10 +34,6 @@ fn (s &FlowAnalysisState) prop_at(i int) mem.AtomId {
 }
 
 pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared_type mem.TypeId, initial_type mem.TypeId, flow_container mem.NodeId) mem.TypeId {
-	c.prof_flows++
-	if c.flow_depth > 0 {
-		c.prof_flow_deep++
-	}
 	if reference == mem.nil_node_id || isnil(c.bf) || c.flow_depth >= 8 {
 		return declared_type
 	}
@@ -65,7 +61,6 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	rkey := node_key(c.sf.file_id, reference)
 	if cached := c.flow_ref_cache.get(rkey) {
 		if cached.declared_type == declared_type {
-			c.prof_flow_ref_hits++
 			return cached.result_type
 		}
 	}
@@ -104,7 +99,6 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				&& ent.target_sym == target_sym && ent.declared_type == declared_type
 				&& ent.initial_type == state.initial_type && ent.prop_len == state.prop_len
 				&& ent.atom0 == state.prop_atoms[0] && ent.atom1 == a1 {
-				c.prof_flow_state_hits++
 				c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
 					declared_type: declared_type
 					result_type: ent.result_type
@@ -124,7 +118,6 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	}
 	c.flow_visited_pool[state.visited_idx].clear()
 	c.active_flow_refs.set(rkey, 1)
-	c.prof_flow_walks++
 	c.flow_depth++
 	res := c.get_type_at_flow_node(flow, mut state)
 	c.flow_depth--
@@ -447,6 +440,16 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 			if op == .equals_token {
 				if (c.store.flags(state.declared_type) & tf_union) == 0 {
 					out = state.declared_type
+				} else if c.file_idx == c.checking_file_idx {
+					fck := (u64(node) << 32) | u64(state.declared_type)
+					rhs_ty := if cached := c.flow_assign_cache.get(fck) {
+						cached
+					} else {
+						rt := c.check_expression_with_contextual_type(right, state.declared_type)
+						c.flow_assign_cache.set(fck, rt)
+						rt
+					}
+					out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 				} else {
 					rhs_ty := c.check_expression_with_contextual_type(right, state.declared_type)
 					out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -465,12 +468,44 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 	} else if k == .identifier || k == .property_access_expression || k == .element_access_expression {
 		if c.is_matching_reference(node, state) {
 			parent := binder.walk_up_parenthesized_expressions(c.sf, c.sf.tree.parent(node))
-			if parent != mem.nil_node_id && c.sf.kind(parent) == .binary_expression {
+			if parent != mem.nil_node_id && c.sf.kind(parent) == .variable_declaration {
+				if c.sf.tree.name_of(parent) == node {
+					init := c.sf.tree.initializer_of(parent)
+					if init != mem.nil_node_id {
+						if (c.store.flags(state.declared_type) & tf_union) == 0 {
+							out = state.declared_type
+						} else if c.file_idx == c.checking_file_idx {
+							fck := (u64(parent) << 32) | u64(state.declared_type)
+							rhs_ty := if cached := c.flow_assign_cache.get(fck) {
+								cached
+							} else {
+								rt := c.check_expression_with_contextual_type(init, state.declared_type)
+								c.flow_assign_cache.set(fck, rt)
+								rt
+							}
+							out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
+						} else {
+							rhs_ty := c.check_expression_with_contextual_type(init, state.declared_type)
+							out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
+						}
+					}
+				}
+			} else if parent != mem.nil_node_id && c.sf.kind(parent) == .binary_expression {
 				op := c.sf.kind(c.sf.tree.get_node_field_row(parent, &ast.slot_operator_token))
 				right := c.sf.tree.get_node_field_row(parent, &ast.slot_right)
 				if op == .equals_token {
 					if (c.store.flags(state.declared_type) & tf_union) == 0 {
 						out = state.declared_type
+					} else if c.file_idx == c.checking_file_idx {
+						fck := (u64(parent) << 32) | u64(state.declared_type)
+						rhs_ty := if cached := c.flow_assign_cache.get(fck) {
+							cached
+						} else {
+							rt := c.check_expression_with_contextual_type(right, state.declared_type)
+							c.flow_assign_cache.set(fck, rt)
+							rt
+						}
+						out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 					} else {
 						rhs_ty := c.check_expression_with_contextual_type(right, state.declared_type)
 						out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -493,6 +528,16 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 		if c.is_matching_reference(name, state) && init != mem.nil_node_id {
 			if (c.store.flags(state.declared_type) & tf_union) == 0 {
 				out = state.declared_type
+			} else if c.file_idx == c.checking_file_idx {
+				fck := (u64(node) << 32) | u64(state.declared_type)
+				rhs_ty := if cached := c.flow_assign_cache.get(fck) {
+					cached
+				} else {
+					rt := c.check_expression_with_contextual_type(init, state.declared_type)
+					c.flow_assign_cache.set(fck, rt)
+					rt
+				}
+				out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 			} else {
 				rhs_ty := c.check_expression_with_contextual_type(init, state.declared_type)
 				out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -558,14 +603,34 @@ fn (mut c Checker) narrow_type_by_call(ant_ty mem.TypeId, call_node mem.NodeId, 
 	mut out := ant_ty
 	mut call_sig := c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
 	if call_sig == mem.nil_signature_id {
-		c.check_expression(call_node)
-		call_sig = c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
-	}
-	if call_sig == mem.nil_signature_id {
 		callee_ty := c.check_expression(callee)
 		sigs := c.get_call_signatures_of_type(callee_ty)
-		if sigs.len > 0 {
-			call_sig = sigs[0]
+		mut pred_sigs := 0
+		mut first_pred_sig := mem.nil_signature_id
+		for sid in sigs {
+			s := c.store.get_sig(sid)
+			if s.has_type_predicate && (s.predicate.kind == .asserts_ident || s.predicate.kind == .asserts_this) {
+				pred_sigs++
+				if first_pred_sig == mem.nil_signature_id {
+					first_pred_sig = sid
+				}
+			}
+		}
+		if pred_sigs > 0 {
+			if pred_sigs == 1 && first_pred_sig != mem.nil_signature_id {
+				ps := c.store.get_sig(first_pred_sig)
+				if ps.predicate.target_type == mem.nil_type_id
+					|| !c.type_contains_type_parameter(ps.predicate.target_type) {
+					call_sig = first_pred_sig
+				}
+			}
+			if call_sig == mem.nil_signature_id && !c.active_call_exprs.contains(ckey) {
+				c.check_expression(call_node)
+				call_sig = c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
+			}
+			if call_sig == mem.nil_signature_id {
+				call_sig = first_pred_sig
+			}
 		}
 	}
 	if call_sig != mem.nil_signature_id {
@@ -1106,14 +1171,34 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 	mut out := ty
 	mut call_sig := c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
 	if call_sig == mem.nil_signature_id {
-		c.check_expression(call_node)
-		call_sig = c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
-	}
-	if call_sig == mem.nil_signature_id {
 		callee_ty := c.check_expression(callee)
 		sigs := c.get_call_signatures_of_type(callee_ty)
-		if sigs.len > 0 {
-			call_sig = sigs[0]
+		mut pred_sigs := 0
+		mut first_pred_sig := mem.nil_signature_id
+		for sid in sigs {
+			s := c.store.get_sig(sid)
+			if s.has_type_predicate && s.predicate.kind == .identifier {
+				pred_sigs++
+				if first_pred_sig == mem.nil_signature_id {
+					first_pred_sig = sid
+				}
+			}
+		}
+		if pred_sigs > 0 {
+			if pred_sigs == 1 && first_pred_sig != mem.nil_signature_id {
+				ps := c.store.get_sig(first_pred_sig)
+				if ps.predicate.target_type == mem.nil_type_id
+					|| !c.type_contains_type_parameter(ps.predicate.target_type) {
+					call_sig = first_pred_sig
+				}
+			}
+			if call_sig == mem.nil_signature_id && !c.active_call_exprs.contains(ckey) {
+				c.check_expression(call_node)
+				call_sig = c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
+			}
+			if call_sig == mem.nil_signature_id {
+				call_sig = first_pred_sig
+			}
 		}
 	}
 	if call_sig != mem.nil_signature_id {

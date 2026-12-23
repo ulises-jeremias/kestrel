@@ -5,7 +5,6 @@ import binder
 import diag
 import mem
 import module as tsmod
-import os
 import runtime
 import sync
 import time
@@ -77,7 +76,6 @@ fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResu
 		false, 0, cancel)
 	mut all_diags := env.merge_diagnostics.clone()
 
-	prof := os.getenv('KESTREL_PROFILE') != ''
 	for i in 0 .. env.files.len {
 		if !isnil(cancel) && cancel.is_cancelled() {
 			break
@@ -86,12 +84,8 @@ fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResu
 		for d in diags {
 			all_diags << d
 		}
-		if prof && (i + 1) % 500 == 0 {
-			mut msg_bytes := u64(0)
-			for d in all_diags {
-				msg_bytes += u64(d.message.len)
-			}
-			eprintln('1T_PROG ${i + 1}/${env.files.len} diags=${all_diags.len}(msg_mb=${msg_bytes / 1048576}) types=${c.store.types.count()} sigs=${c.store.signatures.count()} nt=${c.node_types.len} lp=${c.lazy_props.len} fs=${c.flow_state_entries.len}')
+		if c.node_types.len > 32768 {
+			c.node_types.clear()
 		}
 	}
 
@@ -152,6 +146,9 @@ fn run_parallel_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 				fdiags := c.check_source_file(fidx)
 				for d in fdiags {
 					w_diags << d
+				}
+				if c.node_types.len > 32768 {
+					c.node_types.clear()
 				}
 			}
 			wr := ParallelWorkerResult{

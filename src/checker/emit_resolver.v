@@ -616,8 +616,10 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 			return tup
 		}
 		.type_reference {
+			mut sym_id := nil_global_symbol_id
 			tname := if d.type0 != mem.nil_type_id && c.store.get(d.type0).symbol != nil_global_symbol_id {
-				c.env.get_symbol(c.store.get(d.type0).symbol).name
+				sym_id = c.store.get(d.type0).symbol
+				c.env.get_symbol(sym_id).name
 			} else {
 				'Array'
 			}
@@ -629,11 +631,22 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 			for a in args {
 				arg_nodes << r.type_to_ast_node(mut ctx, a, depth + 1)
 			}
+			if spec := r.unimported_module_specifier_for_symbol(sym_id, tname) {
+				lit := f.new_literal_type_node(f.new_string_literal(spec, false))
+				return f.new_import_type_node(false, lit, mem.nil_node_id, f.new_identifier(tname),
+					f.new_node_list(arg_nodes))
+			}
 			return f.new_type_reference_node(f.new_identifier(tname), f.new_node_list(arg_nodes))
 		}
 		.interface {
 			if d.symbol != nil_global_symbol_id {
-				return f.new_type_reference_node(f.new_identifier(c.env.get_symbol(d.symbol).name),
+				iname := c.env.get_symbol(d.symbol).name
+				if spec := r.unimported_module_specifier_for_symbol(d.symbol, iname) {
+					lit := f.new_literal_type_node(f.new_string_literal(spec, false))
+					return f.new_import_type_node(false, lit, mem.nil_node_id, f.new_identifier(iname),
+						mem.empty_node_list_id)
+				}
+				return f.new_type_reference_node(f.new_identifier(iname),
 					mem.empty_node_list_id)
 			}
 			return f.new_keyword_type_node(.object_keyword)
@@ -728,4 +741,80 @@ pub fn (r &CheckerEmitResolver) get_return_type_text_of_signature(sig_decl mem.N
 	res := c.type_to_string(c.store.get_sig(sig).resolved_ret_type)
 	c.restore_file(prev_sf, prev_bf, prev_idx)
 	return res
+}
+
+fn (r &CheckerEmitResolver) unimported_module_specifier_for_symbol(sym_id GlobalSymbolId, name string) ?string {
+	if sym_id == nil_global_symbol_id || name == '' {
+		return none
+	}
+	mut c := unsafe { r.checker }
+	sf := r.source_file()
+	bf := c.env.bound_file(r.file_id)
+	if isnil(sf) || isnil(bf) {
+		return none
+	}
+	if bf.locals != binder.nil_symbol_table_id
+		&& bf.symbol_tables.get(bf.locals, c.intern_atom(name)) != mem.nil_symbol_id {
+		return none
+	}
+	if c.env.lookup_global(name) == sym_id {
+		return none
+	}
+	sym := c.env.get_symbol(sym_id)
+	target_fid := if sym.value_file != mem.nil_file_id {
+		sym.value_file
+	} else if sym.declarations.len > 0 {
+		sym.declarations[0].file_id
+	} else {
+		mem.nil_file_id
+	}
+	if target_fid == mem.nil_file_id || target_fid == r.file_id {
+		return none
+	}
+	dsf := c.env.source_file(target_fid)
+	if isnil(dsf) || (dsf.is_declaration_file && dsf.file_name.contains('lib.')) {
+		return none
+	}
+	from_p := if sf.path != '' { sf.path } else { sf.file_name }
+	to_p := if dsf.path != '' { dsf.path } else { dsf.file_name }
+	if from_p == '' || to_p == '' {
+		return none
+	}
+	keep_ts := c.env.options.allow_importing_ts_extensions == .ts_true
+	return compute_rel_module_spec(from_p, to_p, keep_ts)
+}
+
+fn compute_rel_module_spec(from_path string, to_path string, keep_ts_ext bool) string {
+	from_norm := from_path.replace('\\', '/')
+	mut to_norm := to_path.replace('\\', '/')
+	if !keep_ts_ext {
+		for ext in ['.d.mts', '.d.cts', '.d.ts', '.mts', '.cts', '.tsx', '.ts'] {
+			if to_norm.ends_with(ext) {
+				to_norm = to_norm[..to_norm.len - ext.len]
+				break
+			}
+		}
+	}
+	from_parts := from_norm.split('/')
+	to_parts := to_norm.split('/')
+	from_dir := if from_parts.len > 1 { from_parts[..from_parts.len - 1] } else { []string{} }
+	mut common := 0
+	for common < from_dir.len && common < to_parts.len - 1 && from_dir[common] == to_parts[common] {
+		common++
+	}
+	mut rel := []string{}
+	ups := from_dir.len - common
+	if ups == 0 {
+		rel << '.'
+	} else {
+		for _ in 0 .. ups {
+			rel << '..'
+		}
+	}
+	for i in common .. to_parts.len {
+		if to_parts[i] != '' {
+			rel << to_parts[i]
+		}
+	}
+	return rel.join('/')
 }
