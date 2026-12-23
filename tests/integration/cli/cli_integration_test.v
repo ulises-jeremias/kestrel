@@ -485,3 +485,123 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	assert !out_ur.contains('TS6053')
 	assert out_ur.contains('TS2322')
 }
+
+fn test_cli_wave3_nm_js_elision_pkg_dedup_jsx_runtime_and_tsbuildinfo() {
+	tmp := make_tmp_dir('wave3_cli_prog')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. node_modules .js elision when maxNodeModuleJsDepth == 0 (even with allowJs: true)
+	nm_dir := fs.combine_paths(tmp, 'nm_proj')
+	nm_js_pkg := fs.combine_paths(nm_dir, 'node_modules/js-only-pkg')
+	nm_dts_pkg := fs.combine_paths(nm_dir, 'node_modules/dts-pkg')
+	os.mkdir_all(nm_js_pkg) or { panic(err) }
+	os.mkdir_all(nm_dts_pkg) or { panic(err) }
+	os.write_file(fs.combine_paths(nm_js_pkg, 'package.json'), '{"name":"js-only-pkg","main":"index.js"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_js_pkg, 'index.js'), 'export const x = (;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_dts_pkg, 'package.json'), '{"name":"dts-pkg","version":"1.0.0","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_dts_pkg, 'index.d.ts'), 'export declare const dtsVal: number;\n') or {
+		panic(err)
+	}
+	// Duplicate copy with same PackageId (name+version) under nested node_modules
+	nested_dts := fs.combine_paths(nm_dir, 'node_modules/other/node_modules/dts-pkg')
+	os.mkdir_all(nested_dts) or { panic(err) }
+	os.write_file(fs.combine_paths(nested_dts, 'package.json'), '{"name":"dts-pkg","version":"1.0.0","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nested_dts, 'index.d.ts'), 'export declare const dtsVal: number;\n') or {
+		panic(err)
+	}
+	os.mkdir_all(fs.combine_paths(nm_dir, 'node_modules/other')) or { panic(err) }
+	os.write_file(fs.combine_paths(nm_dir, 'node_modules/other/package.json'), '{"name":"other","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_dir, 'node_modules/other/index.d.ts'), 'export { dtsVal } from "dts-pkg";\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowJs": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true
+  },
+  "include": ["main.ts"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(nm_dir, 'main.ts'), 'import { x } from "js-only-pkg";\nimport { dtsVal } from "dts-pkg";\nimport { dtsVal as d2 } from "other";\nexport const ok: number = dtsVal + d2;\nvoid x;\n') or {
+		panic(err)
+	}
+
+	// Passing --noEmit on CLI overrides allowImportingTsExtensions check (no TS5096!) and elides js-only-pkg/index.js
+	c_nm, out_nm, _ := run_cli_mem(['kestrel', '-p', nm_dir, '--noEmit', '--listFilesOnly',
+		'--pretty', 'false'], nm_dir)
+	assert c_nm == 0
+	assert !out_nm.contains('TS5096')
+	assert !out_nm.contains('js-only-pkg/index.js')
+	// Deduplicated PackageId: dts-pkg/index.d.ts should appear once, not twice
+	assert out_nm.contains('dts-pkg/index.d.ts')
+	assert !out_nm.contains('other/node_modules/dts-pkg/index.d.ts')
+
+	// 2. jsxImportSource synthetic runtime import (@jsxImportSource pragma + jsx: react-jsx)
+	jsx_dir := fs.combine_paths(tmp, 'jsx_proj')
+	emo_dir := fs.combine_paths(jsx_dir, 'node_modules/@emotion/react')
+	os.mkdir_all(emo_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(emo_dir, 'package.json'), '{"name":"@emotion/react","exports":{"./jsx-runtime":{"types":"./jsx-runtime.d.ts"}}}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(emo_dir, 'jsx-runtime.d.ts'), 'export declare function jsx(type: any, props: any): any;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(jsx_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "jsx": "react-jsx",
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["app.tsx"]
+}') or { panic(err) }
+	os.write_file(fs.combine_paths(jsx_dir, 'app.tsx'), '/** @jsxImportSource @emotion/react */\nexport const el = 1;\n') or {
+		panic(err)
+	}
+	c_jsx, out_jsx, _ := run_cli_mem(['kestrel', '-p', jsx_dir, '--listFilesOnly'], jsx_dir)
+	assert c_jsx == 0
+	assert out_jsx.contains('@emotion/react/jsx-runtime.d.ts')
+
+	// 3. .tsbuildinfo includes root, fileIdsList, and referencedMap
+	bi_dir := fs.combine_paths(tmp, 'bi_proj')
+	os.mkdir_all(bi_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(bi_dir, 'a.ts'), 'export const x: number = 1;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(bi_dir, 'b.ts'), 'import { x } from "./a";\nexport const y: number = x + 1;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(bi_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "incremental": true,
+    "skipLibCheck": true,
+    "outDir": "./dist"
+  },
+  "include": ["a.ts", "b.ts"]
+}') or { panic(err) }
+	c_bi, _, _ := run_cli_mem(['kestrel', '-p', bi_dir, '--pretty', 'false'], bi_dir)
+	assert c_bi == 0
+	bi_txt := os.read_file(fs.combine_paths(bi_dir, 'dist/tsconfig.tsbuildinfo')) or {
+		panic(err)
+	}
+	assert bi_txt.contains('"root":[')
+	assert bi_txt.contains('"fileIdsList":[')
+	assert bi_txt.contains('"referencedMap":[')
+}

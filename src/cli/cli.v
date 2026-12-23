@@ -274,7 +274,11 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		io.write_out(format_statistics(&st))
 	}
 
-	status := diag.compute_exit_status(diags, prog.outputs_emitted)
+	mut status := diag.compute_exit_status(diags, prog.outputs_emitted)
+	if config_errors.len > 0 && !opts.no_emit_on_error.is_true()
+		&& status == .diagnostics_outputs_skipped {
+		status = .diagnostics_outputs_emitted
+	}
 	prog.free()
 	return int(status)
 }

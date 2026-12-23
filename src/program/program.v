@@ -179,18 +179,21 @@ pub:
 }
 
 struct PendingFileJob {
-	file_name    string
-	canon_path   string
-	is_lib       bool
-	is_root      bool
-	reason       string
-	lib_base     string
+	file_name      string
+	canon_path     string
+	is_lib         bool
+	is_root        bool
+	reason         string
+	lib_base       string
+	depth          int
+	package_id_key string
 }
 
 struct ResolvedRefJob {
-	job       PendingFileJob
-	is_import bool
-	imp_node  mem.NodeId
+	job         PendingFileJob
+	is_import   bool
+	imp_node    mem.NodeId
+	is_file_dep bool
 }
 
 struct MissingRefDiagInfo {
@@ -201,24 +204,26 @@ struct MissingRefDiagInfo {
 
 struct ParsedFileJobResult {
 mut:
-	job          PendingFileJob
-	ok           bool
-	missing      bool
-	unreadable   bool
-	sf           &ast.SourceFileData = unsafe { nil }
-	bf           &binder.BoundFile   = unsafe { nil }
-	content_hash string
-	parse_ns     u64
-	bind_ns      u64
-	resolve_ns   u64
-	next_refs    []ResolvedRefJob
-	missing_refs []MissingRefDiagInfo
+	job            PendingFileJob
+	ok             bool
+	missing        bool
+	unreadable     bool
+	sf             &ast.SourceFileData = unsafe { nil }
+	bf             &binder.BoundFile   = unsafe { nil }
+	content_hash   string
+	implied_format tsmod.ResolutionMode = .commonjs
+	parse_ns       u64
+	bind_ns        u64
+	resolve_ns     u64
+	next_refs      []ResolvedRefJob
+	missing_refs   []MissingRefDiagInfo
 }
 
 struct PendingImportLink {
 	src_idx  int
 	node     mem.NodeId
 	dst_path string
+	is_dep   bool
 }
 
 pub struct Program {
@@ -249,6 +254,9 @@ pub mut:
 	stats                ProgramStatistics
 	common_source_dir    string
 	default_lib_files    map[u32]bool
+	root_file_ids        map[u32]bool
+	file_implied_formats map[u32]tsmod.ResolutionMode
+	file_deps            map[u32][]u32
 	has_option_errors    bool
 	emit_skipped         bool = true
 	outputs_emitted      bool
@@ -515,6 +523,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 	mut wave := initial_queue
 
 	is_inc := prog.options.is_incremental()
+	dedup_pkgs := !prog.options.deduplicate_packages.is_false()
+	mut pkg_to_file_idx := map[string]int{}
 	for wave.len > 0 {
 		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 			prog.cancelled = true
@@ -558,6 +568,18 @@ pub fn create_program(opts ProgramOptions) &Program {
 			if !r.ok || isnil(r.sf) || isnil(r.bf) {
 				continue
 			}
+			if dedup_pkgs && r.job.package_id_key != '' {
+				if existing_idx := pkg_to_file_idx[r.job.package_id_key] {
+					prog.file_by_path[r.job.canon_path] = existing_idx
+					if prog.owns_atoms {
+						mut bf_dup := r.bf
+						mut sf_dup := r.sf
+						bf_dup.free()
+						sf_dup.free()
+					}
+					continue
+				}
+			}
 			f_idx := prog.files.len
 			fid := mem.FileId(f_idx + 1)
 			mut sf := r.sf
@@ -585,6 +607,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 			prog.files << sf
 			prog.bound_files << bf
 			prog.file_by_path[r.job.canon_path] = f_idx
+			if dedup_pkgs && r.job.package_id_key != '' {
+				pkg_to_file_idx[r.job.package_id_key] = f_idx
+			}
+			if r.job.is_root {
+				prog.root_file_ids[u32(fid)] = true
+			}
+			prog.file_implied_formats[u32(fid)] = r.implied_format
 			if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
 				|| sf.file_name.contains('__kestrel_builtin_lib__') {
 				prog.default_lib_files[u32(fid)] = true
@@ -602,11 +631,12 @@ pub fn create_program(opts ProgramOptions) &Program {
 					mr.pos, mr.len, 6053, mr.path)
 			}
 			for rr in r.next_refs {
-				if rr.is_import {
+				if rr.is_import || rr.is_file_dep {
 					pending_links << PendingImportLink{
 						src_idx: f_idx
 						node: rr.imp_node
 						dst_path: rr.job.canon_path
+						is_dep: rr.is_file_dep || rr.is_import
 					}
 				}
 				if rr.job.canon_path !in seen {
@@ -624,13 +654,18 @@ pub fn create_program(opts ProgramOptions) &Program {
 		prog.dir_cache.clear()
 	}
 
-	// Wire resolved_imports map using final FileIds
+	// Wire resolved_imports map and file_deps using final FileIds
 	for link in pending_links {
 		if dst_idx := prog.file_by_path[link.dst_path] {
 			src_fid := prog.files[link.src_idx].file_id
 			dst_fid := prog.files[dst_idx].file_id
-			key := (u64(src_fid) << 32) | u64(link.node)
-			prog.resolved_imports[key] = dst_fid
+			if link.node != mem.nil_node_id {
+				key := (u64(src_fid) << 32) | u64(link.node)
+				prog.resolved_imports[key] = dst_fid
+			}
+			if link.is_dep {
+				prog.file_deps[u32(src_fid)] << u32(dst_fid)
+			}
 		}
 	}
 
@@ -746,15 +781,187 @@ fn process_file_wave(jobs []PendingFileJob, workers int, fsys fs.VFS, atoms &mem
 	return state.results
 }
 
+struct ExtraImportSpec {
+	node      mem.NodeId
+	specifier string
+	is_cjs    bool
+}
+
+@[direct_array_access]
+fn extract_extra_imports(sf &ast.SourceFileData) []ExtraImportSpec {
+	if !sf.text.contains('import(') && !sf.text.contains('require(') {
+		return []ExtraImportSpec{}
+	}
+	mut out := []ExtraImportSpec{}
+	words := sf.tree.pool.words
+	mut word_off := mem.node_header_words
+	total_words := words.len
+	for word_off + mem.node_header_words <= total_words {
+		nid := mem.NodeId(word_off)
+		w0 := words[word_off]
+		kind := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
+		cls := u8((w0 >> 16) & 0xff)
+		scount := int(ast.class_slots[cls])
+		if kind == .import_type {
+			arg := sf.tree.get_node_field(nid, ast.slot_argument[..])
+			if sf.kind(arg) == .literal_type {
+				lit := sf.tree.get_node_field(arg, ast.slot_literal[..])
+				lk := sf.kind(lit)
+				if lk == .string_literal || lk == .no_substitution_template_literal {
+					spec := sf.tree.literal_text(lit)
+					if spec != '' {
+						out << ExtraImportSpec{
+							node: lit
+							specifier: spec
+						}
+					}
+				}
+			}
+		} else if kind == .call_expression {
+			callee := sf.tree.expression_of(nid)
+			ck := sf.kind(callee)
+			is_dyn_imp := ck == .import_keyword
+			is_req := ck == .identifier && sf.tree.identifier_text(callee) == 'require'
+			if is_dyn_imp || is_req {
+				args_list := sf.tree.get_list_field(nid, ast.slot_arguments[..])
+				if sf.tree.list_len(args_list) >= 1 {
+					arg0 := sf.tree.list_at(args_list, 0)
+					ak := sf.kind(arg0)
+					if ak == .string_literal || ak == .no_substitution_template_literal {
+						spec := sf.tree.literal_text(arg0)
+						if spec != '' {
+							out << ExtraImportSpec{
+								node: arg0
+								specifier: spec
+								is_cjs: is_req
+							}
+						}
+					}
+				}
+			}
+		}
+		word_off += mem.node_header_words + scount
+	}
+	return out
+}
+
+fn extract_jsx_pragma_value(text string, tag string) string {
+	idx := text.index(tag) or { return '' }
+	mut p := idx + tag.len
+	for p < text.len && (text[p] == ` ` || text[p] == `\t`) {
+		p++
+	}
+	mut e := p
+	for e < text.len && text[e] != ` ` && text[e] != `\t` && text[e] != `\r`
+		&& text[e] != `\n` && text[e] != `*` {
+		e++
+	}
+	if e > p {
+		return text[p..e].trim_space()
+	}
+	return ''
+}
+
+fn get_jsx_runtime_specifier(sf &ast.SourceFileData, opts &tsmod.CompilerOptions) string {
+	if sf.is_declaration_file {
+		return ''
+	}
+	sk := ast.script_kind_from_file_name(sf.file_name)
+	if sk != .tsx && sk != .jsx && sk != .js {
+		return ''
+	}
+	mut rt_mode := ''
+	mut imp_src := ''
+	for p in sf.pragmas {
+		if p.name == 'jsxruntime' && p.args.len > 0 {
+			rt_mode = p.args[0].value
+		} else if p.name == 'jsximportsource' && p.args.len > 0 {
+			imp_src = p.args[0].value
+		}
+	}
+	if sf.text.contains('@jsxRuntime') {
+		last := sf.text.last_index('@jsxRuntime') or { -1 }
+		if last >= 0 {
+			val := extract_jsx_pragma_value(sf.text[last..], '@jsxRuntime')
+			if val != '' {
+				rt_mode = val
+			}
+		}
+	}
+	if sf.text.contains('@jsxImportSource') {
+		last := sf.text.last_index('@jsxImportSource') or { -1 }
+		if last >= 0 {
+			val := extract_jsx_pragma_value(sf.text[last..], '@jsxImportSource')
+			if val != '' {
+				imp_src = val
+			}
+		}
+	}
+	if rt_mode == 'classic' {
+		return ''
+	}
+	if opts.jsx != .react_jsx && opts.jsx != .react_jsxdev && opts.jsx_import_source == ''
+		&& imp_src == '' && rt_mode != 'automatic' {
+		return ''
+	}
+	base := if imp_src != '' {
+		imp_src
+	} else if opts.jsx_import_source != '' {
+		opts.jsx_import_source
+	} else {
+		'react'
+	}
+	suffix := if opts.jsx == .react_jsxdev { 'jsx-dev-runtime' } else { 'jsx-runtime' }
+	return '${base}/${suffix}'
+}
+
+fn should_elide_or_skip_resolved_module(resolved_m &tsmod.ResolvedModule, target_abs string, opts &tsmod.CompilerOptions, job_depth int, allow_js bool) (bool, int) {
+	is_from_nm := resolved_m.is_external_library_import
+	next_depth := if is_from_nm { job_depth + 1 } else { job_depth }
+	resolve_json := opts.resolve_json_module.is_true()
+	is_js := !resolved_m.resolved_using_extra_ext && !fs.has_ts_file_extension(target_abs)
+		&& !(resolve_json && fs.has_json_file_extension(target_abs))
+	is_js_from_nm := is_from_nm && is_js && target_abs.contains('/node_modules/')
+	max_depth := opts.max_node_module_js_depth or { 0 }
+	if is_js_from_nm && next_depth > max_depth {
+		return true, next_depth
+	}
+	if is_js && !allow_js {
+		return true, next_depth
+	}
+	return false, next_depth
+}
+
 fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.CompilerOptions, resolver &tsmod.ModuleResolver, lib_dir string, case_sensitive bool, allow_js bool) {
-	if opts.no_resolve.is_true() || isnil(res.sf) {
+	if isnil(res.sf) {
 		return
 	}
 	t0 := time.sys_mono_now()
 	sf := res.sf
 	job := res.job
-	file_dir := fs.get_directory_path(sf.file_name)
 	mut eff_res := unsafe { resolver }
+
+	res_mode := if job.is_lib {
+		tsmod.ResolutionMode.commonjs
+	} else {
+		eff_res.get_default_resolution_mode_for_file(sf.file_name)
+	}
+	mr := opts.get_module_resolution_kind()
+	res.implied_format = if fs.file_extension_is_one_of(sf.file_name, [fs.ext_mjs, fs.ext_mts, fs.ext_dmts]) {
+		tsmod.ResolutionMode.esnext
+	} else if fs.file_extension_is_one_of(sf.file_name, [fs.ext_cjs, fs.ext_cts, fs.ext_dcts]) {
+		tsmod.ResolutionMode.commonjs
+	} else if mr == .node16 || mr == .nodenext {
+		res_mode
+	} else {
+		tsmod.ResolutionMode.commonjs
+	}
+
+	if opts.no_resolve.is_true() {
+		res.resolve_ns += time.sys_mono_now() - t0
+		return
+	}
+	file_dir := fs.get_directory_path(sf.file_name)
 
 	// Triple-slash /// <reference path="..." />
 	for ref in sf.referenced_files {
@@ -774,8 +981,10 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					} else {
 						''
 					}
+					depth: job.depth
 					reason: "Referenced via '${ref.file_name}' from file '${sf.file_name}'"
 				}
+				is_file_dep: true
 			}
 		} else {
 			res.missing_refs << MissingRefDiagInfo{
@@ -801,6 +1010,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 						canon_path: target_canon
 						is_lib: true
 						lib_base: mapped
+						depth: job.depth
 						reason: "Library referenced via '${lref.file_name}' from file '${sf.file_name}'"
 					}
 				}
@@ -818,34 +1028,74 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		} else if tref.resolution_mode == .commonjs {
 			tsmod.ResolutionMode.commonjs
 		} else {
-			default_resolution_mode_for_file(sf.file_name, opts)
+			res_mode
 		}
 		resolved_t, _ := eff_res.resolve_type_reference_directive(tref.file_name, sf.file_name,
 			rmode, none)
 		if resolved_t.is_resolved() {
 			target_abs := fs.normalize_path(resolved_t.resolved_file_name)
 			target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
+			t_depth := if resolved_t.is_external_library_import {
+				job.depth + 1
+			} else {
+				job.depth
+			}
 			res.next_refs << ResolvedRefJob{
 				job: PendingFileJob{
 					file_name: target_abs
 					canon_path: target_canon
+					depth: t_depth
+					package_id_key: resolved_t.package_id.str()
 					reason: "Type library referenced via '${tref.file_name}' from file '${sf.file_name}'"
+				}
+				is_file_dep: true
+			}
+		}
+	}
+
+	// Synthetic JSX runtime import (react/jsx-runtime, @emotion/react/jsx-runtime, etc.)
+	jsx_spec := get_jsx_runtime_specifier(sf, opts)
+	if jsx_spec != '' {
+		resolved_jsx, _ := eff_res.resolve_module_name(jsx_spec, sf.file_name, res_mode, none)
+		if resolved_jsx.is_resolved() {
+			target_abs := fs.normalize_path(resolved_jsx.resolved_file_name)
+			skip, next_depth := should_elide_or_skip_resolved_module(&resolved_jsx, target_abs,
+				opts, job.depth, allow_js)
+			if !skip {
+				target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
+				res.next_refs << ResolvedRefJob{
+					job: PendingFileJob{
+						file_name: target_abs
+						canon_path: target_canon
+						depth: next_depth
+						package_id_key: resolved_jsx.package_id.str()
+						reason: "Imported via '${jsx_spec}' from file '${sf.file_name}'"
+					}
+					is_file_dep: true
 				}
 			}
 		}
 	}
 
-	// Module imports / exports / requires
-	res_mode := default_resolution_mode_for_file(sf.file_name, opts)
+	// Module imports / exports / import=require
+	mut seen_imp_nodes := map[u32]bool{}
 	for imp_node in sf.imports {
+		seen_imp_nodes[u32(imp_node)] = true
 		mod_spec := extract_import_specifier(sf, imp_node)
 		if mod_spec == '' {
 			continue
 		}
-		resolved_m, _ := eff_res.resolve_module_name(mod_spec, sf.file_name, res_mode, none)
+		imp_mode := if sf.kind(imp_node) == .import_equals_declaration {
+			tsmod.ResolutionMode.commonjs
+		} else {
+			res_mode
+		}
+		resolved_m, _ := eff_res.resolve_module_name(mod_spec, sf.file_name, imp_mode, none)
 		if resolved_m.is_resolved() {
 			target_abs := fs.normalize_path(resolved_m.resolved_file_name)
-			if !allow_js && fs.has_js_file_extension(target_abs) {
+			skip, next_depth := should_elide_or_skip_resolved_module(&resolved_m, target_abs,
+				opts, job.depth, allow_js)
+			if skip {
 				continue
 			}
 			target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
@@ -853,10 +1103,42 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				job: PendingFileJob{
 					file_name: target_abs
 					canon_path: target_canon
+					depth: next_depth
+					package_id_key: resolved_m.package_id.str()
 					reason: "Imported via '${mod_spec}' from file '${sf.file_name}'"
 				}
 				is_import: true
 				imp_node: imp_node
+			}
+		}
+	}
+
+	// Dynamic import(), import('...') types, and CommonJS require('...')
+	for extra in extract_extra_imports(sf) {
+		if u32(extra.node) in seen_imp_nodes {
+			continue
+		}
+		extra_mode := if extra.is_cjs { tsmod.ResolutionMode.commonjs } else { res_mode }
+		resolved_m, _ := eff_res.resolve_module_name(extra.specifier, sf.file_name, extra_mode,
+			none)
+		if resolved_m.is_resolved() {
+			target_abs := fs.normalize_path(resolved_m.resolved_file_name)
+			skip, next_depth := should_elide_or_skip_resolved_module(&resolved_m, target_abs,
+				opts, job.depth, allow_js)
+			if skip {
+				continue
+			}
+			target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
+			res.next_refs << ResolvedRefJob{
+				job: PendingFileJob{
+					file_name: target_abs
+					canon_path: target_canon
+					depth: next_depth
+					package_id_key: resolved_m.package_id.str()
+					reason: "Imported via '${extra.specifier}' from file '${sf.file_name}'"
+				}
+				is_import: true
+				imp_node: extra.node
 			}
 		}
 	}
@@ -1465,15 +1747,81 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 fn (p &Program) build_incremental_info(all_diags &[]diag.Diagnostic, has_error bool) emit.BuildInfo {
 	mut file_names := []string{cap: p.files.len}
 	mut file_infos := []emit.BuildInfoFileInfo{cap: p.files.len}
+	mut roots := []emit.BuildInfoRoot{}
+	mut run_start := 0
+	mut run_end := 0
 	case_sensitive := p.fsys.use_case_sensitive_file_names()
-	for sf in p.files {
+	for i, sf in p.files {
+		fid := i + 1
 		file_names << sf.file_name
 		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
 		h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
+		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
 		file_infos << emit.BuildInfoFileInfo{
 			version: h
 			signature: h
 			affects_global_scope: !sf.is_declaration_file && sf.external_module_indicator == mem.nil_node_id
+			implied_node_format: fmt
+		}
+		if u32(fid) in p.root_file_ids {
+			if run_start == 0 {
+				run_start = fid
+				run_end = fid
+			} else if fid == run_end + 1 {
+				run_end = fid
+			} else {
+				roots << emit.BuildInfoRoot{
+					start: emit.BuildInfoFileId(run_start)
+					end: if run_end > run_start { emit.BuildInfoFileId(run_end) } else { 0 }
+				}
+				run_start = fid
+				run_end = fid
+			}
+		}
+	}
+	if run_start != 0 {
+		roots << emit.BuildInfoRoot{
+			start: emit.BuildInfoFileId(run_start)
+			end: if run_end > run_start { emit.BuildInfoFileId(run_end) } else { 0 }
+		}
+	}
+
+	mut file_ids_list := [][]emit.BuildInfoFileId{}
+	mut referenced_map := []emit.BuildInfoReferenceMapEntry{}
+	mut list_key_to_id := map[string]int{}
+	for i in 0 .. p.files.len {
+		fid := u32(i + 1)
+		raw_deps := p.file_deps[fid] or { continue }
+		if raw_deps.len == 0 {
+			continue
+		}
+		mut sorted_deps := raw_deps.clone()
+		sorted_deps.sort()
+		mut deduped := []emit.BuildInfoFileId{cap: sorted_deps.len}
+		mut prev := u32(0)
+		for d_id in sorted_deps {
+			if d_id != prev && d_id != fid {
+				deduped << emit.BuildInfoFileId(d_id)
+				prev = d_id
+			}
+		}
+		if deduped.len == 0 {
+			continue
+		}
+		mut key_parts := []string{cap: deduped.len}
+		for did in deduped {
+			key_parts << '${did}'
+		}
+		key := key_parts.join(',')
+		list_id := list_key_to_id[key] or {
+			new_id := file_ids_list.len + 1
+			file_ids_list << deduped
+			list_key_to_id[key] = new_id
+			new_id
+		}
+		referenced_map << emit.BuildInfoReferenceMapEntry{
+			file_id: emit.BuildInfoFileId(fid)
+			file_id_list_id: emit.BuildInfoFileIdListId(list_id)
 		}
 	}
 
@@ -1520,7 +1868,10 @@ fn (p &Program) build_incremental_info(all_diags &[]diag.Diagnostic, has_error b
 		program: emit.BuildInfoProgram{
 			file_names: file_names
 			file_infos: file_infos
+			root: roots
 			options: emit.compiler_options_to_build_info_map(&p.options)
+			file_ids_list: file_ids_list
+			referenced_map: referenced_map
 			semantic_diagnostics_per_file: sem_diags
 			latest_changed_dts_file: latest_dts
 			errors: has_error
