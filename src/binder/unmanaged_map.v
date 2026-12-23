@@ -1,0 +1,238 @@
+module binder
+
+import mem
+
+struct UnmanagedSlotU32 {
+mut:
+	key u32
+	val u32
+}
+
+// UnmanagedMapU32 is a C-heap backed open-addressing u32 -> u32 hash map
+// with zero Boehm GC allocations or scanning. Key 0 uses an inline fast slot.
+pub struct UnmanagedMapU32 {
+mut:
+	slots    &UnmanagedSlotU32 = unsafe { nil }
+	mask     u32
+	len      u32
+	grow     u32
+	has_zero bool
+	zero_val u32
+}
+
+@[inline]
+pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
+	mut cap := 8
+	target := if initial_cap <= 4 { 8 } else { initial_cap * 2 }
+	for cap < target {
+		cap <<= 1
+	}
+	return UnmanagedMapU32{
+		slots: mem.alloc_noscan_array[UnmanagedSlotU32](cap)
+		mask: u32(cap - 1)
+		grow: u32((cap * 3) >> 2)
+	}
+}
+
+@[inline]
+fn um_hash_u32(x u32) u32 {
+	mut h := x
+	h ^= h >> 16
+	h *= u32(0x7feb352d)
+	h ^= h >> 15
+	h *= u32(0x846ca68b)
+	h ^= h >> 16
+	return h
+}
+
+fn (mut m UnmanagedMapU32) rehash(new_cap int) {
+	old := m.slots
+	old_cap := if old != unsafe { nil } { int(m.mask) + 1 } else { 0 }
+	m.slots = mem.alloc_noscan_array[UnmanagedSlotU32](new_cap)
+	m.mask = u32(new_cap - 1)
+	m.grow = u32((new_cap * 3) >> 2)
+	mut active := u32(0)
+	if m.has_zero {
+		active = 1
+	}
+	m.len = active
+	for i := 0; i < old_cap; i++ {
+		s := unsafe { old[i] }
+		if s.key != 0 {
+			mut idx := um_hash_u32(s.key) & m.mask
+			for unsafe { m.slots[idx].key != 0 } {
+				idx = (idx + 1) & m.mask
+			}
+			unsafe {
+				m.slots[idx].key = s.key
+				m.slots[idx].val = s.val
+			}
+			m.len++
+		}
+	}
+	if old != unsafe { nil } {
+		mem.free_noscan(old)
+	}
+}
+
+@[inline]
+pub fn (m &UnmanagedMapU32) get_or_zero(key u32) u32 {
+	if key == 0 {
+		return if m.has_zero { m.zero_val } else { u32(0) }
+	}
+	if m.slots == unsafe { nil } {
+		return 0
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for {
+		k := unsafe { m.slots[idx].key }
+		if k == 0 {
+			return 0
+		}
+		if k == key {
+			return unsafe { m.slots[idx].val }
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return 0
+}
+
+@[inline]
+pub fn (m &UnmanagedMapU32) get(key u32) ?u32 {
+	if key == 0 {
+		if m.has_zero {
+			return m.zero_val
+		}
+		return none
+	}
+	if m.slots == unsafe { nil } {
+		return none
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for {
+		k := unsafe { m.slots[idx].key }
+		if k == 0 {
+			return none
+		}
+		if k == key {
+			return unsafe { m.slots[idx].val }
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return none
+}
+
+@[inline]
+pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
+	if key == 0 {
+		if !m.has_zero {
+			m.has_zero = true
+			m.len++
+		}
+		m.zero_val = val
+		return
+	}
+	if m.slots == unsafe { nil } {
+		m.rehash(8)
+	} else if m.len >= m.grow {
+		m.rehash((int(m.mask) + 1) * 2)
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for {
+		k := unsafe { m.slots[idx].key }
+		if k == 0 {
+			unsafe {
+				m.slots[idx].key = key
+				m.slots[idx].val = val
+			}
+			m.len++
+			return
+		}
+		if k == key {
+			unsafe {
+				m.slots[idx].val = val
+			}
+			return
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
+@[inline]
+pub fn (mut m UnmanagedMapU32) set_if_absent(key u32, val u32) bool {
+	if key == 0 {
+		if m.has_zero {
+			return false
+		}
+		m.has_zero = true
+		m.zero_val = val
+		m.len++
+		return true
+	}
+	if m.slots == unsafe { nil } {
+		m.rehash(8)
+	} else if m.len >= m.grow {
+		m.rehash((int(m.mask) + 1) * 2)
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for {
+		k := unsafe { m.slots[idx].key }
+		if k == 0 {
+			unsafe {
+				m.slots[idx].key = key
+				m.slots[idx].val = val
+			}
+			m.len++
+			return true
+		}
+		if k == key {
+			return false
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return false
+}
+
+@[inline]
+pub fn (mut m UnmanagedMapU32) clear_val(key u32) {
+	if key == 0 {
+		m.has_zero = false
+		m.zero_val = 0
+		return
+	}
+	if m.slots == unsafe { nil } {
+		return
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for {
+		k := unsafe { m.slots[idx].key }
+		if k == 0 {
+			return
+		}
+		if k == key {
+			unsafe {
+				m.slots[idx].val = 0
+			}
+			return
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
+@[inline]
+pub fn (m &UnmanagedMapU32) count() int {
+	return int(m.len)
+}
+
+@[inline]
+pub fn (mut m UnmanagedMapU32) free() {
+	if m.slots != unsafe { nil } {
+		mem.free_noscan(m.slots)
+		m.slots = unsafe { nil }
+	}
+	m.mask = 0
+	m.len = 0
+	m.grow = 0
+	m.has_zero = false
+	m.zero_val = 0
+}

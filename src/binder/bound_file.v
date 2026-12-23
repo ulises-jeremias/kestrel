@@ -63,6 +63,9 @@ pub const bf_map_fallthrough_flow = u16(1) << 4
 pub const bf_map_added_flags = u16(1) << 5
 pub const bf_map_cleared_flags = u16(1) << 6
 pub const bf_map_jsdoc_throws = u16(1) << 7
+pub const bf_map_symbol = u16(1) << 8
+pub const bf_map_locals = u16(1) << 9
+pub const bf_map_flow = u16(1) << 10
 pub const bf_lazy_sentinel = u16(1) << 15
 
 // BoundFile stores all per-file binding state without mutating the frozen ast.SourceFileData.
@@ -101,24 +104,56 @@ pub mut:
 	assignments                []AssignmentInfo
 	private_name_classes       []mem.NodeId
 	decl_arena                 []mem.NodeId
+	unmanaged_decl_arena       bool
+	use_unmanaged_maps         bool
 	lazy_init_mask             u16
 	symbol_count               u32
 	flow_count                 u32
 	unreachable_flow           mem.FlowId
+	u_sym                      UnmanagedMapU32
+	u_local_sym                UnmanagedMapU32
+	u_locals                   UnmanagedMapU32
+	u_next_cont                UnmanagedMapU32
+	u_flow                     UnmanagedMapU32
+	u_end_flow                 UnmanagedMapU32
+	u_ret_flow                 UnmanagedMapU32
+	u_fall_flow                UnmanagedMapU32
+	u_add_flags                UnmanagedMapU32
+	u_clr_flags                UnmanagedMapU32
 }
 
 @[inline]
 fn (mut b BoundFile) ensure_local_symbol() {
 	if (b.lazy_init_mask & bf_map_local_symbol) == 0 {
-		b.node_to_local_symbol = mem.new_flat_map_u32(4)
+		if b.use_unmanaged_maps {
+			b.u_local_sym = new_unmanaged_map_u32(8)
+		} else {
+			b.node_to_local_symbol = mem.new_flat_map_u32(4)
+		}
 		b.lazy_init_mask |= bf_map_local_symbol
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_locals() {
+	if (b.lazy_init_mask & bf_map_locals) == 0 {
+		if b.use_unmanaged_maps {
+			b.u_locals = new_unmanaged_map_u32(8)
+		} else {
+			b.node_to_locals = mem.new_flat_map_u32(4)
+		}
+		b.lazy_init_mask |= bf_map_locals
 	}
 }
 
 @[inline]
 fn (mut b BoundFile) ensure_next_container() {
 	if (b.lazy_init_mask & bf_map_next_container) == 0 {
-		b.node_to_next_container = mem.new_flat_map_u32(4)
+		if b.use_unmanaged_maps {
+			b.u_next_cont = new_unmanaged_map_u32(8)
+		} else {
+			b.node_to_next_container = mem.new_flat_map_u32(4)
+		}
 		b.lazy_init_mask |= bf_map_next_container
 	}
 }
@@ -126,7 +161,11 @@ fn (mut b BoundFile) ensure_next_container() {
 @[inline]
 fn (mut b BoundFile) ensure_end_flow() {
 	if (b.lazy_init_mask & bf_map_end_flow) == 0 {
-		b.node_to_end_flow = mem.new_flat_map_u32(4)
+		if b.use_unmanaged_maps {
+			b.u_end_flow = new_unmanaged_map_u32(8)
+		} else {
+			b.node_to_end_flow = mem.new_flat_map_u32(4)
+		}
 		b.lazy_init_mask |= bf_map_end_flow
 	}
 }
@@ -134,7 +173,11 @@ fn (mut b BoundFile) ensure_end_flow() {
 @[inline]
 fn (mut b BoundFile) ensure_return_flow() {
 	if (b.lazy_init_mask & bf_map_return_flow) == 0 {
-		b.node_to_return_flow = mem.new_flat_map_u32(0)
+		if b.use_unmanaged_maps {
+			b.u_ret_flow = new_unmanaged_map_u32(4)
+		} else {
+			b.node_to_return_flow = mem.new_flat_map_u32(0)
+		}
 		b.lazy_init_mask |= bf_map_return_flow
 	}
 }
@@ -142,7 +185,11 @@ fn (mut b BoundFile) ensure_return_flow() {
 @[inline]
 fn (mut b BoundFile) ensure_fallthrough_flow() {
 	if (b.lazy_init_mask & bf_map_fallthrough_flow) == 0 {
-		b.node_to_fallthrough_flow = mem.new_flat_map_u32(0)
+		if b.use_unmanaged_maps {
+			b.u_fall_flow = new_unmanaged_map_u32(4)
+		} else {
+			b.node_to_fallthrough_flow = mem.new_flat_map_u32(0)
+		}
 		b.lazy_init_mask |= bf_map_fallthrough_flow
 	}
 }
@@ -155,14 +202,22 @@ fn (mut b BoundFile) ensure_added_flags() {
 }
 
 fn (mut b BoundFile) node_to_added_flags_init() {
-	b.added_node_flags = mem.new_flat_map_u32(4)
+	if b.use_unmanaged_maps {
+		b.u_add_flags = new_unmanaged_map_u32(8)
+	} else {
+		b.added_node_flags = mem.new_flat_map_u32(4)
+	}
 	b.lazy_init_mask |= bf_map_added_flags
 }
 
 @[inline]
 fn (mut b BoundFile) ensure_cleared_flags() {
 	if (b.lazy_init_mask & bf_map_cleared_flags) == 0 {
-		b.cleared_node_flags = mem.new_flat_map_u32(0)
+		if b.use_unmanaged_maps {
+			b.u_clr_flags = new_unmanaged_map_u32(8)
+		} else {
+			b.cleared_node_flags = mem.new_flat_map_u32(0)
+		}
 		b.lazy_init_mask |= bf_map_cleared_flags
 	}
 }
@@ -176,9 +231,149 @@ fn (mut b BoundFile) ensure_jsdoc_throws() {
 }
 
 @[inline]
+pub fn (mut b BoundFile) set_symbol(node mem.NodeId, sym mem.SymbolId) {
+	if b.use_unmanaged_maps {
+		b.u_sym.set(u32(node), u32(sym))
+	} else {
+		b.node_to_symbol.set(u32(node), u32(sym))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_local_symbol(node mem.NodeId, sym mem.SymbolId) {
+	b.ensure_local_symbol()
+	if b.use_unmanaged_maps {
+		b.u_local_sym.set(u32(node), u32(sym))
+	} else {
+		b.node_to_local_symbol.set(u32(node), u32(sym))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_locals(node mem.NodeId, table SymbolTableId) {
+	if b.use_unmanaged_maps {
+		b.ensure_locals()
+		b.u_locals.set(u32(node), u32(table))
+	} else {
+		b.node_to_locals.set(u32(node), u32(table))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_next_container(node mem.NodeId, next mem.NodeId) {
+	b.ensure_next_container()
+	if b.use_unmanaged_maps {
+		b.u_next_cont.set(u32(node), u32(next))
+	} else {
+		b.node_to_next_container.set(u32(node), u32(next))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_flow(node mem.NodeId, flow mem.FlowId) {
+	if b.use_unmanaged_maps {
+		b.u_flow.set(u32(node), u32(flow))
+	} else {
+		b.node_to_flow.set(u32(node), u32(flow))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) delete_flow(node mem.NodeId) {
+	if b.use_unmanaged_maps {
+		b.u_flow.clear_val(u32(node))
+	} else {
+		b.node_to_flow.delete(u32(node))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_end_flow(node mem.NodeId, flow mem.FlowId) {
+	b.ensure_end_flow()
+	if b.use_unmanaged_maps {
+		b.u_end_flow.set(u32(node), u32(flow))
+	} else {
+		b.node_to_end_flow.set(u32(node), u32(flow))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_return_flow(node mem.NodeId, flow mem.FlowId) {
+	b.ensure_return_flow()
+	if b.use_unmanaged_maps {
+		b.u_ret_flow.set(u32(node), u32(flow))
+	} else {
+		b.node_to_return_flow.set(u32(node), u32(flow))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_fallthrough_flow(node mem.NodeId, flow mem.FlowId) {
+	b.ensure_fallthrough_flow()
+	if b.use_unmanaged_maps {
+		b.u_fall_flow.set(u32(node), u32(flow))
+	} else {
+		b.node_to_fallthrough_flow.set(u32(node), u32(flow))
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) add_flags(node mem.NodeId, flags ast.NodeFlags) {
+	b.ensure_added_flags()
+	if b.use_unmanaged_maps {
+		cur_add := b.u_add_flags.get_or_zero(u32(node))
+		b.u_add_flags.set(u32(node), cur_add | flags)
+		if (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
+			cur_clr := b.u_clr_flags.get_or_zero(u32(node))
+			if cur_clr != 0 {
+				b.u_clr_flags.set(u32(node), cur_clr & ~flags)
+			}
+		}
+	} else {
+		cur_add := b.added_node_flags.get(u32(node)) or { u32(0) }
+		b.added_node_flags.set(u32(node), cur_add | flags)
+		if (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
+			if cur_clr := b.cleared_node_flags.get(u32(node)) {
+				b.cleared_node_flags.set(u32(node), cur_clr & ~flags)
+			}
+		}
+	}
+}
+
+@[inline]
+pub fn (mut b BoundFile) clear_flags(node mem.NodeId, flags ast.NodeFlags) {
+	if (b.lazy_init_mask & bf_map_added_flags) != 0 {
+		if b.use_unmanaged_maps {
+			cur_add := b.u_add_flags.get_or_zero(u32(node))
+			if cur_add != 0 {
+				b.u_add_flags.set(u32(node), cur_add & ~flags)
+			}
+		} else {
+			if cur_add := b.added_node_flags.get(u32(node)) {
+				b.added_node_flags.set(u32(node), cur_add & ~flags)
+			}
+		}
+	}
+	if !isnil(b.sf) && (b.sf.tree.flags(node) & flags) == 0 {
+		return
+	}
+	b.ensure_cleared_flags()
+	if b.use_unmanaged_maps {
+		cur_clr := b.u_clr_flags.get_or_zero(u32(node))
+		b.u_clr_flags.set(u32(node), cur_clr | flags)
+	} else {
+		cur_clr := b.cleared_node_flags.get(u32(node)) or { u32(0) }
+		b.cleared_node_flags.set(u32(node), cur_clr | flags)
+	}
+}
+
+@[inline]
 pub fn (b &BoundFile) symbol_of(node mem.NodeId) mem.SymbolId {
 	if node == mem.nil_node_id {
 		return mem.nil_symbol_id
+	}
+	if b.use_unmanaged_maps {
+		return mem.SymbolId(b.u_sym.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_symbol.get(u32(node)) {
 		return mem.SymbolId(v)
@@ -191,6 +386,9 @@ pub fn (b &BoundFile) local_symbol_of(node mem.NodeId) mem.SymbolId {
 	if node == mem.nil_node_id {
 		return mem.nil_symbol_id
 	}
+	if b.use_unmanaged_maps {
+		return mem.SymbolId(b.u_local_sym.get_or_zero(u32(node)))
+	}
 	if v := b.node_to_local_symbol.get(u32(node)) {
 		return mem.SymbolId(v)
 	}
@@ -201,6 +399,9 @@ pub fn (b &BoundFile) local_symbol_of(node mem.NodeId) mem.SymbolId {
 pub fn (b &BoundFile) locals_of(node mem.NodeId) SymbolTableId {
 	if node == mem.nil_node_id {
 		return nil_symbol_table_id
+	}
+	if b.use_unmanaged_maps {
+		return SymbolTableId(b.u_locals.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_locals.get(u32(node)) {
 		return SymbolTableId(v)
@@ -213,6 +414,9 @@ pub fn (b &BoundFile) next_container_of(node mem.NodeId) mem.NodeId {
 	if node == mem.nil_node_id {
 		return mem.nil_node_id
 	}
+	if b.use_unmanaged_maps {
+		return mem.NodeId(b.u_next_cont.get_or_zero(u32(node)))
+	}
 	if v := b.node_to_next_container.get(u32(node)) {
 		return mem.NodeId(v)
 	}
@@ -223,6 +427,9 @@ pub fn (b &BoundFile) next_container_of(node mem.NodeId) mem.NodeId {
 pub fn (b &BoundFile) flow_of(node mem.NodeId) mem.FlowId {
 	if node == mem.nil_node_id {
 		return mem.nil_flow_id
+	}
+	if b.use_unmanaged_maps {
+		return mem.FlowId(b.u_flow.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_flow.get(u32(node)) {
 		return mem.FlowId(v)
@@ -243,6 +450,9 @@ pub fn (b &BoundFile) end_flow_of(node mem.NodeId) mem.FlowId {
 	if node == mem.nil_node_id {
 		return mem.nil_flow_id
 	}
+	if b.use_unmanaged_maps {
+		return mem.FlowId(b.u_end_flow.get_or_zero(u32(node)))
+	}
 	if v := b.node_to_end_flow.get(u32(node)) {
 		return mem.FlowId(v)
 	}
@@ -254,6 +464,9 @@ pub fn (b &BoundFile) return_flow_of(node mem.NodeId) mem.FlowId {
 	if node == mem.nil_node_id {
 		return mem.nil_flow_id
 	}
+	if b.use_unmanaged_maps {
+		return mem.FlowId(b.u_ret_flow.get_or_zero(u32(node)))
+	}
 	if v := b.node_to_return_flow.get(u32(node)) {
 		return mem.FlowId(v)
 	}
@@ -264,6 +477,9 @@ pub fn (b &BoundFile) return_flow_of(node mem.NodeId) mem.FlowId {
 pub fn (b &BoundFile) fallthrough_flow_of(node mem.NodeId) mem.FlowId {
 	if node == mem.nil_node_id {
 		return mem.nil_flow_id
+	}
+	if b.use_unmanaged_maps {
+		return mem.FlowId(b.u_fall_flow.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_fallthrough_flow.get(u32(node)) {
 		return mem.FlowId(v)
@@ -277,6 +493,12 @@ pub fn (b &BoundFile) node_flags_of(node mem.NodeId) ast.NodeFlags {
 		return ast.nf_none
 	}
 	mut flags := b.sf.tree.flags(node)
+	if b.use_unmanaged_maps {
+		clr := b.u_clr_flags.get_or_zero(u32(node))
+		add := b.u_add_flags.get_or_zero(u32(node))
+		flags = (flags & ~clr) | add
+		return flags
+	}
 	if clr := b.cleared_node_flags.get(u32(node)) {
 		flags &= ~clr
 	}
@@ -393,44 +615,88 @@ pub fn (mut b BoundFile) free() {
 	arena_end := unsafe { arena_start + u64(b.decl_arena.cap) * u64(sizeof(mem.NodeId)) }
 	b.symbols.free_with_arena(arena_start, arena_end)
 	b.symbol_tables.free()
-	b.node_to_symbol.free()
-	b.node_to_locals.free()
-	b.node_to_flow.free()
 	b.flows.free()
 	is_lazy := (b.lazy_init_mask & bf_lazy_sentinel) != 0
-	if !is_lazy || (b.lazy_init_mask & bf_map_local_symbol) != 0 {
-		b.node_to_local_symbol.free()
+	if b.use_unmanaged_maps {
+		b.u_sym.free()
+		b.u_local_sym.free()
+		b.u_locals.free()
+		b.u_next_cont.free()
+		b.u_flow.free()
+		b.u_end_flow.free()
+		b.u_ret_flow.free()
+		b.u_fall_flow.free()
+		b.u_add_flags.free()
+		b.u_clr_flags.free()
+		if !is_lazy || (b.lazy_init_mask & bf_map_jsdoc_throws) != 0 {
+			b.node_to_jsdoc_throws.free()
+		}
+	} else {
+		if !is_lazy || (b.lazy_init_mask & bf_map_symbol) != 0 {
+			b.node_to_symbol.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_locals) != 0 {
+			b.node_to_locals.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_flow) != 0 {
+			b.node_to_flow.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_local_symbol) != 0 {
+			b.node_to_local_symbol.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_next_container) != 0 {
+			b.node_to_next_container.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_end_flow) != 0 {
+			b.node_to_end_flow.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_return_flow) != 0 {
+			b.node_to_return_flow.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
+			b.node_to_fallthrough_flow.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_added_flags) != 0 {
+			b.added_node_flags.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
+			b.cleared_node_flags.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_jsdoc_throws) != 0 {
+			b.node_to_jsdoc_throws.free()
+		}
 	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_next_container) != 0 {
-		b.node_to_next_container.free()
-	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_end_flow) != 0 {
-		b.node_to_end_flow.free()
-	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_return_flow) != 0 {
-		b.node_to_return_flow.free()
-	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
-		b.node_to_fallthrough_flow.free()
-	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_added_flags) != 0 {
-		b.added_node_flags.free()
-	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
-		b.cleared_node_flags.free()
-	}
-	if !is_lazy || (b.lazy_init_mask & bf_map_jsdoc_throws) != 0 {
-		b.node_to_jsdoc_throws.free()
+	if b.unmanaged_decl_arena {
+		mem.free_noscan(b.decl_arena.data)
+	} else if b.decl_arena.cap > 0 {
+		unsafe {
+			b.decl_arena.free()
+		}
 	}
 	unsafe {
-		b.decl_arena.free()
-		b.bind_diagnostics.free()
-		b.ambient_modules.free()
-		b.pattern_ambient_modules.free()
-		b.module_augmentations.free()
-		b.module_export_symbols.free()
-		b.js_doc_throws.free()
-		b.assignments.free()
-		b.private_name_classes.free()
+		if b.bind_diagnostics.cap > 0 {
+			b.bind_diagnostics.free()
+		}
+		if b.ambient_modules.cap > 0 {
+			b.ambient_modules.free()
+		}
+		if b.pattern_ambient_modules.cap > 0 {
+			b.pattern_ambient_modules.free()
+		}
+		if b.module_augmentations.cap > 0 {
+			b.module_augmentations.free()
+		}
+		if b.module_export_symbols.cap > 0 {
+			b.module_export_symbols.free()
+		}
+		if b.js_doc_throws.cap > 0 {
+			b.js_doc_throws.free()
+		}
+		if b.assignments.cap > 0 {
+			b.assignments.free()
+		}
+		if b.private_name_classes.cap > 0 {
+			b.private_name_classes.free()
+		}
 	}
 }

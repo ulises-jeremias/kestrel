@@ -495,3 +495,76 @@ export = e;
 	sf1_mut.free()
 	sf2_mut.free()
 }
+
+fn test_unmanaged_map_and_symbol_table_promotion_lifecycle() {
+	// 1. UnmanagedMapU32: key 0 sentinel, set_if_absent, clear_val, collisions, rehash, free
+	mut um := binder.new_unmanaged_map_u32(4)
+	assert um.get_or_zero(0) == 0
+	assert um.set_if_absent(0, 77)
+	assert !um.set_if_absent(0, 88)
+	assert um.get_or_zero(0) == 77
+	um.set(0, 99)
+	assert um.get_or_zero(0) == 99
+	um.clear_val(0)
+	assert um.get_or_zero(0) == 0
+
+	for i in u32(1) .. u32(130) {
+		assert um.set_if_absent(i * 17, i * 3 + 1)
+	}
+	assert um.count() == 129
+	for i in u32(1) .. u32(130) {
+		assert um.get_or_zero(i * 17) == i * 3 + 1
+	}
+	um.clear_val(17)
+	assert um.get_or_zero(17) == 0
+	um.free()
+	assert um.count() == 0
+	assert um.get_or_zero(34) == 0
+
+	// 2. SymbolTablePool small-table arena (<=8) + automatic promotion (>8) to UnmanagedMapU32
+	mut pool := binder.new_symbol_table_pool_ex(4, 32, true)
+	t_small := pool.alloc(4)
+	t_promoted := pool.alloc(4)
+	for i in u32(1) .. u32(7) {
+		pool.set(t_small, mem.AtomId(i), mem.SymbolId(i + 100))
+	}
+	assert pool.len(t_small) == 6
+	assert pool.get(t_small, mem.AtomId(3)) == mem.SymbolId(103)
+
+	// Crossing 8 entries promotes t_promoted to UnmanagedMapU32 cleanly
+	for i in u32(1) .. u32(25) {
+		pool.set(t_promoted, mem.AtomId(i + 100), mem.SymbolId(i + 500))
+	}
+	assert pool.len(t_promoted) == 24
+	assert pool.get(t_promoted, mem.AtomId(120)) == mem.SymbolId(520)
+	assert pool.keys(t_promoted).len == 24
+	assert pool.values(t_promoted).len == 24
+	// Verify small table wasn't clobbered during promotion
+	assert pool.get(t_small, mem.AtomId(6)) == mem.SymbolId(106)
+	pool.free()
+
+	// 3. BoundFile unmanaged map + decl_arena 1->N promotion + unreachable flow delete lifecycle
+	mut lines := []string{}
+	for i in 0 .. 20 {
+		lines << 'export const v${i} = ${i};'
+	}
+	lines << 'export function merged(a: number): void;'
+	lines << 'export function merged(a: string): void;'
+	lines << 'export function merged(a: number | string): void {}'
+	lines << 'export function flowDead(): number { return 1; const dead = 2; return dead; }'
+	src := lines.join('\n')
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'unmanaged_life.ts'
+		path: '/unmanaged_life.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	assert bf.use_unmanaged_maps
+	assert bf.lookup_local(sf.root, 'v19') != mem.nil_symbol_id
+	assert bf.lookup_export(bf.symbol, 'v19') != mem.nil_symbol_id
+	merged_sym := bf.lookup_export(bf.symbol, 'merged')
+	assert merged_sym != mem.nil_symbol_id
+	assert bf.get_symbol(merged_sym).declarations.len == 3
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
