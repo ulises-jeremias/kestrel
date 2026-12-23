@@ -731,3 +731,128 @@ fn test_paths_validation_exact_spans_and_merge_nulls_fast_path() {
 	assert dst.no_emit.is_true()
 }
 
+fn test_jsonc_ts1328_malformed_properties_and_values() {
+	r1 := parse_jsonc('{"" }', JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: 'tsconfig.json'
+	})
+	assert r1.diagnostics.len == 2
+	assert r1.diagnostics[0].code == 1328 && r1.diagnostics[0].start == 3
+	assert r1.diagnostics[1].code == 1005 && r1.diagnostics[1].start == 4
+
+	r2 := parse_jsonc('{"a"\n}', JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: 'tsconfig.json'
+	})
+	assert r2.diagnostics.len == 2
+	assert r2.diagnostics[0].code == 1328 && r2.diagnostics[0].start == 4
+	assert r2.diagnostics[1].code == 1005 && r2.diagnostics[1].start == 5
+
+	r3 := parse_jsonc('{"": }', JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: 'tsconfig.json'
+	})
+	assert r3.diagnostics.len == 2
+	assert r3.diagnostics[0].code == 1328 && r3.diagnostics[0].start == 4
+	assert r3.diagnostics[1].code == 1109 && r3.diagnostics[1].start == 5
+
+	r4 := parse_jsonc('{"a": foo}', JsonParseOptions{
+		allow_comments: true
+		allow_trailing_commas: true
+		allow_duplicate_keys: true
+		file_name: 'tsconfig.json'
+	})
+	assert r4.diagnostics.any(it.code == 1328)
+	assert !r4.diagnostics.any(it.code == 1012)
+}
+
+fn test_get_resolution_diagnostic_code() {
+	arb := ResolvedModule{
+		resolved_file_name: '/p/styles.d.css.ts'
+		extension: '.d.css.ts'
+	}
+	assert (get_resolution_diagnostic_code(&CompilerOptions{}, &arb, false) or { u32(0) }) == 6263
+	assert get_resolution_diagnostic_code(&CompilerOptions{
+		allow_arbitrary_extensions: .ts_true
+	}, &arb, false) == none
+	assert get_resolution_diagnostic_code(&CompilerOptions{}, &arb, true) == none
+
+	extra := ResolvedModule{
+		resolved_file_name: '/p/App.vue'
+		extension: '.vue'
+		resolved_using_extra_ext: true
+	}
+	assert get_resolution_diagnostic_code(&CompilerOptions{}, &extra, false) == none
+
+	tsx_mod := ResolvedModule{
+		resolved_file_name: '/p/a.tsx'
+		extension: '.tsx'
+	}
+	assert (get_resolution_diagnostic_code(&CompilerOptions{}, &tsx_mod, false) or { u32(0) }) == 6142
+	assert get_resolution_diagnostic_code(&CompilerOptions{
+		jsx: .react_jsx
+	}, &tsx_mod, false) == none
+
+	json_mod := ResolvedModule{
+		resolved_file_name: '/p/data.json'
+		extension: '.json'
+	}
+	assert (get_resolution_diagnostic_code(&CompilerOptions{
+		module_resolution: .node16
+	}, &json_mod, false) or { u32(0) }) == 7042
+	assert get_resolution_diagnostic_code(&CompilerOptions{
+		module_resolution: .bundler
+	}, &json_mod, false) == none
+
+	js_mod := ResolvedModule{
+		resolved_file_name: '/p/a.js'
+		extension: '.js'
+	}
+	assert (get_resolution_diagnostic_code(&CompilerOptions{
+		strict: .ts_true
+	}, &js_mod, false) or { u32(0) }) == 7016
+	assert get_resolution_diagnostic_code(&CompilerOptions{
+		strict: .ts_true
+		allow_js: .ts_true
+	}, &js_mod, false) == none
+}
+
+fn test_custom_conditions_specifier_fallback_vs_custom() {
+	mut vfs := make_test_vfs('/proj')
+	vfs.set_overlay('/proj/index.ts', '', 1)
+	vfs.set_overlay('/proj/node_modules/fixture/package.json', '{"name":"fixture","exports":{"./special":{"custom":"./deep/nested/thing.d.ts","default":"./unused.d.ts"},"./fallback":"./deep/nested/thing.d.ts"}}',
+		1)
+	vfs.set_overlay('/proj/node_modules/fixture/deep/nested/thing.d.ts', 'export interface Thing {}',
+		1)
+
+	importing := SourceFileSpecifierInfo{
+		file_name: '/proj/index.ts'
+	}
+
+	opts_none := CompilerOptions{
+		module: .nodenext
+		module_resolution: .nodenext
+	}
+	mut host_none := new_specifier_host(vfs, '/proj', opts_none)
+	spec_none := get_module_specifier(&opts_none, mut host_none, importing, '/proj/index.ts',
+		'', '/proj/node_modules/fixture/deep/nested/thing.d.ts', ModuleSpecifierOptions{})
+	assert spec_none == 'fixture/fallback'
+
+	opts_custom := CompilerOptions{
+		module: .nodenext
+		module_resolution: .nodenext
+		custom_conditions: ['custom']
+	}
+	mut host_custom := new_specifier_host(vfs, '/proj', opts_custom)
+	spec_custom := get_module_specifier(&opts_custom, mut host_custom, importing, '/proj/index.ts',
+		'', '/proj/node_modules/fixture/deep/nested/thing.d.ts', ModuleSpecifierOptions{})
+	assert spec_custom == 'fixture/special'
+}
+
+

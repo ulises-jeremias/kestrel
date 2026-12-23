@@ -272,6 +272,52 @@ pub fn compare_pattern_keys(a string, b string) int {
 	return 0
 }
 
+pub fn get_resolution_diagnostic_code(options &CompilerOptions, resolved &ResolvedModule, is_declaration_file bool) ?u32 {
+	if resolved.resolved_using_extra_ext {
+		return none
+	}
+	match resolved.extension {
+		fs.ext_ts, fs.ext_dts, fs.ext_mts, fs.ext_dmts, fs.ext_cts, fs.ext_dcts {
+			return none
+		}
+		fs.ext_tsx {
+			if options.jsx == .none_ {
+				return 6142
+			}
+			return none
+		}
+		fs.ext_jsx {
+			if options.jsx == .none_ {
+				return 6142
+			}
+			if !options.get_allow_js()
+				&& options.no_implicit_any.default_if_unknown(options.strict).is_true() {
+				return 7016
+			}
+			return none
+		}
+		fs.ext_js, fs.ext_mjs, fs.ext_cjs {
+			if !options.get_allow_js()
+				&& options.no_implicit_any.default_if_unknown(options.strict).is_true() {
+				return 7016
+			}
+			return none
+		}
+		fs.ext_json {
+			if !options.get_resolve_json_module() {
+				return 7042
+			}
+			return none
+		}
+		else {
+			if is_declaration_file || options.allow_arbitrary_extensions.is_true() {
+				return none
+			}
+			return 6263
+		}
+	}
+}
+
 pub fn try_get_js_extension_for_file(file_name string, options &CompilerOptions) string {
 	ext := fs.try_get_extension_from_path(file_name)
 	return match ext {

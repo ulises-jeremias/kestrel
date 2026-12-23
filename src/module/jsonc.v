@@ -442,7 +442,7 @@ fn (mut p JsoncParser) parse_value() JsonValue {
 					bool_val: true
 				}
 			}
-			p.emit_error(i32(start), 1, 1012)
+			p.emit_error(i32(start), 1, 1328)
 			p.skip_invalid_token()
 			return JsonValue{
 				kind: .null_kind
@@ -463,7 +463,7 @@ fn (mut p JsoncParser) parse_value() JsonValue {
 					bool_val: false
 				}
 			}
-			p.emit_error(i32(start), 1, 1012)
+			p.emit_error(i32(start), 1, 1328)
 			p.skip_invalid_token()
 			return JsonValue{
 				kind: .null_kind
@@ -482,7 +482,7 @@ fn (mut p JsoncParser) parse_value() JsonValue {
 					end: i32(p.pos)
 				}
 			}
-			p.emit_error(i32(start), 1, 1012)
+			p.emit_error(i32(start), 1, 1328)
 			p.skip_invalid_token()
 			return JsonValue{
 				kind: .null_kind
@@ -506,7 +506,7 @@ fn (mut p JsoncParser) parse_value() JsonValue {
 		}
 		else {
 			start := p.pos
-			p.emit_error(i32(start), 1, 1012)
+			p.emit_error(i32(start), 1, 1328)
 			p.skip_invalid_token()
 			return JsonValue{
 				kind: .null_kind
@@ -593,12 +593,34 @@ fn (mut p JsoncParser) parse_object() JsonValue {
 		}
 		key_end := p.pos
 		p.skip_trivia()
+		mut val := JsonValue{}
 		if p.pos < p.n && p.buf[p.pos] == `:` {
 			p.pos++
+			colon_end := p.pos
+			p.skip_trivia()
+			if p.pos >= p.n || p.buf[p.pos] == `}` || p.buf[p.pos] == `,` || p.buf[p.pos] == `]` {
+				p.emit_error(i32(colon_end), 1, 1328)
+				p.emit_error(i32(p.pos), 1, 1109)
+				val = JsonValue{
+					kind: .null_kind
+					pos: i32(colon_end)
+					end: i32(colon_end)
+				}
+			} else {
+				val = p.parse_value()
+			}
+		} else if p.pos >= p.n || p.buf[p.pos] == `}` || p.buf[p.pos] == `,` || p.buf[p.pos] == `]` {
+			p.emit_error(i32(key_end), 1, 1328)
+			p.emit_error(i32(p.pos), 1, 1005, ':')
+			val = JsonValue{
+				kind: .null_kind
+				pos: i32(key_end)
+				end: i32(key_end)
+			}
 		} else {
 			p.emit_error(i32(p.pos), 1, 1005, ':')
+			val = p.parse_value()
 		}
-		val := p.parse_value()
 		if idx := seen[key] {
 			if p.opts.allow_duplicate_keys {
 				props[idx] = JsonProperty{
