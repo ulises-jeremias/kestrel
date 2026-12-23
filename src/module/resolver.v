@@ -2139,13 +2139,6 @@ fn (mut s ResolutionState) get_package_file(exts int, pkg_info &InfoCacheEntry) 
 		}
 	}
 	if (exts & (ext_flag_impl | ext_flag_dts)) != 0 {
-		if s.compiler_options.get_module_resolution_kind() == .bundler {
-			fm, okm := s.get_pkg_json_path_field(&pkg.fields.module_field,
-				pkg_info.package_directory)
-			if okm {
-				return fm, true
-			}
-		}
 		return s.get_pkg_json_path_field(&pkg.fields.main, pkg_info.package_directory)
 	}
 	return '', false
