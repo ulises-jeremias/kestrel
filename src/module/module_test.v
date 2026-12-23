@@ -697,3 +697,37 @@ fn test_bundler_ignores_package_json_module_field_prefers_root_index_dts() {
 	assert res.resolved_file_name == '/popper/node_modules/@popperjs/core/index.d.ts'
 }
 
+fn test_paths_validation_exact_spans_and_merge_nulls_fast_path() {
+	mut vfs := make_test_vfs('/paths')
+	vfs.set_overlay('/paths/a.ts', 'export const a = 1;', 1)
+	txt := '{"compilerOptions":{"paths":{"*":["*","generated/*"],"components/*":["shared/components/*"]}},"files":["a.ts"]}'
+	parsed := parse_tsconfig_from_text('/paths/tsconfig.json', txt, vfs, '/paths', none,
+		none)
+	mut s5090 := []int{}
+	for d in parsed.errors {
+		if d.code == 5090 {
+			s5090 << d.start
+		}
+	}
+	assert s5090.len == 3
+	assert s5090[0] == (txt.index('["*"') or { -2 }) + 1
+	assert s5090[1] == txt.index('"generated/*"') or { -1 }
+	assert s5090[2] == txt.index('"shared/components/*"') or { -1 }
+
+	// merge_compiler_options fast path (no nulls) and explicit null reset
+	mut dst := CompilerOptions{
+		strict: .ts_true
+		no_emit: .ts_true
+	}
+	merge_compiler_options(mut dst, &CompilerOptions{
+		source_map: .ts_true
+	}, JsonValue{})
+	assert dst.strict.is_true()
+	assert dst.source_map.is_true()
+
+	null_json := parse_strict_json('{"strict": null}', 't.json')
+	merge_compiler_options(mut dst, &CompilerOptions{}, null_json.root)
+	assert dst.strict == .unknown
+	assert dst.no_emit.is_true()
+}
+

@@ -315,7 +315,7 @@ struct TypeRefCacheKey {
 	from_inferred_types  bool
 }
 
-const resolver_cache_shards = 16
+const resolver_cache_shards = 8
 
 struct ModuleCacheShard {
 mut:
@@ -329,16 +329,18 @@ mut:
 	items map[string]ResolvedTypeReferenceDirective
 }
 
-struct FsBoolCacheShard {
+struct FsCacheEntry {
 mut:
-	mu    sync.RwMutex
-	items map[string]bool
+	dir_state    u8
+	file_state   u8
+	realpath_set bool
+	realpath     string
 }
 
-struct FsStrCacheShard {
+struct FsCacheShard {
 mut:
 	mu    sync.RwMutex
-	items map[string]string
+	items map[string]FsCacheEntry
 }
 
 fn cache_key_str(a string, b string, mode int, redir string) string {
@@ -386,11 +388,9 @@ pub mut:
 	vfs                  fs.VFS
 	package_json_cache   &PackageJsonCache
 mut:
-	mod_shards           [16]ModuleCacheShard
-	type_shards          [16]TypeRefCacheShard
-	dir_exists_shards    [16]FsBoolCacheShard
-	file_exists_shards   [16]FsBoolCacheShard
-	realpath_shards      [16]FsStrCacheShard
+	mod_shards           [resolver_cache_shards]ModuleCacheShard
+	type_shards          [resolver_cache_shards]TypeRefCacheShard
+	fs_shards            [resolver_cache_shards]FsCacheShard
 	paths_once_mu        sync.Mutex
 	paths_parsed         bool
 	parsed_patterns      ParsedPatterns
@@ -423,61 +423,68 @@ pub fn (mut r ModuleResolver) clear_caches() {
 		r.type_shards[i].mu.lock()
 		r.type_shards[i].items.clear()
 		r.type_shards[i].mu.unlock()
-		r.dir_exists_shards[i].mu.lock()
-		r.dir_exists_shards[i].items.clear()
-		r.dir_exists_shards[i].mu.unlock()
-		r.file_exists_shards[i].mu.lock()
-		r.file_exists_shards[i].items.clear()
-		r.file_exists_shards[i].mu.unlock()
-		r.realpath_shards[i].mu.lock()
-		r.realpath_shards[i].items.clear()
-		r.realpath_shards[i].mu.unlock()
+		r.fs_shards[i].mu.lock()
+		r.fs_shards[i].items.clear()
+		r.fs_shards[i].mu.unlock()
 	}
 	r.package_json_cache.clear()
 }
 
 fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 	si := shard_for_key(path)
-	r.dir_exists_shards[si].mu.rlock()
-	if v := r.dir_exists_shards[si].items[path] {
-		r.dir_exists_shards[si].mu.runlock()
-		return v
+	r.fs_shards[si].mu.rlock()
+	if entry := r.fs_shards[si].items[path] {
+		if entry.dir_state != 0 {
+			r.fs_shards[si].mu.runlock()
+			return entry.dir_state == 2
+		}
 	}
-	r.dir_exists_shards[si].mu.runlock()
+	r.fs_shards[si].mu.runlock()
 	v := r.vfs.directory_exists(path)
-	r.dir_exists_shards[si].mu.lock()
-	r.dir_exists_shards[si].items[path] = v
-	r.dir_exists_shards[si].mu.unlock()
+	r.fs_shards[si].mu.lock()
+	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
+	entry.dir_state = if v { u8(2) } else { u8(1) }
+	r.fs_shards[si].items[path] = entry
+	r.fs_shards[si].mu.unlock()
 	return v
 }
 
 fn (mut r ModuleResolver) cached_file_exists(path string) bool {
 	si := shard_for_key(path)
-	r.file_exists_shards[si].mu.rlock()
-	if v := r.file_exists_shards[si].items[path] {
-		r.file_exists_shards[si].mu.runlock()
-		return v
+	r.fs_shards[si].mu.rlock()
+	if entry := r.fs_shards[si].items[path] {
+		if entry.file_state != 0 {
+			r.fs_shards[si].mu.runlock()
+			return entry.file_state == 2
+		}
 	}
-	r.file_exists_shards[si].mu.runlock()
+	r.fs_shards[si].mu.runlock()
 	v := r.vfs.file_exists(path)
-	r.file_exists_shards[si].mu.lock()
-	r.file_exists_shards[si].items[path] = v
-	r.file_exists_shards[si].mu.unlock()
+	r.fs_shards[si].mu.lock()
+	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
+	entry.file_state = if v { u8(2) } else { u8(1) }
+	r.fs_shards[si].items[path] = entry
+	r.fs_shards[si].mu.unlock()
 	return v
 }
 
 fn (mut r ModuleResolver) cached_realpath(path string) string {
 	si := shard_for_key(path)
-	r.realpath_shards[si].mu.rlock()
-	if v := r.realpath_shards[si].items[path] {
-		r.realpath_shards[si].mu.runlock()
-		return v
+	r.fs_shards[si].mu.rlock()
+	if entry := r.fs_shards[si].items[path] {
+		if entry.realpath_set {
+			r.fs_shards[si].mu.runlock()
+			return entry.realpath
+		}
 	}
-	r.realpath_shards[si].mu.runlock()
+	r.fs_shards[si].mu.runlock()
 	v := fs.normalize_path(r.vfs.realpath(path))
-	r.realpath_shards[si].mu.lock()
-	r.realpath_shards[si].items[path] = v
-	r.realpath_shards[si].mu.unlock()
+	r.fs_shards[si].mu.lock()
+	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
+	entry.realpath_set = true
+	entry.realpath = v
+	r.fs_shards[si].items[path] = entry
+	r.fs_shards[si].mu.unlock()
 	return v
 }
 
