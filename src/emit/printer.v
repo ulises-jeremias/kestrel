@@ -495,10 +495,12 @@ fn (mut p Printer) emit_source_file(sf_node mem.NodeId) {
 		p.emit_node(stmt)
 		p.writer.write_line_if_needed()
 	}
-	// Emit any trailing EOF comments if not removed
-	eof := p.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
-	if eof != mem.nil_node_id {
-		p.emit_leading_comments(eof)
+	// Emit any trailing EOF comments if not removed (not detached comments in .d.ts)
+	if !p.is_dts {
+		eof := p.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
+		if eof != mem.nil_node_id {
+			p.emit_leading_comments(eof)
+		}
 	}
 }
 
@@ -855,8 +857,13 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_export_assignment(node)
 		}
 		.namespace_export_declaration {
-			p.emit_modifiers(p.ctx.modifiers_of(node))
-			p.writer.write('export as namespace ')
+			mods := p.ctx.modifiers_of(node)
+			p.emit_modifiers(mods)
+			if p.ctx.has_modifier(node, ast.mf_export) {
+				p.writer.write('as namespace ')
+			} else {
+				p.writer.write('export as namespace ')
+			}
 			p.emit_node(p.ctx.name_of(node))
 			p.writer.write(';')
 		}
@@ -1962,7 +1969,9 @@ fn (mut p Printer) emit_import_equals_declaration(node mem.NodeId) {
 
 fn (mut p Printer) emit_export_declaration(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
-	p.writer.write('export ')
+	if !p.ctx.has_modifier(node, ast.mf_export) {
+		p.writer.write('export ')
+	}
 	if p.ctx.has_bit(node, ast.nb_is_type_only) {
 		p.writer.write('type ')
 	}
@@ -2003,7 +2012,11 @@ fn (mut p Printer) emit_import_attributes(node mem.NodeId) {
 	} else {
 		p.writer.write('with { ')
 	}
-	p.emit_comma_separated_list(p.ctx.elements_of(node))
+	mut attrs := p.ctx.get_list_field_row(node, &ast.slot_attributes)
+	if attrs <= mem.empty_node_list_id {
+		attrs = p.ctx.elements_of(node)
+	}
+	p.emit_comma_separated_list(attrs)
 	p.writer.write(' }')
 }
 

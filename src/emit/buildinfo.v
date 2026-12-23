@@ -1,11 +1,11 @@
 module emit
 
-import crypto.sha256
+import diag
 import module as tsmod
 import strings
 import x.json2
 
-pub const kestrel_compiler_version = '7.0.0'
+pub const kestrel_compiler_version = '7.1.2'
 
 pub type BuildInfoFileId = int
 pub type BuildInfoFileIdListId = int
@@ -53,6 +53,8 @@ pub mut:
 	category            int
 	source              string
 	message_text        string
+	message_key         string
+	message_args        []string
 	reports_unnecessary bool
 	reports_deprecated  bool
 	skipped_on_no_emit  bool
@@ -78,9 +80,11 @@ pub mut:
 
 pub struct BuildInfoEmitSignature {
 pub mut:
-	file_id       BuildInfoFileId
-	signature     string
-	no_diff_write bool
+	file_id                 BuildInfoFileId
+	signature               string
+	no_diff_write           bool
+	differs_only_in_dts_map bool
+	differs_in_options      bool
 }
 
 pub struct BuildInfoProgram {
@@ -107,7 +111,7 @@ pub mut:
 }
 
 pub fn compute_content_hash(content string) string {
-	return sha256.hexhash(content)[..32]
+	return xxh3_128_hex(content)
 }
 
 pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[string]json2.Any {
@@ -121,8 +125,26 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if opts.module_resolution != .unknown {
 		m['moduleResolution'] = json2.Any(int(opts.module_resolution))
 	}
+	if opts.module_detection != .none_ {
+		m['moduleDetection'] = json2.Any(int(opts.module_detection))
+	}
 	if opts.jsx != .none_ {
 		m['jsx'] = json2.Any(int(opts.jsx))
+	}
+	if opts.jsx_factory.len > 0 {
+		m['jsxFactory'] = json2.Any(opts.jsx_factory)
+	}
+	if opts.jsx_fragment_factory.len > 0 {
+		m['jsxFragmentFactory'] = json2.Any(opts.jsx_fragment_factory)
+	}
+	if opts.jsx_import_source.len > 0 {
+		m['jsxImportSource'] = json2.Any(opts.jsx_import_source)
+	}
+	if opts.react_namespace.len > 0 {
+		m['reactNamespace'] = json2.Any(opts.react_namespace)
+	}
+	if opts.new_line != .none_ {
+		m['newLine'] = json2.Any(int(opts.new_line))
 	}
 	if opts.out_dir.len > 0 {
 		m['outDir'] = json2.Any(opts.out_dir)
@@ -135,6 +157,12 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	}
 	if opts.ts_build_info_file.len > 0 {
 		m['tsBuildInfoFile'] = json2.Any(opts.ts_build_info_file)
+	}
+	if !opts.allow_js.is_unknown() {
+		m['allowJs'] = json2.Any(opts.allow_js.is_true())
+	}
+	if !opts.check_js.is_unknown() {
+		m['checkJs'] = json2.Any(opts.check_js.is_true())
 	}
 	if !opts.strict.is_unknown() {
 		m['strict'] = json2.Any(opts.strict.is_true())
@@ -154,8 +182,17 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.isolated_declarations.is_unknown() {
 		m['isolatedDeclarations'] = json2.Any(opts.isolated_declarations.is_true())
 	}
+	if !opts.isolated_modules.is_unknown() {
+		m['isolatedModules'] = json2.Any(opts.isolated_modules.is_true())
+	}
+	if !opts.preserve_const_enums.is_unknown() {
+		m['preserveConstEnums'] = json2.Any(opts.preserve_const_enums.is_true())
+	}
 	if !opts.emit_declaration_only.is_unknown() {
 		m['emitDeclarationOnly'] = json2.Any(opts.emit_declaration_only.is_true())
+	}
+	if !opts.emit_bom.is_unknown() {
+		m['emitBOM'] = json2.Any(opts.emit_bom.is_true())
 	}
 	if !opts.inline_source_map.is_unknown() {
 		m['inlineSourceMap'] = json2.Any(opts.inline_source_map.is_true())
@@ -172,8 +209,20 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.remove_comments.is_unknown() {
 		m['removeComments'] = json2.Any(opts.remove_comments.is_true())
 	}
+	if !opts.strip_internal.is_unknown() {
+		m['stripInternal'] = json2.Any(opts.strip_internal.is_true())
+	}
 	if !opts.import_helpers.is_unknown() {
 		m['importHelpers'] = json2.Any(opts.import_helpers.is_true())
+	}
+	if !opts.no_emit_helpers.is_unknown() {
+		m['noEmitHelpers'] = json2.Any(opts.no_emit_helpers.is_true())
+	}
+	if !opts.no_emit_on_error.is_unknown() {
+		m['noEmitOnError'] = json2.Any(opts.no_emit_on_error.is_true())
+	}
+	if !opts.no_error_truncation.is_unknown() {
+		m['noErrorTruncation'] = json2.Any(opts.no_error_truncation.is_true())
 	}
 	if !opts.downlevel_iteration.is_unknown() {
 		m['downlevelIteration'] = json2.Any(opts.downlevel_iteration.is_true())
@@ -181,11 +230,62 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.verbatim_module_syntax.is_unknown() {
 		m['verbatimModuleSyntax'] = json2.Any(opts.verbatim_module_syntax.is_true())
 	}
+	if !opts.erasable_syntax_only.is_unknown() {
+		m['erasableSyntaxOnly'] = json2.Any(opts.erasable_syntax_only.is_true())
+	}
+	if !opts.no_implicit_any.is_unknown() {
+		m['noImplicitAny'] = json2.Any(opts.no_implicit_any.is_true())
+	}
 	if !opts.strict_null_checks.is_unknown() {
 		m['strictNullChecks'] = json2.Any(opts.strict_null_checks.is_true())
 	}
+	if !opts.strict_function_types.is_unknown() {
+		m['strictFunctionTypes'] = json2.Any(opts.strict_function_types.is_true())
+	}
+	if !opts.strict_bind_call_apply.is_unknown() {
+		m['strictBindCallApply'] = json2.Any(opts.strict_bind_call_apply.is_true())
+	}
+	if !opts.strict_property_initialization.is_unknown() {
+		m['strictPropertyInitialization'] = json2.Any(opts.strict_property_initialization.is_true())
+	}
+	if !opts.strict_builtin_iterator_return.is_unknown() {
+		m['strictBuiltinIteratorReturn'] = json2.Any(opts.strict_builtin_iterator_return.is_true())
+	}
+	if !opts.no_implicit_this.is_unknown() {
+		m['noImplicitThis'] = json2.Any(opts.no_implicit_this.is_true())
+	}
+	if !opts.use_unknown_in_catch_variables.is_unknown() {
+		m['useUnknownInCatchVariables'] = json2.Any(opts.use_unknown_in_catch_variables.is_true())
+	}
 	if !opts.always_strict.is_unknown() {
 		m['alwaysStrict'] = json2.Any(opts.always_strict.is_true())
+	}
+	if !opts.stable_type_ordering.is_unknown() {
+		m['stableTypeOrdering'] = json2.Any(opts.stable_type_ordering.is_true())
+	}
+	if !opts.no_unused_locals.is_unknown() {
+		m['noUnusedLocals'] = json2.Any(opts.no_unused_locals.is_true())
+	}
+	if !opts.no_unused_parameters.is_unknown() {
+		m['noUnusedParameters'] = json2.Any(opts.no_unused_parameters.is_true())
+	}
+	if !opts.exact_optional_property_types.is_unknown() {
+		m['exactOptionalPropertyTypes'] = json2.Any(opts.exact_optional_property_types.is_true())
+	}
+	if !opts.no_implicit_returns.is_unknown() {
+		m['noImplicitReturns'] = json2.Any(opts.no_implicit_returns.is_true())
+	}
+	if !opts.no_fallthrough_cases_in_switch.is_unknown() {
+		m['noFallthroughCasesInSwitch'] = json2.Any(opts.no_fallthrough_cases_in_switch.is_true())
+	}
+	if !opts.no_unchecked_indexed_access.is_unknown() {
+		m['noUncheckedIndexedAccess'] = json2.Any(opts.no_unchecked_indexed_access.is_true())
+	}
+	if !opts.no_implicit_override.is_unknown() {
+		m['noImplicitOverride'] = json2.Any(opts.no_implicit_override.is_true())
+	}
+	if !opts.no_property_access_from_index_signature.is_unknown() {
+		m['noPropertyAccessFromIndexSignature'] = json2.Any(opts.no_property_access_from_index_signature.is_true())
 	}
 	if !opts.es_module_interop.is_unknown() {
 		m['esModuleInterop'] = json2.Any(opts.es_module_interop.is_true())
@@ -193,11 +293,38 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.allow_synthetic_default_imports.is_unknown() {
 		m['allowSyntheticDefaultImports'] = json2.Any(opts.allow_synthetic_default_imports.is_true())
 	}
+	if !opts.allow_umd_global_access.is_unknown() {
+		m['allowUmdGlobalAccess'] = json2.Any(opts.allow_umd_global_access.is_true())
+	}
 	if !opts.allow_importing_ts_extensions.is_unknown() {
 		m['allowImportingTsExtensions'] = json2.Any(opts.allow_importing_ts_extensions.is_true())
 	}
 	if !opts.allow_arbitrary_extensions.is_unknown() {
 		m['allowArbitraryExtensions'] = json2.Any(opts.allow_arbitrary_extensions.is_true())
+	}
+	if !opts.deduplicate_packages.is_unknown() {
+		m['deduplicatePackages'] = json2.Any(opts.deduplicate_packages.is_true())
+	}
+	if !opts.assume_changes_only_affect_direct_dependencies.is_unknown() {
+		m['assumeChangesOnlyAffectDirectDependencies'] = json2.Any(opts.assume_changes_only_affect_direct_dependencies.is_true())
+	}
+	if !opts.no_unchecked_side_effect_imports.is_unknown() {
+		m['noUncheckedSideEffectImports'] = json2.Any(opts.no_unchecked_side_effect_imports.is_true())
+	}
+	if !opts.skip_lib_check.is_unknown() {
+		m['skipLibCheck'] = json2.Any(opts.skip_lib_check.is_true())
+	}
+	if !opts.skip_default_lib_check.is_unknown() {
+		m['skipDefaultLibCheck'] = json2.Any(opts.skip_default_lib_check.is_true())
+	}
+	if !opts.allow_unused_labels.is_unknown() {
+		m['allowUnusedLabels'] = json2.Any(opts.allow_unused_labels.is_true())
+	}
+	if !opts.allow_unreachable_code.is_unknown() {
+		m['allowUnreachableCode'] = json2.Any(opts.allow_unreachable_code.is_true())
+	}
+	if !opts.use_define_for_class_fields.is_unknown() {
+		m['useDefineForClassFields'] = json2.Any(opts.use_define_for_class_fields.is_true())
 	}
 	if cc := opts.custom_conditions {
 		mut arr := []json2.Any{cap: cc.len}
@@ -226,12 +353,12 @@ pub fn (b &BuildInfo) to_json() string {
 	mut sb := strings.new_builder(1024)
 	sb.write_u8(`{`)
 	mut first := true
-	if prog := b.program {
-		first = prog.write_fields_json(mut sb, first)
-	}
 	if b.version.len > 0 {
 		first = write_key_sep(mut sb, first, 'version')
 		append_json_string(mut sb, b.version)
+	}
+	if prog := b.program {
+		first = prog.write_fields_json(mut sb, first)
 	}
 	sb.write_u8(`}`)
 	return sb.str()
@@ -239,6 +366,23 @@ pub fn (b &BuildInfo) to_json() string {
 
 fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first bool) bool {
 	mut first := start_first
+
+	if p.errors {
+		first = write_key_sep(mut sb, first, 'errors')
+		sb.write_string('true')
+	}
+
+	if p.root.len > 0 {
+		first = write_key_sep(mut sb, first, 'root')
+		sb.write_u8(`[`)
+		for i, r in p.root {
+			if i > 0 {
+				sb.write_u8(`,`)
+			}
+			r.write_json(mut sb)
+		}
+		sb.write_u8(`]`)
+	}
 
 	if p.file_names.len > 0 {
 		first = write_key_sep(mut sb, first, 'fileNames')
@@ -264,23 +408,6 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 		sb.write_u8(`]`)
 	}
 
-	if p.root.len > 0 {
-		first = write_key_sep(mut sb, first, 'root')
-		sb.write_u8(`[`)
-		for i, r in p.root {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			r.write_json(mut sb)
-		}
-		sb.write_u8(`]`)
-	}
-
-	if p.options.len > 0 {
-		first = write_key_sep(mut sb, first, 'options')
-		write_json_any_map(mut sb, p.options)
-	}
-
 	if p.file_ids_list.len > 0 {
 		first = write_key_sep(mut sb, first, 'fileIdsList')
 		sb.write_u8(`[`)
@@ -298,6 +425,11 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 			sb.write_u8(`]`)
 		}
 		sb.write_u8(`]`)
+	}
+
+	if p.options.len > 0 {
+		first = write_key_sep(mut sb, first, 'options')
+		write_json_any_map(mut sb, p.options)
 	}
 
 	if p.referenced_map.len > 0 {
@@ -342,6 +474,18 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 		sb.write_u8(`]`)
 	}
 
+	if p.change_file_set.len > 0 {
+		first = write_key_sep(mut sb, first, 'changeFileSet')
+		sb.write_u8(`[`)
+		for i, fid in p.change_file_set {
+			if i > 0 {
+				sb.write_u8(`,`)
+			}
+			sb.write_string('${fid}')
+		}
+		sb.write_u8(`]`)
+	}
+
 	if p.affected_files_pending_emit.len > 0 {
 		first = write_key_sep(mut sb, first, 'affectedFilesPendingEmit')
 		sb.write_u8(`[`)
@@ -360,18 +504,6 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 		sb.write_u8(`]`)
 	}
 
-	if p.change_file_set.len > 0 {
-		first = write_key_sep(mut sb, first, 'changeFileSet')
-		sb.write_u8(`[`)
-		for i, fid in p.change_file_set {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			sb.write_string('${fid}')
-		}
-		sb.write_u8(`]`)
-	}
-
 	if p.latest_changed_dts_file.len > 0 {
 		first = write_key_sep(mut sb, first, 'latestChangedDtsFile')
 		append_json_string(mut sb, p.latest_changed_dts_file)
@@ -384,8 +516,15 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 			if i > 0 {
 				sb.write_u8(`,`)
 			}
-			if es.signature.len == 0 && !es.no_diff_write {
+			if es.signature.len == 0 && !es.no_diff_write && !es.differs_only_in_dts_map
+				&& !es.differs_in_options {
 				sb.write_string('${es.file_id}')
+			} else if es.differs_only_in_dts_map {
+				sb.write_string('[${es.file_id},[]]')
+			} else if es.differs_in_options {
+				sb.write_string('[${es.file_id},[')
+				append_json_string(mut sb, es.signature)
+				sb.write_string(']]')
 			} else if !es.no_diff_write {
 				sb.write_string('[${es.file_id},')
 				append_json_string(mut sb, es.signature)
@@ -397,11 +536,6 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 			}
 		}
 		sb.write_u8(`]`)
-	}
-
-	if p.errors {
-		first = write_key_sep(mut sb, first, 'errors')
-		sb.write_string('true')
 	}
 
 	return first
@@ -416,11 +550,105 @@ fn write_key_sep(mut sb strings.Builder, first bool, key string) bool {
 	return false
 }
 
+const ts7_compiler_options_order = [
+	'allowJs',
+	'allowArbitraryExtensions',
+	'allowImportingTsExtensions',
+	'allowUmdGlobalAccess',
+	'allowUnreachableCode',
+	'allowUnusedLabels',
+	'assumeChangesOnlyAffectDirectDependencies',
+	'checkJs',
+	'customConditions',
+	'composite',
+	'emitDeclarationOnly',
+	'emitBOM',
+	'emitDecoratorMetadata',
+	'declaration',
+	'declarationDir',
+	'declarationMap',
+	'deduplicatePackages',
+	'erasableSyntaxOnly',
+	'exactOptionalPropertyTypes',
+	'experimentalDecorators',
+	'isolatedModules',
+	'isolatedDeclarations',
+	'importHelpers',
+	'inlineSourceMap',
+	'inlineSources',
+	'jsx',
+	'jsxFactory',
+	'jsxFragmentFactory',
+	'jsxImportSource',
+	'mapRoot',
+	'module',
+	'moduleResolution',
+	'moduleDetection',
+	'newLine',
+	'noErrorTruncation',
+	'noFallthroughCasesInSwitch',
+	'noImplicitAny',
+	'noImplicitThis',
+	'noImplicitReturns',
+	'noEmitHelpers',
+	'noPropertyAccessFromIndexSignature',
+	'noUncheckedIndexedAccess',
+	'noEmitOnError',
+	'noUnusedLocals',
+	'noUnusedParameters',
+	'noImplicitOverride',
+	'noUncheckedSideEffectImports',
+	'outDir',
+	'paths',
+	'preserveConstEnums',
+	'removeComments',
+	'rewriteRelativeImportExtensions',
+	'reactNamespace',
+	'rootDir',
+	'skipLibCheck',
+	'stableTypeOrdering',
+	'strict',
+	'strictBindCallApply',
+	'strictBuiltinIteratorReturn',
+	'strictFunctionTypes',
+	'strictNullChecks',
+	'strictPropertyInitialization',
+	'stripInternal',
+	'skipDefaultLibCheck',
+	'sourceMap',
+	'sourceRoot',
+	'target',
+	'tsBuildInfoFile',
+	'useDefineForClassFields',
+	'useUnknownInCatchVariables',
+	'verbatimModuleSyntax',
+	'downlevelIteration',
+	'alwaysStrict',
+	'esModuleInterop',
+	'allowSyntheticDefaultImports',
+]
+
 fn write_json_any_map(mut sb strings.Builder, m map[string]json2.Any) {
-	mut keys := m.keys()
-	keys.sort()
+	mut ordered := []string{cap: m.len}
+	mut seen := map[string]bool{}
+	for k in ts7_compiler_options_order {
+		if k in m {
+			ordered << k
+			seen[k] = true
+		}
+	}
+	mut extra := []string{}
+	for k in m.keys() {
+		if k !in seen {
+			extra << k
+		}
+	}
+	extra.sort()
+	for k in extra {
+		ordered << k
+	}
 	sb.write_u8(`{`)
-	for i, k in keys {
+	for i, k in ordered {
 		if i > 0 {
 			sb.write_u8(`,`)
 		}
@@ -516,7 +744,28 @@ fn (d &BuildInfoDiagnostic) write_json(mut sb strings.Builder) {
 		first = write_key_sep(mut sb, first, 'source')
 		append_json_string(mut sb, d.source)
 	}
-	if d.message_text.len > 0 {
+	mut msg_key := d.message_key
+	mut msg_args := []string{}
+	if msg_key.len > 0 {
+		msg_args = d.message_args.clone()
+	} else if d.code != 0 && d.message_text.len > 0 {
+		msg_key, msg_args = extract_diagnostic_key_and_args(d.code, d.message_text)
+	}
+	if msg_key.len > 0 {
+		first = write_key_sep(mut sb, first, 'messageKey')
+		append_json_string(mut sb, msg_key)
+		if msg_args.len > 0 {
+			first = write_key_sep(mut sb, first, 'messageArgs')
+			sb.write_u8(`[`)
+			for i, arg in msg_args {
+				if i > 0 {
+					sb.write_u8(`,`)
+				}
+				append_json_string(mut sb, arg)
+			}
+			sb.write_u8(`]`)
+		}
+	} else if d.message_text.len > 0 {
 		first = write_key_sep(mut sb, first, 'messageText')
 		append_json_string(mut sb, d.message_text)
 	}
@@ -662,10 +911,29 @@ fn parse_build_info_program(val json2.Any) !BuildInfoProgram {
 			match item {
 				[]json2.Any {
 					if item.len >= 2 {
-						p.emit_signatures << BuildInfoEmitSignature{
-							file_id: BuildInfoFileId(item[0].int())
-							signature: item[1].str()
-							no_diff_write: item.len >= 3 && item[2].bool()
+						second := item[1]
+						match second {
+							[]json2.Any {
+								if second.len == 0 {
+									p.emit_signatures << BuildInfoEmitSignature{
+										file_id: BuildInfoFileId(item[0].int())
+										differs_only_in_dts_map: true
+									}
+								} else {
+									p.emit_signatures << BuildInfoEmitSignature{
+										file_id: BuildInfoFileId(item[0].int())
+										signature: second[0].str()
+										differs_in_options: true
+									}
+								}
+							}
+							else {
+								p.emit_signatures << BuildInfoEmitSignature{
+									file_id: BuildInfoFileId(item[0].int())
+									signature: second.str()
+									no_diff_write: item.len >= 3 && item[2].bool()
+								}
+							}
 						}
 					}
 				}
@@ -751,6 +1019,19 @@ fn parse_build_info_diags_of_file(arr []json2.Any) BuildInfoDiagnosticsOfFile {
 	mut diags := []BuildInfoDiagnostic{}
 	for item in arr[1].as_array() {
 		m := item.as_map()
+		mkey := if v := m['messageKey'] { v.str() } else { '' }
+		mut margs := []string{}
+		if v := m['messageArgs'] {
+			for a in v.as_array() {
+				margs << a.str()
+			}
+		}
+		mut mtext := if v := m['messageText'] { v.str() } else { '' }
+		if mtext.len == 0 && mkey.len > 0 {
+			if tmpl := diag.diagnostic_by_key(mkey) {
+				mtext = diag.format_template(tmpl.text, margs)
+			}
+		}
 		diags << BuildInfoDiagnostic{
 			file: if v := m['file'] { BuildInfoFileId(v.int()) } else { 0 }
 			no_file: if v := m['noFile'] { v.bool() } else { false }
@@ -759,7 +1040,9 @@ fn parse_build_info_diags_of_file(arr []json2.Any) BuildInfoDiagnosticsOfFile {
 			code: if v := m['code'] { i32(v.int()) } else { 0 }
 			category: if v := m['category'] { v.int() } else { 0 }
 			source: if v := m['source'] { v.str() } else { '' }
-			message_text: if v := m['messageText'] { v.str() } else { '' }
+			message_text: mtext
+			message_key: mkey
+			message_args: margs
 			reports_unnecessary: if v := m['reportsUnnecessary'] { v.bool() } else { false }
 			reports_deprecated: if v := m['reportsDeprecated'] { v.bool() } else { false }
 			skipped_on_no_emit: if v := m['skippedOnNoEmit'] { v.bool() } else { false }
@@ -769,4 +1052,99 @@ fn parse_build_info_diags_of_file(arr []json2.Any) BuildInfoDiagnosticsOfFile {
 		file_id: BuildInfoFileId(arr[0].int())
 		diagnostics: diags
 	}
+}
+
+fn extract_diagnostic_key_and_args(code i32, message_text string) (string, []string) {
+	if code <= 0 || message_text.len == 0 {
+		return '', []string{}
+	}
+	tmpl := diag.diagnostic_by_code(u32(code)) or { return '', []string{} }
+	args := extract_template_args(tmpl.text, message_text) or { return '', []string{} }
+	return tmpl.key, args
+}
+
+fn extract_template_args(tmpl string, msg string) ?[]string {
+	if !tmpl.contains('{') {
+		if tmpl == msg {
+			return []string{}
+		}
+		return none
+	}
+	mut lits := []string{}
+	mut slots := []int{}
+	mut max_idx := -1
+	mut last := 0
+	mut i := 0
+	for i < tmpl.len {
+		if tmpl[i] == `{` {
+			mut j := i + 1
+			for j < tmpl.len && tmpl[j] >= `0` && tmpl[j] <= `9` {
+				j++
+			}
+			if j > i + 1 && j < tmpl.len && tmpl[j] == `}` {
+				idx := tmpl[i + 1..j].int()
+				lits << tmpl[last..i]
+				slots << idx
+				if idx > max_idx {
+					max_idx = idx
+				}
+				last = j + 1
+				i = j + 1
+				continue
+			}
+		}
+		i++
+	}
+	if slots.len == 0 {
+		if tmpl == msg {
+			return []string{}
+		}
+		return none
+	}
+	lits << tmpl[last..]
+	if !msg.starts_with(lits[0]) {
+		return none
+	}
+	mut args := []string{len: max_idx + 1}
+	mut has_arg := []bool{len: max_idx + 1}
+	if !match_template_slots(lits, slots, 0, msg, lits[0].len, mut args, mut has_arg) {
+		return none
+	}
+	return args
+}
+
+fn match_template_slots(lits []string, slots []int, slot_i int, msg string, msg_pos int, mut args []string, mut has_arg []bool) bool {
+	slot_idx := slots[slot_i]
+	if slot_i == slots.len - 1 {
+		tail := lits[slots.len]
+		if msg.len - msg_pos < tail.len || !msg[msg_pos..].ends_with(tail) {
+			return false
+		}
+		val := msg[msg_pos..msg.len - tail.len]
+		if has_arg[slot_idx] && args[slot_idx] != val {
+			return false
+		}
+		args[slot_idx] = val
+		has_arg[slot_idx] = true
+		return true
+	}
+	sep := lits[slot_i + 1]
+	mut search := msg_pos
+	for search + sep.len <= msg.len {
+		found := msg.index_after(sep, search) or { break }
+		val := msg[msg_pos..found]
+		prev_has := has_arg[slot_idx]
+		prev_val := args[slot_idx]
+		if !prev_has || prev_val == val {
+			has_arg[slot_idx] = true
+			args[slot_idx] = val
+			if match_template_slots(lits, slots, slot_i + 1, msg, found + sep.len, mut args, mut has_arg) {
+				return true
+			}
+			has_arg[slot_idx] = prev_has
+			args[slot_idx] = prev_val
+		}
+		search = found + 1
+	}
+	return false
 }

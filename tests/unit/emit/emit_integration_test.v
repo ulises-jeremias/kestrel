@@ -805,7 +805,7 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 	}
 	flat_json := bi.to_json()
 	assert !flat_json.contains('"program":')
-	assert flat_json.starts_with('{"fileNames":')
+	assert flat_json.starts_with('{"version":"${emit.kestrel_compiler_version}","fileNames":')
 	parsed_flat := emit.parse_build_info(flat_json) or { panic(err) }
 	assert parsed_flat.to_json() == flat_json
 	// Backward compatibility with legacy {"program":{...}} JSON
@@ -1005,4 +1005,150 @@ fn test_wave5b_import_type_multiline_literal_and_buildinfo_conditions() {
 	mut pr4 := emit.new_printer(ctx, emit.PrinterOptions{}, 'index.d.ts', '/proj_w5b', true)
 	pr4.emit_node(vstmt)
 	assert pr4.writer.text() == 'export declare const result: {\n    value: string;\n};'
+}
+
+fn test_xxh3_128_content_hash_vectors() {
+	assert emit.compute_content_hash('') == '99aa06d3014798d86001c324468d497f'
+	assert emit.compute_content_hash('a') == 'a96faf705af16834e6c632b61e964e1f'
+	assert emit.compute_content_hash('abcd') == '8d6b60383dfa90c21be79eecd1b1353d'
+	assert emit.compute_content_hash('123456789') == '33119477ede5dcd5e9716427681d5860'
+	assert emit.compute_content_hash('x'.repeat(100)) == 'add9998d55ed3962e18dc405a95cc094'
+	assert emit.compute_content_hash('y'.repeat(200)) == '833cf59a501ae2a8661514be62296c9c'
+	assert emit.compute_content_hash('z'.repeat(1200)) == 'b2672fff371b89846752691c58b33110'
+	assert emit.compute_content_hash('export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n') == 'decd5644e0b0d417d05774640772a18c'
+}
+
+fn test_buildinfo_message_key_options_and_signatures_parity() {
+	opts := tsmod.CompilerOptions{
+		allow_js: .ts_true
+		composite: .ts_true
+		declaration: .ts_true
+		emit_declaration_only: .ts_true
+		deduplicate_packages: .ts_false
+		isolated_modules: .ts_false
+		preserve_const_enums: .ts_true
+		jsx: .react
+		jsx_factory: 'A.create'
+		jsx_fragment_factory: 'A.Fragment'
+		module: .esnext
+		module_resolution: .bundler
+		module_detection: .legacy
+		out_dir: './'
+		root_dir: '..'
+		strict: .ts_true
+		strict_property_initialization: .ts_false
+		target: .es2020
+	}
+	info := emit.BuildInfo{
+		version: emit.kestrel_compiler_version
+		program: emit.BuildInfoProgram{
+			file_names: ['../a.ts']
+			file_infos: [emit.BuildInfoFileInfo{
+				version: emit.compute_content_hash('export const n: string = 1;')
+				signature: emit.compute_content_hash('export declare const n: string;')
+				implied_node_format: .esnext
+			}]
+			root: [emit.BuildInfoRoot{
+				start: 1
+			}]
+			options: emit.compiler_options_to_build_info_map(&opts)
+			semantic_diagnostics_per_file: [
+				emit.BuildInfoSemanticDiagnostic{
+					diagnostics: emit.BuildInfoDiagnosticsOfFile{
+						file_id: 1
+						diagnostics: [
+							emit.BuildInfoDiagnostic{
+								pos: 13
+								end: 14
+								code: 2322
+								category: 1
+								message_text: "Type 'number' is not assignable to type 'string'."
+							},
+						]
+					}
+				},
+			]
+			emit_signatures: [
+				emit.BuildInfoEmitSignature{
+					file_id: 1
+					differs_only_in_dts_map: true
+				},
+				emit.BuildInfoEmitSignature{
+					file_id: 2
+					signature: 'sig_opt'
+					differs_in_options: true
+				},
+			]
+		}
+	}
+
+	raw := info.to_json()
+	assert raw.starts_with('{"version":"${emit.kestrel_compiler_version}","root":[1],"fileNames":["../a.ts"]')
+	assert raw.contains('"messageKey":"Type_0_is_not_assignable_to_type_1_2322","messageArgs":["number","string"]')
+	assert !raw.contains('"messageText"')
+	assert raw.contains('"moduleDetection":2')
+	assert raw.contains('"isolatedModules":false')
+	assert raw.contains('"preserveConstEnums":true')
+	assert raw.contains('"deduplicatePackages":false')
+	assert raw.contains('"strictPropertyInitialization":false')
+	assert raw.contains('"jsxFactory":"A.create"')
+	assert raw.contains('"jsxFragmentFactory":"A.Fragment"')
+	assert raw.contains('"allowJs":true')
+	assert raw.contains('[1,[]]')
+	assert raw.contains('[2,["sig_opt"]]')
+
+	parsed := emit.parse_build_info(raw) or { panic(err) }
+	assert parsed.to_json() == raw
+	prog := parsed.program or { panic('expected program') }
+	d := prog.semantic_diagnostics_per_file[0].diagnostics or { panic('expected diags') }
+	assert d.diagnostics[0].message_key == 'Type_0_is_not_assignable_to_type_1_2322'
+	assert d.diagnostics[0].message_args == ['number', 'string']
+	assert d.diagnostics[0].message_text == "Type 'number' is not assignable to type 'string'."
+	assert prog.emit_signatures[0].differs_only_in_dts_map
+	assert prog.emit_signatures[1].differs_in_options
+	assert prog.emit_signatures[1].signature == 'sig_opt'
+}
+
+fn test_printer_and_es_decorator_wave7_parity() {
+	// 1. ExportDeclaration must not emit duplicate `export export`
+	mut sf_exp := parse_and_freeze('/proj/src/reexp.ts', 'export { value };', .ts)
+	defer {
+		sf_exp.free()
+	}
+	opts_dts := tsmod.CompilerOptions{
+		declaration: .ts_true
+		emit_declaration_only: .ts_true
+		module: .esnext
+	}
+	res_exp := emit.emit_source_file_syntax_only(&sf_exp, &opts_dts)
+	assert res_exp.emitted_files.len == 1
+	assert res_exp.emitted_files[0].text == 'export { value };\n'
+
+	// 2. Detached comment-only file emits empty .d.ts
+	mut sf_cmt := parse_and_freeze('/proj/src/cmt.ts', '// A file with no statements.\n', .ts)
+	defer {
+		sf_cmt.free()
+	}
+	res_cmt := emit.emit_source_file_syntax_only(&sf_cmt, &opts_dts)
+	assert res_cmt.emitted_files.len == 1
+	assert res_cmt.emitted_files[0].text == ''
+
+	// 3. Exported decorated class with nullable metadata unwraps union to String
+	dec_src := '@decorate\nexport class Result { constructor(value: string | null) {} }\n'
+	mut sf_dec := parse_and_freeze('/proj/src/dec_null.ts', dec_src, .ts)
+	defer {
+		sf_dec.free()
+	}
+	opts_dec := tsmod.CompilerOptions{
+		target: .es2020
+		module: .esnext
+		experimental_decorators: .ts_true
+		emit_decorator_metadata: .ts_true
+	}
+	res_dec := emit.emit_source_file_syntax_only(&sf_dec, &opts_dec)
+	assert res_dec.emitted_files.len == 1
+	js := res_dec.emitted_files[0].text
+	assert js.contains('let Result = class Result {')
+	assert js.contains('__metadata("design:paramtypes", [String])')
+	assert js.contains('export { Result };')
 }

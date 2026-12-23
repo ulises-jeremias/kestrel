@@ -752,19 +752,33 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			class_decs, ctor_param_dec_exprs, static_stmts, decorate_stmts)
 	}
 
-	new_class := t.f.new_class_declaration(stripped_class_mods, name_node, mem.nil_node_list_id,
-		t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
-	t.ctx.set_original(new_class, node)
+	has_decorations := class_decs.len > 0 || (t.experimental_decorators && ctor_param_dec_exprs.len > 0)
+	is_named_export := has_decorations && t.ctx.has_modifier(node, ast.mf_export)
+		&& !t.ctx.has_modifier(node, ast.mf_default) && class_name.len > 0
 
 	mut out := []mem.NodeId{}
-	out << new_class
+	if is_named_export {
+		expr_mods := strip_modifiers(mut t.ctx, stripped_class_mods, ast.mf_export)
+		cls_expr := t.f.new_class_expression(expr_mods, name_node, mem.nil_node_list_id,
+			t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
+		t.ctx.set_original(cls_expr, node)
+		vdecl := t.f.new_variable_declaration(t.f.new_identifier(class_name), mem.nil_node_id,
+			mem.nil_node_id, cls_expr)
+		vlist := t.f.new_variable_declaration_list(t.f.new_node_list([vdecl]), ast.nf_let)
+		out << t.f.new_variable_statement(mem.nil_node_list_id, vlist)
+	} else {
+		new_class := t.f.new_class_declaration(stripped_class_mods, name_node, mem.nil_node_list_id,
+			t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
+		t.ctx.set_original(new_class, node)
+		out << new_class
+	}
 	for ss in static_stmts {
 		out << ss
 	}
 	for ds in decorate_stmts {
 		out << ds
 	}
-	if class_decs.len > 0 || (t.experimental_decorators && ctor_param_dec_exprs.len > 0) {
+	if has_decorations {
 		if t.experimental_decorators || class_decs.len == 0 {
 			mut extra_cp := if t.experimental_decorators {
 				ctor_param_dec_exprs.clone()
@@ -781,6 +795,12 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 		} else {
 			out << t.build_es_class_decorate(class_name, class_decs)
 		}
+	}
+	if is_named_export {
+		spec := t.f.new_export_specifier(false, mem.nil_node_id, t.f.new_identifier(class_name))
+		clause := t.f.new_named_exports(t.f.new_node_list([spec]))
+		out << t.f.new_export_declaration(mem.nil_node_list_id, false, clause, mem.nil_node_id,
+			mem.nil_node_id)
 	}
 	return out
 }
@@ -930,11 +950,58 @@ fn (mut t EsTransformer) serialize_params_for_metadata(params mem.NodeListId, sc
 	return t.f.new_array_literal_expression(t.f.new_node_list(els), false)
 }
 
+fn (mut t EsTransformer) resolve_metadata_kind(type_node mem.NodeId, scope mem.NodeId) TypeReferenceSerializationKind {
+	if type_node == mem.nil_node_id {
+		return .unknown
+	}
+	k := t.ctx.kind(type_node)
+	match k {
+		.parenthesized_type {
+			return t.resolve_metadata_kind(t.ctx.type_of(type_node), scope)
+		}
+		.literal_type {
+			lit := t.ctx.get_node_field_row(type_node, &ast.slot_literal)
+			match t.ctx.kind(lit) {
+				.null_keyword, .undefined_keyword { return .void_nullable_or_never }
+				.string_literal, .no_substitution_template_literal { return .string_like }
+				.numeric_literal { return .number_like }
+				.big_int_literal { return .big_int_like }
+				.true_keyword, .false_keyword { return .boolean_type }
+				else { return .object_type }
+			}
+		}
+		.null_keyword, .undefined_keyword, .void_keyword, .never_keyword {
+			return .void_nullable_or_never
+		}
+		.union_type {
+			members := t.ctx.list_slice(t.ctx.get_list_field_row(type_node, &ast.slot_types))
+			mut common := TypeReferenceSerializationKind.unknown
+			mut has_non_null := false
+			for m in members {
+				mk := t.resolve_metadata_kind(m, scope)
+				if mk == .void_nullable_or_never {
+					continue
+				}
+				if !has_non_null {
+					common = mk
+					has_non_null = true
+				} else if mk != common {
+					return .object_type
+				}
+			}
+			return if has_non_null { common } else { .void_nullable_or_never }
+		}
+		else {
+			return t.resolver.get_type_reference_serialization_kind(type_node, scope)
+		}
+	}
+}
+
 fn (mut t EsTransformer) serialize_type_for_metadata(type_node mem.NodeId, scope mem.NodeId, is_return bool) mem.NodeId {
 	if type_node == mem.nil_node_id {
 		return if is_return { t.f.new_void_zero_expression() } else { t.f.new_identifier('Object') }
 	}
-	sk := t.resolver.get_type_reference_serialization_kind(type_node, scope)
+	sk := t.resolve_metadata_kind(type_node, scope)
 	match sk {
 		.number_like { return t.f.new_identifier('Number') }
 		.big_int_like { return t.f.new_identifier('BigInt') }
