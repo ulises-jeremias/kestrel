@@ -95,16 +95,19 @@ fn (mut t ModuleTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	stmts := t.ctx.statements_of(sf_node)
 	items := t.ctx.list_slice(stmts)
 
+	mut has_real_module_syntax := false
 	// Detect if file has ESM import/export or `export =`
 	for item in items {
 		k := t.ctx.kind(item)
 		match k {
 			.import_declaration, .export_declaration {
 				t.has_module_syntax = true
+				has_real_module_syntax = true
 				t.need_es_module_marker = true
 			}
 			.export_assignment {
 				t.has_module_syntax = true
+				has_real_module_syntax = true
 				if t.ctx.has_bit(item, ast.nb_is_export_equals) {
 					t.has_export_equals = true
 				} else {
@@ -113,13 +116,23 @@ fn (mut t ModuleTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 			}
 			.import_equals_declaration {
 				t.has_module_syntax = true
+				has_real_module_syntax = true
 			}
 			else {
 				if t.ctx.has_modifier(item, ast.mf_export) {
 					t.has_module_syntax = true
+					has_real_module_syntax = true
 					t.need_es_module_marker = true
 				}
 			}
+		}
+	}
+
+	is_forced_module := t.opts.compiler_options.get_emit_module_detection_kind() == .force
+	if is_forced_module {
+		t.has_module_syntax = true
+		if !t.has_export_equals {
+			t.need_es_module_marker = true
 		}
 	}
 
@@ -136,7 +149,7 @@ fn (mut t ModuleTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	if t.effective_module_kind == .commonjs {
 		return t.transform_commonjs_source_file(sf_node, items)
 	}
-	return t.transform_esm_source_file(sf_node, stmts, items)
+	return t.transform_esm_source_file(sf_node, stmts, items, is_forced_module && !has_real_module_syntax)
 }
 
 fn starts_with_use_strict_directive(ctx &EmitContext, items []mem.NodeId) bool {
@@ -154,7 +167,7 @@ fn starts_with_use_strict_directive(ctx &EmitContext, items []mem.NodeId) bool {
 
 // ── ESM & Relative Extension Rewriting ────────────────────────────────────────
 
-fn (mut t ModuleTransformer) transform_esm_source_file(sf_node mem.NodeId, stmts mem.NodeListId, items []mem.NodeId) mem.NodeId {
+fn (mut t ModuleTransformer) transform_esm_source_file(sf_node mem.NodeId, stmts mem.NodeListId, items []mem.NodeId, add_empty_export bool) mem.NodeId {
 	mut need_create_require := false
 	mut out := []mem.NodeId{cap: items.len}
 	mut changed := false
@@ -221,6 +234,12 @@ fn (mut t ModuleTransformer) transform_esm_source_file(sf_node mem.NodeId, stmts
 			prefixed << s
 		}
 		out = prefixed.clone()
+	}
+
+	if add_empty_export {
+		changed = true
+		out << t.f.new_export_declaration(mem.nil_node_list_id, false, t.f.new_named_exports(mem.empty_node_list_id),
+			mem.nil_node_id, mem.nil_node_id)
 	}
 
 	if !changed {

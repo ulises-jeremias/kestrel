@@ -13,6 +13,7 @@ pub mut:
 	target                  tsmod.ScriptTarget
 	use_define_class_fields bool
 	experimental_decorators bool
+	emit_decorator_metadata bool
 	downlevel_iteration     bool
 }
 
@@ -25,6 +26,7 @@ pub fn transform_es(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver,
 		target: opts.target
 		use_define_class_fields: opts.compiler_options.get_use_define_for_class_fields()
 		experimental_decorators: opts.compiler_options.experimental_decorators.is_true()
+		emit_decorator_metadata: opts.compiler_options.emit_decorator_metadata.is_true()
 		downlevel_iteration: opts.compiler_options.downlevel_iteration.is_true()
 	}
 	return t.visit_source_file(root)
@@ -622,6 +624,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	mut static_stmts := []mem.NodeId{}
 	mut decorate_stmts := []mem.NodeId{}
 	mut ctor_param_dec_exprs := []mem.NodeId{}
+	mut ctor_node := mem.nil_node_id
 	mut kept_members := []mem.NodeId{}
 
 	for m in members {
@@ -644,8 +647,15 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			prop_name := t.ctx.name_of(m)
 			init := t.visit(t.ctx.initializer_of(m))
 			if m_decs.len > 0 {
+				mut meta_exprs := []mem.NodeId{}
+				if t.experimental_decorators && t.emit_decorator_metadata {
+					orig_m := t.ctx.most_original(m)
+					meta_m := if orig_m != mem.nil_node_id { orig_m } else { m }
+					meta_exprs << t.make_metadata_call('design:type', t.serialize_type_for_metadata(t.ctx.type_of(meta_m),
+						node, false))
+				}
 				decorate_stmts << t.build_legacy_member_decorate(class_name, prop_name,
-					m_decs, []mem.NodeId{}, is_static, true)
+					m_decs, meta_exprs, is_static, true)
 			}
 			if need_lower_fields {
 				if init != mem.nil_node_id {
@@ -689,6 +699,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			}
 		}
 		if mk == .constructor {
+			ctor_node = m
 			if t.experimental_decorators && param_dec_exprs.len > 0 {
 				for pd in param_dec_exprs {
 					ctor_param_dec_exprs << pd
@@ -696,7 +707,32 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			}
 		} else if mk == .method_declaration || mk == .get_accessor || mk == .set_accessor {
 			if m_decs.len > 0 || (t.experimental_decorators && param_dec_exprs.len > 0) {
-				extra_p := if t.experimental_decorators { param_dec_exprs } else { []mem.NodeId{} }
+				mut extra_p := if t.experimental_decorators {
+					param_dec_exprs.clone()
+				} else {
+					[]mem.NodeId{}
+				}
+				if t.experimental_decorators && t.emit_decorator_metadata {
+					orig_m := t.ctx.most_original(m)
+					meta_m := if orig_m != mem.nil_node_id { orig_m } else { m }
+					if mk == .method_declaration {
+						extra_p << t.make_metadata_call('design:type', t.f.new_identifier('Function'))
+						extra_p << t.make_metadata_call('design:paramtypes', t.serialize_params_for_metadata(t.ctx.parameters_of(meta_m),
+							node))
+						extra_p << t.make_metadata_call('design:returntype', t.serialize_type_for_metadata(t.ctx.type_of(meta_m),
+							node, true))
+					} else {
+						mut acc_type := t.ctx.type_of(meta_m)
+						if acc_type == mem.nil_node_id && mk == .set_accessor {
+							ps := t.ctx.list_slice(t.ctx.parameters_of(meta_m))
+							if ps.len > 0 {
+								acc_type = t.ctx.type_of(ps[0])
+							}
+						}
+						extra_p << t.make_metadata_call('design:type', t.serialize_type_for_metadata(acc_type,
+							node, false))
+					}
+				}
 				decorate_stmts << t.build_legacy_member_decorate(class_name, t.ctx.name_of(m),
 					m_decs, extra_p, is_static, false)
 			}
@@ -730,10 +766,16 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	}
 	if class_decs.len > 0 || (t.experimental_decorators && ctor_param_dec_exprs.len > 0) {
 		if t.experimental_decorators || class_decs.len == 0 {
-			extra_cp := if t.experimental_decorators {
-				ctor_param_dec_exprs
+			mut extra_cp := if t.experimental_decorators {
+				ctor_param_dec_exprs.clone()
 			} else {
 				[]mem.NodeId{}
+			}
+			if t.experimental_decorators && t.emit_decorator_metadata && ctor_node != mem.nil_node_id {
+				orig_ctor := t.ctx.most_original(ctor_node)
+				meta_ctor := if orig_ctor != mem.nil_node_id { orig_ctor } else { ctor_node }
+				extra_cp << t.make_metadata_call('design:paramtypes', t.serialize_params_for_metadata(t.ctx.parameters_of(meta_ctor),
+					node))
 			}
 			out << t.build_legacy_class_decorate(class_name, class_decs, extra_cp)
 		} else {
@@ -866,6 +908,43 @@ fn (mut t EsTransformer) collect_param_decorators(params mem.NodeListId) ([]mem.
 		}
 	}
 	return param_decs, t.f.new_node_list(cleaned)
+}
+
+fn (mut t EsTransformer) make_metadata_call(key string, val_expr mem.NodeId) mem.NodeId {
+	helper := t.f.new_helper_identifier('__metadata')
+	return t.f.new_call_expression(helper, mem.nil_node_id, mem.nil_node_list_id, t.f.new_node_list([
+		t.f.new_string_literal(key, false),
+		val_expr,
+	]))
+}
+
+fn (mut t EsTransformer) serialize_params_for_metadata(params mem.NodeListId, scope mem.NodeId) mem.NodeId {
+	if params <= mem.empty_node_list_id {
+		return t.f.new_array_literal_expression(mem.empty_node_list_id, false)
+	}
+	items := t.ctx.list_slice(params)
+	mut els := []mem.NodeId{cap: items.len}
+	for p in items {
+		els << t.serialize_type_for_metadata(t.ctx.type_of(p), scope, false)
+	}
+	return t.f.new_array_literal_expression(t.f.new_node_list(els), false)
+}
+
+fn (mut t EsTransformer) serialize_type_for_metadata(type_node mem.NodeId, scope mem.NodeId, is_return bool) mem.NodeId {
+	if type_node == mem.nil_node_id {
+		return if is_return { t.f.new_void_zero_expression() } else { t.f.new_identifier('Object') }
+	}
+	sk := t.resolver.get_type_reference_serialization_kind(type_node, scope)
+	match sk {
+		.number_like { return t.f.new_identifier('Number') }
+		.big_int_like { return t.f.new_identifier('BigInt') }
+		.string_like { return t.f.new_identifier('String') }
+		.boolean_type { return t.f.new_identifier('Boolean') }
+		.void_nullable_or_never { return t.f.new_void_zero_expression() }
+		.array_like { return t.f.new_identifier('Array') }
+		.type_with_call_signature { return t.f.new_identifier('Function') }
+		else { return t.f.new_identifier('Object') }
+	}
 }
 
 fn (mut t EsTransformer) build_legacy_class_decorate(class_name string, decs []mem.NodeId, extra_param_exprs []mem.NodeId) mem.NodeId {

@@ -157,6 +157,54 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.emit_declaration_only.is_unknown() {
 		m['emitDeclarationOnly'] = json2.Any(opts.emit_declaration_only.is_true())
 	}
+	if !opts.inline_source_map.is_unknown() {
+		m['inlineSourceMap'] = json2.Any(opts.inline_source_map.is_true())
+	}
+	if !opts.inline_sources.is_unknown() {
+		m['inlineSources'] = json2.Any(opts.inline_sources.is_true())
+	}
+	if opts.source_root.len > 0 {
+		m['sourceRoot'] = json2.Any(opts.source_root)
+	}
+	if opts.map_root.len > 0 {
+		m['mapRoot'] = json2.Any(opts.map_root)
+	}
+	if !opts.remove_comments.is_unknown() {
+		m['removeComments'] = json2.Any(opts.remove_comments.is_true())
+	}
+	if !opts.import_helpers.is_unknown() {
+		m['importHelpers'] = json2.Any(opts.import_helpers.is_true())
+	}
+	if !opts.downlevel_iteration.is_unknown() {
+		m['downlevelIteration'] = json2.Any(opts.downlevel_iteration.is_true())
+	}
+	if !opts.verbatim_module_syntax.is_unknown() {
+		m['verbatimModuleSyntax'] = json2.Any(opts.verbatim_module_syntax.is_true())
+	}
+	if !opts.strict_null_checks.is_unknown() {
+		m['strictNullChecks'] = json2.Any(opts.strict_null_checks.is_true())
+	}
+	if !opts.always_strict.is_unknown() {
+		m['alwaysStrict'] = json2.Any(opts.always_strict.is_true())
+	}
+	if !opts.es_module_interop.is_unknown() {
+		m['esModuleInterop'] = json2.Any(opts.es_module_interop.is_true())
+	}
+	if !opts.allow_synthetic_default_imports.is_unknown() {
+		m['allowSyntheticDefaultImports'] = json2.Any(opts.allow_synthetic_default_imports.is_true())
+	}
+	if !opts.allow_importing_ts_extensions.is_unknown() {
+		m['allowImportingTsExtensions'] = json2.Any(opts.allow_importing_ts_extensions.is_true())
+	}
+	if !opts.rewrite_relative_import_extensions.is_unknown() {
+		m['rewriteRelativeImportExtensions'] = json2.Any(opts.rewrite_relative_import_extensions.is_true())
+	}
+	if !opts.experimental_decorators.is_unknown() {
+		m['experimentalDecorators'] = json2.Any(opts.experimental_decorators.is_true())
+	}
+	if !opts.emit_decorator_metadata.is_unknown() {
+		m['emitDecoratorMetadata'] = json2.Any(opts.emit_decorator_metadata.is_true())
+	}
 	return m
 }
 
@@ -397,7 +445,7 @@ fn (fi &BuildInfoFileInfo) write_json(mut sb strings.Builder) {
 		first = write_key_sep(mut sb, first, 'affectsGlobalScope')
 		sb.write_string('true')
 	}
-	if fi.implied_node_format != .none_ && fi.implied_node_format != .commonjs {
+	if fi.implied_node_format != .none_ {
 		first = write_key_sep(mut sb, first, 'impliedNodeFormat')
 		sb.write_string('${int(fi.implied_node_format)}')
 	}

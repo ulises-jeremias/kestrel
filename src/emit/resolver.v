@@ -234,9 +234,40 @@ pub fn (r &NoCheckerEmitResolver) get_resolution_mode_override(_node mem.NodeId)
 	return .none_
 }
 
-pub fn (r &NoCheckerEmitResolver) get_type_reference_serialization_kind(_name mem.NodeId, _serial_scope mem.NodeId) TypeReferenceSerializationKind {
+pub fn (r &NoCheckerEmitResolver) get_type_reference_serialization_kind(name mem.NodeId, _serial_scope mem.NodeId) TypeReferenceSerializationKind {
 	r.check_strict('get_type_reference_serialization_kind')
-	return .unknown
+	if isnil(r.ctx) || name == mem.nil_node_id {
+		return .unknown
+	}
+	match r.ctx.kind(name) {
+		.number_keyword { return .number_like }
+		.big_int_keyword { return .big_int_like }
+		.string_keyword { return .string_like }
+		.boolean_keyword { return .boolean_type }
+		.void_keyword, .undefined_keyword, .never_keyword { return .void_nullable_or_never }
+		.symbol_keyword { return .es_symbol }
+		.array_type, .tuple_type { return .array_like }
+		.function_type, .constructor_type { return .type_with_call_signature }
+		.parenthesized_type {
+			return r.get_type_reference_serialization_kind(r.ctx.type_of(name), _serial_scope)
+		}
+		.type_reference {
+			tname := r.ctx.get_node_field_row(name, &ast.slot_type_name)
+			if tname != mem.nil_node_id && r.ctx.kind(tname) == .identifier {
+				txt := r.ctx.text_of(tname)
+				if txt == 'Array' || txt == 'ReadonlyArray' {
+					return .array_like
+				}
+				if txt == 'Promise' || txt == 'PromiseLike' {
+					return .promise
+				}
+			}
+			return .object_type
+		}
+		else {
+			return .unknown
+		}
+	}
 }
 
 pub fn (r &NoCheckerEmitResolver) get_constant_value(_node mem.NodeId) ConstantValue {

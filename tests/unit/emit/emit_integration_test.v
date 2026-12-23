@@ -850,3 +850,96 @@ fn test_empty_and_script_use_strict_emit_parity() {
 	})
 	assert res_dup.emitted_files[0].text == '"use strict";\nconst a = 1;\n'
 }
+
+fn test_wave5_buildinfo_module_detection_and_decorator_metadata() {
+	// 1. BuildInfoFileInfo emits impliedNodeFormat on object entries (matching TS7 buildInfo.go)
+	h := emit.compute_content_hash('declare var a: number;')
+	bi := emit.BuildInfo{
+		version: emit.kestrel_compiler_version
+		program: emit.BuildInfoProgram{
+			file_names: ['lib.es5.d.ts', 'a.ts']
+			file_infos: [
+				emit.BuildInfoFileInfo{
+					version: h
+					signature: h
+					affects_global_scope: true
+					implied_node_format: .commonjs
+				},
+				emit.BuildInfoFileInfo{
+					version: h
+					signature: h
+					implied_node_format: .commonjs
+				},
+			]
+			options: emit.compiler_options_to_build_info_map(&tsmod.CompilerOptions{
+				target: .es2020
+				module: .commonjs
+				experimental_decorators: .ts_true
+				emit_decorator_metadata: .ts_true
+				always_strict: .ts_true
+			})
+		}
+	}
+	raw := bi.to_json()
+	assert raw.contains('{"version":"${h}","affectsGlobalScope":true,"impliedNodeFormat":1},"${h}"')
+	assert raw.contains('"experimentalDecorators":true')
+	assert raw.contains('"emitDecoratorMetadata":true')
+	parsed := emit.parse_build_info(raw) or { panic(err) }
+	assert parsed.to_json() == raw
+
+	// 2. moduleDetection: .force emits module markers in .d.ts, ESM, and CJS
+	mut sf_script := parse_and_freeze('/proj_w5/script.ts', 'const localOnly = 1;\n', .ts)
+	defer {
+		sf_script.free()
+	}
+	res_force_esm := emit.emit_source_file_syntax_only(&sf_script, &tsmod.CompilerOptions{
+		module: .esnext
+		declaration: .ts_true
+		module_detection: .force
+	})
+	mut js_force := ''
+	mut dts_force := ''
+	for ef in res_force_esm.emitted_files {
+		if ef.file_name.ends_with('.js') {
+			js_force = ef.text
+		} else if ef.file_name.ends_with('.d.ts') {
+			dts_force = ef.text
+		}
+	}
+	assert js_force.contains('export { };')
+	assert dts_force.contains('export { };')
+
+	res_force_cjs := emit.emit_source_file_syntax_only(&sf_script, &tsmod.CompilerOptions{
+		module: .commonjs
+		module_detection: .force
+	})
+	assert res_force_cjs.emitted_files[0].text.contains('Object.defineProperty(exports, "__esModule", { value: true });')
+
+	// 3. emitDecoratorMetadata emits __metadata("design:*", ...)
+	dec_src := '
+@clsDec
+class Service {
+	@propDec
+	port: number = 80;
+	constructor(name: string, count: number) {}
+	@methodDec
+	run(flag: boolean): void {}
+}
+'
+	mut sf_dec := parse_and_freeze('/proj_w5/dec.ts', dec_src, .ts)
+	defer {
+		sf_dec.free()
+	}
+	res_dec := emit.emit_source_file_syntax_only(&sf_dec, &tsmod.CompilerOptions{
+		target: .es2015
+		experimental_decorators: .ts_true
+		emit_decorator_metadata: .ts_true
+	})
+	dec_js := res_dec.emitted_files[0].text
+	assert dec_js.contains('var __metadata =')
+	assert dec_js.contains('__metadata("design:type", Number)')
+	assert dec_js.contains('__metadata("design:type", Function)')
+	assert dec_js.contains('__metadata("design:paramtypes", [Boolean])')
+	assert dec_js.contains('__metadata("design:returntype", void 0)')
+	assert dec_js.contains('__metadata("design:paramtypes", [String, Number])')
+}

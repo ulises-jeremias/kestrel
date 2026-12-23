@@ -18,7 +18,8 @@ pub mut:
 }
 
 pub fn transform_declarations(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, mut opts TransformOptions) mem.NodeId {
-	is_mod := detect_is_external_module(ctx, root)
+	is_mod := opts.compiler_options.get_emit_module_detection_kind() == .force
+		|| detect_is_external_module(ctx, root)
 	mut t := DtsTransformer{
 		ctx: unsafe { ctx }
 		f: new_emit_node_factory(ctx)
