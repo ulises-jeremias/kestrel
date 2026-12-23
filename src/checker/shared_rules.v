@@ -20,6 +20,7 @@ pub mut:
 	saw_limit        bool
 	saw_order_doubt  bool
 	cycle_seq        u32
+	limit_seq        u32
 }
 
 pub fn new_shared_rules(mode CheckExecutionMode, alone bool) SharedRules {
@@ -57,6 +58,7 @@ pub fn (mut r SharedRules) note_cycle() {
 @[inline]
 pub fn (mut r SharedRules) note_limit() {
 	r.cycle_seq++
+	r.limit_seq++
 	if r.enabled && r.track_limits {
 		r.saw_limit = true
 	}

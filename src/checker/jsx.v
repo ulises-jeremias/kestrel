@@ -40,6 +40,8 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 
 	is_intrinsic := c.is_intrinsic_jsx_name(tag_name)
 	mut props_type := mem.nil_type_id
+	mut sfc_sig_id := mem.nil_signature_id
+	mut sfc_has_tp := false
 	mut result_type := c.get_jsx_element_type()
 	if result_type == mem.nil_type_id {
 		result_type = c.store.any_type
@@ -90,6 +92,9 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 					mapper := c.store.create_type_mapper(tp_list, explicit_targs)
 					inst := c.instantiate_signature(call_sigs[0], mapper)
 					eff_sig = *c.store.get_sig(inst)
+				} else if tp_list.len > 0 {
+					sfc_sig_id = call_sigs[0]
+					sfc_has_tp = true
 				}
 				params := c.store.sig_param_slice(eff_sig.params_start, eff_sig.params_len)
 				if params.len > 0 {
@@ -129,20 +134,38 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	}
 
 	// Build attribute object type and check against props_type
-	attr_props := c.check_jsx_attributes(attrs_node, props_type)
+	attr_res := c.check_jsx_attributes(attrs_node, props_type)
 	children_ty := c.check_jsx_children(children)
-	mut full_attrs := attr_props.clone()
+	mut full_attrs := attr_res.props.clone()
 	if children.len > 0 && children_ty != mem.nil_type_id {
 		children_atom := c.intern_atom('children')
 		if !full_attrs.any(it.name_atom == children_atom) {
 			full_attrs << new_property_info(children_atom, children_ty)
 		}
 	}
-	if props_type != mem.nil_type_id && (c.store.flags(props_type) & tf_any) == 0 {
+	if props_type != mem.nil_type_id && (c.store.flags(props_type) & tf_any) == 0 && !attr_res.has_any_spread {
+		obj_flags := if attr_res.has_spread { of_object_literal } else { of_object_literal | of_fresh_literal }
+		provided_obj := c.create_anonymous_object_type(full_attrs, []mem.SignatureId{},
+			[]mem.SignatureId{}, []IndexInfo{}, obj_flags)
+		if sfc_has_tp && sfc_sig_id != mem.nil_signature_id {
+			sig := c.store.get_sig(sfc_sig_id)
+			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+			mut inf_ctx := c.create_inference_context(tp_list)
+			c.infer_types(mut inf_ctx, provided_obj, props_type, false, 0)
+			inferred := c.get_inferred_types(mut inf_ctx)
+			mapper := c.store.create_type_mapper(tp_list, inferred)
+			inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
+			isig := c.store.get_sig(inst_sig)
+			iparams := c.store.sig_param_slice(isig.params_start, isig.params_len)
+			if iparams.len > 0 {
+				props_type = iparams[0].param_type
+			}
+			if isig.resolved_ret_type != mem.nil_type_id && result_type == c.store.any_type {
+				result_type = isig.resolved_ret_type
+			}
+		}
 		// Merge JSX.IntrinsicAttributes (e.g. `key`) into expected props if available
 		target_props := c.merge_jsx_intrinsic_attributes(props_type)
-		provided_obj := c.create_anonymous_object_type(full_attrs, []mem.SignatureId{},
-			[]mem.SignatureId{}, []IndexInfo{}, of_object_literal | of_fresh_literal)
 		c.check_type_assignable_to(provided_obj, target_props, tag_name)
 	}
 	return result_type
@@ -176,12 +199,20 @@ fn (c &Checker) get_jsx_tag_name_text(tag_name mem.NodeId) string {
 	return c.sf.tree.text_of(tag_name)
 }
 
-fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props mem.TypeId) []PropertyInfo {
+struct JsxAttrCheckResult {
+	props          []PropertyInfo
+	has_spread     bool
+	has_any_spread bool
+}
+
+fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props mem.TypeId) JsxAttrCheckResult {
 	if attrs_node == mem.nil_node_id {
-		return []PropertyInfo{}
+		return JsxAttrCheckResult{}
 	}
 	props_list := c.sf.tree.list_slice(c.sf.tree.properties_of(attrs_node))
 	mut out := []PropertyInfo{cap: props_list.len}
+	mut has_spread := false
+	mut has_any_spread := false
 	for attr in props_list {
 		ak := c.sf.kind(attr)
 		if ak == .jsx_attribute {
@@ -218,17 +249,27 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 				decl_node: attr
 			}
 		} else if ak == .jsx_spread_attribute {
+			has_spread = true
 			expr := c.sf.tree.expression_of(attr)
 			sp_ty := c.check_expression(expr)
-			if (c.store.flags(sp_ty) & tf_object) != 0 {
+			spf := c.store.flags(sp_ty)
+			if (spf & tf_any) != 0 {
+				has_any_spread = true
+			} else if (spf & (tf_object | tf_intersection)) != 0 {
 				rm := c.resolve_structured_type_members(sp_ty)
 				for sp_prop in c.store.prop_slice(rm.props_start, rm.props_len) {
 					out << sp_prop
 				}
+			} else if (spf & (tf_type_parameter | tf_indexed_access | tf_conditional)) != 0 {
+				has_any_spread = true
 			}
 		}
 	}
-	return out
+	return JsxAttrCheckResult{
+		props: out
+		has_spread: has_spread
+		has_any_spread: has_any_spread
+	}
 }
 
 fn (mut c Checker) check_jsx_children(children []mem.NodeId) mem.TypeId {
@@ -276,15 +317,50 @@ fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
 	}
 	candidates << 'React'
 	for cname in candidates {
+		if !isnil(c.sf) {
+			stmts := c.sf.statement_nodes()
+			if stmts.len > 0 {
+				lsym := c.resolve_name(stmts[0], cname, binder.sym_namespace | binder.sym_value | binder.sym_alias)
+				if lsym != nil_global_symbol_id {
+					resolved_r := c.resolve_alias(lsym)
+					if jid := c.env.symbols[resolved_r].exports[jsx_atom] {
+						return c.resolve_alias(jid)
+					}
+					exp_eq_atom := c.intern_atom('export=')
+					if eq := c.env.symbols[resolved_r].exports[exp_eq_atom] {
+						req := c.resolve_alias(eq)
+						if jid := c.env.symbols[req].exports[jsx_atom] {
+							return c.resolve_alias(jid)
+						}
+					}
+				}
+			}
+		}
 		if rsym := c.env.globals[c.intern_atom(cname)] {
 			resolved_r := c.resolve_alias(rsym)
 			if jid := c.env.symbols[resolved_r].exports[jsx_atom] {
 				return c.resolve_alias(jid)
 			}
+			exp_eq_atom := c.intern_atom('export=')
+			if eq := c.env.symbols[resolved_r].exports[exp_eq_atom] {
+				req := c.resolve_alias(eq)
+				if jid := c.env.symbols[req].exports[jsx_atom] {
+					return c.resolve_alias(jid)
+				}
+			}
 		}
 	}
-	// Check `react/jsx-runtime`, `react/jsx-dev-runtime`, or `react` module exports for `JSX`
-	for mod_name in ['react/jsx-runtime', 'react/jsx-dev-runtime', 'react'] {
+	// Check `jsxImportSource` runtime, `react/jsx-runtime`, `react/jsx-dev-runtime`, or `react` module exports for `JSX`
+	mut mod_names := []string{}
+	if c.env.options.jsx_import_source != '' {
+		mod_names << '${c.env.options.jsx_import_source}/jsx-runtime'
+		mod_names << '${c.env.options.jsx_import_source}/jsx-dev-runtime'
+		mod_names << c.env.options.jsx_import_source
+	}
+	mod_names << 'react/jsx-runtime'
+	mod_names << 'react/jsx-dev-runtime'
+	mod_names << 'react'
+	for mod_name in mod_names {
 		amb := c.env.lookup_ambient_module(mod_name)
 		if amb != nil_global_symbol_id {
 			if jid := c.env.symbols[amb].exports[jsx_atom] {
@@ -298,8 +374,8 @@ fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
 				}
 			}
 		}
-		if c.sf != nil {
-			target_fid := c.env.resolve_module_specifier(c.sf.file_id, mod_name)
+		if !isnil(c.sf) {
+			target_fid := c.env.resolve_import_node(c.sf.file_id, mem.nil_node_id, mod_name)
 			if target_fid != mem.nil_file_id {
 				t_idx := c.env.file_index(target_fid)
 				if t_idx >= 0 && c.env.module_symbols[t_idx] != nil_global_symbol_id {

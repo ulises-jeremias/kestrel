@@ -1155,3 +1155,127 @@ export const deepArrow = ${arrow_expr};
 	res := check_files(specs, opts)
 	assert res.diagnostics.len == 0
 }
+
+fn test_regression_wave5_homomorphic_noinfer_this_bivariance_and_loops() {
+	mut specs := []FileSpec{}
+	specs << FileSpec{
+		name: 'wave5.ts'
+		text: "
+// 1. Homomorphic Pick/Omit optional preservation & Partial<Alias<T>> with conditional
+type MyPick<T, K extends keyof T> = { [P in K]: T[P] };
+type MyPartial<T> = { [P in keyof T]?: T[P] };
+interface BaseCfg {
+	requiredField: string;
+	optionalField?: number;
+}
+const picked: MyPick<BaseCfg, 'requiredField' | 'optionalField'> = { requiredField: 'ok' };
+
+type CondOpt<F, T> = F extends true ? MyPartial<T> : T;
+type HandlerOpts<R> = { router: R; onError?: (err: string) => void } & CondOpt<true, { createContext: (x: number) => R }>;
+function makeServer<R>(opts?: MyPartial<HandlerOpts<R>>) {
+	const fn1 = opts?.onError;
+	const fn2 = opts?.createContext;
+	return { fn1, fn2 };
+}
+
+// 2. NoInfer<To['Encoded']> in pipe / contextual inference
+type NoInfer<T> = intrinsic;
+interface SchemaBox<A, E> { readonly Type: A; readonly Encoded: E; pipe<B>(fn: (s: SchemaBox<A, E>) => B): B; }
+declare const StrSchema: SchemaBox<string, string>;
+declare function decodeTo<To extends SchemaBox<any, any>>(
+	to: To,
+	t: { decode: (v: NoInfer<To['Encoded']>) => string },
+): SchemaBox<To['Type'], string>;
+const decoded = StrSchema.pipe((s) => decodeTo(StrSchema, { decode: (v) => v.toUpperCase() }));
+
+// 3. Polymorphic this, static this, object literal method this, and obj.prop = function() this
+interface Fluent<T> { clone(): this; value: T; }
+interface SubFluent<T> extends Fluent<T> { tag: string; }
+declare const sf: SubFluent<number>;
+const sfClone: SubFluent<number> = sf.clone();
+
+class BaseStatic {
+	static build() { return new this(); }
+}
+
+const objWithMethod = {
+	count: 1,
+	inc(): number { return this.count + 1; },
+};
+
+interface ProtoTarget { innerHTML: string; append(s: string): void; replaceChildren?: (s: string) => void; }
+const protoHolder: { prototype: ProtoTarget } = {
+	prototype: { innerHTML: '', append(_s: string) {} },
+};
+protoHolder.prototype.replaceChildren = function (s: string) {
+	this.innerHTML = '';
+	this.append(s);
+};
+
+// 4. Method bivariance vs explicit variance annotations
+interface EventTargetLike { addEventListener(type: string, cb: ((ev: object) => void) | null): void; }
+interface ElementLike extends EventTargetLike { addEventListener(type: string, cb: ((ev: { tag: string }) => void) | null): void; }
+declare const el: ElementLike;
+const targetRef: EventTargetLike = el;
+
+interface CovariantBox<out T> { readonly value: T; }
+declare const numBox: CovariantBox<number>;
+const unkBox: CovariantBox<unknown> = numBox;
+
+// 5. Rest-tuple unpacking & useEffect empty return union & as const / array literal contextual typing
+interface EventMap { ping: [code: number, msg: string]; }
+declare function emit<K extends keyof EventMap>(k: K, ...args: EventMap[K]): void;
+emit('ping', 200, 'ok');
+
+declare function runEffect(eff: () => void | (() => void)): void;
+runEffect(() => {
+	if (Math.random() > 0.5) return;
+	return () => {};
+});
+
+declare function takePairs(p?: readonly (readonly ['a' | 'b', number])[]): void;
+takePairs([['a', 1], ['b', 2]] as const);
+
+// 6. CFA loop narrowing preservation (never widens back to null or emits speculative TS18048)
+interface CanvasCtx { fillStyle: string; fillRect(x: number): void; }
+declare function getCanvasCtx(): CanvasCtx | null;
+function paint(items: string[], cond: boolean) {
+	const ctx = getCanvasCtx();
+	if (!ctx) return;
+	for (const item of items) {
+		ctx.fillStyle = item;
+		ctx.fillRect(1);
+	}
+	while (cond) {
+		ctx.fillRect(2);
+	}
+}
+
+// 7. Type-position resolution skips value-only parameter shadow & merged generic defaults
+import * as nsAlias from './ns';
+function useNs(nsAlias: number, x: nsAlias.Payload): number {
+	return nsAlias + x.id;
+}
+
+interface MergedBuf<T extends { byteLength: number } = { byteLength: number; shared?: boolean }> {
+	buf: T;
+}
+interface MergedBuf<T extends { byteLength: number }> {
+	size(): number;
+}
+declare const concreteBuf: MergedBuf<{ byteLength: number }>;
+function acceptDefaultBuf(b: MergedBuf) { return b.size(); }
+acceptDefaultBuf(concreteBuf);
+
+export { picked, makeServer, decoded, sfClone, BaseStatic, objWithMethod, targetRef, unkBox, paint, useNs };
+"
+	}
+	specs << FileSpec{
+		name: 'ns.ts'
+		text: 'export interface Payload { id: number; }'
+	}
+	mut opts := strict_opts()
+	opts.jsx = .react_jsx
+	res := check_files(specs, opts)
+	assert res.diagnostics.len == 0
+}

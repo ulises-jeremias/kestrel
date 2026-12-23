@@ -11,6 +11,16 @@ import sync.stdatomic
 // ============================================================================
 
 pub fn (mut c Checker) get_resolved_symbol(node mem.NodeId) GlobalSymbolId {
+	return c.get_resolved_symbol_with_meaning(node, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias,
+		binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
+}
+
+pub fn (mut c Checker) get_resolved_type_symbol(node mem.NodeId, leaf_meaning binder.SymbolFlags) GlobalSymbolId {
+	return c.get_resolved_symbol_with_meaning(node, leaf_meaning,
+		binder.sym_namespace | binder.sym_alias | binder.sym_type)
+}
+
+fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
 	if node == mem.nil_node_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
@@ -18,13 +28,15 @@ pub fn (mut c Checker) get_resolved_symbol(node mem.NodeId) GlobalSymbolId {
 	if lsym != mem.nil_symbol_id {
 		gid := c.env.get_global_id(c.sf.file_id, lsym)
 		if gid != nil_global_symbol_id {
-			return gid
+			if (c.env.get_symbol(gid).flags & leaf_meaning) != 0 {
+				return gid
+			}
 		}
 	}
 	k := c.sf.kind(node)
 	if k == .identifier {
 		name := c.sf.tree.identifier_text(node)
-		res := c.resolve_name(node, name, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
+		res := c.resolve_name(node, name, leaf_meaning)
 		if res == nil_global_symbol_id && name == 'JSX' {
 			return c.get_jsx_namespace_symbol()
 		}
@@ -33,7 +45,7 @@ pub fn (mut c Checker) get_resolved_symbol(node mem.NodeId) GlobalSymbolId {
 	if k == .qualified_name {
 		left := c.sf.tree.get_node_field_row(node, &ast.slot_left)
 		right := c.sf.tree.get_node_field_row(node, &ast.slot_right)
-		lsym_g := c.get_resolved_symbol(left)
+		lsym_g := c.get_resolved_symbol_with_meaning(left, ns_meaning, ns_meaning)
 		if lsym_g != nil_global_symbol_id {
 			resolved_l := c.resolve_alias(lsym_g)
 			rname := c.sf.tree.identifier_text(right)
@@ -44,7 +56,22 @@ pub fn (mut c Checker) get_resolved_symbol(node mem.NodeId) GlobalSymbolId {
 			if mem_s := c.env.symbols[resolved_l].members[atom] {
 				return mem_s
 			}
+			if exp_eq := c.env.symbols[resolved_l].exports[c.intern_atom('export=')] {
+				eq_resolved := c.resolve_alias(exp_eq)
+				if exp := c.env.symbols[eq_resolved].exports[atom] {
+					return exp
+				}
+				if mem_s := c.env.symbols[eq_resolved].members[atom] {
+					return mem_s
+				}
+			}
 			rl_sym := c.env.get_symbol(resolved_l)
+			if (rl_sym.flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+				re_exp := c.lookup_symbol_module_export(resolved_l, rname, 0)
+				if re_exp != nil_global_symbol_id {
+					return re_exp
+				}
+			}
 			if rl_sym.is_builtin && rl_sym.builtin_kind == 'globalThis' {
 				if g := c.env.globals[atom] {
 					return g
@@ -55,7 +82,7 @@ pub fn (mut c Checker) get_resolved_symbol(node mem.NodeId) GlobalSymbolId {
 	if k == .property_access_expression {
 		left := c.sf.tree.expression_of(node)
 		right := c.sf.tree.name_of(node)
-		lsym_g := c.get_resolved_symbol(left)
+		lsym_g := c.get_resolved_symbol_with_meaning(left, ns_meaning, ns_meaning)
 		if lsym_g != nil_global_symbol_id {
 			resolved_l := c.resolve_alias(lsym_g)
 			rname := c.sf.tree.text_of(right)
@@ -67,7 +94,22 @@ pub fn (mut c Checker) get_resolved_symbol(node mem.NodeId) GlobalSymbolId {
 				if mem_s := c.env.symbols[resolved_l].members[atom] {
 					return mem_s
 				}
+				if exp_eq := c.env.symbols[resolved_l].exports[c.intern_atom('export=')] {
+					eq_resolved := c.resolve_alias(exp_eq)
+					if exp := c.env.symbols[eq_resolved].exports[atom] {
+						return exp
+					}
+					if mem_s := c.env.symbols[eq_resolved].members[atom] {
+						return mem_s
+					}
+				}
 				rl_sym := c.env.get_symbol(resolved_l)
+				if (rl_sym.flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+					re_exp := c.lookup_symbol_module_export(resolved_l, rname, 0)
+					if re_exp != nil_global_symbol_id {
+						return re_exp
+					}
+				}
 				if rl_sym.is_builtin && rl_sym.builtin_kind == 'globalThis' {
 					if g := c.env.globals[atom] {
 						return g
@@ -358,26 +400,56 @@ fn (mut c Checker) lookup_module_export(target_fid mem.FileId, spec_txt string, 
 	if mod_gid == nil_global_symbol_id {
 		return nil_global_symbol_id
 	}
+	return c.lookup_symbol_module_export(mod_gid, export_name, 0)
+}
+
+fn (mut c Checker) lookup_symbol_module_export(mod_gid GlobalSymbolId, export_name string, depth int) GlobalSymbolId {
+	if mod_gid == nil_global_symbol_id || export_name == '' || depth > 8 {
+		return nil_global_symbol_id
+	}
 	atom := c.intern_atom(export_name)
 	if exp := c.env.symbols[mod_gid].exports[atom] {
 		return exp
 	}
-	// Check `export * from '...'` re-exports
-	if target_fid != mem.nil_file_id {
-		t_sf := c.env.source_file(target_fid)
-		if !isnil(t_sf) {
-			for st in t_sf.statement_nodes() {
-				if t_sf.kind(st) == .export_declaration {
-					ev := t_sf.tree.as_export_decl(st)
-					if ev.export_clause == mem.nil_node_id && ev.module_specifier != mem.nil_node_id {
-						re_spec := t_sf.tree.literal_text(ev.module_specifier)
-						re_fid := c.env.resolve_import_node(target_fid, ev.module_specifier,
-							re_spec)
-						if re_fid != mem.nil_file_id && re_fid != target_fid {
-							found := c.lookup_module_export(re_fid, re_spec, export_name)
-							if found != nil_global_symbol_id {
-								return found
-							}
+	// Check `export * from '...'` re-exports in both file declarations and ambient `declare module "..."` blocks
+	sym := c.env.get_symbol(mod_gid)
+	for d in sym.declarations {
+		sf := c.env.source_file(d.file_id)
+		if isnil(sf) {
+			continue
+		}
+		stmts := if sf.kind(d.node) == .source_file {
+			sf.statement_nodes()
+		} else if sf.kind(d.node) == .module_declaration {
+			body := sf.tree.body_of(d.node)
+			if body != mem.nil_node_id {
+				sf.tree.list_slice(sf.tree.statements_of(body))
+			} else {
+				[]mem.NodeId{}
+			}
+		} else {
+			[]mem.NodeId{}
+		}
+		for st in stmts {
+			if sf.kind(st) == .export_declaration {
+				ev := sf.tree.as_export_decl(st)
+				if ev.export_clause == mem.nil_node_id && ev.module_specifier != mem.nil_node_id {
+					re_spec := sf.tree.literal_text(ev.module_specifier)
+					re_fid := c.env.resolve_import_node(d.file_id, ev.module_specifier,
+						re_spec)
+					mut re_mod := nil_global_symbol_id
+					if re_fid != mem.nil_file_id {
+						t_idx := c.env.file_index(re_fid)
+						if t_idx >= 0 {
+							re_mod = c.env.module_symbols[t_idx]
+						}
+					} else if re_spec != '' {
+						re_mod = c.env.lookup_ambient_module(re_spec)
+					}
+					if re_mod != nil_global_symbol_id && re_mod != mod_gid {
+						found := c.lookup_symbol_module_export(re_mod, export_name, depth + 1)
+						if found != nil_global_symbol_id {
+							return found
 						}
 					}
 				}
@@ -463,6 +535,9 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 fn (mut c Checker) compute_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId {
 	sym := c.env.get_symbol(sym_id)
 	if sym.is_builtin {
+		if sym.builtin_kind == 'globalThis' {
+			return c.get_global_this_object_type(sym_id)
+		}
 		return c.get_builtin_value_type(sym.builtin_kind)
 	}
 	flags := sym.flags
@@ -701,19 +776,27 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 	links.declared_type = tid
 	c.symbol_links[sym_id] = links
 	if sym.declarations.len > 0 {
-		d0 := sym.declarations[0]
-		prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
 		mut con := mem.nil_type_id
 		mut def := mem.nil_type_id
-		con_node := c.sf.tree.get_node_field_row(d0.node, &ast.slot_constraint)
-		def_node := c.sf.tree.get_node_field_row(d0.node, &ast.slot_default_type)
-		if con_node != mem.nil_node_id {
-			con = c.get_type_from_type_node(con_node)
+		for dm in sym.declarations {
+			prev_sf, prev_bf, prev_idx := c.enter_file(dm.file_id)
+			if con == mem.nil_type_id {
+				con_node := c.sf.tree.get_node_field_row(dm.node, &ast.slot_constraint)
+				if con_node != mem.nil_node_id {
+					con = c.get_type_from_type_node(con_node)
+				}
+			}
+			if def == mem.nil_type_id {
+				def_node := c.sf.tree.get_node_field_row(dm.node, &ast.slot_default_type)
+				if def_node != mem.nil_node_id {
+					def = c.get_type_from_type_node(def_node)
+				}
+			}
+			c.restore_file(prev_sf, prev_bf, prev_idx)
+			if con != mem.nil_type_id && def != mem.nil_type_id {
+				break
+			}
 		}
-		if def_node != mem.nil_node_id {
-			def = c.get_type_from_type_node(def_node)
-		}
-		c.restore_file(prev_sf, prev_bf, prev_idx)
 		c.store.set_type_parameter_bounds(tid, con, def)
 	}
 	if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.declared_types.len {
@@ -1023,8 +1106,8 @@ fn (mut c Checker) get_constructor_type_of_class(sym_id GlobalSymbolId) mem.Type
 			if tok == .extends_keyword {
 				types := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types))
 				if types.len > 0 {
-					base_ht = types[0]
-					b_expr := c.sf.tree.expression_of(base_ht)
+					uht, b_expr := c.unwrap_heritage_expr_node(types[0])
+					base_ht = uht
 					if b_expr != mem.nil_node_id {
 						base_ctor_ty = c.check_expression(b_expr)
 					}
@@ -1083,6 +1166,9 @@ fn (mut c Checker) get_constructor_type_of_class(sym_id GlobalSymbolId) mem.Type
 						bsig_id
 					}
 					mut bsig := *c.store.get_sig(eff_id)
+					ts, tl := c.store.alloc_type_list(tp_list2)
+					bsig.type_params_start = ts
+					bsig.type_params_len = tl
 					bsig.resolved_ret_type = ret
 					if binder.has_syntactic_modifier(c.sf, d.node, ast.mf_abstract) {
 						bsig.flags |= sig_abstract
@@ -1178,17 +1264,86 @@ fn (mut c Checker) get_function_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId
 }
 
 fn (mut c Checker) create_module_object_type(sym_id GlobalSymbolId) mem.TypeId {
-	sym := c.env.get_symbol(sym_id)
+	mut seen := map[u32]bool{}
 	mut props := []PropertyInfo{}
-	for atom, exp_gid in sym.exports {
-		exp_sym := c.env.get_symbol(exp_gid)
-		if (exp_sym.flags & binder.sym_value) != 0 || (exp_sym.flags & binder.sym_alias) != 0 {
-			ty := c.get_type_of_symbol(exp_gid)
-			props << new_property_info(atom, ty)
+	c.collect_module_export_props(sym_id, mut props, mut seen, 0)
+	// Also surface `export=` target properties if module uses CJS `export = x`
+	exp_eq_atom := c.intern_atom('export=')
+	if eq_gid := c.env.get_symbol(sym_id).exports[exp_eq_atom] {
+		eq_resolved := c.resolve_alias(eq_gid)
+		if eq_resolved != nil_global_symbol_id && eq_resolved != sym_id {
+			eq_ty := c.get_type_of_symbol(eq_resolved)
+			if props.len == 0 {
+				return eq_ty
+			}
+			return c.get_intersection_type([
+				eq_ty,
+				c.create_anonymous_object_type(props, []mem.SignatureId{}, []mem.SignatureId{},
+					[]IndexInfo{}, of_anonymous),
+			])
 		}
 	}
 	return c.create_anonymous_object_type(props, []mem.SignatureId{}, []mem.SignatureId{},
 		[]IndexInfo{}, of_anonymous)
+}
+
+fn (mut c Checker) collect_module_export_props(sym_id GlobalSymbolId, mut props []PropertyInfo, mut seen map[u32]bool, depth int) {
+	if sym_id == nil_global_symbol_id || depth > 6 || u32(sym_id) in seen {
+		return
+	}
+	seen[u32(sym_id)] = true
+	sym := c.env.get_symbol(sym_id)
+	exp_eq_atom := c.intern_atom('export=')
+	for atom, exp_gid in sym.exports {
+		if atom == exp_eq_atom {
+			continue
+		}
+		exp_sym := c.env.get_symbol(exp_gid)
+		if (exp_sym.flags & binder.sym_value) != 0 || (exp_sym.flags & binder.sym_alias) != 0 {
+			ty := c.get_type_of_symbol(exp_gid)
+			c.upsert_property_info(mut props, new_property_info(atom, ty))
+		}
+	}
+	for d in sym.declarations {
+		sf := c.env.source_file(d.file_id)
+		if isnil(sf) {
+			continue
+		}
+		stmts := if sf.kind(d.node) == .source_file {
+			sf.statement_nodes()
+		} else if sf.kind(d.node) == .module_declaration {
+			body := sf.tree.body_of(d.node)
+			if body != mem.nil_node_id {
+				sf.tree.list_slice(sf.tree.statements_of(body))
+			} else {
+				[]mem.NodeId{}
+			}
+		} else {
+			[]mem.NodeId{}
+		}
+		for st in stmts {
+			if sf.kind(st) == .export_declaration {
+				ev := sf.tree.as_export_decl(st)
+				if ev.export_clause == mem.nil_node_id && ev.module_specifier != mem.nil_node_id {
+					re_spec := sf.tree.literal_text(ev.module_specifier)
+					re_fid := c.env.resolve_import_node(d.file_id, ev.module_specifier,
+						re_spec)
+					mut re_mod := nil_global_symbol_id
+					if re_fid != mem.nil_file_id {
+						t_idx := c.env.file_index(re_fid)
+						if t_idx >= 0 {
+							re_mod = c.env.module_symbols[t_idx]
+						}
+					} else if re_spec != '' {
+						re_mod = c.env.lookup_ambient_module(re_spec)
+					}
+					if re_mod != nil_global_symbol_id {
+						c.collect_module_export_props(re_mod, mut props, mut seen, depth + 1)
+					}
+				}
+			}
+		}
+	}
 }
 
 // ============================================================================
@@ -1313,18 +1468,31 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 		}
 		.type_query {
 			expr_name := c.sf.tree.get_node_field_row(node, &ast.slot_expr_name)
+			ta_nodes := c.sf.tree.list_slice(c.sf.tree.type_arguments_of(node))
+			mut targs := []mem.TypeId{cap: ta_nodes.len}
+			for ta in ta_nodes {
+				targs << c.get_type_from_type_node(ta)
+			}
 			sym_id := c.get_resolved_symbol(expr_name)
+			mut base_ty := mem.nil_type_id
 			if sym_id == nil_global_symbol_id {
 				if c.sf.kind(expr_name) == .qualified_name {
 					if pt := c.resolve_type_query_property(expr_name) {
-						return pt
+						base_ty = pt
 					}
 				}
-				name_txt := binder.declaration_name_to_string(c.sf, expr_name)
-				c.error_at_node(expr_name, 2304, name_txt)
-				return c.store.error_type
+				if base_ty == mem.nil_type_id {
+					name_txt := binder.declaration_name_to_string(c.sf, expr_name)
+					c.error_at_node(expr_name, 2304, name_txt)
+					return c.store.error_type
+				}
+			} else {
+				base_ty = c.get_type_of_symbol(sym_id)
 			}
-			return c.get_type_of_symbol(sym_id)
+			if targs.len > 0 {
+				return c.instantiate_type_query(base_ty, targs)
+			}
+			return base_ty
 		}
 		.type_operator {
 			op := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(node, &ast.slot_operator))) }
@@ -1379,12 +1547,19 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 			return c.get_type_from_template_literal_type_node(node)
 		}
 		.this_type {
-			cls := binder.get_containing_class(c.sf, node)
-			if cls != mem.nil_node_id {
-				csym := c.get_resolved_symbol(cls)
-				if csym != nil_global_symbol_id {
-					return c.get_declared_type_of_symbol(csym)
+			mut cur := c.sf.tree.parent(node)
+			for cur != mem.nil_node_id {
+				ck := c.sf.kind(cur)
+				if ck == .class_declaration || ck == .class_expression
+					|| ck == .interface_declaration {
+					csym := c.get_resolved_symbol(cur)
+					if csym != nil_global_symbol_id {
+						decl_ty := c.get_declared_type_of_symbol(csym)
+						return c.get_or_alloc_this_type(decl_ty)
+					}
+					break
 				}
+				cur = c.sf.tree.parent(cur)
 			}
 			return c.store.any_type
 		}
@@ -1417,6 +1592,9 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 					c.error_at_node(lit, 2307, spec)
 				}
 			}
+			return c.store.any_type
+		}
+		.const_keyword {
 			return c.store.any_type
 		}
 		else {
@@ -1460,6 +1638,9 @@ fn (mut c Checker) get_type_from_literal_node(lit mem.NodeId, fresh bool) mem.Ty
 				return c.store.get_number_literal_type(v, fresh)
 			}
 			return c.store.number_type
+		}
+		.const_keyword {
+			return c.store.any_type
 		}
 		else {
 			return c.store.any_type
@@ -1540,7 +1721,7 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 		targs << c.get_type_from_type_node(ta)
 	}
 
-	sym_id := c.get_resolved_symbol(tname)
+	sym_id := c.get_resolved_type_symbol(tname, binder.sym_type | binder.sym_namespace | binder.sym_alias)
 	if sym_id == nil_global_symbol_id {
 		name_txt := binder.declaration_name_to_string(c.sf, tname)
 		req_lib := known_lib_for_global_identifier(name_txt)
@@ -1556,8 +1737,8 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 
 	// Built-in utility type evaluation (either builtin symbol or matching lib utility type)
 	if sym.name == 'NoInfer' && targs.len >= 1 && c.type_contains_type_parameter(targs[0]) {
-		// Keep NoInfer<T> wrapper intact until inference resolves T
-		target := c.get_declared_type_of_symbol(resolved_sym)
+		// Keep NoInfer<T> wrapper intact (preserving symbol on target) until inference resolves T
+		target := c.get_or_alloc_noinfer_target(resolved_sym)
 		return c.store.create_type_reference(target, [targs[0]])
 	}
 	if sym.is_builtin || (sym.flags & binder.sym_type_alias) != 0 {
@@ -1567,58 +1748,29 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 	}
 
 	// Generic type alias instantiation
-	if (sym.flags & binder.sym_type_alias) != 0 {
-		if sym.declarations.len > 0 {
-			d0 := sym.declarations[0]
-			tp_list := c.get_type_parameters_of_declaration_in_file(d0.file_id, d0.node)
-			if tp_list.len > 0 {
-				eff_args := c.fill_default_type_arguments(tp_list, targs)
-				if resolved_sym in c.resolving_declared_symbols {
-					// Recursive self-reference inside type alias definition: create deferred TypeReference
-					alias_target := c.get_or_alloc_alias_target(resolved_sym)
-					return c.store.create_type_reference(alias_target, eff_args)
-				}
-				can_cache := eff_args.len > 0 && !eff_args.any(c.type_contains_type_parameter(it))
-				akey := if can_cache { hash_alias_inst(resolved_sym, eff_args) } else { u64(0) }
-				if can_cache {
-					if cached := lookup_alias_inst(c.alias_inst_cache, akey, resolved_sym,
-						eff_args) {
-						return cached
-					}
-					if active := lookup_alias_inst(c.active_alias_insts, akey, resolved_sym,
-						eff_args) {
-						return active
-					}
-				}
-				body := c.get_declared_type_of_symbol(resolved_sym)
-				if eff_args.len > 0 {
-					if can_cache {
-						deferred := c.store.create_type_reference(c.get_or_alloc_alias_target(resolved_sym),
-							eff_args)
-						push_alias_inst(mut c.active_alias_insts, akey, resolved_sym,
-							eff_args, deferred)
-					}
-					mapper := c.store.create_type_mapper(tp_list, eff_args)
-					res := c.instantiate_type(body, mapper)
-					if can_cache {
-						pop_alias_inst(mut c.active_alias_insts, akey, resolved_sym,
-							eff_args)
-						if res != c.store.error_type {
-							push_alias_inst(mut c.alias_inst_cache, akey, resolved_sym,
-								eff_args, res)
-						}
-					}
-					return res
-				}
-				return body
-			}
-		}
-		return c.get_declared_type_of_symbol(resolved_sym)
+	if !sym.is_builtin && (sym.flags & binder.sym_type_alias) != 0 {
+		return c.instantiate_generic_type_alias(resolved_sym, targs)
 	}
 
 	target := c.get_declared_type_of_symbol(resolved_sym)
 	tp_list := c.get_type_parameters_of_type(target)
 	if tp_list.len > 0 && targs.len < tp_list.len {
+		// Ensure merged declarations (e.g. lib.es5.d.ts Uint8Array<T = ArrayBufferLike>) populate defaults
+		if sym.declarations.len > 1 && tp_list.any(c.store.get(it).type1 == mem.nil_type_id) {
+			for di in 1 .. sym.declarations.len {
+				dm := sym.declarations[di]
+				d_tps := c.get_type_parameters_of_declaration_in_file(dm.file_id, dm.node)
+				for ti := 0; ti < tp_list.len && ti < d_tps.len; ti++ {
+					if c.store.get(tp_list[ti]).type1 == mem.nil_type_id {
+						def_ty := c.store.get(d_tps[ti]).type1
+						if def_ty != mem.nil_type_id {
+							c.store.set_type_parameter_bounds(tp_list[ti], c.store.get(tp_list[ti]).type0,
+								def_ty)
+						}
+					}
+				}
+			}
+		}
 		if targs.len > 0 {
 			eff_args := c.fill_default_type_arguments(tp_list, targs)
 			return c.store.create_type_reference(target, eff_args)
@@ -1632,6 +1784,60 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 		return target
 	}
 	return c.store.create_type_reference(target, targs)
+}
+
+fn (mut c Checker) instantiate_generic_type_alias(resolved_sym GlobalSymbolId, targs []mem.TypeId) mem.TypeId {
+	sym := c.env.get_symbol(resolved_sym)
+	if sym.declarations.len > 0 {
+		d0 := sym.declarations[0]
+		tp_list := c.get_type_parameters_of_declaration_in_file(d0.file_id, d0.node)
+		if tp_list.len > 0 {
+			eff_args := c.fill_default_type_arguments(tp_list, targs)
+			if resolved_sym in c.resolving_declared_symbols {
+				// Recursive self-reference inside type alias definition: create deferred TypeReference
+				alias_target := c.get_or_alloc_alias_target(resolved_sym)
+				return c.store.create_type_reference(alias_target, eff_args)
+			}
+			can_cache := eff_args.len > 0 && !eff_args.any(c.type_contains_type_parameter(it))
+			akey := if can_cache { hash_alias_inst(resolved_sym, eff_args) } else { u64(0) }
+			if can_cache {
+				if cached := lookup_alias_inst(c.alias_inst_cache, akey, resolved_sym,
+					eff_args) {
+					return cached
+				}
+				if active := lookup_alias_inst(c.active_alias_insts, akey, resolved_sym,
+					eff_args) {
+					return active
+				}
+			}
+			body := c.get_declared_type_of_symbol(resolved_sym)
+			if eff_args.len > 0 {
+				if !can_cache && c.should_defer_alias_inst(body) {
+					return c.store.create_type_reference(c.get_or_alloc_alias_target(resolved_sym),
+						eff_args)
+				}
+				if can_cache {
+					deferred := c.store.create_type_reference(c.get_or_alloc_alias_target(resolved_sym),
+						eff_args)
+					push_alias_inst(mut c.active_alias_insts, akey, resolved_sym,
+						eff_args, deferred)
+				}
+				mapper := c.store.create_type_mapper(tp_list, eff_args)
+				res := c.instantiate_type(body, mapper)
+				if can_cache {
+					pop_alias_inst(mut c.active_alias_insts, akey, resolved_sym,
+						eff_args)
+					if res != c.store.error_type {
+						push_alias_inst(mut c.alias_inst_cache, akey, resolved_sym,
+							eff_args, res)
+					}
+				}
+				return res
+			}
+			return body
+		}
+	}
+	return c.get_declared_type_of_symbol(resolved_sym)
 }
 
 fn hash_alias_inst(sym_id GlobalSymbolId, args []mem.TypeId) u64 {
@@ -1684,9 +1890,16 @@ fn pop_alias_inst(mut tbl map[u64][]AliasInstEntry, key u64, sym_id GlobalSymbol
 	tbl[key] = list
 }
 
-fn (mut c Checker) get_or_alloc_alias_target(sym_id GlobalSymbolId) mem.TypeId {
+fn (mut c Checker) get_or_alloc_noinfer_target(sym_id GlobalSymbolId) mem.TypeId {
 	if tid := c.alias_targets[sym_id] {
 		return tid
+	}
+	if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.alias_targets.len {
+		existing := mem.TypeId(stdatomic.load_u64(&c.shared_sym_types.alias_targets[sym_id]))
+		if existing != mem.nil_type_id {
+			c.alias_targets[sym_id] = existing
+			return existing
+		}
 	}
 	tid := c.store.alloc_raw_type(TypeData{
 		flags: tf_object
@@ -1694,7 +1907,193 @@ fn (mut c Checker) get_or_alloc_alias_target(sym_id GlobalSymbolId) mem.TypeId {
 		kind: .interface
 		symbol: sym_id
 	})
-	c.alias_targets[sym_id] = tid
+	mut final_tid := tid
+	if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.alias_targets.len {
+		if !stdatomic.compare_and_swap_u64(&c.shared_sym_types.alias_targets[sym_id],
+			0, u64(tid)) {
+			winner := mem.TypeId(stdatomic.load_u64(&c.shared_sym_types.alias_targets[sym_id]))
+			if winner != mem.nil_type_id {
+				final_tid = winner
+			}
+		}
+	}
+	c.alias_targets[sym_id] = final_tid
+	return final_tid
+}
+
+fn (mut c Checker) get_or_alloc_alias_target(sym_id GlobalSymbolId) mem.TypeId {
+	if tid := c.alias_targets[sym_id] {
+		return tid
+	}
+	if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.alias_targets.len {
+		existing := mem.TypeId(stdatomic.load_u64(&c.shared_sym_types.alias_targets[sym_id]))
+		if existing != mem.nil_type_id {
+			c.alias_targets[sym_id] = existing
+			return existing
+		}
+	}
+	tid := c.store.alloc_raw_type(TypeData{
+		flags: tf_object
+		object_flags: of_interface | of_alias_target
+		kind: .interface
+		symbol: sym_id
+	})
+	mut final_tid := tid
+	if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.alias_targets.len {
+		if !stdatomic.compare_and_swap_u64(&c.shared_sym_types.alias_targets[sym_id],
+			0, u64(tid)) {
+			winner := mem.TypeId(stdatomic.load_u64(&c.shared_sym_types.alias_targets[sym_id]))
+			if winner != mem.nil_type_id {
+				final_tid = winner
+			}
+		}
+	}
+	c.alias_targets[sym_id] = final_tid
+	return final_tid
+}
+
+fn (mut c Checker) instantiate_type_query(base_ty mem.TypeId, targs []mem.TypeId) mem.TypeId {
+	calls := c.get_call_signatures_of_type(base_ty)
+	ctors := c.get_construct_signatures_of_type(base_ty)
+	mut new_calls := []mem.SignatureId{}
+	for sid in calls {
+		sd := c.store.get_sig(sid)
+		tps := c.store.type_list_slice(sd.type_params_start, sd.type_params_len)
+		if tps.len >= targs.len && tps.len > 0 {
+			eff := c.fill_default_type_arguments(tps, targs)
+			mapper := c.store.create_type_mapper(tps, eff)
+			new_calls << c.instantiate_signature(sid, mapper)
+		}
+	}
+	mut new_ctors := []mem.SignatureId{}
+	for sid in ctors {
+		sd := c.store.get_sig(sid)
+		tps := c.store.type_list_slice(sd.type_params_start, sd.type_params_len)
+		if tps.len >= targs.len && tps.len > 0 {
+			eff := c.fill_default_type_arguments(tps, targs)
+			mapper := c.store.create_type_mapper(tps, eff)
+			new_ctors << c.instantiate_signature(sid, mapper)
+		}
+	}
+	if new_calls.len == 0 && new_ctors.len == 0 {
+		return base_ty
+	}
+	return c.create_anonymous_object_type([]PropertyInfo{}, new_calls, new_ctors,
+		[]IndexInfo{}, of_anonymous)
+}
+
+fn (mut c Checker) expand_deferred_alias_type_ref(ty mem.TypeId) mem.TypeId {
+	d := c.store.get(ty)
+	if d.kind != .type_reference {
+		return ty
+	}
+	td := c.store.get(d.type0)
+	if (td.object_flags & of_alias_target) == 0 || td.symbol == nil_global_symbol_id {
+		return ty
+	}
+	asym := td.symbol
+	if asym in c.resolving_declared_symbols || c.alias_expand_depth >= max_instantiation_depth {
+		return ty
+	}
+	sym := c.env.get_symbol(asym)
+	if sym.declarations.len == 0 {
+		return ty
+	}
+	d0 := sym.declarations[0]
+	tp_list := c.get_type_parameters_of_declaration_in_file(d0.file_id, d0.node)
+	body := c.get_declared_type_of_symbol(asym)
+	if tp_list.len == 0 || body == mem.nil_type_id || body == c.store.resolving_type {
+		return ty
+	}
+	args := c.store.type_list_slice(d.scalar0, d.scalar1)
+	eff_args := c.fill_default_type_arguments(tp_list, args)
+	mapper := c.store.create_type_mapper(tp_list, eff_args)
+	c.alias_expand_depth++
+	res := c.instantiate_type(body, mapper)
+	c.alias_expand_depth--
+	return res
+}
+
+fn (c &Checker) should_defer_alias_inst(body mem.TypeId) bool {
+	bd := c.store.get(body)
+	if bd.kind == .conditional || bd.kind == .mapped || bd.kind == .indexed_access {
+		return true
+	}
+	if bd.kind == .type_reference && (c.store.get(bd.type0).object_flags & of_alias_target) != 0 {
+		return true
+	}
+	if (bd.flags & (tf_union | tf_intersection)) != 0 {
+		for i in 0 .. bd.scalar1 {
+			m := c.store.type_list_at(bd.scalar0 + i)
+			md := c.store.get(m)
+			if md.kind == .conditional || md.kind == .mapped || md.kind == .indexed_access
+				|| (md.kind == .type_reference && (c.store.get(md.type0).object_flags & of_alias_target) != 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) get_this_type_if_present(decl_ty mem.TypeId) ?mem.TypeId {
+	if t := c.this_types[decl_ty] {
+		return t
+	}
+	sym := c.store.get(decl_ty).symbol
+	if sym != nil_global_symbol_id && !isnil(c.shared_sym_types)
+		&& int(sym) < c.shared_sym_types.this_types.len {
+		existing := mem.TypeId(stdatomic.load_u64(&c.shared_sym_types.this_types[sym]))
+		if existing != mem.nil_type_id {
+			c.this_types[decl_ty] = existing
+			return existing
+		}
+	}
+	return none
+}
+
+fn (mut c Checker) get_or_alloc_this_type(decl_ty mem.TypeId) mem.TypeId {
+	if existing := c.get_this_type_if_present(decl_ty) {
+		return existing
+	}
+	tp_list := c.get_type_parameters_of_type(decl_ty)
+	constraint := if tp_list.len > 0 {
+		c.store.create_type_reference(decl_ty, tp_list)
+	} else {
+		decl_ty
+	}
+	sym := c.store.get(decl_ty).symbol
+	tid := c.store.alloc_raw_type(TypeData{
+		flags: tf_type_parameter
+		kind: .type_parameter
+		symbol: sym
+		type0: constraint
+		extra_u8: 4 // is_this_type
+	})
+	mut final_tid := tid
+	if sym != nil_global_symbol_id && !isnil(c.shared_sym_types)
+		&& int(sym) < c.shared_sym_types.this_types.len {
+		if !stdatomic.compare_and_swap_u64(&c.shared_sym_types.this_types[sym], 0, u64(tid)) {
+			winner := mem.TypeId(stdatomic.load_u64(&c.shared_sym_types.this_types[sym]))
+			if winner != mem.nil_type_id {
+				final_tid = winner
+			}
+		}
+	}
+	c.this_types[decl_ty] = final_tid
+	return final_tid
+}
+
+fn (mut c Checker) get_global_this_object_type(sym_id GlobalSymbolId) mem.TypeId {
+	if c.global_this_type != mem.nil_type_id {
+		return c.global_this_type
+	}
+	tid := c.store.alloc_raw_type(TypeData{
+		flags: tf_object
+		object_flags: of_anonymous
+		kind: .object
+		symbol: sym_id
+	})
+	c.global_this_type = tid
 	return tid
 }
 
@@ -1881,11 +2280,18 @@ fn (mut c Checker) evaluate_mapped_type_worker(mapped_id mem.TypeId) mem.TypeId 
 	name_ty := md.type3
 	mod_bits := md.scalar0
 
-	// Resolve source object if constraint is `keyof Source` for homomorphic modifiers
+	// Resolve source object if constraint is `keyof Source` or tracked homomorphic source
 	mut homomorphic_source := mem.nil_type_id
 	con_d := c.store.get(con_ty)
 	if con_d.kind == .index {
 		homomorphic_source = con_d.type0
+	} else if md.alias_sym != 0 {
+		homomorphic_source = mem.TypeId(md.alias_sym)
+	} else {
+		tmpl_d := c.store.get(tmpl_ty)
+		if tmpl_d.kind == .indexed_access && tmpl_d.type1 == tp_ty {
+			homomorphic_source = tmpl_d.type0
+		}
 	}
 
 	if homomorphic_source != mem.nil_type_id && !c.type_contains_type_parameter(homomorphic_source) {
@@ -2290,6 +2696,11 @@ pub fn (mut c Checker) get_index_type(ty mem.TypeId, index_flags IndexFlags) mem
 	if (f & tf_type_variable) != 0 {
 		return c.store.get_index_type_raw(ty, index_flags)
 	}
+	if c.store.kind(ty) == .type_reference
+		&& (c.store.get(c.store.get(ty).type0).object_flags & of_alias_target) != 0
+		&& c.type_contains_type_parameter(ty) {
+		return c.store.get_index_type_raw(ty, index_flags)
+	}
 	if (f & tf_union) != 0 {
 		// keyof (A | B) = (keyof A) & (keyof B)
 		members := c.get_union_members(ty)
@@ -2351,6 +2762,24 @@ pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, a
 			elems := c.store.tuple_elem_slice(od.scalar4, od.scalar1)
 			if !elems.any(it.is_rest) {
 				return c.resolve_concrete_indexed_access(obj, idx, acc)
+			}
+		}
+		if !c.type_contains_type_parameter(idx) && (c.store.flags(idx) & tf_string_literal) != 0
+			&& (c.store.flags(obj) & tf_object) != 0
+			&& (c.store.flags(obj) & tf_type_parameter) == 0 {
+			od := c.store.get(obj)
+			if od.kind != .tuple {
+				is_resolving := obj in c.resolving_members
+					|| (od.kind == .type_reference && od.type0 in c.resolving_members)
+				if !is_resolving {
+					if prop := c.get_property_of_type(obj, mem.AtomId(c.store.get(idx).scalar0)) {
+						mut ty := prop.prop_type
+						if prop.is_optional && c.strict_null_checks() {
+							ty = c.get_optional_type(ty, true)
+						}
+						return ty
+					}
+				}
 			}
 		}
 		return c.store.get_indexed_access_type_raw(obj, idx, acc)
@@ -2530,6 +2959,10 @@ fn (c &Checker) type_contains_outer_tp_depth(ty mem.TypeId, depth int) bool {
 		}
 	} else if d.kind == .string_mapping {
 		return c.type_contains_outer_tp_depth(d.type0, depth + 1)
+	} else if d.kind == .mapped {
+		return c.type_contains_outer_tp_depth(d.type2, depth + 1)
+			|| c.type_contains_outer_tp_depth(d.type1, depth + 1)
+			|| (d.type3 != mem.nil_type_id && c.type_contains_outer_tp_depth(d.type3, depth + 1))
 	}
 	return false
 }
@@ -2826,17 +3259,31 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 				asym := c.store.get(d.type0).symbol
 				sym := c.env.get_symbol(asym)
 				if sym.name == 'NoInfer' && inst_args.len >= 1 {
-					return inst_args[0]
+					if !c.type_contains_type_parameter(inst_args[0]) {
+						return inst_args[0]
+					}
+					return c.store.create_type_reference(d.type0, [inst_args[0]])
+				}
+				if sym.is_builtin {
+					if eval := c.try_evaluate_builtin_utility_type(sym.name, inst_args) {
+						return eval
+					}
 				}
 				if (sym.flags & binder.sym_type_alias) != 0 && asym !in c.resolving_declared_symbols
-					&& sym.declarations.len > 0 && c.alias_expand_depth < max_instantiation_depth
-					&& !inst_args.any(c.type_contains_type_parameter(it)) {
+					&& sym.declarations.len > 0 && c.alias_expand_depth < max_instantiation_depth {
 					d0 := sym.declarations[0]
 					tp_list := c.get_type_parameters_of_declaration_in_file(d0.file_id,
 						d0.node)
 					if tp_list.len > 0 {
 						eff_args := c.fill_default_type_arguments(tp_list, inst_args)
-						akey := hash_alias_inst(asym, eff_args)
+						if inst_args.any(c.type_contains_type_parameter(it)) {
+							body0 := c.get_declared_type_of_symbol(asym)
+							if c.should_defer_alias_inst(body0) {
+								return c.store.create_type_reference(c.get_or_alloc_alias_target(asym),
+									eff_args)
+							}
+						} else {
+							akey := hash_alias_inst(asym, eff_args)
 						if cached := lookup_alias_inst(c.alias_inst_cache, akey, asym, eff_args) {
 							return cached
 						}
@@ -2861,6 +3308,7 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 							}
 							return res_alias
 						}
+					}
 					}
 				}
 			}
@@ -2971,10 +3419,30 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 			} else {
 				mem.nil_type_id
 			}
+			mut hom_var := mem.nil_type_id
+			if d.alias_sym != 0 {
+				hom_var = mem.TypeId(d.alias_sym)
+			} else {
+				d_con := c.store.get(d.type2)
+				if d_con.kind == .index {
+					hom_var = d_con.type0
+				} else if d_con.kind == .type_parameter {
+					tp_con := c.get_constraint_of_type_parameter(d.type2)
+					if tp_con != mem.nil_type_id && c.store.get(tp_con).kind == .index {
+						hom_var = c.store.get(tp_con).type0
+					}
+				}
+			}
+			inst_hs := if hom_var != mem.nil_type_id {
+				c.instantiate_type(hom_var, mapper)
+			} else {
+				mem.nil_type_id
+			}
 			new_mapped := c.store.alloc_raw_type(TypeData{
 				flags: tf_object
 				object_flags: of_mapped
 				kind: .mapped
+				alias_sym: GlobalSymbolId(inst_hs)
 				type0: d.type0
 				type1: tmpl
 				type2: con
@@ -3092,43 +3560,135 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	seq0 := c.rules.cycle_seq
 	c.instantiation_depth++
 	sig := c.store.get_sig(sig_id)
+	orig_tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+	mut rem_tps := []mem.TypeId{cap: orig_tps.len}
+	mut tp_old := []mem.TypeId{}
+	mut tp_new := []mem.TypeId{}
+	for tp in orig_tps {
+		if c.store.map_type_param(mapper, tp) == tp {
+			tpd := c.store.get(tp)
+			mut changed := false
+			mut new_con := tpd.type0
+			mut new_def := tpd.type1
+			if tpd.type0 != mem.nil_type_id {
+				new_con = c.instantiate_type(tpd.type0, mapper)
+				if new_con != tpd.type0 {
+					changed = true
+				}
+			}
+			if tpd.type1 != mem.nil_type_id {
+				new_def = c.instantiate_type(tpd.type1, mapper)
+				if new_def != tpd.type1 {
+					changed = true
+				}
+			}
+			if changed {
+				ntp := c.store.alloc_raw_type(TypeData{
+					flags: tf_type_parameter
+					kind: .type_parameter
+					symbol: tpd.symbol
+					extra_u8: tpd.extra_u8
+				})
+				c.store.set_type_parameter_bounds(ntp, new_con, new_def)
+				rem_tps << ntp
+				tp_old << tp
+				tp_new << ntp
+			} else {
+				rem_tps << tp
+			}
+		}
+	}
+	eff_mapper := if tp_old.len > 0 {
+		c.store.combine_type_mappers(c.store.create_type_mapper(tp_old, tp_new), mapper)
+	} else {
+		mapper
+	}
 	orig_params := c.store.sig_param_slice(sig.params_start, sig.params_len)
 	mut new_params := []SignatureParam{cap: orig_params.len}
+	mut unpacked_rest_tuple := false
 	for p in orig_params {
+		inst_pty := c.instantiate_type(p.param_type, eff_mapper)
+		if p.is_rest && c.store.kind(inst_pty) == .tuple {
+			unpacked_rest_tuple = true
+			td := c.store.get(inst_pty)
+			for ei in 0 .. td.scalar1 {
+				te := c.store.tuple_elem_at(td.scalar4 + ei)
+				if te.is_rest || te.flags == elem_variadic {
+					rest_ty := if c.is_array_type(te.element_type) {
+						te.element_type
+					} else {
+						c.create_array_type(te.element_type, false)
+					}
+					new_params << SignatureParam{
+						name_atom: if te.labeled_name != mem.empty_atom_id {
+							te.labeled_name
+						} else {
+							p.name_atom
+						}
+						symbol: p.symbol
+						param_type: rest_ty
+						is_rest: true
+					}
+				} else {
+					new_params << SignatureParam{
+						name_atom: if te.labeled_name != mem.empty_atom_id {
+							te.labeled_name
+						} else {
+							p.name_atom
+						}
+						symbol: p.symbol
+						param_type: te.element_type
+						is_optional: te.is_optional
+					}
+				}
+			}
+			continue
+		}
 		new_params << SignatureParam{
 			name_atom: p.name_atom
 			symbol: p.symbol
-			param_type: c.instantiate_type(p.param_type, mapper)
+			param_type: inst_pty
 			is_optional: p.is_optional
 			is_rest: p.is_rest
 			has_init: p.has_init
 		}
 	}
 	ps, pl := c.store.sig_params.alloc_slice(new_params)
-	ret := c.instantiate_type(sig.resolved_ret_type, mapper)
+	ret := c.instantiate_type(sig.resolved_ret_type, eff_mapper)
 	this_t := if sig.this_param_type != mem.nil_type_id {
-		c.instantiate_type(sig.this_param_type, mapper)
+		c.instantiate_type(sig.this_param_type, eff_mapper)
 	} else {
 		mem.nil_type_id
 	}
 	c.instantiation_depth--
 	mut pred := sig.predicate
 	if sig.has_type_predicate && pred.target_type != mem.nil_type_id {
-		pred.target_type = c.instantiate_type(pred.target_type, mapper)
+		pred.target_type = c.instantiate_type(pred.target_type, eff_mapper)
 	}
-	orig_tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-	mut rem_tps := []mem.TypeId{cap: orig_tps.len}
-	for tp in orig_tps {
-		if c.store.map_type_param(mapper, tp) == tp {
-			rem_tps << tp
+	mut new_min := sig.min_arg_count
+	mut new_flags := sig.flags
+	if unpacked_rest_tuple {
+		new_min = 0
+		mut has_rest_now := false
+		for np in new_params {
+			if np.is_rest {
+				has_rest_now = true
+			} else if !np.is_optional && !np.has_init {
+				new_min++
+			}
+		}
+		if has_rest_now {
+			new_flags |= sig_has_rest_parameter
+		} else {
+			new_flags &= ~sig_has_rest_parameter
 		}
 	}
 	new_ts, new_tl := c.store.alloc_type_list(rem_tps)
 	res_sig := c.store.alloc_signature(SignatureData{
-		flags: sig.flags
+		flags: new_flags
 		kind: sig.kind
 		has_type_predicate: sig.has_type_predicate
-		min_arg_count: sig.min_arg_count
+		min_arg_count: new_min
 		file_id: sig.file_id
 		decl_node: sig.decl_node
 		type_params_start: new_ts
@@ -3140,7 +3700,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		resolved_ret_type: ret
 		predicate: pred
 		target: sig_id
-		mapper: mapper
+		mapper: eff_mapper
 	})
 	mut final_sig := res_sig
 	if c.store.shared && c.rules.cycle_seq == seq0 {
@@ -3232,6 +3792,13 @@ fn (mut c Checker) is_function_object_type(ty mem.TypeId) bool {
 // ============================================================================
 
 fn (mut c Checker) try_evaluate_builtin_utility_type(name string, targs []mem.TypeId) ?mem.TypeId {
+	if name !in ['NoInfer', 'Awaited', 'Uppercase', 'Lowercase', 'Capitalize', 'Uncapitalize'] {
+		for ta in targs {
+			if c.type_contains_type_parameter(ta) {
+				return none
+			}
+		}
+	}
 	match name {
 		'Partial' {
 			if targs.len >= 1 {
@@ -4219,6 +4786,27 @@ pub fn (mut c Checker) type_to_string(ty mem.TypeId) string {
 	return c.type_to_string_depth(ty, 0)
 }
 
+fn (c &Checker) format_symbol_display_name(sym_id GlobalSymbolId) string {
+	sym := c.env.get_symbol(sym_id)
+	name := sym.name
+	if name == '' || !name.starts_with(binder.internal_symbol_name_prefix) {
+		return name
+	}
+	if name == binder.internal_symbol_name_class {
+		return '(Anonymous class)'
+	}
+	if name == binder.internal_symbol_name_function {
+		return '(Anonymous function)'
+	}
+	if name == binder.internal_symbol_name_type {
+		return '(Anonymous type)'
+	}
+	if name == binder.internal_symbol_name_object {
+		return '{}'
+	}
+	return binder.escape_internal_symbol_name(name)
+}
+
 fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 	if ty == mem.nil_type_id || depth > 5 {
 		return 'any'
@@ -4250,7 +4838,7 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 				.big_int { '${c.atom_text(mem.AtomId(d.scalar0))}n' }
 				.enum_literal {
 					if d.symbol != nil_global_symbol_id {
-						c.env.get_symbol(d.symbol).name
+						c.format_symbol_display_name(d.symbol)
 					} else {
 						'enum'
 					}
@@ -4262,8 +4850,11 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 			return 'unique symbol'
 		}
 		.type_parameter {
+			if (d.extra_u8 & 4) != 0 {
+				return 'this'
+			}
 			if d.symbol != nil_global_symbol_id {
-				return c.env.get_symbol(d.symbol).name
+				return c.format_symbol_display_name(d.symbol)
 			}
 			return 'T'
 		}
@@ -4329,7 +4920,7 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 		}
 		.type_reference {
 			tname := if d.type0 != mem.nil_type_id && c.store.get(d.type0).symbol != nil_global_symbol_id {
-				c.env.get_symbol(c.store.get(d.type0).symbol).name
+				c.format_symbol_display_name(c.store.get(d.type0).symbol)
 			} else {
 				'Array'
 			}
@@ -4351,7 +4942,7 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 		}
 		.interface {
 			if d.symbol != nil_global_symbol_id {
-				return c.env.get_symbol(d.symbol).name
+				return c.format_symbol_display_name(d.symbol)
 			}
 			return 'interface'
 		}

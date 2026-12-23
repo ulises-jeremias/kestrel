@@ -102,6 +102,7 @@ mut:
 	error_node          mem.NodeId
 	error_node_override mem.NodeId
 	in_signature        bool
+	skip_weak_and_excess bool
 }
 
 @[inline]
@@ -148,6 +149,7 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.error_node = error_node
 	s.error_node_override = mem.nil_node_id
 	s.in_signature = false
+	s.skip_weak_and_excess = false
 }
 
 fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, mut c Checker, cache_idx int) {
@@ -836,6 +838,20 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			return c.relate_types(source, resolved, mut state)
 		}
 	}
+	if sd.kind == .type_reference && (c.store.get(sd.type0).object_flags & of_alias_target) != 0
+		&& !(td.kind == .type_reference && sd.type0 == td.type0) {
+		exp := c.expand_deferred_alias_type_ref(source)
+		if exp != source && exp != mem.nil_type_id {
+			return c.relate_types(exp, target, mut state)
+		}
+	}
+	if td.kind == .type_reference && (c.store.get(td.type0).object_flags & of_alias_target) != 0
+		&& !(sd.kind == .type_reference && sd.type0 == td.type0) {
+		exp := c.expand_deferred_alias_type_ref(target)
+		if exp != target && exp != mem.nil_type_id {
+			return c.relate_types(source, exp, mut state)
+		}
+	}
 
 	// 2. Union source: every member of source must be related to target
 	if (sf & tf_union) != 0 {
@@ -878,17 +894,36 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 4. Intersection target: source must be related to EVERY member of target
 	if (tf & tf_intersection) != 0 {
+		mut has_complex_member := false
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if (c.store.flags(m) & (tf_union | tf_type_parameter | tf_conditional | tf_indexed_access | tf_any | tf_unknown)) != 0 {
+				has_complex_member = true
+				break
+			}
+		}
+		if !state.skip_weak_and_excess && (sf & tf_object) != 0 && !has_complex_member {
+			sm := c.resolve_structured_type_members(source)
+			tm := c.resolve_structured_type_members(target)
+			if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, mut state) {
+				return .false_
+			}
+		}
+		saved_skip := state.skip_weak_and_excess
 		mut all_ok := Ternary.true_
 		for i in 0 .. td.scalar1 {
+			state.skip_weak_and_excess = true
 			m := c.store.type_list_at(td.scalar0 + i)
 			r := c.relate_types(source, m, mut state)
 			if r == .false_ {
+				state.skip_weak_and_excess = saved_skip
 				return .false_
 			}
 			if r == .maybe {
 				all_ok = .maybe
 			}
 		}
+		state.skip_weak_and_excess = saved_skip
 		return all_ok
 	}
 
@@ -1079,7 +1114,17 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	}
 
 	if sd.kind == .type_parameter {
-		if td.kind == .type_parameter && sd.symbol == td.symbol {
+		if td.kind == .type_parameter && (sd.symbol == td.symbol || ((sd.extra_u8 & 4) != 0 && (td.extra_u8 & 4) != 0)) {
+			if sd.symbol == td.symbol && sd.type0 == td.type0 {
+				return .true_
+			}
+			if (sd.extra_u8 & 4) != 0 && (td.extra_u8 & 4) != 0 {
+				s_con := c.get_constraint_of_type_parameter(source)
+				t_con := c.get_constraint_of_type_parameter(target)
+				if s_con != mem.nil_type_id && t_con != mem.nil_type_id {
+					return c.relate_types(s_con, t_con, mut state)
+				}
+			}
 			return .true_
 		}
 		constraint := c.get_constraint_of_type_parameter(source)
@@ -1145,8 +1190,12 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			s_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
 			t_args := c.store.type_list_slice(td.scalar0, td.scalar1)
 			if s_args.len == t_args.len {
-				if c.relate_same_target_type_args(sd.type0, s_args, t_args, mut state) == .true_ {
+				vr := c.relate_same_target_type_args(sd.type0, s_args, t_args, mut state)
+				if vr == .true_ {
 					return .true_
+				}
+				if vr == .false_ && state.kind != .comparable {
+					return .false_
 				}
 			}
 		}
@@ -1307,25 +1356,9 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 	return .true_
 }
 
-fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId, mut state RelationState) Ternary {
-	sm := c.resolve_structured_type_members(source)
-	tm := c.resolve_structured_type_members(target)
-
+fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target mem.TypeId, sd &TypeData, sm &ResolvedMembers, tm &ResolvedMembers, mut state RelationState) bool {
 	// 1. Weak type detection (TS2559): target has properties, all optional, no signatures/indices,
 	//    and source has properties with ZERO overlap.
-	sd := c.store.get(source)
-	td := c.store.get(target)
-	// Unwrap transparent NoInfer<T> wrapper during type relations
-	if sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
-		&& c.store.get(sd.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol(c.store.get(sd.type0).symbol).name == 'NoInfer' {
-		return c.relate_types(c.store.type_list_at(sd.scalar0), target, mut state)
-	}
-	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
-		&& c.store.get(td.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol(c.store.get(td.type0).symbol).name == 'NoInfer' {
-		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
-	}
 	if tm.props_len > 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0 {
 		mut all_opt := true
 		for ti in 0 .. tm.props_len {
@@ -1348,7 +1381,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					state.error_code = 2559
 					state.error_args = [c.type_to_string(source), c.type_to_string(target)]
 				}
-				return .false_
+				return false
 			}
 		}
 	}
@@ -1365,8 +1398,63 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 						state.error_node_override = sp.decl_node
 					}
 				}
+				return false
+			}
+		}
+	}
+	return true
+}
+
+fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId, mut state RelationState) Ternary {
+	if c.is_global_this_type(source) {
+		tm_gt := c.resolve_structured_type_members(target)
+		for i in 0 .. tm_gt.props_len {
+			tp := c.store.prop_at(tm_gt.props_start + i)
+			if sp := c.get_property_of_type(source, tp.name_atom) {
+				r := c.relate_types(sp.prop_type, tp.prop_type, mut state)
+				if r == .false_ {
+					return .false_
+				}
+			} else if !tp.is_optional {
 				return .false_
 			}
+		}
+		if tm_gt.call_sigs_len > 0 || tm_gt.ctor_sigs_len > 0 {
+			return .false_
+		}
+		return .true_
+	}
+	sm := c.resolve_structured_type_members(source)
+	tm := c.resolve_structured_type_members(target)
+
+	// 1. Weak type detection (TS2559): target has properties, all optional, no signatures/indices,
+	//    and source has properties with ZERO overlap.
+	sd := c.store.get(source)
+	td := c.store.get(target)
+	// Unwrap transparent NoInfer<T> wrapper during type relations
+	if sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
+		&& c.store.get(sd.type0).symbol != nil_global_symbol_id
+		&& c.env.get_symbol(c.store.get(sd.type0).symbol).name == 'NoInfer' {
+		return c.relate_types(c.store.type_list_at(sd.scalar0), target, mut state)
+	}
+	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
+		&& c.store.get(td.type0).symbol != nil_global_symbol_id
+		&& c.env.get_symbol(c.store.get(td.type0).symbol).name == 'NoInfer' {
+		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
+	}
+	if !state.skip_weak_and_excess {
+		if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, mut state) {
+			return .false_
+		}
+	}
+	// Reset skip_weak_and_excess for nested property relations
+	state.skip_weak_and_excess = false
+
+	// Any callable or constructable object (including class constructors) is assignable to `Function`
+	if td.symbol != nil_global_symbol_id && (sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0) {
+		fn_gid := c.env.lookup_global('Function')
+		if fn_gid != nil_global_symbol_id && td.symbol == fn_gid {
+			return .true_
 		}
 	}
 
@@ -1458,7 +1546,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			// Fresh object literal / interface without explicit index signature:
 			// in TS, anonymous object types satisfy index signature if all their properties do;
 			// interfaces without index signature fail `TS2322` ("Index signature for type '...' is missing in type '...'").
-			if (sd.object_flags & of_interface) != 0 || (sd.object_flags & of_class) != 0 {
+			if (sd.object_flags & of_interface) != 0 && (sd.object_flags & of_class) == 0 {
 				return .false_
 			}
 			for si in 0 .. sm.props_len {
@@ -1605,7 +1693,8 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 		return .false_
 	}
 
-	strict_fn := c.strict_function_types()
+	strict_fn := c.strict_function_types() && (eff_ssig.flags & sig_is_method) == 0
+		&& (tsig.flags & sig_is_method) == 0
 	s_has_rest := eff_ssig.params_len > 0 && c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
 
 	// Parameter-by-parameter check

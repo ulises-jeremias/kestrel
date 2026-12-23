@@ -193,6 +193,12 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			return
 		}
 	}
+	if td.kind == .type_reference && td.type0 != mem.nil_type_id
+		&& c.store.get(td.type0).symbol != nil_global_symbol_id {
+		if c.env.get_symbol(c.store.get(td.type0).symbol).name == 'NoInfer' {
+			return
+		}
+	}
 	if td.kind == .type_parameter {
 		idx := ctx.find_param_index(target)
 		if idx >= 0 && !ctx.inferences[idx].is_fixed {
@@ -276,6 +282,14 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		return
 	}
 
+	if (sd.flags & tf_intersection) != 0 {
+		for si in 0 .. sd.scalar1 {
+			sm := c.store.type_list_at(sd.scalar0 + si)
+			c.infer_types(mut ctx, sm, target, contravariant, depth + 1)
+		}
+		return
+	}
+
 	// Tuple to Tuple / Array inference
 	if sd.kind == .tuple && td.kind == .tuple {
 		for i in 0 .. int(td.scalar1) {
@@ -323,6 +337,14 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 			return
 		}
+		if (c.is_array_type(source) || c.is_iterable_like_type_ref(source))
+			&& (c.is_array_type(target) || c.is_iterable_like_type_ref(target)) {
+			if sd.scalar1 >= 1 && td.scalar1 >= 1 {
+				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0), c.store.type_list_at(td.scalar0),
+					contravariant, depth + 1)
+				return
+			}
+		}
 	}
 
 	// Template literal inference (e.g., `hello_${T}` matched against `'hello_world'`)
@@ -357,12 +379,19 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				if !c.ctx_has_type_param(mut ctx, t_ix.value_type) {
 					continue
 				}
+				is_num_idx := (c.store.flags(t_ix.key_type) & tf_number) != 0
 				for si in 0 .. sm.props_len {
 					sp := c.store.prop_at(sm.props_start + si)
+					if is_num_idx && !is_numeric_prop_atom(c.atom_text(sp.name_atom)) {
+						continue
+					}
 					c.infer_types(mut ctx, sp.prop_type, t_ix.value_type, contravariant, depth + 1)
 				}
 				for si in 0 .. sm.indices_len {
 					s_ix := c.store.index_at(sm.indices_start + si)
+					if is_num_idx && (c.store.flags(s_ix.key_type) & tf_number) == 0 {
+						continue
+					}
 					c.infer_types(mut ctx, s_ix.value_type, t_ix.value_type, contravariant, depth + 1)
 				}
 			}
@@ -403,6 +432,18 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 		}
 	}
+}
+
+fn is_numeric_prop_atom(s string) bool {
+	if s.len == 0 {
+		return false
+	}
+	for ch in s {
+		if ch < `0` || ch > `9` {
+			return false
+		}
+	}
+	return true
 }
 
 fn (c &Checker) same_target_symbol(a mem.TypeId, b mem.TypeId) bool {
@@ -1018,6 +1059,13 @@ fn (mut c Checker) check_expression_for_call(expr mem.NodeId, contextual mem.Typ
 }
 
 fn (c &Checker) is_context_sensitive_expr(node mem.NodeId) bool {
+	return c.is_context_sensitive_expr_depth(node, 0)
+}
+
+fn (c &Checker) is_context_sensitive_expr_depth(node mem.NodeId, depth int) bool {
+	if node == mem.nil_node_id || depth > 6 {
+		return false
+	}
 	k := c.sf.kind(node)
 	if k == .arrow_function || k == .function_expression {
 		params := c.sf.tree.list_slice(c.sf.tree.parameters_of(node))
@@ -1029,7 +1077,47 @@ fn (c &Checker) is_context_sensitive_expr(node mem.NodeId) bool {
 		return c.sf.tree.type_of(node) == mem.nil_node_id
 	}
 	if k == .parenthesized_expression {
-		return c.is_context_sensitive_expr(c.sf.tree.expression_of(node))
+		return c.is_context_sensitive_expr_depth(c.sf.tree.expression_of(node), depth + 1)
+	}
+	if k == .object_literal_expression {
+		for p in c.sf.tree.list_slice(c.sf.tree.properties_of(node)) {
+			pk := c.sf.kind(p)
+			if pk == .property_assignment {
+				if c.is_context_sensitive_expr_depth(c.sf.tree.initializer_of(p), depth + 1) {
+					return true
+				}
+			} else if pk == .spread_assignment {
+				if c.is_context_sensitive_expr_depth(c.sf.tree.expression_of(p), depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if k == .array_literal_expression {
+		for el in c.sf.tree.list_slice(c.sf.tree.elements_of(node)) {
+			if c.is_context_sensitive_expr_depth(el, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if k == .conditional_expression {
+		return c.is_context_sensitive_expr_depth(c.sf.tree.get_node_field_row(node,
+			&ast.slot_when_true), depth + 1)
+			|| c.is_context_sensitive_expr_depth(c.sf.tree.get_node_field_row(node,
+			&ast.slot_when_false), depth + 1)
+	}
+	if k == .call_expression {
+		cv := c.sf.tree.as_call_expr(node)
+		if c.sf.tree.list_slice(cv.type_arguments).len == 0 {
+			for arg in c.sf.tree.list_slice(cv.arguments) {
+				if c.is_context_sensitive_expr_depth(arg, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -1040,6 +1128,9 @@ fn (c &Checker) is_context_sensitive_for_call_cache(node mem.NodeId) bool {
 		|| k == .array_literal_expression || k == .spread_element
 		|| k == .conditional_expression {
 		return true
+	}
+	if k == .call_expression {
+		return c.is_context_sensitive_expr(node)
 	}
 	if k == .parenthesized_expression {
 		return c.is_context_sensitive_for_call_cache(c.sf.tree.expression_of(node))
@@ -1091,6 +1182,16 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 		.satisfies_expression, .type_assertion_expression, .as_expression {
 			t_node := c.sf.tree.type_of(parent)
 			if t_node != mem.nil_node_id {
+				if c.sf.kind(t_node) == .const_keyword {
+					return mem.nil_type_id
+				}
+				if c.sf.kind(t_node) == .type_reference {
+					tn := c.sf.tree.get_node_field_row(t_node, &ast.slot_type_name)
+					if c.sf.kind(tn) == .const_keyword
+						|| (c.sf.kind(tn) == .identifier && c.sf.tree.identifier_text(tn) == 'const') {
+						return mem.nil_type_id
+					}
+				}
 				return c.get_type_from_type_node(t_node)
 			}
 		}

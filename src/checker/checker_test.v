@@ -297,3 +297,54 @@ export function add(a: number, b?: number): number { return a; }
 	sf.free()
 	atoms.free()
 }
+
+fn test_wave5_probe_repros() {
+	opts := default_strict_opts()
+	atoms := mem.new_atom_table()
+	specs := [
+		['globals.d.ts', 'declare var process: NodeJS.Process;\ndeclare namespace NodeJS { interface Process { pid: number } }\ndeclare module "url" { export class URL {} }'],
+		['process.d.ts', 'declare module "process" {\n  import { URL } from "url";\n  global {\n    var process: NodeJS.Process;\n    namespace NodeJS {\n      interface Process { env: Record<string, string>; }\n    }\n  }\n}'],
+		['buffer.d.ts', 'declare module "buffer" {\n  export type X = 1;\n  global {\n    interface Buffer { a: number }\n    var Buffer: { from(): Buffer };\n  }\n}'],
+		['module.d.ts', 'declare module "module" {\n  import { URL } from "url";\n  global {\n    var __dirname: string;\n  }\n}'],
+		['config.d.ts', 'interface JestAssertion<R, T = unknown> { toBe(expected: any): R; }\ntype VitestAssertion<A, R, T = unknown> = { [K in keyof A]: A[K] extends Date ? Assertion<R, T> : A[K] };\ninterface Assertion<R = void, T = unknown> extends VitestAssertion<Date, R, T>, JestAssertion<R, T> {}\ninterface ExpectStatic { <T>(actual: T): Assertion<void, T>; }\ndeclare const expect: ExpectStatic;\nexport { Assertion as a3, ExpectStatic as E, expect };'],
+		['index.d.ts', 'export { a3 as Assertion, expect } from "./config.d.ts";'],
+		['task-utils.d.ts', 'import "./index.d.ts";\ndeclare module "./index.d.ts" { interface Assertion<R, T> { matchSnapshot(): R; } }'],
+		['qb.ts', 'import { SelectQueryBuilder } from "./sqb";\nexport abstract class QueryBuilder<E> {\n  readonly expressionMap: { limit?: number } = {};\n  sub(): SelectQueryBuilder<any> { return new SelectQueryBuilder<any>(); }\n}'],
+		['sqb.ts', 'import { QueryBuilder } from "./qb";\nexport class SelectQueryBuilder<E> extends QueryBuilder<E> {\n  getLimit() { return this.expressionMap.limit; }\n}'],
+		['app.ts', 'import { expect } from "./index.d.ts";\nconst p = process.env;\nconst b = Buffer.from();\nconst d = __dirname;\nexpect("hi").toBe("hi");\nexpect("hi").matchSnapshot();'],
+	]
+	mut sfs := []&ast.SourceFileData{}
+	mut bfs := []&binder.BoundFile{}
+	for i, sp in specs {
+		sk := ast.script_kind_from_file_name(sp[0])
+		mut sf_ptr := &ast.SourceFileData{}
+		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: sp[0]
+			path: sp[0]
+		}, sp[1], sk, atoms, unsafe { nil })
+		unsafe {
+			*sf_ptr = sf
+		}
+		sf_ptr.file_id = mem.FileId(i + 1)
+		bf := binder.bind_source_file(sf_ptr, opts)
+		mut bf_ptr := &binder.BoundFile{}
+		unsafe {
+			*bf_ptr = bf
+		}
+		sfs << sf_ptr
+		bfs << bf_ptr
+	}
+	res := check_program(sfs, bfs, opts, map[u64]mem.FileId{}, unsafe { nil })
+	mut msgs := []string{}
+	for d in res.diagnostics {
+		if !d.file_name.ends_with('.d.ts') || d.file_name in ['process.d.ts', 'buffer.d.ts', 'module.d.ts'] {
+			msgs << '${d.file_name}:${d.code}: ${d.message}'
+		}
+	}
+	assert msgs.len == 0, msgs.join(' | ')
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	atoms.free()
+}

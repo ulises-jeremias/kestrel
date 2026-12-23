@@ -147,8 +147,38 @@ fn (mut c Checker) get_type_at_flow_node(flow_id mem.FlowId, mut state FlowAnaly
 	if cached := state.visited[u32(flow_id)] {
 		return cached
 	}
-	// Break cycles at loop labels by returning declared_type/initial_type temporarily
-	state.visited[u32(flow_id)] = state.declared_type
+	fn_data := c.bf.get_flow(flow_id)
+	if (fn_data.flags & binder.flow_loop_label) != 0 && fn_data.antecedents.len > 0 {
+		// Evaluate pre-loop antecedent first so narrowed variables do not widen back to declared_type
+		// when never reassigned inside the loop body.
+		state.visited[u32(flow_id)] = c.store.never_type
+		state.depth++
+		entry_ty := c.get_type_at_flow_node(fn_data.antecedents[0], mut state)
+		state.visited[u32(flow_id)] = entry_ty
+		mut parts := []mem.TypeId{cap: fn_data.antecedents.len}
+		if (c.store.flags(entry_ty) & tf_never) == 0 {
+			parts << entry_ty
+		}
+		for i := 1; i < fn_data.antecedents.len; i++ {
+			t := c.get_type_at_flow_node(fn_data.antecedents[i], mut state)
+			if (c.store.flags(t) & tf_never) == 0 {
+				parts << t
+			}
+		}
+		state.depth--
+		res := if parts.len == 0 {
+			c.store.never_type
+		} else if parts.len == 1 {
+			parts[0]
+		} else {
+			c.get_union_type(parts)
+		}
+		state.visited[u32(flow_id)] = res
+		return res
+	}
+	// Break cycles at non-loop labels with never_type (lattice bottom) so back-edges do not widen
+	// narrowed references back to declared_type.
+	state.visited[u32(flow_id)] = c.store.never_type
 	state.depth++
 	res := c.get_type_at_flow_node_worker(flow_id, mut state)
 	state.depth--
@@ -1057,7 +1087,22 @@ fn (c &Checker) is_variable_requiring_definite_assignment(sym_id GlobalSymbolId,
 	if c.sf.pos(ref) < c.sf.pos(decl) {
 		return false
 	}
+	if c.get_var_assign_container(ref) != c.get_var_assign_container(decl) {
+		return false
+	}
 	return true
+}
+
+fn (c &Checker) get_var_assign_container(node mem.NodeId) mem.NodeId {
+	mut cur := c.sf.tree.parent(node)
+	for cur != mem.nil_node_id {
+		k := c.sf.kind(cur)
+		if ast.is_function_like_kind(k) || k == .class_static_block_declaration || k == .source_file {
+			return cur
+		}
+		cur = c.sf.tree.parent(cur)
+	}
+	return mem.nil_node_id
 }
 
 fn (c &Checker) is_definitely_assigned_at_flow(flow_id mem.FlowId, sym_id GlobalSymbolId, mut seen map[u32]bool, depth int) bool {

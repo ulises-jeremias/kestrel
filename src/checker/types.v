@@ -114,6 +114,7 @@ pub const of_is_narrowing_type = ObjectFlags(1) << 25
 pub const of_members_resolved = ObjectFlags(1) << 26
 pub const of_is_readonly = ObjectFlags(1) << 27
 pub const of_from_type_node = ObjectFlags(1) << 28
+pub const of_alias_target = ObjectFlags(1) << 29
 
 pub const of_class_or_interface = of_class | of_interface
 pub const of_requires_widening = of_contains_widening_type | of_contains_spread
@@ -196,7 +197,8 @@ pub const sig_is_outer_call_chain = SignatureFlags(1) << 4
 pub const sig_is_untped_signature_in_chain = SignatureFlags(1) << 5
 pub const sig_is_non_inferrable = SignatureFlags(1) << 6
 pub const sig_is_signature_candidate_for_overload_failure = SignatureFlags(1) << 7
-pub const sig_propagating_flags = sig_has_rest_parameter | sig_has_literal_types | sig_abstract | sig_is_signature_candidate_for_overload_failure
+pub const sig_is_method = SignatureFlags(1) << 8
+pub const sig_propagating_flags = sig_has_rest_parameter | sig_has_literal_types | sig_abstract | sig_is_signature_candidate_for_overload_failure | sig_is_method
 
 pub enum IndexKind as u8 {
 	string = 0

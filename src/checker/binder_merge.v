@@ -53,6 +53,7 @@ pub mut:
 	module_symbols          []GlobalSymbolId // per file_idx: module GlobalSymbolId
 	resolved_imports        map[u64]mem.FileId // (u64(file_id) << 32) | u64(specifier_or_import_node) -> target FileId
 	resolved_import_specs   map[u64]mem.FileId // (u64(file_id) << 32) | u64(spec_atom) -> target FileId
+	bare_spec_to_fid        map[string]mem.FileId // bare module specifier -> first resolved target FileId
 	merge_diagnostics       []diag.Diagnostic
 	total_identifiers       u64
 }
@@ -90,8 +91,6 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		env.local_to_global[i] = mem.new_flat_map_u32(est_syms)
 	}
 
-	env.merge_all_files()
-	env.register_builtin_globals()
 	for k, dst_fid in resolved_imports {
 		src_fid := mem.FileId(k >> 32)
 		nid := mem.NodeId(u32(k))
@@ -106,9 +105,15 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 			clean := strip_quotes(raw_spec)
 			if clean != '' {
 				env.resolved_import_specs[(u64(src_fid) << 32) | u64(env.intern_atom(clean))] = dst_fid
+				if !clean.starts_with('.') && !clean.starts_with('/') && clean !in env.bare_spec_to_fid {
+					env.bare_spec_to_fid[clean] = dst_fid
+				}
 			}
 		}
 	}
+
+	env.merge_all_files()
+	env.register_builtin_globals()
 	return env
 }
 
@@ -195,6 +200,38 @@ pub fn (env &ProgramEnv) lookup_ambient_module(name string) GlobalSymbolId {
 		}
 	}
 	return nil_global_symbol_id
+}
+
+fn is_global_aug_node(sf &ast.SourceFileData, node mem.NodeId) bool {
+	if sf.kind(node) != .module_declaration {
+		return false
+	}
+	if binder.is_global_scope_augmentation(sf, node) {
+		return true
+	}
+	name := sf.tree.name_of(node)
+	if sf.kind(name) == .identifier && sf.tree.identifier_text(name) == 'global' {
+		npos := int(sf.pos(node))
+		name_pos := int(sf.pos(name))
+		if name_pos == npos {
+			return true
+		}
+		if npos >= 0 && name_pos > npos && name_pos <= sf.text.len {
+			mut i := name_pos - 1
+			for i >= npos
+				&& (sf.text[i] == ` ` || sf.text[i] == `\t` || sf.text[i] == `\n` || sf.text[i] == `\r`) {
+				i--
+			}
+			if i >= npos + 8 && sf.text[i - 8..i + 1] == 'namespace' {
+				return false
+			}
+			if i >= npos + 5 && sf.text[i - 5..i + 1] == 'module' {
+				return false
+			}
+			return true
+		}
+	}
+	return false
 }
 
 fn strip_quotes(s string) string {
@@ -336,23 +373,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 			if binder.is_global_scope_augmentation(sf, am.node) {
 				if am.symbol != mem.nil_symbol_id {
 					agid := env.get_global_id(fid, am.symbol)
-					// Exported declarations inside `declare global { ... }` merge into globals
-					exp_keys := env.symbols[agid].exports.keys()
-					for ek in exp_keys {
-						target_gid := env.symbols[agid].exports[ek]
-						env.merge_into_global_symbol(ek, target_gid, f_idx)
-					}
-					// Also check block locals if any
-					blocals := bf.locals_of(sf.tree.body_of(am.node))
-					if blocals != binder.nil_symbol_table_id {
-						for bk in bf.symbol_tables.keys(blocals) {
-							bsym := bf.symbol_tables.get(blocals, bk)
-							if bsym != mem.nil_symbol_id {
-								bgid := env.get_global_id(fid, bsym)
-								env.merge_into_global(f_idx, bsym, bk, bgid)
-							}
-						}
-					}
+					env.merge_global_augmentation_block(f_idx, sf, bf, am.node, agid)
 				}
 			} else {
 				clean := strip_quotes(am.name)
@@ -364,12 +385,52 @@ fn (mut env ProgramEnv) merge_all_files() {
 					} else {
 						env.ambient_modules[clean] = agid
 					}
-					// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`)
-					glob_atom := env.intern_atom('global')
-					if g_sym := env.symbols[agid].exports[glob_atom] {
-						for ek in env.symbols[g_sym].exports.keys() {
-							env.merge_into_global_symbol(ek, env.symbols[g_sym].exports[ek],
-								f_idx)
+					// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`, `buffer.d.ts`, `module.d.ts`)
+					mut seen_global_nodes := map[u32]bool{}
+					for g_name in ['global', binder.internal_symbol_name_global] {
+						glob_atom := env.intern_atom(g_name)
+						if g_sym := env.symbols[agid].exports[glob_atom] {
+							g_node := if env.symbols[g_sym].declarations.len > 0 {
+								env.symbols[g_sym].declarations[0].node
+							} else {
+								mem.nil_node_id
+							}
+							if g_node != mem.nil_node_id {
+								seen_global_nodes[u32(g_node)] = true
+							}
+							env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
+						}
+					}
+					am_body := sf.tree.body_of(am.node)
+					if am_body != mem.nil_node_id {
+						for st in sf.tree.list_slice(sf.tree.statements_of(am_body)) {
+							if u32(st) !in seen_global_nodes && sf.kind(st) == .module_declaration
+								&& is_global_aug_node(sf, st) {
+								st_lsym := bf.symbol_of(st)
+								if st_lsym != mem.nil_symbol_id {
+									st_gid := env.get_global_id(fid, st_lsym)
+									if st_gid != nil_global_symbol_id {
+										seen_global_nodes[u32(st)] = true
+										env.merge_global_augmentation_block(f_idx, sf, bf,
+											st, st_gid)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Also merge top-level `declare global` blocks in script files (not listed in bf.ambient_modules)
+		if !bf.is_effective_external_module(&env.options) && !bf.is_external_module() {
+			for st in sf.statement_nodes() {
+				if sf.kind(st) == .module_declaration && is_global_aug_node(sf, st) {
+					st_lsym := bf.symbol_of(st)
+					if st_lsym != mem.nil_symbol_id {
+						st_gid := env.get_global_id(fid, st_lsym)
+						if st_gid != nil_global_symbol_id {
+							env.merge_global_augmentation_block(f_idx, sf, bf, st, st_gid)
 						}
 					}
 				}
@@ -405,13 +466,16 @@ fn (mut env ProgramEnv) merge_all_files() {
 			if aug_gid == nil_global_symbol_id {
 				continue
 			}
-			if binder.is_global_scope_augmentation(sf, aug_node) {
-				for ek in env.symbols[aug_gid].exports.keys() {
-					env.merge_into_global_symbol(ek, env.symbols[aug_gid].exports[ek], f_idx)
-				}
+			if is_global_aug_node(sf, aug_node) {
+				env.merge_global_augmentation_block(f_idx, sf, bf, aug_node, aug_gid)
 				continue
 			}
-			target_fid := env.resolve_module_specifier(sf.file_id, mod_name)
+			mut target_fid := env.resolve_import_node(sf.file_id, name_node, mod_name)
+			if target_fid == mem.nil_file_id && !mod_name.starts_with('.') && !mod_name.starts_with('/') {
+				if bf_fid := env.bare_spec_to_fid[mod_name] {
+					target_fid = bf_fid
+				}
+			}
 			if target_fid != mem.nil_file_id {
 				t_idx := env.file_index(target_fid)
 				if t_idx >= 0 && env.module_symbols[t_idx] != nil_global_symbol_id {
@@ -421,6 +485,52 @@ fn (mut env ProgramEnv) merge_all_files() {
 			}
 			if existing := env.ambient_modules[mod_name] {
 				env.merge_symbol_data(existing, aug_gid, false)
+			}
+		}
+	}
+}
+
+fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId) {
+	if agid == nil_global_symbol_id {
+		return
+	}
+	for ek in env.symbols[agid].exports.keys() {
+		if !isnil(env.atoms) {
+			mut a := unsafe { env.atoms }
+			ename := a.text(ek)
+			if ename == '' || ename == 'export=' || ename[0] == 0xfe {
+				continue
+			}
+		}
+		env.merge_into_global_symbol(ek, env.symbols[agid].exports[ek], f_idx)
+	}
+	for mk in env.symbols[agid].members.keys() {
+		if !isnil(env.atoms) {
+			mut a := unsafe { env.atoms }
+			mname := a.text(mk)
+			if mname == '' || mname == 'export=' || mname[0] == 0xfe {
+				continue
+			}
+		}
+		env.merge_into_global_symbol(mk, env.symbols[agid].members[mk], f_idx)
+	}
+	if aug_node != mem.nil_node_id {
+		for tbl in [bf.locals_of(aug_node), bf.locals_of(sf.tree.body_of(aug_node))] {
+			if tbl != binder.nil_symbol_table_id {
+				for bk in bf.symbol_tables.keys(tbl) {
+					if !isnil(env.atoms) {
+						mut a := unsafe { env.atoms }
+						bname := a.text(bk)
+						if bname == '' || bname == 'export=' || bname[0] == 0xfe {
+							continue
+						}
+					}
+					bsym := bf.symbol_tables.get(tbl, bk)
+					if bsym != mem.nil_symbol_id {
+						bgid := env.get_global_id(sf.file_id, bsym)
+						env.merge_into_global(f_idx, bsym, bk, bgid)
+					}
+				}
 			}
 		}
 	}
@@ -553,12 +663,152 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 	for ek, ev in env.symbols[src].exports {
 		if existing_e := env.symbols[dst].exports[ek] {
 			if existing_e != ev {
+				// If existing export is a re-export alias (`export { a as Assertion }`), resolve to target before merging interface augmentations
+				if (env.symbols[existing_e].flags & binder.sym_alias) != 0
+					&& (env.symbols[ev].flags & binder.sym_alias) == 0 {
+					resolved_e := env.follow_reexport_alias(existing_e)
+					if resolved_e != nil_global_symbol_id && resolved_e != existing_e {
+						env.merge_symbol_data(resolved_e, ev, is_global)
+						continue
+					}
+				}
 				env.merge_symbol_data(existing_e, ev, is_global)
 			}
 		} else {
+			if !is_global && (env.symbols[dst].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0
+				&& (env.symbols[ev].flags & binder.sym_alias) == 0 && !isnil(env.atoms) {
+				mut a := unsafe { env.atoms }
+				ek_name := a.text(ek)
+				if ek_name != '' && ek_name != 'export=' && ek_name[0] != 0xfe {
+					re_target := env.lookup_module_export_for_merge(dst, ek_name, 0)
+					if re_target != nil_global_symbol_id
+						&& (env.symbols[re_target].flags & binder.sym_alias) == 0 {
+						env.merge_symbol_data(re_target, ev, is_global)
+						env.symbols[dst].exports[ek] = re_target
+						continue
+					}
+				}
+			}
 			env.symbols[dst].exports[ek] = ev
 		}
 	}
+}
+
+fn (mut env ProgramEnv) follow_reexport_alias(sym_id GlobalSymbolId) GlobalSymbolId {
+	mut cur := sym_id
+	for _ in 0 .. 12 {
+		if cur == nil_global_symbol_id || (env.symbols[cur].flags & binder.sym_alias) == 0 {
+			return cur
+		}
+		if env.symbols[cur].declarations.len == 0 {
+			return cur
+		}
+		d := env.symbols[cur].declarations[0]
+		sf := env.source_file(d.file_id)
+		if isnil(sf) || sf.kind(d.node) != .export_specifier {
+			return cur
+		}
+		named_exps := sf.tree.parent(d.node)
+		exp_decl := sf.tree.parent(named_exps)
+		mod_spec := sf.tree.get_node_field_row(exp_decl, &ast.slot_module_specifier)
+		prop_name := sf.tree.get_node_field_row(d.node, &ast.slot_property_name)
+		exp_name := sf.tree.text_of(if prop_name != mem.nil_node_id {
+			prop_name
+		} else {
+			sf.tree.name_of(d.node)
+		})
+		if mod_spec == mem.nil_node_id {
+			bf := env.bound_file(d.file_id)
+			if isnil(bf) || exp_name == '' {
+				return cur
+			}
+			nr := binder.new_name_resolver(bf, env.options, binder.nil_symbol_table_id)
+			lsym := nr.resolve(d.node, exp_name, binder.sym_value | binder.sym_type | binder.sym_namespace)
+			if lsym == mem.nil_symbol_id {
+				return cur
+			}
+			next := env.get_global_id(d.file_id, lsym)
+			if next == nil_global_symbol_id || next == cur {
+				return cur
+			}
+			cur = next
+			continue
+		}
+		spec_txt := sf.tree.literal_text(mod_spec)
+		target_fid := env.resolve_import_node(d.file_id, mod_spec, spec_txt)
+		mut t_mod := nil_global_symbol_id
+		if target_fid != mem.nil_file_id {
+			t_idx := env.file_index(target_fid)
+			if t_idx >= 0 {
+				t_mod = env.module_symbols[t_idx]
+			}
+		} else if spec_txt != '' {
+			t_mod = env.lookup_ambient_module(strip_quotes(spec_txt))
+		}
+		if t_mod == nil_global_symbol_id {
+			return cur
+		}
+		next := env.lookup_module_export_for_merge(t_mod, exp_name, 0)
+		if next == nil_global_symbol_id || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+fn (mut env ProgramEnv) lookup_module_export_for_merge(mod_gid GlobalSymbolId, export_name string, depth int) GlobalSymbolId {
+	if mod_gid == nil_global_symbol_id || export_name == '' || depth > 4 || isnil(env.atoms) {
+		return nil_global_symbol_id
+	}
+	atom := env.intern_atom(export_name)
+	if exp := env.symbols[mod_gid].exports[atom] {
+		return env.follow_reexport_alias(exp)
+	}
+	for d in env.symbols[mod_gid].declarations {
+		sf := env.source_file(d.file_id)
+		if isnil(sf) {
+			continue
+		}
+		stmts := if sf.kind(d.node) == .source_file {
+			sf.statement_nodes()
+		} else if sf.kind(d.node) == .module_declaration {
+			body := sf.tree.body_of(d.node)
+			if body != mem.nil_node_id {
+				sf.tree.list_slice(sf.tree.statements_of(body))
+			} else {
+				[]mem.NodeId{}
+			}
+		} else {
+			[]mem.NodeId{}
+		}
+		for st in stmts {
+			if sf.kind(st) == .export_declaration {
+				ev := sf.tree.as_export_decl(st)
+				if ev.export_clause == mem.nil_node_id && ev.module_specifier != mem.nil_node_id {
+					re_spec := strip_quotes(sf.tree.literal_text(ev.module_specifier))
+					mut re_mod := nil_global_symbol_id
+					re_fid := env.resolve_import_node(d.file_id, ev.module_specifier, re_spec)
+					if re_fid != mem.nil_file_id {
+						t_idx := env.file_index(re_fid)
+						if t_idx >= 0 {
+							re_mod = env.module_symbols[t_idx]
+						}
+					} else if re_spec != '' {
+						re_mod = env.lookup_ambient_module(re_spec)
+					}
+					if re_mod != nil_global_symbol_id && re_mod != mod_gid {
+						found := env.lookup_module_export_for_merge(re_mod, export_name,
+							depth + 1)
+						if found != nil_global_symbol_id {
+							return found
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil_global_symbol_id
 }
 
 fn (mut env ProgramEnv) register_builtin_globals() {
@@ -728,7 +978,10 @@ pub fn (env &ProgramEnv) resolve_import_node(from_file mem.FileId, node mem.Node
 		}
 		sf := env.source_file(from_file)
 		if !isnil(sf) && sf.kind(node) != .string_literal {
-			ms := sf.tree.get_node_field_row(node, &ast.slot_module_specifier)
+			mut ms := sf.tree.get_node_field_row(node, &ast.slot_module_specifier)
+			if ms == mem.nil_node_id {
+				ms = sf.tree.name_of(node)
+			}
 			if ms != mem.nil_node_id {
 				ms_key := (u64(from_file) << 32) | u64(ms)
 				if fid := env.resolved_imports[ms_key] {
