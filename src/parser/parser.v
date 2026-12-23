@@ -97,7 +97,12 @@ pub fn parse_json_source_file(opts ast.SourceFileParseOptions, source_text strin
 
 pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) ast.SourceFileData {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
-	variant := ast.get_language_variant(script_kind)
+	variant := if script_kind == .js || script_kind == .jsx || script_kind == .tsx
+		|| script_kind == .json {
+		ast.LanguageVariant.jsx
+	} else {
+		ast.LanguageVariant.standard
+	}
 	est_words := if source_text.len > 1024 { source_text.len / 2 } else { 512 }
 	mut p := Parser{
 		sc: scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
@@ -684,14 +689,14 @@ fn (mut p Parser) is_in_some_parsing_context() bool {
 fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bool {
 	return match ctx {
 		.source_elements {
-			p.token != .unknown
+			!(p.token == .semicolon_token && in_error_recovery) && p.token != .unknown
 				&& !(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword
 				|| p.token == .close_brace_token || p.token == .close_paren_token
 				|| p.token == .close_bracket_token)
 				&& (p.is_start_of_statement() || !in_error_recovery)
 		}
 		.block_statements, .switch_clause_statements {
-			p.token != .unknown
+			!(p.token == .semicolon_token && in_error_recovery) && p.token != .unknown
 				&& !(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword)
 				&& (p.is_start_of_statement() || !in_error_recovery)
 		}
@@ -702,7 +707,7 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 			p.is_start_of_type_member()
 		}
 		.class_members {
-			p.is_start_of_class_member()
+			!(p.token == .semicolon_token && in_error_recovery) && p.is_start_of_class_member()
 		}
 		.enum_members {
 			p.is_start_of_property_name()
@@ -727,7 +732,10 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 			p.is_identifier() || p.token == .const_keyword || p.token == .in_keyword
 				|| p.token == .out_keyword
 		}
-		.argument_expressions, .array_literal_members {
+		.argument_expressions {
+			p.is_start_of_expression() || p.token == .dot_dot_dot_token
+		}
+		.array_literal_members {
 			p.is_start_of_expression() || p.token == .dot_dot_dot_token || p.token == .comma_token
 		}
 		.object_literal_members {
@@ -904,8 +912,101 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 	return p.factory.new_node_list(overflow, pos, eff_end)
 }
 
+fn (mut p Parser) parsing_context_errors(ctx ParsingContext) {
+	match ctx {
+		.source_elements {
+			if p.token == .default_keyword {
+				p.parse_error_at_current_token(1005, 'export')
+			} else {
+				p.parse_error_at_current_token(1128) // Declaration or statement expected.
+			}
+		}
+		.block_statements {
+			p.parse_error_at_current_token(1128)
+		}
+		.switch_clauses {
+			p.parse_error_at_current_token(1130)
+		}
+		.switch_clause_statements {
+			p.parse_error_at_current_token(1129)
+		}
+		.rest_properties, .type_members {
+			p.parse_error_at_current_token(1131)
+		}
+		.class_members {
+			p.parse_error_at_current_token(1068)
+		}
+		.enum_members {
+			p.parse_error_at_current_token(1132)
+		}
+		.heritage_clause_element {
+			p.parse_error_at_current_token(1109)
+		}
+		.variable_declarations {
+			if ast.is_keyword_kind(p.token) {
+				p.parse_error_at_current_token(1389, ast.token_to_string(p.token))
+			} else {
+				p.parse_error_at_current_token(1134)
+			}
+		}
+		.object_binding_elements {
+			p.parse_error_at_current_token(1180)
+		}
+		.array_binding_elements {
+			p.parse_error_at_current_token(1181)
+		}
+		.argument_expressions {
+			p.parse_error_at_current_token(1135)
+		}
+		.object_literal_members {
+			p.parse_error_at_current_token(1136)
+		}
+		.array_literal_members {
+			p.parse_error_at_current_token(1137)
+		}
+		.jsdoc_parameters {
+			p.parse_error_at_current_token(1138)
+		}
+		.parameters {
+			if ast.is_keyword_kind(p.token) {
+				p.parse_error_at_current_token(1390, ast.token_to_string(p.token))
+			} else {
+				p.parse_error_at_current_token(1138)
+			}
+		}
+		.type_parameters {
+			p.parse_error_at_current_token(1139)
+		}
+		.type_arguments {
+			p.parse_error_at_current_token(1140)
+		}
+		.tuple_element_types {
+			p.parse_error_at_current_token(1110)
+		}
+		.heritage_clauses {
+			p.parse_error_at_current_token(1179)
+		}
+		.import_or_export_specifiers {
+			if p.token == .from_keyword {
+				p.parse_error_at_current_token(1005, '}')
+			} else {
+				p.parse_error_at_current_token(1003)
+			}
+		}
+		.jsx_attributes, .jsx_children, .jsdoc_comment {
+			p.parse_error_at_current_token(1003)
+		}
+		.import_attributes {
+			p.parse_error_at_current_token(1478)
+		}
+		else {
+			p.parse_error_at_current_token(1012)
+		}
+	}
+}
+
 fn (mut p Parser) abort_parsing_list_or_move_to_next_token(ctx ParsingContext) bool {
-	p.parse_error_at_current_token(1012) // Unexpected token.
+	p.parsing_context_errors(ctx)
 	if p.is_in_some_parsing_context() && !p.is_list_element(ctx, true) {
 		return true
 	}
@@ -1044,6 +1145,7 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 		}
 		stmt := p.finish_node(p.factory.new_expression_statement(root_expr, pos, pos, ast.nf_none),
 			pos)
+		p.validate_json_value(root_expr)
 		stmts = p.factory.new_node_list_1(stmt, pos, i32(p.sc.token_full_start()))
 		eof = p.parse_expected_token(.end_of_file)
 	}
@@ -1062,6 +1164,82 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 		parse_diagnostics: p.diagnostics
 		node_count: p.factory.node_count
 		tree: p.tree
+	}
+}
+
+fn (p &Parser) json_node_span(node mem.NodeId) (int, int) {
+	mut s := int(p.tree.pos(node))
+	e := int(p.tree.end(node))
+	if !p.tree.node_is_missing(node) {
+		for s < e && (p.source_text[s] == ` ` || p.source_text[s] == `\t`
+			|| p.source_text[s] == `\n` || p.source_text[s] == `\r`) {
+			s++
+		}
+	}
+	len := if e > s { e - s } else { 0 }
+	return s, len
+}
+
+fn (p &Parser) is_double_quoted_string_node(node mem.NodeId) bool {
+	return p.tree.kind(node) == .string_literal
+		&& (p.tree.token_flags_of(node) & ast.tok_single_quote) == 0
+}
+
+fn (mut p Parser) validate_json_value(expr mem.NodeId) {
+	if expr == mem.nil_node_id {
+		return
+	}
+	k := p.tree.kind(expr)
+	match k {
+		.true_keyword, .false_keyword, .null_keyword, .numeric_literal {
+			return
+		}
+		.string_literal {
+			if !p.is_double_quoted_string_node(expr) {
+				s, l := p.json_node_span(expr)
+				p.parse_error_at_position(s, l, 1327) // String literal with double quotes expected.
+			}
+			return
+		}
+		.prefix_unary_expression {
+			op := unsafe { ast.SyntaxKind(u16(p.tree.get_field_row(expr, &ast.slot_operator))) }
+			operand := p.tree.get_node_field_row(expr, &ast.slot_operand)
+			if op == .minus_token && p.tree.kind(operand) == .numeric_literal {
+				return
+			}
+		}
+		.object_literal_expression {
+			p.validate_json_object_literal(expr)
+			return
+		}
+		.array_literal_expression {
+			elems := p.tree.elements_of(expr)
+			for elem in p.tree.list_slice(elems) {
+				p.validate_json_value(elem)
+			}
+			return
+		}
+		else {}
+	}
+	s, l := p.json_node_span(expr)
+	p.parse_error_at_position(s, l, 1328)
+}
+
+fn (mut p Parser) validate_json_object_literal(obj mem.NodeId) {
+	props := p.tree.properties_of(obj)
+	for prop in p.tree.list_slice(props) {
+		if p.tree.kind(prop) != .property_assignment {
+			s, l := p.json_node_span(prop)
+			p.parse_error_at_position(s, l, 1136) // Property assignment expected.
+			continue
+		}
+		name := p.tree.name_of(prop)
+		if name != mem.nil_node_id && !p.is_double_quoted_string_node(name) {
+			s, l := p.json_node_span(name)
+			p.parse_error_at_position(s, l, 1327)
+		}
+		init := p.tree.initializer_of(prop)
+		p.validate_json_value(init)
 	}
 }
 

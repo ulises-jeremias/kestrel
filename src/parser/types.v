@@ -394,7 +394,10 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			return res
 		}
 		else {
-			return p.parse_type_reference()
+			if p.token == .identifier || ast.is_keyword_kind(p.token) {
+				return p.parse_type_reference()
+			}
+			return p.create_missing_node(.any_keyword, true, 1110) // Type expected.
 		}
 	}
 }

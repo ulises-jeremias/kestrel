@@ -340,7 +340,11 @@ fn (mut p Parser) parse_element_access_rest(pos i32, expr mem.NodeId, qdot mem.N
 	open_pos := p.token_pos()
 	p.next_token()
 	saved_dec := p.set_context_flag(false, ast.nf_decorator_context)
-	arg := p.parse_expression()
+	arg := if p.token == .close_bracket_token {
+		p.create_missing_node(.omitted_expression, true, 1011)
+	} else {
+		p.parse_expression()
+	}
 	p.context_flags = saved_dec
 	p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
 	flags := if is_opt { ast.nf_optional_chain } else { ast.nf_none }
@@ -494,7 +498,11 @@ fn (mut p Parser) parse_left_hand_side_expression_or_higher_no_call(pos i32) mem
 		if p.token == .open_bracket_token {
 			open_pos := p.token_pos()
 			p.next_token()
-			arg := p.parse_expression()
+			arg := if p.token == .close_bracket_token {
+				p.create_missing_node(.omitted_expression, true, 1011)
+			} else {
+				p.parse_expression()
+			}
 			p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
 			expr = p.finish_node(p.factory.new_element_access_expression(expr, mem.nil_node_id,
 				arg, pos, pos, ast.nf_none), pos)
