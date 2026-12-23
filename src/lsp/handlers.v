@@ -170,7 +170,8 @@ fn (mut s LspServer) handle_request(msg RpcMessage) {
 			uri, pos := extract_td_uri_and_pos(msg.params)
 			path := uri_to_path(uri)
 			mut snap := s.manager.acquire_snapshot(path)
-			res := provide_hover_json(mut snap, path, pos, s.manager.encoding)
+			res := provide_hover_json_with_format(mut snap, path, pos, s.manager.encoding,
+				s.manager.hover_format)
 			s.manager.release_snapshot(snap.id)
 			write_rpc_response(mut s.transport, msg.id, res) or {}
 		}
@@ -329,7 +330,9 @@ fn (mut s LspServer) handle_initialize(params tsmod.JsonValue) string {
 	}
 
 	// Negotiate position encoding (default utf-16; use utf-8 only if client explicitly lists utf-8 first or exclusively)
+	// and hover contentFormat (default plaintext unless client prefers markdown).
 	mut enc := PositionEncoding.utf16
+	mut hover_fmt := HoverFormat.plaintext
 	if caps := params.get('capabilities') {
 		if gen := caps.get('general') {
 			if pe := gen.get('positionEncodings') {
@@ -340,8 +343,27 @@ fn (mut s LspServer) handle_initialize(params tsmod.JsonValue) string {
 				}
 			}
 		}
+		if td := caps.get('textDocument') {
+			if hv := td.get('hover') {
+				if cf := hv.get('contentFormat') {
+					if cf.kind == .array_kind {
+						for el in cf.elements {
+							kind := el.as_string().to_lower()
+							if kind == 'markdown' {
+								hover_fmt = .markdown
+								break
+							} else if kind == 'plaintext' {
+								hover_fmt = .plaintext
+								break
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	s.manager.encoding = enc
+	s.manager.hover_format = hover_fmt
 	enc_str := if enc == .utf8 { 'utf-8' } else { 'utf-16' }
 
 	mut token_types_json := []string{cap: semantic_token_types.len}
