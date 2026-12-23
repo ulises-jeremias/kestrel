@@ -188,8 +188,80 @@ fn test_nul_bytes_diagnostic_ts1127() {
 	}, src, .ts)
 	assert sf.parse_diagnostics.len == 1
 	assert sf.parse_diagnostics[0].code == 1127
-	assert sf.statement_nodes().len == 2
+	assert sf.statement_nodes().len == 1
 	sf.free()
+}
+
+struct EmptyIdentFlag {
+mut:
+	found bool
+}
+
+fn test_wave4_error_recovery_and_syntax_parity() {
+	// 1. Missing primary expressions produce omitted_expression (TS1109) without empty identifier ''
+	for src in [
+		'function* f() { <number> yield 0; }',
+		'(((',
+		'var test2 = new <any>Test2();',
+	] {
+		mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
+			file_name: 'err.ts'
+			path: 'err.ts'
+		}, src, .ts)
+		assert sf.parse_diagnostics.any(it.code == 1109)
+		assert sf.identifiers.len == 0 || sf.identifiers.all(it != mem.empty_atom_id)
+		mut flag := &EmptyIdentFlag{}
+		ast.walk_preorder(&sf.tree, sf.root, fn [sf, mut flag] (nid mem.NodeId) bool {
+			if sf.kind(nid) == .identifier && sf.tree.identifier_text(nid) == '' {
+				flag.found = true
+				return true
+			}
+			return false
+		})
+		assert !flag.found
+		sf.free()
+	}
+
+	// 2. Unclosed template expression emits TS1005 '}' expected
+	mut sf_tpl := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'tpl.ts'
+		path: 'tpl.ts'
+	}, 'var v = `foo \${ a ', .ts)
+	assert sf_tpl.parse_diagnostics.any(it.code == 1005)
+	sf_tpl.free()
+
+	// 3. Enum supports numeric and computed property names in parser
+	mut sf_enum := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'en.ts'
+		path: 'en.ts'
+	}, 'enum X { 1 = 1, [2] = 2, "3" = 3, ["4"] = 4 }', .ts)
+	assert sf_enum.parse_diagnostics.len == 0
+	sf_enum.free()
+
+	// 4. Async arrow default parameter uses await context for TS1109 at ')'
+	mut sf_async := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'aa.ts'
+		path: 'aa.ts'
+	}, 'var foo = async (a = await): Promise<void> => {};', .ts)
+	assert sf_async.parse_diagnostics.len == 1
+	assert sf_async.parse_diagnostics[0].code == 1109
+	sf_async.free()
+
+	// 5. Non-abstract/non-ambient accessors require '{' without cascading into next member
+	mut sf_acc := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'acc.ts'
+		path: 'acc.ts'
+	}, 'class C { public get pgF()\npublic psF(p: any) {} }', .ts)
+	assert sf_acc.parse_diagnostics.any(it.code == 1005)
+	sf_acc.free()
+
+	// 6. import.defer / import.source with unicode escape emits TS1260
+	mut sf_src := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'dyn.ts'
+		path: 'dyn.ts'
+	}, 'import.d\\u0065fer("./m");\nimport.s\\u006furce("./m");', .ts)
+	assert sf_src.parse_diagnostics.filter(it.code == 1260).len == 2
+	sf_src.free()
 }
 
 fn test_deep_nesting_2000_and_paren_arrow_cache() {
