@@ -24,7 +24,7 @@ jobs:
       - name: Verify dev build
         run: |
           mkdir -p build
-          v build -o build/kestrel src/
+          v build -d gc_parallel_mark -o build/kestrel src/
 
       - name: Run unit and microbenchmark tests
         run: |
@@ -42,5 +42,5 @@ jobs:
 
       - name: Verify production release build
         run: |
-          v -prod -cc gcc -o build/kestrel-release src/
+          v -prod -cc gcc -d gc_parallel_mark -o build/kestrel-release src/
           ./build/kestrel-release --version || ./build/kestrel-release

@@ -9,7 +9,7 @@ import os
 import sync
 
 const klib_magic = 'KLIB'
-const klib_version = u32(1)
+const klib_version = u32(2)
 
 pub fn compute_text_fingerprint(text string) (u64, u64) {
 	mut h0 := u64(0xcbf29ce484222325)
@@ -29,6 +29,34 @@ struct SnapshotSymbolTable {
 struct SnapshotPair {
 	key u32
 	val u32
+}
+
+struct SnapSymbolData {
+	flags             binder.SymbolFlags
+	check_flags       binder.CheckFlags
+	name_atom         u32
+	value_declaration mem.NodeId
+	decl_off          u32
+	decl_len          u32
+	members           binder.SymbolTableId
+	exports           binder.SymbolTableId
+	parent            mem.SymbolId
+	export_symbol     mem.SymbolId
+}
+
+struct SnapFlowNode {
+	flags            binder.FlowFlags
+	node             mem.NodeId
+	flow_container   mem.NodeId
+	antecedent       mem.FlowId
+	ant_off          u32
+	ant_len          u32
+	switch_statement mem.NodeId
+	clause_start     i32
+	clause_end       i32
+	reduce_target    mem.FlowId
+	red_off          u32
+	red_len          u32
 }
 
 pub struct LibSnapshot {
@@ -76,7 +104,8 @@ pub:
 	check_js_directive         ast.CheckJsDirective
 	parse_diagnostics          []diag.Diagnostic
 	// BoundFile metadata
-	symbols                  []binder.SymbolData // name_atom holds snapshot-local atom ID
+	symbols                  []SnapSymbolData // name_atom holds snapshot-local atom ID
+	flat_decls               []mem.NodeId
 	symbol_tables            []SnapshotSymbolTable
 	node_to_symbol           []SnapshotPair
 	node_to_local_symbol     []SnapshotPair
@@ -89,7 +118,9 @@ pub:
 	added_node_flags         []SnapshotPair
 	cleared_node_flags       []SnapshotPair
 	node_to_jsdoc_throws     []SnapshotPair
-	flows                    []binder.FlowNode
+	flows                    []SnapFlowNode
+	flat_antecedents         []mem.FlowId
+	flat_reduce_antecedents  []mem.FlowId
 	bind_diagnostics         []diag.Diagnostic
 	bf_symbol                mem.SymbolId
 	bf_locals                binder.SymbolTableId
@@ -249,7 +280,24 @@ fn new_snap_atom_builder(src &mem.AtomTable) SnapAtomBuilder {
 	}
 }
 
+fn clone_u32_if_nonempty(arr []u32) []u32 {
+	if arr.len == 0 {
+		return []u32{}
+	}
+	return arr.clone()
+}
+
+fn clone_i32_if_nonempty(arr []i32) []i32 {
+	if arr.len == 0 {
+		return []i32{}
+	}
+	return arr.clone()
+}
+
 fn clone_string_array(arr []string) []string {
+	if arr.len == 0 {
+		return []string{}
+	}
 	mut out := []string{cap: arr.len}
 	for s in arr {
 		out << s.clone()
@@ -258,6 +306,9 @@ fn clone_string_array(arr []string) []string {
 }
 
 fn clone_file_refs(refs []ast.FileReference) []ast.FileReference {
+	if refs.len == 0 {
+		return []ast.FileReference{}
+	}
 	mut out := []ast.FileReference{cap: refs.len}
 	for r in refs {
 		out << ast.FileReference{
@@ -271,6 +322,9 @@ fn clone_file_refs(refs []ast.FileReference) []ast.FileReference {
 }
 
 fn clone_pragmas(pragmas []ast.Pragma) []ast.Pragma {
+	if pragmas.len == 0 {
+		return []ast.Pragma{}
+	}
 	mut out := []ast.Pragma{cap: pragmas.len}
 	for p in pragmas {
 		mut args := []ast.PragmaArgument{cap: p.args.len}
@@ -292,6 +346,9 @@ fn clone_pragmas(pragmas []ast.Pragma) []ast.Pragma {
 }
 
 fn clone_diags(ds []diag.Diagnostic, file_id mem.FileId, file_name string) []diag.Diagnostic {
+	if ds.len == 0 {
+		return []diag.Diagnostic{}
+	}
 	mut out := []diag.Diagnostic{cap: ds.len}
 	for d in ds {
 		out << diag.Diagnostic{
@@ -311,6 +368,9 @@ fn clone_diags(ds []diag.Diagnostic, file_id mem.FileId, file_name string) []dia
 }
 
 fn clone_ambient_modules(items []binder.AmbientModuleInfo) []binder.AmbientModuleInfo {
+	if items.len == 0 {
+		return []binder.AmbientModuleInfo{}
+	}
 	mut out := []binder.AmbientModuleInfo{cap: items.len}
 	for item in items {
 		out << binder.AmbientModuleInfo{
@@ -323,6 +383,9 @@ fn clone_ambient_modules(items []binder.AmbientModuleInfo) []binder.AmbientModul
 }
 
 fn clone_pattern_ambient_modules(items []binder.PatternAmbientModule) []binder.PatternAmbientModule {
+	if items.len == 0 {
+		return []binder.PatternAmbientModule{}
+	}
 	mut out := []binder.PatternAmbientModule{cap: items.len}
 	for item in items {
 		out << binder.PatternAmbientModule{
@@ -385,20 +448,26 @@ fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, 
 		snap_idents << ab.map_atom(id_atom)
 	}
 
-	mut snap_syms := []binder.SymbolData{cap: bf.symbols.items.len}
+	mut snap_syms := []SnapSymbolData{cap: bf.symbols.items.len}
+	mut flat_decls := []mem.NodeId{cap: bf.symbols.items.len}
 	for sym in bf.symbols.items {
-		mut s_copy := binder.SymbolData{
+		d_off := u32(flat_decls.len)
+		d_len := u32(sym.declarations.len)
+		if d_len > 0 {
+			flat_decls << sym.declarations
+		}
+		snap_syms << SnapSymbolData{
 			flags: sym.flags
 			check_flags: sym.check_flags
-			name_atom: mem.AtomId(ab.map_atom(sym.name_atom))
+			name_atom: ab.map_atom(sym.name_atom)
 			value_declaration: sym.value_declaration
-			declarations: sym.declarations.clone()
+			decl_off: d_off
+			decl_len: d_len
 			members: sym.members
 			exports: sym.exports
 			parent: sym.parent
 			export_symbol: sym.export_symbol
 		}
-		snap_syms << s_copy
 	}
 
 	mut snap_tables := []SnapshotSymbolTable{cap: bf.symbol_tables.tables.len}
@@ -415,19 +484,33 @@ fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, 
 		}
 	}
 
-	mut flows_copy := []binder.FlowNode{cap: bf.flows.nodes.len}
+	mut flows_copy := []SnapFlowNode{cap: bf.flows.nodes.len}
+	mut flat_ants := []mem.FlowId{}
+	mut flat_reds := []mem.FlowId{}
 	for fl in bf.flows.nodes {
-		flows_copy << binder.FlowNode{
+		a_off := u32(flat_ants.len)
+		a_len := u32(fl.antecedents.len)
+		if a_len > 0 {
+			flat_ants << fl.antecedents
+		}
+		r_off := u32(flat_reds.len)
+		r_len := u32(fl.reduce_antecedents.len)
+		if r_len > 0 {
+			flat_reds << fl.reduce_antecedents
+		}
+		flows_copy << SnapFlowNode{
 			flags: fl.flags
 			node: fl.node
 			flow_container: fl.flow_container
 			antecedent: fl.antecedent
-			antecedents: fl.antecedents.clone()
+			ant_off: a_off
+			ant_len: a_len
 			switch_statement: fl.switch_statement
 			clause_start: fl.clause_start
 			clause_end: fl.clause_end
 			reduce_target: fl.reduce_target
-			reduce_antecedents: fl.reduce_antecedents.clone()
+			red_off: r_off
+			red_len: r_len
 		}
 	}
 
@@ -442,11 +525,11 @@ fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, 
 		pool_words: words
 		pool_count: sf.tree.pool.count
 		next_id: sf.tree.next_id
-		list_metas: sf.tree.list_metas.clone()
-		list_nodes: sf.tree.list_nodes.clone()
+		list_metas: if sf.tree.list_metas.len > 0 { sf.tree.list_metas.clone() } else { []ast.NodeListMeta{} }
+		list_nodes: clone_u32_if_nonempty(sf.tree.list_nodes)
 		texts: clone_string_array(sf.tree.texts)
 		sf_root: sf.root
-		line_starts: sf.line_starts.clone()
+		line_starts: clone_i32_if_nonempty(sf.line_starts)
 		line_is_ascii: sf.line_map.is_ascii
 		script_kind: sf.script_kind
 		language_variant: sf.language_variant
@@ -464,15 +547,16 @@ fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, 
 		type_reference_directives: clone_file_refs(sf.type_reference_directives)
 		lib_directives: clone_file_refs(sf.lib_directives)
 		amd_dependencies: clone_string_array(sf.amd_dependencies)
-		imports: sf.imports.clone()
-		module_augmentations: sf.module_augmentations.clone()
+		imports: clone_u32_if_nonempty(sf.imports)
+		module_augmentations: clone_u32_if_nonempty(sf.module_augmentations)
 		ambient_module_names: clone_string_array(sf.ambient_module_names)
-		comment_directives: sf.comment_directives.clone()
+		comment_directives: if sf.comment_directives.len > 0 { sf.comment_directives.clone() } else { []ast.CommentDirective{} }
 		pragmas: clone_pragmas(sf.pragmas)
 		has_check_js_directive: sf.check_js_directive != none
 		check_js_directive: sf.check_js_directive or { ast.CheckJsDirective{} }
 		parse_diagnostics: clone_diags(sf.parse_diagnostics, mem.FileId(0), '')
 		symbols: snap_syms
+		flat_decls: flat_decls
 		symbol_tables: snap_tables
 		node_to_symbol: extract_node_pairs(node_ids, &bf.node_to_symbol)
 		node_to_local_symbol: extract_node_pairs(node_ids, &bf.node_to_local_symbol)
@@ -486,20 +570,22 @@ fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, 
 		cleared_node_flags: extract_node_pairs(node_ids, &bf.cleared_node_flags)
 		node_to_jsdoc_throws: extract_node_pairs(node_ids, &bf.node_to_jsdoc_throws)
 		flows: flows_copy
+		flat_antecedents: flat_ants
+		flat_reduce_antecedents: flat_reds
 		bind_diagnostics: clone_diags(bf.bind_diagnostics, mem.FileId(0), '')
 		bf_symbol: bf.symbol
 		bf_locals: bf.locals
 		bf_global_exports: bf.global_exports
 		ambient_modules: clone_ambient_modules(bf.ambient_modules)
 		pattern_ambient_modules: clone_pattern_ambient_modules(bf.pattern_ambient_modules)
-		bf_module_augmentations: bf.module_augmentations.clone()
-		module_export_symbols: bf.module_export_symbols.clone()
-		js_doc_throws: bf.js_doc_throws.clone()
+		bf_module_augmentations: clone_u32_if_nonempty(bf.module_augmentations)
+		module_export_symbols: clone_u32_if_nonempty(bf.module_export_symbols)
+		js_doc_throws: if bf.js_doc_throws.len > 0 { bf.js_doc_throws.clone() } else { []binder.JSDocThrowsInfo{} }
 		bf_ext_mod_indicator: bf.external_module_indicator
 		bf_cjs_mod_indicator: bf.common_js_module_indicator
 		has_expando_assignments: bf.has_expando_assignments
-		assignments: bf.assignments.clone()
-		private_name_classes: bf.private_name_classes.clone()
+		assignments: if bf.assignments.len > 0 { bf.assignments.clone() } else { []binder.AssignmentInfo{} }
+		private_name_classes: clone_u32_if_nonempty(bf.private_name_classes)
 		symbol_count: bf.symbol_count
 		flow_count: bf.flow_count
 		unreachable_flow: bf.unreachable_flow
@@ -540,7 +626,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		remap[i] = eff_atoms.intern(snap.snap_strings[i])
 	}
 
-	mut words := snap.pool_words.clone()
+	mut words := clone_u32_if_nonempty(snap.pool_words)
 	for w_idx in snap.ident_word_offsets {
 		snap_id := words[w_idx]
 		if snap_id < u32(remap.len) {
@@ -557,12 +643,13 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 
 	diags_copy := clone_diags(snap.parse_diagnostics, file_id, file_name)
 
+	lm_starts := clone_i32_if_nonempty(snap.line_starts)
 	lm := diag.LineMap{
-		line_starts: snap.line_starts.clone()
+		line_starts: lm_starts
 		is_ascii: snap.line_is_ascii
 	}
 
-	mut list_nodes_copy := snap.list_nodes.clone()
+	mut list_nodes_copy := clone_u32_if_nonempty(snap.list_nodes)
 	if list_nodes_copy.len > 0 {
 		unsafe {
 			_ = list_nodes_copy[0..0]
@@ -575,7 +662,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		path: path.clone()
 		text: text.clone()
 		line_map: lm
-		line_starts: lm.line_starts.clone()
+		line_starts: lm_starts
 		root: snap.sf_root
 		script_kind: snap.script_kind
 		language_variant: snap.language_variant
@@ -585,10 +672,10 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		type_reference_directives: clone_file_refs(snap.type_reference_directives)
 		lib_directives: clone_file_refs(snap.lib_directives)
 		amd_dependencies: clone_string_array(snap.amd_dependencies)
-		imports: snap.imports.clone()
-		module_augmentations: snap.module_augmentations.clone()
+		imports: clone_u32_if_nonempty(snap.imports)
+		module_augmentations: clone_u32_if_nonempty(snap.module_augmentations)
 		ambient_module_names: clone_string_array(snap.ambient_module_names)
-		comment_directives: snap.comment_directives.clone()
+		comment_directives: if snap.comment_directives.len > 0 { snap.comment_directives.clone() } else { []ast.CommentDirective{} }
 		pragmas: clone_pragmas(snap.pragmas)
 		check_js_directive: if snap.has_check_js_directive {
 			snap.check_js_directive
@@ -609,7 +696,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 				words: words
 				count: snap.pool_count
 			}
-			list_metas: snap.list_metas.clone()
+			list_metas: if snap.list_metas.len > 0 { snap.list_metas.clone() } else { []ast.NodeListMeta{} }
 			list_nodes: list_nodes_copy
 			texts: clone_string_array(snap.texts)
 			atoms: eff_atoms
@@ -619,16 +706,22 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		frozen: true
 	}
 
+	mut decl_arena := clone_u32_if_nonempty(snap.flat_decls)
 	mut syms := []binder.SymbolData{cap: snap.symbols.len}
 	for sym in snap.symbols {
-		sid := u32(sym.name_atom)
+		sid := sym.name_atom
 		mapped_atom := if sid < u32(remap.len) { remap[sid] } else { mem.empty_atom_id }
+		decls := if sym.decl_len > 0 {
+			unsafe { decl_arena[int(sym.decl_off)..int(sym.decl_off + sym.decl_len)] }
+		} else {
+			[]mem.NodeId{}
+		}
 		syms << binder.SymbolData{
 			flags: sym.flags
 			check_flags: sym.check_flags
 			name_atom: mapped_atom
 			value_declaration: sym.value_declaration
-			declarations: sym.declarations.clone()
+			declarations: decls
 			members: sym.members
 			exports: sym.exports
 			parent: sym.parent
@@ -653,17 +746,27 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 
 	mut flows := []binder.FlowNode{cap: snap.flows.len}
 	for fl in snap.flows {
+		ants := if fl.ant_len > 0 {
+			snap.flat_antecedents[int(fl.ant_off)..int(fl.ant_off + fl.ant_len)].clone()
+		} else {
+			[]mem.FlowId{}
+		}
+		reds := if fl.red_len > 0 {
+			snap.flat_reduce_antecedents[int(fl.red_off)..int(fl.red_off + fl.red_len)].clone()
+		} else {
+			[]mem.FlowId{}
+		}
 		flows << binder.FlowNode{
 			flags: fl.flags
 			node: fl.node
 			flow_container: fl.flow_container
 			antecedent: fl.antecedent
-			antecedents: fl.antecedents.clone()
+			antecedents: ants
 			switch_statement: fl.switch_statement
 			clause_start: fl.clause_start
 			clause_end: fl.clause_end
 			reduce_target: fl.reduce_target
-			reduce_antecedents: fl.reduce_antecedents.clone()
+			reduce_antecedents: reds
 		}
 	}
 
@@ -675,6 +778,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		symbols: binder.SymbolSlab{
 			items: syms
 		}
+		decl_arena: decl_arena
 		symbol_tables: binder.SymbolTablePool{
 			tables: tables
 		}
@@ -697,15 +801,15 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		global_exports: snap.bf_global_exports
 		ambient_modules: clone_ambient_modules(snap.ambient_modules)
 		pattern_ambient_modules: clone_pattern_ambient_modules(snap.pattern_ambient_modules)
-		module_augmentations: snap.bf_module_augmentations.clone()
-		module_export_symbols: snap.module_export_symbols.clone()
-		js_doc_throws: snap.js_doc_throws.clone()
+		module_augmentations: clone_u32_if_nonempty(snap.bf_module_augmentations)
+		module_export_symbols: clone_u32_if_nonempty(snap.module_export_symbols)
+		js_doc_throws: if snap.js_doc_throws.len > 0 { snap.js_doc_throws.clone() } else { []binder.JSDocThrowsInfo{} }
 		node_to_jsdoc_throws: populate_node_pairs(snap.node_to_jsdoc_throws)
 		external_module_indicator: snap.bf_ext_mod_indicator
 		common_js_module_indicator: snap.bf_cjs_mod_indicator
 		has_expando_assignments: snap.has_expando_assignments
-		assignments: snap.assignments.clone()
-		private_name_classes: snap.private_name_classes.clone()
+		assignments: if snap.assignments.len > 0 { snap.assignments.clone() } else { []binder.AssignmentInfo{} }
+		private_name_classes: clone_u32_if_nonempty(snap.private_name_classes)
 		symbol_count: snap.symbol_count
 		flow_count: snap.flow_count
 		unreachable_flow: snap.unreachable_flow
@@ -927,14 +1031,16 @@ pub fn encode_lib_snapshot(s &LibSnapshot) []u8 {
 	for sym in s.symbols {
 		w.u32(u32(sym.flags))
 		w.u32(u32(sym.check_flags))
-		w.u32(u32(sym.name_atom))
+		w.u32(sym.name_atom)
 		w.u32(sym.value_declaration)
-		w.u32_arr(sym.declarations)
+		w.u32(sym.decl_off)
+		w.u32(sym.decl_len)
 		w.u32(u32(sym.members))
 		w.u32(u32(sym.exports))
 		w.u32(sym.parent)
 		w.u32(sym.export_symbol)
 	}
+	w.u32_arr(s.flat_decls)
 	w.u32(u32(s.symbol_tables.len))
 	for st in s.symbol_tables {
 		w.u32_arr(st.keys)
@@ -957,13 +1063,17 @@ pub fn encode_lib_snapshot(s &LibSnapshot) []u8 {
 		w.u32(fl.node)
 		w.u32(fl.flow_container)
 		w.u32(fl.antecedent)
-		w.u32_arr(fl.antecedents)
+		w.u32(fl.ant_off)
+		w.u32(fl.ant_len)
 		w.u32(fl.switch_statement)
 		w.i32(fl.clause_start)
 		w.i32(fl.clause_end)
 		w.u32(fl.reduce_target)
-		w.u32_arr(fl.reduce_antecedents)
+		w.u32(fl.red_off)
+		w.u32(fl.red_len)
 	}
+	w.u32_arr(s.flat_antecedents)
+	w.u32_arr(s.flat_reduce_antecedents)
 	w.diags(s.bind_diagnostics)
 	w.u32(s.bf_symbol)
 	w.u32(u32(s.bf_locals))
@@ -1286,20 +1396,22 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 	parse_diagnostics := r.diags()!
 
 	sym_n := int(r.u32()!)
-	mut symbols := []binder.SymbolData{cap: sym_n}
+	mut symbols := []SnapSymbolData{cap: sym_n}
 	for _ in 0 .. sym_n {
-		symbols << binder.SymbolData{
+		symbols << SnapSymbolData{
 			flags: binder.SymbolFlags(r.u32()!)
 			check_flags: binder.CheckFlags(r.u32()!)
-			name_atom: mem.AtomId(r.u32()!)
+			name_atom: r.u32()!
 			value_declaration: mem.NodeId(r.u32()!)
-			declarations: r.u32_arr()!
+			decl_off: r.u32()!
+			decl_len: r.u32()!
 			members: binder.SymbolTableId(r.u32()!)
 			exports: binder.SymbolTableId(r.u32()!)
 			parent: mem.SymbolId(r.u32()!)
 			export_symbol: mem.SymbolId(r.u32()!)
 		}
 	}
+	flat_decls := r.u32_arr()!
 	tbl_n := int(r.u32()!)
 	mut symbol_tables := []SnapshotSymbolTable{cap: tbl_n}
 	for _ in 0 .. tbl_n {
@@ -1322,21 +1434,25 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 	node_to_jsdoc_throws := r.pairs()!
 
 	fl_n := int(r.u32()!)
-	mut flows := []binder.FlowNode{cap: fl_n}
+	mut flows := []SnapFlowNode{cap: fl_n}
 	for _ in 0 .. fl_n {
-		flows << binder.FlowNode{
+		flows << SnapFlowNode{
 			flags: binder.FlowFlags(r.u32()!)
 			node: mem.NodeId(r.u32()!)
 			flow_container: mem.NodeId(r.u32()!)
 			antecedent: mem.FlowId(r.u32()!)
-			antecedents: r.u32_arr()!
+			ant_off: r.u32()!
+			ant_len: r.u32()!
 			switch_statement: mem.NodeId(r.u32()!)
 			clause_start: r.i32()!
 			clause_end: r.i32()!
 			reduce_target: mem.FlowId(r.u32()!)
-			reduce_antecedents: r.u32_arr()!
+			red_off: r.u32()!
+			red_len: r.u32()!
 		}
 	}
+	flat_antecedents := r.u32_arr()!
+	flat_reduce_antecedents := r.u32_arr()!
 	bind_diagnostics := r.diags()!
 	bf_symbol := r.u32()!
 	bf_locals := binder.SymbolTableId(r.u32()!)
@@ -1431,6 +1547,7 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 		check_js_directive: check_js
 		parse_diagnostics: parse_diagnostics
 		symbols: symbols
+		flat_decls: flat_decls
 		symbol_tables: symbol_tables
 		node_to_symbol: node_to_symbol
 		node_to_local_symbol: node_to_local_symbol
@@ -1444,6 +1561,8 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 		cleared_node_flags: cleared_node_flags
 		node_to_jsdoc_throws: node_to_jsdoc_throws
 		flows: flows
+		flat_antecedents: flat_antecedents
+		flat_reduce_antecedents: flat_reduce_antecedents
 		bind_diagnostics: bind_diagnostics
 		bf_symbol: bf_symbol
 		bf_locals: bf_locals
