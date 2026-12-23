@@ -26,12 +26,11 @@ pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken)
 	}
 	if opts.fast == .ts_true {
 		cpus := runtime.nr_cpus()
+		default_fast := if cpus > 8 { 8 } else if cpus > 1 { cpus } else { 4 }
 		n := if cc := opts.checkers {
 			cc
-		} else if cpus > 1 {
-			cpus
 		} else {
-			4
+			default_fast
 		}
 		return CheckerPoolOptions{
 			mode: .fast

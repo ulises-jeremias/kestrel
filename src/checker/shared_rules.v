@@ -19,6 +19,7 @@ pub mut:
 	saw_cycle        bool
 	saw_limit        bool
 	saw_order_doubt  bool
+	cycle_seq        u32
 }
 
 pub fn new_shared_rules(mode CheckExecutionMode, alone bool) SharedRules {
@@ -47,14 +48,15 @@ pub fn (mut r SharedRules) reset_for_file() {
 
 @[inline]
 pub fn (mut r SharedRules) note_cycle() {
+	r.cycle_seq++
 	if r.enabled && r.track_cycles {
 		r.saw_cycle = true
-		r.needs_recheck = true
 	}
 }
 
 @[inline]
 pub fn (mut r SharedRules) note_limit() {
+	r.cycle_seq++
 	if r.enabled && r.track_limits {
 		r.saw_limit = true
 		r.needs_recheck = true

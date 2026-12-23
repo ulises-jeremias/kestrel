@@ -100,7 +100,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 			raw_spec := if sf.kind(nid) == .string_literal {
 				sf.tree.literal_text(nid)
 			} else {
-				ms := sf.tree.get_node_field(nid, ast.slot_module_specifier[..])
+				ms := sf.tree.get_node_field_row(nid, &ast.slot_module_specifier)
 				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
 			}
 			clean := strip_quotes(raw_spec)
@@ -316,6 +316,21 @@ fn (mut env ProgramEnv) merge_all_files() {
 			}
 		}
 
+		// Merge UMD `export as namespace X` global exports
+		if bf.global_exports != binder.nil_symbol_table_id {
+			gkeys := bf.symbol_tables.keys(bf.global_exports)
+			for gk in gkeys {
+				glsym := bf.symbol_tables.get(bf.global_exports, gk)
+				if glsym == mem.nil_symbol_id {
+					continue
+				}
+				src_gid := env.get_global_id(fid, glsym)
+				if src_gid != nil_global_symbol_id && gk !in env.globals {
+					env.globals[gk] = src_gid
+				}
+			}
+		}
+
 		// Merge `declare global` blocks and `declare module "..."` ambient modules
 		for am in bf.ambient_modules {
 			if binder.is_global_scope_augmentation(sf, am.node) {
@@ -348,6 +363,14 @@ fn (mut env ProgramEnv) merge_all_files() {
 						env.local_to_global[f_idx].set(u32(am.symbol), u32(existing))
 					} else {
 						env.ambient_modules[clean] = agid
+					}
+					// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`)
+					glob_atom := env.intern_atom('global')
+					if g_sym := env.symbols[agid].exports[glob_atom] {
+						for ek in env.symbols[g_sym].exports.keys() {
+							env.merge_into_global_symbol(ek, env.symbols[g_sym].exports[ek],
+								f_idx)
+						}
 					}
 				}
 			}
@@ -705,7 +728,7 @@ pub fn (env &ProgramEnv) resolve_import_node(from_file mem.FileId, node mem.Node
 		}
 		sf := env.source_file(from_file)
 		if !isnil(sf) && sf.kind(node) != .string_literal {
-			ms := sf.tree.get_node_field(node, ast.slot_module_specifier[..])
+			ms := sf.tree.get_node_field_row(node, &ast.slot_module_specifier)
 			if ms != mem.nil_node_id {
 				ms_key := (u64(from_file) << 32) | u64(ms)
 				if fid := env.resolved_imports[ms_key] {

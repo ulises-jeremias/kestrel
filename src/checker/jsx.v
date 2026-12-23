@@ -5,9 +5,9 @@ import binder
 import mem
 
 pub fn (mut c Checker) check_jsx_element(node mem.NodeId) mem.TypeId {
-	opening := c.sf.tree.get_node_field(node, ast.slot_opening_element[..])
-	closing := c.sf.tree.get_node_field(node, ast.slot_closing_element[..])
-	children := c.sf.tree.list_slice(c.sf.tree.get_list_field(node, ast.slot_children[..]))
+	opening := c.sf.tree.get_node_field_row(node, &ast.slot_opening_element)
+	closing := c.sf.tree.get_node_field_row(node, &ast.slot_closing_element)
+	children := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_children))
 	return c.check_jsx_opening_like_element(opening, closing, children)
 }
 
@@ -16,7 +16,7 @@ pub fn (mut c Checker) check_jsx_self_closing_element(node mem.NodeId) mem.TypeI
 }
 
 pub fn (mut c Checker) check_jsx_fragment(node mem.NodeId) mem.TypeId {
-	children := c.sf.tree.list_slice(c.sf.tree.get_list_field(node, ast.slot_children[..]))
+	children := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_children))
 	c.check_jsx_children(children)
 	jsx_elem := c.get_jsx_element_type()
 	if jsx_elem != mem.nil_type_id {
@@ -29,8 +29,8 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	if opening == mem.nil_node_id {
 		return c.store.any_type
 	}
-	tag_name := c.sf.tree.get_node_field(opening, ast.slot_tag_name[..])
-	attrs_node := c.sf.tree.get_node_field(opening, ast.slot_attributes[..])
+	tag_name := c.sf.tree.get_node_field_row(opening, &ast.slot_tag_name)
+	attrs_node := c.sf.tree.get_node_field_row(opening, &ast.slot_attributes)
 	type_args_list := c.sf.tree.type_arguments_of(opening)
 	type_arg_nodes := c.sf.tree.list_slice(type_args_list)
 	mut explicit_targs := []mem.TypeId{cap: type_arg_nodes.len}
@@ -169,7 +169,7 @@ fn (c &Checker) get_jsx_tag_name_text(tag_name mem.NodeId) string {
 		return c.sf.tree.identifier_text(tag_name)
 	}
 	if k == .jsx_namespaced_name {
-		ns := c.sf.tree.text_of(c.sf.tree.get_node_field(tag_name, ast.slot_namespace[..]))
+		ns := c.sf.tree.text_of(c.sf.tree.get_node_field_row(tag_name, &ast.slot_namespace))
 		nm := c.sf.tree.text_of(c.sf.tree.name_of(tag_name))
 		return '${ns}:${nm}'
 	}
@@ -267,12 +267,54 @@ fn (mut c Checker) check_jsx_children(children []mem.NodeId) mem.TypeId {
 fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
 	jsx_sym := c.env.lookup_global('JSX')
 	if jsx_sym != nil_global_symbol_id {
-		return jsx_sym
+		return c.resolve_alias(jsx_sym)
 	}
+	jsx_atom := c.intern_atom('JSX')
+	mut candidates := []string{}
 	if c.env.options.react_namespace != '' {
-		if rsym := c.env.globals[c.intern_atom(c.env.options.react_namespace)] {
-			if jid := c.env.symbols[rsym].exports[c.intern_atom('JSX')] {
-				return jid
+		candidates << c.env.options.react_namespace
+	}
+	candidates << 'React'
+	for cname in candidates {
+		if rsym := c.env.globals[c.intern_atom(cname)] {
+			resolved_r := c.resolve_alias(rsym)
+			if jid := c.env.symbols[resolved_r].exports[jsx_atom] {
+				return c.resolve_alias(jid)
+			}
+		}
+	}
+	// Check `react/jsx-runtime`, `react/jsx-dev-runtime`, or `react` module exports for `JSX`
+	for mod_name in ['react/jsx-runtime', 'react/jsx-dev-runtime', 'react'] {
+		amb := c.env.lookup_ambient_module(mod_name)
+		if amb != nil_global_symbol_id {
+			if jid := c.env.symbols[amb].exports[jsx_atom] {
+				return c.resolve_alias(jid)
+			}
+			exp_eq_atom := c.intern_atom('export=')
+			if eq := c.env.symbols[amb].exports[exp_eq_atom] {
+				req := c.resolve_alias(eq)
+				if jid := c.env.symbols[req].exports[jsx_atom] {
+					return c.resolve_alias(jid)
+				}
+			}
+		}
+		if c.sf != nil {
+			target_fid := c.env.resolve_module_specifier(c.sf.file_id, mod_name)
+			if target_fid != mem.nil_file_id {
+				t_idx := c.env.file_index(target_fid)
+				if t_idx >= 0 && c.env.module_symbols[t_idx] != nil_global_symbol_id {
+					msym := c.env.module_symbols[t_idx]
+					if jid := c.env.symbols[msym].exports[jsx_atom] {
+						return c.resolve_alias(jid)
+					}
+					exp_eq_atom := c.intern_atom('export=')
+					if eq := c.env.symbols[msym].exports[exp_eq_atom] {
+						req := c.resolve_alias(eq)
+						if jid := c.env.symbols[req].exports[jsx_atom] {
+							return c.resolve_alias(jid)
+						}
+					}
+				}
 			}
 		}
 	}

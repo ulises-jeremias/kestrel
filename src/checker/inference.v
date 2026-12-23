@@ -517,36 +517,80 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 		if is_new && !is_super && (c.store.get_sig(sigs[0]).flags & sig_abstract) != 0 {
 			c.error_at_node(expr, 2511)
 		}
-		res_sig, ret_ty, _ := c.try_resolve_signature(expr, sigs[0], type_args, args, true)
+		res_sig, ret_ty, _ := c.try_resolve_signature(expr, sigs[0], type_args, args,
+			[]mem.TypeId{}, true)
 		return res_sig, ret_ty
+	}
+
+	// Pre-check non-context-sensitive arguments ONCE across all overload candidates
+	// so nested overloaded calls (e.g. Effect `pipe`/`dual`) remain O(N) instead of O(M^D).
+	mut has_const_tp := false
+	for sid in sigs {
+		sd := c.store.get_sig(sid)
+		for ti in 0 .. sd.type_params_len {
+			tp := c.store.type_list_at(sd.type_params_start + ti)
+			if (c.store.get(tp).extra_u8 & 2) != 0 {
+				has_const_tp = true
+				break
+			}
+		}
+		if has_const_tp {
+			break
+		}
+	}
+	mut pre_arg_types := []mem.TypeId{len: args.len}
+	if !has_const_tp {
+		for i, arg in args {
+			if !c.is_context_sensitive_for_call_cache(arg) {
+				pre_arg_types[i] = c.check_expression(arg)
+			}
+		}
 	}
 
 	// Overload resolution: try candidates silently until one succeeds!
 	for sig_id in sigs {
-		res_sig, ret_ty, ok := c.try_resolve_signature(expr, sig_id, type_args, args, false)
+		diag_mark := c.file_diagnostics.len
+		res_sig, ret_ty, ok := c.try_resolve_signature(expr, sig_id, type_args, args,
+			pre_arg_types, false)
 		if ok {
 			if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
 				c.error_at_node(expr, 2511)
 			}
-			// Re-run on winning overload with diagnostics/contextual checking enabled if needed
 			return res_sig, ret_ty
+		}
+		if c.file_diagnostics.len > diag_mark {
+			c.file_diagnostics.trim(diag_mark)
 		}
 	}
 
-	// None matched: check arguments for inner errors and report overload mismatch with elaboration
-	for arg in args {
-		c.check_expression(arg)
+	// None matched: check remaining un-checked arguments and report overload mismatch with elaboration
+	for i, arg in args {
+		if pre_arg_types[i] == mem.nil_type_id {
+			c.check_expression(arg)
+		}
 	}
 	err_node := if args.len > 0 { args[0] } else { expr }
-	last_sig := sigs[sigs.len - 1]
+	// Pick last arity-compatible overload for clearer elaboration if available
+	eff_count := c.count_expanded_args(args)
+	mut last_sig := sigs[sigs.len - 1]
+	for s_i := sigs.len - 1; s_i >= 0; s_i-- {
+		cand := c.store.get_sig(sigs[s_i])
+		cand_params := c.store.sig_param_slice(cand.params_start, cand.params_len)
+		cand_rest := cand_params.len > 0 && cand_params[cand_params.len - 1].is_rest
+		if eff_count >= int(cand.min_arg_count) && (cand_rest || eff_count <= cand_params.len) {
+			last_sig = sigs[s_i]
+			break
+		}
+	}
 	prev_count := c.file_diagnostics.len
-	_, last_ret, _ := c.try_resolve_signature(expr, last_sig, type_args, args, true)
+	_, last_ret, _ := c.try_resolve_signature(expr, last_sig, type_args, args, pre_arg_types,
+		true)
 	mut last_err := []diag.Diagnostic{}
 	if c.file_diagnostics.len > prev_count {
 		for idx in prev_count .. c.file_diagnostics.len {
 			last_err << c.file_diagnostics[idx]
 		}
-		c.file_diagnostics = c.file_diagnostics[..prev_count].clone()
+		c.file_diagnostics.trim(prev_count)
 	}
 	r := binder.get_error_range_for_node(c.sf, err_node)
 	dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
@@ -563,7 +607,7 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 	return last_sig, last_ret
 }
 
-fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, args []mem.NodeId, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {
+fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {
 	sig := c.store.get_sig(sig_id)
 	type_params := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
 	params := c.store.sig_param_slice(sig.params_start, sig.params_len)
@@ -584,28 +628,42 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		return sig_id, sig.resolved_ret_type, false
 	}
 
-	// Type argument count check
-	if explicit_type_args.len > 0 && explicit_type_args.len != type_params.len {
+	// Type argument count check (honoring default type arguments)
+	mut min_type_args := type_params.len
+	for min_type_args > 0 && c.store.get(type_params[min_type_args - 1]).type1 != mem.nil_type_id {
+		min_type_args--
+	}
+	if explicit_type_args.len > 0
+		&& (explicit_type_args.len < min_type_args || explicit_type_args.len > type_params.len) {
 		if report_errors {
-			c.error_at_node(call_expr, 2558, type_params.len.str(), explicit_type_args.len.str())
+			exp_str := if min_type_args == type_params.len {
+				type_params.len.str()
+			} else {
+				'${min_type_args}-${type_params.len}'
+			}
+			c.error_at_node(call_expr, 2558, exp_str, explicit_type_args.len.str())
 		}
 		return sig_id, sig.resolved_ret_type, false
 	}
 
 	mut inst_sig_id := sig_id
 	mut mapper := nil_mapper_id
+	mut pass1_args := []mem.TypeId{}
+	mut pass2_args := []mem.TypeId{}
+	mut pass2_ptys := []mem.TypeId{}
 
 	if type_params.len > 0 {
 		if explicit_type_args.len > 0 {
-			mapper = c.store.create_type_mapper(type_params, explicit_type_args)
+			eff_type_args := c.fill_default_type_arguments(type_params, explicit_type_args)
+			mapper = c.store.create_type_mapper(type_params, eff_type_args)
 			// Check type argument constraints
 			for i, tp in type_params {
 				con := c.get_constraint_of_type_parameter(tp)
 				if con != mem.nil_type_id {
 					inst_con := c.instantiate_type(con, mapper)
-					if !c.is_type_assignable_to(explicit_type_args[i], inst_con) {
+					if !c.is_type_assignable_to(eff_type_args[i], inst_con) {
 						if report_errors {
-							c.error_at_node(call_expr, 2344, c.type_to_string(explicit_type_args[i]),
+							c.error_at_node(call_expr, 2344, c.type_to_string(eff_type_args[i]),
 								c.type_to_string(inst_con))
 						}
 						return sig_id, sig.resolved_ret_type, false
@@ -616,6 +674,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		} else {
 			// Two-pass generic type inference!
 			mut ctx := c.create_inference_context(type_params)
+			pass1_args = []mem.TypeId{len: args.len}
 			// Pass 1: infer from non-context-sensitive arguments
 			for i, arg in args {
 				if c.is_context_sensitive_expr(arg) {
@@ -626,11 +685,15 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					continue
 				}
 				use_const := c.param_uses_const_type_param(p_ty, type_params)
-				arg_ty := if use_const {
+				arg_ty := if !use_const && pre_arg_types.len == args.len
+					&& pre_arg_types[i] != mem.nil_type_id {
+					pre_arg_types[i]
+				} else if use_const {
 					c.check_const_assertion_expr(arg)
 				} else {
 					c.check_expression_for_call(arg, mem.nil_type_id, report_errors)
 				}
+				pass1_args[i] = arg_ty
 				c.infer_types(mut ctx, arg_ty, p_ty, false, 0)
 			}
 			// Fallback: infer from contextual return type only for type params with no arg candidates
@@ -656,10 +719,12 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				}
 			}
 			inferred_pass1 := c.get_inferred_types(mut ctx)
-			mapper1 := c.store.create_type_mapper(type_params, inferred_pass1)
+			mut mapper1 := c.store.create_type_mapper(type_params, inferred_pass1)
 
 			// Pass 2: contextually type context-sensitive args (callbacks/lambdas) & re-infer return/body
 			mut had_ctx_sensitive := false
+			pass2_args = []mem.TypeId{len: args.len}
+			pass2_ptys = []mem.TypeId{len: args.len}
 			for i, arg in args {
 				if !c.is_context_sensitive_expr(arg) {
 					continue
@@ -671,7 +736,28 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				}
 				ctx_p_ty := c.instantiate_type(p_ty, mapper1)
 				arg_ty := c.check_expression_with_contextual_type(arg, ctx_p_ty)
+				pass2_args[i] = arg_ty
+				pass2_ptys[i] = ctx_p_ty
+				mut had_empty := false
+				for info in ctx.inferences {
+					if info.candidates.len == 0 && info.contra_candidates.len == 0 {
+						had_empty = true
+						break
+					}
+				}
 				c.infer_types(mut ctx, arg_ty, p_ty, false, 0)
+				if had_empty && i + 1 < args.len {
+					mut has_more_ctx := false
+					for j in i + 1 .. args.len {
+						if c.is_context_sensitive_expr(args[j]) {
+							has_more_ctx = true
+							break
+						}
+					}
+					if has_more_ctx {
+						mapper1 = c.store.create_type_mapper(type_params, c.get_inferred_types(mut ctx))
+					}
+				}
 			}
 			inferred := if had_ctx_sensitive {
 				c.get_inferred_types(mut ctx)
@@ -734,7 +820,17 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		if p_ty == mem.nil_type_id {
 			continue
 		}
-		arg_ty := c.check_expression_with_contextual_type(arg, p_ty)
+		arg_ty := if pre_arg_types.len == args.len && pre_arg_types[i] != mem.nil_type_id {
+			pre_arg_types[i]
+		} else if pass1_args.len == args.len && pass1_args[i] != mem.nil_type_id
+			&& !c.is_context_sensitive_for_call_cache(arg) {
+			pass1_args[i]
+		} else if pass2_args.len == args.len && pass2_args[i] != mem.nil_type_id
+			&& pass2_ptys[i] == p_ty {
+			pass2_args[i]
+		} else {
+			c.check_expression_with_contextual_type(arg, p_ty)
+		}
 		if report_errors {
 			if !c.check_type_assignable_to_with_code(arg_ty, p_ty, arg, 2345) {
 				all_ok = false
@@ -812,6 +908,19 @@ fn (c &Checker) is_context_sensitive_expr(node mem.NodeId) bool {
 	}
 	if k == .parenthesized_expression {
 		return c.is_context_sensitive_expr(c.sf.tree.expression_of(node))
+	}
+	return false
+}
+
+fn (c &Checker) is_context_sensitive_for_call_cache(node mem.NodeId) bool {
+	k := c.sf.kind(node)
+	if k == .arrow_function || k == .function_expression || k == .object_literal_expression
+		|| k == .array_literal_expression || k == .spread_element
+		|| k == .conditional_expression {
+		return true
+	}
+	if k == .parenthesized_expression {
+		return c.is_context_sensitive_for_call_cache(c.sf.tree.expression_of(node))
 	}
 	return false
 }
@@ -921,15 +1030,15 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 			}
 		}
 		.binary_expression {
-			op := c.sf.kind(c.sf.tree.get_node_field(parent, ast.slot_operator_token[..]))
-			if op == .equals_token && c.sf.tree.get_node_field(parent, ast.slot_right[..]) == node {
-				left := c.sf.tree.get_node_field(parent, ast.slot_left[..])
+			op := c.sf.kind(c.sf.tree.get_node_field_row(parent, &ast.slot_operator_token))
+			if op == .equals_token && c.sf.tree.get_node_field_row(parent, &ast.slot_right) == node {
+				left := c.sf.tree.get_node_field_row(parent, &ast.slot_left)
 				return c.check_expression(left)
 			}
 		}
 		.conditional_expression {
-			wt := c.sf.tree.get_node_field(parent, ast.slot_when_true[..])
-			wf := c.sf.tree.get_node_field(parent, ast.slot_when_false[..])
+			wt := c.sf.tree.get_node_field_row(parent, &ast.slot_when_true)
+			wf := c.sf.tree.get_node_field_row(parent, &ast.slot_when_false)
 			if node == wt || node == wf {
 				return c.get_contextual_type_for_node(parent)
 			}

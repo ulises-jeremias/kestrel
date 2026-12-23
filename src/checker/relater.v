@@ -222,6 +222,24 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	if source == target {
 		return true
 	}
+	mut fast_state := RelationState{
+		kind: kind
+		error_node: mem.nil_node_id
+	}
+	fast_res := c.relate_types(source, target, mut fast_state)
+	if fast_state.hit_limit {
+		c.rules.note_limit()
+		if report_errors && error_node != mem.nil_node_id {
+			c.error_at_node(error_node, 2589)
+		}
+		return false
+	}
+	if fast_res != .false_ {
+		return true
+	}
+	if !report_errors || error_node == mem.nil_node_id {
+		return false
+	}
 	mut state := RelationState{
 		kind: kind
 		error_node: error_node
@@ -229,12 +247,10 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	res := c.relate_types(source, target, mut state)
 	if state.hit_limit {
 		c.rules.note_limit()
-		if report_errors && error_node != mem.nil_node_id {
-			c.error_at_node(error_node, 2589)
-		}
+		c.error_at_node(error_node, 2589)
 		return false
 	}
-	if res == .false_ && report_errors && error_node != mem.nil_node_id {
+	if res == .false_ {
 		if state.error_code != 0 {
 			en := if state.error_node_override != mem.nil_node_id {
 				state.error_node_override
@@ -351,13 +367,12 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		}
 	}
 
-	// Check cache when not tracking error details
+	// Check cache: positive (.true_) hits skip checking even when error_node != nil;
+	// negative (.false_) hits skip re-checking whenever error details aren't needed.
 	cache_idx := int(state.kind)
-	if state.error_node == mem.nil_node_id && state.depth == 0 {
-		cached := c.relations[cache_idx].get(source, target)
-		if cached != .unknown {
-			return cached
-		}
+	cached := c.relations[cache_idx].get(source, target)
+	if cached == .true_ || (cached == .false_ && state.error_node == mem.nil_node_id) {
+		return cached
 	}
 
 	// Depth & cycle guards
@@ -373,6 +388,8 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		}
 	}
 
+	saved_in_cycle := state.in_cycle
+	state.in_cycle = false
 	state.depth++
 	state.source_stack << source
 	state.target_stack << target
@@ -381,9 +398,10 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	state.target_stack.pop()
 	state.depth--
 
-	if res != .maybe && !state.in_cycle && !state.hit_limit && state.depth == 0 {
+	if res != .maybe && !state.in_cycle && !state.hit_limit && state.error_node == mem.nil_node_id {
 		c.relations[cache_idx].set(source, target, res)
 	}
+	state.in_cycle = saved_in_cycle || state.in_cycle
 	return res
 }
 
@@ -492,9 +510,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 2. Union source: every member of source must be related to target
 	if (sf & tf_union) != 0 {
-		members := c.store.type_list_slice(sd.scalar0, sd.scalar1)
 		mut all_ok := Ternary.true_
-		for m in members {
+		for i in 0 .. sd.scalar1 {
+			m := c.store.type_list_at(sd.scalar0 + i)
 			r := c.relate_types(m, target, mut state)
 			if r == .false_ {
 				return .false_
@@ -508,13 +526,15 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 3. Union target: source must be related to at least one member of target
 	if (tf & tf_union) != 0 {
-		members := c.store.type_list_slice(td.scalar0, td.scalar1)
 		// Save error state so failed union branch probes don't clobber unless all fail
 		saved_code := state.error_code
-		saved_args := state.error_args.clone()
-		for m in members {
+		saved_args := if state.error_args.len > 0 { state.error_args.clone() } else { []string{} }
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
 			state.error_code = 0
-			state.error_args = []string{}
+			if state.error_args.len > 0 {
+				state.error_args = []string{}
+			}
 			r := c.relate_types(source, m, mut state)
 			if r != .false_ {
 				state.error_code = saved_code
@@ -529,9 +549,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 4. Intersection target: source must be related to EVERY member of target
 	if (tf & tf_intersection) != 0 {
-		members := c.store.type_list_slice(td.scalar0, td.scalar1)
 		mut all_ok := Ternary.true_
-		for m in members {
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
 			r := c.relate_types(source, m, mut state)
 			if r == .false_ {
 				return .false_
@@ -545,8 +565,8 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 5. Intersection source: at least one member OR combined structured object relates to target
 	if (sf & tf_intersection) != 0 {
-		members := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-		for m in members {
+		for i in 0 .. sd.scalar1 {
+			m := c.store.type_list_at(sd.scalar0 + i)
 			r := c.relate_types(m, target, mut state)
 			if r != .false_ {
 				return r
@@ -778,6 +798,17 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		}
 	}
 
+	if sd.kind == .mapped {
+		ev := c.evaluate_mapped_type(source)
+		if ev != source && ev != mem.nil_type_id {
+			return c.relate_types(ev, target, mut state)
+		}
+		bc := c.get_base_constraint_of_type(source)
+		if bc != mem.nil_type_id && bc != source {
+			return c.relate_types(bc, target, mut state)
+		}
+	}
+
 	// Structured object / interface / class / tuple / array / function types
 	if (sf & tf_object) != 0 && (tf & tf_object) != 0 {
 		// Same generic TypeReference fast path (with variance check)
@@ -951,15 +982,6 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	sm := c.resolve_structured_type_members(source)
 	tm := c.resolve_structured_type_members(target)
 
-	s_props := c.store.prop_slice(sm.props_start, sm.props_len)
-	t_props := c.store.prop_slice(tm.props_start, tm.props_len)
-	s_calls := c.store.sig_list_slice(sm.call_sigs_start, sm.call_sigs_len)
-	t_calls := c.store.sig_list_slice(tm.call_sigs_start, tm.call_sigs_len)
-	s_ctors := c.store.sig_list_slice(sm.ctor_sigs_start, sm.ctor_sigs_len)
-	t_ctors := c.store.sig_list_slice(tm.ctor_sigs_start, tm.ctor_sigs_len)
-	s_indices := c.store.index_slice(sm.indices_start, sm.indices_len)
-	t_indices := c.store.index_slice(tm.indices_start, tm.indices_len)
-
 	// 1. Weak type detection (TS2559): target has properties, all optional, no signatures/indices,
 	//    and source has properties with ZERO overlap.
 	sd := c.store.get(source)
@@ -975,12 +997,19 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		&& c.env.get_symbol(c.store.get(td.type0).symbol).name == 'NoInfer' {
 		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
 	}
-	if t_props.len > 0 && t_calls.len == 0 && t_ctors.len == 0 && t_indices.len == 0 {
-		all_opt := t_props.all(it.is_optional)
-		if all_opt && s_props.len > 0 {
+	if tm.props_len > 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0 {
+		mut all_opt := true
+		for ti in 0 .. tm.props_len {
+			if !c.store.prop_at(tm.props_start + ti).is_optional {
+				all_opt = false
+				break
+			}
+		}
+		if all_opt && sm.props_len > 0 {
 			mut has_common := false
-			for sp in s_props {
-				if c.has_property_named(t_props, sp.name_atom) {
+			for si in 0 .. sm.props_len {
+				sp := c.store.prop_at(sm.props_start + si)
+				if c.store.find_property(tm.props_start, tm.props_len, sp.name_atom) != none {
 					has_common = true
 					break
 				}
@@ -996,9 +1025,10 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	}
 
 	// 2. Excess property check for fresh object literal
-	if (sd.object_flags & of_fresh_literal) != 0 && t_indices.len == 0 && !c.is_empty_object_type(target) {
-		for sp in s_props {
-			if !c.has_property_named(t_props, sp.name_atom) {
+	if (sd.object_flags & of_fresh_literal) != 0 && tm.indices_len == 0 && !c.is_empty_object_type(target) {
+		for si in 0 .. sm.props_len {
+			sp := c.store.prop_at(sm.props_start + si)
+			if c.store.find_property(tm.props_start, tm.props_len, sp.name_atom) == none {
 				if state.error_node != mem.nil_node_id && state.error_code == 0 {
 					state.error_code = 2353
 					state.error_args = [c.atom_text(sp.name_atom), c.type_to_string(target)]
@@ -1014,84 +1044,79 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	// 3. Properties relation
 	exact_opt := c.exact_optional_property_types()
 	strict_null := c.strict_null_checks()
-	for tp in t_props {
-		mut found := false
-		for sp in s_props {
-			if sp.name_atom == tp.name_atom {
-				found = true
-				// Private/protected nominal check
-				if (tp.is_private || tp.is_protected || sp.is_private || sp.is_protected)
-					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
-					return .false_
-				}
-				if sp.is_optional && !tp.is_optional {
-					if state.error_node != mem.nil_node_id && state.error_code == 0 {
-						state.error_code = 2322
-						state.error_args = [c.type_to_string(source), c.type_to_string(target)]
-					}
-					return .false_
-				}
-				// Check read type
-				mut s_prop_ty := sp.prop_type
-				mut t_prop_ty := tp.prop_type
-				if sp.is_optional && strict_null {
-					s_prop_ty = c.get_optional_type(s_prop_ty, true)
-				}
-				if tp.is_optional && strict_null && !exact_opt {
-					t_prop_ty = c.get_optional_type(t_prop_ty, true)
-				}
-				if c.relate_types(s_prop_ty, t_prop_ty, mut state) == .false_ {
-					if state.error_node != mem.nil_node_id && state.error_code == 0
-						&& (sd.object_flags & of_object_literal) != 0
-						&& sp.decl_file == c.sf.file_id && sp.decl_node != mem.nil_node_id {
-						s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
-						state.error_code = 2322
-						state.error_args = [c.type_to_string(s_err), c.type_to_string(t_prop_ty)]
-						state.error_node_override = sp.decl_node
-					}
-					return .false_
-				}
-				if exact_opt && tp.is_optional && !sp.is_optional {
-					// With exactOptionalPropertyTypes, explicit `undefined` cannot be assigned to `{ p?: T }`
-					if (c.store.flags(sp.prop_type) & tf_undefined) != 0
-						&& (c.store.flags(tp.prop_type) & tf_undefined) == 0 {
-						return .false_
-					}
-				}
-				break
+	for ti in 0 .. tm.props_len {
+		tp := c.store.prop_at(tm.props_start + ti)
+		if sp := c.store.find_property(sm.props_start, sm.props_len, tp.name_atom) {
+			// Private/protected nominal check
+			if (tp.is_private || tp.is_protected || sp.is_private || sp.is_protected)
+				&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
+				return .false_
 			}
-		}
-		if !found {
-			if !tp.is_optional {
-				// Check if source has string index signature
-				if sm.has_string_index {
-					if c.relate_types(sm.string_index_ty, tp.prop_type, mut state) == .false_ {
-						return .false_
-					}
-					continue
-				}
-				is_s_arr_or_tup := c.is_array_type(source) || sd.kind == .tuple
-				is_t_arr_or_tup := c.is_array_type(target) || td.kind == .tuple
-				is_fn_to_non_fn := s_calls.len > 0 && t_calls.len == 0
-				if state.error_node != mem.nil_node_id && state.error_code == 0
-					&& !state.in_signature && !is_fn_to_non_fn && is_s_arr_or_tup == is_t_arr_or_tup {
-					state.error_code = 2741
-					state.error_args = [
-						c.atom_text(tp.name_atom),
-						c.type_to_string(source),
-						c.type_to_string(target),
-					]
+			if sp.is_optional && !tp.is_optional {
+				if state.error_node != mem.nil_node_id && state.error_code == 0 {
+					state.error_code = 2322
+					state.error_args = [c.type_to_string(source), c.type_to_string(target)]
 				}
 				return .false_
 			}
+			// Check read type
+			mut s_prop_ty := sp.prop_type
+			mut t_prop_ty := tp.prop_type
+			if sp.is_optional && strict_null {
+				s_prop_ty = c.get_optional_type(s_prop_ty, true)
+			}
+			if tp.is_optional && strict_null && !exact_opt {
+				t_prop_ty = c.get_optional_type(t_prop_ty, true)
+			}
+			if c.relate_types(s_prop_ty, t_prop_ty, mut state) == .false_ {
+				if state.error_node != mem.nil_node_id && state.error_code == 0
+					&& (sd.object_flags & of_object_literal) != 0
+					&& sp.decl_file == c.sf.file_id && sp.decl_node != mem.nil_node_id {
+					s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
+					state.error_code = 2322
+					state.error_args = [c.type_to_string(s_err), c.type_to_string(t_prop_ty)]
+					state.error_node_override = sp.decl_node
+				}
+				return .false_
+			}
+			if exact_opt && tp.is_optional && !sp.is_optional {
+				// With exactOptionalPropertyTypes, explicit `undefined` cannot be assigned to `{ p?: T }`
+				if (c.store.flags(sp.prop_type) & tf_undefined) != 0
+					&& (c.store.flags(tp.prop_type) & tf_undefined) == 0 {
+					return .false_
+				}
+			}
+		} else if !tp.is_optional {
+			// Check if source has string index signature
+			if sm.has_string_index {
+				if c.relate_types(sm.string_index_ty, tp.prop_type, mut state) == .false_ {
+					return .false_
+				}
+				continue
+			}
+			is_s_arr_or_tup := c.is_array_type(source) || sd.kind == .tuple
+			is_t_arr_or_tup := c.is_array_type(target) || td.kind == .tuple
+			is_fn_to_non_fn := sm.call_sigs_len > 0 && tm.call_sigs_len == 0
+			if state.error_node != mem.nil_node_id && state.error_code == 0
+				&& !state.in_signature && !is_fn_to_non_fn && is_s_arr_or_tup == is_t_arr_or_tup {
+				state.error_code = 2741
+				state.error_args = [
+					c.atom_text(tp.name_atom),
+					c.type_to_string(source),
+					c.type_to_string(target),
+				]
+			}
+			return .false_
 		}
 	}
 
 	// 4. Index signatures relation
-	for t_ix in t_indices {
+	for ti in 0 .. tm.indices_len {
+		t_ix := c.store.index_at(tm.indices_start + ti)
 		t_kt := c.store.get(t_ix.key_type)
 		mut matched := false
-		for s_ix in s_indices {
+		for si in 0 .. sm.indices_len {
+			s_ix := c.store.index_at(sm.indices_start + si)
 			s_kt := c.store.get(s_ix.key_type)
 			if s_kt.flags == t_kt.flags || ((s_kt.flags & tf_string) != 0 && (t_kt.flags & tf_number) != 0) {
 				matched = true
@@ -1107,7 +1132,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			if (sd.object_flags & of_interface) != 0 || (sd.object_flags & of_class) != 0 {
 				return .false_
 			}
-			for sp in s_props {
+			for si in 0 .. sm.props_len {
+				sp := c.store.prop_at(sm.props_start + si)
 				if c.relate_types(sp.prop_type, t_ix.value_type, mut state) == .false_ {
 					return .false_
 				}
@@ -1116,13 +1142,15 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	}
 
 	// 5. Call signatures relation
-	if t_calls.len > 0 {
-		if s_calls.len == 0 {
+	if tm.call_sigs_len > 0 {
+		if sm.call_sigs_len == 0 {
 			return .false_
 		}
-		for tsig_id in t_calls {
+		for ti in 0 .. tm.call_sigs_len {
+			tsig_id := c.store.sig_list_at(tm.call_sigs_start + ti)
 			mut sig_ok := false
-			for ssig_id in s_calls {
+			for si in 0 .. sm.call_sigs_len {
+				ssig_id := c.store.sig_list_at(sm.call_sigs_start + si)
 				if c.relate_signatures(ssig_id, tsig_id, mut state) != .false_ {
 					sig_ok = true
 					break
@@ -1135,13 +1163,15 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	}
 
 	// 6. Construct signatures relation
-	if t_ctors.len > 0 {
-		if s_ctors.len == 0 {
+	if tm.ctor_sigs_len > 0 {
+		if sm.ctor_sigs_len == 0 {
 			return .false_
 		}
-		for tsig_id in t_ctors {
+		for ti in 0 .. tm.ctor_sigs_len {
+			tsig_id := c.store.sig_list_at(tm.ctor_sigs_start + ti)
 			mut sig_ok := false
-			for ssig_id in s_ctors {
+			for si in 0 .. sm.ctor_sigs_len {
+				ssig_id := c.store.sig_list_at(sm.ctor_sigs_start + si)
 				if c.relate_signatures(ssig_id, tsig_id, mut state) != .false_ {
 					sig_ok = true
 					break
