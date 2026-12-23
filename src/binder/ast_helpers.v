@@ -107,12 +107,12 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 			error_node = get_name_of_declaration(sf, node)
 		}
 		.class_expression {
-			error_node = sf.tree.name_of(node)
+			error_node = fast_name_of(sf, node)
 		}
 		.case_clause, .default_clause {
 			start := skip_trivia(sf.text, int(sf.pos(node)))
 			mut end := int(sf.end(node))
-			stmts := sf.tree.statements_of(node)
+			stmts := fast_stmts_of(sf, node)
 			if sf.tree.list_len(stmts) > 0 {
 				end = int(sf.pos(sf.tree.list_at(stmts, 0)))
 			}
@@ -164,7 +164,7 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 
 @[inline]
 pub fn has_syntactic_modifier(sf &ast.SourceFileData, node mem.NodeId, flag ast.ModifierFlags) bool {
-	return (sf.tree.modifier_flags_of(node) & flag) != 0
+	return (fast_mod_flags(sf, node) & flag) != 0
 }
 
 pub fn get_root_declaration(sf &ast.SourceFileData, node_in mem.NodeId) mem.NodeId {
@@ -185,14 +185,17 @@ pub fn get_root_declaration(sf &ast.SourceFileData, node_in mem.NodeId) mem.Node
 
 pub fn get_combined_modifier_flags(sf &ast.SourceFileData, node_in mem.NodeId) ast.ModifierFlags {
 	mut node := get_root_declaration(sf, node_in)
-	mut flags := sf.tree.modifier_flags_of(node)
+	mut flags := fast_mod_flags(sf, node)
+	if sf.kind(node) == .module_declaration && (sf.tree.flags(node) & ast.nf_nested_namespace) != 0 {
+		flags |= ast.mf_export
+	}
 	if sf.kind(node) == .variable_declaration {
 		node = sf.tree.parent(node) // VariableDeclarationList
 	}
 	if node != mem.nil_node_id && sf.kind(node) == .variable_declaration_list {
 		parent := sf.tree.parent(node) // VariableStatement or ForStatement
 		if parent != mem.nil_node_id {
-			flags |= sf.tree.modifier_flags_of(parent)
+			flags |= fast_mod_flags(sf, parent)
 		}
 	}
 	return flags
@@ -217,7 +220,7 @@ pub fn get_combined_node_flags(sf &ast.SourceFileData, node_in mem.NodeId) ast.N
 pub fn skip_parentheses(sf &ast.SourceFileData, node_in mem.NodeId) mem.NodeId {
 	mut node := node_in
 	for node != mem.nil_node_id && sf.kind(node) == .parenthesized_expression {
-		node = sf.tree.expression_of(node)
+		node = fast_expr_of(sf, node)
 	}
 	return node
 }
@@ -251,7 +254,7 @@ pub fn is_in_js_file(sf &ast.SourceFileData, node mem.NodeId) bool {
 }
 
 pub fn is_static(sf &ast.SourceFileData, node mem.NodeId) bool {
-	return (sf.tree.modifier_flags_of(node) & ast.mf_static) != 0
+	return (fast_mod_flags(sf, node) & ast.mf_static) != 0
 }
 
 pub fn is_enum_const(sf &ast.SourceFileData, node mem.NodeId) bool {
@@ -260,7 +263,7 @@ pub fn is_enum_const(sf &ast.SourceFileData, node mem.NodeId) bool {
 
 pub fn is_auto_accessor_property_declaration(sf &ast.SourceFileData, node mem.NodeId) bool {
 	return sf.kind(node) == .property_declaration
-		&& (sf.tree.modifier_flags_of(node) & ast.mf_accessor) != 0
+		&& (fast_mod_flags(sf, node) & ast.mf_accessor) != 0
 }
 
 pub fn is_object_literal_method(sf &ast.SourceFileData, node mem.NodeId) bool {
@@ -280,7 +283,7 @@ pub fn is_object_literal_or_class_expression_method_or_accessor(sf &ast.SourceFi
 pub fn is_async_function(sf &ast.SourceFileData, node mem.NodeId) bool {
 	k := sf.kind(node)
 	return (k == .function_declaration || k == .function_expression || k == .arrow_function
-		|| k == .method_declaration) && (sf.tree.modifier_flags_of(node) & ast.mf_async) != 0
+		|| k == .method_declaration) && (fast_mod_flags(sf, node) & ast.mf_async) != 0
 }
 
 pub fn is_binding_pattern(sf &ast.SourceFileData, node mem.NodeId) bool {
@@ -325,8 +328,8 @@ pub fn is_string_or_numeric_literal_like(sf &ast.SourceFileData, node mem.NodeId
 
 pub fn is_signed_numeric_literal(sf &ast.SourceFileData, node mem.NodeId) bool {
 	if sf.kind(node) == .prefix_unary_expression {
-		op := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_operator[..]))) }
-		operand := sf.tree.get_node_field(node, ast.slot_operand[..])
+		op := fast_op_kind(sf, node)
+		operand := fast_operand_of(sf, node)
 		return (op == .plus_token || op == .minus_token) && sf.kind(operand) == .numeric_literal
 	}
 	return false
@@ -336,7 +339,7 @@ pub fn is_private_identifier_class_element_declaration(sf &ast.SourceFileData, n
 	k := sf.kind(node)
 	if k == .property_declaration || k == .method_declaration || k == .get_accessor
 		|| k == .set_accessor {
-		return sf.kind(sf.tree.name_of(node)) == .private_identifier
+		return sf.kind(fast_name_of(sf, node)) == .private_identifier
 	}
 	return false
 }
@@ -359,12 +362,26 @@ pub enum JSDeclarationKind as u8 {
 	object_define_property_exports
 }
 
+@[inline]
 pub fn is_exports_identifier(sf &ast.SourceFileData, node mem.NodeId) bool {
 	return sf.kind(node) == .identifier && sf.tree.identifier_text(node) == 'exports'
 }
 
+@[inline]
+pub fn is_exports_identifier_atom(sf &ast.SourceFileData, node mem.NodeId, exports_atom mem.AtomId) bool {
+	return exports_atom != mem.empty_atom_id && sf.kind(node) == .identifier
+		&& fast_ident_atom(sf, node) == exports_atom
+}
+
+@[inline]
 pub fn is_module_identifier(sf &ast.SourceFileData, node mem.NodeId) bool {
 	return sf.kind(node) == .identifier && sf.tree.identifier_text(node) == 'module'
+}
+
+@[inline]
+pub fn is_module_identifier_atom(sf &ast.SourceFileData, node mem.NodeId, module_atom mem.AtomId) bool {
+	return module_atom != mem.empty_atom_id && sf.kind(node) == .identifier
+		&& fast_ident_atom(sf, node) == module_atom
 }
 
 pub fn is_access_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
@@ -375,14 +392,14 @@ pub fn is_access_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
 pub fn get_element_or_property_access_name(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
 	k := sf.kind(node)
 	if k == .property_access_expression {
-		name := sf.tree.name_of(node)
+		name := fast_name_of(sf, node)
 		if sf.kind(name) == .identifier {
 			return name
 		}
 		return mem.nil_node_id
 	}
 	if k == .element_access_expression {
-		arg := skip_parentheses(sf, sf.tree.get_node_field(node, ast.slot_argument_expression[..]))
+		arg := skip_parentheses(sf, fast_arg_expr_of(sf, node))
 		if is_string_or_numeric_literal_like(sf, arg) {
 			return arg
 		}
@@ -392,9 +409,27 @@ pub fn get_element_or_property_access_name(sf &ast.SourceFileData, node mem.Node
 }
 
 pub fn is_module_exports_access_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
-	if is_access_expression(sf, node) && is_module_identifier(sf, sf.tree.expression_of(node)) {
+	if is_access_expression(sf, node) && is_module_identifier(sf, fast_expr_of(sf, node)) {
 		name := get_element_or_property_access_name(sf, node)
 		return name != mem.nil_node_id && sf.tree.text_of(name) == 'exports'
+	}
+	return false
+}
+
+pub fn is_module_exports_access_expression_atom(sf &ast.SourceFileData, node mem.NodeId, module_atom mem.AtomId, exports_atom mem.AtomId) bool {
+	if module_atom == mem.empty_atom_id || exports_atom == mem.empty_atom_id {
+		return false
+	}
+	if is_access_expression(sf, node)
+		&& is_module_identifier_atom(sf, fast_expr_of(sf, node), module_atom) {
+		name := get_element_or_property_access_name(sf, node)
+		if name == mem.nil_node_id {
+			return false
+		}
+		if sf.kind(name) == .identifier {
+			return fast_ident_atom(sf, name) == exports_atom
+		}
+		return sf.tree.text_of(name) == 'exports'
 	}
 	return false
 }
@@ -409,17 +444,17 @@ pub fn is_entity_name_expression_ex(sf &ast.SourceFileData, node mem.NodeId, all
 		return true
 	}
 	if k == .property_access_expression {
-		return sf.kind(sf.tree.name_of(node)) == .identifier
-			&& is_entity_name_expression_ex(sf, sf.tree.expression_of(node), allow_js)
+		return sf.kind(fast_name_of(sf, node)) == .identifier
+			&& is_entity_name_expression_ex(sf, fast_expr_of(sf, node), allow_js)
 	}
 	if allow_js {
 		if k == .this_keyword {
 			return true
 		}
 		if k == .element_access_expression {
-			arg := sf.tree.get_node_field(node, ast.slot_argument_expression[..])
+			arg := fast_arg_expr_of(sf, node)
 			return is_string_or_numeric_literal_like(sf, arg)
-				&& is_entity_name_expression_ex(sf, sf.tree.expression_of(node), allow_js)
+				&& is_entity_name_expression_ex(sf, fast_expr_of(sf, node), allow_js)
 		}
 	}
 	return false
@@ -433,13 +468,13 @@ pub fn is_bindable_static_name_expression(sf &ast.SourceFileData, node mem.NodeI
 		return true
 	}
 	if sf.kind(node) == .property_access_expression {
-		expr := sf.tree.expression_of(node)
+		expr := fast_expr_of(sf, node)
 		return (!exclude_this && sf.kind(expr) == .this_keyword)
 			|| is_bindable_static_name_expression(sf, expr, true)
 	}
 	if sf.kind(node) == .element_access_expression {
-		expr := sf.tree.expression_of(node)
-		arg := skip_parentheses(sf, sf.tree.get_node_field(node, ast.slot_argument_expression[..]))
+		expr := fast_expr_of(sf, node)
+		arg := skip_parentheses(sf, fast_arg_expr_of(sf, node))
 		return is_string_or_numeric_literal_like(sf, arg)
 			&& ((!exclude_this && sf.kind(expr) == .this_keyword)
 			|| is_bindable_static_name_expression(sf, expr, true))
@@ -448,14 +483,36 @@ pub fn is_bindable_static_name_expression(sf &ast.SourceFileData, node mem.NodeI
 }
 
 pub fn is_bindable_object_define_property_call(sf &ast.SourceFileData, node mem.NodeId) bool {
-	args_id := sf.tree.arguments_of(node)
+	args_id := fast_args_of(sf, node)
 	if sf.tree.list_len(args_id) == 3 {
-		expr := sf.tree.expression_of(node)
+		expr := fast_expr_of(sf, node)
 		if sf.kind(expr) == .property_access_expression {
-			obj := sf.tree.expression_of(expr)
-			prop := sf.tree.name_of(expr)
+			obj := fast_expr_of(sf, expr)
+			prop := fast_name_of(sf, expr)
 			if sf.kind(obj) == .identifier && sf.tree.identifier_text(obj) == 'Object'
 				&& sf.tree.text_of(prop) == 'defineProperty' {
+				arg0 := sf.tree.list_at(args_id, 0)
+				arg1 := sf.tree.list_at(args_id, 1)
+				return is_string_or_numeric_literal_like(sf, arg1)
+					&& is_bindable_static_name_expression(sf, arg0, true)
+			}
+		}
+	}
+	return false
+}
+
+pub fn is_bindable_object_define_property_call_atoms(sf &ast.SourceFileData, node mem.NodeId, object_atom mem.AtomId, define_prop_atom mem.AtomId) bool {
+	if object_atom == mem.empty_atom_id || define_prop_atom == mem.empty_atom_id {
+		return false
+	}
+	args_id := fast_args_of(sf, node)
+	if sf.tree.list_len(args_id) == 3 {
+		expr := fast_expr_of(sf, node)
+		if sf.kind(expr) == .property_access_expression {
+			obj := fast_expr_of(sf, expr)
+			prop := fast_name_of(sf, expr)
+			if sf.kind(obj) == .identifier && fast_ident_atom(sf, obj) == object_atom
+				&& sf.kind(prop) == .identifier && fast_ident_atom(sf, prop) == define_prop_atom {
 				arg0 := sf.tree.list_at(args_id, 0)
 				arg1 := sf.tree.list_at(args_id, 1)
 				return is_string_or_numeric_literal_like(sf, arg1)
@@ -469,9 +526,9 @@ pub fn is_bindable_object_define_property_call(sf &ast.SourceFileData, node mem.
 pub fn get_assignment_declaration_kind(sf &ast.SourceFileData, node mem.NodeId) JSDeclarationKind {
 	k := sf.kind(node)
 	if k == .binary_expression {
-		op := sf.kind(sf.tree.get_node_field(node, ast.slot_operator_token[..]))
-		left := sf.tree.get_node_field(node, ast.slot_left[..])
-		right := sf.tree.get_node_field(node, ast.slot_right[..])
+		op := sf.kind(fast_op_tok_of(sf, node))
+		left := fast_left_of(sf, node)
+		right := fast_right_of(sf, node)
 		if op == .equals_token && is_access_expression(sf, left) {
 			in_js := is_in_js_file(sf, left)
 			if in_js {
@@ -479,7 +536,7 @@ pub fn get_assignment_declaration_kind(sf &ast.SourceFileData, node mem.NodeId) 
 					&& !is_exports_identifier(sf, right) {
 					return .module_exports
 				}
-				left_expr := sf.tree.expression_of(left)
+				left_expr := fast_expr_of(sf, left)
 				if (is_module_exports_access_expression(sf, left_expr)
 					|| is_exports_identifier(sf, left_expr))
 					&& get_element_or_property_access_name(sf, left) != mem.nil_node_id {
@@ -489,11 +546,11 @@ pub fn get_assignment_declaration_kind(sf &ast.SourceFileData, node mem.NodeId) 
 					return .this_property
 				}
 			}
-			left_expr := sf.tree.expression_of(left)
+			left_expr := fast_expr_of(sf, left)
 			lk := sf.kind(left)
 			if (lk == .property_access_expression
 				&& is_entity_name_expression_ex(sf, left_expr, in_js)
-				&& sf.kind(sf.tree.name_of(left)) == .identifier)
+				&& sf.kind(fast_name_of(sf, left)) == .identifier)
 				|| (lk == .element_access_expression
 				&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
 				return .property
@@ -501,9 +558,61 @@ pub fn get_assignment_declaration_kind(sf &ast.SourceFileData, node mem.NodeId) 
 		}
 	} else if k == .call_expression {
 		if is_in_js_file(sf, node) && is_bindable_object_define_property_call(sf, node) {
-			entity_name := sf.tree.list_at(sf.tree.arguments_of(node), 0)
+			entity_name := sf.tree.list_at(fast_args_of(sf, node), 0)
 			if is_exports_identifier(sf, entity_name)
 				|| is_module_exports_access_expression(sf, entity_name) {
+				return .object_define_property_exports
+			}
+			return .object_define_property_value
+		}
+	}
+	return .none_
+}
+
+pub fn get_assignment_declaration_kind_atoms(sf &ast.SourceFileData, node mem.NodeId, module_atom mem.AtomId, exports_atom mem.AtomId, object_atom mem.AtomId, define_prop_atom mem.AtomId) JSDeclarationKind {
+	k := sf.kind(node)
+	if k == .binary_expression {
+		op := sf.kind(fast_op_tok_of(sf, node))
+		if op != .equals_token {
+			return .none_
+		}
+		left := fast_left_of(sf, node)
+		if !is_access_expression(sf, left) {
+			return .none_
+		}
+		right := fast_right_of(sf, node)
+		in_js := is_in_js_file(sf, left)
+		if in_js {
+			if is_module_exports_access_expression_atom(sf, left, module_atom, exports_atom)
+				&& !is_exports_identifier_atom(sf, right, exports_atom) {
+				return .module_exports
+			}
+			left_expr := fast_expr_of(sf, left)
+			if (is_module_exports_access_expression_atom(sf, left_expr, module_atom,
+				exports_atom) || is_exports_identifier_atom(sf, left_expr, exports_atom))
+				&& get_element_or_property_access_name(sf, left) != mem.nil_node_id {
+				return .exports_property
+			}
+			if sf.kind(left_expr) == .this_keyword {
+				return .this_property
+			}
+		}
+		left_expr := fast_expr_of(sf, left)
+		lk := sf.kind(left)
+		if (lk == .property_access_expression
+			&& is_entity_name_expression_ex(sf, left_expr, in_js)
+			&& sf.kind(fast_name_of(sf, left)) == .identifier)
+			|| (lk == .element_access_expression
+			&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
+			return .property
+		}
+	} else if k == .call_expression {
+		if is_in_js_file(sf, node)
+			&& is_bindable_object_define_property_call_atoms(sf, node, object_atom, define_prop_atom) {
+			entity_name := sf.tree.list_at(fast_args_of(sf, node), 0)
+			if is_exports_identifier_atom(sf, entity_name, exports_atom)
+				|| is_module_exports_access_expression_atom(sf, entity_name, module_atom,
+				exports_atom) {
 				return .object_define_property_exports
 			}
 			return .object_define_property_value
@@ -516,9 +625,9 @@ pub fn is_dynamic_name(sf &ast.SourceFileData, name mem.NodeId) bool {
 	k := sf.kind(name)
 	mut expr := mem.nil_node_id
 	if k == .computed_property_name {
-		expr = sf.tree.expression_of(name)
+		expr = fast_expr_of(sf, name)
 	} else if k == .element_access_expression {
-		expr = skip_parentheses(sf, sf.tree.get_node_field(name, ast.slot_argument_expression[..]))
+		expr = skip_parentheses(sf, fast_arg_expr_of(sf, name))
 	} else {
 		return false
 	}
@@ -535,7 +644,7 @@ pub fn get_non_assigned_name_of_declaration(sf &ast.SourceFileData, decl mem.Nod
 	if k == .binary_expression || k == .call_expression {
 		match get_assignment_declaration_kind(sf, decl) {
 			.property, .this_property, .exports_property {
-				left := sf.tree.get_node_field(decl, ast.slot_left[..])
+				left := fast_left_of(sf, decl)
 				name := get_element_or_property_access_name(sf, left)
 				if name != mem.nil_node_id {
 					return name
@@ -543,20 +652,20 @@ pub fn get_non_assigned_name_of_declaration(sf &ast.SourceFileData, decl mem.Nod
 				return left
 			}
 			.object_define_property_value, .object_define_property_exports {
-				return sf.tree.list_at(sf.tree.arguments_of(decl), 1)
+				return sf.tree.list_at(fast_args_of(sf, decl), 1)
 			}
 			else {}
 		}
 		return mem.nil_node_id
 	}
 	if k == .export_assignment {
-		expr := sf.tree.expression_of(decl)
+		expr := fast_expr_of(sf, decl)
 		if sf.kind(expr) == .identifier {
 			return expr
 		}
 		return mem.nil_node_id
 	}
-	return sf.tree.name_of(decl)
+	return fast_name_of(sf, decl)
 }
 
 pub fn get_assigned_name(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
@@ -566,23 +675,23 @@ pub fn get_assigned_name(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
 	}
 	match sf.kind(parent) {
 		.property_assignment {
-			return sf.tree.name_of(parent)
+			return fast_name_of(sf, parent)
 		}
 		.binding_element {
-			return sf.tree.name_of(parent)
+			return fast_name_of(sf, parent)
 		}
 		.binary_expression {
-			if node == sf.tree.get_node_field(parent, ast.slot_right[..]) {
-				left := sf.tree.get_node_field(parent, ast.slot_left[..])
+			if node == fast_right_of(sf, parent) {
+				left := fast_left_of(sf, parent)
 				lk := sf.kind(left)
 				if lk == .identifier {
 					return left
 				}
 				if lk == .property_access_expression {
-					return sf.tree.name_of(left)
+					return fast_name_of(sf, left)
 				}
 				if lk == .element_access_expression {
-					arg := skip_parentheses(sf, sf.tree.get_node_field(left, ast.slot_argument_expression[..]))
+					arg := skip_parentheses(sf, fast_arg_expr_of(sf, left))
 					if is_string_or_numeric_literal_like(sf, arg) {
 						return arg
 					}
@@ -590,7 +699,7 @@ pub fn get_assigned_name(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
 			}
 		}
 		.variable_declaration {
-			name := sf.tree.name_of(parent)
+			name := fast_name_of(sf, parent)
 			if sf.kind(name) == .identifier {
 				return name
 			}
@@ -621,13 +730,13 @@ pub fn declaration_name_to_string(sf &ast.SourceFileData, name mem.NodeId) strin
 	}
 	k := sf.kind(name)
 	if k == .computed_property_name {
-		expr := sf.tree.expression_of(name)
+		expr := fast_expr_of(sf, name)
 		if is_string_or_numeric_literal_like(sf, expr) {
 			return sf.tree.text_of(expr)
 		}
 		if is_signed_numeric_literal(sf, expr) {
-			op := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(expr, ast.slot_operator[..]))) }
-			operand := sf.tree.get_node_field(expr, ast.slot_operand[..])
+			op := fast_op_kind(sf, expr)
+			operand := fast_operand_of(sf, expr)
 			return ast.token_to_string(op) + sf.tree.text_of(operand)
 		}
 		s := sf.pos(name)
@@ -638,13 +747,13 @@ pub fn declaration_name_to_string(sf &ast.SourceFileData, name mem.NodeId) strin
 		return '(computed)'
 	}
 	if k == .qualified_name {
-		left := declaration_name_to_string(sf, sf.tree.get_node_field(name, ast.slot_left[..]))
-		right := declaration_name_to_string(sf, sf.tree.get_node_field(name, ast.slot_right[..]))
+		left := declaration_name_to_string(sf, fast_left_of(sf, name))
+		right := declaration_name_to_string(sf, fast_right_of(sf, name))
 		return '${left}.${right}'
 	}
 	if k == .jsx_namespaced_name {
-		ns := sf.tree.text_of(sf.tree.get_node_field(name, ast.slot_namespace[..]))
-		nm := sf.tree.text_of(sf.tree.name_of(name))
+		ns := sf.tree.text_of(fast_ns_of(sf, name))
+		nm := sf.tree.text_of(fast_name_of(sf, name))
 		return '${ns}:${nm}'
 	}
 	txt := sf.tree.text_of(name)
@@ -663,7 +772,21 @@ pub fn module_export_name_is_default(sf &ast.SourceFileData, name mem.NodeId) bo
 		return sf.tree.identifier_text(name) == 'default'
 	}
 	if is_string_literal_like(sf, name) {
-		return sf.tree.literal_text(name) == 'default'
+		return fast_literal_text(sf, name) == 'default'
+	}
+	return false
+}
+
+pub fn module_export_name_is_default_atom(sf &ast.SourceFileData, name mem.NodeId, default_atom mem.AtomId) bool {
+	if name == mem.nil_node_id {
+		return false
+	}
+	k := sf.kind(name)
+	if k == .identifier {
+		return default_atom != mem.empty_atom_id && fast_ident_atom(sf, name) == default_atom
+	}
+	if is_string_literal_like(sf, name) {
+		return fast_literal_text(sf, name) == 'default'
 	}
 	return false
 }
@@ -676,14 +799,14 @@ pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) boo
 	if sf.kind(node) != .module_declaration {
 		return false
 	}
-	kw := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_keyword[..]))) }
+	kw := fast_keyword_kind(sf, node)
 	if kw == .global_keyword {
 		return true
 	}
 	// Kestrel parser sets slot_keyword = .namespace_keyword for `declare global { ... }`
 	// while setting name to identifier("global"). Distinguish `declare global` from
 	// `declare namespace global` by checking whether `namespace` appears before `global`.
-	name := sf.tree.name_of(node)
+	name := fast_name_of(sf, node)
 	if kw == .namespace_keyword && sf.kind(name) == .identifier
 		&& sf.tree.identifier_text(name) == 'global' {
 		npos := int(sf.pos(node))
@@ -696,12 +819,43 @@ pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) boo
 	return false
 }
 
+pub fn is_global_scope_augmentation_atom(sf &ast.SourceFileData, node mem.NodeId, global_atom mem.AtomId) bool {
+	if sf.kind(node) != .module_declaration {
+		return false
+	}
+	kw := fast_keyword_kind(sf, node)
+	if kw == .global_keyword {
+		return true
+	}
+	if global_atom != mem.empty_atom_id && kw == .namespace_keyword {
+		name := fast_name_of(sf, node)
+		if sf.kind(name) == .identifier && fast_ident_atom(sf, name) == global_atom {
+			npos := int(sf.pos(node))
+			name_pos := int(sf.pos(name))
+			if npos >= 0 && name_pos > npos && name_pos <= sf.text.len {
+				prefix := sf.text[npos..name_pos]
+				return !prefix.contains('namespace') && !prefix.contains('module')
+			}
+		}
+	}
+	return false
+}
+
 pub fn is_ambient_module(sf &ast.SourceFileData, node mem.NodeId) bool {
 	if sf.kind(node) != .module_declaration {
 		return false
 	}
-	name := sf.tree.name_of(node)
+	name := fast_name_of(sf, node)
 	return sf.kind(name) == .string_literal || is_global_scope_augmentation(sf, node)
+}
+
+@[inline]
+pub fn is_ambient_module_atom(sf &ast.SourceFileData, node mem.NodeId, global_atom mem.AtomId) bool {
+	if sf.kind(node) != .module_declaration {
+		return false
+	}
+	name := fast_name_of(sf, node)
+	return sf.kind(name) == .string_literal || is_global_scope_augmentation_atom(sf, node, global_atom)
 }
 
 pub fn is_external_module(sf &ast.SourceFileData) bool {
@@ -730,34 +884,42 @@ pub enum ModuleInstanceState as u8 {
 }
 
 pub fn get_module_instance_state(sf &ast.SourceFileData, node mem.NodeId) ModuleInstanceState {
-	mut visited := map[u32]ModuleInstanceState{}
-	return get_module_instance_state_with(sf, node, []mem.NodeId{}, mut visited)
+	mut visited := mem.new_flat_map_u32(8)
+	mut ancestors := []mem.NodeId{}
+	res := get_module_instance_state_with(sf, node, mut ancestors, mut visited)
+	unsafe {
+		ancestors.free()
+	}
+	visited.free()
+	return res
 }
 
-fn get_module_instance_state_with(sf &ast.SourceFileData, node mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
-	body := sf.tree.body_of(node)
+pub fn get_module_instance_state_with(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited mem.FlatMapU32) ModuleInstanceState {
+	body := fast_body_of(sf, node)
 	if body != mem.nil_node_id {
-		mut next_anc := ancestors.clone()
-		next_anc << node
-		return get_module_instance_state_cached(sf, body, next_anc, mut visited)
+		ancestors << node
+		res := get_module_instance_state_cached(sf, body, mut ancestors, mut visited)
+		ancestors.pop()
+		return res
 	}
 	return .instantiated
 }
 
-fn get_module_instance_state_cached(sf &ast.SourceFileData, node mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
-	if existing := visited[u32(node)] {
-		if existing != .unknown {
-			return existing
+fn get_module_instance_state_cached(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited mem.FlatMapU32) ModuleInstanceState {
+	if existing := visited.get(u32(node)) {
+		st := unsafe { ModuleInstanceState(u8(existing)) }
+		if st != .unknown {
+			return st
 		}
 		return .non_instantiated
 	}
-	visited[u32(node)] = .unknown
-	res := get_module_instance_state_worker(sf, node, ancestors, mut visited)
-	visited[u32(node)] = res
+	visited.set(u32(node), u32(ModuleInstanceState.unknown))
+	res := get_module_instance_state_worker(sf, node, mut ancestors, mut visited)
+	visited.set(u32(node), u32(res))
 	return res
 }
 
-fn get_module_instance_state_worker(sf &ast.SourceFileData, node mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
+fn get_module_instance_state_worker(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited mem.FlatMapU32) ModuleInstanceState {
 	k := sf.kind(node)
 	match k {
 		.interface_declaration, .type_alias_declaration, .js_type_alias_declaration {
@@ -776,47 +938,52 @@ fn get_module_instance_state_worker(sf &ast.SourceFileData, node mem.NodeId, anc
 			return .instantiated
 		}
 		.export_declaration {
-			mod_spec := sf.tree.get_node_field(node, ast.slot_module_specifier[..])
-			exp_clause := sf.tree.get_node_field(node, ast.slot_export_clause[..])
+			mod_spec := fast_mod_spec_of(sf, node)
+			exp_clause := fast_export_clause_of(sf, node)
 			if mod_spec == mem.nil_node_id && exp_clause != mem.nil_node_id
 				&& sf.kind(exp_clause) == .named_exports {
 				mut state := ModuleInstanceState.non_instantiated
-				mut next_anc := ancestors.clone()
-				next_anc << node
-				next_anc << exp_clause
-				elems := sf.tree.elements_of(exp_clause)
+				ancestors << node
+				ancestors << exp_clause
+				elems := fast_elems_of(sf, exp_clause)
 				for spec in sf.tree.list_slice(elems) {
-					st := get_module_instance_state_for_alias_target(sf, spec, next_anc, mut visited)
+					st := get_module_instance_state_for_alias_target(sf, spec, mut ancestors,
+						mut visited)
 					if u8(st) > u8(state) {
 						state = st
 					}
 					if state == .instantiated {
+						ancestors.pop()
+						ancestors.pop()
 						return state
 					}
 				}
+				ancestors.pop()
+				ancestors.pop()
 				return state
 			}
 			return .instantiated
 		}
 		.module_block {
 			mut state := ModuleInstanceState.non_instantiated
-			mut next_anc := ancestors.clone()
-			next_anc << node
-			stmts := sf.tree.statements_of(node)
+			ancestors << node
+			stmts := fast_stmts_of(sf, node)
 			for st in sf.tree.list_slice(stmts) {
-				child_state := get_module_instance_state_cached(sf, st, next_anc, mut visited)
+				child_state := get_module_instance_state_cached(sf, st, mut ancestors, mut visited)
 				if child_state == .const_enum_only {
 					if state == .non_instantiated {
 						state = .const_enum_only
 					}
 				} else if child_state == .instantiated {
+					ancestors.pop()
 					return .instantiated
 				}
 			}
+			ancestors.pop()
 			return state
 		}
 		.module_declaration {
-			return get_module_instance_state_with(sf, node, ancestors, mut visited)
+			return get_module_instance_state_with(sf, node, mut ancestors, mut visited)
 		}
 		else {
 			return .instantiated
@@ -824,35 +991,41 @@ fn get_module_instance_state_worker(sf &ast.SourceFileData, node mem.NodeId, anc
 	}
 }
 
-fn get_module_instance_state_for_alias_target(sf &ast.SourceFileData, spec mem.NodeId, ancestors []mem.NodeId, mut visited map[u32]ModuleInstanceState) ModuleInstanceState {
-	mut name := sf.tree.get_node_field(spec, ast.slot_property_name[..])
+fn get_module_instance_state_for_alias_target(sf &ast.SourceFileData, spec mem.NodeId, mut ancestors []mem.NodeId, mut visited mem.FlatMapU32) ModuleInstanceState {
+	mut name := fast_prop_name_of(sf, spec)
 	if name == mem.nil_node_id {
-		name = sf.tree.name_of(spec)
+		name = fast_name_of(sf, spec)
 	}
 	if sf.kind(name) != .identifier {
 		return .instantiated
 	}
-	target_name := sf.tree.identifier_text(name)
+	target_atom := fast_ident_atom(sf, name)
 	for i := ancestors.len - 1; i >= 0; i-- {
 		p := ancestors[i]
 		pk := sf.kind(p)
 		if pk == .block || pk == .module_block || pk == .source_file {
 			mut found := ModuleInstanceState.unknown
 			mut st_anc := ancestors[..i + 1].clone()
-			stmts := sf.tree.statements_of(p)
+			stmts := fast_stmts_of(sf, p)
 			for stmt in sf.tree.list_slice(stmts) {
-				if node_has_name(sf, stmt, target_name) {
-					st := get_module_instance_state_cached(sf, stmt, st_anc, mut visited)
+				if node_has_name_atom(sf, stmt, target_atom) {
+					st := get_module_instance_state_cached(sf, stmt, mut st_anc, mut visited)
 					if found == .unknown || u8(st) > u8(found) {
 						found = st
 					}
 					if found == .instantiated {
+						unsafe {
+							st_anc.free()
+						}
 						return found
 					}
 					if sf.kind(stmt) == .import_equals_declaration {
 						found = .instantiated
 					}
 				}
+			}
+			unsafe {
+				st_anc.free()
 			}
 			if found != .unknown {
 				return found
@@ -862,21 +1035,22 @@ fn get_module_instance_state_for_alias_target(sf &ast.SourceFileData, spec mem.N
 	return .instantiated
 }
 
-fn node_has_name(sf &ast.SourceFileData, stmt mem.NodeId, name string) bool {
+fn node_has_name_atom(sf &ast.SourceFileData, stmt mem.NodeId, target mem.AtomId) bool {
 	k := sf.kind(stmt)
 	if k == .variable_statement {
-		decl_list := sf.tree.get_node_field(stmt, ast.slot_declaration_list[..])
-		decls := sf.tree.get_list_field(decl_list, ast.slot_declarations[..])
+		decl_list := fast_decl_list_of(sf, stmt)
+		decls := fast_decls_of(sf, decl_list)
 		for d in sf.tree.list_slice(decls) {
-			dn := sf.tree.name_of(d)
-			if sf.kind(dn) == .identifier && sf.tree.identifier_text(dn) == name {
+			dn := fast_name_of(sf, d)
+			if sf.kind(dn) == .identifier && fast_ident_atom(sf, dn) == target {
 				return true
 			}
 		}
 		return false
 	}
-	sn := sf.tree.name_of(stmt)
-	return sn != mem.nil_node_id && sf.kind(sn) == .identifier && sf.tree.identifier_text(sn) == name
+	sn := fast_name_of(sf, stmt)
+	return sn != mem.nil_node_id && sf.kind(sn) == .identifier
+		&& fast_ident_atom(sf, sn) == target
 }
 
 // ============================================================================
@@ -887,11 +1061,29 @@ pub fn is_require_call(sf &ast.SourceFileData, node mem.NodeId, require_string_l
 	if sf.kind(node) != .call_expression {
 		return false
 	}
-	expr := sf.tree.expression_of(node)
+	expr := fast_expr_of(sf, node)
 	if sf.kind(expr) != .identifier || sf.tree.identifier_text(expr) != 'require' {
 		return false
 	}
-	args := sf.tree.arguments_of(node)
+	args := fast_args_of(sf, node)
+	if sf.tree.list_len(args) != 1 {
+		return false
+	}
+	if require_string_literal_like_arg {
+		return is_string_literal_like(sf, sf.tree.list_at(args, 0))
+	}
+	return true
+}
+
+pub fn is_require_call_atom(sf &ast.SourceFileData, node mem.NodeId, require_string_literal_like_arg bool, require_atom mem.AtomId) bool {
+	if require_atom == mem.empty_atom_id || sf.kind(node) != .call_expression {
+		return false
+	}
+	expr := fast_expr_of(sf, node)
+	if sf.kind(expr) != .identifier || fast_ident_atom(sf, expr) != require_atom {
+		return false
+	}
+	args := fast_args_of(sf, node)
 	if sf.tree.list_len(args) != 1 {
 		return false
 	}
@@ -913,7 +1105,7 @@ pub fn is_variable_declaration_initialized_to_require(sf &ast.SourceFileData, no
 	if !is_in_js_file(sf, node) || sf.kind(node) != .variable_declaration {
 		return false
 	}
-	init := sf.tree.initializer_of(node)
+	init := fast_init_of(sf, node)
 	if init == mem.nil_node_id {
 		return false
 	}
@@ -923,7 +1115,7 @@ pub fn is_variable_declaration_initialized_to_require(sf &ast.SourceFileData, no
 	if vstmt != mem.nil_node_id && has_syntactic_modifier(sf, vstmt, ast.mf_export) {
 		return false
 	}
-	if sf.tree.type_of(node) != mem.nil_node_id {
+	if fast_type_of(sf, node) != mem.nil_node_id {
 		return false
 	}
 	return is_require_call(sf, init, true)
@@ -942,8 +1134,8 @@ pub fn is_expando_initializer(sf &ast.SourceFileData, decl mem.NodeId, init mem.
 			return true
 		}
 		if k == .object_literal_expression
-			&& sf.tree.list_len(sf.tree.properties_of(init)) == 0
-			&& sf.tree.type_of(decl) == mem.nil_node_id {
+			&& sf.tree.list_len(fast_props_of(sf, init)) == 0
+			&& fast_type_of(sf, decl) == mem.nil_node_id {
 			return true
 		}
 	}
@@ -986,30 +1178,30 @@ pub fn is_optional_chain(sf &ast.SourceFileData, node mem.NodeId) bool {
 
 pub fn is_optional_chain_root(sf &ast.SourceFileData, node mem.NodeId) bool {
 	return is_optional_chain(sf, node) && sf.kind(node) != .non_null_expression
-		&& sf.tree.get_node_field(node, ast.slot_question_dot_token[..]) != mem.nil_node_id
+		&& fast_q_dot_of(sf, node) != mem.nil_node_id
 }
 
 pub fn is_outermost_optional_chain(sf &ast.SourceFileData, node mem.NodeId) bool {
 	parent := sf.tree.parent(node)
 	return !is_optional_chain(sf, parent) || is_optional_chain_root(sf, parent)
-		|| node != sf.tree.expression_of(parent)
+		|| node != fast_expr_of(sf, parent)
 }
 
 pub fn is_expression_of_optional_chain_root(sf &ast.SourceFileData, node mem.NodeId) bool {
 	parent := sf.tree.parent(node)
-	return is_optional_chain_root(sf, parent) && sf.tree.expression_of(parent) == node
+	return is_optional_chain_root(sf, parent) && fast_expr_of(sf, parent) == node
 }
 
 pub fn is_nullish_coalesce(sf &ast.SourceFileData, node mem.NodeId) bool {
 	return sf.kind(node) == .binary_expression
-		&& sf.kind(sf.tree.get_node_field(node, ast.slot_operator_token[..])) == .question_question_token
+		&& sf.kind(fast_op_tok_of(sf, node)) == .question_question_token
 }
 
 pub fn is_assignment_expression(sf &ast.SourceFileData, node mem.NodeId, exclude_compound bool) bool {
 	if sf.kind(node) != .binary_expression {
 		return false
 	}
-	op := sf.kind(sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+	op := sf.kind(fast_op_tok_of(sf, node))
 	if exclude_compound {
 		return op == .equals_token
 	}
@@ -1018,7 +1210,7 @@ pub fn is_assignment_expression(sf &ast.SourceFileData, node mem.NodeId, exclude
 
 pub fn is_destructuring_assignment(sf &ast.SourceFileData, node mem.NodeId) bool {
 	if is_assignment_expression(sf, node, true) {
-		lk := sf.kind(sf.tree.get_node_field(node, ast.slot_left[..]))
+		lk := sf.kind(fast_left_of(sf, node))
 		return lk == .object_literal_expression || lk == .array_literal_expression
 	}
 	return false
@@ -1033,16 +1225,16 @@ pub fn is_assignment_target(sf &ast.SourceFileData, node_in mem.NodeId) bool {
 		}
 		match sf.kind(parent) {
 			.binary_expression {
-				op := sf.kind(sf.tree.get_node_field(parent, ast.slot_operator_token[..]))
+				op := sf.kind(fast_op_tok_of(sf, parent))
 				return ast.is_assignment_operator_kind(op)
-					&& sf.tree.get_node_field(parent, ast.slot_left[..]) == node
+					&& fast_left_of(sf, parent) == node
 			}
 			.prefix_unary_expression, .postfix_unary_expression {
-				op := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(parent, ast.slot_operator[..]))) }
+				op := fast_op_kind(sf, parent)
 				return op == .plus_plus_token || op == .minus_minus_token
 			}
 			.for_in_statement, .for_of_statement {
-				return sf.tree.initializer_of(parent) == node
+				return fast_init_of(sf, parent) == node
 			}
 			.parenthesized_expression, .array_literal_expression, .spread_element,
 			.non_null_expression {
@@ -1052,13 +1244,13 @@ pub fn is_assignment_target(sf &ast.SourceFileData, node_in mem.NodeId) bool {
 				node = sf.tree.parent(parent)
 			}
 			.shorthand_property_assignment {
-				if sf.tree.name_of(parent) != node {
+				if fast_name_of(sf, parent) != node {
 					return false
 				}
 				node = sf.tree.parent(parent)
 			}
 			.property_assignment {
-				if sf.tree.name_of(parent) == node {
+				if fast_name_of(sf, parent) == node {
 					return false
 				}
 				node = sf.tree.parent(parent)
@@ -1083,7 +1275,7 @@ pub fn is_logical_or_coalescing_binary_expression(sf &ast.SourceFileData, expr m
 	if sf.kind(expr) != .binary_expression {
 		return false
 	}
-	op := sf.kind(sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
+	op := sf.kind(fast_op_tok_of(sf, expr))
 	return is_logical_or_coalescing_binary_operator(op)
 }
 
@@ -1091,7 +1283,7 @@ pub fn is_logical_or_coalescing_assignment_expression(sf &ast.SourceFileData, ex
 	if sf.kind(expr) != .binary_expression {
 		return false
 	}
-	op := sf.kind(sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
+	op := sf.kind(fast_op_tok_of(sf, expr))
 	return ast.is_logical_or_coalescing_assignment_operator_kind(op)
 }
 
@@ -1100,10 +1292,10 @@ pub fn is_logical_expression(sf &ast.SourceFileData, node_in mem.NodeId) bool {
 	for node != mem.nil_node_id {
 		k := sf.kind(node)
 		if k == .parenthesized_expression {
-			node = sf.tree.expression_of(node)
+			node = fast_expr_of(sf, node)
 		} else if k == .prefix_unary_expression
-			&& unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_operator[..]))) } == .exclamation_token {
-			node = sf.tree.get_node_field(node, ast.slot_operand[..])
+			&& fast_op_kind(sf, node) == .exclamation_token {
+			node = fast_operand_of(sf, node)
 		} else {
 			return is_logical_or_coalescing_binary_expression(sf, node)
 		}
@@ -1117,7 +1309,7 @@ pub fn is_dotted_name(sf &ast.SourceFileData, node mem.NodeId) bool {
 			return true
 		}
 		.property_access_expression, .parenthesized_expression {
-			return is_dotted_name(sf, sf.tree.expression_of(node))
+			return is_dotted_name(sf, fast_expr_of(sf, node))
 		}
 		else {
 			return false
@@ -1128,7 +1320,7 @@ pub fn is_dotted_name(sf &ast.SourceFileData, node mem.NodeId) bool {
 pub fn is_left_hand_side_expression(sf &ast.SourceFileData, node mem.NodeId) bool {
 	mut cur := node
 	for cur != mem.nil_node_id && sf.kind(cur) == .partially_emitted_expression {
-		cur = sf.tree.expression_of(cur)
+		cur = fast_expr_of(sf, cur)
 	}
 	return match sf.kind(cur) {
 		.property_access_expression, .element_access_expression, .new_expression,
@@ -1156,17 +1348,28 @@ pub fn is_push_or_unshift_identifier(sf &ast.SourceFileData, node mem.NodeId) bo
 	return t == 'push' || t == 'unshift'
 }
 
+@[inline]
+pub fn is_push_or_unshift_identifier_atom(sf &ast.SourceFileData, node mem.NodeId, push_atom mem.AtomId, unshift_atom mem.AtomId) bool {
+	if (push_atom == mem.empty_atom_id && unshift_atom == mem.empty_atom_id)
+		|| sf.kind(node) != .identifier {
+		return false
+	}
+	a := fast_ident_atom(sf, node)
+	return (push_atom != mem.empty_atom_id && a == push_atom)
+		|| (unshift_atom != mem.empty_atom_id && a == unshift_atom)
+}
+
 pub fn is_potentially_executable_node(sf &ast.SourceFileData, node mem.NodeId) bool {
 	k := sf.kind(node)
 	if u16(k) >= u16(ast.kind_first_statement) && u16(k) <= u16(ast.kind_last_statement) {
 		if k == .variable_statement {
-			decl_list := sf.tree.get_node_field(node, ast.slot_declaration_list[..])
+			decl_list := fast_decl_list_of(sf, node)
 			if (get_combined_node_flags(sf, decl_list) & ast.nf_block_scoped) != 0 {
 				return true
 			}
-			decls := sf.tree.get_list_field(decl_list, ast.slot_declarations[..])
+			decls := fast_decls_of(sf, decl_list)
 			for d in sf.tree.list_slice(decls) {
-				if sf.tree.initializer_of(d) != mem.nil_node_id {
+				if fast_init_of(sf, d) != mem.nil_node_id {
 					return true
 				}
 			}
@@ -1204,7 +1407,7 @@ pub fn is_immediately_invoked_function_expression(sf &ast.SourceFileData, fn_nod
 		parent = sf.tree.parent(parent)
 	}
 	if parent != mem.nil_node_id && sf.kind(parent) == .call_expression
-		&& sf.tree.expression_of(parent) == prev {
+		&& fast_expr_of(sf, parent) == prev {
 		return parent
 	}
 	return mem.nil_node_id
@@ -1219,13 +1422,13 @@ pub fn is_identifier_name(sf &ast.SourceFileData, node mem.NodeId) bool {
 		.property_declaration, .property_signature, .method_declaration, .method_signature,
 		.get_accessor, .set_accessor, .enum_member, .property_assignment,
 		.property_access_expression {
-			return sf.tree.name_of(parent) == node
+			return fast_name_of(sf, parent) == node
 		}
 		.qualified_name {
-			return sf.tree.get_node_field(parent, ast.slot_right[..]) == node
+			return fast_right_of(sf, parent) == node
 		}
 		.binding_element, .import_specifier {
-			return sf.tree.get_node_field(parent, ast.slot_property_name[..]) == node
+			return fast_prop_name_of(sf, parent) == node
 		}
 		.export_specifier, .jsx_attribute, .jsx_self_closing_element, .jsx_opening_element,
 		.jsx_closing_element {
@@ -1243,7 +1446,7 @@ pub fn is_in_top_level_context(sf &ast.SourceFileData, node_in mem.NodeId) bool 
 		parent := sf.tree.parent(node)
 		pk := sf.kind(parent)
 		if (pk == .class_declaration || pk == .function_declaration)
-			&& sf.tree.name_of(parent) == node {
+			&& fast_name_of(sf, parent) == node {
 			node = parent
 		}
 	}

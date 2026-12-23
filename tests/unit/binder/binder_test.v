@@ -249,3 +249,85 @@ class Bad {
 	mut sf_mut := sf
 	sf_mut.free()
 }
+
+fn test_nested_namespace_implicit_export_in_class_and_module() {
+	src := '
+class Shape {
+	id: number = 0;
+}
+namespace Shape.Utils {
+	export function convert(): Shape { return new Shape(); }
+}
+namespace A.B.C {
+	export const z = 1;
+}
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'nested_ns.ts'
+		path: '/nested_ns.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+
+	shape_sym := bf.lookup_local(sf.root, 'Shape')
+	assert shape_sym != mem.nil_symbol_id
+	utils_sym := bf.lookup_export(shape_sym, 'Utils')
+	assert utils_sym != mem.nil_symbol_id
+	assert bf.lookup_local(sf.root, 'Utils') == mem.nil_symbol_id
+	assert bf.lookup_export(utils_sym, 'convert') != mem.nil_symbol_id
+
+	a_sym := bf.lookup_local(sf.root, 'A')
+	assert a_sym != mem.nil_symbol_id
+	b_sym := bf.lookup_export(a_sym, 'B')
+	assert b_sym != mem.nil_symbol_id
+	c_sym := bf.lookup_export(b_sym, 'C')
+	assert c_sym != mem.nil_symbol_id
+	assert bf.lookup_export(c_sym, 'z') != mem.nil_symbol_id
+
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
+
+fn test_strict_mode_future_reserved_and_arguments_eval_diagnostics() {
+	src1 := '
+interface IArguments {
+	fn(i: number, ...arguments: any[]): void;
+	(arguments: number): void;
+}
+export {}
+'
+	sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ctx_args.ts'
+		path: '/ctx_args.ts'
+	}, src1, .ts)
+	assert sf1.parse_diagnostics.len == 0
+	mut bf1 := binder.bind_source_file(&sf1, mod.CompilerOptions{})
+	mut codes1 := []u32{}
+	for d in bf1.bind_diagnostics {
+		codes1 << d.code
+	}
+	assert 1215 in codes1 // arguments parameter in module
+
+	src2 := '
+export const x = 1;
+const y = await;
+'
+	sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ctx_await.ts'
+		path: '/ctx_await.ts'
+	}, src2, .ts)
+	assert sf2.parse_diagnostics.len == 0
+	mut bf2 := binder.bind_source_file(&sf2, mod.CompilerOptions{})
+	mut codes2 := []u32{}
+	for d in bf2.bind_diagnostics {
+		codes2 << d.code
+	}
+	assert 1262 in codes2 // await at top-level of module
+
+	bf1.free()
+	bf2.free()
+	mut sf1_mut := sf1
+	mut sf2_mut := sf2
+	sf1_mut.free()
+	sf2_mut.free()
+}
