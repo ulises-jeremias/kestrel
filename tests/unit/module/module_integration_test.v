@@ -100,3 +100,31 @@ fn test_root_dirs_and_base_url_resolution() {
 	}, '/proj/src/views/home.ts', '', '/proj/gen/views/generated.ts', module.ModuleSpecifierOptions{})
 	assert spec == './generated'
 }
+
+fn test_excluded_directory_pruning_and_extension_priority() {
+	disk := fs.new_os_fs()
+	mut vfs := fs.new_overlay_fs(disk, '/prio')
+	vfs.set_overlay('/prio/tsconfig.json', '{
+		"compilerOptions": { "allowJs": true },
+		"files": ["src/explicit.ts"],
+		"include": ["src/**/*"],
+		"exclude": ["src/ignored", "dist"]
+	}', 1)
+	vfs.set_overlay('/prio/src/explicit.ts', 'export const e = 1;', 1)
+	vfs.set_overlay('/prio/src/explicit.tsx', 'export const e = 1;', 1)
+	vfs.set_overlay('/prio/src/mod.ts', 'export const m = 1;', 1)
+	vfs.set_overlay('/prio/src/mod.tsx', 'export const m = 2;', 1)
+	vfs.set_overlay('/prio/src/mod.js', 'export const mj = 2;', 1)
+	vfs.set_overlay('/prio/src/only_js.js', 'export const j = 3;', 1)
+	vfs.set_overlay('/prio/src/ignored/deep/skip.ts', 'export const s = 4;', 1)
+	vfs.set_overlay('/prio/dist/out.js', 'export const o = 5;', 1)
+
+	cfg := module.parse_tsconfig('/prio/tsconfig.json', vfs, '/prio', none, none)
+	assert cfg.errors.len == 0
+	assert cfg.file_names == [
+		'/prio/src/explicit.ts',
+		'/prio/src/mod.js',
+		'/prio/src/mod.ts',
+		'/prio/src/only_js.js',
+	]
+}

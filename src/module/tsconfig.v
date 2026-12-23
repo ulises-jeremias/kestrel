@@ -370,7 +370,20 @@ fn new_glob_matcher(include_specs []string, exclude_specs []string, base_path st
 	}
 	for s in exclude_specs {
 		if p := compile_glob_pattern(s, base_path, .exclude, case_sensitive) {
-			excludes << p
+			if usage == .directories && p.components.len >= 2
+				&& p.components[p.components.len - 1].kind == .wildcard
+				&& p.components[p.components.len - 2].kind == .double_asterisk
+				&& p.components[p.components.len - 1].segments.len == 1
+				&& p.components[p.components.len - 1].segments[0].kind == .star {
+				excludes << GlobPattern{
+					components: p.components[..p.components.len - 1]
+					is_exclude: p.is_exclude
+					case_sensitive: p.case_sensitive
+					exclude_min_js: p.exclude_min_js
+				}
+			} else {
+				excludes << p
+			}
 		}
 	}
 	return SpecMatcher{
@@ -733,12 +746,17 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	}
 
 	mut raw_include := []string{}
+	mut raw_include_elems := []JsonValue{}
 	if ival := raw.get('include') {
 		if ival.kind == .array_kind {
 			specs.has_include = true
 			for elem in ival.elements {
 				if elem.kind == .string_kind {
 					raw_include << elem.str_val
+					raw_include_elems << elem
+				} else if elem.kind != .null_kind {
+					errors << diag.new_diagnostic_by_code(0, abs_config, elem.pos, elem.end - elem.pos,
+						5024, 'include', 'string')
 				}
 			}
 		} else if ival.kind != .null_kind {
@@ -748,12 +766,17 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	}
 
 	mut raw_exclude := []string{}
+	mut raw_exclude_elems := []JsonValue{}
 	if eval := raw.get('exclude') {
 		if eval.kind == .array_kind {
 			specs.has_exclude = true
 			for elem in eval.elements {
 				if elem.kind == .string_kind {
 					raw_exclude << elem.str_val
+					raw_exclude_elems << elem
+				} else if elem.kind != .null_kind {
+					errors << diag.new_diagnostic_by_code(0, abs_config, elem.pos, elem.end - elem.pos,
+						5024, 'exclude', 'string')
 				}
 			}
 		} else if eval.kind != .null_kind {
@@ -765,27 +788,39 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if !specs.has_exclude {
 		if compiler_opts.out_dir != '' {
 			raw_exclude << compiler_opts.out_dir
+			raw_exclude_elems << JsonValue{
+				kind: .string_kind
+				str_val: compiler_opts.out_dir
+			}
 			specs.has_exclude = true
 		}
 		if compiler_opts.declaration_dir != ''
 			&& compiler_opts.declaration_dir != compiler_opts.out_dir {
 			raw_exclude << compiler_opts.declaration_dir
+			raw_exclude_elems << JsonValue{
+				kind: .string_kind
+				str_val: compiler_opts.declaration_dir
+			}
 			specs.has_exclude = true
 		}
 	}
 	if !specs.has_files && !specs.has_include {
 		raw_include = ['**/*']
+		raw_include_elems = [JsonValue{
+			kind: .string_kind
+			str_val: '**/*'
+		}]
 		specs.has_include = true
 		specs.is_default_include_spec = true
 	}
 
 	// Validate include/exclude specs and substitute ${configDir}
 	if specs.has_include {
-		valid_inc := validate_specs(raw_include, true, abs_config, mut errors)
+		valid_inc := validate_spec_entries(raw_include_elems, true, abs_config, mut errors)
 		specs.validated_include_specs = substitute_config_dir_array(valid_inc, base_path)
 	}
 	if specs.has_exclude {
-		valid_exc := validate_specs(raw_exclude, false, abs_config, mut errors)
+		valid_exc := validate_spec_entries(raw_exclude_elems, false, abs_config, mut errors)
 		specs.validated_exclude_specs = substitute_config_dir_array(valid_exc, base_path)
 	}
 	if specs.has_files {
@@ -1308,7 +1343,7 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 		.enum_kind {
 			if val.kind != .string_kind {
 				errors << diag.new_diagnostic_by_code(0, config_file_name, val.pos, val.end - val.pos,
-					5024, decl.name, 'string')
+					5024, decl.name, 'enum')
 				return JsonValue{}, false
 			}
 			if val.str_val == '' {
@@ -1342,7 +1377,7 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 				if decl.element_kind == .enum_kind && decl.name == 'lib' {
 					if elem.kind != .string_kind {
 						errors << diag.new_diagnostic_by_code(0, config_file_name, elem.pos,
-							elem.end - elem.pos, 5024, 'lib', 'string')
+							elem.end - elem.pos, 5024, 'lib', 'enum')
 						continue
 					}
 					if lib_file := get_lib_file_name(elem.str_val) {
@@ -1632,17 +1667,20 @@ fn handle_config_dir_substitution(mut opts CompilerOptions, base_path string) {
 	}
 }
 
-fn validate_specs(specs []string, disallow_trailing_recursion bool, config_file_name string, mut errors []diag.Diagnostic) []string {
+fn validate_spec_entries(entries []JsonValue, disallow_trailing_recursion bool, config_file_name string, mut errors []diag.Diagnostic) []string {
 	mut out := []string{}
-	for spec in specs {
+	for entry in entries {
+		spec := entry.str_val
+		span_pos := if entry.end > entry.pos { entry.pos } else { i32(0) }
+		span_len := if entry.end > entry.pos { entry.end - entry.pos } else { i32(0) }
 		if disallow_trailing_recursion && invalid_trailing_recursion(spec) {
-			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5010,
-				spec)
+			errors << diag.new_diagnostic_by_code(0, config_file_name, span_pos, span_len,
+				5010, spec)
 			continue
 		}
 		if invalid_dot_dot_after_recursive_wildcard(spec) {
-			errors << diag.new_diagnostic_by_code(0, config_file_name, 0, 0, 5065,
-				spec)
+			errors << diag.new_diagnostic_by_code(0, config_file_name, span_pos, span_len,
+				5065, spec)
 			continue
 		}
 		out << spec
@@ -1707,55 +1745,49 @@ fn flatten_ext_groups(groups [][]string, include_json bool) []string {
 	return out
 }
 
-fn has_file_with_higher_priority_extension(file string, groups [][]string, seen_map map[string]string, case_sensitive bool) bool {
-	mut ext_group := []string{}
+fn has_file_with_higher_priority_extension(file string, groups [][]string, literal_map &map[string]string, wildcard_map &map[string]string, case_sensitive bool) bool {
 	for g in groups {
-		if fs.file_extension_is_one_of(file, g) {
-			ext_group << g
+		if !fs.file_extension_is_one_of(file, g) {
+			continue
 		}
-	}
-	if ext_group.len == 0 {
-		return false
-	}
-	for ext in ext_group {
-		if fs.file_extension_is(file, ext)
-			&& (ext != fs.ext_ts || !fs.file_extension_is(file, fs.ext_dts)) {
-			return false
-		}
-		cand := fs.change_extension(file, ext)
-		key := fs.get_canonical_file_name(cand, case_sensitive)
-		if key in seen_map {
-			if ext == fs.ext_dts
-				&& (fs.file_extension_is(file, fs.ext_js)
-				|| fs.file_extension_is(file, fs.ext_jsx)) {
-				continue
+		for ext in g {
+			if fs.file_extension_is(file, ext)
+				&& (ext != fs.ext_ts || !fs.file_extension_is(file, fs.ext_dts)) {
+				return false
 			}
-			return true
+			cand := fs.change_extension(file, ext)
+			key := fs.get_canonical_file_name(cand, case_sensitive)
+			if key in literal_map || key in wildcard_map {
+				if ext == fs.ext_dts
+					&& (fs.file_extension_is(file, fs.ext_js)
+					|| fs.file_extension_is(file, fs.ext_jsx)) {
+					continue
+				}
+				return true
+			}
 		}
+		return false
 	}
 	return false
 }
 
 fn remove_lower_priority_wildcard_files(file string, mut wildcard_map map[string]string, groups [][]string, case_sensitive bool) {
-	mut ext_group := []string{}
 	for g in groups {
-		if fs.file_extension_is_one_of(file, g) {
-			ext_group << g
+		if !fs.file_extension_is_one_of(file, g) {
+			continue
 		}
-	}
-	if ext_group.len == 0 {
+		for i := g.len - 1; i >= 0; i-- {
+			ext := g[i]
+			if fs.file_extension_is(file, ext) {
+				return
+			}
+			lower := fs.change_extension(file, ext)
+			key := fs.get_canonical_file_name(lower, case_sensitive)
+			if key in wildcard_map {
+				wildcard_map.delete(key)
+			}
+		}
 		return
-	}
-	for i := ext_group.len - 1; i >= 0; i-- {
-		ext := ext_group[i]
-		if fs.file_extension_is(file, ext) {
-			return
-		}
-		lower := fs.change_extension(file, ext)
-		key := fs.get_canonical_file_name(lower, case_sensitive)
-		if key in wildcard_map {
-			wildcard_map.delete(key)
-		}
 	}
 }
 
@@ -1804,12 +1836,8 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 				}
 				continue
 			}
-			mut combined_seen := literal_map.clone()
-			for k, v in wildcard_map {
-				combined_seen[k] = v
-			}
-			if has_file_with_higher_priority_extension(file, groups, combined_seen,
-				case_sensitive) {
+			if has_file_with_higher_priority_extension(file, groups, &literal_map,
+				&wildcard_map, case_sensitive) {
 				continue
 			}
 			remove_lower_priority_wildcard_files(file, mut wildcard_map,

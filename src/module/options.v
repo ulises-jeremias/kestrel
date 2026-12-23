@@ -860,6 +860,7 @@ pub const lib_map_entries = [
 	['es2023', 'lib.es2023.d.ts'],
 	['es2024', 'lib.es2024.d.ts'],
 	['es2025', 'lib.es2025.d.ts'],
+	['es2026', 'lib.es2026.d.ts'],
 	['esnext', 'lib.esnext.d.ts'],
 	['dom', 'lib.dom.d.ts'],
 	['dom.iterable', 'lib.dom.iterable.d.ts'],
@@ -931,6 +932,13 @@ pub const lib_map_entries = [
 	['es2025.iterator', 'lib.es2025.iterator.d.ts'],
 	['es2025.promise', 'lib.es2025.promise.d.ts'],
 	['es2025.regexp', 'lib.es2025.regexp.d.ts'],
+	['es2026.array', 'lib.es2026.array.d.ts'],
+	['es2026.collection', 'lib.es2026.collection.d.ts'],
+	['es2026.error', 'lib.es2026.error.d.ts'],
+	['es2026.iterator', 'lib.es2026.iterator.d.ts'],
+	['es2026.json', 'lib.es2026.json.d.ts'],
+	['es2026.math', 'lib.es2026.math.d.ts'],
+	['es2026.typedarrays', 'lib.es2026.typedarrays.d.ts'],
 	['esnext.asynciterable', 'lib.es2018.asynciterable.d.ts'],
 	['esnext.symbol', 'lib.es2019.symbol.d.ts'],
 	['esnext.bigint', 'lib.es2020.bigint.d.ts'],
@@ -939,18 +947,19 @@ pub const lib_map_entries = [
 	['esnext.regexp', 'lib.es2024.regexp.d.ts'],
 	['esnext.string', 'lib.es2024.string.d.ts'],
 	['esnext.float16', 'lib.es2025.float16.d.ts'],
-	['esnext.iterator', 'lib.es2025.iterator.d.ts'],
-	['esnext.promise', 'lib.es2025.promise.d.ts'],
-	['esnext.array', 'lib.esnext.array.d.ts'],
-	['esnext.collection', 'lib.esnext.collection.d.ts'],
+	['esnext.array', 'lib.es2026.array.d.ts'],
+	['esnext.collection', 'lib.es2026.collection.d.ts'],
+	['esnext.error', 'lib.es2026.error.d.ts'],
+	['esnext.typedarrays', 'lib.es2026.typedarrays.d.ts'],
+	['esnext.iterator', 'lib.esnext.iterator.d.ts'],
+	['esnext.promise', 'lib.esnext.promise.d.ts'],
 	['esnext.date', 'lib.esnext.date.d.ts'],
 	['esnext.decorators', 'lib.esnext.decorators.d.ts'],
 	['esnext.disposable', 'lib.esnext.disposable.d.ts'],
-	['esnext.error', 'lib.esnext.error.d.ts'],
 	['esnext.intl', 'lib.esnext.intl.d.ts'],
+	['esnext.modulesource', 'lib.esnext.modulesource.d.ts'],
 	['esnext.sharedmemory', 'lib.esnext.sharedmemory.d.ts'],
 	['esnext.temporal', 'lib.esnext.temporal.d.ts'],
-	['esnext.typedarrays', 'lib.esnext.typedarrays.d.ts'],
 	['decorators', 'lib.decorators.d.ts'],
 	['decorators.legacy', 'lib.decorators.legacy.d.ts'],
 ]
@@ -968,7 +977,7 @@ pub fn get_lib_file_name(lib_name string) ?string {
 pub fn get_default_lib_file_name(options &CompilerOptions) string {
 	return match options.get_emit_script_target() {
 		.esnext { 'lib.esnext.full.d.ts' }
-		.es2026 { 'lib.es2025.full.d.ts' } // TS7 uses latest available full lib or es2025
+		.es2026 { 'lib.es2026.full.d.ts' }
 		.es2025 { 'lib.es2025.full.d.ts' }
 		.es2024 { 'lib.es2024.full.d.ts' }
 		.es2023 { 'lib.es2023.full.d.ts' }

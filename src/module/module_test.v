@@ -521,3 +521,113 @@ fn test_resolver_custom_conditions_types_versions_suffixes_and_typeref() {
 	assert 'skip-me' !in auto_types
 }
 
+fn test_es2026_libs_and_config_span_diagnostics() {
+	assert get_default_lib_file_name(&CompilerOptions{
+		target: .es2026
+	}) == 'lib.es2026.full.d.ts'
+	assert (get_lib_file_name('es2026') or { '' }) == 'lib.es2026.d.ts'
+	assert (get_lib_file_name('es2026.array') or { '' }) == 'lib.es2026.array.d.ts'
+	assert (get_lib_file_name('es2026.collection') or { '' }) == 'lib.es2026.collection.d.ts'
+	assert (get_lib_file_name('es2026.error') or { '' }) == 'lib.es2026.error.d.ts'
+	assert (get_lib_file_name('es2026.iterator') or { '' }) == 'lib.es2026.iterator.d.ts'
+	assert (get_lib_file_name('es2026.json') or { '' }) == 'lib.es2026.json.d.ts'
+	assert (get_lib_file_name('es2026.math') or { '' }) == 'lib.es2026.math.d.ts'
+	assert (get_lib_file_name('es2026.typedarrays') or { '' }) == 'lib.es2026.typedarrays.d.ts'
+	assert (get_lib_file_name('esnext.array') or { '' }) == 'lib.es2026.array.d.ts'
+	assert (get_lib_file_name('esnext.collection') or { '' }) == 'lib.es2026.collection.d.ts'
+	assert (get_lib_file_name('esnext.error') or { '' }) == 'lib.es2026.error.d.ts'
+	assert (get_lib_file_name('esnext.typedarrays') or { '' }) == 'lib.es2026.typedarrays.d.ts'
+	assert (get_lib_file_name('esnext.iterator') or { '' }) == 'lib.esnext.iterator.d.ts'
+	assert (get_lib_file_name('esnext.modulesource') or { '' }) == 'lib.esnext.modulesource.d.ts'
+	assert (get_lib_file_name('esnext.promise') or { '' }) == 'lib.esnext.promise.d.ts'
+
+	mut vfs := make_test_vfs('/cfgspan')
+	vfs.set_overlay('/cfgspan/a.ts', 'export const a = 1;', 1)
+	txt := '{"compilerOptions":{"moduleResolution":123,"lib":[456]},"include":["missing/**","a/**/../b",789]}'
+	parsed := parse_tsconfig_from_text('/cfgspan/tsconfig.json', txt, vfs, '/cfgspan',
+		none, none)
+
+	mut saw_mr_enum := false
+	mut saw_lib_enum := false
+	mut saw_5010 := false
+	mut saw_5065 := false
+	mut saw_inc_str := false
+	for d in parsed.errors {
+		if d.code == 5024 && d.message.contains("'moduleResolution'") {
+			assert d.message.contains('value of type enum')
+			assert d.start == txt.index('123') or { -1 }
+			saw_mr_enum = true
+		}
+		if d.code == 5024 && d.message.contains("'lib'") {
+			assert d.message.contains('value of type enum')
+			assert d.start == txt.index('456') or { -1 }
+			saw_lib_enum = true
+		}
+		if d.code == 5010 {
+			assert d.start == txt.index('"missing/**"') or { -1 }
+			assert d.length == '"missing/**"'.len
+			saw_5010 = true
+		}
+		if d.code == 5065 {
+			assert d.start == txt.index('"a/**/../b"') or { -1 }
+			assert d.length == '"a/**/../b"'.len
+			saw_5065 = true
+		}
+		if d.code == 5024 && d.message.contains("'include'") {
+			assert d.message.contains('value of type string')
+			assert d.start == txt.index('789') or { -1 }
+			saw_inc_str = true
+		}
+	}
+	assert saw_mr_enum
+	assert saw_lib_enum
+	assert saw_5010
+	assert saw_5065
+	assert saw_inc_str
+}
+
+fn test_exports_types_condition_and_malformed_package_json() {
+	mut vfs := make_test_vfs('/pkgtest')
+	vfs.set_overlay('/pkgtest/package.json', '{"type":"module"}', 1)
+	vfs.set_overlay('/pkgtest/src/index.ts', 'import { greet } from "pkg";', 1)
+	vfs.set_overlay('/pkgtest/node_modules/pkg/package.json', '{"name":"pkg","version":"1.0.0","exports":{".":{"types":"./dist/index.d.ts","default":"./dist/index.js"}}}',
+		1)
+	vfs.set_overlay('/pkgtest/node_modules/pkg/dist/index.d.ts', 'export declare function greet(name: string): string;',
+		1)
+	// Invalid exports target "." (does not start with "./") must reject resolution
+	vfs.set_overlay('/pkgtest/node_modules/badexp/package.json', '{"name":"p","exports":".","types":""}',
+		1)
+	vfs.set_overlay('/pkgtest/node_modules/badexp/index.d.ts', 'export declare const x: string;',
+		1)
+	// Malformed JSON package.json falls back to index.d.ts per TS7
+	vfs.set_overlay('/pkgtest/node_modules/badjson/package.json', '{"name<": "", "exports": ".", "bad',
+		1)
+	vfs.set_overlay('/pkgtest/node_modules/badjson/index.d.ts', 'export declare const x: string;',
+		1)
+
+	opts := CompilerOptions{
+		module: .nodenext
+		module_resolution: .nodenext
+	}
+	mut resolver := new_module_resolver(vfs, '/pkgtest', opts)
+	assert resolver.get_default_resolution_mode_for_file('/pkgtest/src/index.ts') == .esnext
+	assert resolver.get_default_resolution_mode_for_file('/pkgtest/node_modules/badjson/index.d.ts') == .commonjs
+
+	r_ok, _ := resolver.resolve_module_name('pkg', '/pkgtest/src/index.ts', .esnext, none)
+	assert r_ok.is_resolved()
+	assert r_ok.resolved_file_name == '/pkgtest/node_modules/pkg/dist/index.d.ts'
+
+	r_bad_exp, _ := resolver.resolve_module_name('badexp', '/pkgtest/src/index.ts', .esnext,
+		none)
+	assert !r_bad_exp.is_resolved()
+
+	r_bad_json, _ := resolver.resolve_module_name('badjson', '/pkgtest/src/index.ts',
+		.esnext, none)
+	assert r_bad_json.is_resolved()
+	assert r_bad_json.resolved_file_name == '/pkgtest/node_modules/badjson/index.d.ts'
+
+	resolver.clear_caches()
+	r_ok2, _ := resolver.resolve_module_name('pkg', '/pkgtest/src/index.ts', .esnext, none)
+	assert r_ok2.resolved_file_name == '/pkgtest/node_modules/pkg/dist/index.d.ts'
+}
+
