@@ -99,7 +99,7 @@ fn (mut t JsxTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	if final_stmts == stmts {
 		return sf_node
 	}
-	eof := t.ctx.get_node_field(sf_node, ast.slot_end_of_file_token[..])
+	eof := t.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
 	res := t.f.new_source_file(final_stmts, eof)
 	t.ctx.set_original(res, sf_node)
 	return res
@@ -114,31 +114,31 @@ fn (mut t JsxTransformer) visit(node mem.NodeId) mem.NodeId {
 		match k {
 			.jsx_self_closing_element {
 				targs := t.ctx.type_arguments_of(node)
-				attrs := t.visit(t.ctx.get_node_field(node, ast.slot_attributes[..]))
+				attrs := t.visit(t.ctx.get_node_field_row(node, &ast.slot_attributes))
 				if targs <= mem.empty_node_list_id
-					&& attrs == t.ctx.get_node_field(node, ast.slot_attributes[..]) {
+					&& attrs == t.ctx.get_node_field_row(node, &ast.slot_attributes) {
 					return node
 				}
 				res := t.f.alloc(.jsx_self_closing_element, ast.nb_none, ast.nf_none)
-				t.f.set_field(res, ast.slot_tag_name[..], u32(t.ctx.get_node_field(node,
-					ast.slot_tag_name[..])))
-				t.f.set_field(res, ast.slot_type_arguments[..], u32(mem.nil_node_list_id))
-				t.f.set_field(res, ast.slot_attributes[..], u32(attrs))
+				t.f.set_field_row(res, &ast.slot_tag_name, u32(t.ctx.get_node_field_row(node,
+					&ast.slot_tag_name)))
+				t.f.set_field_row(res, &ast.slot_type_arguments, u32(mem.nil_node_list_id))
+				t.f.set_field_row(res, &ast.slot_attributes, u32(attrs))
 				t.ctx.set_original(res, node)
 				return res
 			}
 			.jsx_opening_element {
 				targs := t.ctx.type_arguments_of(node)
-				attrs := t.visit(t.ctx.get_node_field(node, ast.slot_attributes[..]))
+				attrs := t.visit(t.ctx.get_node_field_row(node, &ast.slot_attributes))
 				if targs <= mem.empty_node_list_id
-					&& attrs == t.ctx.get_node_field(node, ast.slot_attributes[..]) {
+					&& attrs == t.ctx.get_node_field_row(node, &ast.slot_attributes) {
 					return node
 				}
 				res := t.f.alloc(.jsx_opening_element, ast.nb_none, ast.nf_none)
-				t.f.set_field(res, ast.slot_tag_name[..], u32(t.ctx.get_node_field(node,
-					ast.slot_tag_name[..])))
-				t.f.set_field(res, ast.slot_type_arguments[..], u32(mem.nil_node_list_id))
-				t.f.set_field(res, ast.slot_attributes[..], u32(attrs))
+				t.f.set_field_row(res, &ast.slot_tag_name, u32(t.ctx.get_node_field_row(node,
+					&ast.slot_tag_name)))
+				t.f.set_field_row(res, &ast.slot_type_arguments, u32(mem.nil_node_list_id))
+				t.f.set_field_row(res, &ast.slot_attributes, u32(attrs))
 				t.ctx.set_original(res, node)
 				return res
 			}
@@ -152,23 +152,23 @@ fn (mut t JsxTransformer) visit(node mem.NodeId) mem.NodeId {
 
 	match k {
 		.jsx_element {
-			opening := t.ctx.get_node_field(node, ast.slot_opening_element[..])
-			tname := t.ctx.get_node_field(opening, ast.slot_tag_name[..])
-			attrs := t.ctx.get_node_field(opening, ast.slot_attributes[..])
-			children := t.ctx.get_list_field(node, ast.slot_children[..])
+			opening := t.ctx.get_node_field_row(node, &ast.slot_opening_element)
+			tname := t.ctx.get_node_field_row(opening, &ast.slot_tag_name)
+			attrs := t.ctx.get_node_field_row(opening, &ast.slot_attributes)
+			children := t.ctx.get_list_field_row(node, &ast.slot_children)
 			res := t.lower_jsx_call(tname, attrs, children, false)
 			t.ctx.set_original(res, node)
 			return res
 		}
 		.jsx_self_closing_element {
-			tname := t.ctx.get_node_field(node, ast.slot_tag_name[..])
-			attrs := t.ctx.get_node_field(node, ast.slot_attributes[..])
+			tname := t.ctx.get_node_field_row(node, &ast.slot_tag_name)
+			attrs := t.ctx.get_node_field_row(node, &ast.slot_attributes)
 			res := t.lower_jsx_call(tname, attrs, mem.empty_node_list_id, false)
 			t.ctx.set_original(res, node)
 			return res
 		}
 		.jsx_fragment {
-			children := t.ctx.get_list_field(node, ast.slot_children[..])
+			children := t.ctx.get_list_field_row(node, &ast.slot_children)
 			res := t.lower_jsx_call(mem.nil_node_id, mem.nil_node_id, children, true)
 			t.ctx.set_original(res, node)
 			return res
@@ -245,7 +245,7 @@ fn (mut t JsxTransformer) transform_jsx_tag_name(tag_node mem.NodeId) mem.NodeId
 		return tag_node
 	}
 	if k == .jsx_namespaced_name {
-		ns := t.ctx.text_of(t.ctx.get_node_field(tag_node, ast.slot_namespace[..]))
+		ns := t.ctx.text_of(t.ctx.get_node_field_row(tag_node, &ast.slot_namespace))
 		nm := t.ctx.text_of(t.ctx.name_of(tag_node))
 		return t.f.new_string_literal('${ns}:${nm}', false)
 	}
@@ -268,7 +268,7 @@ fn (mut t JsxTransformer) build_jsx_props_object(attrs_node mem.NodeId, child_ex
 			if ak == .jsx_attribute {
 				name_node := t.ctx.name_of(attr)
 				attr_name := if t.ctx.kind(name_node) == .jsx_namespaced_name {
-					ns := t.ctx.text_of(t.ctx.get_node_field(name_node, ast.slot_namespace[..]))
+					ns := t.ctx.text_of(t.ctx.get_node_field_row(name_node, &ast.slot_namespace))
 					nm := t.ctx.text_of(t.ctx.name_of(name_node))
 					'${ns}:${nm}'
 				} else {
@@ -340,7 +340,7 @@ fn (mut t JsxTransformer) transform_jsx_children(list_id mem.NodeListId) []mem.N
 			.jsx_expression {
 				expr := t.ctx.expression_of(ch)
 				if expr != mem.nil_node_id {
-					if t.ctx.get_node_field(ch, ast.slot_dot_dot_dot_token[..]) != mem.nil_node_id {
+					if t.ctx.get_node_field_row(ch, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
 						out << t.f.new_spread_element(t.visit(expr))
 					} else {
 						out << t.visit(expr)

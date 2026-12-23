@@ -32,7 +32,7 @@ fn (mut t TsTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	if new_stmts == stmts {
 		return sf_node
 	}
-	eof := t.ctx.get_node_field(sf_node, ast.slot_end_of_file_token[..])
+	eof := t.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
 	res := t.f.new_source_file(new_stmts, eof)
 	t.ctx.set_original(res, sf_node)
 	return res
@@ -144,17 +144,17 @@ fn (mut t TsTransformer) visit_statement(node mem.NodeId, ns_name string) mem.No
 }
 
 fn (mut t TsTransformer) visit_import_declaration(node mem.NodeId) mem.NodeId {
-	clause := t.ctx.get_node_field(node, ast.slot_import_clause[..])
+	clause := t.ctx.get_node_field_row(node, &ast.slot_import_clause)
 	if clause == mem.nil_node_id {
 		// Side-effect import `import "mod";` is always kept
 		return node
 	}
-	pm := unsafe { ast.SyntaxKind(u16(t.ctx.get_field(clause, ast.slot_phase_modifier[..]))) }
+	pm := unsafe { ast.SyntaxKind(u16(t.ctx.get_field_row(clause, &ast.slot_phase_modifier))) }
 	if pm == .type_keyword {
 		return t.f.new_not_emitted_statement(node)
 	}
 	def_name := t.ctx.name_of(clause)
-	bindings := t.ctx.get_node_field(clause, ast.slot_named_bindings[..])
+	bindings := t.ctx.get_node_field_row(clause, &ast.slot_named_bindings)
 
 	mut keep_default := false
 	if def_name != mem.nil_node_id {
@@ -204,8 +204,8 @@ fn (mut t TsTransformer) visit_import_declaration(node mem.NodeId) mem.NodeId {
 	}
 	new_clause := t.f.new_import_clause(pm, final_def, new_bindings)
 	t.ctx.set_original(new_clause, clause)
-	res := t.f.new_import_declaration(t.ctx.modifiers_of(node), new_clause, t.ctx.get_node_field(node,
-		ast.slot_module_specifier[..]), t.ctx.get_node_field(node, ast.slot_attributes[..]))
+	res := t.f.new_import_declaration(t.ctx.modifiers_of(node), new_clause, t.ctx.get_node_field_row(node,
+		&ast.slot_module_specifier), t.ctx.get_node_field_row(node, &ast.slot_attributes))
 	t.ctx.set_original(res, node)
 	return res
 }
@@ -214,7 +214,7 @@ fn (mut t TsTransformer) visit_import_equals_declaration(node mem.NodeId) mem.No
 	if t.ctx.has_bit(node, ast.nb_is_type_only) {
 		return t.f.new_not_emitted_statement(node)
 	}
-	mref := t.ctx.get_node_field(node, ast.slot_module_reference[..])
+	mref := t.ctx.get_node_field_row(node, &ast.slot_module_reference)
 	if t.ctx.kind(mref) == .external_module_reference {
 		if !t.verbatim_module_syntax && !t.resolver.is_referenced_alias_declaration(node) {
 			return t.f.new_not_emitted_statement(node)
@@ -237,8 +237,8 @@ fn (mut t TsTransformer) visit_import_equals_declaration(node mem.NodeId) mem.No
 
 fn (mut t TsTransformer) entity_name_to_expr(node mem.NodeId) mem.NodeId {
 	if t.ctx.kind(node) == .qualified_name {
-		left := t.entity_name_to_expr(t.ctx.get_node_field(node, ast.slot_left[..]))
-		right := t.ctx.get_node_field(node, ast.slot_right[..])
+		left := t.entity_name_to_expr(t.ctx.get_node_field_row(node, &ast.slot_left))
+		right := t.ctx.get_node_field_row(node, &ast.slot_right)
 		return t.f.new_property_access_expression(left, right)
 	}
 	return node
@@ -248,7 +248,7 @@ fn (mut t TsTransformer) visit_export_declaration(node mem.NodeId) mem.NodeId {
 	if t.ctx.has_bit(node, ast.nb_is_type_only) {
 		return t.f.new_not_emitted_statement(node)
 	}
-	clause := t.ctx.get_node_field(node, ast.slot_export_clause[..])
+	clause := t.ctx.get_node_field_row(node, &ast.slot_export_clause)
 	if clause == mem.nil_node_id || t.ctx.kind(clause) != .named_exports {
 		return node
 	}
@@ -279,8 +279,8 @@ fn (mut t TsTransformer) visit_export_declaration(node mem.NodeId) mem.NodeId {
 	}
 	new_clause := t.f.new_named_exports(t.f.new_node_list(kept))
 	t.ctx.set_original(new_clause, clause)
-	res := t.f.new_export_declaration(t.ctx.modifiers_of(node), false, new_clause, t.ctx.get_node_field(node,
-		ast.slot_module_specifier[..]), t.ctx.get_node_field(node, ast.slot_attributes[..]))
+	res := t.f.new_export_declaration(t.ctx.modifiers_of(node), false, new_clause, t.ctx.get_node_field_row(node,
+		&ast.slot_module_specifier), t.ctx.get_node_field_row(node, &ast.slot_attributes))
 	t.ctx.set_original(res, node)
 	return res
 }
@@ -302,7 +302,7 @@ fn (mut t TsTransformer) visit_function_declaration(node mem.NodeId, _ns_name st
 		&& ret == mem.nil_node_id && new_body == body {
 		return node
 	}
-	res := t.f.new_function_declaration(new_mods, t.ctx.get_node_field(node, ast.slot_asterisk_token[..]),
+	res := t.f.new_function_declaration(new_mods, t.ctx.get_node_field_row(node, &ast.slot_asterisk_token),
 		t.ctx.name_of(node), mem.nil_node_list_id, new_params, mem.nil_node_id, new_body)
 	t.ctx.set_original(res, node)
 	return res
@@ -311,7 +311,7 @@ fn (mut t TsTransformer) visit_function_declaration(node mem.NodeId, _ns_name st
 fn (mut t TsTransformer) visit_variable_statement(node mem.NodeId, _ns_name string) mem.NodeId {
 	mods := t.ctx.modifiers_of(node)
 	new_mods := strip_modifiers(mut t.ctx, mods, ast.mf_typescript_modifier)
-	vlist := t.ctx.get_node_field(node, ast.slot_declaration_list[..])
+	vlist := t.ctx.get_node_field_row(node, &ast.slot_declaration_list)
 	new_vlist := t.visit_variable_declaration_list(vlist)
 	if new_mods == mods && new_vlist == vlist {
 		return node
@@ -322,7 +322,7 @@ fn (mut t TsTransformer) visit_variable_statement(node mem.NodeId, _ns_name stri
 }
 
 fn (mut t TsTransformer) visit_variable_declaration_list(vlist mem.NodeId) mem.NodeId {
-	decls := t.ctx.get_list_field(vlist, ast.slot_declarations[..])
+	decls := t.ctx.get_list_field_row(vlist, &ast.slot_declarations)
 	items := t.ctx.list_slice(decls)
 	mut out := []mem.NodeId{cap: items.len}
 	mut changed := false
@@ -342,7 +342,7 @@ fn (mut t TsTransformer) visit_variable_declaration_list(vlist mem.NodeId) mem.N
 }
 
 fn (mut t TsTransformer) visit_variable_declaration(node mem.NodeId) mem.NodeId {
-	excl := t.ctx.get_node_field(node, ast.slot_exclamation_token[..])
+	excl := t.ctx.get_node_field_row(node, &ast.slot_exclamation_token)
 	tn := t.ctx.type_of(node)
 	name := t.ctx.name_of(node)
 	new_name := t.visit_node_generic(name)
@@ -360,7 +360,7 @@ fn (mut t TsTransformer) visit_class(node mem.NodeId, is_decl bool) mem.NodeId {
 	mods := t.ctx.modifiers_of(node)
 	new_mods := strip_modifiers(mut t.ctx, mods, ast.mf_typescript_modifier)
 	tparams := t.ctx.type_parameters_of(node)
-	heritage := t.ctx.get_list_field(node, ast.slot_heritage_clauses[..])
+	heritage := t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses)
 	new_heritage := t.visit_heritage_clauses(heritage)
 	members := t.ctx.members_of(node)
 	new_members := t.visit_class_members(members)
@@ -386,12 +386,12 @@ fn (mut t TsTransformer) visit_heritage_clauses(list_id mem.NodeListId) mem.Node
 	mut out := []mem.NodeId{cap: items.len}
 	mut changed := false
 	for h in items {
-		kw := unsafe { ast.SyntaxKind(u16(t.ctx.get_field(h, ast.slot_token[..]))) }
+		kw := unsafe { ast.SyntaxKind(u16(t.ctx.get_field_row(h, &ast.slot_token))) }
 		if kw == .implements_keyword {
 			changed = true
 			continue
 		}
-		types := t.ctx.get_list_field(h, ast.slot_types[..])
+		types := t.ctx.get_list_field_row(h, &ast.slot_types)
 		t_items := t.ctx.list_slice(types)
 		mut new_t_items := []mem.NodeId{cap: t_items.len}
 		mut t_changed := false
@@ -491,7 +491,7 @@ fn (mut t TsTransformer) visit_class_members(list_id mem.NodeListId) mem.NodeLis
 fn (mut t TsTransformer) visit_property_declaration(node mem.NodeId) mem.NodeId {
 	mods := t.ctx.modifiers_of(node)
 	new_mods := strip_modifiers(mut t.ctx, mods, ast.mf_typescript_modifier)
-	pf := t.ctx.get_node_field(node, ast.slot_postfix_token[..])
+	pf := t.ctx.get_node_field_row(node, &ast.slot_postfix_token)
 	tn := t.ctx.type_of(node)
 	name := t.ctx.name_of(node)
 	new_name := t.visit_node_generic(name)
@@ -514,7 +514,7 @@ fn (mut t TsTransformer) visit_method_declaration(node mem.NodeId) mem.NodeId {
 	}
 	mods := t.ctx.modifiers_of(node)
 	new_mods := strip_modifiers(mut t.ctx, mods, ast.mf_typescript_modifier)
-	qtok := t.ctx.get_node_field(node, ast.slot_question_token[..])
+	qtok := t.ctx.get_node_field_row(node, &ast.slot_question_token)
 	tparams := t.ctx.type_parameters_of(node)
 	params := t.ctx.parameters_of(node)
 	new_params, _ := t.visit_parameter_list(params, false)
@@ -524,7 +524,7 @@ fn (mut t TsTransformer) visit_method_declaration(node mem.NodeId) mem.NodeId {
 		&& new_params == params && ret == mem.nil_node_id && new_body == body {
 		return node
 	}
-	res := t.f.new_method_declaration(new_mods, t.ctx.get_node_field(node, ast.slot_asterisk_token[..]),
+	res := t.f.new_method_declaration(new_mods, t.ctx.get_node_field_row(node, &ast.slot_asterisk_token),
 		t.ctx.name_of(node), mem.nil_node_id, mem.nil_node_list_id, new_params, mem.nil_node_id,
 		new_body)
 	t.ctx.set_original(res, node)
@@ -640,7 +640,7 @@ fn (mut t TsTransformer) visit_parameter_list(list_id mem.NodeListId, collect_pa
 			prop_names << name
 		}
 		new_mods := strip_modifiers(mut t.ctx, mods, ast.mf_typescript_modifier)
-		qtok := t.ctx.get_node_field(param, ast.slot_question_token[..])
+		qtok := t.ctx.get_node_field_row(param, &ast.slot_question_token)
 		tn := t.ctx.type_of(param)
 		new_name := t.visit_node_generic(name)
 		init := t.ctx.initializer_of(param)
@@ -648,8 +648,8 @@ fn (mut t TsTransformer) visit_parameter_list(list_id mem.NodeListId, collect_pa
 		if new_mods != mods || qtok != mem.nil_node_id || tn != mem.nil_node_id
 			|| new_name != name || new_init != init {
 			changed = true
-			np := t.f.new_parameter_declaration(new_mods, t.ctx.get_node_field(param,
-				ast.slot_dot_dot_dot_token[..]), new_name, mem.nil_node_id, mem.nil_node_id,
+			np := t.f.new_parameter_declaration(new_mods, t.ctx.get_node_field_row(param,
+				&ast.slot_dot_dot_dot_token), new_name, mem.nil_node_id, mem.nil_node_id,
 				new_init)
 			t.ctx.set_original(np, param)
 			out << np
@@ -700,7 +700,7 @@ fn (mut t TsTransformer) visit_expr(node mem.NodeId) mem.NodeId {
 			if new_expr == expr && targs <= mem.empty_node_list_id && new_args == args {
 				return node
 			}
-			res := t.f.new_call_expression(new_expr, t.ctx.get_node_field(node, ast.slot_question_dot_token[..]),
+			res := t.f.new_call_expression(new_expr, t.ctx.get_node_field_row(node, &ast.slot_question_dot_token),
 				mem.nil_node_list_id, new_args)
 			t.ctx.set_original(res, node)
 			return res
@@ -733,8 +733,8 @@ fn (mut t TsTransformer) visit_expr(node mem.NodeId) mem.NodeId {
 				&& ret == mem.nil_node_id && new_body == body {
 				return node
 			}
-			res := t.f.new_function_expression(new_mods, t.ctx.get_node_field(node,
-				ast.slot_asterisk_token[..]), t.ctx.name_of(node), mem.nil_node_list_id,
+			res := t.f.new_function_expression(new_mods, t.ctx.get_node_field_row(node,
+				&ast.slot_asterisk_token), t.ctx.name_of(node), mem.nil_node_list_id,
 				new_params, mem.nil_node_id, new_body)
 			t.ctx.set_original(res, node)
 			return res
@@ -753,7 +753,7 @@ fn (mut t TsTransformer) visit_expr(node mem.NodeId) mem.NodeId {
 				return node
 			}
 			res := t.f.new_arrow_function(new_mods, mem.nil_node_list_id, new_params,
-				mem.nil_node_id, t.ctx.get_node_field(node, ast.slot_equals_greater_than_token[..]),
+				mem.nil_node_id, t.ctx.get_node_field_row(node, &ast.slot_equals_greater_than_token),
 				new_body)
 			t.ctx.set_original(res, node)
 			return res
@@ -964,8 +964,8 @@ fn (mut t TsTransformer) lower_module_declaration(node mem.NodeId, parent_ns str
 			if t.ctx.has_modifier(s, ast.mf_export) {
 				match sk {
 					.variable_statement {
-						vlist := t.ctx.get_node_field(s, ast.slot_declaration_list[..])
-						decls := t.ctx.list_slice(t.ctx.get_list_field(vlist, ast.slot_declarations[..]))
+						vlist := t.ctx.get_node_field_row(s, &ast.slot_declaration_list)
+						decls := t.ctx.list_slice(t.ctx.get_list_field_row(vlist, &ast.slot_declarations))
 						stripped := clone_node_with_new_modifiers(mut t.ctx, s, mem.empty_node_list_id)
 						inner_stmts << stripped
 						for d in decls {

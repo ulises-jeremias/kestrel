@@ -261,6 +261,30 @@ pub fn clone_node_setting_slot(mut ctx EmitContext, node mem.NodeId, slot_row []
 	return new_id
 }
 
+pub fn clone_node_setting_slot_row(mut ctx EmitContext, node mem.NodeId, slot_row &[113]i8, new_val u32) mem.NodeId {
+	tree, raw := ctx.tree_for_node(node)
+	if isnil(tree) {
+		return node
+	}
+	cls := tree.class(raw)
+	target_slot := int(unsafe { slot_row[cls] })
+	if target_slot < 0 {
+		return node
+	}
+	scount := int(ast.class_slots[cls])
+	kind := tree.kind(raw)
+	bits := tree.bits(raw)
+	flags := tree.flags(raw) | ast.nf_synthesized
+	new_raw := ctx.emit_tree.alloc_node_with_class(kind, cls, bits, flags, -1, -1)
+	for i in 0 .. scount {
+		val := if i == target_slot { new_val } else { tree.slot(raw, i) }
+		ctx.emit_tree.set_slot(new_raw, i, val)
+	}
+	new_id := tag_node(new_raw)
+	ctx.set_original(new_id, node)
+	return new_id
+}
+
 // ── Top-level Transformer Pipelines ───────────────────────────────────────────
 
 pub fn run_script_transformers(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, mut opts TransformOptions) mem.NodeId {

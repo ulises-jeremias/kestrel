@@ -163,7 +163,7 @@ pub fn (r &NoCheckerEmitResolver) is_referenced_alias_declaration(node mem.NodeI
 			return false
 		}
 		if k == .import_clause {
-			pm := unsafe { ast.SyntaxKind(u16(r.ctx.get_field(node, ast.slot_phase_modifier[..]))) }
+			pm := unsafe { ast.SyntaxKind(u16(r.ctx.get_field_row(node, &ast.slot_phase_modifier))) }
 			if pm == .type_keyword {
 				return false
 			}
@@ -184,7 +184,7 @@ pub fn (r &NoCheckerEmitResolver) is_value_alias_declaration(node mem.NodeId) bo
 		}
 	}
 	if k == .import_clause {
-		pm := unsafe { ast.SyntaxKind(u16(r.ctx.get_field(node, ast.slot_phase_modifier[..]))) }
+		pm := unsafe { ast.SyntaxKind(u16(r.ctx.get_field_row(node, &ast.slot_phase_modifier))) }
 		if pm == .type_keyword {
 			return false
 		}
@@ -203,7 +203,7 @@ pub fn (r &NoCheckerEmitResolver) is_top_level_value_import_equals_with_entity_n
 	if r.ctx.has_bit(node, ast.nb_is_type_only) {
 		return false
 	}
-	mref := r.ctx.get_node_field(node, ast.slot_module_reference[..])
+	mref := r.ctx.get_node_field_row(node, &ast.slot_module_reference)
 	mk := r.ctx.kind(mref)
 	return mk == .identifier || mk == .qualified_name
 }
@@ -332,7 +332,7 @@ pub fn (r &NoCheckerEmitResolver) is_optional_parameter(node mem.NodeId) bool {
 	if isnil(r.ctx) {
 		return false
 	}
-	q := r.ctx.get_node_field(node, ast.slot_question_token[..])
+	q := r.ctx.get_node_field_row(node, &ast.slot_question_token)
 	init := r.ctx.initializer_of(node)
 	return q != mem.nil_node_id || init != mem.nil_node_id
 }
@@ -403,7 +403,7 @@ pub fn (r &NoCheckerEmitResolver) create_type_of_expression(mut ctx EmitContext,
 			t := ctx.type_of(expr)
 			inner := ctx.expression_of(expr)
 			if ctx.kind(t) == .type_reference {
-				tn := ctx.get_node_field(t, ast.slot_type_name[..])
+				tn := ctx.get_node_field_row(t, &ast.slot_type_name)
 				if ctx.kind(tn) == .identifier && ctx.text_of(tn) == 'const' {
 					return r.create_literal_type_from_expr(mut ctx, inner)
 				}

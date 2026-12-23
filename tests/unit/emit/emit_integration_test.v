@@ -312,7 +312,8 @@ export default 123;
 	assert cjs.contains('__importStar(require("./dep.js"))')
 	assert cjs.contains('__importStar(require("./ns.mjs"))')
 	assert cjs.contains('var req = require("./legacy");')
-	assert cjs.contains('exports.val = val;')
+	assert cjs.contains('exports.val = void 0;')
+	assert cjs.contains('exports.val = ')
 	assert cjs.contains('exports.greet = greet;')
 	assert cjs.contains('exports.default = 123;')
 
@@ -755,13 +756,21 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 	}
 	assert a_js_map == '{"version":3,"file":"a.js","sources":["../a.ts"],"names":[],"mappings":";;;AACA,cAAwB,CAAI,IAAY,OAAO,EAAE,KAAK,EAAE,CAAC,EAAE,CAAC,CAAC,CAAC"}'
 
-	res_b := emit.emit_file(&sf_b, &opts_cjs, none, .dts, '/proj_w2')
+	res_b := emit.emit_file(&sf_b, &opts_cjs, none, .all, '/proj_w2')
+	mut b_js := ''
+	mut b_js_map := ''
 	mut b_dts_map := ''
 	for ef in res_b.emitted_files {
-		if ef.file_name == '/proj_w2/out/b.d.ts.map' {
+		if ef.file_name == '/proj_w2/out/b.js' {
+			b_js = ef.text
+		} else if ef.file_name == '/proj_w2/out/b.js.map' {
+			b_js_map = ef.text
+		} else if ef.file_name == '/proj_w2/out/b.d.ts.map' {
 			b_dts_map = ef.text
 		}
 	}
+	assert b_js == '"use strict";\nObject.defineProperty(exports, "__esModule", { value: true });\nexports.n = void 0;\nconst a_1 = require("./a");\nexports.n = (0, a_1.wrap)(42).value;\n//# sourceMappingURL=b.js.map'
+	assert b_js_map == '{"version":3,"file":"b.js","sources":["../b.ts"],"names":[],"mappings":";;;AAAA,2BAA2B;AACd,QAAA,CAAC,GAAW,IAAA,QAAI,EAAC,EAAE,CAAC,CAAC,KAAK,CAAC"}'
 	assert b_dts_map == '{"version":3,"file":"b.d.ts","sources":["../b.ts"],"names":[],"mappings":"AACA,eAAO,MAAM,CAAC,EAAE,MAAuB,CAAC"}'
 
 	// 3. BuildInfo flat TS7 JSON format + 32-hex-char hash + AffectsBuildInfo options

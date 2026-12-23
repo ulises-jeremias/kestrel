@@ -177,13 +177,32 @@ pub fn (ctx &EmitContext) get_field(id mem.NodeId, row []i8) u32 {
 }
 
 @[inline]
+pub fn (ctx &EmitContext) get_field_row(id mem.NodeId, row &[113]i8) u32 {
+	tree, raw := ctx.tree_for_node(id)
+	if isnil(tree) {
+		return 0
+	}
+	return tree.get_field_row(raw, row)
+}
+
+@[inline]
 pub fn (ctx &EmitContext) get_node_field(id mem.NodeId, row []i8) mem.NodeId {
 	return mem.NodeId(ctx.get_field(id, row))
 }
 
 @[inline]
+pub fn (ctx &EmitContext) get_node_field_row(id mem.NodeId, row &[113]i8) mem.NodeId {
+	return mem.NodeId(ctx.get_field_row(id, row))
+}
+
+@[inline]
 pub fn (ctx &EmitContext) get_list_field(id mem.NodeId, row []i8) mem.NodeListId {
 	return mem.NodeListId(ctx.get_field(id, row))
+}
+
+@[inline]
+pub fn (ctx &EmitContext) get_list_field_row(id mem.NodeId, row &[113]i8) mem.NodeListId {
+	return mem.NodeListId(ctx.get_field_row(id, row))
 }
 
 @[inline]
@@ -306,77 +325,77 @@ pub fn (ctx &EmitContext) text_of(id mem.NodeId) string {
 // Common slot accessors
 @[inline]
 pub fn (ctx &EmitContext) name_of(id mem.NodeId) mem.NodeId {
-	return ctx.get_node_field(id, ast.slot_name[..])
+	return ctx.get_node_field_row(id, &ast.slot_name)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) expression_of(id mem.NodeId) mem.NodeId {
-	return ctx.get_node_field(id, ast.slot_expression[..])
+	return ctx.get_node_field_row(id, &ast.slot_expression)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) type_of(id mem.NodeId) mem.NodeId {
-	return ctx.get_node_field(id, ast.slot_type[..])
+	return ctx.get_node_field_row(id, &ast.slot_type)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) initializer_of(id mem.NodeId) mem.NodeId {
-	return ctx.get_node_field(id, ast.slot_initializer[..])
+	return ctx.get_node_field_row(id, &ast.slot_initializer)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) body_of(id mem.NodeId) mem.NodeId {
-	return ctx.get_node_field(id, ast.slot_body[..])
+	return ctx.get_node_field_row(id, &ast.slot_body)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) statements_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_statements[..])
+	return ctx.get_list_field_row(id, &ast.slot_statements)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) modifiers_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_modifiers[..])
+	return ctx.get_list_field_row(id, &ast.slot_modifiers)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) parameters_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_parameters[..])
+	return ctx.get_list_field_row(id, &ast.slot_parameters)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) type_parameters_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_type_parameters[..])
+	return ctx.get_list_field_row(id, &ast.slot_type_parameters)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) type_arguments_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_type_arguments[..])
+	return ctx.get_list_field_row(id, &ast.slot_type_arguments)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) arguments_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_arguments[..])
+	return ctx.get_list_field_row(id, &ast.slot_arguments)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) members_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_members[..])
+	return ctx.get_list_field_row(id, &ast.slot_members)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) elements_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_elements[..])
+	return ctx.get_list_field_row(id, &ast.slot_elements)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) properties_of(id mem.NodeId) mem.NodeListId {
-	return ctx.get_list_field(id, ast.slot_properties[..])
+	return ctx.get_list_field_row(id, &ast.slot_properties)
 }
 
 @[inline]
 pub fn (ctx &EmitContext) token_flags_of(id mem.NodeId) ast.TokenFlags {
-	return ctx.get_field(id, ast.slot_token_flags[..])
+	return ctx.get_field_row(id, &ast.slot_token_flags)
 }
 
 // ── Emit Metadata Management (Comments, SourceMaps, Flags, Original Nodes) ────
@@ -686,6 +705,15 @@ pub fn (mut f EmitNodeFactory) set_field(id mem.NodeId, row []i8, val u32) {
 	f.ctx.emit_tree.set_field(raw, row, val)
 }
 
+@[inline]
+pub fn (mut f EmitNodeFactory) set_field_row(id mem.NodeId, row &[113]i8, val u32) {
+	if !is_synthetic_node_id(id) {
+		panic('emit: refused to mutate non-synthetic AST node')
+	}
+	raw := mem.NodeId(u32(id) & synthetic_mask)
+	f.ctx.emit_tree.set_field_row(raw, row, val)
+}
+
 pub fn (mut f EmitNodeFactory) new_node_list(nodes []mem.NodeId) mem.NodeListId {
 	if nodes.len == 0 {
 		return mem.empty_node_list_id
@@ -711,7 +739,7 @@ pub fn (mut f EmitNodeFactory) new_token(kind ast.SyntaxKind) mem.NodeId {
 pub fn (mut f EmitNodeFactory) new_identifier(text string) mem.NodeId {
 	atom := f.ctx.emit_tree.intern_atom(text)
 	id := f.alloc(.identifier, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_text[..], u32(atom))
+	f.set_field_row(id, &ast.slot_text, u32(atom))
 	return id
 }
 
@@ -732,43 +760,43 @@ pub fn (mut f EmitNodeFactory) new_temp_variable(prefix string) mem.NodeId {
 pub fn (mut f EmitNodeFactory) new_private_identifier(text string) mem.NodeId {
 	atom := f.ctx.emit_tree.intern_atom(text)
 	id := f.alloc(.private_identifier, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_text[..], u32(atom))
+	f.set_field_row(id, &ast.slot_text, u32(atom))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_numeric_literal(value string) mem.NodeId {
 	id := f.alloc(.numeric_literal, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_text[..], f.ctx.emit_tree.add_text(value.clone()))
+	f.set_field_row(id, &ast.slot_text, f.ctx.emit_tree.add_text(value.clone()))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_string_literal(value string, single_quote bool) mem.NodeId {
 	id := f.alloc(.string_literal, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_text[..], f.ctx.emit_tree.add_text(value.clone()))
+	f.set_field_row(id, &ast.slot_text, f.ctx.emit_tree.add_text(value.clone()))
 	if single_quote {
-		f.set_field(id, ast.slot_token_flags[..], ast.tok_single_quote)
+		f.set_field_row(id, &ast.slot_token_flags, ast.tok_single_quote)
 	}
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_no_substitution_template_literal(text string, raw_text string) mem.NodeId {
 	id := f.alloc(.no_substitution_template_literal, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_text[..], f.ctx.emit_tree.add_text(text.clone()))
-	f.set_field(id, ast.slot_raw_text[..], f.ctx.emit_tree.add_text(raw_text.clone()))
+	f.set_field_row(id, &ast.slot_text, f.ctx.emit_tree.add_text(text.clone()))
+	f.set_field_row(id, &ast.slot_raw_text, f.ctx.emit_tree.add_text(raw_text.clone()))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_source_file(statements mem.NodeListId, eof_token mem.NodeId) mem.NodeId {
 	id := f.alloc(.source_file, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_statements[..], u32(statements))
-	f.set_field(id, ast.slot_end_of_file_token[..], u32(eof_token))
+	f.set_field_row(id, &ast.slot_statements, u32(statements))
+	f.set_field_row(id, &ast.slot_end_of_file_token, u32(eof_token))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_block(statements mem.NodeListId, multi_line bool) mem.NodeId {
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := f.alloc(.block, bits, ast.nf_none)
-	f.set_field(id, ast.slot_statements[..], u32(statements))
+	f.set_field_row(id, &ast.slot_statements, u32(statements))
 	return id
 }
 
@@ -786,166 +814,166 @@ pub fn (mut f EmitNodeFactory) new_not_emitted_statement(original mem.NodeId) me
 
 pub fn (mut f EmitNodeFactory) new_expression_statement(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.expression_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_parenthesized_expression(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.parenthesized_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_variable_declaration(name mem.NodeId, excl mem.NodeId, type_node mem.NodeId, initializer mem.NodeId) mem.NodeId {
 	id := f.alloc(.variable_declaration, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_exclamation_token[..], u32(excl))
-	f.set_field(id, ast.slot_type[..], u32(type_node))
-	f.set_field(id, ast.slot_initializer[..], u32(initializer))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_exclamation_token, u32(excl))
+	f.set_field_row(id, &ast.slot_type, u32(type_node))
+	f.set_field_row(id, &ast.slot_initializer, u32(initializer))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_variable_declaration_list(declarations mem.NodeListId, flags ast.NodeFlags) mem.NodeId {
 	id := f.alloc(.variable_declaration_list, ast.nb_none, flags)
-	f.set_field(id, ast.slot_declarations[..], u32(declarations))
+	f.set_field_row(id, &ast.slot_declarations, u32(declarations))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_variable_statement(modifiers mem.NodeListId, decl_list mem.NodeId) mem.NodeId {
 	id := f.alloc(.variable_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_declaration_list[..], u32(decl_list))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_declaration_list, u32(decl_list))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_parameter_declaration(modifiers mem.NodeListId, dot_dot_dot mem.NodeId, name mem.NodeId, question mem.NodeId, type_node mem.NodeId, initializer mem.NodeId) mem.NodeId {
 	id := f.alloc(.parameter, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_dot_dot_dot_token[..], u32(dot_dot_dot))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_question_token[..], u32(question))
-	f.set_field(id, ast.slot_type[..], u32(type_node))
-	f.set_field(id, ast.slot_initializer[..], u32(initializer))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_dot_dot_dot_token, u32(dot_dot_dot))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_question_token, u32(question))
+	f.set_field_row(id, &ast.slot_type, u32(type_node))
+	f.set_field_row(id, &ast.slot_initializer, u32(initializer))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_function_declaration(modifiers mem.NodeListId, asterisk mem.NodeId, name mem.NodeId, type_params mem.NodeListId, params mem.NodeListId, ret_type mem.NodeId, body mem.NodeId) mem.NodeId {
 	id := f.alloc(.function_declaration, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_type[..], u32(ret_type))
-	f.set_field(id, ast.slot_body[..], u32(body))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_type, u32(ret_type))
+	f.set_field_row(id, &ast.slot_body, u32(body))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_function_expression(modifiers mem.NodeListId, asterisk mem.NodeId, name mem.NodeId, type_params mem.NodeListId, params mem.NodeListId, ret_type mem.NodeId, body mem.NodeId) mem.NodeId {
 	id := f.alloc(.function_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_type[..], u32(ret_type))
-	f.set_field(id, ast.slot_body[..], u32(body))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_type, u32(ret_type))
+	f.set_field_row(id, &ast.slot_body, u32(body))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_arrow_function(modifiers mem.NodeListId, type_params mem.NodeListId, params mem.NodeListId, ret_type mem.NodeId, arrow_tok mem.NodeId, body mem.NodeId) mem.NodeId {
 	id := f.alloc(.arrow_function, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_type[..], u32(ret_type))
-	f.set_field(id, ast.slot_equals_greater_than_token[..], u32(arrow_tok))
-	f.set_field(id, ast.slot_body[..], u32(body))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_type, u32(ret_type))
+	f.set_field_row(id, &ast.slot_equals_greater_than_token, u32(arrow_tok))
+	f.set_field_row(id, &ast.slot_body, u32(body))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_class_declaration(modifiers mem.NodeListId, name mem.NodeId, type_params mem.NodeListId, heritage mem.NodeListId, members mem.NodeListId) mem.NodeId {
 	id := f.alloc(.class_declaration, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_heritage_clauses[..], u32(heritage))
-	f.set_field(id, ast.slot_members[..], u32(members))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_heritage_clauses, u32(heritage))
+	f.set_field_row(id, &ast.slot_members, u32(members))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_class_expression(modifiers mem.NodeListId, name mem.NodeId, type_params mem.NodeListId, heritage mem.NodeListId, members mem.NodeListId) mem.NodeId {
 	id := f.alloc(.class_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_heritage_clauses[..], u32(heritage))
-	f.set_field(id, ast.slot_members[..], u32(members))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_heritage_clauses, u32(heritage))
+	f.set_field_row(id, &ast.slot_members, u32(members))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_constructor_declaration(modifiers mem.NodeListId, params mem.NodeListId, body mem.NodeId) mem.NodeId {
 	id := f.alloc(.constructor, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_body[..], u32(body))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_body, u32(body))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_property_declaration(modifiers mem.NodeListId, name mem.NodeId, postfix mem.NodeId, type_node mem.NodeId, initializer mem.NodeId) mem.NodeId {
 	id := f.alloc(.property_declaration, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_postfix_token[..], u32(postfix))
-	f.set_field(id, ast.slot_type[..], u32(type_node))
-	f.set_field(id, ast.slot_initializer[..], u32(initializer))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_postfix_token, u32(postfix))
+	f.set_field_row(id, &ast.slot_type, u32(type_node))
+	f.set_field_row(id, &ast.slot_initializer, u32(initializer))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_method_declaration(modifiers mem.NodeListId, asterisk mem.NodeId, name mem.NodeId, qtok mem.NodeId, type_params mem.NodeListId, params mem.NodeListId, ret_type mem.NodeId, body mem.NodeId) mem.NodeId {
 	id := f.alloc(.method_declaration, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_question_token[..], u32(qtok))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_type[..], u32(ret_type))
-	f.set_field(id, ast.slot_body[..], u32(body))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_question_token, u32(qtok))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_type, u32(ret_type))
+	f.set_field_row(id, &ast.slot_body, u32(body))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_accessor_declaration(kind ast.SyntaxKind, modifiers mem.NodeListId, name mem.NodeId, type_params mem.NodeListId, params mem.NodeListId, ret_type mem.NodeId, body mem.NodeId) mem.NodeId {
 	id := f.alloc(kind, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_type[..], u32(ret_type))
-	f.set_field(id, ast.slot_body[..], u32(body))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_type, u32(ret_type))
+	f.set_field_row(id, &ast.slot_body, u32(body))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_heritage_clause(token ast.SyntaxKind, types mem.NodeListId) mem.NodeId {
 	id := f.alloc(.heritage_clause, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_token[..], u32(token))
-	f.set_field(id, ast.slot_types[..], u32(types))
+	f.set_field_row(id, &ast.slot_token, u32(token))
+	f.set_field_row(id, &ast.slot_types, u32(types))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_expression_with_type_arguments(expr mem.NodeId, type_args mem.NodeListId) mem.NodeId {
 	id := f.alloc(.expression_with_type_arguments, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_type_arguments[..], u32(type_args))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_type_arguments, u32(type_args))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_binary_expression(left mem.NodeId, op_kind ast.SyntaxKind, right mem.NodeId) mem.NodeId {
 	op_tok := f.new_token(op_kind)
 	id := f.alloc(.binary_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_left[..], u32(left))
-	f.set_field(id, ast.slot_operator_token[..], u32(op_tok))
-	f.set_field(id, ast.slot_right[..], u32(right))
+	f.set_field_row(id, &ast.slot_left, u32(left))
+	f.set_field_row(id, &ast.slot_operator_token, u32(op_tok))
+	f.set_field_row(id, &ast.slot_right, u32(right))
 	return id
 }
 
@@ -955,15 +983,15 @@ pub fn (mut f EmitNodeFactory) new_assignment(left mem.NodeId, right mem.NodeId)
 
 pub fn (mut f EmitNodeFactory) new_prefix_unary_expression(op ast.SyntaxKind, operand mem.NodeId) mem.NodeId {
 	id := f.alloc(.prefix_unary_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_operator[..], u32(op))
-	f.set_field(id, ast.slot_operand[..], u32(operand))
+	f.set_field_row(id, &ast.slot_operator, u32(op))
+	f.set_field_row(id, &ast.slot_operand, u32(operand))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_postfix_unary_expression(operand mem.NodeId, op ast.SyntaxKind) mem.NodeId {
 	id := f.alloc(.postfix_unary_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_operand[..], u32(operand))
-	f.set_field(id, ast.slot_operator[..], u32(op))
+	f.set_field_row(id, &ast.slot_operand, u32(operand))
+	f.set_field_row(id, &ast.slot_operator, u32(op))
 	return id
 }
 
@@ -971,35 +999,35 @@ pub fn (mut f EmitNodeFactory) new_conditional_expression(cond mem.NodeId, when_
 	qtok := f.new_token(.question_token)
 	ctok := f.new_token(.colon_token)
 	id := f.alloc(.conditional_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_condition[..], u32(cond))
-	f.set_field(id, ast.slot_question_token[..], u32(qtok))
-	f.set_field(id, ast.slot_when_true[..], u32(when_true))
-	f.set_field(id, ast.slot_colon_token[..], u32(ctok))
-	f.set_field(id, ast.slot_when_false[..], u32(when_false))
+	f.set_field_row(id, &ast.slot_condition, u32(cond))
+	f.set_field_row(id, &ast.slot_question_token, u32(qtok))
+	f.set_field_row(id, &ast.slot_when_true, u32(when_true))
+	f.set_field_row(id, &ast.slot_colon_token, u32(ctok))
+	f.set_field_row(id, &ast.slot_when_false, u32(when_false))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_call_expression(expr mem.NodeId, qdot mem.NodeId, type_args mem.NodeListId, args mem.NodeListId) mem.NodeId {
 	id := f.alloc(.call_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_question_dot_token[..], u32(qdot))
-	f.set_field(id, ast.slot_type_arguments[..], u32(type_args))
-	f.set_field(id, ast.slot_arguments[..], u32(args))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_question_dot_token, u32(qdot))
+	f.set_field_row(id, &ast.slot_type_arguments, u32(type_args))
+	f.set_field_row(id, &ast.slot_arguments, u32(args))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_new_expression(expr mem.NodeId, type_args mem.NodeListId, args mem.NodeListId) mem.NodeId {
 	id := f.alloc(.new_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_type_arguments[..], u32(type_args))
-	f.set_field(id, ast.slot_arguments[..], u32(args))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_type_arguments, u32(type_args))
+	f.set_field_row(id, &ast.slot_arguments, u32(args))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_property_access_expression(expr mem.NodeId, name mem.NodeId) mem.NodeId {
 	id := f.alloc(.property_access_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_name[..], u32(name))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_name, u32(name))
 	return id
 }
 
@@ -1009,224 +1037,224 @@ pub fn (mut f EmitNodeFactory) new_property_access_str(expr mem.NodeId, prop str
 
 pub fn (mut f EmitNodeFactory) new_element_access_expression(expr mem.NodeId, arg mem.NodeId) mem.NodeId {
 	id := f.alloc(.element_access_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_argument_expression[..], u32(arg))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_argument_expression, u32(arg))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_array_literal_expression(elements mem.NodeListId, multi_line bool) mem.NodeId {
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := f.alloc(.array_literal_expression, bits, ast.nf_none)
-	f.set_field(id, ast.slot_elements[..], u32(elements))
+	f.set_field_row(id, &ast.slot_elements, u32(elements))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_object_literal_expression(properties mem.NodeListId, multi_line bool) mem.NodeId {
 	bits := if multi_line { ast.nb_multi_line } else { ast.nb_none }
 	id := f.alloc(.object_literal_expression, bits, ast.nf_none)
-	f.set_field(id, ast.slot_properties[..], u32(properties))
+	f.set_field_row(id, &ast.slot_properties, u32(properties))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_property_assignment(name mem.NodeId, initializer mem.NodeId) mem.NodeId {
 	id := f.alloc(.property_assignment, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_initializer[..], u32(initializer))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_initializer, u32(initializer))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_shorthand_property_assignment(name mem.NodeId, obj_init mem.NodeId) mem.NodeId {
 	id := f.alloc(.shorthand_property_assignment, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_object_assignment_initializer[..], u32(obj_init))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_object_assignment_initializer, u32(obj_init))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_spread_assignment(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.spread_assignment, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_spread_element(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.spread_element, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_computed_property_name(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.computed_property_name, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_qualified_name(left mem.NodeId, right mem.NodeId) mem.NodeId {
 	id := f.alloc(.qualified_name, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_left[..], u32(left))
-	f.set_field(id, ast.slot_right[..], u32(right))
+	f.set_field_row(id, &ast.slot_left, u32(left))
+	f.set_field_row(id, &ast.slot_right, u32(right))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_return_statement(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.return_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_throw_statement(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.throw_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_if_statement(cond mem.NodeId, then_stmt mem.NodeId, else_stmt mem.NodeId) mem.NodeId {
 	id := f.alloc(.if_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(cond))
-	f.set_field(id, ast.slot_then_statement[..], u32(then_stmt))
-	f.set_field(id, ast.slot_else_statement[..], u32(else_stmt))
+	f.set_field_row(id, &ast.slot_expression, u32(cond))
+	f.set_field_row(id, &ast.slot_then_statement, u32(then_stmt))
+	f.set_field_row(id, &ast.slot_else_statement, u32(else_stmt))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_while_statement(cond mem.NodeId, stmt mem.NodeId) mem.NodeId {
 	id := f.alloc(.while_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(cond))
-	f.set_field(id, ast.slot_statement[..], u32(stmt))
+	f.set_field_row(id, &ast.slot_expression, u32(cond))
+	f.set_field_row(id, &ast.slot_statement, u32(stmt))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_do_statement(stmt mem.NodeId, cond mem.NodeId) mem.NodeId {
 	id := f.alloc(.do_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_statement[..], u32(stmt))
-	f.set_field(id, ast.slot_expression[..], u32(cond))
+	f.set_field_row(id, &ast.slot_statement, u32(stmt))
+	f.set_field_row(id, &ast.slot_expression, u32(cond))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_for_statement(init mem.NodeId, cond mem.NodeId, incr mem.NodeId, stmt mem.NodeId) mem.NodeId {
 	id := f.alloc(.for_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_initializer[..], u32(init))
-	f.set_field(id, ast.slot_condition[..], u32(cond))
-	f.set_field(id, ast.slot_incrementor[..], u32(incr))
-	f.set_field(id, ast.slot_statement[..], u32(stmt))
+	f.set_field_row(id, &ast.slot_initializer, u32(init))
+	f.set_field_row(id, &ast.slot_condition, u32(cond))
+	f.set_field_row(id, &ast.slot_incrementor, u32(incr))
+	f.set_field_row(id, &ast.slot_statement, u32(stmt))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_for_in_statement(init mem.NodeId, expr mem.NodeId, stmt mem.NodeId) mem.NodeId {
 	id := f.alloc(.for_in_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_initializer[..], u32(init))
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_statement[..], u32(stmt))
+	f.set_field_row(id, &ast.slot_initializer, u32(init))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_statement, u32(stmt))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_for_of_statement(await_mod mem.NodeId, init mem.NodeId, expr mem.NodeId, stmt mem.NodeId) mem.NodeId {
 	id := f.alloc(.for_of_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_await_modifier[..], u32(await_mod))
-	f.set_field(id, ast.slot_initializer[..], u32(init))
-	f.set_field(id, ast.slot_expression[..], u32(expr))
-	f.set_field(id, ast.slot_statement[..], u32(stmt))
+	f.set_field_row(id, &ast.slot_await_modifier, u32(await_mod))
+	f.set_field_row(id, &ast.slot_initializer, u32(init))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
+	f.set_field_row(id, &ast.slot_statement, u32(stmt))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_try_statement(try_block mem.NodeId, catch_clause mem.NodeId, finally_block mem.NodeId) mem.NodeId {
 	id := f.alloc(.try_statement, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_try_block[..], u32(try_block))
-	f.set_field(id, ast.slot_catch_clause[..], u32(catch_clause))
-	f.set_field(id, ast.slot_finally_block[..], u32(finally_block))
+	f.set_field_row(id, &ast.slot_try_block, u32(try_block))
+	f.set_field_row(id, &ast.slot_catch_clause, u32(catch_clause))
+	f.set_field_row(id, &ast.slot_finally_block, u32(finally_block))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_catch_clause(var_decl mem.NodeId, blk mem.NodeId) mem.NodeId {
 	id := f.alloc(.catch_clause, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_variable_declaration[..], u32(var_decl))
-	f.set_field(id, ast.slot_block[..], u32(blk))
+	f.set_field_row(id, &ast.slot_variable_declaration, u32(var_decl))
+	f.set_field_row(id, &ast.slot_block, u32(blk))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_void_zero_expression() mem.NodeId {
 	id := f.alloc(.void_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(f.new_numeric_literal('0')))
+	f.set_field_row(id, &ast.slot_expression, u32(f.new_numeric_literal('0')))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_void_expression(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.void_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_await_expression(expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.await_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_yield_expression(asterisk mem.NodeId, expr mem.NodeId) mem.NodeId {
 	id := f.alloc(.yield_expression, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_asterisk_token[..], u32(asterisk))
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_import_declaration(modifiers mem.NodeListId, import_clause mem.NodeId, module_specifier mem.NodeId, attrs mem.NodeId) mem.NodeId {
 	id := f.alloc(.import_declaration, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_import_clause[..], u32(import_clause))
-	f.set_field(id, ast.slot_module_specifier[..], u32(module_specifier))
-	f.set_field(id, ast.slot_attributes[..], u32(attrs))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_import_clause, u32(import_clause))
+	f.set_field_row(id, &ast.slot_module_specifier, u32(module_specifier))
+	f.set_field_row(id, &ast.slot_attributes, u32(attrs))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_import_clause(phase_mod ast.SyntaxKind, name mem.NodeId, named_bindings mem.NodeId) mem.NodeId {
 	id := f.alloc(.import_clause, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_phase_modifier[..], u32(phase_mod))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_named_bindings[..], u32(named_bindings))
+	f.set_field_row(id, &ast.slot_phase_modifier, u32(phase_mod))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_named_bindings, u32(named_bindings))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_named_imports(elements mem.NodeListId) mem.NodeId {
 	id := f.alloc(.named_imports, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_elements[..], u32(elements))
+	f.set_field_row(id, &ast.slot_elements, u32(elements))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_import_specifier(is_type_only bool, prop_name mem.NodeId, name mem.NodeId) mem.NodeId {
 	bits := if is_type_only { ast.nb_is_type_only } else { ast.nb_none }
 	id := f.alloc(.import_specifier, bits, ast.nf_none)
-	f.set_field(id, ast.slot_property_name[..], u32(prop_name))
-	f.set_field(id, ast.slot_name[..], u32(name))
+	f.set_field_row(id, &ast.slot_property_name, u32(prop_name))
+	f.set_field_row(id, &ast.slot_name, u32(name))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_export_declaration(modifiers mem.NodeListId, is_type_only bool, export_clause mem.NodeId, module_specifier mem.NodeId, attrs mem.NodeId) mem.NodeId {
 	bits := if is_type_only { ast.nb_is_type_only } else { ast.nb_none }
 	id := f.alloc(.export_declaration, bits, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_export_clause[..], u32(export_clause))
-	f.set_field(id, ast.slot_module_specifier[..], u32(module_specifier))
-	f.set_field(id, ast.slot_attributes[..], u32(attrs))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_export_clause, u32(export_clause))
+	f.set_field_row(id, &ast.slot_module_specifier, u32(module_specifier))
+	f.set_field_row(id, &ast.slot_attributes, u32(attrs))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_named_exports(elements mem.NodeListId) mem.NodeId {
 	id := f.alloc(.named_exports, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_elements[..], u32(elements))
+	f.set_field_row(id, &ast.slot_elements, u32(elements))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_export_specifier(is_type_only bool, prop_name mem.NodeId, name mem.NodeId) mem.NodeId {
 	bits := if is_type_only { ast.nb_is_type_only } else { ast.nb_none }
 	id := f.alloc(.export_specifier, bits, ast.nf_none)
-	f.set_field(id, ast.slot_property_name[..], u32(prop_name))
-	f.set_field(id, ast.slot_name[..], u32(name))
+	f.set_field_row(id, &ast.slot_property_name, u32(prop_name))
+	f.set_field_row(id, &ast.slot_name, u32(name))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_export_assignment(modifiers mem.NodeListId, is_export_equals bool, expr mem.NodeId) mem.NodeId {
 	bits := if is_export_equals { ast.nb_is_export_equals } else { ast.nb_none }
 	id := f.alloc(.export_assignment, bits, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_expression[..], u32(expr))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_expression, u32(expr))
 	return id
 }
 
@@ -1245,62 +1273,62 @@ pub fn (mut f EmitNodeFactory) new_keyword_type_node(kind ast.SyntaxKind) mem.No
 
 pub fn (mut f EmitNodeFactory) new_type_reference_node(type_name mem.NodeId, type_args mem.NodeListId) mem.NodeId {
 	id := f.alloc(.type_reference, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_type_name[..], u32(type_name))
-	f.set_field(id, ast.slot_type_arguments[..], u32(type_args))
+	f.set_field_row(id, &ast.slot_type_name, u32(type_name))
+	f.set_field_row(id, &ast.slot_type_arguments, u32(type_args))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_literal_type_node(lit mem.NodeId) mem.NodeId {
 	id := f.alloc(.literal_type, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_literal[..], u32(lit))
+	f.set_field_row(id, &ast.slot_literal, u32(lit))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_array_type_node(elem_type mem.NodeId) mem.NodeId {
 	id := f.alloc(.array_type, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_element_type[..], u32(elem_type))
+	f.set_field_row(id, &ast.slot_element_type, u32(elem_type))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_tuple_type_node(elements mem.NodeListId) mem.NodeId {
 	id := f.alloc(.tuple_type, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_elements[..], u32(elements))
+	f.set_field_row(id, &ast.slot_elements, u32(elements))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_union_type_node(types mem.NodeListId) mem.NodeId {
 	id := f.alloc(.union_type, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_types[..], u32(types))
+	f.set_field_row(id, &ast.slot_types, u32(types))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_type_literal_node(members mem.NodeListId) mem.NodeId {
 	id := f.alloc(.type_literal, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_members[..], u32(members))
+	f.set_field_row(id, &ast.slot_members, u32(members))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_property_signature(modifiers mem.NodeListId, name mem.NodeId, qtok mem.NodeId, type_node mem.NodeId) mem.NodeId {
 	id := f.alloc(.property_signature, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_modifiers[..], u32(modifiers))
-	f.set_field(id, ast.slot_name[..], u32(name))
-	f.set_field(id, ast.slot_postfix_token[..], u32(qtok))
-	f.set_field(id, ast.slot_type[..], u32(type_node))
+	f.set_field_row(id, &ast.slot_modifiers, u32(modifiers))
+	f.set_field_row(id, &ast.slot_name, u32(name))
+	f.set_field_row(id, &ast.slot_postfix_token, u32(qtok))
+	f.set_field_row(id, &ast.slot_type, u32(type_node))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_function_type_node(type_params mem.NodeListId, params mem.NodeListId, ret_type mem.NodeId) mem.NodeId {
 	id := f.alloc(.function_type, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_type_parameters[..], u32(type_params))
-	f.set_field(id, ast.slot_parameters[..], u32(params))
-	f.set_field(id, ast.slot_type[..], u32(ret_type))
+	f.set_field_row(id, &ast.slot_type_parameters, u32(type_params))
+	f.set_field_row(id, &ast.slot_parameters, u32(params))
+	f.set_field_row(id, &ast.slot_type, u32(ret_type))
 	return id
 }
 
 pub fn (mut f EmitNodeFactory) new_type_operator_node(op ast.SyntaxKind, type_node mem.NodeId) mem.NodeId {
 	id := f.alloc(.type_operator, ast.nb_none, ast.nf_none)
-	f.set_field(id, ast.slot_operator[..], u32(op))
-	f.set_field(id, ast.slot_type[..], u32(type_node))
+	f.set_field_row(id, &ast.slot_operator, u32(op))
+	f.set_field_row(id, &ast.slot_type, u32(type_node))
 	return id
 }
 

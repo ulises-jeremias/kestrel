@@ -36,7 +36,7 @@ fn (mut t EsTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	if new_stmts == stmts {
 		return sf_node
 	}
-	eof := t.ctx.get_node_field(sf_node, ast.slot_end_of_file_token[..])
+	eof := t.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
 	res := t.f.new_source_file(new_stmts, eof)
 	t.ctx.set_original(res, sf_node)
 	return res
@@ -80,7 +80,7 @@ fn (mut t EsTransformer) visit_statement_list(list_id mem.NodeListId) mem.NodeLi
 fn (t &EsTransformer) has_using_in_list(items []mem.NodeId) bool {
 	for item in items {
 		if t.ctx.kind(item) == .variable_statement {
-			vl := t.ctx.get_node_field(item, ast.slot_declaration_list[..])
+			vl := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
 			if (t.ctx.flags(vl) & ast.nf_using) != 0 {
 				return true
 			}
@@ -94,7 +94,7 @@ fn (mut t EsTransformer) lower_using_in_statements(items []mem.NodeId) mem.NodeL
 	mut has_await_using := false
 	for i, item in items {
 		if t.ctx.kind(item) == .variable_statement {
-			vl := t.ctx.get_node_field(item, ast.slot_declaration_list[..])
+			vl := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
 			fl := t.ctx.flags(vl)
 			if (fl & ast.nf_using) != 0 {
 				if first_using_idx < 0 {
@@ -136,11 +136,11 @@ fn (mut t EsTransformer) lower_using_in_statements(items []mem.NodeId) mem.NodeL
 	for i := first_using_idx; i < items.len; i++ {
 		item := items[i]
 		if t.ctx.kind(item) == .variable_statement {
-			vl := t.ctx.get_node_field(item, ast.slot_declaration_list[..])
+			vl := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
 			fl := t.ctx.flags(vl)
 			if (fl & ast.nf_using) != 0 {
 				is_async := (fl & ast.nf_await_using) == ast.nf_await_using
-				decls := t.ctx.list_slice(t.ctx.get_list_field(vl, ast.slot_declarations[..]))
+				decls := t.ctx.list_slice(t.ctx.get_list_field_row(vl, &ast.slot_declarations))
 				mut new_decls := []mem.NodeId{cap: decls.len}
 				for d in decls {
 					init := t.visit(t.ctx.initializer_of(d))
@@ -305,7 +305,7 @@ fn (mut t EsTransformer) visit(node mem.NodeId) mem.NodeId {
 
 fn (mut t EsTransformer) visit_variable_declaration_list(node mem.NodeId) mem.NodeId {
 	flags := t.ctx.flags(node)
-	new_decls := visit_node_list(mut t.ctx, t.ctx.get_list_field(node, ast.slot_declarations[..]),
+	new_decls := visit_node_list(mut t.ctx, t.ctx.get_list_field_row(node, &ast.slot_declarations),
 		fn [mut t] (id mem.NodeId) mem.NodeId {
 		return t.visit(id)
 	})
@@ -313,7 +313,7 @@ fn (mut t EsTransformer) visit_variable_declaration_list(node mem.NodeId) mem.No
 	if t.target == .es5 && (flags & (ast.nf_let | ast.nf_const)) != 0 {
 		new_flags = flags & ~(ast.nf_let | ast.nf_const)
 	}
-	if new_decls == t.ctx.get_list_field(node, ast.slot_declarations[..]) && new_flags == flags {
+	if new_decls == t.ctx.get_list_field_row(node, &ast.slot_declarations) && new_flags == flags {
 		return node
 	}
 	res := t.f.new_variable_declaration_list(new_decls, new_flags)
@@ -322,10 +322,10 @@ fn (mut t EsTransformer) visit_variable_declaration_list(node mem.NodeId) mem.No
 }
 
 fn (mut t EsTransformer) visit_binary_expression(node mem.NodeId) mem.NodeId {
-	left := t.visit(t.ctx.get_node_field(node, ast.slot_left[..]))
-	op_node := t.ctx.get_node_field(node, ast.slot_operator_token[..])
+	left := t.visit(t.ctx.get_node_field_row(node, &ast.slot_left))
+	op_node := t.ctx.get_node_field_row(node, &ast.slot_operator_token)
 	op := t.ctx.kind(op_node)
-	right := t.visit(t.ctx.get_node_field(node, ast.slot_right[..]))
+	right := t.visit(t.ctx.get_node_field_row(node, &ast.slot_right))
 
 	// Nullish coalescing `a ?? b` when target < ES2020
 	if op == .question_question_token && int(t.target) < int(tsmod.ScriptTarget.es2020) {
@@ -365,8 +365,8 @@ fn (mut t EsTransformer) visit_binary_expression(node mem.NodeId) mem.NodeId {
 		}
 	}
 
-	if left == t.ctx.get_node_field(node, ast.slot_left[..])
-		&& right == t.ctx.get_node_field(node, ast.slot_right[..]) {
+	if left == t.ctx.get_node_field_row(node, &ast.slot_left)
+		&& right == t.ctx.get_node_field_row(node, &ast.slot_right) {
 		return node
 	}
 	res := t.f.new_binary_expression(left, op, right)
@@ -389,7 +389,7 @@ fn (t &EsTransformer) is_optional_chain(node mem.NodeId) bool {
 	if node == mem.nil_node_id {
 		return false
 	}
-	if t.ctx.get_node_field(node, ast.slot_question_dot_token[..]) != mem.nil_node_id {
+	if t.ctx.get_node_field_row(node, &ast.slot_question_dot_token) != mem.nil_node_id {
 		return true
 	}
 	k := t.ctx.kind(node)
@@ -402,7 +402,7 @@ fn (t &EsTransformer) is_optional_chain(node mem.NodeId) bool {
 fn (mut t EsTransformer) lower_optional_chain(node mem.NodeId) mem.NodeId {
 	// Collect chain segments from innermost optional root outward
 	mut expr := t.ctx.expression_of(node)
-	has_qdot := t.ctx.get_node_field(node, ast.slot_question_dot_token[..]) != mem.nil_node_id
+	has_qdot := t.ctx.get_node_field_row(node, &ast.slot_question_dot_token) != mem.nil_node_id
 	t_expr := t.visit(expr)
 	k := t.ctx.kind(node)
 	if !has_qdot {
@@ -418,8 +418,8 @@ fn (mut t EsTransformer) lower_optional_chain(node mem.NodeId) mem.NodeId {
 			t.f.new_property_access_expression(base, t.ctx.name_of(node))
 		}
 		.element_access_expression {
-			t.f.new_element_access_expression(base, t.visit(t.ctx.get_node_field(node,
-				ast.slot_argument_expression[..])))
+			t.f.new_element_access_expression(base, t.visit(t.ctx.get_node_field_row(node,
+				&ast.slot_argument_expression)))
 		}
 		.call_expression {
 			args := visit_node_list(mut t.ctx, t.ctx.arguments_of(node), fn [mut t] (id mem.NodeId) mem.NodeId {
@@ -451,8 +451,8 @@ fn (mut t EsTransformer) extract_optional_base(node mem.NodeId) mem.NodeId {
 	}
 	if k == .element_access_expression {
 		inner := t.extract_optional_base(t.ctx.expression_of(node))
-		return t.f.new_element_access_expression(inner, t.visit(t.ctx.get_node_field(node,
-			ast.slot_argument_expression[..])))
+		return t.f.new_element_access_expression(inner, t.visit(t.ctx.get_node_field_row(node,
+			&ast.slot_argument_expression)))
 	}
 	if k == .call_expression {
 		inner := t.extract_optional_base(t.ctx.expression_of(node))
@@ -467,7 +467,7 @@ fn (mut t EsTransformer) extract_optional_base(node mem.NodeId) mem.NodeId {
 fn (mut t EsTransformer) visit_function_like(node mem.NodeId, is_decl bool) mem.NodeId {
 	mods := t.ctx.modifiers_of(node)
 	is_async := (t.ctx.list_modifier_flags(mods) & ast.mf_async) != 0
-	is_gen := t.ctx.get_node_field(node, ast.slot_asterisk_token[..]) != mem.nil_node_id
+	is_gen := t.ctx.get_node_field_row(node, &ast.slot_asterisk_token) != mem.nil_node_id
 	body := t.ctx.body_of(node)
 	new_body := t.visit(body)
 	if is_async && !is_gen && int(t.target) < int(tsmod.ScriptTarget.es2017) && body != mem.nil_node_id {
@@ -476,7 +476,7 @@ fn (mut t EsTransformer) visit_function_like(node mem.NodeId, is_decl bool) mem.
 	if new_body == body {
 		return node
 	}
-	return clone_node_setting_slot(mut t.ctx, node, ast.slot_body[..], u32(new_body))
+	return clone_node_setting_slot_row(mut t.ctx, node, &ast.slot_body, u32(new_body))
 }
 
 fn (mut t EsTransformer) lower_async_function(node mem.NodeId, is_decl bool, body mem.NodeId) mem.NodeId {
@@ -571,7 +571,7 @@ fn (mut t EsTransformer) visit_arrow_function(node mem.NodeId) mem.NodeId {
 	if body == t.ctx.body_of(node) {
 		return node
 	}
-	return clone_node_setting_slot(mut t.ctx, node, ast.slot_body[..], u32(body))
+	return clone_node_setting_slot_row(mut t.ctx, node, &ast.slot_body, u32(body))
 }
 
 // ── Class Fields, Static Blocks, Decorators & ES5 Class Lowering ──────────────
@@ -684,7 +684,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			pdecs, cleaned_params := t.collect_param_decorators(old_params)
 			if pdecs.len > 0 {
 				param_dec_exprs = pdecs.clone()
-				cleaned = clone_node_setting_slot(mut t.ctx, cleaned, ast.slot_parameters[..],
+				cleaned = clone_node_setting_slot_row(mut t.ctx, cleaned, &ast.slot_parameters,
 					u32(cleaned_params))
 			}
 		}
@@ -717,7 +717,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	}
 
 	new_class := t.f.new_class_declaration(stripped_class_mods, name_node, mem.nil_node_list_id,
-		t.ctx.get_list_field(node, ast.slot_heritage_clauses[..]), t.f.new_node_list(kept_members))
+		t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
 	t.ctx.set_original(new_class, node)
 
 	mut out := []mem.NodeId{}
@@ -754,7 +754,7 @@ fn (mut t EsTransformer) visit_class_expression(node mem.NodeId) mem.NodeId {
 		return t.visit(id)
 	})
 	res := t.f.new_class_expression(stripped_mods, t.ctx.name_of(node), mem.nil_node_list_id,
-		t.ctx.get_list_field(node, ast.slot_heritage_clauses[..]), members)
+		t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), members)
 	t.ctx.set_original(res, node)
 	return res
 }
@@ -946,11 +946,11 @@ fn (mut t EsTransformer) build_legacy_member_decorate(class_name string, prop_na
 
 fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, class_name string, members []mem.NodeId, class_decs []mem.NodeId, ctor_param_dec_exprs []mem.NodeId, static_stmts []mem.NodeId, decorate_stmts []mem.NodeId) []mem.NodeId {
 	mut base_expr := mem.nil_node_id
-	heritage := t.ctx.list_slice(t.ctx.get_list_field(node, ast.slot_heritage_clauses[..]))
+	heritage := t.ctx.list_slice(t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses))
 	for h in heritage {
-		kw := unsafe { ast.SyntaxKind(u16(t.ctx.get_field(h, ast.slot_token[..]))) }
+		kw := unsafe { ast.SyntaxKind(u16(t.ctx.get_field_row(h, &ast.slot_token))) }
 		if kw == .extends_keyword {
-			types := t.ctx.list_slice(t.ctx.get_list_field(h, ast.slot_types[..]))
+			types := t.ctx.list_slice(t.ctx.get_list_field_row(h, &ast.slot_types))
 			if types.len > 0 {
 				base_expr = t.visit(t.ctx.expression_of(types[0]))
 			}
@@ -985,8 +985,8 @@ fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, c
 				t.f.new_property_access_str(t.f.new_identifier(class_name), 'prototype')
 			}
 			lhs := t.make_member_access(target, mname)
-			rhs := t.f.new_function_expression(mem.nil_node_list_id, t.ctx.get_node_field(m,
-				ast.slot_asterisk_token[..]), mem.nil_node_id, mem.nil_node_list_id,
+			rhs := t.f.new_function_expression(mem.nil_node_list_id, t.ctx.get_node_field_row(m,
+				&ast.slot_asterisk_token), mem.nil_node_id, mem.nil_node_list_id,
 				t.ctx.parameters_of(m), mem.nil_node_id, t.ctx.body_of(m))
 			body_stmts << t.f.new_expression_statement(t.f.new_assignment(lhs, rhs))
 		}
@@ -1157,7 +1157,7 @@ fn (mut t EsTransformer) lower_for_of_es5(node mem.NodeId) mem.NodeId {
 	idx_var := t.ctx.next_temp_name('_i')
 	arr_expr := t.visit(t.ctx.expression_of(node))
 	init := t.ctx.initializer_of(node)
-	body := t.visit(t.ctx.get_node_field(node, ast.slot_statement[..]))
+	body := t.visit(t.ctx.get_node_field_row(node, &ast.slot_statement))
 
 	// for (var _i = 0, _a = expr; _i < _a.length; _i++) { var x = _a[_i]; ...body }
 	for_init := t.f.new_variable_declaration_list(t.f.new_node_list([
@@ -1173,7 +1173,7 @@ fn (mut t EsTransformer) lower_for_of_es5(node mem.NodeId) mem.NodeId {
 	elem_access := t.f.new_element_access_expression(t.f.new_identifier(arr_var), t.f.new_identifier(idx_var))
 	mut assign_stmt := mem.nil_node_id
 	if t.ctx.kind(init) == .variable_declaration_list {
-		decls := t.ctx.list_slice(t.ctx.get_list_field(init, ast.slot_declarations[..]))
+		decls := t.ctx.list_slice(t.ctx.get_list_field_row(init, &ast.slot_declarations))
 		if decls.len > 0 {
 			vdecl := t.f.new_variable_declaration(t.ctx.name_of(decls[0]), mem.nil_node_id,
 				mem.nil_node_id, elem_access)
@@ -1201,13 +1201,13 @@ fn (mut t EsTransformer) lower_for_of_es5(node mem.NodeId) mem.NodeId {
 }
 
 fn (mut t EsTransformer) lower_template_es5(node mem.NodeId) mem.NodeId {
-	head := t.ctx.get_node_field(node, ast.slot_head[..])
-	spans := t.ctx.list_slice(t.ctx.get_list_field(node, ast.slot_template_spans[..]))
+	head := t.ctx.get_node_field_row(node, &ast.slot_head)
+	spans := t.ctx.list_slice(t.ctx.get_list_field_row(node, &ast.slot_template_spans))
 	head_str := t.f.new_string_literal(t.ctx.literal_text(head), false)
 	mut args := []mem.NodeId{}
 	for sp in spans {
 		args << t.visit(t.ctx.expression_of(sp))
-		lit := t.ctx.get_node_field(sp, ast.slot_literal[..])
+		lit := t.ctx.get_node_field_row(sp, &ast.slot_literal)
 		lit_txt := t.ctx.literal_text(lit)
 		if lit_txt.len > 0 {
 			args << t.f.new_string_literal(lit_txt, false)

@@ -46,7 +46,7 @@ fn detect_is_external_module(ctx &EmitContext, sf_node mem.NodeId) bool {
 			return true
 		}
 		if k == .import_equals_declaration {
-			mref := ctx.get_node_field(s, ast.slot_module_reference[..])
+			mref := ctx.get_node_field_row(s, &ast.slot_module_reference)
 			if ctx.kind(mref) == .external_module_reference {
 				return true
 			}
@@ -194,19 +194,19 @@ fn (mut t DtsTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 		out << empty_exp
 	}
 
-	eof := t.ctx.get_node_field(sf_node, ast.slot_end_of_file_token[..])
+	eof := t.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
 	res := t.f.new_source_file(t.f.new_node_list(out), eof)
 	t.ctx.set_original(res, sf_node)
 	return res
 }
 
 fn (mut t DtsTransformer) prune_dts_import_declaration(stmt mem.NodeId, used_names map[string]bool, verbatim bool) mem.NodeId {
-	clause := t.ctx.get_node_field(stmt, ast.slot_import_clause[..])
+	clause := t.ctx.get_node_field_row(stmt, &ast.slot_import_clause)
 	if clause == mem.nil_node_id || verbatim {
 		return stmt
 	}
 	def_name := t.ctx.name_of(clause)
-	bindings := t.ctx.get_node_field(clause, ast.slot_named_bindings[..])
+	bindings := t.ctx.get_node_field_row(clause, &ast.slot_named_bindings)
 	keep_def := def_name != mem.nil_node_id && (t.ctx.text_of(def_name) in used_names)
 	mut new_bindings := mem.nil_node_id
 	if bindings != mem.nil_node_id {
@@ -238,11 +238,11 @@ fn (mut t DtsTransformer) prune_dts_import_declaration(stmt mem.NodeId, used_nam
 	if keep_def == (def_name != mem.nil_node_id) && new_bindings == bindings {
 		return stmt
 	}
-	pm := unsafe { ast.SyntaxKind(u16(t.ctx.get_field(clause, ast.slot_phase_modifier[..]))) }
+	pm := unsafe { ast.SyntaxKind(u16(t.ctx.get_field_row(clause, &ast.slot_phase_modifier))) }
 	final_def := if keep_def { def_name } else { mem.nil_node_id }
 	new_clause := t.f.new_import_clause(pm, final_def, new_bindings)
-	mod_spec := t.ctx.get_node_field(stmt, ast.slot_module_specifier[..])
-	attrs := t.ctx.get_node_field(stmt, ast.slot_attributes[..])
+	mod_spec := t.ctx.get_node_field_row(stmt, &ast.slot_module_specifier)
+	attrs := t.ctx.get_node_field_row(stmt, &ast.slot_attributes)
 	res := t.f.new_import_declaration(t.ctx.modifiers_of(stmt), new_clause, mod_spec, attrs)
 	t.ctx.set_original(res, stmt)
 	return res
@@ -260,7 +260,7 @@ fn record_entity_root_name(ctx &EmitContext, node mem.NodeId, mut used map[strin
 			return
 		}
 		if k == .qualified_name {
-			cur = ctx.get_node_field(cur, ast.slot_left[..])
+			cur = ctx.get_node_field_row(cur, &ast.slot_left)
 			continue
 		}
 		if k == .property_access_expression {
@@ -288,7 +288,7 @@ fn collect_all_expr_identifiers(ctx &EmitContext, node mem.NodeId, mut used map[
 		return
 	}
 	if k == .qualified_name {
-		collect_all_expr_identifiers(ctx, ctx.get_node_field(node, ast.slot_left[..]), mut used)
+		collect_all_expr_identifiers(ctx, ctx.get_node_field_row(node, &ast.slot_left), mut used)
 		return
 	}
 	tree, raw := ctx.tree_for_node(node)
@@ -327,11 +327,11 @@ fn collect_dts_referenced_names(ctx &EmitContext, node mem.NodeId, mut used map[
 	k := ctx.kind(node)
 	match k {
 		.type_reference {
-			record_entity_root_name(ctx, ctx.get_node_field(node, ast.slot_type_name[..]),
+			record_entity_root_name(ctx, ctx.get_node_field_row(node, &ast.slot_type_name),
 				mut used)
 		}
 		.type_query {
-			record_entity_root_name(ctx, ctx.get_node_field(node, ast.slot_expr_name[..]),
+			record_entity_root_name(ctx, ctx.get_node_field_row(node, &ast.slot_expr_name),
 				mut used)
 		}
 		.expression_with_type_arguments {
@@ -339,12 +339,12 @@ fn collect_dts_referenced_names(ctx &EmitContext, node mem.NodeId, mut used map[
 		}
 		.export_declaration {
 			// `export { A, B as C }` without module specifier references local/imported bindings
-			mod_spec := ctx.get_node_field(node, ast.slot_module_specifier[..])
+			mod_spec := ctx.get_node_field_row(node, &ast.slot_module_specifier)
 			if mod_spec == mem.nil_node_id {
-				clause := ctx.get_node_field(node, ast.slot_export_clause[..])
+				clause := ctx.get_node_field_row(node, &ast.slot_export_clause)
 				if clause != mem.nil_node_id && ctx.kind(clause) == .named_exports {
 					for sp in ctx.list_slice(ctx.elements_of(clause)) {
-						prop := ctx.get_node_field(sp, ast.slot_property_name[..])
+						prop := ctx.get_node_field_row(sp, &ast.slot_property_name)
 						target := if prop != mem.nil_node_id { prop } else { ctx.name_of(sp) }
 						if target != mem.nil_node_id {
 							txt := ctx.text_of(target)
@@ -366,7 +366,7 @@ fn collect_dts_referenced_names(ctx &EmitContext, node mem.NodeId, mut used map[
 			return
 		}
 		.import_equals_declaration {
-			mref := ctx.get_node_field(node, ast.slot_module_reference[..])
+			mref := ctx.get_node_field_row(node, &ast.slot_module_reference)
 			if mref != mem.nil_node_id && ctx.kind(mref) != .external_module_reference {
 				record_entity_root_name(ctx, mref, mut used)
 			}
@@ -461,10 +461,10 @@ fn (mut t DtsTransformer) transform_function_dts(node mem.NodeId, in_namespace b
 fn (mut t DtsTransformer) transform_variable_dts(node mem.NodeId, in_namespace bool) mem.NodeId {
 	final_mods := t.ensure_declare_modifier(strip_modifiers(mut t.ctx, t.ctx.modifiers_of(node),
 		ast.mf_decorator), in_namespace)
-	vlist := t.ctx.get_node_field(node, ast.slot_declaration_list[..])
+	vlist := t.ctx.get_node_field_row(node, &ast.slot_declaration_list)
 	vflags := t.ctx.flags(vlist)
 	is_const := (vflags & ast.nf_const) != 0
-	decls := t.ctx.list_slice(t.ctx.get_list_field(vlist, ast.slot_declarations[..]))
+	decls := t.ctx.list_slice(t.ctx.get_list_field_row(vlist, &ast.slot_declarations))
 	mut out_decls := []mem.NodeId{cap: decls.len}
 	for d in decls {
 		mut tn := t.ctx.type_of(d)
@@ -528,7 +528,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 							pt
 						}
 						out_members << t.f.new_property_declaration(prop_mods, t.ctx.name_of(cp),
-							t.ctx.get_node_field(cp, ast.slot_question_token[..]), prop_t,
+							t.ctx.get_node_field_row(cp, &ast.slot_question_token), prop_t,
 							mem.nil_node_id)
 					}
 				}
@@ -547,7 +547,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 								nbf_none)
 						}
 					}
-					pf := t.ctx.get_node_field(m, ast.slot_postfix_token[..])
+					pf := t.ctx.get_node_field_row(m, &ast.slot_postfix_token)
 					clean_pf := if t.ctx.kind(pf) == .question_token { pf } else { mem.nil_node_id }
 					out_members << t.f.new_property_declaration(m_mods, t.ctx.name_of(m),
 						clean_pf, pt, mem.nil_node_id)
@@ -566,7 +566,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 							nbf_none)
 					}
 					out_members << t.f.new_method_declaration(m_mods, mem.nil_node_id,
-						t.ctx.name_of(m), t.ctx.get_node_field(m, ast.slot_question_token[..]),
+						t.ctx.name_of(m), t.ctx.get_node_field_row(m, &ast.slot_question_token),
 						t.ctx.type_parameters_of(m), params, ret, mem.nil_node_id)
 				}
 			}
@@ -588,7 +588,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 	}
 
 	res := t.f.new_class_declaration(final_mods, t.ctx.name_of(node), t.ctx.type_parameters_of(node),
-		t.ctx.get_list_field(node, ast.slot_heritage_clauses[..]), t.f.new_node_list(out_members))
+		t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(out_members))
 	t.ctx.set_original(res, node)
 	return res
 }
@@ -602,7 +602,7 @@ fn (mut t DtsTransformer) transform_parameters_dts(list_id mem.NodeListId) mem.N
 	for p in items {
 		mods := strip_modifiers(mut t.ctx, t.ctx.modifiers_of(p), ast.mf_typescript_modifier | ast.mf_decorator)
 		init := t.ctx.initializer_of(p)
-		mut qtok := t.ctx.get_node_field(p, ast.slot_question_token[..])
+		mut qtok := t.ctx.get_node_field_row(p, &ast.slot_question_token)
 		if qtok == mem.nil_node_id && init != mem.nil_node_id {
 			qtok = t.f.new_token(.question_token)
 		}
@@ -610,7 +610,7 @@ fn (mut t DtsTransformer) transform_parameters_dts(list_id mem.NodeListId) mem.N
 		if tn == mem.nil_node_id && init != mem.nil_node_id {
 			tn = t.resolver.create_type_of_expression(mut t.ctx, init, p, nbf_none)
 		}
-		out << t.f.new_parameter_declaration(mods, t.ctx.get_node_field(p, ast.slot_dot_dot_dot_token[..]),
+		out << t.f.new_parameter_declaration(mods, t.ctx.get_node_field_row(p, &ast.slot_dot_dot_dot_token),
 			t.ctx.name_of(p), qtok, tn, mem.nil_node_id)
 	}
 	return t.f.new_node_list(out)
@@ -635,13 +635,13 @@ fn (mut t DtsTransformer) transform_module_dts(node mem.NodeId, in_namespace boo
 			}
 		}
 		new_body = t.f.alloc(.module_block, ast.nb_none, ast.nf_none)
-		t.f.set_field(new_body, ast.slot_statements[..], u32(t.f.new_node_list(inner)))
+		t.f.set_field_row(new_body, &ast.slot_statements, u32(t.f.new_node_list(inner)))
 	}
 	res := t.f.alloc(.module_declaration, t.ctx.bits(node), t.ctx.flags(node))
-	t.f.set_field(res, ast.slot_modifiers[..], u32(final_mods))
-	t.f.set_field(res, ast.slot_keyword[..], t.ctx.get_field(node, ast.slot_keyword[..]))
-	t.f.set_field(res, ast.slot_name[..], u32(t.ctx.name_of(node)))
-	t.f.set_field(res, ast.slot_body[..], u32(new_body))
+	t.f.set_field_row(res, &ast.slot_modifiers, u32(final_mods))
+	t.f.set_field_row(res, &ast.slot_keyword, t.ctx.get_field_row(node, &ast.slot_keyword))
+	t.f.set_field_row(res, &ast.slot_name, u32(t.ctx.name_of(node)))
+	t.f.set_field_row(res, &ast.slot_body, u32(new_body))
 	t.ctx.set_original(res, node)
 	return res
 }

@@ -496,7 +496,7 @@ fn (mut p Printer) emit_source_file(sf_node mem.NodeId) {
 		p.writer.write_line_if_needed()
 	}
 	// Emit any trailing EOF comments if not removed
-	eof := p.ctx.get_node_field(sf_node, ast.slot_end_of_file_token[..])
+	eof := p.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
 	if eof != mem.nil_node_id {
 		p.emit_leading_comments(eof)
 	}
@@ -553,7 +553,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.template_span {
 			p.emit_node(p.ctx.expression_of(node))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_literal[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_literal))
 		}
 		.this_keyword, .super_keyword, .null_keyword, .true_keyword, .false_keyword,
 		.any_keyword, .number_keyword, .string_keyword, .boolean_keyword, .void_keyword,
@@ -580,7 +580,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.variable_statement {
 			p.emit_modifiers(p.ctx.modifiers_of(node))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_declaration_list[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_declaration_list))
 			p.writer.write_punct(';')
 		}
 		.variable_declaration_list {
@@ -615,9 +615,9 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.expression_of(node))
 			p.writer.write_punct(')')
 			p.writer.write_space()
-			then_s := p.ctx.get_node_field(node, ast.slot_then_statement[..])
+			then_s := p.ctx.get_node_field_row(node, &ast.slot_then_statement)
 			p.emit_embedded_statement(then_s)
-			else_s := p.ctx.get_node_field(node, ast.slot_else_statement[..])
+			else_s := p.ctx.get_node_field_row(node, &ast.slot_else_statement)
 			if else_s != mem.nil_node_id {
 				p.writer.write_space()
 				p.writer.write_keyword('else')
@@ -628,7 +628,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		.do_statement {
 			p.writer.write_keyword('do')
 			p.writer.write_space()
-			p.emit_embedded_statement(p.ctx.get_node_field(node, ast.slot_statement[..]))
+			p.emit_embedded_statement(p.ctx.get_node_field_row(node, &ast.slot_statement))
 			p.writer.write_space()
 			p.writer.write_keyword('while')
 			p.writer.write_space()
@@ -643,7 +643,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.expression_of(node))
 			p.writer.write_punct(')')
 			p.writer.write_space()
-			p.emit_embedded_statement(p.ctx.get_node_field(node, ast.slot_statement[..]))
+			p.emit_embedded_statement(p.ctx.get_node_field_row(node, &ast.slot_statement))
 		}
 		.for_statement {
 			p.emit_for_statement(node)
@@ -657,11 +657,11 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.expression_of(node))
 			p.writer.write_punct(')')
 			p.writer.write_space()
-			p.emit_embedded_statement(p.ctx.get_node_field(node, ast.slot_statement[..]))
+			p.emit_embedded_statement(p.ctx.get_node_field_row(node, &ast.slot_statement))
 		}
 		.for_of_statement {
 			p.writer.write_keyword('for')
-			if p.ctx.get_node_field(node, ast.slot_await_modifier[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_await_modifier) != mem.nil_node_id {
 				p.writer.write(' await')
 			}
 			p.writer.write_space()
@@ -671,11 +671,11 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.expression_of(node))
 			p.writer.write_punct(')')
 			p.writer.write_space()
-			p.emit_embedded_statement(p.ctx.get_node_field(node, ast.slot_statement[..]))
+			p.emit_embedded_statement(p.ctx.get_node_field_row(node, &ast.slot_statement))
 		}
 		.continue_statement, .break_statement {
 			p.writer.write_keyword(if k == .continue_statement { 'continue' } else { 'break' })
-			lbl := p.ctx.get_node_field(node, ast.slot_label[..])
+			lbl := p.ctx.get_node_field_row(node, &ast.slot_label)
 			if lbl != mem.nil_node_id {
 				p.writer.write_space()
 				p.emit_node(lbl)
@@ -695,13 +695,13 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write('with (')
 			p.emit_node(p.ctx.expression_of(node))
 			p.writer.write(') ')
-			p.emit_embedded_statement(p.ctx.get_node_field(node, ast.slot_statement[..]))
+			p.emit_embedded_statement(p.ctx.get_node_field_row(node, &ast.slot_statement))
 		}
 		.switch_statement {
 			p.writer.write('switch (')
 			p.emit_node(p.ctx.expression_of(node))
 			p.writer.write(') ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_case_block[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_case_block))
 		}
 		.case_block {
 			p.emit_case_block(node)
@@ -717,9 +717,9 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_case_clause_statements(node)
 		}
 		.labeled_statement {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_label[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_label))
 			p.writer.write(': ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_statement[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_statement))
 		}
 		.throw_statement {
 			p.writer.write('throw ')
@@ -728,13 +728,13 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.try_statement {
 			p.writer.write('try ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_try_block[..]))
-			cc := p.ctx.get_node_field(node, ast.slot_catch_clause[..])
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_try_block))
+			cc := p.ctx.get_node_field_row(node, &ast.slot_catch_clause)
 			if cc != mem.nil_node_id {
 				p.writer.write_space()
 				p.emit_node(cc)
 			}
-			fb := p.ctx.get_node_field(node, ast.slot_finally_block[..])
+			fb := p.ctx.get_node_field_row(node, &ast.slot_finally_block)
 			if fb != mem.nil_node_id {
 				p.writer.write(' finally ')
 				p.emit_node(fb)
@@ -742,14 +742,14 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.catch_clause {
 			p.writer.write('catch')
-			vd := p.ctx.get_node_field(node, ast.slot_variable_declaration[..])
+			vd := p.ctx.get_node_field_row(node, &ast.slot_variable_declaration)
 			if vd != mem.nil_node_id {
 				p.writer.write(' (')
 				p.emit_node(vd)
 				p.writer.write(')')
 			}
 			p.writer.write_space()
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_block[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_block))
 		}
 		.function_declaration {
 			p.emit_function_declaration(node)
@@ -866,7 +866,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		.import_attribute {
 			p.emit_node(p.ctx.name_of(node))
 			p.writer.write(': ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_value[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_value))
 		}
 		.array_literal_expression {
 			p.emit_array_literal(node)
@@ -881,7 +881,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.shorthand_property_assignment {
 			p.emit_node(p.ctx.name_of(node))
-			obj_init := p.ctx.get_node_field(node, ast.slot_object_assignment_initializer[..])
+			obj_init := p.ctx.get_node_field_row(node, &ast.slot_object_assignment_initializer)
 			if obj_init != mem.nil_node_id {
 				p.writer.write(' = ')
 				p.emit_node(obj_init)
@@ -897,9 +897,9 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write(']')
 		}
 		.qualified_name {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_left[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_left))
 			p.writer.write('.')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_right[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_right))
 		}
 		.property_access_expression {
 			p.emit_property_access(node)
@@ -920,9 +920,9 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			}
 		}
 		.tagged_template_expression {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_tag[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_template[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_template))
 		}
 		.delete_expression {
 			p.writer.write('delete ')
@@ -942,7 +942,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.yield_expression {
 			p.writer.write('yield')
-			if p.ctx.get_node_field(node, ast.slot_asterisk_token[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_asterisk_token) != mem.nil_node_id {
 				p.writer.write('*')
 			}
 			expr := p.ctx.expression_of(node)
@@ -952,9 +952,9 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			}
 		}
 		.prefix_unary_expression {
-			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_operator[..]))) }
+			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_operator))) }
 			p.writer.write(ast.token_to_string(op))
-			operand := p.ctx.get_node_field(node, ast.slot_operand[..])
+			operand := p.ctx.get_node_field_row(node, &ast.slot_operand)
 			// Avoid `--x` becoming `---` or `++` ambiguity with unary `+`/`-`
 			if (op == .plus_token || op == .minus_token)
 				&& p.ctx.kind(operand) == .prefix_unary_expression {
@@ -963,19 +963,19 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(operand)
 		}
 		.postfix_unary_expression {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_operand[..]))
-			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_operator[..]))) }
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_operand))
+			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_operator))) }
 			p.writer.write(ast.token_to_string(op))
 		}
 		.binary_expression {
 			p.emit_binary_expression(node)
 		}
 		.conditional_expression {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_condition[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_condition))
 			p.writer.write(' ? ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_when_true[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_when_true))
 			p.writer.write(' : ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_when_false[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_when_false))
 		}
 		.as_expression {
 			p.emit_node(p.ctx.expression_of(node))
@@ -998,7 +998,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write('!')
 		}
 		.meta_property {
-			kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_keyword_token[..]))) }
+			kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_keyword_token))) }
 			p.writer.write(ast.token_to_string(kw))
 			p.writer.write('.')
 			p.emit_node(p.ctx.name_of(node))
@@ -1014,32 +1014,32 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		// JSX nodes (preserve / react-native)
 		.jsx_element {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_opening_element[..]))
-			p.emit_jsx_children(p.ctx.get_list_field(node, ast.slot_children[..]))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_closing_element[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_opening_element))
+			p.emit_jsx_children(p.ctx.get_list_field_row(node, &ast.slot_children))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_closing_element))
 		}
 		.jsx_self_closing_element {
 			p.writer.write('<')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_tag_name[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_attributes[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_attributes))
 			p.writer.write(' />')
 		}
 		.jsx_opening_element {
 			p.writer.write('<')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_tag_name[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_attributes[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_attributes))
 			p.writer.write('>')
 		}
 		.jsx_closing_element {
 			p.writer.write('</')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_tag_name[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag_name))
 			p.writer.write('>')
 		}
 		.jsx_fragment {
 			p.writer.write('<>')
-			p.emit_jsx_children(p.ctx.get_list_field(node, ast.slot_children[..]))
+			p.emit_jsx_children(p.ctx.get_list_field_row(node, &ast.slot_children))
 			p.writer.write('</>')
 		}
 		.jsx_opening_fragment {
@@ -1070,7 +1070,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.jsx_expression {
 			p.writer.write('{')
-			if p.ctx.get_node_field(node, ast.slot_dot_dot_dot_token[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
 				p.writer.write('...')
 			}
 			expr := p.ctx.expression_of(node)
@@ -1083,13 +1083,13 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write(p.ctx.literal_text(node))
 		}
 		.jsx_namespaced_name {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_namespace[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_namespace))
 			p.writer.write(':')
 			p.emit_node(p.ctx.name_of(node))
 		}
 		// Type nodes (primarily for .d.ts emission)
 		.type_reference {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_type_name[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_type_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
 		}
 		.function_type, .constructor_type {
@@ -1107,7 +1107,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		.property_signature {
 			p.emit_modifiers(p.ctx.modifiers_of(node))
 			p.emit_node(p.ctx.name_of(node))
-			if p.ctx.get_node_field(node, ast.slot_postfix_token[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_postfix_token) != mem.nil_node_id {
 				p.writer.write('?')
 			}
 			t := p.ctx.type_of(node)
@@ -1120,7 +1120,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		.method_signature {
 			p.emit_modifiers(p.ctx.modifiers_of(node))
 			p.emit_node(p.ctx.name_of(node))
-			if p.ctx.get_node_field(node, ast.slot_question_token[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_question_token) != mem.nil_node_id {
 				p.writer.write('?')
 			}
 			p.emit_type_parameters(p.ctx.type_parameters_of(node))
@@ -1166,7 +1166,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write(';')
 		}
 		.array_type {
-			elem := p.ctx.get_node_field(node, ast.slot_element_type[..])
+			elem := p.ctx.get_node_field_row(node, &ast.slot_element_type)
 			ek := p.ctx.kind(elem)
 			need_parens := ek == .union_type || ek == .intersection_type || ek == .function_type
 				|| ek == .constructor_type || ek == .conditional_type || ek == .type_operator
@@ -1185,11 +1185,11 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write(']')
 		}
 		.named_tuple_member {
-			if p.ctx.get_node_field(node, ast.slot_dot_dot_dot_token[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
 				p.writer.write('...')
 			}
 			p.emit_node(p.ctx.name_of(node))
-			if p.ctx.get_node_field(node, ast.slot_question_token[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_question_token) != mem.nil_node_id {
 				p.writer.write('?')
 			}
 			p.writer.write(': ')
@@ -1204,10 +1204,10 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.type_of(node))
 		}
 		.union_type {
-			p.emit_delimited_list(p.ctx.get_list_field(node, ast.slot_types[..]), ' | ')
+			p.emit_delimited_list(p.ctx.get_list_field_row(node, &ast.slot_types), ' | ')
 		}
 		.intersection_type {
-			p.emit_delimited_list(p.ctx.get_list_field(node, ast.slot_types[..]), ' & ')
+			p.emit_delimited_list(p.ctx.get_list_field_row(node, &ast.slot_types), ' & ')
 		}
 		.parenthesized_type {
 			p.writer.write('(')
@@ -1215,41 +1215,41 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.writer.write(')')
 		}
 		.conditional_type {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_check_type[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_check_type))
 			p.writer.write(' extends ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_extends_type[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_extends_type))
 			p.writer.write(' ? ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_true_type[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_true_type))
 			p.writer.write(' : ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_false_type[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_false_type))
 		}
 		.infer_type {
 			p.writer.write('infer ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_type_parameter[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_type_parameter))
 		}
 		.type_operator {
-			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_operator[..]))) }
+			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_operator))) }
 			p.writer.write(ast.token_to_string(op))
 			p.writer.write_space()
 			p.emit_node(p.ctx.type_of(node))
 		}
 		.indexed_access_type {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_object_type[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_object_type))
 			p.writer.write('[')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_index_type[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_index_type))
 			p.writer.write(']')
 		}
 		.mapped_type {
 			p.emit_mapped_type(node)
 		}
 		.literal_type {
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_literal[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_literal))
 		}
 		.type_predicate {
-			if p.ctx.get_node_field(node, ast.slot_asserts_modifier[..]) != mem.nil_node_id {
+			if p.ctx.get_node_field_row(node, &ast.slot_asserts_modifier) != mem.nil_node_id {
 				p.writer.write('asserts ')
 			}
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_parameter_name[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_parameter_name))
 			t := p.ctx.type_of(node)
 			if t != mem.nil_node_id {
 				p.writer.write(' is ')
@@ -1258,7 +1258,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.type_query {
 			p.writer.write('typeof ')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_expr_name[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_expr_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
 		}
 		.import_type {
@@ -1266,14 +1266,14 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 				p.writer.write('typeof ')
 			}
 			p.writer.write('import(')
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_argument[..]))
-			attrs := p.ctx.get_node_field(node, ast.slot_attributes[..])
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_argument))
+			attrs := p.ctx.get_node_field_row(node, &ast.slot_attributes)
 			if attrs != mem.nil_node_id {
 				p.writer.write(', ')
 				p.emit_node(attrs)
 			}
 			p.writer.write(')')
-			qual := p.ctx.get_node_field(node, ast.slot_qualifier[..])
+			qual := p.ctx.get_node_field_row(node, &ast.slot_qualifier)
 			if qual != mem.nil_node_id {
 				p.writer.write('.')
 				p.emit_node(qual)
@@ -1285,7 +1285,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.template_literal_type_span {
 			p.emit_node(p.ctx.type_of(node))
-			p.emit_node(p.ctx.get_node_field(node, ast.slot_literal[..]))
+			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_literal))
 		}
 		else {
 			txt := p.ctx.text_of(node)
@@ -1357,8 +1357,8 @@ fn (mut p Printer) emit_template_part(node mem.NodeId, k ast.SyntaxKind) {
 }
 
 fn (mut p Printer) emit_template_expression(node mem.NodeId) {
-	p.emit_node(p.ctx.get_node_field(node, ast.slot_head[..]))
-	spans := p.ctx.list_slice(p.ctx.get_list_field(node, ast.slot_template_spans[..]))
+	p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_head))
+	spans := p.ctx.list_slice(p.ctx.get_list_field_row(node, &ast.slot_template_spans))
 	for sp in spans {
 		p.emit_node(sp)
 	}
@@ -1470,12 +1470,12 @@ fn (mut p Printer) emit_variable_declaration_list(node mem.NodeId) {
 	} else {
 		p.writer.write('var ')
 	}
-	p.emit_comma_separated_list(p.ctx.get_list_field(node, ast.slot_declarations[..]))
+	p.emit_comma_separated_list(p.ctx.get_list_field_row(node, &ast.slot_declarations))
 }
 
 fn (mut p Printer) emit_variable_declaration(node mem.NodeId) {
 	p.emit_node(p.ctx.name_of(node))
-	if p.ctx.get_node_field(node, ast.slot_exclamation_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_exclamation_token) != mem.nil_node_id {
 		p.writer.write('!')
 	}
 	t := p.ctx.type_of(node)
@@ -1497,23 +1497,23 @@ fn (mut p Printer) emit_for_statement(node mem.NodeId) {
 		p.emit_node(init)
 	}
 	p.writer.write(';')
-	cond := p.ctx.get_node_field(node, ast.slot_condition[..])
+	cond := p.ctx.get_node_field_row(node, &ast.slot_condition)
 	if cond != mem.nil_node_id {
 		p.writer.write_space()
 		p.emit_node(cond)
 	}
 	p.writer.write(';')
-	incr := p.ctx.get_node_field(node, ast.slot_incrementor[..])
+	incr := p.ctx.get_node_field_row(node, &ast.slot_incrementor)
 	if incr != mem.nil_node_id {
 		p.writer.write_space()
 		p.emit_node(incr)
 	}
 	p.writer.write(') ')
-	p.emit_embedded_statement(p.ctx.get_node_field(node, ast.slot_statement[..]))
+	p.emit_embedded_statement(p.ctx.get_node_field_row(node, &ast.slot_statement))
 }
 
 fn (mut p Printer) emit_case_block(node mem.NodeId) {
-	clauses := p.ctx.list_slice(p.ctx.get_list_field(node, ast.slot_clauses[..]))
+	clauses := p.ctx.list_slice(p.ctx.get_list_field_row(node, &ast.slot_clauses))
 	if clauses.len == 0 {
 		p.writer.write('{ }')
 		return
@@ -1548,7 +1548,7 @@ fn (mut p Printer) emit_case_clause_statements(node mem.NodeId) {
 fn (mut p Printer) emit_function_declaration(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
 	p.writer.write('function')
-	if p.ctx.get_node_field(node, ast.slot_asterisk_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_asterisk_token) != mem.nil_node_id {
 		p.writer.write('*')
 	}
 	name := p.ctx.name_of(node)
@@ -1577,7 +1577,7 @@ fn (mut p Printer) emit_function_declaration(node mem.NodeId) {
 fn (mut p Printer) emit_function_expression(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
 	p.writer.write('function')
-	if p.ctx.get_node_field(node, ast.slot_asterisk_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_asterisk_token) != mem.nil_node_id {
 		p.writer.write('*')
 	}
 	name := p.ctx.name_of(node)
@@ -1633,7 +1633,7 @@ fn (mut p Printer) emit_class(node mem.NodeId, is_decl bool) {
 		p.emit_node(name)
 	}
 	p.emit_type_parameters(p.ctx.type_parameters_of(node))
-	heritage := p.ctx.list_slice(p.ctx.get_list_field(node, ast.slot_heritage_clauses[..]))
+	heritage := p.ctx.list_slice(p.ctx.get_list_field_row(node, &ast.slot_heritage_clauses))
 	for h in heritage {
 		p.writer.write_space()
 		p.emit_node(h)
@@ -1658,7 +1658,7 @@ fn (mut p Printer) emit_class(node mem.NodeId, is_decl bool) {
 fn (mut p Printer) emit_property_declaration(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
 	p.emit_node(p.ctx.name_of(node))
-	pf := p.ctx.get_node_field(node, ast.slot_postfix_token[..])
+	pf := p.ctx.get_node_field_row(node, &ast.slot_postfix_token)
 	if pf != mem.nil_node_id {
 		p.writer.write(ast.token_to_string(p.ctx.kind(pf)))
 	}
@@ -1677,11 +1677,11 @@ fn (mut p Printer) emit_property_declaration(node mem.NodeId) {
 
 fn (mut p Printer) emit_method_declaration(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
-	if p.ctx.get_node_field(node, ast.slot_asterisk_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_asterisk_token) != mem.nil_node_id {
 		p.writer.write('*')
 	}
 	p.emit_node(p.ctx.name_of(node))
-	if p.ctx.get_node_field(node, ast.slot_question_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_question_token) != mem.nil_node_id {
 		p.writer.write('?')
 	}
 	p.emit_type_parameters(p.ctx.type_parameters_of(node))
@@ -1733,19 +1733,19 @@ fn (mut p Printer) emit_accessor(node mem.NodeId, is_get bool) {
 }
 
 fn (mut p Printer) emit_heritage_clause(node mem.NodeId) {
-	kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_token[..]))) }
+	kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_token))) }
 	p.writer.write(ast.token_to_string(kw))
 	p.writer.write_space()
-	p.emit_comma_separated_list(p.ctx.get_list_field(node, ast.slot_types[..]))
+	p.emit_comma_separated_list(p.ctx.get_list_field_row(node, &ast.slot_types))
 }
 
 fn (mut p Printer) emit_parameter(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
-	if p.ctx.get_node_field(node, ast.slot_dot_dot_dot_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
 		p.writer.write('...')
 	}
 	p.emit_node(p.ctx.name_of(node))
-	if p.ctx.get_node_field(node, ast.slot_question_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_question_token) != mem.nil_node_id {
 		p.writer.write('?')
 	}
 	t := p.ctx.type_of(node)
@@ -1769,12 +1769,12 @@ fn (mut p Printer) emit_parameter_list(params mem.NodeListId) {
 fn (mut p Printer) emit_type_parameter(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
 	p.emit_node(p.ctx.name_of(node))
-	c := p.ctx.get_node_field(node, ast.slot_constraint[..])
+	c := p.ctx.get_node_field_row(node, &ast.slot_constraint)
 	if c != mem.nil_node_id {
 		p.writer.write(' extends ')
 		p.emit_node(c)
 	}
-	d := p.ctx.get_node_field(node, ast.slot_default_type[..])
+	d := p.ctx.get_node_field_row(node, &ast.slot_default_type)
 	if d != mem.nil_node_id {
 		p.writer.write(' = ')
 		p.emit_node(d)
@@ -1804,7 +1804,7 @@ fn (mut p Printer) emit_interface_declaration(node mem.NodeId) {
 	p.writer.write('interface ')
 	p.emit_node(p.ctx.name_of(node))
 	p.emit_type_parameters(p.ctx.type_parameters_of(node))
-	heritage := p.ctx.list_slice(p.ctx.get_list_field(node, ast.slot_heritage_clauses[..]))
+	heritage := p.ctx.list_slice(p.ctx.get_list_field_row(node, &ast.slot_heritage_clauses))
 	for h in heritage {
 		p.writer.write_space()
 		p.emit_node(h)
@@ -1865,7 +1865,7 @@ fn (mut p Printer) emit_enum_member(node mem.NodeId) {
 
 fn (mut p Printer) emit_module_declaration(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
-	kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_keyword[..]))) }
+	kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_keyword))) }
 	name := p.ctx.name_of(node)
 	if (p.ctx.flags(node) & ast.nf_nested_namespace) != 0 {
 		p.writer.write('.')
@@ -1889,13 +1889,13 @@ fn (mut p Printer) emit_module_declaration(node mem.NodeId) {
 fn (mut p Printer) emit_import_declaration(node mem.NodeId) {
 	p.emit_modifiers(p.ctx.modifiers_of(node))
 	p.writer.write('import ')
-	ic := p.ctx.get_node_field(node, ast.slot_import_clause[..])
+	ic := p.ctx.get_node_field_row(node, &ast.slot_import_clause)
 	if ic != mem.nil_node_id {
 		p.emit_node(ic)
 		p.writer.write(' from ')
 	}
-	p.emit_node(p.ctx.get_node_field(node, ast.slot_module_specifier[..]))
-	attrs := p.ctx.get_node_field(node, ast.slot_attributes[..])
+	p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_module_specifier))
+	attrs := p.ctx.get_node_field_row(node, &ast.slot_attributes)
 	if attrs != mem.nil_node_id {
 		p.writer.write_space()
 		p.emit_node(attrs)
@@ -1904,14 +1904,14 @@ fn (mut p Printer) emit_import_declaration(node mem.NodeId) {
 }
 
 fn (mut p Printer) emit_import_clause(node mem.NodeId) {
-	pm := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_phase_modifier[..]))) }
+	pm := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_phase_modifier))) }
 	if pm == .type_keyword {
 		p.writer.write('type ')
 	} else if pm == .defer_keyword {
 		p.writer.write('defer ')
 	}
 	name := p.ctx.name_of(node)
-	bindings := p.ctx.get_node_field(node, ast.slot_named_bindings[..])
+	bindings := p.ctx.get_node_field_row(node, &ast.slot_named_bindings)
 	if name != mem.nil_node_id {
 		p.emit_node(name)
 		if bindings != mem.nil_node_id {
@@ -1939,7 +1939,7 @@ fn (mut p Printer) emit_import_or_export_specifier(node mem.NodeId) {
 	if p.ctx.has_bit(node, ast.nb_is_type_only) {
 		p.writer.write('type ')
 	}
-	prop_name := p.ctx.get_node_field(node, ast.slot_property_name[..])
+	prop_name := p.ctx.get_node_field_row(node, &ast.slot_property_name)
 	name := p.ctx.name_of(node)
 	if prop_name != mem.nil_node_id {
 		p.emit_node(prop_name)
@@ -1956,7 +1956,7 @@ fn (mut p Printer) emit_import_equals_declaration(node mem.NodeId) {
 	}
 	p.emit_node(p.ctx.name_of(node))
 	p.writer.write(' = ')
-	p.emit_node(p.ctx.get_node_field(node, ast.slot_module_reference[..]))
+	p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_module_reference))
 	p.writer.write(';')
 }
 
@@ -1966,17 +1966,17 @@ fn (mut p Printer) emit_export_declaration(node mem.NodeId) {
 	if p.ctx.has_bit(node, ast.nb_is_type_only) {
 		p.writer.write('type ')
 	}
-	clause := p.ctx.get_node_field(node, ast.slot_export_clause[..])
+	clause := p.ctx.get_node_field_row(node, &ast.slot_export_clause)
 	if clause != mem.nil_node_id {
 		p.emit_node(clause)
 	} else {
 		p.writer.write('*')
 	}
-	mod_spec := p.ctx.get_node_field(node, ast.slot_module_specifier[..])
+	mod_spec := p.ctx.get_node_field_row(node, &ast.slot_module_specifier)
 	if mod_spec != mem.nil_node_id {
 		p.writer.write(' from ')
 		p.emit_node(mod_spec)
-		attrs := p.ctx.get_node_field(node, ast.slot_attributes[..])
+		attrs := p.ctx.get_node_field_row(node, &ast.slot_attributes)
 		if attrs != mem.nil_node_id {
 			p.writer.write_space()
 			p.emit_node(attrs)
@@ -1997,7 +1997,7 @@ fn (mut p Printer) emit_export_assignment(node mem.NodeId) {
 }
 
 fn (mut p Printer) emit_import_attributes(node mem.NodeId) {
-	kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field(node, ast.slot_token[..]))) }
+	kw := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_token))) }
 	if kw == .assert_keyword {
 		p.writer.write('assert { ')
 	} else {
@@ -2057,7 +2057,7 @@ fn (mut p Printer) emit_object_literal(node mem.NodeId) {
 
 fn (mut p Printer) emit_property_access(node mem.NodeId) {
 	expr := p.ctx.expression_of(node)
-	qdot := p.ctx.get_node_field(node, ast.slot_question_dot_token[..])
+	qdot := p.ctx.get_node_field_row(node, &ast.slot_question_dot_token)
 	if p.ctx.kind(expr) == .numeric_literal {
 		p.writer.write('(')
 		p.emit_node(expr)
@@ -2075,11 +2075,11 @@ fn (mut p Printer) emit_property_access(node mem.NodeId) {
 
 fn (mut p Printer) emit_element_access(node mem.NodeId) {
 	p.emit_node(p.ctx.expression_of(node))
-	if p.ctx.get_node_field(node, ast.slot_question_dot_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_question_dot_token) != mem.nil_node_id {
 		p.writer.write('?.')
 	}
 	p.writer.write('[')
-	p.emit_node(p.ctx.get_node_field(node, ast.slot_argument_expression[..]))
+	p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_argument_expression))
 	p.writer.write(']')
 }
 
@@ -2092,7 +2092,7 @@ fn (mut p Printer) emit_call_expression(node mem.NodeId) {
 	if indirect {
 		p.writer.write(')')
 	}
-	if p.ctx.get_node_field(node, ast.slot_question_dot_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_question_dot_token) != mem.nil_node_id {
 		p.writer.write('?.')
 	}
 	p.emit_type_arguments(p.ctx.type_arguments_of(node))
@@ -2106,9 +2106,9 @@ fn (mut p Printer) emit_argument_list(args mem.NodeListId) {
 }
 
 fn (mut p Printer) emit_binary_expression(node mem.NodeId) {
-	left := p.ctx.get_node_field(node, ast.slot_left[..])
-	op_node := p.ctx.get_node_field(node, ast.slot_operator_token[..])
-	right := p.ctx.get_node_field(node, ast.slot_right[..])
+	left := p.ctx.get_node_field_row(node, &ast.slot_left)
+	op_node := p.ctx.get_node_field_row(node, &ast.slot_operator_token)
+	right := p.ctx.get_node_field_row(node, &ast.slot_right)
 	op_kind := p.ctx.kind(op_node)
 	p.emit_node(left)
 	if op_kind == .comma_token {
@@ -2128,10 +2128,10 @@ fn (mut p Printer) emit_binding_pattern(node mem.NodeId, is_obj bool) {
 }
 
 fn (mut p Printer) emit_binding_element(node mem.NodeId) {
-	if p.ctx.get_node_field(node, ast.slot_dot_dot_dot_token[..]) != mem.nil_node_id {
+	if p.ctx.get_node_field_row(node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
 		p.writer.write('...')
 	}
-	prop_name := p.ctx.get_node_field(node, ast.slot_property_name[..])
+	prop_name := p.ctx.get_node_field_row(node, &ast.slot_property_name)
 	name := p.ctx.name_of(node)
 	if prop_name != mem.nil_node_id {
 		p.emit_node(prop_name)
@@ -2170,7 +2170,7 @@ fn (mut p Printer) emit_type_literal(node mem.NodeId) {
 
 fn (mut p Printer) emit_mapped_type(node mem.NodeId) {
 	p.writer.write('{ ')
-	rt := p.ctx.get_node_field(node, ast.slot_readonly_token[..])
+	rt := p.ctx.get_node_field_row(node, &ast.slot_readonly_token)
 	if rt != mem.nil_node_id {
 		rk := p.ctx.kind(rt)
 		if rk == .plus_token {
@@ -2182,20 +2182,20 @@ fn (mut p Printer) emit_mapped_type(node mem.NodeId) {
 		}
 	}
 	p.writer.write('[')
-	tp := p.ctx.get_node_field(node, ast.slot_type_parameter[..])
+	tp := p.ctx.get_node_field_row(node, &ast.slot_type_parameter)
 	p.emit_node(p.ctx.name_of(tp))
-	c := p.ctx.get_node_field(tp, ast.slot_constraint[..])
+	c := p.ctx.get_node_field_row(tp, &ast.slot_constraint)
 	if c != mem.nil_node_id {
 		p.writer.write(' in ')
 		p.emit_node(c)
 	}
-	nt := p.ctx.get_node_field(node, ast.slot_name_type[..])
+	nt := p.ctx.get_node_field_row(node, &ast.slot_name_type)
 	if nt != mem.nil_node_id {
 		p.writer.write(' as ')
 		p.emit_node(nt)
 	}
 	p.writer.write(']')
-	qt := p.ctx.get_node_field(node, ast.slot_question_token[..])
+	qt := p.ctx.get_node_field_row(node, &ast.slot_question_token)
 	if qt != mem.nil_node_id {
 		qk := p.ctx.kind(qt)
 		if qk == .plus_token {
