@@ -137,7 +137,7 @@ pub fn (r &CheckerEmitResolver) get_external_module_file_name(node mem.NodeId) s
 		return ''
 	}
 	spec := sf.tree.literal_text(mod_spec)
-	target_fid := r.checker.env.resolve_import_node(r.file_id, node, spec)
+	target_fid := r.checker.env.resolve_import_node(r.file_id, mod_spec, spec)
 	if target_fid != mem.nil_file_id {
 		tsf := r.checker.env.source_file(target_fid)
 		if !isnil(tsf) {

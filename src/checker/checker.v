@@ -1300,7 +1300,33 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 		if c.erasable_syntax_only() && !c.sf.tree.has_bit(node, ast.nb_is_type_only) {
 			c.error_at_node(node, 1294)
 		}
+		mref := c.sf.tree.get_node_field(node, ast.slot_module_reference[..])
+		if mref != mem.nil_node_id && c.sf.kind(mref) == .external_module_reference {
+			mod_spec := c.sf.tree.expression_of(mref)
+			if mod_spec != mem.nil_node_id {
+				spec := strip_quotes(c.sf.tree.literal_text(mod_spec))
+				if spec != '' {
+					target_fid := c.env.resolve_import_node(c.sf.file_id, mod_spec, spec)
+					if target_fid == mem.nil_file_id
+						&& c.env.lookup_ambient_module(spec) == nil_global_symbol_id {
+						c.error_at_node(mod_spec, 2307, spec)
+					}
+				}
+			}
+		}
 		return
+	}
+	mod_spec := c.sf.tree.get_node_field(node, ast.slot_module_specifier[..])
+	mut target_fid := mem.nil_file_id
+	if mod_spec != mem.nil_node_id {
+		spec := strip_quotes(c.sf.tree.literal_text(mod_spec))
+		if spec != '' {
+			target_fid = c.env.resolve_import_node(c.sf.file_id, mod_spec, spec)
+			if target_fid == mem.nil_file_id
+				&& c.env.lookup_ambient_module(spec) == nil_global_symbol_id {
+				c.error_at_node(mod_spec, 2307, spec)
+			}
+		}
 	}
 	ic := c.sf.tree.get_node_field(node, ast.slot_import_clause[..])
 	if ic == mem.nil_node_id {
@@ -1310,12 +1336,6 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 	is_clause_type_only := iv.phase_modifier == .type_keyword
 	if iv.named_bindings != mem.nil_node_id && c.sf.kind(iv.named_bindings) == .named_imports {
 		specs := c.sf.tree.list_slice(c.sf.tree.elements_of(iv.named_bindings))
-		mod_spec := c.sf.tree.get_node_field(node, ast.slot_module_specifier[..])
-		target_fid := if mod_spec != mem.nil_node_id {
-			c.env.resolve_import_node(c.sf.file_id, node, c.sf.tree.literal_text(mod_spec))
-		} else {
-			mem.nil_file_id
-		}
 		for sp in specs {
 			is_spec_type_only := is_clause_type_only || c.sf.tree.has_bit(sp, ast.nb_is_type_only)
 			// verbatimModuleSyntax: importing a type-only symbol without `type` modifier (TS1484)
@@ -1346,6 +1366,16 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 
 fn (mut c Checker) check_export_declaration(node mem.NodeId) {
 	ev := c.sf.tree.as_export_decl(node)
+	if ev.module_specifier != mem.nil_node_id {
+		spec := strip_quotes(c.sf.tree.literal_text(ev.module_specifier))
+		if spec != '' {
+			target_fid := c.env.resolve_import_node(c.sf.file_id, ev.module_specifier, spec)
+			if target_fid == mem.nil_file_id
+				&& c.env.lookup_ambient_module(spec) == nil_global_symbol_id {
+				c.error_at_node(ev.module_specifier, 2307, spec)
+			}
+		}
+	}
 	if ev.export_clause != mem.nil_node_id && c.sf.kind(ev.export_clause) == .named_exports {
 		for sp in c.sf.tree.list_slice(c.sf.tree.elements_of(ev.export_clause)) {
 			is_type_only := ev.is_type_only || c.sf.tree.has_bit(sp, ast.nb_is_type_only)

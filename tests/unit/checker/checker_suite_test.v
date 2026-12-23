@@ -977,3 +977,66 @@ export function cyc(n: number) {
 	assert !errs.diagnostics.any(it.code == 7026 && it.message.contains("JSX.a"))
 	assert errs.diagnostics.any(it.code == 2874 && it.message.contains("React"))
 }
+
+fn test_regression_wave3_resolved_imports_mod_spec_key_and_ts2307() {
+	opts := strict_opts()
+	pkg_src := 'export function greet(name: string): string { return "hi " + name; }\nexport type Greeting = string;\n'
+	idx_src := '
+import { greet } from "pkg";
+import styles from "./app.css";
+export const ok: string = greet("kestrel");
+export const bad: number = greet("kestrel");
+export const tbad: number = ("" as import("pkg").Greeting);
+export { missing } from "./nope";
+import "missing-side-effect";
+export const css: any = styles;
+'
+	amb_src := 'declare module "*.css" { const content: string; export default content; }\n'
+	specs := [
+		FileSpec{ name: 'node_modules/pkg/dist/index.d.ts', text: pkg_src },
+		FileSpec{ name: 'src/ambient.d.ts', text: amb_src },
+		FileSpec{ name: 'src/index.ts', text: idx_src },
+	]
+	atoms := mem.new_atom_table()
+	mut files := []&ast.SourceFileData{cap: specs.len}
+	mut bfs := []&binder.BoundFile{cap: specs.len}
+	mut resolved_imports := map[u64]mem.FileId{}
+	for i, sp in specs {
+		sk := ast.script_kind_from_file_name(sp.name)
+		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: sp.name
+			path: sp.name
+		}, sp.text, sk, atoms, unsafe { nil })
+		mut sf_ptr := &ast.SourceFileData{}
+		unsafe {
+			*sf_ptr = sf
+		}
+		sf_ptr.file_id = mem.FileId(i + 1)
+		bf := binder.bind_source_file(sf_ptr, opts)
+		mut bf_ptr := &binder.BoundFile{}
+		unsafe {
+			*bf_ptr = bf
+		}
+		files << sf_ptr
+		bfs << bf_ptr
+	}
+	// Key resolved_imports strictly by mod_spec / literal NodeId just as src/program/program.v does
+	idx_sf := files[2]
+	pkg_fid := files[0].file_id
+	for imp_node in idx_sf.imports {
+		if idx_sf.kind(imp_node) == .string_literal && idx_sf.tree.literal_text(imp_node) == 'pkg' {
+			resolved_imports[(u64(idx_sf.file_id) << 32) | u64(imp_node)] = pkg_fid
+		}
+	}
+	res := checker.check_program(files, bfs, opts, resolved_imports, unsafe { nil })
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		files[i].free()
+	}
+	atoms.free()
+	assert res.diagnostics.any(it.code == 2322 && it.message.contains("Type 'string' is not assignable to type 'number'"))
+	assert res.diagnostics.any(it.code == 2307 && it.message.contains("./nope"))
+	assert res.diagnostics.any(it.code == 2307 && it.message.contains("missing-side-effect"))
+	assert !res.diagnostics.any(it.code == 2307 && it.message.contains("pkg"))
+	assert !res.diagnostics.any(it.code == 2307 && it.message.contains("./app.css"))
+}

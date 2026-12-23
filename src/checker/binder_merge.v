@@ -52,6 +52,7 @@ pub mut:
 	pattern_ambient_modules []PatternAmbientEntry
 	module_symbols          []GlobalSymbolId // per file_idx: module GlobalSymbolId
 	resolved_imports        map[u64]mem.FileId // (u64(file_id) << 32) | u64(specifier_or_import_node) -> target FileId
+	resolved_import_specs   map[u64]mem.FileId // (u64(file_id) << 32) | u64(spec_atom) -> target FileId
 	merge_diagnostics       []diag.Diagnostic
 	total_identifiers       u64
 }
@@ -91,6 +92,23 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 
 	env.merge_all_files()
 	env.register_builtin_globals()
+	for k, dst_fid in resolved_imports {
+		src_fid := mem.FileId(k >> 32)
+		nid := mem.NodeId(u32(k))
+		sf := env.source_file(src_fid)
+		if !isnil(sf) && nid != mem.nil_node_id {
+			raw_spec := if sf.kind(nid) == .string_literal {
+				sf.tree.literal_text(nid)
+			} else {
+				ms := sf.tree.get_node_field(nid, ast.slot_module_specifier[..])
+				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+			}
+			clean := strip_quotes(raw_spec)
+			if clean != '' {
+				env.resolved_import_specs[(u64(src_fid) << 32) | u64(env.intern_atom(clean))] = dst_fid
+			}
+		}
+	}
 	return env
 }
 
@@ -680,9 +698,30 @@ pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec str
 }
 
 pub fn (env &ProgramEnv) resolve_import_node(from_file mem.FileId, node mem.NodeId, spec string) mem.FileId {
-	key := (u64(from_file) << 32) | u64(node)
-	if fid := env.resolved_imports[key] {
-		return fid
+	if node != mem.nil_node_id {
+		key := (u64(from_file) << 32) | u64(node)
+		if fid := env.resolved_imports[key] {
+			return fid
+		}
+		sf := env.source_file(from_file)
+		if !isnil(sf) && sf.kind(node) != .string_literal {
+			ms := sf.tree.get_node_field(node, ast.slot_module_specifier[..])
+			if ms != mem.nil_node_id {
+				ms_key := (u64(from_file) << 32) | u64(ms)
+				if fid := env.resolved_imports[ms_key] {
+					return fid
+				}
+			}
+		}
+	}
+	clean := strip_quotes(spec)
+	if clean != '' && !isnil(env.atoms) {
+		mut a := unsafe { env.atoms }
+		if atom := a.get(clean) {
+			if fid := env.resolved_import_specs[(u64(from_file) << 32) | u64(atom)] {
+				return fid
+			}
+		}
 	}
 	return env.resolve_module_specifier(from_file, spec)
 }
