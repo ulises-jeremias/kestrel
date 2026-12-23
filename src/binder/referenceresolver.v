@@ -105,7 +105,7 @@ pub fn (r &ReferenceResolver) get_referenced_export_container(node mem.NodeId, p
 	mut loc := node
 	if parent != mem.nil_node_id
 		&& (sf.kind(parent) == .module_declaration || sf.kind(parent) == .enum_declaration)
-		&& sf.tree.name_of(parent) == node {
+		&& fast_name_of(sf, parent) == node {
 		loc = sf.tree.parent(parent)
 	}
 	mut sym_id := r.resolver.resolve(loc, sf.tree.text_of(node), sym_export_value | sym_value | sym_alias)

@@ -53,6 +53,18 @@ pub:
 	node mem.NodeId
 }
 
+pub const empty_ro_flat_map = mem.new_flat_map_u32(0)
+
+pub const bf_map_local_symbol = u16(1) << 0
+pub const bf_map_next_container = u16(1) << 1
+pub const bf_map_end_flow = u16(1) << 2
+pub const bf_map_return_flow = u16(1) << 3
+pub const bf_map_fallthrough_flow = u16(1) << 4
+pub const bf_map_added_flags = u16(1) << 5
+pub const bf_map_cleared_flags = u16(1) << 6
+pub const bf_map_jsdoc_throws = u16(1) << 7
+pub const bf_lazy_sentinel = u16(1) << 15
+
 // BoundFile stores all per-file binding state without mutating the frozen ast.SourceFileData.
 pub struct BoundFile {
 pub:
@@ -88,9 +100,79 @@ pub mut:
 	has_expando_assignments    bool
 	assignments                []AssignmentInfo
 	private_name_classes       []mem.NodeId
+	decl_arena                 []mem.NodeId
+	lazy_init_mask             u16
 	symbol_count               u32
 	flow_count                 u32
 	unreachable_flow           mem.FlowId
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_local_symbol() {
+	if (b.lazy_init_mask & bf_map_local_symbol) == 0 {
+		b.node_to_local_symbol = mem.new_flat_map_u32(4)
+		b.lazy_init_mask |= bf_map_local_symbol
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_next_container() {
+	if (b.lazy_init_mask & bf_map_next_container) == 0 {
+		b.node_to_next_container = mem.new_flat_map_u32(4)
+		b.lazy_init_mask |= bf_map_next_container
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_end_flow() {
+	if (b.lazy_init_mask & bf_map_end_flow) == 0 {
+		b.node_to_end_flow = mem.new_flat_map_u32(4)
+		b.lazy_init_mask |= bf_map_end_flow
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_return_flow() {
+	if (b.lazy_init_mask & bf_map_return_flow) == 0 {
+		b.node_to_return_flow = mem.new_flat_map_u32(0)
+		b.lazy_init_mask |= bf_map_return_flow
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_fallthrough_flow() {
+	if (b.lazy_init_mask & bf_map_fallthrough_flow) == 0 {
+		b.node_to_fallthrough_flow = mem.new_flat_map_u32(0)
+		b.lazy_init_mask |= bf_map_fallthrough_flow
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_added_flags() {
+	if (b.lazy_init_mask & bf_map_added_flags) == 0 {
+		b.node_to_added_flags_init()
+	}
+}
+
+fn (mut b BoundFile) node_to_added_flags_init() {
+	b.added_node_flags = mem.new_flat_map_u32(4)
+	b.lazy_init_mask |= bf_map_added_flags
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_cleared_flags() {
+	if (b.lazy_init_mask & bf_map_cleared_flags) == 0 {
+		b.cleared_node_flags = mem.new_flat_map_u32(0)
+		b.lazy_init_mask |= bf_map_cleared_flags
+	}
+}
+
+@[inline]
+fn (mut b BoundFile) ensure_jsdoc_throws() {
+	if (b.lazy_init_mask & bf_map_jsdoc_throws) == 0 {
+		b.node_to_jsdoc_throws = mem.new_flat_map_u32(0)
+		b.lazy_init_mask |= bf_map_jsdoc_throws
+	}
 }
 
 @[inline]
@@ -227,7 +309,7 @@ pub fn (b &BoundFile) symbol_display_name(id mem.SymbolId) string {
 	sym := b.symbols.get(id)
 	if sym.value_declaration != mem.nil_node_id && !isnil(b.sf)
 		&& is_private_identifier_class_element_declaration(b.sf, sym.value_declaration) {
-		name_node := b.sf.tree.name_of(sym.value_declaration)
+		name_node := fast_name_of(b.sf, sym.value_declaration)
 		if name_node != mem.nil_node_id {
 			return b.sf.tree.text_of(name_node)
 		}
@@ -307,21 +389,41 @@ pub fn (b &BoundFile) is_external_module_symbol(id mem.SymbolId) bool {
 }
 
 pub fn (mut b BoundFile) free() {
-	b.symbols.free()
+	arena_start := u64(b.decl_arena.data)
+	arena_end := unsafe { arena_start + u64(b.decl_arena.cap) * u64(sizeof(mem.NodeId)) }
+	b.symbols.free_with_arena(arena_start, arena_end)
 	b.symbol_tables.free()
 	b.node_to_symbol.free()
-	b.node_to_local_symbol.free()
 	b.node_to_locals.free()
-	b.node_to_next_container.free()
 	b.node_to_flow.free()
-	b.node_to_end_flow.free()
-	b.node_to_return_flow.free()
-	b.node_to_fallthrough_flow.free()
-	b.added_node_flags.free()
-	b.cleared_node_flags.free()
 	b.flows.free()
-	b.node_to_jsdoc_throws.free()
+	is_lazy := (b.lazy_init_mask & bf_lazy_sentinel) != 0
+	if !is_lazy || (b.lazy_init_mask & bf_map_local_symbol) != 0 {
+		b.node_to_local_symbol.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_next_container) != 0 {
+		b.node_to_next_container.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_end_flow) != 0 {
+		b.node_to_end_flow.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_return_flow) != 0 {
+		b.node_to_return_flow.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
+		b.node_to_fallthrough_flow.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_added_flags) != 0 {
+		b.added_node_flags.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
+		b.cleared_node_flags.free()
+	}
+	if !is_lazy || (b.lazy_init_mask & bf_map_jsdoc_throws) != 0 {
+		b.node_to_jsdoc_throws.free()
+	}
 	unsafe {
+		b.decl_arena.free()
 		b.bind_diagnostics.free()
 		b.ambient_modules.free()
 		b.pattern_ambient_modules.free()

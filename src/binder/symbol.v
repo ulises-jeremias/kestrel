@@ -192,7 +192,7 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 	id := SymbolTableId(p.tables.len)
 	p.tables << SymbolTableData{
 		entries: mem.new_flat_map_u32(initial_cap)
-		keys: []mem.AtomId{cap: if initial_cap < 4 { 4 } else { initial_cap }}
+		keys: []mem.AtomId{cap: if initial_cap < 2 { 2 } else { initial_cap }}
 	}
 	return id
 }
@@ -214,10 +214,11 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 		return
 	}
 	mut tbl := &p.tables[table_id]
-	if !tbl.entries.contains(u32(atom)) {
+	prev := tbl.entries.count()
+	tbl.entries.set(u32(atom), u32(sym))
+	if tbl.entries.count() != prev {
 		tbl.keys << atom
 	}
-	tbl.entries.set(u32(atom), u32(sym))
 }
 
 @[direct_array_access; inline]
@@ -226,7 +227,7 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 		return
 	}
 	mut tbl := &p.tables[table_id]
-	if !tbl.entries.contains(u32(atom)) {
+	if tbl.entries.get(u32(atom)) == none {
 		tbl.keys << atom
 		tbl.entries.set(u32(atom), u32(sym))
 	}
@@ -340,9 +341,19 @@ pub fn (s &SymbolSlab) count() int {
 }
 
 pub fn (mut s SymbolSlab) free() {
+	s.free_with_arena(0, 0)
+}
+
+pub fn (mut s SymbolSlab) free_with_arena(arena_start u64, arena_end u64) {
 	for i in 0 .. s.items.len {
-		unsafe {
-			s.items[i].declarations.free()
+		d := &s.items[i].declarations
+		if d.cap > 0 {
+			ptr := u64(d.data)
+			if arena_start == 0 || ptr < arena_start || ptr >= arena_end {
+				unsafe {
+					s.items[i].declarations.free()
+				}
+			}
 		}
 	}
 	unsafe {

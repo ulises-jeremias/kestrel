@@ -48,7 +48,7 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 		}
 		lk := sf.kind(location)
 		if (lk == .module_declaration || lk == .enum_declaration)
-			&& last_location != mem.nil_node_id && sf.tree.name_of(location) == last_location {
+			&& last_location != mem.nil_node_id && fast_name_of(sf, location) == last_location {
 			last_location = location
 			location = sf.tree.parent(location)
 			continue
@@ -61,11 +61,11 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 				mut use_res := true
 				sym := r.bound.symbols.get(res)
 				if ast.is_function_like_kind(lk) && last_location != mem.nil_node_id
-					&& last_location != sf.tree.body_of(location) {
+					&& last_location != fast_body_of(sf, location) {
 					if (meaning & sym.flags & sym_type) != 0 && sf.kind(last_location) != .jsdoc {
 						lpk := sf.kind(last_location)
 						use_res = (sym.flags & sym_type_parameter) != 0
-							&& (last_location == sf.tree.type_of(location) || lpk == .parameter
+							&& (last_location == fast_type_of(sf, location) || lpk == .parameter
 							|| lpk == .type_parameter || lpk == .jsdoc_parameter_tag
 							|| lpk == .jsdoc_return_tag)
 					}
@@ -73,12 +73,12 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 						if (sym.flags & sym_function_scoped_variable) != 0 {
 							lpk := sf.kind(last_location)
 							use_res = lpk == .parameter
-								|| (last_location == sf.tree.type_of(location)
+								|| (last_location == fast_type_of(sf, location)
 								&& is_part_of_parameter_declaration(sf, sym.value_declaration))
 						}
 					}
 				} else if lk == .conditional_type {
-					use_res = last_location == sf.tree.get_node_field(location, ast.slot_true_type[..])
+					use_res = last_location == fast_true_type_of(sf, location)
 				}
 				if use_res {
 					return res
@@ -140,7 +140,7 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 					}
 				}
 				if lk == .class_expression && (meaning & sym_class) != 0 {
-					cname := sf.tree.name_of(location)
+					cname := fast_name_of(sf, location)
 					if cname != mem.nil_node_id && sf.tree.identifier_text(cname) == name {
 						return r.bound.symbol_of(location)
 					}
@@ -148,7 +148,7 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 			}
 			.function_expression {
 				if (meaning & sym_function) != 0 {
-					fname := sf.tree.name_of(location)
+					fname := fast_name_of(sf, location)
 					if fname != mem.nil_node_id && sf.tree.identifier_text(fname) == name {
 						return r.bound.symbol_of(location)
 					}
@@ -156,8 +156,8 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 			}
 			.infer_type {
 				if (meaning & sym_type_parameter) != 0 {
-					tp := sf.tree.get_node_field(location, ast.slot_type_parameter[..])
-					tp_name := sf.tree.name_of(tp)
+					tp := fast_type_param_of(sf, location)
+					tp_name := fast_name_of(sf, tp)
 					if tp_name != mem.nil_node_id && sf.tree.identifier_text(tp_name) == name {
 						return r.bound.symbol_of(tp)
 					}
@@ -178,8 +178,8 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 
 fn is_const_assertion(sf &ast.SourceFileData, node mem.NodeId) bool {
 	return sf.kind(node) == .as_expression
-		&& sf.kind(sf.tree.type_of(node)) == .type_reference
-		&& sf.tree.text_of(sf.tree.get_node_field(sf.tree.type_of(node), ast.slot_type_name[..])) == 'const'
+		&& sf.kind(fast_type_of(sf, node)) == .type_reference
+		&& sf.tree.text_of(fast_type_name_of(sf, fast_type_of(sf, node))) == 'const'
 }
 
 fn is_type_param_declared_in(bound &BoundFile, sym_id mem.SymbolId, container mem.NodeId) bool {
