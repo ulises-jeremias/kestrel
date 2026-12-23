@@ -19,9 +19,11 @@ pub mut:
 
 pub struct InferenceContext {
 pub mut:
-	inferences []InferenceInfo
-	mapper     MapperId
-	blocked    bool
+	inferences  []InferenceInfo
+	mapper      MapperId
+	blocked     bool
+	visited_pos map[u64]bool
+	visited_neg map[u64]bool
 }
 
 pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) InferenceContext {
@@ -54,11 +56,23 @@ fn (ctx &InferenceContext) find_param_index(tp mem.TypeId) int {
 }
 
 pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
-	if depth > 32 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
+	if depth > 24 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
 		return
 	}
 	if source == target {
 		return
+	}
+	vkey := (u64(source) << 32) | u64(target)
+	if contravariant {
+		if vkey in ctx.visited_neg {
+			return
+		}
+		ctx.visited_neg[vkey] = true
+	} else {
+		if vkey in ctx.visited_pos {
+			return
+		}
+		ctx.visited_pos[vkey] = true
 	}
 	// Check if target is a `NoInfer<T>` marker
 	td := c.store.get(target)

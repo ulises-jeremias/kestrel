@@ -489,6 +489,21 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle(props []PropertyInfo) &Re
 	return st.members.get(mid)
 }
 
+pub fn (mut st TypeStore) set_type_parameter_bounds(id mem.TypeId, con mem.TypeId, def mem.TypeId) {
+	if id == mem.nil_type_id {
+		return
+	}
+	if st.shared {
+		st.types.mu.lock()
+	}
+	mut td := unsafe { &TypeData(st.types.get(u32(id))) }
+	td.type0 = con
+	td.type1 = def
+	if st.shared {
+		st.types.mu.unlock()
+	}
+}
+
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
 	if existing := st.get_members(id) {
 		return existing

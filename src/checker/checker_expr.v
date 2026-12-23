@@ -1012,14 +1012,19 @@ pub fn (mut c Checker) resolve_structured_type_members(ty mem.TypeId) &ResolvedM
 				etypes << e.element_type
 			}
 			elem_union := c.get_union_type(etypes)
-			mut props := []PropertyInfo{cap: elems.len + 1}
+			is_ro := (d.object_flags & of_is_readonly) != 0
+			arr_ty := c.create_array_type(elem_union, is_ro)
+			arr_rm := c.resolve_structured_type_members(arr_ty)
+			arr_props := c.store.prop_slice(arr_rm.props_start, arr_rm.props_len)
+			len_atom := c.intern_atom('length')
+			mut props := []PropertyInfo{cap: elems.len + arr_props.len + 1}
 			for i, e in elems {
 				props << PropertyInfo{
 					name_atom: c.intern_atom(i.str())
 					prop_type: e.element_type
 					write_type: e.element_type
 					is_optional: e.is_optional
-					is_readonly: (d.object_flags & of_is_readonly) != 0
+					is_readonly: is_ro
 				}
 			}
 			len_ty := if elems.any(it.is_rest) {
@@ -1028,16 +1033,37 @@ pub fn (mut c Checker) resolve_structured_type_members(ty mem.TypeId) &ResolvedM
 				c.store.get_number_literal_type(f64(elems.len), false)
 			}
 			props << PropertyInfo{
-				name_atom: c.intern_atom('length')
+				name_atom: len_atom
 				prop_type: len_ty
 				write_type: len_ty
 				is_readonly: true
 			}
-			indices := [IndexInfo{
+			for ap in arr_props {
+				if ap.name_atom == len_atom {
+					continue
+				}
+				mut already := false
+				for existing in props {
+					if existing.name_atom == ap.name_atom {
+						already = true
+						break
+					}
+				}
+				if !already {
+					props << ap
+				}
+			}
+			mut indices := []IndexInfo{cap: 1 + int(arr_rm.indices_len)}
+			indices << IndexInfo{
 				key_type: c.store.number_type
 				value_type: elem_union
-				is_readonly: (d.object_flags & of_is_readonly) != 0
-			}]
+				is_readonly: is_ro
+			}
+			for aix in c.store.index_slice(arr_rm.indices_start, arr_rm.indices_len) {
+				if (c.store.flags(aix.key_type) & tf_number) == 0 {
+					indices << aix
+				}
+			}
 			return c.store.publish_members(ty, props, []mem.SignatureId{}, []mem.SignatureId{},
 				indices)
 		}

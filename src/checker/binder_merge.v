@@ -495,6 +495,10 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 	}
 	for d in env.symbols[src].declarations {
 		env.symbols[dst].declarations << d
+		f_idx := env.file_index(d.file_id)
+		if f_idx >= 0 && f_idx < env.local_to_global.len && d.local_sym != mem.nil_symbol_id {
+			env.local_to_global[f_idx].set(u32(d.local_sym), u32(dst))
+		}
 	}
 	for mk, mv in env.symbols[src].members {
 		if existing_m := env.symbols[dst].members[mk] {
