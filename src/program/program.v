@@ -789,7 +789,8 @@ struct ExtraImportSpec {
 
 @[direct_array_access]
 fn extract_extra_imports(sf &ast.SourceFileData) []ExtraImportSpec {
-	if !sf.text.contains('import(') && !sf.text.contains('require(') {
+	is_js_file := sf.is_js()
+	if !sf.text.contains('import(') && !(is_js_file && sf.text.contains('require(')) {
 		return []ExtraImportSpec{}
 	}
 	mut out := []ExtraImportSpec{}
@@ -821,7 +822,7 @@ fn extract_extra_imports(sf &ast.SourceFileData) []ExtraImportSpec {
 			callee := sf.tree.expression_of(nid)
 			ck := sf.kind(callee)
 			is_dyn_imp := ck == .import_keyword
-			is_req := ck == .identifier && sf.tree.identifier_text(callee) == 'require'
+			is_req := is_js_file && ck == .identifier && sf.tree.identifier_text(callee) == 'require'
 			if is_dyn_imp || is_req {
 				args_list := sf.tree.get_list_field_row(nid, &ast.slot_arguments)
 				if sf.tree.list_len(args_list) >= 1 {
