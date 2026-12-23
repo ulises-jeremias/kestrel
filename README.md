@@ -16,19 +16,36 @@ Kestrel compiles to a single native binary in V (`V 0.5.3`) with no Node.js runt
 
 Kestrel implements the full compilation pipeline inside `src/` using 32-bit handle indexing, unmanaged C-heap slab and bump allocators (`NodeSlabPool`, `BumpArena`), open-addressed flat maps (`FlatMapU32`, `UnmanagedMapU32`), sharded atomic tables (`SharedMap64`), and 64-bit SWAR scanning for whitespace, strings, and line maps.
 
-```text
-Source (.ts/.tsx/.d.ts/.js/.jsx/.json)
-  │
-  ▼
-scanner ──► parser ──► binder ──┐
-  (SWAR)     (AST)     (symbols)│
-                                ├──► checker ──► emit (.js/.d.ts/.map/.tsbuildinfo)
-tsconfig / package.json ────────┤   (parallel       ▲
-  │                             │    & --fast)      │
-  ▼                             │                   │
-module (JSONC, resolver) ───────┘                   │
-                                                    │
-program + cli (-b, --watch, --noEmit) ──────────────┴──► lsp (--lsp --stdio, --api)
+```mermaid
+flowchart TB
+    CLI["CLI & Program\nsrc/cli, src/program\n--noEmit, --build, --watch"]
+
+    subgraph Front["Syntax & Resolution"]
+        direction LR
+        SCAN["Scanner\nsrc/scanner"] --> PARSE["Parser & AST\nsrc/parser, src/ast"] --> BIND["Binder\nsrc/binder"]
+        MOD["Module Resolver\nsrc/module (JSONC, tsconfig, package.json)"]
+    end
+
+    subgraph Back["Checking, Emit & Tooling"]
+        direction LR
+        CHECK["Type Checker\nsrc/checker\nRelater, CFA, --fast"] --> EMIT["Emit & Incremental\nsrc/emit\n.js, .d.ts, .map, .tsbuildinfo"]
+        CHECK --> LSP["LSP & Compiler API\nsrc/lsp\n--lsp --stdio, --api"]
+    end
+
+    subgraph Base["Shared Foundation"]
+        direction LR
+        MEM["src/mem\nBumpArena, NodeSlabPool, FlatMapU32, SharedMap64, SWAR"]
+        DIAG["src/diag\nLineMap, Diagnostics, Locales"]
+        FS["src/fs\nOsFS, OverlayFS, DirCache, Watcher"]
+    end
+
+    CLI --> SCAN
+    CLI --> MOD
+    BIND --> CHECK
+    MOD --> CHECK
+    SCAN -.-> MEM
+    MOD -.-> FS
+    CHECK -.-> DIAG
 ```
 
 | Package | Role |
