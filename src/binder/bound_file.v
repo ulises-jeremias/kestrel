@@ -369,10 +369,10 @@ pub fn (mut b BoundFile) clear_flags(node mem.NodeId, flags ast.NodeFlags) {
 
 @[inline]
 pub fn (b &BoundFile) symbol_of(node mem.NodeId) mem.SymbolId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_symbol_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.SymbolId(b.u_sym.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_symbol.get(u32(node)) {
@@ -383,10 +383,10 @@ pub fn (b &BoundFile) symbol_of(node mem.NodeId) mem.SymbolId {
 
 @[inline]
 pub fn (b &BoundFile) local_symbol_of(node mem.NodeId) mem.SymbolId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_symbol_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.SymbolId(b.u_local_sym.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_local_symbol.get(u32(node)) {
@@ -397,10 +397,10 @@ pub fn (b &BoundFile) local_symbol_of(node mem.NodeId) mem.SymbolId {
 
 @[inline]
 pub fn (b &BoundFile) locals_of(node mem.NodeId) SymbolTableId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return nil_symbol_table_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return SymbolTableId(b.u_locals.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_locals.get(u32(node)) {
@@ -411,10 +411,10 @@ pub fn (b &BoundFile) locals_of(node mem.NodeId) SymbolTableId {
 
 @[inline]
 pub fn (b &BoundFile) next_container_of(node mem.NodeId) mem.NodeId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_node_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.NodeId(b.u_next_cont.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_next_container.get(u32(node)) {
@@ -425,10 +425,10 @@ pub fn (b &BoundFile) next_container_of(node mem.NodeId) mem.NodeId {
 
 @[inline]
 pub fn (b &BoundFile) flow_of(node mem.NodeId) mem.FlowId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_flow_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.FlowId(b.u_flow.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_flow.get(u32(node)) {
@@ -439,7 +439,7 @@ pub fn (b &BoundFile) flow_of(node mem.NodeId) mem.FlowId {
 
 @[inline]
 pub fn (b &BoundFile) flow_container_of(flow mem.FlowId) mem.NodeId {
-	if flow == mem.nil_flow_id {
+	if _unlikely_(flow == mem.nil_flow_id) {
 		return mem.nil_node_id
 	}
 	return b.flows.get(flow).flow_container
@@ -447,10 +447,10 @@ pub fn (b &BoundFile) flow_container_of(flow mem.FlowId) mem.NodeId {
 
 @[inline]
 pub fn (b &BoundFile) end_flow_of(node mem.NodeId) mem.FlowId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_flow_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.FlowId(b.u_end_flow.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_end_flow.get(u32(node)) {
@@ -461,10 +461,10 @@ pub fn (b &BoundFile) end_flow_of(node mem.NodeId) mem.FlowId {
 
 @[inline]
 pub fn (b &BoundFile) return_flow_of(node mem.NodeId) mem.FlowId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_flow_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.FlowId(b.u_ret_flow.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_return_flow.get(u32(node)) {
@@ -475,10 +475,10 @@ pub fn (b &BoundFile) return_flow_of(node mem.NodeId) mem.FlowId {
 
 @[inline]
 pub fn (b &BoundFile) fallthrough_flow_of(node mem.NodeId) mem.FlowId {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return mem.nil_flow_id
 	}
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		return mem.FlowId(b.u_fall_flow.get_or_zero(u32(node)))
 	}
 	if v := b.node_to_fallthrough_flow.get(u32(node)) {
@@ -489,11 +489,11 @@ pub fn (b &BoundFile) fallthrough_flow_of(node mem.NodeId) mem.FlowId {
 
 @[inline]
 pub fn (b &BoundFile) node_flags_of(node mem.NodeId) ast.NodeFlags {
-	if node == mem.nil_node_id || isnil(b.sf) {
+	if _unlikely_(node == mem.nil_node_id || isnil(b.sf)) {
 		return ast.nf_none
 	}
 	mut flags := b.sf.tree.flags(node)
-	if b.use_unmanaged_maps {
+	if _likely_(b.use_unmanaged_maps) {
 		clr := b.u_clr_flags.get_or_zero(u32(node))
 		add := b.u_add_flags.get_or_zero(u32(node))
 		flags = (flags & ~clr) | add
@@ -569,12 +569,12 @@ pub fn (b &BoundFile) lookup_member(sym_id mem.SymbolId, name string) mem.Symbol
 	return b.lookup_symbol(sym.members, name)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (b &BoundFile) is_external_module() bool {
 	return b.external_module_indicator != mem.nil_node_id
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (b &BoundFile) is_external_or_commonjs_module() bool {
 	return b.external_module_indicator != mem.nil_node_id
 		|| b.common_js_module_indicator != mem.nil_node_id
@@ -608,6 +608,39 @@ pub fn (b &BoundFile) is_external_module_symbol(id mem.SymbolId) bool {
 	}
 	name := b.symbol_name(id)
 	return name.len > 0 && name[0] == `"`
+}
+
+// free_unmanaged releases 100% of C-heap unmanaged slabs and UnmanagedMapU32 tables
+// allocated for this BoundFile. Safe to call multiple times or prior to free().
+pub fn (mut b BoundFile) free_unmanaged() {
+	arena_start := if b.unmanaged_decl_arena { u64(b.decl_arena.data) } else { u64(0) }
+	arena_end := if b.unmanaged_decl_arena {
+		unsafe { arena_start + u64(b.decl_arena.cap) * u64(sizeof(mem.NodeId)) }
+	} else {
+		u64(0)
+	}
+	b.symbols.free_unmanaged_with_arena(arena_start, arena_end)
+	b.symbol_tables.free_unmanaged()
+	b.flows.free_unmanaged()
+	if b.use_unmanaged_maps {
+		b.u_sym.free()
+		b.u_local_sym.free()
+		b.u_locals.free()
+		b.u_next_cont.free()
+		b.u_flow.free()
+		b.u_end_flow.free()
+		b.u_ret_flow.free()
+		b.u_fall_flow.free()
+		b.u_add_flags.free()
+		b.u_clr_flags.free()
+	}
+	if b.unmanaged_decl_arena && b.decl_arena.data != unsafe { nil } {
+		mem.free_noscan(b.decl_arena.data)
+		unsafe {
+			b.decl_arena = empty_node_ids
+		}
+		b.unmanaged_decl_arena = false
+	}
 }
 
 pub fn (mut b BoundFile) free() {
@@ -666,37 +699,50 @@ pub fn (mut b BoundFile) free() {
 			b.node_to_jsdoc_throws.free()
 		}
 	}
-	if b.unmanaged_decl_arena {
+	if b.unmanaged_decl_arena && b.decl_arena.data != unsafe { nil } {
 		mem.free_noscan(b.decl_arena.data)
+		unsafe {
+			b.decl_arena = empty_node_ids
+		}
+		b.unmanaged_decl_arena = false
 	} else if b.decl_arena.cap > 0 {
 		unsafe {
 			b.decl_arena.free()
+			b.decl_arena = empty_node_ids
 		}
 	}
 	unsafe {
 		if b.bind_diagnostics.cap > 0 {
 			b.bind_diagnostics.free()
+			b.bind_diagnostics = []diag.Diagnostic{}
 		}
 		if b.ambient_modules.cap > 0 {
 			b.ambient_modules.free()
+			b.ambient_modules = []AmbientModuleInfo{}
 		}
 		if b.pattern_ambient_modules.cap > 0 {
 			b.pattern_ambient_modules.free()
+			b.pattern_ambient_modules = []PatternAmbientModule{}
 		}
 		if b.module_augmentations.cap > 0 {
 			b.module_augmentations.free()
+			b.module_augmentations = []mem.NodeId{}
 		}
 		if b.module_export_symbols.cap > 0 {
 			b.module_export_symbols.free()
+			b.module_export_symbols = []mem.SymbolId{}
 		}
 		if b.js_doc_throws.cap > 0 {
 			b.js_doc_throws.free()
+			b.js_doc_throws = []JSDocThrowsInfo{}
 		}
 		if b.assignments.cap > 0 {
 			b.assignments.free()
+			b.assignments = []AssignmentInfo{}
 		}
 		if b.private_name_classes.cap > 0 {
 			b.private_name_classes.free()
+			b.private_name_classes = []mem.NodeId{}
 		}
 	}
 }

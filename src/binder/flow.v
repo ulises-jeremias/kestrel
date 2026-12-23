@@ -42,7 +42,7 @@ pub mut:
 	reduce_antecedents []mem.FlowId // Temporary antecedent list for ReduceLabel
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (f &FlowNode) is_empty_switch_clause() bool {
 	return f.clause_start == f.clause_end
 }
@@ -232,7 +232,7 @@ pub fn (mut p FlowPool) set_antecedents_copy(label mem.FlowId, src []mem.FlowId)
 
 @[direct_array_access; inline]
 pub fn (p &FlowPool) get(id mem.FlowId) &FlowNode {
-	if id == mem.nil_flow_id || int(id) >= p.nodes.len {
+	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
 		return &p.nodes[0]
 	}
 	return &p.nodes[id]
@@ -240,46 +240,65 @@ pub fn (p &FlowPool) get(id mem.FlowId) &FlowNode {
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) get_mut(id mem.FlowId) &FlowNode {
-	if id == mem.nil_flow_id || int(id) >= p.nodes.len {
+	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
 		return &p.nodes[0]
 	}
 	return &p.nodes[id]
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (p &FlowPool) count() int {
 	return if p.nodes.len > 0 { p.nodes.len - 1 } else { 0 }
 }
 
-pub fn (mut p FlowPool) free() {
+pub fn (mut p FlowPool) free_unmanaged() {
+	if !p.unmanaged || p.nodes.data == unsafe { nil } {
+		return
+	}
 	for i in 0 .. p.nodes.len {
 		if p.nodes[i].antecedents.cap > 0 {
-			if p.unmanaged {
-				mem.free_noscan(p.nodes[i].antecedents.data)
-			} else {
-				unsafe {
-					p.nodes[i].antecedents.free()
-				}
+			mem.free_noscan(p.nodes[i].antecedents.data)
+			unsafe {
+				p.nodes[i].antecedents = empty_flow_ids
 			}
 		}
 		if p.nodes[i].reduce_antecedents.cap > 0 {
-			if p.unmanaged {
-				mem.free_noscan(p.nodes[i].reduce_antecedents.data)
-			} else {
-				unsafe {
-					p.nodes[i].reduce_antecedents.free()
-				}
+			mem.free_noscan(p.nodes[i].reduce_antecedents.data)
+			unsafe {
+				p.nodes[i].reduce_antecedents = empty_flow_ids
 			}
 		}
 	}
+	mem.free_noscan(p.nodes.data)
+	unsafe {
+		p.nodes = []FlowNode{}
+	}
+	p.unmanaged = false
+}
+
+pub fn (mut p FlowPool) free() {
 	if p.unmanaged {
-		mem.free_noscan(p.nodes.data)
-		unsafe {
-			p.nodes = []FlowNode{}
+		p.free_unmanaged()
+		return
+	}
+	for i in 0 .. p.nodes.len {
+		if p.nodes[i].antecedents.cap > 0 {
+			unsafe {
+				p.nodes[i].antecedents.free()
+			}
 		}
-	} else {
+		if p.nodes[i].reduce_antecedents.cap > 0 {
+			unsafe {
+				p.nodes[i].reduce_antecedents.free()
+			}
+		}
+	}
+	if p.nodes.cap > 0 {
 		unsafe {
 			p.nodes.free()
 		}
+	}
+	unsafe {
+		p.nodes = []FlowNode{}
 	}
 }

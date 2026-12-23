@@ -23,7 +23,7 @@ mut:
 @[inline]
 pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 	mut cap := 8
-	target := if initial_cap <= 4 { 8 } else { initial_cap * 2 }
+	target := if initial_cap <= 4 { 8 } else { initial_cap + (initial_cap >> 1) }
 	for cap < target {
 		cap <<= 1
 	}
@@ -34,7 +34,7 @@ pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 fn um_hash_u32(x u32) u32 {
 	mut h := x
 	h ^= h >> 16
@@ -77,10 +77,10 @@ fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 
 @[inline]
 pub fn (m &UnmanagedMapU32) get_or_zero(key u32) u32 {
-	if key == 0 {
+	if _unlikely_(key == 0) {
 		return if m.has_zero { m.zero_val } else { u32(0) }
 	}
-	if m.slots == unsafe { nil } {
+	if _unlikely_(m.slots == unsafe { nil }) {
 		return 0
 	}
 	mut idx := um_hash_u32(key) & m.mask
@@ -89,7 +89,7 @@ pub fn (m &UnmanagedMapU32) get_or_zero(key u32) u32 {
 		if k == 0 {
 			return 0
 		}
-		if k == key {
+		if _likely_(k == key) {
 			return unsafe { m.slots[idx].val }
 		}
 		idx = (idx + 1) & m.mask
@@ -195,12 +195,12 @@ pub fn (mut m UnmanagedMapU32) set_if_absent(key u32, val u32) bool {
 
 @[inline]
 pub fn (mut m UnmanagedMapU32) clear_val(key u32) {
-	if key == 0 {
+	if _unlikely_(key == 0) {
 		m.has_zero = false
 		m.zero_val = 0
 		return
 	}
-	if m.slots == unsafe { nil } {
+	if _unlikely_(m.slots == unsafe { nil }) {
 		return
 	}
 	mut idx := um_hash_u32(key) & m.mask
@@ -209,7 +209,7 @@ pub fn (mut m UnmanagedMapU32) clear_val(key u32) {
 		if k == 0 {
 			return
 		}
-		if k == key {
+		if _likely_(k == key) {
 			unsafe {
 				m.slots[idx].val = 0
 			}
@@ -219,7 +219,7 @@ pub fn (mut m UnmanagedMapU32) clear_val(key u32) {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (m &UnmanagedMapU32) count() int {
 	return int(m.len)
 }

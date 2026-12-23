@@ -564,6 +564,15 @@ fn test_unmanaged_map_and_symbol_table_promotion_lifecycle() {
 	merged_sym := bf.lookup_export(bf.symbol, 'merged')
 	assert merged_sym != mem.nil_symbol_id
 	assert bf.get_symbol(merged_sym).declarations.len == 3
+	// Verify free_unmanaged() releases 100% of unmanaged C-heap slabs and is idempotent
+	bf.free_unmanaged()
+	assert bf.symbols.items.len == 0
+	assert bf.flows.nodes.len == 0
+	assert bf.symbol_tables.tables.len == 0
+	assert bf.symbol_tables.overflow.len == 0
+	assert bf.decl_arena.len == 0
+	assert !bf.unmanaged_decl_arena
+	bf.free_unmanaged()
 	bf.free()
 	mut sf_mut := sf
 	sf_mut.free()

@@ -174,7 +174,7 @@ const empty_flat_map_u32 = mem.FlatMapU32{}
 
 @[inline]
 fn make_unmanaged_array[T](cap int, init_len int) []T {
-	c := if cap < 16 { 16 } else if cap < init_len { init_len } else { cap }
+	c := if cap < 8 { 8 } else if cap < init_len { init_len } else { cap }
 	ptr := mem.alloc_noscan_array[T](c)
 	return unsafe {
 		array{
@@ -189,7 +189,7 @@ fn make_unmanaged_array[T](cap int, init_len int) []T {
 
 fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	if arr.data == unsafe { nil } || arr.cap == 0 {
-		new_cap := if min_cap < 16 { 16 } else { min_cap }
+		new_cap := if min_cap < 8 { 8 } else { min_cap }
 		arr = make_unmanaged_array[T](new_cap, arr.len)
 		return
 	}
@@ -215,12 +215,16 @@ fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	}
 }
 
+pub struct UnmanagedSymbolTableOverflow {
+pub mut:
+	u_entries UnmanagedMapU32
+	u_keys    []mem.AtomId
+}
+
 pub struct SymbolTableData {
 pub mut:
 	entries           mem.FlatMapU32
 	keys              []mem.AtomId
-	u_entries         UnmanagedMapU32
-	u_keys            []mem.AtomId
 	small_off         u32
 	small_len         u16
 	small_cap         u16
@@ -231,6 +235,7 @@ pub mut:
 pub struct SymbolTablePool {
 pub mut:
 	tables           []SymbolTableData
+	overflow         []UnmanagedSymbolTableOverflow
 	arena_keys       []mem.AtomId
 	arena_vals       []mem.SymbolId
 	use_small        bool
@@ -281,9 +286,16 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 			return id
 		}
 		unsafe {
+			if p.overflow.len >= p.overflow.cap {
+				grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
+			}
+			ov_idx := u32(p.overflow.len)
+			mut ov := &(&UnmanagedSymbolTableOverflow(p.overflow.data))[ov_idx]
+			ov.u_entries = new_unmanaged_map_u32(initial_cap)
+			ov.u_keys = make_unmanaged_array[mem.AtomId](initial_cap, 0)
+			p.overflow.len++
 			mut slot := &(&SymbolTableData(p.tables.data))[id]
-			slot.u_entries = new_unmanaged_map_u32(initial_cap)
-			slot.u_keys = make_unmanaged_array[mem.AtomId](initial_cap, 0)
+			slot.small_off = ov_idx
 			slot.use_unmanaged_map = true
 			p.tables.len++
 		}
@@ -326,7 +338,7 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 	off := int(tbl.small_off)
 	if p.unmanaged_tables {
 		mut m := new_unmanaged_map_u32(if n < 8 { 8 } else { n * 2 })
-		mut k_arr := make_unmanaged_array[mem.AtomId](if n < 8 { 16 } else { n * 2 }, n)
+		mut k_arr := make_unmanaged_array[mem.AtomId](if n < 8 { 8 } else { n * 2 }, n)
 		for i := 0; i < n; i++ {
 			k := p.arena_keys[off + i]
 			v := p.arena_vals[off + i]
@@ -335,11 +347,20 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 			}
 			m.set(u32(k), u32(v))
 		}
-		tbl.u_entries = m
-		tbl.u_keys = k_arr
+		if p.overflow.len >= p.overflow.cap {
+			grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
+		}
+		ov_idx := u32(p.overflow.len)
+		unsafe {
+			mut ov := &(&UnmanagedSymbolTableOverflow(p.overflow.data))[ov_idx]
+			ov.u_entries = m
+			ov.u_keys = k_arr
+			p.overflow.len++
+		}
+		tbl = &p.tables[table_id]
+		tbl.small_off = ov_idx
 		tbl.use_small = false
 		tbl.use_unmanaged_map = true
-		tbl.small_off = 0
 		tbl.small_len = 0
 		tbl.small_cap = 0
 		return
@@ -362,11 +383,11 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 
 @[direct_array_access; inline]
 pub fn (p &SymbolTablePool) get(table_id SymbolTableId, atom mem.AtomId) mem.SymbolId {
-	if table_id == nil_symbol_table_id || int(table_id) >= p.tables.len {
+	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
 		return mem.nil_symbol_id
 	}
 	tbl := &p.tables[table_id]
-	if tbl.use_small {
+	if _likely_(tbl.use_small) {
 		n := int(tbl.small_len)
 		off := int(tbl.small_off)
 		for i := off; i < off + n; i++ {
@@ -377,7 +398,7 @@ pub fn (p &SymbolTablePool) get(table_id SymbolTableId, atom mem.AtomId) mem.Sym
 		return mem.nil_symbol_id
 	}
 	if tbl.use_unmanaged_map {
-		return mem.SymbolId(tbl.u_entries.get_or_zero(u32(atom)))
+		return mem.SymbolId(p.overflow[tbl.small_off].u_entries.get_or_zero(u32(atom)))
 	}
 	if val := tbl.entries.get(u32(atom)) {
 		return mem.SymbolId(val)
@@ -425,15 +446,16 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 		tbl = &p.tables[table_id]
 	}
 	if tbl.use_unmanaged_map {
-		prev := tbl.u_entries.count()
-		tbl.u_entries.set(u32(atom), u32(sym))
-		if tbl.u_entries.count() != prev {
-			if tbl.u_keys.len >= tbl.u_keys.cap {
-				grow_unmanaged_array(mut tbl.u_keys, tbl.u_keys.len + 1)
+		mut ov := &p.overflow[tbl.small_off]
+		prev := ov.u_entries.count()
+		ov.u_entries.set(u32(atom), u32(sym))
+		if ov.u_entries.count() != prev {
+			if ov.u_keys.len >= ov.u_keys.cap {
+				grow_unmanaged_array(mut ov.u_keys, ov.u_keys.len + 1)
 			}
 			unsafe {
-				(&mem.AtomId(tbl.u_keys.data))[tbl.u_keys.len] = atom
-				tbl.u_keys.len++
+				(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
+				ov.u_keys.len++
 			}
 		}
 		return
@@ -484,13 +506,14 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 		tbl = &p.tables[table_id]
 	}
 	if tbl.use_unmanaged_map {
-		if tbl.u_entries.set_if_absent(u32(atom), u32(sym)) {
-			if tbl.u_keys.len >= tbl.u_keys.cap {
-				grow_unmanaged_array(mut tbl.u_keys, tbl.u_keys.len + 1)
+		mut ov := &p.overflow[tbl.small_off]
+		if ov.u_entries.set_if_absent(u32(atom), u32(sym)) {
+			if ov.u_keys.len >= ov.u_keys.cap {
+				grow_unmanaged_array(mut ov.u_keys, ov.u_keys.len + 1)
 			}
 			unsafe {
-				(&mem.AtomId(tbl.u_keys.data))[tbl.u_keys.len] = atom
-				tbl.u_keys.len++
+				(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
+				ov.u_keys.len++
 			}
 		}
 		return
@@ -503,7 +526,7 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 
 @[direct_array_access; inline]
 pub fn (p &SymbolTablePool) len(table_id SymbolTableId) int {
-	if table_id == nil_symbol_table_id || int(table_id) >= p.tables.len {
+	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
 		return 0
 	}
 	tbl := &p.tables[table_id]
@@ -511,14 +534,14 @@ pub fn (p &SymbolTablePool) len(table_id SymbolTableId) int {
 		return int(tbl.small_len)
 	}
 	if tbl.use_unmanaged_map {
-		return tbl.u_entries.count()
+		return p.overflow[tbl.small_off].u_entries.count()
 	}
 	return tbl.entries.count()
 }
 
 @[direct_array_access]
 pub fn (p &SymbolTablePool) keys(table_id SymbolTableId) []mem.AtomId {
-	if table_id == nil_symbol_table_id || int(table_id) >= p.tables.len {
+	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
 		return unsafe { empty_atom_ids }
 	}
 	tbl := &p.tables[table_id]
@@ -530,7 +553,7 @@ pub fn (p &SymbolTablePool) keys(table_id SymbolTableId) []mem.AtomId {
 		return unsafe { p.arena_keys[off..off + int(tbl.small_len)] }
 	}
 	if tbl.use_unmanaged_map {
-		return tbl.u_keys
+		return p.overflow[tbl.small_off].u_keys
 	}
 	return tbl.keys
 }
@@ -554,9 +577,10 @@ pub fn (p &SymbolTablePool) values(table_id SymbolTableId) []mem.SymbolId {
 		return out
 	}
 	if tbl.use_unmanaged_map {
-		mut out := []mem.SymbolId{cap: tbl.u_keys.len}
-		for k in tbl.u_keys {
-			v := mem.SymbolId(tbl.u_entries.get_or_zero(u32(k)))
+		ov := &p.overflow[tbl.small_off]
+		mut out := []mem.SymbolId{cap: ov.u_keys.len}
+		for k in ov.u_keys {
+			v := mem.SymbolId(ov.u_entries.get_or_zero(u32(k)))
 			if v != mem.nil_symbol_id {
 				out << v
 			}
@@ -574,20 +598,20 @@ pub fn (p &SymbolTablePool) values(table_id SymbolTableId) []mem.SymbolId {
 	return out
 }
 
-pub fn (mut p SymbolTablePool) free() {
-	for i in 1 .. p.tables.len {
-		if p.tables[i].use_unmanaged_map {
-			p.tables[i].u_entries.free()
-			if p.tables[i].u_keys.cap > 0 {
-				mem.free_noscan(p.tables[i].u_keys.data)
+pub fn (mut p SymbolTablePool) free_unmanaged() {
+	for i in 0 .. p.overflow.len {
+		p.overflow[i].u_entries.free()
+		if p.overflow[i].u_keys.cap > 0 {
+			mem.free_noscan(p.overflow[i].u_keys.data)
+			unsafe {
+				p.overflow[i].u_keys = empty_atom_ids
 			}
-		} else if !p.tables[i].use_small {
-			p.tables[i].entries.free()
-			if p.tables[i].keys.cap > 0 {
-				unsafe {
-					p.tables[i].keys.free()
-				}
-			}
+		}
+	}
+	if p.overflow.data != unsafe { nil } {
+		mem.free_noscan(p.overflow.data)
+		unsafe {
+			p.overflow = []UnmanagedSymbolTableOverflow{}
 		}
 	}
 	if p.arena_keys.data != unsafe { nil } {
@@ -602,15 +626,34 @@ pub fn (mut p SymbolTablePool) free() {
 			p.arena_vals = empty_symbol_ids
 		}
 	}
-	if p.unmanaged_tables {
+	if p.unmanaged_tables && p.tables.data != unsafe { nil } {
 		mem.free_noscan(p.tables.data)
 		unsafe {
 			p.tables = []SymbolTableData{}
 		}
-	} else {
+		p.unmanaged_tables = false
+	}
+}
+
+pub fn (mut p SymbolTablePool) free() {
+	p.free_unmanaged()
+	for i in 1 .. p.tables.len {
+		if !p.tables[i].use_small && !p.tables[i].use_unmanaged_map {
+			p.tables[i].entries.free()
+			if p.tables[i].keys.cap > 0 {
+				unsafe {
+					p.tables[i].keys.free()
+				}
+			}
+		}
+	}
+	if p.tables.cap > 0 {
 		unsafe {
 			p.tables.free()
 		}
+	}
+	unsafe {
+		p.tables = []SymbolTableData{}
 	}
 }
 
@@ -730,7 +773,7 @@ pub fn (mut s SymbolSlab) alloc_with_node_cap(sym_id mem.SymbolId, node mem.Node
 
 @[direct_array_access; inline]
 pub fn (s &SymbolSlab) get(id mem.SymbolId) &SymbolData {
-	if id == mem.nil_symbol_id || int(id) >= s.items.len {
+	if _unlikely_(id == mem.nil_symbol_id || int(id) >= s.items.len) {
 		return &s.items[0]
 	}
 	return &s.items[id]
@@ -738,13 +781,13 @@ pub fn (s &SymbolSlab) get(id mem.SymbolId) &SymbolData {
 
 @[direct_array_access; inline]
 pub fn (mut s SymbolSlab) get_mut(id mem.SymbolId) &SymbolData {
-	if id == mem.nil_symbol_id || int(id) >= s.items.len {
+	if _unlikely_(id == mem.nil_symbol_id || int(id) >= s.items.len) {
 		return &s.items[0]
 	}
 	return &s.items[id]
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (s &SymbolSlab) count() int {
 	return if s.items.len > 0 { s.items.len - 1 } else { 0 }
 }
@@ -753,30 +796,51 @@ pub fn (mut s SymbolSlab) free() {
 	s.free_with_arena(0, 0)
 }
 
-pub fn (mut s SymbolSlab) free_with_arena(arena_start u64, arena_end u64) {
+pub fn (mut s SymbolSlab) free_unmanaged_with_arena(arena_start u64, arena_end u64) {
+	if !s.unmanaged || s.items.data == unsafe { nil } {
+		return
+	}
 	for i in 0 .. s.items.len {
 		d := &s.items[i].declarations
 		if d.cap > 0 {
 			ptr := u64(d.data)
 			if arena_start == 0 || ptr < arena_start || ptr >= arena_end {
-				if s.unmanaged {
-					mem.free_noscan(d.data)
-				} else {
-					unsafe {
-						s.items[i].declarations.free()
-					}
+				mem.free_noscan(d.data)
+				unsafe {
+					s.items[i].declarations = empty_node_ids
 				}
 			}
 		}
 	}
+	mem.free_noscan(s.items.data)
+	unsafe {
+		s.items = []SymbolData{}
+	}
+	s.unmanaged = false
+}
+
+pub fn (mut s SymbolSlab) free_with_arena(arena_start u64, arena_end u64) {
 	if s.unmanaged {
-		mem.free_noscan(s.items.data)
-		unsafe {
-			s.items = []SymbolData{}
+		s.free_unmanaged_with_arena(arena_start, arena_end)
+		return
+	}
+	for i in 0 .. s.items.len {
+		d := &s.items[i].declarations
+		if d.cap > 0 {
+			ptr := u64(d.data)
+			if arena_start == 0 || ptr < arena_start || ptr >= arena_end {
+				unsafe {
+					s.items[i].declarations.free()
+				}
+			}
 		}
-	} else {
+	}
+	if s.items.cap > 0 {
 		unsafe {
 			s.items.free()
 		}
+	}
+	unsafe {
+		s.items = []SymbolData{}
 	}
 }

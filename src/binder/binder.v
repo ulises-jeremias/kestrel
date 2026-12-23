@@ -151,6 +151,7 @@ fn lookup_pos_node(entries []PosNodeEntry, key i64) ?mem.NodeId {
 	return none
 }
 
+@[nocopy]
 pub struct Binder {
 pub mut:
 	sf                             &ast.SourceFileData = unsafe { nil }
@@ -216,11 +217,11 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 		if est_nodes / 5 > 16 { est_nodes / 5 } else { 16 }
 	}
 	est_flows := if sf.is_declaration_file {
-		if est_nodes / 12 > 16 { est_nodes / 12 } else { 16 }
-	} else if est_nodes / 10 > 16 {
+		if est_nodes / 16 > 8 { est_nodes / 16 } else { 8 }
+	} else if est_nodes / 10 > 8 {
 		est_nodes / 10
 	} else {
-		16
+		8
 	}
 	est_flow_map := if sf.is_declaration_file {
 		c := int(sf.identifier_count) + est_nodes / 8
@@ -475,6 +476,23 @@ fn (mut b Binder) intern(s string) mem.AtomId {
 	return a.intern(s)
 }
 
+@[direct_array_access]
+fn (mut b Binder) intern_quoted(s string) mem.AtomId {
+	mut a := unsafe { b.bound.atoms }
+	if s.len <= 254 {
+		mut buf := [256]u8{}
+		buf[0] = `"`
+		if s.len > 0 {
+			unsafe {
+				C.memcpy(&buf[1], s.str, uint(s.len))
+			}
+		}
+		buf[s.len + 1] = `"`
+		return a.intern_ptr(&buf[0], s.len + 2)
+	}
+	return a.intern('"${s}"')
+}
+
 @[inline]
 fn (mut b Binder) atom_text(atom mem.AtomId) string {
 	if atom == mem.empty_atom_id {
@@ -630,79 +648,14 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 			if is_replaceable_by_method && (sym_flags & sym_replaceable_by_method) == 0 {
 				return symbol
 			}
-			if (sym_flags & excludes) != 0 {
+			if _unlikely_((sym_flags & excludes) != 0) {
 				if (sym_flags & sym_replaceable_by_method) != 0 {
 					symbol = b.new_symbol(sym_none, name_atom)
 					b.bound.symbol_tables.set(table, name_atom, symbol)
 				} else if !(((includes & sym_variable) != 0 && (sym_flags & sym_assignment) != 0)
 					|| ((includes & sym_assignment) != 0 && (sym_flags & sym_variable) != 0)) {
-					// Conflict detected — emit exact TS7 redeclaration diagnostics
-					mut msg_code := if (sym_flags & sym_block_scoped_variable) != 0 {
-						u32(2451) // Cannot redeclare block-scoped variable '{0}'.
-					} else {
-						u32(2300) // Duplicate identifier '{0}'.
-					}
-					mut message_needs_name := true
-					if (sym_flags & sym_enum) != 0 || (includes & sym_enum) != 0 {
-						msg_code = 2567 // Enum declarations can only merge with namespace or other enum declarations.
-						message_needs_name = false
-					}
-
-					decls := b.bound.symbols.get(symbol).declarations.clone()
-					is_exp_assign_default := k == .export_assignment
-						&& !b.sf.tree.has_bit(node, ast.nb_is_export_equals)
-					multiple_default_exports := decls.len > 0
-						&& (is_default_export || is_exp_assign_default)
-					if multiple_default_exports {
-						msg_code = 2528 // A module cannot have multiple default exports.
-						message_needs_name = false
-					}
-
-					mut decl_name := get_name_of_declaration(b.sf, node)
-					if decl_name == mem.nil_node_id {
-						decl_name = node
-					}
-					mut d := if message_needs_name {
-						b.create_diagnostic_for_node(decl_name, msg_code, b.get_display_name(node))
-					} else {
-						b.create_diagnostic_for_node(decl_name, msg_code)
-					}
-
-					if k == .type_alias_declaration
-						&& b.sf.tree.node_is_missing(fast_type_of(b.sf, node))
-						&& has_syntactic_modifier(b.sf, node, ast.mf_export)
-						&& (sym_flags & (sym_alias | sym_type | sym_namespace)) != 0 {
-						tname := b.sf.tree.text_of(fast_name_of(b.sf, node))
-						d.related << b.create_diagnostic_for_node(node, 1369, 'export type { ${tname} }')
-					}
-
-					for index, prev_decl in decls {
-						mut pdecl_node := get_name_of_declaration(b.sf, prev_decl)
-						if pdecl_node == mem.nil_node_id {
-							pdecl_node = prev_decl
-						}
-						mut prev_d := if message_needs_name {
-							b.create_diagnostic_for_node(pdecl_node, msg_code, b.get_display_name(prev_decl))
-						} else {
-							b.create_diagnostic_for_node(pdecl_node, msg_code)
-						}
-						if multiple_default_exports {
-							rel_code := if index == 0 { u32(2753) } else { u32(6204) }
-							prev_d.related << b.create_diagnostic_for_node(decl_name, rel_code)
-						}
-						b.add_diagnostic(prev_d)
-						if multiple_default_exports {
-							d.related << b.create_diagnostic_for_node(pdecl_node, 2752)
-						}
-					}
-					b.add_diagnostic(d)
-
-					// When get/set accessor conflicts with non-accessor or different kind,
-					// mark existing symbol as full accessor so subsequent ones also conflict.
-					if (sym_flags & sym_accessor) != 0
-						&& (sym_flags & sym_accessor) != (includes & sym_accessor) {
-						b.bound.symbols.get_mut(symbol).flags |= sym_accessor
-					}
+					b.report_redeclaration_conflict(symbol, sym_flags, node, k, includes,
+						is_default_export)
 					symbol = b.new_symbol(sym_none, name_atom)
 				}
 			}
@@ -715,6 +668,74 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 		sym_mut.parent = parent
 	}
 	return symbol
+}
+
+@[noinline]
+fn (mut b Binder) report_redeclaration_conflict(symbol mem.SymbolId, sym_flags SymbolFlags, node mem.NodeId, k ast.SyntaxKind, includes SymbolFlags, is_default_export bool) {
+	mut msg_code := if (sym_flags & sym_block_scoped_variable) != 0 {
+		u32(2451) // Cannot redeclare block-scoped variable '{0}'.
+	} else {
+		u32(2300) // Duplicate identifier '{0}'.
+	}
+	mut message_needs_name := true
+	if (sym_flags & sym_enum) != 0 || (includes & sym_enum) != 0 {
+		msg_code = 2567 // Enum declarations can only merge with namespace or other enum declarations.
+		message_needs_name = false
+	}
+
+	decls := b.bound.symbols.get(symbol).declarations.clone()
+	is_exp_assign_default := k == .export_assignment
+		&& !b.sf.tree.has_bit(node, ast.nb_is_export_equals)
+	multiple_default_exports := decls.len > 0 && (is_default_export || is_exp_assign_default)
+	if multiple_default_exports {
+		msg_code = 2528 // A module cannot have multiple default exports.
+		message_needs_name = false
+	}
+
+	mut decl_name := get_name_of_declaration(b.sf, node)
+	if decl_name == mem.nil_node_id {
+		decl_name = node
+	}
+	mut d := if message_needs_name {
+		b.create_diagnostic_for_node(decl_name, msg_code, b.get_display_name(node))
+	} else {
+		b.create_diagnostic_for_node(decl_name, msg_code)
+	}
+
+	if k == .type_alias_declaration && b.sf.tree.node_is_missing(fast_type_of(b.sf, node))
+		&& has_syntactic_modifier(b.sf, node, ast.mf_export)
+		&& (sym_flags & (sym_alias | sym_type | sym_namespace)) != 0 {
+		tname := b.sf.tree.text_of(fast_name_of(b.sf, node))
+		d.related << b.create_diagnostic_for_node(node, 1369, 'export type { ${tname} }')
+	}
+
+	for index, prev_decl in decls {
+		mut pdecl_node := get_name_of_declaration(b.sf, prev_decl)
+		if pdecl_node == mem.nil_node_id {
+			pdecl_node = prev_decl
+		}
+		mut prev_d := if message_needs_name {
+			b.create_diagnostic_for_node(pdecl_node, msg_code, b.get_display_name(prev_decl))
+		} else {
+			b.create_diagnostic_for_node(pdecl_node, msg_code)
+		}
+		if multiple_default_exports {
+			rel_code := if index == 0 { u32(2753) } else { u32(6204) }
+			prev_d.related << b.create_diagnostic_for_node(decl_name, rel_code)
+		}
+		b.add_diagnostic(prev_d)
+		if multiple_default_exports {
+			d.related << b.create_diagnostic_for_node(pdecl_node, 2752)
+		}
+	}
+	b.add_diagnostic(d)
+
+	// When get/set accessor conflicts with non-accessor or different kind,
+	// mark existing symbol as full accessor so subsequent ones also conflict.
+	if (sym_flags & sym_accessor) != 0
+		&& (sym_flags & sym_accessor) != (includes & sym_accessor) {
+		b.bound.symbols.get_mut(symbol).flags |= sym_accessor
+	}
 }
 
 fn (mut b Binder) get_declaration_name_atom(node mem.NodeId) mem.AtomId {
@@ -738,7 +759,7 @@ fn (mut b Binder) get_declaration_name_atom(node mem.NodeId) mem.AtomId {
 				return b.cached.global_sym
 			}
 			mod_name := b.sf.tree.text_of(name)
-			return b.intern('"${mod_name}"')
+			return b.intern_quoted(mod_name)
 		}
 		nk := b.sf.kind(name)
 		if nk == .identifier {
@@ -1268,23 +1289,24 @@ fn get_container_flags_with_kind(sf &ast.SourceFileData, node mem.NodeId, k ast.
 }
 
 fn (mut b Binder) bind(node mem.NodeId) {
-	if node == mem.nil_node_id {
+	if _unlikely_(node == mem.nil_node_id) {
 		return
 	}
 
 	fl := b.sf.tree.flags(node)
 	// Bind preceding JSDoc tags (including @typedef/@callback/@import/@throws) before binding host node.
-	if (fl & ast.nf_has_jsdoc) != 0 {
+	if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
 		b.bind_jsdoc_for_node(node)
 	}
 
 	k := b.sf.kind(node)
 	if u16(k) <= u16(ast.kind_last_token) {
 		if k == .identifier {
-			if b.current_flow != mem.nil_flow_id {
+			if _likely_(b.current_flow != mem.nil_flow_id) {
 				b.bound.set_flow(node, b.current_flow)
 			}
-			if b.sf.parse_diagnostics.len == 0 && (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
+			if _likely_(b.sf.parse_diagnostics.len == 0)
+				&& (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
 				b.check_contextual_identifier(node)
 			}
 		} else if k == .this_keyword || k == .super_keyword {
@@ -1297,7 +1319,7 @@ fn (mut b Binder) bind(node mem.NodeId) {
 		} else if k == .private_identifier {
 			b.check_private_identifier(node)
 		}
-		if (fl & ast.nf_this_node_has_error) != 0 {
+		if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
 			b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
 			b.seen_parse_error = true
 		}
@@ -2172,7 +2194,18 @@ fn (mut b Binder) bind_parameter(node mem.NodeId) {
 				break
 			}
 		}
-		b.bind_anonymous_declaration(node, sym_function_scoped_variable, '__${idx}')
+		pname := match idx {
+			0 { '__0' }
+			1 { '__1' }
+			2 { '__2' }
+			3 { '__3' }
+			4 { '__4' }
+			5 { '__5' }
+			6 { '__6' }
+			7 { '__7' }
+			else { '__${idx}' }
+		}
+		b.bind_anonymous_declaration(node, sym_function_scoped_variable, pname)
 	} else {
 		b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable, sym_parameter_excludes)
 	}
@@ -2326,8 +2359,8 @@ fn find_use_strict_prologue(sf &ast.SourceFileData, stmts mem.NodeListId) bool {
 		pos := skip_trivia(sf.text, int(sf.pos(expr)))
 		end := int(sf.end(expr))
 		if pos >= 0 && end <= sf.text.len && pos < end {
-			raw := sf.text[pos..end]
-			if raw == '"use strict"' || raw == "'use strict'" {
+			if slice_eq_ascii(sf.text, pos, end, '"use strict"')
+				|| slice_eq_ascii(sf.text, pos, end, "'use strict'") {
 				return true
 			}
 		}
@@ -3901,10 +3934,12 @@ fn (b &Binder) is_top_level_logical_expression(node_in mem.NodeId) bool {
 // Diagnostic Helpers
 // ============================================================================
 
+@[noinline]
 fn (mut b Binder) error_on_node(node mem.NodeId, code u32, args ...string) {
 	b.add_diagnostic(b.create_diagnostic_for_node(node, code, ...args))
 }
 
+@[noinline]
 fn (mut b Binder) error_on_first_token(node mem.NodeId, code u32, args ...string) {
 	span := get_range_of_token_at_position(b.sf, int(b.sf.pos(node)))
 	len := if span.end > span.pos { span.end - span.pos } else { i32(0) }
@@ -3912,12 +3947,14 @@ fn (mut b Binder) error_on_first_token(node mem.NodeId, code u32, args ...string
 		code, ...args))
 }
 
+@[noinline]
 fn (b &Binder) create_diagnostic_for_node(node mem.NodeId, code u32, args ...string) diag.Diagnostic {
 	span := get_error_range_for_node(b.sf, node)
 	len := if span.end > span.pos { span.end - span.pos } else { i32(0) }
 	return diag.new_diagnostic_by_code(b.sf.file_id, b.sf.file_name, span.pos, len, code, ...args)
 }
 
+@[noinline]
 fn (mut b Binder) add_diagnostic(d diag.Diagnostic) {
 	b.bound.bind_diagnostics << d
 }

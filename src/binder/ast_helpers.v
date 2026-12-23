@@ -795,6 +795,48 @@ pub fn module_export_name_is_default_atom(sf &ast.SourceFileData, name mem.NodeI
 // Module, Ambient Module, Augmentation & Instance State Helpers
 // ============================================================================
 
+@[direct_array_access; noalloc]
+pub fn range_contains_ascii(haystack string, start int, end int, needle string) bool {
+	if needle.len == 0 {
+		return true
+	}
+	s := if start < 0 { 0 } else { start }
+	e := if end > haystack.len { haystack.len } else { end }
+	limit := e - needle.len
+	if limit < s {
+		return false
+	}
+	first := needle[0]
+	for i := s; i <= limit; i++ {
+		if haystack[i] == first {
+			mut ok := true
+			for j := 1; j < needle.len; j++ {
+				if haystack[i + j] != needle[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@[direct_array_access; inline]
+pub fn slice_eq_ascii(haystack string, start int, end int, target string) bool {
+	if start < 0 || end > haystack.len || end - start != target.len {
+		return false
+	}
+	for i := 0; i < target.len; i++ {
+		if haystack[start + i] != target[i] {
+			return false
+		}
+	}
+	return true
+}
+
 pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) bool {
 	if sf.kind(node) != .module_declaration {
 		return false
@@ -815,8 +857,8 @@ pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) boo
 			if name_pos == npos {
 				return true
 			}
-			prefix := sf.text[npos..name_pos]
-			return !prefix.contains('namespace') && !prefix.contains('module')
+			return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
+				&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
 		}
 	}
 	return false
@@ -839,8 +881,8 @@ pub fn is_global_scope_augmentation_atom(sf &ast.SourceFileData, node mem.NodeId
 				if name_pos == npos {
 					return true
 				}
-				prefix := sf.text[npos..name_pos]
-				return !prefix.contains('namespace') && !prefix.contains('module')
+				return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
+					&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
 			}
 		}
 	}
