@@ -138,7 +138,7 @@ pub fn (mut c Checker) resolve_alias(sym_id GlobalSymbolId) GlobalSymbolId {
 				if mod_spec == mem.nil_node_id {
 					return cur
 				}
-				target_fid := c.env.resolve_import_node(decl.file_id, imp_decl, sf.tree.literal_text(mod_spec))
+				target_fid := c.env.resolve_import_node(decl.file_id, mod_spec, sf.tree.literal_text(mod_spec))
 				prop_name := sf.tree.get_node_field(decl.node, ast.slot_property_name[..])
 				exp_name := sf.tree.text_of(if prop_name != mem.nil_node_id {
 					prop_name
@@ -157,7 +157,7 @@ pub fn (mut c Checker) resolve_alias(sym_id GlobalSymbolId) GlobalSymbolId {
 				if mod_spec == mem.nil_node_id {
 					return cur
 				}
-				target_fid := c.env.resolve_import_node(decl.file_id, imp_decl, sf.tree.literal_text(mod_spec))
+				target_fid := c.env.resolve_import_node(decl.file_id, mod_spec, sf.tree.literal_text(mod_spec))
 				next := c.lookup_module_export(target_fid, sf.tree.literal_text(mod_spec), 'default')
 				if next == nil_global_symbol_id || next == cur {
 					return cur
@@ -172,7 +172,7 @@ pub fn (mut c Checker) resolve_alias(sym_id GlobalSymbolId) GlobalSymbolId {
 					return cur
 				}
 				spec_txt := sf.tree.literal_text(mod_spec)
-				target_fid := c.env.resolve_import_node(decl.file_id, imp_decl, spec_txt)
+				target_fid := c.env.resolve_import_node(decl.file_id, mod_spec, spec_txt)
 				if target_fid != mem.nil_file_id {
 					t_idx := c.env.file_index(target_fid)
 					if t_idx >= 0 && c.env.module_symbols[t_idx] != nil_global_symbol_id {
@@ -190,7 +190,7 @@ pub fn (mut c Checker) resolve_alias(sym_id GlobalSymbolId) GlobalSymbolId {
 				if sf.kind(mref) == .external_module_reference {
 					expr := sf.tree.expression_of(mref)
 					spec_txt := sf.tree.literal_text(expr)
-					target_fid := c.env.resolve_import_node(decl.file_id, decl.node, spec_txt)
+					target_fid := c.env.resolve_import_node(decl.file_id, expr, spec_txt)
 					if target_fid != mem.nil_file_id {
 						t_idx := c.env.file_index(target_fid)
 						if t_idx >= 0 && c.env.module_symbols[t_idx] != nil_global_symbol_id {
@@ -224,7 +224,7 @@ pub fn (mut c Checker) resolve_alias(sym_id GlobalSymbolId) GlobalSymbolId {
 				})
 				if mod_spec != mem.nil_node_id {
 					spec_txt := sf.tree.literal_text(mod_spec)
-					target_fid := c.env.resolve_import_node(decl.file_id, exp_decl, spec_txt)
+					target_fid := c.env.resolve_import_node(decl.file_id, mod_spec, spec_txt)
 					next := c.lookup_module_export(target_fid, spec_txt, exp_name)
 					if next == nil_global_symbol_id || next == cur {
 						return cur
@@ -275,7 +275,8 @@ fn (mut c Checker) lookup_module_export(target_fid mem.FileId, spec_txt string, 
 					ev := t_sf.tree.as_export_decl(st)
 					if ev.export_clause == mem.nil_node_id && ev.module_specifier != mem.nil_node_id {
 						re_spec := t_sf.tree.literal_text(ev.module_specifier)
-						re_fid := c.env.resolve_import_node(target_fid, st, re_spec)
+						re_fid := c.env.resolve_import_node(target_fid, ev.module_specifier,
+							re_spec)
 						if re_fid != mem.nil_file_id && re_fid != target_fid {
 							found := c.lookup_module_export(re_fid, re_spec, export_name)
 							if found != nil_global_symbol_id {
@@ -1125,8 +1126,8 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 			arg := c.sf.tree.get_node_field(node, ast.slot_argument[..])
 			if arg != mem.nil_node_id && c.sf.kind(arg) == .literal_type {
 				lit := c.sf.tree.get_node_field(arg, ast.slot_literal[..])
-				spec := c.sf.tree.literal_text(lit)
-				target_fid := c.env.resolve_module_specifier(c.sf.file_id, spec)
+				spec := strip_quotes(c.sf.tree.literal_text(lit))
+				target_fid := c.env.resolve_import_node(c.sf.file_id, lit, spec)
 				if target_fid != mem.nil_file_id {
 					qual := c.sf.tree.get_node_field(node, ast.slot_qualifier[..])
 					if qual != mem.nil_node_id {
@@ -1140,6 +1141,8 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 					if t_idx >= 0 && c.env.module_symbols[t_idx] != nil_global_symbol_id {
 						return c.get_type_of_symbol(c.env.module_symbols[t_idx])
 					}
+				} else if spec != '' && c.env.lookup_ambient_module(spec) == nil_global_symbol_id {
+					c.error_at_node(lit, 2307, spec)
 				}
 			}
 			return c.store.any_type
