@@ -65,7 +65,7 @@ pub fn (r &CheckerEmitResolver) is_value_alias_declaration(node mem.NodeId) bool
 		}
 	}
 	if k == .import_clause {
-		pm := unsafe { ast.SyntaxKind(u16(sf.tree.get_field(node, ast.slot_phase_modifier[..]))) }
+		pm := unsafe { ast.SyntaxKind(u16(sf.tree.get_field_row(node, &ast.slot_phase_modifier))) }
 		if pm == .type_keyword {
 			return false
 		}
@@ -81,7 +81,7 @@ pub fn (r &CheckerEmitResolver) is_top_level_value_import_equals_with_entity_nam
 	if sf.tree.has_bit(node, ast.nb_is_type_only) {
 		return false
 	}
-	mref := sf.tree.get_node_field(node, ast.slot_module_reference[..])
+	mref := sf.tree.get_node_field_row(node, &ast.slot_module_reference)
 	mk := sf.kind(mref)
 	return mk == .identifier || mk == .qualified_name
 }
@@ -132,7 +132,7 @@ pub fn (r &CheckerEmitResolver) get_external_module_file_name(node mem.NodeId) s
 	if isnil(sf) || node == mem.nil_node_id {
 		return ''
 	}
-	mod_spec := sf.tree.get_node_field(node, ast.slot_module_specifier[..])
+	mod_spec := sf.tree.get_node_field_row(node, &ast.slot_module_specifier)
 	if mod_spec == mem.nil_node_id {
 		return ''
 	}
@@ -433,7 +433,7 @@ pub fn (r &CheckerEmitResolver) is_optional_parameter(node mem.NodeId) bool {
 	if isnil(sf) || node == mem.nil_node_id {
 		return false
 	}
-	q := sf.tree.get_node_field(node, ast.slot_question_token[..])
+	q := sf.tree.get_node_field_row(node, &ast.slot_question_token)
 	init := sf.tree.initializer_of(node)
 	return q != mem.nil_node_id || init != mem.nil_node_id
 }

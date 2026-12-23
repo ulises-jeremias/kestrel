@@ -66,7 +66,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
 		// If flow reaches FlowStart with initial_type (unassigned) and declared_type doesn't include undefined
 		if !c.is_definitely_assigned_at_flow(flow, target_sym, mut map[u32]bool{}, 0) {
-			if (c.store.flags(declared_type) & (tf_undefined | tf_any | tf_unknown)) == 0 {
+			if !c.type_includes_undefined_or_void(declared_type) {
 				c.error_at_node(reference, 2454, c.sf.tree.text_of(reference))
 			}
 		}
@@ -89,7 +89,7 @@ fn (c &Checker) extract_reference_chain(node_in mem.NodeId) []string {
 			chain << c.sf.tree.text_of(c.sf.tree.name_of(cur))
 			cur = binder.skip_parentheses(c.sf, c.sf.tree.expression_of(cur))
 		} else if k == .element_access_expression {
-			arg := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field(cur, ast.slot_argument_expression[..]))
+			arg := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field_row(cur, &ast.slot_argument_expression))
 			if binder.is_string_or_numeric_literal_like(c.sf, arg) {
 				chain << c.sf.tree.literal_text(arg)
 				cur = binder.skip_parentheses(c.sf, c.sf.tree.expression_of(cur))
@@ -237,9 +237,9 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 	mut out := mem.nil_type_id
 	k := c.sf.kind(node)
 	if k == .binary_expression {
-		left := c.sf.tree.get_node_field(node, ast.slot_left[..])
-		right := c.sf.tree.get_node_field(node, ast.slot_right[..])
-		op := c.sf.kind(c.sf.tree.get_node_field(node, ast.slot_operator_token[..]))
+		left := c.sf.tree.get_node_field_row(node, &ast.slot_left)
+		right := c.sf.tree.get_node_field_row(node, &ast.slot_right)
+		op := c.sf.kind(c.sf.tree.get_node_field_row(node, &ast.slot_operator_token))
 		if c.is_matching_reference(left, state) {
 			if op == .equals_token {
 				if (c.store.flags(state.declared_type) & tf_union) == 0 {
@@ -263,8 +263,8 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 		if c.is_matching_reference(node, state) {
 			parent := binder.walk_up_parenthesized_expressions(c.sf, c.sf.tree.parent(node))
 			if parent != mem.nil_node_id && c.sf.kind(parent) == .binary_expression {
-				op := c.sf.kind(c.sf.tree.get_node_field(parent, ast.slot_operator_token[..]))
-				right := c.sf.tree.get_node_field(parent, ast.slot_right[..])
+				op := c.sf.kind(c.sf.tree.get_node_field_row(parent, &ast.slot_operator_token))
+				right := c.sf.tree.get_node_field_row(parent, &ast.slot_right)
 				if op == .equals_token {
 					if (c.store.flags(state.declared_type) & tf_union) == 0 {
 						out = state.declared_type
@@ -395,16 +395,16 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 	k := c.sf.kind(expr)
 	match k {
 		.prefix_unary_expression {
-			op := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field(expr, ast.slot_operator[..]))) }
+			op := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(expr, &ast.slot_operator))) }
 			if op == .exclamation_token {
-				operand := c.sf.tree.get_node_field(expr, ast.slot_operand[..])
+				operand := c.sf.tree.get_node_field_row(expr, &ast.slot_operand)
 				return c.narrow_type_by_condition(ty, operand, !assume_true, mut state)
 			}
 		}
 		.binary_expression {
-			op := c.sf.kind(c.sf.tree.get_node_field(expr, ast.slot_operator_token[..]))
-			left := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field(expr, ast.slot_left[..]))
-			right := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field(expr, ast.slot_right[..]))
+			op := c.sf.kind(c.sf.tree.get_node_field_row(expr, &ast.slot_operator_token))
+			left := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_left))
+			right := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_right))
 
 			if op == .ampersand_ampersand_token {
 				if assume_true {
@@ -465,7 +465,7 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) mem.TypeId {
 	// typeof x === 'string'
 	if c.sf.kind(left) == .type_of_expression {
-		operand := c.sf.tree.get_node_field(left, ast.slot_expression[..])
+		operand := c.sf.tree.get_node_field_row(left, &ast.slot_expression)
 		if c.is_matching_reference(operand, state) {
 			rhs_ty := c.check_expression(right)
 			if (c.store.flags(rhs_ty) & tf_string_literal) != 0 {
@@ -475,7 +475,7 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 		}
 	}
 	if c.sf.kind(right) == .type_of_expression {
-		operand := c.sf.tree.get_node_field(right, ast.slot_expression[..])
+		operand := c.sf.tree.get_node_field_row(right, &ast.slot_expression)
 		if c.is_matching_reference(operand, state) {
 			lhs_ty := c.check_expression(left)
 			if (c.store.flags(lhs_ty) & tf_string_literal) != 0 {
@@ -815,11 +815,11 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		return ty
 	}
 	sw_expr := binder.skip_parentheses(c.sf, c.sf.tree.expression_of(switch_stmt))
-	case_block := c.sf.tree.get_node_field(switch_stmt, ast.slot_case_block[..])
+	case_block := c.sf.tree.get_node_field_row(switch_stmt, &ast.slot_case_block)
 	if case_block == mem.nil_node_id {
 		return ty
 	}
-	clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field(case_block, ast.slot_clauses[..]))
+	clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(case_block, &ast.slot_clauses))
 
 	// Determine whether sw_expr matches our reference or a discriminant property of our reference
 	mut is_direct := c.is_matching_reference(sw_expr, state)
@@ -1039,7 +1039,7 @@ fn (c &Checker) is_variable_requiring_definite_assignment(sym_id GlobalSymbolId,
 		|| (binder.get_combined_modifier_flags(c.sf, decl) & ast.mf_ambient) != 0 {
 		return false
 	}
-	if c.sf.tree.get_node_field(decl, ast.slot_exclamation_token[..]) != mem.nil_node_id {
+	if c.sf.tree.get_node_field_row(decl, &ast.slot_exclamation_token) != mem.nil_node_id {
 		return false
 	}
 	if c.sf.tree.initializer_of(decl) != mem.nil_node_id {
@@ -1078,7 +1078,7 @@ fn (c &Checker) is_definitely_assigned_at_flow(flow_id mem.FlowId, sym_id Global
 	if (f.flags & binder.flow_assignment) != 0 && f.node != mem.nil_node_id {
 		fk := c.sf.kind(f.node)
 		if fk == .binary_expression {
-			left := c.sf.tree.get_node_field(f.node, ast.slot_left[..])
+			left := c.sf.tree.get_node_field_row(f.node, &ast.slot_left)
 			if c.get_resolved_symbol(left) == sym_id {
 				return true
 			}
@@ -1170,12 +1170,11 @@ fn (mut c Checker) is_flow_reachable_worker(flow_id mem.FlowId, mut seen map[u32
 		}
 		// Check whether implicit post-switch fallthrough is exhaustive (narrows switch expr to never)
 		sw_expr := c.sf.tree.expression_of(f.switch_statement)
-		case_block := c.sf.tree.get_node_field(f.switch_statement, ast.slot_case_block[..])
+		case_block := c.sf.tree.get_node_field_row(f.switch_statement, &ast.slot_case_block)
 		if sw_expr != mem.nil_node_id && case_block != mem.nil_node_id {
 			sw_ty := c.check_expression(sw_expr)
 			if (c.store.flags(sw_ty) & (tf_any | tf_unknown)) == 0 {
-				clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field(case_block,
-					ast.slot_clauses[..]))
+				clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(case_block, &ast.slot_clauses))
 				mut rem := sw_ty
 				for cl in clauses {
 					if c.sf.kind(cl) == .case_clause {

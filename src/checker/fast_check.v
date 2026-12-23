@@ -49,7 +49,7 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 			mod_spec := if sf.kind(imp_node) == .string_literal {
 				sf.tree.literal_text(imp_node)
 			} else {
-				ms := sf.tree.get_node_field(imp_node, ast.slot_module_specifier[..])
+				ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
 				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
 			}
 			if mod_spec != '' {
@@ -308,6 +308,16 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 			recheck_indices << i
 		}
 	}
+	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
+	recheck_count := u64(recheck_indices.len)
+	elapsed_shared := u64(time.ticks() - t0)
+	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
+		parts_helped_val)
+	for i in 0 .. 5 {
+		rels[i].free()
+	}
+	store.free()
+
 	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
 		mut iso_rels := [5]RelationCache{}
 		mut iso := new_checker(env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
@@ -332,13 +342,8 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	sort_diagnostics_deterministically(mut all_diags, env)
 	all_diags = deduplicate_sorted_diagnostics(all_diags)
 
-	elapsed := u64(time.ticks() - t0)
-	stats := collect_checker_stats(env, store, rels, elapsed, u64(n), rechecked, stdatomic.load_u64(&shared_state.parts_helped))
-
-	for i in 0 .. 5 {
-		rels[i].free()
-	}
-	store.free()
+	stats.check_time_ns = u64(time.ticks() - t0)
+	stats.rechecked_alone_files = rechecked
 
 	return CheckResult{
 		diagnostics: all_diags
@@ -369,7 +374,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				needs_recheck: c.rules.needs_recheck
 			}
 			s.outcomes_mu.unlock()
-		} else if part := s.tracker.steal_part(32768) {
+		} else if part := s.tracker.steal_part(131072) {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
 		} else {

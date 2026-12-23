@@ -1036,7 +1036,122 @@ export const css: any = styles;
 	atoms.free()
 	assert res.diagnostics.any(it.code == 2322 && it.message.contains("Type 'string' is not assignable to type 'number'"))
 	assert res.diagnostics.any(it.code == 2307 && it.message.contains("./nope"))
-	assert res.diagnostics.any(it.code == 2307 && it.message.contains("missing-side-effect"))
+	assert res.diagnostics.any(it.code == 2882 && it.message.contains("missing-side-effect"))
 	assert !res.diagnostics.any(it.code == 2307 && it.message.contains("pkg"))
 	assert !res.diagnostics.any(it.code == 2307 && it.message.contains("./app.css"))
+}
+
+fn test_regression_wave4_page_slab_growth_and_shared_inst_cache() {
+	// Exercise PageSlab directory growth across > slab_init_dir_cap * slab_page_size items
+	// (> 16 * 1024 = 16,384 items) in shared mode without hitting any fixed cap.
+	mut atoms := mem.new_atom_table()
+	mut slab := checker.new_page_slab[u32](true)
+	total := u32(70000)
+	for i in u32(1) .. total {
+		id := slab.alloc_one(i * 3)
+		assert *slab.get(id) == i * 3
+	}
+	assert *slab.get(1) == 3
+	assert *slab.get(total - 1) == (total - 1) * 3
+	slab.free()
+
+	mut store := checker.new_type_store(true, atoms)
+	assert store.shared_inst_cache != unsafe { nil }
+	assert store.shared_sig_inst_cache != unsafe { nil }
+	store.free()
+	atoms.free()
+}
+
+fn test_regression_wave4_effect_callable_ns_overloads_defaults_and_heritage() {
+	specs := [
+		FileSpec{
+			name: '/w4/eff.d.ts'
+			text: '
+export interface Effect<A, E = never> {
+  readonly _A: A;
+  readonly _E: E;
+}
+export declare const gen: {
+  <T>(f: () => T): Effect<T>;
+};
+export declare namespace gen {
+  export interface Adapter { ok: boolean }
+}
+export interface Pipeable {
+  pipe<A>(a: (v: this) => A): A;
+  pipe<A, B>(a: (v: this) => A, b: (a: A) => B): B;
+}
+export declare function make<A, E = never>(): Effect<A, E>;
+export interface BaseBox<A, B = string, C = number> { a: A; b: B; c: C }
+export interface SubBox extends BaseBox<boolean> {}
+'
+		},
+		FileSpec{
+			name: '/w4/use.ts'
+			text: '
+import * as Eff from "./eff";
+declare const p: Eff.Pipeable;
+const r1 = Eff.gen(() => 42);
+const r2 = Eff.make<string>();
+const r3: number = p.pipe((x) => "hi", (s) => s.length);
+const sub: Eff.SubBox = { a: true, b: "ok", c: 1 };
+let maybeNum: number | undefined;
+const useMaybe = maybeNum;
+'
+		},
+	]
+	res := check_files(specs, strict_opts())
+	assert res.diagnostics.len == 0
+}
+
+fn test_regression_wave4_react_umd_jsx_globalthis_mapped_and_deep_arrows() {
+	mut arrow_expr := '1'
+	for _ in 0 .. 400 {
+		arrow_expr = '() => ' + arrow_expr
+	}
+	specs := [
+		FileSpec{
+			name: '/w4/react.d.ts'
+			text: '
+export = React;
+export as namespace React;
+declare namespace React {
+  type FC<P = {}> = (props: P) => JSX.Element | null;
+  class Component<P = {}, S = {}> {
+    props: Readonly<P>;
+    state: Readonly<S>;
+    setState(s: Partial<S>): void;
+  }
+  namespace JSX {
+    interface Element {}
+    interface IntrinsicElements {
+      div: { id?: string; children?: any };
+    }
+  }
+}
+'
+		},
+		FileSpec{
+			name: '/w4/app.tsx'
+			text: '
+import React from "./react";
+type MyFC = React.FC<{ title: string }>;
+const el: JSX.Element = <div id="root" />;
+class MyComp extends React.Component<{ name: string }, { count: number }> {
+  read = () => this.state.count + this.props.name.length;
+  render() { return <div id={this.props.name} />; }
+}
+type IterInput<T> = T[];
+type ZipPad<T extends readonly IterInput<unknown>[] | []> = { readonly [K in keyof T]?: undefined };
+function zip<T extends readonly IterInput<unknown>[] | [], P extends readonly unknown[] | [] = ZipPad<T>>(t: T, p?: P): P {
+  return p!;
+}
+export const deepArrow = ${arrow_expr};
+'
+		},
+	]
+	mut opts := strict_opts()
+	opts.jsx = .react_jsx
+	res := check_files(specs, opts)
+	assert res.diagnostics.len == 0
 }
