@@ -7,8 +7,20 @@ import mem
 import sync.stdatomic
 import time
 
-pub const max_instantiation_depth = 500
+pub const max_instantiation_depth = 50
+pub const max_instantiation_count = 50000
 pub const max_union_size = 100000
+
+struct AliasInstEntry {
+	sym_id GlobalSymbolId
+	args   []mem.TypeId
+	result mem.TypeId
+}
+
+struct FlowRefCacheEntry {
+	declared_type mem.TypeId
+	result_type   mem.TypeId
+}
 
 pub struct Checker {
 pub:
@@ -30,8 +42,25 @@ pub mut:
 	resolving_symbols          map[GlobalSymbolId]bool
 	resolving_declared_symbols map[GlobalSymbolId]bool
 	resolving_members          map[mem.TypeId]bool
+	resolving_type_nodes       map[u64]bool
+	resolving_mapped_types     map[mem.TypeId]bool
+	evaluated_mapped_types     map[mem.TypeId]mem.TypeId
+	instantiation_cache        map[u64]mem.TypeId
+	active_instantiations      map[u64]mem.TypeId
+	alias_targets              map[GlobalSymbolId]mem.TypeId
+	alias_inst_cache           map[u64][]AliasInstEntry
+	active_alias_insts         map[u64][]AliasInstEntry
 	in_progress_props     map[mem.TypeId][]PropertyInfo
+	active_flow_refs      map[u64]bool
+	active_flow_calls     map[u64]bool
+	active_flow_assigns   map[u64]bool
+	flow_ref_cache        map[u64]FlowRefCacheEntry
+	flow_depth            int
+	inferring_return_syms map[GlobalSymbolId]mem.NodeId
+	cyclic_return_hit     map[GlobalSymbolId]bool
 	instantiation_depth   int
+	alias_expand_depth    int
+	current_inst_count    int
 	rules                 SharedRules
 	// Shared symbol declared/resolved type cache for --fast mode (indexed by GlobalSymbolId)
 	shared_sym_types      &SharedSymbolCache = unsafe { nil }
@@ -727,34 +756,57 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 		return
 	}
 
-	// noImplicitReturns check
-	if c.no_implicit_returns() {
-		end_flow := c.bf.end_flow_of(fn_node)
-		if end_flow != mem.nil_flow_id && (c.bf.get_flow(end_flow).flags & binder.flow_unreachable) == 0 {
-			if return_type_node != mem.nil_node_id {
+	// Missing return / noImplicitReturns check
+	end_flow := c.bf.end_flow_of(fn_node)
+	is_ambient := c.sf.is_declaration_file || binder.has_syntactic_modifier(c.sf, fn_node, ast.mf_ambient)
+	if !is_ambient && end_flow != mem.nil_flow_id && c.is_flow_reachable(end_flow) {
+		if return_type_node != mem.nil_node_id {
+			is_asserts_pred := c.sf.kind(return_type_node) == .type_predicate
+				&& c.sf.tree.get_node_field(return_type_node, ast.slot_asserts_modifier[..]) != mem.nil_node_id
+			if !is_asserts_pred {
 				ret_ty := c.get_type_from_type_node(return_type_node)
 				eff_ret := if binder.is_async_function(c.sf, fn_node) {
 					c.unwrap_awaited_type(ret_ty)
 				} else {
 					ret_ty
 				}
-				if (c.store.flags(eff_ret) & (tf_void | tf_undefined | tf_any)) == 0 {
-					c.error_at_node(return_type_node, 7030)
+				if (c.store.flags(eff_ret) & tf_never) != 0 {
+					c.error_at_node(return_type_node, 2534)
+				} else if !c.type_includes_undefined_or_void(eff_ret) {
+					c.error_at_node(return_type_node, 2366)
 				}
-			} else {
-				mut ret_vals := []mem.TypeId{}
-				c.collect_return_types(body, mut ret_vals)
-				if ret_vals.len > 0 {
-					err_target := if c.sf.tree.name_of(fn_node) != mem.nil_node_id {
-						c.sf.tree.name_of(fn_node)
-					} else {
-						fn_node
-					}
-					c.error_at_node(err_target, 7030)
+			}
+		} else if c.no_implicit_returns() {
+			mut ret_vals := []mem.TypeId{}
+			c.collect_return_types(body, mut ret_vals)
+			if ret_vals.len > 0 {
+				err_target := if c.sf.tree.name_of(fn_node) != mem.nil_node_id {
+					c.sf.tree.name_of(fn_node)
+				} else {
+					fn_node
 				}
+				c.error_at_node(err_target, 7030)
 			}
 		}
 	}
+}
+
+fn (c &Checker) type_includes_undefined_or_void(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return true
+	}
+	f := c.store.flags(ty)
+	if (f & (tf_void | tf_undefined | tf_any | tf_unknown)) != 0 {
+		return true
+	}
+	if (f & tf_union) != 0 {
+		for m in c.get_union_members(ty) {
+			if (c.store.flags(m) & (tf_void | tf_undefined | tf_any | tf_unknown)) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
@@ -932,6 +984,31 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 				body := c.sf.tree.body_of(m)
 				if body != mem.nil_node_id {
 					c.check_function_body(m, body, c.sf.tree.type_of(m))
+				} else if mk == .method_declaration && !is_abstract && !is_m_abstract
+					&& !c.sf.is_declaration_file
+					&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient)
+					&& (m_mods & ast.mf_ambient) == 0 {
+					m_name := c.get_property_name_text(c.sf.tree.name_of(m))
+					mut has_impl := false
+					for m2 in members {
+						if m2 != m && c.sf.kind(m2) == .method_declaration
+							&& c.sf.tree.body_of(m2) != mem.nil_node_id {
+							m2_static := (c.sf.tree.modifier_flags_of(m2) & ast.mf_static) != 0
+							if m2_static == is_m_static
+								&& c.get_property_name_text(c.sf.tree.name_of(m2)) == m_name {
+								has_impl = true
+								break
+							}
+						}
+					}
+					if !has_impl {
+						err_node := if c.sf.tree.name_of(m) != mem.nil_node_id {
+							c.sf.tree.name_of(m)
+						} else {
+							m
+						}
+						c.error_at_node(err_node, 2391)
+					}
 				}
 			}
 			.class_static_block_declaration {
@@ -1022,7 +1099,10 @@ fn (mut c Checker) check_interface_declaration(node mem.NodeId) {
 fn (mut c Checker) check_type_alias_declaration(node mem.NodeId) {
 	ta := c.sf.tree.as_type_alias_decl(node)
 	c.check_type_parameters(ta.type_parameters)
-	if ta.type_node != mem.nil_node_id {
+	sym_id := c.get_resolved_symbol(node)
+	if sym_id != nil_global_symbol_id {
+		c.get_declared_type_of_symbol(sym_id)
+	} else if ta.type_node != mem.nil_node_id {
 		c.get_type_from_type_node(ta.type_node)
 	}
 }
@@ -1132,9 +1212,25 @@ fn (mut c Checker) check_export_declaration(node mem.NodeId) {
 
 fn (mut c Checker) check_export_assignment(node mem.NodeId) {
 	expr := c.sf.tree.expression_of(node)
-	if expr != mem.nil_node_id {
-		c.check_expression(expr)
+	if expr == mem.nil_node_id {
+		return
 	}
+	unwrapped := binder.skip_parentheses(c.sf, expr)
+	if c.sf.kind(unwrapped) == .identifier {
+		name := c.sf.tree.identifier_text(unwrapped)
+		val_sym := c.resolve_name(unwrapped, name, binder.sym_value | binder.sym_namespace | binder.sym_alias)
+		if val_sym != nil_global_symbol_id {
+			c.get_type_of_symbol(val_sym)
+			return
+		}
+		type_sym := c.resolve_name(unwrapped, name, binder.sym_type)
+		if type_sym != nil_global_symbol_id {
+			// `export = InterfaceName;` or `export default InterfaceName;` is valid type-only export
+			c.get_declared_type_of_symbol(type_sym)
+			return
+		}
+	}
+	c.check_expression(expr)
 }
 
 fn (mut c Checker) check_if_statement(node mem.NodeId) {

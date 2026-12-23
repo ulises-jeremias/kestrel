@@ -78,17 +78,18 @@ pub fn (mut rc RelationCache) free() {
 
 struct RelationState {
 mut:
-	kind          RelationKind
-	source_stack  []mem.TypeId
-	target_stack  []mem.TypeId
-	depth         int
-	expand_depth  int
-	in_cycle      bool
-	hit_limit     bool
-	error_reason  string
-	error_code    u32
-	error_args    []string
-	error_node    mem.NodeId
+	kind                RelationKind
+	source_stack        []mem.TypeId
+	target_stack        []mem.TypeId
+	depth               int
+	expand_depth        int
+	in_cycle            bool
+	hit_limit           bool
+	error_reason        string
+	error_code          u32
+	error_args          []string
+	error_node          mem.NodeId
+	error_node_override mem.NodeId
 }
 
 // ============================================================================
@@ -147,15 +148,55 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	}
 	res := c.relate_types(source, target, mut state)
 	if res == .false_ && error_node != mem.nil_node_id {
-		if state.error_code != 0 && code == 2322 {
-			c.error_at_node(error_node, state.error_code, ...state.error_args)
+		if state.error_code != 0 && (code == 2322 || state.error_code == 2353) {
+			en := if state.error_node_override != mem.nil_node_id {
+				state.error_node_override
+			} else {
+				error_node
+			}
+			c.error_at_node(en, state.error_code, ...state.error_args)
 		} else {
-			src_str := c.type_to_string(source)
+			src_err := c.get_widened_type_for_error_reporting(source, target)
+			src_str := c.type_to_string(src_err)
 			tgt_str := c.type_to_string(target)
 			c.error_at_node(error_node, code, src_str, tgt_str)
 		}
 	}
 	return res != .false_
+}
+
+fn (mut c Checker) get_widened_type_for_error_reporting(source mem.TypeId, target mem.TypeId) mem.TypeId {
+	if source == mem.nil_type_id || target == mem.nil_type_id {
+		return source
+	}
+	sd := c.store.get(source)
+	if sd.kind == .literal && (sd.object_flags & of_fresh_literal) != 0
+		&& !c.type_contains_literal_like(target) {
+		return c.store.get_widened_literal_type(source)
+	}
+	return source
+}
+
+fn (c &Checker) type_contains_literal_like(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return false
+	}
+	f := c.store.flags(ty)
+	if (f & (tf_literal | tf_enum_literal | tf_unique_es_symbol | tf_type_parameter)) != 0 {
+		return true
+	}
+	d := c.store.get(ty)
+	if d.kind == .template_literal || d.kind == .string_mapping {
+		return true
+	}
+	if (f & (tf_union | tf_intersection)) != 0 {
+		for m in c.store.type_list_slice(d.scalar0, d.scalar1) {
+			if c.type_contains_literal_like(m) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, kind RelationKind, error_node mem.NodeId, report_errors bool) bool {
@@ -179,9 +220,15 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	}
 	if res == .false_ && report_errors && error_node != mem.nil_node_id {
 		if state.error_code != 0 {
-			c.error_at_node(error_node, state.error_code, ...state.error_args)
+			en := if state.error_node_override != mem.nil_node_id {
+				state.error_node_override
+			} else {
+				error_node
+			}
+			c.error_at_node(en, state.error_code, ...state.error_args)
 		} else {
-			src_str := c.type_to_string(source)
+			src_err := c.get_widened_type_for_error_reporting(source, target)
+			src_str := c.type_to_string(src_err)
 			tgt_str := c.type_to_string(target)
 			c.error_at_node(error_node, 2322, src_str, tgt_str)
 		}
@@ -248,13 +295,19 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		return .true_
 	}
 	if (tf & tf_never) != 0 {
+		if state.kind == .comparable {
+			return .true_
+		}
 		return .false_
 	}
 	if (tf & tf_unknown) != 0 {
 		return .true_
 	}
 	if (sf & tf_unknown) != 0 {
-		return if (tf & tf_any_or_unknown) != 0 { Ternary.true_ } else { Ternary.false_ }
+		if state.kind == .comparable || (tf & tf_any_or_unknown) != 0 {
+			return .true_
+		}
+		return .false_
 	}
 
 	strict_null := c.strict_null_checks()
@@ -635,7 +688,14 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	if (sf & tf_primitive) != 0 && (tf & tf_object) != 0 {
 		boxed := c.get_apparent_type(source)
 		if boxed != source && boxed != mem.nil_type_id {
-			return c.relate_types(boxed, target, mut state)
+			saved_code := state.error_code
+			saved_args := state.error_args.clone()
+			r := c.relate_types(boxed, target, mut state)
+			if r == .false_ {
+				state.error_code = saved_code
+				state.error_args = saved_args
+			}
+			return r
 		}
 	}
 
@@ -718,6 +778,31 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		// Tuple-to-tuple relation
 		if sd.kind == .tuple && td.kind == .tuple {
 			return c.relate_tuple_types(source, target, sd, td, mut state)
+		}
+
+		// Tuple-to-Array / ReadonlyArray relation
+		if sd.kind == .tuple && c.is_array_type(target) {
+			if (sd.object_flags & of_is_readonly) != 0 && !c.is_readonly_array_type(target) {
+				return .false_
+			}
+			t_elem := c.get_element_type_of_array_type(target)
+			for se in c.store.tuple_elem_slice(sd.scalar4, sd.scalar1) {
+				if c.relate_types(se.element_type, t_elem, mut state) == .false_ {
+					return .false_
+				}
+			}
+			return .true_
+		}
+
+		// Array-to-Array / Array-to-ReadonlyArray covariance
+		if sd.kind == .type_reference && td.kind == .type_reference
+			&& c.is_array_type(source) && c.is_array_type(target) {
+			if c.is_readonly_array_type(source) && !c.is_readonly_array_type(target) {
+				return .false_
+			}
+			s_elem := c.get_element_type_of_array_type(source)
+			t_elem := c.get_element_type_of_array_type(target)
+			return c.relate_types(s_elem, t_elem, mut state)
 		}
 
 		return c.relate_structured_types(source, target, mut state)
@@ -882,6 +967,9 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				if state.error_node != mem.nil_node_id && state.error_code == 0 {
 					state.error_code = 2353
 					state.error_args = [c.atom_text(sp.name_atom), c.type_to_string(target)]
+					if sp.decl_file == c.sf.file_id && sp.decl_node != mem.nil_node_id {
+						state.error_node_override = sp.decl_node
+					}
 				}
 				return .false_
 			}
@@ -918,6 +1006,14 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					t_prop_ty = c.get_optional_type(t_prop_ty, true)
 				}
 				if c.relate_types(s_prop_ty, t_prop_ty, mut state) == .false_ {
+					if state.error_node != mem.nil_node_id && state.error_code == 0
+						&& (sd.object_flags & of_object_literal) != 0
+						&& sp.decl_file == c.sf.file_id && sp.decl_node != mem.nil_node_id {
+						s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
+						state.error_code = 2322
+						state.error_args = [c.type_to_string(s_err), c.type_to_string(t_prop_ty)]
+						state.error_node_override = sp.decl_node
+					}
 					return .false_
 				}
 				if exact_opt && tp.is_optional && !sp.is_optional {

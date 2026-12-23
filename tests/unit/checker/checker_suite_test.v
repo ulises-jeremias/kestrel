@@ -679,3 +679,195 @@ export type Fmt<T extends string> = Lowercase<Uppercase<T>>;
 	sf_ptr.free()
 	atoms.free()
 }
+
+fn test_regression_flow_call_and_type_guard_mutual_recursion() {
+	opts := strict_opts()
+	res := check_files([
+		FileSpec{
+			name: 'flow_rec.ts'
+			text: '
+interface Guarded {
+	ok: boolean;
+	isOk(): boolean;
+	assertValid(): void;
+}
+function checkChain(obj: Guarded | null, cond: boolean) {
+	if (!obj) {
+		return 0;
+	}
+	obj.assertValid();
+	if (obj.isOk() && cond) {
+		return obj.ok ? 1 : 2;
+	}
+	return 3;
+}
+function cyclicGuard(x: unknown) {
+	const isStr = (v: unknown): v is string => typeof v === "string";
+	if (isStr(x)) {
+		return x.length;
+	}
+	return 0;
+}
+export { checkChain, cyclicGuard };
+'
+		},
+	], opts)
+	assert res.diagnostics.len == 0
+}
+
+fn test_regression_cross_file_namespace_intl_merging_and_export_assignment() {
+	opts := strict_opts()
+	res := check_files([
+		FileSpec{
+			name: 'lib.es2020.intl.d.ts'
+			text: '
+declare namespace Intl {
+	type LocalesArgument = string | string[];
+	interface CollatorOptions { sensitivity?: string; }
+	type NumberFormatPartTypes = "integer" | "fraction";
+}
+'
+		},
+		FileSpec{
+			name: 'lib.es2025.intl.d.ts'
+			text: '
+declare namespace Intl {
+	interface NumberFormat {
+		format(v: number): string;
+		resolvedOptions(): { locale: LocalesArgument; part?: NumberFormatPartTypes };
+	}
+	function getCanonicalLocales(locales?: LocalesArgument, opts?: CollatorOptions): string[];
+}
+'
+		},
+		FileSpec{
+			name: 'use_intl.ts'
+			text: '
+const locs: Intl.LocalesArgument = Intl.getCanonicalLocales("en-US", { sensitivity: "base" });
+export { locs };
+'
+		},
+	], opts)
+	assert res.diagnostics.len == 0
+
+	// `export = InterfaceName;` must not emit TS2693
+	exp_res := check_files([
+		FileSpec{
+			name: 'iface_export.ts'
+			text: '
+interface c {
+	q3: number;
+}
+export = c;
+'
+		},
+	], opts)
+	assert exp_res.diagnostics.len == 0
+}
+
+fn test_regression_f_bounded_type_parameter_and_intersection_limits() {
+	opts := strict_opts()
+	res := check_files([
+		FileSpec{
+			name: 'fbound.ts'
+			text: '
+export interface Comparable<T extends Comparable<T>> {
+	compareTo(other: T): number;
+}
+export interface CyclicNode {
+	id: number;
+	next?: CyclicNode;
+}
+export type InferCyclic<T> = T extends { next?: infer U } ? U : never;
+export type Res = InferCyclic<CyclicNode>;
+
+type U1 = { a: 1 } | { a: 2 };
+type U2 = { b: 1 } | { b: 2 };
+type U3 = { c: 1 } | { c: 2 };
+type U4 = { d: 1 } | { d: 2 };
+type U5 = { e: 1 } | { e: 2 };
+type U6 = { f: 1 } | { f: 2 };
+type U7 = { g: 1 } | { g: 2 };
+type U8 = { h: 1 } | { h: 2 };
+export type BigInter = U1 & U2 & U3 & U4 & U5 & U6 & U7 & U8;
+export function take(x: BigInter) { return x; }
+'
+		},
+	], opts)
+	assert res.diagnostics.len == 0
+}
+
+fn test_regression_p1_parity_tuple_constraint_ts2366_ts2352_ts2353_ts2322_ts2391() {
+	opts := strict_opts()
+	ok := check_files([
+		FileSpec{
+			name: 'p1_ok.ts'
+			text: '
+export type BuildTuple<N extends number, Acc extends unknown[] = []> =
+	Acc["length"] extends N ? Acc : BuildTuple<N, [...Acc, unknown]>;
+export type Add<A extends number, B extends number> =
+	[...BuildTuple<A>, ...BuildTuple<B>]["length"];
+export const seven: Add<3, 4> = 7;
+
+export function asUnknown(x: number): string {
+	return x as unknown as string;
+}
+
+export function assertNum(x: unknown): asserts x is number {
+	if (typeof x !== "number") throw new Error("nope");
+}
+
+type Shape = { kind: "a"; a: number } | { kind: "b"; b: string };
+export function exhaustive(s: Shape): number {
+	switch (s.kind) {
+		case "a": return s.a;
+		case "b": return s.b.length;
+	}
+}
+
+interface IAnimal { name: string; }
+class Giraffe { name = "G"; neck = 10; }
+class Elephant { name = "E"; trunk = 5; }
+function takeAnimals(xs: IAnimal[]) { return xs.length; }
+const arr = [new Giraffe(), new Elephant()];
+export const count: number = takeAnimals(arr);
+'
+		},
+	], opts)
+	assert ok.diagnostics.len == 0
+
+	errs := check_files([
+		FileSpec{
+			name: 'p1_errs.ts'
+			text: '
+export type BuildTuple<N extends number, Acc extends unknown[] = []> =
+	Acc["length"] extends N ? Acc : BuildTuple<N, [...Acc, unknown]>;
+export type Add<A extends number, B extends number> =
+	[...BuildTuple<A>, ...BuildTuple<B>]["length"];
+export const wrongSeven: Add<3, 4> = 8;
+
+type Shape = { kind: "a"; a: number } | { kind: "b"; b: string };
+export function missingBranch(s: Shape): number {
+	switch (s.kind) {
+		case "a": return s.a;
+	}
+}
+
+interface Point { x: number; y: number; }
+function norm(p: Point) { return p.x + p.y; }
+export const badCall = norm({ x: 3, y: 4, z: 5 });
+
+export const badLit: number = "bad";
+
+export class MissingImpl {
+	foo(): void;
+}
+'
+		},
+	], opts)
+	assert errs.diagnostics.any(it.code == 2322 && it.message == "Type '8' is not assignable to type '7'.")
+	assert errs.diagnostics.any(it.code == 2366)
+	assert errs.diagnostics.any(it.code == 2353)
+	assert errs.diagnostics.any(it.code == 2322 && it.message == "Type 'string' is not assignable to type 'number'.")
+	assert errs.diagnostics.any(it.code == 2391)
+}
