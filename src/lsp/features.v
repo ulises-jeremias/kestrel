@@ -429,7 +429,16 @@ fn extract_leading_jsdoc(sf &ast.SourceFileData, decl mem.NodeId) string {
 
 // ── 1. Hover ──────────────────────────────────────────────────────────────────
 
+pub enum HoverFormat as u8 {
+	plaintext
+	markdown
+}
+
 pub fn provide_hover_json(mut snap Snapshot, file_path string, pos LspPosition, enc PositionEncoding) string {
+	return provide_hover_json_with_format(mut snap, file_path, pos, enc, .plaintext)
+}
+
+pub fn provide_hover_json_with_format(mut snap Snapshot, file_path string, pos LspPosition, enc PositionEncoding, fmt HoverFormat) string {
 	fidx := snap.file_index(file_path)
 	if fidx < 0 {
 		return 'null'
@@ -464,15 +473,20 @@ pub fn provide_hover_json(mut snap Snapshot, file_path string, pos LspPosition, 
 			doc_str = extract_leading_jsdoc(dsf, sym.declarations[0].node)
 		}
 	}
-	mut md := '```typescript\n${quick}\n```'
+	kind_str := if fmt == .markdown { 'markdown' } else { 'plaintext' }
+	mut content := if fmt == .markdown {
+		'```typescript\n${quick}\n```'
+	} else {
+		quick
+	}
 	if doc_str != '' {
-		md += '\n\n' + doc_str
+		content += '\n\n' + doc_str
 	}
 	rng := text_range_to_lsp_range(sf, trimmed_node_range(sf, target_node), enc)
 	return json_obj([
 		JsonField{'contents', json_obj([
-			JsonField{'kind', json_str('markdown')},
-			JsonField{'value', json_str(md)},
+			JsonField{'kind', json_str(kind_str)},
+			JsonField{'value', json_str(content)},
 		])},
 		JsonField{'range', rng.to_json()},
 	])
@@ -620,9 +634,6 @@ pub fn provide_definition_json(mut snap Snapshot, file_path string, pos LspPosit
 	if locs.len == 0 {
 		return 'null'
 	}
-	if locs.len == 1 {
-		return locs[0].to_json()
-	}
 	mut arr := []string{cap: locs.len}
 	for l in locs {
 		arr << l.to_json()
@@ -675,9 +686,6 @@ pub fn provide_type_definition_json(mut snap Snapshot, file_path string, pos Lsp
 	}
 	if locs.len == 0 {
 		return 'null'
-	}
-	if locs.len == 1 {
-		return locs[0].to_json()
 	}
 	mut arr := []string{cap: locs.len}
 	for l in locs {

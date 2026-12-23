@@ -100,22 +100,27 @@ fn test_lsp_inproc_all_features_and_20_edits() {
 	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"${b_uri}","languageId":"typescript","version":1,"text":${lsp.json_str(b_text)}}}}')
 	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"${c_uri}","languageId":"typescript","version":1,"text":${lsp.json_str(c_text)}}}}')
 
-	// 4. Hover on `greet` in b.ts (line 2, col 28)
+	// 4. Hover on `greet` in b.ts (line 2, col 28) -> defaults to plaintext when markdown not requested
 	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"${b_uri}"},"position":{"line":2,"character":28}}}')
 	hover_resp := lsp_recv_until_id(mut cli_tr, 3, mut notifs)
 	assert !hover_resp.has_error
+	hover_contents := hover_resp.result.get('contents') or { tsmod.JsonValue{} }
+	assert (hover_contents.get('kind') or { tsmod.JsonValue{} }).as_string() == 'plaintext'
 	hover_str := lsp.json_value_to_string(hover_resp.result)
 	assert hover_str.contains('greet')
 	assert hover_str.contains('string')
 
-	// 5. Definition & TypeDefinition on `greet` / `u`
+	// 5. Definition & TypeDefinition on `greet` / `u` -> returns Location[] matching tsgo
 	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"${b_uri}"},"position":{"line":2,"character":28}}}')
 	def_resp := lsp_recv_until_id(mut cli_tr, 4, mut notifs)
+	assert def_resp.result.kind == .array_kind
+	assert def_resp.result.elements.len == 1
 	def_str := lsp.json_value_to_string(def_resp.result)
 	assert def_str.contains('a.ts')
 
 	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","id":5,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"${b_uri}"},"position":{"line":2,"character":33}}}')
 	tdef_resp := lsp_recv_until_id(mut cli_tr, 5, mut notifs)
+	assert tdef_resp.result.kind == .array_kind
 	tdef_str := lsp.json_value_to_string(tdef_resp.result)
 	assert tdef_str.contains('a.ts')
 
@@ -226,6 +231,40 @@ fn test_lsp_exit_without_shutdown_returns_1() {
 	cli_tr.close()
 	exit_code_1 := th.wait()
 	assert exit_code_1 == 1
+}
+
+fn test_lsp_hover_markdown_negotiation() {
+	tmp := make_temp_dir('hover_md')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	a_path := fs.combine_paths(tmp, 'a.ts')
+	a_text := 'export const count: number = 7;\n'
+	os.write_file(a_path, a_text) or { panic(err) }
+	a_uri := lsp.path_to_uri(a_path)
+
+	mut srv_tr, mut cli_tr := lsp.new_memory_duplex()
+	th := spawn fn [mut srv_tr, tmp] () int {
+		return lsp.run_lsp_with_transport(mut srv_tr, fs.new_os_fs(), lsp.LspRunOptions{
+			current_dir: tmp
+		})
+	}()
+	mut notifs := []lsp.RpcMessage{}
+	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}}}')
+	_ = lsp_recv_until_id(mut cli_tr, 1, mut notifs)
+	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","method":"initialized","params":{}}')
+	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":${lsp.json_str(a_uri)},"languageId":"typescript","version":1,"text":${lsp.json_str(a_text)}}}}')
+	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":${lsp.json_str(a_uri)}},"position":{"line":0,"character":13}}}')
+	hr := lsp_recv_until_id(mut cli_tr, 2, mut notifs)
+	hc := hr.result.get('contents') or { tsmod.JsonValue{} }
+	assert (hc.get('kind') or { tsmod.JsonValue{} }).as_string() == 'markdown'
+	assert (hc.get('value') or { tsmod.JsonValue{} }).as_string().contains('```typescript')
+	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","id":3,"method":"shutdown"}')
+	_ = lsp_recv_until_id(mut cli_tr, 3, mut notifs)
+	lsp_send(mut cli_tr, '{"jsonrpc":"2.0","method":"exit"}')
+	cli_tr.close()
+	exit_md := th.wait()
+	assert exit_md == 0
 }
 
 fn test_api_msgpack_and_async_and_callbackfs_and_pipe() {

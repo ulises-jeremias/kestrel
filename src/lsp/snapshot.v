@@ -217,6 +217,10 @@ pub fn (mut s Snapshot) free() {
 			s.prog.emitted_files.free()
 		}
 		s.prog.free()
+		unsafe {
+			s.prog.files.free()
+			s.prog.bound_files.free()
+		}
 		s.prog = unsafe { nil }
 	}
 	unsafe {
@@ -224,9 +228,7 @@ pub fn (mut s Snapshot) free() {
 		s.file_diags.free()
 	}
 	$if !gc_none ? {
-		if s.id % 20 == 0 {
-			gc_collect()
-		}
+		gc_collect()
 	}
 }
 
@@ -240,6 +242,7 @@ pub mut:
 	current_dir       string
 	lib_dir           string
 	encoding          PositionEncoding = .utf16
+	hover_format      HoverFormat      = .plaintext
 	open_docs         map[string]OpenDocument // canonical path -> OpenDocument
 	open_configs      []string                // explicit project config paths (tsconfig.json)
 	default_options   tsmod.CompilerOptions
