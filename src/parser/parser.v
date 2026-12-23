@@ -705,8 +705,7 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 			p.is_start_of_class_member()
 		}
 		.enum_members {
-			p.token == .identifier || p.token == .string_literal || p.token == .computed_property_name
-				|| p.token == .open_bracket_token || ast.is_keyword_kind(p.token)
+			p.is_start_of_property_name()
 		}
 		.variable_declarations {
 			p.is_identifier() || p.token == .open_brace_token || p.token == .open_bracket_token

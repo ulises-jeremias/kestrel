@@ -766,6 +766,12 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				return s.scan_identifier_with_escape()
 			}
 			else {
+				if b == 0 {
+					s.err(1127, s.state.pos, 1) // Invalid character.
+					s.state.pos = s.end
+					s.state.token = .end_of_file
+					return .end_of_file
+				}
 				if b < 0x80 {
 					s.err(1127, s.state.pos, 1) // Invalid character.
 					s.state.pos++
@@ -922,6 +928,11 @@ fn (mut s Scanner) scan_identifier_with_escape_from(start int, escape_pos int) a
 						return .unknown
 					}
 					break
+				}
+				if i + 2 < s.end && s.buf[i + 2] == `{` {
+					s.state.token_flags |= ast.tok_extended_unicode_escape
+				} else {
+					s.state.token_flags |= ast.tok_unicode_escape
 				}
 				append_utf8(mut out, cp)
 				i = next_i

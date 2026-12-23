@@ -384,7 +384,10 @@ fn (mut p Parser) parse_empty_statement() mem.NodeId {
 fn (mut p Parser) parse_block(is_fn_body bool) mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()
-	p.parse_expected(.open_brace_token)
+	if !p.parse_expected(.open_brace_token) {
+		return p.finish_node_with_end(p.factory.new_block(mem.empty_node_list_id, false, pos, pos,
+			ast.nf_none), pos, pos)
+	}
 	saved_yield := p.context_flags
 	if is_fn_body {
 		// Wait: caller sets yield/await context for function bodies
@@ -1087,7 +1090,10 @@ fn (mut p Parser) parse_accessor_declaration(pos i32, mods mem.NodeListId, kind 
 	tparams := p.parse_type_parameters()
 	params := p.parse_parameter_list()
 	ret_type := p.parse_return_type(.colon_token)
-	body := p.parse_function_body(false, false, true)
+	mflags := p.tree.list_modifier_flags(mods)
+	allow_missing := p.in_context(ast.nf_ambient)
+		|| (mflags & (ast.mf_ambient | ast.mf_abstract)) != 0
+	body := p.parse_function_body(false, false, allow_missing)
 	id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
