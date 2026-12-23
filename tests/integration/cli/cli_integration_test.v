@@ -91,13 +91,16 @@ fn test_cli_version_help_init_and_show_config() {
 	assert out_show.contains('"module": "esnext"')
 	assert out_show.contains('"files"')
 
-	// --lsp & --api stubs exit 3
-	c_lsp, _, err_lsp := run_cli_mem(['kestrel', '--lsp', '--stdio'], tmp)
+	// --lsp & --api CLI validation (exit 3 on invalid combinations/unknown callbacks)
+	c_lsp, _, err_lsp := run_cli_mem(['kestrel', '--lsp'], tmp)
 	assert c_lsp == 3
-	assert err_lsp.contains('--lsp')
-	c_api, _, err_api := run_cli_mem(['kestrel', '--api'], tmp)
+	assert err_lsp.contains('--stdio')
+	c_both, _, err_both := run_cli_mem(['kestrel', '--lsp', '--api'], tmp)
+	assert c_both == 3
+	assert err_both.contains('cannot be used together')
+	c_api, _, err_api := run_cli_mem(['kestrel', '--api', '--callbacks', 'bogus'], tmp)
 	assert c_api == 3
-	assert err_api.contains('--api')
+	assert err_api.contains('unknown callback')
 
 	// -b not first -> TS6369
 	c_bad_b, out_bad_b, _ := run_cli_mem(['kestrel', '--noEmit', '-b'], tmp)
@@ -308,8 +311,14 @@ fn test_cli_binary_subprocess_execution() {
 	assert res.exit_code == 0
 	assert res.output.trim_space() == 'Version 7.2.0-kestrel'
 
-	res_lsp := os.exec([bin_path, '--lsp', '--stdio'])
-	assert res_lsp.exit_code == 3
+	res_lsp_bad := os.exec([bin_path, '--lsp'])
+	assert res_lsp_bad.exit_code == 3
+
+	res_lsp_eof := os.exec(['sh', '-c', 'exec "$1" --lsp --stdio </dev/null', '_', bin_path])
+	assert res_lsp_eof.exit_code == 0
+
+	res_api_eof := os.exec(['sh', '-c', 'exec "$1" --api --async </dev/null', '_', bin_path])
+	assert res_api_eof.exit_code == 0
 }
 
 fn test_cli_ts5108_ts5102_rootdir_ts5011_exit_codes_and_skip_lib_check() {
