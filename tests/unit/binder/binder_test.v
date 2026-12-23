@@ -388,3 +388,110 @@ class StrictClass {
 	mut sf_mut := sf
 	sf_mut.free()
 }
+
+fn test_nested_global_in_ambient_module_and_module_augmentations() {
+	// 1. Bare `global { ... }` nested inside ambient module declarations (`@types/node` pattern)
+	node_dts := '
+declare module "node:buffer" {
+	import { BinaryLike } from "node:crypto";
+	export type WithImplicit = BinaryLike;
+	global {
+		namespace NodeJS {
+			export { BufferEncoding };
+		}
+		type BufferEncoding = "utf8" | "ascii";
+		interface Buffer {
+			length: number;
+		}
+		var Buffer: { new (str: string): Buffer };
+	}
+}
+declare module "node:module" {
+	export class Module {}
+	global {
+		var __dirname: string;
+		var require: (id: string) => any;
+	}
+}
+declare module "pkg-with-namespace-global" {
+	namespace global {
+		export const notGlobalAug: number;
+	}
+}
+'
+	sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'node_like.d.ts'
+		path: '/node_like.d.ts'
+	}, node_dts, .ts)
+	assert sf1.parse_diagnostics.len == 0
+	mut bf1 := binder.bind_source_file(&sf1, mod.CompilerOptions{})
+	assert bf1.bind_diagnostics.len == 0
+	assert !bf1.is_external_module()
+	assert bf1.ambient_modules.len == 3
+	assert bf1.module_augmentations.len == 2
+
+	mut found_buffer := false
+	mut found_dirname := false
+	for aug_node in bf1.module_augmentations {
+		assert binder.is_global_scope_augmentation(&sf1, aug_node)
+		gs := bf1.symbol_of(aug_node)
+		assert gs != mem.nil_symbol_id
+		assert bf1.symbol_name(gs) == binder.internal_symbol_name_global
+		if bf1.lookup_export(gs, 'Buffer') != mem.nil_symbol_id {
+			found_buffer = true
+			assert bf1.lookup_export(gs, 'BufferEncoding') != mem.nil_symbol_id
+			assert bf1.lookup_export(gs, 'NodeJS') != mem.nil_symbol_id
+		}
+		if bf1.lookup_export(gs, '__dirname') != mem.nil_symbol_id {
+			found_dirname = true
+			assert bf1.lookup_export(gs, 'require') != mem.nil_symbol_id
+		}
+	}
+	assert found_buffer
+	assert found_dirname
+
+	// `namespace global` must NOT be treated as a global scope augmentation
+	pkg_sym := bf1.ambient_modules[2].symbol
+	pkg_global := bf1.lookup_local(bf1.ambient_modules[2].node, 'global')
+	pkg_global_exp := bf1.lookup_export(pkg_sym, 'global')
+	assert pkg_sym != mem.nil_symbol_id
+	assert pkg_global != mem.nil_symbol_id
+	assert pkg_global_exp != mem.nil_symbol_id
+	assert bf1.symbol_name(pkg_global) == 'global'
+	assert bf1.get_symbol(pkg_global).export_symbol == pkg_global_exp
+	assert bf1.lookup_export(pkg_global_exp, 'notGlobalAug') != mem.nil_symbol_id
+
+	// 2. `@types/express` UMD pattern: `export = e; declare namespace e`
+	express_dts := '
+import * as core from "express-serve-static-core";
+declare function e(): core.Express;
+declare namespace e {
+	export type Request = core.Request;
+	export interface Application {}
+}
+export = e;
+'
+	sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'express.d.ts'
+		path: '/express.d.ts'
+	}, express_dts, .ts)
+	assert sf2.parse_diagnostics.len == 0
+	mut bf2 := binder.bind_source_file(&sf2, mod.CompilerOptions{})
+	assert bf2.bind_diagnostics.len == 0
+	assert bf2.is_external_module()
+	eq_sym := bf2.lookup_export(bf2.symbol, 'export=')
+	e_sym := bf2.lookup_local(sf2.root, 'e')
+	assert eq_sym != mem.nil_symbol_id
+	assert (bf2.get_symbol(eq_sym).flags & binder.sym_alias) != 0
+	assert e_sym != mem.nil_symbol_id
+	assert (bf2.get_symbol(e_sym).flags & (binder.sym_function | binder.sym_namespace_module)) != 0
+	assert bf2.lookup_export(e_sym, 'Request') != mem.nil_symbol_id
+	assert bf2.lookup_export(e_sym, 'Application') != mem.nil_symbol_id
+
+	bf1.free()
+	bf2.free()
+	mut sf1_mut := sf1
+	mut sf2_mut := sf2
+	sf1_mut.free()
+	sf2_mut.free()
+}
