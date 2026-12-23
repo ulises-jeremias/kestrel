@@ -24,7 +24,6 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 	if contextual != mem.nil_type_id {
 		c.contextual_type_stack.delete(u32(node))
 	}
-	c.node_types[node_key(c.sf.file_id, node)] = ty
 	return ty
 }
 
@@ -1127,7 +1126,6 @@ fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.Typ
 					sd.resolved_ret_type = eff_ret
 					final_sig := c.store.alloc_signature(sd)
 					fty := c.create_function_type_from_sig(final_sig)
-					c.node_types[node_key(c.sf.file_id, an)] = fty
 					ret_ty = fty
 				}
 				return ret_ty

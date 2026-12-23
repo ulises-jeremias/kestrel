@@ -59,7 +59,6 @@ pub fn (mut r SharedRules) note_limit() {
 	r.cycle_seq++
 	if r.enabled && r.track_limits {
 		r.saw_limit = true
-		r.needs_recheck = true
 	}
 }
 

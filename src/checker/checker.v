@@ -64,6 +64,9 @@ pub mut:
 	cyclic_return_hit     map[GlobalSymbolId]bool
 	active_fn_expr_nodes  []u64
 	cyclic_fn_expr_hit    map[u64]bool
+	rel_scratch           RelationState
+	in_rel_scratch        bool
+	rel_write_count       u64
 	instantiation_depth   int
 	alias_expand_depth    int
 	current_inst_count    int
@@ -121,6 +124,21 @@ pub fn (mut c Checker) free() {
 		for i in 0 .. 5 {
 			c.relations[i].free()
 		}
+	}
+	unsafe {
+		c.node_types.free()
+		c.symbol_links.free()
+		c.node_checks.free()
+		c.instantiation_cache.free()
+		c.sig_inst_cache.free()
+		c.object_has_tp_cache.free()
+		c.evaluated_mapped_types.free()
+		c.alias_inst_cache.free()
+		c.flow_ref_cache.free()
+		c.rel_scratch.source_stack.free()
+		c.rel_scratch.target_stack.free()
+		c.rel_scratch.maybe_keys.free()
+		c.rel_scratch.maybe_set.free()
 	}
 }
 
@@ -1667,5 +1685,4 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 			stdatomic.compare_and_swap_u64(&c.shared_sym_types.resolved_types[sym_id], 0, u64(ty))
 		}
 	}
-	c.node_types[node_key(c.sf.file_id, name_node)] = ty
 }

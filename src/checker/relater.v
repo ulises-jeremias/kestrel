@@ -76,14 +76,25 @@ pub fn (mut rc RelationCache) free() {
 	}
 }
 
+const ef_none = u8(0)
+const ef_source = u8(1)
+const ef_target = u8(2)
+const ef_both = u8(3)
+const default_relation_budget = 25000
+const max_relation_cache_entries = u64(250000)
+const tf_cacheable_rel = tf_structured_type | tf_conditional | tf_indexed_access
+
 struct RelationState {
 mut:
 	kind                RelationKind
 	source_stack        []mem.TypeId
 	target_stack        []mem.TypeId
+	maybe_keys          []u64
+	maybe_set           map[u64]bool
 	depth               int
 	expand_depth        int
-	in_cycle            bool
+	expanding_flags     u8
+	relation_count      int = default_relation_budget
 	hit_limit           bool
 	error_reason        string
 	error_code          u32
@@ -91,6 +102,177 @@ mut:
 	error_node          mem.NodeId
 	error_node_override mem.NodeId
 	in_signature        bool
+}
+
+@[inline]
+fn (s &RelationState) has_maybe_key(k u64) bool {
+	if s.maybe_set.len > 0 {
+		return k in s.maybe_set
+	}
+	for mk in s.maybe_keys {
+		if mk == k {
+			return true
+		}
+	}
+	return false
+}
+
+@[inline]
+fn (mut s RelationState) push_maybe_key(k u64) {
+	s.maybe_keys << k
+	if s.maybe_set.len > 0 {
+		s.maybe_set[k] = true
+	} else if s.maybe_keys.len > 24 {
+		for mk in s.maybe_keys {
+			s.maybe_set[mk] = true
+		}
+	}
+}
+
+fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId) {
+	s.kind = kind
+	s.source_stack.clear()
+	s.target_stack.clear()
+	s.maybe_keys.clear()
+	if s.maybe_set.len > 0 {
+		s.maybe_set.clear()
+	}
+	s.depth = 0
+	s.expand_depth = 0
+	s.expanding_flags = ef_none
+	s.relation_count = default_relation_budget
+	s.hit_limit = false
+	s.error_reason = ''
+	s.error_code = 0
+	s.error_args.clear()
+	s.error_node = error_node
+	s.error_node_override = mem.nil_node_id
+	s.in_signature = false
+}
+
+fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, mut c Checker, cache_idx int) {
+	can_cache := mark_succeeded && !s.hit_limit && s.depth <= 12
+		&& c.rel_write_count < max_relation_cache_entries
+	for i := maybe_start; i < s.maybe_keys.len; i++ {
+		mk := s.maybe_keys[i]
+		if s.maybe_set.len > 0 {
+			s.maybe_set.delete(mk)
+		}
+		if can_cache && c.rel_write_count < max_relation_cache_entries {
+			ms := mem.TypeId(u32(mk >> 32))
+			mt := mem.TypeId(u32(mk))
+			if (c.store.flags(ms) & tf_cacheable_rel) != 0
+				&& (c.store.flags(mt) & tf_cacheable_rel) != 0 {
+				c.relations[cache_idx].set(ms, mt, .true_)
+				c.rel_write_count++
+				s.relation_count--
+			}
+		}
+	}
+	s.maybe_keys.trim(maybe_start)
+}
+
+fn (c &Checker) recursion_identity_target(ty mem.TypeId) mem.TypeId {
+	mut cur := ty
+	for _ in 0 .. 8 {
+		if cur == mem.nil_type_id {
+			break
+		}
+		d := c.store.get(cur)
+		if (d.flags & tf_indexed_access) != 0 && d.type0 != mem.nil_type_id {
+			cur = d.type0
+			continue
+		}
+		if (d.object_flags & (of_instantiated | of_mapped)) == (of_instantiated | of_mapped)
+			&& d.type2 != mem.nil_type_id {
+			td := c.store.get(d.type2)
+			if td.symbol != nil_global_symbol_id || (td.flags & tf_intersection) != 0 {
+				cur = d.type2
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
+fn (c &Checker) recursion_identity_from_target(t mem.TypeId) u64 {
+	if t == mem.nil_type_id {
+		return 0
+	}
+	d := c.store.get(t)
+	if (d.flags & tf_object) != 0 && (d.object_flags & (of_object_literal | of_array_literal)) == 0 {
+		if d.symbol != nil_global_symbol_id && (d.object_flags & of_anonymous) == 0 {
+			return (u64(1) << 56) | u64(d.symbol)
+		}
+		if (d.object_flags & (of_tuple | of_reference)) != 0 && d.type0 != mem.nil_type_id {
+			return (u64(2) << 56) | u64(u32(d.type0))
+		}
+	}
+	if (d.flags & tf_type_parameter) != 0 && d.symbol != nil_global_symbol_id {
+		return (u64(1) << 56) | u64(d.symbol)
+	}
+	if (d.flags & tf_conditional) != 0 && d.scalar0 != 0 {
+		return (u64(3) << 56) | u64(d.scalar0)
+	}
+	return 0
+}
+
+fn (c &Checker) has_matching_recursion_identity(ty mem.TypeId, identity u64) bool {
+	if identity == 0 {
+		return false
+	}
+	target := c.recursion_identity_target(ty)
+	if target == mem.nil_type_id {
+		return false
+	}
+	d := c.store.get(target)
+	if (d.flags & tf_intersection) != 0 {
+		for i in 0 .. d.scalar1 {
+			if c.has_matching_recursion_identity(c.store.type_list_at(d.scalar0 + i), identity) {
+				return true
+			}
+		}
+		return false
+	}
+	return c.recursion_identity_from_target(target) == identity
+}
+
+fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, max_depth int) bool {
+	if stack.len < max_depth || ty == mem.nil_type_id {
+		return false
+	}
+	target := c.recursion_identity_target(ty)
+	if target == mem.nil_type_id {
+		return false
+	}
+	d := c.store.get(target)
+	if (d.flags & tf_intersection) != 0 {
+		for i in 0 .. d.scalar1 {
+			if c.is_deeply_nested_type(c.store.type_list_at(d.scalar0 + i), stack, max_depth) {
+				return true
+			}
+		}
+		return false
+	}
+	identity := c.recursion_identity_from_target(target)
+	if identity == 0 {
+		return false
+	}
+	mut count := 0
+	mut last_id := u32(0)
+	for st_ty in stack {
+		if c.has_matching_recursion_identity(st_ty, identity) {
+			if u32(st_ty) >= last_id {
+				count++
+				if count >= max_depth {
+					return true
+				}
+			}
+			last_id = u32(st_ty)
+		}
+	}
+	return false
 }
 
 // ============================================================================
@@ -143,19 +325,87 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	if source == target {
 		return true
 	}
-	mut state := RelationState{
-		kind: .assignable
-		error_node: error_node
+	mut fast_res := Ternary.false_
+	mut fast_hit_limit := false
+	if !c.in_rel_scratch {
+		c.in_rel_scratch = true
+		c.rel_scratch.reset_for_call(.assignable, mem.nil_node_id)
+		fast_res = c.relate_types(source, target, mut c.rel_scratch)
+		fast_hit_limit = c.rel_scratch.hit_limit
+		c.in_rel_scratch = false
+	} else {
+		mut fast_state := RelationState{
+			kind: .assignable
+			error_node: mem.nil_node_id
+			relation_count: default_relation_budget
+		}
+		fast_res = c.relate_types(source, target, mut fast_state)
+		fast_hit_limit = fast_state.hit_limit
 	}
-	res := c.relate_types(source, target, mut state)
-	if res == .false_ && error_node != mem.nil_node_id {
-		if state.error_code != 0 && (code == 2322 || state.error_code == 2353) {
-			en := if state.error_node_override != mem.nil_node_id {
-				state.error_node_override
+	if fast_hit_limit {
+		c.rules.note_limit()
+		if error_node != mem.nil_node_id {
+			c.error_at_node(error_node, 2589)
+		}
+		return false
+	}
+	if fast_res != .false_ {
+		return true
+	}
+	if error_node == mem.nil_node_id {
+		return false
+	}
+	sd_u := c.store.get(source)
+	td_u := c.store.get(target)
+	if ((sd_u.flags & tf_union) != 0 && sd_u.scalar1 > 4)
+		|| ((td_u.flags & tf_union) != 0 && td_u.scalar1 > 4) {
+		src_err := c.get_widened_type_for_error_reporting(source, target)
+		src_str := c.type_to_string(src_err)
+		tgt_str := c.type_to_string(target)
+		c.error_at_node(error_node, code, src_str, tgt_str)
+		return false
+	}
+	mut res := Ternary.false_
+	mut state_hit_limit := false
+	mut err_code := u32(0)
+	mut err_override := mem.nil_node_id
+	mut err_args := []string{}
+	if !c.in_rel_scratch {
+		c.in_rel_scratch = true
+		c.rel_scratch.reset_for_call(.assignable, error_node)
+		res = c.relate_types(source, target, mut c.rel_scratch)
+		state_hit_limit = c.rel_scratch.hit_limit
+		err_code = c.rel_scratch.error_code
+		err_override = c.rel_scratch.error_node_override
+		if res == .false_ && c.rel_scratch.error_args.len > 0 {
+			err_args = c.rel_scratch.error_args.clone()
+		}
+		c.in_rel_scratch = false
+	} else {
+		mut state := RelationState{
+			kind: .assignable
+			error_node: error_node
+			relation_count: default_relation_budget
+		}
+		res = c.relate_types(source, target, mut state)
+		state_hit_limit = state.hit_limit
+		err_code = state.error_code
+		err_override = state.error_node_override
+		err_args = state.error_args
+	}
+	if state_hit_limit {
+		c.rules.note_limit()
+		c.error_at_node(error_node, 2589)
+		return false
+	}
+	if res == .false_ {
+		if err_code != 0 && (code == 2322 || err_code == 2353) {
+			en := if err_override != mem.nil_node_id {
+				err_override
 			} else {
 				error_node
 			}
-			c.error_at_node(en, state.error_code, ...state.error_args)
+			c.error_at_node(en, err_code, ...err_args)
 		} else {
 			src_err := c.get_widened_type_for_error_reporting(source, target)
 			src_str := c.type_to_string(src_err)
@@ -222,12 +472,24 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	if source == target {
 		return true
 	}
-	mut fast_state := RelationState{
-		kind: kind
-		error_node: mem.nil_node_id
+	mut fast_res := Ternary.false_
+	mut fast_hit_limit := false
+	if !c.in_rel_scratch {
+		c.in_rel_scratch = true
+		c.rel_scratch.reset_for_call(kind, mem.nil_node_id)
+		fast_res = c.relate_types(source, target, mut c.rel_scratch)
+		fast_hit_limit = c.rel_scratch.hit_limit
+		c.in_rel_scratch = false
+	} else {
+		mut fast_state := RelationState{
+			kind: kind
+			error_node: mem.nil_node_id
+			relation_count: default_relation_budget
+		}
+		fast_res = c.relate_types(source, target, mut fast_state)
+		fast_hit_limit = fast_state.hit_limit
 	}
-	fast_res := c.relate_types(source, target, mut fast_state)
-	if fast_state.hit_limit {
+	if fast_hit_limit {
 		c.rules.note_limit()
 		if report_errors && error_node != mem.nil_node_id {
 			c.error_at_node(error_node, 2589)
@@ -240,24 +502,57 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	if !report_errors || error_node == mem.nil_node_id {
 		return false
 	}
-	mut state := RelationState{
-		kind: kind
-		error_node: error_node
+	sd_u := c.store.get(source)
+	td_u := c.store.get(target)
+	if ((sd_u.flags & tf_union) != 0 && sd_u.scalar1 > 4)
+		|| ((td_u.flags & tf_union) != 0 && td_u.scalar1 > 4) {
+		src_err := c.get_widened_type_for_error_reporting(source, target)
+		src_str := c.type_to_string(src_err)
+		tgt_str := c.type_to_string(target)
+		c.error_at_node(error_node, 2322, src_str, tgt_str)
+		return false
 	}
-	res := c.relate_types(source, target, mut state)
-	if state.hit_limit {
+	mut res := Ternary.false_
+	mut state_hit_limit := false
+	mut err_code := u32(0)
+	mut err_override := mem.nil_node_id
+	mut err_args := []string{}
+	if !c.in_rel_scratch {
+		c.in_rel_scratch = true
+		c.rel_scratch.reset_for_call(kind, error_node)
+		res = c.relate_types(source, target, mut c.rel_scratch)
+		state_hit_limit = c.rel_scratch.hit_limit
+		err_code = c.rel_scratch.error_code
+		err_override = c.rel_scratch.error_node_override
+		if res == .false_ && c.rel_scratch.error_args.len > 0 {
+			err_args = c.rel_scratch.error_args.clone()
+		}
+		c.in_rel_scratch = false
+	} else {
+		mut state := RelationState{
+			kind: kind
+			error_node: error_node
+			relation_count: default_relation_budget
+		}
+		res = c.relate_types(source, target, mut state)
+		state_hit_limit = state.hit_limit
+		err_code = state.error_code
+		err_override = state.error_node_override
+		err_args = state.error_args
+	}
+	if state_hit_limit {
 		c.rules.note_limit()
 		c.error_at_node(error_node, 2589)
 		return false
 	}
 	if res == .false_ {
-		if state.error_code != 0 {
-			en := if state.error_node_override != mem.nil_node_id {
-				state.error_node_override
+		if err_code != 0 {
+			en := if err_override != mem.nil_node_id {
+				err_override
 			} else {
 				error_node
 			}
-			c.error_at_node(en, state.error_code, ...state.error_args)
+			c.error_at_node(en, err_code, ...err_args)
 		} else {
 			src_err := c.get_widened_type_for_error_reporting(source, target)
 			src_str := c.type_to_string(src_err)
@@ -367,6 +662,12 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		}
 	}
 
+	// Non-structured primitives/literals/enums cannot cycle or recurse deeply: skip cache & stack overhead
+	if (sd.flags & tf_structured_or_instantiable) == 0
+		&& (td.flags & tf_structured_or_instantiable) == 0 {
+		return c.relate_types_worker(source, target, sd, td, mut state)
+	}
+
 	// Check cache: positive (.true_) hits skip checking even when error_node != nil;
 	// negative (.false_) hits skip re-checking whenever error details aren't needed.
 	cache_idx := int(state.kind)
@@ -375,33 +676,61 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		return cached
 	}
 
-	// Depth & cycle guards
-	if state.depth >= max_relation_depth {
+	if state.relation_count <= 0 {
 		state.hit_limit = true
 		return .false_
 	}
-	for i in 0 .. state.source_stack.len {
-		if state.source_stack[i] == source && state.target_stack[i] == target {
-			state.in_cycle = true
-			c.rules.note_cycle()
-			return .maybe
-		}
+	state.relation_count--
+
+	// Cycle & depth guards (TS7 maybeKeys + isDeeplyNestedType + expandingFlags)
+	pair_k := (u64(u32(source)) << 32) | u64(u32(target))
+	if state.has_maybe_key(pair_k) {
+		c.rules.note_cycle()
+		return .maybe
+	}
+	if state.depth >= max_relation_depth {
+		return .maybe
 	}
 
-	saved_in_cycle := state.in_cycle
-	state.in_cycle = false
+	maybe_start := state.maybe_keys.len
+	state.push_maybe_key(pair_k)
+	saved_expanding := state.expanding_flags
 	state.depth++
 	state.source_stack << source
 	state.target_stack << target
-	res := c.relate_types_worker(source, target, sd, td, mut state)
+	if (state.expanding_flags & ef_source) == 0
+		&& c.is_deeply_nested_type(source, state.source_stack, 3) {
+		state.expanding_flags |= ef_source
+	}
+	if (state.expanding_flags & ef_target) == 0
+		&& c.is_deeply_nested_type(target, state.target_stack, 3) {
+		state.expanding_flags |= ef_target
+	}
+
+	res := if state.expanding_flags == ef_both {
+		Ternary.maybe
+	} else {
+		c.relate_types_worker(source, target, sd, td, mut state)
+	}
 	state.source_stack.pop()
 	state.target_stack.pop()
 	state.depth--
+	state.expanding_flags = saved_expanding
 
-	if res != .maybe && !state.in_cycle && !state.hit_limit && state.error_node == mem.nil_node_id {
-		c.relations[cache_idx].set(source, target, res)
+	if res != .false_ {
+		if res == .true_ || state.depth == 0 {
+			state.reset_maybe_stack(maybe_start, true, mut c, cache_idx)
+		}
+	} else {
+		if !state.hit_limit && state.depth <= 12 && (sd.flags & tf_cacheable_rel) != 0
+			&& (td.flags & tf_cacheable_rel) != 0
+			&& c.rel_write_count < max_relation_cache_entries {
+			c.relations[cache_idx].set(source, target, .false_)
+			c.rel_write_count++
+		}
+		state.relation_count--
+		state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
 	}
-	state.in_cycle = saved_in_cycle || state.in_cycle
 	return res
 }
 
@@ -424,14 +753,14 @@ fn (mut c Checker) relate_identical(source mem.TypeId, target mem.TypeId, sd &Ty
 		return .false_
 	}
 	if sd.kind == .union && td.kind == .union {
-		sm := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-		tm := c.store.type_list_slice(td.scalar0, td.scalar1)
-		if sm.len != tm.len {
+		if sd.scalar1 != td.scalar1 {
 			return .false_
 		}
-		for s_elem in sm {
+		for si in 0 .. sd.scalar1 {
+			s_elem := c.store.type_list_at(sd.scalar0 + si)
 			mut found := false
-			for t_elem in tm {
+			for ti in 0 .. td.scalar1 {
+				t_elem := c.store.type_list_at(td.scalar0 + ti)
 				if c.relate_types(s_elem, t_elem, mut state) != .false_ {
 					found = true
 					break
@@ -444,14 +773,14 @@ fn (mut c Checker) relate_identical(source mem.TypeId, target mem.TypeId, sd &Ty
 		return .true_
 	}
 	if sd.kind == .intersection && td.kind == .intersection {
-		sm := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-		tm := c.store.type_list_slice(td.scalar0, td.scalar1)
-		if sm.len != tm.len {
+		if sd.scalar1 != td.scalar1 {
 			return .false_
 		}
-		for s_elem in sm {
+		for si in 0 .. sd.scalar1 {
+			s_elem := c.store.type_list_at(sd.scalar0 + si)
 			mut found := false
-			for t_elem in tm {
+			for ti in 0 .. td.scalar1 {
+				t_elem := c.store.type_list_at(td.scalar0 + ti)
 				if c.relate_types(s_elem, t_elem, mut state) != .false_ {
 					found = true
 					break
@@ -1222,26 +1551,26 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 	}
 
 	mut eff_ssig := *ssig
-	s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
-	t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
 
 	// Instantiate generic source signature with target's type params or inferred from target signature
-	if s_tp.len > 0 {
-		if t_tp.len == s_tp.len {
+	if ssig.type_params_len > 0 {
+		s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
+		if tsig.type_params_len == ssig.type_params_len {
+			t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
 			mapper := c.store.create_type_mapper(s_tp, t_tp)
 			inst := c.instantiate_signature(source_id, mapper)
 			eff_ssig = *c.store.get_sig(inst)
-		} else if t_tp.len == 0 {
-			raw_s_params := c.store.sig_param_slice(ssig.params_start, ssig.params_len)
-			raw_t_params := c.store.sig_param_slice(tsig.params_start, tsig.params_len)
+		} else if tsig.type_params_len == 0 {
 			mut s_ctx := c.create_inference_context(s_tp)
-			np := if raw_s_params.len < raw_t_params.len {
-				raw_s_params.len
+			np := if ssig.params_len < tsig.params_len {
+				ssig.params_len
 			} else {
-				raw_t_params.len
+				tsig.params_len
 			}
 			for i in 0 .. np {
-				c.infer_types(mut s_ctx, raw_t_params[i].param_type, raw_s_params[i].param_type,
+				sp0 := c.store.sig_param_at(ssig.params_start + i)
+				tp0 := c.store.sig_param_at(tsig.params_start + i)
+				c.infer_types(mut s_ctx, tp0.param_type, sp0.param_type,
 					false, 0)
 			}
 			if ssig.resolved_ret_type != mem.nil_type_id && tsig.resolved_ret_type != mem.nil_type_id {
@@ -1269,24 +1598,21 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 	was_in_sig := state.in_signature
 	state.in_signature = true
 
-	s_params := c.store.sig_param_slice(eff_ssig.params_start, eff_ssig.params_len)
-	t_params := c.store.sig_param_slice(tsig.params_start, tsig.params_len)
-
 	// Source cannot require more parameters than target provides (unless target has rest)
-	t_has_rest := t_params.len > 0 && t_params[t_params.len - 1].is_rest
-	if int(eff_ssig.min_arg_count) > t_params.len && !t_has_rest {
+	t_has_rest := tsig.params_len > 0 && c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest
+	if eff_ssig.min_arg_count > tsig.params_len && !t_has_rest {
 		state.in_signature = was_in_sig
 		return .false_
 	}
 
 	strict_fn := c.strict_function_types()
-	s_has_rest := s_params.len > 0 && s_params[s_params.len - 1].is_rest
+	s_has_rest := eff_ssig.params_len > 0 && c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
 
 	// Parameter-by-parameter check
-	max_p := if s_params.len > t_params.len { s_params.len } else { t_params.len }
+	max_p := if eff_ssig.params_len > tsig.params_len { eff_ssig.params_len } else { tsig.params_len }
 	for i in 0 .. max_p {
-		s_ty := c.get_param_type_at(s_params, i, s_has_rest)
-		t_ty := c.get_param_type_at(t_params, i, t_has_rest)
+		s_ty := c.get_param_type_at_span(eff_ssig.params_start, eff_ssig.params_len, i, s_has_rest)
+		t_ty := c.get_param_type_at_span(tsig.params_start, tsig.params_len, i, t_has_rest)
 		if s_ty == mem.nil_type_id || t_ty == mem.nil_type_id {
 			break
 		}
@@ -1321,6 +1647,21 @@ fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.Si
 	}
 	state.in_signature = was_in_sig
 	return .true_
+}
+
+fn (c &Checker) get_param_type_at_span(start u32, len u32, idx u32, has_rest bool) mem.TypeId {
+	if idx < len {
+		p := c.store.sig_param_at(start + idx)
+		if p.is_rest {
+			return c.get_element_type_of_array_type(p.param_type)
+		}
+		return p.param_type
+	}
+	if has_rest && len > 0 {
+		last := c.store.sig_param_at(start + len - 1)
+		return c.get_element_type_of_array_type(last.param_type)
+	}
+	return mem.nil_type_id
 }
 
 fn (c &Checker) get_param_type_at(params []SignatureParam, idx int, has_rest bool) mem.TypeId {

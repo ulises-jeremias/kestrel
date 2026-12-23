@@ -1015,7 +1015,85 @@ fn (mut c Checker) get_constructor_type_of_class(sym_id GlobalSymbolId) mem.Type
 				}
 			}
 		}
-		// Default constructor if none declared
+		// Inherit static properties and construct signatures from base class expression (if any)
+		mut base_ctor_ty := mem.nil_type_id
+		mut base_ht := mem.nil_node_id
+		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
+			tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
+			if tok == .extends_keyword {
+				types := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types))
+				if types.len > 0 {
+					base_ht = types[0]
+					b_expr := c.sf.tree.expression_of(base_ht)
+					if b_expr != mem.nil_node_id {
+						base_ctor_ty = c.check_expression(b_expr)
+					}
+				}
+				break
+			}
+		}
+		proto_atom_chk := c.intern_atom('prototype')
+		if base_ctor_ty != mem.nil_type_id && base_ctor_ty != c.store.any_type
+			&& base_ctor_ty != c.store.error_type {
+			bm := c.resolve_structured_type_members(base_ctor_ty)
+			for pi in 0 .. bm.props_len {
+				bp := c.store.prop_at(bm.props_start + pi)
+				if bp.name_atom == proto_atom_chk {
+					continue
+				}
+				mut exists := false
+				for sp in static_props {
+					if sp.name_atom == bp.name_atom {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					static_props << bp
+				}
+			}
+			if ctor_sigs.len == 0 && bm.ctor_sigs_len > 0 {
+				tp_list2 := c.get_type_parameters_of_declaration(d.node)
+				ret := if tp_list2.len > 0 {
+					c.store.create_type_reference(instance_ty, tp_list2)
+				} else {
+					instance_ty
+				}
+				mut ht_mapper := nil_mapper_id
+				if base_ht != mem.nil_node_id {
+					ta_nodes := c.sf.tree.list_slice(c.sf.tree.type_arguments_of(base_ht))
+					if ta_nodes.len > 0 {
+						first_sig := c.store.get_sig(c.store.sig_list_at(bm.ctor_sigs_start))
+						if first_sig.type_params_len > 0 {
+							mut targs := []mem.TypeId{cap: ta_nodes.len}
+							for ta in ta_nodes {
+								targs << c.get_type_from_type_node(ta)
+							}
+							sig_tps := c.store.type_list_slice(first_sig.type_params_start,
+								first_sig.type_params_len)
+							ht_mapper = c.store.create_type_mapper(sig_tps, targs)
+						}
+					}
+				}
+				for ci in 0 .. bm.ctor_sigs_len {
+					bsig_id := c.store.sig_list_at(bm.ctor_sigs_start + ci)
+					eff_id := if ht_mapper != nil_mapper_id {
+						c.instantiate_signature(bsig_id, ht_mapper)
+					} else {
+						bsig_id
+					}
+					mut bsig := *c.store.get_sig(eff_id)
+					bsig.resolved_ret_type = ret
+					if binder.has_syntactic_modifier(c.sf, d.node, ast.mf_abstract) {
+						bsig.flags |= sig_abstract
+					} else {
+						bsig.flags &= ~sig_abstract
+					}
+					ctor_sigs << c.store.alloc_signature(bsig)
+				}
+			}
+		}
+		// Default constructor if none declared and no base constructor inherited
 		if ctor_sigs.len == 0 {
 			tp_list2 := c.get_type_parameters_of_declaration(d.node)
 			ts, tl := c.store.alloc_type_list(tp_list2)
@@ -2806,13 +2884,48 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 					members := c.get_union_members(mapped_ck)
 					mut out := []mem.TypeId{cap: members.len}
 					for m in members {
+						if (c.store.flags(m) & tf_never) != 0 {
+							continue
+						}
 						sub_mapper := c.store.combine_type_mappers(c.store.create_type_mapper([
 							ck_orig,
 						], [m]), mapper)
+						if (c.store.flags(m) & tf_any) != 0 {
+							out << c.instantiate_type(d.type2, sub_mapper)
+							out << c.instantiate_type(d.type3, sub_mapper)
+							continue
+						}
 						ext := c.instantiate_type(d.type1, sub_mapper)
-						tt := c.instantiate_type(d.type2, sub_mapper)
-						ft := c.instantiate_type(d.type3, sub_mapper)
-						out << c.get_conditional_type(m, ext, tt, ft)
+						if !c.type_contains_type_parameter(m) && !c.type_contains_outer_type_parameter(ext) {
+							if c.object_could_contain_type_vars(ext) {
+								mut infer_params := []mem.TypeId{}
+								mut seen_inf := map[u32]bool{}
+								c.collect_infer_type_params(ext, mut infer_params, mut seen_inf, 0)
+								if infer_params.len > 0 {
+									mut inf_ctx := c.create_inference_context(infer_params)
+									c.infer_types(mut inf_ctx, m, ext, false, 0)
+									inferred := c.get_inferred_types(mut inf_ctx)
+									inf_mapper := c.store.create_type_mapper(infer_params, inferred)
+									inst_ext := c.instantiate_type(ext, inf_mapper)
+									if c.is_type_assignable_to(m, inst_ext) {
+										comb := c.store.combine_type_mappers(inf_mapper, sub_mapper)
+										out << c.instantiate_type(d.type2, comb)
+									} else {
+										out << c.instantiate_type(d.type3, sub_mapper)
+									}
+									continue
+								}
+							}
+							if c.is_type_assignable_to(m, ext) {
+								out << c.instantiate_type(d.type2, sub_mapper)
+							} else {
+								out << c.instantiate_type(d.type3, sub_mapper)
+							}
+						} else {
+							tt := c.instantiate_type(d.type2, sub_mapper)
+							ft := c.instantiate_type(d.type3, sub_mapper)
+							out << c.get_conditional_type(m, ext, tt, ft)
+						}
 					}
 					return c.get_union_type(out)
 				}
@@ -2824,20 +2937,22 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 			}
 			if !c.type_contains_type_parameter(ck) && !c.type_contains_outer_type_parameter(ext)
 				&& (c.store.flags(ck) & tf_any) == 0 {
-				mut infer_params := []mem.TypeId{}
-				mut seen_inf := map[u32]bool{}
-				c.collect_infer_type_params(ext, mut infer_params, mut seen_inf, 0)
-				if infer_params.len > 0 {
-					mut inf_ctx := c.create_inference_context(infer_params)
-					c.infer_types(mut inf_ctx, ck, ext, false, 0)
-					inferred := c.get_inferred_types(mut inf_ctx)
-					inf_mapper := c.store.create_type_mapper(infer_params, inferred)
-					inst_ext := c.instantiate_type(ext, inf_mapper)
-					if c.is_type_assignable_to(ck, inst_ext) {
-						comb := c.store.combine_type_mappers(inf_mapper, mapper)
-						return c.instantiate_type(d.type2, comb)
+				if c.object_could_contain_type_vars(ext) {
+					mut infer_params := []mem.TypeId{}
+					mut seen_inf := map[u32]bool{}
+					c.collect_infer_type_params(ext, mut infer_params, mut seen_inf, 0)
+					if infer_params.len > 0 {
+						mut inf_ctx := c.create_inference_context(infer_params)
+						c.infer_types(mut inf_ctx, ck, ext, false, 0)
+						inferred := c.get_inferred_types(mut inf_ctx)
+						inf_mapper := c.store.create_type_mapper(infer_params, inferred)
+						inst_ext := c.instantiate_type(ext, inf_mapper)
+						if c.is_type_assignable_to(ck, inst_ext) {
+							comb := c.store.combine_type_mappers(inf_mapper, mapper)
+							return c.instantiate_type(d.type2, comb)
+						}
+						return c.instantiate_type(d.type3, mapper)
 					}
-					return c.instantiate_type(d.type3, mapper)
 				}
 				if c.is_type_assignable_to(ck, ext) {
 					return c.instantiate_type(d.type2, mapper)
@@ -4105,7 +4220,7 @@ pub fn (mut c Checker) type_to_string(ty mem.TypeId) string {
 }
 
 fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
-	if ty == mem.nil_type_id || depth > 8 {
+	if ty == mem.nil_type_id || depth > 5 {
 		return 'any'
 	}
 	d := c.store.get(ty)
@@ -4153,43 +4268,54 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 			return 'T'
 		}
 		.union {
-			members := c.store.type_list_slice(d.scalar0, d.scalar1)
-			mut parts := []string{cap: members.len}
-			for m in members {
+			total := int(d.scalar1)
+			limit := if total > 16 { 12 } else { total }
+			mut parts := []string{cap: limit + 2}
+			for i in 0 .. limit {
+				m := c.store.type_list_at(d.scalar0 + u32(i))
 				mut s := c.type_to_string_depth(m, depth + 1)
-				if c.is_function_object_type(m) && members.len > 1 {
+				if c.is_function_object_type(m) && total > 1 {
 					s = '(${s})'
 				}
 				parts << s
+			}
+			if total > limit {
+				parts << '... ${total - limit} more ...'
 			}
 			return parts.join(' | ')
 		}
 		.intersection {
-			members := c.store.type_list_slice(d.scalar0, d.scalar1)
-			mut parts := []string{cap: members.len}
-			for m in members {
+			total := int(d.scalar1)
+			limit := if total > 16 { 12 } else { total }
+			mut parts := []string{cap: limit + 2}
+			for i in 0 .. limit {
+				m := c.store.type_list_at(d.scalar0 + u32(i))
 				mut s := c.type_to_string_depth(m, depth + 1)
 				if (c.is_function_object_type(m) || (c.store.flags(m) & tf_union) != 0)
-					&& members.len > 1 {
+					&& total > 1 {
 					s = '(${s})'
 				}
 				parts << s
 			}
+			if total > limit {
+				parts << '... ${total - limit} more ...'
+			}
 			return parts.join(' & ')
 		}
 		.tuple {
-			elems := c.store.tuple_elem_slice(d.scalar4, d.scalar1)
-			if elems.len > 100 {
-				mut parts := []string{cap: 56}
-				for i in 0 .. 54 {
-					parts << c.type_to_string_depth(elems[i].element_type, depth + 1)
+			total := int(d.scalar1)
+			if total > 50 {
+				mut parts := []string{cap: 22}
+				for i in 0 .. 20 {
+					parts << c.type_to_string_depth(c.store.tuple_elem_at(d.scalar4 + u32(i)).element_type, depth + 1)
 				}
-				parts << '... ${elems.len - 55} more ...'
-				parts << c.type_to_string_depth(elems[elems.len - 1].element_type, depth + 1)
+				parts << '... ${total - 21} more ...'
+				parts << c.type_to_string_depth(c.store.tuple_elem_at(d.scalar4 + u32(total - 1)).element_type, depth + 1)
 				return '[${parts.join(', ')}]'
 			}
-			mut parts := []string{cap: elems.len}
-			for e in elems {
+			mut parts := []string{cap: total}
+			for i in 0 .. total {
+				e := c.store.tuple_elem_at(d.scalar4 + u32(i))
 				s := c.type_to_string_depth(e.element_type, depth + 1)
 				if e.is_rest {
 					parts << '...${s}[]'
@@ -4207,13 +4333,14 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 			} else {
 				'Array'
 			}
-			args := c.store.type_list_slice(d.scalar0, d.scalar1)
-			mut ap := []string{cap: args.len}
-			for a in args {
+			n := int(d.scalar1)
+			mut ap := []string{cap: n}
+			for i in 0 .. n {
+				a := c.store.type_list_at(d.scalar0 + u32(i))
 				ap << c.type_to_string_depth(a, depth + 1)
 			}
 			if tname == 'Array' && ap.len == 1 {
-				a0 := args[0]
+				a0 := c.store.type_list_at(d.scalar0)
 				if (c.store.flags(a0) & (tf_union | tf_intersection)) != 0
 					|| c.is_function_object_type(a0) {
 					return '(${ap[0]})[]'
@@ -4230,13 +4357,12 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 		}
 		.object {
 			rm := c.resolve_structured_type_members(ty)
-			calls := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
-			props := c.store.prop_slice(rm.props_start, rm.props_len)
-			if calls.len > 0 && props.len == 0 {
-				sig := c.store.get_sig(calls[0])
-				params := c.store.sig_param_slice(sig.params_start, sig.params_len)
-				mut pstrs := []string{cap: params.len}
-				for i, p in params {
+			if rm.call_sigs_len > 0 && rm.props_len == 0 {
+				sig := c.store.get_sig(c.store.sig_list_at(rm.call_sigs_start))
+				plen := int(sig.params_len)
+				mut pstrs := []string{cap: plen}
+				for i in 0 .. plen {
+					p := c.store.sig_param_at(sig.params_start + u32(i))
 					pn := if p.name_atom != mem.empty_atom_id {
 						c.atom_text(p.name_atom)
 					} else {
@@ -4246,14 +4372,20 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 				}
 				return '(${pstrs.join(', ')}) => ${c.type_to_string_depth(sig.resolved_ret_type, depth + 1)}'
 			}
-			if props.len == 0 {
+			total := int(rm.props_len)
+			if total == 0 {
 				return '{}'
 			}
-			mut pstrs := []string{cap: props.len}
-			for p in props {
+			limit := if total > 12 { 10 } else { total }
+			mut pstrs := []string{cap: limit + 1}
+			for i in 0 .. limit {
+				p := c.store.prop_at(rm.props_start + u32(i))
 				ro := if p.is_readonly { 'readonly ' } else { '' }
 				opt := if p.is_optional { '?' } else { '' }
 				pstrs << '${ro}${c.atom_text(p.name_atom)}${opt}: ${c.type_to_string_depth(p.prop_type, depth + 1)}'
+			}
+			if total > limit {
+				pstrs << '... ${total - limit} more ...'
 			}
 			return '{ ${pstrs.join('; ')}; }'
 		}

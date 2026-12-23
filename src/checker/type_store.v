@@ -150,6 +150,33 @@ pub fn (mut s PageSlab[T]) alloc_slice(vals []T) (u32, u32) {
 	return start, n
 }
 
+@[direct_array_access]
+pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
+	if count <= 0 || isnil(ptr) {
+		return 0, 0
+	}
+	if s.shared {
+		s.mu.lock()
+	}
+	n := u32(count)
+	start := u32(s.len)
+	last_p := int((start + n - 1) >> slab_page_shift)
+	s.ensure_page_locked(last_p)
+	for i in 0 .. count {
+		cur := start + u32(i)
+		p_idx := int(cur >> slab_page_shift)
+		l_idx := int(cur & slab_page_mask)
+		s.pages[p_idx].items[l_idx] = unsafe { ptr[i] }
+	}
+	if s.shared {
+		stdatomic.store_u64(&s.len, u64(start + n))
+		s.mu.unlock()
+	} else {
+		s.len = u64(start + n)
+	}
+	return start, n
+}
+
 @[inline]
 pub fn (s &PageSlab[T]) count() u32 {
 	l := if s.shared { stdatomic.load_u64(&s.len) } else { s.len }
@@ -266,6 +293,8 @@ pub mut:
 	shared_members_map       &mem.SharedPairMap = unsafe { nil }
 	simple_mapper_map        map[u64]MapperId
 	shared_simple_mapper     &mem.SharedPairMap = unsafe { nil }
+	merged_mapper_map        map[u64]MapperId
+	shared_merged_mapper     &mem.SharedPairMap = unsafe { nil }
 	array_mapper_map         map[u64]MapperId
 
 	// Instantiation counter
@@ -311,6 +340,7 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 		st.shared_tuple_set = mem.new_shared_handle_set(128)
 		st.shared_members_map = mem.new_shared_pair_map(256)
 		st.shared_simple_mapper = mem.new_shared_pair_map(256)
+		st.shared_merged_mapper = mem.new_shared_pair_map(256)
 	}
 	st.init_intrinsic_types()
 	return st
@@ -413,11 +443,7 @@ pub fn (mut st TypeStore) alloc_type_list(vals []mem.TypeId) (u32, u32) {
 	if vals.len == 0 {
 		return 0, 0
 	}
-	mut raw := []u32{cap: vals.len}
-	for v in vals {
-		raw << u32(v)
-	}
-	return st.type_lists.alloc_slice(raw)
+	return st.type_lists.alloc_slice_raw(unsafe { &u32(vals.data) }, vals.len)
 }
 
 @[inline]
@@ -425,11 +451,7 @@ pub fn (mut st TypeStore) alloc_sig_list(vals []mem.SignatureId) (u32, u32) {
 	if vals.len == 0 {
 		return 0, 0
 	}
-	mut raw := []u32{cap: vals.len}
-	for v in vals {
-		raw << u32(v)
-	}
-	return st.sig_lists.alloc_slice(raw)
+	return st.sig_lists.alloc_slice_raw(unsafe { &u32(vals.data) }, vals.len)
 }
 
 @[inline]
@@ -969,11 +991,31 @@ pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperI
 	if m2 == nil_mapper_id {
 		return m1
 	}
-	return st.alloc_mapper(MapperData{
+	if m1 == m2 {
+		return m1
+	}
+	key := (u64(m1) << 32) | u64(m2)
+	if st.shared {
+		if existing := st.shared_merged_mapper.get(key) {
+			return MapperId(existing)
+		}
+		mid := st.alloc_mapper(MapperData{
+			kind: .merged
+			mapper1: m1
+			mapper2: m2
+		})
+		return MapperId(st.shared_merged_mapper.insert_or_get(key, u32(mid)))
+	}
+	if existing := st.merged_mapper_map[key] {
+		return existing
+	}
+	mid := st.alloc_mapper(MapperData{
 		kind: .merged
 		mapper1: m1
 		mapper2: m2
 	})
+	st.merged_mapper_map[key] = mid
+	return mid
 }
 
 pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId {
@@ -1490,6 +1532,8 @@ pub fn (mut st TypeStore) free() {
 			free(st.shared_members_map)
 			st.shared_simple_mapper.free()
 			free(st.shared_simple_mapper)
+			st.shared_merged_mapper.free()
+			free(st.shared_merged_mapper)
 		}
 	}
 }
