@@ -10,8 +10,8 @@ pub struct RelationCache {
 pub:
 	shared bool
 pub mut:
-	local_map  map[u64]u8
-	shared_map &mem.SharedPairMap = unsafe { nil }
+	local_map   mem.FlatMapU64[u8]
+	shared_map  &mem.SharedPairMap = unsafe { nil }
 	entry_count u64
 }
 
@@ -36,7 +36,7 @@ pub fn (rc &RelationCache) get(source mem.TypeId, target mem.TypeId) Ternary {
 		}
 		return .unknown
 	}
-	if v := rc.local_map[k] {
+	if v := rc.local_map.get(k) {
 		return unsafe { Ternary(v) }
 	}
 	return .unknown
@@ -52,10 +52,10 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 		rc.shared_map.insert_or_get(k, u32(res))
 		return
 	}
-	if k !in rc.local_map {
+	if !rc.local_map.contains(k) {
 		rc.entry_count++
 	}
-	rc.local_map[k] = u8(res)
+	rc.local_map.set(k, u8(res))
 }
 
 @[inline]
@@ -73,6 +73,8 @@ pub fn (mut rc RelationCache) free() {
 			free(rc.shared_map)
 		}
 		rc.shared_map = unsafe { nil }
+	} else {
+		rc.local_map.free()
 	}
 }
 
@@ -86,29 +88,29 @@ const tf_cacheable_rel = tf_structured_type | tf_conditional | tf_indexed_access
 
 struct RelationState {
 mut:
-	kind                RelationKind
-	source_stack        []mem.TypeId
-	target_stack        []mem.TypeId
-	maybe_keys          []u64
-	maybe_set           map[u64]bool
-	depth               int
-	expand_depth        int
-	expanding_flags     u8
-	relation_count      int = default_relation_budget
-	hit_limit           bool
-	error_reason        string
-	error_code          u32
-	error_args          []string
-	error_node          mem.NodeId
-	error_node_override mem.NodeId
-	in_signature        bool
+	kind                 RelationKind
+	source_stack         []mem.TypeId
+	target_stack         []mem.TypeId
+	maybe_keys           []u64
+	maybe_set            mem.FlatMapU64[u8]
+	depth                int
+	expand_depth         int
+	expanding_flags      u8
+	relation_count       int = default_relation_budget
+	hit_limit            bool
+	error_reason         string
+	error_code           u32
+	error_args           []string
+	error_node           mem.NodeId
+	error_node_override  mem.NodeId
+	in_signature         bool
 	skip_weak_and_excess bool
 }
 
 @[inline]
 fn (s &RelationState) has_maybe_key(k u64) bool {
-	if s.maybe_set.len > 0 {
-		return k in s.maybe_set
+	if s.maybe_set.count() > 0 {
+		return s.maybe_set.contains(k)
 	}
 	for mk in s.maybe_keys {
 		if mk == k {
@@ -121,11 +123,11 @@ fn (s &RelationState) has_maybe_key(k u64) bool {
 @[inline]
 fn (mut s RelationState) push_maybe_key(k u64) {
 	s.maybe_keys << k
-	if s.maybe_set.len > 0 {
-		s.maybe_set[k] = true
+	if s.maybe_set.count() > 0 {
+		s.maybe_set.set(k, 1)
 	} else if s.maybe_keys.len > 24 {
 		for mk in s.maybe_keys {
-			s.maybe_set[mk] = true
+			s.maybe_set.set(mk, 1)
 		}
 	}
 }
@@ -135,9 +137,7 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.source_stack.clear()
 	s.target_stack.clear()
 	s.maybe_keys.clear()
-	if s.maybe_set.len > 0 {
-		s.maybe_set.clear()
-	}
+	s.maybe_set.clear()
 	s.depth = 0
 	s.expand_depth = 0
 	s.expanding_flags = ef_none
@@ -157,7 +157,7 @@ fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool,
 		&& c.rel_write_count < max_relation_cache_entries
 	for i := maybe_start; i < s.maybe_keys.len; i++ {
 		mk := s.maybe_keys[i]
-		if s.maybe_set.len > 0 {
+		if s.maybe_set.count() > 0 {
 			s.maybe_set.delete(mk)
 		}
 		if can_cache && c.rel_write_count < max_relation_cache_entries {
@@ -329,12 +329,13 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	}
 	mut fast_res := Ternary.false_
 	mut fast_hit_limit := false
-	if !c.in_rel_scratch {
-		c.in_rel_scratch = true
-		c.rel_scratch.reset_for_call(.assignable, mem.nil_node_id)
-		fast_res = c.relate_types(source, target, mut c.rel_scratch)
-		fast_hit_limit = c.rel_scratch.hit_limit
-		c.in_rel_scratch = false
+	if c.rel_scratch_used < c.rel_scratch_pool.len {
+		sidx := c.rel_scratch_used
+		c.rel_scratch_used++
+		c.rel_scratch_pool[sidx].reset_for_call(.assignable, mem.nil_node_id)
+		fast_res = c.relate_types(source, target, mut c.rel_scratch_pool[sidx])
+		fast_hit_limit = c.rel_scratch_pool[sidx].hit_limit
+		c.rel_scratch_used--
 	} else {
 		mut fast_state := RelationState{
 			kind: .assignable
@@ -343,6 +344,7 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 		}
 		fast_res = c.relate_types(source, target, mut fast_state)
 		fast_hit_limit = fast_state.hit_limit
+		fast_state.maybe_set.free()
 	}
 	if fast_hit_limit {
 		c.rules.note_limit()
@@ -372,17 +374,18 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	mut err_code := u32(0)
 	mut err_override := mem.nil_node_id
 	mut err_args := []string{}
-	if !c.in_rel_scratch {
-		c.in_rel_scratch = true
-		c.rel_scratch.reset_for_call(.assignable, error_node)
-		res = c.relate_types(source, target, mut c.rel_scratch)
-		state_hit_limit = c.rel_scratch.hit_limit
-		err_code = c.rel_scratch.error_code
-		err_override = c.rel_scratch.error_node_override
-		if res == .false_ && c.rel_scratch.error_args.len > 0 {
-			err_args = c.rel_scratch.error_args.clone()
+	if c.rel_scratch_used < c.rel_scratch_pool.len {
+		sidx := c.rel_scratch_used
+		c.rel_scratch_used++
+		c.rel_scratch_pool[sidx].reset_for_call(.assignable, error_node)
+		res = c.relate_types(source, target, mut c.rel_scratch_pool[sidx])
+		state_hit_limit = c.rel_scratch_pool[sidx].hit_limit
+		err_code = c.rel_scratch_pool[sidx].error_code
+		err_override = c.rel_scratch_pool[sidx].error_node_override
+		if res == .false_ && c.rel_scratch_pool[sidx].error_args.len > 0 {
+			err_args = c.rel_scratch_pool[sidx].error_args.clone()
 		}
-		c.in_rel_scratch = false
+		c.rel_scratch_used--
 	} else {
 		mut state := RelationState{
 			kind: .assignable
@@ -394,6 +397,7 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 		err_code = state.error_code
 		err_override = state.error_node_override
 		err_args = state.error_args
+		state.maybe_set.free()
 	}
 	if state_hit_limit {
 		c.rules.note_limit()
@@ -476,12 +480,13 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	}
 	mut fast_res := Ternary.false_
 	mut fast_hit_limit := false
-	if !c.in_rel_scratch {
-		c.in_rel_scratch = true
-		c.rel_scratch.reset_for_call(kind, mem.nil_node_id)
-		fast_res = c.relate_types(source, target, mut c.rel_scratch)
-		fast_hit_limit = c.rel_scratch.hit_limit
-		c.in_rel_scratch = false
+	if c.rel_scratch_used < c.rel_scratch_pool.len {
+		sidx := c.rel_scratch_used
+		c.rel_scratch_used++
+		c.rel_scratch_pool[sidx].reset_for_call(kind, mem.nil_node_id)
+		fast_res = c.relate_types(source, target, mut c.rel_scratch_pool[sidx])
+		fast_hit_limit = c.rel_scratch_pool[sidx].hit_limit
+		c.rel_scratch_used--
 	} else {
 		mut fast_state := RelationState{
 			kind: kind
@@ -490,6 +495,7 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		}
 		fast_res = c.relate_types(source, target, mut fast_state)
 		fast_hit_limit = fast_state.hit_limit
+		fast_state.maybe_set.free()
 	}
 	if fast_hit_limit {
 		c.rules.note_limit()
@@ -519,17 +525,18 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	mut err_code := u32(0)
 	mut err_override := mem.nil_node_id
 	mut err_args := []string{}
-	if !c.in_rel_scratch {
-		c.in_rel_scratch = true
-		c.rel_scratch.reset_for_call(kind, error_node)
-		res = c.relate_types(source, target, mut c.rel_scratch)
-		state_hit_limit = c.rel_scratch.hit_limit
-		err_code = c.rel_scratch.error_code
-		err_override = c.rel_scratch.error_node_override
-		if res == .false_ && c.rel_scratch.error_args.len > 0 {
-			err_args = c.rel_scratch.error_args.clone()
+	if c.rel_scratch_used < c.rel_scratch_pool.len {
+		sidx := c.rel_scratch_used
+		c.rel_scratch_used++
+		c.rel_scratch_pool[sidx].reset_for_call(kind, error_node)
+		res = c.relate_types(source, target, mut c.rel_scratch_pool[sidx])
+		state_hit_limit = c.rel_scratch_pool[sidx].hit_limit
+		err_code = c.rel_scratch_pool[sidx].error_code
+		err_override = c.rel_scratch_pool[sidx].error_node_override
+		if res == .false_ && c.rel_scratch_pool[sidx].error_args.len > 0 {
+			err_args = c.rel_scratch_pool[sidx].error_args.clone()
 		}
-		c.in_rel_scratch = false
+		c.rel_scratch_used--
 	} else {
 		mut state := RelationState{
 			kind: kind
@@ -541,6 +548,7 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		err_code = state.error_code
 		err_override = state.error_node_override
 		err_args = state.error_args
+		state.maybe_set.free()
 	}
 	if state_hit_limit {
 		c.rules.note_limit()
@@ -1186,17 +1194,15 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	// Structured object / interface / class / tuple / array / function types
 	if (sf & tf_object) != 0 && (tf & tf_object) != 0 {
 		// Same generic TypeReference fast path (with variance check)
-		if sd.kind == .type_reference && td.kind == .type_reference && sd.type0 == td.type0 {
-			s_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-			t_args := c.store.type_list_slice(td.scalar0, td.scalar1)
-			if s_args.len == t_args.len {
-				vr := c.relate_same_target_type_args(sd.type0, s_args, t_args, mut state)
-				if vr == .true_ {
-					return .true_
-				}
-				if vr == .false_ && state.kind != .comparable {
-					return .false_
-				}
+		if sd.kind == .type_reference && td.kind == .type_reference && sd.type0 == td.type0
+			&& sd.scalar1 == td.scalar1 {
+			vr := c.relate_same_target_type_args(sd.type0, sd.scalar0, td.scalar0, sd.scalar1,
+				mut state)
+			if vr == .true_ {
+				return .true_
+			}
+			if vr == .false_ && state.kind != .comparable {
+				return .false_
 			}
 		}
 
@@ -1214,7 +1220,8 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			} else {
 				t_elem := c.get_element_type_of_array_type(target)
 				mut tup_ok := true
-				for se in c.store.tuple_elem_slice(sd.scalar4, sd.scalar1) {
+				for i in 0 .. sd.scalar1 {
+					se := c.store.tuple_elem_at(sd.scalar4 + i)
 					if c.relate_types(se.element_type, t_elem, mut state) == .false_ {
 						tup_ok = false
 						break
@@ -1266,7 +1273,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	return .false_
 }
 
-fn (mut c Checker) relate_same_target_type_args(target_type mem.TypeId, s_args []mem.TypeId, t_args []mem.TypeId, mut state RelationState) Ternary {
+fn (mut c Checker) relate_same_target_type_args(target_type mem.TypeId, s_start u32, t_start u32, arg_len u32, mut state RelationState) Ternary {
 	td := c.store.get(target_type)
 	// Check explicit variance annotations on class/interface/type_alias type parameters
 	sym := c.env.get_symbol(td.symbol)
@@ -1275,24 +1282,26 @@ fn (mut c Checker) relate_same_target_type_args(target_type mem.TypeId, s_args [
 		sf := c.env.source_file(d0.file_id)
 		if !isnil(sf) {
 			tp_list := sf.tree.type_parameters_of(d0.node)
-			tp_nodes := sf.tree.list_slice(tp_list)
-			if tp_nodes.len == s_args.len {
+			if sf.tree.list_len(tp_list) == int(arg_len) {
+				tp_nodes := sf.tree.list_slice(tp_list)
 				mut all_ok := true
 				for i, tp_node in tp_nodes {
+					sa := c.store.type_list_at(s_start + u32(i))
+					ta := c.store.type_list_at(t_start + u32(i))
 					mods := sf.tree.modifier_flags_of(tp_node)
 					has_in := (mods & ast.mf_in) != 0
 					has_out := (mods & ast.mf_out) != 0
 					if has_in && !has_out {
-						if c.relate_types(t_args[i], s_args[i], mut state) == .false_ {
+						if c.relate_types(ta, sa, mut state) == .false_ {
 							return .false_
 						}
 					} else if has_out && !has_in {
-						if c.relate_types(s_args[i], t_args[i], mut state) == .false_ {
+						if c.relate_types(sa, ta, mut state) == .false_ {
 							return .false_
 						}
 					} else if has_in && has_out {
-						if c.relate_types(s_args[i], t_args[i], mut state) == .false_
-							|| c.relate_types(t_args[i], s_args[i], mut state) == .false_ {
+						if c.relate_types(sa, ta, mut state) == .false_
+							|| c.relate_types(ta, sa, mut state) == .false_ {
 							return .false_
 						}
 					} else {
@@ -1313,9 +1322,9 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 	if (sd.object_flags & of_is_readonly) != 0 && (td.object_flags & of_is_readonly) == 0 {
 		return .false_
 	}
-	s_elems := c.store.tuple_elem_slice(sd.scalar4, sd.scalar1)
-	t_elems := c.store.tuple_elem_slice(td.scalar4, td.scalar1)
-	if s_elems.len == 0 && t_elems.len == 0 {
+	s_len := int(sd.scalar1)
+	t_len := int(td.scalar1)
+	if s_len == 0 && t_len == 0 {
 		return .true_
 	}
 	// Check fixed / min length compatibility
@@ -1324,25 +1333,38 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 	if s_min < t_min {
 		return .false_
 	}
-	has_t_rest := t_elems.any(it.is_rest)
-	has_s_rest := s_elems.any(it.is_rest)
-	if !has_t_rest && (has_s_rest || s_elems.len > t_elems.len) {
+	mut has_t_rest := false
+	for i in 0 .. t_len {
+		if c.store.tuple_elem_at(td.scalar4 + u32(i)).is_rest {
+			has_t_rest = true
+			break
+		}
+	}
+	mut has_s_rest := false
+	for i in 0 .. s_len {
+		if c.store.tuple_elem_at(sd.scalar4 + u32(i)).is_rest {
+			has_s_rest = true
+			break
+		}
+	}
+	if !has_t_rest && (has_s_rest || s_len > t_len) {
 		// Source has more elements than non-rest target
 		return .false_
 	}
 	// Element-by-element assignability
-	for i, te in t_elems {
+	for i in 0 .. t_len {
+		te := c.store.tuple_elem_at(td.scalar4 + u32(i))
 		if te.is_rest {
-			for j in i .. s_elems.len {
-				se := s_elems[j]
+			for j in i .. s_len {
+				se := c.store.tuple_elem_at(sd.scalar4 + u32(j))
 				if c.relate_types(se.element_type, te.element_type, mut state) == .false_ {
 					return .false_
 				}
 			}
 			break
 		}
-		if i < s_elems.len {
-			se := s_elems[i]
+		if i < s_len {
+			se := c.store.tuple_elem_at(sd.scalar4 + u32(i))
 			if se.is_optional && !te.is_optional {
 				return .false_
 			}

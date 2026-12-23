@@ -36,38 +36,41 @@ pub mut:
 	file_idx              int
 	diagnostics           []diag.Diagnostic
 	file_diagnostics      []diag.Diagnostic
-	node_types            map[u64]mem.TypeId
-	symbol_links          map[GlobalSymbolId]SymbolLinks
-	node_checks           map[u64]NodeCheckFlags
-	contextual_type_stack map[u32]mem.TypeId
-	resolving_symbols          map[GlobalSymbolId]bool
-	resolving_declared_symbols map[GlobalSymbolId]bool
-	resolving_members          map[mem.TypeId]bool
-	retried_incomplete_members map[mem.TypeId]bool
-	resolving_type_nodes       map[u64]bool
-	resolving_mapped_types     map[mem.TypeId]bool
-	evaluated_mapped_types     map[mem.TypeId]mem.TypeId
-	instantiation_cache        map[u64]mem.TypeId
-	sig_inst_cache             map[u64]mem.SignatureId
-	object_has_tp_cache        map[mem.TypeId]bool
-	active_instantiations      map[u64]mem.TypeId
-	alias_targets              map[GlobalSymbolId]mem.TypeId
-	alias_inst_cache           map[u64][]AliasInstEntry
+	node_types                 map[u64]mem.TypeId
+	symbol_links               mem.FlatMapU64[SymbolLinks]
+	node_checks                mem.FlatMapU64[NodeCheckFlags]
+	contextual_type_stack      mem.FlatMapU64[mem.TypeId]
+	resolving_symbols          mem.FlatMapU64[u8]
+	resolving_declared_symbols mem.FlatMapU64[u8]
+	resolving_members          mem.FlatMapU64[u8]
+	retried_incomplete_members mem.FlatMapU64[u8]
+	resolving_type_nodes       mem.FlatMapU64[u8]
+	resolving_mapped_types     mem.FlatMapU64[u8]
+	evaluated_mapped_types     mem.FlatMapU64[mem.TypeId]
+	instantiation_cache        mem.FlatMapU64[mem.TypeId]
+	sig_inst_cache             mem.FlatMapU64[mem.SignatureId]
+	object_has_tp_cache        mem.FlatMapU64[u8]
+	active_instantiations      mem.FlatMapU64[mem.TypeId]
+	alias_targets              mem.FlatMapU64[mem.TypeId]
 	active_alias_insts         map[u64][]AliasInstEntry
-	this_types                 map[mem.TypeId]mem.TypeId
+	this_types                 mem.FlatMapU64[mem.TypeId]
 	global_this_type           mem.TypeId
-	in_progress_props     map[mem.TypeId][]PropertyInfo
-	active_flow_refs      map[u64]bool
-	active_flow_calls     map[u64]bool
-	active_flow_assigns   map[u64]bool
-	flow_ref_cache        map[u64]FlowRefCacheEntry
-	flow_depth            int
-	inferring_return_syms map[GlobalSymbolId]mem.NodeId
-	cyclic_return_hit     map[GlobalSymbolId]bool
-	active_fn_expr_nodes  []u64
-	cyclic_fn_expr_hit    map[u64]bool
-	rel_scratch           RelationState
-	in_rel_scratch        bool
+	in_progress_props          map[mem.TypeId][]PropertyInfo
+	active_flow_refs           mem.FlatMapU64[u8]
+	active_flow_calls          mem.FlatMapU64[u8]
+	active_flow_assigns        mem.FlatMapU64[u8]
+	flow_ref_cache             mem.FlatMapU64[FlowRefCacheEntry]
+	flow_depth                 int
+	inferring_return_syms      mem.FlatMapU64[mem.NodeId]
+	cyclic_return_hit          mem.FlatMapU64[u8]
+	active_fn_expr_nodes       []u64
+	cyclic_fn_expr_hit         mem.FlatMapU64[u8]
+	tp_seen_scratch            mem.FlatMapU64[u8]
+	infer_seen_scratch         mem.FlatMapU64[u8]
+	flow_seen_scratch          mem.FlatMapU64[u8]
+	flow_visited_pool          [8]mem.FlatMapU64[mem.TypeId]
+	rel_scratch_pool           [8]RelationState
+	rel_scratch_used           int
 	rel_write_count       u64
 	instantiation_depth   int
 	alias_expand_depth    int
@@ -84,10 +87,11 @@ pub mut:
 
 pub struct SharedSymbolCache {
 pub mut:
-	resolved_types []u64 // atomic TypeId per GlobalSymbolId
-	declared_types []u64 // atomic TypeId per GlobalSymbolId
-	this_types     []u64 // atomic TypeId per GlobalSymbolId
-	alias_targets  []u64 // atomic TypeId per GlobalSymbolId
+	resolved_types      []u64 // atomic TypeId per GlobalSymbolId
+	declared_types      []u64 // atomic TypeId per GlobalSymbolId
+	this_types          []u64 // atomic TypeId per GlobalSymbolId
+	alias_targets       []u64 // atomic TypeId per GlobalSymbolId
+	builtin_type_params []u64 // atomic packed (start << 32) | len per GlobalSymbolId
 }
 
 pub fn new_shared_symbol_cache(num_symbols int) &SharedSymbolCache {
@@ -97,6 +101,7 @@ pub fn new_shared_symbol_cache(num_symbols int) &SharedSymbolCache {
 		declared_types: []u64{len: n}
 		this_types: []u64{len: n}
 		alias_targets: []u64{len: n}
+		builtin_type_params: []u64{len: n}
 	}
 }
 
@@ -133,19 +138,47 @@ pub fn (mut c Checker) free() {
 	}
 	unsafe {
 		c.node_types.free()
-		c.symbol_links.free()
-		c.node_checks.free()
-		c.instantiation_cache.free()
-		c.sig_inst_cache.free()
-		c.object_has_tp_cache.free()
-		c.evaluated_mapped_types.free()
-		c.this_types.free()
-		c.alias_inst_cache.free()
-		c.flow_ref_cache.free()
-		c.rel_scratch.source_stack.free()
-		c.rel_scratch.target_stack.free()
-		c.rel_scratch.maybe_keys.free()
-		c.rel_scratch.maybe_set.free()
+	}
+	c.symbol_links.free()
+	c.node_checks.free()
+	c.contextual_type_stack.free()
+	c.resolving_symbols.free()
+	c.resolving_declared_symbols.free()
+	c.resolving_members.free()
+	c.retried_incomplete_members.free()
+	c.resolving_type_nodes.free()
+	c.resolving_mapped_types.free()
+	c.evaluated_mapped_types.free()
+	c.instantiation_cache.free()
+	c.sig_inst_cache.free()
+	c.object_has_tp_cache.free()
+	c.active_instantiations.free()
+	c.alias_targets.free()
+	c.this_types.free()
+	c.active_flow_refs.free()
+	c.active_flow_calls.free()
+	c.active_flow_assigns.free()
+	c.flow_ref_cache.free()
+	c.inferring_return_syms.free()
+	c.cyclic_return_hit.free()
+	c.cyclic_fn_expr_hit.free()
+	c.tp_seen_scratch.free()
+	c.infer_seen_scratch.free()
+	c.flow_seen_scratch.free()
+	for i in 0 .. c.flow_visited_pool.len {
+		c.flow_visited_pool[i].free()
+	}
+	for i in 0 .. c.rel_scratch_pool.len {
+		unsafe {
+			c.rel_scratch_pool[i].source_stack.free()
+			c.rel_scratch_pool[i].target_stack.free()
+			c.rel_scratch_pool[i].maybe_keys.free()
+		}
+		c.rel_scratch_pool[i].maybe_set.free()
+	}
+	unsafe {
+		c.active_alias_insts.free()
+		c.in_progress_props.free()
 	}
 }
 
@@ -1797,9 +1830,9 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 	}
 	sym_id := c.get_resolved_symbol(name_node)
 	if sym_id != nil_global_symbol_id {
-		mut links := c.symbol_links[sym_id]
+		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
 		links.resolved_type = ty
-		c.symbol_links[sym_id] = links
+		c.symbol_links.set(u64(sym_id), links)
 		if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.resolved_types.len {
 			stdatomic.compare_and_swap_u64(&c.shared_sym_types.resolved_types[sym_id], 0, u64(ty))
 		}

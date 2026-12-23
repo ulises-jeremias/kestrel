@@ -20,12 +20,18 @@ pub mut:
 
 pub struct InferenceContext {
 pub mut:
-	inferences  []InferenceInfo
-	mapper      MapperId
-	blocked     bool
-	visited_pos map[u64]bool
-	visited_neg map[u64]bool
-	has_tp_cache map[mem.TypeId]bool
+	inferences   []InferenceInfo
+	mapper       MapperId
+	blocked      bool
+	visited_pos  mem.FlatMapU64[u8]
+	visited_neg  mem.FlatMapU64[u8]
+	has_tp_cache mem.FlatMapU64[u8]
+}
+
+pub fn (mut ctx InferenceContext) free() {
+	ctx.visited_pos.free()
+	ctx.visited_neg.free()
+	ctx.has_tp_cache.free()
 }
 
 pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) InferenceContext {
@@ -61,12 +67,12 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 	if ty == mem.nil_type_id || ctx.inferences.len == 0 {
 		return false
 	}
-	if cached := ctx.has_tp_cache[ty] {
-		return cached
+	if cached := ctx.has_tp_cache.get(u64(ty)) {
+		return cached == 2
 	}
 	mut seen := []mem.TypeId{}
 	res := c.ctx_has_tp_worker(ctx, ty, mut seen, 0)
-	ctx.has_tp_cache[ty] = res
+	ctx.has_tp_cache.set(u64(ty), u8(if res { 2 } else { 1 }))
 	return res
 }
 
@@ -175,15 +181,15 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	}
 	vkey := (u64(source) << 32) | u64(target)
 	if contravariant {
-		if vkey in ctx.visited_neg {
+		if ctx.visited_neg.contains(vkey) {
 			return
 		}
-		ctx.visited_neg[vkey] = true
+		ctx.visited_neg.set(vkey, 1)
 	} else {
-		if vkey in ctx.visited_pos {
+		if ctx.visited_pos.contains(vkey) {
 			return
 		}
-		ctx.visited_pos[vkey] = true
+		ctx.visited_pos.set(vkey, 1)
 	}
 	// Check if target is a `NoInfer<T>` marker
 	td := c.store.get(target)
@@ -738,9 +744,8 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 	mut last_sig := sigs[sigs.len - 1]
 	for s_i := sigs.len - 1; s_i >= 0; s_i-- {
 		cand := c.store.get_sig(sigs[s_i])
-		cand_params := c.store.sig_param_slice(cand.params_start, cand.params_len)
-		cand_rest := cand_params.len > 0 && cand_params[cand_params.len - 1].is_rest
-		if eff_count >= int(cand.min_arg_count) && (cand_rest || eff_count <= cand_params.len) {
+		cand_rest := (cand.flags & sig_has_rest_parameter) != 0
+		if eff_count >= int(cand.min_arg_count) && (cand_rest || eff_count <= int(cand.params_len)) {
 			last_sig = sigs[s_i]
 			break
 		}
@@ -772,11 +777,9 @@ pub fn (mut c Checker) resolve_call(expr mem.NodeId, callee_type mem.TypeId, is_
 
 fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {
 	sig := c.store.get_sig(sig_id)
-	type_params := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-	params := c.store.sig_param_slice(sig.params_start, sig.params_len)
 
-	// Arity check
-	has_rest := params.len > 0 && params[params.len - 1].is_rest
+	// Arity check (before slicing params or type_params)
+	has_rest := (sig.flags & sig_has_rest_parameter) != 0
 	effective_arg_count := c.count_expanded_args(args)
 	if effective_arg_count < int(sig.min_arg_count) {
 		if report_errors {
@@ -784,12 +787,15 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		}
 		return sig_id, sig.resolved_ret_type, false
 	}
-	if !has_rest && effective_arg_count > params.len {
+	if !has_rest && effective_arg_count > int(sig.params_len) {
 		if report_errors {
-			c.error_at_node(call_expr, 2554, params.len.str(), effective_arg_count.str())
+			c.error_at_node(call_expr, 2554, int(sig.params_len).str(), effective_arg_count.str())
 		}
 		return sig_id, sig.resolved_ret_type, false
 	}
+
+	type_params := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+	params := c.store.sig_param_slice(sig.params_start, sig.params_len)
 
 	// Type argument count check (honoring default type arguments)
 	mut min_type_args := type_params.len
@@ -927,6 +933,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			} else {
 				inferred_pass1
 			}
+			ctx.free()
 			mapper = c.store.create_type_mapper(type_params, inferred)
 			// Verify inferred type arguments satisfy parameter constraints
 			for i, tp in type_params {
@@ -1146,7 +1153,7 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 	if node == mem.nil_node_id {
 		return mem.nil_type_id
 	}
-	if cached := c.contextual_type_stack[u32(node)] {
+	if cached := c.contextual_type_stack.get(u64(node)) {
 		return cached
 	}
 	parent := c.sf.tree.parent(node)
