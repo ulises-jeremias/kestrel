@@ -467,6 +467,7 @@ pub mut:
 	is_static    bool
 	is_private   bool
 	is_protected bool
+	is_abstract  bool
 	decl_file    mem.FileId
 	decl_node    mem.NodeId
 }

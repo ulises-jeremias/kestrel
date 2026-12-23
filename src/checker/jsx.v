@@ -1,16 +1,18 @@
 module checker
 
 import ast
+import binder
 import mem
 
 pub fn (mut c Checker) check_jsx_element(node mem.NodeId) mem.TypeId {
 	opening := c.sf.tree.get_node_field(node, ast.slot_opening_element[..])
+	closing := c.sf.tree.get_node_field(node, ast.slot_closing_element[..])
 	children := c.sf.tree.list_slice(c.sf.tree.get_list_field(node, ast.slot_children[..]))
-	return c.check_jsx_opening_like_element(opening, children)
+	return c.check_jsx_opening_like_element(opening, closing, children)
 }
 
 pub fn (mut c Checker) check_jsx_self_closing_element(node mem.NodeId) mem.TypeId {
-	return c.check_jsx_opening_like_element(node, []mem.NodeId{})
+	return c.check_jsx_opening_like_element(node, mem.nil_node_id, []mem.NodeId{})
 }
 
 pub fn (mut c Checker) check_jsx_fragment(node mem.NodeId) mem.TypeId {
@@ -23,7 +25,7 @@ pub fn (mut c Checker) check_jsx_fragment(node mem.NodeId) mem.TypeId {
 	return c.store.any_type
 }
 
-fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, children []mem.NodeId) mem.TypeId {
+fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing mem.NodeId, children []mem.NodeId) mem.TypeId {
 	if opening == mem.nil_node_id {
 		return c.store.any_type
 	}
@@ -60,8 +62,16 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, children [
 			c.error_at_node(opening, 17004)
 			props_type = c.store.any_type
 		} else {
-			// No JSX namespace declared in scope
-			c.error_at_node(tag_name, 7026, tag_text)
+			// No JSX.IntrinsicElements declared in scope
+			c.error_at_node(opening, 7026, 'IntrinsicElements')
+			if c.env.options.jsx == .react
+				&& c.env.lookup_global('React') == nil_global_symbol_id
+				&& c.resolve_name(tag_name, 'React', binder.sym_value | binder.sym_alias) == nil_global_symbol_id {
+				c.error_at_node(tag_name, 2874, 'React')
+			}
+			if closing != mem.nil_node_id {
+				c.error_at_node(closing, 7026, 'IntrinsicElements')
+			}
 			props_type = c.store.any_type
 		}
 	} else {

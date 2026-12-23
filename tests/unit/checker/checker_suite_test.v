@@ -871,3 +871,109 @@ export class MissingImpl {
 	assert errs.diagnostics.any(it.code == 2322 && it.message == "Type 'string' is not assignable to type 'number'.")
 	assert errs.diagnostics.any(it.code == 2391)
 }
+
+fn test_regression_wave2_super_arguments_abstract_fuzz_jsx_limits_inference() {
+	mut opts := strict_opts()
+	opts.jsx = .react
+
+	// 1. super(), arguments + evolving [], generic callback inference, yield*, async promise unwrap, tail-recursive T<120>
+	ok := check_files([
+		FileSpec{
+			name: 'w2_ok.ts'
+			text: '
+class Base {
+	constructor(f: () => string) {}
+	public blah(): string { return ""; }
+}
+class Derived extends Base {
+	constructor() {
+		super(() => super.blah());
+	}
+}
+
+function collectArgs(x: number, y: number): [any, any] {
+	let result = [];
+	for (const a of arguments) {
+		result.push(a + a);
+	}
+	return <[any, any]>result;
+}
+
+interface Result<T, E> {
+	[Symbol.iterator](): Generator<E, T, unknown>;
+}
+type Author = { id: string; name: string };
+declare const authorPromise: Promise<Result<Author, "NOT_FOUND_AUTHOR">>;
+declare const mapper: <T>(result: Result<T, "NOT_FOUND_AUTHOR">) => Result<T, "NOT_FOUND_AUTHOR">;
+declare const g: <T, U, V>() => AsyncGenerator<T, U, V>;
+
+async function* genFn(): AsyncGenerator<"NOT_FOUND_AUTHOR", Author, unknown> {
+	const t1 = await authorPromise.then(mapper);
+	const t2: Author = yield* await authorPromise.then(mapper);
+	const x2: number = yield* g();
+	return t2;
+}
+
+declare function fanAll(cb: () => Promise<{ ok: boolean }>): Promise<{ ok: boolean }>;
+export async function b(n: number): Promise<{ ok: boolean }> {
+	if (n > 0) return fanAll(() => b(n - 1));
+	return { ok: true };
+}
+'
+		},
+	], opts)
+	assert ok.diagnostics.len == 0
+
+	// 2. Abstract instantiation/inheritance (TS2511/TS2515/TS2416), TS2872, TS1360, TS2322 callable vs object + readonly format, TS2769 chain, T<120>
+	errs := check_files([
+		FileSpec{
+			name: 'w2_errs.ts'
+			text: '
+abstract class AbsIter {
+	abstract next(): { value: number };
+}
+new AbsIter();
+class BadConcrete extends AbsIter {}
+class BadOverride extends AbsIter {
+	next(): { value: string } { return { value: "x" }; }
+}
+
+export const badTruthy: { readonly k2: string } = (({ k0: 0 } satisfies boolean) ? 12 : "hello");
+export const badFnObj: { readonly k3: undefined } = (v: null) => null;
+
+function ov(a: 0): 0;
+function ov(a: 1): 1;
+function ov(a: any): any { return a; }
+ov("a");
+
+type TupleN<N, A extends 1[] = []> = A["length"] extends N ? A : TupleN<N, [1, ...A]>;
+export const tup120: TupleN<120> = 1;
+
+declare function fan(cb: () => number): number;
+export function cyc(n: number) {
+	return fan(() => cyc(n));
+}
+'
+		},
+		FileSpec{
+			name: 'w2_jsx.tsx'
+			text: 'export const elem = <a>1</a>;'
+		},
+	], opts)
+	assert errs.diagnostics.any(it.code == 2511)
+	assert errs.diagnostics.any(it.code == 2515 && it.message.contains("BadConcrete") && it.message.contains("next"))
+	assert errs.diagnostics.any(it.code == 2416 && it.message.contains("next"))
+	assert errs.diagnostics.any(it.code == 2872)
+	assert errs.diagnostics.any(it.code == 1360)
+	assert errs.diagnostics.any(it.code == 2322 && it.message.contains("{ readonly k2: string; }"))
+	assert errs.diagnostics.any(it.code == 2322 && it.message.contains("{ readonly k3: undefined; }"))
+	assert !errs.diagnostics.any(it.code == 2741 && it.message.contains("k3"))
+	assert errs.diagnostics.any(it.code == 2769 && it.message_chain.len == 1 && it.message_chain[0].code == 2770)
+	assert errs.diagnostics.any(it.code == 2322 && it.message.contains("1, 1, 1"))
+	assert !errs.diagnostics.any(it.code == 2589)
+	assert errs.diagnostics.any(it.code == 7023 && it.message.contains("cyc"))
+	assert errs.diagnostics.any(it.code == 7024)
+	assert errs.diagnostics.filter(it.code == 7026 && it.message.contains("JSX.IntrinsicElements")).len == 2
+	assert !errs.diagnostics.any(it.code == 7026 && it.message.contains("JSX.a"))
+	assert errs.diagnostics.any(it.code == 2874 && it.message.contains("React"))
+}
