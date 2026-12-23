@@ -84,16 +84,20 @@ fn test_cli_version_help_init_show_config_and_stubs() {
 	assert code_ver == 0
 	assert out_v.text.contains('Version 7.2.0-kestrel')
 
-	// --lsp & --api return exit code 3
+	// --lsp without --stdio/--pipe returns exit code 3; --api with unknown callback returns exit code 3
 	mut err_lsp := &TestOutBuf{}
-	assert run_with_io(['kestrel', '--lsp', '--stdio'], tmp, fsys, CliIo{
+	assert run_with_io(['kestrel', '--lsp'], tmp, fsys, CliIo{
 		out_fn: fn (s string) {}
 		err_fn: fn [mut err_lsp] (s string) {
 			err_lsp.text += s
 		}
 	}) == 3
-	assert err_lsp.text.contains('--lsp')
-	assert run_with_io(['kestrel', '--api'], tmp, fsys, CliIo{
+	assert err_lsp.text.contains('--stdio')
+	assert run_with_io(['kestrel', '--api', '--callbacks', 'bogus'], tmp, fsys, CliIo{
+		out_fn: fn (s string) {}
+		err_fn: fn (s string) {}
+	}) == 3
+	assert run_with_io(['kestrel', '--lsp', '--api'], tmp, fsys, CliIo{
 		out_fn: fn (s string) {}
 		err_fn: fn (s string) {}
 	}) == 3
