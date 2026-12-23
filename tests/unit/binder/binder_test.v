@@ -331,3 +331,60 @@ const y = await;
 	sf1_mut.free()
 	sf2_mut.free()
 }
+
+fn test_always_strict_false_non_strict_and_explicit_strict_scopes() {
+	src := '
+interface IArgs {
+	(i: number, ...arguments: any[]): void;
+	new (arguments: number): void;
+	foo(arguments: number): void;
+}
+function sloppyFn(arguments: number) {
+	delete arguments;
+	with ({}) {}
+	return arguments;
+}
+function strictBodyFn() {
+	"use strict";
+	return function inner(arguments: number) {
+		with ({}) {}
+		return arguments;
+	};
+}
+class StrictClass {
+	m(arguments: number) {
+		return arguments;
+	}
+}
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'sloppy.ts'
+		path: '/sloppy.ts'
+	}, src, .ts)
+
+	// With always_strict: false, sloppy top-level / interface / sloppyFn omit TS1100/TS1101/TS1102,
+	// while function with "use strict" prologue and class method still emit strict errors.
+	non_strict_opts := mod.CompilerOptions{
+		always_strict: .ts_false
+	}
+	mut bf_sloppy := binder.bind_source_file(&sf, non_strict_opts)
+	mut codes_sloppy := []u32{}
+	for d in bf_sloppy.bind_diagnostics {
+		codes_sloppy << d.code
+	}
+	// Only strictBodyFn (1100 arguments, 1101 with) and StrictClass (1210 arguments) report errors
+	assert bf_sloppy.bind_diagnostics.len == 3
+	assert 1100 in codes_sloppy
+	assert 1101 in codes_sloppy
+	assert 1210 in codes_sloppy
+	assert 1102 !in codes_sloppy
+
+	// With default always_strict (.unknown / .ts_true), interface members & sloppyFn also report strict errors
+	mut bf_strict := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	assert bf_strict.bind_diagnostics.len == 9
+
+	bf_sloppy.free()
+	bf_strict.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
