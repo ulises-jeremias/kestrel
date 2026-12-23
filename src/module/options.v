@@ -1114,6 +1114,13 @@ pub fn lookup_enum_value(option_name string, raw string) ?int {
 }
 
 pub fn format_enum_valid_keys(option_name string) string {
+	if option_name == 'lib' {
+		mut lib_keys := []string{cap: lib_map_entries.len}
+		for e in lib_map_entries {
+			lib_keys << "'${e[0]}'"
+		}
+		return lib_keys.join(', ')
+	}
 	entries := option_enum_entries(option_name)
 	mut keys := []string{cap: entries.len}
 	for e in entries {
@@ -3773,7 +3780,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 							}
 						} else {
 							s.errors << diag.new_diagnostic_by_code(0, '', 0, 0, 6046, '--lib',
-								'es5, es6, es2015, es2020, es2022, esnext, dom, ...')
+								format_enum_valid_keys('lib'))
 						}
 					} else {
 						resolved_item := if decl.element_is_file_path {
