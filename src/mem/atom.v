@@ -16,36 +16,55 @@ mut:
 	hash      u32
 }
 
-struct AtomShard {
+struct AtomChunk {
 mut:
-	mu         sync.RwMutex
-	chunks     [][]u8
-	chunk_used int
-	metas      []AtomMeta
-	slots      []u32
-	mask       u32
-	count      int
-	grow       int
+	data &u8 = unsafe { nil }
+	cap  int
 }
 
-// AtomTable is a 64-shard concurrent string interner storing flat byte chunks
-// and u32 metadata. AtomId(0) is always the empty string "".
+@[aligned: 64]
+struct AtomShard {
+mut:
+	mu          sync.RwMutex
+	chunks      &AtomChunk = unsafe { nil }
+	chunk_count int
+	chunk_cap   int
+	chunk_used  int
+	metas       &AtomMeta = unsafe { nil }
+	meta_len    int
+	meta_cap    int
+	slots       &u32 = unsafe { nil }
+	slot_cap    int
+	mask        u32
+	count       int
+	grow        int
+}
+
+// AtomTable is a 64-shard concurrent string interner storing flat unmanaged C-heap
+// byte chunks and u32 metadata (zero Boehm GC overhead). AtomId(0) is always "".
+// Note: @[nocopy] omitted on AtomTable because V 0.5.3 rejects `&AtomTable = unsafe { nil }` defaults.
 pub struct AtomTable {
 mut:
 	shards [64]AtomShard
 }
 
+@[must_use]
 pub fn new_atom_table() &AtomTable {
-	mut t := &AtomTable{}
-	for i in 0 .. atom_shard_count {
-		init_cap := 64
-		t.shards[i].metas = []AtomMeta{len: 1, cap: 32} // local_idx 0 reserved
-		t.shards[i].chunks = [][]u8{cap: 4}
-		t.shards[i].slots = []u32{len: init_cap}
-		t.shards[i].mask = u32(init_cap - 1)
-		t.shards[i].grow = (init_cap * 3) >> 2
-	}
-	return t
+	return &AtomTable{}
+}
+
+fn (mut s AtomShard) init_lazy() {
+	init_cap := 64
+	s.metas = alloc_noscan_array[AtomMeta](32)
+	s.meta_len = 1 // local_idx 0 reserved
+	s.meta_cap = 32
+	s.chunks = alloc_noscan_array[AtomChunk](4)
+	s.chunk_count = 0
+	s.chunk_cap = 4
+	s.slots = alloc_noscan_array[u32](init_cap)
+	s.slot_cap = init_cap
+	s.mask = u32(init_cap - 1)
+	s.grow = (init_cap * 3) >> 2
 }
 
 // hash_bytes_32 computes a fast 32-bit hash over byte slices using 8-byte word loads.
@@ -57,7 +76,7 @@ pub fn hash_bytes_32(data []u8) u32 {
 	return hash_ptr_32(unsafe { &u8(data.data) }, data.len)
 }
 
-@[inline]
+@[inline; noescape: 'ptr'; nonnull: 'ptr'; ignore_overflow]
 pub fn hash_ptr_32(ptr &u8, n int) u32 {
 	if n <= 0 {
 		return 0
@@ -113,7 +132,7 @@ pub fn hash_string_32(s string) u32 {
 	if s.len == 0 {
 		return 0
 	}
-	return hash_bytes_32(s.bytes())
+	return hash_ptr_32(unsafe { &u8(s.str) }, s.len)
 }
 
 @[inline]
@@ -126,18 +145,21 @@ fn make_atom_id(shard_idx int, local_idx u32) AtomId {
 	return AtomId((local_idx << atom_shard_bits) | u32(shard_idx))
 }
 
-@[direct_array_access]
+@[noescape: 'ptr'; nonnull: 'ptr']
 fn (s &AtomShard) find_local_ptr(ptr &u8, len int, hash u32) u32 {
+	if _unlikely_(s.count == 0 || s.slots == unsafe { nil }) {
+		return 0
+	}
 	mut idx := (hash ^ (hash >> 16)) & s.mask
 	for {
-		local_idx := s.slots[idx]
+		local_idx := unsafe { s.slots[idx] }
 		if local_idx == 0 {
 			return 0
 		}
-		meta := s.metas[local_idx]
+		meta := unsafe { s.metas[local_idx] }
 		if meta.hash == hash && int(meta.len) == len {
-			chunk := s.chunks[meta.chunk_idx]
-			if unsafe { C.memcmp(&chunk[meta.offset], ptr, len) == 0 } {
+			chunk_ptr := unsafe { s.chunks[meta.chunk_idx].data }
+			if unsafe { C.memcmp(chunk_ptr + meta.offset, ptr, len) == 0 } {
 				return local_idx
 			}
 		}
@@ -146,84 +168,102 @@ fn (s &AtomShard) find_local_ptr(ptr &u8, len int, hash u32) u32 {
 	return 0
 }
 
-@[direct_array_access]
 fn (mut s AtomShard) rehash() {
-	new_cap := s.slots.len * 2
+	new_cap := s.slot_cap * 2
 	old_slots := s.slots
-	s.slots = []u32{len: new_cap}
+	old_cap := s.slot_cap
+	s.slots = alloc_noscan_array[u32](new_cap)
+	s.slot_cap = new_cap
 	s.mask = u32(new_cap - 1)
 	s.grow = (new_cap * 3) >> 2
-	for i in 0 .. old_slots.len {
-		local_idx := old_slots[i]
+	for i in 0 .. old_cap {
+		local_idx := unsafe { old_slots[i] }
 		if local_idx != 0 {
-			h := s.metas[local_idx].hash
+			h := unsafe { s.metas[local_idx].hash }
 			mut idx := (h ^ (h >> 16)) & s.mask
-			for s.slots[idx] != 0 {
+			for unsafe { s.slots[idx] } != 0 {
 				idx = (idx + 1) & s.mask
 			}
-			s.slots[idx] = local_idx
+			unsafe {
+				s.slots[idx] = local_idx
+			}
 		}
 	}
-	unsafe {
-		old_slots.free()
-	}
+	free_noscan(old_slots)
 }
 
-@[direct_array_access]
+@[noescape: 'ptr'; nonnull: 'ptr']
 fn (mut s AtomShard) insert_ptr(ptr &u8, len int, hash u32) u32 {
-	if s.count >= s.grow {
+	if _unlikely_(s.slots == unsafe { nil }) {
+		s.init_lazy()
+	}
+	if _unlikely_(s.count >= s.grow) {
 		s.rehash()
 	}
 	// Allocate space in chunks (+1 trailing NUL byte for safe zero-slice string conversion)
 	need := len + 1
-	mut chunk_idx := u32(0)
-	mut offset := u32(0)
-	if s.chunks.len == 0 || s.chunk_used + need > s.chunks[s.chunks.len - 1].len {
-		cap := if need > atom_chunk_size { need } else { atom_chunk_size }
-		if s.chunks.len >= s.chunks.cap {
-			new_cap := if s.chunks.cap < 4 { 4 } else { s.chunks.cap * 2 }
-			mut next_chunks := [][]u8{len: s.chunks.len, cap: new_cap}
-			for ci in 0 .. s.chunks.len {
-				next_chunks[ci] = s.chunks[ci]
-			}
-			unsafe {
-				s.chunks.free()
-			}
-			s.chunks = next_chunks
+	if s.chunk_count == 0
+		|| s.chunk_used + need > unsafe { s.chunks[s.chunk_count - 1].cap } {
+		base_cap := if s.chunk_count == 0 {
+			4096
+		} else if s.chunk_count == 1 {
+			16384
+		} else {
+			atom_chunk_size
 		}
-		s.chunks << []u8{len: cap}
+		cap := if need > base_cap { need } else { base_cap }
+		if s.chunk_count >= s.chunk_cap {
+			new_cap := if s.chunk_cap < 4 { 4 } else { s.chunk_cap * 2 }
+			s.chunks = unsafe {
+				&AtomChunk(realloc_noscan_zero(s.chunks, uint(s.chunk_cap) * uint(sizeof(AtomChunk)),
+					uint(new_cap) * uint(sizeof(AtomChunk))))
+			}
+			s.chunk_cap = new_cap
+		}
+		unsafe {
+			s.chunks[s.chunk_count] = AtomChunk{
+				data: alloc_noscan_array[u8](cap)
+				cap: cap
+			}
+		}
+		s.chunk_count++
 		s.chunk_used = 0
 	}
-	chunk_idx = u32(s.chunks.len - 1)
-	offset = u32(s.chunk_used)
+	chunk_idx := u32(s.chunk_count - 1)
+	offset := u32(s.chunk_used)
 	unsafe {
-		C.memcpy(&s.chunks[chunk_idx][offset], ptr, len)
-		s.chunks[chunk_idx][int(offset) + len] = 0
+		dst := s.chunks[chunk_idx].data + offset
+		C.memcpy(dst, ptr, len)
+		dst[len] = 0
 	}
 	s.chunk_used += need
 
-	local_idx := u32(s.metas.len)
-	if s.metas.len >= s.metas.cap {
-		new_mcap := if s.metas.cap < 32 { 32 } else { s.metas.cap * 2 }
-		mut next_metas := []AtomMeta{len: s.metas.len, cap: new_mcap}
-		unsafe {
-			C.memcpy(next_metas.data, s.metas.data, s.metas.len * int(sizeof(AtomMeta)))
-			s.metas.free()
+	local_idx := u32(s.meta_len)
+	if _unlikely_(s.meta_len >= s.meta_cap) {
+		new_mcap := if s.meta_cap < 32 { 32 } else { s.meta_cap * 2 }
+		s.metas = unsafe {
+			&AtomMeta(realloc_noscan_zero(s.metas, uint(s.meta_cap) * uint(sizeof(AtomMeta)),
+				uint(new_mcap) * uint(sizeof(AtomMeta))))
 		}
-		s.metas = next_metas
+		s.meta_cap = new_mcap
 	}
-	s.metas << AtomMeta{
-		chunk_idx: chunk_idx
-		offset: offset
-		len: u32(len)
-		hash: hash
+	unsafe {
+		s.metas[local_idx] = AtomMeta{
+			chunk_idx: chunk_idx
+			offset: offset
+			len: u32(len)
+			hash: hash
+		}
 	}
+	s.meta_len++
 
 	mut idx := (hash ^ (hash >> 16)) & s.mask
-	for s.slots[idx] != 0 {
+	for unsafe { s.slots[idx] } != 0 {
 		idx = (idx + 1) & s.mask
 	}
-	s.slots[idx] = local_idx
+	unsafe {
+		s.slots[idx] = local_idx
+	}
 	s.count++
 	return local_idx
 }
@@ -242,6 +282,7 @@ pub fn (mut t AtomTable) intern_bytes(data []u8) AtomId {
 	return t.intern_ptr(unsafe { &u8(data.data) }, data.len)
 }
 
+@[noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) intern_ptr(ptr &u8, len int) AtomId {
 	if len <= 0 {
 		return empty_atom_id
@@ -257,6 +298,7 @@ pub fn (mut t AtomTable) intern_with_hash(data []u8, hash u32) AtomId {
 	return t.intern_ptr_with_hash(unsafe { &u8(data.data) }, data.len, hash)
 }
 
+@[noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId {
 	if len <= 0 {
 		return empty_atom_id
@@ -266,7 +308,7 @@ pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId
 	t.shards[s_idx].mu.rlock()
 	existing := t.shards[s_idx].find_local_ptr(ptr, len, hash)
 	t.shards[s_idx].mu.runlock()
-	if existing != 0 {
+	if _likely_(existing != 0) {
 		return make_atom_id(s_idx, existing)
 	}
 	// Slow write path with double-check
@@ -296,6 +338,7 @@ pub fn (mut t AtomTable) get_bytes(data []u8) ?AtomId {
 	return t.get_ptr(unsafe { &u8(data.data) }, data.len)
 }
 
+@[noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) get_ptr(ptr &u8, len int) ?AtomId {
 	if len <= 0 {
 		return empty_atom_id
@@ -311,7 +354,6 @@ pub fn (mut t AtomTable) get_ptr(ptr &u8, len int) ?AtomId {
 	return make_atom_id(s_idx, local_idx)
 }
 
-@[direct_array_access]
 pub fn (mut t AtomTable) text(id AtomId) string {
 	if id == empty_atom_id {
 		return ''
@@ -322,20 +364,22 @@ pub fn (mut t AtomTable) text(id AtomId) string {
 	defer {
 		t.shards[s_idx].mu.runlock()
 	}
-	if int(local_idx) >= t.shards[s_idx].metas.len {
+	if int(local_idx) >= t.shards[s_idx].meta_len {
 		return ''
 	}
-	meta := t.shards[s_idx].metas[local_idx]
-	chunk := t.shards[s_idx].chunks[meta.chunk_idx]
-	return unsafe { tos(&u8(&chunk[meta.offset]), int(meta.len)).clone() }
+	meta := unsafe { t.shards[s_idx].metas[local_idx] }
+	chunk_ptr := unsafe { t.shards[s_idx].chunks[meta.chunk_idx].data }
+	return unsafe { tos(chunk_ptr + meta.offset, int(meta.len)).clone() }
 }
 
-@[direct_array_access]
 pub fn (mut t AtomTable) equals_bytes(id AtomId, data []u8) bool {
+	if data.len == 0 {
+		return id == empty_atom_id
+	}
 	return t.equals_ptr(id, unsafe { &u8(data.data) }, data.len)
 }
 
-@[direct_array_access]
+@[noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) equals_ptr(id AtomId, ptr &u8, len int) bool {
 	if id == empty_atom_id {
 		return len == 0
@@ -346,18 +390,17 @@ pub fn (mut t AtomTable) equals_ptr(id AtomId, ptr &u8, len int) bool {
 	defer {
 		t.shards[s_idx].mu.runlock()
 	}
-	if int(local_idx) >= t.shards[s_idx].metas.len {
+	if int(local_idx) >= t.shards[s_idx].meta_len {
 		return false
 	}
-	meta := t.shards[s_idx].metas[local_idx]
+	meta := unsafe { t.shards[s_idx].metas[local_idx] }
 	if int(meta.len) != len {
 		return false
 	}
-	chunk := t.shards[s_idx].chunks[meta.chunk_idx]
-	return unsafe { C.memcmp(&chunk[meta.offset], ptr, len) == 0 }
+	chunk_ptr := unsafe { t.shards[s_idx].chunks[meta.chunk_idx].data }
+	return unsafe { C.memcmp(chunk_ptr + meta.offset, ptr, len) == 0 }
 }
 
-@[direct_array_access]
 pub fn (mut t AtomTable) hash_of(id AtomId) u32 {
 	if id == empty_atom_id {
 		return 0
@@ -368,13 +411,12 @@ pub fn (mut t AtomTable) hash_of(id AtomId) u32 {
 	defer {
 		t.shards[s_idx].mu.runlock()
 	}
-	if int(local_idx) >= t.shards[s_idx].metas.len {
+	if int(local_idx) >= t.shards[s_idx].meta_len {
 		return 0
 	}
-	return t.shards[s_idx].metas[local_idx].hash
+	return unsafe { t.shards[s_idx].metas[local_idx].hash }
 }
 
-@[direct_array_access]
 pub fn (mut t AtomTable) len_of(id AtomId) int {
 	if id == empty_atom_id {
 		return 0
@@ -385,10 +427,10 @@ pub fn (mut t AtomTable) len_of(id AtomId) int {
 	defer {
 		t.shards[s_idx].mu.runlock()
 	}
-	if int(local_idx) >= t.shards[s_idx].metas.len {
+	if int(local_idx) >= t.shards[s_idx].meta_len {
 		return 0
 	}
-	return int(t.shards[s_idx].metas[local_idx].len)
+	return int(unsafe { t.shards[s_idx].metas[local_idx].len })
 }
 
 pub fn (mut t AtomTable) count() int {
@@ -404,25 +446,29 @@ pub fn (mut t AtomTable) count() int {
 pub fn (mut t AtomTable) free() {
 	for i in 0 .. atom_shard_count {
 		t.shards[i].mu.lock()
-		for mut chunk in t.shards[i].chunks {
-			unsafe {
-				chunk.free()
-			}
+		for ci in 0 .. t.shards[i].chunk_count {
+			free_noscan(unsafe { t.shards[i].chunks[ci].data })
 		}
-		unsafe {
-			t.shards[i].chunks.free()
-			t.shards[i].metas.free()
-			t.shards[i].slots.free()
-		}
-		t.shards[i].count = 0
+		free_noscan(t.shards[i].chunks)
+		free_noscan(t.shards[i].metas)
+		free_noscan(t.shards[i].slots)
+		t.shards[i].chunks = unsafe { nil }
+		t.shards[i].metas = unsafe { nil }
+		t.shards[i].slots = unsafe { nil }
+		t.shards[i].chunk_count = 0
+		t.shards[i].chunk_cap = 0
 		t.shards[i].chunk_used = 0
+		t.shards[i].meta_len = 0
+		t.shards[i].meta_cap = 0
+		t.shards[i].slot_cap = 0
+		t.shards[i].count = 0
 		t.shards[i].mu.unlock()
 	}
 }
 
 // ============================================================================
 // Per-thread NameCache: 4096 short (<=16B) + 2048 long (<=32B) slots
-// using C.memcpy 8-byte word loads (per v-microbench.md & ts-rattle names.rt).
+// Backed by unmanaged C.calloc (alloc_noscan_array) with C.memcpy 8-byte loads.
 // ============================================================================
 
 pub const name_cache_short_bits = 12
@@ -459,14 +505,15 @@ pub mut:
 	long  []LongNameSlot
 }
 
+@[must_use]
 pub fn new_name_cache() NameCache {
 	return NameCache{
-		short: []ShortNameSlot{len: name_cache_short_slots}
-		long: []LongNameSlot{len: name_cache_long_slots}
+		short: make_unmanaged_array[ShortNameSlot](name_cache_short_slots, name_cache_short_slots)
+		long: make_unmanaged_array[LongNameSlot](name_cache_long_slots, name_cache_long_slots)
 	}
 }
 
-@[inline]
+@[inline; ignore_overflow]
 fn name_cache_index(lo u64, hi u64, bits_count u32) int {
 	k1 := u64(0x9e37_79b9_7f4a_7c15)
 	k2 := u64(0xc2b2_ae3d_27d4_eb4f)
@@ -481,7 +528,7 @@ pub fn load_short_words(buf []u8, pos int, len int) (u64, u64) {
 	if len <= 0 {
 		return 0, 0
 	}
-	if pos + 16 <= buf.len {
+	if _likely_(pos + 16 <= buf.len) {
 		lo = load_u64_le(buf, pos)
 		hi = load_u64_le(buf, pos + 8)
 		if len < 8 {
@@ -513,7 +560,7 @@ pub fn load_long_words(buf []u8, pos int, len int) (u64, u64, u64, u64) {
 	mut w1 := u64(0)
 	mut w2 := u64(0)
 	mut w3 := u64(0)
-	if pos + 32 <= buf.len {
+	if _likely_(pos + 32 <= buf.len) {
 		w0 = load_u64_le(buf, pos)
 		w1 = load_u64_le(buf, pos + 8)
 		w2 = load_u64_le(buf, pos + 16)
@@ -554,6 +601,9 @@ pub fn load_long_words(buf []u8, pos int, len int) (u64, u64, u64, u64) {
 
 @[direct_array_access; inline]
 pub fn (c &NameCache) lookup_short(lo u64, hi u64, len u8) (AtomId, u16, bool) {
+	if c.short.len == 0 {
+		return empty_atom_id, 0, false
+	}
 	idx := name_cache_index(lo, hi, name_cache_short_bits)
 	slot := c.short[idx]
 	if slot.len == len && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0 && slot.atom != empty_atom_id {
@@ -564,6 +614,9 @@ pub fn (c &NameCache) lookup_short(lo u64, hi u64, len u8) (AtomId, u16, bool) {
 
 @[direct_array_access; inline]
 pub fn (mut c NameCache) insert_short(lo u64, hi u64, len u8, atom AtomId, kind u16) {
+	if c.short.len == 0 {
+		return
+	}
 	idx := name_cache_index(lo, hi, name_cache_short_bits)
 	c.short[idx] = ShortNameSlot{
 		lo: lo
@@ -579,11 +632,18 @@ pub fn (mut c NameCache) get_or_intern(mut table AtomTable, buf []u8, pos int, l
 	if len <= 0 {
 		return empty_atom_id, 0
 	}
+	if c.short.len == 0 {
+		c.short = make_unmanaged_array[ShortNameSlot](name_cache_short_slots, name_cache_short_slots)
+	}
+	if c.long.len == 0 {
+		c.long = make_unmanaged_array[LongNameSlot](name_cache_long_slots, name_cache_long_slots)
+	}
 	if len <= 16 {
 		lo, hi := load_short_words(buf, pos, len)
 		idx := name_cache_index(lo, hi, name_cache_short_bits)
 		slot := c.short[idx]
-		if slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0 && slot.atom != empty_atom_id {
+		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
+			&& slot.atom != empty_atom_id) {
 			return slot.atom, slot.kind
 		}
 		ptr := unsafe { &u8(buf.data) + pos }
@@ -604,9 +664,9 @@ pub fn (mut c NameCache) get_or_intern(mut table AtomTable, buf []u8, pos int, l
 		mixed1 := w1 ^ ((w3 << 32) | (w3 >> 32))
 		idx := name_cache_index(mixed0, mixed1, name_cache_long_bits)
 		slot := c.long[idx]
-		if slot.len == u16(len)
+		if _likely_(slot.len == u16(len)
 			&& ((slot.w0 ^ w0) | (slot.w1 ^ w1) | (slot.w2 ^ w2) | (slot.w3 ^ w3)) == 0
-			&& slot.atom != empty_atom_id {
+			&& slot.atom != empty_atom_id) {
 			return slot.atom, slot.kind
 		}
 		ptr := unsafe { &u8(buf.data) + pos }
@@ -650,18 +710,16 @@ pub fn (mut c NameCache) get_or_intern(mut table AtomTable, buf []u8, pos int, l
 
 pub fn (mut c NameCache) reset() {
 	unsafe {
-		if c.short.len > 0 {
-			C.memset(c.short.data, 0, c.short.len * int(sizeof(ShortNameSlot)))
+		if c.short.len > 0 && c.short.data != nil {
+			C.memset(c.short.data, 0, uint(c.short.len) * uint(sizeof(ShortNameSlot)))
 		}
-		if c.long.len > 0 {
-			C.memset(c.long.data, 0, c.long.len * int(sizeof(LongNameSlot)))
+		if c.long.len > 0 && c.long.data != nil {
+			C.memset(c.long.data, 0, uint(c.long.len) * uint(sizeof(LongNameSlot)))
 		}
 	}
 }
 
 pub fn (mut c NameCache) free() {
-	unsafe {
-		c.short.free()
-		c.long.free()
-	}
+	free_unmanaged_array(mut c.short)
+	free_unmanaged_array(mut c.long)
 }

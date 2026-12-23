@@ -444,3 +444,94 @@ fn test_shared_speculative_avoidance_and_reservation_race() {
 	_ = vals
 	_ = id_gen
 }
+
+fn test_unmanaged_array_buf_and_node_slab_growth() {
+	mut arr := make_unmanaged_array[u32](16, 4)
+	assert arr.len == 4 && arr.cap == 16
+	for i in 0 .. 4 {
+		assert arr[i] == 0
+		arr[i] = u32(i + 10)
+	}
+	grow_unmanaged_array(mut arr, 100)
+	assert arr.cap >= 100 && arr.len == 4
+	assert arr[0] == 10 && arr[3] == 13
+	// Ensure newly extended capacity is zero-initialized
+	unsafe {
+		arr.len = 100
+	}
+	for i in 4 .. 100 {
+		assert arr[i] == 0
+	}
+	free_unmanaged_array(mut arr)
+	assert arr.len == 0 && arr.cap == 0
+
+	mut ubuf := new_unmanaged_buf[u64](0)
+	for i in u64(0) .. u64(250) {
+		ubuf.push(i * 5)
+	}
+	assert ubuf.len == 250
+	assert ubuf.get(249) == 249 * 5
+	ubuf.set(10, 999)
+	assert *ubuf.get_ptr(10) == 999
+	sl := ubuf.as_slice()
+	assert sl.len == 250 && sl[10] == 999
+	ubuf.clear()
+	assert ubuf.len == 0
+	ubuf.free()
+
+	// Unmanaged NodeSlabPool multi-growth & zeroed slots
+	mut npool := new_node_slab_pool(32)
+	assert npool.unmanaged
+	mut ids := []NodeId{cap: 120}
+	for i in 0 .. 120 {
+		nid := npool.alloc_node(NodeHeader{
+			kind: u16(i + 1)
+			class: 2
+			bits: 1
+			flags: 0x20
+			parent: nil_node_id
+			pos: i32(i * 3)
+			end: i32(i * 3 + 2)
+			id: u32(i + 1)
+		}, 4)
+		for s in 0 .. 4 {
+			assert npool.get_slot(nid, s) == 0
+		}
+		npool.set_slot(nid, 2, u32(i + 77))
+		ids << nid
+	}
+	assert npool.count == 120
+	for i, nid in ids {
+		assert npool.kind(nid) == u16(i + 1)
+		assert npool.get_slot(nid, 2) == u32(i + 77)
+	}
+	npool.reset()
+	assert npool.count == 0
+	nid2 := npool.alloc_node(NodeHeader{
+		kind: 55
+	}, 2)
+	assert npool.get_slot(nid2, 0) == 0 && npool.get_slot(nid2, 1) == 0
+	npool.free()
+}
+
+fn test_atom_table_unmanaged_multi_chunk() {
+	mut table := new_atom_table()
+	defer {
+		table.free()
+	}
+	// Intern >2000 distinct long strings to force multiple 64 KiB chunks & rehashes
+	mut ids := []AtomId{cap: 2200}
+	for i in 0 .. 2200 {
+		s := 'atom_unmanaged_chunk_test_identifier_prefix_${i}_suffix_${i * 7}'
+		id := table.intern(s)
+		assert id != empty_atom_id
+		assert table.text(id) == s
+		assert hash_string_32(s) == table.hash_of(id)
+		ids << id
+	}
+	assert table.count() == 2200
+	for i in 0 .. 2200 {
+		s := 'atom_unmanaged_chunk_test_identifier_prefix_${i}_suffix_${i * 7}'
+		assert table.intern(s) == ids[i]
+	}
+}

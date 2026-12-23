@@ -15,22 +15,22 @@ pub fn load_u64_le(buf []u8, pos int) u64 {
 	return w
 }
 
-@[inline]
+@[inline; ignore_overflow]
 pub fn splat_byte(b u8) u64 {
 	return u64(b) * swar_ones
 }
 
-@[inline]
+@[inline; ignore_overflow]
 pub fn has_zero_byte(x u64) bool {
 	return ((x - swar_ones) & ~x & swar_highs) != 0
 }
 
-@[inline]
+@[inline; ignore_overflow]
 pub fn zero_byte_mask(x u64) u64 {
 	return (x - swar_ones) & ~x & swar_highs
 }
 
-@[inline]
+@[inline; ignore_overflow]
 pub fn has_byte(x u64, splat u64) bool {
 	return has_zero_byte(x ^ splat)
 }

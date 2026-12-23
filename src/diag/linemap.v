@@ -58,7 +58,7 @@ pub fn new_line_map_bytes(buf []u8) LineMap {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (lm &LineMap) line_count() int {
 	return lm.line_starts.len
 }
@@ -167,8 +167,22 @@ pub fn (lm &LineMap) line_bounds(text_len int, line int) (int, int) {
 	if lm.line_starts.len == 0 || line < 0 || line >= lm.line_starts.len {
 		return 0, 0
 	}
-	start := int(lm.line_starts[line])
-	end := if line + 1 < lm.line_starts.len { int(lm.line_starts[line + 1]) } else { text_len }
+	raw_start := int(lm.line_starts[line])
+	start := if raw_start < 0 {
+		0
+	} else if raw_start > text_len {
+		text_len
+	} else {
+		raw_start
+	}
+	raw_end := if line + 1 < lm.line_starts.len { int(lm.line_starts[line + 1]) } else { text_len }
+	end := if raw_end < start {
+		start
+	} else if raw_end > text_len {
+		text_len
+	} else {
+		raw_end
+	}
 	return start, end
 }
 

@@ -152,3 +152,33 @@ fn test_wave5_flat_map_u64_and_noscan_cross_module() {
 	assert got2 == 777
 	pmap.free()
 }
+
+fn test_wave8_unmanaged_node_pool_and_zero_gc_diag_builder() {
+	mut pool := mem.new_node_slab_pool(32)
+	assert pool.unmanaged
+	nid := pool.alloc_node(mem.NodeHeader{
+		kind: 42
+		pos: 0
+		end: 10
+		id: 1
+	}, 3)
+	pool.set_slot(nid, 1, 12345)
+	assert pool.kind(nid) == 42
+	assert pool.get_slot(nid, 1) == 12345
+	pool.free()
+
+	mut ubuf := mem.new_unmanaged_buf[u32](8)
+	ubuf.push(11)
+	ubuf.push(22)
+	assert ubuf.get(0) == 11 && ubuf.get(1) == 22
+	ubuf.free()
+
+	t1005 := diag.diagnostic_by_code(1005) or { panic('missing TS1005') }
+	d := diag.new_diagnostic(mem.FileId(1), '/p/test.ts', 0, 1, t1005, ';')
+	lm := diag.new_line_map('let x = 1\n')
+	out := diag.format_diagnostic(d, 'let x = 1\n', &lm, diag.FormatOptions{
+		pretty: false
+		current_directory: '/p'
+	})
+	assert out == "test.ts(1,1): error TS1005: ';' expected.\n"
+}

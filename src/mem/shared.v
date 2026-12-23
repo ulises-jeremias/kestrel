@@ -7,11 +7,13 @@ import sync.stdatomic
 // CancelToken: Lock-free cooperative cancellation token
 // ============================================================================
 
+@[noinit]
 pub struct CancelToken {
 mut:
 	flag u64
 }
 
+@[must_use]
 pub fn new_cancel_token() &CancelToken {
 	return &CancelToken{
 		flag: 0
@@ -23,9 +25,9 @@ pub fn (mut c CancelToken) cancel() {
 	stdatomic.store_u64(&c.flag, 1)
 }
 
-@[inline]
+@[inline; must_use]
 pub fn (c &CancelToken) is_cancelled() bool {
-	return stdatomic.load_u64(&c.flag) != 0
+	return _unlikely_(stdatomic.load_u64(&c.flag) != 0)
 }
 
 @[inline]
@@ -54,13 +56,13 @@ const set_slot_end = u64(2) << 32
 
 const spread_mix = u64(0xd6e8_feb8_6659_fd93)
 
-@[inline]
+@[inline; ignore_overflow]
 fn mix_hash32(hash u32) u32 {
 	x := u64(hash ^ (hash >> 15)) * spread_mix
 	return u32(x >> 32)
 }
 
-@[inline]
+@[inline; ignore_overflow]
 fn mix_pair64(key u64) u32 {
 	x := key * spread_mix
 	return u32(((x ^ (x >> 32)) * spread_mix) >> 32)
@@ -93,6 +95,7 @@ fn new_shared_set_array(homes u32) &SharedSetArray {
 	}
 }
 
+@[aligned: 64]
 struct SharedSetShard {
 mut:
 	gen     u64
@@ -101,11 +104,13 @@ mut:
 	arrs    [30]&SharedSetArray
 }
 
+@[noinit]
 pub struct SharedHandleSet {
 mut:
 	shards [64]SharedSetShard
 }
 
+@[must_use]
 pub fn new_shared_handle_set(initial_homes_per_shard int) &SharedHandleSet {
 	mut homes := u32(64)
 	for int(homes) < initial_homes_per_shard {
@@ -470,6 +475,7 @@ fn new_shared_pair_array(homes u32) &SharedPairArray {
 	}
 }
 
+@[aligned: 64]
 struct SharedPairShard {
 mut:
 	gen     u64
@@ -478,6 +484,7 @@ mut:
 	arrs    [30]&SharedPairArray
 }
 
+@[noinit]
 pub struct SharedPairMap {
 mut:
 	shards          [64]SharedPairShard
@@ -486,6 +493,7 @@ mut:
 	end_key_cell    u64
 }
 
+@[must_use]
 pub fn new_shared_pair_map(initial_homes_per_shard int) &SharedPairMap {
 	mut homes := u32(64)
 	for int(homes) < initial_homes_per_shard {

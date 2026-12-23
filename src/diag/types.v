@@ -1,6 +1,7 @@
 module diag
 
 import mem
+import strings
 
 pub enum ExitStatus as int {
 	success                       = 0
@@ -61,7 +62,7 @@ pub fn format_template(tmpl string, args []string) string {
 	if args.len == 0 || !tmpl.contains('{') {
 		return tmpl
 	}
-	mut out := []u8{cap: tmpl.len + args.len * 8}
+	mut sb := strings.new_builder(tmpl.len + args.len * 8)
 	mut i := 0
 	n := tmpl.len
 	for i < n {
@@ -74,19 +75,16 @@ pub fn format_template(tmpl string, args []string) string {
 			if j > i + 1 && j < n && tmpl[j] == `}` {
 				idx := tmpl[i + 1..j].int()
 				if idx >= 0 && idx < args.len {
-					arg := args[idx]
-					for k in 0 .. arg.len {
-						out << arg[k]
-					}
+					sb.write_string(args[idx])
 					i = j + 1
 					continue
 				}
 			}
 		}
-		out << b
+		sb.write_byte(b)
 		i++
 	}
-	return out.bytestr()
+	return sb.str()
 }
 
 pub fn new_diagnostic(file_id mem.FileId, file_name string, start i32, length i32, tmpl &DiagnosticTemplate, args ...string) Diagnostic {
@@ -106,10 +104,14 @@ pub fn new_diagnostic(file_id mem.FileId, file_name string, start i32, length i3
 	}
 }
 
+@[noinline]
 pub fn new_diagnostic_by_code(file_id mem.FileId, file_name string, start i32, length i32, code u32, args ...string) Diagnostic {
 	if tmpl := diagnostic_by_code(code) {
 		return new_diagnostic(file_id, file_name, start, length, tmpl, ...args)
 	}
+	mut sb := strings.new_builder(32)
+	sb.write_string('Unknown diagnostic TS')
+	sb.write_u_decimal(u64(code))
 	return Diagnostic{
 		file_id: file_id
 		file_name: file_name
@@ -117,7 +119,7 @@ pub fn new_diagnostic_by_code(file_id mem.FileId, file_name string, start i32, l
 		length: length
 		code: code
 		category: .error
-		message: 'Unknown diagnostic TS${code}'
+		message: sb.str()
 		message_args: args.clone()
 	}
 }

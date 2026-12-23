@@ -107,3 +107,52 @@ fn test_locale_catalog_gzip() {
 	assert loc_msg.contains(';')
 	assert loc_msg != t1005.text
 }
+
+fn test_formatter_multiline_chain_tabs_and_related() {
+	t2322 := diagnostic_by_code(2322) or { panic('missing TS2322') }
+	t1005 := diagnostic_by_code(1005) or { panic('missing TS1005') }
+
+	text := '\tline1\n\tline2\n\tline3\n\tline4\n\tline5\n\tline6\n'
+	lm := new_line_map(text)
+	mut d := new_diagnostic(mem.FileId(1), '/root/pkg/multi.ts', 1, i32(text.len - 2), t2322,
+		'A', 'B')
+	d.message_chain = [
+		Diagnostic{
+			message: 'Child chain detail'
+			message_chain: [
+				Diagnostic{
+					message: 'Nested chain detail'
+				},
+			]
+		},
+	]
+	d.related = [
+		new_diagnostic(mem.FileId(1), '/root/pkg/multi.ts', 7, 5, t1005, ';'),
+	]
+
+	pretty := format_diagnostic(d, text, &lm, FormatOptions{
+		pretty: true
+		current_directory: '/root'
+	})
+	assert pretty.contains('pkg/multi.ts')
+	assert pretty.contains('...') // >= 5 lines ellipsis
+	assert pretty.contains('  Child chain detail')
+	assert pretty.contains('    Nested chain detail')
+	assert pretty.contains("';' expected.")
+
+	// format_diagnostics batch builder
+	batch := format_diagnostics([d], fn [text] (_ string) string {
+		return text
+	}, fn [lm] (_ string) &LineMap {
+		return &lm
+	}, FormatOptions{
+		pretty: false
+		current_directory: '/root'
+	})
+	assert batch.starts_with('pkg/multi.ts(1,2): error TS2322:')
+	assert batch.contains('  Child chain detail')
+
+	// Unknown code fallback uses builder cleanly
+	unk := new_diagnostic_by_code(mem.nil_file_id, '', 0, 0, 9999999)
+	assert unk.message == 'Unknown diagnostic TS9999999'
+}

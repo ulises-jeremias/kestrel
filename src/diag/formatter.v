@@ -1,5 +1,7 @@
 module diag
 
+import strings
+
 const ansi_grey = '\x1b[90m'
 const ansi_red = '\x1b[91m'
 const ansi_yellow = '\x1b[93m'
@@ -16,6 +18,7 @@ pub:
 	use_case_sensitive_file_names bool = true
 }
 
+@[inline]
 fn category_ansi(cat DiagnosticCategory) string {
 	return match cat {
 		.error { ansi_red }
@@ -25,6 +28,7 @@ fn category_ansi(cat DiagnosticCategory) string {
 	}
 }
 
+@[inline]
 fn diag_prefix(d Diagnostic) string {
 	if d.source.len > 0 {
 		return d.source
@@ -36,194 +40,311 @@ fn display_path(file_name string, opts FormatOptions) string {
 	if opts.current_directory.len == 0 || file_name.len == 0 {
 		return file_name
 	}
-	prefix := if opts.current_directory.ends_with('/') {
-		opts.current_directory
+	has_slash := opts.current_directory.ends_with('/')
+	prefix_len := if has_slash {
+		opts.current_directory.len
 	} else {
-		opts.current_directory + '/'
+		opts.current_directory.len + 1
+	}
+	if file_name.len <= prefix_len {
+		return file_name
 	}
 	if opts.use_case_sensitive_file_names {
-		if file_name.starts_with(prefix) {
-			return file_name[prefix.len..]
+		if file_name.starts_with(opts.current_directory)
+			&& (has_slash || file_name[opts.current_directory.len] == `/`) {
+			return file_name[prefix_len..]
 		}
 	} else {
-		if file_name.to_lower().starts_with(prefix.to_lower()) {
-			return file_name[prefix.len..]
+		if file_name[..opts.current_directory.len].to_lower() == opts.current_directory.to_lower()
+			&& (has_slash || file_name[opts.current_directory.len] == `/`) {
+			return file_name[prefix_len..]
 		}
 	}
 	return file_name
 }
 
-fn flatten_message(d Diagnostic, nl string) string {
-	if d.message_chain.len == 0 {
-		return d.message
+fn write_repeat_byte(mut sb strings.Builder, b u8, count int) {
+	for _ in 0 .. count {
+		sb.write_byte(b)
 	}
-	mut out := []string{}
-	out << d.message
+}
+
+fn write_decimal_digits(n u64) int {
+	mut v := n
+	mut digits := 1
+	for v >= 10 {
+		v /= 10
+		digits++
+	}
+	return digits
+}
+
+fn append_flattened_message(mut sb strings.Builder, d Diagnostic, nl string) {
+	sb.write_string(d.message)
 	for child in d.message_chain {
-		append_chain_lines(mut out, child, 1)
+		append_chain_lines(mut sb, child, 1, nl)
 	}
-	return out.join(nl)
 }
 
-fn append_chain_lines(mut out []string, chain Diagnostic, level int) {
-	indent := '  '.repeat(level)
-	out << '${indent}${chain.message}'
+fn append_chain_lines(mut sb strings.Builder, chain Diagnostic, level int, nl string) {
+	sb.write_string(nl)
+	write_repeat_byte(mut sb, ` `, level * 2)
+	sb.write_string(chain.message)
 	for child in chain.message_chain {
-		append_chain_lines(mut out, child, level + 1)
+		append_chain_lines(mut sb, child, level + 1, nl)
 	}
 }
 
-fn rjust_str(s string, width int) string {
-	if s.len >= width {
-		return s
+fn write_rjust_str(mut sb strings.Builder, s string, width int) {
+	if s.len < width {
+		write_repeat_byte(mut sb, ` `, width - s.len)
 	}
-	return ' '.repeat(width - s.len) + s
+	sb.write_string(s)
 }
 
-fn trim_right_ws(s string) string {
-	mut end := s.len
-	for end > 0 {
-		c := s[end - 1]
+fn write_rjust_u64(mut sb strings.Builder, val u64, width int) {
+	d := write_decimal_digits(val)
+	if d < width {
+		write_repeat_byte(mut sb, ` `, width - d)
+	}
+	sb.write_u_decimal(val)
+}
+
+fn trim_right_ws_bounds(text string, start int, end int) int {
+	mut e := end
+	for e > start {
+		c := text[e - 1]
 		if c == ` ` || c == `\t` || c == `\r` || c == `\n` {
-			end--
+			e--
 		} else {
 			break
 		}
 	}
-	return s[..end]
+	return e
 }
 
-fn format_code_snippet(text string, lm &LineMap, start int, length int, squiggle_color string, indent string, nl string) string {
-	if text.len == 0 || lm.line_starts.len == 0 {
-		return ''
+fn write_line_replacing_tabs(mut sb strings.Builder, text string, start int, end int) {
+	for i in start .. end {
+		c := text[i]
+		if c == `\t` {
+			sb.write_byte(` `)
+		} else {
+			sb.write_byte(c)
+		}
 	}
-	first_line, first_col := lm.line_and_utf16_column(text, start)
-	mut last_line, mut last_col := lm.line_and_utf16_column(text, start + length)
+}
+
+fn utf16_len_line_replacing_tabs(text string, start int, end int) int {
+	// Tab becomes a single space ' ' (1 UTF-16 code unit), same as tab itself (1 unit).
+	return utf16_len_slice(text, start, end)
+}
+
+@[noinline]
+fn append_code_snippet(mut sb strings.Builder, text string, lm &LineMap, start int, length int, squiggle_color string, indent string, nl string) {
+	if text.len == 0 || lm.line_starts.len == 0 {
+		return
+	}
+	clamped_start := if start < 0 {
+		0
+	} else if start > text.len {
+		text.len
+	} else {
+		start
+	}
+	raw_end := start + if length < 0 { 0 } else { length }
+	clamped_end := if raw_end < clamped_start {
+		clamped_start
+	} else if raw_end > text.len {
+		text.len
+	} else {
+		raw_end
+	}
+
+	first_line, first_col := lm.line_and_utf16_column(text, clamped_start)
+	mut last_line, mut last_col := lm.line_and_utf16_column(text, clamped_end)
 	if length == 0 {
 		last_col++
 	}
 	last_line_of_file := lm.line_count() - 1
 	has_more_than_five := last_line - first_line >= 4
-	mut gutter_width := '${last_line + 1}'.len
+	mut gutter_width := write_decimal_digits(u64(last_line + 1))
 	if has_more_than_five && gutter_width < 3 {
 		gutter_width = 3
 	}
 
-	mut out := []string{}
 	mut i := first_line
 	for i <= last_line {
-		out << nl
+		sb.write_string(nl)
 		if has_more_than_five && first_line + 1 < i && i < last_line - 1 {
-			ell := rjust_str('...', gutter_width)
-			out << '${indent}${ansi_gutter}${ell}${ansi_reset} ${nl}'
+			sb.write_string(indent)
+			sb.write_string(ansi_gutter)
+			write_rjust_str(mut sb, '...', gutter_width)
+			sb.write_string(ansi_reset)
+			sb.write_byte(` `)
+			sb.write_string(nl)
 			i = last_line - 1
 		}
 		l_start, mut l_end := lm.line_bounds(text.len, i)
 		if i == last_line_of_file {
 			l_end = text.len
 		}
-		line_content := trim_right_ws(text[l_start..l_end]).replace('\t', ' ')
-		num_str := rjust_str('${i + 1}', gutter_width)
-		out << '${indent}${ansi_gutter}${num_str}${ansi_reset} ${line_content}${nl}'
+		trimmed_end := trim_right_ws_bounds(text, l_start, l_end)
+		sb.write_string(indent)
+		sb.write_string(ansi_gutter)
+		write_rjust_u64(mut sb, u64(i + 1), gutter_width)
+		sb.write_string(ansi_reset)
+		sb.write_byte(` `)
+		write_line_replacing_tabs(mut sb, text, l_start, trimmed_end)
+		sb.write_string(nl)
 
-		pad_str := ' '.repeat(gutter_width)
-		mut squiggle := ''
+		sb.write_string(indent)
+		sb.write_string(ansi_gutter)
+		write_repeat_byte(mut sb, ` `, gutter_width)
+		sb.write_string(ansi_reset)
+		sb.write_byte(` `)
+		sb.write_string(squiggle_color)
 		if i == first_line {
-			last_char := if i == last_line { last_col } else { utf16_len(line_content) }
+			last_char := if i == last_line {
+				last_col
+			} else {
+				utf16_len_line_replacing_tabs(text, l_start, trimmed_end)
+			}
 			count := if last_char > first_col { last_char - first_col } else { 1 }
-			squiggle = ' '.repeat(first_col) + '~'.repeat(count)
+			write_repeat_byte(mut sb, ` `, first_col)
+			write_repeat_byte(mut sb, `~`, count)
 		} else if i == last_line {
 			count := if last_col > 0 { last_col } else { 1 }
-			squiggle = '~'.repeat(count)
+			write_repeat_byte(mut sb, `~`, count)
 		} else {
-			count := utf16_len(line_content)
-			squiggle = '~'.repeat(if count > 0 { count } else { 1 })
+			count := utf16_len_line_replacing_tabs(text, l_start, trimmed_end)
+			write_repeat_byte(mut sb, `~`, if count > 0 { count } else { 1 })
 		}
-		out << '${indent}${ansi_gutter}${pad_str}${ansi_reset} ${squiggle_color}${squiggle}${ansi_reset}'
+		sb.write_string(ansi_reset)
 		i++
 	}
-	return out.join('')
 }
 
-pub fn format_diagnostic(d Diagnostic, text string, lm &LineMap, opts FormatOptions) string {
+@[noinline]
+pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text string, lm &LineMap, opts FormatOptions) {
 	nl := if opts.new_line.len == 0 { '\n' } else { opts.new_line }
 	prefix := diag_prefix(d)
-	msg := flatten_message(d, nl)
 
 	if !opts.pretty {
 		if d.file_name.len > 0 {
 			line, col := lm.line_and_utf16_column(text, int(d.start))
-			rel := display_path(d.file_name, opts)
-			return '${rel}(${line + 1},${col + 1}): ${d.category.str()} ${prefix}${d.code}: ${msg}${nl}'
+			sb.write_string(display_path(d.file_name, opts))
+			sb.write_byte(`(`)
+			sb.write_decimal(i64(line + 1))
+			sb.write_byte(`,`)
+			sb.write_decimal(i64(col + 1))
+			sb.write_string('): ')
 		}
-		return '${d.category.str()} ${prefix}${d.code}: ${msg}${nl}'
+		sb.write_string(d.category.str())
+		sb.write_byte(` `)
+		sb.write_string(prefix)
+		sb.write_u_decimal(u64(d.code))
+		sb.write_string(': ')
+		append_flattened_message(mut sb, d, nl)
+		sb.write_string(nl)
+		return
 	}
 
-	mut out := []string{}
 	if d.file_name.len > 0 {
 		line, col := lm.line_and_utf16_column(text, int(d.start))
-		rel := display_path(d.file_name, opts)
-		out << '${ansi_cyan}${rel}${ansi_reset}:${ansi_yellow}${line + 1}${ansi_reset}:${ansi_yellow}${col + 1}${ansi_reset} - '
+		sb.write_string(ansi_cyan)
+		sb.write_string(display_path(d.file_name, opts))
+		sb.write_string(ansi_reset)
+		sb.write_byte(`:`)
+		sb.write_string(ansi_yellow)
+		sb.write_decimal(i64(line + 1))
+		sb.write_string(ansi_reset)
+		sb.write_byte(`:`)
+		sb.write_string(ansi_yellow)
+		sb.write_decimal(i64(col + 1))
+		sb.write_string(ansi_reset)
+		sb.write_string(' - ')
 	}
 	cat_color := category_ansi(d.category)
-	out << '${cat_color}${d.category.str()}${ansi_reset}'
-	out << '${ansi_grey} ${prefix}${d.code}: ${ansi_reset}'
-	out << msg
+	sb.write_string(cat_color)
+	sb.write_string(d.category.str())
+	sb.write_string(ansi_reset)
+	sb.write_string(ansi_grey)
+	sb.write_byte(` `)
+	sb.write_string(prefix)
+	sb.write_u_decimal(u64(d.code))
+	sb.write_string(': ')
+	sb.write_string(ansi_reset)
+	append_flattened_message(mut sb, d, nl)
 	if d.file_name.len > 0 && d.code != 6500 && text.len > 0 {
-		out << nl
-		out << format_code_snippet(text, lm, int(d.start), int(d.length), cat_color, '', nl)
-		out << nl
+		sb.write_string(nl)
+		append_code_snippet(mut sb, text, lm, int(d.start), int(d.length), cat_color, '', nl)
+		sb.write_string(nl)
+	}
+	empty_lm := LineMap{
+		line_starts: [i32(0)]
+		is_ascii: true
 	}
 	for rel_info in d.related {
 		if rel_info.file_name.len > 0 {
-			out << nl
-			out << '  '
-			rel_path := display_path(rel_info.file_name, opts)
-			// Note: caller can pre-resolve related file line_map; fallback to single-line if same file
-			rel_lm := if rel_info.file_name == d.file_name { lm } else { &LineMap{
-				line_starts: [i32(0)]
-				is_ascii: true
-			} }
-			r_line, r_col := rel_lm.line_and_utf16_column(if rel_info.file_name == d.file_name {
-				text
-			} else {
-				''
-			}, int(rel_info.start))
-			out << '${ansi_cyan}${rel_path}${ansi_reset}:${ansi_yellow}${r_line + 1}${ansi_reset}:${ansi_yellow}${r_col + 1}${ansi_reset} - '
-			out << flatten_message(rel_info, nl)
-			if rel_info.file_name == d.file_name && text.len > 0 {
-				out << format_code_snippet(text, lm, int(rel_info.start), int(rel_info.length),
+			sb.write_string(nl)
+			sb.write_string('  ')
+			same_file := rel_info.file_name == d.file_name
+			rel_lm := if same_file { lm } else { &empty_lm }
+			rel_text := if same_file { text } else { '' }
+			r_line, r_col := rel_lm.line_and_utf16_column(rel_text, int(rel_info.start))
+			sb.write_string(ansi_cyan)
+			sb.write_string(display_path(rel_info.file_name, opts))
+			sb.write_string(ansi_reset)
+			sb.write_byte(`:`)
+			sb.write_string(ansi_yellow)
+			sb.write_decimal(i64(r_line + 1))
+			sb.write_string(ansi_reset)
+			sb.write_byte(`:`)
+			sb.write_string(ansi_yellow)
+			sb.write_decimal(i64(r_col + 1))
+			sb.write_string(ansi_reset)
+			sb.write_string(' - ')
+			append_flattened_message(mut sb, rel_info, nl)
+			if same_file && text.len > 0 {
+				append_code_snippet(mut sb, text, lm, int(rel_info.start), int(rel_info.length),
 					ansi_cyan, '    ', nl)
 			}
 		}
-		out << nl
+		sb.write_string(nl)
 	}
-	return out.join('')
 }
 
+@[noinline]
+pub fn format_diagnostic(d Diagnostic, text string, lm &LineMap, opts FormatOptions) string {
+	mut sb := strings.new_builder(if opts.pretty { 256 } else { 96 })
+	append_formatted_diagnostic(mut sb, d, text, lm, opts)
+	return sb.str()
+}
+
+@[noinline]
 pub fn format_diagnostics(diags []Diagnostic, get_text fn (string) string, get_linemap fn (string) &LineMap, opts FormatOptions) string {
 	if diags.len == 0 {
 		return ''
 	}
 	nl := if opts.new_line.len == 0 { '\n' } else { opts.new_line }
-	mut out := []string{cap: diags.len}
+	mut sb := strings.new_builder(diags.len * if opts.pretty { 256 } else { 96 })
+	empty_lm := LineMap{
+		line_starts: [i32(0)]
+		is_ascii: true
+	}
 	for i, d in diags {
 		if opts.pretty && i > 0 {
-			out << nl
+			sb.write_string(nl)
 		}
 		if d.file_name.len > 0 {
 			txt := get_text(d.file_name)
 			lm := get_linemap(d.file_name)
-			out << format_diagnostic(d, txt, lm, opts)
+			append_formatted_diagnostic(mut sb, d, txt, lm, opts)
 		} else {
-			empty_lm := LineMap{
-				line_starts: [i32(0)]
-				is_ascii: true
-			}
-			out << format_diagnostic(d, '', &empty_lm, opts)
+			append_formatted_diagnostic(mut sb, d, '', &empty_lm, opts)
 		}
 	}
-	return out.join('')
+	return sb.str()
 }
 
 // compare_diagnostics defines deterministic ordering:

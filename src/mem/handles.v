@@ -24,17 +24,17 @@ pub const nil_flow_id = FlowId(0)
 pub const empty_atom_id = AtomId(0)
 pub const nil_file_id = FileId(0)
 
-@[inline]
+@[inline; noalloc]
 pub fn is_nil_node(id NodeId) bool {
 	return id == nil_node_id
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn is_empty_node_list(id NodeListId) bool {
 	return id <= empty_node_list_id
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn is_empty_atom(id AtomId) bool {
 	return id == empty_atom_id
 }
@@ -51,18 +51,19 @@ pub fn new_id_allocator(start u32) IdAllocator {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (mut a IdAllocator) alloc() u32 {
 	id := a.next
 	a.next++
 	return id
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (a &IdAllocator) count() u32 {
 	return a.next - 1
 }
 
+@[inline; noalloc]
 pub fn (mut a IdAllocator) reset() {
 	a.next = 1
 }
