@@ -41,7 +41,10 @@ fn (mut p Parser) parse_return_type(pred_tok ast.SyntaxKind) mem.NodeId {
 	if !p.parse_optional(pred_tok) {
 		return mem.nil_node_id
 	}
-	return p.parse_type_or_type_predicate()
+	saved := p.set_context_flag(false, ast.nf_disallow_conditional_types_context)
+	res := p.parse_type_or_type_predicate()
+	p.context_flags = saved
+	return res
 }
 
 fn (mut p Parser) parse_type() mem.NodeId {
@@ -106,26 +109,60 @@ fn (mut p Parser) parse_type_predicate() mem.NodeId {
 
 fn (mut p Parser) parse_conditional_type() mem.NodeId {
 	pos := p.node_pos()
-	check_type := p.parse_union_type_or_higher()
+	check_type := if p.token == .bar_token || p.token == .ampersand_token
+		|| p.token == .key_of_keyword || p.token == .unique_keyword
+		|| p.token == .readonly_keyword || p.token == .infer_keyword {
+		p.parse_union_type_or_higher()
+	} else {
+		mut t := p.parse_array_or_indexed_access_type()
+		if p.token == .ampersand_token {
+			t = p.parse_union_or_intersection_tail(.intersection_type, .ampersand_token, t, pos,
+				parse_type_operator_cb)
+		}
+		if p.token == .bar_token {
+			t = p.parse_union_or_intersection_tail(.union_type, .bar_token, t, pos,
+				parse_intersection_type_cb)
+		}
+		t
+	}
 	if !p.in_context(ast.nf_disallow_conditional_types_context) && !p.sc.has_preceding_line_break()
 		&& p.parse_optional(.extends_keyword) {
-		extends_type := p.parse_type_disallow_conditional()
-		p.parse_expected(.question_token)
-		true_type := p.parse_type()
-		p.parse_expected(.colon_token)
-		false_type := p.parse_type()
-		id := p.factory.alloc(.conditional_type, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field(id, ast.slot_check_type[..], u32(check_type))
-		p.tree.set_field(id, ast.slot_extends_type[..], u32(extends_type))
-		p.tree.set_field(id, ast.slot_true_type[..], u32(true_type))
-		p.tree.set_field(id, ast.slot_false_type[..], u32(false_type))
-		p.factory.set_parent_if_needed(check_type, id)
-		p.factory.set_parent_if_needed(extends_type, id)
-		p.factory.set_parent_if_needed(true_type, id)
-		p.factory.set_parent_if_needed(false_type, id)
-		return p.finish_node(id, pos)
+		return p.parse_conditional_type_rest(pos, check_type)
 	}
 	return check_type
+}
+
+@[noinline]
+fn (mut p Parser) parse_conditional_type_rest(pos i32, check_type mem.NodeId) mem.NodeId {
+	extends_type := p.parse_type_disallow_conditional()
+	p.parse_expected(.question_token)
+	true_type := p.parse_type()
+	p.parse_expected(.colon_token)
+	false_type := p.parse_type()
+	id := p.factory.alloc(.conditional_type, ast.nb_none, ast.nf_none, pos, pos)
+	p.tree.set_field(id, ast.slot_check_type[..], u32(check_type))
+	p.tree.set_field(id, ast.slot_extends_type[..], u32(extends_type))
+	p.tree.set_field(id, ast.slot_true_type[..], u32(true_type))
+	p.tree.set_field(id, ast.slot_false_type[..], u32(false_type))
+	p.factory.set_parent_if_needed(check_type, id)
+	p.factory.set_parent_if_needed(extends_type, id)
+	p.factory.set_parent_if_needed(true_type, id)
+	p.factory.set_parent_if_needed(false_type, id)
+	return p.finish_node(id, pos)
+}
+
+@[noinline]
+fn (mut p Parser) parse_union_or_intersection_tail(kind ast.SyntaxKind, sep ast.SyntaxKind, first mem.NodeId, pos i32, parse_constituent fn (mut Parser) mem.NodeId) mem.NodeId {
+	is_union := kind == .union_type
+	mut types := [first]
+	for p.parse_optional(sep) {
+		types << p.parse_union_or_intersection_constituent(is_union, parse_constituent)
+	}
+	list_id := p.factory.new_node_list(types, pos, i32(p.sc.token_full_start()))
+	id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
+	p.tree.set_field(id, ast.slot_types[..], u32(list_id))
+	p.factory.set_list_parents(list_id, id)
+	return p.finish_node(id, pos)
 }
 
 fn (mut p Parser) parse_type_disallow_conditional() mem.NodeId {
@@ -150,12 +187,17 @@ fn parse_type_operator_cb(mut p Parser) mem.NodeId {
 
 fn (mut p Parser) parse_union_or_intersection_type(kind ast.SyntaxKind, sep ast.SyntaxKind, parse_constituent fn (mut Parser) mem.NodeId) mem.NodeId {
 	pos := p.node_pos()
+	is_union := kind == .union_type
 	has_leading := p.parse_optional(sep)
-	first := parse_constituent(mut p)
+	first := if has_leading {
+		p.parse_union_or_intersection_constituent(is_union, parse_constituent)
+	} else {
+		parse_constituent(mut p)
+	}
 	if p.token == sep || has_leading {
 		mut types := [first]
 		for p.parse_optional(sep) {
-			types << parse_constituent(mut p)
+			types << p.parse_union_or_intersection_constituent(is_union, parse_constituent)
 		}
 		list_id := p.factory.new_node_list(types, pos, i32(p.sc.token_full_start()))
 		id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
@@ -164,6 +206,26 @@ fn (mut p Parser) parse_union_or_intersection_type(kind ast.SyntaxKind, sep ast.
 		return p.finish_node(id, pos)
 	}
 	return first
+}
+
+fn (mut p Parser) parse_union_or_intersection_constituent(is_union bool, parse_constituent fn (mut Parser) mem.NodeId) mem.NodeId {
+	if p.is_start_of_function_or_constructor_type() {
+		tnode := p.parse_function_or_constructor_type()
+		code := if p.tree.kind(tnode) == .function_type {
+			if is_union { u32(1385) } else { u32(1387) }
+		} else {
+			if is_union { u32(1386) } else { u32(1388) }
+		}
+		mut s := int(p.tree.pos(tnode))
+		e := int(p.tree.end(tnode))
+		for s < e && (p.source_text[s] == ` ` || p.source_text[s] == `\t`
+			|| p.source_text[s] == `\n` || p.source_text[s] == `\r`) {
+			s++
+		}
+		p.parse_error_at_position(s, if e > s { e - s } else { 0 }, code)
+		return tnode
+	}
+	return parse_constituent(mut p)
 }
 
 fn (mut p Parser) parse_type_operator_or_higher() mem.NodeId {
@@ -254,8 +316,18 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			p.factory.set_parent_if_needed(tok, id)
 			return p.finish_node(id, pos)
 		}
-		.string_literal, .numeric_literal, .big_int_literal, .no_substitution_template_literal {
+		.string_literal, .numeric_literal, .big_int_literal {
 			lit := p.parse_literal_node(p.token)
+			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
+			p.tree.set_field(id, ast.slot_literal[..], u32(lit))
+			p.factory.set_parent_if_needed(lit, id)
+			return p.finish_node(id, pos)
+		}
+		.no_substitution_template_literal {
+			if (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
+				p.re_scan_template_token(false)
+			}
+			lit := p.parse_literal_node(.no_substitution_template_literal)
 			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
 			p.tree.set_field(id, ast.slot_literal[..], u32(lit))
 			p.factory.set_parent_if_needed(lit, id)
@@ -284,7 +356,9 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 		.open_paren_token {
 			open_pos := p.token_pos()
 			p.next_token()
+			saved_cond := p.set_context_flag(false, ast.nf_disallow_conditional_types_context)
 			inner := p.parse_type()
+			p.context_flags = saved_cond
 			p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
 			id := p.factory.alloc(.parenthesized_type, ast.nb_none, ast.nf_none, pos, pos)
 			p.tree.set_field(id, ast.slot_type[..], u32(inner))
@@ -292,13 +366,20 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			return p.finish_node(id, pos)
 		}
 		.open_bracket_token {
-			return p.parse_tuple_type()
+			saved_cond := p.set_context_flag(false, ast.nf_disallow_conditional_types_context)
+			res := p.parse_tuple_type()
+			p.context_flags = saved_cond
+			return res
 		}
 		.open_brace_token {
-			if p.is_mapped_type() {
-				return p.parse_mapped_type()
+			saved_cond := p.set_context_flag(false, ast.nf_disallow_conditional_types_context)
+			res := if p.is_mapped_type() {
+				p.parse_mapped_type()
+			} else {
+				p.parse_type_literal()
 			}
-			return p.parse_type_literal()
+			p.context_flags = saved_cond
+			return res
 		}
 		else {
 			return p.parse_type_reference()
@@ -309,8 +390,9 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 fn (mut p Parser) parse_type_reference() mem.NodeId {
 	pos := p.node_pos()
 	type_name := p.parse_entity_name(true)
-	targs := if !p.sc.has_preceding_line_break() {
-		p.try_parse_type_arguments()
+	targs := if !p.sc.has_preceding_line_break()
+		&& (p.token == .less_than_token || p.token == .less_than_less_than_token) {
+		p.parse_type_arguments()
 	} else {
 		mem.nil_node_list_id
 	}
@@ -339,8 +421,9 @@ fn (mut p Parser) parse_type_query() mem.NodeId {
 		return p.parse_import_type_at(pos, true)
 	}
 	expr_name := p.parse_entity_name(true)
-	targs := if !p.sc.has_preceding_line_break() {
-		p.try_parse_type_arguments()
+	targs := if !p.sc.has_preceding_line_break()
+		&& (p.token == .less_than_token || p.token == .less_than_less_than_token) {
+		p.parse_type_arguments()
 	} else {
 		mem.nil_node_list_id
 	}
@@ -371,8 +454,9 @@ fn (mut p Parser) parse_import_type_at(pos i32, is_type_of bool) mem.NodeId {
 	if p.parse_optional(.dot_token) {
 		qualifier = p.parse_entity_name(true)
 	}
-	targs := if !p.sc.has_preceding_line_break() {
-		p.try_parse_type_arguments()
+	targs := if !p.sc.has_preceding_line_break()
+		&& (p.token == .less_than_token || p.token == .less_than_less_than_token) {
+		p.parse_type_arguments()
 	} else {
 		mem.nil_node_list_id
 	}
@@ -415,6 +499,9 @@ fn (mut p Parser) parse_import_type_options() mem.NodeId {
 
 fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 	pos := p.node_pos()
+	if (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
+		p.re_scan_template_token(false)
+	}
 	head := p.parse_literal_node(.template_head)
 	mut spans := []mem.NodeId{}
 	spans_pos := p.node_pos()
@@ -513,21 +600,18 @@ fn parse_tuple_element_cb(mut p Parser) mem.NodeId {
 
 fn (mut p Parser) is_mapped_type() bool {
 	return p.look_ahead_bool(fn (mut p Parser) bool {
-		if p.next_token() == .open_bracket_token {
-			// `{ [K in ...]`
+		p.next_token() // skip `{`
+		if p.token == .plus_token || p.token == .minus_token {
+			return p.next_token() == .readonly_keyword && p.next_token() == .open_bracket_token
+		}
+		if p.token == .readonly_keyword {
 			p.next_token()
-			return p.is_identifier() && p.next_token() == .in_keyword
 		}
-		if p.token == .readonly_keyword || p.token == .plus_token || p.token == .minus_token {
-			if p.token == .plus_token || p.token == .minus_token {
-				p.next_token()
-			}
-			if p.token == .readonly_keyword {
-				p.next_token()
-			}
-			return p.token == .open_bracket_token
+		if p.token != .open_bracket_token {
+			return false
 		}
-		return false
+		p.next_token()
+		return p.is_identifier() && p.next_token() == .in_keyword
 	})
 }
 
@@ -908,10 +992,15 @@ fn parse_type_parameter_cb(mut p Parser) mem.NodeId {
 }
 
 fn (mut p Parser) parse_type_arguments() mem.NodeListId {
+	saved := p.set_context_flag(false, ast.nf_disallow_conditional_types_context)
+	if p.token == .less_than_less_than_token {
+		p.re_scan_less_than_token()
+	}
 	p.parse_expected(.less_than_token)
 	targs := p.parse_delimited_list(.type_arguments, parse_type_cb, false)
 	p.re_scan_greater_token()
 	p.parse_expected(.greater_than_token)
+	p.context_flags = saved
 	return targs
 }
 
