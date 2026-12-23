@@ -451,7 +451,7 @@ fn (mut t DtsTransformer) transform_function_dts(node mem.NodeId, in_namespace b
 	params := t.transform_parameters_dts(t.ctx.parameters_of(node))
 	mut ret_type := t.ctx.type_of(node)
 	if ret_type == mem.nil_node_id {
-		ret_type = t.resolver.create_return_type_of_signature(mut t.ctx, node, node, nbf_none)
+		ret_type = t.resolver.create_return_type_of_signature(mut t.ctx, node, node, nbf_multiline_object_literals)
 	}
 	res := t.f.new_function_declaration(final_mods, mem.nil_node_id, t.ctx.name_of(node),
 		t.ctx.type_parameters_of(node), params, ret_type, mem.nil_node_id)
@@ -474,7 +474,7 @@ fn (mut t DtsTransformer) transform_variable_dts(node mem.NodeId, in_namespace b
 			if is_const && t.resolver.is_literal_const_declaration(d) {
 				tn = t.resolver.create_literal_const_value(mut t.ctx, d)
 			} else if init != mem.nil_node_id {
-				tn = t.resolver.create_type_of_declaration(mut t.ctx, d, node, nbf_none)
+				tn = t.resolver.create_type_of_declaration(mut t.ctx, d, node, nbf_multiline_object_literals)
 			} else {
 				tn = t.f.new_keyword_type_node(.any_keyword)
 			}
@@ -545,7 +545,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 					if pt == mem.nil_node_id {
 						if t.ctx.initializer_of(m) != mem.nil_node_id {
 							pt = t.resolver.create_type_of_declaration(mut t.ctx, m, node,
-								nbf_none)
+								nbf_multiline_object_literals)
 						}
 					}
 					pf := t.ctx.get_node_field_row(m, &ast.slot_postfix_token)
@@ -564,7 +564,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 					mut ret := t.ctx.type_of(m)
 					if ret == mem.nil_node_id {
 						ret = t.resolver.create_return_type_of_signature(mut t.ctx, m, node,
-							nbf_none)
+							nbf_multiline_object_literals)
 					}
 					out_members << t.f.new_method_declaration(m_mods, mem.nil_node_id,
 						t.ctx.name_of(m), t.ctx.get_node_field_row(m, &ast.slot_question_token),
@@ -576,7 +576,7 @@ fn (mut t DtsTransformer) transform_class_dts(node mem.NodeId, in_namespace bool
 				mut ret := t.ctx.type_of(m)
 				if mk == .get_accessor && ret == mem.nil_node_id {
 					ret = t.resolver.create_return_type_of_signature(mut t.ctx, m, node,
-						nbf_none)
+						nbf_multiline_object_literals)
 				}
 				out_members << t.f.new_accessor_declaration(mk, m_mods, t.ctx.name_of(m),
 					t.ctx.type_parameters_of(m), params, ret, mem.nil_node_id)

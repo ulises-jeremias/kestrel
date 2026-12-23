@@ -943,3 +943,66 @@ class Service {
 	assert dec_js.contains('__metadata("design:returntype", void 0)')
 	assert dec_js.contains('__metadata("design:paramtypes", [String, Number])')
 }
+
+fn test_wave5b_import_type_multiline_literal_and_buildinfo_conditions() {
+	// 1. customConditions & allowArbitraryExtensions in BuildInfo options
+	bi := emit.BuildInfo{
+		version: emit.kestrel_compiler_version
+		program: emit.BuildInfoProgram{
+			options: emit.compiler_options_to_build_info_map(&tsmod.CompilerOptions{
+				allow_arbitrary_extensions: .ts_true
+				custom_conditions: []string{}
+			})
+		}
+	}
+	raw := bi.to_json()
+	assert raw.contains('"allowArbitraryExtensions":true')
+	assert raw.contains('"customConditions":[]')
+	parsed := emit.parse_build_info(raw) or { panic(err) }
+	assert parsed.to_json() == raw
+
+	// 2. new_import_type_node prints import("./thing.js").Thing & import("fixture/fallback").Thing
+	mut sf := parse_and_freeze('/proj_w5b/index.ts', 'export const a = 1;\n', .ts)
+	defer {
+		sf.free()
+	}
+	mut ctx := emit.new_emit_context(&sf)
+	defer {
+		ctx.free()
+	}
+	mut f := emit.new_emit_node_factory(ctx)
+	imp_thing := f.new_import_type_node(false, f.new_literal_type_node(f.new_string_literal('./thing.js',
+		false)), mem.nil_node_id, f.new_identifier('Thing'), mem.empty_node_list_id)
+	imp_pkg := f.new_import_type_node(false, f.new_literal_type_node(f.new_string_literal('fixture/fallback',
+		false)), mem.nil_node_id, f.new_identifier('Thing'), mem.empty_node_list_id)
+	imp_typeof := f.new_import_type_node(true, f.new_literal_type_node(f.new_string_literal('./m',
+		false)), mem.nil_node_id, f.new_identifier('Foo'), f.new_node_list([
+		f.new_keyword_type_node(.string_keyword),
+	]))
+	mut pr := emit.new_printer(ctx, emit.PrinterOptions{}, 'index.d.ts', '/proj_w5b', true)
+	pr.emit_node(imp_thing)
+	assert pr.writer.text() == 'import("./thing.js").Thing'
+
+	mut pr2 := emit.new_printer(ctx, emit.PrinterOptions{}, 'index.d.ts', '/proj_w5b', true)
+	pr2.emit_node(imp_pkg)
+	assert pr2.writer.text() == 'import("fixture/fallback").Thing'
+
+	mut pr3 := emit.new_printer(ctx, emit.PrinterOptions{}, 'index.d.ts', '/proj_w5b', true)
+	pr3.emit_node(imp_typeof)
+	assert pr3.writer.text() == 'typeof import("./m").Foo<string>'
+
+	// 3. Synthesized type_literal in .d.ts prints multiline matching tsc 7.1.2
+	prop_sig := f.new_property_signature(mem.empty_node_list_id, f.new_identifier('value'),
+		mem.nil_node_id, f.new_keyword_type_node(.string_keyword))
+	tl := f.new_type_literal_node(f.new_node_list([prop_sig]))
+	vdecl := f.new_variable_declaration(f.new_identifier('result'), mem.nil_node_id, tl,
+		mem.nil_node_id)
+	vlist := f.new_variable_declaration_list(f.new_node_list([vdecl]), ast.nf_const)
+	vstmt := f.new_variable_statement(f.new_modifier_list([
+		f.new_token(.export_keyword),
+		f.new_token(.declare_keyword),
+	]), vlist)
+	mut pr4 := emit.new_printer(ctx, emit.PrinterOptions{}, 'index.d.ts', '/proj_w5b', true)
+	pr4.emit_node(vstmt)
+	assert pr4.writer.text() == 'export declare const result: {\n    value: string;\n};'
+}

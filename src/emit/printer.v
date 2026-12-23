@@ -2158,14 +2158,30 @@ fn (mut p Printer) emit_type_literal(node mem.NodeId) {
 		p.writer.write('{}')
 		return
 	}
-	p.writer.write('{ ')
-	for i, m in members {
-		if i > 0 {
-			p.writer.write_space()
+	ef := p.ctx.emit_flags(node)
+	multi := (ef & ef_multi_line) != 0 || p.ctx.has_bit(node, ast.nb_multi_line)
+		|| (p.is_dts && is_synthetic_node_id(node) && p.ctx.source_map_range(node).pos < 0
+			&& (ef & ef_single_line) == 0)
+	if !multi {
+		p.writer.write('{ ')
+		for i, m in members {
+			if i > 0 {
+				p.writer.write_space()
+			}
+			p.emit_node(m)
 		}
+		p.writer.write(' }')
+		return
+	}
+	p.writer.write('{')
+	p.writer.increase_indent()
+	for m in members {
+		p.writer.write_line()
 		p.emit_node(m)
 	}
-	p.writer.write(' }')
+	p.writer.decrease_indent()
+	p.writer.write_line()
+	p.writer.write('}')
 }
 
 fn (mut p Printer) emit_mapped_type(node mem.NodeId) {

@@ -1278,6 +1278,16 @@ pub fn (mut f EmitNodeFactory) new_type_reference_node(type_name mem.NodeId, typ
 	return id
 }
 
+pub fn (mut f EmitNodeFactory) new_import_type_node(is_type_of bool, arg mem.NodeId, attrs mem.NodeId, qual mem.NodeId, type_args mem.NodeListId) mem.NodeId {
+	bits := if is_type_of { ast.nb_is_type_of } else { ast.nb_none }
+	id := f.alloc(.import_type, bits, ast.nf_none)
+	f.set_field_row(id, &ast.slot_argument, u32(arg))
+	f.set_field_row(id, &ast.slot_attributes, u32(attrs))
+	f.set_field_row(id, &ast.slot_qualifier, u32(qual))
+	f.set_field_row(id, &ast.slot_type_arguments, u32(type_args))
+	return id
+}
+
 pub fn (mut f EmitNodeFactory) new_literal_type_node(lit mem.NodeId) mem.NodeId {
 	id := f.alloc(.literal_type, ast.nb_none, ast.nf_none)
 	f.set_field_row(id, &ast.slot_literal, u32(lit))

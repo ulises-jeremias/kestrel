@@ -196,6 +196,16 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.allow_importing_ts_extensions.is_unknown() {
 		m['allowImportingTsExtensions'] = json2.Any(opts.allow_importing_ts_extensions.is_true())
 	}
+	if !opts.allow_arbitrary_extensions.is_unknown() {
+		m['allowArbitraryExtensions'] = json2.Any(opts.allow_arbitrary_extensions.is_true())
+	}
+	if cc := opts.custom_conditions {
+		mut arr := []json2.Any{cap: cc.len}
+		for cond in cc {
+			arr << json2.Any(cond)
+		}
+		m['customConditions'] = json2.Any(arr)
+	}
 	if !opts.rewrite_relative_import_extensions.is_unknown() {
 		m['rewriteRelativeImportExtensions'] = json2.Any(opts.rewrite_relative_import_extensions.is_true())
 	}
