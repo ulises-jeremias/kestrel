@@ -82,8 +82,8 @@ fn test_root_dirs_and_base_url_resolution() {
 
 	opts := module.CompilerOptions{
 		module_resolution: .bundler
-		root_dirs: ['/proj/src', '/proj/gen']
-		base_url: '/proj/lib'
+		root_dirs:         ['/proj/src', '/proj/gen']
+		base_url:          '/proj/lib'
 	}
 	mut resolver := module.new_module_resolver(vfs, '/proj', opts)
 

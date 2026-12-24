@@ -87,11 +87,11 @@ pub mut:
 
 pub fn new_specifier_host(vfs_in fs.VFS, current_dir string, options CompilerOptions) &SpecifierHost {
 	return &SpecifierHost{
-		vfs: vfs_in
-		current_directory: fs.normalize_path(current_dir)
+		vfs:                           vfs_in
+		current_directory:             fs.normalize_path(current_dir)
 		use_case_sensitive_file_names: vfs_in.use_case_sensitive_file_names()
-		package_json_cache: new_package_json_cache(current_dir, vfs_in.use_case_sensitive_file_names())
-		compiler_options: options
+		package_json_cache:            new_package_json_cache(current_dir, vfs_in.use_case_sensitive_file_names())
+		compiler_options:              options
 	}
 }
 
@@ -109,9 +109,9 @@ pub fn (mut h SpecifierHost) get_package_json_info(pkg_json_path string) ?&InfoC
 		fields, parseable := parse_package_json(contents)
 		entry := &InfoCacheEntry{
 			package_directory: pkg_dir
-			directory_exists: true
-			contents: &PackageJson{
-				fields: fields
+			directory_exists:  true
+			contents:          &PackageJson{
+				fields:    fields
 				parseable: parseable
 			}
 		}
@@ -119,7 +119,7 @@ pub fn (mut h SpecifierHost) get_package_json_info(pkg_json_path string) ?&InfoC
 	}
 	h.package_json_cache.set(pkg_json_path, &InfoCacheEntry{
 		package_directory: pkg_dir
-		directory_exists: dir_exists
+		directory_exists:  dir_exists
 	})
 	return none
 }
@@ -304,7 +304,7 @@ fn get_all_module_paths_for_specifiers(importing_file_name string, source_dir st
 	if host.symlink_dirs_by_realpath.len > 0 {
 		cmp_opts := fs.ComparePathsOptions{
 			use_case_sensitive_file_names: host.use_case_sensitive_file_names
-			current_directory: cwd
+			current_directory:             cwd
 		}
 		mut dir := fs.get_directory_path(fs.get_normalized_absolute_path(imported_file_name,
 			cwd))
@@ -319,9 +319,9 @@ fn get_all_module_paths_for_specifiers(importing_file_name string, source_dir st
 							for sdir in sym_dirs {
 								opt := fs.resolve_path(sdir, rel)
 								results << ModulePath{
-									file_name: opt
+									file_name:          opt
 									is_in_node_modules: opt.contains('/node_modules/')
-									is_redirect: target == redirect
+									is_redirect:        target == redirect
 								}
 							}
 						}
@@ -337,9 +337,9 @@ fn get_all_module_paths_for_specifiers(importing_file_name string, source_dir st
 	}
 	for t in targets {
 		results << ModulePath{
-			file_name: t
+			file_name:          t
 			is_in_node_modules: t.contains('/node_modules/')
-			is_redirect: t == redirect
+			is_redirect:        t == redirect
 		}
 	}
 
@@ -518,7 +518,7 @@ fn get_local_module_specifier(module_file_name string, source_dir string, option
 	if rel_path == '' {
 		cmp_opts := fs.ComparePathsOptions{
 			use_case_sensitive_file_names: host.use_case_sensitive_file_names
-			current_directory: host.current_directory
+			current_directory:             host.current_directory
 		}
 		raw_rel := fs.ensure_path_is_non_module_name(fs.get_relative_path_from_directory(source_dir,
 			module_file_name, cmp_opts))
@@ -597,7 +597,7 @@ fn get_local_module_specifier(module_file_name string, source_dir string, option
 		mod_path := fs.to_path(module_file_name, proj_dir, host.use_case_sensitive_file_names)
 		cmp_opts := fs.ComparePathsOptions{
 			use_case_sensitive_file_names: host.use_case_sensitive_file_names
-			current_directory: host.current_directory
+			current_directory:             host.current_directory
 		}
 		src_internal := fs.contains_path(proj_dir, canon_src, cmp_opts)
 		tgt_internal := fs.contains_path(proj_dir, mod_path, cmp_opts)
@@ -626,7 +626,7 @@ fn count_path_components(p string) int {
 fn get_relative_path_if_same_volume(path string, dir_path string, case_sensitive bool) string {
 	rel := fs.get_relative_path_from_directory(dir_path, path, fs.ComparePathsOptions{
 		use_case_sensitive_file_names: case_sensitive
-		current_directory: dir_path
+		current_directory:             dir_path
 	})
 	if fs.is_rooted_disk_path(rel) {
 		return ''
@@ -657,7 +657,11 @@ fn process_ending(file_name string, allowed_endings []ModuleSpecifierEnding, opt
 		return no_ext + try_get_js_extension_for_file(file_name, options)
 	}
 
-	first := if allowed_endings.len > 0 { allowed_endings[0] } else { ModuleSpecifierEnding.minimal }
+	first := if allowed_endings.len > 0 {
+		allowed_endings[0]
+	} else {
+		ModuleSpecifierEnding.minimal
+	}
 	match first {
 		.minimal {
 			if no_ext.ends_with('/index') {
@@ -690,8 +694,8 @@ fn process_ending(file_name string, allowed_endings []ModuleSpecifierEnding, opt
 }
 
 fn try_any_file_exists(mut host SpecifierHost, base string) bool {
-	exts := [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_mts, fs.ext_dmts, fs.ext_cts,
-		fs.ext_dcts, fs.ext_js, fs.ext_jsx, fs.ext_mjs, fs.ext_cjs, fs.ext_json, '.node']
+	exts := [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_mts, fs.ext_dmts, fs.ext_cts, fs.ext_dcts,
+		fs.ext_js, fs.ext_jsx, fs.ext_mjs, fs.ext_cjs, fs.ext_json, '.node']
 	for ext in exts {
 		full := fs.get_normalized_absolute_path(base + ext, host.current_directory)
 		if host.vfs.file_exists(full) {
@@ -721,7 +725,7 @@ fn try_get_module_name_from_root_dirs(root_dirs []string, module_file_name strin
 	}
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: host.use_case_sensitive_file_names
-		current_directory: host.current_directory
+		current_directory:             host.current_directory
 	}
 	mut shortest := ''
 	mut shortest_seps := 0
@@ -877,7 +881,7 @@ fn get_node_module_path_parts(full_path string) ?NodeModulePathParts {
 		return NodeModulePathParts{
 			top_level_node_modules_idx: top_nm
 			top_level_package_name_idx: top_pkg
-			package_root_idx: pkg_root
+			package_root_idx:           pkg_root
 		}
 	}
 	return none
@@ -962,7 +966,7 @@ fn try_get_module_name_as_node_module(path_obj ModulePath, source_dir string, im
 							main_export := fs.to_path(main_rel, pkg_root_path, host.use_case_sensitive_file_names)
 							cmp_opts := fs.ComparePathsOptions{
 								use_case_sensitive_file_names: host.use_case_sensitive_file_names
-								current_directory: host.current_directory
+								current_directory:             host.current_directory
 							}
 							if fs.compare_paths(fs.remove_file_extension(main_export),
 								fs.remove_file_extension(mod_to_try), cmp_opts) == 0 {
@@ -1054,7 +1058,7 @@ fn try_get_module_name_from_exports_or_imports(options &CompilerOptions, mut hos
 			can_try_ts := prefer_ts && fs.has_implementation_ts_file_extension(target_file_path)
 			cmp_opts := fs.ComparePathsOptions{
 				use_case_sensitive_file_names: host.use_case_sensitive_file_names
-				current_directory: host.current_directory
+				current_directory:             host.current_directory
 			}
 			match mode {
 				.exact {

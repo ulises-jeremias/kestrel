@@ -49,21 +49,21 @@ pub struct FileWatcher {
 pub:
 	mode WatcherMode
 mut:
-	mu           sync.Mutex
-	fsys         VFS
-	files        map[string]PollEntry
-	dirs         map[string]bool // dir -> recursive
-	dir_files    map[string]map[string]PollEntry
-	inotify_fd   int = -1
-	wd_to_path   map[int]string
-	path_to_wd   map[string]int
-	closed       bool
+	mu         sync.Mutex
+	fsys       VFS
+	files      map[string]PollEntry
+	dirs       map[string]bool // dir -> recursive
+	dir_files  map[string]map[string]PollEntry
+	inotify_fd int = -1
+	wd_to_path map[int]string
+	path_to_wd map[string]int
+	closed     bool
 }
 
 pub fn new_polling_watcher(fsys VFS) &FileWatcher {
 	return &FileWatcher{
-		mode: .polling
-		fsys: fsys
+		mode:       .polling
+		fsys:       fsys
 		inotify_fd: -1
 	}
 }
@@ -75,8 +75,8 @@ pub fn new_inotify_watcher(fsys VFS) !&FileWatcher {
 			return error('inotify_init1 failed: ${os.posix_get_error_msg(C.errno)}')
 		}
 		return &FileWatcher{
-			mode: .inotify
-			fsys: fsys
+			mode:       .inotify
+			fsys:       fsys
 			inotify_fd: fd
 		}
 	} $else {
@@ -95,8 +95,8 @@ fn snapshot_stat(fsys VFS, path string) PollEntry {
 	}
 	return PollEntry{
 		exists: true
-		size: st.size
-		mtime: st.mtime_sec * 1_000_000_000 + st.mtime_ns
+		size:   st.size
+		mtime:  st.mtime_sec * 1_000_000_000 + st.mtime_ns
 	}
 }
 

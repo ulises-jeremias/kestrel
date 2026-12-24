@@ -209,12 +209,12 @@ fn parse_partial_version(text string) ?PartialVersion {
 	}
 
 	return PartialVersion{
-		version: SemverVersion{
-			major: maj
-			minor: min
-			patch: pat
+		version:   SemverVersion{
+			major:      maj
+			minor:      min
+			patch:      pat
 			prerelease: prerelease
-			build: build
+			build:      build
 		}
 		major_str: major_str
 		minor_str: minor_str
@@ -347,24 +347,24 @@ fn parse_hyphen_range(left string, right string) ?[]VersionComparator {
 	mut comps := []VersionComparator{}
 	if !is_wildcard_str(lr.major_str) {
 		comps << VersionComparator{
-			op: .ge
+			op:      .ge
 			operand: lr.version
 		}
 	}
 	if !is_wildcard_str(rr.major_str) {
 		if is_wildcard_str(rr.minor_str) {
 			comps << VersionComparator{
-				op: .lt
+				op:      .lt
 				operand: rr.version.increment_major()
 			}
 		} else if is_wildcard_str(rr.patch_str) {
 			comps << VersionComparator{
-				op: .lt
+				op:      .lt
 				operand: rr.version.increment_minor()
 			}
 		} else {
 			comps << VersionComparator{
-				op: .le
+				op:      .le
 				operand: rr.version
 			}
 		}
@@ -378,7 +378,7 @@ fn parse_comparator(op string, ver_str string) ?[]VersionComparator {
 	if is_wildcard_str(p.major_str) {
 		if op == '<' || op == '>' {
 			res << VersionComparator{
-				op: .lt
+				op:      .lt
 				operand: SemverVersion{
 					prerelease: ['0']
 				}
@@ -411,11 +411,11 @@ fn parse_comparator(op string, ver_str string) ?[]VersionComparator {
 			mut v := p.version
 			if is_wildcard_str(p.minor_str) || is_wildcard_str(p.patch_str) {
 				v = SemverVersion{
-					major: v.major
-					minor: v.minor
-					patch: v.patch
+					major:      v.major
+					minor:      v.minor
+					patch:      v.patch
 					prerelease: ['0']
-					build: v.build
+					build:      v.build
 				}
 			}
 			res << VersionComparator{if op == '<' { ComparatorOp.lt } else { ComparatorOp.ge }, v}
@@ -427,15 +427,15 @@ fn parse_comparator(op string, ver_str string) ?[]VersionComparator {
 				final_op = if op == '<=' { ComparatorOp.lt } else { ComparatorOp.ge }
 				inc := v.increment_major()
 				v = SemverVersion{
-					major: inc.major
+					major:      inc.major
 					prerelease: ['0']
 				}
 			} else if is_wildcard_str(p.patch_str) {
 				final_op = if op == '<=' { ComparatorOp.lt } else { ComparatorOp.ge }
 				inc := v.increment_minor()
 				v = SemverVersion{
-					major: inc.major
-					minor: inc.minor
+					major:      inc.major
+					minor:      inc.minor
 					prerelease: ['0']
 				}
 			}
@@ -444,9 +444,9 @@ fn parse_comparator(op string, ver_str string) ?[]VersionComparator {
 		'=', '' {
 			if is_wildcard_str(p.minor_str) || is_wildcard_str(p.patch_str) {
 				first := SemverVersion{
-					major: p.version.major
-					minor: p.version.minor
-					patch: p.version.patch
+					major:      p.version.major
+					minor:      p.version.minor
+					patch:      p.version.patch
 					prerelease: ['0']
 				}
 				inc := if is_wildcard_str(p.minor_str) {
@@ -455,9 +455,9 @@ fn parse_comparator(op string, ver_str string) ?[]VersionComparator {
 					p.version.increment_minor()
 				}
 				second := SemverVersion{
-					major: inc.major
-					minor: inc.minor
-					patch: inc.patch
+					major:      inc.major
+					minor:      inc.minor
+					patch:      inc.patch
 					prerelease: ['0']
 				}
 				res << VersionComparator{.ge, first}
@@ -681,8 +681,8 @@ fn (mut p PackageJson) compute_version_paths() {
 			}
 			p.version_paths = VersionPaths{
 				version: key
-				paths: op
-				exists: true
+				paths:   op
+				exists:  true
 			}
 			return
 		}
@@ -716,7 +716,9 @@ pub fn parse_package_json(data string) (PackageJsonFields, bool) {
 			'dependencies' { fields.dependencies = parse_expected_string_map(prop.value) }
 			'devDependencies' { fields.dev_dependencies = parse_expected_string_map(prop.value) }
 			'peerDependencies' { fields.peer_dependencies = parse_expected_string_map(prop.value) }
-			'optionalDependencies' { fields.optional_dependencies = parse_expected_string_map(prop.value) }
+			'optionalDependencies' {
+				fields.optional_dependencies = parse_expected_string_map(prop.value)
+			}
 			else {}
 		}
 	}
@@ -729,23 +731,23 @@ fn parse_expected_string(v JsonValue) ExpectedString {
 	}
 	if v.kind == .null_kind {
 		return ExpectedString{
-			present: true
-			is_null: true
-			valid: false
+			present:     true
+			is_null:     true
+			valid:       false
 			actual_type: 'null'
 		}
 	}
 	if v.kind == .string_kind {
 		return ExpectedString{
-			present: true
-			valid: true
+			present:     true
+			valid:       true
 			actual_type: 'string'
-			value: v.str_val
+			value:       v.str_val
 		}
 	}
 	return ExpectedString{
-		present: true
-		valid: false
+		present:     true
+		valid:       false
 		actual_type: v.kind.str()
 	}
 }
@@ -756,9 +758,9 @@ fn parse_expected_string_map(v JsonValue) ExpectedStringMap {
 	}
 	if v.kind == .null_kind {
 		return ExpectedStringMap{
-			present: true
-			is_null: true
-			valid: false
+			present:     true
+			is_null:     true
+			valid:       false
 			actual_type: 'null'
 		}
 	}
@@ -770,15 +772,15 @@ fn parse_expected_string_map(v JsonValue) ExpectedStringMap {
 			}
 		}
 		return ExpectedStringMap{
-			present: true
-			valid: true
+			present:     true
+			valid:       true
 			actual_type: 'object'
-			value: m
+			value:       m
 		}
 	}
 	return ExpectedStringMap{
-		present: true
-		valid: false
+		present:     true
+		valid:       false
 		actual_type: v.kind.str()
 	}
 }
@@ -808,56 +810,189 @@ pub fn (e &InfoCacheEntry) with_package_directory(pkg_dir string) &InfoCacheEntr
 	}
 	return &InfoCacheEntry{
 		package_directory: pkg_dir
-		directory_exists: e.directory_exists
-		contents: e.contents
+		directory_exists:  e.directory_exists
+		contents:          e.contents
 	}
 }
 
-@[heap]
-@[nocopy]
+const package_json_cache_shards = 16
+
+struct PackageJsonDirItem {
+	hash  u64
+	dir   string
+	next  int             = -1
+	entry &InfoCacheEntry = unsafe { nil }
+}
+
+struct PackageJsonCacheShard {
+mut:
+	mu          sync.RwMutex
+	cache       map[string]&InfoCacheEntry
+	dir_heads   map[u64]int
+	dir_entries []PackageJsonDirItem
+}
+
+@[direct_array_access; inline]
+fn pkg_json_shard_idx(key string) int {
+	mut h := u32(2166136261)
+	for i in 0 .. key.len {
+		h ^= u32(key[i])
+		h *= 16777619
+	}
+	return int(h & u32(package_json_cache_shards - 1))
+}
+
+@[direct_array_access; inline]
+fn pkg_json_hash64(s string) u64 {
+	mut h := u64(14695981039346656037)
+	for i in 0 .. s.len {
+		h ^= u64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+@[direct_array_access; inline]
+fn is_clean_abs_posix_path(p string) bool {
+	if p.len < 2 || p[0] != `/` || p[p.len - 1] == `/` {
+		return false
+	}
+	mut prev_slash := true
+	for i in 1 .. p.len {
+		c := p[i]
+		if c == `\\` {
+			return false
+		}
+		if c == `/` {
+			if prev_slash {
+				return false
+			}
+			prev_slash = true
+			continue
+		}
+		if c == `.` && prev_slash {
+			if i + 1 == p.len || p[i + 1] == `/` {
+				return false
+			}
+			if p[i + 1] == `.` && (i + 2 == p.len || p[i + 2] == `/`) {
+				return false
+			}
+		}
+		prev_slash = false
+	}
+	return true
+}
+
+@[heap; nocopy]
 pub struct PackageJsonCache {
 pub:
 	current_directory             string
 	use_case_sensitive_file_names bool
 mut:
-	mu    sync.RwMutex
-	cache map[string]&InfoCacheEntry
+	shards [package_json_cache_shards]PackageJsonCacheShard
 }
 
 pub fn new_package_json_cache(current_dir string, use_case_sensitive bool) &PackageJsonCache {
 	return &PackageJsonCache{
-		current_directory: current_dir
+		current_directory:             current_dir
 		use_case_sensitive_file_names: use_case_sensitive
 	}
 }
 
-pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
-	key := fs.to_path(package_json_path, c.current_directory, c.use_case_sensitive_file_names)
-	c.mu.rlock()
-	defer {
-		c.mu.runlock()
+@[inline]
+fn (c &PackageJsonCache) normalize_key(package_json_path string) string {
+	if c.use_case_sensitive_file_names && is_clean_abs_posix_path(package_json_path) {
+		return package_json_path
 	}
-	if entry := c.cache[key] {
+	return fs.to_path(package_json_path, c.current_directory, c.use_case_sensitive_file_names)
+}
+
+pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
+	key := c.normalize_key(package_json_path)
+	si := pkg_json_shard_idx(key)
+	c.shards[si].mu.rlock()
+	if entry := c.shards[si].cache[key] {
+		c.shards[si].mu.runlock()
 		return entry
 	}
+	c.shards[si].mu.runlock()
 	return none
 }
 
 pub fn (mut c PackageJsonCache) set(package_json_path string, info &InfoCacheEntry) &InfoCacheEntry {
-	key := fs.to_path(package_json_path, c.current_directory, c.use_case_sensitive_file_names)
-	c.mu.lock()
-	defer {
-		c.mu.unlock()
-	}
-	if existing := c.cache[key] {
+	key := c.normalize_key(package_json_path)
+	si := pkg_json_shard_idx(key)
+	c.shards[si].mu.lock()
+	if existing := c.shards[si].cache[key] {
+		c.shards[si].mu.unlock()
 		return existing
 	}
-	c.cache[key] = info
+	c.shards[si].cache[key] = info
+	c.shards[si].mu.unlock()
+	return info
+}
+
+// get_by_dir looks up a cached package.json entry directly by package directory.
+@[direct_array_access]
+pub fn (mut c PackageJsonCache) get_by_dir(pkg_dir string) ?&InfoCacheEntry {
+	if !c.use_case_sensitive_file_names || !is_clean_abs_posix_path(pkg_dir) {
+		return none
+	}
+	h := pkg_json_hash64(pkg_dir)
+	si := int(h & u64(package_json_cache_shards - 1))
+	c.shards[si].mu.rlock()
+	mut cur := c.shards[si].dir_heads[h]
+	for cur != 0 {
+		item := &c.shards[si].dir_entries[cur - 1]
+		if item.hash == h && item.dir == pkg_dir {
+			e := item.entry
+			c.shards[si].mu.runlock()
+			return e
+		}
+		cur = item.next + 1
+	}
+	c.shards[si].mu.runlock()
+	return none
+}
+
+// set_by_dir caches a package.json entry directly by package directory.
+@[direct_array_access]
+pub fn (mut c PackageJsonCache) set_by_dir(pkg_dir string, info &InfoCacheEntry) &InfoCacheEntry {
+	if !c.use_case_sensitive_file_names || !is_clean_abs_posix_path(pkg_dir) {
+		return c.set(fs.combine_path2(pkg_dir, 'package.json'), info)
+	}
+	h := pkg_json_hash64(pkg_dir)
+	si := int(h & u64(package_json_cache_shards - 1))
+	c.shards[si].mu.lock()
+	head_plus1 := c.shards[si].dir_heads[h]
+	mut cur := head_plus1
+	for cur != 0 {
+		item := &c.shards[si].dir_entries[cur - 1]
+		if item.hash == h && item.dir == pkg_dir {
+			e := item.entry
+			c.shards[si].mu.unlock()
+			return e
+		}
+		cur = item.next + 1
+	}
+	new_idx := c.shards[si].dir_entries.len
+	c.shards[si].dir_entries << PackageJsonDirItem{
+		hash:  h
+		dir:   pkg_dir
+		next:  head_plus1 - 1
+		entry: unsafe { info }
+	}
+	c.shards[si].dir_heads[h] = new_idx + 1
+	c.shards[si].mu.unlock()
 	return info
 }
 
 pub fn (mut c PackageJsonCache) clear() {
-	c.mu.lock()
-	c.cache.clear()
-	c.mu.unlock()
+	for i in 0 .. package_json_cache_shards {
+		c.shards[i].mu.lock()
+		c.shards[i].cache.clear()
+		c.shards[i].dir_heads.clear()
+		c.shards[i].dir_entries.clear()
+		c.shards[i].mu.unlock()
+	}
 }

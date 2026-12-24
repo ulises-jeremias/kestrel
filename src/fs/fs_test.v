@@ -40,7 +40,7 @@ fn test_tspath_operations() {
 
 	opts := ComparePathsOptions{
 		use_case_sensitive_file_names: true
-		current_directory: '/proj'
+		current_directory:             '/proj'
 	}
 	assert compare_paths('/proj/a/b.ts', 'a/b.ts', opts) == 0
 	assert contains_path('/proj/src', '/proj/src/index.ts', opts)

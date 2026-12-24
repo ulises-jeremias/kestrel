@@ -22,7 +22,7 @@ mut:
 
 pub fn new_overlay_fs(base VFS, current_dir string) &OverlayFS {
 	return &OverlayFS{
-		base: base
+		base:        base
 		current_dir: normalize_path(current_dir)
 	}
 }
@@ -41,9 +41,9 @@ pub fn (mut o OverlayFS) set_overlay(path string, content string, version i32) {
 	o.mu.lock()
 	o.overlays[key] = OverlayEntry{
 		file_name: norm_name
-		content: content
-		version: version
-		deleted: false
+		content:   content
+		version:   version
+		deleted:   false
 	}
 	o.mu.unlock()
 }
@@ -158,9 +158,9 @@ pub fn (mut o OverlayFS) write_file(path string, data string) ! {
 	prev_ver := if prev := o.overlays[key] { prev.version } else { i32(0) }
 	o.overlays[key] = OverlayEntry{
 		file_name: norm_name
-		content: data
-		version: prev_ver + 1
-		deleted: false
+		content:   data
+		version:   prev_ver + 1
+		deleted:   false
 	}
 	o.mu.unlock()
 }
@@ -171,9 +171,9 @@ pub fn (mut o OverlayFS) remove(path string) ! {
 	o.mu.lock()
 	o.overlays[key] = OverlayEntry{
 		file_name: norm_name
-		content: ''
-		version: 0
-		deleted: true
+		content:   ''
+		version:   0
+		deleted:   true
 	}
 	o.mu.unlock()
 }
@@ -261,9 +261,9 @@ pub fn (o &OverlayFS) stat(path string) FileStat {
 			return FileStat{}
 		}
 		return FileStat{
-			exists: true
+			exists:  true
 			is_file: true
-			size: u64(entry.content.len)
+			size:    u64(entry.content.len)
 		}
 	}
 	self.mu.runlock()

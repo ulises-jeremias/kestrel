@@ -155,6 +155,37 @@ pub fn (mut f OsFS) remove(path string) ! {
 }
 
 @[direct_array_access]
+fn build_cpath_buf(mut buf [4096]u8, dir string, has_slash bool, bptr &u8) &char {
+	mut n := 0
+	if dir.len + 2 >= buf.len {
+		return unsafe { nil }
+	}
+	unsafe {
+		vmemcpy(&buf[0], dir.str, dir.len)
+	}
+	n = dir.len
+	if !has_slash {
+		buf[n] = `/`
+		n++
+	}
+	mut j := 0
+	for {
+		c := unsafe { bptr[j] }
+		if c == 0 {
+			break
+		}
+		if n + 1 >= buf.len {
+			return unsafe { nil }
+		}
+		buf[n] = c
+		n++
+		j++
+	}
+	buf[n] = 0
+	return unsafe { &char(&buf[0]) }
+}
+
+@[direct_array_access]
 pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 	mut res := AccessibleEntries{}
 	$if linux {
@@ -165,11 +196,10 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 		if isnil(dir_ptr) {
 			return res
 		}
-		prefix := if path[path.len - 1] == `/` || path[path.len - 1] == `\\` {
-			path
-		} else {
-			path + '/'
-		}
+		has_slash := path[path.len - 1] == `/` || path[path.len - 1] == `\\`
+		mut cbuf := [4096]u8{}
+		mut st := C.stat{}
+		mut lst := C.stat{}
 		for {
 			ent := unsafe { C.readdir(dir_ptr) }
 			if isnil(ent) {
@@ -186,41 +216,77 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 			name := unsafe { tos_clone(bptr) }
 			if d_type == 8 {
 				// DT_REG: regular file, not a symlink (0 stat calls)
+				if res.files.len == 0 {
+					res.files = []string{cap: 8}
+				}
 				res.files << name
 			} else if d_type == 4 {
 				// DT_DIR: directory, not a symlink (0 stat calls)
+				if res.directories.len == 0 {
+					res.directories = []string{cap: 4}
+				}
 				res.directories << name
 			} else if d_type == 10 {
-				// DT_LNK: symlink -> 1 stat call for target type
+				// DT_LNK: symlink -> 1 stat call for target type (zero heap path alloc)
 				res.symlinks << name
-				full := prefix + name
-				if st := os.stat(full) {
-					ft := st.get_filetype()
-					if ft == .directory {
+				cpath := build_cpath_buf(mut cbuf, path, has_slash, bptr)
+				if !isnil(cpath) && unsafe { C.stat(cpath, &st) } == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
 						res.directories << name
-					} else if ft == .regular {
+					} else if m == os.s_ifreg {
 						res.files << name
+					}
+				} else if isnil(cpath) {
+					full := if has_slash { path + name } else { path + '/' + name }
+					if fst := os.stat(full) {
+						ft := fst.get_filetype()
+						if ft == .directory {
+							res.directories << name
+						} else if ft == .regular {
+							res.files << name
+						}
 					}
 				}
 			} else {
 				// DT_UNKNOWN or other: 1 lstat (+ 1 stat only if symlink)
-				full := prefix + name
-				if lst := os.lstat(full) {
-					lft := lst.get_filetype()
-					if lft == .symbolic_link {
+				cpath := build_cpath_buf(mut cbuf, path, has_slash, bptr)
+				if !isnil(cpath) && unsafe { C.lstat(cpath, &lst) } == 0 {
+					lm := lst.st_mode & os.s_ifmt
+					if lm == os.s_iflnk {
 						res.symlinks << name
-						if st := os.stat(full) {
-							ft := st.get_filetype()
-							if ft == .directory {
+						if unsafe { C.stat(cpath, &st) } == 0 {
+							m := st.st_mode & os.s_ifmt
+							if m == os.s_ifdir {
 								res.directories << name
-							} else if ft == .regular {
+							} else if m == os.s_ifreg {
 								res.files << name
 							}
 						}
-					} else if lft == .directory {
+					} else if lm == os.s_ifdir {
 						res.directories << name
-					} else if lft == .regular {
+					} else if lm == os.s_ifreg {
 						res.files << name
+					}
+				} else if isnil(cpath) {
+					full := if has_slash { path + name } else { path + '/' + name }
+					if flst := os.lstat(full) {
+						lft := flst.get_filetype()
+						if lft == .symbolic_link {
+							res.symlinks << name
+							if fst := os.stat(full) {
+								ft := fst.get_filetype()
+								if ft == .directory {
+									res.directories << name
+								} else if ft == .regular {
+									res.files << name
+								}
+							}
+						} else if lft == .directory {
+							res.directories << name
+						} else if lft == .regular {
+							res.files << name
+						}
 					}
 				}
 			}

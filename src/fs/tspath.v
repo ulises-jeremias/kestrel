@@ -22,8 +22,8 @@ pub const supported_ts_implementation_extensions = [ext_ts, ext_tsx, ext_mts, ex
 pub const supported_ts_extensions_flat = [ext_ts, ext_tsx, ext_dts, ext_cts, ext_dcts, ext_mts,
 	ext_dmts]
 pub const supported_js_extensions_flat = [ext_js, ext_jsx, ext_mjs, ext_cjs]
-pub const extensions_to_remove = [ext_dts, ext_dmts, ext_dcts, ext_mjs, ext_mts, ext_cjs,
-	ext_cts, ext_ts, ext_js, ext_tsx, ext_jsx, ext_json]
+pub const extensions_to_remove = [ext_dts, ext_dmts, ext_dcts, ext_mjs, ext_mts, ext_cjs, ext_cts,
+	ext_ts, ext_js, ext_tsx, ext_jsx, ext_json]
 
 pub struct ComparePathsOptions {
 pub:
@@ -43,10 +43,12 @@ pub fn is_volume_char(c u8) bool {
 
 @[direct_array_access; inline]
 pub fn normalize_slashes(path string) string {
-	if !path.contains('\\') {
-		return path
+	for i in 0 .. path.len {
+		if path[i] == `\\` {
+			return path.replace('\\', '/')
+		}
 	}
-	return path.replace('\\', '/')
+	return path
 }
 
 fn get_file_url_volume_separator_end(url string, start int) int {
@@ -72,6 +74,9 @@ pub fn get_encoded_root_length(path string) int {
 		return 0
 	}
 	ch0 := path[0]
+	if ch0 == `.` {
+		return 0
+	}
 
 	// POSIX or UNC
 	if ch0 == `/` || ch0 == `\\` {
@@ -202,6 +207,23 @@ pub fn ensure_trailing_directory_separator(path string) string {
 		return path + '/'
 	}
 	return path
+}
+
+// combine_path2 joins two path segments without varargs allocation.
+@[direct_array_access]
+pub fn combine_path2(first_path string, second_path string) string {
+	if second_path.len == 0 {
+		return normalize_slashes(first_path)
+	}
+	tp := normalize_slashes(second_path)
+	if first_path.len == 0 || get_root_length(tp) != 0 {
+		return tp
+	}
+	res := normalize_slashes(first_path)
+	if !has_trailing_directory_separator(res) {
+		return res + '/' + tp
+	}
+	return res + tp
 }
 
 @[direct_array_access]
@@ -696,8 +718,16 @@ pub fn compare_paths(a_in string, b_in string, opts ComparePathsOptions) int {
 	if opts.current_directory == '' && a_in == b_in {
 		return 0
 	}
-	a := if opts.current_directory == '' { normalize_slashes(a_in) } else { combine_paths(opts.current_directory, a_in) }
-	b := if opts.current_directory == '' { normalize_slashes(b_in) } else { combine_paths(opts.current_directory, b_in) }
+	a := if opts.current_directory == '' {
+		normalize_slashes(a_in)
+	} else {
+		combine_paths(opts.current_directory, a_in)
+	}
+	b := if opts.current_directory == '' {
+		normalize_slashes(b_in)
+	} else {
+		combine_paths(opts.current_directory, b_in)
+	}
 	if a == b {
 		return 0
 	}
@@ -761,7 +791,11 @@ pub fn contains_path(parent_in string, child_in string, opts ComparePathsOptions
 	}
 	p_rl := get_root_length(parent)
 	c_rl := get_root_length(child)
-	p_trimmed := if parent.len > p_rl { remove_trailing_directory_separator(parent) } else { parent }
+	p_trimmed := if parent.len > p_rl {
+		remove_trailing_directory_separator(parent)
+	} else {
+		parent
+	}
 	c_trimmed := if child.len > c_rl { remove_trailing_directory_separator(child) } else { child }
 	p_rest := p_trimmed[p_rl..]
 	c_rest := c_trimmed[c_rl..]

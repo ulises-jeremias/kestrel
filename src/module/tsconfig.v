@@ -680,6 +680,15 @@ fn matcher_supports_masks(m &SpecMatcher) bool {
 	return true
 }
 
+const max_fast_mask_patterns = 16
+
+struct GlobMaskSet {
+mut:
+	file_ex [16]u64
+	dir_ex  [16]u64
+	inc     [16]u64
+}
+
 struct GlobVisitor {
 	host               fs.VFS
 	file_matcher       SpecMatcher
@@ -690,6 +699,111 @@ struct GlobVisitor {
 mut:
 	visited map[string]bool
 	results [][]string
+}
+
+@[direct_array_access]
+fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resolved_real string, masks GlobMaskSet) {
+	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
+	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
+	if v.visited[canon] {
+		return
+	}
+	v.visited[canon] = true
+
+	mut mut_host := unsafe { v.host }
+	entries := mut_host.get_accessible_entries(abs_path)
+	if entries.files.len == 0 && entries.directories.len == 0 {
+		return
+	}
+	path_prefix := fs.ensure_trailing_directory_separator(path)
+
+	for file in entries.files {
+		if v.extensions.len > 0 && !fs.file_extension_is_one_of(file, v.extensions) {
+			continue
+		}
+		mut excluded := false
+		for i, ex in v.file_matcher.excludes {
+			nm := step_glob_mask(&ex, masks.file_ex[i], file)
+			if (nm & (u64(1) << u64(ex.components.len))) != 0 {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		mut matched_idx := -1
+		if v.file_matcher.includes.len == 0 {
+			if !v.file_matcher.had_includes {
+				matched_idx = 0
+			}
+		} else {
+			for i, inc in v.file_matcher.includes {
+				nm := step_glob_mask(&inc, masks.inc[i], file)
+				if (nm & (u64(1) << u64(inc.components.len))) != 0 {
+					matched_idx = i
+					break
+				}
+			}
+		}
+		if matched_idx >= 0 && matched_idx < v.results.len {
+			v.results[matched_idx] << path_prefix + file
+		}
+	}
+
+	if entries.directories.len == 0 {
+		return
+	}
+	mut next_depth := depth
+	if depth != unlimited_depth {
+		next_depth--
+		if next_depth <= 0 {
+			return
+		}
+	}
+
+	abs_prefix := fs.ensure_trailing_directory_separator(abs_path)
+	real_prefix := fs.ensure_trailing_directory_separator(real_path)
+	has_symlinks := entries.symlinks.len > 0
+	for dir in entries.directories {
+		mut next_masks := GlobMaskSet{}
+		mut excluded := false
+		for i, ex in v.dir_matcher.excludes {
+			nm := step_glob_mask(&ex, masks.dir_ex[i], dir)
+			if (nm & (u64(1) << u64(ex.components.len))) != 0 {
+				excluded = true
+				break
+			}
+			next_masks.dir_ex[i] = nm
+		}
+		if excluded {
+			continue
+		}
+		mut inc_ok := false
+		if v.dir_matcher.includes.len == 0 {
+			inc_ok = !v.dir_matcher.had_includes
+		} else {
+			for i, inc in v.dir_matcher.includes {
+				nm := step_glob_mask(&inc, masks.inc[i], dir)
+				next_masks.inc[i] = nm
+				if nm != 0 {
+					inc_ok = true
+				}
+			}
+		}
+		if !inc_ok {
+			continue
+		}
+		for i, ex in v.file_matcher.excludes {
+			next_masks.file_ex[i] = step_glob_mask(&ex, masks.file_ex[i], dir)
+		}
+		child_real := if has_symlinks && dir in entries.symlinks {
+			''
+		} else {
+			real_prefix + dir
+		}
+		v.visit_fast(path_prefix + dir, abs_prefix + dir, next_depth, child_real, next_masks)
+	}
 }
 
 @[direct_array_access]
@@ -847,7 +961,22 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 			f_ex := init_glob_masks(file_matcher.excludes, abs_bp)
 			d_ex := init_glob_masks(dir_matcher.excludes, abs_bp)
 			inc_m := init_glob_masks(file_matcher.includes, abs_bp)
-			visitor.visit(bp, abs_bp, depth, '', f_ex, d_ex, inc_m)
+			if f_ex.len <= max_fast_mask_patterns && d_ex.len <= max_fast_mask_patterns
+				&& inc_m.len <= max_fast_mask_patterns {
+				mut fast_m := GlobMaskSet{}
+				for i in 0 .. f_ex.len {
+					fast_m.file_ex[i] = f_ex[i]
+				}
+				for i in 0 .. d_ex.len {
+					fast_m.dir_ex[i] = d_ex[i]
+				}
+				for i in 0 .. inc_m.len {
+					fast_m.inc[i] = inc_m[i]
+				}
+				visitor.visit_fast(bp, abs_bp, depth, '', fast_m)
+			} else {
+				visitor.visit(bp, abs_bp, depth, '', f_ex, d_ex, inc_m)
+			}
 		} else {
 			visitor.visit(bp, abs_bp, depth, '', []u64{}, []u64{}, []u64{})
 		}

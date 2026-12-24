@@ -931,3 +931,84 @@ fn test_resolver_dir_listing_cache_and_invalidation() {
 	assert r2.is_resolved()
 	assert r2.resolved_file_name == '/dircache/src/missing_dir/file.ts'
 }
+
+fn test_parse_package_json_selective_parity() {
+	valid_json := '{
+		"name": "sample-pkg",
+		"version": "1.2.3",
+		"type": "module",
+		"scripts": {"build": "tsc", "test": "vitest", "arr": [1, 2, -3.5e+2, true, false, null]},
+		"dependencies": {"a": "^1.0.0", "b": "~2.0.0"},
+		"devDependencies": {"vitest": "^3.0.0"},
+		"main": "./dist/index.js",
+		"types": "./dist/index.d.ts",
+		"exports": {".": {"types": "./dist/index.d.ts", "default": "./dist/index.js"}},
+		"imports": {"#internal/*": "./src/internal/*.js"},
+		"typesVersions": {">=5.0": {"*": ["./ts5/*"]}},
+		"peerDependencies": {"react": ">=18"},
+		"sideEffects": false
+	}'
+	full_fields, full_ok := parse_package_json(valid_json)
+	slim_fields, slim_ok := parse_package_json_selective(valid_json)
+	assert full_ok
+	assert slim_ok
+	assert slim_fields.name.value == full_fields.name.value
+	assert slim_fields.version.value == full_fields.version.value
+	assert slim_fields.pkg_type.value == full_fields.pkg_type.value
+	assert slim_fields.main.value == full_fields.main.value
+	assert slim_fields.types.value == full_fields.types.value
+	assert slim_fields.exports.kind == full_fields.exports.kind
+	assert slim_fields.imports.kind == full_fields.imports.kind
+	assert slim_fields.types_versions.kind == full_fields.types_versions.kind
+	assert slim_fields.side_effects.kind == .bool_kind
+	assert slim_fields.peer_dependencies.valid
+	assert slim_fields.peer_dependencies.value['react'] == '>=18'
+
+	bad_cases := [
+		'{"name": "x",}',
+		'{"name": "x", "scripts": {"a": 01}}',
+		'{"name": "x" // comment\n}',
+		'{"name": \'single\'}',
+		'{"name": "x", "arr": [1, ]}',
+		'{"name": "x"} trailing',
+		'[]',
+		'',
+	]
+	for bad in bad_cases {
+		_, ok_s := parse_package_json_selective(bad)
+		assert !ok_s, 'expected selective parse failure for: ${bad}'
+	}
+}
+
+fn test_package_json_cache_by_dir_and_nm_chain_invalidation() {
+	mut cache := new_package_json_cache('/ws', true)
+	entry := &InfoCacheEntry{
+		package_directory: '/ws/pkg'
+		directory_exists:  true
+	}
+	cache.set_by_dir('/ws/pkg', entry)
+	got := cache.get_by_dir('/ws/pkg') or { panic('missing dir cache entry') }
+	assert got.package_directory == '/ws/pkg'
+	cache.clear()
+	if _ := cache.get_by_dir('/ws/pkg') {
+		assert false, 'expected cache.clear() to clear dir_entries'
+	}
+
+	mut ov := fs.new_overlay_fs(fs.new_os_fs_with_case(true), '/nmcache')
+	ov.set_overlay('/nmcache/app/src/index.ts', 'import "dep";', 1)
+	mut resolver := new_module_resolver(ov, '/nmcache/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+	r1, _ := resolver.resolve_module_name('dep', '/nmcache/app/src/index.ts', .esnext,
+		none)
+	assert !r1.is_resolved()
+
+	ov.set_overlay('/nmcache/node_modules/dep/index.d.ts', 'export const x: number;',
+		1)
+	resolver.clear_caches()
+	r2, _ := resolver.resolve_module_name('dep', '/nmcache/app/src/index.ts', .esnext,
+		none)
+	assert r2.is_resolved()
+	assert r2.resolved_file_name == '/nmcache/node_modules/dep/index.d.ts'
+}
