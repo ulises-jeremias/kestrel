@@ -352,10 +352,12 @@ pub fn (mut c ShardedDirCache) invalidate(path string) {
 	c.shards[si].mu.unlock()
 
 	if parent != '' {
-		psi := vfs_shard_idx(parent)
+		pnorm := trim_trailing_sep_fast(parent)
+		psi := vfs_shard_idx(pnorm)
 		c.shards[psi].mu.lock()
 		if !isnil(c.shards[psi].extra) {
 			c.shards[psi].extra.entries_.delete(parent)
+			c.shards[psi].extra.entries_.delete(pnorm)
 		}
 		c.shards[psi].mu.unlock()
 	}
@@ -367,6 +369,13 @@ pub fn (mut c ShardedDirCache) invalidate(path string) {
 			c.shards[nsi].extra.entries_.delete(path)
 			c.shards[nsi].extra.realpath_.delete(path)
 			c.shards[nsi].extra.stat_.delete(path)
+		}
+		c.shards[nsi].mu.unlock()
+	} else {
+		c.shards[nsi].mu.lock()
+		if !isnil(c.shards[nsi].extra) {
+			c.shards[nsi].extra.entries_.delete(norm)
+			c.shards[nsi].extra.entries_.delete(path)
 		}
 		c.shards[nsi].mu.unlock()
 	}
@@ -593,25 +602,52 @@ pub fn (mut c ShardedDirCache) remove(path string) ! {
 // get_accessible_entries returns cached directory listings for `path`.
 pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.AccessibleEntries {
 	en := stdatomic.load_u64(&c.enabled) != 0
-	if en {
-		si := vfs_shard_idx(path)
-		c.shards[si].mu.rlock()
-		if !isnil(c.shards[si].extra) {
-			if v := c.shards[si].extra.entries_[path] {
-				c.shards[si].mu.runlock()
-				return v
+	if !en {
+		return c.base.get_accessible_entries(path)
+	}
+	norm := trim_trailing_sep_fast(path)
+	$if linux && !freestanding && !syscalls {
+		if c.is_os_fs && norm != '' {
+			parent := fs.get_directory_path(norm)
+			if parent != '' && parent != norm && !norm.contains('\\')
+				&& !norm.contains('/./') && !norm.contains('/../') {
+				psi := vfs_shard_idx(parent)
+				c.shards[psi].mu.rlock()
+				pkind := c.shards[psi].kind_.get(norm)
+				pds := if pkind == 0 { c.shards[psi].dirs_scanned.get(parent) } else { u8(0) }
+				c.shards[psi].mu.runlock()
+				if pkind == vfs_kind_missing || pkind == vfs_kind_file
+					|| (pkind == 0 && (pds == 1 || pds == 2)) {
+					return fs.AccessibleEntries{}
+				}
 			}
 		}
+	}
+	si := vfs_shard_idx(norm)
+	c.shards[si].mu.rlock()
+	if c.shards[si].dirs_scanned.get(norm) == 2 {
 		c.shards[si].mu.runlock()
+		return fs.AccessibleEntries{}
 	}
+	if !isnil(c.shards[si].extra) {
+		if v := c.shards[si].extra.entries_[norm] {
+			c.shards[si].mu.runlock()
+			return v
+		}
+	}
+	c.shards[si].mu.runlock()
+
 	res := c.base.get_accessible_entries(path)
-	if en {
-		si := vfs_shard_idx(path)
-		c.shards[si].mu.lock()
+	is_missing_dir := res.files.len == 0 && res.directories.len == 0 && res.symlinks.len == 0
+		&& c.is_os_fs && c.probe_os_kind(norm) != vfs_kind_dir
+	c.shards[si].mu.lock()
+	if is_missing_dir {
+		c.shards[si].dirs_scanned.set(norm, 2)
+	} else {
 		mut ex := c.shards[si].ensure_extra()
-		ex.entries_[path] = res
-		c.shards[si].mu.unlock()
+		ex.entries_[norm] = res
 	}
+	c.shards[si].mu.unlock()
 	return res
 }
 

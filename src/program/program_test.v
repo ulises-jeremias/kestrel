@@ -396,3 +396,98 @@ fn test_program_free_releases_unmanaged_memory_idempotently() {
 	assert prog.files.len == 0
 	assert prog.bound_files.len == 0
 }
+
+fn test_lib_snapshot_stat_fast_path_and_direct_mmap() {
+	tmp := make_temp_dir('lib_fast')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cache_dir := fs.combine_paths(tmp, 'cache')
+	lib_path := fs.combine_paths(tmp, 'lib.fast.d.ts')
+	lib_txt := 'declare interface FastBox<T> { value: T; }\ndeclare function makeFast<T>(v: T): FastBox<T>;\n'
+	os.write_file(lib_path, lib_txt) or { panic(err) }
+
+	atoms1 := mem.new_atom_table()
+	defer {
+		atoms1.free()
+	}
+	sf1_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, lib_txt, .ts, atoms1, unsafe { nil })
+	mut sf1 := &ast.SourceFileData{}
+	unsafe {
+		*sf1 = sf1_val
+	}
+	bf1_val := binder.bind_source_file(sf1, tsmod.CompilerOptions{})
+	mut bf1 := &binder.BoundFile{}
+	unsafe {
+		*bf1 = bf1_val
+	}
+
+	mut store1 := &LibSnapshotStore{
+		cache_dir:      cache_dir
+		enabled:        true
+		keep_in_memory: true
+	}
+	store1.save_snapshot_with_stat('lib.fast.d.ts', lib_path, lib_txt, '', int(tsmod.ScriptTarget.es2022),
+		sf1, bf1)
+	bf1.free()
+	sf1.free()
+
+	// Single-shot CLI mode: keep_in_memory = false uses direct 1-pass mmap instantiation
+	mut store2 := &LibSnapshotStore{
+		cache_dir:      cache_dir
+		enabled:        true
+		keep_in_memory: false
+	}
+	atoms2 := mem.new_atom_table()
+	defer {
+		atoms2.free()
+	}
+	sf2, bf2, read_txt, chash := store2.try_instantiate_fast('lib.fast.d.ts', lib_path,
+		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(3), true) or {
+		panic('expected stat-matched .klib v4 direct hit')
+	}
+	assert read_txt == lib_txt
+	assert chash != ''
+	assert sf2.file_id == mem.FileId(3)
+	assert sf2.is_frozen()
+	assert bf2.lookup_symbol(bf2.locals, 'FastBox') != mem.nil_symbol_id
+	assert bf2.lookup_symbol(bf2.locals, 'makeFast') != mem.nil_symbol_id
+	mut sf2_mut := unsafe { sf2 }
+	mut bf2_mut := unsafe { bf2 }
+	bf2_mut.free()
+	sf2_mut.free()
+
+	// Modifying source file invalidates stat check cleanly
+	os.write_file(lib_path, lib_txt + '\ndeclare const EXTRA_FAST: number;\n') or { panic(err) }
+	assert store2.try_instantiate_fast('lib.fast.d.ts', lib_path, lib_path, int(tsmod.ScriptTarget.es2022),
+		atoms2, mem.FileId(4), false) == none
+}
+
+fn test_sharded_dir_cache_accessible_entries_and_missing_dirs() {
+	tmp := make_temp_dir('vfs_entries')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	sub := fs.combine_paths(tmp, 'sub')
+	os.mkdir_all(sub) or { panic(err) }
+	os.write_file(fs.combine_paths(tmp, 'a.ts'), 'export const a = 1;\n') or { panic(err) }
+	os.write_file(fs.combine_paths(sub, 'b.ts'), 'export const b = 2;\n') or { panic(err) }
+
+	mut cache := new_sharded_dir_cache(fs.new_os_fs())
+	defer {
+		cache.free()
+	}
+	entries := cache.get_accessible_entries(tmp)
+	assert 'a.ts' in entries.files
+	assert 'sub' in entries.directories
+	assert cache.file_exists(fs.combine_paths(tmp, 'a.ts'))
+	assert cache.directory_exists(sub)
+	assert !cache.file_exists(fs.combine_paths(tmp, 'missing.ts'))
+
+	miss_entries := cache.get_accessible_entries(fs.combine_paths(tmp, 'does_not_exist'))
+	assert miss_entries.files.len == 0
+	assert miss_entries.directories.len == 0
+}

@@ -12,9 +12,10 @@ import time
 
 pub struct CliIo {
 pub mut:
-	out_fn fn (string) = default_stdout_write
-	err_fn fn (string) = default_stderr_write
-	is_tty bool        = os.is_atty(1) > 0
+	out_fn    fn (string) = default_stdout_write
+	err_fn    fn (string) = default_stderr_write
+	is_tty    bool        = os.is_atty(1) > 0
+	exit_fast bool
 }
 
 fn default_stdout_write(s string) {
@@ -39,7 +40,9 @@ fn (io &CliIo) write_err(s string) {
 pub fn run(args []string) int {
 	cur_dir := fs.normalize_path(os.getwd())
 	fsys := fs.new_os_fs()
-	io := CliIo{}
+	io := CliIo{
+		exit_fast: true
+	}
 	return run_with_io(args, cur_dir, fsys, io)
 }
 
@@ -236,6 +239,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	// 6. Standard single compilation
 	t_cp0 := time.sys_mono_now()
 	mut lib_cache := new_cli_lib_cache()
+	lib_cache.keep_in_memory = false
 	mut prog := program.create_program(program.ProgramOptions{
 		root_names:             root_files
 		literal_file_names_len: if config_file_name != '' {
@@ -254,7 +258,9 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		project_references:     parsed_cfg.project_references
 	})
 	t_lc0 := time.sys_mono_now()
-	lib_cache.clear_memory()
+	if !effective_opts.list_files_only.is_true() {
+		sharded_fs.clear()
+	}
 	t_ce0 := time.sys_mono_now()
 	diags := prog.check_and_emit(true)
 	t_ce1 := time.sys_mono_now()
@@ -325,8 +331,10 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		&& status == .diagnostics_outputs_skipped {
 		status = .diagnostics_outputs_emitted
 	}
-	prog.free()
-	sharded_fs.free()
+	if !io.exit_fast {
+		prog.free()
+		sharded_fs.free()
+	}
 	return int(status)
 }
 
