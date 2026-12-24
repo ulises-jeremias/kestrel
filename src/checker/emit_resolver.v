@@ -220,16 +220,16 @@ pub fn (r &CheckerEmitResolver) get_constant_value(node mem.NodeId) emit.Constan
 			base := c.store.get(d.type0)
 			if (base.flags & tf_number_literal) != 0 {
 				cv = emit.ConstantValue{
-					kind: .number_val
+					kind:    .number_val
 					num_val: base.num_val
-					raw: scanner.js_number_to_string(base.num_val)
+					raw:     scanner.js_number_to_string(base.num_val)
 				}
 			} else if (base.flags & tf_string_literal) != 0 {
 				txt := c.atom_text(mem.AtomId(base.scalar0))
 				cv = emit.ConstantValue{
-					kind: .string_val
+					kind:    .string_val
 					str_val: txt
-					raw: txt
+					raw:     txt
 				}
 			}
 		}
@@ -252,17 +252,17 @@ pub fn (r &CheckerEmitResolver) get_enum_member_value(node mem.NodeId) emit.Cons
 		if k == .numeric_literal {
 			txt := sf.tree.literal_text(init)
 			return emit.ConstantValue{
-				kind: .number_val
+				kind:    .number_val
 				num_val: scanner.js_number_from_string(txt)
-				raw: txt
+				raw:     txt
 			}
 		}
 		if k == .string_literal || k == .no_substitution_template_literal {
 			txt := sf.tree.literal_text(init)
 			return emit.ConstantValue{
-				kind: .string_val
+				kind:    .string_val
 				str_val: txt
-				raw: txt
+				raw:     txt
 			}
 		}
 	}
@@ -292,16 +292,16 @@ pub fn (r &CheckerEmitResolver) get_enum_member_value(node mem.NodeId) emit.Cons
 				base := c.store.get(d.type0)
 				if (base.flags & tf_number_literal) != 0 {
 					cv = emit.ConstantValue{
-						kind: .number_val
+						kind:    .number_val
 						num_val: base.num_val
-						raw: scanner.js_number_to_string(base.num_val)
+						raw:     scanner.js_number_to_string(base.num_val)
 					}
 				} else if (base.flags & tf_string_literal) != 0 {
 					txt := c.atom_text(mem.AtomId(base.scalar0))
 					cv = emit.ConstantValue{
-						kind: .string_val
+						kind:    .string_val
 						str_val: txt
-						raw: txt
+						raw:     txt
 					}
 				}
 			}

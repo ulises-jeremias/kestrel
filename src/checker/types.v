@@ -236,9 +236,9 @@ pub const var_unreliable = VarianceFlags(1) << 4
 pub const var_variance_mask = var_invariant | var_covariant | var_contravariant | var_independent
 
 pub enum TypePredicateKind as u8 {
-	this         = 0
-	identifier   = 1
-	asserts_this = 2
+	this          = 0
+	identifier    = 1
+	asserts_this  = 2
 	asserts_ident = 3
 }
 
@@ -379,33 +379,33 @@ pub mut:
 	// - EvolvingArray: type0 = element_type
 	// - Tuple: list_start in scalar0, list_len in scalar1, type0 = target, scalar2 = min_length, scalar3 = fixed_length, scalar4 = combined_elem_flags
 	// - Mapped: type0 = type_param, type1 = template_type, type2 = constraint_type, type3 = name_type, scalar0 = modifiers (readonly/optional), scalar1 = node_id, scalar2 = file_id
-	type0         mem.TypeId
-	type1         mem.TypeId
-	type2         mem.TypeId
-	type3         mem.TypeId
-	scalar0       u32
-	scalar1       u32
-	scalar2       u32
-	scalar3       u32
-	scalar4       u32
-	num_val       f64
+	type0   mem.TypeId
+	type1   mem.TypeId
+	type2   mem.TypeId
+	type3   mem.TypeId
+	scalar0 u32
+	scalar1 u32
+	scalar2 u32
+	scalar3 u32
+	scalar4 u32
+	num_val f64
 }
 
 pub enum StringMappingKind as u8 {
-	uppercase  = 0
-	lowercase  = 1
-	capitalize = 2
+	uppercase    = 0
+	lowercase    = 1
+	capitalize   = 2
 	uncapitalize = 3
 }
 
 // Tuple element descriptor
 pub struct TupleElementInfo {
 pub:
-	flags         ElementFlags
-	element_type  mem.TypeId
-	labeled_name  mem.AtomId
-	is_optional   bool
-	is_rest       bool
+	flags        ElementFlags
+	element_type mem.TypeId
+	labeled_name mem.AtomId
+	is_optional  bool
+	is_rest      bool
 }
 
 // SignatureData (compact, zero V pointers)
@@ -443,10 +443,10 @@ pub mut:
 
 pub struct TypePredicate {
 pub mut:
-	kind         TypePredicateKind
-	param_index  i32
-	param_name   mem.AtomId
-	target_type  mem.TypeId
+	kind        TypePredicateKind
+	param_index i32
+	param_name  mem.AtomId
+	target_type mem.TypeId
 }
 
 pub struct IndexInfo {
@@ -477,19 +477,19 @@ pub mut:
 
 pub struct ResolvedMembers {
 pub mut:
-	props_start      u32
-	props_len        u32
-	call_sigs_start  u32
-	call_sigs_len    u32
-	ctor_sigs_start  u32
-	ctor_sigs_len    u32
-	indices_start    u32
-	indices_len      u32
+	props_start       u32
+	props_len         u32
+	call_sigs_start   u32
+	call_sigs_len     u32
+	ctor_sigs_start   u32
+	ctor_sigs_len     u32
+	indices_start     u32
+	indices_len       u32
 	has_required_prop bool
 	has_string_index  bool
-	has_number_index bool
-	string_index_ty  mem.TypeId
-	number_index_ty  mem.TypeId
+	has_number_index  bool
+	string_index_ty   mem.TypeId
+	number_index_ty   mem.TypeId
 	string_readonly   bool
 	number_readonly   bool
 	prop_map_start    u32
@@ -497,10 +497,10 @@ pub mut:
 }
 
 pub enum MapperKind as u8 {
-	simple    = 0
-	array     = 1
-	merged    = 2
-	function  = 3
+	simple   = 0
+	array    = 1
+	merged   = 2
+	function = 3
 }
 
 pub struct MapperData {
@@ -510,8 +510,8 @@ pub mut:
 	target     mem.TypeId // simple: target type
 	list_start u32        // array: index into MapperPair slab (sources/targets)
 	list_len   u32
-	mapper1    MapperId   // merged: first mapper
-	mapper2    MapperId   // merged: second mapper
+	mapper1    MapperId // merged: first mapper
+	mapper2    MapperId // merged: second mapper
 }
 
 pub struct MapperPair {
@@ -523,37 +523,37 @@ pub:
 // Per-symbol checker links (stored outside BoundFile/SourceFileData!)
 pub struct SymbolLinks {
 pub mut:
-	resolved_type      mem.TypeId
-	declared_type      mem.TypeId
-	write_type         mem.TypeId
-	type_params_start  u32
-	type_params_len    u32
-	resolved_alias     GlobalSymbolId
-	type_only_decl     mem.NodeId
-	is_checked         bool
-	is_resolving       bool
-	type_params_cached bool
+	resolved_type       mem.TypeId
+	declared_type       mem.TypeId
+	write_type          mem.TypeId
+	type_params_start   u32
+	type_params_len     u32
+	resolved_alias      GlobalSymbolId
+	type_only_decl      mem.NodeId
+	is_checked          bool
+	is_resolving        bool
+	type_params_cached  bool
 	has_definite_assign bool
-	referenced_value   bool
+	referenced_value    bool
 	is_constructor_prop bool
 }
 
 // Extended diagnostics statistics matching SPEC.md §7.2
 pub struct CheckerStats {
 pub mut:
-	identifiers                u64
-	symbols                    u64
-	types                      u64
-	instantiations             u64
-	assignability_cache_size   u64
-	identity_cache_size        u64
-	subtype_cache_size         u64
-	strict_subtype_cache_size  u64
-	comparable_cache_size      u64
-	files_checked              u64
-	rechecked_alone_files      u64
-	parts_helped               u64
-	check_time_ns              u64
+	identifiers               u64
+	symbols                   u64
+	types                     u64
+	instantiations            u64
+	assignability_cache_size  u64
+	identity_cache_size       u64
+	subtype_cache_size        u64
+	strict_subtype_cache_size u64
+	comparable_cache_size     u64
+	files_checked             u64
+	rechecked_alone_files     u64
+	parts_helped              u64
+	check_time_ns             u64
 }
 
 // ============================================================================
@@ -605,18 +605,18 @@ pub fn get_object_flags(t &TypeData) ObjectFlags {
 
 pub fn new_property_info(name mem.AtomId, ty mem.TypeId) PropertyInfo {
 	return PropertyInfo{
-		name_atom: name
-		prop_type: ty
+		name_atom:  name
+		prop_type:  ty
 		write_type: ty
 	}
 }
 
 pub fn new_signature_param(name mem.AtomId, ty mem.TypeId, optional bool, rest bool) SignatureParam {
 	return SignatureParam{
-		name_atom: name
-		param_type: ty
+		name_atom:   name
+		param_type:  ty
 		is_optional: optional
-		is_rest: rest
+		is_rest:     rest
 	}
 }
 

@@ -9,33 +9,33 @@ module checker
 
 pub struct SharedRules {
 pub:
-	enabled          bool
-	alone            bool
-	track_cycles     bool
-	track_limits     bool
-	track_order      bool
+	enabled      bool
+	alone        bool
+	track_cycles bool
+	track_limits bool
+	track_order  bool
 pub mut:
-	needs_recheck    bool
-	saw_cycle        bool
-	saw_limit        bool
-	saw_order_doubt  bool
-	cycle_seq        u32
-	limit_seq        u32
+	needs_recheck   bool
+	saw_cycle       bool
+	saw_limit       bool
+	saw_order_doubt bool
+	cycle_seq       u32
+	limit_seq       u32
 }
 
 pub fn new_shared_rules(mode CheckExecutionMode, alone bool) SharedRules {
 	if mode != .fast || alone {
 		return SharedRules{
 			enabled: false
-			alone: alone
+			alone:   alone
 		}
 	}
 	return SharedRules{
-		enabled: true
-		alone: false
+		enabled:      true
+		alone:        false
 		track_cycles: true
 		track_limits: true
-		track_order: true
+		track_order:  true
 	}
 }
 

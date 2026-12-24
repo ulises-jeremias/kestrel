@@ -9,31 +9,37 @@ import time
 
 pub struct CheckerPoolOptions {
 pub mut:
-	mode         CheckExecutionMode = .parallel
+	mode          CheckExecutionMode = .parallel
 	checker_count int                = 4
-	cancel       &mem.CancelToken   = unsafe { nil }
+	cancel        &mem.CancelToken   = unsafe { nil }
 }
 
 pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken) CheckerPoolOptions {
 	if opts.single_threaded == .ts_true {
 		return CheckerPoolOptions{
-			mode: .single_threaded
+			mode:          .single_threaded
 			checker_count: 1
-			cancel: unsafe { cancel }
+			cancel:        unsafe { cancel }
 		}
 	}
 	if opts.fast == .ts_true {
 		cpus := runtime.nr_cpus()
-		default_fast := if cpus > 4 { 4 } else if cpus > 1 { cpus } else { 4 }
+		default_fast := if cpus > 4 {
+			4
+		} else if cpus > 1 {
+			cpus
+		} else {
+			4
+		}
 		n := if cc := opts.checkers {
 			cc
 		} else {
 			default_fast
 		}
 		return CheckerPoolOptions{
-			mode: .fast
+			mode:          .fast
 			checker_count: n
-			cancel: unsafe { cancel }
+			cancel:        unsafe { cancel }
 		}
 	}
 	n := if cc := opts.checkers {
@@ -42,9 +48,13 @@ pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken)
 		4
 	}
 	return CheckerPoolOptions{
-		mode: if n == 1 { CheckExecutionMode.single_threaded } else { CheckExecutionMode.parallel }
+		mode:          if n == 1 {
+			CheckExecutionMode.single_threaded
+		} else {
+			CheckExecutionMode.parallel
+		}
 		checker_count: n
-		cancel: unsafe { cancel }
+		cancel:        unsafe { cancel }
 	}
 }
 
@@ -98,8 +108,8 @@ fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResu
 
 	return CheckResult{
 		diagnostics: all_diags
-		stats: stats
-		cancelled: !isnil(cancel) && cancel.is_cancelled()
+		stats:       stats
+		cancelled:   !isnil(cancel) && cancel.is_cancelled()
 	}
 }
 

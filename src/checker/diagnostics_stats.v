@@ -63,19 +63,19 @@ pub fn collect_checker_stats(env &ProgramEnv, store &TypeStore, rels [5]Relation
 		total_syms += u64(bf.symbol_count)
 	}
 	return CheckerStats{
-		identifiers: env.total_identifiers
-		symbols: total_syms
-		types: u64(store.types.count())
-		instantiations: store.instantiation_count
-		assignability_cache_size: rels[int(RelationKind.assignable)].count()
-		identity_cache_size: rels[int(RelationKind.identical)].count()
-		subtype_cache_size: rels[int(RelationKind.subtype)].count()
+		identifiers:               env.total_identifiers
+		symbols:                   total_syms
+		types:                     u64(store.types.count())
+		instantiations:            store.instantiation_count
+		assignability_cache_size:  rels[int(RelationKind.assignable)].count()
+		identity_cache_size:       rels[int(RelationKind.identical)].count()
+		subtype_cache_size:        rels[int(RelationKind.subtype)].count()
 		strict_subtype_cache_size: rels[int(RelationKind.strict_subtype)].count()
-		comparable_cache_size: rels[int(RelationKind.comparable)].count()
-		files_checked: files_checked
-		rechecked_alone_files: rechecked
-		parts_helped: parts_helped
-		check_time_ns: check_ns
+		comparable_cache_size:     rels[int(RelationKind.comparable)].count()
+		files_checked:             files_checked
+		rechecked_alone_files:     rechecked
+		parts_helped:              parts_helped
+		check_time_ns:             check_ns
 	}
 }
 

@@ -40,10 +40,10 @@ pub fn new_page_slab[T](shared bool) PageSlab[T] {
 		dir[0] = voidptr(first)
 	}
 	mut s := PageSlab[T]{
-		shared: shared
+		shared:  shared
 		dir_ptr: dir
 		dir_cap: init_cap
-		len: 1 // index 0 reserved as nil
+		len:     1 // index 0 reserved as nil
 	}
 	stdatomic.store_u64(&s.pages_dir_addr, u64(dir))
 	stdatomic.store_u64(&s.page_count, 1)
@@ -292,7 +292,7 @@ fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
 	slots := mem.alloc_noscan_array[u64](pow2_slots * 2)
 	return &FastSharedPairCache{
 		slots: slots
-		mask: u64(pow2_slots - 1)
+		mask:  u64(pow2_slots - 1)
 	}
 }
 
@@ -364,20 +364,20 @@ pub struct TypeStore {
 pub:
 	shared bool
 pub mut:
-	atoms        &mem.AtomTable = unsafe { nil }
-	types        PageSlab[TypeData]
-	signatures   PageSlab[SignatureData]
-	type_lists   PageSlab[u32]
-	sig_lists    PageSlab[u32]
-	tuple_elems  PageSlab[TupleElementInfo]
-	sig_params   PageSlab[SignatureParam]
+	atoms            &mem.AtomTable = unsafe { nil }
+	types            PageSlab[TypeData]
+	signatures       PageSlab[SignatureData]
+	type_lists       PageSlab[u32]
+	sig_lists        PageSlab[u32]
+	tuple_elems      PageSlab[TupleElementInfo]
+	sig_params       PageSlab[SignatureParam]
 	props            PageSlab[PropertyInfo]
 	prop_map_entries PageSlab[u64]
 	indices          PageSlab[IndexInfo]
-	members      PageSlab[ResolvedMembers]
-	mappers      PageSlab[MapperData]
-	mapper_pairs PageSlab[MapperPair]
-	alias_insts  PageSlab[AliasInstData]
+	members          PageSlab[ResolvedMembers]
+	mappers          PageSlab[MapperData]
+	mapper_pairs     PageSlab[MapperPair]
+	alias_insts      PageSlab[AliasInstData]
 
 	// Canonical intrinsic TypeIds (allocated at store init, identical across workers)
 	any_type           mem.TypeId
@@ -448,17 +448,17 @@ pub mut:
 	shared_object_has_tp     &mem.SharedPairMap   = unsafe { nil }
 	shared_this_types        &mem.SharedPairMap   = unsafe { nil }
 	fn_type_by_sig           mem.FlatMapU64[mem.TypeId]
-	shared_fn_type_by_sig    &mem.SharedPairMap   = unsafe { nil }
+	shared_fn_type_by_sig    &mem.SharedPairMap = unsafe { nil }
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
-	atom_length              mem.AtomId
-	empty_members_id         u32
-	builtin_string_rm_id     u64
-	builtin_number_rm_id     u64
-	builtin_promise_rm_id    u64
-	builtin_arr_join_fn      u64
-	builtin_arr_map_fn       u64
-	builtin_arr_foreach_fn   u64
+	atom_length            mem.AtomId
+	empty_members_id       u32
+	builtin_string_rm_id   u64
+	builtin_number_rm_id   u64
+	builtin_promise_rm_id  u64
+	builtin_arr_join_fn    u64
+	builtin_arr_map_fn     u64
+	builtin_arr_foreach_fn u64
 
 	// Instantiation counter
 	instantiation_count u64
@@ -477,21 +477,21 @@ pub:
 pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	mut st := &TypeStore{
-		shared: shared
-		atoms: eff_atoms
-		types: new_page_slab[TypeData](shared)
-		signatures: new_page_slab[SignatureData](shared)
-		type_lists: new_page_slab[u32](shared)
-		sig_lists: new_page_slab[u32](shared)
-		tuple_elems: new_page_slab[TupleElementInfo](shared)
-		sig_params: new_page_slab[SignatureParam](shared)
-		props: new_page_slab[PropertyInfo](shared)
+		shared:           shared
+		atoms:            eff_atoms
+		types:            new_page_slab[TypeData](shared)
+		signatures:       new_page_slab[SignatureData](shared)
+		type_lists:       new_page_slab[u32](shared)
+		sig_lists:        new_page_slab[u32](shared)
+		tuple_elems:      new_page_slab[TupleElementInfo](shared)
+		sig_params:       new_page_slab[SignatureParam](shared)
+		props:            new_page_slab[PropertyInfo](shared)
 		prop_map_entries: new_page_slab[u64](shared)
-		indices: new_page_slab[IndexInfo](shared)
-		members: new_page_slab[ResolvedMembers](shared)
-		mappers: new_page_slab[MapperData](shared)
-		mapper_pairs: new_page_slab[MapperPair](shared)
-		alias_insts: new_page_slab[AliasInstData](shared)
+		indices:          new_page_slab[IndexInfo](shared)
+		members:          new_page_slab[ResolvedMembers](shared)
+		mappers:          new_page_slab[MapperData](shared)
+		mapper_pairs:     new_page_slab[MapperPair](shared)
+		alias_insts:      new_page_slab[AliasInstData](shared)
 	}
 	if shared {
 		st.shared_str_lit_map = mem.new_shared_pair_map(128)
@@ -547,10 +547,10 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 
 fn (mut st TypeStore) alloc_intrinsic(flags TypeFlags, ik IntrinsicKind, obj_flags ObjectFlags) mem.TypeId {
 	return mem.TypeId(st.types.alloc_one(TypeData{
-		flags: flags
+		flags:        flags
 		object_flags: obj_flags
-		kind: .intrinsic
-		intrinsic: ik
+		kind:         .intrinsic
+		intrinsic:    ik
 	}))
 }
 
@@ -569,40 +569,40 @@ fn (mut st TypeStore) init_intrinsic_types() {
 	st.non_primitive_type = st.alloc_intrinsic(tf_non_primitive, .non_primitive, of_none)
 
 	st.regular_true_type = mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_boolean_literal
-		kind: .literal
+		flags:        tf_boolean_literal
+		kind:         .literal
 		literal_kind: .boolean
-		intrinsic: .true_lit
-		scalar0: 1
-		num_val: 1.0
+		intrinsic:    .true_lit
+		scalar0:      1
+		num_val:      1.0
 	}))
 	st.regular_false_type = mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_boolean_literal
-		kind: .literal
+		flags:        tf_boolean_literal
+		kind:         .literal
 		literal_kind: .boolean
-		intrinsic: .false_lit
-		scalar0: 0
-		num_val: 0.0
+		intrinsic:    .false_lit
+		scalar0:      0
+		num_val:      0.0
 	}))
 	st.true_type = mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_boolean_literal
+		flags:        tf_boolean_literal
 		object_flags: of_fresh_literal
-		kind: .literal
+		kind:         .literal
 		literal_kind: .boolean
-		intrinsic: .true_lit
-		scalar0: 1
-		num_val: 1.0
-		type0: st.regular_true_type
+		intrinsic:    .true_lit
+		scalar0:      1
+		num_val:      1.0
+		type0:        st.regular_true_type
 	}))
 	st.false_type = mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_boolean_literal
+		flags:        tf_boolean_literal
 		object_flags: of_fresh_literal
-		kind: .literal
+		kind:         .literal
 		literal_kind: .boolean
-		intrinsic: .false_lit
-		scalar0: 0
-		num_val: 0.0
-		type0: st.regular_false_type
+		intrinsic:    .false_lit
+		scalar0:      0
+		num_val:      0.0
+		type0:        st.regular_false_type
 	}))
 
 	st.error_type = st.alloc_intrinsic(tf_any, .error, of_none)
@@ -614,9 +614,9 @@ fn (mut st TypeStore) init_intrinsic_types() {
 	st.atom_length = a.intern('length')
 	st.empty_members_id = st.members.alloc_one(ResolvedMembers{})
 	st.empty_object_type = st.alloc_raw_type(TypeData{
-		flags: tf_object
+		flags:        tf_object
 		object_flags: of_anonymous | of_members_resolved
-		kind: .object
+		kind:         .object
 	})
 	st.alias_members(st.empty_object_type, st.empty_members_id)
 }
@@ -925,18 +925,18 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyIn
 		ct_st, ct_ln := st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
 		ix_st, ix_ln := st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
 		mid := st.members.alloc_one(ResolvedMembers{
-			props_start: p_st
-			props_len: p_ln
-			call_sigs_start: c_st
-			call_sigs_len: c_ln
-			ctor_sigs_start: ct_st
-			ctor_sigs_len: ct_ln
-			indices_start: ix_st
-			indices_len: ix_ln
-			has_string_index: has_str_ix
-			string_index_ty: str_ix_ty
-			has_number_index: has_num_ix
-			number_index_ty: num_ix_ty
+			props_start:       p_st
+			props_len:         p_ln
+			call_sigs_start:   c_st
+			call_sigs_len:     c_ln
+			ctor_sigs_start:   ct_st
+			ctor_sigs_len:     ct_ln
+			indices_start:     ix_st
+			indices_len:       ix_ln
+			has_string_index:  has_str_ix
+			string_index_ty:   str_ix_ty
+			has_number_index:  has_num_ix
+			number_index_ty:   num_ix_ty
 			has_required_prop: has_req
 		})
 		return st.members.get(mid)
@@ -1078,17 +1078,17 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 		}
 	}
 	mut rm := ResolvedMembers{
-		props_start: p_st
-		props_len: p_ln
-		call_sigs_start: cs_st
-		call_sigs_len: cs_ln
-		ctor_sigs_start: ct_st
-		ctor_sigs_len: ct_ln
-		indices_start: ix_st
-		indices_len: ix_ln
+		props_start:       p_st
+		props_len:         p_ln
+		call_sigs_start:   cs_st
+		call_sigs_len:     cs_ln
+		ctor_sigs_start:   ct_st
+		ctor_sigs_len:     ct_ln
+		indices_start:     ix_st
+		indices_len:       ix_ln
 		has_required_prop: has_req
-		prop_map_start: pm_start
-		prop_map_mask: pm_mask
+		prop_map_start:    pm_start
+		prop_map_mask:     pm_mask
 	}
 	for i in 0 .. idx_len {
 		ix := unsafe { idx_ptr[i] }
@@ -1191,19 +1191,19 @@ fn create_str_lit_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreAtomLitCtx(raw) }
 	if ctx.fresh {
 		return ctx.st.types.alloc_one(TypeData{
-			flags: tf_string_literal
+			flags:        tf_string_literal
 			object_flags: of_fresh_literal
-			kind: .literal
+			kind:         .literal
 			literal_kind: .string
-			scalar0: u32(ctx.atom)
-			type0: ctx.reg
+			scalar0:      u32(ctx.atom)
+			type0:        ctx.reg
 		})
 	}
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_string_literal
-		kind: .literal
+		flags:        tf_string_literal
+		kind:         .literal
 		literal_kind: .string
-		scalar0: u32(ctx.atom)
+		scalar0:      u32(ctx.atom)
 	})
 }
 
@@ -1216,9 +1216,9 @@ pub fn (mut st TypeStore) get_string_literal_type_atom(atom mem.AtomId, fresh bo
 			}
 			reg := st.get_string_literal_type_atom(atom, false)
 			mut ctx := StoreAtomLitCtx{
-				st: unsafe { st }
-				atom: atom
-				reg: reg
+				st:    unsafe { st }
+				atom:  atom
+				reg:   reg
 				fresh: true
 			}
 			return mem.TypeId(st.shared_fresh_str_lit_map.reserve_or_get(key, voidptr(&ctx),
@@ -1228,8 +1228,8 @@ pub fn (mut st TypeStore) get_string_literal_type_atom(atom mem.AtomId, fresh bo
 				return mem.TypeId(existing)
 			}
 			mut ctx := StoreAtomLitCtx{
-				st: unsafe { st }
-				atom: atom
+				st:    unsafe { st }
+				atom:  atom
 				fresh: false
 			}
 			return mem.TypeId(st.shared_str_lit_map.reserve_or_get(key, voidptr(&ctx),
@@ -1242,12 +1242,12 @@ pub fn (mut st TypeStore) get_string_literal_type_atom(atom mem.AtomId, fresh bo
 		}
 		reg := st.get_string_literal_type_atom(atom, false)
 		tid := mem.TypeId(st.types.alloc_one(TypeData{
-			flags: tf_string_literal
+			flags:        tf_string_literal
 			object_flags: of_fresh_literal
-			kind: .literal
+			kind:         .literal
 			literal_kind: .string
-			scalar0: u32(atom)
-			type0: reg
+			scalar0:      u32(atom)
+			type0:        reg
 		}))
 		st.fresh_str_lit_map.set(u32(atom), u32(tid))
 		return tid
@@ -1256,10 +1256,10 @@ pub fn (mut st TypeStore) get_string_literal_type_atom(atom mem.AtomId, fresh bo
 		return mem.TypeId(existing)
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_string_literal
-		kind: .literal
+		flags:        tf_string_literal
+		kind:         .literal
 		literal_kind: .string
-		scalar0: u32(atom)
+		scalar0:      u32(atom)
 	}))
 	st.str_lit_map.set(u32(atom), u32(tid))
 	return tid
@@ -1280,19 +1280,19 @@ fn create_num_lit_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreNumLitCtx(raw) }
 	if ctx.fresh {
 		return ctx.st.types.alloc_one(TypeData{
-			flags: tf_number_literal
+			flags:        tf_number_literal
 			object_flags: of_fresh_literal
-			kind: .literal
+			kind:         .literal
 			literal_kind: .number
-			num_val: ctx.val
-			type0: ctx.reg
+			num_val:      ctx.val
+			type0:        ctx.reg
 		})
 	}
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_number_literal
-		kind: .literal
+		flags:        tf_number_literal
+		kind:         .literal
 		literal_kind: .number
-		num_val: ctx.val
+		num_val:      ctx.val
 	})
 }
 
@@ -1306,9 +1306,9 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 			}
 			reg := st.get_number_literal_type(nv, false)
 			mut ctx := StoreNumLitCtx{
-				st: unsafe { st }
-				val: nv
-				reg: reg
+				st:    unsafe { st }
+				val:   nv
+				reg:   reg
 				fresh: true
 			}
 			return mem.TypeId(st.shared_fresh_num_lit_map.reserve_or_get(key, voidptr(&ctx),
@@ -1318,8 +1318,8 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreNumLitCtx{
-			st: unsafe { st }
-			val: nv
+			st:    unsafe { st }
+			val:   nv
 			fresh: false
 		}
 		return mem.TypeId(st.shared_num_lit_map.reserve_or_get(key, voidptr(&ctx),
@@ -1331,12 +1331,12 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 		}
 		reg := st.get_number_literal_type(nv, false)
 		tid := mem.TypeId(st.types.alloc_one(TypeData{
-			flags: tf_number_literal
+			flags:        tf_number_literal
 			object_flags: of_fresh_literal
-			kind: .literal
+			kind:         .literal
 			literal_kind: .number
-			num_val: nv
-			type0: reg
+			num_val:      nv
+			type0:        reg
 		}))
 		st.fresh_num_lit_map.set(key, tid)
 		return tid
@@ -1345,10 +1345,10 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 		return existing
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_number_literal
-		kind: .literal
+		flags:        tf_number_literal
+		kind:         .literal
 		literal_kind: .number
-		num_val: nv
+		num_val:      nv
 	}))
 	st.num_lit_map.set(key, tid)
 	return tid
@@ -1357,11 +1357,11 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 fn create_bigint_lit_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreAtomLitCtx(raw) }
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_big_int_literal
+		flags:        tf_big_int_literal
 		object_flags: if ctx.fresh { of_fresh_literal } else { of_none }
-		kind: .literal
+		kind:         .literal
 		literal_kind: .big_int
-		scalar0: u32(ctx.atom)
+		scalar0:      u32(ctx.atom)
 	})
 }
 
@@ -1375,8 +1375,8 @@ pub fn (mut st TypeStore) get_big_int_literal_type(val scanner.PseudoBigInt, fre
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreAtomLitCtx{
-			st: unsafe { st }
-			atom: atom
+			st:    unsafe { st }
+			atom:  atom
 			fresh: fresh
 		}
 		return mem.TypeId(st.shared_bigint_lit_map.reserve_or_get(key, voidptr(&ctx),
@@ -1386,11 +1386,11 @@ pub fn (mut st TypeStore) get_big_int_literal_type(val scanner.PseudoBigInt, fre
 		return existing
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_big_int_literal
+		flags:        tf_big_int_literal
 		object_flags: if fresh { of_fresh_literal } else { of_none }
-		kind: .literal
+		kind:         .literal
 		literal_kind: .big_int
-		scalar0: u32(atom)
+		scalar0:      u32(atom)
 	}))
 	st.bigint_lit_map.set(key, tid)
 	return tid
@@ -1412,7 +1412,9 @@ pub fn (mut st TypeStore) get_fresh_type_of_literal_type(id mem.TypeId) mem.Type
 	return match t.literal_kind {
 		.string { st.get_string_literal_type_atom(mem.AtomId(t.scalar0), true) }
 		.number { st.get_number_literal_type(t.num_val, true) }
-		.boolean { if t.scalar0 != 0 { st.true_type } else { st.false_type } }
+		.boolean {
+			if t.scalar0 != 0 { st.true_type } else { st.false_type }
+		}
 		else { id }
 	}
 }
@@ -1461,7 +1463,7 @@ pub fn (mut st TypeStore) alloc_mapper(md MapperData) MapperId {
 fn create_simple_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	return u32(ctx.st.alloc_mapper(MapperData{
-		kind: .simple
+		kind:   .simple
 		source: mem.TypeId(ctx.a)
 		target: mem.TypeId(ctx.b)
 	}))
@@ -1506,16 +1508,16 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 		p_st, p_ln = ctx.st.mapper_pairs.alloc_slice(pairs)
 	}
 	return u32(ctx.st.alloc_mapper(MapperData{
-		kind: .array
+		kind:       .array
 		list_start: p_st
-		list_len: p_ln
+		list_len:   p_ln
 	}))
 }
 
 fn create_merged_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	return u32(ctx.st.alloc_mapper(MapperData{
-		kind: .merged
+		kind:    .merged
 		mapper1: MapperId(ctx.a)
 		mapper2: MapperId(ctx.b)
 	}))
@@ -1526,9 +1528,9 @@ fn create_fn_type_by_sig_cb(raw voidptr) u32 {
 	sig := mem.SignatureId(ctx.a)
 	obj_flags := unsafe { ObjectFlags(ctx.b) }
 	tid := ctx.st.alloc_raw_type(TypeData{
-		flags: tf_object
+		flags:        tf_object
 		object_flags: obj_flags | of_members_resolved
-		kind: .object
+		kind:         .object
 	})
 	mut s_arr := [1]mem.SignatureId{}
 	s_arr[0] = sig
@@ -1549,8 +1551,8 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 		}
 		mut ctx := StoreU32PairCtx{
 			st: unsafe { st }
-			a: u32(sig)
-			b: u32(eff_flags)
+			a:  u32(sig)
+			b:  u32(eff_flags)
 		}
 		return mem.TypeId(st.shared_fn_type_by_sig.reserve_or_get(key, voidptr(&ctx),
 			create_fn_type_by_sig_cb))
@@ -1559,9 +1561,9 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 		return existing
 	}
 	tid := st.alloc_raw_type(TypeData{
-		flags: tf_object
+		flags:        tf_object
 		object_flags: eff_flags | of_members_resolved
-		kind: .object
+		kind:         .object
 	})
 	mut s_arr := [1]mem.SignatureId{}
 	s_arr[0] = sig
@@ -1583,8 +1585,8 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 		}
 		mut ctx := StoreU32PairCtx{
 			st: unsafe { st }
-			a: u32(src)
-			b: u32(eff_tgt)
+			a:  u32(src)
+			b:  u32(eff_tgt)
 		}
 		return MapperId(st.shared_simple_mapper.reserve_or_get(key, voidptr(&ctx),
 			create_simple_mapper_cb))
@@ -1593,7 +1595,7 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 		return existing
 	}
 	mid := st.alloc_mapper(MapperData{
-		kind: .simple
+		kind:   .simple
 		source: src
 		target: eff_tgt
 	})
@@ -1614,8 +1616,8 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 			}
 			mut ctx := StoreU32PairCtx{
 				st: unsafe { st }
-				a: u32(sources[0])
-				b: u32(tgt)
+				a:  u32(sources[0])
+				b:  u32(tgt)
 			}
 			return MapperId(st.shared_simple_mapper.reserve_or_get(key, voidptr(&ctx),
 				create_simple_mapper_cb))
@@ -1624,7 +1626,7 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 			return existing
 		}
 		mid := st.alloc_mapper(MapperData{
-			kind: .simple
+			kind:   .simple
 			source: sources[0]
 			target: tgt
 		})
@@ -1642,10 +1644,10 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 	h ^= h >> 31
 	if st.shared {
 		mut ctx := StoreMapperCtx{
-			st: unsafe { st }
+			st:      unsafe { st }
 			sources: sources
 			targets: targets
-			n: n
+			n:       n
 		}
 		return MapperId(st.shared_array_mapper.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
 			eq_array_mapper_cb, alloc_array_mapper_cb))
@@ -1667,10 +1669,10 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 		}
 	}
 	mut ctx := StoreMapperCtx{
-		st: unsafe { st }
+		st:      unsafe { st }
 		sources: sources
 		targets: targets
-		n: n
+		n:       n
 	}
 	mid := MapperId(alloc_array_mapper_cb(voidptr(&ctx)))
 	st.array_mapper_map.set(h, mid)
@@ -1694,8 +1696,8 @@ pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperI
 		}
 		mut ctx := StoreU32PairCtx{
 			st: unsafe { st }
-			a: u32(m1)
-			b: u32(m2)
+			a:  u32(m1)
+			b:  u32(m2)
 		}
 		return MapperId(st.shared_merged_mapper.reserve_or_get(key, voidptr(&ctx),
 			create_merged_mapper_cb))
@@ -1704,7 +1706,7 @@ pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperI
 		return existing
 	}
 	mid := st.alloc_mapper(MapperData{
-		kind: .merged
+		kind:    .merged
 		mapper1: m1
 		mapper2: m2
 	})
@@ -1772,12 +1774,12 @@ fn alloc_union_cb(raw voidptr) u32 {
 		obj_flags |= ctx.st.get(m).object_flags & of_propagating_flags
 	}
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_union
+		flags:        tf_union
 		object_flags: obj_flags
-		kind: .union
-		type0: ctx.origin
-		scalar0: ls
-		scalar1: ln
+		kind:         .union
+		type0:        ctx.origin
+		scalar0:      ls
+		scalar1:      ln
 	})
 }
 
@@ -1799,8 +1801,8 @@ fn alloc_intersection_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_intersection
-		kind: .intersection
+		flags:   tf_intersection
+		kind:    .intersection
 		scalar0: ls
 		scalar1: ln
 	})
@@ -1817,8 +1819,8 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 	h := hash_type_list(members) ^ (u64(origin) * u64(0x94d0_49bb_1331_11eb))
 	if st.shared {
 		mut ctx := StoreTypeListCtx{
-			st: unsafe { st }
-			items: members
+			st:     unsafe { st }
+			items:  members
 			origin: origin
 		}
 		return mem.TypeId(st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
@@ -1845,12 +1847,12 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 		obj_flags |= st.get(m).object_flags & of_propagating_flags
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_union
+		flags:        tf_union
 		object_flags: obj_flags
-		kind: .union
-		type0: origin
-		scalar0: ls
-		scalar1: ln
+		kind:         .union
+		type0:        origin
+		scalar0:      ls
+		scalar1:      ln
 	}))
 	st.union_set.set(h, tid)
 	return tid
@@ -1867,7 +1869,7 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 	h := hash_type_list(members)
 	if st.shared {
 		mut ctx := StoreTypeListCtx{
-			st: unsafe { st }
+			st:    unsafe { st }
 			items: members
 		}
 		return mem.TypeId(st.shared_intersection_set.find_or_insert_ctx(u32(h ^ (h >> 32)),
@@ -1890,8 +1892,8 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 	}
 	ls, ln := st.alloc_type_list(members)
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_intersection
-		kind: .intersection
+		flags:   tf_intersection
+		kind:    .intersection
 		scalar0: ls
 		scalar1: ln
 	}))
@@ -1902,9 +1904,9 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 fn create_index_type_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_index
-		kind: .index
-		type0: mem.TypeId(ctx.a)
+		flags:   tf_index
+		kind:    .index
+		type0:   mem.TypeId(ctx.a)
 		scalar0: IndexFlags(ctx.b)
 	})
 }
@@ -1917,8 +1919,8 @@ pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFla
 		}
 		mut ctx := StoreU32PairCtx{
 			st: unsafe { st }
-			a: u32(ty)
-			b: u32(index_flags)
+			a:  u32(ty)
+			b:  u32(index_flags)
 		}
 		return mem.TypeId(st.shared_index_map.reserve_or_get(key, voidptr(&ctx),
 			create_index_type_cb))
@@ -1927,9 +1929,9 @@ pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFla
 		return existing
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_index
-		kind: .index
-		type0: ty
+		flags:   tf_index
+		kind:    .index
+		type0:   ty
 		scalar0: index_flags
 	}))
 	st.index_map.set(key, tid)
@@ -1947,10 +1949,10 @@ mut:
 fn create_indexed_access_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreIndexedAccessCtx(raw) }
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_indexed_access
-		kind: .indexed_access
-		type0: ctx.obj
-		type1: ctx.idx
+		flags:   tf_indexed_access
+		kind:    .indexed_access
+		type0:   ctx.obj
+		type1:   ctx.idx
 		scalar0: ctx.access_flags
 	})
 }
@@ -1962,9 +1964,9 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreIndexedAccessCtx{
-			st: unsafe { st }
-			obj: obj
-			idx: idx
+			st:           unsafe { st }
+			obj:          obj
+			idx:          idx
 			access_flags: access_flags
 		}
 		return mem.TypeId(st.shared_indexed_access.reserve_or_get(key, voidptr(&ctx),
@@ -1974,10 +1976,10 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 		return existing
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_indexed_access
-		kind: .indexed_access
-		type0: obj
-		type1: idx
+		flags:   tf_indexed_access
+		kind:    .indexed_access
+		type0:   obj
+		type1:   idx
 		scalar0: access_flags
 	}))
 	st.indexed_access_map.set(key, tid)
@@ -1987,9 +1989,9 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 fn create_string_map_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_string_mapping
-		kind: .string_mapping
-		type0: mem.TypeId(ctx.b)
+		flags:   tf_string_mapping
+		kind:    .string_mapping
+		type0:   mem.TypeId(ctx.b)
 		scalar0: ctx.a
 	})
 }
@@ -2002,8 +2004,8 @@ pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, ar
 		}
 		mut ctx := StoreU32PairCtx{
 			st: unsafe { st }
-			a: u32(kind)
-			b: u32(arg)
+			a:  u32(kind)
+			b:  u32(arg)
 		}
 		return mem.TypeId(st.shared_string_map.reserve_or_get(key, voidptr(&ctx),
 			create_string_map_cb))
@@ -2012,9 +2014,9 @@ pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, ar
 		return existing
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_string_mapping
-		kind: .string_mapping
-		type0: arg
+		flags:   tf_string_mapping
+		kind:    .string_mapping
+		type0:   arg
 		scalar0: u32(kind)
 	}))
 	st.string_map_cache.set(key, tid)
@@ -2025,7 +2027,7 @@ fn create_substitution_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	return ctx.st.types.alloc_one(TypeData{
 		flags: tf_substitution
-		kind: .substitution
+		kind:  .substitution
 		type0: mem.TypeId(ctx.a)
 		type1: mem.TypeId(ctx.b)
 	})
@@ -2039,8 +2041,8 @@ pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint 
 		}
 		mut ctx := StoreU32PairCtx{
 			st: unsafe { st }
-			a: u32(base)
-			b: u32(constraint)
+			a:  u32(base)
+			b:  u32(constraint)
 		}
 		return mem.TypeId(st.shared_substitution_map.reserve_or_get(key, voidptr(&ctx),
 			create_substitution_cb))
@@ -2050,7 +2052,7 @@ pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint 
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
 		flags: tf_substitution
-		kind: .substitution
+		kind:  .substitution
 		type0: base
 		type1: constraint
 	}))
@@ -2098,15 +2100,15 @@ fn alloc_tuple_cb(raw voidptr) u32 {
 		obj_flags |= of_is_readonly
 	}
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_object
+		flags:        tf_object
 		object_flags: obj_flags
-		kind: .tuple
-		type0: ctx.target
-		scalar0: ts
-		scalar1: tl
-		scalar2: ctx.min_len
-		scalar3: ctx.fixed_len
-		scalar4: es
+		kind:         .tuple
+		type0:        ctx.target
+		scalar0:      ts
+		scalar1:      tl
+		scalar2:      ctx.min_len
+		scalar3:      ctx.fixed_len
+		scalar4:      es
 	})
 }
 
@@ -2134,13 +2136,13 @@ pub fn (mut st TypeStore) create_tuple_type(elems []TupleElementInfo, is_readonl
 	}
 	h ^= h >> 31
 	mut ctx := StoreTupleCtx{
-		st: unsafe { st }
-		elems: elems
+		st:          unsafe { st }
+		elems:       elems
 		is_readonly: is_readonly
-		target: target
-		min_len: min_len
-		fixed_len: fixed_len
-		combined: combined
+		target:      target
+		min_len:     min_len
+		fixed_len:   fixed_len
+		combined:    combined
 	}
 	if st.shared {
 		return mem.TypeId(st.shared_tuple_set.find_or_insert_ctx(u32(h ^ (h >> 32)),
@@ -2193,13 +2195,13 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
 	target_data := ctx.st.get(ctx.origin)
 	tid := ctx.st.types.alloc_one(TypeData{
-		flags: tf_object
+		flags:        tf_object
 		object_flags: of_reference | (target_data.object_flags & of_tuple)
-		kind: .type_reference
-		symbol: target_data.symbol
-		type0: ctx.origin
-		scalar0: ls
-		scalar1: ln
+		kind:         .type_reference
+		symbol:       target_data.symbol
+		type0:        ctx.origin
+		scalar0:      ls
+		scalar1:      ln
 	})
 	if ctx.st.shared {
 		stdatomic.add_u64(&ctx.st.instantiation_count, 1)
@@ -2215,8 +2217,8 @@ pub fn (mut st TypeStore) create_type_reference(target mem.TypeId, type_args []m
 	}
 	h := hash_type_list(type_args) ^ (u64(target) * u64(0x9e37_79b9_7f4a_7c15))
 	mut ctx := StoreTypeListCtx{
-		st: unsafe { st }
-		items: type_args
+		st:     unsafe { st }
+		items:  type_args
 		origin: target
 	}
 	if st.shared {
@@ -2269,18 +2271,18 @@ fn alloc_alias_inst_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreAliasInstCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.args)
 	return ctx.st.alias_insts.alloc_one(AliasInstData{
-		sym_id: ctx.sym_id
+		sym_id:     ctx.sym_id
 		args_start: ls
-		args_len: ln
-		result: ctx.result
+		args_len:   ln
+		result:     ctx.result
 	})
 }
 
 pub fn (st &TypeStore) lookup_alias_inst(key u64, sym_id GlobalSymbolId, args []mem.TypeId) ?mem.TypeId {
 	mut ctx := StoreAliasInstCtx{
-		st: unsafe { st }
+		st:     unsafe { st }
 		sym_id: sym_id
-		args: args
+		args:   args
 	}
 	if st.shared {
 		id := st.shared_alias_inst_set.find_ctx(u32(key ^ (key >> 32)), voidptr(&ctx),
@@ -2312,9 +2314,9 @@ pub fn (st &TypeStore) lookup_alias_inst(key u64, sym_id GlobalSymbolId, args []
 
 pub fn (mut st TypeStore) store_alias_inst(key u64, sym_id GlobalSymbolId, args []mem.TypeId, res mem.TypeId) mem.TypeId {
 	mut ctx := StoreAliasInstCtx{
-		st: unsafe { st }
+		st:     unsafe { st }
 		sym_id: sym_id
-		args: args
+		args:   args
 		result: res
 	}
 	if st.shared {
@@ -2325,11 +2327,11 @@ pub fn (mut st TypeStore) store_alias_inst(key u64, sym_id GlobalSymbolId, args 
 	head := st.alias_inst_map.get_or_default(key, 0)
 	ls, ln := st.alloc_type_list(args)
 	id := st.alias_insts.alloc_one(AliasInstData{
-		sym_id: sym_id
+		sym_id:     sym_id
 		args_start: ls
-		args_len: ln
-		result: res
-		next: head
+		args_len:   ln
+		result:     res
+		next:       head
 	})
 	st.alias_inst_map.set(key, id)
 	return res
@@ -2361,17 +2363,17 @@ fn eq_mapped_cb(raw voidptr, id u32) bool {
 fn alloc_mapped_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreMappedCtx(raw) }
 	return ctx.st.types.alloc_one(TypeData{
-		flags: tf_object
+		flags:        tf_object
 		object_flags: ctx.object_flags
-		kind: .mapped
-		alias_sym: ctx.alias_sym
-		type0: ctx.type0
-		type1: ctx.type1
-		type2: ctx.type2
-		type3: ctx.type3
-		scalar0: ctx.scalar0
-		scalar1: ctx.scalar1
-		scalar2: ctx.scalar2
+		kind:         .mapped
+		alias_sym:    ctx.alias_sym
+		type0:        ctx.type0
+		type1:        ctx.type1
+		type2:        ctx.type2
+		type3:        ctx.type3
+		scalar0:      ctx.scalar0
+		scalar1:      ctx.scalar1
+		scalar2:      ctx.scalar2
 	})
 }
 
@@ -2383,16 +2385,16 @@ pub fn (mut st TypeStore) get_mapped_type_raw(object_flags ObjectFlags, alias_sy
 	h = (h ^ ((u64(node_id) << 32) | u64(file_id))) ^ u64(name_ty) ^ u64(object_flags)
 	h ^= h >> 31
 	mut ctx := StoreMappedCtx{
-		st: unsafe { st }
+		st:           unsafe { st }
 		object_flags: object_flags
-		alias_sym: alias_sym
-		type0: tp
-		type1: tmpl
-		type2: con
-		type3: name_ty
-		scalar0: mod_bits
-		scalar1: node_id
-		scalar2: file_id
+		alias_sym:    alias_sym
+		type0:        tp
+		type1:        tmpl
+		type2:        con
+		type3:        name_ty
+		scalar0:      mod_bits
+		scalar1:      node_id
+		scalar2:      file_id
 	}
 	if st.shared {
 		return mem.TypeId(st.shared_mapped_set.find_or_insert_ctx(u32(h ^ (h >> 32)),
@@ -2428,31 +2430,131 @@ pub fn (mut st TypeStore) free() {
 	st.alias_insts.free()
 	if st.shared {
 		unsafe {
-			if !isnil(st.shared_str_lit_map) { st.shared_str_lit_map.free(); free(st.shared_str_lit_map); st.shared_str_lit_map = nil }
-			if !isnil(st.shared_fresh_str_lit_map) { st.shared_fresh_str_lit_map.free(); free(st.shared_fresh_str_lit_map); st.shared_fresh_str_lit_map = nil }
-			if !isnil(st.shared_num_lit_map) { st.shared_num_lit_map.free(); free(st.shared_num_lit_map); st.shared_num_lit_map = nil }
-			if !isnil(st.shared_fresh_num_lit_map) { st.shared_fresh_num_lit_map.free(); free(st.shared_fresh_num_lit_map); st.shared_fresh_num_lit_map = nil }
-			if !isnil(st.shared_bigint_lit_map) { st.shared_bigint_lit_map.free(); free(st.shared_bigint_lit_map); st.shared_bigint_lit_map = nil }
-			if !isnil(st.shared_index_map) { st.shared_index_map.free(); free(st.shared_index_map); st.shared_index_map = nil }
-			if !isnil(st.shared_indexed_access) { st.shared_indexed_access.free(); free(st.shared_indexed_access); st.shared_indexed_access = nil }
-			if !isnil(st.shared_string_map) { st.shared_string_map.free(); free(st.shared_string_map); st.shared_string_map = nil }
-			if !isnil(st.shared_substitution_map) { st.shared_substitution_map.free(); free(st.shared_substitution_map); st.shared_substitution_map = nil }
-			if !isnil(st.shared_type_ref_set) { st.shared_type_ref_set.free(); free(st.shared_type_ref_set); st.shared_type_ref_set = nil }
-			if !isnil(st.shared_inst_cache) { st.shared_inst_cache.free(); free(st.shared_inst_cache); st.shared_inst_cache = nil }
-			if !isnil(st.shared_sig_inst_cache) { st.shared_sig_inst_cache.free(); free(st.shared_sig_inst_cache); st.shared_sig_inst_cache = nil }
-			if !isnil(st.shared_union_set) { st.shared_union_set.free(); free(st.shared_union_set); st.shared_union_set = nil }
-			if !isnil(st.shared_intersection_set) { st.shared_intersection_set.free(); free(st.shared_intersection_set); st.shared_intersection_set = nil }
-			if !isnil(st.shared_tuple_set) { st.shared_tuple_set.free(); free(st.shared_tuple_set); st.shared_tuple_set = nil }
-			if !isnil(st.shared_members_map) { st.shared_members_map.free(); free(st.shared_members_map); st.shared_members_map = nil }
-			if !isnil(st.shared_simple_mapper) { st.shared_simple_mapper.free(); free(st.shared_simple_mapper); st.shared_simple_mapper = nil }
-			if !isnil(st.shared_merged_mapper) { st.shared_merged_mapper.free(); free(st.shared_merged_mapper); st.shared_merged_mapper = nil }
-			if !isnil(st.shared_array_mapper) { st.shared_array_mapper.free(); free(st.shared_array_mapper); st.shared_array_mapper = nil }
-			if !isnil(st.shared_alias_inst_set) { st.shared_alias_inst_set.free(); free(st.shared_alias_inst_set); st.shared_alias_inst_set = nil }
-			if !isnil(st.shared_mapped_set) { st.shared_mapped_set.free(); free(st.shared_mapped_set); st.shared_mapped_set = nil }
-			if !isnil(st.shared_evaluated_mapped) { st.shared_evaluated_mapped.free(); free(st.shared_evaluated_mapped); st.shared_evaluated_mapped = nil }
-			if !isnil(st.shared_object_has_tp) { st.shared_object_has_tp.free(); free(st.shared_object_has_tp); st.shared_object_has_tp = nil }
-			if !isnil(st.shared_this_types) { st.shared_this_types.free(); free(st.shared_this_types); st.shared_this_types = nil }
-			if !isnil(st.shared_fn_type_by_sig) { st.shared_fn_type_by_sig.free(); free(st.shared_fn_type_by_sig); st.shared_fn_type_by_sig = nil }
+			if !isnil(st.shared_str_lit_map) {
+				st.shared_str_lit_map.free()
+				free(st.shared_str_lit_map)
+				st.shared_str_lit_map = nil
+			}
+			if !isnil(st.shared_fresh_str_lit_map) {
+				st.shared_fresh_str_lit_map.free()
+				free(st.shared_fresh_str_lit_map)
+				st.shared_fresh_str_lit_map = nil
+			}
+			if !isnil(st.shared_num_lit_map) {
+				st.shared_num_lit_map.free()
+				free(st.shared_num_lit_map)
+				st.shared_num_lit_map = nil
+			}
+			if !isnil(st.shared_fresh_num_lit_map) {
+				st.shared_fresh_num_lit_map.free()
+				free(st.shared_fresh_num_lit_map)
+				st.shared_fresh_num_lit_map = nil
+			}
+			if !isnil(st.shared_bigint_lit_map) {
+				st.shared_bigint_lit_map.free()
+				free(st.shared_bigint_lit_map)
+				st.shared_bigint_lit_map = nil
+			}
+			if !isnil(st.shared_index_map) {
+				st.shared_index_map.free()
+				free(st.shared_index_map)
+				st.shared_index_map = nil
+			}
+			if !isnil(st.shared_indexed_access) {
+				st.shared_indexed_access.free()
+				free(st.shared_indexed_access)
+				st.shared_indexed_access = nil
+			}
+			if !isnil(st.shared_string_map) {
+				st.shared_string_map.free()
+				free(st.shared_string_map)
+				st.shared_string_map = nil
+			}
+			if !isnil(st.shared_substitution_map) {
+				st.shared_substitution_map.free()
+				free(st.shared_substitution_map)
+				st.shared_substitution_map = nil
+			}
+			if !isnil(st.shared_type_ref_set) {
+				st.shared_type_ref_set.free()
+				free(st.shared_type_ref_set)
+				st.shared_type_ref_set = nil
+			}
+			if !isnil(st.shared_inst_cache) {
+				st.shared_inst_cache.free()
+				free(st.shared_inst_cache)
+				st.shared_inst_cache = nil
+			}
+			if !isnil(st.shared_sig_inst_cache) {
+				st.shared_sig_inst_cache.free()
+				free(st.shared_sig_inst_cache)
+				st.shared_sig_inst_cache = nil
+			}
+			if !isnil(st.shared_union_set) {
+				st.shared_union_set.free()
+				free(st.shared_union_set)
+				st.shared_union_set = nil
+			}
+			if !isnil(st.shared_intersection_set) {
+				st.shared_intersection_set.free()
+				free(st.shared_intersection_set)
+				st.shared_intersection_set = nil
+			}
+			if !isnil(st.shared_tuple_set) {
+				st.shared_tuple_set.free()
+				free(st.shared_tuple_set)
+				st.shared_tuple_set = nil
+			}
+			if !isnil(st.shared_members_map) {
+				st.shared_members_map.free()
+				free(st.shared_members_map)
+				st.shared_members_map = nil
+			}
+			if !isnil(st.shared_simple_mapper) {
+				st.shared_simple_mapper.free()
+				free(st.shared_simple_mapper)
+				st.shared_simple_mapper = nil
+			}
+			if !isnil(st.shared_merged_mapper) {
+				st.shared_merged_mapper.free()
+				free(st.shared_merged_mapper)
+				st.shared_merged_mapper = nil
+			}
+			if !isnil(st.shared_array_mapper) {
+				st.shared_array_mapper.free()
+				free(st.shared_array_mapper)
+				st.shared_array_mapper = nil
+			}
+			if !isnil(st.shared_alias_inst_set) {
+				st.shared_alias_inst_set.free()
+				free(st.shared_alias_inst_set)
+				st.shared_alias_inst_set = nil
+			}
+			if !isnil(st.shared_mapped_set) {
+				st.shared_mapped_set.free()
+				free(st.shared_mapped_set)
+				st.shared_mapped_set = nil
+			}
+			if !isnil(st.shared_evaluated_mapped) {
+				st.shared_evaluated_mapped.free()
+				free(st.shared_evaluated_mapped)
+				st.shared_evaluated_mapped = nil
+			}
+			if !isnil(st.shared_object_has_tp) {
+				st.shared_object_has_tp.free()
+				free(st.shared_object_has_tp)
+				st.shared_object_has_tp = nil
+			}
+			if !isnil(st.shared_this_types) {
+				st.shared_this_types.free()
+				free(st.shared_this_types)
+				st.shared_this_types = nil
+			}
+			if !isnil(st.shared_fn_type_by_sig) {
+				st.shared_fn_type_by_sig.free()
+				free(st.shared_fn_type_by_sig)
+				st.shared_fn_type_by_sig = nil
+			}
 		}
 	} else {
 		st.str_lit_map.free()

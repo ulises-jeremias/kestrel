@@ -140,17 +140,17 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	}
 
 	mut q := &FileQueue{
-		weights: weights
-		importers: importers
+		weights:      weights
+		importers:    importers
 		open_imports: open_imports
-		taken: []bool{len: n}
-		in_order: in_order
-		by_weight: by_weight
-		weight_rank: weight_rank
-		ready_heap: []int{cap: n}
-		remaining: n
-		left_weight: left
-		threads: u64(if worker_count > 0 { worker_count } else { 1 })
+		taken:        []bool{len: n}
+		in_order:     in_order
+		by_weight:    by_weight
+		weight_rank:  weight_rank
+		ready_heap:   []int{cap: n}
+		remaining:    n
+		left_weight:  left
+		threads:      u64(if worker_count > 0 { worker_count } else { 1 })
 	}
 	for idx in by_weight {
 		if q.open_imports[idx] == 0 {
@@ -176,22 +176,7 @@ pub fn (mut q FileQueue) next() ?int {
 	}
 
 	mut chosen := -1
-	if q.weight_cursor < q.by_weight.len {
-		heaviest := q.by_weight[q.weight_cursor]
-		if q.weights[heaviest] * q.threads * 3 >= q.left_weight {
-			chosen = heaviest
-		}
-	}
-	if chosen < 0 {
-		for q.ready_heap.len > 0 {
-			cand := q.ready_pop()
-			if cand >= 0 && !q.taken[cand] && q.open_imports[cand] == 0 {
-				chosen = cand
-				break
-			}
-		}
-	}
-	if chosen < 0 && q.order_cursor < q.in_order.len {
+	if q.order_cursor < q.in_order.len {
 		chosen = q.in_order[q.order_cursor]
 	}
 	if chosen < 0 {
@@ -297,9 +282,9 @@ pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
 			s.helped = true
 			s.mu.unlock()
 			return StolenPart{
-				file_idx: fidx
+				file_idx:  fidx
 				start_pos: mid
-				end_pos: orig_end
+				end_pos:   orig_end
 			}
 		}
 		s.mu.unlock()
@@ -319,16 +304,16 @@ mut:
 
 struct FastWorkerShared {
 mut:
-	env           &ProgramEnv
-	store         &TypeStore
-	rels          [5]RelationCache
-	sym_cache     &SharedSymbolCache
-	queue         &FileQueue
-	tracker       &FilePartTracker
-	cancel        &mem.CancelToken
-	outcomes      []FastFileOutcome
-	outcomes_mu   sync.Mutex
-	parts_helped  u64
+	env          &ProgramEnv
+	store        &TypeStore
+	rels         [5]RelationCache
+	sym_cache    &SharedSymbolCache
+	queue        &FileQueue
+	tracker      &FilePartTracker
+	cancel       &mem.CancelToken
+	outcomes     []FastFileOutcome
+	outcomes_mu  sync.Mutex
+	parts_helped u64
 }
 
 pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken) CheckResult {
@@ -351,14 +336,14 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	tracker := new_file_part_tracker(eff_workers)
 
 	mut shared_state := &FastWorkerShared{
-		env: unsafe { env }
-		store: store
-		rels: rels
+		env:       unsafe { env }
+		store:     store
+		rels:      rels
 		sym_cache: sym_cache
-		queue: queue
-		tracker: tracker
-		cancel: unsafe { cancel }
-		outcomes: []FastFileOutcome{len: n}
+		queue:     queue
+		tracker:   tracker
+		cancel:    unsafe { cancel }
+		outcomes:  []FastFileOutcome{len: n}
 	}
 
 	if eff_workers == 1 {
@@ -422,8 +407,8 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 
 	return CheckResult{
 		diagnostics: all_diags
-		stats: stats
-		cancelled: !isnil(cancel) && cancel.is_cancelled()
+		stats:       stats
+		cancelled:   !isnil(cancel) && cancel.is_cancelled()
 	}
 }
 
@@ -453,7 +438,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			s.queue.done(fidx)
 			s.outcomes_mu.lock()
 			s.outcomes[fidx] = FastFileOutcome{
-				diags: diags
+				diags:         diags
 				needs_recheck: c.rules.needs_recheck
 			}
 			s.outcomes_mu.unlock()
