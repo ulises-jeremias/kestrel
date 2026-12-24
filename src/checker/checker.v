@@ -902,17 +902,7 @@ fn (c &Checker) atom_text(atom mem.AtomId) string {
 	if atom == mem.empty_atom_id {
 		return ''
 	}
-	idx := u32(atom) & 1023
-	if c.atom_text_cache[idx].atom == atom {
-		return c.atom_text_cache[idx].text
-	}
-	txt := c.store.atoms.text_view(atom)
-	mut self := unsafe { c }
-	self.atom_text_cache[idx] = AtomTextCacheEntry{
-		atom: atom
-		text: txt
-	}
-	return txt
+	return c.store.atoms.text_view(atom)
 }
 
 @[inline]

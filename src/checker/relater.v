@@ -233,8 +233,12 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.target_stack.clear()
 	s.source_identities.clear()
 	s.target_identities.clear()
-	s.maybe_keys.clear()
-	s.maybe_set.clear()
+	if s.maybe_keys.len > 0 {
+		s.maybe_keys.clear()
+	}
+	if s.maybe_set.count() > 0 {
+		s.maybe_set.clear()
+	}
 	s.depth = 0
 	s.expand_depth = 0
 	s.expanding_flags = ef_none
@@ -245,7 +249,9 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.error_src_ty = mem.nil_type_id
 	s.error_tgt_ty = mem.nil_type_id
 	s.error_prop_atom = mem.empty_atom_id
-	s.error_args.clear()
+	if s.error_args.len > 0 {
+		s.error_args.clear()
+	}
 	s.error_node = error_node
 	s.error_node_override = mem.nil_node_id
 	s.in_signature = false
@@ -2367,7 +2373,25 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					lazy_ok = false
 					break
 				}
-				lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
+				mut lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
+				if lres.status == .fallback && c.resolving_members.contains(u64(source)) {
+					if rp := c.try_get_resolving_type_ref_prop(source, tp.name_atom) {
+						lres = LazyPropResult{
+							status: .found
+							prop:   rp
+						}
+					} else if sd.kind == .type_reference && sd.type0 != mem.nil_type_id
+						&& !c.resolving_members.contains(u64(sd.type0)) {
+						if t_rm := c.store.get_members(sd.type0) {
+							if t_rm.indices_len == 0
+								&& (c.store.get(sd.type0).object_flags & of_alias_target) == 0 {
+								lres = LazyPropResult{
+									status: .not_found
+								}
+							}
+						}
+					}
+				}
 				if lres.status == .fallback {
 					lazy_ok = false
 					break
