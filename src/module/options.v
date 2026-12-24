@@ -61,22 +61,22 @@ pub fn (t Tristate) str() string {
 }
 
 pub enum ScriptTarget as int {
-	none_   = 0
-	es5     = 1
-	es2015  = 2
-	es2016  = 3
-	es2017  = 4
-	es2018  = 5
-	es2019  = 6
-	es2020  = 7
-	es2021  = 8
-	es2022  = 9
-	es2023  = 10
-	es2024  = 11
-	es2025  = 12
-	es2026  = 13
-	esnext  = 99
-	json    = 100
+	none_  = 0
+	es5    = 1
+	es2015 = 2
+	es2016 = 3
+	es2017 = 4
+	es2018 = 5
+	es2019 = 6
+	es2020 = 7
+	es2021 = 8
+	es2022 = 9
+	es2023 = 10
+	es2024 = 11
+	es2025 = 12
+	es2026 = 13
+	esnext = 99
+	json   = 100
 }
 
 pub const script_target_latest = ScriptTarget.esnext
@@ -246,13 +246,13 @@ pub enum ScriptKind as int {
 }
 
 pub enum WatchFileKind as int {
-	none_                           = 0
-	fixed_polling_interval          = 1
-	priority_polling_interval       = 2
-	dynamic_priority_polling        = 3
-	fixed_chunk_size_polling        = 4
-	use_fs_events                   = 5
-	use_fs_events_on_parent_dir     = 6
+	none_                       = 0
+	fixed_polling_interval      = 1
+	priority_polling_interval   = 2
+	dynamic_priority_polling    = 3
+	fixed_chunk_size_polling    = 4
+	use_fs_events               = 5
+	use_fs_events_on_parent_dir = 6
 }
 
 pub enum WatchDirectoryKind as int {
@@ -300,10 +300,10 @@ pub fn resolve_config_file_name_of_project_reference(path string) string {
 
 pub struct TypeAcquisition {
 pub mut:
-	enable                                   Tristate
-	include                                  ?[]string
-	exclude                                  ?[]string
-	disable_filename_based_type_acquisition  Tristate
+	enable                                  Tristate
+	include                                 ?[]string
+	exclude                                 ?[]string
+	disable_filename_based_type_acquisition Tristate
 }
 
 pub struct WatchOptions {
@@ -368,7 +368,7 @@ pub fn (mut p OrderedPaths) set(key string, subs ?[]string) {
 		}
 	}
 	p.entries << PathMapping{
-		pattern: key
+		pattern:       key
 		substitutions: subs
 	}
 }
@@ -381,7 +381,7 @@ pub fn (p &OrderedPaths) clone() OrderedPaths {
 			subs = s.clone()
 		}
 		cloned << PathMapping{
-			pattern: e.pattern
+			pattern:       e.pattern
 			substitutions: subs
 		}
 	}
@@ -420,144 +420,144 @@ pub fn (p &OrderedPaths) equals(other &OrderedPaths) bool {
 
 pub struct CompilerOptions {
 pub mut:
-	allow_js                                        Tristate
-	allow_arbitrary_extensions                      Tristate
-	allow_importing_ts_extensions                   Tristate
-	allow_non_ts_extensions                         Tristate
-	allow_umd_global_access                         Tristate
-	allow_unreachable_code                          Tristate
-	allow_unused_labels                             Tristate
-	assume_changes_only_affect_direct_dependencies  Tristate
-	check_js                                        Tristate
-	custom_conditions                               ?[]string
-	composite                                       Tristate
-	emit_declaration_only                           Tristate
-	emit_bom                                        Tristate
-	emit_decorator_metadata                         Tristate
-	declaration                                     Tristate
-	declaration_dir                                 string
-	declaration_map                                 Tristate
-	deduplicate_packages                            Tristate
-	disable_size_limit                              Tristate
-	disable_source_of_project_reference_redirect    Tristate
-	disable_solution_searching                      Tristate
-	disable_referenced_project_load                 Tristate
-	erasable_syntax_only                            Tristate
-	exact_optional_property_types                   Tristate
-	experimental_decorators                         Tristate
-	force_consistent_casing_in_file_names           Tristate
-	isolated_modules                                Tristate
-	isolated_declarations                           Tristate
-	ignore_config                                   Tristate
-	ignore_deprecations                             string
-	import_helpers                                  Tristate
-	inline_source_map                               Tristate
-	inline_sources                                  Tristate
-	init                                            Tristate
-	incremental                                     Tristate
-	jsx                                             JsxEmit
-	jsx_factory                                     string
-	jsx_fragment_factory                            string
-	jsx_import_source                               string
-	lib                                             ?[]string
-	lib_replacement                                 Tristate
-	locale                                          string
-	map_root                                        string
-	module                                          ModuleKind
-	module_resolution                               ModuleResolutionKind
-	module_suffixes                                 ?[]string
-	module_detection                                ModuleDetectionKind
-	new_line                                        NewLineKind
-	no_emit                                         Tristate
-	no_check                                        Tristate
-	no_error_truncation                             Tristate
-	no_fallthrough_cases_in_switch                  Tristate
-	no_implicit_any                                 Tristate
-	no_implicit_this                                Tristate
-	no_implicit_returns                             Tristate
-	no_emit_helpers                                 Tristate
-	no_lib                                          Tristate
-	no_property_access_from_index_signature         Tristate
-	no_unchecked_indexed_access                     Tristate
-	no_emit_on_error                                Tristate
-	no_unused_locals                                Tristate
-	no_unused_parameters                            Tristate
-	no_resolve                                      Tristate
-	no_implicit_override                            Tristate
-	no_unchecked_side_effect_imports                Tristate
-	out_dir                                         string
-	paths                                           ?OrderedPaths
-	plugins                                         ?[]PluginImport
-	preserve_const_enums                            Tristate
-	preserve_symlinks                               Tristate
-	project                                         string
-	resolve_json_module                             Tristate
-	resolve_package_json_exports                    Tristate
-	resolve_package_json_imports                    Tristate
-	remove_comments                                 Tristate
-	disable_dynamic_import_extension_rewriting      Tristate
-	rewrite_relative_import_extensions              Tristate
-	react_namespace                                 string
-	root_dir                                        string
-	root_dirs                                       ?[]string
-	skip_lib_check                                  Tristate
-	stable_type_ordering                            Tristate
-	strict                                          Tristate
-	strict_bind_call_apply                          Tristate
-	strict_builtin_iterator_return                  Tristate
-	strict_function_types                           Tristate
-	strict_null_checks                              Tristate
-	strict_property_initialization                  Tristate
-	strip_internal                                  Tristate
-	skip_default_lib_check                          Tristate
-	source_map                                      Tristate
-	source_root                                     string
-	suppress_output_path_check                      Tristate
-	target                                          ScriptTarget
-	trace_resolution                                Tristate
-	ts_build_info_file                              string
-	type_roots                                      ?[]string
-	types                                           ?[]string
-	use_define_for_class_fields                     Tristate
-	use_unknown_in_catch_variables                  Tristate
-	verbatim_module_syntax                          Tristate
-	max_node_module_js_depth                        ?int
+	allow_js                                       Tristate
+	allow_arbitrary_extensions                     Tristate
+	allow_importing_ts_extensions                  Tristate
+	allow_non_ts_extensions                        Tristate
+	allow_umd_global_access                        Tristate
+	allow_unreachable_code                         Tristate
+	allow_unused_labels                            Tristate
+	assume_changes_only_affect_direct_dependencies Tristate
+	check_js                                       Tristate
+	custom_conditions                              ?[]string
+	composite                                      Tristate
+	emit_declaration_only                          Tristate
+	emit_bom                                       Tristate
+	emit_decorator_metadata                        Tristate
+	declaration                                    Tristate
+	declaration_dir                                string
+	declaration_map                                Tristate
+	deduplicate_packages                           Tristate
+	disable_size_limit                             Tristate
+	disable_source_of_project_reference_redirect   Tristate
+	disable_solution_searching                     Tristate
+	disable_referenced_project_load                Tristate
+	erasable_syntax_only                           Tristate
+	exact_optional_property_types                  Tristate
+	experimental_decorators                        Tristate
+	force_consistent_casing_in_file_names          Tristate
+	isolated_modules                               Tristate
+	isolated_declarations                          Tristate
+	ignore_config                                  Tristate
+	ignore_deprecations                            string
+	import_helpers                                 Tristate
+	inline_source_map                              Tristate
+	inline_sources                                 Tristate
+	init                                           Tristate
+	incremental                                    Tristate
+	jsx                                            JsxEmit
+	jsx_factory                                    string
+	jsx_fragment_factory                           string
+	jsx_import_source                              string
+	lib                                            ?[]string
+	lib_replacement                                Tristate
+	locale                                         string
+	map_root                                       string
+	module                                         ModuleKind
+	module_resolution                              ModuleResolutionKind
+	module_suffixes                                ?[]string
+	module_detection                               ModuleDetectionKind
+	new_line                                       NewLineKind
+	no_emit                                        Tristate
+	no_check                                       Tristate
+	no_error_truncation                            Tristate
+	no_fallthrough_cases_in_switch                 Tristate
+	no_implicit_any                                Tristate
+	no_implicit_this                               Tristate
+	no_implicit_returns                            Tristate
+	no_emit_helpers                                Tristate
+	no_lib                                         Tristate
+	no_property_access_from_index_signature        Tristate
+	no_unchecked_indexed_access                    Tristate
+	no_emit_on_error                               Tristate
+	no_unused_locals                               Tristate
+	no_unused_parameters                           Tristate
+	no_resolve                                     Tristate
+	no_implicit_override                           Tristate
+	no_unchecked_side_effect_imports               Tristate
+	out_dir                                        string
+	paths                                          ?OrderedPaths
+	plugins                                        ?[]PluginImport
+	preserve_const_enums                           Tristate
+	preserve_symlinks                              Tristate
+	project                                        string
+	resolve_json_module                            Tristate
+	resolve_package_json_exports                   Tristate
+	resolve_package_json_imports                   Tristate
+	remove_comments                                Tristate
+	disable_dynamic_import_extension_rewriting     Tristate
+	rewrite_relative_import_extensions             Tristate
+	react_namespace                                string
+	root_dir                                       string
+	root_dirs                                      ?[]string
+	skip_lib_check                                 Tristate
+	stable_type_ordering                           Tristate
+	strict                                         Tristate
+	strict_bind_call_apply                         Tristate
+	strict_builtin_iterator_return                 Tristate
+	strict_function_types                          Tristate
+	strict_null_checks                             Tristate
+	strict_property_initialization                 Tristate
+	strip_internal                                 Tristate
+	skip_default_lib_check                         Tristate
+	source_map                                     Tristate
+	source_root                                    string
+	suppress_output_path_check                     Tristate
+	target                                         ScriptTarget
+	trace_resolution                               Tristate
+	ts_build_info_file                             string
+	type_roots                                     ?[]string
+	types                                          ?[]string
+	use_define_for_class_fields                    Tristate
+	use_unknown_in_catch_variables                 Tristate
+	verbatim_module_syntax                         Tristate
+	max_node_module_js_depth                       ?int
 
 	// Deprecated fields
-	allow_synthetic_default_imports                 Tristate
-	always_strict                                   Tristate
-	base_url                                        string
-	downlevel_iteration                             Tristate
-	es_module_interop                               Tristate
-	out_file                                        string
+	allow_synthetic_default_imports Tristate
+	always_strict                   Tristate
+	base_url                        string
+	downlevel_iteration             Tristate
+	es_module_interop               Tristate
+	out_file                        string
 
 	// Internal / CLI / Kestrel fields
-	config_file_path                                string
-	no_dts_resolution                               Tristate
-	paths_base_path                                 string
-	diagnostics                                     Tristate
-	extended_diagnostics                            Tristate
-	generate_cpu_profile                            string
-	generate_trace                                  string
-	list_emitted_files                              Tristate
-	list_files                                      Tristate
-	explain_files                                   Tristate
-	list_files_only                                 Tristate
-	no_emit_for_js_files                            Tristate
-	preserve_watch_output                           Tristate
-	pretty                                          Tristate
-	version                                         Tristate
-	watch                                           Tristate
-	show_config                                     Tristate
-	build                                           Tristate
-	help                                            Tristate
-	all                                             Tristate
-	run_external_code                               Tristate
-	pprof_dir                                       string
-	single_threaded                                 Tristate
-	quiet                                           Tristate
-	checkers                                        ?int
-	fast                                            Tristate
+	config_file_path      string
+	no_dts_resolution     Tristate
+	paths_base_path       string
+	diagnostics           Tristate
+	extended_diagnostics  Tristate
+	generate_cpu_profile  string
+	generate_trace        string
+	list_emitted_files    Tristate
+	list_files            Tristate
+	explain_files         Tristate
+	list_files_only       Tristate
+	no_emit_for_js_files  Tristate
+	preserve_watch_output Tristate
+	pretty                Tristate
+	version               Tristate
+	watch                 Tristate
+	show_config           Tristate
+	build                 Tristate
+	help                  Tristate
+	all                   Tristate
+	run_external_code     Tristate
+	pprof_dir             string
+	single_threaded       Tristate
+	quiet                 Tristate
+	checkers              ?int
+	fast                  Tristate
 }
 
 pub fn (o &CompilerOptions) get_emit_script_target() ScriptTarget {
@@ -1150,244 +1150,244 @@ pub fn common_options_with_build() []OptionDeclaration {
 fn build_common_options_with_build() []OptionDeclaration {
 	return [
 		OptionDeclaration{
-			name: 'help'
-			short_name: 'h'
-			kind: .boolean_kind
+			name:                    'help'
+			short_name:              'h'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Print this message.'
-			default_value_desc: 'false'
+			is_command_line_only:    true
+			category:                'Command-line Options'
+			description:             'Print this message.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'help'
-			short_name: '?'
-			kind: .boolean_kind
+			name:                 'help'
+			short_name:           '?'
+			kind:                 .boolean_kind
 			is_command_line_only: true
-			category: 'Command-line Options'
-			default_value_desc: 'false'
+			category:             'Command-line Options'
+			default_value_desc:   'false'
 		},
 		OptionDeclaration{
-			name: 'watch'
-			short_name: 'w'
-			kind: .boolean_kind
+			name:                    'watch'
+			short_name:              'w'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Watch input files.'
+			is_command_line_only:    true
+			category:                'Command-line Options'
+			description:             'Watch input files.'
+			default_value_desc:      'false'
+		},
+		OptionDeclaration{
+			name:               'preserveWatchOutput'
+			kind:               .boolean_kind
+			category:           'Output Formatting'
+			description:        'Disable wiping the console in watch mode.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'preserveWatchOutput'
-			kind: .boolean_kind
-			category: 'Output Formatting'
-			description: 'Disable wiping the console in watch mode.'
+			name:               'listFiles'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Print all of the files read during the compilation.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'listFiles'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Print all of the files read during the compilation.'
+			name:               'explainFiles'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Print files read during the compilation including why it was included.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'explainFiles'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Print files read during the compilation including why it was included.'
+			name:               'listEmittedFiles'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Print the names of emitted files after a compilation.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'listEmittedFiles'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Print the names of emitted files after a compilation.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'pretty'
-			kind: .boolean_kind
+			name:                    'pretty'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			category: 'Output Formatting'
-			description: 'Enable color and formatting in TypeScript output.'
-			default_value_desc: 'true'
+			category:                'Output Formatting'
+			description:             'Enable color and formatting in TypeScript output.'
+			default_value_desc:      'true'
 		},
 		OptionDeclaration{
-			name: 'traceResolution'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Log paths used during the moduleResolution process.'
+			name:               'traceResolution'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Log paths used during the moduleResolution process.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'diagnostics'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Output compiler performance information after building.'
+			name:               'diagnostics'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Output compiler performance information after building.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'extendedDiagnostics'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Output more detailed compiler performance information after building.'
+			name:               'extendedDiagnostics'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Output more detailed compiler performance information after building.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'generateCpuProfile'
-			kind: .string_kind
-			is_file_path: true
+			name:                                   'generateCpuProfile'
+			kind:                                   .string_kind
+			is_file_path:                           true
 			allow_config_dir_template_substitution: true
-			category: 'Compiler Diagnostics'
-			description: 'Emit a CPU profile of the compiler run for debugging.'
-			default_value_desc: 'profile.cpuprofile'
+			category:                               'Compiler Diagnostics'
+			description:                            'Emit a CPU profile of the compiler run for debugging.'
+			default_value_desc:                     'profile.cpuprofile'
 		},
 		OptionDeclaration{
-			name: 'generateTrace'
-			kind: .string_kind
-			is_file_path: true
+			name:                                   'generateTrace'
+			kind:                                   .string_kind
+			is_file_path:                           true
 			allow_config_dir_template_substitution: true
-			category: 'Compiler Diagnostics'
-			description: 'Generates an event trace and a list of types.'
+			category:                               'Compiler Diagnostics'
+			description:                            'Generates an event trace and a list of types.'
 		},
 		OptionDeclaration{
-			name: 'incremental'
-			short_name: 'i'
-			kind: .boolean_kind
-			category: 'Projects'
-			description: 'Save .tsbuildinfo files to allow for incremental compilation of projects.'
+			name:               'incremental'
+			short_name:         'i'
+			kind:               .boolean_kind
+			category:           'Projects'
+			description:        'Save .tsbuildinfo files to allow for incremental compilation of projects.'
 			default_value_desc: 'false, unless composite is set'
 		},
 		OptionDeclaration{
-			name: 'declaration'
-			short_name: 'd'
-			kind: .boolean_kind
-			affects_build_info: true
+			name:                    'declaration'
+			short_name:              'd'
+			kind:                    .boolean_kind
+			affects_build_info:      true
 			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Generate .d.ts files from TypeScript and JavaScript files in your project.'
-			default_value_desc: 'false, unless composite is set'
+			category:                'Emit'
+			description:             'Generate .d.ts files from TypeScript and JavaScript files in your project.'
+			default_value_desc:      'false, unless composite is set'
 		},
 		OptionDeclaration{
-			name: 'declarationMap'
-			kind: .boolean_kind
-			affects_build_info: true
+			name:                    'declarationMap'
+			kind:                    .boolean_kind
+			affects_build_info:      true
 			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Create sourcemaps for d.ts files.'
-			default_value_desc: 'false'
+			category:                'Emit'
+			description:             'Create sourcemaps for d.ts files.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'emitDeclarationOnly'
-			kind: .boolean_kind
-			affects_build_info: true
+			name:                    'emitDeclarationOnly'
+			kind:                    .boolean_kind
+			affects_build_info:      true
 			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Only output d.ts files and not JavaScript files.'
-			default_value_desc: 'false'
+			category:                'Emit'
+			description:             'Only output d.ts files and not JavaScript files.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'sourceMap'
-			kind: .boolean_kind
-			affects_build_info: true
+			name:                    'sourceMap'
+			kind:                    .boolean_kind
+			affects_build_info:      true
 			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Create source map files for emitted JavaScript files.'
-			default_value_desc: 'false'
+			category:                'Emit'
+			description:             'Create source map files for emitted JavaScript files.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'inlineSourceMap'
-			kind: .boolean_kind
+			name:               'inlineSourceMap'
+			kind:               .boolean_kind
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Include sourcemap files inside the emitted JavaScript.'
+			category:           'Emit'
+			description:        'Include sourcemap files inside the emitted JavaScript.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'noCheck'
-			kind: .boolean_kind
-			category: 'Compiler Diagnostics'
-			description: 'Disable full type checking (only critical parse and emit errors will be reported).'
+			name:               'noCheck'
+			kind:               .boolean_kind
+			category:           'Compiler Diagnostics'
+			description:        'Disable full type checking (only critical parse and emit errors will be reported).'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'deduplicatePackages'
-			kind: .boolean_kind
+			name:                      'deduplicatePackages'
+			kind:                      .boolean_kind
 			affects_program_structure: true
-			category: 'Type Checking'
-			description: 'Deduplicate packages with the same name and version.'
-			default_value_desc: 'true'
+			category:                  'Type Checking'
+			description:               'Deduplicate packages with the same name and version.'
+			default_value_desc:        'true'
 		},
 		OptionDeclaration{
-			name: 'noEmit'
-			kind: .boolean_kind
+			name:                    'noEmit'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Disable emitting files from a compilation.'
-			default_value_desc: 'false'
+			category:                'Emit'
+			description:             'Disable emitting files from a compilation.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'assumeChangesOnlyAffectDirectDependencies'
-			kind: .boolean_kind
+			name:                         'assumeChangesOnlyAffectDirectDependencies'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_emit: true
-			affects_build_info: true
-			category: 'Watch and Build Modes'
-			description: 'Have recompiles in projects that use incremental and watch mode assume that changes within a file will only affect files directly depending on it.'
-			default_value_desc: 'false'
+			affects_emit:                 true
+			affects_build_info:           true
+			category:                     'Watch and Build Modes'
+			description:                  'Have recompiles in projects that use incremental and watch mode assume that changes within a file will only affect files directly depending on it.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'locale'
-			kind: .string_kind
+			name:                 'locale'
+			kind:                 .string_kind
 			is_command_line_only: true
-			extra_validation: .locale
-			category: 'Command-line Options'
-			description: 'Set the language of the messaging from TypeScript.'
+			extra_validation:     .locale
+			category:             'Command-line Options'
+			description:          'Set the language of the messaging from TypeScript.'
 		},
 		OptionDeclaration{
-			name: 'quiet'
-			short_name: 'q'
-			kind: .boolean_kind
-			category: 'Command-line Options'
+			name:        'quiet'
+			short_name:  'q'
+			kind:        .boolean_kind
+			category:    'Command-line Options'
 			description: 'Do not print diagnostics.'
 		},
 		OptionDeclaration{
-			name: 'singleThreaded'
-			kind: .boolean_kind
-			category: 'Command-line Options'
+			name:        'singleThreaded'
+			kind:        .boolean_kind
+			category:    'Command-line Options'
 			description: 'Run in single-threaded mode.'
 		},
 		OptionDeclaration{
-			name: 'fast'
-			kind: .boolean_kind
+			name:                 'fast'
+			kind:                 .boolean_kind
 			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Enable shared-store work-stealing type checking.'
-			default_value_desc: 'false'
+			category:             'Command-line Options'
+			description:          'Enable shared-store work-stealing type checking.'
+			default_value_desc:   'false'
 		},
 		OptionDeclaration{
-			name: 'pprofDir'
-			kind: .string_kind
+			name:         'pprofDir'
+			kind:         .string_kind
 			is_file_path: true
-			category: 'Command-line Options'
-			description: 'Generate CPU/memory profiles to the given directory.'
+			category:     'Command-line Options'
+			description:  'Generate CPU/memory profiles to the given directory.'
 		},
 		OptionDeclaration{
-			name: 'checkers'
-			kind: .number_kind
-			min_value: 1
-			category: 'Command-line Options'
-			description: 'Set the number of checkers per project.'
+			name:               'checkers'
+			kind:               .number_kind
+			min_value:          1
+			category:           'Command-line Options'
+			description:        'Set the number of checkers per project.'
 			default_value_desc: '4, unless singleThreaded is passed'
 		},
 		OptionDeclaration{
-			name: 'runExternalCode'
-			kind: .boolean_kind
+			name:                 'runExternalCode'
+			kind:                 .boolean_kind
 			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Allow loading external content mapper plugins.'
-			default_value_desc: 'false'
+			category:             'Command-line Options'
+			description:          'Allow loading external content mapper plugins.'
+			default_value_desc:   'false'
 		},
 	]
 }
@@ -1397,884 +1397,887 @@ pub fn options_declarations() []OptionDeclaration {
 }
 
 fn build_compiler_options_declarations(common []OptionDeclaration) []OptionDeclaration {
-	mut res := common.clone()
-	res << [
+	mut res := []OptionDeclaration{cap: common.len + 115}
+	for c in common {
+		res << c
+	}
+	for d in [
 		OptionDeclaration{
-			name: 'all'
-			kind: .boolean_kind
+			name:                    'all'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			category: 'Command-line Options'
-			description: 'Show all compiler options.'
-			default_value_desc: 'false'
+			category:                'Command-line Options'
+			description:             'Show all compiler options.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'version'
-			short_name: 'v'
-			kind: .boolean_kind
+			name:                    'version'
+			short_name:              'v'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			category: 'Command-line Options'
-			description: 'Print the compiler version.'
-			default_value_desc: 'false'
+			category:                'Command-line Options'
+			description:             'Print the compiler version.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'init'
-			kind: .boolean_kind
+			name:                    'init'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			category: 'Command-line Options'
-			description: 'Initializes a TypeScript project and creates a tsconfig.json file.'
-			default_value_desc: 'false'
+			category:                'Command-line Options'
+			description:             'Initializes a TypeScript project and creates a tsconfig.json file.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'project'
-			short_name: 'p'
-			kind: .string_kind
-			is_file_path: true
+			name:                    'project'
+			short_name:              'p'
+			kind:                    .string_kind
+			is_file_path:            true
 			show_in_simplified_help: true
-			category: 'Command-line Options'
-			description: 'Compile the project given the path to its configuration file, or to a folder with a tsconfig.json.'
+			category:                'Command-line Options'
+			description:             'Compile the project given the path to its configuration file, or to a folder with a tsconfig.json.'
 		},
 		OptionDeclaration{
-			name: 'showConfig'
-			kind: .boolean_kind
+			name:                    'showConfig'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
+			is_command_line_only:    true
+			category:                'Command-line Options'
+			description:             'Print the final configuration instead of building.'
+			default_value_desc:      'false'
+		},
+		OptionDeclaration{
+			name:                 'listFilesOnly'
+			kind:                 .boolean_kind
 			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Print the final configuration instead of building.'
-			default_value_desc: 'false'
+			category:             'Command-line Options'
+			description:          'Print names of files that are part of the compilation and then stop processing.'
+			default_value_desc:   'false'
 		},
 		OptionDeclaration{
-			name: 'listFilesOnly'
-			kind: .boolean_kind
-			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Print names of files that are part of the compilation and then stop processing.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'ignoreConfig'
-			kind: .boolean_kind
+			name:                    'ignoreConfig'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			is_command_line_only: true
-			category: 'Command-line Options'
-			description: 'Ignore the tsconfig found and build with commandline options and files.'
-			default_value_desc: 'false'
+			is_command_line_only:    true
+			category:                'Command-line Options'
+			description:             'Ignore the tsconfig found and build with commandline options and files.'
+			default_value_desc:      'false'
 		},
 		OptionDeclaration{
-			name: 'target'
-			short_name: 't'
-			kind: .enum_kind
-			affects_source_file: true
+			name:                      'target'
+			short_name:                't'
+			kind:                      .enum_kind
+			affects_source_file:       true
 			affects_module_resolution: true
-			affects_emit: true
-			affects_build_info: true
-			show_in_simplified_help: true
-			category: 'Language and Environment'
-			description: 'Set the JavaScript language version for emitted JavaScript and include compatible library declarations.'
-			default_value_desc: 'ES2026'
+			affects_emit:              true
+			affects_build_info:        true
+			show_in_simplified_help:   true
+			category:                  'Language and Environment'
+			description:               'Set the JavaScript language version for emitted JavaScript and include compatible library declarations.'
+			default_value_desc:        'ES2026'
 		},
 		OptionDeclaration{
-			name: 'module'
-			short_name: 'm'
-			kind: .enum_kind
+			name:                      'module'
+			short_name:                'm'
+			kind:                      .enum_kind
 			affects_module_resolution: true
-			affects_emit: true
-			affects_build_info: true
-			show_in_simplified_help: true
-			category: 'Modules'
-			description: 'Specify what module code is generated.'
+			affects_emit:              true
+			affects_build_info:        true
+			show_in_simplified_help:   true
+			category:                  'Modules'
+			description:               'Specify what module code is generated.'
 		},
 		OptionDeclaration{
-			name: 'lib'
-			kind: .list_kind
-			element_kind: .enum_kind
+			name:                      'lib'
+			kind:                      .list_kind
+			element_kind:              .enum_kind
 			affects_program_structure: true
-			show_in_simplified_help: true
-			category: 'Language and Environment'
-			description: 'Specify a set of bundled library declaration files that describe the target runtime environment.'
+			show_in_simplified_help:   true
+			category:                  'Language and Environment'
+			description:               'Specify a set of bundled library declaration files that describe the target runtime environment.'
 		},
 		OptionDeclaration{
-			name: 'allowJs'
-			kind: .boolean_kind
-			allow_js_flag: true
-			affects_build_info: true
+			name:                    'allowJs'
+			kind:                    .boolean_kind
+			allow_js_flag:           true
+			affects_build_info:      true
 			show_in_simplified_help: true
-			category: 'JavaScript Support'
-			description: 'Allow JavaScript files to be a part of your program.'
-			default_value_desc: 'false, unless checkJs is set'
+			category:                'JavaScript Support'
+			description:             'Allow JavaScript files to be a part of your program.'
+			default_value_desc:      'false, unless checkJs is set'
 		},
 		OptionDeclaration{
-			name: 'checkJs'
-			kind: .boolean_kind
-			affects_module_resolution: true
+			name:                         'checkJs'
+			kind:                         .boolean_kind
+			affects_module_resolution:    true
 			affects_semantic_diagnostics: true
+			affects_build_info:           true
+			show_in_simplified_help:      true
+			category:                     'JavaScript Support'
+			description:                  'Enable error reporting in type-checked JavaScript files.'
+			default_value_desc:           'false'
+		},
+		OptionDeclaration{
+			name:                         'jsx'
+			kind:                         .enum_kind
+			affects_source_file:          true
+			affects_emit:                 true
+			affects_build_info:           true
+			affects_module_resolution:    true
+			affects_semantic_diagnostics: true
+			show_in_simplified_help:      true
+			category:                     'Language and Environment'
+			description:                  'Specify what JSX code is generated.'
+		},
+		OptionDeclaration{
+			name:                                   'outFile'
+			kind:                                   .string_kind
+			affects_emit:                           true
+			affects_build_info:                     true
+			affects_declaration_path:               true
+			is_file_path:                           true
+			allow_config_dir_template_substitution: true
+			show_in_simplified_help:                true
+			category:                               'Emit'
+			description:                            'Specify a file that bundles all outputs into one JavaScript file.'
+		},
+		OptionDeclaration{
+			name:                                   'outDir'
+			kind:                                   .string_kind
+			affects_emit:                           true
+			affects_build_info:                     true
+			affects_declaration_path:               true
+			is_file_path:                           true
+			allow_config_dir_template_substitution: true
+			show_in_simplified_help:                true
+			category:                               'Emit'
+			description:                            'Specify an output folder for all emitted files.'
+		},
+		OptionDeclaration{
+			name:                                   'rootDir'
+			kind:                                   .string_kind
+			affects_emit:                           true
+			affects_build_info:                     true
+			affects_declaration_path:               true
+			is_file_path:                           true
+			allow_config_dir_template_substitution: true
+			category:                               'Modules'
+			description:                            'Specify the root folder within your source files.'
+		},
+		OptionDeclaration{
+			name:               'composite'
+			kind:               .boolean_kind
 			affects_build_info: true
-			show_in_simplified_help: true
-			category: 'JavaScript Support'
-			description: 'Enable error reporting in type-checked JavaScript files.'
+			is_tsconfig_only:   true
+			category:           'Projects'
+			description:        'Enable constraints that allow a TypeScript project to be used with project references.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'jsx'
-			kind: .enum_kind
+			name:                                   'tsBuildInfoFile'
+			kind:                                   .string_kind
+			affects_emit:                           true
+			affects_build_info:                     true
+			is_file_path:                           true
+			allow_config_dir_template_substitution: true
+			category:                               'Projects'
+			default_value_desc:                     '.tsbuildinfo'
+			description:                            'Specify the path to .tsbuildinfo incremental compilation file.'
+		},
+		OptionDeclaration{
+			name:                    'removeComments'
+			kind:                    .boolean_kind
+			affects_emit:            true
+			affects_build_info:      true
+			show_in_simplified_help: true
+			category:                'Emit'
+			default_value_desc:      'false'
+			description:             'Disable emitting comments.'
+		},
+		OptionDeclaration{
+			name:                'importHelpers'
+			kind:                .boolean_kind
+			affects_emit:        true
+			affects_build_info:  true
 			affects_source_file: true
-			affects_emit: true
+			category:            'Emit'
+			description:         'Allow importing helper functions from tslib once per project.'
+			default_value_desc:  'false'
+		},
+		OptionDeclaration{
+			name:               'downlevelIteration'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			affects_module_resolution: true
+			category:           'Emit'
+			description:        'Emit more compliant, but verbose and less performant JavaScript for iteration.'
+			default_value_desc: 'false'
+		},
+		OptionDeclaration{
+			name:               'isolatedModules'
+			kind:               .boolean_kind
+			category:           'Interop Constraints'
+			description:        'Ensure that each file can be safely transpiled without relying on other imports.'
+			default_value_desc: 'false'
+		},
+		OptionDeclaration{
+			name:                         'verbatimModuleSyntax'
+			kind:                         .boolean_kind
+			affects_emit:                 true
 			affects_semantic_diagnostics: true
-			show_in_simplified_help: true
-			category: 'Language and Environment'
-			description: 'Specify what JSX code is generated.'
+			affects_build_info:           true
+			category:                     'Interop Constraints'
+			description:                  'Do not transform or elide any imports or exports not marked as type-only.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'outFile'
-			kind: .string_kind
-			affects_emit: true
-			affects_build_info: true
-			affects_declaration_path: true
-			is_file_path: true
-			allow_config_dir_template_substitution: true
-			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Specify a file that bundles all outputs into one JavaScript file.'
-		},
-		OptionDeclaration{
-			name: 'outDir'
-			kind: .string_kind
-			affects_emit: true
-			affects_build_info: true
-			affects_declaration_path: true
-			is_file_path: true
-			allow_config_dir_template_substitution: true
-			show_in_simplified_help: true
-			category: 'Emit'
-			description: 'Specify an output folder for all emitted files.'
-		},
-		OptionDeclaration{
-			name: 'rootDir'
-			kind: .string_kind
-			affects_emit: true
-			affects_build_info: true
-			affects_declaration_path: true
-			is_file_path: true
-			allow_config_dir_template_substitution: true
-			category: 'Modules'
-			description: 'Specify the root folder within your source files.'
-		},
-		OptionDeclaration{
-			name: 'composite'
-			kind: .boolean_kind
-			affects_build_info: true
-			is_tsconfig_only: true
-			category: 'Projects'
-			description: 'Enable constraints that allow a TypeScript project to be used with project references.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'tsBuildInfoFile'
-			kind: .string_kind
-			affects_emit: true
-			affects_build_info: true
-			is_file_path: true
-			allow_config_dir_template_substitution: true
-			category: 'Projects'
-			default_value_desc: '.tsbuildinfo'
-			description: 'Specify the path to .tsbuildinfo incremental compilation file.'
-		},
-		OptionDeclaration{
-			name: 'removeComments'
-			kind: .boolean_kind
-			affects_emit: true
-			affects_build_info: true
-			show_in_simplified_help: true
-			category: 'Emit'
-			default_value_desc: 'false'
-			description: 'Disable emitting comments.'
-		},
-		OptionDeclaration{
-			name: 'importHelpers'
-			kind: .boolean_kind
-			affects_emit: true
-			affects_build_info: true
-			affects_source_file: true
-			category: 'Emit'
-			description: 'Allow importing helper functions from tslib once per project.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'downlevelIteration'
-			kind: .boolean_kind
-			affects_emit: true
-			affects_build_info: true
-			category: 'Emit'
-			description: 'Emit more compliant, but verbose and less performant JavaScript for iteration.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'isolatedModules'
-			kind: .boolean_kind
-			category: 'Interop Constraints'
-			description: 'Ensure that each file can be safely transpiled without relying on other imports.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'verbatimModuleSyntax'
-			kind: .boolean_kind
-			affects_emit: true
+			name:                         'isolatedDeclarations'
+			kind:                         .boolean_kind
+			affects_build_info:           true
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Interop Constraints'
-			description: 'Do not transform or elide any imports or exports not marked as type-only.'
-			default_value_desc: 'false'
+			category:                     'Interop Constraints'
+			description:                  'Require sufficient annotation on exports so other tools can trivially generate declaration files.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'isolatedDeclarations'
-			kind: .boolean_kind
-			affects_build_info: true
+			name:                         'erasableSyntaxOnly'
+			kind:                         .boolean_kind
+			affects_build_info:           true
 			affects_semantic_diagnostics: true
-			category: 'Interop Constraints'
-			description: 'Require sufficient annotation on exports so other tools can trivially generate declaration files.'
-			default_value_desc: 'false'
+			category:                     'Interop Constraints'
+			description:                  'Do not allow runtime constructs that are not part of ECMAScript.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'erasableSyntaxOnly'
-			kind: .boolean_kind
-			affects_build_info: true
-			affects_semantic_diagnostics: true
-			category: 'Interop Constraints'
-			description: 'Do not allow runtime constructs that are not part of ECMAScript.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'libReplacement'
-			kind: .boolean_kind
+			name:                      'libReplacement'
+			kind:                      .boolean_kind
 			affects_program_structure: true
-			category: 'Language and Environment'
-			description: 'Enable lib replacement.'
-			default_value_desc: 'false'
+			category:                  'Language and Environment'
+			description:               'Enable lib replacement.'
+			default_value_desc:        'false'
 		},
 		OptionDeclaration{
-			name: 'strict'
-			kind: .boolean_kind
-			affects_build_info: true
+			name:                    'strict'
+			kind:                    .boolean_kind
+			affects_build_info:      true
 			show_in_simplified_help: true
-			category: 'Type Checking'
-			description: 'Enable all strict type-checking options.'
-			default_value_desc: 'true'
+			category:                'Type Checking'
+			description:             'Enable all strict type-checking options.'
+			default_value_desc:      'true'
 		},
 		OptionDeclaration{
-			name: 'noImplicitAny'
-			kind: .boolean_kind
+			name:                         'noImplicitAny'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'Enable error reporting for expressions and declarations with an implied any type.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'Enable error reporting for expressions and declarations with an implied any type.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'strictNullChecks'
-			kind: .boolean_kind
+			name:                         'strictNullChecks'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'When type checking, take into account null and undefined.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'When type checking, take into account null and undefined.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'strictFunctionTypes'
-			kind: .boolean_kind
+			name:                         'strictFunctionTypes'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'When assigning functions, check to ensure parameters and the return values are subtype-compatible.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'When assigning functions, check to ensure parameters and the return values are subtype-compatible.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'strictBindCallApply'
-			kind: .boolean_kind
+			name:                         'strictBindCallApply'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'Check that the arguments for bind, call, and apply methods match the original function.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'Check that the arguments for bind, call, and apply methods match the original function.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'strictPropertyInitialization'
-			kind: .boolean_kind
+			name:                         'strictPropertyInitialization'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'Check for class properties that are declared but not set in the constructor.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'Check for class properties that are declared but not set in the constructor.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'strictBuiltinIteratorReturn'
-			kind: .boolean_kind
+			name:                         'strictBuiltinIteratorReturn'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'Built-in iterators are instantiated with a TReturn type of undefined instead of any.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'Built-in iterators are instantiated with a TReturn type of undefined instead of any.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'noImplicitThis'
-			kind: .boolean_kind
+			name:                         'noImplicitThis'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'Enable error reporting when this is given the type any.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'Enable error reporting when this is given the type any.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'useUnknownInCatchVariables'
-			kind: .boolean_kind
+			name:                         'useUnknownInCatchVariables'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			strict_flag: true
-			category: 'Type Checking'
-			description: 'Default catch clause variables as unknown instead of any.'
-			default_value_desc: 'true, unless strict is false'
+			affects_build_info:           true
+			strict_flag:                  true
+			category:                     'Type Checking'
+			description:                  'Default catch clause variables as unknown instead of any.'
+			default_value_desc:           'true, unless strict is false'
 		},
 		OptionDeclaration{
-			name: 'alwaysStrict'
-			kind: .boolean_kind
+			name:                'alwaysStrict'
+			kind:                .boolean_kind
 			affects_source_file: true
-			affects_emit: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Ensure use strict is always emitted.'
-			default_value_desc: 'true'
+			affects_emit:        true
+			affects_build_info:  true
+			category:            'Type Checking'
+			description:         'Ensure use strict is always emitted.'
+			default_value_desc:  'true'
 		},
 		OptionDeclaration{
-			name: 'stableTypeOrdering'
-			kind: .boolean_kind
+			name:                         'stableTypeOrdering'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Ensure types are ordered stably and deterministically across compilations.'
-			default_value_desc: 'true'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Ensure types are ordered stably and deterministically across compilations.'
+			default_value_desc:           'true'
 		},
 		OptionDeclaration{
-			name: 'noUnusedLocals'
-			kind: .boolean_kind
+			name:                         'noUnusedLocals'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Enable error reporting when local variables are not read.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Enable error reporting when local variables are not read.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noUnusedParameters'
-			kind: .boolean_kind
+			name:                         'noUnusedParameters'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Raise an error when a function parameter is not read.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Raise an error when a function parameter is not read.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'exactOptionalPropertyTypes'
-			kind: .boolean_kind
+			name:                         'exactOptionalPropertyTypes'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Interpret optional property types as written, rather than adding undefined.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Interpret optional property types as written, rather than adding undefined.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noImplicitReturns'
-			kind: .boolean_kind
+			name:                         'noImplicitReturns'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Enable error reporting for codepaths that do not explicitly return in a function.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Enable error reporting for codepaths that do not explicitly return in a function.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noFallthroughCasesInSwitch'
-			kind: .boolean_kind
-			affects_bind_diagnostics: true
+			name:                         'noFallthroughCasesInSwitch'
+			kind:                         .boolean_kind
+			affects_bind_diagnostics:     true
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Enable error reporting for fallthrough cases in switch statements.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Enable error reporting for fallthrough cases in switch statements.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noUncheckedIndexedAccess'
-			kind: .boolean_kind
+			name:                         'noUncheckedIndexedAccess'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Add undefined to a type when accessed using an index.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Add undefined to a type when accessed using an index.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noImplicitOverride'
-			kind: .boolean_kind
+			name:                         'noImplicitOverride'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Ensure overriding members in derived classes are marked with an override modifier.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Ensure overriding members in derived classes are marked with an override modifier.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noPropertyAccessFromIndexSignature'
-			kind: .boolean_kind
+			name:                         'noPropertyAccessFromIndexSignature'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Enforces using indexed accessors for keys declared using an indexed type.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Enforces using indexed accessors for keys declared using an indexed type.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'moduleResolution'
-			kind: .enum_kind
+			name:                      'moduleResolution'
+			kind:                      .enum_kind
 			affects_module_resolution: true
-			category: 'Modules'
-			description: 'Specify how TypeScript looks up a file from a given module specifier.'
-			default_value_desc: 'nodenext if module is nodenext; node16 if module is node16/node18; otherwise bundler'
+			category:                  'Modules'
+			description:               'Specify how TypeScript looks up a file from a given module specifier.'
+			default_value_desc:        'nodenext if module is nodenext; node16 if module is node16/node18; otherwise bundler'
 		},
 		OptionDeclaration{
-			name: 'baseUrl'
-			kind: .string_kind
-			affects_module_resolution: true
-			is_file_path: true
+			name:                                   'baseUrl'
+			kind:                                   .string_kind
+			affects_module_resolution:              true
+			is_file_path:                           true
 			allow_config_dir_template_substitution: true
-			category: 'Modules'
-			description: 'Specify the base directory to resolve non-relative module names.'
+			category:                               'Modules'
+			description:                            'Specify the base directory to resolve non-relative module names.'
 		},
 		OptionDeclaration{
-			name: 'paths'
-			kind: .object_kind
-			affects_module_resolution: true
+			name:                                   'paths'
+			kind:                                   .object_kind
+			affects_module_resolution:              true
 			allow_config_dir_template_substitution: true
-			is_tsconfig_only: true
-			category: 'Modules'
-			description: 'Specify a set of entries that re-map imports to additional lookup locations.'
+			is_tsconfig_only:                       true
+			category:                               'Modules'
+			description:                            'Specify a set of entries that re-map imports to additional lookup locations.'
 		},
 		OptionDeclaration{
-			name: 'rootDirs'
-			kind: .list_kind
-			element_kind: .string_kind
-			element_is_file_path: true
-			is_tsconfig_only: true
-			affects_module_resolution: true
+			name:                                   'rootDirs'
+			kind:                                   .list_kind
+			element_kind:                           .string_kind
+			element_is_file_path:                   true
+			is_tsconfig_only:                       true
+			affects_module_resolution:              true
 			allow_config_dir_template_substitution: true
-			category: 'Modules'
-			description: 'Allow multiple folders to be treated as one when resolving modules.'
+			category:                               'Modules'
+			description:                            'Allow multiple folders to be treated as one when resolving modules.'
 		},
 		OptionDeclaration{
-			name: 'typeRoots'
-			kind: .list_kind
-			element_kind: .string_kind
-			element_is_file_path: true
-			affects_module_resolution: true
+			name:                                   'typeRoots'
+			kind:                                   .list_kind
+			element_kind:                           .string_kind
+			element_is_file_path:                   true
+			affects_module_resolution:              true
 			allow_config_dir_template_substitution: true
-			category: 'Modules'
-			description: 'Specify multiple folders that act like ./node_modules/@types.'
+			category:                               'Modules'
+			description:                            'Specify multiple folders that act like ./node_modules/@types.'
 		},
 		OptionDeclaration{
-			name: 'types'
-			kind: .list_kind
-			element_kind: .string_kind
+			name:                      'types'
+			kind:                      .list_kind
+			element_kind:              .string_kind
 			affects_program_structure: true
-			show_in_simplified_help: true
-			category: 'Modules'
-			description: 'Specify type package names to be included without being referenced in a source file.'
+			show_in_simplified_help:   true
+			category:                  'Modules'
+			description:               'Specify type package names to be included without being referenced in a source file.'
 		},
 		OptionDeclaration{
-			name: 'allowSyntheticDefaultImports'
-			kind: .boolean_kind
+			name:                         'allowSyntheticDefaultImports'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Interop Constraints'
-			description: 'Allow import x from y when a module does not have a default export.'
-			default_value_desc: 'true'
+			affects_build_info:           true
+			category:                     'Interop Constraints'
+			description:                  'Allow import x from y when a module does not have a default export.'
+			default_value_desc:           'true'
 		},
 		OptionDeclaration{
-			name: 'esModuleInterop'
-			kind: .boolean_kind
+			name:                         'esModuleInterop'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_emit: true
-			affects_build_info: true
-			show_in_simplified_help: true
-			category: 'Interop Constraints'
-			description: 'Emit additional JavaScript to ease support for importing CommonJS modules.'
-			default_value_desc: 'true'
+			affects_emit:                 true
+			affects_build_info:           true
+			show_in_simplified_help:      true
+			category:                     'Interop Constraints'
+			description:                  'Emit additional JavaScript to ease support for importing CommonJS modules.'
+			default_value_desc:           'true'
 		},
 		OptionDeclaration{
-			name: 'preserveSymlinks'
-			kind: .boolean_kind
-			category: 'Interop Constraints'
-			description: 'Disable resolving symlinks to their realpath.'
+			name:               'preserveSymlinks'
+			kind:               .boolean_kind
+			category:           'Interop Constraints'
+			description:        'Disable resolving symlinks to their realpath.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'allowUmdGlobalAccess'
-			kind: .boolean_kind
+			name:                         'allowUmdGlobalAccess'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Modules'
-			description: 'Allow accessing UMD globals from modules.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Modules'
+			description:                  'Allow accessing UMD globals from modules.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'moduleSuffixes'
-			kind: .list_kind
-			element_kind: .string_kind
+			name:                       'moduleSuffixes'
+			kind:                       .list_kind
+			element_kind:               .string_kind
 			list_preserve_falsy_values: true
+			affects_module_resolution:  true
+			category:                   'Modules'
+			description:                'List of file name suffixes to search when resolving a module.'
+		},
+		OptionDeclaration{
+			name:                         'allowImportingTsExtensions'
+			kind:                         .boolean_kind
+			affects_semantic_diagnostics: true
+			affects_build_info:           true
+			category:                     'Modules'
+			description:                  'Allow imports to include TypeScript file extensions.'
+			default_value_desc:           'false'
+		},
+		OptionDeclaration{
+			name:                         'rewriteRelativeImportExtensions'
+			kind:                         .boolean_kind
+			affects_semantic_diagnostics: true
+			affects_build_info:           true
+			category:                     'Modules'
+			description:                  'Rewrite .ts, .tsx, .mts, and .cts file extensions in relative import paths to their JavaScript equivalent.'
+			default_value_desc:           'false'
+		},
+		OptionDeclaration{
+			name:                      'resolvePackageJsonExports'
+			kind:                      .boolean_kind
 			affects_module_resolution: true
-			category: 'Modules'
-			description: 'List of file name suffixes to search when resolving a module.'
+			category:                  'Modules'
+			description:               'Use the package.json exports field when resolving package imports.'
 		},
 		OptionDeclaration{
-			name: 'allowImportingTsExtensions'
-			kind: .boolean_kind
-			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Modules'
-			description: 'Allow imports to include TypeScript file extensions.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'rewriteRelativeImportExtensions'
-			kind: .boolean_kind
-			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Modules'
-			description: 'Rewrite .ts, .tsx, .mts, and .cts file extensions in relative import paths to their JavaScript equivalent.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'resolvePackageJsonExports'
-			kind: .boolean_kind
+			name:                      'resolvePackageJsonImports'
+			kind:                      .boolean_kind
 			affects_module_resolution: true
-			category: 'Modules'
-			description: 'Use the package.json exports field when resolving package imports.'
+			category:                  'Modules'
+			description:               'Use the package.json imports field when resolving imports.'
 		},
 		OptionDeclaration{
-			name: 'resolvePackageJsonImports'
-			kind: .boolean_kind
+			name:                      'customConditions'
+			kind:                      .list_kind
+			element_kind:              .string_kind
 			affects_module_resolution: true
-			category: 'Modules'
-			description: 'Use the package.json imports field when resolving imports.'
+			category:                  'Modules'
+			description:               'Conditions to set in addition to the resolver-specific defaults when resolving imports.'
 		},
 		OptionDeclaration{
-			name: 'customConditions'
-			kind: .list_kind
-			element_kind: .string_kind
-			affects_module_resolution: true
-			category: 'Modules'
-			description: 'Conditions to set in addition to the resolver-specific defaults when resolving imports.'
-		},
-		OptionDeclaration{
-			name: 'noUncheckedSideEffectImports'
-			kind: .boolean_kind
+			name:                         'noUncheckedSideEffectImports'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Modules'
-			description: 'Check side effect imports.'
-			default_value_desc: 'true'
+			affects_build_info:           true
+			category:                     'Modules'
+			description:                  'Check side effect imports.'
+			default_value_desc:           'true'
 		},
 		OptionDeclaration{
-			name: 'sourceRoot'
-			kind: .string_kind
-			affects_emit: true
+			name:               'sourceRoot'
+			kind:               .string_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Specify the root path for debuggers to find the reference source code.'
+			category:           'Emit'
+			description:        'Specify the root path for debuggers to find the reference source code.'
 		},
 		OptionDeclaration{
-			name: 'mapRoot'
-			kind: .string_kind
-			affects_emit: true
+			name:               'mapRoot'
+			kind:               .string_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Specify the location where debugger should locate map files instead of generated locations.'
+			category:           'Emit'
+			description:        'Specify the location where debugger should locate map files instead of generated locations.'
 		},
 		OptionDeclaration{
-			name: 'inlineSources'
-			kind: .boolean_kind
-			affects_emit: true
+			name:               'inlineSources'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Include source code in the sourcemaps inside the emitted JavaScript.'
+			category:           'Emit'
+			description:        'Include source code in the sourcemaps inside the emitted JavaScript.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'experimentalDecorators'
-			kind: .boolean_kind
-			affects_emit: true
+			name:                         'experimentalDecorators'
+			kind:                         .boolean_kind
+			affects_emit:                 true
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Language and Environment'
-			description: 'Enable experimental support for legacy experimental decorators.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Language and Environment'
+			description:                  'Enable experimental support for legacy experimental decorators.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'emitDecoratorMetadata'
-			kind: .boolean_kind
+			name:                         'emitDecoratorMetadata'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_emit: true
-			affects_build_info: true
-			category: 'Language and Environment'
-			description: 'Emit design-type metadata for decorated declarations in source files.'
-			default_value_desc: 'false'
+			affects_emit:                 true
+			affects_build_info:           true
+			category:                     'Language and Environment'
+			description:                  'Emit design-type metadata for decorated declarations in source files.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'jsxFactory'
-			kind: .string_kind
-			category: 'Language and Environment'
-			description: 'Specify the JSX factory function used when targeting React JSX emit.'
+			name:               'jsxFactory'
+			kind:               .string_kind
+			category:           'Language and Environment'
+			description:        'Specify the JSX factory function used when targeting React JSX emit.'
 			default_value_desc: 'React.createElement'
 		},
 		OptionDeclaration{
-			name: 'jsxFragmentFactory'
-			kind: .string_kind
-			category: 'Language and Environment'
-			description: 'Specify the JSX Fragment reference used for fragments when targeting React JSX emit.'
+			name:               'jsxFragmentFactory'
+			kind:               .string_kind
+			category:           'Language and Environment'
+			description:        'Specify the JSX Fragment reference used for fragments when targeting React JSX emit.'
 			default_value_desc: 'React.Fragment'
 		},
 		OptionDeclaration{
-			name: 'jsxImportSource'
-			kind: .string_kind
+			name:                         'jsxImportSource'
+			kind:                         .string_kind
 			affects_semantic_diagnostics: true
-			affects_emit: true
-			affects_build_info: true
-			affects_module_resolution: true
-			affects_source_file: true
-			category: 'Language and Environment'
-			description: 'Specify module specifier used to import the JSX factory functions.'
-			default_value_desc: 'react'
+			affects_emit:                 true
+			affects_build_info:           true
+			affects_module_resolution:    true
+			affects_source_file:          true
+			category:                     'Language and Environment'
+			description:                  'Specify module specifier used to import the JSX factory functions.'
+			default_value_desc:           'react'
 		},
 		OptionDeclaration{
-			name: 'resolveJsonModule'
-			kind: .boolean_kind
+			name:                      'resolveJsonModule'
+			kind:                      .boolean_kind
 			affects_module_resolution: true
-			category: 'Modules'
-			description: 'Enable importing .json files.'
-			default_value_desc: 'false'
+			category:                  'Modules'
+			description:               'Enable importing .json files.'
+			default_value_desc:        'false'
 		},
 		OptionDeclaration{
-			name: 'allowArbitraryExtensions'
-			kind: .boolean_kind
+			name:                      'allowArbitraryExtensions'
+			kind:                      .boolean_kind
 			affects_program_structure: true
-			category: 'Modules'
-			description: 'Enable importing files with any extension, provided a declaration file is present.'
-			default_value_desc: 'false'
+			category:                  'Modules'
+			description:               'Enable importing files with any extension, provided a declaration file is present.'
+			default_value_desc:        'false'
 		},
 		OptionDeclaration{
-			name: 'reactNamespace'
-			kind: .string_kind
-			affects_emit: true
+			name:               'reactNamespace'
+			kind:               .string_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Language and Environment'
-			description: 'Specify the object invoked for createElement.'
+			category:           'Language and Environment'
+			description:        'Specify the object invoked for createElement.'
 			default_value_desc: 'React'
 		},
 		OptionDeclaration{
-			name: 'skipDefaultLibCheck'
-			kind: .boolean_kind
+			name:               'skipDefaultLibCheck'
+			kind:               .boolean_kind
 			affects_build_info: true
-			category: 'Completeness'
-			description: 'Skip type checking .d.ts files that are included with TypeScript.'
+			category:           'Completeness'
+			description:        'Skip type checking .d.ts files that are included with TypeScript.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'emitBOM'
-			kind: .boolean_kind
-			affects_emit: true
+			name:               'emitBOM'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Emit a UTF-8 Byte Order Mark (BOM) in the beginning of output files.'
+			category:           'Emit'
+			description:        'Emit a UTF-8 Byte Order Mark (BOM) in the beginning of output files.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'newLine'
-			kind: .enum_kind
-			affects_emit: true
+			name:               'newLine'
+			kind:               .enum_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Set the newline character for emitting files.'
+			category:           'Emit'
+			description:        'Set the newline character for emitting files.'
 			default_value_desc: 'lf'
 		},
 		OptionDeclaration{
-			name: 'noErrorTruncation'
-			kind: .boolean_kind
+			name:                         'noErrorTruncation'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Output Formatting'
-			description: 'Disable truncating types in error messages.'
-			default_value_desc: 'false'
+			affects_build_info:           true
+			category:                     'Output Formatting'
+			description:                  'Disable truncating types in error messages.'
+			default_value_desc:           'false'
 		},
 		OptionDeclaration{
-			name: 'noLib'
-			kind: .boolean_kind
+			name:                      'noLib'
+			kind:                      .boolean_kind
 			affects_program_structure: true
-			category: 'Language and Environment'
-			description: 'Disable including any library files, including the default lib.d.ts.'
-			default_value_desc: 'false'
+			category:                  'Language and Environment'
+			description:               'Disable including any library files, including the default lib.d.ts.'
+			default_value_desc:        'false'
 		},
 		OptionDeclaration{
-			name: 'noResolve'
-			kind: .boolean_kind
+			name:                      'noResolve'
+			kind:                      .boolean_kind
 			affects_module_resolution: true
-			category: 'Modules'
-			description: 'Disallow imports, requires or references from expanding the number of files.'
-			default_value_desc: 'false'
+			category:                  'Modules'
+			description:               'Disallow imports, requires or references from expanding the number of files.'
+			default_value_desc:        'false'
 		},
 		OptionDeclaration{
-			name: 'stripInternal'
-			kind: .boolean_kind
-			affects_emit: true
+			name:               'stripInternal'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Disable emitting declarations that have @internal in their JSDoc comments.'
+			category:           'Emit'
+			description:        'Disable emitting declarations that have @internal in their JSDoc comments.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'disableSizeLimit'
-			kind: .boolean_kind
+			name:                      'disableSizeLimit'
+			kind:                      .boolean_kind
 			affects_program_structure: true
-			category: 'Editor Support'
-			description: 'Remove the 20mb cap on total source code size for JavaScript files.'
+			category:                  'Editor Support'
+			description:               'Remove the 20mb cap on total source code size for JavaScript files.'
+			default_value_desc:        'false'
+		},
+		OptionDeclaration{
+			name:               'disableSourceOfProjectReferenceRedirect'
+			kind:               .boolean_kind
+			is_tsconfig_only:   true
+			category:           'Projects'
+			description:        'Disable preferring source files instead of declaration files when referencing composite projects.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'disableSourceOfProjectReferenceRedirect'
-			kind: .boolean_kind
-			is_tsconfig_only: true
-			category: 'Projects'
-			description: 'Disable preferring source files instead of declaration files when referencing composite projects.'
+			name:               'disableSolutionSearching'
+			kind:               .boolean_kind
+			is_tsconfig_only:   true
+			category:           'Projects'
+			description:        'Opt a project out of multi-project reference checking when editing.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'disableSolutionSearching'
-			kind: .boolean_kind
-			is_tsconfig_only: true
-			category: 'Projects'
-			description: 'Opt a project out of multi-project reference checking when editing.'
+			name:               'disableReferencedProjectLoad'
+			kind:               .boolean_kind
+			is_tsconfig_only:   true
+			category:           'Projects'
+			description:        'Reduce the number of projects loaded automatically by TypeScript.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'disableReferencedProjectLoad'
-			kind: .boolean_kind
-			is_tsconfig_only: true
-			category: 'Projects'
-			description: 'Reduce the number of projects loaded automatically by TypeScript.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'noEmitHelpers'
-			kind: .boolean_kind
-			affects_emit: true
+			name:               'noEmitHelpers'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Disable generating custom helper functions like __extends in compiled output.'
+			category:           'Emit'
+			description:        'Disable generating custom helper functions like __extends in compiled output.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'noEmitOnError'
-			kind: .boolean_kind
-			affects_emit: true
+			name:               'noEmitOnError'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Disable emitting files if any type checking errors are reported.'
+			category:           'Emit'
+			description:        'Disable emitting files if any type checking errors are reported.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'preserveConstEnums'
-			kind: .boolean_kind
-			affects_emit: true
+			name:               'preserveConstEnums'
+			kind:               .boolean_kind
+			affects_emit:       true
 			affects_build_info: true
-			category: 'Emit'
-			description: 'Disable erasing const enum declarations in generated code.'
+			category:           'Emit'
+			description:        'Disable erasing const enum declarations in generated code.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'declarationDir'
-			kind: .string_kind
-			affects_emit: true
-			affects_build_info: true
-			affects_declaration_path: true
-			is_file_path: true
+			name:                                   'declarationDir'
+			kind:                                   .string_kind
+			affects_emit:                           true
+			affects_build_info:                     true
+			affects_declaration_path:               true
+			is_file_path:                           true
 			allow_config_dir_template_substitution: true
-			category: 'Emit'
-			description: 'Specify the output directory for generated declaration files.'
+			category:                               'Emit'
+			description:                            'Specify the output directory for generated declaration files.'
 		},
 		OptionDeclaration{
-			name: 'skipLibCheck'
-			kind: .boolean_kind
+			name:               'skipLibCheck'
+			kind:               .boolean_kind
 			affects_build_info: true
-			category: 'Completeness'
-			description: 'Skip type checking all .d.ts files.'
+			category:           'Completeness'
+			description:        'Skip type checking all .d.ts files.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'allowUnusedLabels'
-			kind: .boolean_kind
-			affects_bind_diagnostics: true
+			name:                         'allowUnusedLabels'
+			kind:                         .boolean_kind
+			affects_bind_diagnostics:     true
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Disable error reporting for unused labels.'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Disable error reporting for unused labels.'
 		},
 		OptionDeclaration{
-			name: 'allowUnreachableCode'
-			kind: .boolean_kind
-			affects_bind_diagnostics: true
+			name:                         'allowUnreachableCode'
+			kind:                         .boolean_kind
+			affects_bind_diagnostics:     true
 			affects_semantic_diagnostics: true
-			affects_build_info: true
-			category: 'Type Checking'
-			description: 'Disable error reporting for unreachable code.'
+			affects_build_info:           true
+			category:                     'Type Checking'
+			description:                  'Disable error reporting for unreachable code.'
 		},
 		OptionDeclaration{
-			name: 'forceConsistentCasingInFileNames'
-			kind: .boolean_kind
+			name:                      'forceConsistentCasingInFileNames'
+			kind:                      .boolean_kind
 			affects_module_resolution: true
-			category: 'Interop Constraints'
-			description: 'Ensure that casing is correct in imports.'
-			default_value_desc: 'true'
+			category:                  'Interop Constraints'
+			description:               'Ensure that casing is correct in imports.'
+			default_value_desc:        'true'
 		},
 		OptionDeclaration{
-			name: 'maxNodeModuleJsDepth'
-			kind: .number_kind
+			name:                      'maxNodeModuleJsDepth'
+			kind:                      .number_kind
 			affects_module_resolution: true
-			category: 'JavaScript Support'
-			description: 'Specify the maximum folder depth used for checking JavaScript files from node_modules.'
-			default_value_desc: '0'
+			category:                  'JavaScript Support'
+			description:               'Specify the maximum folder depth used for checking JavaScript files from node_modules.'
+			default_value_desc:        '0'
 		},
 		OptionDeclaration{
-			name: 'useDefineForClassFields'
-			kind: .boolean_kind
+			name:                         'useDefineForClassFields'
+			kind:                         .boolean_kind
 			affects_semantic_diagnostics: true
-			affects_emit: true
-			affects_build_info: true
-			category: 'Language and Environment'
-			description: 'Emit ECMAScript-standard-compliant class fields.'
+			affects_emit:                 true
+			affects_build_info:           true
+			category:                     'Language and Environment'
+			description:                  'Emit ECMAScript-standard-compliant class fields.'
 		},
 		OptionDeclaration{
-			name: 'plugins'
-			kind: .list_kind
-			element_kind: .object_kind
+			name:             'plugins'
+			kind:             .list_kind
+			element_kind:     .object_kind
 			is_tsconfig_only: true
-			category: 'Editor Support'
-			description: 'Specify a list of language service plugins to include.'
+			category:         'Editor Support'
+			description:      'Specify a list of language service plugins to include.'
 		},
 		OptionDeclaration{
-			name: 'moduleDetection'
-			kind: .enum_kind
-			affects_source_file: true
+			name:                      'moduleDetection'
+			kind:                      .enum_kind
+			affects_source_file:       true
 			affects_module_resolution: true
-			category: 'Language and Environment'
-			description: 'Control what method is used to detect module-format JS files.'
+			category:                  'Language and Environment'
+			description:               'Control what method is used to detect module-format JS files.'
 		},
 		OptionDeclaration{
 			name: 'ignoreDeprecations'
@@ -2300,7 +2303,9 @@ fn build_compiler_options_declarations(common []OptionDeclaration) []OptionDecla
 			name: 'disableDynamicImportExtensionRewriting'
 			kind: .boolean_kind
 		},
-	]
+	]! {
+		res << d
+	}
 	return res
 }
 
@@ -2315,58 +2320,58 @@ pub fn options_for_build() []OptionDeclaration {
 fn build_options_for_build() []OptionDeclaration {
 	return [
 		OptionDeclaration{
-			name: 'build'
-			short_name: 'b'
-			kind: .boolean_kind
+			name:                    'build'
+			short_name:              'b'
+			kind:                    .boolean_kind
 			show_in_simplified_help: true
-			category: 'Command-line Options'
-			description: 'Build one or more projects and their dependencies, if out of date.'
+			category:                'Command-line Options'
+			description:             'Build one or more projects and their dependencies, if out of date.'
+			default_value_desc:      'false'
+		},
+		OptionDeclaration{
+			name:               'verbose'
+			short_name:         'v'
+			kind:               .boolean_kind
+			category:           'Command-line Options'
+			description:        'Enable verbose logging.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'verbose'
-			short_name: 'v'
-			kind: .boolean_kind
-			category: 'Command-line Options'
-			description: 'Enable verbose logging.'
+			name:               'dry'
+			short_name:         'd'
+			kind:               .boolean_kind
+			category:           'Command-line Options'
+			description:        'Show what would be built (or deleted, if specified with --clean).'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'dry'
-			short_name: 'd'
-			kind: .boolean_kind
-			category: 'Command-line Options'
-			description: 'Show what would be built (or deleted, if specified with --clean).'
+			name:               'force'
+			short_name:         'f'
+			kind:               .boolean_kind
+			category:           'Command-line Options'
+			description:        'Build all projects, including those that appear to be up to date.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'force'
-			short_name: 'f'
-			kind: .boolean_kind
-			category: 'Command-line Options'
-			description: 'Build all projects, including those that appear to be up to date.'
+			name:               'clean'
+			kind:               .boolean_kind
+			category:           'Command-line Options'
+			description:        'Delete the outputs of all projects.'
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'clean'
-			kind: .boolean_kind
-			category: 'Command-line Options'
-			description: 'Delete the outputs of all projects.'
-			default_value_desc: 'false'
-		},
-		OptionDeclaration{
-			name: 'builders'
-			kind: .number_kind
-			min_value: 1
-			category: 'Command-line Options'
-			description: 'Set the number of projects to build concurrently.'
+			name:               'builders'
+			kind:               .number_kind
+			min_value:          1
+			category:           'Command-line Options'
+			description:        'Set the number of projects to build concurrently.'
 			default_value_desc: '4, unless singleThreaded is passed'
 		},
 		OptionDeclaration{
-			name: 'stopBuildOnErrors'
-			kind: .boolean_kind
-			category: 'Command-line Options'
-			description: 'Skip building downstream projects on error in upstream project.'
+			name:               'stopBuildOnErrors'
+			kind:               .boolean_kind
+			category:           'Command-line Options'
+			description:        'Skip building downstream projects on error in upstream project.'
 			default_value_desc: 'false'
 		},
 	]
@@ -2379,51 +2384,51 @@ pub fn watch_options_declarations() []OptionDeclaration {
 fn build_watch_options_declarations() []OptionDeclaration {
 	return [
 		OptionDeclaration{
-			name: 'watchInterval'
-			kind: .number_kind
+			name:     'watchInterval'
+			kind:     .number_kind
 			category: 'Watch and Build Modes'
 		},
 		OptionDeclaration{
-			name: 'watchFile'
-			kind: .enum_kind
-			category: 'Watch and Build Modes'
+			name:        'watchFile'
+			kind:        .enum_kind
+			category:    'Watch and Build Modes'
 			description: 'Specify how the TypeScript watch mode works.'
 		},
 		OptionDeclaration{
-			name: 'watchDirectory'
-			kind: .enum_kind
-			category: 'Watch and Build Modes'
+			name:        'watchDirectory'
+			kind:        .enum_kind
+			category:    'Watch and Build Modes'
 			description: 'Specify how directories are watched on systems that lack recursive file-watching functionality.'
 		},
 		OptionDeclaration{
-			name: 'fallbackPolling'
-			kind: .enum_kind
-			category: 'Watch and Build Modes'
+			name:        'fallbackPolling'
+			kind:        .enum_kind
+			category:    'Watch and Build Modes'
 			description: 'Specify what approach the watcher should use if the system runs out of native file watchers.'
 		},
 		OptionDeclaration{
-			name: 'synchronousWatchDirectory'
-			kind: .boolean_kind
-			category: 'Watch and Build Modes'
+			name:        'synchronousWatchDirectory'
+			kind:        .boolean_kind
+			category:    'Watch and Build Modes'
 			description: 'Synchronously call callbacks and update the state of directory watchers on platforms that do not support recursive watching natively.'
 		},
 		OptionDeclaration{
-			name: 'excludeDirectories'
-			kind: .list_kind
-			element_kind: .string_kind
-			element_is_file_path: true
+			name:                                   'excludeDirectories'
+			kind:                                   .list_kind
+			element_kind:                           .string_kind
+			element_is_file_path:                   true
 			allow_config_dir_template_substitution: true
-			category: 'Watch and Build Modes'
-			description: 'Remove a list of directories from the watch process.'
+			category:                               'Watch and Build Modes'
+			description:                            'Remove a list of directories from the watch process.'
 		},
 		OptionDeclaration{
-			name: 'excludeFiles'
-			kind: .list_kind
-			element_kind: .string_kind
-			element_is_file_path: true
+			name:                                   'excludeFiles'
+			kind:                                   .list_kind
+			element_kind:                           .string_kind
+			element_is_file_path:                   true
 			allow_config_dir_template_substitution: true
-			category: 'Watch and Build Modes'
-			description: 'Remove a list of files from the watch mode processing.'
+			category:                               'Watch and Build Modes'
+			description:                            'Remove a list of files from the watch mode processing.'
 		},
 	]
 }
@@ -2435,23 +2440,23 @@ pub fn type_acquisition_declarations() []OptionDeclaration {
 fn build_type_acquisition_declarations() []OptionDeclaration {
 	return [
 		OptionDeclaration{
-			name: 'enable'
-			kind: .boolean_kind
+			name:               'enable'
+			kind:               .boolean_kind
 			default_value_desc: 'false'
 		},
 		OptionDeclaration{
-			name: 'include'
-			kind: .list_kind
+			name:         'include'
+			kind:         .list_kind
 			element_kind: .string_kind
 		},
 		OptionDeclaration{
-			name: 'exclude'
-			kind: .list_kind
+			name:         'exclude'
+			kind:         .list_kind
 			element_kind: .string_kind
 		},
 		OptionDeclaration{
-			name: 'disableFilenameBasedTypeAcquisition'
-			kind: .boolean_kind
+			name:               'disableFilenameBasedTypeAcquisition'
+			kind:               .boolean_kind
 			default_value_desc: 'false'
 		},
 	]
@@ -2493,19 +2498,19 @@ fn init_option_tables() OptionTablesCache {
 	}
 
 	return OptionTablesCache{
-		common_decls: common
-		compiler_decls: compiler
-		build_only_decls: build_only
-		build_decls: build_all
-		watch_decls: watch
-		ta_decls: ta
-		compiler_map: new_option_name_map(compiler)
-		build_map: new_option_name_map(build_all)
+		common_decls:          common
+		compiler_decls:        compiler
+		build_only_decls:      build_only
+		build_decls:           build_all
+		watch_decls:           watch
+		ta_decls:              ta
+		compiler_map:          new_option_name_map(compiler)
+		build_map:             new_option_name_map(build_all)
 		options_for_build_map: new_option_name_map(build_only)
-		watch_map: new_option_name_map(watch)
-		ta_map: new_option_name_map(ta)
-		enum_valid_keys: valid_keys
-		empty_nulls: ExplicitNullSet{
+		watch_map:             new_option_name_map(watch)
+		ta_map:                new_option_name_map(ta)
+		enum_valid_keys:       valid_keys
+		empty_nulls:           ExplicitNullSet{
 			items: map[string]bool{}
 		}
 	}
@@ -2546,8 +2551,8 @@ pub fn new_option_name_map(decls []OptionDeclaration) OptionNameMap {
 		}
 	}
 	return OptionNameMap{
-		decls: decls
-		by_lower: by_lower
+		decls:        decls
+		by_lower:     by_lower
 		short_to_key: short_to_key
 	}
 }
@@ -2663,12 +2668,16 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 		'allowArbitraryExtensions' { opts.allow_arbitrary_extensions = json_to_tristate(val) }
 		'allowImportingTsExtensions' { opts.allow_importing_ts_extensions = json_to_tristate(val) }
 		'allowNonTsExtensions' { opts.allow_non_ts_extensions = json_to_tristate(val) }
-		'allowSyntheticDefaultImports' { opts.allow_synthetic_default_imports = json_to_tristate(val) }
+		'allowSyntheticDefaultImports' {
+			opts.allow_synthetic_default_imports = json_to_tristate(val)
+		}
 		'allowUmdGlobalAccess' { opts.allow_umd_global_access = json_to_tristate(val) }
 		'allowUnreachableCode' { opts.allow_unreachable_code = json_to_tristate(val) }
 		'allowUnusedLabels' { opts.allow_unused_labels = json_to_tristate(val) }
 		'alwaysStrict' { opts.always_strict = json_to_tristate(val) }
-		'assumeChangesOnlyAffectDirectDependencies' { opts.assume_changes_only_affect_direct_dependencies = json_to_tristate(val) }
+		'assumeChangesOnlyAffectDirectDependencies' {
+			opts.assume_changes_only_affect_direct_dependencies = json_to_tristate(val)
+		}
 		'baseUrl' { opts.base_url = val.as_string() }
 		'build' { opts.build = json_to_tristate(val) }
 		'checkJs' { opts.check_js = json_to_tristate(val) }
@@ -2679,11 +2688,17 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 		'declarationMap' { opts.declaration_map = json_to_tristate(val) }
 		'deduplicatePackages' { opts.deduplicate_packages = json_to_tristate(val) }
 		'diagnostics' { opts.diagnostics = json_to_tristate(val) }
-		'disableDynamicImportExtensionRewriting' { opts.disable_dynamic_import_extension_rewriting = json_to_tristate(val) }
-		'disableReferencedProjectLoad' { opts.disable_referenced_project_load = json_to_tristate(val) }
+		'disableDynamicImportExtensionRewriting' {
+			opts.disable_dynamic_import_extension_rewriting = json_to_tristate(val)
+		}
+		'disableReferencedProjectLoad' {
+			opts.disable_referenced_project_load = json_to_tristate(val)
+		}
 		'disableSizeLimit' { opts.disable_size_limit = json_to_tristate(val) }
 		'disableSolutionSearching' { opts.disable_solution_searching = json_to_tristate(val) }
-		'disableSourceOfProjectReferenceRedirect' { opts.disable_source_of_project_reference_redirect = json_to_tristate(val) }
+		'disableSourceOfProjectReferenceRedirect' {
+			opts.disable_source_of_project_reference_redirect = json_to_tristate(val)
+		}
 		'downlevelIteration' { opts.downlevel_iteration = json_to_tristate(val) }
 		'emitBOM' { opts.emit_bom = json_to_tristate(val) }
 		'emitDeclarationOnly' { opts.emit_declaration_only = json_to_tristate(val) }
@@ -2695,7 +2710,9 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 		'explainFiles' { opts.explain_files = json_to_tristate(val) }
 		'extendedDiagnostics' { opts.extended_diagnostics = json_to_tristate(val) }
 		'fast' { opts.fast = json_to_tristate(val) }
-		'forceConsistentCasingInFileNames' { opts.force_consistent_casing_in_file_names = json_to_tristate(val) }
+		'forceConsistentCasingInFileNames' {
+			opts.force_consistent_casing_in_file_names = json_to_tristate(val)
+		}
 		'generateCpuProfile' { opts.generate_cpu_profile = val.as_string() }
 		'generateTrace' { opts.generate_trace = val.as_string() }
 		'help' { opts.help = json_to_tristate(val) }
@@ -2783,10 +2800,14 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 		'noImplicitReturns' { opts.no_implicit_returns = json_to_tristate(val) }
 		'noImplicitThis' { opts.no_implicit_this = json_to_tristate(val) }
 		'noLib' { opts.no_lib = json_to_tristate(val) }
-		'noPropertyAccessFromIndexSignature' { opts.no_property_access_from_index_signature = json_to_tristate(val) }
+		'noPropertyAccessFromIndexSignature' {
+			opts.no_property_access_from_index_signature = json_to_tristate(val)
+		}
 		'noResolve' { opts.no_resolve = json_to_tristate(val) }
 		'noUncheckedIndexedAccess' { opts.no_unchecked_indexed_access = json_to_tristate(val) }
-		'noUncheckedSideEffectImports' { opts.no_unchecked_side_effect_imports = json_to_tristate(val) }
+		'noUncheckedSideEffectImports' {
+			opts.no_unchecked_side_effect_imports = json_to_tristate(val)
+		}
 		'noUnusedLocals' { opts.no_unused_locals = json_to_tristate(val) }
 		'noUnusedParameters' { opts.no_unused_parameters = json_to_tristate(val) }
 		'outDir' { opts.out_dir = val.as_string() }
@@ -2829,7 +2850,9 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 		'resolveJsonModule' { opts.resolve_json_module = json_to_tristate(val) }
 		'resolvePackageJsonExports' { opts.resolve_package_json_exports = json_to_tristate(val) }
 		'resolvePackageJsonImports' { opts.resolve_package_json_imports = json_to_tristate(val) }
-		'rewriteRelativeImportExtensions' { opts.rewrite_relative_import_extensions = json_to_tristate(val) }
+		'rewriteRelativeImportExtensions' {
+			opts.rewrite_relative_import_extensions = json_to_tristate(val)
+		}
 		'rootDir' { opts.root_dir = val.as_string() }
 		'rootDirs' { opts.root_dirs = json_to_string_array(val) }
 		'runExternalCode' { opts.run_external_code = json_to_tristate(val) }
@@ -2842,10 +2865,14 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 		'stableTypeOrdering' { opts.stable_type_ordering = json_to_tristate(val) }
 		'strict' { opts.strict = json_to_tristate(val) }
 		'strictBindCallApply' { opts.strict_bind_call_apply = json_to_tristate(val) }
-		'strictBuiltinIteratorReturn' { opts.strict_builtin_iterator_return = json_to_tristate(val) }
+		'strictBuiltinIteratorReturn' {
+			opts.strict_builtin_iterator_return = json_to_tristate(val)
+		}
 		'strictFunctionTypes' { opts.strict_function_types = json_to_tristate(val) }
 		'strictNullChecks' { opts.strict_null_checks = json_to_tristate(val) }
-		'strictPropertyInitialization' { opts.strict_property_initialization = json_to_tristate(val) }
+		'strictPropertyInitialization' {
+			opts.strict_property_initialization = json_to_tristate(val)
+		}
 		'stripInternal' { opts.strip_internal = json_to_tristate(val) }
 		'suppressOutputPathCheck' { opts.suppress_output_path_check = json_to_tristate(val) }
 		'target' {
@@ -2877,7 +2904,9 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 
 fn json_to_tristate(val JsonValue) Tristate {
 	return match val.kind {
-		.bool_kind { if val.bool_val { Tristate.ts_true } else { Tristate.ts_false } }
+		.bool_kind {
+			if val.bool_val { Tristate.ts_true } else { Tristate.ts_false }
+		}
 		else { Tristate.unknown }
 	}
 }
@@ -3566,30 +3595,30 @@ pub mut:
 
 pub fn parse_command_line(args []string, host fs.VFS, current_dir string) ParsedCliResult {
 	mut state := CliParseState{
-		compiler_map: cached_option_tables.compiler_map
-		watch_map: cached_option_tables.watch_map
-		build_map: cached_option_tables.options_for_build_map
+		compiler_map:  cached_option_tables.compiler_map
+		watch_map:     cached_option_tables.watch_map
+		build_map:     cached_option_tables.options_for_build_map
 		is_build_mode: false
-		host: host
-		current_dir: current_dir
+		host:          host
+		current_dir:   current_dir
 	}
 	state.parse_strings(args)
 	return ParsedCliResult{
 		compiler_options: state.compiler_options
-		watch_options: state.watch_options
-		file_names: state.file_names
-		errors: state.errors
+		watch_options:    state.watch_options
+		file_names:       state.file_names
+		errors:           state.errors
 	}
 }
 
 pub fn parse_build_command_line(args []string, host fs.VFS, current_dir string) ParsedBuildCommandLine {
 	mut state := CliParseState{
-		compiler_map: cached_option_tables.build_map
-		watch_map: cached_option_tables.watch_map
-		build_map: cached_option_tables.compiler_map
+		compiler_map:  cached_option_tables.build_map
+		watch_map:     cached_option_tables.watch_map
+		build_map:     cached_option_tables.compiler_map
 		is_build_mode: true
-		host: host
-		current_dir: current_dir
+		host:          host
+		current_dir:   current_dir
 	}
 	state.parse_strings(args)
 	mut projects := state.file_names.clone()
@@ -3609,11 +3638,11 @@ pub fn parse_build_command_line(args []string, host fs.VFS, current_dir string) 
 		state.errors << diag.new_diagnostic_by_code(0, '', 0, 0, 5053, 'watch', 'dry')
 	}
 	return ParsedBuildCommandLine{
-		build_options: state.build_options
+		build_options:    state.build_options
 		compiler_options: state.compiler_options
-		watch_options: state.watch_options
-		projects: projects
-		errors: state.errors
+		watch_options:    state.watch_options
+		projects:         projects
+		errors:           state.errors
 	}
 }
 
@@ -3750,7 +3779,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 		} else if decl.kind == .boolean_kind {
 			if opt_val == 'false' {
 				s.apply_cli_json_val(decl.name, JsonValue{
-					kind: .bool_kind
+					kind:     .bool_kind
 					bool_val: false
 				}, is_watch)
 				i++
@@ -3783,7 +3812,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 				decl.kind.str())
 		} else {
 			s.apply_cli_json_val(decl.name, JsonValue{
-				kind: .bool_kind
+				kind:     .bool_kind
 				bool_val: true
 			}, is_watch)
 		}
@@ -3800,19 +3829,19 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 		.boolean_kind {
 			if arg == 'false' {
 				s.apply_cli_json_val(decl.name, JsonValue{
-					kind: .bool_kind
+					kind:     .bool_kind
 					bool_val: false
 				}, is_watch)
 				i++
 			} else if arg == 'true' {
 				s.apply_cli_json_val(decl.name, JsonValue{
-					kind: .bool_kind
+					kind:     .bool_kind
 					bool_val: true
 				}, is_watch)
 				i++
 			} else {
 				s.apply_cli_json_val(decl.name, JsonValue{
-					kind: .bool_kind
+					kind:     .bool_kind
 					bool_val: true
 				}, is_watch)
 			}
@@ -3821,7 +3850,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 			if num := strconv.atoi(arg) {
 				if num >= decl.min_value {
 					s.apply_cli_json_val(decl.name, JsonValue{
-						kind: .number_kind
+						kind:    .number_kind
 						num_val: f64(num)
 					}, is_watch)
 				} else {
@@ -3841,7 +3870,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 				arg
 			}
 			s.apply_cli_json_val(decl.name, JsonValue{
-				kind: .string_kind
+				kind:    .string_kind
 				str_val: val
 			}, is_watch)
 			i++
@@ -3850,7 +3879,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 			trimmed := arg.trim_space()
 			if enum_val := lookup_enum_value(decl.name, trimmed) {
 				s.apply_cli_json_val(decl.name, JsonValue{
-					kind: .number_kind
+					kind:    .number_kind
 					num_val: f64(enum_val)
 				}, is_watch)
 			} else {
@@ -3863,7 +3892,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 			trimmed := arg.trim_space()
 			if trimmed.starts_with('-') {
 				s.apply_cli_json_val(decl.name, JsonValue{
-					kind: .array_kind
+					kind:     .array_kind
 					elements: []JsonValue{}
 				}, is_watch)
 				return i
@@ -3880,7 +3909,7 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 					if decl.element_kind == .enum_kind && decl.name == 'lib' {
 						if lib_file := get_lib_file_name(item) {
 							elems << JsonValue{
-								kind: .string_kind
+								kind:    .string_kind
 								str_val: lib_file
 							}
 						} else {
@@ -3894,14 +3923,14 @@ fn (mut s CliParseState) parse_option_value(args []string, idx int, decl OptionD
 							item
 						}
 						elems << JsonValue{
-							kind: .string_kind
+							kind:    .string_kind
 							str_val: resolved_item
 						}
 					}
 				}
 			}
 			s.apply_cli_json_val(decl.name, JsonValue{
-				kind: .array_kind
+				kind:     .array_kind
 				elements: elems
 			}, is_watch)
 		}

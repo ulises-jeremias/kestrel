@@ -91,50 +91,50 @@ fn decode_source_bytes(raw string) string {
 fn decode_utf16_source_bytes(raw string) string {
 	is_le := raw[0] == 0xFF
 	mut out := []u8{cap: raw.len}
-		mut i := 2
-		for i + 1 < raw.len {
-			code := if is_le {
-				u32(raw[i]) | (u32(raw[i + 1]) << 8)
-			} else {
-				(u32(raw[i]) << 8) | u32(raw[i + 1])
-			}
-			i += 2
-			mut cp := code
-			if code >= 0xD800 && code <= 0xDBFF {
-				if i + 1 < raw.len {
-					low := if is_le {
-						u32(raw[i]) | (u32(raw[i + 1]) << 8)
-					} else {
-						(u32(raw[i]) << 8) | u32(raw[i + 1])
-					}
-					if low >= 0xDC00 && low <= 0xDFFF {
-						cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00))
-						i += 2
-					} else {
-						cp = 0xFFFD
-					}
+	mut i := 2
+	for i + 1 < raw.len {
+		code := if is_le {
+			u32(raw[i]) | (u32(raw[i + 1]) << 8)
+		} else {
+			(u32(raw[i]) << 8) | u32(raw[i + 1])
+		}
+		i += 2
+		mut cp := code
+		if code >= 0xD800 && code <= 0xDBFF {
+			if i + 1 < raw.len {
+				low := if is_le {
+					u32(raw[i]) | (u32(raw[i + 1]) << 8)
+				} else {
+					(u32(raw[i]) << 8) | u32(raw[i + 1])
+				}
+				if low >= 0xDC00 && low <= 0xDFFF {
+					cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00))
+					i += 2
 				} else {
 					cp = 0xFFFD
 				}
-			} else if code >= 0xDC00 && code <= 0xDFFF {
+			} else {
 				cp = 0xFFFD
 			}
-			if cp < 0x80 {
-				out << u8(cp)
-			} else if cp < 0x800 {
-				out << u8(0xC0 | (cp >> 6))
-				out << u8(0x80 | (cp & 0x3F))
-			} else if cp < 0x10000 {
-				out << u8(0xE0 | (cp >> 12))
-				out << u8(0x80 | ((cp >> 6) & 0x3F))
-				out << u8(0x80 | (cp & 0x3F))
-			} else {
-				out << u8(0xF0 | (cp >> 18))
-				out << u8(0x80 | ((cp >> 12) & 0x3F))
-				out << u8(0x80 | ((cp >> 6) & 0x3F))
-				out << u8(0x80 | (cp & 0x3F))
-			}
+		} else if code >= 0xDC00 && code <= 0xDFFF {
+			cp = 0xFFFD
 		}
+		if cp < 0x80 {
+			out << u8(cp)
+		} else if cp < 0x800 {
+			out << u8(0xC0 | (cp >> 6))
+			out << u8(0x80 | (cp & 0x3F))
+		} else if cp < 0x10000 {
+			out << u8(0xE0 | (cp >> 12))
+			out << u8(0x80 | ((cp >> 6) & 0x3F))
+			out << u8(0x80 | (cp & 0x3F))
+		} else {
+			out << u8(0xF0 | (cp >> 18))
+			out << u8(0x80 | ((cp >> 12) & 0x3F))
+			out << u8(0x80 | ((cp >> 6) & 0x3F))
+			out << u8(0x80 | (cp & 0x3F))
+		}
+	}
 	return out.bytestr()
 }
 
@@ -270,37 +270,36 @@ pub fn (f &OsFS) stat(path string) FileStat {
 	if lft == .symbolic_link {
 		st := os.stat(path) or {
 			return FileStat{
-				exists: true
+				exists:     true
 				is_symlink: true
-				size: lst.size
-				mtime_sec: i64(lst.mtime)
-				mtime_ns: 0
+				size:       lst.size
+				mtime_sec:  i64(lst.mtime)
+				mtime_ns:   0
 			}
 		}
 		ft := st.get_filetype()
 		return FileStat{
-			exists: true
-			is_dir: ft == .directory
-			is_file: ft == .regular
+			exists:     true
+			is_dir:     ft == .directory
+			is_file:    ft == .regular
 			is_symlink: true
-			size: st.size
-			mtime_sec: i64(st.mtime)
-			mtime_ns: 0
+			size:       st.size
+			mtime_sec:  i64(st.mtime)
+			mtime_ns:   0
 		}
 	}
 	return FileStat{
-		exists: true
-		is_dir: lft == .directory
-		is_file: lft == .regular
+		exists:     true
+		is_dir:     lft == .directory
+		is_file:    lft == .regular
 		is_symlink: false
-		size: lst.size
-		mtime_sec: i64(lst.mtime)
-		mtime_ns: 0
+		size:       lst.size
+		mtime_sec:  i64(lst.mtime)
+		mtime_ns:   0
 	}
 }
 
 // DirCache is a thread-safe cached VFS wrapper (directory entries, existence, realpath, stat).
-@[nocopy]
 pub struct DirCache {
 mut:
 	base         VFS
@@ -315,7 +314,7 @@ mut:
 
 pub fn new_dir_cache(base VFS) &DirCache {
 	return &DirCache{
-		base: base
+		base:    base
 		enabled: 1
 	}
 }

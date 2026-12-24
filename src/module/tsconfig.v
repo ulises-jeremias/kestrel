@@ -71,8 +71,8 @@ fn compile_glob_pattern(spec string, base_path string, usage GlobUsage, case_sen
 		comps << parse_glob_component(part, usage != .exclude)
 	}
 	return GlobPattern{
-		components: comps
-		is_exclude: usage == .exclude
+		components:     comps
+		is_exclude:     usage == .exclude
 		case_sensitive: case_sensitive
 		exclude_min_js: usage == .files
 	}
@@ -86,7 +86,7 @@ fn parse_glob_component(s string, is_include bool) GlobComponent {
 	}
 	if !s.contains('*') && !s.contains('?') {
 		return GlobComponent{
-			kind: .literal
+			kind:    .literal
 			literal: s
 		}
 	}
@@ -102,10 +102,10 @@ fn parse_glob_component(s string, is_include bool) GlobComponent {
 		}
 	}
 	return GlobComponent{
-		kind: .wildcard
-		segments: segs
+		kind:                 .wildcard
+		segments:             segs
 		skip_package_folders: is_include
-		has_min_lit: has_min
+		has_min_lit:          has_min
 	}
 }
 
@@ -116,7 +116,7 @@ fn parse_glob_segments(s string) []GlobSegment {
 		if s[i] == `*` || s[i] == `?` {
 			if i > start {
 				segs << GlobSegment{
-					kind: .literal
+					kind:    .literal
 					literal: s[start..i]
 				}
 			}
@@ -128,7 +128,7 @@ fn parse_glob_segments(s string) []GlobSegment {
 	}
 	if start < s.len {
 		segs << GlobSegment{
-			kind: .literal
+			kind:    .literal
 			literal: s[start..]
 		}
 	}
@@ -466,7 +466,7 @@ pub fn new_spec_matcher(specs []string, base_path string, usage GlobUsage, case_
 		}
 	}
 	return SpecMatcher{
-		includes: includes
+		includes:     includes
 		had_includes: true
 	}
 }
@@ -525,8 +525,8 @@ fn new_glob_matcher(include_specs []string, exclude_specs []string, base_path st
 				&& p.components[p.components.len - 1].segments.len == 1
 				&& p.components[p.components.len - 1].segments[0].kind == .star {
 				excludes << GlobPattern{
-					components: p.components[..p.components.len - 1]
-					is_exclude: p.is_exclude
+					components:     p.components[..p.components.len - 1]
+					is_exclude:     p.is_exclude
 					case_sensitive: p.case_sensitive
 					exclude_min_js: p.exclude_min_js
 				}
@@ -536,8 +536,8 @@ fn new_glob_matcher(include_specs []string, exclude_specs []string, base_path st
 		}
 	}
 	return SpecMatcher{
-		includes: includes
-		excludes: excludes
+		includes:     includes
+		excludes:     excludes
 		had_includes: include_specs.len > 0
 	}
 }
@@ -569,7 +569,7 @@ fn get_base_paths(path string, includes []string, use_case_sensitive bool) []str
 		return base_paths
 	}
 	cmp_opts := fs.ComparePathsOptions{
-		current_directory: path
+		current_directory:             path
 		use_case_sensitive_file_names: use_case_sensitive
 	}
 	mut inc_bases := []string{cap: includes.len}
@@ -828,13 +828,13 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 
 	bucket_count := if includes.len > 0 { includes.len } else { 1 }
 	mut visitor := GlobVisitor{
-		host: host
-		file_matcher: file_matcher
-		dir_matcher: dir_matcher
-		extensions: extensions
+		host:               host
+		file_matcher:       file_matcher
+		dir_matcher:        dir_matcher
+		extensions:         extensions
 		use_case_sensitive: case_sensitive
-		use_masks: use_masks
-		results: [][]string{len: bucket_count}
+		use_masks:          use_masks
+		results:            [][]string{len: bucket_count}
 	}
 
 	base_paths := get_base_paths(path, includes, case_sensitive)
@@ -900,30 +900,30 @@ pub fn new_extended_config_cache() &ExtendedConfigCache {
 
 pub struct ConfigFileSpecs {
 pub mut:
-	validated_files_spec   []string
+	validated_files_spec    []string
 	validated_include_specs []string
 	validated_exclude_specs []string
 	is_default_include_spec bool
-	has_files              bool
-	has_include            bool
-	has_exclude            bool
+	has_files               bool
+	has_include             bool
+	has_exclude             bool
 }
 
 pub struct ParsedCommandLine {
 pub mut:
-	compiler_options      CompilerOptions
-	type_acquisition      TypeAcquisition
-	watch_options         WatchOptions
-	file_names            []string
-	project_references    []ProjectReference
-	errors                []diag.Diagnostic
-	raw                   JsonValue
-	compile_on_save       bool
-	config_file_name      string
-	base_path             string
-	extended_source_files []string
-	config_specs          ConfigFileSpecs
-	wildcard_directories  map[string]bool
+	compiler_options       CompilerOptions
+	type_acquisition       TypeAcquisition
+	watch_options          WatchOptions
+	file_names             []string
+	project_references     []ProjectReference
+	errors                 []diag.Diagnostic
+	raw                    JsonValue
+	compile_on_save        bool
+	config_file_name       string
+	base_path              string
+	extended_source_files  []string
+	config_specs           ConfigFileSpecs
+	wildcard_directories   map[string]bool
 	literal_file_names_len int
 }
 
@@ -940,8 +940,8 @@ pub fn parse_tsconfig(config_file_name string, host fs.VFS, current_dir string, 
 	text := host.read_file(abs_config) or {
 		return ParsedCommandLine{
 			config_file_name: abs_config
-			base_path: fs.get_directory_path(abs_config)
-			errors: [diag.new_diagnostic_by_code(0, abs_config, 0, 0, 5083, abs_config)]
+			base_path:        fs.get_directory_path(abs_config)
+			errors:           [diag.new_diagnostic_by_code(0, abs_config, 0, 0, 5083, abs_config)]
 		}
 	}
 	return parse_tsconfig_from_text(abs_config, text, host, current_dir, existing_options,
@@ -952,10 +952,10 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
 	base_path := fs.get_directory_path(abs_config)
 	parsed := parse_jsonc(json_text, JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: abs_config
+		allow_duplicate_keys:  true
+		file_name:             abs_config
 	})
 	mut errors := parsed.diagnostics.clone()
 	mut root := parsed.root
@@ -981,9 +981,8 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 		}
 	}
 
-	mut resolution_stack := []string{}
-	mut compiler_opts, mut type_acq, mut watch_opts, mut raw, mut extended_files, cfg_errors := parse_config_recursive(
-		root, abs_config, base_path, host, current_dir, mut resolution_stack, ext_cache)
+	mut resolution_stack := []string{cap: 4}
+	mut compiler_opts, mut type_acq, mut watch_opts, mut raw, mut extended_files, cfg_errors := parse_config_recursive(root, abs_config, base_path, host, current_dir, mut resolution_stack, ext_cache)
 	errors << cfg_errors
 
 	if existing := existing_options {
@@ -1009,6 +1008,9 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if fval := raw.get('files') {
 		if fval.kind == .array_kind {
 			specs.has_files = true
+			if fval.elements.len > 0 {
+				raw_files = []string{cap: fval.elements.len}
+			}
 			for elem in fval.elements {
 				if elem.kind == .string_kind {
 					raw_files << elem.str_val
@@ -1026,6 +1028,9 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	mut refs := []ProjectReference{}
 	if rval := raw.get('references') {
 		if rval.kind == .array_kind {
+			if rval.elements.len > 0 {
+				refs = []ProjectReference{cap: rval.elements.len}
+			}
 			for elem in rval.elements {
 				if elem.kind != .object_kind {
 					errors << diag.new_diagnostic_by_code(0, abs_config, elem.pos, elem.end - elem.pos,
@@ -1057,9 +1062,9 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 					}
 				}
 				refs << ProjectReference{
-					path: fs.get_normalized_absolute_path(p_prop.str_val, base_path)
+					path:          fs.get_normalized_absolute_path(p_prop.str_val, base_path)
 					original_path: p_prop.str_val
-					circular: is_circ
+					circular:      is_circ
 				}
 			}
 		} else if rval.kind != .null_kind {
@@ -1077,6 +1082,10 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if ival := raw.get('include') {
 		if ival.kind == .array_kind {
 			specs.has_include = true
+			if ival.elements.len > 0 {
+				raw_include = []string{cap: ival.elements.len}
+				raw_include_elems = []JsonValue{cap: ival.elements.len}
+			}
 			for elem in ival.elements {
 				if elem.kind == .string_kind {
 					raw_include << elem.str_val
@@ -1097,6 +1106,10 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if eval := raw.get('exclude') {
 		if eval.kind == .array_kind {
 			specs.has_exclude = true
+			if eval.elements.len > 0 {
+				raw_exclude = []string{cap: eval.elements.len}
+				raw_exclude_elems = []JsonValue{cap: eval.elements.len}
+			}
 			for elem in eval.elements {
 				if elem.kind == .string_kind {
 					raw_exclude << elem.str_val
@@ -1116,7 +1129,7 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 		if compiler_opts.out_dir != '' {
 			raw_exclude << compiler_opts.out_dir
 			raw_exclude_elems << JsonValue{
-				kind: .string_kind
+				kind:    .string_kind
 				str_val: compiler_opts.out_dir
 			}
 			specs.has_exclude = true
@@ -1125,7 +1138,7 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 			&& compiler_opts.declaration_dir != compiler_opts.out_dir {
 			raw_exclude << compiler_opts.declaration_dir
 			raw_exclude_elems << JsonValue{
-				kind: .string_kind
+				kind:    .string_kind
 				str_val: compiler_opts.declaration_dir
 			}
 			specs.has_exclude = true
@@ -1134,7 +1147,7 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if !specs.has_files && !specs.has_include {
 		raw_include = ['**/*']
 		raw_include_elems = [JsonValue{
-			kind: .string_kind
+			kind:    .string_kind
 			str_val: '**/*'
 		}]
 		specs.has_include = true
@@ -1158,16 +1171,16 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 		host)
 	if file_names.len == 0 && !specs.has_files && refs.len == 0 {
 		inc_str := JsonValue{
-			kind: .array_kind
+			kind:     .array_kind
 			elements: raw_include.map(JsonValue{
-				kind: .string_kind
+				kind:    .string_kind
 				str_val: it
 			})
 		}.stringify()
 		exc_str := JsonValue{
-			kind: .array_kind
+			kind:     .array_kind
 			elements: raw_exclude.map(JsonValue{
-				kind: .string_kind
+				kind:    .string_kind
 				str_val: it
 			})
 		}.stringify()
@@ -1177,25 +1190,25 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: host.use_case_sensitive_file_names()
-		current_directory: base_path
+		current_directory:             base_path
 	}
 	wildcard_dirs := get_wildcard_directories(specs.validated_include_specs, specs.validated_exclude_specs,
 		cmp_opts)
 
 	return ParsedCommandLine{
-		compiler_options: compiler_opts
-		type_acquisition: type_acq
-		watch_options: watch_opts
-		file_names: file_names
-		project_references: refs
-		errors: errors
-		raw: raw
-		compile_on_save: compile_on_save
-		config_file_name: abs_config
-		base_path: base_path
-		extended_source_files: extended_files
-		config_specs: specs
-		wildcard_directories: wildcard_dirs
+		compiler_options:       compiler_opts
+		type_acquisition:       type_acq
+		watch_options:          watch_opts
+		file_names:             file_names
+		project_references:     refs
+		errors:                 errors
+		raw:                    raw
+		compile_on_save:        compile_on_save
+		config_file_name:       abs_config
+		base_path:              base_path
+		extended_source_files:  extended_files
+		config_specs:           specs
+		wildcard_directories:   wildcard_dirs
 		literal_file_names_len: literal_len
 	}
 }
@@ -1203,10 +1216,10 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 fn default_compiler_options_for_config(config_file_name string) CompilerOptions {
 	if config_file_name != '' && fs.get_base_file_name(config_file_name) == 'jsconfig.json' {
 		return CompilerOptions{
-			allow_js: .ts_true
+			allow_js:                 .ts_true
 			max_node_module_js_depth: 2
-			skip_lib_check: .ts_true
-			no_emit: .ts_true
+			skip_lib_check:           .ts_true
+			no_emit:                  .ts_true
 		}
 	}
 	return CompilerOptions{}
@@ -1231,8 +1244,7 @@ fn parse_config_recursive(root JsonValue, config_file_name string, base_path str
 		return default_compiler_options_for_config(config_file_name), default_type_acquisition_for_config(config_file_name), WatchOptions{}, root, []string{}, errors
 	}
 
-	mut own_opts, mut own_ta, own_watch, mut extended_paths, mut own_errors := parse_own_config(
-		root, config_file_name, norm_base, host)
+	mut own_opts, mut own_ta, own_watch, mut extended_paths, mut own_errors := parse_own_config(root, config_file_name, norm_base, host)
 	errors << own_errors
 
 	if p := own_opts.paths {
@@ -1271,7 +1283,7 @@ fn parse_config_recursive(root JsonValue, config_file_name string, base_path str
 				ext_dir := fs.get_directory_path(ext_path)
 				cmp_opts := fs.ComparePathsOptions{
 					use_case_sensitive_file_names: host.use_case_sensitive_file_names()
-					current_directory: norm_base
+					current_directory:             norm_base
 				}
 				rel_diff := fs.convert_to_relative_path(ext_dir, cmp_opts)
 				if !out_raw.has('include') {
@@ -1318,7 +1330,7 @@ fn parse_config_recursive(root JsonValue, config_file_name string, base_path str
 		}
 		if icos := inherited_cos {
 			out_raw.set_prop('compileOnSave', JsonValue{
-				kind: .bool_kind
+				kind:     .bool_kind
 				bool_val: icos
 			})
 		}
@@ -1339,7 +1351,7 @@ fn rebase_path_array(arr JsonValue, rel_diff string) JsonValue {
 				elems << el
 			} else {
 				elems << JsonValue{
-					kind: .string_kind
+					kind:    .string_kind
 					str_val: fs.combine_paths(rel_diff, s)
 				}
 			}
@@ -1348,7 +1360,7 @@ fn rebase_path_array(arr JsonValue, rel_diff string) JsonValue {
 		}
 	}
 	return JsonValue{
-		kind: .array_kind
+		kind:     .array_kind
 		elements: elems
 	}
 }
@@ -1371,10 +1383,10 @@ fn load_extended_config(ext_file string, host fs.VFS, current_dir string, mut re
 		return CompilerOptions{}, JsonValue{}, []string{}, errs
 	}
 	parsed := parse_jsonc(text, JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: ext_file
+		allow_duplicate_keys:  true
+		file_name:             ext_file
 	})
 	mut errs := parsed.diagnostics.clone()
 	if errs.len > 0 {
@@ -1389,9 +1401,9 @@ fn load_extended_config(ext_file string, host fs.VFS, current_dir string, mut re
 			cache.mu.lock()
 			cache.cache[canon] = ExtendedConfigEntry{
 				extended_source_files: ext_srcs
-				options: opts
-				raw: raw
-				errors: errs
+				options:               opts
+				raw:                   raw
+				errors:                errs
 			}
 			cache.mu.unlock()
 		}
@@ -1474,7 +1486,9 @@ fn parse_own_config(root JsonValue, config_file_name string, base_path string, h
 									'enable' { ta.enable = json_to_tristate(converted) }
 									'include' { ta.include = json_to_string_array(converted) }
 									'exclude' { ta.exclude = json_to_string_array(converted) }
-									'disableFilenameBasedTypeAcquisition' { ta.disable_filename_based_type_acquisition = json_to_tristate(converted) }
+									'disableFilenameBasedTypeAcquisition' {
+										ta.disable_filename_based_type_acquisition = json_to_tristate(converted)
+									}
 									else {}
 								}
 							}
@@ -1661,9 +1675,9 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 				}
 			}
 			return JsonValue{
-				kind: .string_kind
-				pos: val.pos
-				end: val.end
+				kind:    .string_kind
+				pos:     val.pos
+				end:     val.end
 				str_val: s
 			}, true
 		}
@@ -1680,9 +1694,9 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 			}
 			if enum_val := lookup_enum_value(decl.name, val.str_val) {
 				return JsonValue{
-					kind: .number_kind
-					pos: val.pos
-					end: val.end
+					kind:    .number_kind
+					pos:     val.pos
+					end:     val.end
 					num_val: f64(enum_val)
 				}, true
 			}
@@ -1709,7 +1723,7 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 					}
 					if lib_file := get_lib_file_name(elem.str_val) {
 						out_elems << JsonValue{
-							kind: .string_kind
+							kind:    .string_kind
 							str_val: lib_file
 						}
 					} else {
@@ -1740,13 +1754,13 @@ fn convert_json_option(decl OptionDeclaration, val JsonValue, base_path string, 
 						}
 					}
 					out_elems << JsonValue{
-						kind: .string_kind
+						kind:    .string_kind
 						str_val: s
 					}
 				}
 			}
 			return JsonValue{
-				kind: .array_kind
+				kind:     .array_kind
 				elements: out_elems
 			}, true
 		}
@@ -1996,6 +2010,16 @@ fn substitute_config_dir_path(val string, base_path string) string {
 }
 
 fn substitute_config_dir_array(list []string, base_path string) []string {
+	mut has_tpl := false
+	for s in list {
+		if starts_with_config_dir_template(s) {
+			has_tpl = true
+			break
+		}
+	}
+	if !has_tpl {
+		return list
+	}
 	mut out := []string{cap: list.len}
 	for s in list {
 		out << substitute_config_dir_path(s, base_path)
@@ -2050,7 +2074,7 @@ fn handle_config_dir_substitution(mut opts CompilerOptions, base_path string) {
 }
 
 fn validate_spec_entries(entries []JsonValue, disallow_trailing_recursion bool, config_file_name string, mut errors []diag.Diagnostic) []string {
-	mut out := []string{}
+	mut out := []string{cap: entries.len}
 	for entry in entries {
 		spec := entry.str_val
 		span_pos := if entry.end > entry.pos { entry.pos } else { i32(0) }
@@ -2096,35 +2120,36 @@ fn invalid_dot_dot_after_recursive_wildcard(s string) bool {
 // Config File Enumeration & Extension Priority
 // ============================================================================
 
-fn get_supported_extension_groups(opts &CompilerOptions) [][]string {
-	if opts.get_allow_js() {
-		return [
-			[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
-			[fs.ext_cts, fs.ext_dcts],
-			[fs.ext_mts, fs.ext_dmts],
-			[fs.ext_js, fs.ext_jsx],
-			[fs.ext_cjs],
-			[fs.ext_mjs],
-		]
-	}
-	return [
-		[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
-		[fs.ext_cts, fs.ext_dcts],
-		[fs.ext_mts, fs.ext_dmts],
-	]
-}
+const ts_ext_groups = [
+	[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
+	[fs.ext_cts, fs.ext_dcts],
+	[fs.ext_mts, fs.ext_dmts],
+]
 
-fn flatten_ext_groups(groups [][]string, include_json bool) []string {
-	mut out := []string{}
-	for g in groups {
-		for ext in g {
-			out << ext
-		}
+const ts_js_ext_groups = [
+	[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
+	[fs.ext_cts, fs.ext_dcts],
+	[fs.ext_mts, fs.ext_dmts],
+	[fs.ext_js, fs.ext_jsx],
+	[fs.ext_cjs],
+	[fs.ext_mjs],
+]
+
+const ts_flat_exts = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
+	fs.ext_dmts]
+const ts_flat_exts_json = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
+	fs.ext_dmts, fs.ext_json]
+const ts_js_flat_exts = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
+	fs.ext_dmts, fs.ext_js, fs.ext_jsx, fs.ext_cjs, fs.ext_mjs]
+const ts_js_flat_exts_json = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
+	fs.ext_dmts, fs.ext_js, fs.ext_jsx, fs.ext_cjs, fs.ext_mjs, fs.ext_json]
+
+@[inline]
+fn get_flat_supported_extensions(allow_js bool, include_json bool) []string {
+	if allow_js {
+		return if include_json { ts_js_flat_exts_json } else { ts_js_flat_exts }
 	}
-	if include_json {
-		out << fs.ext_json
-	}
-	return out
+	return if include_json { ts_flat_exts_json } else { ts_flat_exts }
 }
 
 fn has_file_with_higher_priority_extension(file string, groups [][]string, literal_map &map[string]string, wildcard_map &map[string]string, case_sensitive bool) bool {
@@ -2142,7 +2167,7 @@ fn has_file_with_higher_priority_extension(file string, groups [][]string, liter
 			if key in literal_map || key in wildcard_map {
 				if ext == fs.ext_dts
 					&& (fs.file_extension_is(file, fs.ext_js)
-					|| fs.file_extension_is(file, fs.ext_jsx)) {
+						|| fs.file_extension_is(file, fs.ext_jsx)) {
 					continue
 				}
 				return true
@@ -2178,7 +2203,7 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 	case_sensitive := host.use_case_sensitive_file_names()
 
 	mut literal_map := map[string]string{}
-	mut literal_order := []string{}
+	mut literal_order := []string{cap: specs.validated_files_spec.len}
 	for f in specs.validated_files_spec {
 		abs := fs.get_normalized_absolute_path(f, base_path)
 		key := fs.get_canonical_file_name(abs, case_sensitive)
@@ -2193,19 +2218,31 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 	mut json_map := map[string]string{}
 	mut json_order := []string{}
 
-	groups := get_supported_extension_groups(opts)
-	all_exts := flatten_ext_groups(groups, opts.get_resolve_json_module())
+	allow_js := opts.get_allow_js()
+	groups := if allow_js { ts_js_ext_groups } else { ts_ext_groups }
+	all_exts := get_flat_supported_extensions(allow_js, opts.get_resolve_json_module())
 
 	if specs.validated_include_specs.len > 0 {
 		matched := read_directory(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
 			specs.validated_include_specs, unlimited_depth)
-		mut json_includes := []string{}
+		wildcard_order = []string{cap: matched.len}
+		mut has_json_inc := false
 		for inc in specs.validated_include_specs {
 			if inc.ends_with(fs.ext_json) {
-				json_includes << inc
+				has_json_inc = true
+				break
 			}
 		}
-		json_matcher := new_spec_matcher(json_includes, base_path, .files, case_sensitive)
+		mut json_matcher := ?SpecMatcher(none)
+		if has_json_inc {
+			mut json_includes := []string{cap: specs.validated_include_specs.len}
+			for inc in specs.validated_include_specs {
+				if inc.ends_with(fs.ext_json) {
+					json_includes << inc
+				}
+			}
+			json_matcher = new_spec_matcher(json_includes, base_path, .files, case_sensitive)
+		}
 
 		for file in matched {
 			key := fs.get_canonical_file_name(file, case_sensitive)
@@ -2306,18 +2343,20 @@ pub fn get_wildcard_directories(include []string, exclude []string, cmp_opts fs.
 			}
 		}
 		// Prune subpaths under recursive parents
-		mut to_delete := []string{}
-		for p, _ in dirs {
-			k := fs.get_canonical_file_name(p, cmp_opts.use_case_sensitive_file_names)
-			for rk in recursive_keys {
-				if k != rk && fs.contains_path(rk, k, cmp_opts) {
-					to_delete << p
-					break
+		if dirs.len > 1 && recursive_keys.len > 0 {
+			mut to_delete := []string{}
+			for p, _ in dirs {
+				k := fs.get_canonical_file_name(p, cmp_opts.use_case_sensitive_file_names)
+				for rk in recursive_keys {
+					if k != rk && fs.contains_path(rk, k, cmp_opts) {
+						to_delete << p
+						break
+					}
 				}
 			}
-		}
-		for d in to_delete {
-			dirs.delete(d)
+			for d in to_delete {
+				dirs.delete(d)
+			}
 		}
 	}
 	return dirs

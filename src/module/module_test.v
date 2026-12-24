@@ -12,9 +12,9 @@ fn make_test_vfs(root string) &fs.OverlayFS {
 fn test_jsonc_comments_trailing_commas_and_escapes() {
 	src := '// line comment\n{\n  /* block\n     comment */\n  "a": "hello\\n\\u0041\\uD83D\\uDE00",\n  "b": [1, -2.5e2, true, false, null,],\n}\n'
 	res := parse_jsonc(src, JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		file_name: 'tsconfig.json'
+		file_name:             'tsconfig.json'
 	})
 	assert !res.has_errors()
 	assert res.root.kind == .object_kind
@@ -82,8 +82,8 @@ fn test_cli_parsing_and_build_options() {
 	mut vfs := make_test_vfs('/proj')
 	vfs.set_overlay('/proj/args.rsp', '--strict --target es2022 "src/main.ts"', 1)
 
-	res := parse_command_line(['--noEmit', '--checkers', '4', '--fast', '@args.rsp', '-d',
-		'--lib', 'es2022,dom'], vfs, '/proj')
+	res := parse_command_line(['--noEmit', '--checkers', '4', '--fast', '@args.rsp', '-d', '--lib',
+		'es2022,dom'], vfs, '/proj')
 	assert res.errors.len == 0
 	assert res.compiler_options.no_emit.is_true()
 	assert (res.compiler_options.checkers or { 0 }) == 4
@@ -194,7 +194,7 @@ fn test_package_json_and_semver_types_versions() {
 	assert classify_exports_or_imports(&fields.imports) == .imports
 
 	mut pkg := PackageJson{
-		fields: fields
+		fields:    fields
 		parseable: true
 	}
 	mut tr := []TraceEntry{}
@@ -254,12 +254,12 @@ fn test_resolver_node16_nodenext_bundler_exports_imports_paths() {
 	paths.set('@shared/*', ['./src/shared/*'])
 
 	opts := CompilerOptions{
-		module: .nodenext
-		module_resolution: .nodenext
-		paths: paths
-		paths_base_path: '/app'
+		module:                        .nodenext
+		module_resolution:             .nodenext
+		paths:                         paths
+		paths_base_path:               '/app'
 		allow_importing_ts_extensions: .ts_true
-		no_emit: .ts_true
+		no_emit:                       .ts_true
 	}
 	mut resolver := new_module_resolver(vfs, '/app', opts)
 
@@ -351,10 +351,10 @@ fn test_module_specifiers_generation() {
 	mut paths := OrderedPaths{}
 	paths.set('@feat/*', ['./src/features/*'])
 	opts := CompilerOptions{
-		module: .esnext
+		module:            .esnext
 		module_resolution: .bundler
-		paths: paths
-		paths_base_path: '/spec'
+		paths:             paths
+		paths_base_path:   '/spec'
 	}
 	mut host := new_specifier_host(vfs, '/spec', opts)
 	importing := SourceFileSpecifierInfo{
@@ -367,8 +367,8 @@ fn test_module_specifiers_generation() {
 
 	specs, kind := get_module_specifiers_for_file(importing, '/spec/src/features/user.ts',
 		&opts, mut host, UserPreferences{
-		import_module_specifier_preference: .non_relative
-	}, ModuleSpecifierOptions{})
+			import_module_specifier_preference: .non_relative
+		}, ModuleSpecifierOptions{})
 	assert kind == .paths
 	assert specs == ['@feat/user']
 
@@ -392,7 +392,7 @@ fn test_concurrent_resolver_race_free() {
 	vfs.set_overlay('/conc/src/a.ts', '', 1)
 
 	mut resolver := new_module_resolver(vfs, '/conc', CompilerOptions{
-		module: .nodenext
+		module:            .nodenext
 		module_resolution: .nodenext
 	})
 
@@ -492,12 +492,12 @@ fn test_resolver_custom_conditions_types_versions_suffixes_and_typeref() {
 		1)
 
 	opts := CompilerOptions{
-		module: .esnext
+		module:            .esnext
 		module_resolution: .bundler
 		custom_conditions: ['my-custom']
-		module_suffixes: ['.ios', '']
-		trace_resolution: .ts_true
-		types: ['*']
+		module_suffixes:   ['.ios', '']
+		trace_resolution:  .ts_true
+		types:             ['*']
 	}
 	mut resolver := new_module_resolver(vfs, '/adv', opts)
 
@@ -606,7 +606,7 @@ fn test_exports_types_condition_and_malformed_package_json() {
 		1)
 
 	opts := CompilerOptions{
-		module: .nodenext
+		module:            .nodenext
 		module_resolution: .nodenext
 	}
 	mut resolver := new_module_resolver(vfs, '/pkgtest', opts)
@@ -645,10 +645,10 @@ fn test_subpath_types_directive_uses_config_dir_across_cwds() {
 		1)
 
 	opts := CompilerOptions{
-		module: .preserve
+		module:            .preserve
 		module_resolution: .bundler
-		types: ['vitest/globals', '@rspack/core/module']
-		config_file_path: '/outer/repo/packages/server/tsconfig.json'
+		types:             ['vitest/globals', '@rspack/core/module']
+		config_file_path:  '/outer/repo/packages/server/tsconfig.json'
 	}
 	// Simulate invoking kestrel from /outer instead of /outer/repo/packages/server
 	mut resolver := new_module_resolver(vfs, '/outer', opts)
@@ -688,7 +688,7 @@ fn test_bundler_ignores_package_json_module_field_prefers_root_index_dts() {
 		1)
 
 	mut resolver := new_module_resolver(vfs, '/popper', CompilerOptions{
-		module: .preserve
+		module:            .preserve
 		module_resolution: .bundler
 	})
 	res, _ := resolver.resolve_module_name('@popperjs/core', '/popper/src/app.ts', .esnext,
@@ -716,7 +716,7 @@ fn test_paths_validation_exact_spans_and_merge_nulls_fast_path() {
 
 	// merge_compiler_options fast path (no nulls) and explicit null reset
 	mut dst := CompilerOptions{
-		strict: .ts_true
+		strict:  .ts_true
 		no_emit: .ts_true
 	}
 	merge_compiler_options(mut dst, &CompilerOptions{
@@ -733,40 +733,40 @@ fn test_paths_validation_exact_spans_and_merge_nulls_fast_path() {
 
 fn test_jsonc_ts1328_malformed_properties_and_values() {
 	r1 := parse_jsonc('{"" }', JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: 'tsconfig.json'
+		allow_duplicate_keys:  true
+		file_name:             'tsconfig.json'
 	})
 	assert r1.diagnostics.len == 2
 	assert r1.diagnostics[0].code == 1328 && r1.diagnostics[0].start == 3
 	assert r1.diagnostics[1].code == 1005 && r1.diagnostics[1].start == 4
 
 	r2 := parse_jsonc('{"a"\n}', JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: 'tsconfig.json'
+		allow_duplicate_keys:  true
+		file_name:             'tsconfig.json'
 	})
 	assert r2.diagnostics.len == 2
 	assert r2.diagnostics[0].code == 1328 && r2.diagnostics[0].start == 4
 	assert r2.diagnostics[1].code == 1005 && r2.diagnostics[1].start == 5
 
 	r3 := parse_jsonc('{"": }', JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: 'tsconfig.json'
+		allow_duplicate_keys:  true
+		file_name:             'tsconfig.json'
 	})
 	assert r3.diagnostics.len == 2
 	assert r3.diagnostics[0].code == 1328 && r3.diagnostics[0].start == 4
 	assert r3.diagnostics[1].code == 1109 && r3.diagnostics[1].start == 5
 
 	r4 := parse_jsonc('{"a": foo}', JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: 'tsconfig.json'
+		allow_duplicate_keys:  true
+		file_name:             'tsconfig.json'
 	})
 	assert r4.diagnostics.any(it.code == 1328)
 	assert !r4.diagnostics.any(it.code == 1012)
@@ -775,7 +775,7 @@ fn test_jsonc_ts1328_malformed_properties_and_values() {
 fn test_get_resolution_diagnostic_code() {
 	arb := ResolvedModule{
 		resolved_file_name: '/p/styles.d.css.ts'
-		extension: '.d.css.ts'
+		extension:          '.d.css.ts'
 	}
 	assert (get_resolution_diagnostic_code(&CompilerOptions{}, &arb, false) or { u32(0) }) == 6263
 	assert get_resolution_diagnostic_code(&CompilerOptions{
@@ -784,15 +784,15 @@ fn test_get_resolution_diagnostic_code() {
 	assert get_resolution_diagnostic_code(&CompilerOptions{}, &arb, true) == none
 
 	extra := ResolvedModule{
-		resolved_file_name: '/p/App.vue'
-		extension: '.vue'
+		resolved_file_name:       '/p/App.vue'
+		extension:                '.vue'
 		resolved_using_extra_ext: true
 	}
 	assert get_resolution_diagnostic_code(&CompilerOptions{}, &extra, false) == none
 
 	tsx_mod := ResolvedModule{
 		resolved_file_name: '/p/a.tsx'
-		extension: '.tsx'
+		extension:          '.tsx'
 	}
 	assert (get_resolution_diagnostic_code(&CompilerOptions{}, &tsx_mod, false) or { u32(0) }) == 6142
 	assert get_resolution_diagnostic_code(&CompilerOptions{
@@ -801,7 +801,7 @@ fn test_get_resolution_diagnostic_code() {
 
 	json_mod := ResolvedModule{
 		resolved_file_name: '/p/data.json'
-		extension: '.json'
+		extension:          '.json'
 	}
 	assert (get_resolution_diagnostic_code(&CompilerOptions{
 		module_resolution: .node16
@@ -812,13 +812,13 @@ fn test_get_resolution_diagnostic_code() {
 
 	js_mod := ResolvedModule{
 		resolved_file_name: '/p/a.js'
-		extension: '.js'
+		extension:          '.js'
 	}
 	assert (get_resolution_diagnostic_code(&CompilerOptions{
 		strict: .ts_true
 	}, &js_mod, false) or { u32(0) }) == 7016
 	assert get_resolution_diagnostic_code(&CompilerOptions{
-		strict: .ts_true
+		strict:   .ts_true
 		allow_js: .ts_true
 	}, &js_mod, false) == none
 }
@@ -836,7 +836,7 @@ fn test_custom_conditions_specifier_fallback_vs_custom() {
 	}
 
 	opts_none := CompilerOptions{
-		module: .nodenext
+		module:            .nodenext
 		module_resolution: .nodenext
 	}
 	mut host_none := new_specifier_host(vfs, '/proj', opts_none)
@@ -845,7 +845,7 @@ fn test_custom_conditions_specifier_fallback_vs_custom() {
 	assert spec_none == 'fixture/fallback'
 
 	opts_custom := CompilerOptions{
-		module: .nodenext
+		module:            .nodenext
 		module_resolution: .nodenext
 		custom_conditions: ['custom']
 	}
@@ -875,8 +875,8 @@ fn test_glob_nfa_mask_and_trace_resolution_codes() {
 	mut paths := OrderedPaths{}
 	paths.set('*', ['*', 'generated/*'])
 	opts := CompilerOptions{
-		paths: paths
-		paths_base_path: '/root'
+		paths:            paths
+		paths_base_path:  '/root'
 		trace_resolution: .ts_true
 	}
 	mut resolver := new_module_resolver(tfs, '/root', opts)
@@ -902,4 +902,32 @@ fn test_glob_nfa_mask_and_trace_resolution_codes() {
 	assert tr_miss.any(it.code == 6090 && it.format().contains('was not resolved'))
 }
 
+fn test_resolver_dir_listing_cache_and_invalidation() {
+	mut ov := fs.new_overlay_fs(fs.new_os_fs_with_case(true), '/dircache')
+	ov.set_overlay('/dircache/src/main.ts', 'import "./util";', 1)
+	ov.set_overlay('/dircache/src/util.ts', 'export const u = 1;', 1)
 
+	mut resolver := new_module_resolver(ov, '/dircache', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+
+	// Initial resolution populates dir_listing_shards for /dircache/src and /dircache
+	r1, _ := resolver.resolve_module_name('./util', '/dircache/src/main.ts', .esnext,
+		none)
+	assert r1.is_resolved()
+	assert r1.resolved_file_name == '/dircache/src/util.ts'
+
+	// Missing subpath hits grandparent negative cache cleanly
+	r_miss, _ := resolver.resolve_module_name('./missing_dir/file', '/dircache/src/main.ts',
+		.esnext, none)
+	assert !r_miss.is_resolved()
+
+	// After adding new file + clear_caches(), newly created file resolves
+	ov.set_overlay('/dircache/src/missing_dir/file.ts', 'export const f = 2;', 1)
+	resolver.clear_caches()
+	r2, _ := resolver.resolve_module_name('./missing_dir/file', '/dircache/src/main.ts',
+		.esnext, none)
+	assert r2.is_resolved()
+	assert r2.resolved_file_name == '/dircache/src/missing_dir/file.ts'
+}

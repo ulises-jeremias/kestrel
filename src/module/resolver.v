@@ -35,20 +35,24 @@ pub fn (p &PackageId) str() string {
 	if p.name == '' {
 		return ''
 	}
-	return '${p.package_name()}@${p.version}${p.peer_dependencies}'
+	pn := p.package_name()
+	if p.peer_dependencies == '' {
+		return pn + '@' + p.version
+	}
+	return pn + '@' + p.version + p.peer_dependencies
 }
 
 pub struct ResolvedModule {
 pub mut:
-	resolution_diagnostics         []diag.Diagnostic
-	resolved_file_name             string
-	original_path                  string
-	extension                      string
-	resolved_using_ts_extension    bool
-	resolved_using_extra_ext       bool
-	package_id                     PackageId
-	is_external_library_import     bool
-	alternate_result               string
+	resolution_diagnostics      []diag.Diagnostic
+	resolved_file_name          string
+	original_path               string
+	extension                   string
+	resolved_using_ts_extension bool
+	resolved_using_extra_ext    bool
+	package_id                  PackageId
+	is_external_library_import  bool
+	alternate_result            string
 }
 
 pub fn (r &ResolvedModule) is_resolved() bool {
@@ -88,7 +92,7 @@ pub:
 pub fn try_parse_pattern(pat string) Pattern {
 	idx := pat.index('*') or {
 		return Pattern{
-			text: pat
+			text:       pat
 			star_index: -1
 		}
 	}
@@ -96,7 +100,7 @@ pub fn try_parse_pattern(pat string) Pattern {
 		return Pattern{}
 	}
 	return Pattern{
-		text: pat
+		text:       pat
 		star_index: idx
 	}
 }
@@ -144,14 +148,14 @@ pub fn try_parse_patterns(mappings &OrderedPaths) ParsedPatterns {
 	}
 	return ParsedPatterns{
 		exact_set: exact_set
-		patterns: patterns
+		patterns:  patterns
 	}
 }
 
 pub fn match_pattern_or_exact(pp &ParsedPatterns, candidate string) Pattern {
 	if candidate in pp.exact_set {
 		return Pattern{
-			text: candidate
+			text:       candidate
 			star_index: -1
 		}
 	}
@@ -375,6 +379,7 @@ struct TypeRefCacheKey {
 }
 
 const resolver_cache_shards = 8
+const dir_listing_shards = 32
 
 struct ModuleCacheShard {
 mut:
@@ -400,6 +405,66 @@ struct FsCacheShard {
 mut:
 	mu    sync.RwMutex
 	items map[string]FsCacheEntry
+}
+
+struct DirListingEntry {
+	state u8 // 1 = missing dir, 2 = existing dir
+	files []string
+	dirs  []string
+}
+
+struct DirListingShard {
+mut:
+	mu    sync.RwMutex
+	items map[string]DirListingEntry
+}
+
+@[direct_array_access]
+fn sorted_contains_str(arr []string, target string) bool {
+	mut lo := 0
+	mut hi := arr.len - 1
+	for lo <= hi {
+		mid := int(u32(lo + hi) >> 1)
+		v := arr[mid]
+		if v == target {
+			return true
+		}
+		if v < target {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return false
+}
+
+@[direct_array_access; inline]
+fn split_parent_base(path string) (string, string) {
+	if path == '' || path.contains('\\') || path.contains('//') {
+		return '', ''
+	}
+	slash := path.last_index('/') or { return '', '' }
+	base := path[slash + 1..]
+	if base == '' || base == '.' || base == '..' {
+		return '', ''
+	}
+	parent := if slash == 0 { '/' } else { path[..slash] }
+	$if windows {
+		if parent.ends_with(':') {
+			return '', ''
+		}
+	}
+	return parent, base
+}
+
+@[direct_array_access; inline]
+fn dir_shard_for_key(k string) int {
+	mut h := u32(2166136261)
+	for i in 0 .. k.len {
+		h ^= u32(k[i])
+		h *= 16777619
+	}
+	return int(h & u32(dir_listing_shards - 1))
 }
 
 @[direct_array_access]
@@ -454,15 +519,16 @@ pub:
 	project_name                  string
 	extra_extensions              []string
 pub mut:
-	vfs                  fs.VFS
-	package_json_cache   &PackageJsonCache
+	vfs                fs.VFS
+	package_json_cache &PackageJsonCache
 mut:
-	mod_shards           [resolver_cache_shards]ModuleCacheShard
-	type_shards          [resolver_cache_shards]TypeRefCacheShard
-	fs_shards            [resolver_cache_shards]FsCacheShard
-	paths_once_mu        sync.Mutex
-	paths_parsed         bool
-	parsed_patterns      ParsedPatterns
+	mod_shards         [resolver_cache_shards]ModuleCacheShard
+	type_shards        [resolver_cache_shards]TypeRefCacheShard
+	fs_shards          [resolver_cache_shards]FsCacheShard
+	dir_listing_shards [dir_listing_shards]DirListingShard
+	paths_once_mu      sync.Mutex
+	paths_parsed       bool
+	parsed_patterns    ParsedPatterns
 }
 
 pub fn new_module_resolver(vfs_in fs.VFS, current_dir string, options CompilerOptions) &ModuleResolver {
@@ -473,14 +539,14 @@ pub fn new_module_resolver(vfs_in fs.VFS, current_dir string, options CompilerOp
 pub fn new_module_resolver_with_options(vfs_in fs.VFS, current_dir string, options CompilerOptions, typings_location string, project_name string, extra_extensions []string, pkg_cache &PackageJsonCache) &ModuleResolver {
 	norm_dir := fs.normalize_path(current_dir)
 	return &ModuleResolver{
-		vfs: vfs_in
-		current_directory: norm_dir
+		vfs:                           vfs_in
+		current_directory:             norm_dir
 		use_case_sensitive_file_names: vfs_in.use_case_sensitive_file_names()
-		compiler_options: options
-		typings_location: typings_location
-		project_name: project_name
-		extra_extensions: extra_extensions
-		package_json_cache: pkg_cache
+		compiler_options:              options
+		typings_location:              typings_location
+		project_name:                  project_name
+		extra_extensions:              extra_extensions
+		package_json_cache:            pkg_cache
 	}
 }
 
@@ -496,10 +562,74 @@ pub fn (mut r ModuleResolver) clear_caches() {
 		r.fs_shards[i].items.clear()
 		r.fs_shards[i].mu.unlock()
 	}
+	for i in 0 .. dir_listing_shards {
+		r.dir_listing_shards[i].mu.lock()
+		r.dir_listing_shards[i].items.clear()
+		r.dir_listing_shards[i].mu.unlock()
+	}
 	r.package_json_cache.clear()
 }
 
+fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry {
+	psi := dir_shard_for_key(parent)
+	r.dir_listing_shards[psi].mu.rlock()
+	if ent := r.dir_listing_shards[psi].items[parent] {
+		r.dir_listing_shards[psi].mu.runlock()
+		return ent
+	}
+	r.dir_listing_shards[psi].mu.runlock()
+
+	gp, pbase := split_parent_base(parent)
+	if gp != '' && pbase != '' {
+		gsi := dir_shard_for_key(gp)
+		r.dir_listing_shards[gsi].mu.rlock()
+		if gent := r.dir_listing_shards[gsi].items[gp] {
+			missing_in_parent := gent.state == 1 || !sorted_contains_str(gent.dirs, pbase)
+			r.dir_listing_shards[gsi].mu.runlock()
+			if missing_in_parent {
+				miss := DirListingEntry{
+					state: 1
+				}
+				r.dir_listing_shards[psi].mu.lock()
+				if parent !in r.dir_listing_shards[psi].items {
+					r.dir_listing_shards[psi].items[parent] = miss
+				}
+				r.dir_listing_shards[psi].mu.unlock()
+				return miss
+			}
+		} else {
+			r.dir_listing_shards[gsi].mu.runlock()
+		}
+	}
+
+	entries := r.vfs.get_accessible_entries(parent)
+	exists := entries.files.len > 0 || entries.directories.len > 0 || entries.symlinks.len > 0
+		|| r.vfs.directory_exists(parent)
+	loaded := DirListingEntry{
+		state: if exists { u8(2) } else { u8(1) }
+		files: entries.files
+		dirs:  entries.directories
+	}
+	r.dir_listing_shards[psi].mu.lock()
+	if existing := r.dir_listing_shards[psi].items[parent] {
+		r.dir_listing_shards[psi].mu.unlock()
+		return existing
+	}
+	r.dir_listing_shards[psi].items[parent] = loaded
+	r.dir_listing_shards[psi].mu.unlock()
+	return loaded
+}
+
 fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
+	if r.use_case_sensitive_file_names {
+		trimmed := fs.remove_trailing_directory_separator(path)
+		parent, base := split_parent_base(trimmed)
+		if parent != '' && base != '' && !parent.ends_with('/node_modules')
+			&& !parent.ends_with('/@types') {
+			ent := r.get_or_load_dir_listing(parent)
+			return ent.state == 2 && sorted_contains_str(ent.dirs, base)
+		}
+	}
 	si := shard_for_key(path)
 	r.fs_shards[si].mu.rlock()
 	if entry := r.fs_shards[si].items[path] {
@@ -519,6 +649,14 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 }
 
 fn (mut r ModuleResolver) cached_file_exists(path string) bool {
+	if r.use_case_sensitive_file_names {
+		parent, base := split_parent_base(path)
+		if parent != '' && base != '' && !parent.ends_with('/node_modules')
+			&& !parent.ends_with('/@types') {
+			ent := r.get_or_load_dir_listing(parent)
+			return ent.state == 2 && sorted_contains_str(ent.files, base)
+		}
+	}
 	si := shard_for_key(path)
 	r.fs_shards[si].mu.rlock()
 	if entry := r.fs_shards[si].items[path] {
@@ -745,11 +883,11 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 	}
 
 	mut state := ResolutionState{
-		resolver: unsafe { r }
-		trace_enabled: trace_enabled
-		name: module_name
+		resolver:             unsafe { r }
+		trace_enabled:        trace_enabled
+		name:                 module_name
 		containing_directory: containing_dir
-		compiler_options: opts
+		compiler_options:     opts
 	}
 	if opts.no_dts_resolution == .ts_true {
 		state.extensions = ext_flag_impl
@@ -842,15 +980,15 @@ pub fn (mut r ModuleResolver) resolve_config(module_name string, containing_file
 		module_resolution: .nodenext
 	}
 	mut state := ResolutionState{
-		resolver: unsafe { r }
-		name: module_name
+		resolver:             unsafe { r }
+		name:                 module_name
 		containing_directory: containing_dir
-		is_config_lookup: true
-		extensions: ext_flag_json
-		features: feature_nodenext_default
-		esm_mode: false
-		conditions: get_conditions(&opts, .commonjs)
-		compiler_options: opts
+		is_config_lookup:     true
+		extensions:           ext_flag_json
+		features:             feature_nodenext_default
+		esm_mode:             false
+		conditions:           get_conditions(&opts, .commonjs)
+		compiler_options:     opts
 	}
 	return state.resolve_node_like()
 }
@@ -887,12 +1025,12 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 
 	type_roots, from_config := opts.get_effective_type_roots(r.current_directory)
 	mut state := ResolutionState{
-		resolver: unsafe { r }
-		trace_enabled: trace_enabled
-		name: type_ref_name
+		resolver:             unsafe { r }
+		trace_enabled:        trace_enabled
+		name:                 type_ref_name
 		containing_directory: containing_dir
-		extensions: ext_flag_dts
-		compiler_options: opts
+		extensions:           ext_flag_dts
+		compiler_options:     opts
 	}
 	if mr == .node16 || mr == .nodenext || mr == .bundler {
 		state.features = match mr {
@@ -913,7 +1051,7 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 
 pub fn (mut r ModuleResolver) get_package_scope_for_path(directory string) ?&InfoCacheEntry {
 	mut state := ResolutionState{
-		resolver: unsafe { r }
+		resolver:         unsafe { r }
 		compiler_options: r.compiler_options
 	}
 	return state.get_package_scope_for_path(directory)
@@ -955,12 +1093,12 @@ fn (mut r ModuleResolver) try_resolve_from_typings_location(module_name string, 
 		return original
 	}
 	mut state := ResolutionState{
-		resolver: unsafe { r }
-		trace_enabled: trace_enabled
-		name: module_name
+		resolver:             unsafe { r }
+		trace_enabled:        trace_enabled
+		name:                 module_name
 		containing_directory: containing_dir
-		extensions: ext_flag_dts
-		compiler_options: r.compiler_options
+		extensions:           ext_flag_dts
+		compiler_options:     r.compiler_options
 	}
 	if global_res := state.load_module_from_immediate_node_modules_directory(ext_flag_dts,
 		r.typings_location, false) {
@@ -1033,33 +1171,33 @@ pub fn get_automatic_type_directive_names(options &CompilerOptions, host fs.VFS,
 
 struct InternalResolved {
 mut:
-	path                       string
-	extension                  string
-	package_id                 PackageId
-	original_path              string
-	resolved_using_ts_ext      bool
-	resolved_using_extra_ext   bool
-	is_explicit_null_block     bool
+	path                     string
+	extension                string
+	package_id               PackageId
+	original_path            string
+	resolved_using_ts_ext    bool
+	resolved_using_extra_ext bool
+	is_explicit_null_block   bool
 }
 
 struct ResolutionState {
 mut:
-	resolver                      &ModuleResolver
-	trace_enabled                 bool
-	traces                        []TraceEntry
-	name                          string
-	containing_directory          string
-	is_config_lookup              bool
-	features                      int
-	esm_mode                      bool
-	conditions                    []string
-	extensions                    int
-	compiler_options              CompilerOptions
-	resolve_package_dir_only      bool
-	candidate_ending_from_config  bool
-	paths_matched                 bool
-	resolved_package_directory    bool
-	diagnostics                   []diag.Diagnostic
+	resolver                     &ModuleResolver
+	trace_enabled                bool
+	traces                       []TraceEntry
+	name                         string
+	containing_directory         string
+	is_config_lookup             bool
+	features                     int
+	esm_mode                     bool
+	conditions                   []string
+	extensions                   int
+	compiler_options             CompilerOptions
+	resolve_package_dir_only     bool
+	candidate_ending_from_config bool
+	paths_matched                bool
+	resolved_package_directory   bool
+	diagnostics                  []diag.Diagnostic
 }
 
 fn (mut s ResolutionState) trace(code u32, args ...string) {
@@ -1132,10 +1270,10 @@ fn (s &ResolutionState) get_candidate_from_type_root(type_root string) string {
 
 fn (mut s ResolutionState) create_resolved_type_ref(r InternalResolved, primary bool) ResolvedTypeReferenceDirective {
 	mut out := ResolvedTypeReferenceDirective{
-		resolution_diagnostics: s.diagnostics
-		resolved_file_name: r.path
-		primary: primary
-		package_id: r.package_id
+		resolution_diagnostics:     s.diagnostics
+		resolved_file_name:         r.path
+		primary:                    primary
+		package_id:                 r.package_id
 		is_external_library_import: r.path.contains('/node_modules/')
 	}
 	if s.compiler_options.preserve_symlinks != .ts_true && r.path != '' {
@@ -1326,8 +1464,8 @@ fn (mut s ResolutionState) try_load_module_using_paths_if_eligible() ?InternalRe
 	pp := s.resolver.get_parsed_patterns_for_paths(&s.compiler_options)
 	return s.try_load_module_using_paths(s.extensions, s.name, base_dir, &paths, &pp,
 		fn (mut st ResolutionState, exts int, cand string) ?InternalResolved {
-		return st.node_load_module_by_relative_name(exts, cand, true)
-	})
+			return st.node_load_module_by_relative_name(exts, cand, true)
+		})
 }
 
 type PathLoader = fn (mut st ResolutionState, exts int, cand string) ?InternalResolved
@@ -1361,7 +1499,7 @@ fn (mut s ResolutionState) try_load_module_using_paths(exts int, module_name str
 			p, ok := s.try_file(cand)
 			if ok {
 				return InternalResolved{
-					path: p
+					path:      p
 					extension: ext_from_subst
 				}
 			}
@@ -1524,7 +1662,18 @@ fn (mut s ResolutionState) load_module_from_exports_or_imports(exts int, module_
 				is_imports, target, '', false, module_name)
 		}
 	}
-	mut expanding_keys := []string{}
+	mut has_expanding := false
+	for prop in lookup_table.properties {
+		k := prop.key
+		if k.count('*') == 1 || k.ends_with('/') {
+			has_expanding = true
+			break
+		}
+	}
+	if !has_expanding {
+		return none
+	}
+	mut expanding_keys := []string{cap: lookup_table.properties.len}
 	for prop in lookup_table.properties {
 		k := prop.key
 		if k.count('*') == 1 || k.ends_with('/') {
@@ -1582,10 +1731,10 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 					s.containing_directory = save_dir
 					if res.is_resolved() {
 						return InternalResolved{
-							path: res.resolved_file_name
-							extension: res.extension
-							package_id: res.package_id
-							original_path: res.original_path
+							path:                  res.resolved_file_name
+							extension:             res.extension
+							package_id:            res.package_id
+							original_path:         res.original_path
 							resolved_using_ts_ext: res.resolved_using_ts_extension
 						}
 					}
@@ -1674,7 +1823,7 @@ fn (mut s ResolutionState) try_load_input_file_for_path(final_path string, entry
 	if s.compiler_options.config_file_path != '' {
 		cmp_opts := fs.ComparePathsOptions{
 			use_case_sensitive_file_names: s.resolver.use_case_sensitive_file_names
-			current_directory: s.resolver.current_directory
+			current_directory:             s.resolver.current_directory
 		}
 		if !fs.contains_path(fs.get_directory_path(package_path), s.compiler_options.config_file_path,
 			cmp_opts) {
@@ -1700,14 +1849,14 @@ fn (mut s ResolutionState) try_load_input_file_for_path(final_path string, entry
 	cand_dirs := s.get_output_directories_for_base_dir(root_dir)
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: s.resolver.use_case_sensitive_file_names
-		current_directory: s.resolver.current_directory
+		current_directory:             s.resolver.current_directory
 	}
 	for cdir in cand_dirs {
 		if fs.contains_path(cdir, final_path, cmp_opts) {
 			frag := if final_path.len > cdir.len { final_path[cdir.len + 1..] } else { '' }
 			possible_base := fs.combine_paths(root_dir, frag)
-			out_exts := [fs.ext_mjs, fs.ext_cjs, fs.ext_js, fs.ext_json, fs.ext_dmts,
-				fs.ext_dcts, fs.ext_dts]
+			out_exts := [fs.ext_mjs, fs.ext_cjs, fs.ext_js, fs.ext_json, fs.ext_dmts, fs.ext_dcts,
+				fs.ext_dts]
 			for ext in out_exts {
 				if fs.file_extension_is(possible_base, ext) {
 					input_exts := get_possible_original_input_extension(possible_base)
@@ -1899,8 +2048,8 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 						pp := try_parse_patterns(&vp.paths)
 						if fp := s.try_load_module_using_paths(exts, rest, pkg_dir, &vp.paths,
 							&pp, fn [pi] (mut st ResolutionState, ex int, c string) ?InternalResolved {
-							return st.load_nm_loader(ex, c, pi, '')
-						}) {
+								return st.load_nm_loader(ex, c, pi, '')
+							}) {
 							return fp
 						}
 					}
@@ -2186,8 +2335,8 @@ fn (mut s ResolutionState) try_extension(ext string, extensionless string, resol
 	path, ok := s.try_file(file_name)
 	if ok {
 		return InternalResolved{
-			path: path
-			extension: ext
+			path:                  path
+			extension:             ext
 			resolved_using_ts_ext: !s.candidate_ending_from_config && resolved_using_ts
 		}
 	}
@@ -2275,8 +2424,8 @@ fn (mut s ResolutionState) load_node_module_from_directory_worker(exts int, cand
 		pp := try_parse_patterns(&vp.paths)
 		if res := s.try_load_module_using_paths(exts, mod_name, cand, &vp.paths, &pp,
 			fn [package_file, is_cjs_pkg] (mut st ResolutionState, ex int, c string) ?InternalResolved {
-			return st.dir_field_loader(ex, c, package_file, is_cjs_pkg)
-		}) {
+				return st.dir_field_loader(ex, c, package_file, is_cjs_pkg)
+			}) {
 			return res
 		}
 	}
@@ -2321,8 +2470,8 @@ fn (mut s ResolutionState) load_file_name_from_package_json_field(exts int, cand
 			ext := try_extract_ts_extension(path)
 			resolved_ts := pkg_json_val.ends_with('*') && ext != ''
 			return InternalResolved{
-				path: path
-				extension: ext
+				path:                  path
+				extension:             ext
 				resolved_using_ts_ext: resolved_ts
 			}
 		}
@@ -2333,7 +2482,7 @@ fn (mut s ResolutionState) load_file_name_from_package_json_field(exts int, cand
 		path, ok := s.try_file(cand)
 		if ok {
 			return InternalResolved{
-				path: path
+				path:      path
 				extension: fs.ext_json
 			}
 		}
@@ -2401,9 +2550,9 @@ fn (mut s ResolutionState) get_package_json_info(pkg_dir string) ?&InfoCacheEntr
 		fields, parseable := parse_package_json(contents)
 		entry := &InfoCacheEntry{
 			package_directory: pkg_dir
-			directory_exists: true
-			contents: &PackageJson{
-				fields: fields
+			directory_exists:  true
+			contents:          &PackageJson{
+				fields:    fields
 				parseable: parseable
 			}
 		}
@@ -2415,7 +2564,7 @@ fn (mut s ResolutionState) get_package_json_info(pkg_dir string) ?&InfoCacheEntr
 		}
 		s.resolver.package_json_cache.set(pkg_json_path, &InfoCacheEntry{
 			package_directory: pkg_dir
-			directory_exists: dir_exists
+			directory_exists:  dir_exists
 		})
 	}
 	return none
@@ -2434,9 +2583,9 @@ fn (mut s ResolutionState) get_package_id(resolved_file string, pkg_info &InfoCa
 		''
 	}
 	return PackageId{
-		name: name
-		version: version
-		sub_module_name: sub
+		name:              name
+		version:           version
+		sub_module_name:   sub
 		peer_dependencies: s.read_peer_deps(pkg_info)
 	}
 }
@@ -2505,7 +2654,7 @@ fn (mut s ResolutionState) get_original_and_resolved_file_name(file_name string)
 	resolved_name := s.resolver.cached_realpath(file_name)
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: s.resolver.use_case_sensitive_file_names
-		current_directory: s.resolver.current_directory
+		current_directory:             s.resolver.current_directory
 	}
 	if fs.compare_paths(file_name, resolved_name, cmp_opts) == 0 {
 		return '', file_name
