@@ -21,7 +21,7 @@ pub mut:
 	list_nodes      []mem.NodeId
 	texts           []string
 	atoms           &mem.AtomTable = unsafe { nil }
-	next_id         u32 = 1
+	next_id         u32            = 1
 	frozen          bool
 	unmanaged_lists bool
 }
@@ -29,11 +29,11 @@ pub mut:
 @[inline]
 fn wrap_noscan_metas(ptr voidptr, len int, cap int) []NodeListMeta {
 	a := array{
-		data: ptr
-		offset: 0
-		len: len
-		cap: cap
-		flags: .nofree | .noscan_data
+		data:         ptr
+		offset:       0
+		len:          len
+		cap:          cap
+		flags:        .nofree | .noscan_data
 		element_size: int(sizeof(NodeListMeta))
 	}
 	return *unsafe { &[]NodeListMeta(&a) }
@@ -42,11 +42,11 @@ fn wrap_noscan_metas(ptr voidptr, len int, cap int) []NodeListMeta {
 @[inline]
 fn wrap_noscan_node_ids(ptr voidptr, len int, cap int) []mem.NodeId {
 	a := array{
-		data: ptr
-		offset: 0
-		len: len
-		cap: cap
-		flags: .nofree | .noscan_data
+		data:         ptr
+		offset:       0
+		len:          len
+		cap:          cap
+		flags:        .nofree | .noscan_data
 		element_size: int(sizeof(mem.NodeId))
 	}
 	return *unsafe { &[]mem.NodeId(&a) }
@@ -64,30 +64,30 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	// Index 0 = nil list, Index 1 = empty list
 	unsafe {
 		metas_ptr[0] = NodeListMeta{
-			pos: -1
-			end: -1
-			start: 0
-			len: 0
+			pos:            -1
+			end:            -1
+			start:          0
+			len:            0
 			modifier_flags: mf_none
 		}
 		metas_ptr[1] = NodeListMeta{
-			pos: -1
-			end: -1
-			start: 0
-			len: 0
+			pos:            -1
+			end:            -1
+			start:          0
+			len:            0
 			modifier_flags: mf_none
 		}
 	}
 	nodes_ptr := mem.alloc_noscan_array[mem.NodeId](cap_nodes)
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	return AstTree{
-		pool: mem.new_node_slab_pool(initial_words)
-		list_metas: wrap_noscan_metas(metas_ptr, 2, cap_metas)
-		list_nodes: wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
-		texts: []string{}
-		atoms: eff_atoms
-		next_id: 1
-		frozen: false
+		pool:            mem.new_node_slab_pool(initial_words)
+		list_metas:      wrap_noscan_metas(metas_ptr, 2, cap_metas)
+		list_nodes:      wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
+		texts:           []string{}
+		atoms:           eff_atoms
+		next_id:         1
+		frozen:          false
 		unmanaged_lists: true
 	}
 }
@@ -95,7 +95,8 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 pub fn (mut t AstTree) freeze() {
 	t.frozen = true
 	if t.pool.unmanaged && t.pool.words.data != unsafe { nil }
-		&& t.pool.words.cap > t.pool.words.len + 64 {
+		&& t.pool.words.cap > t.pool.words.len + 1024
+		&& t.pool.words.len * 5 < t.pool.words.cap * 4 {
 		mut a := unsafe { &array(&t.pool.words) }
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
 		next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
@@ -105,7 +106,8 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.unmanaged_lists {
-		if t.list_metas.cap > t.list_metas.len + 8 && t.list_metas.data != unsafe { nil } {
+		if t.list_metas.cap > t.list_metas.len + 128
+			&& t.list_metas.len * 4 < t.list_metas.cap * 3 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
 			next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
@@ -114,7 +116,8 @@ pub fn (mut t AstTree) freeze() {
 				am.cap = if am.len > 0 { am.len } else { 1 }
 			}
 		}
-		if t.list_nodes.cap > t.list_nodes.len + 16 && t.list_nodes.data != unsafe { nil } {
+		if t.list_nodes.cap > t.list_nodes.len + 256
+			&& t.list_nodes.len * 4 < t.list_nodes.cap * 3 && t.list_nodes.data != unsafe { nil } {
 			mut an := unsafe { &array(&t.list_nodes) }
 			keep_n := if an.len > 0 { uint(an.len) } else { uint(1) }
 			next_n := unsafe { C.realloc(an.data, keep_n * sizeof(mem.NodeId)) }
@@ -148,14 +151,9 @@ fn (mut t AstTree) push_list_meta(meta NodeListMeta) mem.NodeListId {
 	mut a := unsafe { &array(&t.list_metas) }
 	if _unlikely_(a.len >= a.cap) {
 		new_cap := if a.cap < 16 { 16 } else { a.cap * 2 }
-		next := mem.alloc_noscan_array[NodeListMeta](new_cap)
-		if a.len > 0 {
-			unsafe {
-				C.memcpy(next, a.data, uint(a.len) * sizeof(NodeListMeta))
-			}
-		}
-		mem.free_noscan(a.data)
-		a.data = next
+		old_bytes := uint(a.cap) * sizeof(NodeListMeta)
+		new_bytes := uint(new_cap) * sizeof(NodeListMeta)
+		a.data = mem.realloc_noscan_zero(a.data, old_bytes, new_bytes)
 		a.cap = new_cap
 	}
 	unsafe {
@@ -176,14 +174,9 @@ fn (mut t AstTree) ensure_list_nodes_cap(need int) {
 	for new_cap < need {
 		new_cap *= 2
 	}
-	next := mem.alloc_noscan_array[mem.NodeId](new_cap)
-	if a.len > 0 {
-		unsafe {
-			C.memcpy(next, a.data, uint(a.len) * sizeof(mem.NodeId))
-		}
-	}
-	mem.free_noscan(a.data)
-	a.data = next
+	old_bytes := uint(a.cap) * sizeof(mem.NodeId)
+	new_bytes := uint(new_cap) * sizeof(mem.NodeId)
+	a.data = mem.realloc_noscan_zero(a.data, old_bytes, new_bytes)
 	a.cap = new_cap
 }
 
@@ -233,14 +226,14 @@ pub fn (mut t AstTree) alloc_node(kind SyntaxKind, bits u8, flags NodeFlags, pos
 	nid := t.next_id
 	t.next_id++
 	return t.pool.alloc_node(mem.NodeHeader{
-		kind: u16(kind)
-		class: cls
-		bits: bits
-		flags: flags
+		kind:   u16(kind)
+		class:  cls
+		bits:   bits
+		flags:  flags
 		parent: mem.nil_node_id
-		pos: pos
-		end: end
-		id: nid
+		pos:    pos
+		end:    end
+		id:     nid
 	}, scount)
 }
 
@@ -251,14 +244,14 @@ pub fn (mut t AstTree) alloc_node_with_class(kind SyntaxKind, cls u8, bits u8, f
 	nid := t.next_id
 	t.next_id++
 	return t.pool.alloc_node(mem.NodeHeader{
-		kind: u16(kind)
-		class: cls
-		bits: bits
-		flags: flags
+		kind:   u16(kind)
+		class:  cls
+		bits:   bits
+		flags:  flags
 		parent: mem.nil_node_id
-		pos: pos
-		end: end
-		id: nid
+		pos:    pos
+		end:    end
+		id:     nid
 	}, scount)
 }
 
@@ -274,10 +267,10 @@ pub fn (mut t AstTree) alloc_list(nodes []mem.NodeId, pos i32, end i32, mod_flag
 		u32(t.list_nodes.len)
 	}
 	return t.push_list_meta(NodeListMeta{
-		pos: pos
-		end: end
-		start: start
-		len: u32(nodes.len)
+		pos:            pos
+		end:            end
+		start:          start
+		len:            u32(nodes.len)
 		modifier_flags: mod_flags
 	})
 }
@@ -289,10 +282,10 @@ pub fn (mut t AstTree) alloc_empty_list(pos i32, end i32, mod_flags ModifierFlag
 		return mem.empty_node_list_id
 	}
 	return t.push_list_meta(NodeListMeta{
-		pos: pos
-		end: end
-		start: u32(t.list_nodes.len)
-		len: 0
+		pos:            pos
+		end:            end
+		start:          u32(t.list_nodes.len)
+		len:            0
 		modifier_flags: mod_flags
 	})
 }
@@ -302,10 +295,10 @@ pub fn (mut t AstTree) alloc_list_1(node mem.NodeId, pos i32, end i32, mod_flags
 	t.ensure_mutable()
 	start := t.push_list_node_1(node)
 	return t.push_list_meta(NodeListMeta{
-		pos: pos
-		end: end
-		start: start
-		len: 1
+		pos:            pos
+		end:            end
+		start:          start
+		len:            1
 		modifier_flags: mod_flags
 	})
 }
@@ -318,10 +311,10 @@ pub fn (mut t AstTree) alloc_list_ptr(nodes &mem.NodeId, count int, pos i32, end
 	}
 	start := t.push_list_nodes_ptr(nodes, count)
 	return t.push_list_meta(NodeListMeta{
-		pos: pos
-		end: end
-		start: start
-		len: u32(count)
+		pos:            pos
+		end:            end
+		start:          start
+		len:            u32(count)
 		modifier_flags: mod_flags
 	})
 }
@@ -788,13 +781,13 @@ pub:
 
 pub fn (t &AstTree) as_identifier(id mem.NodeId) IdentifierView {
 	return IdentifierView{
-		id: id
-		kind: t.kind(id)
-		flags: t.flags(id)
-		pos: t.pos(id)
-		end: t.end(id)
+		id:        id
+		kind:      t.kind(id)
+		flags:     t.flags(id)
+		pos:       t.pos(id)
+		end:       t.end(id)
 		text_atom: t.identifier_atom(id)
-		text: t.identifier_text(id)
+		text:      t.identifier_text(id)
 	}
 }
 
@@ -813,14 +806,14 @@ pub:
 
 pub fn (t &AstTree) as_literal(id mem.NodeId) LiteralView {
 	return LiteralView{
-		id: id
-		kind: t.kind(id)
-		flags: t.flags(id)
-		pos: t.pos(id)
-		end: t.end(id)
-		text: t.literal_text(id)
-		raw_text: t.template_raw_text(id)
-		token_flags: t.get_field_row(id, &slot_token_flags)
+		id:             id
+		kind:           t.kind(id)
+		flags:          t.flags(id)
+		pos:            t.pos(id)
+		end:            t.end(id)
+		text:           t.literal_text(id)
+		raw_text:       t.template_raw_text(id)
+		token_flags:    t.get_field_row(id, &slot_token_flags)
 		template_flags: t.get_field_row(id, &slot_template_flags)
 	}
 }
@@ -834,8 +827,8 @@ pub:
 
 pub fn (t &AstTree) as_source_file(id mem.NodeId) SourceFileNodeView {
 	return SourceFileNodeView{
-		id: id
-		statements: t.get_list_field_row(id, &slot_statements)
+		id:                id
+		statements:        t.get_list_field_row(id, &slot_statements)
 		end_of_file_token: t.get_node_field_row(id, &slot_end_of_file_token)
 	}
 }
@@ -856,16 +849,16 @@ pub:
 
 pub fn (t &AstTree) as_function_decl(id mem.NodeId) FunctionDeclView {
 	return FunctionDeclView{
-		id: id
-		kind: t.kind(id)
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		asterisk_token: t.get_node_field_row(id, &slot_asterisk_token)
-		name: t.get_node_field_row(id, &slot_name)
+		id:              id
+		kind:            t.kind(id)
+		modifiers:       t.get_list_field_row(id, &slot_modifiers)
+		asterisk_token:  t.get_node_field_row(id, &slot_asterisk_token)
+		name:            t.get_node_field_row(id, &slot_name)
 		type_parameters: t.get_list_field_row(id, &slot_type_parameters)
-		parameters: t.get_list_field_row(id, &slot_parameters)
-		return_type: t.get_node_field_row(id, &slot_type)
-		full_signature: t.get_node_field_row(id, &slot_full_signature)
-		body: t.get_node_field_row(id, &slot_body)
+		parameters:      t.get_list_field_row(id, &slot_parameters)
+		return_type:     t.get_node_field_row(id, &slot_type)
+		full_signature:  t.get_node_field_row(id, &slot_full_signature)
+		body:            t.get_node_field_row(id, &slot_body)
 	}
 }
 
@@ -883,14 +876,14 @@ pub:
 
 pub fn (t &AstTree) as_arrow_function(id mem.NodeId) ArrowFunctionView {
 	return ArrowFunctionView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		type_parameters: t.get_list_field_row(id, &slot_type_parameters)
-		parameters: t.get_list_field_row(id, &slot_parameters)
-		return_type: t.get_node_field_row(id, &slot_type)
-		full_signature: t.get_node_field_row(id, &slot_full_signature)
+		id:                        id
+		modifiers:                 t.get_list_field_row(id, &slot_modifiers)
+		type_parameters:           t.get_list_field_row(id, &slot_type_parameters)
+		parameters:                t.get_list_field_row(id, &slot_parameters)
+		return_type:               t.get_node_field_row(id, &slot_type)
+		full_signature:            t.get_node_field_row(id, &slot_full_signature)
 		equals_greater_than_token: t.get_node_field_row(id, &slot_equals_greater_than_token)
-		body: t.get_node_field_row(id, &slot_body)
+		body:                      t.get_node_field_row(id, &slot_body)
 	}
 }
 
@@ -907,13 +900,13 @@ pub:
 
 pub fn (t &AstTree) as_class_decl(id mem.NodeId) ClassDeclView {
 	return ClassDeclView{
-		id: id
-		kind: t.kind(id)
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		name: t.get_node_field_row(id, &slot_name)
-		type_parameters: t.get_list_field_row(id, &slot_type_parameters)
+		id:               id
+		kind:             t.kind(id)
+		modifiers:        t.get_list_field_row(id, &slot_modifiers)
+		name:             t.get_node_field_row(id, &slot_name)
+		type_parameters:  t.get_list_field_row(id, &slot_type_parameters)
 		heritage_clauses: t.get_list_field_row(id, &slot_heritage_clauses)
-		members: t.get_list_field_row(id, &slot_members)
+		members:          t.get_list_field_row(id, &slot_members)
 	}
 }
 
@@ -929,12 +922,12 @@ pub:
 
 pub fn (t &AstTree) as_interface_decl(id mem.NodeId) InterfaceDeclView {
 	return InterfaceDeclView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		name: t.get_node_field_row(id, &slot_name)
-		type_parameters: t.get_list_field_row(id, &slot_type_parameters)
+		id:               id
+		modifiers:        t.get_list_field_row(id, &slot_modifiers)
+		name:             t.get_node_field_row(id, &slot_name)
+		type_parameters:  t.get_list_field_row(id, &slot_type_parameters)
 		heritage_clauses: t.get_list_field_row(id, &slot_heritage_clauses)
-		members: t.get_list_field_row(id, &slot_members)
+		members:          t.get_list_field_row(id, &slot_members)
 	}
 }
 
@@ -949,11 +942,11 @@ pub:
 
 pub fn (t &AstTree) as_type_alias_decl(id mem.NodeId) TypeAliasDeclView {
 	return TypeAliasDeclView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		name: t.get_node_field_row(id, &slot_name)
+		id:              id
+		modifiers:       t.get_list_field_row(id, &slot_modifiers)
+		name:            t.get_node_field_row(id, &slot_name)
 		type_parameters: t.get_list_field_row(id, &slot_type_parameters)
-		type_node: t.get_node_field_row(id, &slot_type)
+		type_node:       t.get_node_field_row(id, &slot_type)
 	}
 }
 
@@ -967,10 +960,10 @@ pub:
 
 pub fn (t &AstTree) as_enum_decl(id mem.NodeId) EnumDeclView {
 	return EnumDeclView{
-		id: id
+		id:        id
 		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		name: t.get_node_field_row(id, &slot_name)
-		members: t.get_list_field_row(id, &slot_members)
+		name:      t.get_node_field_row(id, &slot_name)
+		members:   t.get_list_field_row(id, &slot_members)
 	}
 }
 
@@ -985,11 +978,11 @@ pub:
 
 pub fn (t &AstTree) as_variable_decl(id mem.NodeId) VariableDeclView {
 	return VariableDeclView{
-		id: id
-		name: t.get_node_field_row(id, &slot_name)
+		id:                id
+		name:              t.get_node_field_row(id, &slot_name)
 		exclamation_token: t.get_node_field_row(id, &slot_exclamation_token)
-		type_node: t.get_node_field_row(id, &slot_type)
-		initializer: t.get_node_field_row(id, &slot_initializer)
+		type_node:         t.get_node_field_row(id, &slot_type)
+		initializer:       t.get_node_field_row(id, &slot_initializer)
 	}
 }
 
@@ -1002,8 +995,8 @@ pub:
 
 pub fn (t &AstTree) as_variable_decl_list(id mem.NodeId) VariableDeclListView {
 	return VariableDeclListView{
-		id: id
-		flags: t.flags(id)
+		id:           id
+		flags:        t.flags(id)
 		declarations: t.get_list_field_row(id, &slot_declarations)
 	}
 }
@@ -1021,13 +1014,13 @@ pub:
 
 pub fn (t &AstTree) as_parameter_decl(id mem.NodeId) ParameterDeclView {
 	return ParameterDeclView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
+		id:                id
+		modifiers:         t.get_list_field_row(id, &slot_modifiers)
 		dot_dot_dot_token: t.get_node_field_row(id, &slot_dot_dot_dot_token)
-		name: t.get_node_field_row(id, &slot_name)
-		question_token: t.get_node_field_row(id, &slot_question_token)
-		type_node: t.get_node_field_row(id, &slot_type)
-		initializer: t.get_node_field_row(id, &slot_initializer)
+		name:              t.get_node_field_row(id, &slot_name)
+		question_token:    t.get_node_field_row(id, &slot_question_token)
+		type_node:         t.get_node_field_row(id, &slot_type)
+		initializer:       t.get_node_field_row(id, &slot_initializer)
 	}
 }
 
@@ -1043,12 +1036,12 @@ pub:
 
 pub fn (t &AstTree) as_property_decl(id mem.NodeId) PropertyDeclView {
 	return PropertyDeclView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		name: t.get_node_field_row(id, &slot_name)
+		id:            id
+		modifiers:     t.get_list_field_row(id, &slot_modifiers)
+		name:          t.get_node_field_row(id, &slot_name)
 		postfix_token: t.get_node_field_row(id, &slot_postfix_token)
-		type_node: t.get_node_field_row(id, &slot_type)
-		initializer: t.get_node_field_row(id, &slot_initializer)
+		type_node:     t.get_node_field_row(id, &slot_type)
+		initializer:   t.get_node_field_row(id, &slot_initializer)
 	}
 }
 
@@ -1064,12 +1057,12 @@ pub:
 
 pub fn (t &AstTree) as_binary_expr(id mem.NodeId) BinaryExprView {
 	return BinaryExprView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		left: t.get_node_field_row(id, &slot_left)
+		id:             id
+		modifiers:      t.get_list_field_row(id, &slot_modifiers)
+		left:           t.get_node_field_row(id, &slot_left)
 		operator_token: t.get_node_field_row(id, &slot_operator_token)
-		type_node: t.get_node_field_row(id, &slot_type)
-		right: t.get_node_field_row(id, &slot_right)
+		type_node:      t.get_node_field_row(id, &slot_type)
+		right:          t.get_node_field_row(id, &slot_right)
 	}
 }
 
@@ -1084,11 +1077,11 @@ pub:
 
 pub fn (t &AstTree) as_call_expr(id mem.NodeId) CallExprView {
 	return CallExprView{
-		id: id
-		expression: t.get_node_field_row(id, &slot_expression)
+		id:                 id
+		expression:         t.get_node_field_row(id, &slot_expression)
 		question_dot_token: t.get_node_field_row(id, &slot_question_dot_token)
-		type_arguments: t.get_list_field_row(id, &slot_type_arguments)
-		arguments: t.get_list_field_row(id, &slot_arguments)
+		type_arguments:     t.get_list_field_row(id, &slot_type_arguments)
+		arguments:          t.get_list_field_row(id, &slot_arguments)
 	}
 }
 
@@ -1102,10 +1095,10 @@ pub:
 
 pub fn (t &AstTree) as_property_access_expr(id mem.NodeId) PropertyAccessExprView {
 	return PropertyAccessExprView{
-		id: id
-		expression: t.get_node_field_row(id, &slot_expression)
+		id:                 id
+		expression:         t.get_node_field_row(id, &slot_expression)
 		question_dot_token: t.get_node_field_row(id, &slot_question_dot_token)
-		name: t.get_node_field_row(id, &slot_name)
+		name:               t.get_node_field_row(id, &slot_name)
 	}
 }
 
@@ -1119,9 +1112,9 @@ pub:
 
 pub fn (t &AstTree) as_element_access_expr(id mem.NodeId) ElementAccessExprView {
 	return ElementAccessExprView{
-		id: id
-		expression: t.get_node_field_row(id, &slot_expression)
-		question_dot_token: t.get_node_field_row(id, &slot_question_dot_token)
+		id:                  id
+		expression:          t.get_node_field_row(id, &slot_expression)
+		question_dot_token:  t.get_node_field_row(id, &slot_question_dot_token)
 		argument_expression: t.get_node_field_row(id, &slot_argument_expression)
 	}
 }
@@ -1135,8 +1128,8 @@ pub:
 
 pub fn (t &AstTree) as_type_reference(id mem.NodeId) TypeReferenceView {
 	return TypeReferenceView{
-		id: id
-		type_name: t.get_node_field_row(id, &slot_type_name)
+		id:             id
+		type_name:      t.get_node_field_row(id, &slot_type_name)
 		type_arguments: t.get_list_field_row(id, &slot_type_arguments)
 	}
 }
@@ -1152,11 +1145,11 @@ pub:
 
 pub fn (t &AstTree) as_import_decl(id mem.NodeId) ImportDeclView {
 	return ImportDeclView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		import_clause: t.get_node_field_row(id, &slot_import_clause)
+		id:               id
+		modifiers:        t.get_list_field_row(id, &slot_modifiers)
+		import_clause:    t.get_node_field_row(id, &slot_import_clause)
 		module_specifier: t.get_node_field_row(id, &slot_module_specifier)
-		attributes: t.get_node_field_row(id, &slot_attributes)
+		attributes:       t.get_node_field_row(id, &slot_attributes)
 	}
 }
 
@@ -1171,9 +1164,9 @@ pub:
 pub fn (t &AstTree) as_import_clause(id mem.NodeId) ImportClauseView {
 	pm := t.get_field_row(id, &slot_phase_modifier)
 	return ImportClauseView{
-		id: id
+		id:             id
 		phase_modifier: unsafe { SyntaxKind(u16(pm)) }
-		name: t.get_node_field_row(id, &slot_name)
+		name:           t.get_node_field_row(id, &slot_name)
 		named_bindings: t.get_node_field_row(id, &slot_named_bindings)
 	}
 }
@@ -1190,12 +1183,12 @@ pub:
 
 pub fn (t &AstTree) as_export_decl(id mem.NodeId) ExportDeclView {
 	return ExportDeclView{
-		id: id
-		modifiers: t.get_list_field_row(id, &slot_modifiers)
-		is_type_only: t.has_bit(id, nb_is_type_only)
-		export_clause: t.get_node_field_row(id, &slot_export_clause)
+		id:               id
+		modifiers:        t.get_list_field_row(id, &slot_modifiers)
+		is_type_only:     t.has_bit(id, nb_is_type_only)
+		export_clause:    t.get_node_field_row(id, &slot_export_clause)
 		module_specifier: t.get_node_field_row(id, &slot_module_specifier)
-		attributes: t.get_node_field_row(id, &slot_attributes)
+		attributes:       t.get_node_field_row(id, &slot_attributes)
 	}
 }
 
@@ -1209,9 +1202,9 @@ pub:
 
 pub fn (t &AstTree) as_jsx_element(id mem.NodeId) JsxElementView {
 	return JsxElementView{
-		id: id
+		id:              id
 		opening_element: t.get_node_field_row(id, &slot_opening_element)
-		children: t.get_list_field_row(id, &slot_children)
+		children:        t.get_list_field_row(id, &slot_children)
 		closing_element: t.get_node_field_row(id, &slot_closing_element)
 	}
 }

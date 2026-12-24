@@ -38,7 +38,7 @@ fn (mut p Parser) parse_statement() mem.NodeId {
 	if !p.enter_depth() {
 		return p.parse_empty_statement()
 	}
-	if p.sc.has_preceding_jsdoc_comment() {
+	if _unlikely_(p.is_js() && p.sc.has_preceding_jsdoc_comment()) {
 		res := p.parse_statement_with_jsdoc()
 		p.exit_depth()
 		return res
@@ -1066,7 +1066,7 @@ fn parse_class_member_cb(mut p Parser) mem.NodeId {
 }
 
 fn (mut p Parser) parse_class_member() mem.NodeId {
-	if p.sc.has_preceding_jsdoc_comment() {
+	if _unlikely_(p.is_js() && p.sc.has_preceding_jsdoc_comment()) {
 		return p.parse_class_member_with_jsdoc()
 	}
 	return p.parse_class_member_inner()

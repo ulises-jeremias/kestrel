@@ -82,6 +82,9 @@ pub mut:
 	not_parenthesized_arrow   PosSet
 	not_type_arguments        PosSet
 	list_scratch              []mem.NodeId
+	jsdoc_ranges_scratch      []scanner.CommentRange
+	jsdoc_text_buf            []u8
+	jsdoc_trail_buf           []u8
 	parse_depth               int
 	cancel_token              &mem.CancelToken = unsafe { nil }
 	cancelled                 bool
@@ -292,9 +295,13 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	} else {
 		ast.LanguageVariant.standard
 	}
-	est_words := if source_text.len > 256 { (source_text.len * 15) >> 4 } else { 192 }
-	est_lists := if source_text.len > 768 { source_text.len / 44 } else { 16 }
-	est_list_nodes := if source_text.len > 768 { source_text.len / 26 } else { 32 }
+	est_words := if source_text.len > 256 {
+		source_text.len + (source_text.len >> 2)
+	} else {
+		256
+	}
+	est_lists := if source_text.len > 768 { source_text.len / 36 } else { 16 }
+	est_list_nodes := if source_text.len > 768 { source_text.len / 20 } else { 32 }
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
 	mut p := Parser{
 		sc:               scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
@@ -319,6 +326,26 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	}
 	p.flush_scanner_errors()
 	p.sc.free()
+	unsafe {
+		if p.list_scratch.cap > 0 {
+			p.list_scratch.free()
+		}
+		if p.jsdoc_ranges_scratch.cap > 0 {
+			p.jsdoc_ranges_scratch.free()
+		}
+		if p.jsdoc_text_buf.cap > 0 {
+			p.jsdoc_text_buf.free()
+		}
+		if p.jsdoc_trail_buf.cap > 0 {
+			p.jsdoc_trail_buf.free()
+		}
+		if p.not_parenthesized_arrow.slots.cap > 0 {
+			p.not_parenthesized_arrow.slots.free()
+		}
+		if p.not_type_arguments.slots.cap > 0 {
+			p.not_type_arguments.slots.free()
+		}
+	}
 	sf.freeze()
 	return sf
 }

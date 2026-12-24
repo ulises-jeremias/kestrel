@@ -6,28 +6,87 @@ import scanner
 
 // ── JSDoc Comment & Tag Parsing ───────────────────────────────────────────────
 
+@[direct_array_access]
+fn append_buf_range(mut dst []u8, src []u8, start int, end_pos int) {
+	if end_pos <= start || start < 0 || end_pos > src.len {
+		return
+	}
+	if dst.len > 0 {
+		dst << ` `
+	}
+	for i in start .. end_pos {
+		dst << src[i]
+	}
+}
+
+fn buf_to_owned_string(buf []u8) string {
+	if buf.len == 0 {
+		return ''
+	}
+	return buf.bytestr()
+}
+
 fn (mut p Parser) parse_preceding_jsdoc_comments() []mem.NodeId {
 	if !p.sc.has_preceding_jsdoc_comment() {
 		return []mem.NodeId{}
 	}
 	full_start := int(p.sc.token_full_start())
-	ranges := scanner.get_leading_comment_ranges(p.source_text, full_start)
-	if ranges.len == 0 {
+	scanner.collect_leading_comment_ranges(p.source_text, full_start, mut p.jsdoc_ranges_scratch)
+	if p.jsdoc_ranges_scratch.len == 0 {
 		return []mem.NodeId{}
 	}
-	mut jsdocs := []mem.NodeId{}
-	for cr in ranges {
+	mut small := [4]mem.NodeId{}
+	mut count := 0
+	scratch_base := p.list_scratch.len
+	// Copy matching JSDoc spans first, because parse_jsdoc_comment reuses scanner state
+	for i in 0 .. p.jsdoc_ranges_scratch.len {
+		cr := p.jsdoc_ranges_scratch[i]
 		if cr.kind == .multi_line_comment_trivia {
 			cstart := int(cr.pos)
 			cend := int(cr.end)
 			if cstart + 3 <= cend && p.source_text[cstart] == `/`
 				&& p.source_text[cstart + 1] == `*` && p.source_text[cstart + 2] == `*`
 				&& (cstart + 3 == cend || p.source_text[cstart + 3] != `/`) {
-				jsdocs << p.parse_jsdoc_comment(cstart, cend)
+				// Store packed span in p.list_scratch temporarily so jsdoc_ranges_scratch stays safe
+				p.list_scratch << mem.NodeId(cstart)
+				p.list_scratch << mem.NodeId(cend)
 			}
 		}
 	}
-	return jsdocs
+	span_end := p.list_scratch.len
+	if span_end == scratch_base {
+		return []mem.NodeId{}
+	}
+	mut idx := scratch_base
+	for idx < span_end {
+		cstart := int(p.list_scratch[idx])
+		cend := int(p.list_scratch[idx + 1])
+		idx += 2
+		jd := p.parse_jsdoc_comment(cstart, cend)
+		if count < 4 {
+			small[count] = jd
+		} else {
+			if count == 4 {
+				for k in 0 .. 4 {
+					p.list_scratch << small[k]
+				}
+			}
+			p.list_scratch << jd
+		}
+		count++
+	}
+	mut res := []mem.NodeId{len: count}
+	if count <= 4 {
+		for k in 0 .. count {
+			res[k] = small[k]
+		}
+	} else {
+		for k in 0 .. count {
+			res[k] = p.list_scratch[span_end + k]
+		}
+	}
+	p.list_scratch.trim(scratch_base)
+	return res
 }
 
 // parse_jsdoc_comment parses a JSDoc comment span [start..end) into a `.js_doc` AST node.
@@ -46,8 +105,10 @@ pub fn (mut p Parser) parse_jsdoc_comment(start int, end int) mem.NodeId {
 		p.next_jsdoc_token()
 	}
 
-	mut comment_parts := []string{}
-	mut tags := []mem.NodeId{}
+	p.jsdoc_text_buf.clear()
+	mut small_tags := [8]mem.NodeId{}
+	mut tag_count := 0
+	scratch_base := p.list_scratch.len
 
 	for p.token != .end_of_file {
 		// Detect end of comment '*/'
@@ -56,27 +117,46 @@ pub fn (mut p Parser) parse_jsdoc_comment(start int, end int) mem.NodeId {
 			break
 		}
 		if p.token == .at_token {
-			tags << p.parse_jsdoc_tag(end)
+			tag := p.parse_jsdoc_tag(end)
+			if tag_count < 8 {
+				small_tags[tag_count] = tag
+			} else {
+				if tag_count == 8 {
+					for k in 0 .. 8 {
+						p.list_scratch << small_tags[k]
+					}
+				}
+				p.list_scratch << tag
+			}
+			tag_count++
 			continue
 		}
 		if p.token != .new_line_trivia && p.token != .asterisk_token {
-			txt := p.sc.token_text()
-			if txt.len > 0 {
-				comment_parts << txt
+			ts := p.sc.token_start()
+			te := p.sc.token_end()
+			if te > ts {
+				append_buf_range(mut p.jsdoc_text_buf, p.sc.buf, ts, te)
 			}
 		}
 		p.next_jsdoc_token()
 	}
 
-	tag_list := if tags.len > 0 {
-		p.factory.new_node_list(tags, i32(start), i32(end))
-	} else {
+	tag_list := if tag_count == 0 {
 		mem.nil_node_list_id
+	} else if tag_count == 1 {
+		p.factory.new_node_list_1(small_tags[0], i32(start), i32(end))
+	} else if tag_count <= 8 {
+		p.factory.new_node_list_ptr(&small_tags[0], tag_count, i32(start), i32(end))
+	} else {
+		tl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], tag_count, i32(start),
+			i32(end))
+		p.list_scratch.trim(scratch_base)
+		tl
 	}
 	mut comment_nodes := mem.nil_node_list_id
-	if comment_parts.len > 0 {
+	if p.jsdoc_text_buf.len > 0 {
 		jtxt := p.factory.alloc(.jsdoc_text, ast.nb_none, ast.nf_jsdoc, i32(start), i32(end))
-		tidx := p.tree.add_text(comment_parts.join(' '))
+		tidx := p.tree.add_text(buf_to_owned_string(p.jsdoc_text_buf))
 		p.tree.set_field_row(jtxt, &ast.slot_comment_texts, tidx)
 		comment_nodes = p.factory.new_node_list_1(jtxt, i32(start), i32(end))
 	}
@@ -263,7 +343,7 @@ fn (mut p Parser) parse_jsdoc_type() mem.NodeId {
 
 fn (mut p Parser) parse_jsdoc_trailing_comment(comment_end int) mem.NodeListId {
 	pos := p.node_pos()
-	mut parts := []string{}
+	p.jsdoc_trail_buf.clear()
 	for p.token != .end_of_file && p.token != .at_token {
 		if p.token == .asterisk_token && p.sc.token_end() < comment_end
 			&& p.source_text[p.sc.token_end()] == `/` {
@@ -279,17 +359,19 @@ fn (mut p Parser) parse_jsdoc_trailing_comment(comment_end int) mem.NodeListId {
 			}
 			continue
 		}
-		txt := p.sc.token_text()
-		if txt.len > 0 {
-			parts << txt
+		ts := p.sc.token_start()
+		te := p.sc.token_end()
+		if te > ts {
+			append_buf_range(mut p.jsdoc_trail_buf, p.sc.buf, ts, te)
 		}
 		p.next_jsdoc_token()
 	}
-	if parts.len == 0 {
+	if p.jsdoc_trail_buf.len == 0 {
 		return mem.nil_node_list_id
 	}
 	jtxt := p.factory.alloc(.jsdoc_text, ast.nb_none, ast.nf_jsdoc, pos, pos)
-	p.tree.set_field_row(jtxt, &ast.slot_comment_texts, p.tree.add_text(parts.join(' ')))
+	p.tree.set_field_row(jtxt, &ast.slot_comment_texts,
+		p.tree.add_text(buf_to_owned_string(p.jsdoc_trail_buf)))
 	return p.factory.new_node_list_1(jtxt, pos, i32(p.sc.token_full_start()))
 }
 
@@ -372,20 +454,44 @@ fn (mut p Parser) parse_jsdoc_entity_name() mem.NodeId {
 
 fn (mut p Parser) parse_jsdoc_template_tag(pos i32, tag_name mem.NodeId, comment_end int) mem.NodeId {
 	constraint := p.parse_jsdoc_type_expression_if_present()
-	mut tparams := []mem.NodeId{}
+	mut small_tp := [4]mem.NodeId{}
+	mut tp_count := 0
+	scratch_base := p.list_scratch.len
 	tpos := p.node_pos()
 	for p.token == .identifier || ast.is_keyword_kind(p.token) {
 		tp_pos := p.node_pos()
 		tp_name := p.parse_jsdoc_tag_name()
-		tparams << p.finish_node(p.factory.new_type_parameter_declaration(mem.nil_node_list_id,
+		tp := p.finish_node(p.factory.new_type_parameter_declaration(mem.nil_node_list_id,
 			tp_name, mem.nil_node_id, mem.nil_node_id, tp_pos, tp_pos, ast.nf_jsdoc), tp_pos)
+		if tp_count < 4 {
+			small_tp[tp_count] = tp
+		} else {
+			if tp_count == 4 {
+				for k in 0 .. 4 {
+					p.list_scratch << small_tp[k]
+				}
+			}
+			p.list_scratch << tp
+		}
+		tp_count++
 		if p.token == .comma_token {
 			p.next_jsdoc_token()
 			continue
 		}
 		break
 	}
-	tp_list := p.factory.new_node_list(tparams, tpos, i32(p.sc.token_full_start()))
+	tp_end := i32(p.sc.token_full_start())
+	tp_list := if tp_count == 0 {
+		p.factory.new_empty_node_list(tpos, tp_end)
+	} else if tp_count == 1 {
+		p.factory.new_node_list_1(small_tp[0], tpos, tp_end)
+	} else if tp_count <= 4 {
+		p.factory.new_node_list_ptr(&small_tp[0], tp_count, tpos, tp_end)
+	} else {
+		tpl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], tp_count, tpos, tp_end)
+		p.list_scratch.trim(scratch_base)
+		tpl
+	}
 	comment := p.parse_jsdoc_trailing_comment(comment_end)
 	id := p.factory.alloc(.jsdoc_template_tag, ast.nb_none, ast.nf_jsdoc, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_tag_name, u32(tag_name))

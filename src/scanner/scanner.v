@@ -43,6 +43,7 @@ pub mut:
 	name_cache       mem.NameCache
 	on_error         ?ErrorCallback
 	state            ScannerState
+	scratch_u8       []u8
 }
 
 struct PooledNameCache {
@@ -284,6 +285,11 @@ pub fn (mut s Scanner) reset_state(pos int) {
 
 // free releases scanner-owned atom and name-cache resources back to the pool.
 pub fn (mut s Scanner) free() {
+	if s.scratch_u8.cap > 0 {
+		unsafe {
+			s.scratch_u8.free()
+		}
+	}
 	if s.owns_atoms {
 		s.name_cache.free()
 		if !isnil(s.atoms) {
@@ -371,12 +377,27 @@ pub fn (s &Scanner) token_full_start() int {
 }
 
 // token_value returns the decoded string value of the current identifier, literal, or keyword token.
-@[inline]
+@[direct_array_access; inline]
 pub fn (s &Scanner) token_value() string {
 	if s.state.token_value.len != 0 {
 		return s.state.token_value
 	}
 	if s.state.pos > s.state.token_start && s.state.pos <= s.end {
+		if s.state.token == .numeric_literal && s.state.pos - s.state.token_start == 1 {
+			match s.buf[s.state.token_start] {
+				`0` { return '0' }
+				`1` { return '1' }
+				`2` { return '2' }
+				`3` { return '3' }
+				`4` { return '4' }
+				`5` { return '5' }
+				`6` { return '6' }
+				`7` { return '7' }
+				`8` { return '8' }
+				`9` { return '9' }
+				else {}
+			}
+		}
 		if s.state.token == .identifier || s.state.token == .numeric_literal
 			|| ast.is_keyword_kind(s.state.token) {
 			return s.text[s.state.token_start..s.state.pos]
@@ -1479,12 +1500,16 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, jsx_attribute bool) {
 	s.state.token_flags |= ast.tok_has_escape
 	mut start := start_pos
-	mut out := []u8{cap: (first_hit - start) + 32}
+	s.scratch_u8.clear()
+	need := (first_hit - start) + 32
+	if s.scratch_u8.cap < need {
+		s.scratch_u8.ensure_cap(need)
+	}
 	for k in start .. first_hit {
-		out << s.buf[k]
+		s.scratch_u8 << s.buf[k]
 	}
 	s.state.pos = first_hit
-	s.scan_escape_sequence(mut out, false)
+	s.scan_escape_sequence(mut s.scratch_u8, false)
 	start = s.state.pos
 
 	for {
@@ -1495,9 +1520,9 @@ fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, j
 		}
 		if hit < 0 || hit >= s.end {
 			for k in start .. s.end {
-				out << s.buf[k]
+				s.scratch_u8 << s.buf[k]
 			}
-			s.state.token_value = out.bytestr()
+			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = s.end
 			s.state.token_flags |= ast.tok_unterminated
 			s.err_at_cur(1002) // Unterminated string literal.
@@ -1506,27 +1531,27 @@ fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, j
 		c := s.buf[hit]
 		if c == quote {
 			for k in start .. hit {
-				out << s.buf[k]
+				s.scratch_u8 << s.buf[k]
 			}
-			s.state.token_value = out.bytestr()
+			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = hit + 1
 			return
 		}
 		if c == `\n` || c == `\r` {
 			for k in start .. hit {
-				out << s.buf[k]
+				s.scratch_u8 << s.buf[k]
 			}
-			s.state.token_value = out.bytestr()
+			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = hit
 			s.state.token_flags |= ast.tok_unterminated
 			s.err_at_cur(1002)
 			return
 		}
 		for k in start .. hit {
-			out << s.buf[k]
+			s.scratch_u8 << s.buf[k]
 		}
 		s.state.pos = hit
-		s.scan_escape_sequence(mut out, false)
+		s.scan_escape_sequence(mut s.scratch_u8, false)
 		start = s.state.pos
 	}
 }
@@ -1782,12 +1807,16 @@ fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxK
 @[direct_array_access; noinline]
 fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged bool, start_pos int, first_hit int) ast.SyntaxKind {
 	mut start := start_pos
-	mut out := []u8{cap: (first_hit - start) + 32}
+	s.scratch_u8.clear()
+	need := (first_hit - start) + 32
+	if s.scratch_u8.cap < need {
+		s.scratch_u8.ensure_cap(need)
+	}
 	for k in start .. first_hit {
-		out << s.buf[k]
+		s.scratch_u8 << s.buf[k]
 	}
 	if s.buf[first_hit] == `\r` {
-		out << `\n`
+		s.scratch_u8 << `\n`
 		if first_hit + 1 < s.end && s.buf[first_hit + 1] == `\n` {
 			s.state.pos = first_hit + 2
 		} else {
@@ -1795,7 +1824,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		}
 	} else {
 		s.state.pos = first_hit
-		s.scan_escape_sequence(mut out, is_template_tagged(is_tagged))
+		s.scan_escape_sequence(mut s.scratch_u8, is_template_tagged(is_tagged))
 	}
 	start = s.state.pos
 
@@ -1803,9 +1832,9 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		hit := mem.find_any_byte4(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
 		if hit < 0 || hit >= s.end {
 			for k in start .. s.end {
-				out << s.buf[k]
+				s.scratch_u8 << s.buf[k]
 			}
-			s.state.token_value = out.bytestr()
+			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = s.end
 			s.state.token_flags |= ast.tok_unterminated
 			s.err_at_cur(1160) // Unterminated template literal.
@@ -1819,9 +1848,9 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		c := s.buf[hit]
 		if c == `\`` {
 			for k in start .. hit {
-				out << s.buf[k]
+				s.scratch_u8 << s.buf[k]
 			}
-			s.state.token_value = out.bytestr()
+			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = hit + 1
 			s.state.token = if started_with_backtick {
 				ast.SyntaxKind.no_substitution_template_literal
@@ -1833,9 +1862,9 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		if c == `$` {
 			if hit + 1 < s.end && s.buf[hit + 1] == `{` {
 				for k in start .. hit {
-					out << s.buf[k]
+					s.scratch_u8 << s.buf[k]
 				}
-				s.state.token_value = out.bytestr()
+				s.state.token_value = s.scratch_u8.bytestr()
 				s.state.pos = hit + 2
 				s.state.token = if started_with_backtick {
 					ast.SyntaxKind.template_head
@@ -1849,9 +1878,9 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		}
 		if c == `\r` {
 			for k in start .. hit {
-				out << s.buf[k]
+				s.scratch_u8 << s.buf[k]
 			}
-			out << `\n`
+			s.scratch_u8 << `\n`
 			if hit + 1 < s.end && s.buf[hit + 1] == `\n` {
 				s.state.pos = hit + 2
 			} else {
@@ -1862,10 +1891,10 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		}
 		// Backslash escape
 		for k in start .. hit {
-			out << s.buf[k]
+			s.scratch_u8 << s.buf[k]
 		}
 		s.state.pos = hit
-		s.scan_escape_sequence(mut out, is_template_tagged(is_tagged))
+		s.scan_escape_sequence(mut s.scratch_u8, is_template_tagged(is_tagged))
 		start = s.state.pos
 	}
 	return .no_substitution_template_literal
@@ -2480,6 +2509,14 @@ pub:
 @[direct_array_access]
 pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 	mut ranges := []CommentRange{}
+	collect_leading_comment_ranges(text, pos, mut ranges)
+	return ranges
+}
+
+// collect_leading_comment_ranges appends leading single-line and multi-line comment ranges starting at pos into out.
+@[direct_array_access]
+pub fn collect_leading_comment_ranges(text string, pos int, mut out []CommentRange) {
+	out.clear()
 	mut p := pos
 	n := text.len
 	buf := unsafe { text.str.vbytes(text.len) }
@@ -2496,7 +2533,7 @@ pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 				nl := mem.find_newline_swar(buf, p + 2)
 				cend := if nl < 0 { n } else { nl }
 				has_nl := nl >= 0
-				ranges << CommentRange{
+				out << CommentRange{
 					pos:                   i32(cstart)
 					end:                   i32(cend)
 					kind:                  .single_line_comment_trivia
@@ -2528,7 +2565,7 @@ pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 				if k < n && (buf[k] == `\n` || buf[k] == `\r`) {
 					has_nl = true
 				}
-				ranges << CommentRange{
+				out << CommentRange{
 					pos:                   i32(cstart)
 					end:                   i32(cend)
 					kind:                  .multi_line_comment_trivia
@@ -2540,5 +2577,4 @@ pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 		}
 		break
 	}
-	return ranges
 }

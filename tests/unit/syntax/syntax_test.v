@@ -729,3 +729,80 @@ fn test_wave9_parser_recovery_and_directives() {
 	}
 	sf4.free()
 }
+
+fn test_wave11_jsdoc_ts_skip_and_scratch_buffers() {
+	// 1. In .ts files, JSDoc AST cache allocation is skipped while scanner still detects @deprecated
+	ts_src := '/** @deprecated use bar instead */\nexport function foo(x: number): number { return x; }\n'
+	mut sf_ts := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'dep.ts'
+		path:      'dep.ts'
+	}, ts_src, .ts)
+	assert sf_ts.parse_diagnostics.len == 0
+	assert sf_ts.jsdoc_cache.len == 0
+	stmts := sf_ts.tree.list_slice(sf_ts.as_source_file().statements)
+	assert stmts.len == 1
+	assert (sf_ts.tree.flags(stmts[0]) & ast.nf_has_jsdoc) == 0
+	sf_ts.free()
+
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+	}
+	mut sc := scanner.new_scanner(ts_src, .standard, .es_next, atoms)
+	sc.scan()
+	assert (sc.token_flags() & ast.tok_preceding_jsdoc_with_deprecated) != 0
+	sc.free()
+
+	// 2. In .js files, multi-line JSDoc + @template + @param + @returns + @typedef parse cleanly via scratch buffers
+	js_src := '
+/**
+ * Summary line
+ * Second line
+ * @template T, U
+ * @param {T} a first arg
+ * @param {U} b second arg
+ * @returns {T}
+ */
+export function pair(a, b) {
+	return a;
+}
+/** @typedef {{ id: number }} User */
+export const ok = 1;
+'
+	mut sf_js := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'pair.js'
+		path:      'pair.js'
+	}, js_src, .js)
+	assert sf_js.parse_diagnostics.len == 0
+	assert sf_js.jsdoc_cache.len == 3
+	js_stmts := sf_js.tree.list_slice(sf_js.as_source_file().statements)
+	assert js_stmts.len == 2
+	assert (sf_js.tree.flags(js_stmts[0]) & ast.nf_has_jsdoc) != 0
+	js_docs_0 := sf_js.jsdoc_cache[u32(js_stmts[0])]
+	assert js_docs_0.len == 1
+	assert sf_js.kind(js_docs_0[0]) == .jsdoc
+	comment_nodes := sf_js.tree.list_slice(mem.NodeListId(sf_js.tree.get_field_row(js_docs_0[0],
+		&ast.slot_comment)))
+	assert comment_nodes.len == 1
+	comment_tidx := sf_js.tree.get_field_row(comment_nodes[0], &ast.slot_comment_texts)
+	assert sf_js.tree.texts[comment_tidx].contains('Summary line Second line')
+	js_docs_1 := sf_js.jsdoc_cache[u32(js_stmts[1])]
+	assert js_docs_1.len == 1
+	assert sf_js.kind(js_docs_1[0]) == .jsdoc
+	sf_js.free()
+
+	// 3. Single-digit numeric literal fast-return + escaped string/template + comment range scratch
+	lit_src := r'const a = 0 + 1 + 9; const s = "hi\n\u0021"; const t = `ok\t${a}`;'
+	mut sf_lit := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'lit.ts'
+		path:      'lit.ts'
+	}, lit_src, .ts)
+	assert sf_lit.parse_diagnostics.len == 0
+	sf_lit.free()
+
+	mut ranges := []scanner.CommentRange{}
+	scanner.collect_leading_comment_ranges('/* one */\n// two\nconst x = 1;', 0, mut ranges)
+	assert ranges.len == 2
+	assert ranges[0].kind == .multi_line_comment_trivia
+	assert ranges[1].kind == .single_line_comment_trivia
+}
