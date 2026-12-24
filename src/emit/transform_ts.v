@@ -5,23 +5,24 @@ import mem
 
 struct TsTransformer {
 pub mut:
-	ctx                     &EmitContext = unsafe { nil }
-	f                       EmitNodeFactory
-	resolver                EmitResolver
-	opts                    TransformOptions
-	verbatim_module_syntax  bool
-	preserve_const_enums    bool
-	current_namespace_name  string
+	ctx                    &EmitContext = unsafe { nil }
+	f                      EmitNodeFactory
+	resolver               EmitResolver
+	opts                   TransformOptions
+	verbatim_module_syntax bool
+	preserve_const_enums   bool
+	current_namespace_name string
 }
 
+// transform_typescript implements the emit transform typescript operation.
 pub fn transform_typescript(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, opts TransformOptions) mem.NodeId {
 	mut t := TsTransformer{
-		ctx: unsafe { ctx }
-		f: new_emit_node_factory(ctx)
-		resolver: resolver
-		opts: opts
+		ctx:                    unsafe { ctx }
+		f:                      new_emit_node_factory(ctx)
+		resolver:               resolver
+		opts:                   opts
 		verbatim_module_syntax: opts.compiler_options.verbatim_module_syntax.is_true()
-		preserve_const_enums: opts.compiler_options.should_preserve_const_enums()
+		preserve_const_enums:   opts.compiler_options.should_preserve_const_enums()
 	}
 	return t.visit_source_file(root)
 }
@@ -831,7 +832,7 @@ fn (mut t TsTransformer) lower_enum_declaration(node mem.NodeId, ns_name string)
 	mut out := []mem.NodeId{}
 	// `var E;` or `export var E;` (unless inside namespace, where `var E;` + `NS.E = E`)
 	mut var_mods := mem.empty_node_list_id
-	if is_exported && ns_name.len == 0 {
+	if is_exported && ns_name == '' {
 		var_mods = t.f.new_modifier_list([t.f.new_token(.export_keyword)])
 	}
 	vdecl := t.f.new_variable_declaration(name_node, mem.nil_node_id, mem.nil_node_id,
@@ -908,13 +909,13 @@ fn (mut t TsTransformer) lower_enum_declaration(node mem.NodeId, ns_name string)
 		mem.nil_node_id, mem.nil_node_id, mem.nil_node_id)
 	fn_expr := t.f.new_function_expression(mem.nil_node_list_id, mem.nil_node_id, mem.nil_node_id,
 		mem.nil_node_list_id, t.f.new_node_list([param]), mem.nil_node_id, t.f.new_block(t.f.new_node_list(body_stmts),
-		true))
+			true))
 	paren_fn := t.f.new_parenthesized_expression(fn_expr)
 
 	// Argument: `E || (E = {})` or `(E = NS.E || (NS.E = {}))`
 	obj_empty := t.f.new_object_literal_expression(mem.empty_node_list_id, false)
 	mut iife_arg := mem.nil_node_id
-	if ns_name.len > 0 && is_exported {
+	if ns_name != '' && is_exported {
 		ns_prop := t.f.new_property_access_str(t.f.new_identifier(ns_name), ename)
 		ns_init := t.f.new_parenthesized_expression(t.f.new_assignment(ns_prop, obj_empty))
 		ns_or := t.f.new_binary_expression(ns_prop, .bar_bar_token, ns_init)
@@ -945,7 +946,7 @@ fn (mut t TsTransformer) lower_module_declaration(node mem.NodeId, parent_ns str
 		return []mem.NodeId{}
 	}
 	ns_name := t.ctx.text_of(name_node)
-	is_exported := t.ctx.has_modifier(node, ast.mf_export) || parent_ns.len > 0 && (t.ctx.flags(node) & ast.nf_nested_namespace) != 0
+	is_exported := t.ctx.has_modifier(node, ast.mf_export) || parent_ns != '' && (t.ctx.flags(node) & ast.nf_nested_namespace) != 0
 
 	mut inner_stmts := []mem.NodeId{}
 	bk := t.ctx.kind(body)
@@ -1004,7 +1005,7 @@ fn (mut t TsTransformer) lower_module_declaration(node mem.NodeId, parent_ns str
 
 	mut out := []mem.NodeId{}
 	mut var_mods := mem.empty_node_list_id
-	if is_exported && parent_ns.len == 0 {
+	if is_exported && parent_ns == '' {
 		var_mods = t.f.new_modifier_list([t.f.new_token(.export_keyword)])
 	}
 	vdecl := t.f.new_variable_declaration(name_node, mem.nil_node_id, mem.nil_node_id,
@@ -1016,12 +1017,12 @@ fn (mut t TsTransformer) lower_module_declaration(node mem.NodeId, parent_ns str
 		mem.nil_node_id, mem.nil_node_id, mem.nil_node_id)
 	fn_expr := t.f.new_function_expression(mem.nil_node_list_id, mem.nil_node_id, mem.nil_node_id,
 		mem.nil_node_list_id, t.f.new_node_list([param]), mem.nil_node_id, t.f.new_block(t.f.new_node_list(inner_stmts),
-		true))
+			true))
 	paren_fn := t.f.new_parenthesized_expression(fn_expr)
 
 	obj_empty := t.f.new_object_literal_expression(mem.empty_node_list_id, false)
 	mut iife_arg := mem.nil_node_id
-	if parent_ns.len > 0 {
+	if parent_ns != '' {
 		ns_prop := t.f.new_property_access_str(t.f.new_identifier(parent_ns), ns_name)
 		ns_init := t.f.new_parenthesized_expression(t.f.new_assignment(ns_prop, obj_empty))
 		ns_or := t.f.new_binary_expression(ns_prop, .bar_bar_token, ns_init)

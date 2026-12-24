@@ -24,6 +24,7 @@ pub mut:
 	has_bom        bool
 }
 
+// new_emit_text_writer implements the emit new emit text writer operation.
 pub fn new_emit_text_writer(new_line tsmod.NewLineKind, bom bool) EmitTextWriter {
 	nl := if new_line == .crlf { '\r\n' } else { '\n' }
 	mut sb := strings.new_builder(1024)
@@ -33,17 +34,19 @@ pub fn new_emit_text_writer(new_line tsmod.NewLineKind, bom bool) EmitTextWriter
 		sb.write_u8(0xbf)
 	}
 	return EmitTextWriter{
-		buf: sb
+		buf:          sb
 		new_line_str: nl
-		has_bom: bom
+		has_bom:      bom
 	}
 }
 
+// increase_indent implements the emit increase indent operation.
 @[inline]
 pub fn (mut w EmitTextWriter) increase_indent() {
 	w.indent_level++
 }
 
+// decrease_indent implements the emit decrease indent operation.
 @[inline]
 pub fn (mut w EmitTextWriter) decrease_indent() {
 	if w.indent_level > 0 {
@@ -62,6 +65,7 @@ fn (mut w EmitTextWriter) flush_indent() {
 	}
 }
 
+// write_raw_byte implements the emit write raw byte operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_raw_byte(b u8) {
 	w.flush_indent()
@@ -75,8 +79,9 @@ pub fn (mut w EmitTextWriter) write_raw_byte(b u8) {
 	}
 }
 
+// write implements the emit write operation.
 pub fn (mut w EmitTextWriter) write(s string) {
-	if s.len == 0 {
+	if s == '' {
 		return
 	}
 	w.flush_indent()
@@ -110,16 +115,19 @@ pub fn (mut w EmitTextWriter) write(s string) {
 	}
 }
 
+// write_punct implements the emit write punct operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_punct(s string) {
 	w.write(s)
 }
 
+// write_keyword implements the emit write keyword operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_keyword(s string) {
 	w.write(s)
 }
 
+// write_space implements the emit write space operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_space() {
 	w.flush_indent()
@@ -127,6 +135,7 @@ pub fn (mut w EmitTextWriter) write_space() {
 	w.utf16_col++
 }
 
+// write_line implements the emit write line operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_line() {
 	w.pending_indent = false
@@ -136,17 +145,20 @@ pub fn (mut w EmitTextWriter) write_line() {
 	w.pending_indent = true
 }
 
+// write_line_if_needed implements the emit write line if needed operation.
 pub fn (mut w EmitTextWriter) write_line_if_needed() {
 	if w.utf16_col > 0 || (w.line > 0 && !w.pending_indent) {
 		w.write_line()
 	}
 }
 
+// is_at_start_of_line implements the emit is at start of line operation.
 @[inline]
 pub fn (w &EmitTextWriter) is_at_start_of_line() bool {
 	return w.pending_indent || (w.line == 0 && w.utf16_col == 0)
 }
 
+// text implements the emit text operation.
 pub fn (mut w EmitTextWriter) text() string {
 	return w.buf.str()
 }
@@ -170,6 +182,7 @@ pub mut:
 	source_map_url   string
 }
 
+// new_printer implements the emit new printer operation.
 pub fn new_printer(ctx &EmitContext, opts PrinterOptions, sm_file string, sm_source_dir string, is_dts bool) Printer {
 	mut src_text := ''
 	mut lm := diag.LineMap{}
@@ -198,19 +211,20 @@ pub fn new_printer(ctx &EmitContext, opts PrinterOptions, sm_file string, sm_sou
 		}
 	}
 	return Printer{
-		ctx: unsafe { ctx }
-		options: opts
-		writer: new_emit_text_writer(opts.new_line, opts.write_byte_order_mark)
-		sm: sm
-		has_sm: enable_sm && sm_idx != source_index_not_set
-		sm_source_index: sm_idx
-		src_text: src_text
-		src_line_map: lm
+		ctx:              unsafe { ctx }
+		options:          opts
+		writer:           new_emit_text_writer(opts.new_line, opts.write_byte_order_mark)
+		sm:               sm
+		has_sm:           enable_sm && sm_idx != source_index_not_set
+		sm_source_index:  sm_idx
+		src_text:         src_text
+		src_line_map:     lm
 		emitted_comments: map[i32]bool{}
-		is_dts: is_dts
+		is_dts:           is_dts
 	}
 }
 
+// print_file implements the emit print file operation.
 pub fn (mut p Printer) print_file(root mem.NodeId) string {
 	if root == mem.nil_node_id {
 		return ''
@@ -240,7 +254,7 @@ fn (mut p Printer) record_named_source_pos(src_pos i32, name string) {
 	}
 	p.writer.flush_indent()
 	sline, scol := p.src_line_map.line_and_utf16_column(p.src_text, int(src_pos))
-	if name.len > 0 {
+	if name != '' {
 		nidx := p.sm.add_name(name)
 		p.sm.add_named_source_mapping(p.writer.line, p.writer.utf16_col, p.sm_source_index,
 			sline, scol, nidx) or {}
@@ -1347,15 +1361,9 @@ fn (mut p Printer) emit_template_part(node mem.NodeId, k ast.SyntaxKind) {
 		.template_head {
 			p.writer.write('`')
 			p.writer.write(txt)
-			p.writer.write('${')
-		}
-		.template_middle {
-			p.writer.write('}')
+			p.writer.write(')\n\t\t}\n\t\t.template_middle {\n\t\t\tp.writer.write(')
 			p.writer.write(txt)
-			p.writer.write('${')
-		}
-		.template_tail {
-			p.writer.write('}')
+			p.writer.write(')\n\t\t}\n\t\t.template_tail {\n\t\t\tp.writer.write(')
 			p.writer.write(txt)
 			p.writer.write('`')
 		}

@@ -10,7 +10,7 @@ import src.parser
 fn parse_and_freeze(file_name string, src string, sk ast.ScriptKind) ast.SourceFileData {
 	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: file_name
-		path: file_name
+		path:      file_name
 	}, src, sk)
 	sf.freeze()
 	return sf
@@ -62,9 +62,9 @@ fn (r &MockConstEnumResolver) get_constant_value(node mem.NodeId) emit.ConstantV
 		prop := r.inner.ctx.name_of(node)
 		if r.inner.ctx.text_of(base) == 'Flags' && r.inner.ctx.text_of(prop) == 'Read' {
 			return emit.ConstantValue{
-				kind: .number_val
+				kind:    .number_val
 				num_val: 1
-				raw: '1'
+				raw:     '1'
 			}
 		}
 	}
@@ -248,7 +248,7 @@ export function App(props: Props) {
 
 	// 1. react (classic)
 	opts_classic := tsmod.CompilerOptions{
-		jsx: .react
+		jsx:    .react
 		target: .es2022
 		module: .esnext
 	}
@@ -261,10 +261,10 @@ export function App(props: Props) {
 
 	// 2. react-jsx (automatic runtime)
 	opts_auto := tsmod.CompilerOptions{
-		jsx: .react_jsx
+		jsx:               .react_jsx
 		jsx_import_source: 'preact'
-		target: .es2022
-		module: .esnext
+		target:            .es2022
+		module:            .esnext
 	}
 	js_auto := emit.emit_source_file_syntax_only(&sf, &opts_auto).emitted_files[0].text
 	assert js_auto.contains('from "preact/jsx-runtime";')
@@ -275,7 +275,7 @@ export function App(props: Props) {
 
 	// 3. preserve -> .jsx extension
 	opts_pres := tsmod.CompilerOptions{
-		jsx: .preserve
+		jsx:    .preserve
 		target: .esnext
 		module: .esnext
 	}
@@ -301,9 +301,9 @@ export default 123;
 
 	// CommonJS
 	opts_cjs := tsmod.CompilerOptions{
-		module: .commonjs
-		target: .es2022
-		es_module_interop: .ts_true
+		module:                             .commonjs
+		target:                             .es2022
+		es_module_interop:                  .ts_true
 		rewrite_relative_import_extensions: .ts_true
 	}
 	cjs := emit.emit_source_file_syntax_only(&sf, &opts_cjs).emitted_files[0].text
@@ -319,8 +319,8 @@ export default 123;
 
 	// ESM with rewriteRelativeImportExtensions
 	opts_esm := tsmod.CompilerOptions{
-		module: .esnext
-		target: .es2022
+		module:                             .esnext
+		target:                             .es2022
 		rewrite_relative_import_extensions: .ts_true
 	}
 	esm := emit.emit_source_file_syntax_only(&sf, &opts_esm).emitted_files[0].text
@@ -363,8 +363,8 @@ async function load(obj: any) {
 	}
 
 	opts_es5 := tsmod.CompilerOptions{
-		target: .es5
-		module: .es2015
+		target:                  .es5
+		module:                  .es2015
 		experimental_decorators: .ts_true
 	}
 	js := emit.emit_source_file_syntax_only(&sf, &opts_es5).emitted_files[0].text
@@ -399,14 +399,14 @@ export class Box {
 	}
 
 	opts := tsmod.CompilerOptions{
-		declaration: .ts_true
-		declaration_map: .ts_true
-		source_map: .ts_true
-		inline_sources: .ts_true
-		strip_internal: .ts_true
+		declaration:           .ts_true
+		declaration_map:       .ts_true
+		source_map:            .ts_true
+		inline_sources:        .ts_true
+		strip_internal:        .ts_true
 		isolated_declarations: .ts_true
-		out_dir: '/proj/dist'
-		root_dir: '/proj/src'
+		out_dir:               '/proj/dist'
+		root_dir:              '/proj/src'
 	}
 	res := emit.emit_file(&sf, &opts, none, .all, '/proj/src')
 	assert !res.emit_skipped
@@ -451,10 +451,10 @@ export class Holder { constructor(public item: Item) {} }
 	}
 
 	opts := tsmod.CompilerOptions{
-		target: .es2020
-		module: .commonjs
+		target:      .es2020
+		module:      .commonjs
 		declaration: .ts_true
-		source_map: .ts_true
+		source_map:  .ts_true
 	}
 
 	mut threads := []thread emit.EmitResult{cap: 8}
@@ -486,14 +486,14 @@ fn test_inline_sourcemap_map_root_dmts_dcts_and_es5_for_of_spread() {
 		sf_mts.free()
 	}
 	opts_mts := tsmod.CompilerOptions{
-		target: .es5
-		module: .nodenext
-		declaration: .ts_true
+		target:            .es5
+		module:            .nodenext
+		declaration:       .ts_true
 		inline_source_map: .ts_true
-		inline_sources: .ts_true
-		source_root: 'src://'
-		out_dir: '/proj/dist'
-		root_dir: '/proj/src'
+		inline_sources:    .ts_true
+		source_root:       'src://'
+		out_dir:           '/proj/dist'
+		root_dir:          '/proj/src'
 	}
 	res_mts := emit.emit_file(&sf_mts, &opts_mts, none, .all, '/proj/src')
 	assert res_mts.paths.js_file_path == '/proj/dist/mod.mjs'
@@ -515,13 +515,13 @@ fn test_inline_sourcemap_map_root_dmts_dcts_and_es5_for_of_spread() {
 		sf_cts.free()
 	}
 	opts_cts := tsmod.CompilerOptions{
-		module: .nodenext
-		declaration: .ts_true
+		module:               .nodenext
+		declaration:          .ts_true
 		preserve_const_enums: .ts_true
-		source_map: .ts_true
-		map_root: 'https://maps.example.com'
-		out_dir: '/proj/dist'
-		root_dir: '/proj/src'
+		source_map:           .ts_true
+		map_root:             'https://maps.example.com'
+		out_dir:              '/proj/dist'
+		root_dir:             '/proj/src'
 	}
 	res_cts := emit.emit_file(&sf_cts, &opts_cts, none, .all, '/proj/src')
 	assert res_cts.paths.js_file_path == '/proj/dist/cfg.cjs'
@@ -570,7 +570,7 @@ fn test_buildinfo_and_no_emit_and_emit_declaration_only() {
 	assert emit.emit_source_file_syntax_only(&sf, &no_emit_opts).emit_skipped
 
 	dts_only_opts := tsmod.CompilerOptions{
-		declaration: .ts_true
+		declaration:           .ts_true
 		emit_declaration_only: .ts_true
 	}
 	res_dts := emit.emit_source_file_syntax_only(&sf, &dts_only_opts)
@@ -582,14 +582,14 @@ fn test_buildinfo_and_no_emit_and_emit_declaration_only() {
 	bi := emit.BuildInfo{
 		version: emit.kestrel_compiler_version
 		program: emit.BuildInfoProgram{
-			file_names: ['only.ts']
-			file_infos: [
+			file_names:              ['only.ts']
+			file_infos:              [
 				emit.BuildInfoFileInfo{
-					version: emit.compute_content_hash('export const k: number = 1;')
+					version:   emit.compute_content_hash('export const k: number = 1;')
 					signature: emit.compute_content_hash('export declare const k: number;')
 				},
 			]
-			root: [emit.BuildInfoRoot{
+			root:                    [emit.BuildInfoRoot{
 				start: 1
 			}]
 			latest_changed_dts_file: 'only.d.ts'
@@ -601,7 +601,7 @@ fn test_buildinfo_and_no_emit_and_emit_declaration_only() {
 }
 
 fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
-	src_a := "export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n"
+	src_a := 'export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n'
 	mut sf_a := parse_and_freeze('/proj_p2/a.ts', src_a, .ts)
 	defer {
 		sf_a.free()
@@ -610,12 +610,12 @@ fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
 	// 1. With sourceMap + declarationMap: NO trailing newline after //# sourceMappingURL=
 	//    and SourceMap JSON omits empty sourceRoot and has empty names array.
 	opts_map := tsmod.CompilerOptions{
-		target: .es2015
-		module: .nodenext
-		out_dir: '/proj_p2/out'
-		root_dir: '/proj_p2'
-		source_map: .ts_true
-		declaration: .ts_true
+		target:          .es2015
+		module:          .nodenext
+		out_dir:         '/proj_p2/out'
+		root_dir:        '/proj_p2'
+		source_map:      .ts_true
+		declaration:     .ts_true
 		declaration_map: .ts_true
 	}
 	res_a := emit.emit_file(&sf_a, &opts_map, none, .all, '/proj_p2')
@@ -646,9 +646,9 @@ fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
 
 	// 2. Without sourceMap: output ends with trailing newline
 	opts_nomap := tsmod.CompilerOptions{
-		target: .es2015
-		module: .nodenext
-		out_dir: '/proj_p2/out'
+		target:   .es2015
+		module:   .nodenext
+		out_dir:  '/proj_p2/out'
 		root_dir: '/proj_p2'
 	}
 	res_nomap := emit.emit_file(&sf_a, &opts_nomap, none, .all, '/proj_p2')
@@ -672,7 +672,7 @@ fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
 	}
 	assert js_b.contains('require("./a")')
 	assert !dts_b.contains('import ')
-	assert dts_b == "export declare const n: number;\n//# sourceMappingURL=b.d.ts.map"
+	assert dts_b == 'export declare const n: number;\n//# sourceMappingURL=b.d.ts.map'
 
 	// When Box is referenced in an exported signature, keep Box and drop unused wrap
 	src_c := "import { wrap, Box } from './a';\nexport const boxed: Box<number> = wrap(42);\n"
@@ -682,7 +682,7 @@ fn test_p2_sourcemap_trailer_nodenext_and_dts_import_elision() {
 	}
 	res_c := emit.emit_file(&sf_c, &opts_map, none, .dts, '/proj_p2')
 	assert res_c.emitted_files.any(it.file_name == '/proj_p2/out/c.d.ts'
-		&& it.text.contains('import { Box } from \'./a\';') && !it.text.contains('wrap'))
+		&& it.text.contains("import { Box } from './a';") && !it.text.contains('wrap'))
 
 	// 4. Nearest package.json with "type": "module" switches .ts under nodenext to ESM
 	tmp_dir := os.join_path(os.temp_dir(), 'kestrel_p2_esm_pkg_${os.getpid()}')
@@ -711,12 +711,12 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 		sf_add.free()
 	}
 	opts_esm := tsmod.CompilerOptions{
-		target: .es2022
-		module: .esnext
+		target:      .es2022
+		module:      .esnext
 		declaration: .ts_true
-		source_map: .ts_true
-		out_dir: '/proj_w2/dist'
-		root_dir: '/proj_w2'
+		source_map:  .ts_true
+		out_dir:     '/proj_w2/dist'
+		root_dir:    '/proj_w2'
 	}
 	res_add := emit.emit_file(&sf_add, &opts_esm, none, .all, '/proj_w2')
 	mut add_map := ''
@@ -728,7 +728,7 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 	assert add_map == '{"version":3,"file":"a.js","sources":["../../src/a.ts"],"names":[],"mappings":"AAAA,MAAM,UAAU,GAAG,CAAC,CAAS,EAAE,CAAS,IAAY,OAAO,CAAC,GAAG,CAAC,CAAC,CAAC,CAAC"}'
 
 	// 2. CJS exported function + .d.ts variable declaration VLQ mapping parity (`matrix-0-*`)
-	src_a := "export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n"
+	src_a := 'export interface Box<T> { value: T }\nexport function wrap<T>(x: T): Box<T> { return { value: x }; }\n'
 	mut sf_a := parse_and_freeze('/proj_w2/a.ts', src_a, .ts)
 	defer {
 		sf_a.free()
@@ -739,13 +739,13 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 		sf_b.free()
 	}
 	opts_cjs := tsmod.CompilerOptions{
-		target: .es2015
-		module: .nodenext
-		declaration: .ts_true
+		target:          .es2015
+		module:          .nodenext
+		declaration:     .ts_true
 		declaration_map: .ts_true
-		source_map: .ts_true
-		out_dir: '/proj_w2/out'
-		root_dir: '/proj_w2'
+		source_map:      .ts_true
+		out_dir:         '/proj_w2/out'
+		root_dir:        '/proj_w2'
 	}
 	res_a := emit.emit_file(&sf_a, &opts_cjs, none, .all, '/proj_w2')
 	mut a_js_map := ''
@@ -777,14 +777,14 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 	h := emit.compute_content_hash('export const x = 1;')
 	assert h.len == 32
 	opts_bi := tsmod.CompilerOptions{
-		target: .es2015
-		module: .nodenext
-		strict: .ts_true
-		declaration: .ts_true
-		declaration_map: .ts_true
-		incremental: .ts_true
-		no_emit: .ts_true
-		out_dir: './out'
+		target:             .es2015
+		module:             .nodenext
+		strict:             .ts_true
+		declaration:        .ts_true
+		declaration_map:    .ts_true
+		incremental:        .ts_true
+		no_emit:            .ts_true
+		out_dir:            './out'
 		ts_build_info_file: './out/b.tsbuildinfo'
 	}
 	opt_map := emit.compiler_options_to_build_info_map(&opts_bi)
@@ -797,10 +797,10 @@ fn test_wave2_sourcemap_vlq_and_buildinfo_ts7_parity() {
 		program: emit.BuildInfoProgram{
 			file_names: ['../a.ts']
 			file_infos: [emit.BuildInfoFileInfo{
-				version: h
+				version:   h
 				signature: h
 			}]
-			options: opt_map
+			options:    opt_map
 		}
 	}
 	flat_json := bi.to_json()
@@ -860,23 +860,23 @@ fn test_wave5_buildinfo_module_detection_and_decorator_metadata() {
 			file_names: ['lib.es5.d.ts', 'a.ts']
 			file_infos: [
 				emit.BuildInfoFileInfo{
-					version: h
-					signature: h
+					version:              h
+					signature:            h
 					affects_global_scope: true
-					implied_node_format: .commonjs
+					implied_node_format:  .commonjs
 				},
 				emit.BuildInfoFileInfo{
-					version: h
-					signature: h
+					version:             h
+					signature:           h
 					implied_node_format: .commonjs
 				},
 			]
-			options: emit.compiler_options_to_build_info_map(&tsmod.CompilerOptions{
-				target: .es2020
-				module: .commonjs
+			options:    emit.compiler_options_to_build_info_map(&tsmod.CompilerOptions{
+				target:                  .es2020
+				module:                  .commonjs
 				experimental_decorators: .ts_true
 				emit_decorator_metadata: .ts_true
-				always_strict: .ts_true
+				always_strict:           .ts_true
 			})
 		}
 	}
@@ -893,8 +893,8 @@ fn test_wave5_buildinfo_module_detection_and_decorator_metadata() {
 		sf_script.free()
 	}
 	res_force_esm := emit.emit_source_file_syntax_only(&sf_script, &tsmod.CompilerOptions{
-		module: .esnext
-		declaration: .ts_true
+		module:           .esnext
+		declaration:      .ts_true
 		module_detection: .force
 	})
 	mut js_force := ''
@@ -910,7 +910,7 @@ fn test_wave5_buildinfo_module_detection_and_decorator_metadata() {
 	assert dts_force.contains('export { };')
 
 	res_force_cjs := emit.emit_source_file_syntax_only(&sf_script, &tsmod.CompilerOptions{
-		module: .commonjs
+		module:           .commonjs
 		module_detection: .force
 	})
 	assert res_force_cjs.emitted_files[0].text.contains('Object.defineProperty(exports, "__esModule", { value: true });')
@@ -931,7 +931,7 @@ class Service {
 		sf_dec.free()
 	}
 	res_dec := emit.emit_source_file_syntax_only(&sf_dec, &tsmod.CompilerOptions{
-		target: .es2015
+		target:                  .es2015
 		experimental_decorators: .ts_true
 		emit_decorator_metadata: .ts_true
 	})
@@ -951,7 +951,7 @@ fn test_wave5b_import_type_multiline_literal_and_buildinfo_conditions() {
 		program: emit.BuildInfoProgram{
 			options: emit.compiler_options_to_build_info_map(&tsmod.CompilerOptions{
 				allow_arbitrary_extensions: .ts_true
-				custom_conditions: []string{}
+				custom_conditions:          []string{}
 			})
 		}
 	}
@@ -1020,62 +1020,62 @@ fn test_xxh3_128_content_hash_vectors() {
 
 fn test_buildinfo_message_key_options_and_signatures_parity() {
 	opts := tsmod.CompilerOptions{
-		allow_js: .ts_true
-		composite: .ts_true
-		declaration: .ts_true
-		emit_declaration_only: .ts_true
-		deduplicate_packages: .ts_false
-		isolated_modules: .ts_false
-		preserve_const_enums: .ts_true
-		jsx: .react
-		jsx_factory: 'A.create'
-		jsx_fragment_factory: 'A.Fragment'
-		module: .esnext
-		module_resolution: .bundler
-		module_detection: .legacy
-		out_dir: './'
-		root_dir: '..'
-		strict: .ts_true
+		allow_js:                       .ts_true
+		composite:                      .ts_true
+		declaration:                    .ts_true
+		emit_declaration_only:          .ts_true
+		deduplicate_packages:           .ts_false
+		isolated_modules:               .ts_false
+		preserve_const_enums:           .ts_true
+		jsx:                            .react
+		jsx_factory:                    'A.create'
+		jsx_fragment_factory:           'A.Fragment'
+		module:                         .esnext
+		module_resolution:              .bundler
+		module_detection:               .legacy
+		out_dir:                        './'
+		root_dir:                       '..'
+		strict:                         .ts_true
 		strict_property_initialization: .ts_false
-		target: .es2020
+		target:                         .es2020
 	}
 	info := emit.BuildInfo{
 		version: emit.kestrel_compiler_version
 		program: emit.BuildInfoProgram{
-			file_names: ['../a.ts']
-			file_infos: [emit.BuildInfoFileInfo{
-				version: emit.compute_content_hash('export const n: string = 1;')
-				signature: emit.compute_content_hash('export declare const n: string;')
+			file_names:                    ['../a.ts']
+			file_infos:                    [emit.BuildInfoFileInfo{
+				version:             emit.compute_content_hash('export const n: string = 1;')
+				signature:           emit.compute_content_hash('export declare const n: string;')
 				implied_node_format: .esnext
 			}]
-			root: [emit.BuildInfoRoot{
+			root:                          [emit.BuildInfoRoot{
 				start: 1
 			}]
-			options: emit.compiler_options_to_build_info_map(&opts)
+			options:                       emit.compiler_options_to_build_info_map(&opts)
 			semantic_diagnostics_per_file: [
 				emit.BuildInfoSemanticDiagnostic{
 					diagnostics: emit.BuildInfoDiagnosticsOfFile{
-						file_id: 1
+						file_id:     1
 						diagnostics: [
 							emit.BuildInfoDiagnostic{
-								pos: 13
-								end: 14
-								code: 2322
-								category: 1
+								pos:          13
+								end:          14
+								code:         2322
+								category:     1
 								message_text: "Type 'number' is not assignable to type 'string'."
 							},
 						]
 					}
 				},
 			]
-			emit_signatures: [
+			emit_signatures:               [
 				emit.BuildInfoEmitSignature{
-					file_id: 1
+					file_id:                 1
 					differs_only_in_dts_map: true
 				},
 				emit.BuildInfoEmitSignature{
-					file_id: 2
-					signature: 'sig_opt'
+					file_id:            2
+					signature:          'sig_opt'
 					differs_in_options: true
 				},
 			]
@@ -1116,9 +1116,9 @@ fn test_printer_and_es_decorator_wave7_parity() {
 		sf_exp.free()
 	}
 	opts_dts := tsmod.CompilerOptions{
-		declaration: .ts_true
+		declaration:           .ts_true
 		emit_declaration_only: .ts_true
-		module: .esnext
+		module:                .esnext
 	}
 	res_exp := emit.emit_source_file_syntax_only(&sf_exp, &opts_dts)
 	assert res_exp.emitted_files.len == 1
@@ -1140,8 +1140,8 @@ fn test_printer_and_es_decorator_wave7_parity() {
 		sf_dec.free()
 	}
 	opts_dec := tsmod.CompilerOptions{
-		target: .es2020
-		module: .esnext
+		target:                  .es2020
+		module:                  .esnext
 		experimental_decorators: .ts_true
 		emit_decorator_metadata: .ts_true
 	}
@@ -1151,4 +1151,73 @@ fn test_printer_and_es_decorator_wave7_parity() {
 	assert js.contains('let Result = class Result {')
 	assert js.contains('__metadata("design:paramtypes", [String])')
 	assert js.contains('export { Result };')
+}
+
+fn test_emit_context_list_slice_survives_list_nodes_realloc() {
+	mut sf := parse_and_freeze('/proj/src/uaf_slice.ts', 'export const a = 1;', .ts)
+	defer {
+		sf.free()
+	}
+	mut ctx := emit.new_emit_context(&sf)
+	defer {
+		ctx.free()
+	}
+	mut f := emit.new_emit_node_factory(ctx)
+
+	mut initial := []mem.NodeId{cap: 16}
+	for i in 0 .. 16 {
+		initial << f.new_identifier('id_${i}')
+	}
+	list_id := f.new_node_list(initial)
+	items := ctx.list_slice(list_id)
+	assert items.len == 16
+
+	// Force emit_tree.list_nodes to reallocate repeatedly while `items` is still live.
+	for idx, id in items {
+		assert id == initial[idx]
+		mut extra := []mem.NodeId{cap: 16}
+		for j in 0 .. 16 {
+			extra << f.new_identifier('grow_${idx}_${j}')
+		}
+		_ = f.new_node_list(extra)
+		assert items[idx] == initial[idx]
+		assert ctx.text_of(id) == 'id_${idx}'
+	}
+}
+
+fn test_commonjs_and_es_emit_many_synthetic_exports_no_uaf() {
+	mut src := ''
+	for i in 0 .. 60 {
+		src += 'export enum E${i} { A = ${i}, B }\n'
+		src += 'export class C${i} { v: number = ${i}; }\n'
+		src += 'export const v${i}: number = ${i};\n'
+	}
+	mut sf := parse_and_freeze('/proj/src/many_cjs.ts', src, .ts)
+	defer {
+		sf.free()
+	}
+	opts := tsmod.CompilerOptions{
+		target:      .es2015
+		module:      .commonjs
+		declaration: .ts_true
+		source_map:  .ts_true
+		strict:      .ts_true
+	}
+	res := emit.emit_source_file_syntax_only(&sf, &opts)
+	assert !res.emit_skipped
+	assert res.emitted_files.len == 3
+	mut js := ''
+	mut dts := ''
+	for ef in res.emitted_files {
+		if ef.file_name.ends_with('.js') {
+			js = ef.text
+		} else if ef.file_name.ends_with('.d.ts') {
+			dts = ef.text
+		}
+	}
+	assert js.contains('exports.E59')
+	assert js.contains('void 0;')
+	assert js.contains('exports.C59 = C59;')
+	assert js.contains('exports.v59 = 59;')
+	assert dts.contains('export declare class C59')
 }

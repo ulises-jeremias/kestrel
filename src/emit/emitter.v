@@ -4,6 +4,7 @@ import ast
 import fs
 import module as tsmod
 
+// get_output_paths_for_source_file implements the emit get output paths for source file operation.
 pub fn get_output_paths_for_source_file(file_name string, options &tsmod.CompilerOptions, common_source_dir string) OutputPaths {
 	norm_file := fs.normalize_slashes(file_name)
 	is_dts := fs.is_declaration_file_name(norm_file)
@@ -59,15 +60,15 @@ pub fn get_output_paths_for_source_file(file_name string, options &tsmod.Compile
 		''
 	}
 	return OutputPaths{
-		js_file_path: base_js_path
-		source_map_file_path: sm_path
-		declaration_file_path: dts_path
+		js_file_path:              base_js_path
+		source_map_file_path:      sm_path
+		declaration_file_path:     dts_path
 		declaration_map_file_path: dmap_path
 	}
 }
 
 fn compute_relative_in_root(file_name string, root_dir string, common_source_dir string) string {
-	base_dir := if root_dir.len > 0 {
+	base_dir := if root_dir != '' {
 		fs.normalize_slashes(root_dir)
 	} else {
 		fs.normalize_slashes(common_source_dir)
@@ -86,7 +87,7 @@ fn compute_relative_in_root(file_name string, root_dir string, common_source_dir
 
 fn format_source_map_url(map_file_path string, out_file_path string, map_root string) string {
 	base := fs.get_base_file_name(map_file_path)
-	if map_root.len > 0 {
+	if map_root != '' {
 		root := if map_root.ends_with('/') { map_root } else { map_root + '/' }
 		out_dir := fs.get_directory_path(out_file_path)
 		rel := if out_dir.len > 0 {
@@ -104,10 +105,12 @@ fn format_source_map_url(map_file_path string, out_file_path string, map_root st
 	return base
 }
 
+// emit_source_file_syntax_only implements the emit emit source file syntax only operation.
 pub fn emit_source_file_syntax_only(sf &ast.SourceFileData, options &tsmod.CompilerOptions) EmitResult {
 	return emit_file(sf, options, none, .all, '')
 }
 
+// emit_file implements the emit emit file operation.
 pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolver_opt ?EmitResolver, emit_only EmitOnly, common_source_dir string) EmitResult {
 	paths := get_output_paths_for_source_file(sf.file_name, options, common_source_dir)
 	mut res := EmitResult{
@@ -132,13 +135,13 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 		// Propagate explicit jsxFactory to fallback resolver
 		fallback_res = NoCheckerEmitResolver{
 			strict_off_checker: false
-			jsx_factory: options.jsx_factory
-			jsx_fragment: if options.jsx_fragment_factory.len > 0 {
+			jsx_factory:        options.jsx_factory
+			jsx_fragment:       if options.jsx_fragment_factory.len > 0 {
 				options.jsx_fragment_factory
 			} else {
 				'React.Fragment'
 			}
-			ctx: ctx
+			ctx:                ctx
 		}
 	}
 	resolver := if r := resolver_opt { r } else { EmitResolver(fallback_res) }
@@ -173,17 +176,17 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 			js_printer.writer.write('//# sourceMappingURL=${url}')
 			res.emitted_files << EmittedFile{
 				file_name: paths.source_map_file_path
-				text: sm_json
+				text:      sm_json
 			}
 			res.source_maps << SourceMapEmitResult{
 				input_source_file_names: js_printer.sm.raw_sources.clone()
-				source_map_file: paths.source_map_file_path
-				source_map_text: sm_json
+				source_map_file:         paths.source_map_file_path
+				source_map_text:         sm_json
 			}
 		}
 		res.emitted_files << EmittedFile{
 			file_name: paths.js_file_path
-			text: js_printer.writer.text()
+			text:      js_printer.writer.text()
 			write_bom: p_opts.write_byte_order_mark
 		}
 	}
@@ -218,17 +221,17 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 			dts_printer.writer.write('//# sourceMappingURL=${url}')
 			res.emitted_files << EmittedFile{
 				file_name: paths.declaration_map_file_path
-				text: dmap_json
+				text:      dmap_json
 			}
 			res.source_maps << SourceMapEmitResult{
 				input_source_file_names: dts_printer.sm.raw_sources.clone()
-				source_map_file: paths.declaration_map_file_path
-				source_map_text: dmap_json
+				source_map_file:         paths.declaration_map_file_path
+				source_map_text:         dmap_json
 			}
 		}
 		res.emitted_files << EmittedFile{
 			file_name: paths.declaration_file_path
-			text: dts_printer.writer.text()
+			text:      dts_printer.writer.text()
 			write_bom: p_opts.write_byte_order_mark
 		}
 	}

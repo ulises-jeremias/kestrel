@@ -16,12 +16,13 @@ pub mut:
 	diagnostics      []diag.Diagnostic
 }
 
+// new_transform_options implements the emit new transform options operation.
 pub fn new_transform_options(opts &tsmod.CompilerOptions, file_path string) TransformOptions {
 	return TransformOptions{
 		compiler_options: opts.clone()
-		target: opts.get_emit_script_target()
-		module_kind: opts.get_emit_module_kind()
-		jsx: opts.jsx
+		target:           opts.get_emit_script_target()
+		module_kind:      opts.get_emit_module_kind()
+		jsx:              opts.jsx
 		source_file_path: file_path
 	}
 }
@@ -35,13 +36,14 @@ pub fn visit_node_list(mut ctx EmitContext, list_id mem.NodeListId, visit_fn Nod
 	if list_id <= mem.empty_node_list_id {
 		return list_id
 	}
-	items := ctx.list_slice(list_id)
-	if items.len == 0 {
+	n := ctx.list_len(list_id)
+	if n == 0 {
 		return list_id
 	}
 	mut changed := false
-	mut out := []mem.NodeId{cap: items.len}
-	for item in items {
+	mut out := []mem.NodeId{cap: n}
+	for i in 0 .. n {
+		item := ctx.list_at(list_id, i)
 		next := visit_fn(item)
 		if next != item {
 			changed = true
@@ -148,6 +150,7 @@ pub fn strip_modifiers(mut ctx EmitContext, mods mem.NodeListId, remove_mask ast
 	return tag_list(ctx.emit_tree.alloc_list(kept, -1, -1, new_mflags))
 }
 
+// filter_decorators implements the emit filter decorators operation.
 pub fn filter_decorators(mut ctx EmitContext, mods mem.NodeListId) ([]mem.NodeId, mem.NodeListId) {
 	if mods <= mem.empty_node_list_id {
 		return []mem.NodeId{}, mods
@@ -175,6 +178,7 @@ pub fn filter_decorators(mut ctx EmitContext, mods mem.NodeListId) ([]mem.NodeId
 	return decs, new_mods
 }
 
+// make_modifiers_from_flags implements the emit make modifiers from flags operation.
 pub fn make_modifiers_from_flags(mut f EmitNodeFactory, flags ast.ModifierFlags) mem.NodeListId {
 	mut nodes := []mem.NodeId{}
 	if (flags & ast.mf_export) != 0 {
@@ -213,6 +217,7 @@ pub fn make_modifiers_from_flags(mut f EmitNodeFactory, flags ast.ModifierFlags)
 	return f.new_modifier_list(nodes)
 }
 
+// clone_node_with_new_modifiers implements the emit clone node with new modifiers operation.
 pub fn clone_node_with_new_modifiers(mut ctx EmitContext, node mem.NodeId, new_mods mem.NodeListId) mem.NodeId {
 	tree, raw := ctx.tree_for_node(node)
 	if isnil(tree) {
@@ -237,6 +242,7 @@ pub fn clone_node_with_new_modifiers(mut ctx EmitContext, node mem.NodeId, new_m
 	return new_id
 }
 
+// clone_node_setting_slot implements the emit clone node setting slot operation.
 pub fn clone_node_setting_slot(mut ctx EmitContext, node mem.NodeId, slot_row []i8, new_val u32) mem.NodeId {
 	tree, raw := ctx.tree_for_node(node)
 	if isnil(tree) {
@@ -261,6 +267,7 @@ pub fn clone_node_setting_slot(mut ctx EmitContext, node mem.NodeId, slot_row []
 	return new_id
 }
 
+// clone_node_setting_slot_row implements the emit clone node setting slot row operation.
 pub fn clone_node_setting_slot_row(mut ctx EmitContext, node mem.NodeId, slot_row &[113]i8, new_val u32) mem.NodeId {
 	tree, raw := ctx.tree_for_node(node)
 	if isnil(tree) {
@@ -305,6 +312,7 @@ pub fn run_script_transformers(mut ctx EmitContext, root mem.NodeId, resolver Em
 	return cur
 }
 
+// run_declaration_transformers implements the emit run declaration transformers operation.
 pub fn run_declaration_transformers(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, mut opts TransformOptions) mem.NodeId {
 	if root == mem.nil_node_id {
 		return root

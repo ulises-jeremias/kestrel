@@ -9,7 +9,7 @@ import parser
 fn parse_frozen(file_name string, src string, sk ast.ScriptKind) ast.SourceFileData {
 	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: file_name
-		path: file_name
+		path:      file_name
 	}, src, sk)
 	sf.freeze()
 	return sf
@@ -62,8 +62,8 @@ fn test_sourcemap_vlq_roundtrip_and_utf16_columns() {
 
 	mut sm := new_source_map_generator('out.js', 'https://src.example.com/', '/project/dist',
 		fs.ComparePathsOptions{
-		use_case_sensitive_file_names: true
-	})
+			use_case_sensitive_file_names: true
+		})
 	sidx := sm.add_source('/project/src/index.ts')
 	assert sidx == 0
 	sm.set_source_content(sidx, 'const emoji = "😀";') or { panic(err) }
@@ -117,7 +117,7 @@ fn test_printer_comments_newlines_and_bom() {
 
 	opts_strip := tsmod.CompilerOptions{
 		remove_comments: .ts_true
-		new_line: .lf
+		new_line:        .lf
 	}
 	res_strip := emit_source_file_syntax_only(&sf, &opts_strip)
 	txt_strip := res_strip.emitted_files[0].text
@@ -129,41 +129,41 @@ fn test_printer_comments_newlines_and_bom() {
 
 fn test_buildinfo_json_roundtrip() {
 	mut opts := tsmod.CompilerOptions{
-		target: .es2022
-		module: .nodenext
-		strict: .ts_true
+		target:      .es2022
+		module:      .nodenext
+		strict:      .ts_true
 		declaration: .ts_true
-		composite: .ts_true
+		composite:   .ts_true
 		incremental: .ts_true
-		out_dir: './dist'
+		out_dir:     './dist'
 	}
 	hash1 := compute_content_hash('export const x = 1;')
 	hash2 := compute_content_hash('export const y = 2;')
 	info := BuildInfo{
 		version: kestrel_compiler_version
 		program: BuildInfoProgram{
-			file_names: ['./src/a.ts', './src/b.ts']
-			file_infos: [
+			file_names:                    ['./src/a.ts', './src/b.ts']
+			file_infos:                    [
 				BuildInfoFileInfo{
-					version: hash1
-					signature: hash1
+					version:             hash1
+					signature:           hash1
 					implied_node_format: .commonjs
 				},
 				BuildInfoFileInfo{
-					version: hash2
-					signature: 'sig_b'
+					version:              hash2
+					signature:            'sig_b'
 					affects_global_scope: true
-					implied_node_format: .esnext
+					implied_node_format:  .esnext
 				},
 			]
-			root: [BuildInfoRoot{
+			root:                          [BuildInfoRoot{
 				start: 1
-				end: 2
+				end:   2
 			}]
-			options: compiler_options_to_build_info_map(&opts)
-			file_ids_list: [[1]]
-			referenced_map: [BuildInfoReferenceMapEntry{
-				file_id: 2
+			options:                       compiler_options_to_build_info_map(&opts)
+			file_ids_list:                 [[1]]
+			referenced_map:                [BuildInfoReferenceMapEntry{
+				file_id:         2
 				file_id_list_id: 1
 			}]
 			semantic_diagnostics_per_file: [
@@ -172,28 +172,28 @@ fn test_buildinfo_json_roundtrip() {
 				},
 				BuildInfoSemanticDiagnostic{
 					diagnostics: BuildInfoDiagnosticsOfFile{
-						file_id: 2
+						file_id:     2
 						diagnostics: [
 							BuildInfoDiagnostic{
-								pos: 10
-								end: 15
-								code: 2322
-								category: 1
+								pos:          10
+								end:          15
+								code:         2322
+								category:     1
 								message_text: 'Type string is not assignable to type number.'
 							},
 						]
 					}
 				},
 			]
-			affected_files_pending_emit: [
+			affected_files_pending_emit:   [
 				BuildInfoFilePendingEmit{
-					file_id: 2
+					file_id:   2
 					emit_kind: file_emit_all_js
 				},
 			]
-			change_file_set: [2]
-			latest_changed_dts_file: './dist/b.d.ts'
-			errors: true
+			change_file_set:               [2]
+			latest_changed_dts_file:       './dist/b.d.ts'
+			errors:                        true
 		}
 	}
 
@@ -251,8 +251,8 @@ class PlainWithCtorParamDec {
 		sf.free()
 	}
 	opts := tsmod.CompilerOptions{
-		target: .es2022
-		module: .esnext
+		target:                  .es2022
+		module:                  .esnext
 		experimental_decorators: .ts_true
 	}
 	res := emit_source_file_syntax_only(&sf, &opts)

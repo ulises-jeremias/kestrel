@@ -9,34 +9,34 @@ import module as tsmod
 // ============================================================================
 
 pub enum SymbolAccessibility as i32 {
-	accessible     = 0
-	not_accessible = 1
+	accessible      = 0
+	not_accessible  = 1
 	cannot_be_named = 2
-	not_resolved   = 3
+	not_resolved    = 3
 }
 
 pub struct SymbolAccessibilityResult {
 pub:
-	accessibility            SymbolAccessibility
-	aliases_to_make_visible  []mem.NodeId
-	error_symbol_name        string
-	error_node               mem.NodeId
-	error_module_name        string
+	accessibility           SymbolAccessibility
+	aliases_to_make_visible []mem.NodeId
+	error_symbol_name       string
+	error_node              mem.NodeId
+	error_module_name       string
 }
 
 pub enum TypeReferenceSerializationKind as i32 {
-	unknown                            = 0
-	type_with_construct_signature      = 1
-	void_nullable_or_never             = 2
-	number_like                        = 3
-	big_int_like                       = 4
-	string_like                        = 5
-	boolean_type                       = 6
-	array_like                         = 7
-	es_symbol                          = 8
-	promise                            = 9
-	type_with_call_signature           = 10
-	object_type                        = 11
+	unknown                       = 0
+	type_with_construct_signature = 1
+	void_nullable_or_never        = 2
+	number_like                   = 3
+	big_int_like                  = 4
+	string_like                   = 5
+	boolean_type                  = 6
+	array_like                    = 7
+	es_symbol                     = 8
+	promise                       = 9
+	type_with_call_signature      = 10
+	object_type                   = 11
 }
 
 pub type NodeBuilderFlags = u32
@@ -129,20 +129,22 @@ pub:
 	jsx_factory        string = 'React.createElement'
 	jsx_fragment       string = 'React.Fragment'
 pub mut:
-	ctx                &EmitContext = unsafe { nil }
+	ctx &EmitContext = unsafe { nil }
 }
 
+// new_no_checker_emit_resolver implements the emit new no checker emit resolver operation.
 pub fn new_no_checker_emit_resolver(ctx &EmitContext) NoCheckerEmitResolver {
 	return NoCheckerEmitResolver{
 		strict_off_checker: false
-		ctx: unsafe { ctx }
+		ctx:                unsafe { ctx }
 	}
 }
 
+// new_strict_no_checker_emit_resolver implements the emit new strict no checker emit resolver operation.
 pub fn new_strict_no_checker_emit_resolver(ctx &EmitContext) NoCheckerEmitResolver {
 	return NoCheckerEmitResolver{
 		strict_off_checker: true
-		ctx: unsafe { ctx }
+		ctx:                unsafe { ctx }
 	}
 }
 
@@ -152,6 +154,7 @@ fn (r &NoCheckerEmitResolver) check_strict(method string) {
 	}
 }
 
+// is_referenced_alias_declaration implements the emit is referenced alias declaration operation.
 pub fn (r &NoCheckerEmitResolver) is_referenced_alias_declaration(node mem.NodeId) bool {
 	r.check_strict('is_referenced_alias_declaration')
 	if isnil(r.ctx) {
@@ -172,6 +175,7 @@ pub fn (r &NoCheckerEmitResolver) is_referenced_alias_declaration(node mem.NodeI
 	return true
 }
 
+// is_value_alias_declaration implements the emit is value alias declaration operation.
 pub fn (r &NoCheckerEmitResolver) is_value_alias_declaration(node mem.NodeId) bool {
 	r.check_strict('is_value_alias_declaration')
 	if isnil(r.ctx) {
@@ -192,6 +196,7 @@ pub fn (r &NoCheckerEmitResolver) is_value_alias_declaration(node mem.NodeId) bo
 	return true
 }
 
+// is_top_level_value_import_equals_with_entity_name implements the emit is top level value import equals with entity name operation.
 pub fn (r &NoCheckerEmitResolver) is_top_level_value_import_equals_with_entity_name(node mem.NodeId) bool {
 	r.check_strict('is_top_level_value_import_equals_with_entity_name')
 	if isnil(r.ctx) {
@@ -208,21 +213,25 @@ pub fn (r &NoCheckerEmitResolver) is_top_level_value_import_equals_with_entity_n
 	return mk == .identifier || mk == .qualified_name
 }
 
+// get_referenced_export_container implements the emit get referenced export container operation.
 pub fn (r &NoCheckerEmitResolver) get_referenced_export_container(_node mem.NodeId, _prefix_locals bool) string {
 	r.check_strict('get_referenced_export_container')
 	return ''
 }
 
+// get_referenced_import_declaration implements the emit get referenced import declaration operation.
 pub fn (r &NoCheckerEmitResolver) get_referenced_import_declaration(_node mem.NodeId) mem.NodeId {
 	r.check_strict('get_referenced_import_declaration')
 	return mem.nil_node_id
 }
 
+// get_external_module_file_name implements the emit get external module file name operation.
 pub fn (r &NoCheckerEmitResolver) get_external_module_file_name(_node mem.NodeId) string {
 	r.check_strict('get_external_module_file_name')
 	return ''
 }
 
+// get_effective_declaration_flags implements the emit get effective declaration flags operation.
 pub fn (r &NoCheckerEmitResolver) get_effective_declaration_flags(node mem.NodeId, flags ast.ModifierFlags) ast.ModifierFlags {
 	if isnil(r.ctx) {
 		return flags
@@ -230,10 +239,12 @@ pub fn (r &NoCheckerEmitResolver) get_effective_declaration_flags(node mem.NodeI
 	return r.ctx.modifier_flags_of(node) | flags
 }
 
+// get_resolution_mode_override implements the emit get resolution mode override operation.
 pub fn (r &NoCheckerEmitResolver) get_resolution_mode_override(_node mem.NodeId) tsmod.ResolutionMode {
 	return .none_
 }
 
+// get_type_reference_serialization_kind implements the emit get type reference serialization kind operation.
 pub fn (r &NoCheckerEmitResolver) get_type_reference_serialization_kind(name mem.NodeId, _serial_scope mem.NodeId) TypeReferenceSerializationKind {
 	r.check_strict('get_type_reference_serialization_kind')
 	if isnil(r.ctx) || name == mem.nil_node_id {
@@ -270,11 +281,13 @@ pub fn (r &NoCheckerEmitResolver) get_type_reference_serialization_kind(name mem
 	}
 }
 
+// get_constant_value implements the emit get constant value operation.
 pub fn (r &NoCheckerEmitResolver) get_constant_value(_node mem.NodeId) ConstantValue {
 	r.check_strict('get_constant_value')
 	return ConstantValue{}
 }
 
+// get_enum_member_value implements the emit get enum member value operation.
 pub fn (r &NoCheckerEmitResolver) get_enum_member_value(node mem.NodeId) ConstantValue {
 	r.check_strict('get_enum_member_value')
 	if isnil(r.ctx) {
@@ -288,30 +301,33 @@ pub fn (r &NoCheckerEmitResolver) get_enum_member_value(node mem.NodeId) Constan
 	if k == .numeric_literal {
 		txt := r.ctx.text_of(init)
 		return ConstantValue{
-			kind: .number_val
+			kind:    .number_val
 			num_val: txt.f64()
-			raw: txt
+			raw:     txt
 		}
 	}
 	if k == .string_literal || k == .no_substitution_template_literal {
 		txt := r.ctx.literal_text(init)
 		return ConstantValue{
-			kind: .string_val
+			kind:    .string_val
 			str_val: txt
-			raw: txt
+			raw:     txt
 		}
 	}
 	return ConstantValue{}
 }
 
+// get_jsx_factory_entity implements the emit get jsx factory entity operation.
 pub fn (r &NoCheckerEmitResolver) get_jsx_factory_entity(_location mem.NodeId) string {
 	return r.jsx_factory
 }
 
+// get_jsx_fragment_factory_entity implements the emit get jsx fragment factory entity operation.
 pub fn (r &NoCheckerEmitResolver) get_jsx_fragment_factory_entity(_location mem.NodeId) string {
 	return r.jsx_fragment
 }
 
+// is_symbol_accessible implements the emit is symbol accessible operation.
 pub fn (r &NoCheckerEmitResolver) is_symbol_accessible(_symbol mem.SymbolId, _enclosing_decl mem.NodeId, _meaning u32, _compute_aliases bool) SymbolAccessibilityResult {
 	r.check_strict('is_symbol_accessible')
 	return SymbolAccessibilityResult{
@@ -319,6 +335,7 @@ pub fn (r &NoCheckerEmitResolver) is_symbol_accessible(_symbol mem.SymbolId, _en
 	}
 }
 
+// is_entity_name_visible implements the emit is entity name visible operation.
 pub fn (r &NoCheckerEmitResolver) is_entity_name_visible(_entity_name mem.NodeId, _enclosing_decl mem.NodeId) SymbolAccessibilityResult {
 	r.check_strict('is_entity_name_visible')
 	return SymbolAccessibilityResult{
@@ -326,6 +343,7 @@ pub fn (r &NoCheckerEmitResolver) is_entity_name_visible(_entity_name mem.NodeId
 	}
 }
 
+// is_declaration_visible implements the emit is declaration visible operation.
 pub fn (r &NoCheckerEmitResolver) is_declaration_visible(node mem.NodeId) bool {
 	if isnil(r.ctx) {
 		return true
@@ -333,15 +351,18 @@ pub fn (r &NoCheckerEmitResolver) is_declaration_visible(node mem.NodeId) bool {
 	return r.ctx.has_modifier(node, ast.mf_export)
 }
 
+// is_implementation_of_overload implements the emit is implementation of overload operation.
 pub fn (r &NoCheckerEmitResolver) is_implementation_of_overload(_node mem.NodeId) bool {
 	r.check_strict('is_implementation_of_overload')
 	return false
 }
 
+// is_expando_function_declaration implements the emit is expando function declaration operation.
 pub fn (r &NoCheckerEmitResolver) is_expando_function_declaration(_node mem.NodeId) bool {
 	return false
 }
 
+// is_literal_const_declaration implements the emit is literal const declaration operation.
 pub fn (r &NoCheckerEmitResolver) is_literal_const_declaration(node mem.NodeId) bool {
 	if isnil(r.ctx) {
 		return false
@@ -355,10 +376,12 @@ pub fn (r &NoCheckerEmitResolver) is_literal_const_declaration(node mem.NodeId) 
 		|| k == .true_keyword || k == .false_keyword || k == .no_substitution_template_literal
 }
 
+// is_late_bound implements the emit is late bound operation.
 pub fn (r &NoCheckerEmitResolver) is_late_bound(_node mem.NodeId) bool {
 	return false
 }
 
+// is_optional_parameter implements the emit is optional parameter operation.
 pub fn (r &NoCheckerEmitResolver) is_optional_parameter(node mem.NodeId) bool {
 	if isnil(r.ctx) {
 		return false
@@ -368,11 +391,12 @@ pub fn (r &NoCheckerEmitResolver) is_optional_parameter(node mem.NodeId) bool {
 	return q != mem.nil_node_id || init != mem.nil_node_id
 }
 
+// is_import_required_by_augmentation implements the emit is import required by augmentation operation.
 pub fn (r &NoCheckerEmitResolver) is_import_required_by_augmentation(_decl mem.NodeId) bool {
 	return false
 }
 
-// Syntax-only / isolatedDeclarations type synthesis
+// create_type_of_declaration synthesizes a declaration type node without a type checker.
 pub fn (r &NoCheckerEmitResolver) create_type_of_declaration(mut ctx EmitContext, decl mem.NodeId, _enclosing mem.NodeId, _flags NodeBuilderFlags) mem.NodeId {
 	r.check_strict('create_type_of_declaration')
 	explicit := ctx.type_of(decl)
@@ -387,6 +411,7 @@ pub fn (r &NoCheckerEmitResolver) create_type_of_declaration(mut ctx EmitContext
 	return f.new_keyword_type_node(.any_keyword)
 }
 
+// create_return_type_of_signature implements the emit create return type of signature operation.
 pub fn (r &NoCheckerEmitResolver) create_return_type_of_signature(mut ctx EmitContext, sig_decl mem.NodeId, _enclosing mem.NodeId, _flags NodeBuilderFlags) mem.NodeId {
 	r.check_strict('create_return_type_of_signature')
 	explicit := ctx.type_of(sig_decl)
@@ -397,11 +422,13 @@ pub fn (r &NoCheckerEmitResolver) create_return_type_of_signature(mut ctx EmitCo
 	return f.new_keyword_type_node(.void_keyword)
 }
 
+// create_type_parameters_of_signature implements the emit create type parameters of signature operation.
 pub fn (r &NoCheckerEmitResolver) create_type_parameters_of_signature(mut ctx EmitContext, sig_decl mem.NodeId, _enclosing mem.NodeId, _flags NodeBuilderFlags) []mem.NodeId {
 	tp_list := ctx.type_parameters_of(sig_decl)
 	return ctx.list_slice(tp_list)
 }
 
+// create_literal_const_value implements the emit create literal const value operation.
 pub fn (r &NoCheckerEmitResolver) create_literal_const_value(mut ctx EmitContext, node mem.NodeId) mem.NodeId {
 	init := ctx.initializer_of(node)
 	if init == mem.nil_node_id {
@@ -410,6 +437,7 @@ pub fn (r &NoCheckerEmitResolver) create_literal_const_value(mut ctx EmitContext
 	return r.create_type_of_expression(mut ctx, init, node, nbf_none)
 }
 
+// create_type_of_expression implements the emit create type of expression operation.
 pub fn (r &NoCheckerEmitResolver) create_type_of_expression(mut ctx EmitContext, expr mem.NodeId, _enclosing mem.NodeId, _flags NodeBuilderFlags) mem.NodeId {
 	r.check_strict('create_type_of_expression')
 	mut f := new_emit_node_factory(ctx)

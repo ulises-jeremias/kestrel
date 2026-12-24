@@ -21,6 +21,7 @@ pub mut:
 	used_fragment     bool
 }
 
+// transform_jsx implements the emit transform jsx operation.
 pub fn transform_jsx(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, opts TransformOptions) mem.NodeId {
 	if opts.jsx == .none_ {
 		return root
@@ -44,14 +45,14 @@ pub fn transform_jsx(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver
 		imp_src = 'react'
 	}
 	mut t := JsxTransformer{
-		ctx: unsafe { ctx }
-		f: new_emit_node_factory(ctx)
-		resolver: resolver
-		opts: opts
-		mode: opts.jsx
-		factory_expr_str: factory_str
+		ctx:               unsafe { ctx }
+		f:                 new_emit_node_factory(ctx)
+		resolver:          resolver
+		opts:              opts
+		mode:              opts.jsx
+		factory_expr_str:  factory_str
 		fragment_expr_str: frag_str
-		import_source: imp_src
+		import_source:     imp_src
 	}
 	return t.visit_source_file(root)
 }
@@ -368,7 +369,7 @@ fn (mut t JsxTransformer) dotted_name_to_expr(dotted string) mem.NodeId {
 }
 
 fn is_valid_js_ident(s string) bool {
-	if s.len == 0 {
+	if s == '' {
 		return false
 	}
 	for i := 0; i < s.len; i++ {

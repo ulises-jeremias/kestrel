@@ -63,22 +63,24 @@ pub mut:
 	has_pending_name            bool
 }
 
+// new_source_map_generator implements the emit new source map generator operation.
 pub fn new_source_map_generator(file string, source_root string, sources_directory_path string, options fs.ComparePathsOptions) SourceMapGenerator {
 	return SourceMapGenerator{
-		path_options: options
-		file: file
-		source_root: source_root
-		sources_directory_path: sources_directory_path
-		source_to_source_index: map[string]int{}
-		name_to_name_index: map[string]int{}
-		mappings: strings.new_builder(256)
-		pending_source_index: source_index_not_set
-		pending_source_line: -1
+		path_options:             options
+		file:                     file
+		source_root:              source_root
+		sources_directory_path:   sources_directory_path
+		source_to_source_index:   map[string]int{}
+		name_to_name_index:       map[string]int{}
+		mappings:                 strings.new_builder(256)
+		pending_source_index:     source_index_not_set
+		pending_source_line:      -1
 		pending_source_character: -1
-		pending_name_index: name_index_not_set
+		pending_name_index:       name_index_not_set
 	}
 }
 
+// add_source implements the emit add source operation.
 pub fn (mut gen SourceMapGenerator) add_source(file_name string) int {
 	source := if gen.sources_directory_path.len > 0 {
 		fs.get_relative_path_from_directory(gen.sources_directory_path, file_name, gen.path_options)
@@ -95,6 +97,7 @@ pub fn (mut gen SourceMapGenerator) add_source(file_name string) int {
 	return idx
 }
 
+// set_source_content implements the emit set source content operation.
 pub fn (mut gen SourceMapGenerator) set_source_content(source_index int, content string) ! {
 	if source_index < 0 || source_index >= gen.sources.len {
 		return error('sourceIndex is out of range')
@@ -105,6 +108,7 @@ pub fn (mut gen SourceMapGenerator) set_source_content(source_index int, content
 	gen.sources_content[source_index] = content
 }
 
+// add_name implements the emit add name operation.
 pub fn (mut gen SourceMapGenerator) add_name(name string) int {
 	if idx := gen.name_to_name_index[name] {
 		return idx
@@ -126,7 +130,7 @@ fn (gen &SourceMapGenerator) is_backtracking_source_position(source_index int, s
 	return source_index != source_index_not_set && source_line >= 0 && source_character >= 0
 		&& gen.pending_source_index == source_index
 		&& (gen.pending_source_line > source_line
-		|| (gen.pending_source_line == source_line && gen.pending_source_character > source_character))
+			|| (gen.pending_source_line == source_line && gen.pending_source_character > source_character))
 }
 
 @[inline]
@@ -139,6 +143,7 @@ fn (gen &SourceMapGenerator) should_commit_mapping() bool {
 		|| gen.last_name_index != gen.pending_name_index)
 }
 
+// encode_vlq_into implements the emit encode vlq into operation.
 pub fn encode_vlq_into(mut sb strings.Builder, in_value int) {
 	mut v := if in_value < 0 { ((-in_value) << 1) + 1 } else { in_value << 1 }
 	for {
@@ -154,6 +159,7 @@ pub fn encode_vlq_into(mut sb strings.Builder, in_value int) {
 	}
 }
 
+// encode_vlq implements the emit encode vlq operation.
 pub fn encode_vlq(in_value int) string {
 	mut sb := strings.new_builder(8)
 	encode_vlq_into(mut sb, in_value)
@@ -179,6 +185,7 @@ fn decode_base64_digit(ch u8) int {
 	return -1
 }
 
+// decode_vlq_at implements the emit decode vlq at operation.
 pub fn decode_vlq_at(s string, start int) (int, int, bool) {
 	if start >= s.len {
 		return 0, start, false
@@ -204,9 +211,10 @@ pub fn decode_vlq_at(s string, start int) (int, int, bool) {
 	return 0, pos, false
 }
 
+// decode_mappings implements the emit decode mappings operation.
 pub fn decode_mappings(mappings string) []DecodedMapping {
 	mut out := []DecodedMapping{}
-	if mappings.len == 0 {
+	if mappings == '' {
 		return out
 	}
 	mut gen_line := 0
@@ -257,14 +265,14 @@ pub fn decode_mappings(mappings string) []DecodedMapping {
 			}
 		}
 		out << DecodedMapping{
-			generated_line: gen_line
+			generated_line:   gen_line
 			generated_column: gen_col
-			source_index: src_idx
-			source_line: src_line
-			source_column: src_col
-			name_index: name_idx
-			has_source: has_source
-			has_name: has_name
+			source_index:     src_idx
+			source_line:      src_line
+			source_column:    src_col
+			name_index:       name_idx
+			has_source:       has_source
+			has_name:         has_name
 		}
 	}
 	return out
@@ -333,6 +341,7 @@ fn (mut gen SourceMapGenerator) add_mapping(generated_line int, generated_charac
 	}
 }
 
+// add_generated_mapping implements the emit add generated mapping operation.
 pub fn (mut gen SourceMapGenerator) add_generated_mapping(generated_line int, generated_character int) ! {
 	if generated_line < gen.pending_generated_line {
 		return error('generatedLine cannot backtrack')
@@ -344,6 +353,7 @@ pub fn (mut gen SourceMapGenerator) add_generated_mapping(generated_line int, ge
 		name_index_not_set)
 }
 
+// add_source_mapping implements the emit add source mapping operation.
 pub fn (mut gen SourceMapGenerator) add_source_mapping(generated_line int, generated_character int, source_index int, source_line int, source_character int) ! {
 	if generated_line < gen.pending_generated_line {
 		return error('generatedLine cannot backtrack')
@@ -361,6 +371,7 @@ pub fn (mut gen SourceMapGenerator) add_source_mapping(generated_line int, gener
 		name_index_not_set)
 }
 
+// add_named_source_mapping implements the emit add named source mapping operation.
 pub fn (mut gen SourceMapGenerator) add_named_source_mapping(generated_line int, generated_character int, source_index int, source_line int, source_character int, name_index int) ! {
 	if generated_line < gen.pending_generated_line {
 		return error('generatedLine cannot backtrack')
@@ -381,19 +392,21 @@ pub fn (mut gen SourceMapGenerator) add_named_source_mapping(generated_line int,
 		name_index)
 }
 
+// raw_source_map implements the emit raw source map operation.
 pub fn (mut gen SourceMapGenerator) raw_source_map() RawSourceMap {
 	gen.commit_pending_mapping()
 	return RawSourceMap{
-		version: 3
-		file: gen.file
-		source_root: gen.source_root
-		sources: gen.sources.clone()
-		names: gen.names.clone()
-		mappings: gen.mappings.str()
+		version:         3
+		file:            gen.file
+		source_root:     gen.source_root
+		sources:         gen.sources.clone()
+		names:           gen.names.clone()
+		mappings:        gen.mappings.str()
 		sources_content: gen.sources_content.clone()
 	}
 }
 
+// append_json_string implements the emit append json string operation.
 pub fn append_json_string(mut sb strings.Builder, s string) {
 	sb.write_u8(`"`)
 	for i := 0; i < s.len; i++ {
@@ -421,6 +434,7 @@ pub fn append_json_string(mut sb strings.Builder, s string) {
 	sb.write_u8(`"`)
 }
 
+// to_json implements the emit to json operation.
 pub fn (mut gen SourceMapGenerator) to_json() string {
 	raw := gen.raw_source_map()
 	mut sb := strings.new_builder(256 + raw.mappings.len)
@@ -464,6 +478,7 @@ pub fn (mut gen SourceMapGenerator) to_json() string {
 	return sb.str()
 }
 
+// base64_data_url implements the emit base64 data url operation.
 pub fn (mut gen SourceMapGenerator) base64_data_url() string {
 	json_str := gen.to_json()
 	return 'data:application/json;base64,' + base64.encode_str(json_str)

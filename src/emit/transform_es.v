@@ -17,17 +17,18 @@ pub mut:
 	downlevel_iteration     bool
 }
 
+// transform_es implements the emit transform es operation.
 pub fn transform_es(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, opts TransformOptions) mem.NodeId {
 	mut t := EsTransformer{
-		ctx: unsafe { ctx }
-		f: new_emit_node_factory(ctx)
-		resolver: resolver
-		opts: opts
-		target: opts.target
+		ctx:                     unsafe { ctx }
+		f:                       new_emit_node_factory(ctx)
+		resolver:                resolver
+		opts:                    opts
+		target:                  opts.target
 		use_define_class_fields: opts.compiler_options.get_use_define_for_class_fields()
 		experimental_decorators: opts.compiler_options.experimental_decorators.is_true()
 		emit_decorator_metadata: opts.compiler_options.emit_decorator_metadata.is_true()
-		downlevel_iteration: opts.compiler_options.downlevel_iteration.is_true()
+		downlevel_iteration:     opts.compiler_options.downlevel_iteration.is_true()
 	}
 	return t.visit_source_file(root)
 }
@@ -149,14 +150,14 @@ fn (mut t EsTransformer) lower_using_in_statements(items []mem.NodeId) mem.NodeL
 					helper := t.f.new_helper_identifier('__addDisposableResource')
 					call := t.f.new_call_expression(helper, mem.nil_node_id, mem.nil_node_list_id,
 						t.f.new_node_list([
-						t.f.new_identifier(env_name),
-						init,
-						t.f.new_token(if is_async {
-							ast.SyntaxKind.true_keyword
-						} else {
-							ast.SyntaxKind.false_keyword
-						}),
-					]))
+							t.f.new_identifier(env_name),
+							init,
+							t.f.new_token(if is_async {
+								ast.SyntaxKind.true_keyword
+							} else {
+								ast.SyntaxKind.false_keyword
+							}),
+						]))
 					new_decls << t.f.new_variable_declaration(t.ctx.name_of(d), mem.nil_node_id,
 						mem.nil_node_id, call)
 				}
@@ -309,8 +310,8 @@ fn (mut t EsTransformer) visit_variable_declaration_list(node mem.NodeId) mem.No
 	flags := t.ctx.flags(node)
 	new_decls := visit_node_list(mut t.ctx, t.ctx.get_list_field_row(node, &ast.slot_declarations),
 		fn [mut t] (id mem.NodeId) mem.NodeId {
-		return t.visit(id)
-	})
+			return t.visit(id)
+		})
 	mut new_flags := flags
 	if t.target == .es5 && (flags & (ast.nf_let | ast.nf_const)) != 0 {
 		new_flags = flags & ~(ast.nf_let | ast.nf_const)
@@ -917,9 +918,9 @@ fn (mut t EsTransformer) collect_param_decorators(params mem.NodeListId) ([]mem.
 				param_helper := t.f.new_helper_identifier('__param')
 				call := t.f.new_call_expression(param_helper, mem.nil_node_id, mem.nil_node_list_id,
 					t.f.new_node_list([
-					t.f.new_numeric_literal('${idx}'),
-					t.visit(t.ctx.expression_of(d)),
-				]))
+						t.f.new_numeric_literal('${idx}'),
+						t.visit(t.ctx.expression_of(d)),
+					]))
 				param_decs << call
 			}
 			cleaned << clone_node_with_new_modifiers(mut t.ctx, p, rest_mods)
@@ -1108,9 +1109,9 @@ fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, c
 		ext_helper := t.f.new_helper_identifier('__extends')
 		body_stmts << t.f.new_expression_statement(t.f.new_call_expression(ext_helper,
 			mem.nil_node_id, mem.nil_node_list_id, t.f.new_node_list([
-			t.f.new_identifier(class_name),
-			t.f.new_identifier('_super'),
-		])))
+				t.f.new_identifier(class_name),
+				t.f.new_identifier('_super'),
+			])))
 	}
 
 	mut has_ctor := false
@@ -1149,7 +1150,7 @@ fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, c
 		}
 		c_fn := t.f.new_function_declaration(mem.nil_node_list_id, mem.nil_node_id, t.f.new_identifier(class_name),
 			mem.nil_node_list_id, mem.empty_node_list_id, mem.nil_node_id, t.f.new_block(t.f.new_node_list(ctor_stmts),
-			ctor_stmts.len > 0))
+				ctor_stmts.len > 0))
 		mut prep := []mem.NodeId{cap: body_stmts.len + 1}
 		if body_stmts.len > 0 && base_expr != mem.nil_node_id {
 			prep << body_stmts[0]
@@ -1186,7 +1187,7 @@ fn (mut t EsTransformer) lower_class_es5(node mem.NodeId, mods mem.NodeListId, c
 	}
 	iife_fn := t.f.new_function_expression(mem.nil_node_list_id, mem.nil_node_id, mem.nil_node_id,
 		mem.nil_node_list_id, t.f.new_node_list(iife_params), mem.nil_node_id, t.f.new_block(t.f.new_node_list(body_stmts),
-		true))
+			true))
 	iife_call := t.f.new_call_expression(t.f.new_parenthesized_expression(iife_fn), mem.nil_node_id,
 		mem.nil_node_list_id, t.f.new_node_list(iife_args))
 	vdecl := t.f.new_variable_declaration(t.f.new_identifier(class_name), mem.nil_node_id,

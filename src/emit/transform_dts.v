@@ -17,16 +17,17 @@ pub mut:
 	diagnostics           []diag.Diagnostic
 }
 
+// transform_declarations implements the emit transform declarations operation.
 pub fn transform_declarations(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, mut opts TransformOptions) mem.NodeId {
 	is_mod := opts.compiler_options.get_emit_module_detection_kind() == .force
 		|| detect_is_external_module(ctx, root)
 	mut t := DtsTransformer{
-		ctx: unsafe { ctx }
-		f: new_emit_node_factory(ctx)
-		resolver: resolver
-		opts: opts
-		is_external_module: is_mod
-		strip_internal: opts.compiler_options.strip_internal.is_true()
+		ctx:                   unsafe { ctx }
+		f:                     new_emit_node_factory(ctx)
+		resolver:              resolver
+		opts:                  opts
+		is_external_module:    is_mod
+		strip_internal:        opts.compiler_options.strip_internal.is_true()
 		isolated_declarations: opts.compiler_options.isolated_declarations.is_true()
 	}
 	res := t.visit_source_file(root)

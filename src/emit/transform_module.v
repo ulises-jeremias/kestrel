@@ -14,41 +14,42 @@ struct CjsImportBinding {
 
 struct ModuleTransformer {
 pub mut:
-	ctx                     &EmitContext = unsafe { nil }
-	f                       EmitNodeFactory
-	resolver                EmitResolver
-	opts                    TransformOptions
-	effective_module_kind   tsmod.ModuleKind
-	es_module_interop       bool
-	rewrite_relative_exts   bool
-	disable_dyn_rewrite     bool
-	cjs_bindings            map[string]CjsImportBinding
-	cjs_exported_names      map[string]bool
-	cjs_exported_vars       map[string]bool
-	cjs_shadowed            map[string]int
-	need_es_module_marker   bool
-	has_export_equals       bool
-	has_module_syntax       bool
-	import_counter          int
+	ctx                   &EmitContext = unsafe { nil }
+	f                     EmitNodeFactory
+	resolver              EmitResolver
+	opts                  TransformOptions
+	effective_module_kind tsmod.ModuleKind
+	es_module_interop     bool
+	rewrite_relative_exts bool
+	disable_dyn_rewrite   bool
+	cjs_bindings          map[string]CjsImportBinding
+	cjs_exported_names    map[string]bool
+	cjs_exported_vars     map[string]bool
+	cjs_shadowed          map[string]int
+	need_es_module_marker bool
+	has_export_equals     bool
+	has_module_syntax     bool
+	import_counter        int
 }
 
+// transform_module implements the emit transform module operation.
 pub fn transform_module(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, opts TransformOptions) mem.NodeId {
 	eff_mod := effective_module_kind_for_file(opts.module_kind, opts.source_file_path)
 	mut t := ModuleTransformer{
-		ctx: unsafe { ctx }
-		f: new_emit_node_factory(ctx)
-		resolver: resolver
-		opts: opts
+		ctx:                   unsafe { ctx }
+		f:                     new_emit_node_factory(ctx)
+		resolver:              resolver
+		opts:                  opts
 		effective_module_kind: eff_mod
-		es_module_interop: opts.compiler_options.es_module_interop.is_true()
+		es_module_interop:     opts.compiler_options.es_module_interop.is_true()
 			|| opts.compiler_options.allow_synthetic_default_imports.is_true()
 			|| eff_mod == .node16 || eff_mod == .nodenext
 		rewrite_relative_exts: opts.compiler_options.rewrite_relative_import_extensions.is_true()
-		disable_dyn_rewrite: opts.compiler_options.disable_dynamic_import_extension_rewriting.is_true()
-		cjs_bindings: map[string]CjsImportBinding{}
-		cjs_exported_names: map[string]bool{}
-		cjs_exported_vars: map[string]bool{}
-		cjs_shadowed: map[string]int{}
+		disable_dyn_rewrite:   opts.compiler_options.disable_dynamic_import_extension_rewriting.is_true()
+		cjs_bindings:          map[string]CjsImportBinding{}
+		cjs_exported_names:    map[string]bool{}
+		cjs_exported_vars:     map[string]bool{}
+		cjs_shadowed:          map[string]int{}
 	}
 	return t.visit_source_file(root)
 }
@@ -309,6 +310,7 @@ fn (mut t ModuleTransformer) maybe_rewrite_specifier(spec_node mem.NodeId) mem.N
 	return res
 }
 
+// rewrite_relative_ts_extension implements the emit rewrite relative ts extension operation.
 pub fn rewrite_relative_ts_extension(specifier string) string {
 	if !specifier.starts_with('./') && !specifier.starts_with('../') {
 		return specifier
@@ -363,10 +365,10 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 		]), false)
 		call := t.f.new_call_expression(odp, mem.nil_node_id, mem.nil_node_list_id,
 			t.f.new_node_list([
-			t.f.new_identifier('exports'),
-			t.f.new_string_literal('__esModule', false),
-			desc,
-		]))
+				t.f.new_identifier('exports'),
+				t.f.new_string_literal('__esModule', false),
+				desc,
+			]))
 		out << t.f.new_expression_statement(call)
 	}
 
@@ -387,7 +389,11 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 							hoisted_void_names << nstr
 						}
 						t.cjs_exported_names[nstr] = true
-						init_k := if init != mem.nil_node_id { t.ctx.kind(init) } else { ast.SyntaxKind.unknown }
+						init_k := if init != mem.nil_node_id {
+							t.ctx.kind(init)
+						} else {
+							ast.SyntaxKind.unknown
+						}
 						if init == mem.nil_node_id || (init_k != .arrow_function
 							&& init_k != .function_expression && init_k != .class_expression) {
 							t.cjs_exported_vars[nstr] = true
@@ -663,13 +669,13 @@ fn (mut t ModuleTransformer) make_module_var_name(specifier string) string {
 	for i := 0; i < base.len; i++ {
 		b := base[i]
 		if (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || b == `_` || b == `$`
-			|| (clean.len > 0 && b >= `0` && b <= `9`) {
+			|| (clean != '' && b >= `0` && b <= `9`) {
 			clean += [b].bytestr()
 		} else {
 			clean += '_'
 		}
 	}
-	if clean.len == 0 {
+	if clean == '' {
 		clean = 'mod'
 	}
 	return '${clean}_${t.import_counter}'
@@ -726,7 +732,7 @@ fn (mut t ModuleTransformer) lower_cjs_import(node mem.NodeId) []mem.NodeId {
 		mod_var := t.make_module_var_name(spec_str)
 		t.cjs_bindings[t.ctx.text_of(def_name)] = CjsImportBinding{
 			module_var: mod_var
-			prop_name: 'default'
+			prop_name:  'default'
 			is_default: true
 		}
 		vdecl := t.f.new_variable_declaration(t.f.new_identifier(mod_var), mem.nil_node_id,
@@ -744,7 +750,7 @@ fn (mut t ModuleTransformer) lower_cjs_import(node mem.NodeId) []mem.NodeId {
 	if def_name != mem.nil_node_id {
 		t.cjs_bindings[t.ctx.text_of(def_name)] = CjsImportBinding{
 			module_var: mod_var
-			prop_name: 'default'
+			prop_name:  'default'
 			is_default: true
 		}
 		if t.es_module_interop {
@@ -763,7 +769,7 @@ fn (mut t ModuleTransformer) lower_cjs_import(node mem.NodeId) []mem.NodeId {
 			}
 			t.cjs_bindings[local_name] = CjsImportBinding{
 				module_var: mod_var
-				prop_name: prop_name
+				prop_name:  prop_name
 			}
 		}
 	} else if bindings != mem.nil_node_id && t.ctx.kind(bindings) == .namespace_import {
@@ -864,10 +870,10 @@ fn (mut t ModuleTransformer) lower_cjs_export(node mem.NodeId) []mem.NodeId {
 			]), false)
 			call := t.f.new_call_expression(odp, mem.nil_node_id, mem.nil_node_list_id,
 				t.f.new_node_list([
-				t.f.new_identifier('exports'),
-				t.f.new_string_literal(exp_name, false),
-				desc,
-			]))
+					t.f.new_identifier('exports'),
+					t.f.new_string_literal(exp_name, false),
+					desc,
+				]))
 			out << t.f.new_expression_statement(call)
 		}
 		return out

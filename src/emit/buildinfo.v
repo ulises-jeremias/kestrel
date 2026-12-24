@@ -110,10 +110,12 @@ pub mut:
 	version string = kestrel_compiler_version
 }
 
+// compute_content_hash implements the emit compute content hash operation.
 pub fn compute_content_hash(content string) string {
 	return xxh3_128_hex(content)
 }
 
+// compiler_options_to_build_info_map implements the emit compiler options to build info map operation.
 pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[string]json2.Any {
 	mut m := map[string]json2.Any{}
 	if opts.target != .none_ {
@@ -626,7 +628,7 @@ const ts7_compiler_options_order = [
 	'alwaysStrict',
 	'esModuleInterop',
 	'allowSyntheticDefaultImports',
-]
+]!
 
 fn write_json_any_map(mut sb strings.Builder, m map[string]json2.Any) {
 	mut ordered := []string{cap: m.len}
@@ -846,7 +848,7 @@ fn parse_build_info_program(val json2.Any) !BuildInfoProgram {
 			arr := item.as_array()
 			if arr.len >= 2 {
 				p.referenced_map << BuildInfoReferenceMapEntry{
-					file_id: BuildInfoFileId(arr[0].int())
+					file_id:         BuildInfoFileId(arr[0].int())
 					file_id_list_id: BuildInfoFileIdListId(arr[1].int())
 				}
 			}
@@ -879,19 +881,19 @@ fn parse_build_info_program(val json2.Any) !BuildInfoProgram {
 				[]json2.Any {
 					if item.len == 1 {
 						p.affected_files_pending_emit << BuildInfoFilePendingEmit{
-							file_id: BuildInfoFileId(item[0].int())
+							file_id:   BuildInfoFileId(item[0].int())
 							emit_kind: file_emit_all_dts
 						}
 					} else if item.len >= 2 {
 						p.affected_files_pending_emit << BuildInfoFilePendingEmit{
-							file_id: BuildInfoFileId(item[0].int())
+							file_id:   BuildInfoFileId(item[0].int())
 							emit_kind: FileEmitKind(u32(item[1].int()))
 						}
 					}
 				}
 				else {
 					p.affected_files_pending_emit << BuildInfoFilePendingEmit{
-						file_id: BuildInfoFileId(item.int())
+						file_id:   BuildInfoFileId(item.int())
 						emit_kind: file_emit_none
 					}
 				}
@@ -916,21 +918,21 @@ fn parse_build_info_program(val json2.Any) !BuildInfoProgram {
 							[]json2.Any {
 								if second.len == 0 {
 									p.emit_signatures << BuildInfoEmitSignature{
-										file_id: BuildInfoFileId(item[0].int())
+										file_id:                 BuildInfoFileId(item[0].int())
 										differs_only_in_dts_map: true
 									}
 								} else {
 									p.emit_signatures << BuildInfoEmitSignature{
-										file_id: BuildInfoFileId(item[0].int())
-										signature: second[0].str()
+										file_id:            BuildInfoFileId(item[0].int())
+										signature:          second[0].str()
 										differs_in_options: true
 									}
 								}
 							}
 							else {
 								p.emit_signatures << BuildInfoEmitSignature{
-									file_id: BuildInfoFileId(item[0].int())
-									signature: second.str()
+									file_id:       BuildInfoFileId(item[0].int())
+									signature:     second.str()
 									no_diff_write: item.len >= 3 && item[2].bool()
 								}
 							}
@@ -955,8 +957,8 @@ fn parse_build_info_file_info(val json2.Any) BuildInfoFileInfo {
 	match val {
 		string {
 			return BuildInfoFileInfo{
-				version: val
-				signature: val
+				version:             val
+				signature:           val
 				implied_node_format: .commonjs
 			}
 		}
@@ -978,11 +980,11 @@ fn parse_build_info_file_info(val json2.Any) BuildInfoFileInfo {
 				tsmod.ResolutionMode.commonjs
 			}
 			return BuildInfoFileInfo{
-				version: ver
-				signature: sig
-				no_signature: no_sig
+				version:              ver
+				signature:            sig
+				no_signature:         no_sig
 				affects_global_scope: aff
-				implied_node_format: fmt
+				implied_node_format:  fmt
 			}
 		}
 	}
@@ -994,7 +996,7 @@ fn parse_build_info_root(val json2.Any) BuildInfoRoot {
 			if val.len >= 2 {
 				return BuildInfoRoot{
 					start: BuildInfoFileId(val[0].int())
-					end: BuildInfoFileId(val[1].int())
+					end:   BuildInfoFileId(val[1].int())
 				}
 			}
 			return BuildInfoRoot{}
@@ -1033,29 +1035,29 @@ fn parse_build_info_diags_of_file(arr []json2.Any) BuildInfoDiagnosticsOfFile {
 			}
 		}
 		diags << BuildInfoDiagnostic{
-			file: if v := m['file'] { BuildInfoFileId(v.int()) } else { 0 }
-			no_file: if v := m['noFile'] { v.bool() } else { false }
-			pos: if v := m['pos'] { v.int() } else { 0 }
-			end: if v := m['end'] { v.int() } else { 0 }
-			code: if v := m['code'] { i32(v.int()) } else { 0 }
-			category: if v := m['category'] { v.int() } else { 0 }
-			source: if v := m['source'] { v.str() } else { '' }
-			message_text: mtext
-			message_key: mkey
-			message_args: margs
+			file:                if v := m['file'] { BuildInfoFileId(v.int()) } else { 0 }
+			no_file:             if v := m['noFile'] { v.bool() } else { false }
+			pos:                 if v := m['pos'] { v.int() } else { 0 }
+			end:                 if v := m['end'] { v.int() } else { 0 }
+			code:                if v := m['code'] { i32(v.int()) } else { 0 }
+			category:            if v := m['category'] { v.int() } else { 0 }
+			source:              if v := m['source'] { v.str() } else { '' }
+			message_text:        mtext
+			message_key:         mkey
+			message_args:        margs
 			reports_unnecessary: if v := m['reportsUnnecessary'] { v.bool() } else { false }
-			reports_deprecated: if v := m['reportsDeprecated'] { v.bool() } else { false }
-			skipped_on_no_emit: if v := m['skippedOnNoEmit'] { v.bool() } else { false }
+			reports_deprecated:  if v := m['reportsDeprecated'] { v.bool() } else { false }
+			skipped_on_no_emit:  if v := m['skippedOnNoEmit'] { v.bool() } else { false }
 		}
 	}
 	return BuildInfoDiagnosticsOfFile{
-		file_id: BuildInfoFileId(arr[0].int())
+		file_id:     BuildInfoFileId(arr[0].int())
 		diagnostics: diags
 	}
 }
 
 fn extract_diagnostic_key_and_args(code i32, message_text string) (string, []string) {
-	if code <= 0 || message_text.len == 0 {
+	if code <= 0 || message_text == '' {
 		return '', []string{}
 	}
 	tmpl := diag.diagnostic_by_code(u32(code)) or { return '', []string{} }
