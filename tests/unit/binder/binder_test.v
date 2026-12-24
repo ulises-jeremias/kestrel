@@ -636,7 +636,66 @@ export default function defaultFn() { return compute(true); }
 	assert nr.resolve_atom(sf.root, def_atom, binder.sym_function) == nr.resolve(sf.root,
 		'defaultFn', binder.sym_function)
 
+	// Verify infer R inside conditional_type resolves via nr_scope_flags_by_kind
+	infer_src := 'type Unwrap<T> = T extends Promise<infer R> ? R : never;'
+	isf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'infer_nr.ts'
+		path:      '/infer_nr.ts'
+	}, infer_src, .ts)
+	mut ibf := binder.bind_source_file(&isf, mod.CompilerOptions{})
+	inr := binder.new_name_resolver(&ibf, mod.CompilerOptions{}, binder.nil_symbol_table_id)
+	mut ia := unsafe { ibf.atoms }
+	r_atom := ia.get('R') or { mem.empty_atom_id }
+	assert r_atom != mem.empty_atom_id
+	stmt := isf.tree.list_at(isf.tree.statements_of(isf.root), 0)
+	cond_node := isf.tree.get_node_field(stmt, ast.slot_type[..])
+	assert isf.kind(cond_node) == .conditional_type
+	true_type := isf.tree.get_node_field(cond_node, ast.slot_true_type[..])
+	assert inr.resolve_atom(true_type, r_atom, binder.sym_type) != mem.nil_symbol_id
+	ibf.free()
+	mut isf_mut := isf
+	isf_mut.free()
+
 	bf.freeze()
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
+
+fn test_dts_zero_flow_small_tables_and_free_flows() {
+	dts_src := '
+interface Window {
+	document: Document;
+	alert(message?: any): void;
+}
+declare var window: Window;
+declare function setTimeout(handler: () => void, timeout?: number): number;
+declare namespace Intl {
+	interface DateTimeFormat {
+		format(date?: number): string;
+	}
+}
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'lib.test.d.ts'
+		path:      '/lib.test.d.ts'
+	}, dts_src, .ts)
+	assert sf.is_declaration_file
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	assert bf.use_unmanaged_maps
+	assert bf.symbol_tables.use_small
+	assert bf.u_flow.count() == 0
+	assert bf.flow_count <= 1
+
+	win_sym := bf.lookup_local(sf.root, 'Window')
+	assert win_sym != mem.nil_symbol_id
+	assert bf.symbol_name(win_sym) == 'Window'
+
+	bf.free_flows()
+	assert bf.flow_count == 0
+	assert bf.flows.nodes.len == 0
+	assert bf.lookup_local(sf.root, 'setTimeout') != mem.nil_symbol_id
+	bf.free_flows()
 	bf.free()
 	mut sf_mut := sf
 	sf_mut.free()

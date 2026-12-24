@@ -274,6 +274,10 @@ pub fn (mut b BoundFile) set_flow(node mem.NodeId, flow mem.FlowId) {
 	if b.use_unmanaged_maps {
 		b.u_flow.set(u32(node), u32(flow))
 	} else {
+		if (b.lazy_init_mask & bf_map_flow) == 0 {
+			b.node_to_flow = mem.new_flat_map_u32(8)
+			b.lazy_init_mask |= bf_map_flow
+		}
 		b.node_to_flow.set(u32(node), u32(flow))
 	}
 }
@@ -524,7 +528,7 @@ pub fn (b &BoundFile) symbol_name(id mem.SymbolId) string {
 		return ''
 	}
 	mut a := unsafe { b.atoms }
-	return a.text(sym.name_atom)
+	return a.text_view(sym.name_atom)
 }
 
 pub fn (b &BoundFile) symbol_display_name(id mem.SymbolId) string {
@@ -550,7 +554,7 @@ pub fn (b &BoundFile) lookup_symbol_by_atom(table SymbolTableId, atom mem.AtomId
 }
 
 pub fn (b &BoundFile) lookup_symbol(table SymbolTableId, name string) mem.SymbolId {
-	if table == nil_symbol_table_id || name.len == 0 || isnil(b.atoms) {
+	if table == nil_symbol_table_id || name == '' || isnil(b.atoms) {
 		return mem.nil_symbol_id
 	}
 	mut a := unsafe { b.atoms }
@@ -621,6 +625,38 @@ pub fn (mut b BoundFile) freeze() {
 	b.flows.freeze()
 	b.symbols.freeze()
 	b.symbol_tables.freeze()
+}
+
+// free_flows releases flow-graph slabs and node->flow maps (e.g. for .d.ts cleanup
+// after ProgramEnv merge) while preserving symbols and symbol tables. Safe to call multiple times.
+pub fn (mut b BoundFile) free_flows() {
+	b.flows.free()
+	is_lazy := (b.lazy_init_mask & bf_lazy_sentinel) != 0
+	if b.use_unmanaged_maps {
+		b.u_flow.free()
+		b.u_end_flow.free()
+		b.u_ret_flow.free()
+		b.u_fall_flow.free()
+	} else {
+		if !is_lazy || (b.lazy_init_mask & bf_map_flow) != 0 {
+			b.node_to_flow.free()
+			b.lazy_init_mask &= ~bf_map_flow
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_end_flow) != 0 {
+			b.node_to_end_flow.free()
+			b.lazy_init_mask &= ~bf_map_end_flow
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_return_flow) != 0 {
+			b.node_to_return_flow.free()
+			b.lazy_init_mask &= ~bf_map_return_flow
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
+			b.node_to_fallthrough_flow.free()
+			b.lazy_init_mask &= ~bf_map_fallthrough_flow
+		}
+	}
+	b.flow_count = 0
+	b.unreachable_flow = mem.nil_flow_id
 }
 
 // free_unmanaged releases 100% of C-heap unmanaged slabs and UnmanagedMapU32 tables

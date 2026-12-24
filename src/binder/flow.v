@@ -60,9 +60,18 @@ pub mut:
 }
 
 pub fn new_flow_pool(cap int) FlowPool {
-	eff_cap := if cap < 8 { 8 } else { cap }
+	eff_cap := if cap < 2 { 2 } else { cap }
+	ptr := mem.alloc_noscan_array[FlowNode](eff_cap)
+	nodes := unsafe {
+		array{
+			data:         ptr
+			len:          1
+			cap:          eff_cap
+			element_size: int(sizeof(FlowNode))
+		}
+	}
 	return FlowPool{
-		nodes:     make_unmanaged_array[FlowNode](eff_cap, 1)
+		nodes:     nodes
 		list_buf:  unsafe { empty_flow_ids }
 		unmanaged: true
 	}
