@@ -430,6 +430,46 @@ pub fn (env &ProgramEnv) has_exports(gid GlobalSymbolId) bool {
 	return env.symbols[gid].first_export != 0
 }
 
+@[inline]
+fn (mut env ProgramEnv) append_member_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
+	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
+		return
+	}
+	env.member_map.set((u64(gid) << 32) | u64(atom), target)
+	edge_id := env.child_edges.alloc_one(SymbolChildEdge{
+		name_atom: atom
+		target:    target
+	})
+	if env.symbols[gid].first_member == 0 {
+		env.symbols[gid].first_member = edge_id
+		env.symbols[gid].last_member = edge_id
+	} else {
+		mut tail := unsafe { env.child_edges.get(env.symbols[gid].last_member) }
+		tail.next = edge_id
+		env.symbols[gid].last_member = edge_id
+	}
+}
+
+@[inline]
+fn (mut env ProgramEnv) append_export_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
+	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
+		return
+	}
+	env.export_map.set((u64(gid) << 32) | u64(atom), target)
+	edge_id := env.child_edges.alloc_one(SymbolChildEdge{
+		name_atom: atom
+		target:    target
+	})
+	if env.symbols[gid].first_export == 0 {
+		env.symbols[gid].first_export = edge_id
+		env.symbols[gid].last_export = edge_id
+	} else {
+		mut tail := unsafe { env.child_edges.get(env.symbols[gid].last_export) }
+		tail.next = edge_id
+		env.symbols[gid].last_export = edge_id
+	}
+}
+
 fn (mut env ProgramEnv) set_member(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
 		return
@@ -556,7 +596,7 @@ fn is_global_aug_node(sf &ast.SourceFileData, node mem.NodeId) bool {
 		if name_pos == npos {
 			return true
 		}
-		if npos >= 0 && name_pos > npos && name_pos <= sf.text.len {
+		if npos >= 0 && name_pos > npos && sf.text.len > 0 && name_pos <= sf.text.len {
 			mut i := name_pos - 1
 			for i >= npos
 				&& (sf.text[i] == ` ` || sf.text[i] == `\t` || sf.text[i] == `\n` || sf.text[i] == `\r`) {
@@ -648,6 +688,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 	// Pre-count per-file decls & member/export edges so SymbolDeclArena and edge maps have 0 rehashes,
 	// and parallel workers can populate symbols/decls/parents lock-free at disjoint file_sym_base slots.
 	n_files := env.bound_files.len
+	mut did_parallel_sym_merge := false
+	mut file_has_edges := []bool{len: n_files}
 	if n_files > 0 && env.unmanaged_symbols {
 		mut file_decl_start := []u32{len: n_files}
 		mut cur_chunk_idx := u32(env.decl_arena.chunks.len)
@@ -658,16 +700,20 @@ fn (mut env ProgramEnv) merge_all_files() {
 		for f_idx in 0 .. n_files {
 			bf := env.bound_files[f_idx]
 			mut f_decls := 0
+			mut has_edge := false
 			for s_i in 1 .. bf.symbols.items.len {
 				ls := bf.symbols.get(mem.SymbolId(s_i))
 				f_decls += ls.declarations.len
 				if ls.members != binder.nil_symbol_table_id {
 					total_members += bf.symbol_tables.len(ls.members)
+					has_edge = true
 				}
 				if ls.exports != binder.nil_symbol_table_id {
 					total_exports += bf.symbol_tables.len(ls.exports)
+					has_edge = true
 				}
 			}
+			file_has_edges[f_idx] = has_edge
 			if cur_chunk_len + f_decls > 1_048_576 && cur_chunk_len > 0 {
 				chunk_caps << cur_chunk_len
 				cur_chunk_idx++
@@ -700,6 +746,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 			}
 		}
 		if env.symbols.len >= env.local_to_global_cap {
+			did_parallel_sym_merge = true
 			// Parallel Phase 1A: populate env.symbols, local_to_global_flat, decl_arena, parent, export_symbol
 			if n_files >= 64 && env.local_to_global_cap >= 4096 {
 				mut next_f := u64(0)
@@ -727,98 +774,133 @@ fn (mut env ProgramEnv) merge_all_files() {
 		bf := env.bound_files[f_idx]
 		sf := env.files[f_idx]
 		fid := sf.file_id
-		// Register every local symbol in this file if not yet mapped
-		for s_i in 1 .. bf.symbols.items.len {
-			lsym_id := mem.SymbolId(s_i)
-			if env.get_global_by_idx(f_idx, lsym_id) != nil_global_symbol_id {
-				continue
-			}
-			lsym := bf.symbols.get(lsym_id)
-			satom := if lsym.name_atom != mem.empty_atom_id {
-				lsym.name_atom
-			} else {
-				env.intern_atom(bf.symbol_name(lsym_id))
-			}
-			d_start, d_len := env.decl_arena.alloc_span(lsym.declarations.len)
-			if d_len > 0 {
-				decls := env.decl_arena.get_span(d_start, d_len)
-				unsafe {
-					mut dst_ptr := &SymbolDecl(decls.data)
-					for i, dn in lsym.declarations {
-						dst_ptr[i] = SymbolDecl{
-							file_id:   fid
-							node:      dn
-							local_sym: lsym_id
+		if !did_parallel_sym_merge {
+			// Register every local symbol in this file if not yet mapped
+			for s_i in 1 .. bf.symbols.items.len {
+				lsym_id := mem.SymbolId(s_i)
+				if env.get_global_by_idx(f_idx, lsym_id) != nil_global_symbol_id {
+					continue
+				}
+				lsym := bf.symbols.get(lsym_id)
+				satom := if lsym.name_atom != mem.empty_atom_id {
+					lsym.name_atom
+				} else {
+					env.intern_atom(bf.symbol_name(lsym_id))
+				}
+				d_start, d_len := env.decl_arena.alloc_span(lsym.declarations.len)
+				if d_len > 0 {
+					decls := env.decl_arena.get_span(d_start, d_len)
+					unsafe {
+						mut dst_ptr := &SymbolDecl(decls.data)
+						for i, dn in lsym.declarations {
+							dst_ptr[i] = SymbolDecl{
+								file_id:   fid
+								node:      dn
+								local_sym: lsym_id
+							}
 						}
 					}
 				}
-			}
-			gid := if env.symbols.len < env.symbols.cap {
-				id := GlobalSymbolId(env.symbols.len)
-				unsafe {
-					env.symbols.len++
-					mut p := &env.symbols[id]
-					p.id = id
-					p.flags = lsym.flags
-					p.name_atom = satom
-					if lsym.value_declaration != mem.nil_node_id {
-						p.value_file = fid
-						p.value_decl = lsym.value_declaration
+				gid := if env.symbols.len < env.symbols.cap {
+					id := GlobalSymbolId(env.symbols.len)
+					unsafe {
+						env.symbols.len++
+						mut p := &env.symbols[id]
+						p.id = id
+						p.flags = lsym.flags
+						p.name_atom = satom
+						if lsym.value_declaration != mem.nil_node_id {
+							p.value_file = fid
+							p.value_decl = lsym.value_declaration
+						}
+						p.decl_start = d_start
+						p.decl_len = d_len
 					}
-					p.decl_start = d_start
-					p.decl_len = d_len
-				}
-				id
-			} else {
-				id := env.alloc_global_symbol(lsym.flags, satom, '')
-				unsafe {
-					mut p := &env.symbols[id]
-					if lsym.value_declaration != mem.nil_node_id {
-						p.value_file = fid
-						p.value_decl = lsym.value_declaration
+					id
+				} else {
+					id := env.alloc_global_symbol(lsym.flags, satom, '')
+					unsafe {
+						mut p := &env.symbols[id]
+						if lsym.value_declaration != mem.nil_node_id {
+							p.value_file = fid
+							p.value_decl = lsym.value_declaration
+						}
+						p.decl_start = d_start
+						p.decl_len = d_len
 					}
-					p.decl_start = d_start
-					p.decl_len = d_len
+					id
 				}
-				id
+				env.set_global_by_idx(f_idx, lsym_id, gid)
 			}
-			env.set_global_by_idx(f_idx, lsym_id, gid)
 		}
 		// Wire parent / export_symbol and populate members / exports maps
-		for s_i in 1 .. bf.symbols.items.len {
-			lsym_id := mem.SymbolId(s_i)
-			gid := env.get_global_by_idx(f_idx, lsym_id)
-			if gid == nil_global_symbol_id {
-				continue
-			}
-			lsym := bf.symbols.get(lsym_id)
-			if env.symbols[gid].parent == nil_global_symbol_id && lsym.parent != mem.nil_symbol_id {
-				env.symbols[gid].parent = env.get_global_by_idx(f_idx, lsym.parent)
-			}
-			if env.symbols[gid].export_symbol == nil_global_symbol_id
-				&& lsym.export_symbol != mem.nil_symbol_id {
-				env.symbols[gid].export_symbol = env.get_global_by_idx(f_idx, lsym.export_symbol)
-			}
-			if lsym.members != binder.nil_symbol_table_id {
-				mkeys := bf.symbol_tables.keys(lsym.members)
-				for k in mkeys {
-					msym := bf.symbol_tables.get(lsym.members, k)
-					if msym != mem.nil_symbol_id {
-						mgid := env.get_global_by_idx(f_idx, msym)
-						if mgid != nil_global_symbol_id {
-							env.set_member(gid, k, mgid)
+		if !did_parallel_sym_merge || file_has_edges[f_idx] {
+			sym_base := env.file_sym_base[f_idx]
+			for s_i in 1 .. bf.symbols.items.len {
+				lsym_id := mem.SymbolId(s_i)
+				lsym := bf.symbols.get(lsym_id)
+				if did_parallel_sym_merge && lsym.members == binder.nil_symbol_table_id
+					&& lsym.exports == binder.nil_symbol_table_id {
+					continue
+				}
+				gid := if did_parallel_sym_merge {
+					GlobalSymbolId(sym_base + u32(s_i))
+				} else {
+					env.get_global_by_idx(f_idx, lsym_id)
+				}
+				if gid == nil_global_symbol_id {
+					continue
+				}
+				if !did_parallel_sym_merge {
+					if env.symbols[gid].parent == nil_global_symbol_id
+						&& lsym.parent != mem.nil_symbol_id {
+						env.symbols[gid].parent = env.get_global_by_idx(f_idx, lsym.parent)
+					}
+					if env.symbols[gid].export_symbol == nil_global_symbol_id
+						&& lsym.export_symbol != mem.nil_symbol_id {
+						env.symbols[gid].export_symbol = env.get_global_by_idx(f_idx,
+							lsym.export_symbol)
+					}
+				}
+				if lsym.members != binder.nil_symbol_table_id {
+					mkeys := bf.symbol_tables.keys(lsym.members)
+					fresh_m := env.symbols[gid].first_member == 0
+					for k in mkeys {
+						msym := bf.symbol_tables.get(lsym.members, k)
+						if msym != mem.nil_symbol_id {
+							mgid := if did_parallel_sym_merge {
+								GlobalSymbolId(sym_base + u32(msym))
+							} else {
+								env.get_global_by_idx(f_idx, msym)
+							}
+							if mgid != nil_global_symbol_id {
+								if fresh_m {
+									env.append_member_unchecked(gid, k, mgid)
+								} else {
+									env.set_member(gid, k, mgid)
+								}
+							}
 						}
 					}
 				}
-			}
-			if lsym.exports != binder.nil_symbol_table_id {
-				ekeys := bf.symbol_tables.keys(lsym.exports)
-				for k in ekeys {
-					esym := bf.symbol_tables.get(lsym.exports, k)
-					if esym != mem.nil_symbol_id {
-						egid := env.get_global_by_idx(f_idx, esym)
-						if egid != nil_global_symbol_id {
-							env.set_export(gid, k, egid)
+				if lsym.exports != binder.nil_symbol_table_id {
+					ekeys := bf.symbol_tables.keys(lsym.exports)
+					fresh_e := env.symbols[gid].first_export == 0
+					for k in ekeys {
+						esym := bf.symbol_tables.get(lsym.exports, k)
+						if esym != mem.nil_symbol_id {
+							egid := if did_parallel_sym_merge {
+								GlobalSymbolId(sym_base + u32(esym))
+							} else {
+								env.get_global_by_idx(f_idx, esym)
+							}
+							if egid != nil_global_symbol_id {
+								if fresh_e {
+									env.append_export_unchecked(gid, k, egid)
+								} else {
+									env.set_export(gid, k, egid)
+								}
+							}
 						}
 					}
 				}

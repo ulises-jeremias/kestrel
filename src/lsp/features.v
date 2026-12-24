@@ -370,7 +370,8 @@ fn format_callable_sig(mut snap Snapshot, ty mem.TypeId) string {
 	if sigs.len == 0 {
 		return ': ${snap.chk.type_to_string(ty)}'
 	}
-	sig := snap.chk.store.get_sig(sigs[0])
+	mat_sid := snap.chk.materialize_signature(sigs[0])
+	sig := snap.chk.store.get_sig(mat_sid)
 	params := snap.chk.store.sig_param_slice(sig.params_start, sig.params_len)
 	mut pstrs := []string{cap: params.len}
 	for i, p in params {
@@ -555,7 +556,7 @@ fn find_declaration_locations(mut snap Snapshot, fidx int, offset int, enc Posit
 				tsf := snap.env.source_file(target_fid)
 				if !isnil(tsf) {
 					return [LspLocation{
-						uri: path_to_uri(tsf.file_name)
+						uri:   path_to_uri(tsf.file_name)
 						range: LspRange{}
 					}]
 				}
@@ -582,7 +583,7 @@ fn find_declaration_locations(mut snap Snapshot, fidx int, offset int, enc Posit
 				dnode = dname
 			}
 			locs << LspLocation{
-				uri: path_to_uri(dsf.file_name)
+				uri:   path_to_uri(dsf.file_name)
 				range: text_range_to_lsp_range(dsf, trimmed_node_range(dsf, dnode), enc)
 			}
 		}
@@ -599,16 +600,18 @@ fn find_declaration_locations(mut snap Snapshot, fidx int, offset int, enc Posit
 		if obj_ty != mem.nil_type_id && pname != '' {
 			atom := unsafe { snap.env.atoms.intern(pname) }
 			if prop := snap.chk.get_property_of_type(obj_ty, atom) {
-				if prop.decl_file != mem.nil_file_id && prop.decl_node != mem.nil_node_id {
-					dsf := snap.env.source_file(prop.decl_file)
+				pfile := prop.decl_file()
+				pnode := snap.chk.store.prop_decl_node(prop)
+				if pfile != mem.nil_file_id && pnode != mem.nil_node_id {
+					dsf := snap.env.source_file(pfile)
 					if !isnil(dsf) {
-						mut dnode := prop.decl_node
+						mut dnode := pnode
 						dname := dsf.tree.name_of(dnode)
 						if dname != mem.nil_node_id {
 							dnode = dname
 						}
 						locs << LspLocation{
-							uri: path_to_uri(dsf.file_name)
+							uri:   path_to_uri(dsf.file_name)
 							range: text_range_to_lsp_range(dsf, trimmed_node_range(dsf, dnode),
 								enc)
 						}
@@ -680,7 +683,7 @@ pub fn provide_type_definition_json(mut snap Snapshot, file_path string, pos Lsp
 			dnode = dname
 		}
 		locs << LspLocation{
-			uri: path_to_uri(dsf.file_name)
+			uri:   path_to_uri(dsf.file_name)
 			range: text_range_to_lsp_range(dsf, trimmed_node_range(dsf, dnode), enc)
 		}
 	}
@@ -780,9 +783,9 @@ fn find_all_references(mut snap Snapshot, fidx int, offset int, include_decl boo
 				seen_keys[key] = true
 				hits << RefHit{
 					file_idx: i
-					sf: cur_sf
-					node: cand
-					is_decl: is_decl
+					sf:       cur_sf
+					node:     cand
+					is_decl:  is_decl
 				}
 			}
 		}
@@ -841,7 +844,7 @@ pub fn provide_references_json(mut snap Snapshot, file_path string, pos LspPosit
 	mut out := []string{cap: hits.len}
 	for h in hits {
 		loc := LspLocation{
-			uri: path_to_uri(h.sf.file_name)
+			uri:   path_to_uri(h.sf.file_name)
 			range: text_range_to_lsp_range(h.sf, trimmed_node_range(h.sf, h.node), enc)
 		}
 		out << loc.to_json()
@@ -999,8 +1002,8 @@ pub fn provide_completions_json(mut snap Snapshot, file_path string, pos LspPosi
 					}
 					seen[pname] = true
 					items << CompletionEntry{
-						label: pname
-						kind: if p.is_method { 2 } else { 10 }
+						label:  pname
+						kind:   if p.is_method() { 2 } else { 10 }
 						detail: snap.chk.type_to_string(p.prop_type)
 					}
 				}
@@ -1038,8 +1041,8 @@ pub fn provide_completions_json(mut snap Snapshot, file_path string, pos LspPosi
 						snap.mu.unlock()
 					}
 					items << CompletionEntry{
-						label: name
-						kind: lsp_completion_kind(sym.flags)
+						label:  name
+						kind:   lsp_completion_kind(sym.flags)
 						detail: detail
 					}
 				}
@@ -1062,7 +1065,7 @@ pub fn provide_completions_json(mut snap Snapshot, file_path string, pos LspPosi
 					seen[name] = true
 					items << CompletionEntry{
 						label: name
-						kind: lsp_completion_kind(bf.symbols.get(sym_id).flags)
+						kind:  lsp_completion_kind(bf.symbols.get(sym_id).flags)
 					}
 				}
 			}
@@ -1081,7 +1084,7 @@ pub fn provide_completions_json(mut snap Snapshot, file_path string, pos LspPosi
 			seen[name] = true
 			items << CompletionEntry{
 				label: name
-				kind: lsp_completion_kind(gsym.flags)
+				kind:  lsp_completion_kind(gsym.flags)
 			}
 			if items.len >= 200 {
 				break
@@ -1089,16 +1092,15 @@ pub fn provide_completions_json(mut snap Snapshot, file_path string, pos LspPosi
 		}
 
 		// Core TypeScript keywords
-		keywords := ['const', 'let', 'var', 'function', 'class', 'interface', 'type', 'enum',
-			'export', 'import', 'return', 'if', 'else', 'for', 'while', 'switch', 'case',
-			'break', 'continue', 'async', 'await', 'new', 'typeof', 'keyof', 'readonly',
-			'true', 'false', 'null', 'undefined']
+		keywords := ['const', 'let', 'var', 'function', 'class', 'interface', 'type', 'enum', 'export',
+			'import', 'return', 'if', 'else', 'for', 'while', 'switch', 'case', 'break', 'continue',
+			'async', 'await', 'new', 'typeof', 'keyof', 'readonly', 'true', 'false', 'null', 'undefined']
 		for kw in keywords {
 			if kw !in seen && (prefix == '' || kw.starts_with(prefix)) {
 				seen[kw] = true
 				items << CompletionEntry{
 					label: kw
-					kind: 14 // Keyword
+					kind:  14 // Keyword
 				}
 			}
 		}
@@ -1257,7 +1259,8 @@ pub fn provide_signature_help_json(mut snap Snapshot, file_path string, pos LspP
 	mut sig_jsons := []string{cap: sigs.len}
 	callee_name := sf.tree.text_of(callee)
 	for sid in sigs {
-		sig := snap.chk.store.get_sig(sid)
+		mat_sid := snap.chk.materialize_signature(sid)
+		sig := snap.chk.store.get_sig(mat_sid)
 		params := snap.chk.store.sig_param_slice(sig.params_start, sig.params_len)
 		mut p_labels := []string{cap: params.len}
 		mut p_jsons := []string{cap: params.len}
@@ -1416,7 +1419,7 @@ fn collect_ws_symbols(sf &ast.SourceFileData, uri string, node mem.NodeId, q_low
 	name := if name_node != mem.nil_node_id { sf.tree.text_of(name_node) } else { '' }
 	if name != '' && (q_lower == '' || name.to_lower().contains(q_lower)) {
 		loc := LspLocation{
-			uri: uri
+			uri:   uri
 			range: text_range_to_lsp_range(sf, trimmed_node_range(sf, if name_node != mem.nil_node_id {
 				name_node
 			} else {
@@ -1470,7 +1473,7 @@ pub fn provide_code_actions_json(mut snap Snapshot, file_path string, uri string
 				suggested[missing_name] = true
 				rel := fs.get_relative_path_from_file(sf.file_name, osf.file_name, fs.ComparePathsOptions{
 					use_case_sensitive_file_names: snap.prog.fsys.use_case_sensitive_file_names()
-					current_directory: snap.current_dir
+					current_directory:             snap.current_dir
 				})
 				mod_spec := fs.remove_file_extension(rel)
 				import_line := "import { ${missing_name} } from '${mod_spec}';\n"
@@ -1498,9 +1501,8 @@ pub fn provide_code_actions_json(mut snap Snapshot, file_path string, uri string
 
 // ── 8. SemanticTokens/Full ────────────────────────────────────────────────────
 
-pub const semantic_token_types = ['namespace', 'class', 'enum', 'interface', 'struct',
-	'typeParameter', 'type', 'parameter', 'variable', 'property', 'enumMember', 'function',
-	'method', 'keyword']
+pub const semantic_token_types = ['namespace', 'class', 'enum', 'interface', 'struct', 'typeParameter',
+	'type', 'parameter', 'variable', 'property', 'enumMember', 'function', 'method', 'keyword']
 
 pub const semantic_token_modifiers = ['declaration', 'readonly', 'static', 'async']
 
@@ -1598,11 +1600,11 @@ fn collect_semantic_tokens(mut snap Snapshot, fidx int, node mem.NodeId, enc Pos
 			ep := offset_to_lsp_pos(sf.text, &sf.line_map, int(tr.end), enc)
 			if sp.line == ep.line && ep.character > sp.character {
 				out << SemToken{
-					line: sp.line
-					char: sp.character
+					line:   sp.line
+					char:   sp.character
 					length: ep.character - sp.character
-					ttype: ttype
-					mods: mods
+					ttype:  ttype
+					mods:   mods
 				}
 			}
 		}
@@ -1654,7 +1656,8 @@ fn collect_inlay_hints(mut snap Snapshot, fidx int, node mem.NodeId, start_off i
 					snap.chk.get_call_signatures_of_type(callee_ty)
 				}
 				if sigs.len > 0 {
-					sig := snap.chk.store.get_sig(sigs[0])
+					mat_sid := snap.chk.materialize_signature(sigs[0])
+					sig := snap.chk.store.get_sig(mat_sid)
 					params := snap.chk.store.sig_param_slice(sig.params_start, sig.params_len)
 					for i, arg in args {
 						if i >= params.len {

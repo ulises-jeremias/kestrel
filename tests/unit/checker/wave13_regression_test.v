@@ -318,3 +318,104 @@ export function isBound(el: NonDeleted<LinearElement>): boolean {
 		assert rf.diagnostics.len == 0, 'fast mode errors: ${rf.diagnostics}'
 	}
 }
+
+fn test_w13b_lazy_members_plain_and_generic_props() {
+	src := '
+interface PlainAndGeneric<T> {
+  readonly fixedCount: number;
+  readonly fixedTag: string;
+  value: T;
+  mapValue<U>(fn: (x: T) => U): PlainAndGeneric<U>;
+}
+interface AllPlain<T> {
+  readonly a: number;
+  readonly b: string;
+}
+declare const box: PlainAndGeneric<number>;
+declare const plainBox: AllPlain<{ deep: string }>;
+const c: number = box.fixedCount;
+const t: string = box.fixedTag;
+const v: number = box.value;
+const mapped: PlainAndGeneric<boolean> = box.mapValue((n) => n > 0);
+const pa: number = plainBox.a;
+const pb: string = plainBox.b;
+'
+	res := w13_check(src)
+	assert res.diagnostics.len == 0, 'unexpected lazy members diags: ${res.diagnostics}'
+}
+
+fn test_w13b_lazy_sig_shell_nested_and_void_param() {
+	src := '
+type MaybeVoid<T> = T extends "empty" ? void : { readonly val: T };
+interface Factory<T> {
+  make<U>(arg: MaybeVoid<T>, extra: U): { readonly t: T; readonly u: U };
+  makeOpt(arg: MaybeVoid<T>): T;
+}
+declare const fEmpty: Factory<"empty">;
+declare const fStr: Factory<"hello">;
+const r1: { readonly t: "empty"; readonly u: number } = fEmpty.make(undefined, 42);
+const r2: "empty" = fEmpty.makeOpt();
+const r3: { readonly t: "hello"; readonly u: boolean } = fStr.make({ val: "hello" }, true);
+const r4: "hello" = fStr.makeOpt({ val: "hello" });
+'
+	res := w13_check(src)
+	assert res.diagnostics.len == 0, 'unexpected S3 shell diags: ${res.diagnostics}'
+}
+
+fn test_w13b_fast_expando_props_determinism() {
+	comp_src := '
+const Sub = (props: { label: string }) => props.label;
+export const Comp = (props: { count: number }) => props.count;
+Comp.Sub = Sub;
+export type CompType = typeof Comp;
+'
+	user_a := '
+import { Comp } from "./comp";
+export const x: number = Comp({ count: 1 });
+export const y: string = Comp.Sub({ label: "ok" });
+'
+	user_b := '
+import { Comp } from "./comp";
+export const a: string = Comp.Sub({ label: "b" });
+export const b: number = Comp({ count: 2 });
+'
+	mut opts := w13_strict_opts()
+	opts.module = .esnext
+	specs := [
+		W13FileSpec{
+			name: 'comp.ts'
+			text: comp_src
+		},
+		W13FileSpec{
+			name: 'user_a.ts'
+			text: user_a
+		},
+		W13FileSpec{
+			name: 'user_b.ts'
+			text: user_b
+		},
+	]
+	rs := w13_check_files(specs, opts, .single_threaded, 1)
+	assert rs.diagnostics.len == 0, 'single expando errors: ${rs.diagnostics}'
+	for _ in 0 .. 4 {
+		rf := w13_check_files(specs, opts, .fast, 4)
+		assert rf.diagnostics.len == 0, 'fast expando errors: ${rf.diagnostics}'
+	}
+}
+
+fn test_w13b_relative_side_effect_import_ts2882() {
+	src := '
+import "./missing-side-effect";
+export const ok = 1;
+'
+	mut opts := w13_strict_opts()
+	opts.module = .esnext
+	res := w13_check_files([
+		W13FileSpec{
+			name: 'entry.ts'
+			text: src
+		},
+	], opts, .single_threaded, 1)
+	assert res.diagnostics.len == 1, 'expected 1 TS2882 diag, got: ${res.diagnostics}'
+	assert res.diagnostics[0].code == 2882, 'expected code 2882, got: ${res.diagnostics[0].code}'
+}

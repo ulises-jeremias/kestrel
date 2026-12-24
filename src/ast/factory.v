@@ -8,14 +8,14 @@ import mem
 pub struct NodeFactory {
 pub mut:
 	tree        &AstTree = unsafe { nil }
-	set_parents bool = true
+	set_parents bool     = true
 	node_count  int
 	text_count  int
 }
 
 pub fn new_node_factory(tree &AstTree, set_parents bool) NodeFactory {
 	return NodeFactory{
-		tree: unsafe { tree }
+		tree:        unsafe { tree }
 		set_parents: set_parents
 	}
 }
@@ -138,7 +138,11 @@ pub fn (mut f NodeFactory) new_literal(kind SyntaxKind, text string, tok_flags T
 pub fn (mut f NodeFactory) new_jsx_text(text string, contains_only_ws bool, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	f.text_count++
 	bits := if contains_only_ws { nb_contains_only_trivia_white_spaces } else { nb_none }
-	kind := if contains_only_ws { SyntaxKind.jsx_text_all_white_spaces } else { SyntaxKind.jsx_text }
+	kind := if contains_only_ws {
+		SyntaxKind.jsx_text_all_white_spaces
+	} else {
+		SyntaxKind.jsx_text
+	}
 	id := f.alloc(kind, bits, flags, pos, end)
 	tidx := f.tree.add_text(text)
 	f.tree.set_field_row(id, &slot_text, tidx)
@@ -202,7 +206,8 @@ pub fn (mut f NodeFactory) new_type_parameter_declaration(modifiers mem.NodeList
 
 @[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_parameter_declaration(modifiers mem.NodeListId, dot_dot_dot mem.NodeId, name mem.NodeId, question mem.NodeId, type_node mem.NodeId, initializer mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
-	id := f.alloc(.parameter, nb_none, flags, pos, end)
+	eff_flags := if question != mem.nil_node_id { flags | nf_optional_question } else { flags }
+	id := f.alloc(.parameter, nb_none, eff_flags, pos, end)
 	f.tree.set_field_row(id, &slot_modifiers, u32(modifiers))
 	f.tree.set_field_row(id, &slot_dot_dot_dot_token, u32(dot_dot_dot))
 	f.tree.set_field_row(id, &slot_name, u32(name))

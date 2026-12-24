@@ -60,7 +60,9 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	cap_metas := if initial_lists < 16 { 16 } else { initial_lists }
 	cap_nodes := if initial_list_nodes < 32 { 32 } else { initial_list_nodes }
 	_ = initial_texts
-	metas_ptr := mem.alloc_noscan_array[NodeListMeta](cap_metas)
+	metas_ptr := unsafe {
+		&NodeListMeta(mem.alloc_noscan_raw(uint(cap_metas) * uint(sizeof(NodeListMeta))))
+	}
 	// Index 0 = nil list, Index 1 = empty list
 	unsafe {
 		metas_ptr[0] = NodeListMeta{
@@ -78,7 +80,9 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 			modifier_flags: mf_none
 		}
 	}
-	nodes_ptr := mem.alloc_noscan_array[mem.NodeId](cap_nodes)
+	nodes_ptr := unsafe {
+		&mem.NodeId(mem.alloc_noscan_raw(uint(cap_nodes) * uint(sizeof(mem.NodeId))))
+	}
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	return AstTree{
 		pool:            mem.new_node_slab_pool(initial_words)
@@ -151,9 +155,12 @@ fn (mut t AstTree) push_list_meta(meta NodeListMeta) mem.NodeListId {
 	mut a := unsafe { &array(&t.list_metas) }
 	if _unlikely_(a.len >= a.cap) {
 		new_cap := if a.cap < 16 { 16 } else { a.cap * 2 }
-		old_bytes := uint(a.cap) * sizeof(NodeListMeta)
 		new_bytes := uint(new_cap) * sizeof(NodeListMeta)
-		a.data = mem.realloc_noscan_zero(a.data, old_bytes, new_bytes)
+		next := unsafe { C.realloc(a.data, new_bytes) }
+		if _unlikely_(next == unsafe { nil }) {
+			panic('AstTree: out of memory growing list_metas')
+		}
+		a.data = next
 		a.cap = new_cap
 	}
 	unsafe {
@@ -174,9 +181,12 @@ fn (mut t AstTree) ensure_list_nodes_cap(need int) {
 	for new_cap < need {
 		new_cap *= 2
 	}
-	old_bytes := uint(a.cap) * sizeof(mem.NodeId)
 	new_bytes := uint(new_cap) * sizeof(mem.NodeId)
-	a.data = mem.realloc_noscan_zero(a.data, old_bytes, new_bytes)
+	next := unsafe { C.realloc(a.data, new_bytes) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('AstTree: out of memory growing list_nodes')
+	}
+	a.data = next
 	a.cap = new_cap
 }
 

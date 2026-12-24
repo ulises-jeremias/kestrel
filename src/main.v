@@ -30,7 +30,7 @@ fn main() {
 		}
 	}
 	code := cli.run(os.args)
-	$if !gcboehm ?&& linux && !freestanding {
+	$if !gcboehm ?&& !pgo_train ?&& linux && !freestanding {
 		unsafe {
 			C.fflush(nil)
 			C._exit(code)

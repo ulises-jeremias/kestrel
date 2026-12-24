@@ -29,7 +29,7 @@ interface MiniArray<T> {
 declare function miniLog(msg: string): void;
 declare const MINI_VERSION: 1;
 '
-	atoms1 := mem.new_atom_table()
+	atoms1 := mem.new_preseeded_atom_table()
 	defer {
 		atoms1.free()
 	}
@@ -407,7 +407,7 @@ fn test_lib_snapshot_stat_fast_path_and_direct_mmap() {
 	lib_txt := 'declare interface FastBox<T> { value: T; }\ndeclare function makeFast<T>(v: T): FastBox<T>;\n'
 	os.write_file(lib_path, lib_txt) or { panic(err) }
 
-	atoms1 := mem.new_atom_table()
+	atoms1 := mem.new_preseeded_atom_table()
 	defer {
 		atoms1.free()
 	}
@@ -441,13 +441,13 @@ fn test_lib_snapshot_stat_fast_path_and_direct_mmap() {
 		enabled:        true
 		keep_in_memory: false
 	}
-	atoms2 := mem.new_atom_table()
+	atoms2 := mem.new_preseeded_atom_table()
 	defer {
 		atoms2.free()
 	}
 	sf2, bf2, read_txt, chash := store2.try_instantiate_fast('lib.fast.d.ts', lib_path,
-		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(3), true) or {
-		panic('expected stat-matched .klib v4 direct hit')
+		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(3), true, false) or {
+		panic('expected stat-matched .klib v5 direct hit')
 	}
 	assert read_txt == lib_txt
 	assert chash != ''
@@ -460,10 +460,42 @@ fn test_lib_snapshot_stat_fast_path_and_direct_mmap() {
 	bf2_mut.free()
 	sf2_mut.free()
 
+	// skip_text fast-path skips reading disk .d.ts text while preserving line_starts and symbols
+	sf3, bf3, skipped_txt, chash3 := store2.try_instantiate_fast('lib.fast.d.ts', lib_path,
+		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(5), false, true) or {
+		panic('expected stat-matched .klib v5 skip_text hit')
+	}
+	assert skipped_txt == ''
+	assert sf3.text == ''
+	assert sf3.line_starts.len > 1
+	assert chash3 == ''
+	assert bf3.lookup_symbol(bf3.locals, 'FastBox') != mem.nil_symbol_id
+	assert bf3.lookup_symbol(bf3.locals, 'makeFast') != mem.nil_symbol_id
+	mut sf3_mut := unsafe { sf3 }
+	mut bf3_mut := unsafe { bf3 }
+	bf3_mut.free()
+	sf3_mut.free()
+
+	// Non-preseeded AtomTable fallback still remaps well-known preseeded atoms cleanly
+	atoms_unseeded := mem.new_atom_table()
+	defer {
+		atoms_unseeded.free()
+	}
+	sf4, bf4, _, _ := store2.try_instantiate_fast('lib.fast.d.ts', lib_path, lib_path,
+		int(tsmod.ScriptTarget.es2022), atoms_unseeded, mem.FileId(6), false, true) or {
+		panic('expected fallback remap on non-preseeded AtomTable')
+	}
+	assert bf4.lookup_symbol(bf4.locals, 'FastBox') != mem.nil_symbol_id
+	assert bf4.lookup_symbol(bf4.locals, 'makeFast') != mem.nil_symbol_id
+	mut sf4_mut := unsafe { sf4 }
+	mut bf4_mut := unsafe { bf4 }
+	bf4_mut.free()
+	sf4_mut.free()
+
 	// Modifying source file invalidates stat check cleanly
 	os.write_file(lib_path, lib_txt + '\ndeclare const EXTRA_FAST: number;\n') or { panic(err) }
 	assert store2.try_instantiate_fast('lib.fast.d.ts', lib_path, lib_path, int(tsmod.ScriptTarget.es2022),
-		atoms2, mem.FileId(4), false) == none
+		atoms2, mem.FileId(4), false, false) == none
 }
 
 fn test_sharded_dir_cache_accessible_entries_and_missing_dirs() {
@@ -531,6 +563,9 @@ fn test_purge_allocator_pages_and_dead_dts_drop() {
 	for i, sf in prog.files {
 		if sf.is_declaration_file {
 			assert prog.bound_files[i].flows.nodes.len == 0
+			assert sf.text == ''
+		} else {
+			assert sf.text != ''
 		}
 	}
 }

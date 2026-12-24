@@ -1548,7 +1548,7 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 					atom := c.intern_atom(key_txt)
 					if prop := c.get_property_of_type(parent_ty, atom) {
 						prop_ty = prop.prop_type
-						if prop.is_optional && c.strict_null_checks() {
+						if prop.is_optional() && c.strict_null_checks() {
 							prop_ty = c.get_optional_type(prop_ty, true)
 						}
 					} else if idx_ty := c.get_index_type_of_type_by_kind(parent_ty, .string) {
@@ -1560,7 +1560,7 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 						for m in members {
 							if mp := c.get_property_of_type(m, atom) {
 								mut mt := mp.prop_type
-								if mp.is_optional && c.strict_null_checks() {
+								if mp.is_optional() && c.strict_null_checks() {
 									mt = c.get_optional_type(mt, true)
 								}
 								u_parts << mt
@@ -1687,8 +1687,8 @@ fn (mut c Checker) erase_sig_type_params_for_overload(sig_id mem.SignatureId) me
 }
 
 fn (mut c Checker) is_overload_compatible_with_impl(ov_id mem.SignatureId, impl_id mem.SignatureId) bool {
-	eff_ov_id := c.erase_sig_type_params_for_overload(ov_id)
-	eff_im_id := c.erase_sig_type_params_for_overload(impl_id)
+	eff_ov_id := c.materialize_signature(c.erase_sig_type_params_for_overload(ov_id))
+	eff_im_id := c.materialize_signature(c.erase_sig_type_params_for_overload(impl_id))
 	ov := c.store.get_sig(eff_ov_id)
 	im := c.store.get_sig(eff_im_id)
 	ov_params := c.store.sig_param_slice(ov.params_start, ov.params_len)
@@ -1743,7 +1743,7 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 			if fn_ctx != mem.nil_type_id {
 				sigs := c.get_call_signatures_of_type(fn_ctx)
 				if sigs.len > 0 {
-					ctx_ret = c.store.get_sig(sigs[0]).resolved_ret_type
+					ctx_ret = c.get_sig_ret_type(sigs[0])
 					if is_gen {
 						ctx_ret = c.unwrap_generator_return_type(ctx_ret, is_async)
 					} else if is_async {
@@ -1997,7 +1997,7 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 					if base_type != mem.nil_type_id {
 						if bp := c.get_property_of_type(base_type, c.intern_atom(m_txt)) {
 							has_in_base = true
-							base_is_abstract = bp.is_abstract
+							base_is_abstract = bp.is_abstract()
 						}
 					}
 					if is_m_override && !has_in_base {
@@ -2101,7 +2101,7 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 			&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient) {
 			for bpi in 0 .. brm.props_len {
 				bp := c.store.prop_at(brm.props_start + bpi)
-				if !bp.is_abstract {
+				if !bp.is_abstract() {
 					continue
 				}
 				pname := c.atom_text(bp.name_atom)
@@ -2321,9 +2321,8 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 			if target_fid == mem.nil_file_id
 				&& c.env.lookup_ambient_module(spec) == nil_global_symbol_id {
 				is_side_effect := ic == mem.nil_node_id
-				is_rel := spec.starts_with('.') || spec.starts_with('/')
 				if !is_side_effect || c.env.options.get_no_unchecked_side_effect_imports() {
-					if is_side_effect && !is_rel {
+					if is_side_effect {
 						c.error_at_node(mod_spec, 2882, spec)
 					} else {
 						c.error_at_node(mod_spec, 2307, spec)
@@ -2607,7 +2606,7 @@ fn (mut c Checker) check_return_statement(node mem.NodeId) {
 			if fn_ctx != mem.nil_type_id {
 				sigs := c.get_call_signatures_of_type(fn_ctx)
 				if sigs.len > 0 {
-					expected_ret = c.store.get_sig(sigs[0]).resolved_ret_type
+					expected_ret = c.get_sig_ret_type(sigs[0])
 					if is_gen {
 						expected_ret = c.unwrap_generator_return_type(expected_ret, is_async)
 					} else if is_async {
@@ -2802,11 +2801,12 @@ fn (mut c Checker) get_property_name_text(name_node mem.NodeId) string {
 									ed
 								}
 								if base_ed.literal_kind == .number {
-									ni := int(base_ed.num_val)
-									return if f64(ni) == base_ed.num_val {
+									nv := base_ed.f64_val()
+									ni := int(nv)
+									return if f64(ni) == nv {
 										ni.str()
 									} else {
-										'${base_ed.num_val}'
+										'${nv}'
 									}
 								}
 							}
@@ -2865,13 +2865,41 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 	}
 	sym_id := c.get_resolved_symbol(name_node)
 	if sym_id != nil_global_symbol_id {
+		mut eff_ty := ty
+		sym := c.env.get_symbol_compact(sym_id)
+		if !c.resolving_symbols.contains(u64(sym_id))
+			&& (c.store.flags(eff_ty) & (tf_object | tf_union)) == tf_object
+			&& (sym.flags & binder.sym_variable) != 0 && sym.value_file == c.sf.file_id
+			&& sym.value_decl != mem.nil_node_id
+			&& c.sf.kind(sym.value_decl) == .variable_declaration
+			&& c.sf.tree.type_of(sym.value_decl) == mem.nil_node_id {
+			init_n := c.sf.tree.initializer_of(sym.value_decl)
+			unw_init := if init_n != mem.nil_node_id {
+				binder.skip_parentheses(c.sf, init_n)
+			} else {
+				mem.nil_node_id
+			}
+			mut init_sym_id := nil_global_symbol_id
+			if unw_init != mem.nil_node_id
+				&& c.sf.kind(unw_init) in [.arrow_function, .function_expression,
+					.object_literal_expression] {
+				init_sym_id = c.get_resolved_symbol(unw_init)
+			}
+			if sym.first_export != 0
+				|| (init_sym_id != nil_global_symbol_id && init_sym_id != sym_id
+					&& c.env.get_symbol_compact(init_sym_id).first_export != 0) {
+				c.resolving_symbols.set(u64(sym_id), 1)
+				eff_ty = c.merge_expando_props_into_type(eff_ty, sym_id, init_sym_id)
+				c.resolving_symbols.delete(u64(sym_id))
+			}
+		}
 		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
-		links.resolved_type = ty
+		links.resolved_type = eff_ty
 		c.symbol_links.set(u64(sym_id), links)
 		if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.len
-			&& ty != c.store.error_type && c.resolving_symbols.count() == 0
-			&& c.resolving_declared_symbols.count() == 0 {
-			c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types, sym_id, u64(ty))
+			&& eff_ty != c.store.error_type && c.resolving_symbols.count() == 0
+			&& c.resolving_declared_symbols.count() == 0 && sym.decl_len <= 1 {
+			c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types, sym_id, u64(eff_ty))
 		}
 	}
 }

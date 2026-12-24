@@ -26,8 +26,8 @@ pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken)
 	}
 	if opts.fast == .ts_true {
 		cpus := runtime.nr_cpus()
-		max_fast := if cpus > 6 {
-			6
+		max_fast := if cpus > 8 {
+			8
 		} else if cpus > 1 {
 			cpus
 		} else {
@@ -88,7 +88,7 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 			}
 			cpus := runtime.nr_cpus()
 			least := if cpus < 4 { cpus } else { 4 }
-			cap_w := if cpus < 6 { cpus } else { 6 }
+			cap_w := if cpus < 8 { cpus } else { 8 }
 			by_files := (active_files + 15) / 16
 			by_nodes := int(total_nodes / 4000)
 			filled := if by_files > by_nodes { by_files } else { by_nodes }
