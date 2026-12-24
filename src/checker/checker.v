@@ -313,6 +313,7 @@ pub mut:
 	inf_ctx_pool               [16]InferenceContext
 	inf_ctx_used               int
 	rel_write_count            u64
+	ts2589_nil_count           int
 	instantiation_depth        int
 	alias_expand_depth         int
 	sig_rel_depth              int
@@ -858,6 +859,12 @@ pub fn (mut c Checker) error_at_node(node mem.NodeId, code u32, args ...string) 
 	if c.should_skip_file_diagnostics(c.sf) {
 		return
 	}
+	if code == 2589 && node == mem.nil_node_id {
+		if c.ts2589_nil_count >= 1 {
+			return
+		}
+		c.ts2589_nil_count++
+	}
 	r := if node != mem.nil_node_id {
 		binder.get_error_range_for_node(c.sf, node)
 	} else {
@@ -925,6 +932,7 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
 	if prev_checking < 0 && c.flow_depth == 0 {
+		c.ts2589_nil_count = 0
 		c.flow_ref_cache.clear()
 		c.flow_assign_cache.clear()
 		c.flow_state_map.clear()
@@ -1768,6 +1776,9 @@ fn (mut c Checker) has_contextual_parameter_type(param mem.NodeId) bool {
 	pk := c.sf.kind(parent)
 	if pk == .arrow_function || pk == .function_expression {
 		return c.get_contextual_type_for_node(parent) != mem.nil_type_id
+	}
+	if pk == .method_declaration {
+		return c.contextual_type_stack.contains(u64(parent))
 	}
 	if pk == .set_accessor {
 		return true

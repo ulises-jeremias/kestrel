@@ -759,7 +759,8 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 	tpl_ty := td.type1
 	con_ty := td.type2
 	con_idx := ctx.find_param_index(con_ty)
-	if con_idx >= 0 && !ctx.inferences[con_idx].is_fixed && sm.props_len > 0 {
+	if con_idx >= 0 && td.type3 == mem.nil_type_id && !ctx.inferences[con_idx].is_fixed
+		&& sm.props_len > 0 {
 		for i in 0 .. sm.props_len {
 			sp := c.store.prop_at(sm.props_start + i)
 			if sp.name_atom == mem.empty_atom_id {
@@ -776,6 +777,17 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 				}
 			}
 		}
+	}
+	if td.type3 != mem.nil_type_id && con_idx >= 0 && tpl_ty == map_tp
+		&& !ctx.inferences[con_idx].is_fixed && sm.props_len > 0 {
+		for i in 0 .. sm.props_len {
+			sp := c.store.prop_at(sm.props_start + i)
+			if sp.name_atom == mem.empty_atom_id {
+				continue
+			}
+			c.infer_types(mut ctx, sp.prop_type, con_ty, contravariant, depth + 1)
+		}
+		return
 	}
 	// Homomorphic mapped type (e.g. Partial<T>, Readonly<T>): infer T from source
 	con_d := c.store.get(con_ty)
@@ -1226,6 +1238,58 @@ fn (mut c Checker) instantiate_type_with_inferences(ty mem.TypeId, ctx &Inferenc
 		vals.free()
 	}
 	return c.instantiate_type(ty, m)
+}
+
+fn (mut c Checker) create_pass2_fixing_mapper(type_params []mem.TypeId, mut ctx InferenceContext, has_ret_ctx bool, mut ret_ctx InferenceContext) MapperId {
+	if type_params.len <= 8 {
+		mut s_vals := [8]mem.TypeId{}
+		for idx in 0 .. type_params.len {
+			if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0 {
+				s_vals[idx] = c.get_inferred_type_at(mut ctx, idx)
+			} else if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
+				|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
+				s_vals[idx] = c.get_inferred_type_at(mut ret_ctx, idx)
+			} else {
+				s_vals[idx] = type_params[idx]
+			}
+		}
+		return c.store.create_type_mapper(type_params, ptr_view(unsafe { &s_vals[0] }, type_params.len))
+	}
+	mut vals := []mem.TypeId{cap: type_params.len}
+	for idx in 0 .. type_params.len {
+		if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0 {
+			vals << c.get_inferred_type_at(mut ctx, idx)
+		} else if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
+			|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
+			vals << c.get_inferred_type_at(mut ret_ctx, idx)
+		} else {
+			vals << type_params[idx]
+		}
+	}
+	m := c.store.create_type_mapper(type_params, vals)
+	unsafe {
+		vals.free()
+	}
+	return m
+}
+
+fn (c &Checker) return_context_preserves_literals(con mem.TypeId) bool {
+	if con == mem.nil_type_id {
+		return false
+	}
+	cf := c.store.flags(con)
+	if (cf & (tf_string_literal | tf_number_literal | tf_boolean_literal | tf_big_int_literal | tf_enum_literal | tf_unique_es_symbol | tf_index | tf_conditional | tf_indexed_access | tf_type_parameter | tf_substitution | tf_template_literal | tf_string_mapping)) != 0 {
+		return true
+	}
+	if (cf & tf_union) != 0 {
+		cd := c.store.get(con)
+		for m in c.store.type_list_slice(cd.scalar0, cd.scalar1) {
+			if c.return_context_preserves_literals(m) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 fn (c &Checker) constraint_preserves_literals(con mem.TypeId) bool {
@@ -1791,7 +1855,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 							|| ret_ctx.inferences[idx].contra_candidates.len > 0 {
 							r_tps << type_params[idx]
 							r_args << ret_inferred[idx]
-							if ret_ctx.inferences[idx].candidates.any(c.constraint_preserves_literals(it)) {
+							if ret_ctx.inferences[idx].candidates.any(c.return_context_preserves_literals(it)) {
 								ctx.inferences[idx].keep_literals = true
 							}
 						}
@@ -1941,7 +2005,8 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			} else {
 				c.get_inferred_types(mut ctx)
 			}
-			mut mapper1 := c.store.create_type_mapper(type_params, inferred_pass1)
+			mut mapper1 := nil_mapper_id
+			mut mapper1_built := false
 
 			// Pass 2: contextually type context-sensitive args (callbacks/lambdas) & re-infer return/body
 			mut had_ctx_sensitive := false
@@ -1964,7 +2029,6 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			for idx in 0 .. ctx.inferences.len {
 				if ctx.inferences[idx].candidates.len == 0
 					&& ctx.inferences[idx].contra_candidates.len == 0
-					&& ctx.inferences[idx].default_type == mem.nil_type_id
 					&& !(has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
 						|| ret_ctx.inferences[idx].contra_candidates.len > 0)) {
 					pass2_has_uninferred = true
@@ -1982,6 +2046,11 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					continue
 				}
 				had_ctx_sensitive = true
+				if !mapper1_built {
+					mapper1 = c.create_pass2_fixing_mapper(type_params, mut ctx, has_ret_ctx,
+						mut ret_ctx)
+					mapper1_built = true
+				}
 				ctx_p_ty := c.instantiate_type(p_ty, mapper1)
 				suppress_p2 := !report_errors || pass2_has_uninferred
 				p2_prev_hit := c.suppressed_diag_hit
@@ -2025,21 +2094,8 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 						}
 					}
 					if has_more_ctx {
-						mut step_inf := []mem.TypeId{cap: ctx.inferences.len}
-						for idx in 0 .. ctx.inferences.len {
-							if has_ret_ctx && ctx.inferences[idx].candidates.len == 0
-								&& ctx.inferences[idx].contra_candidates.len == 0
-								&& (ret_ctx.inferences[idx].candidates.len > 0
-									|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
-								step_inf << c.get_inferred_type_at(mut ret_ctx, idx)
-							} else {
-								step_inf << c.get_inferred_type_at(mut ctx, idx)
-							}
-						}
-						mapper1 = c.store.create_type_mapper(type_params, step_inf)
-						unsafe {
-							step_inf.free()
-						}
+						mapper1 = c.create_pass2_fixing_mapper(type_params, mut ctx,
+							has_ret_ctx, mut ret_ctx)
 					}
 				}
 			}
@@ -2799,8 +2855,13 @@ fn (mut c Checker) same_callable_param_types(a mem.TypeId, b mem.TypeId) bool {
 	if a == b {
 		return true
 	}
-	sa := c.get_call_signatures_of_type(a)
-	sb := c.get_call_signatures_of_type(b)
+	na := c.get_non_nullable_type(a)
+	nb := c.get_non_nullable_type(b)
+	if na == nb {
+		return true
+	}
+	sa := c.get_call_signatures_of_type(na)
+	sb := c.get_call_signatures_of_type(nb)
 	if sa.len == 0 || sb.len == 0 {
 		return false
 	}

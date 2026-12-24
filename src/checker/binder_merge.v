@@ -1460,14 +1460,21 @@ fn (mut env ProgramEnv) lookup_module_export_for_merge(mod_gid GlobalSymbolId, e
 				if ev.export_clause == mem.nil_node_id && ev.module_specifier != mem.nil_node_id {
 					re_spec := strip_quotes(sf.tree.literal_text(ev.module_specifier))
 					mut re_mod := nil_global_symbol_id
-					re_fid := env.resolve_import_node(d.file_id, ev.module_specifier, re_spec)
-					if re_fid != mem.nil_file_id {
-						t_idx := env.file_index(re_fid)
-						if t_idx >= 0 {
-							re_mod = env.module_symbols[t_idx]
-						}
-					} else if re_spec != '' {
+					if sf.kind(d.node) == .module_declaration && re_spec != ''
+						&& !re_spec.starts_with('.') && !re_spec.starts_with('/') {
 						re_mod = env.lookup_ambient_module(re_spec)
+					}
+					if re_mod == nil_global_symbol_id {
+						re_fid := env.resolve_import_node(d.file_id, ev.module_specifier,
+							re_spec)
+						if re_fid != mem.nil_file_id {
+							t_idx := env.file_index(re_fid)
+							if t_idx >= 0 {
+								re_mod = env.module_symbols[t_idx]
+							}
+						} else if re_spec != '' {
+							re_mod = env.lookup_ambient_module(re_spec)
+						}
 					}
 					if re_mod != nil_global_symbol_id && re_mod != mod_gid {
 						found := env.lookup_module_export_for_merge(re_mod, export_name,

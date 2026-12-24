@@ -1051,10 +1051,24 @@ fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assign
 	}
 	if (df & tf_union) != 0 {
 		dt := c.store.get(declared_type)
+		af := c.store.flags(assigned_type)
+		is_assigned_union := (af & tf_union) != 0
+		ad := c.store.get(assigned_type)
 		mut matching := []mem.TypeId{cap: int(dt.scalar1)}
 		for i in 0 .. dt.scalar1 {
 			m := c.store.type_list_at(dt.scalar0 + i)
-			if c.is_type_assignable_to(assigned_type, m) || c.is_type_assignable_to(m, assigned_type) {
+			mut matches := c.is_type_assignable_to(assigned_type, m)
+				|| c.is_type_assignable_to(m, assigned_type)
+			if !matches && is_assigned_union {
+				for ai in 0 .. ad.scalar1 {
+					am := c.store.type_list_at(ad.scalar0 + ai)
+					if c.is_type_assignable_to(am, m) || c.is_type_assignable_to(m, am) {
+						matches = true
+						break
+					}
+				}
+			}
+			if matches {
 				matching << m
 			}
 		}
@@ -1929,6 +1943,13 @@ fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeI
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			mf := c.store.flags(m)
+			if (mf & (tf_intersection | tf_type_parameter | tf_union)) != 0 {
+				nm := c.narrow_type_by_value_equality(m, val_ty, assume_eq, strict_eq)
+				if (c.store.flags(nm) & tf_never) == 0 {
+					kept << nm
+				}
+				continue
+			}
 			if !strict_eq && (vf & tf_nullable) != 0 {
 				is_nullish := (mf & (tf_null | tf_undefined | tf_void)) != 0
 				if (assume_eq && is_nullish) || (!assume_eq && !is_nullish) {
@@ -2097,9 +2118,30 @@ fn (mut c Checker) narrow_type_by_instanceof(ty mem.TypeId, ctor_expr mem.NodeId
 	if ctors.len == 0 {
 		return ty
 	}
-	instance_ty := c.store.get_sig(ctors[0]).resolved_ret_type
+	csig := c.store.get_sig(ctors[0])
+	mut instance_ty := csig.resolved_ret_type
 	if instance_ty == mem.nil_type_id {
 		return ty
+	}
+	if csig.type_params_len > 0 {
+		tps := c.store.type_list_slice(csig.type_params_start, csig.type_params_len)
+		mut s_any := [8]mem.TypeId{}
+		mut h_any := if tps.len > 8 { []mem.TypeId{cap: tps.len} } else { empty_view[mem.TypeId]() }
+		for ti in 0 .. tps.len {
+			if tps.len <= 8 {
+				s_any[ti] = c.store.any_type
+			} else {
+				h_any << c.store.any_type
+			}
+		}
+		any_view := if tps.len <= 8 { ptr_view(unsafe { &s_any[0] }, tps.len) } else { h_any }
+		m := c.store.create_type_mapper(tps, any_view)
+		if tps.len > 8 {
+			unsafe {
+				h_any.free()
+			}
+		}
+		instance_ty = c.instantiate_type(instance_ty, m)
 	}
 	return c.narrow_type_by_assignability(ty, instance_ty, assume_true)
 }
@@ -2463,6 +2505,16 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 	if (c.store.flags(ty) & (tf_any | tf_unknown)) != 0 {
 		return if assume_true { target } else { ty }
 	}
+	if c.store.kind(ty) == .type_reference {
+		d_ref := c.store.get(ty)
+		td_ref := c.store.get(d_ref.type0)
+		if (td_ref.object_flags & of_alias_target) != 0 {
+			exp := c.expand_deferred_alias_type_ref(ty)
+			if exp != mem.nil_type_id && exp != ty {
+				return c.narrow_type_by_assignability(exp, target, assume_true)
+			}
+		}
+	}
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
 		mut parts := []mem.TypeId{cap: int(td.scalar1)}
@@ -2499,6 +2551,17 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		mut kept := []mem.TypeId{cap: int(td.scalar1)}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
+			mut is_def_alias := false
+			if c.store.kind(m) == .type_reference {
+				is_def_alias = (c.store.get(c.store.get(m).type0).object_flags & of_alias_target) != 0
+			}
+			if is_def_alias || (c.store.flags(m) & tf_union) != 0 {
+				nm := c.narrow_type_by_assignability(m, target, assume_true)
+				if (c.store.flags(nm) & tf_never) == 0 {
+					kept << nm
+				}
+				continue
+			}
 			if assume_true {
 				if c.is_type_assignable_to(m, target) {
 					kept << m
