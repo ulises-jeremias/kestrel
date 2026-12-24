@@ -35,6 +35,7 @@ fn (io &CliIo) write_err(s string) {
 	f(s)
 }
 
+// run executes the Kestrel `tsc` CLI with OS arguments and current working directory.
 pub fn run(args []string) int {
 	cur_dir := fs.normalize_path(os.getwd())
 	fsys := fs.new_os_fs()
@@ -42,6 +43,7 @@ pub fn run(args []string) int {
 	return run_with_io(args, cur_dir, fsys, io)
 }
 
+// run_with_io executes the CLI with injectable working directory, VFS, and output callbacks.
 pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int {
 	install_sigxfsz_handler()
 	t_cli_start := time.sys_mono_now()
@@ -170,7 +172,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	mut config_errors := []diag.Diagnostic{}
 	mut parsed_cfg := tsmod.ParsedCommandLine{
 		compiler_options: effective_opts
-		file_names: root_files
+		file_names:       root_files
 	}
 
 	mut sharded_fs := program.new_sharded_dir_cache(fsys)
@@ -215,16 +217,16 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		mut cancel := unsafe { cli_watch_cancel }
 		cancel.reset()
 		mut ws := program.new_watch_session(program.WatchSessionConfig{
-			is_build_mode: false
+			is_build_mode:    false
 			config_file_name: config_file_name
-			root_names: root_files
+			root_names:       root_files
 			compiler_options: effective_opts
-			watch_options: parsed_cli.watch_options
-			fsys: fsys
-			current_dir: cur_dir
-			cancel: cancel
-			pretty: eff_pretty
-			write_out: io.out_fn
+			watch_options:    parsed_cli.watch_options
+			fsys:             fsys
+			current_dir:      cur_dir
+			cancel:           cancel
+			pretty:           eff_pretty
+			write_out:        io.out_fn
 		})
 		install_watch_cancel_signals()
 		ws.run_loop()
@@ -232,25 +234,30 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	}
 
 	// 6. Standard single compilation
+	t_cp0 := time.sys_mono_now()
 	mut lib_cache := new_cli_lib_cache()
 	mut prog := program.create_program(program.ProgramOptions{
-		root_names: root_files
+		root_names:             root_files
 		literal_file_names_len: if config_file_name != '' {
 			parsed_cfg.literal_file_names_len
 		} else {
 			-1
 		}
-		options: effective_opts
-		fsys: cached_fs
-		sharded_fs_cache: sharded_fs
-		current_dir: cur_dir
-		lib_cache: lib_cache
-		config_diagnostics: config_errors
-		config_time_ns: config_time_ns
-		explain_files: effective_opts.explain_files.is_true()
+		options:                effective_opts
+		fsys:                   cached_fs
+		sharded_fs_cache:       sharded_fs
+		current_dir:            cur_dir
+		lib_cache:              lib_cache
+		config_diagnostics:     config_errors
+		config_time_ns:         config_time_ns
+		explain_files:          effective_opts.explain_files.is_true()
+		project_references:     parsed_cfg.project_references
 	})
+	t_lc0 := time.sys_mono_now()
 	lib_cache.clear_memory()
+	t_ce0 := time.sys_mono_now()
 	diags := prog.check_and_emit(true)
+	t_ce1 := time.sys_mono_now()
 
 	if effective_opts.trace_resolution.is_true() && prog.trace_lines.len > 0 {
 		mut tsb := strings.new_builder(prog.trace_lines.len * 64)
@@ -267,6 +274,10 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		if summary != '' {
 			io.write_out(summary)
 		}
+	}
+	t_pd1 := time.sys_mono_now()
+	if os.getenv('KESTREL_TRACE_TIMINGS') == '1' {
+		eprintln('[TRACE cli] pre_cp=${f64(t_cp0 - t_cli_start) / 1e6:.1f}ms create_prog=${f64(t_lc0 - t_cp0) / 1e6:.1f}ms lib_clear=${f64(t_ce0 - t_lc0) / 1e6:.1f}ms check_emit=${f64(t_ce1 - t_ce0) / 1e6:.1f}ms print_diags=${f64(t_pd1 - t_ce1) / 1e6:.1f}ms')
 	}
 
 	if effective_opts.list_emitted_files.is_true() && prog.emitted_files.len > 0 {
@@ -348,15 +359,15 @@ fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 		mut cancel := unsafe { cli_watch_cancel }
 		cancel.reset()
 		mut ws := program.new_watch_session(program.WatchSessionConfig{
-			is_build_mode: true
-			build_cmd: bcmd
+			is_build_mode:    true
+			build_cmd:        bcmd
 			compiler_options: bcmd.compiler_options
-			watch_options: bcmd.watch_options
-			fsys: fsys
-			current_dir: cur_dir
-			cancel: cancel
-			pretty: pretty
-			write_out: io.out_fn
+			watch_options:    bcmd.watch_options
+			fsys:             fsys
+			current_dir:      cur_dir
+			cancel:           cancel
+			pretty:           pretty
+			write_out:        io.out_fn
 		})
 		install_watch_cancel_signals()
 		ws.run_loop()
@@ -364,11 +375,11 @@ fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 	}
 
 	res := program.run_build(program.BuildRunOptions{
-		build_cmd: bcmd
-		fsys: fsys
+		build_cmd:   bcmd
+		fsys:        fsys
 		current_dir: cur_dir
-		lib_cache: new_cli_lib_cache()
-		log_fn: fn [io] (msg string) {
+		lib_cache:   new_cli_lib_cache()
+		log_fn:      fn [io] (msg string) {
 			io.write_out('${msg}\n')
 		}
 	})
@@ -391,6 +402,7 @@ fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 	return int(res.status)
 }
 
+// is_build_flag returns true if `arg` is `-b`, `--b`, `-build`, or `--build`.
 pub fn is_build_flag(arg string) bool {
 	lower := arg.to_lower()
 	return lower == '-b' || lower == '--b' || lower == '-build' || lower == '--build'
@@ -467,8 +479,8 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 		return
 	}
 	opts := diag.FormatOptions{
-		pretty: pretty
-		current_directory: current_dir
+		pretty:                        pretty
+		current_directory:             current_dir
 		use_case_sensitive_file_names: fsys.use_case_sensitive_file_names()
 	}
 	mut lm_cache := map[string]diag.LineMap{}
@@ -482,7 +494,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 			mut txt := ''
 			mut lm := diag.LineMap{
 				line_starts: [i32(0)]
-				is_ascii: true
+				is_ascii:    true
 			}
 			mut found_sf := false
 			if !isnil(prog) {
@@ -518,7 +530,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 		} else {
 			empty_lm := diag.LineMap{
 				line_starts: [i32(0)]
-				is_ascii: true
+				is_ascii:    true
 			}
 			sb.write_string(diag.format_diagnostic(d, '', &empty_lm, opts))
 		}
@@ -578,36 +590,194 @@ fn new_cli_lib_cache() &program.LibSnapshotStore {
 }
 
 const iso639_1_codes = [
-	'aa', 'ab', 'ae', 'af', 'ak', 'am', 'an', 'ar', 'as', 'av', 'ay', 'az',
-	'ba', 'be', 'bg', 'bh', 'bi', 'bm', 'bn', 'bo', 'br', 'bs',
-	'ca', 'ce', 'ch', 'co', 'cr', 'cs', 'cu', 'cv', 'cy',
-	'da', 'de', 'dv', 'dz',
-	'ee', 'el', 'en', 'eo', 'es', 'et', 'eu',
-	'fa', 'ff', 'fi', 'fj', 'fo', 'fr', 'fy',
-	'ga', 'gd', 'gl', 'gn', 'gu', 'gv',
-	'ha', 'he', 'hi', 'ho', 'hr', 'ht', 'hu', 'hy', 'hz',
-	'ia', 'id', 'ie', 'ig', 'ii', 'ik', 'io', 'is', 'it', 'iu',
-	'ja', 'jv',
-	'ka', 'kg', 'ki', 'kj', 'kk', 'kl', 'km', 'kn', 'ko', 'kr', 'ks', 'ku', 'kv', 'kw', 'ky',
-	'la', 'lb', 'lg', 'li', 'ln', 'lo', 'lt', 'lu', 'lv',
-	'mg', 'mh', 'mi', 'mk', 'ml', 'mn', 'mr', 'ms', 'mt', 'my',
-	'na', 'nb', 'nd', 'ne', 'ng', 'nl', 'nn', 'no', 'nr', 'nv', 'ny',
-	'oc', 'oj', 'om', 'or', 'os',
-	'pa', 'pi', 'pl', 'ps', 'pt',
+	'aa',
+	'ab',
+	'ae',
+	'af',
+	'ak',
+	'am',
+	'an',
+	'ar',
+	'as',
+	'av',
+	'ay',
+	'az',
+	'ba',
+	'be',
+	'bg',
+	'bh',
+	'bi',
+	'bm',
+	'bn',
+	'bo',
+	'br',
+	'bs',
+	'ca',
+	'ce',
+	'ch',
+	'co',
+	'cr',
+	'cs',
+	'cu',
+	'cv',
+	'cy',
+	'da',
+	'de',
+	'dv',
+	'dz',
+	'ee',
+	'el',
+	'en',
+	'eo',
+	'es',
+	'et',
+	'eu',
+	'fa',
+	'ff',
+	'fi',
+	'fj',
+	'fo',
+	'fr',
+	'fy',
+	'ga',
+	'gd',
+	'gl',
+	'gn',
+	'gu',
+	'gv',
+	'ha',
+	'he',
+	'hi',
+	'ho',
+	'hr',
+	'ht',
+	'hu',
+	'hy',
+	'hz',
+	'ia',
+	'id',
+	'ie',
+	'ig',
+	'ii',
+	'ik',
+	'io',
+	'is',
+	'it',
+	'iu',
+	'ja',
+	'jv',
+	'ka',
+	'kg',
+	'ki',
+	'kj',
+	'kk',
+	'kl',
+	'km',
+	'kn',
+	'ko',
+	'kr',
+	'ks',
+	'ku',
+	'kv',
+	'kw',
+	'ky',
+	'la',
+	'lb',
+	'lg',
+	'li',
+	'ln',
+	'lo',
+	'lt',
+	'lu',
+	'lv',
+	'mg',
+	'mh',
+	'mi',
+	'mk',
+	'ml',
+	'mn',
+	'mr',
+	'ms',
+	'mt',
+	'my',
+	'na',
+	'nb',
+	'nd',
+	'ne',
+	'ng',
+	'nl',
+	'nn',
+	'no',
+	'nr',
+	'nv',
+	'ny',
+	'oc',
+	'oj',
+	'om',
+	'or',
+	'os',
+	'pa',
+	'pi',
+	'pl',
+	'ps',
+	'pt',
 	'qu',
-	'rm', 'rn', 'ro', 'ru', 'rw',
-	'sa', 'sc', 'sd', 'se', 'sg', 'si', 'sk', 'sl', 'sm', 'sn', 'so', 'sq', 'sr', 'ss', 'st', 'su', 'sv', 'sw',
-	'ta', 'te', 'tg', 'th', 'ti', 'tk', 'tl', 'tn', 'to', 'tr', 'ts', 'tt', 'tw', 'ty',
-	'ug', 'uk', 'ur', 'uz',
-	've', 'vi', 'vo',
-	'wa', 'wo',
+	'rm',
+	'rn',
+	'ro',
+	'ru',
+	'rw',
+	'sa',
+	'sc',
+	'sd',
+	'se',
+	'sg',
+	'si',
+	'sk',
+	'sl',
+	'sm',
+	'sn',
+	'so',
+	'sq',
+	'sr',
+	'ss',
+	'st',
+	'su',
+	'sv',
+	'sw',
+	'ta',
+	'te',
+	'tg',
+	'th',
+	'ti',
+	'tk',
+	'tl',
+	'tn',
+	'to',
+	'tr',
+	'ts',
+	'tt',
+	'tw',
+	'ty',
+	'ug',
+	'uk',
+	'ur',
+	'uz',
+	've',
+	'vi',
+	'vo',
+	'wa',
+	'wo',
 	'xh',
-	'yi', 'yo',
-	'za', 'zh', 'zu',
-]
+	'yi',
+	'yo',
+	'za',
+	'zh',
+	'zu',
+]!
 
 fn is_ascii_alpha(s string) bool {
-	if s.len == 0 {
+	if s == '' {
 		return false
 	}
 	for c in s {
@@ -619,7 +789,7 @@ fn is_ascii_alpha(s string) bool {
 }
 
 fn is_ascii_digit(s string) bool {
-	if s.len == 0 {
+	if s == '' {
 		return false
 	}
 	for c in s {
@@ -631,7 +801,7 @@ fn is_ascii_digit(s string) bool {
 }
 
 fn is_ascii_alnum(s string) bool {
-	if s.len == 0 {
+	if s == '' {
 		return false
 	}
 	for c in s {
@@ -669,9 +839,9 @@ fn is_valid_bcp47_locale(raw string) bool {
 			return false
 		}
 		in_private := lang >= 'qaa' && lang <= 'qtz'
-		known_3 := lang in ['und', 'mul', 'fil', 'haw', 'yue', 'cmn', 'nan', 'wuu', 'prs',
-			'ast', 'ceb', 'chr', 'dsb', 'hsb', 'kab', 'kok', 'mai', 'mni', 'sah', 'sat',
-			'scn', 'sma', 'smj', 'smn', 'sms', 'syr', 'vec', 'zgh']
+		known_3 := lang in ['und', 'mul', 'fil', 'haw', 'yue', 'cmn', 'nan', 'wuu', 'prs', 'ast',
+			'ceb', 'chr', 'dsb', 'hsb', 'kab', 'kok', 'mai', 'mni', 'sah', 'sat', 'scn', 'sma',
+			'smj', 'smn', 'sms', 'syr', 'vec', 'zgh']
 		if !in_private && !known_3 {
 			return false
 		}
@@ -742,10 +912,10 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 	}
 	text := fsys.read_file(config_file) or { return }
 	parsed := tsmod.parse_jsonc(text, tsmod.JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: config_file
+		allow_duplicate_keys:  true
+		file_name:             config_file
 	})
 	if parsed.root.kind != .object_kind {
 		return
@@ -916,7 +1086,7 @@ fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
 	}
 	opts := lsp.LspRunOptions{
 		current_dir: flags.cwd
-		pipe_path: flags.pipe_path
+		pipe_path:   flags.pipe_path
 	}
 	if flags.pipe_path != '' {
 		return lsp.run_lsp_pipe(opts) or {
@@ -941,9 +1111,9 @@ fn run_api_cli(raw_args []string, cur_dir string, io CliIo) int {
 	}
 	opts := lsp.ApiRunOptions{
 		current_dir: flags.cwd
-		pipe_path: flags.pipe_path
-		async_mode: flags.async
-		callbacks: flags.callbacks
+		pipe_path:   flags.pipe_path
+		async_mode:  flags.async
+		callbacks:   flags.callbacks
 	}
 	if flags.pipe_path != '' {
 		return lsp.run_api_pipe(opts) or {

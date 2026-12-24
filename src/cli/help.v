@@ -6,6 +6,7 @@ import strings
 
 pub const kestrel_version = '7.2.0-kestrel'
 
+// format_version_string renders the localized `Version ...` CLI line.
 pub fn format_version_string(cat ?&diag.LocaleCatalog) string {
 	if tmpl := diag.diagnostic_by_code(6029) {
 		return diag.localize_template(tmpl, cat, kestrel_version) + '\n'
@@ -13,6 +14,7 @@ pub fn format_version_string(cat ?&diag.LocaleCatalog) string {
 	return 'Version ${kestrel_version}\n'
 }
 
+// format_help_string renders the standard or `--build` CLI help text.
 pub fn format_help_string(all bool, is_build bool, cat ?&diag.LocaleCatalog) string {
 	mut sb := strings.new_builder(2048)
 	sb.write_string('tsc: The TypeScript Compiler - ${format_version_string(cat)}\n')
@@ -23,7 +25,11 @@ pub fn format_help_string(all bool, is_build bool, cat ?&diag.LocaleCatalog) str
 			if decl.name == 'build' {
 				continue
 			}
-			flag := if decl.short_name != '' { '-${decl.short_name}, --${decl.name}' } else { '--${decl.name}' }
+			flag := if decl.short_name != '' {
+				'-${decl.short_name}, --${decl.name}'
+			} else {
+				'--${decl.name}'
+			}
 			sb.write_string('  ${flag:-26} ${decl.description}\n')
 		}
 		sb.write_string('\n')
@@ -51,7 +57,11 @@ pub fn format_help_string(all bool, is_build bool, cat ?&diag.LocaleCatalog) str
 		sb.write_string('COMMAND LINE FLAGS & COMMON COMPILER OPTIONS\n\n')
 		for d in decls {
 			if d.show_in_simplified_help {
-				flag := if d.short_name != '' { '-${d.short_name}, --${d.name}' } else { '--${d.name}' }
+				flag := if d.short_name != '' {
+					'-${d.short_name}, --${d.name}'
+				} else {
+					'--${d.name}'
+				}
 				sb.write_string('  ${flag:-26} ${d.description}\n')
 			}
 		}

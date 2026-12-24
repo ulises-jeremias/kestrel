@@ -4,6 +4,7 @@ import fs
 import module as tsmod
 import strings
 
+// format_show_config serializes resolved compiler options and file lists for `--showConfig`.
 pub fn format_show_config(parsed &tsmod.ParsedCommandLine, current_dir string) string {
 	mut sb := strings.new_builder(1024)
 	sb.write_string('{\n')
@@ -174,7 +175,7 @@ fn relative_display(file string, base string, cur_dir string) string {
 	b := if base != '' { base } else { cur_dir }
 	rel := fs.get_relative_path_from_directory(b, file, fs.ComparePathsOptions{
 		use_case_sensitive_file_names: true
-		current_directory: b
+		current_directory:             b
 	})
 	if rel != '' {
 		return rel

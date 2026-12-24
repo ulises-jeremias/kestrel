@@ -54,8 +54,7 @@ fn test_cli_version_help_init_and_show_config() {
 	assert out_all.contains('BUILD OPTIONS')
 
 	// --init
-	c_init, out_init, _ := run_cli_mem(['kestrel', '--init', '--strict', 'true', '--outDir',
-		'./dist'], tmp)
+	c_init, out_init, _ := run_cli_mem(['kestrel', '--init', '--strict', 'true', '--outDir', './dist'], tmp)
 	assert c_init == 0
 	assert out_init.contains('Created a new tsconfig.json')
 	cfg_path := fs.combine_paths(tmp, 'tsconfig.json')
@@ -181,8 +180,8 @@ export const el = Badge({ label: msg });
 	assert os.exists(fs.combine_paths(dist, 'tsconfig.tsbuildinfo'))
 
 	// Verify exact bench/suite/run.py --extendedDiagnostics line format
-	required_int_labels := ['Files:', 'Lines:', 'Identifiers:', 'Symbols:', 'Types:',
-		'Instantiations:', 'Memory allocs:']
+	required_int_labels := ['Files:', 'Lines:', 'Identifiers:', 'Symbols:', 'Types:', 'Instantiations:',
+		'Memory allocs:']
 	mut matched_count := 0
 	for line in out1.split_into_lines() {
 		for lbl in required_int_labels {
@@ -340,30 +339,30 @@ fn test_cli_ts5108_ts5102_rootdir_ts5011_exit_codes_and_skip_lib_check() {
 	assert c_ne == 2
 	assert out_ne.contains('error TS2322:')
 
-	c_neoe, out_neoe, _ := run_cli_mem(['kestrel', err_ts, '--noEmitOnError', '--outDir',
-		dist, '--pretty', 'false'], tmp)
+	c_neoe, out_neoe, _ := run_cli_mem(['kestrel', err_ts, '--noEmitOnError', '--outDir', dist,
+		'--pretty', 'false'], tmp)
 	assert c_neoe == 1
 	assert out_neoe.contains('error TS2322:')
 
 	// 2. Removed TS7 options (TS5108 / TS5102) stop before semantic checking and exit 2
-	c_es5, out_es5, _ := run_cli_mem(['kestrel', err_ts, '--target', 'es5', '--noEmit',
-		'--pretty', 'false'], tmp)
+	c_es5, out_es5, _ := run_cli_mem(['kestrel', err_ts, '--target', 'es5', '--noEmit', '--pretty',
+		'false'], tmp)
 	assert c_es5 == 2
 	assert out_es5.contains("error TS5108: Option 'target=ES5' has been removed.")
 	assert !out_es5.contains('TS2322')
 
-	c_strict, out_strict, _ := run_cli_mem(['kestrel', err_ts, '--alwaysStrict', 'false',
-		'--noEmit', '--pretty', 'false'], tmp)
+	c_strict, out_strict, _ := run_cli_mem(['kestrel', err_ts, '--alwaysStrict', 'false', '--noEmit',
+		'--pretty', 'false'], tmp)
 	assert c_strict == 2
 	assert out_strict.contains("error TS5108: Option 'alwaysStrict=false' has been removed.")
 
-	c_dl, out_dl, _ := run_cli_mem(['kestrel', err_ts, '--downlevelIteration', '--noEmit',
-		'--pretty', 'false'], tmp)
+	c_dl, out_dl, _ := run_cli_mem(['kestrel', err_ts, '--downlevelIteration', '--noEmit', '--pretty',
+		'false'], tmp)
 	assert c_dl == 2
 	assert out_dl.contains("error TS5102: Option 'downlevelIteration' has been removed.")
 
-	c_mod_none, out_mod_none, _ := run_cli_mem(['kestrel', err_ts, '--module', 'none',
-		'--noEmit', '--pretty', 'false'], tmp)
+	c_mod_none, out_mod_none, _ := run_cli_mem(['kestrel', err_ts, '--module', 'none', '--noEmit',
+		'--pretty', 'false'], tmp)
 	assert c_mod_none == 1
 	assert out_mod_none.contains('error TS6046:')
 
@@ -443,8 +442,8 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	f_bad_sem := fs.combine_paths(syn_dir, 'b.ts')
 	os.write_file(f_bad_syn, 'export const broken = ;\n') or { panic(err) }
 	os.write_file(f_bad_sem, 'export const num: number = "not_a_number";\n') or { panic(err) }
-	c_ss, out_ss, _ := run_cli_mem(['kestrel', f_bad_syn, f_bad_sem, '--noEmit',
-		'--skipLibCheck', '--extendedDiagnostics', '--pretty', 'false'], syn_dir)
+	c_ss, out_ss, _ := run_cli_mem(['kestrel', f_bad_syn, f_bad_sem, '--noEmit', '--skipLibCheck',
+		'--extendedDiagnostics', '--pretty', 'false'], syn_dir)
 	assert c_ss == 2
 	assert out_ss.contains('error TS1109:')
 	assert !out_ss.contains('error TS2322:')
@@ -453,8 +452,8 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	// 4b. NUL-byte lexical error (TS1127) suppresses subsequent TS2322
 	f_nul := fs.combine_paths(syn_dir, 'nul.ts')
 	os.write_file(f_nul, 'export const a = 1;\x00export const b: number = "x";\n') or { panic(err) }
-	c_nul, out_nul, _ := run_cli_mem(['kestrel', f_nul, '--noEmit', '--skipLibCheck',
-		'--pretty', 'false'], syn_dir)
+	c_nul, out_nul, _ := run_cli_mem(['kestrel', f_nul, '--noEmit', '--skipLibCheck', '--pretty',
+		'false'], syn_dir)
 	assert c_nul == 2
 	assert out_nul.contains('error TS1127:')
 	assert !out_nul.contains('error TS2322:')
@@ -462,8 +461,8 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	// 5. Missing root file -> TS6053 + elaboration; extensionless -> TS6231 + elaboration
 	noext := fs.combine_paths(syn_dir, 'noext')
 	os.write_file(noext, 'export const z = 1;\n') or { panic(err) }
-	c_miss, out_miss, _ := run_cli_mem(['kestrel', fs.combine_paths(syn_dir, 'nope.ts'),
-		noext, '--noEmit', '--pretty', 'false'], syn_dir)
+	c_miss, out_miss, _ := run_cli_mem(['kestrel', fs.combine_paths(syn_dir, 'nope.ts'), noext,
+		'--noEmit', '--pretty', 'false'], syn_dir)
 	assert c_miss == 2
 	assert out_miss.contains('TS6053')
 	assert out_miss.contains('TS6231')
@@ -476,8 +475,8 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	f_ok := fs.combine_paths(syn_dir, 'ok.ts')
 	os.write_file(f_ok, 'export const ok = 1;\n') or { panic(err) }
 	os.chmod(ro_dir, 0o555) or { panic(err) }
-	c_ro, out_ro, _ := run_cli_mem(['kestrel', f_ok, '--outDir', ro_dir, '--skipLibCheck',
-		'--pretty', 'false'], syn_dir)
+	c_ro, out_ro, _ := run_cli_mem(['kestrel', f_ok, '--outDir', ro_dir, '--skipLibCheck', '--pretty',
+		'false'], syn_dir)
 	os.chmod(ro_dir, 0o755) or {}
 	assert c_ro == 2
 	assert out_ro.contains('TS5033')
@@ -486,8 +485,8 @@ fn test_cli_wave2_locale_config_spans_parse_check_and_io_errors() {
 	f_unreadable := fs.combine_paths(syn_dir, 'secret.ts')
 	os.write_file(f_unreadable, 'export const hidden = 1;\n') or { panic(err) }
 	os.chmod(f_unreadable, 0o000) or { panic(err) }
-	c_ur, out_ur, _ := run_cli_mem(['kestrel', f_unreadable, f_bad_sem, '--noEmit',
-		'--skipLibCheck', '--pretty', 'false'], syn_dir)
+	c_ur, out_ur, _ := run_cli_mem(['kestrel', f_unreadable, f_bad_sem, '--noEmit', '--skipLibCheck',
+		'--pretty', 'false'], syn_dir)
 	os.chmod(f_unreadable, 0o644) or {}
 	assert c_ur == 2
 	assert !out_ur.contains('TS6053')
@@ -550,8 +549,8 @@ fn test_cli_wave3_nm_js_elision_pkg_dedup_jsx_runtime_and_tsbuildinfo() {
 	}
 
 	// Passing --noEmit on CLI overrides allowImportingTsExtensions check (no TS5096!) and elides js-only-pkg/index.js
-	c_nm, out_nm, _ := run_cli_mem(['kestrel', '-p', nm_dir, '--noEmit', '--listFilesOnly',
-		'--pretty', 'false'], nm_dir)
+	c_nm, out_nm, _ := run_cli_mem(['kestrel', '-p', nm_dir, '--noEmit', '--listFilesOnly', '--pretty',
+		'false'], nm_dir)
 	assert c_nm == 0
 	assert !out_nm.contains('TS5096')
 	assert !out_nm.contains('js-only-pkg/index.js')
@@ -783,7 +782,8 @@ fn test_cli_wave5_dfs_package_order_and_tsbuildinfo_list_emitted() {
   },
   "include": ["a.ts"]
 }') or { panic(err) }
-	c_bi, out_bi, _ := run_cli_mem(['kestrel', '-p', bi_dir, '--listEmittedFiles', '--pretty', 'false'],
+	c_bi, out_bi, _ := run_cli_mem(['kestrel', '-p', bi_dir, '--listEmittedFiles', '--pretty',
+		'false'],
 		bi_dir)
 	assert c_bi == 0
 	assert out_bi.contains('TSFILE: ')
@@ -852,7 +852,8 @@ fn test_cli_ts2688_and_incremental_tsbuildinfo_parity() {
   "files": ["a.ts"]
 }') or { panic(err) }
 
-	c_s0, out_s0, _ := run_cli_mem(['kestrel', '-p', inc_dir, '--listEmittedFiles', '--pretty', 'false'],
+	c_s0, out_s0, _ := run_cli_mem(['kestrel', '-p', inc_dir, '--listEmittedFiles', '--pretty',
+		'false'],
 		inc_dir)
 	assert c_s0 == 2
 	assert out_s0.contains('TSFILE:')
@@ -865,7 +866,8 @@ fn test_cli_ts2688_and_incremental_tsbuildinfo_parity() {
 	assert !bi_raw.contains('{"file":')
 
 	// Step 1 with no edits: incremental build skips re-emit and emits no TSFILE lines
-	c_s1, out_s1, _ := run_cli_mem(['kestrel', '-p', inc_dir, '--listEmittedFiles', '--pretty', 'false'],
+	c_s1, out_s1, _ := run_cli_mem(['kestrel', '-p', inc_dir, '--listEmittedFiles', '--pretty',
+		'false'],
 		inc_dir)
 	assert c_s1 == 2
 	assert out_s1.contains('error TS2322:')
@@ -945,4 +947,42 @@ fn test_cli_wave7_parity_extensions_config_refs_and_build_verbose() {
 	assert out_bv.contains('Projects in this build:')
 	assert out_bv.contains('is being forcibly rebuilt')
 	assert out_bv.contains('Building project')
+}
+
+fn test_cli_wave8_incremental_invalid_and_composite_unlisted() {
+	tmp := make_tmp_dir('wave8_parity')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	// 1. --incremental without tsconfig.json or --tsBuildInfoFile -> TS5074 (exit 2)
+	inc_dir := fs.combine_paths(tmp, 'inc_invalid')
+	os.mkdir_all(inc_dir) or { panic(err) }
+	f_inc := fs.combine_paths(inc_dir, 'a.ts')
+	os.write_file(f_inc, 'export const a = 1;\n') or { panic(err) }
+	c_5074, out_5074, _ := run_cli_mem(['kestrel', '--incremental', '--noEmit', '--pretty', 'false',
+		f_inc], inc_dir)
+	assert c_5074 == 2
+	assert out_5074.contains('error TS5074:')
+	assert !os.exists(fs.combine_paths(inc_dir, 'tsconfig.tsbuildinfo'))
+
+	// 2. composite: true with imported source file not in files/include -> TS6307 at import specifier
+	comp_dir := fs.combine_paths(tmp, 'comp_unlisted')
+	os.mkdir_all(comp_dir) or { panic(err) }
+	os.write_file(fs.combine_paths(comp_dir, 'thing.ts'), 'export const t = 1;\n') or { panic(err) }
+	os.write_file(fs.combine_paths(comp_dir, 'index.ts'), 'import { t } from "./thing";\nexport const x = t;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(comp_dir, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "dist",
+    "skipLibCheck": true
+  },
+  "files": ["index.ts"]
+}') or { panic(err) }
+	c_6307, out_6307, _ := run_cli_mem(['kestrel', '-p', comp_dir, '--pretty', 'false'],
+		comp_dir)
+	assert c_6307 == 2
+	assert out_6307.contains('index.ts(1,19): error TS6307:')
 }

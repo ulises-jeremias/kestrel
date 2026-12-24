@@ -5,6 +5,7 @@ import fs
 import module as tsmod
 import strings
 
+// write_init_tsconfig generates and writes a new `tsconfig.json` for `--init`.
 pub fn write_init_tsconfig(opts &tsmod.CompilerOptions, fsys fs.VFS, current_dir string) (string, ?diag.Diagnostic, int) {
 	target_path := fs.normalize_path(fs.combine_paths(current_dir, 'tsconfig.json'))
 	if fsys.file_exists(target_path) {
@@ -142,7 +143,11 @@ fn generate_tsconfig_text(opts &tsmod.CompilerOptions, current_dir string) strin
 	sb.write_string('\n')
 	sm_val := if !opts.source_map.is_unknown() { opts.source_map.is_true() } else { true }
 	decl_val := if !opts.declaration.is_unknown() { opts.declaration.is_true() } else { true }
-	dmap_val := if !opts.declaration_map.is_unknown() { opts.declaration_map.is_true() } else { true }
+	dmap_val := if !opts.declaration_map.is_unknown() {
+		opts.declaration_map.is_true()
+	} else {
+		true
+	}
 	sb.write_string('    // Other Outputs\n')
 	sb.write_string('    "sourceMap": ${sm_val},\n')
 	sb.write_string('    "declaration": ${decl_val},\n')

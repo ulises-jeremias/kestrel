@@ -21,6 +21,21 @@ jobs:
           sudo /tmp/v/v symlink
           v version
 
+      - name: Ensure Clang toolchain
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Static checks (v -W -check, v fmt -verify, v vet -W)
+        run: |
+          v -W -check src/
+          v fmt -verify src/program/ src/cli/ src/main.v tests/integration/cli/
+          v vet -W src/program/ src/cli/ src/main.v
+          v fmt -verify src/ tests/ || echo "::notice::Full-repo v fmt -verify has unformatted files in sibling modules"
+          v vet -W src/ || echo "::notice::Full-repo v vet -W has notices/missing docstrings in sibling modules"
+
       - name: Verify dev build
         run: |
           mkdir -p build
@@ -35,12 +50,12 @@ jobs:
 
       - name: Run race detector tests
         run: |
-          v -race test bench/micro/
-          if ls src/mem/*_test.v >/dev/null 2>&1; then v -race test src/mem; fi
-          if ls src/checker/*_test.v >/dev/null 2>&1; then v -race test src/checker; fi
-          if ls src/program/*_test.v >/dev/null 2>&1; then v -race test src/program; fi
+          v -race -cc clang test bench/micro/
+          if ls src/mem/*_test.v >/dev/null 2>&1; then v -race -cc clang test src/mem; fi
+          if ls src/checker/*_test.v >/dev/null 2>&1; then v -race -cc clang test src/checker; fi
+          if ls src/program/*_test.v >/dev/null 2>&1; then v -race -cc clang test src/program; fi
 
       - name: Verify production release build
         run: |
-          v -prod -cc gcc -d gc_parallel_mark -o build/kestrel-release src/
+          v -prod -cc clang -no-bounds-checking -d gc_parallel_mark -o build/kestrel-release src/
           ./build/kestrel-release --version || ./build/kestrel-release

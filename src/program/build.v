@@ -12,7 +12,7 @@ import time
 pub struct BuildRunOptions {
 pub mut:
 	build_cmd   tsmod.ParsedBuildCommandLine
-	fsys        fs.VFS            = fs.new_os_fs()
+	fsys        fs.VFS = fs.new_os_fs()
 	current_dir string
 	lib_dir     string
 	lib_cache   &LibSnapshotStore = unsafe { nil }
@@ -22,13 +22,13 @@ pub mut:
 
 pub struct BuildResult {
 pub mut:
-	status       diag.ExitStatus = .success
-	diagnostics  []diag.Diagnostic
-	statistics   ProgramStatistics
-	built_count  int
+	status        diag.ExitStatus = .success
+	diagnostics   []diag.Diagnostic
+	statistics    ProgramStatistics
+	built_count   int
 	skipped_count int
 	cleaned_files []string
-	dry_actions  []string
+	dry_actions   []string
 }
 
 struct BuildProjectNode {
@@ -73,6 +73,7 @@ fn log_msg(opts &BuildRunOptions, msg string) {
 	}
 }
 
+// resolve_project_config_path resolves a project CLI argument to its `tsconfig.json` file path.
 pub fn resolve_project_config_path(raw string, fsys fs.VFS, current_dir string) string {
 	abs := fs.get_normalized_absolute_path(raw, current_dir)
 	if fsys.directory_exists(abs) {
@@ -81,6 +82,7 @@ pub fn resolve_project_config_path(raw string, fsys fs.VFS, current_dir string) 
 	return abs
 }
 
+// run_build executes a `--build` (`-b`) DAG build across project references.
 pub fn run_build(opts BuildRunOptions) BuildResult {
 	t_start := time.sys_mono_now()
 	cur_dir := if opts.current_dir != '' {
@@ -203,9 +205,9 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 		for i in topo_order {
 			rel := fs.get_relative_path_from_directory(cur_dir, nodes[i].config_path,
 				fs.ComparePathsOptions{
-				use_case_sensitive_file_names: case_sensitive
-				current_directory: cur_dir
-			})
+					use_case_sensitive_file_names: case_sensitive
+					current_directory:             cur_dir
+				})
 			proj_lines << '\n    * ${rel}'
 		}
 		d_hdr := diag.new_diagnostic_by_code(0, '', 0, 0, 6355, proj_lines.join(''))
@@ -366,10 +368,10 @@ fn visit_project_dfs(config_path string, is_referenced bool, cur_dir string, fsy
 
 	idx := gs.nodes.len
 	gs.nodes << BuildProjectNode{
-		idx: idx
-		config_path: config_path
-		canon_path: canon
-		parsed: parsed
+		idx:           idx
+		config_path:   config_path
+		canon_path:    canon
+		parsed:        parsed
 		is_referenced: is_referenced
 	}
 	gs.node_by_canon[canon] = idx
@@ -420,7 +422,7 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 
 	rel_cfg := fs.get_relative_path_from_directory(cur_dir, node.config_path, fs.ComparePathsOptions{
 		use_case_sensitive_file_names: fsys.use_case_sensitive_file_names()
-		current_directory: cur_dir
+		current_directory:             cur_dir
 	})
 
 	if node.parsed.file_names.len == 0 && node.parsed.project_references.len > 0 {
@@ -470,16 +472,17 @@ fn build_single_project(node &BuildProjectNode, failed_upstream &[]bool, stop_on
 	mut prog_opts := node.parsed.compiler_options.clone()
 	// Ensure build outputs are emitted unless explicitly noEmit
 	mut prog := create_program(ProgramOptions{
-		root_names: node.parsed.file_names
-		options: prog_opts
-		fsys: fsys
-		sharded_fs_cache: dir_cache
-		current_dir: cur_dir
-		lib_dir: lib_dir
-		lib_cache: unsafe { lib_cache }
-		cancel: opts.cancel
+		root_names:              node.parsed.file_names
+		options:                 prog_opts
+		fsys:                    fsys
+		sharded_fs_cache:        dir_cache
+		current_dir:             cur_dir
+		lib_dir:                 lib_dir
+		lib_cache:               unsafe { lib_cache }
+		cancel:                  opts.cancel
 		ignore_incremental_skip: force
-		explain_files: prog_opts.explain_files.is_true()
+		explain_files:           prog_opts.explain_files.is_true()
+		project_references:      node.parsed.project_references
 	})
 	diags := prog.check_and_emit(true)
 	out.diagnostics = diags
@@ -521,7 +524,7 @@ fn is_project_up_to_date(node &BuildProjectNode, fsys fs.VFS, cur_dir string) (b
 	case_sensitive := fsys.use_case_sensitive_file_names()
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: case_sensitive
-		current_directory: cur_dir
+		current_directory:             cur_dir
 	}
 	mut rel_opts := node.parsed.compiler_options.clone()
 	if rel_opts.out_dir != '' {

@@ -6,20 +6,20 @@ import program
 
 fn test_extended_diagnostics_table_exact_alignment() {
 	stats := program.ProgramStatistics{
-		files: 91
-		lines: 58774
-		identifiers: 49870
-		symbols: 59387
-		types: 34675
-		instantiations: 33953
+		files:             91
+		lines:             58774
+		identifiers:       49870
+		symbols:           59387
+		types:             34675
+		instantiations:    33953
 		memory_used_bytes: 59443 * 1024 + 1000
-		memory_allocs: 271214
-		config_time_ns: 4_400_000
-		parse_time_ns: 76_600_000
-		bind_time_ns: 41_200_000
-		check_time_ns: 386_700_000
-		emit_time_ns: 200_000
-		total_time_ns: 514_300_000
+		memory_allocs:     271214
+		config_time_ns:    4_400_000
+		parse_time_ns:     76_600_000
+		bind_time_ns:      41_200_000
+		check_time_ns:     386_700_000
+		emit_time_ns:      200_000
+		total_time_ns:     514_300_000
 	}
 	rendered := format_statistics(&stats)
 	expected := 'Files:              91\n' + 'Lines:           58774\n' +
@@ -32,20 +32,20 @@ fn test_extended_diagnostics_table_exact_alignment() {
 
 fn test_aggregate_diagnostics_table() {
 	stats := program.ProgramStatistics{
-		is_aggregate: true
+		is_aggregate:      true
 		projects_in_scope: 3
-		projects_built: 2
+		projects_built:    2
 		timestamp_updates: 0
-		files: 12
-		lines: 340
-		identifiers: 210
-		symbols: 95
-		types: 42
-		instantiations: 5
+		files:             12
+		lines:             340
+		identifiers:       210
+		symbols:           95
+		types:             42
+		instantiations:    5
 		memory_used_bytes: 2048 * 1024
-		memory_allocs: 500
-		parse_time_ns: 12_000_000
-		total_time_ns: 25_000_000
+		memory_allocs:     500
+		parse_time_ns:     12_000_000
+		total_time_ns:     25_000_000
 	}
 	rendered := format_statistics(&stats)
 	assert rendered.contains('Projects in scope:             3\n')

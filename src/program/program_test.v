@@ -35,7 +35,7 @@ declare const MINI_VERSION: 1;
 	}
 	sf1_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: 'lib.mini.d.ts'
-		path: 'lib.mini.d.ts'
+		path:      'lib.mini.d.ts'
 	}, sample_lib, .ts, atoms1, unsafe { nil })
 	mut sf1 := &ast.SourceFileData{}
 	unsafe {
@@ -49,7 +49,7 @@ declare const MINI_VERSION: 1;
 
 	mut store := &LibSnapshotStore{
 		cache_dir: tmp
-		enabled: true
+		enabled:   true
 	}
 	store.save_snapshot('lib.mini.d.ts', sample_lib, int(tsmod.ScriptTarget.es2022),
 		sf1, bf1)
@@ -57,7 +57,7 @@ declare const MINI_VERSION: 1;
 	// Fresh store reading from disk .klib only into a fresh AtomTable
 	mut store2 := &LibSnapshotStore{
 		cache_dir: tmp
-		enabled: true
+		enabled:   true
 	}
 	atoms2 := mem.new_atom_table()
 	defer {
@@ -117,15 +117,19 @@ export const bad: string = add(1, 2);
 	mut diags_by_mode := [][]diag.Diagnostic{}
 	for mode_idx in 0 .. 3 {
 		mut opts := tsmod.CompilerOptions{
-			strict: .ts_true
+			strict:         .ts_true
 			skip_lib_check: .ts_true
-			target: .es2022
-			module: .esnext
-			out_dir: out_dir
-			root_dir: src_dir
-			declaration: .ts_true
-			source_map: .ts_true
-			no_emit: if mode_idx == 0 { tsmod.Tristate.ts_false } else { tsmod.Tristate.ts_true }
+			target:         .es2022
+			module:         .esnext
+			out_dir:        out_dir
+			root_dir:       src_dir
+			declaration:    .ts_true
+			source_map:     .ts_true
+			no_emit:        if mode_idx == 0 {
+				tsmod.Tristate.ts_false
+			} else {
+				tsmod.Tristate.ts_true
+			}
 		}
 		if mode_idx == 1 {
 			opts.single_threaded = .ts_true
@@ -133,8 +137,8 @@ export const bad: string = add(1, 2);
 			opts.fast = .ts_true
 		}
 		mut prog := create_program(ProgramOptions{
-			root_names: [fs.combine_paths(src_dir, 'index.ts')]
-			options: opts
+			root_names:  [fs.combine_paths(src_dir, 'index.ts')]
+			options:     opts
 			current_dir: tmp
 		})
 		ds := prog.check_and_emit(mode_idx == 0)
@@ -209,8 +213,8 @@ fn test_build_dag_incremental_clean_and_cycle() {
 	bcmd1 := tsmod.parse_build_command_line([pkg_b], fsys, tmp)
 	assert bcmd1.errors.len == 0
 	res1 := run_build(BuildRunOptions{
-		build_cmd: bcmd1
-		fsys: fsys
+		build_cmd:   bcmd1
+		fsys:        fsys
 		current_dir: tmp
 	})
 	if res1.status != .success {
@@ -229,8 +233,8 @@ fn test_build_dag_incremental_clean_and_cycle() {
 	// 2. Second build should skip both projects (up-to-date)
 	bcmd2 := tsmod.parse_build_command_line([pkg_b], fsys, tmp)
 	res2 := run_build(BuildRunOptions{
-		build_cmd: bcmd2
-		fsys: fsys
+		build_cmd:   bcmd2
+		fsys:        fsys
 		current_dir: tmp
 	})
 	assert res2.status == .success
@@ -240,8 +244,8 @@ fn test_build_dag_incremental_clean_and_cycle() {
 	// 3. --force builds both again
 	bcmd_force := tsmod.parse_build_command_line(['--force', pkg_b], fsys, tmp)
 	res_force := run_build(BuildRunOptions{
-		build_cmd: bcmd_force
-		fsys: fsys
+		build_cmd:   bcmd_force
+		fsys:        fsys
 		current_dir: tmp
 	})
 	assert res_force.status == .success
@@ -250,8 +254,8 @@ fn test_build_dag_incremental_clean_and_cycle() {
 	// 4. --clean removes emitted files
 	bcmd_clean := tsmod.parse_build_command_line(['--clean', pkg_b], fsys, tmp)
 	res_clean := run_build(BuildRunOptions{
-		build_cmd: bcmd_clean
-		fsys: fsys
+		build_cmd:   bcmd_clean
+		fsys:        fsys
 		current_dir: tmp
 	})
 	assert res_clean.status == .success
@@ -266,8 +270,8 @@ fn test_build_dag_incremental_clean_and_cycle() {
 }') or { panic(err) }
 	bcmd_cyc := tsmod.parse_build_command_line([pkg_b], fsys, tmp)
 	res_cyc := run_build(BuildRunOptions{
-		build_cmd: bcmd_cyc
-		fsys: fsys
+		build_cmd:   bcmd_cyc
+		fsys:        fsys
 		current_dir: tmp
 	})
 	assert res_cyc.status == .project_reference_invalid
@@ -295,11 +299,11 @@ fn test_watch_session_incremental_rebuild_and_cancel() {
 		compiler_options: tsmod.CompilerOptions{
 			preserve_watch_output: .ts_true
 		}
-		fsys: fsys
-		current_dir: tmp
-		watcher: poll_w
-		cancel: cancel
-		debounce_ms: 0
+		fsys:             fsys
+		current_dir:      tmp
+		watcher:          poll_w
+		cancel:           cancel
+		debounce_ms:      0
 	})
 	ws.start()
 	assert ws.cycle_count == 1
@@ -337,13 +341,13 @@ fn test_require_extra_imports_js_only() {
 	}
 
 	mut prog := create_program(ProgramOptions{
-		root_names: [fs.combine_paths(tmp, 'only_ts.ts'), fs.combine_paths(tmp, 'only_js.js')]
-		options: tsmod.CompilerOptions{
-			target: .es2022
-			module: .commonjs
+		root_names:  [fs.combine_paths(tmp, 'only_ts.ts'), fs.combine_paths(tmp, 'only_js.js')]
+		options:     tsmod.CompilerOptions{
+			target:   .es2022
+			module:   .commonjs
 			allow_js: .ts_true
-			no_lib: .ts_true
-			no_emit: .ts_true
+			no_lib:   .ts_true
+			no_emit:  .ts_true
 		}
 		current_dir: tmp
 	})

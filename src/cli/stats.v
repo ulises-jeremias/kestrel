@@ -14,20 +14,23 @@ pub mut:
 	rows []TableRow
 }
 
+// add appends a row to the statistics table.
 pub fn (mut t StatsTable) add(name string, value string) {
 	t.rows << TableRow{
-		name: name
+		name:  name
 		value: value
 	}
 }
 
+// add_duration appends a formatted millisecond-resolution duration row to the statistics table.
 pub fn (mut t StatsTable) add_duration(name string, ns u64) {
 	t.rows << TableRow{
-		name: name
+		name:  name
 		value: format_duration(ns)
 	}
 }
 
+// format_duration formats a nanosecond duration as `S.MMMs`.
 pub fn format_duration(ns u64) string {
 	millis := (ns + 500_000) / 1_000_000
 	secs := millis / 1000
@@ -35,6 +38,7 @@ pub fn format_duration(ns u64) string {
 	return '${secs}.${rem:03}s'
 }
 
+// render aligns and formats all rows in the statistics table.
 pub fn (t &StatsTable) render() string {
 	if t.rows.len == 0 {
 		return ''
@@ -69,6 +73,7 @@ pub fn (t &StatsTable) render() string {
 	return sb.str()
 }
 
+// format_statistics formats `--diagnostics` / `--extendedDiagnostics` output matching TS7.
 pub fn format_statistics(stats &program.ProgramStatistics) string {
 	mut table := StatsTable{}
 	mut prefix := ''

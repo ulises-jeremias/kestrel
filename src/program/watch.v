@@ -9,22 +9,22 @@ import time
 
 pub struct WatchSessionConfig {
 pub mut:
-	is_build_mode      bool
-	build_cmd          tsmod.ParsedBuildCommandLine
-	config_file_name   string
-	root_names         []string
-	compiler_options   tsmod.CompilerOptions
-	watch_options      tsmod.WatchOptions
-	fsys               fs.VFS            = fs.new_os_fs()
-	current_dir        string
-	lib_dir            string
-	lib_cache          &LibSnapshotStore = unsafe { nil }
-	watcher            &fs.FileWatcher   = unsafe { nil }
-	cancel             &mem.CancelToken  = unsafe { nil }
-	pretty             bool
-	write_out          fn (string)       = unsafe { nil }
-	debounce_ms        int               = 50
-	poll_interval_ms   int               = 100
+	is_build_mode    bool
+	build_cmd        tsmod.ParsedBuildCommandLine
+	config_file_name string
+	root_names       []string
+	compiler_options tsmod.CompilerOptions
+	watch_options    tsmod.WatchOptions
+	fsys             fs.VFS = fs.new_os_fs()
+	current_dir      string
+	lib_dir          string
+	lib_cache        &LibSnapshotStore = unsafe { nil }
+	watcher          &fs.FileWatcher   = unsafe { nil }
+	cancel           &mem.CancelToken  = unsafe { nil }
+	pretty           bool
+	write_out        fn (string) = unsafe { nil }
+	debounce_ms      int         = 50
+	poll_interval_ms int         = 100
 }
 
 pub struct WatchSession {
@@ -41,6 +41,7 @@ pub mut:
 	last_error_cnt int
 }
 
+// new_watch_session constructs a WatchSession with file cache and FileWatcher.
 pub fn new_watch_session(cfg WatchSessionConfig) &WatchSession {
 	cur_dir := if cfg.current_dir != '' {
 		fs.normalize_path(cfg.current_dir)
@@ -52,10 +53,10 @@ pub fn new_watch_session(cfg WatchSessionConfig) &WatchSession {
 	w := if isnil(cfg.watcher) { fs.new_file_watcher(cfg.fsys) } else { unsafe { cfg.watcher } }
 	lc := if isnil(cfg.lib_cache) { new_lib_snapshot_store('') } else { unsafe { cfg.lib_cache } }
 	return &WatchSession{
-		cfg: c
+		cfg:        c
 		file_cache: new_program_file_cache()
-		lib_cache: lc
-		watcher: w
+		lib_cache:  lc
+		watcher:    w
 	}
 }
 
@@ -91,6 +92,7 @@ fn (s &WatchSession) report_status(code u32, args ...string) {
 	}
 }
 
+// start performs the initial watch compilation and prints the watch startup banner.
 pub fn (mut s WatchSession) start() {
 	if s.should_clear_screen() {
 		s.emit_out('\x1b[2J\x1b[3J\x1b[H')
@@ -146,6 +148,7 @@ pub fn (mut s WatchSession) do_cycle() bool {
 	return true
 }
 
+// run_loop runs the debounced `--watch` event loop until cancelled.
 pub fn (mut s WatchSession) run_loop() {
 	s.start()
 	interval := if iv := s.cfg.watch_options.interval {
@@ -174,12 +177,12 @@ fn (mut s WatchSession) run_cycle_build() {
 
 	if s.cfg.is_build_mode {
 		res := run_build(BuildRunOptions{
-			build_cmd: s.cfg.build_cmd
-			fsys: s.cfg.fsys
+			build_cmd:   s.cfg.build_cmd
+			fsys:        s.cfg.fsys
 			current_dir: s.cfg.current_dir
-			lib_dir: s.cfg.lib_dir
-			lib_cache: s.lib_cache
-			cancel: s.cfg.cancel
+			lib_dir:     s.cfg.lib_dir
+			lib_cache:   s.lib_cache
+			cancel:      s.cfg.cancel
 		})
 		diags = res.diagnostics
 		for p in s.cfg.build_cmd.projects {
@@ -217,14 +220,14 @@ fn (mut s WatchSession) run_cycle_build() {
 		s.config_files = cfg_files
 
 		mut prog := create_program(ProgramOptions{
-			root_names: roots
-			options: opts
-			fsys: s.cfg.fsys
+			root_names:  roots
+			options:     opts
+			fsys:        s.cfg.fsys
 			current_dir: s.cfg.current_dir
-			lib_dir: s.cfg.lib_dir
-			lib_cache: s.lib_cache
-			file_cache: s.file_cache
-			cancel: s.cfg.cancel
+			lib_dir:     s.cfg.lib_dir
+			lib_cache:   s.lib_cache
+			file_cache:  s.file_cache
+			cancel:      s.cfg.cancel
 		})
 		pdiags := prog.check_and_emit(true)
 		for d in pdiags {
@@ -242,8 +245,8 @@ fn (mut s WatchSession) run_cycle_build() {
 		// Format & emit diagnostics
 		if diags.len > 0 {
 			fmt_opts := diag.FormatOptions{
-				pretty: s.cfg.pretty
-				current_directory: s.cfg.current_dir
+				pretty:                        s.cfg.pretty
+				current_directory:             s.cfg.current_dir
 				use_case_sensitive_file_names: s.cfg.fsys.use_case_sensitive_file_names()
 			}
 			formatted := diag.format_diagnostics(diags, fn [prog] (fname string) string {
@@ -257,7 +260,7 @@ fn (mut s WatchSession) run_cycle_build() {
 				}
 				return &diag.LineMap{
 					line_starts: [i32(0)]
-					is_ascii: true
+					is_ascii:    true
 				}
 			}, fmt_opts)
 			if formatted != '' {
@@ -269,8 +272,8 @@ fn (mut s WatchSession) run_cycle_build() {
 
 	if s.cfg.is_build_mode && diags.len > 0 {
 		fmt_opts := diag.FormatOptions{
-			pretty: s.cfg.pretty
-			current_directory: s.cfg.current_dir
+			pretty:                        s.cfg.pretty
+			current_directory:             s.cfg.current_dir
 			use_case_sensitive_file_names: s.cfg.fsys.use_case_sensitive_file_names()
 		}
 		for d in diags {
@@ -324,6 +327,7 @@ fn (mut s WatchSession) sync_watches(files []string, dirs map[string]bool) {
 	s.wildcard_dirs = dirs.clone()
 }
 
+// close stops the underlying FileWatcher and releases cached files.
 pub fn (mut s WatchSession) close() {
 	s.watcher.close()
 	s.file_cache.free()

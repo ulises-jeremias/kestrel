@@ -61,18 +61,21 @@ pub mut:
 	files map[string]CachedProgramFile
 }
 
+// new_program_file_cache creates an empty incremental SourceFile/BoundFile cache.
 pub fn new_program_file_cache() &ProgramFileCache {
 	return &ProgramFileCache{
 		atoms: mem.new_atom_table()
 	}
 }
 
+// invalidate evicts a single normalized file path from the program file cache.
 pub fn (mut c ProgramFileCache) invalidate(path string) {
 	c.mu.lock()
 	c.files.delete(fs.normalize_path(path))
 	c.mu.unlock()
 }
 
+// clear releases all cached BoundFile and SourceFileData entries.
 pub fn (mut c ProgramFileCache) clear() {
 	c.mu.lock()
 	for _, mut entry in c.files {
@@ -87,6 +90,7 @@ pub fn (mut c ProgramFileCache) clear() {
 	c.mu.unlock()
 }
 
+// free clears cached files and releases the shared AtomTable.
 pub fn (mut c ProgramFileCache) free() {
 	c.clear()
 	if !isnil(c.atoms) {
@@ -97,16 +101,17 @@ pub fn (mut c ProgramFileCache) free() {
 pub struct ProgramOptions {
 pub mut:
 	root_names              []string
-	literal_file_names_len  int                = -1
+	literal_file_names_len  int = -1
 	options                 tsmod.CompilerOptions
-	fsys                    fs.VFS             = fs.new_os_fs()
-	sharded_fs_cache        &ShardedDirCache   = unsafe { nil }
+	fsys                    fs.VFS           = fs.new_os_fs()
+	sharded_fs_cache        &ShardedDirCache = unsafe { nil }
 	current_dir             string
 	lib_dir                 string
-	lib_cache               &LibSnapshotStore  = unsafe { nil }
-	file_cache              &ProgramFileCache  = unsafe { nil }
-	cancel                  &mem.CancelToken   = unsafe { nil }
+	lib_cache               &LibSnapshotStore = unsafe { nil }
+	file_cache              &ProgramFileCache = unsafe { nil }
+	cancel                  &mem.CancelToken  = unsafe { nil }
 	config_diagnostics      []diag.Diagnostic
+	project_references      []tsmod.ProjectReference
 	config_time_ns          u64
 	build_info_read_time_ns u64
 	changes_compute_time_ns u64
@@ -114,6 +119,7 @@ pub mut:
 	explain_files           bool = true
 }
 
+// default_lib_cache_dir returns the default XDG or `~/.cache/kestrel/libs` snapshot directory.
 pub fn default_lib_cache_dir() string {
 	xdg := os.getenv('XDG_CACHE_HOME')
 	if xdg != '' {
@@ -154,6 +160,7 @@ pub mut:
 	total_time_ns             u64
 }
 
+// aggregate folds per-project statistics into an aggregate build summary.
 pub fn (mut s ProgramStatistics) aggregate(other &ProgramStatistics) {
 	s.is_aggregate = true
 	s.files += other.files
@@ -232,6 +239,18 @@ mut:
 	traces         []string
 }
 
+struct IncomingImportRef {
+	src_fid  mem.FileId
+	imp_node mem.NodeId
+}
+
+struct WorkerModResCacheEntry {
+	resolved       tsmod.ResolvedModule
+	target_abs     string
+	target_canon   string
+	package_id_key string
+}
+
 struct PendingImportLink {
 	src_idx  int
 	node     mem.NodeId
@@ -241,39 +260,40 @@ struct PendingImportLink {
 
 pub struct Program {
 pub:
-	current_dir    string
-	lib_dir        string
-	options        tsmod.CompilerOptions
+	current_dir string
+	lib_dir     string
+	options     tsmod.CompilerOptions
 pub mut:
-	fsys                 fs.VFS
-	dir_cache            &ShardedDirCache      = unsafe { nil }
-	atoms                &mem.AtomTable        = unsafe { nil }
-	owns_atoms           bool                  = true
-	file_cache           &ProgramFileCache     = unsafe { nil }
-	resolver             &tsmod.ModuleResolver = unsafe { nil }
-	lib_cache            &LibSnapshotStore     = unsafe { nil }
-	cancel               &mem.CancelToken      = unsafe { nil }
-	files                []&ast.SourceFileData
-	bound_files          []&binder.BoundFile
-	file_by_path         map[string]int // canonical path -> index in files
-	resolved_imports     map[u64]mem.FileId
-	file_origins         []FileOrigin
-	trace_lines          []string
-	config_diagnostics   []diag.Diagnostic
-	program_diagnostics  []diag.Diagnostic
-	semantic_diagnostics []diag.Diagnostic
-	emit_diagnostics     []diag.Diagnostic
-	all_diagnostics      []diag.Diagnostic
-	emitted_files        []emit.EmittedFile
-	stats                ProgramStatistics
-	common_source_dir    string
-	default_lib_files    map[u32]bool
-	root_file_ids        map[u32]bool
-	file_implied_formats map[u32]tsmod.ResolutionMode
-	file_deps            map[u32][]u32
-	has_option_errors    bool
-	emit_skipped         bool = true
-	outputs_emitted      bool
+	fsys                    fs.VFS
+	dir_cache               &ShardedDirCache      = unsafe { nil }
+	atoms                   &mem.AtomTable        = unsafe { nil }
+	owns_atoms              bool                  = true
+	file_cache              &ProgramFileCache     = unsafe { nil }
+	resolver                &tsmod.ModuleResolver = unsafe { nil }
+	lib_cache               &LibSnapshotStore     = unsafe { nil }
+	cancel                  &mem.CancelToken      = unsafe { nil }
+	files                   []&ast.SourceFileData
+	bound_files             []&binder.BoundFile
+	file_by_path            map[string]int // canonical path -> index in files
+	resolved_imports        map[u64]mem.FileId
+	file_origins            []FileOrigin
+	trace_lines             []string
+	config_diagnostics      []diag.Diagnostic
+	project_references      []tsmod.ProjectReference
+	program_diagnostics     []diag.Diagnostic
+	semantic_diagnostics    []diag.Diagnostic
+	emit_diagnostics        []diag.Diagnostic
+	all_diagnostics         []diag.Diagnostic
+	emitted_files           []emit.EmittedFile
+	stats                   ProgramStatistics
+	common_source_dir       string
+	default_lib_files       map[u32]bool
+	root_file_ids           map[u32]bool
+	file_implied_formats    map[u32]tsmod.ResolutionMode
+	file_deps               map[u32][]u32
+	has_option_errors       bool
+	emit_skipped            bool = true
+	outputs_emitted         bool
 	cancelled               bool
 	ignore_incremental_skip bool
 	file_hashes             map[string]string
@@ -288,6 +308,7 @@ fn has_lib_files(dir string, fsys fs.VFS) bool {
 		|| fsys.file_exists(fs.combine_paths(dir, 'lib.d.ts'))
 }
 
+// resolve_default_lib_dir locates the directory containing default `lib.*.d.ts` files.
 pub fn resolve_default_lib_dir(explicit string, fsys fs.VFS, current_dir string) string {
 	if explicit != '' && has_lib_files(explicit, fsys) {
 		return fs.normalize_path(explicit)
@@ -335,6 +356,7 @@ pub fn resolve_default_lib_dir(explicit string, fsys fs.VFS, current_dir string)
 	return ''
 }
 
+// read_process_memory_bytes returns current GC or OS resident memory usage in bytes.
 pub fn read_process_memory_bytes() u64 {
 	gc_mem := u64(gc_memory_use())
 	if gc_mem > 0 {
@@ -353,6 +375,7 @@ pub fn read_process_memory_bytes() u64 {
 	return 0
 }
 
+// read_memory_allocs_estimate estimates heap allocation count from GC stats or AST/Binder counts.
 pub fn read_memory_allocs_estimate(files []&ast.SourceFileData, bound []&binder.BoundFile, types_count int) u64 {
 	mut allocs := u64(0)
 	usage := gc_heap_usage()
@@ -371,6 +394,7 @@ pub fn read_memory_allocs_estimate(files []&ast.SourceFileData, bound []&binder.
 	return allocs
 }
 
+// create_program discovers, parses, binds, and orders all files in a TypeScript program.
 pub fn create_program(opts ProgramOptions) &Program {
 	t_start := time.sys_mono_now()
 	trace := os.getenv('KESTREL_TRACE_TIMINGS') == '1'
@@ -401,18 +425,19 @@ pub fn create_program(opts ProgramOptions) &Program {
 	t_init_done := time.sys_mono_now()
 
 	mut prog := &Program{
-		current_dir: cur_dir
-		lib_dir: lib_dir
-		options: opts.options.clone()
-		fsys: eff_fs
-		dir_cache: dir_cache
-		atoms: atoms
-		owns_atoms: owns_atoms
-		file_cache: unsafe { opts.file_cache }
-		resolver: resolver
-		lib_cache: eff_lib_cache
-		cancel: unsafe { opts.cancel }
-		config_diagnostics: opts.config_diagnostics.clone()
+		current_dir:             cur_dir
+		lib_dir:                 lib_dir
+		options:                 opts.options.clone()
+		fsys:                    eff_fs
+		dir_cache:               dir_cache
+		atoms:                   atoms
+		owns_atoms:              owns_atoms
+		file_cache:              unsafe { opts.file_cache }
+		resolver:                resolver
+		lib_cache:               eff_lib_cache
+		cancel:                  unsafe { opts.cancel }
+		config_diagnostics:      opts.config_diagnostics.clone()
+		project_references:      opts.project_references.clone()
 		ignore_incremental_skip: opts.ignore_incremental_skip
 	}
 	prog.stats.config_time_ns = opts.config_time_ns
@@ -470,10 +495,10 @@ pub fn create_program(opts ProgramOptions) &Program {
 		if canon !in seen {
 			seen[canon] = true
 			initial_queue << PendingFileJob{
-				file_name: abs
+				file_name:  abs
 				canon_path: canon
-				is_root: true
-				reason: if explain {
+				is_root:    true
+				reason:     if explain {
 					if from_tsconfig_files {
 						"Part of 'files' list in tsconfig.json"
 					} else {
@@ -509,11 +534,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 			if canon !in seen {
 				seen[canon] = true
 				initial_queue << PendingFileJob{
-					file_name: full
+					file_name:  full
 					canon_path: canon
-					is_lib: true
-					lib_base: lf
-					reason: if explain {
+					is_lib:     true
+					lib_base:   lf
+					reason:     if explain {
 						"Default library for target '${prog.options.get_emit_script_target().str()}'"
 					} else {
 						''
@@ -545,9 +570,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 				if canon !in seen {
 					seen[canon] = true
 					initial_queue << PendingFileJob{
-						file_name: abs
+						file_name:  abs
 						canon_path: canon
-						reason: if explain {
+						reason:     if explain {
 							"Entry point for implicit type library '${tname}'"
 						} else {
 							''
@@ -571,7 +596,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 		1
 	} else {
 		cpus := runtime.nr_cpus()
-		if cpus > 8 { 8 } else if cpus > 1 { cpus } else { 1 }
+		if cpus > 8 {
+			8
+		} else if cpus > 1 {
+			cpus
+		} else {
+			1
+		}
 	}
 	if w_env := os.getenv_opt('KESTREL_PARSE_WORKERS') {
 		w_val := w_env.int()
@@ -596,7 +627,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	t_roots_done := time.sys_mono_now()
 
 	if trace {
-		eprintln('[TRACE create_program] roots=${initial_queue.len} in ${f64(t_roots_done - t_init_done)/1e6:.1f}ms')
+		eprintln('[TRACE create_program] roots=${initial_queue.len} in ${f64(t_roots_done - t_init_done) / 1e6:.1f}ms')
 	}
 
 	is_inc := prog.options.is_incremental()
@@ -740,7 +771,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		if explain {
 			prog.file_origins << FileOrigin{
 				file_name: sf.file_name
-				reason: r.job.reason
+				reason:    r.job.reason
 			}
 		}
 		if trace_res && r.traces.len > 0 {
@@ -774,6 +805,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	// Wire resolved_imports map and file_deps using final FileIds
+	collect_incoming := prog.options.composite.is_true() && prog.options.config_file_path != ''
+	mut incoming_by_dst := map[u32][]IncomingImportRef{}
 	for f_idx, p_idx in ordered_pool_idxs {
 		r := unsafe { &parsed_pool[p_idx] }
 		src_fid := prog.files[f_idx].file_id
@@ -785,12 +818,29 @@ pub fn create_program(opts ProgramOptions) &Program {
 						key := (u64(src_fid) << 32) | u64(rr.imp_node)
 						prog.resolved_imports[key] = dst_fid
 					}
+					if collect_incoming {
+						incoming_by_dst[u32(dst_fid)] << IncomingImportRef{
+							src_fid:  src_fid
+							imp_node: rr.imp_node
+						}
+					}
 					if is_inc {
 						prog.file_deps[u32(src_fid)] << u32(dst_fid)
 					}
 				}
 			}
 		}
+	}
+
+	// Free temporary BFS pools promptly to keep peak RSS lean before checking
+	unsafe {
+		seen.free()
+		canon_to_pool_idx.free()
+		parsed_pool.free()
+		ordered_pool_idxs.free()
+		dfs_state.visited_pool.free()
+		dfs_state.lib_pool_idxs.free()
+		dfs_state.usr_pool_idxs.free()
 	}
 
 	// Populate base work metrics
@@ -813,9 +863,15 @@ pub fn create_program(opts ProgramOptions) &Program {
 	prog.common_source_dir = compute_common_source_dir(prog.files, &prog.options, cur_dir,
 		case_sensitive)
 	prog.validate_program_options()
+	if collect_incoming {
+		prog.validate_composite_file_list(&incoming_by_dst)
+		unsafe {
+			incoming_by_dst.free()
+		}
+	}
 	t_end := time.sys_mono_now()
 	if trace {
-		eprintln('[TRACE create_program] init=${f64(t_init_done - t_start)/1e6:.1f}ms roots=${f64(t_roots_done - t_init_done)/1e6:.1f}ms waves(${wave_cnt})=${f64(t_bfs_done - t_roots_done)/1e6:.1f}ms (parse=${f64(total_parse_ns)/1e6:.1f}ms bind=${f64(total_bind_ns)/1e6:.1f}ms res=${f64(total_res_ns)/1e6:.1f}ms) [sum: read=${f64(total_read_ns)/1e6:.1f}ms snap=${f64(total_snap_ns)/1e6:.1f}ms mode=${f64(total_mode_ns)/1e6:.1f}ms imp=${f64(total_imp_ns)/1e6:.1f}ms extra=${f64(total_extra_ns)/1e6:.1f}ms] dfs=${f64(t_dfs_done - t_bfs_done)/1e6:.1f}ms post=${f64(t_end - t_dfs_done)/1e6:.1f}ms total=${f64(t_end - t_start)/1e6:.1f}ms files=${prog.files.len}')
+		eprintln('[TRACE create_program] init=${f64(t_init_done - t_start) / 1e6:.1f}ms roots=${f64(t_roots_done - t_init_done) / 1e6:.1f}ms waves(${wave_cnt})=${f64(t_bfs_done - t_roots_done) / 1e6:.1f}ms (parse=${f64(total_parse_ns) / 1e6:.1f}ms bind=${f64(total_bind_ns) / 1e6:.1f}ms res=${f64(total_res_ns) / 1e6:.1f}ms) [sum: read=${f64(total_read_ns) / 1e6:.1f}ms snap=${f64(total_snap_ns) / 1e6:.1f}ms mode=${f64(total_mode_ns) / 1e6:.1f}ms imp=${f64(total_imp_ns) / 1e6:.1f}ms extra=${f64(total_extra_ns) / 1e6:.1f}ms] dfs=${f64(t_dfs_done - t_bfs_done) / 1e6:.1f}ms post=${f64(t_end - t_dfs_done) / 1e6:.1f}ms total=${f64(t_end - t_start) / 1e6:.1f}ms files=${prog.files.len}')
 	}
 	prog.stats.total_time_ns = time.sys_mono_now() - t_start
 	return prog
@@ -944,7 +1000,7 @@ fn is_js_require_call_arg(sf &ast.SourceFileData, arg_node mem.NodeId) bool {
 struct ProgramWorkerPool {
 	workers        int
 	fsys           fs.VFS
-	atoms          &mem.AtomTable        = unsafe { nil }
+	atoms          &mem.AtomTable = unsafe { nil }
 	opts           tsmod.CompilerOptions
 	target         int
 	lib_cache      &LibSnapshotStore     = unsafe { nil }
@@ -958,33 +1014,34 @@ struct ProgramWorkerPool {
 	explain_files  bool
 	cancel         &mem.CancelToken = unsafe { nil }
 mut:
-	work_sem     &sync.Semaphore  = unsafe { nil }
-	done_sem     &sync.Semaphore  = unsafe { nil }
-	claim_mu     sync.Mutex
-	next_idx     int
-	wave_jobs    []PendingFileJob
-	wave_results []ParsedFileJobResult
-	shutdown     bool
-	threads      []thread
+	work_sem         &sync.Semaphore = unsafe { nil }
+	done_sem         &sync.Semaphore = unsafe { nil }
+	claim_mu         sync.Mutex
+	next_idx         int
+	wave_jobs        []PendingFileJob
+	wave_results     []ParsedFileJobResult
+	shutdown         bool
+	threads          []thread
+	single_res_cache map[string]WorkerModResCacheEntry
 }
 
 fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, cancel &mem.CancelToken) &ProgramWorkerPool {
 	mut pool := &ProgramWorkerPool{
-		workers: workers
-		fsys: fsys
-		atoms: unsafe { atoms }
-		opts: opts
-		target: target
-		lib_cache: unsafe { lib_cache }
-		file_cache: unsafe { file_cache }
-		resolver: unsafe { resolver }
+		workers:        workers
+		fsys:           fsys
+		atoms:          unsafe { atoms }
+		opts:           opts
+		target:         target
+		lib_cache:      unsafe { lib_cache }
+		file_cache:     unsafe { file_cache }
+		resolver:       unsafe { resolver }
 		res_mode_cache: unsafe { res_mode_cache }
-		lib_dir: lib_dir
+		lib_dir:        lib_dir
 		case_sensitive: case_sensitive
-		allow_js: allow_js
-		compute_hash: compute_hash
-		explain_files: explain_files
-		cancel: unsafe { cancel }
+		allow_js:       allow_js
+		compute_hash:   compute_hash
+		explain_files:  explain_files
+		cancel:         unsafe { cancel }
 	}
 	if workers > 1 {
 		pool.work_sem = sync.new_semaphore()
@@ -993,13 +1050,17 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 		pool.threads = []thread{cap: extra}
 		for _ in 0 .. extra {
 			pool.threads << spawn fn (mut p ProgramWorkerPool) {
+				mut local_res := map[string]WorkerModResCacheEntry{}
 				for {
 					p.work_sem.wait()
 					if p.shutdown {
 						break
 					}
-					p.drain_wave_jobs()
+					p.drain_wave_jobs(mut local_res)
 					p.done_sem.post()
+				}
+				unsafe {
+					local_res.free()
 				}
 			}(mut pool)
 		}
@@ -1007,7 +1068,7 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 	return pool
 }
 
-fn (mut p ProgramWorkerPool) drain_wave_jobs() {
+fn (mut p ProgramWorkerPool) drain_wave_jobs(mut local_res map[string]WorkerModResCacheEntry) {
 	n := p.wave_jobs.len
 	for {
 		if !isnil(p.cancel) && p.cancel.is_cancelled() {
@@ -1028,8 +1089,8 @@ fn (mut p ProgramWorkerPool) drain_wave_jobs() {
 		for idx in start .. end {
 			p.wave_results[idx] = process_single_file_job(p.wave_jobs[idx], p.fsys, p.atoms,
 				p.opts, p.target, p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache,
-				p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files,
-				p.cancel)
+				mut local_res, p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash,
+				p.explain_files, p.cancel)
 		}
 	}
 }
@@ -1042,8 +1103,9 @@ fn (mut p ProgramWorkerPool) run_wave(jobs []PendingFileJob) []ParsedFileJobResu
 				break
 			}
 			results[i] = process_single_file_job(job, p.fsys, p.atoms, p.opts, p.target,
-				p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache, p.lib_dir,
-				p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files, p.cancel)
+				p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache, mut p.single_res_cache,
+				p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files,
+				p.cancel)
 		}
 		return results
 	}
@@ -1053,7 +1115,7 @@ fn (mut p ProgramWorkerPool) run_wave(jobs []PendingFileJob) []ParsedFileJobResu
 	for _ in 0 .. p.threads.len {
 		p.work_sem.post()
 	}
-	p.drain_wave_jobs()
+	p.drain_wave_jobs(mut p.single_res_cache)
 	for _ in 0 .. p.threads.len {
 		p.done_sem.wait()
 	}
@@ -1061,17 +1123,19 @@ fn (mut p ProgramWorkerPool) run_wave(jobs []PendingFileJob) []ParsedFileJobResu
 }
 
 fn (mut p ProgramWorkerPool) close() {
-	if p.threads.len == 0 {
-		return
+	if p.threads.len > 0 {
+		p.shutdown = true
+		for _ in 0 .. p.threads.len {
+			p.work_sem.post()
+		}
+		for th in p.threads {
+			th.wait()
+		}
+		p.threads.clear()
 	}
-	p.shutdown = true
-	for _ in 0 .. p.threads.len {
-		p.work_sem.post()
+	unsafe {
+		p.single_res_cache.free()
 	}
-	for th in p.threads {
-		th.wait()
-	}
-	p.threads.clear()
 }
 
 fn extract_jsx_pragma_value(text string, tag string) string {
@@ -1190,7 +1254,7 @@ fn should_elide_or_skip_resolved_module(resolved_m &tsmod.ResolvedModule, target
 	return false, next_depth
 }
 
-fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.CompilerOptions, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, explain_files bool) {
+fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.CompilerOptions, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res map[string]WorkerModResCacheEntry, lib_dir string, case_sensitive bool, allow_js bool, explain_files bool) {
 	if isnil(res.sf) {
 		return
 	}
@@ -1210,9 +1274,11 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	}
 	t_mode1 := time.sys_mono_now()
 	res.mode_ns += u64(t_mode1 - t0)
-	res.implied_format = if fs.file_extension_is_one_of(sf.file_name, [fs.ext_mjs, fs.ext_mts, fs.ext_dmts]) {
+	esm_exts := [fs.ext_mjs, fs.ext_mts, fs.ext_dmts]!
+	cjs_exts := [fs.ext_cjs, fs.ext_cts, fs.ext_dcts]!
+	res.implied_format = if fs.file_extension_is_one_of(sf.file_name, esm_exts[..]) {
 		tsmod.ResolutionMode.esnext
-	} else if fs.file_extension_is_one_of(sf.file_name, [fs.ext_cjs, fs.ext_cts, fs.ext_dcts]) {
+	} else if fs.file_extension_is_one_of(sf.file_name, cjs_exts[..]) {
 		tsmod.ResolutionMode.commonjs
 	} else if mr == .node16 || mr == .nodenext {
 		res_mode
@@ -1221,6 +1287,13 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	}
 
 	if opts.no_resolve.is_true() {
+		res.resolve_ns += time.sys_mono_now() - t0
+		return
+	}
+	jsx_spec := get_jsx_runtime_specifier(sf, opts)
+	if sf.referenced_files.len == 0 && sf.type_reference_directives.len == 0
+		&& sf.lib_directives.len == 0 && sf.imports.len == 0 && !opts.import_helpers.is_true()
+		&& jsx_spec == '' {
 		res.resolve_ns += time.sys_mono_now() - t0
 		return
 	}
@@ -1235,17 +1308,17 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
 		if fsys.file_exists(target_abs) {
 			res.next_refs << ResolvedRefJob{
-				job: PendingFileJob{
-					file_name: target_abs
+				job:         PendingFileJob{
+					file_name:  target_abs
 					canon_path: target_canon
-					is_lib: job.is_lib
-					lib_base: if job.is_lib {
+					is_lib:     job.is_lib
+					lib_base:   if job.is_lib {
 						fs.get_base_file_name(target_abs)
 					} else {
 						''
 					}
-					depth: job.depth
-					reason: if explain_files {
+					depth:      job.depth
+					reason:     if explain_files {
 						"Referenced via '${ref.file_name}' from file '${sf.file_name}'"
 					} else {
 						''
@@ -1256,8 +1329,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		} else {
 			dpos, dlen := compute_ref_attr_span(sf, ref, 'path')
 			res.missing_refs << MissingRefDiagInfo{
-				pos: dpos
-				len: dlen
+				pos:  dpos
+				len:  dlen
 				path: target_abs
 			}
 		}
@@ -1291,16 +1364,16 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				job.depth
 			}
 			res.next_refs << ResolvedRefJob{
-				job: PendingFileJob{
-					file_name: target_abs
-					canon_path: target_canon
-					depth: t_depth
+				job:         PendingFileJob{
+					file_name:      target_abs
+					canon_path:     target_canon
+					depth:          t_depth
 					package_id_key: if resolved_t.package_id.name != '' {
 						resolved_t.package_id.str()
 					} else {
 						''
 					}
-					reason: if explain_files {
+					reason:         if explain_files {
 						"Type library referenced via '${tref.file_name}' from file '${sf.file_name}'"
 					} else {
 						''
@@ -1311,8 +1384,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		} else {
 			dpos, dlen := compute_ref_attr_span(sf, tref, 'types')
 			res.missing_refs << MissingRefDiagInfo{
-				pos: dpos
-				len: dlen
+				pos:  dpos
+				len:  dlen
 				path: tref.file_name
 				code: 2688
 			}
@@ -1330,12 +1403,12 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
 				res.next_refs << ResolvedRefJob{
 					job: PendingFileJob{
-						file_name: target_abs
+						file_name:  target_abs
 						canon_path: target_canon
-						is_lib: true
-						lib_base: mapped
-						depth: job.depth
-						reason: if explain_files {
+						is_lib:     true
+						lib_base:   mapped
+						depth:      job.depth
+						reason:     if explain_files {
 							"Library referenced via '${lref.file_name}' from file '${sf.file_name}'"
 						} else {
 							''
@@ -1360,16 +1433,16 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				if !skip {
 					target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
 					res.next_refs << ResolvedRefJob{
-						job: PendingFileJob{
-							file_name: target_abs
-							canon_path: target_canon
-							depth: next_depth
+						job:         PendingFileJob{
+							file_name:      target_abs
+							canon_path:     target_canon
+							depth:          next_depth
 							package_id_key: if resolved_tslib.package_id.name != '' {
 								resolved_tslib.package_id.str()
 							} else {
 								''
 							}
-							reason: if explain_files {
+							reason:         if explain_files {
 								"Imported via 'tslib' from file '${sf.file_name}'"
 							} else {
 								''
@@ -1383,7 +1456,6 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	}
 
 	// Synthetic JSX runtime import (react/jsx-runtime, @emotion/react/jsx-runtime, etc.)
-	jsx_spec := get_jsx_runtime_specifier(sf, opts)
 	if jsx_spec != '' {
 		resolved_jsx, _ := eff_res.resolve_module_name(jsx_spec, sf.file_name, res_mode, none)
 		if resolved_jsx.is_resolved() {
@@ -1391,18 +1463,22 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			skip, next_depth := should_elide_or_skip_resolved_module(&resolved_jsx, target_abs,
 				opts, job.depth, allow_js)
 			if !skip {
-				target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
+				target_canon := if case_sensitive {
+					target_abs
+				} else {
+					fs.get_canonical_file_name(target_abs, case_sensitive)
+				}
 				res.next_refs << ResolvedRefJob{
-					job: PendingFileJob{
-						file_name: target_abs
-						canon_path: target_canon
-						depth: next_depth
+					job:         PendingFileJob{
+						file_name:      target_abs
+						canon_path:     target_canon
+						depth:          next_depth
 						package_id_key: if resolved_jsx.package_id.name != '' {
 							resolved_jsx.package_id.str()
 						} else {
 							''
 						}
-						reason: if explain_files {
+						reason:         if explain_files {
 							"Imported via '${jsx_spec}' from file '${sf.file_name}'"
 						} else {
 							''
@@ -1427,53 +1503,85 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		} else {
 			res_mode
 		}
-		resolved_m, m_traces := eff_res.resolve_module_name(mod_spec, sf.file_name, imp_mode,
-			none)
-		if trace_res {
-			for te in m_traces {
-				res.traces << te.format()
+		mut cached_entry := WorkerModResCacheEntry{}
+		mut hit_local := false
+		mut ckey := ''
+		if !trace_res {
+			ckey = '${file_dir}\x00${mod_spec}\x00${int(imp_mode)}'
+			if c := local_res[ckey] {
+				cached_entry = c
+				hit_local = true
 			}
 		}
-		if resolved_m.is_resolved() {
-			target_abs := fs.normalize_path(resolved_m.resolved_file_name)
-			if res_code := tsmod.get_resolution_diagnostic_code(opts, &resolved_m,
+		if !hit_local {
+			resolved_m, m_traces := eff_res.resolve_module_name(mod_spec, sf.file_name,
+				imp_mode, none)
+			if trace_res {
+				for te in m_traces {
+					res.traces << te.format()
+				}
+			}
+			if resolved_m.is_resolved() {
+				t_abs := fs.normalize_path(resolved_m.resolved_file_name)
+				t_canon := if case_sensitive {
+					t_abs
+				} else {
+					fs.get_canonical_file_name(t_abs, case_sensitive)
+				}
+				pkg_k := if resolved_m.package_id.name != '' {
+					resolved_m.package_id.str()
+				} else {
+					''
+				}
+				cached_entry = WorkerModResCacheEntry{
+					resolved:       resolved_m
+					target_abs:     t_abs
+					target_canon:   t_canon
+					package_id_key: pkg_k
+				}
+			} else {
+				cached_entry = WorkerModResCacheEntry{
+					resolved: resolved_m
+				}
+			}
+			if !trace_res {
+				local_res[ckey] = cached_entry
+			}
+		}
+		if cached_entry.resolved.is_resolved() {
+			if res_code := tsmod.get_resolution_diagnostic_code(opts, &cached_entry.resolved,
 				sf.is_declaration_file) {
 				if res_code == 6263 || res_code == 7042 {
 					sp_rng := binder.get_error_range_for_node(sf, spec_node)
 					res.missing_refs << MissingRefDiagInfo{
-						pos: sp_rng.pos
-						len: sp_rng.end - sp_rng.pos
-						path: mod_spec
-						path2: target_abs
-						code: res_code
+						pos:   sp_rng.pos
+						len:   sp_rng.end - sp_rng.pos
+						path:  mod_spec
+						path2: cached_entry.target_abs
+						code:  res_code
 					}
 					continue
 				}
 			}
-			skip, next_depth := should_elide_or_skip_resolved_module(&resolved_m, target_abs,
-				opts, job.depth, allow_js)
+			skip, next_depth := should_elide_or_skip_resolved_module(&cached_entry.resolved,
+				cached_entry.target_abs, opts, job.depth, allow_js)
 			if skip {
 				continue
 			}
-			target_canon := fs.get_canonical_file_name(target_abs, case_sensitive)
 			res.next_refs << ResolvedRefJob{
-				job: PendingFileJob{
-					file_name: target_abs
-					canon_path: target_canon
-					depth: next_depth
-					package_id_key: if resolved_m.package_id.name != '' {
-						resolved_m.package_id.str()
-					} else {
-						''
-					}
-					reason: if explain_files {
+				job:       PendingFileJob{
+					file_name:      cached_entry.target_abs
+					canon_path:     cached_entry.target_canon
+					depth:          next_depth
+					package_id_key: cached_entry.package_id_key
+					reason:         if explain_files {
 						"Imported via '${mod_spec}' from file '${sf.file_name}'"
 					} else {
 						''
 					}
 				}
 				is_import: true
-				imp_node: imp_node
+				imp_node:  imp_node
 			}
 		}
 	}
@@ -1482,7 +1590,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	res.resolve_ns += u64(t_end_res - t0)
 }
 
-fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, cancel &mem.CancelToken) ParsedFileJobResult {
+fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res map[string]WorkerModResCacheEntry, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, cancel &mem.CancelToken) ParsedFileJobResult {
 	mut res := ParsedFileJobResult{
 		job: job
 	}
@@ -1521,8 +1629,8 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 				res.ok = true
 				res.sf = cached.sf
 				res.bf = cached.bf
-				populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, lib_dir,
-					case_sensitive, allow_js, explain_files)
+				populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, mut local_res,
+					lib_dir, case_sensitive, allow_js, explain_files)
 				return res
 			}
 		}
@@ -1541,8 +1649,8 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 			dt := time.sys_mono_now() - t0
 			res.parse_ns = dt
 			res.snap_ns = dt
-			populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, lib_dir,
-				case_sensitive, allow_js, explain_files)
+			populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, mut local_res,
+				lib_dir, case_sensitive, allow_js, explain_files)
 			return res
 		}
 	}
@@ -1552,7 +1660,7 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 	sk := ast.script_kind_from_file_name(job.file_name)
 	sf_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: job.file_name
-		path: job.canon_path
+		path:      job.canon_path
 	}, text, sk, atoms, cancel)
 	mut sf_ptr := &ast.SourceFileData{}
 	unsafe {
@@ -1581,17 +1689,17 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 		mut fc := unsafe { file_cache }
 		fc.mu.lock()
 		fc.files[job.canon_path] = CachedProgramFile{
-			path: job.canon_path
+			path:      job.canon_path
 			mtime_sec: st.mtime_sec
-			size: st.size
-			sf: sf_ptr
-			bf: bf_ptr
+			size:      st.size
+			sf:        sf_ptr
+			bf:        bf_ptr
 		}
 		fc.mu.unlock()
 	}
 
-	populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, lib_dir, case_sensitive,
-		allow_js, explain_files)
+	populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, mut local_res,
+		lib_dir, case_sensitive, allow_js, explain_files)
 	return res
 }
 
@@ -1688,10 +1796,10 @@ fn (p &Program) find_tsconfig_option_span(option1 string, option2 string, on_key
 	}
 	text := p.fsys.read_file(p.options.config_file_path) or { return '', 0, 0 }
 	parsed := tsmod.parse_jsonc(text, tsmod.JsonParseOptions{
-		allow_comments: true
+		allow_comments:        true
 		allow_trailing_commas: true
-		allow_duplicate_keys: true
-		file_name: p.options.config_file_path
+		allow_duplicate_keys:  true
+		file_name:             p.options.config_file_path
 	})
 	if parsed.root.kind != .object_kind {
 		return '', 0, 0
@@ -1774,7 +1882,7 @@ fn (mut p Program) validate_program_options() {
 	case_sensitive := p.fsys.use_case_sensitive_file_names()
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: case_sensitive
-		current_directory: p.current_dir
+		current_directory:             p.current_dir
 	}
 
 	// TS7 removed options (TS5102 / TS5108)
@@ -1841,20 +1949,20 @@ fn (mut p Program) validate_program_options() {
 
 	if int(mk) >= int(tsmod.ModuleKind.node16) && int(mk) <= int(tsmod.ModuleKind.nodenext)
 		&& !(int(mr) >= int(tsmod.ModuleResolutionKind.node16)
-		&& int(mr) <= int(tsmod.ModuleResolutionKind.nodenext)) {
+			&& int(mr) <= int(tsmod.ModuleResolutionKind.nodenext)) {
 		mr_name := if mk == .nodenext { 'NodeNext' } else { 'Node16' }
 		p.add_option_diagnostic(false, 'moduleResolution', '', 5109, mr_name, mk.str())
 	} else if int(mr) >= int(tsmod.ModuleResolutionKind.node16)
 		&& int(mr) <= int(tsmod.ModuleResolutionKind.nodenext)
 		&& !(int(mk) >= int(tsmod.ModuleKind.node16)
-		&& int(mk) <= int(tsmod.ModuleKind.nodenext)) {
+			&& int(mk) <= int(tsmod.ModuleKind.nodenext)) {
 		p.add_option_diagnostic(false, 'module', '', 5110, mr.str(), mr.str())
 	}
 
 	if !opts.no_emit.is_true() && !opts.composite.is_true() && opts.root_dir == ''
 		&& opts.config_file_path != ''
 		&& (opts.out_dir != ''
-		|| (opts.get_emit_declarations() && opts.declaration_dir != '') || opts.out_file != '') {
+			|| (opts.get_emit_declarations() && opts.declaration_dir != '') || opts.out_file != '') {
 		mut non_dts := []string{}
 		for sf in p.files {
 			if !sf.is_declaration_file {
@@ -1892,7 +2000,74 @@ fn (mut p Program) validate_program_options() {
 		}
 	}
 
+	if opts.ts_build_info_file == '' && opts.incremental.is_true() && opts.config_file_path == '' {
+		p.program_diagnostics << diag.new_diagnostic_by_code(0, '', 0, 0, 5074)
+		p.has_option_errors = true
+	}
+
 	_ = module_resolution_supports_pkg_exports(mr)
+}
+
+fn (mut p Program) validate_composite_file_list(incoming_by_dst &map[u32][]IncomingImportRef) {
+	if !p.options.composite.is_true() || p.options.config_file_path == '' {
+		return
+	}
+	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	mut ref_dirs := []string{cap: p.project_references.len}
+	for ref in p.project_references {
+		ref_cfg := tsmod.resolve_project_reference_path(&ref)
+		ref_dir := fs.ensure_trailing_directory_separator(fs.get_canonical_file_name(fs.get_directory_path(ref_cfg),
+			case_sensitive))
+		if ref_dir != '' {
+			ref_dirs << ref_dir
+		}
+	}
+	no_emit_js := p.options.no_emit_for_js_files.is_true()
+	for sf in p.files {
+		if sf.is_declaration_file || (no_emit_js && sf.is_js()) {
+			continue
+		}
+		if u32(sf.file_id) in p.root_file_ids {
+			continue
+		}
+		if ref_dirs.len > 0 {
+			sf_canon := fs.get_canonical_file_name(sf.file_name, case_sensitive)
+			mut in_ref_proj := false
+			for rd in ref_dirs {
+				if sf_canon.starts_with(rd) {
+					in_ref_proj = true
+					break
+				}
+			}
+			if in_ref_proj {
+				continue
+			}
+		}
+		refs := (*incoming_by_dst)[u32(sf.file_id)] or { []IncomingImportRef{} }
+		mut emitted := false
+		for ir in refs {
+			if ir.imp_node == mem.nil_node_id {
+				continue
+			}
+			src_idx := int(ir.src_fid) - 1
+			if src_idx < 0 || src_idx >= p.files.len {
+				continue
+			}
+			src_sf := p.files[src_idx]
+			_, spec_node := extract_import_specifier_and_node(src_sf, ir.imp_node)
+			if spec_node == mem.nil_node_id {
+				continue
+			}
+			sp_rng := binder.get_error_range_for_node(src_sf, spec_node)
+			p.program_diagnostics << diag.new_diagnostic_by_code(ir.src_fid, src_sf.file_name,
+				sp_rng.pos, sp_rng.end - sp_rng.pos, 6307, sf.file_name, p.options.config_file_path)
+			emitted = true
+		}
+		if !emitted {
+			p.program_diagnostics << diag.new_diagnostic_by_code(0, '', 0, 0, 6307, sf.file_name,
+				p.options.config_file_path)
+		}
+	}
 }
 
 fn (p &Program) should_skip_type_check(sf &ast.SourceFileData) bool {
@@ -1931,6 +2106,7 @@ fn has_error_diag_in_list(diags []diag.Diagnostic) bool {
 	return false
 }
 
+// resolve_build_info_file_path returns the `.tsbuildinfo` path for incremental/composite builds, or empty when invalid.
 pub fn resolve_build_info_file_path(opts &tsmod.CompilerOptions, current_dir string) string {
 	if opts.ts_build_info_file != '' {
 		return fs.get_normalized_absolute_path(opts.ts_build_info_file, current_dir)
@@ -1941,9 +2117,10 @@ pub fn resolve_build_info_file_path(opts &tsmod.CompilerOptions, current_dir str
 		out_base := if opts.out_dir != '' { opts.out_dir } else { cfg_dir }
 		return fs.combine_paths(out_base, '${base}.tsbuildinfo')
 	}
-	return fs.combine_paths(current_dir, 'tsconfig.tsbuildinfo')
+	return ''
 }
 
+// check_and_emit runs type checking (when applicable) and emits JS/d.ts/sourcemaps/tsbuildinfo.
 pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	t_total_start := time.sys_mono_now()
 
@@ -2030,12 +2207,18 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	// syntactic parse diagnostics or blocking program/CLI option errors exist.
 	mut env := unsafe { &checker.ProgramEnv(nil) }
 	mut check_res := checker.CheckResult{}
+	mut t_env_ns := i64(0)
+	mut t_chk_ns := i64(0)
 	if !has_syntactic && !p.options.no_check.is_true() && !p.has_option_errors {
+		t_e0 := time.sys_mono_now()
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
+		t_e1 := time.sys_mono_now()
+		t_env_ns = t_e1 - t_e0
 		pool_opts := checker.resolve_pool_options(p.options, p.cancel)
 		t_chk0 := time.sys_mono_now()
 		check_res = checker.check_program_with_env(env, pool_opts)
 		chk_ns := time.sys_mono_now() - t_chk0
+		t_chk_ns = chk_ns
 		if check_res.cancelled {
 			p.cancelled = true
 		}
@@ -2220,19 +2403,25 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if write_ok {
 			p.emitted_files << emit.EmittedFile{
 				file_name: bi_path
-				text: bi_json
+				text:      bi_json
 			}
 		}
 	}
 
+	t_ef0 := time.sys_mono_now()
 	if !isnil(env) {
 		env.free()
 	}
-
+	t_fin0 := time.sys_mono_now()
 	p.finalize_diagnostics(mut all_diags)
+	t_mem0 := time.sys_mono_now()
 	p.stats.memory_used_bytes = read_process_memory_bytes()
 	p.stats.memory_allocs = read_memory_allocs_estimate(p.files, p.bound_files, p.stats.types)
-	p.stats.total_time_ns += time.sys_mono_now() - t_total_start
+	t_ce_end := time.sys_mono_now()
+	if os.getenv('KESTREL_TRACE_TIMINGS') == '1' {
+		eprintln('[TRACE check_and_emit] env=${f64(t_env_ns) / 1e6:.1f}ms check=${f64(t_chk_ns) / 1e6:.1f}ms env_free=${f64(t_fin0 - t_ef0) / 1e6:.1f}ms finalize=${f64(t_mem0 - t_fin0) / 1e6:.1f}ms mem_stat=${f64(t_ce_end - t_mem0) / 1e6:.1f}ms total=${f64(t_ce_end - t_total_start) / 1e6:.1f}ms')
+	}
+	p.stats.total_time_ns += t_ce_end - t_total_start
 	return p.all_diagnostics
 }
 
@@ -2311,13 +2500,13 @@ fn (p &Program) build_sem_diags_by_file(sem_diags_src &[]diag.Diagnostic) []emit
 	for d in *sem_diags_src {
 		fid := int(d.file_id)
 		diags_by_file[fid] << emit.BuildInfoDiagnostic{
-			file: 0
-			no_file: fid == 0
-			pos: int(d.start)
-			end: int(d.start + d.length)
-			code: i32(d.code)
-			category: int(d.category)
-			source: d.source
+			file:         0
+			no_file:      fid == 0
+			pos:          int(d.start)
+			end:          int(d.start + d.length)
+			code:         i32(d.code)
+			category:     int(d.category)
+			source:       d.source
 			message_text: d.message
 		}
 	}
@@ -2327,7 +2516,7 @@ fn (p &Program) build_sem_diags_by_file(sem_diags_src &[]diag.Diagnostic) []emit
 		if ds := diags_by_file[fid] {
 			sem_diags << emit.BuildInfoSemanticDiagnostic{
 				diagnostics: emit.BuildInfoDiagnosticsOfFile{
-					file_id: fid
+					file_id:     fid
 					diagnostics: ds
 				}
 			}
@@ -2351,7 +2540,7 @@ fn (p &Program) build_roots_and_refs() ([]emit.BuildInfoRoot, [][]emit.BuildInfo
 			} else {
 				roots << emit.BuildInfoRoot{
 					start: emit.BuildInfoFileId(run_start)
-					end: if run_end > run_start { emit.BuildInfoFileId(run_end) } else { 0 }
+					end:   if run_end > run_start { emit.BuildInfoFileId(run_end) } else { 0 }
 				}
 				run_start = fid
 				run_end = fid
@@ -2361,7 +2550,7 @@ fn (p &Program) build_roots_and_refs() ([]emit.BuildInfoRoot, [][]emit.BuildInfo
 	if run_start != 0 {
 		roots << emit.BuildInfoRoot{
 			start: emit.BuildInfoFileId(run_start)
-			end: if run_end > run_start { emit.BuildInfoFileId(run_end) } else { 0 }
+			end:   if run_end > run_start { emit.BuildInfoFileId(run_end) } else { 0 }
 		}
 	}
 
@@ -2405,7 +2594,7 @@ fn (p &Program) build_roots_and_refs() ([]emit.BuildInfoRoot, [][]emit.BuildInfo
 			new_id
 		}
 		referenced_map << emit.BuildInfoReferenceMapEntry{
-			file_id: emit.BuildInfoFileId(fid)
+			file_id:         emit.BuildInfoFileId(fid)
 			file_id_list_id: emit.BuildInfoFileIdListId(list_id)
 		}
 	}
@@ -2431,7 +2620,7 @@ fn (p &Program) can_skip_incremental_emit(bi_path string, prev &emit.BuildInfo, 
 	bi_dir := fs.get_directory_path(bi_path)
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: case_sensitive
-		current_directory: p.current_dir
+		current_directory:             p.current_dir
 	}
 	cur_opts := build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
 	if cur_opts.len != prev_prog.options.len {
@@ -2551,7 +2740,7 @@ fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.Bui
 	bi_dir := fs.get_directory_path(bi_path)
 	cmp_opts := fs.ComparePathsOptions{
 		use_case_sensitive_file_names: case_sensitive
-		current_directory: p.current_dir
+		current_directory:             p.current_dir
 	}
 	mut prev_sigs := map[string]string{}
 	if prev := prev_build_info {
@@ -2581,10 +2770,10 @@ fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.Bui
 		}
 		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
 		file_infos << emit.BuildInfoFileInfo{
-			version: h
-			signature: sig
+			version:              h
+			signature:            sig
 			affects_global_scope: file_affects_global_scope(sf)
-			implied_node_format: fmt
+			implied_node_format:  fmt
 		}
 	}
 
@@ -2603,15 +2792,15 @@ fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.Bui
 	return emit.BuildInfo{
 		version: emit.kestrel_compiler_version
 		program: emit.BuildInfoProgram{
-			file_names: file_names
-			file_infos: file_infos
-			root: roots
-			options: build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
-			file_ids_list: file_ids_list
-			referenced_map: referenced_map
+			file_names:                    file_names
+			file_infos:                    file_infos
+			root:                          roots
+			options:                       build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
+			file_ids_list:                 file_ids_list
+			referenced_map:                referenced_map
 			semantic_diagnostics_per_file: sem_diags
-			latest_changed_dts_file: latest_dts
-			errors: has_global_or_syntax_error
+			latest_changed_dts_file:       latest_dts
+			errors:                        has_global_or_syntax_error
 		}
 	}
 }
@@ -2643,6 +2832,7 @@ fn (mut p Program) finalize_diagnostics(mut sorted []diag.Diagnostic) {
 	p.all_diagnostics = out
 }
 
+// get_source_file returns the parsed SourceFileData matching `file_name`, if present in the program.
 pub fn (p &Program) get_source_file(file_name string) ?&ast.SourceFileData {
 	canon := fs.get_canonical_file_name(fs.normalize_path(file_name), p.fsys.use_case_sensitive_file_names())
 	if idx := p.file_by_path[canon] {
@@ -2651,6 +2841,7 @@ pub fn (p &Program) get_source_file(file_name string) ?&ast.SourceFileData {
 	return none
 }
 
+// free releases all unmanaged AST/Binder/VFS/Resolver buffers owned by this Program.
 pub fn (mut p Program) free() {
 	if p.owns_atoms {
 		for mut bf in p.bound_files {
@@ -2662,5 +2853,23 @@ pub fn (mut p Program) free() {
 		if !isnil(p.atoms) {
 			p.atoms.free()
 		}
+	}
+	if !isnil(p.dir_cache) {
+		p.dir_cache.clear()
+	}
+	if !isnil(p.resolver) {
+		p.resolver.clear_caches()
+	}
+	unsafe {
+		p.file_by_path.free()
+		p.resolved_imports.free()
+		p.default_lib_files.free()
+		p.root_file_ids.free()
+		p.file_implied_formats.free()
+		p.file_deps.free()
+		p.file_hashes.free()
+		p.dts_signatures.free()
+		p.files.free()
+		p.bound_files.free()
 	}
 }
