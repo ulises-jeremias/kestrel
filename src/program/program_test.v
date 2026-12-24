@@ -361,3 +361,38 @@ fn test_require_extra_imports_js_only() {
 	assert 'ignored_from_ts.ts' !in names
 	assert 'loaded_from_js.ts' in names
 }
+
+fn test_program_free_releases_unmanaged_memory_idempotently() {
+	tmp := make_temp_dir('prog_free')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(fs.combine_paths(tmp, 'a.ts'), 'export const a: number = 1;\nexport function f(x: number) { return x + a; }\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'b.ts'), 'import { f } from "./a";\nexport const b = f(2);\n') or {
+		panic(err)
+	}
+
+	mut sharded := new_sharded_dir_cache(fs.new_os_fs())
+	mut prog := create_program(ProgramOptions{
+		root_names:       [fs.combine_paths(tmp, 'b.ts')]
+		options:          tsmod.CompilerOptions{
+			target:  .es2022
+			module:  .commonjs
+			no_lib:  .ts_true
+			no_emit: .ts_true
+		}
+		fsys:             fs.VFS(sharded)
+		sharded_fs_cache: sharded
+		current_dir:      tmp
+	})
+	assert prog.files.len == 2
+	diags := prog.check_and_emit(false)
+	assert diags.len == 0
+	prog.free()
+	// Calling free() twice must remain safe and leave cleared slices
+	prog.free()
+	assert prog.files.len == 0
+	assert prog.bound_files.len == 0
+}

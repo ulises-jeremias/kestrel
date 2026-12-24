@@ -324,6 +324,7 @@ pub fn run_build(opts BuildRunOptions) BuildResult {
 	result.diagnostics = diag.deduplicate_diagnostics(all_diags)
 	result.status = diag.compute_exit_status(result.diagnostics, any_emitted)
 	result.statistics.total_time_ns = time.sys_mono_now() - t_start
+	dir_cache.free()
 	return result
 }
 

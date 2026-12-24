@@ -265,7 +265,8 @@ pub:
 	options     tsmod.CompilerOptions
 pub mut:
 	fsys                    fs.VFS
-	dir_cache               &ShardedDirCache      = unsafe { nil }
+	dir_cache               &ShardedDirCache = unsafe { nil }
+	owns_dir_cache          bool
 	atoms                   &mem.AtomTable        = unsafe { nil }
 	owns_atoms              bool                  = true
 	file_cache              &ProgramFileCache     = unsafe { nil }
@@ -404,8 +405,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 		fs.normalize_path(os.getwd())
 	}
 	mut dir_cache := opts.sharded_fs_cache
+	owns_dir_cache := isnil(dir_cache)
 	mut eff_fs := opts.fsys
-	if isnil(dir_cache) {
+	if owns_dir_cache {
 		dir_cache = new_sharded_dir_cache(opts.fsys)
 		eff_fs = fs.VFS(dir_cache)
 	}
@@ -430,6 +432,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		options:                 opts.options.clone()
 		fsys:                    eff_fs
 		dir_cache:               dir_cache
+		owns_dir_cache:          owns_dir_cache
 		atoms:                   atoms
 		owns_atoms:              owns_atoms
 		file_cache:              unsafe { opts.file_cache }
@@ -447,7 +450,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	case_sensitive := eff_fs.use_case_sensitive_file_names()
 	explain := opts.explain_files
 	trace_res := prog.options.trace_resolution.is_true()
-	mut seen := map[string]bool{}
+	mut seen_pool := map[string]int{}
 	mut initial_queue := []PendingFileJob{cap: opts.root_names.len + 96}
 
 	// 1. Validate & queue root files
@@ -459,7 +462,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		abs := fs.get_normalized_absolute_path(raw_root, cur_dir)
 		display_path := if from_tsconfig_files { abs } else { raw_root }
 		reason_code := if from_tsconfig_files { u32(1409) } else { u32(1427) }
-		canon := fs.get_canonical_file_name(abs, case_sensitive)
+		canon := if case_sensitive { abs } else { fs.get_canonical_file_name(abs, case_sensitive) }
 		exists := eff_fs.file_exists(abs)
 		if !exists {
 			is_dir := eff_fs.directory_exists(abs)
@@ -492,8 +495,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 			}
 			continue
 		}
-		if canon !in seen {
-			seen[canon] = true
+		if canon !in seen_pool {
+			seen_pool[canon] = -1
 			initial_queue << PendingFileJob{
 				file_name:  abs
 				canon_path: canon
@@ -530,9 +533,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 			} else {
 				fs.combine_paths(cur_dir, '__kestrel_builtin_lib__/' + lf)
 			}
-			canon := fs.get_canonical_file_name(full, case_sensitive)
-			if canon !in seen {
-				seen[canon] = true
+			canon := if case_sensitive {
+				full
+			} else {
+				fs.get_canonical_file_name(full, case_sensitive)
+			}
+			if canon !in seen_pool {
+				seen_pool[canon] = -1
 				initial_queue << PendingFileJob{
 					file_name:  full
 					canon_path: canon
@@ -566,9 +573,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 			}
 			if resolved.is_resolved() {
 				abs := fs.normalize_path(resolved.resolved_file_name)
-				canon := fs.get_canonical_file_name(abs, case_sensitive)
-				if canon !in seen {
-					seen[canon] = true
+				canon := if case_sensitive {
+					abs
+				} else {
+					fs.get_canonical_file_name(abs, case_sensitive)
+				}
+				if canon !in seen_pool {
+					seen_pool[canon] = -1
 					initial_queue << PendingFileJob{
 						file_name:  abs
 						canon_path: canon
@@ -612,7 +623,6 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 	target_int := int(prog.options.get_emit_script_target())
 	mut parsed_pool := []ParsedFileJobResult{cap: initial_queue.len * 4}
-	mut canon_to_pool_idx := map[string]int{}
 	mut res_mode_cache := DirResModeCache{}
 	mut total_parse_ns := u64(0)
 	mut total_bind_ns := u64(0)
@@ -677,11 +687,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 		for r in results {
 			p_idx := parsed_pool.len
 			parsed_pool << r
-			canon_to_pool_idx[r.job.canon_path] = p_idx
+			seen_pool[r.job.canon_path] = p_idx
 			if r.ok {
 				for rr in r.next_refs {
-					if rr.job.canon_path !in seen {
-						seen[rr.job.canon_path] = true
+					if rr.job.canon_path !in seen_pool {
+						seen_pool[rr.job.canon_path] = -1
 						next_wave << rr.job
 					}
 				}
@@ -693,6 +703,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 	}
 	worker_pool.close()
+	res_mode_cache.free()
 
 	// Deterministic post-order DFS collection + PackageId deduplication (matching TS7 filesParser.getProcessedFiles)
 	t_bfs_done := time.sys_mono_now()
@@ -700,8 +711,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 		visited_pool: []bool{len: parsed_pool.len}
 	}
 	for job in initial_queue {
-		collect_dfs_job(job, mut parsed_pool, &canon_to_pool_idx, lib_dir_canon, dedup_pkgs,
-			prog.owns_atoms, mut dfs_state)
+		collect_dfs_job(job, mut parsed_pool, &seen_pool, lib_dir_canon, dedup_pkgs, prog.owns_atoms, mut
+			dfs_state)
 	}
 	t_dfs_done := time.sys_mono_now()
 	for mj in dfs_state.missing_roots {
@@ -800,7 +811,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	// Free temporary FS/directory caches accumulated during BFS graph resolution
-	if !isnil(prog.dir_cache) {
+	if prog.owns_dir_cache && !isnil(prog.dir_cache) {
 		prog.dir_cache.clear()
 	}
 
@@ -834,8 +845,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 
 	// Free temporary BFS pools promptly to keep peak RSS lean before checking
 	unsafe {
-		seen.free()
-		canon_to_pool_idx.free()
+		seen_pool.free()
 		parsed_pool.free()
 		ordered_pool_idxs.free()
 		dfs_state.visited_pool.free()
@@ -905,6 +915,9 @@ fn default_lib_file_priority(file_name string, lib_dir_canon string, case_sensit
 
 fn collect_dfs_job(job PendingFileJob, mut parsed_pool []ParsedFileJobResult, canon_to_pool_idx &map[string]int, lib_dir_canon string, dedup_pkgs bool, owns_atoms bool, mut st DfsCollectState) {
 	p_idx := (*canon_to_pool_idx)[job.canon_path] or { return }
+	if p_idx < 0 || p_idx >= parsed_pool.len {
+		return
+	}
 	mut r := unsafe { &parsed_pool[p_idx] }
 	if r.unreadable {
 		return
@@ -1080,7 +1093,17 @@ fn (mut p ProgramWorkerPool) drain_wave_jobs(mut local_res map[string]WorkerModR
 			p.claim_mu.unlock()
 			break
 		}
-		mut end := start + 4
+		rem := n - start
+		batch := if rem > 128 {
+			16
+		} else if rem > 32 {
+			8
+		} else if rem > 8 {
+			4
+		} else {
+			1
+		}
+		mut end := start + batch
 		if end > n {
 			end = n
 		}
@@ -1274,11 +1297,9 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	}
 	t_mode1 := time.sys_mono_now()
 	res.mode_ns += u64(t_mode1 - t0)
-	esm_exts := [fs.ext_mjs, fs.ext_mts, fs.ext_dmts]!
-	cjs_exts := [fs.ext_cjs, fs.ext_cts, fs.ext_dcts]!
-	res.implied_format = if fs.file_extension_is_one_of(sf.file_name, esm_exts[..]) {
+	res.implied_format = if has_esm_extension_fast(sf.file_name) {
 		tsmod.ResolutionMode.esnext
-	} else if fs.file_extension_is_one_of(sf.file_name, cjs_exts[..]) {
+	} else if has_cjs_extension_fast(sf.file_name) {
 		tsmod.ResolutionMode.commonjs
 	} else if mr == .node16 || mr == .nodenext {
 		res_mode
@@ -2845,17 +2866,22 @@ pub fn (p &Program) get_source_file(file_name string) ?&ast.SourceFileData {
 pub fn (mut p Program) free() {
 	if p.owns_atoms {
 		for mut bf in p.bound_files {
-			bf.free()
+			if !isnil(bf) {
+				bf.free()
+			}
 		}
 		for mut sf in p.files {
-			sf.free()
+			if !isnil(sf) {
+				sf.free()
+			}
 		}
 		if !isnil(p.atoms) {
 			p.atoms.free()
+			p.atoms = unsafe { nil }
 		}
 	}
-	if !isnil(p.dir_cache) {
-		p.dir_cache.clear()
+	if p.owns_dir_cache && !isnil(p.dir_cache) {
+		p.dir_cache.free()
 	}
 	if !isnil(p.resolver) {
 		p.resolver.clear_caches()

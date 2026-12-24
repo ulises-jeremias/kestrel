@@ -326,6 +326,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		status = .diagnostics_outputs_emitted
 	}
 	prog.free()
+	sharded_fs.free()
 	return int(status)
 }
 
