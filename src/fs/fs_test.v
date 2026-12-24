@@ -135,3 +135,47 @@ fn test_file_watcher_polling_and_inotify() {
 		iw.close()
 	}
 }
+
+fn test_osfs_entries_stat_and_fast_path_ops() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_osfs_entries_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	os.mkdir_all(os.join_path(tmp, 'sub')) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	mut osfs := new_os_fs()
+	osfs.write_file(os.join_path(tmp, 'a.ts'), 'export const a = 1;') or { panic(err) }
+	os.symlink(os.join_path(tmp, 'a.ts'), os.join_path(tmp, 'link_a.ts')) or {}
+	os.symlink(os.join_path(tmp, 'sub'), os.join_path(tmp, 'link_sub')) or {}
+
+	entries := osfs.get_accessible_entries(tmp)
+	assert 'a.ts' in entries.files
+	assert 'sub' in entries.directories
+	if os.exists(os.join_path(tmp, 'link_a.ts')) {
+		assert 'link_a.ts' in entries.symlinks
+		assert 'link_a.ts' in entries.files
+	}
+	if os.exists(os.join_path(tmp, 'link_sub')) {
+		assert 'link_sub' in entries.symlinks
+		assert 'link_sub' in entries.directories
+	}
+
+	st_file := osfs.stat(os.join_path(tmp, 'a.ts'))
+	assert st_file.exists && st_file.is_file && !st_file.is_dir && !st_file.is_symlink
+
+	st_dir := osfs.stat(os.join_path(tmp, 'sub'))
+	assert st_dir.exists && st_dir.is_dir && !st_dir.is_file && !st_dir.is_symlink
+
+	assert contains_path('/a/b', '/a/b/c', ComparePathsOptions{
+		use_case_sensitive_file_names: true
+	})
+	assert !contains_path('/a/b', '/a/bc/d', ComparePathsOptions{
+		use_case_sensitive_file_names: true
+	})
+	assert contains_path('/A/B', '/a/b/c', ComparePathsOptions{
+		use_case_sensitive_file_names: false
+	})
+	assert starts_with_directory('/Foo/Bar/x.ts', '/foo/bar/', false)
+	assert get_declaration_emit_extension_for_path('mod.mts') == '.d.mts'
+}

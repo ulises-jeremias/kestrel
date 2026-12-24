@@ -855,4 +855,51 @@ fn test_custom_conditions_specifier_fallback_vs_custom() {
 	assert spec_custom == 'fixture/special'
 }
 
+fn test_glob_nfa_mask_and_trace_resolution_codes() {
+	mut vfs := make_test_vfs('/g')
+	vfs.set_overlay('/g/src/a.ts', 'export const a = 1;', 1)
+	vfs.set_overlay('/g/src/nested/b.tsx', 'export const b = 2;', 1)
+	vfs.set_overlay('/g/src/nested/skip.min.js', 'console.log(1)', 1)
+	vfs.set_overlay('/g/src/.hidden/h.ts', 'export const h = 1;', 1)
+	vfs.set_overlay('/g/src/dist/out.ts', 'export const d = 1;', 1)
+	vfs.set_overlay('/g/node_modules/pkg/index.ts', 'export const p = 1;', 1)
+
+	files := read_directory(vfs, '/g', '/g', ['.ts', '.tsx', '.js'], ['**/dist/**'],
+		['src'], unlimited_depth)
+	assert files == ['/g/src/a.ts', '/g/src/nested/b.tsx']
+
+	mut tfs := make_test_vfs('/root')
+	tfs.set_overlay('/root/folder1/file1.ts', 'import "folder2/file1"; import "missing";',
+		1)
+	tfs.set_overlay('/root/folder2/file1.ts', 'export const x = 1;', 1)
+	mut paths := OrderedPaths{}
+	paths.set('*', ['*', 'generated/*'])
+	opts := CompilerOptions{
+		paths: paths
+		paths_base_path: '/root'
+		trace_resolution: .ts_true
+	}
+	mut resolver := new_module_resolver(tfs, '/root', opts)
+	r_ok, tr_ok := resolver.resolve_module_name('folder2/file1', '/root/folder1/file1.ts',
+		.commonjs, none)
+	assert r_ok.is_resolved()
+	assert tr_ok.any(it.code == 6086 && it.format().contains('Resolving module'))
+	assert tr_ok.any(it.code == 6088 && it.format().contains("using 'Bundler'"))
+	assert tr_ok.any(it.code == 6402 && it.format().contains('Resolving in CJS mode'))
+	assert tr_ok.any(it.code == 6091 && it.format().contains("'paths' option is specified"))
+	assert tr_ok.any(it.code == 6092 && it.format().contains("matched pattern '*'"))
+	assert tr_ok.any(it.code == 6093 && it.format().contains("Trying substitution '*'"))
+	assert tr_ok.any(it.code == 6095 && it.format().contains('Loading module as file / folder'))
+	assert tr_ok.any(it.code == 6097 && it.format().contains('exists - use it'))
+	assert tr_ok.any(it.code == 6089 && it.format().contains('was successfully resolved'))
+
+	r_miss, tr_miss := resolver.resolve_module_name('missing', '/root/folder1/file1.ts',
+		.commonjs, none)
+	assert !r_miss.is_resolved()
+	assert tr_miss.any(it.code == 6096 && it.format().contains('does not exist'))
+	assert tr_miss.any(it.code == 6098 && it.format().contains("from 'node_modules' folder"))
+	assert tr_miss.any(it.code == 6148 && it.format().contains('skipping all lookups'))
+	assert tr_miss.any(it.code == 6090 && it.format().contains('was not resolved'))
+}
+
 

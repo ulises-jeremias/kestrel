@@ -653,6 +653,13 @@ pub fn (o &CompilerOptions) should_preserve_const_enums() bool {
 	return o.preserve_const_enums == .ts_true || o.get_isolated_modules()
 }
 
+pub fn (o &CompilerOptions) get_no_unchecked_side_effect_imports() bool {
+	if o.no_unchecked_side_effect_imports != .unknown {
+		return o.no_unchecked_side_effect_imports == .ts_true
+	}
+	return true
+}
+
 pub fn (o &CompilerOptions) get_allow_js() bool {
 	if o.allow_js != .unknown {
 		return o.allow_js == .ts_true

@@ -41,6 +41,12 @@ pub:
 	case_sensitive bool
 }
 
+$if linux {
+	fn C.opendir(&char) voidptr
+	fn C.readdir(voidptr) &C.dirent
+	fn C.closedir(voidptr) i32
+}
+
 pub fn new_os_fs() &OsFS {
 	return &OsFS{
 		case_sensitive: detect_case_sensitivity()
@@ -70,13 +76,21 @@ pub fn (f &OsFS) read_file(path string) ?string {
 	return decode_source_bytes(content)
 }
 
+@[direct_array_access]
 fn decode_source_bytes(raw string) string {
 	if raw.len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
 		return raw[3..]
 	}
-	if raw.len >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) {
-		is_le := raw[0] == 0xFF
-		mut out := []u8{cap: raw.len}
+	if _unlikely_(raw.len >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF))) {
+		return decode_utf16_source_bytes(raw)
+	}
+	return raw
+}
+
+@[direct_array_access; noinline]
+fn decode_utf16_source_bytes(raw string) string {
+	is_le := raw[0] == 0xFF
+	mut out := []u8{cap: raw.len}
 		mut i := 2
 		for i + 1 < raw.len {
 			code := if is_le {
@@ -121,9 +135,7 @@ fn decode_source_bytes(raw string) string {
 				out << u8(0x80 | (cp & 0x3F))
 			}
 		}
-		return out.bytestr()
-	}
-	return raw
+	return out.bytestr()
 }
 
 pub fn (mut f OsFS) write_file(path string, data string) ! {
@@ -142,19 +154,100 @@ pub fn (mut f OsFS) remove(path string) ! {
 	}
 }
 
+@[direct_array_access]
 pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 	mut res := AccessibleEntries{}
-	names := os.ls(path) or { return res }
-	for name in names {
-		full := os.join_path(path, name)
-		is_link := os.is_link(full)
-		if is_link {
-			res.symlinks << name
+	$if linux {
+		if path == '' {
+			return res
 		}
-		if os.is_dir(full) {
-			res.directories << name
-		} else if os.is_file(full) {
-			res.files << name
+		dir_ptr := unsafe { C.opendir(&char(path.str)) }
+		if isnil(dir_ptr) {
+			return res
+		}
+		prefix := if path[path.len - 1] == `/` || path[path.len - 1] == `\\` {
+			path
+		} else {
+			path + '/'
+		}
+		for {
+			ent := unsafe { C.readdir(dir_ptr) }
+			if isnil(ent) {
+				break
+			}
+			d_type := unsafe { ent.d_type }
+			bptr := unsafe { &u8(&ent.d_name[0]) }
+			unsafe {
+				if bptr[0] == 0 || (bptr[0] == `.` && bptr[1] == 0)
+					|| (bptr[0] == `.` && bptr[1] == `.` && bptr[2] == 0) {
+					continue
+				}
+			}
+			name := unsafe { tos_clone(bptr) }
+			if d_type == 8 {
+				// DT_REG: regular file, not a symlink (0 stat calls)
+				res.files << name
+			} else if d_type == 4 {
+				// DT_DIR: directory, not a symlink (0 stat calls)
+				res.directories << name
+			} else if d_type == 10 {
+				// DT_LNK: symlink -> 1 stat call for target type
+				res.symlinks << name
+				full := prefix + name
+				if st := os.stat(full) {
+					ft := st.get_filetype()
+					if ft == .directory {
+						res.directories << name
+					} else if ft == .regular {
+						res.files << name
+					}
+				}
+			} else {
+				// DT_UNKNOWN or other: 1 lstat (+ 1 stat only if symlink)
+				full := prefix + name
+				if lst := os.lstat(full) {
+					lft := lst.get_filetype()
+					if lft == .symbolic_link {
+						res.symlinks << name
+						if st := os.stat(full) {
+							ft := st.get_filetype()
+							if ft == .directory {
+								res.directories << name
+							} else if ft == .regular {
+								res.files << name
+							}
+						}
+					} else if lft == .directory {
+						res.directories << name
+					} else if lft == .regular {
+						res.files << name
+					}
+				}
+			}
+		}
+		unsafe { C.closedir(dir_ptr) }
+	} $else {
+		names := os.ls(path) or { return res }
+		for name in names {
+			full := os.join_path(path, name)
+			if lst := os.lstat(full) {
+				lft := lst.get_filetype()
+				if lft == .symbolic_link {
+					res.symlinks << name
+					if st := os.stat(full) {
+						ft := st.get_filetype()
+						if ft == .directory {
+							res.directories << name
+						} else if ft == .regular {
+							res.files << name
+						}
+					}
+				} else if lft == .directory {
+					res.directories << name
+				} else if lft == .regular {
+					res.files << name
+				}
+			}
 		}
 	}
 	res.files.sort()
@@ -172,22 +265,42 @@ pub fn (f &OsFS) realpath(path string) string {
 }
 
 pub fn (f &OsFS) stat(path string) FileStat {
-	st := os.stat(path) or { return FileStat{} }
-	is_link := os.is_link(path)
-	is_dir := os.is_dir(path)
-	is_file := os.is_file(path)
+	lst := os.lstat(path) or { return FileStat{} }
+	lft := lst.get_filetype()
+	if lft == .symbolic_link {
+		st := os.stat(path) or {
+			return FileStat{
+				exists: true
+				is_symlink: true
+				size: lst.size
+				mtime_sec: i64(lst.mtime)
+				mtime_ns: 0
+			}
+		}
+		ft := st.get_filetype()
+		return FileStat{
+			exists: true
+			is_dir: ft == .directory
+			is_file: ft == .regular
+			is_symlink: true
+			size: st.size
+			mtime_sec: i64(st.mtime)
+			mtime_ns: 0
+		}
+	}
 	return FileStat{
 		exists: true
-		is_dir: is_dir
-		is_file: is_file
-		is_symlink: is_link
-		size: st.size
-		mtime_sec: i64(st.mtime)
+		is_dir: lft == .directory
+		is_file: lft == .regular
+		is_symlink: false
+		size: lst.size
+		mtime_sec: i64(lst.mtime)
 		mtime_ns: 0
 	}
 }
 
 // DirCache is a thread-safe cached VFS wrapper (directory entries, existence, realpath, stat).
+@[nocopy]
 pub struct DirCache {
 mut:
 	base         VFS
@@ -244,13 +357,41 @@ pub fn (c &DirCache) use_case_sensitive_file_names() bool {
 	return c.base.use_case_sensitive_file_names()
 }
 
+@[direct_array_access]
+fn sorted_str_contains(arr []string, target string) bool {
+	mut lo := 0
+	mut hi := arr.len - 1
+	for lo <= hi {
+		mid := int(u32(lo + hi) >> 1)
+		v := arr[mid]
+		if v == target {
+			return true
+		}
+		if v < target {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return false
+}
+
 pub fn (c &DirCache) file_exists(path string) bool {
 	mut self := unsafe { c }
 	if stdatomic.load_u64(&self.enabled) != 0 {
+		parent := get_directory_path(path)
+		base := get_base_file_name(path)
 		self.mu.rlock()
 		if v := self.file_exists_[path] {
 			self.mu.runlock()
 			return v
+		}
+		if base != '' && parent != '' && parent != path && c.base.use_case_sensitive_file_names() {
+			if ent := self.entries_[parent] {
+				res := sorted_str_contains(ent.files, base)
+				self.mu.runlock()
+				return res
+			}
 		}
 		self.mu.runlock()
 	}
@@ -266,10 +407,20 @@ pub fn (c &DirCache) file_exists(path string) bool {
 pub fn (c &DirCache) directory_exists(path string) bool {
 	mut self := unsafe { c }
 	if stdatomic.load_u64(&self.enabled) != 0 {
+		trimmed := remove_trailing_directory_separator(path)
+		parent := get_directory_path(trimmed)
+		base := get_base_file_name(trimmed)
 		self.mu.rlock()
 		if v := self.dir_exists_[path] {
 			self.mu.runlock()
 			return v
+		}
+		if base != '' && parent != '' && parent != trimmed && c.base.use_case_sensitive_file_names() {
+			if ent := self.entries_[parent] {
+				res := sorted_str_contains(ent.directories, base)
+				self.mu.runlock()
+				return res
+			}
 		}
 		self.mu.runlock()
 	}

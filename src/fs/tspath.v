@@ -41,6 +41,7 @@ pub fn is_volume_char(c u8) bool {
 	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`)
 }
 
+@[direct_array_access; inline]
 pub fn normalize_slashes(path string) string {
 	if !path.contains('\\') {
 		return path
@@ -173,10 +174,12 @@ pub fn path_is_relative(path string) bool {
 	return false
 }
 
+@[direct_array_access; inline]
 pub fn has_trailing_directory_separator(path string) bool {
 	return path.len > 0 && is_any_dir_sep(path[path.len - 1])
 }
 
+@[direct_array_access; inline]
 pub fn remove_trailing_directory_separator(path string) string {
 	if has_trailing_directory_separator(path) {
 		return path[..path.len - 1]
@@ -184,6 +187,7 @@ pub fn remove_trailing_directory_separator(path string) string {
 	return path
 }
 
+@[direct_array_access]
 pub fn remove_trailing_directory_separators(path string) string {
 	mut p := path
 	for has_trailing_directory_separator(p) {
@@ -192,6 +196,7 @@ pub fn remove_trailing_directory_separators(path string) string {
 	return p
 }
 
+@[direct_array_access; inline]
 pub fn ensure_trailing_directory_separator(path string) string {
 	if !has_trailing_directory_separator(path) {
 		return path + '/'
@@ -199,6 +204,7 @@ pub fn ensure_trailing_directory_separator(path string) string {
 	return path
 }
 
+@[direct_array_access]
 pub fn combine_paths(first_path string, paths ...string) string {
 	mut res := normalize_slashes(first_path)
 	for trailing in paths {
@@ -210,9 +216,10 @@ pub fn combine_paths(first_path string, paths ...string) string {
 			res = tp
 		} else {
 			if !has_trailing_directory_separator(res) {
-				res += '/'
+				res += '/' + tp
+			} else {
+				res += tp
 			}
-			res += tp
 		}
 	}
 	return res
@@ -294,11 +301,15 @@ fn has_relative_path_segment(p string) bool {
 	return (seg_len == 1 && dot_count == 1) || (seg_len == 2 && dot_count == 2)
 }
 
+@[direct_array_access]
 fn simple_normalize_path(path string) (string, bool) {
 	if !has_relative_path_segment(path) {
 		return path, true
 	}
-	simplified := path.replace('/./', '/')
+	if !path.contains('/./') && !path.starts_with('./') {
+		return '', false
+	}
+	simplified := if path.contains('/./') { path.replace('/./', '/') } else { path }
 	trimmed := if simplified.starts_with('./') { simplified[2..] } else { simplified }
 	if trimmed != path && !has_relative_path_segment(trimmed)
 		&& !(trimmed != simplified && trimmed.starts_with('/')) {
@@ -484,6 +495,7 @@ pub fn to_file_name_lower_case(file_name string) string {
 	return out.bytestr()
 }
 
+@[inline]
 pub fn get_canonical_file_name(file_name string, use_case_sensitive bool) string {
 	if use_case_sensitive {
 		return file_name
@@ -500,10 +512,12 @@ pub fn to_path(file_name string, base_path string, use_case_sensitive bool) stri
 	return get_canonical_file_name(non_canon, use_case_sensitive)
 }
 
+@[inline]
 pub fn file_extension_is(path string, ext string) bool {
 	return path.len > ext.len && path.ends_with(ext)
 }
 
+@[inline]
 pub fn file_extension_is_one_of(path string, extensions []string) bool {
 	for ext in extensions {
 		if file_extension_is(path, ext) {
@@ -612,13 +626,14 @@ pub fn change_full_extension(path string, new_ext string) string {
 }
 
 pub fn get_declaration_emit_extension_for_path(path string) string {
-	if file_extension_is_one_of(path, [ext_mjs, ext_mts]) {
+	if file_extension_is(path, ext_mjs) || file_extension_is(path, ext_mts) {
 		return ext_dmts
 	}
-	if file_extension_is_one_of(path, [ext_cjs, ext_cts]) {
+	if file_extension_is(path, ext_cjs) || file_extension_is(path, ext_cts) {
 		return ext_dcts
 	}
-	if file_extension_is_one_of(path, [ext_ts, ext_tsx, ext_js, ext_jsx]) {
+	if file_extension_is(path, ext_ts) || file_extension_is(path, ext_tsx)
+		|| file_extension_is(path, ext_js) || file_extension_is(path, ext_jsx) {
 		return ext_dts
 	}
 	ext := extension(remove_trailing_directory_separator(path))
@@ -628,21 +643,61 @@ pub fn get_declaration_emit_extension_for_path(path string) string {
 	return ext_dts
 }
 
+@[direct_array_access]
 fn compare_strings_case_sensitivity(a string, b string, case_sensitive bool) int {
-	ca := if case_sensitive { a } else { to_file_name_lower_case(a) }
-	cb := if case_sensitive { b } else { to_file_name_lower_case(b) }
-	if ca < cb {
+	if case_sensitive {
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	}
+	min_len := if a.len < b.len { a.len } else { b.len }
+	for i in 0 .. min_len {
+		mut ca := a[i]
+		mut cb := b[i]
+		if _unlikely_(ca >= 0x80 || cb >= 0x80) {
+			la := to_file_name_lower_case(a)
+			lb := to_file_name_lower_case(b)
+			if la < lb {
+				return -1
+			}
+			if la > lb {
+				return 1
+			}
+			return 0
+		}
+		if ca >= `A` && ca <= `Z` {
+			ca += `a` - `A`
+		}
+		if cb >= `A` && cb <= `Z` {
+			cb += `a` - `A`
+		}
+		if ca < cb {
+			return -1
+		}
+		if ca > cb {
+			return 1
+		}
+	}
+	if a.len < b.len {
 		return -1
 	}
-	if ca > cb {
+	if a.len > b.len {
 		return 1
 	}
 	return 0
 }
 
+@[direct_array_access]
 pub fn compare_paths(a_in string, b_in string, opts ComparePathsOptions) int {
-	a := combine_paths(opts.current_directory, a_in)
-	b := combine_paths(opts.current_directory, b_in)
+	if opts.current_directory == '' && a_in == b_in {
+		return 0
+	}
+	a := if opts.current_directory == '' { normalize_slashes(a_in) } else { combine_paths(opts.current_directory, a_in) }
+	b := if opts.current_directory == '' { normalize_slashes(b_in) } else { combine_paths(opts.current_directory, b_in) }
 	if a == b {
 		return 0
 	}
@@ -652,14 +707,16 @@ pub fn compare_paths(a_in string, b_in string, opts ComparePathsOptions) int {
 	if b == '' {
 		return 1
 	}
-	a_root := a[..get_root_length(a)]
-	b_root := b[..get_root_length(b)]
+	a_rl := get_root_length(a)
+	b_rl := get_root_length(b)
+	a_root := a[..a_rl]
+	b_root := b[..b_rl]
 	root_cmp := compare_strings_case_sensitivity(a_root, b_root, false)
 	if root_cmp != 0 {
 		return root_cmp
 	}
-	a_rest := a[a_root.len..]
-	b_rest := b[b_root.len..]
+	a_rest := a[a_rl..]
+	b_rest := b[b_rl..]
 	if !has_relative_path_segment(a_rest) && !has_relative_path_segment(b_rest) {
 		return compare_strings_case_sensitivity(a_rest, b_rest, opts.use_case_sensitive_file_names)
 	}
@@ -681,14 +738,48 @@ pub fn compare_paths(a_in string, b_in string, opts ComparePathsOptions) int {
 	return 0
 }
 
+@[direct_array_access]
 pub fn contains_path(parent_in string, child_in string, opts ComparePathsOptions) bool {
-	parent := combine_paths(opts.current_directory, parent_in)
-	child := combine_paths(opts.current_directory, child_in)
+	if parent_in == '' || child_in == '' {
+		return false
+	}
+	parent := if opts.current_directory == '' {
+		normalize_slashes(parent_in)
+	} else {
+		combine_paths(opts.current_directory, parent_in)
+	}
+	child := if opts.current_directory == '' {
+		normalize_slashes(child_in)
+	} else {
+		combine_paths(opts.current_directory, child_in)
+	}
 	if parent == '' || child == '' {
 		return false
 	}
 	if parent == child {
 		return true
+	}
+	p_rl := get_root_length(parent)
+	c_rl := get_root_length(child)
+	p_trimmed := if parent.len > p_rl { remove_trailing_directory_separator(parent) } else { parent }
+	c_trimmed := if child.len > c_rl { remove_trailing_directory_separator(child) } else { child }
+	p_rest := p_trimmed[p_rl..]
+	c_rest := c_trimmed[c_rl..]
+	if !has_relative_path_segment(p_rest) && !has_relative_path_segment(c_rest) {
+		if compare_strings_case_sensitivity(parent[..p_rl], child[..c_rl], false) != 0 {
+			return false
+		}
+		if c_rest.len < p_rest.len {
+			return false
+		}
+		if c_rest.len == p_rest.len {
+			return compare_strings_case_sensitivity(p_rest, c_rest, opts.use_case_sensitive_file_names) == 0
+		}
+		if p_rest.len == 0 {
+			return true
+		}
+		return c_rest[p_rest.len] == `/`
+			&& compare_strings_case_sensitivity(p_rest, c_rest[..p_rest.len], opts.use_case_sensitive_file_names) == 0
 	}
 	pc := reduce_path_components(get_path_components(parent, ''))
 	cc := reduce_path_components(get_path_components(child, ''))
@@ -704,6 +795,7 @@ pub fn contains_path(parent_in string, child_in string, opts ComparePathsOptions
 	return true
 }
 
+@[direct_array_access]
 pub fn starts_with_directory(file_name string, dir_name string, use_case_sensitive bool) bool {
 	if dir_name == '' {
 		return false
@@ -711,7 +803,7 @@ pub fn starts_with_directory(file_name string, dir_name string, use_case_sensiti
 	cf := get_canonical_file_name(file_name, use_case_sensitive)
 	mut cd := get_canonical_file_name(dir_name, use_case_sensitive)
 	cd = remove_trailing_directory_separators(cd)
-	return cf.starts_with(cd + '/') || cf.starts_with(cd + '\\')
+	return cf.len > cd.len && cf.starts_with(cd) && (cf[cd.len] == `/` || cf[cd.len] == `\\`)
 }
 
 pub fn ensure_path_is_non_module_name(path string) string {

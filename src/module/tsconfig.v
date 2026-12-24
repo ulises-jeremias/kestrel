@@ -38,6 +38,7 @@ struct GlobComponent {
 	literal              string
 	segments             []GlobSegment
 	skip_package_folders bool
+	has_min_lit          bool
 }
 
 struct GlobPattern {
@@ -89,10 +90,22 @@ fn parse_glob_component(s string, is_include bool) GlobComponent {
 			literal: s
 		}
 	}
+	segs := parse_glob_segments(s)
+	mut has_min := false
+	for seg in segs {
+		if seg.kind == .literal {
+			if contains_ignore_ascii_case(seg.literal, '.min.js')
+				|| contains_ignore_ascii_case(seg.literal, '.min.') {
+				has_min = true
+				break
+			}
+		}
+	}
 	return GlobComponent{
 		kind: .wildcard
-		segments: parse_glob_segments(s)
+		segments: segs
 		skip_package_folders: is_include
+		has_min_lit: has_min
 	}
 }
 
@@ -122,6 +135,7 @@ fn parse_glob_segments(s string) []GlobSegment {
 	return segs
 }
 
+@[direct_array_access; inline]
 fn next_path_part(s string, offset_in int) (string, int, bool) {
 	mut offset := offset_in
 	if offset >= s.len {
@@ -136,12 +150,13 @@ fn next_path_part(s string, offset_in int) (string, int, bool) {
 	if offset >= s.len {
 		return '', offset, false
 	}
-	if slash := s[offset..].index('/') {
-		return s[offset..offset + slash], offset + slash, true
+	if slash := s.index_after('/', offset) {
+		return s[offset..slash], slash, true
 	}
 	return s[offset..], s.len, true
 }
 
+@[inline]
 fn (p &GlobPattern) pattern_satisfied(comp_idx int) bool {
 	for i in comp_idx .. p.components.len {
 		if p.components[i].kind != .double_asterisk {
@@ -151,20 +166,115 @@ fn (p &GlobPattern) pattern_satisfied(comp_idx int) bool {
 	return true
 }
 
+@[direct_array_access; inline]
+fn eq_ignore_ascii_case(a string, b string) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		mut ca := a[i]
+		mut cb := b[i]
+		if _unlikely_(ca >= 0x80 || cb >= 0x80) {
+			return a.to_lower() == b.to_lower()
+		}
+		if ca >= `A` && ca <= `Z` {
+			ca += `a` - `A`
+		}
+		if cb >= `A` && cb <= `Z` {
+			cb += `a` - `A`
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+@[direct_array_access; inline]
+fn ends_with_ignore_ascii_case(s string, suffix string) bool {
+	if s.len < suffix.len {
+		return false
+	}
+	off := s.len - suffix.len
+	for i in 0 .. suffix.len {
+		mut ca := s[off + i]
+		mut cb := suffix[i]
+		if _unlikely_(ca >= 0x80 || cb >= 0x80) {
+			return s.to_lower().ends_with(suffix.to_lower())
+		}
+		if ca >= `A` && ca <= `Z` {
+			ca += `a` - `A`
+		}
+		if cb >= `A` && cb <= `Z` {
+			cb += `a` - `A`
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+@[direct_array_access]
+fn contains_ignore_ascii_case(s string, sub string) bool {
+	if sub.len == 0 {
+		return true
+	}
+	if s.len < sub.len {
+		return false
+	}
+	limit := s.len - sub.len + 1
+	for i in 0 .. limit {
+		mut ok := true
+		for j in 0 .. sub.len {
+			mut ca := s[i + j]
+			mut cb := sub[j]
+			if _unlikely_(ca >= 0x80 || cb >= 0x80) {
+				return s.to_lower().contains(sub.to_lower())
+			}
+			if ca >= `A` && ca <= `Z` {
+				ca += `a` - `A`
+			}
+			if cb >= `A` && cb <= `Z` {
+				cb += `a` - `A`
+			}
+			if ca != cb {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+@[inline]
 fn (p &GlobPattern) strings_equal(a string, b string) bool {
 	if p.case_sensitive {
 		return a == b
 	}
-	return a.to_lower() == b.to_lower()
+	return eq_ignore_ascii_case(a, b)
 }
 
+@[direct_array_access; inline]
 fn is_hidden_path_segment(name string) bool {
 	return name.len > 0 && name[0] == `.`
 }
 
+@[direct_array_access; inline]
 fn is_package_folder(name string) bool {
-	lower := name.to_lower()
-	return lower == 'node_modules' || lower == 'jspm_packages' || lower == 'bower_components'
+	if name.len == 12 {
+		return eq_ignore_ascii_case(name, 'node_modules')
+	}
+	if name.len == 13 {
+		return eq_ignore_ascii_case(name, 'jspm_packages')
+	}
+	if name.len == 16 {
+		return eq_ignore_ascii_case(name, 'bower_components')
+	}
+	return false
 }
 
 fn (p &GlobPattern) match_segments(segs []GlobSegment, s string) bool {
@@ -215,6 +325,7 @@ fn (p &GlobPattern) match_segments(segs []GlobSegment, s string) bool {
 	return seg_idx >= segs.len
 }
 
+@[inline]
 fn (p &GlobPattern) should_include_min_js(filename string, segs []GlobSegment) bool {
 	if !p.exclude_min_js {
 		return true
@@ -222,15 +333,19 @@ fn (p &GlobPattern) should_include_min_js(filename string, segs []GlobSegment) b
 	has_min := if p.case_sensitive {
 		filename.ends_with('.min.js')
 	} else {
-		filename.to_lower().ends_with('.min.js')
+		ends_with_ignore_ascii_case(filename, '.min.js')
 	}
 	if !has_min {
 		return true
 	}
 	for seg in segs {
 		if seg.kind == .literal {
-			lit := if p.case_sensitive { seg.literal } else { seg.literal.to_lower() }
-			if lit.contains('.min.js') || lit.contains('.min.') {
+			if p.case_sensitive {
+				if seg.literal.contains('.min.js') || seg.literal.contains('.min.') {
+					return true
+				}
+			} else if contains_ignore_ascii_case(seg.literal, '.min.js')
+				|| contains_ignore_ascii_case(seg.literal, '.min.') {
 				return true
 			}
 		}
@@ -238,6 +353,23 @@ fn (p &GlobPattern) should_include_min_js(filename string, segs []GlobSegment) b
 	return false
 }
 
+@[direct_array_access; inline]
+fn (p &GlobPattern) should_include_min_js_comp(filename string, comp &GlobComponent) bool {
+	if !p.exclude_min_js {
+		return true
+	}
+	if comp.has_min_lit {
+		return true
+	}
+	has_min := if p.case_sensitive {
+		filename.ends_with('.min.js')
+	} else {
+		ends_with_ignore_ascii_case(filename, '.min.js')
+	}
+	return !has_min
+}
+
+@[direct_array_access]
 fn (p &GlobPattern) match_wildcard(segs []GlobSegment, s string) bool {
 	if !p.is_exclude && segs.len > 0 && is_hidden_path_segment(s)
 		&& (segs[0].kind == .star || segs[0].kind == .question) {
@@ -251,6 +383,23 @@ fn (p &GlobPattern) match_wildcard(segs []GlobSegment, s string) bool {
 		return p.should_include_min_js(s, segs)
 	}
 	return p.match_segments(segs, s) && p.should_include_min_js(s, segs)
+}
+
+@[direct_array_access]
+fn (p &GlobPattern) match_wildcard_comp(comp &GlobComponent, s string) bool {
+	segs := comp.segments
+	if !p.is_exclude && segs.len > 0 && is_hidden_path_segment(s)
+		&& (segs[0].kind == .star || segs[0].kind == .question) {
+		return false
+	}
+	if segs.len == 2 && segs[0].kind == .star && segs[1].kind == .literal {
+		suffix := segs[1].literal
+		if s.len < suffix.len || !p.strings_equal(suffix, s[s.len - suffix.len..]) {
+			return false
+		}
+		return p.should_include_min_js_comp(s, comp)
+	}
+	return p.match_segments(segs, s) && p.should_include_min_js_comp(s, comp)
 }
 
 fn (p &GlobPattern) match_path(path string, path_offset_in int, comp_idx_in int, prefix_only bool) bool {
@@ -450,18 +599,101 @@ fn get_base_paths(path string, includes []string, use_case_sensitive bool) []str
 	return base_paths
 }
 
+@[direct_array_access; inline]
+fn expand_glob_epsilon(p &GlobPattern, mask_in u64) u64 {
+	mut m := mask_in
+	for i in 0 .. p.components.len {
+		if (m & (u64(1) << u64(i))) != 0 && p.components[i].kind == .double_asterisk {
+			m |= u64(1) << u64(i + 1)
+		}
+	}
+	return m
+}
+
+@[direct_array_access]
+fn step_glob_mask(p &GlobPattern, mask u64, part string) u64 {
+	if mask == 0 {
+		return 0
+	}
+	n := p.components.len
+	mut next := u64(0)
+	if p.is_exclude && (mask & (u64(1) << u64(n))) != 0 {
+		next |= u64(1) << u64(n)
+	}
+	for i in 0 .. n {
+		if (mask & (u64(1) << u64(i))) == 0 {
+			continue
+		}
+		comp := p.components[i]
+		match comp.kind {
+			.double_asterisk {
+				if p.is_exclude || (!is_hidden_path_segment(part) && !is_package_folder(part)) {
+					next |= u64(1) << u64(i)
+				}
+			}
+			.literal {
+				if p.strings_equal(comp.literal, part) {
+					next |= u64(1) << u64(i + 1)
+				}
+			}
+			.wildcard {
+				if !(comp.skip_package_folders && is_package_folder(part))
+					&& p.match_wildcard_comp(&comp, part) {
+					next |= u64(1) << u64(i + 1)
+				}
+			}
+		}
+	}
+	return expand_glob_epsilon(p, next)
+}
+
+fn init_glob_masks(patterns []GlobPattern, path string) []u64 {
+	mut masks := []u64{len: patterns.len}
+	for i in 0 .. patterns.len {
+		masks[i] = expand_glob_epsilon(&patterns[i], u64(1))
+	}
+	mut offset := 0
+	for {
+		part, next_off, ok := next_path_part(path, offset)
+		if !ok {
+			break
+		}
+		for i in 0 .. patterns.len {
+			masks[i] = step_glob_mask(&patterns[i], masks[i], part)
+		}
+		offset = next_off
+	}
+	return masks
+}
+
+fn matcher_supports_masks(m &SpecMatcher) bool {
+	for p in m.includes {
+		if p.components.len > 62 {
+			return false
+		}
+	}
+	for p in m.excludes {
+		if p.components.len > 62 {
+			return false
+		}
+	}
+	return true
+}
+
 struct GlobVisitor {
 	host               fs.VFS
 	file_matcher       SpecMatcher
 	dir_matcher        SpecMatcher
 	extensions         []string
 	use_case_sensitive bool
+	use_masks          bool
 mut:
 	visited map[string]bool
 	results [][]string
 }
 
-fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_real string) {
+@[direct_array_access]
+fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_real string, file_ex_masks []u64, dir_ex_masks []u64, inc_masks []u64) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
 	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
 	if v.visited[canon] {
@@ -473,15 +705,47 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 	entries := mut_host.get_accessible_entries(abs_path)
 	path_prefix := fs.ensure_trailing_directory_separator(path)
 	abs_prefix := fs.ensure_trailing_directory_separator(abs_path)
+	real_prefix := fs.ensure_trailing_directory_separator(real_path)
 
 	for file in entries.files {
 		if v.extensions.len > 0 && !fs.file_extension_is_one_of(file, v.extensions) {
 			continue
 		}
-		full_abs := abs_prefix + file
-		idx := v.file_matcher.match_index(full_abs)
-		if idx >= 0 && idx < v.results.len {
-			v.results[idx] << path_prefix + file
+		if v.use_masks {
+			mut excluded := false
+			for i, ex in v.file_matcher.excludes {
+				nm := step_glob_mask(&ex, file_ex_masks[i], file)
+				if (nm & (u64(1) << u64(ex.components.len))) != 0 {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+			mut matched_idx := -1
+			if v.file_matcher.includes.len == 0 {
+				if !v.file_matcher.had_includes {
+					matched_idx = 0
+				}
+			} else {
+				for i, inc in v.file_matcher.includes {
+					nm := step_glob_mask(&inc, inc_masks[i], file)
+					if (nm & (u64(1) << u64(inc.components.len))) != 0 {
+						matched_idx = i
+						break
+					}
+				}
+			}
+			if matched_idx >= 0 && matched_idx < v.results.len {
+				v.results[matched_idx] << path_prefix + file
+			}
+		} else {
+			full_abs := abs_prefix + file
+			idx := v.file_matcher.match_index(full_abs)
+			if idx >= 0 && idx < v.results.len {
+				v.results[idx] << path_prefix + file
+			}
 		}
 	}
 
@@ -493,17 +757,62 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 		}
 	}
 
+	has_symlinks := entries.symlinks.len > 0
 	for dir in entries.directories {
-		full_dir := abs_prefix + dir
-		if !v.dir_matcher.match_directory(full_dir) {
-			continue
-		}
-		child_real := if dir in entries.symlinks {
-			''
+		if v.use_masks {
+			mut excluded := false
+			mut next_dir_ex := []u64{len: dir_ex_masks.len}
+			for i, ex in v.dir_matcher.excludes {
+				nm := step_glob_mask(&ex, dir_ex_masks[i], dir)
+				if (nm & (u64(1) << u64(ex.components.len))) != 0 {
+					excluded = true
+					break
+				}
+				next_dir_ex[i] = nm
+			}
+			if excluded {
+				continue
+			}
+			mut next_inc := []u64{len: inc_masks.len}
+			mut inc_ok := false
+			if v.dir_matcher.includes.len == 0 {
+				inc_ok = !v.dir_matcher.had_includes
+			} else {
+				for i, inc in v.dir_matcher.includes {
+					nm := step_glob_mask(&inc, inc_masks[i], dir)
+					next_inc[i] = nm
+					if nm != 0 {
+						inc_ok = true
+					}
+				}
+			}
+			if !inc_ok {
+				continue
+			}
+			mut next_file_ex := []u64{len: file_ex_masks.len}
+			for i, ex in v.file_matcher.excludes {
+				next_file_ex[i] = step_glob_mask(&ex, file_ex_masks[i], dir)
+			}
+			child_real := if has_symlinks && dir in entries.symlinks {
+				''
+			} else {
+				real_prefix + dir
+			}
+			v.visit(path_prefix + dir, abs_prefix + dir, next_depth, child_real, next_file_ex,
+				next_dir_ex, next_inc)
 		} else {
-			fs.combine_paths(real_path, dir)
+			full_dir := abs_prefix + dir
+			if !v.dir_matcher.match_directory(full_dir) {
+				continue
+			}
+			child_real := if has_symlinks && dir in entries.symlinks {
+				''
+			} else {
+				real_prefix + dir
+			}
+			v.visit(path_prefix + dir, full_dir, next_depth, child_real, file_ex_masks,
+				dir_ex_masks, inc_masks)
 		}
-		v.visit(path_prefix + dir, full_dir, next_depth, child_real)
 	}
 }
 
@@ -515,6 +824,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 
 	file_matcher := new_glob_matcher(includes, excludes, key_base, case_sensitive, .files)
 	dir_matcher := new_glob_matcher(includes, excludes, key_base, case_sensitive, .directories)
+	use_masks := matcher_supports_masks(&file_matcher) && matcher_supports_masks(&dir_matcher)
 
 	bucket_count := if includes.len > 0 { includes.len } else { 1 }
 	mut visitor := GlobVisitor{
@@ -523,6 +833,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		dir_matcher: dir_matcher
 		extensions: extensions
 		use_case_sensitive: case_sensitive
+		use_masks: use_masks
 		results: [][]string{len: bucket_count}
 	}
 
@@ -532,10 +843,25 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 			continue
 		}
 		abs_bp := fs.get_normalized_absolute_path(bp, cur_dir)
-		visitor.visit(bp, abs_bp, depth, '')
+		if use_masks {
+			f_ex := init_glob_masks(file_matcher.excludes, abs_bp)
+			d_ex := init_glob_masks(dir_matcher.excludes, abs_bp)
+			inc_m := init_glob_masks(file_matcher.includes, abs_bp)
+			visitor.visit(bp, abs_bp, depth, '', f_ex, d_ex, inc_m)
+		} else {
+			visitor.visit(bp, abs_bp, depth, '', []u64{}, []u64{}, []u64{})
+		}
 	}
 
-	mut out := []string{}
+	if visitor.results.len == 1 {
+		visitor.results[0].sort()
+		return visitor.results[0]
+	}
+	mut total := 0
+	for i in 0 .. visitor.results.len {
+		total += visitor.results[i].len
+	}
+	mut out := []string{cap: total}
 	for i in 0 .. visitor.results.len {
 		visitor.results[i].sort()
 		for item in visitor.results[i] {

@@ -180,8 +180,24 @@ pub fn (mut o OverlayFS) remove(path string) ! {
 
 pub fn (mut o OverlayFS) get_accessible_entries(path string) AccessibleEntries {
 	mut res := o.base.get_accessible_entries(path)
+	o.mu.rlock()
+	if o.overlays.len == 0 {
+		o.mu.runlock()
+		return res
+	}
 	dir_canon := remove_trailing_directory_separators(o.canon(path))
 	prefix := if dir_canon == '/' { '/' } else { dir_canon + '/' }
+	mut has_match := false
+	for k, _ in o.overlays {
+		if k.starts_with(prefix) {
+			has_match = true
+			break
+		}
+	}
+	if !has_match {
+		o.mu.runlock()
+		return res
+	}
 
 	mut file_set := map[string]bool{}
 	mut dir_set := map[string]bool{}
@@ -192,7 +208,6 @@ pub fn (mut o OverlayFS) get_accessible_entries(path string) AccessibleEntries {
 		dir_set[d] = true
 	}
 
-	o.mu.rlock()
 	for k, entry in o.overlays {
 		if !k.starts_with(prefix) {
 			continue

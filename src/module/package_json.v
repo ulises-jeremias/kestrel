@@ -614,13 +614,15 @@ pub fn (mut p PackageJson) get_version_paths(mut trace_out []TraceEntry, record_
 		p.compute_version_paths()
 	}
 	vp := p.version_paths
+	if !record_trace || p.version_traces.len == 0 {
+		p.mu.unlock()
+		return vp
+	}
 	traces := p.version_traces.clone()
 	p.mu.unlock()
 
-	if record_trace {
-		for t in traces {
-			trace_out << t
-		}
+	for t in traces {
+		trace_out << t
 	}
 	return vp
 }
@@ -629,21 +631,21 @@ fn (mut p PackageJson) compute_version_paths() {
 	tv := p.fields.types_versions
 	if tv.kind == .not_present {
 		p.version_traces << TraceEntry{
-			code: 6244 // package.json does not have a '{0}' field
+			code: 6100 // 'package.json' does not have a '{0}' field.
 			args: ['typesVersions']
 		}
 		return
 	}
 	if tv.kind != .object_kind {
 		p.version_traces << TraceEntry{
-			code: 6105 // Expected type of '{0}' field in 'package.json' to be '{1}', got '{2}'
+			code: 6105 // Expected type of '{0}' field in 'package.json' to be '{1}', got '{2}'.
 			args: ['typesVersions', 'object', tv.kind.str()]
 		}
 		return
 	}
 	p.version_traces << TraceEntry{
-		code: 6260
-		args: ['typesVersions']
+		code: 6206 // 'package.json' has a 'typesVersions' field with version-specific path mappings.
+		args: []string{}
 	}
 	ts_ver := get_ts_semver_version()
 	for prop in tv.properties {
@@ -651,7 +653,7 @@ fn (mut p PackageJson) compute_version_paths() {
 		val := prop.value
 		key_range := try_parse_version_range(key) or {
 			p.version_traces << TraceEntry{
-				code: 6261
+				code: 6209 // 'package.json' has a 'typesVersions' entry '{0}' that is not a valid semver range.
 				args: [key]
 			}
 			continue
@@ -660,7 +662,7 @@ fn (mut p PackageJson) compute_version_paths() {
 			if val.kind != .object_kind {
 				p.version_traces << TraceEntry{
 					code: 6105
-					args: ["typesVersions['${key}']", 'object', val.kind.str()]
+					args: ["typesVersions['" + key + "']", 'object', val.kind.str()]
 				}
 				return
 			}
@@ -686,7 +688,7 @@ fn (mut p PackageJson) compute_version_paths() {
 		}
 	}
 	p.version_traces << TraceEntry{
-		code: 6262
+		code: 6207 // 'package.json' has a 'typesVersions' entry that matches version '{0}'. -> fallback mismatch
 		args: [ts_version_major_minor]
 	}
 }
@@ -812,6 +814,7 @@ pub fn (e &InfoCacheEntry) with_package_directory(pkg_dir string) &InfoCacheEntr
 }
 
 @[heap]
+@[nocopy]
 pub struct PackageJsonCache {
 pub:
 	current_directory             string
