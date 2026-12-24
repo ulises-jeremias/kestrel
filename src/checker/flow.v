@@ -1040,6 +1040,46 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 	return c.get_type_at_flow_node(antecedent, mut state)
 }
 
+@[inline]
+fn (c &Checker) types_definitely_disjoint_for_narrow(af TypeFlags, bf TypeFlags, a mem.TypeId, b mem.TypeId) bool {
+	if (af & tf_unit) != 0 && (bf & tf_unit) != 0 && a != b {
+		return true
+	}
+	if ((af & tf_intersection) != 0) || ((bf & tf_intersection) != 0)
+		|| ((af & tf_type_parameter) != 0) || ((bf & tf_type_parameter) != 0) {
+		return false
+	}
+	if (af & (tf_null | tf_undefined | tf_void)) != 0
+		&& (bf & (tf_null | tf_undefined | tf_void | tf_any | tf_unknown)) == 0 {
+		return true
+	}
+	if (bf & (tf_null | tf_undefined | tf_void)) != 0
+		&& (af & (tf_null | tf_undefined | tf_void | tf_any | tf_unknown)) == 0 {
+		return true
+	}
+	if (af & tf_string_like) != 0
+		&& (bf & (tf_number_like | tf_boolean_like | tf_big_int_like | tf_es_symbol_like)) != 0 {
+		return true
+	}
+	if (af & tf_number_like) != 0
+		&& (bf & (tf_string_like | tf_boolean_like | tf_big_int_like | tf_es_symbol_like)) != 0 {
+		return true
+	}
+	if (af & tf_boolean_like) != 0
+		&& (bf & (tf_string_like | tf_number_like | tf_big_int_like | tf_es_symbol_like)) != 0 {
+		return true
+	}
+	if (af & tf_big_int_like) != 0
+		&& (bf & (tf_string_like | tf_number_like | tf_boolean_like | tf_es_symbol_like)) != 0 {
+		return true
+	}
+	if (af & tf_es_symbol_like) != 0
+		&& (bf & (tf_string_like | tf_number_like | tf_boolean_like | tf_big_int_like)) != 0 {
+		return true
+	}
+	return false
+}
+
 fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assigned_type mem.TypeId) mem.TypeId {
 	if declared_type == assigned_type {
 		return declared_type
@@ -1056,53 +1096,73 @@ fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assign
 		dt := c.store.get(declared_type)
 		is_assigned_union := (af & tf_union) != 0
 		ad := c.store.get(assigned_type)
-		mut matching := []mem.TypeId{cap: int(dt.scalar1)}
+		mut stack_buf := [16]mem.TypeId{}
+		mut s_n := 0
+		mut heap_buf := if dt.scalar1 > 16 {
+			[]mem.TypeId{cap: int(dt.scalar1)}
+		} else {
+			[]mem.TypeId{}
+		}
 		for i in 0 .. dt.scalar1 {
 			m := c.store.type_list_at(dt.scalar0 + i)
 			if !is_assigned_union && m == assigned_type {
-				matching << m
+				if dt.scalar1 <= 16 {
+					stack_buf[s_n] = m
+					s_n++
+				} else {
+					heap_buf << m
+				}
 				continue
 			}
 			mf := c.store.flags(m)
+			mut matches := false
 			if !is_assigned_union {
-				if (mf & tf_null) != 0 && (af & (tf_null | tf_unknown)) == 0 {
+				if c.types_definitely_disjoint_for_narrow(mf, af, m, assigned_type) {
 					continue
 				}
-				if (mf & tf_undefined) != 0 && (af & (tf_undefined | tf_void | tf_unknown)) == 0 {
-					continue
-				}
-				if (af & tf_null) != 0 && (mf & (tf_null | tf_any | tf_unknown | tf_type_parameter)) == 0 {
-					continue
-				}
-				if (af & tf_undefined) != 0
-					&& (mf & (tf_undefined | tf_void | tf_any | tf_unknown | tf_type_parameter)) == 0 {
-					continue
-				}
-			}
-			mut matches := c.is_type_assignable_to(assigned_type, m)
-				|| c.is_type_assignable_to(m, assigned_type)
-			if !matches && is_assigned_union {
+				matches = c.is_type_assignable_to(assigned_type, m)
+					|| c.is_type_assignable_to(m, assigned_type)
+			} else {
 				for ai in 0 .. ad.scalar1 {
 					am := c.store.type_list_at(ad.scalar0 + ai)
-					if am == m || c.is_type_assignable_to(am, m) || c.is_type_assignable_to(m, am) {
+					if am == m {
+						matches = true
+						break
+					}
+					amf := c.store.flags(am)
+					if c.types_definitely_disjoint_for_narrow(mf, amf, m, am) {
+						continue
+					}
+					if c.is_type_assignable_to(am, m) || c.is_type_assignable_to(m, am) {
 						matches = true
 						break
 					}
 				}
 			}
 			if matches {
-				matching << m
+				if dt.scalar1 <= 16 {
+					stack_buf[s_n] = m
+					s_n++
+				} else {
+					heap_buf << m
+				}
 			}
 		}
-		if matching.len > 0 {
-			res_na := c.get_union_type(matching)
+		if dt.scalar1 <= 16 {
+			if s_n > 0 {
+				return c.get_union_type(stack_buf[..s_n])
+			}
+		} else {
+			if heap_buf.len > 0 {
+				res_na := c.get_union_type(heap_buf)
+				unsafe {
+					heap_buf.free()
+				}
+				return res_na
+			}
 			unsafe {
-				matching.free()
+				heap_buf.free()
 			}
-			return res_na
-		}
-		unsafe {
-			matching.free()
 		}
 	}
 	return declared_type
@@ -1467,20 +1527,6 @@ fn (c &Checker) optional_chain_base_matches(expr_in mem.NodeId, state &FlowAnaly
 }
 
 fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) mem.TypeId {
-	if assume_eq {
-		if c.optional_chain_base_matches(left, state) && c.sf.kind(left) != .type_of_expression {
-			rhs_ty := c.check_expression(right)
-			if (c.store.flags(rhs_ty) & (tf_undefined | tf_null | tf_any | tf_unknown)) == 0 {
-				return c.get_non_nullable_type(ty)
-			}
-		} else if c.optional_chain_base_matches(right, state)
-			&& c.sf.kind(right) != .type_of_expression {
-			lhs_ty := c.check_expression(left)
-			if (c.store.flags(lhs_ty) & (tf_undefined | tf_null | tf_any | tf_unknown)) == 0 {
-				return c.get_non_nullable_type(ty)
-			}
-		}
-	}
 	// typeof x === 'string' (including optional chains `typeof a?.b === 'string'`)
 	if c.sf.kind(left) == .type_of_expression {
 		operand := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field_row(left,
@@ -1564,6 +1610,20 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 			}
 			return c.narrow_type_by_discriminant_property(base_ty, prop_name, val_ty, assume_eq,
 				strict_eq)
+		}
+	}
+	if assume_eq {
+		if c.optional_chain_base_matches(left, state) && c.sf.kind(left) != .type_of_expression {
+			rhs_ty := c.check_expression(right)
+			if (c.store.flags(rhs_ty) & (tf_undefined | tf_null | tf_any | tf_unknown)) == 0 {
+				return c.get_non_nullable_type(ty)
+			}
+		} else if c.optional_chain_base_matches(right, state)
+			&& c.sf.kind(right) != .type_of_expression {
+			lhs_ty := c.check_expression(left)
+			if (c.store.flags(lhs_ty) & (tf_undefined | tf_null | tf_any | tf_unknown)) == 0 {
+				return c.get_non_nullable_type(ty)
+			}
 		}
 	}
 	if disc_prop := c.get_destructured_discriminant_prop(left, state) {
@@ -2020,7 +2080,7 @@ fn (mut c Checker) narrow_type_by_typeof(ty mem.TypeId, typeof_str string, assum
 		}
 		return ty
 	}
-	if ((c.store.flags(ty) & (tf_any | tf_unknown)) != 0 || ty == c.store.empty_object_type)
+	if ((c.store.flags(ty) & tf_unknown) != 0 || ty == c.store.empty_object_type)
 		&& assume_true {
 		is_empty_obj := ty == c.store.empty_object_type
 		return match typeof_str {
@@ -2553,6 +2613,54 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			return c.store.never_type
 		}
 		return c.get_union_type(matched_parts)
+	}
+
+	// `switch (typeof x)`: each case clause narrows by typeof tag
+	if sw_kind == .type_of_expression {
+		operand := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field_row(sw_expr,
+			&ast.slot_expression))
+		if c.is_matching_reference(operand, state) {
+			is_def_to := clause_start == clause_end
+				|| (clause_start >= 0 && clause_start < clauses.len
+					&& c.sf.kind(clauses[clause_start]) == .default_clause)
+			mut base_ty := ty
+			end_excl := if is_def_to { clauses.len } else { clause_start }
+			for i in 0 .. end_excl {
+				if i >= 0 && i < clauses.len && c.sf.kind(clauses[i]) == .case_clause {
+					c_expr := c.sf.tree.expression_of(clauses[i])
+					if c_expr != mem.nil_node_id {
+						c_ty := c.check_expression(c_expr)
+						if (c.store.flags(c_ty) & tf_string_literal) != 0 {
+							tag := c.atom_text(mem.AtomId(c.store.get(c_ty).scalar0))
+							base_ty = c.narrow_type_by_typeof(base_ty, tag, false)
+						}
+					}
+				}
+			}
+			if is_def_to {
+				return base_ty
+			}
+			mut matched := []mem.TypeId{}
+			for i in clause_start .. clause_end {
+				if i >= 0 && i < clauses.len && c.sf.kind(clauses[i]) == .case_clause {
+					c_expr := c.sf.tree.expression_of(clauses[i])
+					if c_expr != mem.nil_node_id {
+						c_ty := c.check_expression(c_expr)
+						if (c.store.flags(c_ty) & tf_string_literal) != 0 {
+							tag := c.atom_text(mem.AtomId(c.store.get(c_ty).scalar0))
+							nt := c.narrow_type_by_typeof(base_ty, tag, true)
+							if (c.store.flags(nt) & tf_never) == 0 {
+								matched << nt
+							}
+						}
+					}
+				}
+			}
+			if matched.len == 0 {
+				return c.store.never_type
+			}
+			return c.get_union_type(matched)
+		}
 	}
 
 	// Determine whether sw_expr matches our reference or a discriminant property of our reference
