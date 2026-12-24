@@ -10,7 +10,7 @@ import os
 import sync
 
 const klib_magic = 'KLIB'
-const klib_version = u32(5)
+const klib_version = u32(6)
 const klib_endian_tag = u32(0x12345678)
 
 // compute_text_fingerprint computes a 128-bit content fingerprint for snapshot cache keys.
@@ -185,7 +185,7 @@ fn snapshot_mem_key(lib_name string, target int) string {
 	return '${lib_name}:${target}'
 }
 
-fn snapshot_disk_path_v5(cache_dir string, lib_name string, target int) string {
+fn snapshot_disk_path_v6(cache_dir string, lib_name string, target int) string {
 	safe_name := lib_name.replace('/', '_').replace('\\', '_')
 	return os.join_path(cache_dir, '${safe_name}.${target}.v${klib_version}.klib')
 }
@@ -328,7 +328,7 @@ pub fn (mut s LibSnapshotStore) clear_memory() {
 	s.mu.unlock()
 }
 
-fn check_klib_v5_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i64) bool {
+fn check_klib_v6_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i64) bool {
 	if data.len < 40 {
 		return false
 	}
@@ -356,7 +356,7 @@ fn check_klib_v5_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i
 		&& hmnsec == mtime_ns
 }
 
-// try_instantiate_fast checks `(file_size, mtime_sec, mtime_ns)` on disk against `.klib` v5
+// try_instantiate_fast checks `(file_size, mtime_sec, mtime_ns)` on disk against `.klib` v6
 // BEFORE reading or hashing the `lib.*.d.ts` source text; when `skip_text` is true it avoids
 // reading the disk `.d.ts` text altogether and keeps `line_starts` intact from the snapshot.
 pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
@@ -404,10 +404,10 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_na
 	if s.cache_dir == '' {
 		return none
 	}
-	disk_path := snapshot_disk_path_v5(s.cache_dir, lib_name, target)
+	disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 	if mut mp := os.mmap_open(disk_path, .read_only) {
 		view := unsafe { mp.bytes() }
-		if !check_klib_v5_stat(view, target, st_size, st_msec, st_mnsec) {
+		if !check_klib_v6_stat(view, target, st_size, st_msec, st_mnsec) {
 			mp.close()
 			return none
 		}
@@ -420,7 +420,7 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_na
 			}
 		}
 		if !s.keep_in_memory {
-			sf, bf, chash_hdr := instantiate_klib_v5_direct_ex(view, file_name, path, text,
+			sf, bf, chash_hdr := instantiate_klib_v6_direct_ex(view, file_name, path, text,
 				atoms, file_id, skip_flows) or {
 				mp.close()
 				return none
@@ -487,12 +487,12 @@ pub fn (mut s LibSnapshotStore) try_instantiate(lib_name string, file_name strin
 	}
 
 	if isnil(snap) && s.cache_dir != '' {
-		disk_path := snapshot_disk_path_v5(s.cache_dir, lib_name, target)
+		disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 		if mut mp := os.mmap_open(disk_path, .read_only) {
 			view := unsafe { mp.bytes() }
 			if !s.keep_in_memory {
-				if check_klib_v5_text(view, target, u64(text.len), h0, h1) {
-					if sf_dir, bf_dir, _ := instantiate_klib_v5_direct(view, file_name,
+				if check_klib_v6_text(view, target, u64(text.len), h0, h1) {
+					if sf_dir, bf_dir, _ := instantiate_klib_v6_direct(view, file_name,
 						path, text, atoms, file_id) {
 						mp.close()
 						return sf_dir, bf_dir
@@ -534,7 +534,7 @@ pub fn (mut s LibSnapshotStore) try_instantiate(lib_name string, file_name strin
 	return instantiate_snapshot(snap, file_name, path, text, atoms, file_id)
 }
 
-fn check_klib_v5_text(data []u8, target int, text_len u64, h0 u64, h1 u64) bool {
+fn check_klib_v6_text(data []u8, target int, text_len u64, h0 u64, h1 u64) bool {
 	if data.len < 64 {
 		return false
 	}
@@ -609,7 +609,7 @@ pub fn (mut s LibSnapshotStore) save_snapshot_with_stat(lib_name string, file_na
 	}
 
 	if s.cache_dir != '' {
-		disk_path := snapshot_disk_path_v5(s.cache_dir, lib_name, target)
+		disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 		if !os.is_dir(s.cache_dir) {
 			os.mkdir_all(s.cache_dir) or { return }
 		}
@@ -1577,13 +1577,13 @@ fn instantiate_snapshot_ex(snap &LibSnapshot, file_name string, path string, tex
 	return sf, bf
 }
 
-fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId) !(&ast.SourceFileData, &binder.BoundFile, string) {
-	return instantiate_klib_v5_direct_ex(data, file_name, path, text, atoms, file_id,
+fn instantiate_klib_v6_direct(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId) !(&ast.SourceFileData, &binder.BoundFile, string) {
+	return instantiate_klib_v6_direct_ex(data, file_name, path, text, atoms, file_id,
 		false)
 }
 
 @[direct_array_access]
-fn instantiate_klib_v5_direct_ex(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool) !(&ast.SourceFileData, &binder.BoundFile, string) {
+fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool) !(&ast.SourceFileData, &binder.BoundFile, string) {
 	mut r := BinReader{
 		data: data
 	}
@@ -2132,7 +2132,7 @@ fn (mut w BinWriter) diags(ds []diag.Diagnostic) {
 	}
 }
 
-// encode_lib_snapshot serializes a LibSnapshot into `.klib` v5 POD binary format.
+// encode_lib_snapshot serializes a LibSnapshot into `.klib` v6 POD binary format.
 pub fn encode_lib_snapshot(s &LibSnapshot) []u8 {
 	mut w := BinWriter{
 		buf: []u8{cap: 65536}

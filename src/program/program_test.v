@@ -447,7 +447,7 @@ fn test_lib_snapshot_stat_fast_path_and_direct_mmap() {
 	}
 	sf2, bf2, read_txt, chash := store2.try_instantiate_fast('lib.fast.d.ts', lib_path,
 		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(3), true, false) or {
-		panic('expected stat-matched .klib v5 direct hit')
+		panic('expected stat-matched .klib v6 direct hit')
 	}
 	assert read_txt == lib_txt
 	assert chash != ''
@@ -463,7 +463,7 @@ fn test_lib_snapshot_stat_fast_path_and_direct_mmap() {
 	// skip_text fast-path skips reading disk .d.ts text while preserving line_starts and symbols
 	sf3, bf3, skipped_txt, chash3 := store2.try_instantiate_fast('lib.fast.d.ts', lib_path,
 		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(5), false, true) or {
-		panic('expected stat-matched .klib v5 skip_text hit')
+		panic('expected stat-matched .klib v6 skip_text hit')
 	}
 	assert skipped_txt == ''
 	assert sf3.text == ''
