@@ -199,39 +199,38 @@ fn (mut p Parser) is_let_declaration() bool {
 	if p.token != .let_keyword {
 		return false
 	}
-	return p.look_ahead_bool(fn (mut p Parser) bool {
-		nt := p.next_token()
-		return nt == .open_brace_token || nt == .open_bracket_token || p.is_identifier()
-	})
+	m := p.sc.mark()
+	nt := p.sc.scan()
+	p.sc.rewind(m)
+	return nt == .open_brace_token || nt == .open_bracket_token || nt == .identifier
+		|| ast.is_contextual_keyword_kind(nt)
 }
 
 fn (mut p Parser) is_using_declaration() bool {
 	if p.token != .using_keyword {
 		return false
 	}
-	return p.look_ahead_bool(fn (mut p Parser) bool {
-		_ = p.next_token()
-		if p.sc.has_preceding_line_break() {
-			return false
-		}
-		return p.is_identifier()
-	})
+	m := p.sc.mark()
+	nt := p.sc.scan()
+	lb := p.sc.has_preceding_line_break()
+	p.sc.rewind(m)
+	return !lb && (nt == .identifier || ast.is_contextual_keyword_kind(nt))
 }
 
 fn (mut p Parser) is_await_using_declaration() bool {
 	if p.token != .await_keyword {
 		return false
 	}
-	return p.look_ahead_bool(fn (mut p Parser) bool {
-		if p.next_token() != .using_keyword || p.sc.has_preceding_line_break() {
-			return false
-		}
-		_ = p.next_token()
-		if p.sc.has_preceding_line_break() {
-			return false
-		}
-		return p.is_identifier()
-	})
+	m := p.sc.mark()
+	t1 := p.sc.scan()
+	if t1 != .using_keyword || p.sc.has_preceding_line_break() {
+		p.sc.rewind(m)
+		return false
+	}
+	t2 := p.sc.scan()
+	lb2 := p.sc.has_preceding_line_break()
+	p.sc.rewind(m)
+	return !lb2 && (t2 == .identifier || ast.is_contextual_keyword_kind(t2))
 }
 
 fn (mut p Parser) is_start_of_declaration() bool {
@@ -875,12 +874,19 @@ fn (mut p Parser) parse_error_for_missing_semicolon(expr mem.NodeId) {
 			s++
 		}
 		if e > s {
-			txt := p.source_text[s..e]
-			if txt == 'const' || txt == 'let' || txt == 'var' {
-				p.parse_error_at_position(s, e - s, 1435)
+			dlen := e - s
+			is_decl_kw := (dlen == 3 && p.source_text[s] == `l` && p.source_text[s + 1] == `e`
+				&& p.source_text[s + 2] == `t`)
+				|| (dlen == 3 && p.source_text[s] == `v` && p.source_text[s + 1] == `a`
+				&& p.source_text[s + 2] == `r`)
+				|| (dlen == 5 && p.source_text[s] == `c` && p.source_text[s + 1] == `o`
+				&& p.source_text[s + 2] == `n` && p.source_text[s + 3] == `s`
+				&& p.source_text[s + 4] == `t`)
+			if is_decl_kw {
+				p.parse_error_at_position(s, dlen, 1435)
 				return
 			}
-			p.parse_error_at_position(s, e - s, 1434)
+			p.parse_error_at_position(s, dlen, 1434)
 			return
 		}
 	}
@@ -1474,30 +1480,32 @@ fn (mut p Parser) parse_module_reference() mem.NodeId {
 fn (mut p Parser) parse_import_clause() mem.NodeId {
 	pos := p.node_pos()
 	mut phase_mod := ast.SyntaxKind.unknown
-	if (p.token == .type_keyword || p.token == .defer_keyword)
-		&& p.look_ahead_bool(fn (mut p Parser) bool {
-		nt := p.next_token()
-		return nt != .from_keyword && nt != .comma_token
-	}) {
-		phase_mod = p.token
-		p.next_token()
-	} else if p.token == .identifier && p.sc.token_equals('source') && !p.sc.has_unicode_escape()
-		&& p.look_ahead_bool(fn (mut p Parser) bool {
-		nt := p.next_token()
-		if nt == .comma_token || nt == .equals_token {
-			return false
+	if p.token == .type_keyword || p.token == .defer_keyword {
+		m := p.sc.mark()
+		nt := p.sc.scan()
+		p.sc.rewind(m)
+		if nt != .from_keyword && nt != .comma_token {
+			phase_mod = p.token
+			p.next_token()
 		}
+	} else if p.token == .identifier && p.sc.token_equals('source') && !p.sc.has_unicode_escape() {
+		m := p.sc.mark()
+		nt := p.sc.scan()
+		mut is_source_phase := false
 		if nt == .from_keyword {
 			// `import source from from "..."` is a source-phase import named `from`;
 			// `import source from "..."` is a default import named `source`.
-			return p.next_token() != .string_literal
+			is_source_phase = p.sc.scan() != .string_literal
+		} else if nt != .comma_token && nt != .equals_token {
+			is_source_phase = nt == .asterisk_token || nt == .open_brace_token
+				|| nt == .string_literal || nt == .identifier || ast.is_contextual_keyword_kind(nt)
 		}
-		return nt == .asterisk_token || nt == .open_brace_token || nt == .string_literal
-			|| nt == .identifier || ast.is_contextual_keyword_kind(nt)
-	}) {
-		// `import source ...` (TS 7 source phase import)
-		phase_mod = .identifier
-		p.next_token()
+		p.sc.rewind(m)
+		if is_source_phase {
+			// `import source ...` (TS 7 source phase import)
+			phase_mod = .identifier
+			p.next_token()
+		}
 	}
 	mut name := mem.nil_node_id
 	if p.is_identifier() {

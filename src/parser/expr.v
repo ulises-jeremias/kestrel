@@ -942,8 +942,54 @@ fn (mut p Parser) is_arrow_function() bool {
 	if p.token == .open_paren_token || p.token == .less_than_token {
 		is_paren := p.token == .open_paren_token
 		start_pos := p.sc.token_start()
-		if is_paren && p.not_parenthesized_arrow.contains(start_pos) {
-			return false
+		if is_paren {
+			if p.not_parenthesized_arrow.contains(start_pos) {
+				return false
+			}
+			// Fast 1-to-3 token scanner check before creating snapshot + allocating AST nodes.
+			m := p.sc.mark()
+			t1 := p.sc.scan()
+			if t1 == .close_paren_token {
+				t2 := p.sc.scan()
+				lb := p.sc.has_preceding_line_break()
+				p.sc.rewind(m)
+				if t2 == .equals_greater_than_token && !lb {
+					return true
+				}
+				if t2 != .colon_token {
+					p.not_parenthesized_arrow.insert(start_pos)
+					return false
+				}
+			} else if t1 != .dot_dot_dot_token && t1 != .this_keyword && t1 != .open_brace_token
+				&& t1 != .open_bracket_token && !ast.is_modifier_kind(t1) && t1 != .identifier
+				&& !ast.is_contextual_keyword_kind(t1) {
+				p.sc.rewind(m)
+				p.not_parenthesized_arrow.insert(start_pos)
+				return false
+			} else if t1 == .identifier || ast.is_contextual_keyword_kind(t1) {
+				t2 := p.sc.scan()
+				if t2 == .close_paren_token {
+					t3 := p.sc.scan()
+					lb := p.sc.has_preceding_line_break()
+					p.sc.rewind(m)
+					if t3 == .equals_greater_than_token && !lb {
+						return true
+					}
+					if t3 != .colon_token {
+						p.not_parenthesized_arrow.insert(start_pos)
+						return false
+					}
+				} else if t2 != .colon_token && t2 != .comma_token && t2 != .question_token
+					&& t2 != .equals_token {
+					p.sc.rewind(m)
+					p.not_parenthesized_arrow.insert(start_pos)
+					return false
+				} else {
+					p.sc.rewind(m)
+				}
+			} else {
+				p.sc.rewind(m)
+			}
 		}
 		is_arrow := p.look_ahead_bool(fn (mut p Parser) bool {
 			if p.token == .less_than_token {
@@ -1080,9 +1126,6 @@ fn parse_parameter_cb(mut p Parser) mem.NodeId {
 		p.parse_error_at_current_token(18009) // Private identifiers cannot be used as parameters.
 		atom := p.sc.token_atom()
 		p.identifier_count++
-		if atom != mem.empty_atom_id {
-			p.identifiers << atom
-		}
 		p.next_token()
 		p.finish_node(p.factory.new_identifier(atom, npos, npos, ast.nf_none), npos)
 	} else {

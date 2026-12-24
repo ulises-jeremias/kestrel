@@ -27,18 +27,19 @@ pub fn (mut f NodeFactory) set_parent_if_needed(child mem.NodeId, parent mem.Nod
 	}
 }
 
-@[inline]
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) set_list_parents(list_id mem.NodeListId, parent mem.NodeId) {
 	if !f.set_parents || list_id <= mem.empty_node_list_id || parent == mem.nil_node_id {
 		return
 	}
+	f.tree.ensure_mutable()
 	meta := f.tree.list_meta(list_id)
 	start := int(meta.start)
 	end := start + int(meta.len)
 	for i in start .. end {
 		child := f.tree.list_nodes[i]
 		if child != mem.nil_node_id {
-			f.tree.set_parent(child, parent)
+			f.tree.pool.set_parent(child, parent)
 		}
 	}
 }
@@ -97,10 +98,12 @@ pub fn (mut f NodeFactory) alloc_with_class(kind SyntaxKind, cls u8, bits u8, fl
 	return f.tree.alloc_node_with_class(kind, cls, bits, flags, pos, end)
 }
 
+@[inline]
 pub fn (mut f NodeFactory) new_token(kind SyntaxKind, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	return f.alloc(kind, nb_none, flags, pos, end)
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_identifier(atom mem.AtomId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	f.text_count++
 	id := f.alloc(.identifier, nb_none, flags, pos, end)
@@ -108,11 +111,13 @@ pub fn (mut f NodeFactory) new_identifier(atom mem.AtomId, pos i32, end i32, fla
 	return id
 }
 
+@[inline]
 pub fn (mut f NodeFactory) new_identifier_str(name string, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	atom := f.tree.intern_atom(name)
 	return f.new_identifier(atom, pos, end, flags)
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_private_identifier(atom mem.AtomId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	f.text_count++
 	id := f.alloc(.private_identifier, nb_none, flags, pos, end)
@@ -120,6 +125,7 @@ pub fn (mut f NodeFactory) new_private_identifier(atom mem.AtomId, pos i32, end 
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_literal(kind SyntaxKind, text string, tok_flags TokenFlags, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	f.text_count++
 	id := f.alloc(kind, nb_none, flags, pos, end)
@@ -194,6 +200,7 @@ pub fn (mut f NodeFactory) new_type_parameter_declaration(modifiers mem.NodeList
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_parameter_declaration(modifiers mem.NodeListId, dot_dot_dot mem.NodeId, name mem.NodeId, question mem.NodeId, type_node mem.NodeId, initializer mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.parameter, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_modifiers, u32(modifiers))
@@ -211,6 +218,7 @@ pub fn (mut f NodeFactory) new_parameter_declaration(modifiers mem.NodeListId, d
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_block(statements mem.NodeListId, multi_line bool, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	bits := if multi_line { nb_multi_line } else { nb_none }
 	id := f.alloc(.block, bits, flags, pos, end)
@@ -219,6 +227,7 @@ pub fn (mut f NodeFactory) new_block(statements mem.NodeListId, multi_line bool,
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_variable_statement(modifiers mem.NodeListId, decl_list mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.variable_statement, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_modifiers, u32(modifiers))
@@ -228,6 +237,7 @@ pub fn (mut f NodeFactory) new_variable_statement(modifiers mem.NodeListId, decl
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_variable_declaration_list(declarations mem.NodeListId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.variable_declaration_list, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_declarations, u32(declarations))
@@ -235,6 +245,7 @@ pub fn (mut f NodeFactory) new_variable_declaration_list(declarations mem.NodeLi
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_variable_declaration(name mem.NodeId, excl mem.NodeId, type_node mem.NodeId, initializer mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.variable_declaration, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_name, u32(name))
@@ -248,6 +259,7 @@ pub fn (mut f NodeFactory) new_variable_declaration(name mem.NodeId, excl mem.No
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_expression_statement(expr mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.expression_statement, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_expression, u32(expr))
@@ -255,6 +267,7 @@ pub fn (mut f NodeFactory) new_expression_statement(expr mem.NodeId, pos i32, en
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_binary_expression(left mem.NodeId, op_token mem.NodeId, right mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.binary_expression, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_left, u32(left))
@@ -297,6 +310,7 @@ pub fn (mut f NodeFactory) new_conditional_expression(cond mem.NodeId, qtok mem.
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_call_expression(expr mem.NodeId, qdot mem.NodeId, type_args mem.NodeListId, args mem.NodeListId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.call_expression, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_expression, u32(expr))
@@ -321,6 +335,7 @@ pub fn (mut f NodeFactory) new_new_expression(expr mem.NodeId, type_args mem.Nod
 	return id
 }
 
+@[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_property_access_expression(expr mem.NodeId, qdot mem.NodeId, name mem.NodeId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	id := f.alloc(.property_access_expression, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_expression, u32(expr))

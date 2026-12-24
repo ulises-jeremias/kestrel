@@ -603,19 +603,21 @@ fn (mut p Parser) parse_tuple_type() mem.NodeId {
 fn parse_tuple_element_cb(mut p Parser) mem.NodeId {
 	pos := p.node_pos()
 	// Named tuple member: `[...x?: T]` or `[x?: T]` or `[x: T]`
-	is_named := p.look_ahead_bool(fn (mut p Parser) bool {
-		if p.token == .dot_dot_dot_token {
-			p.next_token()
-		}
-		if !p.is_identifier() && !ast.is_keyword_kind(p.token) {
-			return false
-		}
-		nt := p.next_token()
+	m := p.sc.mark()
+	mut tok := p.token
+	if tok == .dot_dot_dot_token {
+		tok = p.sc.scan()
+	}
+	mut is_named := false
+	if tok == .identifier || ast.is_keyword_kind(tok) {
+		nt := p.sc.scan()
 		if nt == .question_token {
-			return p.next_token() == .colon_token
+			is_named = p.sc.scan() == .colon_token
+		} else {
+			is_named = nt == .colon_token
 		}
-		return nt == .colon_token
-	})
+	}
+	p.sc.rewind(m)
 	if is_named {
 		dot_dot_dot := p.parse_optional_token(.dot_dot_dot_token)
 		name := p.parse_identifier_name()
@@ -652,25 +654,25 @@ fn parse_tuple_element_cb(mut p Parser) mem.NodeId {
 }
 
 fn (mut p Parser) is_mapped_type() bool {
-	first := p.peek_token()
-	if first != .plus_token && first != .minus_token && first != .readonly_keyword
-		&& first != .open_bracket_token {
+	m := p.sc.mark()
+	mut tok := p.sc.scan() // skip `{`
+	if tok == .plus_token || tok == .minus_token {
+		ok := p.sc.scan() == .readonly_keyword && p.sc.scan() == .open_bracket_token
+		p.sc.rewind(m)
+		return ok
+	}
+	if tok == .readonly_keyword {
+		tok = p.sc.scan()
+	}
+	if tok != .open_bracket_token {
+		p.sc.rewind(m)
 		return false
 	}
-	return p.look_ahead_bool(fn (mut p Parser) bool {
-		p.next_token() // skip `{`
-		if p.token == .plus_token || p.token == .minus_token {
-			return p.next_token() == .readonly_keyword && p.next_token() == .open_bracket_token
-		}
-		if p.token == .readonly_keyword {
-			p.next_token()
-		}
-		if p.token != .open_bracket_token {
-			return false
-		}
-		p.next_token()
-		return p.is_identifier() && p.next_token() == .in_keyword
-	})
+	t_id := p.sc.scan()
+	is_id := t_id == .identifier || ast.is_contextual_keyword_kind(t_id)
+	t_in := p.sc.scan()
+	p.sc.rewind(m)
+	return is_id && t_in == .in_keyword
 }
 
 fn (mut p Parser) parse_mapped_type() mem.NodeId {
@@ -892,17 +894,19 @@ fn (mut p Parser) is_index_signature() bool {
 	if p.token != .open_bracket_token {
 		return false
 	}
-	return p.look_ahead_bool(fn (mut p Parser) bool {
-		p.next_token()
-		if !p.is_identifier() && !ast.is_modifier_kind(p.token) && p.token != .dot_dot_dot_token {
-			return false
-		}
-		if p.token == .dot_dot_dot_token {
-			return true
-		}
-		nt := p.next_token()
-		return nt == .colon_token || nt == .comma_token || ast.is_modifier_kind(nt)
-	})
+	m := p.sc.mark()
+	t1 := p.sc.scan()
+	if t1 == .dot_dot_dot_token {
+		p.sc.rewind(m)
+		return true
+	}
+	if t1 != .identifier && !ast.is_contextual_keyword_kind(t1) && !ast.is_modifier_kind(t1) {
+		p.sc.rewind(m)
+		return false
+	}
+	t2 := p.sc.scan()
+	p.sc.rewind(m)
+	return t2 == .colon_token || t2 == .comma_token || ast.is_modifier_kind(t2)
 }
 
 fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId) mem.NodeId {
@@ -975,22 +979,43 @@ fn (mut p Parser) is_start_of_function_or_constructor_type() bool {
 		return true
 	}
 	if p.token == .open_paren_token {
-		return p.look_ahead_bool(fn (mut p Parser) bool {
-			p.next_token()
-			if p.token == .close_paren_token || p.token == .dot_dot_dot_token {
+		m := p.sc.mark()
+		t1 := p.sc.scan()
+		if t1 == .close_paren_token || t1 == .dot_dot_dot_token {
+			p.sc.rewind(m)
+			return true
+		}
+		if t1 == .open_brace_token || t1 == .open_bracket_token || ast.is_modifier_kind(t1) {
+			p.sc.rewind(m)
+			return p.look_ahead_bool(fn (mut p Parser) bool {
+				p.next_token()
+				if p.skip_parameter_start() {
+					if p.token == .colon_token || p.token == .comma_token || p.token == .question_token
+						|| p.token == .equals_token {
+						return true
+					}
+					if p.token == .close_paren_token && p.next_token() == .equals_greater_than_token {
+						return true
+					}
+				}
+				return false
+			})
+		}
+		if t1 == .identifier || t1 == .this_keyword || ast.is_keyword_kind(t1) {
+			t2 := p.sc.scan()
+			if t2 == .colon_token || t2 == .comma_token || t2 == .question_token
+				|| t2 == .equals_token {
+				p.sc.rewind(m)
 				return true
 			}
-			if p.skip_parameter_start() {
-				if p.token == .colon_token || p.token == .comma_token || p.token == .question_token
-					|| p.token == .equals_token {
-					return true
-				}
-				if p.token == .close_paren_token && p.next_token() == .equals_greater_than_token {
-					return true
-				}
+			if t2 == .close_paren_token {
+				t3 := p.sc.scan()
+				p.sc.rewind(m)
+				return t3 == .equals_greater_than_token
 			}
-			return false
-		})
+		}
+		p.sc.rewind(m)
+		return false
 	}
 	return false
 }

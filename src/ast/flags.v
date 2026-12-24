@@ -180,6 +180,7 @@ pub const tok_preceding_jsdoc_leading_asterisks = u32(1) << 15
 pub const tok_single_quote = u32(1) << 16
 pub const tok_preceding_jsdoc_with_deprecated = u32(1) << 17
 pub const tok_preceding_jsdoc_with_see_or_link = u32(1) << 18
+pub const tok_has_escape = u32(1) << 19
 
 pub const tok_binary_or_octal_specifier = tok_binary_specifier | tok_octal_specifier
 pub const tok_with_specifier = tok_hex_specifier | tok_binary_or_octal_specifier

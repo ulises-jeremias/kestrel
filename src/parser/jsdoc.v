@@ -20,7 +20,8 @@ fn (mut p Parser) parse_preceding_jsdoc_comments() []mem.NodeId {
 		if cr.kind == .multi_line_comment_trivia {
 			cstart := int(cr.pos)
 			cend := int(cr.end)
-			if cstart + 3 <= cend && p.source_text[cstart..cstart + 3] == '/**'
+			if cstart + 3 <= cend && p.source_text[cstart] == `/`
+				&& p.source_text[cstart + 1] == `*` && p.source_text[cstart + 2] == `*`
 				&& (cstart + 3 == cend || p.source_text[cstart + 3] != `/`) {
 				jsdocs << p.parse_jsdoc_comment(cstart, cend)
 			}

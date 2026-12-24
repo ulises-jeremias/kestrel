@@ -178,7 +178,7 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 		apos := p.node_pos()
 		attr_name := p.parse_jsx_attribute_name()
 		mut init := mem.nil_node_id
-		if p.token == .equals_token {
+		if p.tree.end(attr_name) > p.tree.pos(attr_name) && p.token == .equals_token {
 			p.token = p.sc.scan_jsx_attribute_value()
 			init = match p.token {
 				.string_literal {

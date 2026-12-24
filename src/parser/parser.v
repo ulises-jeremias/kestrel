@@ -71,7 +71,6 @@ pub mut:
 	has_deprecated_tag         bool
 	has_parse_error            bool
 	identifier_count           int
-	identifiers                []mem.AtomId
 	imports                    []mem.NodeId
 	module_augmentations       []mem.NodeId
 	ambient_module_names       []string
@@ -153,13 +152,80 @@ fn (mut s PosSet) insert(pos int) {
 }
 
 @[direct_array_access; inline]
+fn find_byte_range(buf []u8, start int, end_pos int, target u8) int {
+	if start < 0 || start >= end_pos {
+		return -1
+	}
+	lim := if end_pos > buf.len { buf.len } else { end_pos }
+	mut i := start
+	splat := mem.splat_byte(target)
+	for i + 8 <= lim {
+		w := mem.load_u64_le(buf, i)
+		if mem.has_byte(w, splat) {
+			for k in 0 .. 8 {
+				if buf[i + k] == target {
+					return i + k
+				}
+			}
+		}
+		i += 8
+	}
+	for i < lim {
+		if buf[i] == target {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
+fn find_newline_range(buf []u8, start int, end_pos int) int {
+	if start < 0 || start >= end_pos {
+		return -1
+	}
+	lim := if end_pos > buf.len { buf.len } else { end_pos }
+	mut i := start
+	splat_lf := mem.splat_byte(`\n`)
+	splat_cr := mem.splat_byte(`\r`)
+	splat_e2 := mem.splat_byte(0xe2)
+	for i + 8 <= lim {
+		w := mem.load_u64_le(buf, i)
+		if mem.has_byte(w, splat_lf) || mem.has_byte(w, splat_cr) || mem.has_byte(w, splat_e2) {
+			for k in 0 .. 8 {
+				c := buf[i + k]
+				if c == `\n` || c == `\r` {
+					return i + k
+				}
+				if c == 0xe2 && i + k + 2 < lim && buf[i + k + 1] == 0x80
+					&& (buf[i + k + 2] == 0xa8 || buf[i + k + 2] == 0xa9) {
+					return i + k
+				}
+			}
+		}
+		i += 8
+	}
+	for i < lim {
+		c := buf[i]
+		if c == `\n` || c == `\r` {
+			return i
+		}
+		if c == 0xe2 && i + 2 < lim && buf[i + 1] == 0x80
+			&& (buf[i + 2] == 0xa8 || buf[i + 2] == 0xa9) {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
 fn (p &Parser) has_line_break_between(start i32, end i32) bool {
 	if start >= end || int(start) < 0 {
 		return false
 	}
 	lim := if int(end) > p.sc.end { p.sc.end } else { int(end) }
-	nl := mem.find_newline_swar(p.sc.buf, int(start))
-	return nl >= 0 && nl < lim
+	return find_newline_range(p.sc.buf, int(start), lim) >= 0
 }
 
 @[inline]
@@ -195,16 +261,18 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	} else {
 		ast.LanguageVariant.standard
 	}
-	est_words := if source_text.len > 1024 { source_text.len / 2 } else { 512 }
-	est_idents := if source_text.len > 512 { source_text.len / 24 } else { 16 }
+	est_words := if source_text.len > 256 { (source_text.len * 15) >> 4 } else { 192 }
+	est_lists := if source_text.len > 768 { source_text.len / 44 } else { 16 }
+	est_list_nodes := if source_text.len > 768 { source_text.len / 26 } else { 32 }
+	est_texts := if source_text.len > 2048 { 16 } else { 4 }
 	mut p := Parser{
 		sc: scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
-		tree: ast.new_ast_tree(est_words, eff_atoms)
+		tree: ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts,
+			eff_atoms)
 		opts: opts
 		source_text: source_text
 		script_kind: script_kind
 		language_variant: variant
-		identifiers: []mem.AtomId{cap: est_idents}
 		cancel_token: unsafe { cancel }
 	}
 	p.factory = ast.new_node_factory(&p.tree, true)
@@ -303,23 +371,26 @@ fn (p &Parser) in_parsing_context(ctx ParsingContext) bool {
 	return (p.parsing_contexts & (u32(1) << u32(ctx))) != 0
 }
 
-@[inline]
-fn (mut p Parser) check_cancelled_and_depth() bool {
+@[noinline]
+fn (mut p Parser) handle_depth_or_cancel() bool {
 	if !isnil(p.cancel_token) && p.cancel_token.is_cancelled() {
 		p.cancelled = true
-		return true
+		return false
 	}
 	if p.parse_depth >= max_parse_depth {
 		p.parse_error_at_current_token(2859, 'Maximum parse recursion depth exceeded')
-		return true
+		return false
 	}
-	return false
+	p.parse_depth++
+	return true
 }
 
 @[inline]
 fn (mut p Parser) enter_depth() bool {
-	if p.check_cancelled_and_depth() {
-		return false
+	if _unlikely_(p.parse_depth >= max_parse_depth
+		|| ((p.parse_depth & 63) == 0 && !isnil(p.cancel_token)
+		&& p.cancel_token.is_cancelled())) {
+		return p.handle_depth_or_cancel()
 	}
 	p.parse_depth++
 	return true
@@ -406,18 +477,26 @@ fn (mut p Parser) try_parse_node(parse_fn fn (mut Parser) mem.NodeId) mem.NodeId
 
 @[inline]
 fn (mut p Parser) flush_scanner_errors() {
-	if p.sc.state.errors.len > 0 {
-		for err in p.sc.state.errors {
-			p.parse_error_at(err.start, err.length, err.code, ...err.args)
-		}
-		p.sc.state.errors.clear()
+	if _unlikely_(p.sc.state.errors.len > 0) {
+		p.flush_scanner_errors_slow()
 	}
 }
 
+@[noinline]
+fn (mut p Parser) flush_scanner_errors_slow() {
+	for err in p.sc.state.errors {
+		p.parse_error_at(err.start, err.length, err.code, ...err.args)
+	}
+	p.sc.state.errors.clear()
+}
+
+@[inline]
 fn (mut p Parser) next_token() ast.SyntaxKind {
 	p.token = p.sc.scan()
-	p.flush_scanner_errors()
-	if (p.sc.token_flags() & ast.tok_preceding_jsdoc_with_deprecated) != 0 {
+	if _unlikely_(p.sc.state.errors.len > 0) {
+		p.flush_scanner_errors_slow()
+	}
+	if _unlikely_((p.sc.token_flags() & ast.tok_preceding_jsdoc_with_deprecated) != 0) {
 		p.has_deprecated_tag = true
 	}
 	return p.token
@@ -534,6 +613,7 @@ fn (mut p Parser) finish_node_with_end(id mem.NodeId, pos i32, end i32) mem.Node
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
 
+@[noinline]
 fn (mut p Parser) parse_error_at(start int, length int, code u32, args ...string) {
 	p.has_parse_error = true
 	if p.diagnostics.len > 0 && p.diagnostics[p.diagnostics.len - 1].start == i32(start) {
@@ -544,18 +624,21 @@ fn (mut p Parser) parse_error_at(start int, length int, code u32, args ...string
 	p.diagnostics << d
 }
 
+@[noinline]
 fn (mut p Parser) parse_error_at_current_token(code u32, args ...string) {
 	start := p.sc.token_start()
 	len := p.sc.token_end() - start
 	p.parse_error_at(start, if len > 0 { len } else { 0 }, code, ...args)
 }
 
+@[noinline]
 fn (mut p Parser) parse_error_at_position(start int, length int, code u32, args ...string) {
 	p.parse_error_at(start, length, code, ...args)
 }
 
 // ── Token Expectations & Helpers ──────────────────────────────────────────────
 
+@[inline]
 fn (mut p Parser) parse_optional(kind ast.SyntaxKind) bool {
 	if p.token == kind {
 		p.next_token()
@@ -564,6 +647,7 @@ fn (mut p Parser) parse_optional(kind ast.SyntaxKind) bool {
 	return false
 }
 
+@[inline]
 fn (mut p Parser) parse_optional_token(kind ast.SyntaxKind) mem.NodeId {
 	if p.token == kind {
 		return p.parse_token_node()
@@ -571,6 +655,7 @@ fn (mut p Parser) parse_optional_token(kind ast.SyntaxKind) mem.NodeId {
 	return mem.nil_node_id
 }
 
+@[inline]
 fn (mut p Parser) parse_token_node() mem.NodeId {
 	pos := p.node_pos()
 	k := p.token
@@ -586,33 +671,33 @@ fn (mut p Parser) create_missing_node(kind ast.SyntaxKind, report_at_current boo
 	return p.finish_node_with_end(p.factory.new_token(kind, pos, pos, ast.nf_none), pos, pos)
 }
 
-fn (mut p Parser) parse_expected(kind ast.SyntaxKind) bool {
-	if p.token == kind {
-		p.next_token()
-		return true
-	}
+@[noinline]
+fn (mut p Parser) report_expected_token_error(kind ast.SyntaxKind) {
 	tok_str := ast.token_to_string(kind)
 	if tok_str.len > 0 {
 		p.parse_error_at_current_token(1005, tok_str)
 	} else {
 		p.parse_error_at_current_token(1005, '${kind}')
 	}
+}
+
+fn (mut p Parser) parse_expected(kind ast.SyntaxKind) bool {
+	if _likely_(p.token == kind) {
+		p.next_token()
+		return true
+	}
+	p.report_expected_token_error(kind)
 	return false
 }
 
 fn (mut p Parser) parse_expected_matching(kind ast.SyntaxKind, open_kind ast.SyntaxKind, open_pos i32) bool {
-	if p.token == kind {
+	if _likely_(p.token == kind) {
 		p.next_token()
 		return true
 	}
 	_ = open_pos
-	tok_str := ast.token_to_string(kind)
-	open_str := ast.token_to_string(open_kind)
-	if tok_str.len > 0 && open_str.len > 0 {
-		p.parse_error_at_current_token(1005, tok_str)
-	} else {
-		p.parse_error_at_current_token(1005, '${kind}')
-	}
+	_ = open_kind
+	p.report_expected_token_error(kind)
 	return false
 }
 
@@ -644,33 +729,32 @@ fn (mut p Parser) parse_semicolon() bool {
 	return true
 }
 
+@[noinline]
+fn (mut p Parser) parse_missing_identifier(code u32, pos i32) mem.NodeId {
+	p.parse_error_at_current_token(code)
+	id := p.factory.new_identifier(mem.empty_atom_id, pos, pos, ast.nf_none)
+	return p.finish_node_with_end(id, pos, pos)
+}
+
+@[inline]
 fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 	pos := p.node_pos()
-	if p.is_identifier() {
+	if _likely_(p.is_identifier()) {
 		mut atom := p.sc.token_atom()
-		if atom == mem.empty_atom_id {
+		if _unlikely_(atom == mem.empty_atom_id) {
 			atom = p.tree.intern_atom(ast.token_to_string(p.token))
 		}
 		p.identifier_count++
-		if atom != mem.empty_atom_id {
-			p.identifiers << atom
-		}
-		if p.sc.token_equals('arguments') {
+		if _unlikely_(p.sc.token_equals('arguments')) {
 			p.has_arguments_identifier = true
 		}
 		has_ext := p.sc.has_extended_unicode_escape()
 		p.next_token()
-		mut flags := ast.nf_none
-		if has_ext {
-			flags |= ast.nf_identifier_has_extended_unicode_escape
-		}
+		flags := if _unlikely_(has_ext) { ast.nf_identifier_has_extended_unicode_escape } else { ast.nf_none }
 		id := p.factory.new_identifier(atom, pos, pos, flags)
 		return p.finish_node(id, pos)
 	}
-	// If it's a reserved word, still consume or report missing identifier
-	p.parse_error_at_current_token(code)
-	id := p.factory.new_identifier(mem.empty_atom_id, pos, pos, ast.nf_none)
-	return p.finish_node_with_end(id, pos, pos)
+	return p.parse_missing_identifier(code, pos)
 }
 
 @[inline]
@@ -678,22 +762,20 @@ fn (mut p Parser) parse_identifier() mem.NodeId {
 	return p.parse_identifier_with_error(1003) // Identifier expected.
 }
 
+@[inline]
 fn (mut p Parser) parse_identifier_name() mem.NodeId {
 	pos := p.node_pos()
-	if p.token == .identifier || ast.is_keyword_kind(p.token) {
+	if _likely_(p.token == .identifier || ast.is_keyword_kind(p.token)) {
 		mut atom := p.sc.token_atom()
-		if atom == mem.empty_atom_id {
+		if _unlikely_(atom == mem.empty_atom_id) {
 			atom = p.tree.intern_atom(ast.token_to_string(p.token))
 		}
 		p.identifier_count++
-		p.identifiers << atom
 		p.next_token()
 		id := p.factory.new_identifier(atom, pos, pos, ast.nf_none)
 		return p.finish_node(id, pos)
 	}
-	p.parse_error_at_current_token(1003)
-	id := p.factory.new_identifier(mem.empty_atom_id, pos, pos, ast.nf_none)
-	return p.finish_node_with_end(id, pos, pos)
+	return p.parse_missing_identifier(1003, pos)
 }
 
 fn (mut p Parser) parse_private_identifier() mem.NodeId {
@@ -1175,7 +1257,7 @@ fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
 		parse_diagnostics: p.diagnostics
 		js_diagnostics: p.js_diagnostics
 		jsdoc_diagnostics: p.jsdoc_diagnostics
-		identifiers: p.identifiers
+		identifiers: []mem.AtomId{}
 		referenced_files: refs
 		type_reference_directives: type_refs
 		lib_directives: lib_refs
@@ -1392,19 +1474,19 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 		nl := mem.find_newline_swar(buf, slash + 2)
 		line_end := if nl < 0 { n } else { nl }
 		if slash + 2 < line_end && buf[slash + 2] == `/` {
-			lt := mem.find_byte_swar(buf, slash + 3, `<`)
-			if lt >= 0 && lt < line_end {
+			lt := find_byte_range(buf, slash + 3, line_end, `<`)
+			if lt >= 0 {
 				line := text[slash..line_end]
 				if line.contains('<reference') {
-					if path_val := extract_attr(line, 'path') {
+					if path_val := extract_attr_pair(line, 'path="', "path='") {
 						refs << ast.FileReference{
 							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
 							file_name: path_val
 						}
 						has_any = true
-					} else if types_val := extract_attr(line, 'types') {
+					} else if types_val := extract_attr_pair(line, 'types="', "types='") {
 						mut res_mode := ast.ResolutionMode.none
-						if rm := extract_attr(line, 'resolution-mode') {
+						if rm := extract_attr_pair(line, 'resolution-mode="', "resolution-mode='") {
 							if rm == 'require' {
 								res_mode = .commonjs
 							} else if rm == 'import' {
@@ -1417,7 +1499,7 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 							resolution_mode: res_mode
 						}
 						has_any = true
-					} else if lib_val := extract_attr(line, 'lib') {
+					} else if lib_val := extract_attr_pair(line, 'lib="', "lib='") {
 						lib_refs << ast.FileReference{
 							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
 							file_name: lib_val
@@ -1425,15 +1507,16 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 						has_any = true
 					}
 				} else if line.contains('<amd-dependency') {
-					if pval := extract_attr(line, 'path') {
+					if pval := extract_attr_pair(line, 'path="', "path='") {
 						amd_deps << pval
 						has_any = true
 					}
 				}
 			}
 		} else if slash + 2 < line_end {
-			at := mem.find_byte_swar(buf, slash + 2, `@`)
-			if at >= 0 && at < line_end {
+			at := find_byte_range(buf, slash + 2, line_end, `@`)
+			if at >= 0 && at + 4 <= line_end && buf[at + 1] == `t` && buf[at + 2] == `s`
+				&& buf[at + 3] == `-` {
 				line := text[slash..line_end]
 				if line.contains('@ts-check') {
 					check_js = ast.CheckJsDirective{
@@ -1458,15 +1541,13 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 	return refs, type_refs, lib_refs, amd_deps, []ast.Pragma{}, check_js
 }
 
-fn extract_attr(line string, attr string) ?string {
-	key1 := '${attr}="'
+fn extract_attr_pair(line string, key1 string, key2 string) ?string {
 	if idx := line.index(key1) {
 		start := idx + key1.len
 		if end := line.index_after('"', start) {
 			return line[start..end]
 		}
 	}
-	key2 := "${attr}='"
 	if idx := line.index(key2) {
 		start := idx + key2.len
 		if end := line.index_after("'", start) {

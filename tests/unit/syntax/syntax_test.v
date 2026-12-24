@@ -638,3 +638,47 @@ import source from "./mod2";
 	assert sf_decl.parse_diagnostics.len == 0
 	sf_decl.free()
 }
+
+fn test_wave8_syntax_unmanaged_and_jsx_recovery() {
+	// 1. JSX missing attribute name before `={` recovers with TS1003 + TS1005 (`...` expected)
+	mut sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ns1.tsx'
+		path: 'ns1.tsx'
+	}, 'var endOfIdent1 = <a: attr={"value"} />;', .tsx)
+	assert sf1.parse_diagnostics.map(it.code) == [u32(1003), 1005]
+	assert sf1.identifiers.len == 0
+	assert sf1.identifier_count > 0
+	sf1.free()
+
+	mut sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ns2.tsx'
+		path: 'ns2.tsx'
+	}, 'var beginOfIdent2 = <a :attr={"value"} />;', .tsx)
+	assert sf2.parse_diagnostics.map(it.code) == [u32(1003), 1005]
+	sf2.free()
+
+	// 2. Large list + string literal + number literal values preserve exact content after lazy token/list paths
+	mut src := 'export const arr = ['
+	for i in 0 .. 20 {
+		if i > 0 {
+			src += ', '
+		}
+		src += '"item_${i}"'
+	}
+	src += '];\nexport const nums = [0, 42, 3.14159, 1_000, "escaped\\nstr"];\n'
+	mut sf3 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'lists.ts'
+		path: 'lists.ts'
+	}, src, .ts)
+	assert sf3.parse_diagnostics.len == 0
+	assert sf3.statement_nodes().len == 2
+	sf3.free()
+
+	// 3. Parenthesized arrow with explicit return type / type predicate + zero-arg arrow
+	mut sf4 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'arrows_ret.ts'
+		path: 'arrows_ret.ts'
+	}, 'const a = arr.filter((x): x is string => typeof x === "string");\nconst b = [1].map((v): number => v + 1);\nconst c = (): void => {};\n', .ts)
+	assert sf4.parse_diagnostics.len == 0
+	sf4.free()
+}

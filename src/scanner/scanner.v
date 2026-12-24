@@ -65,6 +65,74 @@ fn hash_atom_str(s string) u64 {
 }
 
 @[direct_array_access; inline]
+fn find_byte_range(buf []u8, start int, end_pos int, target u8) int {
+	if start < 0 || start >= end_pos {
+		return -1
+	}
+	lim := if end_pos > buf.len { buf.len } else { end_pos }
+	mut i := start
+	splat := mem.splat_byte(target)
+	for i + 8 <= lim {
+		w := mem.load_u64_le(buf, i)
+		if mem.has_byte(w, splat) {
+			for k in 0 .. 8 {
+				if buf[i + k] == target {
+					return i + k
+				}
+			}
+		}
+		i += 8
+	}
+	for i < lim {
+		if buf[i] == target {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
+fn find_newline_range(buf []u8, start int, end_pos int) int {
+	if start < 0 || start >= end_pos {
+		return -1
+	}
+	lim := if end_pos > buf.len { buf.len } else { end_pos }
+	mut i := start
+	splat_lf := mem.splat_byte(`\n`)
+	splat_cr := mem.splat_byte(`\r`)
+	splat_e2 := mem.splat_byte(0xe2)
+	for i + 8 <= lim {
+		w := mem.load_u64_le(buf, i)
+		if mem.has_byte(w, splat_lf) || mem.has_byte(w, splat_cr) || mem.has_byte(w, splat_e2) {
+			for k in 0 .. 8 {
+				c := buf[i + k]
+				if c == `\n` || c == `\r` {
+					return i + k
+				}
+				if c == 0xe2 && i + k + 2 < lim && buf[i + k + 1] == 0x80
+					&& (buf[i + k + 2] == 0xa8 || buf[i + k + 2] == 0xa9) {
+					return i + k
+				}
+			}
+		}
+		i += 8
+	}
+	for i < lim {
+		c := buf[i]
+		if c == `\n` || c == `\r` {
+			return i
+		}
+		if c == 0xe2 && i + 2 < lim && buf[i + 1] == 0x80
+			&& (buf[i + 2] == 0xa8 || buf[i + 2] == 0xa9) {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
 fn buf_contains_lit(buf []u8, start int, end_pos int, lit string) bool {
 	if lit.len == 0 || end_pos - start < lit.len {
 		return false
@@ -73,8 +141,8 @@ fn buf_contains_lit(buf []u8, start int, end_pos int, lit string) bool {
 	limit := end_pos - lit.len + 1
 	mut cur := start
 	for cur < limit {
-		hit := mem.find_byte_swar(buf, cur, b0)
-		if hit < 0 || hit >= limit {
+		hit := find_byte_range(buf, cur, limit, b0)
+		if hit < 0 {
 			return false
 		}
 		mut matched := true
@@ -277,17 +345,17 @@ pub fn (s &Scanner) token() ast.SyntaxKind {
 	return s.state.token
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) token_start() int {
 	return s.state.token_start
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) token_end() int {
 	return s.state.pos
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) token_full_start() int {
 	return s.state.full_start_pos
 }
@@ -297,17 +365,34 @@ pub fn (s &Scanner) token_value() string {
 	if s.state.token_value.len != 0 {
 		return s.state.token_value
 	}
-	if s.state.pos > s.state.token_start && s.state.pos <= s.end
-		&& (s.state.token == .identifier || ast.is_keyword_kind(s.state.token)) {
-		return s.text[s.state.token_start..s.state.pos]
+	if s.state.pos > s.state.token_start && s.state.pos <= s.end {
+		if s.state.token == .identifier || s.state.token == .numeric_literal
+			|| ast.is_keyword_kind(s.state.token) {
+			return s.text[s.state.token_start..s.state.pos]
+		}
+		if s.state.token == .string_literal
+			&& (s.state.token_flags & (ast.tok_unterminated | ast.tok_has_escape)) == 0 {
+			if s.state.pos - s.state.token_start > 2 {
+				return s.text[s.state.token_start + 1..s.state.pos - 1]
+			}
+			return ''
+		}
 	}
 	return s.state.token_value
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (s &Scanner) token_equals(lit string) bool {
 	if s.state.token_value.len != 0 {
-		return s.state.token_value == lit
+		if s.state.token_value.len != lit.len {
+			return false
+		}
+		for k in 0 .. lit.len {
+			if s.state.token_value[k] != lit[k] {
+				return false
+			}
+		}
+		return true
 	}
 	tok_len := s.state.pos - s.state.token_start
 	if tok_len != lit.len {
@@ -322,12 +407,12 @@ pub fn (s &Scanner) token_equals(lit string) bool {
 	return true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) token_atom() mem.AtomId {
 	return s.state.token_atom
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) token_flags() ast.TokenFlags {
 	return s.state.token_flags
 }
@@ -370,7 +455,7 @@ pub fn (mut s Scanner) peek_next_is_equals_greater_same_line() bool {
 	return false
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (s &Scanner) peek_same_line_first_byte() u8 {
 	mut p := s.state.pos
 	end := s.end
@@ -415,6 +500,7 @@ pub fn (s &Scanner) is_reserved_word() bool {
 	return ast.is_reserved_word_kind(s.state.token)
 }
 
+@[noinline]
 fn (mut s Scanner) err(code u32, start int, length int, args ...string) {
 	s.state.errors << ScannerError{
 		code: code
@@ -427,6 +513,7 @@ fn (mut s Scanner) err(code u32, start int, length int, args ...string) {
 	}
 }
 
+@[noinline]
 fn (mut s Scanner) err_at_cur(code u32, args ...string) {
 	s.err(code, s.state.pos, 0, ...args)
 }
@@ -1231,12 +1318,12 @@ fn (mut s Scanner) scan_multi_line_comment() {
 		}
 		p = hit + 1
 	}
-	if !closed {
+	if _unlikely_(!closed) {
 		s.state.pos = s.end
 		s.err_at_cur(1010) // '*/' expected.
 	}
-	nl := mem.find_newline_swar(s.buf, start)
-	if nl >= 0 && nl < s.state.pos {
+	nl := find_newline_range(s.buf, start, s.state.pos)
+	if nl >= 0 {
 		s.state.token_flags |= ast.tok_preceding_line_break
 	}
 	if is_jsdoc {
@@ -1347,7 +1434,6 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 	}
 	c := s.buf[hit]
 	if c == quote {
-		s.state.token_value = s.text[start..hit]
 		s.state.pos = hit + 1
 		return
 	}
@@ -1363,6 +1449,7 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 
 @[direct_array_access; noinline]
 fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, jsx_attribute bool) {
+	s.state.token_flags |= ast.tok_has_escape
 	mut start := start_pos
 	mut out := []u8{cap: (first_hit - start) + 32}
 	for k in start .. first_hit {
@@ -1877,10 +1964,8 @@ fn (mut s Scanner) scan_number() ast.SyntaxKind {
 		return .big_int_literal
 	}
 
-	raw_num := s.text[start..s.state.pos]
-	if (s.state.token_flags & (ast.tok_contains_separator | ast.tok_contains_leading_zero)) == 0 {
-		s.state.token_value = raw_num
-	} else {
+	if _unlikely_((s.state.token_flags & (ast.tok_contains_separator | ast.tok_contains_leading_zero)) != 0) {
+		raw_num := s.text[start..s.state.pos]
 		clean := raw_num.replace('_', '')
 		s.state.token_value = clean
 	}
