@@ -360,6 +360,13 @@ fn check_klib_v5_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i
 // BEFORE reading or hashing the `lib.*.d.ts` source text; when `skip_text` is true it avoids
 // reading the disk `.d.ts` text altogether and keeps `line_starts` intact from the snapshot.
 pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
+	return s.try_instantiate_fast_ex(lib_name, file_name, path, target, atoms, file_id,
+		want_hash, skip_text, false)
+}
+
+// try_instantiate_fast_ex extends `try_instantiate_fast` with `skip_flows` to omit building
+// control-flow slabs/maps on `.d.ts` lib files when type checking skips them.
+pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
 	if !s.enabled {
 		return none
 	}
@@ -379,7 +386,8 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name 
 			} else {
 				read_file_exact_fast(file_name, st_size) or { return none }
 			}
-			sf, bf := instantiate_snapshot(snap, file_name, path, text, atoms, file_id)
+			sf, bf := instantiate_snapshot_ex(snap, file_name, path, text, atoms, file_id,
+				skip_flows)
 			chash := if want_hash {
 				if snap.content_hash != '' {
 					snap.content_hash
@@ -412,8 +420,8 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name 
 			}
 		}
 		if !s.keep_in_memory {
-			sf, bf, chash_hdr := instantiate_klib_v5_direct(view, file_name, path, text,
-				atoms, file_id) or {
+			sf, bf, chash_hdr := instantiate_klib_v5_direct_ex(view, file_name, path, text,
+				atoms, file_id, skip_flows) or {
 				mp.close()
 				return none
 			}
@@ -443,7 +451,8 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name 
 			s.cache[key] = snap
 		}
 		s.mu.unlock()
-		sf, bf := instantiate_snapshot(snap, file_name, path, text, atoms, file_id)
+		sf, bf := instantiate_snapshot_ex(snap, file_name, path, text, atoms, file_id,
+			skip_flows)
 		chash := if want_hash {
 			if snap.content_hash != '' {
 				snap.content_hash
@@ -1190,10 +1199,31 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 	return pool
 }
 
+@[inline]
+fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
+	c := if cap < 16 {
+		16
+	} else if cap < init_len {
+		init_len
+	} else {
+		cap
+	}
+	ptr := mem.alloc_noscan_raw(uint(c) * uint(sizeof(T)))
+	return unsafe {
+		array{
+			data:         ptr
+			len:          init_len
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data
+		}
+	}
+}
+
 @[direct_array_access]
-fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable, snap_preseeded u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId, fast_preseed bool, snap_syms []SnapSymbolData, flat_decls []mem.NodeId, sym_tables binder.SymbolTablePool, pair_counts [11]u32, pairs_flat []SnapshotPair, snap_flows []SnapFlowNode, flat_ants []mem.FlowId, flat_reds []mem.FlowId, bind_diagnostics []diag.Diagnostic, bf_symbol mem.SymbolId, bf_locals binder.SymbolTableId, bf_global_exports binder.SymbolTableId, ambient_modules []binder.AmbientModuleInfo, pattern_ambient_modules []binder.PatternAmbientModule, bf_module_augmentations []mem.NodeId, module_export_symbols []mem.SymbolId, js_doc_throws []binder.JSDocThrowsInfo, bf_ext_mod_indicator mem.NodeId, bf_cjs_mod_indicator mem.NodeId, has_expando_assignments bool, assignments []binder.AssignmentInfo, private_name_classes []mem.NodeId, symbol_count u32, flow_count u32, unreachable_flow mem.FlowId) &binder.BoundFile {
+fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable, snap_preseeded u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId, fast_preseed bool, snap_syms []SnapSymbolData, flat_decls []mem.NodeId, sym_tables binder.SymbolTablePool, pair_counts [11]u32, pairs_flat []SnapshotPair, snap_flows []SnapFlowNode, flat_ants []mem.FlowId, flat_reds []mem.FlowId, bind_diagnostics []diag.Diagnostic, bf_symbol mem.SymbolId, bf_locals binder.SymbolTableId, bf_global_exports binder.SymbolTableId, ambient_modules []binder.AmbientModuleInfo, pattern_ambient_modules []binder.PatternAmbientModule, bf_module_augmentations []mem.NodeId, module_export_symbols []mem.SymbolId, js_doc_throws []binder.JSDocThrowsInfo, bf_ext_mod_indicator mem.NodeId, bf_cjs_mod_indicator mem.NodeId, has_expando_assignments bool, assignments []binder.AssignmentInfo, private_name_classes []mem.NodeId, symbol_count u32, flow_count u32, unreachable_flow mem.FlowId, skip_flows bool) &binder.BoundFile {
 	decl_arena := if flat_decls.len > 0 {
-		mut da := mem.make_unmanaged_array[mem.NodeId](flat_decls.len, flat_decls.len)
+		mut da := make_unmanaged_array_raw[mem.NodeId](flat_decls.len, flat_decls.len)
 		unsafe {
 			C.memcpy(da.data, flat_decls.data, uint(flat_decls.len) * sizeof(mem.NodeId))
 		}
@@ -1203,7 +1233,7 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 	}
 	has_unmanaged_da := flat_decls.len > 0
 
-	mut syms := mem.make_unmanaged_array[binder.SymbolData](snap_syms.len, snap_syms.len)
+	mut syms := make_unmanaged_array_raw[binder.SymbolData](snap_syms.len, snap_syms.len)
 	for i, sym in snap_syms {
 		mapped_atom := remap_snap_atom(sym.name_atom, snap_preseeded, dyn_remap, pre_remap,
 			fast_preseed)
@@ -1225,51 +1255,55 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		}
 	}
 
-	total_lb := flat_ants.len + flat_reds.len
-	mut flows := mem.make_unmanaged_array[binder.FlowNode](snap_flows.len, snap_flows.len)
-	mut list_buf := if total_lb > 0 {
-		mem.make_unmanaged_array[mem.FlowId](total_lb, 0)
-	} else {
-		[]mem.FlowId{}
-	}
-	mut lb_cursor := 0
-	for i, fl in snap_flows {
-		mut l_start := u32(0)
-		mut l_len := u16(0)
-		if fl.red_len > 0 {
-			l_start = u32(lb_cursor)
-			l_len = u16(fl.red_len)
-			unsafe {
-				C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], &flat_reds[fl.red_off],
-					uint(fl.red_len) * sizeof(mem.FlowId))
-			}
-			lb_cursor += int(fl.red_len)
-		} else if fl.ant_len > 0 {
-			l_start = u32(lb_cursor)
-			l_len = u16(fl.ant_len)
-			unsafe {
-				C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], &flat_ants[fl.ant_off],
-					uint(fl.ant_len) * sizeof(mem.FlowId))
-			}
-			lb_cursor += int(fl.ant_len)
+	mut flows := []binder.FlowNode{}
+	mut list_buf := []mem.FlowId{}
+	if !skip_flows && snap_flows.len > 0 {
+		total_lb := flat_ants.len + flat_reds.len
+		flows = make_unmanaged_array_raw[binder.FlowNode](snap_flows.len, snap_flows.len)
+		list_buf = if total_lb > 0 {
+			make_unmanaged_array_raw[mem.FlowId](total_lb, 0)
+		} else {
+			[]mem.FlowId{}
 		}
-		flows[i] = binder.FlowNode{
-			flags:            fl.flags
-			node:             fl.node
-			flow_container:   fl.flow_container
-			antecedent:       fl.antecedent
-			switch_statement: fl.switch_statement
-			clause_start:     fl.clause_start
-			clause_end:       fl.clause_end
-			reduce_target:    fl.reduce_target
-			list_start:       l_start
-			list_len:         l_len
-			list_cap:         l_len
+		mut lb_cursor := 0
+		for i, fl in snap_flows {
+			mut l_start := u32(0)
+			mut l_len := u16(0)
+			if fl.red_len > 0 {
+				l_start = u32(lb_cursor)
+				l_len = u16(fl.red_len)
+				unsafe {
+					C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], &flat_reds[fl.red_off],
+						uint(fl.red_len) * sizeof(mem.FlowId))
+				}
+				lb_cursor += int(fl.red_len)
+			} else if fl.ant_len > 0 {
+				l_start = u32(lb_cursor)
+				l_len = u16(fl.ant_len)
+				unsafe {
+					C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], &flat_ants[fl.ant_off],
+						uint(fl.ant_len) * sizeof(mem.FlowId))
+				}
+				lb_cursor += int(fl.ant_len)
+			}
+			flows[i] = binder.FlowNode{
+				flags:            fl.flags
+				node:             fl.node
+				flow_container:   fl.flow_container
+				antecedent:       fl.antecedent
+				switch_statement: fl.switch_statement
+				clause_start:     fl.clause_start
+				clause_end:       fl.clause_end
+				reduce_target:    fl.reduce_target
+				list_start:       l_start
+				list_len:         l_len
+				list_cap:         l_len
+			}
 		}
-	}
-	if total_lb > 0 {
-		unsafe {
-			list_buf.len = lb_cursor
+		if total_lb > 0 {
+			unsafe {
+				list_buf.len = lb_cursor
+			}
 		}
 	}
 
@@ -1286,7 +1320,7 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		flows:                      binder.FlowPool{
 			nodes:     flows
 			list_buf:  list_buf
-			unmanaged: true
+			unmanaged: !skip_flows && snap_flows.len > 0
 		}
 		bind_diagnostics:           bind_diagnostics
 		symbol:                     bf_symbol
@@ -1306,7 +1340,7 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		lazy_init_mask:             binder.bf_lazy_sentinel
 		symbol_count:               symbol_count
 		flow_count:                 flow_count
-		unreachable_flow:           unreachable_flow
+		unreachable_flow:           if skip_flows { mem.nil_flow_id } else { unreachable_flow }
 	}
 
 	mut p_off := 0
@@ -1330,22 +1364,22 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		bf.lazy_init_mask |= binder.bf_map_next_container
 	}
 	p_off += int(pair_counts[3])
-	if pair_counts[4] > 0 {
+	if !skip_flows && pair_counts[4] > 0 {
 		bf.u_flow = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[4]))
 		bf.lazy_init_mask |= binder.bf_map_flow
 	}
 	p_off += int(pair_counts[4])
-	if pair_counts[5] > 0 {
+	if !skip_flows && pair_counts[5] > 0 {
 		bf.u_end_flow = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[5]))
 		bf.lazy_init_mask |= binder.bf_map_end_flow
 	}
 	p_off += int(pair_counts[5])
-	if pair_counts[6] > 0 {
+	if !skip_flows && pair_counts[6] > 0 {
 		bf.u_ret_flow = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[6]))
 		bf.lazy_init_mask |= binder.bf_map_return_flow
 	}
 	p_off += int(pair_counts[6])
-	if pair_counts[7] > 0 {
+	if !skip_flows && pair_counts[7] > 0 {
 		bf.u_fall_flow = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[7]))
 		bf.lazy_init_mask |= binder.bf_map_fallthrough_flow
 	}
@@ -1367,8 +1401,12 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 	return bf
 }
 
-@[direct_array_access]
 fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId) (&ast.SourceFileData, &binder.BoundFile) {
+	return instantiate_snapshot_ex(snap, file_name, path, text, atoms, file_id, false)
+}
+
+@[direct_array_access]
+fn instantiate_snapshot_ex(snap &LibSnapshot, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool) (&ast.SourceFileData, &binder.BoundFile) {
 	mut eff_atoms := if isnil(atoms) { mem.new_preseeded_atom_table() } else { unsafe { atoms } }
 	snap_pre := snap.preseeded_count
 	fast_preseed := snap_pre == 0 || (eff_atoms.is_preseeded()
@@ -1385,7 +1423,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 	}
 	scount := int(snap.str_count)
 	mut dyn_remap := if scount > 0 {
-		mem.make_unmanaged_array[mem.AtomId](scount, scount)
+		make_unmanaged_array_raw[mem.AtomId](scount, scount)
 	} else {
 		[]mem.AtomId{}
 	}
@@ -1404,12 +1442,14 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 				unsafe {
 					dyn_remap[i] = eff_atoms.intern_ptr_with_hash(blob_ptr + s0, slen, snap.str_hashes[i])
 				}
+			} else {
+				dyn_remap[i] = mem.empty_atom_id
 			}
 		}
 	}
 
 	mut words := if snap.pool_words.len > 0 {
-		mem.make_unmanaged_array[u32](snap.pool_words.len, snap.pool_words.len)
+		make_unmanaged_array_raw[u32](snap.pool_words.len, snap.pool_words.len)
 	} else {
 		mem.make_unmanaged_array[u32](16, mem.node_header_words)
 	}
@@ -1429,13 +1469,21 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		}
 	}
 
-	lmetas := mem.make_unmanaged_array[ast.NodeListMeta](snap.list_metas.len, snap.list_metas.len)
+	lmetas := if snap.list_metas.len > 0 {
+		make_unmanaged_array_raw[ast.NodeListMeta](snap.list_metas.len, snap.list_metas.len)
+	} else {
+		mem.make_unmanaged_array[ast.NodeListMeta](0, 0)
+	}
 	if snap.list_metas.len > 0 {
 		unsafe {
 			C.memcpy(lmetas.data, snap.list_metas.data, uint(snap.list_metas.len) * sizeof(ast.NodeListMeta))
 		}
 	}
-	mut lnodes := mem.make_unmanaged_array[mem.NodeId](snap.list_nodes.len, snap.list_nodes.len)
+	mut lnodes := if snap.list_nodes.len > 0 {
+		make_unmanaged_array_raw[mem.NodeId](snap.list_nodes.len, snap.list_nodes.len)
+	} else {
+		mem.make_unmanaged_array[mem.NodeId](0, 0)
+	}
 	if snap.list_nodes.len > 0 {
 		unsafe {
 			C.memcpy(lnodes.data, snap.list_nodes.data, uint(snap.list_nodes.len) * sizeof(mem.NodeId))
@@ -1488,6 +1536,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		has_enum_declaration:       snap.has_enum_declaration
 		export_statements:          snap.export_statements
 		has_arguments_identifier:   snap.has_arguments_identifier
+		text_len_cached:            u32(snap.text_len)
 		tree:                       ast.AstTree{
 			pool:            mem.NodeSlabPool{
 				words:     words
@@ -1523,13 +1572,18 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		} else {
 			[]binder.AssignmentInfo{}
 		}, clone_u32_if_nonempty(snap.private_name_classes), snap.symbol_count, snap.flow_count,
-		snap.unreachable_flow)
+		snap.unreachable_flow, skip_flows)
 
 	return sf, bf
 }
 
-@[direct_array_access]
 fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId) !(&ast.SourceFileData, &binder.BoundFile, string) {
+	return instantiate_klib_v5_direct_ex(data, file_name, path, text, atoms, file_id,
+		false)
+}
+
+@[direct_array_access]
+fn instantiate_klib_v5_direct_ex(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool) !(&ast.SourceFileData, &binder.BoundFile, string) {
 	mut r := BinReader{
 		data: data
 	}
@@ -1551,7 +1605,7 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 	_ = r.u64()! // src_size
 	_ = r.u64()! // src_mtime_sec
 	_ = r.u64()! // src_mtime_ns
-	_ = r.u64()! // text_len
+	hdr_text_len := r.u64()!
 	_ = r.u64()! // hash0
 	_ = r.u64()! // hash1
 	snap_pre := r.u32()!
@@ -1581,7 +1635,7 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 		}
 	}
 	mut dyn_remap := if str_count > 0 {
-		mem.make_unmanaged_array[mem.AtomId](str_count, str_count)
+		make_unmanaged_array_raw[mem.AtomId](str_count, str_count)
 	} else {
 		[]mem.AtomId{}
 	}
@@ -1600,6 +1654,8 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 				unsafe {
 					dyn_remap[i] = eff_atoms.intern_ptr_with_hash(blob_ptr + s0, slen, hashes_slice[i])
 				}
+			} else {
+				dyn_remap[i] = mem.empty_atom_id
 			}
 		}
 	}
@@ -1611,7 +1667,7 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 	r.pos += pre_ident_n * 4
 	pool_words_view := r.u32_view_len()!
 	mut words := if pool_words_view.len > 0 {
-		mem.make_unmanaged_array[u32](pool_words_view.len, pool_words_view.len)
+		make_unmanaged_array_raw[u32](pool_words_view.len, pool_words_view.len)
 	} else {
 		mem.make_unmanaged_array[u32](16, mem.node_header_words)
 	}
@@ -1655,7 +1711,11 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 	lmn := int(r.u32()!)
 	lm_bytes := lmn * int(sizeof(ast.NodeListMeta))
 	r.need(lm_bytes)!
-	mut lmetas := mem.make_unmanaged_array[ast.NodeListMeta](lmn, lmn)
+	mut lmetas := if lmn > 0 {
+		make_unmanaged_array_raw[ast.NodeListMeta](lmn, lmn)
+	} else {
+		mem.make_unmanaged_array[ast.NodeListMeta](0, 0)
+	}
 	if lm_bytes > 0 {
 		unsafe {
 			C.memcpy(lmetas.data, &data[r.pos], uint(lm_bytes))
@@ -1664,7 +1724,11 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 	}
 
 	ln_view := r.u32_view_len()!
-	mut lnodes := mem.make_unmanaged_array[mem.NodeId](ln_view.len, ln_view.len)
+	mut lnodes := if ln_view.len > 0 {
+		make_unmanaged_array_raw[mem.NodeId](ln_view.len, ln_view.len)
+	} else {
+		mem.make_unmanaged_array[mem.NodeId](0, 0)
+	}
 	if ln_view.len > 0 {
 		unsafe {
 			C.memcpy(lnodes.data, ln_view.data, uint(ln_view.len) * 4)
@@ -1802,6 +1866,7 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 		has_enum_declaration:       has_enum_declaration
 		export_statements:          export_statements
 		has_arguments_identifier:   has_arguments_identifier
+		text_len_cached:            u32(hdr_text_len)
 		tree:                       ast.AstTree{
 			pool:            mem.NodeSlabPool{
 				words:     words
@@ -1864,20 +1929,34 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 	fl_n := int(r.u32()!)
 	fl_bytes := fl_n * int(sizeof(SnapFlowNode))
 	r.need(fl_bytes)!
-	fl_arr := unsafe {
-		array{
-			data:         &data[r.pos]
-			len:          fl_n
-			cap:          fl_n
-			element_size: int(sizeof(SnapFlowNode))
-			flags:        .nofree
+	mut flows_view := []SnapFlowNode{}
+	if !skip_flows && fl_n > 0 {
+		fl_arr := unsafe {
+			array{
+				data:         &data[r.pos]
+				len:          fl_n
+				cap:          fl_n
+				element_size: int(sizeof(SnapFlowNode))
+				flags:        .nofree
+			}
 		}
+		flows_view = *unsafe { &[]SnapFlowNode(&fl_arr) }
 	}
-	flows_view := *unsafe { &[]SnapFlowNode(&fl_arr) }
 	r.pos += fl_bytes
 
-	flat_ants := r.u32_view_len()!
-	flat_reds := r.u32_view_len()!
+	mut flat_ants := []mem.FlowId{}
+	mut flat_reds := []mem.FlowId{}
+	if skip_flows {
+		ants_n := int(r.u32()!)
+		r.need(ants_n * 4)!
+		r.pos += ants_n * 4
+		reds_n := int(r.u32()!)
+		r.need(reds_n * 4)!
+		r.pos += reds_n * 4
+	} else {
+		flat_ants = r.u32_view_len()!
+		flat_reds = r.u32_view_len()!
+	}
 	bind_diagnostics := r.diags_with_file(file_id, file_name)!
 	bf_symbol := r.u32()!
 	bf_locals := binder.SymbolTableId(r.u32()!)
@@ -1940,7 +2019,8 @@ fn instantiate_klib_v5_direct(data []u8, file_name string, path string, text str
 		flat_ants, flat_reds, bind_diagnostics, bf_symbol, bf_locals, bf_global_exports,
 		ambient_modules, pattern_ambient_modules, bf_module_augmentations, module_export_symbols,
 		js_doc_throws, bf_ext_mod_indicator, bf_cjs_mod_indicator, has_expando_assignments,
-		assignments, private_name_classes, symbol_count, flow_count, unreachable_flow)
+		assignments, private_name_classes, symbol_count, flow_count, unreachable_flow,
+		skip_flows)
 
 	return sf, bf, content_hash
 }

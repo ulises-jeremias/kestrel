@@ -12,7 +12,6 @@ import os
 import parser
 import runtime
 import sync
-import sync.stdatomic
 import time
 import x.json2
 
@@ -800,8 +799,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	mut total_mode_ns := u64(0)
 	mut total_imp_ns := u64(0)
 	mut total_extra_ns := u64(0)
-	mut wave_cnt := 0
-	mut wave := initial_queue
+	wave_cnt := 1
 	t_roots_done := time.sys_mono_now()
 
 	if trace {
@@ -811,49 +809,21 @@ pub fn create_program(opts ProgramOptions) &Program {
 	is_inc := prog.options.is_incremental()
 	is_os_fs := (dir_cache != unsafe { nil } && dir_cache.is_os_fs) || eff_fs is fs.OsFS
 	dedup_pkgs := !prog.options.deduplicate_packages.is_false()
-	mut worker_pool := new_program_worker_pool(workers, eff_fs, atoms, prog.options, target_int,
-		eff_lib_cache, opts.file_cache, prog.resolver, &res_mode_cache, lib_dir, case_sensitive,
-		allow_js, is_inc, explain, is_os_fs, prog.cancel)
-	for wave.len > 0 {
-		wave_cnt++
-		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
-			prog.cancelled = true
-			break
-		}
-		if trace {
-			eprintln('[TRACE wave ${wave_cnt}] start len=${wave.len}')
-		}
-		wave_t0 := time.sys_mono_now()
-		results := worker_pool.run_wave(mut wave)
-		wave_elapsed := time.sys_mono_now() - wave_t0
-
-		mut wave_parse_sum := u64(0)
-		mut wave_bind_sum := u64(0)
-		mut wave_res_sum := u64(0)
-		for r in results {
-			wave_parse_sum += r.parse_ns
-			wave_bind_sum += r.bind_ns
-			wave_res_sum += r.resolve_ns
-			total_read_ns += r.read_ns
-			total_snap_ns += r.snap_ns
-			total_mode_ns += r.mode_ns
-			total_imp_ns += r.imp_ns
-			total_extra_ns += r.extra_ns
-		}
-		total_work := wave_parse_sum + wave_bind_sum + wave_res_sum
-		if total_work > 0 {
-			p_share := u64(f64(wave_elapsed) * (f64(wave_parse_sum) / f64(total_work)))
-			b_share := u64(f64(wave_elapsed) * (f64(wave_bind_sum) / f64(total_work)))
-			r_share := u64(f64(wave_elapsed) * (f64(wave_res_sum) / f64(total_work)))
-			total_parse_ns += p_share
-			total_bind_ns += b_share
-			total_res_ns += r_share
-		} else {
-			total_parse_ns += wave_elapsed
-		}
-
-		mut next_wave := []PendingFileJob{cap: wave.len * 2}
-		for r in results {
+	if workers <= 1 || initial_queue.len == 0 {
+		mut queue := initial_queue.clone()
+		mut q_head := 0
+		mut local_res := WorkerModResCache{}
+		for q_head < queue.len {
+			if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
+				prog.cancelled = true
+				break
+			}
+			job := queue[q_head]
+			q_head++
+			mut r := ParsedFileJobResult{}
+			process_single_file_job(job, eff_fs, atoms, prog.options, target_int, eff_lib_cache,
+				opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, lib_dir,
+				case_sensitive, allow_js, is_inc, explain, is_os_fs, prog.cancel, mut r)
 			p_idx := parsed_pool.len
 			parsed_pool << r
 			seen_pool[r.job.canon_path] = p_idx
@@ -861,21 +831,53 @@ pub fn create_program(opts ProgramOptions) &Program {
 				for rr in r.next_refs {
 					if rr.job.canon_path !in seen_pool {
 						seen_pool[rr.job.canon_path] = -1
-						next_wave << rr.job
+						queue << rr.job
 					}
 				}
 			}
 		}
-
-		unsafe {
-			wave = next_wave
+		local_res.free()
+	} else {
+		mut worker_pool := new_program_worker_pool(workers, eff_fs, atoms, prog.options,
+			target_int, eff_lib_cache, opts.file_cache, prog.resolver, &res_mode_cache,
+			lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs, prog.cancel,
+			initial_queue, seen_pool, parsed_pool)
+		worker_pool.run()
+		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
+			prog.cancelled = true
 		}
+		parsed_pool = worker_pool.parsed_pool
+		seen_pool = worker_pool.seen_pool
+		worker_pool.close()
 	}
-	worker_pool.close()
 	res_mode_cache.free()
 
-	// Deterministic post-order DFS collection + PackageId deduplication (matching TS7 filesParser.getProcessedFiles)
 	t_bfs_done := time.sys_mono_now()
+	bfs_elapsed := u64(t_bfs_done - t_roots_done)
+	mut sum_parse := u64(0)
+	mut sum_bind := u64(0)
+	mut sum_res := u64(0)
+	for r in parsed_pool {
+		sum_parse += r.parse_ns
+		sum_bind += r.bind_ns
+		sum_res += r.resolve_ns
+		total_read_ns += r.read_ns
+		total_snap_ns += r.snap_ns
+		total_mode_ns += r.mode_ns
+		total_imp_ns += r.imp_ns
+		total_extra_ns += r.extra_ns
+	}
+	total_work := sum_parse + sum_bind + sum_res
+	if total_work > 0 {
+		total_parse_ns = u64(f64(bfs_elapsed) * (f64(sum_parse) / f64(total_work)))
+		total_bind_ns = u64(f64(bfs_elapsed) * (f64(sum_bind) / f64(total_work)))
+		total_res_ns = u64(f64(bfs_elapsed) * (f64(sum_res) / f64(total_work)))
+	} else {
+		total_parse_ns = bfs_elapsed
+	}
+	_ = wave_cnt
+
+	// Deterministic post-order DFS collection + PackageId deduplication (matching TS7 filesParser.getProcessedFiles)
 	mut dfs_state := DfsCollectState{
 		visited_pool: []bool{len: parsed_pool.len}
 	}
@@ -1217,18 +1219,22 @@ struct ProgramWorkerPool {
 	is_os_fs       bool
 	cancel         &mem.CancelToken = unsafe { nil }
 mut:
-	work_sem         &sync.Semaphore = unsafe { nil }
-	done_sem         &sync.Semaphore = unsafe { nil }
-	next_idx         u64
-	wave_batch       int = 1
-	wave_jobs        []PendingFileJob
-	wave_results     []ParsedFileJobResult
-	shutdown         bool
+	queue_mu         sync.Mutex
+	wake_sem         &sync.Semaphore = unsafe { nil }
+	queue            []PendingFileJob
+	q_head           int
+	in_flight        int
+	idle_waiters     int
+	bfs_done         bool
+	seen_pool        map[string]int
+	parsed_pool      []ParsedFileJobResult
 	threads          []thread
 	single_res_cache WorkerModResCache
 }
 
-fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, cancel &mem.CancelToken) &ProgramWorkerPool {
+fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, cancel &mem.CancelToken, initial_queue []PendingFileJob, seen_pool map[string]int, parsed_pool []ParsedFileJobResult) &ProgramWorkerPool {
+	mut queue := []PendingFileJob{cap: initial_queue.len * 6 + 64}
+	queue << initial_queue
 	mut pool := &ProgramWorkerPool{
 		workers:        workers
 		fsys:           fsys
@@ -1246,118 +1252,160 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 		explain_files:  explain_files
 		is_os_fs:       is_os_fs
 		cancel:         unsafe { cancel }
-	}
-	if workers > 1 {
-		pool.work_sem = sync.new_semaphore()
-		pool.done_sem = sync.new_semaphore()
-		extra := workers - 1
-		pool.threads = []thread{cap: extra}
-		for _ in 0 .. extra {
-			pool.threads << spawn fn (mut p ProgramWorkerPool) {
-				mut local_res := WorkerModResCache{}
-				for {
-					p.work_sem.wait()
-					if p.shutdown {
-						break
-					}
-					p.drain_wave_jobs(mut local_res)
-					p.done_sem.post()
-				}
-				local_res.free()
-			}(mut pool)
-		}
+		wake_sem:       sync.new_semaphore()
+		queue:          queue
+		seen_pool:      seen_pool
+		parsed_pool:    parsed_pool
 	}
 	return pool
 }
 
-fn (mut p ProgramWorkerPool) drain_wave_jobs(mut local_res WorkerModResCache) {
-	n := p.wave_jobs.len
-	batch := p.wave_batch
+fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
+	mut local_jobs := []PendingFileJob{cap: 16}
+	mut batch_results := []ParsedFileJobResult{cap: 16}
 	for {
 		if !isnil(p.cancel) && p.cancel.is_cancelled() {
+			p.queue_mu.lock()
+			p.bfs_done = true
+			w := p.idle_waiters
+			p.idle_waiters = 0
+			p.queue_mu.unlock()
+			for _ in 0 .. w {
+				p.wake_sem.post()
+			}
 			break
 		}
-		start := int(stdatomic.fetch_add_u64(&p.next_idx, u64(batch)))
-		if start >= n {
+
+		local_jobs.clear()
+		mut should_wait := false
+		p.queue_mu.lock()
+		if p.bfs_done {
+			p.queue_mu.unlock()
 			break
 		}
-		mut end := start + batch
-		if end > n {
-			end = n
+		avail := p.queue.len - p.q_head
+		if avail > 0 {
+			batch := if p.queue[p.q_head].is_lib {
+				1
+			} else if avail > 256 {
+				16
+			} else if avail > 64 {
+				8
+			} else if avail > 16 {
+				4
+			} else {
+				1
+			}
+			end := if p.q_head + batch < p.queue.len { p.q_head + batch } else { p.queue.len }
+			for idx in p.q_head .. end {
+				local_jobs << p.queue[idx]
+			}
+			p.q_head = end
+			p.in_flight += local_jobs.len
+		} else if p.in_flight == 0 {
+			p.bfs_done = true
+			w := p.idle_waiters
+			p.idle_waiters = 0
+			p.queue_mu.unlock()
+			for _ in 0 .. w {
+				p.wake_sem.post()
+			}
+			break
+		} else {
+			p.idle_waiters++
+			should_wait = true
 		}
-		for idx in start .. end {
-			process_single_file_job(p.wave_jobs[idx], p.fsys, p.atoms, p.opts, p.target,
+		p.queue_mu.unlock()
+
+		if should_wait {
+			p.wake_sem.wait()
+			continue
+		}
+
+		bcount := local_jobs.len
+		batch_results.clear()
+		for i in 0 .. bcount {
+			batch_results << ParsedFileJobResult{}
+			process_single_file_job(local_jobs[i], p.fsys, p.atoms, p.opts, p.target,
 				p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache, mut local_res,
 				p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files,
-				p.is_os_fs, p.cancel, mut p.wave_results[idx])
+				p.is_os_fs, p.cancel, mut batch_results[i])
+		}
+
+		p.queue_mu.lock()
+		for i in 0 .. bcount {
+			r := batch_results[i]
+			p_idx := p.parsed_pool.len
+			p.parsed_pool << r
+			p.seen_pool[r.job.canon_path] = p_idx
+			if r.ok {
+				push_start := p.queue.len
+				for rr in r.next_refs {
+					if rr.job.canon_path !in p.seen_pool {
+						p.seen_pool[rr.job.canon_path] = -1
+						p.queue << rr.job
+					}
+				}
+				// Schedule lib.dom*.d.ts immediately at front of unclaimed queue so it never stalls the tail
+				if r.job.is_lib && p.queue.len - push_start > 4 {
+					mut q_front := p.q_head
+					for qi in push_start .. p.queue.len {
+						if p.queue[qi].lib_base.starts_with('lib.dom') && q_front < p.queue.len {
+							if qi != q_front {
+								tmp := p.queue[q_front]
+								p.queue[q_front] = p.queue[qi]
+								p.queue[qi] = tmp
+							}
+							q_front++
+						}
+					}
+				}
+			}
+		}
+		p.in_flight -= bcount
+		new_avail := p.queue.len - p.q_head
+		mut to_wake := 0
+		if new_avail > 0 && p.idle_waiters > 0 {
+			to_wake = if new_avail < p.idle_waiters { new_avail } else { p.idle_waiters }
+			p.idle_waiters -= to_wake
+		} else if new_avail == 0 && p.in_flight == 0 {
+			p.bfs_done = true
+			to_wake = p.idle_waiters
+			p.idle_waiters = 0
+		}
+		p.queue_mu.unlock()
+		for _ in 0 .. to_wake {
+			p.wake_sem.post()
 		}
 	}
 }
 
-fn (mut p ProgramWorkerPool) run_wave(mut jobs []PendingFileJob) []ParsedFileJobResult {
-	mut results := []ParsedFileJobResult{len: jobs.len}
-	if p.workers <= 1 || jobs.len <= 1 || p.threads.len == 0
-		|| (jobs.len == 2 && !jobs[0].is_lib && !jobs[1].is_lib) {
-		for i, job in jobs {
-			if !isnil(p.cancel) && p.cancel.is_cancelled() {
-				break
-			}
-			process_single_file_job(job, p.fsys, p.atoms, p.opts, p.target, p.lib_cache,
-				p.file_cache, p.resolver, p.res_mode_cache, mut p.single_res_cache, p.lib_dir,
-				p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files, p.is_os_fs,
-				p.cancel, mut results[i])
-		}
-		return results
-	}
-	// Schedule largest default lib (lib.dom*.d.ts) at the head of lib waves so no straggler stalls barrier
-	if jobs.len > 4 && jobs[0].is_lib {
-		mut front := 0
-		for i in 1 .. jobs.len {
-			if jobs[i].lib_base.starts_with('lib.dom') {
-				if i != front {
-					tmp := jobs[front]
-					jobs[front] = jobs[i]
-					jobs[i] = tmp
-				}
-				front++
-			}
+fn (mut p ProgramWorkerPool) run() {
+	if p.workers > 1 && p.queue.len > 1 {
+		extra := p.workers - 1
+		p.threads = []thread{cap: extra}
+		for _ in 0 .. extra {
+			p.threads << spawn fn (mut pool ProgramWorkerPool) {
+				mut local_res := WorkerModResCache{}
+				pool.drain_bfs_queue(mut local_res)
+				local_res.free()
+			}(mut p)
 		}
 	}
-	p.wave_jobs = jobs
-	p.wave_results = results
-	p.wave_batch = if jobs[0].is_lib {
-		1
-	} else if jobs.len > 256 {
-		16
-	} else if jobs.len > 64 {
-		8
-	} else if jobs.len > 16 {
-		4
-	} else {
-		1
+	p.drain_bfs_queue(mut p.single_res_cache)
+	for th in p.threads {
+		th.wait()
 	}
-	stdatomic.store_u64(&p.next_idx, 0)
-	active := if jobs.len - 1 < p.threads.len { jobs.len - 1 } else { p.threads.len }
-	for _ in 0 .. active {
-		p.work_sem.post()
-	}
-	p.drain_wave_jobs(mut p.single_res_cache)
-	for _ in 0 .. active {
-		p.done_sem.wait()
-	}
-	return p.wave_results
+	p.threads.clear()
 }
 
 fn (mut p ProgramWorkerPool) close() {
-	if p.threads.len > 0 {
-		p.shutdown = true
-		for _ in 0 .. p.threads.len {
-			p.work_sem.post()
-		}
-		for th in p.threads {
-			th.wait()
-		}
-		p.threads.clear()
+	for th in p.threads {
+		th.wait()
+	}
+	p.threads.clear()
+	unsafe {
+		p.queue.free()
 	}
 	p.single_res_cache.free()
 }
@@ -1871,8 +1919,10 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 		skip_lib_text := !compute_hash && (opts.list_files_only.is_true() || opts.no_check.is_true()
 			|| (opts.no_emit.is_true() && opts.skip_lib_check.is_true()))
 			&& fs.is_declaration_file_name(job.file_name)
-		if sf_snap, bf_snap, _, chash := lc.try_instantiate_fast(job.lib_base, job.file_name,
-			job.canon_path, target, atoms, 0, compute_hash, skip_lib_text) {
+		skip_lib_flows := opts.list_files_only.is_true() || opts.no_check.is_true()
+			|| opts.skip_lib_check.is_true() || opts.skip_default_lib_check.is_true()
+		if sf_snap, bf_snap, _, chash := lc.try_instantiate_fast_ex(job.lib_base, job.file_name,
+			job.canon_path, target, atoms, 0, compute_hash, skip_lib_text, skip_lib_flows) {
 			res.ok = true
 			res.sf = sf_snap
 			res.bf = bf_snap
@@ -2361,20 +2411,84 @@ fn (mut p Program) validate_composite_file_list(incoming_by_dst &map[u32][]Incom
 	}
 }
 
-fn release_dts_text_safely(mut sf ast.SourceFileData) {
+@[inline]
+fn clone_if_sliced_into(s string, base u64, end u64) string {
+	if s == '' {
+		return s
+	}
+	p := u64(s.str)
+	if p >= base && p < end {
+		return s.clone()
+	}
+	return s
+}
+
+fn release_dts_text_safely(mut sf ast.SourceFileData, bf &binder.BoundFile) {
 	if sf.text.len == 0 || sf.file_name.contains('__kestrel_builtin_lib__') {
 		return
+	}
+	if !isnil(bf) && bf.pattern_ambient_modules.len > 0 {
+		return
+	}
+	if sf.text_len_cached == 0 {
+		sf.text_len_cached = u32(sf.text.len)
 	}
 	unsafe {
 		base := u64(sf.text.str)
 		end := base + u64(sf.text.len)
 		for i in 0 .. sf.tree.texts.len {
-			s := sf.tree.texts[i]
-			if s.len > 0 {
-				p := u64(s.str)
-				if p >= base && p < end {
-					sf.tree.texts[i] = s.clone()
+			sf.tree.texts[i] = clone_if_sliced_into(sf.tree.texts[i], base, end)
+		}
+		for i in 0 .. sf.ambient_module_names.len {
+			sf.ambient_module_names[i] = clone_if_sliced_into(sf.ambient_module_names[i],
+				base, end)
+		}
+		for i in 0 .. sf.amd_dependencies.len {
+			sf.amd_dependencies[i] = clone_if_sliced_into(sf.amd_dependencies[i], base,
+				end)
+		}
+		for i in 0 .. sf.referenced_files.len {
+			sf.referenced_files[i] = ast.FileReference{
+				range:           sf.referenced_files[i].range
+				file_name:       clone_if_sliced_into(sf.referenced_files[i].file_name,
+					base, end)
+				resolution_mode: sf.referenced_files[i].resolution_mode
+				preserve:        sf.referenced_files[i].preserve
+			}
+		}
+		for i in 0 .. sf.type_reference_directives.len {
+			sf.type_reference_directives[i] = ast.FileReference{
+				range:           sf.type_reference_directives[i].range
+				file_name:       clone_if_sliced_into(sf.type_reference_directives[i].file_name,
+					base, end)
+				resolution_mode: sf.type_reference_directives[i].resolution_mode
+				preserve:        sf.type_reference_directives[i].preserve
+			}
+		}
+		for i in 0 .. sf.lib_directives.len {
+			sf.lib_directives[i] = ast.FileReference{
+				range:           sf.lib_directives[i].range
+				file_name:       clone_if_sliced_into(sf.lib_directives[i].file_name,
+					base, end)
+				resolution_mode: sf.lib_directives[i].resolution_mode
+				preserve:        sf.lib_directives[i].preserve
+			}
+		}
+		for i in 0 .. sf.pragmas.len {
+			mut pr := sf.pragmas[i]
+			mut args := pr.args
+			for j in 0 .. args.len {
+				args[j] = ast.PragmaArgument{
+					name:  clone_if_sliced_into(args[j].name, base, end)
+					value: clone_if_sliced_into(args[j].value, base, end)
+					range: args[j].range
 				}
+			}
+			sf.pragmas[i] = ast.Pragma{
+				name:  clone_if_sliced_into(pr.name, base, end)
+				args:  args
+				range: pr.range
+				kind:  pr.kind
 			}
 		}
 		sf.text.free()
@@ -2572,10 +2686,18 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if isnil(p.file_cache) && (!emit_enabled || p.options.no_emit.is_true())
 			&& p.options.skip_lib_check.is_true() && bi_path == '' {
 			mut freed_text_bytes := 0
-			for mut sf in p.files {
+			for i, mut sf in p.files {
 				if sf.is_declaration_file && sf.text.len > 0 {
-					freed_text_bytes += sf.text.len
-					release_dts_text_safely(mut sf)
+					old_len := sf.text.len
+					bf := if i < p.bound_files.len {
+						p.bound_files[i]
+					} else {
+						unsafe { &binder.BoundFile(nil) }
+					}
+					release_dts_text_safely(mut sf, bf)
+					if sf.text.len == 0 {
+						freed_text_bytes += old_len
+					}
 				}
 			}
 			if freed_text_bytes >= 8 * 1024 * 1024 {

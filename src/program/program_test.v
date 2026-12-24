@@ -569,3 +569,88 @@ fn test_purge_allocator_pages_and_dead_dts_drop() {
 		}
 	}
 }
+
+fn test_skip_flows_klib_and_dts_computed_prop_safety() {
+	tmp := make_temp_dir('skip_flows_dts_prop')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cache_dir := fs.combine_paths(tmp, 'cache')
+	lib_path := fs.combine_paths(tmp, 'lib.flows.d.ts')
+	lib_txt := 'declare interface FlowBox<T> { value: T; }\ndeclare function makeFlow<T>(v: T): FlowBox<T>;\n'
+	os.write_file(lib_path, lib_txt) or { panic(err) }
+
+	atoms1 := mem.new_preseeded_atom_table()
+	defer {
+		atoms1.free()
+	}
+	sf1_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, lib_txt, .ts, atoms1, unsafe { nil })
+	mut sf1 := &ast.SourceFileData{}
+	unsafe {
+		*sf1 = sf1_val
+	}
+	bf1_val := binder.bind_source_file(sf1, tsmod.CompilerOptions{})
+	mut bf1 := &binder.BoundFile{}
+	unsafe {
+		*bf1 = bf1_val
+	}
+	mut store := &LibSnapshotStore{
+		cache_dir:      cache_dir
+		enabled:        true
+		keep_in_memory: false
+	}
+	store.save_snapshot_with_stat('lib.flows.d.ts', lib_path, lib_txt, '', int(tsmod.ScriptTarget.es2022),
+		sf1, bf1)
+	bf1.free()
+	sf1.free()
+
+	atoms2 := mem.new_preseeded_atom_table()
+	defer {
+		atoms2.free()
+	}
+	sf_sf, bf_sf, txt_sf, _ := store.try_instantiate_fast_ex('lib.flows.d.ts', lib_path,
+		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(2), false, true,
+		true) or {
+		panic('expected skip_flows hit')
+	}
+	assert txt_sf == ''
+	assert sf_sf.text == ''
+	assert sf_sf.text_len_cached == u32(lib_txt.len)
+	assert bf_sf.flows.nodes.len == 0
+	assert bf_sf.lookup_symbol(bf_sf.locals, 'FlowBox') != mem.nil_symbol_id
+	mut sf_sf_mut := unsafe { sf_sf }
+	mut bf_sf_mut := unsafe { bf_sf }
+	bf_sf_mut.free()
+	sf_sf_mut.free()
+
+	// Exercise computed property names & ambient patterns across .d.ts text release in default & --fast modes
+	os.write_file(fs.combine_paths(tmp, 'types.d.ts'), 'export enum Sym { A = "propA" }\nexport const Key = "propB";\nexport declare class Base { [Sym.A](): number; [Key]: string; get?(): void; }\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'ambient.d.ts'), 'declare module "*.css" { const s: Record<string, string>; export default s; }\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'main.ts'), 'import { Sym, Key, Base } from "./types";\nexport class Sub extends Base {\n  [Sym.A](): number { return 1; }\n  [Key]: string = "ok";\n}\n') or {
+		panic(err)
+	}
+	for use_fast in [false, true] {
+		mut prog := create_program(ProgramOptions{
+			root_names:  [fs.combine_paths(tmp, 'main.ts'), fs.combine_paths(tmp, 'ambient.d.ts')]
+			options:     tsmod.CompilerOptions{
+				target:         .es2022
+				module:         .commonjs
+				no_lib:         .ts_true
+				no_emit:        .ts_true
+				skip_lib_check: .ts_true
+				fast:           if use_fast { .ts_true } else { .ts_false }
+			}
+			current_dir: tmp
+		})
+		diags := prog.check_and_emit(false)
+		assert diags.len == 0
+		prog.free()
+	}
+}
