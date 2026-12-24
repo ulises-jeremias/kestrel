@@ -9,52 +9,58 @@ import time
 
 pub struct CheckerPoolOptions {
 pub mut:
-	mode          CheckExecutionMode = .parallel
-	checker_count int                = 4
-	cancel        &mem.CancelToken   = unsafe { nil }
+	mode                  CheckExecutionMode = .parallel
+	checker_count         int                = 4
+	has_explicit_checkers bool
+	cancel                &mem.CancelToken = unsafe { nil }
 }
 
 pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken) CheckerPoolOptions {
 	if opts.single_threaded == .ts_true {
 		return CheckerPoolOptions{
-			mode:          .single_threaded
-			checker_count: 1
-			cancel:        unsafe { cancel }
+			mode:                  .single_threaded
+			checker_count:         1
+			has_explicit_checkers: true
+			cancel:                unsafe { cancel }
 		}
 	}
 	if opts.fast == .ts_true {
 		cpus := runtime.nr_cpus()
-		default_fast := if cpus > 4 {
-			4
+		max_fast := if cpus > 6 {
+			6
 		} else if cpus > 1 {
 			cpus
 		} else {
 			4
 		}
-		n := if cc := opts.checkers {
-			cc
-		} else {
-			default_fast
+		mut explicit := false
+		mut n := max_fast
+		if cc := opts.checkers {
+			explicit = true
+			n = cc
 		}
 		return CheckerPoolOptions{
-			mode:          .fast
-			checker_count: n
-			cancel:        unsafe { cancel }
+			mode:                  .fast
+			checker_count:         n
+			has_explicit_checkers: explicit
+			cancel:                unsafe { cancel }
 		}
 	}
-	n := if cc := opts.checkers {
-		if cc > 0 { cc } else { 4 }
-	} else {
-		4
+	mut explicit := false
+	mut n := 4
+	if cc := opts.checkers {
+		explicit = true
+		n = if cc > 0 { cc } else { 4 }
 	}
 	return CheckerPoolOptions{
-		mode:          if n == 1 {
+		mode:                  if n == 1 {
 			CheckExecutionMode.single_threaded
 		} else {
 			CheckExecutionMode.parallel
 		}
-		checker_count: n
-		cancel:        unsafe { cancel }
+		checker_count:         n
+		has_explicit_checkers: explicit
+		cancel:                unsafe { cancel }
 	}
 }
 
@@ -69,7 +75,30 @@ pub fn check_program(files []&ast.SourceFileData, bound_files []&binder.BoundFil
 
 pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) CheckResult {
 	if pool_opts.mode == .fast {
-		return run_fast_check(env, pool_opts.checker_count, pool_opts.cancel)
+		mut eff_w := pool_opts.checker_count
+		if !pool_opts.has_explicit_checkers {
+			mut total_nodes := u64(0)
+			for sf in env.files {
+				total_nodes += sf.node_count
+			}
+			cpus := runtime.nr_cpus()
+			least := if cpus < 4 { cpus } else { 4 }
+			cap_w := if cpus < 6 { cpus } else { 6 }
+			by_files := (env.files.len + 31) / 32
+			by_nodes := int(total_nodes / 5000)
+			filled := if by_files > by_nodes { by_files } else { by_nodes }
+			eff_w = if filled < least {
+				least
+			} else if filled > cap_w {
+				cap_w
+			} else {
+				filled
+			}
+			if eff_w > env.files.len && env.files.len > 0 {
+				eff_w = env.files.len
+			}
+		}
+		return run_fast_check(env, eff_w, pool_opts.cancel)
 	}
 	if pool_opts.mode == .single_threaded || pool_opts.checker_count <= 1 || env.files.len <= 1 {
 		return run_single_threaded_check(env, pool_opts.cancel)

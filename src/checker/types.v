@@ -623,3 +623,32 @@ pub fn new_signature_param(name mem.AtomId, ty mem.TypeId, optional bool, rest b
 pub fn make_visibility_modifier_flags(sf &ast.SourceFileData, decl mem.NodeId) ast.ModifierFlags {
 	return binder.get_combined_modifier_flags(sf, decl)
 }
+
+@[inline]
+fn empty_view[T]() []T {
+	return unsafe {
+		array{
+			data:         nil
+			len:          0
+			cap:          0
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .is_slice
+		}
+	}
+}
+
+@[inline]
+fn ptr_view[T](ptr &T, n int) []T {
+	if n <= 0 || isnil(ptr) {
+		return empty_view[T]()
+	}
+	return unsafe {
+		array{
+			data:         voidptr(ptr)
+			len:          n
+			cap:          n
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .is_slice
+		}
+	}
+}

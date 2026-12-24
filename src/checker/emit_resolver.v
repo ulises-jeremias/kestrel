@@ -653,10 +653,8 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 		}
 		.object {
 			rm := c.resolve_structured_type_members(ty)
-			calls := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
-			props := c.store.prop_slice(rm.props_start, rm.props_len)
-			if calls.len > 0 && props.len == 0 {
-				sig := c.store.get_sig(calls[0])
+			if rm.call_sigs_len > 0 && rm.props_len == 0 {
+				sig := c.store.get_sig(c.store.sig_list_at(rm.call_sigs_start))
 				params := c.store.sig_param_slice(sig.params_start, sig.params_len)
 				mut pnodes := []mem.NodeId{cap: params.len}
 				for i, p in params {
@@ -683,8 +681,9 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 				return f.new_function_type_node(mem.empty_node_list_id, f.new_node_list(pnodes),
 					rtn)
 			}
-			mut p_sigs := []mem.NodeId{cap: props.len}
-			for p in props {
+			mut p_sigs := []mem.NodeId{cap: int(rm.props_len)}
+			for pi in 0 .. rm.props_len {
+				p := c.store.prop_at(rm.props_start + pi)
 				qtok := if p.is_optional {
 					f.new_token(.question_token)
 				} else {

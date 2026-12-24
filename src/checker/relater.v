@@ -7,19 +7,48 @@ import sync.stdatomic
 pub const max_structural_depth = 50
 pub const max_relation_depth = 100
 
+pub struct RelL1Slot {
+mut:
+	key u64
+	val u8
+}
+
 pub struct RelationCache {
 pub:
 	shared bool
 pub mut:
 	local_map   mem.FlatMapU64[u8]
 	shared_map  &FastSharedPairCache = unsafe { nil }
+	l1_slots    &RelL1Slot           = unsafe { nil }
+	l1_mask     u64
 	entry_count u64
 }
 
 pub fn new_relation_cache(shared bool) RelationCache {
+	return new_relation_cache_sized(shared, 262144)
+}
+
+pub fn new_relation_cache_sized(shared bool, cap_pow2 int) RelationCache {
+	eff_cap := if cap_pow2 < 512 { 512 } else { cap_pow2 }
 	return RelationCache{
 		shared:     shared
-		shared_map: if shared { new_fast_shared_pair_cache(262144) } else { unsafe { nil } }
+		shared_map: if shared { new_fast_shared_pair_cache(eff_cap) } else { unsafe { nil } }
+	}
+}
+
+pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
+	if !rc.shared || pow2_slots <= 0 {
+		return
+	}
+	rc.l1_slots = mem.alloc_noscan_array[RelL1Slot](pow2_slots)
+	rc.l1_mask = u64(pow2_slots - 1)
+}
+
+pub fn (mut rc RelationCache) free_l1() {
+	if !isnil(rc.l1_slots) {
+		mem.free_noscan(rc.l1_slots)
+		rc.l1_slots = unsafe { nil }
+		rc.l1_mask = 0
 	}
 }
 
@@ -32,6 +61,22 @@ fn rel_key(source mem.TypeId, target mem.TypeId) u64 {
 pub fn (rc &RelationCache) get(source mem.TypeId, target mem.TypeId) Ternary {
 	k := rel_key(source, target)
 	if rc.shared {
+		if !isnil(rc.l1_slots) {
+			l1_idx := fast_mix64(k) & rc.l1_mask
+			slot := unsafe { &rc.l1_slots[l1_idx] }
+			if slot.key == k && slot.val != 0 {
+				return unsafe { Ternary(slot.val) }
+			}
+			if v := rc.shared_map.get(k) {
+				unsafe {
+					mut mslot := &rc.l1_slots[l1_idx]
+					mslot.key = k
+					mslot.val = u8(v)
+				}
+				return unsafe { Ternary(u8(v)) }
+			}
+			return .unknown
+		}
 		if v := rc.shared_map.get(k) {
 			return unsafe { Ternary(u8(v)) }
 		}
@@ -50,6 +95,14 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 	}
 	k := rel_key(source, target)
 	if rc.shared {
+		if !isnil(rc.l1_slots) {
+			l1_idx := fast_mix64(k) & rc.l1_mask
+			unsafe {
+				mut mslot := &rc.l1_slots[l1_idx]
+				mslot.key = k
+				mslot.val = u8(res)
+			}
+		}
 		rc.shared_map.insert_or_get(k, u32(res))
 		return
 	}
@@ -771,6 +824,9 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		state.expanding_flags |= ef_target
 	}
 
+	lim0 := c.rules.limit_seq
+	cyc0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
 	res := if state.expanding_flags == ef_both {
 		Ternary.maybe
 	} else {
@@ -781,11 +837,12 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	state.depth--
 	state.expanding_flags = saved_expanding
 
-	not_resolving := c.resolving_members.count() == 0
+	clean_rel := c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0
+	not_resolving := clean_rel && (c.resolving_members.count() == 0
 		|| (!c.resolving_members.contains(u64(source))
 			&& !c.resolving_members.contains(u64(target))
 			&& (sd.kind != .type_reference || !c.resolving_members.contains(u64(sd.type0)))
-			&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0))))
+			&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0)))))
 	if res != .false_ {
 		if (res == .true_ || state.depth == 0) && not_resolving {
 			state.reset_maybe_stack(maybe_start, true, mut c, cache_idx)
@@ -793,7 +850,7 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 			state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
 		}
 	} else {
-		if !state.hit_limit && not_resolving && state.depth <= 12
+		if !state.hit_limit && not_resolving && c.rules.cycle_seq == cyc0 && state.depth <= 12
 			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
 			&& c.rel_write_count < max_relation_cache_entries {
 			c.relations[cache_idx].set(source, target, .false_)
@@ -1007,11 +1064,27 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	// 3. Union target: source must be related to at least one member of target
 	if (tf & tf_union) != 0 {
 		rel_idx := int(state.kind)
+		can_skip_false := state.error_node == mem.nil_node_id || state.error_code != 0
+			|| state.in_signature || state.depth >= 3
+		mut skip_mask := u64(0)
+		mut non_skipped := 0
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
-			if m == source || c.relations[rel_idx].get(source, m) == .true_ {
+			if m == source {
 				return .true_
 			}
+			cached_m := c.relations[rel_idx].get(source, m)
+			if cached_m == .true_ {
+				return .true_
+			}
+			if cached_m == .false_ && can_skip_false && i < 64 {
+				skip_mask |= u64(1) << u32(i)
+			} else {
+				non_skipped++
+			}
+		}
+		if non_skipped == 0 {
+			return .false_
 		}
 		// Save error state so failed union branch probes don't clobber unless all fail
 		saved_code := state.error_code
@@ -1020,6 +1093,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		saved_atom := state.error_prop_atom
 		saved_args := if state.error_args.len > 0 { state.error_args.clone() } else { []string{} }
 		for i in 0 .. td.scalar1 {
+			if i < 64 && (skip_mask & (u64(1) << u32(i))) != 0 {
+				continue
+			}
 			m := c.store.type_list_at(td.scalar0 + i)
 			state.error_code = 0
 			state.error_src_ty = mem.nil_type_id
@@ -1770,12 +1846,12 @@ fn (mut c Checker) unwrap_empty_single_base_interface(ty mem.TypeId) ?mem.TypeId
 		c.no_empty_single_base.set(u64(d.type0), 1)
 		return none
 	}
-	sym := c.env.get_symbol(bd.symbol)
-	if sym.declarations.len != 1 {
+	decls := c.env.symbol_decls(bd.symbol)
+	if decls.len != 1 {
 		c.no_empty_single_base.set(u64(d.type0), 1)
 		return none
 	}
-	decl := sym.declarations[0]
+	decl := decls[0]
 	prev_sf, prev_bf, prev_idx := c.enter_file(decl.file_id)
 	if c.sf.kind(decl.node) != .interface_declaration
 		|| c.sf.tree.list_len(c.sf.tree.members_of(decl.node)) != 0 {
@@ -1807,13 +1883,19 @@ fn (mut c Checker) unwrap_empty_single_base_interface(ty mem.TypeId) ?mem.TypeId
 	mut map_tps := []mem.TypeId{}
 	mut map_args := []mem.TypeId{}
 	if tp_list.len > 0 {
-		eff_args := c.pad_type_arguments_with_defaults(tp_list, if raw_args.len > tp_list.len {
+		base_raw := if raw_args.len > tp_list.len {
 			raw_args[..tp_list.len]
 		} else {
 			raw_args
-		})
+		}
+		eff_args := c.pad_type_arguments_with_defaults(tp_list, base_raw)
 		map_tps = tp_list.clone()
 		map_args = eff_args.clone()
+		if eff_args.data != base_raw.data {
+			unsafe {
+				eff_args.free()
+			}
+		}
 	}
 	if cur_this := c.get_this_type_if_present(d.type0) {
 		map_tps << cur_this
@@ -1821,7 +1903,15 @@ fn (mut c Checker) unwrap_empty_single_base_interface(ty mem.TypeId) ?mem.TypeId
 	}
 	if map_tps.len > 0 {
 		mapper := c.store.create_type_mapper(map_tps, map_args)
+		unsafe {
+			map_tps.free()
+			map_args.free()
+		}
 		return c.instantiate_type(single_base, mapper)
+	}
+	unsafe {
+		map_tps.free()
+		map_args.free()
 	}
 	return single_base
 }
@@ -1840,15 +1930,15 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	if (td.flags & tf_object) == 0 || (td.object_flags & of_alias_target) != 0 {
 		return 0
 	}
-	sym := c.env.get_symbol(td.symbol)
-	if sym.declarations.len == 0 {
+	decls := c.env.symbol_decls(td.symbol)
+	if decls.len == 0 {
 		return 0
 	}
 	n := int(arg_len)
 	mut explicit := u64(0x8000000000000000)
 	mut all_explicit := true
 	mut found_tp_decl := false
-	for d0 in sym.declarations {
+	for d0 in decls {
 		sf := c.env.source_file(d0.file_id)
 		if isnil(sf) {
 			continue

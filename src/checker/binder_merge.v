@@ -6,6 +6,7 @@ import diag
 import fs
 import mem
 import module as tsmod
+import sync.stdatomic
 
 pub struct SymbolDecl {
 pub:
@@ -644,9 +645,85 @@ fn (mut env ProgramEnv) intern_atom(name string) mem.AtomId {
 
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
-	// Pass 1: allocate global IDs for all file-local symbols and module symbols,
+	// Pre-count per-file decls & member/export edges so SymbolDeclArena and edge maps have 0 rehashes,
+	// and parallel workers can populate symbols/decls/parents lock-free at disjoint file_sym_base slots.
+	n_files := env.bound_files.len
+	if n_files > 0 && env.unmanaged_symbols {
+		mut file_decl_start := []u32{len: n_files}
+		mut cur_chunk_idx := u32(env.decl_arena.chunks.len)
+		mut cur_chunk_len := 0
+		mut chunk_caps := []int{}
+		mut total_members := 0
+		mut total_exports := 0
+		for f_idx in 0 .. n_files {
+			bf := env.bound_files[f_idx]
+			mut f_decls := 0
+			for s_i in 1 .. bf.symbols.items.len {
+				ls := bf.symbols.get(mem.SymbolId(s_i))
+				f_decls += ls.declarations.len
+				if ls.members != binder.nil_symbol_table_id {
+					total_members += bf.symbol_tables.len(ls.members)
+				}
+				if ls.exports != binder.nil_symbol_table_id {
+					total_exports += bf.symbol_tables.len(ls.exports)
+				}
+			}
+			if cur_chunk_len + f_decls > 1_048_576 && cur_chunk_len > 0 {
+				chunk_caps << cur_chunk_len
+				cur_chunk_idx++
+				cur_chunk_len = 0
+			}
+			file_decl_start[f_idx] = (cur_chunk_idx << 20) | u32(cur_chunk_len)
+			cur_chunk_len += f_decls
+		}
+		if cur_chunk_len > 0 {
+			chunk_caps << cur_chunk_len
+		}
+		for cap in chunk_caps {
+			env.decl_arena.chunks << SymbolDeclChunk{
+				data: mem.alloc_noscan_array[SymbolDecl](cap)
+				len:  cap
+				cap:  cap
+			}
+		}
+		if total_members > 512 {
+			env.member_map.free()
+			env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members * 2)
+		}
+		if total_exports > 512 {
+			env.export_map.free()
+			env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports * 2)
+		}
+		unsafe {
+			if env.local_to_global_cap > env.symbols.len && env.local_to_global_cap <= env.symbols.cap {
+				env.symbols.len = env.local_to_global_cap
+			}
+		}
+		if env.symbols.len >= env.local_to_global_cap {
+			// Parallel Phase 1A: populate env.symbols, local_to_global_flat, decl_arena, parent, export_symbol
+			if n_files >= 64 && env.local_to_global_cap >= 4096 {
+				mut next_f := u64(0)
+				n_workers := if n_files >= 512 { 8 } else { 4 }
+				mut ths := []thread{cap: n_workers}
+				for _ in 0 .. n_workers {
+					ths << spawn env.merge_symbols_worker(&next_f, file_decl_start)
+				}
+				for th in ths {
+					th.wait()
+				}
+			} else {
+				mut next_f := u64(0)
+				env.merge_symbols_worker(&next_f, file_decl_start)
+			}
+		}
+		unsafe {
+			file_decl_start.free()
+			chunk_caps.free()
+		}
+	}
+	// Pass 1: allocate any remaining symbols if needed, populate members/exports,
 	// and merge top-level script globals + ambient modules.
-	for f_idx in 0 .. env.bound_files.len {
+	for f_idx in 0 .. n_files {
 		bf := env.bound_files[f_idx]
 		sf := env.files[f_idx]
 		fid := sf.file_id
@@ -715,10 +792,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 				continue
 			}
 			lsym := bf.symbols.get(lsym_id)
-			if lsym.parent != mem.nil_symbol_id {
+			if env.symbols[gid].parent == nil_global_symbol_id && lsym.parent != mem.nil_symbol_id {
 				env.symbols[gid].parent = env.get_global_by_idx(f_idx, lsym.parent)
 			}
-			if lsym.export_symbol != mem.nil_symbol_id {
+			if env.symbols[gid].export_symbol == nil_global_symbol_id
+				&& lsym.export_symbol != mem.nil_symbol_id {
 				env.symbols[gid].export_symbol = env.get_global_by_idx(f_idx, lsym.export_symbol)
 			}
 			if lsym.members != binder.nil_symbol_table_id {
@@ -915,6 +993,76 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 	}
 	seen_global_nodes.free()
+}
+
+fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32) {
+	n := env.bound_files.len
+	for {
+		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, 32)
+		if int(old_f) >= n {
+			break
+		}
+		end_f := if int(old_f) + 32 > n { n } else { int(old_f) + 32 }
+		for f_idx in int(old_f) .. end_f {
+			bf := env.bound_files[f_idx]
+			sf := env.files[f_idx]
+			fid := sf.file_id
+			sym_base := env.file_sym_base[f_idx]
+			sym_n := bf.symbols.items.len
+			mut d_cursor := file_decl_start[f_idx]
+			c_idx := int(d_cursor >> 20)
+			mut d_off := int(d_cursor & 0xfffff)
+			chunk_ptr := if c_idx < env.decl_arena.chunks.len {
+				env.decl_arena.chunks[c_idx].data
+			} else {
+				unsafe { &SymbolDecl(nil) }
+			}
+			for s_i in 1 .. sym_n {
+				lsym_id := mem.SymbolId(s_i)
+				lsym := bf.symbols.get(lsym_id)
+				gid := GlobalSymbolId(sym_base + u32(s_i))
+				satom := if lsym.name_atom != mem.empty_atom_id {
+					lsym.name_atom
+				} else {
+					env.intern_atom(bf.symbol_name(lsym_id))
+				}
+				d_len := u32(lsym.declarations.len)
+				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
+				if d_len > 0 && !isnil(chunk_ptr) {
+					unsafe {
+						mut dst_ptr := &SymbolDecl(chunk_ptr) + d_off
+						for i, dn in lsym.declarations {
+							dst_ptr[i] = SymbolDecl{
+								file_id:   fid
+								node:      dn
+								local_sym: lsym_id
+							}
+						}
+					}
+					d_off += int(d_len)
+				}
+				unsafe {
+					env.local_to_global_flat[gid] = u32(gid)
+					mut p := &env.symbols[gid]
+					p.id = gid
+					p.flags = lsym.flags
+					p.name_atom = satom
+					if lsym.value_declaration != mem.nil_node_id {
+						p.value_file = fid
+						p.value_decl = lsym.value_declaration
+					}
+					p.decl_start = d_start
+					p.decl_len = d_len
+					if lsym.parent != mem.nil_symbol_id {
+						p.parent = GlobalSymbolId(sym_base + u32(lsym.parent))
+					}
+					if lsym.export_symbol != mem.nil_symbol_id {
+						p.export_symbol = GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+					}
+				}
+			}
+		}
+	}
 }
 
 fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId) {

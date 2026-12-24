@@ -326,10 +326,26 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	}
 
 	eff_workers := if worker_count < 1 { 1 } else { worker_count }
-	mut store := new_type_store(true, env.atoms)
+	size_hint := env.symbols.len
+	mut store := new_type_store_sized(true, env.atoms, size_hint)
+	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
+		16384
+	} else if size_hint > 0 && size_hint <= 600_000 {
+		65536
+	} else {
+		262144
+	}
+	rel_other_cap := if size_hint > 0 && size_hint <= 180_000 {
+		4096
+	} else if size_hint > 0 && size_hint <= 600_000 {
+		32768
+	} else {
+		262144
+	}
 	mut rels := [5]RelationCache{}
-	for i in 0 .. 5 {
-		rels[i] = new_relation_cache(true)
+	rels[0] = new_relation_cache_sized(true, rel0_cap)
+	for i in 1 .. 5 {
+		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
 	queue := new_file_queue(env, eff_workers)
@@ -431,6 +447,48 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			diags := c.check_source_file(fidx)
 			if c.fast_node_types.count() > 32768 {
 				c.fast_node_types.clear()
+			}
+			if c.instantiation_cache.count() > 65536 {
+				c.instantiation_cache.clear()
+			}
+			if c.sig_inst_cache.count() > 16384 {
+				c.sig_inst_cache.clear()
+			}
+			if c.flow_ref_cache.count() > 8192 {
+				c.flow_ref_cache.clear()
+			}
+			if c.flow_assign_cache.count() > 8192 {
+				c.flow_assign_cache.clear()
+			}
+			if c.resolved_call_sigs.count() > 8192 {
+				c.resolved_call_sigs.clear()
+			}
+			if c.node_checks.count() > 8192 {
+				c.node_checks.clear()
+			}
+			if c.base_rel_miss_cache.count() > 8192 {
+				c.base_rel_miss_cache.clear()
+			}
+			if c.sig_rel_cache.count() > 8192 {
+				c.sig_rel_cache.clear()
+			}
+			if c.object_prop_cache.count() > 8192 {
+				c.object_prop_cache.clear()
+			}
+			if c.expanded_alias_cache.count() > 8192 {
+				c.expanded_alias_cache.clear()
+			}
+			if c.flow_state_entries.len > 4096 {
+				c.flow_state_map.clear()
+				c.flow_state_entries.clear()
+			}
+			if c.lazy_props.len > 4096 {
+				c.lazy_prop_map.clear()
+				c.lazy_props.clear()
+			}
+			if c.tag_memo_entries.len > 4096 {
+				c.tag_memo_map.clear()
+				c.tag_memo_entries.clear()
 			}
 			if !skip_d {
 				s.tracker.end_file(worker_id)

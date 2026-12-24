@@ -182,6 +182,22 @@ struct AtomInternCacheEntry {
 	text string
 }
 
+pub struct InstL1Slot {
+pub mut:
+	key u64
+	val u32
+}
+
+struct TagMemoEntry {
+	root        u32
+	member      mem.TypeId
+	tag_arg_idx u16
+	target_sym  GlobalSymbolId
+	m_tag       mem.TypeId
+	inst_delta  u32
+	ok          bool
+}
+
 struct ResolvingTrPropSlot {
 mut:
 	ty    mem.TypeId
@@ -285,6 +301,13 @@ pub mut:
 	reassigned_flow_file       int = -1
 	reassigned_flow_syms       mem.FlatMapU64[u64]
 	flow_visited_pool          [8]mem.FlatMapU64[mem.TypeId]
+	flow_state_pool            [8]FlowAnalysisState
+	any_index_type             mem.TypeId
+	flow_skip_file             int = -1
+	flow_node_bloom            []u64
+	flow_reach_bloom           []u64
+	flow_node_opaque           []u8
+	flow_reach_opaque          []u8
 	rel_scratch_pool           [16]RelationState
 	rel_scratch_used           int
 	inf_ctx_pool               [16]InferenceContext
@@ -318,6 +341,21 @@ pub mut:
 	array_atom                 mem.AtomId
 	readonly_array_atom        mem.AtomId
 	no_infer_atom              mem.AtomId
+	undefined_atom             mem.AtomId
+	arguments_atom             mem.AtomId
+	then_atom                  mem.AtomId
+	promise_atom               mem.AtomId
+	promise_like_atom          mem.AtomId
+	next_atom                  mem.AtomId
+	done_atom                  mem.AtomId
+	value_atom                 mem.AtomId
+	async_iter_atom            mem.AtomId
+	iter_atom                  mem.AtomId
+	gen_atom                   mem.AtomId
+	async_gen_atom             mem.AtomId
+	iter_obj_atom              mem.AtomId
+	iter_if_atom               mem.AtomId
+	async_iter_if_atom         mem.AtomId
 	arg_atoms                  [8]mem.AtomId
 	object_prop_ready          bool
 	owns_store                 bool
@@ -331,6 +369,12 @@ pub mut:
 	stats             CheckerStats
 	atom_text_cache   [1024]AtomTextCacheEntry
 	atom_intern_cache [1024]AtomInternCacheEntry
+	inst_l1           &InstL1Slot = unsafe { nil }
+	inst_l1_mask      u64
+	sig_inst_l1       &InstL1Slot = unsafe { nil }
+	sig_inst_l1_mask  u64
+	tag_memo_map      mem.FlatMapU64[u32]
+	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
 	part_end_pos   i32 = -1
 	is_part_worker bool
@@ -408,11 +452,19 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
+		rels[0].init_l1(8192)
+		rels[1].init_l1(1024)
+		rels[2].init_l1(512)
+		rels[3].init_l1(512)
+		rels[4].init_l1(512)
 	} else {
 		for i in 0 .. 5 {
 			rels[i] = new_relation_cache(false)
 		}
 	}
+	use_l1 := mode == .fast && !alone && eff_store.shared
+	inst_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](16384) } else { unsafe { nil } }
+	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](4096) } else { unsafe { nil } }
 	mut atoms := unsafe { env.atoms }
 	return &Checker{
 		worker_id:           worker_id
@@ -423,6 +475,10 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		relations:           rels
 		rules:               new_shared_rules(mode, alone)
 		shared_sym_types:    unsafe { shared_syms }
+		inst_l1:             inst_l1_ptr
+		inst_l1_mask:        if use_l1 { u64(16383) } else { 0 }
+		sig_inst_l1:         sig_l1_ptr
+		sig_inst_l1_mask:    if use_l1 { u64(4095) } else { 0 }
 		jsx_atom:            if !isnil(atoms) { atoms.intern('JSX') } else { mem.empty_atom_id }
 		export_eq_atom:      if !isnil(atoms) { atoms.intern('export=') } else { mem.empty_atom_id }
 		global_this_atom:    if !isnil(atoms) {
@@ -437,6 +493,61 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			mem.empty_atom_id
 		}
 		no_infer_atom:       if !isnil(atoms) { atoms.intern('NoInfer') } else { mem.empty_atom_id }
+		undefined_atom:      if !isnil(atoms) {
+			atoms.intern('undefined')
+		} else {
+			mem.empty_atom_id
+		}
+		arguments_atom:      if !isnil(atoms) {
+			atoms.intern('arguments')
+		} else {
+			mem.empty_atom_id
+		}
+		then_atom:           if !isnil(atoms) { atoms.intern('then') } else { mem.empty_atom_id }
+		promise_atom:        if !isnil(atoms) { atoms.intern('Promise') } else { mem.empty_atom_id }
+		promise_like_atom:   if !isnil(atoms) {
+			atoms.intern('PromiseLike')
+		} else {
+			mem.empty_atom_id
+		}
+		next_atom:           if !isnil(atoms) { atoms.intern('next') } else { mem.empty_atom_id }
+		done_atom:           if !isnil(atoms) { atoms.intern('done') } else { mem.empty_atom_id }
+		value_atom:          if !isnil(atoms) { atoms.intern('value') } else { mem.empty_atom_id }
+		async_iter_atom:     if !isnil(atoms) {
+			atoms.intern('[Symbol.asyncIterator]')
+		} else {
+			mem.empty_atom_id
+		}
+		iter_atom:           if !isnil(atoms) {
+			atoms.intern('[Symbol.iterator]')
+		} else {
+			mem.empty_atom_id
+		}
+		gen_atom:            if !isnil(atoms) {
+			atoms.intern('Generator')
+		} else {
+			mem.empty_atom_id
+		}
+		async_gen_atom:      if !isnil(atoms) {
+			atoms.intern('AsyncGenerator')
+		} else {
+			mem.empty_atom_id
+		}
+		iter_obj_atom:       if !isnil(atoms) {
+			atoms.intern('IteratorObject')
+		} else {
+			mem.empty_atom_id
+		}
+		iter_if_atom:        if !isnil(atoms) {
+			atoms.intern('Iterator')
+		} else {
+			mem.empty_atom_id
+		}
+		async_iter_if_atom:  if !isnil(atoms) {
+			atoms.intern('AsyncIterator')
+		} else {
+			mem.empty_atom_id
+		}
 		arg_atoms:           if !isnil(atoms) {
 			[atoms.intern('a0'), atoms.intern('a1'), atoms.intern('a2'), atoms.intern('a3'),
 				atoms.intern('a4'), atoms.intern('a5'), atoms.intern('a6'), atoms.intern('a7')]!
@@ -450,7 +561,11 @@ pub fn (mut c Checker) free() {
 	if c.owns_store && !isnil(c.store) {
 		c.store.free()
 	}
-	if !c.relations[0].shared {
+	if c.relations[0].shared {
+		for i in 0 .. 5 {
+			c.relations[i].free_l1()
+		}
+	} else {
 		for i in 0 .. 5 {
 			c.relations[i].free()
 		}
@@ -528,7 +643,26 @@ pub fn (mut c Checker) free() {
 	c.indexed_access_l1.free()
 	for i in 0 .. c.flow_visited_pool.len {
 		c.flow_visited_pool[i].free()
+		unsafe {
+			c.flow_state_pool[i].extra_atoms.free()
+		}
 	}
+	unsafe {
+		c.flow_node_bloom.free()
+		c.flow_reach_bloom.free()
+		c.flow_node_opaque.free()
+		c.flow_reach_opaque.free()
+		if !isnil(c.inst_l1) {
+			mem.free_noscan(c.inst_l1)
+			c.inst_l1 = unsafe { nil }
+		}
+		if !isnil(c.sig_inst_l1) {
+			mem.free_noscan(c.sig_inst_l1)
+			c.sig_inst_l1 = unsafe { nil }
+		}
+		c.tag_memo_entries.free()
+	}
+	c.tag_memo_map.free()
 	for i in 0 .. c.rel_scratch_pool.len {
 		unsafe {
 			c.rel_scratch_pool[i].source_stack.free()
@@ -1158,7 +1292,8 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 			if is_exported && c.no_implicit_any() && !binder.is_binding_pattern(c.sf, v.name) {
 				sym_id := c.get_resolved_symbol(v.name)
 				sym_name := c.sf.tree.text_of(v.name)
-				if sym_id == nil_global_symbol_id || (c.env.get_symbol(sym_id).flags & binder.sym_variable) != 0 {
+				if sym_id == nil_global_symbol_id
+					|| (c.env.get_symbol_compact(sym_id).flags & binder.sym_variable) != 0 {
 					c.error_at_node(v.name, 7005, sym_name, 'any')
 				}
 			}
@@ -1380,10 +1515,10 @@ fn (mut c Checker) check_function_declaration(node mem.NodeId) {
 	if fd.body != mem.nil_node_id && fd.name != mem.nil_node_id {
 		sym_id := c.get_resolved_symbol(node)
 		if sym_id != nil_global_symbol_id {
-			sym := c.env.get_symbol(sym_id)
-			if sym.declarations.len > 1 {
+			decls := c.env.symbol_decls(sym_id)
+			if decls.len > 1 {
 				impl_sig := c.get_signature_from_declaration(node)
-				for d in sym.declarations {
+				for d in decls {
 					if d.node != node && c.sf.kind(d.node) == .function_declaration {
 						ov_body := c.sf.tree.body_of(d.node)
 						if ov_body == mem.nil_node_id {
@@ -1825,8 +1960,8 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	// Check inherited abstract members (TS2515) & member overrides (TS2416)
 	if base_type != mem.nil_type_id && (c.store.flags(base_type) & tf_any) == 0 {
 		brm := c.resolve_structured_type_members(base_type)
-		base_props := c.store.prop_slice(brm.props_start, brm.props_len)
-		base_name := c.type_to_string(base_type)
+		mut base_name := ''
+		mut has_base_name := false
 		derived_name := if cd.name != mem.nil_node_id {
 			c.sf.tree.text_of(cd.name)
 		} else {
@@ -1834,7 +1969,8 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 		}
 		if !is_abstract && !c.sf.is_declaration_file
 			&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient) {
-			for bp in base_props {
+			for bpi in 0 .. brm.props_len {
+				bp := c.store.prop_at(brm.props_start + bpi)
 				if !bp.is_abstract {
 					continue
 				}
@@ -1854,6 +1990,10 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 					}
 				}
 				if !implemented {
+					if !has_base_name {
+						base_name = c.type_to_string(base_type)
+						has_base_name = true
+					}
 					err_n := if cd.name != mem.nil_node_id { cd.name } else { node }
 					c.error_at_node(err_n, 2515, derived_name, pname, base_name)
 				}
@@ -1878,6 +2018,10 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 				if bp := c.get_property_of_type(base_type, c.intern_atom(mtxt)) {
 					if dp := c.get_property_of_type(instance_ty, c.intern_atom(mtxt)) {
 						if !c.is_type_assignable_to(dp.prop_type, bp.prop_type) {
+							if !has_base_name {
+								base_name = c.type_to_string(base_type)
+								has_base_name = true
+							}
 							c.error_at_node(mn, 2416, mtxt, derived_name, base_name)
 						}
 					}
@@ -2081,7 +2225,7 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 					mod_gid := c.env.module_symbols[t_idx]
 					if mod_gid != nil_global_symbol_id {
 						if exp_sym := c.env.get_export(mod_gid, c.intern_atom(exp_name)) {
-							sflags := c.env.get_symbol(exp_sym).flags
+							sflags := c.env.get_symbol_compact(exp_sym).flags
 							if (sflags & binder.sym_value) == 0 && (sflags & binder.sym_type) != 0 {
 								c.error_at_node(sp, 1484, exp_name)
 							}
@@ -2121,7 +2265,7 @@ fn (mut c Checker) check_export_declaration(node mem.NodeId) {
 					c.error_at_node(sp, 2304, target_name)
 				} else if c.verbatim_module_syntax() && !is_type_only {
 					rsym := c.resolve_alias(sym_id)
-					sflags := c.env.get_symbol(if rsym != nil_global_symbol_id {
+					sflags := c.env.get_symbol_compact(if rsym != nil_global_symbol_id {
 						rsym
 					} else {
 						sym_id
@@ -2503,7 +2647,7 @@ fn (mut c Checker) get_property_name_text(name_node mem.NodeId) string {
 			if sym_id != nil_global_symbol_id {
 				rsym := c.resolve_alias(sym_id)
 				if rsym != nil_global_symbol_id {
-					sym := c.env.get_symbol(rsym)
+					sym := c.env.get_symbol_compact(rsym)
 					if sym.value_decl != mem.nil_node_id {
 						dsf := c.env.source_file(sym.value_file)
 						if !isnil(dsf) && dsf.kind(sym.value_decl) == .enum_member {
