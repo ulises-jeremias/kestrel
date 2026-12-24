@@ -491,3 +491,46 @@ fn test_sharded_dir_cache_accessible_entries_and_missing_dirs() {
 	assert miss_entries.files.len == 0
 	assert miss_entries.directories.len == 0
 }
+
+fn test_purge_allocator_pages_and_dead_dts_drop() {
+	// purge_allocator_pages must be a safe no-op when jemalloc is not loaded and succeed if loaded
+	_ = purge_allocator_pages()
+
+	tmp := make_temp_dir('dead_dts_drop')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(fs.combine_paths(tmp, 'types.d.ts'), 'export interface Box<T> { value: T; get?(): T; }\nexport declare function boxIt<T>(v: T): Box<T>;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'main.ts'), 'import { boxIt } from "./types";\nexport const x = boxIt(42);\nexport const bad: string = x.value;\n') or {
+		panic(err)
+	}
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [fs.combine_paths(tmp, 'main.ts')]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.stats.identifiers > 0
+	for sf in prog.files {
+		assert sf.identifiers.len == 0
+	}
+	diags := prog.check_and_emit(false)
+	assert diags.len == 1
+	assert diags[0].code == 2322
+	for i, sf in prog.files {
+		if sf.is_declaration_file {
+			assert prog.bound_files[i].flows.nodes.len == 0
+		}
+	}
+}

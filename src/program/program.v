@@ -12,6 +12,7 @@ import os
 import parser
 import runtime
 import sync
+import sync.stdatomic
 import time
 import x.json2
 
@@ -823,7 +824,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 			eprintln('[TRACE wave ${wave_cnt}] start len=${wave.len}')
 		}
 		wave_t0 := time.sys_mono_now()
-		results := worker_pool.run_wave(wave)
+		results := worker_pool.run_wave(mut wave)
 		wave_elapsed := time.sys_mono_now() - wave_t0
 
 		mut wave_parse_sum := u64(0)
@@ -1036,6 +1037,19 @@ pub fn create_program(opts ProgramOptions) &Program {
 	prog.stats.lines = total_lines
 	prog.stats.identifiers = total_idents
 	prog.stats.symbols = total_syms
+	if !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true() {
+		for mut sf in prog.files {
+			if sf.identifiers.cap > 0 {
+				unsafe {
+					sf.identifiers.free()
+					sf.identifiers = []mem.AtomId{}
+				}
+			}
+		}
+		if prog.files.len >= 2000 {
+			purge_allocator_pages()
+		}
+	}
 	prog.stats.parse_time_ns = total_parse_ns
 	prog.stats.bind_time_ns = total_bind_ns
 	prog.common_source_dir = compute_common_source_dir(prog.files, &prog.options, cur_dir,
@@ -1205,8 +1219,8 @@ struct ProgramWorkerPool {
 mut:
 	work_sem         &sync.Semaphore = unsafe { nil }
 	done_sem         &sync.Semaphore = unsafe { nil }
-	claim_mu         sync.Mutex
-	next_idx         int
+	next_idx         u64
+	wave_batch       int = 1
 	wave_jobs        []PendingFileJob
 	wave_results     []ParsedFileJobResult
 	shutdown         bool
@@ -1258,32 +1272,19 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 
 fn (mut p ProgramWorkerPool) drain_wave_jobs(mut local_res WorkerModResCache) {
 	n := p.wave_jobs.len
+	batch := p.wave_batch
 	for {
 		if !isnil(p.cancel) && p.cancel.is_cancelled() {
 			break
 		}
-		p.claim_mu.lock()
-		start := p.next_idx
+		start := int(stdatomic.fetch_add_u64(&p.next_idx, u64(batch)))
 		if start >= n {
-			p.claim_mu.unlock()
 			break
-		}
-		rem := n - start
-		batch := if rem > 128 {
-			16
-		} else if rem > 32 {
-			8
-		} else if rem > 8 {
-			4
-		} else {
-			1
 		}
 		mut end := start + batch
 		if end > n {
 			end = n
 		}
-		p.next_idx = end
-		p.claim_mu.unlock()
 		for idx in start .. end {
 			p.wave_results[idx] = process_single_file_job(p.wave_jobs[idx], p.fsys, p.atoms,
 				p.opts, p.target, p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache,
@@ -1293,9 +1294,10 @@ fn (mut p ProgramWorkerPool) drain_wave_jobs(mut local_res WorkerModResCache) {
 	}
 }
 
-fn (mut p ProgramWorkerPool) run_wave(jobs []PendingFileJob) []ParsedFileJobResult {
+fn (mut p ProgramWorkerPool) run_wave(mut jobs []PendingFileJob) []ParsedFileJobResult {
 	mut results := []ParsedFileJobResult{len: jobs.len}
-	if p.workers <= 1 || jobs.len <= 1 || p.threads.len == 0 {
+	if p.workers <= 1 || jobs.len <= 1 || p.threads.len == 0
+		|| (jobs.len == 2 && !jobs[0].is_lib && !jobs[1].is_lib) {
 		for i, job in jobs {
 			if !isnil(p.cancel) && p.cancel.is_cancelled() {
 				break
@@ -1307,14 +1309,40 @@ fn (mut p ProgramWorkerPool) run_wave(jobs []PendingFileJob) []ParsedFileJobResu
 		}
 		return results
 	}
+	// Schedule largest default lib (lib.dom*.d.ts) at the head of lib waves so no straggler stalls barrier
+	if jobs.len > 4 && jobs[0].is_lib {
+		mut front := 0
+		for i in 1 .. jobs.len {
+			if jobs[i].lib_base.starts_with('lib.dom') {
+				if i != front {
+					tmp := jobs[front]
+					jobs[front] = jobs[i]
+					jobs[i] = tmp
+				}
+				front++
+			}
+		}
+	}
 	p.wave_jobs = jobs
 	p.wave_results = results
-	p.next_idx = 0
-	for _ in 0 .. p.threads.len {
+	p.wave_batch = if jobs[0].is_lib {
+		1
+	} else if jobs.len > 256 {
+		16
+	} else if jobs.len > 64 {
+		8
+	} else if jobs.len > 16 {
+		4
+	} else {
+		1
+	}
+	stdatomic.store_u64(&p.next_idx, 0)
+	active := if jobs.len - 1 < p.threads.len { jobs.len - 1 } else { p.threads.len }
+	for _ in 0 .. active {
 		p.work_sem.post()
 	}
 	p.drain_wave_jobs(mut p.single_res_cache)
-	for _ in 0 .. p.threads.len {
+	for _ in 0 .. active {
 		p.done_sem.wait()
 	}
 	return p.wave_results
@@ -2309,6 +2337,34 @@ fn (mut p Program) validate_composite_file_list(incoming_by_dst &map[u32][]Incom
 	}
 }
 
+fn drop_unused_flow_data(mut bf binder.BoundFile) {
+	bf.flows.free()
+	if bf.use_unmanaged_maps {
+		bf.u_flow.free()
+		bf.u_end_flow.free()
+		bf.u_ret_flow.free()
+		bf.u_fall_flow.free()
+	} else {
+		is_lazy := (bf.lazy_init_mask & binder.bf_lazy_sentinel) != 0
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_flow) != 0 {
+			bf.node_to_flow.free()
+		}
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_end_flow) != 0 {
+			bf.node_to_end_flow.free()
+		}
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_return_flow) != 0 {
+			bf.node_to_return_flow.free()
+		}
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_fallthrough_flow) != 0 {
+			bf.node_to_fallthrough_flow.free()
+		}
+		if is_lazy {
+			bf.lazy_init_mask &= ~(binder.bf_map_flow | binder.bf_map_end_flow | binder.bf_map_return_flow | binder.bf_map_fallthrough_flow)
+		}
+	}
+	bf.unreachable_flow = mem.nil_flow_id
+}
+
 fn (p &Program) should_skip_type_check(sf &ast.SourceFileData) bool {
 	if isnil(sf) {
 		return false
@@ -2449,6 +2505,21 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	mut t_env_ns := i64(0)
 	mut t_chk_ns := i64(0)
 	if !has_syntactic && !p.options.no_check.is_true() && !p.has_option_errors {
+		if isnil(p.file_cache) {
+			mut dropped_flows := false
+			for i, sf in p.files {
+				if p.should_skip_type_check(sf) {
+					mut bf := p.bound_files[i]
+					if !isnil(bf) && bf.flows.nodes.len > 0 {
+						drop_unused_flow_data(mut bf)
+						dropped_flows = true
+					}
+				}
+			}
+			if dropped_flows && p.files.len >= 1500 {
+				purge_allocator_pages()
+			}
+		}
 		t_e0 := time.sys_mono_now()
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
 		t_e1 := time.sys_mono_now()
@@ -2650,6 +2721,9 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	t_ef0 := time.sys_mono_now()
 	if !isnil(env) {
 		env.free()
+		if p.files.len >= 1500 && (should_emit || bi_path != '') {
+			purge_allocator_pages()
+		}
 	}
 	t_fin0 := time.sys_mono_now()
 	p.finalize_diagnostics(mut all_diags)

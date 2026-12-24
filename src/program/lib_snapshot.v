@@ -1355,14 +1355,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		}
 	}
 
-	mut idents := []mem.AtomId{cap: snap.identifiers.len}
-	for sid in snap.identifiers {
-		if sid < u32(remap.len) {
-			idents << remap[sid]
-		}
-	}
-
-	mut lmetas := mem.make_unmanaged_array[ast.NodeListMeta](snap.list_metas.len, snap.list_metas.len)
+	lmetas := mem.make_unmanaged_array[ast.NodeListMeta](snap.list_metas.len, snap.list_metas.len)
 	if snap.list_metas.len > 0 {
 		unsafe {
 			C.memcpy(lmetas.data, snap.list_metas.data, uint(snap.list_metas.len) * sizeof(ast.NodeListMeta))
@@ -1393,7 +1386,7 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		script_kind:                snap.script_kind
 		language_variant:           snap.language_variant
 		parse_diagnostics:          diags_copy
-		identifiers:                idents
+		identifiers:                []mem.AtomId{}
 		referenced_files:           clone_file_refs(snap.referenced_files)
 		type_reference_directives:  clone_file_refs(snap.type_reference_directives)
 		lib_directives:             clone_file_refs(snap.lib_directives)
@@ -1579,13 +1572,9 @@ fn instantiate_klib_v4_direct(data []u8, file_name string, path string, text str
 	external_module_indicator := r.u32()!
 	common_js_module_indicator := r.u32()!
 
-	idents_view := r.u32_view_len()!
-	mut idents := []mem.AtomId{cap: idents_view.len}
-	for sid in idents_view {
-		if sid < u32(remap.len) {
-			idents << remap[sid]
-		}
-	}
+	idents_n := int(r.u32()!)
+	r.need(idents_n * 4)!
+	r.pos += idents_n * 4
 
 	referenced_files := r.file_refs()!
 	type_reference_directives := r.file_refs()!
@@ -1669,7 +1658,7 @@ fn instantiate_klib_v4_direct(data []u8, file_name string, path string, text str
 		script_kind:                script_kind
 		language_variant:           language_variant
 		parse_diagnostics:          parse_diagnostics
-		identifiers:                idents
+		identifiers:                []mem.AtomId{}
 		referenced_files:           referenced_files
 		type_reference_directives:  type_reference_directives
 		lib_directives:             lib_directives
