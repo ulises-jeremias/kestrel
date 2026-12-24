@@ -21,14 +21,15 @@ pub mut:
 
 pub struct InferenceContext {
 pub mut:
-	inferences    []InferenceInfo
-	mapper        MapperId
-	erased_mapper MapperId
-	blocked       bool
-	visited_pos   mem.FlatMapU64[u8]
-	visited_neg   mem.FlatMapU64[u8]
-	has_tp_cache  mem.FlatMapU64[u8]
-	tp_seen       mem.FlatMapU64[u8]
+	inferences     []InferenceInfo
+	mapper         MapperId
+	erased_mapper  MapperId
+	blocked        bool
+	skip_identical bool
+	visited_pos    mem.FlatMapU64[u8]
+	visited_neg    mem.FlatMapU64[u8]
+	has_tp_cache   mem.FlatMapU64[u8]
+	tp_seen        mem.FlatMapU64[u8]
 }
 
 pub fn (mut ctx InferenceContext) free() {
@@ -71,7 +72,8 @@ pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) Infere
 		}
 	}
 	return InferenceContext{
-		inferences: infos
+		inferences:     infos
+		skip_identical: true
 	}
 }
 
@@ -82,6 +84,7 @@ fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) Inference
 		ctx.mapper = nil_mapper_id
 		ctx.erased_mapper = nil_mapper_id
 		ctx.blocked = false
+		ctx.skip_identical = true
 		ctx.visited_pos.clear()
 		ctx.visited_neg.clear()
 		ctx.has_tp_cache.clear()
@@ -336,7 +339,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
 		return
 	}
-	if source == target {
+	if ctx.skip_identical && source == target {
 		return
 	}
 	vkey := (u64(source) << 32) | u64(target)
@@ -823,7 +826,8 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	ssig := c.store.get_sig(s_call0)
 	tsig := c.store.get_sig(t_call0)
 	mut eff_ssig := *ssig
-	if ssig.type_params_len > 0 && tsig.type_params_len == 0 {
+	used_s_ctx := ssig.type_params_len > 0 && tsig.type_params_len == 0
+	if used_s_ctx {
 		s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
 		np := if ssig.params_len < tsig.params_len { ssig.params_len } else { tsig.params_len }
 		mut p_tps := []mem.TypeId{}
@@ -865,6 +869,13 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 			s_inferred.free()
 		}
 		eff_ssig = *c.store.get_sig(c.instantiate_signature(s_call0, s_mapper))
+	}
+	prev_skip_eq := ctx.skip_identical
+	if used_s_ctx {
+		ctx.skip_identical = true
+	}
+	defer {
+		ctx.skip_identical = prev_skip_eq
 	}
 	t_has_rest := tsig.params_len > 0
 		&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest
@@ -1822,7 +1833,9 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				if c.sf.kind(callee_expr) == .property_access_expression
 					|| c.sf.kind(callee_expr) == .element_access_expression {
 					recv_ty := c.check_expression(c.sf.tree.expression_of(callee_expr))
+					ctx.skip_identical = false
 					c.infer_types(mut ctx, recv_ty, sig.this_param_type, false, 0)
+					ctx.skip_identical = true
 				}
 			}
 			ctx_ret := c.get_contextual_type_for_node(call_expr)
@@ -1894,7 +1907,9 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				if arg == mem.nil_node_id {
 					if pre_arg_types.len == args.len && pre_arg_types[i] != mem.nil_type_id {
 						pass1_args[i] = pre_arg_types[i]
+						ctx.skip_identical = false
 						c.infer_types(mut ctx, pre_arg_types[i], p_ty, false, 0)
+						ctx.skip_identical = true
 					}
 					continue
 				}
@@ -1970,9 +1985,13 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					deferred_generic[i] = true
 					continue
 				}
+				ctx.skip_identical = false
 				c.infer_types(mut ctx, arg_ty, p_ty, false, 0)
+				ctx.skip_identical = true
 			}
+			ctx.skip_identical = false
 			c.infer_rest_tuple_arg(mut ctx, sig, type_params, args, pass1_args, empty_view[mem.TypeId]())
+			ctx.skip_identical = true
 			// Compute contextual return-type inferences as non-mutating fallback for Pass 2 context;
 			// only commit into ctx.inferences after Pass 2 for type params with no arg candidates.
 			if ctx_ret != mem.nil_type_id && sig.resolved_ret_type != mem.nil_type_id && !has_ret_ctx {
