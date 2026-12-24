@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry</title>
+  <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified benchmark telemetry across 11 real-world codebases.">
+  <meta property="og:title" content="Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry">
+  <meta property="og:description" content="100% corpus file/line parity, 10/10 emit parity, 1.75 MiB 100-edit LSP RSS delta, and lower compiler heap across 11 real-world repositories.">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/svg+xml" href="assets/kestrel-logo.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="Kestrel Home">
+        <img src="assets/kestrel-logo.svg" alt="Kestrel logo" width="32" height="32">
+        <span class="brand-name">Kestrel</span>
+        <span class="brand-tag">TS 7.x / Pure V</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a href="#telemetry">Benchmarks</a>
+        <a href="#phases">Phases</a>
+        <a href="#matrix">11-Repo Matrix</a>
+        <a href="#engineering">Architecture</a>
+        <a href="#upstream">Upstream V</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="btn btn-ghost" href="https://github.com/ulises-jeremias/kestrel/blob/main/bench/methodology.md" target="_blank" rel="noopener noreferrer">Methodology</a>
+        <a class="btn btn-primary" href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero container">
+      <div class="status-banner" id="snapshot-banner" role="status">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <span id="snapshot-label">Pre-M9 Wave 8/9 Measured Snapshot (Authoritative 24-Round M9 Suite In Progress)</span>
+        <code class="commit-pill" id="snapshot-commit">commit 415123d</code>
+      </div>
+
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <h1>Native TypeScript 7.x compiler &amp; LSP in pure V.</h1>
+          <p class="hero-lead">
+            Zero Node.js, zero V8 runtime, and zero external compiler delegation. Kestrel compiles TypeScript with SWAR-accelerated lexing, unmanaged C-heap slabs, and work-stealing parallel checking across 11 real-world codebases up to 3.75M lines.
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#telemetry">Explore live telemetry</a>
+            <a class="btn btn-ghost" href="#matrix">Inspect 11-repo table</a>
+          </div>
+        </div>
+        <div class="hero-emblem" aria-hidden="true">
+          <div class="emblem-ring"></div>
+          <img src="assets/kestrel-logo.svg" alt="" width="200" height="200">
+        </div>
+      </div>
+
+      <section class="kpi-grid" aria-label="Headline Engineering Metrics">
+        <article class="kpi-card">
+          <div class="kpi-eyebrow">Corpus &amp; Emit Parity</div>
+          <div class="kpi-value" id="kpi-parity">100%</div>
+          <div class="kpi-detail">11/11 repos match tsc 7.1.2 file and line counts. 10/10 emit and incremental .tsbuildinfo tests match with zero byte diffs.</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-eyebrow">LSP 100-Edit Lifetime</div>
+          <div class="kpi-value" id="kpi-lsp">+1.75 MiB</div>
+          <div class="kpi-detail">Total RSS growth over 100 live edits at 3.44 ms median latency (215x less growth and 8.6x faster than Wave 7's +366.79 MiB).</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-eyebrow">Compiler Heap Leadership</div>
+          <div class="kpi-value" id="kpi-heap">11 / 11</div>
+          <div class="kpi-detail">Lower compiler heap used (77.8 to 1,200.1 MiB) than ts-rust-pr215 (89.2 to 2,410.0 MiB) and tsc 7.1.2 (121.9 to 3,945.1 MiB).</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-eyebrow">Pure V + Upstream Impact</div>
+          <div class="kpi-value" id="kpi-upstream">7 PRs &amp; Issues</div>
+          <div class="kpi-detail">Standalone V 0.5.3 native binary driving 7 upstream vlang/v contributions across atomics, SIMD movemask, and noscan C codegen.</div>
+        </article>
+      </section>
+    </section>
+
+    <section id="telemetry" class="section container">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker">Interactive Telemetry</span>
+          <h2>11-codebase benchmark comparator</h2>
+          <p class="section-sub">
+            Switch between compiler heap (comparable to competitor Memory used), full OS Peak RSS (including unmanaged slab reservations currently being tuned in Wave 9/10), wall-clock runtime, and pure type-check phase latency.
+          </p>
+        </div>
+        <div class="metric-tabs" role="tablist" aria-label="Benchmark Metric Selector">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-metric="gc_mb">Compiler Heap (MiB)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-metric="rss_mb">OS Peak RSS (MiB)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-metric="wall_s">Wall Time (s)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-metric="check_s">Check Phase (s)</button>
+        </div>
+      </div>
+
+      <div class="panel telemetry-panel">
+        <div class="panel-toolbar">
+          <div class="project-pills" id="project-pills" role="group" aria-label="Select benchmark project"></div>
+          <div class="mode-toggle" role="group" aria-label="Kestrel Mode">
+            <span class="toggle-label">Focus:</span>
+            <button class="chip-btn active" data-kmode="fast" aria-pressed="true">Kestrel --fast</button>
+            <button class="chip-btn" data-kmode="default" aria-pressed="false">Kestrel default</button>
+          </div>
+        </div>
+
+        <div class="telemetry-split">
+          <div class="racing-pane">
+            <div class="pane-head">
+              <div>
+                <h3 id="racing-title">trpc-server (944 files, 210,271 lines)</h3>
+                <p class="pane-note" id="racing-note"></p>
+              </div>
+              <div class="badge-lower">Lower is better</div>
+            </div>
+            <div id="racing-bars" class="racing-bars" aria-live="polite"></div>
+          </div>
+
+          <div class="overview-pane">
+            <div class="pane-head">
+              <div>
+                <h3>All 11 repositories</h3>
+                <p class="pane-note" id="overview-subtitle">Kestrel (--fast) vs ts-rust-pr215, tsrs 7.1.0, tsc 7.1.2, and tsgo.</p>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <svg id="overview-svg" viewBox="0 0 640 380" role="img" aria-label="Cross-project comparison chart"></svg>
+            </div>
+          </div>
+        </div>
+
+        <div class="integrity-note" id="metric-caveat"></div>
+      </div>
+    </section>
+
+    <section id="phases" class="section container">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker">Execution Profile</span>
+          <h2>Compiler pipeline phase breakdown</h2>
+          <p class="section-sub">
+            Time spent in Config, Parse, Bind, Check, and Other (module merge, diagnostics, teardown) from --extendedDiagnostics across all 11 codebases.
+          </p>
+        </div>
+        <div class="legend-inline" aria-label="Phase Colors">
+          <span class="leg-item"><i class="swatch sw-config"></i>Config</span>
+          <span class="leg-item"><i class="swatch sw-parse"></i>Parse</span>
+          <span class="leg-item"><i class="swatch sw-bind"></i>Bind</span>
+          <span class="leg-item"><i class="swatch sw-check"></i>Check</span>
+          <span class="leg-item"><i class="swatch sw-other"></i>Other</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div id="phase-bars" class="phase-grid"></div>
+      </div>
+    </section>
+
+    <section id="matrix" class="section container">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker">Verified Numbers</span>
+          <h2>Complete 11-repository comparison matrix</h2>
+          <p class="section-sub">
+            Click column headers to sort. Competitor timeouts (SIGKILL past 22s under host limits) are marked explicitly.
+          </p>
+        </div>
+      </div>
+
+      <div class="panel table-panel">
+        <div class="table-scroll">
+          <table class="data-table" id="matrix-table">
+            <thead>
+              <tr>
+                <th data-sort="name">Repository</th>
+                <th data-sort="files" class="num">Files</th>
+                <th data-sort="lines" class="num">Lines</th>
+                <th data-sort="k_wall" class="num">Kestrel Wall</th>
+                <th data-sort="k_gc" class="num">Kestrel Heap</th>
+                <th data-sort="k_rss" class="num">Kestrel RSS</th>
+                <th data-sort="pr215_wall" class="num">ts-rust-pr215</th>
+                <th data-sort="tsrs_wall" class="num">tsrs 7.1.0</th>
+                <th data-sort="tsc_wall" class="num">tsc 7.1.2</th>
+                <th data-sort="tsgo_wall" class="num">tsgo</th>
+              </tr>
+            </thead>
+            <tbody id="matrix-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="engineering" class="section container">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker">Systems Architecture</span>
+          <h2>How Kestrel cuts GC pressure and boosts throughput</h2>
+          <p class="section-sub">
+            Measured wins from Wave 8 and Wave 9 profiling (Clang ThinLTO, PGO, -gc none, and unmanaged slab reclamation).
+          </p>
+        </div>
+      </div>
+
+      <div class="facts-grid">
+        <article class="panel fact-card">
+          <h3>LSP &amp; incremental snapshot reclamation</h3>
+          <p>
+            Commit <code>1207307</code> caches an immutable standard library baseline and reclaims AST/checker slabs across edits instead of retaining old snapshot pages.
+          </p>
+          <div class="stat-pair">
+            <div>
+              <span class="stat-label">100-edit RSS delta</span>
+              <strong class="stat-big win">+1.75 MiB</strong>
+              <span class="stat-prev">Wave 7: +366.79 MiB</span>
+            </div>
+            <div>
+              <span class="stat-label">Median edit latency</span>
+              <strong class="stat-big win">3.44 ms</strong>
+              <span class="stat-prev">Wave 7: 27.75 ms</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel fact-card">
+          <h3>Zero-GC execution (-gc none)</h3>
+          <p>
+            Moving AST lists, FlowNodes, and symbol tables into unmanaged C slabs lets small and medium projects run without Boehm GC at 15% to 30% higher speed.
+          </p>
+          <ul class="mini-bars" id="gc-none-list"></ul>
+        </article>
+
+        <article class="panel fact-card">
+          <h3>Clang PGO + ThinLTO release builds</h3>
+          <p>
+            Profile-guided optimization with ThinLTO (trained only on small repos, tested on held-out sentry and t3-server) cuts runtime by up to 16% cleanly.
+          </p>
+          <ul class="mini-bars" id="pgo-list"></ul>
+        </article>
+
+        <article class="panel fact-card">
+          <h3>Active Wave 9/10 optimization targets</h3>
+          <p>
+            Honest bottlenecks still in flight before the 24-round M9 gate:
+          </p>
+          <ul class="roadmap-list">
+            <li>Shrinking unmanaged FlowNode (128B to 32B) and Type/Symbol slab sizes to drop OS Peak RSS by 2x to 3x on sentry and vscode.</li>
+            <li>Cutting fstatat64/readdir config overhead on 11K-file trees and hoisting module GC allocations.</li>
+            <li>Eliminating remaining checker GC churn so -gc none scales safely to vscode and t3-server.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section id="upstream" class="section container">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker">Open Source Ecosystem</span>
+          <h2>Upstream vlang/v contributions</h2>
+          <p class="section-sub">
+            Compiler stress-testing at 3.75M lines surfaced 7 concrete improvements submitted directly to V.
+          </p>
+        </div>
+      </div>
+
+      <div class="upstream-grid" id="upstream-grid"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/kestrel-logo.svg" alt="" width="24" height="24">
+        <span>Kestrel TypeScript Compiler</span>
+      </div>
+      <p class="footer-copy">
+        Built in pure V 0.5.3. Data generated by <code>site/scripts/generate_data.py</code> from verified repository audits.
+      </p>
+      <div class="footer-links">
+        <a href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ulises-jeremias/kestrel/blob/main/NOTICE.md" target="_blank" rel="noopener noreferrer">License &amp; Notice</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
