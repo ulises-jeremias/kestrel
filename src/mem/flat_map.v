@@ -290,6 +290,21 @@ pub fn (mut m FlatMapU32) clear() {
 	m.tombstones = 0
 }
 
+// shrink_to_fit reduces slot capacity to fit current entries when over-allocated.
+pub fn (mut m FlatMapU32) shrink_to_fit() {
+	if m.slots.len <= 16 {
+		return
+	}
+	mut cap := 16
+	target := if m.len < 8 { 16 } else { m.len * 2 }
+	for cap < target {
+		cap <<= 1
+	}
+	if cap < m.slots.len {
+		m.rehash(cap)
+	}
+}
+
 // free releases the unmanaged slot buffer.
 pub fn (mut m FlatMapU32) free() {
 	free_unmanaged_array(mut m.slots)
@@ -371,7 +386,9 @@ fn (mut m FlatMap[V]) rehash(new_cap int) {
 // set inserts or updates `key -> val`.
 @[direct_array_access]
 pub fn (mut m FlatMap[V]) set(key u32, val V) {
-	if m.len >= m.grow {
+	if m.states.len == 0 {
+		m.rehash(16)
+	} else if m.len >= m.grow {
 		m.rehash(m.states.len * 2)
 	}
 	mut idx := hash_u32(key) & m.mask
@@ -421,6 +438,9 @@ pub fn (m &FlatMap[V]) get(key u32) ?V {
 // delete removes `key` and returns true if present.
 @[direct_array_access]
 pub fn (mut m FlatMap[V]) delete(key u32) bool {
+	if m.len == 0 || m.states.len == 0 {
+		return false
+	}
 	mut idx := hash_u32(key) & m.mask
 	for {
 		st := m.states[idx]
@@ -455,6 +475,21 @@ pub fn (mut m FlatMap[V]) clear() {
 	m.len = 0
 }
 
+// shrink_to_fit releases unused capacity when entries are much fewer than slots.
+pub fn (mut m FlatMap[V]) shrink_to_fit() {
+	if m.states.len <= 16 {
+		return
+	}
+	mut cap := 16
+	target := if m.len < 8 { 16 } else { m.len * 2 }
+	for cap < target {
+		cap <<= 1
+	}
+	if cap < m.states.len {
+		m.rehash(cap)
+	}
+}
+
 // free releases internal slices.
 pub fn (mut m FlatMap[V]) free() {
 	unsafe {
@@ -462,6 +497,8 @@ pub fn (mut m FlatMap[V]) free() {
 		m.keys.free()
 		m.vals.free()
 	}
+	m.mask = 0
+	m.grow = 0
 	m.len = 0
 }
 
@@ -738,6 +775,21 @@ pub fn (mut m FlatMapU64[V]) clear() {
 	}
 	m.len = 0
 	m.tombstones = 0
+}
+
+// shrink_to_fit reduces the packed C-heap buffer to fit current entries.
+pub fn (mut m FlatMapU64[V]) shrink_to_fit() {
+	if m.cap <= 16 {
+		return
+	}
+	mut cap := 16
+	target := if m.len < 8 { 16 } else { m.len * 2 }
+	for cap < target {
+		cap <<= 1
+	}
+	if cap < m.cap {
+		m.rehash(cap)
+	}
 }
 
 // free releases the single packed C-heap backing buffer.

@@ -187,3 +187,91 @@ fn test_wave11_dedup_hash_path_template_digits_and_case_insensitive_display() {
 	})
 	assert out.starts_with('file.ts(1,1): error TS2322:')
 }
+
+fn test_diagnostic_collection_sort_dedup_and_free() {
+	t2322 := diagnostic_by_code(2322) or { panic('missing TS2322') }
+	t1005 := diagnostic_by_code(1005) or { panic('missing TS1005') }
+
+	// Template edge cases (literal fast-path, unmatched placeholder, empty output)
+	assert format_template('plain text', ['x']) == 'plain text'
+	assert format_template('keep {99}', ['x']) == 'keep {99}'
+	assert format_template('{0}', ['']) == ''
+
+	mut col := new_diagnostic_collection(64)
+	assert col.is_empty()
+
+	mut order := map[u32]int{}
+	order[1] = 1
+	order[2] = 0
+	defer {
+		unsafe {
+			order.free()
+		}
+	}
+
+	// Add > 32 items out of order with duplicates and chains to exercise introsort + O(N) in-place dedup + free
+	for i in 0 .. 25 {
+		fid := if (i & 1) == 0 { mem.FileId(1) } else { mem.FileId(2) }
+		fname := if fid == 1 { 'b.ts' } else { 'a.ts' }
+		mut d := new_diagnostic(fid, fname, i32((25 - i) * 3), 2, t2322, 'string', 'number')
+		if i == 0 {
+			d.message_chain = [
+				new_diagnostic(fid, fname, 0, 1, t1005, ';'),
+			]
+			d.related = [
+				new_diagnostic(fid, fname, 1, 1, t1005, '}'),
+			]
+		}
+		col.add(d)
+		// Add duplicate to verify dropped entries are freed cleanly
+		mut dup := new_diagnostic(fid, fname, i32((25 - i) * 3), 2, t2322, 'string', 'number')
+		if i == 0 {
+			dup.message_chain = [
+				new_diagnostic(fid, fname, 0, 1, t1005, ';'),
+			]
+			dup.related = [
+				new_diagnostic(fid, fname, 1, 1, t1005, '}'),
+			]
+		}
+		col.add(dup)
+	}
+	assert col.len() == 50
+
+	col.sort(order)
+	col.deduplicate()
+	assert col.len() == 25
+	items := col.items()
+	// file_order[2] = 0 comes before file_order[1] = 1
+	assert items[0].file_id == 2
+	for idx in 1 .. items.len {
+		assert compare_diagnostics(&items[idx - 1], &items[idx], order) <= 0
+	}
+
+	// Small in-place dedup path (<= 16)
+	mut small := [
+		new_diagnostic(mem.FileId(1), 's.ts', 0, 1, t1005, ';'),
+		new_diagnostic(mem.FileId(1), 's.ts', 0, 1, t1005, ';'),
+		new_diagnostic(mem.FileId(1), 's.ts', 5, 1, t1005, ','),
+	]
+	deduplicate_diagnostics_in_place(mut small)
+	assert small.len == 2
+	free_diagnostics(mut small)
+
+	// Clear & idempotent Diagnostic.free()
+	col.clear()
+	assert col.is_empty()
+	col.add(new_diagnostic(mem.FileId(1), 'c.ts', 0, 1, t1005, ';'))
+	assert col.len() == 1
+	col.free()
+
+	mut single := new_diagnostic(mem.FileId(1), 'z.ts', 0, 1, t2322, 'A', 'B')
+	single.free()
+	single.free()
+
+	mut lm2 := new_line_map('a\nb\nc\n')
+	assert lm2.line_count() == 4
+	lm2.free()
+
+	mut cat := load_locale_catalog('en', 'lib/loc') or { panic(err) }
+	cat.free()
+}

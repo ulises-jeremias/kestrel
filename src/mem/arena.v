@@ -147,6 +147,28 @@ pub fn free_unmanaged_array[T](mut arr []T) {
 	}
 }
 
+// shrink_unmanaged_array trims unused tail capacity of an unmanaged []T via C.realloc.
+pub fn shrink_unmanaged_array[T](mut arr []T) {
+	if arr.data == unsafe { nil } || arr.cap <= 16 {
+		return
+	}
+	keep := if arr.len < 16 { 16 } else { arr.len }
+	if arr.cap <= keep {
+		return
+	}
+	slack := arr.cap - keep
+	if slack <= 16 && slack * 4 <= arr.cap {
+		return
+	}
+	next := unsafe { C.realloc(arr.data, uint(keep) * uint(sizeof(T))) }
+	if next != unsafe { nil } {
+		unsafe {
+			arr.data = next
+			arr.cap = keep
+		}
+	}
+}
+
 // UnmanagedBuf[T] is a zero-GC flat dynamic buffer backed by C.calloc/C.realloc/C.free.
 @[nocopy]
 pub struct UnmanagedBuf[T] {
@@ -241,6 +263,22 @@ pub fn (b &UnmanagedBuf[T]) as_slice() []T {
 			element_size: int(sizeof(T))
 			flags:        .is_slice | .noscan_data
 		}
+	}
+}
+
+// shrink_to_fit releases unused tail capacity from the C-heap buffer.
+pub fn (mut b UnmanagedBuf[T]) shrink_to_fit() {
+	if b.data == unsafe { nil } || b.cap <= 16 {
+		return
+	}
+	keep := if b.len < 16 { 16 } else { b.len }
+	if b.cap <= keep {
+		return
+	}
+	next := unsafe { C.realloc(b.data, uint(keep) * uint(sizeof(T))) }
+	if next != unsafe { nil } {
+		b.data = unsafe { &T(next) }
+		b.cap = keep
 	}
 }
 
@@ -356,6 +394,22 @@ pub fn (mut s NoscanSlab[T]) reset() {
 		}
 	} else {
 		s.len = 0
+	}
+}
+
+// shrink_to_fit releases unused tail capacity from the C-heap slab.
+pub fn (mut s NoscanSlab[T]) shrink_to_fit() {
+	if s.data == unsafe { nil } || s.cap <= 16 {
+		return
+	}
+	keep := if s.len < 16 { 16 } else { s.len }
+	if s.cap <= keep {
+		return
+	}
+	next := unsafe { C.realloc(s.data, uint(keep) * uint(sizeof(T))) }
+	if next != unsafe { nil } {
+		s.data = unsafe { &T(next) }
+		s.cap = keep
 	}
 }
 
@@ -523,6 +577,25 @@ pub fn (a &BumpArena) used_bytes() u64 {
 @[inline; noalloc]
 pub fn (mut a BumpArena) reset() {
 	a.used = 0
+}
+
+// shrink_to_fit trims unused tail capacity of the BumpArena when unmanaged.
+pub fn (mut a BumpArena) shrink_to_fit() {
+	if !a.unmanaged || a.data.data == unsafe { nil } {
+		return
+	}
+	keep := if a.used < 4096 { 4096 } else { int(a.used) }
+	if a.data.cap <= keep {
+		return
+	}
+	next := unsafe { C.realloc(a.data.data, uint(keep)) }
+	if next != unsafe { nil } {
+		unsafe {
+			a.data.data = next
+			a.data.cap = keep
+			a.data.len = keep
+		}
+	}
 }
 
 // free releases the arena's backing buffer.
@@ -812,6 +885,24 @@ pub fn (mut p NodeSlabPool) reset() {
 		}
 	}
 	p.count = 0
+}
+
+// shrink_to_fit releases unused tail words from an unmanaged NodeSlabPool.
+pub fn (mut p NodeSlabPool) shrink_to_fit() {
+	if !p.unmanaged || p.words.data == unsafe { nil } {
+		return
+	}
+	keep := if p.words.len < 256 { 256 } else { p.words.len }
+	if p.words.cap <= keep {
+		return
+	}
+	next := unsafe { C.realloc(p.words.data, uint(keep) * 4) }
+	if next != unsafe { nil } {
+		unsafe {
+			p.words.data = next
+			p.words.cap = keep
+		}
+	}
 }
 
 // free releases the node pool backing buffer.

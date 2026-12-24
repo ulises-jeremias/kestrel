@@ -657,3 +657,215 @@ fn test_atom_table_lockfree_reads_views_and_concurrent_segments() {
 	assert table.equals_str(empty_atom_id, '')
 	assert !table.equals_str(sample, 'wrong')
 }
+
+fn test_atom_table_preseed_well_known_and_concurrent() {
+	wk_count := well_known_atom_count()
+	assert wk_count > 100 && wk_count <= 256
+	// Verify every well-known atom is non-empty and unique
+	mut seen := map[string]bool{}
+	for i in 1 .. wk_count + 1 {
+		txt := well_known_atom_text(AtomId(i))
+		assert txt != ''
+		assert !seen[txt]
+		seen[txt] = true
+		assert lookup_well_known_atom(txt) or { AtomId(0) } == AtomId(i)
+	}
+	assert well_known_atom_text(empty_atom_id) == ''
+
+	// Calling preseed_well_known_atoms() after dynamic insert must return false safely
+	mut non_empty := new_atom_table()
+	dyn0 := non_empty.intern('custom_before_preseed')
+	assert !non_empty.preseed_well_known_atoms()
+	assert !non_empty.is_preseeded()
+	assert non_empty.text_view(dyn0) == 'custom_before_preseed'
+	non_empty.free()
+
+	// Fresh preseeded AtomTable
+	mut table := new_preseeded_atom_table()
+	defer {
+		table.free()
+	}
+	assert table.is_preseeded()
+	assert table.preseeded_atom_count() == wk_count
+	assert table.count() == wk_count
+	assert table.preseed_well_known_atoms() // idempotent
+
+	for i in 1 .. wk_count + 1 {
+		txt := well_known_atom_text(AtomId(i))
+		id := table.intern(txt)
+		assert id == AtomId(i)
+		assert (table.get(txt) or { empty_atom_id }) == AtomId(i)
+		assert table.text_view(id) == txt
+		assert table.text(id) == txt
+		assert table.equals_str(id, txt)
+		assert table.len_of(id) == txt.len
+		assert table.hash_of(id) == well_known_atom_hash(id)
+	}
+
+	// Dynamic atoms must get AtomIds > 256 without colliding with well-known IDs
+	dyn := table.intern('myDynamicIdentifier_W13')
+	assert dyn > AtomId(256)
+	assert table.text_view(dyn) == 'myDynamicIdentifier_W13'
+
+	// Concurrent preseeded + dynamic interns and lock-free reads
+	mut threads := []thread{}
+	for t in 0 .. 4 {
+		threads << spawn fn [mut table, t, wk_count] () {
+			for i in 0 .. 800 {
+				wk := well_known_atom_text(AtomId((i % wk_count) + 1))
+				assert table.intern(wk) == AtomId((i % wk_count) + 1)
+				assert table.text_view(AtomId((i % wk_count) + 1)) == wk
+
+				ds := 'wk_dyn_${t}_${i}'
+				did := table.intern(ds)
+				assert did > AtomId(256)
+				assert table.text_view(did) == ds
+			}
+		}()
+	}
+	threads.wait()
+	assert table.count() == wk_count + 1 + 4 * 800
+}
+
+fn test_shared_total_cap_shrink_and_concurrent_reclaim() {
+	// Explicit total_cap divides across 64 shards
+	mut sset := new_shared_handle_set_total(4096)
+	assert sset.total_homes() == 4096
+	mut pmap := new_shared_pair_map_total(4096)
+	assert pmap.total_homes() == 4096
+
+	// Over-provisioned set/map shrinks cleanly while keeping all entries
+	mut big_set := new_shared_handle_set(512)
+	assert big_set.total_homes() == 512 * 64
+	for i in u32(1) .. u32(128) {
+		assert big_set.insert(hash_u32(i), i)
+	}
+	big_set.shrink()
+	assert big_set.total_homes() < 512 * 64
+	for i in u32(1) .. u32(128) {
+		assert big_set.contains(hash_u32(i), i)
+	}
+	big_set.free()
+
+	mut big_map := new_shared_pair_map(512)
+	assert big_map.total_homes() == 512 * 64
+	for i in u64(1) .. u64(128) {
+		assert big_map.insert_or_get(i * 131 + 7, u32(i)) == u32(i)
+	}
+	big_map.shrink()
+	assert big_map.total_homes() < 512 * 64
+	for i in u64(1) .. u64(128) {
+		assert (big_map.get(i * 131 + 7) or { 0 }) == u32(i)
+	}
+	big_map.free()
+
+	// Stress test: concurrent writers & readers forcing shard doublings WHILE
+	// reclaim_retired() and shrink() execute concurrently mid-run under v -race!
+	mut stop := new_cancel_token()
+	mut threads := []thread{}
+	for w in 0 .. 4 {
+		threads << spawn fn [mut sset, mut pmap, w] () {
+			base := u32(w * 2500 + 1)
+			for i in u32(0) .. u32(2500) {
+				id := base + i
+				h := hash_u32(id)
+				sset.insert(h, id)
+				assert sset.contains(h, id)
+
+				k := (u64(id) << 32) | u64(id ^ 0x5a5a)
+				got := pmap.insert_or_get(k, id * 7)
+				assert got == id * 7
+				assert (pmap.get(k) or { 0 }) == id * 7
+			}
+		}()
+	}
+	for _ in 0 .. 2 {
+		threads << spawn fn [mut sset, mut pmap, stop] () {
+			for !stop.is_cancelled() {
+				sset.reclaim_retired()
+				pmap.reclaim_retired()
+				for probe in u32(1) .. u32(200) {
+					_ = sset.contains(hash_u32(probe), probe)
+					_ = pmap.get((u64(probe) << 32) | u64(probe ^ 0x5a5a))
+				}
+			}
+		}()
+	}
+	// Wait for writers? Since writers and reclaimers are in `threads`, let's signal stop after writers join
+	// Re-structure: wait on writer handles first, then stop reclaimers.
+	mut writers := threads[..4].clone()
+	mut reclaimers := threads[4..].clone()
+	writers.wait()
+	stop.cancel()
+	reclaimers.wait()
+
+	assert sset.count() == 10000
+	assert pmap.count() == 10000
+	for id in u32(1) .. u32(10001) {
+		assert sset.contains(hash_u32(id), id)
+		k := (u64(id) << 32) | u64(id ^ 0x5a5a)
+		assert (pmap.get(k) or { 0 }) == id * 7
+	}
+
+	sset.free()
+	pmap.free()
+}
+
+fn test_shrink_to_fit_arena_and_flat_maps() {
+	mut arr := make_unmanaged_array[u32](256, 10)
+	for i in 0 .. 10 {
+		arr[i] = u32(i + 1)
+	}
+	shrink_unmanaged_array(mut arr)
+	assert arr.cap == 16 && arr.len == 10
+	assert arr[9] == 10
+	free_unmanaged_array(mut arr)
+
+	mut ubuf := new_unmanaged_buf[u64](256)
+	ubuf.push(42)
+	ubuf.push(99)
+	ubuf.shrink_to_fit()
+	assert ubuf.cap == 16 && ubuf.get(1) == 99
+	ubuf.free()
+
+	mut slab := new_noscan_slab[u32](256)
+	id1 := slab.push(777)
+	slab.shrink_to_fit()
+	assert slab.cap == 16 && slab.get(id1) == 777
+	slab.free()
+
+	mut npool := new_node_slab_pool(2048)
+	nid := npool.alloc_node(NodeHeader{
+		kind: 12
+	}, 2)
+	npool.shrink_to_fit()
+	assert npool.words.cap == 256 && npool.kind(nid) == 12
+	npool.free()
+
+	mut arena := new_bump_arena(65536)
+	off, len := arena.push_string('small')
+	arena.shrink_to_fit()
+	assert arena.data.cap == 4096 && arena.slice(off, len).bytestr() == 'small'
+	arena.free()
+
+	mut fm32 := new_flat_map_u32(512)
+	fm32.set(7, 70)
+	fm32.set(0xffff_ffff, 99)
+	fm32.shrink_to_fit()
+	assert fm32.slots.len == 16
+	assert (fm32.get(7) or { 0 }) == 70
+	assert (fm32.get(0xffff_ffff) or { 0 }) == 99
+	fm32.free()
+
+	mut fm64 := new_flat_map_u64[u32](512)
+	fm64.set(11, 110)
+	fm64.shrink_to_fit()
+	assert fm64.cap == 16 && (fm64.get(11) or { 0 }) == 110
+	fm64.free()
+
+	mut fm := new_flat_map[int](256)
+	fm.set(5, 55)
+	fm.shrink_to_fit()
+	assert fm.states.len == 16 && (fm.get(5) or { 0 }) == 55
+	fm.free()
+}

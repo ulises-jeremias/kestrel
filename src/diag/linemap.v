@@ -11,7 +11,22 @@ pub:
 // new_line_map builds an ECMAScript LineMap using u64 SWAR newline scanning.
 // Recognizes '\n', '\r', '\r\n' (as a single break), U+2028 (LS), and U+2029 (PS).
 pub fn new_line_map(text string) LineMap {
-	return new_line_map_bytes(unsafe { text.bytes() })
+	if text == '' {
+		return LineMap{
+			line_starts: [i32(0)]
+			is_ascii:    true
+		}
+	}
+	view := unsafe {
+		array{
+			data:         text.str
+			len:          text.len
+			cap:          text.len
+			element_size: 1
+			flags:        .is_slice | .noscan_data
+		}
+	}
+	return new_line_map_bytes(view)
 }
 
 // new_line_map_bytes builds an ECMAScript LineMap over raw UTF-8 byte slice `buf`.
@@ -63,6 +78,13 @@ pub fn new_line_map_bytes(buf []u8) LineMap {
 @[inline; noalloc]
 pub fn (lm &LineMap) line_count() int {
 	return lm.line_starts.len
+}
+
+// free releases the line_starts slice buffer.
+pub fn (mut lm LineMap) free() {
+	unsafe {
+		lm.line_starts.free()
+	}
 }
 
 // line_of_position returns the 0-based line number for byte offset pos.

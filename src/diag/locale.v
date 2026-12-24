@@ -26,9 +26,21 @@ pub:
 	messages map[string]string
 }
 
+// free releases the localized message map under -gc none.
+pub fn (mut c LocaleCatalog) free() {
+	unsafe {
+		c.messages.free()
+	}
+}
+
 // normalize_locale_tag canonicalizes a BCP-47 locale tag to a supported catalog tag or 'en'.
 pub fn normalize_locale_tag(raw string) string {
-	trimmed := raw.trim_space().replace('_', '-')
+	trimmed_ws := raw.trim_space()
+	trimmed := if trimmed_ws.contains('_') {
+		trimmed_ws.replace('_', '-')
+	} else {
+		trimmed_ws
+	}
 	if trimmed == '' {
 		return 'en'
 	}
@@ -72,9 +84,30 @@ pub fn load_locale_catalog(locale_tag string, loc_dir string) !LocaleCatalog {
 		return error('locale catalog not found: ' + path)
 	}
 	compressed := os.read_bytes(path)!
+	defer {
+		unsafe {
+			compressed.free()
+		}
+	}
 	decompressed := gzip.decompress(compressed)!
-	raw := json2.decode[json2.Any](decompressed.bytestr())!
+	defer {
+		unsafe {
+			decompressed.free()
+		}
+	}
+	json_str := decompressed.bytestr()
+	defer {
+		unsafe {
+			json_str.free()
+		}
+	}
+	raw := json2.decode[json2.Any](json_str)!
 	mp := raw.as_map()
+	defer {
+		unsafe {
+			mp.free()
+		}
+	}
 	mut msgs := map[string]string{}
 	for k, v in mp {
 		msgs[k] = v.str()

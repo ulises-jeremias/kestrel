@@ -210,3 +210,48 @@ fn test_wave9_flat_map_gen_clear_and_shared_cap_reclaim() {
 	assert sset.contains(mem.hash_u32(250), 250)
 	sset.free()
 }
+
+fn test_wave13_preseed_total_cap_and_diag_collection() {
+	mut atoms := mem.new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+	assert atoms.is_preseeded()
+	id_len := atoms.intern('length')
+	assert id_len <= mem.AtomId(256)
+	assert atoms.text_view(id_len) == 'length'
+
+	mut sset := mem.new_shared_handle_set_total(2048)
+	mut pmap := mem.new_shared_pair_map_total(2048)
+	assert sset.total_homes() == 2048
+	assert pmap.total_homes() == 2048
+	sset.insert(mem.hash_u32(42), 42)
+	assert sset.contains(mem.hash_u32(42), 42)
+	assert pmap.insert_or_get(42, 84) == 84
+	assert (pmap.get(42) or { 0 }) == 84
+	sset.shrink()
+	pmap.shrink()
+	assert sset.contains(mem.hash_u32(42), 42)
+	assert (pmap.get(42) or { 0 }) == 84
+	sset.free()
+	pmap.free()
+
+	t1005 := diag.diagnostic_by_code(1005) or { panic('missing TS1005') }
+	mut col := diag.new_diagnostic_collection(8)
+	col.add(diag.new_diagnostic(mem.FileId(1), 'a.ts', 10, 1, t1005, ';'))
+	col.add(diag.new_diagnostic(mem.FileId(1), 'a.ts', 10, 1, t1005, ';'))
+	col.deduplicate()
+	assert col.len() == 1
+	mut lm := diag.new_line_map('let a = 1;\nlet b = 2\n')
+	formatted := diag.format_diagnostics(col.items(), fn (_ string) string {
+		return 'let a = 1;\nlet b = 2\n'
+	}, fn [lm] (_ string) &diag.LineMap {
+		return &lm
+	}, diag.FormatOptions{})
+	assert formatted.contains('TS1005')
+	unsafe {
+		formatted.free()
+	}
+	lm.free()
+	col.free()
+}

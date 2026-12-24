@@ -11,6 +11,273 @@ const atom_shard_mask = u32(atom_shard_count - 1)
 const atom_chunk_size = 65536
 const atom_meta_segs = 26
 const atom_max_chunks = 28
+const atom_max_slot_gens = 30
+const atom_preseed_base_local = u32(5) // local_idx >= 5 => AtomId >= 320 (> 256)
+
+// Well-known TypeScript / JavaScript / DOM identifiers reserved at fixed AtomId 1..N (<= 256)
+// when AtomTable.preseed_well_known_atoms() or new_preseeded_atom_table() is opted into.
+const well_known_atom_texts = [
+	'', // 0: empty_atom_id
+	// 1..38: common single-char identifiers and generic type parameters
+	'a',
+	'b',
+	'c',
+	'd',
+	'e',
+	'f',
+	'g',
+	'h',
+	'i',
+	'j',
+	'k',
+	'l',
+	'm',
+	'n',
+	'o',
+	'p',
+	'q',
+	'r',
+	's',
+	't',
+	'u',
+	'v',
+	'w',
+	'x',
+	'y',
+	'z',
+	'T',
+	'K',
+	'V',
+	'U',
+	'R',
+	'P',
+	'A',
+	'B',
+	'E',
+	'S',
+	'N',
+	'O',
+	// 39..112: TS/JS keywords, primitives, contextual keywords
+	'any',
+	'unknown',
+	'never',
+	'void',
+	'undefined',
+	'null',
+	'boolean',
+	'number',
+	'string',
+	'symbol',
+	'bigint',
+	'object',
+	'true',
+	'false',
+	'this',
+	'super',
+	'new',
+	'delete',
+	'typeof',
+	'instanceof',
+	'in',
+	'of',
+	'if',
+	'else',
+	'for',
+	'while',
+	'do',
+	'switch',
+	'case',
+	'default',
+	'break',
+	'continue',
+	'return',
+	'throw',
+	'try',
+	'catch',
+	'finally',
+	'const',
+	'let',
+	'var',
+	'function',
+	'class',
+	'interface',
+	'type',
+	'enum',
+	'namespace',
+	'module',
+	'declare',
+	'export',
+	'import',
+	'from',
+	'as',
+	'extends',
+	'implements',
+	'public',
+	'private',
+	'protected',
+	'readonly',
+	'static',
+	'abstract',
+	'override',
+	'async',
+	'await',
+	'yield',
+	'keyof',
+	'infer',
+	'is',
+	'asserts',
+	'satisfies',
+	'out',
+	'accessor',
+	'using',
+	'get',
+	'set',
+	'constructor',
+	'prototype',
+	'arguments',
+	// 113..240: built-in types, lib.es5/es2015+, and high-frequency property names
+	'Object',
+	'Function',
+	'Array',
+	'String',
+	'Number',
+	'Boolean',
+	'Symbol',
+	'BigInt',
+	'Error',
+	'TypeError',
+	'RangeError',
+	'SyntaxError',
+	'ReferenceError',
+	'RegExp',
+	'Date',
+	'Math',
+	'JSON',
+	'Promise',
+	'PromiseLike',
+	'ArrayLike',
+	'ReadonlyArray',
+	'Readonly',
+	'Partial',
+	'Required',
+	'Pick',
+	'Omit',
+	'Record',
+	'Exclude',
+	'Extract',
+	'NonNullable',
+	'Parameters',
+	'ConstructorParameters',
+	'ReturnType',
+	'InstanceType',
+	'ThisParameterType',
+	'OmitThisParameter',
+	'ThisType',
+	'Awaited',
+	'Uppercase',
+	'Lowercase',
+	'Capitalize',
+	'Uncapitalize',
+	'NoInfer',
+	'Map',
+	'Set',
+	'WeakMap',
+	'WeakSet',
+	'ReadonlyMap',
+	'ReadonlySet',
+	'Iterable',
+	'Iterator',
+	'IterableIterator',
+	'AsyncIterable',
+	'AsyncIterator',
+	'AsyncIterableIterator',
+	'Generator',
+	'AsyncGenerator',
+	'IteratorResult',
+	'IteratorYieldResult',
+	'IteratorReturnResult',
+	'PropertyKey',
+	'PropertyDescriptor',
+	'PropertyDescriptorMap',
+	'TemplateStringsArray',
+	'ArrayBuffer',
+	'ArrayBufferLike',
+	'ArrayBufferView',
+	'SharedArrayBuffer',
+	'DataView',
+	'Uint8Array',
+	'Int32Array',
+	'Float64Array',
+	'length',
+	'toString',
+	'valueOf',
+	'hasOwnProperty',
+	'toLocaleString',
+	'value',
+	'done',
+	'next',
+	'name',
+	'message',
+	'stack',
+	'cause',
+	'code',
+	'key',
+	'index',
+	'count',
+	'size',
+	'data',
+	'id',
+	'kind',
+	'result',
+	'error',
+	'err',
+	'res',
+	'req',
+	'ctx',
+	'env',
+	'opts',
+	'options',
+	'config',
+	'params',
+	'args',
+	'props',
+	'state',
+	'children',
+	'ref',
+	'target',
+	'currentTarget',
+	'event',
+	'then',
+	'resolve',
+	'reject',
+	'push',
+	'pop',
+	'slice',
+	'concat',
+	'join',
+	'map',
+	'filter',
+	'reduce',
+	'forEach',
+	'find',
+	'some',
+	'every',
+	'includes',
+	'indexOf',
+	'keys',
+	'values',
+	'entries',
+	'has',
+	'add',
+	'clear',
+	'apply',
+	'call',
+	'bind',
+	'create',
+	'assign',
+	'isArray',
+	'parse',
+]!
 
 struct AtomMeta {
 mut:
@@ -20,36 +287,106 @@ mut:
 	hash      u32
 }
 
+struct AtomSlotTable {
+mut:
+	slots &u64 = unsafe { nil } // packed (u64(hash) << 32) | u64(atom_id), 0 = empty
+	mask  u32
+	cap   int
+	grow  int
+}
+
 @[aligned: 64]
 struct AtomShard {
 mut:
+	// Cache line 0: hottest lock-free read fields (published_meta_len, cur_slot_table, meta_segs[0..5])
 	published_meta_len u64
+	cur_slot_table     u64 // atomic pointer (&AtomSlotTable)
 	meta_segs          [26]&AtomMeta
 	chunks             [28]&u8
-	mu                 sync.RwMutex
+	slot_tables        [30]&AtomSlotTable
+	slot_gen           int
+	mu                 sync.Mutex
 	chunk_count        int
 	active_chunk_cap   int
 	chunk_used         int
 	meta_len           int
-	slots              &u32 = unsafe { nil }
-	slot_cap           int
-	mask               u32
 	count              int
-	grow               int
+	published_count    u64
+	base_local_idx     u32
 }
 
 // AtomTable is a 64-shard concurrent string interner storing flat unmanaged C-heap
 // byte chunks and u32 metadata (zero Boehm GC overhead). AtomId(0) is always "".
+// Lock-free on all lookups and intern hits via release/acquire slot-table & meta publication.
 // Note: @[nocopy] omitted on AtomTable because V 0.5.3 rejects `&AtomTable = unsafe { nil }` defaults.
 pub struct AtomTable {
 mut:
-	shards [64]AtomShard
+	shards          [64]AtomShard
+	preseeded_count u32
 }
 
 // new_atom_table creates an empty lazily-initialized concurrent AtomTable.
 @[must_use]
 pub fn new_atom_table() &AtomTable {
 	return &AtomTable{}
+}
+
+// new_preseeded_atom_table creates an AtomTable pre-seeded with well-known TS/JS identifiers
+// at fixed base AtomIds 1..well_known_atom_count().
+@[must_use]
+pub fn new_preseeded_atom_table() &AtomTable {
+	mut t := &AtomTable{}
+	t.preseed_well_known_atoms()
+	return t
+}
+
+// well_known_atom_count returns the number of fixed well-known atoms (excluding empty_atom_id=0).
+@[inline; noalloc]
+pub fn well_known_atom_count() int {
+	return well_known_atom_texts.len - 1
+}
+
+// well_known_atom_text returns the static text for fixed well-known AtomId `id`, or ''.
+@[direct_array_access; inline]
+pub fn well_known_atom_text(id AtomId) string {
+	if id == empty_atom_id || int(id) >= well_known_atom_texts.len {
+		return ''
+	}
+	return well_known_atom_texts[id]
+}
+
+// well_known_atom_hash returns the 32-bit hash for fixed well-known AtomId `id`, or 0.
+@[direct_array_access; inline]
+pub fn well_known_atom_hash(id AtomId) u32 {
+	if id == empty_atom_id || int(id) >= well_known_atom_texts.len {
+		return 0
+	}
+	return hash_string_32(well_known_atom_texts[id])
+}
+
+// lookup_well_known_atom returns the fixed AtomId if `s` is a well-known atom, or none.
+pub fn lookup_well_known_atom(s string) ?AtomId {
+	if s == '' {
+		return empty_atom_id
+	}
+	for i in 1 .. well_known_atom_texts.len {
+		if well_known_atom_texts[i] == s {
+			return AtomId(i)
+		}
+	}
+	return none
+}
+
+// is_preseeded reports whether well-known fixed base atom IDs are active on this table.
+@[inline; noalloc]
+pub fn (t &AtomTable) is_preseeded() bool {
+	return t.preseeded_count > 0
+}
+
+// preseeded_atom_count returns the number of active fixed base atoms (0 if not preseeded).
+@[inline; noalloc]
+pub fn (t &AtomTable) preseeded_atom_count() int {
+	return int(t.preseeded_count)
 }
 
 @[inline]
@@ -61,17 +398,45 @@ fn meta_seg_coords(local_idx u32) (int, int) {
 	return msb - 5, int(local_idx ^ (u32(1) << msb))
 }
 
-fn (mut s AtomShard) init_lazy() {
-	init_cap := 64
-	s.meta_segs[0] = alloc_noscan_array[AtomMeta](64)
-	s.meta_len = 1 // local_idx 0 reserved
-	stdatomic.store_u64(&s.published_meta_len, 1)
-	s.chunk_count = 0
-	s.active_chunk_cap = 0
-	s.slots = alloc_noscan_array[u32](init_cap)
-	s.slot_cap = init_cap
-	s.mask = u32(init_cap - 1)
-	s.grow = (init_cap * 3) >> 2
+fn new_atom_slot_table(cap int) &AtomSlotTable {
+	slots := alloc_noscan_array[u64](cap)
+	mut tbl := alloc_noscan_item[AtomSlotTable]()
+	tbl.slots = slots
+	tbl.mask = u32(cap - 1)
+	tbl.cap = cap
+	tbl.grow = (cap * 3) >> 2
+	return tbl
+}
+
+fn (mut s AtomShard) ensure_slot_table(base_local u32) &AtomSlotTable {
+	if s.slot_tables[0] == unsafe { nil } {
+		tbl := new_atom_slot_table(64)
+		s.slot_tables[0] = tbl
+		s.slot_gen = 0
+		if s.base_local_idx == 0 {
+			s.base_local_idx = base_local
+			s.meta_len = int(base_local)
+		}
+		stdatomic.store_u64(&s.cur_slot_table, u64(voidptr(tbl)))
+		return tbl
+	}
+	return s.slot_tables[s.slot_gen]
+}
+
+fn (mut s AtomShard) ensure_meta_lazy(base_local u32) {
+	s.ensure_slot_table(base_local)
+	if s.meta_segs[0] == unsafe { nil } {
+		s.meta_segs[0] = alloc_noscan_array[AtomMeta](64)
+		if s.base_local_idx == 0 {
+			s.base_local_idx = base_local
+		}
+		if s.meta_len < int(s.base_local_idx) {
+			s.meta_len = int(s.base_local_idx)
+		}
+		s.chunk_count = 0
+		s.active_chunk_cap = 0
+		stdatomic.store_u64(&s.published_meta_len, u64(s.meta_len))
+	}
 }
 
 // hash_bytes_32 computes a fast 32-bit hash over byte slices using 8-byte word loads.
@@ -154,62 +519,121 @@ fn make_atom_id(shard_idx int, local_idx u32) AtomId {
 	return AtomId((local_idx << atom_shard_bits) | u32(shard_idx))
 }
 
-@[noescape: 'ptr'; nonnull: 'ptr']
-fn (s &AtomShard) find_local_ptr(ptr &u8, len int, hash u32) u32 {
-	if _unlikely_(s.count == 0 || s.slots == unsafe { nil }) {
-		return 0
+// mem_eq_ptr compares two `len`-byte buffers with zero libc call overhead for short keys (<= 16 B).
+@[inline]
+fn mem_eq_ptr(a &u8, b &u8, len int) bool {
+	if len <= 0 {
+		return true
 	}
-	mut idx := (hash ^ (hash >> 16)) & s.mask
-	for {
-		local_idx := unsafe { s.slots[idx] }
-		if local_idx == 0 {
-			return 0
+	if len <= 16 {
+		if len >= 8 {
+			mut a0 := u64(0)
+			mut b0 := u64(0)
+			mut a1 := u64(0)
+			mut b1 := u64(0)
+			unsafe {
+				C.memcpy(&a0, a, 8)
+				C.memcpy(&b0, b, 8)
+				C.memcpy(&a1, a + len - 8, 8)
+				C.memcpy(&b1, b + len - 8, 8)
+			}
+			return ((a0 ^ b0) | (a1 ^ b1)) == 0
 		}
-		seg, off := meta_seg_coords(local_idx)
-		meta := unsafe { s.meta_segs[seg][off] }
-		if meta.hash == hash && int(meta.len) == len {
-			chunk_ptr := unsafe { s.chunks[meta.chunk_idx] }
-			if unsafe { C.memcmp(chunk_ptr + meta.offset, ptr, len) == 0 } {
-				return local_idx
+		if len >= 4 {
+			mut a0 := u32(0)
+			mut b0 := u32(0)
+			mut a1 := u32(0)
+			mut b1 := u32(0)
+			unsafe {
+				C.memcpy(&a0, a, 4)
+				C.memcpy(&b0, b, 4)
+				C.memcpy(&a1, a + len - 4, 4)
+				C.memcpy(&b1, b + len - 4, 4)
+			}
+			return ((a0 ^ b0) | (a1 ^ b1)) == 0
+		}
+		unsafe {
+			if a[0] != b[0] {
+				return false
+			}
+			if len >= 2 && a[1] != b[1] {
+				return false
+			}
+			if len >= 3 && a[2] != b[2] {
+				return false
+			}
+			return true
+		}
+	}
+	return unsafe { C.memcmp(a, b, len) == 0 }
+}
+
+@[direct_array_access; inline; noescape: 'ptr'; nonnull: 'ptr']
+fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, ptr &u8, len int, hash u32) AtomId {
+	mut idx := (hash ^ (hash >> 16)) & tbl.mask
+	for {
+		slot := stdatomic.load_u64(unsafe { &tbl.slots[idx] })
+		if slot == 0 {
+			return empty_atom_id
+		}
+		if u32(slot >> 32) == hash {
+			aid := AtomId(u32(slot))
+			if aid <= preseeded_count {
+				wk := well_known_atom_texts[aid]
+				if wk.len == len && mem_eq_ptr(unsafe { &u8(wk.str) }, ptr, len) {
+					return aid
+				}
+			} else {
+				local_idx := aid >> atom_shard_bits
+				seg, off := meta_seg_coords(local_idx)
+				meta := unsafe { s.meta_segs[seg][off] }
+				if int(meta.len) == len {
+					chunk_ptr := unsafe { s.chunks[meta.chunk_idx] }
+					if mem_eq_ptr(unsafe { chunk_ptr + meta.offset }, ptr, len) {
+						return aid
+					}
+				}
 			}
 		}
-		idx = (idx + 1) & s.mask
+		idx = (idx + 1) & tbl.mask
 	}
-	return 0
+	return empty_atom_id
 }
 
 fn (mut s AtomShard) rehash() {
-	new_cap := s.slot_cap * 2
-	old_slots := s.slots
-	old_cap := s.slot_cap
-	s.slots = alloc_noscan_array[u32](new_cap)
-	s.slot_cap = new_cap
-	s.mask = u32(new_cap - 1)
-	s.grow = (new_cap * 3) >> 2
-	for i in 0 .. old_cap {
-		local_idx := unsafe { old_slots[i] }
-		if local_idx != 0 {
-			seg, off := meta_seg_coords(local_idx)
-			h := unsafe { s.meta_segs[seg][off].hash }
-			mut idx := (h ^ (h >> 16)) & s.mask
-			for unsafe { s.slots[idx] } != 0 {
-				idx = (idx + 1) & s.mask
+	old_tbl := s.slot_tables[s.slot_gen]
+	new_cap := old_tbl.cap * 2
+	next_gen := s.slot_gen + 1
+	if next_gen >= atom_max_slot_gens {
+		panic('AtomShard exceeded maximum slot table generation count')
+	}
+	mut new_tbl := new_atom_slot_table(new_cap)
+	for i in 0 .. old_tbl.cap {
+		slot := stdatomic.load_u64(unsafe { &old_tbl.slots[i] })
+		if slot != 0 {
+			h := u32(slot >> 32)
+			mut idx := (h ^ (h >> 16)) & new_tbl.mask
+			for unsafe { new_tbl.slots[idx] } != 0 {
+				idx = (idx + 1) & new_tbl.mask
 			}
 			unsafe {
-				s.slots[idx] = local_idx
+				new_tbl.slots[idx] = slot
 			}
 		}
 	}
-	free_noscan(old_slots)
+	s.slot_tables[next_gen] = new_tbl
+	s.slot_gen = next_gen
+	// Release-publish new slot table only after all existing entries are populated.
+	stdatomic.store_u64(&s.cur_slot_table, u64(voidptr(new_tbl)))
 }
 
 @[noescape: 'ptr'; nonnull: 'ptr']
-fn (mut s AtomShard) insert_ptr(ptr &u8, len int, hash u32) u32 {
-	if _unlikely_(s.slots == unsafe { nil }) {
-		s.init_lazy()
-	}
-	if _unlikely_(s.count >= s.grow) {
+fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int, hash u32) AtomId {
+	s.ensure_meta_lazy(base_local)
+	mut cur_tbl := s.slot_tables[s.slot_gen]
+	if _unlikely_(s.count >= cur_tbl.grow) {
 		s.rehash()
+		cur_tbl = s.slot_tables[s.slot_gen]
 	}
 	// Allocate space in immutable chunks (+1 trailing NUL byte for safe zero-copy string view)
 	need := len + 1
@@ -225,8 +649,7 @@ fn (mut s AtomShard) insert_ptr(ptr &u8, len int, hash u32) u32 {
 			atom_chunk_size
 		} else {
 			sh := s.chunk_count - 8
-			c := atom_chunk_size << (if sh > 6 { 6 } else { sh })
-			c
+			atom_chunk_size << (if sh > 6 { 6 } else { sh })
 		}
 		cap := if need > base_cap { need } else { base_cap }
 		s.chunks[s.chunk_count] = alloc_noscan_array[u8](cap)
@@ -261,17 +684,57 @@ fn (mut s AtomShard) insert_ptr(ptr &u8, len int, hash u32) u32 {
 		}
 	}
 	s.meta_len++
-
-	mut idx := (hash ^ (hash >> 16)) & s.mask
-	for unsafe { s.slots[idx] } != 0 {
-		idx = (idx + 1) & s.mask
-	}
-	unsafe {
-		s.slots[idx] = local_idx
-	}
-	s.count++
+	// Publish meta_len before exposing the slot to lock-free readers.
 	stdatomic.store_u64(&s.published_meta_len, u64(s.meta_len))
-	return local_idx
+
+	aid := make_atom_id(shard_idx, local_idx)
+	packed := (u64(hash) << 32) | u64(aid)
+	mut idx := (hash ^ (hash >> 16)) & cur_tbl.mask
+	for stdatomic.load_u64(unsafe { &cur_tbl.slots[idx] }) != 0 {
+		idx = (idx + 1) & cur_tbl.mask
+	}
+	stdatomic.store_u64(unsafe { &cur_tbl.slots[idx] }, packed)
+	s.count++
+	stdatomic.add_u64(&s.published_count, 1)
+	return aid
+}
+
+// preseed_well_known_atoms reserves fixed base AtomIds 1..well_known_atom_count() on an empty
+// AtomTable so subsequent interns return deterministic compact IDs and text_view() hits static .rodata.
+// Returns false if dynamic atoms were already interned before calling preseed_well_known_atoms().
+@[direct_array_access]
+pub fn (mut t AtomTable) preseed_well_known_atoms() bool {
+	if t.preseeded_count > 0 {
+		return true
+	}
+	if t.count() > 0 {
+		return false
+	}
+	n := well_known_atom_texts.len - 1
+	if n <= 0 || n > 256 {
+		return false
+	}
+	t.preseeded_count = u32(n)
+	for i in 1 .. well_known_atom_texts.len {
+		s := well_known_atom_texts[i]
+		h := hash_string_32(s)
+		s_idx := atom_shard_index(h)
+		mut sh := unsafe { &t.shards[s_idx] }
+		sh.mu.lock()
+		mut tbl := sh.ensure_slot_table(atom_preseed_base_local)
+		if sh.count >= tbl.grow {
+			sh.rehash()
+			tbl = sh.slot_tables[sh.slot_gen]
+		}
+		mut idx := (h ^ (h >> 16)) & tbl.mask
+		for stdatomic.load_u64(unsafe { &tbl.slots[idx] }) != 0 {
+			idx = (idx + 1) & tbl.mask
+		}
+		stdatomic.store_u64(unsafe { &tbl.slots[idx] }, (u64(h) << 32) | u64(i))
+		sh.count++
+		sh.mu.unlock()
+	}
+	return true
 }
 
 // intern interns string `s` and returns its canonical AtomId.
@@ -315,26 +778,31 @@ pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId
 		return empty_atom_id
 	}
 	s_idx := atom_shard_index(hash)
-	// Skip rwlock acquisition if shard is still unpopulated; otherwise read-lock slots.
-	if _likely_(stdatomic.load_u64(&t.shards[s_idx].published_meta_len) > 1) {
-		t.shards[s_idx].mu.rlock()
-		existing := t.shards[s_idx].find_local_ptr(ptr, len, hash)
-		t.shards[s_idx].mu.runlock()
-		if _likely_(existing != 0) {
-			return make_atom_id(s_idx, existing)
+	sh := unsafe { &t.shards[s_idx] }
+	// 100% lock-free read path via atomic slot-table pointer + atomic u64 slots
+	tbl_u64 := stdatomic.load_u64(&sh.cur_slot_table)
+	if _likely_(tbl_u64 != 0) {
+		tbl := unsafe { &AtomSlotTable(voidptr(tbl_u64)) }
+		existing := sh.find_atom_lockfree(tbl, t.preseeded_count, ptr, len, hash)
+		if _likely_(existing != empty_atom_id) {
+			return existing
 		}
 	}
-	// Slow write path with double-check
-	t.shards[s_idx].mu.lock()
+	// Slow write path with double-check under per-shard mutex
+	mut msh := unsafe { &t.shards[s_idx] }
+	msh.mu.lock()
 	defer {
-		t.shards[s_idx].mu.unlock()
+		msh.mu.unlock()
 	}
-	existing2 := t.shards[s_idx].find_local_ptr(ptr, len, hash)
-	if existing2 != 0 {
-		return make_atom_id(s_idx, existing2)
+	if msh.slot_tables[msh.slot_gen] != unsafe { nil } {
+		existing2 := msh.find_atom_lockfree(msh.slot_tables[msh.slot_gen], t.preseeded_count,
+			ptr, len, hash)
+		if existing2 != empty_atom_id {
+			return existing2
+		}
 	}
-	local_idx := t.shards[s_idx].insert_ptr(ptr, len, hash)
-	return make_atom_id(s_idx, local_idx)
+	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
+	return msh.insert_ptr(s_idx, base_local, ptr, len, hash)
 }
 
 // get looks up `s` without inserting, returning none if absent.
@@ -361,43 +829,44 @@ pub fn (mut t AtomTable) get_ptr(ptr &u8, len int) ?AtomId {
 	}
 	h := hash_ptr_32(ptr, len)
 	s_idx := atom_shard_index(h)
-	if stdatomic.load_u64(&t.shards[s_idx].published_meta_len) <= 1 {
+	sh := unsafe { &t.shards[s_idx] }
+	tbl_u64 := stdatomic.load_u64(&sh.cur_slot_table)
+	if tbl_u64 == 0 {
 		return none
 	}
-	t.shards[s_idx].mu.rlock()
-	local_idx := t.shards[s_idx].find_local_ptr(ptr, len, h)
-	t.shards[s_idx].mu.runlock()
-	if local_idx == 0 {
+	tbl := unsafe { &AtomSlotTable(voidptr(tbl_u64)) }
+	found := sh.find_atom_lockfree(tbl, t.preseeded_count, ptr, len, h)
+	if found == empty_atom_id {
 		return none
 	}
-	return make_atom_id(s_idx, local_idx)
-}
-
-@[inline]
-fn (t &AtomTable) lookup_meta(id AtomId) (bool, AtomMeta, &u8) {
-	if _unlikely_(id == empty_atom_id) {
-		return false, AtomMeta{}, unsafe { nil }
-	}
-	s_idx := int(id & atom_shard_mask)
-	local_idx := id >> atom_shard_bits
-	pub_len := stdatomic.load_u64(&t.shards[s_idx].published_meta_len)
-	if _unlikely_(local_idx == 0 || u64(local_idx) >= pub_len) {
-		return false, AtomMeta{}, unsafe { nil }
-	}
-	seg, off := meta_seg_coords(local_idx)
-	meta := unsafe { t.shards[s_idx].meta_segs[seg][off] }
-	chunk_ptr := unsafe { t.shards[s_idx].chunks[meta.chunk_idx] }
-	return true, meta, chunk_ptr
+	return found
 }
 
 // text returns an owned copy of the interned atom string (safe past AtomTable.free()).
+// Preseeded well-known atoms return static string literals (zero heap allocation).
 // Lock-free via release/acquire published_meta_len + immutable meta segments & byte chunks.
+@[direct_array_access]
 pub fn (t &AtomTable) text(id AtomId) string {
-	ok, meta, chunk_ptr := t.lookup_meta(id)
-	if !ok {
+	if id <= t.preseeded_count {
+		if id == empty_atom_id {
+			return ''
+		}
+		return well_known_atom_texts[id]
+	}
+	s_idx := int(id & atom_shard_mask)
+	local_idx := id >> atom_shard_bits
+	sh := unsafe { &t.shards[s_idx] }
+	pub_len := stdatomic.load_u64(&sh.published_meta_len)
+	if _unlikely_(local_idx == 0 || u64(local_idx) >= pub_len) {
 		return ''
 	}
+	seg, off := meta_seg_coords(local_idx)
+	meta := unsafe { sh.meta_segs[seg][off] }
 	n := int(meta.len)
+	if _unlikely_(n <= 0) {
+		return ''
+	}
+	chunk_ptr := unsafe { sh.chunks[meta.chunk_idx] }
 	mut buf := unsafe { malloc_noscan(n + 1) }
 	unsafe {
 		C.memcpy(buf, chunk_ptr + meta.offset, n)
@@ -408,12 +877,27 @@ pub fn (t &AtomTable) text(id AtomId) string {
 
 // text_view returns a zero-copy, zero-allocation view into the immutable atom chunk.
 // Valid only while this AtomTable remains alive (must NOT outlive AtomTable.free()).
-@[inline]
+@[direct_array_access; inline]
 pub fn (t &AtomTable) text_view(id AtomId) string {
-	ok, meta, chunk_ptr := t.lookup_meta(id)
-	if !ok {
+	if id <= t.preseeded_count {
+		if id == empty_atom_id {
+			return ''
+		}
+		return well_known_atom_texts[id]
+	}
+	s_idx := int(id & atom_shard_mask)
+	local_idx := id >> atom_shard_bits
+	sh := unsafe { &t.shards[s_idx] }
+	pub_len := stdatomic.load_u64(&sh.published_meta_len)
+	if _unlikely_(local_idx == 0 || u64(local_idx) >= pub_len) {
 		return ''
 	}
+	seg, off := meta_seg_coords(local_idx)
+	meta := unsafe { sh.meta_segs[seg][off] }
+	if _unlikely_(meta.len == 0) {
+		return ''
+	}
+	chunk_ptr := unsafe { sh.chunks[meta.chunk_idx] }
 	return string{
 		str:    unsafe { chunk_ptr + meta.offset }
 		len:    int(meta.len)
@@ -422,14 +906,13 @@ pub fn (t &AtomTable) text_view(id AtomId) string {
 }
 
 // write_to appends the atom bytes directly to `sb` with zero string allocations.
-@[inline]
+@[direct_array_access; inline]
 pub fn (t &AtomTable) write_to(id AtomId, mut sb strings.Builder) {
-	ok, meta, chunk_ptr := t.lookup_meta(id)
-	if !ok {
-		return
-	}
-	unsafe {
-		sb.write_ptr(chunk_ptr + meta.offset, int(meta.len))
+	v := t.text_view(id)
+	if v.len > 0 {
+		unsafe {
+			sb.write_ptr(v.str, v.len)
+		}
 	}
 }
 
@@ -451,46 +934,80 @@ pub fn (t &AtomTable) equals_bytes(id AtomId, data []u8) bool {
 }
 
 // equals_ptr checks lock-free whether atom `id` equals `len` bytes at `ptr`.
-@[noescape: 'ptr'; nonnull: 'ptr']
+@[direct_array_access; noescape: 'ptr'; nonnull: 'ptr']
 pub fn (t &AtomTable) equals_ptr(id AtomId, ptr &u8, len int) bool {
 	if id == empty_atom_id {
 		return len == 0
 	}
-	ok, meta, chunk_ptr := t.lookup_meta(id)
-	if !ok || int(meta.len) != len {
+	if id <= t.preseeded_count {
+		wk := well_known_atom_texts[id]
+		return wk.len == len && mem_eq_ptr(unsafe { &u8(wk.str) }, ptr, len)
+	}
+	s_idx := int(id & atom_shard_mask)
+	local_idx := id >> atom_shard_bits
+	sh := unsafe { &t.shards[s_idx] }
+	pub_len := stdatomic.load_u64(&sh.published_meta_len)
+	if _unlikely_(local_idx == 0 || u64(local_idx) >= pub_len) {
 		return false
 	}
-	return unsafe { C.memcmp(chunk_ptr + meta.offset, ptr, len) == 0 }
+	seg, off := meta_seg_coords(local_idx)
+	meta := unsafe { sh.meta_segs[seg][off] }
+	if int(meta.len) != len {
+		return false
+	}
+	chunk_ptr := unsafe { sh.chunks[meta.chunk_idx] }
+	return mem_eq_ptr(unsafe { chunk_ptr + meta.offset }, ptr, len)
 }
 
 // hash_of returns the stored 32-bit hash of atom `id` lock-free.
-@[inline]
+@[direct_array_access; inline]
 pub fn (t &AtomTable) hash_of(id AtomId) u32 {
-	ok, meta, _ := t.lookup_meta(id)
-	if !ok {
+	if id <= t.preseeded_count {
+		if id == empty_atom_id {
+			return 0
+		}
+		return hash_string_32(well_known_atom_texts[id])
+	}
+	s_idx := int(id & atom_shard_mask)
+	local_idx := id >> atom_shard_bits
+	sh := unsafe { &t.shards[s_idx] }
+	pub_len := stdatomic.load_u64(&sh.published_meta_len)
+	if _unlikely_(local_idx == 0 || u64(local_idx) >= pub_len) {
+		return 0
+	}
+	seg, off := meta_seg_coords(local_idx)
+	meta := unsafe { sh.meta_segs[seg][off] }
+	if _unlikely_(meta.len == 0) {
 		return 0
 	}
 	return meta.hash
 }
 
 // len_of returns the byte length of atom `id` lock-free.
-@[inline]
+@[direct_array_access; inline]
 pub fn (t &AtomTable) len_of(id AtomId) int {
-	ok, meta, _ := t.lookup_meta(id)
-	if !ok {
+	if id <= t.preseeded_count {
+		if id == empty_atom_id {
+			return 0
+		}
+		return well_known_atom_texts[id].len
+	}
+	s_idx := int(id & atom_shard_mask)
+	local_idx := id >> atom_shard_bits
+	sh := unsafe { &t.shards[s_idx] }
+	pub_len := stdatomic.load_u64(&sh.published_meta_len)
+	if _unlikely_(local_idx == 0 || u64(local_idx) >= pub_len) {
 		return 0
 	}
-	return int(meta.len)
+	seg, off := meta_seg_coords(local_idx)
+	return int(unsafe { sh.meta_segs[seg][off].len })
 }
 
-// count returns the total number of interned atoms across all shards.
+// count returns the total number of interned atoms across all shards (plus preseeded atoms).
 pub fn (t &AtomTable) count() int {
-	mut total := 0
+	mut total := int(t.preseeded_count)
 	for i in 0 .. atom_shard_count {
-		pub_len := stdatomic.load_u64(&t.shards[i].published_meta_len)
-		if pub_len > 1 {
-			total += int(pub_len - 1)
-		}
+		total += int(stdatomic.load_u64(&t.shards[i].published_count))
 	}
 	return total
 }
@@ -500,6 +1017,8 @@ pub fn (mut t AtomTable) free() {
 	for i in 0 .. atom_shard_count {
 		t.shards[i].mu.lock()
 		stdatomic.store_u64(&t.shards[i].published_meta_len, 0)
+		stdatomic.store_u64(&t.shards[i].cur_slot_table, 0)
+		stdatomic.store_u64(&t.shards[i].published_count, 0)
 		for ci in 0 .. t.shards[i].chunk_count {
 			free_noscan(t.shards[i].chunks[ci])
 			t.shards[i].chunks[ci] = unsafe { nil }
@@ -510,16 +1029,24 @@ pub fn (mut t AtomTable) free() {
 				t.shards[i].meta_segs[si] = unsafe { nil }
 			}
 		}
-		free_noscan(t.shards[i].slots)
-		t.shards[i].slots = unsafe { nil }
+		for gi in 0 .. atom_max_slot_gens {
+			tbl := t.shards[i].slot_tables[gi]
+			if tbl != unsafe { nil } {
+				free_noscan(tbl.slots)
+				free_noscan(tbl)
+				t.shards[i].slot_tables[gi] = unsafe { nil }
+			}
+		}
+		t.shards[i].slot_gen = 0
 		t.shards[i].chunk_count = 0
 		t.shards[i].active_chunk_cap = 0
 		t.shards[i].chunk_used = 0
 		t.shards[i].meta_len = 0
-		t.shards[i].slot_cap = 0
 		t.shards[i].count = 0
+		t.shards[i].base_local_idx = 0
 		t.shards[i].mu.unlock()
 	}
+	t.preseeded_count = 0
 }
 
 // ============================================================================

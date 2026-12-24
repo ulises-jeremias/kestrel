@@ -95,8 +95,27 @@ fn write_display_path(mut sb strings.Builder, file_name string, opts FormatOptio
 }
 
 fn write_repeat_byte(mut sb strings.Builder, b u8, count int) {
-	for _ in 0 .. count {
-		sb.write_byte(b)
+	if count <= 0 {
+		return
+	}
+	if count <= 8 {
+		for _ in 0 .. count {
+			sb.write_byte(b)
+		}
+		return
+	}
+	mut buf := [64]u8{}
+	n := if count < 64 { count } else { 64 }
+	unsafe {
+		C.memset(&buf[0], b, uint(n))
+	}
+	mut rem := count
+	for rem > 0 {
+		chunk := if rem < 64 { rem } else { 64 }
+		unsafe {
+			sb.write_ptr(&buf[0], chunk)
+		}
+		rem -= chunk
 	}
 }
 
@@ -347,7 +366,11 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 pub fn format_diagnostic(d Diagnostic, text string, lm &LineMap, opts FormatOptions) string {
 	mut sb := strings.new_builder(if opts.pretty { 256 } else { 96 })
 	append_formatted_diagnostic(mut sb, d, text, lm, opts)
-	return sb.str()
+	res := sb.str()
+	unsafe {
+		sb.free()
+	}
+	return res
 }
 
 // format_diagnostics formats a slice of diagnostics into one combined output string.
@@ -370,14 +393,25 @@ pub fn format_diagnostics(diags []Diagnostic, get_text fn (string) string, get_l
 			append_formatted_diagnostic(mut sb, d, '', &empty_line_map, opts)
 		}
 	}
-	return sb.str()
+	res := sb.str()
+	unsafe {
+		sb.free()
+	}
+	return res
 }
 
-// compare_diagnostics defines deterministic ordering:
-// (file_order, start, length, code, category, source, message).
-pub fn compare_diagnostics(a &Diagnostic, b &Diagnostic, file_order map[u32]int) int {
-	fa := if a.file_id == 0 { -1 } else { file_order[u32(a.file_id)] or { int(a.file_id) } }
-	fb := if b.file_id == 0 { -1 } else { file_order[u32(b.file_id)] or { int(b.file_id) } }
+@[inline]
+fn compare_diagnostics_ref(a &Diagnostic, b &Diagnostic, file_order &map[u32]int) int {
+	fa := if a.file_id == 0 {
+		-1
+	} else {
+		(*file_order)[u32(a.file_id)] or { int(a.file_id) }
+	}
+	fb := if b.file_id == 0 {
+		-1
+	} else {
+		(*file_order)[u32(b.file_id)] or { int(b.file_id) }
+	}
 	if fa != fb {
 		return if fa < fb { -1 } else { 1 }
 	}
@@ -405,11 +439,135 @@ pub fn compare_diagnostics(a &Diagnostic, b &Diagnostic, file_order map[u32]int)
 	return 0
 }
 
-// sort_diagnostics sorts diagnostics deterministically according to `file_order` and span.
+// compare_diagnostics defines deterministic ordering:
+// (file_order, start, length, code, category, source, message).
+pub fn compare_diagnostics(a &Diagnostic, b &Diagnostic, file_order map[u32]int) int {
+	return compare_diagnostics_ref(a, b, &file_order)
+}
+
+@[direct_array_access; inline]
+fn swap_diags(mut diags []Diagnostic, i int, j int) {
+	if i != j {
+		tmp := diags[i]
+		diags[i] = diags[j]
+		diags[j] = tmp
+	}
+}
+
+@[direct_array_access]
+fn insertion_sort_diags(mut diags []Diagnostic, lo int, hi int, file_order &map[u32]int) {
+	for i in lo + 1 .. hi + 1 {
+		key := diags[i]
+		mut j := i - 1
+		for j >= lo && compare_diagnostics_ref(unsafe { &diags[j] }, &key, file_order) > 0 {
+			diags[j + 1] = diags[j]
+			j--
+		}
+		diags[j + 1] = key
+	}
+}
+
+@[direct_array_access]
+fn sift_down_diags(mut diags []Diagnostic, lo int, start int, count int, file_order &map[u32]int) {
+	mut root := start
+	for root * 2 + 1 < count {
+		mut child := root * 2 + 1
+		if child + 1 < count
+			&& compare_diagnostics_ref(unsafe { &diags[lo + child] }, unsafe { &diags[lo + child + 1] }, file_order) < 0 {
+			child++
+		}
+		if compare_diagnostics_ref(unsafe { &diags[lo + root] }, unsafe { &diags[lo + child] },
+			file_order) < 0 {
+			swap_diags(mut diags, lo + root, lo + child)
+			root = child
+		} else {
+			return
+		}
+	}
+}
+
+@[direct_array_access]
+fn heapsort_diags(mut diags []Diagnostic, lo int, hi int, file_order &map[u32]int) {
+	count := hi - lo + 1
+	mut i := (count >> 1) - 1
+	for i >= 0 {
+		sift_down_diags(mut diags, lo, i, count, file_order)
+		i--
+	}
+	mut end := count - 1
+	for end > 0 {
+		swap_diags(mut diags, lo, lo + end)
+		sift_down_diags(mut diags, lo, 0, end, file_order)
+		end--
+	}
+}
+
+@[direct_array_access]
+fn introsort_diags(mut diags []Diagnostic, lo_in int, hi_in int, depth_in int, file_order &map[u32]int) {
+	mut lo := lo_in
+	mut hi := hi_in
+	mut depth := depth_in
+	for hi - lo > 16 {
+		if depth == 0 {
+			heapsort_diags(mut diags, lo, hi, file_order)
+			return
+		}
+		depth--
+		mid := lo + ((hi - lo) >> 1)
+		if compare_diagnostics_ref(unsafe { &diags[mid] }, unsafe { &diags[lo] }, file_order) < 0 {
+			swap_diags(mut diags, mid, lo)
+		}
+		if compare_diagnostics_ref(unsafe { &diags[hi] }, unsafe { &diags[lo] }, file_order) < 0 {
+			swap_diags(mut diags, hi, lo)
+		}
+		if compare_diagnostics_ref(unsafe { &diags[hi] }, unsafe { &diags[mid] }, file_order) < 0 {
+			swap_diags(mut diags, hi, mid)
+		}
+		swap_diags(mut diags, mid, hi - 1)
+		pivot := diags[hi - 1]
+		mut i := lo
+		mut j := hi - 1
+		for {
+			i++
+			for compare_diagnostics_ref(unsafe { &diags[i] }, &pivot, file_order) < 0 {
+				i++
+			}
+			j--
+			for j > lo && compare_diagnostics_ref(unsafe { &diags[j] }, &pivot, file_order) > 0 {
+				j--
+			}
+			if i >= j {
+				break
+			}
+			swap_diags(mut diags, i, j)
+		}
+		swap_diags(mut diags, i, hi - 1)
+		if i - lo < hi - i {
+			introsort_diags(mut diags, lo, i - 1, depth, file_order)
+			lo = i + 1
+		} else {
+			introsort_diags(mut diags, i + 1, hi, depth, file_order)
+			hi = i - 1
+		}
+	}
+	if hi > lo {
+		insertion_sort_diags(mut diags, lo, hi, file_order)
+	}
+}
+
+// sort_diagnostics sorts diagnostics deterministically according to `file_order` and span
+// with zero closure heap allocations or map copies.
 pub fn sort_diagnostics(mut diags []Diagnostic, file_order map[u32]int) {
-	diags.sort_with_compare(fn [file_order] (a &Diagnostic, b &Diagnostic) int {
-		return compare_diagnostics(a, b, file_order)
-	})
+	if diags.len <= 1 {
+		return
+	}
+	mut depth := 0
+	mut n := diags.len
+	for n > 1 {
+		n >>= 1
+		depth += 2
+	}
+	introsort_diags(mut diags, 0, diags.len - 1, depth, &file_order)
 }
 
 // equal_diagnostics returns true if `a` and `b` are structurally identical.
@@ -465,7 +623,7 @@ pub fn deduplicate_diagnostics(diags []Diagnostic) []Diagnostic {
 		return out
 	}
 	mut heads := mem.new_flat_map_u64[u32](diags.len)
-	mut next := mem.make_unmanaged_array[int](diags.len, diags.len)
+	mut next := unsafe { &int(mem.alloc_noscan_raw(uint(diags.len) * uint(sizeof(int)))) }
 	for d in diags {
 		hk := diag_bucket_hash(&d)
 		head_1 := heads.get_or_default(hk, 0)
@@ -476,18 +634,88 @@ pub fn deduplicate_diagnostics(diags []Diagnostic) []Diagnostic {
 				dup = true
 				break
 			}
-			cur = next[cur]
+			cur = unsafe { next[cur] }
 		}
 		if !dup {
 			new_idx := out.len
-			next[new_idx] = int(head_1) - 1
+			unsafe {
+				next[new_idx] = int(head_1) - 1
+			}
 			heads.set(hk, u32(new_idx + 1))
 			out << d
 		}
 	}
-	mem.free_unmanaged_array(mut next)
+	mem.free_noscan(next)
 	heads.free()
 	return out
+}
+
+// deduplicate_diagnostics_in_place deduplicates `diags` in-place, calling `free()`
+// on dropped duplicate entries so -gc none callers leak zero heap memory.
+pub fn deduplicate_diagnostics_in_place(mut diags []Diagnostic) {
+	if diags.len <= 1 {
+		return
+	}
+	mut write_idx := 0
+	if diags.len <= 16 {
+		for i in 0 .. diags.len {
+			d := diags[i]
+			mut dup := false
+			for idx := write_idx - 1; idx >= 0; idx-- {
+				if equal_diagnostics(unsafe { &diags[idx] }, &d) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				mut dropped := diags[i]
+				dropped.free()
+			} else {
+				if write_idx != i {
+					diags[write_idx] = d
+				}
+				write_idx++
+			}
+		}
+		unsafe {
+			diags.trim(write_idx)
+		}
+		return
+	}
+	mut heads := mem.new_flat_map_u64[u32](diags.len)
+	mut next := unsafe { &int(mem.alloc_noscan_raw(uint(diags.len) * uint(sizeof(int)))) }
+	for i in 0 .. diags.len {
+		d := diags[i]
+		hk := diag_bucket_hash(&d)
+		head_1 := heads.get_or_default(hk, 0)
+		mut cur := int(head_1) - 1
+		mut dup := false
+		for cur >= 0 {
+			if equal_diagnostics(unsafe { &diags[cur] }, &d) {
+				dup = true
+				break
+			}
+			cur = unsafe { next[cur] }
+		}
+		if dup {
+			mut dropped := diags[i]
+			dropped.free()
+		} else {
+			if write_idx != i {
+				diags[write_idx] = d
+			}
+			unsafe {
+				next[write_idx] = int(head_1) - 1
+			}
+			heads.set(hk, u32(write_idx + 1))
+			write_idx++
+		}
+	}
+	mem.free_noscan(next)
+	heads.free()
+	unsafe {
+		diags.trim(write_idx)
+	}
 }
 
 // compute_exit_status derives the TS exit code from diagnostics and emit state.
