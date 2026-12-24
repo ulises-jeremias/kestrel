@@ -46,14 +46,14 @@ fn test_cross_module_integration_pipeline() {
 	assert atoms.text(id_x) == 'x'
 
 	nid := nodes.alloc_node(mem.NodeHeader{
-		kind: 240
-		class: 2
-		bits: 0
-		flags: 0
+		kind:   240
+		class:  2
+		bits:   0
+		flags:  0
 		parent: mem.nil_node_id
-		pos: 0
-		end: 24
-		id: 1
+		pos:    0
+		end:    24
+		id:     1
 	}, 1)
 	nodes.set_slot(nid, 0, u32(id_x))
 	fmap.set(u32(id_x), u32(nid))
@@ -79,7 +79,7 @@ fn test_cross_module_integration_pipeline() {
 	assert deduped[1].start == 52
 
 	plain := diag.format_diagnostic(deduped[0], content, &lm, diag.FormatOptions{
-		pretty: false
+		pretty:            false
 		current_directory: tmp
 	})
 	assert plain.starts_with('src/mod.ts(1,7): error TS2322: ')
@@ -158,9 +158,9 @@ fn test_wave8_unmanaged_node_pool_and_zero_gc_diag_builder() {
 	assert pool.unmanaged
 	nid := pool.alloc_node(mem.NodeHeader{
 		kind: 42
-		pos: 0
-		end: 10
-		id: 1
+		pos:  0
+		end:  10
+		id:   1
 	}, 3)
 	pool.set_slot(nid, 1, 12345)
 	assert pool.kind(nid) == 42
@@ -177,7 +177,7 @@ fn test_wave8_unmanaged_node_pool_and_zero_gc_diag_builder() {
 	d := diag.new_diagnostic(mem.FileId(1), '/p/test.ts', 0, 1, t1005, ';')
 	lm := diag.new_line_map('let x = 1\n')
 	out := diag.format_diagnostic(d, 'let x = 1\n', &lm, diag.FormatOptions{
-		pretty: false
+		pretty:            false
 		current_directory: '/p'
 	})
 	assert out == "test.ts(1,1): error TS1005: ';' expected.\n"

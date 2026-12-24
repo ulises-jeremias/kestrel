@@ -14,6 +14,7 @@ pub fn new_line_map(text string) LineMap {
 	return new_line_map_bytes(unsafe { text.bytes() })
 }
 
+// new_line_map_bytes builds an ECMAScript LineMap over raw UTF-8 byte slice `buf`.
 @[direct_array_access]
 pub fn new_line_map_bytes(buf []u8) LineMap {
 	n := buf.len
@@ -54,10 +55,11 @@ pub fn new_line_map_bytes(buf []u8) LineMap {
 	}
 	return LineMap{
 		line_starts: starts
-		is_ascii: ascii
+		is_ascii:    ascii
 	}
 }
 
+// line_count returns the number of lines indexed in this LineMap.
 @[inline; noalloc]
 pub fn (lm &LineMap) line_count() int {
 	return lm.line_starts.len
@@ -82,6 +84,7 @@ pub fn (lm &LineMap) line_of_position(pos int) int {
 	return if lo > 0 { lo - 1 } else { 0 }
 }
 
+// line_and_utf8_column returns the 0-based `(line, utf8_col)` at byte offset `pos`.
 @[direct_array_access; inline]
 pub fn (lm &LineMap) line_and_utf8_column(pos int) (int, int) {
 	line := lm.line_of_position(pos)
@@ -89,6 +92,7 @@ pub fn (lm &LineMap) line_and_utf8_column(pos int) (int, int) {
 	return line, if col < 0 { 0 } else { col }
 }
 
+// line_and_utf16_column returns the 0-based `(line, utf16_col)` at byte offset `pos`.
 @[direct_array_access]
 pub fn (lm &LineMap) line_and_utf16_column(text string, pos int) (int, int) {
 	clamped := if pos < 0 {
@@ -109,6 +113,7 @@ pub fn (lm &LineMap) line_and_utf16_column(text string, pos int) (int, int) {
 	return line, utf16_len_slice(text, line_start, clamped)
 }
 
+// position_of_line_and_utf8_column maps 0-based `(line, utf8_col)` back to a byte offset.
 @[direct_array_access; inline]
 pub fn (lm &LineMap) position_of_line_and_utf8_column(line int, col int) int {
 	if lm.line_starts.len == 0 {
@@ -124,6 +129,7 @@ pub fn (lm &LineMap) position_of_line_and_utf8_column(line int, col int) int {
 	return int(lm.line_starts[clamped_line]) + col
 }
 
+// position_of_line_and_utf16_column maps 0-based `(line, utf16_col)` back to a byte offset.
 @[direct_array_access]
 pub fn (lm &LineMap) position_of_line_and_utf16_column(text string, line int, col int) int {
 	if lm.line_starts.len == 0 {
@@ -162,6 +168,7 @@ pub fn (lm &LineMap) position_of_line_and_utf16_column(text string, line int, co
 	return i
 }
 
+// line_bounds returns the clamped `[start, end)` byte range of 0-based `line`.
 @[direct_array_access]
 pub fn (lm &LineMap) line_bounds(text_len int, line int) (int, int) {
 	if lm.line_starts.len == 0 || line < 0 || line >= lm.line_starts.len {
@@ -228,6 +235,7 @@ pub fn decode_utf8_at(s string, i int) (u32, int) {
 	return u32(0xfffd), 1
 }
 
+// utf16_len_slice counts UTF-16 code units across `s[start..end]`.
 @[direct_array_access]
 pub fn utf16_len_slice(s string, start int, end int) int {
 	lo := if start < 0 { 0 } else { start }
@@ -255,6 +263,7 @@ pub fn utf16_len_slice(s string, start int, end int) int {
 	return units
 }
 
+// utf16_len counts UTF-16 code units across string `s`.
 @[inline]
 pub fn utf16_len(s string) int {
 	return utf16_len_slice(s, 0, s.len)

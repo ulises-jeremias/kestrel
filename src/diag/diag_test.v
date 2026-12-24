@@ -76,13 +76,13 @@ fn test_formatter_sort_dedup_and_exit_status() {
 	assert deduped.len == 2
 
 	plain := format_diagnostic(deduped[0], text, &lm, FormatOptions{
-		pretty: false
+		pretty:            false
 		current_directory: '/proj'
 	})
 	assert plain.starts_with('a.ts(1,7): error TS2322: ')
 
 	pretty := format_diagnostic(deduped[0], text, &lm, FormatOptions{
-		pretty: true
+		pretty:            true
 		current_directory: '/proj'
 	})
 	assert pretty.contains('\x1b[96ma.ts\x1b[0m')
@@ -118,7 +118,7 @@ fn test_formatter_multiline_chain_tabs_and_related() {
 		'A', 'B')
 	d.message_chain = [
 		Diagnostic{
-			message: 'Child chain detail'
+			message:       'Child chain detail'
 			message_chain: [
 				Diagnostic{
 					message: 'Nested chain detail'
@@ -131,7 +131,7 @@ fn test_formatter_multiline_chain_tabs_and_related() {
 	]
 
 	pretty := format_diagnostic(d, text, &lm, FormatOptions{
-		pretty: true
+		pretty:            true
 		current_directory: '/root'
 	})
 	assert pretty.contains('pkg/multi.ts')
@@ -146,7 +146,7 @@ fn test_formatter_multiline_chain_tabs_and_related() {
 	}, fn [lm] (_ string) &LineMap {
 		return &lm
 	}, FormatOptions{
-		pretty: false
+		pretty:            false
 		current_directory: '/root'
 	})
 	assert batch.starts_with('pkg/multi.ts(1,2): error TS2322:')
@@ -155,4 +155,35 @@ fn test_formatter_multiline_chain_tabs_and_related() {
 	// Unknown code fallback uses builder cleanly
 	unk := new_diagnostic_by_code(mem.nil_file_id, '', 0, 0, 9999999)
 	assert unk.message == 'Unknown diagnostic TS9999999'
+}
+
+fn test_wave11_dedup_hash_path_template_digits_and_case_insensitive_display() {
+	t2322 := diagnostic_by_code(2322) or { panic('missing TS2322') }
+	// Multi-digit template placeholder substitution without slice allocations
+	tmpl_res := format_template('arg0={0}, arg1={1}, arg10={10}', ['a', 'b', 'c', 'd', 'e', 'f',
+		'g', 'h', 'i', 'j', 'K'])
+	assert tmpl_res == 'arg0=a, arg1=b, arg10=K'
+
+	// >16 diagnostics exercising O(N) hash-indexed deduplication + collision handling
+	mut diags := []Diagnostic{cap: 64}
+	for i in 0 .. 25 {
+		diags << new_diagnostic(mem.FileId(1), '/Proj/Src/file.ts', i32(i * 4), 2, t2322,
+			'string', 'number')
+		// Duplicate entry
+		diags << new_diagnostic(mem.FileId(1), '/Proj/Src/file.ts', i32(i * 4), 2, t2322,
+			'string', 'number')
+	}
+	// Same span/code collision with distinct message
+	diags << new_diagnostic(mem.FileId(1), '/Proj/Src/file.ts', 0, 2, t2322, 'boolean', 'symbol')
+	deduped := deduplicate_diagnostics(diags)
+	assert deduped.len == 26
+	assert deduped[0].start == 0 && deduped[25].message.contains('boolean')
+
+	lm := new_line_map('let x = 1;\n')
+	out := format_diagnostic(deduped[0], 'let x = 1;\n', &lm, FormatOptions{
+		pretty:                        false
+		current_directory:             '/proj/src'
+		use_case_sensitive_file_names: false
+	})
+	assert out.starts_with('file.ts(1,1): error TS2322:')
 }

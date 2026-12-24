@@ -94,11 +94,11 @@ pub fn make_unmanaged_array[T](cap int, init_len int) []T {
 	ptr := alloc_noscan_array[T](c)
 	return unsafe {
 		array{
-			data: ptr
-			len: init_len
-			cap: c
+			data:         ptr
+			len:          init_len
+			cap:          c
 			element_size: int(sizeof(T))
-			flags: .noscan_data
+			flags:        .noscan_data
 		}
 	}
 }
@@ -121,11 +121,11 @@ pub fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	next := realloc_noscan_zero(arr.data, old_bytes, new_bytes)
 	unsafe {
 		arr = array{
-			data: next
-			len: arr.len
-			cap: new_cap
+			data:         next
+			len:          arr.len
+			cap:          new_cap
 			element_size: int(elem_sz)
-			flags: .noscan_data
+			flags:        .noscan_data
 		}
 	}
 }
@@ -138,11 +138,11 @@ pub fn free_unmanaged_array[T](mut arr []T) {
 	}
 	unsafe {
 		arr = array{
-			data: nil
-			len: 0
-			cap: 0
+			data:         nil
+			len:          0
+			cap:          0
 			element_size: int(sizeof(T))
-			flags: .noscan_data
+			flags:        .noscan_data
 		}
 	}
 }
@@ -156,6 +156,7 @@ pub mut:
 	cap  int
 }
 
+// new_unmanaged_buf allocates an UnmanagedBuf with `initial_cap` elements.
 @[must_use]
 pub fn new_unmanaged_buf[T](initial_cap int) UnmanagedBuf[T] {
 	if initial_cap <= 0 {
@@ -164,11 +165,12 @@ pub fn new_unmanaged_buf[T](initial_cap int) UnmanagedBuf[T] {
 	c := if initial_cap < 16 { 16 } else { initial_cap }
 	return UnmanagedBuf[T]{
 		data: alloc_noscan_array[T](c)
-		len: 0
-		cap: c
+		len:  0
+		cap:  c
 	}
 }
 
+// ensure_cap ensures capacity for at least `min_cap` elements, growing via C.realloc.
 @[inline]
 pub fn (mut b UnmanagedBuf[T]) ensure_cap(min_cap int) {
 	if _likely_(min_cap <= b.cap && b.data != unsafe { nil }) {
@@ -189,6 +191,7 @@ pub fn (mut b UnmanagedBuf[T]) ensure_cap(min_cap int) {
 	b.cap = new_cap
 }
 
+// push appends `item` to the end of the buffer.
 @[inline]
 pub fn (mut b UnmanagedBuf[T]) push(item T) {
 	b.ensure_cap(b.len + 1)
@@ -198,16 +201,19 @@ pub fn (mut b UnmanagedBuf[T]) push(item T) {
 	b.len++
 }
 
+// get returns the element at `idx`.
 @[inline]
 pub fn (b &UnmanagedBuf[T]) get(idx int) T {
 	return unsafe { b.data[idx] }
 }
 
+// get_ptr returns a pointer to the element at `idx`.
 @[inline]
 pub fn (b &UnmanagedBuf[T]) get_ptr(idx int) &T {
 	return unsafe { &b.data[idx] }
 }
 
+// set updates the element at `idx`.
 @[inline]
 pub fn (mut b UnmanagedBuf[T]) set(idx int, item T) {
 	unsafe {
@@ -215,11 +221,13 @@ pub fn (mut b UnmanagedBuf[T]) set(idx int, item T) {
 	}
 }
 
+// clear resets length to 0 while keeping allocated capacity.
 @[inline; noalloc]
 pub fn (mut b UnmanagedBuf[T]) clear() {
 	b.len = 0
 }
 
+// as_slice returns a zero-copy slice view backed by the unmanaged buffer.
 @[inline]
 pub fn (b &UnmanagedBuf[T]) as_slice() []T {
 	if b.len == 0 || b.data == unsafe { nil } {
@@ -227,15 +235,16 @@ pub fn (b &UnmanagedBuf[T]) as_slice() []T {
 	}
 	return unsafe {
 		array{
-			data: b.data
-			len: b.len
-			cap: b.cap
+			data:         b.data
+			len:          b.len
+			cap:          b.cap
 			element_size: int(sizeof(T))
-			flags: .is_slice | .noscan
+			flags:        .is_slice | .noscan_data
 		}
 	}
 }
 
+// free releases the underlying C-heap allocation.
 pub fn (mut b UnmanagedBuf[T]) free() {
 	free_noscan(b.data)
 	b.data = unsafe { nil }
@@ -255,13 +264,14 @@ pub mut:
 	cap  int
 }
 
+// new_noscan_slab allocates a NoscanSlab with index 0 reserved as nil.
 @[must_use]
 pub fn new_noscan_slab[T](initial_cap int) NoscanSlab[T] {
 	cap := if initial_cap < 16 { 16 } else { initial_cap }
 	return NoscanSlab[T]{
 		data: alloc_noscan_array[T](cap)
-		len: 1 // index 0 reserved as nil
-		cap: cap
+		len:  1 // index 0 reserved as nil
+		cap:  cap
 	}
 }
 
@@ -286,6 +296,7 @@ fn (mut s NoscanSlab[T]) ensure_cap(min_cap int) {
 	s.cap = new_cap
 }
 
+// push appends `item` and returns its 1-based slab handle.
 @[inline]
 pub fn (mut s NoscanSlab[T]) push(item T) u32 {
 	s.ensure_cap(s.len + 1)
@@ -297,6 +308,7 @@ pub fn (mut s NoscanSlab[T]) push(item T) u32 {
 	return idx
 }
 
+// alloc_zero reserves a zeroed slot and returns its 1-based slab handle.
 @[inline]
 pub fn (mut s NoscanSlab[T]) alloc_zero() u32 {
 	s.ensure_cap(s.len + 1)
@@ -308,16 +320,19 @@ pub fn (mut s NoscanSlab[T]) alloc_zero() u32 {
 	return idx
 }
 
+// get returns a copy of the item at `id`.
 @[inline]
 pub fn (s &NoscanSlab[T]) get(id u32) T {
 	return unsafe { s.data[id] }
 }
 
+// get_ptr returns a pointer to the item at `id`.
 @[inline]
 pub fn (s &NoscanSlab[T]) get_ptr(id u32) &T {
 	return unsafe { &s.data[id] }
 }
 
+// set overwrites the item at `id`.
 @[inline]
 pub fn (mut s NoscanSlab[T]) set(id u32, item T) {
 	unsafe {
@@ -325,11 +340,13 @@ pub fn (mut s NoscanSlab[T]) set(id u32, item T) {
 	}
 }
 
+// active_count returns the number of allocated items excluding slot 0.
 @[inline; noalloc]
 pub fn (s &NoscanSlab[T]) active_count() int {
 	return if s.len > 0 { s.len - 1 } else { 0 }
 }
 
+// reset clears all items while preserving the backing allocation.
 @[inline]
 pub fn (mut s NoscanSlab[T]) reset() {
 	if s.data != unsafe { nil } {
@@ -342,6 +359,7 @@ pub fn (mut s NoscanSlab[T]) reset() {
 	}
 }
 
+// free releases the underlying C-heap slab memory.
 pub fn (mut s NoscanSlab[T]) free() {
 	free_noscan(s.data)
 	s.data = unsafe { nil }
@@ -361,16 +379,18 @@ pub mut:
 	unmanaged bool = true
 }
 
+// new_bump_arena allocates a contiguous C-heap BumpArena.
 @[must_use]
 pub fn new_bump_arena(initial_cap u64) BumpArena {
 	cap := if initial_cap < 4096 { u64(4096) } else { initial_cap }
 	return BumpArena{
-		data: make_unmanaged_array[u8](int(cap), int(cap))
-		used: 0
+		data:      make_unmanaged_array[u8](int(cap), int(cap))
+		used:      0
 		unmanaged: true
 	}
 }
 
+// alloc_bytes reserves `n` bytes aligned to `align` and returns the byte offset.
 @[inline]
 pub fn (mut a BumpArena) alloc_bytes(n u64, align u64) u32 {
 	eff_align := if align == 0 { u64(1) } else { align }
@@ -404,6 +424,7 @@ pub fn (mut a BumpArena) alloc_bytes(n u64, align u64) u32 {
 	return u32(aligned)
 }
 
+// alloc_zeroed reserves `n` zero-initialized bytes aligned to `align`.
 @[direct_array_access; inline]
 pub fn (mut a BumpArena) alloc_zeroed(n u64, align u64) u32 {
 	off := a.alloc_bytes(n, align)
@@ -415,11 +436,13 @@ pub fn (mut a BumpArena) alloc_zeroed(n u64, align u64) u32 {
 	return off
 }
 
+// alloc_u32_slice allocates `count` 4-byte-aligned u32 words and returns word index.
 @[inline]
 pub fn (mut a BumpArena) alloc_u32_slice(count int) u32 {
 	return a.alloc_bytes(u64(count) * 4, 4) >> 2
 }
 
+// push_bytes copies `src` into the arena and returns its byte offset.
 @[direct_array_access]
 pub fn (mut a BumpArena) push_bytes(src []u8) u32 {
 	if src.len == 0 {
@@ -432,9 +455,10 @@ pub fn (mut a BumpArena) push_bytes(src []u8) u32 {
 	return off
 }
 
+// push_string copies `s` into the arena and returns `(offset, len)`.
 @[direct_array_access]
 pub fn (mut a BumpArena) push_string(s string) (u32, u32) {
-	if s.len == 0 {
+	if s == '' {
 		return 0, 0
 	}
 	off := a.alloc_bytes(u64(s.len), 1)
@@ -444,11 +468,13 @@ pub fn (mut a BumpArena) push_string(s string) (u32, u32) {
 	return off, u32(s.len)
 }
 
+// ptr_at returns a raw byte pointer at `offset`.
 @[direct_array_access; inline; noalloc]
 pub fn (a &BumpArena) ptr_at(offset u32) &u8 {
 	return unsafe { &u8(a.data.data) + offset }
 }
 
+// copy_bytes copies `len` bytes starting at `offset` into a newly allocated slice.
 @[direct_array_access]
 pub fn (a &BumpArena) copy_bytes(offset u32, len u32) []u8 {
 	if len == 0 {
@@ -461,11 +487,13 @@ pub fn (a &BumpArena) copy_bytes(offset u32, len u32) []u8 {
 	return out
 }
 
+// slice returns a copy of `len` bytes starting at `offset`.
 @[direct_array_access; inline]
 pub fn (a &BumpArena) slice(offset u32, len u32) []u8 {
 	return a.copy_bytes(offset, len)
 }
 
+// get_u32 reads a u32 word at `word_idx`.
 @[direct_array_access; inline]
 pub fn (a &BumpArena) get_u32(word_idx u32) u32 {
 	byte_off := int(word_idx << 2)
@@ -476,6 +504,7 @@ pub fn (a &BumpArena) get_u32(word_idx u32) u32 {
 	return v
 }
 
+// set_u32 writes `val` at `word_idx`.
 @[direct_array_access; inline]
 pub fn (mut a BumpArena) set_u32(word_idx u32, val u32) {
 	byte_off := int(word_idx << 2)
@@ -484,16 +513,19 @@ pub fn (mut a BumpArena) set_u32(word_idx u32, val u32) {
 	}
 }
 
+// used_bytes returns total bytes currently allocated from the arena.
 @[inline; noalloc]
 pub fn (a &BumpArena) used_bytes() u64 {
 	return a.used
 }
 
+// reset rewinds the arena cursor without freeing the backing allocation.
 @[inline; noalloc]
 pub fn (mut a BumpArena) reset() {
 	a.used = 0
 }
 
+// free releases the arena's backing buffer.
 pub fn (mut a BumpArena) free() {
 	if a.unmanaged {
 		free_unmanaged_array(mut a.data)
@@ -514,6 +546,7 @@ pub mut:
 	items []T
 }
 
+// new_slab_pool initializes a SlabPool with index 0 reserved as nil.
 pub fn new_slab_pool[T](initial_cap int) SlabPool[T] {
 	cap := if initial_cap < 16 { 16 } else { initial_cap }
 	mut items := []T{cap: cap}
@@ -540,6 +573,7 @@ fn (mut p SlabPool[T]) ensure_one() {
 	}
 }
 
+// push appends `item` and returns its 1-based handle.
 @[inline]
 pub fn (mut p SlabPool[T]) push(item T) u32 {
 	p.ensure_one()
@@ -548,6 +582,7 @@ pub fn (mut p SlabPool[T]) push(item T) u32 {
 	return idx
 }
 
+// alloc_zero reserves a zeroed slot and returns its 1-based handle.
 @[inline]
 pub fn (mut p SlabPool[T]) alloc_zero() u32 {
 	p.ensure_one()
@@ -556,31 +591,37 @@ pub fn (mut p SlabPool[T]) alloc_zero() u32 {
 	return idx
 }
 
+// get returns the item at `id`.
 @[direct_array_access; inline]
 pub fn (p &SlabPool[T]) get(id u32) T {
 	return p.items[id]
 }
 
+// get_ptr returns a pointer to the item at `id`.
 @[direct_array_access; inline]
 pub fn (p &SlabPool[T]) get_ptr(id u32) &T {
 	return &p.items[id]
 }
 
+// set overwrites the item at `id`.
 @[direct_array_access; inline]
 pub fn (mut p SlabPool[T]) set(id u32, item T) {
 	p.items[id] = item
 }
 
+// len returns the total slab length including index 0.
 @[inline; noalloc]
 pub fn (p &SlabPool[T]) len() int {
 	return p.items.len
 }
 
+// active_count returns the number of active items excluding index 0.
 @[inline; noalloc]
 pub fn (p &SlabPool[T]) active_count() int {
 	return if p.items.len > 0 { p.items.len - 1 } else { 0 }
 }
 
+// reset clears active items while keeping capacity and slot 0.
 pub fn (mut p SlabPool[T]) reset() {
 	if p.items.len > 1 {
 		p.items.trim(1)
@@ -590,6 +631,7 @@ pub fn (mut p SlabPool[T]) reset() {
 	p.items[0] = T{}
 }
 
+// free releases the slab slice.
 pub fn (mut p SlabPool[T]) free() {
 	unsafe {
 		p.items.free()
@@ -622,17 +664,19 @@ pub mut:
 	unmanaged bool
 }
 
+// new_node_slab_pool allocates an unmanaged C-heap NodeSlabPool.
 @[must_use]
 pub fn new_node_slab_pool(initial_words int) NodeSlabPool {
 	cap := if initial_words < 256 { 256 } else { initial_words }
 	words := make_unmanaged_array[u32](cap, node_header_words)
 	return NodeSlabPool{
-		words: words
-		count: 0
+		words:     words
+		count:     0
 		unmanaged: true
 	}
 }
 
+// alloc_node reserves a header and zeroed `slot_count` words and returns its NodeId.
 @[direct_array_access]
 pub fn (mut p NodeSlabPool) alloc_node(h NodeHeader, slot_count int) NodeId {
 	if p.words.data == unsafe { nil } {
@@ -685,21 +729,23 @@ pub fn (mut p NodeSlabPool) alloc_node(h NodeHeader, slot_count int) NodeId {
 	return id
 }
 
+// get_header reads the NodeHeader stored at `id`.
 @[direct_array_access; inline]
 pub fn (p &NodeSlabPool) get_header(id NodeId) NodeHeader {
 	w0 := p.words[id]
 	return NodeHeader{
-		kind: u16(w0 & 0xffff)
-		class: u8((w0 >> 16) & 0xff)
-		bits: u8((w0 >> 24) & 0xff)
-		flags: p.words[id + 1]
+		kind:   u16(w0 & 0xffff)
+		class:  u8((w0 >> 16) & 0xff)
+		bits:   u8((w0 >> 24) & 0xff)
+		flags:  p.words[id + 1]
 		parent: NodeId(p.words[id + 2])
-		pos: i32(p.words[id + 3])
-		end: i32(p.words[id + 4])
-		id: p.words[id + 5]
+		pos:    i32(p.words[id + 3])
+		end:    i32(p.words[id + 4])
+		id:     p.words[id + 5]
 	}
 }
 
+// set_header writes `h` into the NodeHeader words at `id`.
 @[direct_array_access; inline]
 pub fn (mut p NodeSlabPool) set_header(id NodeId, h NodeHeader) {
 	p.words[id] = u32(h.kind) | (u32(h.class) << 16) | (u32(h.bits) << 24)
@@ -710,41 +756,49 @@ pub fn (mut p NodeSlabPool) set_header(id NodeId, h NodeHeader) {
 	p.words[id + 5] = h.id
 }
 
+// get_slot reads u32 slot `slot_idx` of node `id`.
 @[direct_array_access; inline]
 pub fn (p &NodeSlabPool) get_slot(id NodeId, slot_idx int) u32 {
 	return p.words[int(id) + node_header_words + slot_idx]
 }
 
+// set_slot writes `val` to u32 slot `slot_idx` of node `id`.
 @[direct_array_access; inline]
 pub fn (mut p NodeSlabPool) set_slot(id NodeId, slot_idx int, val u32) {
 	p.words[int(id) + node_header_words + slot_idx] = val
 }
 
+// kind returns the SyntaxKind u16 of node `id`.
 @[direct_array_access; inline; noalloc]
 pub fn (p &NodeSlabPool) kind(id NodeId) u16 {
 	return u16(p.words[id] & 0xffff)
 }
 
+// flags returns the NodeFlags word of node `id`.
 @[direct_array_access; inline; noalloc]
 pub fn (p &NodeSlabPool) flags(id NodeId) u32 {
 	return p.words[id + 1]
 }
 
+// set_flags updates the NodeFlags word of node `id`.
 @[direct_array_access; inline; noalloc]
 pub fn (mut p NodeSlabPool) set_flags(id NodeId, flags u32) {
 	p.words[id + 1] = flags
 }
 
+// parent returns the parent NodeId of node `id`.
 @[direct_array_access; inline; noalloc]
 pub fn (p &NodeSlabPool) parent(id NodeId) NodeId {
 	return NodeId(p.words[id + 2])
 }
 
+// set_parent sets the parent NodeId of node `id`.
 @[direct_array_access; inline; noalloc]
 pub fn (mut p NodeSlabPool) set_parent(id NodeId, parent NodeId) {
 	p.words[id + 2] = u32(parent)
 }
 
+// reset clears all nodes except the nil header while preserving capacity.
 @[noalloc]
 pub fn (mut p NodeSlabPool) reset() {
 	if p.words.data != unsafe { nil } && p.words.cap >= node_header_words {
@@ -760,6 +814,7 @@ pub fn (mut p NodeSlabPool) reset() {
 	p.count = 0
 }
 
+// free releases the node pool backing buffer.
 pub fn (mut p NodeSlabPool) free() {
 	if p.unmanaged {
 		free_unmanaged_array(mut p.words)

@@ -1,5 +1,6 @@
 module mem
 
+import strings
 import sync
 import sync.stdatomic
 
@@ -66,14 +67,14 @@ fn test_bump_arena_and_slab_pool() {
 	assert npool.kind(nil_node_id) == 0
 	assert npool.parent(nil_node_id) == 0
 	nid := npool.alloc_node(NodeHeader{
-		kind: 42
-		class: 3
-		bits: 7
-		flags: 0x10
+		kind:   42
+		class:  3
+		bits:   7
+		flags:  0x10
 		parent: nil_node_id
-		pos: 10
-		end: 25
-		id: 1
+		pos:    10
+		end:    25
+		id:     1
 	}, 2)
 	npool.set_slot(nid, 0, 99)
 	npool.set_slot(nid, 1, 100)
@@ -485,14 +486,14 @@ fn test_unmanaged_array_buf_and_node_slab_growth() {
 	mut ids := []NodeId{cap: 120}
 	for i in 0 .. 120 {
 		nid := npool.alloc_node(NodeHeader{
-			kind: u16(i + 1)
-			class: 2
-			bits: 1
-			flags: 0x20
+			kind:   u16(i + 1)
+			class:  2
+			bits:   1
+			flags:  0x20
 			parent: nil_node_id
-			pos: i32(i * 3)
-			end: i32(i * 3 + 2)
-			id: u32(i + 1)
+			pos:    i32(i * 3)
+			end:    i32(i * 3 + 2)
+			id:     u32(i + 1)
 		}, 4)
 		for s in 0 .. 4 {
 			assert npool.get_slot(nid, s) == 0
@@ -623,4 +624,36 @@ fn test_shared_with_cap_grow_and_reclaim_retired() {
 	for i in u32(1) .. u32(8000) {
 		assert sset.contains(hash_u32(i), i)
 	}
+}
+
+fn test_atom_table_lockfree_reads_views_and_concurrent_segments() {
+	mut table := new_atom_table()
+	defer {
+		table.free()
+	}
+	mut sb := strings.new_builder(64)
+	// Concurrent writers and lock-free readers across meta segments (>5000 unique atoms)
+	mut threads := []thread{}
+	for t in 0 .. 4 {
+		threads << spawn fn [mut table, t] () {
+			for i in 0 .. 1500 {
+				s := 'seg_atom_w${t}_idx_${i}'
+				id := table.intern(s)
+				assert id != empty_atom_id
+				assert table.text(id) == s
+				assert table.text_view(id) == s
+				assert table.equals_str(id, s)
+				assert table.len_of(id) == s.len
+				assert table.hash_of(id) == hash_string_32(s)
+			}
+		}()
+	}
+	threads.wait()
+	assert table.count() == 6000
+	sample := table.intern('seg_atom_w2_idx_1234')
+	table.write_to(sample, mut sb)
+	assert sb.str() == 'seg_atom_w2_idx_1234'
+	assert table.text_view(empty_atom_id) == ''
+	assert table.equals_str(empty_atom_id, '')
+	assert !table.equals_str(sample, 'wrong')
 }

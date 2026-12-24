@@ -6,6 +6,7 @@ module mem
 pub const swar_ones = u64(0x0101_0101_0101_0101)
 pub const swar_highs = u64(0x8080_8080_8080_8080)
 
+// load_u64_le loads 8 little-endian bytes from buf starting at pos.
 @[direct_array_access; inline]
 pub fn load_u64_le(buf []u8, pos int) u64 {
 	mut w := u64(0)
@@ -15,22 +16,26 @@ pub fn load_u64_le(buf []u8, pos int) u64 {
 	return w
 }
 
-@[inline; ignore_overflow]
+// splat_byte replicates byte b across all 8 lanes of a u64.
+@[ignore_overflow; inline]
 pub fn splat_byte(b u8) u64 {
 	return u64(b) * swar_ones
 }
 
-@[inline; ignore_overflow]
+// has_zero_byte returns true if any byte lane in x is zero.
+@[ignore_overflow; inline]
 pub fn has_zero_byte(x u64) bool {
 	return ((x - swar_ones) & ~x & swar_highs) != 0
 }
 
-@[inline; ignore_overflow]
+// zero_byte_mask returns a bitmask with bit 7 set in each zero byte lane of x.
+@[ignore_overflow; inline]
 pub fn zero_byte_mask(x u64) u64 {
 	return (x - swar_ones) & ~x & swar_highs
 }
 
-@[inline; ignore_overflow]
+// has_byte returns true if any byte lane in x matches the splatted target byte.
+@[ignore_overflow; inline]
 pub fn has_byte(x u64, splat u64) bool {
 	return has_zero_byte(x ^ splat)
 }

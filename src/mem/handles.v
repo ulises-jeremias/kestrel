@@ -24,16 +24,19 @@ pub const nil_flow_id = FlowId(0)
 pub const empty_atom_id = AtomId(0)
 pub const nil_file_id = FileId(0)
 
+// is_nil_node returns true if id is the nil node handle.
 @[inline; noalloc]
 pub fn is_nil_node(id NodeId) bool {
 	return id == nil_node_id
 }
 
+// is_empty_node_list returns true if id represents the empty or nil node list.
 @[inline; noalloc]
 pub fn is_empty_node_list(id NodeListId) bool {
 	return id <= empty_node_list_id
 }
 
+// is_empty_atom returns true if id is the empty string atom.
 @[inline; noalloc]
 pub fn is_empty_atom(id AtomId) bool {
 	return id == empty_atom_id
@@ -45,12 +48,14 @@ pub mut:
 	next u32 = 1
 }
 
+// new_id_allocator initializes an IdAllocator starting at `start` (minimum 1).
 pub fn new_id_allocator(start u32) IdAllocator {
 	return IdAllocator{
 		next: if start == 0 { u32(1) } else { start }
 	}
 }
 
+// alloc returns the next unique 32-bit ID.
 @[inline; noalloc]
 pub fn (mut a IdAllocator) alloc() u32 {
 	id := a.next
@@ -58,11 +63,13 @@ pub fn (mut a IdAllocator) alloc() u32 {
 	return id
 }
 
+// count returns the number of allocated IDs.
 @[inline; noalloc]
 pub fn (a &IdAllocator) count() u32 {
 	return a.next - 1
 }
 
+// reset resets the allocator counter back to 1.
 @[inline; noalloc]
 pub fn (mut a IdAllocator) reset() {
 	a.next = 1
@@ -74,17 +81,20 @@ pub mut:
 	next u64 = 1
 }
 
+// new_atomic_id_allocator allocates a thread-safe AtomicIdAllocator starting at `start`.
 pub fn new_atomic_id_allocator(start u32) &AtomicIdAllocator {
 	return &AtomicIdAllocator{
 		next: if start == 0 { u64(1) } else { u64(start) }
 	}
 }
 
+// alloc atomically reserves and returns the next unique 32-bit ID.
 @[inline]
 pub fn (mut a AtomicIdAllocator) alloc() u32 {
 	return u32(stdatomic.add_u64(&a.next, 1) - 1)
 }
 
+// count returns the total number of allocated IDs.
 @[inline]
 pub fn (a &AtomicIdAllocator) count() u32 {
 	cur := stdatomic.load_u64(&a.next)

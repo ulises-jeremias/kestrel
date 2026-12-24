@@ -1,5 +1,6 @@
 module diag
 
+import mem
 import strings
 
 const ansi_grey = '\x1b[90m'
@@ -9,6 +10,11 @@ const ansi_blue = '\x1b[94m'
 const ansi_cyan = '\x1b[96m'
 const ansi_gutter = '\x1b[7m'
 const ansi_reset = '\x1b[0m'
+
+const empty_line_map = LineMap{
+	line_starts: [i32(0)]
+	is_ascii:    true
+}
 
 pub struct FormatOptions {
 pub:
@@ -36,31 +42,56 @@ fn diag_prefix(d Diagnostic) string {
 	return 'TS'
 }
 
-fn display_path(file_name string, opts FormatOptions) string {
-	if opts.current_directory.len == 0 || file_name.len == 0 {
-		return file_name
+@[direct_array_access; inline]
+fn ascii_lower_byte(b u8) u8 {
+	return if b >= `A` && b <= `Z` { b + 32 } else { b }
+}
+
+@[direct_array_access]
+fn eq_ignore_ascii_case_prefix(file_name string, prefix string) bool {
+	if file_name.len < prefix.len {
+		return false
 	}
-	has_slash := opts.current_directory.ends_with('/')
+	for i in 0 .. prefix.len {
+		if ascii_lower_byte(file_name[i]) != ascii_lower_byte(prefix[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@[direct_array_access]
+fn write_display_path(mut sb strings.Builder, file_name string, opts FormatOptions) {
+	if opts.current_directory.len == 0 || file_name == '' {
+		sb.write_string(file_name)
+		return
+	}
+	has_slash := opts.current_directory[opts.current_directory.len - 1] == `/`
 	prefix_len := if has_slash {
 		opts.current_directory.len
 	} else {
 		opts.current_directory.len + 1
 	}
 	if file_name.len <= prefix_len {
-		return file_name
+		sb.write_string(file_name)
+		return
 	}
 	if opts.use_case_sensitive_file_names {
 		if file_name.starts_with(opts.current_directory)
 			&& (has_slash || file_name[opts.current_directory.len] == `/`) {
-			return file_name[prefix_len..]
+			unsafe {
+				sb.write_ptr(&u8(file_name.str) + prefix_len, file_name.len - prefix_len)
+			}
+			return
 		}
-	} else {
-		if file_name[..opts.current_directory.len].to_lower() == opts.current_directory.to_lower()
-			&& (has_slash || file_name[opts.current_directory.len] == `/`) {
-			return file_name[prefix_len..]
+	} else if eq_ignore_ascii_case_prefix(file_name, opts.current_directory)
+		&& (has_slash || file_name[opts.current_directory.len] == `/`) {
+		unsafe {
+			sb.write_ptr(&u8(file_name.str) + prefix_len, file_name.len - prefix_len)
 		}
+		return
 	}
-	return file_name
+	sb.write_string(file_name)
 }
 
 fn write_repeat_byte(mut sb strings.Builder, b u8, count int) {
@@ -141,7 +172,7 @@ fn utf16_len_line_replacing_tabs(text string, start int, end int) int {
 
 @[noinline]
 fn append_code_snippet(mut sb strings.Builder, text string, lm &LineMap, start int, length int, squiggle_color string, indent string, nl string) {
-	if text.len == 0 || lm.line_starts.len == 0 {
+	if text == '' || lm.line_starts.len == 0 {
 		return
 	}
 	clamped_start := if start < 0 {
@@ -224,6 +255,7 @@ fn append_code_snippet(mut sb strings.Builder, text string, lm &LineMap, start i
 	}
 }
 
+// append_formatted_diagnostic writes a single formatted diagnostic into `sb`.
 @[noinline]
 pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text string, lm &LineMap, opts FormatOptions) {
 	nl := if opts.new_line.len == 0 { '\n' } else { opts.new_line }
@@ -232,7 +264,7 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 	if !opts.pretty {
 		if d.file_name.len > 0 {
 			line, col := lm.line_and_utf16_column(text, int(d.start))
-			sb.write_string(display_path(d.file_name, opts))
+			write_display_path(mut sb, d.file_name, opts)
 			sb.write_byte(`(`)
 			sb.write_decimal(i64(line + 1))
 			sb.write_byte(`,`)
@@ -252,7 +284,7 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 	if d.file_name.len > 0 {
 		line, col := lm.line_and_utf16_column(text, int(d.start))
 		sb.write_string(ansi_cyan)
-		sb.write_string(display_path(d.file_name, opts))
+		write_display_path(mut sb, d.file_name, opts)
 		sb.write_string(ansi_reset)
 		sb.write_byte(`:`)
 		sb.write_string(ansi_yellow)
@@ -275,25 +307,21 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 	sb.write_string(': ')
 	sb.write_string(ansi_reset)
 	append_flattened_message(mut sb, d, nl)
-	if d.file_name.len > 0 && d.code != 6500 && text.len > 0 {
+	if d.file_name.len > 0 && d.code != 6500 && text != '' {
 		sb.write_string(nl)
 		append_code_snippet(mut sb, text, lm, int(d.start), int(d.length), cat_color, '', nl)
 		sb.write_string(nl)
-	}
-	empty_lm := LineMap{
-		line_starts: [i32(0)]
-		is_ascii: true
 	}
 	for rel_info in d.related {
 		if rel_info.file_name.len > 0 {
 			sb.write_string(nl)
 			sb.write_string('  ')
 			same_file := rel_info.file_name == d.file_name
-			rel_lm := if same_file { lm } else { &empty_lm }
+			rel_lm := if same_file { lm } else { &empty_line_map }
 			rel_text := if same_file { text } else { '' }
 			r_line, r_col := rel_lm.line_and_utf16_column(rel_text, int(rel_info.start))
 			sb.write_string(ansi_cyan)
-			sb.write_string(display_path(rel_info.file_name, opts))
+			write_display_path(mut sb, rel_info.file_name, opts)
 			sb.write_string(ansi_reset)
 			sb.write_byte(`:`)
 			sb.write_string(ansi_yellow)
@@ -305,7 +333,7 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 			sb.write_string(ansi_reset)
 			sb.write_string(' - ')
 			append_flattened_message(mut sb, rel_info, nl)
-			if same_file && text.len > 0 {
+			if same_file && text != '' {
 				append_code_snippet(mut sb, text, lm, int(rel_info.start), int(rel_info.length),
 					ansi_cyan, '    ', nl)
 			}
@@ -314,6 +342,7 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 	}
 }
 
+// format_diagnostic formats one diagnostic into a newly allocated string.
 @[noinline]
 pub fn format_diagnostic(d Diagnostic, text string, lm &LineMap, opts FormatOptions) string {
 	mut sb := strings.new_builder(if opts.pretty { 256 } else { 96 })
@@ -321,6 +350,7 @@ pub fn format_diagnostic(d Diagnostic, text string, lm &LineMap, opts FormatOpti
 	return sb.str()
 }
 
+// format_diagnostics formats a slice of diagnostics into one combined output string.
 @[noinline]
 pub fn format_diagnostics(diags []Diagnostic, get_text fn (string) string, get_linemap fn (string) &LineMap, opts FormatOptions) string {
 	if diags.len == 0 {
@@ -328,10 +358,6 @@ pub fn format_diagnostics(diags []Diagnostic, get_text fn (string) string, get_l
 	}
 	nl := if opts.new_line.len == 0 { '\n' } else { opts.new_line }
 	mut sb := strings.new_builder(diags.len * if opts.pretty { 256 } else { 96 })
-	empty_lm := LineMap{
-		line_starts: [i32(0)]
-		is_ascii: true
-	}
 	for i, d in diags {
 		if opts.pretty && i > 0 {
 			sb.write_string(nl)
@@ -341,7 +367,7 @@ pub fn format_diagnostics(diags []Diagnostic, get_text fn (string) string, get_l
 			lm := get_linemap(d.file_name)
 			append_formatted_diagnostic(mut sb, d, txt, lm, opts)
 		} else {
-			append_formatted_diagnostic(mut sb, d, '', &empty_lm, opts)
+			append_formatted_diagnostic(mut sb, d, '', &empty_line_map, opts)
 		}
 	}
 	return sb.str()
@@ -379,12 +405,14 @@ pub fn compare_diagnostics(a &Diagnostic, b &Diagnostic, file_order map[u32]int)
 	return 0
 }
 
+// sort_diagnostics sorts diagnostics deterministically according to `file_order` and span.
 pub fn sort_diagnostics(mut diags []Diagnostic, file_order map[u32]int) {
 	diags.sort_with_compare(fn [file_order] (a &Diagnostic, b &Diagnostic) int {
 		return compare_diagnostics(a, b, file_order)
 	})
 }
 
+// equal_diagnostics returns true if `a` and `b` are structurally identical.
 pub fn equal_diagnostics(a &Diagnostic, b &Diagnostic) bool {
 	if a.file_id != b.file_id || a.file_name != b.file_name || a.start != b.start
 		|| a.length != b.length || a.code != b.code || a.category != b.category
@@ -407,28 +435,62 @@ pub fn equal_diagnostics(a &Diagnostic, b &Diagnostic) bool {
 	return true
 }
 
+@[inline]
+fn diag_bucket_hash(d &Diagnostic) u64 {
+	mut h := mem.hash_u64((u64(d.file_id) << 32) ^ u64(u32(d.start)))
+	h ^= mem.hash_u64((u64(d.code) << 32) ^ (u64(u32(d.length)) << 8) ^ u64(d.category))
+	h ^= u64(mem.hash_string_32(d.message)) << 1
+	return h
+}
+
+// deduplicate_diagnostics removes duplicate diagnostics while preserving first-seen order.
 pub fn deduplicate_diagnostics(diags []Diagnostic) []Diagnostic {
 	if diags.len <= 1 {
 		return diags.clone()
 	}
 	mut out := []Diagnostic{cap: diags.len}
+	if diags.len <= 16 {
+		for d in diags {
+			mut dup := false
+			for idx := out.len - 1; idx >= 0; idx-- {
+				if equal_diagnostics(unsafe { &out[idx] }, &d) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out << d
+			}
+		}
+		return out
+	}
+	mut heads := mem.new_flat_map_u64[u32](diags.len)
+	mut next := mem.make_unmanaged_array[int](diags.len, diags.len)
 	for d in diags {
+		hk := diag_bucket_hash(&d)
+		head_1 := heads.get_or_default(hk, 0)
+		mut cur := int(head_1) - 1
 		mut dup := false
-		// Check recent items with same location/code first (works for both sorted & unsorted)
-		for idx := out.len - 1; idx >= 0; idx-- {
-			existing := out[idx]
-			if equal_diagnostics(&existing, &d) {
+		for cur >= 0 {
+			if equal_diagnostics(unsafe { &out[cur] }, &d) {
 				dup = true
 				break
 			}
+			cur = next[cur]
 		}
 		if !dup {
+			new_idx := out.len
+			next[new_idx] = int(head_1) - 1
+			heads.set(hk, u32(new_idx + 1))
 			out << d
 		}
 	}
+	mem.free_unmanaged_array(mut next)
+	heads.free()
 	return out
 }
 
+// compute_exit_status derives the TS exit code from diagnostics and emit state.
 pub fn compute_exit_status(diags []Diagnostic, outputs_emitted bool) ExitStatus {
 	mut has_error := false
 	for d in diags {

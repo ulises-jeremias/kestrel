@@ -33,15 +33,16 @@ fn make_flat_slots_u32(cap int) []FlatSlotU32 {
 	}
 	return unsafe {
 		array{
-			data: ptr
-			len: cap
-			cap: cap
+			data:         ptr
+			len:          cap
+			cap:          cap
 			element_size: int(sizeof(FlatSlotU32))
-			flags: .noscan_data
+			flags:        .noscan_data
 		}
 	}
 }
 
+// new_flat_map_u32 allocates an unmanaged u32 -> u32 open-addressing map.
 @[must_use]
 pub fn new_flat_map_u32(initial_cap int) FlatMapU32 {
 	mut cap := 16
@@ -50,15 +51,16 @@ pub fn new_flat_map_u32(initial_cap int) FlatMapU32 {
 		cap <<= 1
 	}
 	return FlatMapU32{
-		slots: make_flat_slots_u32(cap)
-		mask: u32(cap - 1)
-		len: 0
+		slots:      make_flat_slots_u32(cap)
+		mask:       u32(cap - 1)
+		len:        0
 		tombstones: 0
-		grow: (cap * 3) >> 2
+		grow:       (cap * 3) >> 2
 	}
 }
 
-@[inline; noalloc; ignore_overflow]
+// hash_u32 mixes a 32-bit integer key via Murmur3 finalizer.
+@[ignore_overflow; inline; noalloc]
 pub fn hash_u32(x u32) u32 {
 	mut h := x
 	h ^= h >> 16
@@ -99,6 +101,7 @@ fn (mut m FlatMapU32) rehash(new_cap int) {
 	free_noscan(old.data)
 }
 
+// set inserts or updates `key -> val` in the map.
 @[direct_array_access; inline]
 pub fn (mut m FlatMapU32) set(key u32, val u32) {
 	if m.slots.len == 0 {
@@ -150,6 +153,7 @@ pub fn (mut m FlatMapU32) set(key u32, val u32) {
 	}
 }
 
+// get retrieves the value mapped to `key`, or none if absent.
 @[direct_array_access; inline]
 pub fn (m &FlatMapU32) get(key u32) ?u32 {
 	if m.len == 0 {
@@ -178,6 +182,7 @@ pub fn (m &FlatMapU32) get(key u32) ?u32 {
 	return none
 }
 
+// get_or_default returns the mapped value for `key` or `default_val` if absent.
 @[direct_array_access; inline]
 pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
 	if m.len == 0 {
@@ -206,6 +211,7 @@ pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
 	return default_val
 }
 
+// contains returns true if `key` exists in the map.
 @[inline]
 pub fn (m &FlatMapU32) contains(key u32) bool {
 	if _ := m.get(key) {
@@ -214,6 +220,7 @@ pub fn (m &FlatMapU32) contains(key u32) bool {
 	return false
 }
 
+// delete removes `key` from the map and returns true if it was present.
 @[direct_array_access]
 pub fn (mut m FlatMapU32) delete(key u32) bool {
 	if m.len == 0 {
@@ -258,11 +265,13 @@ pub fn (mut m FlatMapU32) delete(key u32) bool {
 	return false
 }
 
+// count returns the number of active key/value pairs.
 @[inline; noalloc]
 pub fn (m &FlatMapU32) count() int {
 	return m.len
 }
 
+// clear resets all entries without freeing the backing buffer.
 @[direct_array_access]
 pub fn (mut m FlatMapU32) clear() {
 	if m.len == 0 && m.tombstones == 0 {
@@ -281,6 +290,7 @@ pub fn (mut m FlatMapU32) clear() {
 	m.tombstones = 0
 }
 
+// free releases the unmanaged slot buffer.
 pub fn (mut m FlatMapU32) free() {
 	free_unmanaged_array(mut m.slots)
 	m.has_empty_key = false
@@ -309,6 +319,7 @@ mut:
 	grow   int
 }
 
+// new_flat_map allocates a generic u32 -> V open-addressing map.
 @[must_use]
 pub fn new_flat_map[V](initial_cap int) FlatMap[V] {
 	mut cap := 16
@@ -318,11 +329,11 @@ pub fn new_flat_map[V](initial_cap int) FlatMap[V] {
 	}
 	return FlatMap[V]{
 		states: []u8{len: cap}
-		keys: []u32{len: cap}
-		vals: []V{len: cap}
-		mask: u32(cap - 1)
-		len: 0
-		grow: (cap * 3) >> 2
+		keys:   []u32{len: cap}
+		vals:   []V{len: cap}
+		mask:   u32(cap - 1)
+		len:    0
+		grow:   (cap * 3) >> 2
 	}
 }
 
@@ -357,6 +368,7 @@ fn (mut m FlatMap[V]) rehash(new_cap int) {
 	}
 }
 
+// set inserts or updates `key -> val`.
 @[direct_array_access]
 pub fn (mut m FlatMap[V]) set(key u32, val V) {
 	if m.len >= m.grow {
@@ -386,6 +398,7 @@ pub fn (mut m FlatMap[V]) set(key u32, val V) {
 	}
 }
 
+// get returns the value mapped to `key`, or none if absent.
 @[direct_array_access]
 pub fn (m &FlatMap[V]) get(key u32) ?V {
 	if m.len == 0 || m.states.len == 0 {
@@ -405,6 +418,7 @@ pub fn (m &FlatMap[V]) get(key u32) ?V {
 	return none
 }
 
+// delete removes `key` and returns true if present.
 @[direct_array_access]
 pub fn (mut m FlatMap[V]) delete(key u32) bool {
 	mut idx := hash_u32(key) & m.mask
@@ -424,11 +438,13 @@ pub fn (mut m FlatMap[V]) delete(key u32) bool {
 	return false
 }
 
+// count returns the number of active key/value pairs.
 @[inline; noalloc]
 pub fn (m &FlatMap[V]) count() int {
 	return m.len
 }
 
+// clear resets all entries in place.
 @[direct_array_access]
 pub fn (mut m FlatMap[V]) clear() {
 	for i in 0 .. m.states.len {
@@ -439,6 +455,7 @@ pub fn (mut m FlatMap[V]) clear() {
 	m.len = 0
 }
 
+// free releases internal slices.
 pub fn (mut m FlatMap[V]) free() {
 	unsafe {
 		m.states.free()
@@ -454,7 +471,7 @@ pub fn (mut m FlatMap[V]) free() {
 // zeroing `states` (2 * cap B) with O(1) generation-tagged clear().
 // ============================================================================
 
-@[inline; noalloc; ignore_overflow]
+@[ignore_overflow; inline; noalloc]
 pub fn hash_u64(x u64) u64 {
 	mut h := x
 	h ^= h >> 30
@@ -494,6 +511,7 @@ fn alloc_flat_u64_buf[V](cap int) (&u16, &u64, &V) {
 	return states, keys, vals
 }
 
+// new_flat_map_u64 allocates a zero-GC C-heap open-addressing u64 -> V map.
 @[must_use]
 pub fn new_flat_map_u64[V](initial_cap int) FlatMapU64[V] {
 	if initial_cap <= 0 {
@@ -508,15 +526,15 @@ pub fn new_flat_map_u64[V](initial_cap int) FlatMapU64[V] {
 	}
 	states, keys, vals := alloc_flat_u64_buf[V](cap)
 	return FlatMapU64[V]{
-		states: states
-		keys: keys
-		vals: vals
-		cap: cap
-		mask: u64(cap - 1)
-		len: 0
+		states:     states
+		keys:       keys
+		vals:       vals
+		cap:        cap
+		mask:       u64(cap - 1)
+		len:        0
 		tombstones: 0
-		grow: (cap * 3) >> 2
-		gen: 1
+		grow:       (cap * 3) >> 2
+		gen:        1
 	}
 }
 
@@ -560,6 +578,7 @@ fn (mut m FlatMapU64[V]) rehash(new_cap int) {
 	}
 }
 
+// set inserts or updates `key -> val`.
 @[inline]
 pub fn (mut m FlatMapU64[V]) set(key u64, val V) {
 	if _unlikely_(m.cap == 0) {
@@ -604,6 +623,7 @@ pub fn (mut m FlatMapU64[V]) set(key u64, val V) {
 	}
 }
 
+// get returns the value mapped to `key`, or none if absent.
 @[inline]
 pub fn (m &FlatMapU64[V]) get(key u64) ?V {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
@@ -624,6 +644,7 @@ pub fn (m &FlatMapU64[V]) get(key u64) ?V {
 	return none
 }
 
+// get_or_default returns the value mapped to `key`, or `default_val` if absent.
 @[inline]
 pub fn (m &FlatMapU64[V]) get_or_default(key u64, default_val V) V {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
@@ -644,6 +665,7 @@ pub fn (m &FlatMapU64[V]) get_or_default(key u64, default_val V) V {
 	return default_val
 }
 
+// contains returns true if `key` exists in the map.
 @[inline]
 pub fn (m &FlatMapU64[V]) contains(key u64) bool {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
@@ -664,6 +686,7 @@ pub fn (m &FlatMapU64[V]) contains(key u64) bool {
 	return false
 }
 
+// delete removes `key` and returns true if it was present.
 pub fn (mut m FlatMapU64[V]) delete(key u64) bool {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
 		return false
@@ -690,6 +713,7 @@ pub fn (mut m FlatMapU64[V]) delete(key u64) bool {
 	return false
 }
 
+// count returns the number of active entries.
 @[inline; noalloc]
 pub fn (m &FlatMapU64[V]) count() int {
 	return m.len
@@ -716,6 +740,7 @@ pub fn (mut m FlatMapU64[V]) clear() {
 	m.tombstones = 0
 }
 
+// free releases the single packed C-heap backing buffer.
 pub fn (mut m FlatMapU64[V]) free() {
 	free_noscan(m.states)
 	m.states = unsafe { nil }

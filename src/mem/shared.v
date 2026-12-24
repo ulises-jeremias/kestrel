@@ -13,6 +13,7 @@ mut:
 	flag u64
 }
 
+// new_cancel_token allocates an uncancelled atomic CancelToken.
 @[must_use]
 pub fn new_cancel_token() &CancelToken {
 	return &CancelToken{
@@ -20,16 +21,19 @@ pub fn new_cancel_token() &CancelToken {
 	}
 }
 
+// cancel signals cooperative cancellation to all observing workers.
 @[inline]
 pub fn (mut c CancelToken) cancel() {
 	stdatomic.store_u64(&c.flag, 1)
 }
 
+// is_cancelled returns true if cancellation has been requested.
 @[inline; must_use]
 pub fn (c &CancelToken) is_cancelled() bool {
 	return _unlikely_(stdatomic.load_u64(&c.flag) != 0)
 }
 
+// reset clears the cancellation flag back to false.
 @[inline]
 pub fn (mut c CancelToken) reset() {
 	stdatomic.store_u64(&c.flag, 0)
@@ -56,13 +60,13 @@ const set_slot_end = u64(2) << 32
 
 const spread_mix = u64(0xd6e8_feb8_6659_fd93)
 
-@[inline; ignore_overflow]
+@[ignore_overflow; inline]
 fn mix_hash32(hash u32) u32 {
 	x := u64(hash ^ (hash >> 15)) * spread_mix
 	return u32(x >> 32)
 }
 
-@[inline; ignore_overflow]
+@[ignore_overflow; inline]
 fn mix_pair64(key u64) u32 {
 	h := (key ^ (key >> 27)) * u64(0x94d0_49bb_1331_11eb)
 	return u32(h ^ (h >> 32))
@@ -112,6 +116,7 @@ mut:
 	shards [64]SharedSetShard
 }
 
+// new_shared_handle_set creates a 64-shard concurrent handle set sized for `initial_homes_per_shard`.
 @[must_use]
 pub fn new_shared_handle_set(initial_homes_per_shard int) &SharedHandleSet {
 	mut homes := u32(64)
@@ -126,6 +131,7 @@ pub fn new_shared_handle_set(initial_homes_per_shard int) &SharedHandleSet {
 	return s
 }
 
+// new_shared_handle_set_with_cap creates a 64-shard concurrent handle set starting as small as 16 homes/shard.
 @[must_use]
 pub fn new_shared_handle_set_with_cap(initial_shard_cap int) &SharedHandleSet {
 	mut homes := u32(16)
@@ -216,6 +222,7 @@ fn (mut s SharedHandleSet) grow_shard(shard_idx int, expected_gen u64) {
 	}
 }
 
+// contains checks lock-free whether `(hash, id)` is present in the set.
 pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 	if id == 0 {
 		return false
@@ -429,6 +436,7 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 	return candidate
 }
 
+// count returns total active entries across all 64 shards.
 pub fn (s &SharedHandleSet) count() int {
 	mut total := u64(0)
 	for i in 0 .. shared_shards {
@@ -459,6 +467,7 @@ pub fn (mut s SharedHandleSet) reclaim_retired() {
 	}
 }
 
+// free releases all active and retired shard backing buffers.
 pub fn (mut s SharedHandleSet) free() {
 	for i in 0 .. shared_shards {
 		s.shards[i].grow_mu.lock()
@@ -547,6 +556,7 @@ mut:
 	end_key_cell    u64
 }
 
+// new_shared_pair_map creates a 64-shard concurrent u64 -> u32 map sized for `initial_homes_per_shard`.
 @[must_use]
 pub fn new_shared_pair_map(initial_homes_per_shard int) &SharedPairMap {
 	mut homes := u32(64)
@@ -561,6 +571,7 @@ pub fn new_shared_pair_map(initial_homes_per_shard int) &SharedPairMap {
 	return m
 }
 
+// new_shared_pair_map_with_cap creates a 64-shard concurrent u64 -> u32 map starting as small as 16 homes/shard.
 @[must_use]
 pub fn new_shared_pair_map_with_cap(initial_shard_cap int) &SharedPairMap {
 	mut homes := u32(16)
@@ -673,6 +684,7 @@ fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 	}
 }
 
+// get performs a lock-free lookup for `key`, returning none if absent.
 pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		cell_ptr := m.special_cell_raw(key)
@@ -842,6 +854,7 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 	return 0
 }
 
+// count returns total active entries across all shards and special cells.
 pub fn (m &SharedPairMap) count() int {
 	mut total := u64(0)
 	if (stdatomic.load_u64(&m.zero_cell) & pair_present) != 0 {
@@ -881,6 +894,7 @@ pub fn (mut m SharedPairMap) reclaim_retired() {
 	}
 }
 
+// free releases all active and retired shard buffers.
 pub fn (mut m SharedPairMap) free() {
 	for i in 0 .. shared_shards {
 		m.shards[i].grow_mu.lock()
