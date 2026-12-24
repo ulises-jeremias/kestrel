@@ -73,21 +73,21 @@ pub struct BoundFile {
 pub:
 	sf &ast.SourceFileData = unsafe { nil }
 pub mut:
-	atoms                      &mem.AtomTable = unsafe { nil }
-	symbols                    SymbolSlab
-	symbol_tables              SymbolTablePool
-	node_to_symbol             mem.FlatMapU32 // NodeId -> SymbolId
-	node_to_local_symbol       mem.FlatMapU32 // NodeId -> SymbolId (for exported decls with local + export symbol)
-	node_to_locals             mem.FlatMapU32 // NodeId -> SymbolTableId
-	node_to_next_container     mem.FlatMapU32 // NodeId -> NodeId (container chain)
-	node_to_flow               mem.FlatMapU32 // NodeId -> FlowId
-	node_to_end_flow           mem.FlatMapU32 // NodeId -> FlowId (end of function body)
-	node_to_return_flow        mem.FlatMapU32 // NodeId -> FlowId (constructor / static block return flow)
-	node_to_fallthrough_flow   mem.FlatMapU32 // NodeId -> FlowId (switch case fallthrough)
-	added_node_flags           mem.FlatMapU32 // NodeId -> ast.NodeFlags added by binder
-	cleared_node_flags         mem.FlatMapU32 // NodeId -> ast.NodeFlags cleared by binder
-	flows                      FlowPool
-	bind_diagnostics           []diag.Diagnostic
+	atoms                    &mem.AtomTable = unsafe { nil }
+	symbols                  SymbolSlab
+	symbol_tables            SymbolTablePool
+	node_to_symbol           mem.FlatMapU32 // NodeId -> SymbolId
+	node_to_local_symbol     mem.FlatMapU32 // NodeId -> SymbolId (for exported decls with local + export symbol)
+	node_to_locals           mem.FlatMapU32 // NodeId -> SymbolTableId
+	node_to_next_container   mem.FlatMapU32 // NodeId -> NodeId (container chain)
+	node_to_flow             mem.FlatMapU32 // NodeId -> FlowId
+	node_to_end_flow         mem.FlatMapU32 // NodeId -> FlowId (end of function body)
+	node_to_return_flow      mem.FlatMapU32 // NodeId -> FlowId (constructor / static block return flow)
+	node_to_fallthrough_flow mem.FlatMapU32 // NodeId -> FlowId (switch case fallthrough)
+	added_node_flags         mem.FlatMapU32 // NodeId -> ast.NodeFlags added by binder
+	cleared_node_flags       mem.FlatMapU32 // NodeId -> ast.NodeFlags cleared by binder
+	flows                    FlowPool
+	bind_diagnostics         []diag.Diagnostic
 	// Module / global / augmentation / JSDoc metadata
 	symbol                     mem.SymbolId  // External/CJS/JSON module symbol for sf.root
 	locals                     SymbolTableId // Top-level locals table (same as node_to_locals[sf.root])
@@ -544,6 +544,11 @@ pub fn (b &BoundFile) lookup_symbol_atom(table SymbolTableId, atom mem.AtomId) m
 	return b.symbol_tables.get(table, atom)
 }
 
+@[inline]
+pub fn (b &BoundFile) lookup_symbol_by_atom(table SymbolTableId, atom mem.AtomId) mem.SymbolId {
+	return b.symbol_tables.get(table, atom)
+}
+
 pub fn (b &BoundFile) lookup_symbol(table SymbolTableId, name string) mem.SymbolId {
 	if table == nil_symbol_table_id || name.len == 0 || isnil(b.atoms) {
 		return mem.nil_symbol_id
@@ -608,6 +613,14 @@ pub fn (b &BoundFile) is_external_module_symbol(id mem.SymbolId) bool {
 	}
 	name := b.symbol_name(id)
 	return name.len > 0 && name[0] == `"`
+}
+
+// freeze shrinks unmanaged FlowPool, SymbolSlab, and SymbolTablePool slabs to fit
+// post-bind sizes when slack exceeds threshold. Safe on both unmanaged and snapshot BoundFiles.
+pub fn (mut b BoundFile) freeze() {
+	b.flows.freeze()
+	b.symbols.freeze()
+	b.symbol_tables.freeze()
 }
 
 // free_unmanaged releases 100% of C-heap unmanaged slabs and UnmanagedMapU32 tables

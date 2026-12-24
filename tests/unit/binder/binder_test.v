@@ -25,7 +25,7 @@ fn test_frozen_source_file_immutability_and_parallel_determinism() {
 	for i in 0 .. sources.len {
 		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
 			file_name: names[i]
-			path: '/proj/${names[i]}'
+			path:      '/proj/${names[i]}'
 		}, sources[i], kinds[i], atoms, unsafe { nil })
 		assert sf.is_frozen()
 		parsed << sf
@@ -79,7 +79,7 @@ function f(eval: number) {
 '
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'strict.ts'
-		path: '/strict.ts'
+		path:      '/strict.ts'
 	}, src, .ts)
 	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
 
@@ -110,7 +110,7 @@ export declare module "bad" { export const x: number; }
 '
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'umd.d.ts'
-		path: '/umd.d.ts'
+		path:      '/umd.d.ts'
 	}, dts_src, .ts)
 	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
 
@@ -139,7 +139,7 @@ export declare module "bad" { export const x: number; }
 	// Script ambient file: multiple '*' in pattern triggers TS5061
 	pat_sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'badpat.d.ts'
-		path: '/badpat.d.ts'
+		path:      '/badpat.d.ts'
 	}, 'declare module "a*b*c" { export const y: number; }', .ts)
 	mut pat_bf := binder.bind_source_file(&pat_sf, mod.CompilerOptions{})
 	mut pat_codes := []u32{}
@@ -183,7 +183,7 @@ function implicitRet(x: number) {
 '
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'complex_cfa.ts'
-		path: '/complex_cfa.ts'
+		path:      '/complex_cfa.ts'
 	}, src, .ts)
 	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
 	assert sf.parse_diagnostics.len == 0
@@ -235,14 +235,14 @@ class Bad {
 '
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'bad_cls.ts'
-		path: '/bad_cls.ts'
+		path:      '/bad_cls.ts'
 	}, src, .ts)
 	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
 	mut codes := []u32{}
 	for d in bf.bind_diagnostics {
 		codes << d.code
 	}
-	assert 2300 in codes  // Duplicate identifier 'prototype'
+	assert 2300 in codes // Duplicate identifier 'prototype'
 	assert 18012 in codes // '#constructor' is a reserved word
 
 	bf.free()
@@ -264,7 +264,7 @@ namespace A.B.C {
 '
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'nested_ns.ts'
-		path: '/nested_ns.ts'
+		path:      '/nested_ns.ts'
 	}, src, .ts)
 	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
 
@@ -298,7 +298,7 @@ export {}
 '
 	sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'ctx_args.ts'
-		path: '/ctx_args.ts'
+		path:      '/ctx_args.ts'
 	}, src1, .ts)
 	assert sf1.parse_diagnostics.len == 0
 	mut bf1 := binder.bind_source_file(&sf1, mod.CompilerOptions{})
@@ -314,7 +314,7 @@ const y = await;
 '
 	sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'ctx_await.ts'
-		path: '/ctx_await.ts'
+		path:      '/ctx_await.ts'
 	}, src2, .ts)
 	assert sf2.parse_diagnostics.len == 0
 	mut bf2 := binder.bind_source_file(&sf2, mod.CompilerOptions{})
@@ -359,7 +359,7 @@ class StrictClass {
 '
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'sloppy.ts'
-		path: '/sloppy.ts'
+		path:      '/sloppy.ts'
 	}, src, .ts)
 
 	// With always_strict: false, sloppy top-level / interface / sloppyFn omit TS1100/TS1101/TS1102,
@@ -421,7 +421,7 @@ declare module "pkg-with-namespace-global" {
 '
 	sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'node_like.d.ts'
-		path: '/node_like.d.ts'
+		path:      '/node_like.d.ts'
 	}, node_dts, .ts)
 	assert sf1.parse_diagnostics.len == 0
 	mut bf1 := binder.bind_source_file(&sf1, mod.CompilerOptions{})
@@ -473,7 +473,7 @@ export = e;
 '
 	sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'express.d.ts'
-		path: '/express.d.ts'
+		path:      '/express.d.ts'
 	}, express_dts, .ts)
 	assert sf2.parse_diagnostics.len == 0
 	mut bf2 := binder.bind_source_file(&sf2, mod.CompilerOptions{})
@@ -555,7 +555,7 @@ fn test_unmanaged_map_and_symbol_table_promotion_lifecycle() {
 	src := lines.join('\n')
 	sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'unmanaged_life.ts'
-		path: '/unmanaged_life.ts'
+		path:      '/unmanaged_life.ts'
 	}, src, .ts)
 	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
 	assert bf.use_unmanaged_maps
@@ -573,6 +573,70 @@ fn test_unmanaged_map_and_symbol_table_promotion_lifecycle() {
 	assert bf.decl_arena.len == 0
 	assert !bf.unmanaged_decl_arena
 	bf.free_unmanaged()
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}
+
+fn test_compact_flow_node_freeze_and_resolve_atom() {
+	assert sizeof(binder.FlowNode) <= 48
+
+	src := '
+export function compute(flag: boolean): number {
+	let x = 1;
+	try {
+		if (flag) {
+			x = 2;
+		} else {
+			x = 3;
+		}
+		return x;
+	} finally {
+		x = x + 1;
+	}
+}
+export default function defaultFn() { return compute(true); }
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'flow_freeze.ts'
+		path:      '/flow_freeze.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	assert bf.flows.nodes.cap >= bf.flows.nodes.len
+	assert bf.symbols.items.cap >= bf.symbols.items.len
+	assert bf.flows.antecedents_slice(bf.unreachable_flow).len == 0
+
+	// Verify FlowPool list_buf growth, unique append, reduce copy & freeze idempotency
+	mut fp := binder.new_flow_pool(4)
+	lbl := fp.alloc(binder.flow_branch_label, sf.root)
+	f1 := fp.alloc(binder.flow_assignment, sf.root)
+	f2 := fp.alloc(binder.flow_assignment, sf.root)
+	assert fp.append_antecedent_unique(lbl, f1)
+	assert !fp.append_antecedent_unique(lbl, f1)
+	assert fp.append_antecedent_unique(lbl, f2)
+	assert fp.antecedent_len(lbl) == 2
+	assert fp.antecedent_at(lbl, 0) == f1
+	assert fp.antecedent_at(lbl, 1) == f2
+	red := fp.alloc_reduce_label_from(lbl, lbl, f2, sf.root)
+	assert fp.reduce_antecedent_len(red) == 2
+	assert fp.reduce_antecedent_at(red, 1) == f2
+	fp.clear_antecedents(lbl)
+	assert fp.antecedent_len(lbl) == 0
+	fp.free()
+
+	// Verify AtomId-native NameResolver.resolve_atom matches string NameResolver.resolve
+	nr := binder.new_name_resolver(&bf, mod.CompilerOptions{}, binder.nil_symbol_table_id)
+	mut a := unsafe { bf.atoms }
+	comp_atom := a.get('compute') or { mem.empty_atom_id }
+	def_atom := a.get('defaultFn') or { mem.empty_atom_id }
+	assert comp_atom != mem.empty_atom_id
+	assert def_atom != mem.empty_atom_id
+	assert nr.resolve_atom(sf.root, comp_atom, binder.sym_function) == nr.resolve(sf.root,
+		'compute', binder.sym_function)
+	assert nr.resolve_atom(sf.root, def_atom, binder.sym_function) == nr.resolve(sf.root,
+		'defaultFn', binder.sym_function)
+
+	bf.freeze()
 	bf.free()
 	mut sf_mut := sf
 	sf_mut.free()

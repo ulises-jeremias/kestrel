@@ -29,8 +29,8 @@ pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 	}
 	return UnmanagedMapU32{
 		slots: mem.alloc_noscan_array[UnmanagedSlotU32](cap)
-		mask: u32(cap - 1)
-		grow: u32((cap * 3) >> 2)
+		mask:  u32(cap - 1)
+		grow:  u32((cap * 3) >> 2)
 	}
 }
 

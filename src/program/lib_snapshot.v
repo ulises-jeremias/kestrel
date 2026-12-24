@@ -507,15 +507,16 @@ fn build_lib_snapshot(lib_name string, text string, target int, h0 u64, h1 u64, 
 	mut flat_ants := []mem.FlowId{}
 	mut flat_reds := []mem.FlowId{}
 	for fl in bf.flows.nodes {
+		is_red := (fl.flags & binder.flow_reduce_label) != 0
 		a_off := u32(flat_ants.len)
-		a_len := u32(fl.antecedents.len)
+		a_len := if !is_red { u32(fl.list_len) } else { u32(0) }
 		if a_len > 0 {
-			flat_ants << fl.antecedents
+			flat_ants << unsafe { bf.flows.list_buf[int(fl.list_start)..int(fl.list_start) + int(fl.list_len)] }
 		}
 		r_off := u32(flat_reds.len)
-		r_len := u32(fl.reduce_antecedents.len)
+		r_len := if is_red { u32(fl.list_len) } else { u32(0) }
 		if r_len > 0 {
-			flat_reds << fl.reduce_antecedents
+			flat_reds << unsafe { bf.flows.list_buf[int(fl.list_start)..int(fl.list_start) + int(fl.list_len)] }
 		}
 		flows_copy << SnapFlowNode{
 			flags:            fl.flags
@@ -845,28 +846,31 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 	}
 
 	mut flows := []binder.FlowNode{cap: snap.flows.len}
+	mut list_buf := []mem.FlowId{cap: snap.flat_antecedents.len + snap.flat_reduce_antecedents.len}
 	for fl in snap.flows {
-		ants := if fl.ant_len > 0 {
-			snap.flat_antecedents[int(fl.ant_off)..int(fl.ant_off + fl.ant_len)].clone()
-		} else {
-			[]mem.FlowId{}
-		}
-		reds := if fl.red_len > 0 {
-			snap.flat_reduce_antecedents[int(fl.red_off)..int(fl.red_off + fl.red_len)].clone()
-		} else {
-			[]mem.FlowId{}
+		mut l_start := u32(0)
+		mut l_len := u16(0)
+		if fl.red_len > 0 {
+			l_start = u32(list_buf.len)
+			l_len = u16(fl.red_len)
+			list_buf << snap.flat_reduce_antecedents[int(fl.red_off)..int(fl.red_off + fl.red_len)]
+		} else if fl.ant_len > 0 {
+			l_start = u32(list_buf.len)
+			l_len = u16(fl.ant_len)
+			list_buf << snap.flat_antecedents[int(fl.ant_off)..int(fl.ant_off + fl.ant_len)]
 		}
 		flows << binder.FlowNode{
-			flags:              fl.flags
-			node:               fl.node
-			flow_container:     fl.flow_container
-			antecedent:         fl.antecedent
-			antecedents:        ants
-			switch_statement:   fl.switch_statement
-			clause_start:       fl.clause_start
-			clause_end:         fl.clause_end
-			reduce_target:      fl.reduce_target
-			reduce_antecedents: reds
+			flags:            fl.flags
+			node:             fl.node
+			flow_container:   fl.flow_container
+			antecedent:       fl.antecedent
+			switch_statement: fl.switch_statement
+			clause_start:     fl.clause_start
+			clause_end:       fl.clause_end
+			reduce_target:    fl.reduce_target
+			list_start:       l_start
+			list_len:         l_len
+			list_cap:         l_len
 		}
 	}
 
@@ -893,7 +897,8 @@ fn instantiate_snapshot(snap &LibSnapshot, file_name string, path string, text s
 		added_node_flags:           populate_node_pairs(snap.added_node_flags)
 		cleared_node_flags:         populate_node_pairs(snap.cleared_node_flags)
 		flows:                      binder.FlowPool{
-			nodes: flows
+			nodes:    flows
+			list_buf: list_buf
 		}
 		bind_diagnostics:           b_diags
 		symbol:                     snap.bf_symbol

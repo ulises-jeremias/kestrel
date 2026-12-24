@@ -16,8 +16,8 @@ pub:
 
 pub fn new_reference_resolver(bound &BoundFile, options mod.CompilerOptions, globals SymbolTableId) ReferenceResolver {
 	return ReferenceResolver{
-		bound: unsafe { bound }
-		options: options
+		bound:    unsafe { bound }
+		options:  options
 		resolver: new_name_resolver(bound, options, globals)
 	}
 }

@@ -477,7 +477,7 @@ pub fn is_bindable_static_name_expression(sf &ast.SourceFileData, node mem.NodeI
 		arg := skip_parentheses(sf, fast_arg_expr_of(sf, node))
 		return is_string_or_numeric_literal_like(sf, arg)
 			&& ((!exclude_this && sf.kind(expr) == .this_keyword)
-			|| is_bindable_static_name_expression(sf, expr, true))
+				|| is_bindable_static_name_expression(sf, expr, true))
 	}
 	return false
 }
@@ -552,7 +552,7 @@ pub fn get_assignment_declaration_kind(sf &ast.SourceFileData, node mem.NodeId) 
 				&& is_entity_name_expression_ex(sf, left_expr, in_js)
 				&& sf.kind(fast_name_of(sf, left)) == .identifier)
 				|| (lk == .element_access_expression
-				&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
+					&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
 				return .property
 			}
 		}
@@ -603,7 +603,7 @@ pub fn get_assignment_declaration_kind_atoms(sf &ast.SourceFileData, node mem.No
 			&& is_entity_name_expression_ex(sf, left_expr, in_js)
 			&& sf.kind(fast_name_of(sf, left)) == .identifier)
 			|| (lk == .element_access_expression
-			&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
+				&& is_entity_name_expression_ex(sf, left_expr, in_js)) {
 			return .property
 		}
 	} else if k == .call_expression {
@@ -612,7 +612,7 @@ pub fn get_assignment_declaration_kind_atoms(sf &ast.SourceFileData, node mem.No
 			entity_name := sf.tree.list_at(fast_args_of(sf, node), 0)
 			if is_exports_identifier_atom(sf, entity_name, exports_atom)
 				|| is_module_exports_access_expression_atom(sf, entity_name, module_atom,
-				exports_atom) {
+					exports_atom) {
 				return .object_define_property_exports
 			}
 			return .object_define_property_value

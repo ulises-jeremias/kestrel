@@ -319,19 +319,20 @@ fn (mut c Checker) get_type_at_flow_node(flow_id mem.FlowId, mut state FlowAnaly
 		return cached
 	}
 	fn_data := c.bf.get_flow(flow_id)
-	if (fn_data.flags & binder.flow_loop_label) != 0 && fn_data.antecedents.len > 0 {
+	ant_len := c.bf.flows.antecedent_len(flow_id)
+	if (fn_data.flags & binder.flow_loop_label) != 0 && ant_len > 0 {
 		// Evaluate pre-loop antecedent first so narrowed variables do not widen back to declared_type
 		// when never reassigned inside the loop body.
 		c.flow_visited_pool[state.visited_idx].set(u64(flow_id), c.store.never_type)
 		state.depth++
-		entry_ty := c.get_type_at_flow_node(fn_data.antecedents[0], mut state)
+		entry_ty := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
 		c.flow_visited_pool[state.visited_idx].set(u64(flow_id), entry_ty)
-		mut parts := []mem.TypeId{cap: fn_data.antecedents.len}
+		mut parts := []mem.TypeId{cap: ant_len}
 		if (c.store.flags(entry_ty) & tf_never) == 0 {
 			parts << entry_ty
 		}
-		for i := 1; i < fn_data.antecedents.len; i++ {
-			t := c.get_type_at_flow_node(fn_data.antecedents[i], mut state)
+		for i := 1; i < ant_len; i++ {
+			t := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, i), mut state)
 			if (c.store.flags(t) & tf_never) == 0 {
 				parts << t
 			}
@@ -406,8 +407,10 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		return c.get_type_at_flow_node(fn_data.antecedent, mut state)
 	}
 	if (flags & binder.flow_reduce_label) != 0 {
-		mut parts := []mem.TypeId{cap: fn_data.reduce_antecedents.len}
-		for ant in fn_data.reduce_antecedents {
+		red_len := c.bf.flows.reduce_antecedent_len(flow_id)
+		mut parts := []mem.TypeId{cap: red_len}
+		for i := 0; i < red_len; i++ {
+			ant := c.bf.flows.reduce_antecedent_at(flow_id, i)
 			t := c.get_type_at_flow_node(ant, mut state)
 			if (c.store.flags(t) & tf_never) == 0 {
 				parts << t
@@ -419,11 +422,13 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		return c.get_union_type(parts)
 	}
 	if (flags & binder.flow_label) != 0 {
-		if fn_data.antecedents.len == 0 {
+		ant_len := c.bf.flows.antecedent_len(flow_id)
+		if ant_len == 0 {
 			return state.declared_type
 		}
-		mut parts := []mem.TypeId{cap: fn_data.antecedents.len}
-		for ant in fn_data.antecedents {
+		mut parts := []mem.TypeId{cap: ant_len}
+		for i := 0; i < ant_len; i++ {
+			ant := c.bf.flows.antecedent_at(flow_id, i)
 			t := c.get_type_at_flow_node(ant, mut state)
 			if (c.store.flags(t) & tf_never) == 0 {
 				parts << t
@@ -2365,10 +2370,12 @@ fn (mut c Checker) is_definitely_assigned_at_flow(flow_id mem.FlowId, sym_id Glo
 		}
 	}
 	if (f.flags & binder.flow_reduce_label) != 0 {
-		if f.reduce_antecedents.len == 0 {
+		red_len := c.bf.flows.reduce_antecedent_len(flow_id)
+		if red_len == 0 {
 			return c.is_definitely_assigned_at_flow(f.antecedent, sym_id, depth + 1)
 		}
-		for ant in f.reduce_antecedents {
+		for i := 0; i < red_len; i++ {
+			ant := c.bf.flows.reduce_antecedent_at(flow_id, i)
 			if !c.is_definitely_assigned_at_flow(ant, sym_id, depth + 1) {
 				return false
 			}
@@ -2376,10 +2383,12 @@ fn (mut c Checker) is_definitely_assigned_at_flow(flow_id mem.FlowId, sym_id Glo
 		return true
 	}
 	if (f.flags & binder.flow_label) != 0 {
-		if f.antecedents.len == 0 {
+		ant_len := c.bf.flows.antecedent_len(flow_id)
+		if ant_len == 0 {
 			return false
 		}
-		for ant in f.antecedents {
+		for i := 0; i < ant_len; i++ {
+			ant := c.bf.flows.antecedent_at(flow_id, i)
 			if !c.is_definitely_assigned_at_flow(ant, sym_id, depth + 1) {
 				return false
 			}
@@ -2413,10 +2422,12 @@ fn (mut c Checker) is_flow_reachable_worker(flow_id mem.FlowId, depth int) bool 
 		return true
 	}
 	if (f.flags & binder.flow_reduce_label) != 0 {
-		if f.reduce_antecedents.len == 0 {
+		red_len := c.bf.flows.reduce_antecedent_len(flow_id)
+		if red_len == 0 {
 			return c.is_flow_reachable_worker(f.antecedent, depth + 1)
 		}
-		for ant in f.reduce_antecedents {
+		for i := 0; i < red_len; i++ {
+			ant := c.bf.flows.reduce_antecedent_at(flow_id, i)
 			if c.is_flow_reachable_worker(ant, depth + 1) {
 				return true
 			}
@@ -2424,10 +2435,12 @@ fn (mut c Checker) is_flow_reachable_worker(flow_id mem.FlowId, depth int) bool 
 		return false
 	}
 	if (f.flags & binder.flow_label) != 0 {
-		if f.antecedents.len == 0 {
+		ant_len := c.bf.flows.antecedent_len(flow_id)
+		if ant_len == 0 {
 			return false
 		}
-		for ant in f.antecedents {
+		for i := 0; i < ant_len; i++ {
+			ant := c.bf.flows.antecedent_at(flow_id, i)
 			if c.is_flow_reachable_worker(ant, depth + 1) {
 				return true
 			}
@@ -2548,7 +2561,7 @@ fn (mut c Checker) ensure_reassigned_flow_syms() {
 		c.reassigned_flow_syms.clear()
 		c.reassigned_flow_file = c.file_idx
 		for i in 1 .. c.bf.flows.nodes.len {
-			fn_data := c.bf.flows.nodes[i]
+			fn_data := &c.bf.flows.nodes[i]
 			if (fn_data.flags & binder.flow_assignment) == 0 || fn_data.node == mem.nil_node_id {
 				continue
 			}

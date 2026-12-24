@@ -184,7 +184,7 @@ function tryCatchFinally(cond: boolean): number {
 		if (f.flags & binder.flow_reduce_label) != 0 {
 			reduce_count++
 			assert f.reduce_target != mem.nil_flow_id
-			assert f.reduce_antecedents.len > 0
+			assert f.list_len > 0
 		}
 	}
 	// Normal path + return path inside try -> at least 2 ReduceLabel nodes

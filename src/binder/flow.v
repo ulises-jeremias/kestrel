@@ -27,19 +27,22 @@ pub const flow_non_nullish = FlowFlags(1) << 13 // Falsy but non-nullish left op
 pub const flow_label = flow_branch_label | flow_loop_label
 pub const flow_condition = flow_true_condition | flow_false_condition
 
-// FlowNode stores compact CFA graph node fields indexed by mem.FlowId (0 = nil).
+// FlowNode stores compact 40-byte CFA graph node fields indexed by mem.FlowId (0 = nil).
+// Antecedent lists for BranchLabel/LoopLabel and ReduceLabel are stored out-of-line in
+// FlowPool.list_buf via (list_start, list_len, list_cap).
 pub struct FlowNode {
 pub mut:
-	flags              FlowFlags
-	node               mem.NodeId   // Associated AST node (or flow container for Start)
-	flow_container     mem.NodeId   // Enclosing CFA container node for M4 narrowing
-	antecedent         mem.FlowId   // Antecedent for non-label nodes
-	antecedents        []mem.FlowId // Antecedent list for BranchLabel / LoopLabel
-	switch_statement   mem.NodeId   // SwitchStatement for FlowFlags.SwitchClause
-	clause_start       i32          // Start clause index (inclusive)
-	clause_end         i32          // End clause index (exclusive)
-	reduce_target      mem.FlowId   // Target label for FlowFlags.ReduceLabel
-	reduce_antecedents []mem.FlowId // Temporary antecedent list for ReduceLabel
+	flags            FlowFlags  // 4 B
+	node             mem.NodeId // 4 B: Associated AST node (or flow container for Start)
+	flow_container   mem.NodeId // 4 B: Enclosing CFA container node for M4 narrowing
+	antecedent       mem.FlowId // 4 B: Antecedent for non-label nodes
+	switch_statement mem.NodeId // 4 B: SwitchStatement for FlowFlags.SwitchClause
+	clause_start     i32        // 4 B: Start clause index (inclusive)
+	clause_end       i32        // 4 B: End clause index (exclusive)
+	reduce_target    mem.FlowId // 4 B: Target label for FlowFlags.ReduceLabel
+	list_start       u32        // 4 B: Start offset in FlowPool.list_buf
+	list_len         u16        // 2 B: Antecedent/reduce_antecedent count
+	list_cap         u16        // 2 B: Allocated slice capacity in FlowPool.list_buf
 }
 
 @[inline; noalloc]
@@ -52,14 +55,47 @@ const empty_flow_ids = []mem.FlowId{}
 pub struct FlowPool {
 pub mut:
 	nodes     []FlowNode
+	list_buf  []mem.FlowId
 	unmanaged bool
 }
 
 pub fn new_flow_pool(cap int) FlowPool {
-	eff_cap := if cap < 16 { 16 } else { cap }
+	eff_cap := if cap < 8 { 8 } else { cap }
 	return FlowPool{
-		nodes: make_unmanaged_array[FlowNode](eff_cap, 1)
+		nodes:     make_unmanaged_array[FlowNode](eff_cap, 1)
+		list_buf:  unsafe { empty_flow_ids }
 		unmanaged: true
+	}
+}
+
+@[direct_array_access]
+fn (mut p FlowPool) ensure_list_buf(need int) {
+	if p.unmanaged {
+		if p.list_buf.data == unsafe { nil } || p.list_buf.cap == 0 {
+			c := if need < 16 { 16 } else { need }
+			p.list_buf = make_unmanaged_array[mem.FlowId](c, 0)
+		} else if need > p.list_buf.cap {
+			grow_unmanaged_array(mut p.list_buf, need)
+		}
+		return
+	}
+	if need > p.list_buf.cap {
+		mut new_cap := if p.list_buf.cap < 16 { 16 } else { p.list_buf.cap * 2 }
+		for new_cap < need {
+			new_cap *= 2
+		}
+		mut next := []mem.FlowId{len: p.list_buf.len, cap: new_cap}
+		if p.list_buf.len > 0 {
+			unsafe {
+				C.memcpy(next.data, p.list_buf.data, uint(p.list_buf.len) * uint(sizeof(mem.FlowId)))
+			}
+		}
+		if p.list_buf.cap > 0 {
+			unsafe {
+				p.list_buf.free()
+			}
+		}
+		p.list_buf = next
 	}
 }
 
@@ -79,10 +115,8 @@ pub fn (mut p FlowPool) alloc(flags FlowFlags, flow_container mem.NodeId) mem.Fl
 		return id
 	}
 	p.nodes << FlowNode{
-		flags: flags
+		flags:          flags
 		flow_container: flow_container
-		antecedents: unsafe { empty_flow_ids }
-		reduce_antecedents: unsafe { empty_flow_ids }
 	}
 	return id
 }
@@ -105,12 +139,10 @@ pub fn (mut p FlowPool) alloc_ex(flags FlowFlags, node mem.NodeId, antecedent me
 		return id
 	}
 	p.nodes << FlowNode{
-		flags: flags
-		node: node
+		flags:          flags
+		node:           node
 		flow_container: flow_container
-		antecedent: antecedent
-		antecedents: unsafe { empty_flow_ids }
-		reduce_antecedents: unsafe { empty_flow_ids }
+		antecedent:     antecedent
 	}
 	return id
 }
@@ -136,15 +168,13 @@ pub fn (mut p FlowPool) alloc_switch_clause(antecedent mem.FlowId, switch_stmt m
 		return id
 	}
 	p.nodes << FlowNode{
-		flags: flow_switch_clause
-		node: switch_stmt
-		flow_container: flow_container
-		antecedent: antecedent
-		antecedents: unsafe { empty_flow_ids }
+		flags:            flow_switch_clause
+		node:             switch_stmt
+		flow_container:   flow_container
+		antecedent:       antecedent
 		switch_statement: switch_stmt
-		clause_start: clause_start
-		clause_end: clause_end
-		reduce_antecedents: unsafe { empty_flow_ids }
+		clause_start:     clause_start
+		clause_end:       clause_end
 	}
 	return id
 }
@@ -152,16 +182,18 @@ pub fn (mut p FlowPool) alloc_switch_clause(antecedent mem.FlowId, switch_stmt m
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) alloc_reduce_label(target mem.FlowId, reduce_antecedents []mem.FlowId, antecedent mem.FlowId, flow_container mem.NodeId) mem.FlowId {
 	id := mem.FlowId(p.nodes.len)
-	if p.unmanaged {
-		cloned := if reduce_antecedents.len > 0 {
-			mut c := make_unmanaged_array[mem.FlowId](reduce_antecedents.len, reduce_antecedents.len)
-			unsafe {
-				C.memcpy(c.data, reduce_antecedents.data, uint(reduce_antecedents.len) * uint(sizeof(mem.FlowId)))
-			}
-			c
-		} else {
-			unsafe { empty_flow_ids }
+	n := reduce_antecedents.len
+	mut rstart := u32(0)
+	if n > 0 {
+		rstart = u32(p.list_buf.len)
+		p.ensure_list_buf(int(rstart) + n)
+		unsafe {
+			C.memcpy(&mem.FlowId(p.list_buf.data) + rstart, reduce_antecedents.data,
+				uint(n) * uint(sizeof(mem.FlowId)))
+			p.list_buf.len = int(rstart) + n
 		}
+	}
+	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
 			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
 		}
@@ -171,63 +203,268 @@ pub fn (mut p FlowPool) alloc_reduce_label(target mem.FlowId, reduce_antecedents
 			slot.flow_container = flow_container
 			slot.antecedent = antecedent
 			slot.reduce_target = target
-			slot.reduce_antecedents = cloned
+			slot.list_start = rstart
+			slot.list_len = u16(n)
+			slot.list_cap = u16(n)
 			p.nodes.len++
 		}
 		return id
 	}
 	p.nodes << FlowNode{
-		flags: flow_reduce_label
+		flags:          flow_reduce_label
 		flow_container: flow_container
-		antecedent: antecedent
-		antecedents: unsafe { empty_flow_ids }
-		reduce_target: target
-		reduce_antecedents: reduce_antecedents
+		antecedent:     antecedent
+		reduce_target:  target
+		list_start:     rstart
+		list_len:       u16(n)
+		list_cap:       u16(n)
+	}
+	return id
+}
+
+@[direct_array_access]
+pub fn (mut p FlowPool) alloc_reduce_label_from(target mem.FlowId, src_label mem.FlowId, antecedent mem.FlowId, flow_container mem.NodeId) mem.FlowId {
+	id := mem.FlowId(p.nodes.len)
+	src := p.get(src_label)
+	n := int(src.list_len)
+	src_start := int(src.list_start)
+	mut rstart := u32(0)
+	if n > 0 {
+		rstart = u32(p.list_buf.len)
+		p.ensure_list_buf(int(rstart) + n)
+		unsafe {
+			C.memcpy(&mem.FlowId(p.list_buf.data) + rstart, &mem.FlowId(p.list_buf.data) + src_start,
+				uint(n) * uint(sizeof(mem.FlowId)))
+			p.list_buf.len = int(rstart) + n
+		}
+	}
+	if p.unmanaged {
+		if p.nodes.len >= p.nodes.cap {
+			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
+		}
+		unsafe {
+			mut slot := &(&FlowNode(p.nodes.data))[id]
+			slot.flags = flow_reduce_label
+			slot.flow_container = flow_container
+			slot.antecedent = antecedent
+			slot.reduce_target = target
+			slot.list_start = rstart
+			slot.list_len = u16(n)
+			slot.list_cap = u16(n)
+			p.nodes.len++
+		}
+		return id
+	}
+	p.nodes << FlowNode{
+		flags:          flow_reduce_label
+		flow_container: flow_container
+		antecedent:     antecedent
+		reduce_target:  target
+		list_start:     rstart
+		list_len:       u16(n)
+		list_cap:       u16(n)
 	}
 	return id
 }
 
 @[direct_array_access; inline]
+pub fn (mut p FlowPool) append_antecedent(label mem.FlowId, antecedent mem.FlowId) {
+	p.push_antecedent(label, antecedent)
+}
+
+@[direct_array_access]
 pub fn (mut p FlowPool) push_antecedent(label mem.FlowId, antecedent mem.FlowId) {
-	mut lbl := p.get_mut(label)
-	if !p.unmanaged {
-		lbl.antecedents << antecedent
+	if _unlikely_(label == mem.nil_flow_id || int(label) >= p.nodes.len) {
 		return
 	}
-	n := lbl.antecedents.len
-	if lbl.antecedents.cap == 0 {
-		mut a := make_unmanaged_array[mem.FlowId](4, 1)
+	mut lbl := &p.nodes[label]
+	if int(lbl.list_len) < int(lbl.list_cap) {
 		unsafe {
-			(&mem.FlowId(a.data))[0] = antecedent
+			(&mem.FlowId(p.list_buf.data))[int(lbl.list_start) + int(lbl.list_len)] = antecedent
 		}
-		lbl.antecedents = a
+		lbl.list_len++
 		return
 	}
-	if n >= lbl.antecedents.cap {
-		grow_unmanaged_array(mut lbl.antecedents, n + 1)
+	if lbl.list_cap > 0 && int(lbl.list_start) + int(lbl.list_cap) == p.list_buf.len {
+		extra := if lbl.list_cap < 4 { 4 } else { int(lbl.list_cap) }
+		p.ensure_list_buf(p.list_buf.len + extra)
+		unsafe {
+			(&mem.FlowId(p.list_buf.data))[int(lbl.list_start) + int(lbl.list_len)] = antecedent
+			p.list_buf.len += extra
+		}
+		lbl.list_cap += u16(extra)
+		lbl.list_len++
+		return
 	}
+	n := int(lbl.list_len)
+	old_start := int(lbl.list_start)
+	new_cap := if lbl.list_cap == 0 { 4 } else { n * 2 }
+	new_start := p.list_buf.len
+	p.ensure_list_buf(new_start + new_cap)
 	unsafe {
-		(&mem.FlowId(lbl.antecedents.data))[n] = antecedent
-		lbl.antecedents.len++
+		if n > 0 {
+			C.memcpy(&mem.FlowId(p.list_buf.data) + new_start, &mem.FlowId(p.list_buf.data) + old_start,
+				uint(n) * uint(sizeof(mem.FlowId)))
+		}
+		(&mem.FlowId(p.list_buf.data))[new_start + n] = antecedent
+		p.list_buf.len = new_start + new_cap
 	}
+	lbl.list_start = u32(new_start)
+	lbl.list_cap = u16(new_cap)
+	lbl.list_len = u16(n + 1)
+}
+
+@[direct_array_access; inline]
+pub fn (mut p FlowPool) append_antecedent_unique(label mem.FlowId, antecedent mem.FlowId) bool {
+	if _unlikely_(label == mem.nil_flow_id || int(label) >= p.nodes.len) {
+		return false
+	}
+	lbl := &p.nodes[label]
+	start := int(lbl.list_start)
+	end := start + int(lbl.list_len)
+	for i := start; i < end; i++ {
+		if p.list_buf[i] == antecedent {
+			return false
+		}
+	}
+	p.push_antecedent(label, antecedent)
+	return true
+}
+
+@[direct_array_access; inline]
+pub fn (mut p FlowPool) clear_antecedents(label mem.FlowId) {
+	if _unlikely_(label == mem.nil_flow_id || int(label) >= p.nodes.len) {
+		return
+	}
+	p.nodes[label].list_len = 0
+}
+
+@[direct_array_access]
+pub fn (mut p FlowPool) combine_antecedents_into(dst mem.FlowId, a mem.FlowId, b mem.FlowId, c mem.FlowId) {
+	if _unlikely_(dst == mem.nil_flow_id || int(dst) >= p.nodes.len) {
+		return
+	}
+	na := p.antecedent_len(a)
+	nb := p.antecedent_len(b)
+	nc := p.antecedent_len(c)
+	total := na + nb + nc
+	if total == 0 {
+		p.nodes[dst].list_len = 0
+		return
+	}
+	sa := int(p.get(a).list_start)
+	sb := int(p.get(b).list_start)
+	sc := int(p.get(c).list_start)
+	new_start := p.list_buf.len
+	p.ensure_list_buf(new_start + total)
+	unsafe {
+		mut out := &mem.FlowId(p.list_buf.data) + new_start
+		if na > 0 {
+			C.memcpy(out, &mem.FlowId(p.list_buf.data) + sa, uint(na) * uint(sizeof(mem.FlowId)))
+			out += na
+		}
+		if nb > 0 {
+			C.memcpy(out, &mem.FlowId(p.list_buf.data) + sb, uint(nb) * uint(sizeof(mem.FlowId)))
+			out += nb
+		}
+		if nc > 0 {
+			C.memcpy(out, &mem.FlowId(p.list_buf.data) + sc, uint(nc) * uint(sizeof(mem.FlowId)))
+		}
+		p.list_buf.len = new_start + total
+	}
+	p.nodes[dst].list_start = u32(new_start)
+	p.nodes[dst].list_len = u16(total)
+	p.nodes[dst].list_cap = u16(total)
 }
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) set_antecedents_copy(label mem.FlowId, src []mem.FlowId) {
-	mut lbl := p.get_mut(label)
-	if !p.unmanaged {
-		lbl.antecedents = src.clone()
+	if _unlikely_(label == mem.nil_flow_id || int(label) >= p.nodes.len) {
 		return
 	}
+	mut lbl := &p.nodes[label]
 	if src.len == 0 {
-		lbl.antecedents = unsafe { empty_flow_ids }
+		lbl.list_len = 0
 		return
 	}
-	mut a := make_unmanaged_array[mem.FlowId](src.len, src.len)
-	unsafe {
-		C.memcpy(a.data, src.data, uint(src.len) * uint(sizeof(mem.FlowId)))
+	if src.len <= int(lbl.list_cap) {
+		unsafe {
+			C.memcpy(&mem.FlowId(p.list_buf.data) + int(lbl.list_start), src.data,
+				uint(src.len) * uint(sizeof(mem.FlowId)))
+		}
+		lbl.list_len = u16(src.len)
+		return
 	}
-	lbl.antecedents = a
+	new_start := p.list_buf.len
+	p.ensure_list_buf(new_start + src.len)
+	unsafe {
+		C.memcpy(&mem.FlowId(p.list_buf.data) + new_start, src.data,
+			uint(src.len) * uint(sizeof(mem.FlowId)))
+		p.list_buf.len = new_start + src.len
+	}
+	lbl.list_start = u32(new_start)
+	lbl.list_len = u16(src.len)
+	lbl.list_cap = u16(src.len)
+}
+
+@[direct_array_access; inline]
+pub fn (p &FlowPool) antecedent_len(id mem.FlowId) int {
+	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
+		return 0
+	}
+	f := &p.nodes[id]
+	if (f.flags & flow_reduce_label) != 0 {
+		return 0
+	}
+	return int(f.list_len)
+}
+
+@[direct_array_access; inline]
+pub fn (p &FlowPool) antecedent_at(id mem.FlowId, idx int) mem.FlowId {
+	f := p.get(id)
+	return p.list_buf[int(f.list_start) + idx]
+}
+
+@[direct_array_access; inline]
+pub fn (p &FlowPool) antecedents_slice(id mem.FlowId) []mem.FlowId {
+	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
+		return unsafe { empty_flow_ids }
+	}
+	f := &p.nodes[id]
+	if (f.flags & flow_reduce_label) != 0 || f.list_len == 0 {
+		return unsafe { empty_flow_ids }
+	}
+	return unsafe { p.list_buf[int(f.list_start)..int(f.list_start) + int(f.list_len)] }
+}
+
+@[direct_array_access; inline]
+pub fn (p &FlowPool) reduce_antecedent_len(id mem.FlowId) int {
+	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
+		return 0
+	}
+	f := &p.nodes[id]
+	if (f.flags & flow_reduce_label) == 0 {
+		return 0
+	}
+	return int(f.list_len)
+}
+
+@[direct_array_access; inline]
+pub fn (p &FlowPool) reduce_antecedent_at(id mem.FlowId, idx int) mem.FlowId {
+	f := p.get(id)
+	return p.list_buf[int(f.list_start) + idx]
+}
+
+@[direct_array_access; inline]
+pub fn (p &FlowPool) reduce_antecedents_slice(id mem.FlowId) []mem.FlowId {
+	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
+		return unsafe { empty_flow_ids }
+	}
+	f := &p.nodes[id]
+	if (f.flags & flow_reduce_label) == 0 || f.list_len == 0 {
+		return unsafe { empty_flow_ids }
+	}
+	return unsafe { p.list_buf[int(f.list_start)..int(f.list_start) + int(f.list_len)] }
 }
 
 @[direct_array_access; inline]
@@ -251,27 +488,29 @@ pub fn (p &FlowPool) count() int {
 	return if p.nodes.len > 0 { p.nodes.len - 1 } else { 0 }
 }
 
-pub fn (mut p FlowPool) free_unmanaged() {
-	if !p.unmanaged || p.nodes.data == unsafe { nil } {
+pub fn (mut p FlowPool) freeze() {
+	if !p.unmanaged {
 		return
 	}
-	for i in 0 .. p.nodes.len {
-		if p.nodes[i].antecedents.cap > 0 {
-			mem.free_noscan(p.nodes[i].antecedents.data)
-			unsafe {
-				p.nodes[i].antecedents = empty_flow_ids
-			}
-		}
-		if p.nodes[i].reduce_antecedents.cap > 0 {
-			mem.free_noscan(p.nodes[i].reduce_antecedents.data)
-			unsafe {
-				p.nodes[i].reduce_antecedents = empty_flow_ids
-			}
+	shrink_unmanaged_array(mut p.nodes)
+	shrink_unmanaged_array(mut p.list_buf)
+}
+
+pub fn (mut p FlowPool) free_unmanaged() {
+	if !p.unmanaged {
+		return
+	}
+	if p.list_buf.data != unsafe { nil } {
+		mem.free_noscan(p.list_buf.data)
+		unsafe {
+			p.list_buf = empty_flow_ids
 		}
 	}
-	mem.free_noscan(p.nodes.data)
-	unsafe {
-		p.nodes = []FlowNode{}
+	if p.nodes.data != unsafe { nil } {
+		mem.free_noscan(p.nodes.data)
+		unsafe {
+			p.nodes = []FlowNode{}
+		}
 	}
 	p.unmanaged = false
 }
@@ -281,16 +520,10 @@ pub fn (mut p FlowPool) free() {
 		p.free_unmanaged()
 		return
 	}
-	for i in 0 .. p.nodes.len {
-		if p.nodes[i].antecedents.cap > 0 {
-			unsafe {
-				p.nodes[i].antecedents.free()
-			}
-		}
-		if p.nodes[i].reduce_antecedents.cap > 0 {
-			unsafe {
-				p.nodes[i].reduce_antecedents.free()
-			}
+	if p.list_buf.cap > 0 {
+		unsafe {
+			p.list_buf.free()
+			p.list_buf = empty_flow_ids
 		}
 	}
 	if p.nodes.cap > 0 {

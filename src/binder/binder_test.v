@@ -9,7 +9,7 @@ fn parse_and_bind(file_name string, src string, sk ast.ScriptKind) (ast.SourceFi
 	mut atoms := mem.new_atom_table()
 	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: file_name
-		path: '/${file_name}'
+		path:      '/${file_name}'
 	}, src, sk, atoms, unsafe { nil })
 	bf := bind_source_file(&sf, mod.CompilerOptions{})
 	return sf, bf

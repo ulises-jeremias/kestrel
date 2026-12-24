@@ -91,35 +91,35 @@ pub mut:
 pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
 	mut a := unsafe { atoms_in }
 	return BinderAtoms{
-		missing: a.intern(internal_symbol_name_missing)
-		default_sym: a.intern(internal_symbol_name_default)
-		fn_sym: a.intern(internal_symbol_name_function)
-		cls_sym: a.intern(internal_symbol_name_class)
-		type_sym: a.intern(internal_symbol_name_type)
-		object_sym: a.intern(internal_symbol_name_object)
-		call_sym: a.intern(internal_symbol_name_call)
-		prototype: a.intern('prototype')
-		kw_implements: a.get('implements') or { mem.empty_atom_id }
-		kw_interface: a.get('interface') or { mem.empty_atom_id }
-		kw_let: a.get('let') or { mem.empty_atom_id }
-		kw_package: a.get('package') or { mem.empty_atom_id }
-		kw_private: a.get('private') or { mem.empty_atom_id }
-		kw_protected: a.get('protected') or { mem.empty_atom_id }
-		kw_public: a.get('public') or { mem.empty_atom_id }
-		kw_static: a.get('static') or { mem.empty_atom_id }
-		kw_yield: a.get('yield') or { mem.empty_atom_id }
-		kw_await: a.get('await') or { mem.empty_atom_id }
-		eval_kw: a.get('eval') or { mem.empty_atom_id }
-		arguments_kw: a.get('arguments') or { mem.empty_atom_id }
-		push_kw: a.get('push') or { mem.empty_atom_id }
-		unshift_kw: a.get('unshift') or { mem.empty_atom_id }
-		require_kw: a.get('require') or { mem.empty_atom_id }
-		object_kw: a.get('Object') or { mem.empty_atom_id }
-		define_prop_kw: a.get('defineProperty') or { mem.empty_atom_id }
-		default_kw: a.get('default') or { mem.empty_atom_id }
-		global_kw: a.get('global') or { mem.empty_atom_id }
-		module_kw: a.get('module') or { mem.empty_atom_id }
-		exports_kw: a.get('exports') or { mem.empty_atom_id }
+		missing:          a.intern(internal_symbol_name_missing)
+		default_sym:      a.intern(internal_symbol_name_default)
+		fn_sym:           a.intern(internal_symbol_name_function)
+		cls_sym:          a.intern(internal_symbol_name_class)
+		type_sym:         a.intern(internal_symbol_name_type)
+		object_sym:       a.intern(internal_symbol_name_object)
+		call_sym:         a.intern(internal_symbol_name_call)
+		prototype:        a.intern('prototype')
+		kw_implements:    a.get('implements') or { mem.empty_atom_id }
+		kw_interface:     a.get('interface') or { mem.empty_atom_id }
+		kw_let:           a.get('let') or { mem.empty_atom_id }
+		kw_package:       a.get('package') or { mem.empty_atom_id }
+		kw_private:       a.get('private') or { mem.empty_atom_id }
+		kw_protected:     a.get('protected') or { mem.empty_atom_id }
+		kw_public:        a.get('public') or { mem.empty_atom_id }
+		kw_static:        a.get('static') or { mem.empty_atom_id }
+		kw_yield:         a.get('yield') or { mem.empty_atom_id }
+		kw_await:         a.get('await') or { mem.empty_atom_id }
+		eval_kw:          a.get('eval') or { mem.empty_atom_id }
+		arguments_kw:     a.get('arguments') or { mem.empty_atom_id }
+		push_kw:          a.get('push') or { mem.empty_atom_id }
+		unshift_kw:       a.get('unshift') or { mem.empty_atom_id }
+		require_kw:       a.get('require') or { mem.empty_atom_id }
+		object_kw:        a.get('Object') or { mem.empty_atom_id }
+		define_prop_kw:   a.get('defineProperty') or { mem.empty_atom_id }
+		default_kw:       a.get('default') or { mem.empty_atom_id }
+		global_kw:        a.get('global') or { mem.empty_atom_id }
+		module_kw:        a.get('module') or { mem.empty_atom_id }
+		exports_kw:       a.get('exports') or { mem.empty_atom_id }
 		hash_constructor: a.get('#constructor') or { mem.empty_atom_id }
 	}
 }
@@ -154,42 +154,42 @@ fn lookup_pos_node(entries []PosNodeEntry, key i64) ?mem.NodeId {
 @[nocopy]
 pub struct Binder {
 pub mut:
-	sf                             &ast.SourceFileData = unsafe { nil }
-	bound                          BoundFile
-	cached                         BinderAtoms
-	container                      mem.NodeId
-	this_container                 mem.NodeId
-	block_scope_container          mem.NodeId
-	flow_container                 mem.NodeId
-	last_container                 mem.NodeId
-	current_flow                   mem.FlowId
-	current_break_target           mem.FlowId
-	current_continue_target        mem.FlowId
-	current_return_target          mem.FlowId
-	current_true_target            mem.FlowId
-	current_false_target           mem.FlowId
-	current_nullish_target         mem.FlowId
-	current_falsy_target           mem.FlowId
-	current_exception_target       mem.FlowId
-	pre_switch_case_flow           mem.FlowId
-	active_labels                  []ActiveLabel
-	emit_flags                     ast.NodeFlags
-	seen_this_keyword              bool
-	has_explicit_return            bool
-	has_flow_effects               bool
-	in_assignment_pattern          bool
-	seen_parse_error               bool
+	sf                              &ast.SourceFileData = unsafe { nil }
+	bound                           BoundFile
+	cached                          BinderAtoms
+	container                       mem.NodeId
+	this_container                  mem.NodeId
+	block_scope_container           mem.NodeId
+	flow_container                  mem.NodeId
+	last_container                  mem.NodeId
+	current_flow                    mem.FlowId
+	current_break_target            mem.FlowId
+	current_continue_target         mem.FlowId
+	current_return_target           mem.FlowId
+	current_true_target             mem.FlowId
+	current_false_target            mem.FlowId
+	current_nullish_target          mem.FlowId
+	current_falsy_target            mem.FlowId
+	current_exception_target        mem.FlowId
+	pre_switch_case_flow            mem.FlowId
+	active_labels                   []ActiveLabel
+	emit_flags                      ast.NodeFlags
+	seen_this_keyword               bool
+	has_explicit_return             bool
+	has_flow_effects                bool
+	in_assignment_pattern           bool
+	seen_parse_error                bool
 	seen_common_js_module_indicator bool
-	has_module_cache               bool
-	file_is_strict                 bool
-	not_const_enum_only_modules    []mem.SymbolId
-	module_instance_cache          mem.FlatMapU32
-	module_ancestors               []mem.NodeId
-	free_labels                    []mem.FlowId
-	expando_assignments            []ExpandoAssignmentInfo
-	deferred_js_typedefs           []DeferredJSTypedefInfo
-	js_reparsed_by_pos             []PosNodeEntry
-	js_imports_by_pos              []PosNodeEntry
+	has_module_cache                bool
+	file_is_strict                  bool
+	not_const_enum_only_modules     []mem.SymbolId
+	module_instance_cache           mem.FlatMapU32
+	module_ancestors                []mem.NodeId
+	free_labels                     []mem.FlowId
+	expando_assignments             []ExpandoAssignmentInfo
+	deferred_js_typedefs            []DeferredJSTypedefInfo
+	js_reparsed_by_pos              []PosNodeEntry
+	js_imports_by_pos               []PosNodeEntry
 }
 
 // ============================================================================
@@ -234,76 +234,76 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	use_small_tables := !(sf.is_declaration_file && is_lib_file_path(sf.file_name))
 
 	mut b := Binder{
-		sf: unsafe { sf }
-		cached: cached
-		file_is_strict: file_strict
-		bound: BoundFile{
-			sf: unsafe { sf }
-			atoms: unsafe { eff_atoms }
-			symbols: new_symbol_slab(est_syms)
-			symbol_tables: new_symbol_table_pool_ex(est_tables, est_syms, use_small_tables)
-			use_unmanaged_maps: use_small_tables
-			node_to_symbol: if use_small_tables {
+		sf:                          unsafe { sf }
+		cached:                      cached
+		file_is_strict:              file_strict
+		bound:                       BoundFile{
+			sf:                         unsafe { sf }
+			atoms:                      unsafe { eff_atoms }
+			symbols:                    new_symbol_slab(est_syms)
+			symbol_tables:              new_symbol_table_pool_ex(est_tables, est_syms, use_small_tables)
+			use_unmanaged_maps:         use_small_tables
+			node_to_symbol:             if use_small_tables {
 				empty_ro_flat_map
 			} else {
 				mem.new_flat_map_u32(est_syms)
 			}
-			node_to_local_symbol: empty_ro_flat_map
-			node_to_locals: if use_small_tables {
+			node_to_local_symbol:       empty_ro_flat_map
+			node_to_locals:             if use_small_tables {
 				empty_ro_flat_map
 			} else {
 				mem.new_flat_map_u32(0)
 			}
-			node_to_next_container: empty_ro_flat_map
-			node_to_flow: if use_small_tables {
+			node_to_next_container:     empty_ro_flat_map
+			node_to_flow:               if use_small_tables {
 				empty_ro_flat_map
 			} else {
 				mem.new_flat_map_u32(est_flow_map)
 			}
-			node_to_end_flow: empty_ro_flat_map
-			node_to_return_flow: empty_ro_flat_map
-			node_to_fallthrough_flow: empty_ro_flat_map
-			added_node_flags: empty_ro_flat_map
-			cleared_node_flags: empty_ro_flat_map
-			flows: new_flow_pool(est_flows)
-			bind_diagnostics: unsafe { empty_diagnostics }
-			ambient_modules: unsafe { empty_ambient_modules }
-			pattern_ambient_modules: unsafe { empty_pattern_modules }
-			module_augmentations: unsafe { empty_node_ids }
-			module_export_symbols: unsafe { empty_symbol_ids }
-			js_doc_throws: unsafe { empty_js_doc_throws }
-			node_to_jsdoc_throws: empty_ro_flat_map
-			external_module_indicator: sf.external_module_indicator
+			node_to_end_flow:           empty_ro_flat_map
+			node_to_return_flow:        empty_ro_flat_map
+			node_to_fallthrough_flow:   empty_ro_flat_map
+			added_node_flags:           empty_ro_flat_map
+			cleared_node_flags:         empty_ro_flat_map
+			flows:                      new_flow_pool(est_flows)
+			bind_diagnostics:           unsafe { empty_diagnostics }
+			ambient_modules:            unsafe { empty_ambient_modules }
+			pattern_ambient_modules:    unsafe { empty_pattern_modules }
+			module_augmentations:       unsafe { empty_node_ids }
+			module_export_symbols:      unsafe { empty_symbol_ids }
+			js_doc_throws:              unsafe { empty_js_doc_throws }
+			node_to_jsdoc_throws:       empty_ro_flat_map
+			external_module_indicator:  sf.external_module_indicator
 			common_js_module_indicator: sf.common_js_module_indicator
-			assignments: unsafe { empty_assignments }
-			private_name_classes: unsafe { empty_node_ids }
-			decl_arena: make_unmanaged_array[mem.NodeId](est_syms, 0)
-			unmanaged_decl_arena: true
-			lazy_init_mask: bf_lazy_sentinel | if use_small_tables {
+			assignments:                unsafe { empty_assignments }
+			private_name_classes:       unsafe { empty_node_ids }
+			decl_arena:                 make_unmanaged_array[mem.NodeId](est_syms, 0)
+			unmanaged_decl_arena:       true
+			lazy_init_mask:             bf_lazy_sentinel | if use_small_tables {
 				u16(0)
 			} else {
 				bf_map_symbol | bf_map_locals | bf_map_flow
 			}
-			u_sym: if use_small_tables {
+			u_sym:                      if use_small_tables {
 				new_unmanaged_map_u32(est_syms)
 			} else {
 				UnmanagedMapU32{}
 			}
-			u_flow: if use_small_tables {
+			u_flow:                     if use_small_tables {
 				new_unmanaged_map_u32(est_flow_map)
 			} else {
 				UnmanagedMapU32{}
 			}
 		}
-		active_labels: unsafe { empty_active_labels }
+		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
-		module_instance_cache: unsafe { empty_flat_map_u32 }
-		module_ancestors: unsafe { empty_node_ids }
-		free_labels: unsafe { empty_flow_ids }
-		expando_assignments: unsafe { empty_expando_assignments }
-		deferred_js_typedefs: unsafe { empty_deferred_js_typedefs }
-		js_reparsed_by_pos: unsafe { empty_pos_node_entries }
-		js_imports_by_pos: unsafe { empty_pos_node_entries }
+		module_instance_cache:       unsafe { empty_flat_map_u32 }
+		module_ancestors:            unsafe { empty_node_ids }
+		free_labels:                 unsafe { empty_flow_ids }
+		expando_assignments:         unsafe { empty_expando_assignments }
+		deferred_js_typedefs:        unsafe { empty_deferred_js_typedefs }
+		js_reparsed_by_pos:          unsafe { empty_pos_node_entries }
+		js_imports_by_pos:           unsafe { empty_pos_node_entries }
 	}
 
 	if sf.is_js() && sf.jsdoc_cache.len > 0 {
@@ -313,12 +313,12 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			key := (i64(sf.pos(n)) << 32) | i64(u32(sf.end(n)))
 			if k == .js_type_alias_declaration {
 				b.js_reparsed_by_pos << PosNodeEntry{
-					key: key
+					key:  key
 					node: n
 				}
 			} else if k == .js_import_declaration {
 				b.js_imports_by_pos << PosNodeEntry{
-					key: key
+					key:  key
 					node: n
 				}
 			}
@@ -344,6 +344,7 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	}
 	b.bound.symbol_count = u32(b.bound.symbols.count())
 	b.bound.flow_count = u32(b.bound.flows.count())
+	b.bound.freeze()
 
 	unsafe {
 		if b.active_labels.cap > 0 {
@@ -425,7 +426,7 @@ pub fn bind_source_files_parallel(files []&ast.SourceFileData, opts mod.Compiler
 	}
 	chunk_size := if files.len >= n_workers * 16 { 4 } else { 1 }
 	mut state := &ParallelBindState{
-		mu: sync.new_mutex()
+		mu:      sync.new_mutex()
 		results: results
 	}
 	mut threads := []thread{cap: n_workers}
@@ -616,7 +617,7 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 	k := b.sf.kind(node)
 	is_default_export := has_syntactic_modifier(b.sf, node, ast.mf_default)
 		|| (k == .export_specifier
-		&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node), b.cached.default_kw))
+			&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node), b.cached.default_kw))
 
 	mut name_atom := mem.empty_atom_id
 	if is_computed_name {
@@ -934,11 +935,11 @@ fn (mut b Binder) add_declaration_to_symbol(sym_id mem.SymbolId, node mem.NodeId
 				*ptr = node
 				b.bound.decl_arena.len = idx + 1
 				sym.declarations = array{
-					data: ptr
-					len: 1
-					cap: 1
+					data:         ptr
+					len:          1
+					cap:          1
 					element_size: int(sizeof(mem.NodeId))
-					flags: .is_slice
+					flags:        .is_slice
 				}
 			}
 		} else {
@@ -991,7 +992,7 @@ fn (mut b Binder) declare_module_member(node mem.NodeId, symbol_flags SymbolFlag
 	container_sym := b.bound.symbol_of(container)
 	has_export_mod := (get_combined_modifier_flags(b.sf, node) & ast.mf_export) != 0
 		|| (is_implicitly_exported_js_doc_declaration(b.sf, node)
-		&& b.block_scope_container == b.sf.root)
+			&& b.block_scope_container == b.sf.root)
 
 	k := b.sf.kind(node)
 	if (symbol_flags & sym_alias) != 0 {
@@ -1007,7 +1008,7 @@ fn (mut b Binder) declare_module_member(node mem.NodeId, symbol_flags SymbolFlag
 		&& (has_export_mod || (b.node_flags(container) & ast.nf_export_context) != 0) {
 		if !is_locals_container(b.sf, container)
 			|| (has_syntactic_modifier(b.sf, node, ast.mf_default)
-			&& b.get_declaration_name(node) == internal_symbol_name_missing) {
+				&& b.get_declaration_name(node) == internal_symbol_name_missing) {
 			exports := b.get_container_exports(container)
 			return b.declare_symbol(exports, container_sym, node, symbol_flags, symbol_excludes)
 		}
@@ -1103,8 +1104,8 @@ fn (mut b Binder) create_branch_label() mem.FlowId {
 	return b.new_flow_node(flow_branch_label)
 }
 
-fn (mut b Binder) create_reduce_label(target mem.FlowId, antecedents []mem.FlowId, antecedent mem.FlowId) mem.FlowId {
-	return b.bound.flows.alloc_reduce_label(target, antecedents, antecedent, b.flow_container)
+fn (mut b Binder) create_reduce_label_from(target mem.FlowId, src_label mem.FlowId, antecedent mem.FlowId) mem.FlowId {
+	return b.bound.flows.alloc_reduce_label_from(target, src_label, antecedent, b.flow_container)
 }
 
 fn (mut b Binder) set_flow_node_referenced(flow mem.FlowId) {
@@ -1178,30 +1179,25 @@ fn (mut b Binder) add_antecedent(label mem.FlowId, antecedent mem.FlowId) {
 	if (b.bound.flows.get(antecedent).flags & flow_unreachable) != 0 {
 		return
 	}
-	mut lbl := b.bound.flows.get_mut(label)
-	for existing in lbl.antecedents {
-		if existing == antecedent {
-			return
-		}
+	if b.bound.flows.append_antecedent_unique(label, antecedent) {
+		b.set_flow_node_referenced(antecedent)
 	}
-	b.bound.flows.push_antecedent(label, antecedent)
-	b.set_flow_node_referenced(antecedent)
 }
 
 fn (mut b Binder) finish_flow_label(label mem.FlowId) mem.FlowId {
 	if label == mem.nil_flow_id {
 		return b.bound.unreachable_flow
 	}
-	mut lbl := b.bound.flows.get_mut(label)
-	if lbl.antecedents.len == 0 {
-		lbl.flow_container = b.flow_container
+	n := b.bound.flows.antecedent_len(label)
+	if n == 0 {
+		b.bound.flows.get_mut(label).flow_container = b.flow_container
 		b.free_labels << label
 		return b.bound.unreachable_flow
 	}
-	if lbl.antecedents.len == 1 {
-		single := lbl.antecedents[0]
-		lbl.antecedents.clear()
-		lbl.flow_container = b.flow_container
+	if n == 1 {
+		single := b.bound.flows.antecedent_at(label, 0)
+		b.bound.flows.clear_antecedents(label)
+		b.bound.flows.get_mut(label).flow_container = b.flow_container
 		b.free_labels << label
 		return single
 	}
@@ -1464,7 +1460,9 @@ fn (mut b Binder) bind(node mem.NodeId) {
 				match get_assignment_declaration_kind_atoms(b.sf, node, b.cached.module_kw,
 					b.cached.exports_kw, b.cached.object_kw, b.cached.define_prop_kw) {
 					.object_define_property_value { b.bind_expando_property_assignment(node) }
-					.object_define_property_exports { b.bind_exports_or_object_define_property(node) }
+					.object_define_property_exports {
+						b.bind_exports_or_object_define_property(node)
+					}
 					else {}
 				}
 				b.bind_call_expression(node)
@@ -1535,7 +1533,7 @@ fn (mut b Binder) bind(node mem.NodeId) {
 
 fn (mut b Binder) add_assignment(node mem.NodeId) {
 	b.bound.assignments << AssignmentInfo{
-		pos: b.sf.pos(node)
+		pos:  b.sf.pos(node)
 		node: node
 	}
 }
@@ -1561,7 +1559,7 @@ fn (mut b Binder) bind_jsdoc_for_node(host mem.NodeId) {
 					idx := u32(b.bound.js_doc_throws.len + 1)
 					b.bound.js_doc_throws << JSDocThrowsInfo{
 						host_node: host
-						tag_node: tag
+						tag_node:  tag
 						type_node: type_node
 					}
 					if !b.bound.node_to_jsdoc_throws.contains(u32(host)) {
@@ -1576,9 +1574,9 @@ fn (mut b Binder) bind_jsdoc_for_node(host mem.NodeId) {
 					if b.sf.is_js() {
 						if b.sf.kind(b.block_scope_container) == .source_file {
 							b.deferred_js_typedefs << DeferredJSTypedefInfo{
-								tag: tag
-								host: host
-								container: b.container
+								tag:                   tag
+								host:                  host
+								container:             b.container
 								block_scope_container: b.block_scope_container
 							}
 						} else {
@@ -1694,8 +1692,8 @@ fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
 			mod_name := b.sf.tree.text_of(name)
 			if !is_global_scope_augmentation_atom(b.sf, node, b.cached.global_kw) {
 				b.bound.ambient_modules << AmbientModuleInfo{
-					name: mod_name
-					node: node
+					name:   mod_name
+					node:   node
 					symbol: sym
 				}
 			}
@@ -1706,7 +1704,7 @@ fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
 				} else if pattern.star_index >= 0 {
 					b.bound.pattern_ambient_modules << PatternAmbientModule{
 						pattern: pattern
-						symbol: sym
+						symbol:  sym
 					}
 				}
 			}
@@ -1974,8 +1972,8 @@ fn (mut b Binder) bind_module_exports_assignment(node mem.NodeId) {
 
 fn (mut b Binder) bind_expando_property_assignment(node mem.NodeId) {
 	b.expando_assignments << ExpandoAssignmentInfo{
-		node: node
-		container: b.container
+		node:                  node
+		container:             b.container
 		block_scope_container: b.block_scope_container
 	}
 }
@@ -2972,7 +2970,7 @@ fn (mut b Binder) bind_condition(node mem.NodeId, true_target mem.FlowId, false_
 
 	if node == mem.nil_node_id
 		|| (!is_logical_assignment_expression(b.sf, node) && !is_logical_expression(b.sf, node)
-		&& !(is_optional_chain(b.sf, node) && is_outermost_optional_chain(b.sf, node))) {
+			&& !(is_optional_chain(b.sf, node) && is_outermost_optional_chain(b.sf, node))) {
 		tflow := b.create_flow_condition(flow_true_condition, b.current_flow, node)
 		b.add_antecedent(true_target, tflow)
 		fflow := b.create_flow_condition(flow_false_condition, b.current_flow, node)
@@ -3219,23 +3217,11 @@ fn (mut b Binder) bind_try_statement(node mem.NodeId) {
 
 	if finally_block != mem.nil_node_id {
 		finally_label := b.create_branch_label()
-		normal_len := b.bound.flows.get(normal_exit_label).antecedents.len
-		exc_len := b.bound.flows.get(exception_label).antecedents.len
-		ret_len := b.bound.flows.get(return_label).antecedents.len
-		total_ants := normal_len + exc_len + ret_len
-		if total_ants > 0 {
-			mut combined := make_unmanaged_array[mem.FlowId](total_ants, 0)
-			for a in b.bound.flows.get(normal_exit_label).antecedents {
-				combined << a
-			}
-			for a in b.bound.flows.get(exception_label).antecedents {
-				combined << a
-			}
-			for a in b.bound.flows.get(return_label).antecedents {
-				combined << a
-			}
-			b.bound.flows.get_mut(finally_label).antecedents = combined
-		}
+		normal_len := b.bound.flows.antecedent_len(normal_exit_label)
+		exc_len := b.bound.flows.antecedent_len(exception_label)
+		ret_len := b.bound.flows.antecedent_len(return_label)
+		b.bound.flows.combine_antecedents_into(finally_label, normal_exit_label, exception_label,
+			return_label)
 		b.current_flow = finally_label
 		b.bind(finally_block)
 
@@ -3243,17 +3229,15 @@ fn (mut b Binder) bind_try_statement(node mem.NodeId) {
 			b.current_flow = b.bound.unreachable_flow
 		} else {
 			if b.current_return_target != mem.nil_flow_id && ret_len > 0 {
-				rl := b.create_reduce_label(finally_label, b.bound.flows.get(return_label).antecedents,
-					b.current_flow)
+				rl := b.create_reduce_label_from(finally_label, return_label, b.current_flow)
 				b.add_antecedent(b.current_return_target, rl)
 			}
 			if b.current_exception_target != mem.nil_flow_id && exc_len > 0 {
-				rl := b.create_reduce_label(finally_label, b.bound.flows.get(exception_label).antecedents,
-					b.current_flow)
+				rl := b.create_reduce_label_from(finally_label, exception_label, b.current_flow)
 				b.add_antecedent(b.current_exception_target, rl)
 			}
 			if normal_len > 0 {
-				b.current_flow = b.create_reduce_label(finally_label, b.bound.flows.get(normal_exit_label).antecedents,
+				b.current_flow = b.create_reduce_label_from(finally_label, normal_exit_label,
 					b.current_flow)
 			} else {
 				b.current_flow = b.bound.unreachable_flow
@@ -3359,10 +3343,10 @@ fn (mut b Binder) bind_labeled_statement(node mem.NodeId) {
 	label := fast_label_of(b.sf, node)
 	post_label := b.create_branch_label()
 	b.active_labels << ActiveLabel{
-		name: fast_ident_atom(b.sf, label)
-		break_target: post_label
+		name:            fast_ident_atom(b.sf, label)
+		break_target:    post_label
 		continue_target: mem.nil_flow_id
-		referenced: false
+		referenced:      false
 	}
 	b.bind(label)
 	b.bind(fast_stmt_of(b.sf, node))
@@ -3802,7 +3786,7 @@ fn (b &Binder) is_narrowable_reference(node mem.NodeId) bool {
 			arg := fast_arg_expr_of(b.sf, node)
 			return is_string_or_numeric_literal_like(b.sf, arg)
 				|| (is_entity_name_expression(b.sf, arg)
-				&& b.is_narrowable_reference(fast_expr_of(b.sf, node)))
+					&& b.is_narrowable_reference(fast_expr_of(b.sf, node)))
 		}
 		.binary_expression {
 			op := b.sf.kind(fast_op_tok_of(b.sf, node))
@@ -3919,7 +3903,7 @@ fn (b &Binder) is_top_level_logical_expression(node_in mem.NodeId) bool {
 		pk := b.sf.kind(parent)
 		if pk == .parenthesized_expression
 			|| (pk == .prefix_unary_expression
-			&& fast_op_kind(b.sf, parent) == .exclamation_token) {
+				&& fast_op_kind(b.sf, parent) == .exclamation_token) {
 			node = parent
 			continue
 		}

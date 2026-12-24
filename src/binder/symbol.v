@@ -174,15 +174,21 @@ const empty_flat_map_u32 = mem.FlatMapU32{}
 
 @[inline]
 fn make_unmanaged_array[T](cap int, init_len int) []T {
-	c := if cap < 8 { 8 } else if cap < init_len { init_len } else { cap }
+	c := if cap < 8 {
+		8
+	} else if cap < init_len {
+		init_len
+	} else {
+		cap
+	}
 	ptr := mem.alloc_noscan_array[T](c)
 	return unsafe {
 		array{
-			data: ptr
-			len: init_len
-			cap: c
+			data:         ptr
+			len:          init_len
+			cap:          c
 			element_size: int(sizeof(T))
-			flags: .noscan
+			flags:        .noscan
 		}
 	}
 }
@@ -206,11 +212,28 @@ fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	mem.free_noscan(arr.data)
 	unsafe {
 		arr = array{
-			data: next
-			len: arr.len
-			cap: new_cap
+			data:         next
+			len:          arr.len
+			cap:          new_cap
 			element_size: int(sizeof(T))
-			flags: .noscan
+			flags:        .noscan
+		}
+	}
+}
+
+fn shrink_unmanaged_array[T](mut arr []T) {
+	if arr.data == unsafe { nil } || arr.len <= 0 || arr.cap <= arr.len {
+		return
+	}
+	slack := arr.cap - arr.len
+	if slack <= 16 && slack * 4 <= arr.cap {
+		return
+	}
+	next := unsafe { C.realloc(arr.data, uint(arr.len) * uint(sizeof(T))) }
+	if next != unsafe { nil } {
+		unsafe {
+			arr.data = next
+			arr.cap = arr.len
 		}
 	}
 }
@@ -253,10 +276,10 @@ pub fn new_symbol_table_pool_ex(cap int, arena_hint int, use_small bool) SymbolT
 		ak_cap := if arena_hint < 32 { 32 } else { arena_hint }
 		t_cap := if cap < 8 { 8 } else { cap }
 		return SymbolTablePool{
-			tables: make_unmanaged_array[SymbolTableData](t_cap, 1)
-			arena_keys: make_unmanaged_array[mem.AtomId](ak_cap, 0)
-			arena_vals: make_unmanaged_array[mem.SymbolId](ak_cap, 0)
-			use_small: true
+			tables:           make_unmanaged_array[SymbolTableData](t_cap, 1)
+			arena_keys:       make_unmanaged_array[mem.AtomId](ak_cap, 0)
+			arena_vals:       make_unmanaged_array[mem.SymbolId](ak_cap, 0)
+			use_small:        true
 			unmanaged_tables: true
 		}
 	}
@@ -264,7 +287,7 @@ pub fn new_symbol_table_pool_ex(cap int, arena_hint int, use_small bool) SymbolT
 	// Index 0 = nil table
 	tables << SymbolTableData{
 		entries: unsafe { empty_flat_map_u32 }
-		keys: unsafe { empty_atom_ids }
+		keys:    unsafe { empty_atom_ids }
 	}
 	return SymbolTablePool{
 		tables: tables
@@ -303,15 +326,15 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 	}
 	if p.use_small && initial_cap <= small_table_max_cap {
 		p.tables << SymbolTableData{
-			entries: unsafe { empty_flat_map_u32 }
-			keys: unsafe { empty_atom_ids }
+			entries:   unsafe { empty_flat_map_u32 }
+			keys:      unsafe { empty_atom_ids }
 			use_small: true
 		}
 		return id
 	}
 	p.tables << SymbolTableData{
 		entries: mem.new_flat_map_u32(initial_cap)
-		keys: []mem.AtomId{cap: if initial_cap < 2 { 2 } else { initial_cap }}
+		keys:    []mem.AtomId{cap: if initial_cap < 2 { 2 } else { initial_cap }}
 	}
 	return id
 }
@@ -598,6 +621,16 @@ pub fn (p &SymbolTablePool) values(table_id SymbolTableId) []mem.SymbolId {
 	return out
 }
 
+pub fn (mut p SymbolTablePool) freeze() {
+	if !p.unmanaged_tables {
+		return
+	}
+	shrink_unmanaged_array(mut p.tables)
+	shrink_unmanaged_array(mut p.arena_keys)
+	shrink_unmanaged_array(mut p.arena_vals)
+	shrink_unmanaged_array(mut p.overflow)
+}
+
 pub fn (mut p SymbolTablePool) free_unmanaged() {
 	for i in 0 .. p.overflow.len {
 		p.overflow[i].u_entries.free()
@@ -683,7 +716,7 @@ pub mut:
 pub fn new_symbol_slab(cap int) SymbolSlab {
 	eff_cap := if cap < 16 { 16 } else { cap }
 	return SymbolSlab{
-		items: make_unmanaged_array[SymbolData](eff_cap, 1)
+		items:     make_unmanaged_array[SymbolData](eff_cap, 1)
 		unmanaged: true
 	}
 }
@@ -704,8 +737,8 @@ pub fn (mut s SymbolSlab) alloc(flags SymbolFlags, name_atom mem.AtomId) mem.Sym
 		return id
 	}
 	s.items << SymbolData{
-		flags: flags
-		name_atom: name_atom
+		flags:        flags
+		name_atom:    name_atom
 		declarations: unsafe { empty_node_ids }
 	}
 	return id
@@ -790,6 +823,13 @@ pub fn (mut s SymbolSlab) get_mut(id mem.SymbolId) &SymbolData {
 @[inline; noalloc]
 pub fn (s &SymbolSlab) count() int {
 	return if s.items.len > 0 { s.items.len - 1 } else { 0 }
+}
+
+pub fn (mut s SymbolSlab) freeze() {
+	if !s.unmanaged {
+		return
+	}
+	shrink_unmanaged_array(mut s.items)
 }
 
 pub fn (mut s SymbolSlab) free() {
