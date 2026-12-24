@@ -451,6 +451,83 @@ fn test_inproc_api_session_and_200_edit_memory_stability() {
 	}
 }
 
+fn test_lsp_es2022_100_edit_rss_and_lib_directive_fallback() {
+	tmp := make_temp_dir('es2022_100')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(fs.combine_paths(tmp, 'tsconfig.json'), '{"compilerOptions":{"strict":true,"target":"es2022","module":"esnext"}}\n') or {
+		panic(err)
+	}
+	a_path := fs.combine_paths(tmp, 'a.ts')
+	b_path := fs.combine_paths(tmp, 'b.ts')
+	os.write_file(a_path, 'export interface User { id: number; name: string }\nexport function greet(u: User): string { return u.name; }\n') or {
+		panic(err)
+	}
+	os.write_file(b_path, "import { greet } from './a';\nexport const msg: string = greet({ id: 1, name: 'kestrel' });\n") or {
+		panic(err)
+	}
+
+	mut mgr := lsp.new_snapshot_manager(fs.new_os_fs(), tmp, '')
+	defer {
+		mgr.free()
+	}
+	a_uri := lsp.path_to_uri(a_path)
+	b_uri := lsp.path_to_uri(b_path)
+	mgr.open_document(a_uri, 'typescript', 1, os.read_file(a_path) or { '' })
+	mgr.open_document(b_uri, 'typescript', 1, os.read_file(b_path) or { '' })
+
+	mut s_warm := mgr.acquire_snapshot(b_path)
+	assert s_warm.get_file_diagnostics(b_path).len == 0
+	// Keep s_warm pinned across an edit to verify ref-counted CachedLibBaseline safety
+	mgr.change_document(b_uri, 2, [
+		lsp.ContentChangeEvent{
+			text: "import { greet } from './a';\nexport const msg: number = greet({ id: 0, name: 'pin' });\n"
+		},
+	])
+	mut s_next := mgr.acquire_snapshot(b_path)
+	assert s_next.get_file_diagnostics(b_path).len == 1
+	assert s_warm.get_file_diagnostics(b_path).len == 0
+	mgr.release_snapshot(s_warm.id)
+	mgr.release_snapshot(s_next.id)
+
+	mem_start := program.read_process_memory_bytes()
+	for i in 0 .. 100 {
+		txt := "import { greet } from './a';\nexport const msg: ${if i % 2 == 0 { 'string' } else { 'number' }} = greet({ id: ${i}, name: 'k${i}' });\n"
+		mgr.change_document(b_uri, i32(i + 3), [lsp.ContentChangeEvent{
+			text: txt
+		}])
+		mut s := mgr.acquire_snapshot(b_path)
+		diags := s.get_file_diagnostics(b_path)
+		if i % 2 == 0 {
+			assert diags.len == 0
+		} else {
+			assert diags.len == 1 && diags[0].code == 2322
+		}
+		mgr.release_snapshot(s.id)
+	}
+	mem_end := program.read_process_memory_bytes()
+	delta_mib := if mem_end > mem_start {
+		f64(mem_end - mem_start) / (1024.0 * 1024.0)
+	} else {
+		0.0
+	}
+	eprintln('[Wave8 es2022 100-edit] mem_start=${mem_start / 1024}K mem_end=${mem_end / 1024}K delta=${delta_mib:.2f} MiB')
+	$if !race ? && gc_boehm ? {
+		assert delta_mib < 12.0, 'es2022 snapshot memory grew excessively across 100 edits: ${delta_mib:.2f} MiB'
+	}
+
+	// Verify /// <reference lib="..." /> triggers clean full-program fallback without breaking baseline
+	mgr.change_document(b_uri, 200, [
+		lsp.ContentChangeEvent{
+			text: '/// <reference lib="es2022" />\nexport const p: Promise<number> = Promise.resolve(42);\n'
+		},
+	])
+	mut s_ref := mgr.acquire_snapshot(b_path)
+	assert s_ref.get_file_diagnostics(b_path).len == 0
+	mgr.release_snapshot(s_ref.id)
+}
+
 fn test_subprocess_lsp_stdio_and_api_async_smoke() {
 	tmp := make_temp_dir('subproc_smoke')
 	defer {
