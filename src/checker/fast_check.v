@@ -429,8 +429,8 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
 			}
 			diags := c.check_source_file(fidx)
-			if c.node_types.len > 32768 {
-				c.node_types.clear()
+			if c.fast_node_types.count() > 32768 {
+				c.fast_node_types.clear()
 			}
 			if !skip_d {
 				s.tracker.end_file(worker_id)

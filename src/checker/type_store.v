@@ -238,6 +238,30 @@ pub fn (s &PageSlab[T]) count() u32 {
 	return if l > 0 { u32(l - 1) } else { u32(0) }
 }
 
+@[direct_array_access; inline]
+pub fn (s &PageSlab[T]) view_ptr(start u32, len u32) &T {
+	if len == 0 {
+		return unsafe { nil }
+	}
+	first_p := int(start >> slab_page_shift)
+	last_p := int((start + len - 1) >> slab_page_shift)
+	if first_p != last_p {
+		return unsafe { nil }
+	}
+	cnt := if s.shared { stdatomic.load_u64(&s.len) } else { s.len }
+	p_cnt := int(if s.shared { stdatomic.load_u64(&s.page_count) } else { s.page_count })
+	if first_p >= p_cnt || u64(start + len) > cnt {
+		return unsafe { nil }
+	}
+	dir := if s.shared {
+		unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
+	} else {
+		s.dir_ptr
+	}
+	pg := unsafe { &SlabPage[T](dir[first_p]) }
+	return unsafe { &pg.items[int(start & slab_page_mask)] }
+}
+
 pub fn (mut s PageSlab[T]) free() {
 	cnt := int(s.page_count)
 	if !isnil(s.dir_ptr) {
@@ -445,10 +469,10 @@ pub mut:
 	mapped_set               mem.FlatMapU64[mem.TypeId]
 	shared_mapped_set        &mem.SharedHandleSet = unsafe { nil }
 	shared_evaluated_mapped  &mem.SharedPairMap   = unsafe { nil }
-	shared_object_has_tp     &mem.SharedPairMap   = unsafe { nil }
 	shared_this_types        &mem.SharedPairMap   = unsafe { nil }
 	fn_type_by_sig           mem.FlatMapU64[mem.TypeId]
 	shared_fn_type_by_sig    &mem.SharedPairMap = unsafe { nil }
+	tp_var_bits              PageSlab[u64]
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
 	atom_length            mem.AtomId
@@ -492,33 +516,33 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 		mappers:          new_page_slab[MapperData](shared)
 		mapper_pairs:     new_page_slab[MapperPair](shared)
 		alias_insts:      new_page_slab[AliasInstData](shared)
+		tp_var_bits:      new_page_slab[u64](shared)
 	}
 	if shared {
-		st.shared_str_lit_map = mem.new_shared_pair_map(128)
-		st.shared_fresh_str_lit_map = mem.new_shared_pair_map(128)
-		st.shared_num_lit_map = mem.new_shared_pair_map(64)
-		st.shared_fresh_num_lit_map = mem.new_shared_pair_map(64)
-		st.shared_bigint_lit_map = mem.new_shared_pair_map(64)
-		st.shared_index_map = mem.new_shared_pair_map(64)
-		st.shared_indexed_access = mem.new_shared_pair_map(128)
-		st.shared_string_map = mem.new_shared_pair_map(64)
-		st.shared_substitution_map = mem.new_shared_pair_map(64)
-		st.shared_type_ref_set = mem.new_shared_handle_set(2048)
+		st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(64)
+		st.shared_fresh_str_lit_map = mem.new_shared_pair_map_with_cap(32)
+		st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(32)
+		st.shared_fresh_num_lit_map = mem.new_shared_pair_map_with_cap(16)
+		st.shared_bigint_lit_map = mem.new_shared_pair_map_with_cap(16)
+		st.shared_index_map = mem.new_shared_pair_map_with_cap(1024)
+		st.shared_indexed_access = mem.new_shared_pair_map_with_cap(4096)
+		st.shared_string_map = mem.new_shared_pair_map_with_cap(64)
+		st.shared_substitution_map = mem.new_shared_pair_map_with_cap(256)
+		st.shared_type_ref_set = mem.new_shared_handle_set(16384)
 		st.shared_inst_cache = new_fast_shared_pair_cache(524288)
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(524288)
-		st.shared_union_set = mem.new_shared_handle_set(2048)
-		st.shared_intersection_set = mem.new_shared_handle_set(256)
-		st.shared_tuple_set = mem.new_shared_handle_set(128)
-		st.shared_members_map = mem.new_shared_pair_map(2048)
-		st.shared_simple_mapper = mem.new_shared_pair_map(1024)
-		st.shared_merged_mapper = mem.new_shared_pair_map(1024)
-		st.shared_array_mapper = mem.new_shared_handle_set(512)
-		st.shared_alias_inst_set = mem.new_shared_handle_set(512)
-		st.shared_mapped_set = mem.new_shared_handle_set(512)
-		st.shared_evaluated_mapped = mem.new_shared_pair_map(512)
-		st.shared_object_has_tp = mem.new_shared_pair_map(512)
-		st.shared_this_types = mem.new_shared_pair_map(512)
-		st.shared_fn_type_by_sig = mem.new_shared_pair_map(2048)
+		st.shared_union_set = mem.new_shared_handle_set(16384)
+		st.shared_intersection_set = mem.new_shared_handle_set(4096)
+		st.shared_tuple_set = mem.new_shared_handle_set(2048)
+		st.shared_members_map = mem.new_shared_pair_map_with_cap(16384)
+		st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(8192)
+		st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(8192)
+		st.shared_array_mapper = mem.new_shared_handle_set(4096)
+		st.shared_alias_inst_set = mem.new_shared_handle_set(8192)
+		st.shared_mapped_set = mem.new_shared_handle_set(4096)
+		st.shared_evaluated_mapped = mem.new_shared_pair_map_with_cap(4096)
+		st.shared_this_types = mem.new_shared_pair_map_with_cap(1024)
+		st.shared_fn_type_by_sig = mem.new_shared_pair_map_with_cap(8192)
 	} else {
 		st.str_lit_map = mem.new_flat_map_u32(64)
 		st.fresh_str_lit_map = mem.new_flat_map_u32(64)
@@ -702,6 +726,18 @@ pub fn (st &TypeStore) type_list_slice(start u32, len u32) []mem.TypeId {
 	if len == 0 {
 		return []mem.TypeId{}
 	}
+	p := st.type_lists.view_ptr(start, len)
+	if !isnil(p) {
+		return unsafe {
+			array{
+				data:         voidptr(p)
+				len:          int(len)
+				cap:          int(len)
+				element_size: int(sizeof(mem.TypeId))
+				flags:        .noscan_data | .is_slice
+			}
+		}
+	}
 	mut out := []mem.TypeId{cap: int(len)}
 	for i in 0 .. len {
 		out << mem.TypeId(*st.type_lists.get(start + i))
@@ -713,6 +749,18 @@ pub fn (st &TypeStore) type_list_slice(start u32, len u32) []mem.TypeId {
 pub fn (st &TypeStore) sig_list_slice(start u32, len u32) []mem.SignatureId {
 	if len == 0 {
 		return []mem.SignatureId{}
+	}
+	p := st.sig_lists.view_ptr(start, len)
+	if !isnil(p) {
+		return unsafe {
+			array{
+				data:         voidptr(p)
+				len:          int(len)
+				cap:          int(len)
+				element_size: int(sizeof(mem.SignatureId))
+				flags:        .noscan_data | .is_slice
+			}
+		}
 	}
 	mut out := []mem.SignatureId{cap: int(len)}
 	for i in 0 .. len {
@@ -726,6 +774,18 @@ pub fn (st &TypeStore) tuple_elem_slice(start u32, len u32) []TupleElementInfo {
 	if len == 0 {
 		return []TupleElementInfo{}
 	}
+	p := st.tuple_elems.view_ptr(start, len)
+	if !isnil(p) {
+		return unsafe {
+			array{
+				data:         voidptr(p)
+				len:          int(len)
+				cap:          int(len)
+				element_size: int(sizeof(TupleElementInfo))
+				flags:        .noscan_data | .is_slice
+			}
+		}
+	}
 	mut out := []TupleElementInfo{cap: int(len)}
 	for i in 0 .. len {
 		out << *st.tuple_elems.get(start + i)
@@ -737,6 +797,18 @@ pub fn (st &TypeStore) tuple_elem_slice(start u32, len u32) []TupleElementInfo {
 pub fn (st &TypeStore) sig_param_slice(start u32, len u32) []SignatureParam {
 	if len == 0 {
 		return []SignatureParam{}
+	}
+	p := st.sig_params.view_ptr(start, len)
+	if !isnil(p) {
+		return unsafe {
+			array{
+				data:         voidptr(p)
+				len:          int(len)
+				cap:          int(len)
+				element_size: int(sizeof(SignatureParam))
+				flags:        .noscan_data | .is_slice
+			}
+		}
 	}
 	mut out := []SignatureParam{cap: int(len)}
 	for i in 0 .. len {
@@ -807,6 +879,18 @@ pub fn (st &TypeStore) prop_slice(start u32, len u32) []PropertyInfo {
 	if len == 0 {
 		return []PropertyInfo{}
 	}
+	p := st.props.view_ptr(start, len)
+	if !isnil(p) {
+		return unsafe {
+			array{
+				data:         voidptr(p)
+				len:          int(len)
+				cap:          int(len)
+				element_size: int(sizeof(PropertyInfo))
+				flags:        .noscan_data | .is_slice
+			}
+		}
+	}
 	mut out := []PropertyInfo{cap: int(len)}
 	for i in 0 .. len {
 		out << *st.props.get(start + i)
@@ -818,6 +902,18 @@ pub fn (st &TypeStore) prop_slice(start u32, len u32) []PropertyInfo {
 pub fn (st &TypeStore) index_slice(start u32, len u32) []IndexInfo {
 	if len == 0 {
 		return []IndexInfo{}
+	}
+	p := st.indices.view_ptr(start, len)
+	if !isnil(p) {
+		return unsafe {
+			array{
+				data:         voidptr(p)
+				len:          int(len)
+				cap:          int(len)
+				element_size: int(sizeof(IndexInfo))
+				flags:        .noscan_data | .is_slice
+			}
+		}
 	}
 	mut out := []IndexInfo{cap: int(len)}
 	for i in 0 .. len {
@@ -978,6 +1074,67 @@ pub fn (mut st TypeStore) set_type_object_flags(id mem.TypeId, bits ObjectFlags)
 	td.object_flags |= bits
 }
 
+// 4-bit per-TypeId atomic side-table (0=free_computed, 1=free_val, 2=any_computed, 3=any_val)
+// Keeps TypeData immutable after publication (zero TSAN data races).
+@[inline]
+pub fn (st &TypeStore) get_tp_var_bits(id mem.TypeId) u8 {
+	if id == mem.nil_type_id {
+		return 0
+	}
+	word_idx := u32(id) >> 4
+	p_idx := int(word_idx >> slab_page_shift)
+	if st.shared {
+		cnt := stdatomic.load_u64(&st.tp_var_bits.page_count)
+		if u64(p_idx) >= cnt {
+			return 0
+		}
+		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.tp_var_bits.pages_dir_addr))) }
+		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+		w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
+		return u8((w >> ((u32(id) & 15) * 4)) & 0xf)
+	}
+	if u64(p_idx) >= st.tp_var_bits.page_count {
+		return 0
+	}
+	pg := unsafe { &SlabPage[u64](st.tp_var_bits.dir_ptr[p_idx]) }
+	w := unsafe { pg.items[int(word_idx & slab_page_mask)] }
+	return u8((w >> ((u32(id) & 15) * 4)) & 0xf)
+}
+
+pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
+	if id == mem.nil_type_id || bits == 0 {
+		return
+	}
+	word_idx := u32(id) >> 4
+	p_idx := int(word_idx >> slab_page_shift)
+	l_idx := int(word_idx & slab_page_mask)
+	mask := u64(bits & 0xf) << ((u32(id) & 15) * 4)
+	if st.shared {
+		if u64(p_idx) >= stdatomic.load_u64(&st.tp_var_bits.page_count) {
+			st.tp_var_bits.mu.lock()
+			st.tp_var_bits.ensure_page_locked(p_idx)
+			st.tp_var_bits.mu.unlock()
+		}
+		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.tp_var_bits.pages_dir_addr))) }
+		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+		ptr := unsafe { &pg.items[l_idx] }
+		for {
+			cur := stdatomic.load_u64(ptr)
+			if (cur & mask) == mask {
+				return
+			}
+			if stdatomic.compare_and_swap_u64(ptr, cur, cur | mask) {
+				return
+			}
+		}
+	}
+	st.tp_var_bits.ensure_page_locked(p_idx)
+	pg := unsafe { &SlabPage[u64](st.tp_var_bits.dir_ptr[p_idx]) }
+	unsafe {
+		pg.items[l_idx] |= mask
+	}
+}
+
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
 	props_ptr := if props.len > 0 { &props[0] } else { unsafe { &PropertyInfo(nil) } }
 	calls_ptr := if call_sigs.len > 0 { &call_sigs[0] } else { unsafe { &mem.SignatureId(nil) } }
@@ -1028,14 +1185,14 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	mut pm_start := u32(0)
 	mut pm_mask := u32(0)
-	if props_len >= 12 {
-		mut cap := u32(32)
+	if props_len >= 64 {
+		mut cap := u32(128)
 		for int(cap) < props_len * 2 {
 			cap <<= 1
 		}
 		pm_mask = cap - 1
-		if cap <= 64 {
-			mut stk := [64]u64{}
+		if cap <= 128 {
+			mut stk := [128]u64{}
 			for i in 0 .. props_len {
 				pa := unsafe { props_ptr[i] }.name_atom
 				if pa == mem.empty_atom_id {
@@ -2428,6 +2585,7 @@ pub fn (mut st TypeStore) free() {
 	st.mappers.free()
 	st.mapper_pairs.free()
 	st.alias_insts.free()
+	st.tp_var_bits.free()
 	if st.shared {
 		unsafe {
 			if !isnil(st.shared_str_lit_map) {
@@ -2539,11 +2697,6 @@ pub fn (mut st TypeStore) free() {
 				st.shared_evaluated_mapped.free()
 				free(st.shared_evaluated_mapped)
 				st.shared_evaluated_mapped = nil
-			}
-			if !isnil(st.shared_object_has_tp) {
-				st.shared_object_has_tp.free()
-				free(st.shared_object_has_tp)
-				st.shared_object_has_tp = nil
 			}
 			if !isnil(st.shared_this_types) {
 				st.shared_this_types.free()

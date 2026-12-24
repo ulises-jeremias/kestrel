@@ -54,10 +54,16 @@ fn new_symbol_decl_arena(hint int) SymbolDeclArena {
 	}
 }
 
+struct AtomTextCacheEntry {
+mut:
+	atom mem.AtomId
+	text string
+}
+
 @[inline]
-fn (mut a SymbolDeclArena) alloc_slice(n int) []SymbolDecl {
+fn (mut a SymbolDeclArena) alloc_span(n int) (u32, u32) {
 	if n <= 0 {
-		return unsafe { empty_symbol_decls }
+		return 0, 0
 	}
 	if a.chunks.len == 0 {
 		cap := if n > 65536 { n } else { 65536 }
@@ -77,103 +83,31 @@ fn (mut a SymbolDeclArena) alloc_slice(n int) []SymbolDecl {
 		}
 		c = &a.chunks[a.chunks.len - 1]
 	}
-	off := c.len
+	c_idx := u32(a.chunks.len - 1)
+	off := u32(c.len)
 	c.len += n
+	return (c_idx << 20) | off, u32(n)
+}
+
+@[inline]
+fn (a &SymbolDeclArena) get_span(start u32, len u32) []SymbolDecl {
+	if len == 0 {
+		return unsafe { empty_symbol_decls }
+	}
+	c_idx := int(start >> 20)
+	off := int(start & 0xfffff)
+	if c_idx >= a.chunks.len {
+		return unsafe { empty_symbol_decls }
+	}
+	c := a.chunks[c_idx]
 	return unsafe {
 		array{
 			data:         &SymbolDecl(c.data) + off
-			len:          n
-			cap:          0
+			len:          int(len)
+			cap:          int(len)
 			element_size: int(sizeof(SymbolDecl))
 			flags:        .noscan_data | .is_slice
 		}
-	}
-}
-
-struct SymbolNameChunk {
-mut:
-	data &u8 = unsafe { nil }
-	len  int
-	cap  int
-}
-
-struct SymbolNameArena {
-mut:
-	chunks  []SymbolNameChunk
-	by_atom mem.FlatMapU64[string]
-}
-
-fn new_symbol_name_arena(hint int) SymbolNameArena {
-	cap := if hint < 1024 { 1024 } else { hint }
-	return SymbolNameArena{
-		chunks:  [
-			SymbolNameChunk{
-				data: mem.alloc_noscan_array[u8](cap)
-				len:  0
-				cap:  cap
-			},
-		]
-		by_atom: mem.new_flat_map_u64[string](1024)
-	}
-}
-
-fn (mut a SymbolNameArena) alloc_str(s string) string {
-	if s.len == 0 {
-		return ''
-	}
-	need := s.len + 1
-	if a.chunks.len == 0 {
-		cap := if need > 65536 { need } else { 65536 }
-		a.chunks << SymbolNameChunk{
-			data: mem.alloc_noscan_array[u8](cap)
-			len:  0
-			cap:  cap
-		}
-	}
-	mut c := &a.chunks[a.chunks.len - 1]
-	if c.len + need > c.cap {
-		cap := if need > 65536 { need } else { 65536 }
-		a.chunks << SymbolNameChunk{
-			data: mem.alloc_noscan_array[u8](cap)
-			len:  0
-			cap:  cap
-		}
-		c = &a.chunks[a.chunks.len - 1]
-	}
-	off := c.len
-	c.len += need
-	dst := unsafe { c.data + off }
-	unsafe {
-		C.memcpy(dst, s.str, uint(s.len))
-		dst[s.len] = 0
-		return tos(dst, s.len)
-	}
-}
-
-fn (mut a SymbolNameArena) intern_atom_name(atom mem.AtomId, raw string) string {
-	if raw.len == 0 {
-		return ''
-	}
-	if atom != mem.empty_atom_id {
-		if existing := a.by_atom.get(u64(atom)) {
-			return existing
-		}
-		s := a.alloc_str(raw)
-		a.by_atom.set(u64(atom), s)
-		return s
-	}
-	return a.alloc_str(raw)
-}
-
-fn (mut a SymbolNameArena) free() {
-	for c in a.chunks {
-		if !isnil(c.data) {
-			mem.free_noscan(c.data)
-		}
-	}
-	a.by_atom.free()
-	unsafe {
-		a.chunks.free()
 	}
 }
 
@@ -188,6 +122,24 @@ fn (mut a SymbolDeclArena) free() {
 	}
 }
 
+pub struct CompactGlobalSymbol {
+pub mut:
+	id            GlobalSymbolId
+	flags         binder.SymbolFlags
+	name_atom     mem.AtomId
+	value_file    mem.FileId
+	value_decl    mem.NodeId
+	decl_start    u32
+	decl_len      u32
+	first_member  u32
+	last_member   u32
+	first_export  u32
+	last_export   u32
+	parent        GlobalSymbolId
+	export_symbol GlobalSymbolId
+	is_builtin    bool
+}
+
 pub struct GlobalSymbolData {
 pub mut:
 	id            GlobalSymbolId
@@ -197,8 +149,6 @@ pub mut:
 	value_file    mem.FileId
 	value_decl    mem.NodeId
 	declarations  []SymbolDecl
-	members       map[mem.AtomId]GlobalSymbolId // kept empty for src/lsp/snapshot.v:190 compat
-	exports       map[mem.AtomId]GlobalSymbolId // kept empty for src/lsp/snapshot.v:190 compat
 	first_member  u32
 	last_member   u32
 	first_export  u32
@@ -223,7 +173,7 @@ pub mut:
 	bound_files             []&binder.BoundFile
 	file_idx_by_id          mem.FlatMapU32 // FileId -> 0-based index in files
 	file_by_path            map[string]mem.FileId
-	symbols                 []GlobalSymbolData // indexed by GlobalSymbolId (0 = nil)
+	symbols                 []CompactGlobalSymbol // indexed by GlobalSymbolId (0 = nil)
 	local_to_global_flat    &u32 = unsafe { nil } // flat unmanaged array: file_sym_base[f_idx] + u32(local_sym) -> GlobalSymbolId
 	local_to_global_cap     int
 	file_sym_base           []u32
@@ -232,7 +182,6 @@ pub mut:
 	export_map              mem.FlatMapU64[GlobalSymbolId] // (u64(sym_id) << 32) | u64(atom) -> target GlobalSymbolId
 	child_edges             PageSlab[SymbolChildEdge]
 	decl_arena              SymbolDeclArena
-	name_arena              SymbolNameArena
 	globals                 map[mem.AtomId]GlobalSymbolId
 	ambient_modules         map[string]GlobalSymbolId
 	pattern_ambient_modules []PatternAmbientEntry
@@ -262,13 +211,13 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		total_syms += n_syms
 	}
 	sym_cap := total_syms + 4096
-	sym_ptr := mem.alloc_noscan_array[GlobalSymbolData](sym_cap)
+	sym_ptr := mem.alloc_noscan_array[CompactGlobalSymbol](sym_cap)
 	syms_arr := unsafe {
 		array{
 			data:         sym_ptr
 			len:          1
 			cap:          sym_cap
-			element_size: int(sizeof(GlobalSymbolData))
+			element_size: int(sizeof(CompactGlobalSymbol))
 			flags:        .noscan_data
 		}
 	}
@@ -288,7 +237,6 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		export_map:           mem.new_flat_map_u64[GlobalSymbolId](init_edge_cap)
 		child_edges:          new_page_slab[SymbolChildEdge](false)
 		decl_arena:           new_symbol_decl_arena(total_syms + (total_syms >> 3))
-		name_arena:           new_symbol_name_arena(if total_syms < 1024 { 1024 } else { 65536 })
 		module_symbols:       []GlobalSymbolId{len: files.len}
 		resolved_imports:     resolved_imports.clone()
 		unmanaged_symbols:    true
@@ -359,11 +307,70 @@ pub fn (env &ProgramEnv) bound_file(fid mem.FileId) &binder.BoundFile {
 }
 
 @[inline]
-pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) &GlobalSymbolData {
+pub fn (env &ProgramEnv) atom_text(atom mem.AtomId) string {
+	if atom == mem.empty_atom_id || isnil(env.atoms) {
+		return ''
+	}
+	mut a := unsafe { env.atoms }
+	return a.text(atom)
+}
+
+@[inline]
+pub fn (env &ProgramEnv) get_symbol_compact(id GlobalSymbolId) &CompactGlobalSymbol {
 	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
 		return &env.symbols[0]
 	}
 	return &env.symbols[id]
+}
+
+@[inline]
+pub fn (env &ProgramEnv) symbol_flags(id GlobalSymbolId) binder.SymbolFlags {
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return 0
+	}
+	return env.symbols[id].flags
+}
+
+@[inline]
+pub fn (env &ProgramEnv) symbol_name(id GlobalSymbolId) string {
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return ''
+	}
+	return env.atom_text(env.symbols[id].name_atom)
+}
+
+@[inline]
+pub fn (env &ProgramEnv) symbol_decls(id GlobalSymbolId) []SymbolDecl {
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return unsafe { empty_symbol_decls }
+	}
+	cs := unsafe { &env.symbols[id] }
+	return env.decl_arena.get_span(cs.decl_start, cs.decl_len)
+}
+
+pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return GlobalSymbolData{}
+	}
+	cs := unsafe { &env.symbols[id] }
+	sname := env.atom_text(cs.name_atom)
+	return GlobalSymbolData{
+		id:            cs.id
+		flags:         cs.flags
+		name_atom:     cs.name_atom
+		name:          sname
+		value_file:    cs.value_file
+		value_decl:    cs.value_decl
+		declarations:  env.decl_arena.get_span(cs.decl_start, cs.decl_len)
+		first_member:  cs.first_member
+		last_member:   cs.last_member
+		first_export:  cs.first_export
+		last_export:   cs.last_export
+		parent:        cs.parent
+		export_symbol: cs.export_symbol
+		is_builtin:    cs.is_builtin
+		builtin_kind:  if cs.is_builtin { sname } else { '' }
+	}
 }
 
 @[inline]
@@ -574,24 +581,19 @@ fn strip_quotes(s string) string {
 	return s
 }
 
-fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom mem.AtomId, name string) GlobalSymbolId {
+fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom_in mem.AtomId, name string) GlobalSymbolId {
 	id := GlobalSymbolId(env.symbols.len)
-	mut eff_name := name
-	if eff_name.len > 0 {
-		if atom != mem.empty_atom_id && !isnil(env.atoms) {
-			mut a := unsafe { env.atoms }
-			eff_name = env.name_arena.intern_atom_name(atom, a.text(atom))
-		} else {
-			eff_name = env.name_arena.alloc_str(eff_name)
-		}
+	mut atom := atom_in
+	if atom == mem.empty_atom_id && name.len > 0 && !isnil(env.atoms) {
+		atom = env.intern_atom(name)
 	}
 	if env.unmanaged_symbols {
 		if env.symbols.len >= env.symbols.cap {
 			new_cap := if env.symbols.cap < 64 { 64 } else { env.symbols.cap * 2 }
-			next_ptr := mem.alloc_noscan_array[GlobalSymbolData](new_cap)
+			next_ptr := mem.alloc_noscan_array[CompactGlobalSymbol](new_cap)
 			if env.symbols.len > 0 && !isnil(env.symbols.data) {
 				unsafe {
-					C.memcpy(next_ptr, env.symbols.data, uint(env.symbols.len) * sizeof(GlobalSymbolData))
+					C.memcpy(next_ptr, env.symbols.data, uint(env.symbols.len) * sizeof(CompactGlobalSymbol))
 				}
 			}
 			if !isnil(env.symbols.data) {
@@ -602,7 +604,7 @@ fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom mem.A
 					data:         next_ptr
 					len:          env.symbols.len
 					cap:          new_cap
-					element_size: int(sizeof(GlobalSymbolData))
+					element_size: int(sizeof(CompactGlobalSymbol))
 					flags:        .noscan_data
 				}
 			}
@@ -613,7 +615,6 @@ fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom mem.A
 			p.id = id
 			p.flags = flags
 			p.name_atom = atom
-			p.name = eff_name
 		}
 		return id
 	}
@@ -621,18 +622,16 @@ fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom mem.A
 		unsafe {
 			env.symbols.len++
 			mut p := &env.symbols[id]
-			vmemset(p, 0, int(sizeof(GlobalSymbolData)))
+			vmemset(p, 0, int(sizeof(CompactGlobalSymbol)))
 			p.id = id
 			p.flags = flags
 			p.name_atom = atom
-			p.name = eff_name
 		}
 	} else {
-		env.symbols << GlobalSymbolData{
+		env.symbols << CompactGlobalSymbol{
 			id:        id
 			flags:     flags
 			name_atom: atom
-			name:      eff_name
 		}
 	}
 	return id
@@ -643,15 +642,8 @@ fn (mut env ProgramEnv) intern_atom(name string) mem.AtomId {
 	return a.intern(name)
 }
 
-struct AtomTextCacheEntry {
-mut:
-	atom mem.AtomId
-	text string
-}
-
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
-	mut atom_cache := [4096]AtomTextCacheEntry{}
 	// Pass 1: allocate global IDs for all file-local symbols and module symbols,
 	// and merge top-level script globals + ambient modules.
 	for f_idx in 0 .. env.bound_files.len {
@@ -670,32 +662,17 @@ fn (mut env ProgramEnv) merge_all_files() {
 			} else {
 				env.intern_atom(bf.symbol_name(lsym_id))
 			}
-			mut sname := ''
-			if satom != mem.empty_atom_id && !isnil(env.atoms) {
-				cidx := u32(satom) & 4095
-				if atom_cache[cidx].atom == satom {
-					sname = atom_cache[cidx].text
-				} else {
-					if existing := env.name_arena.by_atom.get(u64(satom)) {
-						sname = existing
-					} else {
-						mut a := unsafe { env.atoms }
-						sname = env.name_arena.intern_atom_name(satom, a.text(satom))
-					}
-					atom_cache[cidx] = AtomTextCacheEntry{
-						atom: satom
-						text: sname
-					}
-				}
-			}
-			mut decls := env.decl_arena.alloc_slice(lsym.declarations.len)
-			unsafe {
-				mut dst_ptr := &SymbolDecl(decls.data)
-				for i, dn in lsym.declarations {
-					dst_ptr[i] = SymbolDecl{
-						file_id:   fid
-						node:      dn
-						local_sym: lsym_id
+			d_start, d_len := env.decl_arena.alloc_span(lsym.declarations.len)
+			if d_len > 0 {
+				decls := env.decl_arena.get_span(d_start, d_len)
+				unsafe {
+					mut dst_ptr := &SymbolDecl(decls.data)
+					for i, dn in lsym.declarations {
+						dst_ptr[i] = SymbolDecl{
+							file_id:   fid
+							node:      dn
+							local_sym: lsym_id
+						}
 					}
 				}
 			}
@@ -707,23 +684,24 @@ fn (mut env ProgramEnv) merge_all_files() {
 					p.id = id
 					p.flags = lsym.flags
 					p.name_atom = satom
-					p.name = sname
 					if lsym.value_declaration != mem.nil_node_id {
 						p.value_file = fid
 						p.value_decl = lsym.value_declaration
 					}
-					p.declarations = decls
+					p.decl_start = d_start
+					p.decl_len = d_len
 				}
 				id
 			} else {
-				id := env.alloc_global_symbol(lsym.flags, satom, sname)
+				id := env.alloc_global_symbol(lsym.flags, satom, '')
 				unsafe {
 					mut p := &env.symbols[id]
 					if lsym.value_declaration != mem.nil_node_id {
 						p.value_file = fid
 						p.value_decl = lsym.value_declaration
 					}
-					p.declarations = decls
+					p.decl_start = d_start
+					p.decl_len = d_len
 				}
 				id
 			}
@@ -836,8 +814,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 					for g_name in ['global', binder.internal_symbol_name_global] {
 						glob_atom := env.intern_atom(g_name)
 						if g_sym := env.get_export(agid, glob_atom) {
-							g_node := if env.symbols[g_sym].declarations.len > 0 {
-								env.symbols[g_sym].declarations[0].node
+							g_decls := env.symbol_decls(g_sym)
+							g_node := if g_decls.len > 0 {
+								g_decls[0].node
 							} else {
 								mem.nil_node_id
 							}
@@ -1023,8 +1002,9 @@ fn (mut env ProgramEnv) merge_into_global_symbol(atom mem.AtomId, src_gid Global
 			return
 		}
 		env.merge_symbol_data(existing, src_gid, true)
-		if env.symbols[src_gid].declarations.len > 0 {
-			ls := env.symbols[src_gid].declarations[0].local_sym
+		src_decls := env.symbol_decls(src_gid)
+		if src_decls.len > 0 {
+			ls := src_decls[0].local_sym
 			if ls != mem.nil_symbol_id {
 				env.set_global_by_idx(f_idx, ls, existing)
 			}
@@ -1080,17 +1060,18 @@ fn (env &ProgramEnv) can_symbols_merge(a GlobalSymbolId, b GlobalSymbolId) bool 
 
 fn (mut env ProgramEnv) report_merge_conflict(src_gid GlobalSymbolId) {
 	sym := env.symbols[src_gid]
-	if sym.declarations.len == 0 {
+	decls := env.symbol_decls(src_gid)
+	if decls.len == 0 {
 		return
 	}
-	d0 := sym.declarations[0]
+	d0 := decls[0]
 	sf := env.source_file(d0.file_id)
 	if isnil(sf) {
 		return
 	}
 	r := binder.get_error_range_for_node(sf, d0.node)
 	env.merge_diagnostics << diag.new_diagnostic_by_code(sf.file_id, sf.file_name, r.pos,
-		r.end - r.pos, 2300, sym.name)
+		r.end - r.pos, 2300, env.atom_text(sym.name_atom))
 }
 
 fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId, is_global bool) {
@@ -1108,10 +1089,11 @@ fn (mut env ProgramEnv) merge_symbol_data_ex(dst GlobalSymbolId, src GlobalSymbo
 		env.symbols[dst].value_file = env.symbols[src].value_file
 		env.symbols[dst].value_decl = env.symbols[src].value_decl
 	}
-	src_decls := env.symbols[src].declarations
+	src_decls := env.decl_arena.get_span(env.symbols[src].decl_start, env.symbols[src].decl_len)
 	if src_decls.len > 0 {
-		old_dst := env.symbols[dst].declarations
-		mut merged := env.decl_arena.alloc_slice(old_dst.len + src_decls.len)
+		old_dst := env.decl_arena.get_span(env.symbols[dst].decl_start, env.symbols[dst].decl_len)
+		m_start, m_len := env.decl_arena.alloc_span(old_dst.len + src_decls.len)
+		merged := env.decl_arena.get_span(m_start, m_len)
 		prepend := prepend_aug_overloads && (dst_flags & (binder.sym_function | binder.sym_method)) != 0
 			&& (src_flags & (binder.sym_function | binder.sym_method)) != 0
 		unsafe {
@@ -1127,7 +1109,8 @@ fn (mut env ProgramEnv) merge_symbol_data_ex(dst GlobalSymbolId, src GlobalSymbo
 				C.memcpy(&SymbolDecl(merged.data) + old_dst.len, src_decls.data, uint(src_decls.len) * sizeof(SymbolDecl))
 			}
 		}
-		env.symbols[dst].declarations = merged
+		env.symbols[dst].decl_start = m_start
+		env.symbols[dst].decl_len = m_len
 		for d in src_decls {
 			f_idx := env.file_index(d.file_id)
 			if d.local_sym != mem.nil_symbol_id {
@@ -1196,10 +1179,11 @@ fn (mut env ProgramEnv) follow_reexport_alias(sym_id GlobalSymbolId) GlobalSymbo
 		if cur == nil_global_symbol_id || (env.symbols[cur].flags & binder.sym_alias) == 0 {
 			return cur
 		}
-		if env.symbols[cur].declarations.len == 0 {
+		decls := env.symbol_decls(cur)
+		if decls.len == 0 {
 			return cur
 		}
-		d := env.symbols[cur].declarations[0]
+		d := decls[0]
 		sf := env.source_file(d.file_id)
 		if isnil(sf) {
 			return cur
@@ -1305,7 +1289,7 @@ fn (mut env ProgramEnv) lookup_module_export_for_merge(mod_gid GlobalSymbolId, e
 	if exp := env.get_export(mod_gid, atom) {
 		return env.follow_reexport_alias(exp)
 	}
-	for d in env.symbols[mod_gid].declarations {
+	for d in env.symbol_decls(mod_gid) {
 		sf := env.source_file(d.file_id)
 		if isnil(sf) {
 			continue
@@ -1364,7 +1348,6 @@ fn (mut env ProgramEnv) register_builtin_globals() {
 		if gt_atom !in env.globals {
 			gid := env.alloc_global_symbol(binder.sym_block_scoped_variable, gt_atom, 'globalThis')
 			env.symbols[gid].is_builtin = true
-			env.symbols[gid].builtin_kind = 'globalThis'
 			env.globals[gt_atom] = gid
 		}
 		return
@@ -1453,7 +1436,6 @@ fn (mut env ProgramEnv) register_builtin_globals() {
 		}
 		gid := env.alloc_global_symbol(flags, atom, name)
 		env.symbols[gid].is_builtin = true
-		env.symbols[gid].builtin_kind = name
 		env.globals[atom] = gid
 	}
 }
@@ -1548,7 +1530,6 @@ pub fn (mut env ProgramEnv) free() {
 	env.export_map.free()
 	env.child_edges.free()
 	env.decl_arena.free()
-	env.name_arena.free()
 	if !isnil(env.local_to_global_flat) {
 		mem.free_noscan(env.local_to_global_flat)
 		env.local_to_global_flat = unsafe { nil }
@@ -1562,7 +1543,7 @@ pub fn (mut env ProgramEnv) free() {
 			if !isnil(env.symbols.data) {
 				mem.free_noscan(env.symbols.data)
 			}
-			env.symbols = []GlobalSymbolData{}
+			env.symbols = []CompactGlobalSymbol{}
 		} else {
 			env.symbols.free()
 		}

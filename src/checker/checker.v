@@ -12,10 +12,128 @@ pub const max_tail_recursion_depth = 1000
 pub const max_instantiation_count = 100000
 pub const max_union_size = 100000
 
-struct AliasInstEntry {
-	sym_id GlobalSymbolId
-	args   []mem.TypeId
-	result mem.TypeId
+struct GuardMapU64[V] {
+mut:
+	keys [64]u64
+	vals [64]V
+	len  int
+	over mem.FlatMapU64[V]
+}
+
+@[inline]
+fn (g &GuardMapU64[V]) get(key u64) ?V {
+	for i := g.len - 1; i >= 0; i-- {
+		if g.keys[i] == key {
+			return g.vals[i]
+		}
+	}
+	if g.over.count() > 0 {
+		return g.over.get(key)
+	}
+	return none
+}
+
+@[inline]
+fn (g &GuardMapU64[V]) get_or_default(key u64, def V) V {
+	for i := g.len - 1; i >= 0; i-- {
+		if g.keys[i] == key {
+			return g.vals[i]
+		}
+	}
+	if g.over.count() > 0 {
+		return g.over.get_or_default(key, def)
+	}
+	return def
+}
+
+@[inline]
+fn (g &GuardMapU64[V]) contains(key u64) bool {
+	for i := g.len - 1; i >= 0; i-- {
+		if g.keys[i] == key {
+			return true
+		}
+	}
+	if g.over.count() > 0 {
+		return g.over.contains(key)
+	}
+	return false
+}
+
+@[inline]
+fn (mut g GuardMapU64[V]) set(key u64, val V) {
+	for i := g.len - 1; i >= 0; i-- {
+		if g.keys[i] == key {
+			g.vals[i] = val
+			return
+		}
+	}
+	if g.over.count() > 0 && g.over.contains(key) {
+		g.over.set(key, val)
+		return
+	}
+	if g.len < 64 {
+		g.keys[g.len] = key
+		g.vals[g.len] = val
+		g.len++
+		return
+	}
+	g.over.set(key, val)
+}
+
+@[inline]
+fn (mut g GuardMapU64[V]) delete(key u64) bool {
+	for i := g.len - 1; i >= 0; i-- {
+		if g.keys[i] == key {
+			last := g.len - 1
+			if i != last {
+				g.keys[i] = g.keys[last]
+				g.vals[i] = g.vals[last]
+			}
+			g.len = last
+			return true
+		}
+	}
+	if g.over.count() > 0 && g.over.delete(key) {
+		if g.over.count() == 0 {
+			g.over.clear()
+		}
+		return true
+	}
+	return false
+}
+
+@[inline]
+fn (g &GuardMapU64[V]) count() int {
+	return g.len + g.over.count()
+}
+
+@[inline]
+fn (mut g GuardMapU64[V]) clear() {
+	g.len = 0
+	if g.over.count() > 0 {
+		g.over.clear()
+	}
+}
+
+fn (mut g GuardMapU64[V]) free() {
+	g.over.free()
+	g.len = 0
+}
+
+struct ActiveAliasFrame {
+	key       u64
+	sym_id    GlobalSymbolId
+	arg_start u32
+	arg_len   u16
+	result    mem.TypeId
+}
+
+@[inline]
+fn fm64_del_reset[V](mut m mem.FlatMapU64[V], k u64) {
+	m.delete(k)
+	if m.count() == 0 {
+		m.clear()
+	}
 }
 
 struct FlowRefCacheEntry {
@@ -86,28 +204,29 @@ pub mut:
 	diagnostics                []diag.Diagnostic
 	file_diagnostics           []diag.Diagnostic
 	node_types                 map[u64]mem.TypeId
+	fast_node_types            mem.FlatMapU64[mem.TypeId]
 	symbol_links               mem.FlatMapU64[SymbolLinks]
 	node_checks                mem.FlatMapU64[NodeCheckFlags]
-	contextual_type_stack      mem.FlatMapU64[mem.TypeId]
-	resolving_symbols          mem.FlatMapU64[u8]
-	active_class_ctors         mem.FlatMapU64[mem.TypeId]
-	resolving_declared_symbols mem.FlatMapU64[u8]
-	resolving_members          mem.FlatMapU64[u8]
+	contextual_type_stack      GuardMapU64[mem.TypeId]
+	resolving_symbols          GuardMapU64[u8]
+	active_class_ctors         GuardMapU64[mem.TypeId]
+	resolving_declared_symbols GuardMapU64[u8]
+	resolving_members          GuardMapU64[u8]
 	resolving_tr_props         [8]ResolvingTrPropSlot
 	resolving_tr_props_len     int
 	retried_incomplete_members mem.FlatMapU64[u8]
-	resolving_type_nodes       mem.FlatMapU64[u8]
-	resolving_mapped_types     mem.FlatMapU64[u8]
+	resolving_type_nodes       GuardMapU64[u8]
+	resolving_mapped_types     GuardMapU64[u8]
 	evaluated_mapped_types     mem.FlatMapU64[mem.TypeId]
 	base_constraint_cache      mem.FlatMapU64[mem.TypeId]
-	resolving_base_con         mem.FlatMapU64[u8]
+	resolving_base_con         GuardMapU64[u8]
 	instantiation_cache        mem.FlatMapU64[mem.TypeId]
 	sig_inst_cache             mem.FlatMapU64[mem.SignatureId]
 	object_has_tp_cache        mem.FlatMapU64[u8]
 	object_free_tp_cache       mem.FlatMapU64[u8]
-	active_instantiations      mem.FlatMapU64[mem.TypeId]
-	active_sig_insts           mem.FlatMapU64[mem.SignatureId]
-	active_sig_inst_ids        mem.FlatMapU64[u8]
+	active_instantiations      GuardMapU64[mem.TypeId]
+	active_sig_insts           GuardMapU64[mem.SignatureId]
+	active_sig_inst_ids        GuardMapU64[u8]
 	mapped_eval_depth          int
 	iterated_type_depth        int
 	in_free_vars_check         bool
@@ -116,7 +235,8 @@ pub mut:
 	collected_yields           []mem.TypeId
 	active_call_cache          &CallArgCache = unsafe { nil }
 	alias_targets              mem.FlatMapU64[mem.TypeId]
-	active_alias_insts         map[u64][]AliasInstEntry
+	active_alias_frames        []ActiveAliasFrame
+	active_alias_args          []mem.TypeId
 	this_types                 mem.FlatMapU64[mem.TypeId]
 	global_this_type           mem.TypeId
 	jsx_ns_cache               mem.FlatMapU64[u32]
@@ -132,14 +252,14 @@ pub mut:
 	optional_types             mem.FlatMapU64[mem.TypeId]
 	lazy_props                 []PropertyInfo
 	lazy_prop_map              mem.FlatMapU64[u32]
-	resolving_lazy_props       mem.FlatMapU64[u8]
+	resolving_lazy_props       GuardMapU64[u8]
 	in_progress_props          map[mem.TypeId][]PropertyInfo
 	in_progress_ctors          map[mem.TypeId][]mem.SignatureId
-	active_flow_refs           mem.FlatMapU64[u8]
-	active_flow_calls          mem.FlatMapU64[u8]
-	active_flow_assigns        mem.FlatMapU64[u8]
+	active_flow_refs           GuardMapU64[u8]
+	active_flow_calls          GuardMapU64[u8]
+	active_flow_assigns        GuardMapU64[u8]
 	narrow_alias_depth         int
-	active_call_exprs          mem.FlatMapU64[u8]
+	active_call_exprs          GuardMapU64[u8]
 	flow_ref_cache             mem.FlatMapU64[FlowRefCacheEntry]
 	flow_assign_cache          mem.FlatMapU64[mem.TypeId]
 	flow_state_map             mem.FlatMapU64[u32]
@@ -154,25 +274,28 @@ pub mut:
 	var_marker_other           mem.TypeId
 	flow_depth                 int
 	in_return_expr             bool
-	inferring_return_syms      mem.FlatMapU64[mem.NodeId]
+	inferring_return_syms      GuardMapU64[mem.NodeId]
 	cyclic_return_hit          mem.FlatMapU64[u8]
 	active_fn_expr_nodes       []u64
 	cyclic_fn_expr_hit         mem.FlatMapU64[u8]
 	tp_seen_scratch            mem.FlatMapU64[u8]
+	union_seen_scratch         mem.FlatMapU64[u8]
 	infer_seen_scratch         mem.FlatMapU64[u8]
 	flow_seen_scratch          mem.FlatMapU64[u8]
 	reassigned_flow_file       int = -1
 	reassigned_flow_syms       mem.FlatMapU64[u64]
 	flow_visited_pool          [8]mem.FlatMapU64[mem.TypeId]
-	rel_scratch_pool           [8]RelationState
+	rel_scratch_pool           [16]RelationState
 	rel_scratch_used           int
+	inf_ctx_pool               [16]InferenceContext
+	inf_ctx_used               int
 	rel_write_count            u64
 	instantiation_depth        int
 	alias_expand_depth         int
 	sig_rel_depth              int
 	sig_cycle_hit              bool
 	infer_depth                int
-	active_sig_rels            mem.FlatMapU64[u8]
+	active_sig_rels            GuardMapU64[u8]
 	sig_rel_cache              mem.FlatMapU64[u8]
 	resolved_call_sigs         mem.FlatMapU64[mem.SignatureId]
 	jsx_member_types           mem.FlatMapU64[mem.TypeId]
@@ -186,6 +309,16 @@ pub mut:
 	expanded_alias_cache       mem.FlatMapU64[mem.TypeId]
 	base_rel_miss_cache        mem.FlatMapU64[u8]
 	no_empty_single_base       mem.FlatMapU64[u8]
+	active_alias_resolving     GuardMapU64[u8]
+	index_type_l1              mem.FlatMapU64[mem.TypeId]
+	indexed_access_l1          mem.FlatMapU64[mem.TypeId]
+	jsx_atom                   mem.AtomId
+	export_eq_atom             mem.AtomId
+	global_this_atom           mem.AtomId
+	array_atom                 mem.AtomId
+	readonly_array_atom        mem.AtomId
+	no_infer_atom              mem.AtomId
+	arg_atoms                  [8]mem.AtomId
 	object_prop_ready          bool
 	owns_store                 bool
 	current_inst_count         int
@@ -213,11 +346,12 @@ pub mut:
 	this_types          &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
 	alias_targets       &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
 	builtin_type_params &u64 = unsafe { nil } // atomic packed (start << 32) | len per GlobalSymbolId
+	resolved_aliases    &u64 = unsafe { nil } // atomic GlobalSymbolId per GlobalSymbolId
 }
 
 pub fn new_shared_symbol_cache(num_symbols int) &SharedSymbolCache {
 	n := if num_symbols < 16 { 16 } else { num_symbols + 1 }
-	buf := mem.alloc_noscan_array[u64](n * 5)
+	buf := mem.alloc_noscan_array[u64](n * 6)
 	return &SharedSymbolCache{
 		len:                 n
 		buf:                 buf
@@ -226,6 +360,7 @@ pub fn new_shared_symbol_cache(num_symbols int) &SharedSymbolCache {
 		this_types:          unsafe { buf + n * 2 }
 		alias_targets:       unsafe { buf + n * 3 }
 		builtin_type_params: unsafe { buf + n * 4 }
+		resolved_aliases:    unsafe { buf + n * 5 }
 	}
 }
 
@@ -238,6 +373,7 @@ pub fn (mut s SharedSymbolCache) free() {
 		s.this_types = unsafe { nil }
 		s.alias_targets = unsafe { nil }
 		s.builtin_type_params = unsafe { nil }
+		s.resolved_aliases = unsafe { nil }
 	}
 }
 
@@ -277,15 +413,36 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			rels[i] = new_relation_cache(false)
 		}
 	}
+	mut atoms := unsafe { env.atoms }
 	return &Checker{
-		worker_id:        worker_id
-		env:              unsafe { env }
-		cancel:           unsafe { cancel }
-		store:            eff_store
-		owns_store:       isnil(store)
-		relations:        rels
-		rules:            new_shared_rules(mode, alone)
-		shared_sym_types: unsafe { shared_syms }
+		worker_id:           worker_id
+		env:                 unsafe { env }
+		cancel:              unsafe { cancel }
+		store:               eff_store
+		owns_store:          isnil(store)
+		relations:           rels
+		rules:               new_shared_rules(mode, alone)
+		shared_sym_types:    unsafe { shared_syms }
+		jsx_atom:            if !isnil(atoms) { atoms.intern('JSX') } else { mem.empty_atom_id }
+		export_eq_atom:      if !isnil(atoms) { atoms.intern('export=') } else { mem.empty_atom_id }
+		global_this_atom:    if !isnil(atoms) {
+			atoms.intern('globalThis')
+		} else {
+			mem.empty_atom_id
+		}
+		array_atom:          if !isnil(atoms) { atoms.intern('Array') } else { mem.empty_atom_id }
+		readonly_array_atom: if !isnil(atoms) {
+			atoms.intern('ReadonlyArray')
+		} else {
+			mem.empty_atom_id
+		}
+		no_infer_atom:       if !isnil(atoms) { atoms.intern('NoInfer') } else { mem.empty_atom_id }
+		arg_atoms:           if !isnil(atoms) {
+			[atoms.intern('a0'), atoms.intern('a1'), atoms.intern('a2'), atoms.intern('a3'),
+				atoms.intern('a4'), atoms.intern('a5'), atoms.intern('a6'), atoms.intern('a7')]!
+		} else {
+			[8]mem.AtomId{}
+		}
 	}
 }
 
@@ -301,6 +458,7 @@ pub fn (mut c Checker) free() {
 	unsafe {
 		c.node_types.free()
 	}
+	c.fast_node_types.free()
 	c.symbol_links.free()
 	c.node_checks.free()
 	c.contextual_type_stack.free()
@@ -353,6 +511,7 @@ pub fn (mut c Checker) free() {
 	c.cyclic_return_hit.free()
 	c.cyclic_fn_expr_hit.free()
 	c.tp_seen_scratch.free()
+	c.union_seen_scratch.free()
 	c.infer_seen_scratch.free()
 	c.flow_seen_scratch.free()
 	c.reassigned_flow_syms.free()
@@ -364,6 +523,9 @@ pub fn (mut c Checker) free() {
 	c.expanded_alias_cache.free()
 	c.base_rel_miss_cache.free()
 	c.no_empty_single_base.free()
+	c.active_alias_resolving.free()
+	c.index_type_l1.free()
+	c.indexed_access_l1.free()
 	for i in 0 .. c.flow_visited_pool.len {
 		c.flow_visited_pool[i].free()
 	}
@@ -375,8 +537,12 @@ pub fn (mut c Checker) free() {
 		}
 		c.rel_scratch_pool[i].maybe_set.free()
 	}
+	for i in 0 .. c.inf_ctx_pool.len {
+		c.inf_ctx_pool[i].free()
+	}
 	unsafe {
-		c.active_alias_insts.free()
+		c.active_alias_frames.free()
+		c.active_alias_args.free()
 		c.in_progress_props.free()
 		c.in_progress_ctors.free()
 	}
@@ -502,6 +668,11 @@ fn (c &Checker) atom_text(atom mem.AtomId) string {
 		text: txt
 	}
 	return txt
+}
+
+@[inline]
+fn (c &Checker) symbol_name(sym_id GlobalSymbolId) string {
+	return c.atom_text(c.env.get_symbol_compact(sym_id).name_atom)
 }
 
 @[inline]

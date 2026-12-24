@@ -110,6 +110,7 @@ mut:
 	error_node_override  mem.NodeId
 	in_signature         bool
 	skip_weak_and_excess bool
+	union_split_depth    u8
 }
 
 @[inline]
@@ -130,7 +131,7 @@ fn (mut s RelationState) push_maybe_key(k u64) {
 	s.maybe_keys << k
 	if s.maybe_set.count() > 0 {
 		s.maybe_set.set(k, 1)
-	} else if s.maybe_keys.len > 24 {
+	} else if s.maybe_keys.len > 48 {
 		for mk in s.maybe_keys {
 			s.maybe_set.set(mk, 1)
 		}
@@ -158,15 +159,19 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.error_node_override = mem.nil_node_id
 	s.in_signature = false
 	s.skip_weak_and_excess = false
+	s.union_split_depth = 0
 }
 
 fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, mut c Checker, cache_idx int) {
 	can_cache := mark_succeeded && !s.hit_limit && s.depth <= 12
 		&& c.rel_write_count < max_relation_cache_entries
+	if maybe_start == 0 && s.maybe_set.count() > 0 {
+		s.maybe_set.clear()
+	}
 	for i := maybe_start; i < s.maybe_keys.len; i++ {
 		mk := s.maybe_keys[i]
-		if s.maybe_set.count() > 0 {
-			s.maybe_set.delete(mk)
+		if maybe_start > 0 && s.maybe_set.count() > 0 {
+			fm64_del_reset(mut s.maybe_set, mk)
 		}
 		if can_cache && c.rel_write_count < max_relation_cache_entries {
 			ms := mem.TypeId(u32(mk >> 32))
@@ -206,11 +211,8 @@ fn (c &Checker) recursion_identity_target(ty mem.TypeId) mem.TypeId {
 	return cur
 }
 
-fn (c &Checker) recursion_identity_from_target(t mem.TypeId) u64 {
-	if t == mem.nil_type_id {
-		return 0
-	}
-	d := c.store.get(t)
+@[inline]
+fn recursion_identity_from_data(d &TypeData) u64 {
 	if (d.flags & tf_object) != 0 && (d.object_flags & (of_object_literal | of_array_literal)) == 0 {
 		if d.symbol != nil_global_symbol_id && (d.object_flags & of_anonymous) == 0 {
 			return (u64(1) << 56) | u64(d.symbol)
@@ -228,9 +230,22 @@ fn (c &Checker) recursion_identity_from_target(t mem.TypeId) u64 {
 	return 0
 }
 
+fn (c &Checker) recursion_identity_from_target(t mem.TypeId) u64 {
+	if t == mem.nil_type_id {
+		return 0
+	}
+	return recursion_identity_from_data(c.store.get(t))
+}
+
+@[inline]
 fn (c &Checker) has_matching_recursion_identity(ty mem.TypeId, identity u64) bool {
-	if identity == 0 {
+	if identity == 0 || ty == mem.nil_type_id {
 		return false
+	}
+	d0 := c.store.get(ty)
+	if (d0.flags & (tf_indexed_access | tf_intersection)) == 0
+		&& (d0.object_flags & of_mapped) == 0 {
+		return recursion_identity_from_data(d0) == identity
 	}
 	target := c.recursion_identity_target(ty)
 	if target == mem.nil_type_id {
@@ -245,7 +260,7 @@ fn (c &Checker) has_matching_recursion_identity(ty mem.TypeId, identity u64) boo
 		}
 		return false
 	}
-	return c.recursion_identity_from_target(target) == identity
+	return recursion_identity_from_data(d) == identity
 }
 
 fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, max_depth int) bool {
@@ -332,7 +347,7 @@ pub fn (mut c Checker) check_type_assignable_to(source mem.TypeId, target mem.Ty
 }
 
 pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, target mem.TypeId, error_node mem.NodeId, code u32) bool {
-	if source == target || c.rel_scratch_used >= 12 {
+	if source == target || c.rel_scratch_used >= 16 {
 		return true
 	}
 	mut fast_res := Ternary.false_
@@ -506,7 +521,7 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	if source == mem.nil_type_id || target == mem.nil_type_id {
 		return true
 	}
-	if source == target || c.rel_scratch_used >= 12 {
+	if source == target || c.rel_scratch_used >= 16 {
 		return true
 	}
 	mut fast_res := Ternary.false_
@@ -642,7 +657,7 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	}
 	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
 		&& c.store.get(td.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol(c.store.get(td.type0).symbol).name == 'NoInfer' {
+		&& c.env.get_symbol_compact(c.store.get(td.type0).symbol).name_atom == c.no_infer_atom {
 		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
 	}
 	sf := sd.flags
@@ -1028,24 +1043,48 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		state.error_tgt_ty = saved_tgt
 		state.error_prop_atom = saved_atom
 		state.error_args = saved_args
-		if (sf & tf_object) != 0 && !state.in_signature && state.depth < 8 && td.scalar1 <= 128
+		if (sf & tf_object) != 0 && !state.in_signature && state.depth < 8
+			&& state.union_split_depth < 2 && td.scalar1 <= 128
 			&& (sd.object_flags & (of_anonymous | of_object_literal)) != 0 {
 			sm := c.resolve_structured_type_members(source)
 			if sm.props_len > 0 && sm.props_len <= 24 && sm.call_sigs_len == 0 && sm.ctor_sigs_len == 0 {
-				src_props := c.store.prop_slice(sm.props_start, sm.props_len)
-				for pi, sp in src_props {
+				mut vprops := [24]PropertyInfo{}
+				np := int(sm.props_len)
+				for pi in 0 .. np {
+					vprops[pi] = c.store.prop_at(sm.props_start + u32(pi))
+				}
+				state.union_split_depth++
+				for pi in 0 .. np {
+					sp := vprops[pi]
 					sp_d := c.store.get(sp.prop_type)
 					if (sp_d.flags & tf_union) != 0 && sp_d.scalar1 >= 2 && sp_d.scalar1 <= 16 {
 						mut all_variants_ok := true
 						mut variant_res := Ternary.true_
+						ix_slice := if sm.indices_len > 0 {
+							c.store.index_slice(sm.indices_start, sm.indices_len)
+						} else {
+							[]IndexInfo{}
+						}
+						orig_p := vprops[pi]
 						for vi in 0 .. sp_d.scalar1 {
 							um := c.store.type_list_at(sp_d.scalar0 + vi)
-							mut vprops := src_props.clone()
 							vprops[pi].prop_type = um
 							vprops[pi].write_type = um
-							sub_src := c.create_anonymous_object_type(vprops, []mem.SignatureId{},
-								[]mem.SignatureId{}, c.store.index_slice(sm.indices_start, sm.indices_len),
-								sd.object_flags)
+							sub_src := c.store.alloc_raw_type(TypeData{
+								flags:        tf_object
+								object_flags: sd.object_flags
+								kind:         .object
+							})
+							unsafe {
+								ix_ptr := if ix_slice.len > 0 {
+									&ix_slice[0]
+								} else {
+									&IndexInfo(nil)
+								}
+								c.store.publish_members_raw(sub_src, &vprops[0], np,
+									&mem.SignatureId(nil), 0, &mem.SignatureId(nil), 0, ix_ptr,
+									ix_slice.len)
+							}
 							vr := c.relate_types(sub_src, target, mut state)
 							if vr == .false_ {
 								all_variants_ok = false
@@ -1055,7 +1094,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 								variant_res = .maybe
 							}
 						}
+						vprops[pi] = orig_p
 						if all_variants_ok {
+							state.union_split_depth--
 							state.error_code = saved_code
 							state.error_src_ty = saved_src
 							state.error_tgt_ty = saved_tgt
@@ -1071,6 +1112,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 						break
 					}
 				}
+				state.union_split_depth--
 			}
 		}
 		if sd.kind == .type_parameter || sd.kind == .indexed_access {
@@ -1183,7 +1225,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				return .true_
 			}
 			if sd.symbol != nil_global_symbol_id && td.symbol != nil_global_symbol_id
-				&& c.env.get_symbol(sd.symbol).parent == td.symbol {
+				&& c.env.get_symbol_compact(sd.symbol).parent == td.symbol {
 				return .true_
 			}
 		}
@@ -1631,13 +1673,13 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 	if decl_d.kind != .interface || decl_d.symbol == nil_global_symbol_id {
 		return none
 	}
-	sym := c.env.get_symbol(decl_d.symbol)
-	if sym.declarations.len == 0 {
+	sym := c.env.get_symbol_compact(decl_d.symbol)
+	if sym.decl_len == 0 {
 		c.base_rel_miss_cache.set(miss_key, 1)
 		return none
 	}
-	mut map_tps := []mem.TypeId{}
-	mut map_args := []mem.TypeId{}
+	mut mapper := nil_mapper_id
+	cur_this := c.get_this_type_if_present(cur_decl) or { mem.nil_type_id }
 	if cd.kind == .type_reference && cd.scalar1 > 0 {
 		tp_list := c.get_type_parameters_of_type(cur_decl)
 		if tp_list.len > 0 {
@@ -1647,21 +1689,40 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 			} else {
 				raw_args
 			})
-			map_tps = tp_list.clone()
-			map_args = eff_args.clone()
+			if cur_this == mem.nil_type_id {
+				mapper = c.store.create_type_mapper(tp_list, eff_args)
+			} else if tp_list.len <= 7 {
+				mut tps_buf := [8]mem.TypeId{}
+				mut args_buf := [8]mem.TypeId{}
+				for idx in 0 .. tp_list.len {
+					tps_buf[idx] = tp_list[idx]
+					args_buf[idx] = if idx < eff_args.len { eff_args[idx] } else { mem.nil_type_id }
+				}
+				tps_buf[tp_list.len] = cur_this
+				args_buf[tp_list.len] = orig_source
+				n_map := tp_list.len + 1
+				mapper = c.store.create_type_mapper(tps_buf[..n_map], args_buf[..n_map])
+			} else {
+				mut map_tps := []mem.TypeId{cap: tp_list.len + 1}
+				mut map_args := []mem.TypeId{cap: tp_list.len + 1}
+				map_tps << tp_list
+				map_args << eff_args
+				map_tps << cur_this
+				map_args << orig_source
+				mapper = c.store.create_type_mapper(map_tps, map_args)
+			}
+		} else if cur_this != mem.nil_type_id {
+			tps_buf := [cur_this]
+			args_buf := [orig_source]
+			mapper = c.store.create_type_mapper(tps_buf[..], args_buf[..])
 		}
-	}
-	if cur_this := c.get_this_type_if_present(cur_decl) {
-		map_tps << cur_this
-		map_args << orig_source
-	}
-	mapper := if map_tps.len > 0 {
-		c.store.create_type_mapper(map_tps, map_args)
-	} else {
-		nil_mapper_id
+	} else if cur_this != mem.nil_type_id {
+		tps_buf := [cur_this]
+		args_buf := [orig_source]
+		mapper = c.store.create_type_mapper(tps_buf[..], args_buf[..])
 	}
 	mut bases := []mem.TypeId{}
-	for d in sym.declarations {
+	for d in c.env.decl_arena.get_span(sym.decl_start, sym.decl_len) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
 			tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
@@ -2105,13 +2166,11 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	td := c.store.get(target)
 	// Unwrap transparent NoInfer<T> wrapper during type relations
 	if sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
-		&& c.store.get(sd.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol(c.store.get(sd.type0).symbol).name == 'NoInfer' {
+		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0 {
 		return c.relate_types(c.store.type_list_at(sd.scalar0), target, mut state)
 	}
 	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
-		&& c.store.get(td.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol(c.store.get(td.type0).symbol).name == 'NoInfer' {
+		&& (c.store.get(td.type0).object_flags & of_noinfer) != 0 {
 		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
 	}
 	tm := c.resolve_structured_type_members(target)
@@ -2624,7 +2683,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 			inst := c.instantiate_signature(source_id, mapper)
 			eff_ssig = *c.store.get_sig(inst)
 		} else if tsig.type_params_len == 0 {
-			mut s_ctx := c.create_inference_context(s_tp)
+			mut s_ctx := c.acquire_inference_context(s_tp)
 			np := if ssig.params_len < tsig.params_len {
 				ssig.params_len
 			} else {
@@ -2650,8 +2709,11 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 				}
 			}
 			inferred := c.get_inferred_types(mut s_ctx)
-			s_ctx.free()
+			c.release_inference_context(mut s_ctx)
 			mapper := c.store.create_type_mapper(s_tp, inferred)
+			unsafe {
+				inferred.free()
+			}
 			inst := c.instantiate_signature(source_id, mapper)
 			eff_ssig = *c.store.get_sig(inst)
 		} else {

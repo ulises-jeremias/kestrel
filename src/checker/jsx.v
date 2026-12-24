@@ -286,11 +286,14 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		if sfc_has_tp && sfc_sig_id != mem.nil_signature_id {
 			sig := c.store.get_sig(sfc_sig_id)
 			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-			mut inf_ctx := c.create_inference_context(tp_list)
+			mut inf_ctx := c.acquire_inference_context(tp_list)
 			c.infer_types(mut inf_ctx, provided_obj, props_type, false, 0)
 			inferred := c.get_inferred_types(mut inf_ctx)
-			inf_ctx.free()
+			c.release_inference_context(mut inf_ctx)
 			mapper := c.store.create_type_mapper(tp_list, inferred)
+			unsafe {
+				inferred.free()
+			}
 			inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
 			isig := c.store.get_sig(inst_sig)
 			if isig.params_len > 0 {
