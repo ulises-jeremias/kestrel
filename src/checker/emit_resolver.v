@@ -219,10 +219,11 @@ pub fn (r &CheckerEmitResolver) get_constant_value(node mem.NodeId) emit.Constan
 		if (d.flags & tf_enum_literal) != 0 && d.type0 != mem.nil_type_id {
 			base := c.store.get(d.type0)
 			if (base.flags & tf_number_literal) != 0 {
+				nv := base.f64_val()
 				cv = emit.ConstantValue{
 					kind:    .number_val
-					num_val: base.num_val
-					raw:     scanner.js_number_to_string(base.num_val)
+					num_val: nv
+					raw:     scanner.js_number_to_string(nv)
 				}
 			} else if (base.flags & tf_string_literal) != 0 {
 				txt := c.atom_text(mem.AtomId(base.scalar0))
@@ -291,10 +292,11 @@ pub fn (r &CheckerEmitResolver) get_enum_member_value(node mem.NodeId) emit.Cons
 			if (d.flags & tf_enum_literal) != 0 && d.type0 != mem.nil_type_id {
 				base := c.store.get(d.type0)
 				if (base.flags & tf_number_literal) != 0 {
+					nv := base.f64_val()
 					cv = emit.ConstantValue{
 						kind:    .number_val
-						num_val: base.num_val
-						raw:     scanner.js_number_to_string(base.num_val)
+						num_val: nv
+						raw:     scanner.js_number_to_string(nv)
 					}
 				} else if (base.flags & tf_string_literal) != 0 {
 					txt := c.atom_text(mem.AtomId(base.scalar0))
@@ -478,7 +480,7 @@ pub fn (r &CheckerEmitResolver) create_type_of_declaration(mut ctx emit.EmitCont
 		}
 	} else if sf.kind(decl) == .get_accessor {
 		sig := c.get_signature_from_declaration(decl)
-		ret_ty := c.store.get_sig(sig).resolved_ret_type
+		ret_ty := c.get_sig_ret_type(sig)
 		if ret_ty != mem.nil_type_id {
 			ty = ret_ty
 		}
@@ -501,7 +503,7 @@ pub fn (r &CheckerEmitResolver) create_return_type_of_signature(mut ctx emit.Emi
 	mut c := unsafe { r.checker }
 	prev_sf, prev_bf, prev_idx := c.enter_file(r.file_id)
 	sig := c.get_signature_from_declaration(sig_decl)
-	ret_ty := c.store.get_sig(sig).resolved_ret_type
+	ret_ty := c.get_sig_ret_type(sig)
 	node := r.type_to_ast_node(mut ctx, ret_ty, 0)
 	c.restore_file(prev_sf, prev_bf, prev_idx)
 	return node
@@ -566,7 +568,7 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 					f.new_literal_type_node(lit)
 				}
 				.number {
-					lit := f.new_numeric_literal(scanner.js_number_to_string(d.num_val))
+					lit := f.new_numeric_literal(scanner.js_number_to_string(d.f64_val()))
 					f.new_literal_type_node(lit)
 				}
 				.boolean {
@@ -604,7 +606,7 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 			return f.new_verbatim_node(c.type_to_string(ty))
 		}
 		.tuple {
-			elems := c.store.tuple_elem_slice(d.scalar4, d.scalar1)
+			elems := c.store.tuple_elem_slice(d.scalar0, d.scalar1)
 			mut nodes := []mem.NodeId{cap: elems.len}
 			for e in elems {
 				nodes << r.type_to_ast_node(mut ctx, e.element_type, depth + 1)
@@ -654,7 +656,9 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 		.object {
 			rm := c.resolve_structured_type_members(ty)
 			if rm.call_sigs_len > 0 && rm.props_len == 0 {
-				sig := c.store.get_sig(c.store.sig_list_at(rm.call_sigs_start))
+				mut mc := unsafe { r.checker }
+				msid := mc.materialize_signature(c.store.sig_list_at(rm.call_sigs_start))
+				sig := c.store.get_sig(msid)
 				params := c.store.sig_param_slice(sig.params_start, sig.params_len)
 				mut pnodes := []mem.NodeId{cap: params.len}
 				for i, p in params {
@@ -684,7 +688,7 @@ fn (r &CheckerEmitResolver) type_to_ast_node(mut ctx emit.EmitContext, ty mem.Ty
 			mut p_sigs := []mem.NodeId{cap: int(rm.props_len)}
 			for pi in 0 .. rm.props_len {
 				p := c.store.prop_at(rm.props_start + pi)
-				qtok := if p.is_optional {
+				qtok := if p.is_optional() {
 					f.new_token(.question_token)
 				} else {
 					mem.nil_node_id
@@ -737,7 +741,7 @@ pub fn (r &CheckerEmitResolver) get_return_type_text_of_signature(sig_decl mem.N
 	mut c := unsafe { r.checker }
 	prev_sf, prev_bf, prev_idx := c.enter_file(r.file_id)
 	sig := c.get_signature_from_declaration(sig_decl)
-	res := c.type_to_string(c.store.get_sig(sig).resolved_ret_type)
+	res := c.type_to_string(c.get_sig_ret_type(sig))
 	c.restore_file(prev_sf, prev_bf, prev_idx)
 	return res
 }

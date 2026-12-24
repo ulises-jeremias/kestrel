@@ -187,7 +187,7 @@ pub enum SignatureKind as u8 {
 	construct = 1
 }
 
-pub type SignatureFlags = u32
+pub type SignatureFlags = u16
 
 pub const sig_none = SignatureFlags(0)
 pub const sig_has_rest_parameter = SignatureFlags(1) << 0
@@ -200,6 +200,9 @@ pub const sig_is_non_inferrable = SignatureFlags(1) << 6
 pub const sig_is_signature_candidate_for_overload_failure = SignatureFlags(1) << 7
 pub const sig_is_method = SignatureFlags(1) << 8
 pub const sig_propagating_flags = sig_has_rest_parameter | sig_has_literal_types | sig_abstract | sig_is_signature_candidate_for_overload_failure | sig_is_method
+
+pub const sig_bit_has_predicate = u8(1) << 0
+pub const sig_bit_lazy_shell = u8(1) << 1
 
 pub enum IndexKind as u8 {
 	string = 0
@@ -351,21 +354,19 @@ pub type GlobalSymbolId = u32
 
 pub const nil_global_symbol_id = GlobalSymbolId(0)
 
-// Canonical TypeData (64 bytes, zero V pointers)
+// Canonical TypeData (48 bytes, zero V pointers)
 pub struct TypeData {
 pub mut:
-	flags         TypeFlags
-	object_flags  ObjectFlags
-	kind          TypeKind
-	literal_kind  LiteralKind
-	intrinsic     IntrinsicKind
-	extra_u8      u8
-	symbol        GlobalSymbolId
-	alias_sym     GlobalSymbolId
-	alias_args_st u32
-	alias_args_ln u32
+	flags        TypeFlags
+	object_flags ObjectFlags
+	kind         TypeKind
+	literal_kind LiteralKind
+	intrinsic    IntrinsicKind
+	extra_u8     u8
+	symbol       GlobalSymbolId
+	alias_sym    GlobalSymbolId
 	// Primary structural references (role depends on TypeKind):
-	// - Literal: text_atom in scalar0, fval in num_val
+	// - Literal (number): f64 bitcast across (scalar1=low32, scalar2=high32); (string): text_atom in scalar0
 	// - UniqueESSymbol: text_atom in scalar0
 	// - Object / TypeReference / Interface / Tuple / Mapped: target in type0, mapper in scalar0
 	// - TypeParameter: constraint in type0, default in type1, target in type2, is_this_type/const in extra_u8
@@ -377,7 +378,7 @@ pub mut:
 	// - StringMapping: type0 = type_arg, scalar0 = mapping_kind (0=Upper,1=Lower,2=Cap,3=Uncap)
 	// - ReverseMapped: type0 = source, type1 = mapped_type, type2 = constraint_type
 	// - EvolvingArray: type0 = element_type
-	// - Tuple: list_start in scalar0, list_len in scalar1, type0 = target, scalar2 = min_length, scalar3 = fixed_length, scalar4 = combined_elem_flags
+	// - Tuple: tuple_elem_start in scalar0, list_len in scalar1, type0 = target, scalar2 = (fixed_length<<16)|min_length
 	// - Mapped: type0 = type_param, type1 = template_type, type2 = constraint_type, type3 = name_type, scalar0 = modifiers (readonly/optional), scalar1 = node_id, scalar2 = file_id
 	type0   mem.TypeId
 	type1   mem.TypeId
@@ -386,9 +387,51 @@ pub mut:
 	scalar0 u32
 	scalar1 u32
 	scalar2 u32
-	scalar3 u32
-	scalar4 u32
-	num_val f64
+}
+
+@[inline]
+pub fn f64_to_bits(v f64) u64 {
+	mut bits := u64(0)
+	unsafe {
+		C.memcpy(&bits, &v, 8)
+	}
+	return bits
+}
+
+@[inline]
+pub fn bits_to_f64(bits u64) f64 {
+	mut v := f64(0.0)
+	unsafe {
+		C.memcpy(&v, &bits, 8)
+	}
+	return v
+}
+
+@[inline]
+pub fn (d &TypeData) f64_val() f64 {
+	return bits_to_f64((u64(d.scalar2) << 32) | u64(d.scalar1))
+}
+
+@[inline]
+pub fn (mut d TypeData) set_f64_val(v f64) {
+	bits := f64_to_bits(v)
+	d.scalar1 = u32(bits)
+	d.scalar2 = u32(bits >> 32)
+}
+
+@[inline]
+pub fn (d &TypeData) tuple_elem_start() u32 {
+	return d.scalar0
+}
+
+@[inline]
+pub fn (d &TypeData) tuple_min_length() int {
+	return int(d.scalar2 & u32(0xffff))
+}
+
+@[inline]
+pub fn (d &TypeData) tuple_fixed_length() int {
+	return int(d.scalar2 >> 16)
 }
 
 pub enum StringMappingKind as u8 {
@@ -408,27 +451,36 @@ pub:
 	is_rest      bool
 }
 
-// SignatureData (compact, zero V pointers)
+// SignatureData (56 bytes, compact, zero V pointers)
 pub struct SignatureData {
 pub mut:
-	flags              SignatureFlags
-	kind               SignatureKind
-	has_type_predicate bool
-	min_arg_count      u16
-	file_id            mem.FileId
-	decl_node          mem.NodeId
-	type_params_start  u32
-	type_params_len    u32
-	params_start       u32 // index into SignatureParam slab
-	params_len         u32
-	this_param_type    mem.TypeId
-	this_param_name    mem.AtomId
-	resolved_ret_type  mem.TypeId
-	predicate          TypePredicate
-	target             mem.SignatureId
-	mapper             MapperId
-	composite_start    u32
-	composite_len      u32
+	flags             SignatureFlags
+	kind              SignatureKind
+	sig_bits          u8
+	min_arg_count     u16
+	type_params_len   u16
+	file_id           mem.FileId
+	decl_node         mem.NodeId
+	type_params_start u32
+	params_start      u32 // index into SignatureParam slab
+	params_len        u32
+	this_param_type   mem.TypeId
+	this_param_name   mem.AtomId
+	resolved_ret_type mem.TypeId
+	target            mem.SignatureId
+	mapper            MapperId
+	composite_start   u32
+	composite_len     u32
+}
+
+@[inline]
+pub fn (s &SignatureData) has_type_predicate() bool {
+	return (s.sig_bits & sig_bit_has_predicate) != 0
+}
+
+@[inline]
+pub fn (s &SignatureData) is_lazy_shell() bool {
+	return (s.sig_bits & sig_bit_lazy_shell) != 0
 }
 
 pub struct SignatureParam {
@@ -458,21 +510,176 @@ pub mut:
 	decl_node   mem.NodeId
 }
 
+pub const prop_flag_optional = u8(1) << 0
+pub const prop_flag_readonly = u8(1) << 1
+pub const prop_flag_method = u8(1) << 2
+pub const prop_flag_static = u8(1) << 3
+pub const prop_flag_private = u8(1) << 4
+pub const prop_flag_protected = u8(1) << 5
+pub const prop_flag_abstract = u8(1) << 6
+pub const prop_flag_has_write = u8(1) << 7
+
+pub struct PropWriteExtra {
+pub:
+	write_type mem.TypeId
+	decl_node  mem.NodeId
+}
+
+// Compact PropertyInfo (20 bytes, zero V pointers)
 pub struct PropertyInfo {
 pub mut:
-	name_atom    mem.AtomId
-	symbol       GlobalSymbolId
-	prop_type    mem.TypeId
-	write_type   mem.TypeId
-	is_optional  bool
-	is_readonly  bool
-	is_method    bool
-	is_static    bool
-	is_private   bool
-	is_protected bool
-	is_abstract  bool
-	decl_file    mem.FileId
-	decl_node    mem.NodeId
+	name_atom           mem.AtomId
+	symbol              GlobalSymbolId
+	prop_type           mem.TypeId
+	decl_file_and_flags u32 // [31..24]: prop_flag_*, [23..0]: decl_file
+	aux_id              u32 // has_write==0 -> u32(decl_node); has_write==1 -> PropWriteExtra slab id
+}
+
+@[inline]
+pub fn pack_prop_flags(optional bool, readonly bool, method bool, is_static bool, is_private bool, is_protected bool, is_abstract bool) u8 {
+	mut f := u8(0)
+	if optional {
+		f |= prop_flag_optional
+	}
+	if readonly {
+		f |= prop_flag_readonly
+	}
+	if method {
+		f |= prop_flag_method
+	}
+	if is_static {
+		f |= prop_flag_static
+	}
+	if is_private {
+		f |= prop_flag_private
+	}
+	if is_protected {
+		f |= prop_flag_protected
+	}
+	if is_abstract {
+		f |= prop_flag_abstract
+	}
+	return f
+}
+
+@[inline]
+pub fn make_simple_prop(name mem.AtomId, symbol GlobalSymbolId, prop_type mem.TypeId, pflags u8, decl_file mem.FileId, decl_node mem.NodeId) PropertyInfo {
+	return PropertyInfo{
+		name_atom:           name
+		symbol:              symbol
+		prop_type:           prop_type
+		decl_file_and_flags: (u32(pflags & ~prop_flag_has_write) << 24) | (u32(decl_file) & u32(0x00ff_ffff))
+		aux_id:              u32(decl_node)
+	}
+}
+
+@[inline]
+pub fn (p PropertyInfo) prop_flags() u8 {
+	return u8(p.decl_file_and_flags >> 24)
+}
+
+@[inline]
+pub fn (p PropertyInfo) decl_file() mem.FileId {
+	return mem.FileId(p.decl_file_and_flags & u32(0x00ff_ffff))
+}
+
+@[inline]
+pub fn (p PropertyInfo) has_write() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_has_write) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_optional() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_optional) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_readonly() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_readonly) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_method() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_method) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_static() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_static) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_private() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_private) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_protected() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_protected) << 24)) != 0
+}
+
+@[inline]
+pub fn (p PropertyInfo) is_abstract() bool {
+	return (p.decl_file_and_flags & (u32(prop_flag_abstract) << 24)) != 0
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_flag(bit u8, val bool) {
+	mask := u32(bit) << 24
+	if val {
+		p.decl_file_and_flags |= mask
+	} else {
+		p.decl_file_and_flags &= ~mask
+	}
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_optional(val bool) {
+	p.set_flag(prop_flag_optional, val)
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_readonly(val bool) {
+	p.set_flag(prop_flag_readonly, val)
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_method(val bool) {
+	p.set_flag(prop_flag_method, val)
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_static(val bool) {
+	p.set_flag(prop_flag_static, val)
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_private(val bool) {
+	p.set_flag(prop_flag_private, val)
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_protected(val bool) {
+	p.set_flag(prop_flag_protected, val)
+}
+
+@[inline]
+pub fn (mut p PropertyInfo) set_abstract(val bool) {
+	p.set_flag(prop_flag_abstract, val)
+}
+
+@[inline]
+pub fn (p PropertyInfo) with_flag(bit u8, val bool) PropertyInfo {
+	mut out := p
+	out.set_flag(bit, val)
+	return out
+}
+
+@[inline]
+pub fn (p PropertyInfo) with_decl_file(fid mem.FileId) PropertyInfo {
+	mut out := p
+	out.decl_file_and_flags = (p.decl_file_and_flags & u32(0xff00_0000)) | (u32(fid) & u32(0x00ff_ffff))
+	return out
 }
 
 pub struct ResolvedMembers {
@@ -494,6 +701,14 @@ pub mut:
 	number_readonly   bool
 	prop_map_start    u32
 	prop_map_mask     u32
+}
+
+pub struct LazyMembers {
+pub mut:
+	target_rm_id u32
+	mapper       MapperId
+	slots_start  u32
+	props_len    u32
 }
 
 pub enum MapperKind as u8 {
@@ -605,9 +820,8 @@ pub fn get_object_flags(t &TypeData) ObjectFlags {
 
 pub fn new_property_info(name mem.AtomId, ty mem.TypeId) PropertyInfo {
 	return PropertyInfo{
-		name_atom:  name
-		prop_type:  ty
-		write_type: ty
+		name_atom: name
+		prop_type: ty
 	}
 }
 

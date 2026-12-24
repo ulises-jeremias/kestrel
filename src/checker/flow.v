@@ -1114,7 +1114,7 @@ fn (mut c Checker) is_call_returning_never(call_node mem.NodeId) bool {
 	}
 	ckey := node_key(c.sf.file_id, call_node)
 	if sig := c.resolved_call_sigs.get(ckey) {
-		return (c.store.flags(c.store.get_sig(sig).resolved_ret_type) & tf_never) != 0
+		return (c.store.flags(c.get_sig_ret_type(sig)) & tf_never) != 0
 	}
 	if c.active_flow_calls.contains(ckey) || c.active_call_exprs.contains(ckey) {
 		return false
@@ -1140,9 +1140,9 @@ fn (mut c Checker) is_call_returning_never(call_node mem.NodeId) bool {
 		for sid in sigs {
 			sd := c.store.get_sig(sid)
 			has_r := (sd.flags & sig_has_rest_parameter) != 0
-			if eff_cnt >= int(sd.min_arg_count) && (has_r || eff_cnt <= int(sd.params_len)) {
+			if eff_cnt >= int(c.get_sig_min_arg_count(sid)) && (has_r || eff_cnt <= int(sd.params_len)) {
 				any_compat = true
-				if (c.store.flags(sd.resolved_ret_type) & tf_never) != 0 {
+				if (c.store.flags(c.get_sig_ret_type(sid)) & tf_never) != 0 {
 					any_never = true
 				} else {
 					all_never = false
@@ -1154,7 +1154,7 @@ fn (mut c Checker) is_call_returning_never(call_node mem.NodeId) bool {
 		} else if any_never {
 			c.check_expression(call_node)
 			if rsig := c.resolved_call_sigs.get(ckey) {
-				is_never = (c.store.flags(c.store.get_sig(rsig).resolved_ret_type) & tf_never) != 0
+				is_never = (c.store.flags(c.get_sig_ret_type(rsig)) & tf_never) != 0
 			}
 		}
 	}
@@ -1202,18 +1202,21 @@ fn (mut c Checker) narrow_type_by_call(ant_ty mem.TypeId, call_node mem.NodeId, 
 		mut first_pred_sig := mem.nil_signature_id
 		for sid in sigs {
 			s := c.store.get_sig(sid)
-			if s.has_type_predicate && (s.predicate.kind == .asserts_ident || s.predicate.kind == .asserts_this) {
-				pred_sigs++
-				if first_pred_sig == mem.nil_signature_id {
-					first_pred_sig = sid
+			if s.has_type_predicate() {
+				spred := c.get_sig_predicate(sid)
+				if spred.kind == .asserts_ident || spred.kind == .asserts_this {
+					pred_sigs++
+					if first_pred_sig == mem.nil_signature_id {
+						first_pred_sig = sid
+					}
 				}
 			}
 		}
 		if pred_sigs > 0 {
 			if pred_sigs == 1 && first_pred_sig != mem.nil_signature_id {
-				ps := c.store.get_sig(first_pred_sig)
-				if ps.predicate.target_type == mem.nil_type_id
-					|| !c.type_contains_type_parameter(ps.predicate.target_type) {
+				ps_pred := c.get_sig_predicate(first_pred_sig)
+				if ps_pred.target_type == mem.nil_type_id
+					|| !c.type_contains_type_parameter(ps_pred.target_type) {
 					call_sig = first_pred_sig
 				}
 			}
@@ -1228,8 +1231,8 @@ fn (mut c Checker) narrow_type_by_call(ant_ty mem.TypeId, call_node mem.NodeId, 
 	}
 	if call_sig != mem.nil_signature_id {
 		sig := c.store.get_sig(call_sig)
-		if sig.has_type_predicate {
-			pred := sig.predicate
+		if sig.has_type_predicate() {
+			pred := c.get_sig_predicate(call_sig)
 			if pred.kind == .asserts_ident && int(pred.param_index) >= 0
 				&& int(pred.param_index) < args.len {
 				arg_expr := args[pred.param_index]
@@ -1679,7 +1682,7 @@ fn (mut c Checker) project_destructured_member(narrowed_init mem.TypeId, is_arra
 			for i in 0 .. nd.scalar1 {
 				m := c.store.type_list_at(nd.scalar0 + i)
 				if prop := c.get_property_of_type(m, atom) {
-					parts << if prop.is_optional && c.strict_null_checks() {
+					parts << if prop.is_optional() && c.strict_null_checks() {
 						c.get_optional_type(prop.prop_type, true)
 					} else {
 						prop.prop_type
@@ -1693,7 +1696,7 @@ fn (mut c Checker) project_destructured_member(narrowed_init mem.TypeId, is_arra
 			}
 			projected = c.get_union_type(parts)
 		} else if prop := c.get_property_of_type(narrowed_init, atom) {
-			projected = if prop.is_optional && c.strict_null_checks() {
+			projected = if prop.is_optional() && c.strict_null_checks() {
 				c.get_optional_type(prop.prop_type, true)
 			} else {
 				prop.prop_type
@@ -1757,7 +1760,7 @@ fn (c &Checker) get_tuple_or_array_elem_at(ty mem.TypeId, idx int) ?mem.TypeId {
 	}
 	d := c.store.get(ty)
 	if d.kind == .tuple {
-		elems := c.store.tuple_elem_slice(d.scalar4, d.scalar1)
+		elems := c.store.tuple_elem_slice(d.scalar0, d.scalar1)
 		if idx < elems.len {
 			el := elems[idx]
 			return if el.is_optional && c.strict_null_checks() {
@@ -1843,7 +1846,7 @@ fn (c &Checker) can_be_falsy(ty mem.TypeId) bool {
 		return c.atom_text(mem.AtomId(c.store.get(ty).scalar0)) == ''
 	}
 	if (f & tf_number_literal) != 0 {
-		return c.store.get(ty).num_val == 0
+		return c.store.get(ty).f64_val() == 0
 	}
 	if (f & (tf_string | tf_number | tf_big_int)) != 0 {
 		return true
@@ -2295,7 +2298,7 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 					kept << m
 				}
 			} else {
-				if prop.is_optional || (c.store.flags(c.narrow_to_falsy_types(prop.prop_type)) & tf_never) == 0 {
+				if prop.is_optional() || (c.store.flags(c.narrow_to_falsy_types(prop.prop_type)) & tf_never) == 0 {
 					kept << m
 				}
 			}
@@ -2316,7 +2319,7 @@ fn (mut c Checker) narrow_type_by_instanceof(ty mem.TypeId, ctor_expr mem.NodeId
 		return ty
 	}
 	csig := c.store.get_sig(ctors[0])
-	mut instance_ty := csig.resolved_ret_type
+	mut instance_ty := c.get_sig_ret_type(ctors[0])
 	if instance_ty == mem.nil_type_id {
 		return ty
 	}
@@ -2345,11 +2348,7 @@ fn (mut c Checker) narrow_type_by_instanceof(ty mem.TypeId, ctor_expr mem.NodeId
 
 fn (mut c Checker) create_in_narrow_prop_object(atom mem.AtomId) mem.TypeId {
 	return c.create_anonymous_object_type([
-		PropertyInfo{
-			name_atom:  atom
-			prop_type:  c.store.unknown_type
-			write_type: c.store.unknown_type
-		},
+		new_property_info(atom, c.store.unknown_type),
 	], []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{}, of_anonymous)
 }
 
@@ -2395,7 +2394,7 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 				if !has_prop {
 					kept << m
 				} else if prop := c.get_property_of_type(m, atom) {
-					if prop.is_optional {
+					if prop.is_optional() {
 						kept << m
 					}
 				}
@@ -2454,7 +2453,7 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 		mut first_pred_sig := mem.nil_signature_id
 		for sid in sigs {
 			s := c.store.get_sig(sid)
-			if s.has_type_predicate && s.predicate.kind == .identifier {
+			if s.has_type_predicate() && c.get_sig_predicate(sid).kind == .identifier {
 				pred_sigs++
 				if first_pred_sig == mem.nil_signature_id {
 					first_pred_sig = sid
@@ -2463,9 +2462,9 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 		}
 		if pred_sigs > 0 {
 			if pred_sigs == 1 && first_pred_sig != mem.nil_signature_id {
-				ps := c.store.get_sig(first_pred_sig)
-				if ps.predicate.target_type == mem.nil_type_id
-					|| !c.type_contains_type_parameter(ps.predicate.target_type) {
+				ps_pred := c.get_sig_predicate(first_pred_sig)
+				if ps_pred.target_type == mem.nil_type_id
+					|| !c.type_contains_type_parameter(ps_pred.target_type) {
 					call_sig = first_pred_sig
 				}
 			}
@@ -2480,12 +2479,15 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 	}
 	if call_sig != mem.nil_signature_id {
 		sig := c.store.get_sig(call_sig)
-		if sig.has_type_predicate && sig.predicate.kind == .identifier {
-			pidx := int(sig.predicate.param_index)
-			if pidx >= 0 && pidx < args.len && c.is_matching_reference(args[pidx], state) {
-				if sig.predicate.target_type != mem.nil_type_id {
-					out = c.narrow_type_by_assignability(ty, sig.predicate.target_type,
-						assume_true)
+		if sig.has_type_predicate() {
+			spred := c.get_sig_predicate(call_sig)
+			if spred.kind == .identifier {
+				pidx := int(spred.param_index)
+				if pidx >= 0 && pidx < args.len && c.is_matching_reference(args[pidx], state) {
+					if spred.target_type != mem.nil_type_id {
+						out = c.narrow_type_by_assignability(ty, spred.target_type,
+							assume_true)
+					}
 				}
 			}
 		}
@@ -2850,7 +2852,7 @@ pub fn (mut c Checker) remove_falsy_types(ty mem.TypeId) mem.TypeId {
 	if d.kind == .literal {
 		is_falsy := match d.literal_kind {
 			.string { c.atom_text(mem.AtomId(d.scalar0)) == '' }
-			.number { d.num_val == 0.0 }
+			.number { d.f64_val() == 0.0 }
 			.boolean { d.scalar0 == 0 }
 			.big_int { c.atom_text(mem.AtomId(d.scalar0)) == '0' }
 			else { false }
@@ -2916,7 +2918,7 @@ pub fn (mut c Checker) narrow_to_falsy_types(ty mem.TypeId) mem.TypeId {
 	if d.kind == .literal {
 		is_falsy := match d.literal_kind {
 			.string { c.atom_text(mem.AtomId(d.scalar0)) == '' }
-			.number { d.num_val == 0.0 }
+			.number { d.f64_val() == 0.0 }
 			.boolean { d.scalar0 == 0 }
 			.big_int { c.atom_text(mem.AtomId(d.scalar0)) == '0' }
 			else { false }

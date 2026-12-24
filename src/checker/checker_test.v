@@ -358,3 +358,13 @@ fn test_wave5_probe_repros() {
 	}
 	atoms.free()
 }
+
+fn assert_sizeof_checker_structs() {
+	assert sizeof(PropertyInfo) == 20
+	assert sizeof(TypeData) == 48
+	assert sizeof(SignatureData) <= 56
+}
+
+fn test_wave13b_packed_struct_sizes() {
+	assert_sizeof_checker_structs()
+}

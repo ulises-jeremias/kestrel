@@ -167,12 +167,12 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 							if mc.len > 0 {
 								ms := c.store.get_sig(mc[0])
 								if ms.params_len > 0 {
-									collected_props << c.store.sig_param_at(ms.params_start).param_type
+									collected_props << c.get_sig_param_type_raw(mc[0], 0)
 								}
 							} else if mk.len > 0 {
 								ms := c.store.get_sig(mk[0])
 								if ms.params_len > 0 {
-									collected_props << c.store.sig_param_at(ms.params_start).param_type
+									collected_props << c.get_sig_param_type_raw(mk[0], 0)
 								}
 							} else if (mf & tf_string) == 0 {
 								all_valid = false
@@ -198,20 +198,21 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 					call_sigs := c.get_call_signatures_of_type(tag_ty)
 					ctor_sigs := c.get_construct_signatures_of_type(tag_ty)
 					if call_sigs.len > 0 {
+						mut eff_sig_id := call_sigs[0]
 						sig := c.store.get_sig(call_sigs[0])
 						mut eff_sig := *sig
 						if sig.type_params_len > 0 && explicit_targs.len > 0 {
 							tp_list := c.store.type_list_slice(sig.type_params_start,
 								sig.type_params_len)
 							mapper := c.store.create_type_mapper(tp_list, explicit_targs)
-							inst := c.instantiate_signature(call_sigs[0], mapper)
-							eff_sig = *c.store.get_sig(inst)
+							eff_sig_id = c.instantiate_signature(call_sigs[0], mapper)
+							eff_sig = *c.store.get_sig(eff_sig_id)
 						} else if sig.type_params_len > 0 {
 							sfc_sig_id = call_sigs[0]
 							sfc_has_tp = true
 						}
 						if eff_sig.params_len > 0 {
-							props_type = c.store.sig_param_at(eff_sig.params_start).param_type
+							props_type = c.get_sig_param_type_raw(eff_sig_id, 0)
 						} else {
 							props_type = c.create_empty_object_type()
 						}
@@ -220,7 +221,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 						}
 					} else if ctor_sigs.len > 0 {
 						sig := c.store.get_sig(ctor_sigs[0])
-						instance_ty := sig.resolved_ret_type
+						instance_ty := c.get_sig_ret_type(ctor_sigs[0])
 						attr_prop_atom := c.get_jsx_element_attributes_property_atom()
 						if attr_prop_atom != mem.empty_atom_id && instance_ty != mem.nil_type_id {
 							if prop := c.get_property_of_type(instance_ty, attr_prop_atom) {
@@ -229,7 +230,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 						}
 						if props_type == mem.nil_type_id {
 							if sig.params_len > 0 {
-								props_type = c.store.sig_param_at(sig.params_start).param_type
+								props_type = c.get_sig_param_type_raw(ctor_sigs[0], 0)
 							} else {
 								props_type = c.create_empty_object_type()
 							}
@@ -297,10 +298,11 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
 			isig := c.store.get_sig(inst_sig)
 			if isig.params_len > 0 {
-				props_type = c.store.sig_param_at(isig.params_start).param_type
+				props_type = c.get_sig_param_type_raw(inst_sig, 0)
 			}
-			if isig.resolved_ret_type != mem.nil_type_id && result_type == c.store.any_type {
-				result_type = isig.resolved_ret_type
+			isig_ret := c.get_sig_ret_type(inst_sig)
+			if isig_ret != mem.nil_type_id && result_type == c.store.any_type {
+				result_type = isig_ret
 			}
 		}
 		// Merge JSX.IntrinsicAttributes (e.g. `key`) into expected props if available
@@ -322,7 +324,7 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 	for sp in props {
 		if tp := c.store.find_property_in_members(tm, sp.name_atom) {
 			has_common = true
-			if sp.is_optional && !tp.is_optional {
+			if sp.is_optional() && !tp.is_optional() {
 				obj_flags := if has_spread {
 					of_object_literal | of_jsx_attributes
 				} else {
@@ -335,16 +337,17 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 			}
 			s_prop_ty := sp.prop_type
 			mut t_prop_ty := tp.prop_type
-			if tp.is_optional && strict_null && !exact_opt
-				&& (sp.is_optional || (c.store.flags(s_prop_ty) & (tf_undefined | tf_any | tf_unknown | tf_void | tf_type_variable | tf_union)) != 0 || c.store.kind(s_prop_ty) in [
+			if tp.is_optional() && strict_null && !exact_opt
+				&& (sp.is_optional() || (c.store.flags(s_prop_ty) & (tf_undefined | tf_any | tf_unknown | tf_void | tf_type_variable | tf_union)) != 0 || c.store.kind(s_prop_ty) in [
 					.conditional,
 					.indexed_access,
 				]) {
 				t_prop_ty = c.get_optional_type(t_prop_ty, true)
 			}
 			if !c.is_type_assignable_to(s_prop_ty, t_prop_ty) {
-				err_node := if sp.decl_file == c.sf.file_id && sp.decl_node != mem.nil_node_id {
-					sp.decl_node
+				sp_node := c.store.prop_decl_node(sp)
+				err_node := if sp.decl_file() == c.sf.file_id && sp_node != mem.nil_node_id {
+					sp_node
 				} else {
 					tag_name
 				}
@@ -352,8 +355,9 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 				return false
 			}
 		} else if check_excess && !c.atom_text(sp.name_atom).contains('-') {
-			err_node := if sp.decl_file == c.sf.file_id && sp.decl_node != mem.nil_node_id {
-				sp.decl_node
+			sp_node := c.store.prop_decl_node(sp)
+			err_node := if sp.decl_file() == c.sf.file_id && sp_node != mem.nil_node_id {
+				sp_node
 			} else {
 				tag_name
 			}
@@ -460,13 +464,8 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 					val_ty = c.check_expression(init)
 				}
 			}
-			out << PropertyInfo{
-				name_atom:  atom
-				prop_type:  val_ty
-				write_type: val_ty
-				decl_file:  c.sf.file_id
-				decl_node:  attr
-			}
+			out << make_simple_prop(atom, nil_global_symbol_id, val_ty, 0, c.sf.file_id,
+				attr)
 		} else if ak == .jsx_spread_attribute {
 			has_spread = true
 			expr := c.sf.tree.expression_of(attr)

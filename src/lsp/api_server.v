@@ -43,10 +43,10 @@ pub fn new_api_server(tr Transport, base_fs fs.VFS, opts ApiRunOptions) !&ApiSer
 		eff_fs = fs.VFS(cb_fs)
 	}
 	mut srv := &ApiServer{
-		transport: tr
-		manager: new_snapshot_manager(eff_fs, cur, opts.lib_dir)
+		transport:  tr
+		manager:    new_snapshot_manager(eff_fs, cur, opts.lib_dir)
 		async_mode: opts.async_mode
-		cb_fs: cb_fs
+		cb_fs:      cb_fs
 	}
 	if !isnil(cb_fs) {
 		cb_fs.set_call_fn(fn [mut srv] (method string, params_json string) !string {
@@ -654,8 +654,8 @@ fn (mut s ApiServer) handle_get_properties_of_type(params tsmod.JsonValue) (stri
 		out << json_obj([
 			JsonField{'name', json_str(pname)},
 			JsonField{'type', json_str(snap.chk.type_to_string(p.prop_type))},
-			JsonField{'optional', json_bool(p.is_optional)},
-			JsonField{'readonly', json_bool(p.is_readonly)},
+			JsonField{'optional', json_bool(p.is_optional())},
+			JsonField{'readonly', json_bool(p.is_readonly())},
 		])
 	}
 	snap.mu.unlock()
