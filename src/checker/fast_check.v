@@ -11,6 +11,7 @@ import time
 // FileQueue: Dependency-aware & weight-prioritized work-stealing queue
 // ============================================================================
 
+@[nocopy]
 pub struct FileQueue {
 mut:
 	mu            sync.Mutex
@@ -238,6 +239,7 @@ pub mut:
 	helped    bool
 }
 
+@[nocopy]
 pub struct FilePartTracker {
 pub mut:
 	slots []&ActivePartJob

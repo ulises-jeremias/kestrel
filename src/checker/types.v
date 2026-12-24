@@ -115,6 +115,7 @@ pub const of_members_resolved = ObjectFlags(1) << 26
 pub const of_is_readonly = ObjectFlags(1) << 27
 pub const of_from_type_node = ObjectFlags(1) << 28
 pub const of_alias_target = ObjectFlags(1) << 29
+pub const of_noinfer = ObjectFlags(1) << 30
 
 pub const of_class_or_interface = of_class | of_interface
 pub const of_requires_widening = of_contains_widening_type | of_contains_spread

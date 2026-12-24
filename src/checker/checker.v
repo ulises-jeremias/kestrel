@@ -145,6 +145,8 @@ pub mut:
 	tp_seen_scratch            mem.FlatMapU64[u8]
 	infer_seen_scratch         mem.FlatMapU64[u8]
 	flow_seen_scratch          mem.FlatMapU64[u8]
+	reassigned_flow_file       int = -1
+	reassigned_flow_syms       mem.FlatMapU64[u8]
 	flow_visited_pool          [8]mem.FlatMapU64[mem.TypeId]
 	rel_scratch_pool           [8]RelationState
 	rel_scratch_used           int
@@ -329,6 +331,7 @@ pub fn (mut c Checker) free() {
 	c.tp_seen_scratch.free()
 	c.infer_seen_scratch.free()
 	c.flow_seen_scratch.free()
+	c.reassigned_flow_syms.free()
 	c.active_sig_rels.free()
 	c.sig_rel_cache.free()
 	c.resolved_call_sigs.free()
@@ -555,6 +558,11 @@ pub fn (mut c Checker) error_at_range(pos i32, end i32, code u32, args ...string
 }
 
 fn (c &Checker) should_skip_file_diagnostics(sf &ast.SourceFileData) bool {
+	if cj := sf.check_js_directive {
+		if !cj.enabled {
+			return true
+		}
+	}
 	if sf.is_declaration_file && c.env.options.skip_lib_check == .ts_true {
 		return true
 	}
@@ -1431,7 +1439,8 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 					&& (m_mods & ast.mf_ambient) == 0 && pv.postfix_token == mem.nil_node_id {
 					q := c.sf.tree.get_node_field_row(m, &ast.slot_question_token)
 					if q == mem.nil_node_id && p_ty != mem.nil_type_id
-						&& (c.store.flags(p_ty) & (tf_undefined | tf_any | tf_unknown)) == 0 {
+						&& !c.type_includes_undefined_or_void(p_ty)
+						&& (c.store.flags(p_ty) & (tf_any | tf_unknown)) == 0 {
 						uninitialized_props << m
 					}
 				}
@@ -1607,8 +1616,20 @@ fn (c &Checker) block_contains_this_property_assignment(node mem.NodeId, prop_na
 				return true
 			}
 		}
-	} else if k == .expression_statement {
+	} else if k == .expression_statement || k == .parenthesized_expression {
 		return c.block_contains_this_property_assignment(c.sf.tree.expression_of(node), prop_name)
+	} else if k == .if_statement {
+		then_st := c.sf.tree.get_node_field_row(node, &ast.slot_then_statement)
+		else_st := c.sf.tree.get_node_field_row(node, &ast.slot_else_statement)
+		if else_st != mem.nil_node_id {
+			return c.block_contains_this_property_assignment(then_st, prop_name)
+				&& c.block_contains_this_property_assignment(else_st, prop_name)
+		}
+	} else if k == .try_statement {
+		tb := c.sf.tree.get_node_field_row(node, &ast.slot_try_block)
+		fb := c.sf.tree.get_node_field_row(node, &ast.slot_finally_block)
+		return c.block_contains_this_property_assignment(tb, prop_name)
+			|| c.block_contains_this_property_assignment(fb, prop_name)
 	}
 	return false
 }

@@ -630,7 +630,7 @@ pub fn (st &TypeStore) get(id mem.TypeId) &TypeData {
 
 @[inline]
 pub fn (st &TypeStore) flags(id mem.TypeId) TypeFlags {
-	if id == mem.nil_type_id {
+	if _unlikely_(id == mem.nil_type_id) {
 		return tf_none
 	}
 	return st.types.get(u32(id)).flags
@@ -770,6 +770,7 @@ pub fn (st &TypeStore) tuple_elem_at(idx u32) TupleElementInfo {
 	return *st.tuple_elems.get(idx)
 }
 
+@[inline]
 pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?PropertyInfo {
 	for i in 0 .. len {
 		p := st.props.get(start + i)
@@ -854,20 +855,92 @@ pub fn (st &TypeStore) get_members(id mem.TypeId) ?&ResolvedMembers {
 }
 
 pub fn (mut st TypeStore) alloc_temp_members_for_cycle(props []PropertyInfo) &ResolvedMembers {
+	return st.alloc_temp_members_for_cycle_full(props, []mem.SignatureId{}, []mem.SignatureId{},
+		[]IndexInfo{})
+}
+
+pub fn (mut st TypeStore) alloc_temp_members_for_cycle_full(props []PropertyInfo, calls []mem.SignatureId, ctors []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
+	p_ptr := if props.len > 0 { props.data } else { unsafe { nil } }
+	c_ptr := if calls.len > 0 { calls.data } else { unsafe { nil } }
+	ct_ptr := if ctors.len > 0 { ctors.data } else { unsafe { nil } }
+	ix_ptr := if indices.len > 0 { indices.data } else { unsafe { nil } }
+	return unsafe {
+		st.alloc_temp_members_for_cycle_raw(p_ptr, u32(props.len), c_ptr, u32(calls.len),
+			ct_ptr, u32(ctors.len), ix_ptr, u32(indices.len))
+	}
+}
+
+@[unsafe]
+pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) &ResolvedMembers {
 	mut has_req := false
-	for p in props {
-		if !p.is_optional {
-			has_req = true
-			break
+	unsafe {
+		for i in 0 .. int(props_len) {
+			if !props_ptr[i].is_optional {
+				has_req = true
+				break
+			}
 		}
 	}
-	p_st, p_ln := st.props.alloc_slice(props)
-	mid := st.members.alloc_one(ResolvedMembers{
-		props_start: p_st
-		props_len: p_ln
-		has_required_prop: has_req
-	})
-	return st.members.get(mid)
+	mut has_str_ix := false
+	mut str_ix_ty := mem.nil_type_id
+	mut has_num_ix := false
+	mut num_ix_ty := mem.nil_type_id
+	unsafe {
+		for i in 0 .. int(indices_len) {
+			ix := indices_ptr[i]
+			kf := st.flags(ix.key_type)
+			if (kf & tf_string) != 0 {
+				has_str_ix = true
+				if str_ix_ty == mem.nil_type_id {
+					str_ix_ty = ix.value_type
+				}
+			} else if (kf & tf_number) != 0 {
+				has_num_ix = true
+				if num_ix_ty == mem.nil_type_id {
+					num_ix_ty = ix.value_type
+				}
+			} else if (kf & tf_union) != 0 {
+				kd := st.get(ix.key_type)
+				for mi in 0 .. kd.scalar1 {
+					mk := st.type_list_at(kd.scalar0 + mi)
+					mf := st.flags(mk)
+					if (mf & tf_string) != 0 {
+						has_str_ix = true
+						if str_ix_ty == mem.nil_type_id {
+							str_ix_ty = ix.value_type
+						}
+					} else if (mf & tf_number) != 0 {
+						has_num_ix = true
+						if num_ix_ty == mem.nil_type_id {
+							num_ix_ty = ix.value_type
+						}
+					}
+				}
+			}
+		}
+	}
+	unsafe {
+		p_st, p_ln := st.props.alloc_slice_raw(props_ptr, int(props_len))
+		c_st, c_ln := st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
+		ct_st, ct_ln := st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
+		ix_st, ix_ln := st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
+		mid := st.members.alloc_one(ResolvedMembers{
+			props_start: p_st
+			props_len: p_ln
+			call_sigs_start: c_st
+			call_sigs_len: c_ln
+			ctor_sigs_start: ct_st
+			ctor_sigs_len: ct_ln
+			indices_start: ix_st
+			indices_len: ix_ln
+			has_string_index: has_str_ix
+			string_index_ty: str_ix_ty
+			has_number_index: has_num_ix
+			number_index_ty: num_ix_ty
+			has_required_prop: has_req
+		})
+		return st.members.get(mid)
+	}
 }
 
 pub fn (mut st TypeStore) set_type_parameter_bounds(id mem.TypeId, con mem.TypeId, def mem.TypeId) {
@@ -961,26 +1034,47 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 			cap <<= 1
 		}
 		pm_mask = cap - 1
-		mut tbl := []u64{len: int(cap)}
-		for i in 0 .. props_len {
-			pa := unsafe { props_ptr[i] }.name_atom
-			if pa == mem.empty_atom_id {
-				continue
-			}
-			mut idx := mem.hash_u32(u32(pa)) & pm_mask
-			for tbl[idx] != 0 {
-				if mem.AtomId(tbl[idx] >> 32) == pa {
-					break
+		if cap <= 64 {
+			mut stk := [64]u64{}
+			for i in 0 .. props_len {
+				pa := unsafe { props_ptr[i] }.name_atom
+				if pa == mem.empty_atom_id {
+					continue
 				}
-				idx = (idx + 1) & pm_mask
+				mut idx := mem.hash_u32(u32(pa)) & pm_mask
+				for stk[idx] != 0 {
+					if mem.AtomId(stk[idx] >> 32) == pa {
+						break
+					}
+					idx = (idx + 1) & pm_mask
+				}
+				if stk[idx] == 0 {
+					stk[idx] = (u64(pa) << 32) | u64(p_st + u32(i))
+				}
 			}
-			if tbl[idx] == 0 {
-				tbl[idx] = (u64(pa) << 32) | u64(p_st + u32(i))
+			pm_start, _ = unsafe { st.prop_map_entries.alloc_slice_raw(&stk[0], int(cap)) }
+		} else {
+			mut tbl := []u64{len: int(cap)}
+			for i in 0 .. props_len {
+				pa := unsafe { props_ptr[i] }.name_atom
+				if pa == mem.empty_atom_id {
+					continue
+				}
+				mut idx := mem.hash_u32(u32(pa)) & pm_mask
+				for tbl[idx] != 0 {
+					if mem.AtomId(tbl[idx] >> 32) == pa {
+						break
+					}
+					idx = (idx + 1) & pm_mask
+				}
+				if tbl[idx] == 0 {
+					tbl[idx] = (u64(pa) << 32) | u64(p_st + u32(i))
+				}
 			}
-		}
-		pm_start, _ = st.prop_map_entries.alloc_slice(tbl)
-		unsafe {
-			tbl.free()
+			pm_start, _ = st.prop_map_entries.alloc_slice(tbl)
+			unsafe {
+				tbl.free()
+			}
 		}
 	}
 	mut rm := ResolvedMembers{
@@ -999,14 +1093,32 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	for i in 0 .. idx_len {
 		ix := unsafe { idx_ptr[i] }
 		kt := st.get(ix.key_type)
-		if (kt.flags & tf_string) != 0 {
-			rm.has_string_index = true
-			rm.string_index_ty = ix.value_type
-			rm.string_readonly = ix.is_readonly
-		} else if (kt.flags & tf_number) != 0 {
-			rm.has_number_index = true
-			rm.number_index_ty = ix.value_type
-			rm.number_readonly = ix.is_readonly
+		if (kt.flags & tf_union) != 0 {
+			for ki in 0 .. kt.scalar1 {
+				km := st.type_list_at(kt.scalar0 + ki)
+				kf := st.flags(km)
+				if (kf & tf_string) != 0 {
+					rm.has_string_index = true
+					rm.string_index_ty = ix.value_type
+					rm.string_readonly = ix.is_readonly
+				}
+				if (kf & tf_number) != 0 {
+					rm.has_number_index = true
+					rm.number_index_ty = ix.value_type
+					rm.number_readonly = ix.is_readonly
+				}
+			}
+		} else {
+			if (kt.flags & tf_string) != 0 {
+				rm.has_string_index = true
+				rm.string_index_ty = ix.value_type
+				rm.string_readonly = ix.is_readonly
+			}
+			if (kt.flags & tf_number) != 0 {
+				rm.has_number_index = true
+				rm.number_index_ty = ix.value_type
+				rm.number_readonly = ix.is_readonly
+			}
 		}
 	}
 	mid := st.members.alloc_one(rm)

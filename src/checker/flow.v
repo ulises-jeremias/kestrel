@@ -360,6 +360,20 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		return c.store.never_type
 	}
 	if (flags & binder.flow_start) != 0 {
+		if fn_data.node != mem.nil_node_id && !state.is_prop_chain
+			&& state.target_sym != nil_global_symbol_id {
+			fn_k := c.sf.kind(fn_data.node)
+			if (fn_k == .arrow_function || fn_k == .function_expression)
+				&& !c.is_symbol_reassigned_in_current_file(state.target_sym) {
+				mut outer_flow := c.bf.flow_of(fn_data.node)
+				if outer_flow == mem.nil_flow_id {
+					outer_flow = c.find_outer_flow_for_closure(fn_data.node, flow_id)
+				}
+				if outer_flow != mem.nil_flow_id && outer_flow != flow_id {
+					return c.get_type_at_flow_node(outer_flow, mut state)
+				}
+			}
+		}
 		// Reached start of container: if declared_type vs initial_type differs for uninitialized var
 		return state.initial_type
 	}
@@ -381,7 +395,7 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 	if (flags & binder.flow_switch_clause) != 0 {
 		ant_ty := c.get_type_at_flow_node(fn_data.antecedent, mut state)
 		return c.narrow_type_by_switch_clause(ant_ty, fn_data.switch_statement, int(fn_data.clause_start),
-			int(fn_data.clause_end), state)
+			int(fn_data.clause_end), mut state)
 	}
 	if (flags & binder.flow_array_mutation) != 0 {
 		return c.get_type_at_flow_node(fn_data.antecedent, mut state)
@@ -1217,7 +1231,7 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 	return out
 }
 
-fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.NodeId, clause_start int, clause_end int, state &FlowAnalysisState) mem.TypeId {
+fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.NodeId, clause_start int, clause_end int, mut state FlowAnalysisState) mem.TypeId {
 	if switch_stmt == mem.nil_node_id || clause_start > clause_end {
 		return ty
 	}
@@ -1227,6 +1241,54 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		return ty
 	}
 	clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(case_block, &ast.slot_clauses))
+
+	// `switch (true)` / `switch (false)`: each case clause acts as a boolean condition
+	sw_kind := c.sf.kind(sw_expr)
+	if sw_kind == .true_keyword || sw_kind == .false_keyword {
+		want_true := sw_kind == .true_keyword
+		is_def_bool := clause_start == clause_end
+			|| (clause_start >= 0 && clause_start < clauses.len && c.sf.kind(clauses[clause_start]) == .default_clause)
+		if is_def_bool {
+			mut cur := ty
+			for i in 0 .. clauses.len {
+				if c.sf.kind(clauses[i]) == .case_clause {
+					c_expr := c.sf.tree.expression_of(clauses[i])
+					if c_expr != mem.nil_node_id {
+						cur = c.narrow_type_by_condition(cur, c_expr, !want_true, mut state)
+					}
+				}
+			}
+			return cur
+		}
+		mut base_ty := ty
+		for i in 0 .. clause_start {
+			if i >= 0 && i < clauses.len && c.sf.kind(clauses[i]) == .case_clause {
+				c_expr := c.sf.tree.expression_of(clauses[i])
+				if c_expr != mem.nil_node_id {
+					base_ty = c.narrow_type_by_condition(base_ty, c_expr, !want_true, mut state)
+				}
+			}
+		}
+		mut matched_parts := []mem.TypeId{}
+		for i in clause_start .. clause_end {
+			if i < 0 || i >= clauses.len {
+				continue
+			}
+			if c.sf.kind(clauses[i]) == .case_clause {
+				c_expr := c.sf.tree.expression_of(clauses[i])
+				if c_expr != mem.nil_node_id {
+					n := c.narrow_type_by_condition(base_ty, c_expr, want_true, mut state)
+					if (c.store.flags(n) & tf_never) == 0 {
+						matched_parts << n
+					}
+				}
+			}
+		}
+		if matched_parts.len == 0 {
+			return c.store.never_type
+		}
+		return c.get_union_type(matched_parts)
+	}
 
 	// Determine whether sw_expr matches our reference or a discriminant property of our reference
 	mut is_direct := c.is_matching_reference(sw_expr, state)
@@ -1387,6 +1449,8 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 					kept << m
 				} else if c.is_type_assignable_to(target, m) {
 					kept << target
+				} else if c.is_type_comparable_to(m, target) {
+					kept << c.get_intersection_type([m, target])
 				}
 			} else {
 				if !c.is_type_assignable_to(m, target) {
@@ -1701,4 +1765,93 @@ fn (mut c Checker) is_flow_reachable_worker(flow_id mem.FlowId, depth int) bool 
 		return true
 	}
 	return c.is_flow_reachable_worker(f.antecedent, depth + 1)
+}
+
+fn (mut c Checker) is_symbol_reassigned_in_current_file(sym_id GlobalSymbolId) bool {
+	if sym_id == nil_global_symbol_id || isnil(c.bf) || isnil(c.sf) {
+		return true
+	}
+	if c.reassigned_flow_file != c.file_idx {
+		c.reassigned_flow_syms.clear()
+		c.reassigned_flow_file = c.file_idx
+		for i in 1 .. c.bf.flows.nodes.len {
+			fn_data := c.bf.flows.nodes[i]
+			if (fn_data.flags & binder.flow_assignment) == 0 || fn_data.node == mem.nil_node_id {
+				continue
+			}
+			fk := c.sf.kind(fn_data.node)
+			if fk == .binary_expression {
+				left := c.sf.tree.get_node_field_row(fn_data.node, &ast.slot_left)
+				lsym := c.get_resolved_symbol(left)
+				if lsym != nil_global_symbol_id {
+					c.reassigned_flow_syms.set(u64(lsym), 1)
+				}
+			} else if fk == .prefix_unary_expression || fk == .postfix_unary_expression {
+				op := c.sf.tree.expression_of(fn_data.node)
+				osym := c.get_resolved_symbol(op)
+				if osym != nil_global_symbol_id {
+					c.reassigned_flow_syms.set(u64(osym), 1)
+				}
+			} else if fk == .identifier {
+				p := binder.walk_up_parenthesized_expressions(c.sf, c.sf.tree.parent(fn_data.node))
+				pk := if p != mem.nil_node_id { c.sf.kind(p) } else { ast.SyntaxKind.unknown }
+				if pk == .binary_expression || pk == .prefix_unary_expression
+					|| pk == .postfix_unary_expression || pk == .for_in_statement
+					|| pk == .for_of_statement {
+					isym := c.get_resolved_symbol(fn_data.node)
+					if isym != nil_global_symbol_id {
+						c.reassigned_flow_syms.set(u64(isym), 1)
+					}
+				}
+			}
+		}
+	}
+	return c.reassigned_flow_syms.contains(u64(sym_id))
+}
+
+fn (c &Checker) find_outer_flow_for_closure(fn_node mem.NodeId, start_flow_id mem.FlowId) mem.FlowId {
+	mut cur := fn_node
+	for _ in 0 .. 4 {
+		p := c.sf.tree.parent(cur)
+		if p == mem.nil_node_id {
+			break
+		}
+		pf := c.bf.flow_of(p)
+		if pf != mem.nil_flow_id && pf != start_flow_id {
+			return pf
+		}
+		pk := c.sf.kind(p)
+		if pk == .call_expression || pk == .new_expression {
+			mut callee := c.sf.tree.expression_of(p)
+			for _ in 0 .. 6 {
+				if callee == mem.nil_node_id {
+					break
+				}
+				cf := c.bf.flow_of(callee)
+				if cf != mem.nil_flow_id && cf != start_flow_id {
+					return cf
+				}
+				ck := c.sf.kind(callee)
+				if ck == .property_access_expression {
+					pn := c.sf.tree.name_of(callee)
+					if pn != mem.nil_node_id {
+						pf2 := c.bf.flow_of(pn)
+						if pf2 != mem.nil_flow_id && pf2 != start_flow_id {
+							return pf2
+						}
+					}
+					callee = c.sf.tree.expression_of(callee)
+				} else if ck == .element_access_expression || ck == .call_expression {
+					callee = c.sf.tree.expression_of(callee)
+				} else {
+					break
+				}
+			}
+		} else if pk == .function_declaration || pk == .function_expression
+			|| pk == .arrow_function || pk == .method_declaration || pk == .source_file {
+			break
+		}
+		cur = p
+	}
+	return mem.nil_flow_id
 }

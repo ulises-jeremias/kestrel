@@ -87,6 +87,7 @@ const default_relation_budget = 25000
 const max_relation_cache_entries = u64(2_000_000)
 const tf_cacheable_rel = tf_structured_type | tf_conditional | tf_indexed_access
 
+@[nocopy]
 struct RelationState {
 mut:
 	kind                 RelationKind
@@ -443,6 +444,7 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	return res != .false_
 }
 
+@[noinline]
 fn (mut c Checker) materialize_relation_error_args(code u32, src_ty mem.TypeId, tgt_ty mem.TypeId, prop_atom mem.AtomId) []string {
 	return match code {
 		2353 { [c.atom_text(prop_atom), c.type_to_string(tgt_ty)] }
@@ -617,31 +619,25 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 }
 
 fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut state RelationState) Ternary {
-	if source_in == mem.nil_type_id || target_in == mem.nil_type_id {
+	if _unlikely_(source_in == mem.nil_type_id || target_in == mem.nil_type_id) {
 		return .true_
 	}
-	// Resolve fresh literals to regular when checking non-identical or comparing
-	source := if state.kind != .identical {
-		source_in
-	} else {
-		source_in
-	}
+	source := source_in
 	target := target_in
 
-	if source == target {
+	if _likely_(source == target) {
 		return .true_
 	}
-	if source == c.store.error_type || target == c.store.error_type
-		|| source == c.store.wildcard_type || target == c.store.wildcard_type {
+	if _unlikely_(source == c.store.error_type || target == c.store.error_type
+		|| source == c.store.wildcard_type || target == c.store.wildcard_type) {
 		return .true_
 	}
 
 	sd := c.store.get(source)
 	td := c.store.get(target)
 	// Unwrap transparent NoInfer<T> wrapper during type relations
-	if sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
-		&& c.store.get(sd.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol(c.store.get(sd.type0).symbol).name == 'NoInfer' {
+	if _unlikely_(sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
+		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0) {
 		return c.relate_types(c.store.type_list_at(sd.scalar0), target, mut state)
 	}
 	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
@@ -881,6 +877,20 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		resolved := c.get_simplified_conditional_type(source)
 		if resolved != source && resolved != mem.nil_type_id {
 			return c.relate_types(resolved, target, mut state)
+		}
+		if state.kind == .assignable && td.kind != .conditional {
+			saved_err := state.error_node
+			state.error_node = mem.nil_node_id
+			t_ok := c.relate_types(sd.type2, target, mut state)
+			f_ok := if t_ok != .false_ {
+				c.relate_types(sd.type3, target, mut state)
+			} else {
+				Ternary.false_
+			}
+			state.error_node = saved_err
+			if t_ok != .false_ && f_ok != .false_ {
+				return if t_ok == .maybe || f_ok == .maybe { Ternary.maybe } else { Ternary.true_ }
+			}
 		}
 	}
 	if td.kind == .conditional {
@@ -2005,6 +2015,11 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 		}
 		if !matched {
+			if state.kind != .strict_subtype && (sd.flags & tf_primitive) == 0
+				&& (t_kt.flags & tf_string) != 0
+				&& (c.store.flags(t_ix.value_type) & tf_any) != 0 {
+				continue
+			}
 			// Fresh object literal / interface without explicit index signature:
 			// in TS, anonymous object types satisfy index signature if all their properties do;
 			// interfaces without index signature fail `TS2322` ("Index signature for type '...' is missing in type '...'").

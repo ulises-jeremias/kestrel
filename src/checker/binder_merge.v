@@ -915,12 +915,13 @@ fn (mut env ProgramEnv) merge_all_files() {
 			if target_fid != mem.nil_file_id {
 				t_idx := env.file_index(target_fid)
 				if t_idx >= 0 && env.module_symbols[t_idx] != nil_global_symbol_id {
-					env.merge_symbol_data(env.module_symbols[t_idx], aug_gid, false)
+					env.merge_symbol_data_ex(env.module_symbols[t_idx], aug_gid, false,
+						true)
 					continue
 				}
 			}
 			if existing := env.ambient_modules[mod_name] {
-				env.merge_symbol_data(existing, aug_gid, false)
+				env.merge_symbol_data_ex(existing, aug_gid, false, true)
 			}
 		}
 	}
@@ -1083,10 +1084,16 @@ fn (mut env ProgramEnv) report_merge_conflict(src_gid GlobalSymbolId) {
 }
 
 fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId, is_global bool) {
+	env.merge_symbol_data_ex(dst, src, is_global, false)
+}
+
+fn (mut env ProgramEnv) merge_symbol_data_ex(dst GlobalSymbolId, src GlobalSymbolId, is_global bool, prepend_aug_overloads bool) {
 	if dst == src || dst == nil_global_symbol_id || src == nil_global_symbol_id {
 		return
 	}
-	env.symbols[dst].flags |= env.symbols[src].flags
+	dst_flags := env.symbols[dst].flags
+	src_flags := env.symbols[src].flags
+	env.symbols[dst].flags |= src_flags
 	if env.symbols[dst].value_decl == mem.nil_node_id && env.symbols[src].value_decl != mem.nil_node_id {
 		env.symbols[dst].value_file = env.symbols[src].value_file
 		env.symbols[dst].value_decl = env.symbols[src].value_decl
@@ -1095,11 +1102,20 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 	if src_decls.len > 0 {
 		old_dst := env.symbols[dst].declarations
 		mut merged := env.decl_arena.alloc_slice(old_dst.len + src_decls.len)
+		prepend := prepend_aug_overloads && (dst_flags & (binder.sym_function | binder.sym_method)) != 0
+			&& (src_flags & (binder.sym_function | binder.sym_method)) != 0
 		unsafe {
-			if old_dst.len > 0 {
-				C.memcpy(merged.data, old_dst.data, uint(old_dst.len) * sizeof(SymbolDecl))
+			if prepend {
+				C.memcpy(merged.data, src_decls.data, uint(src_decls.len) * sizeof(SymbolDecl))
+				if old_dst.len > 0 {
+					C.memcpy(&SymbolDecl(merged.data) + src_decls.len, old_dst.data, uint(old_dst.len) * sizeof(SymbolDecl))
+				}
+			} else {
+				if old_dst.len > 0 {
+					C.memcpy(merged.data, old_dst.data, uint(old_dst.len) * sizeof(SymbolDecl))
+				}
+				C.memcpy(&SymbolDecl(merged.data) + old_dst.len, src_decls.data, uint(src_decls.len) * sizeof(SymbolDecl))
 			}
-			C.memcpy(&SymbolDecl(merged.data) + old_dst.len, src_decls.data, uint(src_decls.len) * sizeof(SymbolDecl))
 		}
 		env.symbols[dst].declarations = merged
 		for d in src_decls {
@@ -1117,7 +1133,7 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 		meid = edge.next
 		if existing_m := env.get_member(dst, mk) {
 			if existing_m != mv {
-				env.merge_symbol_data(existing_m, mv, is_global)
+				env.merge_symbol_data_ex(existing_m, mv, is_global, prepend_aug_overloads)
 			}
 		} else {
 			env.set_member(dst, mk, mv)
@@ -1136,11 +1152,12 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 					&& (env.symbols[ev].flags & binder.sym_alias) == 0 {
 					resolved_e := env.follow_reexport_alias(existing_e)
 					if resolved_e != nil_global_symbol_id && resolved_e != existing_e {
-						env.merge_symbol_data(resolved_e, ev, is_global)
+						env.merge_symbol_data_ex(resolved_e, ev, is_global,
+							prepend_aug_overloads)
 						continue
 					}
 				}
-				env.merge_symbol_data(existing_e, ev, is_global)
+				env.merge_symbol_data_ex(existing_e, ev, is_global, prepend_aug_overloads)
 			}
 		} else {
 			if !is_global && (env.symbols[dst].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0
@@ -1151,7 +1168,8 @@ fn (mut env ProgramEnv) merge_symbol_data(dst GlobalSymbolId, src GlobalSymbolId
 					re_target := env.lookup_module_export_for_merge(dst, ek_name, 0)
 					if re_target != nil_global_symbol_id
 						&& (env.symbols[re_target].flags & binder.sym_alias) == 0 {
-						env.merge_symbol_data(re_target, ev, is_global)
+						env.merge_symbol_data_ex(re_target, ev, is_global,
+							prepend_aug_overloads)
 						env.set_export(dst, ek, re_target)
 						continue
 					}
@@ -1191,7 +1209,10 @@ fn (mut env ProgramEnv) follow_reexport_alias(sym_id GlobalSymbolId) GlobalSymbo
 				return cur
 			}
 			nr := binder.new_name_resolver(bf, env.options, binder.nil_symbol_table_id)
-			lsym := nr.resolve(d.node, exp_name, binder.sym_value | binder.sym_type | binder.sym_namespace)
+			mut lsym := nr.resolve(d.node, exp_name, binder.sym_value | binder.sym_type | binder.sym_namespace)
+			if lsym == mem.nil_symbol_id {
+				lsym = nr.resolve(exp_decl, exp_name, binder.sym_alias)
+			}
 			if lsym == mem.nil_symbol_id {
 				return cur
 			}
