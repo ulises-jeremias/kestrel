@@ -535,3 +535,92 @@ fn test_atom_table_unmanaged_multi_chunk() {
 		assert table.intern(s) == ids[i]
 	}
 }
+
+fn test_flat_map_u64_generation_clear_wraparound() {
+	mut m := new_flat_map_u64[u32](16)
+	defer {
+		m.free()
+	}
+	// Run 33,000 generation-tagged clears (> u16(32767) wraparound!) with inserts + deletes
+	for round in 0 .. 33000 {
+		k1 := u64(round) * 2654435761 + 1
+		k2 := u64(round) * 11400714819323198485 + 7
+		m.set(k1, u32(round))
+		m.set(k2, u32(round + 100))
+		if (round & 7) == 0 {
+			assert m.delete(k1)
+			assert !m.contains(k1)
+			assert m.get_or_default(k2, 0) == u32(round + 100)
+		} else {
+			assert m.get_or_default(k1, 0) == u32(round)
+		}
+		// Previous round's keys must NEVER leak through after generation bump
+		if round > 0 {
+			prev_k2 := u64(round - 1) * 11400714819323198485 + 7
+			if prev_k2 != k1 && prev_k2 != k2 {
+				assert m.get(prev_k2) == none
+			}
+		}
+		m.clear()
+		assert m.count() == 0
+		// Verify double-clear is a safe no-op
+		m.clear()
+		assert m.count() == 0
+	}
+	// Verify map still accepts inserts and rehashes cleanly after wraparound
+	for i in u64(1) .. u64(200) {
+		m.set(i * 13, u32(i * 5))
+	}
+	assert m.count() == 199
+	for i in u64(1) .. u64(200) {
+		assert (m.get(i * 13) or { 0 }) == u32(i * 5)
+	}
+}
+
+fn test_flat_map_u32_tombstone_churn_and_clear() {
+	mut m := new_flat_map_u32(8)
+	defer {
+		m.free()
+	}
+	for round in 0 .. 200 {
+		base := u32(round * 32)
+		for i in u32(0) .. u32(20) {
+			m.set(base + i, base + i + 1)
+		}
+		for i in u32(0) .. u32(18) {
+			assert m.delete(base + i)
+		}
+	}
+	assert m.count() == 400
+	m.clear()
+	assert m.count() == 0
+	m.clear()
+	assert m.count() == 0
+}
+
+fn test_shared_with_cap_grow_and_reclaim_retired() {
+	mut pmap := new_shared_pair_map_with_cap(16)
+	defer {
+		pmap.free()
+	}
+	// Force multiple shard doublings across shards
+	for i in u64(1) .. u64(8000) {
+		assert pmap.insert_or_get(i * 0x9e37_79b9_7f4a_7c15, u32(i)) == u32(i)
+	}
+	pmap.reclaim_retired()
+	for i in u64(1) .. u64(8000) {
+		assert (pmap.get(i * 0x9e37_79b9_7f4a_7c15) or { 0 }) == u32(i)
+	}
+
+	mut sset := new_shared_handle_set_with_cap(16)
+	defer {
+		sset.free()
+	}
+	for i in u32(1) .. u32(8000) {
+		assert sset.insert(hash_u32(i), i)
+	}
+	sset.reclaim_retired()
+	for i in u32(1) .. u32(8000) {
+		assert sset.contains(hash_u32(i), i)
+	}
+}

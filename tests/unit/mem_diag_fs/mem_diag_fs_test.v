@@ -182,3 +182,31 @@ fn test_wave8_unmanaged_node_pool_and_zero_gc_diag_builder() {
 	})
 	assert out == "test.ts(1,1): error TS1005: ';' expected.\n"
 }
+
+fn test_wave9_flat_map_gen_clear_and_shared_cap_reclaim() {
+	mut m := mem.new_flat_map_u64[u32](8)
+	for round in 0 .. 250 {
+		m.set(u64(round + 1), u32(round * 3))
+		assert (m.get(u64(round + 1)) or { 0 }) == u32(round * 3)
+		m.clear()
+		assert m.count() == 0
+		assert m.get(u64(round + 1)) == none
+	}
+	m.free()
+
+	mut pmap := mem.new_shared_pair_map_with_cap(16)
+	for i in u64(1) .. u64(2500) {
+		assert pmap.insert_or_get(i * 1000003, u32(i)) == u32(i)
+	}
+	pmap.reclaim_retired()
+	assert (pmap.get(250 * 1000003) or { 0 }) == 250
+	pmap.free()
+
+	mut sset := mem.new_shared_handle_set_with_cap(16)
+	for i in u32(1) .. u32(2500) {
+		assert sset.insert(mem.hash_u32(i), i)
+	}
+	sset.reclaim_retired()
+	assert sset.contains(mem.hash_u32(250), 250)
+	sset.free()
+}

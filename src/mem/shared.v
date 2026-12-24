@@ -48,7 +48,7 @@ pub fn (mut c CancelToken) reset() {
 const shared_shard_bits = 6
 const shared_shards = 1 << shared_shard_bits // 64
 const shared_shard_mask = shared_shards - 1
-const shared_tail_slots = 16
+const shared_tail_slots = 32
 const shared_max_gens = 30
 
 const set_slot_frozen = u64(1) << 32
@@ -64,8 +64,8 @@ fn mix_hash32(hash u32) u32 {
 
 @[inline; ignore_overflow]
 fn mix_pair64(key u64) u32 {
-	x := key * spread_mix
-	return u32(((x ^ (x >> 32)) * spread_mix) >> 32)
+	h := (key ^ (key >> 27)) * u64(0x94d0_49bb_1331_11eb)
+	return u32(h ^ (h >> 32))
 }
 
 @[inline]
@@ -87,21 +87,23 @@ fn new_shared_set_array(homes u32) &SharedSetArray {
 	unsafe {
 		slots[total] = set_slot_end
 	}
-	return &SharedSetArray{
-		slots: slots
-		total: total
-		mask: homes - 1
-		homes: homes
-	}
+	mut arr := alloc_noscan_item[SharedSetArray]()
+	arr.slots = slots
+	arr.total = total
+	arr.mask = homes - 1
+	arr.homes = homes
+	return arr
 }
 
 @[aligned: 64]
 struct SharedSetShard {
 mut:
-	gen     u64
-	count   u64
-	grow_mu sync.Mutex
-	arrs    [30]&SharedSetArray
+	gen            u64
+	arrs           [30]&SharedSetArray // arrs[0..6] share cache line 0 with gen (read-only between grows)
+	count          u64
+	grow_mu        sync.Mutex
+	retired_count  int
+	retired_arrays [30]&SharedSetArray
 }
 
 @[noinit]
@@ -114,6 +116,20 @@ mut:
 pub fn new_shared_handle_set(initial_homes_per_shard int) &SharedHandleSet {
 	mut homes := u32(64)
 	for int(homes) < initial_homes_per_shard {
+		homes <<= 1
+	}
+	mut s := &SharedHandleSet{}
+	for i in 0 .. shared_shards {
+		s.shards[i].arrs[0] = new_shared_set_array(homes)
+		stdatomic.store_u64(&s.shards[i].gen, 0)
+	}
+	return s
+}
+
+@[must_use]
+pub fn new_shared_handle_set_with_cap(initial_shard_cap int) &SharedHandleSet {
+	mut homes := u32(16)
+	for int(homes) < initial_shard_cap {
 		homes <<= 1
 	}
 	mut s := &SharedHandleSet{}
@@ -163,9 +179,7 @@ fn (mut s SharedHandleSet) grow_shard(shard_idx int, expected_gen u64) {
 			}
 			if unsafe { new_arr.slots[dst] } == set_slot_end {
 				free_noscan(new_arr.slots)
-				unsafe {
-					free(new_arr)
-				}
+				free_noscan(new_arr)
 				new_homes *= 2
 				new_arr = new_shared_set_array(new_homes)
 				for j in 0 .. i {
@@ -196,6 +210,10 @@ fn (mut s SharedHandleSet) grow_shard(shard_idx int, expected_gen u64) {
 	next_gen := cur_gen + 1
 	sh.arrs[next_gen] = new_arr
 	stdatomic.store_u64(&sh.gen, next_gen)
+	if sh.retired_count < shared_max_gens {
+		sh.retired_arrays[sh.retired_count] = old_arr
+		sh.retired_count++
+	}
 }
 
 pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
@@ -419,17 +437,51 @@ pub fn (s &SharedHandleSet) count() int {
 	return int(total)
 }
 
+// reclaim_retired frees superseded shard generation buffers when no concurrent
+// readers or writers are active (quiesced safe-point only).
+pub fn (mut s SharedHandleSet) reclaim_retired() {
+	for i in 0 .. shared_shards {
+		s.shards[i].grow_mu.lock()
+		cur_g := int(stdatomic.load_u64(&s.shards[i].gen))
+		for g in 0 .. cur_g {
+			s.shards[i].arrs[g] = unsafe { nil }
+		}
+		for ri in 0 .. s.shards[i].retired_count {
+			arr := s.shards[i].retired_arrays[ri]
+			if unsafe { arr != nil } {
+				free_noscan(arr.slots)
+				free_noscan(arr)
+				s.shards[i].retired_arrays[ri] = unsafe { nil }
+			}
+		}
+		s.shards[i].retired_count = 0
+		s.shards[i].grow_mu.unlock()
+	}
+}
+
 pub fn (mut s SharedHandleSet) free() {
 	for i in 0 .. shared_shards {
 		s.shards[i].grow_mu.lock()
+		for ri in 0 .. s.shards[i].retired_count {
+			rarr := s.shards[i].retired_arrays[ri]
+			if unsafe { rarr != nil } {
+				for g in 0 .. shared_max_gens {
+					if s.shards[i].arrs[g] == rarr {
+						s.shards[i].arrs[g] = unsafe { nil }
+					}
+				}
+				free_noscan(rarr.slots)
+				free_noscan(rarr)
+				s.shards[i].retired_arrays[ri] = unsafe { nil }
+			}
+		}
+		s.shards[i].retired_count = 0
 		max_g := int(stdatomic.load_u64(&s.shards[i].gen))
 		for g in 0 .. max_g + 1 {
 			arr := s.shards[i].arrs[g]
 			if unsafe { arr != nil } {
 				free_noscan(arr.slots)
-				unsafe {
-					free(arr)
-				}
+				free_noscan(arr)
 				s.shards[i].arrs[g] = unsafe { nil }
 			}
 		}
@@ -467,21 +519,23 @@ fn new_shared_pair_array(homes u32) &SharedPairArray {
 	unsafe {
 		words[total * 2] = pair_end_key
 	}
-	return &SharedPairArray{
-		words: words
-		total: total
-		mask: homes - 1
-		homes: homes
-	}
+	mut arr := alloc_noscan_item[SharedPairArray]()
+	arr.words = words
+	arr.total = total
+	arr.mask = homes - 1
+	arr.homes = homes
+	return arr
 }
 
 @[aligned: 64]
 struct SharedPairShard {
 mut:
-	gen     u64
-	count   u64
-	grow_mu sync.Mutex
-	arrs    [30]&SharedPairArray
+	gen            u64
+	arrs           [30]&SharedPairArray // arrs[0..6] share cache line 0 with gen (read-only between grows)
+	count          u64
+	grow_mu        sync.Mutex
+	retired_count  int
+	retired_arrays [30]&SharedPairArray
 }
 
 @[noinit]
@@ -507,8 +561,22 @@ pub fn new_shared_pair_map(initial_homes_per_shard int) &SharedPairMap {
 	return m
 }
 
+@[must_use]
+pub fn new_shared_pair_map_with_cap(initial_shard_cap int) &SharedPairMap {
+	mut homes := u32(16)
+	for int(homes) < initial_shard_cap {
+		homes <<= 1
+	}
+	mut m := &SharedPairMap{}
+	for i in 0 .. shared_shards {
+		m.shards[i].arrs[0] = new_shared_pair_array(homes)
+		stdatomic.store_u64(&m.shards[i].gen, 0)
+	}
+	return m
+}
+
 @[inline]
-fn (m &SharedPairMap) special_cell_ptr(key u64) ?&u64 {
+fn (m &SharedPairMap) special_cell_raw(key u64) &u64 {
 	if key == 0 {
 		return unsafe { &m.zero_cell }
 	}
@@ -518,7 +586,7 @@ fn (m &SharedPairMap) special_cell_ptr(key u64) ?&u64 {
 	if key == pair_end_key {
 		return unsafe { &m.end_key_cell }
 	}
-	return none
+	return unsafe { nil }
 }
 
 fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
@@ -565,9 +633,7 @@ fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 			}
 			if unsafe { new_arr.words[dst * 2] } == pair_end_key {
 				free_noscan(new_arr.words)
-				unsafe {
-					free(new_arr)
-				}
+				free_noscan(new_arr)
 				new_homes *= 2
 				new_arr = new_shared_pair_array(new_homes)
 				for j in 0 .. i {
@@ -601,18 +667,25 @@ fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 	next_gen := cur_gen + 1
 	sh.arrs[next_gen] = new_arr
 	stdatomic.store_u64(&sh.gen, next_gen)
+	if sh.retired_count < shared_max_gens {
+		sh.retired_arrays[sh.retired_count] = old_arr
+		sh.retired_count++
+	}
 }
 
 pub fn (m &SharedPairMap) get(key u64) ?u32 {
-	if cell_ptr := m.special_cell_ptr(key) {
-		mut cell := stdatomic.load_u64(cell_ptr)
-		for cell == pair_reserving {
-			cell = stdatomic.load_u64(cell_ptr)
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		cell_ptr := m.special_cell_raw(key)
+		if cell_ptr != unsafe { nil } {
+			mut cell := stdatomic.load_u64(cell_ptr)
+			for cell == pair_reserving {
+				cell = stdatomic.load_u64(cell_ptr)
+			}
+			if (cell & pair_present) != 0 {
+				return u32(cell)
+			}
+			return none
 		}
-		if (cell & pair_present) != 0 {
-			return u32(cell)
-		}
-		return none
 	}
 	pm := mix_pair64(key)
 	shard_idx := shared_shard_of(pm)
@@ -649,14 +722,17 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 
 // insert_or_get inserts (key -> val) if absent, returning the winning value.
 pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
-	if cell_ptr := m.special_cell_ptr(key) {
-		for {
-			cur := stdatomic.load_u64(cell_ptr)
-			if (cur & pair_present) != 0 {
-				return u32(cur)
-			}
-			if cur == 0 && stdatomic.compare_and_swap_u64(cell_ptr, 0, pair_present | u64(val)) {
-				return val
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		cell_ptr := m.special_cell_raw(key)
+		if cell_ptr != unsafe { nil } {
+			for {
+				cur := stdatomic.load_u64(cell_ptr)
+				if (cur & pair_present) != 0 {
+					return u32(cur)
+				}
+				if cur == 0 && stdatomic.compare_and_swap_u64(cell_ptr, 0, pair_present | u64(val)) {
+					return val
+				}
 			}
 		}
 	}
@@ -716,16 +792,19 @@ pub fn (mut m SharedPairMap) get_or_insert_ctx(key u64, ctx voidptr, create fn (
 // guaranteeing create(ctx) runs at most once per key across all threads.
 // Precondition: create(ctx) MUST NOT re-entrantly access this same SharedPairMap.
 pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
-	if cell_ptr := m.special_cell_ptr(key) {
-		for {
-			cur := stdatomic.load_u64(cell_ptr)
-			if (cur & pair_present) != 0 {
-				return u32(cur)
-			}
-			if cur == 0 && stdatomic.compare_and_swap_u64(cell_ptr, 0, pair_reserving) {
-				val := create(ctx)
-				stdatomic.store_u64(cell_ptr, pair_present | u64(val))
-				return val
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		cell_ptr := m.special_cell_raw(key)
+		if cell_ptr != unsafe { nil } {
+			for {
+				cur := stdatomic.load_u64(cell_ptr)
+				if (cur & pair_present) != 0 {
+					return u32(cur)
+				}
+				if cur == 0 && stdatomic.compare_and_swap_u64(cell_ptr, 0, pair_reserving) {
+					val := create(ctx)
+					stdatomic.store_u64(cell_ptr, pair_present | u64(val))
+					return val
+				}
 			}
 		}
 	}
@@ -780,17 +859,51 @@ pub fn (m &SharedPairMap) count() int {
 	return int(total)
 }
 
+// reclaim_retired frees superseded shard generation buffers when no concurrent
+// readers or writers are active (quiesced safe-point only).
+pub fn (mut m SharedPairMap) reclaim_retired() {
+	for i in 0 .. shared_shards {
+		m.shards[i].grow_mu.lock()
+		cur_g := int(stdatomic.load_u64(&m.shards[i].gen))
+		for g in 0 .. cur_g {
+			m.shards[i].arrs[g] = unsafe { nil }
+		}
+		for ri in 0 .. m.shards[i].retired_count {
+			arr := m.shards[i].retired_arrays[ri]
+			if unsafe { arr != nil } {
+				free_noscan(arr.words)
+				free_noscan(arr)
+				m.shards[i].retired_arrays[ri] = unsafe { nil }
+			}
+		}
+		m.shards[i].retired_count = 0
+		m.shards[i].grow_mu.unlock()
+	}
+}
+
 pub fn (mut m SharedPairMap) free() {
 	for i in 0 .. shared_shards {
 		m.shards[i].grow_mu.lock()
+		for ri in 0 .. m.shards[i].retired_count {
+			rarr := m.shards[i].retired_arrays[ri]
+			if unsafe { rarr != nil } {
+				for g in 0 .. shared_max_gens {
+					if m.shards[i].arrs[g] == rarr {
+						m.shards[i].arrs[g] = unsafe { nil }
+					}
+				}
+				free_noscan(rarr.words)
+				free_noscan(rarr)
+				m.shards[i].retired_arrays[ri] = unsafe { nil }
+			}
+		}
+		m.shards[i].retired_count = 0
 		max_g := int(stdatomic.load_u64(&m.shards[i].gen))
 		for g in 0 .. max_g + 1 {
 			arr := m.shards[i].arrs[g]
 			if unsafe { arr != nil } {
 				free_noscan(arr.words)
-				unsafe {
-					free(arr)
-				}
+				free_noscan(arr)
 				m.shards[i].arrs[g] = unsafe { nil }
 			}
 		}

@@ -17,11 +17,29 @@ mut:
 	slots         []FlatSlotU32
 	mask          u32
 	len           int
+	tombstones    int
 	grow          int
 	has_empty_key bool
 	empty_key_val u32
 	has_tomb_key  bool
 	tomb_key_val  u32
+}
+
+fn make_flat_slots_u32(cap int) []FlatSlotU32 {
+	bytes := uint(cap) * uint(sizeof(FlatSlotU32))
+	ptr := alloc_noscan_raw(bytes)
+	unsafe {
+		C.memset(ptr, 0xff, bytes)
+	}
+	return unsafe {
+		array{
+			data: ptr
+			len: cap
+			cap: cap
+			element_size: int(sizeof(FlatSlotU32))
+			flags: .noscan_data
+		}
+	}
 }
 
 @[must_use]
@@ -31,14 +49,11 @@ pub fn new_flat_map_u32(initial_cap int) FlatMapU32 {
 	for cap < target {
 		cap <<= 1
 	}
-	mut slots := make_unmanaged_array[FlatSlotU32](cap, cap)
-	unsafe {
-		C.memset(slots.data, 0xff, uint(cap) * uint(sizeof(FlatSlotU32)))
-	}
 	return FlatMapU32{
-		slots: slots
+		slots: make_flat_slots_u32(cap)
 		mask: u32(cap - 1)
 		len: 0
+		tombstones: 0
 		grow: (cap * 3) >> 2
 	}
 }
@@ -57,11 +72,7 @@ pub fn hash_u32(x u32) u32 {
 @[direct_array_access]
 fn (mut m FlatMapU32) rehash(new_cap int) {
 	old := m.slots
-	mut next := make_unmanaged_array[FlatSlotU32](new_cap, new_cap)
-	unsafe {
-		C.memset(next.data, 0xff, uint(new_cap) * uint(sizeof(FlatSlotU32)))
-	}
-	m.slots = next
+	m.slots = make_flat_slots_u32(new_cap)
 	m.mask = u32(new_cap - 1)
 	m.grow = (new_cap * 3) >> 2
 	mut active := 0
@@ -72,6 +83,7 @@ fn (mut m FlatMapU32) rehash(new_cap int) {
 		active++
 	}
 	m.len = active
+	m.tombstones = 0
 	for i in 0 .. old.len {
 		k := old[i].key
 		if k != empty_key_u32 && k != tombstone_key_u32 {
@@ -108,8 +120,9 @@ pub fn (mut m FlatMapU32) set(key u32, val u32) {
 		m.tomb_key_val = val
 		return
 	}
-	if _unlikely_(m.len >= m.grow) {
-		m.rehash(m.slots.len * 2)
+	if _unlikely_(m.len + m.tombstones >= m.grow) {
+		next_cap := if m.tombstones > m.len { m.slots.len } else { m.slots.len * 2 }
+		m.rehash(next_cap)
 	}
 	mut idx := hash_u32(key) & m.mask
 	mut first_tomb := -1
@@ -117,6 +130,9 @@ pub fn (mut m FlatMapU32) set(key u32, val u32) {
 		k := m.slots[idx].key
 		if k == empty_key_u32 {
 			target := if first_tomb >= 0 { u32(first_tomb) } else { idx }
+			if first_tomb >= 0 {
+				m.tombstones--
+			}
 			m.slots[target].key = key
 			m.slots[target].val = val
 			m.len++
@@ -231,6 +247,7 @@ pub fn (mut m FlatMapU32) delete(key u32) bool {
 			m.slots[idx].key = tombstone_key_u32
 			m.slots[idx].val = 0
 			m.len--
+			m.tombstones++
 			return true
 		}
 		if k == empty_key_u32 {
@@ -248,6 +265,9 @@ pub fn (m &FlatMapU32) count() int {
 
 @[direct_array_access]
 pub fn (mut m FlatMapU32) clear() {
+	if m.len == 0 && m.tombstones == 0 {
+		return
+	}
 	if m.slots.len > 0 && m.slots.data != unsafe { nil } {
 		unsafe {
 			C.memset(m.slots.data, 0xff, uint(m.slots.len) * uint(sizeof(FlatSlotU32)))
@@ -258,6 +278,7 @@ pub fn (mut m FlatMapU32) clear() {
 	m.has_tomb_key = false
 	m.tomb_key_val = 0
 	m.len = 0
+	m.tombstones = 0
 }
 
 pub fn (mut m FlatMapU32) free() {
@@ -269,6 +290,7 @@ pub fn (mut m FlatMapU32) free() {
 	m.mask = 0
 	m.grow = 0
 	m.len = 0
+	m.tombstones = 0
 }
 
 // Generic FlatMap[V] mapping u32 -> V with flat value slab storage.
@@ -428,7 +450,8 @@ pub fn (mut m FlatMap[V]) free() {
 
 // ============================================================================
 // FlatMapU64[V]: Zero-GC-pointer unmanaged C-heap open-addressing u64 -> V map
-// Backed by alloc_noscan_zero (C.calloc) / free_noscan (C.free).
+// Single packed C.malloc allocation [states(u16) | keys(u64) | vals(V)], only
+// zeroing `states` (2 * cap B) with O(1) generation-tagged clear().
 // ============================================================================
 
 @[inline; noalloc; ignore_overflow]
@@ -444,7 +467,7 @@ pub fn hash_u64(x u64) u64 {
 
 pub struct FlatMapU64[V] {
 mut:
-	states     &u8  = unsafe { nil }
+	states     &u16 = unsafe { nil } // base pointer for single [states | keys | vals] allocation
 	keys       &u64 = unsafe { nil }
 	vals       &V   = unsafe { nil }
 	cap        int
@@ -452,27 +475,48 @@ mut:
 	len        int
 	tombstones int
 	grow       int
+	gen        u16 = 1
+}
+
+@[inline]
+fn alloc_flat_u64_buf[V](cap int) (&u16, &u64, &V) {
+	states_bytes := uint(cap) * 2
+	keys_bytes := uint(cap) * 8
+	v_sz := if uint(sizeof(V)) == 0 { uint(1) } else { uint(sizeof(V)) }
+	vals_bytes := uint(cap) * v_sz
+	buf := alloc_noscan_raw(states_bytes + keys_bytes + vals_bytes)
+	unsafe {
+		C.memset(buf, 0, states_bytes)
+	}
+	states := unsafe { &u16(buf) }
+	keys := unsafe { &u64(&u8(buf) + states_bytes) }
+	vals := unsafe { &V(&u8(buf) + states_bytes + keys_bytes) }
+	return states, keys, vals
 }
 
 @[must_use]
 pub fn new_flat_map_u64[V](initial_cap int) FlatMapU64[V] {
 	if initial_cap <= 0 {
-		return FlatMapU64[V]{}
+		return FlatMapU64[V]{
+			gen: 1
+		}
 	}
 	mut cap := 16
 	target := initial_cap * 2
 	for cap < target {
 		cap <<= 1
 	}
+	states, keys, vals := alloc_flat_u64_buf[V](cap)
 	return FlatMapU64[V]{
-		states: &u8(alloc_noscan_zero(uint(cap)))
-		keys: alloc_noscan_array[u64](cap)
-		vals: alloc_noscan_array[V](cap)
+		states: states
+		keys: keys
+		vals: vals
 		cap: cap
 		mask: u64(cap - 1)
 		len: 0
 		tombstones: 0
 		grow: (cap * 3) >> 2
+		gen: 1
 	}
 }
 
@@ -481,26 +525,31 @@ fn (mut m FlatMapU64[V]) rehash(new_cap int) {
 	old_keys := m.keys
 	old_vals := m.vals
 	old_cap := m.cap
+	old_gen := if m.gen == 0 { u16(1) } else { m.gen }
+	old_live := u16(old_gen << 1)
 
-	m.states = &u8(alloc_noscan_zero(uint(new_cap)))
-	m.keys = alloc_noscan_array[u64](new_cap)
-	m.vals = alloc_noscan_array[V](new_cap)
+	states, keys, vals := alloc_flat_u64_buf[V](new_cap)
+	m.states = states
+	m.keys = keys
+	m.vals = vals
 	m.cap = new_cap
 	m.mask = u64(new_cap - 1)
 	m.len = 0
 	m.tombstones = 0
 	m.grow = (new_cap * 3) >> 2
+	m.gen = 1
+	new_live := u16(2)
 
 	if old_states != unsafe { nil } {
 		for i in 0 .. old_cap {
-			if unsafe { old_states[i] } == slot_filled {
+			if unsafe { old_states[i] } == old_live {
 				k := unsafe { old_keys[i] }
 				mut idx := hash_u64(k) & m.mask
-				for unsafe { m.states[idx] } == slot_filled {
+				for unsafe { m.states[idx] } == new_live {
 					idx = (idx + 1) & m.mask
 				}
 				unsafe {
-					m.states[idx] = slot_filled
+					m.states[idx] = new_live
 					m.keys[idx] = k
 					m.vals[idx] = old_vals[i]
 				}
@@ -508,37 +557,40 @@ fn (mut m FlatMapU64[V]) rehash(new_cap int) {
 			}
 		}
 		free_noscan(old_states)
-		free_noscan(old_keys)
-		free_noscan(old_vals)
 	}
 }
 
 @[inline]
 pub fn (mut m FlatMapU64[V]) set(key u64, val V) {
-	if m.cap == 0 {
+	if _unlikely_(m.cap == 0) {
 		m.rehash(16)
-	} else if m.len + m.tombstones >= m.grow {
+	} else if _unlikely_(m.len + m.tombstones >= m.grow) {
 		next_cap := if m.tombstones > m.len { m.cap } else { m.cap * 2 }
 		m.rehash(next_cap)
 	}
+	if _unlikely_(m.gen == 0) {
+		m.gen = 1
+	}
+	live := u16(m.gen << 1)
+	tomb := live | u16(1)
 	mut idx := hash_u64(key) & m.mask
 	mut first_tomb := -1
 	for {
 		st := unsafe { m.states[idx] }
-		if st == slot_empty {
+		if st < live {
 			target := if first_tomb >= 0 { u64(first_tomb) } else { idx }
 			if first_tomb >= 0 {
 				m.tombstones--
 			}
 			unsafe {
-				m.states[target] = slot_filled
+				m.states[target] = live
 				m.keys[target] = key
 				m.vals[target] = val
 			}
 			m.len++
 			return
 		}
-		if st == slot_tomb {
+		if st == tomb {
 			if first_tomb < 0 {
 				first_tomb = int(idx)
 			}
@@ -557,13 +609,14 @@ pub fn (m &FlatMapU64[V]) get(key u64) ?V {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
 		return none
 	}
+	live := u16(m.gen << 1)
 	mut idx := hash_u64(key) & m.mask
 	for {
 		st := unsafe { m.states[idx] }
-		if st == slot_empty {
+		if st < live {
 			return none
 		}
-		if st == slot_filled && unsafe { m.keys[idx] } == key {
+		if st == live && unsafe { m.keys[idx] } == key {
 			return unsafe { m.vals[idx] }
 		}
 		idx = (idx + 1) & m.mask
@@ -576,13 +629,14 @@ pub fn (m &FlatMapU64[V]) get_or_default(key u64, default_val V) V {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
 		return default_val
 	}
+	live := u16(m.gen << 1)
 	mut idx := hash_u64(key) & m.mask
 	for {
 		st := unsafe { m.states[idx] }
-		if st == slot_empty {
+		if st < live {
 			return default_val
 		}
-		if st == slot_filled && unsafe { m.keys[idx] } == key {
+		if st == live && unsafe { m.keys[idx] } == key {
 			return unsafe { m.vals[idx] }
 		}
 		idx = (idx + 1) & m.mask
@@ -595,13 +649,14 @@ pub fn (m &FlatMapU64[V]) contains(key u64) bool {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
 		return false
 	}
+	live := u16(m.gen << 1)
 	mut idx := hash_u64(key) & m.mask
 	for {
 		st := unsafe { m.states[idx] }
-		if st == slot_empty {
+		if st < live {
 			return false
 		}
-		if st == slot_filled && unsafe { m.keys[idx] } == key {
+		if st == live && unsafe { m.keys[idx] } == key {
 			return true
 		}
 		idx = (idx + 1) & m.mask
@@ -613,15 +668,17 @@ pub fn (mut m FlatMapU64[V]) delete(key u64) bool {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
 		return false
 	}
+	live := u16(m.gen << 1)
+	tomb := live | u16(1)
 	mut idx := hash_u64(key) & m.mask
 	for {
 		st := unsafe { m.states[idx] }
-		if st == slot_empty {
+		if st < live {
 			return false
 		}
-		if st == slot_filled && unsafe { m.keys[idx] } == key {
+		if st == live && unsafe { m.keys[idx] } == key {
 			unsafe {
-				m.states[idx] = slot_tomb
+				m.states[idx] = tomb
 				m.vals[idx] = V{}
 			}
 			m.len--
@@ -638,12 +695,21 @@ pub fn (m &FlatMapU64[V]) count() int {
 	return m.len
 }
 
-// clear zeroes slot states in place without freeing backing buffers.
+// clear invalidates all slots in O(1) via generation increment (only zeroing
+// the u16 state buffer once every 32,766 clears on wraparound).
 @[inline]
 pub fn (mut m FlatMapU64[V]) clear() {
-	if m.cap > 0 && m.states != unsafe { nil } && (m.len > 0 || m.tombstones > 0) {
-		unsafe {
-			C.memset(m.states, 0, uint(m.cap))
+	if _unlikely_(m.len == 0 && m.tombstones == 0) {
+		return
+	}
+	if m.cap > 0 && m.states != unsafe { nil } {
+		if _unlikely_(m.gen >= 32767 || m.gen == 0) {
+			unsafe {
+				C.memset(m.states, 0, uint(m.cap) * 2)
+			}
+			m.gen = 1
+		} else {
+			m.gen++
 		}
 	}
 	m.len = 0
@@ -652,8 +718,6 @@ pub fn (mut m FlatMapU64[V]) clear() {
 
 pub fn (mut m FlatMapU64[V]) free() {
 	free_noscan(m.states)
-	free_noscan(m.keys)
-	free_noscan(m.vals)
 	m.states = unsafe { nil }
 	m.keys = unsafe { nil }
 	m.vals = unsafe { nil }
@@ -662,4 +726,5 @@ pub fn (mut m FlatMapU64[V]) free() {
 	m.len = 0
 	m.tombstones = 0
 	m.grow = 0
+	m.gen = 1
 }

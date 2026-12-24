@@ -16,6 +16,18 @@ pub fn alloc_noscan_zero(bytes uint) voidptr {
 	return ptr
 }
 
+// alloc_noscan_raw allocates `bytes` uninitialized bytes via C.malloc.
+// Memory is outside Boehm GC tracing and must be released with free_noscan.
+@[inline; must_use; returns_owned: 'free_noscan']
+pub fn alloc_noscan_raw(bytes uint) voidptr {
+	sz := if bytes == 0 { uint(1) } else { bytes }
+	ptr := unsafe { C.malloc(sz) }
+	if _unlikely_(ptr == unsafe { nil }) {
+		panic('alloc_noscan_raw: out of memory')
+	}
+	return ptr
+}
+
 // realloc_noscan_zero resizes an unmanaged C-heap buffer from old_bytes to new_bytes,
 // zero-initializing any newly extended bytes [old_bytes .. new_bytes).
 @[inline; must_use; returns_owned: 'free_noscan']
@@ -86,7 +98,7 @@ pub fn make_unmanaged_array[T](cap int, init_len int) []T {
 			len: init_len
 			cap: c
 			element_size: int(sizeof(T))
-			flags: .noscan
+			flags: .noscan_data
 		}
 	}
 }
@@ -113,7 +125,7 @@ pub fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 			len: arr.len
 			cap: new_cap
 			element_size: int(elem_sz)
-			flags: .noscan
+			flags: .noscan_data
 		}
 	}
 }
@@ -130,7 +142,7 @@ pub fn free_unmanaged_array[T](mut arr []T) {
 			len: 0
 			cap: 0
 			element_size: int(sizeof(T))
-			flags: .noscan
+			flags: .noscan_data
 		}
 	}
 }
