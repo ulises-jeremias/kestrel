@@ -1012,3 +1012,42 @@ fn test_package_json_cache_by_dir_and_nm_chain_invalidation() {
 	assert r2.is_resolved()
 	assert r2.resolved_file_name == '/nmcache/node_modules/dep/index.d.ts'
 }
+
+fn test_nonrel_cache_across_subdirs_and_invalidation() {
+	mut ov := fs.new_overlay_fs(fs.new_os_fs_with_case(true), '/nonrel')
+	ov.set_overlay('/nonrel/app/package.json', '{"name": "app"}', 1)
+	ov.set_overlay('/nonrel/app/src/a/one.ts', 'import "lib";', 1)
+	ov.set_overlay('/nonrel/app/src/b/two.ts', 'import "lib";', 1)
+	ov.set_overlay('/nonrel/app/node_modules/lib/index.d.ts', 'export const v = 1;',
+		1)
+
+	mut resolver := new_module_resolver(ov, '/nonrel/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+
+	ra, _ := resolver.resolve_module_name('lib', '/nonrel/app/src/a/one.ts', .esnext,
+		none)
+	assert ra.is_resolved()
+	assert ra.resolved_file_name == '/nonrel/app/node_modules/lib/index.d.ts'
+
+	// Sibling directory hits nonrel cache cleanly
+	rb, _ := resolver.resolve_module_name('lib', '/nonrel/app/src/b/two.ts', .esnext,
+		none)
+	assert rb.is_resolved()
+	assert rb.resolved_file_name == '/nonrel/app/node_modules/lib/index.d.ts'
+
+	// Nested directory with its own node_modules overrides root chain cleanly
+	ov.set_overlay('/nonrel/app/src/b/node_modules/lib/index.d.ts', 'export const v = 2;',
+		1)
+	resolver.clear_caches()
+	rb2, _ := resolver.resolve_module_name('lib', '/nonrel/app/src/b/two.ts', .esnext,
+		none)
+	assert rb2.is_resolved()
+	assert rb2.resolved_file_name == '/nonrel/app/src/b/node_modules/lib/index.d.ts'
+
+	ra2, _ := resolver.resolve_module_name('lib', '/nonrel/app/src/a/one.ts', .esnext,
+		none)
+	assert ra2.is_resolved()
+	assert ra2.resolved_file_name == '/nonrel/app/node_modules/lib/index.d.ts'
+}

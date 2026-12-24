@@ -247,30 +247,64 @@ pub fn combine_paths(first_path string, paths ...string) string {
 	return res
 }
 
+@[direct_array_access; inline]
+fn tspath_last_index_u8(s string, b u8) int {
+	for i := s.len - 1; i >= 0; i-- {
+		if s[i] == b {
+			return i
+		}
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
+fn tspath_has_slash_dot_slash(p string) bool {
+	if p.len < 3 {
+		return false
+	}
+	for i := 0; i + 2 < p.len; i++ {
+		if p[i] == `/` && p[i + 1] == `.` && p[i + 2] == `/` {
+			return true
+		}
+	}
+	return false
+}
+
+@[direct_array_access]
 pub fn get_directory_path(path string) string {
 	p := normalize_slashes(path)
+	if p.len > 1 && p[0] == `/` && p[1] != `/` && p[p.len - 1] != `/` {
+		last_slash := tspath_last_index_u8(p, `/`)
+		return if last_slash <= 0 { p[..1] } else { p[..last_slash] }
+	}
 	rl := get_root_length(p)
 	if rl == p.len {
 		return p
 	}
 	trimmed := remove_trailing_directory_separator(p)
-	last_slash := trimmed.last_index('/') or { -1 }
+	last_slash := tspath_last_index_u8(trimmed, `/`)
 	cut := if rl > last_slash { rl } else { last_slash }
 	return trimmed[..cut]
 }
 
+@[direct_array_access]
 pub fn get_base_file_name(path string) string {
 	p := normalize_slashes(path)
+	if p.len > 1 && p[0] == `/` && p[1] != `/` && p[p.len - 1] != `/` {
+		last_slash := tspath_last_index_u8(p, `/`)
+		return p[last_slash + 1..]
+	}
 	rl := get_root_length(p)
 	if rl == p.len {
 		return ''
 	}
 	trimmed := remove_trailing_directory_separator(p)
-	last_slash := trimmed.last_index('/') or { -1 }
+	last_slash := tspath_last_index_u8(trimmed, `/`)
 	start := if rl > last_slash + 1 { rl } else { last_slash + 1 }
 	return trimmed[start..]
 }
 
+@[direct_array_access]
 fn has_relative_path_segment(p string) bool {
 	n := p.len
 	if n == 0 {
@@ -328,10 +362,11 @@ fn simple_normalize_path(path string) (string, bool) {
 	if !has_relative_path_segment(path) {
 		return path, true
 	}
-	if !path.contains('/./') && !path.starts_with('./') {
+	has_sds := tspath_has_slash_dot_slash(path)
+	if !has_sds && !path.starts_with('./') {
 		return '', false
 	}
-	simplified := if path.contains('/./') { path.replace('/./', '/') } else { path }
+	simplified := if has_sds { path.replace('/./', '/') } else { path }
 	trimmed := if simplified.starts_with('./') { simplified[2..] } else { simplified }
 	if trimmed != path && !has_relative_path_segment(trimmed)
 		&& !(trimmed != simplified && trimmed.starts_with('/')) {
@@ -585,9 +620,11 @@ pub fn has_json_file_extension(path string) bool {
 	return file_extension_is(path, ext_json)
 }
 
+@[direct_array_access]
 pub fn extension(path string) string {
 	base := get_base_file_name(path)
-	if idx := base.last_index('.') {
+	idx := tspath_last_index_u8(base, `.`)
+	if idx >= 0 {
 		return base[idx..]
 	}
 	return ''

@@ -64,10 +64,26 @@ pub fn (f &OsFS) use_case_sensitive_file_names() bool {
 }
 
 pub fn (f &OsFS) file_exists(path string) bool {
+	$if linux {
+		if path == '' {
+			return false
+		}
+		mut st := C.stat{}
+		return unsafe { C.stat(&char(path.str), &st) } == 0
+			&& (st.st_mode & os.s_ifmt) == os.s_ifreg
+	}
 	return os.is_file(path)
 }
 
 pub fn (f &OsFS) directory_exists(path string) bool {
+	$if linux {
+		if path == '' {
+			return false
+		}
+		mut st := C.stat{}
+		return unsafe { C.stat(&char(path.str), &st) } == 0
+			&& (st.st_mode & os.s_ifmt) == os.s_ifdir
+	}
 	return os.is_dir(path)
 }
 
@@ -331,6 +347,47 @@ pub fn (f &OsFS) realpath(path string) string {
 }
 
 pub fn (f &OsFS) stat(path string) FileStat {
+	$if linux {
+		if path == '' {
+			return FileStat{}
+		}
+		mut lst := C.stat{}
+		if unsafe { C.lstat(&char(path.str), &lst) } != 0 {
+			return FileStat{}
+		}
+		lm := lst.st_mode & os.s_ifmt
+		if lm == os.s_iflnk {
+			mut st := C.stat{}
+			if unsafe { C.stat(&char(path.str), &st) } != 0 {
+				return FileStat{
+					exists:     true
+					is_symlink: true
+					size:       u64(lst.st_size)
+					mtime_sec:  i64(lst.st_mtime)
+					mtime_ns:   0
+				}
+			}
+			m := st.st_mode & os.s_ifmt
+			return FileStat{
+				exists:     true
+				is_dir:     m == os.s_ifdir
+				is_file:    m == os.s_ifreg
+				is_symlink: true
+				size:       u64(st.st_size)
+				mtime_sec:  i64(st.st_mtime)
+				mtime_ns:   0
+			}
+		}
+		return FileStat{
+			exists:     true
+			is_dir:     lm == os.s_ifdir
+			is_file:    lm == os.s_ifreg
+			is_symlink: false
+			size:       u64(lst.st_size)
+			mtime_sec:  i64(lst.st_mtime)
+			mtime_ns:   0
+		}
+	}
 	lst := os.lstat(path) or { return FileStat{} }
 	lft := lst.get_filetype()
 	if lft == .symbolic_link {
