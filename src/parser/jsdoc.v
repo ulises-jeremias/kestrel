@@ -30,6 +30,7 @@ fn (mut p Parser) parse_preceding_jsdoc_comments() []mem.NodeId {
 	return jsdocs
 }
 
+// parse_jsdoc_comment parses a JSDoc comment span [start..end) into a `.js_doc` AST node.
 pub fn (mut p Parser) parse_jsdoc_comment(start int, end int) mem.NodeId {
 	saved_snap := p.save_snapshot()
 	saved_ctx := p.set_context_flag(true, ast.nf_jsdoc)
@@ -356,8 +357,6 @@ fn (mut p Parser) parse_jsdoc_parameter_or_property_tag(kind ast.SyntaxKind, pos
 	p.factory.set_list_parents(comment, id)
 	return p.finish_node(id, pos)
 }
-
-
 
 fn (mut p Parser) parse_jsdoc_entity_name() mem.NodeId {
 	pos := p.node_pos()

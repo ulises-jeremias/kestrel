@@ -5,16 +5,28 @@ import mem
 
 // ── Statements & Declarations ─────────────────────────────────────────────────
 
-fn (p &Parser) is_start_of_statement() bool {
+fn (mut p Parser) next_token_is_identifier_or_keyword_on_same_line() bool {
+	m := p.sc.mark()
+	nt := p.sc.scan()
+	lb := p.sc.has_preceding_line_break()
+	p.sc.rewind(m)
+	return !lb && (nt == .identifier || ast.is_keyword_kind(nt))
+}
+
+fn (mut p Parser) is_start_of_statement() bool {
 	return match p.token {
 		.semicolon_token, .open_brace_token, .var_keyword, .let_keyword, .function_keyword,
 		.if_keyword, .do_keyword, .while_keyword, .for_keyword, .continue_keyword, .break_keyword,
 		.return_keyword, .with_keyword, .switch_keyword, .throw_keyword, .try_keyword,
-		.debugger_keyword, .const_keyword, .enum_keyword, .class_keyword, .interface_keyword,
-		.type_keyword, .module_keyword, .namespace_keyword, .declare_keyword, .import_keyword,
-		.export_keyword, .at_token, .async_keyword, .abstract_keyword, .using_keyword,
-		.await_keyword {
+		.catch_keyword, .finally_keyword, .debugger_keyword, .const_keyword, .enum_keyword,
+		.class_keyword, .interface_keyword, .type_keyword, .module_keyword, .namespace_keyword,
+		.declare_keyword, .import_keyword, .export_keyword, .at_token, .async_keyword,
+		.abstract_keyword, .using_keyword, .await_keyword {
 			true
+		}
+		.accessor_keyword, .public_keyword, .private_keyword, .protected_keyword,
+		.static_keyword, .readonly_keyword {
+			p.is_start_of_declaration() || !p.next_token_is_identifier_or_keyword_on_same_line()
 		}
 		else {
 			p.is_start_of_expression()
@@ -119,7 +131,7 @@ fn (mut p Parser) parse_statement_inner() mem.NodeId {
 		.throw_keyword {
 			res = p.parse_throw_statement()
 		}
-		.try_keyword {
+		.try_keyword, .catch_keyword, .finally_keyword {
 			res = p.parse_try_statement()
 		}
 		.debugger_keyword {
@@ -332,7 +344,7 @@ fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_withou
 			nt, lb := p.peek_token_lb()
 			is_async_fn := !lb
 				&& (nt == .function_keyword || nt == .identifier || ast.is_keyword_kind(nt)
-				|| nt == .open_bracket_token || nt == .asterisk_token)
+					|| nt == .open_bracket_token || nt == .asterisk_token)
 			if !is_async_fn {
 				break
 			}
@@ -878,10 +890,10 @@ fn (mut p Parser) parse_error_for_missing_semicolon(expr mem.NodeId) {
 			is_decl_kw := (dlen == 3 && p.source_text[s] == `l` && p.source_text[s + 1] == `e`
 				&& p.source_text[s + 2] == `t`)
 				|| (dlen == 3 && p.source_text[s] == `v` && p.source_text[s + 1] == `a`
-				&& p.source_text[s + 2] == `r`)
+					&& p.source_text[s + 2] == `r`)
 				|| (dlen == 5 && p.source_text[s] == `c` && p.source_text[s + 1] == `o`
-				&& p.source_text[s + 2] == `n` && p.source_text[s + 3] == `s`
-				&& p.source_text[s + 4] == `t`)
+					&& p.source_text[s + 2] == `n` && p.source_text[s + 3] == `s`
+					&& p.source_text[s + 4] == `t`)
 			if is_decl_kw {
 				p.parse_error_at_position(s, dlen, 1435)
 				return
@@ -1024,17 +1036,27 @@ fn parse_heritage_clause_element_cb(mut p Parser) mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
-fn (p &Parser) is_start_of_class_member() bool {
-	return match p.token {
+fn (mut p Parser) is_start_of_class_member() bool {
+	match p.token {
 		.semicolon_token, .at_token, .asterisk_token, .open_bracket_token, .private_identifier,
 		.string_literal, .numeric_literal, .big_int_literal, .constructor_keyword,
 		.get_keyword, .set_keyword, .async_keyword, .static_keyword, .public_keyword,
 		.private_keyword, .protected_keyword, .readonly_keyword, .abstract_keyword,
-		.override_keyword, .accessor_keyword, .declare_keyword, .identifier {
-			true
+		.override_keyword, .accessor_keyword, .declare_keyword, .const_keyword, .identifier {
+			return true
 		}
 		else {
-			ast.is_keyword_kind(p.token)
+			if ast.is_contextual_keyword_kind(p.token) {
+				return true
+			}
+			if !ast.is_keyword_kind(p.token) {
+				return false
+			}
+			nt, lb := p.peek_token_lb()
+			return lb || nt == .open_paren_token || nt == .less_than_token
+				|| nt == .exclamation_token || nt == .colon_token || nt == .equals_token
+				|| nt == .question_token || nt == .semicolon_token || nt == .close_brace_token
+				|| nt == .end_of_file
 		}
 	}
 }

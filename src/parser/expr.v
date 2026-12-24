@@ -56,7 +56,7 @@ fn (mut p Parser) parse_assignment_expression_or_higher_inner() mem.NodeId {
 	mut expr := p.parse_unary_expression_or_higher()
 	if int(ast.get_binary_operator_precedence(p.token)) > int(ast.OperatorPrecedence.assignment)
 		|| ((p.token == .as_keyword || p.token == .satisfies_keyword)
-		&& !p.sc.has_preceding_line_break()) {
+			&& !p.sc.has_preceding_line_break()) {
 		expr = p.parse_binary_expression_rest(pos, expr, int(ast.OperatorPrecedence.lowest))
 	}
 	if is_lhs_expression_kind(p.tree.kind(expr)) && ast.is_assignment_operator_kind(p.token) {
@@ -130,11 +130,18 @@ fn (mut p Parser) parse_binary_expression_rest(pos i32, left_init mem.NodeId, mi
 	return left
 }
 
+@[inline]
 fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
+	return p.parse_unary_expression_worker(false)
+}
+
+fn (mut p Parser) parse_unary_expression_worker(must_be_unary bool) mem.NodeId {
 	match p.token {
-		.plus_token, .minus_token, .tilde_token, .exclamation_token, .plus_plus_token,
-		.minus_minus_token {
+		.plus_plus_token, .minus_minus_token {
 			return p.parse_prefix_unary_expression()
+		}
+		.plus_token, .minus_token, .tilde_token, .exclamation_token {
+			return p.parse_simple_prefix_unary_expression()
 		}
 		.delete_keyword {
 			pos := p.node_pos()
@@ -184,9 +191,16 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 		}
 		.less_than_token {
 			if p.language_variant == .jsx {
-				return p.parse_jsx_element_or_self_closing_element_or_fragment(false)
+				if must_be_unary {
+					return p.parse_jsx_element_or_self_closing_element_or_fragment(false)
+				}
+				nt := p.peek_token()
+				if nt == .identifier || ast.is_keyword_kind(nt) || nt == .greater_than_token {
+					return p.parse_jsx_element_or_self_closing_element_or_fragment(false)
+				}
+			} else {
+				return p.parse_type_assertion()
 			}
-			return p.parse_type_assertion()
 		}
 		else {}
 	}
@@ -207,6 +221,15 @@ fn (mut p Parser) parse_prefix_unary_expression() mem.NodeId {
 	op := p.token
 	p.next_token()
 	operand := p.parse_unary_expression_or_higher()
+	return p.finish_node(p.factory.new_prefix_unary_expression(op, operand, pos, pos, ast.nf_none),
+		pos)
+}
+
+fn (mut p Parser) parse_simple_prefix_unary_expression() mem.NodeId {
+	pos := p.node_pos()
+	op := p.token
+	p.next_token()
+	operand := p.parse_unary_expression_worker(true)
 	return p.finish_node(p.factory.new_prefix_unary_expression(op, operand, pos, pos, ast.nf_none),
 		pos)
 }

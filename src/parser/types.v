@@ -72,8 +72,8 @@ fn (mut p Parser) is_start_of_type_predicate() bool {
 		nt := p.peek_token()
 		return nt == .this_keyword || nt == .identifier
 			|| (ast.is_contextual_keyword_kind(nt) && !((nt == .yield_keyword
-			&& p.in_context(ast.nf_yield_context)) || (nt == .await_keyword
-			&& p.in_context(ast.nf_await_context))))
+				&& p.in_context(ast.nf_yield_context)) || (nt == .await_keyword
+				&& p.in_context(ast.nf_await_context))))
 			|| ast.is_strict_mode_reserved_word_kind(nt)
 	}
 	if p.token == .this_keyword || p.is_identifier() {

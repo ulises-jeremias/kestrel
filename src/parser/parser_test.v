@@ -36,7 +36,7 @@ async function process(items: AsyncIterable<number>) {
 	mut atoms := mem.new_atom_table()
 	mut sf := parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: 'test.ts'
-		path: 'test.ts'
+		path:      'test.ts'
 	}, src, .ts, atoms, unsafe { nil })
 
 	assert sf.is_frozen()
@@ -93,7 +93,7 @@ type Ctor = abstract new <T>(x: T) => T;
 '
 	mut sf := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'types.ts'
-		path: 'types.ts'
+		path:      'types.ts'
 	}, src, .ts)
 
 	if sf.parse_diagnostics.len > 0 {
@@ -123,7 +123,7 @@ const arrow = <T,>(x: T) => <div />;
 '
 	mut sf := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'comp.tsx'
-		path: 'comp.tsx'
+		path:      'comp.tsx'
 	}, src, .tsx)
 
 	if sf.parse_diagnostics.len > 0 {
@@ -157,7 +157,7 @@ const cfg = { a: 1 };
 '
 	mut sf := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'mod.js'
-		path: 'mod.js'
+		path:      'mod.js'
 	}, src, .js)
 
 	if sf.parse_diagnostics.len > 0 {
@@ -202,7 +202,7 @@ fn test_parse_json_and_error_recovery() {
 	json_src := '{"name": "kestrel", "version": 1, "tags": ["ts", "v"], "ok": true}'
 	mut jsf := parse_json_source_file(ast.SourceFileParseOptions{
 		file_name: 'package.json'
-		path: 'package.json'
+		path:      'package.json'
 	}, json_src)
 	assert jsf.parse_diagnostics.len == 0
 	assert jsf.script_kind == .json
@@ -213,7 +213,7 @@ fn test_parse_json_and_error_recovery() {
 	bad_src := 'function broken(a: number { return a + ; }'
 	mut bsf := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'bad.ts'
-		path: 'bad.ts'
+		path:      'bad.ts'
 	}, bad_src, .ts)
 	assert bsf.parse_diagnostics.len > 0
 	assert bsf.statement_nodes().len >= 1
@@ -224,7 +224,7 @@ fn test_incremental_update_and_cancel_token() {
 	src1 := 'const a = 1;\nconst b = 2;\n'
 	mut sf1 := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'inc.ts'
-		path: 'inc.ts'
+		path:      'inc.ts'
 	}, src1, .ts)
 	assert sf1.parse_diagnostics.len == 0
 	assert sf1.statement_nodes().len == 2
@@ -240,7 +240,7 @@ fn test_incremental_update_and_cancel_token() {
 	tok.cancel()
 	mut sf3 := parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: 'cancel.ts'
-		path: 'cancel.ts'
+		path:      'cancel.ts'
 	}, src2, .ts, unsafe { nil }, tok)
 	assert sf3.is_frozen()
 
@@ -264,7 +264,7 @@ async function load() {
 '
 	mut tsf := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'mod.ts'
-		path: 'mod.ts'
+		path:      'mod.ts'
 	}, ts_src, .ts)
 	assert tsf.parse_diagnostics.len == 0
 	mut ts_specs := []string{}
@@ -285,7 +285,7 @@ async function dyn() {
 '
 	mut csf := parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'entry.cjs'
-		path: 'entry.cjs'
+		path:      'entry.cjs'
 	}, cjs_src, .js)
 	assert csf.parse_diagnostics.len == 0
 	mut cjs_specs := []string{}

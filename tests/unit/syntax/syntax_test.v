@@ -26,7 +26,7 @@ export function makeConfig<const T>(name: string, items: T[]): Config<T> {
 	mut cancel := mem.new_cancel_token()
 	mut sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: 'src/config.ts'
-		path: '/workspace/src/config.ts'
+		path:      '/workspace/src/config.ts'
 	}, src, .ts, atoms, cancel)
 
 	assert sf.is_frozen()
@@ -87,7 +87,7 @@ fn test_parse_real_ts7_lib_files() {
 		text := os.read_file(fpath) or { panic(err) }
 		mut sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
 			file_name: fpath
-			path: fpath
+			path:      fpath
 		}, text, .ts, atoms, unsafe { nil })
 		if sf.parse_diagnostics.len > 0 {
 			for i, d in sf.parse_diagnostics {
@@ -127,7 +127,7 @@ fn test_scanner_and_parser_fuzz_resilience() {
 	for i, src in weird_inputs {
 		mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 			file_name: 'fuzz_${i}.tsx'
-			path: 'fuzz_${i}.tsx'
+			path:      'fuzz_${i}.tsx'
 		}, src, .tsx)
 		assert sf.is_frozen()
 		sf.free()
@@ -157,8 +157,7 @@ fn test_os_fs_bom_and_utf16_decoding() {
 
 	// UTF-16 LE BOM + BMP ('é'=0x00E9) + surrogate pair ('🚀'=0xD83D 0xDE80)
 	le_path := os.join_path(tmp_dir, 'utf16le.ts')
-	units := [u16(`a`), u16(`=`), u16(`'`), u16(0x00E9), u16(0xD83D), u16(0xDE80), u16(`'`),
-		u16(`;`)]
+	units := [u16(`a`), u16(`=`), u16(`'`), u16(0x00E9), u16(0xD83D), u16(0xDE80), u16(`'`), u16(`;`)]
 	mut le_bytes := [u8(0xFF), 0xFE]
 	for u in units {
 		le_bytes << u8(u & 0xFF)
@@ -184,7 +183,7 @@ fn test_nul_bytes_diagnostic_ts1127() {
 	src := "export const a = 1;\x00export const b: number = 'x';\n"
 	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'nul.ts'
-		path: 'nul.ts'
+		path:      'nul.ts'
 	}, src, .ts)
 	assert sf.parse_diagnostics.len == 1
 	assert sf.parse_diagnostics[0].code == 1127
@@ -206,7 +205,7 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	] {
 		mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 			file_name: 'err.ts'
-			path: 'err.ts'
+			path:      'err.ts'
 		}, src, .ts)
 		assert sf.parse_diagnostics.any(it.code == 1109)
 		assert sf.identifiers.len == 0 || sf.identifiers.all(it != mem.empty_atom_id)
@@ -225,7 +224,7 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	// 2. Unclosed template expression emits TS1005 '}' expected
 	mut sf_tpl := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'tpl.ts'
-		path: 'tpl.ts'
+		path:      'tpl.ts'
 	}, 'var v = `foo \${ a ', .ts)
 	assert sf_tpl.parse_diagnostics.any(it.code == 1005)
 	sf_tpl.free()
@@ -233,7 +232,7 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	// 3. Enum supports numeric and computed property names in parser
 	mut sf_enum := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'en.ts'
-		path: 'en.ts'
+		path:      'en.ts'
 	}, 'enum X { 1 = 1, [2] = 2, "3" = 3, ["4"] = 4 }', .ts)
 	assert sf_enum.parse_diagnostics.len == 0
 	sf_enum.free()
@@ -241,7 +240,7 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	// 4. Async arrow default parameter uses await context for TS1109 at ')'
 	mut sf_async := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'aa.ts'
-		path: 'aa.ts'
+		path:      'aa.ts'
 	}, 'var foo = async (a = await): Promise<void> => {};', .ts)
 	assert sf_async.parse_diagnostics.len == 1
 	assert sf_async.parse_diagnostics[0].code == 1109
@@ -250,7 +249,7 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	// 5. Non-abstract/non-ambient accessors require '{' without cascading into next member
 	mut sf_acc := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'acc.ts'
-		path: 'acc.ts'
+		path:      'acc.ts'
 	}, 'class C { public get pgF()\npublic psF(p: any) {} }', .ts)
 	assert sf_acc.parse_diagnostics.any(it.code == 1005)
 	sf_acc.free()
@@ -258,7 +257,7 @@ fn test_wave4_error_recovery_and_syntax_parity() {
 	// 6. import.defer / import.source with unicode escape emits TS1260
 	mut sf_src := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'dyn.ts'
-		path: 'dyn.ts'
+		path:      'dyn.ts'
 	}, 'import.d\\u0065fer("./m");\nimport.s\\u006furce("./m");', .ts)
 	assert sf_src.parse_diagnostics.filter(it.code == 1260).len == 2
 	sf_src.free()
@@ -269,7 +268,7 @@ fn test_wave5_ts1110_json_validation_and_context_errors() {
 	for src in ['const x: = 1;', 'function f(a: ) {}'] {
 		mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 			file_name: 't.ts'
-			path: 't.ts'
+			path:      't.ts'
 		}, src, .ts)
 		assert sf.parse_diagnostics.len == 1
 		assert sf.parse_diagnostics[0].code == 1110
@@ -288,28 +287,28 @@ fn test_wave5_ts1110_json_validation_and_context_errors() {
 	// 2. JSON AST validation (TS1327, TS1328, TS1136)
 	mut j_ok := parser.parse_json_source_file(ast.SourceFileParseOptions{
 		file_name: 'ok.json'
-		path: 'ok.json'
+		path:      'ok.json'
 	}, '{"a": 1, "b": -2, "c": [true, false, null, "x"]}')
 	assert j_ok.parse_diagnostics.len == 0
 	j_ok.free()
 
 	mut j_comp := parser.parse_json_source_file(ast.SourceFileParseOptions{
 		file_name: 'b.json'
-		path: 'b.json'
+		path:      'b.json'
 	}, '{\n    [a]: 10\n}')
 	assert j_comp.parse_diagnostics.any(it.code == 1327)
 	j_comp.free()
 
 	mut j_val := parser.parse_json_source_file(ast.SourceFileParseOptions{
 		file_name: 'v.json'
-		path: 'v.json'
+		path:      'v.json'
 	}, '{"a": foo}')
 	assert j_val.parse_diagnostics.any(it.code == 1328)
 	j_val.free()
 
 	mut j_short := parser.parse_json_source_file(ast.SourceFileParseOptions{
 		file_name: 's.json'
-		path: 's.json'
+		path:      's.json'
 	}, '{ a }')
 	assert j_short.parse_diagnostics.any(it.code == 1136)
 	j_short.free()
@@ -317,7 +316,7 @@ fn test_wave5_ts1110_json_validation_and_context_errors() {
 	// 3. TS1436: decorator after property name/modifiers
 	mut sf_dec := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'dec.ts'
-		path: 'dec.ts'
+		path:      'dec.ts'
 	}, 'class Foo {\n  private prop @decorator\n  foo() {}\n}', .ts)
 	assert sf_dec.parse_diagnostics.any(it.code == 1436)
 	sf_dec.free()
@@ -325,7 +324,7 @@ fn test_wave5_ts1110_json_validation_and_context_errors() {
 	// 4. TS1011: empty element access
 	mut sf_elem := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'elem.ts'
-		path: 'elem.ts'
+		path:      'elem.ts'
 	}, 'const a = arr[];\nconst b = obj?.[];', .ts)
 	assert sf_elem.parse_diagnostics.filter(it.code == 1011).len == 2
 	sf_elem.free()
@@ -333,7 +332,7 @@ fn test_wave5_ts1110_json_validation_and_context_errors() {
 	// 5. ParsingContext-specific errors (TS1135, TS1068, TS1128)
 	mut sf_ctx := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'ctx.ts'
-		path: 'ctx.ts'
+		path:      'ctx.ts'
 	}, 'f(,);\nclass C { % }\n}', .ts)
 	assert sf_ctx.parse_diagnostics.any(it.code == 1135)
 	assert sf_ctx.parse_diagnostics.any(it.code == 1068)
@@ -343,7 +342,7 @@ fn test_wave5_ts1110_json_validation_and_context_errors() {
 	// 6. JS files parse with JSX language variant
 	mut sf_js := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'a.js'
-		path: 'a.js'
+		path:      'a.js'
 	}, '!< {:>', .js)
 	assert sf_js.language_variant == .jsx
 	assert sf_js.parse_diagnostics.any(it.code == 1003)
@@ -363,7 +362,7 @@ fn test_deep_nesting_2000_and_paren_arrow_cache() {
 	for i, src in cases {
 		mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
 			file_name: 'deep_${i}.ts'
-			path: 'deep_${i}.ts'
+			path:      'deep_${i}.ts'
 		}, src, .ts)
 		assert sf.parse_diagnostics.len == 0
 		sf.free()
@@ -372,7 +371,7 @@ fn test_deep_nesting_2000_and_paren_arrow_cache() {
 	// Empty if body emits TS1313 at depth 2000 without TS2859
 	mut sf_if := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'deep_if.ts'
-		path: 'deep_if.ts'
+		path:      'deep_if.ts'
 	}, 'if (true) '.repeat(depth) + ';', .ts)
 	assert sf_if.parse_diagnostics.len == 1
 	assert sf_if.parse_diagnostics[0].code == 1313
@@ -381,7 +380,7 @@ fn test_deep_nesting_2000_and_paren_arrow_cache() {
 	// Unclosed type arguments (deep/open-types) parses in linear time without hang
 	mut sf_open := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'open_types.ts'
-		path: 'open_types.ts'
+		path:      'open_types.ts'
 	}, 'type A = ' + 'A<'.repeat(depth), .ts)
 	assert sf_open.parse_diagnostics.len > 0
 	sf_open.free()
@@ -391,7 +390,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 1. Accessor body in type context -> TS1183 (no TS1005/TS1012)
 	mut sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'acc.ts'
-		path: 'acc.ts'
+		path:      'acc.ts'
 	}, 'type A = { get foo() { return 0 } };\ninterface X { set bar(v: any) {} }', .ts)
 	assert sf1.parse_diagnostics.len == 2
 	for d in sf1.parse_diagnostics {
@@ -402,7 +401,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 2. BigInt property names + invalid float bigint TS1353
 	mut sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'bigint_prop.ts'
-		path: 'bigint_prop.ts'
+		path:      'bigint_prop.ts'
 	}, 'const a = { 1n: 123 };\ninterface G { 2n: string; }\nclass K { 4n = 0; }\nconst { 0n: f } = x;\n1.5n;', .ts)
 	assert sf2.parse_diagnostics.len == 1
 	assert sf2.parse_diagnostics[0].code == 1353
@@ -411,7 +410,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 3. Cast of yield -> TS1109 (no TS1003/TS1005)
 	mut sf3 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'cast_yield.ts'
-		path: 'cast_yield.ts'
+		path:      'cast_yield.ts'
 	}, 'function* f() { <number> (yield 0); <number> yield 0; }', .ts)
 	assert sf3.parse_diagnostics.len == 1
 	assert sf3.parse_diagnostics[0].code == 1109
@@ -420,7 +419,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 4. const in class member -> TS1248, while const as property name succeeds
 	mut sf4 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'const_cls.ts'
-		path: 'const_cls.ts'
+		path:      'const_cls.ts'
 	}, 'let C = class { const a = 4; };\nclass D { const = 4; }', .ts)
 	assert sf4.parse_diagnostics.len == 1
 	assert sf4.parse_diagnostics[0].code == 1248
@@ -429,7 +428,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 5. Keyword destructuring in object binding patterns
 	mut sf5 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'kw_destr.ts'
-		path: 'kw_destr.ts'
+		path:      'kw_destr.ts'
 	}, 'function f({ enum: _enum, class: _class }: any) {}', .ts)
 	assert sf5.parse_diagnostics.len == 0
 	sf5.free()
@@ -437,13 +436,13 @@ fn test_parser_p1_corpus_fixes() {
 	// 6. Instantiation expressions (TS) vs binary comparison (JS)
 	mut sf6 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'inst.ts'
-		path: 'inst.ts'
+		path:      'inst.ts'
 	}, 'function inner<T>(): typeof inner<T> { return inner<T>; }\nconst x = inner<number>;', .ts)
 	assert sf6.parse_diagnostics.len == 0
 	sf6.free()
 	mut sf6_js := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'inst.js'
-		path: 'inst.js'
+		path:      'inst.js'
 	}, 'const ok = a < b > c;', .js)
 	assert sf6_js.parse_diagnostics.len == 0
 	sf6_js.free()
@@ -451,7 +450,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 7. Decorators followed by computed property names
 	mut sf7 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'dec_comp.ts'
-		path: 'dec_comp.ts'
+		path:      'dec_comp.ts'
 	}, 'class C { @x ["prop"]: any; @y(arr[0]) ["other"]: number; }', .ts)
 	assert sf7.parse_diagnostics.len == 0
 	sf7.free()
@@ -459,7 +458,7 @@ fn test_parser_p1_corpus_fixes() {
 	// 8. Empty optional binding patterns in function type & declaration signatures
 	mut sf8 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'opt_pat.ts'
-		path: 'opt_pat.ts'
+		path:      'opt_pat.ts'
 	}, 'declare function fn1({}?: { x: string }): void;\ntype T1 = ({}?: { x: string }) => void;\ntype T2 = ([]?: [string]) => void;', .ts)
 	assert sf8.parse_diagnostics.len == 0
 	sf8.free()
@@ -469,7 +468,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 1. Contextual `type` / `module` inside expressions & statements
 	mut sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'ctx_kw.tsx'
-		path: 'ctx_kw.tsx'
+		path:      'ctx_kw.tsx'
 	}, 'type = "video";\nmodule.hot.accept(() => {});\nmodule.exports = { ok: true };\nlet of = 1;', .tsx)
 	assert sf1.parse_diagnostics.len == 0
 	sf1.free()
@@ -477,14 +476,14 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 2. Reserved keywords as object property keys, class/interface methods, and ambient namespace vars
 	mut sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'kw_members.d.ts'
-		path: 'kw_members.d.ts'
+		path:      'kw_members.d.ts'
 	}, 'declare namespace e {\n  var static: number;\n}\ninterface C {\n  export(options: string): void;\n}\nexport as namespace MyLib;', .ts)
 	assert sf2.parse_diagnostics.len == 0
 	sf2.free()
 
 	mut sf2b := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'kw_obj.ts'
-		path: 'kw_obj.ts'
+		path:      'kw_obj.ts'
 	}, 'const o = { url: "x", export: 1, static: 2 };\nclass R { async export(m: string) {} }', .ts)
 	assert sf2b.parse_diagnostics.len == 0
 	sf2b.free()
@@ -492,7 +491,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 3. `readonly [key: string | number]` index signature vs mapped type
 	mut sf3 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'idx_sig.ts'
-		path: 'idx_sig.ts'
+		path:      'idx_sig.ts'
 	}, 'type JsonObject = { readonly [key: string | number]: unknown; [key: symbol]: never; };\ntype M<T> = { readonly [K in keyof T]: T[K] };', .ts)
 	assert sf3.parse_diagnostics.len == 0
 	sf3.free()
@@ -500,7 +499,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 4. Parenthesized generic arrow types inside conditional `extends`
 	mut sf4 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'cond_arrow.ts'
-		path: 'cond_arrow.ts'
+		path:      'cond_arrow.ts'
 	}, 'type Eq<X, Y> = (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;', .ts)
 	assert sf4.parse_diagnostics.len == 0
 	sf4.free()
@@ -508,7 +507,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 5. Optional class methods & optional generic computed methods
 	mut sf5 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'opt_methods.ts'
-		path: 'opt_methods.ts'
+		path:      'opt_methods.ts'
 	}, 'class W {\n  getDragLabel?(a: string[]): string | undefined { return a[0]; }\n  [Symbol.iterator]?<K>(x: K): void {}\n}', .ts)
 	assert sf5.parse_diagnostics.len == 0
 	sf5.free()
@@ -516,7 +515,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 6. Nested `global { ... }` inside ambient modules
 	mut sf6 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'buf.d.ts'
-		path: 'buf.d.ts'
+		path:      'buf.d.ts'
 	}, 'declare module "buffer" {\n  global {\n    interface BufferConstructor { ok: true; }\n  }\n}', .ts)
 	assert sf6.parse_diagnostics.len == 0
 	sf6.free()
@@ -524,7 +523,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 7. Tagged template raw escapes (`String.raw`) vs untagged invalid escape (TS1125)
 	mut sf7 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'raw_tpl.ts'
-		path: 'raw_tpl.ts'
+		path:      'raw_tpl.ts'
 	}, 'const p = String.raw`C:\\Users\\a\\.t3\\x\\prompt.md`;\nconst bad = `C:\\Users\\x`;', .ts)
 	assert sf7.parse_diagnostics.len == 1
 	assert sf7.parse_diagnostics[0].code == 1125
@@ -533,7 +532,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 8. Multi-line comma-separated variable declarations & TS1385 / TS1434
 	mut sf8 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'vars_union.ts'
-		path: 'vars_union.ts'
+		path:      'vars_union.ts'
 	}, 'const a: string[] = [],\n  b: string[] = [];\ntype U = number | () => void;\ng.2n;', .ts)
 	assert sf8.parse_diagnostics.len == 3
 	assert sf8.parse_diagnostics[0].code == 1385
@@ -544,7 +543,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 9. Nested `<<` in type arguments & `export default (): T => ...`
 	mut sf9 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'nested_targs.ts'
-		path: 'nested_targs.ts'
+		path:      'nested_targs.ts'
 	}, 'export declare const mk: <R>() => Effect<<XE>(e: XE) => R>;\nexport default (): number => 1;', .ts)
 	assert sf9.parse_diagnostics.len == 0
 	sf9.free()
@@ -552,7 +551,7 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 10. Shorthand ambient module without `{ ... }` & `override` as parameter name
 	mut sf10 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'shorthand_override.ts'
-		path: 'shorthand_override.ts'
+		path:      'shorthand_override.ts'
 	}, 'declare module "next/devtools"\ndeclare module "next/webpack" {}\nconst f = (override) => override;\nfunction g(a: number, override: string) { return override; }', .ts)
 	assert sf10.parse_diagnostics.len == 0
 	sf10.free()
@@ -560,14 +559,14 @@ fn test_parser_wave2_11_repo_fixes() {
 	// 11. JSX `>=` child text rescan & function-type angle-bracket type assertion
 	mut sf11_jsx := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'jsx_eq.tsx'
-		path: 'jsx_eq.tsx'
+		path:      'jsx_eq.tsx'
 	}, 'const x = <Text monospace>=</Text>;', .tsx)
 	assert sf11_jsx.parse_diagnostics.len == 0
 	sf11_jsx.free()
 
 	mut sf11_cast := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'fn_cast.ts'
-		path: 'fn_cast.ts'
+		path:      'fn_cast.ts'
 	}, 'const s = JSON.stringify(obj, <(key: string, value: any) => any>replacer);', .ts)
 	assert sf11_cast.parse_diagnostics.len == 0
 	sf11_cast.free()
@@ -586,7 +585,7 @@ import source from "./mod2";
 '
 	mut sf_sp := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'source_phase.ts'
-		path: 'source_phase.ts'
+		path:      'source_phase.ts'
 	}, src_phase, .ts)
 	assert sf_sp.parse_diagnostics.len == 0
 	sf_sp.free()
@@ -594,7 +593,7 @@ import source from "./mod2";
 	// 2. Private identifier as parameter emits TS18009 without cascading syntax errors
 	mut sf_priv := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'priv_param.ts'
-		path: 'priv_param.ts'
+		path:      'priv_param.ts'
 	}, 'class A { setFoo(#foo: string) {} }', .ts)
 	assert sf_priv.parse_diagnostics.len == 1
 	assert sf_priv.parse_diagnostics[0].code == 18009
@@ -603,7 +602,7 @@ import source from "./mod2";
 	// 3. JSX unary element recovery emits TS17008 without bogus col-6 TS1003
 	mut sf_jsx := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'unary_jsx.jsx'
-		path: 'unary_jsx.jsx'
+		path:      'unary_jsx.jsx'
 	}, '!< {:>\n\n', .jsx)
 	codes := sf_jsx.parse_diagnostics.map(it.code)
 	assert codes == [u32(1003), 1005, 17008, 1005]
@@ -612,7 +611,7 @@ import source from "./mod2";
 	// 4. Non-LHS expression does not consume `^=` as assignment inside if-condition
 	mut sf_lhs := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'non_lhs_assign.ts'
-		path: 'non_lhs_assign.ts'
+		path:      'non_lhs_assign.ts'
 	}, 'try { if (retValue != 0 ^= { return 1; } } catch (e) {}', .ts)
 	assert !sf_lhs.parse_diagnostics.any(it.code == 1128)
 	sf_lhs.free()
@@ -620,7 +619,7 @@ import source from "./mod2";
 	// 5. `import_attributes` populates `slot_attributes` (aligning with printer.v)
 	mut sf_attrs := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'attrs.ts'
-		path: 'attrs.ts'
+		path:      'attrs.ts'
 	}, 'import data from "./data.json" with { type: "json" };', .ts)
 	assert sf_attrs.parse_diagnostics.len == 0
 	imp := sf_attrs.statement_nodes()[0]
@@ -633,7 +632,7 @@ import source from "./mod2";
 	// 6. `declare = ...` inside static block parses as assignment expression
 	mut sf_decl := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'declare_assign.ts'
-		path: 'declare_assign.ts'
+		path:      'declare_assign.ts'
 	}, 'class C { static { declare = (x) => x; } }', .ts)
 	assert sf_decl.parse_diagnostics.len == 0
 	sf_decl.free()
@@ -643,7 +642,7 @@ fn test_wave8_syntax_unmanaged_and_jsx_recovery() {
 	// 1. JSX missing attribute name before `={` recovers with TS1003 + TS1005 (`...` expected)
 	mut sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'ns1.tsx'
-		path: 'ns1.tsx'
+		path:      'ns1.tsx'
 	}, 'var endOfIdent1 = <a: attr={"value"} />;', .tsx)
 	assert sf1.parse_diagnostics.map(it.code) == [u32(1003), 1005]
 	assert sf1.identifiers.len == 0
@@ -652,7 +651,7 @@ fn test_wave8_syntax_unmanaged_and_jsx_recovery() {
 
 	mut sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'ns2.tsx'
-		path: 'ns2.tsx'
+		path:      'ns2.tsx'
 	}, 'var beginOfIdent2 = <a :attr={"value"} />;', .tsx)
 	assert sf2.parse_diagnostics.map(it.code) == [u32(1003), 1005]
 	sf2.free()
@@ -668,7 +667,7 @@ fn test_wave8_syntax_unmanaged_and_jsx_recovery() {
 	src += '];\nexport const nums = [0, 42, 3.14159, 1_000, "escaped\\nstr"];\n'
 	mut sf3 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'lists.ts'
-		path: 'lists.ts'
+		path:      'lists.ts'
 	}, src, .ts)
 	assert sf3.parse_diagnostics.len == 0
 	assert sf3.statement_nodes().len == 2
@@ -677,8 +676,56 @@ fn test_wave8_syntax_unmanaged_and_jsx_recovery() {
 	// 3. Parenthesized arrow with explicit return type / type predicate + zero-arg arrow
 	mut sf4 := parser.parse_source_file(ast.SourceFileParseOptions{
 		file_name: 'arrows_ret.ts'
-		path: 'arrows_ret.ts'
+		path:      'arrows_ret.ts'
 	}, 'const a = arr.filter((x): x is string => typeof x === "string");\nconst b = [1].map((v): number => v + 1);\nconst c = (): void => {};\n', .ts)
 	assert sf4.parse_diagnostics.len == 0
+	sf4.free()
+}
+
+fn test_wave9_parser_recovery_and_directives() {
+	// 1. `<:` in non-unary JSX expression falls back to TS1109 instead of JSX TS1003
+	mut sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'begin_colon.tsx'
+		path:      'begin_colon.tsx'
+	}, 'var beginOfIdent1 = <:a attr={"value"} />;', .tsx)
+	assert sf1.parse_diagnostics.any(it.code == 1109)
+	assert !sf1.parse_diagnostics.any(it.code == 1003)
+	sf1.free()
+
+	// 2. Non-member keyword followed by identifier inside class emits TS1068
+	mut sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'cls_case.ts'
+		path:      'cls_case.ts'
+	}, 'class C { case d = () => 1; }', .ts)
+	assert sf2.parse_diagnostics.any(it.code == 1068)
+	sf2.free()
+
+	// 3. Orphan catch/finally emits TS1005 ('try' expected) and modifier at block level emits TS1128
+	mut sf3 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'orphan_catch.ts'
+		path:      'orphan_catch.ts'
+	}, 'catch (e) {} namespace N { public Overloads(x: string); }', .ts)
+	assert sf3.parse_diagnostics.any(it.code == 1005)
+	assert sf3.parse_diagnostics.any(it.code == 1128)
+	assert !sf3.parse_diagnostics.any(it.code == 1434)
+	sf3.free()
+
+	// 4. Triple-slash directives and @ts-check pragma without allocs
+	src_dir := '/// <reference path="./a.d.ts" />\n/// <reference types="node" resolution-mode="import" />\n/// <reference lib="esnext" />\n/// <amd-dependency path="dep" />\n// @ts-check\nexport const x = 1;\n'
+	mut sf4 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'dirs.js'
+		path:      'dirs.js'
+	}, src_dir, .js)
+	assert sf4.referenced_files.len == 1
+	assert sf4.referenced_files[0].file_name == './a.d.ts'
+	assert sf4.type_reference_directives.len == 1
+	assert sf4.type_reference_directives[0].resolution_mode == .esm
+	assert sf4.lib_directives.len == 1
+	assert sf4.amd_dependencies == ['dep']
+	if cj := sf4.check_js_directive {
+		assert cj.enabled
+	} else {
+		assert false
+	}
 	sf4.free()
 }

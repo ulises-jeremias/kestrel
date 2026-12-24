@@ -8,20 +8,22 @@ pub const min_safe_integer = f64(-9007199254740991.0)
 
 pub struct PseudoBigInt {
 pub:
-	negative      bool
-	base10_value  string
+	negative     bool
+	base10_value string
 }
 
+// new_pseudo_big_int constructs a normalized PseudoBigInt from a base-10 digit string and sign.
 pub fn new_pseudo_big_int(value string, negative bool) PseudoBigInt {
 	trimmed := value.trim_left('0')
 	return PseudoBigInt{
-		negative: negative && trimmed.len > 0
+		negative:     negative && trimmed.len > 0
 		base10_value: trimmed
 	}
 }
 
+// str formats a PseudoBigInt in canonical base-10 notation.
 pub fn (v PseudoBigInt) str() string {
-	if v.base10_value.len == 0 {
+	if v.base10_value == '' {
 		return '0'
 	}
 	if v.negative {
@@ -30,13 +32,15 @@ pub fn (v PseudoBigInt) str() string {
 	return v.base10_value
 }
 
+// sign returns -1, 0, or 1 indicating the sign of v.
 pub fn (v PseudoBigInt) sign() int {
-	if v.base10_value.len == 0 {
+	if v.base10_value == '' {
 		return 0
 	}
 	return if v.negative { -1 } else { 1 }
 }
 
+// parse_valid_big_int parses a valid BigInt literal string into a PseudoBigInt.
 pub fn parse_valid_big_int(text string) PseudoBigInt {
 	if text.starts_with('-') {
 		return new_pseudo_big_int(parse_pseudo_big_int(text[1..]), true)
@@ -44,6 +48,7 @@ pub fn parse_valid_big_int(text string) PseudoBigInt {
 	return new_pseudo_big_int(parse_pseudo_big_int(text), false)
 }
 
+// parse_pseudo_big_int converts a BigInt literal token string into normalized base-10 digits.
 pub fn parse_pseudo_big_int(raw_val string) string {
 	mut s := if raw_val.ends_with('n') { raw_val[..raw_val.len - 1] } else { raw_val }
 	// Remove numeric separators if any
@@ -77,6 +82,7 @@ pub fn parse_pseudo_big_int(raw_val string) string {
 	}
 }
 
+// js_number_to_string formats an IEEE-754 float64 using ECMAScript number formatting rules.
 pub fn js_number_to_string(n f64) string {
 	if math.is_nan(n) {
 		return 'NaN'
@@ -99,9 +105,10 @@ pub fn js_number_to_string(n f64) string {
 	return '${n}'
 }
 
+// js_number_from_string parses an ECMAScript numeric string into an IEEE-754 f64.
 pub fn js_number_from_string(raw string) f64 {
 	s := raw.trim_space()
-	if s.len == 0 {
+	if s == '' {
 		return 0.0
 	}
 	if s == 'Infinity' || s == '+Infinity' {
@@ -184,6 +191,7 @@ pub fn js_number_from_string(raw string) f64 {
 	return val
 }
 
+// parse_hex_number_string parses a `0x...` hexadecimal numeric literal into f64.
 pub fn parse_hex_number_string(s string) f64 {
 	if s.len <= 2 {
 		return 0.0
@@ -192,6 +200,7 @@ pub fn parse_hex_number_string(s string) f64 {
 	return bi.str().f64()
 }
 
+// parse_binary_or_octal_string parses a `0b...` or `0o...` numeric literal into f64.
 pub fn parse_binary_or_octal_string(s string, radix int) f64 {
 	if s.len <= 2 {
 		return 0.0

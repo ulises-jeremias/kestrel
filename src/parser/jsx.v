@@ -33,7 +33,11 @@ fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment(in_child
 		p.factory.set_parent_if_needed(tag_name, id)
 		p.factory.set_list_parents(targs, id)
 		p.factory.set_parent_if_needed(attrs, id)
-		return if in_children { p.finish_node_with_end(id, pos, end) } else { p.finish_node(id, pos) }
+		return if in_children {
+			p.finish_node_with_end(id, pos, end)
+		} else {
+			p.finish_node(id, pos)
+		}
 	}
 	// Do NOT advance with normal scan after '>' — JSX children use scan_jsx_token!
 	if p.token != .greater_than_token {

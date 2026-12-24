@@ -37,8 +37,8 @@ pub mut:
 	end              int
 	language_variant ast.LanguageVariant
 	script_target    ast.ScriptTarget = .es_next
-	skip_trivia      bool = true
-	atoms            &mem.AtomTable = unsafe { nil }
+	skip_trivia      bool             = true
+	atoms            &mem.AtomTable   = unsafe { nil }
 	owns_atoms       bool
 	name_cache       mem.NameCache
 	on_error         ?ErrorCallback
@@ -134,7 +134,7 @@ fn find_newline_range(buf []u8, start int, end_pos int) int {
 
 @[direct_array_access; inline]
 fn buf_contains_lit(buf []u8, start int, end_pos int, lit string) bool {
-	if lit.len == 0 || end_pos - start < lit.len {
+	if lit == '' || end_pos - start < lit.len {
 		return false
 	}
 	b0 := lit[0]
@@ -226,9 +226,9 @@ fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
 	pool.mu.@lock()
 	if pool.items.len < max_pooled_name_caches {
 		pool.items << PooledNameCache{
-			cache: nc
-			atoms_ptr: aptr
-			min_count: acount
+			cache:       nc
+			atoms_ptr:   aptr
+			min_count:   acount
 			sample_atom: sample_atom
 			sample_hash: sample_hash
 		}
@@ -239,35 +239,38 @@ fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
 	nc.free()
 }
 
+// new_scanner creates a Scanner configured for text, language variant, script target, and optional AtomTable.
 pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_target ast.ScriptTarget, atoms &mem.AtomTable) Scanner {
 	owns := isnil(atoms)
 	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
 	nc := if owns { mem.new_name_cache() } else { acquire_name_cache(eff_atoms) }
 	return Scanner{
-		text: text
-		buf: unsafe { text.str.vbytes(text.len) }
-		end: text.len
+		text:             text
+		buf:              unsafe { text.str.vbytes(text.len) }
+		end:              text.len
 		language_variant: language_variant
-		script_target: script_target
-		skip_trivia: true
-		atoms: eff_atoms
-		owns_atoms: owns
-		name_cache: nc
-		state: ScannerState{}
+		script_target:    script_target
+		skip_trivia:      true
+		atoms:            eff_atoms
+		owns_atoms:       owns
+		name_cache:       nc
+		state:            ScannerState{}
 	}
 }
 
+// set_text replaces the active source text window and resets scanner state to start.
 pub fn (mut s Scanner) set_text(text string, start int, length int) {
 	s.text = text
 	s.buf = unsafe { text.str.vbytes(text.len) }
 	s.end = if length >= 0 && start + length <= text.len { start + length } else { text.len }
 	s.state = ScannerState{
-		pos: start
+		pos:            start
 		full_start_pos: start
-		token_start: start
+		token_start:    start
 	}
 }
 
+// reset_state rewinds the scanner cursor to pos and clears current token state.
 pub fn (mut s Scanner) reset_state(pos int) {
 	s.state.pos = pos
 	s.state.full_start_pos = pos
@@ -279,6 +282,7 @@ pub fn (mut s Scanner) reset_state(pos int) {
 	s.state.skip_jsdoc_leading_asterisks = 0
 }
 
+// free releases scanner-owned atom and name-cache resources back to the pool.
 pub fn (mut s Scanner) free() {
 	if s.owns_atoms {
 		s.name_cache.free()
@@ -306,22 +310,24 @@ pub:
 	skip_jsdoc_leading_asterisks int
 }
 
+// mark captures a snapshot of the scanner state for speculative lookahead.
 @[inline]
 pub fn (s &Scanner) mark() ScannerMark {
 	return ScannerMark{
-		pos: s.state.pos
-		full_start_pos: s.state.full_start_pos
-		token_start: s.state.token_start
-		token: s.state.token
-		token_value: s.state.token_value
-		token_atom: s.state.token_atom
-		token_flags: s.state.token_flags
-		comment_directives_len: s.state.comment_directives.len
-		errors_len: s.state.errors.len
+		pos:                          s.state.pos
+		full_start_pos:               s.state.full_start_pos
+		token_start:                  s.state.token_start
+		token:                        s.state.token
+		token_value:                  s.state.token_value
+		token_atom:                   s.state.token_atom
+		token_flags:                  s.state.token_flags
+		comment_directives_len:       s.state.comment_directives.len
+		errors_len:                   s.state.errors.len
 		skip_jsdoc_leading_asterisks: s.state.skip_jsdoc_leading_asterisks
 	}
 }
 
+// rewind restores the scanner state to a previously captured ScannerMark.
 @[inline]
 pub fn (mut s Scanner) rewind(m ScannerMark) {
 	s.state.pos = m.pos
@@ -340,26 +346,31 @@ pub fn (mut s Scanner) rewind(m ScannerMark) {
 	s.state.skip_jsdoc_leading_asterisks = m.skip_jsdoc_leading_asterisks
 }
 
+// token returns the current scanned SyntaxKind.
 @[inline]
 pub fn (s &Scanner) token() ast.SyntaxKind {
 	return s.state.token
 }
 
+// token_start returns the byte offset of the start of the current token.
 @[inline; noalloc]
 pub fn (s &Scanner) token_start() int {
 	return s.state.token_start
 }
 
+// token_end returns the exclusive byte offset of the end of the current token.
 @[inline; noalloc]
 pub fn (s &Scanner) token_end() int {
 	return s.state.pos
 }
 
+// token_full_start returns the byte offset of the start of leading trivia before the current token.
 @[inline; noalloc]
 pub fn (s &Scanner) token_full_start() int {
 	return s.state.full_start_pos
 }
 
+// token_value returns the decoded string value of the current identifier, literal, or keyword token.
 @[inline]
 pub fn (s &Scanner) token_value() string {
 	if s.state.token_value.len != 0 {
@@ -381,6 +392,7 @@ pub fn (s &Scanner) token_value() string {
 	return s.state.token_value
 }
 
+// token_equals checks allocation-free whether the current token text matches lit.
 @[direct_array_access; inline; noalloc]
 pub fn (s &Scanner) token_equals(lit string) bool {
 	if s.state.token_value.len != 0 {
@@ -407,16 +419,19 @@ pub fn (s &Scanner) token_equals(lit string) bool {
 	return true
 }
 
+// token_atom returns the interned AtomId of the current identifier or keyword token.
 @[inline; noalloc]
 pub fn (s &Scanner) token_atom() mem.AtomId {
 	return s.state.token_atom
 }
 
+// token_flags returns the TokenFlags bitmask for the current token.
 @[inline; noalloc]
 pub fn (s &Scanner) token_flags() ast.TokenFlags {
 	return s.state.token_flags
 }
 
+// token_text returns the raw source substring spanning the current token.
 @[inline]
 pub fn (s &Scanner) token_text() string {
 	if s.state.token_start >= s.state.pos || s.state.pos > s.end {
@@ -425,11 +440,13 @@ pub fn (s &Scanner) token_text() string {
 	return s.text[s.state.token_start..s.state.pos]
 }
 
+// has_preceding_line_break reports whether a line terminator preceded the current token.
 @[inline]
 pub fn (s &Scanner) has_preceding_line_break() bool {
 	return (s.state.token_flags & ast.tok_preceding_line_break) != 0
 }
 
+// peek_next_is_equals_greater_same_line checks without consuming whether the next non-trivia token on the same line is `=>`.
 @[direct_array_access; inline]
 pub fn (mut s Scanner) peek_next_is_equals_greater_same_line() bool {
 	mut p := s.state.pos
@@ -455,6 +472,7 @@ pub fn (mut s Scanner) peek_next_is_equals_greater_same_line() bool {
 	return false
 }
 
+// peek_same_line_first_byte returns the first non-whitespace byte after the current token, or 0 at EOF.
 @[direct_array_access; inline; noalloc]
 pub fn (s &Scanner) peek_same_line_first_byte() u8 {
 	mut p := s.state.pos
@@ -470,31 +488,37 @@ pub fn (s &Scanner) peek_same_line_first_byte() u8 {
 	return 0
 }
 
+// has_preceding_jsdoc_comment reports whether a JSDoc comment preceded the current token.
 @[inline]
 pub fn (s &Scanner) has_preceding_jsdoc_comment() bool {
 	return (s.state.token_flags & ast.tok_preceding_jsdoc_comment) != 0
 }
 
+// has_unicode_escape reports whether the current token contained a Unicode escape sequence.
 @[inline]
 pub fn (s &Scanner) has_unicode_escape() bool {
 	return (s.state.token_flags & (ast.tok_unicode_escape | ast.tok_extended_unicode_escape)) != 0
 }
 
+// has_extended_unicode_escape reports whether the current token contained an extended Unicode escape.
 @[inline]
 pub fn (s &Scanner) has_extended_unicode_escape() bool {
 	return (s.state.token_flags & ast.tok_extended_unicode_escape) != 0
 }
 
+// is_unterminated reports whether the current literal or comment token was unterminated.
 @[inline]
 pub fn (s &Scanner) is_unterminated() bool {
 	return (s.state.token_flags & ast.tok_unterminated) != 0
 }
 
+// is_identifier reports whether the current token is an identifier or contextual keyword.
 @[inline]
 pub fn (s &Scanner) is_identifier() bool {
 	return s.state.token == .identifier || ast.is_contextual_keyword_kind(s.state.token)
 }
 
+// is_reserved_word reports whether the current token is an ECMAScript reserved word.
 @[inline]
 pub fn (s &Scanner) is_reserved_word() bool {
 	return ast.is_reserved_word_kind(s.state.token)
@@ -503,10 +527,10 @@ pub fn (s &Scanner) is_reserved_word() bool {
 @[noinline]
 fn (mut s Scanner) err(code u32, start int, length int, args ...string) {
 	s.state.errors << ScannerError{
-		code: code
-		start: start
+		code:   code
+		start:  start
 		length: length
-		args: args.clone()
+		args:   args.clone()
 	}
 	if cb := s.on_error {
 		cb(code, start, length, args)
@@ -636,7 +660,7 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				}
 				continue
 			}
-			`"` , `'` {
+			`"`, `'` {
 				s.scan_string(false)
 				s.state.token = .string_literal
 				return .string_literal
@@ -644,7 +668,7 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 			`\`` {
 				return s.scan_template_and_set_token_value(true)
 			}
-			`0` ... `9` {
+			`0`...`9` {
 				return s.scan_number()
 			}
 			`.` {
@@ -1171,7 +1195,11 @@ fn (mut s Scanner) scan_identifier_with_escape_from(start int, escape_pos int) a
 			continue
 		}
 		cp, sz := diag.decode_utf8_at(s.text, i)
-		valid := sz > 0 && if first_char { is_identifier_start(cp) } else { is_identifier_part(cp, .standard) }
+		valid := sz > 0 && if first_char {
+			is_identifier_start(cp)
+		} else {
+			is_identifier_part(cp, .standard)
+		}
 		if !valid {
 			break
 		}
@@ -1360,7 +1388,7 @@ fn (mut s Scanner) check_comment_directive(start int, end_pos int) {
 	if trimmed.starts_with('@ts-expect-error') {
 		if trimmed.len == 16 || !is_ident_char_or_digit(trimmed[16]) {
 			s.state.comment_directives << ast.CommentDirective{
-				loc: ast.TextRange{
+				loc:  ast.TextRange{
 					pos: i32(start)
 					end: i32(end_pos)
 				}
@@ -1370,7 +1398,7 @@ fn (mut s Scanner) check_comment_directive(start int, end_pos int) {
 	} else if trimmed.starts_with('@ts-ignore') {
 		if trimmed.len == 10 || !is_ident_char_or_digit(trimmed[10]) {
 			s.state.comment_directives << ast.CommentDirective{
-				loc: ast.TextRange{
+				loc:  ast.TextRange{
 					pos: i32(start)
 					end: i32(end_pos)
 				}
@@ -1523,7 +1551,7 @@ fn (mut s Scanner) scan_escape_sequence(mut out []u8, is_template bool) {
 				out << 0
 			}
 		}
-		`1` ... `7` {
+		`1`...`7` {
 			s.state.token_flags |= ast.tok_contains_invalid_escape
 			out << ch
 		}
@@ -2065,12 +2093,14 @@ pub fn (mut s Scanner) re_scan_greater_token() ast.SyntaxKind {
 	return s.state.token
 }
 
+// re_scan_asterisk_equals_token splits `*=` into `*` followed by `=`.
 pub fn (mut s Scanner) re_scan_asterisk_equals_token() ast.SyntaxKind {
 	s.state.pos = s.state.token_start + 1
 	s.state.token = .asterisk_token
 	return .asterisk_token
 }
 
+// re_scan_less_than_token splits `</` or `<<` into `<`.
 pub fn (mut s Scanner) re_scan_less_than_token() ast.SyntaxKind {
 	if s.state.token == .less_than_slash_token || s.state.token == .less_than_less_than_token {
 		s.state.pos = s.state.token_start + 1
@@ -2079,6 +2109,7 @@ pub fn (mut s Scanner) re_scan_less_than_token() ast.SyntaxKind {
 	return s.state.token
 }
 
+// re_scan_hash_token splits a private identifier `#x` into `#`.
 pub fn (mut s Scanner) re_scan_hash_token() ast.SyntaxKind {
 	if s.state.token == .private_identifier {
 		s.state.pos = s.state.token_start + 1
@@ -2087,6 +2118,7 @@ pub fn (mut s Scanner) re_scan_hash_token() ast.SyntaxKind {
 	return s.state.token
 }
 
+// re_scan_question_token splits `??` into `?`.
 pub fn (mut s Scanner) re_scan_question_token() ast.SyntaxKind {
 	if s.state.token == .question_question_token {
 		s.state.pos = s.state.token_start + 1
@@ -2095,6 +2127,7 @@ pub fn (mut s Scanner) re_scan_question_token() ast.SyntaxKind {
 	return s.state.token
 }
 
+// re_scan_template_token rescans a closing brace token as a template middle or template tail literal.
 @[direct_array_access]
 pub fn (mut s Scanner) re_scan_template_token(is_tagged bool) ast.SyntaxKind {
 	s.state.pos = s.state.token_start
@@ -2102,6 +2135,7 @@ pub fn (mut s Scanner) re_scan_template_token(is_tagged bool) ast.SyntaxKind {
 	return s.scan_template_and_set_token_value(is_tagged)
 }
 
+// re_scan_slash_token rescans `/` or `/=` as a regular expression literal.
 @[direct_array_access]
 pub fn (mut s Scanner) re_scan_slash_token(report_errors bool) ast.SyntaxKind {
 	if s.state.token != .slash_token && s.state.token != .slash_equals_token {
@@ -2207,6 +2241,7 @@ pub fn (mut s Scanner) scan_jsx_identifier() ast.SyntaxKind {
 	return s.state.token
 }
 
+// scan_jsx_attribute_value scans a JSX attribute string value or falls back to normal scan.
 pub fn (mut s Scanner) scan_jsx_attribute_value() ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
 	s.state.token_start = s.state.pos
@@ -2223,11 +2258,13 @@ pub fn (mut s Scanner) scan_jsx_attribute_value() ast.SyntaxKind {
 	return s.scan()
 }
 
+// re_scan_jsx_attribute_value rewinds to token_start and scans a JSX attribute value.
 pub fn (mut s Scanner) re_scan_jsx_attribute_value() ast.SyntaxKind {
 	s.state.pos = s.state.token_start
 	return s.scan_jsx_attribute_value()
 }
 
+// scan_jsx_token scans JSX child text, `{`, `<`, or `</`.
 @[direct_array_access]
 pub fn (mut s Scanner) scan_jsx_token(allow_multiline_jsx_text bool) ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
@@ -2287,6 +2324,7 @@ pub fn (mut s Scanner) scan_jsx_token(allow_multiline_jsx_text bool) ast.SyntaxK
 	return s.state.token
 }
 
+// re_scan_jsx_token rewinds to token_start and rescans a JSX child token.
 pub fn (mut s Scanner) re_scan_jsx_token(allow_multiline_jsx_text bool) ast.SyntaxKind {
 	s.state.pos = s.state.token_start
 	return s.scan_jsx_token(allow_multiline_jsx_text)
@@ -2432,12 +2470,13 @@ pub fn (mut s Scanner) scan_jsdoc_token() ast.SyntaxKind {
 
 pub struct CommentRange {
 pub:
-	pos               i32
-	end               i32
-	kind              ast.SyntaxKind
+	pos                   i32
+	end                   i32
+	kind                  ast.SyntaxKind
 	has_trailing_new_line bool
 }
 
+// get_leading_comment_ranges collects leading single-line and multi-line comment ranges starting at pos.
 @[direct_array_access]
 pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 	mut ranges := []CommentRange{}
@@ -2458,9 +2497,9 @@ pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 				cend := if nl < 0 { n } else { nl }
 				has_nl := nl >= 0
 				ranges << CommentRange{
-					pos: i32(cstart)
-					end: i32(cend)
-					kind: .single_line_comment_trivia
+					pos:                   i32(cstart)
+					end:                   i32(cend)
+					kind:                  .single_line_comment_trivia
 					has_trailing_new_line: has_nl
 				}
 				p = cend
@@ -2490,9 +2529,9 @@ pub fn get_leading_comment_ranges(text string, pos int) []CommentRange {
 					has_nl = true
 				}
 				ranges << CommentRange{
-					pos: i32(cstart)
-					end: i32(cend)
-					kind: .multi_line_comment_trivia
+					pos:                   i32(cstart)
+					end:                   i32(cend)
+					kind:                  .multi_line_comment_trivia
 					has_trailing_new_line: has_nl
 				}
 				p = cend

@@ -12,9 +12,10 @@ pub:
 	new_length int
 }
 
+// new_text_change_range creates a TextChangeRange from start, replaced length, and new_length.
 pub fn new_text_change_range(start i32, length i32, new_length int) TextChangeRange {
 	return TextChangeRange{
-		span: ast.TextRange{
+		span:       ast.TextRange{
 			pos: start
 			end: start + length
 		}
@@ -30,12 +31,13 @@ pub fn update_source_file(old_sf &ast.SourceFileData, new_text string, change Te
 	return update_source_file_with(old_sf, new_text, change, unsafe { nil }, unsafe { nil })
 }
 
+// update_source_file_with incrementally updates old_sf after a text edit with shared AtomTable and CancelToken.
 pub fn update_source_file_with(old_sf &ast.SourceFileData, new_text string, change TextChangeRange, atoms &mem.AtomTable, cancel &mem.CancelToken) ast.SourceFileData {
 	if old_sf.text == new_text {
 		// Unchanged text: re-return clean clone/parse
 		mut sf := parse_source_file_with(ast.SourceFileParseOptions{
 			file_name: old_sf.file_name
-			path: old_sf.path
+			path:      old_sf.path
 		}, new_text, old_sf.script_kind, atoms, cancel)
 		sf.file_id = old_sf.file_id
 		return sf
@@ -68,7 +70,7 @@ pub fn update_source_file_with(old_sf &ast.SourceFileData, new_text string, chan
 
 	mut sf := parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: old_sf.file_name
-		path: old_sf.path
+		path:      old_sf.path
 	}, new_text, old_sf.script_kind, atoms, cancel)
 	sf.file_id = old_sf.file_id
 	// Preserve permanently-set incremental flags (Spec / nodeflags.go)
@@ -78,7 +80,7 @@ pub fn update_source_file_with(old_sf &ast.SourceFileData, new_text string, chan
 	return sf
 }
 
-// compute_line_starts_delta helper for incremental line map updates
+// compute_incremental_line_map computes a LineMap for updated source text.
 pub fn compute_incremental_line_map(new_text string) diag.LineMap {
 	return diag.new_line_map(new_text)
 }

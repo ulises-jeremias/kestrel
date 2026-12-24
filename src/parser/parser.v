@@ -8,33 +8,33 @@ import scanner
 pub const max_parse_depth = 3072
 
 pub enum ParsingContext as int {
-	source_elements           = 0
-	block_statements          = 1
-	switch_clauses            = 2
-	switch_clause_statements  = 3
-	type_members              = 4
-	class_members             = 5
-	enum_members              = 6
-	heritage_clause_element   = 7
-	variable_declarations     = 8
-	object_binding_elements   = 9
-	array_binding_elements    = 10
-	argument_expressions      = 11
-	object_literal_members    = 12
-	jsx_attributes            = 13
-	jsx_children              = 14
-	array_literal_members     = 15
-	parameters                = 16
-	jsdoc_parameters          = 17
-	rest_properties           = 18
-	type_parameters           = 19
-	type_arguments            = 20
-	tuple_element_types       = 21
-	heritage_clauses          = 22
+	source_elements             = 0
+	block_statements            = 1
+	switch_clauses              = 2
+	switch_clause_statements    = 3
+	type_members                = 4
+	class_members               = 5
+	enum_members                = 6
+	heritage_clause_element     = 7
+	variable_declarations       = 8
+	object_binding_elements     = 9
+	array_binding_elements      = 10
+	argument_expressions        = 11
+	object_literal_members      = 12
+	jsx_attributes              = 13
+	jsx_children                = 14
+	array_literal_members       = 15
+	parameters                  = 16
+	jsdoc_parameters            = 17
+	rest_properties             = 18
+	type_parameters             = 19
+	type_arguments              = 20
+	tuple_element_types         = 21
+	heritage_clauses            = 22
 	import_or_export_specifiers = 23
-	import_attributes         = 24
-	jsdoc_comment             = 25
-	count                     = 26
+	import_attributes           = 24
+	jsdoc_comment               = 25
+	count                       = 26
 }
 
 struct ParserSnapshot {
@@ -53,53 +53,62 @@ struct ParserSnapshot {
 
 pub struct Parser {
 pub mut:
-	sc                         scanner.Scanner
-	tree                       ast.AstTree
-	factory                    ast.NodeFactory
-	opts                       ast.SourceFileParseOptions
-	source_text                string
-	script_kind                ast.ScriptKind
-	language_variant           ast.LanguageVariant
-	diagnostics                []diag.Diagnostic
-	js_diagnostics             []diag.Diagnostic
-	jsdoc_diagnostics          []diag.Diagnostic
-	token                      ast.SyntaxKind
-	source_flags               ast.NodeFlags
-	context_flags              ast.NodeFlags
-	parsing_contexts           u32
-	statement_has_await_ident  bool
-	has_deprecated_tag         bool
-	has_parse_error            bool
-	identifier_count           int
-	imports                    []mem.NodeId
-	module_augmentations       []mem.NodeId
-	ambient_module_names       []string
-	jsdoc_cache                map[u32][]mem.NodeId
-	has_decorated_parameter    bool
-	has_enum_declaration       bool
-	export_statements          int
-	has_arguments_identifier   bool
-	not_parenthesized_arrow    PosSet
-	not_type_arguments         PosSet
-	list_scratch               []mem.NodeId
-	parse_depth                int
-	cancel_token               &mem.CancelToken = unsafe { nil }
-	cancelled                  bool
+	sc                        scanner.Scanner
+	tree                      ast.AstTree
+	factory                   ast.NodeFactory
+	opts                      ast.SourceFileParseOptions
+	source_text               string
+	script_kind               ast.ScriptKind
+	language_variant          ast.LanguageVariant
+	diagnostics               []diag.Diagnostic
+	js_diagnostics            []diag.Diagnostic
+	jsdoc_diagnostics         []diag.Diagnostic
+	token                     ast.SyntaxKind
+	source_flags              ast.NodeFlags
+	context_flags             ast.NodeFlags
+	parsing_contexts          u32
+	statement_has_await_ident bool
+	has_deprecated_tag        bool
+	has_parse_error           bool
+	identifier_count          int
+	imports                   []mem.NodeId
+	module_augmentations      []mem.NodeId
+	ambient_module_names      []string
+	jsdoc_cache               map[u32][]mem.NodeId
+	has_decorated_parameter   bool
+	has_enum_declaration      bool
+	export_statements         int
+	has_arguments_identifier  bool
+	not_parenthesized_arrow   PosSet
+	not_type_arguments        PosSet
+	list_scratch              []mem.NodeId
+	parse_depth               int
+	cancel_token              &mem.CancelToken = unsafe { nil }
+	cancelled                 bool
 }
+
+const pos_set_inline_cap = 12
 
 struct PosSet {
 mut:
-	slots    []u32
-	count    int
-	cap_mask u32
+	inline_items [12]u32
+	inline_len   int
+	slots        []u32
+	count        int
+	cap_mask     u32
 }
 
 @[direct_array_access; inline]
 fn (s &PosSet) contains(pos int) bool {
+	key := u32(pos) + 1
 	if s.slots.len == 0 {
+		for i in 0 .. s.inline_len {
+			if s.inline_items[i] == key {
+				return true
+			}
+		}
 		return false
 	}
-	key := u32(pos) + 1
 	mask := s.cap_mask
 	mut idx := int(((key * u32(2654435761)) ^ (key >> 16)) & mask)
 	for {
@@ -117,9 +126,29 @@ fn (s &PosSet) contains(pos int) bool {
 
 @[direct_array_access]
 fn (mut s PosSet) insert(pos int) {
+	key := u32(pos) + 1
 	if s.slots.len == 0 {
+		for i in 0 .. s.inline_len {
+			if s.inline_items[i] == key {
+				return
+			}
+		}
+		if s.inline_len < pos_set_inline_cap {
+			s.inline_items[s.inline_len] = key
+			s.inline_len++
+			return
+		}
 		s.slots = []u32{len: 32}
 		s.cap_mask = 31
+		for i in 0 .. s.inline_len {
+			k := s.inline_items[i]
+			mut idx := int(((k * u32(2654435761)) ^ (k >> 16)) & s.cap_mask)
+			for s.slots[idx] != 0 {
+				idx = (idx + 1) & int(s.cap_mask)
+			}
+			s.slots[idx] = k
+		}
+		s.count = s.inline_len
 	} else if (s.count + 1) * 4 >= s.slots.len * 3 {
 		old := s.slots
 		new_cap := old.len * 2
@@ -135,7 +164,6 @@ fn (mut s PosSet) insert(pos int) {
 			}
 		}
 	}
-	key := u32(pos) + 1
 	mut idx := int(((key * u32(2654435761)) ^ (key >> 16)) & s.cap_mask)
 	for {
 		cur := s.slots[idx]
@@ -245,14 +273,17 @@ fn (mut p Parser) peek_token_lb() (ast.SyntaxKind, bool) {
 	return nt, lb
 }
 
+// parse_source_file parses source_text into an immutable SourceFileData.
 pub fn parse_source_file(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind) ast.SourceFileData {
 	return parse_source_file_with(opts, source_text, script_kind, unsafe { nil }, unsafe { nil })
 }
 
+// parse_json_source_file parses JSON source_text into a SourceFileData with JSON diagnostics.
 pub fn parse_json_source_file(opts ast.SourceFileParseOptions, source_text string) ast.SourceFileData {
 	return parse_source_file_with(opts, source_text, .json, unsafe { nil }, unsafe { nil })
 }
 
+// parse_source_file_with parses source_text using an optional shared AtomTable and cooperative CancelToken.
 pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) ast.SourceFileData {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	variant := if script_kind == .js || script_kind == .jsx || script_kind == .tsx
@@ -266,14 +297,14 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	est_list_nodes := if source_text.len > 768 { source_text.len / 26 } else { 32 }
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
 	mut p := Parser{
-		sc: scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
-		tree: ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts,
+		sc:               scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
+		tree:             ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts,
 			eff_atoms)
-		opts: opts
-		source_text: source_text
-		script_kind: script_kind
+		opts:             opts
+		source_text:      source_text
+		script_kind:      script_kind
 		language_variant: variant
-		cancel_token: unsafe { cancel }
+		cancel_token:     unsafe { cancel }
 	}
 	p.factory = ast.new_node_factory(&p.tree, true)
 	p.initialize_source_flags()
@@ -389,7 +420,7 @@ fn (mut p Parser) handle_depth_or_cancel() bool {
 fn (mut p Parser) enter_depth() bool {
 	if _unlikely_(p.parse_depth >= max_parse_depth
 		|| ((p.parse_depth & 63) == 0 && !isnil(p.cancel_token)
-		&& p.cancel_token.is_cancelled())) {
+			&& p.cancel_token.is_cancelled())) {
 		return p.handle_depth_or_cancel()
 	}
 	p.parse_depth++
@@ -407,16 +438,16 @@ fn (mut p Parser) exit_depth() {
 
 fn (mut p Parser) save_snapshot() ParserSnapshot {
 	return ParserSnapshot{
-		scanner_state: p.sc.mark()
-		token: p.token
-		context_flags: p.context_flags
-		parsing_contexts: p.parsing_contexts
-		diag_len: p.diagnostics.len
-		js_diag_len: p.js_diagnostics.len
-		jsdoc_diag_len: p.jsdoc_diagnostics.len
-		imports_len: p.imports.len
-		has_parse_error: p.has_parse_error
-		identifier_count: p.identifier_count
+		scanner_state:            p.sc.mark()
+		token:                    p.token
+		context_flags:            p.context_flags
+		parsing_contexts:         p.parsing_contexts
+		diag_len:                 p.diagnostics.len
+		js_diag_len:              p.js_diagnostics.len
+		jsdoc_diag_len:           p.jsdoc_diagnostics.len
+		imports_len:              p.imports.len
+		has_parse_error:          p.has_parse_error
+		identifier_count:         p.identifier_count
 		has_arguments_identifier: p.has_arguments_identifier
 	}
 }
@@ -750,7 +781,11 @@ fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 		}
 		has_ext := p.sc.has_extended_unicode_escape()
 		p.next_token()
-		flags := if _unlikely_(has_ext) { ast.nf_identifier_has_extended_unicode_escape } else { ast.nf_none }
+		flags := if _unlikely_(has_ext) {
+			ast.nf_identifier_has_extended_unicode_escape
+		} else {
+			ast.nf_none
+		}
 		id := p.factory.new_identifier(atom, pos, pos, flags)
 		return p.finish_node(id, pos)
 	}
@@ -883,15 +918,11 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 	return match ctx {
 		.source_elements {
 			!(p.token == .semicolon_token && in_error_recovery) && p.token != .unknown
-				&& !(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword
-				|| p.token == .close_brace_token || p.token == .close_paren_token
-				|| p.token == .close_bracket_token)
-				&& (p.is_start_of_statement() || !in_error_recovery)
+				&& p.token != .else_keyword && p.is_start_of_statement()
 		}
 		.block_statements, .switch_clause_statements {
 			!(p.token == .semicolon_token && in_error_recovery) && p.token != .unknown
-				&& !(p.token == .else_keyword || p.token == .catch_keyword || p.token == .finally_keyword)
-				&& (p.is_start_of_statement() || !in_error_recovery)
+				&& p.token != .else_keyword && p.is_start_of_statement()
 		}
 		.switch_clauses {
 			p.token == .case_keyword || p.token == .default_keyword
@@ -1245,39 +1276,39 @@ fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
 	refs, type_refs, lib_refs, amd_deps, pragmas, check_js := scan_directives_and_pragmas(p.source_text)
 
 	return ast.SourceFileData{
-		file_id: mem.FileId(0)
-		file_name: p.opts.file_name
-		path: p.opts.path
-		text: p.source_text
-		line_map: line_map
-		line_starts: line_map.line_starts
-		root: sf_node
-		script_kind: p.script_kind
-		language_variant: p.language_variant
-		parse_diagnostics: p.diagnostics
-		js_diagnostics: p.js_diagnostics
-		jsdoc_diagnostics: p.jsdoc_diagnostics
-		identifiers: []mem.AtomId{}
-		referenced_files: refs
+		file_id:                   mem.FileId(0)
+		file_name:                 p.opts.file_name
+		path:                      p.opts.path
+		text:                      p.source_text
+		line_map:                  line_map
+		line_starts:               line_map.line_starts
+		root:                      sf_node
+		script_kind:               p.script_kind
+		language_variant:          p.language_variant
+		parse_diagnostics:         p.diagnostics
+		js_diagnostics:            p.js_diagnostics
+		jsdoc_diagnostics:         p.jsdoc_diagnostics
+		identifiers:               []mem.AtomId{}
+		referenced_files:          refs
 		type_reference_directives: type_refs
-		lib_directives: lib_refs
-		amd_dependencies: amd_deps
-		imports: p.imports
-		module_augmentations: p.module_augmentations
-		ambient_module_names: p.ambient_module_names
-		comment_directives: p.sc.state.comment_directives
-		pragmas: pragmas
-		check_js_directive: check_js
-		is_declaration_file: p.is_declaration_file()
+		lib_directives:            lib_refs
+		amd_dependencies:          amd_deps
+		imports:                   p.imports
+		module_augmentations:      p.module_augmentations
+		ambient_module_names:      p.ambient_module_names
+		comment_directives:        p.sc.state.comment_directives
+		pragmas:                   pragmas
+		check_js_directive:        check_js
+		is_declaration_file:       p.is_declaration_file()
 		external_module_indicator: ext_mod
-		node_count: p.factory.node_count
-		identifier_count: p.identifier_count
-		has_decorated_parameter: p.has_decorated_parameter
-		has_enum_declaration: p.has_enum_declaration
-		export_statements: p.export_statements
-		has_arguments_identifier: p.has_arguments_identifier
-		jsdoc_cache: p.jsdoc_cache
-		tree: p.tree
+		node_count:                p.factory.node_count
+		identifier_count:          p.identifier_count
+		has_decorated_parameter:   p.has_decorated_parameter
+		has_enum_declaration:      p.has_enum_declaration
+		export_statements:         p.export_statements
+		has_arguments_identifier:  p.has_arguments_identifier
+		jsdoc_cache:               p.jsdoc_cache
+		tree:                      p.tree
 	}
 }
 
@@ -1346,18 +1377,18 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 	sf_node := p.finish_node(p.factory.new_source_file(stmts, eof, pos, pos, ast.nf_json_file), pos)
 	line_map := diag.new_line_map(p.source_text)
 	return ast.SourceFileData{
-		file_id: mem.FileId(0)
-		file_name: p.opts.file_name
-		path: p.opts.path
-		text: p.source_text
-		line_map: line_map
-		line_starts: line_map.line_starts
-		root: sf_node
-		script_kind: .json
-		language_variant: .standard
+		file_id:           mem.FileId(0)
+		file_name:         p.opts.file_name
+		path:              p.opts.path
+		text:              p.source_text
+		line_map:          line_map
+		line_starts:       line_map.line_starts
+		root:              sf_node
+		script_kind:       .json
+		language_variant:  .standard
 		parse_diagnostics: p.diagnostics
-		node_count: p.factory.node_count
-		tree: p.tree
+		node_count:        p.factory.node_count
+		tree:              p.tree
 	}
 }
 
@@ -1437,6 +1468,68 @@ fn (mut p Parser) validate_json_object_literal(obj mem.NodeId) {
 	}
 }
 
+@[direct_array_access; inline]
+fn bytes_find_lit(buf []u8, start int, end_pos int, lit string) int {
+	if lit == '' || end_pos - start < lit.len {
+		return -1
+	}
+	b0 := lit[0]
+	limit := end_pos - lit.len + 1
+	mut cur := start
+	for cur < limit {
+		hit := find_byte_range(buf, cur, limit, b0)
+		if hit < 0 {
+			return -1
+		}
+		mut matched := true
+		for k in 1 .. lit.len {
+			if buf[hit + k] != lit[k] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return hit
+		}
+		cur = hit + 1
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
+fn buf_eq_lit(buf []u8, start int, end_pos int, lit string) bool {
+	if end_pos - start != lit.len {
+		return false
+	}
+	for i in 0 .. lit.len {
+		if buf[start + i] != lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@[direct_array_access]
+fn extract_attr_pair_bytes(text string, buf []u8, start int, end_pos int, key1 string, key2 string) ?string {
+	idx1 := bytes_find_lit(buf, start, end_pos, key1)
+	if idx1 >= 0 {
+		vstart := idx1 + key1.len
+		vend := find_byte_range(buf, vstart, end_pos, `"`)
+		if vend >= 0 {
+			return text[vstart..vend]
+		}
+	}
+	idx2 := bytes_find_lit(buf, start, end_pos, key2)
+	if idx2 >= 0 {
+		vstart := idx2 + key2.len
+		vend := find_byte_range(buf, vstart, end_pos, `'`)
+		if vend >= 0 {
+			return text[vstart..vend]
+		}
+	}
+	return none
+}
+
 @[direct_array_access]
 fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileReference, []ast.FileReference, []string, []ast.Pragma, ?ast.CheckJsDirective) {
 	mut refs := []ast.FileReference{}
@@ -1476,38 +1569,59 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 		if slash + 2 < line_end && buf[slash + 2] == `/` {
 			lt := find_byte_range(buf, slash + 3, line_end, `<`)
 			if lt >= 0 {
-				line := text[slash..line_end]
-				if line.contains('<reference') {
-					if path_val := extract_attr_pair(line, 'path="', "path='") {
+				if bytes_find_lit(buf, lt, line_end, '<reference') >= 0 {
+					if path_val := extract_attr_pair_bytes(text, buf, lt + 10, line_end, 'path="',
+						"path='") {
 						refs << ast.FileReference{
-							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
+							range:     ast.TextRange{ pos: i32(slash), end: i32(line_end) }
 							file_name: path_val
 						}
 						has_any = true
-					} else if types_val := extract_attr_pair(line, 'types="', "types='") {
+					} else if types_val := extract_attr_pair_bytes(text, buf, lt + 10, line_end,
+						'types="', "types='") {
 						mut res_mode := ast.ResolutionMode.none
-						if rm := extract_attr_pair(line, 'resolution-mode="', "resolution-mode='") {
-							if rm == 'require' {
-								res_mode = .commonjs
-							} else if rm == 'import' {
-								res_mode = .esm
+						idx1 := bytes_find_lit(buf, lt + 10, line_end, 'resolution-mode="')
+						if idx1 >= 0 {
+							vs := idx1 + 17
+							ve := find_byte_range(buf, vs, line_end, `"`)
+							if ve >= 0 {
+								if buf_eq_lit(buf, vs, ve, 'require') {
+									res_mode = .commonjs
+								} else if buf_eq_lit(buf, vs, ve, 'import') {
+									res_mode = .esm
+								}
+							}
+						} else {
+							idx2 := bytes_find_lit(buf, lt + 10, line_end, "resolution-mode='")
+							if idx2 >= 0 {
+								vs := idx2 + 17
+								ve := find_byte_range(buf, vs, line_end, `'`)
+								if ve >= 0 {
+									if buf_eq_lit(buf, vs, ve, 'require') {
+										res_mode = .commonjs
+									} else if buf_eq_lit(buf, vs, ve, 'import') {
+										res_mode = .esm
+									}
+								}
 							}
 						}
 						type_refs << ast.FileReference{
-							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
-							file_name: types_val
+							range:           ast.TextRange{ pos: i32(slash), end: i32(line_end) }
+							file_name:       types_val
 							resolution_mode: res_mode
 						}
 						has_any = true
-					} else if lib_val := extract_attr_pair(line, 'lib="', "lib='") {
+					} else if lib_val := extract_attr_pair_bytes(text, buf, lt + 10, line_end,
+						'lib="', "lib='") {
 						lib_refs << ast.FileReference{
-							range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
+							range:     ast.TextRange{ pos: i32(slash), end: i32(line_end) }
 							file_name: lib_val
 						}
 						has_any = true
 					}
-				} else if line.contains('<amd-dependency') {
-					if pval := extract_attr_pair(line, 'path="', "path='") {
+				} else if bytes_find_lit(buf, lt, line_end, '<amd-dependency') >= 0 {
+					if pval := extract_attr_pair_bytes(text, buf, lt + 15, line_end, 'path="',
+						"path='") {
 						amd_deps << pval
 						has_any = true
 					}
@@ -1517,17 +1631,16 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 			at := find_byte_range(buf, slash + 2, line_end, `@`)
 			if at >= 0 && at + 4 <= line_end && buf[at + 1] == `t` && buf[at + 2] == `s`
 				&& buf[at + 3] == `-` {
-				line := text[slash..line_end]
-				if line.contains('@ts-check') {
-					check_js = ast.CheckJsDirective{
-						enabled: true
-						range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
-					}
-					has_any = true
-				} else if line.contains('@ts-nocheck') {
+				if bytes_find_lit(buf, at, line_end, '@ts-nocheck') >= 0 {
 					check_js = ast.CheckJsDirective{
 						enabled: false
-						range: ast.TextRange{pos: i32(slash), end: i32(line_end)}
+						range:   ast.TextRange{ pos: i32(slash), end: i32(line_end) }
+					}
+					has_any = true
+				} else if bytes_find_lit(buf, at, line_end, '@ts-check') >= 0 {
+					check_js = ast.CheckJsDirective{
+						enabled: true
+						range:   ast.TextRange{ pos: i32(slash), end: i32(line_end) }
 					}
 					has_any = true
 				}
@@ -1539,22 +1652,6 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 		return []ast.FileReference{}, []ast.FileReference{}, []ast.FileReference{}, []string{}, []ast.Pragma{}, none
 	}
 	return refs, type_refs, lib_refs, amd_deps, []ast.Pragma{}, check_js
-}
-
-fn extract_attr_pair(line string, key1 string, key2 string) ?string {
-	if idx := line.index(key1) {
-		start := idx + key1.len
-		if end := line.index_after('"', start) {
-			return line[start..end]
-		}
-	}
-	if idx := line.index(key2) {
-		start := idx + key2.len
-		if end := line.index_after("'", start) {
-			return line[start..end]
-		}
-	}
-	return none
 }
 
 fn parse_statement_cb(mut p Parser) mem.NodeId {
