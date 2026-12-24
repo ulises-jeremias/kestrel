@@ -153,17 +153,22 @@ fn (mut s PosSet) insert(pos int) {
 		}
 		s.count = s.inline_len
 	} else if (s.count + 1) * 4 >= s.slots.len * 3 {
-		old := s.slots
-		new_cap := old.len * 2
-		s.slots = []u32{len: new_cap}
-		s.cap_mask = u32(new_cap - 1)
-		for k in old {
-			if k != 0 {
-				mut idx := int(((k * u32(2654435761)) ^ (k >> 16)) & s.cap_mask)
-				for s.slots[idx] != 0 {
-					idx = (idx + 1) & int(s.cap_mask)
+		unsafe {
+			mut old := s.slots
+			new_cap := old.len * 2
+			s.slots = []u32{len: new_cap}
+			s.cap_mask = u32(new_cap - 1)
+			for k in old {
+				if k != 0 {
+					mut idx := int(((k * u32(2654435761)) ^ (k >> 16)) & s.cap_mask)
+					for s.slots[idx] != 0 {
+						idx = (idx + 1) & int(s.cap_mask)
+					}
+					s.slots[idx] = k
 				}
-				s.slots[idx] = k
+			}
+			if old.cap > 0 {
+				old.free()
 			}
 		}
 	}
@@ -295,15 +300,30 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	} else {
 		ast.LanguageVariant.standard
 	}
-	est_words := if source_text.len > 256 {
-		source_text.len + (source_text.len >> 2)
+	is_decl_file := script_kind == .ts && is_declaration_file_name(opts.file_name)
+	est_words := if is_decl_file {
+		if source_text.len > 512 { source_text.len >> 1 } else { 256 }
+	} else if source_text.len > 256 {
+		source_text.len
 	} else {
 		256
 	}
-	est_lists := if source_text.len > 768 { source_text.len / 36 } else { 16 }
-	est_list_nodes := if source_text.len > 768 { source_text.len / 20 } else { 32 }
+	est_lists := if is_decl_file {
+		if source_text.len > 1536 { source_text.len / 96 } else { 16 }
+	} else if source_text.len > 768 {
+		source_text.len / 40
+	} else {
+		16
+	}
+	est_list_nodes := if is_decl_file {
+		if source_text.len > 1536 { source_text.len / 48 } else { 32 }
+	} else if source_text.len > 768 {
+		source_text.len / 24
+	} else {
+		32
+	}
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
-	mut p := Parser{
+	mut p := &Parser{
 		sc:               scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
 		tree:             ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts,
 			eff_atoms)
@@ -347,6 +367,9 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 		}
 	}
 	sf.freeze()
+	$if !gcboehm ? {
+		unsafe { free(p) }
+	}
 	return sf
 }
 
@@ -1347,7 +1370,7 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 		stmts = p.factory.new_empty_node_list(pos, pos)
 		eof = p.parse_token_node()
 	} else {
-		mut exprs := []mem.NodeId{}
+		scratch_base := p.list_scratch.len
 		for p.token != .end_of_file {
 			if p.cancelled {
 				break
@@ -1379,22 +1402,25 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 					p.parse_object_literal_expression()
 				}
 			}
-			exprs << expr
-			if exprs.len == 1 && p.token != .end_of_file {
+			p.list_scratch << expr
+			if p.list_scratch.len - scratch_base == 1 && p.token != .end_of_file {
 				p.parse_error_at_current_token(1012)
 			}
 		}
-		root_expr := if exprs.len == 1 {
-			exprs[0]
+		expr_count := p.list_scratch.len - scratch_base
+		root_expr := if expr_count == 1 {
+			p.list_scratch[scratch_base]
 		} else {
 			p.finish_node(p.factory.alloc(.array_literal_expression, ast.nb_none, ast.nf_none, pos,
 				pos), pos)
 		}
-		if exprs.len > 1 {
-			list_id := p.factory.new_node_list(exprs, pos, i32(p.sc.token_full_start()))
+		if expr_count > 1 {
+			list_id := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], expr_count, pos,
+				i32(p.sc.token_full_start()))
 			p.tree.set_field_row(root_expr, &ast.slot_elements, u32(list_id))
 			p.factory.set_list_parents(list_id, root_expr)
 		}
+		p.list_scratch.trim(scratch_base)
 		stmt := p.finish_node(p.factory.new_expression_statement(root_expr, pos, pos, ast.nf_none),
 			pos)
 		p.validate_json_value(root_expr)

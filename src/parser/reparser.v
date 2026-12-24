@@ -31,7 +31,7 @@ fn (mut p Parser) reparse_node_with_jsdoc(host mem.NodeId, jsdoc_nodes []mem.Nod
 						ast.nf_reparsed | ast.nf_java_script_file, tpos, tend)
 					p.tree.set_field_row(ta, &ast.slot_name, u32(name))
 					p.tree.set_field_row(ta, &ast.slot_type, u32(inner_type))
-					p.jsdoc_cache[u32(ta)] = jsdoc_nodes
+					p.jsdoc_cache[u32(ta)] = jsdoc_nodes.clone()
 					p.tree.add_flags(ta, ast.nf_has_jsdoc)
 				}
 			} else if tk == .jsdoc_import_tag {
@@ -46,7 +46,7 @@ fn (mut p Parser) reparse_node_with_jsdoc(host mem.NodeId, jsdoc_nodes []mem.Nod
 					p.tree.set_field_row(ji, &ast.slot_import_clause, u32(clause))
 					p.tree.set_field_row(ji, &ast.slot_module_specifier, u32(mod_spec))
 					p.tree.set_field_row(ji, &ast.slot_attributes, u32(attrs))
-					p.jsdoc_cache[u32(ji)] = jsdoc_nodes
+					p.jsdoc_cache[u32(ji)] = jsdoc_nodes.clone()
 					p.tree.add_flags(ji, ast.nf_has_jsdoc)
 				}
 			}

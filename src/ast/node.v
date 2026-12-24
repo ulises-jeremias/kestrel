@@ -95,8 +95,8 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 pub fn (mut t AstTree) freeze() {
 	t.frozen = true
 	if t.pool.unmanaged && t.pool.words.data != unsafe { nil }
-		&& t.pool.words.cap > t.pool.words.len + 1024
-		&& t.pool.words.len * 5 < t.pool.words.cap * 4 {
+		&& t.pool.words.cap > t.pool.words.len + 256
+		&& t.pool.words.len * 13 < t.pool.words.cap * 12 {
 		mut a := unsafe { &array(&t.pool.words) }
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
 		next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
@@ -106,8 +106,8 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.unmanaged_lists {
-		if t.list_metas.cap > t.list_metas.len + 128
-			&& t.list_metas.len * 4 < t.list_metas.cap * 3 && t.list_metas.data != unsafe { nil } {
+		if t.list_metas.cap > t.list_metas.len + 64
+			&& t.list_metas.len * 13 < t.list_metas.cap * 12 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
 			next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
@@ -116,8 +116,8 @@ pub fn (mut t AstTree) freeze() {
 				am.cap = if am.len > 0 { am.len } else { 1 }
 			}
 		}
-		if t.list_nodes.cap > t.list_nodes.len + 256
-			&& t.list_nodes.len * 4 < t.list_nodes.cap * 3 && t.list_nodes.data != unsafe { nil } {
+		if t.list_nodes.cap > t.list_nodes.len + 128
+			&& t.list_nodes.len * 13 < t.list_nodes.cap * 12 && t.list_nodes.data != unsafe { nil } {
 			mut an := unsafe { &array(&t.list_nodes) }
 			keep_n := if an.len > 0 { uint(an.len) } else { uint(1) }
 			next_n := unsafe { C.realloc(an.data, keep_n * sizeof(mem.NodeId)) }
