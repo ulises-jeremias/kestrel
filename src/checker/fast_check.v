@@ -86,22 +86,58 @@ fn (mut q FileQueue) ready_pop() int {
 	return top
 }
 
+fn should_skip_queue_file(env &ProgramEnv, sf &ast.SourceFileData) bool {
+	if cj := sf.check_js_directive {
+		if !cj.enabled {
+			return true
+		}
+	} else if sf.is_js() && env.options.check_js != .ts_true {
+		return true
+	}
+	if sf.script_kind == .json {
+		return true
+	}
+	if sf.is_declaration_file && env.options.skip_lib_check == .ts_true {
+		return true
+	}
+	if sf.is_declaration_file && env.options.skip_default_lib_check == .ts_true
+		&& sf.file_name.contains('lib.') {
+		return true
+	}
+	return false
+}
+
 pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	n := env.files.len
 	mut weights := []u64{len: n}
 	mut imports := [][]int{len: n}
 	mut importers := [][]int{len: n}
 	mut open_imports := []int{len: n}
+	mut taken := []bool{len: n}
 	mut in_order := []int{len: n}
 	mut by_weight := []int{len: n}
+	mut skipped := []bool{len: n}
 	mut left := u64(0)
+	mut active_remaining := 0
 
 	for i, sf in env.files {
+		in_order[i] = i
+		by_weight[i] = i
+		if should_skip_queue_file(env, sf) {
+			skipped[i] = true
+			taken[i] = true
+			open_imports[i] = -1
+		}
+	}
+
+	for i, sf in env.files {
+		if skipped[i] {
+			continue
+		}
+		active_remaining++
 		w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(sf.text.len / 8 + 1) }
 		weights[i] = w
 		left += w
-		in_order[i] = i
-		by_weight[i] = i
 
 		for imp_node in sf.imports {
 			mod_spec := if sf.kind(imp_node) == .string_literal {
@@ -113,13 +149,20 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 			if mod_spec != '' {
 				target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
 				t_idx := env.file_index(target_fid)
-				if t_idx >= 0 && t_idx != i && t_idx !in imports[i] {
+				if t_idx >= 0 && t_idx != i && !skipped[t_idx] && t_idx !in imports[i] {
 					imports[i] << t_idx
 					importers[t_idx] << i
 				}
 			}
 		}
 		open_imports[i] = imports[i].len
+	}
+	unsafe {
+		for i in 0 .. n {
+			imports[i].free()
+		}
+		imports.free()
+		skipped.free()
 	}
 
 	by_weight.sort_with_compare(fn [weights] (a &int, b &int) int {
@@ -143,12 +186,12 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 		weights:      weights
 		importers:    importers
 		open_imports: open_imports
-		taken:        []bool{len: n}
+		taken:        taken
 		in_order:     in_order
 		by_weight:    by_weight
 		weight_rank:  weight_rank
-		ready_heap:   []int{cap: n}
-		remaining:    n
+		ready_heap:   []int{cap: active_remaining + 1}
+		remaining:    active_remaining
 		left_weight:  left
 		threads:      u64(if worker_count > 0 { worker_count } else { 1 })
 	}
@@ -168,16 +211,24 @@ pub fn (mut q FileQueue) next() ?int {
 	if q.remaining <= 0 {
 		return none
 	}
-	for q.weight_cursor < q.by_weight.len && q.taken[q.by_weight[q.weight_cursor]] {
-		q.weight_cursor++
-	}
-	for q.order_cursor < q.in_order.len && q.taken[q.in_order[q.order_cursor]] {
-		q.order_cursor++
-	}
-
 	mut chosen := -1
-	if q.order_cursor < q.in_order.len {
-		chosen = q.in_order[q.order_cursor]
+	for {
+		cand := q.ready_pop()
+		if cand < 0 {
+			break
+		}
+		if !q.taken[cand] {
+			chosen = cand
+			break
+		}
+	}
+	if chosen < 0 {
+		for q.order_cursor < q.in_order.len && q.taken[q.in_order[q.order_cursor]] {
+			q.order_cursor++
+		}
+		if q.order_cursor < q.in_order.len {
+			chosen = q.in_order[q.order_cursor]
+		}
 	}
 	if chosen < 0 {
 		return none
@@ -336,11 +387,11 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 		262144
 	}
 	rel_other_cap := if size_hint > 0 && size_hint <= 180_000 {
-		4096
+		2048
 	} else if size_hint > 0 && size_hint <= 600_000 {
-		32768
+		4096
 	} else {
-		262144
+		16384
 	}
 	mut rels := [5]RelationCache{}
 	rels[0] = new_relation_cache_sized(true, rel0_cap)
@@ -386,6 +437,8 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
 	recheck_count := u64(recheck_indices.len)
 	elapsed_shared := u64(time.ticks() - t0)
+	store.reclaim_retired()
+	sym_cache.reclaim_retired()
 	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
 		parts_helped_val)
 	for i in 0 .. 5 {
@@ -415,6 +468,9 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 			all_diags << d
 		}
 	}
+	unsafe {
+		recheck_indices.free()
+	}
 	sort_diagnostics_deterministically(mut all_diags, env)
 	all_diags = deduplicate_sorted_diagnostics(all_diags)
 
@@ -440,13 +496,16 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		}
 		if fidx := s.queue.next() {
 			sf := s.env.files[fidx]
-			skip_d := c.should_skip_file_diagnostics(sf)
-			if !skip_d {
+			track_part := sf.text.len >= 131072 && !c.should_skip_file_diagnostics(sf)
+			if track_part {
 				s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
 			}
 			diags := c.check_source_file(fidx)
 			if c.fast_node_types.count() > 32768 {
 				c.fast_node_types.clear()
+			}
+			if c.symbol_links.count() > 65536 {
+				c.symbol_links.clear()
 			}
 			if c.instantiation_cache.count() > 65536 {
 				c.instantiation_cache.clear()
@@ -478,6 +537,78 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			if c.expanded_alias_cache.count() > 8192 {
 				c.expanded_alias_cache.clear()
 			}
+			if c.evaluated_mapped_types.count() > 8192 {
+				c.evaluated_mapped_types.clear()
+			}
+			if c.base_constraint_cache.count() > 8192 {
+				c.base_constraint_cache.clear()
+			}
+			if c.object_has_tp_cache.count() > 8192 {
+				c.object_has_tp_cache.clear()
+			}
+			if c.object_free_tp_cache.count() > 8192 {
+				c.object_free_tp_cache.clear()
+			}
+			if c.alias_targets.count() > 4096 {
+				c.alias_targets.clear()
+			}
+			if c.this_types.count() > 4096 {
+				c.this_types.clear()
+			}
+			if c.type_variances.count() > 4096 {
+				c.type_variances.clear()
+			}
+			if c.heritage_expr_types.count() > 4096 {
+				c.heritage_expr_types.clear()
+			}
+			if c.heritage_clause_types.count() > 4096 {
+				c.heritage_clause_types.clear()
+			}
+			if c.index_type_l1.count() > 4096 {
+				c.index_type_l1.clear()
+			}
+			if c.indexed_access_l1.count() > 4096 {
+				c.indexed_access_l1.clear()
+			}
+			if c.optional_types.count() > 4096 {
+				c.optional_types.clear()
+			}
+			if c.outer_tp_cache.count() > 8192 {
+				c.outer_tp_cache.clear()
+			}
+			if c.has_tp_cache.count() > 8192 {
+				c.has_tp_cache.clear()
+			}
+			if c.retried_incomplete_members.count() > 4096 {
+				c.retried_incomplete_members.clear()
+			}
+			if c.no_empty_single_base.count() > 4096 {
+				c.no_empty_single_base.clear()
+			}
+			if c.jsx_ns_cache.count() > 2048 {
+				c.jsx_ns_cache.clear()
+			}
+			if c.jsx_merged_props.count() > 2048 {
+				c.jsx_merged_props.clear()
+			}
+			if c.jsx_intrinsic_cache.count() > 2048 {
+				c.jsx_intrinsic_cache.clear()
+			}
+			if c.jsx_comp_props_cache.count() > 2048 {
+				c.jsx_comp_props_cache.clear()
+			}
+			if c.jsx_attr_prop_cache.count() > 2048 {
+				c.jsx_attr_prop_cache.clear()
+			}
+			if c.jsx_member_types.count() > 2048 {
+				c.jsx_member_types.clear()
+			}
+			if c.cyclic_return_hit.count() > 2048 {
+				c.cyclic_return_hit.clear()
+			}
+			if c.cyclic_fn_expr_hit.count() > 2048 {
+				c.cyclic_fn_expr_hit.clear()
+			}
 			if c.flow_state_entries.len > 4096 {
 				c.flow_state_map.clear()
 				c.flow_state_entries.clear()
@@ -490,7 +621,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.tag_memo_map.clear()
 				c.tag_memo_entries.clear()
 			}
-			if !skip_d {
+			if track_part {
 				s.tracker.end_file(worker_id)
 			}
 			s.queue.done(fidx)

@@ -4,6 +4,7 @@ import ast
 import binder
 import diag
 import mem
+import sync
 import sync.stdatomic
 import time
 
@@ -381,31 +382,49 @@ pub mut:
 	is_part_worker bool
 }
 
+struct BuiltinTpShard {
+mut:
+	mu sync.RwMutex
+	m  mem.FlatMapU64[u64]
+}
+
 pub struct SharedSymbolCache {
 pub:
 	len int
 pub mut:
-	buf                 &u64 = unsafe { nil }
-	resolved_types      &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
-	declared_types      &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
-	this_types          &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
-	alias_targets       &u64 = unsafe { nil } // atomic TypeId per GlobalSymbolId
-	builtin_type_params &u64 = unsafe { nil } // atomic packed (start << 32) | len per GlobalSymbolId
-	resolved_aliases    &u64 = unsafe { nil } // atomic GlobalSymbolId per GlobalSymbolId
+	buf                 &u64 = unsafe { nil } // packed [resolved_type:u32 | declared_type:u32] (8 B/sym)
+	resolved_types      &u64 = unsafe { nil } // selector tag &tags[0]
+	declared_types      &u64 = unsafe { nil } // selector tag &tags[1]
+	this_types          &u64 = unsafe { nil } // selector tag &tags[2]
+	alias_targets       &u64 = unsafe { nil } // selector tag &tags[3]
+	builtin_type_params &u64 = unsafe { nil } // selector tag &tags[4]
+	resolved_aliases    &u64 = unsafe { nil } // selector tag &tags[5]
+	tags                [6]u64
+	sparse_u32          &mem.SharedPairMap = unsafe { nil }
+	builtin_tp_shards   [16]BuiltinTpShard
 }
 
 pub fn new_shared_symbol_cache(num_symbols int) &SharedSymbolCache {
 	n := if num_symbols < 16 { 16 } else { num_symbols + 1 }
-	buf := mem.alloc_noscan_array[u64](n * 6)
-	return &SharedSymbolCache{
-		len:                 n
-		buf:                 buf
-		resolved_types:      buf
-		declared_types:      unsafe { buf + n }
-		this_types:          unsafe { buf + n * 2 }
-		alias_targets:       unsafe { buf + n * 3 }
-		builtin_type_params: unsafe { buf + n * 4 }
-		resolved_aliases:    unsafe { buf + n * 5 }
+	buf := mem.alloc_noscan_array[u64](n)
+	mut s := &SharedSymbolCache{
+		len:        n
+		buf:        buf
+		sparse_u32: mem.new_shared_pair_map_with_cap(16)
+	}
+	s.resolved_types = unsafe { &s.tags[0] }
+	s.declared_types = unsafe { &s.tags[1] }
+	s.this_types = unsafe { &s.tags[2] }
+	s.alias_targets = unsafe { &s.tags[3] }
+	s.builtin_type_params = unsafe { &s.tags[4] }
+	s.resolved_aliases = unsafe { &s.tags[5] }
+	return s
+}
+
+// reclaim_retired frees superseded sparse map buffers at a quiesced safe-point.
+pub fn (mut s SharedSymbolCache) reclaim_retired() {
+	if !isnil(s.sparse_u32) {
+		s.sparse_u32.reclaim_retired()
 	}
 }
 
@@ -413,33 +432,117 @@ pub fn (mut s SharedSymbolCache) free() {
 	if !isnil(s.buf) {
 		mem.free_noscan(s.buf)
 		s.buf = unsafe { nil }
-		s.resolved_types = unsafe { nil }
-		s.declared_types = unsafe { nil }
-		s.this_types = unsafe { nil }
-		s.alias_targets = unsafe { nil }
-		s.builtin_type_params = unsafe { nil }
-		s.resolved_aliases = unsafe { nil }
 	}
+	if !isnil(s.sparse_u32) {
+		s.sparse_u32.free()
+		unsafe {
+			free(s.sparse_u32)
+		}
+		s.sparse_u32 = unsafe { nil }
+	}
+	for i in 0 .. 16 {
+		s.builtin_tp_shards[i].m.free()
+	}
+	s.resolved_types = unsafe { nil }
+	s.declared_types = unsafe { nil }
+	s.this_types = unsafe { nil }
+	s.alias_targets = unsafe { nil }
+	s.builtin_type_params = unsafe { nil }
+	s.resolved_aliases = unsafe { nil }
+}
+
+@[inline]
+fn (s &SharedSymbolCache) sparse_tag(arr &u64) u64 {
+	if arr == unsafe { &s.tags[2] } {
+		return 1
+	}
+	if arr == unsafe { &s.tags[3] } {
+		return 2
+	}
+	if arr == unsafe { &s.tags[5] } {
+		return 3
+	}
+	return 0
 }
 
 @[inline]
 fn (s &SharedSymbolCache) load_slot(arr &u64, sym_id GlobalSymbolId) u64 {
-	if isnil(arr) || int(sym_id) >= s.len {
+	if isnil(arr) || isnil(s.buf) || int(sym_id) >= s.len {
 		return 0
 	}
-	return stdatomic.load_u64(unsafe { &arr[sym_id] })
+	if arr == unsafe { &s.tags[0] } {
+		return u64(u32(stdatomic.load_u64(unsafe { &s.buf[sym_id] })))
+	}
+	if arr == unsafe { &s.tags[1] } {
+		return u64(u32(stdatomic.load_u64(unsafe { &s.buf[sym_id] }) >> 32))
+	}
+	tag := s.sparse_tag(arr)
+	if tag != 0 && !isnil(s.sparse_u32) {
+		k := (tag << 32) | u64(sym_id)
+		if v := s.sparse_u32.get(k) {
+			return u64(v)
+		}
+		return 0
+	}
+	if arr == unsafe { &s.tags[4] } {
+		sh := int(sym_id & 15)
+		mut shard := unsafe { &s.builtin_tp_shards[sh] }
+		shard.mu.rlock()
+		val := shard.m.get_or_default(u64(sym_id), 0)
+		shard.mu.runlock()
+		return val
+	}
+	return 0
 }
 
 @[inline]
 fn (mut s SharedSymbolCache) cas_slot(arr &u64, sym_id GlobalSymbolId, val u64) u64 {
-	if isnil(arr) || int(sym_id) >= s.len {
+	if isnil(arr) || isnil(s.buf) || int(sym_id) >= s.len {
 		return val
 	}
-	if !stdatomic.compare_and_swap_u64(unsafe { &arr[sym_id] }, 0, val) {
-		winner := stdatomic.load_u64(unsafe { &arr[sym_id] })
-		if winner != 0 {
-			return winner
+	if arr == unsafe { &s.tags[0] } {
+		mut word := stdatomic.load_u64(unsafe { &s.buf[sym_id] })
+		for {
+			ex := u32(word)
+			if ex != 0 {
+				return u64(ex)
+			}
+			if stdatomic.compare_and_swap_u64(unsafe { &s.buf[sym_id] }, word,
+				word | u64(u32(val))) {
+				return val
+			}
+			word = stdatomic.load_u64(unsafe { &s.buf[sym_id] })
 		}
+	}
+	if arr == unsafe { &s.tags[1] } {
+		mut word := stdatomic.load_u64(unsafe { &s.buf[sym_id] })
+		for {
+			ex := u32(word >> 32)
+			if ex != 0 {
+				return u64(ex)
+			}
+			if stdatomic.compare_and_swap_u64(unsafe { &s.buf[sym_id] }, word,
+				word | (u64(u32(val)) << 32)) {
+				return val
+			}
+			word = stdatomic.load_u64(unsafe { &s.buf[sym_id] })
+		}
+	}
+	tag := s.sparse_tag(arr)
+	if tag != 0 && !isnil(s.sparse_u32) {
+		k := (tag << 32) | u64(sym_id)
+		return u64(s.sparse_u32.insert_or_get(k, u32(val)))
+	}
+	if arr == unsafe { &s.tags[4] } {
+		sh := int(sym_id & 15)
+		s.builtin_tp_shards[sh].mu.@lock()
+		if ex := s.builtin_tp_shards[sh].m.get(u64(sym_id)) {
+			s.builtin_tp_shards[sh].mu.unlock()
+			return ex
+		}
+		s.builtin_tp_shards[sh].m.set(u64(sym_id), val)
+		s.builtin_tp_shards[sh].mu.unlock()
+		return val
 	}
 	return val
 }
@@ -453,11 +556,11 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
-		rels[0].init_l1(8192)
-		rels[1].init_l1(1024)
-		rels[2].init_l1(512)
-		rels[3].init_l1(512)
-		rels[4].init_l1(512)
+		rels[0].init_l1(2048)
+		rels[1].init_l1(256)
+		rels[2].init_l1(256)
+		rels[3].init_l1(256)
+		rels[4].init_l1(256)
 	} else {
 		for i in 0 .. 5 {
 			rels[i] = new_relation_cache(false)
@@ -668,7 +771,10 @@ pub fn (mut c Checker) free() {
 		unsafe {
 			c.rel_scratch_pool[i].source_stack.free()
 			c.rel_scratch_pool[i].target_stack.free()
+			c.rel_scratch_pool[i].source_identities.free()
+			c.rel_scratch_pool[i].target_identities.free()
 			c.rel_scratch_pool[i].maybe_keys.free()
+			c.rel_scratch_pool[i].error_args.free()
 		}
 		c.rel_scratch_pool[i].maybe_set.free()
 	}
@@ -676,6 +782,11 @@ pub fn (mut c Checker) free() {
 		c.inf_ctx_pool[i].free()
 	}
 	unsafe {
+		c.diagnostics.free()
+		c.file_diagnostics.free()
+		c.collected_rets.free()
+		c.collected_yields.free()
+		c.active_fn_expr_nodes.free()
 		c.active_alias_frames.free()
 		c.active_alias_args.free()
 		c.in_progress_props.free()
@@ -762,7 +873,7 @@ fn (c &Checker) is_cancelled() bool {
 
 @[inline]
 fn (mut c Checker) intern_atom(s string) mem.AtomId {
-	if s.len == 0 {
+	if s == '' {
 		return mem.empty_atom_id
 	}
 	mut h := u64(14695981039346656037)
@@ -781,7 +892,7 @@ fn (mut c Checker) intern_atom(s string) mem.AtomId {
 	c.atom_intern_cache[idx] = AtomInternCacheEntry{
 		hash: h
 		atom: id
-		text: s.clone()
+		text: a.text_view(id)
 	}
 	return id
 }
@@ -795,8 +906,7 @@ fn (c &Checker) atom_text(atom mem.AtomId) string {
 	if c.atom_text_cache[idx].atom == atom {
 		return c.atom_text_cache[idx].text
 	}
-	mut a := unsafe { c.store.atoms }
-	txt := a.text(atom)
+	txt := c.store.atoms.text_view(atom)
 	mut self := unsafe { c }
 	self.atom_text_cache[idx] = AtomTextCacheEntry{
 		atom: atom
@@ -986,6 +1096,12 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 
 	// Apply comment directives (@ts-ignore / @ts-expect-error)
 	filtered := c.apply_comment_directives(c.sf, c.file_diagnostics)
+	if filtered.data != c.file_diagnostics.data {
+		unsafe {
+			c.file_diagnostics.free()
+		}
+	}
+	c.file_diagnostics = []diag.Diagnostic{}
 	c.checking_file_idx = prev_checking
 	if c.local_inst_count > 0 {
 		if c.store.shared {
@@ -1104,6 +1220,9 @@ fn (mut c Checker) apply_comment_directives(sf &ast.SourceFileData, diags_in []d
 		if !suppressed[i] {
 			out << d
 		}
+	}
+	unsafe {
+		suppressed.free()
 	}
 	return out
 }

@@ -78,14 +78,19 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 		mut eff_w := pool_opts.checker_count
 		if !pool_opts.has_explicit_checkers {
 			mut total_nodes := u64(0)
+			mut active_files := 0
 			for sf in env.files {
+				if should_skip_queue_file(env, sf) {
+					continue
+				}
+				active_files++
 				total_nodes += sf.node_count
 			}
 			cpus := runtime.nr_cpus()
 			least := if cpus < 4 { cpus } else { 4 }
 			cap_w := if cpus < 6 { cpus } else { 6 }
-			by_files := (env.files.len + 31) / 32
-			by_nodes := int(total_nodes / 5000)
+			by_files := (active_files + 15) / 16
+			by_nodes := int(total_nodes / 4000)
 			filled := if by_files > by_nodes { by_files } else { by_nodes }
 			eff_w = if filled < least {
 				least
@@ -94,8 +99,10 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 			} else {
 				filled
 			}
-			if eff_w > env.files.len && env.files.len > 0 {
-				eff_w = env.files.len
+			if eff_w > active_files && active_files > 0 {
+				eff_w = active_files
+			} else if active_files == 0 && env.files.len > 0 {
+				eff_w = 1
 			}
 		}
 		return run_fast_check(env, eff_w, pool_opts.cancel)
