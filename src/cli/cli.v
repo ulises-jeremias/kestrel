@@ -524,7 +524,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					}
 				}
 			}
-			if !found_sf {
+			if !found_sf || txt == '' {
 				if cached_txt := txt_cache[d.file_name] {
 					txt = cached_txt
 					lm = lm_cache[d.file_name]
