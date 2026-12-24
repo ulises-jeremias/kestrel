@@ -2,6 +2,7 @@ module scanner
 
 import ast
 import diag
+import math.bits
 import mem
 import strconv
 import sync
@@ -600,7 +601,16 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 	if s.skip_trivia {
 		for s.state.pos < s.end {
 			b0 := s.buf[s.state.pos]
-			if b0 == ` ` || b0 == `\t` {
+			if b0 == ` ` {
+				if s.state.pos + 8 <= s.end
+					&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
+					s.state.pos += 8
+				} else {
+					s.state.pos++
+				}
+				continue
+			}
+			if b0 == `\t` {
 				s.state.pos++
 				continue
 			}
@@ -1079,13 +1089,36 @@ fn kw_lookup_u16(b []u8) u16 {
 	return u16(lookup_keyword_bytes(b))
 }
 
+@[ignore_overflow; inline]
+fn swar_non_ident_mask(w u64) u64 {
+	lo7 := w & 0x7f7f_7f7f_7f7f_7f7f
+	digit := (lo7 + 0x5050_5050_5050_5050) & ~(lo7 + 0x4646_4646_4646_4646)
+	lower := lo7 | 0x2020_2020_2020_2020
+	alpha := (lower + 0x1f1f_1f1f_1f1f_1f1f) & ~(lower + 0x0505_0505_0505_0505)
+	us_y := lo7 ^ 0x5f5f_5f5f_5f5f_5f5f
+	us := ~((us_y + 0x7f7f_7f7f_7f7f_7f7f) | us_y)
+	dl_y := lo7 ^ 0x2424_2424_2424_2424
+	dl := ~((dl_y + 0x7f7f_7f7f_7f7f_7f7f) | dl_y)
+	return ((~(digit | alpha | us | dl)) | w) & mem.swar_highs
+}
+
 @[direct_array_access]
 fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 	start := s.state.pos
 	mut i := start + 1
 	end := s.end
-	for i < end && ident_part_ascii[s.buf[i]] != 0 {
-		i++
+	for i + 8 <= end {
+		bad := swar_non_ident_mask(mem.load_u64_le(s.buf, i))
+		if _likely_(bad != 0) {
+			i += bits.trailing_zeros_64(bad) >> 3
+			break
+		}
+		i += 8
+	}
+	if i + 8 > end {
+		for i < end && ident_part_ascii[s.buf[i]] != 0 {
+			i++
+		}
 	}
 	if i < end {
 		nb := s.buf[i]

@@ -795,9 +795,9 @@ pub fn module_export_name_is_default_atom(sf &ast.SourceFileData, name mem.NodeI
 // Module, Ambient Module, Augmentation & Instance State Helpers
 // ============================================================================
 
-@[direct_array_access; noalloc]
+@[direct_array_access]
 pub fn range_contains_ascii(haystack string, start int, end int, needle string) bool {
-	if needle.len == 0 {
+	if needle == '' {
 		return true
 	}
 	s := if start < 0 { 0 } else { start }

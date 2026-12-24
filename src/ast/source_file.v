@@ -151,6 +151,65 @@ pub fn (sf &SourceFileData) as_source_file() SourceFileNodeView {
 	return sf.tree.as_source_file(sf.root)
 }
 
+// free releases all unmanaged AST slabs and V-managed per-file buffers owned by SourceFileData.
 pub fn (mut sf SourceFileData) free() {
 	sf.tree.free()
+	unsafe {
+		ls_ptr := sf.line_starts.data
+		lm_ptr := sf.line_map.line_starts.data
+		if sf.line_starts.cap > 0 && !isnil(ls_ptr) {
+			sf.line_starts.free()
+		}
+		if sf.line_map.line_starts.cap > 0 && !isnil(lm_ptr) && lm_ptr != ls_ptr {
+			sf.line_map.line_starts.free()
+		}
+		sf.line_map.line_starts = []
+		if sf.identifiers.cap > 0 {
+			sf.identifiers.free()
+		}
+		if sf.imports.cap > 0 {
+			sf.imports.free()
+		}
+		if sf.module_augmentations.cap > 0 {
+			sf.module_augmentations.free()
+		}
+		if sf.parse_diagnostics.cap > 0 {
+			sf.parse_diagnostics.free()
+		}
+		if sf.js_diagnostics.cap > 0 {
+			sf.js_diagnostics.free()
+		}
+		if sf.jsdoc_diagnostics.cap > 0 {
+			sf.jsdoc_diagnostics.free()
+		}
+		if sf.referenced_files.cap > 0 {
+			sf.referenced_files.free()
+		}
+		if sf.type_reference_directives.cap > 0 {
+			sf.type_reference_directives.free()
+		}
+		if sf.lib_directives.cap > 0 {
+			sf.lib_directives.free()
+		}
+		if sf.amd_dependencies.cap > 0 {
+			sf.amd_dependencies.free()
+		}
+		if sf.ambient_module_names.cap > 0 {
+			sf.ambient_module_names.free()
+		}
+		if sf.comment_directives.cap > 0 {
+			sf.comment_directives.free()
+		}
+		if sf.pragmas.cap > 0 {
+			sf.pragmas.free()
+		}
+		if sf.jsdoc_cache.len > 0 {
+			for _, v in sf.jsdoc_cache {
+				if v.cap > 0 && !isnil(v.data) {
+					v.free()
+				}
+			}
+		}
+		sf.jsdoc_cache.free()
+	}
 }

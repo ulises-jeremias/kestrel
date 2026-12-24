@@ -26,23 +26,6 @@ const empty_expando_assignments = []ExpandoAssignmentInfo{}
 const empty_deferred_js_typedefs = []DeferredJSTypedefInfo{}
 const empty_pos_node_entries = []PosNodeEntry{}
 
-@[direct_array_access; inline]
-fn is_lib_file_path(path string) bool {
-	if path.len < 8 {
-		return false
-	}
-	mut start := 0
-	for i := path.len - 1; i >= 0; i-- {
-		c := path[i]
-		if c == `/` || c == `\\` {
-			start = i + 1
-			break
-		}
-	}
-	return path.len - start >= 8 && path[start] == `l` && path[start + 1] == `i`
-		&& path[start + 2] == `b` && path[start + 3] == `.`
-}
-
 pub struct BinderAtoms {
 pub mut:
 	// Synthesized internal / common declaration atoms (valid non-empty when used)
@@ -173,6 +156,7 @@ pub mut:
 	current_exception_target        mem.FlowId
 	pre_switch_case_flow            mem.FlowId
 	active_labels                   []ActiveLabel
+	label_base                      int
 	emit_flags                      ast.NodeFlags
 	seen_this_keyword               bool
 	has_explicit_return             bool
@@ -182,6 +166,7 @@ pub mut:
 	seen_common_js_module_indicator bool
 	has_module_cache                bool
 	file_is_strict                  bool
+	skip_flow                       bool
 	not_const_enum_only_modules     []mem.SymbolId
 	module_instance_cache           mem.FlatMapU32
 	module_ancestors                []mem.NodeId
@@ -217,49 +202,38 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 		if est_nodes / 5 > 16 { est_nodes / 5 } else { 16 }
 	}
 	est_flows := if sf.is_declaration_file {
-		if est_nodes / 16 > 8 { est_nodes / 16 } else { 8 }
+		2
 	} else if est_nodes / 10 > 8 {
 		est_nodes / 10
 	} else {
 		8
 	}
 	est_flow_map := if sf.is_declaration_file {
-		c := int(sf.identifier_count) + est_nodes / 8
-		if c > 24 { c } else { 24 }
+		0
 	} else {
 		c := int(sf.identifier_count) + est_nodes / 6
 		if c > 24 { c } else { 24 }
 	}
 	est_tables := if est_syms / 4 > 8 { est_syms / 4 } else { 8 }
-	use_small_tables := !(sf.is_declaration_file && is_lib_file_path(sf.file_name))
+	use_small_tables := true
+	skip_flow := sf.is_declaration_file
 
 	mut b := Binder{
 		sf:                          unsafe { sf }
 		cached:                      cached
 		file_is_strict:              file_strict
+		skip_flow:                   skip_flow
 		bound:                       BoundFile{
 			sf:                         unsafe { sf }
 			atoms:                      unsafe { eff_atoms }
 			symbols:                    new_symbol_slab(est_syms)
 			symbol_tables:              new_symbol_table_pool_ex(est_tables, est_syms, use_small_tables)
 			use_unmanaged_maps:         use_small_tables
-			node_to_symbol:             if use_small_tables {
-				empty_ro_flat_map
-			} else {
-				mem.new_flat_map_u32(est_syms)
-			}
+			node_to_symbol:             empty_ro_flat_map
 			node_to_local_symbol:       empty_ro_flat_map
-			node_to_locals:             if use_small_tables {
-				empty_ro_flat_map
-			} else {
-				mem.new_flat_map_u32(0)
-			}
+			node_to_locals:             empty_ro_flat_map
 			node_to_next_container:     empty_ro_flat_map
-			node_to_flow:               if use_small_tables {
-				empty_ro_flat_map
-			} else {
-				mem.new_flat_map_u32(est_flow_map)
-			}
+			node_to_flow:               empty_ro_flat_map
 			node_to_end_flow:           empty_ro_flat_map
 			node_to_return_flow:        empty_ro_flat_map
 			node_to_fallthrough_flow:   empty_ro_flat_map
@@ -279,17 +253,9 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			private_name_classes:       unsafe { empty_node_ids }
 			decl_arena:                 make_unmanaged_array[mem.NodeId](est_syms, 0)
 			unmanaged_decl_arena:       true
-			lazy_init_mask:             bf_lazy_sentinel | if use_small_tables {
-				u16(0)
-			} else {
-				bf_map_symbol | bf_map_locals | bf_map_flow
-			}
-			u_sym:                      if use_small_tables {
-				new_unmanaged_map_u32(est_syms)
-			} else {
-				UnmanagedMapU32{}
-			}
-			u_flow:                     if use_small_tables {
+			lazy_init_mask:             bf_lazy_sentinel
+			u_sym:                      new_unmanaged_map_u32(est_syms)
+			u_flow:                     if est_flow_map > 0 {
 				new_unmanaged_map_u32(est_flow_map)
 			} else {
 				UnmanagedMapU32{}
@@ -470,7 +436,7 @@ pub fn bind_source_files_parallel(files []&ast.SourceFileData, opts mod.Compiler
 
 @[inline]
 fn (mut b Binder) intern(s string) mem.AtomId {
-	if s.len == 0 {
+	if s == '' {
 		return mem.empty_atom_id
 	}
 	mut a := unsafe { b.bound.atoms }
@@ -483,7 +449,7 @@ fn (mut b Binder) intern_quoted(s string) mem.AtomId {
 	if s.len <= 254 {
 		mut buf := [256]u8{}
 		buf[0] = `"`
-		if s.len > 0 {
+		if s != '' {
 			unsafe {
 				C.memcpy(&buf[1], s.str, uint(s.len))
 			}
@@ -500,7 +466,7 @@ fn (mut b Binder) atom_text(atom mem.AtomId) string {
 		return ''
 	}
 	mut a := unsafe { b.bound.atoms }
-	return a.text(atom)
+	return a.text_view(atom)
 }
 
 @[inline]
@@ -1284,6 +1250,59 @@ fn get_container_flags_with_kind(sf &ast.SourceFileData, node mem.NodeId, k ast.
 	return f
 }
 
+fn build_passthrough_kinds_table() []bool {
+	mut tbl := []bool{len: ast.syntax_kind_count, init: false}
+	passthrough := [
+		ast.SyntaxKind.type_reference,
+		.union_type,
+		.intersection_type,
+		.array_type,
+		.tuple_type,
+		.parenthesized_type,
+		.literal_type,
+		.named_tuple_member,
+		.indexed_access_type,
+		.conditional_type,
+		.infer_type,
+		.import_type,
+		.type_operator,
+		.rest_type,
+		.optional_type,
+		.type_predicate,
+		.type_query,
+		.template_literal_type,
+		.template_literal_type_span,
+		.heritage_clause,
+		.expression_with_type_arguments,
+		.import_declaration,
+		.named_imports,
+		.named_exports,
+		.variable_declaration_list,
+		.object_binding_pattern,
+		.array_binding_pattern,
+		.template_span,
+		.jsx_element,
+		.jsx_closing_element,
+		.jsx_expression,
+		.jsx_spread_attribute,
+		.as_expression,
+		.satisfies_expression,
+		.parenthesized_expression,
+		.type_assertion_expression,
+		.type_of_expression,
+		.void_expression,
+		.spread_assignment,
+		.computed_property_name,
+	]
+	for k in passthrough {
+		tbl[int(k)] = true
+	}
+	return tbl
+}
+
+const bind_passthrough_by_kind = build_passthrough_kinds_table()
+
+@[direct_array_access]
 fn (mut b Binder) bind(node mem.NodeId) {
 	if _unlikely_(node == mem.nil_node_id) {
 		return
@@ -1298,7 +1317,7 @@ fn (mut b Binder) bind(node mem.NodeId) {
 	k := b.sf.kind(node)
 	if u16(k) <= u16(ast.kind_last_token) {
 		if k == .identifier {
-			if _likely_(b.current_flow != mem.nil_flow_id) {
+			if !b.skip_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 				b.bound.set_flow(node, b.current_flow)
 			}
 			if _likely_(b.sf.parse_diagnostics.len == 0)
@@ -1309,7 +1328,7 @@ fn (mut b Binder) bind(node mem.NodeId) {
 			if k == .this_keyword {
 				b.seen_this_keyword = true
 			}
-			if b.current_flow != mem.nil_flow_id {
+			if !b.skip_flow && b.current_flow != mem.nil_flow_id {
 				b.bound.set_flow(node, b.current_flow)
 			}
 		} else if k == .private_identifier {
@@ -1319,6 +1338,21 @@ fn (mut b Binder) bind(node mem.NodeId) {
 			b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
 			b.seen_parse_error = true
 		}
+		return
+	}
+	kidx := int(k)
+	if _likely_(kidx >= 0 && kidx < bind_passthrough_by_kind.len) && bind_passthrough_by_kind[kidx] {
+		mut this_err := (fl & ast.nf_this_node_has_error) != 0
+		saved_err := b.seen_parse_error
+		b.seen_parse_error = false
+		b.bind_each_child(node)
+		if b.seen_parse_error {
+			this_err = true
+		}
+		if _unlikely_(this_err) {
+			b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
+		}
+		b.seen_parse_error = saved_err || this_err
 		return
 	}
 
@@ -2572,90 +2606,107 @@ fn (mut b Binder) bind_container_with_kind(node mem.NodeId, k ast.SyntaxKind, co
 		b.this_container = node
 	}
 	if (container_flags & container_is_control_flow_container) != 0 {
-		save_flow_container := b.flow_container
-		save_current_flow := b.current_flow
-		save_break_target := b.current_break_target
-		save_continue_target := b.current_continue_target
-		save_return_target := b.current_return_target
-		save_exception_target := b.current_exception_target
-		save_active_labels := if b.active_labels.len > 0 {
-			b.active_labels.clone()
-		} else {
-			unsafe { empty_active_labels }
-		}
-		save_has_explicit_return := b.has_explicit_return
-		save_seen_this_keyword := b.seen_this_keyword
-
-		is_gen_fn_expr := k == .function_expression
-			&& fast_asterisk_of(b.sf, node) != mem.nil_node_id
-		is_immediately_invoked := ((container_flags & container_is_function_expression) != 0
-			&& !has_syntactic_modifier(b.sf, node, ast.mf_async) && !is_gen_fn_expr
-			&& is_immediately_invoked_function_expression(b.sf, node) != mem.nil_node_id)
-			|| k == .class_static_block_declaration
-
-		if !is_immediately_invoked {
-			b.flow_container = node
-			start_flow := b.new_flow_node(flow_start)
-			b.current_flow = start_flow
-			if (container_flags & (container_is_function_expression | container_is_object_literal_or_class_expr_method_or_accessor)) != 0 {
-				b.bound.flows.get_mut(start_flow).node = node
+		if b.skip_flow {
+			save_seen_this_keyword := b.seen_this_keyword
+			b.seen_this_keyword = false
+			b.bind_children_with_kind(node, k)
+			b.clear_node_flags(node, ast.nf_reachability_and_emit_flags | ast.nf_contains_this)
+			if b.seen_this_keyword {
+				b.add_node_flags(node, ast.nf_contains_this)
 			}
-		}
-
-		if is_immediately_invoked || k == .constructor {
-			b.current_return_target = b.create_branch_label()
+			if k == .source_file && b.emit_flags != 0 {
+				b.add_node_flags(node, b.emit_flags)
+			}
+			if (container_flags & container_propagates_this_keyword) != 0 {
+				b.seen_this_keyword = save_seen_this_keyword || b.seen_this_keyword
+			} else {
+				b.seen_this_keyword = save_seen_this_keyword
+			}
 		} else {
-			b.current_return_target = mem.nil_flow_id
-		}
-		b.current_exception_target = mem.nil_flow_id
-		b.current_break_target = mem.nil_flow_id
-		b.current_continue_target = mem.nil_flow_id
-		b.active_labels.clear()
-		b.has_explicit_return = false
-		b.seen_this_keyword = false
+			save_flow_container := b.flow_container
+			save_current_flow := b.current_flow
+			save_break_target := b.current_break_target
+			save_continue_target := b.current_continue_target
+			save_return_target := b.current_return_target
+			save_exception_target := b.current_exception_target
+			save_label_base := b.label_base
+			save_has_explicit_return := b.has_explicit_return
+			save_seen_this_keyword := b.seen_this_keyword
 
-		b.bind_children(node)
+			is_gen_fn_expr := k == .function_expression
+				&& fast_asterisk_of(b.sf, node) != mem.nil_node_id
+			is_immediately_invoked := ((container_flags & container_is_function_expression) != 0
+				&& !has_syntactic_modifier(b.sf, node, ast.mf_async) && !is_gen_fn_expr
+				&& is_immediately_invoked_function_expression(b.sf, node) != mem.nil_node_id)
+				|| k == .class_static_block_declaration
 
-		b.clear_node_flags(node, ast.nf_reachability_and_emit_flags | ast.nf_contains_this)
-		if b.current_flow != mem.nil_flow_id
-			&& (b.bound.flows.get(b.current_flow).flags & flow_unreachable) == 0
-			&& (container_flags & container_is_function_like) != 0 {
-			body := fast_body_of(b.sf, node)
-			if body != mem.nil_node_id {
-				b.add_node_flags(node, ast.nf_has_implicit_return)
-				if b.has_explicit_return {
-					b.add_node_flags(node, ast.nf_has_explicit_return)
+			if !is_immediately_invoked {
+				b.flow_container = node
+				start_flow := b.new_flow_node(flow_start)
+				b.current_flow = start_flow
+				if (container_flags & (container_is_function_expression | container_is_object_literal_or_class_expr_method_or_accessor)) != 0 {
+					b.bound.flows.get_mut(start_flow).node = node
 				}
-				b.bound.set_end_flow(node, b.current_flow)
 			}
-		}
-		if b.seen_this_keyword {
-			b.add_node_flags(node, ast.nf_contains_this)
-		}
-		if k == .source_file && b.emit_flags != 0 {
-			b.add_node_flags(node, b.emit_flags)
-		}
-		if b.current_return_target != mem.nil_flow_id {
-			b.add_antecedent(b.current_return_target, b.current_flow)
-			b.current_flow = b.finish_flow_label(b.current_return_target)
-			if k == .constructor || k == .class_static_block_declaration {
-				b.bound.set_return_flow(node, b.current_flow)
+
+			if is_immediately_invoked || k == .constructor {
+				b.current_return_target = b.create_branch_label()
+			} else {
+				b.current_return_target = mem.nil_flow_id
 			}
-		}
-		if !is_immediately_invoked {
-			b.flow_container = save_flow_container
-			b.current_flow = save_current_flow
-		}
-		b.current_break_target = save_break_target
-		b.current_continue_target = save_continue_target
-		b.current_return_target = save_return_target
-		b.current_exception_target = save_exception_target
-		b.active_labels = save_active_labels
-		b.has_explicit_return = save_has_explicit_return
-		if (container_flags & container_propagates_this_keyword) != 0 {
-			b.seen_this_keyword = save_seen_this_keyword || b.seen_this_keyword
-		} else {
-			b.seen_this_keyword = save_seen_this_keyword
+			b.current_exception_target = mem.nil_flow_id
+			b.current_break_target = mem.nil_flow_id
+			b.current_continue_target = mem.nil_flow_id
+			b.label_base = b.active_labels.len
+			b.has_explicit_return = false
+			b.seen_this_keyword = false
+
+			b.bind_children_with_kind(node, k)
+
+			b.clear_node_flags(node, ast.nf_reachability_and_emit_flags | ast.nf_contains_this)
+			if b.current_flow != mem.nil_flow_id
+				&& (b.bound.flows.get(b.current_flow).flags & flow_unreachable) == 0
+				&& (container_flags & container_is_function_like) != 0 {
+				body := fast_body_of(b.sf, node)
+				if body != mem.nil_node_id {
+					b.add_node_flags(node, ast.nf_has_implicit_return)
+					if b.has_explicit_return {
+						b.add_node_flags(node, ast.nf_has_explicit_return)
+					}
+					b.bound.set_end_flow(node, b.current_flow)
+				}
+			}
+			if b.seen_this_keyword {
+				b.add_node_flags(node, ast.nf_contains_this)
+			}
+			if k == .source_file && b.emit_flags != 0 {
+				b.add_node_flags(node, b.emit_flags)
+			}
+			if b.current_return_target != mem.nil_flow_id {
+				b.add_antecedent(b.current_return_target, b.current_flow)
+				b.current_flow = b.finish_flow_label(b.current_return_target)
+				if k == .constructor || k == .class_static_block_declaration {
+					b.bound.set_return_flow(node, b.current_flow)
+				}
+			}
+			if !is_immediately_invoked {
+				b.flow_container = save_flow_container
+				b.current_flow = save_current_flow
+			}
+			b.current_break_target = save_break_target
+			b.current_continue_target = save_continue_target
+			b.current_return_target = save_return_target
+			b.current_exception_target = save_exception_target
+			unsafe {
+				b.active_labels.len = b.label_base
+			}
+			b.label_base = save_label_base
+			b.has_explicit_return = save_has_explicit_return
+			if (container_flags & container_propagates_this_keyword) != 0 {
+				b.seen_this_keyword = save_seen_this_keyword || b.seen_this_keyword
+			} else {
+				b.seen_this_keyword = save_seen_this_keyword
+			}
 		}
 	} else if (container_flags & container_is_interface) != 0 {
 		save_seen_this := b.seen_this_keyword
@@ -2728,6 +2779,22 @@ fn (mut b Binder) bind_children(node mem.NodeId) {
 fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 	save_in_assign := b.in_assignment_pattern
 	b.in_assignment_pattern = false
+
+	if b.skip_flow {
+		if k == .source_file {
+			stmts := fast_stmts_of(b.sf, node)
+			b.bind_each_statement_functions_first(stmts)
+			eof := fast_eof_of(b.sf, node)
+			b.bind(eof)
+		} else if k == .block || k == .module_block {
+			stmts := fast_stmts_of(b.sf, node)
+			b.bind_each_statement_functions_first(stmts)
+		} else {
+			b.bind_each_child(node)
+		}
+		b.in_assignment_pattern = save_in_assign
+		return
+	}
 
 	if b.current_flow == b.bound.unreachable_flow {
 		b.bound.delete_flow(node)
@@ -3160,7 +3227,7 @@ fn (mut b Binder) bind_break_or_continue_statement(label mem.NodeId, current_tar
 	b.bind(label)
 	if label != mem.nil_node_id {
 		atom := fast_ident_atom(b.sf, label)
-		for i := b.active_labels.len - 1; i >= 0; i-- {
+		for i := b.active_labels.len - 1; i >= b.label_base; i-- {
 			if b.active_labels[i].name == atom {
 				b.active_labels[i].referenced = true
 				target := if is_break {

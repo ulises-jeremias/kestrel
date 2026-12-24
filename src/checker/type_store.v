@@ -448,6 +448,7 @@ pub mut:
 	shared_substitution_map  &mem.SharedPairMap = unsafe { nil }
 	instantiated_map         mem.FlatMapU64[mem.TypeId]
 	shared_type_ref_set      &mem.SharedHandleSet = unsafe { nil }
+	shared_single_tr_cache   &FastSharedPairCache = unsafe { nil }
 	shared_inst_cache        &FastSharedPairCache = unsafe { nil }
 	shared_sig_inst_cache    &FastSharedPairCache = unsafe { nil }
 	union_set                mem.FlatMapU64[mem.TypeId]
@@ -527,29 +528,34 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	if shared {
 		is_small := size_hint > 0 && size_hint <= 180_000
 		is_med := !is_small && size_hint > 0 && size_hint <= 600_000
-		st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(64)
-		st.shared_fresh_str_lit_map = mem.new_shared_pair_map_with_cap(32)
-		st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(32)
+		// Note: new_shared_pair_map_with_cap / new_shared_handle_set size EACH of 64 shards,
+		// so pass (target_total >> 6), clamped at minimum shard size.
+		st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(16)
+		st.shared_fresh_str_lit_map = mem.new_shared_pair_map_with_cap(16)
+		st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_fresh_num_lit_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_bigint_lit_map = mem.new_shared_pair_map_with_cap(16)
-		st.shared_index_map = mem.new_shared_pair_map_with_cap(if is_small { 256 } else { 1024 })
+		st.shared_index_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_indexed_access = mem.new_shared_pair_map_with_cap(if is_small {
-			512
+			16
 		} else if is_med {
-			2048
+			32
 		} else {
-			4096
-		})
-		st.shared_string_map = mem.new_shared_pair_map_with_cap(64)
-		st.shared_substitution_map = mem.new_shared_pair_map_with_cap(if is_small {
 			64
-		} else {
-			256
 		})
+		st.shared_string_map = mem.new_shared_pair_map_with_cap(16)
+		st.shared_substitution_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
-			2048
+			32
 		} else if is_med {
-			8192
+			128
+		} else {
+			1024
+		})
+		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small {
+			4096
+		} else if is_med {
+			16384
 		} else {
 			65536
 		})
@@ -565,61 +571,55 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			65536
 		} else {
-			524288
+			262144
 		})
 		st.shared_union_set = mem.new_shared_handle_set(if is_small {
-			2048
+			32
 		} else if is_med {
-			8192
+			128
 		} else {
-			65536
+			1024
 		})
 		st.shared_intersection_set = mem.new_shared_handle_set(if is_small {
-			1024
+			16
 		} else if is_med {
-			2048
+			32
 		} else {
-			8192
+			128
 		})
-		st.shared_tuple_set = mem.new_shared_handle_set(if is_small { 512 } else { 4096 })
+		st.shared_tuple_set = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
 		st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(if is_small {
-			1024
+			16
 		} else if is_med {
-			4096
+			64
 		} else {
-			32768
+			512
 		})
 		st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(if is_small {
-			1024
+			16
 		} else if is_med {
-			4096
+			64
 		} else {
-			32768
-		})
-		st.shared_array_mapper = mem.new_shared_handle_set(if is_small { 1024 } else { 4096 })
-		st.shared_alias_inst_set = mem.new_shared_handle_set(if is_small {
-			1024
-		} else if is_med {
-			4096
-		} else {
-			32768
-		})
-		st.shared_mapped_set = mem.new_shared_handle_set(if is_small { 1024 } else { 4096 })
-		st.shared_evaluated_mapped = mem.new_shared_pair_map_with_cap(if is_small {
 			512
-		} else if is_med {
-			2048
-		} else {
-			8192
 		})
-		st.shared_this_types = mem.new_shared_pair_map_with_cap(if is_small { 256 } else { 2048 })
-		st.shared_fn_type_by_sig = mem.new_shared_pair_map_with_cap(if is_small {
-			256
+		st.shared_array_mapper = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
+		st.shared_alias_inst_set = mem.new_shared_handle_set(if is_small {
+			16
 		} else if is_med {
-			1024
+			64
 		} else {
-			2048
+			512
 		})
+		st.shared_mapped_set = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
+		st.shared_evaluated_mapped = mem.new_shared_pair_map_with_cap(if is_small {
+			16
+		} else if is_med {
+			32
+		} else {
+			128
+		})
+		st.shared_this_types = mem.new_shared_pair_map_with_cap(if is_small { 16 } else { 32 })
+		st.shared_fn_type_by_sig = mem.new_shared_pair_map_with_cap(if is_small { 16 } else { 32 })
 	} else {
 		st.str_lit_map = mem.new_flat_map_u32(64)
 		st.fresh_str_lit_map = mem.new_flat_map_u32(64)
@@ -2553,6 +2553,22 @@ pub fn (mut st TypeStore) create_type_reference(target mem.TypeId, type_args []m
 	if type_args.len == 0 {
 		return target
 	}
+	if st.shared && type_args.len == 1 && !isnil(st.shared_single_tr_cache) {
+		sk := (u64(target) << 32) | u64(type_args[0])
+		if cached := st.shared_single_tr_cache.get(sk) {
+			return mem.TypeId(cached)
+		}
+		h := hash_type_list(type_args) ^ (u64(target) * u64(0x9e37_79b9_7f4a_7c15))
+		mut ctx := StoreTypeListCtx{
+			st:     unsafe { st }
+			items:  type_args
+			origin: target
+		}
+		tid := st.shared_type_ref_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_type_ref_cb, alloc_type_ref_cb)
+		st.shared_single_tr_cache.insert_or_get(sk, tid)
+		return mem.TypeId(tid)
+	}
 	h := hash_type_list(type_args) ^ (u64(target) * u64(0x9e37_79b9_7f4a_7c15))
 	mut ctx := StoreTypeListCtx{
 		st:     unsafe { st }
@@ -2748,6 +2764,78 @@ pub fn (mut st TypeStore) get_mapped_type_raw(object_flags ObjectFlags, alias_sy
 	return tid
 }
 
+// reclaim_retired frees superseded shard buffers across all shared store tables at a quiesced safe-point.
+pub fn (mut st TypeStore) reclaim_retired() {
+	if !st.shared || st.freed {
+		return
+	}
+	unsafe {
+		if !isnil(st.shared_str_lit_map) {
+			st.shared_str_lit_map.reclaim_retired()
+		}
+		if !isnil(st.shared_fresh_str_lit_map) {
+			st.shared_fresh_str_lit_map.reclaim_retired()
+		}
+		if !isnil(st.shared_num_lit_map) {
+			st.shared_num_lit_map.reclaim_retired()
+		}
+		if !isnil(st.shared_fresh_num_lit_map) {
+			st.shared_fresh_num_lit_map.reclaim_retired()
+		}
+		if !isnil(st.shared_bigint_lit_map) {
+			st.shared_bigint_lit_map.reclaim_retired()
+		}
+		if !isnil(st.shared_index_map) {
+			st.shared_index_map.reclaim_retired()
+		}
+		if !isnil(st.shared_indexed_access) {
+			st.shared_indexed_access.reclaim_retired()
+		}
+		if !isnil(st.shared_string_map) {
+			st.shared_string_map.reclaim_retired()
+		}
+		if !isnil(st.shared_substitution_map) {
+			st.shared_substitution_map.reclaim_retired()
+		}
+		if !isnil(st.shared_type_ref_set) {
+			st.shared_type_ref_set.reclaim_retired()
+		}
+		if !isnil(st.shared_union_set) {
+			st.shared_union_set.reclaim_retired()
+		}
+		if !isnil(st.shared_intersection_set) {
+			st.shared_intersection_set.reclaim_retired()
+		}
+		if !isnil(st.shared_tuple_set) {
+			st.shared_tuple_set.reclaim_retired()
+		}
+		if !isnil(st.shared_simple_mapper) {
+			st.shared_simple_mapper.reclaim_retired()
+		}
+		if !isnil(st.shared_merged_mapper) {
+			st.shared_merged_mapper.reclaim_retired()
+		}
+		if !isnil(st.shared_array_mapper) {
+			st.shared_array_mapper.reclaim_retired()
+		}
+		if !isnil(st.shared_alias_inst_set) {
+			st.shared_alias_inst_set.reclaim_retired()
+		}
+		if !isnil(st.shared_mapped_set) {
+			st.shared_mapped_set.reclaim_retired()
+		}
+		if !isnil(st.shared_evaluated_mapped) {
+			st.shared_evaluated_mapped.reclaim_retired()
+		}
+		if !isnil(st.shared_this_types) {
+			st.shared_this_types.reclaim_retired()
+		}
+		if !isnil(st.shared_fn_type_by_sig) {
+			st.shared_fn_type_by_sig.reclaim_retired()
+		}
+	}
+}
+
 pub fn (mut st TypeStore) free() {
 	if st.freed {
 		return
@@ -2820,6 +2908,11 @@ pub fn (mut st TypeStore) free() {
 				st.shared_type_ref_set.free()
 				free(st.shared_type_ref_set)
 				st.shared_type_ref_set = nil
+			}
+			if !isnil(st.shared_single_tr_cache) {
+				st.shared_single_tr_cache.free()
+				free(st.shared_single_tr_cache)
+				st.shared_single_tr_cache = nil
 			}
 			if !isnil(st.shared_inst_cache) {
 				st.shared_inst_cache.free()

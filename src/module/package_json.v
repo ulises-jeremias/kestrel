@@ -604,6 +604,8 @@ pub mut:
 	version_paths_loaded bool
 	version_paths        VersionPaths
 	version_traces       []TraceEntry
+	peer_deps_loaded     bool
+	peer_deps_str        string
 	mu                   sync.Mutex
 }
 

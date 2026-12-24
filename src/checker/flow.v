@@ -935,14 +935,13 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 					out = state.declared_type
 				} else if c.file_idx == c.checking_file_idx {
 					fck := (u64(node) << 32) | u64(state.declared_type)
-					rhs_ty := if cached := c.flow_assign_cache.get(fck) {
-						cached
+					if cached := c.flow_assign_cache.get(fck) {
+						out = cached
 					} else {
 						rt := c.check_expression_with_contextual_type(right, state.declared_type)
-						c.flow_assign_cache.set(fck, rt)
-						rt
+						out = c.get_narrowed_assignment_type(state.declared_type, rt)
+						c.flow_assign_cache.set(fck, out)
 					}
-					out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 				} else {
 					rhs_ty := c.check_expression_with_contextual_type(right, state.declared_type)
 					out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -969,14 +968,13 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 							out = state.declared_type
 						} else if c.file_idx == c.checking_file_idx {
 							fck := (u64(parent) << 32) | u64(state.declared_type)
-							rhs_ty := if cached := c.flow_assign_cache.get(fck) {
-								cached
+							if cached := c.flow_assign_cache.get(fck) {
+								out = cached
 							} else {
 								rt := c.check_expression_with_contextual_type(init, state.declared_type)
-								c.flow_assign_cache.set(fck, rt)
-								rt
+								out = c.get_narrowed_assignment_type(state.declared_type, rt)
+								c.flow_assign_cache.set(fck, out)
 							}
-							out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 						} else {
 							rhs_ty := c.check_expression_with_contextual_type(init, state.declared_type)
 							out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -991,14 +989,13 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 						out = state.declared_type
 					} else if c.file_idx == c.checking_file_idx {
 						fck := (u64(parent) << 32) | u64(state.declared_type)
-						rhs_ty := if cached := c.flow_assign_cache.get(fck) {
-							cached
+						if cached := c.flow_assign_cache.get(fck) {
+							out = cached
 						} else {
 							rt := c.check_expression_with_contextual_type(right, state.declared_type)
-							c.flow_assign_cache.set(fck, rt)
-							rt
+							out = c.get_narrowed_assignment_type(state.declared_type, rt)
+							c.flow_assign_cache.set(fck, out)
 						}
-						out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 					} else {
 						rhs_ty := c.check_expression_with_contextual_type(right, state.declared_type)
 						out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -1023,14 +1020,13 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 				out = state.declared_type
 			} else if c.file_idx == c.checking_file_idx {
 				fck := (u64(node) << 32) | u64(state.declared_type)
-				rhs_ty := if cached := c.flow_assign_cache.get(fck) {
-					cached
+				if cached := c.flow_assign_cache.get(fck) {
+					out = cached
 				} else {
 					rt := c.check_expression_with_contextual_type(init, state.declared_type)
-					c.flow_assign_cache.set(fck, rt)
-					rt
+					out = c.get_narrowed_assignment_type(state.declared_type, rt)
+					c.flow_assign_cache.set(fck, out)
 				}
-				out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
 			} else {
 				rhs_ty := c.check_expression_with_contextual_type(init, state.declared_type)
 				out = c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
@@ -1045,24 +1041,50 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 }
 
 fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assigned_type mem.TypeId) mem.TypeId {
+	if declared_type == assigned_type {
+		return declared_type
+	}
 	df := c.store.flags(declared_type)
 	if (df & (tf_any | tf_unknown)) != 0 {
 		return declared_type
 	}
+	af := c.store.flags(assigned_type)
+	if (af & tf_any) != 0 {
+		return declared_type
+	}
 	if (df & tf_union) != 0 {
 		dt := c.store.get(declared_type)
-		af := c.store.flags(assigned_type)
 		is_assigned_union := (af & tf_union) != 0
 		ad := c.store.get(assigned_type)
 		mut matching := []mem.TypeId{cap: int(dt.scalar1)}
 		for i in 0 .. dt.scalar1 {
 			m := c.store.type_list_at(dt.scalar0 + i)
+			if !is_assigned_union && m == assigned_type {
+				matching << m
+				continue
+			}
+			mf := c.store.flags(m)
+			if !is_assigned_union {
+				if (mf & tf_null) != 0 && (af & (tf_null | tf_unknown)) == 0 {
+					continue
+				}
+				if (mf & tf_undefined) != 0 && (af & (tf_undefined | tf_void | tf_unknown)) == 0 {
+					continue
+				}
+				if (af & tf_null) != 0 && (mf & (tf_null | tf_any | tf_unknown | tf_type_parameter)) == 0 {
+					continue
+				}
+				if (af & tf_undefined) != 0
+					&& (mf & (tf_undefined | tf_void | tf_any | tf_unknown | tf_type_parameter)) == 0 {
+					continue
+				}
+			}
 			mut matches := c.is_type_assignable_to(assigned_type, m)
 				|| c.is_type_assignable_to(m, assigned_type)
 			if !matches && is_assigned_union {
 				for ai in 0 .. ad.scalar1 {
 					am := c.store.type_list_at(ad.scalar0 + ai)
-					if c.is_type_assignable_to(am, m) || c.is_type_assignable_to(m, am) {
+					if am == m || c.is_type_assignable_to(am, m) || c.is_type_assignable_to(m, am) {
 						matches = true
 						break
 					}
@@ -1335,6 +1357,9 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 		c.narrow_alias_depth--
 		return res
 	}
+	if sib_ty := c.narrow_destructured_sibling_by_truthiness(ty, expr, assume_true, state) {
+		return sib_ty
+	}
 
 	return ty
 }
@@ -1387,6 +1412,9 @@ fn (mut c Checker) is_condition_candidate_for_state(expr mem.NodeId, state &Flow
 	}
 	k := c.sf.kind(node)
 	if k == .identifier {
+		if c.are_destructured_siblings(node, state.target_sym) {
+			return true
+		}
 		if init_expr := c.get_const_alias_condition_init(node, state.target_sym) {
 			c.narrow_alias_depth++
 			ok := c.is_condition_candidate_for_state(init_expr, state, depth + 1)
@@ -1556,29 +1584,38 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 	return ty
 }
 
-fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_expr mem.NodeId, val_expr mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) ?mem.TypeId {
+fn (mut c Checker) get_destructured_binding_pair(disc_expr mem.NodeId, target_sym GlobalSymbolId) ?(mem.NodeId, bool, string, int, string, int) {
 	dnode := binder.skip_parentheses(c.sf, disc_expr)
 	if c.sf.kind(dnode) != .identifier {
 		return none
 	}
 	dsym_id := c.get_resolved_symbol(dnode)
-	if dsym_id == nil_global_symbol_id {
+	if dsym_id == nil_global_symbol_id || target_sym == nil_global_symbol_id || target_sym == dsym_id {
 		return none
 	}
 	ddecls := c.env.symbol_decls(dsym_id)
-	if ddecls.len != 1 {
+	tdecls := c.env.symbol_decls(target_sym)
+	if ddecls.len != 1 || tdecls.len != 1 {
 		return none
 	}
 	ddecl := ddecls[0]
-	if ddecl.file_id != c.sf.file_id || c.sf.kind(ddecl.node) != .binding_element {
+	tdecl := tdecls[0]
+	if ddecl.file_id != c.sf.file_id || tdecl.file_id != c.sf.file_id
+		|| c.sf.kind(ddecl.node) != .binding_element || c.sf.kind(tdecl.node) != .binding_element {
 		return none
 	}
 	if c.sf.tree.initializer_of(ddecl.node) != mem.nil_node_id
-		|| c.sf.tree.get_node_field_row(ddecl.node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
+		|| c.sf.tree.get_node_field_row(ddecl.node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id
+		|| c.sf.tree.initializer_of(tdecl.node) != mem.nil_node_id
+		|| c.sf.tree.get_node_field_row(tdecl.node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
 		return none
 	}
 	pat := c.sf.tree.parent(ddecl.node)
-	if pat == mem.nil_node_id || c.sf.kind(pat) != .object_binding_pattern {
+	if pat == mem.nil_node_id || c.sf.tree.parent(tdecl.node) != pat {
+		return none
+	}
+	pk := c.sf.kind(pat)
+	if pk != .object_binding_pattern && pk != .array_binding_pattern {
 		return none
 	}
 	vdecl := c.sf.tree.parent(pat)
@@ -1593,100 +1630,107 @@ fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_e
 	if init == mem.nil_node_id {
 		return none
 	}
-	tsym_id := if state.target_sym != nil_global_symbol_id {
-		state.target_sym
-	} else {
-		c.get_resolved_symbol(state.target)
-	}
-	if tsym_id == nil_global_symbol_id || tsym_id == dsym_id {
-		return none
-	}
-	tdecls := c.env.symbol_decls(tsym_id)
-	if tdecls.len != 1 {
-		return none
-	}
-	tdecl := tdecls[0]
-	if tdecl.file_id != c.sf.file_id || c.sf.kind(tdecl.node) != .binding_element {
-		return none
-	}
-	if c.sf.tree.initializer_of(tdecl.node) != mem.nil_node_id
-		|| c.sf.tree.get_node_field_row(tdecl.node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
-		return none
-	}
-	if c.sf.tree.parent(tdecl.node) != pat {
-		return none
-	}
-	dp_node := c.sf.tree.get_node_field_row(ddecl.node, &ast.slot_property_name)
-	disc_prop := if dp_node != mem.nil_node_id {
-		c.get_property_name_text(dp_node)
-	} else {
-		c.sf.tree.text_of(c.sf.tree.name_of(ddecl.node))
-	}
-	tp_node := c.sf.tree.get_node_field_row(tdecl.node, &ast.slot_property_name)
-	target_prop := if tp_node != mem.nil_node_id {
-		c.get_property_name_text(tp_node)
-	} else {
-		c.sf.tree.text_of(c.sf.tree.name_of(tdecl.node))
-	}
-	if disc_prop == '' || target_prop == '' {
-		return none
-	}
-	ckey := node_key(c.sf.file_id, init) ^ (u64(0x9e3779b9) << 32)
-	if c.active_flow_calls.contains(ckey) {
-		return none
-	}
-	c.active_flow_calls.set(ckey, 1)
-	defer {
-		c.active_flow_calls.delete(ckey)
-	}
-	init_ty := c.check_expression(init)
-	val_ty := c.check_expression(val_expr)
-	narrowed_init := c.narrow_type_by_discriminant_property(init_ty, disc_prop, val_ty,
-		assume_eq, strict_eq)
-	if narrowed_init == init_ty {
-		return none
-	}
-	if (c.store.flags(narrowed_init) & tf_never) != 0 {
-		return c.store.never_type
-	}
-	atom := c.intern_atom(target_prop)
-	mut projected := mem.nil_type_id
-	if (c.store.flags(narrowed_init) & tf_union) != 0 {
-		nd := c.store.get(narrowed_init)
-		mut parts := []mem.TypeId{cap: int(nd.scalar1)}
-		for i in 0 .. nd.scalar1 {
-			m := c.store.type_list_at(nd.scalar0 + i)
-			if prop := c.get_property_of_type(m, atom) {
-				parts << if prop.is_optional && c.strict_null_checks() {
-					c.get_optional_type(prop.prop_type, true)
-				} else {
-					prop.prop_type
-				}
-			} else if c.strict_null_checks() {
-				parts << c.store.undefined_type
-			}
+	if pk == .object_binding_pattern {
+		dp_node := c.sf.tree.get_node_field_row(ddecl.node, &ast.slot_property_name)
+		disc_prop := if dp_node != mem.nil_node_id {
+			c.get_property_name_text(dp_node)
+		} else {
+			c.sf.tree.text_of(c.sf.tree.name_of(ddecl.node))
 		}
-		if parts.len == 0 {
+		tp_node := c.sf.tree.get_node_field_row(tdecl.node, &ast.slot_property_name)
+		target_prop := if tp_node != mem.nil_node_id {
+			c.get_property_name_text(tp_node)
+		} else {
+			c.sf.tree.text_of(c.sf.tree.name_of(tdecl.node))
+		}
+		if disc_prop == '' || target_prop == '' {
 			return none
 		}
-		projected = c.get_union_type(parts)
-	} else if prop := c.get_property_of_type(narrowed_init, atom) {
-		projected = if prop.is_optional && c.strict_null_checks() {
-			c.get_optional_type(prop.prop_type, true)
+		return init, false, disc_prop, -1, target_prop, -1
+	}
+	elems := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(pat, &ast.slot_elements))
+	mut d_idx := -1
+	mut t_idx := -1
+	for idx, el in elems {
+		if el == ddecl.node {
+			d_idx = idx
+		} else if el == tdecl.node {
+			t_idx = idx
+		}
+	}
+	if d_idx < 0 || t_idx < 0 {
+		return none
+	}
+	return init, true, '', d_idx, '', t_idx
+}
+
+fn (mut c Checker) are_destructured_siblings(disc_expr mem.NodeId, target_sym GlobalSymbolId) bool {
+	_, _, _, _, _, _ := c.get_destructured_binding_pair(disc_expr, target_sym) or { return false }
+	return true
+}
+
+fn (mut c Checker) project_destructured_member(narrowed_init mem.TypeId, is_array bool, target_prop string, target_idx int, orig_ty mem.TypeId) ?mem.TypeId {
+	mut projected := mem.nil_type_id
+	if !is_array {
+		atom := c.intern_atom(target_prop)
+		if (c.store.flags(narrowed_init) & tf_union) != 0 {
+			nd := c.store.get(narrowed_init)
+			mut parts := []mem.TypeId{cap: int(nd.scalar1)}
+			for i in 0 .. nd.scalar1 {
+				m := c.store.type_list_at(nd.scalar0 + i)
+				if prop := c.get_property_of_type(m, atom) {
+					parts << if prop.is_optional && c.strict_null_checks() {
+						c.get_optional_type(prop.prop_type, true)
+					} else {
+						prop.prop_type
+					}
+				} else if c.strict_null_checks() {
+					parts << c.store.undefined_type
+				}
+			}
+			if parts.len == 0 {
+				return none
+			}
+			projected = c.get_union_type(parts)
+		} else if prop := c.get_property_of_type(narrowed_init, atom) {
+			projected = if prop.is_optional && c.strict_null_checks() {
+				c.get_optional_type(prop.prop_type, true)
+			} else {
+				prop.prop_type
+			}
 		} else {
-			prop.prop_type
+			return if c.strict_null_checks() { c.store.undefined_type } else { none }
 		}
 	} else {
-		return if c.strict_null_checks() { c.store.undefined_type } else { none }
+		if (c.store.flags(narrowed_init) & tf_union) != 0 {
+			nd := c.store.get(narrowed_init)
+			mut parts := []mem.TypeId{cap: int(nd.scalar1)}
+			for i in 0 .. nd.scalar1 {
+				m := c.store.type_list_at(nd.scalar0 + i)
+				if elem := c.get_tuple_or_array_elem_at(m, target_idx) {
+					parts << elem
+				} else if c.strict_null_checks() {
+					parts << c.store.undefined_type
+				}
+			}
+			if parts.len == 0 {
+				return none
+			}
+			projected = c.get_union_type(parts)
+		} else if elem := c.get_tuple_or_array_elem_at(narrowed_init, target_idx) {
+			projected = elem
+		} else {
+			return none
+		}
 	}
 	if projected == mem.nil_type_id {
 		return none
 	}
 	mut strip_flags := tf_none
-	if c.strict_null_checks() && (c.store.flags(ty) & tf_undefined) == 0 {
+	if c.strict_null_checks() && (c.store.flags(orig_ty) & tf_undefined) == 0 {
 		strip_flags |= tf_undefined
 	}
-	if c.strict_null_checks() && (c.store.flags(ty) & tf_null) == 0 {
+	if c.strict_null_checks() && (c.store.flags(orig_ty) & tf_null) == 0 {
 		strip_flags |= tf_null
 	}
 	if strip_flags != tf_none {
@@ -1705,6 +1749,159 @@ fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_e
 		}
 	}
 	return projected
+}
+
+fn (c &Checker) get_tuple_or_array_elem_at(ty mem.TypeId, idx int) ?mem.TypeId {
+	if idx < 0 || ty == mem.nil_type_id {
+		return none
+	}
+	d := c.store.get(ty)
+	if d.kind == .tuple {
+		elems := c.store.tuple_elem_slice(d.scalar4, d.scalar1)
+		if idx < elems.len {
+			el := elems[idx]
+			return if el.is_optional && c.strict_null_checks() {
+				c.get_optional_type(el.element_type, true)
+			} else {
+				el.element_type
+			}
+		}
+		if elems.len > 0 && (elems[elems.len - 1].is_rest || elems[elems.len - 1].flags == elem_variadic) {
+			return c.get_element_type_of_array_type(elems[elems.len - 1].element_type)
+		}
+		return none
+	}
+	if c.is_array_type(ty) {
+		return c.get_element_type_of_array_type(ty)
+	}
+	return none
+}
+
+fn (mut c Checker) narrow_destructured_sibling_by_truthiness(ty mem.TypeId, disc_expr mem.NodeId, assume_true bool, state &FlowAnalysisState) ?mem.TypeId {
+	tsym_id := if state.target_sym != nil_global_symbol_id {
+		state.target_sym
+	} else {
+		c.get_resolved_symbol(state.target)
+	}
+	init, is_array, disc_prop, disc_idx, target_prop, target_idx := c.get_destructured_binding_pair(disc_expr,
+		tsym_id) or { return none }
+	ckey := node_key(c.sf.file_id, init) ^ (u64(0x9e3779b9) << 32)
+	if c.active_flow_calls.contains(ckey) {
+		return none
+	}
+	c.active_flow_calls.set(ckey, 1)
+	defer {
+		c.active_flow_calls.delete(ckey)
+	}
+	init_ty := c.check_expression(init)
+	mut narrowed_init := init_ty
+	if !is_array {
+		narrowed_init = c.narrow_type_by_discriminant_truthiness(init_ty, disc_prop, assume_true)
+	} else if (c.store.flags(init_ty) & tf_union) != 0 {
+		id := c.store.get(init_ty)
+		mut kept := []mem.TypeId{cap: int(id.scalar1)}
+		for i in 0 .. id.scalar1 {
+			m := c.store.type_list_at(id.scalar0 + i)
+			if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
+				if assume_true {
+					if (c.store.flags(c.remove_falsy_types(elem)) & tf_never) == 0 {
+						kept << m
+					}
+				} else if c.can_be_falsy(elem) {
+					kept << m
+				}
+			} else if !assume_true {
+				kept << m
+			}
+		}
+		narrowed_init = if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
+	}
+	if narrowed_init == init_ty {
+		return none
+	}
+	if (c.store.flags(narrowed_init) & tf_never) != 0 {
+		return c.store.never_type
+	}
+	return c.project_destructured_member(narrowed_init, is_array, target_prop, target_idx, ty)
+}
+
+fn (c &Checker) can_be_falsy(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return false
+	}
+	f := c.store.flags(ty)
+	if (f & (tf_any | tf_unknown | tf_undefined | tf_null | tf_void | tf_never | tf_type_parameter | tf_indexed_access | tf_conditional)) != 0 {
+		return true
+	}
+	if (f & tf_boolean_literal) != 0 {
+		return c.store.get(ty).scalar0 == 0
+	}
+	if (f & tf_boolean) != 0 {
+		return true
+	}
+	if (f & tf_string_literal) != 0 {
+		return c.atom_text(mem.AtomId(c.store.get(ty).scalar0)) == ''
+	}
+	if (f & tf_number_literal) != 0 {
+		return c.store.get(ty).num_val == 0
+	}
+	if (f & (tf_string | tf_number | tf_big_int)) != 0 {
+		return true
+	}
+	if (f & tf_union) != 0 {
+		d := c.store.get(ty)
+		for i in 0 .. d.scalar1 {
+			if c.can_be_falsy(c.store.type_list_at(d.scalar0 + i)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_expr mem.NodeId, val_expr mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) ?mem.TypeId {
+	tsym_id := if state.target_sym != nil_global_symbol_id {
+		state.target_sym
+	} else {
+		c.get_resolved_symbol(state.target)
+	}
+	init, is_array, disc_prop, disc_idx, target_prop, target_idx := c.get_destructured_binding_pair(disc_expr,
+		tsym_id) or { return none }
+	ckey := node_key(c.sf.file_id, init) ^ (u64(0x9e3779b9) << 32)
+	if c.active_flow_calls.contains(ckey) {
+		return none
+	}
+	c.active_flow_calls.set(ckey, 1)
+	defer {
+		c.active_flow_calls.delete(ckey)
+	}
+	init_ty := c.check_expression(init)
+	val_ty := c.check_expression(val_expr)
+	mut narrowed_init := init_ty
+	if !is_array {
+		narrowed_init = c.narrow_type_by_discriminant_property(init_ty, disc_prop, val_ty,
+			assume_eq, strict_eq)
+	} else if (c.store.flags(init_ty) & tf_union) != 0 {
+		id := c.store.get(init_ty)
+		mut kept := []mem.TypeId{cap: int(id.scalar1)}
+		for i in 0 .. id.scalar1 {
+			m := c.store.type_list_at(id.scalar0 + i)
+			if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
+				nv := c.narrow_type_by_value_equality(elem, val_ty, assume_eq, strict_eq)
+				if (c.store.flags(nv) & tf_never) == 0 {
+					kept << m
+				}
+			}
+		}
+		narrowed_init = if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
+	}
+	if narrowed_init == init_ty {
+		return none
+	}
+	if (c.store.flags(narrowed_init) & tf_never) != 0 {
+		return c.store.never_type
+	}
+	return c.project_destructured_member(narrowed_init, is_array, target_prop, target_idx, ty)
 }
 
 fn (mut c Checker) get_destructured_discriminant_prop(ident mem.NodeId, state &FlowAnalysisState) ?string {

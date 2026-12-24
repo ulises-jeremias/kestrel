@@ -9,8 +9,11 @@ pub const max_relation_depth = 100
 
 pub struct RelL1Slot {
 mut:
-	key u64
-	val u8
+	k0   u64
+	k1   u64
+	v0   u8
+	v1   u8
+	turn u8
 }
 
 pub struct RelationCache {
@@ -64,14 +67,31 @@ pub fn (rc &RelationCache) get(source mem.TypeId, target mem.TypeId) Ternary {
 		if !isnil(rc.l1_slots) {
 			l1_idx := fast_mix64(k) & rc.l1_mask
 			slot := unsafe { &rc.l1_slots[l1_idx] }
-			if slot.key == k && slot.val != 0 {
-				return unsafe { Ternary(slot.val) }
+			if slot.k0 == k && slot.v0 != 0 {
+				return unsafe { Ternary(slot.v0 - 1) }
+			}
+			if slot.k1 == k && slot.v1 != 0 {
+				return unsafe { Ternary(slot.v1 - 1) }
 			}
 			if v := rc.shared_map.get(k) {
+				enc := u8(v) + 1
 				unsafe {
 					mut mslot := &rc.l1_slots[l1_idx]
-					mslot.key = k
-					mslot.val = u8(v)
+					if mslot.v0 == 0 {
+						mslot.k0 = k
+						mslot.v0 = enc
+					} else if mslot.v1 == 0 {
+						mslot.k1 = k
+						mslot.v1 = enc
+					} else if (mslot.turn & 1) == 0 {
+						mslot.k0 = k
+						mslot.v0 = enc
+						mslot.turn = 1
+					} else {
+						mslot.k1 = k
+						mslot.v1 = enc
+						mslot.turn = 0
+					}
 				}
 				return unsafe { Ternary(u8(v)) }
 			}
@@ -97,10 +117,24 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 	if rc.shared {
 		if !isnil(rc.l1_slots) {
 			l1_idx := fast_mix64(k) & rc.l1_mask
+			enc := u8(res) + 1
 			unsafe {
 				mut mslot := &rc.l1_slots[l1_idx]
-				mslot.key = k
-				mslot.val = u8(res)
+				if mslot.k0 == k || mslot.v0 == 0 {
+					mslot.k0 = k
+					mslot.v0 = enc
+				} else if mslot.k1 == k || mslot.v1 == 0 {
+					mslot.k1 = k
+					mslot.v1 = enc
+				} else if (mslot.turn & 1) == 0 {
+					mslot.k0 = k
+					mslot.v0 = enc
+					mslot.turn = 1
+				} else {
+					mslot.k1 = k
+					mslot.v1 = enc
+					mslot.turn = 0
+				}
 			}
 		}
 		rc.shared_map.insert_or_get(k, u32(res))
@@ -146,6 +180,8 @@ mut:
 	kind                 RelationKind
 	source_stack         []mem.TypeId
 	target_stack         []mem.TypeId
+	source_identities    []u64
+	target_identities    []u64
 	maybe_keys           []u64
 	maybe_set            mem.FlatMapU64[u8]
 	depth                int
@@ -195,6 +231,8 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.kind = kind
 	s.source_stack.clear()
 	s.target_stack.clear()
+	s.source_identities.clear()
+	s.target_identities.clear()
 	s.maybe_keys.clear()
 	s.maybe_set.clear()
 	s.depth = 0
@@ -316,7 +354,30 @@ fn (c &Checker) has_matching_recursion_identity(ty mem.TypeId, identity u64) boo
 	return recursion_identity_from_data(d) == identity
 }
 
-fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, max_depth int) bool {
+@[inline]
+fn (c &Checker) recursion_identity_cached(st_ty mem.TypeId) u64 {
+	if st_ty == mem.nil_type_id {
+		return 1
+	}
+	d0 := c.store.get(st_ty)
+	if (d0.flags & (tf_indexed_access | tf_intersection)) == 0
+		&& (d0.object_flags & of_mapped) == 0 {
+		id := recursion_identity_from_data(d0)
+		return if id == 0 { u64(1) } else { id }
+	}
+	target := c.recursion_identity_target(st_ty)
+	if target == mem.nil_type_id {
+		return 1
+	}
+	d := c.store.get(target)
+	if (d.flags & tf_intersection) != 0 {
+		return 2
+	}
+	id := recursion_identity_from_data(d)
+	return if id == 0 { u64(1) } else { id }
+}
+
+fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut identities []u64, max_depth int) bool {
 	if stack.len < max_depth || ty == mem.nil_type_id {
 		return false
 	}
@@ -327,7 +388,8 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, max_dep
 	d := c.store.get(target)
 	if (d.flags & tf_intersection) != 0 {
 		for i in 0 .. d.scalar1 {
-			if c.is_deeply_nested_type(c.store.type_list_at(d.scalar0 + i), stack, max_depth) {
+			if c.is_deeply_nested_type(c.store.type_list_at(d.scalar0 + i), stack, mut identities,
+				max_depth) {
 				return true
 			}
 		}
@@ -337,10 +399,25 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, max_dep
 	if identity == 0 {
 		return false
 	}
+	for identities.len < stack.len {
+		identities << u64(0)
+	}
 	mut count := 0
 	mut last_id := u32(0)
-	for st_ty in stack {
-		if c.has_matching_recursion_identity(st_ty, identity) {
+	for i, st_ty in stack {
+		mut sid := identities[i]
+		if sid == 0 {
+			sid = c.recursion_identity_cached(st_ty)
+			identities[i] = sid
+		}
+		matched := if sid == 1 {
+			false
+		} else if sid == 2 {
+			c.has_matching_recursion_identity(st_ty, identity)
+		} else {
+			sid == identity
+		}
+		if matched {
 			if u32(st_ty) >= last_id {
 				count++
 				if count >= max_depth {
@@ -787,10 +864,14 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 
 	// Check cache: positive (.true_) hits skip checking even when error_node != nil;
 	// negative (.false_) hits skip re-checking whenever error details aren't needed.
+	// Note: entries are only ever stored when both source and target carry tf_cacheable_rel.
 	cache_idx := int(state.kind)
-	cached := c.relations[cache_idx].get(source, target)
-	if cached == .true_ || (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
-		return cached
+	if (sf & tf_cacheable_rel) != 0 && (tf & tf_cacheable_rel) != 0 {
+		cached := c.relations[cache_idx].get(source, target)
+		if cached == .true_
+			|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
+			return cached
+		}
 	}
 
 	if state.relation_count <= 0 {
@@ -816,11 +897,11 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	state.source_stack << source
 	state.target_stack << target
 	if (state.expanding_flags & ef_source) == 0
-		&& c.is_deeply_nested_type(source, state.source_stack, 5) {
+		&& c.is_deeply_nested_type(source, state.source_stack, mut state.source_identities, 5) {
 		state.expanding_flags |= ef_source
 	}
 	if (state.expanding_flags & ef_target) == 0
-		&& c.is_deeply_nested_type(target, state.target_stack, 5) {
+		&& c.is_deeply_nested_type(target, state.target_stack, mut state.target_identities, 5) {
 		state.expanding_flags |= ef_target
 	}
 
@@ -834,6 +915,12 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	}
 	state.source_stack.pop()
 	state.target_stack.pop()
+	if state.source_identities.len > state.source_stack.len {
+		state.source_identities.trim(state.source_stack.len)
+	}
+	if state.target_identities.len > state.target_stack.len {
+		state.target_identities.trim(state.target_stack.len)
+	}
 	state.depth--
 	state.expanding_flags = saved_expanding
 
@@ -1066,6 +1153,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		rel_idx := int(state.kind)
 		can_skip_false := state.error_node == mem.nil_node_id || state.error_code != 0
 			|| state.in_signature || state.depth >= 3
+		src_cacheable := (sf & tf_cacheable_rel) != 0
 		mut skip_mask := u64(0)
 		mut non_skipped := 0
 		for i in 0 .. td.scalar1 {
@@ -1073,15 +1161,17 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			if m == source {
 				return .true_
 			}
-			cached_m := c.relations[rel_idx].get(source, m)
-			if cached_m == .true_ {
-				return .true_
+			if src_cacheable && (c.store.flags(m) & tf_cacheable_rel) != 0 {
+				cached_m := c.relations[rel_idx].get(source, m)
+				if cached_m == .true_ {
+					return .true_
+				}
+				if cached_m == .false_ && can_skip_false && i < 64 {
+					skip_mask |= u64(1) << u32(i)
+					continue
+				}
 			}
-			if cached_m == .false_ && can_skip_false && i < 64 {
-				skip_mask |= u64(1) << u32(i)
-			} else {
-				non_skipped++
-			}
+			non_skipped++
 		}
 		if non_skipped == 0 {
 			return .false_

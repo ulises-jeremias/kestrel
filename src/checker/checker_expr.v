@@ -1393,13 +1393,101 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 		if variants.len > 1 {
 			mut all_atom_map := mem.new_flat_map_u32(16)
 			mut all_atoms := []mem.AtomId{cap: 16}
+			mut atom_counts := []int{cap: 16}
 			for vp in variants {
 				for vpi in vp {
-					if !all_atom_map.contains(u32(vpi.name_atom)) {
-						all_atom_map.set(u32(vpi.name_atom), 1)
+					if idx1 := all_atom_map.get(u32(vpi.name_atom)) {
+						atom_counts[int(idx1 - 1)]++
+					} else {
 						all_atoms << vpi.name_atom
+						atom_counts << 1
+						all_atom_map.set(u32(vpi.name_atom), u32(all_atoms.len))
 					}
 				}
+			}
+			mut has_empty_variant := false
+			for vp in variants {
+				if vp.len <= props.len {
+					has_empty_variant = true
+					break
+				}
+			}
+			// When conditional/optional spreads only optionally extend a base object (`...(cond ? { x } : {})`),
+			// fold into one object type with `is_optional: true` on partial properties without injecting `undefined`
+			// so `exactOptionalPropertyTypes: true` (`agentAwareness.ts`, `backgroundActivitySettings.ts`) passes cleanly.
+			if has_empty_variant || c.exact_optional_property_types() {
+				mut merged_props := []PropertyInfo{cap: all_atoms.len}
+				for ai, atom in all_atoms {
+					mut found_first := false
+					mut first_pi := PropertyInfo{}
+					mut pt_parts := []mem.TypeId{cap: 4}
+					mut any_ro := false
+					mut any_opt := atom_counts[ai] < variants.len
+					for vp in variants {
+						for vpi in vp {
+							if vpi.name_atom == atom {
+								if !found_first {
+									first_pi = vpi
+									found_first = true
+								}
+								if vpi.prop_type !in pt_parts {
+									pt_parts << vpi.prop_type
+								}
+								if vpi.is_readonly {
+									any_ro = true
+								}
+								if vpi.is_optional {
+									any_opt = true
+								}
+								break
+							}
+						}
+					}
+					if found_first {
+						merged_ty := if pt_parts.len == 1 {
+							pt_parts[0]
+						} else {
+							c.get_union_type(pt_parts)
+						}
+						merged_props << PropertyInfo{
+							name_atom:    atom
+							symbol:       first_pi.symbol
+							prop_type:    merged_ty
+							write_type:   merged_ty
+							is_optional:  any_opt
+							is_readonly:  any_ro
+							is_method:    first_pi.is_method
+							is_static:    first_pi.is_static
+							is_private:   first_pi.is_private
+							is_protected: first_pi.is_protected
+							is_abstract:  first_pi.is_abstract
+							decl_file:    first_pi.decl_file
+							decl_node:    first_pi.decl_node
+						}
+					}
+					unsafe {
+						pt_parts.free()
+					}
+				}
+				res_merged := c.create_anonymous_object_type(merged_props, empty_view[mem.SignatureId](),
+					empty_view[mem.SignatureId](), spread_indexes, obj_flags)
+				all_atom_map.free()
+				for mut vp in variants {
+					unsafe {
+						vp.free()
+					}
+				}
+				unsafe {
+					merged_props.free()
+					all_atoms.free()
+					atom_counts.free()
+					if has_variants {
+						variants.free()
+					}
+					props.free()
+					spread_indexes.free()
+				}
+				return res_merged
 			}
 			for mut vp in variants {
 				for atom in all_atoms {
@@ -1423,6 +1511,7 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 			all_atom_map.free()
 			unsafe {
 				all_atoms.free()
+				atom_counts.free()
 			}
 		}
 		mut vtypes := []mem.TypeId{cap: variants.len}
@@ -2380,6 +2469,11 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			if nn_l == lhs_ty && (c.store.flags(lhs_ty) & (tf_any | tf_unknown)) == 0 {
 				return lhs_ty
 			}
+			if c.is_empty_object_type(rhs_ty) && !c.is_empty_object_type(nn_l)
+				&& (c.store.flags(nn_l) & (tf_object | tf_intersection)) != 0
+				&& c.is_type_assignable_to(rhs_ty, nn_l) {
+				return nn_l
+			}
 			return c.get_union_type([nn_l, rhs_ty])
 		}
 		.comma_token {
@@ -2504,9 +2598,23 @@ fn (mut c Checker) fresh_props_covered_by_target(src mem.TypeId, tgt mem.TypeId)
 	if rm.props_len == 0 {
 		return true
 	}
+	mut eff_tgt := tgt
+	if (c.store.flags(tgt) & tf_union) != 0 {
+		td := c.store.get(tgt)
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if (c.store.flags(m) & (tf_undefined | tf_null | tf_void | tf_never)) != 0 {
+				continue
+			}
+			if c.is_type_subtype_of(src, m) {
+				eff_tgt = m
+				break
+			}
+		}
+	}
 	for pi in 0 .. rm.props_len {
 		p := c.store.prop_at(rm.props_start + pi)
-		if c.get_property_of_type(tgt, p.name_atom) == none {
+		if c.get_property_of_type(eff_tgt, p.name_atom) == none {
 			return false
 		}
 	}
@@ -4386,6 +4494,11 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 		}
 		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
+	if old_ip0 := c.in_progress_props[ty] {
+		unsafe {
+			old_ip0.free()
+		}
+	}
 	c.in_progress_props[ty] = props.clone()
 	for dp in deferred_props {
 		prev_sf, prev_bf, prev_idx := c.enter_file(dp.file_id)
@@ -4413,6 +4526,11 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 				decl_node:    m
 			}
 			prop_idx_active = c.replace_stub_or_upsert_property_info(mut props, mut prop_idx, prop_idx_active, dp_pi, false)
+			if old_ip1 := c.in_progress_props[ty] {
+				unsafe {
+					old_ip1.free()
+				}
+			}
 			c.in_progress_props[ty] = props.clone()
 		}
 		c.restore_file(prev_sf, prev_bf, prev_idx)
@@ -4441,6 +4559,11 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 				decl_file:    dm.file_id
 				decl_node:    m
 			}, true)
+			if old_ip2 := c.in_progress_props[ty] {
+				unsafe {
+					old_ip2.free()
+				}
+			}
 			c.in_progress_props[ty] = props.clone()
 		}
 		c.restore_file(prev_sf, prev_bf, prev_idx)

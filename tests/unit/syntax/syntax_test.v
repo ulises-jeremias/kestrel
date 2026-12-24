@@ -806,3 +806,80 @@ export const ok = 1;
 	assert ranges[0].kind == .multi_line_comment_trivia
 	assert ranges[1].kind == .single_line_comment_trivia
 }
+
+fn test_wave13_swar_ident_dts_sizing_and_source_file_free() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+	}
+
+	// 1. SWAR identifier scanning across 8-byte boundaries, borrow edge cases (_^, $_, $%), spaces & Unicode
+	swar_src := '        _ ^ $ _a1234567_Z9 $% longIdentifierOverSixteenChars_0123456789 foo_αβ ab\\u0063'
+	mut sc := scanner.new_scanner(swar_src, .standard, .es_next, atoms)
+	mut toks := []ast.SyntaxKind{}
+	mut vals := []string{}
+	for {
+		tk := sc.scan()
+		if tk == .end_of_file {
+			break
+		}
+		toks << tk
+		if tk == .identifier {
+			vals << sc.token_value()
+		}
+	}
+	sc.free()
+	assert toks == [
+		ast.SyntaxKind.identifier,
+		ast.SyntaxKind.caret_token,
+		ast.SyntaxKind.identifier,
+		ast.SyntaxKind.identifier,
+		ast.SyntaxKind.identifier,
+		ast.SyntaxKind.percent_token,
+		ast.SyntaxKind.identifier,
+		ast.SyntaxKind.identifier,
+		ast.SyntaxKind.identifier,
+	]
+	assert vals == [
+		'_',
+		'$',
+		'_a1234567_Z9',
+		'$',
+		'longIdentifierOverSixteenChars_0123456789',
+		'foo_αβ',
+		'abc',
+	]
+
+	// 2. .d.ts declaration pre-sizing + tight freeze() trim + zero jsdoc_cache
+	mut decl_lines := []string{cap: 64}
+	for i in 0 .. 64 {
+		decl_lines << '/** @param x${i} doc */\nexport declare function fn_${i}(x${i}: number): string;'
+	}
+	dts_src := decl_lines.join('\n')
+	mut sf_dts := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'sample.d.ts'
+		path:      '/sample.d.ts'
+	}, dts_src, .ts, atoms, unsafe { nil })
+	assert sf_dts.parse_diagnostics.len == 0
+	assert sf_dts.is_declaration_file
+	assert sf_dts.jsdoc_cache.len == 0
+	assert sf_dts.tree.pool.words.cap <= dts_src.len
+	sf_dts.free()
+	// Idempotent free() check
+	sf_dts.free()
+
+	// 3. .js @typedef/@import reparse jsdoc_cache + SourceFileData.free() cleanup
+	js_src := '/** @typedef {{ id: number }} User */\n/** @import { Dep } from "./dep" */\n// @ts-check\nexport const x = 1;\n'
+	mut sf_js := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'reparse.js'
+		path:      '/reparse.js'
+	}, js_src, .js, atoms, unsafe { nil })
+	assert sf_js.parse_diagnostics.len == 0
+	assert sf_js.jsdoc_cache.len >= 3
+	assert sf_js.comment_directives.len == 0
+	sf_js.free()
+	assert sf_js.jsdoc_cache.len == 0
+	assert sf_js.line_starts.cap == 0
+	assert sf_js.imports.cap == 0
+	sf_js.free()
+}
