@@ -1,6 +1,6 @@
 # Upstream `vlang/v` Contributions & Compiler Findings
 
-While engineering Kestrel against `V 0.5.3` (`4446856e74`, verified on latest `vlang/v` `master` `beac048343`), we identified and empirically reproduced concrete performance and stdlib gaps in upstream V. Per project policy, **Kestrel stays 100% compatible with stock V `0.5.3`** (keeping localized workarounds in `src/`), while upstream fixes and bug reports are contributed directly to `vlang/v`.
+While engineering Kestrel against `V 0.5.3` (`4446856e74`, verified on latest `vlang/v` `master` `beac048343` / `e78b841521`), we identified and empirically reproduced concrete performance, verification, and stdlib gaps in upstream V. Per project policy, **Kestrel stays 100% compatible with stock V `0.5.3`** (keeping localized workarounds in `src/`), while upstream fixes and bug reports are contributed directly to `vlang/v`.
 
 ---
 
@@ -9,22 +9,26 @@ While engineering Kestrel against `V 0.5.3` (`4446856e74`, verified on latest `v
 | Type | Link | Title | Status | Relevance to Kestrel |
 |---|---|---|---|---|
 | **PR** | [vlang/v#35844](https://github.com/vlang/v/pull/35844) | `sync.stdatomic: add standalone u32 and i32 atomic functions` | Open (`ulises-jeremias:feat/stdatomic-u32-i32`) | Eliminates needing manual `fn C.atomic_*_u32` or `@[heap] AtomicVal[u32]` wrappers for dense `[]u32` lock-free tables/counters. |
+| **PR** | [vlang/v#35860](https://github.com/vlang/v/pull/35860) | `sync.stdatomic: mark C atomic declarations @[noalloc]` | Open (`ulises-jeremias:fix/stdatomic-noalloc`) | Unblocks `@[noalloc]` verification for V functions calling `stdatomic.load_*`, `store_*`, `add_*`, `sub_*`, `fetch_*`, `atomic_thread_fence`, and `cpu_relax`. |
 | **Issue** | [vlang/v#35845](https://github.com/vlang/v/issues/35845) | `cgen: allocate pointer-free heap structs (&T{...}) with memdup_noscan instead of memdup` | Open | Cuts Boehm GC scanning overhead ~2x (`57 ms -> 29 ms` in repro) and stops false pointer retention on pointer-free structs. Kestrel avoids `&T{}` in hot paths via `mem.alloc_noscan_item[T]()` / `NoscanSlab[T]`. |
 | **Issue** | [vlang/v#35846](https://github.com/vlang/v/issues/35846) | `cgen: avoid unrolling large fixed-array struct defaults into huge stack compound literals` | Open | Prevents `[1024]Item` struct literals with default fields from expanding into 50–150+ KB C compound literals + `memdup`. Kestrel avoids fixed arrays inside heap-allocated slab structs (`SlabPage` uses `NoscanSlab` / `calloc`). |
 | **Issue** | [vlang/v#35847](https://github.com/vlang/v/issues/35847) | `simd: accelerate Mask8x16/Mask8x32 .any()/.all()/.count() (and expose bitmask()) via movemask` | Open | Documents 6.6x–19x slowdown of `vlib/simd` `Mask8x*` scalar loops vs `u64` SWAR (`33 ms vs 5 ms` newline scan; `320.55 ms vs 16.81 ms` quote/escape scan). Kestrel uses `u64` SWAR + `C.memcpy` + `math.bits.trailing_zeros_64`. |
+| **Issue** | [vlang/v#35861](https://github.com/vlang/v/issues/35861) | `types: @[noalloc] false positives on nested integer infix expressions, &arr[idx] / &s.field, and &local passed to C primitives` | Open | Documents three `@[noalloc]` checker gaps in `vlib/v/types/checker_noalloc.v` hit during Wave 8 hardening (including `stdatomic.compare_and_swap_u64` taking `&current`). Kestrel applies `@[noalloc]` on leaf getters/SWAR loops and tracks remaining sites with `-warn-about-allocs`. |
+| **Issue** | [vlang/v#35862](https://github.com/vlang/v/issues/35862) | `types: @[nocopy] false positives on pointer field defaults, rvalue struct field initializers, and &T closure captures` | Open | Documents three `@[nocopy]` checker false positives in `checker.v:20769`, `checker_comptime.v:14862`, and `checker_tail_stmt.v:5365` caused by `unwrap_pointer` / missing rvalue check (explaining why `AtomTable` omits `@[nocopy]` when referenced as `&AtomTable = unsafe { nil }`). |
 
 ---
 
 ## 2. Verification Evidence Recorded
 
-### PR #35844 (`vlib/sync/stdatomic`)
-- Branch `feat/stdatomic-u32-i32` off synced `ulises-jeremias/v:master` (`beac048343`).
-- Files touched: `vlib/sync/stdatomic/atomic.c.v` (+100 lines), `vlib/sync/stdatomic/atomic_test.v` (+54 lines).
-- Verified checks:
-  - `v fmt -verify` and `v vet -W`: passed.
-  - `v -gc none test vlib/sync/stdatomic/atomic_test.v` (TCC): **OK (33.2 ms)**.
-  - `v -cc gcc -gc none test vlib/sync/stdatomic/atomic_test.v` (GCC 16.2.1): **OK (94.3 ms)**.
-  - `v -race -cc clang test vlib/sync/stdatomic/atomic_test.v` (Clang 23.1.7 TSan): **OK (201.5 ms)**.
+### PR #35844 (`vlib/sync/stdatomic` standalone `u32`/`i32`)
+- Branch `feat/stdatomic-u32-i32` off `ulises-jeremias/v:master` (`532af8fcf3` / `beac048343`).
+- Files: `vlib/sync/stdatomic/atomic.c.v` (+100 lines), `vlib/sync/stdatomic/atomic_test.v` (+54 lines).
+- Checks: `v fmt -verify`, `v vet -W`, `v -gc none test` (TCC, **33.2 ms**), `v -cc gcc -gc none test` (**94.3 ms**), `v -race -cc clang test` (TSan, **201.5 ms**).
+
+### PR #35860 (`vlib/sync/stdatomic` `@[noalloc]` C contracts)
+- Branch `fix/stdatomic-noalloc` off `ulises-jeremias/v:master` (`e78b841521`).
+- Files: `vlib/sync/stdatomic/1.declarations.c.v` (`@[noalloc]` on `C.atomic_*` and `C.cpu_relax`), `vlib/sync/stdatomic/atomic_noalloc_test.v`.
+- Checks: `v fmt -verify`, `v vet -W`, `v -gc none test` (TCC, **1.6 ms**), `v -cc gcc -gc none test` (**1.4 ms**), `v -race -cc clang test` (TSan, **11.8 ms**).
 
 ### Issue #35845 (`cgen` `memdup` vs `memdup_noscan`)
 - Verified on `vlang/v` `master` (`beac048343`): `vlib/v/transform/array.v:40` checks `!t.tc.allocation_layout(typ).has(.scanned)` for `__new_array_noscan`, while `vlib/v/gen/c/struct.v` and `stmt.v` unconditionally emit `memdup(...)` (`GC_MALLOC`) for `&T{...}` even when `T` contains zero pointers.
@@ -41,3 +45,15 @@ While engineering Kestrel against `V 0.5.3` (`4446856e74`, verified on latest `v
 - Reproducer (`20 × 4 MiB = 80 MiB` newline scan, `v -prod`, GCC 16.2.1):
   - `vlib/simd` `Mask8x16` `.any()` + `.count()`: **33 ms**
   - `u64` SWAR (`C.memcpy` 8-byte load): **5 ms** (**6.6x faster**; **19x faster** on 4-delimiter quote/escape scan in `v-microbench.md`).
+
+### Issue #35861 (`types` `@[noalloc]` false positives)
+- Verified on `V 0.5.3` / `vlang/v` `master`:
+  - `u64(idx) * 2 + 1` fails with `operator on this type cannot be proven nonallocating` because `NoAllocScan.type_name` (`checker_noalloc.v:324`) lacks an `.infix` fallback when `expr_type` is unset, yielding `Unknown`.
+  - `&arr[idx]` and `&s.a` (with `s &S`) fail with `taking a local address may move storage to the heap` (`checker_noalloc.v:654`).
+  - `stdatomic.compare_and_swap_u64` fails on `&current` passed to `C.atomic_compare_exchange_strong_u64` even with `@[noalloc]` on `1.declarations.c.v`.
+
+### Issue #35862 (`types` `@[nocopy]` false positives)
+- Verified on `V 0.5.3` / `vlang/v` `master`:
+  - `table &AtomTable = unsafe { nil }` fails (`checker.v:20769` lacks `field_type_raw !is Pointer` before `type_has_declaration_attribute`, which unwraps pointers).
+  - `fn [c] ()` where `c &NoCopy` fails (`checker_comptime.v:14862` lacks `capture_type !is Pointer`).
+  - `Holder{ inner: make_nocopy() }` fails (`checker_tail_stmt.v:5365` rejects rvalue constructors alongside lvalue copies).
