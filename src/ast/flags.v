@@ -36,6 +36,7 @@ pub const nf_json_file = u32(1) << 25
 pub const nf_possibly_contains_deprecated_tag = u32(1) << 26
 pub const nf_unreachable = u32(1) << 27
 pub const nf_reparser_transformed_literal = u32(1) << 28
+pub const nf_optional_question = u32(1) << 29
 
 pub const nf_block_scoped = nf_let | nf_const | nf_using
 pub const nf_constant = nf_const | nf_using
@@ -195,13 +196,13 @@ pub const tok_is_invalid = tok_octal | tok_contains_leading_zero | tok_contains_
 // ============================================================================
 
 pub enum ScriptKind as u8 {
-	unknown = 0
-	js      = 1
-	jsx     = 2
-	ts      = 3
-	tsx     = 4
+	unknown  = 0
+	js       = 1
+	jsx      = 2
+	ts       = 3
+	tsx      = 4
 	external = 5
-	json    = 6
+	json     = 6
 	deferred = 7
 }
 
@@ -240,38 +241,38 @@ pub fn script_kind_from_file_name(file_name string) ScriptKind {
 }
 
 pub enum ScriptTarget as u8 {
-	none     = 0
-	es5      = 1
-	es2015   = 2
-	es2016   = 3
-	es2017   = 4
-	es2018   = 5
-	es2019   = 6
-	es2020   = 7
-	es2021   = 8
-	es2022   = 9
-	es2023   = 10
-	es2024   = 11
-	es2025   = 12
-	es_next  = 99
-	json     = 100
+	none    = 0
+	es5     = 1
+	es2015  = 2
+	es2016  = 3
+	es2017  = 4
+	es2018  = 5
+	es2019  = 6
+	es2020  = 7
+	es2021  = 8
+	es2022  = 9
+	es2023  = 10
+	es2024  = 11
+	es2025  = 12
+	es_next = 99
+	json    = 100
 }
 
 pub enum ModuleKind as u16 {
-	none     = 0
-	commonjs = 1
-	amd      = 2
-	umd      = 3
-	system   = 4
-	es2015   = 5
-	es2020   = 6
-	es2022   = 7
-	es_next  = 99
-	node16   = 100
-	node18   = 101
-	node20   = 102
+	none      = 0
+	commonjs  = 1
+	amd       = 2
+	umd       = 3
+	system    = 4
+	es2015    = 5
+	es2020    = 6
+	es2022    = 7
+	es_next   = 99
+	node16    = 100
+	node18    = 101
+	node20    = 102
 	node_next = 199
-	preserve = 200
+	preserve  = 200
 }
 
 pub enum ResolutionMode as u8 {

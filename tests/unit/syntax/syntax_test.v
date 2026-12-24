@@ -883,3 +883,88 @@ fn test_wave13_swar_ident_dts_sizing_and_source_file_free() {
 	assert sf_js.imports.cap == 0
 	sf_js.free()
 }
+
+fn test_wave13b_optional_question_flag_and_text_len_cached() {
+	src := '
+interface OptIface {
+	optProp?: number;
+	reqProp: number;
+	optMethod?(x?: boolean, y: string): void;
+	reqMethod(z: number): void;
+}
+class OptClass {
+	optField?: string;
+	defField!: string;
+	optClassMethod?(a?: number, b: number): void {}
+	reqClassMethod(c: number): void {}
+}
+type OptTuple = [first?: string, second: number];
+type OptMapped<T> = { [K in keyof T]?: T[K] };
+'
+	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'opt.ts'
+		path:      '/opt.ts'
+	}, src, .ts)
+	assert sf.parse_diagnostics.len == 0
+	assert sf.text_len_cached == u32(src.len)
+
+	stmts := sf.statement_nodes()
+	assert stmts.len == 4
+
+	// Interface members
+	iface_members := sf.tree.list_slice(sf.tree.get_list_field_row(stmts[0], &ast.slot_members))
+	assert iface_members.len == 4
+	assert sf.kind(iface_members[0]) == .property_signature
+	assert (sf.tree.flags(iface_members[0]) & ast.nf_optional_question) != 0
+	assert sf.kind(iface_members[1]) == .property_signature
+	assert (sf.tree.flags(iface_members[1]) & ast.nf_optional_question) == 0
+	assert sf.kind(iface_members[2]) == .method_signature
+	assert (sf.tree.flags(iface_members[2]) & ast.nf_optional_question) != 0
+	iface_m_params := sf.tree.list_slice(sf.tree.get_list_field_row(iface_members[2],
+		&ast.slot_parameters))
+	assert (sf.tree.flags(iface_m_params[0]) & ast.nf_optional_question) != 0
+	assert (sf.tree.flags(iface_m_params[1]) & ast.nf_optional_question) == 0
+	assert sf.kind(iface_members[3]) == .method_signature
+	assert (sf.tree.flags(iface_members[3]) & ast.nf_optional_question) == 0
+
+	// Class members
+	cls_members := sf.tree.list_slice(sf.tree.get_list_field_row(stmts[1], &ast.slot_members))
+	assert cls_members.len == 4
+	assert sf.kind(cls_members[0]) == .property_declaration
+	assert (sf.tree.flags(cls_members[0]) & ast.nf_optional_question) != 0
+	assert sf.kind(cls_members[1]) == .property_declaration
+	assert (sf.tree.flags(cls_members[1]) & ast.nf_optional_question) == 0 // `!` is not `?`
+	assert sf.kind(cls_members[2]) == .method_declaration
+	assert (sf.tree.flags(cls_members[2]) & ast.nf_optional_question) != 0
+	cls_m_params := sf.tree.list_slice(sf.tree.get_list_field_row(cls_members[2],
+		&ast.slot_parameters))
+	assert (sf.tree.flags(cls_m_params[0]) & ast.nf_optional_question) != 0
+	assert (sf.tree.flags(cls_m_params[1]) & ast.nf_optional_question) == 0
+	assert sf.kind(cls_members[3]) == .method_declaration
+	assert (sf.tree.flags(cls_members[3]) & ast.nf_optional_question) == 0
+
+	// Named tuple members
+	tuple_node := sf.tree.get_node_field_row(stmts[2], &ast.slot_type)
+	tuple_elems := sf.tree.list_slice(sf.tree.get_list_field_row(tuple_node, &ast.slot_elements))
+	assert tuple_elems.len == 2
+	assert sf.kind(tuple_elems[0]) == .named_tuple_member
+	assert (sf.tree.flags(tuple_elems[0]) & ast.nf_optional_question) != 0
+	assert sf.kind(tuple_elems[1]) == .named_tuple_member
+	assert (sf.tree.flags(tuple_elems[1]) & ast.nf_optional_question) == 0
+
+	// Mapped type
+	mapped_node := sf.tree.get_node_field_row(stmts[3], &ast.slot_type)
+	assert sf.kind(mapped_node) == .mapped_type
+	assert (sf.tree.flags(mapped_node) & ast.nf_optional_question) != 0
+	sf.free()
+
+	// JSON text_len_cached + fast integer scan
+	json_src := '{"a": 0, "b": 42, "c": 123456}'
+	mut sf_json := parser.parse_json_source_file(ast.SourceFileParseOptions{
+		file_name: 'tsconfig.json'
+		path:      '/tsconfig.json'
+	}, json_src)
+	assert sf_json.parse_diagnostics.len == 0
+	assert sf_json.text_len_cached == u32(json_src.len)
+	sf_json.free()
+}

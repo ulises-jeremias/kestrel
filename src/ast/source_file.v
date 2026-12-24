@@ -86,12 +86,16 @@ pub mut:
 	has_enum_declaration       bool
 	export_statements          int
 	has_arguments_identifier   bool
+	text_len_cached            u32
 	jsdoc_cache                map[u32][]mem.NodeId
 	tree                       AstTree
 	frozen                     bool
 }
 
 pub fn (mut sf SourceFileData) freeze() {
+	if sf.text_len_cached == 0 && sf.text.len > 0 {
+		sf.text_len_cached = u32(sf.text.len)
+	}
 	sf.tree.freeze()
 	sf.frozen = true
 }

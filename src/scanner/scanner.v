@@ -193,7 +193,7 @@ fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
 		acount := atoms.count()
 		is_warm := entry.atoms_ptr == aptr && entry.sample_atom != mem.empty_atom_id
 			&& acount > 64 && acount >= entry.min_count
-			&& hash_atom_str(atoms.text(entry.sample_atom)) == entry.sample_hash
+			&& hash_atom_str(atoms.text_view(entry.sample_atom)) == entry.sample_hash
 		if !is_warm {
 			unsafe {
 				C.memset(entry.cache.short.data, 0, u64(entry.cache.short.len) * sizeof(mem.ShortNameSlot))
@@ -219,7 +219,7 @@ fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
 		for s in nc.short {
 			if s.atom != mem.empty_atom_id {
 				sample_atom = s.atom
-				sample_hash = hash_atom_str(atoms.text(sample_atom))
+				sample_hash = hash_atom_str(atoms.text_view(sample_atom))
 				break
 			}
 		}
@@ -1943,8 +1943,32 @@ fn is_template_tagged(is_tagged bool) bool {
 @[direct_array_access]
 fn (mut s Scanner) scan_number() ast.SyntaxKind {
 	start := s.state.pos
-	if s.buf[start] == `0` && start + 1 < s.end {
+	first := s.buf[start]
+	if first >= `1` && first <= `9` {
+		mut p := start + 1
+		for p < s.end && s.buf[p] >= `0` && s.buf[p] <= `9` {
+			p++
+		}
+		if p >= s.end || (s.buf[p] != `.` && s.buf[p] != `_` && s.buf[p] != `e`
+			&& s.buf[p] != `E` && s.buf[p] != `n`) {
+			s.state.pos = p
+			s.state.token = .numeric_literal
+			return .numeric_literal
+		}
+	} else if start + 1 >= s.end {
+		s.state.pos = start + 1
+		s.state.token = .numeric_literal
+		return .numeric_literal
+	}
+	if first == `0` && start + 1 < s.end {
 		next := s.buf[start + 1]
+		if next != `x` && next != `X` && next != `b` && next != `B` && next != `o`
+			&& next != `O` && (next < `0` || next > `9`) && next != `.` && next != `_`
+			&& next != `e` && next != `E` && next != `n` {
+			s.state.pos = start + 1
+			s.state.token = .numeric_literal
+			return .numeric_literal
+		}
 		if next == `x` || next == `X` {
 			s.state.pos += 2
 			s.state.token_flags |= ast.tok_hex_specifier

@@ -1144,11 +1144,15 @@ fn (mut p Parser) parse_class_member_inner() mem.NodeId {
 				params := p.parse_parameter_list()
 				ret_type := p.parse_return_type(.colon_token)
 				body := p.parse_function_body(is_async, is_gen, true)
-				id := p.factory.alloc(.method_declaration, ast.nb_none, ast.nf_none, pos, pos)
+				id := p.factory.alloc(.method_declaration, ast.nb_none, if qtok != mem.nil_node_id {
+					ast.nf_optional_question
+				} else {
+					ast.nf_none
+				}, pos, pos)
 				p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 				p.tree.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
 				p.tree.set_field_row(id, &ast.slot_name, u32(name))
-				p.tree.set_field_row(id, &ast.slot_question_token, u32(qtok))
+				p.tree.set_field_row(id, &ast.slot_postfix_token, u32(qtok))
 				p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
 				p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
 				p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
@@ -1179,7 +1183,12 @@ fn (mut p Parser) parse_class_member_inner() mem.NodeId {
 				} else {
 					p.parse_semicolon()
 				}
-				id := p.factory.alloc(.property_declaration, ast.nb_none, ast.nf_none, pos, pos)
+				p_flags := if postfix != mem.nil_node_id && p.tree.kind(postfix) == .question_token {
+					ast.nf_optional_question
+				} else {
+					ast.nf_none
+				}
+				id := p.factory.alloc(.property_declaration, ast.nb_none, p_flags, pos, pos)
 				p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 				p.tree.set_field_row(id, &ast.slot_name, u32(name))
 				p.tree.set_field_row(id, &ast.slot_postfix_token, u32(postfix))
@@ -1195,7 +1204,7 @@ fn (mut p Parser) parse_class_member_inner() mem.NodeId {
 		}
 	}
 
-	if res != mem.nil_node_id {
+	if res != mem.nil_node_id && (mflags & ast.mf_const) != 0 {
 		for m in p.tree.list_slice(mods) {
 			if p.tree.kind(m) == .const_keyword {
 				target := if err_target != mem.nil_node_id { err_target } else { res }

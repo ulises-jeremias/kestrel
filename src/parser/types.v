@@ -624,7 +624,11 @@ fn parse_tuple_element_cb(mut p Parser) mem.NodeId {
 		qtok := p.parse_optional_token(.question_token)
 		p.parse_expected(.colon_token)
 		t := p.parse_type()
-		id := p.factory.alloc(.named_tuple_member, ast.nb_none, ast.nf_none, pos, pos)
+		id := p.factory.alloc(.named_tuple_member, ast.nb_none, if qtok != mem.nil_node_id {
+			ast.nf_optional_question
+		} else {
+			ast.nf_none
+		}, pos, pos)
 		p.tree.set_field_row(id, &ast.slot_dot_dot_dot_token, u32(dot_dot_dot))
 		p.tree.set_field_row(id, &ast.slot_name, u32(name))
 		p.tree.set_field_row(id, &ast.slot_question_token, u32(qtok))
@@ -706,7 +710,11 @@ fn (mut p Parser) parse_mapped_type() mem.NodeId {
 	p.parse_optional(.semicolon_token)
 	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
 
-	id := p.factory.alloc(.mapped_type, ast.nb_none, ast.nf_none, pos, pos)
+	id := p.factory.alloc(.mapped_type, ast.nb_none, if qtok != mem.nil_node_id {
+		ast.nf_optional_question
+	} else {
+		ast.nf_none
+	}, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_readonly_token, u32(readonly_tok))
 	p.tree.set_field_row(id, &ast.slot_type_parameter, u32(tparam))
 	p.tree.set_field_row(id, &ast.slot_name_type, u32(name_type))
@@ -854,10 +862,14 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		} else {
 			p.parse_type_member_semicolon()
 		}
-		id := p.factory.alloc(.method_signature, ast.nb_none, ast.nf_none, pos, pos)
+		id := p.factory.alloc(.method_signature, ast.nb_none, if qtok != mem.nil_node_id {
+			ast.nf_optional_question
+		} else {
+			ast.nf_none
+		}, pos, pos)
 		p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 		p.tree.set_field_row(id, &ast.slot_name, u32(name))
-		p.tree.set_field_row(id, &ast.slot_question_token, u32(qtok))
+		p.tree.set_field_row(id, &ast.slot_postfix_token, u32(qtok))
 		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
 		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
 		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
@@ -871,7 +883,11 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 	}
 	type_node := p.parse_type_annotation()
 	p.parse_type_member_semicolon()
-	id := p.factory.alloc(.property_signature, ast.nb_none, ast.nf_none, pos, pos)
+	id := p.factory.alloc(.property_signature, ast.nb_none, if qtok != mem.nil_node_id {
+		ast.nf_optional_question
+	} else {
+		ast.nf_none
+	}, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
 	p.tree.set_field_row(id, &ast.slot_postfix_token, u32(qtok))

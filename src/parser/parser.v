@@ -1357,6 +1357,7 @@ fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
 		has_enum_declaration:      p.has_enum_declaration
 		export_statements:         p.export_statements
 		has_arguments_identifier:  p.has_arguments_identifier
+		text_len_cached:           u32(p.source_text.len)
 		jsdoc_cache:               p.jsdoc_cache
 		tree:                      p.tree
 	}
@@ -1441,6 +1442,7 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 		language_variant:  .standard
 		parse_diagnostics: p.diagnostics
 		node_count:        p.factory.node_count
+		text_len_cached:   u32(p.source_text.len)
 		tree:              p.tree
 	}
 }
