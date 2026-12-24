@@ -1722,10 +1722,12 @@ fn (mut c Checker) check_import_declaration(node mem.NodeId) {
 				&& c.env.lookup_ambient_module(spec) == nil_global_symbol_id {
 				is_side_effect := ic == mem.nil_node_id
 				is_rel := spec.starts_with('.') || spec.starts_with('/')
-				if is_side_effect && !is_rel {
-					c.error_at_node(mod_spec, 2882, spec)
-				} else {
-					c.error_at_node(mod_spec, 2307, spec)
+				if !is_side_effect || c.env.options.get_no_unchecked_side_effect_imports() {
+					if is_side_effect && !is_rel {
+						c.error_at_node(mod_spec, 2882, spec)
+					} else {
+						c.error_at_node(mod_spec, 2307, spec)
+					}
 				}
 			}
 		}
