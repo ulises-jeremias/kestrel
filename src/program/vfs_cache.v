@@ -248,9 +248,9 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	has_sep := dir[dir.len - 1] == `/`
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
 	if m.slots.len == 0 {
-		m.rehash(128)
-		if m.text_arena.cap < 16384 {
-			mem.grow_unmanaged_array_raw(mut m.text_arena, 16384)
+		m.rehash(256)
+		if m.text_arena.cap < 32768 {
+			mem.grow_unmanaged_array_raw(mut m.text_arena, 32768)
 		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
@@ -878,7 +878,11 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 		dt := unsafe { buf[bpos + 18] }
 		unsafe {
 			np := buf + bpos + 19
-			nlen := int(C.strlen(&char(np)))
+			max_nlen := reclen - 19
+			mut nlen := 0
+			for nlen < max_nlen && np[nlen] != 0 {
+				nlen++
+			}
 			if nlen > 0 && !((nlen == 1 && np[0] == `.`)
 				|| (nlen == 2 && np[0] == `.` && np[1] == `.`)) {
 				k := if dt == vfs_dt_reg {

@@ -181,6 +181,7 @@ pub mut:
 	child_edges              PageSlab[SymbolChildEdge]
 	decl_arena               SymbolDeclArena
 	globals                  map[mem.AtomId]GlobalSymbolId
+	globals_fast             mem.FlatMapU32
 	ambient_modules          map[string]GlobalSymbolId
 	pattern_ambient_modules  []PatternAmbientEntry
 	module_symbols           []GlobalSymbolId      // per file_idx: module GlobalSymbolId
@@ -282,6 +283,13 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 
 	env.merge_all_files()
 	env.register_builtin_globals()
+	gcap := if env.globals.len < 64 { 64 } else { env.globals.len * 2 }
+	env.globals_fast = mem.new_flat_map_u32(gcap)
+	for gk, gv in env.globals {
+		if gk != mem.empty_atom_id {
+			env.globals_fast.set(u32(gk), u32(gv))
+		}
+	}
 	return env
 }
 
@@ -586,15 +594,17 @@ pub fn (env &ProgramEnv) lookup_global(name string) GlobalSymbolId {
 	}
 	mut a := unsafe { env.atoms }
 	if atom := a.get(name) {
-		if gid := env.globals[atom] {
-			return gid
-		}
+		return env.lookup_global_atom(atom)
 	}
 	return nil_global_symbol_id
 }
 
+@[inline]
 pub fn (env &ProgramEnv) lookup_global_atom(atom mem.AtomId) GlobalSymbolId {
-	if gid := env.globals[atom] {
+	if atom == mem.empty_atom_id {
+		return nil_global_symbol_id
+	}
+	if gid := env.globals_fast.get(u32(atom)) {
 		return gid
 	}
 	return nil_global_symbol_id
@@ -2056,6 +2066,7 @@ pub fn (env &ProgramEnv) resolve_import_node(from_file mem.FileId, node mem.Node
 
 pub fn (mut env ProgramEnv) free() {
 	env.file_idx_by_id.free()
+	env.globals_fast.free()
 	env.member_map.free()
 	env.export_map.free()
 	env.child_edges.free()

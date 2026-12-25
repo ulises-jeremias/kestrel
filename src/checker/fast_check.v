@@ -478,6 +478,7 @@ mut:
 	cancel       &mem.CancelToken
 	outcomes     []FastFileOutcome
 	parts_helped u64
+	batches_done u64
 }
 
 pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken) CheckResult {
@@ -634,6 +635,11 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			}
 			if done_cnt > 0 {
 				s.queue.done_batch(&batch[0], done_cnt)
+				bd := stdatomic.add_u64(&s.batches_done, 1)
+				if (bd & 63) == 0 {
+					s.store.reclaim_retired()
+					s.sym_cache.reclaim_retired()
+				}
 			}
 			c.prune_caches(false)
 		} else if part := s.tracker.steal_part(131072) {
@@ -646,165 +652,167 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 }
 
 fn (mut c Checker) prune_caches(single_threaded bool) {
-	mul := if single_threaded { 2 } else { 1 }
-	if single_threaded && c.node_types.len > 32768 {
-		c.node_types.clear()
+	if single_threaded {
+		if c.node_types.len > 32768 {
+			c.node_types.clear()
+		}
+		return
 	}
-	if c.fast_node_types.count() > 4096 * mul {
+	if c.fast_node_types.count() > 16384 {
 		c.fast_node_types.clear()
 		c.fast_node_types.shrink_to_fit()
 	}
-	if c.symbol_links.count() > 8192 * mul {
+	if c.symbol_links.count() > 16384 {
 		c.symbol_links.clear()
 		c.symbol_links.shrink_to_fit()
 	}
-	if c.instantiation_cache.count() > 32768 * mul {
+	if c.instantiation_cache.count() > 65536 {
 		c.instantiation_cache.clear()
 		c.instantiation_cache.shrink_to_fit()
 	}
-	if c.sig_inst_cache.count() > 16384 * mul {
+	if c.sig_inst_cache.count() > 32768 {
 		c.sig_inst_cache.clear()
 		c.sig_inst_cache.shrink_to_fit()
 	}
-	if c.flow_ref_cache.count() > 4096 * mul {
+	if c.flow_ref_cache.count() > 8192 {
 		c.flow_ref_cache.clear()
 		c.flow_ref_cache.shrink_to_fit()
 	}
-	if c.flow_assign_cache.count() > 4096 * mul {
+	if c.flow_assign_cache.count() > 8192 {
 		c.flow_assign_cache.clear()
 		c.flow_assign_cache.shrink_to_fit()
 	}
-	if c.resolved_call_sigs.count() > 4096 * mul {
+	if c.resolved_call_sigs.count() > 8192 {
 		c.resolved_call_sigs.clear()
 		c.resolved_call_sigs.shrink_to_fit()
 	}
-	if c.node_checks.count() > 4096 * mul {
+	if c.node_checks.count() > 16384 {
 		c.node_checks.clear()
 		c.node_checks.shrink_to_fit()
 	}
-	if c.base_rel_miss_cache.count() > 4096 * mul {
+	if c.base_rel_miss_cache.count() > 8192 {
 		c.base_rel_miss_cache.clear()
 		c.base_rel_miss_cache.shrink_to_fit()
 	}
-	if c.sig_rel_cache.count() > 4096 * mul {
+	if c.sig_rel_cache.count() > 8192 {
 		c.sig_rel_cache.clear()
 		c.sig_rel_cache.shrink_to_fit()
 	}
-	if c.object_prop_cache.count() > 4096 * mul {
+	if c.object_prop_cache.count() > 8192 {
 		c.object_prop_cache.clear()
 		c.object_prop_cache.shrink_to_fit()
 	}
-	if c.expanded_alias_cache.count() > 4096 * mul {
+	if c.expanded_alias_cache.count() > 8192 {
 		c.expanded_alias_cache.clear()
 		c.expanded_alias_cache.shrink_to_fit()
 	}
-	if c.evaluated_mapped_types.count() > 4096 * mul {
+	if c.evaluated_mapped_types.count() > 8192 {
 		c.evaluated_mapped_types.clear()
 		c.evaluated_mapped_types.shrink_to_fit()
 	}
-	if c.base_constraint_cache.count() > 4096 * mul {
+	if c.base_constraint_cache.count() > 8192 {
 		c.base_constraint_cache.clear()
 		c.base_constraint_cache.shrink_to_fit()
 	}
-	if c.object_has_tp_cache.count() > 4096 * mul {
+	if c.object_has_tp_cache.count() > 8192 {
 		c.object_has_tp_cache.clear()
 		c.object_has_tp_cache.shrink_to_fit()
 	}
-	if c.object_free_tp_cache.count() > 4096 * mul {
+	if c.object_free_tp_cache.count() > 8192 {
 		c.object_free_tp_cache.clear()
 		c.object_free_tp_cache.shrink_to_fit()
 	}
-	if c.alias_targets.count() > 2048 * mul {
+	if c.alias_targets.count() > 4096 {
 		c.alias_targets.clear()
 		c.alias_targets.shrink_to_fit()
 	}
-	if c.this_types.count() > 2048 * mul {
+	if c.this_types.count() > 4096 {
 		c.this_types.clear()
 		c.this_types.shrink_to_fit()
 	}
-	if c.type_variances.count() > 2048 * mul {
+	if c.type_variances.count() > 4096 {
 		c.type_variances.clear()
 		c.type_variances.shrink_to_fit()
 	}
-	if c.heritage_expr_types.count() > 2048 * mul {
+	if c.heritage_expr_types.count() > 4096 {
 		c.heritage_expr_types.clear()
 		c.heritage_expr_types.shrink_to_fit()
 	}
-	if c.heritage_clause_types.count() > 2048 * mul {
+	if c.heritage_clause_types.count() > 4096 {
 		c.heritage_clause_types.clear()
 		c.heritage_clause_types.shrink_to_fit()
 	}
-	if c.index_type_l1.count() > 2048 * mul {
+	if c.index_type_l1.count() > 4096 {
 		c.index_type_l1.clear()
 		c.index_type_l1.shrink_to_fit()
 	}
-	if c.indexed_access_l1.count() > 2048 * mul {
+	if c.indexed_access_l1.count() > 4096 {
 		c.indexed_access_l1.clear()
 		c.indexed_access_l1.shrink_to_fit()
 	}
-	if c.optional_types.count() > 2048 * mul {
+	if c.optional_types.count() > 4096 {
 		c.optional_types.clear()
 		c.optional_types.shrink_to_fit()
 	}
-	if c.outer_tp_cache.count() > 4096 * mul {
+	if c.outer_tp_cache.count() > 8192 {
 		c.outer_tp_cache.clear()
 		c.outer_tp_cache.shrink_to_fit()
 	}
-	if c.has_tp_cache.count() > 4096 * mul {
+	if c.has_tp_cache.count() > 8192 {
 		c.has_tp_cache.clear()
 		c.has_tp_cache.shrink_to_fit()
 	}
-	if c.retried_incomplete_members.count() > 2048 * mul {
+	if c.retried_incomplete_members.count() > 4096 {
 		c.retried_incomplete_members.clear()
 		c.retried_incomplete_members.shrink_to_fit()
 	}
-	if c.no_empty_single_base.count() > 2048 * mul {
+	if c.no_empty_single_base.count() > 4096 {
 		c.no_empty_single_base.clear()
 		c.no_empty_single_base.shrink_to_fit()
 	}
-	if c.jsx_ns_cache.count() > 1024 * mul {
+	if c.jsx_ns_cache.count() > 2048 {
 		c.jsx_ns_cache.clear()
 		c.jsx_ns_cache.shrink_to_fit()
 	}
-	if c.jsx_merged_props.count() > 1024 * mul {
+	if c.jsx_merged_props.count() > 2048 {
 		c.jsx_merged_props.clear()
 		c.jsx_merged_props.shrink_to_fit()
 	}
-	if c.jsx_intrinsic_cache.count() > 1024 * mul {
+	if c.jsx_intrinsic_cache.count() > 2048 {
 		c.jsx_intrinsic_cache.clear()
 		c.jsx_intrinsic_cache.shrink_to_fit()
 	}
-	if c.jsx_comp_props_cache.count() > 1024 * mul {
+	if c.jsx_comp_props_cache.count() > 2048 {
 		c.jsx_comp_props_cache.clear()
 		c.jsx_comp_props_cache.shrink_to_fit()
 	}
-	if c.jsx_attr_prop_cache.count() > 1024 * mul {
+	if c.jsx_attr_prop_cache.count() > 2048 {
 		c.jsx_attr_prop_cache.clear()
 		c.jsx_attr_prop_cache.shrink_to_fit()
 	}
-	if c.jsx_member_types.count() > 1024 * mul {
+	if c.jsx_member_types.count() > 2048 {
 		c.jsx_member_types.clear()
 		c.jsx_member_types.shrink_to_fit()
 	}
-	if c.cyclic_return_hit.count() > 1024 * mul {
+	if c.cyclic_return_hit.count() > 2048 {
 		c.cyclic_return_hit.clear()
 		c.cyclic_return_hit.shrink_to_fit()
 	}
-	if c.cyclic_fn_expr_hit.count() > 1024 * mul {
+	if c.cyclic_fn_expr_hit.count() > 2048 {
 		c.cyclic_fn_expr_hit.clear()
 		c.cyclic_fn_expr_hit.shrink_to_fit()
 	}
-	if c.flow_state_entries.len > 2048 * mul {
+	if c.flow_state_entries.len > 4096 {
 		c.flow_state_map.clear()
 		c.flow_state_map.shrink_to_fit()
 		c.flow_state_entries.clear()
 	}
-	if c.lazy_props.len > 2048 * mul {
+	if c.lazy_props.len > 4096 {
 		c.lazy_prop_map.clear()
 		c.lazy_prop_map.shrink_to_fit()
 		c.lazy_props.clear()
 	}
-	if c.tag_memo_entries.len > 2048 * mul {
+	if c.tag_memo_entries.len > 4096 {
 		c.tag_memo_map.clear()
 		c.tag_memo_map.shrink_to_fit()
 		c.tag_memo_entries.clear()

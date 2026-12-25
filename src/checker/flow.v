@@ -152,7 +152,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			}
 		}
 	}
-	c.flow_visited_pool[state.visited_idx].clear()
+	if c.flow_visited_pool[state.visited_idx].count() > 0 {
+		c.flow_visited_pool[state.visited_idx].clear()
+	}
 	c.active_flow_refs.set(rkey, 1)
 	c.flow_depth++
 	res := c.get_type_at_flow_node(flow, mut state)
@@ -749,10 +751,12 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		}
 		loop_limit := if max_back_ant + 1 < n { max_back_ant + 1 } else { n }
 		mut any_loop_pass := false
+		mut any_changed := false
 		mut pass := 1
 		for pass < 10 && min_dirty < n {
 			pass++
 			any_loop_pass = true
+			mut pass_changed := false
 			for i in min_dirty .. loop_limit {
 				fid := mem.FlowId(i)
 				fn_data := unsafe { &c.bf.flows.nodes[i] }
@@ -800,9 +804,17 @@ fn (mut c Checker) ensure_flow_skip_index() {
 				}
 				if ro != 0 {
 					c.flow_reach_opaque[i] = 1
+					pass_changed = true
+					any_changed = true
 				} else if rb != c.flow_reach_bloom[i] {
 					c.flow_reach_bloom[i] = rb
+					pass_changed = true
+					any_changed = true
 				}
+			}
+			if !pass_changed {
+				min_dirty = n
+				break
 			}
 			min_dirty = n
 			for bi in back_dsts {
@@ -857,7 +869,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			for i in min_dirty .. n {
 				c.flow_reach_opaque[i] = 1
 			}
-		} else if any_loop_pass && loop_limit < n {
+		} else if any_loop_pass && any_changed && loop_limit < n {
 			for i in loop_limit .. n {
 				fid := mem.FlowId(i)
 				fn_data := unsafe { &c.bf.flows.nodes[i] }
@@ -992,6 +1004,11 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		state.depth--
 		return res_lin
 	}
+	if (fn_flags & binder.flow_label) != 0
+		&& (fn_flags & (binder.flow_reduce_label | binder.flow_loop_label | binder.flow_shared)) == 0
+		&& c.bf.flows.antecedent_len(flow_id) == 0 {
+		return state.declared_type
+	}
 	if cached := c.flow_visited_pool[state.visited_idx].get(u64(flow_id)) {
 		return cached
 	}
@@ -1039,7 +1056,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		} else if all_same {
 			first_ty
 		} else if ant_len <= 8 {
-			c.get_union_type(s_parts[..s_n])
+			c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 		} else {
 			c.get_union_type(h_parts)
 		}
@@ -1121,7 +1138,11 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		red_len := c.bf.flows.reduce_antecedent_len(flow_id)
 		mut s_parts := [8]mem.TypeId{}
 		mut s_n := 0
-		mut h_parts := if red_len > 8 { []mem.TypeId{cap: red_len} } else { []mem.TypeId{} }
+		mut h_parts := if red_len > 8 {
+			[]mem.TypeId{cap: red_len}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut all_same := true
 		mut first_ty := mem.nil_type_id
 		for i := 0; i < red_len; i++ {
@@ -1142,13 +1163,23 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 			}
 		}
 		if first_ty == mem.nil_type_id {
+			if red_len > 8 {
+				unsafe {
+					h_parts.free()
+				}
+			}
 			return c.store.never_type
 		}
 		if all_same {
+			if red_len > 8 {
+				unsafe {
+					h_parts.free()
+				}
+			}
 			return first_ty
 		}
 		if red_len <= 8 {
-			return c.get_union_type(s_parts[..s_n])
+			return c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 		}
 		res_r := c.get_union_type(h_parts)
 		unsafe {
@@ -1163,7 +1194,11 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		}
 		mut s_parts := [8]mem.TypeId{}
 		mut s_n := 0
-		mut h_parts := if ant_len > 8 { []mem.TypeId{cap: ant_len} } else { []mem.TypeId{} }
+		mut h_parts := if ant_len > 8 {
+			[]mem.TypeId{cap: ant_len}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut all_same := true
 		mut first_ty := mem.nil_type_id
 		for i := 0; i < ant_len; i++ {
@@ -1184,13 +1219,23 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 			}
 		}
 		if first_ty == mem.nil_type_id {
+			if ant_len > 8 {
+				unsafe {
+					h_parts.free()
+				}
+			}
 			return c.store.never_type
 		}
 		if all_same {
+			if ant_len > 8 {
+				unsafe {
+					h_parts.free()
+				}
+			}
 			return first_ty
 		}
 		if ant_len <= 8 {
-			return c.get_union_type(s_parts[..s_n])
+			return c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 		}
 		res_l := c.get_union_type(h_parts)
 		unsafe {
@@ -1254,7 +1299,17 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 				} else {
 					c.remove_falsy_types(ant_ty)
 				}
-				out = c.get_union_type([non_null, rhs_ty])
+				mut narrowed_rhs := rhs_ty
+				if !state.is_prop_chain
+					&& (c.store.flags(state.declared_type) & (tf_any | tf_unknown)) == 0
+					&& !c.is_evolving_variable_ident(state.target) {
+					narrowed_rhs = if (c.store.flags(state.declared_type) & tf_union) != 0 {
+						c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
+					} else {
+						state.declared_type
+					}
+				}
+				out = c.flow_union_pair(non_null, narrowed_rhs)
 			}
 		}
 	} else if k == .identifier || k == .property_access_expression || k == .element_access_expression {
@@ -1321,7 +1376,17 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 					} else {
 						c.remove_falsy_types(ant_ty)
 					}
-					out = c.get_union_type([non_null, rhs_ty])
+					mut narrowed_rhs := rhs_ty
+					if !state.is_prop_chain
+						&& (c.store.flags(state.declared_type) & (tf_any | tf_unknown)) == 0
+						&& !c.is_evolving_variable_ident(node) {
+						narrowed_rhs = if (c.store.flags(state.declared_type) & tf_union) != 0 {
+							c.get_narrowed_assignment_type(state.declared_type, rhs_ty)
+						} else {
+							state.declared_type
+						}
+					}
+					out = c.flow_union_pair(non_null, narrowed_rhs)
 				}
 			}
 		}
@@ -1393,6 +1458,22 @@ fn (c &Checker) types_definitely_disjoint_for_narrow(af TypeFlags, bf TypeFlags,
 	return false
 }
 
+@[inline]
+fn (mut c Checker) flow_union_pair(a mem.TypeId, b mem.TypeId) mem.TypeId {
+	mut pair := [2]mem.TypeId{}
+	pair[0] = a
+	pair[1] = b
+	return c.get_union_type(ptr_view(unsafe { &pair[0] }, 2))
+}
+
+@[inline]
+fn (mut c Checker) flow_inter_pair(a mem.TypeId, b mem.TypeId) mem.TypeId {
+	mut pair := [2]mem.TypeId{}
+	pair[0] = a
+	pair[1] = b
+	return c.get_intersection_type(ptr_view(unsafe { &pair[0] }, 2))
+}
+
 fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assigned_type mem.TypeId) mem.TypeId {
 	if declared_type == assigned_type {
 		return declared_type
@@ -1414,7 +1495,7 @@ fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assign
 		mut heap_buf := if dt.scalar1 > 16 {
 			[]mem.TypeId{cap: int(dt.scalar1)}
 		} else {
-			[]mem.TypeId{}
+			empty_view[mem.TypeId]()
 		}
 		for i in 0 .. dt.scalar1 {
 			m := c.store.type_list_at(dt.scalar0 + i)
@@ -1461,7 +1542,7 @@ fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assign
 		}
 		if dt.scalar1 <= 16 {
 			if s_n > 0 {
-				return c.get_union_type(stack_buf[..s_n])
+				return c.get_union_type(ptr_view(unsafe { &stack_buf[0] }, s_n))
 			}
 		} else {
 			if heap_buf.len > 0 {
@@ -2059,23 +2140,52 @@ fn (mut c Checker) project_destructured_member(narrowed_init mem.TypeId, is_arra
 		atom := c.intern_atom(target_prop)
 		if (c.store.flags(narrowed_init) & tf_union) != 0 {
 			nd := c.store.get(narrowed_init)
-			mut parts := []mem.TypeId{cap: int(nd.scalar1)}
+			mut s_parts := [16]mem.TypeId{}
+			mut sn := 0
+			mut h_parts := if nd.scalar1 > 16 {
+				[]mem.TypeId{cap: int(nd.scalar1)}
+			} else {
+				empty_view[mem.TypeId]()
+			}
 			for i in 0 .. nd.scalar1 {
 				m := c.store.type_list_at(nd.scalar0 + i)
+				mut pt := mem.nil_type_id
 				if prop := c.get_property_of_type(m, atom) {
-					parts << if prop.is_optional() && c.strict_null_checks() {
+					pt = if prop.is_optional() && c.strict_null_checks() {
 						c.get_optional_type(prop.prop_type, true)
 					} else {
 						prop.prop_type
 					}
 				} else if c.strict_null_checks() {
-					parts << c.store.undefined_type
+					pt = c.store.undefined_type
+				}
+				if pt != mem.nil_type_id {
+					if nd.scalar1 <= 16 {
+						s_parts[sn] = pt
+						sn++
+					} else {
+						h_parts << pt
+					}
 				}
 			}
-			if parts.len == 0 {
+			cnt := if nd.scalar1 <= 16 { sn } else { h_parts.len }
+			if cnt == 0 {
+				if nd.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return none
 			}
-			projected = c.get_union_type(parts)
+			projected = if nd.scalar1 <= 16 {
+				c.get_union_type(ptr_view(unsafe { &s_parts[0] }, sn))
+			} else {
+				res_p := c.get_union_type(h_parts)
+				unsafe {
+					h_parts.free()
+				}
+				res_p
+			}
 		} else if prop := c.get_property_of_type(narrowed_init, atom) {
 			projected = if prop.is_optional() && c.strict_null_checks() {
 				c.get_optional_type(prop.prop_type, true)
@@ -2088,19 +2198,48 @@ fn (mut c Checker) project_destructured_member(narrowed_init mem.TypeId, is_arra
 	} else {
 		if (c.store.flags(narrowed_init) & tf_union) != 0 {
 			nd := c.store.get(narrowed_init)
-			mut parts := []mem.TypeId{cap: int(nd.scalar1)}
+			mut s_parts := [16]mem.TypeId{}
+			mut sn := 0
+			mut h_parts := if nd.scalar1 > 16 {
+				[]mem.TypeId{cap: int(nd.scalar1)}
+			} else {
+				empty_view[mem.TypeId]()
+			}
 			for i in 0 .. nd.scalar1 {
 				m := c.store.type_list_at(nd.scalar0 + i)
+				mut et := mem.nil_type_id
 				if elem := c.get_tuple_or_array_elem_at(m, target_idx) {
-					parts << elem
+					et = elem
 				} else if c.strict_null_checks() {
-					parts << c.store.undefined_type
+					et = c.store.undefined_type
+				}
+				if et != mem.nil_type_id {
+					if nd.scalar1 <= 16 {
+						s_parts[sn] = et
+						sn++
+					} else {
+						h_parts << et
+					}
 				}
 			}
-			if parts.len == 0 {
+			cnt := if nd.scalar1 <= 16 { sn } else { h_parts.len }
+			if cnt == 0 {
+				if nd.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return none
 			}
-			projected = c.get_union_type(parts)
+			projected = if nd.scalar1 <= 16 {
+				c.get_union_type(ptr_view(unsafe { &s_parts[0] }, sn))
+			} else {
+				res_p := c.get_union_type(h_parts)
+				unsafe {
+					h_parts.free()
+				}
+				res_p
+			}
 		} else if elem := c.get_tuple_or_array_elem_at(narrowed_init, target_idx) {
 			projected = elem
 		} else {
@@ -2120,14 +2259,40 @@ fn (mut c Checker) project_destructured_member(narrowed_init mem.TypeId, is_arra
 	if strip_flags != tf_none {
 		if (c.store.flags(projected) & tf_union) != 0 {
 			pd := c.store.get(projected)
-			mut kept := []mem.TypeId{cap: int(pd.scalar1)}
+			mut s_kept := [16]mem.TypeId{}
+			mut kn := 0
+			mut h_kept := if pd.scalar1 > 16 {
+				[]mem.TypeId{cap: int(pd.scalar1)}
+			} else {
+				empty_view[mem.TypeId]()
+			}
 			for i in 0 .. pd.scalar1 {
 				m := c.store.type_list_at(pd.scalar0 + i)
 				if (c.store.flags(m) & strip_flags) == 0 {
-					kept << m
+					if pd.scalar1 <= 16 {
+						s_kept[kn] = m
+						kn++
+					} else {
+						h_kept << m
+					}
 				}
 			}
-			projected = if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
+			cnt := if pd.scalar1 <= 16 { kn } else { h_kept.len }
+			if cnt == 0 {
+				if pd.scalar1 > 16 {
+					unsafe {
+						h_kept.free()
+					}
+				}
+				projected = c.store.never_type
+			} else if pd.scalar1 <= 16 {
+				projected = c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+			} else {
+				projected = c.get_union_type(h_kept)
+				unsafe {
+					h_kept.free()
+				}
+			}
 		} else if (c.store.flags(projected) & strip_flags) != 0 {
 			projected = c.store.never_type
 		}
@@ -2183,22 +2348,52 @@ fn (mut c Checker) narrow_destructured_sibling_by_truthiness(ty mem.TypeId, disc
 		narrowed_init = c.narrow_type_by_discriminant_truthiness(init_ty, disc_prop, assume_true)
 	} else if (c.store.flags(init_ty) & tf_union) != 0 {
 		id := c.store.get(init_ty)
-		mut kept := []mem.TypeId{cap: int(id.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if id.scalar1 > 16 {
+			[]mem.TypeId{cap: int(id.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. id.scalar1 {
 			m := c.store.type_list_at(id.scalar0 + i)
+			mut keep_m := false
 			if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
 				if assume_true {
 					if (c.store.flags(c.remove_falsy_types(elem)) & tf_never) == 0 {
-						kept << m
+						keep_m = true
 					}
 				} else if c.can_be_falsy(elem) {
-					kept << m
+					keep_m = true
 				}
 			} else if !assume_true {
-				kept << m
+				keep_m = true
+			}
+			if keep_m {
+				if id.scalar1 <= 16 {
+					s_kept[kn] = m
+					kn++
+				} else {
+					h_kept << m
+				}
 			}
 		}
-		narrowed_init = if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
+		cnt := if id.scalar1 <= 16 { kn } else { h_kept.len }
+		if cnt == 0 {
+			if id.scalar1 > 16 {
+				unsafe {
+					h_kept.free()
+				}
+			}
+			narrowed_init = c.store.never_type
+		} else if id.scalar1 <= 16 {
+			narrowed_init = c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+		} else {
+			narrowed_init = c.get_union_type(h_kept)
+			unsafe {
+				h_kept.free()
+			}
+		}
 	}
 	if narrowed_init == init_ty {
 		return none
@@ -2267,17 +2462,43 @@ fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_e
 			assume_eq, strict_eq)
 	} else if (c.store.flags(init_ty) & tf_union) != 0 {
 		id := c.store.get(init_ty)
-		mut kept := []mem.TypeId{cap: int(id.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if id.scalar1 > 16 {
+			[]mem.TypeId{cap: int(id.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. id.scalar1 {
 			m := c.store.type_list_at(id.scalar0 + i)
 			if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
 				nv := c.narrow_type_by_value_equality(elem, val_ty, assume_eq, strict_eq)
 				if (c.store.flags(nv) & tf_never) == 0 {
-					kept << m
+					if id.scalar1 <= 16 {
+						s_kept[kn] = m
+						kn++
+					} else {
+						h_kept << m
+					}
 				}
 			}
 		}
-		narrowed_init = if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
+		cnt := if id.scalar1 <= 16 { kn } else { h_kept.len }
+		if cnt == 0 {
+			if id.scalar1 > 16 {
+				unsafe {
+					h_kept.free()
+				}
+			}
+			narrowed_init = c.store.never_type
+		} else if id.scalar1 <= 16 {
+			narrowed_init = c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+		} else {
+			narrowed_init = c.get_union_type(h_kept)
+			unsafe {
+				h_kept.free()
+			}
+		}
 	}
 	if narrowed_init == init_ty {
 		return none
@@ -2351,35 +2572,90 @@ fn (mut c Checker) narrow_type_by_typeof(ty mem.TypeId, typeof_str string, assum
 	}
 	if (c.store.flags(ty) & tf_union) != 0 {
 		td := c.store.get(ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			matches := c.matches_typeof_tag(m, typeof_str, target_flags)
 			if (assume_true && matches != .false_) || (!assume_true && matches != .true_) {
-				kept << m
+				if td.scalar1 <= 16 {
+					s_kept[kn] = m
+					kn++
+				} else {
+					h_kept << m
+				}
 			}
 		}
-		if kept.len == 0 {
+		cnt := if td.scalar1 <= 16 { kn } else { h_kept.len }
+		if cnt == 0 {
+			if td.scalar1 > 16 {
+				unsafe {
+					h_kept.free()
+				}
+			}
 			return c.store.never_type
 		}
-		return c.get_union_type(kept)
+		if td.scalar1 <= 16 {
+			return c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+		}
+		res_u := c.get_union_type(h_kept)
+		unsafe {
+			h_kept.free()
+		}
+		return res_u
 	}
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			nm := c.narrow_type_by_typeof(m, typeof_str, assume_true)
 			if (c.store.flags(nm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if nm != m {
 				changed = true
 			}
-			parts << nm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = nm
+				sn++
+			} else {
+				h_parts << nm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		if !changed {
+			if td.scalar1 > 16 {
+				unsafe {
+					h_parts.free()
+				}
+			}
+			return ty
+		}
+		if td.scalar1 <= 16 {
+			return c.get_intersection_type(ptr_view(unsafe { &s_parts[0] }, sn))
+		}
+		res_i := c.get_intersection_type(h_parts)
+		unsafe {
+			h_parts.free()
+		}
+		return res_i
 	}
 	if (c.store.flags(ty) & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -2396,7 +2672,7 @@ fn (mut c Checker) narrow_type_by_typeof(ty mem.TypeId, typeof_str string, assum
 				return narrowed
 			}
 			if narrowed != eff_con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		return ty
@@ -2417,7 +2693,7 @@ fn (mut c Checker) narrow_type_by_typeof(ty mem.TypeId, typeof_str string, assum
 				if is_empty_obj {
 					c.store.non_primitive_type
 				} else {
-					c.get_union_type([c.store.non_primitive_type, c.store.null_type])
+					c.flow_union_pair(c.store.non_primitive_type, c.store.null_type)
 				}
 			}
 			else { ty }
@@ -2472,20 +2748,51 @@ fn (mut c Checker) matches_typeof_tag(ty mem.TypeId, typeof_str string, target_f
 fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			nm := c.narrow_type_by_value_equality(m, val_ty, assume_eq, strict_eq)
 			if (c.store.flags(nm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if nm != m {
 				changed = true
 			}
-			parts << nm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = nm
+				sn++
+			} else {
+				h_parts << nm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		if !changed {
+			if td.scalar1 > 16 {
+				unsafe {
+					h_parts.free()
+				}
+			}
+			return ty
+		}
+		if td.scalar1 <= 16 {
+			return c.get_intersection_type(ptr_view(unsafe { &s_parts[0] }, sn))
+		}
+		res_i := c.get_intersection_type(h_parts)
+		unsafe {
+			h_parts.free()
+		}
+		return res_i
 	}
 	if (c.store.flags(ty) & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -2495,7 +2802,7 @@ fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeI
 				return narrowed
 			}
 			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		return ty
@@ -2506,10 +2813,10 @@ fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeI
 			return c.store.empty_object_type
 		}
 		if (vf & tf_null) != 0 && (vf & tf_undefined) == 0 {
-			return c.get_union_type([c.store.empty_object_type, c.store.undefined_type])
+			return c.flow_union_pair(c.store.empty_object_type, c.store.undefined_type)
 		}
 		if (vf & tf_undefined) != 0 && (vf & tf_null) == 0 {
-			return c.get_union_type([c.store.empty_object_type, c.store.null_type])
+			return c.flow_union_pair(c.store.empty_object_type, c.store.null_type)
 		}
 		return c.store.empty_object_type
 	}
@@ -2520,44 +2827,67 @@ fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeI
 	}
 	if (c.store.flags(ty) & tf_union) != 0 {
 		td := c.store.get(ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			mf := c.store.flags(m)
+			mut add_m := mem.nil_type_id
 			if (mf & (tf_intersection | tf_type_parameter | tf_union)) != 0 {
 				nm := c.narrow_type_by_value_equality(m, val_ty, assume_eq, strict_eq)
 				if (c.store.flags(nm) & tf_never) == 0 {
-					kept << nm
+					add_m = nm
 				}
-				continue
-			}
-			if !strict_eq && (vf & tf_nullable) != 0 {
+			} else if !strict_eq && (vf & tf_nullable) != 0 {
 				is_nullish := (mf & (tf_null | tf_undefined | tf_void)) != 0
 				if (assume_eq && is_nullish) || (!assume_eq && !is_nullish) {
-					kept << m
+					add_m = m
 				}
-				continue
-			}
-			if assume_eq {
+			} else if assume_eq {
 				if c.is_type_comparable_to(m, val_ty) {
 					if (mf & tf_unit) == 0 && (vf & tf_unit) != 0 {
-						kept << c.store.get_regular_type_of_literal_type(val_ty)
+						add_m = c.store.get_regular_type_of_literal_type(val_ty)
 					} else {
-						kept << m
+						add_m = m
 					}
 				}
 			} else {
 				// Only eliminate unit types that are strictly equal
-				if (vf & tf_unit) != 0 && (mf & tf_unit) != 0 && c.is_type_identical_to(m, val_ty) {
-					continue
+				if !((vf & tf_unit) != 0 && (mf & tf_unit) != 0 && c.is_type_identical_to(m, val_ty)) {
+					add_m = m
 				}
-				kept << m
+			}
+			if add_m != mem.nil_type_id {
+				if td.scalar1 <= 16 {
+					s_kept[kn] = add_m
+					kn++
+				} else {
+					h_kept << add_m
+				}
 			}
 		}
-		if kept.len == 0 {
+		cnt := if td.scalar1 <= 16 { kn } else { h_kept.len }
+		if cnt == 0 {
+			if td.scalar1 > 16 {
+				unsafe {
+					h_kept.free()
+				}
+			}
 			return c.store.never_type
 		}
-		return c.get_union_type(kept)
+		if td.scalar1 <= 16 {
+			return c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+		}
+		res_ve := c.get_union_type(h_kept)
+		unsafe {
+			h_kept.free()
+		}
+		return res_ve
 	}
 	if (vf & tf_unit) != 0 {
 		tf := c.store.flags(ty)
@@ -2594,21 +2924,41 @@ fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
 					&& (d.type2 == d.type0 || c.store.kind(d.type2) == .type_parameter)
 				if is_exclude || is_extract {
 					ud := c.store.get(d.type0)
-					mut parts := []mem.TypeId{cap: int(ud.scalar1)}
+					mut s_parts := [16]mem.TypeId{}
+					mut sn := 0
+					mut h_parts := if ud.scalar1 > 16 {
+						[]mem.TypeId{cap: int(ud.scalar1)}
+					} else {
+						empty_view[mem.TypeId]()
+					}
 					for ui in 0 .. ud.scalar1 {
 						m := c.store.type_list_at(ud.scalar0 + ui)
 						ass := c.is_type_assignable_to(m, d.type1)
 						if (is_exclude && !ass) || (is_extract && ass) {
-							parts << m
+							if ud.scalar1 <= 16 {
+								s_parts[sn] = m
+								sn++
+							} else {
+								h_parts << m
+							}
 						}
 					}
-					res := if parts.len == 0 {
+					cnt := if ud.scalar1 <= 16 { sn } else { h_parts.len }
+					res := if cnt == 0 {
+						if ud.scalar1 > 16 {
+							unsafe {
+								h_parts.free()
+							}
+						}
 						c.store.never_type
+					} else if ud.scalar1 <= 16 {
+						c.get_union_type(ptr_view(unsafe { &s_parts[0] }, sn))
 					} else {
-						c.get_union_type(parts)
-					}
-					unsafe {
-						parts.free()
+						r := c.get_union_type(h_parts)
+						unsafe {
+							h_parts.free()
+						}
+						r
 					}
 					return res
 				}
@@ -2638,21 +2988,52 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 	}
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			nm := c.narrow_type_by_discriminant_property(m, prop_name, val_ty, assume_eq,
 				strict_eq)
 			if (c.store.flags(nm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if nm != m {
 				changed = true
 			}
-			parts << nm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = nm
+				sn++
+			} else {
+				h_parts << nm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		if !changed {
+			if td.scalar1 > 16 {
+				unsafe {
+					h_parts.free()
+				}
+			}
+			return ty
+		}
+		if td.scalar1 <= 16 {
+			return c.get_intersection_type(ptr_view(unsafe { &s_parts[0] }, sn))
+		}
+		res_di := c.get_intersection_type(h_parts)
+		unsafe {
+			h_parts.free()
+		}
+		return res_di
 	}
 	if (c.store.flags(ty) & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -2663,7 +3044,7 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 				return narrowed
 			}
 			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		return ty
@@ -2673,36 +3054,59 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 	}
 	atom := c.intern_atom(prop_name)
 	td := c.store.get(ty)
-	mut kept := []mem.TypeId{cap: int(td.scalar1)}
+	mut s_kept := [16]mem.TypeId{}
+	mut kn := 0
+	mut h_kept := if td.scalar1 > 16 {
+		[]mem.TypeId{cap: int(td.scalar1)}
+	} else {
+		empty_view[mem.TypeId]()
+	}
 	for i in 0 .. td.scalar1 {
 		m := c.store.type_list_at(td.scalar0 + i)
+		mut keep_m := false
 		if prop := c.get_property_of_type(m, atom) {
 			narrowed_prop := c.narrow_type_by_value_equality(prop.prop_type, val_ty, assume_eq,
 				strict_eq)
 			if (c.store.flags(narrowed_prop) & tf_never) == 0 {
-				kept << m
+				keep_m = true
 			}
 		} else if !assume_eq {
-			kept << m
+			keep_m = true
 		} else if (c.store.flags(val_ty) & tf_undefined) != 0 {
-			kept << m
+			keep_m = true
+		}
+		if keep_m {
+			if td.scalar1 <= 16 {
+				s_kept[kn] = m
+				kn++
+			} else {
+				h_kept << m
+			}
 		}
 	}
-	if kept.len == 0 {
-		unsafe {
-			kept.free()
+	cnt_d := if td.scalar1 <= 16 { kn } else { h_kept.len }
+	if cnt_d == 0 {
+		if td.scalar1 > 16 {
+			unsafe {
+				h_kept.free()
+			}
 		}
 		return c.store.never_type
 	}
-	if kept.len == int(td.scalar1) {
-		unsafe {
-			kept.free()
+	if cnt_d == int(td.scalar1) {
+		if td.scalar1 > 16 {
+			unsafe {
+				h_kept.free()
+			}
 		}
 		return ty_in
 	}
-	res := c.get_union_type(kept)
+	if td.scalar1 <= 16 {
+		return c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+	}
+	res := c.get_union_type(h_kept)
 	unsafe {
-		kept.free()
+		h_kept.free()
 	}
 	return res
 }
@@ -2710,20 +3114,51 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_name string, assume_true bool) mem.TypeId {
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			nm := c.narrow_type_by_discriminant_truthiness(m, prop_name, assume_true)
 			if (c.store.flags(nm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if nm != m {
 				changed = true
 			}
-			parts << nm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = nm
+				sn++
+			} else {
+				h_parts << nm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		if !changed {
+			if td.scalar1 > 16 {
+				unsafe {
+					h_parts.free()
+				}
+			}
+			return ty
+		}
+		if td.scalar1 <= 16 {
+			return c.get_intersection_type(ptr_view(unsafe { &s_parts[0] }, sn))
+		}
+		res_ti := c.get_intersection_type(h_parts)
+		unsafe {
+			h_parts.free()
+		}
+		return res_ti
 	}
 	if (c.store.flags(ty) & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -2733,7 +3168,7 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 				return narrowed
 			}
 			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		return ty
@@ -2743,27 +3178,55 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 	}
 	atom := c.intern_atom(prop_name)
 	td := c.store.get(ty)
-	mut kept := []mem.TypeId{cap: int(td.scalar1)}
+	mut s_kept := [16]mem.TypeId{}
+	mut kn := 0
+	mut h_kept := if td.scalar1 > 16 {
+		[]mem.TypeId{cap: int(td.scalar1)}
+	} else {
+		empty_view[mem.TypeId]()
+	}
 	for i in 0 .. td.scalar1 {
 		m := c.store.type_list_at(td.scalar0 + i)
+		mut keep_m := false
 		if prop := c.get_property_of_type(m, atom) {
 			if assume_true {
 				if (c.store.flags(c.remove_falsy_types(prop.prop_type)) & tf_never) == 0 {
-					kept << m
+					keep_m = true
 				}
 			} else {
 				if prop.is_optional() || (c.store.flags(c.narrow_to_falsy_types(prop.prop_type)) & tf_never) == 0 {
-					kept << m
+					keep_m = true
 				}
 			}
 		} else if !assume_true {
-			kept << m
+			keep_m = true
+		}
+		if keep_m {
+			if td.scalar1 <= 16 {
+				s_kept[kn] = m
+				kn++
+			} else {
+				h_kept << m
+			}
 		}
 	}
-	if kept.len == 0 {
+	cnt_dt := if td.scalar1 <= 16 { kn } else { h_kept.len }
+	if cnt_dt == 0 {
+		if td.scalar1 > 16 {
+			unsafe {
+				h_kept.free()
+			}
+		}
 		return c.store.never_type
 	}
-	return c.get_union_type(kept)
+	if td.scalar1 <= 16 {
+		return c.get_union_type(ptr_view(unsafe { &s_kept[0] }, kn))
+	}
+	res_dt := c.get_union_type(h_kept)
+	unsafe {
+		h_kept.free()
+	}
+	return res_dt
 }
 
 fn (mut c Checker) narrow_type_by_instanceof(ty mem.TypeId, ctor_expr mem.NodeId, assume_true bool) mem.TypeId {
@@ -2800,10 +3263,53 @@ fn (mut c Checker) narrow_type_by_instanceof(ty mem.TypeId, ctor_expr mem.NodeId
 	return c.narrow_type_by_assignability(ty, instance_ty, assume_true)
 }
 
+@[inline]
+fn (mut c Checker) finish_flow_union(s_ptr &mem.TypeId, sn int, mut h []mem.TypeId, use_heap bool) mem.TypeId {
+	cnt := if use_heap { h.len } else { sn }
+	if cnt == 0 {
+		if use_heap {
+			unsafe {
+				h.free()
+			}
+		}
+		return c.store.never_type
+	}
+	if !use_heap {
+		return c.get_union_type(ptr_view(s_ptr, sn))
+	}
+	res := c.get_union_type(h)
+	unsafe {
+		h.free()
+	}
+	return res
+}
+
+@[inline]
+fn (mut c Checker) finish_flow_inter(s_ptr &mem.TypeId, sn int, mut h []mem.TypeId, use_heap bool, fallback mem.TypeId, changed bool) mem.TypeId {
+	if !changed {
+		if use_heap {
+			unsafe {
+				h.free()
+			}
+		}
+		return fallback
+	}
+	if !use_heap {
+		return c.get_intersection_type(ptr_view(s_ptr, sn))
+	}
+	res := c.get_intersection_type(h)
+	unsafe {
+		h.free()
+	}
+	return res
+}
+
 fn (mut c Checker) create_in_narrow_prop_object(atom mem.AtomId) mem.TypeId {
-	return c.create_anonymous_object_type([
-		new_property_info(atom, c.store.unknown_type),
-	], []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{}, of_anonymous)
+	mut props := [1]PropertyInfo{}
+	props[0] = new_property_info(atom, c.store.unknown_type)
+	return c.create_anonymous_object_type(ptr_view(unsafe { &props[0] }, 1),
+		empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
+		of_anonymous)
 }
 
 fn (mut c Checker) narrow_type_by_in_operator(ty mem.TypeId, prop_expr mem.NodeId, assume_true bool) mem.TypeId {
@@ -2824,11 +3330,11 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 				return narrowed
 			}
 			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		if assume_true {
-			return c.get_intersection_type([ty, c.create_in_narrow_prop_object(atom)])
+			return c.flow_inter_pair(ty, c.create_in_narrow_prop_object(atom))
 		}
 		return ty
 	}
@@ -2842,44 +3348,49 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 				break
 			}
 		}
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			prop_opt := c.get_property_of_type(m, atom)
 			has_prop := prop_opt != none
 			has_idx := !has_prop && c.has_string_index_signature(m)
+			mut add_m := mem.nil_type_id
 			if assume_true {
 				if has_prop || has_idx {
-					kept << m
+					add_m = m
 				} else if !is_known_prop
 					&& (c.store.flags(m) & (tf_non_primitive | tf_unknown | tf_type_parameter)) != 0 {
-					kept << c.get_intersection_type([m, c.create_in_narrow_prop_object(atom)])
+					add_m = c.flow_inter_pair(m, c.create_in_narrow_prop_object(atom))
 				}
 			} else {
 				if !has_prop {
-					kept << m
+					add_m = m
 				} else if prop := prop_opt {
 					if prop.is_optional() {
-						kept << m
+						add_m = m
 					}
 				}
 			}
-		}
-		if kept.len == 0 {
-			unsafe {
-				kept.free()
+			if add_m != mem.nil_type_id {
+				if td.scalar1 <= 16 {
+					s_kept[kn] = add_m
+					kn++
+				} else {
+					h_kept << add_m
+				}
 			}
-			return c.store.never_type
 		}
-		res_in := c.get_union_type(kept)
-		unsafe {
-			kept.free()
-		}
-		return res_in
+		return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
 	}
 	if assume_true && (c.store.flags(ty) & (tf_non_primitive | tf_unknown | tf_object)) != 0 {
 		if c.get_property_of_type(ty, atom) == none && !c.has_string_index_signature(ty) {
-			return c.get_intersection_type([ty, c.create_in_narrow_prop_object(atom)])
+			return c.flow_inter_pair(ty, c.create_in_narrow_prop_object(atom))
 		}
 	}
 	return ty
@@ -3020,7 +3531,14 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 				}
 			}
 		}
-		mut matched_parts := []mem.TypeId{}
+		mut s_mp := [16]mem.TypeId{}
+		mut mpn := 0
+		span_mp := clause_end - clause_start
+		mut h_mp := if span_mp > 16 {
+			[]mem.TypeId{cap: span_mp}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in clause_start .. clause_end {
 			if i < 0 || i >= clauses.len {
 				continue
@@ -3030,15 +3548,17 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 				if c_expr != mem.nil_node_id {
 					n := c.narrow_type_by_condition(base_ty, c_expr, want_true, mut state)
 					if (c.store.flags(n) & tf_never) == 0 {
-						matched_parts << n
+						if span_mp <= 16 {
+							s_mp[mpn] = n
+							mpn++
+						} else {
+							h_mp << n
+						}
 					}
 				}
 			}
 		}
-		if matched_parts.len == 0 {
-			return c.store.never_type
-		}
-		return c.get_union_type(matched_parts)
+		return c.finish_flow_union(unsafe { &s_mp[0] }, mpn, mut h_mp, span_mp > 16)
 	}
 
 	// `switch (typeof x)`: each case clause narrows by typeof tag
@@ -3066,7 +3586,14 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			if is_def_to {
 				return base_ty
 			}
-			mut matched := []mem.TypeId{}
+			mut s_m := [16]mem.TypeId{}
+			mut mn := 0
+			span_m := clause_end - clause_start
+			mut h_m := if span_m > 16 {
+				[]mem.TypeId{cap: span_m}
+			} else {
+				empty_view[mem.TypeId]()
+			}
 			for i in clause_start .. clause_end {
 				if i >= 0 && i < clauses.len && c.sf.kind(clauses[i]) == .case_clause {
 					c_expr := c.sf.tree.expression_of(clauses[i])
@@ -3076,16 +3603,18 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 							tag := c.atom_text(mem.AtomId(c.store.get(c_ty).scalar0))
 							nt := c.narrow_type_by_typeof(base_ty, tag, true)
 							if (c.store.flags(nt) & tf_never) == 0 {
-								matched << nt
+								if span_m <= 16 {
+									s_m[mn] = nt
+									mn++
+								} else {
+									h_m << nt
+								}
 							}
 						}
 					}
 				}
 			}
-			if matched.len == 0 {
-				return c.store.never_type
-			}
-			return c.get_union_type(matched)
+			return c.finish_flow_union(unsafe { &s_m[0] }, mn, mut h_m, span_m > 16)
 		}
 	}
 
@@ -3135,24 +3664,36 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 									sib_disc_prop, ct, false, true)
 							} else if (c.store.flags(narrowed_init) & tf_union) != 0 {
 								ud := c.store.get(narrowed_init)
-								mut kept := []mem.TypeId{cap: int(ud.scalar1)}
+								mut s_kept := [16]mem.TypeId{}
+								mut kn := 0
+								mut h_kept := if ud.scalar1 > 16 {
+									[]mem.TypeId{cap: int(ud.scalar1)}
+								} else {
+									empty_view[mem.TypeId]()
+								}
 								for mi in 0 .. ud.scalar1 {
 									m := c.store.type_list_at(ud.scalar0 + mi)
+									mut keep_m := false
 									if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
 										nv := c.narrow_type_by_value_equality(elem, ct,
 											false, true)
 										if (c.store.flags(nv) & tf_never) == 0 {
-											kept << m
+											keep_m = true
 										}
 									} else {
-										kept << m
+										keep_m = true
+									}
+									if keep_m {
+										if ud.scalar1 <= 16 {
+											s_kept[kn] = m
+											kn++
+										} else {
+											h_kept << m
+										}
 									}
 								}
-								narrowed_init = if kept.len == 0 {
-									c.store.never_type
-								} else {
-									c.get_union_type(kept)
-								}
+								narrowed_init = c.finish_flow_union(unsafe { &s_kept[0] },
+									kn, mut h_kept, ud.scalar1 > 16)
 							}
 						}
 					}
@@ -3195,6 +3736,9 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 				} else {
 					c.get_union_type(matched)
 				}
+				unsafe {
+					matched.free()
+				}
 			}
 			c.active_flow_calls.delete(ckey)
 			if narrowed_init != eff_init {
@@ -3222,26 +3766,50 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 	is_default := clause_start == clause_end
 		|| (clause_start >= 0 && clause_start < clauses.len && c.sf.kind(clauses[clause_start]) == .default_clause)
 	if is_default {
-		mut c_tys := []mem.TypeId{}
+		mut s_ct := [16]mem.TypeId{}
+		mut ctn := 0
+		mut h_ct := if clauses.len > 16 {
+			[]mem.TypeId{cap: clauses.len}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. clauses.len {
 			if c.sf.kind(clauses[i]) == .case_clause {
 				c_expr := c.sf.tree.expression_of(clauses[i])
 				if c_expr != mem.nil_node_id {
-					c_tys << c.check_expression(c_expr)
+					ct_v := c.check_expression(c_expr)
+					if clauses.len <= 16 {
+						s_ct[ctn] = ct_v
+						ctn++
+					} else {
+						h_ct << ct_v
+					}
 				}
 			}
 		}
+		c_tys := if clauses.len <= 16 { ptr_view(unsafe { &s_ct[0] }, ctn) } else { h_ct }
 		if c_tys.len == 0 {
+			if clauses.len > 16 {
+				unsafe {
+					h_ct.free()
+				}
+			}
 			return ty
 		}
 		if !is_direct && (c.store.flags(eff_ty) & tf_union) != 0 {
 			atom := c.intern_atom(disc_prop)
 			td := c.store.get(eff_ty)
-			mut kept := []mem.TypeId{cap: int(td.scalar1)}
+			mut s_kept := [16]mem.TypeId{}
+			mut kn := 0
+			mut h_kept := if td.scalar1 > 16 {
+				[]mem.TypeId{cap: int(td.scalar1)}
+			} else {
+				empty_view[mem.TypeId]()
+			}
 			for mi in 0 .. td.scalar1 {
 				m := c.store.type_list_at(td.scalar0 + mi)
+				mut elim := false
 				if prop := c.get_property_of_type(m, atom) {
-					mut elim := false
 					pvf := c.store.flags(prop.prop_type)
 					if (pvf & tf_unit) != 0 {
 						for ct in c_tys {
@@ -3252,14 +3820,22 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 							}
 						}
 					}
-					if !elim {
-						kept << m
+				}
+				if !elim {
+					if td.scalar1 <= 16 {
+						s_kept[kn] = m
+						kn++
+					} else {
+						h_kept << m
 					}
-				} else {
-					kept << m
 				}
 			}
-			return if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
+			if clauses.len > 16 {
+				unsafe {
+					h_ct.free()
+				}
+			}
+			return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
 		}
 		mut cur := eff_ty
 		for ct in c_tys {
@@ -3269,11 +3845,23 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 				cur = c.narrow_type_by_discriminant_property(cur, disc_prop, ct, false, true)
 			}
 		}
+		if clauses.len > 16 {
+			unsafe {
+				h_ct.free()
+			}
+		}
 		return cur
 	}
 
 	if !is_direct && clause_end - clause_start > 1 && (c.store.flags(eff_ty) & tf_union) != 0 {
-		mut c_tys := []mem.TypeId{cap: clause_end - clause_start}
+		span_c := clause_end - clause_start
+		mut s_ct := [16]mem.TypeId{}
+		mut ctn := 0
+		mut h_ct := if span_c > 16 {
+			[]mem.TypeId{cap: span_c}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in clause_start .. clause_end {
 			if i < 0 || i >= clauses.len {
 				continue
@@ -3282,47 +3870,79 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			if c.sf.kind(cl) == .case_clause {
 				c_expr := c.sf.tree.expression_of(cl)
 				if c_expr != mem.nil_node_id {
-					c_tys << c.check_expression(c_expr)
+					ct_v := c.check_expression(c_expr)
+					if span_c <= 16 {
+						s_ct[ctn] = ct_v
+						ctn++
+					} else {
+						h_ct << ct_v
+					}
 				}
 			}
 		}
+		c_tys := if span_c <= 16 { ptr_view(unsafe { &s_ct[0] }, ctn) } else { h_ct }
 		if c_tys.len == 0 {
+			if span_c > 16 {
+				unsafe {
+					h_ct.free()
+				}
+			}
 			return c.store.never_type
 		}
 		atom := c.intern_atom(disc_prop)
 		td := c.store.get(eff_ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for mi in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + mi)
+			mut keep_m := false
 			if prop := c.get_property_of_type(m, atom) {
-				mut matched := false
 				for ct in c_tys {
 					narrowed_prop := c.narrow_type_by_value_equality(prop.prop_type, ct, true,
 						true)
 					if (c.store.flags(narrowed_prop) & tf_never) == 0 {
-						matched = true
+						keep_m = true
 						break
 					}
-				}
-				if matched {
-					kept << m
 				}
 			} else {
 				for ct in c_tys {
 					if (c.store.flags(ct) & tf_undefined) != 0 {
-						kept << m
+						keep_m = true
 						break
 					}
 				}
 			}
+			if keep_m {
+				if td.scalar1 <= 16 {
+					s_kept[kn] = m
+					kn++
+				} else {
+					h_kept << m
+				}
+			}
 		}
-		if kept.len == 0 {
-			return c.store.never_type
+		if span_c > 16 {
+			unsafe {
+				h_ct.free()
+			}
 		}
-		return c.get_union_type(kept)
+		return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
 	}
 
-	mut matched_parts := []mem.TypeId{}
+	span_mp := clause_end - clause_start
+	mut s_mp := [16]mem.TypeId{}
+	mut mpn := 0
+	mut h_mp := if span_mp > 16 {
+		[]mem.TypeId{cap: span_mp}
+	} else {
+		empty_view[mem.TypeId]()
+	}
 	for i in clause_start .. clause_end {
 		if i < 0 || i >= clauses.len {
 			continue
@@ -3339,15 +3959,17 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 						true)
 				}
 				if (c.store.flags(narrowed) & tf_never) == 0 {
-					matched_parts << narrowed
+					if span_mp <= 16 {
+						s_mp[mpn] = narrowed
+						mpn++
+					} else {
+						h_mp << narrowed
+					}
 				}
 			}
 		}
 	}
-	if matched_parts.len == 0 {
-		return c.store.never_type
-	}
-	return c.get_union_type(matched_parts)
+	return c.finish_flow_union(unsafe { &s_mp[0] }, mpn, mut h_mp, span_mp > 16)
 }
 
 @[inline]
@@ -3593,7 +4215,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			mut heap_p := if td.scalar1 > 16 {
 				[]mem.TypeId{cap: int(td.scalar1)}
 			} else {
-				[]mem.TypeId{}
+				empty_view[mem.TypeId]()
 			}
 			mut changed := false
 			mut got_never := false
@@ -3615,20 +4237,15 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 				}
 			}
 			if got_never {
+				if td.scalar1 > 16 {
+					unsafe {
+						heap_p.free()
+					}
+				}
 				res = c.store.never_type
-			} else if changed {
-				res = if td.scalar1 <= 16 {
-					c.get_intersection_type(stack_p[..sn])
-				} else {
-					c.get_intersection_type(heap_p)
-				}
 			} else {
-				res = ty
-			}
-			if td.scalar1 > 16 {
-				unsafe {
-					heap_p.free()
-				}
+				res = c.finish_flow_inter(unsafe { &stack_p[0] }, sn, mut heap_p,
+					td.scalar1 > 16, ty, changed)
 			}
 		} else if assume_true {
 			if c.flow_types_definitely_disjoint(ty, target) {
@@ -3638,7 +4255,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			} else if c.is_type_assignable_to(target, ty) {
 				res = target
 			} else if c.is_type_comparable_to(ty, target) {
-				res = c.get_intersection_type([ty, target])
+				res = c.flow_inter_pair(ty, target)
 			} else {
 				res = c.store.never_type
 			}
@@ -3661,12 +4278,12 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			if (c.store.flags(narrowed) & tf_never) != 0 {
 				res = narrowed
 			} else if narrowed != con {
-				res = c.get_intersection_type([ty, narrowed])
+				res = c.flow_inter_pair(ty, narrowed)
 			} else {
 				res = ty
 			}
 		} else {
-			res = if assume_true { c.get_intersection_type([ty, target]) } else { ty }
+			res = if assume_true { c.flow_inter_pair(ty, target) } else { ty }
 		}
 		if can_cache {
 			c.flow_assign_cache.set(cache_key, res)
@@ -3681,7 +4298,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		mut heap_k := if td.scalar1 > 16 {
 			[]mem.TypeId{cap: int(td.scalar1)}
 		} else {
-			[]mem.TypeId{}
+			empty_view[mem.TypeId]()
 		}
 		mut same_as_ty := true
 		mut has_tp_member := false
@@ -3714,7 +4331,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 					} else if c.is_type_assignable_to(target, m) {
 						nm = target
 					} else if c.is_type_comparable_to(m, target) {
-						nm = c.get_intersection_type([m, target])
+						nm = c.flow_inter_pair(m, target)
 					}
 				}
 			} else {
@@ -3758,20 +4375,22 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			total_k = if td.scalar1 <= 16 { kn } else { heap_k.len }
 		}
 		if total_k == 0 {
+			if td.scalar1 > 16 {
+				unsafe {
+					heap_k.free()
+				}
+			}
 			res = c.store.never_type
 		} else if same_as_ty && total_k == int(td.scalar1) {
+			if td.scalar1 > 16 {
+				unsafe {
+					heap_k.free()
+				}
+			}
 			res = ty
 		} else {
-			res = if td.scalar1 <= 16 {
-				c.get_union_type(stack_k[..kn])
-			} else {
-				c.get_union_type(heap_k)
-			}
-		}
-		if td.scalar1 > 16 {
-			unsafe {
-				heap_k.free()
-			}
+			res = c.finish_flow_union(unsafe { &stack_k[0] }, kn, mut heap_k,
+				td.scalar1 > 16)
 		}
 		if can_cache {
 			c.flow_assign_cache.set(cache_key, res)
@@ -3786,7 +4405,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		} else if c.is_type_assignable_to(target, ty) {
 			res = target
 		} else {
-			res = c.get_intersection_type([ty, target])
+			res = c.flow_inter_pair(ty, target)
 		}
 	} else {
 		if c.flow_types_definitely_disjoint(ty, target) {
@@ -3807,20 +4426,37 @@ pub fn (mut c Checker) remove_falsy_types(ty mem.TypeId) mem.TypeId {
 	f := c.store.flags(ty)
 	if (f & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			rm := c.remove_falsy_types(m)
 			if (c.store.flags(rm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if rm != m {
 				changed = true
 			}
-			parts << rm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = rm
+				sn++
+			} else {
+				h_parts << rm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		return c.finish_flow_inter(unsafe { &s_parts[0] }, sn, mut h_parts, td.scalar1 > 16,
+			ty, changed)
 	}
 	if (f & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -3830,25 +4466,33 @@ pub fn (mut c Checker) remove_falsy_types(ty mem.TypeId) mem.TypeId {
 				return narrowed
 			}
 			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		return ty
 	}
 	if (f & tf_union) != 0 {
 		td := c.store.get(ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			rm := c.remove_falsy_types(m)
 			if (c.store.flags(rm) & tf_never) == 0 {
-				kept << rm
+				if td.scalar1 <= 16 {
+					s_kept[kn] = rm
+					kn++
+				} else {
+					h_kept << rm
+				}
 			}
 		}
-		if kept.len == 0 {
-			return c.store.never_type
-		}
-		return c.get_union_type(kept)
+		return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
 	}
 	if (f & tf_unknown) != 0 {
 		return c.store.empty_object_type
@@ -3876,20 +4520,37 @@ pub fn (mut c Checker) narrow_to_falsy_types(ty mem.TypeId) mem.TypeId {
 	f := c.store.flags(ty)
 	if (f & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			nm := c.narrow_to_falsy_types(m)
 			if (c.store.flags(nm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if nm != m {
 				changed = true
 			}
-			parts << nm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = nm
+				sn++
+			} else {
+				h_parts << nm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		return c.finish_flow_inter(unsafe { &s_parts[0] }, sn, mut h_parts, td.scalar1 > 16,
+			ty, changed)
 	}
 	if (f & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -3899,25 +4560,33 @@ pub fn (mut c Checker) narrow_to_falsy_types(ty mem.TypeId) mem.TypeId {
 				return narrowed
 			}
 			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
+				return c.flow_inter_pair(ty, narrowed)
 			}
 		}
 		return ty
 	}
 	if (f & tf_union) != 0 {
 		td := c.store.get(ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			nm := c.narrow_to_falsy_types(m)
 			if (c.store.flags(nm) & tf_never) == 0 {
-				kept << nm
+				if td.scalar1 <= 16 {
+					s_kept[kn] = nm
+					kn++
+				} else {
+					h_kept << nm
+				}
 			}
 		}
-		if kept.len == 0 {
-			return c.store.never_type
-		}
-		return c.get_union_type(kept)
+		return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
 	}
 	if (f & (tf_undefined | tf_null | tf_void)) != 0 {
 		return ty
@@ -3963,7 +4632,13 @@ fn (mut c Checker) get_non_nullable_type_depth(ty mem.TypeId, depth int) mem.Typ
 				break
 			}
 		}
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_parts := [16]mem.TypeId{}
+		mut sn := 0
+		mut h_parts := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
@@ -3973,14 +4648,25 @@ fn (mut c Checker) get_non_nullable_type_depth(ty mem.TypeId, depth int) mem.Typ
 				c.get_non_nullable_type_depth(m, depth + 1)
 			}
 			if (c.store.flags(nm) & tf_never) != 0 {
+				if td.scalar1 > 16 {
+					unsafe {
+						h_parts.free()
+					}
+				}
 				return c.store.never_type
 			}
 			if nm != m {
 				changed = true
 			}
-			parts << nm
+			if td.scalar1 <= 16 {
+				s_parts[sn] = nm
+				sn++
+			} else {
+				h_parts << nm
+			}
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		return c.finish_flow_inter(unsafe { &s_parts[0] }, sn, mut h_parts, td.scalar1 > 16,
+			ty, changed)
 	}
 	if (f & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
@@ -3995,24 +4681,32 @@ fn (mut c Checker) get_non_nullable_type_depth(ty mem.TypeId, depth int) mem.Typ
 				} else {
 					narrowed
 				}
-				return c.get_intersection_type([ty, rhs])
+				return c.flow_inter_pair(ty, rhs)
 			}
 		}
 		return ty
 	}
 	if (f & tf_union) != 0 {
 		td := c.store.get(ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		mut s_kept := [16]mem.TypeId{}
+		mut kn := 0
+		mut h_kept := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			if (c.store.flags(m) & (tf_undefined | tf_null | tf_void)) == 0 {
-				kept << m
+				if td.scalar1 <= 16 {
+					s_kept[kn] = m
+					kn++
+				} else {
+					h_kept << m
+				}
 			}
 		}
-		if kept.len == 0 {
-			return c.store.never_type
-		}
-		return c.get_union_type(kept)
+		return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
 	}
 	if (f & (tf_undefined | tf_null)) != 0 {
 		return c.store.never_type
