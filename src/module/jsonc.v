@@ -348,11 +348,19 @@ fn (mut p JsoncParser) skip_trivia() {
 					p.emit_error(i32(p.pos), 2, 1012)
 				}
 				p.pos += 2
-				nl := mem.find_any_byte2(p.buf, p.pos, `\n`, `\r`)
-				if nl < 0 {
-					p.pos = p.n
-				} else {
+				mut scan := p.pos
+				for {
+					nl, _ := mem.find_newline_simd(p.buf, scan)
+					if nl < 0 {
+						p.pos = p.n
+						break
+					}
+					if p.buf[nl] == 0xe2 {
+						scan = nl + 1
+						continue
+					}
 					p.pos = nl
+					break
 				}
 				continue
 			}
@@ -364,7 +372,7 @@ fn (mut p JsoncParser) skip_trivia() {
 				p.pos += 2
 				mut closed := false
 				for p.pos + 1 < p.n {
-					star := mem.find_byte_swar(p.buf, p.pos, `*`)
+					star := mem.find_byte_simd(p.buf, p.pos, `*`)
 					if star < 0 || star + 1 >= p.n {
 						p.pos = p.n
 						break
@@ -778,16 +786,14 @@ fn (mut p JsoncParser) parse_single_quoted_string() string {
 fn (mut p JsoncParser) parse_quoted_string(quote u8) string {
 	start := p.pos
 	p.pos++ // skip opening quote
-	// Fast path: scan with SWAR for closing quote, backslash, or newline
-	first_special := mem.find_any_byte4(p.buf, p.pos, quote, `\\`, `\n`, `\r`)
+	// Fast path: scan with SIMD for closing quote, backslash, or newline
+	first_special := mem.find_any_byte4_simd(p.buf, p.pos, quote, `\\`, `\n`, `\r`)
 	if first_special >= 0 && p.buf[first_special] == quote {
 		// Check for raw control chars (< 0x20) in fast slice if strict JSON
 		if !p.opts.allow_comments {
-			for i in p.pos .. first_special {
-				if p.buf[i] < 0x20 {
-					p.emit_error(i32(i), 1, 1012)
-					break
-				}
+			bad := mem.has_lt_u8_simd(p.buf, p.pos, first_special, 0x20)
+			if bad >= 0 {
+				p.emit_error(i32(bad), 1, 1012)
 			}
 		}
 		res := unsafe { tos(&p.buf[p.pos], first_special - p.pos).clone() }
@@ -995,12 +1001,10 @@ fn (p &JsoncParser) raw_slice_eq(s int, e int, lit string) bool {
 @[direct_array_access]
 fn (mut p JsoncParser) skip_strict_string() bool {
 	p.pos++ // skip opening '"'
-	first_special := mem.find_any_byte4(p.buf, p.pos, `"`, `\\`, `\n`, `\r`)
+	first_special := mem.find_any_byte4_simd(p.buf, p.pos, `"`, `\\`, `\n`, `\r`)
 	if first_special >= 0 && p.buf[first_special] == `"` {
-		for i in p.pos .. first_special {
-			if p.buf[i] < 0x20 {
-				return false
-			}
+		if mem.has_lt_u8_simd(p.buf, p.pos, first_special, 0x20) >= 0 {
+			return false
 		}
 		p.pos = first_special + 1
 		return true
@@ -1244,16 +1248,9 @@ fn (mut p JsoncParser) parse_expected_string_fast() (ExpectedString, bool) {
 		return ExpectedString{}, false
 	}
 	if p.buf[p.pos] == `"` {
-		first_special := mem.find_any_byte4(p.buf, p.pos + 1, `"`, `\\`, `\n`, `\r`)
+		first_special := mem.find_any_byte4_simd(p.buf, p.pos + 1, `"`, `\\`, `\n`, `\r`)
 		if first_special >= 0 && p.buf[first_special] == `"` {
-			mut ctrl_bad := false
-			for i in p.pos + 1 .. first_special {
-				if p.buf[i] < 0x20 {
-					ctrl_bad = true
-					break
-				}
-			}
-			if !ctrl_bad {
+			if mem.has_lt_u8_simd(p.buf, p.pos + 1, first_special, 0x20) < 0 {
 				val := unsafe { tos(&p.buf[p.pos + 1], first_special - (p.pos + 1)).clone() }
 				p.pos = first_special + 1
 				return ExpectedString{
@@ -1312,14 +1309,12 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 		}
 		mut key_kind := 0
 		mut key_str := ''
-		first_special := mem.find_any_byte4(p.buf, p.pos + 1, `"`, `\\`, `\n`, `\r`)
+		first_special := mem.find_any_byte4_simd(p.buf, p.pos + 1, `"`, `\\`, `\n`, `\r`)
 		if first_special >= 0 && p.buf[first_special] == `"` {
 			ks := p.pos + 1
 			ke := first_special
-			for i in ks .. ke {
-				if p.buf[i] < 0x20 {
-					return PackageJsonFields{}, false
-				}
+			if mem.has_lt_u8_simd(p.buf, ks, ke, 0x20) >= 0 {
+				return PackageJsonFields{}, false
 			}
 			p.pos = first_special + 1
 			klen := ke - ks

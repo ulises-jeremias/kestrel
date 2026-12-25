@@ -1,6 +1,7 @@
 module module
 
 import fs
+import mem
 
 pub enum SpecifierResultKind as u8 {
 	none_
@@ -276,6 +277,45 @@ pub fn get_module_specifiers_for_file(importing_file SourceFileSpecifierInfo, mo
 // Internal Helpers
 // ============================================================================
 
+@[direct_array_access; inline]
+fn find_byte_fast(s string, start int, target u8) int {
+	if start < 0 || start >= s.len {
+		return -1
+	}
+	if s.len - start >= 16 {
+		return mem.find_byte_str_simd(s, start, target)
+	}
+	for i in start .. s.len {
+		if s[i] == target {
+			return i
+		}
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
+fn count_byte_fast(s string, target u8) int {
+	if s.len >= 16 {
+		view := unsafe {
+			array{
+				data:         s.str
+				len:          s.len
+				cap:          s.len
+				element_size: 1
+				flags:        .is_slice | .noscan_data
+			}
+		}
+		return mem.count_byte_simd(view, target)
+	}
+	mut count := 0
+	for i in 0 .. s.len {
+		if s[i] == target {
+			count++
+		}
+	}
+	return count
+}
+
 fn path_is_bare_specifier(p string) bool {
 	return !fs.path_is_absolute(p) && !fs.path_is_relative(p)
 }
@@ -381,8 +421,8 @@ fn sort_module_paths(mut paths []ModulePath, case_sensitive bool) {
 		if a.is_redirect != b.is_redirect {
 			return if a.is_redirect { -1 } else { 1 }
 		}
-		ac := a.file_name.count('/')
-		bc := b.file_name.count('/')
+		ac := count_byte_fast(a.file_name, `/`)
+		bc := count_byte_fast(b.file_name, `/`)
 		if ac != bc {
 			return if ac < bc { -1 } else { 1 }
 		}
@@ -620,7 +660,7 @@ fn get_local_module_specifier(module_file_name string, source_dir string, option
 }
 
 fn count_path_components(p string) int {
-	return p.count('/') + 1
+	return count_byte_fast(p, `/`) + 1
 }
 
 fn get_relative_path_if_same_volume(path string, dir_path string, case_sensitive bool) string {
@@ -733,7 +773,7 @@ fn try_get_module_name_from_root_dirs(root_dirs []string, module_file_name strin
 		for tp in norm_targets {
 			cand := fs.ensure_path_is_non_module_name(fs.get_relative_path_from_directory(sp,
 				tp, cmp_opts))
-			seps := cand.count('/')
+			seps := count_byte_fast(cand, `/`)
 			if shortest == '' || seps < shortest_seps {
 				shortest = cand
 				shortest_seps = seps
@@ -756,7 +796,7 @@ fn try_get_module_name_from_paths(rel_to_base string, paths &OrderedPaths, allow
 			if pattern == '' {
 				pattern = norm
 			}
-			star_idx := pattern.index('*') or { -1 }
+			star_idx := find_byte_fast(pattern, 0, `*`)
 			mut candidates := []string{cap: allowed_endings.len + 1}
 			for ending in allowed_endings {
 				candidates << process_ending(rel_to_base, [ending], options, mut host)
@@ -828,7 +868,7 @@ fn try_get_module_name_from_pkg_imports(module_file_name string, source_dir stri
 		}
 		mode := if k.ends_with('/') {
 			SpecifierMatchingMode.directory
-		} else if k.contains('*') {
+		} else if find_byte_fast(k, 0, `*`) >= 0 {
 			SpecifierMatchingMode.pattern
 		} else {
 			SpecifierMatchingMode.exact
@@ -857,7 +897,7 @@ fn get_node_module_path_parts(full_path string) ?NodeModulePathParts {
 	mut part_end := 0
 	for part_end >= 0 {
 		part_start = part_end
-		part_end = full_path.index_after('/', part_start + 1) or { -1 }
+		part_end = find_byte_fast(full_path, part_start + 1, `/`)
 		if state == 0 {
 			if full_path[part_start..].starts_with('/node_modules/') {
 				top_nm = part_start
@@ -996,7 +1036,7 @@ fn try_get_module_name_as_node_module(path_obj ModulePath, source_dir string, im
 					mut host)
 				break
 			}
-			next_idx := path_obj.file_name.index_after('/', pkg_root_idx + 1) or { -1 }
+			next_idx := find_byte_fast(path_obj.file_name, pkg_root_idx + 1, `/`)
 			if next_idx < 0 {
 				module_spec = process_ending(mod_file_name, allowed_endings, options,
 					mut host)
@@ -1028,7 +1068,7 @@ fn try_get_module_name_from_exports(options &CompilerOptions, mut host Specifier
 				'')
 			mode := if prop.key.ends_with('/') {
 				SpecifierMatchingMode.directory
-			} else if prop.key.contains('*') {
+			} else if find_byte_fast(prop.key, 0, `*`) >= 0 {
 				SpecifierMatchingMode.pattern
 			} else {
 				SpecifierMatchingMode.exact
@@ -1088,7 +1128,10 @@ fn try_get_module_name_from_exports_or_imports(options &CompilerOptions, mut hos
 					}
 				}
 				.pattern {
-					star_idx := path_or_pat.index('*') or { return '' }
+					star_idx := find_byte_fast(path_or_pat, 0, `*`)
+					if star_idx < 0 {
+						return ''
+					}
 					leading := path_or_pat[..star_idx]
 					trailing := path_or_pat[star_idx + 1..]
 					cs := host.use_case_sensitive_file_names

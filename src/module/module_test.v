@@ -1051,3 +1051,126 @@ fn test_nonrel_cache_across_subdirs_and_invalidation() {
 	assert ra2.is_resolved()
 	assert ra2.resolved_file_name == '/nonrel/app/node_modules/lib/index.d.ts'
 }
+
+fn test_jsonc_simd_long_strings_comments_boundary_escapes() {
+	// Test plain strings, escapes, and control characters across 16B / 32B / 64B boundaries
+	lengths := [15, 16, 17, 31, 32, 33, 64, 70]
+	for len in lengths {
+		plain := 'x'.repeat(len)
+		doc := '{"val": "${plain}"}'
+		res := parse_strict_json(doc, 'long.json')
+		assert !res.has_errors()
+		assert (res.root.get('val') or { JsonValue{} }).as_string() == plain
+
+		// Escape right at the end of a long prefix spanning 16B/32B boundary
+		prefix := 'a'.repeat(len)
+		esc_doc := '{"val": "${prefix}\\"end\\n"}'
+		esc_res := parse_strict_json(esc_doc, 'esc.json')
+		assert !esc_res.has_errors()
+		assert (esc_res.root.get('val') or { JsonValue{} }).as_string() == '${prefix}"end\n'
+	}
+
+	// Long // line comments including UTF-8 0xE2 bytes (em-dash / arrow) and long /* ... */ comments with inner '*'
+	comment_doc := '// ' + 'long-comment-'.repeat(4) + '—→ 0xe2 bytes should not terminate early\n' +
+		'/* ' + 'block*star*'.repeat(5) + ' **/\n' + '{ "ok": true }\n'
+	cres := parse_jsonc(comment_doc, JsonParseOptions{
+		allow_comments: true
+		file_name:      'comments.jsonc'
+	})
+	assert !cres.has_errors()
+	assert (cres.root.get('ok') or { JsonValue{} }).as_bool()
+}
+
+fn test_jsonc_simd_strict_control_chars_and_utf8_boundaries() {
+	// Control chars (< 0x20) at boundary offsets in 48B strict JSON strings must be rejected
+	offsets := [0, 15, 16, 17, 31, 32, 33, 47]
+	for off in offsets {
+		mut chars := []u8{len: 48, init: `a`}
+		chars[off] = 0x09 // raw tab (< 0x20)
+		s := chars.bytestr()
+		doc := '{"k": "${s}"}'
+		res := parse_strict_json(doc, 'ctrl.json')
+		assert res.has_errors(), 'expected control char error at offset ${off}'
+		assert res.diagnostics[0].code == 1012
+		assert res.diagnostics[0].start == i32(7 + off)
+
+		_, ok_sel := parse_package_json_selective('{"name": "${s}"}')
+		assert !ok_sel, 'expected selective package.json failure on value ctrl at offset ${off}'
+
+		_, ok_key := parse_package_json_selective('{"${s}": "1"}')
+		assert !ok_key, 'expected selective package.json failure on key ctrl at offset ${off}'
+	}
+
+	// Valid UTF-8 >= 0x80 and space 0x20 spanning 16B/32B must NOT trigger false < 0x20 errors
+	utf8_val := ' '.repeat(16) + '€—🚀'.repeat(4) + ' '.repeat(16)
+	ok_res := parse_strict_json('{"msg": "${utf8_val}"}', 'utf8.json')
+	assert !ok_res.has_errors()
+	assert (ok_res.root.get('msg') or { JsonValue{} }).as_string() == utf8_val
+
+	fields_sel, ok_sel := parse_package_json_selective('{"name": "${utf8_val}"}')
+	assert ok_sel
+	assert fields_sel.name.value == utf8_val
+}
+
+fn test_specifiers_long_package_exports_imports_paths_wildcards() {
+	mut vfs := make_test_vfs('/longspec')
+	vfs.set_overlay('/longspec/package.json', '{
+		"name": "long-workspace-app",
+		"imports": {
+			"#internal/very/long/namespace/*": "./src/very/long/internal/modules/*.ts"
+		}
+	}', 1)
+	vfs.set_overlay('/longspec/src/entry.ts', '', 1)
+	vfs.set_overlay('/longspec/src/very/long/internal/modules/feature_helper.ts', '',
+		1)
+	vfs.set_overlay('/longspec/packages/very-long-workspace-package/src/widget_core.ts',
+		'', 1)
+	vfs.set_overlay('/longspec/node_modules/@acme/very-long-package-name/package.json',
+		'{
+		"name": "@acme/very-long-package-name",
+		"exports": {
+			"./very/long/subpath/category/*": {
+				"types": "./dist/very/long/subpath/generated/*.d.ts",
+				"import": "./dist/very/long/subpath/generated/*.mjs"
+			}
+		}
+	}', 1)
+	vfs.set_overlay('/longspec/node_modules/@acme/very-long-package-name/dist/very/long/subpath/generated/alpha_beta.d.ts',
+		'export declare const ab: number;', 1)
+
+	mut paths := OrderedPaths{}
+	paths.set('@acme/very-long-workspace-alias/*', ['./packages/very-long-workspace-package/src/*'])
+	opts := CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+		paths:             paths
+		paths_base_path:   '/longspec'
+	}
+
+	mut resolver := new_module_resolver(vfs, '/longspec', opts)
+	r_exp, _ := resolver.resolve_module_name('@acme/very-long-package-name/very/long/subpath/category/alpha_beta',
+		'/longspec/src/entry.ts', .esnext, none)
+	assert r_exp.resolved_file_name == '/longspec/node_modules/@acme/very-long-package-name/dist/very/long/subpath/generated/alpha_beta.d.ts'
+
+	mut host := new_specifier_host(vfs, '/longspec', opts)
+	importing := SourceFileSpecifierInfo{
+		file_name: '/longspec/src/entry.ts'
+	}
+	s_exp := get_module_specifier(&opts, mut host, importing, '/longspec/src/entry.ts',
+		'', '/longspec/node_modules/@acme/very-long-package-name/dist/very/long/subpath/generated/alpha_beta.d.ts',
+		ModuleSpecifierOptions{})
+	assert s_exp == '@acme/very-long-package-name/very/long/subpath/category/alpha_beta'
+
+	specs, kind := get_module_specifiers_for_file(importing, '/longspec/packages/very-long-workspace-package/src/widget_core.ts',
+		&opts, mut host, UserPreferences{
+			import_module_specifier_preference: .non_relative
+		}, ModuleSpecifierOptions{})
+	assert kind == .paths
+	assert specs == ['@acme/very-long-workspace-alias/widget_core']
+
+	s_imp := get_module_specifier_with_preferences(&opts, mut host, importing, '/longspec/src/entry.ts',
+		'', '/longspec/src/very/long/internal/modules/feature_helper.ts', UserPreferences{
+			import_module_specifier_preference: .non_relative
+		}, ModuleSpecifierOptions{})
+	assert s_imp == '#internal/very/long/namespace/feature_helper'
+}
