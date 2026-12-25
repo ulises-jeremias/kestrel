@@ -1348,6 +1348,7 @@ fn (mut c Checker) extract_syntactic_literal_type_for_disc(init mem.NodeId) mem.
 	return mem.nil_type_id
 }
 
+@[noinline]
 fn (mut c Checker) discriminate_contextual_union_for_object_literal(prop_nodes []mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	if contextual == mem.nil_type_id {
 		return contextual
@@ -1464,6 +1465,153 @@ fn (mut c Checker) discriminate_contextual_union_for_object_literal(prop_nodes [
 	return res
 }
 
+struct PropBuf2 {
+	p0 PropertyInfo
+	p1 PropertyInfo
+}
+
+struct PropBuf3 {
+	p0 PropertyInfo
+	p1 PropertyInfo
+	p2 PropertyInfo
+}
+
+struct PropBuf4 {
+	p0 PropertyInfo
+	p1 PropertyInfo
+	p2 PropertyInfo
+	p3 PropertyInfo
+}
+
+@[inline]
+fn (mut c Checker) check_simple_obj_prop(p mem.NodeId, eff_contextual mem.TypeId, preserve_literals bool) PropertyInfo {
+	if c.sf.kind(p) == .property_assignment {
+		name_node := c.sf.tree.name_of(p)
+		init := c.sf.tree.initializer_of(p)
+		natom := c.resolve_object_prop_name_atom(name_node)
+		mut ctx_prop := mem.nil_type_id
+		if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
+			ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
+				natom)
+		}
+		val_ty := c.check_expression_with_contextual_type(init, ctx_prop)
+		eff_ty := if ctx_prop != mem.nil_type_id || preserve_literals {
+			c.store.get_regular_type_of_literal_type(val_ty)
+		} else {
+			c.get_widened_type(val_ty)
+		}
+		return make_simple_prop(natom, nil_global_symbol_id, eff_ty, 0, c.sf.file_id, p)
+	}
+	name_node := c.sf.tree.name_of(p)
+	mut natom := c.sf.tree.identifier_atom(name_node)
+	if natom == mem.empty_atom_id {
+		natom = c.intern_atom(c.sf.tree.identifier_text(name_node))
+	}
+	val_ty := c.check_identifier(name_node)
+	eff_ty := c.get_widened_type(val_ty)
+	return make_simple_prop(natom, nil_global_symbol_id, eff_ty, 0, c.sf.file_id, p)
+}
+
+@[noinline]
+fn (mut c Checker) finish_small_obj_2(p0 PropertyInfo, p1 PropertyInfo) mem.TypeId {
+	mut s_props := [2]PropertyInfo{}
+	mut s_n := 0
+	for p in [p0, p1] {
+		if p.name_atom == mem.empty_atom_id {
+			continue
+		}
+		mut replaced := false
+		for si in 0 .. s_n {
+			if s_props[si].name_atom == p.name_atom {
+				s_props[si] = p
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s_props[s_n] = p
+			s_n++
+		}
+	}
+	return c.create_anonymous_object_type(ptr_view(unsafe { &s_props[0] }, s_n), empty_view[mem.SignatureId](),
+		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+}
+
+@[noinline]
+fn (mut c Checker) finish_small_obj_3(p0 PropertyInfo, p1 PropertyInfo, p2 PropertyInfo) mem.TypeId {
+	mut s_props := [3]PropertyInfo{}
+	mut s_n := 0
+	for p in [p0, p1, p2] {
+		if p.name_atom == mem.empty_atom_id {
+			continue
+		}
+		mut replaced := false
+		for si in 0 .. s_n {
+			if s_props[si].name_atom == p.name_atom {
+				s_props[si] = p
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s_props[s_n] = p
+			s_n++
+		}
+	}
+	return c.create_anonymous_object_type(ptr_view(unsafe { &s_props[0] }, s_n), empty_view[mem.SignatureId](),
+		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+}
+
+@[noinline]
+fn (mut c Checker) finish_small_obj_4(p0 PropertyInfo, p1 PropertyInfo, p2 PropertyInfo, p3 PropertyInfo) mem.TypeId {
+	mut s_props := [4]PropertyInfo{}
+	mut s_n := 0
+	for p in [p0, p1, p2, p3] {
+		if p.name_atom == mem.empty_atom_id {
+			continue
+		}
+		mut replaced := false
+		for si in 0 .. s_n {
+			if s_props[si].name_atom == p.name_atom {
+				s_props[si] = p
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s_props[s_n] = p
+			s_n++
+		}
+	}
+	return c.create_anonymous_object_type(ptr_view(unsafe { &s_props[0] }, s_n), empty_view[mem.SignatureId](),
+		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+}
+
+@[noinline]
+fn (mut c Checker) check_object_literal_small8(prop_nodes []mem.NodeId, eff_contextual mem.TypeId, preserve_literals bool) mem.TypeId {
+	mut s_props := [8]PropertyInfo{}
+	mut s_n := 0
+	for p in prop_nodes {
+		pi := c.check_simple_obj_prop(p, eff_contextual, preserve_literals)
+		if pi.name_atom != mem.empty_atom_id {
+			mut replaced := false
+			for si in 0 .. s_n {
+				if s_props[si].name_atom == pi.name_atom {
+					s_props[si] = pi
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				s_props[s_n] = pi
+				s_n++
+			}
+		}
+	}
+	return c.create_anonymous_object_type(ptr_view(unsafe { &s_props[0] }, s_n), empty_view[mem.SignatureId](),
+		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+}
+
 fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeId, preserve_literals bool) mem.TypeId {
 	prop_nodes := c.sf.tree.list_slice(c.sf.tree.properties_of(node))
 	if prop_nodes.len == 0 {
@@ -1476,80 +1624,101 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 	} else {
 		contextual
 	}
-	mut is_small_simple := prop_nodes.len <= 8
-	if is_small_simple {
+	n_props := prop_nodes.len
+	if n_props == 1 {
+		pk0 := c.sf.kind(prop_nodes[0])
+		if pk0 == .property_assignment || pk0 == .shorthand_property_assignment {
+			mut p0 := c.check_simple_obj_prop(prop_nodes[0], eff_contextual, preserve_literals)
+			if p0.name_atom != mem.empty_atom_id {
+				return c.create_anonymous_object_type(ptr_view(unsafe { &p0 }, 1),
+					empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+					empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+			}
+			return c.create_anonymous_object_type(empty_view[PropertyInfo](),
+				empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+				empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+		}
+	} else if n_props <= 4 {
+		mut all_simple := true
 		for p in prop_nodes {
 			pk := c.sf.kind(p)
-			if pk !in [.property_assignment, .shorthand_property_assignment] {
-				is_small_simple = false
+			if pk != .property_assignment && pk != .shorthand_property_assignment {
+				all_simple = false
 				break
 			}
 		}
-	}
-	if is_small_simple {
-		mut s_props := [8]PropertyInfo{}
-		mut s_n := 0
+		if all_simple {
+			p0 := c.check_simple_obj_prop(prop_nodes[0], eff_contextual, preserve_literals)
+			p1 := c.check_simple_obj_prop(prop_nodes[1], eff_contextual, preserve_literals)
+			if n_props == 2 {
+				if p0.name_atom != mem.empty_atom_id && p1.name_atom != mem.empty_atom_id
+					&& p0.name_atom != p1.name_atom {
+					mut b2 := PropBuf2{
+						p0: p0
+						p1: p1
+					}
+					return c.create_anonymous_object_type(ptr_view(unsafe { &b2.p0 }, 2),
+						empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+						empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+				}
+				return c.finish_small_obj_2(p0, p1)
+			}
+			p2 := c.check_simple_obj_prop(prop_nodes[2], eff_contextual, preserve_literals)
+			if n_props == 3 {
+				a0 := p0.name_atom
+				a1 := p1.name_atom
+				a2 := p2.name_atom
+				if a0 != mem.empty_atom_id && a1 != mem.empty_atom_id && a2 != mem.empty_atom_id
+					&& a0 != a1 && a0 != a2 && a1 != a2 {
+					mut b3 := PropBuf3{
+						p0: p0
+						p1: p1
+						p2: p2
+					}
+					return c.create_anonymous_object_type(ptr_view(unsafe { &b3.p0 }, 3),
+						empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+						empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+				}
+				return c.finish_small_obj_3(p0, p1, p2)
+			}
+			p3 := c.check_simple_obj_prop(prop_nodes[3], eff_contextual, preserve_literals)
+			a0 := p0.name_atom
+			a1 := p1.name_atom
+			a2 := p2.name_atom
+			a3 := p3.name_atom
+			if a0 != mem.empty_atom_id && a1 != mem.empty_atom_id && a2 != mem.empty_atom_id
+				&& a3 != mem.empty_atom_id && a0 != a1 && a0 != a2 && a0 != a3 && a1 != a2
+				&& a1 != a3 && a2 != a3 {
+				mut b4 := PropBuf4{
+					p0: p0
+					p1: p1
+					p2: p2
+					p3: p3
+				}
+				return c.create_anonymous_object_type(ptr_view(unsafe { &b4.p0 }, 4),
+					empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+					empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+			}
+			return c.finish_small_obj_4(p0, p1, p2, p3)
+		}
+	} else if n_props <= 8 {
+		mut all_simple := true
 		for p in prop_nodes {
 			pk := c.sf.kind(p)
-			if pk == .property_assignment {
-				name_node := c.sf.tree.name_of(p)
-				init := c.sf.tree.initializer_of(p)
-				natom := c.resolve_object_prop_name_atom(name_node)
-				mut ctx_prop := mem.nil_type_id
-				if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-					ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
-						natom)
-				}
-				val_ty := c.check_expression_with_contextual_type(init, ctx_prop)
-				eff_ty := if ctx_prop != mem.nil_type_id || preserve_literals {
-					c.store.get_regular_type_of_literal_type(val_ty)
-				} else {
-					c.get_widened_type(val_ty)
-				}
-				if natom != mem.empty_atom_id {
-					pi := make_simple_prop(natom, nil_global_symbol_id, eff_ty, 0, c.sf.file_id,
-						p)
-					mut replaced := false
-					for si in 0 .. s_n {
-						if s_props[si].name_atom == natom {
-							s_props[si] = pi
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						s_props[s_n] = pi
-						s_n++
-					}
-				}
-			} else {
-				name_node := c.sf.tree.name_of(p)
-				mut natom := c.sf.tree.identifier_atom(name_node)
-				if natom == mem.empty_atom_id {
-					natom = c.intern_atom(c.sf.tree.identifier_text(name_node))
-				}
-				val_ty := c.check_identifier(name_node)
-				eff_ty := c.get_widened_type(val_ty)
-				pi := make_simple_prop(natom, nil_global_symbol_id, eff_ty, 0, c.sf.file_id,
-					p)
-				mut replaced := false
-				for si in 0 .. s_n {
-					if s_props[si].name_atom == natom {
-						s_props[si] = pi
-						replaced = true
-						break
-					}
-				}
-				if !replaced {
-					s_props[s_n] = pi
-					s_n++
-				}
+			if pk != .property_assignment && pk != .shorthand_property_assignment {
+				all_simple = false
+				break
 			}
 		}
-		return c.create_anonymous_object_type(ptr_view(unsafe { &s_props[0] }, s_n),
-			empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
-			empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+		if all_simple {
+			return c.check_object_literal_small8(prop_nodes, eff_contextual, preserve_literals)
+		}
 	}
+	return c.check_object_literal_complex(prop_nodes, contextual, eff_contextual, preserve_literals)
+}
+
+@[noinline]
+fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, contextual mem.TypeId, eff_contextual mem.TypeId, preserve_literals bool) mem.TypeId {
 	mut props := []PropertyInfo{cap: prop_nodes.len}
 	mut prop_idx := mem.FlatMapU32{}
 	mut prop_idx_active := false
@@ -1941,10 +2110,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 													non_undef := c.remove_undefined_from_type(eff_mp.prop_type)
 													merged_ty := if non_undef != mem.nil_type_id
 														&& (c.store.flags(non_undef) & tf_never) == 0 {
-														c.get_union_type([
-															vp[pi_k].prop_type,
-															non_undef,
-														])
+														c.get_union_type_2(vp[pi_k].prop_type,
+															non_undef)
 													} else {
 														vp[pi_k].prop_type
 													}
@@ -1976,10 +2143,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 											non_undef := c.remove_undefined_from_type(mp.prop_type)
 											merged_ty := if non_undef != mem.nil_type_id
 												&& (c.store.flags(non_undef) & tf_never) == 0 {
-												c.get_union_type([
-													props[prev_i].prop_type,
-													non_undef,
-												])
+												c.get_union_type_2(props[prev_i].prop_type,
+													non_undef)
 											} else {
 												props[prev_i].prop_type
 											}
@@ -2015,7 +2180,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 											non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
 											merged_ty := if non_undef != mem.nil_type_id
 												&& (c.store.flags(non_undef) & tf_never) == 0 {
-												c.get_union_type([vp[pi_k].prop_type, non_undef])
+												c.get_union_type_2(vp[pi_k].prop_type,
+													non_undef)
 											} else {
 												vp[pi_k].prop_type
 											}
@@ -2058,7 +2224,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 									non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
 									merged_ty := if non_undef != mem.nil_type_id
 										&& (c.store.flags(non_undef) & tf_never) == 0 {
-										c.get_union_type([props[prev_i].prop_type, non_undef])
+										c.get_union_type_2(props[prev_i].prop_type,
+											non_undef)
 									} else {
 										props[prev_i].prop_type
 									}
@@ -7207,12 +7374,19 @@ fn (mut c Checker) get_property_of_type_ex(ty mem.TypeId, atom mem.AtomId, this_
 	}
 	f := c.store.flags(ty)
 	d_head := c.store.get(ty)
-	if d_head.kind == .type_reference && (c.is_deferred_cond_or_indexed_alias(d_head.type0)
-		|| ((c.store.get(d_head.type0).object_flags & of_alias_target) != 0
-			&& !c.type_has_actual_type_parameter(ty))) {
+	if d_head.kind == .type_reference && d_head.type0 != mem.nil_type_id
+		&& (c.is_deferred_cond_or_indexed_alias(d_head.type0)
+			|| ((c.store.get(d_head.type0).object_flags & of_alias_target) != 0
+				&& (!c.type_has_actual_type_parameter(ty)
+					|| (c.store.flags(c.get_declared_type_of_symbol(c.store.get(d_head.type0).symbol)) & (tf_intersection | tf_union)) != 0)))
+		&& !c.resolving_members.contains(u64(ty)) {
+		c.resolving_members.set(u64(ty), 1)
 		expanded := c.expand_deferred_alias_type_ref(ty)
+		c.resolving_members.delete(u64(ty))
 		if expanded != mem.nil_type_id && expanded != ty {
-			return c.get_property_of_type(expanded, atom)
+			if p := c.get_property_of_type_ex(expanded, atom, this_target) {
+				return p
+			}
 		}
 	}
 	if (f & tf_primitive) != 0 {

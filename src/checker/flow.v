@@ -2543,14 +2543,18 @@ fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
 		}
 		break
 	}
-	return cur
+	return if cur != ty_in && (c.store.flags(cur) & (tf_union | tf_never)) != 0 {
+		cur
+	} else {
+		ty_in
+	}
 }
 
 fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_name string, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
 	mut ty := ty_in
 	if (c.store.flags(ty) & tf_union) == 0 && c.store.kind(ty) in [.type_reference, .conditional] {
 		exp := c.resolve_flow_expandable_union(ty)
-		if exp != mem.nil_type_id && exp != ty {
+		if exp != mem.nil_type_id && exp != ty && (c.store.flags(exp) & tf_union) != 0 {
 			ty = exp
 		}
 	}
@@ -2587,7 +2591,7 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 		return ty
 	}
 	if (c.store.flags(ty) & tf_union) == 0 {
-		return ty
+		return ty_in
 	}
 	atom := c.intern_atom(prop_name)
 	td := c.store.get(ty)
@@ -2607,9 +2611,22 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 		}
 	}
 	if kept.len == 0 {
+		unsafe {
+			kept.free()
+		}
 		return c.store.never_type
 	}
-	return c.get_union_type(kept)
+	if kept.len == int(td.scalar1) {
+		unsafe {
+			kept.free()
+		}
+		return ty_in
+	}
+	res := c.get_union_type(kept)
+	unsafe {
+		kept.free()
+	}
+	return res
 }
 
 fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_name string, assume_true bool) mem.TypeId {
