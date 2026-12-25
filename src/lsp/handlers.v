@@ -18,7 +18,7 @@ pub mut:
 pub fn new_lsp_server(tr Transport, base_fs fs.VFS, current_dir string, lib_dir string) &LspServer {
 	return &LspServer{
 		transport: tr
-		manager: new_snapshot_manager(base_fs, current_dir, lib_dir)
+		manager:   new_snapshot_manager(base_fs, current_dir, lib_dir)
 	}
 }
 
@@ -282,7 +282,7 @@ fn (mut s LspServer) handle_request(msg RpcMessage) {
 			} else {
 				LspRange{
 					start: LspPosition{0, 0}
-					end: LspPosition{1000000, 0}
+					end:   LspPosition{1000000, 0}
 				}
 			}
 			path := uri_to_path(uri)
@@ -385,7 +385,8 @@ fn (mut s LspServer) handle_initialize(params tsmod.JsonValue) string {
 		JsonField{'hoverProvider', 'true'},
 		JsonField{'completionProvider', json_obj([
 			JsonField{'resolveProvider', 'true'},
-			JsonField{'triggerCharacters', json_arr([json_str('.'), json_str('"'), json_str("'"), json_str('`'), json_str('/'), json_str('@'), json_str('<'), json_str('#')])},
+			JsonField{'triggerCharacters', json_arr([json_str('.'), json_str('"'), json_str("'"),
+				json_str('`'), json_str('/'), json_str('@'), json_str('<'), json_str('#')])},
 		])},
 		JsonField{'signatureHelpProvider', json_obj([
 			JsonField{'triggerCharacters', json_arr([json_str('('), json_str(','), json_str('<')])},
@@ -397,7 +398,8 @@ fn (mut s LspServer) handle_initialize(params tsmod.JsonValue) string {
 		JsonField{'documentSymbolProvider', 'true'},
 		JsonField{'workspaceSymbolProvider', 'true'},
 		JsonField{'codeActionProvider', json_obj([
-			JsonField{'codeActionKinds', json_arr([json_str('quickfix'), json_str('source.organizeImports'), json_str('source.fixAll')])},
+			JsonField{'codeActionKinds', json_arr([json_str('quickfix'),
+				json_str('source.organizeImports'), json_str('source.fixAll')])},
 		])},
 		JsonField{'renameProvider', json_obj([
 			JsonField{'prepareProvider', 'true'},

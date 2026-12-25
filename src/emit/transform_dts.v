@@ -293,10 +293,8 @@ fn collect_all_expr_identifiers(ctx &EmitContext, node mem.NodeId, mut used map[
 		collect_all_expr_identifiers(ctx, ctx.get_node_field_row(node, &ast.slot_left), mut used)
 		return
 	}
-	tree, raw := ctx.tree_for_node(node)
-	if isnil(tree) {
-		return
-	}
+	tree := ctx.tree_for_node(node) or { return }
+	raw := raw_node_id(node)
 	cls := tree.class(raw)
 	mut walk := ast.class_walk[cls]
 	if walk == 0 {
@@ -376,10 +374,8 @@ fn collect_dts_referenced_names(ctx &EmitContext, node mem.NodeId, mut used map[
 		}
 		else {}
 	}
-	tree, raw := ctx.tree_for_node(node)
-	if isnil(tree) {
-		return
-	}
+	tree := ctx.tree_for_node(node) or { return }
+	raw := raw_node_id(node)
 	cls := tree.class(raw)
 	mut walk := ast.class_walk[cls]
 	if walk == 0 {

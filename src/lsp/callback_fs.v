@@ -4,8 +4,8 @@ import fs
 import module as tsmod
 import sync
 
-pub const valid_callback_names = ['readFile', 'fileExists', 'directoryExists',
-	'getAccessibleEntries', 'realpath', 'writeFile']
+pub const valid_callback_names = ['readFile', 'fileExists', 'directoryExists', 'getAccessibleEntries',
+	'realpath', 'writeFile']
 
 pub fn is_valid_callback_name(name string) bool {
 	return name in valid_callback_names
@@ -15,10 +15,10 @@ pub type RpcCallFn = fn (method string, params_json string) !string
 
 pub struct CallbackFS {
 mut:
-	base      fs.VFS
-	enabled   map[string]bool
-	call_fn   RpcCallFn = unsafe { nil }
-	mu        sync.Mutex
+	base    fs.VFS
+	enabled map[string]bool
+	call_fn RpcCallFn = unsafe { nil }
+	mu      sync.Mutex
 }
 
 pub fn new_callback_fs(base fs.VFS, callbacks []string) !&CallbackFS {
@@ -34,7 +34,7 @@ pub fn new_callback_fs(base fs.VFS, callbacks []string) !&CallbackFS {
 		enabled[trimmed] = true
 	}
 	return &CallbackFS{
-		base: base
+		base:    base
 		enabled: enabled
 	}
 }
@@ -135,7 +135,7 @@ pub fn (mut c CallbackFS) get_accessible_entries(path string) fs.AccessibleEntri
 					}
 				}
 				return fs.AccessibleEntries{
-					files: files
+					files:       files
 					directories: dirs
 				}
 			}
@@ -179,9 +179,9 @@ pub fn (c &CallbackFS) stat(path string) fs.FileStat {
 		if c.file_exists(path) {
 			sz := if txt := c.read_file(path) { u64(txt.len) } else { u64(0) }
 			return fs.FileStat{
-				exists: true
+				exists:  true
 				is_file: true
-				size: sz
+				size:    sz
 			}
 		}
 		if c.directory_exists(path) {

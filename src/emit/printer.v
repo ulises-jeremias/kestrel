@@ -520,6 +520,7 @@ fn (mut p Printer) emit_source_file(sf_node mem.NodeId) {
 
 // ── Core Recursive AST Printer ────────────────────────────────────────────────
 
+// emit_node prints a single AST node with its leading/trailing comments and source map hooks.
 pub fn (mut p Printer) emit_node(node mem.NodeId) {
 	if node == mem.nil_node_id {
 		return

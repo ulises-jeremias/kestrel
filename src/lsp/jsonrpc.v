@@ -122,8 +122,8 @@ pub fn parse_rpc_message(raw_text string) !RpcMessage {
 			.number_kind {
 				id = RpcId{
 					present: true
-					is_num: true
-					num: i64(id_val.num_val)
+					is_num:  true
+					num:     i64(id_val.num_val)
 				}
 			}
 			.string_kind {
@@ -136,12 +136,16 @@ pub fn parse_rpc_message(raw_text string) !RpcMessage {
 		}
 	}
 	method := if mv := root.get('method') { mv.as_string() } else { '' }
-	params := root.get('params') or { tsmod.JsonValue{
-		kind: .not_present
-	} }
-	result := root.get('result') or { tsmod.JsonValue{
-		kind: .not_present
-	} }
+	params := root.get('params') or {
+		tsmod.JsonValue{
+			kind: .not_present
+		}
+	}
+	result := root.get('result') or {
+		tsmod.JsonValue{
+			kind: .not_present
+		}
+	}
 	mut has_error := false
 	mut err_code := 0
 	mut err_msg := ''
@@ -157,14 +161,14 @@ pub fn parse_rpc_message(raw_text string) !RpcMessage {
 		}
 	}
 	return RpcMessage{
-		id: id
-		method: method
-		params: params
+		id:        id
+		method:    method
+		params:    params
 		has_error: has_error
-		err_code: err_code
-		err_msg: err_msg
-		result: result
-		raw_text: raw_text
+		err_code:  err_code
+		err_msg:   err_msg
+		result:    result
+		raw_text:  raw_text
 	}
 }
 

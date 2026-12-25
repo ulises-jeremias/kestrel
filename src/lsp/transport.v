@@ -115,14 +115,14 @@ mut:
 
 pub fn new_stdio_transport() &StdioTransport {
 	return &StdioTransport{
-		in_fd: 0
+		in_fd:  0
 		out_fd: 1
 	}
 }
 
 pub fn new_fd_transport(in_fd int, out_fd int) &StdioTransport {
 	return &StdioTransport{
-		in_fd: in_fd
+		in_fd:  in_fd
 		out_fd: out_fd
 	}
 }
@@ -217,7 +217,7 @@ pub fn listen_unix_pipe_transport(socket_path string) !&UnixPipeTransport {
 	conn.set_read_timeout(time.infinite)
 	return &UnixPipeTransport{
 		listener: listener
-		conn: conn
+		conn:     conn
 	}
 }
 
@@ -367,11 +367,11 @@ pub fn new_memory_duplex() (&MemoryTransport, &MemoryTransport) {
 	a_to_b := new_memory_buffer()
 	b_to_a := new_memory_buffer()
 	server := &MemoryTransport{
-		in_buf: a_to_b
+		in_buf:  a_to_b
 		out_buf: b_to_a
 	}
 	client := &MemoryTransport{
-		in_buf: b_to_a
+		in_buf:  b_to_a
 		out_buf: a_to_b
 	}
 	return server, client

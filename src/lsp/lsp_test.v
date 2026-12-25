@@ -70,11 +70,11 @@ fn test_incremental_content_changes_and_utf16_positions() {
 	edited1 := apply_content_changes(initial, [
 		ContentChangeEvent{
 			has_range: true
-			range: LspRange{
+			range:     LspRange{
 				start: LspPosition{1, 18}
-				end: LspPosition{1, 19}
+				end:   LspPosition{1, 19}
 			}
-			text: '42'
+			text:      '42'
 		},
 	], .utf16)
 	assert edited1 == 'const a = "😀";\nconst b: number = 42;\n'
@@ -83,11 +83,11 @@ fn test_incremental_content_changes_and_utf16_positions() {
 	edited2 := apply_content_changes(edited1, [
 		ContentChangeEvent{
 			has_range: true
-			range: LspRange{
+			range:     LspRange{
 				start: LspPosition{0, 11}
-				end: LspPosition{0, 13}
+				end:   LspPosition{0, 13}
 			}
-			text: 'hi'
+			text:      'hi'
 		},
 	], .utf16)
 	assert edited2 == 'const a = "hi";\nconst b: number = 42;\n'

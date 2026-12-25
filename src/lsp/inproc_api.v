@@ -183,7 +183,7 @@ pub fn (mut s ApiSession) get_references_at_position(file_path string, offset in
 	mut out := []LspLocation{cap: hits.len}
 	for h in hits {
 		out << LspLocation{
-			uri: path_to_uri(h.sf.file_name)
+			uri:   path_to_uri(h.sf.file_name)
 			range: text_range_to_lsp_range(h.sf, trimmed_node_range(h.sf, h.node), s.manager.encoding)
 		}
 	}

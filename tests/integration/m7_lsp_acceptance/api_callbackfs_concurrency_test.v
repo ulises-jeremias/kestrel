@@ -195,8 +195,9 @@ fn test_api_msgpack_and_async_jsonrpc_modes() {
 	th_mp := spawn fn [mut srv_mp, tmp] () int {
 		return lsp.run_api_with_transport(mut srv_mp, fs.new_os_fs(), lsp.ApiRunOptions{
 			current_dir: tmp
-			async_mode: false
-			callbacks: ['readFile', 'fileExists', 'directoryExists', 'getAccessibleEntries', 'realpath']
+			async_mode:  false
+			callbacks:   ['readFile', 'fileExists', 'directoryExists', 'getAccessibleEntries',
+				'realpath']
 		}) or { return 1 }
 	}()
 
@@ -273,8 +274,8 @@ fn test_api_msgpack_and_async_jsonrpc_modes() {
 	th_as := spawn fn [mut srv_as, tmp] () int {
 		return lsp.run_api_with_transport(mut srv_as, fs.new_os_fs(), lsp.ApiRunOptions{
 			current_dir: tmp
-			async_mode: true
-			callbacks: ['readFile', 'fileExists']
+			async_mode:  true
+			callbacks:   ['readFile', 'fileExists']
 		}) or { return 1 }
 	}()
 
@@ -329,7 +330,7 @@ fn test_inproc_api_session_lifecycle() {
 		api.free()
 	}
 	api.configure(tsmod.CompilerOptions{
-		strict: .ts_true
+		strict:         .ts_true
 		skip_lib_check: .ts_true
 	})
 	_ = api.open_project(fs.combine_paths(tmp, 'tsconfig.json'))
@@ -344,7 +345,7 @@ fn test_inproc_api_session_lifecycle() {
 	assert api.get_definition_at_position(app_ts, 87).any(it.uri.contains('app.ts'))
 	assert api.get_references_at_position(app_ts, 17, true).any(it.uri.contains('app.ts'))
 	assert api.get_completions_at_position_json(app_ts, lsp.LspPosition{
-		line: 1
+		line:      1
 		character: 29
 	}).contains('greet')
 	assert api.emit_file(app_ts).emitted_files.any(it.text.contains('function greet'))
@@ -363,7 +364,7 @@ fn test_inproc_api_session_lifecycle() {
 	api.close_project(fs.combine_paths(tmp, 'tsconfig.json'))
 }
 
-fn connect_unix_with_retry(sock_path string) &unix.StreamConn {
+fn connect_unix_with_retry(sock_path string) ?&unix.StreamConn {
 	for _ in 0 .. 100 {
 		if os.exists(sock_path) {
 			if c := unix.connect_stream(sock_path) {
@@ -373,7 +374,7 @@ fn connect_unix_with_retry(sock_path string) &unix.StreamConn {
 		time.sleep(20 * time.millisecond)
 	}
 	assert false, 'timed out connecting to unix pipe ${sock_path}'
-	return unsafe { nil }
+	return none
 }
 
 fn read_lsp_from_conn(mut conn unix.StreamConn) string {
@@ -420,11 +421,13 @@ fn test_pipe_unix_socket_lifecycle_lsp_and_api() {
 	th_lsp := spawn fn [tmp, lsp_sock] () int {
 		return lsp.run_lsp_pipe(lsp.LspRunOptions{
 			current_dir: tmp
-			pipe_path: lsp_sock
+			pipe_path:   lsp_sock
 		}) or { return 99 }
 	}()
 
-	mut lsp_conn := connect_unix_with_retry(lsp_sock)
+	mut lsp_conn := connect_unix_with_retry(lsp_sock) or {
+		panic('timed out connecting to unix pipe ${lsp_sock}')
+	}
 	init_body := '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":${lsp.json_str(lsp.path_to_uri(tmp))}}}'
 	lsp_conn.write('Content-Length: ${init_body.len}\r\n\r\n${init_body}'.bytes()) or { panic(err) }
 	init_reply := read_lsp_from_conn(mut lsp_conn)
@@ -451,11 +454,13 @@ fn test_pipe_unix_socket_lifecycle_lsp_and_api() {
 	th_api := spawn fn [tmp, api_sock] () int {
 		return lsp.run_api_pipe(lsp.ApiRunOptions{
 			current_dir: tmp
-			pipe_path: api_sock
+			pipe_path:   api_sock
 		}) or { return 99 }
 	}()
 
-	mut api_conn := connect_unix_with_retry(api_sock)
+	mut api_conn := connect_unix_with_retry(api_sock) or {
+		panic('timed out connecting to unix pipe ${api_sock}')
+	}
 	req := lsp.encode_msgpack_tuple(.request, 'ping', ''.bytes())
 	api_conn.write(req) or { panic(err) }
 	mut buf := []u8{len: 256}
@@ -475,11 +480,11 @@ fn snapshot_reader_worker(mut mgr lsp.SnapshotManager, file_path string, loops i
 			_ = snap.ensure_file_checked(fidx)
 			_ = snap.get_file_diagnostics(file_path)
 			_ = lsp.provide_hover_json(mut snap, file_path, lsp.LspPosition{
-				line: 0
+				line:      0
 				character: 14
 			}, .utf16)
 			_ = lsp.provide_completions_json(mut snap, file_path, lsp.LspPosition{
-				line: 1
+				line:      1
 				character: 25
 			}, .utf16)
 			ok_reads++
@@ -535,17 +540,17 @@ fn test_snapshot_manager_55_edits_and_concurrent_reads_race() {
 			_ = mgr.change_document(doc_uri, ver, [
 				lsp.ContentChangeEvent{
 					has_range: true
-					range: lsp.LspRange{
+					range:     lsp.LspRange{
 						start: lsp.LspPosition{
-							line: 1
+							line:      1
 							character: 18
 						}
-						end: lsp.LspPosition{
-							line: 1
+						end:   lsp.LspPosition{
+							line:      1
 							character: 24
 						}
 					}
-					text: 'number'
+					text:      'number'
 				},
 			])
 			mut s := mgr.acquire_snapshot(doc_path)

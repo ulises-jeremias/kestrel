@@ -74,10 +74,8 @@ pub fn visit_each_child(mut ctx EmitContext, node mem.NodeId, visit_fn NodeVisit
 	if node == mem.nil_node_id {
 		return mem.nil_node_id
 	}
-	tree, raw := ctx.tree_for_node(node)
-	if isnil(tree) {
-		return node
-	}
+	tree := ctx.tree_for_node(node) or { return node }
+	raw := raw_node_id(node)
 	cls := tree.class(raw)
 	mut walk := ast.class_walk[cls]
 	if walk == 0 {
@@ -126,6 +124,7 @@ pub fn visit_each_child(mut ctx EmitContext, node mem.NodeId, visit_fn NodeVisit
 
 // ── Shared Transformer Helpers ────────────────────────────────────────────────
 
+// strip_modifiers removes all modifiers matching `remove_mask` from `mods`.
 pub fn strip_modifiers(mut ctx EmitContext, mods mem.NodeListId, remove_mask ast.ModifierFlags) mem.NodeListId {
 	if mods <= mem.empty_node_list_id {
 		return mods
@@ -219,10 +218,8 @@ pub fn make_modifiers_from_flags(mut f EmitNodeFactory, flags ast.ModifierFlags)
 
 // clone_node_with_new_modifiers implements the emit clone node with new modifiers operation.
 pub fn clone_node_with_new_modifiers(mut ctx EmitContext, node mem.NodeId, new_mods mem.NodeListId) mem.NodeId {
-	tree, raw := ctx.tree_for_node(node)
-	if isnil(tree) {
-		return node
-	}
+	tree := ctx.tree_for_node(node) or { return node }
+	raw := raw_node_id(node)
 	cls := tree.class(raw)
 	mod_slot := int(ast.slot_modifiers[cls])
 	if mod_slot < 0 {
@@ -244,10 +241,8 @@ pub fn clone_node_with_new_modifiers(mut ctx EmitContext, node mem.NodeId, new_m
 
 // clone_node_setting_slot implements the emit clone node setting slot operation.
 pub fn clone_node_setting_slot(mut ctx EmitContext, node mem.NodeId, slot_row []i8, new_val u32) mem.NodeId {
-	tree, raw := ctx.tree_for_node(node)
-	if isnil(tree) {
-		return node
-	}
+	tree := ctx.tree_for_node(node) or { return node }
+	raw := raw_node_id(node)
 	cls := tree.class(raw)
 	target_slot := int(slot_row[cls])
 	if target_slot < 0 {
@@ -269,10 +264,8 @@ pub fn clone_node_setting_slot(mut ctx EmitContext, node mem.NodeId, slot_row []
 
 // clone_node_setting_slot_row implements the emit clone node setting slot row operation.
 pub fn clone_node_setting_slot_row(mut ctx EmitContext, node mem.NodeId, slot_row &[113]i8, new_val u32) mem.NodeId {
-	tree, raw := ctx.tree_for_node(node)
-	if isnil(tree) {
-		return node
-	}
+	tree := ctx.tree_for_node(node) or { return node }
+	raw := raw_node_id(node)
 	cls := tree.class(raw)
 	target_slot := int(unsafe { slot_row[cls] })
 	if target_slot < 0 {
@@ -294,6 +287,7 @@ pub fn clone_node_setting_slot_row(mut ctx EmitContext, node mem.NodeId, slot_ro
 
 // ── Top-level Transformer Pipelines ───────────────────────────────────────────
 
+// run_script_transformers runs the JS/JSX/ES/module transformer pipeline on `root`.
 pub fn run_script_transformers(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver, mut opts TransformOptions) mem.NodeId {
 	if root == mem.nil_node_id {
 		return root
