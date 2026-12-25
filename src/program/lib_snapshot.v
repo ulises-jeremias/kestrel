@@ -476,7 +476,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 					read_file_exact_fast(file_name, st_size) or { return none }
 				}
 				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex_buf(scratch, file_name,
-					path, text, atoms, file_id, skip_flows, list_only, mut dyn_remap_buf) or {
+					path, text, atoms, file_id, want_hash, skip_flows, list_only, mut dyn_remap_buf) or {
 					return none
 				}
 				chash := if want_hash {
@@ -521,7 +521,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 					}
 				}
 				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex_buf(view_bytes, file_name,
-					path, text, atoms, file_id, skip_flows, list_only, mut dyn_remap_buf) or {
+					path, text, atoms, file_id, want_hash, skip_flows, list_only, mut dyn_remap_buf) or {
 					unsafe {
 						C.munmap(mptr, uint(ksz))
 					}
@@ -1809,11 +1809,11 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 		}
 	}
 	return instantiate_klib_v6_direct_ex_buf(data, file_name, path, text, atoms, file_id,
-		skip_flows, false, mut dyn_remap_buf)
+		true, skip_flows, false, mut dyn_remap_buf)
 }
 
 @[direct_array_access]
-fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string) {
+fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string) {
 	mut r := BinReader{
 		data: data
 	}
@@ -1839,8 +1839,13 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	_ = r.u64()! // hash0
 	_ = r.u64()! // hash1
 	snap_pre := r.u32()!
-	content_hash := r.read_str()!
-	_ = r.read_str()! // lib_name
+	content_hash := if want_hash {
+		r.read_str()!
+	} else {
+		r.skip_str()!
+		''
+	}
+	r.skip_str()! // lib_name
 
 	// Direct zero-copy view into mmap dynamic atom string blob + precomputed hashes
 	str_count := int(r.u32()!)
@@ -2689,7 +2694,7 @@ fn (mut r BinReader) read_str() !string {
 	unsafe {
 		buf := malloc_noscan(n + 1)
 		src := &r.data[r.pos]
-		if n <= 16 {
+		if n <= 24 {
 			for i in 0 .. n {
 				buf[i] = src[i]
 			}
@@ -2739,7 +2744,15 @@ fn (mut r BinReader) u32_arr() ![]u32 {
 	r.need(n * 4)!
 	ptr := unsafe { malloc_noscan(n * 4) }
 	unsafe {
-		C.memcpy(ptr, &r.data[r.pos], uint(n) * 4)
+		if n <= 4 {
+			dst := &u32(ptr)
+			src := &u32(&r.data[r.pos])
+			for i in 0 .. n {
+				dst[i] = src[i]
+			}
+		} else {
+			C.memcpy(ptr, &r.data[r.pos], uint(n) * 4)
+		}
 	}
 	r.pos += n * 4
 	arr := unsafe {
@@ -2764,7 +2777,15 @@ fn (mut r BinReader) i32_arr() ![]i32 {
 	r.need(n * 4)!
 	ptr := unsafe { malloc_noscan(n * 4) }
 	unsafe {
-		C.memcpy(ptr, &r.data[r.pos], uint(n) * 4)
+		if n <= 4 {
+			dst := &i32(ptr)
+			src := &i32(&r.data[r.pos])
+			for i in 0 .. n {
+				dst[i] = src[i]
+			}
+		} else {
+			C.memcpy(ptr, &r.data[r.pos], uint(n) * 4)
+		}
 	}
 	r.pos += n * 4
 	arr := unsafe {
