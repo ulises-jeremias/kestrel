@@ -19,13 +19,22 @@ pub fn (mut c Checker) get_resolved_type_symbol(node mem.NodeId, leaf_meaning bi
 		binder.sym_namespace | binder.sym_alias)
 }
 
+@[inline]
+fn (c &Checker) current_global_id(local_sym mem.SymbolId) GlobalSymbolId {
+	if c.file_idx >= 0 && c.file_idx < c.env.files.len && c.env.files[c.file_idx] == c.sf {
+		return c.env.get_global_by_idx(c.file_idx, local_sym)
+	}
+	return c.env.get_global_id(c.sf.file_id, local_sym)
+}
+
+@[direct_array_access]
 fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
 	if node == mem.nil_node_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
 	lsym := c.bf.symbol_of(node)
 	if lsym != mem.nil_symbol_id {
-		gid := c.env.get_global_id(c.sf.file_id, lsym)
+		gid := c.current_global_id(lsym)
 		if gid != nil_global_symbol_id {
 			gflags := c.env.symbol_flags(gid)
 			if (gflags & leaf_meaning) != 0 {
@@ -180,7 +189,7 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 	}
 	local_sym := c.cur_nr.resolve_atom(location, atom, meaning)
 	if local_sym != mem.nil_symbol_id {
-		gid := c.env.get_global_id(c.sf.file_id, local_sym)
+		gid := c.current_global_id(local_sym)
 		if gid != nil_global_symbol_id {
 			if (c.env.symbol_flags(gid) & binder.sym_alias) != 0
 				&& (meaning & ~binder.sym_alias) != 0 {
@@ -5398,7 +5407,8 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 	if (tv_bits & 1) != 0 && (tv_bits & 2) == 0 {
 		return ty
 	}
-	if d0.kind == .interface && (d0.object_flags & of_anonymous) == 0 {
+	if d0.kind == .interface && (d0.object_flags & of_anonymous) == 0
+		&& c.interface_is_top_level(d0.symbol) {
 		c.store.set_tp_var_bits(ty, 1)
 		return ty
 	}
@@ -8151,6 +8161,10 @@ fn (mut c Checker) type_has_any_vars_worker(ty mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 10 {
 		return false
 	}
+	tv_bits := c.store.get_tp_var_bits(ty)
+	if (tv_bits & 4) != 0 {
+		return (tv_bits & 8) != 0
+	}
 	d := c.store.get(ty)
 	if (d.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution | tf_index | tf_template_literal | tf_string_mapping)) != 0 {
 		return true
@@ -8183,7 +8197,8 @@ fn (mut c Checker) type_has_any_vars_worker(ty mem.TypeId, depth int) bool {
 		return false
 	}
 	if (d.flags & tf_object) != 0 {
-		if (d.object_flags & of_anonymous) == 0 && d.kind == .interface {
+		if (d.object_flags & of_anonymous) == 0 && d.kind == .interface
+			&& c.interface_is_top_level(d.symbol) {
 			return false
 		}
 		if d.kind == .object && d.symbol != nil_global_symbol_id
@@ -8289,6 +8304,18 @@ fn (mut c Checker) type_has_any_vars_worker(ty mem.TypeId, depth int) bool {
 	return false
 }
 
+@[inline]
+fn (c &Checker) interface_is_top_level(sym_id GlobalSymbolId) bool {
+	if sym_id == nil_global_symbol_id {
+		return true
+	}
+	sym := c.env.get_symbol_compact(sym_id)
+	if sym.is_builtin || sym.parent == nil_global_symbol_id || sym.parent == sym_id {
+		return true
+	}
+	return (c.env.symbol_flags(sym.parent) & (binder.sym_value_module | binder.sym_namespace_module)) != 0
+}
+
 fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	bits := c.store.get_tp_var_bits(ty)
 	if (bits & 1) != 0 {
@@ -8296,7 +8323,8 @@ fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	}
 	d := c.store.get(ty)
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
-		|| (d.kind == .interface && (d.object_flags & of_anonymous) == 0) {
+		|| (d.kind == .interface && (d.object_flags & of_anonymous) == 0
+			&& c.interface_is_top_level(d.symbol)) {
 		c.store.set_tp_var_bits(ty, 1)
 		return false
 	}
@@ -8324,6 +8352,15 @@ fn (mut c Checker) type_has_free_vars_worker(ty mem.TypeId, bound_tps []mem.Type
 	}
 	if depth > 16 {
 		return true
+	}
+	tv_bits := c.store.get_tp_var_bits(ty)
+	if (tv_bits & 1) != 0 {
+		if (tv_bits & 2) == 0 {
+			return false
+		}
+		if bound_tps.len == 0 {
+			return true
+		}
 	}
 	d := c.store.get(ty)
 	if d.kind == .type_parameter {
@@ -8392,7 +8429,8 @@ fn (mut c Checker) type_has_free_vars_worker(ty mem.TypeId, bound_tps []mem.Type
 		return false
 	}
 	if (d.flags & tf_object) != 0 {
-		if (d.object_flags & of_anonymous) == 0 && d.kind == .interface {
+		if (d.object_flags & of_anonymous) == 0 && d.kind == .interface
+			&& c.interface_is_top_level(d.symbol) {
 			return false
 		}
 		if d.kind == .object && d.symbol != nil_global_symbol_id
@@ -8476,12 +8514,35 @@ fn (mut c Checker) sig_has_free_vars(sid mem.SignatureId, bound_tps []mem.TypeId
 				return true
 			}
 		}
-		mut next_b := []mem.TypeId{cap: bound_tps.len + int(sig.type_params_len)}
-		for bt in bound_tps {
-			next_b << bt
+		total_b := bound_tps.len + int(sig.type_params_len)
+		mut stack_b := [16]mem.TypeId{}
+		mut heap_b := if total_b > 16 {
+			[]mem.TypeId{cap: total_b}
+		} else {
+			empty_view[mem.TypeId]()
 		}
-		for ti in 0 .. sig.type_params_len {
-			next_b << c.store.type_list_at(sig.type_params_start + ti)
+		mut bn := 0
+		if total_b <= 16 {
+			for bt in bound_tps {
+				stack_b[bn] = bt
+				bn++
+			}
+			for ti in 0 .. sig.type_params_len {
+				stack_b[bn] = c.store.type_list_at(sig.type_params_start + ti)
+				bn++
+			}
+		} else {
+			for bt in bound_tps {
+				heap_b << bt
+			}
+			for ti in 0 .. sig.type_params_len {
+				heap_b << c.store.type_list_at(sig.type_params_start + ti)
+			}
+		}
+		next_b := if total_b <= 16 {
+			ptr_view(unsafe { &stack_b[0] }, bn)
+		} else {
+			heap_b
 		}
 		mut found_fv := false
 		sthis := c.get_sig_this_type(sid)
@@ -8508,8 +8569,10 @@ fn (mut c Checker) sig_has_free_vars(sid mem.SignatureId, bound_tps []mem.TypeId
 			sret := c.get_sig_ret_type(sid)
 			found_fv = c.type_has_free_vars_worker(sret, next_b, depth + 1)
 		}
-		unsafe {
-			next_b.free()
+		if total_b > 16 {
+			unsafe {
+				heap_b.free()
+			}
 		}
 		return found_fv
 	}
@@ -8536,6 +8599,10 @@ fn (mut c Checker) sig_has_free_vars(sid mem.SignatureId, bound_tps []mem.TypeId
 
 fn (mut c Checker) type_has_free_vars_with_mapper(ty mem.TypeId, m1 MapperId, m2 MapperId, bound_tps []mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 10 {
+		return false
+	}
+	tv_bits := c.store.get_tp_var_bits(ty)
+	if (tv_bits & 1) != 0 && (tv_bits & 2) == 0 {
 		return false
 	}
 	d := c.store.get(ty)
@@ -8613,7 +8680,8 @@ fn (mut c Checker) type_has_free_vars_with_mapper(ty mem.TypeId, m1 MapperId, m2
 		return false
 	}
 	if (d.flags & tf_object) != 0 {
-		if (d.object_flags & of_anonymous) == 0 && d.kind == .interface {
+		if (d.object_flags & of_anonymous) == 0 && d.kind == .interface
+			&& c.interface_is_top_level(d.symbol) {
 			return false
 		}
 		if d.kind == .object && d.symbol != nil_global_symbol_id
@@ -8670,12 +8738,35 @@ fn (mut c Checker) sig_has_free_vars_with_mapper(sid mem.SignatureId, m1 MapperI
 				return true
 			}
 		}
-		mut next_b := []mem.TypeId{cap: bound_tps.len + int(sig.type_params_len)}
-		for bt in bound_tps {
-			next_b << bt
+		total_b := bound_tps.len + int(sig.type_params_len)
+		mut stack_b := [16]mem.TypeId{}
+		mut heap_b := if total_b > 16 {
+			[]mem.TypeId{cap: total_b}
+		} else {
+			empty_view[mem.TypeId]()
 		}
-		for ti in 0 .. sig.type_params_len {
-			next_b << c.store.type_list_at(sig.type_params_start + ti)
+		mut bn := 0
+		if total_b <= 16 {
+			for bt in bound_tps {
+				stack_b[bn] = bt
+				bn++
+			}
+			for ti in 0 .. sig.type_params_len {
+				stack_b[bn] = c.store.type_list_at(sig.type_params_start + ti)
+				bn++
+			}
+		} else {
+			for bt in bound_tps {
+				heap_b << bt
+			}
+			for ti in 0 .. sig.type_params_len {
+				heap_b << c.store.type_list_at(sig.type_params_start + ti)
+			}
+		}
+		next_b := if total_b <= 16 {
+			ptr_view(unsafe { &stack_b[0] }, bn)
+		} else {
+			heap_b
 		}
 		mut found_fv := false
 		sthis := c.get_sig_this_type(sid)
@@ -8704,8 +8795,10 @@ fn (mut c Checker) sig_has_free_vars_with_mapper(sid mem.SignatureId, m1 MapperI
 			sret := c.get_sig_ret_type(sid)
 			found_fv = c.type_has_free_vars_with_mapper(sret, m1, m2, next_b, depth + 1)
 		}
-		unsafe {
-			next_b.free()
+		if total_b > 16 {
+			unsafe {
+				heap_b.free()
+			}
 		}
 		return found_fv
 	}

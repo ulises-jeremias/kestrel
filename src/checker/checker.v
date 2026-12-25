@@ -1039,27 +1039,47 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	c.rules.reset_for_file()
 	if prev_checking < 0 && c.flow_depth == 0 {
 		c.ts2589_nil_count = 0
+		big_fr := c.flow_ref_cache.count() > 8192
 		c.flow_ref_cache.clear()
-		c.flow_assign_cache.clear()
-		c.flow_state_map.clear()
-		c.flow_state_entries.clear()
-		c.resolved_call_sigs.clear()
-		c.active_call_exprs.clear()
-		if c.instantiation_cache.count() > 524288 {
-			c.instantiation_cache.clear()
+		if big_fr {
+			c.flow_ref_cache.shrink_to_fit()
 		}
-		if c.sig_inst_cache.count() > 262144 {
+		big_fa := c.flow_assign_cache.count() > 8192
+		c.flow_assign_cache.clear()
+		if big_fa {
+			c.flow_assign_cache.shrink_to_fit()
+		}
+		big_fs := c.flow_state_map.count() > 4096
+		c.flow_state_map.clear()
+		if big_fs {
+			c.flow_state_map.shrink_to_fit()
+		}
+		c.flow_state_entries.clear()
+		big_rc := c.resolved_call_sigs.count() > 8192
+		c.resolved_call_sigs.clear()
+		if big_rc {
+			c.resolved_call_sigs.shrink_to_fit()
+		}
+		c.active_call_exprs.clear()
+		if c.instantiation_cache.count() > 131072 {
+			c.instantiation_cache.clear()
+			c.instantiation_cache.shrink_to_fit()
+		}
+		if c.sig_inst_cache.count() > 65536 {
 			c.sig_inst_cache.clear()
+			c.sig_inst_cache.shrink_to_fit()
 		}
 		if c.store.shared {
+			if c.lazy_props.len > 32768 {
+				c.lazy_props.clear()
+				c.lazy_prop_map.clear()
+				c.lazy_prop_map.shrink_to_fit()
+			}
+		} else {
 			if c.lazy_props.len > 65536 {
 				c.lazy_props.clear()
 				c.lazy_prop_map.clear()
-			}
-		} else {
-			if c.lazy_props.len > 131072 {
-				c.lazy_props.clear()
-				c.lazy_prop_map.clear()
+				c.lazy_prop_map.shrink_to_fit()
 			}
 		}
 	}

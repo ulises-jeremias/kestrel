@@ -76,7 +76,14 @@ fn (mut s PageSlab[T]) ensure_page_locked(p_idx int) {
 	if cur_count > p_idx {
 		return
 	}
-	target_count := if s.shared { p_idx + 8 } else { p_idx + 1 }
+	step := if !s.shared || p_idx < 4 {
+		1
+	} else if p_idx < 16 {
+		2
+	} else {
+		4
+	}
+	target_count := p_idx + step
 	for cur_count < target_count {
 		np := mem.alloc_noscan_item[SlabPage[T]]()
 		idx := cur_count
@@ -175,6 +182,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 	if s.shared {
 		new_len := stdatomic.add_u64(&s.len, count)
 		start := u32(new_len - u64(n))
+		p0 := int(start >> slab_page_shift)
 		last_p := int((start + n - 1) >> slab_page_shift)
 		if u64(last_p) >= stdatomic.load_u64(&s.page_count) {
 			s.mu.lock()
@@ -182,6 +190,16 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			s.mu.unlock()
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
+		if count <= 8 && p0 == last_p {
+			l0 := int(start & slab_page_mask)
+			pg := unsafe { &SlabPage[T](dir[p0]) }
+			for i in 0 .. count {
+				unsafe {
+					pg.items[l0 + i] = ptr[i]
+				}
+			}
+			return start, n
+		}
 		mut rem := count
 		mut done := 0
 		mut cur := start
@@ -191,8 +209,16 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			unsafe {
-				C.memcpy(&pg.items[l_idx], &T(ptr) + done, uint(chunk) * sizeof(T))
+			if uint(chunk) * sizeof(T) <= 128 {
+				for i in 0 .. chunk {
+					unsafe {
+						pg.items[l_idx + i] = ptr[done + i]
+					}
+				}
+			} else {
+				unsafe {
+					C.memcpy(&pg.items[l_idx], &T(ptr) + done, uint(chunk) * sizeof(T))
+				}
 			}
 			cur += u32(chunk)
 			done += chunk
@@ -201,8 +227,20 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		return start, n
 	}
 	start := u32(s.len)
+	p0 := int(start >> slab_page_shift)
 	last_p := int((start + n - 1) >> slab_page_shift)
 	s.ensure_page_locked(last_p)
+	if count <= 8 && p0 == last_p {
+		l0 := int(start & slab_page_mask)
+		pg := unsafe { &SlabPage[T](s.dir_ptr[p0]) }
+		for i in 0 .. count {
+			unsafe {
+				pg.items[l0 + i] = ptr[i]
+			}
+		}
+		s.len = u64(start + n)
+		return start, n
+	}
 	mut rem := count
 	mut done := 0
 	mut cur := start
@@ -212,8 +250,16 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		unsafe {
-			C.memcpy(&pg.items[l_idx], &T(ptr) + done, uint(chunk) * sizeof(T))
+		if uint(chunk) * sizeof(T) <= 128 {
+			for i in 0 .. chunk {
+				unsafe {
+					pg.items[l_idx + i] = ptr[done + i]
+				}
+			}
+		} else {
+			unsafe {
+				C.memcpy(&pg.items[l_idx], &T(ptr) + done, uint(chunk) * sizeof(T))
+			}
 		}
 		cur += u32(chunk)
 		done += chunk
@@ -323,9 +369,8 @@ fn fast_mix64(x u64) u64 {
 // Never grows, never locks, never tears reads, and is freed in O(1).
 pub struct FastSharedPairCache {
 mut:
-	slots       &u64 = unsafe { nil }
-	mask        u64
-	entry_count u64
+	slots &u64 = unsafe { nil }
+	mask  u64
 }
 
 fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
@@ -378,7 +423,6 @@ fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 			if stdatomic.compare_and_swap_u64(unsafe { &c.slots[idx * 2] }, 0, 1) {
 				stdatomic.store_u64(unsafe { &c.slots[idx * 2 + 1] }, (u64(1) << 32) | u64(val))
 				stdatomic.store_u64(unsafe { &c.slots[idx * 2] }, key)
-				stdatomic.add_u64(&c.entry_count, 1)
 				return val
 			}
 			k2 := stdatomic.load_u64(unsafe { &c.slots[idx * 2] })
@@ -391,6 +435,21 @@ fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 		}
 	}
 	return val
+}
+
+fn (c &FastSharedPairCache) count() u64 {
+	if isnil(c.slots) {
+		return 0
+	}
+	total := c.mask + 1
+	mut n := u64(0)
+	for i := u64(0); i < total; i++ {
+		v := stdatomic.load_u64(unsafe { &c.slots[i * 2 + 1] })
+		if (v & (u64(1) << 32)) != 0 {
+			n++
+		}
+	}
+	return n
 }
 
 fn (mut c FastSharedPairCache) free() {
@@ -1722,8 +1781,18 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 		pm_mask = cap - 1
 		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
 		pm_buf = buf
-		unsafe {
-			C.memset(buf, 0xff, uint(cap + 16))
+		if cap <= 128 {
+			n_u64 := int((cap + 16) >> 3)
+			wptr := unsafe { &u64(buf) }
+			for wi in 0 .. n_u64 {
+				unsafe {
+					wptr[wi] = u64(0xffff_ffff_ffff_ffff)
+				}
+			}
+		} else {
+			unsafe {
+				C.memset(buf, 0xff, uint(cap + 16))
+			}
 		}
 		entries := unsafe { &u32(buf + int(cap + 16)) }
 		splat_empty := mem.splat_u8x16_fast(0xff)
@@ -3210,11 +3279,6 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 	})
 	if tp_bits != 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
-	}
-	if ctx.st.shared {
-		stdatomic.add_u64(&ctx.st.instantiation_count, 1)
-	} else {
-		ctx.st.instantiation_count++
 	}
 	return tid
 }

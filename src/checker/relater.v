@@ -2,7 +2,6 @@ module checker
 
 import ast
 import mem
-import sync.stdatomic
 
 pub const max_structural_depth = 50
 pub const max_relation_depth = 100
@@ -20,11 +19,10 @@ pub struct RelationCache {
 pub:
 	shared bool
 pub mut:
-	local_map   mem.SwissMapU64[u8]
-	shared_map  &FastSharedPairCache = unsafe { nil }
-	l1_slots    &RelL1Slot           = unsafe { nil }
-	l1_mask     u64
-	entry_count u64
+	local_map  mem.SwissMapU64[u8]
+	shared_map &FastSharedPairCache = unsafe { nil }
+	l1_slots   &RelL1Slot           = unsafe { nil }
+	l1_mask    u64
 }
 
 pub fn new_relation_cache(shared bool) RelationCache {
@@ -142,19 +140,18 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 		}
 		return
 	}
-	prev_len := rc.local_map.count()
 	rc.local_map.set(k, u8(res))
-	if rc.local_map.count() > prev_len {
-		rc.entry_count++
-	}
 }
 
 @[inline]
 pub fn (rc &RelationCache) count() u64 {
 	if rc.shared {
-		return stdatomic.load_u64(&rc.shared_map.entry_count)
+		if isnil(rc.shared_map) {
+			return 0
+		}
+		return rc.shared_map.count()
 	}
-	return rc.entry_count
+	return u64(rc.local_map.count())
 }
 
 pub fn (mut rc RelationCache) free() {
@@ -295,7 +292,11 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 		s.maybe_keys.clear()
 	}
 	if s.maybe_set.count() > 0 {
+		big := s.maybe_set.count() > 512
 		s.maybe_set.clear()
+		if big {
+			s.maybe_set.shrink_to_fit()
+		}
 	}
 	s.depth = 0
 	s.expand_depth = 0
@@ -2116,8 +2117,43 @@ fn (mut c Checker) unwrap_empty_single_base_interface(ty mem.TypeId) ?mem.TypeId
 	}
 	tp_list := c.get_type_parameters_of_type(d.type0)
 	raw_args := c.store.type_list_slice(d.scalar0, d.scalar1)
-	mut map_tps := []mem.TypeId{}
-	mut map_args := []mem.TypeId{}
+	cur_this := c.get_this_type_if_present(d.type0)
+	has_this := cur_this != none
+	extra_this := if has_this { 1 } else { 0 }
+	total_map := tp_list.len + extra_this
+	if total_map == 0 {
+		return single_base
+	}
+	if total_map <= 8 {
+		mut tps_buf := [8]mem.TypeId{}
+		mut args_buf := [8]mem.TypeId{}
+		if tp_list.len > 0 {
+			base_raw := if raw_args.len > tp_list.len {
+				raw_args[..tp_list.len]
+			} else {
+				raw_args
+			}
+			eff_args := c.pad_type_arguments_with_defaults(tp_list, base_raw)
+			for i in 0 .. tp_list.len {
+				tps_buf[i] = tp_list[i]
+				args_buf[i] = eff_args[i]
+			}
+			if eff_args.data != base_raw.data {
+				unsafe {
+					eff_args.free()
+				}
+			}
+		}
+		if ct := cur_this {
+			tps_buf[tp_list.len] = ct
+			args_buf[tp_list.len] = ty
+		}
+		mapper := c.store.create_type_mapper(ptr_view(unsafe { &tps_buf[0] }, total_map),
+			ptr_view(unsafe { &args_buf[0] }, total_map))
+		return c.instantiate_type(single_base, mapper)
+	}
+	mut map_tps := []mem.TypeId{cap: total_map}
+	mut map_args := []mem.TypeId{cap: total_map}
 	if tp_list.len > 0 {
 		base_raw := if raw_args.len > tp_list.len {
 			raw_args[..tp_list.len]
@@ -2125,31 +2161,28 @@ fn (mut c Checker) unwrap_empty_single_base_interface(ty mem.TypeId) ?mem.TypeId
 			raw_args
 		}
 		eff_args := c.pad_type_arguments_with_defaults(tp_list, base_raw)
-		map_tps = tp_list.clone()
-		map_args = eff_args.clone()
+		for tp in tp_list {
+			map_tps << tp
+		}
+		for ea in eff_args {
+			map_args << ea
+		}
 		if eff_args.data != base_raw.data {
 			unsafe {
 				eff_args.free()
 			}
 		}
 	}
-	if cur_this := c.get_this_type_if_present(d.type0) {
-		map_tps << cur_this
+	if ct := cur_this {
+		map_tps << ct
 		map_args << ty
 	}
-	if map_tps.len > 0 {
-		mapper := c.store.create_type_mapper(map_tps, map_args)
-		unsafe {
-			map_tps.free()
-			map_args.free()
-		}
-		return c.instantiate_type(single_base, mapper)
-	}
+	mapper := c.store.create_type_mapper(map_tps, map_args)
 	unsafe {
 		map_tps.free()
 		map_args.free()
 	}
-	return single_base
+	return c.instantiate_type(single_base, mapper)
 }
 
 fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {

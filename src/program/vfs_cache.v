@@ -70,33 +70,66 @@ fn hash_bytes_64(ptr &u8, n int) u64 {
 	return h | u64(1)
 }
 
-@[ignore_overflow; inline]
+@[ignore_overflow; inline; noalloc]
 fn hash_joined_bytes_64(dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, name_len int) u64 {
-	full_len := dir_len + (if has_sep { 0 } else { 1 }) + name_len
-	if full_len <= 512 {
-		mut stack_buf := [512]u8{}
-		unsafe {
-			C.memcpy(&stack_buf[0], dir_ptr, dir_len)
-			mut p := dir_len
-			if !has_sep {
-				stack_buf[p] = `/`
-				p++
-			}
-			C.memcpy(&stack_buf[p], name_ptr, name_len)
-		}
-		return hash_bytes_64(&stack_buf[0], full_len)
-	}
-	mut buf := []u8{len: full_len}
+	name_start := dir_len + (if has_sep { 0 } else { 1 })
+	full_len := name_start + name_len
+	mut h := u64(0xcbf29ce484222325)
+	mut i := 0
 	unsafe {
-		C.memcpy(buf.data, dir_ptr, dir_len)
-		mut p := dir_len
-		if !has_sep {
-			buf[p] = `/`
-			p++
+		for i + 8 <= dir_len {
+			w := u64(dir_ptr[i]) | (u64(dir_ptr[i + 1]) << 8) | (u64(dir_ptr[i + 2]) << 16) | (u64(dir_ptr[i + 3]) << 24) | (u64(dir_ptr[i + 4]) << 32) | (u64(dir_ptr[i + 5]) << 40) | (u64(dir_ptr[i + 6]) << 48) | (u64(dir_ptr[i + 7]) << 56)
+			h ^= w
+			h *= u64(0x9e3779b97f4a7c15)
+			h ^= h >> 29
+			i += 8
 		}
-		C.memcpy(&u8(buf.data) + p, name_ptr, name_len)
+		if i + 8 <= full_len && i < name_start {
+			mut w := u64(0)
+			for k in 0 .. 8 {
+				vp := i + k
+				b := if vp < dir_len {
+					dir_ptr[vp]
+				} else if !has_sep && vp == dir_len {
+					u8(`/`)
+				} else {
+					name_ptr[vp - name_start]
+				}
+				w |= u64(b) << (k * 8)
+			}
+			h ^= w
+			h *= u64(0x9e3779b97f4a7c15)
+			h ^= h >> 29
+			i += 8
+		}
+		if i >= name_start {
+			mut j := i - name_start
+			for j + 8 <= name_len {
+				w := u64(name_ptr[j]) | (u64(name_ptr[j + 1]) << 8) | (u64(name_ptr[j + 2]) << 16) | (u64(name_ptr[j + 3]) << 24) | (u64(name_ptr[j + 4]) << 32) | (u64(name_ptr[j + 5]) << 40) | (u64(name_ptr[j + 6]) << 48) | (u64(name_ptr[j + 7]) << 56)
+				h ^= w
+				h *= u64(0x9e3779b97f4a7c15)
+				h ^= h >> 29
+				j += 8
+			}
+			i = name_start + j
+		}
+		for i < full_len {
+			b := if i < dir_len {
+				dir_ptr[i]
+			} else if !has_sep && i == dir_len {
+				u8(`/`)
+			} else {
+				name_ptr[i - name_start]
+			}
+			h ^= u64(b)
+			h *= u64(0x100000001b3)
+			i++
+		}
 	}
-	return hash_bytes_64(&u8(buf.data), full_len)
+	h ^= h >> 33
+	h *= u64(0xff51afd7ed558ccd)
+	h ^= h >> 33
+	return h | u64(1)
 }
 
 @[direct_array_access]
@@ -741,62 +774,74 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 	}
 }
 
-fn read_os_dir_raw_linux(dir string, mut head_buf [4096]u8, mut overflow []u8) (int, u8) {
+fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 	$if linux && !freestanding && !syscalls {
 		if dir.ends_with('/.pnpm') {
-			return 0, 0
+			return unsafe { nil }, 0, 0
 		}
 		fd := unsafe { C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0) }
 		if fd < 0 {
 			err_no := C.errno
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
-				return 0, 2
+				return unsafe { nil }, 0, 2
 			}
-			return 0, 0
+			return unsafe { nil }, 0, 0
 		}
-		n1 := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&head_buf[0]), voidptr(i64(4096))) })
-		if n1 <= 0 {
-			unsafe {
-				C.close(fd)
-			}
-			return 0, 1
-		}
-		mut tbuf := [4096]u8{}
-		for {
-			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&tbuf[0]), voidptr(i64(4096))) })
+		head_ptr := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
+		mut n1 := 0
+		for n1 < 8192 {
+			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(head_ptr + n1), voidptr(i64(8192 - n1))) })
 			if nr <= 0 {
 				break
 			}
-			old_len := overflow.len
+			n1 += nr
+		}
+		if n1 <= 0 {
 			unsafe {
-				overflow.grow_len(nr)
-				C.memcpy(&u8(overflow.data) + old_len, &tbuf[0], nr)
+				C.close(fd)
+				mem.free_noscan(head_ptr)
+			}
+			return unsafe { nil }, 0, 1
+		}
+		if n1 >= 8192 {
+			tbuf := unsafe { &u8(mem.alloc_noscan_raw(4096)) }
+			for {
+				nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(tbuf), voidptr(i64(4096))) })
+				if nr <= 0 {
+					break
+				}
+				old_len := overflow.len
+				unsafe {
+					overflow.grow_len(nr)
+					C.memcpy(&u8(overflow.data) + old_len, tbuf, nr)
+				}
+			}
+			unsafe {
+				mem.free_noscan(tbuf)
 			}
 		}
 		unsafe {
 			C.close(fd)
 		}
-		return n1, 1
+		return head_ptr, n1, 1
 	}
 	_ = dir
-	_ = head_buf
 	_ = overflow
-	return 0, 0
+	return unsafe { nil }, 0, 0
 }
 
 @[noinline]
 fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, want_dir bool) (bool, bool) {
-	mut head_buf := [4096]u8{}
 	mut overflow := []u8{}
-	n1, scan_status := read_os_dir_raw_linux(parent, mut head_buf, mut overflow)
+	head_ptr, n1, scan_status := read_os_dir_raw_linux(parent, mut overflow)
 	self.shards[si].mu.lock()
 	mut prev := self.shards[si].kind_.get(norm)
 	if prev == 0 {
 		ds2 := self.shards[si].dirs_scanned.get(parent)
 		if ds2 == 0 {
 			if scan_status == 1 {
-				if n1 > 0 {
-					apply_getdents64_chunk(parent, &head_buf[0], n1, mut self.shards[si])
+				if n1 > 0 && !isnil(head_ptr) {
+					apply_getdents64_chunk(parent, head_ptr, n1, mut self.shards[si])
 				}
 				if overflow.len > 0 {
 					apply_getdents64_chunk(parent, &u8(overflow.data), overflow.len, mut
@@ -806,6 +851,11 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 				prev = self.shards[si].kind_.get(norm)
 				if prev == 0 {
 					self.shards[si].mu.unlock()
+					if !isnil(head_ptr) {
+						unsafe {
+							mem.free_noscan(head_ptr)
+						}
+					}
 					if overflow.cap > 0 {
 						unsafe {
 							overflow.free()
@@ -816,6 +866,11 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			} else if scan_status == 2 {
 				self.shards[si].dirs_scanned.set(parent, 2)
 				self.shards[si].mu.unlock()
+				if !isnil(head_ptr) {
+					unsafe {
+						mem.free_noscan(head_ptr)
+					}
+				}
 				if overflow.cap > 0 {
 					unsafe {
 						overflow.free()
@@ -825,12 +880,22 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			}
 		} else {
 			self.shards[si].mu.unlock()
+			if !isnil(head_ptr) {
+				unsafe {
+					mem.free_noscan(head_ptr)
+				}
+			}
 			if overflow.cap > 0 {
 				unsafe {
 					overflow.free()
 				}
 			}
 			return true, false
+		}
+	}
+	if !isnil(head_ptr) {
+		unsafe {
+			mem.free_noscan(head_ptr)
 		}
 	}
 	if overflow.cap > 0 {

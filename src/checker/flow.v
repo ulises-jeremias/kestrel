@@ -538,18 +538,16 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	}
 	n := c.bf.flows.nodes.len
 	c.flow_skip_file = c.file_idx
-	unsafe {
-		c.flow_node_bloom.len = 0
-		c.flow_reach_bloom.len = 0
-		c.flow_node_opaque.len = 0
-		c.flow_reach_opaque.len = 0
-	}
-	for _ in 0 .. n {
+	for c.flow_node_bloom.len < n {
 		c.flow_node_bloom << u64(0)
 		c.flow_reach_bloom << u64(0)
 		c.flow_node_opaque << u8(0)
 		c.flow_reach_opaque << u8(0)
 	}
+	c.flow_node_bloom[0] = 0
+	c.flow_reach_bloom[0] = 0
+	c.flow_node_opaque[0] = 0
+	c.flow_reach_opaque[0] = 0
 	for i in 1 .. n {
 		fn_data := c.bf.flows.nodes[i]
 		fl := fn_data.flags
@@ -621,7 +619,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		c.flow_reach_opaque[i] = op
 	}
 	mut pass := 0
-	for pass < 24 {
+	for pass < 10 {
 		pass++
 		mut changed := false
 		for i in 1 .. n {
@@ -668,7 +666,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			break
 		}
 	}
-	if pass >= 24 {
+	if pass >= 10 {
 		for i in 1 .. n {
 			c.flow_reach_opaque[i] = 1
 		}
@@ -2779,6 +2777,114 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		}
 	}
 	if !is_direct && disc_prop == '' {
+		tsym_id := if state.target_sym != nil_global_symbol_id {
+			state.target_sym
+		} else {
+			c.get_resolved_symbol(state.target)
+		}
+		if init, is_array, sib_disc_prop, disc_idx, target_prop, target_idx := c.get_destructured_binding_pair(sw_expr,
+			tsym_id) {
+			ckey := node_key(c.sf.file_id, init) ^ (u64(0x9e3779b9) << 32)
+			if c.active_flow_calls.contains(ckey) {
+				return ty
+			}
+			c.active_flow_calls.set(ckey, 1)
+			init_ty := c.check_expression(init)
+			mut eff_init := init_ty
+			if (c.store.flags(eff_init) & tf_union) == 0
+				&& c.store.kind(eff_init) in [.type_reference, .conditional] {
+				exp_i := c.resolve_flow_expandable_union(eff_init)
+				if exp_i != mem.nil_type_id && exp_i != eff_init {
+					eff_init = exp_i
+				}
+			}
+			is_def_sw := clause_start == clause_end
+				|| (clause_start >= 0 && clause_start < clauses.len
+					&& c.sf.kind(clauses[clause_start]) == .default_clause)
+			mut narrowed_init := eff_init
+			if is_def_sw {
+				for ci in 0 .. clauses.len {
+					if c.sf.kind(clauses[ci]) == .case_clause {
+						ce := c.sf.tree.expression_of(clauses[ci])
+						if ce != mem.nil_node_id {
+							ct := c.check_expression(ce)
+							if !is_array {
+								narrowed_init = c.narrow_type_by_discriminant_property(narrowed_init,
+									sib_disc_prop, ct, false, true)
+							} else if (c.store.flags(narrowed_init) & tf_union) != 0 {
+								ud := c.store.get(narrowed_init)
+								mut kept := []mem.TypeId{cap: int(ud.scalar1)}
+								for mi in 0 .. ud.scalar1 {
+									m := c.store.type_list_at(ud.scalar0 + mi)
+									if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
+										nv := c.narrow_type_by_value_equality(elem, ct,
+											false, true)
+										if (c.store.flags(nv) & tf_never) == 0 {
+											kept << m
+										}
+									} else {
+										kept << m
+									}
+								}
+								narrowed_init = if kept.len == 0 {
+									c.store.never_type
+								} else {
+									c.get_union_type(kept)
+								}
+							}
+						}
+					}
+				}
+			} else if !is_array || (c.store.flags(eff_init) & tf_union) != 0 {
+				mut matched := []mem.TypeId{}
+				for ci in clause_start .. clause_end {
+					if ci < 0 || ci >= clauses.len {
+						continue
+					}
+					cl := clauses[ci]
+					if c.sf.kind(cl) == .case_clause {
+						ce := c.sf.tree.expression_of(cl)
+						if ce != mem.nil_node_id {
+							ct := c.check_expression(ce)
+							if !is_array {
+								n_part := c.narrow_type_by_discriminant_property(eff_init,
+									sib_disc_prop, ct, true, true)
+								if (c.store.flags(n_part) & tf_never) == 0 {
+									matched << n_part
+								}
+							} else if (c.store.flags(eff_init) & tf_union) != 0 {
+								ud := c.store.get(eff_init)
+								for mi in 0 .. ud.scalar1 {
+									m := c.store.type_list_at(ud.scalar0 + mi)
+									if elem := c.get_tuple_or_array_elem_at(m, disc_idx) {
+										nv := c.narrow_type_by_value_equality(elem, ct,
+											true, true)
+										if (c.store.flags(nv) & tf_never) == 0 {
+											matched << m
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				narrowed_init = if matched.len == 0 {
+					c.store.never_type
+				} else {
+					c.get_union_type(matched)
+				}
+			}
+			c.active_flow_calls.delete(ckey)
+			if narrowed_init != eff_init {
+				if (c.store.flags(narrowed_init) & tf_never) != 0 {
+					return c.store.never_type
+				}
+				if proj := c.project_destructured_member(narrowed_init, is_array, target_prop,
+					target_idx, ty) {
+					return proj
+				}
+			}
+		}
 		return ty
 	}
 	mut eff_ty := ty
@@ -3209,6 +3315,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			[]mem.TypeId{}
 		}
 		mut same_as_ty := true
+		mut has_tp_member := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
 			mf := c.store.flags(m)
@@ -3217,7 +3324,12 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 				is_def_alias = (c.store.get(c.store.get(m).type0).object_flags & of_alias_target) != 0
 			}
 			mut nm := mem.nil_type_id
-			if is_def_alias || (mf & (tf_union | tf_type_parameter)) != 0 {
+			if assume_true && (mf & tf_type_parameter) != 0 {
+				has_tp_member = true
+				if c.is_type_assignable_to(m, target) {
+					nm = m
+				}
+			} else if is_def_alias || (mf & (tf_union | tf_type_parameter)) != 0 {
 				sub := c.narrow_type_by_assignability(m, target, assume_true)
 				if (c.store.flags(sub) & tf_never) == 0 {
 					nm = sub
@@ -3258,7 +3370,24 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 				heap_k << nm
 			}
 		}
-		total_k := if td.scalar1 <= 16 { kn } else { heap_k.len }
+		mut total_k := if td.scalar1 <= 16 { kn } else { heap_k.len }
+		if total_k == 0 && assume_true && has_tp_member {
+			for i in 0 .. td.scalar1 {
+				m := c.store.type_list_at(td.scalar0 + i)
+				if (c.store.flags(m) & tf_type_parameter) != 0 {
+					sub := c.narrow_type_by_assignability(m, target, true)
+					if (c.store.flags(sub) & tf_never) == 0 {
+						if td.scalar1 <= 16 {
+							stack_k[kn] = sub
+							kn++
+						} else {
+							heap_k << sub
+						}
+					}
+				}
+			}
+			total_k = if td.scalar1 <= 16 { kn } else { heap_k.len }
+		}
 		if total_k == 0 {
 			res = c.store.never_type
 		} else if same_as_ty && total_k == int(td.scalar1) {

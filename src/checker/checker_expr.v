@@ -71,7 +71,7 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 			}
 		}
 		for mut e in cc.entries {
-			if e.node != node || (!c.suppress_errors && e.suppressed_hit) {
+			if e.node != node {
 				continue
 			}
 			mut hit := e.contextual == contextual
@@ -79,10 +79,11 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 				if e.fn_ctx_ret == fn_ctx_ret {
 					hit = true
 				} else if e.fn_ctx_ret == mem.nil_type_id && fn_ctx_ret != mem.nil_type_id
+					&& (!e.suppressed_hit || c.suppress_errors) && e.diags.len == 0
+					&& e.fn_ret_ty != mem.nil_type_id
 					&& (e.fn_ret_ty == fn_ctx_ret
-						|| (!e.suppressed_hit && e.diags.len == 0 && e.fn_ret_ty != mem.nil_type_id
-							&& (c.is_type_assignable_to(e.fn_ret_ty, fn_ctx_ret)
-								|| (c.store.flags(fn_ctx_ret) & tf_void) != 0))) {
+						|| c.is_type_assignable_to(e.fn_ret_ty, fn_ctx_ret)
+						|| (c.store.flags(fn_ctx_ret) & tf_void) != 0) {
 					hit = true
 				}
 			}
@@ -1098,11 +1099,11 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 						p)
 					if variants.len > 0 {
 						for mut vprops in variants {
-							c.upsert_property_info(mut vprops, pi)
+							c.upsert_property_info_obj(mut vprops, pi)
 						}
 					} else {
-						prop_idx_active = c.upsert_property_info_indexed(mut props, mut prop_idx,
-							prop_idx_active, pi, false)
+						prop_idx_active = c.upsert_property_info_obj_indexed(mut props,
+							mut prop_idx, prop_idx_active, pi)
 					}
 				}
 			}
@@ -1118,11 +1119,11 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 					p)
 				if variants.len > 0 {
 					for mut vprops in variants {
-						c.upsert_property_info(mut vprops, pi)
+						c.upsert_property_info_obj(mut vprops, pi)
 					}
 				} else {
-					prop_idx_active = c.upsert_property_info_indexed(mut props, mut prop_idx,
-						prop_idx_active, pi, false)
+					prop_idx_active = c.upsert_property_info_obj_indexed(mut props, mut prop_idx,
+						prop_idx_active, pi)
 				}
 			}
 			.method_declaration {
@@ -1236,11 +1237,11 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 						c.sf.file_id, p)
 					if variants.len > 0 {
 						for mut vprops in variants {
-							c.upsert_property_info(mut vprops, mpi)
+							c.upsert_property_info_obj(mut vprops, mpi)
 						}
 					} else {
-						prop_idx_active = c.upsert_property_info_indexed(mut props, mut prop_idx,
-							prop_idx_active, mpi, false)
+						prop_idx_active = c.upsert_property_info_obj_indexed(mut props,
+							mut prop_idx, prop_idx_active, mpi)
 					}
 				}
 			}
@@ -1439,16 +1440,68 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 							}
 							merged_map.free()
 							for mi in 0 .. merged_props.len {
+								mut mp := merged_props[mi]
 								if has_empty_or_falsy || merged_counts[mi] < obj_members.len {
-									merged_props[mi].set_optional(true)
+									mp.set_optional(true)
 								}
 								if variants.len > 0 {
 									for mut vp in variants {
-										c.upsert_property_info(mut vp, merged_props[mi])
+										mut eff_mp := mp
+										if eff_mp.is_optional() {
+											for pi_k in 0 .. vp.len {
+												if vp[pi_k].name_atom == eff_mp.name_atom
+													&& !vp[pi_k].is_optional() {
+													non_undef := c.remove_undefined_from_type(eff_mp.prop_type)
+													merged_ty := if non_undef != mem.nil_type_id
+														&& (c.store.flags(non_undef) & tf_never) == 0 {
+														c.get_union_type([
+															vp[pi_k].prop_type,
+															non_undef,
+														])
+													} else {
+														vp[pi_k].prop_type
+													}
+													eff_mp = c.store.with_prop_types(eff_mp,
+														merged_ty, merged_ty)
+													eff_mp.set_optional(false)
+													break
+												}
+											}
+										}
+										c.upsert_property_info_obj(mut vp, eff_mp)
 									}
 								} else {
-									prop_idx_active = c.upsert_property_info_indexed(mut props,
-										mut prop_idx, prop_idx_active, merged_props[mi], false)
+									if mp.is_optional() {
+										mut prev_i := -1
+										if prop_idx_active {
+											if ei := prop_idx.get(u32(mp.name_atom)) {
+												prev_i = int(ei)
+											}
+										} else {
+											for pi_k in 0 .. props.len {
+												if props[pi_k].name_atom == mp.name_atom {
+													prev_i = pi_k
+													break
+												}
+											}
+										}
+										if prev_i >= 0 && !props[prev_i].is_optional() {
+											non_undef := c.remove_undefined_from_type(mp.prop_type)
+											merged_ty := if non_undef != mem.nil_type_id
+												&& (c.store.flags(non_undef) & tf_never) == 0 {
+												c.get_union_type([
+													props[prev_i].prop_type,
+													non_undef,
+												])
+											} else {
+												props[prev_i].prop_type
+											}
+											mp = c.store.with_prop_types(mp, merged_ty, merged_ty)
+											mp.set_optional(false)
+										}
+									}
+									prop_idx_active = c.upsert_property_info_obj_indexed(mut props,
+										mut prop_idx, prop_idx_active, mp)
 								}
 							}
 							unsafe {
@@ -1486,7 +1539,7 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 										}
 									}
 								}
-								c.upsert_property_info(mut vp, sp_prop)
+								c.upsert_property_info_obj(mut vp, sp_prop)
 							}
 						}
 					} else {
@@ -1518,7 +1571,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 									sp_prop.set_optional(false)
 								}
 							}
-							prop_idx_active = c.upsert_property_info_indexed(mut props, mut prop_idx, prop_idx_active, sp_prop, false)
+							prop_idx_active = c.upsert_property_info_obj_indexed(mut props,
+								mut prop_idx, prop_idx_active, sp_prop)
 						}
 					}
 				}
@@ -1685,6 +1739,42 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 		spread_indexes.free()
 	}
 	return res_obj
+}
+
+fn (c &Checker) upsert_property_info_obj(mut props []PropertyInfo, p PropertyInfo) {
+	for i in 0 .. props.len {
+		if props[i].name_atom == p.name_atom {
+			props[i] = p
+			return
+		}
+	}
+	props << p
+}
+
+fn (c &Checker) upsert_property_info_obj_indexed(mut props []PropertyInfo, mut prop_idx mem.FlatMapU32, prop_idx_active_in bool, p PropertyInfo) bool {
+	if !prop_idx_active_in && props.len < 16 {
+		c.upsert_property_info_obj(mut props, p)
+		return false
+	}
+	mut prop_idx_active := prop_idx_active_in
+	if !prop_idx_active {
+		prop_idx = mem.new_flat_map_u32(64)
+		prop_idx_active = true
+		for i, ep in props {
+			if ep.name_atom != mem.empty_atom_id && !prop_idx.contains(u32(ep.name_atom)) {
+				prop_idx.set(u32(ep.name_atom), u32(i))
+			}
+		}
+	}
+	if p.name_atom != mem.empty_atom_id {
+		if existing_i := prop_idx.get(u32(p.name_atom)) {
+			props[int(existing_i)] = p
+			return prop_idx_active
+		}
+		prop_idx.set(u32(p.name_atom), u32(props.len))
+	}
+	props << p
+	return prop_idx_active
 }
 
 fn (mut c Checker) upsert_property_info(mut props []PropertyInfo, p PropertyInfo) {
