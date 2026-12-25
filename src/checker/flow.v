@@ -4162,7 +4162,11 @@ fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bo
 }
 
 fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId, assume_true bool) mem.TypeId {
-	if ty == mem.nil_type_id || target == mem.nil_type_id {
+	return c.narrow_type_by_assignability_depth(ty, target, assume_true, 0)
+}
+
+fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.TypeId, assume_true bool, depth int) mem.TypeId {
+	if ty == mem.nil_type_id || target == mem.nil_type_id || depth > 8 {
 		return ty
 	}
 	if ty == target {
@@ -4188,11 +4192,12 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		if (td_ref.object_flags & of_alias_target) != 0 {
 			exp := c.expand_deferred_alias_type_ref(ty)
 			if exp != mem.nil_type_id && exp != ty {
-				return c.narrow_type_by_assignability(exp, target, assume_true)
+				return c.narrow_type_by_assignability_depth(exp, target, assume_true,
+					depth + 1)
 			}
 		}
 	}
-	can_cache := c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
+	can_cache := depth <= 2 && c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
 		&& c.resolving_members.len == 0 && u32(ty) < u32(0x3FFF_FFFF)
 		&& u32(target) < u32(0x7FFF_FFFF)
 	cache_key := if can_cache {
@@ -4237,7 +4242,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			mut got_never := false
 			for i in 0 .. td.scalar1 {
 				m := c.store.type_list_at(td.scalar0 + i)
-				nm := c.narrow_type_by_assignability(m, target, assume_true)
+				nm := c.narrow_type_by_assignability_depth(m, target, assume_true, depth + 1)
 				if (c.store.flags(nm) & tf_never) != 0 {
 					got_never = true
 					break
@@ -4287,10 +4292,11 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		}
 		return res
 	}
-	if (tf0 & tf_type_parameter) != 0 {
+	if (tf0 & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty {
-			narrowed := c.narrow_type_by_assignability(con, target, assume_true)
+			narrowed := c.narrow_type_by_assignability_depth(con, target, assume_true,
+				depth + 1)
 			if (c.store.flags(narrowed) & tf_never) != 0 {
 				res = narrowed
 			} else if narrowed != con {
@@ -4326,13 +4332,15 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 				is_def_alias = (c.store.get(c.store.get(m).type0).object_flags & of_alias_target) != 0
 			}
 			mut nm := mem.nil_type_id
-			if assume_true && (mf & tf_type_parameter) != 0 {
+			if assume_true
+				&& (mf & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
 				has_tp_member = true
-				if c.is_type_assignable_to(m, target) {
+				if c.is_type_strict_subtype_of(m, target) {
 					nm = m
 				}
-			} else if is_def_alias || (mf & (tf_union | tf_type_parameter)) != 0 {
-				sub := c.narrow_type_by_assignability(m, target, assume_true)
+			} else if is_def_alias || (mf & tf_union) != 0 {
+				sub := c.narrow_type_by_assignability_depth(m, target, assume_true,
+					depth + 1)
 				if (c.store.flags(sub) & tf_never) == 0 {
 					nm = sub
 				}
@@ -4376,8 +4384,8 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		if total_k == 0 && assume_true && has_tp_member {
 			for i in 0 .. td.scalar1 {
 				m := c.store.type_list_at(td.scalar0 + i)
-				if (c.store.flags(m) & tf_type_parameter) != 0 {
-					sub := c.narrow_type_by_assignability(m, target, true)
+				if (c.store.flags(m) & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
+					sub := c.narrow_type_by_assignability_depth(m, target, true, depth + 1)
 					if (c.store.flags(sub) & tf_never) == 0 {
 						if td.scalar1 <= 16 {
 							stack_k[kn] = sub
@@ -4973,7 +4981,11 @@ fn (mut c Checker) is_flow_reachable_worker(flow_id mem.FlowId, depth int) bool 
 				clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(case_block, &ast.slot_clauses))
 				mut rem := sw_ty
 				for cl in clauses {
-					if c.sf.kind(cl) == .case_clause {
+					ck := c.sf.kind(cl)
+					if ck == .default_clause {
+						return false
+					}
+					if ck == .case_clause {
 						c_expr := c.sf.tree.expression_of(cl)
 						if c_expr != mem.nil_node_id {
 							c_ty := c.check_expression(c_expr)
@@ -4987,6 +4999,16 @@ fn (mut c Checker) is_flow_reachable_worker(flow_id mem.FlowId, depth int) bool 
 			}
 		}
 		return true
+	}
+	if (f.flags & binder.flow_call) != 0 && f.node != mem.nil_node_id {
+		call_sig := c.resolved_call_sigs.get_or_default(node_key(c.sf.file_id, f.node),
+			mem.nil_signature_id)
+		if call_sig != mem.nil_signature_id {
+			ret_ty := c.get_sig_ret_type(call_sig)
+			if ret_ty != mem.nil_type_id && (c.store.flags(ret_ty) & tf_never) != 0 {
+				return false
+			}
+		}
 	}
 	return c.is_flow_reachable_worker(f.antecedent, depth + 1)
 }

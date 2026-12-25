@@ -664,6 +664,42 @@ fn (mut c Checker) get_erased_ctx_mapper(mut ctx InferenceContext) MapperId {
 	return ctx.erased_mapper
 }
 
+fn (mut c Checker) simplify_infer_target_type(ty mem.TypeId, depth int) mem.TypeId {
+	if ty == mem.nil_type_id || depth > 4 {
+		return ty
+	}
+	d := c.store.get(ty)
+	if d.kind == .indexed_access {
+		sim0 := c.get_simplified_type(ty, false)
+		if sim0 != mem.nil_type_id && sim0 != ty && (c.store.flags(sim0) & tf_any) == 0 {
+			return c.simplify_infer_target_type(sim0, depth + 1)
+		}
+		obj := c.simplify_infer_target_type(d.type0, depth + 1)
+		if obj != mem.nil_type_id && obj != d.type0 {
+			ev := c.get_indexed_access_type(obj, d.type1, AccessFlags(d.scalar0))
+			if ev != mem.nil_type_id && ev != ty && (c.store.flags(ev) & tf_any) == 0 {
+				return c.simplify_infer_target_type(ev, depth + 1)
+			}
+		}
+		return ty
+	}
+	if d.kind == .conditional {
+		sim_c := c.get_simplified_conditional_type(ty)
+		if sim_c != mem.nil_type_id && sim_c != ty && (c.store.flags(sim_c) & tf_any) == 0 {
+			return c.simplify_infer_target_type(sim_c, depth + 1)
+		}
+		return ty
+	}
+	if d.kind == .type_reference && d.type0 != mem.nil_type_id
+		&& (c.store.get(d.type0).object_flags & of_alias_target) != 0 {
+		exp := c.expand_deferred_alias_type_ref(ty)
+		if exp != mem.nil_type_id && exp != ty && (c.store.flags(exp) & tf_any) == 0 {
+			return c.simplify_infer_target_type(exp, depth + 1)
+		}
+	}
+	return ty
+}
+
 pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
 		return
@@ -697,15 +733,22 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		c.infer_from_mapped_type(mut ctx, source, target, contravariant, depth)
 		return
 	}
-	if td.kind == .indexed_access && c.store.kind(source) == .indexed_access {
-		sd := c.store.get(source)
-		if c.ctx_has_type_param(mut ctx, td.type0) {
-			c.infer_types(mut ctx, sd.type0, td.type0, contravariant, depth + 1)
+	if td.kind == .indexed_access {
+		if c.store.kind(source) == .indexed_access {
+			sd := c.store.get(source)
+			if c.ctx_has_type_param(mut ctx, td.type0) {
+				c.infer_types(mut ctx, sd.type0, td.type0, contravariant, depth + 1)
+			}
+			if c.ctx_has_type_param(mut ctx, td.type1) {
+				c.infer_types(mut ctx, sd.type1, td.type1, contravariant, depth + 1)
+			}
+			return
 		}
-		if c.ctx_has_type_param(mut ctx, td.type1) {
-			c.infer_types(mut ctx, sd.type1, td.type1, contravariant, depth + 1)
+		sim := c.simplify_infer_target_type(target, 0)
+		if sim != mem.nil_type_id && sim != target {
+			c.infer_types(mut ctx, source, sim, contravariant, depth + 1)
+			return
 		}
-		return
 	}
 	if td.kind == .conditional {
 		if c.store.kind(source) == .conditional {
@@ -3681,8 +3724,12 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				if raw_this_pre != mem.nil_type_id && (c.store.flags(raw_this_pre) & tf_void) == 0
 					&& !c.ctx_has_type_param(mut ctx, raw_this_pre) {
 					callee_pre := c.sf.tree.expression_of(call_expr)
-					if c.sf.kind(callee_pre) == .property_access_expression {
-						recv_pre := c.check_expression(c.sf.tree.expression_of(callee_pre))
+					ck_pre := c.sf.kind(callee_pre)
+					if ck_pre == .property_access_expression || ck_pre == .element_access_expression {
+						mut recv_pre := c.check_expression(c.sf.tree.expression_of(callee_pre))
+						if c.sf.tree.get_node_field_row(callee_pre, &ast.slot_question_dot_token) != mem.nil_node_id {
+							recv_pre = c.get_non_nullable_type(recv_pre)
+						}
 						if !c.is_type_assignable_to(recv_pre, raw_this_pre) {
 							if has_ret_ctx {
 								c.release_inference_context(mut ret_ctx)
@@ -3961,9 +4008,13 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 	}
 	if eff_this_ty != mem.nil_type_id && (c.store.flags(eff_this_ty) & tf_void) == 0 {
 		callee := c.sf.tree.expression_of(call_expr)
-		if c.sf.kind(callee) == .property_access_expression {
+		ck := c.sf.kind(callee)
+		if ck == .property_access_expression || ck == .element_access_expression {
 			recv := c.sf.tree.expression_of(callee)
-			recv_ty := c.check_expression(recv)
+			mut recv_ty := c.check_expression(recv)
+			if c.sf.tree.get_node_field_row(callee, &ast.slot_question_dot_token) != mem.nil_node_id {
+				recv_ty = c.get_non_nullable_type(recv_ty)
+			}
 			if !c.is_type_assignable_to(recv_ty, eff_this_ty) {
 				if report_errors && c.can_emit_diag() {
 					c.error_at_node(call_expr, 2684, c.type_to_string(recv_ty),
@@ -4281,13 +4332,28 @@ fn (mut c Checker) param_prefers_literal_inference_depth(p_ty mem.TypeId, type_p
 		return c.type_contains_param_in_list(d.type0, type_params, 0)
 	}
 	if d.kind == .conditional {
+		sim := c.simplify_infer_target_type(eff, 0)
+		if sim != mem.nil_type_id && sim != eff {
+			return c.param_prefers_literal_inference_depth(sim, type_params, depth + 1)
+		}
 		return c.param_prefers_literal_inference_depth(d.type0, type_params, depth + 1)
 			|| c.param_prefers_literal_inference_depth(d.type2, type_params, depth + 1)
 			|| c.param_prefers_literal_inference_depth(d.type3, type_params, depth + 1)
 	}
 	if d.kind == .indexed_access {
+		sim := c.simplify_infer_target_type(eff, 0)
+		if sim != mem.nil_type_id && sim != eff {
+			return c.param_prefers_literal_inference_depth(sim, type_params, depth + 1)
+		}
 		return c.param_prefers_literal_inference_depth(d.type0, type_params, depth + 1)
 			|| c.param_prefers_literal_inference_depth(d.type1, type_params, depth + 1)
+	}
+	if d.kind == .type_reference && d.type0 != mem.nil_type_id
+		&& (c.store.get(d.type0).object_flags & of_alias_target) != 0 {
+		sim := c.simplify_infer_target_type(eff, 0)
+		if sim != mem.nil_type_id && sim != eff {
+			return c.param_prefers_literal_inference_depth(sim, type_params, depth + 1)
+		}
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 {
 		for i in 0 .. d.scalar1 {
