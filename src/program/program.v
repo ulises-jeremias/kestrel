@@ -983,7 +983,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 		if r.job.is_root {
 			prog.root_file_ids[u32(fid)] = true
 		}
-		prog.file_implied_formats[u32(fid)] = r.implied_format
+		if is_inc || !isnil(opts.file_cache) || r.implied_format != .commonjs {
+			prog.file_implied_formats[u32(fid)] = r.implied_format
+		}
 		if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
 			|| sf.file_name.contains('__kestrel_builtin_lib__') {
 			prog.default_lib_files[u32(fid)] = true
@@ -1319,7 +1321,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	mut push_refs := []u32{cap: 96}
 	mut lib_push_refs := []u32{cap: 32}
 	mut overflow_jobs := []PendingFileJob{}
-	mut local_seen := UnmanagedStrU8Map{}
+	mut local_seen := UnmanagedPtrStrU8Set{}
 	mut klib_scratch := []u8{}
 	mut dyn_remap_buf := []mem.AtomId{}
 	defer {
@@ -1371,6 +1373,8 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				8
 			} else if avail > 16 {
 				4
+			} else if avail > 8 {
+				2
 			} else {
 				1
 			}
@@ -1417,23 +1421,20 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 					hi := u32(i) << 16
 					if r.job.is_lib {
 						for j, rr in r.next_refs {
-							if local_seen.get(rr.job.canon_path) == 0 {
-								local_seen.set(rr.job.canon_path, 1)
+							if local_seen.insert_if_absent(rr.job.canon_path) {
 								lib_push_refs << (hi | u32(j))
 							}
 						}
 					} else {
 						for j, rr in r.next_refs {
-							if local_seen.get(rr.job.canon_path) == 0 {
-								local_seen.set(rr.job.canon_path, 1)
+							if local_seen.insert_if_absent(rr.job.canon_path) {
 								push_refs << (hi | u32(j))
 							}
 						}
 					}
 				} else {
 					for rr in r.next_refs {
-						if local_seen.get(rr.job.canon_path) == 0 {
-							local_seen.set(rr.job.canon_path, 1)
+						if local_seen.insert_if_absent(rr.job.canon_path) {
 							overflow_jobs << rr.job
 						}
 					}
@@ -2851,13 +2852,20 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			for i, sf in p.files {
 				if p.should_skip_type_check(sf) {
 					mut bf := p.bound_files[i]
-					if !isnil(bf) && bf.flows.nodes.len > 0 {
+					if !isnil(bf) {
+						if bf.flows.nodes.len > 0 {
+							dropped_flows = true
+						}
 						drop_unused_flow_data(mut bf)
-						dropped_flows = true
 					}
 				}
 			}
-			if dropped_flows && p.files.len >= 1500 {
+			mut cleared_res := false
+			if p.files.len >= 1500 && !isnil(p.resolver) {
+				p.resolver.clear_caches()
+				cleared_res = true
+			}
+			if (dropped_flows || cleared_res) && p.files.len >= 1500 {
 				purge_allocator_pages()
 			}
 		}
