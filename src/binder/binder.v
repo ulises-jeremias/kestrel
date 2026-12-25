@@ -223,26 +223,34 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	file_strict := opts.always_strict != .ts_false
 		|| sf.external_module_indicator != mem.nil_node_id
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
-	est_nodes := if sf.node_count > 64 { sf.node_count } else { 64 }
+	raw_nodes := sf.node_count
 	est_syms := if sf.is_declaration_file {
-		if est_nodes / 4 > 16 { est_nodes / 4 } else { 16 }
+		c := raw_nodes / 3 + 4
+		if c > 8 { c } else { 8 }
 	} else {
-		if est_nodes / 5 > 16 { est_nodes / 5 } else { 16 }
+		c := raw_nodes / 4 + 4
+		if c > 8 { c } else { 8 }
 	}
 	est_flows := if sf.is_declaration_file {
 		0
-	} else if est_nodes / 10 > 8 {
-		est_nodes / 10
+	} else if raw_nodes / 8 + 4 > 6 {
+		raw_nodes / 8 + 4
 	} else {
-		8
+		6
 	}
 	est_flow_map := if sf.is_declaration_file {
 		0
 	} else {
-		c := int(sf.identifier_count) / 2 + est_nodes / 10
+		c := int(sf.identifier_count) / 2 + raw_nodes / 10
+		if c > 8 { c } else { 8 }
+	}
+	est_tables := if est_syms / 2 + 2 > 4 { est_syms / 2 + 2 } else { 4 }
+	est_ak := if raw_nodes <= 12 {
+		8
+	} else {
+		c := est_syms + (est_syms >> 2)
 		if c > 16 { c } else { 16 }
 	}
-	est_tables := if est_syms / 4 > 8 { est_syms / 4 } else { 8 }
 	use_small_tables := true
 	skip_flow := sf.is_declaration_file
 
@@ -255,7 +263,7 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			sf:                         unsafe { sf }
 			atoms:                      unsafe { eff_atoms }
 			symbols:                    new_symbol_slab(est_syms)
-			symbol_tables:              new_symbol_table_pool_ex(est_tables, est_syms, use_small_tables)
+			symbol_tables:              new_symbol_table_pool_ex(est_tables, est_ak, use_small_tables)
 			use_unmanaged_maps:         use_small_tables
 			node_to_symbol:             empty_ro_flat_map
 			node_to_local_symbol:       empty_ro_flat_map

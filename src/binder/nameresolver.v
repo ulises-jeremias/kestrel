@@ -228,46 +228,45 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		if (kflags & nr_kind_has_match) != 0 {
 			match lk {
 				.source_file, .module_declaration {
-					if lk == .source_file && !r.bound.is_external_or_commonjs_module() {
-						// Script source file locals live in globals
-					} else {
-						mod_sym := r.bound.symbol_of(location)
-						if mod_sym != mem.nil_symbol_id {
-							mod_exports := r.bound.symbols.get(mod_sym).exports
-							if mod_exports != nil_symbol_table_id {
-								if name_atom != default_atom {
-									res := r.bound.symbol_tables.get(mod_exports, name_atom)
-									if res != mem.nil_symbol_id {
-										sym_flags := r.bound.symbols.get(res).flags
-										if (sym_flags & meaning & sym_module_member) != 0 {
-											if !(lk == .source_file
-												&& r.bound.common_js_module_indicator != mem.nil_node_id
-												&& (sym_flags & sym_type) == 0) {
-												return res
-											}
+					is_sf := lk == .source_file
+					if is_sf && !r.bound.is_external_or_commonjs_module() {
+						break
+					}
+					mod_sym := if is_sf { r.bound.symbol } else { r.bound.symbol_of(location) }
+					if mod_sym != mem.nil_symbol_id {
+						mod_exports := r.bound.symbols.get(mod_sym).exports
+						if mod_exports != nil_symbol_table_id {
+							if (meaning & sym_module_member) != 0 && name_atom != default_atom {
+								res := r.bound.symbol_tables.get(mod_exports, name_atom)
+								if res != mem.nil_symbol_id {
+									sym_flags := r.bound.symbols.get(res).flags
+									if (sym_flags & meaning & sym_module_member) != 0 {
+										if !(is_sf
+											&& r.bound.common_js_module_indicator != mem.nil_node_id
+											&& (sym_flags & sym_type) == 0) {
+											return res
 										}
 									}
 								}
-								if check_default && default_atom != mem.empty_atom_id {
-									def_sym := r.bound.symbol_tables.get(mod_exports,
-										default_atom)
-									if def_sym != mem.nil_symbol_id
-										&& (r.bound.symbols.get(def_sym).flags & meaning) != 0
-										&& (lk == .source_file
-											|| (sf.kind(fast_name_of(sf, location)) == .string_literal
-												&& fast_keyword_kind(sf, location) != .global_keyword)) {
-										local_sym := get_local_symbol_for_export_default(r.bound,
-											def_sym)
-										if local_sym != mem.nil_symbol_id
-											&& r.bound.symbols.get(local_sym).name_atom == name_atom {
-											return def_sym
-										}
+							}
+							if check_default && default_atom != mem.empty_atom_id {
+								def_sym := r.bound.symbol_tables.get(mod_exports, default_atom)
+								if def_sym != mem.nil_symbol_id
+									&& (r.bound.symbols.get(def_sym).flags & meaning) != 0
+									&& (is_sf
+										|| (sf.kind(fast_name_of(sf, location)) == .string_literal
+											&& fast_keyword_kind(sf, location) != .global_keyword)) {
+									local_sym := get_local_symbol_for_export_default(r.bound,
+										def_sym)
+									if local_sym != mem.nil_symbol_id
+										&& r.bound.symbols.get(local_sym).name_atom == name_atom {
+										return def_sym
 									}
 								}
 							}
 						}
 					}
-					if lk == .source_file {
+					if is_sf {
 						break
 					}
 				}

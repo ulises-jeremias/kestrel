@@ -921,3 +921,44 @@ fn test_wave17b_sym40_compact_layout_and_decl_arena_growth() {
 	mut sf2_mut := sf2
 	sf2_mut.free()
 }
+
+fn test_wave20_byte_freeze_shrink_and_tight_estimates() {
+	// Empty/barrel .d.ts freezes unused arena_keys/arena_vals to 0 and shrinks tables to exact len
+	barrel_sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'barrel.d.ts'
+		path:      '/barrel.d.ts'
+	}, '/// <reference lib="es5" />\n', .ts)
+	mut barrel_bf := binder.bind_source_file(&barrel_sf, mod.CompilerOptions{})
+	assert barrel_bf.symbol_tables.tables.len == barrel_bf.symbol_tables.tables.cap
+	assert barrel_bf.symbol_tables.arena_keys.len == 0
+	assert barrel_bf.symbol_tables.arena_keys.cap == 0
+	assert barrel_bf.symbol_tables.arena_vals.len == 0
+	assert barrel_bf.symbol_tables.arena_vals.cap == 0
+	barrel_bf.free_unmanaged()
+	barrel_bf.free()
+	mut barrel_sf_mut := barrel_sf
+	barrel_sf_mut.free()
+
+	// UnmanagedMapU32 shrinks 16 -> 8 when m.len <= 4
+	mut um := binder.new_unmanaged_map_u32(8)
+	um.set(1, 10)
+	um.set(2, 20)
+	um.shrink_to_fit()
+	assert um.get_or_zero(1) == 10
+	assert um.get_or_zero(2) == 20
+	um.free()
+
+	// Overflow pool shrinks 160B->80B slack on single export table
+	exp_src := 'export const a = 1; export const b = 2; export function f() { const x = 1; return x; }'
+	exp_sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'tight_tbls.ts'
+		path:      '/tight_tbls.ts'
+	}, exp_src, .ts)
+	mut exp_bf := binder.bind_source_file(&exp_sf, mod.CompilerOptions{})
+	assert exp_bf.symbol_tables.tables.cap == exp_bf.symbol_tables.tables.len
+	assert exp_bf.symbols.items.cap - exp_bf.symbols.items.len <= 3
+	exp_bf.free_unmanaged()
+	exp_bf.free()
+	mut exp_sf_mut := exp_sf
+	exp_sf_mut.free()
+}

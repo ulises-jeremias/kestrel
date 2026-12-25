@@ -174,8 +174,8 @@ const empty_flat_map_u32 = mem.FlatMapU32{}
 
 @[inline]
 fn make_unmanaged_array[T](cap int, init_len int) []T {
-	c := if cap < 8 {
-		8
+	c := if cap < 2 {
+		2
 	} else if cap < init_len {
 		init_len
 	} else {
@@ -195,8 +195,8 @@ fn make_unmanaged_array[T](cap int, init_len int) []T {
 
 @[inline]
 fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
-	c := if cap < 8 {
-		8
+	c := if cap < 2 {
+		2
 	} else if cap < init_len {
 		init_len
 	} else {
@@ -216,7 +216,7 @@ fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
 
 fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	if arr.data == unsafe { nil } || arr.cap == 0 {
-		new_cap := if min_cap < 8 { 8 } else { min_cap }
+		new_cap := if min_cap < 4 { 4 } else { min_cap }
 		arr = make_unmanaged_array[T](new_cap, arr.len)
 		return
 	}
@@ -266,11 +266,22 @@ fn grow_unmanaged_array_raw[T](mut arr []T, min_cap int) {
 }
 
 fn shrink_unmanaged_array[T](mut arr []T) {
-	if arr.data == unsafe { nil } || arr.len <= 0 || arr.cap <= arr.len {
+	if arr.data == unsafe { nil } {
+		return
+	}
+	if arr.len <= 0 {
+		mem.free_noscan(arr.data)
+		unsafe {
+			arr = []T{}
+		}
+		return
+	}
+	if arr.cap <= arr.len {
 		return
 	}
 	slack := arr.cap - arr.len
-	if slack <= 8 || slack * 8 <= arr.cap {
+	slack_bytes := slack * int(sizeof(T))
+	if slack_bytes < 128 && (slack <= 8 || slack * 8 <= arr.cap) {
 		return
 	}
 	next := unsafe { C.realloc(arr.data, uint(arr.len) * uint(sizeof(T))) }
@@ -317,8 +328,8 @@ pub fn new_symbol_table_pool(cap int) SymbolTablePool {
 
 pub fn new_symbol_table_pool_ex(cap int, arena_hint int, use_small bool) SymbolTablePool {
 	if use_small {
-		ak_cap := if arena_hint < 32 { 32 } else { arena_hint }
-		t_cap := if cap < 8 { 8 } else { cap }
+		ak_cap := if arena_hint < 8 { 8 } else { arena_hint }
+		t_cap := if cap < 4 { 4 } else { cap }
 		return SymbolTablePool{
 			tables:           make_unmanaged_array[SymbolTableData](t_cap, 1)
 			arena_keys:       make_unmanaged_array_raw[mem.AtomId](ak_cap, 0)
@@ -353,7 +364,9 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 			return id
 		}
 		unsafe {
-			if p.overflow.len >= p.overflow.cap {
+			if p.overflow.cap == 0 {
+				p.overflow = make_unmanaged_array[UnmanagedSymbolTableOverflow](2, 0)
+			} else if p.overflow.len >= p.overflow.cap {
 				grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
 			}
 			ov_idx := u32(p.overflow.len)
@@ -414,7 +427,9 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 			}
 			m.set(u32(k), u32(v))
 		}
-		if p.overflow.len >= p.overflow.cap {
+		if p.overflow.cap == 0 {
+			p.overflow = make_unmanaged_array[UnmanagedSymbolTableOverflow](2, 0)
+		} else if p.overflow.len >= p.overflow.cap {
 			grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
 		}
 		ov_idx := u32(p.overflow.len)
@@ -761,7 +776,7 @@ pub mut:
 }
 
 pub fn new_symbol_slab(cap int) SymbolSlab {
-	eff_cap := if cap < 16 { 16 } else { cap }
+	eff_cap := if cap < 8 { 8 } else { cap }
 	return SymbolSlab{
 		items:     make_unmanaged_array[SymbolData](eff_cap, 1)
 		unmanaged: true

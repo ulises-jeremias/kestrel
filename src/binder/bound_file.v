@@ -761,6 +761,21 @@ pub fn (mut b BoundFile) freeze() {
 	if b.use_unmanaged_maps {
 		b.u_sym.shrink_to_fit()
 		b.u_flow.shrink_to_fit()
+		if (b.lazy_init_mask & bf_map_locals) != 0 {
+			b.u_locals.shrink_to_fit()
+		}
+		if (b.lazy_init_mask & bf_map_local_symbol) != 0 {
+			b.u_local_sym.shrink_to_fit()
+		}
+		if (b.lazy_init_mask & bf_map_next_container) != 0 {
+			b.u_next_cont.shrink_to_fit()
+		}
+		if (b.lazy_init_mask & bf_map_end_flow) != 0 {
+			b.u_end_flow.shrink_to_fit()
+		}
+		if (b.lazy_init_mask & bf_map_added_flags) != 0 {
+			b.u_add_flags.shrink_to_fit()
+		}
 	}
 }
 
