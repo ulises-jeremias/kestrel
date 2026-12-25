@@ -54,7 +54,7 @@ fn (mut p Parser) parse_statement_with_jsdoc() mem.NodeId {
 	mut res := p.parse_statement_inner()
 	if jsdoc_nodes.len > 0 && res != mem.nil_node_id {
 		p.tree.add_flags(res, ast.nf_has_jsdoc)
-		p.jsdoc_cache[u32(res)] = jsdoc_nodes
+		p.set_jsdoc_cache(res, jsdoc_nodes)
 		if p.is_js() {
 			res = p.reparse_node_with_jsdoc(res, jsdoc_nodes)
 		}
@@ -1084,7 +1084,7 @@ fn (mut p Parser) parse_class_member_with_jsdoc() mem.NodeId {
 	res := p.parse_class_member_inner()
 	if jsdoc_nodes.len > 0 && res != mem.nil_node_id {
 		p.tree.add_flags(res, ast.nf_has_jsdoc)
-		p.jsdoc_cache[u32(res)] = jsdoc_nodes
+		p.set_jsdoc_cache(res, jsdoc_nodes)
 	}
 	return res
 }

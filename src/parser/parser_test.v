@@ -295,3 +295,41 @@ async function dyn() {
 	assert cjs_specs == ['node:fs', './helper.cjs', './esm-in-cjs.mjs']
 	csf.free()
 }
+
+fn test_parse_source_file_into_ts_jsdoc_json() {
+	atoms := mem.new_preseeded_atom_table()
+	defer {
+		mut a := unsafe { atoms }
+		a.free()
+	}
+
+	mut sf_ts := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
+	parse_source_file_into(mut sf_ts, ast.SourceFileParseOptions{
+		file_name: 'a.ts'
+		path:      '/a.ts'
+	}, 'export const x: number = 1;', .ts, atoms, unsafe { nil })
+	assert sf_ts.is_frozen()
+	assert sf_ts.parse_diagnostics.len == 0
+	assert sf_ts.statement_nodes().len == 1
+	assert sf_ts.jsdoc_cache.len == 0
+	sf_ts.free()
+
+	mut sf_js := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
+	parse_source_file_into(mut sf_js, ast.SourceFileParseOptions{
+		file_name: 'b.js'
+		path:      '/b.js'
+	}, '/** @type {number} */\nconst y = 2;', .js, atoms, unsafe { nil })
+	assert sf_js.is_frozen()
+	assert sf_js.jsdoc_cache.len == 1
+	sf_js.free()
+
+	mut sf_json := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
+	parse_source_file_into(mut sf_json, ast.SourceFileParseOptions{
+		file_name: 'c.json'
+		path:      '/c.json'
+	}, '{"a": 1}', .json, atoms, unsafe { nil })
+	assert sf_json.is_frozen()
+	assert sf_json.script_kind == .json
+	assert sf_json.parse_diagnostics.len == 0
+	sf_json.free()
+}

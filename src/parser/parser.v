@@ -293,6 +293,13 @@ pub fn parse_json_source_file(opts ast.SourceFileParseOptions, source_text strin
 
 // parse_source_file_with parses source_text using an optional shared AtomTable and cooperative CancelToken.
 pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) ast.SourceFileData {
+	mut sf := ast.SourceFileData{}
+	parse_source_file_into(mut sf, opts, source_text, script_kind, atoms, cancel)
+	return sf
+}
+
+// parse_source_file_into parses source_text directly into caller-owned `out` without copying SourceFileData by value.
+pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	variant := if script_kind == .js || script_kind == .jsx || script_kind == .tsx
 		|| script_kind == .json {
@@ -323,7 +330,8 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 		32
 	}
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
-	mut p := &Parser{
+	est_scratch := if source_text.len > 4096 { 64 } else { 32 }
+	mut p := Parser{
 		sc:               scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
 		tree:             ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts,
 			eff_atoms)
@@ -331,6 +339,8 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 		source_text:      source_text
 		script_kind:      script_kind
 		language_variant: variant
+		jsdoc_cache:      ast.empty_jsdoc_cache
+		list_scratch:     []mem.NodeId{cap: est_scratch}
 		cancel_token:     unsafe { cancel }
 	}
 	p.factory = ast.new_node_factory(&p.tree, true)
@@ -339,12 +349,11 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 	// Forward scanner errors into parser diagnostics
 	p.next_token()
 
-	mut sf := if script_kind == .json {
-		p.parse_json_text()
+	if script_kind == .json {
+		p.parse_json_text_into(mut out)
 	} else {
-		p.parse_source_file_worker()
+		p.parse_source_file_worker_into(mut out)
 	}
-	p.flush_scanner_errors()
 	p.sc.free()
 	unsafe {
 		if p.list_scratch.cap > 0 {
@@ -366,11 +375,15 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 			p.not_type_arguments.slots.free()
 		}
 	}
-	sf.freeze()
-	$if !gcboehm ? {
-		unsafe { free(p) }
+	out.freeze()
+}
+
+@[inline]
+fn (mut p Parser) set_jsdoc_cache(node mem.NodeId, nodes []mem.NodeId) {
+	if p.jsdoc_cache.len == 0 && unsafe { isnil(p.jsdoc_cache.data) || p.jsdoc_cache.data == ast.empty_jsdoc_cache.data } {
+		p.jsdoc_cache = map[u32][]mem.NodeId{}
 	}
-	return sf
+	p.jsdoc_cache[u32(node)] = nodes
 }
 
 fn (mut p Parser) initialize_source_flags() {
@@ -1298,11 +1311,12 @@ fn (mut p Parser) abort_parsing_list_or_move_to_next_token(ctx ParsingContext) b
 
 // ── Top-level SourceFile & JSON parsing ───────────────────────────────────────
 
-fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
+fn (mut p Parser) parse_source_file_worker_into(mut out ast.SourceFileData) {
 	pos := p.node_pos()
 	stmts := p.parse_list(.source_elements, parse_statement_cb)
 	eof := p.parse_expected_token(.end_of_file)
 	sf_node := p.finish_node(p.factory.new_source_file(stmts, eof, pos, pos, ast.nf_none), pos)
+	p.flush_scanner_errors()
 
 	// Detect external module indicator
 	mut ext_mod := mem.nil_node_id
@@ -1330,45 +1344,45 @@ fn (mut p Parser) parse_source_file_worker() ast.SourceFileData {
 	// Extract triple-slash directives & pragmas
 	refs, type_refs, lib_refs, amd_deps, pragmas, check_js := scan_directives_and_pragmas(p.source_text)
 
-	return ast.SourceFileData{
-		file_id:                   mem.FileId(0)
-		file_name:                 p.opts.file_name
-		path:                      p.opts.path
-		text:                      p.source_text
-		line_map:                  line_map
-		line_starts:               line_map.line_starts
-		root:                      sf_node
-		script_kind:               p.script_kind
-		language_variant:          p.language_variant
-		parse_diagnostics:         p.diagnostics
-		js_diagnostics:            p.js_diagnostics
-		jsdoc_diagnostics:         p.jsdoc_diagnostics
-		identifiers:               []mem.AtomId{}
-		referenced_files:          refs
-		type_reference_directives: type_refs
-		lib_directives:            lib_refs
-		amd_dependencies:          amd_deps
-		imports:                   p.imports
-		module_augmentations:      p.module_augmentations
-		ambient_module_names:      p.ambient_module_names
-		comment_directives:        p.sc.state.comment_directives
-		pragmas:                   pragmas
-		check_js_directive:        check_js
-		is_declaration_file:       p.is_declaration_file()
-		external_module_indicator: ext_mod
-		node_count:                p.factory.node_count
-		identifier_count:          p.identifier_count
-		has_decorated_parameter:   p.has_decorated_parameter
-		has_enum_declaration:      p.has_enum_declaration
-		export_statements:         p.export_statements
-		has_arguments_identifier:  p.has_arguments_identifier
-		text_len_cached:           u32(p.source_text.len)
-		jsdoc_cache:               p.jsdoc_cache
-		tree:                      p.tree
-	}
+	out.file_id = mem.FileId(0)
+	out.file_name = p.opts.file_name
+	out.path = p.opts.path
+	out.text = p.source_text
+	out.line_map = line_map
+	out.line_starts = line_map.line_starts
+	out.root = sf_node
+	out.script_kind = p.script_kind
+	out.language_variant = p.language_variant
+	out.parse_diagnostics = p.diagnostics
+	out.js_diagnostics = p.js_diagnostics
+	out.jsdoc_diagnostics = p.jsdoc_diagnostics
+	out.identifiers = []mem.AtomId{}
+	out.referenced_files = refs
+	out.type_reference_directives = type_refs
+	out.lib_directives = lib_refs
+	out.amd_dependencies = amd_deps
+	out.imports = p.imports
+	out.module_augmentations = p.module_augmentations
+	out.ambient_module_names = p.ambient_module_names
+	out.comment_directives = p.sc.state.comment_directives
+	out.pragmas = pragmas
+	out.check_js_directive = check_js
+	out.is_declaration_file = p.is_declaration_file()
+	out.external_module_indicator = ext_mod
+	out.common_js_module_indicator = mem.nil_node_id
+	out.node_count = p.factory.node_count
+	out.identifier_count = p.identifier_count
+	out.has_decorated_parameter = p.has_decorated_parameter
+	out.has_enum_declaration = p.has_enum_declaration
+	out.export_statements = p.export_statements
+	out.has_arguments_identifier = p.has_arguments_identifier
+	out.text_len_cached = u32(p.source_text.len)
+	out.jsdoc_cache = p.jsdoc_cache
+	out.tree = p.tree
+	out.frozen = false
 }
 
-fn (mut p Parser) parse_json_text() ast.SourceFileData {
+fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
 	pos := p.node_pos()
 	mut stmts := mem.empty_node_list_id
 	mut eof := mem.nil_node_id
@@ -1434,22 +1448,44 @@ fn (mut p Parser) parse_json_text() ast.SourceFileData {
 		eof = p.parse_expected_token(.end_of_file)
 	}
 	sf_node := p.finish_node(p.factory.new_source_file(stmts, eof, pos, pos, ast.nf_json_file), pos)
+	p.flush_scanner_errors()
 	line_map := diag.new_line_map(p.source_text)
-	return ast.SourceFileData{
-		file_id:           mem.FileId(0)
-		file_name:         p.opts.file_name
-		path:              p.opts.path
-		text:              p.source_text
-		line_map:          line_map
-		line_starts:       line_map.line_starts
-		root:              sf_node
-		script_kind:       .json
-		language_variant:  .standard
-		parse_diagnostics: p.diagnostics
-		node_count:        p.factory.node_count
-		text_len_cached:   u32(p.source_text.len)
-		tree:              p.tree
-	}
+	out.file_id = mem.FileId(0)
+	out.file_name = p.opts.file_name
+	out.path = p.opts.path
+	out.text = p.source_text
+	out.line_map = line_map
+	out.line_starts = line_map.line_starts
+	out.root = sf_node
+	out.script_kind = .json
+	out.language_variant = .standard
+	out.parse_diagnostics = p.diagnostics
+	out.js_diagnostics = []diag.Diagnostic{}
+	out.jsdoc_diagnostics = []diag.Diagnostic{}
+	out.identifiers = []mem.AtomId{}
+	out.referenced_files = []ast.FileReference{}
+	out.type_reference_directives = []ast.FileReference{}
+	out.lib_directives = []ast.FileReference{}
+	out.amd_dependencies = []string{}
+	out.imports = []mem.NodeId{}
+	out.module_augmentations = []mem.NodeId{}
+	out.ambient_module_names = []string{}
+	out.comment_directives = []ast.CommentDirective{}
+	out.pragmas = []ast.Pragma{}
+	out.check_js_directive = none
+	out.is_declaration_file = false
+	out.external_module_indicator = mem.nil_node_id
+	out.common_js_module_indicator = mem.nil_node_id
+	out.node_count = p.factory.node_count
+	out.identifier_count = 0
+	out.has_decorated_parameter = false
+	out.has_enum_declaration = false
+	out.export_statements = 0
+	out.has_arguments_identifier = false
+	out.text_len_cached = u32(p.source_text.len)
+	out.jsdoc_cache = ast.empty_jsdoc_cache
+	out.tree = p.tree
+	out.frozen = false
 }
 
 fn (p &Parser) json_node_span(node mem.NodeId) (int, int) {

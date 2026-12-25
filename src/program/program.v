@@ -377,8 +377,8 @@ fn (mut c WorkerModResCache) put(dir string, spec string, mode u8, entry WorkerM
 	}
 	if c.slots.len == 0 {
 		c.rehash(512)
-		if c.key_arena.cap < 16384 {
-			mem.grow_unmanaged_array(mut c.key_arena, 16384)
+		if c.key_arena.cap < 32768 {
+			mem.grow_unmanaged_array(mut c.key_arena, 32768)
 		}
 		if c.entries.cap < 256 {
 			c.entries = []WorkerModResCacheEntry{cap: 256}
@@ -1125,28 +1125,32 @@ pub fn create_program(opts ProgramOptions) &Program {
 	// Wire resolved_imports map and file_deps using final FileIds
 	collect_incoming := prog.options.composite.is_true() && prog.options.config_file_path != ''
 	mut incoming_by_dst := map[u32][]IncomingImportRef{}
-	for f_idx, p_idx in ordered_pool_idxs {
-		r := parsed_pool.slot_ptr(p_idx)
-		src_fid := prog.files[f_idx].file_id
-		for rr in r.next_refs {
-			if rr.is_import || rr.is_file_dep {
-				dst_p_idx := seen_pool.get_or(rr.job.canon_path, -1)
-				if dst_p_idx >= 0 {
-					dst_fp1 := pool_to_file_p1[dst_p_idx]
-					if dst_fp1 > 0 {
-						dst_fid := prog.files[int(dst_fp1) - 1].file_id
-						if rr.imp_node != mem.nil_node_id {
-							key := (u64(src_fid) << 32) | u64(rr.imp_node)
-							prog.resolved_imports[key] = dst_fid
-						}
-						if collect_incoming {
-							incoming_by_dst[u32(dst_fid)] << IncomingImportRef{
-								src_fid:  src_fid
-								imp_node: rr.imp_node
+	need_resolved_imports := !(prog.options.list_files_only.is_true()
+		|| (prog.options.no_check.is_true() && !is_inc && isnil(opts.file_cache)))
+	if need_resolved_imports || collect_incoming || is_inc {
+		for f_idx, p_idx in ordered_pool_idxs {
+			r := parsed_pool.slot_ptr(p_idx)
+			src_fid := prog.files[f_idx].file_id
+			for rr in r.next_refs {
+				if rr.is_import || rr.is_file_dep {
+					dst_p_idx := seen_pool.get_or(rr.job.canon_path, -1)
+					if dst_p_idx >= 0 {
+						dst_fp1 := pool_to_file_p1[dst_p_idx]
+						if dst_fp1 > 0 {
+							dst_fid := prog.files[int(dst_fp1) - 1].file_id
+							if need_resolved_imports && rr.imp_node != mem.nil_node_id {
+								key := (u64(src_fid) << 32) | u64(rr.imp_node)
+								prog.resolved_imports[key] = dst_fid
 							}
-						}
-						if is_inc {
-							prog.file_deps[u32(src_fid)] << u32(dst_fid)
+							if collect_incoming {
+								incoming_by_dst[u32(dst_fid)] << IncomingImportRef{
+									src_fid:  src_fid
+									imp_node: rr.imp_node
+								}
+							}
+							if is_inc {
+								prog.file_deps[u32(src_fid)] << u32(dst_fid)
+							}
 						}
 					}
 				}
@@ -2480,22 +2484,18 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 		}
 	}
 
-	// Full parse + bind
+	// Full parse + bind directly into caller-owned heap structs (zero ABI struct-return memcpy)
 	tp0 := time.sys_mono_now()
 	sk := ast.script_kind_from_file_name(job.file_name)
 	mut sf_ptr := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
-	unsafe {
-		*sf_ptr = parser.parse_source_file_with(ast.SourceFileParseOptions{
-			file_name: job.file_name
-			path:      job.canon_path
-		}, text, sk, atoms, cancel)
-	}
+	parser.parse_source_file_into(mut sf_ptr, ast.SourceFileParseOptions{
+		file_name: job.file_name
+		path:      job.canon_path
+	}, text, sk, atoms, cancel)
 	tp1 := time.sys_mono_now()
 
-	mut bf_ptr := unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }
-	unsafe {
-		*bf_ptr = binder.bind_source_file(sf_ptr, opts)
-	}
+	mut bf_ptr := unsafe { &binder.BoundFile(vcalloc(int(sizeof(binder.BoundFile)))) }
+	binder.bind_source_file_into_zeroed(mut bf_ptr, sf_ptr, opts)
 	tb1 := time.sys_mono_now()
 
 	res.ok = true
@@ -2524,6 +2524,22 @@ fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable
 
 	populate_job_refs(mut res, fsys, &opts, resolver, res_mode_cache, mut local_res,
 		lib_dir, case_sensitive, allow_js, explain_files)
+
+	if !compute_hash && isnil(file_cache) && opts.no_emit.is_true() && !opts.composite.is_true()
+		&& !opts.incremental.is_true() {
+		if opts.no_check.is_true() {
+			drop_unused_flow_data(mut bf_ptr)
+			if sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
+				&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
+				&& res.missing_refs.len == 0 {
+				release_dts_text_safely(mut sf_ptr, mut bf_ptr)
+			}
+		} else if sf_ptr.is_declaration_file
+			&& (opts.skip_lib_check.is_true()
+				|| (job.is_lib && opts.skip_default_lib_check.is_true())) {
+			drop_unused_flow_data(mut bf_ptr)
+		}
+	}
 }
 
 fn compute_common_source_dir_of_files(file_names []string, current_dir string, case_sensitive bool) string {

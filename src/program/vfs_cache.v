@@ -249,8 +249,8 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
 	if m.slots.len == 0 {
 		m.rehash(128)
-		if m.text_arena.cap < 8192 {
-			mem.grow_unmanaged_array(mut m.text_arena, 8192)
+		if m.text_arena.cap < 16384 {
+			mem.grow_unmanaged_array(mut m.text_arena, 16384)
 		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
@@ -376,12 +376,12 @@ fn (mut m UnmanagedStrI32Map) reserve(entries int) {
 	if cap > m.slots.len {
 		m.rehash(cap)
 	}
-	want_arena := if entries * 48 < 4096 {
+	want_arena := if entries * 64 < 4096 {
 		4096
-	} else if entries * 48 > 262144 {
-		262144
+	} else if entries * 64 > 1048576 {
+		1048576
 	} else {
-		entries * 48
+		entries * 64
 	}
 	if want_arena > m.text_arena.cap {
 		mem.grow_unmanaged_array(mut m.text_arena, want_arena)
