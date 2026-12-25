@@ -795,6 +795,31 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 		}
 		return c.create_array_type(c.store.never_type, false)
 	}
+	if elems.len <= 8 {
+		mut s_elems := [8]mem.TypeId{}
+		for i, el in elems {
+			if c.sf.kind(el) == .spread_element {
+				sp := c.check_expression(c.sf.tree.expression_of(el))
+				s_elems[i] = c.get_iterated_type(sp)
+			} else {
+				ctx_elem := if nn_ctx != mem.nil_type_id {
+					c.get_contextual_element_type(nn_ctx, i)
+				} else {
+					mem.nil_type_id
+				}
+				et := c.check_expression_with_contextual_type(el, ctx_elem)
+				s_elems[i] = if preserve_literals || (ctx_elem != mem.nil_type_id
+					&& (c.return_context_preserves_literals(ctx_elem)
+						|| (c.store.flags(et) & (tf_string_literal | tf_number_literal | tf_boolean_literal | tf_big_int_literal)) == 0)) {
+					c.store.get_regular_type_of_literal_type(et)
+				} else {
+					c.get_widened_type(et)
+				}
+			}
+		}
+		bct := c.get_best_common_type(ptr_view(unsafe { &s_elems[0] }, elems.len))
+		return c.create_array_type(bct, false)
+	}
 	mut elem_types := []mem.TypeId{cap: elems.len}
 	for i, el in elems {
 		if c.sf.kind(el) == .spread_element {
@@ -818,6 +843,9 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 		}
 	}
 	bct := c.get_best_common_type(elem_types)
+	unsafe {
+		elem_types.free()
+	}
 	return c.create_array_type(bct, false)
 }
 
@@ -3492,7 +3520,13 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 	tp_list := c.get_type_parameters_of_declaration(decl)
 	ts, tl := c.store.alloc_type_list(tp_list)
 	params := c.sf.tree.list_slice(c.sf.tree.parameters_of(decl))
-	mut sig_params := []SignatureParam{cap: params.len}
+	mut s_params := [8]SignatureParam{}
+	mut s_n := 0
+	mut h_params := if params.len > 8 {
+		[]SignatureParam{cap: params.len}
+	} else {
+		empty_view[SignatureParam]()
+	}
 	mut min_args := u16(0)
 	mut has_rest := false
 	for pn in params {
@@ -3512,7 +3546,7 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 		} else {
 			c.store.any_type
 		}
-		sig_params << SignatureParam{
+		sp := SignatureParam{
 			name_atom:   c.intern_atom(pname)
 			symbol:      c.get_resolved_symbol(pv.name)
 			param_type:  p_ty
@@ -3520,9 +3554,25 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 			is_rest:     is_rest
 			has_init:    pv.initializer != mem.nil_node_id
 		}
+		if params.len <= 8 {
+			s_params[s_n] = sp
+			s_n++
+		} else {
+			h_params << sp
+		}
+	}
+	sig_params := if params.len <= 8 {
+		ptr_view(unsafe { &s_params[0] }, s_n)
+	} else {
+		h_params
 	}
 	ps, pl := c.store.sig_params.alloc_slice(sig_params)
 	min_args = c.compute_min_arg_count(sig_params)
+	if params.len > 8 {
+		unsafe {
+			h_params.free()
+		}
+	}
 	mut sflags := sig_none
 	if has_rest {
 		sflags |= sig_has_rest_parameter
@@ -5985,7 +6035,13 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 	ts, tl := c.store.alloc_type_list(tp_list)
 
 	param_nodes := c.sf.tree.list_slice(c.sf.tree.parameters_of(decl))
-	mut sig_params := []SignatureParam{cap: param_nodes.len}
+	mut s_params := [8]SignatureParam{}
+	mut s_n := 0
+	mut h_params := if param_nodes.len > 8 {
+		[]SignatureParam{cap: param_nodes.len}
+	} else {
+		empty_view[SignatureParam]()
+	}
 	mut this_param_ty := mem.nil_type_id
 	mut this_param_name := mem.empty_atom_id
 	mut min_args := u16(0)
@@ -6023,7 +6079,7 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 			}
 			p_ty = if cp_ty != mem.nil_type_id { cp_ty } else { c.store.any_type }
 		}
-		sig_params << SignatureParam{
+		sp := SignatureParam{
 			name_atom:   c.intern_atom(pname)
 			symbol:      c.get_resolved_symbol(pv.name)
 			param_type:  p_ty
@@ -6031,8 +6087,19 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 			is_rest:     is_rest
 			has_init:    pv.initializer != mem.nil_node_id
 		}
+		if param_nodes.len <= 8 {
+			s_params[s_n] = sp
+			s_n++
+		} else {
+			h_params << sp
+		}
 	}
 
+	sig_params := if param_nodes.len <= 8 {
+		ptr_view(unsafe { &s_params[0] }, s_n)
+	} else {
+		h_params
+	}
 	ps, pl := c.store.sig_params.alloc_slice(sig_params)
 	min_args = c.compute_min_arg_count(sig_params)
 
@@ -6103,6 +6170,11 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 			ret_ty = ctx_ret
 		} else {
 			ret_ty = c.store.any_type
+		}
+	}
+	if param_nodes.len > 8 {
+		unsafe {
+			h_params.free()
 		}
 	}
 

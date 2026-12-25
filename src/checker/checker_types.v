@@ -6559,10 +6559,10 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 					}
 					c.store.publish_members_raw(inst_obj, p_ptr, p_len, c_ptr, c_len,
 						ct_ptr, ct_len, ix_ptr, ix_len)
-					if !hit_resolving && c_len == 0 && ct_len == 0 && ix_len == 0 && p_len <= 16 {
+					if !hit_resolving && c_len == 0 && ct_len == 0 && ix_len == 0 && p_len <= 64 {
 						mut all_conc := true
 						for si in 0 .. p_len {
-							sp := s_props[si]
+							sp := if p_len <= 16 { s_props[si] } else { h_props[si] }
 							if sp.has_write() || (c.store.known_tp_var_mask(sp.prop_type) & 5) != 5 {
 								all_conc = false
 								break
@@ -7106,6 +7106,12 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	}
 	rem_len := if sig.type_params_len <= 8 { s_rem_len } else { h_rem_tps.len }
 	mut sig_changed := tp_old.len > 0 || rem_len != int(sig.type_params_len)
+	if tp_old.len > 0 {
+		unsafe {
+			tp_old.free()
+			tp_new.free()
+		}
+	}
 	if !c.has_tuple_rest_inst_ex(sig_id, eff_mapper) {
 		c.instantiation_depth--
 		c.active_sig_insts.delete(skey)
@@ -7126,12 +7132,6 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		if h_rem_tps.len > 0 {
 			unsafe {
 				h_rem_tps.free()
-			}
-		}
-		if tp_old.len > 0 {
-			unsafe {
-				tp_old.free()
-				tp_new.free()
 			}
 		}
 		if !sig_changed && sig.params_len == 0 && sig.resolved_ret_type == mem.nil_type_id
@@ -7710,8 +7710,79 @@ fn (mut c Checker) try_evaluate_builtin_utility_type(name string, targs []mem.Ty
 }
 
 fn (mut c Checker) apply_mapped_transform(ty mem.TypeId, add_opt bool, remove_opt bool, add_ro bool, remove_ro bool) mem.TypeId {
+	if (c.store.flags(ty) & tf_union) != 0 {
+		members := c.get_union_members(ty)
+		mut parts := []mem.TypeId{cap: members.len}
+		mut changed := false
+		for m in members {
+			mf := c.store.flags(m)
+			if (mf & (tf_object | tf_intersection | tf_union)) == 0 && c.store.kind(m) != .tuple {
+				parts << m
+				continue
+			}
+			tm := c.apply_mapped_transform(m, add_opt, remove_opt, add_ro, remove_ro)
+			if tm != m {
+				changed = true
+			}
+			parts << tm
+		}
+		res_u := if changed { c.get_union_type(parts) } else { ty }
+		unsafe {
+			parts.free()
+		}
+		return res_u
+	}
+	sd := c.store.get(ty)
+	if sd.kind == .tuple {
+		elems := c.store.tuple_elem_slice(sd.scalar0, sd.scalar1)
+		if c.type_contains_type_parameter(ty) && elems.any(it.is_rest) {
+			return ty
+		}
+		is_ro := if add_ro {
+			true
+		} else if remove_ro {
+			false
+		} else {
+			(sd.object_flags & of_is_readonly) != 0
+		}
+		mut new_elems := []TupleElementInfo{cap: elems.len}
+		for e in elems {
+			mut val_ty := e.element_type
+			mut is_opt := e.is_optional
+			if add_opt {
+				is_opt = true
+			} else if remove_opt {
+				is_opt = false
+			}
+			if is_opt && !e.is_optional && c.strict_null_checks() {
+				val_ty = c.get_optional_type(val_ty, true)
+			}
+			mut eflags := if is_opt { elem_optional } else { elem_required }
+			if e.is_rest {
+				eflags |= elem_rest
+			} else if e.flags == elem_variadic {
+				eflags = elem_variadic
+			}
+			new_elems << TupleElementInfo{
+				flags:        eflags
+				element_type: val_ty
+				labeled_name: e.labeled_name
+				is_optional:  is_opt
+				is_rest:      e.is_rest
+			}
+		}
+		res_tup := c.store.create_tuple_type(new_elems, is_ro, mem.nil_type_id)
+		unsafe {
+			new_elems.free()
+		}
+		return res_tup
+	}
 	if c.type_contains_type_parameter(ty) {
 		return ty
+	}
+	if !add_opt && !remove_opt && (add_ro || remove_ro) && c.is_array_type(ty) {
+		is_ro := if add_ro { true } else { false }
+		return c.create_array_type(c.get_element_type_of_array_type(ty), is_ro)
 	}
 	rm := c.resolve_structured_type_members(ty)
 	mut props := []PropertyInfo{cap: int(rm.props_len)}
@@ -7978,7 +8049,11 @@ fn (mut c Checker) wrap_for_await_awaited_type(ty mem.TypeId) mem.TypeId {
 			}
 			parts << wm
 		}
-		return if changed { c.get_union_type(parts) } else { ty }
+		res_w := if changed { c.get_union_type(parts) } else { ty }
+		unsafe {
+			parts.free()
+		}
+		return res_w
 	}
 	if d.kind == .type_parameter {
 		aw_gid := c.env.lookup_global('Awaited')
@@ -8168,14 +8243,25 @@ fn (mut c Checker) object_could_contain_type_vars(ty mem.TypeId) bool {
 	if (bits & 4) != 0 {
 		return (bits & 8) != 0
 	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (d.kind == .interface && (d.object_flags & of_anonymous) == 0
+			&& c.interface_is_top_level(d.symbol))
+		|| (d.kind == .object && d.symbol != nil_global_symbol_id
+			&& (c.env.symbol_flags(d.symbol) & (binder.sym_class | binder.sym_enum | binder.sym_value_module)) != 0) {
+		c.store.set_tp_var_bits(ty, 5)
+		return false
+	}
 	if cached := c.object_has_tp_cache.get(u64(ty)) {
 		return cached == 2
 	}
 	c.tp_seen_scratch.clear()
 	res := c.type_has_any_vars_worker(ty, 0)
 	v := u8(if res { 2 } else { 1 })
-	d := c.store.get(ty)
-	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none {
+	can_cache_lazy := !res && d.kind == .object && (d.object_flags & of_instantiated) != 0
+		&& d.type0 != mem.nil_type_id && d.scalar0 != 0 && c.store.get_members(d.type0) != none
+	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none
+		|| can_cache_lazy {
 		c.object_has_tp_cache.set(u64(ty), v)
 		c.store.set_tp_var_bits(ty, if res { u8(12) } else { u8(4) })
 	}

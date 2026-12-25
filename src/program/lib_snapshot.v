@@ -193,8 +193,15 @@ fn snapshot_mem_key(lib_name string, target int) string {
 }
 
 fn snapshot_disk_path_v6(cache_dir string, lib_name string, target int) string {
-	safe_name := lib_name.replace('/', '_').replace('\\', '_')
-	return os.join_path(cache_dir, '${safe_name}.${target}.v${klib_version}.klib')
+	safe_name := if lib_name.contains('/') || lib_name.contains('\\') {
+		lib_name.replace('/', '_').replace('\\', '_')
+	} else {
+		lib_name
+	}
+	if cache_dir != '' && cache_dir[cache_dir.len - 1] == `/` {
+		return '${cache_dir}${safe_name}.${target}.v${klib_version}.klib'
+	}
+	return '${cache_dir}/${safe_name}.${target}.v${klib_version}.klib'
 }
 
 fn stat_os_lib_file(path string) (bool, u64, i64, i64) {
@@ -393,8 +400,8 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 	if !stat_ok || st_size == 0 {
 		return none
 	}
-	key := snapshot_mem_key(lib_name, target)
 	if s.keep_in_memory {
+		key := snapshot_mem_key(lib_name, target)
 		s.mu.rlock()
 		snap := s.cache[key] or { unsafe { nil } }
 		s.mu.runlock()
@@ -569,6 +576,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 			return none
 		}
 		mp.close()
+		key := snapshot_mem_key(lib_name, target)
 		mut snap := unsafe { dec }
 		s.mu.lock()
 		if existing := s.cache[key] {
@@ -1204,9 +1212,12 @@ fn append_node_pairs(node_ids []mem.NodeId, m &mem.FlatMapU32, mut out []Snapsho
 @[direct_array_access]
 fn populate_unmanaged_node_pairs_slice(pairs []SnapshotPair, off int, cnt int) binder.UnmanagedMapU32 {
 	mut m := binder.new_unmanaged_map_u32(cnt)
-	for i in off .. off + cnt {
-		p := pairs[i]
-		m.set(p.key, p.val)
+	unsafe {
+		pptr := &SnapshotPair(pairs.data)
+		for i := off; i < off + cnt; i++ {
+			p := pptr[i]
+			m.set(p.key, p.val)
+		}
 	}
 	return m
 }
@@ -1294,28 +1305,68 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 				slot.small_off = u32(arena_cursor)
 				slot.small_len = u16(tlen)
 				slot.small_cap = u16(tlen)
-				for j in 0 .. tlen {
-					sk := tbl_keys[kv_cursor + j]
-					sv := mem.SymbolId(tbl_vals[kv_cursor + j])
-					mapped := remap_snap_atom(sk, snap_preseeded, dyn_remap, pre_remap,
-						fast_preseed)
-					pool.arena_keys[arena_cursor + j] = mapped
-					pool.arena_vals[arena_cursor + j] = sv
+				if fast_preseed {
+					for j in 0 .. tlen {
+						sk := tbl_keys[kv_cursor + j]
+						sv := mem.SymbolId(tbl_vals[kv_cursor + j])
+						mapped := if sk > snap_preseeded {
+							d_idx := sk - snap_preseeded - 1
+							if d_idx < u32(dyn_remap.len) {
+								dyn_remap[d_idx]
+							} else {
+								mem.empty_atom_id
+							}
+						} else {
+							mem.AtomId(sk)
+						}
+						pool.arena_keys[arena_cursor + j] = mapped
+						pool.arena_vals[arena_cursor + j] = sv
+					}
+				} else {
+					for j in 0 .. tlen {
+						sk := tbl_keys[kv_cursor + j]
+						sv := mem.SymbolId(tbl_vals[kv_cursor + j])
+						mapped := remap_snap_atom(sk, snap_preseeded, dyn_remap, pre_remap,
+							false)
+						pool.arena_keys[arena_cursor + j] = mapped
+						pool.arena_vals[arena_cursor + j] = sv
+					}
 				}
 				arena_cursor += tlen
 			}
 		} else {
 			mut u_entries := binder.new_unmanaged_map_u32(tlen)
 			mut u_keys := make_unmanaged_array_raw[mem.AtomId](tlen, tlen)
-			for j in 0 .. tlen {
-				sk := tbl_keys[kv_cursor + j]
-				sv := tbl_vals[kv_cursor + j]
-				mapped := remap_snap_atom(sk, snap_preseeded, dyn_remap, pre_remap,
-					fast_preseed)
-				unsafe {
-					(&mem.AtomId(u_keys.data))[j] = mapped
+			if fast_preseed {
+				for j in 0 .. tlen {
+					sk := tbl_keys[kv_cursor + j]
+					sv := tbl_vals[kv_cursor + j]
+					mapped := if sk > snap_preseeded {
+						d_idx := sk - snap_preseeded - 1
+						if d_idx < u32(dyn_remap.len) {
+							dyn_remap[d_idx]
+						} else {
+							mem.empty_atom_id
+						}
+					} else {
+						mem.AtomId(sk)
+					}
+					unsafe {
+						(&mem.AtomId(u_keys.data))[j] = mapped
+					}
+					u_entries.set(u32(mapped), sv)
 				}
-				u_entries.set(u32(mapped), sv)
+			} else {
+				for j in 0 .. tlen {
+					sk := tbl_keys[kv_cursor + j]
+					sv := tbl_vals[kv_cursor + j]
+					mapped := remap_snap_atom(sk, snap_preseeded, dyn_remap, pre_remap,
+						false)
+					unsafe {
+						(&mem.AtomId(u_keys.data))[j] = mapped
+					}
+					u_entries.set(u32(mapped), sv)
+				}
 			}
 			ov_idx := u32(pool.overflow.len)
 			unsafe {
@@ -1374,16 +1425,37 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 	fd_ptr := unsafe { &mem.NodeId(flat_decls.data) }
 	mut da_cursor := u32(0)
 	for i, sym in snap_syms {
-		mapped_atom := remap_snap_atom(sym.name_atom, snap_preseeded, dyn_remap, pre_remap,
-			fast_preseed)
+		mapped_atom := if fast_preseed {
+			sid := sym.name_atom
+			if sid > snap_preseeded {
+				d_idx := sid - snap_preseeded - 1
+				if d_idx < u32(dyn_remap.len) {
+					dyn_remap[d_idx]
+				} else {
+					mem.empty_atom_id
+				}
+			} else {
+				mem.AtomId(sid)
+			}
+		} else {
+			remap_snap_atom(sym.name_atom, snap_preseeded, dyn_remap, pre_remap, false)
+		}
 		mut d_start := u32(0)
 		d_len := sym.decl_len
 		if d_len == 1 && int(sym.decl_off) < flat_decls.len {
 			d_start = unsafe { u32(fd_ptr[sym.decl_off]) }
 		} else if d_len > 1 && has_unmanaged_da {
 			d_start = da_cursor
-			unsafe {
-				C.memcpy(da_ptr + da_cursor, fd_ptr + sym.decl_off, uint(d_len) * sizeof(mem.NodeId))
+			if d_len <= 4 {
+				for k in u32(0) .. d_len {
+					unsafe {
+						da_ptr[da_cursor + k] = fd_ptr[sym.decl_off + k]
+					}
+				}
+			} else {
+				unsafe {
+					C.memcpy(da_ptr + da_cursor, fd_ptr + sym.decl_off, uint(d_len) * sizeof(mem.NodeId))
+				}
 			}
 			da_cursor += d_len
 		}
@@ -1919,8 +1991,17 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	}
 
 	sf_root := mem.NodeId(r.u32()!)
-	line_starts := r.i32_arr()!
-	line_is_ascii := r.bool()!
+	mut line_starts := []i32{}
+	mut line_is_ascii := true
+	if list_only {
+		ls_n := int(r.u32()!)
+		r.need(ls_n * 4)!
+		r.pos += ls_n * 4
+		_ = r.bool()!
+	} else {
+		line_starts = r.i32_arr()!
+		line_is_ascii = r.bool()!
+	}
 	script_kind := unsafe { ast.ScriptKind(r.i32()!) }
 	language_variant := unsafe { ast.LanguageVariant(r.u8()!) }
 	is_declaration_file := r.bool()!
@@ -1941,11 +2022,51 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	type_reference_directives := r.file_refs()!
 	lib_directives := r.file_refs()!
 	adn := int(r.u32()!)
-	mut amd_deps := []string{cap: adn}
+	mut amd_deps := []string{cap: if list_only { 0 } else { adn }}
 	for _ in 0 .. adn {
-		amd_deps << r.read_str()!
+		if list_only {
+			r.skip_str()!
+		} else {
+			amd_deps << r.read_str()!
+		}
 	}
 	imports := r.u32_arr()!
+	if list_only {
+		if imports.len > 0 {
+			return error('klib: list_only requires tree for imports')
+		}
+		mut sf_lo := &ast.SourceFileData{
+			file_id:                    file_id
+			file_name:                  file_name
+			path:                       path
+			text:                       text
+			line_map:                   diag.LineMap{
+				line_starts: line_starts
+				is_ascii:    line_is_ascii
+			}
+			line_starts:                line_starts
+			root:                       sf_root
+			script_kind:                script_kind
+			language_variant:           language_variant
+			is_declaration_file:        is_declaration_file
+			external_module_indicator:  external_module_indicator
+			common_js_module_indicator: common_js_module_indicator
+			node_count:                 node_count
+			identifier_count:           identifier_count
+			referenced_files:           referenced_files
+			type_reference_directives:  type_reference_directives
+			lib_directives:             lib_directives
+			imports:                    imports
+			text_len_cached:            u32(hdr_text_len)
+			tree:                       ast.AstTree{
+				atoms:           eff_atoms
+				frozen:          true
+				unmanaged_lists: true
+			}
+			frozen:                     true
+		}
+		return sf_lo, &binder.BoundFile{}, content_hash
+	}
 	module_augmentations := r.u32_arr()!
 	amn := int(r.u32()!)
 	mut ambient_module_names := []string{cap: amn}
@@ -2059,13 +2180,6 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 			unmanaged_lists: true
 		}
 		frozen:                     true
-	}
-
-	if list_only {
-		if imports.len > 0 {
-			return error('klib: list_only requires tree for imports')
-		}
-		return sf, &binder.BoundFile{}, content_hash
 	}
 
 	// BoundFile POD views straight from mmap buffer
@@ -2559,6 +2673,13 @@ fn (mut r BinReader) u64() !u64 {
 	return lo | (hi << 32)
 }
 
+fn (mut r BinReader) skip_str() ! {
+	n := int(r.u32()!)
+	r.need(n)!
+	r.pos += n
+}
+
+@[direct_array_access]
 fn (mut r BinReader) read_str() !string {
 	n := int(r.u32()!)
 	r.need(n)!
@@ -2567,7 +2688,14 @@ fn (mut r BinReader) read_str() !string {
 	}
 	unsafe {
 		buf := malloc_noscan(n + 1)
-		C.memcpy(buf, &r.data[r.pos], n)
+		src := &r.data[r.pos]
+		if n <= 16 {
+			for i in 0 .. n {
+				buf[i] = src[i]
+			}
+		} else {
+			C.memcpy(buf, src, n)
+		}
 		buf[n] = 0
 		r.pos += n
 		return tos(buf, n)

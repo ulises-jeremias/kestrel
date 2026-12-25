@@ -729,3 +729,61 @@ fn test_sharded_dir_cache_large_directory_getdents64() {
 	}
 	assert !cache.file_exists(fs.combine_paths(big_dir, 'nonexistent_entry_9999.d.ts'))
 }
+
+fn test_klib_list_only_and_path_helpers() {
+	tmp := make_temp_dir('klib_list_only')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	assert join_clean_child('/tmp/klib', 'lib.es5.d.ts') == '/tmp/klib/lib.es5.d.ts'
+	assert fast_join_clean_rel('/tmp/proj/src', './sub/a.d.ts') == '/tmp/proj/src/sub/a.d.ts'
+	assert fast_join_clean_rel('/tmp/proj/src', '../up/a.d.ts') == '/tmp/proj/up/a.d.ts'
+
+	cache_dir := fs.combine_paths(tmp, 'cache')
+	lib_path := fs.combine_paths(tmp, 'lib.listonly.d.ts')
+	os.write_file(lib_path, 'interface FastOnly { id: number; }\n') or { panic(err) }
+
+	mut store1 := new_lib_snapshot_store(cache_dir)
+	store1.keep_in_memory = false
+	atoms1 := mem.new_preseeded_atom_table()
+	sf1 := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, 'interface FastOnly { id: number; }\n', .ts, atoms1, mem.new_cancel_token())
+	bf1 := binder.bind_source_file(&sf1, tsmod.CompilerOptions{})
+	store1.save_snapshot_with_stat('lib.listonly.d.ts', lib_path, sf1.text, 'h_lo', 9,
+		&sf1, &bf1)
+
+	mut store2 := new_lib_snapshot_store(cache_dir)
+	store2.keep_in_memory = false
+	atoms2 := mem.new_preseeded_atom_table()
+	mut scratch := []u8{}
+	mut dyn_remap := []mem.AtomId{}
+	mut sf_lo, mut bf_lo, txt_lo, _ := store2.try_instantiate_fast_ex_buf('lib.listonly.d.ts',
+		lib_path, lib_path, 9, atoms2, 1, false, true, true, true, mut scratch, mut dyn_remap) or {
+		panic('expected .v6.klib list_only hit')
+	}
+	assert txt_lo == ''
+	assert sf_lo.file_name == lib_path
+	assert sf_lo.line_starts.len == 0
+	assert sf_lo.node_count == sf1.node_count
+	assert isnil(bf_lo.sf)
+	unsafe {
+		if !isnil(bf_lo) {
+			bf_lo.free()
+		}
+		if !isnil(sf_lo) {
+			sf_lo.free()
+		}
+		scratch.free()
+	}
+	if dyn_remap.cap > 0 {
+		mem.free_unmanaged_array(mut dyn_remap)
+	}
+	atoms2.free()
+	mut m_bf1 := bf1
+	mut m_sf1 := sf1
+	m_bf1.free()
+	m_sf1.free()
+	atoms1.free()
+}

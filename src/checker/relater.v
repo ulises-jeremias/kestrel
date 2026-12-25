@@ -686,7 +686,14 @@ fn (mut c Checker) get_widened_type_for_error_reporting(source mem.TypeId, targe
 			widened << wm
 		}
 		if changed {
-			return c.get_union_type(widened)
+			res_w := c.get_union_type(widened)
+			unsafe {
+				widened.free()
+			}
+			return res_w
+		}
+		unsafe {
+			widened.free()
 		}
 	}
 	return source
@@ -1160,7 +1167,15 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 						}
 					}
 					inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
+					unsafe {
+						inf_vals.free()
+						infer_p.free()
+					}
 					t_branch = c.instantiate_type(t_branch, inf_mapper)
+				} else {
+					unsafe {
+						infer_p.free()
+					}
 				}
 			}
 			mut f_branch := sd.type3
@@ -2744,17 +2759,24 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	exact_opt := c.exact_optional_property_types()
 	strict_null := c.strict_null_checks()
 
+	if sm.props_len == 0 && !sm.has_string_index && tm.has_required_prop
+		&& state.error_node == mem.nil_node_id {
+		return .false_
+	}
+
 	// 3. Properties relation
 	mut s_this_mapper := nil_mapper_id
-	if sd.kind == .interface {
-		if s_this := c.get_this_type_if_present(source) {
-			s_this_mapper = c.store.create_simple_type_mapper(s_this, source)
-		}
-	}
 	mut t_this_mapper := nil_mapper_id
-	if td.kind == .interface {
-		if t_this := c.get_this_type_if_present(target) {
-			t_this_mapper = c.store.create_simple_type_mapper(t_this, target)
+	if sm.props_len > 0 && tm.props_len > 0 {
+		if sd.kind == .interface {
+			if s_this := c.get_this_type_if_present(source) {
+				s_this_mapper = c.store.create_simple_type_mapper(s_this, source)
+			}
+		}
+		if td.kind == .interface {
+			if t_this := c.get_this_type_if_present(target) {
+				t_this_mapper = c.store.create_simple_type_mapper(t_this, target)
+			}
 		}
 	}
 	if !tm.has_required_prop && tm.props_len >= 16 && sm.props_len < tm.props_len {
@@ -2801,11 +2823,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 						s_prop_ty = sp_ov
 					}
 				}
-				if s_this_mapper != nil_mapper_id {
+				if s_this_mapper != nil_mapper_id
+					&& (c.store.get_tp_var_bits(s_prop_ty) & 3) != 1 {
 					s_prop_ty = c.instantiate_type(s_prop_ty, s_this_mapper)
 				}
 				mut t_prop_ty := tp.prop_type
-				if t_this_mapper != nil_mapper_id {
+				if t_this_mapper != nil_mapper_id
+					&& (c.store.get_tp_var_bits(t_prop_ty) & 3) != 1 {
 					t_prop_ty = c.instantiate_type(t_prop_ty, t_this_mapper)
 				}
 				if sp.is_optional() && strict_null && !exact_opt {
@@ -2888,11 +2912,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 						s_prop_ty = sp_ov
 					}
 				}
-				if s_this_mapper != nil_mapper_id {
+				if s_this_mapper != nil_mapper_id
+					&& (c.store.get_tp_var_bits(s_prop_ty) & 3) != 1 {
 					s_prop_ty = c.instantiate_type(s_prop_ty, s_this_mapper)
 				}
 				mut t_prop_ty := tp.prop_type
-				if t_this_mapper != nil_mapper_id {
+				if t_this_mapper != nil_mapper_id
+					&& (c.store.get_tp_var_bits(t_prop_ty) & 3) != 1 {
 					t_prop_ty = c.instantiate_type(t_prop_ty, t_this_mapper)
 				}
 				if sp.is_optional() && strict_null && !exact_opt {
@@ -3291,7 +3317,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 				}
 			}
 		}
-		if strict_fn || in_callback {
+		if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
 			// Contravariant: target param assignable to source param
 			if c.relate_types(t_ty, s_ty, mut state) == .false_ {
 				state.in_signature = was_in_sig
@@ -3377,7 +3403,12 @@ fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_re
 	}
 	last_idx := sig.params_len - 1
 	if idx < last_idx || (idx == last_idx && !c.store.sig_param_at(sig.params_start + last_idx).is_rest) {
-		return c.get_sig_param_type_raw(sig_id, idx)
+		p := c.store.sig_param_at(sig.params_start + idx)
+		mut pt := c.get_sig_param_type_raw(sig_id, idx)
+		if p.is_optional && c.strict_null_checks() {
+			pt = c.get_optional_type(pt, true)
+		}
+		return pt
 	}
 	if !has_rest && !c.store.sig_param_at(sig.params_start + last_idx).is_rest {
 		return mem.nil_type_id

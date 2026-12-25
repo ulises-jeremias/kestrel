@@ -510,8 +510,25 @@ fn (mut c Checker) get_erased_ctx_mapper(mut ctx InferenceContext) MapperId {
 	if ctx.erased_mapper != nil_mapper_id {
 		return ctx.erased_mapper
 	}
-	mut tps := []mem.TypeId{cap: ctx.inferences.len}
-	mut vals := []mem.TypeId{cap: ctx.inferences.len}
+	n := ctx.inferences.len
+	if n <= 8 {
+		mut s_tps := [8]mem.TypeId{}
+		mut s_vals := [8]mem.TypeId{}
+		for i, info in ctx.inferences {
+			s_tps[i] = info.type_parameter
+			s_vals[i] = if info.has_constraint && info.constraint != mem.nil_type_id
+				&& !c.ctx_has_type_param(mut ctx, info.constraint) {
+				info.constraint
+			} else {
+				c.store.any_type
+			}
+		}
+		ctx.erased_mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_tps[0] }, n),
+			ptr_view(unsafe { &s_vals[0] }, n))
+		return ctx.erased_mapper
+	}
+	mut tps := []mem.TypeId{cap: n}
+	mut vals := []mem.TypeId{cap: n}
 	for info in ctx.inferences {
 		tps << info.type_parameter
 		if info.has_constraint && info.constraint != mem.nil_type_id
@@ -522,6 +539,10 @@ fn (mut c Checker) get_erased_ctx_mapper(mut ctx InferenceContext) MapperId {
 		}
 	}
 	ctx.erased_mapper = c.store.create_type_mapper(tps, vals)
+	unsafe {
+		tps.free()
+		vals.free()
+	}
 	return ctx.erased_mapper
 }
 
@@ -686,11 +707,135 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				}
 			}
 		}
+		unsafe {
+			non_tp_targets.free()
+			struct_targets.free()
+			erased_struct_targets.free()
+			tp_targets.free()
+			unmatched_sources.free()
+		}
 		return
 	}
 
 	// Target union: subtract non-matching literal/nullable types when inferring type param
 	if (td.flags & tf_union) != 0 {
+		n_u := int(td.scalar1)
+		if n_u <= 8 {
+			mut s_tps := [8]mem.TypeId{}
+			mut s_tp_n := 0
+			mut s_others := [8]mem.TypeId{}
+			mut s_other_n := 0
+			mut has_tp_other := false
+			for ti in 0 .. td.scalar1 {
+				tm := c.store.type_list_at(td.scalar0 + ti)
+				if c.store.kind(tm) == .type_parameter && ctx.find_param_index(tm) >= 0 {
+					s_tps[s_tp_n] = tm
+					s_tp_n++
+				} else {
+					s_others[s_other_n] = tm
+					s_other_n++
+					if !has_tp_other && c.ctx_has_type_param(mut ctx, tm) {
+						has_tp_other = true
+					}
+				}
+			}
+			if s_tp_n > 0 && (sd.flags & tf_union) != 0 {
+				mut erased_other := [8]mem.TypeId{}
+				mut em := nil_mapper_id
+				if has_tp_other {
+					em = c.get_erased_ctx_mapper(mut ctx)
+				}
+				for oi in 0 .. s_other_n {
+					om := s_others[oi]
+					erased_other[oi] = if has_tp_other && c.ctx_has_type_param(mut ctx, om) {
+						c.instantiate_type(om, em)
+					} else {
+						om
+					}
+				}
+				mut s_rem := [8]mem.TypeId{}
+				mut h_rem := if int(sd.scalar1) > 8 {
+					[]mem.TypeId{cap: int(sd.scalar1)}
+				} else {
+					empty_view[mem.TypeId]()
+				}
+				mut rem_n := 0
+				for si in 0 .. sd.scalar1 {
+					sm := c.store.type_list_at(sd.scalar0 + si)
+					mut matched_other := false
+					for oi in 0 .. s_other_n {
+						if c.is_type_assignable_to(sm, erased_other[oi]) {
+							if has_tp_other && c.ctx_has_type_param(mut ctx, s_others[oi]) {
+								c.infer_types(mut ctx, sm, s_others[oi], contravariant, depth + 1)
+							}
+							matched_other = true
+						}
+					}
+					if !matched_other {
+						if int(sd.scalar1) <= 8 {
+							s_rem[rem_n] = sm
+							rem_n++
+						} else {
+							h_rem << sm
+						}
+					}
+				}
+				has_rem := if int(sd.scalar1) <= 8 { rem_n > 0 } else { h_rem.len > 0 }
+				if has_rem {
+					rem_ty := if int(sd.scalar1) <= 8 {
+						c.get_union_type(ptr_view(unsafe { &s_rem[0] }, rem_n))
+					} else {
+						c.get_union_type(h_rem)
+					}
+					for ti_k in 0 .. s_tp_n {
+						c.infer_types(mut ctx, rem_ty, s_tps[ti_k], contravariant, depth + 1)
+					}
+				}
+				if int(sd.scalar1) > 8 {
+					unsafe {
+						h_rem.free()
+					}
+				}
+				return
+			}
+			if (sd.flags & tf_union) == 0 && td.scalar1 > 1 {
+				mut s_matched := [8]mem.TypeId{}
+				mut m_n := 0
+				mut matched_non_tp := false
+				mut em := nil_mapper_id
+				if has_tp_other {
+					em = c.get_erased_ctx_mapper(mut ctx)
+				}
+				for oi in 0 .. s_other_n {
+					om := s_others[oi]
+					if !has_tp_other || !c.ctx_has_type_param(mut ctx, om) {
+						if c.is_type_assignable_to(source, om) {
+							matched_non_tp = true
+						}
+						continue
+					}
+					erased_om := c.instantiate_type(om, em)
+					if c.is_type_assignable_to(source, erased_om) {
+						s_matched[m_n] = om
+						m_n++
+					}
+				}
+				if m_n > 0 {
+					for mi_k in 0 .. m_n {
+						c.infer_types(mut ctx, source, s_matched[mi_k], contravariant, depth + 1)
+					}
+					return
+				}
+				if matched_non_tp && s_tp_n > 0 {
+					return
+				}
+			}
+			for ti in 0 .. td.scalar1 {
+				tm := c.store.type_list_at(td.scalar0 + ti)
+				c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
+			}
+			return
+		}
 		mut tp_targets := []mem.TypeId{}
 		mut other_targets := []mem.TypeId{}
 		for ti in 0 .. td.scalar1 {
@@ -733,6 +878,12 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 					c.infer_types(mut ctx, rem_ty, tp, contravariant, depth + 1)
 				}
 			}
+			unsafe {
+				tp_targets.free()
+				other_targets.free()
+				erased_other.free()
+				remaining.free()
+			}
 			return
 		}
 		if (sd.flags & tf_union) == 0 && td.scalar1 > 1 {
@@ -756,11 +907,28 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				for tm in matched_struct {
 					c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
 				}
+				unsafe {
+					tp_targets.free()
+					other_targets.free()
+					matched_struct.free()
+				}
 				return
 			}
 			if matched_non_tp && tp_targets.len > 0 {
+				unsafe {
+					tp_targets.free()
+					other_targets.free()
+					matched_struct.free()
+				}
 				return
 			}
+			unsafe {
+				matched_struct.free()
+			}
+		}
+		unsafe {
+			tp_targets.free()
+			other_targets.free()
 		}
 		for ti in 0 .. td.scalar1 {
 			tm := c.store.type_list_at(td.scalar0 + ti)
@@ -1358,15 +1526,19 @@ fn (mut c Checker) infer_from_template_literal(mut ctx InferenceContext, str_val
 }
 
 pub fn (mut c Checker) get_inferred_types(mut ctx InferenceContext) []mem.TypeId {
+	mut result := []mem.TypeId{len: ctx.inferences.len}
+	c.fill_inferred_types_into(mut ctx, mut result)
+	return result
+}
+
+fn (mut c Checker) fill_inferred_types_into(mut ctx InferenceContext, mut result []mem.TypeId) {
 	c.infer_depth++
-	mut result := []mem.TypeId{cap: ctx.inferences.len}
-	for i in 0 .. ctx.inferences.len {
+	n_inf := ctx.inferences.len
+	for i in 0 .. n_inf {
 		ty := c.get_inferred_type_at(mut ctx, i)
 		ctx.inferences[i].inferred_type = ty
-		result << ty
+		result[i] = ty
 	}
-	// Build mapper and substitute into any dependent constraints/inferences
-	n_inf := ctx.inferences.len
 	if n_inf <= 8 {
 		mut s_tps := [8]mem.TypeId{}
 		for i in 0 .. n_inf {
@@ -1385,7 +1557,6 @@ pub fn (mut c Checker) get_inferred_types(mut ctx InferenceContext) []mem.TypeId
 		}
 	}
 	c.infer_depth--
-	return result
 }
 
 fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.TypeId {
@@ -1584,10 +1755,11 @@ pub fn (mut c Checker) get_best_common_type(types []mem.TypeId) mem.TypeId {
 	if types.len == 1 {
 		return types[0]
 	}
-	// Deduplicate candidate types first so repeated element types in large arrays are O(1)
+	mut free_uniq := false
 	uniq := if types.len <= 8 {
 		types
 	} else {
+		free_uniq = true
 		mut seen_u := mem.new_flat_map_u64[u8](types.len * 2)
 		mut dedup := []mem.TypeId{cap: types.len}
 		for t in types {
@@ -1600,7 +1772,13 @@ pub fn (mut c Checker) get_best_common_type(types []mem.TypeId) mem.TypeId {
 		dedup
 	}
 	if uniq.len == 1 {
-		return uniq[0]
+		res0 := uniq[0]
+		if free_uniq {
+			unsafe {
+				uniq.free()
+			}
+		}
+		return res0
 	}
 	// Check if there is a single supertype among candidates
 	mut best := uniq[0]
@@ -1629,10 +1807,21 @@ pub fn (mut c Checker) get_best_common_type(types []mem.TypeId) mem.TypeId {
 			}
 		}
 		if valid {
+			if free_uniq {
+				unsafe {
+					uniq.free()
+				}
+			}
 			return best
 		}
 	}
-	return c.get_union_type(uniq)
+	res_bct := c.get_union_type(uniq)
+	if free_uniq {
+		unsafe {
+			uniq.free()
+		}
+	}
+	return res_bct
 }
 
 // ============================================================================
@@ -1801,7 +1990,7 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 	for sid in sigs {
 		sd := c.store.get_sig(sid)
 		has_rest_sd := (sd.flags & sig_has_rest_parameter) != 0
-		if eff_arg_count_pre >= int(c.get_sig_min_arg_count(sid))
+		if eff_arg_count_pre >= c.effective_sig_min_arg_count(sid, type_args, eff_arg_count_pre)
 			&& (has_rest_sd || eff_arg_count_pre <= int(sd.params_len)) {
 			cand_count++
 			only_sig = sid
@@ -1910,7 +2099,7 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 		for sig_id in sigs {
 			sd0 := c.store.get_sig(sig_id)
 			has_rest0 := (sd0.flags & sig_has_rest_parameter) != 0
-			if eff_arg_count_pre < int(c.get_sig_min_arg_count(sig_id))
+			if eff_arg_count_pre < c.effective_sig_min_arg_count(sig_id, type_args, eff_arg_count_pre)
 				|| (!has_rest0 && eff_arg_count_pre > int(sd0.params_len)) {
 				continue
 			}
@@ -1975,7 +2164,7 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 	for s_i := sigs.len - 1; s_i >= 0; s_i-- {
 		cand := c.store.get_sig(sigs[s_i])
 		cand_rest := (cand.flags & sig_has_rest_parameter) != 0
-		if eff_count >= int(c.get_sig_min_arg_count(sigs[s_i]))
+		if eff_count >= c.effective_sig_min_arg_count(sigs[s_i], type_args, eff_count)
 			&& (cand_rest || eff_count <= int(cand.params_len)) {
 			last_sig = sigs[s_i]
 			break
@@ -2008,13 +2197,108 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 	return last_sig, last_ret
 }
 
+fn (mut c Checker) effective_sig_min_arg_count(sig_id mem.SignatureId, explicit_type_args []mem.TypeId, arg_count int) int {
+	raw_min := int(c.get_sig_min_arg_count(sig_id))
+	if arg_count >= raw_min || raw_min <= 0 {
+		return raw_min
+	}
+	sig := c.store.get_sig(sig_id)
+	if sig.params_len == 0 {
+		return raw_min
+	}
+	mut mapper := nil_mapper_id
+	if sig.type_params_len > 0 {
+		tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+		n_tps := tps.len
+		mut s_tps := [8]mem.TypeId{}
+		mut s_vals := [8]mem.TypeId{}
+		mut h_tps := if n_tps > 8 { []mem.TypeId{cap: n_tps} } else { empty_view[mem.TypeId]() }
+		mut h_vals := if n_tps > 8 { []mem.TypeId{cap: n_tps} } else { empty_view[mem.TypeId]() }
+		mut n_sub := 0
+		for ti, tp in tps {
+			mut val := if ti < explicit_type_args.len {
+				explicit_type_args[ti]
+			} else {
+				c.store.get(tp).type1
+			}
+			if val == mem.nil_type_id {
+				val = c.get_constraint_of_type_parameter(tp)
+			}
+			if val != mem.nil_type_id && val != tp {
+				if n_tps <= 8 {
+					s_tps[n_sub] = tp
+					s_vals[n_sub] = val
+					n_sub++
+				} else {
+					h_tps << tp
+					h_vals << val
+				}
+			}
+		}
+		if n_tps <= 8 && n_sub > 0 {
+			mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_tps[0] }, n_sub),
+				ptr_view(unsafe { &s_vals[0] }, n_sub))
+		} else if h_tps.len > 0 {
+			mapper = c.store.create_type_mapper(h_tps, h_vals)
+		}
+		if n_tps > 8 {
+			unsafe {
+				h_tps.free()
+				h_vals.free()
+			}
+		}
+	}
+	mut eff_min := raw_min
+	for eff_min > arg_count {
+		raw_pt := c.get_sig_param_type_raw(sig_id, u32(eff_min - 1))
+		raw_f := c.store.flags(raw_pt)
+		raw_k := c.store.kind(raw_pt)
+		if (raw_f & (tf_void | tf_type_variable | tf_conditional | tf_indexed_access | tf_substitution)) == 0
+			&& raw_k !in [.type_reference, .union, .intersection, .mapped] {
+			break
+		}
+		mut eff_pt := if mapper != nil_mapper_id {
+			c.instantiate_type(raw_pt, mapper)
+		} else {
+			raw_pt
+		}
+		if c.store.kind(eff_pt) == .type_reference {
+			d_ref := c.store.get(eff_pt)
+			if d_ref.type0 != mem.nil_type_id
+				&& (c.store.get(d_ref.type0).object_flags & of_alias_target) != 0 {
+				exp := c.expand_deferred_alias_type_ref(eff_pt)
+				if exp != mem.nil_type_id {
+					eff_pt = exp
+				}
+			}
+		}
+		if c.store.kind(eff_pt) == .mapped {
+			ev := c.evaluate_mapped_type(eff_pt)
+			if ev != mem.nil_type_id {
+				eff_pt = ev
+			}
+		} else if (c.store.flags(eff_pt) & (tf_type_parameter | tf_conditional | tf_indexed_access)) != 0 {
+			bc := c.get_base_constraint_of_type(eff_pt)
+			if bc != mem.nil_type_id {
+				eff_pt = bc
+			}
+		}
+		if c.type_contains_void(eff_pt) {
+			eff_min--
+		} else {
+			break
+		}
+	}
+	return eff_min
+}
+
 fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {
 	sig := c.store.get_sig(sig_id)
 
 	// Arity check (before slicing params or type_params)
 	has_rest := (sig.flags & sig_has_rest_parameter) != 0
 	effective_arg_count := c.count_expanded_args(args)
-	sig_min := int(c.get_sig_min_arg_count(sig_id))
+	sig_min := c.effective_sig_min_arg_count(sig_id, explicit_type_args, effective_arg_count)
 	if effective_arg_count < sig_min {
 		if report_errors {
 			c.error_at_node(call_expr, 2554, sig_min.str(), effective_arg_count.str())
@@ -2186,26 +2470,50 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					c.infer_types(mut ret_ctx, ctx_ret, raw_sig_ret, false, 0)
 					ret_ctx.skip_identical = true
 					has_ret_ctx = true
-					mut r_tps := []mem.TypeId{}
-					mut r_args := []mem.TypeId{}
-					ret_inferred := c.get_inferred_types(mut ret_ctx)
-					for idx in 0 .. ret_ctx.inferences.len {
-						if ret_ctx.inferences[idx].candidates.len > 0
-							|| ret_ctx.inferences[idx].contra_candidates.len > 0 {
-							r_tps << type_params[idx]
-							r_args << ret_inferred[idx]
-							if ret_ctx.inferences[idx].candidates.any(c.return_context_preserves_literals(it)) {
-								ctx.inferences[idx].keep_literals = true
+					if type_params.len <= 8 {
+						mut s_rtps := [8]mem.TypeId{}
+						mut s_rargs := [8]mem.TypeId{}
+						mut r_n := 0
+						mut s_ret_inf := [8]mem.TypeId{}
+						mut ret_inf := ptr_view(unsafe { &s_ret_inf[0] }, type_params.len)
+						c.fill_inferred_types_into(mut ret_ctx, mut ret_inf)
+						for idx in 0 .. ret_ctx.inferences.len {
+							if ret_ctx.inferences[idx].candidates.len > 0
+								|| ret_ctx.inferences[idx].contra_candidates.len > 0 {
+								s_rtps[r_n] = type_params[idx]
+								s_rargs[r_n] = ret_inf[idx]
+								r_n++
+								if ret_ctx.inferences[idx].candidates.any(c.return_context_preserves_literals(it)) {
+									ctx.inferences[idx].keep_literals = true
+								}
 							}
 						}
-					}
-					if r_tps.len > 0 {
-						ret_mapper = c.store.create_type_mapper(r_tps, r_args)
-					}
-					unsafe {
-						ret_inferred.free()
-						r_tps.free()
-						r_args.free()
+						if r_n > 0 {
+							ret_mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_rtps[0] },
+								r_n), ptr_view(unsafe { &s_rargs[0] }, r_n))
+						}
+					} else {
+						mut r_tps := []mem.TypeId{}
+						mut r_args := []mem.TypeId{}
+						ret_inferred := c.get_inferred_types(mut ret_ctx)
+						for idx in 0 .. ret_ctx.inferences.len {
+							if ret_ctx.inferences[idx].candidates.len > 0
+								|| ret_ctx.inferences[idx].contra_candidates.len > 0 {
+								r_tps << type_params[idx]
+								r_args << ret_inferred[idx]
+								if ret_ctx.inferences[idx].candidates.any(c.return_context_preserves_literals(it)) {
+									ctx.inferences[idx].keep_literals = true
+								}
+							}
+						}
+						if r_tps.len > 0 {
+							ret_mapper = c.store.create_type_mapper(r_tps, r_args)
+						}
+						unsafe {
+							ret_inferred.free()
+							r_tps.free()
+							r_args.free()
+						}
 					}
 				}
 			}
@@ -2289,22 +2597,43 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 							.false_keyword] {
 							mut cand_p1 := c.instantiate_type(p_ty, ret_mapper)
 							if c.ctx_has_type_param(mut ctx, cand_p1) {
-								mut def_tps := []mem.TypeId{}
-								mut def_vals := []mem.TypeId{}
-								for tp in type_params {
-									def_ty := c.store.get(tp).type1
-									if def_ty != mem.nil_type_id && !c.ctx_has_type_param(mut ctx, def_ty) {
-										def_tps << tp
-										def_vals << def_ty
+								if type_params.len <= 8 {
+									mut s_dtps := [8]mem.TypeId{}
+									mut s_dvals := [8]mem.TypeId{}
+									mut d_n := 0
+									for tp in type_params {
+										def_ty := c.store.get(tp).type1
+										if def_ty != mem.nil_type_id
+											&& !c.ctx_has_type_param(mut ctx, def_ty) {
+											s_dtps[d_n] = tp
+											s_dvals[d_n] = def_ty
+											d_n++
+										}
 									}
-								}
-								if def_tps.len > 0 {
-									def_m := c.store.create_type_mapper(def_tps, def_vals)
-									cand_p1 = c.instantiate_type(cand_p1, def_m)
-								}
-								unsafe {
-									def_tps.free()
-									def_vals.free()
+									if d_n > 0 {
+										def_m := c.store.create_type_mapper(ptr_view(unsafe { &s_dtps[0] },
+											d_n), ptr_view(unsafe { &s_dvals[0] }, d_n))
+										cand_p1 = c.instantiate_type(cand_p1, def_m)
+									}
+								} else {
+									mut def_tps := []mem.TypeId{}
+									mut def_vals := []mem.TypeId{}
+									for tp in type_params {
+										def_ty := c.store.get(tp).type1
+										if def_ty != mem.nil_type_id
+											&& !c.ctx_has_type_param(mut ctx, def_ty) {
+											def_tps << tp
+											def_vals << def_ty
+										}
+									}
+									if def_tps.len > 0 {
+										def_m := c.store.create_type_mapper(def_tps, def_vals)
+										cand_p1 = c.instantiate_type(cand_p1, def_m)
+									}
+									unsafe {
+										def_tps.free()
+										def_vals.free()
+									}
 								}
 							}
 							if !c.ctx_has_type_param(mut ctx, cand_p1) {
@@ -2383,22 +2712,6 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					ret_ctx.skip_identical = true
 					has_ret_ctx = true
 				}
-			}
-			inferred_pass1 := if has_ret_ctx {
-				mut tmp_inferred := []mem.TypeId{cap: ctx.inferences.len}
-				for idx in 0 .. ctx.inferences.len {
-					if ctx.inferences[idx].candidates.len == 0
-						&& ctx.inferences[idx].contra_candidates.len == 0
-						&& (ret_ctx.inferences[idx].candidates.len > 0
-							|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
-						tmp_inferred << c.get_inferred_type_at(mut ret_ctx, idx)
-					} else {
-						tmp_inferred << c.get_inferred_type_at(mut ctx, idx)
-					}
-				}
-				tmp_inferred
-			} else {
-				c.get_inferred_types(mut ctx)
 			}
 			mut mapper1 := nil_mapper_id
 			mut mapper1_built := false
@@ -2547,15 +2860,13 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				}
 				c.release_inference_context(mut ret_ctx)
 			}
-			inferred := if had_ctx_sensitive {
-				res_i := c.get_inferred_types(mut ctx)
-				unsafe {
-					inferred_pass1.free()
-				}
-				res_i
+			mut inf_buf := [8]mem.TypeId{}
+			mut inferred := if type_params.len <= 8 {
+				ptr_view(unsafe { &inf_buf[0] }, type_params.len)
 			} else {
-				inferred_pass1
+				[]mem.TypeId{len: type_params.len}
 			}
+			c.fill_inferred_types_into(mut ctx, mut inferred)
 			c.release_inference_context(mut ctx)
 			mapper = c.store.create_type_mapper(type_params, inferred)
 			// Verify inferred type arguments satisfy parameter constraints
@@ -2573,15 +2884,19 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 							c.error_at_node(err_node, 2345, c.type_to_string(inferred[i]),
 								c.type_to_string(inst_con))
 						}
-						unsafe {
-							inferred.free()
+						if type_params.len > 8 {
+							unsafe {
+								inferred.free()
+							}
 						}
 						return sig_id, c.get_sig_ret_type(sig_id), false
 					}
 				}
 			}
-			unsafe {
-				inferred.free()
+			if type_params.len > 8 {
+				unsafe {
+					inferred.free()
+				}
 			}
 			if mapper != nil_mapper_id && !c.has_tuple_rest_inst(sig_id, mapper) {
 				defer_sig_inst = true
