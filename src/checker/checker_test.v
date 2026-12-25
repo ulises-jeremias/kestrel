@@ -420,3 +420,122 @@ fn test_wave23_perf_and_accuracy() {
 	}
 	atoms.free()
 }
+
+fn test_wave24_single_vs_fast_multi_file_parity() {
+	opts := default_strict_opts()
+	atoms := mem.new_atom_table()
+	mut sfs := []&ast.SourceFileData{}
+	mut bfs := []&binder.BoundFile{}
+
+	base_defs := '
+export interface Box<T> { value: T; map<U>(fn: (x: T) => U): Box<U>; }
+export interface Repo<E> { get(id: string): E; query<Q>(q: Q, item: E): Q; }
+export class Holder<T = void> { resolve(val: T): void {} }
+export type Tagged = { kind: "a"; a: number } | { kind: "b"; b: string };
+export function makeBox<T>(v: T): Box<T> {
+  return { value: v, map<U>(fn: (x: T) => U): Box<U> { return makeBox(fn(v)); } };
+}
+'
+	mut sf0 := &ast.SourceFileData{}
+	sf0_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'base.ts'
+		path:      'base.ts'
+	}, base_defs, .ts, atoms, unsafe { nil })
+	unsafe {
+		*sf0 = sf0_val
+	}
+	sf0.file_id = mem.FileId(1)
+	bf0_val := binder.bind_source_file(sf0, opts)
+	mut bf0 := &binder.BoundFile{}
+	unsafe {
+		*bf0 = bf0_val
+	}
+	sfs << sf0
+	bfs << bf0
+
+	for i in 0 .. 44 {
+		fname := 'm_${i}.ts'
+		bad_line := if (i % 11) == 0 {
+			'export const err_${i}: number = "not_num_${i}";\n'
+		} else {
+			''
+		}
+		src := 'import { Box, Repo, Holder, Tagged, makeBox } from "./base.ts";
+export interface Entity_${i} { id: string; count: number; }
+export const b_${i}: Box<number> = makeBox(${i});
+export const m_${i}: Box<string> = b_${i}.map((x) => String(x));
+export function useRepo_${i}(r: Repo<Entity_${i}>): Entity_${i} {
+  const e = r.get("x");
+  const q = r.query(123, e);
+  return { id: e.id, count: q };
+}
+export function useHolder_${i}(h: Holder<string>, hv: Holder<void>, t: Tagged): number | string {
+  h.resolve("ok");
+  hv.resolve();
+  return t.kind === "a" ? t.a : t.b;
+}
+${bad_line}'
+		mut sfi := &ast.SourceFileData{}
+		sfi_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: fname
+			path:      fname
+		}, src, .ts, atoms, unsafe { nil })
+		unsafe {
+			*sfi = sfi_val
+		}
+		sfi.file_id = mem.FileId(i + 2)
+		bfi_val := binder.bind_source_file(sfi, opts)
+		mut bfi := &binder.BoundFile{}
+		unsafe {
+			*bfi = bfi_val
+		}
+		sfs << sfi
+		bfs << bfi
+	}
+
+	mut env := build_program_env(sfs, bfs, opts, map[u64]mem.FileId{})
+	res_single := run_single_threaded_check(env, unsafe { nil })
+	res_fast := run_fast_check(env, 4, unsafe { nil })
+
+	assert res_single.diagnostics.len == 4, 'expected 4 intentional errors in single, got ${res_single.diagnostics.len}'
+	assert res_fast.diagnostics.len == res_single.diagnostics.len, 'single (${res_single.diagnostics.len}) != fast (${res_fast.diagnostics.len})'
+	for di in 0 .. res_single.diagnostics.len {
+		ds := res_single.diagnostics[di]
+		df := res_fast.diagnostics[di]
+		assert ds.file_name == df.file_name && ds.code == df.code && ds.start == df.start
+			&& ds.message == df.message
+	}
+
+	// Verify publish_members_raw deduplicates identical object members across types
+	mut st := new_type_store(false, atoms)
+	p_a := st.make_prop(atoms.intern('x'), nil_global_symbol_id, st.number_type, mem.nil_type_id,
+		0, mem.FileId(1), mem.NodeId(1))
+	p_b := st.make_prop(atoms.intern('y'), nil_global_symbol_id, st.string_type, mem.nil_type_id,
+		0, mem.FileId(1), mem.NodeId(2))
+	t1 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t2 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	st.publish_members_raw(t1, &p_a, 1, unsafe { nil }, 0, unsafe { nil }, 0, unsafe { nil }, 0)
+	st.publish_members_raw(t2, &p_a, 1, unsafe { nil }, 0, unsafe { nil }, 0, unsafe { nil }, 0)
+	assert st.get_members_id(t1) == st.get_members_id(t2)
+	t3 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	mut pair_props := [p_a, p_b]
+	st.publish_members(t3, pair_props, []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{})
+	assert st.get_members_id(t3) != st.get_members_id(t1)
+	st.free()
+
+	env.free()
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	atoms.free()
+}

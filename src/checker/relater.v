@@ -1182,10 +1182,12 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		if state.kind == .assignable && td.kind != .conditional {
 			saved_err := state.error_node
 			state.error_node = mem.nil_node_id
-			mut t_branch := if sd.type2 == sd.type0 {
-				c.get_intersection_type([sd.type0, sd.type1])
-			} else {
-				sd.type2
+			mut t_branch := sd.type2
+			if sd.type2 == sd.type0 {
+				mut ibuf := [2]mem.TypeId{}
+				ibuf[0] = sd.type0
+				ibuf[1] = sd.type1
+				t_branch = c.get_intersection_type(ptr_view(unsafe { &ibuf[0] }, 2))
 			}
 			if sd.type1 != mem.nil_type_id {
 				mut infer_p := []mem.TypeId{}
@@ -1347,7 +1349,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				state.error_tgt_ty = mem.nil_type_id
 				state.error_prop_atom = mem.empty_atom_id
 				if state.error_args.len > 0 {
-					state.error_args = []string{}
+					state.error_args.clear()
 				}
 			}
 			r := c.relate_types(source, m, mut state)
@@ -2163,14 +2165,10 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 				}
 			}
 		} else if cur_this != mem.nil_type_id {
-			tps_buf := [cur_this]
-			args_buf := [orig_source]
-			mapper = c.store.create_type_mapper(tps_buf[..], args_buf[..])
+			mapper = c.store.create_simple_type_mapper(cur_this, orig_source)
 		}
 	} else if cur_this != mem.nil_type_id {
-		tps_buf := [cur_this]
-		args_buf := [orig_source]
-		mapper = c.store.create_type_mapper(tps_buf[..], args_buf[..])
+		mapper = c.store.create_simple_type_mapper(cur_this, orig_source)
 	}
 	mut bases := []mem.TypeId{}
 	defer {
