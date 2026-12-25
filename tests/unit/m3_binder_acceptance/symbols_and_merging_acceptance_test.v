@@ -73,7 +73,7 @@ namespace Status {
 	cfg_sym := bf.lookup_local(sf.root, 'Config')
 	assert cfg_sym != mem.nil_symbol_id
 	assert (bf.get_symbol(cfg_sym).flags & binder.sym_interface) != 0
-	assert bf.get_symbol(cfg_sym).declarations.len == 2
+	assert bf.symbol_decls(cfg_sym).len == 2
 	assert bf.lookup_member(cfg_sym, 'host') != mem.nil_symbol_id
 	assert bf.lookup_member(cfg_sym, 'port') != mem.nil_symbol_id
 	sec_sym := bf.lookup_member(cfg_sym, 'secure')
@@ -97,7 +97,7 @@ namespace Status {
 	st_flags := bf.get_symbol(st_sym).flags
 	assert (st_flags & binder.sym_regular_enum) != 0
 	assert (st_flags & binder.sym_value_module) != 0
-	assert bf.get_symbol(st_sym).declarations.len == 3
+	assert bf.symbol_decls(st_sym).len == 3
 	assert bf.lookup_export(st_sym, 'Idle') != mem.nil_symbol_id
 	assert bf.lookup_export(st_sym, 'Running') != mem.nil_symbol_id
 	assert bf.lookup_export(st_sym, 'Done') != mem.nil_symbol_id

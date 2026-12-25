@@ -43,7 +43,7 @@ pub fn (r &ReferenceResolver) get_referenced_value_declaration(node mem.NodeId) 
 		return mem.nil_node_id
 	}
 	exp_sym := r.get_export_symbol_of_value_symbol_if_exported(sym)
-	return r.bound.symbols.get(exp_sym).value_declaration
+	return r.bound.symbols.get(exp_sym).value_decl
 }
 
 pub fn (r &ReferenceResolver) get_referenced_value_declarations(node mem.NodeId) []mem.NodeId {
@@ -57,7 +57,7 @@ pub fn (r &ReferenceResolver) get_referenced_value_declarations(node mem.NodeId)
 		return decls
 	}
 	sym = r.get_export_symbol_of_value_symbol_if_exported(sym)
-	for decl in r.bound.symbols.get(sym).declarations {
+	for decl in r.bound.symbol_decls(sym) {
 		match r.bound.sf.kind(decl) {
 			.variable_declaration, .parameter, .binding_element, .property_declaration,
 			.property_assignment, .shorthand_property_assignment, .enum_member,
@@ -83,8 +83,9 @@ pub fn (r &ReferenceResolver) get_referenced_import_declaration(node mem.NodeId)
 	}
 	sym := r.bound.symbols.get(sym_id)
 	if (sym.flags & sym_alias) != 0 && (sym.flags & sym_value) == 0 {
-		for i := sym.declarations.len - 1; i >= 0; i-- {
-			d := sym.declarations[i]
+		decls := r.bound.symbol_decls(sym_id)
+		for i := decls.len - 1; i >= 0; i-- {
+			d := decls[i]
 			dk := r.bound.sf.kind(d)
 			if dk == .import_clause || dk == .import_specifier || dk == .namespace_import
 				|| dk == .import_equals_declaration || dk == .export_specifier
@@ -124,7 +125,7 @@ pub fn (r &ReferenceResolver) get_referenced_export_container(node mem.NodeId, p
 	parent_sym := r.bound.symbols.get(sym_id).parent
 	if parent_sym != mem.nil_symbol_id {
 		ps := r.bound.symbols.get(parent_sym)
-		if (ps.flags & sym_value_module) != 0 && ps.value_declaration == sf.root {
+		if (ps.flags & sym_value_module) != 0 && ps.value_decl == sf.root {
 			return sf.root
 		}
 		mut cur := sf.tree.parent(node)

@@ -977,17 +977,19 @@ fn build_lib_snapshot(lib_name string, text string, content_hash string, target 
 
 	mut snap_syms := []SnapSymbolData{cap: bf.symbols.items.len}
 	mut flat_decls := []mem.NodeId{cap: bf.symbols.items.len}
-	for sym in bf.symbols.items {
+	for s_i, sym in bf.symbols.items {
 		d_off := u32(flat_decls.len)
-		d_len := u32(sym.declarations.len)
-		if d_len > 0 {
-			flat_decls << sym.declarations
+		d_len := sym.decl_len
+		if d_len == 1 {
+			flat_decls << mem.NodeId(sym.decl_start)
+		} else if d_len > 1 {
+			flat_decls << bf.symbol_decls(mem.SymbolId(s_i))
 		}
 		snap_syms << SnapSymbolData{
 			flags:             sym.flags
 			check_flags:       sym.check_flags
 			name_atom:         ab.map_atom(sym.name_atom)
-			value_declaration: sym.value_declaration
+			value_declaration: sym.value_decl
 			decl_off:          d_off
 			decl_len:          d_len
 			members:           sym.members
@@ -1354,46 +1356,48 @@ fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
 
 @[direct_array_access]
 fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable, snap_preseeded u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId, fast_preseed bool, snap_syms []SnapSymbolData, flat_decls []mem.NodeId, sym_tables binder.SymbolTablePool, pair_counts [11]u32, pairs_flat []SnapshotPair, snap_flows []SnapFlowNode, flat_ants []mem.FlowId, flat_reds []mem.FlowId, bind_diagnostics []diag.Diagnostic, bf_symbol mem.SymbolId, bf_locals binder.SymbolTableId, bf_global_exports binder.SymbolTableId, ambient_modules []binder.AmbientModuleInfo, pattern_ambient_modules []binder.PatternAmbientModule, bf_module_augmentations []mem.NodeId, module_export_symbols []mem.SymbolId, js_doc_throws []binder.JSDocThrowsInfo, bf_ext_mod_indicator mem.NodeId, bf_cjs_mod_indicator mem.NodeId, has_expando_assignments bool, assignments []binder.AssignmentInfo, private_name_classes []mem.NodeId, symbol_count u32, flow_count u32, unreachable_flow mem.FlowId, skip_flows bool) &binder.BoundFile {
-	decl_arena := if flat_decls.len > 0 {
-		mut da := make_unmanaged_array_raw[mem.NodeId](flat_decls.len, flat_decls.len)
-		unsafe {
-			C.memcpy(da.data, flat_decls.data, uint(flat_decls.len) * sizeof(mem.NodeId))
+	mut multi_total := 0
+	for sym in snap_syms {
+		if sym.decl_len > 1 {
+			multi_total += int(sym.decl_len)
 		}
-		da
+	}
+	has_unmanaged_da := multi_total > 0 && flat_decls.len > 0
+	decl_arena := if has_unmanaged_da {
+		make_unmanaged_array_raw[mem.NodeId](multi_total, multi_total)
 	} else {
 		[]mem.NodeId{}
 	}
-	has_unmanaged_da := flat_decls.len > 0
 
 	mut syms := make_unmanaged_array_raw[binder.SymbolData](snap_syms.len, snap_syms.len)
 	da_ptr := unsafe { &mem.NodeId(decl_arena.data) }
+	fd_ptr := unsafe { &mem.NodeId(flat_decls.data) }
+	mut da_cursor := u32(0)
 	for i, sym in snap_syms {
 		mapped_atom := remap_snap_atom(sym.name_atom, snap_preseeded, dyn_remap, pre_remap,
 			fast_preseed)
-		decls := if sym.decl_len > 0 {
-			arr := unsafe {
-				array{
-					data:         da_ptr + sym.decl_off
-					len:          int(sym.decl_len)
-					cap:          int(sym.decl_len)
-					element_size: int(sizeof(mem.NodeId))
-					flags:        .nofree
-				}
+		mut d_start := u32(0)
+		d_len := sym.decl_len
+		if d_len == 1 && int(sym.decl_off) < flat_decls.len {
+			d_start = unsafe { u32(fd_ptr[sym.decl_off]) }
+		} else if d_len > 1 && has_unmanaged_da {
+			d_start = da_cursor
+			unsafe {
+				C.memcpy(da_ptr + da_cursor, fd_ptr + sym.decl_off, uint(d_len) * sizeof(mem.NodeId))
 			}
-			*unsafe { &[]mem.NodeId(&arr) }
-		} else {
-			[]mem.NodeId{}
+			da_cursor += d_len
 		}
 		syms[i] = binder.SymbolData{
-			flags:             sym.flags
-			check_flags:       sym.check_flags
-			name_atom:         mapped_atom
-			value_declaration: sym.value_declaration
-			declarations:      decls
-			members:           sym.members
-			exports:           sym.exports
-			parent:            sym.parent
-			export_symbol:     sym.export_symbol
+			flags:         sym.flags
+			check_flags:   sym.check_flags
+			name_atom:     mapped_atom
+			value_decl:    sym.value_declaration
+			decl_start:    d_start
+			decl_len:      d_len
+			members:       sym.members
+			exports:       sym.exports
+			parent:        sym.parent
+			export_symbol: sym.export_symbol
 		}
 	}
 

@@ -737,20 +737,21 @@ pub fn (mut p SymbolTablePool) free() {
 }
 
 // ============================================================================
-// SymbolData & SymbolSlab (indexed by mem.SymbolId, 0 = nil)
+// SymbolData & SymbolSlab (compact 40-byte POD indexed by mem.SymbolId, 0 = nil)
 // ============================================================================
 
 pub struct SymbolData {
 pub mut:
-	flags             SymbolFlags
-	check_flags       CheckFlags
-	name_atom         mem.AtomId
-	value_declaration mem.NodeId
-	declarations      []mem.NodeId
-	members           SymbolTableId
-	exports           SymbolTableId
-	parent            mem.SymbolId
-	export_symbol     mem.SymbolId
+	flags         SymbolFlags
+	check_flags   CheckFlags
+	name_atom     mem.AtomId
+	value_decl    mem.NodeId
+	decl_start    u32 // NodeId directly when decl_len == 1, else start index in BoundFile.decl_arena
+	decl_len      u32
+	members       SymbolTableId
+	exports       SymbolTableId
+	parent        mem.SymbolId
+	export_symbol mem.SymbolId
 }
 
 pub struct SymbolSlab {
@@ -783,71 +784,10 @@ pub fn (mut s SymbolSlab) alloc(flags SymbolFlags, name_atom mem.AtomId) mem.Sym
 		return id
 	}
 	s.items << SymbolData{
-		flags:        flags
-		name_atom:    name_atom
-		declarations: unsafe { empty_node_ids }
+		flags:     flags
+		name_atom: name_atom
 	}
 	return id
-}
-
-@[direct_array_access; inline]
-pub fn (mut s SymbolSlab) alloc_with_node_cap(sym_id mem.SymbolId, node mem.NodeId) {
-	mut sym := s.get_mut(sym_id)
-	dlen := sym.declarations.len
-	if dlen == 0 {
-		if s.unmanaged {
-			mut d := make_unmanaged_array_raw[mem.NodeId](2, 1)
-			unsafe {
-				(&mem.NodeId(d.data))[0] = node
-			}
-			sym.declarations = d
-		} else {
-			sym.declarations = [node]
-		}
-		return
-	}
-	if dlen == 1 {
-		first := sym.declarations[0]
-		if first == node {
-			return
-		}
-		if s.unmanaged {
-			mut d := make_unmanaged_array_raw[mem.NodeId](4, 2)
-			unsafe {
-				(&mem.NodeId(d.data))[0] = first
-				(&mem.NodeId(d.data))[1] = node
-			}
-			sym.declarations = d
-		} else {
-			sym.declarations = [first, node]
-		}
-		return
-	}
-	for existing in sym.declarations {
-		if existing == node {
-			return
-		}
-	}
-	if s.unmanaged {
-		if (sym.declarations.flags & .is_slice) != 0 || sym.declarations.cap == 0 {
-			mut d := make_unmanaged_array_raw[mem.NodeId](dlen + 2, dlen + 1)
-			unsafe {
-				C.memcpy(d.data, sym.declarations.data, uint(dlen) * uint(sizeof(mem.NodeId)))
-				(&mem.NodeId(d.data))[dlen] = node
-			}
-			sym.declarations = d
-		} else {
-			if sym.declarations.len >= sym.declarations.cap {
-				grow_unmanaged_array_raw(mut sym.declarations, sym.declarations.len + 1)
-			}
-			unsafe {
-				(&mem.NodeId(sym.declarations.data))[dlen] = node
-				sym.declarations.len++
-			}
-		}
-	} else {
-		sym.declarations << node
-	}
 }
 
 @[direct_array_access; inline]
@@ -883,20 +823,10 @@ pub fn (mut s SymbolSlab) free() {
 }
 
 pub fn (mut s SymbolSlab) free_unmanaged_with_arena(arena_start u64, arena_end u64) {
+	_ = arena_start
+	_ = arena_end
 	if !s.unmanaged || s.items.data == unsafe { nil } {
 		return
-	}
-	for i in 0 .. s.items.len {
-		d := &s.items[i].declarations
-		if d.cap > 0 {
-			ptr := u64(d.data)
-			if arena_start == 0 || ptr < arena_start || ptr >= arena_end {
-				mem.free_noscan(d.data)
-				unsafe {
-					s.items[i].declarations = empty_node_ids
-				}
-			}
-		}
 	}
 	mem.free_noscan(s.items.data)
 	unsafe {
@@ -909,17 +839,6 @@ pub fn (mut s SymbolSlab) free_with_arena(arena_start u64, arena_end u64) {
 	if s.unmanaged {
 		s.free_unmanaged_with_arena(arena_start, arena_end)
 		return
-	}
-	for i in 0 .. s.items.len {
-		d := &s.items[i].declarations
-		if d.cap > 0 {
-			ptr := u64(d.data)
-			if arena_start == 0 || ptr < arena_start || ptr >= arena_end {
-				unsafe {
-					s.items[i].declarations.free()
-				}
-			}
-		}
 	}
 	if s.items.cap > 0 {
 		unsafe {

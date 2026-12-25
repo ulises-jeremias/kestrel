@@ -730,7 +730,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 			sym_n := bf.symbols.items.len
 			for s_i in 1 .. sym_n {
 				ls := unsafe { &bf.symbols.items[s_i] }
-				f_decls += ls.declarations.len
+				f_decls += int(ls.decl_len)
 				if ls.members != binder.nil_symbol_table_id {
 					f_members += bf.symbol_tables.len(ls.members)
 				}
@@ -856,16 +856,25 @@ fn (mut env ProgramEnv) merge_all_files() {
 				} else {
 					env.intern_atom(bf.symbol_name(lsym_id))
 				}
-				d_start, d_len := env.decl_arena.alloc_span(lsym.declarations.len)
+				d_start, d_len := env.decl_arena.alloc_span(int(lsym.decl_len))
 				if d_len > 0 {
 					decls := env.decl_arena.get_span(d_start, d_len)
 					unsafe {
 						mut dst_ptr := &SymbolDecl(decls.data)
-						for i, dn in lsym.declarations {
-							dst_ptr[i] = SymbolDecl{
+						if lsym.decl_len == 1 {
+							dst_ptr[0] = SymbolDecl{
 								file_id:   fid
-								node:      dn
+								node:      mem.NodeId(lsym.decl_start)
 								local_sym: lsym_id
+							}
+						} else {
+							src_ptr := &mem.NodeId(bf.decl_arena.data) + lsym.decl_start
+							for i in 0 .. d_len {
+								dst_ptr[i] = SymbolDecl{
+									file_id:   fid
+									node:      src_ptr[i]
+									local_sym: lsym_id
+								}
 							}
 						}
 					}
@@ -878,9 +887,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 						p.id = id
 						p.flags = lsym.flags
 						p.name_atom = satom
-						if lsym.value_declaration != mem.nil_node_id {
+						if lsym.value_decl != mem.nil_node_id {
 							p.value_file = fid
-							p.value_decl = lsym.value_declaration
+							p.value_decl = lsym.value_decl
 						}
 						p.decl_start = d_start
 						p.decl_len = d_len
@@ -890,9 +899,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 					id := env.alloc_global_symbol(lsym.flags, satom, '')
 					unsafe {
 						mut p := &env.symbols[id]
-						if lsym.value_declaration != mem.nil_node_id {
+						if lsym.value_decl != mem.nil_node_id {
 							p.value_file = fid
-							p.value_decl = lsym.value_declaration
+							p.value_decl = lsym.value_decl
 						}
 						p.decl_start = d_start
 						p.decl_len = d_len
@@ -1295,22 +1304,25 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 			} else {
 				unsafe { &SymbolDecl(nil) }
 			}
+			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
+			bf_da := unsafe { &mem.NodeId(bf.decl_arena.data) }
+			env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 			for s_i in 1 .. sym_n {
 				lsym_id := mem.SymbolId(s_i)
-				lsym := unsafe { &bf.symbols.items[s_i] }
+				lsym := unsafe { &bf_syms[s_i] }
 				gid := GlobalSymbolId(sym_base + u32(s_i))
 				satom := if lsym.name_atom != mem.empty_atom_id {
 					lsym.name_atom
 				} else {
 					env.intern_atom(bf.symbol_name(lsym_id))
 				}
-				d_len := u32(lsym.declarations.len)
+				d_len := lsym.decl_len
 				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
 				if d_len == 1 && !isnil(chunk_ptr) {
 					unsafe {
 						(&SymbolDecl(chunk_ptr))[d_off] = SymbolDecl{
 							file_id:   fid
-							node:      lsym.declarations[0]
+							node:      mem.NodeId(lsym.decl_start)
 							local_sym: lsym_id
 						}
 					}
@@ -1318,10 +1330,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				} else if d_len > 1 && !isnil(chunk_ptr) {
 					unsafe {
 						mut dst_ptr := &SymbolDecl(chunk_ptr) + d_off
-						for i, dn in lsym.declarations {
+						src_ptr := bf_da + lsym.decl_start
+						for i in 0 .. int(d_len) {
 							dst_ptr[i] = SymbolDecl{
 								file_id:   fid
-								node:      dn
+								node:      src_ptr[i]
 								local_sym: lsym_id
 							}
 						}
@@ -1329,13 +1342,13 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 					d_off += int(d_len)
 				}
 				unsafe {
-					mut p := &env.symbols[gid]
+					mut p := &env_syms[gid]
 					p.id = gid
 					p.flags = lsym.flags
 					p.name_atom = satom
-					if lsym.value_declaration != mem.nil_node_id {
+					if lsym.value_decl != mem.nil_node_id {
 						p.value_file = fid
-						p.value_decl = lsym.value_declaration
+						p.value_decl = lsym.value_decl
 					}
 					p.decl_start = d_start
 					p.decl_len = d_len

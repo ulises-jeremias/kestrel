@@ -563,7 +563,7 @@ fn test_unmanaged_map_and_symbol_table_promotion_lifecycle() {
 	assert bf.lookup_export(bf.symbol, 'v19') != mem.nil_symbol_id
 	merged_sym := bf.lookup_export(bf.symbol, 'merged')
 	assert merged_sym != mem.nil_symbol_id
-	assert bf.get_symbol(merged_sym).declarations.len == 3
+	assert bf.symbol_decls(merged_sym).len == 3
 	// Verify free_unmanaged() releases 100% of unmanaged C-heap slabs and is idempotent
 	bf.free_unmanaged()
 	assert bf.symbols.items.len == 0
@@ -865,4 +865,59 @@ enum Kind { A, B }
 	bf.free()
 	mut sf_mut := sf
 	sf_mut.free()
+}
+
+fn test_wave17b_sym40_compact_layout_and_decl_arena_growth() {
+	assert sizeof(binder.SymbolData) <= 40
+
+	// Single-decl symbols must not allocate decl_arena at all
+	single_src := 'export const a = 1;\nexport interface Solo { x: number; }\nexport function fn1() {}'
+	sf1 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'sym40_single.ts'
+		path:      '/sym40_single.ts'
+	}, single_src, .ts)
+	mut bf1 := binder.bind_source_file(&sf1, mod.CompilerOptions{})
+	assert bf1.decl_arena.len == 0
+	assert bf1.decl_arena.cap == 0
+	assert !bf1.unmanaged_decl_arena
+	a_sym := bf1.lookup_local(sf1.root, 'a')
+	assert a_sym != mem.nil_symbol_id
+	assert bf1.decl_count(a_sym) == 1
+	assert bf1.first_decl(a_sym) != mem.nil_node_id
+	assert bf1.symbol_decls(a_sym).len == 1
+	assert bf1.symbol_decls(a_sym)[0] == bf1.first_decl(a_sym)
+	bf1.free_unmanaged()
+	bf1.free()
+	mut sf1_mut := sf1
+	sf1_mut.free()
+
+	// Multi-decl symbols crossing 2 -> 4 -> 8 -> 10 buckets grow cleanly in decl_arena
+	mut lines := []string{}
+	for i in 0 .. 10 {
+		lines << 'export interface Multi { p${i}: number; }'
+	}
+	multi_src := lines.join('\n')
+	sf2 := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'sym40_multi.ts'
+		path:      '/sym40_multi.ts'
+	}, multi_src, .ts)
+	mut bf2 := binder.bind_source_file(&sf2, mod.CompilerOptions{})
+	m_local := bf2.lookup_local(sf2.root, 'Multi')
+	m_exp := bf2.get_symbol(m_local).export_symbol
+	assert bf2.decl_count(m_exp) == 10
+	m_decls := bf2.symbol_decls(m_exp)
+	assert m_decls.len == 10
+	for i in 0 .. 10 {
+		assert bf2.decl_at(m_exp, i) == m_decls[i]
+		assert bf2.decl_at(m_exp, i) != mem.nil_node_id
+	}
+	assert bf2.decl_at(m_exp, 10) == mem.nil_node_id
+	assert bf2.unmanaged_decl_arena
+	assert bf2.decl_arena.len > 0
+	bf2.free_unmanaged()
+	assert bf2.decl_arena.len == 0
+	assert !bf2.unmanaged_decl_arena
+	bf2.free()
+	mut sf2_mut := sf2
+	sf2_mut.free()
 }

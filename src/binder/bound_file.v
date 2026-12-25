@@ -522,6 +522,131 @@ pub fn (b &BoundFile) get_symbol(id mem.SymbolId) &SymbolData {
 	return b.symbols.get(id)
 }
 
+@[direct_array_access; inline]
+pub fn (b &BoundFile) decl_count(id mem.SymbolId) int {
+	return int(b.symbols.get(id).decl_len)
+}
+
+@[direct_array_access; inline]
+pub fn (b &BoundFile) first_decl(id mem.SymbolId) mem.NodeId {
+	sym := b.symbols.get(id)
+	if sym.decl_len == 0 {
+		return mem.nil_node_id
+	}
+	if sym.decl_len == 1 {
+		return mem.NodeId(sym.decl_start)
+	}
+	return b.decl_arena[sym.decl_start]
+}
+
+@[direct_array_access; inline]
+pub fn (b &BoundFile) decl_at(id mem.SymbolId, idx int) mem.NodeId {
+	sym := b.symbols.get(id)
+	if idx < 0 || u32(idx) >= sym.decl_len {
+		return mem.nil_node_id
+	}
+	if sym.decl_len == 1 {
+		return mem.NodeId(sym.decl_start)
+	}
+	return b.decl_arena[int(sym.decl_start) + idx]
+}
+
+@[direct_array_access; inline]
+pub fn (b &BoundFile) symbol_decls(id mem.SymbolId) []mem.NodeId {
+	sym := b.symbols.get(id)
+	if sym.decl_len == 0 {
+		return unsafe { empty_node_ids }
+	}
+	if sym.decl_len == 1 {
+		arr := unsafe {
+			array{
+				data:         &sym.decl_start
+				len:          1
+				cap:          1
+				element_size: int(sizeof(mem.NodeId))
+				flags:        .is_slice | .noscan_data
+			}
+		}
+		return *unsafe { &[]mem.NodeId(&arr) }
+	}
+	start := int(sym.decl_start)
+	return unsafe { b.decl_arena[start..start + int(sym.decl_len)] }
+}
+
+@[direct_array_access]
+fn (mut b BoundFile) alloc_decl_arena_span(cap_slots int) u32 {
+	if b.decl_arena.data == unsafe { nil } || b.decl_arena.cap == 0 {
+		c := if cap_slots < 16 { 16 } else { cap_slots }
+		b.decl_arena = make_unmanaged_array_raw[mem.NodeId](c, 0)
+		b.unmanaged_decl_arena = true
+	}
+	start := u32(b.decl_arena.len)
+	need := int(start) + cap_slots
+	if b.unmanaged_decl_arena {
+		if need > b.decl_arena.cap {
+			grow_unmanaged_array_raw(mut b.decl_arena, need)
+		}
+	} else {
+		for b.decl_arena.len < need {
+			b.decl_arena << mem.nil_node_id
+		}
+	}
+	unsafe {
+		b.decl_arena.len = need
+	}
+	return start
+}
+
+@[direct_array_access; inline]
+pub fn (mut b BoundFile) add_symbol_decl(sym_id mem.SymbolId, node mem.NodeId) {
+	mut sym := b.symbols.get_mut(sym_id)
+	dlen := sym.decl_len
+	if dlen == 0 {
+		sym.decl_start = u32(node)
+		sym.decl_len = 1
+		return
+	}
+	if dlen == 1 {
+		first := mem.NodeId(sym.decl_start)
+		if first == node {
+			return
+		}
+		start := b.alloc_decl_arena_span(4)
+		unsafe {
+			mut p := &mem.NodeId(b.decl_arena.data) + start
+			p[0] = first
+			p[1] = node
+		}
+		sym.decl_start = start
+		sym.decl_len = 2
+		return
+	}
+	start := int(sym.decl_start)
+	mut da := unsafe { &mem.NodeId(b.decl_arena.data) + start }
+	for i := 0; i < int(dlen); i++ {
+		if unsafe { da[i] } == node {
+			return
+		}
+	}
+	if dlen >= 4 && (dlen & (dlen - 1)) == 0 {
+		new_cap := int(dlen) * 2
+		new_start := b.alloc_decl_arena_span(new_cap)
+		unsafe {
+			src := &mem.NodeId(b.decl_arena.data) + start
+			mut dst := &mem.NodeId(b.decl_arena.data) + new_start
+			C.memcpy(dst, src, uint(dlen) * uint(sizeof(mem.NodeId)))
+			dst[dlen] = node
+		}
+		sym.decl_start = new_start
+		sym.decl_len = dlen + 1
+		return
+	}
+	unsafe {
+		da[dlen] = node
+	}
+	sym.decl_len = dlen + 1
+}
+
 @[inline]
 pub fn (b &BoundFile) get_flow(id mem.FlowId) &FlowNode {
 	return b.flows.get(id)
@@ -538,9 +663,9 @@ pub fn (b &BoundFile) symbol_name(id mem.SymbolId) string {
 
 pub fn (b &BoundFile) symbol_display_name(id mem.SymbolId) string {
 	sym := b.symbols.get(id)
-	if sym.value_declaration != mem.nil_node_id && !isnil(b.sf)
-		&& is_private_identifier_class_element_declaration(b.sf, sym.value_declaration) {
-		name_node := fast_name_of(b.sf, sym.value_declaration)
+	if sym.value_decl != mem.nil_node_id && !isnil(b.sf)
+		&& is_private_identifier_class_element_declaration(b.sf, sym.value_decl) {
+		name_node := fast_name_of(b.sf, sym.value_decl)
 		if name_node != mem.nil_node_id {
 			return b.sf.tree.text_of(name_node)
 		}
@@ -630,6 +755,9 @@ pub fn (mut b BoundFile) freeze() {
 	b.flows.freeze()
 	b.symbols.freeze()
 	b.symbol_tables.freeze()
+	if b.unmanaged_decl_arena {
+		shrink_unmanaged_array(mut b.decl_arena)
+	}
 	if b.use_unmanaged_maps {
 		b.u_sym.shrink_to_fit()
 		b.u_flow.shrink_to_fit()

@@ -64,7 +64,7 @@ const obj = {
 	box_sym := bf1.lookup_local(sf1.root, 'Box')
 	assert box_sym != mem.nil_symbol_id
 	assert (bf1.get_symbol(box_sym).flags & sym_interface) != 0
-	assert bf1.get_symbol(box_sym).declarations.len == 2
+	assert bf1.symbol_decls(box_sym).len == 2
 
 	fn_sym := bf1.lookup_local(sf1.root, 'fnMerged')
 	assert fn_sym != mem.nil_symbol_id
@@ -84,7 +84,7 @@ const obj = {
 	x_sym := bf1.lookup_local(sf1.root, 'x')
 	assert x_sym != mem.nil_symbol_id
 	assert (bf1.get_symbol(x_sym).flags & sym_function_scoped_variable) != 0
-	assert bf1.get_symbol(x_sym).declarations.len == 2
+	assert bf1.symbol_decls(x_sym).len == 2
 
 	bf1.free()
 	sf1.free()

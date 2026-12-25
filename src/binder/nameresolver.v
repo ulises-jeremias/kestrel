@@ -210,7 +210,7 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 										use_res = lpk == .parameter
 											|| (last_location == fast_type_of(sf, location)
 												&& is_part_of_parameter_declaration(sf,
-													sym.value_declaration))
+													sym.value_decl))
 									}
 								}
 							} else if lk == .conditional_type {
@@ -350,7 +350,15 @@ fn is_const_assertion_atom(sf &ast.SourceFileData, node mem.NodeId, const_atom m
 }
 
 fn is_type_param_declared_in(bound &BoundFile, sym_id mem.SymbolId, container mem.NodeId) bool {
-	for decl in bound.symbols.get(sym_id).declarations {
+	sym := bound.symbols.get(sym_id)
+	if sym.decl_len == 0 {
+		return false
+	}
+	if sym.decl_len == 1 {
+		decl := mem.NodeId(sym.decl_start)
+		return bound.sf.kind(decl) == .type_parameter && bound.sf.tree.parent(decl) == container
+	}
+	for decl in bound.symbol_decls(sym_id) {
 		if bound.sf.kind(decl) == .type_parameter && bound.sf.tree.parent(decl) == container {
 			return true
 		}
@@ -360,11 +368,21 @@ fn is_type_param_declared_in(bound &BoundFile, sym_id mem.SymbolId, container me
 
 pub fn get_local_symbol_for_export_default(bound &BoundFile, sym_id mem.SymbolId) mem.SymbolId {
 	sym := bound.symbols.get(sym_id)
-	if sym.declarations.len == 0
-		|| !has_syntactic_modifier(bound.sf, sym.declarations[0], ast.mf_default) {
+	if sym.decl_len == 0 {
 		return mem.nil_symbol_id
 	}
-	for decl in sym.declarations {
+	if sym.decl_len == 1 {
+		decl := mem.NodeId(sym.decl_start)
+		if !has_syntactic_modifier(bound.sf, decl, ast.mf_default) {
+			return mem.nil_symbol_id
+		}
+		return bound.local_symbol_of(decl)
+	}
+	decls := bound.symbol_decls(sym_id)
+	if !has_syntactic_modifier(bound.sf, decls[0], ast.mf_default) {
+		return mem.nil_symbol_id
+	}
+	for decl in decls {
 		local := bound.local_symbol_of(decl)
 		if local != mem.nil_symbol_id {
 			return local

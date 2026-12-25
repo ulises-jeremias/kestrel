@@ -279,8 +279,8 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			common_js_module_indicator: sf.common_js_module_indicator
 			assignments:                unsafe { empty_assignments }
 			private_name_classes:       unsafe { empty_node_ids }
-			decl_arena:                 make_unmanaged_array_raw[mem.NodeId](est_syms, 0)
-			unmanaged_decl_arena:       true
+			decl_arena:                 unsafe { empty_node_ids }
+			unmanaged_decl_arena:       false
 			lazy_init_mask:             bf_lazy_sentinel | bf_atoms_cached
 			cached_default_atom:        cached.default_sym
 			cached_global_atom:         cached.global_kw
@@ -684,10 +684,10 @@ fn (mut b Binder) report_redeclaration_conflict(symbol mem.SymbolId, sym_flags S
 		message_needs_name = false
 	}
 
-	decls := b.bound.symbols.get(symbol).declarations.clone()
+	n_decls := b.bound.decl_count(symbol)
 	is_exp_assign_default := k == .export_assignment
 		&& !b.sf.tree.has_bit(node, ast.nb_is_export_equals)
-	multiple_default_exports := decls.len > 0 && (is_default_export || is_exp_assign_default)
+	multiple_default_exports := n_decls > 0 && (is_default_export || is_exp_assign_default)
 	if multiple_default_exports {
 		msg_code = 2528 // A module cannot have multiple default exports.
 		message_needs_name = false
@@ -710,7 +710,8 @@ fn (mut b Binder) report_redeclaration_conflict(symbol mem.SymbolId, sym_flags S
 		d.related << b.create_diagnostic_for_node(node, 1369, 'export type { ${tname} }')
 	}
 
-	for index, prev_decl in decls {
+	for index := 0; index < n_decls; index++ {
+		prev_decl := b.bound.decl_at(symbol, index)
 		mut pdecl_node := get_name_of_declaration(b.sf, prev_decl)
 		if pdecl_node == mem.nil_node_id {
 			pdecl_node = prev_decl
@@ -926,28 +927,8 @@ fn (mut b Binder) add_declaration_to_symbol(sym_id mem.SymbolId, node mem.NodeId
 	mut sym := b.bound.symbols.get_mut(sym_id)
 	sym.flags |= symbol_flags
 	b.bound.set_symbol(node, sym_id)
-	dlen := sym.declarations.len
-	if dlen == 0 {
-		if b.bound.decl_arena.len < b.bound.decl_arena.cap {
-			idx := b.bound.decl_arena.len
-			unsafe {
-				ptr := &mem.NodeId(b.bound.decl_arena.data) + idx
-				*ptr = node
-				b.bound.decl_arena.len = idx + 1
-				sym.declarations = array{
-					data:         ptr
-					len:          1
-					cap:          1
-					element_size: int(sizeof(mem.NodeId))
-					flags:        .is_slice
-				}
-			}
-		} else {
-			b.bound.symbols.alloc_with_node_cap(sym_id, node)
-		}
-	} else {
-		b.bound.symbols.alloc_with_node_cap(sym_id, node)
-	}
+	b.bound.add_symbol_decl(sym_id, node)
+	sym = b.bound.symbols.get_mut(sym_id)
 	if (sym.flags & sym_const_enum_only_module) != 0
 		&& (sym.flags & (sym_function | sym_class | sym_regular_enum)) != 0 {
 		sym.flags &= ~sym_const_enum_only_module
@@ -962,11 +943,11 @@ fn (mut b Binder) add_declaration_to_symbol(sym_id mem.SymbolId, node mem.NodeId
 
 fn (mut b Binder) set_value_declaration(sym_id mem.SymbolId, node mem.NodeId) {
 	mut sym := b.bound.symbols.get_mut(sym_id)
-	vd := sym.value_declaration
+	vd := sym.value_decl
 	if vd == mem.nil_node_id
 		|| (b.is_assignment_declaration(vd) && !b.is_assignment_declaration(node))
 		|| (b.sf.kind(vd) != b.sf.kind(node) && b.is_effective_module_declaration(vd)) {
-		sym.value_declaration = node
+		sym.value_decl = node
 	}
 }
 
@@ -2061,9 +2042,9 @@ fn (mut b Binder) bind_class_like_declaration(node mem.NodeId) {
 	exports := b.get_exports(sym_id, 4)
 	existing := b.bound.symbol_tables.get(exports, proto_atom)
 	if existing != mem.nil_symbol_id {
-		ed := b.bound.symbols.get(existing).declarations
-		if ed.len > 0 {
-			b.error_on_node(ed[0], 2300, 'prototype')
+		first_ed := b.bound.first_decl(existing)
+		if first_ed != mem.nil_node_id {
+			b.error_on_node(first_ed, 2300, 'prototype')
 		}
 	}
 	b.bound.symbol_tables.set(exports, proto_atom, proto_sym)
@@ -2108,7 +2089,7 @@ fn (mut b Binder) add_late_bound_assignment_declaration_to_symbol(node mem.NodeI
 		assign_sym = b.new_symbol(sym_none, assign_atom)
 		b.bound.symbol_tables.set(exports, assign_atom, assign_sym)
 	}
-	b.bound.symbols.alloc_with_node_cap(assign_sym, node)
+	b.bound.add_symbol_decl(assign_sym, node)
 }
 
 fn (mut b Binder) bind_module_exports_assignment(node mem.NodeId) {
@@ -2244,7 +2225,7 @@ fn (b &Binder) get_initializer_symbol(sym_id mem.SymbolId) mem.SymbolId {
 	if sym_id == mem.nil_symbol_id {
 		return mem.nil_symbol_id
 	}
-	decl := b.bound.symbols.get(sym_id).value_declaration
+	decl := b.bound.symbols.get(sym_id).value_decl
 	if decl == mem.nil_node_id {
 		return mem.nil_symbol_id
 	}
@@ -2899,15 +2880,15 @@ fn (mut b Binder) declare_common_js_variable(name string) {
 	if b.bound.symbol_tables.get(locals, atom) == mem.nil_symbol_id {
 		sym := b.new_symbol(sym_function_scoped_variable | sym_module_exports, atom)
 		mut s := b.bound.symbols.get_mut(sym)
-		s.value_declaration = b.sf.root
-		b.bound.symbols.alloc_with_node_cap(sym, b.sf.root)
+		s.value_decl = b.sf.root
+		b.bound.add_symbol_decl(sym, b.sf.root)
 		if name == 'module' {
 			exp_atom := b.intern('exports')
 			exp_prop := b.new_symbol(sym_module_exports | sym_property, exp_atom)
 			mut ep := b.bound.symbols.get_mut(exp_prop)
-			ep.value_declaration = b.sf.root
+			ep.value_decl = b.sf.root
 			ep.parent = sym
-			b.bound.symbols.alloc_with_node_cap(exp_prop, b.sf.root)
+			b.bound.add_symbol_decl(exp_prop, b.sf.root)
 			members := b.bound.symbol_tables.alloc(1)
 			b.bound.symbol_tables.set(members, exp_atom, exp_prop)
 			b.bound.symbols.get_mut(sym).members = members

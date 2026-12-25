@@ -386,7 +386,7 @@ pub fn (r &CheckerEmitResolver) is_implementation_of_overload(node mem.NodeId) b
 	if lsym == mem.nil_symbol_id {
 		return false
 	}
-	decls := bf.symbols.get(lsym).declarations
+	decls := bf.symbol_decls(lsym)
 	mut overload_count := 0
 	for d in decls {
 		if sf.tree.body_of(d) == mem.nil_node_id {
