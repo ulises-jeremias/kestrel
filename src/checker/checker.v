@@ -223,7 +223,7 @@ pub mut:
 	node_types                 map[u64]mem.TypeId
 	fast_node_types            mem.SwissMapU64[mem.TypeId]
 	symbol_links               mem.SwissMapU64[SymbolLinks]
-	node_checks                mem.SwissMapU64[NodeCheckFlags]
+	node_checks                mem.FlatMapU64[NodeCheckFlags]
 	contextual_type_stack      GuardMapU64[mem.TypeId]
 	resolving_symbols          GuardMapU64[u8]
 	active_class_ctors         GuardMapU64[mem.TypeId]
@@ -231,11 +231,11 @@ pub mut:
 	resolving_members          GuardMapU64[u8]
 	resolving_tr_props         [8]ResolvingTrPropSlot
 	resolving_tr_props_len     int
-	retried_incomplete_members mem.SwissMapU64[u8]
+	retried_incomplete_members mem.FlatMapU64[u8]
 	resolving_type_nodes       GuardMapU64[u8]
 	resolving_mapped_types     GuardMapU64[u8]
 	evaluated_mapped_types     mem.SwissMapU64[mem.TypeId]
-	base_constraint_cache      mem.SwissMapU64[mem.TypeId]
+	base_constraint_cache      mem.FlatMapU64[mem.TypeId]
 	resolving_base_con         GuardMapU64[u8]
 	instantiation_cache        mem.SwissMapU64[mem.TypeId]
 	sig_inst_cache             mem.SwissMapU64[mem.SignatureId]
@@ -251,24 +251,24 @@ pub mut:
 	collected_rets             []mem.TypeId
 	collected_yields           []mem.TypeId
 	active_call_cache          &CallArgCache = unsafe { nil }
-	alias_targets              mem.SwissMapU64[mem.TypeId]
+	alias_targets              mem.FlatMapU64[mem.TypeId]
 	active_alias_frames        []ActiveAliasFrame
 	active_alias_args          []mem.TypeId
-	this_types                 mem.SwissMapU64[mem.TypeId]
+	this_types                 mem.FlatMapU64[mem.TypeId]
 	global_this_type           mem.TypeId
-	jsx_ns_cache               mem.SwissMapU64[u32]
-	jsx_merged_props           mem.SwissMapU64[mem.TypeId]
-	jsx_intrinsic_cache        mem.SwissMapU64[mem.TypeId]
-	jsx_comp_props_cache       mem.SwissMapU64[mem.TypeId]
-	jsx_attr_prop_cache        mem.SwissMapU64[mem.AtomId]
+	jsx_ns_cache               mem.FlatMapU64[u32]
+	jsx_merged_props           mem.FlatMapU64[mem.TypeId]
+	jsx_intrinsic_cache        mem.FlatMapU64[mem.TypeId]
+	jsx_comp_props_cache       mem.FlatMapU64[mem.TypeId]
+	jsx_attr_prop_cache        mem.FlatMapU64[mem.AtomId]
 	outer_tp_cache             mem.SwissMapU64[u8]
 	has_tp_cache               mem.SwissMapU64[u8]
 	suppress_errors            bool
 	suppressed_diag_hit        bool
 	in_strict_overload_pass    bool
-	optional_types             mem.SwissMapU64[mem.TypeId]
+	optional_types             mem.FlatMapU64[mem.TypeId]
 	lazy_props                 []PropertyInfo
-	lazy_prop_map              mem.SwissMapU64[u32]
+	lazy_prop_map              mem.FlatMapU64[u32]
 	resolving_lazy_props       GuardMapU64[u8]
 	in_progress_props          map[mem.TypeId][]PropertyInfo
 	in_progress_ctors          map[mem.TypeId][]mem.SignatureId
@@ -281,9 +281,9 @@ pub mut:
 	flow_assign_cache          mem.FlatMapU64[mem.TypeId]
 	flow_state_map             mem.FlatMapU64[u32]
 	flow_state_entries         []FlowStateCacheEntry
-	type_variances             mem.SwissMapU64[u64]
-	heritage_expr_types        mem.SwissMapU64[mem.TypeId]
-	heritage_clause_types      mem.SwissMapU64[mem.TypeId]
+	type_variances             mem.FlatMapU64[u64]
+	heritage_expr_types        mem.FlatMapU64[mem.TypeId]
+	heritage_clause_types      mem.FlatMapU64[mem.TypeId]
 	in_variance_probe          bool
 	variance_unmeasurable      bool
 	var_marker_super           mem.TypeId
@@ -321,9 +321,9 @@ pub mut:
 	sig_cycle_hit              bool
 	infer_depth                int
 	active_sig_rels            GuardMapU64[u8]
-	sig_rel_cache              mem.SwissMapU64[u8]
+	sig_rel_cache              mem.FlatMapU64[u8]
 	resolved_call_sigs         mem.FlatMapU64[mem.SignatureId]
-	jsx_member_types           mem.SwissMapU64[mem.TypeId]
+	jsx_member_types           mem.FlatMapU64[mem.TypeId]
 	jsx_atoms_init             bool
 	jsx_member_atoms           [5]mem.AtomId
 	global_object_ty           mem.TypeId
@@ -331,12 +331,12 @@ pub mut:
 	fn_prop_atoms_init         bool
 	fn_prop_atoms              [7]mem.AtomId
 	object_prop_cache          mem.SwissMapU64[u32]
-	expanded_alias_cache       mem.SwissMapU64[mem.TypeId]
-	base_rel_miss_cache        mem.SwissMapU64[u8]
-	no_empty_single_base       mem.SwissMapU64[u8]
+	expanded_alias_cache       mem.FlatMapU64[mem.TypeId]
+	base_rel_miss_cache        mem.FlatMapU64[u8]
+	no_empty_single_base       mem.FlatMapU64[u8]
 	active_alias_resolving     GuardMapU64[u8]
-	index_type_l1              mem.SwissMapU64[mem.TypeId]
-	indexed_access_l1          mem.SwissMapU64[mem.TypeId]
+	index_type_l1              mem.FlatMapU64[mem.TypeId]
+	indexed_access_l1          mem.FlatMapU64[mem.TypeId]
 	jsx_atom                   mem.AtomId
 	export_eq_atom             mem.AtomId
 	global_this_atom           mem.AtomId
@@ -375,7 +375,7 @@ pub mut:
 	inst_l1_mask      u64
 	sig_inst_l1       &InstL1Slot = unsafe { nil }
 	sig_inst_l1_mask  u64
-	tag_memo_map      mem.SwissMapU64[u32]
+	tag_memo_map      mem.FlatMapU64[u32]
 	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
 	part_end_pos   i32 = -1

@@ -117,6 +117,17 @@ fn (mut s PageSlab[T]) ensure_page_locked(p_idx int) {
 	}
 }
 
+pub fn (mut s PageSlab[T]) reserve_range(n int) u32 {
+	if n <= 0 {
+		return u32(s.len)
+	}
+	start := u32(s.len)
+	end_id := start + u32(n) - 1
+	s.ensure_page_locked(int(end_id >> slab_page_shift))
+	s.len += u64(n)
+	return start
+}
+
 @[direct_array_access]
 pub fn (mut s PageSlab[T]) alloc_one(val T) u32 {
 	if s.shared {
@@ -1605,7 +1616,8 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	mut pm_start := u32(0)
 	mut pm_mask := u32(0)
-	if props_len >= 12 {
+	mut pm_buf := unsafe { &u8(nil) }
+	if props_len >= 24 {
 		mut cap := u32(16)
 		target := (props_len * 8) / 7 + 1
 		for int(cap) < target {
@@ -1613,6 +1625,7 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 		}
 		pm_mask = cap - 1
 		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
+		pm_buf = buf
 		unsafe {
 			C.memset(buf, 0xff, uint(cap + 16))
 		}
@@ -1715,6 +1728,13 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	mid := st.members.alloc_one(rm)
 	winner := st.set_members_id_if_empty(id, mid)
+	if winner != mid && !isnil(pm_buf) {
+		mut pb := unsafe { st.prop_map_bufs.get(pm_start) }
+		unsafe {
+			pb.ptr = nil
+		}
+		mem.free_noscan(pm_buf)
+	}
 	return st.members.get(winner)
 }
 
@@ -2532,14 +2552,29 @@ fn eq_union_cb(raw voidptr, id u32) bool {
 	return true
 }
 
+@[inline]
+fn (st &TypeStore) is_known_no_free_tv(m mem.TypeId) bool {
+	if m == mem.nil_type_id {
+		return true
+	}
+	if (st.flags(m) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return true
+	}
+	return (st.get_tp_var_bits(m) & 3) == 1
+}
+
 fn alloc_union_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
 	mut obj_flags := of_none
+	mut all_no_tp := true
 	for m in ctx.items {
 		obj_flags |= ctx.st.get(m).object_flags & of_propagating_flags
+		if all_no_tp && !ctx.st.is_known_no_free_tv(m) {
+			all_no_tp = false
+		}
 	}
-	return ctx.st.types.alloc_one(TypeData{
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_union
 		object_flags: obj_flags
 		kind:         .union
@@ -2547,6 +2582,10 @@ fn alloc_union_cb(raw voidptr) u32 {
 		scalar0:      ls
 		scalar1:      ln
 	})
+	if all_no_tp {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), 1)
+	}
+	return tid
 }
 
 fn eq_intersection_cb(raw voidptr, id u32) bool {
@@ -2566,12 +2605,23 @@ fn eq_intersection_cb(raw voidptr, id u32) bool {
 fn alloc_intersection_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
-	return ctx.st.types.alloc_one(TypeData{
+	mut all_no_tp := true
+	for m in ctx.items {
+		if !ctx.st.is_known_no_free_tv(m) {
+			all_no_tp = false
+			break
+		}
+	}
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags:   tf_intersection
 		kind:    .intersection
 		scalar0: ls
 		scalar1: ln
 	})
+	if all_no_tp {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), 1)
+	}
+	return tid
 }
 
 // get_union_type_raw interns an already flattened/sorted/deduplicated union member list.
@@ -2609,8 +2659,12 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 	}
 	ls, ln := st.alloc_type_list(members)
 	mut obj_flags := of_none
+	mut all_no_tp := true
 	for m in members {
 		obj_flags |= st.get(m).object_flags & of_propagating_flags
+		if all_no_tp && !st.is_known_no_free_tv(m) {
+			all_no_tp = false
+		}
 	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
 		flags:        tf_union
@@ -2620,6 +2674,9 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 		scalar0:      ls
 		scalar1:      ln
 	}))
+	if all_no_tp {
+		st.set_tp_var_bits(tid, 1)
+	}
 	st.union_set.set(h, tid)
 	return tid
 }
@@ -2657,12 +2714,22 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 		}
 	}
 	ls, ln := st.alloc_type_list(members)
+	mut all_no_tp := true
+	for m in members {
+		if !st.is_known_no_free_tv(m) {
+			all_no_tp = false
+			break
+		}
+	}
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
 		flags:   tf_intersection
 		kind:    .intersection
 		scalar0: ls
 		scalar1: ln
 	}))
+	if all_no_tp {
+		st.set_tp_var_bits(tid, 1)
+	}
 	st.intersection_set.set(h, tid)
 	return tid
 }
@@ -2850,7 +2917,14 @@ fn alloc_tuple_cb(raw voidptr) u32 {
 	if ctx.is_readonly {
 		obj_flags |= of_is_readonly
 	}
-	return ctx.st.types.alloc_one(TypeData{
+	mut all_no_tp := true
+	for e in ctx.elems {
+		if !ctx.st.is_known_no_free_tv(e.element_type) {
+			all_no_tp = false
+			break
+		}
+	}
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_object
 		object_flags: obj_flags
 		kind:         .tuple
@@ -2859,6 +2933,10 @@ fn alloc_tuple_cb(raw voidptr) u32 {
 		scalar1:      tl
 		scalar2:      (ctx.fixed_len << 16) | (ctx.min_len & 0xffff)
 	})
+	if all_no_tp {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), 1)
+	}
+	return tid
 }
 
 pub fn (mut st TypeStore) create_tuple_type(elems []TupleElementInfo, is_readonly bool, target mem.TypeId) mem.TypeId {
@@ -2943,6 +3021,17 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
 	target_data := ctx.st.get(ctx.origin)
+	mut all_no_tp := (target_data.object_flags & of_alias_target) == 0
+		&& target_data.kind == .interface && (target_data.object_flags & of_anonymous) == 0
+		&& (ctx.st.get_tp_var_bits(ctx.origin) & 3) == 1
+	if all_no_tp {
+		for m in ctx.items {
+			if !ctx.st.is_known_no_free_tv(m) {
+				all_no_tp = false
+				break
+			}
+		}
+	}
 	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_object
 		object_flags: of_reference | (target_data.object_flags & of_tuple)
@@ -2952,6 +3041,9 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 		scalar0:      ls
 		scalar1:      ln
 	})
+	if all_no_tp {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), 1)
+	}
 	if ctx.st.shared {
 		stdatomic.add_u64(&ctx.st.instantiation_count, 1)
 	} else {
