@@ -179,3 +179,33 @@ fn test_osfs_entries_stat_and_fast_path_ops() {
 	assert starts_with_directory('/Foo/Bar/x.ts', '/foo/bar/', false)
 	assert get_declaration_emit_extension_for_path('mod.mts') == '.d.mts'
 }
+
+fn test_fast_posix_path_reduction_and_extensions() {
+	assert normalize_path('/a/b/../c/./d/') == '/a/c/d/'
+	assert normalize_path('/a/b/../../..') == '/'
+	assert get_normalized_absolute_path('../shared/util.ts', '/ws/pkg/src') == '/ws/pkg/shared/util.ts'
+	assert get_normalized_absolute_path('../../..', '/a/b') == '/'
+	assert combine_path2('/ws/pkg', 'src/index.ts') == '/ws/pkg/src/index.ts'
+	assert combine_path2('/ws/pkg/', 'file:///c:/foo') == 'file:///c:/foo'
+	assert get_encoded_root_length('@trpc/server/adapters:foo') == 0
+	assert get_encoded_root_length('https://example.com/a.ts') < 0
+
+	// Extension fast-path vs fallback
+	assert try_get_extension_from_path('/dir/foo.d.ts') == '.d.ts'
+	assert try_get_extension_from_path('/dir/foo.tsx') == '.tsx'
+	assert try_get_extension_from_path('/dir/foo.json') == '.json'
+	assert try_get_extension_from_path('/dir/foo.css') == ''
+	assert try_get_extension_from_path('/dir/noext') == ''
+	assert remove_file_extension('/dir/foo.d.mts') == '/dir/foo'
+	assert remove_file_extension('/dir/foo.png') == '/dir/foo.png'
+
+	// >128 segment fallback parity
+	mut deep := ''
+	for i in 0 .. 140 {
+		deep += '/s${i}'
+	}
+	deep += '/../leaf'
+	norm_deep := get_normalized_absolute_path(deep, '')
+	assert norm_deep.ends_with('/s138/leaf')
+	assert !norm_deep.contains('s139')
+}

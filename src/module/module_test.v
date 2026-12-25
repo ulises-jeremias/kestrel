@@ -1174,3 +1174,52 @@ fn test_specifiers_long_package_exports_imports_paths_wildcards() {
 		}, ModuleSpecifierOptions{})
 	assert s_imp == '#internal/very/long/namespace/feature_helper'
 }
+
+fn test_resolver_dir_state_and_file_package_edge_cases() {
+	mut ov := fs.new_overlay_fs(fs.new_os_fs_with_case(true), '/dirstate')
+	ov.set_overlay('/dirstate/app/src/a/entry.ts', '', 1)
+	ov.set_overlay('/dirstate/app/src/shared/index.ts', 'export const s = 1;', 1)
+	ov.set_overlay('/dirstate/node_modules/filepkg.d.ts', 'export declare const fp: number;',
+		1)
+	ov.set_overlay('/dirstate/node_modules/pkg/package.json', '{
+		"name": "pkg",
+		"exports": {
+			"./sub": "./dist/sub.d.ts",
+			"./bad": "./dist/../escape.d.ts"
+		}
+	}', 1)
+	ov.set_overlay('/dirstate/node_modules/pkg/dist/sub.d.ts', 'export declare const sub: string;',
+		1)
+	ov.set_overlay('/dirstate/node_modules/pkg/escape.d.ts', 'export declare const esc: string;',
+		1)
+
+	mut resolver := new_module_resolver(ov, '/dirstate/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+
+	// 1. ../shared directory index resolution
+	r_rel, _ := resolver.resolve_module_name('../shared', '/dirstate/app/src/a/entry.ts',
+		.esnext, none)
+	assert r_rel.resolved_file_name == '/dirstate/app/src/shared/index.ts'
+
+	// 2. File-only package in parent node_modules (directory does not exist, .d.ts exists)
+	r_fp, _ := resolver.resolve_module_name('filepkg', '/dirstate/app/src/a/entry.ts',
+		.esnext, none)
+	assert r_fp.resolved_file_name == '/dirstate/node_modules/filepkg.d.ts'
+
+	// 3. Subpath export resolves cleanly via root pkg_dir exports first
+	r_exp, _ := resolver.resolve_module_name('pkg/sub', '/dirstate/app/src/a/entry.ts',
+		.esnext, none)
+	assert r_exp.resolved_file_name == '/dirstate/node_modules/pkg/dist/sub.d.ts'
+
+	// 4. Exports target with disallowed '..' segment is rejected
+	r_bad, _ := resolver.resolve_module_name('pkg/bad', '/dirstate/app/src/a/entry.ts',
+		.esnext, none)
+	assert !r_bad.is_resolved()
+
+	// 5. Missing package subpath fails cleanly without false hits
+	r_miss, _ := resolver.resolve_module_name('missingpkg/sub/path', '/dirstate/app/src/a/entry.ts',
+		.esnext, none)
+	assert !r_miss.is_resolved()
+}

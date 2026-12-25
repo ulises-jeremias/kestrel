@@ -1,6 +1,7 @@
 module module
 
 import fs
+import mem
 import strconv
 import sync
 
@@ -796,6 +797,7 @@ pub struct InfoCacheEntry {
 pub mut:
 	package_directory string
 	directory_exists  bool
+	dir_state         u8 // 0 = unknown, 1 = confirmed missing dir, 2 = confirmed exists dir
 	contents          ?&PackageJson
 }
 
@@ -813,6 +815,7 @@ pub fn (e &InfoCacheEntry) with_package_directory(pkg_dir string) &InfoCacheEntr
 	return &InfoCacheEntry{
 		package_directory: pkg_dir
 		directory_exists:  e.directory_exists
+		dir_state:         e.dir_state
 		contents:          e.contents
 	}
 }
@@ -830,7 +833,7 @@ struct PackageJsonCacheShard {
 mut:
 	mu          sync.RwMutex
 	cache       map[string]&InfoCacheEntry
-	dir_heads   map[u64]int
+	dir_heads   mem.SwissMapU64[int]
 	dir_entries []PackageJsonDirItem
 }
 
@@ -918,6 +921,9 @@ pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
 		return entry
 	}
 	c.shards[si].mu.runlock()
+	if c.use_case_sensitive_file_names && key.len > 13 && key.ends_with('/package.json') {
+		return c.get_by_dir(key[..key.len - 13])
+	}
 	return none
 }
 
@@ -943,7 +949,7 @@ pub fn (mut c PackageJsonCache) get_by_dir(pkg_dir string) ?&InfoCacheEntry {
 	h := pkg_json_hash64(pkg_dir)
 	si := int(h & u64(package_json_cache_shards - 1))
 	c.shards[si].mu.rlock()
-	mut cur := c.shards[si].dir_heads[h]
+	mut cur := c.shards[si].dir_heads.get_or_default(h, 0)
 	for cur != 0 {
 		item := &c.shards[si].dir_entries[cur - 1]
 		if item.hash == h && item.dir == pkg_dir {
@@ -966,7 +972,7 @@ pub fn (mut c PackageJsonCache) set_by_dir(pkg_dir string, info &InfoCacheEntry)
 	h := pkg_json_hash64(pkg_dir)
 	si := int(h & u64(package_json_cache_shards - 1))
 	c.shards[si].mu.lock()
-	head_plus1 := c.shards[si].dir_heads[h]
+	head_plus1 := c.shards[si].dir_heads.get_or_default(h, 0)
 	mut cur := head_plus1
 	for cur != 0 {
 		item := &c.shards[si].dir_entries[cur - 1]
@@ -984,7 +990,7 @@ pub fn (mut c PackageJsonCache) set_by_dir(pkg_dir string, info &InfoCacheEntry)
 		next:  head_plus1 - 1
 		entry: unsafe { info }
 	}
-	c.shards[si].dir_heads[h] = new_idx + 1
+	c.shards[si].dir_heads.set(h, new_idx + 1)
 	c.shards[si].mu.unlock()
 	return info
 }
@@ -993,7 +999,7 @@ pub fn (mut c PackageJsonCache) clear() {
 	for i in 0 .. package_json_cache_shards {
 		c.shards[i].mu.lock()
 		c.shards[i].cache.clear()
-		c.shards[i].dir_heads.clear()
+		c.shards[i].dir_heads.free()
 		c.shards[i].dir_entries.clear()
 		c.shards[i].mu.unlock()
 	}
