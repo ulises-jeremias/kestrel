@@ -936,7 +936,12 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		if state.kind == .comparable || (tf & tf_any_or_unknown) != 0 {
 			return .true_
 		}
-		return .false_
+		if (state.kind == .assignable || state.kind == .comparable) && td.kind == .indexed_access {
+			// Fall through to relate_types_worker so indexed-access/conditional base constraints
+			// (e.g. S["Encoded"] where S extends { Encoded: unknown }) can be checked.
+		} else {
+			return .false_
+		}
 	}
 
 	if (sf & (tf_nullable | tf_undefined | tf_null)) != 0 {
@@ -1269,8 +1274,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		}
 	}
 
-	// 2. Union source: every member of source must be related to target
+	// 2. Union source: every member of source must be related to target (or ANY member for .comparable)
 	if (sf & tf_union) != 0 {
+		is_comp := state.kind == .comparable
 		mut all_ok := Ternary.true_
 		s_ptr := c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1)
 		for i in 0 .. sd.scalar1 {
@@ -1280,14 +1286,20 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				c.store.type_list_at(sd.scalar0 + i)
 			}
 			r := c.relate_types(m, target, mut state)
-			if r == .false_ {
-				return .false_
-			}
-			if r == .maybe {
-				all_ok = .maybe
+			if is_comp {
+				if r != .false_ {
+					return r
+				}
+			} else {
+				if r == .false_ {
+					return .false_
+				}
+				if r == .maybe {
+					all_ok = .maybe
+				}
 			}
 		}
-		return all_ok
+		return if is_comp { Ternary.false_ } else { all_ok }
 	}
 
 	// 3. Union target: source must be related to at least one member of target
@@ -1887,6 +1899,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				}
 			}
 		}
+	}
+	if (sf & tf_unknown) != 0 {
+		return .false_
 	}
 
 	if sd.kind == .indexed_access {
@@ -2879,6 +2894,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	}
 
 	// 3. Properties relation
+	mut matched_props := 0
+	is_comp := state.kind == .comparable
 	mut s_this_mapper := nil_mapper_id
 	mut t_this_mapper := nil_mapper_id
 	if sm.props_len > 0 && tm.props_len > 0 {
@@ -2917,11 +2934,12 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				found_tp = true
 			}
 			if found_tp {
+				matched_props++
 				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
 					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
 					return .false_
 				}
-				if sp.is_optional() && !tp.is_optional() {
+				if sp.is_optional() && !tp.is_optional() && !is_comp {
 					if state.error_node != mem.nil_node_id && state.error_code == 0 {
 						state.error_code = 2322
 						state.error_src_ty = source
@@ -3023,12 +3041,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				}
 			}
 			if found_sp {
+				matched_props++
 				// Private/protected nominal check
 				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
 					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
 					return .false_
 				}
-				if sp.is_optional() && !tp.is_optional() {
+				if sp.is_optional() && !tp.is_optional() && !is_comp {
 					if state.error_node != mem.nil_node_id && state.error_code == 0 {
 						state.error_code = 2322
 						state.error_src_ty = source
@@ -3088,7 +3107,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 						return .false_
 					}
 				}
-			} else if !tp.is_optional() {
+			} else if !tp.is_optional() && !is_comp {
 				// Check if source has string index signature
 				if sm.has_string_index {
 					if c.relate_types(sm.string_index_ty, tp.prop_type, mut state) == .false_ {
@@ -3108,6 +3127,12 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				}
 				return .false_
 			}
+		}
+		if is_comp && sm.props_len > 0 && tm.props_len > 0 && matched_props == 0
+			&& tm.has_required_prop && !tm.has_string_index && !sm.has_string_index
+			&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0
+			&& sm.call_sigs_len == 0 && sm.ctor_sigs_len == 0 && sm.indices_len == 0 {
+			return .false_
 		}
 	}
 

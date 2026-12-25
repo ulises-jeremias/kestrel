@@ -539,3 +539,65 @@ ${bad_line}'
 	}
 	atoms.free()
 }
+
+fn test_wave25_export_eq_prop_and_comparable_indexed_access() {
+	// 1. CJS `export = val` property re-export (`export { assert } from "chai"`)
+	res_exp := run_check_with_options([
+		TestFileInput{
+			name: 'chai.d.ts'
+			text: '
+declare namespace Chai {
+  interface AssertStatic {
+    (expr: unknown, msg?: string): asserts expr;
+  }
+  interface ChaiStatic {
+    assert: AssertStatic;
+  }
+}
+declare const chai: Chai.ChaiStatic;
+export = chai;
+'
+		},
+		TestFileInput{
+			name: 'helpers.ts'
+			text: 'export { assert } from "./chai";'
+		},
+		TestFileInput{
+			name: 'main.ts'
+			text: '
+import { assert } from "./helpers";
+export function take(x: string | undefined): string {
+  assert(x !== undefined);
+  return x;
+}
+'
+		},
+	], default_strict_opts())
+	assert res_exp.diagnostics.len == 0, 'unexpected export= prop errors: ${res_exp.diagnostics}'
+
+	// 2. `unknown` assignable to `S["Encoded"]` where `S extends { Encoded: unknown }`
+	//    and `.comparable` union source / partial object overlap checks
+	res_rel := run_check_with_options([
+		TestFileInput{
+			name: 'rel.ts'
+			text: '
+interface Top { readonly Type: unknown; readonly Encoded: unknown; }
+function toEncoded<S extends Top>(y: unknown): S["Encoded"] {
+  return y;
+}
+interface FullInfo { type: "File" | "Directory"; size: number; }
+const okOverlap = { type: "Directory" as const } as FullInfo;
+interface A { a: number; }
+interface B { b: string; }
+declare const ab: A | null | undefined;
+const okUnion = ab as { a: number };
+const badOverlap = ({ a: 1 } as A) as B;
+void toEncoded;
+void okOverlap;
+void okUnion;
+void badOverlap;
+'
+		},
+	], default_strict_opts())
+	assert res_rel.diagnostics.len == 1 && res_rel.diagnostics[0].code == 2352, 'expected only badOverlap TS2352, got: ${res_rel.diagnostics}'
+}
