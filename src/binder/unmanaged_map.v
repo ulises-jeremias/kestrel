@@ -21,6 +21,21 @@ mut:
 }
 
 @[inline]
+fn alloc_zeroed_u32_slots(cap int) &UnmanagedSlotU32 {
+	if cap <= 32 {
+		raw := mem.alloc_noscan_raw(uint(cap) * uint(sizeof(UnmanagedSlotU32)))
+		p := unsafe { &u64(raw) }
+		for i := 0; i < cap; i++ {
+			unsafe {
+				p[i] = 0
+			}
+		}
+		return unsafe { &UnmanagedSlotU32(raw) }
+	}
+	return mem.alloc_noscan_array[UnmanagedSlotU32](cap)
+}
+
+@[inline]
 pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 	mut cap := 8
 	target := if initial_cap <= 4 { 8 } else { initial_cap + (initial_cap >> 1) }
@@ -28,7 +43,7 @@ pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 		cap <<= 1
 	}
 	return UnmanagedMapU32{
-		slots: mem.alloc_noscan_array[UnmanagedSlotU32](cap)
+		slots: alloc_zeroed_u32_slots(cap)
 		mask:  u32(cap - 1)
 		grow:  u32((cap * 3) >> 2)
 	}
@@ -48,7 +63,7 @@ fn um_hash_u32(x u32) u32 {
 fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 	old := m.slots
 	old_cap := if old != unsafe { nil } { int(m.mask) + 1 } else { 0 }
-	m.slots = mem.alloc_noscan_array[UnmanagedSlotU32](new_cap)
+	m.slots = alloc_zeroed_u32_slots(new_cap)
 	m.mask = u32(new_cap - 1)
 	m.grow = u32((new_cap * 3) >> 2)
 	mut active := u32(0)

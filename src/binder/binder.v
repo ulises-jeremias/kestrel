@@ -283,6 +283,7 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 	out.locals = nil_symbol_table_id
 	out.global_exports = nil_symbol_table_id
 	out.has_expando_assignments = false
+	out.has_global_aug = false
 	out.unmanaged_decl_arena = false
 	out.symbol_count = 0
 	out.flow_count = 0
@@ -1890,6 +1891,10 @@ fn (mut b Binder) bind_source_file_as_external_module() {
 fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
 	b.set_export_context_flag(node)
 	if is_ambient_module_atom(b.sf, node, b.cached.global_kw) {
+		is_glob_aug := is_global_scope_augmentation_atom(b.sf, node, b.cached.global_kw)
+		if is_glob_aug {
+			b.bound.has_global_aug = true
+		}
 		if has_syntactic_modifier(b.sf, node, ast.mf_export) {
 			b.error_on_first_token(node, 2668)
 		}
@@ -1900,7 +1905,7 @@ fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
 			name := fast_name_of(b.sf, node)
 			sym := b.declare_symbol_and_add_to_symbol_table(node, sym_value_module, sym_value_module_excludes)
 			mod_name := b.sf.tree.text_of(name)
-			if !is_global_scope_augmentation_atom(b.sf, node, b.cached.global_kw) {
+			if !is_glob_aug {
 				b.bound.ambient_modules << AmbientModuleInfo{
 					name:   mod_name
 					node:   node

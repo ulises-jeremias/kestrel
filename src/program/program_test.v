@@ -868,3 +868,103 @@ declare function makeColdBox<T>(val: T): ColdBox<T>;
 		C.free(voidptr(sf1))
 	}
 }
+
+fn test_dts_declare_global_augmentations_with_skip_lib_check() {
+	tmp := make_temp_dir('dts_declare_global')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	// 1. External module .d.ts with `declare global` (like vitest/globals & jest-dom)
+	os.write_file(fs.combine_paths(tmp, 'ext_global.d.ts'), 'export {};
+declare global {
+	interface Array<T> {
+		kestrelCustomLen(): number;
+	}
+	var kestrelExpect: (v: unknown) => { not: boolean };
+	function kestrelDescribe(name: string, fn: () => void): void;
+}
+') or {
+		panic(err)
+	}
+	// 2. Nested `global { ... }` inside `declare module "..."` (like @types/node/process.d.ts)
+	os.write_file(fs.combine_paths(tmp, 'nested_global.d.ts'), 'declare module "fake-node-env" {
+	global {
+		namespace NodeJS {
+			interface ProcessEnv {
+				KESTREL_PORT?: string;
+			}
+		}
+		interface FakeAbortSignal {
+			aborted: boolean;
+		}
+	}
+}
+') or {
+		panic(err)
+	}
+	// 3. Script .d.ts with top-level `declare global` and separate `declare namespace global`
+	os.write_file(fs.combine_paths(tmp, 'script_global.d.ts'), 'declare global {
+	const kestrelScriptFlag: boolean;
+}
+declare namespace global {
+	export const shouldNotLeak: number;
+}
+') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'app.ts'), 'import "./ext_global";
+import "fake-node-env";
+
+declare interface Array<T> {
+	readonly length: number;
+}
+export function checkGlobals(arr: number[], env: NodeJS.ProcessEnv, sig: FakeAbortSignal): number {
+	kestrelDescribe("suite", () => {
+		const r = kestrelExpect(arr.kestrelCustomLen());
+		if (r.not && kestrelScriptFlag && sig.aborted && env.KESTREL_PORT) {
+			return 1;
+		}
+	});
+	return 0;
+}
+export const leaked = shouldNotLeak;
+') or {
+		panic(err)
+	}
+
+	for mode in [0, 1, 2] {
+		mut prog := create_program(ProgramOptions{
+			root_names:  [fs.combine_paths(tmp, 'app.ts'), fs.combine_paths(tmp, 'nested_global.d.ts'),
+				fs.combine_paths(tmp, 'script_global.d.ts')]
+			options:     tsmod.CompilerOptions{
+				target:          .es2022
+				module:          .commonjs
+				no_lib:          .ts_true
+				no_emit:         .ts_true
+				skip_lib_check:  .ts_true
+				fast:            if mode == 1 {
+					tsmod.Tristate.ts_true
+				} else {
+					tsmod.Tristate.ts_false
+				}
+				single_threaded: if mode == 2 {
+					tsmod.Tristate.ts_true
+				} else {
+					tsmod.Tristate.ts_false
+				}
+			}
+			current_dir: tmp
+		})
+		diags := prog.check_and_emit(false)
+		// Only `shouldNotLeak` (`TS2304`) should be reported; all `declare global` symbols & augmentations must resolve.
+		assert diags.len == 1, 'mode=${mode} unexpected diags: ${diags.map(it.message)}'
+		assert diags[0].code == 2304
+		assert diags[0].message.contains('shouldNotLeak')
+		for sf in prog.files {
+			if sf.is_declaration_file {
+				assert sf.text == ''
+			}
+		}
+		prog.free()
+	}
+}

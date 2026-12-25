@@ -575,50 +575,61 @@ fn (s &Scanner) char_size_at(pos int) (u32, int) {
 pub fn (mut s Scanner) scan() ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
 	s.state.token_flags = ast.tok_none
-	s.state.token_value = ''
+	if s.state.token_value.len != 0 {
+		s.state.token_value = ''
+	}
 	s.state.token_atom = mem.empty_atom_id
 
-	if s.skip_trivia {
-		for s.state.pos < s.end {
-			b0 := s.buf[s.state.pos]
-			if b0 == ` ` {
-				if s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] != ` `
-					&& s.buf[s.state.pos + 1] != `\t` {
-					s.state.pos++
-				} else if s.state.pos + 8 <= s.end
-					&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
-					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 8, s.end)
-				} else {
+	if s.skip_trivia && s.state.pos < s.end {
+		b_fast := s.buf[s.state.pos]
+		if b_fast > ` ` {
+			// Common non-whitespace case: skip the trivia loop completely
+		} else if b_fast == ` ` && s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] > ` ` {
+			s.state.pos++
+		} else {
+			for s.state.pos < s.end {
+				b0 := s.buf[s.state.pos]
+				if b0 == ` ` {
+					if s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] != ` `
+						&& s.buf[s.state.pos + 1] != `\t` {
+						s.state.pos++
+					} else if s.state.pos + 8 <= s.end
+						&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
+						s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 8,
+							s.end)
+					} else {
+						s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 1,
+							s.end)
+					}
+					continue
+				}
+				if b0 == `\t` {
 					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 1, s.end)
+					continue
 				}
-				continue
-			}
-			if b0 == `\t` {
-				s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 1, s.end)
-				continue
-			}
-			if b0 == `\n` {
-				s.state.token_flags |= ast.tok_preceding_line_break
-				s.state.pos++
-				if s.state.pos < s.end
-					&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
-					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
-				}
-				continue
-			}
-			if b0 == `\r` {
-				s.state.token_flags |= ast.tok_preceding_line_break
-				s.state.pos++
-				if s.state.pos < s.end && s.buf[s.state.pos] == `\n` {
+				if b0 == `\n` {
+					s.state.token_flags |= ast.tok_preceding_line_break
 					s.state.pos++
+					if s.state.pos < s.end
+						&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
+						s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
+					}
+					continue
 				}
-				if s.state.pos < s.end
-					&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
-					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
+				if b0 == `\r` {
+					s.state.token_flags |= ast.tok_preceding_line_break
+					s.state.pos++
+					if s.state.pos < s.end && s.buf[s.state.pos] == `\n` {
+						s.state.pos++
+					}
+					if s.state.pos < s.end
+						&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
+						s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
+					}
+					continue
 				}
-				continue
+				break
 			}
-			break
 		}
 	}
 
