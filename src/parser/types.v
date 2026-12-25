@@ -169,10 +169,10 @@ fn (mut p Parser) parse_union_or_intersection_tail(kind ast.SyntaxKind, sep ast.
 		} else {
 			if count == 8 {
 				for k in 0 .. 8 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << item
+			p.push_scratch(item)
 		}
 		count++
 	}
@@ -181,7 +181,7 @@ fn (mut p Parser) parse_union_or_intersection_tail(kind ast.SyntaxKind, sep ast.
 		p.factory.new_node_list_ptr(&small[0], count, pos, end_pos)
 	} else {
 		l := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, end_pos)
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		l
 	}
 	id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
@@ -557,10 +557,10 @@ fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 		} else {
 			if count == 4 {
 				for k in 0 .. 4 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << fspan
+			p.push_scratch(fspan)
 		}
 		count++
 		if p.tree.kind(lit) == .template_tail || p.token == .end_of_file {
@@ -577,7 +577,7 @@ fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 	} else {
 		sl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, spans_pos,
 			end)
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		sl
 	}
 	id := p.factory.alloc(.template_literal_type, ast.nb_none, ast.nf_none, pos, pos)
@@ -940,10 +940,10 @@ fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId
 		} else {
 			if count == 4 {
 				for k in 0 .. 4 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << param
+			p.push_scratch(param)
 		}
 		count++
 		if p.parse_optional(.comma_token) {
@@ -968,7 +968,7 @@ fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId
 	} else {
 		pl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, param_pos,
 			end)
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		pl
 	}
 	p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
@@ -1105,10 +1105,10 @@ fn parse_type_parameter_cb(mut p Parser) mem.NodeId {
 			} else {
 				if count == 4 {
 					for k in 0 .. 4 {
-						p.list_scratch << small[k]
+						p.push_scratch(small[k])
 					}
 				}
-				p.list_scratch << tok
+				p.push_scratch(tok)
 			}
 			count++
 		}
@@ -1120,7 +1120,7 @@ fn parse_type_parameter_cb(mut p Parser) mem.NodeId {
 		} else {
 			mod_list = p.factory.new_modifier_list_ptr(&p.list_scratch[scratch_base],
 				count, pos, end)
-			p.list_scratch.trim(scratch_base)
+			p.trim_scratch(scratch_base)
 		}
 	}
 	name := p.parse_identifier()

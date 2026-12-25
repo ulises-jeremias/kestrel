@@ -171,10 +171,10 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 			} else {
 				if count == 8 {
 					for k in 0 .. 8 {
-						p.list_scratch << small[k]
+						p.push_scratch(small[k])
 					}
 				}
-				p.list_scratch << fsa
+				p.push_scratch(fsa)
 			}
 			count++
 			continue
@@ -211,10 +211,10 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 		} else {
 			if count == 8 {
 				for k in 0 .. 8 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << fattr
+			p.push_scratch(fattr)
 		}
 		count++
 		if p.sc.token_start() == before {
@@ -230,7 +230,7 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 		p.factory.new_node_list_ptr(&small[0], count, pos, end)
 	} else {
 		pl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, end)
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		pl
 	}
 	attrs := p.factory.alloc(.jsx_attributes, ast.nb_none, ast.nf_none, pos, pos)
@@ -287,10 +287,10 @@ fn (mut p Parser) parse_jsx_children() mem.NodeListId {
 		} else {
 			if count == 8 {
 				for k in 0 .. 8 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << child
+			p.push_scratch(child)
 		}
 		count++
 	}
@@ -305,7 +305,7 @@ fn (mut p Parser) parse_jsx_children() mem.NodeListId {
 		return p.factory.new_node_list_ptr(&small[0], count, pos, end)
 	}
 	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, end)
-	p.list_scratch.trim(scratch_base)
+	p.trim_scratch(scratch_base)
 	return res
 }
 

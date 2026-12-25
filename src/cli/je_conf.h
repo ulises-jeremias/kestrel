@@ -3,9 +3,9 @@
 
 #if defined(__linux__) && (defined(__GNUC__) || defined(__clang__) || defined(__TINYC__))
 __attribute__((visibility("default"), used)) const char *malloc_conf =
-	"narenas:8,dirty_decay_ms:50,muzzy_decay_ms:0,lg_tcache_max:15";
+	"narenas:8,dirty_decay_ms:40,muzzy_decay_ms:0,lg_tcache_max:15";
 __attribute__((visibility("default"), used)) const char *je_malloc_conf =
-	"narenas:8,dirty_decay_ms:50,muzzy_decay_ms:0,lg_tcache_max:15";
+	"narenas:8,dirty_decay_ms:40,muzzy_decay_ms:0,lg_tcache_max:15";
 #endif
 
 #endif

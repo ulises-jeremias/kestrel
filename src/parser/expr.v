@@ -865,10 +865,10 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 		} else {
 			if count == 4 {
 				for k in 0 .. 4 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << fspan
+			p.push_scratch(fspan)
 		}
 		count++
 		if p.tree.kind(lit) == .template_tail || p.token == .end_of_file {
@@ -885,7 +885,7 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 	} else {
 		sl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, spans_pos,
 			end)
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		sl
 	}
 	id := p.factory.alloc(.template_expression, ast.nb_none, ast.nf_none, pos, pos)

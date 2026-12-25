@@ -1179,10 +1179,15 @@ pub fn create_program(opts ProgramOptions) &Program {
 	seen_pool.clear()
 	parsed_pool.free()
 	unsafe {
+		initial_queue.free()
 		ordered_pool_idxs.free()
 		dfs_state.visited_pool.free()
 		dfs_state.lib_pool_idxs.free()
 		dfs_state.usr_pool_idxs.free()
+		dfs_state.pkg_to_canon.free()
+		dfs_state.redirects.free()
+		dfs_state.missing_roots.free()
+		dfs_state.missing_seen.free()
 	}
 
 	// Populate base work metrics
@@ -1208,8 +1213,12 @@ pub fn create_program(opts ProgramOptions) &Program {
 			}
 		}
 	}
-	if !prog.options.list_files_only.is_true() && (!prog.options.no_check.is_true()
-		|| prog.cached_no_check_allocs > 0) && prog.files.len >= 1500 {
+	if isnil(opts.file_cache) && !isnil(prog.resolver) {
+		prog.resolver.clear_caches()
+	}
+	if owns_dir_cache && !prog.options.list_files_only.is_true()
+		&& (!prog.options.no_check.is_true() || prog.cached_no_check_allocs > 0)
+		&& prog.files.len >= 1500 {
 		purge_allocator_pages()
 	}
 	prog.stats.parse_time_ns = total_parse_ns
@@ -1287,6 +1296,9 @@ fn (mut p ParsedResultPool) free() {
 				}
 				if r.missing_refs.cap > 0 {
 					r.missing_refs.free()
+				}
+				if r.traces.cap > 0 {
+					r.traces.free()
 				}
 			}
 		}
@@ -1606,6 +1618,10 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 		local_seen.clear()
 		unsafe {
 			klib_scratch.free()
+			push_refs.free()
+			lib_push_refs.free()
+			overflow_jobs.free()
+			slot_ptrs.free()
 		}
 		if dyn_remap_buf.cap > 0 {
 			mem.free_unmanaged_array(mut dyn_remap_buf)
@@ -1878,7 +1894,12 @@ fn (mut p ProgramWorkerPool) close() {
 	for th in p.threads {
 		th.wait()
 	}
-	p.threads.clear()
+	unsafe {
+		p.threads.free()
+	}
+	if !isnil(p.wake_sem) {
+		p.wake_sem.destroy()
+	}
 	p.queue.free()
 	p.single_res_cache.free()
 }
@@ -2001,6 +2022,14 @@ fn should_elide_or_skip_resolved_module(is_from_nm bool, resolved_extra_ext bool
 	return false, next_depth
 }
 
+@[inline]
+fn push_next_ref(mut res ParsedFileJobResult, cap_hint int, item ResolvedRefJob) {
+	if res.next_refs.cap == 0 && cap_hint > 0 {
+		res.next_refs = []ResolvedRefJob{cap: cap_hint}
+	}
+	res.next_refs << item
+}
+
 fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.CompilerOptions, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, lib_dir string, case_sensitive bool, allow_js bool, explain_files bool) {
 	if isnil(res.sf) {
 		return
@@ -2046,9 +2075,6 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	cap_refs := sf.imports.len + sf.referenced_files.len + sf.type_reference_directives.len +
 		sf.lib_directives.len + (if jsx_spec != '' { 1 } else { 0 }) +
 		(if opts.import_helpers.is_true() { 1 } else { 0 })
-	if cap_refs > 0 {
-		res.next_refs = []ResolvedRefJob{cap: cap_refs}
-	}
 
 	// Triple-slash /// <reference path="..." />
 	for ref in sf.referenced_files {
@@ -2062,7 +2088,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			fs.get_canonical_file_name(target_abs, case_sensitive)
 		}
 		if fsys.file_exists(target_abs) {
-			res.next_refs << ResolvedRefJob{
+			push_next_ref(mut res, cap_refs, ResolvedRefJob{
 				job:         PendingFileJob{
 					file_name:  target_abs
 					canon_path: target_canon
@@ -2080,7 +2106,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					}
 				}
 				is_file_dep: true
-			}
+			})
 		} else {
 			dpos, dlen := compute_ref_attr_span(sf, ref, 'path')
 			res.missing_refs << MissingRefDiagInfo{
@@ -2126,7 +2152,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			} else {
 				job.depth
 			}
-			res.next_refs << ResolvedRefJob{
+			push_next_ref(mut res, cap_refs, ResolvedRefJob{
 				job:         PendingFileJob{
 					file_name:      target_abs
 					canon_path:     target_canon
@@ -2143,7 +2169,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					}
 				}
 				is_file_dep: true
-			}
+			})
 		} else {
 			dpos, dlen := compute_ref_attr_span(sf, tref, 'types')
 			res.missing_refs << MissingRefDiagInfo{
@@ -2168,7 +2194,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					fs.get_canonical_file_name(target_abs, case_sensitive)
 				}
-				res.next_refs << ResolvedRefJob{
+				push_next_ref(mut res, cap_refs, ResolvedRefJob{
 					job: PendingFileJob{
 						file_name:  target_abs
 						canon_path: target_canon
@@ -2181,7 +2207,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 							''
 						}
 					}
-				}
+				})
 			}
 		}
 	}
@@ -2208,7 +2234,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					} else {
 						fs.get_canonical_file_name(target_abs, case_sensitive)
 					}
-					res.next_refs << ResolvedRefJob{
+					push_next_ref(mut res, cap_refs, ResolvedRefJob{
 						job:         PendingFileJob{
 							file_name:      target_abs
 							canon_path:     target_canon
@@ -2225,7 +2251,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 							}
 						}
 						is_file_dep: true
-					}
+					})
 				}
 			}
 		}
@@ -2249,7 +2275,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					fs.get_canonical_file_name(target_abs, case_sensitive)
 				}
-				res.next_refs << ResolvedRefJob{
+				push_next_ref(mut res, cap_refs, ResolvedRefJob{
 					job:         PendingFileJob{
 						file_name:      target_abs
 						canon_path:     target_canon
@@ -2266,7 +2292,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 						}
 					}
 					is_file_dep: true
-				}
+				})
 			}
 		}
 	}
@@ -2325,7 +2351,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					''
 				}
-				res.next_refs << ResolvedRefJob{
+				push_next_ref(mut res, cap_refs, ResolvedRefJob{
 					job:       PendingFileJob{
 						file_name:      t_abs
 						canon_path:     t_canon
@@ -2339,7 +2365,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					}
 					is_import: true
 					imp_node:  imp_node
-				}
+				})
 			}
 			continue
 		}
@@ -2407,7 +2433,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			if skip {
 				continue
 			}
-			res.next_refs << ResolvedRefJob{
+			push_next_ref(mut res, cap_refs, ResolvedRefJob{
 				job:       PendingFileJob{
 					file_name:      cached_entry.target_abs
 					canon_path:     cached_entry.target_canon
@@ -2421,7 +2447,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				}
 				is_import: true
 				imp_node:  imp_node
-			}
+			})
 		}
 	}
 	t_end_res := time.sys_mono_now()
@@ -2511,6 +2537,95 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult) {
 	}
 }
 
+fn read_os_source_fast(path string) (u8, string) {
+	$if linux && !freestanding && !syscalls {
+		fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
+		if fd < 0 {
+			err_no := C.errno
+			if err_no == C.ENOENT || err_no == C.ENOTDIR {
+				return 2, ''
+			}
+			if err_no == C.EACCES || err_no == C.EPERM {
+				return 3, ''
+			}
+			return 0, ''
+		}
+		mut st := C.stat{}
+		if unsafe { C.fstat(fd, &st) } != 0 {
+			unsafe {
+				C.close(fd)
+			}
+			return 0, ''
+		}
+		ft := st.st_mode & os.s_ifmt
+		if ft != os.s_ifreg {
+			unsafe {
+				C.close(fd)
+			}
+			if ft == os.s_ifdir {
+				return 2, ''
+			}
+			return 0, ''
+		}
+		sz := int(st.st_size)
+		if sz <= 0 {
+			unsafe {
+				C.close(fd)
+			}
+			return 1, ''
+		}
+		mut buf := unsafe { malloc_noscan(sz + 1) }
+		if isnil(buf) {
+			unsafe {
+				C.close(fd)
+			}
+			return 0, ''
+		}
+		mut total := 0
+		for total < sz {
+			n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+			if n < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				unsafe {
+					C.close(fd)
+					free(buf)
+				}
+				return 0, ''
+			}
+			if n == 0 {
+				break
+			}
+			total += int(n)
+		}
+		unsafe {
+			C.close(fd)
+		}
+		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+			out := unsafe { tos(buf + 3, total - 3).clone() }
+			unsafe {
+				free(buf)
+			}
+			return 1, out
+		}
+		if total >= 2 && unsafe {
+			(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+		} {
+			out := decode_utf16_bytes(unsafe { &u8(buf) }, total)
+			unsafe {
+				free(buf)
+			}
+			return 1, out
+		}
+		unsafe {
+			buf[total] = 0
+			return 1, tos(buf, total)
+		}
+	}
+	return 0, ''
+}
+
 fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.implied_format = .commonjs
 	job := &res.job
@@ -2548,7 +2663,23 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	tr0 := time.sys_mono_now()
 	mut text := ''
 	mut used_fallback := false
-	if txt := fsys.read_file(job.file_name) {
+	mut os_status := u8(0)
+	if is_os_fs {
+		os_status, text = read_os_source_fast(job.file_name)
+	}
+	if os_status == 1 {
+	} else if os_status == 3 {
+		res.unreadable = true
+		return
+	} else if os_status == 2 {
+		if job.is_lib && (job.lib_base == 'lib.d.ts' || job.lib_base.starts_with('lib.es')) {
+			text = fallback_minimal_lib_dts
+			used_fallback = true
+		} else {
+			res.missing = true
+			return
+		}
+	} else if txt := fsys.read_file(job.file_name) {
 		text = txt
 	} else if job.is_lib && (job.lib_base == 'lib.d.ts' || job.lib_base.starts_with('lib.es')) {
 		text = fallback_minimal_lib_dts
@@ -2664,6 +2795,11 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 			&& (opts.skip_lib_check.is_true()
 				|| (job.is_lib && opts.skip_default_lib_check.is_true())) {
 			drop_unused_flow_data(mut bf_ptr)
+			if sf_ptr.module_augmentations.len == 0 && sf_ptr.parse_diagnostics.len == 0
+				&& sf_ptr.js_diagnostics.len == 0 && sf_ptr.jsdoc_diagnostics.len == 0
+				&& bf_ptr.bind_diagnostics.len == 0 && res.missing_refs.len == 0 {
+				release_dts_text_safely(mut sf_ptr, mut bf_ptr)
+			}
 		}
 	}
 }
@@ -3378,10 +3514,30 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
 		t_e1 := time.sys_mono_now()
 		t_env_ns = t_e1 - t_e0
-		if no_emit_only && p.resolved_imports.len > 0 {
+		if no_emit_only {
+			if p.resolved_imports.len > 0 {
+				unsafe {
+					p.resolved_imports.free()
+					p.resolved_imports = map[u64]mem.FileId{}
+				}
+			}
 			unsafe {
-				p.resolved_imports.free()
-				p.resolved_imports = map[u64]mem.FileId{}
+				if p.file_by_path.len > 0 {
+					p.file_by_path.free()
+					p.file_by_path = map[string]int{}
+				}
+				if p.file_hashes.len > 0 {
+					p.file_hashes.free()
+					p.file_hashes = map[string]string{}
+				}
+				if p.file_implied_formats.len > 0 {
+					p.file_implied_formats.free()
+					p.file_implied_formats = map[u32]tsmod.ResolutionMode{}
+				}
+				if p.root_file_ids.len > 0 {
+					p.root_file_ids.free()
+					p.root_file_ids = map[u32]bool{}
+				}
 			}
 		}
 		if no_emit_only {

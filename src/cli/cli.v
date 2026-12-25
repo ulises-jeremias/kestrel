@@ -275,7 +275,8 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	t_lc0 := time.sys_mono_now()
 	if !effective_opts.list_files_only.is_true() {
 		sharded_fs.clear()
-		if prog.files.len >= 1500 {
+		if prog.files.len >= 1500
+			&& (!effective_opts.no_check.is_true() || prog.cached_no_check_allocs > 0) {
 			program.purge_allocator_pages()
 		}
 	}
