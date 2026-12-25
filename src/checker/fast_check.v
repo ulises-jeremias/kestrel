@@ -1,6 +1,7 @@
 module checker
 
 import ast
+import binder
 import diag
 import mem
 import os
@@ -109,6 +110,11 @@ fn should_skip_queue_file(env &ProgramEnv, sf &ast.SourceFileData) bool {
 }
 
 pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
+	q, _ := new_file_queue_internal(env, worker_count, false)
+	return q
+}
+
+fn new_file_queue_internal(env &ProgramEnv, worker_count int, keep_deps bool) (&FileQueue, [][]int) {
 	n := env.files.len
 	mut weights := []u64{len: n}
 	mut imports := [][]int{len: n}
@@ -137,7 +143,8 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 			continue
 		}
 		active_remaining++
-		w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(sf.text.len / 8 + 1) }
+		tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
+		w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
 		weights[i] = w
 		left += w
 
@@ -159,11 +166,15 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 		}
 		open_imports[i] = imports[i].len
 	}
-	unsafe {
-		for i in 0 .. n {
-			imports[i].free()
+	if !keep_deps {
+		unsafe {
+			for i in 0 .. n {
+				imports[i].free()
+			}
+			imports.free()
 		}
-		imports.free()
+	}
+	unsafe {
 		skipped.free()
 	}
 
@@ -202,7 +213,7 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 			q.ready_heap << idx
 		}
 	}
-	return q
+	return q, if keep_deps { imports } else { [][]int{} }
 }
 
 pub fn (mut q FileQueue) next() ?int {
@@ -393,7 +404,8 @@ pub mut:
 @[nocopy]
 pub struct FilePartTracker {
 pub mut:
-	slots []&ActivePartJob
+	slots     []&ActivePartJob
+	in_flight &u64 = unsafe { nil }
 }
 
 pub fn new_file_part_tracker(worker_count int) &FilePartTracker {
@@ -404,6 +416,10 @@ pub fn new_file_part_tracker(worker_count int) &FilePartTracker {
 	return &FilePartTracker{
 		slots: slots
 	}
+}
+
+fn (mut t FilePartTracker) set_in_flight(in_flight &u64) {
+	t.in_flight = unsafe { in_flight }
 }
 
 pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len i32) {
@@ -446,6 +462,9 @@ pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
 			orig_end := s.end_pos
 			fidx := s.file_idx
 			s.helped = true
+			if !isnil(t.in_flight) {
+				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+			}
 			s.mu.unlock()
 			return StolenPart{
 				file_idx:  fidx
@@ -502,28 +521,114 @@ fn trace_proc_rss_mb() f64 {
 
 struct FastWorkerShared {
 mut:
-	env            &ProgramEnv
-	store          &TypeStore
-	rels           [5]RelationCache
-	sym_cache      &SharedSymbolCache
-	queue          &FileQueue
-	tracker        &FilePartTracker
-	cancel         &mem.CancelToken
-	outcomes       []FastFileOutcome
-	parts_helped   u64
-	batches_done   u64
-	trace_mem      bool
-	w_sym_links    u64
-	w_inst_cache   u64
-	w_sig_cache    u64
-	w_prop_cache   u64
-	w_node_types   u64
-	w_node_checks  u64
-	w_flow_caches  u64
-	w_other_caches u64
+	env                       &ProgramEnv
+	store                     &TypeStore
+	rels                      [5]RelationCache
+	sym_cache                 &SharedSymbolCache
+	queue                     &FileQueue
+	tracker                   &FilePartTracker
+	cancel                    &mem.CancelToken
+	outcomes                  []FastFileOutcome
+	parts_helped              u64
+	batches_done              u64
+	trace_mem                 bool
+	w_sym_links               u64
+	w_inst_cache              u64
+	w_sig_cache               u64
+	w_prop_cache              u64
+	w_node_types              u64
+	w_node_checks             u64
+	w_flow_caches             u64
+	w_other_caches            u64
+	leaf_release_allowed      []bool
+	release_flows_after_check bool
+	clear_leaf_text           bool
+	has_release               bool
+	in_flight                 &u64 = unsafe { nil }
+	flow_eligible             []bool
+	flow_ref_cnt              &u64 = unsafe { nil }
+	trans_deps                [][]int
+}
+
+fn is_flow_release_eligible(env &ProgramEnv, i int) bool {
+	if i < 0 || i >= env.bound_files.len || isnil(env.bound_files[i]) {
+		return false
+	}
+	if i < env.files.len && !isnil(env.files[i]) {
+		sf := env.files[i]
+		if sf.is_declaration_file || sf.module_augmentations.len > 0
+			|| sf.ambient_module_names.len > 0 || should_skip_queue_file(env, sf) {
+			return false
+		}
+	}
+	bf := env.bound_files[i]
+	return bf.is_external_module() && !bf.has_global_aug && bf.module_augmentations.len == 0
+		&& bf.ambient_modules.len == 0 && bf.pattern_ambient_modules.len == 0
+		&& bf.global_exports == binder.nil_symbol_table_id
+}
+
+fn release_checked_file_in_env(env &ProgramEnv, fi int, clear_text bool) {
+	if fi < 0 {
+		return
+	}
+	if fi < env.bound_files.len {
+		mut bf := env.bound_files[fi]
+		if !isnil(bf) {
+			bf.free()
+		}
+	}
+	if fi < env.files.len {
+		mut sf := env.files[fi]
+		if !isnil(sf) && !sf.tree_freed {
+			sf.free_post_check_leaf(clear_text)
+		}
+	}
+}
+
+fn release_file_flows_in_env(env &ProgramEnv, fi int) {
+	if fi >= 0 && fi < env.bound_files.len {
+		mut bf := env.bound_files[fi]
+		if !isnil(bf) {
+			bf.free_flows_after_check()
+		}
+	}
+}
+
+fn (mut s FastWorkerShared) release_file_resources(fidx int) {
+	if fidx < s.leaf_release_allowed.len && s.leaf_release_allowed[fidx] {
+		release_checked_file_in_env(s.env, fidx, s.clear_leaf_text)
+	} else if s.release_flows_after_check && fidx < s.flow_eligible.len && s.flow_eligible[fidx]
+		&& !isnil(s.flow_ref_cnt) {
+		if stdatomic.sub_u64(unsafe { s.flow_ref_cnt + fidx }, 1) == 0 {
+			release_file_flows_in_env(s.env, fidx)
+		}
+	}
+	if s.release_flows_after_check && fidx < s.trans_deps.len && !isnil(s.flow_ref_cnt) {
+		for dep in s.trans_deps[fidx] {
+			if stdatomic.sub_u64(unsafe { s.flow_ref_cnt + dep }, 1) == 0 {
+				release_file_flows_in_env(s.env, dep)
+			}
+		}
+	}
+}
+
+fn (mut s FastWorkerShared) release_after_file_settled(fidx int) {
+	if s.outcomes[fidx].needs_recheck {
+		return
+	}
+	s.release_file_resources(fidx)
 }
 
 pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken) CheckResult {
+	return run_fast_check_with_options(env, worker_count, CheckerPoolOptions{
+		mode:          .fast
+		checker_count: worker_count
+		cancel:        unsafe { cancel }
+	})
+}
+
+pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts CheckerPoolOptions) CheckResult {
+	cancel := pool_opts.cancel
 	t0 := time.ticks()
 	n := env.files.len
 	if n == 0 {
@@ -557,19 +662,94 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
-	queue := new_file_queue(env, eff_workers)
-	tracker := new_file_part_tracker(eff_workers)
+	has_leaf_release := pool_opts.leaf_release_allowed.len == n
+	has_flow_release := pool_opts.release_flows_after_check
+	has_release := has_leaf_release || has_flow_release
+	queue, mut raw_imports := new_file_queue_internal(env, eff_workers, has_flow_release)
+	mut tracker := new_file_part_tracker(eff_workers)
+	in_flight := if has_release { mem.alloc_noscan_array[u64](n) } else { unsafe { &u64(nil) } }
+	if has_release {
+		tracker.set_in_flight(in_flight)
+	}
+	mut flow_eligible := if has_flow_release { []bool{len: n} } else { []bool{} }
+	mut flow_ref_cnt := if has_flow_release {
+		mem.alloc_noscan_array[u64](n)
+	} else {
+		unsafe { &u64(nil) }
+	}
+	mut trans_deps := if has_flow_release { [][]int{len: n} } else { [][]int{} }
+	if has_flow_release {
+		for i in 0 .. n {
+			is_leaf := has_leaf_release && pool_opts.leaf_release_allowed[i]
+			if !is_leaf && is_flow_release_eligible(env, i) {
+				flow_eligible[i] = true
+				unsafe {
+					flow_ref_cnt[i] = 1
+				}
+			}
+		}
+		mut seen_gen := []u32{len: n}
+		mut bfs_q := []int{cap: 64}
+		mut gen := u32(0)
+		for i in 0 .. n {
+			if raw_imports[i].len == 0 || should_skip_queue_file(env, env.files[i]) {
+				continue
+			}
+			gen++
+			seen_gen[i] = gen
+			bfs_q.clear()
+			for dep in raw_imports[i] {
+				if seen_gen[dep] != gen {
+					seen_gen[dep] = gen
+					bfs_q << dep
+				}
+			}
+			mut head := 0
+			for head < bfs_q.len {
+				u := bfs_q[head]
+				head++
+				if flow_eligible[u] {
+					trans_deps[i] << u
+					unsafe {
+						flow_ref_cnt[u]++
+					}
+				}
+				for v in raw_imports[u] {
+					if seen_gen[v] != gen {
+						seen_gen[v] = gen
+						bfs_q << v
+					}
+				}
+			}
+		}
+		unsafe {
+			for i in 0 .. raw_imports.len {
+				raw_imports[i].free()
+			}
+			raw_imports.free()
+			seen_gen.free()
+			bfs_q.free()
+		}
+	}
 
 	mut shared_state := &FastWorkerShared{
-		env:       unsafe { env }
-		store:     store
-		rels:      rels
-		sym_cache: sym_cache
-		queue:     queue
-		tracker:   tracker
-		cancel:    unsafe { cancel }
-		outcomes:  []FastFileOutcome{len: n}
-		trace_mem: trace_mem
+		env:                       unsafe { env }
+		store:                     store
+		rels:                      rels
+		sym_cache:                 sym_cache
+		queue:                     queue
+		tracker:                   tracker
+		cancel:                    unsafe { cancel }
+		outcomes:                  []FastFileOutcome{len: n}
+		trace_mem:                 trace_mem
+		leaf_release_allowed:      pool_opts.leaf_release_allowed
+		release_flows_after_check: has_flow_release
+		clear_leaf_text:           pool_opts.clear_leaf_text
+		has_release:               has_release
+		in_flight:                 in_flight
+		flow_eligible:             flow_eligible
+		flow_ref_cnt:              flow_ref_cnt
+		trans_deps:                trans_deps
 	}
 
 	if eff_workers == 1 {
@@ -662,6 +842,9 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 				break
 			}
 			shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
+			if has_release {
+				shared_state.release_file_resources(fidx)
+			}
 			rechecked++
 		}
 		iso.store.free()
@@ -680,6 +863,21 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	unsafe {
 		shared_state.outcomes.free()
 		recheck_indices.free()
+		if !isnil(in_flight) {
+			mem.free_noscan(in_flight)
+		}
+		if !isnil(flow_ref_cnt) {
+			mem.free_noscan(flow_ref_cnt)
+		}
+		if flow_eligible.cap > 0 {
+			flow_eligible.free()
+		}
+		for i in 0 .. trans_deps.len {
+			trans_deps[i].free()
+		}
+		if trans_deps.cap > 0 {
+			trans_deps.free()
+		}
 	}
 	queue.free()
 	tracker.free()
@@ -726,9 +924,13 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				}
 				fidx := batch[bi]
 				sf := s.env.files[fidx]
-				track_part := sf.text.len >= 131072 && !c.should_skip_file_diagnostics(sf)
+				if s.has_release {
+					stdatomic.store_u64(unsafe { s.in_flight + fidx }, 1)
+				}
+				tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
+				track_part := tlen >= 131072 && !c.should_skip_file_diagnostics(sf)
 				if track_part {
-					s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
+					s.tracker.begin_file(worker_id, fidx, i32(tlen))
 				}
 				diags := c.check_source_file(fidx)
 				if track_part {
@@ -737,6 +939,11 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				s.outcomes[fidx] = FastFileOutcome{
 					diags:         diags
 					needs_recheck: c.rules.needs_recheck
+				}
+				if s.has_release {
+					if stdatomic.sub_u64(unsafe { s.in_flight + fidx }, 1) == 0 {
+						s.release_after_file_settled(fidx)
+					}
 				}
 				done_cnt++
 			}
@@ -752,6 +959,11 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		} else if part := s.tracker.steal_part(131072) {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
+			if s.has_release {
+				if stdatomic.sub_u64(unsafe { s.in_flight + part.file_idx }, 1) == 0 {
+					s.release_after_file_settled(part.file_idx)
+				}
+			}
 		} else {
 			break
 		}
