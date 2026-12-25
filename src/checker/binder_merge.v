@@ -168,31 +168,32 @@ pub:
 
 pub struct ProgramEnv {
 pub mut:
-	atoms                   &mem.AtomTable = unsafe { nil }
-	options                 tsmod.CompilerOptions
-	files                   []&ast.SourceFileData
-	bound_files             []&binder.BoundFile
-	file_idx_by_id          mem.FlatMapU32 // FileId -> 0-based index in files
-	file_by_path            map[string]mem.FileId
-	symbols                 []CompactGlobalSymbol // indexed by GlobalSymbolId (0 = nil)
-	local_to_global_flat    &u32 = unsafe { nil } // flat unmanaged array: file_sym_base[f_idx] + u32(local_sym) -> GlobalSymbolId
-	local_to_global_cap     int
-	file_sym_base           []u32
-	file_sym_len            []u32
-	member_map              mem.FlatMapU64[GlobalSymbolId] // (u64(sym_id) << 32) | u64(atom) -> target GlobalSymbolId
-	export_map              mem.FlatMapU64[GlobalSymbolId] // (u64(sym_id) << 32) | u64(atom) -> target GlobalSymbolId
-	child_edges             PageSlab[SymbolChildEdge]
-	decl_arena              SymbolDeclArena
-	globals                 map[mem.AtomId]GlobalSymbolId
-	ambient_modules         map[string]GlobalSymbolId
-	pattern_ambient_modules []PatternAmbientEntry
-	module_symbols          []GlobalSymbolId      // per file_idx: module GlobalSymbolId
-	resolved_imports        map[u64]mem.FileId    // (u64(file_id) << 32) | u64(specifier_or_import_node) -> target FileId
-	resolved_import_specs   map[u64]mem.FileId    // (u64(file_id) << 32) | u64(spec_atom) -> target FileId
-	bare_spec_to_fid        map[string]mem.FileId // bare module specifier -> first resolved target FileId
-	merge_diagnostics       []diag.Diagnostic
-	total_identifiers       u64
-	unmanaged_symbols       bool
+	atoms                    &mem.AtomTable = unsafe { nil }
+	options                  tsmod.CompilerOptions
+	files                    []&ast.SourceFileData
+	bound_files              []&binder.BoundFile
+	file_idx_by_id           mem.FlatMapU32 // FileId -> 0-based index in files
+	file_by_path             map[string]mem.FileId
+	symbols                  []CompactGlobalSymbol // indexed by GlobalSymbolId (0 = nil)
+	local_to_global_flat     &u32 = unsafe { nil } // flat unmanaged array: file_sym_base[f_idx] + u32(local_sym) -> GlobalSymbolId
+	local_to_global_cap      int
+	file_sym_base            []u32
+	file_sym_len             []u32
+	member_map               mem.FlatMapU64[GlobalSymbolId] // (u64(sym_id) << 32) | u64(atom) -> target GlobalSymbolId
+	export_map               mem.FlatMapU64[GlobalSymbolId] // (u64(sym_id) << 32) | u64(atom) -> target GlobalSymbolId
+	child_edges              PageSlab[SymbolChildEdge]
+	decl_arena               SymbolDeclArena
+	globals                  map[mem.AtomId]GlobalSymbolId
+	ambient_modules          map[string]GlobalSymbolId
+	pattern_ambient_modules  []PatternAmbientEntry
+	module_symbols           []GlobalSymbolId      // per file_idx: module GlobalSymbolId
+	resolved_imports         map[u64]mem.FileId    // (u64(file_id) << 32) | u64(specifier_or_import_node) -> target FileId
+	resolved_import_specs    map[u64]mem.FileId    // (u64(file_id) << 32) | u64(spec_atom) -> target FileId
+	bare_spec_to_fid         map[string]mem.FileId // bare module specifier -> first resolved target FileId
+	merge_diagnostics        []diag.Diagnostic
+	total_identifiers        u64
+	unmanaged_symbols        bool
+	identity_local_to_global bool
 }
 
 pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.BoundFile, options tsmod.CompilerOptions, resolved_imports map[u64]mem.FileId) &ProgramEnv {
@@ -375,7 +376,7 @@ pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
 	}
 }
 
-@[inline]
+@[direct_array_access; inline]
 pub fn (env &ProgramEnv) get_global_id(fid mem.FileId, local_sym mem.SymbolId) GlobalSymbolId {
 	if local_sym == mem.nil_symbol_id || isnil(env.local_to_global_flat) {
 		return nil_global_symbol_id
@@ -384,16 +385,26 @@ pub fn (env &ProgramEnv) get_global_id(fid mem.FileId, local_sym mem.SymbolId) G
 	if idx < 0 || idx >= env.file_sym_len.len || u32(local_sym) >= env.file_sym_len[idx] {
 		return nil_global_symbol_id
 	}
-	return GlobalSymbolId(unsafe { env.local_to_global_flat[env.file_sym_base[idx] + u32(local_sym)] })
+	off := env.file_sym_base[idx] + u32(local_sym)
+	v := unsafe { env.local_to_global_flat[off] }
+	if v != 0 {
+		return GlobalSymbolId(v)
+	}
+	return GlobalSymbolId(if env.identity_local_to_global { off } else { u32(0) })
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (env &ProgramEnv) get_global_by_idx(f_idx int, local_sym mem.SymbolId) GlobalSymbolId {
 	if local_sym == mem.nil_symbol_id || isnil(env.local_to_global_flat)
 		|| f_idx < 0 || f_idx >= env.file_sym_len.len || u32(local_sym) >= env.file_sym_len[f_idx] {
 		return nil_global_symbol_id
 	}
-	return GlobalSymbolId(unsafe { env.local_to_global_flat[env.file_sym_base[f_idx] + u32(local_sym)] })
+	off := env.file_sym_base[f_idx] + u32(local_sym)
+	v := unsafe { env.local_to_global_flat[off] }
+	if v != 0 {
+		return GlobalSymbolId(v)
+	}
+	return GlobalSymbolId(if env.identity_local_to_global { off } else { u32(0) })
 }
 
 @[inline]
@@ -689,6 +700,7 @@ struct EdgeKV {
 	target GlobalSymbolId
 }
 
+@[direct_array_access]
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
 	glob_kw_atom := env.intern_atom('global')
@@ -774,8 +786,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 		if env.symbols.len >= env.local_to_global_cap {
 			did_parallel_sym_merge = true
-			// Parallel Phase 1A: populate env.symbols, local_to_global_flat, decl_arena, parent, export_symbol, child_edges
-			if n_files >= 64 && env.local_to_global_cap >= 32768 {
+			env.identity_local_to_global = true
+			// Parallel Phase 1A: populate env.symbols, decl_arena, parent, export_symbol, child_edges
+			if n_files >= 64 && env.local_to_global_cap >= 16384 {
 				mut next_f := u64(0)
 				n_workers := if env.local_to_global_cap >= 200_000 && n_files >= 512 {
 					8
@@ -1113,7 +1126,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 	seen_global_nodes.free()
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr) (u32, int) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
@@ -1121,45 +1134,41 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 		return edge_cursor, kv_cursor
 	}
 	tbl := unsafe { &bf.symbol_tables.tables[tbl_id] }
+	mut first_e := u32(0)
+	mut last_e := u32(0)
 	mut last_ep := unsafe { &SymbolChildEdge(nil) }
+	mut cur_p_idx := -1
+	mut cur_pg := unsafe { &SlabPage[SymbolChildEdge](nil) }
 	if tbl.use_small {
 		n := int(tbl.small_len)
 		off := int(tbl.small_off)
+		akeys := unsafe { &mem.AtomId(bf.symbol_tables.arena_keys.data) }
+		avals := unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
 		for i := off; i < off + n; i++ {
-			k := bf.symbol_tables.arena_keys[i]
-			msym := bf.symbol_tables.arena_vals[i]
+			k := unsafe { akeys[i] }
+			msym := unsafe { avals[i] }
 			if msym == mem.nil_symbol_id || k == mem.empty_atom_id {
 				continue
 			}
 			mgid := GlobalSymbolId(sym_base + u32(msym))
 			eid := edge_cursor
 			edge_cursor++
+			p_idx := int(eid >> slab_page_shift)
+			if p_idx != cur_p_idx {
+				cur_p_idx = p_idx
+				cur_pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
+			}
 			unsafe {
-				pg := &SlabPage[SymbolChildEdge](child_dir[int(eid >> slab_page_shift)])
-				mut ep := &pg.items[int(eid & slab_page_mask)]
+				mut ep := &cur_pg.items[int(eid & slab_page_mask)]
 				ep.name_atom = k
 				ep.target = mgid
 				ep.next = 0
-				mut p := &env.symbols[gid]
-				if is_export {
-					if p.first_export == 0 {
-						p.first_export = eid
-					} else if !isnil(last_ep) {
-						last_ep.next = eid
-					} else {
-						env.child_edges.get(p.last_export).next = eid
-					}
-					p.last_export = eid
+				if first_e == 0 {
+					first_e = eid
 				} else {
-					if p.first_member == 0 {
-						p.first_member = eid
-					} else if !isnil(last_ep) {
-						last_ep.next = eid
-					} else {
-						env.child_edges.get(p.last_member).next = eid
-					}
-					p.last_member = eid
+					last_ep.next = eid
 				}
+				last_e = eid
 				last_ep = ep
 				mut dst := &kvs[kv_cursor]
 				dst.key = (u64(gid) << 32) | u64(k)
@@ -1167,9 +1176,7 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			}
 			kv_cursor++
 		}
-		return edge_cursor, kv_cursor
-	}
-	if tbl.use_unmanaged_map {
+	} else if tbl.use_unmanaged_map {
 		ov := unsafe { &bf.symbol_tables.overflow[tbl.small_off] }
 		for k in ov.u_keys {
 			msym := mem.SymbolId(ov.u_entries.get_or_zero(u32(k)))
@@ -1179,32 +1186,22 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			mgid := GlobalSymbolId(sym_base + u32(msym))
 			eid := edge_cursor
 			edge_cursor++
+			p_idx := int(eid >> slab_page_shift)
+			if p_idx != cur_p_idx {
+				cur_p_idx = p_idx
+				cur_pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
+			}
 			unsafe {
-				pg := &SlabPage[SymbolChildEdge](child_dir[int(eid >> slab_page_shift)])
-				mut ep := &pg.items[int(eid & slab_page_mask)]
+				mut ep := &cur_pg.items[int(eid & slab_page_mask)]
 				ep.name_atom = k
 				ep.target = mgid
 				ep.next = 0
-				mut p := &env.symbols[gid]
-				if is_export {
-					if p.first_export == 0 {
-						p.first_export = eid
-					} else if !isnil(last_ep) {
-						last_ep.next = eid
-					} else {
-						env.child_edges.get(p.last_export).next = eid
-					}
-					p.last_export = eid
+				if first_e == 0 {
+					first_e = eid
 				} else {
-					if p.first_member == 0 {
-						p.first_member = eid
-					} else if !isnil(last_ep) {
-						last_ep.next = eid
-					} else {
-						env.child_edges.get(p.last_member).next = eid
-					}
-					p.last_member = eid
+					last_ep.next = eid
 				}
+				last_e = eid
 				last_ep = ep
 				mut dst := &kvs[kv_cursor]
 				dst.key = (u64(gid) << 32) | u64(k)
@@ -1212,54 +1209,65 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			}
 			kv_cursor++
 		}
-		return edge_cursor, kv_cursor
-	}
-	for k in tbl.keys {
-		if v := tbl.entries.get(u32(k)) {
-			msym := mem.SymbolId(v)
-			if msym == mem.nil_symbol_id || k == mem.empty_atom_id {
-				continue
-			}
-			mgid := GlobalSymbolId(sym_base + u32(msym))
-			eid := edge_cursor
-			edge_cursor++
-			unsafe {
-				pg := &SlabPage[SymbolChildEdge](child_dir[int(eid >> slab_page_shift)])
-				mut ep := &pg.items[int(eid & slab_page_mask)]
-				ep.name_atom = k
-				ep.target = mgid
-				ep.next = 0
-				mut p := &env.symbols[gid]
-				if is_export {
-					if p.first_export == 0 {
-						p.first_export = eid
-					} else if !isnil(last_ep) {
-						last_ep.next = eid
-					} else {
-						env.child_edges.get(p.last_export).next = eid
-					}
-					p.last_export = eid
-				} else {
-					if p.first_member == 0 {
-						p.first_member = eid
-					} else if !isnil(last_ep) {
-						last_ep.next = eid
-					} else {
-						env.child_edges.get(p.last_member).next = eid
-					}
-					p.last_member = eid
+	} else {
+		for k in tbl.keys {
+			if v := tbl.entries.get(u32(k)) {
+				msym := mem.SymbolId(v)
+				if msym == mem.nil_symbol_id || k == mem.empty_atom_id {
+					continue
 				}
-				last_ep = ep
-				mut dst := &kvs[kv_cursor]
-				dst.key = (u64(gid) << 32) | u64(k)
-				dst.target = mgid
+				mgid := GlobalSymbolId(sym_base + u32(msym))
+				eid := edge_cursor
+				edge_cursor++
+				p_idx := int(eid >> slab_page_shift)
+				if p_idx != cur_p_idx {
+					cur_p_idx = p_idx
+					cur_pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
+				}
+				unsafe {
+					mut ep := &cur_pg.items[int(eid & slab_page_mask)]
+					ep.name_atom = k
+					ep.target = mgid
+					ep.next = 0
+					if first_e == 0 {
+						first_e = eid
+					} else {
+						last_ep.next = eid
+					}
+					last_e = eid
+					last_ep = ep
+					mut dst := &kvs[kv_cursor]
+					dst.key = (u64(gid) << 32) | u64(k)
+					dst.target = mgid
+				}
+				kv_cursor++
 			}
-			kv_cursor++
+		}
+	}
+	if first_e != 0 {
+		unsafe {
+			mut p := &env.symbols[gid]
+			if is_export {
+				if p.first_export == 0 {
+					p.first_export = first_e
+				} else {
+					env.child_edges.get(p.last_export).next = first_e
+				}
+				p.last_export = last_e
+			} else {
+				if p.first_member == 0 {
+					p.first_member = first_e
+				} else {
+					env.child_edges.get(p.last_member).next = first_e
+				}
+				p.last_member = last_e
+			}
 		}
 	}
 	return edge_cursor, kv_cursor
 }
 
+@[direct_array_access]
 fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32, file_edge_start []u32, file_m_start []int, file_e_start []int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
 	batch := if n < 2048 { 8 } else { 32 }
@@ -1276,7 +1284,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 			fid := sf.file_id
 			sym_base := env.file_sym_base[f_idx]
 			sym_n := bf.symbols.items.len
-			mut d_cursor := file_decl_start[f_idx]
+			d_cursor := file_decl_start[f_idx]
 			c_idx := int(d_cursor >> 20)
 			mut d_off := int(d_cursor & 0xfffff)
 			mut edge_cursor := file_edge_start[f_idx]
@@ -1298,7 +1306,16 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				}
 				d_len := u32(lsym.declarations.len)
 				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
-				if d_len > 0 && !isnil(chunk_ptr) {
+				if d_len == 1 && !isnil(chunk_ptr) {
+					unsafe {
+						(&SymbolDecl(chunk_ptr))[d_off] = SymbolDecl{
+							file_id:   fid
+							node:      lsym.declarations[0]
+							local_sym: lsym_id
+						}
+					}
+					d_off++
+				} else if d_len > 1 && !isnil(chunk_ptr) {
 					unsafe {
 						mut dst_ptr := &SymbolDecl(chunk_ptr) + d_off
 						for i, dn in lsym.declarations {
@@ -1312,7 +1329,6 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 					d_off += int(d_len)
 				}
 				unsafe {
-					env.local_to_global_flat[gid] = u32(gid)
 					mut p := &env.symbols[gid]
 					p.id = gid
 					p.flags = lsym.flags
