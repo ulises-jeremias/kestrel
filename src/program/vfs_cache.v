@@ -192,6 +192,9 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 	}
 	if m.slots.len == 0 {
 		m.rehash(64)
+		if m.text_arena.cap < 1024 {
+			mem.grow_unmanaged_array(mut m.text_arena, 1024)
+		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
 	}
@@ -239,6 +242,9 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
 	if m.slots.len == 0 {
 		m.rehash(128)
+		if m.text_arena.cap < 4096 {
+			mem.grow_unmanaged_array(mut m.text_arena, 4096)
+		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
 	}
@@ -349,6 +355,16 @@ fn (mut m UnmanagedStrI32Map) reserve(entries int) {
 	if cap > m.slots.len {
 		m.rehash(cap)
 	}
+	want_arena := if entries * 48 < 4096 {
+		4096
+	} else if entries * 48 > 262144 {
+		262144
+	} else {
+		entries * 48
+	}
+	if want_arena > m.text_arena.cap {
+		mem.grow_unmanaged_array(mut m.text_arena, want_arena)
+	}
 }
 
 @[direct_array_access]
@@ -379,6 +395,9 @@ fn (m &UnmanagedStrI32Map) get_or(key string, missing_val i32) i32 {
 fn (mut m UnmanagedStrI32Map) set(key string, val i32) {
 	if m.slots.len == 0 {
 		m.rehash(64)
+		if m.text_arena.cap < 1024 {
+			mem.grow_unmanaged_array(mut m.text_arena, 1024)
+		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
 	}
@@ -424,6 +443,9 @@ fn (mut m UnmanagedStrI32Map) set(key string, val i32) {
 fn (mut m UnmanagedStrI32Map) insert_if_absent(key string, val i32) bool {
 	if m.slots.len == 0 {
 		m.rehash(64)
+		if m.text_arena.cap < 1024 {
+			mem.grow_unmanaged_array(mut m.text_arena, 1024)
+		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
 	}
