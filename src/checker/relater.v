@@ -3245,9 +3245,15 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			is_pattern_key := t_kt.kind == .template_literal
 				|| (t_kt.flags & (tf_string_literal | tf_enum_literal | tf_unique_es_symbol)) != 0
 			is_num_key := (t_kt.flags & tf_number) != 0
+			is_sym_key := (t_kt.flags & tf_es_symbol) != 0
 			for si in 0 .. sm.props_len {
 				sp := c.store.prop_at(sm.props_start + si)
-				if is_pattern_key {
+				if is_sym_key {
+					pname := c.atom_text(sp.name_atom)
+					if !pname.starts_with('__@') && !pname.starts_with('[Symbol.') {
+						continue
+					}
+				} else if is_pattern_key {
 					pname := c.atom_text(sp.name_atom)
 					lit_ty := c.store.get_string_literal_type(pname, false)
 					if !c.is_type_assignable_to(lit_ty, t_ix.key_type) {

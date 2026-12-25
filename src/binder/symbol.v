@@ -235,7 +235,7 @@ fn shrink_unmanaged_array[T](mut arr []T) {
 	}
 	slack := arr.cap - arr.len
 	slack_bytes := slack * int(sizeof(T))
-	if slack_bytes < 128 && (slack <= 8 || slack * 8 <= arr.cap) {
+	if slack_bytes < 64 && (slack <= 4 || slack * 8 <= arr.cap) {
 		return
 	}
 	next := unsafe { C.realloc(arr.data, uint(arr.len) * uint(sizeof(T))) }
@@ -645,6 +645,44 @@ pub fn (p &SymbolTablePool) values(table_id SymbolTableId) []mem.SymbolId {
 		}
 	}
 	return out
+}
+
+// has_large_table reports whether `table_id` promoted past inline small-arena storage.
+@[inline]
+pub fn (p &SymbolTablePool) has_large_table(table_id SymbolTableId) bool {
+	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
+		return false
+	}
+	return !p.tables[table_id].use_small
+}
+
+// each_entry invokes `cb` for every `(atom, sym)` entry in `table_id` without allocating key slices.
+@[direct_array_access]
+pub fn (p &SymbolTablePool) each_entry(table_id SymbolTableId, cb fn (mem.AtomId, mem.SymbolId)) {
+	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
+		return
+	}
+	tbl := &p.tables[table_id]
+	if tbl.use_small {
+		n := int(tbl.small_len)
+		off := int(tbl.small_off)
+		for i := off; i < off + n; i++ {
+			cb(p.arena_keys[i], p.arena_vals[i])
+		}
+		return
+	}
+	if tbl.use_unmanaged_map {
+		ov := &p.overflow[tbl.small_off]
+		for k in ov.u_keys {
+			cb(k, mem.SymbolId(ov.u_entries.get_or_zero(u32(k))))
+		}
+		return
+	}
+	for k in tbl.keys {
+		if v := tbl.entries.get(u32(k)) {
+			cb(k, mem.SymbolId(v))
+		}
+	}
 }
 
 pub fn (mut p SymbolTablePool) freeze() {

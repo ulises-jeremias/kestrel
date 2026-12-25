@@ -219,7 +219,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			if uint(chunk) * sizeof(T) <= 256 {
+			if uint(chunk) * sizeof(T) <= 2048 {
 				for i in 0 .. chunk {
 					unsafe {
 						pg.items[l_idx + i] = ptr[done + i]
@@ -278,7 +278,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		if uint(chunk) * sizeof(T) <= 256 {
+		if uint(chunk) * sizeof(T) <= 2048 {
 			for i in 0 .. chunk {
 				unsafe {
 					pg.items[l_idx + i] = ptr[done + i]
@@ -423,40 +423,55 @@ fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	if isnil(c.slots) || key <= 1 {
 		return none
 	}
-	base := (fast_mix64(key) & c.mask) & ~u64(3)
-	s_ptr := unsafe { &c.slots[base * 2] }
-	k0 := stdatomic.load_u64(s_ptr)
-	if k0 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 1 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
+	base := fast_mix64(key) & c.mask
+	if base + 3 <= c.mask {
+		s_ptr := unsafe { &c.slots[base * 2] }
+		k0 := stdatomic.load_u64(s_ptr)
+		if k0 == key {
+			v := stdatomic.load_u64(unsafe { s_ptr + 1 })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+		} else if k0 == 0 {
+			return none
 		}
-	} else if k0 == 0 {
+		k1 := stdatomic.load_u64(unsafe { s_ptr + 2 })
+		if k1 == key {
+			v := stdatomic.load_u64(unsafe { s_ptr + 3 })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+		} else if k1 == 0 {
+			return none
+		}
+		k2 := stdatomic.load_u64(unsafe { s_ptr + 4 })
+		if k2 == key {
+			v := stdatomic.load_u64(unsafe { s_ptr + 5 })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+		} else if k2 == 0 {
+			return none
+		}
+		k3 := stdatomic.load_u64(unsafe { s_ptr + 6 })
+		if k3 == key {
+			v := stdatomic.load_u64(unsafe { s_ptr + 7 })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+		}
 		return none
 	}
-	k1 := stdatomic.load_u64(unsafe { s_ptr + 2 })
-	if k1 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 3 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
-		}
-	} else if k1 == 0 {
-		return none
-	}
-	k2 := stdatomic.load_u64(unsafe { s_ptr + 4 })
-	if k2 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 5 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
-		}
-	} else if k2 == 0 {
-		return none
-	}
-	k3 := stdatomic.load_u64(unsafe { s_ptr + 6 })
-	if k3 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 7 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
+	for p in 0 .. 4 {
+		idx := (base + u64(p)) & c.mask
+		k := stdatomic.load_u64(unsafe { &c.slots[idx * 2] })
+		if k == key {
+			v := stdatomic.load_u64(unsafe { &c.slots[idx * 2 + 1] })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+		} else if k == 0 {
+			return none
 		}
 	}
 	return none
@@ -467,9 +482,9 @@ fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	if isnil(c.slots) || key <= 1 {
 		return val
 	}
-	base := (fast_mix64(key) & c.mask) & ~u64(3)
+	base := fast_mix64(key) & c.mask
 	for p in 0 .. 4 {
-		idx := base + u64(p)
+		idx := (base + u64(p)) & c.mask
 		k := stdatomic.load_u64(unsafe { &c.slots[idx * 2] })
 		if k == key {
 			v := stdatomic.load_u64(unsafe { &c.slots[idx * 2 + 1] })
@@ -646,6 +661,8 @@ pub mut:
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
 	atom_length            mem.AtomId
+	util_atom_bloom        u64
+	util_atom_ids          [19]mem.AtomId
 	empty_members_id       u32
 	builtin_string_rm_id   u64
 	builtin_number_rm_id   u64
@@ -944,6 +961,16 @@ fn (mut st TypeStore) init_intrinsic_types() {
 	st.resolving_type = st.alloc_intrinsic(tf_any, .resolving, of_none)
 	mut a := unsafe { st.atoms }
 	st.atom_length = a.intern('length')
+	util_names := ['Partial', 'Required', 'Readonly', 'Record', 'Pick', 'Omit', 'Exclude', 'Extract',
+		'NonNullable', 'ReturnType', 'InstanceType', 'Parameters', 'ConstructorParameters', 'Awaited',
+		'NoInfer', 'Uppercase', 'Lowercase', 'Capitalize', 'Uncapitalize']
+	mut util_bloom := u64(0)
+	for ui, uname in util_names {
+		ua := a.intern(uname)
+		st.util_atom_ids[ui] = ua
+		util_bloom |= u64(1) << (u32(ua) & 63)
+	}
+	st.util_atom_bloom = util_bloom
 	st.empty_members_id = st.members.alloc_one(ResolvedMembers{})
 	st.empty_object_type = st.alloc_raw_type(TypeData{
 		flags:        tf_object
@@ -958,6 +985,19 @@ fn (mut st TypeStore) init_intrinsic_types() {
 @[inline]
 pub fn (st &TypeStore) get(id mem.TypeId) &TypeData {
 	return st.types.get(u32(id))
+}
+
+@[inline]
+pub fn (st &TypeStore) may_be_builtin_utility(atom mem.AtomId) bool {
+	if (st.util_atom_bloom & (u64(1) << (u32(atom) & 63))) == 0 {
+		return false
+	}
+	for ua in st.util_atom_ids {
+		if ua == atom {
+			return true
+		}
+	}
+	return false
 }
 
 @[inline]
@@ -1857,13 +1897,30 @@ fn alloc_members_raw_cb(raw voidptr) u32 {
 
 @[direct_array_access; unsafe]
 fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
-	if props_len == 1 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
-		p0 := unsafe { props_ptr[0] }
-		p_st := st.props.alloc_one(p0)
+	if calls_len == 0 && ctors_len == 0 && indices_len == 0 {
+		if props_len == 1 {
+			p0 := unsafe { props_ptr[0] }
+			p_st := st.props.alloc_one(p0)
+			return st.members.alloc_one(ResolvedMembers{
+				props_start:       p_st
+				props_len:         1
+				has_required_prop: !p0.is_optional()
+			})
+		}
+		mut has_req := false
+		unsafe {
+			for i in 0 .. int(props_len) {
+				if !props_ptr[i].is_optional() {
+					has_req = true
+					break
+				}
+			}
+		}
+		p_st, p_ln := unsafe { st.props.alloc_slice_raw(props_ptr, int(props_len)) }
 		return st.members.alloc_one(ResolvedMembers{
 			props_start:       p_st
-			props_len:         1
-			has_required_prop: !p0.is_optional()
+			props_len:         p_ln
+			has_required_prop: has_req
 		})
 	}
 	mut has_req := false
@@ -3316,10 +3373,22 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 				return tp
 			}
 			.array {
-				for i in 0 .. md.list_len() {
-					pair := st.mapper_pairs.get(md.list_start() + i)
-					if pair.source == tp {
-						return pair.target
+				ln := md.list_len()
+				st_idx := md.list_start()
+				p_ptr := st.mapper_pairs.view_ptr(st_idx, ln)
+				if !isnil(p_ptr) {
+					for i in 0 .. ln {
+						pair := unsafe { p_ptr[i] }
+						if pair.source == tp {
+							return pair.target
+						}
+					}
+				} else {
+					for i in 0 .. ln {
+						pair := st.mapper_pairs.get(st_idx + i)
+						if pair.source == tp {
+							return pair.target
+						}
 					}
 				}
 				return tp

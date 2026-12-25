@@ -331,9 +331,9 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 	}
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
 	est_scratch := if source_text.len > 4096 { 64 } else { 32 }
-	out.tree = ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts, eff_atoms)
+	ast.init_ast_tree_sized_into(mut out.tree, est_words, est_lists, est_list_nodes,
+		est_texts, eff_atoms)
 	mut p := Parser{
-		sc:               scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
 		tree:             unsafe { &out.tree }
 		factory:          ast.new_node_factory(unsafe { &out.tree }, true)
 		opts:             opts
@@ -344,6 +344,7 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		list_scratch:     mem.make_unmanaged_array_raw[mem.NodeId](est_scratch, 0)
 		cancel_token:     unsafe { cancel }
 	}
+	scanner.init_scanner_into(mut p.sc, source_text, variant, .es_next, eff_atoms)
 	p.initialize_source_flags()
 
 	// Forward scanner errors into parser diagnostics

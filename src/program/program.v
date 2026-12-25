@@ -476,6 +476,7 @@ pub mut:
 	fsys                    fs.VFS
 	dir_cache               &ShardedDirCache = unsafe { nil }
 	owns_dir_cache          bool
+	is_os_fs                bool
 	atoms                   &mem.AtomTable        = unsafe { nil }
 	owns_atoms              bool                  = true
 	file_cache              &ProgramFileCache     = unsafe { nil }
@@ -509,6 +510,7 @@ pub mut:
 	cached_no_check_allocs  u64
 	file_hashes             map[string]string
 	dts_signatures          map[u32]string
+	leaf_release_allowed    []bool
 }
 
 @[inline]
@@ -686,6 +688,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 	t_init_done := time.sys_mono_now()
 
+	is_os_fs := (dir_cache != unsafe { nil } && dir_cache.is_os_fs) || eff_fs is fs.OsFS
 	mut prog := &Program{
 		current_dir:             cur_dir
 		lib_dir:                 lib_dir
@@ -693,6 +696,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		fsys:                    eff_fs
 		dir_cache:               dir_cache
 		owns_dir_cache:          owns_dir_cache
+		is_os_fs:                is_os_fs
 		atoms:                   atoms
 		owns_atoms:              owns_atoms
 		file_cache:              unsafe { opts.file_cache }
@@ -923,7 +927,6 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	is_inc := prog.options.is_incremental()
-	is_os_fs := (dir_cache != unsafe { nil } && dir_cache.is_os_fs) || eff_fs is fs.OsFS
 	dedup_pkgs := !prog.options.deduplicate_packages.is_false()
 	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
 		&& prog.options.no_check.is_true()
@@ -1143,7 +1146,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 	mut incoming_by_dst := map[u32][]IncomingImportRef{}
 	need_resolved_imports := !(prog.options.list_files_only.is_true()
 		|| (prog.options.no_check.is_true() && !is_inc && isnil(opts.file_cache)))
-	if need_resolved_imports || collect_incoming || is_inc {
+	track_leaf_release := isnil(opts.file_cache) && prog.options.no_emit.is_true() && !is_inc
+		&& !prog.options.composite.is_true() && !prog.options.list_files_only.is_true()
+		&& !prog.options.no_check.is_true()
+	mut importer_counts := if track_leaf_release { []u32{len: prog.files.len} } else { []u32{} }
+	if need_resolved_imports || collect_incoming || is_inc || track_leaf_release {
 		for f_idx, p_idx in ordered_pool_idxs {
 			r := parsed_pool.slot_ptr(p_idx)
 			src_fid := prog.files[f_idx].file_id
@@ -1153,7 +1160,12 @@ pub fn create_program(opts ProgramOptions) &Program {
 					if dst_p_idx >= 0 {
 						dst_fp1 := pool_to_file_p1[dst_p_idx]
 						if dst_fp1 > 0 {
-							dst_fid := prog.files[int(dst_fp1) - 1].file_id
+							dst_idx := int(dst_fp1) - 1
+							dst_fid := prog.files[dst_idx].file_id
+							if track_leaf_release && dst_idx != f_idx && dst_idx >= 0
+								&& dst_idx < importer_counts.len {
+								importer_counts[dst_idx]++
+							}
 							if need_resolved_imports && rr.imp_node != mem.nil_node_id {
 								key := (u64(src_fid) << 32) | u64(rr.imp_node)
 								prog.resolved_imports[key] = dst_fid
@@ -1171,6 +1183,31 @@ pub fn create_program(opts ProgramOptions) &Program {
 					}
 				}
 			}
+		}
+	}
+	if track_leaf_release && prog.files.len > 0 {
+		mut leaves := []bool{len: prog.files.len}
+		for i, sf in prog.files {
+			if importer_counts[i] != 0 || sf.is_declaration_file
+				|| u32(sf.file_id) in prog.default_lib_files || sf.module_augmentations.len > 0
+				|| sf.ambient_module_names.len > 0 {
+				continue
+			}
+			if i >= prog.bound_files.len || isnil(prog.bound_files[i]) {
+				continue
+			}
+			bf := prog.bound_files[i]
+			if bf.is_external_module() && !bf.has_global_aug && bf.module_augmentations.len == 0
+				&& bf.ambient_modules.len == 0 && bf.pattern_ambient_modules.len == 0
+				&& bf.global_exports == binder.nil_symbol_table_id {
+				leaves[i] = true
+			}
+		}
+		prog.leaf_release_allowed = leaves
+	}
+	if importer_counts.cap > 0 {
+		unsafe {
+			importer_counts.free()
 		}
 	}
 
@@ -3524,7 +3561,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			}
 		}
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
-			trace_prog_memory('before_env', p.files, p.bound_files, p.atoms)
+			trace_prog_memory('before_env', p.files, p.bound_files, p.atoms, p.leaf_release_allowed)
 		}
 		t_e0 := time.sys_mono_now()
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
@@ -3617,7 +3654,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			purge_allocator_pages()
 		}
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
-			trace_prog_memory('pre_check', p.files, p.bound_files, p.atoms)
+			trace_prog_memory('pre_check', p.files, p.bound_files, p.atoms, p.leaf_release_allowed)
 		}
 		pool_opts := checker.resolve_pool_options(p.options, p.cancel)
 		t_chk0 := time.sys_mono_now()
@@ -3625,7 +3662,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		chk_ns := time.sys_mono_now() - t_chk0
 		t_chk_ns = chk_ns
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
-			trace_prog_memory('post_check', p.files, p.bound_files, p.atoms)
+			trace_prog_memory('post_check', p.files, p.bound_files, p.atoms, p.leaf_release_allowed)
 		}
 		if check_res.cancelled {
 			p.cancelled = true
@@ -3868,7 +3905,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	return p.all_diagnostics
 }
 
-fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&binder.BoundFile, atoms &mem.AtomTable) {
+fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&binder.BoundFile, atoms &mem.AtomTable, leaves []bool) {
 	mut ts_text := u64(0)
 	mut dts_text := u64(0)
 	mut line_starts_b := u64(0)
@@ -3894,14 +3931,22 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 	mut bf_u_add_b := u64(0)
 	mut bf_u_flow_misc_b := u64(0)
 	mut bf_u_other_b := u64(0)
+	mut leaf_cnt := 0
+	mut leaf_bytes := u64(0)
 	for i, sf in files {
 		if isnil(sf) {
 			continue
 		}
+		is_leaf := i < leaves.len && leaves[i]
+		if is_leaf {
+			leaf_cnt++
+		}
+		mut file_b := u64(0)
 		if sf.is_declaration_file {
 			dts_text += u64(sf.text.len)
 		} else {
 			ts_text += u64(sf.text.len)
+			file_b += u64(sf.text.len)
 		}
 		line_starts_b += u64(sf.line_starts.cap) * 4
 		if !sf.tree_freed {
@@ -3911,9 +3956,12 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 			} else {
 				ts_words_b += wb
 			}
-			tree_lists_b += u64(sf.tree.list_metas.cap) * u64(sizeof(ast.NodeListMeta)) +
+			lb := u64(sf.tree.list_metas.cap) * u64(sizeof(ast.NodeListMeta)) +
 				u64(sf.tree.list_nodes.cap) * 4
-			tree_texts_b += u64(sf.tree.texts.cap) * u64(sizeof(string))
+			tb := u64(sf.tree.texts.cap) * u64(sizeof(string))
+			tree_lists_b += lb
+			tree_texts_b += tb
+			file_b += wb + lb + tb
 			base := u64(sf.text.str)
 			end := base + u64(sf.text.len)
 			for s in sf.tree.texts {
@@ -3933,32 +3981,51 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 			u64(sf.pragmas.cap) * u64(sizeof(ast.Pragma))
 		if i < bound_files.len && !isnil(bound_files[i]) {
 			bf := bound_files[i]
-			bf_misc_b += u64(bf.assignments.cap) * u64(sizeof(binder.AssignmentInfo)) +
+			b_misc := u64(bf.assignments.cap) * u64(sizeof(binder.AssignmentInfo)) +
 				u64(bf.js_doc_throws.cap) * u64(sizeof(binder.JSDocThrowsInfo)) +
 				u64(bf.private_name_classes.cap) * 4 +
 				u64(bf.ambient_modules.cap) * u64(sizeof(binder.AmbientModuleInfo)) +
 				u64(bf.module_augmentations.cap) * 4 +
 				u64(bf.module_export_symbols.cap) * 4
-			bf_syms_b += u64(bf.symbols.items.cap) * u64(sizeof(binder.SymbolData))
-			bf_decl_b += u64(bf.decl_arena.cap) * 4
-			bf_stbl_meta_b += u64(bf.symbol_tables.tables.cap) * u64(sizeof(binder.SymbolTableData)) +
+			b_syms := u64(bf.symbols.items.cap) * u64(sizeof(binder.SymbolData))
+			b_decl := u64(bf.decl_arena.cap) * 4
+			b_stbl_m := u64(bf.symbol_tables.tables.cap) * u64(sizeof(binder.SymbolTableData)) +
 				u64(bf.symbol_tables.overflow.cap) * u64(sizeof(binder.UnmanagedSymbolTableOverflow))
-			bf_stbl_arena_b += u64(bf.symbol_tables.arena_keys.cap) * 4 +
+			b_stbl_a := u64(bf.symbol_tables.arena_keys.cap) * 4 +
 				u64(bf.symbol_tables.arena_vals.cap) * 4
+			mut b_stbl_o := u64(0)
 			for ov in bf.symbol_tables.overflow {
-				bf_stbl_ov_b += ov.u_entries.alloc_bytes() + u64(ov.u_keys.cap) * 4
+				b_stbl_o += ov.u_entries.alloc_bytes() + u64(ov.u_keys.cap) * 4
 			}
-			bf_flows_b += u64(bf.flows.nodes.cap) * u64(sizeof(binder.FlowNode)) +
+			b_flows := u64(bf.flows.nodes.cap) * u64(sizeof(binder.FlowNode)) +
 				u64(bf.flows.list_buf.cap) * 4
-			bf_u_sym_b += bf.u_sym.alloc_bytes()
-			bf_u_sym_cnt += u64(bf.u_sym.count())
-			bf_u_locals_b += bf.u_locals.alloc_bytes()
-			bf_u_flow_only_b += bf.u_flow.alloc_bytes()
-			bf_u_flow_cnt += u64(bf.u_flow.count())
-			bf_u_add_b += bf.u_add_flags.alloc_bytes() + bf.u_clr_flags.alloc_bytes()
-			bf_u_flow_misc_b += bf.u_end_flow.alloc_bytes() + bf.u_ret_flow.alloc_bytes() +
+			b_usym := bf.u_sym.alloc_bytes()
+			b_uloc := bf.u_locals.alloc_bytes()
+			b_uflow := bf.u_flow.alloc_bytes()
+			b_uadd := bf.u_add_flags.alloc_bytes() + bf.u_clr_flags.alloc_bytes()
+			b_ufm := bf.u_end_flow.alloc_bytes() + bf.u_ret_flow.alloc_bytes() +
 				bf.u_fall_flow.alloc_bytes()
-			bf_u_other_b += bf.u_local_sym.alloc_bytes() + bf.u_next_cont.alloc_bytes()
+			b_uoth := bf.u_local_sym.alloc_bytes() + bf.u_next_cont.alloc_bytes()
+			bf_misc_b += b_misc
+			bf_syms_b += b_syms
+			bf_decl_b += b_decl
+			bf_stbl_meta_b += b_stbl_m
+			bf_stbl_arena_b += b_stbl_a
+			bf_stbl_ov_b += b_stbl_o
+			bf_flows_b += b_flows
+			bf_u_sym_b += b_usym
+			bf_u_sym_cnt += u64(bf.u_sym.count())
+			bf_u_locals_b += b_uloc
+			bf_u_flow_only_b += b_uflow
+			bf_u_flow_cnt += u64(bf.u_flow.count())
+			bf_u_add_b += b_uadd
+			bf_u_flow_misc_b += b_ufm
+			bf_u_other_b += b_uoth
+			file_b += b_misc + b_syms + b_decl + b_stbl_m + b_stbl_a + b_stbl_o + b_flows +
+				b_usym + b_uloc + b_uflow + b_uadd + b_ufm + b_uoth
+		}
+		if is_leaf {
+			leaf_bytes += file_b
 		}
 	}
 	sf_sum := ts_text + dts_text + line_starts_b + ts_words_b + dts_words_b + tree_lists_b +
@@ -3971,7 +4038,7 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 	je_alloc, je_act, je_res := mem.allocator_mem_stats()
 	atoms_b := if !isnil(atoms) { atoms.allocated_bytes() } else { u64(0) }
 	mb := f64(1024 * 1024)
-	eprintln('[MEM_TRACE_PROG ${tag}] files=${files.len} rss=${f64(rss_b) / mb:.1f}M je(alloc=${f64(je_alloc) / mb:.1f}M act=${f64(je_act) / mb:.1f}M res=${f64(je_res) / mb:.1f}M) atoms=${f64(atoms_b) / mb:.1f}M structs=${f64(structs_b) / mb:.1f}M | sf_total=${f64(sf_sum) / mb:.1f}M (ts_txt=${f64(ts_text) / mb:.1f} dts_txt=${f64(dts_text) / mb:.1f} ls=${f64(line_starts_b) / mb:.1f} lm_dup=${f64(sf_lm_dup_b) / mb:.1f} ts_w=${f64(ts_words_b) / mb:.1f} dts_w=${f64(dts_words_b) / mb:.1f} lists=${f64(tree_lists_b) / mb:.1f} texts=${f64(tree_texts_b) / mb:.1f} txt_h=${f64(sf_texts_heap_b) / mb:.1f} other=${f64(sf_other_b) / mb:.1f}) | bf_total=${f64(bf_sum) / mb:.1f}M (syms=${f64(bf_syms_b) / mb:.1f} decl=${f64(bf_decl_b) / mb:.1f} stbl=${f64(bf_stbl_meta_b + bf_stbl_arena_b + bf_stbl_ov_b) / mb:.1f} flows=${f64(bf_flows_b) / mb:.1f} u_sym=${f64(bf_u_sym_b) / mb:.1f}/${bf_u_sym_cnt} u_loc=${f64(bf_u_locals_b) / mb:.1f} u_flow=${f64(bf_u_flow_only_b) / mb:.1f}/${bf_u_flow_cnt} u_add=${f64(bf_u_add_b) / mb:.1f} u_fmisc=${f64(bf_u_flow_misc_b) / mb:.1f} u_oth=${f64(bf_u_other_b) / mb:.1f} misc=${f64(bf_misc_b) / mb:.1f})')
+	eprintln('[MEM_TRACE_PROG ${tag}] files=${files.len} leaf=${leaf_cnt}/${f64(leaf_bytes) / mb:.1f}M rss=${f64(rss_b) / mb:.1f}M je(alloc=${f64(je_alloc) / mb:.1f}M act=${f64(je_act) / mb:.1f}M res=${f64(je_res) / mb:.1f}M) atoms=${f64(atoms_b) / mb:.1f}M structs=${f64(structs_b) / mb:.1f}M | sf_total=${f64(sf_sum) / mb:.1f}M (ts_txt=${f64(ts_text) / mb:.1f} dts_txt=${f64(dts_text) / mb:.1f} ls=${f64(line_starts_b) / mb:.1f} lm_dup=${f64(sf_lm_dup_b) / mb:.1f} ts_w=${f64(ts_words_b) / mb:.1f} dts_w=${f64(dts_words_b) / mb:.1f} lists=${f64(tree_lists_b) / mb:.1f} texts=${f64(tree_texts_b) / mb:.1f} txt_h=${f64(sf_texts_heap_b) / mb:.1f} other=${f64(sf_other_b) / mb:.1f}) | bf_total=${f64(bf_sum) / mb:.1f}M (syms=${f64(bf_syms_b) / mb:.1f} decl=${f64(bf_decl_b) / mb:.1f} stbl=${f64(bf_stbl_meta_b + bf_stbl_arena_b + bf_stbl_ov_b) / mb:.1f} flows=${f64(bf_flows_b) / mb:.1f} u_sym=${f64(bf_u_sym_b) / mb:.1f}/${bf_u_sym_cnt} u_loc=${f64(bf_u_locals_b) / mb:.1f} u_flow=${f64(bf_u_flow_only_b) / mb:.1f}/${bf_u_flow_cnt} u_add=${f64(bf_u_add_b) / mb:.1f} u_fmisc=${f64(bf_u_flow_misc_b) / mb:.1f} u_oth=${f64(bf_u_other_b) / mb:.1f} misc=${f64(bf_misc_b) / mb:.1f})')
 }
 
 fn rel_to_build_info(bi_dir string, path string, cmp_opts fs.ComparePathsOptions) string {
@@ -4408,6 +4475,27 @@ pub fn (p &Program) get_source_file(file_name string) ?&ast.SourceFileData {
 	return none
 }
 
+// release_checked_file frees AST/BoundFile/text buffers for a verified leaf external module
+// after its final typecheck pass completes, keeping line_map/file_name for diagnostics.
+// Thread-safe when called at most once per distinct file index `fi` after checking finishes `fi`.
+pub fn (mut p Program) release_checked_file(fi int) {
+	if fi < 0 || fi >= p.leaf_release_allowed.len || !p.leaf_release_allowed[fi] {
+		return
+	}
+	if fi < p.bound_files.len {
+		mut bf := p.bound_files[fi]
+		if !isnil(bf) {
+			bf.free()
+		}
+	}
+	if fi < p.files.len {
+		mut sf := p.files[fi]
+		if !isnil(sf) && !sf.tree_freed {
+			sf.free_post_check_leaf(p.is_os_fs)
+		}
+	}
+}
+
 // free releases all unmanaged AST/Binder/VFS/Resolver buffers owned by this Program.
 pub fn (mut p Program) free() {
 	if p.owns_atoms {
@@ -4443,5 +4531,9 @@ pub fn (mut p Program) free() {
 		p.dts_signatures.free()
 		p.files.free()
 		p.bound_files.free()
+		if p.leaf_release_allowed.cap > 0 {
+			p.leaf_release_allowed.free()
+			p.leaf_release_allowed = []bool{}
+		}
 	}
 }

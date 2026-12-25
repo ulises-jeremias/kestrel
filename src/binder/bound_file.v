@@ -861,6 +861,48 @@ pub fn (mut b BoundFile) free_flows() {
 	b.unreachable_flow = mem.nil_flow_id
 }
 
+// free_flows_after_check releases all per-file control-flow and binder-flag maps/slabs
+// once type checking of this file has completed, while keeping symbols and symbol tables intact.
+// Safe to call multiple times or prior to free().
+pub fn (mut b BoundFile) free_flows_after_check() {
+	b.free_flows()
+	is_lazy := (b.lazy_init_mask & bf_lazy_sentinel) != 0
+	if b.use_unmanaged_maps {
+		b.u_add_flags.free()
+		b.u_clr_flags.free()
+		if !is_lazy || (b.lazy_init_mask & bf_map_jsdoc_throws) != 0 {
+			b.node_to_jsdoc_throws.free()
+		}
+	} else {
+		if !is_lazy || (b.lazy_init_mask & bf_map_added_flags) != 0 {
+			b.added_node_flags.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
+			b.cleared_node_flags.free()
+		}
+		if !is_lazy || (b.lazy_init_mask & bf_map_jsdoc_throws) != 0 {
+			b.node_to_jsdoc_throws.free()
+		}
+	}
+	if is_lazy {
+		b.lazy_init_mask &= ~(bf_map_added_flags | bf_map_cleared_flags | bf_map_jsdoc_throws)
+	}
+	unsafe {
+		if b.js_doc_throws.cap > 0 {
+			b.js_doc_throws.free()
+			b.js_doc_throws = []JSDocThrowsInfo{}
+		}
+		if b.assignments.cap > 0 {
+			b.assignments.free()
+			b.assignments = []AssignmentInfo{}
+		}
+		if b.private_name_classes.cap > 0 {
+			b.private_name_classes.free()
+			b.private_name_classes = []mem.NodeId{}
+		}
+	}
+}
+
 // free_unmanaged releases 100% of C-heap unmanaged slabs and UnmanagedMapU32 tables
 // allocated for this BoundFile. Safe to call multiple times or prior to free().
 pub fn (mut b BoundFile) free_unmanaged() {

@@ -1453,6 +1453,10 @@ fn (mut c Checker) check_variable_statement(node mem.NodeId) {
 
 fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is_using bool, is_ambient bool, is_exported bool) {
 	v := c.sf.tree.as_variable_decl(decl)
+	if v.exclamation_token != mem.nil_node_id && v.type_node == mem.nil_node_id && !is_ambient
+		&& c.can_emit_diag() {
+		c.error_at_node(v.exclamation_token, 1264)
+	}
 	mut declared_ty := mem.nil_type_id
 	if v.type_node != mem.nil_node_id {
 		declared_ty = c.get_type_from_type_node(v.type_node)
@@ -1902,7 +1906,9 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 	// Missing return / noImplicitReturns check
 	end_flow := c.bf.end_flow_of(fn_node)
 	is_ambient := c.sf.is_declaration_file || binder.has_syntactic_modifier(c.sf, fn_node, ast.mf_ambient)
-	if !is_ambient && end_flow != mem.nil_flow_id && c.is_flow_reachable(end_flow) {
+	fn_k := c.sf.kind(fn_node)
+	if !is_ambient && fn_k != .constructor && end_flow != mem.nil_flow_id
+		&& c.is_flow_reachable(end_flow) {
 		if return_type_node != mem.nil_node_id {
 			is_asserts_pred := c.sf.kind(return_type_node) == .type_predicate
 				&& c.sf.tree.get_node_field_row(return_type_node, &ast.slot_asserts_modifier) != mem.nil_node_id
@@ -1922,12 +1928,31 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 				}
 			}
 		} else if c.no_implicit_returns() && c.has_return_with_expression(body) {
-			err_target := if c.sf.tree.name_of(fn_node) != mem.nil_node_id {
-				c.sf.tree.name_of(fn_node)
-			} else {
-				fn_node
+			mut allow_implicit_ret := false
+			if fn_k in [.arrow_function, .function_expression] {
+				fn_ctx := c.get_contextual_type_for_node(fn_node)
+				if fn_ctx != mem.nil_type_id {
+					mut ctx_ret := c.get_contextual_sig_ret_for_fn(fn_ctx, fn_node)
+					if ctx_ret != mem.nil_type_id {
+						if is_gen {
+							ctx_ret = c.unwrap_generator_return_type(ctx_ret, is_async)
+						} else if is_async {
+							ctx_ret = c.unwrap_awaited_type(ctx_ret)
+						}
+						if c.type_includes_undefined_or_void(ctx_ret) {
+							allow_implicit_ret = true
+						}
+					}
+				}
 			}
-			c.error_at_node(err_target, 7030)
+			if !allow_implicit_ret {
+				err_target := if c.sf.tree.name_of(fn_node) != mem.nil_node_id {
+					c.sf.tree.name_of(fn_node)
+				} else {
+					fn_node
+				}
+				c.error_at_node(err_target, 7030)
+			}
 		}
 	}
 }
@@ -2241,6 +2266,11 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 		match mk {
 			.property_declaration {
 				pv := c.sf.tree.as_property_decl(m)
+				if pv.postfix_token != mem.nil_node_id && pv.type_node == mem.nil_node_id
+					&& !c.sf.is_declaration_file && (m_mods & ast.mf_ambient) == 0
+					&& c.sf.kind(pv.postfix_token) == .exclamation_token && c.can_emit_diag() {
+					c.error_at_node(pv.postfix_token, 1264)
+				}
 				mut p_ty := mem.nil_type_id
 				if pv.type_node != mem.nil_node_id {
 					p_ty = c.get_type_from_type_node(pv.type_node)

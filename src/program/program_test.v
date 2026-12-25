@@ -968,3 +968,89 @@ export const leaked = shouldNotLeak;
 		prog.free()
 	}
 }
+
+fn test_wave28_leaf_release_and_flow_cleanup() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w28_leaf_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	dep_path := fs.combine_paths(tmp, 'dep.ts')
+	leaf_path := fs.combine_paths(tmp, 'leaf.ts')
+	gaug_path := fs.combine_paths(tmp, 'global_aug.ts')
+	script_path := fs.combine_paths(tmp, 'script.ts')
+
+	os.write_file(dep_path, 'export function greet(x: string | number): string {\n\tif (typeof x === "string") return x;\n\treturn String(x);\n}\n') or {
+		panic(err)
+	}
+	os.write_file(leaf_path, 'import { greet } from "./dep";\nexport const msg: number = greet("hi");\n') or {
+		panic(err)
+	}
+	os.write_file(gaug_path, 'export {};\ndeclare global { interface Window { __w28?: string; } }\n') or {
+		panic(err)
+	}
+	os.write_file(script_path, 'const globalOnlyValue = 42;\n') or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [leaf_path, gaug_path, script_path]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	assert prog.leaf_release_allowed.len == prog.files.len
+	mut idx_dep := -1
+	mut idx_leaf := -1
+	mut idx_gaug := -1
+	mut idx_script := -1
+	for i, sf in prog.files {
+		if sf.file_name == dep_path {
+			idx_dep = i
+		} else if sf.file_name == leaf_path {
+			idx_leaf = i
+		} else if sf.file_name == gaug_path {
+			idx_gaug = i
+		} else if sf.file_name == script_path {
+			idx_script = i
+		}
+	}
+	assert idx_dep >= 0 && idx_leaf >= 0 && idx_gaug >= 0 && idx_script >= 0
+	assert !prog.leaf_release_allowed[idx_dep]
+	assert prog.leaf_release_allowed[idx_leaf]
+	assert !prog.leaf_release_allowed[idx_gaug]
+	assert !prog.leaf_release_allowed[idx_script]
+
+	mut dep_bf := prog.bound_files[idx_dep]
+	exports_tbl := dep_bf.symbols.get(dep_bf.symbol).exports
+	mut seen_greet := false
+	seen_ptr := &seen_greet
+	dep_bf.symbol_tables.each_entry(exports_tbl, fn [seen_ptr, dep_bf] (a mem.AtomId, _ mem.SymbolId) {
+		if dep_bf.atoms.text_view(a) == 'greet' {
+			unsafe {
+				*seen_ptr = true
+			}
+		}
+	})
+	assert seen_greet
+	assert !dep_bf.symbol_tables.has_large_table(exports_tbl)
+
+	diags := prog.check_and_emit(false)
+	assert diags.len >= 1
+
+	dep_bf.free_flows_after_check()
+	assert dep_bf.flow_count == 0
+	assert dep_bf.lookup_symbol(exports_tbl, 'greet') != mem.nil_symbol_id
+
+	prog.release_checked_file(idx_leaf)
+	leaf_sf := prog.files[idx_leaf]
+	assert leaf_sf.tree_freed
+	assert leaf_sf.text == ''
+	assert leaf_sf.line_starts.len > 0
+	// Calling release_checked_file again + prog.free() must remain 100% idempotent
+	prog.release_checked_file(idx_leaf)
+	prog.free()
+}

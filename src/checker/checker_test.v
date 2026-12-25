@@ -753,3 +753,68 @@ void makeId;
 	env.free()
 	atoms.free()
 }
+
+fn test_wave28_perf_and_accuracy() {
+	// 1. Cross-file destructured binding_element exports + [key: symbol]: never index signature
+	res := run_check_with_options([
+		TestFileInput{
+			name: 'hooks.ts'
+			text: '
+declare function createFormHook(): { useAppForm: (x: { field: string }) => number; other: [boolean, string] };
+const { useAppForm, other: [, second] } = createFormHook();
+export { useAppForm, second };
+'
+		},
+		TestFileInput{
+			name: 'consumer.ts'
+			text: '
+import { useAppForm, second } from "./hooks";
+export const n: number = useAppForm({ field: "ok" });
+export const s: string = second;
+'
+		},
+		TestFileInput{
+			name: 'json_probe.ts'
+			text: '
+type JsonPrimitive = boolean | number | string | null;
+type JsonArray = JsonValue[] | readonly JsonValue[];
+type JsonObject = {
+  readonly [key: string | number]: JsonValue;
+  [key: symbol]: never;
+};
+type JsonValue = JsonPrimitive | JsonObject | JsonArray;
+type IsJson<T> = T extends JsonValue ? true : false;
+interface FakeDate { getDate(): number; toJSON(): string; }
+export const j1: IsJson<FakeDate> = false;
+export const j2: IsJson<{ a: string }> = true;
+declare const fd: FakeDate;
+export const jv_err: JsonValue = fd;
+export const jo_err: JsonObject = fd;
+'
+		},
+	], default_strict_opts())
+	assert res.diagnostics.len == 2, 'wave28 diagnostics: ${res.diagnostics}'
+	assert res.diagnostics[0].code == 2322 && res.diagnostics[1].code == 2322
+
+	// 2. TypeStore builtin utility atom bloom filter + >256B inline PropertyInfo slice copy
+	mut atoms := mem.new_atom_table()
+	mut st := new_type_store(true, atoms)
+	assert st.may_be_builtin_utility(atoms.intern('Parameters'))
+	assert st.may_be_builtin_utility(atoms.intern('Partial'))
+	assert !st.may_be_builtin_utility(atoms.intern('MyUserAlias'))
+	mut big_props := []PropertyInfo{cap: 24}
+	for i in 0 .. 24 {
+		big_props << st.make_prop(atoms.intern('p${i}'), nil_global_symbol_id, st.number_type,
+			mem.nil_type_id, 0, mem.FileId(1), mem.NodeId(u32(i + 1)))
+	}
+	t_big := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm := st.publish_members(t_big, big_props, []mem.SignatureId{}, []mem.SignatureId{},
+		[]IndexInfo{})
+	assert rm.props_len == 24
+	assert st.prop_at(rm.props_start + 23).name_atom == atoms.intern('p23')
+	st.free()
+	atoms.free()
+}
