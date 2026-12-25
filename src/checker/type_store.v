@@ -1404,6 +1404,9 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle_full(props []PropertyInfo
 
 @[unsafe]
 pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) &ResolvedMembers {
+	if props_len == 0 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
+		return st.members.get(st.empty_members_id)
+	}
 	mut has_req := false
 	unsafe {
 		for i in 0 .. int(props_len) {
@@ -1452,10 +1455,26 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyIn
 		}
 	}
 	unsafe {
-		p_st, p_ln := st.props.alloc_slice_raw(props_ptr, int(props_len))
-		c_st, c_ln := st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
-		ct_st, ct_ln := st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
-		ix_st, ix_ln := st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
+		mut p_st := u32(0)
+		mut p_ln := u32(0)
+		if props_len > 0 {
+			p_st, p_ln = st.props.alloc_slice_raw(props_ptr, int(props_len))
+		}
+		mut c_st := u32(0)
+		mut c_ln := u32(0)
+		if calls_len > 0 {
+			c_st, c_ln = st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
+		}
+		mut ct_st := u32(0)
+		mut ct_ln := u32(0)
+		if ctors_len > 0 {
+			ct_st, ct_ln = st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
+		}
+		mut ix_st := u32(0)
+		mut ix_ln := u32(0)
+		if indices_len > 0 {
+			ix_st, ix_ln = st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
+		}
 		mid := st.members.alloc_one(ResolvedMembers{
 			props_start:       p_st
 			props_len:         p_ln
@@ -1617,7 +1636,7 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	mut pm_start := u32(0)
 	mut pm_mask := u32(0)
 	mut pm_buf := unsafe { &u8(nil) }
-	if props_len >= 24 {
+	if props_len >= 48 {
 		mut cap := u32(16)
 		target := (props_len * 8) / 7 + 1
 		for int(cap) < target {

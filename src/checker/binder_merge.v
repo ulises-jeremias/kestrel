@@ -691,6 +691,8 @@ struct EdgeKV {
 
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
+	glob_kw_atom := env.intern_atom('global')
+	glob_internal_atom := env.intern_atom(binder.internal_symbol_name_global)
 	// Pre-count per-file decls & member/export edges so SymbolDeclArena, child_edges, and edge maps
 	// have 0 rehashes, and parallel workers populate symbols/decls/parents/child_edges lock-free.
 	n_files := env.bound_files.len
@@ -773,9 +775,15 @@ fn (mut env ProgramEnv) merge_all_files() {
 		if env.symbols.len >= env.local_to_global_cap {
 			did_parallel_sym_merge = true
 			// Parallel Phase 1A: populate env.symbols, local_to_global_flat, decl_arena, parent, export_symbol, child_edges
-			if n_files >= 64 && env.local_to_global_cap >= 4096 {
+			if n_files >= 64 && env.local_to_global_cap >= 32768 {
 				mut next_f := u64(0)
-				n_workers := if n_files >= 512 { 8 } else { 4 }
+				n_workers := if env.local_to_global_cap >= 200_000 && n_files >= 512 {
+					8
+				} else if env.local_to_global_cap >= 80_000 {
+					4
+				} else {
+					2
+				}
 				mut ths := []thread{cap: n_workers}
 				for _ in 0 .. n_workers {
 					ths << spawn env.merge_symbols_worker(&next_f, file_decl_start,
@@ -1000,8 +1008,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 					}
 					// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`, `buffer.d.ts`, `module.d.ts`)
 					seen_global_nodes.clear()
-					for g_name in ['global', binder.internal_symbol_name_global] {
-						glob_atom := env.intern_atom(g_name)
+					for glob_atom in [glob_kw_atom, glob_internal_atom] {
 						if g_sym := env.get_export(agid, glob_atom) {
 							g_decls := env.symbol_decls(g_sym)
 							g_node := if g_decls.len > 0 {

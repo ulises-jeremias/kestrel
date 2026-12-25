@@ -137,7 +137,9 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 				}
 			}
 		}
-		rc.shared_map.insert_or_get(k, u32(res))
+		if res == .true_ {
+			rc.shared_map.insert_or_get(k, u32(res))
+		}
 		return
 	}
 	prev_len := rc.local_map.count()
@@ -201,6 +203,61 @@ mut:
 	in_signature         bool
 	skip_weak_and_excess bool
 	union_split_depth    u8
+	override_count       u8
+	override_src_0       mem.TypeId
+	override_atom_0      mem.AtomId
+	override_ty_0        mem.TypeId
+	override_src_1       mem.TypeId
+	override_atom_1      mem.AtomId
+	override_ty_1        mem.TypeId
+}
+
+@[inline]
+fn (s &RelationState) has_override_for(ty mem.TypeId) bool {
+	if s.override_count == 0 {
+		return false
+	}
+	return ty == s.override_src_0 || (s.override_count > 1 && ty == s.override_src_1)
+}
+
+@[inline]
+fn (s &RelationState) get_override_for(ty mem.TypeId, atom mem.AtomId) mem.TypeId {
+	if s.override_count == 0 {
+		return mem.nil_type_id
+	}
+	if s.override_count > 1 && s.override_src_1 == ty && s.override_atom_1 == atom {
+		return s.override_ty_1
+	}
+	if s.override_src_0 == ty && s.override_atom_0 == atom {
+		return s.override_ty_0
+	}
+	return mem.nil_type_id
+}
+
+@[inline]
+fn (mut s RelationState) push_override(src mem.TypeId, atom mem.AtomId, ty mem.TypeId) bool {
+	if s.override_count == 0 {
+		s.override_src_0 = src
+		s.override_atom_0 = atom
+		s.override_ty_0 = ty
+		s.override_count = 1
+		return true
+	}
+	if s.override_count == 1 {
+		s.override_src_1 = src
+		s.override_atom_1 = atom
+		s.override_ty_1 = ty
+		s.override_count = 2
+		return true
+	}
+	return false
+}
+
+@[inline]
+fn (mut s RelationState) pop_override() {
+	if s.override_count > 0 {
+		s.override_count--
+	}
 }
 
 @[inline]
@@ -258,10 +315,11 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.in_signature = false
 	s.skip_weak_and_excess = false
 	s.union_split_depth = 0
+	s.override_count = 0
 }
 
 fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, mut c Checker, cache_idx int) {
-	can_cache := mark_succeeded && !s.hit_limit && s.depth <= 12
+	can_cache := mark_succeeded && !s.hit_limit && s.depth <= 12 && s.override_count == 0
 		&& c.rel_write_count < max_relation_cache_entries
 	if maybe_start == 0 && s.maybe_set.count() > 0 {
 		s.maybe_set.clear()
@@ -869,11 +927,14 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		return c.relate_types_worker(source, target, sd, td, mut state)
 	}
 
+	has_ov := state.override_count > 0
+		&& (state.has_override_for(source) || state.has_override_for(target))
+
 	// Check cache: positive (.true_) hits skip checking even when error_node != nil;
 	// negative (.false_) hits skip re-checking whenever error details aren't needed.
 	// Note: entries are only ever stored when both source and target carry tf_cacheable_rel.
 	cache_idx := int(state.kind)
-	if (sf & tf_cacheable_rel) != 0 && (tf & tf_cacheable_rel) != 0 {
+	if !has_ov && (sf & tf_cacheable_rel) != 0 && (tf & tf_cacheable_rel) != 0 {
 		cached := c.relations[cache_idx].get(source, target)
 		if cached == .true_
 			|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
@@ -888,7 +949,17 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	state.relation_count--
 
 	// Cycle & depth guards (TS7 maybeKeys + isDeeplyNestedType + expandingFlags)
-	pair_k := (u64(u32(source)) << 32) | u64(u32(target))
+	mut pair_k := (u64(u32(source)) << 32) | u64(u32(target))
+	if _unlikely_(has_ov) {
+		if state.override_count >= 1
+			&& (source == state.override_src_0 || target == state.override_src_0) {
+			pair_k ^= (u64(u32(state.override_ty_0)) * 0x9e3779b97f4a7c15) ^ (u64(u32(state.override_atom_0)) << 16)
+		}
+		if state.override_count >= 2
+			&& (source == state.override_src_1 || target == state.override_src_1) {
+			pair_k ^= (u64(u32(state.override_ty_1)) * 0xc2b2ae3d27d4eb4f) ^ (u64(u32(state.override_atom_1)) << 20)
+		}
+	}
 	if state.has_maybe_key(pair_k) {
 		c.rules.note_cycle()
 		return .maybe
@@ -950,9 +1021,9 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 			state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
 		}
 	} else {
-		if !state.hit_limit && not_resolving && c.rules.cycle_seq == cyc0 && state.depth <= 12
-			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
-			&& c.rel_write_count < max_relation_cache_entries {
+		if !state.hit_limit && !has_ov && not_resolving && c.rules.cycle_seq == cyc0
+			&& state.depth <= 12 && (sd.flags & tf_cacheable_rel) != 0
+			&& (td.flags & tf_cacheable_rel) != 0 && c.rel_write_count < max_relation_cache_entries {
 			c.relations[cache_idx].set(source, target, .false_)
 			c.rel_write_count++
 		}
@@ -1172,7 +1243,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		rel_idx := int(state.kind)
 		can_skip_false := state.error_node == mem.nil_node_id || state.error_code != 0
 			|| state.in_signature || state.depth >= 3
-		src_cacheable := (sf & tf_cacheable_rel) != 0
+		src_cacheable := (sf & tf_cacheable_rel) != 0 && !state.has_override_for(source)
 		mut skip_mask := u64(0)
 		mut non_skipped := 0
 		for i in 0 .. td.scalar1 {
@@ -1228,8 +1299,8 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		state.error_tgt_ty = saved_tgt
 		state.error_prop_atom = saved_atom
 		state.error_args = saved_args
-		if (sf & tf_object) != 0 && !state.in_signature && state.depth < 8
-			&& state.union_split_depth < 2 && td.scalar1 <= 128
+		if (sf & tf_object) != 0 && state.depth < 8 && state.union_split_depth < 2
+			&& td.scalar1 >= 2 && td.scalar1 <= 128
 			&& ((sd.object_flags & (of_anonymous | of_object_literal)) != 0
 				|| sd.kind in [.object, .interface, .type_reference]) {
 			is_anon_or_lit := (sd.object_flags & (of_anonymous | of_object_literal)) != 0
@@ -1237,76 +1308,98 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			sm := c.resolve_structured_type_members(source)
 			if sm.props_len > 0 && sm.props_len <= u32(max_split_props)
 				&& sm.call_sigs_len == 0 && sm.ctor_sigs_len == 0 {
-				mut vprops := [24]PropertyInfo{}
-				np := int(sm.props_len)
-				for pi in 0 .. np {
-					vprops[pi] = c.store.prop_at(sm.props_start + u32(pi))
-				}
 				state.union_split_depth++
-				mut bool_pair := [2]mem.TypeId{}
-				bool_pair[0] = c.store.true_type
-				bool_pair[1] = c.store.false_type
+				np := int(sm.props_len)
+				mut split_vars := [18]mem.TypeId{}
 				for pi in 0 .. np {
-					sp := vprops[pi]
-					sp_d := c.store.get(sp.prop_type)
+					sp := c.store.prop_at(sm.props_start + u32(pi))
+					mut sp_ty := sp.prop_type
+					if state.override_count > 0 {
+						ov := state.get_override_for(source, sp.name_atom)
+						if ov != mem.nil_type_id {
+							sp_ty = ov
+						}
+					}
+					sp_d := c.store.get(sp_ty)
 					is_bool_split := (sp_d.flags & tf_boolean) != 0
 					is_union_split := (sp_d.flags & tf_union) != 0 && sp_d.scalar1 >= 2
 						&& sp_d.scalar1 <= 16
 					if !is_bool_split && !is_union_split {
 						continue
 					}
-					if !is_anon_or_lit {
-						// For named interfaces/TypeReferences, only split if target union actually
-						// discriminates on this property with at least 2 distinct member property types.
-						mut first_pt := mem.nil_type_id
-						mut has_diff := false
-						for ti in 0 .. td.scalar1 {
-							tm := c.store.type_list_at(td.scalar0 + ti)
-							if tp := c.get_property_of_type(tm, sp.name_atom) {
-								if first_pt == mem.nil_type_id {
-									first_pt = tp.prop_type
-								} else if tp.prop_type != first_pt {
-									has_diff = true
+					mut n_vars := 0
+					if is_bool_split {
+						split_vars[0] = c.store.true_type
+						split_vars[1] = c.store.false_type
+						n_vars = 2
+					} else {
+						mut all_unit := true
+						for vi in 0 .. sp_d.scalar1 {
+							um := c.store.type_list_at(sp_d.scalar0 + vi)
+							mf := c.store.flags(um)
+							if (mf & tf_unit) != 0 {
+								if n_vars >= 16 {
+									all_unit = false
 									break
 								}
+								split_vars[n_vars] = um
+								n_vars++
+							} else if (mf & tf_boolean) != 0 {
+								if n_vars + 2 > 16 {
+									all_unit = false
+									break
+								}
+								split_vars[n_vars] = c.store.true_type
+								split_vars[n_vars + 1] = c.store.false_type
+								n_vars += 2
+							} else {
+								all_unit = false
+								break
 							}
 						}
-						if !has_diff {
+						if !all_unit || n_vars < 2 {
 							continue
 						}
 					}
+					// Only split when target union actually discriminates on this property
+					// (either 2+ distinct property types or unit/boolean literal vs missing/different).
+					mut first_pt := mem.nil_type_id
+					mut has_diff := false
+					mut saw_missing := false
+					mut saw_unit_tgt := false
+					for ti in 0 .. td.scalar1 {
+						tm := c.store.type_list_at(td.scalar0 + ti)
+						if tp := c.get_property_of_type(tm, sp.name_atom) {
+							if (c.store.flags(tp.prop_type) & (tf_unit | tf_boolean)) != 0 {
+								saw_unit_tgt = true
+							}
+							if first_pt == mem.nil_type_id {
+								first_pt = tp.prop_type
+							} else if tp.prop_type != first_pt {
+								has_diff = true
+								break
+							}
+						} else {
+							saw_missing = true
+						}
+						if saw_missing && first_pt != mem.nil_type_id && saw_unit_tgt {
+							has_diff = true
+							break
+						}
+					}
+					if !has_diff {
+						continue
+					}
+					if !state.push_override(source, sp.name_atom, split_vars[0]) {
+						continue
+					}
+					state.pop_override()
 					mut all_variants_ok := true
 					mut variant_res := Ternary.true_
-					ix_slice := if sm.indices_len > 0 {
-						c.store.index_slice(sm.indices_start, sm.indices_len)
-					} else {
-						[]IndexInfo{}
-					}
-					orig_p := vprops[pi]
-					n_vars := if is_bool_split { u32(2) } else { sp_d.scalar1 }
 					for vi in 0 .. n_vars {
-						um := if is_bool_split {
-							bool_pair[vi]
-						} else {
-							c.store.type_list_at(sp_d.scalar0 + vi)
-						}
-						vprops[pi] = c.store.with_prop_types(orig_p, um, um)
-						sub_src := c.store.alloc_raw_type(TypeData{
-							flags:        tf_object
-							object_flags: sd.object_flags | of_anonymous
-							kind:         .object
-						})
-						unsafe {
-							ix_ptr := if ix_slice.len > 0 {
-								&ix_slice[0]
-							} else {
-								&IndexInfo(nil)
-							}
-							c.store.publish_members_raw(sub_src, &vprops[0], np,
-								&mem.SignatureId(nil), 0, &mem.SignatureId(nil), 0, ix_ptr,
-								ix_slice.len)
-						}
-						vr := c.relate_types(sub_src, target, mut state)
+						state.push_override(source, sp.name_atom, split_vars[vi])
+						vr := c.relate_types(source, target, mut state)
+						state.pop_override()
 						if vr == .false_ {
 							all_variants_ok = false
 							break
@@ -1315,7 +1408,6 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 							variant_res = .maybe
 						}
 					}
-					vprops[pi] = orig_p
 					if all_variants_ok {
 						state.union_split_depth--
 						state.error_code = saved_code
@@ -2416,7 +2508,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	// target is a small non-weak property-only shape (e.g. `{ readonly "~type.optionality": "optional" }`).
 	if c.store.get_members(source) == none && (sd.object_flags & of_fresh_literal) == 0
 		&& (sd.flags & tf_object) != 0 && sd.kind in [.interface, .type_reference]
-		&& tm.props_len > 0 && tm.props_len <= 32
+		&& tm.props_len > 0 && tm.props_len <= 64
 		&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0 {
 		mut all_opt_t := true
 		for ti in 0 .. tm.props_len {
@@ -2486,6 +2578,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					return .false_
 				}
 				mut s_prop_ty := sp.prop_type
+				mut sp_ov := mem.nil_type_id
+				if _unlikely_(state.override_count > 0) {
+					sp_ov = state.get_override_for(source, tp.name_atom)
+					if sp_ov != mem.nil_type_id {
+						s_prop_ty = sp_ov
+					}
+				}
 				mut t_prop_ty := tp.prop_type
 				if sp.is_optional() && strict_null && !exact_opt {
 					s_prop_ty = c.get_optional_type(s_prop_ty, true)
@@ -2505,7 +2604,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					lazy_res = .maybe
 				}
 				if exact_opt && tp.is_optional() && !sp.is_optional() {
-					if (c.store.flags(sp.prop_type) & tf_undefined) != 0
+					sp_raw_ty := if sp_ov != mem.nil_type_id { sp_ov } else { sp.prop_type }
+					if (c.store.flags(sp_raw_ty) & tf_undefined) != 0
 						&& (c.store.flags(tp.prop_type) & tf_undefined) == 0 {
 						return .false_
 					}
@@ -2566,6 +2666,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					return .false_
 				}
 				mut s_prop_ty := sp.prop_type
+				mut sp_ov := mem.nil_type_id
+				if _unlikely_(state.override_count > 0) {
+					sp_ov = state.get_override_for(source, sp.name_atom)
+					if sp_ov != mem.nil_type_id {
+						s_prop_ty = sp_ov
+					}
+				}
 				if s_this_mapper != nil_mapper_id {
 					s_prop_ty = c.instantiate_type(s_prop_ty, s_this_mapper)
 				}
@@ -2599,7 +2706,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					return .false_
 				}
 				if exact_opt && tp.is_optional() && !sp.is_optional() {
-					if (c.store.flags(sp.prop_type) & tf_undefined) != 0
+					sp_raw_ty := if sp_ov != mem.nil_type_id { sp_ov } else { sp.prop_type }
+					if (c.store.flags(sp_raw_ty) & tf_undefined) != 0
 						&& (c.store.flags(tp.prop_type) & tf_undefined) == 0 {
 						return .false_
 					}
@@ -2625,6 +2733,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				}
 				// Check read type
 				mut s_prop_ty := sp.prop_type
+				mut sp_ov := mem.nil_type_id
+				if _unlikely_(state.override_count > 0) {
+					sp_ov = state.get_override_for(source, sp.name_atom)
+					if sp_ov != mem.nil_type_id {
+						s_prop_ty = sp_ov
+					}
+				}
 				if s_this_mapper != nil_mapper_id {
 					s_prop_ty = c.instantiate_type(s_prop_ty, s_this_mapper)
 				}
@@ -2660,7 +2775,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				if exact_opt && tp.is_optional() && !sp.is_optional() {
 					// With exactOptionalPropertyTypes, explicit `undefined` cannot be assigned to `{ p?: T }`
 					// unless `T` already includes `undefined`.
-					if (c.store.flags(sp.prop_type) & tf_undefined) != 0
+					sp_raw_ty := if sp_ov != mem.nil_type_id { sp_ov } else { sp.prop_type }
+					if (c.store.flags(sp_raw_ty) & tf_undefined) != 0
 						&& !c.type_includes_undefined(tp.prop_type) {
 						return .false_
 					}

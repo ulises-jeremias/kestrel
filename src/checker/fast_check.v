@@ -115,18 +115,19 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	mut open_imports := []int{len: n}
 	mut taken := []bool{len: n}
 	mut in_order := []int{len: n}
-	mut by_weight := []int{len: n}
+	mut active_indices := []int{cap: n}
 	mut skipped := []bool{len: n}
 	mut left := u64(0)
 	mut active_remaining := 0
 
 	for i, sf in env.files {
 		in_order[i] = i
-		by_weight[i] = i
 		if should_skip_queue_file(env, sf) {
 			skipped[i] = true
 			taken[i] = true
 			open_imports[i] = -1
+		} else {
+			active_indices << i
 		}
 	}
 
@@ -165,7 +166,7 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 		skipped.free()
 	}
 
-	by_weight.sort_with_compare(fn [weights] (a &int, b &int) int {
+	active_indices.sort_with_compare(fn [weights] (a &int, b &int) int {
 		wa := weights[*a]
 		wb := weights[*b]
 		if wa > wb {
@@ -178,7 +179,7 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	})
 
 	mut weight_rank := []int{len: n}
-	for r, idx in by_weight {
+	for r, idx in active_indices {
 		weight_rank[idx] = r
 	}
 
@@ -188,14 +189,14 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 		open_imports: open_imports
 		taken:        taken
 		in_order:     in_order
-		by_weight:    by_weight
+		by_weight:    active_indices
 		weight_rank:  weight_rank
 		ready_heap:   []int{cap: active_remaining + 1}
 		remaining:    active_remaining
 		left_weight:  left
 		threads:      u64(if worker_count > 0 { worker_count } else { 1 })
 	}
-	for idx in by_weight {
+	for idx in active_indices {
 		if q.open_imports[idx] == 0 {
 			q.ready_heap << idx
 		}

@@ -736,8 +736,10 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	}
 
 	mut final_ty := ty
-	if !isnil(c.shared_sym_types) && c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0
-		&& c.def_cycle_seq == dseq0 && !hit_limit && ty != c.store.resolving_type {
+	if !isnil(c.shared_sym_types) && !c.is_part_worker && c.rules.cycle_seq == seq0
+		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 && !hit_limit
+		&& ty != c.store.resolving_type
+		&& (c.resolving_members.count() == 0 || (c.env.symbol_flags(sym_id) & binder.sym_class) != 0) {
 		final_ty = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types,
 			sym_id, u64(ty)))
 	}
@@ -3223,6 +3225,13 @@ fn (mut c Checker) get_global_this_object_type(sym_id GlobalSymbolId) mem.TypeId
 	if c.global_this_type != mem.nil_type_id {
 		return c.global_this_type
 	}
+	if !isnil(c.shared_sym_types) {
+		cached := c.shared_sym_types.load_slot(c.shared_sym_types.resolved_types, sym_id)
+		if cached != 0 {
+			c.global_this_type = mem.TypeId(cached)
+			return c.global_this_type
+		}
+	}
 	tid := c.store.alloc_raw_type(TypeData{
 		flags:        tf_object
 		object_flags: of_anonymous
@@ -5361,10 +5370,7 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 		return ty
 	}
 	if d0.kind == .type_parameter {
-		md := c.store.mappers.get(mapper)
-		if md.kind == .simple {
-			return if ty == md.source { md.target } else { ty }
-		}
+		return c.store.map_type_param(mapper, ty)
 	}
 	tv_bits := c.store.get_tp_var_bits(ty)
 	if (tv_bits & 1) != 0 && (tv_bits & 2) == 0 {
@@ -5389,6 +5395,11 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 			}
 			return cached
 		}
+		if (tv_bits & 1) == 0 && d0.kind in [.object, .union, .intersection, .tuple, .type_reference] {
+			if !c.object_could_contain_free_type_vars(ty) {
+				return ty
+			}
+		}
 		if shared_cached := c.store.shared_inst_cache.get(ikey) {
 			c.instantiation_cache.set(ikey, mem.TypeId(shared_cached))
 			unsafe {
@@ -5402,17 +5413,16 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 		if cached := c.instantiation_cache.get(ikey) {
 			return cached
 		}
+		if (tv_bits & 1) == 0 && d0.kind in [.object, .union, .intersection, .tuple, .type_reference] {
+			if !c.object_could_contain_free_type_vars(ty) {
+				return ty
+			}
+		}
 		if c.store.shared {
 			if shared_cached := c.store.shared_inst_cache.get(ikey) {
 				c.instantiation_cache.set(ikey, mem.TypeId(shared_cached))
 				return mem.TypeId(shared_cached)
 			}
-		}
-	}
-	if (tv_bits & 1) == 0 && (d0.kind == .object || d0.kind == .union
-		|| d0.kind == .intersection || d0.kind == .tuple || d0.kind == .type_reference) {
-		if !c.object_could_contain_free_type_vars(ty) {
-			return ty
 		}
 	}
 	c.local_inst_count++
@@ -5667,7 +5677,8 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 				has_sym = true
 				asym := c.store.get(d.type0).symbol
 				sym := c.env.get_symbol_compact(asym)
-				is_builtin_or_alias = sym.is_builtin || (sym.flags & binder.sym_type_alias) != 0
+				is_alias := (sym.flags & binder.sym_type_alias) != 0
+				is_builtin_or_alias = is_alias
 				if sym.name_atom == c.no_infer_atom && arg_n >= 1 {
 					a0 := if arg_n <= 8 { s_args[0] } else { h_args[0] }
 					if arg_n > 8 {
@@ -5685,7 +5696,15 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 					ni_buf[0] = a0
 					return c.store.create_type_reference(d.type0, ptr_view(unsafe { &ni_buf[0] }, 1))
 				}
-				if is_builtin_or_alias {
+				if !changed && !is_alias {
+					if arg_n > 8 {
+						unsafe {
+							h_args.free()
+						}
+					}
+					return ty
+				}
+				if is_alias {
 					inst_args_b := if arg_n == 0 {
 						empty_view[mem.TypeId]()
 					} else if arg_n <= 8 {
@@ -5703,10 +5722,9 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 						return eval
 					}
 				}
-				sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
-				if (sym.flags & binder.sym_type_alias) != 0
-					&& !c.resolving_declared_symbols.contains(u64(asym))
-					&& sym_decls.len > 0 && c.alias_expand_depth < max_instantiation_depth {
+				if is_alias && !c.resolving_declared_symbols.contains(u64(asym))
+					&& sym.decl_len > 0 && c.alias_expand_depth < max_instantiation_depth {
+					sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
 					inst_args := if arg_n == 0 {
 						empty_view[mem.TypeId]()
 					} else if arg_n <= 8 {
@@ -5722,7 +5740,8 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 							break
 						}
 					}
-					is_extract_or_exclude := c.atom_text(sym.name_atom) in ['Extract', 'Exclude']
+					is_extract_or_exclude := sym.name_atom == c.extract_atom
+						|| sym.name_atom == c.exclude_atom
 					tp_list := c.get_type_alias_type_parameters(asym, d0.file_id, d0.node)
 					if tp_list.len > 0 {
 						eff_args := c.fill_default_type_arguments(tp_list, inst_args)
@@ -8253,6 +8272,12 @@ fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	if (bits & 1) != 0 {
 		return (bits & 2) != 0
 	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (d.kind == .interface && (d.object_flags & of_anonymous) == 0) {
+		c.store.set_tp_var_bits(ty, 1)
+		return false
+	}
 	if cached := c.object_free_tp_cache.get(u64(ty)) {
 		return cached == 2
 	}
@@ -8264,7 +8289,6 @@ fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	res := c.type_has_free_vars_worker(ty, empty_view[mem.TypeId](), 0)
 	c.in_free_vars_check = false
 	v := u8(if res { 2 } else { 1 })
-	d := c.store.get(ty)
 	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none {
 		c.object_free_tp_cache.set(u64(ty), v)
 		c.store.set_tp_var_bits(ty, if res { u8(3) } else { u8(1) })

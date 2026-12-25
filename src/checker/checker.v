@@ -343,6 +343,8 @@ pub mut:
 	array_atom                 mem.AtomId
 	readonly_array_atom        mem.AtomId
 	no_infer_atom              mem.AtomId
+	extract_atom               mem.AtomId
+	exclude_atom               mem.AtomId
 	undefined_atom             mem.AtomId
 	arguments_atom             mem.AtomId
 	then_atom                  mem.AtomId
@@ -556,11 +558,11 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
-		rels[0].init_l1(2048)
-		rels[1].init_l1(256)
-		rels[2].init_l1(256)
-		rels[3].init_l1(256)
-		rels[4].init_l1(256)
+		rels[0].init_l1(4096)
+		rels[1].init_l1(512)
+		rels[2].init_l1(512)
+		rels[3].init_l1(512)
+		rels[4].init_l1(512)
 	} else {
 		for i in 0 .. 5 {
 			rels[i] = new_relation_cache(false)
@@ -597,6 +599,8 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			mem.empty_atom_id
 		}
 		no_infer_atom:       if !isnil(atoms) { atoms.intern('NoInfer') } else { mem.empty_atom_id }
+		extract_atom:        if !isnil(atoms) { atoms.intern('Extract') } else { mem.empty_atom_id }
+		exclude_atom:        if !isnil(atoms) { atoms.intern('Exclude') } else { mem.empty_atom_id }
 		undefined_atom:      if !isnil(atoms) {
 			atoms.intern('undefined')
 		} else {
@@ -2886,9 +2890,10 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
 		links.resolved_type = eff_ty
 		c.symbol_links.set(u64(sym_id), links)
-		if !isnil(c.shared_sym_types) && int(sym_id) < c.shared_sym_types.len
-			&& eff_ty != c.store.error_type && c.resolving_symbols.count() == 0
-			&& c.resolving_declared_symbols.count() == 0 && sym.decl_len <= 1 {
+		if !isnil(c.shared_sym_types) && !c.is_part_worker && int(sym_id) < c.shared_sym_types.len
+			&& eff_ty != c.store.error_type && eff_ty != c.store.any_type
+			&& c.resolving_symbols.count() == 0 && c.resolving_declared_symbols.count() == 0
+			&& c.resolving_members.count() == 0 && sym.decl_len <= 1 {
 			c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types, sym_id, u64(eff_ty))
 		}
 	}
