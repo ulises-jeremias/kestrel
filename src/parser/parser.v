@@ -899,7 +899,12 @@ fn (p &Parser) is_strict_context() bool {
 
 fn (mut p Parser) parse_literal_node(kind ast.SyntaxKind) mem.NodeId {
 	pos := p.node_pos()
-	val := p.sc.token_value()
+	raw_val := p.sc.token_value()
+	val := if p.sc.state.token_value.len != 0 && raw_val.is_lit == 0 {
+		raw_val.clone()
+	} else {
+		raw_val
+	}
 	tflags := p.sc.token_flags()
 	p.next_token()
 	id := p.factory.new_literal(kind, val, tflags, pos, pos, ast.nf_none)

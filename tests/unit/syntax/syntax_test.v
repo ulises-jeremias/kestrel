@@ -968,3 +968,24 @@ type OptMapped<T> = { [K in keyof T]?: T[K] };
 	assert sf_json.text_len_cached == u32(json_src.len)
 	sf_json.free()
 }
+
+fn test_wave17_ambient_module_and_literal_free_no_double_free() {
+	src := '
+/// <amd-dependency path="dep" />
+declare module "foo" {
+	export const x: number;
+}
+declare module \'bar/baz\' {}
+type T = "a\\nb" extends string ? 1 : 2;
+const s = ("x\\ny");
+'
+	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ambient.d.ts'
+		path:      '/ambient.d.ts'
+	}, src, .ts)
+	assert sf.parse_diagnostics.len == 0
+	assert sf.ambient_module_names == ['foo', 'bar/baz']
+	assert sf.amd_dependencies == ['dep']
+	sf.free()
+	sf.free()
+}

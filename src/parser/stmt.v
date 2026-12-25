@@ -1367,7 +1367,11 @@ fn (mut p Parser) parse_module_declaration_at(pos i32, mods mem.NodeListId) mem.
 		p.next_token()
 		if p.token == .string_literal {
 			lit := p.parse_literal_node(.string_literal)
-			p.ambient_module_names << p.tree.literal_text(lit)
+			mut mod_name := p.tree.literal_text(lit)
+			if mod_name.is_lit == 0 {
+				mod_name = mod_name.clone()
+			}
+			p.ambient_module_names << mod_name
 			lit
 		} else {
 			p.parse_identifier()
