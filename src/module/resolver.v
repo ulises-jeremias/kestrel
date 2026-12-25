@@ -4,6 +4,7 @@ import diag
 import fs
 import mem
 import sync
+import sync.stdatomic
 
 pub struct TraceEntry {
 pub:
@@ -449,12 +450,14 @@ struct NmDirPair {
 }
 
 struct NmChainCacheItem {
-	hash      u64
-	dir       string
-	next      int = -1
-	chain     []NmDirPair
-	chain_sig u64
-	top_nm    string
+	hash       u64
+	dir        string
+	next       int = -1
+	chain      []NmDirPair
+	chain_sig  u64
+	top_nm     string
+	scope_dir  string
+	has_nm_seg bool
 }
 
 struct NmChainShard {
@@ -1274,20 +1277,12 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 	mut nonrel_scope_dir := ''
 	mut nonrel_in_nm := false
 	if can_nonrel {
-		nonrel_chain, nonrel_chain_sig, nonrel_top_nm = r.get_or_build_nm_chain_info(containing_dir)
+		mut has_nm_seg := false
+		nonrel_chain, nonrel_chain_sig, nonrel_top_nm, nonrel_scope_dir, has_nm_seg = r.get_or_build_nm_chain_full(containing_dir)
 		has_nonrel_chain = true
 		nonrel_chain_len = nonrel_chain.len
-		mut st_scope := ResolutionState{
-			resolver:         unsafe { r }
-			compiler_options: opts
-		}
-		if scope := st_scope.get_package_scope_for_path(containing_dir) {
-			if pkg := scope.contents {
-				if !pkg.fields.exports.is_falsy() {
-					nonrel_scope_dir = scope.package_directory
-					nonrel_in_nm = opts.get_allow_js() && containing_dir.contains('/node_modules/')
-				}
-			}
+		if nonrel_scope_dir != '' {
+			nonrel_in_nm = opts.get_allow_js() && has_nm_seg
 		}
 		if cached_nr := r.get_cached_nonrel(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
 			nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name) {
@@ -2490,6 +2485,12 @@ fn (mut r ModuleResolver) get_or_build_nm_chain(containing_dir string) []NmDirPa
 
 @[direct_array_access]
 fn (mut r ModuleResolver) get_or_build_nm_chain_info(containing_dir string) ([]NmDirPair, u64, string) {
+	chain, csig, top_nm, _, _ := r.get_or_build_nm_chain_full(containing_dir)
+	return chain, csig, top_nm
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]NmDirPair, u64, string, string, bool) {
 	h := hash_str64(containing_dir)
 	si := int(h & u64(resolver_cache_shards - 1))
 	r.nm_chain_shards[si].mu.rlock()
@@ -2500,8 +2501,10 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_info(containing_dir string) ([]N
 			res := item.chain
 			sig := item.chain_sig
 			top := item.top_nm
+			sdir := item.scope_dir
+			hnm := item.has_nm_seg
 			r.nm_chain_shards[si].mu.runlock()
-			return res, sig, top
+			return res, sig, top, sdir, hnm
 		}
 		cur = item.next + 1
 	}
@@ -2512,7 +2515,7 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_info(containing_dir string) ([]N
 	mut parent_sig := u64(14695981039346656037)
 	mut parent_top := ''
 	if parent != containing_dir && parent != '' {
-		parent_chain, parent_sig, parent_top = r.get_or_build_nm_chain_info(parent)
+		parent_chain, parent_sig, parent_top, _, _ = r.get_or_build_nm_chain_full(parent)
 	}
 
 	mut has_local := false
@@ -2550,6 +2553,20 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_info(containing_dir string) ([]N
 		top_nm = local_pair.nm_dir
 	}
 
+	mut scope_dir := ''
+	mut st_scope := ResolutionState{
+		resolver:         unsafe { r }
+		compiler_options: r.compiler_options
+	}
+	if scope := st_scope.get_package_scope_for_path(containing_dir) {
+		if pkg := scope.contents {
+			if !pkg.fields.exports.is_falsy() {
+				scope_dir = scope.package_directory
+			}
+		}
+	}
+	has_nm_seg := containing_dir.contains('/node_modules/')
+
 	r.nm_chain_shards[si].mu.lock()
 	head_plus1 := r.nm_chain_shards[si].heads.get_or_default(h, 0)
 	mut c2 := head_plus1
@@ -2559,23 +2576,27 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_info(containing_dir string) ([]N
 			res := item.chain
 			sig := item.chain_sig
 			top := item.top_nm
+			sdir := item.scope_dir
+			hnm := item.has_nm_seg
 			r.nm_chain_shards[si].mu.unlock()
-			return res, sig, top
+			return res, sig, top, sdir, hnm
 		}
 		c2 = item.next + 1
 	}
 	new_idx := r.nm_chain_shards[si].entries.len
 	r.nm_chain_shards[si].entries << NmChainCacheItem{
-		hash:      h
-		dir:       containing_dir
-		next:      head_plus1 - 1
-		chain:     chain
-		chain_sig: csig
-		top_nm:    top_nm
+		hash:       h
+		dir:        containing_dir
+		next:       head_plus1 - 1
+		chain:      chain
+		chain_sig:  csig
+		top_nm:     top_nm
+		scope_dir:  scope_dir
+		has_nm_seg: has_nm_seg
 	}
 	r.nm_chain_shards[si].heads.set(h, new_idx + 1)
 	r.nm_chain_shards[si].mu.unlock()
-	return chain, csig, top_nm
+	return chain, csig, top_nm, scope_dir, has_nm_seg
 }
 
 fn (mut s ResolutionState) load_module_from_nearest_node_modules_directory(types_scope_only bool) ?InternalResolved {
@@ -2606,6 +2627,8 @@ fn (mut s ResolutionState) load_module_from_nearest_node_modules_directory(types
 	priority := s.extensions & (ext_flag_ts | ext_flag_dts)
 	secondary := s.extensions & ~(ext_flag_ts | ext_flag_dts)
 	if priority != 0 {
+		mut mangled_types_name := ''
+		mut mangled_computed := false
 		for pair in chain {
 			if !types_scope_only {
 				if r := s.load_module_from_specific_node_modules_directory(priority, s.name,
@@ -2614,8 +2637,12 @@ fn (mut s ResolutionState) load_module_from_nearest_node_modules_directory(types
 				}
 			}
 			if (priority & ext_flag_dts) != 0 && pair.has_types {
+				if !mangled_computed {
+					mangled_types_name = mangle_scoped_package_name(s.name)
+					mangled_computed = true
+				}
 				if r := s.load_module_from_specific_node_modules_directory(ext_flag_dts,
-					mangle_scoped_package_name(s.name), pair.types_dir) {
+					mangled_types_name, pair.types_dir) {
 					return r
 				}
 			}
@@ -3325,7 +3352,9 @@ struct PkgJsonLookup {
 
 fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, check_dir_exists bool) PkgJsonLookup {
 	can_dir_cache := !s.trace_enabled && s.resolver.use_case_sensitive_file_names
-	if can_dir_cache {
+	is_clean_dir := can_dir_cache && pkg_dir.len > 1 && pkg_dir[pkg_dir.len - 1] != `/`
+		&& res_is_clean_abs_posix(pkg_dir)
+	if is_clean_dir {
 		if existing := s.resolver.package_json_cache.get_by_dir(pkg_dir) {
 			if existing.exists() {
 				return PkgJsonLookup{
@@ -3339,25 +3368,30 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 			}
 		}
 	}
-	pkg_json_path := append_path_segment(pkg_dir, 'package.json')
-	if existing := s.resolver.package_json_cache.get(pkg_json_path) {
-		if can_dir_cache {
-			s.resolver.package_json_cache.set_by_dir(pkg_dir, existing)
-		}
-		if existing.exists() {
-			if _unlikely_(s.trace_enabled) {
-				s.trace(6239, pkg_json_path)
+	skip_path_cache := is_clean_dir
+		&& stdatomic.load_u64(&s.resolver.package_json_cache.has_path_entries) == 0
+	mut pkg_json_path := ''
+	if !skip_path_cache {
+		pkg_json_path = append_path_segment(pkg_dir, 'package.json')
+		if existing := s.resolver.package_json_cache.get(pkg_json_path) {
+			if can_dir_cache {
+				s.resolver.package_json_cache.set_by_dir(pkg_dir, existing)
 			}
-			return PkgJsonLookup{
-				entry: existing.with_package_directory(pkg_dir)
+			if existing.exists() {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6239, pkg_json_path)
+				}
+				return PkgJsonLookup{
+					entry: existing.with_package_directory(pkg_dir)
+				}
 			}
-		}
-		if !check_dir_exists || existing.dir_state != 0 {
-			if _unlikely_(s.trace_enabled) {
-				s.trace(6240, pkg_json_path)
-			}
-			return PkgJsonLookup{
-				dir_missing: existing.dir_state == 1
+			if !check_dir_exists || existing.dir_state != 0 {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6240, pkg_json_path)
+				}
+				return PkgJsonLookup{
+					dir_missing: existing.dir_state == 1
+				}
 			}
 		}
 	}
@@ -3366,61 +3400,69 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 	} else {
 		true
 	}
-	if dir_exists && s.resolver.cached_file_exists(pkg_json_path) {
-		if _unlikely_(s.trace_enabled) {
-			s.trace(6099, pkg_json_path)
+	if dir_exists {
+		if pkg_json_path == '' {
+			pkg_json_path = append_path_segment(pkg_dir, 'package.json')
 		}
-		contents := s.resolver.vfs.read_file(pkg_json_path) or { '' }
-		fields, parseable := parse_package_json_selective(contents)
-		entry := &InfoCacheEntry{
-			package_directory: pkg_dir
-			directory_exists:  true
-			dir_state:         2
-			contents:          &PackageJson{
-				fields:    fields
-				parseable: parseable
+		if s.resolver.cached_file_exists(pkg_json_path) {
+			if _unlikely_(s.trace_enabled) {
+				s.trace(6099, pkg_json_path)
 			}
-		}
-		if can_dir_cache && pkg_dir.len > 1 && pkg_dir[pkg_dir.len - 1] != `/`
-			&& res_is_clean_abs_posix(pkg_dir) {
-			stored := s.resolver.package_json_cache.set_by_dir(pkg_dir, entry)
+			contents := s.resolver.vfs.read_file(pkg_json_path) or { '' }
+			fields, parseable := parse_package_json_selective(contents)
+			entry := &InfoCacheEntry{
+				package_directory: pkg_dir
+				directory_exists:  true
+				dir_state:         2
+				contents:          &PackageJson{
+					fields:    fields
+					parseable: parseable
+				}
+			}
+			if is_clean_dir {
+				stored := s.resolver.package_json_cache.set_by_dir(pkg_dir, entry)
+				return PkgJsonLookup{
+					entry: stored.with_package_directory(pkg_dir)
+				}
+			}
+			stored := s.resolver.package_json_cache.set(pkg_json_path, entry)
+			if s.resolver.use_case_sensitive_file_names {
+				s.resolver.package_json_cache.set_by_dir(pkg_dir, stored)
+			}
 			return PkgJsonLookup{
 				entry: stored.with_package_directory(pkg_dir)
 			}
 		}
-		stored := s.resolver.package_json_cache.set(pkg_json_path, entry)
-		if s.resolver.use_case_sensitive_file_names {
-			s.resolver.package_json_cache.set_by_dir(pkg_dir, stored)
+	}
+	if _unlikely_(s.trace_enabled) {
+		if pkg_json_path == '' {
+			pkg_json_path = append_path_segment(pkg_dir, 'package.json')
 		}
-		return PkgJsonLookup{
-			entry: stored.with_package_directory(pkg_dir)
-		}
+		s.trace(6096, pkg_json_path)
+	}
+	dstate := if check_dir_exists || s.trace_enabled {
+		if dir_exists { u8(2) } else { u8(1) }
 	} else {
-		if _unlikely_(s.trace_enabled) {
-			s.trace(6096, pkg_json_path)
+		u8(0)
+	}
+	miss := &InfoCacheEntry{
+		package_directory: pkg_dir
+		directory_exists:  if check_dir_exists || s.trace_enabled { dir_exists } else { false }
+		dir_state:         dstate
+	}
+	if is_clean_dir {
+		s.resolver.package_json_cache.set_by_dir(pkg_dir, miss)
+	} else {
+		if pkg_json_path == '' {
+			pkg_json_path = append_path_segment(pkg_dir, 'package.json')
 		}
-		dstate := if check_dir_exists || s.trace_enabled {
-			if dir_exists { u8(2) } else { u8(1) }
-		} else {
-			u8(0)
-		}
-		miss := &InfoCacheEntry{
-			package_directory: pkg_dir
-			directory_exists:  if check_dir_exists || s.trace_enabled { dir_exists } else { false }
-			dir_state:         dstate
-		}
-		if can_dir_cache && pkg_dir.len > 1 && pkg_dir[pkg_dir.len - 1] != `/`
-			&& res_is_clean_abs_posix(pkg_dir) {
+		s.resolver.package_json_cache.set(pkg_json_path, miss)
+		if s.resolver.use_case_sensitive_file_names {
 			s.resolver.package_json_cache.set_by_dir(pkg_dir, miss)
-		} else {
-			s.resolver.package_json_cache.set(pkg_json_path, miss)
-			if s.resolver.use_case_sensitive_file_names {
-				s.resolver.package_json_cache.set_by_dir(pkg_dir, miss)
-			}
 		}
-		return PkgJsonLookup{
-			dir_missing: dstate == 1
-		}
+	}
+	return PkgJsonLookup{
+		dir_missing: dstate == 1
 	}
 }
 

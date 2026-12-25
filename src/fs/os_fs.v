@@ -336,9 +336,15 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 			}
 		}
 	}
-	res.files.sort()
-	res.directories.sort()
-	res.symlinks.sort()
+	if res.files.len > 1 {
+		res.files.sort()
+	}
+	if res.directories.len > 1 {
+		res.directories.sort()
+	}
+	if res.symlinks.len > 1 {
+		res.symlinks.sort()
+	}
 	return res
 }
 
@@ -510,19 +516,21 @@ pub fn (c &DirCache) file_exists(path string) bool {
 	mut g := u64(0)
 	en := stdatomic.load_u64(&self.enabled) != 0
 	if en {
-		parent := get_directory_path(path)
-		base := get_base_file_name(path)
 		self.mu.rlock()
 		g = self.gen
 		if v := self.file_exists_[path] {
 			self.mu.runlock()
 			return v
 		}
-		if base != '' && parent != '' && parent != path && c.base.use_case_sensitive_file_names() {
-			if ent := self.entries_[parent] {
-				res := sorted_str_contains(ent.files, base)
-				self.mu.runlock()
-				return res
+		if self.entries_.len > 0 && c.base.use_case_sensitive_file_names() {
+			parent := get_directory_path(path)
+			base := get_base_file_name(path)
+			if base != '' && parent != '' && parent != path {
+				if ent := self.entries_[parent] {
+					res := sorted_str_contains(ent.files, base)
+					self.mu.runlock()
+					return res
+				}
 			}
 		}
 		self.mu.runlock()
@@ -543,20 +551,22 @@ pub fn (c &DirCache) directory_exists(path string) bool {
 	mut g := u64(0)
 	en := stdatomic.load_u64(&self.enabled) != 0
 	if en {
-		trimmed := remove_trailing_directory_separator(path)
-		parent := get_directory_path(trimmed)
-		base := get_base_file_name(trimmed)
 		self.mu.rlock()
 		g = self.gen
 		if v := self.dir_exists_[path] {
 			self.mu.runlock()
 			return v
 		}
-		if base != '' && parent != '' && parent != trimmed && c.base.use_case_sensitive_file_names() {
-			if ent := self.entries_[parent] {
-				res := sorted_str_contains(ent.directories, base)
-				self.mu.runlock()
-				return res
+		if self.entries_.len > 0 && c.base.use_case_sensitive_file_names() {
+			trimmed := remove_trailing_directory_separator(path)
+			parent := get_directory_path(trimmed)
+			base := get_base_file_name(trimmed)
+			if base != '' && parent != '' && parent != trimmed {
+				if ent := self.entries_[parent] {
+					res := sorted_str_contains(ent.directories, base)
+					self.mu.runlock()
+					return res
+				}
 			}
 		}
 		self.mu.runlock()

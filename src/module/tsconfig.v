@@ -624,7 +624,7 @@ fn step_glob_mask(p &GlobPattern, mask u64, part string) u64 {
 		if (mask & (u64(1) << u64(i))) == 0 {
 			continue
 		}
-		comp := p.components[i]
+		comp := &p.components[i]
 		match comp.kind {
 			.double_asterisk {
 				if p.is_exclude || (!is_hidden_path_segment(part) && !is_package_folder(part)) {
@@ -638,7 +638,7 @@ fn step_glob_mask(p &GlobPattern, mask u64, part string) u64 {
 			}
 			.wildcard {
 				if !(comp.skip_package_folders && is_package_folder(part))
-					&& p.match_wildcard_comp(&comp, part) {
+					&& p.match_wildcard_comp(comp, part) {
 					next |= u64(1) << u64(i + 1)
 				}
 			}
@@ -689,11 +689,84 @@ mut:
 	inc     [16]u64
 }
 
+@[direct_array_access; inline]
+fn matches_supported_ext_fast(file string, mode u8) bool {
+	if file.len < 4 {
+		return false
+	}
+	last := file[file.len - 1]
+	if last == `s` {
+		if file.ends_with(fs.ext_ts) || file.ends_with(fs.ext_dts)
+			|| file.ends_with(fs.ext_mts) || file.ends_with(fs.ext_dmts)
+			|| file.ends_with(fs.ext_cts) || file.ends_with(fs.ext_dcts) {
+			return true
+		}
+		if mode >= 3 && (file.ends_with(fs.ext_js) || file.ends_with(fs.ext_mjs)
+			|| file.ends_with(fs.ext_cjs)) {
+			return true
+		}
+		return false
+	}
+	if last == `x` {
+		if file.ends_with(fs.ext_tsx) {
+			return true
+		}
+		return mode >= 3 && file.ends_with(fs.ext_jsx)
+	}
+	if last == `n` {
+		return (mode == 2 || mode == 4) && file.ends_with(fs.ext_json)
+	}
+	return false
+}
+
+@[inline]
+fn classify_supported_ext_mode(exts []string) u8 {
+	if exts.len == ts_flat_exts.len && exts == ts_flat_exts {
+		return 1
+	}
+	if exts.len == ts_flat_exts_json.len && exts == ts_flat_exts_json {
+		return 2
+	}
+	if exts.len == ts_js_flat_exts.len && exts == ts_js_flat_exts {
+		return 3
+	}
+	if exts.len == ts_js_flat_exts_json.len && exts == ts_js_flat_exts_json {
+		return 4
+	}
+	return 0
+}
+
+@[direct_array_access; inline]
+fn symlink_list_contains(symlinks []string, target string) bool {
+	if symlinks.len == 0 {
+		return false
+	}
+	if symlinks.len <= 8 {
+		return target in symlinks
+	}
+	mut lo := 0
+	mut hi := symlinks.len - 1
+	for lo <= hi {
+		mid := int(u32(lo + hi) >> 1)
+		v := symlinks[mid]
+		if v == target {
+			return true
+		}
+		if v < target {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return false
+}
+
 struct GlobVisitor {
 	host               fs.VFS
 	file_matcher       SpecMatcher
 	dir_matcher        SpecMatcher
 	extensions         []string
+	fast_ext_mode      u8
 	use_case_sensitive bool
 	use_masks          bool
 mut:
@@ -718,7 +791,11 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 	path_prefix := fs.ensure_trailing_directory_separator(path)
 
 	for file in entries.files {
-		if v.extensions.len > 0 && !fs.file_extension_is_one_of(file, v.extensions) {
+		if v.fast_ext_mode != 0 {
+			if !matches_supported_ext_fast(file, v.fast_ext_mode) {
+				continue
+			}
+		} else if v.extensions.len > 0 && !fs.file_extension_is_one_of(file, v.extensions) {
 			continue
 		}
 		mut excluded := false
@@ -762,8 +839,18 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		}
 	}
 
-	abs_prefix := fs.ensure_trailing_directory_separator(abs_path)
-	real_prefix := fs.ensure_trailing_directory_separator(real_path)
+	same_path_abs := abs_path == path
+	same_abs_real := real_path == abs_path
+	abs_prefix := if same_path_abs {
+		path_prefix
+	} else {
+		fs.ensure_trailing_directory_separator(abs_path)
+	}
+	real_prefix := if same_abs_real {
+		abs_prefix
+	} else {
+		fs.ensure_trailing_directory_separator(real_path)
+	}
 	has_symlinks := entries.symlinks.len > 0
 	for dir in entries.directories {
 		mut next_masks := GlobMaskSet{}
@@ -797,12 +884,16 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		for i, ex in v.file_matcher.excludes {
 			next_masks.file_ex[i] = step_glob_mask(&ex, masks.file_ex[i], dir)
 		}
-		child_real := if has_symlinks && dir in entries.symlinks {
+		child_path := path_prefix + dir
+		child_abs := if same_path_abs { child_path } else { abs_prefix + dir }
+		child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir) {
 			''
+		} else if same_abs_real {
+			child_abs
 		} else {
 			real_prefix + dir
 		}
-		v.visit_fast(path_prefix + dir, abs_prefix + dir, next_depth, child_real, next_masks)
+		v.visit_fast(child_path, child_abs, next_depth, child_real, next_masks)
 	}
 }
 
@@ -946,6 +1037,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		file_matcher:       file_matcher
 		dir_matcher:        dir_matcher
 		extensions:         extensions
+		fast_ext_mode:      classify_supported_ext_mode(extensions)
 		use_case_sensitive: case_sensitive
 		use_masks:          use_masks
 		results:            [][]string{len: bucket_count}
@@ -2327,6 +2419,53 @@ fn remove_lower_priority_wildcard_files(file string, mut wildcard_map map[string
 	}
 }
 
+@[direct_array_access; inline]
+fn classify_ts_js_ext(file string) (int, int) {
+	if file.len < 4 {
+		return -1, 0
+	}
+	last := file[file.len - 1]
+	if last == `s` {
+		if file.len > 5 && file.ends_with(fs.ext_dts) {
+			return 0, 5
+		}
+		if file.ends_with(fs.ext_ts) {
+			return 0, 3
+		}
+		if file.ends_with(fs.ext_js) {
+			return 3, 3
+		}
+		if file.len > 6 && file.ends_with(fs.ext_dcts) {
+			return 1, 6
+		}
+		if file.ends_with(fs.ext_cts) {
+			return 1, 4
+		}
+		if file.len > 6 && file.ends_with(fs.ext_dmts) {
+			return 2, 6
+		}
+		if file.ends_with(fs.ext_mts) {
+			return 2, 4
+		}
+		if file.ends_with(fs.ext_cjs) {
+			return 4, 4
+		}
+		if file.ends_with(fs.ext_mjs) {
+			return 5, 4
+		}
+		return -1, 0
+	}
+	if last == `x` {
+		if file.ends_with(fs.ext_tsx) {
+			return 0, 4
+		}
+		if file.ends_with(fs.ext_jsx) {
+			return 3, 4
+		}
+	}
+	return -1, 0
+}
+
 fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string, opts &CompilerOptions, host fs.VFS) ([]string, int) {
 	base_path := fs.normalize_path(base_path_in)
 	case_sensitive := host.use_case_sensitive_file_names()
@@ -2373,6 +2512,8 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 			json_matcher = new_spec_matcher(json_includes, base_path, .files, case_sensitive)
 		}
 
+		mut seen_stems := map[string]u8{}
+		has_literals := literal_map.len > 0
 		for file in matched {
 			key := fs.get_canonical_file_name(file, case_sensitive)
 			if fs.file_extension_is(file, fs.ext_json) {
@@ -2384,6 +2525,18 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 				}
 				continue
 			}
+			ext_group, ext_len := classify_ts_js_ext(file)
+			if !has_literals && ext_group >= 0 {
+				stem := key[..key.len - ext_len]
+				gbit := u8(1) << u8(ext_group)
+				prev_bits := seen_stems[stem]
+				if (prev_bits & gbit) == 0 {
+					seen_stems[stem] = prev_bits | gbit
+					wildcard_map[key] = file
+					wildcard_order << key
+					continue
+				}
+			}
 			if has_file_with_higher_priority_extension(file, groups, &literal_map,
 				&wildcard_map, case_sensitive) {
 				continue
@@ -2393,6 +2546,10 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 			if key !in literal_map && key !in wildcard_map {
 				wildcard_map[key] = file
 				wildcard_order << key
+				if !has_literals && ext_group >= 0 {
+					stem := key[..key.len - ext_len]
+					seen_stems[stem] |= u8(1) << u8(ext_group)
+				}
 			}
 		}
 	}

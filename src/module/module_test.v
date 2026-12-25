@@ -1223,3 +1223,68 @@ fn test_resolver_dir_state_and_file_package_edge_cases() {
 		.esnext, none)
 	assert !r_miss.is_resolved()
 }
+
+fn test_vitest_chai_and_config_stem_priority_parity() {
+	mut ov := fs.new_overlay_fs(fs.new_os_fs_with_case(true), '/vitchai')
+	ov.set_overlay('/vitchai/node_modules/@types/chai/package.json', '{"name":"@types/chai","version":"4.3.0"}',
+		1)
+	ov.set_overlay('/vitchai/node_modules/@types/chai/index.d.ts', 'declare namespace Chai { export interface Assert { (expr: any): void; } } declare module "chai" { export const assert: Chai.Assert; }',
+		1)
+	ov.set_overlay('/vitchai/node_modules/chai/package.json', '{"name":"chai","version":"4.3.6","main":"./index"}',
+		1)
+	ov.set_overlay('/vitchai/node_modules/@vitest/expect/package.json', '{"name":"@vitest/expect","version":"3.0.6","exports":{".":{"types":"./index.d.ts","default":"./dist/index.js"}}}',
+		1)
+	ov.set_overlay('/vitchai/node_modules/@vitest/expect/index.d.ts', "import './dist/chai.cjs';\nexport * from './dist/index.js';",
+		1)
+	ov.set_overlay('/vitchai/node_modules/@vitest/expect/dist/chai.d.cts', 'declare namespace Chai { export interface Assert { (expr: any): asserts expr; } }',
+		1)
+	ov.set_overlay('/vitchai/node_modules/@vitest/expect/dist/index.d.ts', 'export interface ExpectStatic {}',
+		1)
+	ov.set_overlay('/vitchai/node_modules/vitest/package.json', '{"name":"vitest","version":"3.0.6","exports":{".":{"types":"./dist/index.d.ts"},"./globals":"./globals.d.ts"}}',
+		1)
+	ov.set_overlay('/vitchai/node_modules/vitest/globals.d.ts', 'declare global { const assert: typeof import("vitest")["assert"]; } export {};',
+		1)
+	ov.set_overlay('/vitchai/node_modules/vitest/dist/index.d.ts', "import '@vitest/expect';\nexport { assert } from 'chai';",
+		1)
+	ov.set_overlay('/vitchai/src/a.test.ts', '', 1)
+
+	mut resolver := new_module_resolver(ov, '/vitchai', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+	tr, _ := resolver.resolve_type_reference_directive('vitest/globals', '/vitchai/__inferred type names__.ts',
+		.none_, none)
+	assert tr.resolved_file_name == '/vitchai/node_modules/vitest/globals.d.ts'
+
+	rv, _ := resolver.resolve_module_name('vitest', '/vitchai/node_modules/vitest/globals.d.ts',
+		.esnext, none)
+	assert rv.resolved_file_name == '/vitchai/node_modules/vitest/dist/index.d.ts'
+
+	re, _ := resolver.resolve_module_name('@vitest/expect', '/vitchai/node_modules/vitest/dist/index.d.ts',
+		.esnext, none)
+	assert re.resolved_file_name == '/vitchai/node_modules/@vitest/expect/index.d.ts'
+
+	r_cjs, _ := resolver.resolve_module_name('./dist/chai.cjs', '/vitchai/node_modules/@vitest/expect/index.d.ts',
+		.esnext, none)
+	assert r_cjs.resolved_file_name == '/vitchai/node_modules/@vitest/expect/dist/chai.d.cts'
+
+	rc, _ := resolver.resolve_module_name('chai', '/vitchai/node_modules/vitest/dist/index.d.ts',
+		.esnext, none)
+	assert rc.resolved_file_name == '/vitchai/node_modules/@types/chai/index.d.ts'
+
+	// Stem priority parity in tsconfig globbing (fast-path + collision path)
+	ov.set_overlay('/vitchai/cfg/tsconfig.json', '{"compilerOptions":{"allowJs":true,"resolveJsonModule":true},"include":["src/**/*"]}',
+		1)
+	ov.set_overlay('/vitchai/cfg/src/only_ts.ts', 'export const a = 1;', 1)
+	ov.set_overlay('/vitchai/cfg/src/dup.ts', 'export const b = 1;', 1)
+	ov.set_overlay('/vitchai/cfg/src/dup.tsx', 'export const b2 = 1;', 1)
+	ov.set_overlay('/vitchai/cfg/src/dup.d.ts', 'export declare const b3: number;',
+		1)
+	ov.set_overlay('/vitchai/cfg/src/dup.js', 'export const b4 = 1;', 1)
+	ov.set_overlay('/vitchai/cfg/src/data.json', '{"k":1}', 1)
+	parsed := parse_tsconfig('/vitchai/cfg/tsconfig.json', ov, '/vitchai/cfg', none,
+		none)
+	assert parsed.errors.len == 0
+	assert parsed.file_names == ['/vitchai/cfg/src/dup.js', '/vitchai/cfg/src/dup.ts',
+		'/vitchai/cfg/src/only_ts.ts']
+}

@@ -4,6 +4,7 @@ import fs
 import mem
 import strconv
 import sync
+import sync.stdatomic
 
 pub const ts_version_string = '7.2.0'
 pub const ts_version_major_minor = '7.2'
@@ -894,7 +895,8 @@ pub:
 	current_directory             string
 	use_case_sensitive_file_names bool
 mut:
-	shards [package_json_cache_shards]PackageJsonCacheShard
+	has_path_entries u64
+	shards           [package_json_cache_shards]PackageJsonCacheShard
 }
 
 pub fn new_package_json_cache(current_dir string, use_case_sensitive bool) &PackageJsonCache {
@@ -914,13 +916,15 @@ fn (c &PackageJsonCache) normalize_key(package_json_path string) string {
 
 pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
 	key := c.normalize_key(package_json_path)
-	si := pkg_json_shard_idx(key)
-	c.shards[si].mu.rlock()
-	if entry := c.shards[si].cache[key] {
+	if stdatomic.load_u64(&c.has_path_entries) != 0 {
+		si := pkg_json_shard_idx(key)
+		c.shards[si].mu.rlock()
+		if entry := c.shards[si].cache[key] {
+			c.shards[si].mu.runlock()
+			return entry
+		}
 		c.shards[si].mu.runlock()
-		return entry
 	}
-	c.shards[si].mu.runlock()
 	if c.use_case_sensitive_file_names && key.len > 13 && key.ends_with('/package.json') {
 		return c.get_by_dir(key[..key.len - 13])
 	}
@@ -928,6 +932,7 @@ pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
 }
 
 pub fn (mut c PackageJsonCache) set(package_json_path string, info &InfoCacheEntry) &InfoCacheEntry {
+	stdatomic.store_u64(&c.has_path_entries, 1)
 	key := c.normalize_key(package_json_path)
 	si := pkg_json_shard_idx(key)
 	c.shards[si].mu.lock()
@@ -996,6 +1001,7 @@ pub fn (mut c PackageJsonCache) set_by_dir(pkg_dir string, info &InfoCacheEntry)
 }
 
 pub fn (mut c PackageJsonCache) clear() {
+	stdatomic.store_u64(&c.has_path_entries, 0)
 	for i in 0 .. package_json_cache_shards {
 		c.shards[i].mu.lock()
 		c.shards[i].cache.clear()
