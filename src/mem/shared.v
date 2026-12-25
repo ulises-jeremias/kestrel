@@ -793,7 +793,7 @@ fn (mut m SharedPairMap) exit_pin(e int, pin_idx int) {
 }
 
 @[inline]
-fn (m &SharedPairMap) special_cell_raw(key u64) &u64 {
+fn (m &SharedPairMap) special_cell_raw(key u64) ?&u64 {
 	if key == 0 {
 		return unsafe { &m.zero_cell }
 	}
@@ -803,7 +803,7 @@ fn (m &SharedPairMap) special_cell_raw(key u64) &u64 {
 	if key == pair_end_key {
 		return unsafe { &m.end_key_cell }
 	}
-	return unsafe { nil }
+	return none
 }
 
 fn migrate_pair_shard_locked(mut sh SharedPairShard, cur_gen u64, target_homes u32) {
@@ -897,8 +897,7 @@ fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 // get performs a lock-free lookup for `key`, returning none if absent.
 pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		cell_ptr := m.special_cell_raw(key)
-		if cell_ptr != unsafe { nil } {
+		if cell_ptr := m.special_cell_raw(key) {
 			mut cell := stdatomic.load_u64(cell_ptr)
 			for cell == pair_reserving {
 				cell = stdatomic.load_u64(cell_ptr)
@@ -952,8 +951,7 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 // insert_or_get inserts (key -> val) if absent, returning the winning value.
 pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		cell_ptr := m.special_cell_raw(key)
-		if cell_ptr != unsafe { nil } {
+		if cell_ptr := m.special_cell_raw(key) {
 			for {
 				cur := stdatomic.load_u64(cell_ptr)
 				if (cur & pair_present) != 0 {
@@ -1028,8 +1026,7 @@ pub fn (mut m SharedPairMap) get_or_insert_ctx(key u64, ctx voidptr, create fn (
 // Precondition: create(ctx) MUST NOT re-entrantly access this same SharedPairMap.
 pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		cell_ptr := m.special_cell_raw(key)
-		if cell_ptr != unsafe { nil } {
+		if cell_ptr := m.special_cell_raw(key) {
 			for {
 				cur := stdatomic.load_u64(cell_ptr)
 				if (cur & pair_present) != 0 {
