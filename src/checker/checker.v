@@ -360,6 +360,7 @@ pub mut:
 	iter_obj_atom              mem.AtomId
 	iter_if_atom               mem.AtomId
 	async_iter_if_atom         mem.AtomId
+	function_sym_gid           GlobalSymbolId
 	arg_atoms                  [8]mem.AtomId
 	object_prop_ready          bool
 	owns_store                 bool
@@ -658,6 +659,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		} else {
 			mem.empty_atom_id
 		}
+		function_sym_gid:    env.lookup_global('Function')
 		arg_atoms:           if !isnil(atoms) {
 			[atoms.intern('a0'), atoms.intern('a1'), atoms.intern('a2'), atoms.intern('a3'),
 				atoms.intern('a4'), atoms.intern('a5'), atoms.intern('a6'), atoms.intern('a7')]!

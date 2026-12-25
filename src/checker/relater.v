@@ -322,12 +322,13 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, mut c Checker, cache_idx int) {
 	can_cache := mark_succeeded && !s.hit_limit && s.depth <= 12 && s.override_count == 0
 		&& c.rel_write_count < max_relation_cache_entries
-	if maybe_start == 0 && s.maybe_set.count() > 0 {
+	has_maybe_set := s.maybe_set.count() > 0
+	if maybe_start == 0 && has_maybe_set {
 		s.maybe_set.clear()
 	}
 	for i := maybe_start; i < s.maybe_keys.len; i++ {
 		mk := s.maybe_keys[i]
-		if maybe_start > 0 && s.maybe_set.count() > 0 {
+		if maybe_start > 0 && has_maybe_set {
 			fm64_del_reset(mut s.maybe_set, mk)
 		}
 		if can_cache && c.rel_write_count < max_relation_cache_entries {
@@ -851,9 +852,8 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0) {
 		return c.relate_types(c.store.type_list_at(sd.scalar0), target, mut state)
 	}
-	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
-		&& c.store.get(td.type0).symbol != nil_global_symbol_id
-		&& c.env.get_symbol_compact(c.store.get(td.type0).symbol).name_atom == c.no_infer_atom {
+	if _unlikely_(td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
+		&& (c.store.get(td.type0).object_flags & of_noinfer) != 0) {
 		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
 	}
 	sf := sd.flags
@@ -897,21 +897,15 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		return .false_
 	}
 
-	strict_null := c.strict_null_checks()
-	if !strict_null {
-		if (sf & tf_nullable) != 0 {
+	if (sf & (tf_nullable | tf_undefined | tf_null)) != 0 {
+		if !c.strict_null_checks() {
 			return .true_
 		}
-	} else {
-		if (sf & tf_undefined) != 0 {
-			if (tf & (tf_undefined | tf_void | tf_any_or_unknown)) != 0 {
-				return .true_
-			}
+		if (sf & tf_undefined) != 0 && (tf & (tf_undefined | tf_void | tf_any_or_unknown)) != 0 {
+			return .true_
 		}
-		if (sf & tf_null) != 0 {
-			if (tf & (tf_null | tf_any_or_unknown)) != 0 {
-				return .true_
-			}
+		if (sf & tf_null) != 0 && (tf & (tf_null | tf_any_or_unknown)) != 0 {
+			return .true_
 		}
 	}
 
@@ -1465,7 +1459,10 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			tm := c.resolve_structured_type_members(target)
 			if !state.skip_weak_and_excess {
 				sm := c.resolve_structured_type_members(source)
-				if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, mut state) {
+				sm_ptr := c.store.props.view_ptr(sm.props_start, sm.props_len)
+				tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
+				if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, sm_ptr,
+					tm_ptr, mut state) {
 					return .false_
 				}
 			}
@@ -1931,14 +1928,34 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	if state.kind == .comparable {
 		// Try reverse relation for comparable check
-		mut rev := RelationState{
-			kind:  .assignable
-			depth: state.depth
-		}
-		rev_res := c.relate_types(target, source, mut rev)
-		rev.maybe_set.free()
-		if rev_res != .false_ {
-			return .true_
+		if c.rel_scratch_used < c.rel_scratch_pool.len {
+			sidx := c.rel_scratch_used
+			c.rel_scratch_used++
+			c.rel_scratch_pool[sidx].reset_for_call(.assignable, mem.nil_node_id)
+			c.rel_scratch_pool[sidx].depth = state.depth
+			rev_res := c.relate_types(target, source, mut c.rel_scratch_pool[sidx])
+			c.rel_scratch_used--
+			if rev_res != .false_ {
+				return .true_
+			}
+		} else {
+			mut rev := RelationState{
+				kind:  .assignable
+				depth: state.depth
+			}
+			rev_res := c.relate_types(target, source, mut rev)
+			rev.maybe_set.free()
+			unsafe {
+				rev.source_stack.free()
+				rev.target_stack.free()
+				rev.source_identities.free()
+				rev.target_identities.free()
+				rev.maybe_keys.free()
+				rev.error_args.free()
+			}
+			if rev_res != .false_ {
+				return .true_
+			}
 		}
 	}
 
@@ -2453,16 +2470,32 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 	return .true_
 }
 
-fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target mem.TypeId, sd &TypeData, sm &ResolvedMembers, tm &ResolvedMembers, mut state RelationState) bool {
+@[direct_array_access]
+fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target mem.TypeId, sd &TypeData, sm &ResolvedMembers, tm &ResolvedMembers, sm_ptr &PropertyInfo, tm_ptr &PropertyInfo, mut state RelationState) bool {
 	// 1. Weak type detection (TS2559): target has properties, all optional, no signatures/indices,
 	//    and source has properties with ZERO overlap.
 	if tm.props_len > 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0 {
 		all_opt := !tm.has_required_prop
 		if all_opt && sm.props_len > 0 {
 			mut has_common := false
+			use_t_lin := tm.prop_map_mask == 0 && !isnil(tm_ptr)
 			for si in 0 .. sm.props_len {
-				sp := c.store.prop_at(sm.props_start + si)
-				if c.store.find_property_in_members(tm, sp.name_atom) != none {
+				sp_atom := if !isnil(sm_ptr) {
+					unsafe { sm_ptr[si].name_atom }
+				} else {
+					c.store.prop_at(sm.props_start + si).name_atom
+				}
+				if use_t_lin {
+					for ti in 0 .. tm.props_len {
+						if unsafe { tm_ptr[ti].name_atom } == sp_atom {
+							has_common = true
+							break
+						}
+					}
+					if has_common {
+						break
+					}
+				} else if c.store.find_property_in_members(tm, sp_atom) != none {
 					has_common = true
 					break
 				}
@@ -2481,12 +2514,28 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 	// 2. Excess property check for fresh object literal
 	if (sd.object_flags & of_fresh_literal) != 0 && tm.indices_len == 0 && !c.is_empty_object_type(target) {
 		is_jsx := (sd.object_flags & of_jsx_attributes) != 0
+		use_t_lin := tm.prop_map_mask == 0 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
-			sp := c.store.prop_at(sm.props_start + si)
+			sp := if !isnil(sm_ptr) {
+				unsafe { sm_ptr[si] }
+			} else {
+				c.store.prop_at(sm.props_start + si)
+			}
 			if is_jsx && c.atom_text(sp.name_atom).contains('-') {
 				continue
 			}
-			if c.store.find_property_in_members(tm, sp.name_atom) == none {
+			mut found_t := false
+			if use_t_lin {
+				for ti in 0 .. tm.props_len {
+					if unsafe { tm_ptr[ti].name_atom } == sp.name_atom {
+						found_t = true
+						break
+					}
+				}
+			} else if c.store.find_property_in_members(tm, sp.name_atom) != none {
+				found_t = true
+			}
+			if !found_t {
 				if state.error_node != mem.nil_node_id && state.error_code == 0 {
 					state.error_code = 2353
 					state.error_prop_atom = sp.name_atom
@@ -2503,6 +2552,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 	return true
 }
 
+@[direct_array_access]
 fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId, mut state RelationState) Ternary {
 	if c.is_global_this_type(source) {
 		tm_gt := c.resolve_structured_type_members(target)
@@ -2525,36 +2575,39 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	sd := c.store.get(source)
 	td := c.store.get(target)
 	// Unwrap transparent NoInfer<T> wrapper during type relations
-	if sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
-		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0 {
+	if _unlikely_(sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
+		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0) {
 		return c.relate_types(c.store.type_list_at(sd.scalar0), target, mut state)
 	}
-	if td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
-		&& (c.store.get(td.type0).object_flags & of_noinfer) != 0 {
+	if _unlikely_(td.kind == .type_reference && td.scalar1 >= 1 && td.type0 != mem.nil_type_id
+		&& (c.store.get(td.type0).object_flags & of_noinfer) != 0) {
 		return c.relate_types(source, c.store.type_list_at(td.scalar0), mut state)
 	}
 	tm := c.resolve_structured_type_members(target)
-	exact_opt := c.exact_optional_property_types()
-	strict_null := c.strict_null_checks()
+	mut sm := unsafe { &ResolvedMembers(nil) }
+	if existing_sm := c.store.get_members(source) {
+		sm = existing_sm
+	}
 	// Fast lazy property path: avoid eagerly resolving all 25+ properties of an F-bounded
 	// generic interface/TypeReference (e.g. Effect Schema `Struct`/`Union`/`decodeTo`) when
 	// target is a small non-weak property-only shape (e.g. `{ readonly "~type.optionality": "optional" }`).
-	if c.store.get_members(source) == none && (sd.object_flags & of_fresh_literal) == 0
+	if isnil(sm) && (sd.object_flags & of_fresh_literal) == 0
 		&& (sd.flags & tf_object) != 0 && sd.kind in [.interface, .type_reference]
 		&& tm.props_len > 0 && tm.props_len <= 64
 		&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0 {
-		mut all_opt_t := true
-		for ti in 0 .. tm.props_len {
-			if !c.store.prop_at(tm.props_start + ti).is_optional() {
-				all_opt_t = false
-				break
-			}
-		}
+		tm_lazy_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
+		mut all_opt_t := !tm.has_required_prop
 		if !all_opt_t {
+			exact_opt := c.exact_optional_property_types()
+			strict_null := c.strict_null_checks()
 			mut lazy_ok := true
 			mut lazy_res := Ternary.true_
 			for ti in 0 .. tm.props_len {
-				tp := c.store.prop_at(tm.props_start + ti)
+				tp := if !isnil(tm_lazy_ptr) {
+					unsafe { tm_lazy_ptr[ti] }
+				} else {
+					c.store.prop_at(tm.props_start + ti)
+				}
 				if tp.is_private() || tp.is_protected() || tp.has_write() {
 					lazy_ok = false
 					break
@@ -2649,12 +2702,32 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 		}
 	}
-	sm := c.resolve_structured_type_members(source)
+	if isnil(sm) {
+		sm = c.resolve_structured_type_members(source)
+	}
+
+	// Fast path for pure function types and empty `{}` shapes
+	if sm.props_len == 0 && tm.props_len == 0 && sm.ctor_sigs_len == 0 && tm.ctor_sigs_len == 0
+		&& sm.indices_len == 0 && tm.indices_len == 0 {
+		if tm.call_sigs_len == 1 && sm.call_sigs_len == 1 {
+			state.skip_weak_and_excess = false
+			return c.relate_signatures(c.store.sig_list_at(sm.call_sigs_start), c.store.sig_list_at(tm.call_sigs_start),
+				mut state)
+		}
+		if tm.call_sigs_len == 0 && sm.call_sigs_len == 0 {
+			state.skip_weak_and_excess = false
+			return .true_
+		}
+	}
+
+	sm_ptr := c.store.props.view_ptr(sm.props_start, sm.props_len)
+	tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
 
 	// 1. Weak type detection (TS2559): target has properties, all optional, no signatures/indices,
 	//    and source has properties with ZERO overlap.
 	if !state.skip_weak_and_excess {
-		if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, mut state) {
+		if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, sm_ptr, tm_ptr,
+			mut state) {
 			return .false_
 		}
 	}
@@ -2663,11 +2736,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 
 	// Any callable or constructable object (including class constructors) is assignable to `Function`
 	if td.symbol != nil_global_symbol_id && (sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0) {
-		fn_gid := c.env.lookup_global('Function')
-		if fn_gid != nil_global_symbol_id && td.symbol == fn_gid {
+		if c.function_sym_gid != nil_global_symbol_id && td.symbol == c.function_sym_gid {
 			return .true_
 		}
 	}
+
+	exact_opt := c.exact_optional_property_types()
+	strict_null := c.strict_null_checks()
 
 	// 3. Properties relation
 	mut s_this_mapper := nil_mapper_id
@@ -2683,9 +2758,29 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		}
 	}
 	if !tm.has_required_prop && tm.props_len >= 16 && sm.props_len < tm.props_len {
+		use_t_lin := tm.prop_map_mask == 0 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
-			sp := c.store.prop_at(sm.props_start + si)
-			if tp := c.store.find_property_in_members(tm, sp.name_atom) {
+			sp := if !isnil(sm_ptr) {
+				unsafe { sm_ptr[si] }
+			} else {
+				c.store.prop_at(sm.props_start + si)
+			}
+			mut found_tp := false
+			mut tp := PropertyInfo{}
+			if use_t_lin {
+				for ti in 0 .. tm.props_len {
+					cand := unsafe { &tm_ptr[ti] }
+					if cand.name_atom == sp.name_atom {
+						tp = *cand
+						found_tp = true
+						break
+					}
+				}
+			} else if t_hit := c.store.find_property_in_members(tm, sp.name_atom) {
+				tp = t_hit
+				found_tp = true
+			}
+			if found_tp {
 				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
 					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
 					return .false_
@@ -2748,9 +2843,29 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 		}
 	} else {
+		use_s_lin := sm.prop_map_mask == 0 && !isnil(sm_ptr)
 		for ti in 0 .. tm.props_len {
-			tp := c.store.prop_at(tm.props_start + ti)
-			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			mut found_sp := false
+			mut sp := PropertyInfo{}
+			if use_s_lin {
+				for si in 0 .. sm.props_len {
+					cand := unsafe { &sm_ptr[si] }
+					if cand.name_atom == tp.name_atom {
+						sp = *cand
+						found_sp = true
+						break
+					}
+				}
+			} else if s_hit := c.store.find_property_in_members(sm, tp.name_atom) {
+				sp = s_hit
+				found_sp = true
+			}
+			if found_sp {
 				// Private/protected nominal check
 				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
 					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {

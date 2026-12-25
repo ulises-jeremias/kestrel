@@ -209,7 +209,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			if uint(chunk) * sizeof(T) <= 128 {
+			if uint(chunk) * sizeof(T) <= 256 {
 				for i in 0 .. chunk {
 					unsafe {
 						pg.items[l_idx + i] = ptr[done + i]
@@ -250,7 +250,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		if uint(chunk) * sizeof(T) <= 128 {
+		if uint(chunk) * sizeof(T) <= 256 {
 			for i in 0 .. chunk {
 				unsafe {
 					pg.items[l_idx + i] = ptr[done + i]
@@ -531,6 +531,7 @@ pub mut:
 	instantiated_map         mem.SwissMapU64[mem.TypeId]
 	shared_type_ref_set      &mem.SharedHandleSet = unsafe { nil }
 	shared_single_tr_cache   &FastSharedPairCache = unsafe { nil }
+	shared_pair_tr_cache     &FastSharedPairCache = unsafe { nil }
 	shared_inst_cache        &FastSharedPairCache = unsafe { nil }
 	shared_sig_inst_cache    &FastSharedPairCache = unsafe { nil }
 	union_set                mem.SwissMapU64[mem.TypeId]
@@ -657,6 +658,13 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			1024
 		})
 		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small {
+			4096
+		} else if is_med {
+			16384
+		} else {
+			65536
+		})
+		st.shared_pair_tr_cache = new_fast_shared_pair_cache(if is_small {
 			4096
 		} else if is_med {
 			16384
@@ -1781,7 +1789,7 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 		pm_mask = cap - 1
 		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
 		pm_buf = buf
-		if cap <= 128 {
+		if cap <= 256 {
 			n_u64 := int((cap + 16) >> 3)
 			wptr := unsafe { &u64(buf) }
 			for wi in 0 .. n_u64 {
@@ -2406,6 +2414,23 @@ fn create_merged_mapper_cb(raw voidptr) u32 {
 	}))
 }
 
+fn (mut st TypeStore) maybe_stamp_fn_tp_bits(tid mem.TypeId, sig mem.SignatureId) {
+	s := st.signatures.get(u32(sig))
+	if s.type_params_len != 0 || s.is_lazy_shell() || s.has_type_predicate() {
+		return
+	}
+	if (st.known_tp_var_mask(s.this_param_type) & 5) != 5
+		|| (st.known_tp_var_mask(s.resolved_ret_type) & 5) != 5 {
+		return
+	}
+	for i in 0 .. s.params_len {
+		if (st.known_tp_var_mask(st.sig_param_at(s.params_start + i).param_type) & 5) != 5 {
+			return
+		}
+	}
+	st.set_tp_var_bits(tid, 5)
+}
+
 fn create_fn_type_by_sig_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	sig := mem.SignatureId(ctx.a)
@@ -2419,6 +2444,7 @@ fn create_fn_type_by_sig_cb(raw voidptr) u32 {
 	s_arr[0] = sig
 	ctx.st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
 		1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+	ctx.st.maybe_stamp_fn_tp_bits(tid, sig)
 	return u32(tid)
 }
 
@@ -2451,6 +2477,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 			s_arr[0] = sig
 			st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
 				1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+			st.maybe_stamp_fn_tp_bits(tid, sig)
 			if u64(p_idx) >= stdatomic.load_u64(&st.fn_types_by_sig.page_count) {
 				st.fn_types_by_sig.mu.lock()
 				st.fn_types_by_sig.ensure_page_locked(p_idx)
@@ -2487,6 +2514,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 			s_arr[0] = sig
 			st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
 				1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+			st.maybe_stamp_fn_tp_bits(tid, sig)
 			st.fn_types_by_sig.ensure_page_locked(p_idx)
 			pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }
 			unsafe {
@@ -2520,6 +2548,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 	s_arr[0] = sig
 	st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
 		1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+	st.maybe_stamp_fn_tp_bits(tid, sig)
 	st.fn_type_by_sig.set(key, tid)
 	return tid
 }
@@ -3257,8 +3286,9 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
 	target_data := ctx.st.get(ctx.origin)
 	mut tp_bits := u8(4)
-	if (target_data.object_flags & of_alias_target) == 0 && target_data.kind == .interface
-		&& (target_data.object_flags & of_anonymous) == 0
+	if (target_data.object_flags & of_alias_target) == 0
+		&& ((target_data.kind == .interface && (target_data.object_flags & of_anonymous) == 0)
+			|| (target_data.kind == .object && (target_data.object_flags & of_class) != 0))
 		&& (ctx.st.get_tp_var_bits(ctx.origin) & 3) == 1 {
 		tp_bits = u8(5)
 	}
@@ -3304,6 +3334,26 @@ pub fn (mut st TypeStore) create_type_reference(target mem.TypeId, type_args []m
 		return mem.TypeId(tid)
 	}
 	h := hash_type_list(type_args) ^ (u64(target) * u64(0x9e37_79b9_7f4a_7c15))
+	if st.shared && type_args.len == 2 && !isnil(st.shared_pair_tr_cache) {
+		pk := if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
+		if cached := st.shared_pair_tr_cache.get(pk) {
+			et := st.get(mem.TypeId(cached))
+			if et.kind == .type_reference && et.type0 == target && et.scalar1 == 2
+				&& st.type_list_at(et.scalar0) == type_args[0]
+				&& st.type_list_at(et.scalar0 + 1) == type_args[1] {
+				return mem.TypeId(cached)
+			}
+		}
+		mut ctx := StoreTypeListCtx{
+			st:     unsafe { st }
+			items:  type_args
+			origin: target
+		}
+		tid := st.shared_type_ref_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_type_ref_cb, alloc_type_ref_cb)
+		st.shared_pair_tr_cache.insert_or_get(pk, tid)
+		return mem.TypeId(tid)
+	}
 	mut ctx := StoreTypeListCtx{
 		st:     unsafe { st }
 		items:  type_args
@@ -3668,6 +3718,11 @@ pub fn (mut st TypeStore) free() {
 				st.shared_single_tr_cache.free()
 				free(st.shared_single_tr_cache)
 				st.shared_single_tr_cache = nil
+			}
+			if !isnil(st.shared_pair_tr_cache) {
+				st.shared_pair_tr_cache.free()
+				free(st.shared_pair_tr_cache)
+				st.shared_pair_tr_cache = nil
 			}
 			if !isnil(st.shared_inst_cache) {
 				st.shared_inst_cache.free()

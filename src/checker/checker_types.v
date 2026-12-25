@@ -72,22 +72,28 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 			if atom == mem.empty_atom_id {
 				atom = c.intern_atom(c.sf.tree.identifier_text(right))
 			}
-			if exp := c.env.get_export(resolved_l, atom) {
-				return exp
-			}
-			if mem_s := c.env.get_member(resolved_l, atom) {
-				return mem_s
-			}
-			if exp_eq := c.env.get_export(resolved_l, c.export_eq_atom) {
-				eq_resolved := c.resolve_alias(exp_eq)
-				if exp := c.env.get_export(eq_resolved, atom) {
+			rl_sym := c.env.get_symbol_compact(resolved_l)
+			if rl_sym.first_export != 0 {
+				if exp := c.env.get_export(resolved_l, atom) {
 					return exp
 				}
-				if mem_s := c.env.get_member(eq_resolved, atom) {
+			}
+			if rl_sym.first_member != 0 {
+				if mem_s := c.env.get_member(resolved_l, atom) {
 					return mem_s
 				}
 			}
-			rl_sym := c.env.get_symbol_compact(resolved_l)
+			if rl_sym.first_export != 0 {
+				if exp_eq := c.env.get_export(resolved_l, c.export_eq_atom) {
+					eq_resolved := c.resolve_alias(exp_eq)
+					if exp := c.env.get_export(eq_resolved, atom) {
+						return exp
+					}
+					if mem_s := c.env.get_member(eq_resolved, atom) {
+						return mem_s
+					}
+				}
+			}
 			if (rl_sym.flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
 				re_exp := c.lookup_symbol_module_export(resolved_l, c.atom_text(atom), 0)
 				if re_exp != nil_global_symbol_id {
@@ -131,22 +137,28 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 				}
 			}
 			if atom != mem.empty_atom_id {
-				if exp := c.env.get_export(resolved_l, atom) {
-					return exp
-				}
-				if mem_s := c.env.get_member(resolved_l, atom) {
-					return mem_s
-				}
-				if exp_eq := c.env.get_export(resolved_l, c.export_eq_atom) {
-					eq_resolved := c.resolve_alias(exp_eq)
-					if exp := c.env.get_export(eq_resolved, atom) {
+				rl_sym := c.env.get_symbol_compact(resolved_l)
+				if rl_sym.first_export != 0 {
+					if exp := c.env.get_export(resolved_l, atom) {
 						return exp
 					}
-					if mem_s := c.env.get_member(eq_resolved, atom) {
+				}
+				if rl_sym.first_member != 0 {
+					if mem_s := c.env.get_member(resolved_l, atom) {
 						return mem_s
 					}
 				}
-				rl_sym := c.env.get_symbol_compact(resolved_l)
+				if rl_sym.first_export != 0 {
+					if exp_eq := c.env.get_export(resolved_l, c.export_eq_atom) {
+						eq_resolved := c.resolve_alias(exp_eq)
+						if exp := c.env.get_export(eq_resolved, atom) {
+							return exp
+						}
+						if mem_s := c.env.get_member(eq_resolved, atom) {
+							return mem_s
+						}
+					}
+				}
 				if (rl_sym.flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
 					if rname == '' {
 						rname = c.atom_text(atom)
@@ -5409,7 +5421,7 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 	}
 	if d0.kind == .interface && (d0.object_flags & of_anonymous) == 0
 		&& c.interface_is_top_level(d0.symbol) {
-		c.store.set_tp_var_bits(ty, 1)
+		c.store.set_tp_var_bits(ty, 5)
 		return ty
 	}
 	ikey := (u64(ty) << 32) | u64(mapper)
@@ -6547,6 +6559,19 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 					}
 					c.store.publish_members_raw(inst_obj, p_ptr, p_len, c_ptr, c_len,
 						ct_ptr, ct_len, ix_ptr, ix_len)
+					if !hit_resolving && c_len == 0 && ct_len == 0 && ix_len == 0 && p_len <= 16 {
+						mut all_conc := true
+						for si in 0 .. p_len {
+							sp := s_props[si]
+							if sp.has_write() || (c.store.known_tp_var_mask(sp.prop_type) & 5) != 5 {
+								all_conc = false
+								break
+							}
+						}
+						if all_conc {
+							c.store.set_tp_var_bits(inst_obj, 5)
+						}
+					}
 				}
 				unsafe {
 					if p_len > 16 {
@@ -8325,7 +8350,7 @@ fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
 		|| (d.kind == .interface && (d.object_flags & of_anonymous) == 0
 			&& c.interface_is_top_level(d.symbol)) {
-		c.store.set_tp_var_bits(ty, 1)
+		c.store.set_tp_var_bits(ty, 5)
 		return false
 	}
 	if cached := c.object_free_tp_cache.get(u64(ty)) {
@@ -9576,6 +9601,18 @@ fn (mut c Checker) create_anonymous_object_type(props []PropertyInfo, calls []me
 		kind:         .object
 	})
 	c.store.publish_members(tid, props, calls, ctors, indices)
+	if calls.len == 0 && ctors.len == 0 && indices.len == 0 && props.len <= 24 {
+		mut all_conc := true
+		for p in props {
+			if p.has_write() || (c.store.known_tp_var_mask(p.prop_type) & 5) != 5 {
+				all_conc = false
+				break
+			}
+		}
+		if all_conc {
+			c.store.set_tp_var_bits(tid, 5)
+		}
+	}
 	return tid
 }
 
