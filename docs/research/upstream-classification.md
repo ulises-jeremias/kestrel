@@ -14,7 +14,7 @@
 | `microsoft/TypeScript` | `7.2.0-dev.20261208.1` | `37bcb0e907ba5311a7f012e9d105a3fbe6da7922` | `lib/lib*.d.ts`, `lib/loc/*.json.gz` (via `ts-rattle/lib`) |
 | `oxc-project/tsrs` | `main` | `514f4ae347549e8a59c9e21fc9120dae6ee866bd` | `crates/tsrs_*` (arena/SoA AST, adaptive checker pool, `--fast`) |
 | `oven-sh/bun` | `1.5.0` (target competitor) | Published CLI (`bun check`) | All-core checking behavior & CLI compatibility |
-| `vlang/v` | local `0.5.3` | `4446856e74ef128041009d7136a0edbf8967a7130` | `vlib/sync/stdatomic`, `vlib/simd`, `vlib/arena`, C codegen |
+| `vlang/v` | `master` (`0.5.3`+) | `d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130` | `vlib/sync/stdatomic`, `vlib/simd` (`#35911`), `vlib/arena`, C codegen |
 
 ---
 
@@ -26,7 +26,7 @@
 | **Class/slot compact AST layout** (24B header + `u32` slots + `NodeBits`) | `ts-rattle` (`goport_core/src/ast/node.rt`, `ast_generated.rt`), `typescript-go` (`internal/ast`) | **KEEP** | Beats fat tagged enums / V sum types in cache density and avoids heap indirection per node. Generated offline in V via `tools/gen_ast.v` into `src/ast/ast_tables.v`. |
 | **AST immutability + `EmitContext` factory** | `typescript-go` (`internal/printer`, `internal/transformers`), `ts-rattle` (`goport_emit`) | **KEEP** | Parsed+bound `SourceFileData` arenas remain strictly immutable across `--build`, `--watch`, and `--lsp` snapshots; `src/emit` allocates synthetic/transformed nodes in a transient per-emit `BumpArena`. |
 | **`FIRST[256]` dispatch + per-thread `NameCache`** (4096 short + 2048 long slots) | `ts-rattle` (`goport_core/src/frontend/scanner/`, `goport_cell/src/atom.rt`) | **KEEP** | Avoids global atom table synchronization for 95%+ of identifier/keyword scans while keeping deterministic `AtomId` interning. |
-| **Fast byte scanning (`bytesearch` SIMD vs SWAR)** | `ts-rattle` (`crates/support/bytesearch`), `vlib/simd` | **ADAPT** | Gated in M0 (`bench/micro/simd_swar` + `objdump -d`). Adopt pure-V `u64` SWAR or `vlib/simd` based on measured throughput and emitted x86-64 instructions without handwritten C intrinsics. |
+| **Fast byte scanning (`bytesearch` SIMD vs SWAR)** | `ts-rattle` (`crates/support/bytesearch`), `vlib/simd` (`#35911`) | **ADAPT** | M0 microbench adopted `u64` SWAR while `#35847` was open; after `vlang/v#35911` (`e4c91e9c22`) landed `Mask8x*.bitmask()` + SSE2/NEON `any`/`all`/`count`, Wave 14 adapts hybrid `u64` SWAR + `vlib/simd` (`U8x16`/`U8x32` + `bitmask()`), gated on `bench/micro/` & `objdump` without handwritten C intrinsics. |
 | **64-shard lock-free `HandleSet` / `PairMap`** | `ts-rattle` (`goport_cell/src/shared.rt`) | **ADAPT** | Gated in M0 (`bench/micro/atomics`) comparing `sync.stdatomic` `u64` CAS (`seq_cst` packed 64-bit `(hash<<32 | id)` slots) vs `AtomicVal[u64]` vs 64-shard `sync.Mutex`. |
 | **Specialized open-addressing `FlatMapU32`** | `ts-rattle` (`goport_cell/src/map.rt`, `hashbrown` replacement), `tsrs` | **KEEP** | Avoids V `map[K]V` overhead in hot symbol/type tables; linear-probing power-of-2 flat array gated in M0 (`bench/micro/gc_arena`). |
 | **`--fast` shared-store work stealing + `SharedRules` + `FilePart` splitting** | `ts-rattle` (`program/fast_check.rt`, `checker/shared_rules.rt`), `tsrs` (`--fast`) | **KEEP** | Enables near-linear scaling across all cores while detecting order-sensitive diagnostics and re-checking affected files cleanly for exact parity with 4-checker default mode. |

@@ -1,7 +1,7 @@
 # Kestrel — Milestone & Module Dependency Graph
 
 > **Repository:** `https://github.com/ulises-jeremias/kestrel`
-> **Target Language:** Pure V (`V 0.5.3`, commit `4446856e74ef128041009d7136a0edbf8967a7130`)
+> **Target Language:** Pure V (`V 0.5.3 d66e431`, commit `d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130`)
 
 ---
 

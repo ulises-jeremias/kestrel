@@ -16,7 +16,7 @@ Kestrel is a clean-room native V implementation informed by and compatible with 
 | `microsoft/vscode-languageserver-node` | LSP meta model | MIT |
 | `golang/go` & `golang.org/x/text` | Stdlib / text algorithms | BSD-3-Clause |
 | Unicode / CLDR | Character & collation tables | Unicode-3.0 |
-| `vlang/v` | `4446856e74ef128041009d7136a0edbf8967a7130` (`V 0.5.3`) | MIT |
+| `vlang/v` | `d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130` (`V 0.5.3 d66e431`) | MIT |
 
 ## TypeScript & `typescript-go`
 

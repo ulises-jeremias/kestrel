@@ -1,9 +1,10 @@
 # Exhaustive `vlang/v` & `vlib/` Capability, Verification, and Performance Audit
 
-> **Audited Checkouts:**
-> - Active toolchain: `/home/ulisesjcf/Projects/github.com/vlang/v` (`V 0.5.3`, commit `4446856e74ef128041009d756a0edbf8967a7130`, 2026-12-12)
-> - Upstream `vlang/v` `master`: `beac04834305ccdbdc1601a8a46b300d34fa4901` (2026-12-23, verified via shallow clone including `#35653`)
-> - Policy: Kestrel remains 100% stock-V `0.5.3` compatible (`vlib/` findings are adopted or cleanly worked around in `src/`, while compiler improvements are reported upstream in `docs/research/v-upstream-contributions.md`).
+> **Audited Checkouts (Historical Baseline + Wave 14 Toolchain Upgrade):**
+> - Historical M0–Wave 13 baseline toolchain: `/home/ulisesjcf/Projects/github.com/vlang/v` (`V 0.5.3`, commit `4446856e74ef128041009d756a0edbf8967a7130`, 2026-12-12)
+> - Historical upstream `vlang/v` `master` snapshot at initial audit: `beac04834305ccdbdc1601a8a46b300d34fa4901` (2026-12-23, shallow clone including `#35653`)
+> - **Active Wave 14+ toolchain (upgraded 2026-12-25 via `v -prod self`):** `V 0.5.3 d66e431` (`d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130`), which includes merged PR [`vlang/v#35911`](https://github.com/vlang/v/pull/35911) (`e4c91e9c22`: `Mask8x*.bitmask()` and SSE2/NEON `any`/`all`/`count`), closing Issue `#35847`.
+> - Policy: Kestrel remains 100% stock-V compatible (`vlib/` findings are adopted or cleanly worked around in `src/`, while compiler improvements are reported upstream in `docs/research/v-upstream-contributions.md`).
 
 ---
 
