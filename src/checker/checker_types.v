@@ -7382,43 +7382,6 @@ fn (mut c Checker) has_tuple_rest_inst_ex(sig_id mem.SignatureId, eff_mapper Map
 	return false
 }
 
-fn (c &Checker) is_lazy_shell_concrete_arg(ty mem.TypeId, m MapperId) bool {
-	if ty == mem.nil_type_id {
-		return true
-	}
-	if c.store.is_sig_concrete_type(ty) {
-		return true
-	}
-	if c.store.kind(ty) == .type_parameter {
-		mapped := c.store.map_type_param(m, ty)
-		return mapped != ty && c.store.is_sig_concrete_type(mapped)
-	}
-	return false
-}
-
-fn (c &Checker) is_lazy_shell_concrete(sig0 SignatureData) bool {
-	if sig0.type_params_len != 0 || (sig0.flags & sig_has_rest_parameter) != 0
-		|| sig0.has_type_predicate() || sig0.mapper == nil_mapper_id {
-		return false
-	}
-	base_sig := c.store.get_sig(sig0.target)
-	if base_sig.resolved_ret_type == mem.nil_type_id || base_sig.has_type_predicate()
-		|| base_sig.params_len > 8 {
-		return false
-	}
-	if !c.is_lazy_shell_concrete_arg(base_sig.resolved_ret_type, sig0.mapper)
-		|| !c.is_lazy_shell_concrete_arg(base_sig.this_param_type, sig0.mapper) {
-		return false
-	}
-	for pi in 0 .. base_sig.params_len {
-		pt := c.store.sig_param_at(base_sig.params_start + pi).param_type
-		if pt == mem.nil_type_id || !c.is_lazy_shell_concrete_arg(pt, sig0.mapper) {
-			return false
-		}
-	}
-	return true
-}
-
 pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper MapperId) mem.SignatureId {
 	if sig_id == mem.nil_signature_id || mapper == nil_mapper_id {
 		return sig_id
@@ -7426,26 +7389,6 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	sig0 := c.store.get_sig(sig_id)
 	if sig0.is_no_free_tv() {
 		return sig_id
-	}
-	if sig0.is_lazy_shell() && c.is_lazy_shell_concrete(sig0) {
-		return sig_id
-	}
-	if sig0.type_params_len == 0 && !sig0.is_lazy_shell()
-		&& sig0.resolved_ret_type != mem.nil_type_id && !sig0.has_type_predicate()
-		&& sig0.params_len <= 8
-		&& c.store.is_sig_concrete_type(sig0.resolved_ret_type)
-		&& c.store.is_sig_concrete_type(sig0.this_param_type) {
-		mut all_sig_conc := true
-		for pi in 0 .. sig0.params_len {
-			pt := c.store.sig_param_at(sig0.params_start + pi).param_type
-			if pt == mem.nil_type_id || !c.store.is_sig_concrete_type(pt) {
-				all_sig_conc = false
-				break
-			}
-		}
-		if all_sig_conc {
-			return sig_id
-		}
 	}
 	skey := (u64(sig_id) << 32) | u64(mapper)
 	if !isnil(c.sig_inst_l1) {
