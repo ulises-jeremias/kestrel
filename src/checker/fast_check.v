@@ -246,12 +246,12 @@ pub fn (mut q FileQueue) next() ?int {
 }
 
 pub fn (mut q FileQueue) done(file_idx int) {
+	if file_idx < 0 || file_idx >= q.importers.len || q.importers[file_idx].len == 0 {
+		return
+	}
 	q.mu.lock()
 	defer {
 		q.mu.unlock()
-	}
-	if file_idx < 0 || file_idx >= q.importers.len {
-		return
 	}
 	for imp_idx in q.importers[file_idx] {
 		if !q.taken[imp_idx] && q.open_imports[imp_idx] > 0 {
@@ -364,7 +364,6 @@ mut:
 	tracker      &FilePartTracker
 	cancel       &mem.CancelToken
 	outcomes     []FastFileOutcome
-	outcomes_mu  sync.Mutex
 	parts_helped u64
 }
 
@@ -628,12 +627,10 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				s.tracker.end_file(worker_id)
 			}
 			s.queue.done(fidx)
-			s.outcomes_mu.lock()
 			s.outcomes[fidx] = FastFileOutcome{
 				diags:         diags
 				needs_recheck: c.rules.needs_recheck
 			}
-			s.outcomes_mu.unlock()
 		} else if part := s.tracker.steal_part(131072) {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)

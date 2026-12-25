@@ -1114,13 +1114,14 @@ fn (mut env ProgramEnv) merge_all_files() {
 }
 
 @[inline]
-fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV) (u32, int) {
+fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr) (u32, int) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
 	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
 		return edge_cursor, kv_cursor
 	}
 	tbl := unsafe { &bf.symbol_tables.tables[tbl_id] }
+	mut last_ep := unsafe { &SymbolChildEdge(nil) }
 	if tbl.use_small {
 		n := int(tbl.small_len)
 		off := int(tbl.small_off)
@@ -1134,7 +1135,8 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			eid := edge_cursor
 			edge_cursor++
 			unsafe {
-				mut ep := env.child_edges.get(eid)
+				pg := &SlabPage[SymbolChildEdge](child_dir[int(eid >> slab_page_shift)])
+				mut ep := &pg.items[int(eid & slab_page_mask)]
 				ep.name_atom = k
 				ep.target = mgid
 				ep.next = 0
@@ -1142,22 +1144,23 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 				if is_export {
 					if p.first_export == 0 {
 						p.first_export = eid
-						p.last_export = eid
+					} else if !isnil(last_ep) {
+						last_ep.next = eid
 					} else {
-						mut tail := env.child_edges.get(p.last_export)
-						tail.next = eid
-						p.last_export = eid
+						env.child_edges.get(p.last_export).next = eid
 					}
+					p.last_export = eid
 				} else {
 					if p.first_member == 0 {
 						p.first_member = eid
-						p.last_member = eid
+					} else if !isnil(last_ep) {
+						last_ep.next = eid
 					} else {
-						mut tail := env.child_edges.get(p.last_member)
-						tail.next = eid
-						p.last_member = eid
+						env.child_edges.get(p.last_member).next = eid
 					}
+					p.last_member = eid
 				}
+				last_ep = ep
 				mut dst := &kvs[kv_cursor]
 				dst.key = (u64(gid) << 32) | u64(k)
 				dst.target = mgid
@@ -1177,7 +1180,8 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			eid := edge_cursor
 			edge_cursor++
 			unsafe {
-				mut ep := env.child_edges.get(eid)
+				pg := &SlabPage[SymbolChildEdge](child_dir[int(eid >> slab_page_shift)])
+				mut ep := &pg.items[int(eid & slab_page_mask)]
 				ep.name_atom = k
 				ep.target = mgid
 				ep.next = 0
@@ -1185,22 +1189,23 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 				if is_export {
 					if p.first_export == 0 {
 						p.first_export = eid
-						p.last_export = eid
+					} else if !isnil(last_ep) {
+						last_ep.next = eid
 					} else {
-						mut tail := env.child_edges.get(p.last_export)
-						tail.next = eid
-						p.last_export = eid
+						env.child_edges.get(p.last_export).next = eid
 					}
+					p.last_export = eid
 				} else {
 					if p.first_member == 0 {
 						p.first_member = eid
-						p.last_member = eid
+					} else if !isnil(last_ep) {
+						last_ep.next = eid
 					} else {
-						mut tail := env.child_edges.get(p.last_member)
-						tail.next = eid
-						p.last_member = eid
+						env.child_edges.get(p.last_member).next = eid
 					}
+					p.last_member = eid
 				}
+				last_ep = ep
 				mut dst := &kvs[kv_cursor]
 				dst.key = (u64(gid) << 32) | u64(k)
 				dst.target = mgid
@@ -1219,7 +1224,8 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			eid := edge_cursor
 			edge_cursor++
 			unsafe {
-				mut ep := env.child_edges.get(eid)
+				pg := &SlabPage[SymbolChildEdge](child_dir[int(eid >> slab_page_shift)])
+				mut ep := &pg.items[int(eid & slab_page_mask)]
 				ep.name_atom = k
 				ep.target = mgid
 				ep.next = 0
@@ -1227,22 +1233,23 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 				if is_export {
 					if p.first_export == 0 {
 						p.first_export = eid
-						p.last_export = eid
+					} else if !isnil(last_ep) {
+						last_ep.next = eid
 					} else {
-						mut tail := env.child_edges.get(p.last_export)
-						tail.next = eid
-						p.last_export = eid
+						env.child_edges.get(p.last_export).next = eid
 					}
+					p.last_export = eid
 				} else {
 					if p.first_member == 0 {
 						p.first_member = eid
-						p.last_member = eid
+					} else if !isnil(last_ep) {
+						last_ep.next = eid
 					} else {
-						mut tail := env.child_edges.get(p.last_member)
-						tail.next = eid
-						p.last_member = eid
+						env.child_edges.get(p.last_member).next = eid
 					}
+					p.last_member = eid
 				}
+				last_ep = ep
 				mut dst := &kvs[kv_cursor]
 				dst.key = (u64(gid) << 32) | u64(k)
 				dst.target = mgid
@@ -1255,12 +1262,14 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 
 fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32, file_edge_start []u32, file_m_start []int, file_e_start []int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
+	batch := if n < 2048 { 8 } else { 32 }
+	child_dir := env.child_edges.dir_ptr
 	for {
-		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, 32)
+		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, u64(batch))
 		if int(old_f) >= n {
 			break
 		}
-		end_f := if int(old_f) + 32 > n { n } else { int(old_f) + 32 }
+		end_f := if int(old_f) + batch > n { n } else { int(old_f) + batch }
 		for f_idx in int(old_f) .. end_f {
 			bf := env.bound_files[f_idx]
 			sf := env.files[f_idx]
@@ -1323,11 +1332,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				}
 				if lsym.members != binder.nil_symbol_table_id {
 					edge_cursor, m_cursor = env.emit_parallel_edges(bf, lsym.members,
-						sym_base, gid, false, edge_cursor, m_cursor, mem_kvs)
+						sym_base, gid, false, edge_cursor, m_cursor, mem_kvs, child_dir)
 				}
 				if lsym.exports != binder.nil_symbol_table_id {
 					edge_cursor, e_cursor = env.emit_parallel_edges(bf, lsym.exports,
-						sym_base, gid, true, edge_cursor, e_cursor, exp_kvs)
+						sym_base, gid, true, edge_cursor, e_cursor, exp_kvs, child_dir)
 				}
 			}
 		}
