@@ -100,58 +100,11 @@ fn release_lib_baseline(b &CachedLibBaseline) {
 
 fn free_source_file_fields(mut sf ast.SourceFileData, overlay_text_ptrs &map[u64]bool) {
 	unsafe {
-		ls_ptr := sf.line_starts.data
-		lm_ptr := sf.line_map.line_starts.data
-		if sf.line_starts.cap > 0 && !isnil(ls_ptr) {
-			sf.line_starts.free()
-		}
-		if sf.line_map.line_starts.cap > 0 && !isnil(lm_ptr) && lm_ptr != ls_ptr {
-			sf.line_map.line_starts.free()
-		}
 		if sf.text.len > 0 && sf.text.is_lit == 0
 			&& (isnil(overlay_text_ptrs) || u64(sf.text.str) !in *overlay_text_ptrs) {
 			sf.text.free()
+			sf.text = ''
 		}
-		if sf.identifiers.cap > 0 {
-			sf.identifiers.free()
-		}
-		if sf.imports.cap > 0 {
-			sf.imports.free()
-		}
-		if sf.module_augmentations.cap > 0 {
-			sf.module_augmentations.free()
-		}
-		if sf.parse_diagnostics.cap > 0 {
-			sf.parse_diagnostics.free()
-		}
-		if sf.js_diagnostics.cap > 0 {
-			sf.js_diagnostics.free()
-		}
-		if sf.jsdoc_diagnostics.cap > 0 {
-			sf.jsdoc_diagnostics.free()
-		}
-		if sf.referenced_files.cap > 0 {
-			sf.referenced_files.free()
-		}
-		if sf.type_reference_directives.cap > 0 {
-			sf.type_reference_directives.free()
-		}
-		if sf.lib_directives.cap > 0 {
-			sf.lib_directives.free()
-		}
-		if sf.amd_dependencies.cap > 0 {
-			sf.amd_dependencies.free()
-		}
-		if sf.ambient_module_names.cap > 0 {
-			sf.ambient_module_names.free()
-		}
-		if sf.comment_directives.cap > 0 {
-			sf.comment_directives.free()
-		}
-		if sf.pragmas.cap > 0 {
-			sf.pragmas.free()
-		}
-		sf.jsdoc_cache.free()
 	}
 }
 
@@ -1004,6 +957,7 @@ fn combine_lib_baseline_and_user_program(base &CachedLibBaseline, mut user_prog 
 		options:                 opts.clone()
 		fsys:                    user_prog.fsys
 		dir_cache:               user_prog.dir_cache
+		owns_dir_cache:          user_prog.owns_dir_cache
 		atoms:                   base.atoms
 		owns_atoms:              false
 		resolver:                user_prog.resolver
