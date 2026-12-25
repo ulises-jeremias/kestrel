@@ -1032,3 +1032,55 @@ fn test_swisstable_flat_map_and_swiss_u64() {
 	sm.set(0xffff_ffff_ffff_ffff, 77)
 	assert sm.get_or_default(0xffff_ffff_ffff_ffff, 0) == 77
 }
+
+fn test_node_slab_pool_fields_slot_counts_and_allocator_ctl() {
+	// Exercise alloc_node_fields across slot counts 0..14 (inline zeroing + cold fallback)
+	mut np := new_node_slab_pool(32)
+	defer {
+		np.free()
+	}
+	assert np.words.cap == 64
+	mut ids := []NodeId{cap: 64}
+	for round in 0 .. 4 {
+		for sc in 0 .. 15 {
+			uid := u32(round * 15 + sc + 1)
+			nid := np.alloc_node_fields(u16(100 + sc), u8(sc + 1), u8(3), u32(0x10 + sc),
+				nil_node_id, i32(sc * 2), i32(sc * 2 + 1), uid, sc)
+			ids << nid
+			for s in 0 .. sc {
+				assert np.get_slot(nid, s) == 0
+			}
+			if sc > 0 {
+				np.set_slot(nid, sc - 1, uid * 11)
+			}
+		}
+	}
+	assert np.count == 60
+	for idx, nid in ids {
+		sc := idx % 15
+		uid := u32(idx + 1)
+		h := np.get_header(nid)
+		assert h.kind == u16(100 + sc)
+		assert h.class == u8(sc + 1)
+		assert h.bits == 3
+		assert h.flags == u32(0x10 + sc)
+		assert h.pos == i32(sc * 2)
+		assert h.end == i32(sc * 2 + 1)
+		assert h.id == uid
+		if sc > 0 {
+			assert np.get_slot(nid, sc - 1) == uid * 11
+		}
+	}
+	// Verify reset() re-zeros nil header and subsequent alloc_node_fields clears slots
+	np.reset()
+	assert np.count == 0
+	assert np.kind(nil_node_id) == 0
+	re_id := np.alloc_node_fields(77, 1, 0, 0, nil_node_id, 0, 1, 1, 9)
+	for s in 0 .. 9 {
+		assert np.get_slot(re_id, s) == 0
+	}
+
+	// Safe no-op without jemalloc, succeeds with jemalloc loaded
+	_ = configure_allocator_decay(50, 0)
+	_ = purge_allocator_pages()
+}

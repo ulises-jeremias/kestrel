@@ -76,15 +76,15 @@ fn test_ast_tree_slot_layout_and_typed_views() {
 
 	// Freeze enforces immutability
 	mut sf := SourceFileData{
-		file_id: mem.FileId(1)
-		file_name: 'test.ts'
-		path: 'test.ts'
-		text: 'function foo(x: number): number { return x; }'
-		line_map: diag.new_line_map('function foo(x: number): number { return x; }')
-		root: sf_node
-		script_kind: .ts
+		file_id:          mem.FileId(1)
+		file_name:        'test.ts'
+		path:             'test.ts'
+		text:             'function foo(x: number): number { return x; }'
+		line_map:         diag.new_line_map('function foo(x: number): number { return x; }')
+		root:             sf_node
+		script_kind:      .ts
 		language_variant: .standard
-		tree: tree
+		tree:             tree
 	}
 	sf.freeze()
 	assert sf.is_frozen()
@@ -135,4 +135,47 @@ fn test_zero_alloc_list_and_row_helpers() {
 
 	tree.free()
 	atoms.free()
+}
+
+fn test_wave19_freeze_tight_shrink_list_copy_and_text_views() {
+	mut atoms := mem.new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+
+	// 1. Tree with oversized initial capacity & zero list nodes frees list_nodes cleanly on freeze()
+	mut t_empty_lists := new_ast_tree_sized(2048, 256, 256, 4, atoms)
+	mut f0 := new_node_factory(&t_empty_lists, true)
+	id0 := f0.new_identifier_str('customLongIdentifierName_wave19', 0, 31, nf_none)
+	assert t_empty_lists.identifier_text_view(id0) == 'customLongIdentifierName_wave19'
+	assert t_empty_lists.text_view_of(id0) == 'customLongIdentifierName_wave19'
+	assert t_empty_lists.text_of(id0) == 'customLongIdentifierName_wave19'
+	t_empty_lists.freeze()
+	assert t_empty_lists.pool.words.cap == t_empty_lists.pool.words.len
+	assert t_empty_lists.list_metas.cap <= t_empty_lists.list_metas.len + 4
+	assert t_empty_lists.list_nodes.cap == 0
+	assert t_empty_lists.list_len(mem.empty_node_list_id) == 0
+	assert t_empty_lists.list_at(mem.empty_node_list_id, 0) == mem.nil_node_id
+	assert t_empty_lists.list_slice(mem.empty_node_list_id).len == 0
+	t_empty_lists.free()
+
+	// 2. alloc_list_ptr parity across count 0..15 (inline copy <= 8 and memcpy > 8) + tight freeze
+	mut tree := new_ast_tree_sized(4096, 128, 512, 4, atoms)
+	mut f := new_node_factory(&tree, true)
+	mut tok_buf := [16]mem.NodeId{}
+	for i in 0 .. 16 {
+		tok_buf[i] = f.new_identifier_str('tok_${i}', i32(i * 6), i32(i * 6 + 5), nf_none)
+	}
+	for cnt in 0 .. 16 {
+		lid := f.new_node_list_ptr(&tok_buf[0], cnt, 0, i32(cnt * 6))
+		assert tree.list_len(lid) == cnt
+		for j in 0 .. cnt {
+			assert tree.list_at(lid, j) == tok_buf[j]
+		}
+	}
+	tree.freeze()
+	assert tree.pool.words.cap == tree.pool.words.len
+	assert tree.list_metas.cap == tree.list_metas.len
+	assert tree.list_nodes.cap == tree.list_nodes.len
+	tree.free()
 }

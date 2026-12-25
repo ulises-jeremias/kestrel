@@ -57,8 +57,8 @@ pub fn new_ast_tree(initial_words int, atoms &mem.AtomTable) AstTree {
 }
 
 pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nodes int, initial_texts int, atoms &mem.AtomTable) AstTree {
-	cap_metas := if initial_lists < 16 { 16 } else { initial_lists }
-	cap_nodes := if initial_list_nodes < 32 { 32 } else { initial_list_nodes }
+	cap_metas := if initial_lists < 8 { 8 } else { initial_lists }
+	cap_nodes := if initial_list_nodes < 16 { 16 } else { initial_list_nodes }
 	_ = initial_texts
 	metas_ptr := unsafe {
 		&NodeListMeta(mem.alloc_noscan_raw(uint(cap_metas) * uint(sizeof(NodeListMeta))))
@@ -99,8 +99,7 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 pub fn (mut t AstTree) freeze() {
 	t.frozen = true
 	if t.pool.unmanaged && t.pool.words.data != unsafe { nil }
-		&& t.pool.words.cap > t.pool.words.len + 256
-		&& t.pool.words.len * 13 < t.pool.words.cap * 12 {
+		&& t.pool.words.cap > t.pool.words.len + 16 {
 		mut a := unsafe { &array(&t.pool.words) }
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
 		next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
@@ -110,8 +109,7 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.unmanaged_lists {
-		if t.list_metas.cap > t.list_metas.len + 64
-			&& t.list_metas.len * 13 < t.list_metas.cap * 12 && t.list_metas.data != unsafe { nil } {
+		if t.list_metas.cap > t.list_metas.len + 4 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
 			next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
@@ -120,14 +118,18 @@ pub fn (mut t AstTree) freeze() {
 				am.cap = if am.len > 0 { am.len } else { 1 }
 			}
 		}
-		if t.list_nodes.cap > t.list_nodes.len + 128
-			&& t.list_nodes.len * 13 < t.list_nodes.cap * 12 && t.list_nodes.data != unsafe { nil } {
+		if t.list_nodes.data != unsafe { nil } {
 			mut an := unsafe { &array(&t.list_nodes) }
-			keep_n := if an.len > 0 { uint(an.len) } else { uint(1) }
-			next_n := unsafe { C.realloc(an.data, keep_n * sizeof(mem.NodeId)) }
-			if next_n != unsafe { nil } {
-				an.data = next_n
-				an.cap = if an.len > 0 { an.len } else { 1 }
+			if t.list_nodes.len == 0 {
+				mem.free_noscan(an.data)
+				an.data = unsafe { nil }
+				an.cap = 0
+			} else if t.list_nodes.cap > t.list_nodes.len + 8 {
+				next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
+				if next_n != unsafe { nil } {
+					an.data = next_n
+					an.cap = an.len
+				}
 			}
 		}
 	}
@@ -145,6 +147,19 @@ fn (t &AstTree) ensure_mutable() {
 	}
 }
 
+@[noinline]
+fn (mut t AstTree) grow_list_metas_cold() {
+	mut a := unsafe { &array(&t.list_metas) }
+	new_cap := if a.cap < 16 { 16 } else { a.cap * 2 }
+	new_bytes := uint(new_cap) * sizeof(NodeListMeta)
+	next := unsafe { C.realloc(a.data, new_bytes) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('AstTree: out of memory growing list_metas')
+	}
+	a.data = next
+	a.cap = new_cap
+}
+
 @[inline]
 fn (mut t AstTree) push_list_meta(meta NodeListMeta) mem.NodeListId {
 	id := mem.NodeListId(t.list_metas.len)
@@ -154,14 +169,7 @@ fn (mut t AstTree) push_list_meta(meta NodeListMeta) mem.NodeListId {
 	}
 	mut a := unsafe { &array(&t.list_metas) }
 	if _unlikely_(a.len >= a.cap) {
-		new_cap := if a.cap < 16 { 16 } else { a.cap * 2 }
-		new_bytes := uint(new_cap) * sizeof(NodeListMeta)
-		next := unsafe { C.realloc(a.data, new_bytes) }
-		if _unlikely_(next == unsafe { nil }) {
-			panic('AstTree: out of memory growing list_metas')
-		}
-		a.data = next
-		a.cap = new_cap
+		t.grow_list_metas_cold()
 	}
 	unsafe {
 		mut p := &NodeListMeta(a.data)
@@ -171,13 +179,10 @@ fn (mut t AstTree) push_list_meta(meta NodeListMeta) mem.NodeListId {
 	return id
 }
 
-@[inline]
-fn (mut t AstTree) ensure_list_nodes_cap(need int) {
+@[noinline]
+fn (mut t AstTree) grow_list_nodes_cold(need int) {
 	mut a := unsafe { &array(&t.list_nodes) }
-	if _likely_(need <= a.cap) {
-		return
-	}
-	mut new_cap := if a.cap < 32 { 32 } else { a.cap * 2 }
+	mut new_cap := if a.cap < 16 { 16 } else { a.cap * 2 }
 	for new_cap < need {
 		new_cap *= 2
 	}
@@ -188,6 +193,14 @@ fn (mut t AstTree) ensure_list_nodes_cap(need int) {
 	}
 	a.data = next
 	a.cap = new_cap
+}
+
+@[inline]
+fn (mut t AstTree) ensure_list_nodes_cap(need int) {
+	a := unsafe { &array(&t.list_nodes) }
+	if _unlikely_(need > a.cap) {
+		t.grow_list_nodes_cold(need)
+	}
 }
 
 @[inline]
@@ -219,8 +232,36 @@ fn (mut t AstTree) push_list_nodes_ptr(nodes &mem.NodeId, count int) u32 {
 	t.ensure_list_nodes_cap(int(start) + count)
 	mut a := unsafe { &array(&t.list_nodes) }
 	unsafe {
-		dst := &mem.NodeId(a.data) + a.len
-		C.memcpy(dst, nodes, uint(count) * sizeof(mem.NodeId))
+		mut dst := &mem.NodeId(a.data) + a.len
+		if count <= 8 {
+			match count {
+				1 {
+					dst[0] = nodes[0]
+				}
+				2 {
+					dst[0] = nodes[0]
+					dst[1] = nodes[1]
+				}
+				3 {
+					dst[0] = nodes[0]
+					dst[1] = nodes[1]
+					dst[2] = nodes[2]
+				}
+				4 {
+					dst[0] = nodes[0]
+					dst[1] = nodes[1]
+					dst[2] = nodes[2]
+					dst[3] = nodes[3]
+				}
+				else {
+					for i in 0 .. count {
+						dst[i] = nodes[i]
+					}
+				}
+			}
+		} else {
+			C.memcpy(dst, nodes, uint(count) * sizeof(mem.NodeId))
+		}
 	}
 	a.len += count
 	return start
@@ -228,41 +269,25 @@ fn (mut t AstTree) push_list_nodes_ptr(nodes &mem.NodeId, count int) u32 {
 
 // ── Allocation (parse / emit factory only) ────────────────────────────────────
 
-@[direct_array_access]
+@[direct_array_access; inline]
 pub fn (mut t AstTree) alloc_node(kind SyntaxKind, bits u8, flags NodeFlags, pos i32, end i32) mem.NodeId {
 	t.ensure_mutable()
 	cls := kind_to_class[int(kind)]
 	scount := int(class_slots[cls])
 	nid := t.next_id
 	t.next_id++
-	return t.pool.alloc_node(mem.NodeHeader{
-		kind:   u16(kind)
-		class:  cls
-		bits:   bits
-		flags:  flags
-		parent: mem.nil_node_id
-		pos:    pos
-		end:    end
-		id:     nid
-	}, scount)
+	return t.pool.alloc_node_fields(u16(kind), cls, bits, flags, mem.nil_node_id, pos, end,
+		nid, scount)
 }
 
-@[direct_array_access]
+@[direct_array_access; inline]
 pub fn (mut t AstTree) alloc_node_with_class(kind SyntaxKind, cls u8, bits u8, flags NodeFlags, pos i32, end i32) mem.NodeId {
 	t.ensure_mutable()
 	scount := int(class_slots[cls])
 	nid := t.next_id
 	t.next_id++
-	return t.pool.alloc_node(mem.NodeHeader{
-		kind:   u16(kind)
-		class:  cls
-		bits:   bits
-		flags:  flags
-		parent: mem.nil_node_id
-		pos:    pos
-		end:    end
-		id:     nid
-	}, scount)
+	return t.pool.alloc_node_fields(u16(kind), cls, bits, flags, mem.nil_node_id, pos, end,
+		nid, scount)
 }
 
 @[direct_array_access]
@@ -318,6 +343,9 @@ pub fn (mut t AstTree) alloc_list_ptr(nodes &mem.NodeId, count int, pos i32, end
 	t.ensure_mutable()
 	if count <= 0 {
 		return t.alloc_empty_list(pos, end, mod_flags)
+	}
+	if count == 1 {
+		return t.alloc_list_1(unsafe { nodes[0] }, pos, end, mod_flags)
 	}
 	start := t.push_list_nodes_ptr(nodes, count)
 	return t.push_list_meta(NodeListMeta{
@@ -656,14 +684,19 @@ pub fn (t &AstTree) identifier_atom(id mem.NodeId) mem.AtomId {
 	return mem.AtomId(t.get_field_row(id, &slot_text))
 }
 
+// identifier_text_view returns a zero-copy string view of an identifier's atom text.
 @[direct_array_access; inline]
-pub fn (t &AstTree) identifier_text(id mem.NodeId) string {
+pub fn (t &AstTree) identifier_text_view(id mem.NodeId) string {
 	atom := t.identifier_atom(id)
 	if atom == mem.empty_atom_id {
 		return ''
 	}
-	mut a := unsafe { t.atoms }
-	return a.text(atom)
+	return unsafe { t.atoms }.text_view(atom)
+}
+
+@[direct_array_access; inline]
+pub fn (t &AstTree) identifier_text(id mem.NodeId) string {
+	return t.identifier_text_view(id)
 }
 
 @[direct_array_access; inline]
@@ -684,19 +717,25 @@ pub fn (t &AstTree) template_raw_text(id mem.NodeId) string {
 	return t.text_by_idx(idx)
 }
 
-@[direct_array_access]
-pub fn (t &AstTree) text_of(id mem.NodeId) string {
+// text_view_of returns a zero-copy view of a node's identifier, literal, or token text.
+@[direct_array_access; inline]
+pub fn (t &AstTree) text_view_of(id mem.NodeId) string {
 	if id == mem.nil_node_id {
 		return ''
 	}
 	k := t.kind(id)
 	if k == .identifier || k == .private_identifier {
-		return t.identifier_text(id)
+		return t.identifier_text_view(id)
 	}
 	if is_literal_kind(k) || is_template_token_kind(k) {
 		return t.literal_text(id)
 	}
 	return token_to_string(k)
+}
+
+@[direct_array_access]
+pub fn (t &AstTree) text_of(id mem.NodeId) string {
+	return t.text_view_of(id)
 }
 
 // ── Common polymorphic slot helpers ───────────────────────────────────────────

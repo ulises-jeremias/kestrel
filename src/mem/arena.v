@@ -737,11 +737,134 @@ pub mut:
 	unmanaged bool
 }
 
+@[inline]
+fn make_raw_node_words(cap int) []u32 {
+	c := if cap < 64 { 64 } else { cap }
+	ptr := unsafe { &u32(alloc_noscan_raw(uint(c) * 4)) }
+	unsafe {
+		ptr[0] = 0
+		ptr[1] = 0
+		ptr[2] = 0
+		ptr[3] = 0
+		ptr[4] = 0
+		ptr[5] = 0
+	}
+	return unsafe {
+		array{
+			data:         ptr
+			len:          node_header_words
+			cap:          c
+			element_size: 4
+			flags:        .noscan_data
+		}
+	}
+}
+
+@[noinline]
+fn zero_node_slots_cold(wp &u32, slot_count int) {
+	if slot_count > 0 {
+		unsafe {
+			C.memset(&wp[6], 0, uint(slot_count) * 4)
+		}
+	}
+}
+
+@[inline]
+fn zero_node_slots_inline(wp &u32, slot_count int) {
+	match slot_count {
+		0 {}
+		1 {
+			unsafe {
+				wp[6] = 0
+			}
+		}
+		2 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+			}
+		}
+		3 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+			}
+		}
+		4 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+				wp[9] = 0
+			}
+		}
+		5 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+				wp[9] = 0
+				wp[10] = 0
+			}
+		}
+		6 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+				wp[9] = 0
+				wp[10] = 0
+				wp[11] = 0
+			}
+		}
+		7 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+				wp[9] = 0
+				wp[10] = 0
+				wp[11] = 0
+				wp[12] = 0
+			}
+		}
+		8 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+				wp[9] = 0
+				wp[10] = 0
+				wp[11] = 0
+				wp[12] = 0
+				wp[13] = 0
+			}
+		}
+		9 {
+			unsafe {
+				wp[6] = 0
+				wp[7] = 0
+				wp[8] = 0
+				wp[9] = 0
+				wp[10] = 0
+				wp[11] = 0
+				wp[12] = 0
+				wp[13] = 0
+				wp[14] = 0
+			}
+		}
+		else {
+			zero_node_slots_cold(wp, slot_count)
+		}
+	}
+}
+
 // new_node_slab_pool allocates an unmanaged C-heap NodeSlabPool.
 @[must_use]
 pub fn new_node_slab_pool(initial_words int) NodeSlabPool {
-	cap := if initial_words < 256 { 256 } else { initial_words }
-	words := make_unmanaged_array[u32](cap, node_header_words)
+	cap := if initial_words < 64 { 64 } else { initial_words }
+	words := make_raw_node_words(cap)
 	return NodeSlabPool{
 		words:     words
 		count:     0
@@ -749,26 +872,36 @@ pub fn new_node_slab_pool(initial_words int) NodeSlabPool {
 	}
 }
 
-// alloc_node reserves a header and zeroed `slot_count` words and returns its NodeId.
-@[direct_array_access]
-pub fn (mut p NodeSlabPool) alloc_node(h NodeHeader, slot_count int) NodeId {
+@[direct_array_access; noinline]
+fn (mut p NodeSlabPool) alloc_node_slow(kind u16, class u8, bits u8, flags u32, parent NodeId, pos i32, end i32, node_id u32, slot_count int) NodeId {
+	total := node_header_words + slot_count
 	if p.words.data == unsafe { nil } {
-		p.words = make_unmanaged_array[u32](256, node_header_words)
+		p.words = make_raw_node_words(if total + node_header_words > 256 {
+			total + node_header_words
+		} else {
+			256
+		})
 		p.unmanaged = true
 	}
-	id := NodeId(p.words.len)
-	total := node_header_words + slot_count
 	old_len := p.words.len
 	need := old_len + total
 	if p.unmanaged {
-		if _unlikely_(need > p.words.cap) {
-			grow_unmanaged_array(mut p.words, need + (need >> 1))
+		if need > p.words.cap {
+			mut new_cap := if p.words.cap < 64 { 64 } else { p.words.cap * 2 }
+			if new_cap < need {
+				new_cap = need + (need >> 1)
+			}
+			next := unsafe { C.realloc(p.words.data, uint(new_cap) * 4) }
+			if _unlikely_(next == unsafe { nil }) {
+				panic('NodeSlabPool: out of memory')
+			}
+			unsafe {
+				p.words.data = next
+				p.words.cap = new_cap
+			}
 		}
 		unsafe {
 			p.words.len = need
-			if slot_count > 0 {
-				C.memset(&p.words[old_len + node_header_words], 0, uint(slot_count) * 4)
-			}
 		}
 	} else {
 		if need > p.words.cap {
@@ -791,15 +924,53 @@ pub fn (mut p NodeSlabPool) alloc_node(h NodeHeader, slot_count int) NodeId {
 			p.words.grow_len(total)
 		}
 	}
-	w0 := u32(h.kind) | (u32(h.class) << 16) | (u32(h.bits) << 24)
-	p.words[old_len] = w0
-	p.words[old_len + 1] = h.flags
-	p.words[old_len + 2] = u32(h.parent)
-	p.words[old_len + 3] = u32(h.pos)
-	p.words[old_len + 4] = u32(h.end)
-	p.words[old_len + 5] = h.id
+	wp := unsafe { &u32(p.words.data) + old_len }
+	w0 := u32(kind) | (u32(class) << 16) | (u32(bits) << 24)
+	unsafe {
+		wp[0] = w0
+		wp[1] = flags
+		wp[2] = u32(parent)
+		wp[3] = u32(pos)
+		wp[4] = u32(end)
+		wp[5] = node_id
+	}
+	zero_node_slots_inline(wp, slot_count)
 	p.count++
-	return id
+	return NodeId(old_len)
+}
+
+// alloc_node_fields reserves a header and zeroed `slot_count` words without copying a NodeHeader struct.
+@[direct_array_access; inline]
+pub fn (mut p NodeSlabPool) alloc_node_fields(kind u16, class u8, bits u8, flags u32, parent NodeId, pos i32, end i32, node_id u32, slot_count int) NodeId {
+	old_len := p.words.len
+	total := node_header_words + slot_count
+	need := old_len + total
+	if _unlikely_(!p.unmanaged || p.words.data == unsafe { nil } || need > p.words.cap) {
+		return p.alloc_node_slow(kind, class, bits, flags, parent, pos, end, node_id, slot_count)
+	}
+	unsafe {
+		p.words.len = need
+	}
+	wp := unsafe { &u32(p.words.data) + old_len }
+	w0 := u32(kind) | (u32(class) << 16) | (u32(bits) << 24)
+	unsafe {
+		wp[0] = w0
+		wp[1] = flags
+		wp[2] = u32(parent)
+		wp[3] = u32(pos)
+		wp[4] = u32(end)
+		wp[5] = node_id
+	}
+	zero_node_slots_inline(wp, slot_count)
+	p.count++
+	return NodeId(old_len)
+}
+
+// alloc_node reserves a header and zeroed `slot_count` words and returns its NodeId.
+@[direct_array_access; inline]
+pub fn (mut p NodeSlabPool) alloc_node(h NodeHeader, slot_count int) NodeId {
+	return p.alloc_node_fields(h.kind, h.class, h.bits, h.flags, h.parent, h.pos, h.end, h.id,
+		slot_count)
 }
 
 // get_header reads the NodeHeader stored at `id`.
