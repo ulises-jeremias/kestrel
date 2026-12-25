@@ -815,18 +815,31 @@ fn (mut env ProgramEnv) merge_all_files() {
 			mut f_kv_members := 0
 			mut f_kv_exports := 0
 			sym_n := bf.symbols.items.len
+			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
+			bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
+			bf_tlen := bf.symbol_tables.tables.len
 			for s_i in 1 .. sym_n {
-				ls := unsafe { &bf.symbols.items[s_i] }
+				ls := unsafe { &bf_syms[s_i] }
 				f_decls += int(ls.decl_len)
-				if ls.members != binder.nil_symbol_table_id {
-					ml := bf.symbol_tables.len(ls.members)
+				if ls.members != binder.nil_symbol_table_id && int(ls.members) < bf_tlen {
+					mtbl := unsafe { &bf_tables[ls.members] }
+					ml := if mtbl.use_small {
+						int(mtbl.small_len)
+					} else {
+						bf.symbol_tables.len(ls.members)
+					}
 					f_members += ml
 					if ml > 6 {
 						f_kv_members += ml - 6
 					}
 				}
-				if ls.exports != binder.nil_symbol_table_id {
-					el := bf.symbol_tables.len(ls.exports)
+				if ls.exports != binder.nil_symbol_table_id && int(ls.exports) < bf_tlen {
+					etbl := unsafe { &bf_tables[ls.exports] }
+					el := if etbl.use_small {
+						int(etbl.small_len)
+					} else {
+						bf.symbol_tables.len(ls.exports)
+					}
 					f_exports += el
 					if el > 6 {
 						f_kv_exports += el - 6
@@ -1242,8 +1255,14 @@ fn (mut env ProgramEnv) merge_all_files() {
 	env.last_exports = []
 }
 
+struct EdgePageCursor {
+mut:
+	p_idx int                        = -1
+	pg    &SlabPage[SymbolChildEdge] = unsafe { nil }
+}
+
 @[direct_array_access]
-fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr) (u32, int) {
+fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr, mut cur EdgePageCursor) (u32, int) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
 	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
@@ -1253,8 +1272,8 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 	mut first_e := u32(0)
 	mut last_e := u32(0)
 	mut last_ep := unsafe { &SymbolChildEdge(nil) }
-	mut cur_p_idx := -1
-	mut cur_pg := unsafe { &SlabPage[SymbolChildEdge](nil) }
+	mut cur_p_idx := cur.p_idx
+	mut cur_pg := cur.pg
 	mut edge_idx := 0
 	if tbl.use_small {
 		n := int(tbl.small_len)
@@ -1370,6 +1389,8 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			}
 		}
 	}
+	cur.p_idx = cur_p_idx
+	cur.pg = cur_pg
 	if first_e != 0 {
 		unsafe {
 			mut sym := &env.symbols[gid]
@@ -1396,6 +1417,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 		32
 	}
 	child_dir := env.child_edges.dir_ptr
+	mut edge_cur := EdgePageCursor{}
 	for {
 		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, u64(batch))
 		if int(old_f) >= n {
@@ -1422,6 +1444,8 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 			has_chunk := !isnil(chunk_ptr)
 			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
 			bf_da := unsafe { &mem.NodeId(bf.decl_arena.data) }
+			bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
+			bf_tlen := bf.symbol_tables.tables.len
 			env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 			for s_i in 1 .. sym_n {
 				lsym_id := mem.SymbolId(s_i)
@@ -1472,15 +1496,23 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 						p.export_symbol = GlobalSymbolId(sym_base + u32(lsym.export_symbol))
 					}
 				}
-				if lsym.members != binder.nil_symbol_table_id
-					&& bf.symbol_tables.len(lsym.members) > 0 {
-					edge_cursor, m_cursor = env.emit_parallel_edges(bf, lsym.members,
-						sym_base, gid, false, edge_cursor, m_cursor, mem_kvs, child_dir)
+				if lsym.members != binder.nil_symbol_table_id && int(lsym.members) < bf_tlen {
+					mtbl := unsafe { &bf_tables[lsym.members] }
+					if (mtbl.use_small && mtbl.small_len > 0)
+						|| (!mtbl.use_small && bf.symbol_tables.len(lsym.members) > 0) {
+						edge_cursor, m_cursor = env.emit_parallel_edges(bf, lsym.members,
+							sym_base, gid, false, edge_cursor, m_cursor, mem_kvs,
+							child_dir, mut edge_cur)
+					}
 				}
-				if lsym.exports != binder.nil_symbol_table_id
-					&& bf.symbol_tables.len(lsym.exports) > 0 {
-					edge_cursor, e_cursor = env.emit_parallel_edges(bf, lsym.exports,
-						sym_base, gid, true, edge_cursor, e_cursor, exp_kvs, child_dir)
+				if lsym.exports != binder.nil_symbol_table_id && int(lsym.exports) < bf_tlen {
+					etbl := unsafe { &bf_tables[lsym.exports] }
+					if (etbl.use_small && etbl.small_len > 0)
+						|| (!etbl.use_small && bf.symbol_tables.len(lsym.exports) > 0) {
+						edge_cursor, e_cursor = env.emit_parallel_edges(bf, lsym.exports,
+							sym_base, gid, true, edge_cursor, e_cursor, exp_kvs,
+							child_dir, mut edge_cur)
+					}
 				}
 			}
 		}
