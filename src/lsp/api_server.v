@@ -257,16 +257,28 @@ pub fn (mut s ApiServer) dispatch(method string, params tsmod.JsonValue, raw_pay
 	}
 }
 
-fn (mut s ApiServer) resolve_snap_and_file(params tsmod.JsonValue) (&Snapshot, string, bool) {
+struct ApiResolvedSnap {
+mut:
+	snap      &Snapshot
+	file_name string
+}
+
+fn (mut s ApiServer) resolve_snap_and_file(params tsmod.JsonValue) ?ApiResolvedSnap {
 	file_name := extract_api_file_name(params, s.manager.current_dir)
 	if sv := params.get('snapshot') {
 		sid := u64(sv.num_val)
 		if snap := s.manager.get_snapshot(sid) {
-			return snap, file_name, true
+			return ApiResolvedSnap{
+				snap:      snap
+				file_name: file_name
+			}
 		}
-		return unsafe { nil }, file_name, false
+		return none
 	}
-	return s.manager.acquire_snapshot(file_name), file_name, true
+	return ApiResolvedSnap{
+		snap:      s.manager.acquire_snapshot(file_name)
+		file_name: file_name
+	}
 }
 
 fn extract_api_file_name(params tsmod.JsonValue, current_dir string) string {
@@ -471,10 +483,9 @@ fn (mut s ApiServer) handle_update_snapshot(params tsmod.JsonValue) (string, str
 }
 
 fn (mut s ApiServer) handle_project_info(method string, params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -497,10 +508,9 @@ fn (mut s ApiServer) handle_project_info(method string, params tsmod.JsonValue) 
 }
 
 fn (mut s ApiServer) handle_get_diagnostics(method string, params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -521,10 +531,9 @@ fn (mut s ApiServer) handle_get_diagnostics(method string, params tsmod.JsonValu
 	}
 	mut out := []string{cap: diags.len}
 	for d in diags {
-		sf := snap.source_file_by_id(d.file_id)
 		mut line := 0
 		mut ch := 0
-		if !isnil(sf) {
+		if sf := snap.source_file_by_id(d.file_id) {
 			lp := offset_to_lsp_pos(sf.text, &sf.line_map, int(d.start), s.manager.encoding)
 			line = lp.line
 			ch = lp.character
@@ -550,10 +559,9 @@ fn (mut s ApiServer) handle_get_diagnostics(method string, params tsmod.JsonValu
 }
 
 fn (mut s ApiServer) handle_get_symbol_at_position(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -591,10 +599,9 @@ fn (mut s ApiServer) handle_get_symbol_at_position(params tsmod.JsonValue) (stri
 }
 
 fn (mut s ApiServer) handle_get_type_at_position(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -628,10 +635,9 @@ fn (mut s ApiServer) handle_get_type_at_position(params tsmod.JsonValue) (string
 }
 
 fn (mut s ApiServer) handle_get_properties_of_type(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -663,10 +669,9 @@ fn (mut s ApiServer) handle_get_properties_of_type(params tsmod.JsonValue) (stri
 }
 
 fn (mut s ApiServer) handle_get_quick_info_at_position(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -676,10 +681,9 @@ fn (mut s ApiServer) handle_get_quick_info_at_position(params tsmod.JsonValue) (
 }
 
 fn (mut s ApiServer) handle_get_completions_at_position(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -690,10 +694,9 @@ fn (mut s ApiServer) handle_get_completions_at_position(params tsmod.JsonValue) 
 }
 
 fn (mut s ApiServer) handle_get_definition_at_position(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -704,10 +707,9 @@ fn (mut s ApiServer) handle_get_definition_at_position(params tsmod.JsonValue) (
 }
 
 fn (mut s ApiServer) handle_get_references_at_position(params tsmod.JsonValue) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}
@@ -718,10 +720,9 @@ fn (mut s ApiServer) handle_get_references_at_position(params tsmod.JsonValue) (
 }
 
 fn (mut s ApiServer) handle_emit_file(params tsmod.JsonValue, write_to_fs bool) (string, string) {
-	mut snap, file_name, ok := s.resolve_snap_and_file(params)
-	if !ok || isnil(snap) {
-		return '', 'snapshot not found'
-	}
+	resolved := s.resolve_snap_and_file(params) or { return '', 'snapshot not found' }
+	mut snap := resolved.snap
+	file_name := resolved.file_name
 	defer {
 		s.manager.release_snapshot(snap.id)
 	}

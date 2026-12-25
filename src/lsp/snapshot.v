@@ -31,7 +31,7 @@ pub mut:
 	checked_files     map[int]bool
 	file_diags        map[mem.FileId][]diag.Diagnostic
 	overlay_text_ptrs map[u64]bool
-	lib_base          &CachedLibBaseline  = unsafe { nil }
+	lib_base          &CachedLibBaseline = unsafe { nil }
 	lib_count         int
 	mu                sync.Mutex
 	ref_count         int = 1
@@ -173,11 +173,15 @@ pub fn (s &Snapshot) file_index(path string) int {
 	return -1
 }
 
-pub fn (s &Snapshot) source_file_by_id(fid mem.FileId) &ast.SourceFileData {
+pub fn (s &Snapshot) source_file_by_id(fid mem.FileId) ?&ast.SourceFileData {
 	if s.freed || isnil(s.env) {
-		return unsafe { nil }
+		return none
 	}
-	return s.env.source_file(fid)
+	sf := s.env.source_file(fid)
+	if isnil(sf) {
+		return none
+	}
+	return sf
 }
 
 pub fn (mut s Snapshot) ensure_file_checked(file_idx int) []diag.Diagnostic {
@@ -378,23 +382,23 @@ pub fn (mut s Snapshot) free() {
 
 pub struct SnapshotManager {
 pub mut:
-	base_fs           fs.VFS
-	overlay           &fs.OverlayFS
-	lib_cache         &program.LibSnapshotStore
-	current_dir       string
-	lib_dir           string
-	encoding          PositionEncoding = .utf16
-	hover_format      HoverFormat      = .plaintext
-	open_docs         map[string]OpenDocument // canonical path -> OpenDocument
-	open_configs      []string                // explicit project config paths (tsconfig.json)
-	default_options   tsmod.CompilerOptions
-	has_default_opts  bool
-	active            &Snapshot          = unsafe { nil }
-	lib_baseline      &CachedLibBaseline = unsafe { nil }
-	snapshots         map[u64]&Snapshot
-	next_snapshot_id  u64 = 1
-	mu                sync.Mutex
-	cancel            &mem.CancelToken
+	base_fs          fs.VFS
+	overlay          &fs.OverlayFS
+	lib_cache        &program.LibSnapshotStore
+	current_dir      string
+	lib_dir          string
+	encoding         PositionEncoding = .utf16
+	hover_format     HoverFormat      = .plaintext
+	open_docs        map[string]OpenDocument // canonical path -> OpenDocument
+	open_configs     []string                // explicit project config paths (tsconfig.json)
+	default_options  tsmod.CompilerOptions
+	has_default_opts bool
+	active           &Snapshot          = unsafe { nil }
+	lib_baseline     &CachedLibBaseline = unsafe { nil }
+	snapshots        map[u64]&Snapshot
+	next_snapshot_id u64 = 1
+	mu               sync.Mutex
+	cancel           &mem.CancelToken
 }
 
 pub fn new_snapshot_manager(base_fs fs.VFS, current_dir string, lib_dir string) &SnapshotManager {
@@ -405,12 +409,12 @@ pub fn new_snapshot_manager(base_fs fs.VFS, current_dir string, lib_dir string) 
 	}
 	overlay := fs.new_overlay_fs(base_fs, cur)
 	return &SnapshotManager{
-		base_fs: base_fs
-		overlay: overlay
-		lib_cache: program.new_lib_snapshot_store('')
+		base_fs:     base_fs
+		overlay:     overlay
+		lib_cache:   program.new_lib_snapshot_store('')
 		current_dir: cur
-		lib_dir: lib_dir
-		cancel: mem.new_cancel_token()
+		lib_dir:     lib_dir
+		cancel:      mem.new_cancel_token()
 	}
 }
 
@@ -439,11 +443,11 @@ pub fn (mut m SnapshotManager) open_document(uri string, language_id string, ver
 	key := m.canon(path)
 	m.mu.lock()
 	m.open_docs[key] = OpenDocument{
-		uri: uri
-		path: path
+		uri:         uri
+		path:        path
 		language_id: language_id
-		version: version
-		text: text
+		version:     version
+		text:        text
 	}
 	m.overlay.set_overlay(path, text, version)
 	m.invalidate_active_locked()
@@ -465,11 +469,11 @@ pub fn (mut m SnapshotManager) change_document(uri string, version i32, changes 
 	}
 	new_text := apply_content_changes(prev_text, changes, m.encoding)
 	m.open_docs[key] = OpenDocument{
-		uri: uri
-		path: path
+		uri:         uri
+		path:        path
 		language_id: lang_id
-		version: version
-		text: new_text
+		version:     version
+		text:        new_text
 	}
 	m.overlay.set_overlay(path, new_text, version)
 	m.invalidate_active_locked()
@@ -663,10 +667,10 @@ fn (mut m SnapshotManager) build_snapshot_locked(hint_path string) &Snapshot {
 		m.default_options.clone()
 	} else {
 		tsmod.CompilerOptions{
-			strict: .ts_true
-			target: .es2022
-			module: .esnext
-			no_emit: .ts_true
+			strict:         .ts_true
+			target:         .es2022
+			module:         .esnext
+			no_emit:        .ts_true
 			skip_lib_check: .ts_true
 		}
 	}
@@ -733,14 +737,14 @@ fn (mut m SnapshotManager) build_snapshot_locked(hint_path string) &Snapshot {
 			atoms: base.atoms
 		}
 		mut user_prog := program.create_program(program.ProgramOptions{
-			root_names: roots
-			options: user_opts
-			fsys: fsys
+			root_names:  roots
+			options:     user_opts
+			fsys:        fsys
 			current_dir: m.current_dir
-			lib_dir: m.lib_dir
-			lib_cache: m.lib_cache
-			file_cache: tmp_fc
-			cancel: m.cancel
+			lib_dir:     m.lib_dir
+			lib_cache:   m.lib_cache
+			file_cache:  tmp_fc
+			cancel:      m.cancel
 		})
 		tmp_fc.files.clear()
 		unsafe {
@@ -772,13 +776,13 @@ fn (mut m SnapshotManager) build_snapshot_locked(hint_path string) &Snapshot {
 
 	if isnil(prog) {
 		mut full_prog := program.create_program(program.ProgramOptions{
-			root_names: roots
-			options: opts
-			fsys: fsys
+			root_names:  roots
+			options:     opts
+			fsys:        fsys
 			current_dir: m.current_dir
-			lib_dir: m.lib_dir
-			lib_cache: m.lib_cache
-			cancel: m.cancel
+			lib_dir:     m.lib_dir
+			lib_cache:   m.lib_cache
+			cancel:      m.cancel
 		})
 		prog = full_prog
 		if lib_key != '' && full_prog.owns_atoms {
@@ -802,15 +806,15 @@ fn (mut m SnapshotManager) build_snapshot_locked(hint_path string) &Snapshot {
 	sid := m.next_snapshot_id
 	m.next_snapshot_id++
 	return &Snapshot{
-		id: sid
-		current_dir: m.current_dir
-		prog: prog
-		env: env
-		chk: chk
+		id:                sid
+		current_dir:       m.current_dir
+		prog:              prog
+		env:               env
+		chk:               chk
 		overlay_text_ptrs: overlay_ptrs
-		lib_base: snap_lib_base
-		lib_count: snap_lib_count
-		ref_count: 1
+		lib_base:          snap_lib_base
+		lib_count:         snap_lib_count
+		ref_count:         1
 	}
 }
 
@@ -915,16 +919,16 @@ fn try_extract_lib_baseline(mut prog program.Program, key string, overlay_text_p
 	}
 	prog.owns_atoms = false
 	return &CachedLibBaseline{
-		key: key
-		lib_dir: prog.lib_dir
-		atoms: prog.atoms
-		files: lib_files
-		bound_files: lib_bfs
+		key:          key
+		lib_dir:      prog.lib_dir
+		atoms:        prog.atoms
+		files:        lib_files
+		bound_files:  lib_bfs
 		file_by_path: lib_by_path
-		default_ids: lib_def_ids
+		default_ids:  lib_def_ids
 		implied_fmts: lib_imp_fmts
 		resolved_imp: lib_res_imp
-		ref_count: 1
+		ref_count:    1
 	}
 }
 
@@ -995,31 +999,31 @@ fn combine_lib_baseline_and_user_program(base &CachedLibBaseline, mut user_prog 
 		}
 	}
 	mut combined := &program.Program{
-		current_dir: user_prog.current_dir
-		lib_dir: base.lib_dir
-		options: opts.clone()
-		fsys: user_prog.fsys
-		dir_cache: user_prog.dir_cache
-		atoms: base.atoms
-		owns_atoms: false
-		resolver: user_prog.resolver
-		lib_cache: user_prog.lib_cache
-		cancel: user_prog.cancel
-		files: files
-		bound_files: bfs
-		file_by_path: file_by_path
-		resolved_imports: res_imp
-		config_diagnostics: user_prog.config_diagnostics.clone()
-		program_diagnostics: pdiags
-		stats: user_prog.stats
-		common_source_dir: user_prog.common_source_dir
-		default_lib_files: def_ids
-		root_file_ids: root_ids
-		file_implied_formats: imp_fmts
-		file_deps: fdeps
-		has_option_errors: user_prog.has_option_errors
+		current_dir:             user_prog.current_dir
+		lib_dir:                 base.lib_dir
+		options:                 opts.clone()
+		fsys:                    user_prog.fsys
+		dir_cache:               user_prog.dir_cache
+		atoms:                   base.atoms
+		owns_atoms:              false
+		resolver:                user_prog.resolver
+		lib_cache:               user_prog.lib_cache
+		cancel:                  user_prog.cancel
+		files:                   files
+		bound_files:             bfs
+		file_by_path:            file_by_path
+		resolved_imports:        res_imp
+		config_diagnostics:      user_prog.config_diagnostics.clone()
+		program_diagnostics:     pdiags
+		stats:                   user_prog.stats
+		common_source_dir:       user_prog.common_source_dir
+		default_lib_files:       def_ids
+		root_file_ids:           root_ids
+		file_implied_formats:    imp_fmts
+		file_deps:               fdeps
+		has_option_errors:       user_prog.has_option_errors
 		ignore_incremental_skip: user_prog.ignore_incremental_skip
-		file_hashes: user_prog.file_hashes.clone()
+		file_hashes:             user_prog.file_hashes.clone()
 	}
 	unsafe {
 		user_prog.file_by_path.free()

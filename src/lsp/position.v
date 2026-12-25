@@ -60,7 +60,7 @@ pub fn parse_lsp_position(val tsmod.JsonValue) LspPosition {
 		ch = int(cv.num_val)
 	}
 	return LspPosition{
-		line: if line < 0 { 0 } else { line }
+		line:      if line < 0 { 0 } else { line }
 		character: if ch < 0 { 0 } else { ch }
 	}
 }
@@ -70,7 +70,7 @@ pub fn parse_lsp_range(val tsmod.JsonValue) LspRange {
 	e := if ev := val.get('end') { parse_lsp_position(ev) } else { LspPosition{} }
 	return LspRange{
 		start: s
-		end: e
+		end:   e
 	}
 }
 
@@ -174,13 +174,13 @@ pub fn offset_to_lsp_pos(text string, lm &diag.LineMap, offset int, enc Position
 	if enc == .utf8 {
 		l, c := lm.line_and_utf8_column(clamped)
 		return LspPosition{
-			line: l
+			line:      l
 			character: c
 		}
 	}
 	l, c := lm.line_and_utf16_column(text, clamped)
 	return LspPosition{
-		line: l
+		line:      l
 		character: c
 	}
 }
@@ -200,11 +200,23 @@ pub fn lsp_pos_to_offset(text string, lm &diag.LineMap, pos LspPosition, enc Pos
 }
 
 pub fn span_to_lsp_range(text string, lm &diag.LineMap, start int, end int, enc PositionEncoding) LspRange {
-	s := if start < 0 { 0 } else if start > text.len { text.len } else { start }
-	e := if end < s { s } else if end > text.len { text.len } else { end }
+	s := if start < 0 {
+		0
+	} else if start > text.len {
+		text.len
+	} else {
+		start
+	}
+	e := if end < s {
+		s
+	} else if end > text.len {
+		text.len
+	} else {
+		end
+	}
 	return LspRange{
 		start: offset_to_lsp_pos(text, lm, s, enc)
-		end: offset_to_lsp_pos(text, lm, e, enc)
+		end:   offset_to_lsp_pos(text, lm, e, enc)
 	}
 }
 
@@ -232,15 +244,15 @@ pub fn parse_content_changes(arr tsmod.JsonValue) []ContentChangeEvent {
 			if rv.kind == .object_kind {
 				out << ContentChangeEvent{
 					has_range: true
-					range: parse_lsp_range(rv)
-					text: txt
+					range:     parse_lsp_range(rv)
+					text:      txt
 				}
 				continue
 			}
 		}
 		out << ContentChangeEvent{
 			has_range: false
-			text: txt
+			text:      txt
 		}
 	}
 	return out
@@ -256,8 +268,20 @@ pub fn apply_content_changes(initial_text string, changes []ContentChangeEvent, 
 		lm := diag.new_line_map(cur)
 		start_off := lsp_pos_to_offset(cur, &lm, ch.range.start, enc)
 		end_off := lsp_pos_to_offset(cur, &lm, ch.range.end, enc)
-		lo := if start_off < 0 { 0 } else if start_off > cur.len { cur.len } else { start_off }
-		hi := if end_off < lo { lo } else if end_off > cur.len { cur.len } else { end_off }
+		lo := if start_off < 0 {
+			0
+		} else if start_off > cur.len {
+			cur.len
+		} else {
+			start_off
+		}
+		hi := if end_off < lo {
+			lo
+		} else if end_off > cur.len {
+			cur.len
+		} else {
+			end_off
+		}
 		cur = cur[..lo] + ch.text + cur[hi..]
 	}
 	return cur

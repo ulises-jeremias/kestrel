@@ -51,8 +51,8 @@ pub fn read_msgpack_tuple(mut tr Transport) !MsgPackTuple {
 	payload_bytes := read_msgpack_bin(mut tr)!
 	return MsgPackTuple{
 		msg_type: unsafe { MsgPackType(raw_type) }
-		method: method_bytes.bytestr()
-		payload: payload_bytes
+		method:   method_bytes.bytestr()
+		payload:  payload_bytes
 	}
 }
 
