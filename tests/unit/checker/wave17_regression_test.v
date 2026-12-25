@@ -236,3 +236,16 @@ const badVal = numBox.run((x) => {
 	assert r_fast.diagnostics.len == 1
 	assert r_fast.diagnostics[0].code == 2322
 }
+
+fn test_wave17_call_arg_cache_fixed_generic_arg_diagnostics() {
+	res := w17_check('
+declare function map<T, U>(f: (x: T) => U, xs: T[]): U[];
+map((a) => a.length, [1]);
+
+declare function bar<T, U>(f: (x: T) => void, xs: T[]): U;
+bar((a) => a.length, [1]);
+')
+	assert res.diagnostics.len == 2
+	assert res.diagnostics[0].code == 2339
+	assert res.diagnostics[1].code == 2339
+}

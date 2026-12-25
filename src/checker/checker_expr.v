@@ -70,13 +70,15 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 				}
 			}
 		}
+		no_sup_reuse := has_fn_key || c.is_literal_aggregate_expr(fn_node)
 		for mut e in cc.entries {
 			if e.node != node {
 				continue
 			}
 			mut hit := e.contextual == contextual
+				&& (c.suppress_errors || !e.suppressed_hit || !no_sup_reuse)
 			if !hit && has_fn_key && e.has_fn_key && e.fn_param_types == fn_param_tys {
-				if e.fn_ctx_ret == fn_ctx_ret {
+				if e.fn_ctx_ret == fn_ctx_ret && (c.suppress_errors || !e.suppressed_hit) {
 					hit = true
 				} else if e.fn_ctx_ret == mem.nil_type_id && fn_ctx_ret != mem.nil_type_id
 					&& (!e.suppressed_hit || c.suppress_errors) && e.diags.len == 0
