@@ -75,129 +75,118 @@ pub fn (mut ctx EmitContext) free() {
 	}
 }
 
+// raw_node_id strips the synthetic node bit from a NodeId.
+@[inline]
+pub fn raw_node_id(id mem.NodeId) mem.NodeId {
+	return mem.NodeId(u32(id) & synthetic_mask)
+}
+
+// raw_list_id strips the synthetic list bit from a NodeListId.
+@[inline]
+pub fn raw_list_id(id mem.NodeListId) mem.NodeListId {
+	return mem.NodeListId(u32(id) & synthetic_mask)
+}
+
 // tree_for_node implements the emit tree for node operation.
 @[inline]
-pub fn (ctx &EmitContext) tree_for_node(id mem.NodeId) (&ast.AstTree, mem.NodeId) {
+pub fn (ctx &EmitContext) tree_for_node(id mem.NodeId) ?&ast.AstTree {
 	if id == mem.nil_node_id {
-		return unsafe { nil }, mem.nil_node_id
+		return none
 	}
 	if (u32(id) & synthetic_node_bit) != 0 {
-		return unsafe { &ctx.emit_tree }, mem.NodeId(u32(id) & synthetic_mask)
+		return unsafe { &ctx.emit_tree }
 	}
-	return ctx.source_tree, id
+	if isnil(ctx.source_tree) {
+		return none
+	}
+	return ctx.source_tree
 }
 
 // tree_for_list implements the emit tree for list operation.
 @[inline]
-pub fn (ctx &EmitContext) tree_for_list(id mem.NodeListId) (&ast.AstTree, mem.NodeListId) {
+pub fn (ctx &EmitContext) tree_for_list(id mem.NodeListId) ?&ast.AstTree {
 	if id <= mem.empty_node_list_id {
-		return unsafe { nil }, id
+		return none
 	}
 	if (u32(id) & synthetic_list_bit) != 0 {
-		return unsafe { &ctx.emit_tree }, mem.NodeListId(u32(id) & synthetic_mask)
+		return unsafe { &ctx.emit_tree }
 	}
-	return ctx.source_tree, id
+	if isnil(ctx.source_tree) {
+		return none
+	}
+	return ctx.source_tree
 }
 
 // ── Read-only AST Accessors across frozen source_tree + mutable emit_tree ───
 
+// kind returns the SyntaxKind of `id` across source_tree and emit_tree.
 @[inline]
 pub fn (ctx &EmitContext) kind(id mem.NodeId) ast.SyntaxKind {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return .unknown
-	}
-	return tree.kind(raw)
+	tree := ctx.tree_for_node(id) or { return .unknown }
+	return tree.kind(raw_node_id(id))
 }
 
 // class implements the emit class operation.
 @[inline]
 pub fn (ctx &EmitContext) class(id mem.NodeId) u8 {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return 0
-	}
-	return tree.class(raw)
+	tree := ctx.tree_for_node(id) or { return 0 }
+	return tree.class(raw_node_id(id))
 }
 
 // bits implements the emit bits operation.
 @[inline]
 pub fn (ctx &EmitContext) bits(id mem.NodeId) u8 {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return 0
-	}
-	return tree.bits(raw)
+	tree := ctx.tree_for_node(id) or { return 0 }
+	return tree.bits(raw_node_id(id))
 }
 
 // has_bit implements the emit has bit operation.
 @[inline]
 pub fn (ctx &EmitContext) has_bit(id mem.NodeId, bit u8) bool {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return false
-	}
-	return tree.has_bit(raw, bit)
+	tree := ctx.tree_for_node(id) or { return false }
+	return tree.has_bit(raw_node_id(id), bit)
 }
 
 // flags implements the emit flags operation.
 @[inline]
 pub fn (ctx &EmitContext) flags(id mem.NodeId) ast.NodeFlags {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return ast.nf_none
-	}
-	return tree.flags(raw)
+	tree := ctx.tree_for_node(id) or { return ast.nf_none }
+	return tree.flags(raw_node_id(id))
 }
 
 // pos implements the emit pos operation.
 @[inline]
 pub fn (ctx &EmitContext) pos(id mem.NodeId) i32 {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return -1
-	}
-	return tree.pos(raw)
+	tree := ctx.tree_for_node(id) or { return -1 }
+	return tree.pos(raw_node_id(id))
 }
 
 // end implements the emit end operation.
 @[inline]
 pub fn (ctx &EmitContext) end(id mem.NodeId) i32 {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return -1
-	}
-	return tree.end(raw)
+	tree := ctx.tree_for_node(id) or { return -1 }
+	return tree.end(raw_node_id(id))
 }
 
 // node_is_missing implements the emit node is missing operation.
 @[inline]
 pub fn (ctx &EmitContext) node_is_missing(id mem.NodeId) bool {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return false
-	}
-	return tree.node_is_missing(raw)
+	tree := ctx.tree_for_node(id) or { return false }
+	return tree.node_is_missing(raw_node_id(id))
 }
 
 // get_field implements the emit get field operation.
 @[inline]
 pub fn (ctx &EmitContext) get_field(id mem.NodeId, row []i8) u32 {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return 0
-	}
-	return tree.get_field(raw, row)
+	tree := ctx.tree_for_node(id) or { return 0 }
+	return tree.get_field(raw_node_id(id), row)
 }
 
 // get_field_row implements the emit get field row operation.
 @[inline]
 pub fn (ctx &EmitContext) get_field_row(id mem.NodeId, row &[113]i8) u32 {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return 0
-	}
-	return tree.get_field_row(raw, row)
+	tree := ctx.tree_for_node(id) or { return 0 }
+	return tree.get_field_row(raw_node_id(id), row)
 }
 
 // get_node_field implements the emit get node field operation.
@@ -227,43 +216,34 @@ pub fn (ctx &EmitContext) get_list_field_row(id mem.NodeId, row &[113]i8) mem.No
 // list_meta implements the emit list meta operation.
 @[inline]
 pub fn (ctx &EmitContext) list_meta(list_id mem.NodeListId) ast.NodeListMeta {
-	tree, raw := ctx.tree_for_list(list_id)
-	if isnil(tree) {
+	tree := ctx.tree_for_list(list_id) or {
 		return ast.NodeListMeta{
 			pos: -1
 			end: -1
 		}
 	}
-	return tree.list_meta(raw)
+	return tree.list_meta(raw_list_id(list_id))
 }
 
 // list_len implements the emit list len operation.
 @[inline]
 pub fn (ctx &EmitContext) list_len(list_id mem.NodeListId) int {
-	tree, raw := ctx.tree_for_list(list_id)
-	if isnil(tree) {
-		return 0
-	}
-	return tree.list_len(raw)
+	tree := ctx.tree_for_list(list_id) or { return 0 }
+	return tree.list_len(raw_list_id(list_id))
 }
 
 // list_at implements the emit list at operation.
 @[inline]
 pub fn (ctx &EmitContext) list_at(list_id mem.NodeListId, index int) mem.NodeId {
-	tree, raw := ctx.tree_for_list(list_id)
-	if isnil(tree) {
-		return mem.nil_node_id
-	}
-	return tree.list_at(raw, index)
+	tree := ctx.tree_for_list(list_id) or { return mem.nil_node_id }
+	return tree.list_at(raw_list_id(list_id), index)
 }
 
 // list_slice implements the emit list slice operation.
 @[inline]
 pub fn (ctx &EmitContext) list_slice(list_id mem.NodeListId) []mem.NodeId {
-	tree, raw := ctx.tree_for_list(list_id)
-	if isnil(tree) {
-		return []mem.NodeId{}
-	}
+	tree := ctx.tree_for_list(list_id) or { return []mem.NodeId{} }
+	raw := raw_list_id(list_id)
 	// Frozen source_tree is immutable; mutable emit_tree.list_nodes can realloc during transform passes.
 	if is_synthetic_list_id(list_id) {
 		return tree.list_slice(raw).clone()
@@ -274,11 +254,8 @@ pub fn (ctx &EmitContext) list_slice(list_id mem.NodeListId) []mem.NodeId {
 // list_modifier_flags implements the emit list modifier flags operation.
 @[inline]
 pub fn (ctx &EmitContext) list_modifier_flags(list_id mem.NodeListId) ast.ModifierFlags {
-	tree, raw := ctx.tree_for_list(list_id)
-	if isnil(tree) {
-		return ast.mf_none
-	}
-	return tree.list_modifier_flags(raw)
+	tree := ctx.tree_for_list(list_id) or { return ast.mf_none }
+	return tree.list_modifier_flags(raw_list_id(list_id))
 }
 
 // modifier_flags_of implements the emit modifier flags of operation.
@@ -300,41 +277,29 @@ pub fn (ctx &EmitContext) has_modifier(id mem.NodeId, flag ast.ModifierFlags) bo
 // identifier_atom implements the emit identifier atom operation.
 @[inline]
 pub fn (ctx &EmitContext) identifier_atom(id mem.NodeId) mem.AtomId {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return mem.empty_atom_id
-	}
-	return tree.identifier_atom(raw)
+	tree := ctx.tree_for_node(id) or { return mem.empty_atom_id }
+	return tree.identifier_atom(raw_node_id(id))
 }
 
 // identifier_text implements the emit identifier text operation.
 @[inline]
 pub fn (ctx &EmitContext) identifier_text(id mem.NodeId) string {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return ''
-	}
-	return tree.identifier_text(raw)
+	tree := ctx.tree_for_node(id) or { return '' }
+	return tree.identifier_text(raw_node_id(id))
 }
 
 // literal_text implements the emit literal text operation.
 @[inline]
 pub fn (ctx &EmitContext) literal_text(id mem.NodeId) string {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return ''
-	}
-	return tree.literal_text(raw)
+	tree := ctx.tree_for_node(id) or { return '' }
+	return tree.literal_text(raw_node_id(id))
 }
 
 // template_raw_text implements the emit template raw text operation.
 @[inline]
 pub fn (ctx &EmitContext) template_raw_text(id mem.NodeId) string {
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return ''
-	}
-	return tree.template_raw_text(raw)
+	tree := ctx.tree_for_node(id) or { return '' }
+	return tree.template_raw_text(raw_node_id(id))
 }
 
 // text_of implements the emit text of operation.
@@ -350,11 +315,8 @@ pub fn (ctx &EmitContext) text_of(id mem.NodeId) string {
 			return meta.helper_name
 		}
 	}
-	tree, raw := ctx.tree_for_node(id)
-	if isnil(tree) {
-		return ''
-	}
-	return tree.text_of(raw)
+	tree := ctx.tree_for_node(id) or { return '' }
+	return tree.text_of(raw_node_id(id))
 }
 
 // Common slot accessors
@@ -652,6 +614,7 @@ pub fn (mut ctx EmitContext) set_raw_verbatim_text(node mem.NodeId, text string)
 
 // ── Emit Helpers & Temp Variable Environments ─────────────────────────────────
 
+// request_emit_helper registers a runtime emit helper and its dependencies on the context.
 pub fn (mut ctx EmitContext) request_emit_helper(name string) {
 	if name in ctx.helpers {
 		return

@@ -351,6 +351,7 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 // JSON Serialization (matches TS7 buildInfo.go flat compact schema)
 // ============================================================================
 
+// to_json serializes a BuildInfo structure into TS7 compact JSON format.
 pub fn (b &BuildInfo) to_json() string {
 	mut sb := strings.new_builder(1024)
 	sb.write_u8(`{`)
@@ -790,6 +791,7 @@ fn (d &BuildInfoDiagnostic) write_json(mut sb strings.Builder) {
 // JSON Deserialization
 // ============================================================================
 
+// parse_build_info parses TS7 or legacy JSON into a BuildInfo structure.
 pub fn parse_build_info(raw_json string) !BuildInfo {
 	val := json2.decode[json2.Any](raw_json)!
 	obj := val.as_map()
