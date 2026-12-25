@@ -643,11 +643,11 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.symbol_links.clear()
 				c.symbol_links.shrink_to_fit()
 			}
-			if c.instantiation_cache.count() > 32768 {
+			if c.instantiation_cache.count() > 65536 {
 				c.instantiation_cache.clear()
 				c.instantiation_cache.shrink_to_fit()
 			}
-			if c.sig_inst_cache.count() > 16384 {
+			if c.sig_inst_cache.count() > 32768 {
 				c.sig_inst_cache.clear()
 				c.sig_inst_cache.shrink_to_fit()
 			}
