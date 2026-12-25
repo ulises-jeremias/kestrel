@@ -839,6 +839,9 @@ pub fn (mut b BoundFile) free_flows() {
 		b.u_end_flow.free()
 		b.u_ret_flow.free()
 		b.u_fall_flow.free()
+		if is_lazy {
+			b.lazy_init_mask &= ~(bf_map_flow | bf_map_end_flow | bf_map_return_flow | bf_map_fallthrough_flow)
+		}
 	} else {
 		if !is_lazy || (b.lazy_init_mask & bf_map_flow) != 0 {
 			b.node_to_flow.free()

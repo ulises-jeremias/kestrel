@@ -785,6 +785,81 @@ struct EdgeKV {
 	target GlobalSymbolId
 }
 
+struct FileMergeCounts {
+mut:
+	decls      int
+	members    int
+	exports    int
+	kv_members int
+	kv_exports int
+}
+
+@[direct_array_access]
+fn count_single_file_merge(bf &binder.BoundFile) FileMergeCounts {
+	mut f_decls := 0
+	mut f_members := 0
+	mut f_exports := 0
+	mut f_kv_members := 0
+	mut f_kv_exports := 0
+	sym_n := bf.symbols.items.len
+	bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
+	bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
+	bf_tlen := bf.symbol_tables.tables.len
+	for s_i in 1 .. sym_n {
+		ls := unsafe { &bf_syms[s_i] }
+		f_decls += int(ls.decl_len)
+		if ls.members != binder.nil_symbol_table_id && int(ls.members) < bf_tlen {
+			mtbl := unsafe { &bf_tables[ls.members] }
+			ml := if mtbl.use_small {
+				int(mtbl.small_len)
+			} else {
+				bf.symbol_tables.len(ls.members)
+			}
+			f_members += ml
+			if ml > 6 {
+				f_kv_members += ml - 6
+			}
+		}
+		if ls.exports != binder.nil_symbol_table_id && int(ls.exports) < bf_tlen {
+			etbl := unsafe { &bf_tables[ls.exports] }
+			el := if etbl.use_small {
+				int(etbl.small_len)
+			} else {
+				bf.symbol_tables.len(ls.exports)
+			}
+			f_exports += el
+			if el > 6 {
+				f_kv_exports += el - 6
+			}
+		}
+	}
+	return FileMergeCounts{
+		decls:      f_decls
+		members:    f_members
+		exports:    f_exports
+		kv_members: f_kv_members
+		kv_exports: f_kv_exports
+	}
+}
+
+@[direct_array_access]
+fn (env &ProgramEnv) count_file_merge_worker(next_f &u64, counts &FileMergeCounts) {
+	n := env.bound_files.len
+	batch := if n < 512 { 16 } else { 32 }
+	for {
+		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, u64(batch))
+		if int(old_f) >= n {
+			break
+		}
+		end_f := if int(old_f) + batch > n { n } else { int(old_f) + batch }
+		for f_idx in int(old_f) .. end_f {
+			unsafe {
+				(&FileMergeCounts(counts))[f_idx] = count_single_file_merge(env.bound_files[f_idx])
+			}
+		}
+	}
+}
+
 @[direct_array_access]
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
@@ -799,67 +874,70 @@ fn (mut env ProgramEnv) merge_all_files() {
 	mut mem_kvs := unsafe { &EdgeKV(nil) }
 	mut exp_kvs := unsafe { &EdgeKV(nil) }
 	if n_files > 0 && env.unmanaged_symbols {
-		mut file_decl_start := []u32{len: n_files}
-		mut file_m_start := []int{len: n_files}
-		mut file_e_start := []int{len: n_files}
-		mut file_edge_start := []u32{len: n_files}
+		file_decl_start := mem.alloc_noscan_array[u32](n_files)
+		file_m_start := mem.alloc_noscan_array[int](n_files)
+		file_e_start := mem.alloc_noscan_array[int](n_files)
+		file_edge_start := mem.alloc_noscan_array[u32](n_files)
+		file_counts := mem.alloc_noscan_array[FileMergeCounts](n_files)
+		use_parallel := n_files >= 256 && env.local_to_global_cap >= 64_000
+		n_workers := if use_parallel {
+			if env.local_to_global_cap >= 650_000 && n_files >= 1536 {
+				8
+			} else if env.local_to_global_cap >= 450_000 && n_files >= 1024 {
+				6
+			} else if env.local_to_global_cap >= 220_000 && n_files >= 512 {
+				4
+			} else {
+				2
+			}
+		} else {
+			1
+		}
+		if use_parallel {
+			mut next_cnt_f := u64(0)
+			mut cnt_ths := []thread{cap: n_workers - 1}
+			for _ in 0 .. n_workers - 1 {
+				cnt_ths << spawn env.count_file_merge_worker(&next_cnt_f, file_counts)
+			}
+			env.count_file_merge_worker(&next_cnt_f, file_counts)
+			for th in cnt_ths {
+				th.wait()
+			}
+			unsafe {
+				cnt_ths.free()
+			}
+		} else {
+			for f_idx in 0 .. n_files {
+				unsafe {
+					file_counts[f_idx] = count_single_file_merge(env.bound_files[f_idx])
+				}
+			}
+		}
 		mut cur_chunk_idx := u32(env.decl_arena.chunks.len)
 		mut cur_chunk_len := 0
 		mut chunk_caps := []int{}
 		mut total_edges := 0
 		for f_idx in 0 .. n_files {
-			bf := env.bound_files[f_idx]
-			mut f_decls := 0
-			mut f_members := 0
-			mut f_exports := 0
-			mut f_kv_members := 0
-			mut f_kv_exports := 0
-			sym_n := bf.symbols.items.len
-			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
-			bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
-			bf_tlen := bf.symbol_tables.tables.len
-			for s_i in 1 .. sym_n {
-				ls := unsafe { &bf_syms[s_i] }
-				f_decls += int(ls.decl_len)
-				if ls.members != binder.nil_symbol_table_id && int(ls.members) < bf_tlen {
-					mtbl := unsafe { &bf_tables[ls.members] }
-					ml := if mtbl.use_small {
-						int(mtbl.small_len)
-					} else {
-						bf.symbol_tables.len(ls.members)
-					}
-					f_members += ml
-					if ml > 6 {
-						f_kv_members += ml - 6
-					}
-				}
-				if ls.exports != binder.nil_symbol_table_id && int(ls.exports) < bf_tlen {
-					etbl := unsafe { &bf_tables[ls.exports] }
-					el := if etbl.use_small {
-						int(etbl.small_len)
-					} else {
-						bf.symbol_tables.len(ls.exports)
-					}
-					f_exports += el
-					if el > 6 {
-						f_kv_exports += el - 6
-					}
-				}
+			fc := unsafe { file_counts[f_idx] }
+			unsafe {
+				file_m_start[f_idx] = total_members
+				file_e_start[f_idx] = total_exports
+				file_edge_start[f_idx] = u32(total_edges)
 			}
-			file_m_start[f_idx] = total_members
-			file_e_start[f_idx] = total_exports
-			file_edge_start[f_idx] = u32(total_edges)
-			total_members += f_kv_members
-			total_exports += f_kv_exports
-			total_edges += f_members + f_exports
-			if cur_chunk_len + f_decls > 1_048_576 && cur_chunk_len > 0 {
+			total_members += fc.kv_members
+			total_exports += fc.kv_exports
+			total_edges += fc.members + fc.exports
+			if cur_chunk_len + fc.decls > 1_048_576 && cur_chunk_len > 0 {
 				chunk_caps << cur_chunk_len
 				cur_chunk_idx++
 				cur_chunk_len = 0
 			}
-			file_decl_start[f_idx] = (cur_chunk_idx << 20) | u32(cur_chunk_len)
-			cur_chunk_len += f_decls
+			unsafe {
+				file_decl_start[f_idx] = (cur_chunk_idx << 20) | u32(cur_chunk_len)
+			}
+			cur_chunk_len += fc.decls
 		}
+		mem.free_noscan(file_counts)
 		if cur_chunk_len > 0 {
 			chunk_caps << cur_chunk_len
 		}
@@ -871,8 +949,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 			}
 		}
 		edge_base := env.child_edges.reserve_range(total_edges)
-		for f_idx in 0 .. n_files {
-			file_edge_start[f_idx] += edge_base
+		if edge_base != 0 {
+			for f_idx in 0 .. n_files {
+				unsafe {
+					file_edge_start[f_idx] += edge_base
+				}
+			}
 		}
 		if total_members > 0 {
 			mem_kvs = mem.alloc_noscan_array[EdgeKV](total_members)
@@ -893,23 +975,32 @@ fn (mut env ProgramEnv) merge_all_files() {
 				env.symbols.len = env.local_to_global_cap
 			}
 		}
-		env.last_members = []u32{len: env.symbols.len}
-		env.last_exports = []u32{len: env.symbols.len}
+		lm_ptr := mem.alloc_noscan_array[u32](env.symbols.len)
+		le_ptr := mem.alloc_noscan_array[u32](env.symbols.len)
+		env.last_members = unsafe {
+			array{
+				data:         lm_ptr
+				len:          env.symbols.len
+				cap:          env.symbols.len
+				element_size: 4
+				flags:        .noscan_data
+			}
+		}
+		env.last_exports = unsafe {
+			array{
+				data:         le_ptr
+				len:          env.symbols.len
+				cap:          env.symbols.len
+				element_size: 4
+				flags:        .noscan_data
+			}
+		}
 		if env.symbols.len >= env.local_to_global_cap {
 			did_parallel_sym_merge = true
 			env.identity_local_to_global = true
 			// Parallel Phase 1A: populate env.symbols, decl_arena, parent, export_symbol, child_edges
-			if n_files >= 256 && env.local_to_global_cap >= 64_000 {
+			if use_parallel {
 				mut next_f := u64(0)
-				n_workers := if env.local_to_global_cap >= 650_000 && n_files >= 1536 {
-					8
-				} else if env.local_to_global_cap >= 450_000 && n_files >= 1024 {
-					6
-				} else if env.local_to_global_cap >= 220_000 && n_files >= 512 {
-					4
-				} else {
-					2
-				}
 				mut ths := []thread{cap: n_workers - 1}
 				for _ in 0 .. n_workers - 1 {
 					ths << spawn env.merge_symbols_worker(&next_f, file_decl_start,
@@ -919,6 +1010,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 					file_m_start, file_e_start, mem_kvs, exp_kvs)
 				for th in ths {
 					th.wait()
+				}
+				unsafe {
+					ths.free()
 				}
 			} else {
 				mut next_f := u64(0)
@@ -944,11 +1038,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 		if !isnil(exp_kvs) {
 			mem.free_noscan(exp_kvs)
 		}
+		mem.free_noscan(file_decl_start)
+		mem.free_noscan(file_m_start)
+		mem.free_noscan(file_e_start)
+		mem.free_noscan(file_edge_start)
 		unsafe {
-			file_decl_start.free()
-			file_m_start.free()
-			file_e_start.free()
-			file_edge_start.free()
 			chunk_caps.free()
 		}
 	}
@@ -1144,19 +1238,29 @@ fn (mut env ProgramEnv) merge_all_files() {
 					}
 					// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`, `buffer.d.ts`, `module.d.ts`)
 					seen_global_nodes.clear()
-					for glob_atom in [glob_kw_atom, glob_internal_atom] {
-						if g_sym := env.get_export(agid, glob_atom) {
-							g_decls := env.symbol_decls(g_sym)
-							g_node := if g_decls.len > 0 {
-								g_decls[0].node
-							} else {
-								mem.nil_node_id
-							}
-							if g_node != mem.nil_node_id {
-								seen_global_nodes.set(u64(u32(g_node)), 1)
-							}
-							env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
+					if g_sym := env.get_export(agid, glob_kw_atom) {
+						g_decls := env.symbol_decls(g_sym)
+						g_node := if g_decls.len > 0 {
+							g_decls[0].node
+						} else {
+							mem.nil_node_id
 						}
+						if g_node != mem.nil_node_id {
+							seen_global_nodes.set(u64(u32(g_node)), 1)
+						}
+						env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
+					}
+					if g_sym2 := env.get_export(agid, glob_internal_atom) {
+						g_decls2 := env.symbol_decls(g_sym2)
+						g_node2 := if g_decls2.len > 0 {
+							g_decls2[0].node
+						} else {
+							mem.nil_node_id
+						}
+						if g_node2 != mem.nil_node_id {
+							seen_global_nodes.set(u64(u32(g_node2)), 1)
+						}
+						env.merge_global_augmentation_block(f_idx, sf, bf, g_node2, g_sym2)
 					}
 					am_body := sf.tree.body_of(am.node)
 					if am_body != mem.nil_node_id {
@@ -1180,7 +1284,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		// Also merge top-level `declare global` blocks in script files (not listed in bf.ambient_modules)
-		if !bf.is_effective_external_module(&env.options) && !bf.is_external_module() {
+		if !bf.is_effective_external_module(&env.options) && !bf.is_external_module()
+			&& (bf.has_global_aug || sf.module_augmentations.len > 0) {
 			for st in sf.statement_nodes() {
 				if sf.kind(st) == .module_declaration && is_global_aug_node(sf, st) {
 					st_lsym := bf.symbol_of(st)
@@ -1247,9 +1352,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 	}
 	seen_global_nodes.free()
-	unsafe {
-		env.last_members.free()
-		env.last_exports.free()
+	if !isnil(env.last_members.data) {
+		mem.free_noscan(env.last_members.data)
+	}
+	if !isnil(env.last_exports.data) {
+		mem.free_noscan(env.last_exports.data)
 	}
 	env.last_members = []
 	env.last_exports = []
@@ -1265,7 +1372,7 @@ mut:
 fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr, mut cur EdgePageCursor) (u32, int) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
-	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
+	if _unlikely_(tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len) {
 		return edge_cursor, kv_cursor
 	}
 	tbl := unsafe { &bf.symbol_tables.tables[tbl_id] }
@@ -1275,49 +1382,87 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 	mut cur_p_idx := cur.p_idx
 	mut cur_pg := cur.pg
 	mut edge_idx := 0
-	if tbl.use_small {
+	if _likely_(tbl.use_small) {
 		n := int(tbl.small_len)
 		off := int(tbl.small_off)
 		akeys := unsafe { &mem.AtomId(bf.symbol_tables.arena_keys.data) }
 		avals := unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
-		for i := off; i < off + n; i++ {
-			k := unsafe { akeys[i] }
-			msym := unsafe { avals[i] }
-			if msym == mem.nil_symbol_id || k == mem.empty_atom_id {
-				continue
-			}
-			mgid := GlobalSymbolId(sym_base + u32(msym))
-			eid := edge_cursor
-			edge_cursor++
-			p_idx := int(eid >> slab_page_shift)
-			if p_idx != cur_p_idx {
-				cur_p_idx = p_idx
-				cur_pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
-			}
-			unsafe {
-				mut ep := &cur_pg.items[int(eid & slab_page_mask)]
-				ep.name_atom = k
-				ep.target = mgid
-				ep.next = 0
-				if first_e == 0 {
-					first_e = eid
-				} else {
-					last_ep.next = eid
+		if n > 0 && cur_p_idx == int(edge_cursor >> slab_page_shift)
+			&& cur_p_idx == int((edge_cursor + u32(n) - 1) >> slab_page_shift) {
+			pg := cur_pg
+			for i := off; i < off + n; i++ {
+				k := unsafe { akeys[i] }
+				msym := unsafe { avals[i] }
+				if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
+					continue
 				}
-				last_e = eid
-				last_ep = ep
-				if edge_idx >= 6 {
-					mut dst := &kvs[kv_cursor]
-					dst.key = (u64(gid) << 32) | u64(k)
-					dst.target = mgid
-					kv_cursor++
+				mgid := GlobalSymbolId(sym_base + u32(msym))
+				eid := edge_cursor
+				edge_cursor++
+				unsafe {
+					mut ep := &pg.items[int(eid & slab_page_mask)]
+					ep.name_atom = k
+					ep.target = mgid
+					ep.next = 0
+					if first_e == 0 {
+						first_e = eid
+					} else {
+						last_ep.next = eid
+					}
+					last_e = eid
+					last_ep = ep
+					if _unlikely_(edge_idx >= 6) {
+						mut dst := &kvs[kv_cursor]
+						dst.key = (u64(gid) << 32) | u64(k)
+						dst.target = mgid
+						kv_cursor++
+					}
 				}
+				edge_idx++
 			}
-			edge_idx++
+		} else {
+			for i := off; i < off + n; i++ {
+				k := unsafe { akeys[i] }
+				msym := unsafe { avals[i] }
+				if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
+					continue
+				}
+				mgid := GlobalSymbolId(sym_base + u32(msym))
+				eid := edge_cursor
+				edge_cursor++
+				p_idx := int(eid >> slab_page_shift)
+				if _unlikely_(p_idx != cur_p_idx) {
+					cur_p_idx = p_idx
+					cur_pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
+				}
+				unsafe {
+					mut ep := &cur_pg.items[int(eid & slab_page_mask)]
+					ep.name_atom = k
+					ep.target = mgid
+					ep.next = 0
+					if first_e == 0 {
+						first_e = eid
+					} else {
+						last_ep.next = eid
+					}
+					last_e = eid
+					last_ep = ep
+					if _unlikely_(edge_idx >= 6) {
+						mut dst := &kvs[kv_cursor]
+						dst.key = (u64(gid) << 32) | u64(k)
+						dst.target = mgid
+						kv_cursor++
+					}
+				}
+				edge_idx++
+			}
 		}
 	} else if tbl.use_unmanaged_map {
 		ov := unsafe { &bf.symbol_tables.overflow[tbl.small_off] }
-		for k in ov.u_keys {
+		uk_ptr := unsafe { &mem.AtomId(ov.u_keys.data) }
+		uk_len := ov.u_keys.len
+		for i := 0; i < uk_len; i++ {
+			k := unsafe { uk_ptr[i] }
 			msym := mem.SymbolId(ov.u_entries.get_or_zero(u32(k)))
 			if msym == mem.nil_symbol_id || k == mem.empty_atom_id {
 				continue
@@ -1351,9 +1496,10 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			}
 			edge_idx++
 		}
-	} else {
-		for k in tbl.keys {
-			if v := tbl.entries.get(u32(k)) {
+	} else if int(tbl.small_off) < bf.symbol_tables.legacy_overflow.len {
+		lov := unsafe { &bf.symbol_tables.legacy_overflow[tbl.small_off] }
+		for k in lov.keys {
+			if v := lov.entries.get(u32(k)) {
 				msym := mem.SymbolId(v)
 				if msym == mem.nil_symbol_id || k == mem.empty_atom_id {
 					continue
@@ -1407,7 +1553,7 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32, file_edge_start []u32, file_m_start []int, file_e_start []int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
+fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, file_edge_start &u32, file_m_start &int, file_e_start &int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
 	batch := if n < 512 {
 		16
@@ -1417,6 +1563,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 		32
 	}
 	child_dir := env.child_edges.dir_ptr
+	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 	mut edge_cur := EdgePageCursor{}
 	for {
 		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, u64(batch))
@@ -1430,12 +1577,12 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 			fid := sf.file_id
 			sym_base := env.file_sym_base[f_idx]
 			sym_n := bf.symbols.items.len
-			d_cursor := file_decl_start[f_idx]
+			d_cursor := unsafe { file_decl_start[f_idx] }
 			c_idx := int(d_cursor >> 20)
 			mut d_off := int(d_cursor & 0xfffff)
-			mut edge_cursor := file_edge_start[f_idx]
-			mut m_cursor := file_m_start[f_idx]
-			mut e_cursor := file_e_start[f_idx]
+			mut edge_cursor := unsafe { file_edge_start[f_idx] }
+			mut m_cursor := unsafe { file_m_start[f_idx] }
+			mut e_cursor := unsafe { file_e_start[f_idx] }
 			chunk_ptr := if c_idx < env.decl_arena.chunks.len {
 				env.decl_arena.chunks[c_idx].data
 			} else {
@@ -1446,12 +1593,10 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 			bf_da := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
 			bf_tlen := bf.symbol_tables.tables.len
-			env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 			for s_i in 1 .. sym_n {
 				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
 				gid := GlobalSymbolId(sym_base + u32(s_i))
-				satom := lsym.name_atom
 				d_len := lsym.decl_len
 				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
 				if d_len == 1 && has_chunk {
@@ -1480,20 +1625,21 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				unsafe {
 					mut p := &env_syms[gid]
 					p.flags = lsym.flags
-					p.name_atom = satom
-					if lsym.value_decl != mem.nil_node_id {
-						p.value_file = fid
-						p.value_decl = lsym.value_decl
+					p.name_atom = lsym.name_atom
+					has_vd := lsym.value_decl != mem.nil_node_id
+					p.value_file = if has_vd { fid } else { mem.nil_file_id }
+					p.value_decl = lsym.value_decl
+					p.decl_start = d_start
+					p.decl_len = d_len
+					p.parent = if lsym.parent != mem.nil_symbol_id {
+						GlobalSymbolId(sym_base + u32(lsym.parent))
+					} else {
+						nil_global_symbol_id
 					}
-					if d_len > 0 {
-						p.decl_start = d_start
-						p.decl_len = d_len
-					}
-					if lsym.parent != mem.nil_symbol_id {
-						p.parent = GlobalSymbolId(sym_base + u32(lsym.parent))
-					}
-					if lsym.export_symbol != mem.nil_symbol_id {
-						p.export_symbol = GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+					p.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
+						GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+					} else {
+						nil_global_symbol_id
 					}
 				}
 				if lsym.members != binder.nil_symbol_table_id && int(lsym.members) < bf_tlen {
@@ -1519,6 +1665,26 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 	}
 }
 
+fn (mut env ProgramEnv) merge_global_augmentation_locals(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, tbl binder.SymbolTableId) {
+	if tbl == binder.nil_symbol_table_id {
+		return
+	}
+	for bk in bf.symbol_tables.keys(tbl) {
+		if !isnil(env.atoms) {
+			mut a := unsafe { env.atoms }
+			bname := a.text_view(bk)
+			if bname == '' || bname == 'export=' || bname[0] == 0xfe {
+				continue
+			}
+		}
+		bsym := bf.symbol_tables.get(tbl, bk)
+		if bsym != mem.nil_symbol_id {
+			bgid := env.get_global_id(sf.file_id, bsym)
+			env.merge_into_global(f_idx, bsym, bk, bgid)
+		}
+	}
+}
+
 fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId) {
 	if agid == nil_global_symbol_id {
 		return
@@ -1531,7 +1697,7 @@ fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.Sourc
 		eeid = edge.next
 		if !isnil(env.atoms) {
 			mut a := unsafe { env.atoms }
-			ename := a.text(ek)
+			ename := a.text_view(ek)
 			if ename == '' || ename == 'export=' || ename[0] == 0xfe {
 				continue
 			}
@@ -1546,7 +1712,7 @@ fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.Sourc
 		meid = edge.next
 		if !isnil(env.atoms) {
 			mut a := unsafe { env.atoms }
-			mname := a.text(mk)
+			mname := a.text_view(mk)
 			if mname == '' || mname == 'export=' || mname[0] == 0xfe {
 				continue
 			}
@@ -1554,24 +1720,8 @@ fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.Sourc
 		env.merge_into_global_symbol(mk, mv, f_idx)
 	}
 	if aug_node != mem.nil_node_id {
-		for tbl in [bf.locals_of(aug_node), bf.locals_of(sf.tree.body_of(aug_node))] {
-			if tbl != binder.nil_symbol_table_id {
-				for bk in bf.symbol_tables.keys(tbl) {
-					if !isnil(env.atoms) {
-						mut a := unsafe { env.atoms }
-						bname := a.text(bk)
-						if bname == '' || bname == 'export=' || bname[0] == 0xfe {
-							continue
-						}
-					}
-					bsym := bf.symbol_tables.get(tbl, bk)
-					if bsym != mem.nil_symbol_id {
-						bgid := env.get_global_id(sf.file_id, bsym)
-						env.merge_into_global(f_idx, bsym, bk, bgid)
-					}
-				}
-			}
-		}
+		env.merge_global_augmentation_locals(f_idx, sf, bf, bf.locals_of(aug_node))
+		env.merge_global_augmentation_locals(f_idx, sf, bf, bf.locals_of(sf.tree.body_of(aug_node)))
 	}
 }
 
@@ -1758,7 +1908,7 @@ fn (mut env ProgramEnv) merge_symbol_data_ex(dst GlobalSymbolId, src GlobalSymbo
 			if !is_global && (env.symbols[dst].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0
 				&& (env.symbols[ev].flags & binder.sym_alias) == 0 && !isnil(env.atoms) {
 				mut a := unsafe { env.atoms }
-				ek_name := a.text(ek)
+				ek_name := a.text_view(ek)
 				if ek_name != '' && ek_name != 'export=' && ek_name[0] != 0xfe {
 					re_target := env.lookup_module_export_for_merge(dst, ek_name, 0)
 					if re_target != nil_global_symbol_id

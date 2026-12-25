@@ -503,3 +503,77 @@ function f(x: string | number) {
 	bf.free()
 	sf.free()
 }
+
+fn test_wave29_compact_symbol_table_and_free_flows_after_check() {
+	assert sizeof(SymbolTableData) <= 16
+
+	// Verify in-place tail extension (4 -> 8) & tail rewind on 8 -> overflow promotion
+	mut pool := new_symbol_table_pool_ex(4, 16, true)
+	t1 := pool.alloc(0)
+	for i in 1 .. 9 {
+		pool.set(t1, mem.AtomId(i), mem.SymbolId(i + 10))
+	}
+	// Growing 0->4->8 in-place at arena tail must occupy exactly 8 arena slots (not 4+8=12)
+	assert pool.arena_keys.len == 8
+	assert !pool.has_large_table(t1)
+	// Promoting t1 from 8 -> 9 at arena tail must rewind the 8 dead arena slots
+	pool.add(t1, mem.AtomId(9), mem.SymbolId(19))
+	assert pool.has_large_table(t1)
+	assert pool.arena_keys.len == 0
+	assert pool.arena_vals.len == 0
+	assert pool.len(t1) == 9
+	for i in 1 .. 10 {
+		assert pool.get(t1, mem.AtomId(i)) == mem.SymbolId(i + 10)
+	}
+	pool.freeze()
+	assert pool.overflow.len == 1
+	assert pool.overflow[0].u_keys.cap == 9
+	pool.free()
+
+	// Verify legacy non-use_small SymbolTablePool path via legacy_overflow
+	mut lpool := new_symbol_table_pool(4)
+	lt := lpool.alloc(4)
+	for i in 1 .. 12 {
+		lpool.set(lt, mem.AtomId(i), mem.SymbolId(i + 50))
+	}
+	lpool.add(lt, mem.AtomId(5), mem.SymbolId(999))
+	assert lpool.len(lt) == 11
+	assert lpool.get(lt, mem.AtomId(5)) == mem.SymbolId(55)
+	assert lpool.keys(lt).len == 11
+	assert lpool.values(lt).len == 11
+	assert lpool.has_large_table(lt)
+	lpool.each_entry(lt, fn (a mem.AtomId, s mem.SymbolId) {
+		assert u32(s) == u32(a) + 50
+	})
+	lpool.free()
+
+	// Verify BoundFile.free_flows_after_check() + subsequent free() is leak-free & ASAN/-race safe
+	src := '
+export function cfaCheck(x: string | number | null) {
+	if (typeof x === "string") {
+		return x.length;
+	}
+	let y = 1;
+	y = 2;
+}
+'
+	mut sf, mut bf := parse_and_bind('w29_flows.ts', src, .ts)
+	assert bf.flow_count > 0
+	stmts := sf.statement_nodes()
+	fn_node := stmts[0]
+	assert bf.end_flow_of(fn_node) != mem.nil_flow_id
+	assert (bf.node_flags_of(fn_node) & ast.nf_has_implicit_return) != 0
+
+	bf.free_flows_after_check()
+	assert bf.flow_count == 0
+	assert bf.flows.nodes.len == 0
+	assert bf.flows.list_buf.len == 0
+	assert bf.end_flow_of(fn_node) == mem.nil_flow_id
+	assert bf.get_flow(mem.FlowId(1)).flags == flow_none
+	// Symbols and symbol tables remain valid after free_flows_after_check()
+	assert bf.lookup_symbol(bf.locals, 'cfaCheck') != mem.nil_symbol_id
+	// Calling free_flows_after_check() again and then free() must not double-free
+	bf.free_flows_after_check()
+	bf.free()
+	sf.free()
+}
