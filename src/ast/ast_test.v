@@ -204,11 +204,37 @@ fn test_wave21_ast_sizing_and_text_prealloc() {
 	assert ts_tree.pool.words.cap == ts_tree.pool.words.len
 	ts_tree.free()
 
-	// .d.ts sizing hint (est_words / est_lists ~ 48 >= 44) avoids excessive transient headroom
+	// .d.ts sizing hint (est_words / est_lists ~ 48 >= 44) uses 1.5x headroom
 	mut dts_tree := new_ast_tree_sized(4800, 100, 200, 4, atoms)
-	assert dts_tree.pool.words.cap == 6000
+	assert dts_tree.pool.words.cap == 7200
 	assert dts_tree.list_metas.cap == 150
-	assert dts_tree.list_nodes.cap == 250
+	assert dts_tree.list_nodes.cap == 300
 	dts_tree.freeze()
 	dts_tree.free()
+}
+
+fn test_wave22_alloc_identifier_fast_path_and_texts_trim() {
+	mut atoms := mem.new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+	mut tree := new_ast_tree_sized(64, 16, 32, 4, atoms)
+	mut f := new_node_factory(&tree, true)
+	for i in 0 .. 24 {
+		id := f.new_identifier_str('ident_w22_${i}', i32(i * 4), i32(i * 4 + 3), nf_none)
+		assert tree.kind(id) == .identifier
+		assert tree.identifier_text_view(id) == 'ident_w22_${i}'
+		pid := f.new_private_identifier(atoms.intern('#priv_${i}'), 0, 4, nf_none)
+		assert tree.kind(pid) == .private_identifier
+		assert tree.identifier_text_view(pid) == '#priv_${i}'
+	}
+	// Oversized literal text array stays within clamped init_text_cap and frees cleanly
+	mut big_tree := new_ast_tree_sized(8192, 200, 300, 4, atoms)
+	mut fb := new_node_factory(&big_tree, true)
+	lit := fb.new_literal(.string_literal, 'hello', tf_none, 0, 5, nf_none)
+	assert big_tree.literal_text(lit) == 'hello'
+	assert big_tree.texts.cap <= 96
+	big_tree.freeze()
+	big_tree.free()
+	tree.free()
 }

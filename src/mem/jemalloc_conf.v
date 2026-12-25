@@ -90,5 +90,5 @@ pub fn purge_allocator_pages() bool {
 fn init() {
 	// Reclaim freed dirty extents quickly across multi-arena AST/binder bursts while
 	// keeping muzzy_decay_ms=0 so freed pages return directly via MADV_DONTNEED.
-	_ = configure_allocator_decay(50, 0)
+	_ = configure_allocator_decay(25, 0)
 }

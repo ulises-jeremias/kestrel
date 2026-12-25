@@ -63,10 +63,10 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	is_dts_hint := initial_words >= 512 && initial_lists > 0
 		&& (initial_words / initial_lists) >= 44
 	cap_words := if is_dts_hint {
-		initial_words + (initial_words >> 2)
+		initial_words + (initial_words >> 1)
 	} else if initial_words >= 256 {
-		w := initial_words + (initial_words >> 1) + (initial_words >> 3)
-		if w < 416 { 416 } else { w }
+		w := initial_words * 2
+		if w < 512 { 512 } else { w }
 	} else if initial_words < 64 {
 		64
 	} else {
@@ -76,22 +76,22 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 		m := initial_lists + (initial_lists >> 1)
 		if m < 16 { 16 } else { m }
 	} else {
-		m := initial_lists * 2
+		m := initial_lists * 2 + (initial_lists >> 2)
 		if m < 24 { 24 } else { m }
 	}
 	cap_nodes := if is_dts_hint {
-		n := initial_list_nodes + (initial_list_nodes >> 2)
+		n := initial_list_nodes + (initial_list_nodes >> 1)
 		if n < 24 { 24 } else { n }
 	} else {
-		n := initial_list_nodes + (initial_list_nodes >> 1)
+		n := initial_list_nodes * 2
 		if n < 32 { 32 } else { n }
 	}
-	raw_t := if is_dts_hint { cap_words / 128 } else { cap_words / 96 }
+	raw_t := if is_dts_hint { cap_words / 160 } else { cap_words / 128 }
 	est_t := if initial_texts > raw_t { initial_texts } else { raw_t }
-	clamped_t := if est_t < 16 {
-		u16(16)
-	} else if est_t > 128 {
-		u16(128)
+	clamped_t := if est_t < 8 {
+		u16(8)
+	} else if est_t > 96 {
+		u16(96)
 	} else {
 		u16(est_t)
 	}
@@ -324,6 +324,16 @@ pub fn (mut t AstTree) alloc_node_with_class(kind SyntaxKind, cls u8, bits u8, f
 	t.next_id++
 	return t.pool.alloc_node_fields(u16(kind), cls, bits, flags, mem.nil_node_id, pos, end,
 		nid, scount)
+}
+
+// alloc_identifier allocates an Identifier or PrivateIdentifier (class 1, slot 0 = atom) directly.
+@[direct_array_access; inline]
+pub fn (mut t AstTree) alloc_identifier(kind SyntaxKind, flags NodeFlags, pos i32, end i32, atom mem.AtomId) mem.NodeId {
+	t.ensure_mutable()
+	nid := t.next_id
+	t.next_id++
+	return t.pool.alloc_node_1slot(u16(kind), 1, nb_none, flags, mem.nil_node_id, pos, end,
+		nid, u32(atom))
 }
 
 @[direct_array_access]

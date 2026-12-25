@@ -80,6 +80,57 @@ pub fn alloc_noscan_array[T](count int) &T {
 // Shared Unmanaged Dynamic Array Helpers (zero Boehm GC, zero slice copies)
 // ============================================================================
 
+// make_unmanaged_array_raw allocates an uninitialized V []T slice header backed by C.malloc.
+// Caller must write elements before reading and release via free_unmanaged_array.
+@[inline; must_use]
+pub fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
+	c := if cap < 16 {
+		16
+	} else if cap < init_len {
+		init_len
+	} else {
+		cap
+	}
+	ptr := alloc_noscan_raw(uint(c) * uint(sizeof(T)))
+	return unsafe {
+		array{
+			data:         ptr
+			len:          init_len
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data
+		}
+	}
+}
+
+// grow_unmanaged_array_raw resizes an unmanaged []T backing buffer via C.realloc
+// without zero-initializing newly added capacity [old_cap .. new_cap).
+pub fn grow_unmanaged_array_raw[T](mut arr []T, min_cap int) {
+	if arr.data == unsafe { nil } || arr.cap == 0 {
+		new_cap := if min_cap < 16 { 16 } else { min_cap }
+		arr = make_unmanaged_array_raw[T](new_cap, arr.len)
+		return
+	}
+	mut new_cap := arr.cap * 2
+	if new_cap < min_cap {
+		new_cap = min_cap
+	}
+	elem_sz := uint(sizeof(T))
+	next := unsafe { C.realloc(arr.data, uint(new_cap) * elem_sz) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('grow_unmanaged_array_raw: out of memory')
+	}
+	unsafe {
+		arr = array{
+			data:         next
+			len:          arr.len
+			cap:          new_cap
+			element_size: int(elem_sz)
+			flags:        .noscan_data
+		}
+	}
+}
+
 // make_unmanaged_array allocates a V []T slice header backed by C.calloc.
 // Must be released via free_unmanaged_array (or free_noscan(arr.data)).
 @[inline; must_use]
@@ -186,7 +237,7 @@ pub fn new_unmanaged_buf[T](initial_cap int) UnmanagedBuf[T] {
 	}
 	c := if initial_cap < 16 { 16 } else { initial_cap }
 	return UnmanagedBuf[T]{
-		data: alloc_noscan_array[T](c)
+		data: unsafe { &T(alloc_noscan_raw(uint(c) * uint(sizeof(T)))) }
 		len:  0
 		cap:  c
 	}
@@ -200,7 +251,7 @@ pub fn (mut b UnmanagedBuf[T]) ensure_cap(min_cap int) {
 	}
 	if b.data == unsafe { nil } {
 		c := if min_cap < 16 { 16 } else { min_cap }
-		b.data = alloc_noscan_array[T](c)
+		b.data = unsafe { &T(alloc_noscan_raw(uint(c) * uint(sizeof(T)))) }
 		b.cap = c
 		return
 	}
@@ -208,8 +259,11 @@ pub fn (mut b UnmanagedBuf[T]) ensure_cap(min_cap int) {
 	if new_cap < min_cap {
 		new_cap = min_cap
 	}
-	elem_sz := uint(sizeof(T))
-	b.data = unsafe { &T(realloc_noscan_zero(b.data, uint(b.cap) * elem_sz, uint(new_cap) * elem_sz)) }
+	next := unsafe { C.realloc(b.data, uint(new_cap) * uint(sizeof(T))) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('UnmanagedBuf: out of memory')
+	}
+	b.data = unsafe { &T(next) }
 	b.cap = new_cap
 }
 
@@ -306,8 +360,12 @@ pub mut:
 @[must_use]
 pub fn new_noscan_slab[T](initial_cap int) NoscanSlab[T] {
 	cap := if initial_cap < 16 { 16 } else { initial_cap }
+	ptr := unsafe { &T(alloc_noscan_raw(uint(cap) * uint(sizeof(T)))) }
+	unsafe {
+		C.memset(ptr, 0, uint(sizeof(T)))
+	}
 	return NoscanSlab[T]{
-		data: alloc_noscan_array[T](cap)
+		data: ptr
 		len:  1 // index 0 reserved as nil
 		cap:  cap
 	}
@@ -317,7 +375,11 @@ pub fn new_noscan_slab[T](initial_cap int) NoscanSlab[T] {
 fn (mut s NoscanSlab[T]) ensure_cap(min_cap int) {
 	if s.data == unsafe { nil } {
 		cap := if min_cap < 16 { 16 } else { min_cap }
-		s.data = alloc_noscan_array[T](cap)
+		ptr := unsafe { &T(alloc_noscan_raw(uint(cap) * uint(sizeof(T)))) }
+		unsafe {
+			C.memset(ptr, 0, uint(sizeof(T)))
+		}
+		s.data = ptr
 		s.len = 1
 		s.cap = cap
 		return
@@ -329,8 +391,11 @@ fn (mut s NoscanSlab[T]) ensure_cap(min_cap int) {
 	for new_cap < min_cap {
 		new_cap *= 2
 	}
-	elem_sz := uint(sizeof(T))
-	s.data = unsafe { &T(realloc_noscan_zero(s.data, uint(s.cap) * elem_sz, uint(new_cap) * elem_sz)) }
+	next := unsafe { C.realloc(s.data, uint(new_cap) * uint(sizeof(T))) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('NoscanSlab: out of memory')
+	}
+	s.data = unsafe { &T(next) }
 	s.cap = new_cap
 }
 
@@ -438,9 +503,34 @@ pub mut:
 pub fn new_bump_arena(initial_cap u64) BumpArena {
 	cap := if initial_cap < 4096 { u64(4096) } else { initial_cap }
 	return BumpArena{
-		data:      make_unmanaged_array[u8](int(cap), int(cap))
+		data:      make_unmanaged_array_raw[u8](int(cap), int(cap))
 		used:      0
 		unmanaged: true
+	}
+}
+
+@[noinline]
+fn (mut a BumpArena) grow_bytes_cold(end u64) {
+	mut new_cap := if a.data.len == 0 { u64(4096) } else { u64(a.data.len) * 2 }
+	if new_cap < end {
+		new_cap = end + (end >> 1)
+	}
+	if a.unmanaged {
+		grow_unmanaged_array_raw(mut a.data, int(new_cap))
+		unsafe {
+			a.data.len = a.data.cap
+		}
+	} else {
+		mut new_data := []u8{len: int(new_cap), cap: int(new_cap)}
+		if a.used > 0 {
+			unsafe {
+				C.memcpy(new_data.data, a.data.data, int(a.used))
+			}
+		}
+		unsafe {
+			a.data.free()
+		}
+		a.data = new_data
 	}
 }
 
@@ -452,27 +542,7 @@ pub fn (mut a BumpArena) alloc_bytes(n u64, align u64) u32 {
 	aligned := (a.used + mask) & ~mask
 	end := aligned + n
 	if _unlikely_(end > u64(a.data.len)) {
-		mut new_cap := if a.data.len == 0 { u64(4096) } else { u64(a.data.len) * 2 }
-		if new_cap < end {
-			new_cap = end + (end >> 1)
-		}
-		if a.unmanaged {
-			grow_unmanaged_array(mut a.data, int(new_cap))
-			unsafe {
-				a.data.len = a.data.cap
-			}
-		} else {
-			mut new_data := []u8{len: int(new_cap), cap: int(new_cap)}
-			if a.used > 0 {
-				unsafe {
-					C.memcpy(new_data.data, a.data.data, int(a.used))
-				}
-			}
-			unsafe {
-				a.data.free()
-			}
-			a.data = new_data
-		}
+		a.grow_bytes_cold(end)
 	}
 	a.used = end
 	return u32(aligned)
@@ -962,6 +1032,34 @@ pub fn (mut p NodeSlabPool) alloc_node_fields(kind u16, class u8, bits u8, flags
 		wp[5] = node_id
 	}
 	zero_node_slots_inline(wp, slot_count)
+	p.count++
+	return NodeId(old_len)
+}
+
+// alloc_node_1slot reserves a 6-word header + 1 slot initialized directly to `slot0`.
+@[direct_array_access; inline]
+pub fn (mut p NodeSlabPool) alloc_node_1slot(kind u16, class u8, bits u8, flags u32, parent NodeId, pos i32, end i32, node_id u32, slot0 u32) NodeId {
+	old_len := p.words.len
+	need := old_len + node_header_words + 1
+	if _unlikely_(!p.unmanaged || p.words.data == unsafe { nil } || need > p.words.cap) {
+		nid := p.alloc_node_slow(kind, class, bits, flags, parent, pos, end, node_id, 1)
+		p.set_slot(nid, 0, slot0)
+		return nid
+	}
+	unsafe {
+		p.words.len = need
+	}
+	wp := unsafe { &u32(p.words.data) + old_len }
+	w0 := u32(kind) | (u32(class) << 16) | (u32(bits) << 24)
+	unsafe {
+		wp[0] = w0
+		wp[1] = flags
+		wp[2] = u32(parent)
+		wp[3] = u32(pos)
+		wp[4] = u32(end)
+		wp[5] = node_id
+		wp[6] = slot0
+	}
 	p.count++
 	return NodeId(old_len)
 }

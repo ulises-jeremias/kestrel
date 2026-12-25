@@ -281,10 +281,9 @@ const well_known_atom_texts = [
 
 struct AtomMeta {
 mut:
-	chunk_idx u32
-	offset    u32
-	len       u32
-	hash      u32
+	ptr  &u8 = unsafe { nil }
+	len  u32
+	hash u32
 }
 
 struct AtomSlotTable {
@@ -404,7 +403,7 @@ fn new_atom_slot_table(cap int) &AtomSlotTable {
 	tbl.slots = slots
 	tbl.mask = u32(cap - 1)
 	tbl.cap = cap
-	tbl.grow = (cap * 3) >> 2
+	tbl.grow = (cap * 5) >> 3
 	return tbl
 }
 
@@ -461,6 +460,27 @@ pub fn hash_ptr_32(ptr &u8, n int) u32 {
 	mut b := u64(0)
 	if n > 16 {
 		mut at := 0
+		if n > 32 {
+			mut h1 := k2 ^ u64(n)
+			for at + 32 < n {
+				mut w0 := u64(0)
+				mut w1 := u64(0)
+				mut w2 := u64(0)
+				mut w3 := u64(0)
+				unsafe {
+					C.memcpy(&w0, ptr + at, 8)
+					C.memcpy(&w1, ptr + at + 8, 8)
+					C.memcpy(&w2, ptr + at + 16, 8)
+					C.memcpy(&w3, ptr + at + 24, 8)
+				}
+				hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
+				hi1, lo1 := bits.mul_64(w2 ^ h1, w3 ^ k1)
+				h = lo0 ^ hi0
+				h1 = lo1 ^ hi1
+				at += 32
+			}
+			h ^= h1
+		}
 		for at + 16 < n {
 			mut w0 := u64(0)
 			mut w1 := u64(0)
@@ -545,11 +565,8 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, pt
 				local_idx := aid >> atom_shard_bits
 				seg, off := meta_seg_coords(local_idx)
 				meta := unsafe { s.meta_segs[seg][off] }
-				if int(meta.len) == len {
-					chunk_ptr := unsafe { s.chunks[meta.chunk_idx] }
-					if mem_eq_ptr(unsafe { chunk_ptr + meta.offset }, ptr, len) {
-						return aid
-					}
+				if int(meta.len) == len && mem_eq_ptr(meta.ptr, ptr, len) {
+					return aid
 				}
 			}
 		}
@@ -610,15 +627,15 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 			atom_chunk_size << (if sh > 6 { 6 } else { sh })
 		}
 		cap := if need > base_cap { need } else { base_cap }
-		s.chunks[s.chunk_count] = alloc_noscan_array[u8](cap)
+		s.chunks[s.chunk_count] = unsafe { &u8(alloc_noscan_raw(uint(cap))) }
 		s.active_chunk_cap = cap
 		s.chunk_count++
 		s.chunk_used = 0
 	}
 	chunk_idx := u32(s.chunk_count - 1)
 	offset := u32(s.chunk_used)
+	dst := unsafe { s.chunks[chunk_idx] + offset }
 	unsafe {
-		dst := s.chunks[chunk_idx] + offset
 		C.memcpy(dst, ptr, len)
 		dst[len] = 0
 	}
@@ -635,10 +652,9 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 	}
 	unsafe {
 		s.meta_segs[seg][off] = AtomMeta{
-			chunk_idx: chunk_idx
-			offset:    offset
-			len:       u32(len)
-			hash:      hash
+			ptr:  dst
+			len:  u32(len)
+			hash: hash
 		}
 	}
 	s.meta_len++
@@ -729,8 +745,26 @@ pub fn (mut t AtomTable) intern_with_hash(data []u8, hash u32) AtomId {
 	return t.intern_ptr_with_hash(unsafe { &u8(data.data) }, data.len, hash)
 }
 
+@[noinline; noescape: 'ptr'; nonnull: 'ptr']
+fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) AtomId {
+	mut msh := unsafe { &t.shards[s_idx] }
+	msh.mu.lock()
+	if msh.slot_tables[msh.slot_gen] != unsafe { nil } {
+		existing2 := msh.find_atom_lockfree(msh.slot_tables[msh.slot_gen], t.preseeded_count,
+			ptr, len, hash)
+		if existing2 != empty_atom_id {
+			msh.mu.unlock()
+			return existing2
+		}
+	}
+	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
+	aid := msh.insert_ptr(s_idx, base_local, ptr, len, hash)
+	msh.mu.unlock()
+	return aid
+}
+
 // intern_ptr_with_hash interns `len` bytes at `ptr` using precomputed `hash`.
-@[noescape: 'ptr'; nonnull: 'ptr']
+@[inline; noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId {
 	if len <= 0 {
 		return empty_atom_id
@@ -746,21 +780,7 @@ pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId
 			return existing
 		}
 	}
-	// Slow write path with double-check under per-shard mutex
-	mut msh := unsafe { &t.shards[s_idx] }
-	msh.mu.lock()
-	defer {
-		msh.mu.unlock()
-	}
-	if msh.slot_tables[msh.slot_gen] != unsafe { nil } {
-		existing2 := msh.find_atom_lockfree(msh.slot_tables[msh.slot_gen], t.preseeded_count,
-			ptr, len, hash)
-		if existing2 != empty_atom_id {
-			return existing2
-		}
-	}
-	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
-	return msh.insert_ptr(s_idx, base_local, ptr, len, hash)
+	return t.intern_ptr_slow(s_idx, ptr, len, hash)
 }
 
 // get looks up `s` without inserting, returning none if absent.
@@ -824,10 +844,9 @@ pub fn (t &AtomTable) text(id AtomId) string {
 	if _unlikely_(n <= 0) {
 		return ''
 	}
-	chunk_ptr := unsafe { sh.chunks[meta.chunk_idx] }
 	mut buf := unsafe { malloc_noscan(n + 1) }
 	unsafe {
-		C.memcpy(buf, chunk_ptr + meta.offset, n)
+		C.memcpy(buf, meta.ptr, n)
 		buf[n] = 0
 		return tos(buf, n)
 	}
@@ -855,9 +874,8 @@ pub fn (t &AtomTable) text_view(id AtomId) string {
 	if _unlikely_(meta.len == 0) {
 		return ''
 	}
-	chunk_ptr := unsafe { sh.chunks[meta.chunk_idx] }
 	return string{
-		str:    unsafe { chunk_ptr + meta.offset }
+		str:    meta.ptr
 		len:    int(meta.len)
 		is_lit: 1
 	}
@@ -913,8 +931,7 @@ pub fn (t &AtomTable) equals_ptr(id AtomId, ptr &u8, len int) bool {
 	if int(meta.len) != len {
 		return false
 	}
-	chunk_ptr := unsafe { sh.chunks[meta.chunk_idx] }
-	return mem_eq_ptr(unsafe { chunk_ptr + meta.offset }, ptr, len)
+	return mem_eq_ptr(meta.ptr, ptr, len)
 }
 
 // hash_of returns the stored 32-bit hash of atom `id` lock-free.

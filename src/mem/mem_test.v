@@ -1122,3 +1122,41 @@ fn test_wave21_swiss_u64_rehash_and_slab_grow() {
 	}
 	assert np.words.cap == 256
 }
+
+fn test_wave22_raw_arrays_1slot_and_atom_long_hash() {
+	mut raw := make_unmanaged_array_raw[u32](16, 0)
+	grow_unmanaged_array_raw(mut raw, 80)
+	assert raw.cap >= 80
+	unsafe {
+		raw.len = 2
+		raw[0] = 11
+		raw[1] = 22
+	}
+	assert raw[0] == 11 && raw[1] == 22
+	free_unmanaged_array(mut raw)
+
+	mut np := new_node_slab_pool(32)
+	defer {
+		np.free()
+	}
+	for i in 0 .. 20 {
+		id := np.alloc_node_1slot(79, 1, 0, 0, nil_node_id, i32(i), i32(i + 1), u32(i + 1),
+			u32(1000 + i))
+		assert np.kind(id) == 79
+		assert np.get_slot(id, 0) == u32(1000 + i)
+	}
+
+	// Verify 2-way hash_ptr_32 & AtomMeta.ptr direct path across >32B / >64B strings
+	mut atoms := new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+	for i in 0 .. 128 {
+		s := 'wave22_long_identifier_prefix_${i}_0123456789abcdef_0123456789abcdef'
+		aid := atoms.intern(s)
+		assert atoms.intern_ptr(unsafe { &u8(s.str) }, s.len) == aid
+		assert atoms.text_view(aid) == s
+		assert atoms.text(aid) == s
+		assert atoms.equals_str(aid, s)
+	}
+}

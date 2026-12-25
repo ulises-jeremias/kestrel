@@ -106,9 +106,8 @@ pub fn (mut f NodeFactory) new_token(kind SyntaxKind, pos i32, end i32, flags No
 @[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_identifier(atom mem.AtomId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	f.text_count++
-	id := f.alloc(.identifier, nb_none, flags, pos, end)
-	f.tree.set_field_row(id, &slot_text, u32(atom))
-	return id
+	f.node_count++
+	return f.tree.alloc_identifier(.identifier, flags, pos, end, atom)
 }
 
 @[inline]
@@ -120,9 +119,8 @@ pub fn (mut f NodeFactory) new_identifier_str(name string, pos i32, end i32, fla
 @[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_private_identifier(atom mem.AtomId, pos i32, end i32, flags NodeFlags) mem.NodeId {
 	f.text_count++
-	id := f.alloc(.private_identifier, nb_none, flags, pos, end)
-	f.tree.set_field_row(id, &slot_text, u32(atom))
-	return id
+	f.node_count++
+	return f.tree.alloc_identifier(.private_identifier, flags, pos, end, atom)
 }
 
 @[direct_array_access; inline]
