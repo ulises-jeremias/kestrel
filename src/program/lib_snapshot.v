@@ -367,6 +367,12 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name 
 // try_instantiate_fast_ex extends `try_instantiate_fast` with `skip_flows` to omit building
 // control-flow slabs/maps on `.d.ts` lib files when type checking skips them.
 pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
+	mut scratch := []u8{}
+	return s.try_instantiate_fast_ex_buf(lib_name, file_name, path, target, atoms, file_id,
+		want_hash, skip_text, skip_flows, mut scratch)
+}
+
+fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool, mut scratch []u8) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
 	if !s.enabled {
 		return none
 	}
@@ -405,6 +411,64 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_na
 		return none
 	}
 	disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
+	$if linux && !freestanding && !syscalls {
+		if !s.keep_in_memory {
+			fd := unsafe { C.open(&char(disk_path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
+			if fd < 0 {
+				return none
+			}
+			mut kst := C.stat{}
+			if unsafe { C.fstat(fd, &kst) } != 0 || (kst.st_mode & os.s_ifmt) != os.s_ifreg {
+				unsafe {
+					C.close(fd)
+				}
+				return none
+			}
+			ksz := int(kst.st_size)
+			if ksz > 40 && kst.st_size <= 256 * 1024 {
+				if scratch.cap < ksz {
+					scratch = []u8{len: ksz, cap: if ksz < 65536 { 65536 } else { ksz }}
+				} else {
+					unsafe {
+						scratch.len = ksz
+					}
+				}
+				mut got := 0
+				for got < ksz {
+					nr := unsafe { C.read(fd, &u8(scratch.data) + got, ksz - got) }
+					if nr <= 0 {
+						break
+					}
+					got += int(nr)
+				}
+				unsafe {
+					C.close(fd)
+				}
+				if got != ksz {
+					return none
+				}
+				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_mnsec) {
+					return none
+				}
+				text := if skip_text && !want_hash {
+					''
+				} else {
+					read_file_exact_fast(file_name, st_size) or { return none }
+				}
+				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex(scratch, file_name, path,
+					text, atoms, file_id, skip_flows) or { return none }
+				chash := if want_hash {
+					if chash_hdr != '' { chash_hdr } else { emit.compute_content_hash(text) }
+				} else {
+					''
+				}
+				return sf, bf, text, chash
+			}
+			unsafe {
+				C.close(fd)
+			}
+		}
+	}
 	if mut mp := os.mmap_open(disk_path, .read_only) {
 		view := unsafe { mp.bytes() }
 		if !check_klib_v6_stat(view, target, st_size, st_msec, st_mnsec) {
@@ -2354,9 +2418,13 @@ fn (mut r BinReader) read_str() !string {
 	if n == 0 {
 		return ''
 	}
-	s := r.data[r.pos..r.pos + n].bytestr()
-	r.pos += n
-	return s
+	unsafe {
+		buf := malloc_noscan(n + 1)
+		C.memcpy(buf, &r.data[r.pos], n)
+		buf[n] = 0
+		r.pos += n
+		return tos(buf, n)
+	}
 }
 
 fn (mut r BinReader) u32_view(n int) ![]u32 {
