@@ -1,6 +1,8 @@
 module diag
 
+import math.bits
 import mem
+import simd
 
 pub struct LineMap {
 pub:
@@ -8,7 +10,7 @@ pub:
 	is_ascii    bool
 }
 
-// new_line_map builds an ECMAScript LineMap using u64 SWAR newline scanning.
+// new_line_map builds an ECMAScript LineMap using single-pass fused SIMD newline scanning.
 // Recognizes '\n', '\r', '\r\n' (as a single break), U+2028 (LS), and U+2029 (PS).
 pub fn new_line_map(text string) LineMap {
 	if text == '' {
@@ -29,44 +31,143 @@ pub fn new_line_map(text string) LineMap {
 	return new_line_map_bytes(view)
 }
 
-// new_line_map_bytes builds an ECMAScript LineMap over raw UTF-8 byte slice `buf`.
+@[direct_array_access; inline]
+fn process_linemap_chunk_slow(buf []u8, n int, pos int, nl u16, cr u16, e2 u16, mut starts []i32) int {
+	mut next_pos := pos + 16
+	mut mask := nl | cr | e2
+	for mask != 0 {
+		k := bits.trailing_zeros_16(mask)
+		idx := pos + k
+		bit := u16(1) << k
+		if (nl & bit) != 0 {
+			starts << i32(idx + 1)
+			mask &= mask - 1
+		} else if (cr & bit) != 0 {
+			if idx + 1 < n && buf[idx + 1] == `\n` {
+				end_pos := idx + 2
+				starts << i32(end_pos)
+				if end_pos > next_pos {
+					next_pos = end_pos
+				}
+				if k + 1 < 16 {
+					mask &= u16(~(u32(3) << k))
+				} else {
+					mask &= mask - 1
+				}
+			} else {
+				starts << i32(idx + 1)
+				mask &= mask - 1
+			}
+		} else {
+			// 0xE2: U+2028 (E2 80 A8) or U+2029 (E2 80 A9)
+			if idx + 2 < n && buf[idx + 1] == 0x80 && (buf[idx + 2] == 0xa8 || buf[idx + 2] == 0xa9) {
+				end_pos := idx + 3
+				starts << i32(end_pos)
+				if end_pos > next_pos {
+					next_pos = end_pos
+				}
+			}
+			mask &= mask - 1
+		}
+	}
+	return next_pos
+}
+
+// new_line_map_bytes builds an ECMAScript LineMap over raw UTF-8 byte slice `buf`
+// in a single fused 16-byte SIMD pass (collecting line starts and ASCII status simultaneously).
 @[direct_array_access]
 pub fn new_line_map_bytes(buf []u8) LineMap {
 	n := buf.len
-	approx_lines := if n > 64 { mem.count_byte_swar(buf, `\n`) + 1 } else { 8 }
+	approx_lines := if n > 64 { n / 32 + 8 } else { 8 }
 	mut starts := []i32{cap: approx_lines}
 	starts << 0
-	mut ascii := true
 	mut pos := 0
-	for pos < n {
-		hit := mem.find_newline_swar(buf, pos)
-		if hit < 0 {
-			break
+	mut hi_acc := simd.U8x16{}
+	s_zero := simd.I8x16{}
+	if n >= 16 {
+		snl := mem.splat_u8x16_fast(`\n`)
+		scr := mem.splat_u8x16_fast(`\r`)
+		se2 := mem.splat_u8x16_fast(0xe2)
+		for pos + 32 <= n {
+			v0 := mem.load_u8x16(buf, pos)
+			v1 := mem.load_u8x16(buf, pos + 16)
+			cr0 := v0.eq(scr).bitmask()
+			e20 := v0.eq(se2).bitmask()
+			cr1 := v1.eq(scr).bitmask()
+			e21 := v1.eq(se2).bitmask()
+			if (cr0 | e20 | cr1 | e21) == 0 {
+				hi_acc = hi_acc.or(v0).or(v1)
+				mut nl0 := v0.eq(snl).bitmask()
+				for nl0 != 0 {
+					k := bits.trailing_zeros_16(nl0)
+					starts << i32(pos + k + 1)
+					nl0 &= nl0 - 1
+				}
+				mut nl1 := v1.eq(snl).bitmask()
+				for nl1 != 0 {
+					k := bits.trailing_zeros_16(nl1)
+					starts << i32(pos + 16 + k + 1)
+					nl1 &= nl1 - 1
+				}
+				pos += 32
+				continue
+			}
+			hi_acc = hi_acc.or(v0)
+			nl0 := v0.eq(snl).bitmask()
+			if (cr0 | e20) == 0 {
+				mut m0 := nl0
+				for m0 != 0 {
+					k := bits.trailing_zeros_16(m0)
+					starts << i32(pos + k + 1)
+					m0 &= m0 - 1
+				}
+				pos += 16
+				continue
+			}
+			pos = process_linemap_chunk_slow(buf, n, pos, nl0, cr0, e20, mut starts)
 		}
-		b := buf[hit]
-		if b == `\n` {
-			pos = hit + 1
-			starts << i32(pos)
-		} else if b == `\r` {
-			if hit + 1 < n && buf[hit + 1] == `\n` {
-				pos = hit + 2
-			} else {
-				pos = hit + 1
+		for pos + 16 <= n {
+			v := mem.load_u8x16(buf, pos)
+			hi_acc = hi_acc.or(v)
+			nl := v.eq(snl).bitmask()
+			cr := v.eq(scr).bitmask()
+			e2 := v.eq(se2).bitmask()
+			if (cr | e2) == 0 {
+				mut m := nl
+				for m != 0 {
+					k := bits.trailing_zeros_16(m)
+					starts << i32(pos + k + 1)
+					m &= m - 1
+				}
+				pos += 16
+				continue
 			}
-			starts << i32(pos)
-		} else {
-			// 0xE2: check for U+2028 (E2 80 A8) or U+2029 (E2 80 A9)
-			ascii = false
-			if hit + 2 < n && buf[hit + 1] == 0x80 && (buf[hit + 2] == 0xa8 || buf[hit + 2] == 0xa9) {
-				pos = hit + 3
-				starts << i32(pos)
-			} else {
-				pos = hit + 1
-			}
+			pos = process_linemap_chunk_slow(buf, n, pos, nl, cr, e2, mut starts)
 		}
 	}
-	if ascii {
-		ascii = mem.is_ascii_swar(buf)
+	mut ascii := !hi_acc.to_i8x16().lt(s_zero).any()
+	for pos < n {
+		b := buf[pos]
+		if b >= 0x80 {
+			ascii = false
+		}
+		if b == `\n` {
+			pos++
+			starts << i32(pos)
+		} else if b == `\r` {
+			if pos + 1 < n && buf[pos + 1] == `\n` {
+				pos += 2
+			} else {
+				pos++
+			}
+			starts << i32(pos)
+		} else if b == 0xe2 && pos + 2 < n && buf[pos + 1] == 0x80
+			&& (buf[pos + 2] == 0xa8 || buf[pos + 2] == 0xa9) {
+			pos += 3
+			starts << i32(pos)
+		} else {
+			pos++
+		}
 	}
 	return LineMap{
 		line_starts: starts
