@@ -1,5 +1,7 @@
 module fs
 
+import mem
+
 pub const directory_separator = `/`
 pub const url_scheme_separator = '://'
 
@@ -43,6 +45,12 @@ pub fn is_volume_char(c u8) bool {
 
 @[direct_array_access; inline]
 pub fn normalize_slashes(path string) string {
+	if path.len >= 16 {
+		if mem.find_byte_str_simd(path, 0, `\\`) >= 0 {
+			return path.replace('\\', '/')
+		}
+		return path
+	}
 	for i in 0 .. path.len {
 		if path[i] == `\\` {
 			return path.replace('\\', '/')
@@ -113,28 +121,41 @@ pub fn get_encoded_root_length(path string) int {
 		return 2
 	}
 
-	// URL
-	if scheme_end := path.index(url_scheme_separator) {
-		authority_start := scheme_end + url_scheme_separator.len
-		if authority_len := path[authority_start..].index('/') {
-			authority_end := authority_start + authority_len
-			scheme := path[..scheme_end]
-			authority := path[authority_start..authority_end]
-			if scheme == 'file' && (authority == '' || authority == 'localhost')
-				&& path.len > authority_end + 2 && is_volume_char(path[authority_end + 1]) {
-				vol_end := get_file_url_volume_separator_end(path, authority_end + 2)
-				if vol_end != -1 {
-					if vol_end == path.len {
-						return ~vol_end
-					}
-					if path[vol_end] == `/` {
-						return ~(vol_end + 1)
+	// URL: a scheme cannot contain '/', so stop immediately if '/' precedes ':'.
+	mut has_colon := false
+	for i in 0 .. ln {
+		c := path[i]
+		if c == `/` || c == `\\` {
+			break
+		}
+		if c == `:` {
+			has_colon = true
+			break
+		}
+	}
+	if has_colon {
+		if scheme_end := path.index(url_scheme_separator) {
+			authority_start := scheme_end + url_scheme_separator.len
+			if authority_len := path[authority_start..].index('/') {
+				authority_end := authority_start + authority_len
+				scheme := path[..scheme_end]
+				authority := path[authority_start..authority_end]
+				if scheme == 'file' && (authority == '' || authority == 'localhost')
+					&& path.len > authority_end + 2 && is_volume_char(path[authority_end + 1]) {
+					vol_end := get_file_url_volume_separator_end(path, authority_end + 2)
+					if vol_end != -1 {
+						if vol_end == path.len {
+							return ~vol_end
+						}
+						if path[vol_end] == `/` {
+							return ~(vol_end + 1)
+						}
 					}
 				}
+				return ~(authority_end + 1)
 			}
-			return ~(authority_end + 1)
+			return ~ln
 		}
-		return ~ln
 	}
 
 	return 0
@@ -209,11 +230,46 @@ pub fn ensure_trailing_directory_separator(path string) string {
 	return path
 }
 
+@[direct_array_access; inline]
+fn is_clean_relative_join(s string) bool {
+	if s.len == 0 {
+		return false
+	}
+	c0 := s[0]
+	if c0 == `/` || c0 == `\\` || c0 == `^` {
+		return false
+	}
+	if s.len > 1 && is_volume_char(c0) && s[1] == `:` {
+		return false
+	}
+	mut before_slash := true
+	for i in 0 .. s.len {
+		c := s[i]
+		if c == `\\` {
+			return false
+		}
+		if c == `/` {
+			before_slash = false
+		} else if before_slash && c == `:` {
+			return false
+		}
+	}
+	return true
+}
+
 // combine_path2 joins two path segments without varargs allocation.
 @[direct_array_access]
 pub fn combine_path2(first_path string, second_path string) string {
 	if second_path.len == 0 {
 		return normalize_slashes(first_path)
+	}
+	if first_path.len > 0 && first_path[0] == `/` && is_clean_relative_join(second_path)
+		&& (first_path.len < 16 || mem.find_byte_str_simd(first_path, 0, `\\`) < 0)
+		&& (first_path.len >= 16 || !first_path.contains('\\')) {
+		if first_path[first_path.len - 1] == `/` {
+			return first_path + second_path
+		}
+		return first_path + '/' + second_path
 	}
 	tp := normalize_slashes(second_path)
 	if first_path.len == 0 || get_root_length(tp) != 0 {
@@ -434,10 +490,83 @@ pub fn get_normalized_path_components(path string, current_directory string) []s
 	return reduce_path_components(get_path_components(path, current_directory))
 }
 
+// fast_reduce_abs_posix_path reduces `/a/b/../c/./d` in one stack pass without
+// allocating intermediate []string slices from split('/') / join('/').
+@[direct_array_access]
+fn fast_reduce_abs_posix_path(p string, keep_trailing_slash bool) (string, bool) {
+	if p.len == 0 || p[0] != `/` || (p.len > 1 && p[1] == `/`) {
+		return '', false
+	}
+	mut seg_starts := [128]int{}
+	mut seg_lens := [128]int{}
+	mut depth := 0
+	mut i := 1
+	n := p.len
+	for i < n {
+		for i < n && p[i] == `/` {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && p[i] != `/` {
+			i++
+		}
+		slen := i - start
+		if slen == 1 && p[start] == `.` {
+			continue
+		}
+		if slen == 2 && p[start] == `.` && p[start + 1] == `.` {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth >= 128 {
+			return '', false
+		}
+		seg_starts[depth] = start
+		seg_lens[depth] = slen
+		depth++
+	}
+	if depth == 0 {
+		return '/', true
+	}
+	mut out_len := 1 // leading '/'
+	for k in 0 .. depth {
+		if k > 0 {
+			out_len++
+		}
+		out_len += seg_lens[k]
+	}
+	if keep_trailing_slash {
+		out_len++
+	}
+	mut buf := []u8{len: out_len}
+	buf[0] = `/`
+	mut pos := 1
+	for k in 0 .. depth {
+		if k > 0 {
+			buf[pos] = `/`
+			pos++
+		}
+		slen := seg_lens[k]
+		unsafe {
+			C.memcpy(&buf[pos], &p.str[seg_starts[k]], slen)
+		}
+		pos += slen
+	}
+	if keep_trailing_slash {
+		buf[pos] = `/`
+	}
+	return buf.bytestr(), true
+}
+
 pub fn get_normalized_absolute_path(file_name string, current_directory string) string {
 	rl0 := get_root_length(file_name)
 	combined := if rl0 == 0 && current_directory != '' {
-		combine_paths(current_directory, file_name)
+		combine_path2(current_directory, file_name)
 	} else {
 		normalize_slashes(file_name)
 	}
@@ -451,6 +580,12 @@ pub fn get_normalized_absolute_path(file_name string, current_directory string) 
 			return ensure_trailing_directory_separator(simple)
 		}
 		return simple
+	}
+	if rl == 1 {
+		reduced, fast_ok := fast_reduce_abs_posix_path(combined, false)
+		if fast_ok {
+			return reduced
+		}
 	}
 	comps := get_normalized_path_components(combined, '')
 	res := get_path_from_path_components(comps)
@@ -468,6 +603,12 @@ pub fn normalize_path(path string) string {
 	simple, ok := simple_normalize_path(p)
 	if ok {
 		return simple
+	}
+	if p.len >= 1 && p[0] == `/` && (p.len == 1 || p[1] != `/`) {
+		reduced, fast_ok := fast_reduce_abs_posix_path(p, has_trailing_directory_separator(p))
+		if fast_ok {
+			return reduced
+		}
 	}
 	mut norm := get_normalized_absolute_path(p, '')
 	if norm != '' && has_trailing_directory_separator(p) {
@@ -630,7 +771,15 @@ pub fn extension(path string) string {
 	return ''
 }
 
+@[direct_array_access]
 pub fn try_get_extension_from_path(p string) string {
+	if p.len < 4 {
+		return ''
+	}
+	last := p[p.len - 1]
+	if last != `s` && last != `x` && last != `n` {
+		return ''
+	}
 	for ext in extensions_to_remove {
 		if file_extension_is(p, ext) {
 			return ext
@@ -639,7 +788,15 @@ pub fn try_get_extension_from_path(p string) string {
 	return ''
 }
 
+@[direct_array_access]
 pub fn remove_file_extension(path string) string {
+	if path.len < 3 {
+		return path
+	}
+	last := path[path.len - 1]
+	if last != `s` && last != `x` && last != `n` {
+		return path
+	}
 	for ext in extensions_to_remove {
 		if path.ends_with(ext) {
 			return path[..path.len - ext.len]

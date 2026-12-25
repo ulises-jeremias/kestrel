@@ -501,11 +501,13 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
 			}
 			diags := c.check_source_file(fidx)
-			if c.fast_node_types.count() > 32768 {
+			if c.fast_node_types.count() > 16384 {
 				c.fast_node_types.clear()
+				c.fast_node_types.shrink_to_fit()
 			}
-			if c.symbol_links.count() > 65536 {
+			if c.symbol_links.count() > 32768 {
 				c.symbol_links.clear()
+				c.symbol_links.shrink_to_fit()
 			}
 			if c.instantiation_cache.count() > 65536 {
 				c.instantiation_cache.clear()

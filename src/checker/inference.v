@@ -1669,6 +1669,48 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 		return mem.nil_signature_id, c.store.never_type
 	}
 
+	if !is_new && (c.store.flags(callee_type) & tf_union) != 0 {
+		members := c.get_union_members(callee_type)
+		if members.len > 1 && members.len <= 8 {
+			mut member_rets := []mem.TypeId{cap: members.len}
+			mut first_sig := mem.nil_signature_id
+			mut ok_all := true
+			prev_sup_u := c.suppress_errors
+			prev_hit_u := c.suppressed_diag_hit
+			diag_mark_u := c.file_diagnostics.len
+			c.suppress_errors = true
+			for mi, m in members {
+				c.suppressed_diag_hit = false
+				msig, mret := c.resolve_call_ex(expr, m, is_new, type_args, args, synthetic_arg0)
+				if c.suppressed_diag_hit || msig == mem.nil_signature_id
+					|| mret == c.store.error_type {
+					ok_all = false
+					break
+				}
+				if mi == 0 {
+					first_sig = msig
+				}
+				member_rets << mret
+			}
+			if c.file_diagnostics.len > diag_mark_u {
+				c.file_diagnostics.trim(diag_mark_u)
+			}
+			c.suppress_errors = prev_sup_u
+			c.suppressed_diag_hit = prev_hit_u
+			if ok_all && member_rets.len == members.len {
+				combined_ret := c.get_union_type(member_rets)
+				unsafe {
+					member_rets.free()
+				}
+				c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), first_sig)
+				return first_sig, combined_ret
+			}
+			unsafe {
+				member_rets.free()
+			}
+		}
+	}
+
 	sigs := if is_new {
 		c.get_construct_signatures_of_type(callee_type)
 	} else {
@@ -2262,6 +2304,45 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			ctx.skip_identical = false
 			c.infer_rest_tuple_arg(mut ctx, sig_id, type_params, args, pass1_args, empty_view[mem.TypeId]())
 			ctx.skip_identical = true
+			if !report_errors {
+				raw_this_pre := c.get_sig_this_type(sig_id)
+				if raw_this_pre != mem.nil_type_id && (c.store.flags(raw_this_pre) & tf_void) == 0
+					&& !c.ctx_has_type_param(mut ctx, raw_this_pre) {
+					callee_pre := c.sf.tree.expression_of(call_expr)
+					if c.sf.kind(callee_pre) == .property_access_expression {
+						recv_pre := c.check_expression(c.sf.tree.expression_of(callee_pre))
+						if !c.is_type_assignable_to(recv_pre, raw_this_pre) {
+							if has_ret_ctx {
+								c.release_inference_context(mut ret_ctx)
+							}
+							c.release_inference_context(mut ctx)
+							return sig_id, raw_sig_ret, false
+						}
+					}
+				}
+				for i, arg in args {
+					if pass1_args[i] == mem.nil_type_id || c.is_context_sensitive_expr(arg) {
+						continue
+					}
+					p_ty := c.get_param_type_for_sig_id_arg(sig_id, i, has_rest)
+					if p_ty == mem.nil_type_id || c.ctx_has_type_param(mut ctx, p_ty) {
+						continue
+					}
+					ok_p1 := if c.in_strict_overload_pass
+						&& (c.store.flags(pass1_args[i]) & tf_any) != 0 {
+						c.is_type_strict_subtype_of(pass1_args[i], p_ty)
+					} else {
+						c.is_type_assignable_to(pass1_args[i], p_ty)
+					}
+					if !ok_p1 {
+						if has_ret_ctx {
+							c.release_inference_context(mut ret_ctx)
+						}
+						c.release_inference_context(mut ctx)
+						return sig_id, raw_sig_ret, false
+					}
+				}
+			}
 			// Compute contextual return-type inferences as non-mutating fallback for Pass 2 context;
 			// only commit into ctx.inferences after Pass 2 for type params with no arg candidates.
 			if ctx_ret != mem.nil_type_id && raw_sig_ret != mem.nil_type_id && !has_ret_ctx {
@@ -2491,6 +2572,26 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 
 	// Check arguments against instantiated parameter types
 	mut all_ok := true
+	if !report_errors && type_params.len == 0 && pre_arg_types.len == args.len {
+		for i, arg in args {
+			if pre_arg_types[i] == mem.nil_type_id || c.sf.kind(arg) == .spread_element {
+				continue
+			}
+			p_ty := c.get_param_type_for_sig_id_arg(inst_sig_id, i, has_rest)
+			if p_ty == mem.nil_type_id {
+				continue
+			}
+			ok_arg := if c.in_strict_overload_pass
+				&& (c.store.flags(pre_arg_types[i]) & tf_any) != 0 {
+				c.is_type_strict_subtype_of(pre_arg_types[i], p_ty)
+			} else {
+				c.is_type_assignable_to(pre_arg_types[i], p_ty)
+			}
+			if !ok_arg {
+				return inst_sig_id, c.get_sig_ret_type(inst_sig_id), false
+			}
+		}
+	}
 	for i, arg in args {
 		if c.sf.kind(arg) == .spread_element {
 			sp_expr := c.sf.tree.expression_of(arg)
@@ -2516,6 +2617,8 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		if p_ty == mem.nil_type_id {
 			continue
 		}
+		arg_unw := binder.skip_parentheses(c.sf, arg)
+		arg_unw_k := c.sf.kind(arg_unw)
 		arg_ty := if pre_arg_types.len == args.len && pre_arg_types[i] != mem.nil_type_id {
 			pre_arg_types[i]
 		} else if pass1_args.len == args.len && pass1_args[i] != mem.nil_type_id
@@ -2529,10 +2632,10 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			&& (pass2_ptys[i] == p_ty
 				|| (pass2_args[i] == p_ty && pass2_ptys[i] != mem.nil_type_id
 					&& c.store.kind(c.get_param_type_for_sig_id_arg(sig_id, i, has_rest)) == .type_parameter)
-				|| ((c.sf.kind(arg) == .call_expression
-					|| c.sf.kind(arg) in [.arrow_function, .function_expression])
+				|| ((arg_unw_k == .call_expression
+					|| arg_unw_k in [.arrow_function, .function_expression])
 					&& (((c.store.flags(pass2_ptys[i]) & (tf_unknown | tf_any)) != 0)
-						|| c.same_callable_param_types(pass2_ptys[i], p_ty))
+						|| c.same_callable_param_types_for_node(pass2_ptys[i], p_ty, arg_unw))
 					&& c.is_type_assignable_to(pass2_args[i], p_ty))) {
 			pass2_args[i]
 		} else {
@@ -3229,6 +3332,116 @@ fn (mut c Checker) same_callable_param_types(a mem.TypeId, b mem.TypeId) bool {
 		if c.get_sig_param_type_raw(sa[0], u32(i)) != c.get_sig_param_type_raw(sb[0], u32(i)) {
 			return false
 		}
+	}
+	return true
+}
+
+fn (mut c Checker) same_callable_param_types_for_node(a mem.TypeId, b mem.TypeId, fn_node mem.NodeId) bool {
+	if a == mem.nil_type_id || b == mem.nil_type_id {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	fk := c.sf.kind(fn_node)
+	if fk != .arrow_function && fk != .function_expression {
+		return c.same_callable_param_types(a, b)
+	}
+	na := c.get_non_nullable_type(a)
+	nb := c.get_non_nullable_type(b)
+	if na == nb {
+		return true
+	}
+	sa := c.get_call_signatures_of_type(na)
+	sb := c.get_call_signatures_of_type(nb)
+	if sa.len == 0 || sb.len == 0 {
+		return false
+	}
+	p_len := c.sf.tree.list_len(c.sf.tree.parameters_of(fn_node))
+	if p_len == 0 {
+		return true
+	}
+	s0 := c.store.get_sig(sa[0])
+	s1 := c.store.get_sig(sb[0])
+	limit := if p_len < int(s0.params_len) && p_len < int(s1.params_len) {
+		p_len
+	} else {
+		if s0.params_len != s1.params_len {
+			return false
+		}
+		int(s0.params_len)
+	}
+	for i in 0 .. limit {
+		if c.get_sig_param_type_raw(sa[0], u32(i)) != c.get_sig_param_type_raw(sb[0], u32(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut c Checker) type_can_accept_callable(ty mem.TypeId) bool {
+	return c.type_can_accept_callable_depth(ty, 0)
+}
+
+fn (mut c Checker) type_can_accept_callable_depth(ty mem.TypeId, depth int) bool {
+	if ty == mem.nil_type_id || depth > 4 {
+		return true
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_any | tf_unknown | tf_never | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution | tf_non_primitive)) != 0 {
+		return true
+	}
+	if d.kind in [.type_parameter, .indexed_access, .conditional, .substitution] {
+		return true
+	}
+	if (d.flags & (tf_primitive | tf_literal | tf_enum_literal | tf_void | tf_undefined | tf_null)) != 0 {
+		return false
+	}
+	if (d.flags & tf_union) != 0 {
+		for i in 0 .. d.scalar1 {
+			if c.type_can_accept_callable_depth(c.store.type_list_at(d.scalar0 + i), depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if (d.flags & tf_intersection) != 0 {
+		for i in 0 .. d.scalar1 {
+			if !c.type_can_accept_callable_depth(c.store.type_list_at(d.scalar0 + i), depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if d.kind == .tuple || c.is_array_type(ty) {
+		return false
+	}
+	if (d.flags & tf_object) != 0 {
+		if d.symbol != 0 {
+			sname := c.env.symbol_name(d.symbol)
+			if sname in ['Function', 'CallableFunction', 'NewableFunction', 'Object'] {
+				return true
+			}
+		}
+		rm := c.resolve_structured_type_members(ty)
+		if rm.call_sigs_len > 0 || c.get_call_signatures_of_type(ty).len > 0 {
+			return true
+		}
+		if rm.props_len == 0 && rm.ctor_sigs_len == 0 && rm.indices_len == 0 {
+			return true
+		}
+		for pi in 0 .. rm.props_len {
+			p := c.store.prop_at(rm.props_start + pi)
+			if p.is_optional() {
+				continue
+			}
+			pname := c.env.atom_text(p.name_atom)
+			if pname !in ['apply', 'bind', 'call', 'toString', 'length', 'name', 'prototype',
+				'arguments', 'caller'] && !pname.starts_with('__@') {
+				return false
+			}
+		}
+		return true
 	}
 	return true
 }

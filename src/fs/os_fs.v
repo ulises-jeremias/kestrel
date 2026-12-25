@@ -431,6 +431,7 @@ pub struct DirCache {
 mut:
 	base         VFS
 	enabled      u64 = 1
+	gen          u64
 	mu           sync.RwMutex
 	file_exists_ map[string]bool
 	dir_exists_  map[string]bool
@@ -457,6 +458,7 @@ pub fn (mut c DirCache) disable_and_clear() {
 
 pub fn (mut c DirCache) clear() {
 	c.mu.lock()
+	c.gen++
 	c.file_exists_.clear()
 	c.dir_exists_.clear()
 	c.entries_.clear()
@@ -467,6 +469,7 @@ pub fn (mut c DirCache) clear() {
 
 pub fn (mut c DirCache) invalidate(path string) {
 	c.mu.lock()
+	c.gen++
 	c.file_exists_.delete(path)
 	c.dir_exists_.delete(path)
 	c.entries_.delete(path)
@@ -504,10 +507,13 @@ fn sorted_str_contains(arr []string, target string) bool {
 
 pub fn (c &DirCache) file_exists(path string) bool {
 	mut self := unsafe { c }
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	mut g := u64(0)
+	en := stdatomic.load_u64(&self.enabled) != 0
+	if en {
 		parent := get_directory_path(path)
 		base := get_base_file_name(path)
 		self.mu.rlock()
+		g = self.gen
 		if v := self.file_exists_[path] {
 			self.mu.runlock()
 			return v
@@ -522,9 +528,11 @@ pub fn (c &DirCache) file_exists(path string) bool {
 		self.mu.runlock()
 	}
 	res := self.base.file_exists(path)
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
-		self.file_exists_[path] = res
+		if self.gen == g {
+			self.file_exists_[path] = res
+		}
 		self.mu.unlock()
 	}
 	return res
@@ -532,11 +540,14 @@ pub fn (c &DirCache) file_exists(path string) bool {
 
 pub fn (c &DirCache) directory_exists(path string) bool {
 	mut self := unsafe { c }
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	mut g := u64(0)
+	en := stdatomic.load_u64(&self.enabled) != 0
+	if en {
 		trimmed := remove_trailing_directory_separator(path)
 		parent := get_directory_path(trimmed)
 		base := get_base_file_name(trimmed)
 		self.mu.rlock()
+		g = self.gen
 		if v := self.dir_exists_[path] {
 			self.mu.runlock()
 			return v
@@ -551,9 +562,11 @@ pub fn (c &DirCache) directory_exists(path string) bool {
 		self.mu.runlock()
 	}
 	res := self.base.directory_exists(path)
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
-		self.dir_exists_[path] = res
+		if self.gen == g {
+			self.dir_exists_[path] = res
+		}
 		self.mu.unlock()
 	}
 	return res
@@ -574,8 +587,11 @@ pub fn (mut c DirCache) remove(path string) ! {
 }
 
 pub fn (mut c DirCache) get_accessible_entries(path string) AccessibleEntries {
-	if stdatomic.load_u64(&c.enabled) != 0 {
+	mut g := u64(0)
+	en := stdatomic.load_u64(&c.enabled) != 0
+	if en {
 		c.mu.rlock()
+		g = c.gen
 		if v := c.entries_[path] {
 			c.mu.runlock()
 			return v
@@ -583,9 +599,11 @@ pub fn (mut c DirCache) get_accessible_entries(path string) AccessibleEntries {
 		c.mu.runlock()
 	}
 	res := c.base.get_accessible_entries(path)
-	if stdatomic.load_u64(&c.enabled) != 0 {
+	if en && stdatomic.load_u64(&c.enabled) != 0 {
 		c.mu.lock()
-		c.entries_[path] = res
+		if c.gen == g {
+			c.entries_[path] = res
+		}
 		c.mu.unlock()
 	}
 	return res
@@ -593,8 +611,11 @@ pub fn (mut c DirCache) get_accessible_entries(path string) AccessibleEntries {
 
 pub fn (c &DirCache) realpath(path string) string {
 	mut self := unsafe { c }
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	mut g := u64(0)
+	en := stdatomic.load_u64(&self.enabled) != 0
+	if en {
 		self.mu.rlock()
+		g = self.gen
 		if v := self.realpath_[path] {
 			self.mu.runlock()
 			return v
@@ -602,9 +623,11 @@ pub fn (c &DirCache) realpath(path string) string {
 		self.mu.runlock()
 	}
 	res := self.base.realpath(path)
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
-		self.realpath_[path] = res
+		if self.gen == g {
+			self.realpath_[path] = res
+		}
 		self.mu.unlock()
 	}
 	return res
@@ -612,8 +635,11 @@ pub fn (c &DirCache) realpath(path string) string {
 
 pub fn (c &DirCache) stat(path string) FileStat {
 	mut self := unsafe { c }
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	mut g := u64(0)
+	en := stdatomic.load_u64(&self.enabled) != 0
+	if en {
 		self.mu.rlock()
+		g = self.gen
 		if v := self.stat_[path] {
 			self.mu.runlock()
 			return v
@@ -621,9 +647,11 @@ pub fn (c &DirCache) stat(path string) FileStat {
 		self.mu.runlock()
 	}
 	res := self.base.stat(path)
-	if stdatomic.load_u64(&self.enabled) != 0 {
+	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
-		self.stat_[path] = res
+		if self.gen == g {
+			self.stat_[path] = res
+		}
 		self.mu.unlock()
 	}
 	return res

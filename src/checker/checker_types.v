@@ -2962,8 +2962,7 @@ fn (mut c Checker) expand_deferred_alias_type_ref(ty mem.TypeId) mem.TypeId {
 	if asym == nil_global_symbol_id {
 		return ty
 	}
-	if c.resolving_declared_symbols.contains(u64(asym))
-		|| c.alias_expand_depth >= max_instantiation_depth {
+	if c.resolving_declared_symbols.contains(u64(asym)) || c.alias_expand_depth >= 16 {
 		return ty
 	}
 	sym := c.env.get_symbol_compact(asym)
@@ -2984,16 +2983,68 @@ fn (mut c Checker) expand_deferred_alias_type_ref(ty mem.TypeId) mem.TypeId {
 	}
 	args := c.store.type_list_slice(d.scalar0, d.scalar1)
 	eff_args := c.fill_default_type_arguments(tp_list, args)
+	akey := hash_alias_inst(asym, eff_args)
+	if cached_al := c.store.lookup_alias_inst(akey, asym, eff_args) {
+		if eff_args.data != args.data {
+			unsafe {
+				eff_args.free()
+			}
+		}
+		c.expanded_alias_cache.set(u64(ty), cached_al)
+		return cached_al
+	}
+	if _ := c.lookup_alias_frame(akey, asym, eff_args) {
+		c.rules.note_cycle()
+		if eff_args.data != args.data {
+			unsafe {
+				eff_args.free()
+			}
+		}
+		return ty
+	}
+	if c.active_alias_sym_count(asym) >= 4 {
+		c.rules.note_cycle()
+		if eff_args.data != args.data {
+			unsafe {
+				eff_args.free()
+			}
+		}
+		return ty
+	}
 	mapper := c.store.create_type_mapper(tp_list, eff_args)
+	c.push_alias_frame(akey, asym, eff_args, ty)
 	c.alias_expand_depth++
+	seq0 := c.rules.cycle_seq
 	lim0 := c.rules.limit_seq
 	dseq0 := c.def_cycle_seq
 	res := c.instantiate_type(body, mapper)
 	c.alias_expand_depth--
-	if res != c.store.error_type && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-		c.expanded_alias_cache.set(u64(ty), res)
+	c.pop_alias_frame()
+	mut final_res := res
+	if res != c.store.error_type && res != c.store.resolving_type
+		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+		if c.rules.cycle_seq == seq0 {
+			final_res = c.store.store_alias_inst(akey, asym, eff_args, res)
+		}
+		c.expanded_alias_cache.set(u64(ty), final_res)
+	} else if c.active_alias_frames.len == 0 && c.resolving_declared_symbols.count() == 0
+		&& c.def_cycle_seq == dseq0 {
+		cached_val := if res == c.store.error_type || res == c.store.resolving_type {
+			ty
+		} else {
+			res
+		}
+		c.expanded_alias_cache.set(u64(ty), cached_val)
+		final_res = cached_val
+	} else if res == c.store.error_type {
+		final_res = ty
 	}
-	return res
+	if eff_args.data != args.data {
+		unsafe {
+			eff_args.free()
+		}
+	}
+	return final_res
 }
 
 fn (mut c Checker) expand_mapped_alias_type_ref(ty mem.TypeId) mem.TypeId {
@@ -3548,9 +3599,14 @@ fn (mut c Checker) evaluate_mapped_type_worker(mapped_id mem.TypeId) mem.TypeId 
 				indices = []IndexInfo{cap: 2}
 				has_indices = true
 			}
+			eff_val_ty := if is_opt && c.strict_null_checks() {
+				c.get_optional_type(val_ty, true)
+			} else {
+				val_ty
+			}
 			indices << IndexInfo{
 				key_type:    out_key
-				value_type:  val_ty
+				value_type:  eff_val_ty
 				is_readonly: is_ro
 			}
 		}
@@ -3864,7 +3920,16 @@ pub fn (mut c Checker) get_union_type(types []mem.TypeId) mem.TypeId {
 			flat[j + 1] = key
 		}
 	} else {
-		c.sort_union_members_qsort(mut flat, 0, flat.len - 1)
+		mut already_sorted := true
+		for i := 1; i < flat.len; i++ {
+			if c.union_member_less(flat[i], flat[i - 1]) {
+				already_sorted = false
+				break
+			}
+		}
+		if !already_sorted {
+			c.sort_union_members_qsort(mut flat, 0, flat.len - 1)
+		}
 	}
 	res_u := c.store.get_union_type_raw(flat, mem.nil_type_id)
 	unsafe {
@@ -3972,18 +4037,24 @@ fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 			}
 		}
 		.type_reference {
-			sa := if ta.type0 != mem.nil_type_id {
-				c.store.get(ta.type0).symbol
-			} else {
-				nil_global_symbol_id
-			}
-			sb := if tb.type0 != mem.nil_type_id {
-				c.store.get(tb.type0).symbol
-			} else {
-				nil_global_symbol_id
-			}
-			if sa != sb {
-				return sa < sb
+			if ta.type0 != tb.type0 {
+				sa := if ta.symbol != nil_global_symbol_id {
+					ta.symbol
+				} else if ta.type0 != mem.nil_type_id {
+					c.store.get(ta.type0).symbol
+				} else {
+					nil_global_symbol_id
+				}
+				sb := if tb.symbol != nil_global_symbol_id {
+					tb.symbol
+				} else if tb.type0 != mem.nil_type_id {
+					c.store.get(tb.type0).symbol
+				} else {
+					nil_global_symbol_id
+				}
+				if sa != sb {
+					return sa < sb
+				}
 			}
 			if ta.scalar1 != tb.scalar1 {
 				return ta.scalar1 < tb.scalar1
@@ -8729,6 +8800,12 @@ fn (mut c Checker) type_contains_type_parameter_depth(ty mem.TypeId, depth int, 
 }
 
 fn (mut c Checker) type_has_actual_type_parameter(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return false
+	}
+	if (c.store.get_tp_var_bits(ty) & 3) == 1 {
+		return false
+	}
 	return c.type_has_actual_tp_depth(ty, 0)
 }
 
@@ -8736,7 +8813,13 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 16 {
 		return false
 	}
+	if (c.store.get_tp_var_bits(ty) & 3) == 1 {
+		return false
+	}
 	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
 	if d.kind == .type_parameter {
 		sym := c.env.get_symbol_compact(d.symbol)
 		decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
@@ -8932,10 +9015,14 @@ fn (mut c Checker) get_base_constraint_of_type_inner(ty mem.TypeId, depth int) m
 		return c.get_base_constraint_of_type_depth(eff, depth + 1)
 	}
 	d := c.store.get(ty)
-	if d.kind == .type_reference && c.is_deferred_cond_or_indexed_alias(d.type0) {
+	if d.kind == .type_reference && c.alias_expand_depth < 12
+		&& c.is_deferred_cond_or_indexed_alias(d.type0) {
 		expanded := c.expand_deferred_alias_type_ref(ty)
 		if expanded != mem.nil_type_id && expanded != ty {
-			return c.get_base_constraint_of_type_depth(expanded, depth + 1)
+			c.alias_expand_depth++
+			bc := c.get_base_constraint_of_type_depth(expanded, depth + 1)
+			c.alias_expand_depth--
+			return bc
 		}
 	}
 	if d.kind == .type_parameter {

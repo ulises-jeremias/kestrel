@@ -7,7 +7,13 @@ import os
 import sync
 import sync.stdatomic
 
-const vfs_cache_shards = 16
+$if linux && !freestanding && !syscalls {
+	#include <sys/syscall.h>
+
+	fn C.syscall(number i64, args ...voidptr) i64
+}
+
+const vfs_cache_shards = 64
 const vfs_shard_mask = u32(vfs_cache_shards - 1)
 const vfs_kind_missing = u8(1)
 const vfs_kind_file = u8(2)
@@ -43,10 +49,19 @@ mut:
 @[ignore_overflow; inline; noalloc]
 fn hash_bytes_64(ptr &u8, n int) u64 {
 	mut h := u64(0xcbf29ce484222325)
+	mut i := 0
 	unsafe {
-		for i in 0 .. n {
+		for i + 8 <= n {
+			w := u64(ptr[i]) | (u64(ptr[i + 1]) << 8) | (u64(ptr[i + 2]) << 16) | (u64(ptr[i + 3]) << 24) | (u64(ptr[i + 4]) << 32) | (u64(ptr[i + 5]) << 40) | (u64(ptr[i + 6]) << 48) | (u64(ptr[i + 7]) << 56)
+			h ^= w
+			h *= u64(0x9e3779b97f4a7c15)
+			h ^= h >> 29
+			i += 8
+		}
+		for i < n {
 			h ^= u64(ptr[i])
 			h *= u64(0x100000001b3)
+			i++
 		}
 	}
 	h ^= h >> 33
@@ -55,27 +70,33 @@ fn hash_bytes_64(ptr &u8, n int) u64 {
 	return h | u64(1)
 }
 
-@[ignore_overflow; inline; noalloc]
+@[ignore_overflow; inline]
 fn hash_joined_bytes_64(dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, name_len int) u64 {
-	mut h := u64(0xcbf29ce484222325)
-	unsafe {
-		for i in 0 .. dir_len {
-			h ^= u64(dir_ptr[i])
-			h *= u64(0x100000001b3)
+	full_len := dir_len + (if has_sep { 0 } else { 1 }) + name_len
+	if full_len <= 512 {
+		mut stack_buf := [512]u8{}
+		unsafe {
+			C.memcpy(&stack_buf[0], dir_ptr, dir_len)
+			mut p := dir_len
+			if !has_sep {
+				stack_buf[p] = `/`
+				p++
+			}
+			C.memcpy(&stack_buf[p], name_ptr, name_len)
 		}
-		if !has_sep {
-			h ^= u64(`/`)
-			h *= u64(0x100000001b3)
-		}
-		for i in 0 .. name_len {
-			h ^= u64(name_ptr[i])
-			h *= u64(0x100000001b3)
-		}
+		return hash_bytes_64(&stack_buf[0], full_len)
 	}
-	h ^= h >> 33
-	h *= u64(0xff51afd7ed558ccd)
-	h ^= h >> 33
-	return h | u64(1)
+	mut buf := []u8{len: full_len}
+	unsafe {
+		C.memcpy(buf.data, dir_ptr, dir_len)
+		mut p := dir_len
+		if !has_sep {
+			buf[p] = `/`
+			p++
+		}
+		C.memcpy(&u8(buf.data) + p, name_ptr, name_len)
+	}
+	return hash_bytes_64(&u8(buf.data), full_len)
 }
 
 @[direct_array_access]
@@ -237,6 +258,180 @@ fn (mut m UnmanagedStrU8Map) clear() {
 	m.grow = 0
 }
 
+struct UnmanagedStrI32Slot {
+mut:
+	hash u64
+	off  u32
+	len  u32
+	val  i32
+}
+
+// UnmanagedStrI32Map maps string -> i32 in C-heap memory with zero Boehm GC allocations.
+// A stored slot has `hash != 0`; `get_or` returns `missing_val` when absent.
+struct UnmanagedStrI32Map {
+mut:
+	slots      []UnmanagedStrI32Slot
+	text_arena []u8
+	mask       u32
+	len        int
+	grow       int
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedStrI32Map) rehash(new_cap int) {
+	mut old := unsafe { m.slots }
+	mut next := mem.make_unmanaged_array[UnmanagedStrI32Slot](new_cap, new_cap)
+	m.slots = next
+	m.mask = u32(new_cap - 1)
+	m.grow = (new_cap * 3) >> 2
+	m.len = 0
+	for i in 0 .. old.len {
+		s := old[i]
+		if s.hash != 0 {
+			mut idx := u32(s.hash) & m.mask
+			for m.slots[idx].hash != 0 {
+				idx = (idx + 1) & m.mask
+			}
+			m.slots[idx] = s
+			m.len++
+		}
+	}
+	mem.free_unmanaged_array(mut old)
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedStrI32Map) reserve(entries int) {
+	mut cap := 64
+	target := entries + (entries >> 1) + 16
+	for cap < target {
+		cap <<= 1
+	}
+	if cap > m.slots.len {
+		m.rehash(cap)
+	}
+}
+
+@[direct_array_access]
+fn (m &UnmanagedStrI32Map) get_or(key string, missing_val i32) i32 {
+	if m.slots.len == 0 {
+		return missing_val
+	}
+	h := hash_bytes_64(key.str, key.len)
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			return missing_val
+		}
+		if s.hash == h && s.len == u32(key.len) {
+			unsafe {
+				if key == '' || C.memcmp(&m.text_arena[s.off], key.str, key.len) == 0 {
+					return s.val
+				}
+			}
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return missing_val
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedStrI32Map) set(key string, val i32) {
+	if m.slots.len == 0 {
+		m.rehash(64)
+	} else if m.len >= m.grow {
+		m.rehash(m.slots.len * 2)
+	}
+	h := hash_bytes_64(key.str, key.len)
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			off := u32(m.text_arena.len)
+			need := m.text_arena.len + key.len
+			if need > m.text_arena.cap {
+				mem.grow_unmanaged_array(mut m.text_arena, need)
+			}
+			unsafe {
+				if key != '' {
+					C.memcpy(&m.text_arena[off], key.str, key.len)
+				}
+				m.text_arena.len = need
+			}
+			m.slots[idx] = UnmanagedStrI32Slot{
+				hash: h
+				off:  off
+				len:  u32(key.len)
+				val:  val
+			}
+			m.len++
+			return
+		}
+		if s.hash == h && s.len == u32(key.len) {
+			unsafe {
+				if key == '' || C.memcmp(&m.text_arena[s.off], key.str, key.len) == 0 {
+					m.slots[idx].val = val
+					return
+				}
+			}
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
+// insert_if_absent inserts `val` if `key` is not present and returns true when inserted.
+@[direct_array_access]
+fn (mut m UnmanagedStrI32Map) insert_if_absent(key string, val i32) bool {
+	if m.slots.len == 0 {
+		m.rehash(64)
+	} else if m.len >= m.grow {
+		m.rehash(m.slots.len * 2)
+	}
+	h := hash_bytes_64(key.str, key.len)
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			off := u32(m.text_arena.len)
+			need := m.text_arena.len + key.len
+			if need > m.text_arena.cap {
+				mem.grow_unmanaged_array(mut m.text_arena, need)
+			}
+			unsafe {
+				if key != '' {
+					C.memcpy(&m.text_arena[off], key.str, key.len)
+				}
+				m.text_arena.len = need
+			}
+			m.slots[idx] = UnmanagedStrI32Slot{
+				hash: h
+				off:  off
+				len:  u32(key.len)
+				val:  val
+			}
+			m.len++
+			return true
+		}
+		if s.hash == h && s.len == u32(key.len) {
+			unsafe {
+				if key == '' || C.memcmp(&m.text_arena[s.off], key.str, key.len) == 0 {
+					return false
+				}
+			}
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return false
+}
+
+fn (mut m UnmanagedStrI32Map) clear() {
+	mem.free_unmanaged_array(mut m.slots)
+	mem.free_unmanaged_array(mut m.text_arena)
+	m.mask = 0
+	m.len = 0
+	m.grow = 0
+}
+
 @[heap]
 struct VfsExtraMaps {
 mut:
@@ -282,12 +477,38 @@ pub fn new_sharded_dir_cache(base fs.VFS) &ShardedDirCache {
 
 @[ignore_overflow; inline; noalloc]
 fn vfs_shard_idx(path string) int {
-	mut h := u32(2166136261)
-	for i in 0 .. path.len {
-		h ^= u32(path[i])
-		h *= u32(16777619)
+	return int(u32(hash_bytes_64(path.str, path.len)) & vfs_shard_mask)
+}
+
+@[direct_array_access; inline]
+fn split_parent_and_check_clean(norm string) (string, bool) {
+	n := norm.len
+	if n == 0 || (n >= 2 && norm[1] == `:`) {
+		return '', false
 	}
-	return int(h & vfs_shard_mask)
+	mut last_slash := -1
+	for i := 0; i < n; i++ {
+		c := norm[i]
+		if c == `\\` {
+			return '', false
+		}
+		if c == `/` {
+			last_slash = i
+			if i + 1 < n && norm[i + 1] == `.` {
+				if i + 2 == n || norm[i + 2] == `/` {
+					return '', false
+				}
+				if norm[i + 2] == `.` && (i + 3 == n || norm[i + 3] == `/`) {
+					return '', false
+				}
+			}
+		}
+	}
+	if last_slash < 0 {
+		return '', false
+	}
+	parent := if last_slash == 0 { '/' } else { norm[..last_slash] }
+	return parent, parent != '' && parent != norm
 }
 
 @[inline; noalloc]
@@ -413,43 +634,53 @@ fn (c &ShardedDirCache) probe_os_kind(path string) u8 {
 
 fn scan_os_dir_into_shard(dir string, mut sh VfsCacheShard) bool {
 	$if linux && !freestanding && !syscalls {
-		dir_ptr := unsafe { C.opendir(&char(dir.str)) }
-		if isnil(dir_ptr) {
+		if dir.ends_with('/.pnpm') {
+			return false
+		}
+		fd := unsafe { C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0) }
+		if fd < 0 {
 			err_no := C.errno
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
 				sh.dirs_scanned.set(dir, 2)
 			}
 			return false
 		}
+		mut buf := [4096]u8{}
 		for {
-			ent := C.readdir(dir_ptr)
-			if isnil(ent) {
+			nread := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&buf[0]), voidptr(i64(4096))) })
+			if nread <= 0 {
 				break
 			}
-			unsafe {
-				np := &u8(&ent.d_name[0])
-				mut nlen := 0
-				for nlen < 255 && np[nlen] != 0 {
-					nlen++
+			mut bpos := 0
+			for bpos + 19 <= nread {
+				reclen := int(u16(buf[bpos + 16]) | (u16(buf[bpos + 17]) << 8))
+				if reclen < 20 || bpos + reclen > nread {
+					break
 				}
-				if nlen == 0 || (nlen == 1 && np[0] == `.`)
-					|| (nlen == 2 && np[0] == `.` && np[1] == `.`) {
-					continue
+				dt := buf[bpos + 18]
+				unsafe {
+					np := &u8(&buf[bpos + 19])
+					nlen := int(C.strlen(&char(np)))
+					if nlen > 0 && !((nlen == 1 && np[0] == `.`)
+						|| (nlen == 2 && np[0] == `.` && np[1] == `.`)) {
+						k := if dt == vfs_dt_reg {
+							vfs_kind_file
+						} else if dt == vfs_dt_dir {
+							vfs_kind_dir
+						} else if dt == vfs_dt_lnk || dt == vfs_dt_unknown {
+							vfs_kind_symlink
+						} else {
+							vfs_kind_missing
+						}
+						sh.kind_.set_joined(dir, np, nlen, k)
+					}
 				}
-				dt := ent.d_type
-				k := if dt == vfs_dt_reg {
-					vfs_kind_file
-				} else if dt == vfs_dt_dir {
-					vfs_kind_dir
-				} else if dt == vfs_dt_lnk || dt == vfs_dt_unknown {
-					vfs_kind_symlink
-				} else {
-					vfs_kind_missing
-				}
-				sh.kind_.set_joined(dir, np, nlen, k)
+				bpos += reclen
 			}
 		}
-		C.closedir(dir_ptr)
+		unsafe {
+			C.close(fd)
+		}
 		sh.dirs_scanned.set(dir, 1)
 		return true
 	}
@@ -474,9 +705,11 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 		}
 	}
 
-	parent := fs.get_directory_path(norm)
-	can_dir_scan := self.is_os_fs && parent != '' && parent != norm && !norm.contains('\\')
-		&& !norm.contains('/./') && !norm.contains('/../')
+	mut parent := ''
+	mut can_dir_scan := false
+	if self.is_os_fs {
+		parent, can_dir_scan = split_parent_and_check_clean(norm)
+	}
 	shard_key := if can_dir_scan { parent } else { norm }
 	si := vfs_shard_idx(shard_key)
 
@@ -584,6 +817,86 @@ pub fn (c &ShardedDirCache) directory_exists(path string) bool {
 
 // read_file reads the UTF-8 decoded contents of `path` from the underlying VFS.
 pub fn (c &ShardedDirCache) read_file(path string) ?string {
+	$if linux && !freestanding && !syscalls {
+		if c.is_os_fs && path != '' {
+			fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
+			if fd < 0 {
+				return none
+			}
+			mut st := C.stat{}
+			if unsafe { C.fstat(fd, &st) } != 0 {
+				unsafe {
+					C.close(fd)
+				}
+				return none
+			}
+			mode := st.st_mode & os.s_ifmt
+			if mode == os.s_ifdir {
+				unsafe {
+					C.close(fd)
+				}
+				return none
+			}
+			if mode != os.s_ifreg || st.st_size > 0x7fff_fffe {
+				unsafe {
+					C.close(fd)
+				}
+				return c.base.read_file(path)
+			}
+			sz := int(st.st_size)
+			if sz <= 0 {
+				unsafe {
+					C.close(fd)
+				}
+				return ''
+			}
+			mut buf := unsafe { malloc_noscan(sz + 1) }
+			if isnil(buf) {
+				unsafe {
+					C.close(fd)
+				}
+				return none
+			}
+			mut total := 0
+			for total < sz {
+				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+				if n < 0 {
+					unsafe {
+						C.close(fd)
+						free(buf)
+					}
+					return none
+				}
+				if n == 0 {
+					break
+				}
+				total += int(n)
+			}
+			unsafe {
+				C.close(fd)
+			}
+			if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+				out := unsafe { tos(buf + 3, total - 3).clone() }
+				unsafe {
+					free(buf)
+				}
+				return out
+			}
+			if _unlikely_(total >= 2 && unsafe {
+				(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+			}) {
+				out := decode_utf16_bytes(unsafe { &u8(buf) }, total)
+				unsafe {
+					free(buf)
+				}
+				return out
+			}
+			unsafe {
+				buf[total] = 0
+				return tos(buf, total)
+			}
+		}
+	}
 	return c.base.read_file(path)
 }
 
@@ -608,9 +921,8 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	norm := trim_trailing_sep_fast(path)
 	$if linux && !freestanding && !syscalls {
 		if c.is_os_fs && norm != '' {
-			parent := fs.get_directory_path(norm)
-			if parent != '' && parent != norm && !norm.contains('\\')
-				&& !norm.contains('/./') && !norm.contains('/../') {
+			parent, can_dir := split_parent_and_check_clean(norm)
+			if can_dir {
 				psi := vfs_shard_idx(parent)
 				c.shards[psi].mu.rlock()
 				pkind := c.shards[psi].kind_.get(norm)
