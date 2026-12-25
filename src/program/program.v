@@ -344,11 +344,10 @@ fn (mut c WorkerModResCache) rehash(new_cap int) {
 }
 
 @[direct_array_access]
-fn (c &WorkerModResCache) get_idx(dir string, spec string, mode u8) i32 {
+fn (c &WorkerModResCache) get_idx_hashed(dir string, spec string, mode u8, h u64) i32 {
 	if c.slots.len == 0 || dir.len > 65535 || spec.len > 65535 {
 		return -1
 	}
-	h := hash_mod_res_key(dir, spec, mode)
 	mut idx := u32(h) & c.mask
 	for {
 		s := c.slots[idx]
@@ -371,30 +370,29 @@ fn (c &WorkerModResCache) get_idx(dir string, spec string, mode u8) i32 {
 }
 
 @[direct_array_access]
-fn (mut c WorkerModResCache) put(dir string, spec string, mode u8, entry WorkerModResCacheEntry) i32 {
+fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64, entry &WorkerModResCacheEntry) i32 {
 	if dir.len > 65535 || spec.len > 65535 {
 		e_idx := i32(c.entries.len)
-		c.entries << entry
+		c.entries << *entry
 		return e_idx
 	}
 	if c.slots.len == 0 {
 		c.rehash(512)
-		if c.key_arena.cap < 32768 {
-			mem.grow_unmanaged_array_raw(mut c.key_arena, 32768)
+		if c.key_arena.cap < 65536 {
+			mem.grow_unmanaged_array_raw(mut c.key_arena, 65536)
 		}
-		if c.entries.cap < 256 {
-			c.entries = []WorkerModResCacheEntry{cap: 256}
+		if c.entries.cap < 512 {
+			c.entries = []WorkerModResCacheEntry{cap: 512}
 		}
 	} else if c.len >= c.grow {
 		c.rehash(c.slots.len * 2)
 	}
-	h := hash_mod_res_key(dir, spec, mode)
 	mut idx := u32(h) & c.mask
 	for {
 		s := c.slots[idx]
 		if s.hash == 0 {
 			e_idx := i32(c.entries.len)
-			c.entries << entry
+			c.entries << *entry
 			off := u32(c.key_arena.len)
 			need := c.key_arena.len + dir.len + spec.len
 			if need > c.key_arena.cap {
@@ -441,7 +439,7 @@ fn (mut c WorkerModResCache) put(dir string, spec string, mode u8, entry WorkerM
 				base := &c.key_arena[s.off]
 				if (dir == '' || C.memcmp(base, dir.str, dir.len) == 0)
 					&& (spec == '' || C.memcmp(base + dir.len, spec.str, spec.len) == 0) {
-					c.entries[s.entry_idx] = entry
+					c.entries[s.entry_idx] = *entry
 					return s.entry_idx
 				}
 			}
@@ -905,6 +903,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 	target_int := int(prog.options.get_emit_script_target())
 	mut parsed_pool := new_parsed_result_pool(initial_queue.len)
+	for qi, j in initial_queue {
+		parsed_pool.slot_ptr(qi).job = j
+	}
 	mut res_mode_cache := DirResModeCache{}
 	mut total_parse_ns := u64(0)
 	mut total_bind_ns := u64(0)
@@ -930,8 +931,10 @@ pub fn create_program(opts ProgramOptions) &Program {
 		&& !prog.options.composite.is_true() && !prog.options.incremental.is_true()
 	if workers <= 1 || initial_queue.len == 0 {
 		mut queue := new_pending_job_queue(initial_queue.len + 256)
-		for j in initial_queue {
-			queue.push(j)
+		for qi, j in initial_queue {
+			is_heavy := j.is_lib
+				&& (j.lib_base.starts_with('lib.dom') || j.lib_base.starts_with('lib.webworker'))
+			queue.push_idx(i32(qi), j.is_lib, is_heavy)
 		}
 		mut local_res := WorkerModResCache{}
 		mut klib_scratch := []u8{cap: 65536}
@@ -941,22 +944,25 @@ pub fn create_program(opts ProgramOptions) &Program {
 				prog.cancelled = true
 				break
 			}
-			job_ptr := queue.at_ptr(queue.head)
+			q_item := queue.at(queue.head)
 			queue.head++
-			p_idx := int(job_ptr.pool_idx)
+			p_idx := int(q_item & q_pool_idx_mask)
 			mut r := parsed_pool.slot_ptr(p_idx)
-			process_single_file_job(job_ptr, eff_fs, atoms, &prog.options, target_int,
-				eff_lib_cache, opts.file_cache, prog.resolver, &res_mode_cache, mut local_res,
-				mut klib_scratch, mut dyn_remap_buf, lib_dir, case_sensitive, allow_js,
-				is_inc, explain, is_os_fs, drop_no_check_slabs, prog.cancel, mut r)
+			process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
+				opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut klib_scratch,
+				mut dyn_remap_buf, lib_dir, case_sensitive, allow_js, is_inc, explain,
+				is_os_fs, drop_no_check_slabs, prog.cancel, mut r)
 			if r.ok {
 				for rr in r.next_refs {
 					cand_idx := i32(parsed_pool.len)
 					if seen_pool.insert_if_absent(rr.job.canon_path, cand_idx) {
 						next_idx := parsed_pool.alloc_slot()
-						mut qj := rr.job
-						qj.pool_idx = next_idx
-						queue.push(qj)
+						mut next_slot := parsed_pool.slot_ptr(int(next_idx))
+						next_slot.job = rr.job
+						next_slot.job.pool_idx = next_idx
+						is_heavy := rr.job.is_lib && (rr.job.lib_base.starts_with('lib.dom')
+							|| rr.job.lib_base.starts_with('lib.webworker'))
+						queue.push_idx(next_idx, rr.job.is_lib, is_heavy)
 					}
 				}
 			}
@@ -970,7 +976,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 			mem.free_unmanaged_array(mut dyn_remap_buf)
 		}
 	} else {
-		mut worker_pool := new_program_worker_pool(workers, eff_fs, atoms, prog.options,
+		mut worker_pool := new_program_worker_pool(workers, eff_fs, atoms, &prog.options,
 			target_int, eff_lib_cache, opts.file_cache, prog.resolver, &res_mode_cache,
 			lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs, drop_no_check_slabs,
 			prog.cancel, initial_queue, seen_pool, parsed_pool)
@@ -1294,41 +1300,66 @@ fn (mut p ParsedResultPool) free() {
 	p.len = 0
 }
 
+const q_flag_is_lib = u32(1) << 31
+const q_flag_heavy_lib = u32(1) << 30
+const q_pool_idx_mask = (u32(1) << 30) - 1
+const q_chunk_shift = 8
+const q_chunk_size = 1 << q_chunk_shift
+const q_chunk_mask = q_chunk_size - 1
+
 struct PendingJobQueue {
 mut:
-	chunks [][]PendingFileJob
+	chunks [][]u32
 	len    int
 	head   int
 }
 
 fn new_pending_job_queue(cap_hint int) PendingJobQueue {
-	init_chunks := (cap_hint + prog_pool_chunk_mask) >> prog_pool_chunk_shift
+	init_chunks := (cap_hint + q_chunk_mask) >> q_chunk_shift
 	cap_chunks := if init_chunks < 16 { 16 } else { init_chunks }
 	mut q := PendingJobQueue{
-		chunks: [][]PendingFileJob{cap: cap_chunks}
+		chunks: [][]u32{cap: cap_chunks}
 	}
 	if cap_hint >= 1024 {
 		pre := if init_chunks > 4 { 4 } else { init_chunks }
 		for _ in 0 .. pre {
-			q.chunks << []PendingFileJob{len: prog_pool_chunk_size}
+			q.chunks << []u32{len: q_chunk_size}
 		}
 	}
 	return q
 }
 
 @[inline]
-fn (mut q PendingJobQueue) push(j PendingFileJob) {
-	idx := q.len
-	if (idx & prog_pool_chunk_mask) == 0 && (idx >> prog_pool_chunk_shift) >= q.chunks.len {
-		q.chunks << []PendingFileJob{len: prog_pool_chunk_size}
+fn encode_q_item(pool_idx i32, is_lib bool, is_heavy bool) u32 {
+	mut v := u32(pool_idx) & q_pool_idx_mask
+	if is_lib {
+		v |= q_flag_is_lib
 	}
-	q.chunks[idx >> prog_pool_chunk_shift][idx & prog_pool_chunk_mask] = j
+	if is_heavy {
+		v |= q_flag_heavy_lib
+	}
+	return v
+}
+
+@[inline]
+fn (mut q PendingJobQueue) push_idx(pool_idx i32, is_lib bool, is_heavy bool) {
+	idx := q.len
+	if (idx & q_chunk_mask) == 0 && (idx >> q_chunk_shift) >= q.chunks.len {
+		q.chunks << []u32{len: q_chunk_size}
+	}
+	q.chunks[idx >> q_chunk_shift][idx & q_chunk_mask] = encode_q_item(pool_idx, is_lib,
+		is_heavy)
 	q.len++
 }
 
 @[inline]
-fn (q &PendingJobQueue) at_ptr(idx int) &PendingFileJob {
-	return unsafe { &q.chunks[idx >> prog_pool_chunk_shift][idx & prog_pool_chunk_mask] }
+fn (q &PendingJobQueue) at(idx int) u32 {
+	return q.chunks[idx >> q_chunk_shift][idx & q_chunk_mask]
+}
+
+@[inline]
+fn (mut q PendingJobQueue) set_at(idx int, v u32) {
+	q.chunks[idx >> q_chunk_shift][idx & q_chunk_mask] = v
 }
 
 fn (mut q PendingJobQueue) free() {
@@ -1477,8 +1508,8 @@ fn is_js_require_call_arg(sf &ast.SourceFileData, arg_node mem.NodeId) bool {
 struct ProgramWorkerPool {
 	workers        int
 	fsys           fs.VFS
-	atoms          &mem.AtomTable = unsafe { nil }
-	opts           tsmod.CompilerOptions
+	atoms          &mem.AtomTable         = unsafe { nil }
+	opts           &tsmod.CompilerOptions = unsafe { nil }
 	target         int
 	lib_cache      &LibSnapshotStore     = unsafe { nil }
 	file_cache     &ProgramFileCache     = unsafe { nil }
@@ -1517,30 +1548,30 @@ fn (mut p ProgramWorkerPool) publish_work_state() {
 	stdatomic.store_u64(&p.work_state, val)
 }
 
-fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, cancel &mem.CancelToken, initial_queue []PendingFileJob, seen_pool UnmanagedStrI32Map, parsed_pool ParsedResultPool) &ProgramWorkerPool {
+fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, cancel &mem.CancelToken, initial_queue []PendingFileJob, seen_pool UnmanagedStrI32Map, parsed_pool ParsedResultPool) &ProgramWorkerPool {
 	mut queue := new_pending_job_queue(initial_queue.len + 1024)
 	// Start heavy lib.dom*/lib.webworker* jobs first in the worker queue so they overlap
 	// with root files cleanly without changing deterministic `initial_queue` DFS order.
 	for j in initial_queue {
 		if j.is_lib && (j.lib_base.starts_with('lib.dom') || j.lib_base.starts_with('lib.webworker')) {
-			queue.push(j)
+			queue.push_idx(j.pool_idx, true, true)
 		}
 	}
 	for j in initial_queue {
 		if j.is_lib && !(j.lib_base.starts_with('lib.dom') || j.lib_base.starts_with('lib.webworker')) {
-			queue.push(j)
+			queue.push_idx(j.pool_idx, true, false)
 		}
 	}
 	for j in initial_queue {
 		if !j.is_lib {
-			queue.push(j)
+			queue.push_idx(j.pool_idx, false, false)
 		}
 	}
 	mut pool := &ProgramWorkerPool{
 		workers:        workers
 		fsys:           fsys
 		atoms:          unsafe { atoms }
-		opts:           opts
+		opts:           unsafe { opts }
 		target:         target
 		lib_cache:      unsafe { lib_cache }
 		file_cache:     unsafe { file_cache }
@@ -1564,7 +1595,6 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 }
 
 fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
-	mut local_jobs := []PendingFileJob{cap: 16}
 	mut slot_ptrs := []&ParsedFileJobResult{len: 16, init: unsafe { &ParsedFileJobResult(nil) }}
 	mut push_refs := []u32{cap: 256}
 	mut lib_push_refs := []u32{cap: 64}
@@ -1595,7 +1625,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			break
 		}
 
-		local_jobs.clear()
+		mut bcount := 0
 		mut should_wait := false
 		mut can_spin := false
 		p.queue_mu.lock()
@@ -1605,10 +1635,9 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 		}
 		avail := p.queue.len - p.queue.head
 		if avail > 0 {
-			head_job := p.queue.at_ptr(p.queue.head)
-			batch := if head_job.is_lib {
-				if head_job.lib_base.starts_with('lib.dom')
-					|| head_job.lib_base.starts_with('lib.webworker') {
+			head_item := p.queue.at(p.queue.head)
+			batch := if (head_item & q_flag_is_lib) != 0 {
+				if (head_item & q_flag_heavy_lib) != 0 {
 					1
 				} else if avail > 32 {
 					8
@@ -1636,12 +1665,12 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				p.queue.len
 			}
 			for idx in p.queue.head .. end {
-				j := *p.queue.at_ptr(idx)
-				slot_ptrs[local_jobs.len] = p.parsed_pool.slot_ptr(int(j.pool_idx))
-				local_jobs << j
+				q_item := p.queue.at(idx)
+				slot_ptrs[bcount] = p.parsed_pool.slot_ptr(int(q_item & q_pool_idx_mask))
+				bcount++
 			}
 			p.queue.head = end
-			p.in_flight += local_jobs.len
+			p.in_flight += bcount
 			p.publish_work_state()
 		} else if p.in_flight == 0 {
 			p.bfs_done = true
@@ -1700,17 +1729,15 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			continue
 		}
 
-		bcount := local_jobs.len
 		push_refs.clear()
 		lib_push_refs.clear()
 		overflow_jobs.clear()
 		for i in 0 .. bcount {
 			mut r := slot_ptrs[i]
-			process_single_file_job(unsafe { &local_jobs[i] }, p.fsys, p.atoms, &p.opts,
-				p.target, p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache, mut local_res,
-				mut klib_scratch, mut dyn_remap_buf, p.lib_dir, p.case_sensitive, p.allow_js,
-				p.compute_hash, p.explain_files, p.is_os_fs, p.drop_no_check, p.cancel, mut
-				r)
+			process_single_file_job(p.fsys, p.atoms, p.opts, p.target, p.lib_cache,
+				p.file_cache, p.resolver, p.res_mode_cache, mut local_res, mut klib_scratch,
+				mut dyn_remap_buf, p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash,
+				p.explain_files, p.is_os_fs, p.drop_no_check, p.cancel, mut r)
 			if r.ok {
 				if r.next_refs.len < 65536 {
 					hi := u32(i) << 16
@@ -1747,24 +1774,24 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				cand_idx := i32(p.parsed_pool.len)
 				if p.seen_pool.insert_if_absent(lj.canon_path, cand_idx) {
 					next_idx := p.parsed_pool.alloc_slot()
-					mut qj := lj
-					qj.pool_idx = next_idx
-					p.queue.push(qj)
+					mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
+					next_slot.job = lj
+					next_slot.job.pool_idx = next_idx
+					is_heavy := lj.lib_base.starts_with('lib.dom')
+						|| lj.lib_base.starts_with('lib.webworker')
+					p.queue.push_idx(next_idx, lj.is_lib, is_heavy)
 				}
 			}
 			// Schedule lib.dom*.d.ts immediately at front of unclaimed queue so it never stalls the tail
 			if p.queue.len - push_start > 4 {
 				mut q_front := p.queue.head
 				for qi in push_start .. p.queue.len {
-					mut qp_i := p.queue.at_ptr(qi)
-					if qp_i.lib_base.starts_with('lib.dom') && q_front < p.queue.len {
+					qi_val := p.queue.at(qi)
+					if (qi_val & q_flag_heavy_lib) != 0 && q_front < p.queue.len {
 						if qi != q_front {
-							unsafe {
-								mut qp_f := p.queue.at_ptr(q_front)
-								tmp := *qp_f
-								*qp_f = *qp_i
-								*qp_i = tmp
-							}
+							qf_val := p.queue.at(q_front)
+							p.queue.set_at(q_front, qi_val)
+							p.queue.set_at(qi, qf_val)
 						}
 						q_front++
 					}
@@ -1778,18 +1805,24 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			cand_idx := i32(p.parsed_pool.len)
 			if p.seen_pool.insert_if_absent(nj.canon_path, cand_idx) {
 				next_idx := p.parsed_pool.alloc_slot()
-				mut qj := nj
-				qj.pool_idx = next_idx
-				p.queue.push(qj)
+				mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
+				next_slot.job = nj
+				next_slot.job.pool_idx = next_idx
+				is_heavy := nj.is_lib
+					&& (nj.lib_base.starts_with('lib.dom') || nj.lib_base.starts_with('lib.webworker'))
+				p.queue.push_idx(next_idx, nj.is_lib, is_heavy)
 			}
 		}
 		for oj in overflow_jobs {
 			cand_idx := i32(p.parsed_pool.len)
 			if p.seen_pool.insert_if_absent(oj.canon_path, cand_idx) {
 				next_idx := p.parsed_pool.alloc_slot()
-				mut qj := oj
-				qj.pool_idx = next_idx
-				p.queue.push(qj)
+				mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
+				next_slot.job = oj
+				next_slot.job.pool_idx = next_idx
+				is_heavy := oj.is_lib
+					&& (oj.lib_base.starts_with('lib.dom') || oj.lib_base.starts_with('lib.webworker'))
+				p.queue.push_idx(next_idx, oj.is_lib, is_heavy)
 			}
 		}
 		p.in_flight -= bcount
@@ -2310,7 +2343,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			}
 			continue
 		}
-		mut e_idx := local_res.get_idx(file_dir, mod_spec, u8(imp_mode))
+		res_h := hash_mod_res_key(file_dir, mod_spec, u8(imp_mode))
+		mut e_idx := local_res.get_idx_hashed(file_dir, mod_spec, u8(imp_mode), res_h)
 		if e_idx < 0 {
 			resolved_m, _ := eff_res.resolve_module_name(mod_spec, sf.file_name, imp_mode,
 				none)
@@ -2330,16 +2364,20 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					''
 				}
-				e_idx = local_res.put(file_dir, mod_spec, u8(imp_mode), WorkerModResCacheEntry{
+				new_entry := WorkerModResCacheEntry{
 					resolved:       resolved_m
 					target_abs:     t_abs
 					target_canon:   t_canon
 					package_id_key: pkg_k
-				})
+				}
+				e_idx = local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h,
+					&new_entry)
 			} else {
-				e_idx = local_res.put(file_dir, mod_spec, u8(imp_mode), WorkerModResCacheEntry{
+				new_entry := WorkerModResCacheEntry{
 					resolved: resolved_m
-				})
+				}
+				e_idx = local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h,
+					&new_entry)
 			}
 		}
 		cached_entry := unsafe { &local_res.entries[e_idx] }
@@ -2473,9 +2511,9 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult) {
 	}
 }
 
-fn process_single_file_job(job &PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
-	res.job = *job
+fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.implied_format = .commonjs
+	job := &res.job
 
 	if job.is_lib && is_os_fs && !isnil(lib_cache) {
 		t0 := time.sys_mono_now()

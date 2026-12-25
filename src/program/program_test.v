@@ -787,3 +787,84 @@ fn test_klib_list_only_and_path_helpers() {
 	m_sf1.free()
 	atoms1.free()
 }
+
+fn test_lib_snapshot_cold_cache_uninit_bound_file() {
+	tmp := make_temp_dir('klib_cold_uninit')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cache_dir := fs.combine_paths(tmp, 'empty_cache')
+	lib_path := fs.combine_paths(tmp, 'lib.coldtest.d.ts')
+	src_text := '
+interface ColdBox<T> {
+	readonly value: T;
+	get?(): T;
+}
+declare function makeColdBox<T>(val: T): ColdBox<T>;
+'
+	os.write_file(lib_path, src_text) or { panic(err) }
+
+	atoms1 := mem.new_preseeded_atom_table()
+	defer {
+		atoms1.free()
+	}
+	mut sf1 := unsafe { &ast.SourceFileData(C.malloc(sizeof(ast.SourceFileData))) }
+	unsafe {
+		C.memset(voidptr(sf1), 0xA5, sizeof(ast.SourceFileData))
+	}
+	parser.parse_source_file_into(mut sf1, ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, src_text, .ts, atoms1, unsafe { nil })
+
+	mut bf1 := unsafe { &binder.BoundFile(C.malloc(sizeof(binder.BoundFile))) }
+	unsafe {
+		C.memset(voidptr(bf1), 0xA5, sizeof(binder.BoundFile))
+	}
+	opts := tsmod.CompilerOptions{}
+	binder.bind_source_file_into_uninit_ref(mut bf1, sf1, &opts)
+
+	mut store1 := new_lib_snapshot_store(cache_dir)
+	store1.keep_in_memory = false
+	store1.save_snapshot_with_stat('lib.coldtest.d.ts', lib_path, src_text, 'cold_hash_1',
+		int(tsmod.ScriptTarget.es2022), sf1, bf1)
+
+	// Reload from freshly written .v6.klib on disk into a clean AtomTable
+	mut store2 := new_lib_snapshot_store(cache_dir)
+	store2.keep_in_memory = false
+	atoms2 := mem.new_preseeded_atom_table()
+	defer {
+		atoms2.free()
+	}
+	mut scratch := []u8{}
+	mut dyn_remap := []mem.AtomId{}
+	sf2, bf2, text2, chash2 := store2.try_instantiate_fast_ex_buf('lib.coldtest.d.ts',
+		lib_path, lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(5), true,
+		false, false, false, mut scratch, mut dyn_remap) or {
+		panic('expected cold-written .v6.klib disk hit')
+	}
+	assert text2 == src_text
+	assert chash2 == 'cold_hash_1'
+	assert sf2.file_id == mem.FileId(5)
+	assert sf2.node_count == sf1.node_count
+	assert bf2.symbol_count == bf1.symbol_count
+	assert bf2.lookup_symbol(bf2.locals, 'ColdBox') != mem.nil_symbol_id
+	assert bf2.lookup_symbol(bf2.locals, 'makeColdBox') != mem.nil_symbol_id
+
+	mut m_bf2 := unsafe { bf2 }
+	mut m_sf2 := unsafe { sf2 }
+	unsafe {
+		m_bf2.free()
+		m_sf2.free()
+		scratch.free()
+	}
+	if dyn_remap.cap > 0 {
+		mem.free_unmanaged_array(mut dyn_remap)
+	}
+	bf1.free_unmanaged()
+	unsafe {
+		sf1.free()
+		C.free(voidptr(bf1))
+		C.free(voidptr(sf1))
+	}
+}

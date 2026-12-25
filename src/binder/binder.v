@@ -296,6 +296,7 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 	out.u_fall_flow = UnmanagedMapU32{}
 	out.u_add_flags = UnmanagedMapU32{}
 	out.u_clr_flags = UnmanagedMapU32{}
+	out.node_to_jsdoc_throws = unsafe { empty_flat_map_u32 }
 	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, opts, eff_atoms, cached)
 }
 
