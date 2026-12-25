@@ -85,6 +85,14 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 								|| (c.store.flags(fn_ctx_ret) & tf_void) != 0))) {
 					hit = true
 				}
+			} else if !hit && fk == .call_expression && !e.suppressed_hit && e.diags.len == 0
+				&& e.res_ty != mem.nil_type_id && contextual != mem.nil_type_id
+				&& e.contextual != mem.nil_type_id
+				&& !c.has_generic_call_signature(e.res_ty)
+				&& !c.type_contains_type_parameter(e.res_ty)
+				&& c.same_callable_param_types(e.contextual, contextual)
+				&& c.is_type_assignable_to(e.res_ty, contextual) {
+				hit = true
 			}
 			if hit {
 				if e.suppressed_hit {

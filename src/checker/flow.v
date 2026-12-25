@@ -1140,10 +1140,9 @@ fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assign
 				}
 				continue
 			}
-			mf := c.store.flags(m)
 			mut matches := false
 			if !is_assigned_union {
-				if c.types_definitely_disjoint_for_narrow(mf, af, m, assigned_type) {
+				if c.flow_types_definitely_disjoint(m, assigned_type) {
 					continue
 				}
 				matches = c.is_type_assignable_to(assigned_type, m)
@@ -1155,8 +1154,7 @@ fn (mut c Checker) get_narrowed_assignment_type(declared_type mem.TypeId, assign
 						matches = true
 						break
 					}
-					amf := c.store.flags(am)
-					if c.types_definitely_disjoint_for_narrow(mf, amf, m, am) {
+					if c.flow_types_definitely_disjoint(m, am) {
 						continue
 					}
 					if c.is_type_assignable_to(am, m) || c.is_type_assignable_to(m, am) {
@@ -1510,6 +1508,10 @@ fn (mut c Checker) is_condition_candidate_for_state(expr mem.NodeId, state &Flow
 			c.narrow_alias_depth--
 			return ok
 		}
+	}
+	if k == .property_access_expression || k == .element_access_expression {
+		return c.is_condition_candidate_for_state(c.sf.tree.expression_of(node), state,
+			depth + 1)
 	}
 	if k == .prefix_unary_expression {
 		return c.is_condition_candidate_for_state(c.sf.tree.get_node_field_row(node, &ast.slot_operand),
@@ -2912,9 +2914,152 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 	return c.get_union_type(matched_parts)
 }
 
+@[inline]
+fn (c &Checker) flow_union_contains(union_ty mem.TypeId, member mem.TypeId) bool {
+	ud := c.store.get(union_ty)
+	for i in 0 .. ud.scalar1 {
+		if c.store.type_list_at(ud.scalar0 + i) == member {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) flow_extract_discriminant_unit_prop(ty mem.TypeId, prop_atom mem.AtomId, depth int) mem.TypeId {
+	if ty == mem.nil_type_id || depth > 3 {
+		return mem.nil_type_id
+	}
+	f := c.store.flags(ty)
+	if (f & (tf_any | tf_unknown | tf_never | tf_type_parameter | tf_union | tf_conditional | tf_indexed_access | tf_substitution)) != 0 {
+		return mem.nil_type_id
+	}
+	if (f & tf_intersection) != 0 {
+		td := c.store.get(ty)
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			pt := c.flow_extract_discriminant_unit_prop(m, prop_atom, depth + 1)
+			if pt != mem.nil_type_id {
+				return pt
+			}
+		}
+		return mem.nil_type_id
+	}
+	if (f & tf_object) != 0 {
+		if rm := c.store.get_members(ty) {
+			if p := c.store.find_property_in_members(rm, prop_atom) {
+				if !p.is_optional() && p.prop_type != mem.nil_type_id
+					&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
+					return p.prop_type
+				}
+			}
+		}
+	}
+	return mem.nil_type_id
+}
+
+fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.TypeId) bool {
+	disc_names := ['type', '_tag', 'kind', 'tag', 'status', '__typename']!
+	for dname in disc_names {
+		atom := c.intern_atom(dname)
+		ua := c.flow_extract_discriminant_unit_prop(a, atom, 0)
+		if ua == mem.nil_type_id {
+			continue
+		}
+		ub := c.flow_extract_discriminant_unit_prop(b, atom, 0)
+		if ub == mem.nil_type_id {
+			continue
+		}
+		if ua != ub {
+			uaf := c.store.flags(ua)
+			ubf := c.store.flags(ub)
+			if ((uaf | ubf) & (tf_enum_literal | tf_never | tf_any | tf_unknown)) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeId, depth int) bool {
+	if a == mem.nil_type_id || b == mem.nil_type_id || a == b || depth > 2 {
+		return false
+	}
+	af := c.store.flags(a)
+	bf := c.store.flags(b)
+	if c.types_definitely_disjoint_for_narrow(af, bf, a, b) {
+		return true
+	}
+	if ((af | bf) & (tf_any | tf_unknown | tf_type_parameter | tf_union | tf_conditional | tf_indexed_access | tf_substitution)) != 0 {
+		return false
+	}
+	if (af & tf_intersection) != 0 {
+		td := c.store.get(a)
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if c.flow_types_definitely_disjoint_flat(m, b, depth + 1) {
+				return true
+			}
+		}
+	}
+	if (bf & tf_intersection) != 0 {
+		td := c.store.get(b)
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if c.flow_types_definitely_disjoint_flat(a, m, depth + 1) {
+				return true
+			}
+		}
+	}
+	if (af & tf_object) != 0 && (bf & tf_object) != 0 {
+		if c.flow_objects_disjoint_by_discriminant(a, b) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bool {
+	if a == mem.nil_type_id || b == mem.nil_type_id || a == b {
+		return false
+	}
+	af := c.store.flags(a)
+	bf := c.store.flags(b)
+	if (af & tf_union) == 0 && (bf & tf_union) != 0 {
+		bd := c.store.get(b)
+		if bd.scalar1 > 0 && bd.scalar1 <= 24 {
+			for i in 0 .. bd.scalar1 {
+				bm := c.store.type_list_at(bd.scalar0 + i)
+				if !c.flow_types_definitely_disjoint_flat(a, bm, 0) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return c.flow_types_definitely_disjoint_flat(a, b, 0)
+}
+
 fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId, assume_true bool) mem.TypeId {
-	if (c.store.flags(ty) & (tf_any | tf_unknown)) != 0 {
+	if ty == mem.nil_type_id || target == mem.nil_type_id {
+		return ty
+	}
+	if ty == target {
+		return if assume_true { ty } else { c.store.never_type }
+	}
+	tf0 := c.store.flags(ty)
+	gf0 := c.store.flags(target)
+	if (tf0 & tf_never) != 0 {
+		return ty
+	}
+	if (gf0 & tf_never) != 0 {
+		return if assume_true { c.store.never_type } else { ty }
+	}
+	if (tf0 & (tf_any | tf_unknown)) != 0 {
 		return if assume_true { target } else { ty }
+	}
+	if (gf0 & tf_unknown) != 0 {
+		return if assume_true { ty } else { c.store.never_type }
 	}
 	if c.store.kind(ty) == .type_reference {
 		d_ref := c.store.get(ty)
@@ -2926,85 +3071,230 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 			}
 		}
 	}
-	if (c.store.flags(ty) & tf_intersection) != 0 {
+	can_cache := c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
+		&& c.resolving_members.len == 0 && u32(ty) < u32(0x3FFF_FFFF)
+		&& u32(target) < u32(0x7FFF_FFFF)
+	cache_key := if can_cache {
+		(u64(1) << 63) | (if assume_true { u64(1) << 62 } else { u64(0) }) | (u64(u32(ty)) << 31) | u64(u32(target))
+	} else {
+		u64(0)
+	}
+	if can_cache {
+		if cached := c.flow_assign_cache.get(cache_key) {
+			return cached
+		}
+	}
+	mut res := ty
+	if (tf0 & tf_intersection) != 0 {
 		td := c.store.get(ty)
-		mut parts := []mem.TypeId{cap: int(td.scalar1)}
-		mut changed := false
+		mut has_reducible := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
-			nm := c.narrow_type_by_assignability(m, target, assume_true)
-			if (c.store.flags(nm) & tf_never) != 0 {
-				return c.store.never_type
+			mf := c.store.flags(m)
+			if (mf & (tf_union | tf_type_parameter | tf_any | tf_unknown)) != 0 {
+				has_reducible = true
+				break
 			}
-			if nm != m {
-				changed = true
+			if c.store.kind(m) == .type_reference {
+				m_ref := c.store.get(m)
+				m_td := c.store.get(m_ref.type0)
+				if (m_td.object_flags & of_alias_target) != 0 {
+					has_reducible = true
+					break
+				}
 			}
-			parts << nm
 		}
-		return if changed { c.get_intersection_type(parts) } else { ty }
+		if has_reducible {
+			mut stack_p := [16]mem.TypeId{}
+			mut sn := 0
+			mut heap_p := if td.scalar1 > 16 {
+				[]mem.TypeId{cap: int(td.scalar1)}
+			} else {
+				[]mem.TypeId{}
+			}
+			mut changed := false
+			mut got_never := false
+			for i in 0 .. td.scalar1 {
+				m := c.store.type_list_at(td.scalar0 + i)
+				nm := c.narrow_type_by_assignability(m, target, assume_true)
+				if (c.store.flags(nm) & tf_never) != 0 {
+					got_never = true
+					break
+				}
+				if nm != m {
+					changed = true
+				}
+				if td.scalar1 <= 16 {
+					stack_p[sn] = nm
+					sn++
+				} else {
+					heap_p << nm
+				}
+			}
+			if got_never {
+				res = c.store.never_type
+			} else if changed {
+				res = if td.scalar1 <= 16 {
+					c.get_intersection_type(stack_p[..sn])
+				} else {
+					c.get_intersection_type(heap_p)
+				}
+			} else {
+				res = ty
+			}
+			if td.scalar1 > 16 {
+				unsafe {
+					heap_p.free()
+				}
+			}
+		} else if assume_true {
+			if c.flow_types_definitely_disjoint(ty, target) {
+				res = c.store.never_type
+			} else if c.is_type_assignable_to(ty, target) {
+				res = ty
+			} else if c.is_type_assignable_to(target, ty) {
+				res = target
+			} else if c.is_type_comparable_to(ty, target) {
+				res = c.get_intersection_type([ty, target])
+			} else {
+				res = c.store.never_type
+			}
+		} else {
+			if c.is_type_assignable_to(ty, target) {
+				res = c.store.never_type
+			} else {
+				res = ty
+			}
+		}
+		if can_cache {
+			c.flow_assign_cache.set(cache_key, res)
+		}
+		return res
 	}
-	if (c.store.flags(ty) & tf_type_parameter) != 0 {
+	if (tf0 & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty {
 			narrowed := c.narrow_type_by_assignability(con, target, assume_true)
 			if (c.store.flags(narrowed) & tf_never) != 0 {
-				return narrowed
+				res = narrowed
+			} else if narrowed != con {
+				res = c.get_intersection_type([ty, narrowed])
+			} else {
+				res = ty
 			}
-			if narrowed != con {
-				return c.get_intersection_type([ty, narrowed])
-			}
-			return ty
+		} else {
+			res = if assume_true { c.get_intersection_type([ty, target]) } else { ty }
 		}
-		return if assume_true { c.get_intersection_type([ty, target]) } else { ty }
+		if can_cache {
+			c.flow_assign_cache.set(cache_key, res)
+		}
+		return res
 	}
-	if (c.store.flags(ty) & tf_union) != 0 {
+	if (tf0 & tf_union) != 0 {
 		td := c.store.get(ty)
-		mut kept := []mem.TypeId{cap: int(td.scalar1)}
+		is_target_union := (gf0 & tf_union) != 0
+		mut stack_k := [16]mem.TypeId{}
+		mut kn := 0
+		mut heap_k := if td.scalar1 > 16 {
+			[]mem.TypeId{cap: int(td.scalar1)}
+		} else {
+			[]mem.TypeId{}
+		}
+		mut same_as_ty := true
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
+			mf := c.store.flags(m)
 			mut is_def_alias := false
 			if c.store.kind(m) == .type_reference {
 				is_def_alias = (c.store.get(c.store.get(m).type0).object_flags & of_alias_target) != 0
 			}
-			if is_def_alias || (c.store.flags(m) & tf_union) != 0 {
-				nm := c.narrow_type_by_assignability(m, target, assume_true)
-				if (c.store.flags(nm) & tf_never) == 0 {
-					kept << nm
+			mut nm := mem.nil_type_id
+			if is_def_alias || (mf & (tf_union | tf_type_parameter)) != 0 {
+				sub := c.narrow_type_by_assignability(m, target, assume_true)
+				if (c.store.flags(sub) & tf_never) == 0 {
+					nm = sub
 				}
-				continue
-			}
-			if assume_true {
-				if c.is_type_assignable_to(m, target) {
-					kept << m
-				} else if c.is_type_assignable_to(target, m) {
-					kept << target
-				} else if c.is_type_comparable_to(m, target) {
-					kept << c.get_intersection_type([m, target])
+			} else if assume_true {
+				if m == target || (is_target_union && c.flow_union_contains(target, m)) {
+					nm = m
+				} else if (mf & (tf_any | tf_unknown)) != 0 {
+					nm = target
+				} else if !c.flow_types_definitely_disjoint(m, target) {
+					if c.is_type_assignable_to(m, target) {
+						nm = m
+					} else if c.is_type_assignable_to(target, m) {
+						nm = target
+					} else if c.is_type_comparable_to(m, target) {
+						nm = c.get_intersection_type([m, target])
+					}
 				}
 			} else {
-				if !c.is_type_assignable_to(m, target) {
-					kept << m
+				if m == target || (is_target_union && c.flow_union_contains(target, m)) {
+					// eliminated
+				} else if c.flow_types_definitely_disjoint(m, target)
+					|| !c.is_type_assignable_to(m, target) {
+					nm = m
 				}
 			}
+			if nm == mem.nil_type_id {
+				same_as_ty = false
+				continue
+			}
+			if nm != m {
+				same_as_ty = false
+			}
+			if td.scalar1 <= 16 {
+				stack_k[kn] = nm
+				kn++
+			} else {
+				heap_k << nm
+			}
 		}
-		if kept.len == 0 {
-			return c.store.never_type
+		total_k := if td.scalar1 <= 16 { kn } else { heap_k.len }
+		if total_k == 0 {
+			res = c.store.never_type
+		} else if same_as_ty && total_k == int(td.scalar1) {
+			res = ty
+		} else {
+			res = if td.scalar1 <= 16 {
+				c.get_union_type(stack_k[..kn])
+			} else {
+				c.get_union_type(heap_k)
+			}
 		}
-		return c.get_union_type(kept)
+		if td.scalar1 > 16 {
+			unsafe {
+				heap_k.free()
+			}
+		}
+		if can_cache {
+			c.flow_assign_cache.set(cache_key, res)
+		}
+		return res
 	}
 	if assume_true {
-		if c.is_type_assignable_to(ty, target) {
-			return ty
+		if c.flow_types_definitely_disjoint(ty, target) {
+			res = c.store.never_type
+		} else if c.is_type_assignable_to(ty, target) {
+			res = ty
+		} else if c.is_type_assignable_to(target, ty) {
+			res = target
+		} else {
+			res = c.get_intersection_type([ty, target])
 		}
-		if c.is_type_assignable_to(target, ty) {
-			return target
+	} else {
+		if c.flow_types_definitely_disjoint(ty, target) {
+			res = ty
+		} else if c.is_type_assignable_to(ty, target) {
+			res = c.store.never_type
+		} else {
+			res = ty
 		}
-		return c.get_intersection_type([ty, target])
 	}
-	if c.is_type_assignable_to(ty, target) {
-		return c.store.never_type
+	if can_cache {
+		c.flow_assign_cache.set(cache_key, res)
 	}
-	return ty
+	return res
 }
 
 pub fn (mut c Checker) remove_falsy_types(ty mem.TypeId) mem.TypeId {
