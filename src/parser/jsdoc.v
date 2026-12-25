@@ -568,10 +568,10 @@ fn (mut p Parser) parse_jsdoc_import_tag(pos i32, tag_name mem.NodeId, comment_e
 	mut mod_spec := mem.nil_node_id
 	if p.parse_optional(.from_keyword) && p.token == .string_literal {
 		mod_spec = p.parse_literal_node(.string_literal)
-		p.imports << mod_spec
+		p.push_import(mod_spec)
 	} else if p.token == .string_literal {
 		mod_spec = p.parse_literal_node(.string_literal)
-		p.imports << mod_spec
+		p.push_import(mod_spec)
 	}
 	attrs := p.parse_import_attributes()
 	comment := p.parse_jsdoc_trailing_comment(comment_end)

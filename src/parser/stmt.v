@@ -1458,7 +1458,7 @@ fn (mut p Parser) parse_import_declaration_or_import_equals_at(pos i32, mods mem
 	mut mod_spec := mem.nil_node_id
 	if p.token == .string_literal {
 		mod_spec = p.parse_literal_node(.string_literal)
-		p.imports << mod_spec
+		p.push_import(mod_spec)
 	} else {
 		clause = p.parse_import_clause()
 		if clause != mem.nil_node_id && p.token == .string_literal
@@ -1466,12 +1466,12 @@ fn (mut p Parser) parse_import_declaration_or_import_equals_at(pos i32, mods mem
 			&& p.tree.get_node_field_row(clause, &ast.slot_name) == mem.nil_node_id
 			&& p.tree.get_node_field_row(clause, &ast.slot_named_bindings) == mem.nil_node_id {
 			mod_spec = p.parse_literal_node(.string_literal)
-			p.imports << mod_spec
+			p.push_import(mod_spec)
 		} else {
 			p.parse_expected(.from_keyword)
 			if p.token == .string_literal {
 				mod_spec = p.parse_literal_node(.string_literal)
-				p.imports << mod_spec
+				p.push_import(mod_spec)
 			} else {
 				mod_spec = p.create_missing_node(.string_literal, true, 1141)
 			}
@@ -1498,7 +1498,7 @@ fn (mut p Parser) parse_module_reference() mem.NodeId {
 		p.parse_expected(.open_paren_token)
 		expr := if p.token == .string_literal {
 			lit := p.parse_literal_node(.string_literal)
-			p.imports << lit
+			p.push_import(lit)
 			lit
 		} else {
 			p.parse_expression()
@@ -1750,7 +1750,7 @@ fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) me
 	if p.parse_optional(.from_keyword) {
 		if p.token == .string_literal {
 			mod_spec = p.parse_literal_node(.string_literal)
-			p.imports << mod_spec
+			p.push_import(mod_spec)
 		} else {
 			mod_spec = p.create_missing_node(.string_literal, true, 1141)
 		}

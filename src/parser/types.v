@@ -469,7 +469,7 @@ fn (mut p Parser) parse_import_type_at(pos i32, is_type_of bool) mem.NodeId {
 		lit := p.tree.get_node_field_row(arg, &ast.slot_literal)
 		if lit != mem.nil_node_id && p.tree.kind(lit) == .string_literal
 			&& p.tree.literal_text(lit).len > 0 {
-			p.imports << lit
+			p.push_import(lit)
 		}
 	}
 	mut attrs := mem.nil_node_id

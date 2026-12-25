@@ -1301,6 +1301,7 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 		if tlen <= 8 {
 			mut slot := unsafe { &(&binder.SymbolTableData(pool.tables.data))[tid] }
 			slot.use_small = true
+			slot.use_unmanaged_map = false
 			if tlen > 0 {
 				slot.small_off = u32(arena_cursor)
 				slot.small_len = u16(tlen)
@@ -1333,6 +1334,10 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 					}
 				}
 				arena_cursor += tlen
+			} else {
+				slot.small_off = 0
+				slot.small_len = 0
+				slot.small_cap = 0
 			}
 		} else {
 			mut u_entries := binder.new_unmanaged_map_u32(tlen)
@@ -1376,6 +1381,9 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 				pool.overflow.len++
 				mut slot := &(&binder.SymbolTableData(pool.tables.data))[tid]
 				slot.small_off = ov_idx
+				slot.small_len = 0
+				slot.small_cap = 0
+				slot.use_small = false
 				slot.use_unmanaged_map = true
 			}
 		}
