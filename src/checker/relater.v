@@ -2925,8 +2925,8 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 	state.in_signature = true
 
 	// Source cannot require more parameters than target provides (unless target has rest)
-	t_has_rest := tsig.params_len > 0 && c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest
-	if c.get_sig_min_arg_count(eff_ssig_id) > tsig.params_len && !t_has_rest {
+	t_eff_len, t_has_rest, t_unbounded_rest := c.sig_eff_param_shape(target_id)
+	if c.get_sig_min_arg_count(eff_ssig_id) > t_eff_len && !t_unbounded_rest {
 		state.in_signature = was_in_sig
 		return .false_
 	}
@@ -2934,13 +2934,13 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 	in_callback := (sig_mode & sig_mode_callback) != 0
 	strict_fn := !in_callback && c.strict_function_types() && (eff_ssig.flags & sig_is_method) == 0
 		&& (tsig.flags & sig_is_method) == 0
-	s_has_rest := eff_ssig.params_len > 0 && c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
+	s_eff_len, s_has_rest, _ := c.sig_eff_param_shape(eff_ssig_id)
 
 	// Parameter-by-parameter check
-	max_p := if eff_ssig.params_len > tsig.params_len {
-		eff_ssig.params_len
+	max_p := if s_eff_len > t_eff_len {
+		s_eff_len
 	} else {
-		tsig.params_len
+		t_eff_len
 	}
 	for i in 0 .. max_p {
 		s_ty := c.get_sig_param_type_at(eff_ssig_id, i, s_has_rest)
@@ -3023,21 +3023,68 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 	return .true_
 }
 
+fn (mut c Checker) sig_eff_param_shape(sig_id mem.SignatureId) (u32, bool, bool) {
+	sig := c.store.get_sig(sig_id)
+	if sig.params_len == 0 {
+		return 0, false, false
+	}
+	last_p := c.store.sig_param_at(sig.params_start + sig.params_len - 1)
+	if !last_p.is_rest {
+		return sig.params_len, false, false
+	}
+	last_pt := c.get_sig_param_type_raw(sig_id, sig.params_len - 1)
+	if c.store.kind(last_pt) == .tuple {
+		td := c.store.get(last_pt)
+		mut unbounded := false
+		if td.scalar1 > 0 {
+			lte := c.store.tuple_elem_at(td.scalar0 + td.scalar1 - 1)
+			unbounded = lte.is_rest || lte.flags == elem_variadic
+		}
+		return sig.params_len - 1 + td.scalar1, true, unbounded
+	}
+	return sig.params_len, true, true
+}
+
 fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_rest bool) mem.TypeId {
 	sig := c.store.get_sig(sig_id)
-	if idx < sig.params_len {
-		pt := c.get_sig_param_type_raw(sig_id, idx)
-		p := c.store.sig_param_at(sig.params_start + idx)
-		if p.is_rest {
-			return c.get_element_type_of_array_type(pt)
+	if sig.params_len == 0 {
+		return mem.nil_type_id
+	}
+	last_idx := sig.params_len - 1
+	if idx < last_idx || (idx == last_idx && !c.store.sig_param_at(sig.params_start + last_idx).is_rest) {
+		return c.get_sig_param_type_raw(sig_id, idx)
+	}
+	if !has_rest && !c.store.sig_param_at(sig.params_start + last_idx).is_rest {
+		return mem.nil_type_id
+	}
+	last_pt := c.get_sig_param_type_raw(sig_id, last_idx)
+	if c.store.kind(last_pt) == .tuple {
+		td := c.store.get(last_pt)
+		ei := idx - last_idx
+		if ei < td.scalar1 {
+			te := c.store.tuple_elem_at(td.scalar0 + ei)
+			if te.is_rest || te.flags == elem_variadic {
+				return if c.is_array_type(te.element_type) {
+					c.get_element_type_of_array_type(te.element_type)
+				} else {
+					te.element_type
+				}
+			}
+			return te.element_type
 		}
-		return pt
+		if td.scalar1 > 0 {
+			lte := c.store.tuple_elem_at(td.scalar0 + td.scalar1 - 1)
+			if lte.is_rest || lte.flags == elem_variadic {
+				return if c.is_array_type(lte.element_type) {
+					c.get_element_type_of_array_type(lte.element_type)
+				} else {
+					lte.element_type
+				}
+			}
+		}
+		return mem.nil_type_id
 	}
-	if has_rest && sig.params_len > 0 {
-		last_pt := c.get_sig_param_type_raw(sig_id, sig.params_len - 1)
-		return c.get_element_type_of_array_type(last_pt)
-	}
-	return mem.nil_type_id
+	return c.get_element_type_of_array_type(last_pt)
 }
 
 fn (c &Checker) get_param_type_at(params []SignatureParam, idx int, has_rest bool) mem.TypeId {
