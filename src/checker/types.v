@@ -203,6 +203,7 @@ pub const sig_propagating_flags = sig_has_rest_parameter | sig_has_literal_types
 
 pub const sig_bit_has_predicate = u8(1) << 0
 pub const sig_bit_lazy_shell = u8(1) << 1
+pub const sig_bit_no_free_tv = u8(1) << 2
 
 pub enum IndexKind as u8 {
 	string = 0
@@ -483,6 +484,11 @@ pub fn (s &SignatureData) is_lazy_shell() bool {
 	return (s.sig_bits & sig_bit_lazy_shell) != 0
 }
 
+@[inline]
+pub fn (s &SignatureData) is_no_free_tv() bool {
+	return (s.sig_bits & sig_bit_no_free_tv) != 0
+}
+
 pub struct SignatureParam {
 pub mut:
 	name_atom   mem.AtomId
@@ -699,8 +705,7 @@ pub mut:
 	number_index_ty   mem.TypeId
 	string_readonly   bool
 	number_readonly   bool
-	prop_map_start    u32
-	prop_map_mask     u32
+	prop_map_packed   u64 // [63..32]: prop_map_mask, [31..0]: prop_map_start
 }
 
 pub struct LazyMembers {

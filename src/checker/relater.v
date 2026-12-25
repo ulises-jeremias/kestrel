@@ -438,7 +438,29 @@ fn (c &Checker) recursion_identity_cached(st_ty mem.TypeId) u64 {
 	}
 	d := c.store.get(target)
 	if (d.flags & tf_intersection) != 0 {
-		return 2
+		mut bloom := u64(1) << 63
+		for i in 0 .. d.scalar1 {
+			m_ty := c.store.type_list_at(d.scalar0 + i)
+			md := c.store.get(m_ty)
+			mut mid := u64(0)
+			if (md.flags & (tf_indexed_access | tf_intersection)) == 0
+				&& (md.object_flags & of_mapped) == 0 {
+				mid = recursion_identity_from_data(md)
+			} else {
+				mt := c.recursion_identity_target(m_ty)
+				if mt != mem.nil_type_id {
+					mtd := c.store.get(mt)
+					if (mtd.flags & tf_intersection) != 0 {
+						return 2
+					}
+					mid = recursion_identity_from_data(mtd)
+				}
+			}
+			if mid != 0 {
+				bloom |= u64(1) << (u32(fast_mix64(mid)) % 63)
+			}
+		}
+		return bloom
 	}
 	id := recursion_identity_from_data(d)
 	return if id == 0 { u64(1) } else { id }
@@ -469,6 +491,7 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut ide
 	for identities.len < stack.len {
 		identities << u64(0)
 	}
+	id_bloom_bit := u64(1) << (u32(fast_mix64(identity)) % 63)
 	mut count := 0
 	mut last_id := u32(0)
 	for i, st_ty in stack {
@@ -481,6 +504,8 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut ide
 			false
 		} else if sid == 2 {
 			c.has_matching_recursion_identity(st_ty, identity)
+		} else if (sid >> 63) != 0 {
+			(sid & id_bloom_bit) != 0 && c.has_matching_recursion_identity(st_ty, identity)
 		} else {
 			sid == identity
 		}
@@ -1235,8 +1260,13 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	// 2. Union source: every member of source must be related to target
 	if (sf & tf_union) != 0 {
 		mut all_ok := Ternary.true_
+		s_ptr := c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1)
 		for i in 0 .. sd.scalar1 {
-			m := c.store.type_list_at(sd.scalar0 + i)
+			m := if !isnil(s_ptr) {
+				unsafe { s_ptr[i] }
+			} else {
+				c.store.type_list_at(sd.scalar0 + i)
+			}
 			r := c.relate_types(m, target, mut state)
 			if r == .false_ {
 				return .false_
@@ -1254,10 +1284,15 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		can_skip_false := state.error_node == mem.nil_node_id || state.error_code != 0
 			|| state.in_signature || state.depth >= 3
 		src_cacheable := (sf & tf_cacheable_rel) != 0 && !state.has_override_for(source)
+		t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 		mut skip_mask := u64(0)
 		mut non_skipped := 0
 		for i in 0 .. td.scalar1 {
-			m := c.store.type_list_at(td.scalar0 + i)
+			m := if !isnil(t_ptr) {
+				unsafe { t_ptr[i] }
+			} else {
+				c.store.type_list_at(td.scalar0 + i)
+			}
 			if m == source {
 				return .true_
 			}
@@ -1276,39 +1311,54 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		if non_skipped == 0 {
 			return .false_
 		}
-		// Save error state so failed union branch probes don't clobber unless all fail
-		saved_code := state.error_code
-		saved_src := state.error_src_ty
-		saved_tgt := state.error_tgt_ty
-		saved_atom := state.error_prop_atom
-		saved_args := if state.error_args.len > 0 { state.error_args.clone() } else { []string{} }
+		// Save error state only when error reporting is active
+		track_err := state.error_node != mem.nil_node_id
+		saved_code := if track_err { state.error_code } else { u32(0) }
+		saved_src := if track_err { state.error_src_ty } else { mem.nil_type_id }
+		saved_tgt := if track_err { state.error_tgt_ty } else { mem.nil_type_id }
+		saved_atom := if track_err { state.error_prop_atom } else { mem.empty_atom_id }
+		saved_args := if track_err && state.error_args.len > 0 {
+			state.error_args.clone()
+		} else {
+			[]string{}
+		}
 		for i in 0 .. td.scalar1 {
 			if i < 64 && (skip_mask & (u64(1) << u32(i))) != 0 {
 				continue
 			}
-			m := c.store.type_list_at(td.scalar0 + i)
-			state.error_code = 0
-			state.error_src_ty = mem.nil_type_id
-			state.error_tgt_ty = mem.nil_type_id
-			state.error_prop_atom = mem.empty_atom_id
-			if state.error_args.len > 0 {
-				state.error_args = []string{}
+			m := if !isnil(t_ptr) {
+				unsafe { t_ptr[i] }
+			} else {
+				c.store.type_list_at(td.scalar0 + i)
+			}
+			if track_err {
+				state.error_code = 0
+				state.error_src_ty = mem.nil_type_id
+				state.error_tgt_ty = mem.nil_type_id
+				state.error_prop_atom = mem.empty_atom_id
+				if state.error_args.len > 0 {
+					state.error_args = []string{}
+				}
 			}
 			r := c.relate_types(source, m, mut state)
 			if r != .false_ {
-				state.error_code = saved_code
-				state.error_src_ty = saved_src
-				state.error_tgt_ty = saved_tgt
-				state.error_prop_atom = saved_atom
-				state.error_args = saved_args
+				if track_err {
+					state.error_code = saved_code
+					state.error_src_ty = saved_src
+					state.error_tgt_ty = saved_tgt
+					state.error_prop_atom = saved_atom
+					state.error_args = saved_args
+				}
 				return r
 			}
 		}
-		state.error_code = saved_code
-		state.error_src_ty = saved_src
-		state.error_tgt_ty = saved_tgt
-		state.error_prop_atom = saved_atom
-		state.error_args = saved_args
+		if track_err {
+			state.error_code = saved_code
+			state.error_src_ty = saved_src
+			state.error_tgt_ty = saved_tgt
+			state.error_prop_atom = saved_atom
+			state.error_args = saved_args
+		}
 		if (sf & tf_object) != 0 && state.depth < 8 && state.union_split_depth < 2
 			&& td.scalar1 >= 2 && td.scalar1 <= 128
 			&& ((sd.object_flags & (of_anonymous | of_object_literal)) != 0
@@ -2493,7 +2543,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 		all_opt := !tm.has_required_prop
 		if all_opt && sm.props_len > 0 {
 			mut has_common := false
-			use_t_lin := tm.prop_map_mask == 0 && !isnil(tm_ptr)
+			use_t_lin := tm.props_len < 48 && !isnil(tm_ptr)
 			for si in 0 .. sm.props_len {
 				sp_atom := if !isnil(sm_ptr) {
 					unsafe { sm_ptr[si].name_atom }
@@ -2529,7 +2579,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 	// 2. Excess property check for fresh object literal
 	if (sd.object_flags & of_fresh_literal) != 0 && tm.indices_len == 0 && !c.is_empty_object_type(target) {
 		is_jsx := (sd.object_flags & of_jsx_attributes) != 0
-		use_t_lin := tm.prop_map_mask == 0 && !isnil(tm_ptr)
+		use_t_lin := tm.props_len < 48 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
 			sp := if !isnil(sm_ptr) {
 				unsafe { sm_ptr[si] }
@@ -2780,7 +2830,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		}
 	}
 	if !tm.has_required_prop && tm.props_len >= 16 && sm.props_len < tm.props_len {
-		use_t_lin := tm.prop_map_mask == 0 && !isnil(tm_ptr)
+		use_t_lin := tm.props_len < 48 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
 			sp := if !isnil(sm_ptr) {
 				unsafe { sm_ptr[si] }
@@ -2867,7 +2917,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 		}
 	} else {
-		use_s_lin := sm.prop_map_mask == 0 && !isnil(sm_ptr)
+		use_s_lin := sm.props_len < 48 && !isnil(sm_ptr)
 		for ti in 0 .. tm.props_len {
 			tp := if !isnil(tm_ptr) {
 				unsafe { tm_ptr[ti] }
