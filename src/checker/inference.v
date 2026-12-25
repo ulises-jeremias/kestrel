@@ -279,51 +279,219 @@ fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, dep
 					}
 				}
 				for i in 0 .. rm.call_sigs_len {
-					csid := c.store.sig_list_at(rm.call_sigs_start + i)
-					sig := c.store.get_sig(csid)
-					sthis := c.get_sig_this_type(csid)
-					if sthis != mem.nil_type_id
-						&& c.ctx_has_tp_worker(mut ctx, sthis, depth + 1) {
+					if c.sig_has_ctx_tp(mut ctx, c.store.sig_list_at(rm.call_sigs_start + i), depth) {
 						return true
 					}
-					for pi in 0 .. sig.params_len {
-						if c.ctx_has_tp_worker(mut ctx, c.get_sig_param_type_raw(csid, pi),
+				}
+				for i in 0 .. rm.ctor_sigs_len {
+					if c.sig_has_ctx_tp(mut ctx, c.store.sig_list_at(rm.ctor_sigs_start + i), depth) {
+						return true
+					}
+				}
+				return false
+			}
+			return true
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn (mut c Checker) sig_has_ctx_tp(mut ctx InferenceContext, csid mem.SignatureId, depth int) bool {
+	if csid == mem.nil_signature_id {
+		return false
+	}
+	sig := c.store.get_sig(csid)
+	if !sig.is_lazy_shell() {
+		if sig.this_param_type != mem.nil_type_id
+			&& c.ctx_has_tp_worker(mut ctx, sig.this_param_type, depth + 1) {
+			return true
+		}
+		for pi in 0 .. sig.params_len {
+			pt := c.store.sig_param_at(sig.params_start + pi).param_type
+			if pt != mem.nil_type_id && c.ctx_has_tp_worker(mut ctx, pt, depth + 1) {
+				return true
+			}
+		}
+		if sig.resolved_ret_type != mem.nil_type_id
+			&& c.ctx_has_tp_worker(mut ctx, sig.resolved_ret_type, depth + 1) {
+			return true
+		}
+		if sig.has_type_predicate() {
+			spred := c.store.sig_predicate(csid)
+			if spred.target_type != mem.nil_type_id
+				&& c.ctx_has_tp_worker(mut ctx, spred.target_type, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	m := sig.mapper
+	if sig.this_param_type != mem.nil_type_id
+		&& c.ctx_has_tp_under_mapper(mut ctx, sig.this_param_type, m, depth + 1) {
+		return true
+	}
+	for pi in 0 .. sig.params_len {
+		pt := c.store.sig_param_at(sig.params_start + pi).param_type
+		if pt != mem.nil_type_id && c.ctx_has_tp_under_mapper(mut ctx, pt, m, depth + 1) {
+			return true
+		}
+	}
+	if sig.resolved_ret_type != mem.nil_type_id
+		&& c.ctx_has_tp_under_mapper(mut ctx, sig.resolved_ret_type, m, depth + 1) {
+		return true
+	}
+	if sig.has_type_predicate() {
+		spred := c.store.sig_predicate(sig.target)
+		if spred.target_type != mem.nil_type_id
+			&& c.ctx_has_tp_under_mapper(mut ctx, spred.target_type, m, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) ctx_has_tp_under_mapper(mut ctx InferenceContext, ty mem.TypeId, mapper MapperId, depth int) bool {
+	if ty == mem.nil_type_id || depth > 8 {
+		if depth > 8 {
+			ctx.tp_seen_cycle = true
+		}
+		return false
+	}
+	d := c.store.get(ty)
+	if d.kind == .type_parameter {
+		mapped := c.store.map_type_param(mapper, ty)
+		if mapped != ty {
+			return c.ctx_has_tp_worker(mut ctx, mapped, depth + 1)
+		}
+		return ctx.find_param_index(ty) >= 0
+	}
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
+	tv := c.store.get_tp_var_bits(ty)
+	if (tv & 4) != 0 && (tv & 8) == 0 {
+		return false
+	}
+	match d.kind {
+		.union, .intersection, .template_literal, .type_reference {
+			for i in 0 .. d.scalar1 {
+				if c.ctx_has_tp_under_mapper(mut ctx, c.store.type_list_at(d.scalar0 + i), mapper,
+					depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.tuple {
+			for i in 0 .. d.scalar1 {
+				if c.ctx_has_tp_under_mapper(mut ctx, c.store.tuple_elem_at(d.scalar0 + i).element_type,
+					mapper, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.index, .string_mapping, .evolving_array {
+			return c.ctx_has_tp_under_mapper(mut ctx, d.type0, mapper, depth + 1)
+		}
+		.indexed_access, .substitution {
+			return c.ctx_has_tp_under_mapper(mut ctx, d.type0, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
+		}
+		.conditional {
+			return c.ctx_has_tp_under_mapper(mut ctx, d.type0, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type2, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type3, mapper, depth + 1)
+		}
+		.mapped {
+			return c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type2, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type3, mapper, depth + 1)
+		}
+		.object, .interface {
+			if !c.object_could_contain_type_vars(ty) {
+				return false
+			}
+			if rm := c.store.get_members(ty) {
+				for i in 0 .. rm.props_len {
+					if c.ctx_has_tp_under_mapper(mut ctx, c.store.prop_at(rm.props_start + i).prop_type,
+						mapper, depth + 1) {
+						return true
+					}
+				}
+				for i in 0 .. rm.indices_len {
+					if c.ctx_has_tp_under_mapper(mut ctx, c.store.index_at(rm.indices_start + i).value_type,
+						mapper, depth + 1) {
+						return true
+					}
+				}
+				for i in 0 .. rm.call_sigs_len {
+					nsid := c.store.sig_list_at(rm.call_sigs_start + i)
+					nsig := c.store.get_sig(nsid)
+					if nsig.is_lazy_shell() {
+						if c.ctx_has_tp_worker(mut ctx, c.instantiate_type(ty, mapper), depth + 1) {
+							return true
+						}
+						return false
+					}
+					if nsig.this_param_type != mem.nil_type_id
+						&& c.ctx_has_tp_under_mapper(mut ctx, nsig.this_param_type, mapper,
 							depth + 1) {
+						return true
+					}
+					for pi in 0 .. nsig.params_len {
+						if c.ctx_has_tp_under_mapper(mut ctx, c.store.sig_param_at(nsig.params_start + pi).param_type,
+							mapper, depth + 1) {
 							return true
 						}
 					}
-					if c.ctx_has_tp_worker(mut ctx, c.get_sig_ret_type(csid), depth + 1) {
+					if nsig.resolved_ret_type != mem.nil_type_id
+						&& c.ctx_has_tp_under_mapper(mut ctx, nsig.resolved_ret_type, mapper,
+							depth + 1) {
 						return true
 					}
-					if sig.has_type_predicate() {
-						spred := c.get_sig_predicate(csid)
+					if nsig.has_type_predicate() {
+						spred := c.store.sig_predicate(nsid)
 						if spred.target_type != mem.nil_type_id
-							&& c.ctx_has_tp_worker(mut ctx, spred.target_type, depth + 1) {
+							&& c.ctx_has_tp_under_mapper(mut ctx, spred.target_type, mapper,
+								depth + 1) {
 							return true
 						}
 					}
 				}
 				for i in 0 .. rm.ctor_sigs_len {
-					csid := c.store.sig_list_at(rm.ctor_sigs_start + i)
-					sig := c.store.get_sig(csid)
-					sthis := c.get_sig_this_type(csid)
-					if sthis != mem.nil_type_id
-						&& c.ctx_has_tp_worker(mut ctx, sthis, depth + 1) {
+					nsid := c.store.sig_list_at(rm.ctor_sigs_start + i)
+					nsig := c.store.get_sig(nsid)
+					if nsig.is_lazy_shell() {
+						if c.ctx_has_tp_worker(mut ctx, c.instantiate_type(ty, mapper), depth + 1) {
+							return true
+						}
+						return false
+					}
+					if nsig.this_param_type != mem.nil_type_id
+						&& c.ctx_has_tp_under_mapper(mut ctx, nsig.this_param_type, mapper,
+							depth + 1) {
 						return true
 					}
-					for pi in 0 .. sig.params_len {
-						if c.ctx_has_tp_worker(mut ctx, c.get_sig_param_type_raw(csid, pi),
-							depth + 1) {
+					for pi in 0 .. nsig.params_len {
+						if c.ctx_has_tp_under_mapper(mut ctx, c.store.sig_param_at(nsig.params_start + pi).param_type,
+							mapper, depth + 1) {
 							return true
 						}
 					}
-					if c.ctx_has_tp_worker(mut ctx, c.get_sig_ret_type(csid), depth + 1) {
+					if nsig.resolved_ret_type != mem.nil_type_id
+						&& c.ctx_has_tp_under_mapper(mut ctx, nsig.resolved_ret_type, mapper,
+							depth + 1) {
 						return true
 					}
-					if sig.has_type_predicate() {
-						spred := c.get_sig_predicate(csid)
+					if nsig.has_type_predicate() {
+						spred := c.store.sig_predicate(nsid)
 						if spred.target_type != mem.nil_type_id
-							&& c.ctx_has_tp_worker(mut ctx, spred.target_type, depth + 1) {
+							&& c.ctx_has_tp_under_mapper(mut ctx, spred.target_type, mapper,
+								depth + 1) {
 							return true
 						}
 					}
@@ -2174,7 +2342,18 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 						mut ret_ctx)
 					mapper1_built = true
 				}
-				ctx_p_ty := c.instantiate_type(p_ty, mapper1)
+				mut ctx_p_ty := c.instantiate_type(p_ty, mapper1)
+				if c.store.kind(ctx_p_ty) == .type_parameter && ctx.find_param_index(ctx_p_ty) >= 0 {
+					tp_con := c.get_constraint_of_type_parameter(ctx_p_ty)
+					if tp_con != mem.nil_type_id {
+						inst_con := c.instantiate_type(tp_con, mapper1)
+						if inst_con != mem.nil_type_id && inst_con != ctx_p_ty
+							&& (c.store.flags(inst_con) & (tf_any | tf_unknown)) == 0
+							&& !c.is_array_type(inst_con) && c.store.kind(inst_con) != .tuple {
+							ctx_p_ty = inst_con
+						}
+					}
+				}
 				suppress_p2 := !report_errors || pass2_has_uninferred
 				p2_prev_hit := c.suppressed_diag_hit
 				if suppress_p2 {
@@ -2348,6 +2527,8 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		} else if pass2_args.len == args.len && pass2_args[i] != mem.nil_type_id
 			&& !(report_errors && pass2_sup_hit.len == args.len && pass2_sup_hit[i])
 			&& (pass2_ptys[i] == p_ty
+				|| (pass2_args[i] == p_ty && pass2_ptys[i] != mem.nil_type_id
+					&& c.store.kind(c.get_param_type_for_sig_id_arg(sig_id, i, has_rest)) == .type_parameter)
 				|| ((c.sf.kind(arg) == .call_expression
 					|| c.sf.kind(arg) in [.arrow_function, .function_expression])
 					&& (((c.store.flags(pass2_ptys[i]) & (tf_unknown | tf_any)) != 0)
@@ -2834,14 +3015,11 @@ fn (mut c Checker) infer_non_sensitive_object_props(mut ctx InferenceContext, ob
 			continue
 		}
 		pname := c.sf.tree.name_of(p)
-		if pname == mem.nil_node_id {
+		natom := c.resolve_object_prop_name_atom(pname)
+		if natom == mem.empty_atom_id {
 			continue
 		}
-		ptxt := c.get_property_name_text(pname)
-		if ptxt == '' {
-			continue
-		}
-		ctx_prop_ty := c.get_type_of_property_of_contextual_type(target_ty, ptxt)
+		ctx_prop_ty := c.get_type_of_property_of_contextual_type_atom(target_ty, natom)
 		if ctx_prop_ty == mem.nil_type_id || !c.ctx_has_type_param(mut ctx, ctx_prop_ty) {
 			continue
 		}
@@ -3260,12 +3438,10 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 					obj_ctx := c.get_contextual_type_for_node(obj_lit)
 					if obj_ctx != mem.nil_type_id {
 						pname := c.sf.tree.name_of(parent)
-						if pname != mem.nil_node_id {
-							prop_txt := c.get_property_name_text(pname)
-							if prop_txt != '' {
-								return c.get_type_of_property_of_contextual_type(obj_ctx,
-									prop_txt)
-							}
+						natom := c.resolve_object_prop_name_atom(pname)
+						if natom != mem.empty_atom_id {
+							return c.get_type_of_property_of_contextual_type_atom(obj_ctx,
+								natom)
 						}
 					}
 				}
@@ -3301,12 +3477,10 @@ pub fn (mut c Checker) get_contextual_type_for_node(node mem.NodeId) mem.TypeId 
 				obj_ctx := c.get_contextual_type_for_node(parent)
 				if obj_ctx != mem.nil_type_id {
 					pname := c.sf.tree.name_of(node)
-					if pname != mem.nil_node_id {
-						prop_txt := c.get_property_name_text(pname)
-						if prop_txt != '' {
-							return c.get_type_of_property_of_contextual_type(obj_ctx,
-								prop_txt)
-						}
+					natom := c.resolve_object_prop_name_atom(pname)
+					if natom != mem.empty_atom_id {
+						return c.get_type_of_property_of_contextual_type_atom(obj_ctx,
+							natom)
 					}
 				}
 			}
