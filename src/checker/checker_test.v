@@ -680,3 +680,76 @@ void AllErr; void t1; void outStr;
 	], default_strict_opts())
 	assert res_cls.diagnostics.len == 0, 'unexpected TaggedBase/Simplify errors: ${res_cls.diagnostics}'
 }
+
+fn test_wave27_regressions_and_sizes() {
+	assert sizeof(MapperData) == 12
+
+	// 1. ExpectTypeOf self-referential generic constraint + BoundFunction/Parameters/ReturnType (no R leak)
+	res := run_check_with_options([
+		TestFileInput{
+			name: 'w27_reg.ts'
+			text: '
+type Parameters<T extends (...args: any) => any> = T extends (...args: infer P) => any ? P : never;
+type ReturnType<T extends (...args: any) => any> = T extends (...args: any) => infer R ? R : any;
+type StrictEqual<L, R> =
+  (<T>() => T extends (L & T) | T ? true : false) extends
+  (<T>() => T extends (R & T) | T ? true : false) ? true : false;
+interface Expect<Actual> {
+  toEqualTypeOf: {
+    <Expected extends StrictEqual<Actual, Expected> extends true ? unknown : { mismatch: [Actual, Expected] }>(value: Expected): true;
+    <Expected extends StrictEqual<Actual, Expected> extends true ? unknown : { mismatch: [Actual, Expected] }>(): true;
+  };
+}
+declare function expectTypeOf<T>(): Expect<T>;
+expectTypeOf<string>().toEqualTypeOf<string>();
+expectTypeOf<true>().toEqualTypeOf<true>();
+expectTypeOf<string | number>().toEqualTypeOf<string | number>();
+
+type BoundFunction<T> = T extends (container: string, ...args: infer P) => infer R ? (...args: P) => R : never;
+type QueryFn<T extends { click(): void } = { click(): void }> = (c: string, id: string) => T | null;
+declare function q1<T extends { click(): void } = { click(): void }>(...args: Parameters<QueryFn<T>>): ReturnType<QueryFn<T>>;
+type Queries = { q1: typeof q1 };
+type Bounded<Q> = { [P in keyof Q]: BoundFunction<Q[P]> };
+declare function render(): Bounded<Queries>;
+const { q1: fn } = render();
+const el = fn("a");
+if (el) {
+  el.click();
+}
+
+declare function brand<B extends string>(id: B & { readonly __b?: B }): B;
+const makeId = <Brand extends string>(b: Parameters<typeof brand<Brand>>[0]) => brand<Brand>(b);
+void makeId;
+'
+		},
+	], default_strict_opts())
+	assert res.diagnostics.len == 0, 'unexpected wave27 regression errors: ${res.diagnostics}'
+
+	// 2. ProgramEnv <=6 inline child_edges fast path + >6 fallback to member_map/export_map
+	mut atoms := mem.new_atom_table()
+	mut env := build_program_env([], [], default_strict_opts(), map[u64]mem.FileId{})
+	env.atoms = atoms
+	gid := env.alloc_global_symbol(binder.sym_interface, atoms.intern('BigIface'), '')
+	for i in 0 .. 10 {
+		atom := atoms.intern('m${i}')
+		mgid := env.alloc_global_symbol(binder.sym_property, atom, '')
+		env.set_member(gid, atom, mgid)
+		env.set_export(gid, atom, mgid)
+	}
+	for i in 0 .. 10 {
+		atom := atoms.intern('m${i}')
+		assert (env.get_member(gid, atom) or { nil_global_symbol_id }) != nil_global_symbol_id
+		assert (env.get_export(gid, atom) or { nil_global_symbol_id }) != nil_global_symbol_id
+	}
+	assert env.get_member(gid, atoms.intern('missing')) == none
+	assert env.get_export(gid, atoms.intern('missing')) == none
+	// Update existing in both <=6 and >6 ranges
+	new_m0 := env.alloc_global_symbol(binder.sym_property, atoms.intern('m0_new'), '')
+	new_m8 := env.alloc_global_symbol(binder.sym_property, atoms.intern('m8_new'), '')
+	env.set_member(gid, atoms.intern('m0'), new_m0)
+	env.set_member(gid, atoms.intern('m8'), new_m8)
+	assert (env.get_member(gid, atoms.intern('m0')) or { nil_global_symbol_id }) == new_m0
+	assert (env.get_member(gid, atoms.intern('m8')) or { nil_global_symbol_id }) == new_m8
+	env.free()
+	atoms.free()
+}
