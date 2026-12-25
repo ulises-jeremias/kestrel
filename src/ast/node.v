@@ -68,10 +68,14 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	is_dts_hint := initial_words > 768 && initial_lists > 0
 		&& (initial_words / initial_lists) >= 44
 	cap_words := if is_dts_hint {
-		initial_words * 2 + (initial_words >> 1)
+		if initial_words <= 4096 {
+			initial_words * 3 + (initial_words >> 1)
+		} else {
+			initial_words * 2 + (initial_words >> 1)
+		}
 	} else if initial_words >= 256 {
-		w := initial_words * 2 + (initial_words >> 1) + (initial_words >> 4)
-		if w < 656 { 656 } else { w }
+		w := initial_words * 2 + (initial_words >> 1) + (initial_words >> 3)
+		if w < 672 { 672 } else { w }
 	} else if initial_words < 64 {
 		64
 	} else {
@@ -81,7 +85,7 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 		m := initial_lists * 2
 		if m < 16 { 16 } else { m }
 	} else {
-		m := initial_lists * 2 + (initial_lists >> 2)
+		m := initial_lists * 2 + (initial_lists >> 1)
 		if m < 24 { 24 } else { m }
 	}
 	cap_nodes := if is_dts_hint {

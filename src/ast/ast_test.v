@@ -247,21 +247,27 @@ fn test_wave24_dense_ts_and_small_file_sizing() {
 
 	// <= 768B .ts file (est_words=768, est_lists=16 -> ratio 48) must NOT be misclassified as .d.ts!
 	mut mid_ts := new_ast_tree_sized(768, 16, 40, 4, atoms)
-	assert mid_ts.pool.words.cap == 768 * 2 + (768 >> 1) + (768 >> 4)
+	assert mid_ts.pool.words.cap == 768 * 2 + (768 >> 1) + (768 >> 3)
 	assert mid_ts.list_nodes.cap == 40 * 2 + (40 >> 1)
 	mid_ts.free()
 
-	// Larger dense .ts file gets 2.5625x words & 2.5x list_nodes headroom before freeze()
+	// Larger dense .ts file gets 2.625x words & 2.5x list_nodes headroom before freeze()
 	mut dense_ts := new_ast_tree_sized(4000, 100, 200, 8, atoms)
-	assert dense_ts.pool.words.cap == 10250
+	assert dense_ts.pool.words.cap == 10500
 	assert dense_ts.list_nodes.cap == 500
 	dense_ts.freeze()
 	dense_ts.free()
 
-	// Actual .d.ts (> 768 est_words and words/lists >= 44) gets 2.5x words & 2x list_nodes before freeze()
+	// Compact .d.ts (<= 4096 est_words) gets 3.5x words & 2x list_nodes; > 4096 gets 2.5x words
 	mut dts := new_ast_tree_sized(2400, 50, 100, 4, atoms)
-	assert dts.pool.words.cap == 6000
+	assert dts.pool.words.cap == 8400
 	assert dts.list_nodes.cap == 200
 	dts.freeze()
 	dts.free()
+
+	mut big_dts := new_ast_tree_sized(6000, 120, 240, 4, atoms)
+	assert big_dts.pool.words.cap == 15000
+	assert big_dts.list_nodes.cap == 480
+	big_dts.freeze()
+	big_dts.free()
 }

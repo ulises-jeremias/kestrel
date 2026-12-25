@@ -1259,6 +1259,44 @@ fn test_wave25_shared_load_factor_grow_and_decay40() {
 		assert (pm.get(i * 0x9e37_79b9_7f4a_7c15) or { 0 }) == u32(i)
 	}
 
-	_ = configure_allocator_decay(40, 0)
+	_ = configure_allocator_decay(20, 0)
 	_ = purge_allocator_pages()
+}
+
+fn test_wave26_swiss_tomb0_fast_path_and_flat_u64_inline_init() {
+	// Verify FlatMapU64 inline <=32 state zeroing across 16 -> 32 -> 64
+	mut fm := new_flat_map_u64[u32](8)
+	defer {
+		fm.free()
+	}
+	for i in u64(1) .. u64(40) {
+		fm.set(i * 17, u32(i + 100))
+	}
+	for i in u64(1) .. u64(40) {
+		assert (fm.get(i * 17) or { 0 }) == u32(i + 100)
+	}
+
+	// Verify SwissMapU64 inline <=64 fill + tombstones==0 fast set + tombstone fallback
+	mut sm := new_swiss_map_u64[u32](24)
+	defer {
+		sm.free()
+	}
+	assert sm.cap == 32
+	for i in u64(1) .. u64(50) {
+		sm.set(i * 31, u32(i * 3))
+	}
+	assert sm.cap == 64
+	for i in u64(1) .. u64(25) {
+		assert sm.delete(i * 31)
+	}
+	for i in u64(1) .. u64(25) {
+		sm.set(i * 31 + 1, u32(i * 7))
+	}
+	for i in u64(25) .. u64(50) {
+		assert (sm.get(i * 31) or { 0 }) == u32(i * 3)
+	}
+	for i in u64(1) .. u64(25) {
+		assert !sm.contains(i * 31)
+		assert (sm.get(i * 31 + 1) or { 0 }) == u32(i * 7)
+	}
 }

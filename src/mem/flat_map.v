@@ -622,8 +622,18 @@ fn alloc_flat_u64_buf[V](cap int) (&u16, &u64, &V) {
 	v_sz := if uint(sizeof(V)) == 0 { uint(1) } else { uint(sizeof(V)) }
 	vals_bytes := uint(cap) * v_sz
 	buf := alloc_noscan_raw(states_bytes + keys_bytes + vals_bytes)
-	unsafe {
-		C.memset(buf, 0, states_bytes)
+	if cap <= 32 {
+		words := int(states_bytes >> 3)
+		mut wp := unsafe { &u64(buf) }
+		for i in 0 .. words {
+			unsafe {
+				wp[i] = 0
+			}
+		}
+	} else {
+		unsafe {
+			C.memset(buf, 0, states_bytes)
+		}
 	}
 	states := unsafe { &u16(buf) }
 	keys := unsafe { &u64(&u8(buf) + states_bytes) }
@@ -914,8 +924,8 @@ fn alloc_swiss_u64_buf[V](cap int) (&u8, &u64, &V) {
 	v_sz := if uint(sizeof(V)) == 0 { uint(1) } else { uint(sizeof(V)) }
 	vals_bytes := uint(cap) * v_sz
 	buf := alloc_noscan_raw(ctrl_bytes + keys_bytes + vals_bytes)
-	if cap <= 32 {
-		// Inline u64 fill avoids libc:memset PLT call for small SwissMapU64 capacities (16/32)
+	if cap <= 64 {
+		// Inline u64 fill avoids libc:memset PLT call for small SwissMapU64 capacities (16/32/64)
 		words := int(ctrl_bytes >> 3)
 		mut wp := unsafe { &u64(buf) }
 		for i in 0 .. words {
@@ -1051,6 +1061,16 @@ pub fn (mut m SwissMapU64[V]) set(key u64, val V) {
 		}
 		avail := grp.to_i8x16().lt(splat_zero).bitmask()
 		if avail != 0 {
+			if m.tombstones == 0 {
+				target := (pos + u64(bits.trailing_zeros_16(avail))) & m.mask
+				m.set_ctrl(target, h2)
+				unsafe {
+					m.keys[target] = key
+					m.vals[target] = val
+				}
+				m.len++
+				return
+			}
 			if first_avail < 0 {
 				first_avail = i64((pos + u64(bits.trailing_zeros_16(avail))) & m.mask)
 			}
