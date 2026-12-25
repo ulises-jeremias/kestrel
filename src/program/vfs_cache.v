@@ -432,6 +432,86 @@ fn (mut m UnmanagedStrI32Map) clear() {
 	m.grow = 0
 }
 
+struct UnmanagedPtrStrSlot {
+mut:
+	hash u64
+	ptr  &u8 = unsafe { nil }
+	len  u32
+}
+
+// UnmanagedPtrStrU8Set is a zero-copy C-heap hash set referencing caller-pinned strings.
+struct UnmanagedPtrStrU8Set {
+mut:
+	slots []UnmanagedPtrStrSlot
+	mask  u32
+	len   int
+	grow  int
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedPtrStrU8Set) rehash(new_cap int) {
+	mut old := unsafe { m.slots }
+	mut next := mem.make_unmanaged_array[UnmanagedPtrStrSlot](new_cap, new_cap)
+	m.slots = next
+	m.mask = u32(new_cap - 1)
+	m.grow = (new_cap * 3) >> 2
+	m.len = 0
+	for i in 0 .. old.len {
+		s := old[i]
+		if s.hash != 0 {
+			mut idx := u32(s.hash) & m.mask
+			for m.slots[idx].hash != 0 {
+				idx = (idx + 1) & m.mask
+			}
+			m.slots[idx] = s
+			m.len++
+		}
+	}
+	mem.free_unmanaged_array(mut old)
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedPtrStrU8Set) insert_if_absent(key string) bool {
+	if key == '' {
+		return false
+	}
+	if m.slots.len == 0 {
+		m.rehash(128)
+	} else if m.len >= m.grow {
+		m.rehash(m.slots.len * 2)
+	}
+	h := hash_bytes_64(key.str, key.len)
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			m.slots[idx] = UnmanagedPtrStrSlot{
+				hash: h
+				ptr:  key.str
+				len:  u32(key.len)
+			}
+			m.len++
+			return true
+		}
+		if s.hash == h && s.len == u32(key.len) {
+			unsafe {
+				if C.memcmp(s.ptr, key.str, key.len) == 0 {
+					return false
+				}
+			}
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return false
+}
+
+fn (mut m UnmanagedPtrStrU8Set) clear() {
+	mem.free_unmanaged_array(mut m.slots)
+	m.mask = 0
+	m.len = 0
+	m.grow = 0
+}
+
 @[heap]
 struct VfsExtraMaps {
 mut:
@@ -632,61 +712,144 @@ fn (c &ShardedDirCache) probe_os_kind(path string) u8 {
 	}
 }
 
-fn scan_os_dir_into_shard(dir string, mut sh VfsCacheShard) bool {
+fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) {
+	mut bpos := 0
+	for bpos + 19 <= nread {
+		reclen := unsafe { int(u16(buf[bpos + 16]) | (u16(buf[bpos + 17]) << 8)) }
+		if reclen < 20 || bpos + reclen > nread {
+			break
+		}
+		dt := unsafe { buf[bpos + 18] }
+		unsafe {
+			np := buf + bpos + 19
+			nlen := int(C.strlen(&char(np)))
+			if nlen > 0 && !((nlen == 1 && np[0] == `.`)
+				|| (nlen == 2 && np[0] == `.` && np[1] == `.`)) {
+				k := if dt == vfs_dt_reg {
+					vfs_kind_file
+				} else if dt == vfs_dt_dir {
+					vfs_kind_dir
+				} else if dt == vfs_dt_lnk || dt == vfs_dt_unknown {
+					vfs_kind_symlink
+				} else {
+					vfs_kind_missing
+				}
+				sh.kind_.set_joined(dir, np, nlen, k)
+			}
+		}
+		bpos += reclen
+	}
+}
+
+fn read_os_dir_raw_linux(dir string, mut head_buf [4096]u8, mut overflow []u8) (int, u8) {
 	$if linux && !freestanding && !syscalls {
 		if dir.ends_with('/.pnpm') {
-			return false
+			return 0, 0
 		}
 		fd := unsafe { C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0) }
 		if fd < 0 {
 			err_no := C.errno
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
-				sh.dirs_scanned.set(dir, 2)
+				return 0, 2
 			}
-			return false
+			return 0, 0
 		}
-		mut buf := [4096]u8{}
+		n1 := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&head_buf[0]), voidptr(i64(4096))) })
+		if n1 <= 0 {
+			unsafe {
+				C.close(fd)
+			}
+			return 0, 1
+		}
+		mut tbuf := [4096]u8{}
 		for {
-			nread := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&buf[0]), voidptr(i64(4096))) })
-			if nread <= 0 {
+			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&tbuf[0]), voidptr(i64(4096))) })
+			if nr <= 0 {
 				break
 			}
-			mut bpos := 0
-			for bpos + 19 <= nread {
-				reclen := int(u16(buf[bpos + 16]) | (u16(buf[bpos + 17]) << 8))
-				if reclen < 20 || bpos + reclen > nread {
-					break
-				}
-				dt := buf[bpos + 18]
-				unsafe {
-					np := &u8(&buf[bpos + 19])
-					nlen := int(C.strlen(&char(np)))
-					if nlen > 0 && !((nlen == 1 && np[0] == `.`)
-						|| (nlen == 2 && np[0] == `.` && np[1] == `.`)) {
-						k := if dt == vfs_dt_reg {
-							vfs_kind_file
-						} else if dt == vfs_dt_dir {
-							vfs_kind_dir
-						} else if dt == vfs_dt_lnk || dt == vfs_dt_unknown {
-							vfs_kind_symlink
-						} else {
-							vfs_kind_missing
-						}
-						sh.kind_.set_joined(dir, np, nlen, k)
-					}
-				}
-				bpos += reclen
+			old_len := overflow.len
+			unsafe {
+				overflow.grow_len(nr)
+				C.memcpy(&u8(overflow.data) + old_len, &tbuf[0], nr)
 			}
 		}
 		unsafe {
 			C.close(fd)
 		}
-		sh.dirs_scanned.set(dir, 1)
-		return true
+		return n1, 1
 	}
 	_ = dir
-	_ = sh
-	return false
+	_ = head_buf
+	_ = overflow
+	return 0, 0
+}
+
+@[noinline]
+fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, want_dir bool) (bool, bool) {
+	mut head_buf := [4096]u8{}
+	mut overflow := []u8{}
+	n1, scan_status := read_os_dir_raw_linux(parent, mut head_buf, mut overflow)
+	self.shards[si].mu.lock()
+	mut prev := self.shards[si].kind_.get(norm)
+	if prev == 0 {
+		ds2 := self.shards[si].dirs_scanned.get(parent)
+		if ds2 == 0 {
+			if scan_status == 1 {
+				if n1 > 0 {
+					apply_getdents64_chunk(parent, &head_buf[0], n1, mut self.shards[si])
+				}
+				if overflow.len > 0 {
+					apply_getdents64_chunk(parent, &u8(overflow.data), overflow.len, mut
+						self.shards[si])
+				}
+				self.shards[si].dirs_scanned.set(parent, 1)
+				prev = self.shards[si].kind_.get(norm)
+				if prev == 0 {
+					self.shards[si].mu.unlock()
+					if overflow.cap > 0 {
+						unsafe {
+							overflow.free()
+						}
+					}
+					return true, false
+				}
+			} else if scan_status == 2 {
+				self.shards[si].dirs_scanned.set(parent, 2)
+				self.shards[si].mu.unlock()
+				if overflow.cap > 0 {
+					unsafe {
+						overflow.free()
+					}
+				}
+				return true, false
+			}
+		} else {
+			self.shards[si].mu.unlock()
+			if overflow.cap > 0 {
+				unsafe {
+					overflow.free()
+				}
+			}
+			return true, false
+		}
+	}
+	if overflow.cap > 0 {
+		unsafe {
+			overflow.free()
+		}
+	}
+	if prev == vfs_kind_symlink {
+		probed := self.probe_os_kind(norm)
+		self.shards[si].kind_.set(norm, probed)
+		self.shards[si].mu.unlock()
+		return true, if want_dir { probed == vfs_kind_dir } else { probed == vfs_kind_file }
+	}
+	if prev != 0 {
+		self.shards[si].mu.unlock()
+		return true, if want_dir { prev == vfs_kind_dir } else { prev == vfs_kind_file }
+	}
+	self.shards[si].mu.unlock()
+	return false, false
 }
 
 fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
@@ -742,37 +905,10 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	self.shards[si].mu.runlock()
 
 	if can_dir_scan && prev == 0 {
-		self.shards[si].mu.lock()
-		prev = self.shards[si].kind_.get(norm)
-		if prev == 0 {
-			ds2 := self.shards[si].dirs_scanned.get(parent)
-			if ds2 == 0 {
-				if scan_os_dir_into_shard(parent, mut self.shards[si]) {
-					prev = self.shards[si].kind_.get(norm)
-					if prev == 0 {
-						self.shards[si].mu.unlock()
-						return false
-					}
-				} else if self.shards[si].dirs_scanned.get(parent) == 2 {
-					self.shards[si].mu.unlock()
-					return false
-				}
-			} else {
-				self.shards[si].mu.unlock()
-				return false
-			}
+		handled, res := self.scan_and_lookup_kind(parent, norm, si, want_dir)
+		if handled {
+			return res
 		}
-		if prev == vfs_kind_symlink {
-			probed := self.probe_os_kind(norm)
-			self.shards[si].kind_.set(norm, probed)
-			self.shards[si].mu.unlock()
-			return if want_dir { probed == vfs_kind_dir } else { probed == vfs_kind_file }
-		}
-		if prev != 0 {
-			self.shards[si].mu.unlock()
-			return if want_dir { prev == vfs_kind_dir } else { prev == vfs_kind_file }
-		}
-		self.shards[si].mu.unlock()
 	}
 
 	mut kind := u8(0)

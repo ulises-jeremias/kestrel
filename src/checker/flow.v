@@ -621,7 +621,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		c.flow_reach_opaque[i] = op
 	}
 	mut pass := 0
-	for pass < 6 {
+	for pass < 24 {
 		pass++
 		mut changed := false
 		for i in 1 .. n {
@@ -668,7 +668,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			break
 		}
 	}
-	if pass >= 6 {
+	if pass >= 24 {
 		for i in 1 .. n {
 			c.flow_reach_opaque[i] = 1
 		}
@@ -677,14 +677,13 @@ fn (mut c Checker) ensure_flow_skip_index() {
 
 fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAnalysisState) mem.TypeId {
 	mut flow_id := flow_id_in
-	for flow_id != mem.nil_flow_id && state.depth <= 128 {
+	mut hops := 0
+	for flow_id != mem.nil_flow_id && state.depth <= 128 && hops < 256 {
+		hops++
 		if state.can_bloom_skip && int(flow_id) < c.flow_reach_bloom.len {
 			if state.initial_type == state.declared_type && c.flow_reach_opaque[flow_id] == 0
 				&& (c.flow_reach_bloom[flow_id] & state.bloom_bit) == 0 {
 				return state.declared_type
-			}
-			if cached := c.flow_visited_pool[state.visited_idx].get(u64(flow_id)) {
-				return cached
 			}
 			fn_d := c.bf.get_flow(flow_id)
 			fl := fn_d.flags
@@ -703,8 +702,17 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 				}
 			}
 		} else {
-			if cached := c.flow_visited_pool[state.visited_idx].get(u64(flow_id)) {
-				return cached
+			fn_d := c.bf.get_flow(flow_id)
+			fl := fn_d.flags
+			if (fl & binder.flow_label) != 0
+				&& (fl & (binder.flow_unreachable | binder.flow_start | binder.flow_reduce_label | binder.flow_loop_label)) == 0 {
+				if c.bf.flows.antecedent_len(flow_id) == 1 {
+					flow_id = c.bf.flows.antecedent_at(flow_id, 0)
+					continue
+				}
+			} else if (fl & binder.flow_array_mutation) != 0 && fn_d.antecedent != mem.nil_flow_id {
+				flow_id = fn_d.antecedent
+				continue
 			}
 		}
 		break

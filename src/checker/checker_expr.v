@@ -71,7 +71,7 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 			}
 		}
 		for mut e in cc.entries {
-			if e.node != node {
+			if e.node != node || (!c.suppress_errors && e.suppressed_hit) {
 				continue
 			}
 			mut hit := e.contextual == contextual
@@ -85,14 +85,6 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 								|| (c.store.flags(fn_ctx_ret) & tf_void) != 0))) {
 					hit = true
 				}
-			} else if !hit && fk == .call_expression && !e.suppressed_hit && e.diags.len == 0
-				&& e.res_ty != mem.nil_type_id && contextual != mem.nil_type_id
-				&& e.contextual != mem.nil_type_id
-				&& !c.has_generic_call_signature(e.res_ty)
-				&& !c.type_contains_type_parameter(e.res_ty)
-				&& c.same_callable_param_types(e.contextual, contextual)
-				&& c.is_type_assignable_to(e.res_ty, contextual) {
-				hit = true
 			}
 			if hit {
 				if e.suppressed_hit {
@@ -935,12 +927,146 @@ fn (mut c Checker) resolve_object_prop_name_atom(name_node mem.NodeId) mem.AtomI
 	return mem.empty_atom_id
 }
 
+fn (mut c Checker) extract_syntactic_literal_type_for_disc(init mem.NodeId) mem.TypeId {
+	sk := binder.skip_parentheses(c.sf, init)
+	if sk == mem.nil_node_id {
+		return mem.nil_type_id
+	}
+	match c.sf.kind(sk) {
+		.true_keyword {
+			return c.store.true_type
+		}
+		.false_keyword {
+			return c.store.false_type
+		}
+		.null_keyword {
+			return c.store.null_type
+		}
+		.string_literal, .no_substitution_template_literal {
+			return c.store.get_string_literal_type(c.sf.tree.literal_text(sk), false)
+		}
+		.numeric_literal {
+			return c.store.get_number_literal_type(scanner.js_number_from_string(c.sf.tree.literal_text(sk)),
+				false)
+		}
+		.identifier {
+			if c.sf.tree.identifier_text(sk) == 'undefined' {
+				return c.store.undefined_type
+			}
+		}
+		else {}
+	}
+	return mem.nil_type_id
+}
+
+fn (mut c Checker) discriminate_contextual_union_for_object_literal(prop_nodes []mem.NodeId, contextual mem.TypeId) mem.TypeId {
+	if contextual == mem.nil_type_id {
+		return contextual
+	}
+	mut eff_ctx := c.unwrap_noinfer_type(contextual)
+	if (c.store.flags(eff_ctx) & tf_union) == 0 && c.store.kind(eff_ctx) == .type_reference {
+		d_ref := c.store.get(eff_ctx)
+		if d_ref.type0 != mem.nil_type_id
+			&& (c.store.get(d_ref.type0).object_flags & of_alias_target) != 0 {
+			exp := c.expand_deferred_alias_type_ref(eff_ctx)
+			if exp != mem.nil_type_id {
+				eff_ctx = exp
+			}
+		}
+	}
+	if (c.store.flags(eff_ctx) & tf_union) == 0 {
+		return contextual
+	}
+	mut lit_atoms := [8]mem.AtomId{}
+	mut lit_tys := [8]mem.TypeId{}
+	mut n_lits := 0
+	for p in prop_nodes {
+		if c.sf.kind(p) != .property_assignment {
+			continue
+		}
+		init := c.sf.tree.initializer_of(p)
+		lit_ty := c.extract_syntactic_literal_type_for_disc(init)
+		if lit_ty == mem.nil_type_id {
+			continue
+		}
+		natom := c.resolve_object_prop_name_atom(c.sf.tree.name_of(p))
+		if natom == mem.empty_atom_id {
+			continue
+		}
+		lit_atoms[n_lits] = natom
+		lit_tys[n_lits] = lit_ty
+		n_lits++
+		if n_lits == 8 {
+			break
+		}
+	}
+	if n_lits == 0 {
+		return contextual
+	}
+	ud := c.store.get(eff_ctx)
+	n_u := int(ud.scalar1)
+	if n_u <= 1 {
+		return contextual
+	}
+	mut kept_stack := [16]mem.TypeId{}
+	mut kn := 0
+	mut kept_heap := if n_u > 16 { []mem.TypeId{cap: n_u} } else { []mem.TypeId{} }
+	for ui in 0 .. ud.scalar1 {
+		m := c.store.type_list_at(ud.scalar0 + ui)
+		mf := c.store.flags(m)
+		if (mf & (tf_undefined | tf_null | tf_void | tf_never)) != 0 {
+			continue
+		}
+		mut compat := true
+		if (mf & (tf_any | tf_unknown | tf_type_parameter)) == 0 {
+			for li in 0 .. n_lits {
+				if prop := c.get_property_of_type(m, lit_atoms[li]) {
+					mut target_pty := prop.prop_type
+					if prop.is_optional() && c.strict_null_checks() {
+						target_pty = c.get_optional_type(target_pty, true)
+					}
+					if !c.is_type_assignable_to(lit_tys[li], target_pty) {
+						compat = false
+						break
+					}
+				}
+			}
+		}
+		if compat {
+			if n_u <= 16 {
+				kept_stack[kn] = m
+				kn++
+			} else {
+				kept_heap << m
+			}
+		}
+	}
+	total_k := if n_u <= 16 { kn } else { kept_heap.len }
+	mut res := contextual
+	if total_k > 0 && total_k < n_u {
+		res = if total_k == 1 {
+			if n_u <= 16 { kept_stack[0] } else { kept_heap[0] }
+		} else if n_u <= 16 {
+			c.get_union_type(kept_stack[..kn])
+		} else {
+			c.get_union_type(kept_heap)
+		}
+	}
+	if n_u > 16 {
+		unsafe {
+			kept_heap.free()
+		}
+	}
+	return res
+}
+
 fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeId, preserve_literals bool) mem.TypeId {
 	prop_nodes := c.sf.tree.list_slice(c.sf.tree.properties_of(node))
 	if prop_nodes.len == 0 {
 		return c.create_anonymous_object_type(empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
 			empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
 	}
+	eff_contextual := c.discriminate_contextual_union_for_object_literal(prop_nodes, contextual)
 	mut props := []PropertyInfo{cap: prop_nodes.len}
 	mut prop_idx := mem.FlatMapU32{}
 	mut prop_idx_active := false
@@ -957,8 +1083,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 				init := c.sf.tree.initializer_of(p)
 				natom := c.resolve_object_prop_name_atom(name_node)
 				mut ctx_prop := mem.nil_type_id
-				if contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-					ctx_prop = c.get_type_of_property_of_contextual_type_atom(contextual,
+				if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
+					ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
 						natom)
 				}
 				val_ty := c.check_expression_with_contextual_type(init, ctx_prop)
@@ -1003,8 +1129,8 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 				name_node := c.sf.tree.name_of(p)
 				natom := c.resolve_object_prop_name_atom(name_node)
 				mut ctx_prop := mem.nil_type_id
-				if contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-					ctx_prop = c.get_type_of_property_of_contextual_type_atom(contextual,
+				if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
+					ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
 						natom)
 				}
 				mut ctx_params := empty_view[SignatureParam]()

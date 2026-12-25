@@ -382,6 +382,8 @@ pub mut:
 	// Per-file statement limit for FileParts
 	part_end_pos   i32 = -1
 	is_part_worker bool
+	cur_nr         binder.NameResolver
+	cur_bf_has_mod bool
 }
 
 struct BuiltinTpShard {

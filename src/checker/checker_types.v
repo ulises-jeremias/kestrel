@@ -158,12 +158,27 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 	return nil_global_symbol_id
 }
 
+fn (mut c Checker) compute_bf_has_mod_decls() bool {
+	if isnil(c.bf) {
+		return false
+	}
+	for s_i in 1 .. c.bf.symbols.items.len {
+		if (c.bf.symbols.items[s_i].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, meaning binder.SymbolFlags) GlobalSymbolId {
 	if atom == mem.empty_atom_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
-	nr := binder.new_name_resolver(c.bf, c.env.options, binder.nil_symbol_table_id)
-	local_sym := nr.resolve_atom(location, atom, meaning)
+	if c.cur_nr.bound != c.bf {
+		c.cur_nr = binder.new_name_resolver(c.bf, c.env.options, binder.nil_symbol_table_id)
+		c.cur_bf_has_mod = c.compute_bf_has_mod_decls()
+	}
+	local_sym := c.cur_nr.resolve_atom(location, atom, meaning)
 	if local_sym != mem.nil_symbol_id {
 		gid := c.env.get_global_id(c.sf.file_id, local_sym)
 		if gid != nil_global_symbol_id {
@@ -182,7 +197,7 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 			}
 		}
 	}
-	if location != mem.nil_node_id {
+	if c.cur_bf_has_mod && location != mem.nil_node_id {
 		mut cur := location
 		for cur != mem.nil_node_id {
 			if c.sf.kind(cur) == .module_declaration {
@@ -3169,10 +3184,16 @@ fn (c &Checker) should_defer_alias_inst(body mem.TypeId) bool {
 }
 
 fn (mut c Checker) get_this_type_if_present(decl_ty mem.TypeId) ?mem.TypeId {
+	if decl_ty == mem.nil_type_id {
+		return none
+	}
 	if t := c.this_types.get(u64(decl_ty)) {
 		return t
 	}
-	if c.store.shared && !isnil(c.store.shared_this_types) {
+	if !c.store.shared || !c.store.has_this_type(decl_ty) {
+		return none
+	}
+	if !isnil(c.store.shared_this_types) {
 		if existing := c.store.shared_this_types.get(u64(decl_ty)) {
 			res := mem.TypeId(existing)
 			c.this_types.set(u64(decl_ty), res)
@@ -3217,6 +3238,7 @@ fn (mut c Checker) get_or_alloc_this_type(decl_ty mem.TypeId) mem.TypeId {
 	if c.store.shared && !isnil(c.store.shared_this_types) {
 		final_tid = mem.TypeId(c.store.shared_this_types.insert_or_get(u64(decl_ty), u32(final_tid)))
 	}
+	c.store.set_has_this_type(decl_ty)
 	c.this_types.set(u64(decl_ty), final_tid)
 	return final_tid
 }

@@ -1272,7 +1272,8 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 		}
 	}
 	if overflow_n > 0 {
-		pool.overflow = mem.make_unmanaged_array[binder.UnmanagedSymbolTableOverflow](overflow_n, 0)
+		pool.overflow = make_unmanaged_array_raw[binder.UnmanagedSymbolTableOverflow](overflow_n,
+			0)
 	}
 	unsafe {
 		pool.tables.len = tbl_n
@@ -1303,7 +1304,7 @@ fn populate_symbol_tables_unmanaged(tbl_lens []u32, tbl_keys []u32, tbl_vals []u
 			}
 		} else {
 			mut u_entries := binder.new_unmanaged_map_u32(tlen)
-			mut u_keys := mem.make_unmanaged_array[mem.AtomId](tlen, tlen)
+			mut u_keys := make_unmanaged_array_raw[mem.AtomId](tlen, tlen)
 			for j in 0 .. tlen {
 				sk := tbl_keys[kv_cursor + j]
 				sv := tbl_vals[kv_cursor + j]
