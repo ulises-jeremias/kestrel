@@ -74,7 +74,7 @@ pub fn configure_allocator_decay(dirty_ms i64, muzzy_ms i64) bool {
 	return false
 }
 
-// purge_allocator_pages flushes unused dirty pages across all jemalloc arenas.
+// purge_allocator_pages flushes the caller's tcache and unused dirty pages across all jemalloc arenas.
 pub fn purge_allocator_pages() bool {
 	$if linux && !freestanding && !syscalls {
 		fptr := resolve_je_mallctl()
@@ -82,13 +82,16 @@ pub fn purge_allocator_pages() bool {
 			return false
 		}
 		mc := unsafe { JeMallctlFn(fptr) }
-		return unsafe { mc(c'arena.4096.purge', nil, nil, nil, 0) } == 0
+		unsafe {
+			_ = mc(c'thread.tcache.flush', nil, nil, nil, 0)
+			return mc(c'arena.4096.purge', nil, nil, nil, 0) == 0
+		}
 	}
 	return false
 }
 
 fn init() {
-	// Reclaim freed dirty extents quickly across multi-arena AST/binder bursts while
+	// Reclaim freed dirty extents aggressively (10 ms) across multi-arena AST/binder bursts while
 	// keeping muzzy_decay_ms=0 so freed pages return directly via MADV_DONTNEED.
-	_ = configure_allocator_decay(25, 0)
+	_ = configure_allocator_decay(10, 0)
 }

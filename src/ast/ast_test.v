@@ -238,3 +238,29 @@ fn test_wave22_alloc_identifier_fast_path_and_texts_trim() {
 	big_tree.free()
 	tree.free()
 }
+
+fn test_wave24_dense_ts_and_small_file_sizing() {
+	mut atoms := mem.new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+
+	// <= 768B .ts file (est_words=768, est_lists=16 -> ratio 48) must NOT be misclassified as .d.ts!
+	mut mid_ts := new_ast_tree_sized(768, 16, 40, 4, atoms)
+	assert mid_ts.pool.words.cap == 768 * 2 + (768 >> 2)
+	assert mid_ts.list_nodes.cap == 40 * 2 + (40 >> 2)
+	mid_ts.free()
+
+	// Larger dense .ts file gets 2.25x words & list_nodes headroom before freeze()
+	mut dense_ts := new_ast_tree_sized(4000, 100, 200, 8, atoms)
+	assert dense_ts.pool.words.cap == 9000
+	assert dense_ts.list_nodes.cap == 450
+	dense_ts.freeze()
+	dense_ts.free()
+
+	// Actual .d.ts (> 768 est_words and words/lists >= 44) retains compact 1.5x headroom
+	mut dts := new_ast_tree_sized(2400, 50, 100, 4, atoms)
+	assert dts.pool.words.cap == 3600
+	assert dts.list_nodes.cap == 150
+	dts.free()
+}

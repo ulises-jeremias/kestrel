@@ -1160,3 +1160,39 @@ fn test_wave22_raw_arrays_1slot_and_atom_long_hash() {
 		assert atoms.equals_str(aid, s)
 	}
 }
+
+fn test_wave24_simd_mem_eq_medium_and_je_purge() {
+	// Verify mem_eq_simd across 64..280B (SIMD 32B loop + overlapping 16B tail + >256B C.memcmp)
+	for len in [64, 65, 79, 80, 96, 111, 128, 145, 191, 255, 256, 257, 280] {
+		mut a := []u8{len: len}
+		mut b := []u8{len: len}
+		for i in 0 .. len {
+			v := u8((i * 37 + 11) & 0xff)
+			a[i] = v
+			b[i] = v
+		}
+		assert mem_eq_simd(unsafe { &a[0] }, unsafe { &b[0] }, len)
+		for pos in [0, 15, 16, 31, 32, len / 2, len - 17, len - 16, len - 1] {
+			if pos >= 0 && pos < len {
+				b[pos] ^= 0x01
+				assert !mem_eq_simd(unsafe { &a[0] }, unsafe { &b[0] }, len)
+				b[pos] ^= 0x01
+			}
+		}
+	}
+
+	// Verify configure_allocator_decay / purge_allocator_pages behave cleanly (boolean under ASAN/jemalloc)
+	_ = configure_allocator_decay(10, 0)
+	_ = purge_allocator_pages()
+
+	// Verify NodeSlabPool.alloc_node_slow jumps cleanly without redundant tiny doublings
+	mut np := new_node_slab_pool(256)
+	defer {
+		np.free()
+	}
+	for np.words.len + 12 <= np.words.cap {
+		_ = np.alloc_node_fields(10, 1, 0, 0, nil_node_id, 0, 1, 1, 1)
+	}
+	_ = np.alloc_node_fields(10, 1, 0, 0, nil_node_id, 0, 1, 1, 1)
+	assert np.words.cap >= 512
+}

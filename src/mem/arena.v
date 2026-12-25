@@ -958,8 +958,9 @@ fn (mut p NodeSlabPool) alloc_node_slow(kind u16, class u8, bits u8, flags u32, 
 	if p.unmanaged {
 		if need > p.words.cap {
 			mut new_cap := if p.words.cap < 128 { 256 } else { p.words.cap * 2 }
-			if new_cap < need {
-				new_cap = need + 128
+			min_need := if p.words.cap >= 256 { need + 256 } else { need + 128 }
+			if new_cap < min_need {
+				new_cap = min_need
 			}
 			next := unsafe { C.realloc(p.words.data, uint(new_cap) * 4) }
 			if _unlikely_(next == unsafe { nil }) {

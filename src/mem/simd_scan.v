@@ -623,5 +623,28 @@ pub fn mem_eq_simd(a &u8, b &u8, n int) bool {
 		b_tail := load_u8x16_ptr(unsafe { b + n - 16 })
 		return a_tail.eq(b_tail).all()
 	}
+	if n <= 256 {
+		mut i := 0
+		for i + 32 <= n {
+			a0 := load_u8x16_ptr(unsafe { a + i })
+			b0 := load_u8x16_ptr(unsafe { b + i })
+			a1 := load_u8x16_ptr(unsafe { a + i + 16 })
+			b1 := load_u8x16_ptr(unsafe { b + i + 16 })
+			if !a0.eq(b0).and(a1.eq(b1)).all() {
+				return false
+			}
+			i += 32
+		}
+		if i + 16 < n {
+			a0 := load_u8x16_ptr(unsafe { a + i })
+			b0 := load_u8x16_ptr(unsafe { b + i })
+			if !a0.eq(b0).all() {
+				return false
+			}
+		}
+		a_tail := load_u8x16_ptr(unsafe { a + n - 16 })
+		b_tail := load_u8x16_ptr(unsafe { b + n - 16 })
+		return a_tail.eq(b_tail).all()
+	}
 	return unsafe { C.memcmp(a, b, n) == 0 }
 }
