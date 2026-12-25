@@ -76,14 +76,7 @@ fn (mut s PageSlab[T]) ensure_page_locked(p_idx int) {
 	if cur_count > p_idx {
 		return
 	}
-	step := if !s.shared || p_idx < 4 {
-		1
-	} else if p_idx < 16 {
-		2
-	} else {
-		4
-	}
-	target_count := p_idx + step
+	target_count := p_idx + 1
 	for cur_count < target_count {
 		np := mem.alloc_noscan_item[SlabPage[T]]()
 		idx := cur_count
@@ -190,6 +183,23 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			s.mu.unlock()
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
+		if count <= 4 && p0 == last_p {
+			l0 := int(start & slab_page_mask)
+			pg := unsafe { &SlabPage[T](dir[p0]) }
+			unsafe {
+				pg.items[l0] = ptr[0]
+				if count >= 2 {
+					pg.items[l0 + 1] = ptr[1]
+				}
+				if count >= 3 {
+					pg.items[l0 + 2] = ptr[2]
+				}
+				if count == 4 {
+					pg.items[l0 + 3] = ptr[3]
+				}
+			}
+			return start, n
+		}
 		if count <= 8 && p0 == last_p {
 			l0 := int(start & slab_page_mask)
 			pg := unsafe { &SlabPage[T](dir[p0]) }
@@ -230,6 +240,24 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 	p0 := int(start >> slab_page_shift)
 	last_p := int((start + n - 1) >> slab_page_shift)
 	s.ensure_page_locked(last_p)
+	if count <= 4 && p0 == last_p {
+		l0 := int(start & slab_page_mask)
+		pg := unsafe { &SlabPage[T](s.dir_ptr[p0]) }
+		unsafe {
+			pg.items[l0] = ptr[0]
+			if count >= 2 {
+				pg.items[l0 + 1] = ptr[1]
+			}
+			if count >= 3 {
+				pg.items[l0 + 2] = ptr[2]
+			}
+			if count == 4 {
+				pg.items[l0 + 3] = ptr[3]
+			}
+		}
+		s.len = u64(start + n)
+		return start, n
+	}
 	if count <= 8 && p0 == last_p {
 		l0 := int(start & slab_page_mask)
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p0]) }
@@ -1999,6 +2027,19 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 	}
 }
 
+pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.SignatureId) &ResolvedMembers {
+	if existing := st.get_members(id) {
+		return existing
+	}
+	cs_st := st.sig_lists.alloc_one(u32(sig))
+	mid := st.members.alloc_one(ResolvedMembers{
+		call_sigs_start: cs_st
+		call_sigs_len:   1
+	})
+	winner := st.set_members_id_if_empty(id, mid)
+	return st.members.get(winner)
+}
+
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
 	props_ptr := if props.len > 0 { &props[0] } else { unsafe { &PropertyInfo(nil) } }
 	calls_ptr := if call_sigs.len > 0 { &call_sigs[0] } else { unsafe { &mem.SignatureId(nil) } }
@@ -2015,6 +2056,9 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	if props_len == 0 && calls_len == 0 && ctors_len == 0 && idx_len == 0 {
 		winner := st.set_members_id_if_empty(id, st.empty_members_id)
 		return st.members.get(winner)
+	}
+	if props_len == 0 && calls_len == 1 && ctors_len == 0 && idx_len == 0 {
+		return st.publish_single_call_sig_member(id, unsafe { calls_ptr[0] })
 	}
 	p_st, p_ln := if props_len > 0 {
 		st.props.alloc_slice_raw(props_ptr, props_len)
@@ -2419,7 +2463,7 @@ pub fn (mut st TypeStore) alloc_raw_type(td TypeData) mem.TypeId {
 }
 
 @[inline]
-fn (st &TypeStore) is_sig_concrete_type(m mem.TypeId) bool {
+pub fn (st &TypeStore) is_sig_concrete_type(m mem.TypeId) bool {
 	if m == mem.nil_type_id {
 		return true
 	}
@@ -2668,10 +2712,7 @@ fn create_fn_type_by_sig_cb(raw voidptr) u32 {
 		object_flags: obj_flags | of_members_resolved
 		kind:         .object
 	})
-	mut s_arr := [1]mem.SignatureId{}
-	s_arr[0] = sig
-	ctx.st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
-		1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+	ctx.st.publish_single_call_sig_member(tid, sig)
 	ctx.st.maybe_stamp_fn_tp_bits(tid, sig)
 	return u32(tid)
 }
@@ -2701,10 +2742,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				object_flags: eff_flags | of_members_resolved
 				kind:         .object
 			})
-			mut s_arr := [1]mem.SignatureId{}
-			s_arr[0] = sig
-			st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
-				1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+			st.publish_single_call_sig_member(tid, sig)
 			st.maybe_stamp_fn_tp_bits(tid, sig)
 			if u64(p_idx) >= stdatomic.load_u64(&st.fn_types_by_sig.page_count) {
 				st.fn_types_by_sig.mu.lock()
@@ -2738,10 +2776,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				object_flags: eff_flags | of_members_resolved
 				kind:         .object
 			})
-			mut s_arr := [1]mem.SignatureId{}
-			s_arr[0] = sig
-			st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
-				1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+			st.publish_single_call_sig_member(tid, sig)
 			st.maybe_stamp_fn_tp_bits(tid, sig)
 			st.fn_types_by_sig.ensure_page_locked(p_idx)
 			pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }
@@ -2772,10 +2807,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 		object_flags: eff_flags | of_members_resolved
 		kind:         .object
 	})
-	mut s_arr := [1]mem.SignatureId{}
-	s_arr[0] = sig
-	st.publish_members_raw(tid, unsafe { &PropertyInfo(nil) }, 0, unsafe { &s_arr[0] },
-		1, unsafe { &mem.SignatureId(nil) }, 0, unsafe { &IndexInfo(nil) }, 0)
+	st.publish_single_call_sig_member(tid, sig)
 	st.maybe_stamp_fn_tp_bits(tid, sig)
 	st.fn_type_by_sig.set(key, tid)
 	return tid
@@ -3257,12 +3289,18 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 
 fn create_index_type_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
-	return ctx.st.types.alloc_one(TypeData{
+	ty := mem.TypeId(ctx.a)
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags:   tf_index
 		kind:    .index
-		type0:   mem.TypeId(ctx.a)
+		type0:   ty
 		scalar0: IndexFlags(ctx.b)
 	})
+	tp_bits := ctx.st.known_tp_var_mask(ty) & 5
+	if tp_bits != 0 {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return tid
 }
 
 pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFlags) mem.TypeId {
@@ -3288,6 +3326,10 @@ pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFla
 		type0:   ty
 		scalar0: index_flags
 	}))
+	tp_bits := st.known_tp_var_mask(ty) & 5
+	if tp_bits != 0 {
+		st.set_tp_var_bits(tid, tp_bits)
+	}
 	st.index_map.set(key, tid)
 	return tid
 }
@@ -3302,13 +3344,18 @@ mut:
 
 fn create_indexed_access_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreIndexedAccessCtx(raw) }
-	return ctx.st.types.alloc_one(TypeData{
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags:   tf_indexed_access
 		kind:    .indexed_access
 		type0:   ctx.obj
 		type1:   ctx.idx
 		scalar0: ctx.access_flags
 	})
+	tp_bits := ctx.st.known_tp_var_mask(ctx.obj) & ctx.st.known_tp_var_mask(ctx.idx) & 5
+	if tp_bits != 0 {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return tid
 }
 
 pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.TypeId, access_flags AccessFlags) mem.TypeId {
@@ -3336,18 +3383,28 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 		type1:   idx
 		scalar0: access_flags
 	}))
+	tp_bits := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
+	if tp_bits != 0 {
+		st.set_tp_var_bits(tid, tp_bits)
+	}
 	st.indexed_access_map.set(key, tid)
 	return tid
 }
 
 fn create_string_map_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
-	return ctx.st.types.alloc_one(TypeData{
+	arg := mem.TypeId(ctx.b)
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags:   tf_string_mapping
 		kind:    .string_mapping
-		type0:   mem.TypeId(ctx.b)
+		type0:   arg
 		scalar0: ctx.a
 	})
+	tp_bits := ctx.st.known_tp_var_mask(arg) & 5
+	if tp_bits != 0 {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return tid
 }
 
 pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, arg mem.TypeId) mem.TypeId {
@@ -3373,18 +3430,29 @@ pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, ar
 		type0:   arg
 		scalar0: u32(kind)
 	}))
+	tp_bits := st.known_tp_var_mask(arg) & 5
+	if tp_bits != 0 {
+		st.set_tp_var_bits(tid, tp_bits)
+	}
 	st.string_map_cache.set(key, tid)
 	return tid
 }
 
 fn create_substitution_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
-	return ctx.st.types.alloc_one(TypeData{
+	base := mem.TypeId(ctx.a)
+	con := mem.TypeId(ctx.b)
+	tid := ctx.st.types.alloc_one(TypeData{
 		flags: tf_substitution
 		kind:  .substitution
-		type0: mem.TypeId(ctx.a)
-		type1: mem.TypeId(ctx.b)
+		type0: base
+		type1: con
 	})
+	tp_bits := ctx.st.known_tp_var_mask(base) & ctx.st.known_tp_var_mask(con) & 5
+	if tp_bits != 0 {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return tid
 }
 
 pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint mem.TypeId) mem.TypeId {
@@ -3410,6 +3478,10 @@ pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint 
 		type0: base
 		type1: constraint
 	}))
+	tp_bits := st.known_tp_var_mask(base) & st.known_tp_var_mask(constraint) & 5
+	if tp_bits != 0 {
+		st.set_tp_var_bits(tid, tp_bits)
+	}
 	st.substitution_map.set(key, tid)
 	return tid
 }

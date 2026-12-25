@@ -2419,19 +2419,41 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 		}
 		.union_type {
 			tnodes := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_types))
+			if tnodes.len <= 8 {
+				mut s_types := [8]mem.TypeId{}
+				for i, tn in tnodes {
+					s_types[i] = c.get_type_from_type_node(tn)
+				}
+				return c.get_union_type(ptr_view(unsafe { &s_types[0] }, tnodes.len))
+			}
 			mut types := []mem.TypeId{cap: tnodes.len}
 			for tn in tnodes {
 				types << c.get_type_from_type_node(tn)
 			}
-			return c.get_union_type(types)
+			res_u := c.get_union_type(types)
+			unsafe {
+				types.free()
+			}
+			return res_u
 		}
 		.intersection_type {
 			tnodes := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_types))
+			if tnodes.len <= 8 {
+				mut s_types := [8]mem.TypeId{}
+				for i, tn in tnodes {
+					s_types[i] = c.get_type_from_type_node(tn)
+				}
+				return c.get_intersection_type(ptr_view(unsafe { &s_types[0] }, tnodes.len))
+			}
 			mut types := []mem.TypeId{cap: tnodes.len}
 			for tn in tnodes {
 				types << c.get_type_from_type_node(tn)
 			}
-			return c.get_intersection_type(types)
+			res_i := c.get_intersection_type(types)
+			unsafe {
+				types.free()
+			}
+			return res_i
 		}
 		.type_reference {
 			return c.get_type_from_type_reference(node)
@@ -2442,8 +2464,11 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 		.function_type, .constructor_type {
 			sig := c.get_signature_from_declaration(node)
 			return if k == .constructor_type {
-				c.create_anonymous_object_type([]PropertyInfo{}, []mem.SignatureId{},
-					[sig], []IndexInfo{}, of_anonymous)
+				mut s_arr := [1]mem.SignatureId{}
+				s_arr[0] = sig
+				c.create_anonymous_object_type(empty_view[PropertyInfo](),
+					empty_view[mem.SignatureId](), ptr_view(unsafe { &s_arr[0] }, 1),
+					empty_view[IndexInfo](), of_anonymous)
 			} else {
 				c.create_function_type_from_sig(sig)
 			}
@@ -2451,9 +2476,17 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 		.type_query {
 			expr_name := c.sf.tree.get_node_field_row(node, &ast.slot_expr_name)
 			ta_nodes := c.sf.tree.list_slice(c.sf.tree.type_arguments_of(node))
-			mut targs := []mem.TypeId{cap: ta_nodes.len}
-			for ta in ta_nodes {
-				targs << c.get_type_from_type_node(ta)
+			mut s_targs := [8]mem.TypeId{}
+			mut h_targs := []mem.TypeId{}
+			if ta_nodes.len <= 8 {
+				for i, ta in ta_nodes {
+					s_targs[i] = c.get_type_from_type_node(ta)
+				}
+			} else {
+				h_targs = []mem.TypeId{cap: ta_nodes.len}
+				for ta in ta_nodes {
+					h_targs << c.get_type_from_type_node(ta)
+				}
 			}
 			sym_id := c.get_resolved_symbol(expr_name)
 			mut base_ty := mem.nil_type_id
@@ -2466,13 +2499,29 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 				if base_ty == mem.nil_type_id {
 					name_txt := binder.declaration_name_to_string(c.sf, expr_name)
 					c.error_at_node(expr_name, 2304, name_txt)
+					if ta_nodes.len > 8 {
+						unsafe {
+							h_targs.free()
+						}
+					}
 					return c.store.error_type
 				}
 			} else {
 				base_ty = c.get_type_of_symbol(sym_id)
 			}
-			if targs.len > 0 {
-				return c.instantiate_type_query(base_ty, targs)
+			if ta_nodes.len > 0 {
+				tv := if ta_nodes.len <= 8 {
+					ptr_view(unsafe { &s_targs[0] }, ta_nodes.len)
+				} else {
+					h_targs
+				}
+				res_tq := c.instantiate_type_query(base_ty, tv)
+				if ta_nodes.len > 8 {
+					unsafe {
+						h_targs.free()
+					}
+				}
+				return res_tq
 			}
 			return base_ty
 		}
@@ -2692,16 +2741,42 @@ fn (mut c Checker) get_type_from_tuple_type_node(node mem.NodeId) mem.TypeId {
 			}
 		}
 	}
-	return c.store.create_tuple_type(elems, false, mem.nil_type_id)
+	res_tup := c.store.create_tuple_type(elems, false, mem.nil_type_id)
+	unsafe {
+		elems.free()
+	}
+	return res_tup
 }
 
 fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 	tr := c.sf.tree.as_type_reference(node)
 	tname := tr.type_name
 	ta_nodes := c.sf.tree.list_slice(tr.type_arguments)
-	mut targs := []mem.TypeId{cap: ta_nodes.len}
-	for ta in ta_nodes {
-		targs << c.get_type_from_type_node(ta)
+	mut s_targs := [8]mem.TypeId{}
+	mut h_targs := []mem.TypeId{}
+	if ta_nodes.len <= 8 {
+		for i, ta in ta_nodes {
+			s_targs[i] = c.get_type_from_type_node(ta)
+		}
+	} else {
+		h_targs = []mem.TypeId{cap: ta_nodes.len}
+		for ta in ta_nodes {
+			h_targs << c.get_type_from_type_node(ta)
+		}
+	}
+	targs := if ta_nodes.len == 0 {
+		empty_view[mem.TypeId]()
+	} else if ta_nodes.len <= 8 {
+		ptr_view(unsafe { &s_targs[0] }, ta_nodes.len)
+	} else {
+		h_targs
+	}
+	defer {
+		if ta_nodes.len > 8 {
+			unsafe {
+				h_targs.free()
+			}
+		}
 	}
 
 	sym_id := c.get_resolved_type_symbol(tname, binder.sym_type | binder.sym_alias)
@@ -2722,7 +2797,9 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 	if sym.name_atom == c.no_infer_atom && targs.len >= 1 && c.type_contains_type_parameter(targs[0]) {
 		// Keep NoInfer<T> wrapper intact (preserving symbol on target) until inference resolves T
 		target := c.get_or_alloc_noinfer_target(resolved_sym)
-		return c.store.create_type_reference(target, [targs[0]])
+		mut one := [1]mem.TypeId{}
+		one[0] = targs[0]
+		return c.store.create_type_reference(target, ptr_view(unsafe { &one[0] }, 1))
 	}
 	if sym.is_builtin || (sym.flags & binder.sym_type_alias) != 0 {
 		if eval := c.try_evaluate_builtin_utility_type(c.atom_text(sym.name_atom), targs) {
@@ -2766,11 +2843,23 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 		}
 		if targs.len > 0 {
 			eff_args := c.fill_default_type_arguments(tp_list, targs)
-			return c.store.create_type_reference(target, eff_args)
+			res_tr := c.store.create_type_reference(target, eff_args)
+			if eff_args.data != targs.data {
+				unsafe {
+					eff_args.free()
+				}
+			}
+			return res_tr
 		}
 		if tp_list.all(c.store.get(it).type1 != mem.nil_type_id) {
 			eff_args := c.fill_default_type_arguments(tp_list, targs)
-			return c.store.create_type_reference(target, eff_args)
+			res_tr := c.store.create_type_reference(target, eff_args)
+			if eff_args.data != targs.data {
+				unsafe {
+					eff_args.free()
+				}
+			}
+			return res_tr
 		}
 	}
 	if targs.len == 0 {
@@ -2847,9 +2936,7 @@ fn (mut c Checker) instantiate_generic_type_alias(resolved_sym GlobalSymbolId, t
 						eff_args)
 				}
 				if can_cache {
-					deferred := c.store.create_type_reference(c.get_or_alloc_alias_target(resolved_sym),
-						eff_args)
-					c.push_alias_frame(akey, resolved_sym, eff_args, deferred)
+					c.push_alias_frame(akey, resolved_sym, eff_args, mem.nil_type_id)
 				}
 				mapper := c.store.create_type_mapper(tp_list, eff_args)
 				res := c.instantiate_type(body, mapper)
@@ -2894,7 +2981,7 @@ fn hash_alias_inst(sym_id GlobalSymbolId, args []mem.TypeId) u64 {
 	return h
 }
 
-fn (c &Checker) lookup_alias_frame(key u64, sym_id GlobalSymbolId, args []mem.TypeId) ?mem.TypeId {
+fn (mut c Checker) lookup_alias_frame(key u64, sym_id GlobalSymbolId, args []mem.TypeId) ?mem.TypeId {
 	for i := c.active_alias_frames.len - 1; i >= 0; i-- {
 		f := c.active_alias_frames[i]
 		if f.key == key && f.sym_id == sym_id && int(f.arg_len) == args.len {
@@ -2907,7 +2994,16 @@ fn (c &Checker) lookup_alias_frame(key u64, sym_id GlobalSymbolId, args []mem.Ty
 				}
 			}
 			if eq {
-				return f.result
+				if f.result != mem.nil_type_id {
+					return f.result
+				}
+				args_view := if f.arg_len > 0 {
+					c.active_alias_args[start..start + int(f.arg_len)]
+				} else {
+					empty_view[mem.TypeId]()
+				}
+				return c.store.create_type_reference(c.get_or_alloc_alias_target(f.sym_id),
+					args_view)
 			}
 		}
 	}
@@ -3430,7 +3526,14 @@ fn (mut c Checker) get_type_from_type_literal(node mem.NodeId) mem.TypeId {
 	if prop_idx_active {
 		prop_idx.free()
 	}
-	return c.create_anonymous_object_type(props, calls, ctors, indices, of_anonymous)
+	res_tl := c.create_anonymous_object_type(props, calls, ctors, indices, of_anonymous)
+	unsafe {
+		props.free()
+		calls.free()
+		ctors.free()
+		indices.free()
+	}
+	return res_tl
 }
 
 fn (mut c Checker) get_type_from_mapped_type_node(node mem.NodeId) mem.TypeId {
@@ -3731,6 +3834,12 @@ fn (mut c Checker) evaluate_mapped_type_worker(mapped_id mem.TypeId) mem.TypeId 
 	}
 	res_m := c.create_anonymous_object_type(props, empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
 		indices, of_anonymous)
+	unsafe {
+		props.free()
+		if has_indices {
+			indices.free()
+		}
+	}
 	unsafe {
 		props.free()
 		if has_indices {
@@ -6147,9 +6256,7 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 							dseq0 := c.def_cycle_seq
 							body := c.get_declared_type_of_symbol(asym)
 							if body != c.store.resolving_type && body != mem.nil_type_id {
-								deferred := c.store.create_type_reference(c.get_or_alloc_alias_target(asym),
-									eff_args)
-								c.push_alias_frame(akey, asym, eff_args, deferred)
+								c.push_alias_frame(akey, asym, eff_args, mem.nil_type_id)
 								c.alias_expand_depth++
 								res_alias := c.instantiate_type_alias_body(asym, tp_list, eff_args,
 									body)
@@ -7359,6 +7466,9 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	mut s_rem_tps := [8]mem.TypeId{}
 	mut s_rem_len := 0
 	mut h_rem_tps := []mem.TypeId{}
+	mut s_tp_old := [8]mem.TypeId{}
+	mut s_tp_new := [8]mem.TypeId{}
+	mut s_tp_changed_n := 0
 	mut tp_old := []mem.TypeId{}
 	mut tp_new := []mem.TypeId{}
 	if sig.type_params_len > 0 {
@@ -7392,8 +7502,14 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 						extra_u8: tpd.extra_u8
 					})
 					c.store.set_type_parameter_bounds(ntp, new_con, new_def)
-					tp_old << tp
-					tp_new << ntp
+					if sig.type_params_len <= 8 && s_tp_changed_n < 8 {
+						s_tp_old[s_tp_changed_n] = tp
+						s_tp_new[s_tp_changed_n] = ntp
+						s_tp_changed_n++
+					} else {
+						tp_old << tp
+						tp_new << ntp
+					}
 					ntp
 				} else {
 					tp
@@ -7407,13 +7523,16 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 			}
 		}
 	}
-	eff_mapper := if tp_old.len > 0 {
+	eff_mapper := if s_tp_changed_n > 0 {
+		c.store.combine_type_mappers(c.store.create_type_mapper(ptr_view(unsafe { &s_tp_old[0] },
+			s_tp_changed_n), ptr_view(unsafe { &s_tp_new[0] }, s_tp_changed_n)), mapper)
+	} else if tp_old.len > 0 {
 		c.store.combine_type_mappers(c.store.create_type_mapper(tp_old, tp_new), mapper)
 	} else {
 		mapper
 	}
 	rem_len := if sig.type_params_len <= 8 { s_rem_len } else { h_rem_tps.len }
-	mut sig_changed := tp_old.len > 0 || rem_len != int(sig.type_params_len)
+	mut sig_changed := s_tp_changed_n > 0 || tp_old.len > 0 || rem_len != int(sig.type_params_len)
 	if tp_old.len > 0 {
 		unsafe {
 			tp_old.free()
@@ -10279,14 +10398,51 @@ fn (mut c Checker) match_template_segs(s_segs []TmplMatchSeg, si int, s_off int,
 		if accepts_str {
 			return true
 		}
-		if si + 1 == s_segs.len && !s_segs[si].is_lit && s_off == 0 {
-			return c.relate_types(s_segs[si].ty, t_ty, mut state) != .false_
+		if si + 1 == s_segs.len {
+			if !s_segs[si].is_lit && s_off == 0 {
+				return c.relate_types(s_segs[si].ty, t_ty, mut state) != .false_
+			}
+			if s_segs[si].is_lit {
+				rem := s_segs[si].lit[s_off..]
+				lit_ty := c.store.get_string_literal_type(rem, false)
+				return c.relate_types(lit_ty, t_ty, mut state) != .false_
+			}
 		}
 		return false
 	}
 	if si < s_segs.len && !s_segs[si].is_lit && s_off == 0
 		&& c.relate_types(s_segs[si].ty, t_ty, mut state) != .false_ {
 		if c.match_template_segs(s_segs, si + 1, 0, t_segs, ti + 1, 0, mut state, depth + 1) {
+			return true
+		}
+	}
+	if si < s_segs.len && s_segs[si].is_lit {
+		s_rem := s_segs[si].lit[s_off..]
+		if t_segs[ti + 1].is_lit {
+			needle := t_segs[ti + 1].lit
+			if needle.len <= s_rem.len {
+				mut pos := s_rem.index(needle) or { -1 }
+				for pos >= 0 {
+					pref_ty := c.store.get_string_literal_type(s_rem[..pos], false)
+					if c.relate_types(pref_ty, t_ty, mut state) != .false_ {
+						next_si, next_off := if s_off + pos >= s_segs[si].lit.len {
+							si + 1, 0
+						} else {
+							si, s_off + pos
+						}
+						if c.match_template_segs(s_segs, next_si, next_off, t_segs, ti + 1,
+							0, mut state, depth + 1) {
+							return true
+						}
+					}
+					pos = s_rem.index_after(needle, pos + 1) or { -1 }
+				}
+			}
+		}
+		full_lit := c.store.get_string_literal_type(s_rem, false)
+		if c.relate_types(full_lit, t_ty, mut state) != .false_
+			&& c.match_template_segs(s_segs, si + 1, 0, t_segs, ti + 1, 0, mut state,
+				depth + 1) {
 			return true
 		}
 	}

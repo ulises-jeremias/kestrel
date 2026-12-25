@@ -877,8 +877,8 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		return .true_
 	}
 
-	sd := c.store.get(source)
-	td := c.store.get(target)
+	sd := c.store.types.get(u32(source))
+	td := c.store.types.get(u32(target))
 	// Unwrap transparent NoInfer<T> wrapper during type relations
 	if _unlikely_(sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
 		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0) {
@@ -916,6 +916,16 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	if (tf & tf_never) != 0 {
 		if state.kind == .comparable {
 			return .true_
+		}
+		if sd.kind in [.type_parameter, .indexed_access, .conditional, .substitution]
+			&& state.expand_depth < 16 {
+			bc := c.get_base_constraint_of_type(source)
+			if bc != mem.nil_type_id && bc != source {
+				state.expand_depth++
+				r := c.relate_types(bc, target, mut state)
+				state.expand_depth--
+				return r
+			}
 		}
 		return .false_
 	}
@@ -2142,6 +2152,15 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 				map_tps << cur_this
 				map_args << orig_source
 				mapper = c.store.create_type_mapper(map_tps, map_args)
+				unsafe {
+					map_tps.free()
+					map_args.free()
+				}
+			}
+			if eff_args.data != raw_args.data {
+				unsafe {
+					eff_args.free()
+				}
 			}
 		} else if cur_this != mem.nil_type_id {
 			tps_buf := [cur_this]
@@ -2154,6 +2173,11 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 		mapper = c.store.create_type_mapper(tps_buf[..], args_buf[..])
 	}
 	mut bases := []mem.TypeId{}
+	defer {
+		unsafe {
+			bases.free()
+		}
+	}
 	for d in c.env.decl_arena.get_span(sym.decl_start, sym.decl_len) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
@@ -2674,8 +2698,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		}
 		return .true_
 	}
-	sd := c.store.get(source)
-	td := c.store.get(target)
+	sd := c.store.types.get(u32(source))
+	td := c.store.types.get(u32(target))
 	// Unwrap transparent NoInfer<T> wrapper during type relations
 	if _unlikely_(sd.kind == .type_reference && sd.scalar1 >= 1 && sd.type0 != mem.nil_type_id
 		&& (c.store.get(sd.type0).object_flags & of_noinfer) != 0) {
@@ -2846,7 +2870,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	exact_opt := c.exact_optional_property_types()
 	strict_null := c.strict_null_checks()
 
-	if sm.props_len == 0 && !sm.has_string_index && tm.has_required_prop
+	if sm.props_len == 0 && sm.call_sigs_len == 0 && sm.ctor_sigs_len == 0
+		&& !sm.has_string_index && tm.has_required_prop
 		&& state.error_node == mem.nil_node_id {
 		return .false_
 	}
@@ -2959,6 +2984,10 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		}
 	} else {
 		use_s_lin := sm.props_len < 24 && !isnil(sm_ptr)
+		has_fn_apparent := (sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0)
+			&& c.function_sym_gid != nil_global_symbol_id
+		mut fn_rm_loaded := false
+		mut fn_rm := unsafe { &ResolvedMembers(nil) }
 		for ti in 0 .. tm.props_len {
 			tp := if !isnil(tm_ptr) {
 				unsafe { tm_ptr[ti] }
@@ -2979,6 +3008,21 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			} else if s_hit := c.store.find_property_in_members(sm, tp.name_atom) {
 				sp = s_hit
 				found_sp = true
+			}
+			if !found_sp && has_fn_apparent {
+				if !fn_rm_loaded {
+					fn_rm_loaded = true
+					fn_ty := c.get_declared_type_of_symbol(c.function_sym_gid)
+					if fn_ty != source && fn_ty != mem.nil_type_id {
+						fn_rm = c.resolve_structured_type_members(fn_ty)
+					}
+				}
+				if !isnil(fn_rm) {
+					if fn_hit := c.store.find_property_in_members(fn_rm, tp.name_atom) {
+						sp = fn_hit
+						found_sp = true
+					}
+				}
 			}
 			if found_sp {
 				// Private/protected nominal check

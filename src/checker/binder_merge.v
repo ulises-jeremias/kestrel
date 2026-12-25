@@ -125,7 +125,6 @@ fn (mut a SymbolDeclArena) free() {
 
 pub struct CompactGlobalSymbol {
 pub mut:
-	id            GlobalSymbolId
 	flags         binder.SymbolFlags
 	name_atom     mem.AtomId
 	value_file    mem.FileId
@@ -133,9 +132,7 @@ pub mut:
 	decl_start    u32
 	decl_len      u32
 	first_member  u32
-	last_member   u32
 	first_export  u32
-	last_export   u32
 	parent        GlobalSymbolId
 	export_symbol GlobalSymbolId
 	is_builtin    bool
@@ -194,6 +191,8 @@ pub mut:
 	total_identifiers        u64
 	unmanaged_symbols        bool
 	identity_local_to_global bool
+	last_members             []u32
+	last_exports             []u32
 }
 
 pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.BoundFile, options tsmod.CompilerOptions, resolved_imports map[u64]mem.FileId) &ProgramEnv {
@@ -237,7 +236,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		member_map:           mem.new_flat_map_u64[GlobalSymbolId](16)
 		export_map:           mem.new_flat_map_u64[GlobalSymbolId](16)
 		child_edges:          new_page_slab[SymbolChildEdge](false)
-		decl_arena:           new_symbol_decl_arena(total_syms + (total_syms >> 3))
+		decl_arena:           new_symbol_decl_arena(0)
 		module_symbols:       []GlobalSymbolId{len: files.len}
 		resolved_imports:     resolved_imports.clone()
 		unmanaged_symbols:    true
@@ -248,9 +247,14 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		if sf.path != '' {
 			env.file_by_path[sf.path] = sf.file_id
 		}
-		if sf.file_name != '' {
+		if sf.file_name != '' && sf.file_name != sf.path {
 			env.file_by_path[sf.file_name] = sf.file_id
-			env.file_by_path[fs.normalize_path(sf.file_name)] = sf.file_id
+		}
+		if sf.file_name != '' {
+			norm := fs.normalize_path(sf.file_name)
+			if norm != '' && norm != sf.file_name && norm != sf.path {
+				env.file_by_path[norm] = sf.file_id
+			}
 		}
 		env.total_identifiers += u64(sf.identifier_count)
 	}
@@ -358,7 +362,7 @@ pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
 	cs := unsafe { &env.symbols[id] }
 	sname := env.atom_text(cs.name_atom)
 	return GlobalSymbolData{
-		id:            cs.id
+		id:            id
 		flags:         cs.flags
 		name_atom:     cs.name_atom
 		name:          sname
@@ -366,9 +370,9 @@ pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
 		value_decl:    cs.value_decl
 		declarations:  env.decl_arena.get_span(cs.decl_start, cs.decl_len)
 		first_member:  cs.first_member
-		last_member:   cs.last_member
+		last_member:   0
 		first_export:  cs.first_export
-		last_export:   cs.last_export
+		last_export:   0
 		parent:        cs.parent
 		export_symbol: cs.export_symbol
 		is_builtin:    cs.is_builtin
@@ -443,6 +447,52 @@ pub fn (env &ProgramEnv) has_exports(gid GlobalSymbolId) bool {
 }
 
 @[inline]
+fn (mut env ProgramEnv) link_edge_tail(gid GlobalSymbolId, is_export bool, first_e u32, last_e u32) {
+	unsafe {
+		mut p := &env.symbols[gid]
+		if is_export {
+			if p.first_export == 0 {
+				p.first_export = first_e
+			} else if int(gid) < env.last_exports.len && env.last_exports[gid] != 0 {
+				env.child_edges.get(env.last_exports[gid]).next = first_e
+			} else {
+				mut cur := p.first_export
+				for {
+					mut edge := env.child_edges.get(cur)
+					if edge.next == 0 {
+						edge.next = first_e
+						break
+					}
+					cur = edge.next
+				}
+			}
+			if int(gid) < env.last_exports.len {
+				env.last_exports[gid] = last_e
+			}
+		} else {
+			if p.first_member == 0 {
+				p.first_member = first_e
+			} else if int(gid) < env.last_members.len && env.last_members[gid] != 0 {
+				env.child_edges.get(env.last_members[gid]).next = first_e
+			} else {
+				mut cur := p.first_member
+				for {
+					mut edge := env.child_edges.get(cur)
+					if edge.next == 0 {
+						edge.next = first_e
+						break
+					}
+					cur = edge.next
+				}
+			}
+			if int(gid) < env.last_members.len {
+				env.last_members[gid] = last_e
+			}
+		}
+	}
+}
+
+@[inline]
 fn (mut env ProgramEnv) append_member_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
 		return
@@ -452,14 +502,7 @@ fn (mut env ProgramEnv) append_member_unchecked(gid GlobalSymbolId, atom mem.Ato
 		name_atom: atom
 		target:    target
 	})
-	if env.symbols[gid].first_member == 0 {
-		env.symbols[gid].first_member = edge_id
-		env.symbols[gid].last_member = edge_id
-	} else {
-		mut tail := unsafe { env.child_edges.get(env.symbols[gid].last_member) }
-		tail.next = edge_id
-		env.symbols[gid].last_member = edge_id
-	}
+	env.link_edge_tail(gid, false, edge_id, edge_id)
 }
 
 @[inline]
@@ -472,14 +515,7 @@ fn (mut env ProgramEnv) append_export_unchecked(gid GlobalSymbolId, atom mem.Ato
 		name_atom: atom
 		target:    target
 	})
-	if env.symbols[gid].first_export == 0 {
-		env.symbols[gid].first_export = edge_id
-		env.symbols[gid].last_export = edge_id
-	} else {
-		mut tail := unsafe { env.child_edges.get(env.symbols[gid].last_export) }
-		tail.next = edge_id
-		env.symbols[gid].last_export = edge_id
-	}
+	env.link_edge_tail(gid, true, edge_id, edge_id)
 }
 
 fn (mut env ProgramEnv) set_member(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
@@ -510,14 +546,7 @@ fn (mut env ProgramEnv) set_member(gid GlobalSymbolId, atom mem.AtomId, target G
 		name_atom: atom
 		target:    target
 	})
-	if env.symbols[gid].first_member == 0 {
-		env.symbols[gid].first_member = edge_id
-		env.symbols[gid].last_member = edge_id
-	} else {
-		mut tail := unsafe { env.child_edges.get(env.symbols[gid].last_member) }
-		tail.next = edge_id
-		env.symbols[gid].last_member = edge_id
-	}
+	env.link_edge_tail(gid, false, edge_id, edge_id)
 }
 
 fn (mut env ProgramEnv) set_export(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
@@ -548,14 +577,7 @@ fn (mut env ProgramEnv) set_export(gid GlobalSymbolId, atom mem.AtomId, target G
 		name_atom: atom
 		target:    target
 	})
-	if env.symbols[gid].first_export == 0 {
-		env.symbols[gid].first_export = edge_id
-		env.symbols[gid].last_export = edge_id
-	} else {
-		mut tail := unsafe { env.child_edges.get(env.symbols[gid].last_export) }
-		tail.next = edge_id
-		env.symbols[gid].last_export = edge_id
-	}
+	env.link_edge_tail(gid, true, edge_id, edge_id)
 }
 
 pub fn (env &ProgramEnv) lookup_global(name string) GlobalSymbolId {
@@ -665,7 +687,6 @@ fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom_in me
 		unsafe {
 			env.symbols.len++
 			mut p := &env.symbols[id]
-			p.id = id
 			p.flags = flags
 			p.name_atom = atom
 		}
@@ -676,13 +697,11 @@ fn (mut env ProgramEnv) alloc_global_symbol(flags binder.SymbolFlags, atom_in me
 			env.symbols.len++
 			mut p := &env.symbols[id]
 			vmemset(p, 0, int(sizeof(CompactGlobalSymbol)))
-			p.id = id
 			p.flags = flags
 			p.name_atom = atom
 		}
 	} else {
 		env.symbols << CompactGlobalSymbol{
-			id:        id
 			flags:     flags
 			name_atom: atom
 		}
@@ -769,14 +788,14 @@ fn (mut env ProgramEnv) merge_all_files() {
 			mem_kvs = mem.alloc_noscan_array[EdgeKV](total_members)
 			if total_members > 8 {
 				env.member_map.free()
-				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members * 2)
+				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members + (total_members >> 1))
 			}
 		}
 		if total_exports > 0 {
 			exp_kvs = mem.alloc_noscan_array[EdgeKV](total_exports)
 			if total_exports > 8 {
 				env.export_map.free()
-				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports * 2)
+				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports + (total_exports >> 1))
 			}
 		}
 		unsafe {
@@ -784,6 +803,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 				env.symbols.len = env.local_to_global_cap
 			}
 		}
+		env.last_members = []u32{len: env.symbols.len}
+		env.last_exports = []u32{len: env.symbols.len}
 		if env.symbols.len >= env.local_to_global_cap {
 			did_parallel_sym_merge = true
 			env.identity_local_to_global = true
@@ -884,7 +905,6 @@ fn (mut env ProgramEnv) merge_all_files() {
 					unsafe {
 						env.symbols.len++
 						mut p := &env.symbols[id]
-						p.id = id
 						p.flags = lsym.flags
 						p.name_atom = satom
 						if lsym.value_decl != mem.nil_node_id {
@@ -1133,6 +1153,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 	}
 	seen_global_nodes.free()
+	unsafe {
+		env.last_members.free()
+		env.last_exports.free()
+	}
+	env.last_members = []
+	env.last_exports = []
 }
 
 @[direct_array_access]
@@ -1254,24 +1280,7 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 		}
 	}
 	if first_e != 0 {
-		unsafe {
-			mut p := &env.symbols[gid]
-			if is_export {
-				if p.first_export == 0 {
-					p.first_export = first_e
-				} else {
-					env.child_edges.get(p.last_export).next = first_e
-				}
-				p.last_export = last_e
-			} else {
-				if p.first_member == 0 {
-					p.first_member = first_e
-				} else {
-					env.child_edges.get(p.last_member).next = first_e
-				}
-				p.last_member = last_e
-			}
-		}
+		env.link_edge_tail(gid, is_export, first_e, last_e)
 	}
 	return edge_cursor, kv_cursor
 }
@@ -1346,7 +1355,6 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				}
 				unsafe {
 					mut p := &env_syms[gid]
-					p.id = gid
 					p.flags = lsym.flags
 					p.name_atom = satom
 					if lsym.value_decl != mem.nil_node_id {
@@ -1687,6 +1695,41 @@ fn (mut env ProgramEnv) follow_reexport_alias(sym_id GlobalSymbolId) GlobalSymbo
 				}
 			}
 			return cur
+		}
+		if dk == .import_specifier {
+			named_imps := sf.tree.parent(d.node)
+			ic := sf.tree.parent(named_imps)
+			imp_decl := sf.tree.parent(ic)
+			mod_spec := sf.tree.get_node_field_row(imp_decl, &ast.slot_module_specifier)
+			if mod_spec == mem.nil_node_id {
+				return cur
+			}
+			spec_txt := sf.tree.literal_text(mod_spec)
+			target_fid := env.resolve_import_node(d.file_id, mod_spec, spec_txt)
+			mut t_mod := nil_global_symbol_id
+			if target_fid != mem.nil_file_id {
+				t_idx := env.file_index(target_fid)
+				if t_idx >= 0 {
+					t_mod = env.module_symbols[t_idx]
+				}
+			} else if spec_txt != '' {
+				t_mod = env.lookup_ambient_module(strip_quotes(spec_txt))
+			}
+			if t_mod == nil_global_symbol_id {
+				return cur
+			}
+			prop_name := sf.tree.get_node_field_row(d.node, &ast.slot_property_name)
+			orig_name := sf.tree.text_of(if prop_name != mem.nil_node_id {
+				prop_name
+			} else {
+				sf.tree.name_of(d.node)
+			})
+			next := env.lookup_module_export_for_merge(t_mod, orig_name, 0)
+			if next == nil_global_symbol_id || next == cur {
+				return cur
+			}
+			cur = next
+			continue
 		}
 		if dk != .export_specifier {
 			return cur
