@@ -295,7 +295,8 @@ pub fn (env &ProgramEnv) source_file(fid mem.FileId) &ast.SourceFileData {
 	if idx >= 0 && idx < env.files.len {
 		return env.files[idx]
 	}
-	return unsafe { nil }
+	nil_sf := unsafe { &ast.SourceFileData(nil) }
+	return nil_sf
 }
 
 @[inline]
@@ -304,7 +305,8 @@ pub fn (env &ProgramEnv) bound_file(fid mem.FileId) &binder.BoundFile {
 	if idx >= 0 && idx < env.bound_files.len {
 		return env.bound_files[idx]
 	}
-	return unsafe { nil }
+	nil_bf := unsafe { &binder.BoundFile(nil) }
+	return nil_bf
 }
 
 @[inline]

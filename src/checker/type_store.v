@@ -264,18 +264,19 @@ pub fn (s &PageSlab[T]) count() u32 {
 
 @[direct_array_access; inline]
 pub fn (s &PageSlab[T]) view_ptr(start u32, len u32) &T {
+	nil_ptr := unsafe { &T(nil) }
 	if len == 0 {
-		return unsafe { nil }
+		return nil_ptr
 	}
 	first_p := int(start >> slab_page_shift)
 	last_p := int((start + len - 1) >> slab_page_shift)
 	if first_p != last_p {
-		return unsafe { nil }
+		return nil_ptr
 	}
 	cnt := if s.shared { stdatomic.load_u64(&s.len) } else { s.len }
 	p_cnt := int(if s.shared { stdatomic.load_u64(&s.page_count) } else { s.page_count })
 	if first_p >= p_cnt || u64(start + len) > cnt {
-		return unsafe { nil }
+		return nil_ptr
 	}
 	dir := if s.shared {
 		unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
