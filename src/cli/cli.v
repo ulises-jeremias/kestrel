@@ -176,13 +176,10 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	}
 
 	mut config_time_ns := u64(0)
-	mut effective_opts := opts.clone()
-	mut root_files := parsed_cli.file_names.clone()
+	mut effective_opts := tsmod.CompilerOptions{}
+	mut root_files := []string{}
 	mut config_errors := []diag.Diagnostic{}
-	mut parsed_cfg := tsmod.ParsedCommandLine{
-		compiler_options: effective_opts
-		file_names:       root_files
-	}
+	mut parsed_cfg := tsmod.ParsedCommandLine{}
 
 	mut sharded_fs := program.new_sharded_dir_cache(fsys)
 	cached_fs := fs.VFS(sharded_fs)
@@ -197,11 +194,23 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		if !opts.list_files_only.is_unknown() {
 			effective_opts.list_files_only = opts.list_files_only
 		}
-		root_files = parsed_cfg.file_names.clone()
-		config_errors = parsed_cfg.errors.clone()
+		if opts.show_config.is_true() {
+			root_files = parsed_cfg.file_names.clone()
+			config_errors = parsed_cfg.errors.clone()
+		} else {
+			root_files = parsed_cfg.file_names
+			config_errors = parsed_cfg.errors
+		}
 		if config_errors.len > 0 {
 			enrich_config_diagnostic_spans(config_file_name, cached_fs, mut config_errors)
 			diag.sort_diagnostics(mut config_errors, map[u32]int{})
+		}
+	} else {
+		effective_opts = opts.clone()
+		root_files = parsed_cli.file_names.clone()
+		parsed_cfg = tsmod.ParsedCommandLine{
+			compiler_options: effective_opts
+			file_names:       root_files
 		}
 	}
 
