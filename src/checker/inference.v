@@ -701,7 +701,15 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 		if unmatched_sources.len > 0 {
 			rem_ty := c.get_union_type(unmatched_sources)
-			if tp_targets.len > 0 {
+			if tp_targets.len > 1 && !contravariant {
+				for tp in tp_targets {
+					idx := ctx.find_param_index(tp)
+					if idx >= 0 && !ctx.inferences[idx].is_fixed
+						&& rem_ty !in ctx.inferences[idx].fallback_candidates {
+						ctx.inferences[idx].fallback_candidates << rem_ty
+					}
+				}
+			} else if tp_targets.len > 0 {
 				for tp in tp_targets {
 					c.infer_types(mut ctx, rem_ty, tp, contravariant, depth + 1)
 				}
@@ -799,8 +807,18 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 					} else {
 						c.get_union_type(h_rem)
 					}
-					for ti_k in 0 .. s_tp_n {
-						c.infer_types(mut ctx, rem_ty, s_tps[ti_k], contravariant, depth + 1)
+					if s_tp_n > 1 && !contravariant {
+						for ti_k in 0 .. s_tp_n {
+							idx := ctx.find_param_index(s_tps[ti_k])
+							if idx >= 0 && !ctx.inferences[idx].is_fixed
+								&& rem_ty !in ctx.inferences[idx].fallback_candidates {
+								ctx.inferences[idx].fallback_candidates << rem_ty
+							}
+						}
+					} else {
+						for ti_k in 0 .. s_tp_n {
+							c.infer_types(mut ctx, rem_ty, s_tps[ti_k], contravariant, depth + 1)
+						}
 					}
 				}
 				if int(sd.scalar1) > 8 {
@@ -853,6 +871,16 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 			for ti in 0 .. td.scalar1 {
 				tm := c.store.type_list_at(td.scalar0 + ti)
+				if s_tp_n > 1 && !contravariant && c.store.kind(tm) == .type_parameter {
+					idx := ctx.find_param_index(tm)
+					if idx >= 0 {
+						if !ctx.inferences[idx].is_fixed
+							&& source !in ctx.inferences[idx].fallback_candidates {
+							ctx.inferences[idx].fallback_candidates << source
+						}
+						continue
+					}
+				}
 				c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
 			}
 			return
@@ -895,8 +923,18 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 			if remaining.len > 0 {
 				rem_ty := c.get_union_type(remaining)
-				for tp in tp_targets {
-					c.infer_types(mut ctx, rem_ty, tp, contravariant, depth + 1)
+				if tp_targets.len > 1 && !contravariant {
+					for tp in tp_targets {
+						idx := ctx.find_param_index(tp)
+						if idx >= 0 && !ctx.inferences[idx].is_fixed
+							&& rem_ty !in ctx.inferences[idx].fallback_candidates {
+							ctx.inferences[idx].fallback_candidates << rem_ty
+						}
+					}
+				} else {
+					for tp in tp_targets {
+						c.infer_types(mut ctx, rem_ty, tp, contravariant, depth + 1)
+					}
 				}
 			}
 			unsafe {
@@ -956,12 +994,23 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				matched_struct.free()
 			}
 		}
+		multi_tp := tp_targets.len > 1 && !contravariant
 		unsafe {
 			tp_targets.free()
 			other_targets.free()
 		}
 		for ti in 0 .. td.scalar1 {
 			tm := c.store.type_list_at(td.scalar0 + ti)
+			if multi_tp && c.store.kind(tm) == .type_parameter {
+				idx := ctx.find_param_index(tm)
+				if idx >= 0 {
+					if !ctx.inferences[idx].is_fixed
+						&& source !in ctx.inferences[idx].fallback_candidates {
+						ctx.inferences[idx].fallback_candidates << source
+					}
+					continue
+				}
+			}
 			if c.ctx_has_type_param(mut ctx, tm) {
 				c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
 			}

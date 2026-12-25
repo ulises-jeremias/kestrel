@@ -1084,3 +1084,41 @@ fn test_node_slab_pool_fields_slot_counts_and_allocator_ctl() {
 	_ = configure_allocator_decay(50, 0)
 	_ = purge_allocator_pages()
 }
+
+fn test_wave21_swiss_u64_rehash_and_slab_grow() {
+	// Exercise SwissMapU64 inline <= 32 ctrl init and SIMD 16B rehash across 16 -> 32 -> 64 -> 128 -> 256
+	mut sm := new_swiss_map_u64[TypeId](0)
+	defer {
+		sm.free()
+	}
+	for i in u64(1) .. u64(220) {
+		k := (i << 20) | (i * 31 + 7)
+		sm.set(k, TypeId(i * 3))
+	}
+	assert sm.count() == 219
+	// Delete half to leave tombstones before triggering another rehash
+	for i in u64(1) .. u64(110) {
+		k := (i << 20) | (i * 31 + 7)
+		assert sm.delete(k)
+	}
+	for i in u64(220) .. u64(420) {
+		k := (i << 20) | (i * 31 + 7)
+		sm.set(k, TypeId(i * 3))
+	}
+	assert sm.count() == 310
+	for i in u64(110) .. u64(420) {
+		k := (i << 20) | (i * 31 + 7)
+		assert sm.get_or_default(k, TypeId(0)) == TypeId(i * 3)
+	}
+
+	// Small pool overflowing 64 jumps cleanly to 256
+	mut np := new_node_slab_pool(32)
+	defer {
+		np.free()
+	}
+	assert np.words.cap == 64
+	for i in 0 .. 12 {
+		_ = np.alloc_node_fields(10, 1, 0, 0, nil_node_id, 0, 1, u32(i + 1), 1)
+	}
+	assert np.words.cap == 256
+}

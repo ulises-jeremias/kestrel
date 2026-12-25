@@ -529,10 +529,11 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	if eff_workers == 1 {
 		fast_worker_loop(0, mut shared_state)
 	} else {
-		mut threads := []thread{cap: eff_workers}
-		for w in 0 .. eff_workers {
+		mut threads := []thread{cap: eff_workers - 1}
+		for w in 1 .. eff_workers {
 			threads << spawn fast_worker_loop(w, mut shared_state)
 		}
+		fast_worker_loop(0, mut shared_state)
 		for th in threads {
 			th.wait()
 		}

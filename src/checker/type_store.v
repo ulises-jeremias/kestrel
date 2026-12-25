@@ -209,7 +209,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			if uint(chunk) * sizeof(T) <= 512 {
+			if uint(chunk) * sizeof(T) <= 2048 {
 				for i in 0 .. chunk {
 					unsafe {
 						pg.items[l_idx + i] = ptr[done + i]
@@ -250,7 +250,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		if uint(chunk) * sizeof(T) <= 512 {
+		if uint(chunk) * sizeof(T) <= 2048 {
 			for i in 0 .. chunk {
 				unsafe {
 					pg.items[l_idx + i] = ptr[done + i]
@@ -633,7 +633,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		has_this_type_bits: new_page_slab[u64](shared)
 	}
 	if shared {
-		is_small := size_hint > 0 && size_hint <= 180_000
+		is_small := size_hint > 0 && size_hint <= 110_000
 		is_med := !is_small && size_hint > 0 && size_hint <= 600_000
 		// Note: new_shared_pair_map_with_cap / new_shared_handle_set size EACH of 64 shards,
 		// so pass (target_total >> 6), clamped at minimum shard size.
@@ -653,21 +653,21 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_string_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_substitution_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
-			32
+			64
 		} else if is_med {
-			128
+			256
 		} else {
 			1024
 		})
 		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small {
-			4096
+			8192
 		} else if is_med {
-			16384
+			32768
 		} else {
 			65536
 		})
 		st.shared_pair_tr_cache = new_fast_shared_pair_cache(if is_small {
-			4096
+			8192
 		} else if is_med {
 			16384
 		} else {
@@ -695,9 +695,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			262144
 		})
 		st.shared_union_set = mem.new_shared_handle_set(if is_small {
-			32
+			64
 		} else if is_med {
-			128
+			256
 		} else {
 			1024
 		})
@@ -717,7 +717,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			512
 		})
 		st.fast_simple_mapper = new_fast_shared_pair_cache(if is_small {
-			2048
+			4096
 		} else if is_med {
 			8192
 		} else {
@@ -731,7 +731,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			512
 		})
 		st.fast_merged_mapper = new_fast_shared_pair_cache(if is_small {
-			2048
+			4096
 		} else if is_med {
 			8192
 		} else {
@@ -739,9 +739,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.shared_array_mapper = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
 		st.fast_array_mapper = new_fast_shared_pair_cache(if is_small {
-			2048
+			4096
 		} else if is_med {
-			8192
+			16384
 		} else {
 			32768
 		})
@@ -2420,11 +2420,14 @@ fn (st &TypeStore) is_sig_concrete_type(m mem.TypeId) bool {
 	if (f & (tf_string | tf_number | tf_boolean | tf_void | tf_undefined | tf_null | tf_never | tf_unknown | tf_big_int | tf_es_symbol | tf_any | tf_literal | tf_unique_es_symbol)) != 0 {
 		return true
 	}
-	return (st.get_tp_var_bits(m) & 5) == 5 && st.kind(m) != .interface
+	d := st.get(m)
+	return (st.get_tp_var_bits(m) & 5) == 5 && d.kind != .interface
+		&& (d.object_flags & (of_class | of_alias_target)) == 0
 }
 
 @[inline]
 fn (st &TypeStore) stamp_sig_no_free_tv(mut sig SignatureData, has_pred bool, pred TypePredicate) {
+	sig.sig_bits &= ~sig_bit_no_free_tv
 	if sig.type_params_len == 0 && sig.resolved_ret_type != mem.nil_type_id
 		&& (sig.sig_bits & sig_bit_lazy_shell) == 0
 		&& st.is_sig_concrete_type(sig.resolved_ret_type)
@@ -2432,7 +2435,8 @@ fn (st &TypeStore) stamp_sig_no_free_tv(mut sig SignatureData, has_pred bool, pr
 		&& (!has_pred || st.is_sig_concrete_type(pred.target_type))
 		&& sig.params_len <= 8 {
 		for i in 0 .. sig.params_len {
-			if !st.is_sig_concrete_type(st.sig_param_at(sig.params_start + i).param_type) {
+			pt := st.sig_param_at(sig.params_start + i).param_type
+			if pt == mem.nil_type_id || !st.is_sig_concrete_type(pt) {
 				return
 			}
 		}

@@ -914,8 +914,19 @@ fn alloc_swiss_u64_buf[V](cap int) (&u8, &u64, &V) {
 	v_sz := if uint(sizeof(V)) == 0 { uint(1) } else { uint(sizeof(V)) }
 	vals_bytes := uint(cap) * v_sz
 	buf := alloc_noscan_raw(ctrl_bytes + keys_bytes + vals_bytes)
-	unsafe {
-		C.memset(buf, int(swiss_empty), ctrl_bytes)
+	if cap <= 32 {
+		// Inline u64 fill avoids libc:memset PLT call for small SwissMapU64 capacities (16/32)
+		words := int(ctrl_bytes >> 3)
+		mut wp := unsafe { &u64(buf) }
+		for i in 0 .. words {
+			unsafe {
+				wp[i] = u64(0x8080_8080_8080_8080)
+			}
+		}
+	} else {
+		unsafe {
+			C.memset(buf, int(swiss_empty), ctrl_bytes)
+		}
 	}
 	ctrl := unsafe { &u8(buf) }
 	keys := unsafe { &u64(&u8(buf) + ctrl_bytes) }
@@ -971,9 +982,13 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 	m.grow = (new_cap * 7) >> 3
 	splat_zero := simd.I8x16{}
 	if old_ctrl != unsafe { nil } {
-		for i in 0 .. old_cap {
-			tag := unsafe { old_ctrl[i] }
-			if tag < swiss_empty {
+		mut base := 0
+		for base + 16 <= old_cap {
+			old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
+			mut live := old_grp.to_i8x16().lt(splat_zero).not().bitmask()
+			for live != 0 {
+				bit := bits.trailing_zeros_16(live)
+				i := base + bit
 				k := unsafe { old_keys[i] }
 				h := hash_u64(k)
 				h2 := u8(h & 0x7f)
@@ -995,7 +1010,9 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 					step += 16
 					pos = (pos + step) & m.mask
 				}
+				live &= live - 1
 			}
+			base += 16
 		}
 		free_noscan(old_ctrl)
 	}

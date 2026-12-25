@@ -1570,6 +1570,24 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	}
 
 	// 6. Simple primitive / literal / enum / symbol / non-primitive checks
+	if (sf & tf_string) != 0 && td.kind == .template_literal {
+		mut all_str := td.scalar1 > 0
+		for i in 0 .. td.scalar1 {
+			p := c.store.type_list_at(td.scalar0 + i)
+			pf := c.store.flags(p)
+			if (pf & (tf_string | tf_any)) != 0 {
+				continue
+			}
+			if (pf & tf_string_literal) != 0 && c.atom_text(mem.AtomId(c.store.get(p).scalar0)) == '' {
+				continue
+			}
+			all_str = false
+			break
+		}
+		if all_str {
+			return .true_
+		}
+	}
 	if (sf & tf_string_literal) != 0 {
 		if (tf & tf_string) != 0 {
 			return .true_
