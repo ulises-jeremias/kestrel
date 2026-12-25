@@ -209,23 +209,28 @@ fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
 
 // new_scanner creates a Scanner configured for text, language variant, script target, and optional AtomTable.
 pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_target ast.ScriptTarget, atoms &mem.AtomTable) Scanner {
+	mut s := Scanner{}
+	init_scanner_into(mut s, text, language_variant, script_target, atoms)
+	return s
+}
+
+// init_scanner_into initializes `s` in place without returning Scanner by value.
+pub fn init_scanner_into(mut s Scanner, text string, language_variant ast.LanguageVariant, script_target ast.ScriptTarget, atoms &mem.AtomTable) {
 	owns := isnil(atoms)
 	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
 	nc := if owns { mem.new_name_cache() } else { acquire_name_cache(eff_atoms) }
 	buf := unsafe { text.str.vbytes(text.len) }
-	return Scanner{
-		text:             text
-		buf:              buf
-		end:              text.len
-		language_variant: language_variant
-		script_target:    script_target
-		skip_trivia:      true
-		atoms:            eff_atoms
-		owns_atoms:       owns
-		name_cache:       nc
-		state:            ScannerState{}
-		is_ascii_src:     mem.is_ascii_simd(buf)
-	}
+	s.text = text
+	s.buf = buf
+	s.end = text.len
+	s.language_variant = language_variant
+	s.script_target = script_target
+	s.skip_trivia = true
+	s.atoms = eff_atoms
+	s.owns_atoms = owns
+	s.name_cache = nc
+	s.state = ScannerState{}
+	s.is_ascii_src = mem.is_ascii_simd(buf)
 }
 
 // set_text replaces the active source text window and resets scanner state to start.

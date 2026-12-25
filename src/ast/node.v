@@ -58,6 +58,13 @@ pub fn new_ast_tree(initial_words int, atoms &mem.AtomTable) AstTree {
 }
 
 pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nodes int, initial_texts int, atoms &mem.AtomTable) AstTree {
+	mut t := AstTree{}
+	init_ast_tree_sized_into(mut t, initial_words, initial_lists, initial_list_nodes,
+		initial_texts, atoms)
+	return t
+}
+
+pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists int, initial_list_nodes int, initial_texts int, atoms &mem.AtomTable) {
 	// Parser passes est_words = len/2, est_lists = len/96 for .d.ts (ratio ~48)
 	// vs est_words = len, est_lists = len/40 for .ts/.tsx (ratio ~40).
 	// Require initial_words > 768 so <=768B .ts files (where est_lists=16 gives
@@ -128,17 +135,15 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 		&mem.NodeId(mem.alloc_noscan_raw(uint(cap_nodes) * uint(sizeof(mem.NodeId))))
 	}
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
-	return AstTree{
-		pool:            mem.new_node_slab_pool(cap_words)
-		list_metas:      wrap_noscan_metas(metas_ptr, 2, cap_metas)
-		list_nodes:      wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
-		texts:           []string{}
-		atoms:           eff_atoms
-		next_id:         1
-		frozen:          false
-		unmanaged_lists: true
-		init_text_cap:   clamped_t
-	}
+	t.pool = mem.new_node_slab_pool(cap_words)
+	t.list_metas = wrap_noscan_metas(metas_ptr, 2, cap_metas)
+	t.list_nodes = wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
+	t.texts = []string{}
+	t.atoms = eff_atoms
+	t.next_id = 1
+	t.frozen = false
+	t.unmanaged_lists = true
+	t.init_text_cap = clamped_t
 }
 
 pub fn (mut t AstTree) freeze() {

@@ -166,57 +166,63 @@ pub fn (mut sf SourceFileData) free_tree_only() {
 	}
 }
 
-// free releases all unmanaged AST slabs and V-managed per-file buffers owned by SourceFileData.
-pub fn (mut sf SourceFileData) free() {
+// free_post_check_leaf releases the AstTree slabs, optional heap source text, and parse/directive arrays
+// for a checked leaf external module, while preserving line_starts/line_map/file_name for diagnostics.
+// Safe to call prior to SourceFileData.free().
+pub fn (mut sf SourceFileData) free_post_check_leaf(clear_text bool) {
 	sf.free_tree_only()
 	unsafe {
-		ls_ptr := sf.line_starts.data
-		lm_ptr := sf.line_map.line_starts.data
-		if sf.line_starts.cap > 0 && !isnil(ls_ptr) {
-			sf.line_starts.free()
-		}
-		if sf.line_map.line_starts.cap > 0 && !isnil(lm_ptr) && lm_ptr != ls_ptr {
-			sf.line_map.line_starts.free()
-		}
-		sf.line_map.line_starts = []
 		if sf.identifiers.cap > 0 {
 			sf.identifiers.free()
+			sf.identifiers = []mem.AtomId{}
 		}
 		if sf.imports.cap > 0 {
 			sf.imports.free()
+			sf.imports = []mem.NodeId{}
 		}
 		if sf.module_augmentations.cap > 0 {
 			sf.module_augmentations.free()
+			sf.module_augmentations = []mem.NodeId{}
 		}
 		if sf.parse_diagnostics.cap > 0 {
 			sf.parse_diagnostics.free()
+			sf.parse_diagnostics = []diag.Diagnostic{}
 		}
 		if sf.js_diagnostics.cap > 0 {
 			sf.js_diagnostics.free()
+			sf.js_diagnostics = []diag.Diagnostic{}
 		}
 		if sf.jsdoc_diagnostics.cap > 0 {
 			sf.jsdoc_diagnostics.free()
+			sf.jsdoc_diagnostics = []diag.Diagnostic{}
 		}
 		if sf.referenced_files.cap > 0 {
 			sf.referenced_files.free()
+			sf.referenced_files = []FileReference{}
 		}
 		if sf.type_reference_directives.cap > 0 {
 			sf.type_reference_directives.free()
+			sf.type_reference_directives = []FileReference{}
 		}
 		if sf.lib_directives.cap > 0 {
 			sf.lib_directives.free()
+			sf.lib_directives = []FileReference{}
 		}
 		if sf.amd_dependencies.cap > 0 {
 			sf.amd_dependencies.free()
+			sf.amd_dependencies = []string{}
 		}
 		if sf.ambient_module_names.cap > 0 {
 			sf.ambient_module_names.free()
+			sf.ambient_module_names = []string{}
 		}
 		if sf.comment_directives.cap > 0 {
 			sf.comment_directives.free()
+			sf.comment_directives = []CommentDirective{}
 		}
 		if sf.pragmas.cap > 0 {
 			sf.pragmas.free()
+			sf.pragmas = []Pragma{}
 		}
 		if sf.jsdoc_cache.len > 0 {
 			for _, v in sf.jsdoc_cache {
@@ -227,6 +233,94 @@ pub fn (mut sf SourceFileData) free() {
 		}
 		if !isnil(sf.jsdoc_cache.data) && sf.jsdoc_cache.data != empty_jsdoc_cache.data {
 			sf.jsdoc_cache.free()
+			sf.jsdoc_cache = empty_jsdoc_cache
+		}
+		if sf.text_len_cached == 0 && sf.text.len > 0 {
+			sf.text_len_cached = u32(sf.text.len)
+		}
+		if clear_text && sf.text.len > 0 && !sf.file_name.contains('__kestrel_builtin_lib__') {
+			sf.text.free()
+			sf.text = ''
+		}
+	}
+}
+
+// free releases all unmanaged AST slabs and V-managed per-file buffers owned by SourceFileData.
+pub fn (mut sf SourceFileData) free() {
+	sf.free_tree_only()
+	unsafe {
+		ls_ptr := sf.line_starts.data
+		lm_ptr := sf.line_map.line_starts.data
+		if sf.line_starts.cap > 0 && !isnil(ls_ptr) {
+			sf.line_starts.free()
+		}
+		sf.line_starts = []
+		if sf.line_map.line_starts.cap > 0 && !isnil(lm_ptr) && lm_ptr != ls_ptr {
+			sf.line_map.line_starts.free()
+		}
+		sf.line_map.line_starts = []
+		if sf.identifiers.cap > 0 {
+			sf.identifiers.free()
+			sf.identifiers = []mem.AtomId{}
+		}
+		if sf.imports.cap > 0 {
+			sf.imports.free()
+			sf.imports = []mem.NodeId{}
+		}
+		if sf.module_augmentations.cap > 0 {
+			sf.module_augmentations.free()
+			sf.module_augmentations = []mem.NodeId{}
+		}
+		if sf.parse_diagnostics.cap > 0 {
+			sf.parse_diagnostics.free()
+			sf.parse_diagnostics = []diag.Diagnostic{}
+		}
+		if sf.js_diagnostics.cap > 0 {
+			sf.js_diagnostics.free()
+			sf.js_diagnostics = []diag.Diagnostic{}
+		}
+		if sf.jsdoc_diagnostics.cap > 0 {
+			sf.jsdoc_diagnostics.free()
+			sf.jsdoc_diagnostics = []diag.Diagnostic{}
+		}
+		if sf.referenced_files.cap > 0 {
+			sf.referenced_files.free()
+			sf.referenced_files = []FileReference{}
+		}
+		if sf.type_reference_directives.cap > 0 {
+			sf.type_reference_directives.free()
+			sf.type_reference_directives = []FileReference{}
+		}
+		if sf.lib_directives.cap > 0 {
+			sf.lib_directives.free()
+			sf.lib_directives = []FileReference{}
+		}
+		if sf.amd_dependencies.cap > 0 {
+			sf.amd_dependencies.free()
+			sf.amd_dependencies = []string{}
+		}
+		if sf.ambient_module_names.cap > 0 {
+			sf.ambient_module_names.free()
+			sf.ambient_module_names = []string{}
+		}
+		if sf.comment_directives.cap > 0 {
+			sf.comment_directives.free()
+			sf.comment_directives = []CommentDirective{}
+		}
+		if sf.pragmas.cap > 0 {
+			sf.pragmas.free()
+			sf.pragmas = []Pragma{}
+		}
+		if sf.jsdoc_cache.len > 0 {
+			for _, v in sf.jsdoc_cache {
+				if v.cap > 0 && !isnil(v.data) {
+					v.free()
+				}
+			}
+		}
+		if !isnil(sf.jsdoc_cache.data) && sf.jsdoc_cache.data != empty_jsdoc_cache.data {
+			sf.jsdoc_cache.free()
+			sf.jsdoc_cache = empty_jsdoc_cache
 		}
 	}
 }
