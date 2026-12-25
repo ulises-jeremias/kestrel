@@ -447,9 +447,8 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 			if init != mem.nil_node_id {
 				mut ctx_ty := mem.nil_type_id
 				if expected_props != mem.nil_type_id && (c.store.flags(expected_props) & tf_any) == 0 {
-					if p := c.get_property_of_type(expected_props, atom) {
-						ctx_ty = p.prop_type
-					}
+					ctx_ty = c.get_type_of_property_of_contextual_type_atom(expected_props,
+						atom)
 				}
 				if c.sf.kind(init) == .jsx_expression {
 					expr := c.sf.tree.expression_of(init)
