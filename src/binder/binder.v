@@ -626,6 +626,7 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 		name_atom = b.cached.computed
 	} else if is_default_export && parent != mem.nil_symbol_id {
 		name_atom = b.cached.default_sym
+		b.bound.lazy_init_mask |= bf_has_default_export
 	} else {
 		name_atom = b.get_declaration_name_atom(node)
 	}
@@ -1283,8 +1284,11 @@ fn get_container_flags_with_kind(sf &ast.SourceFileData, node mem.NodeId, k ast.
 	return f
 }
 
-fn build_passthrough_kinds_table() []bool {
-	mut tbl := []bool{len: ast.syntax_kind_count, init: false}
+const bkf_passthrough_always = u8(1) << 0
+const bkf_passthrough_skip_flow = u8(1) << 1
+
+fn build_passthrough_kinds_table() []u8 {
+	mut tbl := []u8{len: ast.syntax_kind_count, init: u8(0)}
 	passthrough := [
 		ast.SyntaxKind.type_reference,
 		.union_type,
@@ -1328,58 +1332,138 @@ fn build_passthrough_kinds_table() []bool {
 		.computed_property_name,
 	]
 	for k in passthrough {
-		tbl[int(k)] = true
+		tbl[int(k)] |= bkf_passthrough_always
+	}
+	skip_flow_passthrough := [
+		ast.SyntaxKind.variable_statement,
+		.expression_statement,
+		.empty_statement,
+		.missing_declaration,
+		.semicolon_class_element,
+		.qualified_name,
+		.meta_property,
+		.property_access_expression,
+		.element_access_expression,
+		.non_null_expression,
+		.conditional_expression,
+		.new_expression,
+		.array_literal_expression,
+		.spread_element,
+		.template_expression,
+		.tagged_template_expression,
+		.decorator,
+	]
+	for k in skip_flow_passthrough {
+		tbl[int(k)] |= bkf_passthrough_skip_flow
 	}
 	return tbl
 }
 
-const bind_passthrough_by_kind = build_passthrough_kinds_table()
+const bind_kind_flags = build_passthrough_kinds_table()
 
 @[direct_array_access]
 fn (mut b Binder) bind(node mem.NodeId) {
 	if _unlikely_(node == mem.nil_node_id) {
 		return
 	}
+	w0 := b.sf.tree.pool.words[node]
+	k := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
+	fl := b.sf.tree.pool.words[int(node) + 1]
+	if u16(k) <= u16(ast.kind_last_token) {
+		b.bind_token(node, k, fl)
+		return
+	}
+	b.bind_non_token(node, k, fl, u8((w0 >> 16) & 0xff))
+}
 
-	fl := b.sf.tree.flags(node)
+@[direct_array_access; inline]
+fn (mut b Binder) bind_child(child mem.NodeId) {
+	if _unlikely_(child == mem.nil_node_id) {
+		return
+	}
+	w0 := b.sf.tree.pool.words[child]
+	ck := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
+	fl := b.sf.tree.pool.words[int(child) + 1]
+	if u16(ck) <= u16(ast.kind_last_token) {
+		if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
+			b.bind_jsdoc_for_node(child)
+		}
+		if ck == .identifier {
+			if !b.skip_flow && _likely_(b.current_flow != mem.nil_flow_id) {
+				b.bound.set_flow(child, b.current_flow)
+			}
+			if _likely_(b.sf.parse_diagnostics.len == 0)
+				&& (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
+				b.check_contextual_identifier(child)
+			}
+		} else if _unlikely_(ck == .this_keyword || ck == .super_keyword) {
+			if ck == .this_keyword {
+				b.seen_this_keyword = true
+			}
+			if !b.skip_flow && b.current_flow != mem.nil_flow_id {
+				b.bound.set_flow(child, b.current_flow)
+			}
+		} else if _unlikely_(ck == .private_identifier) {
+			b.check_private_identifier(child)
+		}
+		if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
+			b.add_node_flags(child, ast.nf_this_node_or_any_sub_nodes_has_error)
+			b.seen_parse_error = true
+		}
+		return
+	}
+	b.bind_non_token(child, ck, fl, u8((w0 >> 16) & 0xff))
+}
+
+@[inline]
+fn (mut b Binder) bind_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags) {
+	if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
+		b.bind_jsdoc_for_node(node)
+	}
+	if k == .identifier {
+		if !b.skip_flow && _likely_(b.current_flow != mem.nil_flow_id) {
+			b.bound.set_flow(node, b.current_flow)
+		}
+		if _likely_(b.sf.parse_diagnostics.len == 0)
+			&& (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
+			b.check_contextual_identifier(node)
+		}
+	} else if _unlikely_(k == .this_keyword || k == .super_keyword) {
+		if k == .this_keyword {
+			b.seen_this_keyword = true
+		}
+		if !b.skip_flow && b.current_flow != mem.nil_flow_id {
+			b.bound.set_flow(node, b.current_flow)
+		}
+	} else if _unlikely_(k == .private_identifier) {
+		b.check_private_identifier(node)
+	}
+	if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
+		b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
+		b.seen_parse_error = true
+	}
+}
+
+@[direct_array_access]
+fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags, cls u8) {
 	// Bind preceding JSDoc tags (including @typedef/@callback/@import/@throws) before binding host node.
 	if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
 		b.bind_jsdoc_for_node(node)
 	}
 
-	k := b.sf.kind(node)
-	if u16(k) <= u16(ast.kind_last_token) {
-		if k == .identifier {
-			if !b.skip_flow && _likely_(b.current_flow != mem.nil_flow_id) {
-				b.bound.set_flow(node, b.current_flow)
-			}
-			if _likely_(b.sf.parse_diagnostics.len == 0)
-				&& (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
-				b.check_contextual_identifier(node)
-			}
-		} else if k == .this_keyword || k == .super_keyword {
-			if k == .this_keyword {
-				b.seen_this_keyword = true
-			}
-			if !b.skip_flow && b.current_flow != mem.nil_flow_id {
-				b.bound.set_flow(node, b.current_flow)
-			}
-		} else if k == .private_identifier {
-			b.check_private_identifier(node)
-		}
-		if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
-			b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
-			b.seen_parse_error = true
-		}
-		return
-	}
 	kidx := int(k)
-	if _likely_(kidx >= 0 && kidx < bind_passthrough_by_kind.len) && bind_passthrough_by_kind[kidx] {
+	pass_mask := if b.skip_flow {
+		bkf_passthrough_always | bkf_passthrough_skip_flow
+	} else {
+		bkf_passthrough_always
+	}
+	if _likely_(kidx >= 0 && kidx < bind_kind_flags.len)
+		&& (bind_kind_flags[kidx] & pass_mask) != 0 {
 		mut this_err := (fl & ast.nf_this_node_has_error) != 0
 		saved_err := b.seen_parse_error
 		b.seen_parse_error = false
-		b.bind_each_child(node)
-		if b.seen_parse_error {
+		b.bind_each_child_cls(node, cls)
+		if _unlikely_(b.seen_parse_error) {
 			this_err = true
 		}
 		if _unlikely_(this_err) {
@@ -2978,17 +3062,23 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 	b.in_assignment_pattern = save_in_assign
 }
 
-@[direct_array_access]
+@[direct_array_access; inline]
 fn (mut b Binder) bind_each_child(node mem.NodeId) {
 	if node == mem.nil_node_id {
 		return
 	}
-	cls := b.sf.tree.class(node)
+	b.bind_each_child_cls(node, b.sf.tree.class(node))
+}
+
+@[direct_array_access]
+fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	mut walk := ast.class_walk[cls]
+	words := unsafe { &u32(b.sf.tree.pool.words.data) }
+	base := int(node) + mem.node_header_words
 	mut slot_idx := 0
 	for walk != 0 {
 		code := u8(walk & 0xf)
-		val := b.sf.tree.slot(node, slot_idx)
+		val := unsafe { words[base + slot_idx] }
 		if val != 0 {
 			if ((u32(1) << code) & walk_list_mask) != 0 {
 				list_id := mem.NodeListId(val)
@@ -2999,7 +3089,7 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 					for i in start .. end {
 						child := b.sf.tree.list_nodes[i]
 						if child != mem.nil_node_id {
-							b.bind(child)
+							b.bind_child(child)
 						}
 					}
 				}
@@ -3011,19 +3101,25 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 					end := start + int(meta.len)
 					for i in start .. end {
 						child := b.sf.tree.list_nodes[i]
-						if child != mem.nil_node_id && (b.sf.kind(child) == .decorator
-							|| (b.sf.tree.flags(child) & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
-							b.bind(child)
+						if child != mem.nil_node_id {
+							cw0 := unsafe { words[child] }
+							ck := unsafe { ast.SyntaxKind(u16(cw0 & 0xffff)) }
+							cfl := unsafe { words[int(child) + 1] }
+							if ck == .decorator
+								|| (cfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0 {
+								b.bind_child(child)
+							}
 						}
 					}
 				}
 			} else if code == ast.walk_token {
 				tok := mem.NodeId(val)
-				if (b.sf.tree.flags(tok) & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0 {
-					b.bind(tok)
+				tfl := unsafe { words[int(tok) + 1] }
+				if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
+					b.bind_child(tok)
 				}
 			} else if code != ast.walk_stop {
-				b.bind(mem.NodeId(val))
+				b.bind_child(mem.NodeId(val))
 			}
 		}
 		walk >>= 4
@@ -3031,6 +3127,7 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 	}
 }
 
+@[direct_array_access]
 fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
 	if list_id <= mem.empty_node_list_id {
 		return
@@ -3041,11 +3138,12 @@ fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
 	for i in start .. end {
 		child := b.sf.tree.list_nodes[i]
 		if child != mem.nil_node_id {
-			b.bind(child)
+			b.bind_child(child)
 		}
 	}
 }
 
+@[direct_array_access]
 fn (mut b Binder) bind_each_statement_functions_first(statements mem.NodeListId) {
 	if statements <= mem.empty_node_list_id {
 		return
@@ -3056,13 +3154,13 @@ fn (mut b Binder) bind_each_statement_functions_first(statements mem.NodeListId)
 	for i in start .. end {
 		n := b.sf.tree.list_nodes[i]
 		if n != mem.nil_node_id && b.sf.kind(n) == .function_declaration {
-			b.bind(n)
+			b.bind_child(n)
 		}
 	}
 	for i in start .. end {
 		n := b.sf.tree.list_nodes[i]
 		if n != mem.nil_node_id && b.sf.kind(n) != .function_declaration {
-			b.bind(n)
+			b.bind_child(n)
 		}
 	}
 }

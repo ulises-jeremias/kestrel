@@ -757,3 +757,65 @@ namespace Instantiated {
 	sf_mut.free()
 	pre_atoms.free()
 }
+
+fn test_wave16b_compact_nameresolver_shrink_and_dts_passthrough() {
+	// NameResolver must NOT carry the ~1.2KB mod.CompilerOptions struct by value
+	assert sizeof(binder.NameResolver) <= 48
+
+	// UnmanagedMapU32.shrink_to_fit() shrinks oversized maps while preserving entries
+	mut um := binder.new_unmanaged_map_u32(128)
+	um.set(0, 99)
+	um.set(42, 77)
+	um.shrink_to_fit()
+	assert um.get_or_zero(0) == 99
+	assert um.get_or_zero(42) == 77
+	um.free()
+
+	// File without export default leaves bf_has_default_export unset
+	no_def_src := 'export const a: number = 1;\nexport function f(): typeof a { return a; }'
+	sf_nd := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'no_default.ts'
+		path:      '/no_default.ts'
+	}, no_def_src, .ts)
+	mut bf_nd := binder.bind_source_file(&sf_nd, mod.CompilerOptions{})
+	assert (bf_nd.lazy_init_mask & binder.bf_has_default_export) == 0
+	nr_nd := binder.new_name_resolver(&bf_nd, mod.CompilerOptions{}, binder.nil_symbol_table_id)
+	assert nr_nd.resolve(sf_nd.root, 'a', binder.sym_variable) != mem.nil_symbol_id
+	bf_nd.free()
+	mut sf_nd_mut := sf_nd
+	sf_nd_mut.free()
+
+	// File with export default sets bf_has_default_export and resolves default name cleanly
+	def_src := 'export default interface Foo { x: number; }\nexport type Bar = Foo;'
+	sf_d := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'with_default.ts'
+		path:      '/with_default.ts'
+	}, def_src, .ts)
+	mut bf_d := binder.bind_source_file(&sf_d, mod.CompilerOptions{})
+	assert (bf_d.lazy_init_mask & binder.bf_has_default_export) != 0
+	nr_d := binder.new_name_resolver(&bf_d, mod.CompilerOptions{}, binder.nil_symbol_table_id)
+	assert nr_d.resolve(sf_d.root, 'Foo', binder.sym_interface) != mem.nil_symbol_id
+	bf_d.free()
+	mut sf_d_mut := sf_d
+	sf_d_mut.free()
+
+	// .d.ts passthrough fast-path preserves variable/qualified/this bindings with 0 flows
+	dts_src := '
+export declare namespace Ns { export type Inner = string; }
+export declare const refVal: Ns.Inner;
+export declare interface WithThis { clone(): this; }
+'
+	sf_dts := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'passthrough.d.ts'
+		path:      '/passthrough.d.ts'
+	}, dts_src, .ts)
+	mut bf_dts := binder.bind_source_file(&sf_dts, mod.CompilerOptions{})
+	assert bf_dts.flow_count == 0
+	assert bf_dts.flows.nodes.len == 0
+	ns_sym := bf_dts.lookup_local(sf_dts.root, 'Ns')
+	assert ns_sym != mem.nil_symbol_id
+	assert bf_dts.lookup_local(sf_dts.root, 'refVal') != mem.nil_symbol_id
+	bf_dts.free()
+	mut sf_dts_mut := sf_dts
+	sf_dts_mut.free()
+}

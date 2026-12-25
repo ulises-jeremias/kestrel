@@ -11,14 +11,15 @@ import module as mod
 pub struct NameResolver {
 pub:
 	bound        &BoundFile = unsafe { nil }
-	options      mod.CompilerOptions
 	globals      SymbolTableId
 	default_atom mem.AtomId
 	global_atom  mem.AtomId
 	const_atom   mem.AtomId
 }
 
+@[inline]
 pub fn new_name_resolver(bound &BoundFile, options mod.CompilerOptions, globals SymbolTableId) NameResolver {
+	_ = options
 	mut def_a := mem.empty_atom_id
 	mut glob_a := mem.empty_atom_id
 	mut const_a := mem.empty_atom_id
@@ -36,7 +37,6 @@ pub fn new_name_resolver(bound &BoundFile, options mod.CompilerOptions, globals 
 	}
 	return NameResolver{
 		bound:        unsafe { bound }
-		options:      options
 		globals:      globals
 		default_atom: def_a
 		global_atom:  glob_a
@@ -143,13 +143,16 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		return mem.nil_symbol_id
 	}
 	sf := r.bound.sf
+	words := unsafe { &u32(sf.tree.pool.words.data) }
 	default_atom := r.default_atom
 	const_atom := r.const_atom
+	check_default := (r.bound.lazy_init_mask & bf_atoms_cached) == 0
+		|| (r.bound.lazy_init_mask & bf_has_default_export) != 0
 	mut location := location_in
 	mut last_location := mem.nil_node_id
 
 	for location != mem.nil_node_id {
-		lk := sf.kind(location)
+		lk := unsafe { ast.SyntaxKind(u16(words[location] & 0xffff)) }
 		kidx := int(lk)
 		kflags := if _likely_(kidx >= 0 && kidx < nr_scope_flags_by_kind.len) {
 			nr_scope_flags_by_kind[kidx]
@@ -158,7 +161,7 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		}
 		if kflags == 0 {
 			last_location = location
-			location = sf.tree.parent(location)
+			location = unsafe { mem.NodeId(words[location + 2]) }
 			continue
 		}
 		if _unlikely_(lk == .as_expression) {
@@ -167,13 +170,13 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 				return mem.nil_symbol_id
 			}
 			last_location = location
-			location = sf.tree.parent(location)
+			location = unsafe { mem.NodeId(words[location + 2]) }
 			continue
 		}
 		if (lk == .module_declaration || lk == .enum_declaration)
 			&& last_location != mem.nil_node_id && fast_name_of(sf, location) == last_location {
 			last_location = location
-			location = sf.tree.parent(location)
+			location = unsafe { mem.NodeId(words[location + 2]) }
 			continue
 		}
 
@@ -194,9 +197,8 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 							if (kflags & nr_kind_is_func_like) != 0
 								&& last_location != mem.nil_node_id
 								&& last_location != fast_body_of(sf, location) {
-								if (meaning & sym.flags & sym_type) != 0
-									&& sf.kind(last_location) != .jsdoc {
-									lpk := sf.kind(last_location)
+								lpk := unsafe { ast.SyntaxKind(u16(words[last_location] & 0xffff)) }
+								if (meaning & sym.flags & sym_type) != 0 && lpk != .jsdoc {
 									use_res = (sym.flags & sym_type_parameter) != 0
 										&& (last_location == fast_type_of(sf, location)
 											|| lpk == .parameter || lpk == .type_parameter
@@ -205,7 +207,6 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 								}
 								if (meaning & sym.flags & sym_variable) != 0 {
 									if (sym.flags & sym_function_scoped_variable) != 0 {
-										lpk := sf.kind(last_location)
 										use_res = lpk == .parameter
 											|| (last_location == fast_type_of(sf, location)
 												&& is_part_of_parameter_declaration(sf,
@@ -235,17 +236,19 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 							mod_exports := r.bound.symbols.get(mod_sym).exports
 							if mod_exports != nil_symbol_table_id {
 								if name_atom != default_atom {
-									res := r.lookup_in_table_atom(mod_exports, name_atom,
-										meaning & sym_module_member)
+									res := r.bound.symbol_tables.get(mod_exports, name_atom)
 									if res != mem.nil_symbol_id {
-										if !(lk == .source_file
-											&& r.bound.common_js_module_indicator != mem.nil_node_id
-											&& (r.bound.symbols.get(res).flags & sym_type) == 0) {
-											return res
+										sym_flags := r.bound.symbols.get(res).flags
+										if (sym_flags & meaning & sym_module_member) != 0 {
+											if !(lk == .source_file
+												&& r.bound.common_js_module_indicator != mem.nil_node_id
+												&& (sym_flags & sym_type) == 0) {
+												return res
+											}
 										}
 									}
 								}
-								if default_atom != mem.empty_atom_id {
+								if check_default && default_atom != mem.empty_atom_id {
 									def_sym := r.bound.symbol_tables.get(mod_exports,
 										default_atom)
 									if def_sym != mem.nil_symbol_id
@@ -323,10 +326,10 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		}
 
 		last_location = location
-		location = sf.tree.parent(location)
+		location = unsafe { mem.NodeId(words[location + 2]) }
 	}
 
-	if r.globals != nil_symbol_table_id {
+	if _unlikely_(r.globals != nil_symbol_table_id) {
 		return r.lookup_in_table_atom(r.globals, name_atom, meaning | sym_global_lookup)
 	}
 	return mem.nil_symbol_id

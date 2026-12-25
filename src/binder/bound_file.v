@@ -66,6 +66,7 @@ pub const bf_map_jsdoc_throws = u16(1) << 7
 pub const bf_map_symbol = u16(1) << 8
 pub const bf_map_locals = u16(1) << 9
 pub const bf_map_flow = u16(1) << 10
+pub const bf_has_default_export = u16(1) << 13
 pub const bf_atoms_cached = u16(1) << 14
 pub const bf_lazy_sentinel = u16(1) << 15
 
@@ -629,6 +630,10 @@ pub fn (mut b BoundFile) freeze() {
 	b.flows.freeze()
 	b.symbols.freeze()
 	b.symbol_tables.freeze()
+	if b.use_unmanaged_maps {
+		b.u_sym.shrink_to_fit()
+		b.u_flow.shrink_to_fit()
+	}
 }
 
 // free_flows releases flow-graph slabs and node->flow maps (e.g. for .d.ts cleanup

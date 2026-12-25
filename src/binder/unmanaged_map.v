@@ -262,6 +262,24 @@ pub fn (m &UnmanagedMapU32) count() int {
 	return int(m.len)
 }
 
+pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
+	if m.slots == unsafe { nil } {
+		return
+	}
+	cur_cap := int(m.mask) + 1
+	if cur_cap <= 16 || int(m.len) * 4 >= cur_cap {
+		return
+	}
+	mut new_cap := cur_cap
+	target := if int(m.len) <= 8 { 16 } else { int(m.len) * 2 }
+	for new_cap > 16 && (new_cap >> 1) >= target {
+		new_cap >>= 1
+	}
+	if new_cap < cur_cap {
+		m.rehash(new_cap)
+	}
+}
+
 @[inline]
 pub fn (mut m UnmanagedMapU32) free() {
 	if m.slots != unsafe { nil } {
