@@ -237,3 +237,88 @@ fn test_unicode_identifier_tables() {
 	assert is_identifier_text('foo_1$α', .standard)
 	assert !is_identifier_text('1abc', .standard)
 }
+
+fn test_wave14_simd_edge_boundaries() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+	}
+
+	// 1. Short -> long ASCII identifiers across 0..64 byte boundaries + indentation lengths 0..64B
+	for n in 1 .. 65 {
+		ident := 'a'.repeat(n)
+		ws := if n % 2 == 0 { ' '.repeat(n) } else { '\t '.repeat((n + 1) / 2) }
+		src := '${ws}${ident} = 1'
+		mut s := new_scanner(src, .standard, .es_next, atoms)
+		assert s.is_ascii_only()
+		assert s.scan() == .identifier
+		assert s.token_value() == ident
+		assert s.scan() == .equals_token
+		assert s.scan() == .numeric_literal
+		assert s.scan() == .end_of_file
+		s.free()
+	}
+
+	// 2. Strings and templates across 0..64B boundaries (with escapes, \r\n, raw $, and ${...})
+	for n in 0 .. 65 {
+		body := 'x'.repeat(n)
+		str_src := '"${body}" \'${body}\\n!\' `${body}$foo` `${body}\r\n\${1}`'
+		mut s := new_scanner(str_src, .standard, .es_next, atoms)
+		assert s.is_ascii_only()
+		assert s.scan() == .string_literal
+		assert s.token_value() == body
+		assert s.scan() == .string_literal
+		assert s.token_value() == '${body}\n!'
+		assert s.scan() == .no_substitution_template_literal
+		assert s.token_value() == '${body}$foo'
+		assert s.scan() == .template_head
+		assert s.token_value() == '${body}\n'
+		assert s.scan() == .numeric_literal
+		assert s.scan() == .close_brace_token
+		assert s.re_scan_template_token(true) == .template_tail
+		s.free()
+	}
+
+	// 3. Single-line & multi-line comments with false 0xE2 UTF-8 bytes ('→', '’'), U+2028/U+2029, \r\n, @ts-expect-error, and @deprecated
+	u2028 := '\u2028'
+	u2029 := '\u2029'
+	comment_src := '// @ts-expect-error → arrow before line terminator${u2028}a\r\n/* → same line */ b\n/** → line1${u2029} * @deprecated\n */ c'
+	mut sc := new_scanner(comment_src, .standard, .es_next, atoms)
+	assert !sc.is_ascii_only()
+	assert sc.scan() == .identifier
+	assert sc.token_value() == 'a'
+	assert sc.has_preceding_line_break()
+	assert sc.state.comment_directives.len == 1
+	assert sc.state.comment_directives[0].kind == .expect_error
+
+	assert sc.scan() == .identifier
+	assert sc.token_value() == 'b'
+	assert sc.has_preceding_line_break()
+
+	assert sc.scan() == .identifier
+	assert sc.token_value() == 'c'
+	assert sc.has_preceding_line_break()
+	assert sc.has_preceding_jsdoc_comment()
+	assert (sc.token_flags() & ast.tok_preceding_jsdoc_with_deprecated) != 0
+	sc.free()
+
+	mut ranges := []CommentRange{}
+	collect_leading_comment_ranges(comment_src, 0, mut ranges)
+	assert ranges.len == 1
+
+	// 4. JSX attribute >32B SIMD scan + bounded set_text window
+	long_attr := 'https://example.com/path/to/resource/0123456789abcdef'
+	jsx_src := '<Link href="${long_attr}" />'
+	mut sj := new_scanner(jsx_src, .jsx, .es_next, atoms)
+	assert sj.scan() == .less_than_token
+	assert sj.scan() == .identifier
+	assert sj.scan() == .identifier
+	assert sj.scan() == .equals_token
+	assert sj.scan_jsx_attribute_value() == .string_literal
+	assert sj.token_value() == long_attr
+	sj.set_text('abc → def', 0, 3)
+	assert sj.is_ascii_only()
+	assert sj.scan() == .identifier
+	assert sj.scan() == .end_of_file
+	sj.free()
+}

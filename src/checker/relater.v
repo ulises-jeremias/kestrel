@@ -20,7 +20,7 @@ pub struct RelationCache {
 pub:
 	shared bool
 pub mut:
-	local_map   mem.FlatMapU64[u8]
+	local_map   mem.SwissMapU64[u8]
 	shared_map  &FastSharedPairCache = unsafe { nil }
 	l1_slots    &RelL1Slot           = unsafe { nil }
 	l1_mask     u64
@@ -140,10 +140,11 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 		rc.shared_map.insert_or_get(k, u32(res))
 		return
 	}
-	if !rc.local_map.contains(k) {
+	prev_len := rc.local_map.count()
+	rc.local_map.set(k, u8(res))
+	if rc.local_map.count() > prev_len {
 		rc.entry_count++
 	}
-	rc.local_map.set(k, u8(res))
 }
 
 @[inline]

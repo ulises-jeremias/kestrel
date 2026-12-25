@@ -275,3 +275,157 @@ fn test_diagnostic_collection_sort_dedup_and_free() {
 	mut cat := load_locale_catalog('en', 'lib/loc') or { panic(err) }
 	cat.free()
 }
+
+fn scalar_line_map_ref(buf []u8) ([]i32, bool) {
+	mut starts := [i32(0)]
+	mut ascii := true
+	mut i := 0
+	n := buf.len
+	for i < n {
+		b := buf[i]
+		if b >= 0x80 {
+			ascii = false
+		}
+		if b == `\n` {
+			i++
+			starts << i32(i)
+		} else if b == `\r` {
+			if i + 1 < n && buf[i + 1] == `\n` {
+				i += 2
+			} else {
+				i++
+			}
+			starts << i32(i)
+		} else if b == 0xe2 && i + 2 < n && buf[i + 1] == 0x80
+			&& (buf[i + 2] == 0xa8 || buf[i + 2] == 0xa9) {
+			i += 3
+			starts << i32(i)
+		} else {
+			i++
+		}
+	}
+	return starts, ascii
+}
+
+fn assert_line_map_matches_scalar(buf []u8) {
+	mut lm := new_line_map_bytes(buf)
+	defer {
+		lm.free()
+	}
+	exp_starts, exp_ascii := scalar_line_map_ref(buf)
+	assert lm.line_starts == exp_starts
+	assert lm.is_ascii == exp_ascii
+
+	if buf.len > 0 {
+		s := buf.bytestr()
+		mut lms := new_line_map(s)
+		defer {
+			lms.free()
+		}
+		assert lms.line_starts == exp_starts
+		assert lms.is_ascii == exp_ascii
+	}
+}
+
+fn test_line_map_simd_parity_exhaustive() {
+	// 1. Lengths 0..128 across ASCII LF, CRLF, CR, non-ASCII UTF-8, and mixed terminators
+	for len in 0 .. 129 {
+		mut lf := []u8{len: len, init: `a`}
+		for j := 3; j < len; j += 7 {
+			lf[j] = `\n`
+		}
+		assert_line_map_matches_scalar(lf)
+
+		mut crlf := []u8{len: len, init: `x`}
+		for j := 2; j + 1 < len; j += 9 {
+			crlf[j] = `\r`
+			crlf[j + 1] = `\n`
+		}
+		if len > 0 && (len % 5) == 0 {
+			crlf[len - 1] = `\r`
+		}
+		assert_line_map_matches_scalar(crlf)
+
+		mut non_ascii := []u8{len: len, init: `z`}
+		if len > 0 {
+			non_ascii[len - 1] = 0xc3 // non-ASCII in every possible position including tail
+		}
+		assert_line_map_matches_scalar(non_ascii)
+	}
+
+	// 2. Unaligned slice offsets 0..15 with mixed LF/CR/CRLF/U+2028/U+2029/em-dash/invalid 0xe2
+	mut mixed := []u8{}
+	mixed << '0123456789abcdef\n'.bytes()
+	mixed << 'line_cr\rnext\r\n'.bytes()
+	mixed << 'sep_ls'.bytes()
+	mixed << [u8(0xe2), 0x80, 0xa8]
+	mixed << 'sep_ps'.bytes()
+	mixed << [u8(0xe2), 0x80, 0xa9]
+	mixed << 'emdash'.bytes()
+	mixed << [u8(0xe2), 0x80, 0x94]
+	mixed << 'bad_e2'.bytes()
+	mixed << [u8(0xe2), 0xe2, 0x80, 0xa8, 0xe2, 0x80]
+	mixed << 'tail\r\nend'.bytes()
+	for off in 0 .. 16 {
+		assert_line_map_matches_scalar(mixed[off..])
+	}
+
+	// 3. CRLF, CR-CR-LF, and U+2028/U+2029 placed at EVERY position across 0..68 (covering 16B & 32B boundaries)
+	for pos in 0 .. 68 {
+		mut b_crlf := []u8{len: 80, init: `A`}
+		b_crlf[pos] = `\r`
+		b_crlf[pos + 1] = `\n`
+		assert_line_map_matches_scalar(b_crlf)
+
+		// Verify exact truncation right after \r at boundary
+		assert_line_map_matches_scalar(b_crlf[..pos + 1])
+		assert_line_map_matches_scalar(b_crlf[..pos + 2])
+
+		mut b_rcrlf := []u8{len: 80, init: `B`}
+		b_rcrlf[pos] = `\r`
+		b_rcrlf[pos + 1] = `\r`
+		b_rcrlf[pos + 2] = `\n`
+		assert_line_map_matches_scalar(b_rcrlf)
+
+		mut b_ls := []u8{len: 80, init: `C`}
+		b_ls[pos] = 0xe2
+		b_ls[pos + 1] = 0x80
+		b_ls[pos + 2] = 0xa8
+		assert_line_map_matches_scalar(b_ls)
+		assert_line_map_matches_scalar(b_ls[..pos + 2]) // truncated 0xe2 0x80
+		assert_line_map_matches_scalar(b_ls[..pos + 3]) // ends right after U+2028
+
+		mut b_ps := []u8{len: 80, init: `D`}
+		b_ps[pos] = 0xe2
+		b_ps[pos + 1] = 0x80
+		b_ps[pos + 2] = 0xa9
+		if pos + 4 < 80 {
+			b_ps[pos + 3] = `\r`
+			b_ps[pos + 4] = `\n`
+		}
+		assert_line_map_matches_scalar(b_ps)
+
+		// Non-ASCII byte at single offset only (ensuring hi_acc never misses a chunk/tail)
+		mut b_hi := []u8{len: 80, init: `E`}
+		b_hi[pos] = 0x80
+		b_hi[15] = `\n`
+		b_hi[31] = `\n`
+		assert_line_map_matches_scalar(b_hi)
+	}
+
+	// 4. Large dense & sparse buffers (> 4KB)
+	mut dense := []u8{len: 4099}
+	for i in 0 .. dense.len {
+		dense[i] = if (i & 1) == 0 { u8(`a`) } else { `\n` }
+	}
+	assert_line_map_matches_scalar(dense)
+
+	mut sparse := []u8{len: 4103, init: ` `}
+	sparse[1000] = `\n`
+	sparse[2047] = `\r`
+	sparse[2048] = `\n`
+	sparse[4095] = 0xe2
+	sparse[4096] = 0x80
+	sparse[4097] = 0xa8
+	assert_line_map_matches_scalar(sparse)
+}

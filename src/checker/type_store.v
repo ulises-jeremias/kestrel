@@ -1,5 +1,6 @@
 module checker
 
+import math.bits as mbits
 import mem
 import scanner
 import sync
@@ -409,26 +410,31 @@ fn (mut c FastSharedPairCache) free() {
 	}
 }
 
+struct PropMapBuf {
+mut:
+	ptr &u8 = unsafe { nil }
+}
+
 pub struct TypeStore {
 pub:
 	shared bool
 pub mut:
-	atoms            &mem.AtomTable = unsafe { nil }
-	types            PageSlab[TypeData]
-	signatures       PageSlab[SignatureData]
-	type_lists       PageSlab[u32]
-	sig_lists        PageSlab[u32]
-	tuple_elems      PageSlab[TupleElementInfo]
-	sig_params       PageSlab[SignatureParam]
-	props            PageSlab[PropertyInfo]
-	prop_extras      PageSlab[PropWriteExtra]
-	prop_map_entries PageSlab[u32]
-	sig_predicates   PageSlab[TypePredicate]
-	indices          PageSlab[IndexInfo]
-	members          PageSlab[ResolvedMembers]
-	mappers          PageSlab[MapperData]
-	mapper_pairs     PageSlab[MapperPair]
-	alias_insts      PageSlab[AliasInstData]
+	atoms          &mem.AtomTable = unsafe { nil }
+	types          PageSlab[TypeData]
+	signatures     PageSlab[SignatureData]
+	type_lists     PageSlab[u32]
+	sig_lists      PageSlab[u32]
+	tuple_elems    PageSlab[TupleElementInfo]
+	sig_params     PageSlab[SignatureParam]
+	props          PageSlab[PropertyInfo]
+	prop_extras    PageSlab[PropWriteExtra]
+	prop_map_bufs  PageSlab[PropMapBuf]
+	sig_predicates PageSlab[TypePredicate]
+	indices        PageSlab[IndexInfo]
+	members        PageSlab[ResolvedMembers]
+	mappers        PageSlab[MapperData]
+	mapper_pairs   PageSlab[MapperPair]
+	alias_insts    PageSlab[AliasInstData]
 
 	// Canonical intrinsic TypeIds (allocated at store init, identical across workers)
 	any_type           mem.TypeId
@@ -459,30 +465,30 @@ pub mut:
 	shared_str_lit_map       &mem.SharedPairMap = unsafe { nil }
 	fresh_str_lit_map        mem.FlatMapU32
 	shared_fresh_str_lit_map &mem.SharedPairMap = unsafe { nil }
-	num_lit_map              mem.FlatMapU64[mem.TypeId]
+	num_lit_map              mem.SwissMapU64[mem.TypeId]
 	shared_num_lit_map       &mem.SharedPairMap = unsafe { nil }
-	fresh_num_lit_map        mem.FlatMapU64[mem.TypeId]
+	fresh_num_lit_map        mem.SwissMapU64[mem.TypeId]
 	shared_fresh_num_lit_map &mem.SharedPairMap = unsafe { nil }
-	bigint_lit_map           mem.FlatMapU64[mem.TypeId]
+	bigint_lit_map           mem.SwissMapU64[mem.TypeId]
 	shared_bigint_lit_map    &mem.SharedPairMap = unsafe { nil }
-	index_map                mem.FlatMapU64[mem.TypeId]
+	index_map                mem.SwissMapU64[mem.TypeId]
 	shared_index_map         &mem.SharedPairMap = unsafe { nil }
-	indexed_access_map       mem.FlatMapU64[mem.TypeId]
+	indexed_access_map       mem.SwissMapU64[mem.TypeId]
 	shared_indexed_access    &mem.SharedPairMap = unsafe { nil }
-	string_map_cache         mem.FlatMapU64[mem.TypeId]
+	string_map_cache         mem.SwissMapU64[mem.TypeId]
 	shared_string_map        &mem.SharedPairMap = unsafe { nil }
-	substitution_map         mem.FlatMapU64[mem.TypeId]
+	substitution_map         mem.SwissMapU64[mem.TypeId]
 	shared_substitution_map  &mem.SharedPairMap = unsafe { nil }
-	instantiated_map         mem.FlatMapU64[mem.TypeId]
+	instantiated_map         mem.SwissMapU64[mem.TypeId]
 	shared_type_ref_set      &mem.SharedHandleSet = unsafe { nil }
 	shared_single_tr_cache   &FastSharedPairCache = unsafe { nil }
 	shared_inst_cache        &FastSharedPairCache = unsafe { nil }
 	shared_sig_inst_cache    &FastSharedPairCache = unsafe { nil }
-	union_set                mem.FlatMapU64[mem.TypeId]
+	union_set                mem.SwissMapU64[mem.TypeId]
 	shared_union_set         &mem.SharedHandleSet = unsafe { nil }
-	intersection_set         mem.FlatMapU64[mem.TypeId]
+	intersection_set         mem.SwissMapU64[mem.TypeId]
 	shared_intersection_set  &mem.SharedHandleSet = unsafe { nil }
-	tuple_set                mem.FlatMapU64[mem.TypeId]
+	tuple_set                mem.SwissMapU64[mem.TypeId]
 	shared_tuple_set         &mem.SharedHandleSet = unsafe { nil }
 	members_ids              PageSlab[u64]
 	rm_plain_layouts         PageSlab[u64]
@@ -490,23 +496,23 @@ pub mut:
 	lazy_members             PageSlab[LazyMembers]
 	lazy_members_ids         PageSlab[u64]
 	lazy_prop_types          PageSlab[u64]
-	simple_mapper_map        mem.FlatMapU64[MapperId]
+	simple_mapper_map        mem.SwissMapU64[MapperId]
 	shared_simple_mapper     &mem.SharedPairMap = unsafe { nil }
-	merged_mapper_map        mem.FlatMapU64[MapperId]
+	merged_mapper_map        mem.SwissMapU64[MapperId]
 	shared_merged_mapper     &mem.SharedPairMap = unsafe { nil }
-	array_mapper_map         mem.FlatMapU64[MapperId]
+	array_mapper_map         mem.SwissMapU64[MapperId]
 	shared_array_mapper      &mem.SharedHandleSet = unsafe { nil }
-	alias_inst_map           mem.FlatMapU64[u32]
+	alias_inst_map           mem.SwissMapU64[u32]
 	shared_alias_inst_set    &mem.SharedHandleSet = unsafe { nil }
-	mapped_set               mem.FlatMapU64[mem.TypeId]
+	mapped_set               mem.SwissMapU64[mem.TypeId]
 	shared_mapped_set        &mem.SharedHandleSet = unsafe { nil }
 	shared_evaluated_mapped  &mem.SharedPairMap   = unsafe { nil }
 	shared_this_types        &mem.SharedPairMap   = unsafe { nil }
-	fn_type_by_sig           mem.FlatMapU64[mem.TypeId]
+	fn_type_by_sig           mem.SwissMapU64[mem.TypeId]
 	shared_fn_type_by_sig    &mem.SharedPairMap = unsafe { nil }
-	sig_pred_map             mem.FlatMapU64[u32]
+	sig_pred_map             mem.SwissMapU64[u32]
 	shared_sig_pred_map      &mem.SharedPairMap = unsafe { nil }
-	sig_mat_map              mem.FlatMapU64[mem.SignatureId]
+	sig_mat_map              mem.SwissMapU64[mem.SignatureId]
 	shared_sig_mat_map       &mem.SharedPairMap = unsafe { nil }
 	fn_types_by_sig          PageSlab[u64]
 	tp_var_bits              PageSlab[u64]
@@ -552,7 +558,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		sig_params:       new_page_slab[SignatureParam](shared)
 		props:            new_page_slab[PropertyInfo](shared)
 		prop_extras:      new_page_slab[PropWriteExtra](shared)
-		prop_map_entries: new_page_slab[u32](shared)
+		prop_map_bufs:    new_page_slab[PropMapBuf](shared)
 		sig_predicates:   new_page_slab[TypePredicate](shared)
 		indices:          new_page_slab[IndexInfo](shared)
 		members:          new_page_slab[ResolvedMembers](shared)
@@ -668,25 +674,25 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	} else {
 		st.str_lit_map = mem.new_flat_map_u32(64)
 		st.fresh_str_lit_map = mem.new_flat_map_u32(64)
-		st.num_lit_map = mem.new_flat_map_u64[mem.TypeId](64)
-		st.fresh_num_lit_map = mem.new_flat_map_u64[mem.TypeId](32)
-		st.bigint_lit_map = mem.new_flat_map_u64[mem.TypeId](16)
-		st.index_map = mem.new_flat_map_u64[mem.TypeId](64)
-		st.indexed_access_map = mem.new_flat_map_u64[mem.TypeId](64)
-		st.string_map_cache = mem.new_flat_map_u64[mem.TypeId](16)
-		st.substitution_map = mem.new_flat_map_u64[mem.TypeId](32)
-		st.instantiated_map = mem.new_flat_map_u64[mem.TypeId](1024)
-		st.union_set = mem.new_flat_map_u64[mem.TypeId](1024)
-		st.intersection_set = mem.new_flat_map_u64[mem.TypeId](256)
-		st.tuple_set = mem.new_flat_map_u64[mem.TypeId](128)
-		st.simple_mapper_map = mem.new_flat_map_u64[MapperId](128)
-		st.merged_mapper_map = mem.new_flat_map_u64[MapperId](128)
-		st.array_mapper_map = mem.new_flat_map_u64[MapperId](64)
-		st.alias_inst_map = mem.new_flat_map_u64[u32](128)
-		st.mapped_set = mem.new_flat_map_u64[mem.TypeId](128)
-		st.fn_type_by_sig = mem.new_flat_map_u64[mem.TypeId](512)
-		st.sig_pred_map = mem.new_flat_map_u64[u32](32)
-		st.sig_mat_map = mem.new_flat_map_u64[mem.SignatureId](32)
+		st.num_lit_map = mem.new_swiss_map_u64[mem.TypeId](64)
+		st.fresh_num_lit_map = mem.new_swiss_map_u64[mem.TypeId](32)
+		st.bigint_lit_map = mem.new_swiss_map_u64[mem.TypeId](16)
+		st.index_map = mem.new_swiss_map_u64[mem.TypeId](64)
+		st.indexed_access_map = mem.new_swiss_map_u64[mem.TypeId](64)
+		st.string_map_cache = mem.new_swiss_map_u64[mem.TypeId](16)
+		st.substitution_map = mem.new_swiss_map_u64[mem.TypeId](32)
+		st.instantiated_map = mem.new_swiss_map_u64[mem.TypeId](1024)
+		st.union_set = mem.new_swiss_map_u64[mem.TypeId](1024)
+		st.intersection_set = mem.new_swiss_map_u64[mem.TypeId](256)
+		st.tuple_set = mem.new_swiss_map_u64[mem.TypeId](128)
+		st.simple_mapper_map = mem.new_swiss_map_u64[MapperId](128)
+		st.merged_mapper_map = mem.new_swiss_map_u64[MapperId](128)
+		st.array_mapper_map = mem.new_swiss_map_u64[MapperId](64)
+		st.alias_inst_map = mem.new_swiss_map_u64[u32](128)
+		st.mapped_set = mem.new_swiss_map_u64[mem.TypeId](128)
+		st.fn_type_by_sig = mem.new_swiss_map_u64[mem.TypeId](512)
+		st.sig_pred_map = mem.new_swiss_map_u64[u32](32)
+		st.sig_mat_map = mem.new_swiss_map_u64[mem.SignatureId](32)
 	}
 	st.init_intrinsic_types()
 	return st
@@ -971,8 +977,18 @@ pub fn (st &TypeStore) tuple_elem_at(idx u32) TupleElementInfo {
 	return *st.tuple_elems.get(idx)
 }
 
-@[inline]
+@[direct_array_access; inline]
 pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?PropertyInfo {
+	p_base := st.props.view_ptr(start, len)
+	if !isnil(p_base) {
+		for i in 0 .. len {
+			p := unsafe { &p_base[i] }
+			if p.name_atom == atom {
+				return *p
+			}
+		}
+		return none
+	}
 	for i in 0 .. len {
 		p := st.props.get(start + i)
 		if p.name_atom == atom {
@@ -988,17 +1004,33 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 		return none
 	}
 	if rm.prop_map_mask != 0 {
-		mut idx := mem.hash_u32(u32(atom)) & rm.prop_map_mask
+		buf := st.prop_map_bufs.get(rm.prop_map_start).ptr
+		cap := rm.prop_map_mask + 1
+		entries := unsafe { &u32(buf + int(cap + 16)) }
+		h := mem.hash_u64(u64(atom))
+		h2 := u8(h & 0x7f)
+		splat_h2 := mem.splat_u8x16_fast(h2)
+		splat_empty := mem.splat_u8x16_fast(0xff)
+		mut pos := u32(h >> 7) & rm.prop_map_mask
+		mut step := u32(0)
 		for {
-			entry := *st.prop_map_entries.get(rm.prop_map_start + idx)
-			if entry == 0 {
+			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+			mut eq_mask := grp.eq(splat_h2).bitmask()
+			for eq_mask != 0 {
+				bit := mbits.trailing_zeros_16(eq_mask)
+				idx := (pos + u32(bit)) & rm.prop_map_mask
+				entry := unsafe { entries[idx] }
+				prop := *st.props.get(entry)
+				if prop.name_atom == atom {
+					return prop
+				}
+				eq_mask &= eq_mask - 1
+			}
+			if grp.eq(splat_empty).bitmask() != 0 {
 				return none
 			}
-			prop := *st.props.get(entry)
-			if prop.name_atom == atom {
-				return prop
-			}
-			idx = (idx + 1) & rm.prop_map_mask
+			step += 16
+			pos = (pos + step) & rm.prop_map_mask
 		}
 	}
 	return st.find_property(rm.props_start, rm.props_len, atom)
@@ -1010,18 +1042,42 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 		return -1
 	}
 	if rm.prop_map_mask != 0 {
-		mut idx := mem.hash_u32(u32(atom)) & rm.prop_map_mask
+		buf := st.prop_map_bufs.get(rm.prop_map_start).ptr
+		cap := rm.prop_map_mask + 1
+		entries := unsafe { &u32(buf + int(cap + 16)) }
+		h := mem.hash_u64(u64(atom))
+		h2 := u8(h & 0x7f)
+		splat_h2 := mem.splat_u8x16_fast(h2)
+		splat_empty := mem.splat_u8x16_fast(0xff)
+		mut pos := u32(h >> 7) & rm.prop_map_mask
+		mut step := u32(0)
 		for {
-			entry := *st.prop_map_entries.get(rm.prop_map_start + idx)
-			if entry == 0 {
+			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+			mut eq_mask := grp.eq(splat_h2).bitmask()
+			for eq_mask != 0 {
+				bit := mbits.trailing_zeros_16(eq_mask)
+				idx := (pos + u32(bit)) & rm.prop_map_mask
+				entry := unsafe { entries[idx] }
+				if st.props.get(entry).name_atom == atom {
+					return int(entry - rm.props_start)
+				}
+				eq_mask &= eq_mask - 1
+			}
+			if grp.eq(splat_empty).bitmask() != 0 {
 				return -1
 			}
-			prop := *st.props.get(entry)
-			if prop.name_atom == atom {
-				return int(entry - rm.props_start)
-			}
-			idx = (idx + 1) & rm.prop_map_mask
+			step += 16
+			pos = (pos + step) & rm.prop_map_mask
 		}
+	}
+	p_base := st.props.view_ptr(rm.props_start, rm.props_len)
+	if !isnil(p_base) {
+		for i in 0 .. rm.props_len {
+			if unsafe { p_base[i].name_atom == atom } {
+				return int(i)
+			}
+		}
+		return -1
 	}
 	for i in 0 .. rm.props_len {
 		if st.props.get(rm.props_start + i).name_atom == atom {
@@ -1549,54 +1605,69 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	mut pm_start := u32(0)
 	mut pm_mask := u32(0)
-	if props_len >= 64 {
-		mut cap := u32(128)
-		for int(cap) < props_len * 2 {
+	if props_len >= 12 {
+		mut cap := u32(16)
+		target := (props_len * 8) / 7 + 1
+		for int(cap) < target {
 			cap <<= 1
 		}
 		pm_mask = cap - 1
-		if cap <= 256 {
-			mut stk := [256]u32{}
-			for i in 0 .. props_len {
-				pa := unsafe { props_ptr[i] }.name_atom
-				if pa == mem.empty_atom_id {
-					continue
-				}
-				mut idx := mem.hash_u32(u32(pa)) & pm_mask
-				for stk[idx] != 0 {
-					if st.props.get(stk[idx]).name_atom == pa {
-						break
-					}
-					idx = (idx + 1) & pm_mask
-				}
-				if stk[idx] == 0 {
-					stk[idx] = p_st + u32(i)
-				}
-			}
-			pm_start, _ = unsafe { st.prop_map_entries.alloc_slice_raw(&stk[0], int(cap)) }
-		} else {
-			mut tbl := []u32{len: int(cap)}
-			for i in 0 .. props_len {
-				pa := unsafe { props_ptr[i] }.name_atom
-				if pa == mem.empty_atom_id {
-					continue
-				}
-				mut idx := mem.hash_u32(u32(pa)) & pm_mask
-				for tbl[idx] != 0 {
-					if st.props.get(tbl[idx]).name_atom == pa {
-						break
-					}
-					idx = (idx + 1) & pm_mask
-				}
-				if tbl[idx] == 0 {
-					tbl[idx] = p_st + u32(i)
-				}
-			}
-			pm_start, _ = st.prop_map_entries.alloc_slice(tbl)
-			unsafe {
-				tbl.free()
-			}
+		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
+		unsafe {
+			C.memset(buf, 0xff, uint(cap + 16))
 		}
+		entries := unsafe { &u32(buf + int(cap + 16)) }
+		splat_empty := mem.splat_u8x16_fast(0xff)
+		for i in 0 .. props_len {
+			pa := unsafe { props_ptr[i] }.name_atom
+			if pa == mem.empty_atom_id {
+				continue
+			}
+			h := mem.hash_u64(u64(pa))
+			h2 := u8(h & 0x7f)
+			splat_h2 := mem.splat_u8x16_fast(h2)
+			mut pos := u32(h >> 7) & pm_mask
+			mut step := u32(0)
+			mut dup := false
+			mut inserted := false
+			for {
+				grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+				mut eq_mask := grp.eq(splat_h2).bitmask()
+				for eq_mask != 0 {
+					bit := mbits.trailing_zeros_16(eq_mask)
+					idx := (pos + u32(bit)) & pm_mask
+					entry := unsafe { entries[idx] }
+					if unsafe { props_ptr[entry - p_st] }.name_atom == pa {
+						dup = true
+						break
+					}
+					eq_mask &= eq_mask - 1
+				}
+				if dup {
+					break
+				}
+				emp := grp.eq(splat_empty).bitmask()
+				if emp != 0 {
+					bit := mbits.trailing_zeros_16(emp)
+					target_idx := (pos + u32(bit)) & pm_mask
+					unsafe {
+						buf[target_idx] = h2
+						if target_idx < 16 {
+							buf[cap + target_idx] = h2
+						}
+						entries[target_idx] = p_st + u32(i)
+					}
+					inserted = true
+					break
+				}
+				step += 16
+				pos = (pos + step) & pm_mask
+			}
+			_ = inserted
+		}
+		pm_start = st.prop_map_bufs.alloc_one(PropMapBuf{
+			ptr: buf
+		})
 	}
 	mut rm := ResolvedMembers{
 		props_start:       p_st
@@ -3195,7 +3266,14 @@ pub fn (mut st TypeStore) free() {
 	st.sig_params.free()
 	st.props.free()
 	st.prop_extras.free()
-	st.prop_map_entries.free()
+	pm_cnt := st.prop_map_bufs.count()
+	for i in u32(1) .. pm_cnt + 1 {
+		b := st.prop_map_bufs.get(i)
+		if !isnil(b.ptr) {
+			mem.free_noscan(b.ptr)
+		}
+	}
+	st.prop_map_bufs.free()
 	st.sig_predicates.free()
 	st.indices.free()
 	st.members.free()
