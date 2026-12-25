@@ -38,6 +38,13 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		0
 	}
 	mut explicit_targs := if ta_len > 0 { []mem.TypeId{cap: ta_len} } else { []mem.TypeId{} }
+	defer {
+		if ta_len > 0 {
+			unsafe {
+				explicit_targs.free()
+			}
+		}
+	}
 	for tai in 0 .. ta_len {
 		explicit_targs << c.get_type_from_type_node(c.sf.tree.list_at(type_args_list, tai))
 	}
@@ -73,8 +80,10 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			} else if idx_ty := c.get_index_type_of_type_by_kind(intrinsic_elems, .string) {
 				props_type = idx_ty
 				c.jsx_intrinsic_cache.set(ikey, props_type)
-			} else {
+			} else if c.can_emit_diag() {
 				c.error_at_node(tag_name, 2339, c.get_jsx_tag_name_text(tag_name), 'JSX.IntrinsicElements')
+				props_type = c.store.any_type
+			} else {
 				props_type = c.store.any_type
 			}
 		} else if c.env.options.jsx == .none_ {
@@ -193,6 +202,10 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
 						}
 					}
+					unsafe {
+						members.free()
+						collected_props.free()
+					}
 				}
 				if !handled_union_tag {
 					call_sigs := c.get_call_signatures_of_type(tag_ty)
@@ -239,7 +252,9 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
 						}
 					} else {
-						c.error_at_node(tag_name, 2604, c.type_to_string(tag_ty))
+						if c.can_emit_diag() {
+							c.error_at_node(tag_name, 2604, c.type_to_string(tag_ty))
+						}
 						props_type = c.store.any_type
 					}
 				}
@@ -249,6 +264,11 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 
 	// Build attribute object type and check against props_type
 	mut attr_res := c.check_jsx_attributes(attrs_node, props_type)
+	defer {
+		unsafe {
+			attr_res.props.free()
+		}
+	}
 	children_ty := c.check_jsx_children(children_list)
 	children_len := if children_list != mem.nil_node_list_id {
 		c.sf.tree.list_len(children_list)
@@ -282,8 +302,9 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		} else {
 			of_object_literal | of_fresh_literal | of_jsx_attributes
 		}
-		provided_obj := c.create_anonymous_object_type(attr_res.props, []mem.SignatureId{},
-			[]mem.SignatureId{}, []IndexInfo{}, obj_flags)
+		provided_obj := c.create_anonymous_object_type(attr_res.props,
+			empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
+			obj_flags)
 		if sfc_has_tp && sfc_sig_id != mem.nil_signature_id {
 			sig := c.store.get_sig(sfc_sig_id)
 			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
@@ -325,14 +346,17 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 		if tp := c.store.find_property_in_members(tm, sp.name_atom) {
 			has_common = true
 			if sp.is_optional() && !tp.is_optional() {
-				obj_flags := if has_spread {
-					of_object_literal | of_jsx_attributes
-				} else {
-					of_object_literal | of_fresh_literal | of_jsx_attributes
+				if c.can_emit_diag() {
+					obj_flags := if has_spread {
+						of_object_literal | of_jsx_attributes
+					} else {
+						of_object_literal | of_fresh_literal | of_jsx_attributes
+					}
+					provided_obj := c.create_anonymous_object_type(props, empty_view[mem.SignatureId](),
+						empty_view[mem.SignatureId](), empty_view[IndexInfo](), obj_flags)
+					c.error_at_node(tag_name, 2322, c.type_to_string(provided_obj),
+						c.type_to_string(target_props))
 				}
-				provided_obj := c.create_anonymous_object_type(props, []mem.SignatureId{},
-					[]mem.SignatureId{}, []IndexInfo{}, obj_flags)
-				c.error_at_node(tag_name, 2322, c.type_to_string(provided_obj), c.type_to_string(target_props))
 				return false
 			}
 			s_prop_ty := sp.prop_type
@@ -355,25 +379,31 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 				return false
 			}
 		} else if check_excess && !c.atom_text(sp.name_atom).contains('-') {
-			sp_node := c.store.prop_decl_node(sp)
-			err_node := if sp.decl_file() == c.sf.file_id && sp_node != mem.nil_node_id {
-				sp_node
-			} else {
-				tag_name
+			if c.can_emit_diag() {
+				sp_node := c.store.prop_decl_node(sp)
+				err_node := if sp.decl_file() == c.sf.file_id && sp_node != mem.nil_node_id {
+					sp_node
+				} else {
+					tag_name
+				}
+				c.error_at_node(err_node, 2353, c.atom_text(sp.name_atom),
+					c.type_to_string(target_props))
 			}
-			c.error_at_node(err_node, 2353, c.atom_text(sp.name_atom), c.type_to_string(target_props))
 			return false
 		}
 	}
 	if !has_common {
-		obj_flags := if has_spread {
-			of_object_literal | of_jsx_attributes
-		} else {
-			of_object_literal | of_fresh_literal | of_jsx_attributes
+		if c.can_emit_diag() {
+			obj_flags := if has_spread {
+				of_object_literal | of_jsx_attributes
+			} else {
+				of_object_literal | of_fresh_literal | of_jsx_attributes
+			}
+			provided_obj := c.create_anonymous_object_type(props, empty_view[mem.SignatureId](),
+				empty_view[mem.SignatureId](), empty_view[IndexInfo](), obj_flags)
+			c.error_at_node(tag_name, 2559, c.type_to_string(provided_obj),
+				c.type_to_string(target_props))
 		}
-		provided_obj := c.create_anonymous_object_type(props, []mem.SignatureId{},
-			[]mem.SignatureId{}, []IndexInfo{}, obj_flags)
-		c.error_at_node(tag_name, 2559, c.type_to_string(provided_obj), c.type_to_string(target_props))
 		return false
 	}
 	return true
@@ -520,12 +550,23 @@ fn (mut c Checker) check_jsx_children(children_list mem.NodeListId) mem.TypeId {
 		}
 	}
 	if child_types.len == 0 {
+		unsafe {
+			child_types.free()
+		}
 		return mem.nil_type_id
 	}
 	if child_types.len == 1 {
-		return child_types[0]
+		c0 := child_types[0]
+		unsafe {
+			child_types.free()
+		}
+		return c0
 	}
-	return c.create_array_type(c.get_union_type(child_types), false)
+	u_ch := c.get_union_type(child_types)
+	unsafe {
+		child_types.free()
+	}
+	return c.create_array_type(u_ch, false)
 }
 
 fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
@@ -548,6 +589,11 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 	}
 	jsx_atom := c.intern_atom('JSX')
 	mut candidates := []string{}
+	defer {
+		unsafe {
+			candidates.free()
+		}
+	}
 	if c.env.options.react_namespace != '' {
 		candidates << c.env.options.react_namespace
 	}
@@ -588,6 +634,11 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 	}
 	// Check `jsxImportSource` runtime, `react/jsx-runtime`, `react/jsx-dev-runtime`, or `react` module exports for `JSX`
 	mut mod_names := []string{}
+	defer {
+		unsafe {
+			mod_names.free()
+		}
+	}
 	if c.env.options.jsx_import_source != '' {
 		mod_names << '${c.env.options.jsx_import_source}/jsx-runtime'
 		mod_names << '${c.env.options.jsx_import_source}/jsx-dev-runtime'

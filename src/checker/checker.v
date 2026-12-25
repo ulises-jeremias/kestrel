@@ -337,6 +337,7 @@ pub mut:
 	jsx_member_atoms           [5]mem.AtomId
 	global_object_ty           mem.TypeId
 	global_function_ty         mem.TypeId
+	global_function_call_sig   mem.SignatureId
 	fn_prop_atoms_init         bool
 	fn_prop_atoms              [7]mem.AtomId
 	flow_disc_atoms_init       bool
@@ -1036,6 +1037,100 @@ fn (c &Checker) should_skip_file_diagnostics(sf &ast.SourceFileData) bool {
 // Main File Checking Entrypoint
 // ============================================================================
 
+fn (mut c Checker) reset_per_file_caches() {
+	c.ts2589_nil_count = 0
+	big_fr := c.flow_ref_cache.count() > 8192
+	c.flow_ref_cache.clear()
+	if big_fr {
+		c.flow_ref_cache.shrink_to_fit()
+	}
+	big_fa := c.flow_assign_cache.count() > 8192
+	c.flow_assign_cache.clear()
+	if big_fa {
+		c.flow_assign_cache.shrink_to_fit()
+	}
+	big_fs := c.flow_state_map.count() > 4096
+	c.flow_state_map.clear()
+	if big_fs {
+		c.flow_state_map.shrink_to_fit()
+	}
+	c.flow_state_entries.clear()
+	big_rc := c.resolved_call_sigs.count() > 8192
+	c.resolved_call_sigs.clear()
+	if big_rc {
+		c.resolved_call_sigs.shrink_to_fit()
+	}
+	c.active_call_exprs.clear()
+	for k in c.inf_ctx_used .. c.inf_ctx_pool.len {
+		if c.inf_ctx_pool[k].has_tp_cache.count() > 2048 {
+			c.inf_ctx_pool[k].has_tp_cache.clear()
+			c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
+		}
+		if c.inf_ctx_pool[k].visited_pos.count() > 2048 {
+			c.inf_ctx_pool[k].visited_pos.clear()
+			c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
+		}
+		if c.inf_ctx_pool[k].visited_neg.count() > 2048 {
+			c.inf_ctx_pool[k].visited_neg.clear()
+			c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
+		}
+		if c.inf_ctx_pool[k].tp_seen.count() > 256 {
+			c.inf_ctx_pool[k].tp_seen.clear()
+			c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
+		}
+	}
+	if c.instantiation_cache.count() > 131072 {
+		c.instantiation_cache.clear()
+		c.instantiation_cache.shrink_to_fit()
+	}
+	if c.sig_inst_cache.count() > 65536 {
+		c.sig_inst_cache.clear()
+		c.sig_inst_cache.shrink_to_fit()
+	}
+	if c.sig_rel_cache.count() > 65536 {
+		c.sig_rel_cache.clear()
+		c.sig_rel_cache.shrink_to_fit()
+	}
+	if c.object_prop_cache.count() > 65536 {
+		c.object_prop_cache.clear()
+		c.object_prop_cache.shrink_to_fit()
+	}
+	if c.tag_memo_map.count() > 65536 {
+		c.tag_memo_map.clear()
+		c.tag_memo_map.shrink_to_fit()
+		c.tag_memo_entries.clear()
+	}
+	if c.evaluated_mapped_types.count() > 65536 {
+		c.evaluated_mapped_types.clear()
+		c.evaluated_mapped_types.shrink_to_fit()
+	}
+	if c.expanded_alias_cache.count() > 65536 {
+		c.expanded_alias_cache.clear()
+		c.expanded_alias_cache.shrink_to_fit()
+	}
+	if c.base_rel_miss_cache.count() > 65536 {
+		c.base_rel_miss_cache.clear()
+		c.base_rel_miss_cache.shrink_to_fit()
+	}
+	if c.no_empty_single_base.count() > 65536 {
+		c.no_empty_single_base.clear()
+		c.no_empty_single_base.shrink_to_fit()
+	}
+	if c.store.shared {
+		if c.lazy_props.len > 32768 {
+			c.lazy_props.clear()
+			c.lazy_prop_map.clear()
+			c.lazy_prop_map.shrink_to_fit()
+		}
+	} else {
+		if c.lazy_props.len > 65536 {
+			c.lazy_props.clear()
+			c.lazy_prop_map.clear()
+			c.lazy_prop_map.shrink_to_fit()
+		}
+	}
+}
+
 pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
 		return []diag.Diagnostic{}
@@ -1051,68 +1146,7 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
 	if prev_checking < 0 && c.flow_depth == 0 {
-		c.ts2589_nil_count = 0
-		big_fr := c.flow_ref_cache.count() > 8192
-		c.flow_ref_cache.clear()
-		if big_fr {
-			c.flow_ref_cache.shrink_to_fit()
-		}
-		big_fa := c.flow_assign_cache.count() > 8192
-		c.flow_assign_cache.clear()
-		if big_fa {
-			c.flow_assign_cache.shrink_to_fit()
-		}
-		big_fs := c.flow_state_map.count() > 4096
-		c.flow_state_map.clear()
-		if big_fs {
-			c.flow_state_map.shrink_to_fit()
-		}
-		c.flow_state_entries.clear()
-		big_rc := c.resolved_call_sigs.count() > 8192
-		c.resolved_call_sigs.clear()
-		if big_rc {
-			c.resolved_call_sigs.shrink_to_fit()
-		}
-		c.active_call_exprs.clear()
-		for k in c.inf_ctx_used .. c.inf_ctx_pool.len {
-			if c.inf_ctx_pool[k].has_tp_cache.count() > 2048 {
-				c.inf_ctx_pool[k].has_tp_cache.clear()
-				c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
-			}
-			if c.inf_ctx_pool[k].visited_pos.count() > 2048 {
-				c.inf_ctx_pool[k].visited_pos.clear()
-				c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
-			}
-			if c.inf_ctx_pool[k].visited_neg.count() > 2048 {
-				c.inf_ctx_pool[k].visited_neg.clear()
-				c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
-			}
-			if c.inf_ctx_pool[k].tp_seen.count() > 256 {
-				c.inf_ctx_pool[k].tp_seen.clear()
-				c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
-			}
-		}
-		if c.instantiation_cache.count() > 131072 {
-			c.instantiation_cache.clear()
-			c.instantiation_cache.shrink_to_fit()
-		}
-		if c.sig_inst_cache.count() > 65536 {
-			c.sig_inst_cache.clear()
-			c.sig_inst_cache.shrink_to_fit()
-		}
-		if c.store.shared {
-			if c.lazy_props.len > 32768 {
-				c.lazy_props.clear()
-				c.lazy_prop_map.clear()
-				c.lazy_prop_map.shrink_to_fit()
-			}
-		} else {
-			if c.lazy_props.len > 65536 {
-				c.lazy_props.clear()
-				c.lazy_prop_map.clear()
-				c.lazy_prop_map.shrink_to_fit()
-			}
-		}
+		c.reset_per_file_caches()
 	}
 
 	// Skip JS files unless allowJs + (checkJs or @ts-check)
@@ -1168,6 +1202,7 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
 		return
 	}
+	prev_file := c.file_idx
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
@@ -1177,6 +1212,13 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	}
 	c.file_idx = file_idx
 	c.is_part_worker = true
+	c.rules.reset_for_file()
+	if c.flow_depth == 0 && (prev_file != file_idx || c.flow_ref_cache.count() > 8192) {
+		c.reset_per_file_caches()
+	}
+	unsafe {
+		c.file_diagnostics.free()
+	}
 	c.file_diagnostics = []diag.Diagnostic{}
 	stmts := c.sf.statement_nodes()
 	for stmt in stmts {
@@ -1192,6 +1234,10 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 		}
 		c.check_source_element(stmt)
 	}
+	unsafe {
+		c.file_diagnostics.free()
+	}
+	c.file_diagnostics = []diag.Diagnostic{}
 	c.is_part_worker = false
 }
 
@@ -1618,17 +1664,20 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 								u_parts << c.store.undefined_type
 							}
 							prop_ty = c.get_union_type(u_parts)
-						} else if init == mem.nil_node_id {
+						} else if init == mem.nil_node_id && c.can_emit_diag() {
 							c.error_at_node(key_node, 2339, key_txt, c.type_to_string(parent_ty))
 						}
-					} else {
+						unsafe {
+							u_parts.free()
+						}
+					} else if c.can_emit_diag() {
 						c.error_at_node(key_node, 2339, key_txt, c.type_to_string(parent_ty))
 					}
 				}
 			}
 			if init != mem.nil_node_id {
 				init_ty := c.check_expression_with_contextual_type(init, prop_ty)
-				prop_ty = c.get_union_type([c.get_non_nullable_type(prop_ty), init_ty])
+				prop_ty = c.get_union_type_2(c.get_non_nullable_type(prop_ty), init_ty)
 			}
 			if binder.is_binding_pattern(c.sf, name) {
 				c.check_binding_pattern(name, prop_ty)
@@ -1660,7 +1709,7 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 			}
 			if init != mem.nil_node_id {
 				init_ty := c.check_expression_with_contextual_type(init, elem_ty)
-				elem_ty = c.get_union_type([c.get_non_nullable_type(elem_ty), init_ty])
+				elem_ty = c.get_union_type_2(c.get_non_nullable_type(elem_ty), init_ty)
 			}
 			if binder.is_binding_pattern(c.sf, name) {
 				c.check_binding_pattern(name, elem_ty)
@@ -1718,6 +1767,24 @@ fn (mut c Checker) erase_sig_type_params_for_overload(sig_id mem.SignatureId) me
 		return sig_id
 	}
 	tps := c.store.type_list_slice(s.type_params_start, s.type_params_len)
+	if tps.len <= 8 {
+		mut s_any := [8]mem.TypeId{}
+		mut s_erased := [8]mem.TypeId{}
+		for i in 0 .. tps.len {
+			s_any[i] = c.store.any_type
+		}
+		any_mapper := c.store.create_type_mapper(tps, ptr_view(unsafe { &s_any[0] }, tps.len))
+		for i, tp in tps {
+			con := c.get_constraint_of_type_parameter(tp)
+			s_erased[i] = if con != mem.nil_type_id && con != tp {
+				c.instantiate_type(con, any_mapper)
+			} else {
+				c.store.any_type
+			}
+		}
+		mapper := c.store.create_type_mapper(tps, ptr_view(unsafe { &s_erased[0] }, tps.len))
+		return c.instantiate_signature(sig_id, mapper)
+	}
 	mut any_vals := []mem.TypeId{len: tps.len, init: c.store.any_type}
 	any_mapper := c.store.create_type_mapper(tps, any_vals)
 	mut erased_vals := []mem.TypeId{cap: tps.len}
@@ -1730,6 +1797,10 @@ fn (mut c Checker) erase_sig_type_params_for_overload(sig_id mem.SignatureId) me
 		}
 	}
 	mapper := c.store.create_type_mapper(tps, erased_vals)
+	unsafe {
+		any_vals.free()
+		erased_vals.free()
+	}
 	return c.instantiate_signature(sig_id, mapper)
 }
 
@@ -2088,6 +2159,9 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 			}
 		}
 	}
+	unsafe {
+		implemented_types.free()
+	}
 
 	// Check members: property initializers, methods, accessors, constructors, override, strictPropertyInitialization
 	members := c.sf.tree.list_slice(cd.members)
@@ -2294,6 +2368,9 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 				c.error_at_node(pname, 2564, prop_txt)
 			}
 		}
+	}
+	unsafe {
+		uninitialized_props.free()
 	}
 }
 
@@ -2652,7 +2729,7 @@ fn (mut c Checker) check_switch_statement(node mem.NodeId) {
 			c_expr := c.sf.tree.expression_of(cl)
 			if c_expr != mem.nil_node_id {
 				c_ty := c.check_expression(c_expr)
-				if !c.is_type_comparable_to(c_ty, sw_ty) {
+				if !c.is_type_comparable_to(c_ty, sw_ty) && c.can_emit_diag() {
 					c.error_at_node(c_expr, 2678, c.type_to_string(c_ty), c.type_to_string(sw_ty))
 				}
 			}
