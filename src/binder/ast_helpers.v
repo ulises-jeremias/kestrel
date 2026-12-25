@@ -807,16 +807,24 @@ pub fn range_contains_ascii(haystack string, start int, end int, needle string) 
 		return false
 	}
 	first := needle[0]
+	nlen := needle.len
+	if e - s >= 16 {
+		mut pos := s
+		for pos <= limit {
+			idx := mem.find_byte_str_simd(haystack, pos, first)
+			if idx < 0 || idx > limit {
+				return false
+			}
+			if nlen == 1 || unsafe { mem.mem_eq_simd(haystack.str + idx + 1, needle.str + 1, nlen - 1) } {
+				return true
+			}
+			pos = idx + 1
+		}
+		return false
+	}
 	for i := s; i <= limit; i++ {
 		if haystack[i] == first {
-			mut ok := true
-			for j := 1; j < needle.len; j++ {
-				if haystack[i + j] != needle[j] {
-					ok = false
-					break
-				}
-			}
-			if ok {
+			if nlen == 1 || unsafe { mem.mem_eq_simd(haystack.str + i + 1, needle.str + 1, nlen - 1) } {
 				return true
 			}
 		}
@@ -829,12 +837,10 @@ pub fn slice_eq_ascii(haystack string, start int, end int, target string) bool {
 	if start < 0 || end > haystack.len || end - start != target.len {
 		return false
 	}
-	for i := 0; i < target.len; i++ {
-		if haystack[start + i] != target[i] {
-			return false
-		}
+	if target.len == 0 {
+		return true
 	}
-	return true
+	return unsafe { mem.mem_eq_simd(haystack.str + start, target.str, target.len) }
 }
 
 pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) bool {
@@ -932,14 +938,167 @@ pub enum ModuleInstanceState as u8 {
 }
 
 pub fn get_module_instance_state(sf &ast.SourceFileData, node mem.NodeId) ModuleInstanceState {
-	mut visited := mem.new_flat_map_u32(8)
+	mut visited := new_unmanaged_map_u32(8)
 	mut ancestors := []mem.NodeId{}
-	res := get_module_instance_state_with(sf, node, mut ancestors, mut visited)
+	res := get_module_instance_state_unmanaged(sf, node, mut ancestors, mut visited)
 	unsafe {
-		ancestors.free()
+		if ancestors.cap > 0 {
+			ancestors.free()
+		}
 	}
 	visited.free()
 	return res
+}
+
+pub fn get_module_instance_state_unmanaged(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited UnmanagedMapU32) ModuleInstanceState {
+	body := fast_body_of(sf, node)
+	if body != mem.nil_node_id {
+		ancestors << node
+		res := get_module_instance_state_cached_u(sf, body, mut ancestors, mut visited)
+		ancestors.pop()
+		return res
+	}
+	return .instantiated
+}
+
+fn get_module_instance_state_cached_u(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited UnmanagedMapU32) ModuleInstanceState {
+	if existing := visited.get(u32(node)) {
+		st := unsafe { ModuleInstanceState(u8(existing)) }
+		if st != .unknown {
+			return st
+		}
+		return .non_instantiated
+	}
+	visited.set(u32(node), u32(ModuleInstanceState.unknown))
+	res := get_module_instance_state_worker_u(sf, node, mut ancestors, mut visited)
+	visited.set(u32(node), u32(res))
+	return res
+}
+
+fn get_module_instance_state_worker_u(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited UnmanagedMapU32) ModuleInstanceState {
+	k := sf.kind(node)
+	match k {
+		.interface_declaration, .type_alias_declaration, .js_type_alias_declaration {
+			return .non_instantiated
+		}
+		.enum_declaration {
+			if is_enum_const(sf, node) {
+				return .const_enum_only
+			}
+			return .instantiated
+		}
+		.import_declaration, .js_import_declaration, .import_equals_declaration {
+			if !has_syntactic_modifier(sf, node, ast.mf_export) {
+				return .non_instantiated
+			}
+			return .instantiated
+		}
+		.export_declaration {
+			mod_spec := fast_mod_spec_of(sf, node)
+			exp_clause := fast_export_clause_of(sf, node)
+			if mod_spec == mem.nil_node_id && exp_clause != mem.nil_node_id
+				&& sf.kind(exp_clause) == .named_exports {
+				mut state := ModuleInstanceState.non_instantiated
+				ancestors << node
+				ancestors << exp_clause
+				elems := fast_elems_of(sf, exp_clause)
+				for spec in sf.tree.list_slice(elems) {
+					st := get_module_instance_state_for_alias_target_u(sf, spec, mut ancestors,
+						mut visited)
+					if u8(st) > u8(state) {
+						state = st
+					}
+					if state == .instantiated {
+						ancestors.pop()
+						ancestors.pop()
+						return state
+					}
+				}
+				ancestors.pop()
+				ancestors.pop()
+				return state
+			}
+			return .instantiated
+		}
+		.module_block {
+			mut state := ModuleInstanceState.non_instantiated
+			ancestors << node
+			stmts := fast_stmts_of(sf, node)
+			for st in sf.tree.list_slice(stmts) {
+				child_state := get_module_instance_state_cached_u(sf, st, mut ancestors,
+					mut visited)
+				if child_state == .const_enum_only {
+					if state == .non_instantiated {
+						state = .const_enum_only
+					}
+				} else if child_state == .instantiated {
+					ancestors.pop()
+					return .instantiated
+				}
+			}
+			ancestors.pop()
+			return state
+		}
+		.module_declaration {
+			return get_module_instance_state_unmanaged(sf, node, mut ancestors, mut visited)
+		}
+		else {
+			return .instantiated
+		}
+	}
+}
+
+fn get_module_instance_state_for_alias_target_u(sf &ast.SourceFileData, spec mem.NodeId, mut ancestors []mem.NodeId, mut visited UnmanagedMapU32) ModuleInstanceState {
+	mut name := fast_prop_name_of(sf, spec)
+	if name == mem.nil_node_id {
+		name = fast_name_of(sf, spec)
+	}
+	if sf.kind(name) != .identifier {
+		return .instantiated
+	}
+	target_atom := fast_ident_atom(sf, name)
+	for i := ancestors.len - 1; i >= 0; i-- {
+		p := ancestors[i]
+		pk := sf.kind(p)
+		if pk == .block || pk == .module_block || pk == .source_file {
+			mut found := ModuleInstanceState.unknown
+			mut st_anc := []mem.NodeId{}
+			mut st_anc_init := false
+			stmts := fast_stmts_of(sf, p)
+			for stmt in sf.tree.list_slice(stmts) {
+				if node_has_name_atom(sf, stmt, target_atom) {
+					if !st_anc_init {
+						st_anc = ancestors[..i + 1].clone()
+						st_anc_init = true
+					}
+					st := get_module_instance_state_cached_u(sf, stmt, mut st_anc, mut visited)
+					if found == .unknown || u8(st) > u8(found) {
+						found = st
+					}
+					if found == .instantiated {
+						unsafe {
+							if st_anc.cap > 0 {
+								st_anc.free()
+							}
+						}
+						return found
+					}
+					if sf.kind(stmt) == .import_equals_declaration {
+						found = .instantiated
+					}
+				}
+			}
+			unsafe {
+				if st_anc.cap > 0 {
+					st_anc.free()
+				}
+			}
+			if found != .unknown {
+				return found
+			}
+		}
+	}
+	return .instantiated
 }
 
 pub fn get_module_instance_state_with(sf &ast.SourceFileData, node mem.NodeId, mut ancestors []mem.NodeId, mut visited mem.FlatMapU32) ModuleInstanceState {
@@ -1053,17 +1212,24 @@ fn get_module_instance_state_for_alias_target(sf &ast.SourceFileData, spec mem.N
 		pk := sf.kind(p)
 		if pk == .block || pk == .module_block || pk == .source_file {
 			mut found := ModuleInstanceState.unknown
-			mut st_anc := ancestors[..i + 1].clone()
+			mut st_anc := []mem.NodeId{}
+			mut st_anc_init := false
 			stmts := fast_stmts_of(sf, p)
 			for stmt in sf.tree.list_slice(stmts) {
 				if node_has_name_atom(sf, stmt, target_atom) {
+					if !st_anc_init {
+						st_anc = ancestors[..i + 1].clone()
+						st_anc_init = true
+					}
 					st := get_module_instance_state_cached(sf, stmt, mut st_anc, mut visited)
 					if found == .unknown || u8(st) > u8(found) {
 						found = st
 					}
 					if found == .instantiated {
 						unsafe {
-							st_anc.free()
+							if st_anc.cap > 0 {
+								st_anc.free()
+							}
 						}
 						return found
 					}
@@ -1073,7 +1239,9 @@ fn get_module_instance_state_for_alias_target(sf &ast.SourceFileData, spec mem.N
 				}
 			}
 			unsafe {
-				st_anc.free()
+				if st_anc.cap > 0 {
+					st_anc.free()
+				}
 			}
 			if found != .unknown {
 				return found
@@ -1167,6 +1335,37 @@ pub fn is_variable_declaration_initialized_to_require(sf &ast.SourceFileData, no
 		return false
 	}
 	return is_require_call(sf, init, true)
+}
+
+@[inline]
+pub fn is_variable_declaration_initialized_to_require_atom(sf &ast.SourceFileData, node_in mem.NodeId, require_atom mem.AtomId) bool {
+	if require_atom == mem.empty_atom_id {
+		return false
+	}
+	mut node := node_in
+	if sf.kind(node) == .binding_element {
+		parent := sf.tree.parent(node)
+		if parent == mem.nil_node_id {
+			return false
+		}
+		node = sf.tree.parent(parent)
+	}
+	if !is_in_js_file(sf, node) || sf.kind(node) != .variable_declaration {
+		return false
+	}
+	init := fast_init_of(sf, node)
+	if init == mem.nil_node_id {
+		return false
+	}
+	vlist := sf.tree.parent(node)
+	vstmt := if vlist != mem.nil_node_id { sf.tree.parent(vlist) } else { mem.nil_node_id }
+	if vstmt != mem.nil_node_id && has_syntactic_modifier(sf, vstmt, ast.mf_export) {
+		return false
+	}
+	if fast_type_of(sf, node) != mem.nil_node_id {
+		return false
+	}
+	return is_require_call_atom(sf, init, true, require_atom)
 }
 
 pub fn is_expando_initializer(sf &ast.SourceFileData, decl mem.NodeId, init mem.NodeId) bool {

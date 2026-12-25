@@ -470,9 +470,7 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 	}
 	if tbl.use_unmanaged_map {
 		mut ov := &p.overflow[tbl.small_off]
-		prev := ov.u_entries.count()
-		ov.u_entries.set(u32(atom), u32(sym))
-		if ov.u_entries.count() != prev {
+		if ov.u_entries.set_returning_inserted(u32(atom), u32(sym)) {
 			if ov.u_keys.len >= ov.u_keys.cap {
 				grow_unmanaged_array(mut ov.u_keys, ov.u_keys.len + 1)
 			}

@@ -159,6 +159,44 @@ pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
 }
 
 @[inline]
+pub fn (mut m UnmanagedMapU32) set_returning_inserted(key u32, val u32) bool {
+	if key == 0 {
+		inserted := !m.has_zero
+		if inserted {
+			m.has_zero = true
+			m.len++
+		}
+		m.zero_val = val
+		return inserted
+	}
+	if m.slots == unsafe { nil } {
+		m.rehash(8)
+	} else if m.len >= m.grow {
+		m.rehash((int(m.mask) + 1) * 2)
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for {
+		k := unsafe { m.slots[idx].key }
+		if k == 0 {
+			unsafe {
+				m.slots[idx].key = key
+				m.slots[idx].val = val
+			}
+			m.len++
+			return true
+		}
+		if k == key {
+			unsafe {
+				m.slots[idx].val = val
+			}
+			return false
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return false
+}
+
+@[inline]
 pub fn (mut m UnmanagedMapU32) set_if_absent(key u32, val u32) bool {
 	if key == 0 {
 		if m.has_zero {

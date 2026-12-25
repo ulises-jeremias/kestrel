@@ -51,6 +51,8 @@ pub fn (f &FlowNode) is_empty_switch_clause() bool {
 }
 
 const empty_flow_ids = []mem.FlowId{}
+const empty_flow_nodes = []FlowNode{}
+const nil_flow_node = FlowNode{}
 
 pub struct FlowPool {
 pub mut:
@@ -60,6 +62,13 @@ pub mut:
 }
 
 pub fn new_flow_pool(cap int) FlowPool {
+	if cap <= 0 {
+		return FlowPool{
+			nodes:     unsafe { empty_flow_nodes }
+			list_buf:  unsafe { empty_flow_ids }
+			unmanaged: true
+		}
+	}
 	eff_cap := if cap < 2 { 2 } else { cap }
 	ptr := mem.alloc_noscan_array[FlowNode](eff_cap)
 	nodes := unsafe {
@@ -74,6 +83,18 @@ pub fn new_flow_pool(cap int) FlowPool {
 		nodes:     nodes
 		list_buf:  unsafe { empty_flow_ids }
 		unmanaged: true
+	}
+}
+
+@[noinline]
+fn (mut p FlowPool) ensure_nodes_init() {
+	if p.nodes.len > 0 {
+		return
+	}
+	if p.unmanaged {
+		p.nodes = make_unmanaged_array[FlowNode](8, 1)
+	} else {
+		p.nodes = []FlowNode{len: 1, cap: 8}
 	}
 }
 
@@ -110,6 +131,9 @@ fn (mut p FlowPool) ensure_list_buf(need int) {
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) alloc(flags FlowFlags, flow_container mem.NodeId) mem.FlowId {
+	if _unlikely_(p.nodes.len == 0) {
+		p.ensure_nodes_init()
+	}
 	id := mem.FlowId(p.nodes.len)
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
@@ -132,6 +156,9 @@ pub fn (mut p FlowPool) alloc(flags FlowFlags, flow_container mem.NodeId) mem.Fl
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) alloc_ex(flags FlowFlags, node mem.NodeId, antecedent mem.FlowId, flow_container mem.NodeId) mem.FlowId {
+	if _unlikely_(p.nodes.len == 0) {
+		p.ensure_nodes_init()
+	}
 	id := mem.FlowId(p.nodes.len)
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
@@ -158,6 +185,9 @@ pub fn (mut p FlowPool) alloc_ex(flags FlowFlags, node mem.NodeId, antecedent me
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) alloc_switch_clause(antecedent mem.FlowId, switch_stmt mem.NodeId, clause_start i32, clause_end i32, flow_container mem.NodeId) mem.FlowId {
+	if _unlikely_(p.nodes.len == 0) {
+		p.ensure_nodes_init()
+	}
 	id := mem.FlowId(p.nodes.len)
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
@@ -190,6 +220,9 @@ pub fn (mut p FlowPool) alloc_switch_clause(antecedent mem.FlowId, switch_stmt m
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) alloc_reduce_label(target mem.FlowId, reduce_antecedents []mem.FlowId, antecedent mem.FlowId, flow_container mem.NodeId) mem.FlowId {
+	if _unlikely_(p.nodes.len == 0) {
+		p.ensure_nodes_init()
+	}
 	id := mem.FlowId(p.nodes.len)
 	n := reduce_antecedents.len
 	mut rstart := u32(0)
@@ -233,6 +266,9 @@ pub fn (mut p FlowPool) alloc_reduce_label(target mem.FlowId, reduce_antecedents
 
 @[direct_array_access]
 pub fn (mut p FlowPool) alloc_reduce_label_from(target mem.FlowId, src_label mem.FlowId, antecedent mem.FlowId, flow_container mem.NodeId) mem.FlowId {
+	if _unlikely_(p.nodes.len == 0) {
+		p.ensure_nodes_init()
+	}
 	id := mem.FlowId(p.nodes.len)
 	src := p.get(src_label)
 	n := int(src.list_len)
@@ -479,13 +515,16 @@ pub fn (p &FlowPool) reduce_antecedents_slice(id mem.FlowId) []mem.FlowId {
 @[direct_array_access; inline]
 pub fn (p &FlowPool) get(id mem.FlowId) &FlowNode {
 	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
-		return &p.nodes[0]
+		return &nil_flow_node
 	}
 	return &p.nodes[id]
 }
 
 @[direct_array_access; inline]
 pub fn (mut p FlowPool) get_mut(id mem.FlowId) &FlowNode {
+	if _unlikely_(p.nodes.len == 0) {
+		p.ensure_nodes_init()
+	}
 	if _unlikely_(id == mem.nil_flow_id || int(id) >= p.nodes.len) {
 		return &p.nodes[0]
 	}

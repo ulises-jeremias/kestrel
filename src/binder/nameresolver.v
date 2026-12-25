@@ -10,16 +10,37 @@ import module as mod
 
 pub struct NameResolver {
 pub:
-	bound   &BoundFile = unsafe { nil }
-	options mod.CompilerOptions
-	globals SymbolTableId
+	bound        &BoundFile = unsafe { nil }
+	options      mod.CompilerOptions
+	globals      SymbolTableId
+	default_atom mem.AtomId
+	global_atom  mem.AtomId
+	const_atom   mem.AtomId
 }
 
 pub fn new_name_resolver(bound &BoundFile, options mod.CompilerOptions, globals SymbolTableId) NameResolver {
+	mut def_a := mem.empty_atom_id
+	mut glob_a := mem.empty_atom_id
+	mut const_a := mem.empty_atom_id
+	if !isnil(bound) {
+		if (bound.lazy_init_mask & bf_atoms_cached) != 0 {
+			def_a = bound.cached_default_atom
+			glob_a = bound.cached_global_atom
+			const_a = bound.cached_const_atom
+		} else if !isnil(bound.atoms) {
+			mut a := unsafe { bound.atoms }
+			def_a = a.get(internal_symbol_name_default) or { mem.empty_atom_id }
+			glob_a = a.get('global') or { mem.empty_atom_id }
+			const_a = a.get('const') or { mem.empty_atom_id }
+		}
+	}
 	return NameResolver{
-		bound:   unsafe { bound }
-		options: options
-		globals: globals
+		bound:        unsafe { bound }
+		options:      options
+		globals:      globals
+		default_atom: def_a
+		global_atom:  glob_a
+		const_atom:   const_a
 	}
 }
 
@@ -58,6 +79,7 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 
 const nr_kind_has_locals = u8(1) << 0
 const nr_kind_has_match = u8(1) << 1
+const nr_kind_is_func_like = u8(1) << 2
 
 fn build_nr_scope_kind_table() []u8 {
 	mut tbl := []u8{len: ast.syntax_kind_count, init: u8(0)}
@@ -91,6 +113,9 @@ fn build_nr_scope_kind_table() []u8 {
 	]
 	for k in locals_kinds {
 		tbl[int(k)] |= nr_kind_has_locals
+		if ast.is_function_like_kind(k) {
+			tbl[int(k)] |= nr_kind_is_func_like
+		}
 	}
 	match_kinds := [
 		ast.SyntaxKind.source_file,
@@ -118,11 +143,8 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		return mem.nil_symbol_id
 	}
 	sf := r.bound.sf
-	mut const_atom_checked := false
-	mut const_atom := mem.empty_atom_id
-	mut mod_atoms_checked := false
-	mut default_atom := mem.empty_atom_id
-	mut global_atom := mem.empty_atom_id
+	default_atom := r.default_atom
+	const_atom := r.const_atom
 	mut location := location_in
 	mut last_location := mem.nil_node_id
 
@@ -140,13 +162,6 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 			continue
 		}
 		if _unlikely_(lk == .as_expression) {
-			if !const_atom_checked {
-				const_atom_checked = true
-				if !isnil(r.bound.atoms) {
-					mut a := unsafe { r.bound.atoms }
-					const_atom = a.get('const') or { mem.empty_atom_id }
-				}
-			}
 			if name_atom == const_atom && const_atom != mem.empty_atom_id
 				&& is_const_assertion_atom(sf, location, const_atom) {
 				return mem.nil_symbol_id
@@ -171,33 +186,38 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 					r.bound.locals_of(location)
 				}
 				if locals != nil_symbol_table_id {
-					res := r.lookup_in_table_atom(locals, name_atom, meaning)
+					res := r.bound.symbol_tables.get(locals, name_atom)
 					if res != mem.nil_symbol_id {
-						mut use_res := true
 						sym := r.bound.symbols.get(res)
-						if ast.is_function_like_kind(lk) && last_location != mem.nil_node_id
-							&& last_location != fast_body_of(sf, location) {
-							if (meaning & sym.flags & sym_type) != 0
-								&& sf.kind(last_location) != .jsdoc {
-								lpk := sf.kind(last_location)
-								use_res = (sym.flags & sym_type_parameter) != 0
-									&& (last_location == fast_type_of(sf, location)
-										|| lpk == .parameter || lpk == .type_parameter
-										|| lpk == .jsdoc_parameter_tag || lpk == .jsdoc_return_tag)
-							}
-							if (meaning & sym.flags & sym_variable) != 0 {
-								if (sym.flags & sym_function_scoped_variable) != 0 {
+						if (sym.flags & meaning) != 0 {
+							mut use_res := true
+							if (kflags & nr_kind_is_func_like) != 0
+								&& last_location != mem.nil_node_id
+								&& last_location != fast_body_of(sf, location) {
+								if (meaning & sym.flags & sym_type) != 0
+									&& sf.kind(last_location) != .jsdoc {
 									lpk := sf.kind(last_location)
-									use_res = lpk == .parameter
-										|| (last_location == fast_type_of(sf, location)
-											&& is_part_of_parameter_declaration(sf, sym.value_declaration))
+									use_res = (sym.flags & sym_type_parameter) != 0
+										&& (last_location == fast_type_of(sf, location)
+											|| lpk == .parameter || lpk == .type_parameter
+											|| lpk == .jsdoc_parameter_tag
+											|| lpk == .jsdoc_return_tag)
 								}
+								if (meaning & sym.flags & sym_variable) != 0 {
+									if (sym.flags & sym_function_scoped_variable) != 0 {
+										lpk := sf.kind(last_location)
+										use_res = lpk == .parameter
+											|| (last_location == fast_type_of(sf, location)
+												&& is_part_of_parameter_declaration(sf,
+													sym.value_declaration))
+									}
+								}
+							} else if lk == .conditional_type {
+								use_res = last_location == fast_true_type_of(sf, location)
 							}
-						} else if lk == .conditional_type {
-							use_res = last_location == fast_true_type_of(sf, location)
-						}
-						if use_res {
-							return res
+							if use_res {
+								return res
+							}
 						}
 					}
 				}
@@ -214,16 +234,6 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 						if mod_sym != mem.nil_symbol_id {
 							mod_exports := r.bound.symbols.get(mod_sym).exports
 							if mod_exports != nil_symbol_table_id {
-								if !mod_atoms_checked {
-									mod_atoms_checked = true
-									if !isnil(r.bound.atoms) {
-										mut a := unsafe { r.bound.atoms }
-										default_atom = a.get(internal_symbol_name_default) or {
-											mem.empty_atom_id
-										}
-										global_atom = a.get('global') or { mem.empty_atom_id }
-									}
-								}
 								if name_atom != default_atom {
 									res := r.lookup_in_table_atom(mod_exports, name_atom,
 										meaning & sym_module_member)
@@ -241,9 +251,8 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 									if def_sym != mem.nil_symbol_id
 										&& (r.bound.symbols.get(def_sym).flags & meaning) != 0
 										&& (lk == .source_file
-											|| (is_ambient_module_atom(sf, location, global_atom)
-												&& !is_global_scope_augmentation_atom(sf, location,
-													global_atom))) {
+											|| (sf.kind(fast_name_of(sf, location)) == .string_literal
+												&& fast_keyword_kind(sf, location) != .global_keyword)) {
 										local_sym := get_local_symbol_for_export_default(r.bound,
 											def_sym)
 										if local_sym != mem.nil_symbol_id

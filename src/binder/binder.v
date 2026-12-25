@@ -68,11 +68,37 @@ pub mut:
 	define_prop_kw   mem.AtomId
 	default_kw       mem.AtomId
 	global_kw        mem.AtomId
+	const_kw         mem.AtomId
 	hash_constructor mem.AtomId
+	max_kw_atom      u32
+}
+
+@[inline]
+fn max_atom_id(a mem.AtomId, b mem.AtomId) u32 {
+	return if u32(a) > u32(b) { u32(a) } else { u32(b) }
 }
 
 pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
 	mut a := unsafe { atoms_in }
+	kw_implements := a.get('implements') or { mem.empty_atom_id }
+	kw_interface := a.get('interface') or { mem.empty_atom_id }
+	kw_let := a.get('let') or { mem.empty_atom_id }
+	kw_package := a.get('package') or { mem.empty_atom_id }
+	kw_private := a.get('private') or { mem.empty_atom_id }
+	kw_protected := a.get('protected') or { mem.empty_atom_id }
+	kw_public := a.get('public') or { mem.empty_atom_id }
+	kw_static := a.get('static') or { mem.empty_atom_id }
+	kw_yield := a.get('yield') or { mem.empty_atom_id }
+	kw_await := a.get('await') or { mem.empty_atom_id }
+	mut max_kw := max_atom_id(kw_implements, kw_interface)
+	max_kw = if u32(kw_let) > max_kw { u32(kw_let) } else { max_kw }
+	max_kw = if u32(kw_package) > max_kw { u32(kw_package) } else { max_kw }
+	max_kw = if u32(kw_private) > max_kw { u32(kw_private) } else { max_kw }
+	max_kw = if u32(kw_protected) > max_kw { u32(kw_protected) } else { max_kw }
+	max_kw = if u32(kw_public) > max_kw { u32(kw_public) } else { max_kw }
+	max_kw = if u32(kw_static) > max_kw { u32(kw_static) } else { max_kw }
+	max_kw = if u32(kw_yield) > max_kw { u32(kw_yield) } else { max_kw }
+	max_kw = if u32(kw_await) > max_kw { u32(kw_await) } else { max_kw }
 	return BinderAtoms{
 		missing:          a.intern(internal_symbol_name_missing)
 		default_sym:      a.intern(internal_symbol_name_default)
@@ -82,16 +108,16 @@ pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
 		object_sym:       a.intern(internal_symbol_name_object)
 		call_sym:         a.intern(internal_symbol_name_call)
 		prototype:        a.intern('prototype')
-		kw_implements:    a.get('implements') or { mem.empty_atom_id }
-		kw_interface:     a.get('interface') or { mem.empty_atom_id }
-		kw_let:           a.get('let') or { mem.empty_atom_id }
-		kw_package:       a.get('package') or { mem.empty_atom_id }
-		kw_private:       a.get('private') or { mem.empty_atom_id }
-		kw_protected:     a.get('protected') or { mem.empty_atom_id }
-		kw_public:        a.get('public') or { mem.empty_atom_id }
-		kw_static:        a.get('static') or { mem.empty_atom_id }
-		kw_yield:         a.get('yield') or { mem.empty_atom_id }
-		kw_await:         a.get('await') or { mem.empty_atom_id }
+		kw_implements:    kw_implements
+		kw_interface:     kw_interface
+		kw_let:           kw_let
+		kw_package:       kw_package
+		kw_private:       kw_private
+		kw_protected:     kw_protected
+		kw_public:        kw_public
+		kw_static:        kw_static
+		kw_yield:         kw_yield
+		kw_await:         kw_await
 		eval_kw:          a.get('eval') or { mem.empty_atom_id }
 		arguments_kw:     a.get('arguments') or { mem.empty_atom_id }
 		push_kw:          a.get('push') or { mem.empty_atom_id }
@@ -101,9 +127,11 @@ pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
 		define_prop_kw:   a.get('defineProperty') or { mem.empty_atom_id }
 		default_kw:       a.get('default') or { mem.empty_atom_id }
 		global_kw:        a.get('global') or { mem.empty_atom_id }
+		const_kw:         a.get('const') or { mem.empty_atom_id }
 		module_kw:        a.get('module') or { mem.empty_atom_id }
 		exports_kw:       a.get('exports') or { mem.empty_atom_id }
 		hash_constructor: a.get('#constructor') or { mem.empty_atom_id }
+		max_kw_atom:      max_kw
 	}
 }
 
@@ -168,7 +196,7 @@ pub mut:
 	file_is_strict                  bool
 	skip_flow                       bool
 	not_const_enum_only_modules     []mem.SymbolId
-	module_instance_cache           mem.FlatMapU32
+	module_instance_cache           UnmanagedMapU32
 	module_ancestors                []mem.NodeId
 	free_labels                     []mem.FlowId
 	expando_assignments             []ExpandoAssignmentInfo
@@ -202,7 +230,7 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 		if est_nodes / 5 > 16 { est_nodes / 5 } else { 16 }
 	}
 	est_flows := if sf.is_declaration_file {
-		2
+		0
 	} else if est_nodes / 10 > 8 {
 		est_nodes / 10
 	} else {
@@ -253,7 +281,10 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			private_name_classes:       unsafe { empty_node_ids }
 			decl_arena:                 make_unmanaged_array[mem.NodeId](est_syms, 0)
 			unmanaged_decl_arena:       true
-			lazy_init_mask:             bf_lazy_sentinel
+			lazy_init_mask:             bf_lazy_sentinel | bf_atoms_cached
+			cached_default_atom:        cached.default_sym
+			cached_global_atom:         cached.global_kw
+			cached_const_atom:          cached.const_kw
 			u_sym:                      new_unmanaged_map_u32(est_syms)
 			u_flow:                     if est_flow_map > 0 {
 				new_unmanaged_map_u32(est_flow_map)
@@ -263,7 +294,7 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 		}
 		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
-		module_instance_cache:       unsafe { empty_flat_map_u32 }
+		module_instance_cache:       UnmanagedMapU32{}
 		module_ancestors:            unsafe { empty_node_ids }
 		free_labels:                 unsafe { empty_flow_ids }
 		expando_assignments:         unsafe { empty_expando_assignments }
@@ -291,7 +322,9 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 		}
 	}
 
-	b.bound.unreachable_flow = b.new_flow_node(flow_unreachable)
+	if !skip_flow {
+		b.bound.unreachable_flow = b.new_flow_node(flow_unreachable)
+	}
 	b.bind(sf.root)
 	if b.expando_assignments.len > 0 {
 		b.bind_deferred_expando_assignments()
@@ -1706,8 +1739,8 @@ fn (mut b Binder) bind_source_file_if_external_module() {
 }
 
 fn (mut b Binder) bind_source_file_as_external_module() {
-	mod_name := '"${fs.remove_file_extension(b.sf.file_name)}"'
-	sym := b.bind_anonymous_declaration(b.sf.root, sym_value_module, mod_name)
+	mod_atom := b.intern_quoted(fs.remove_file_extension(b.sf.file_name))
+	sym := b.bind_anonymous_declaration_atom(b.sf.root, sym_value_module, mod_atom)
 	b.bound.symbol = sym
 }
 
@@ -1764,11 +1797,12 @@ fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
 
 fn (mut b Binder) declare_module_symbol(node mem.NodeId) ModuleInstanceState {
 	if !b.has_module_cache {
-		b.module_instance_cache = mem.new_flat_map_u32(8)
+		b.module_instance_cache = new_unmanaged_map_u32(8)
 		b.has_module_cache = true
 	}
 	b.module_ancestors.clear()
-	state := get_module_instance_state_with(b.sf, node, mut b.module_ancestors, mut b.module_instance_cache)
+	state := get_module_instance_state_unmanaged(b.sf, node, mut b.module_ancestors,
+		mut b.module_instance_cache)
 	instantiated := state != .non_instantiated
 	flags := if instantiated { sym_value_module } else { sym_namespace_module }
 	excludes := if instantiated { sym_value_module_excludes } else { sym_namespace_module_excludes }
@@ -2036,8 +2070,23 @@ fn (mut b Binder) bind_common_js_type_exports(module_sym mem.SymbolId) {
 	if export_equals == mem.nil_symbol_id {
 		return
 	}
-	keys := b.bound.symbol_tables.keys(module_exports).clone()
-	for k in keys {
+	src_keys := b.bound.symbol_tables.keys(module_exports)
+	n_keys := src_keys.len
+	if n_keys == 0 {
+		return
+	}
+	mut stack_buf := [64]mem.AtomId{}
+	mut keys_ptr := unsafe { &stack_buf[0] }
+	mut heap_keys := unsafe { &mem.AtomId(nil) }
+	if n_keys > 64 {
+		heap_keys = mem.alloc_noscan_array[mem.AtomId](n_keys)
+		keys_ptr = heap_keys
+	}
+	unsafe {
+		C.memcpy(keys_ptr, src_keys.data, uint(n_keys) * uint(sizeof(mem.AtomId)))
+	}
+	for i := 0; i < n_keys; i++ {
+		k := unsafe { keys_ptr[i] }
 		if k == export_equals_atom {
 			continue
 		}
@@ -2050,6 +2099,9 @@ fn (mut b Binder) bind_common_js_type_exports(module_sym mem.SymbolId) {
 			b.bound.symbol_tables.set(ee_exports, k, sym_id)
 			b.bound.symbols.get_mut(export_equals).flags |= sym_namespace_module
 		}
+	}
+	if heap_keys != unsafe { nil } {
+		mem.free_noscan(heap_keys)
 	}
 }
 
@@ -2197,7 +2249,7 @@ fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) 
 	name := fast_name_of(b.sf, node)
 	b.check_strict_mode_eval_or_arguments(node, name)
 	if name != mem.nil_node_id && !is_binding_pattern(b.sf, name) {
-		if is_variable_declaration_initialized_to_require(b.sf, node) {
+		if is_variable_declaration_initialized_to_require_atom(b.sf, node, b.cached.require_kw) {
 			b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
 		} else if is_block_or_catch_scoped(b.sf, node) {
 			b.bind_block_scoped_declaration(node, sym_block_scoped_variable, sym_block_scoped_variable_excludes)
@@ -2430,6 +2482,9 @@ fn (b &Binder) is_in_strict_mode(node mem.NodeId) bool {
 fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
 	atom := fast_ident_atom(b.sf, node)
 	c := &b.cached
+	if _likely_(u32(atom) - 1 >= c.max_kw_atom) {
+		return
+	}
 	is_future := (c.kw_implements != mem.empty_atom_id && atom == c.kw_implements)
 		|| (c.kw_interface != mem.empty_atom_id && atom == c.kw_interface)
 		|| (c.kw_let != mem.empty_atom_id && atom == c.kw_let)
@@ -2725,12 +2780,17 @@ fn (mut b Binder) bind_container_with_kind(node mem.NodeId, k ast.SyntaxKind, co
 	if k == .source_file && b.sf.is_js() {
 		// Deferred top-level JS @typedef/@callback tags run after CommonJS indicators are detected
 		if b.deferred_js_typedefs.len > 0 {
-			deferred := b.deferred_js_typedefs.clone()
-			b.deferred_js_typedefs.clear()
+			mut deferred := unsafe { b.deferred_js_typedefs }
+			b.deferred_js_typedefs = unsafe { empty_deferred_js_typedefs }
 			for info in deferred {
 				b.container = info.container
 				b.block_scope_container = info.block_scope_container
 				b.bind_js_typedef_or_callback_tag(info.tag)
+			}
+			unsafe {
+				if deferred.cap > 0 {
+					deferred.free()
+				}
 			}
 		}
 		if b.seen_common_js_module_indicator {

@@ -66,6 +66,7 @@ pub const bf_map_jsdoc_throws = u16(1) << 7
 pub const bf_map_symbol = u16(1) << 8
 pub const bf_map_locals = u16(1) << 9
 pub const bf_map_flow = u16(1) << 10
+pub const bf_atoms_cached = u16(1) << 14
 pub const bf_lazy_sentinel = u16(1) << 15
 
 // BoundFile stores all per-file binding state without mutating the frozen ast.SourceFileData.
@@ -110,6 +111,9 @@ pub mut:
 	symbol_count               u32
 	flow_count                 u32
 	unreachable_flow           mem.FlowId
+	cached_default_atom        mem.AtomId
+	cached_global_atom         mem.AtomId
+	cached_const_atom          mem.AtomId
 	u_sym                      UnmanagedMapU32
 	u_local_sym                UnmanagedMapU32
 	u_locals                   UnmanagedMapU32

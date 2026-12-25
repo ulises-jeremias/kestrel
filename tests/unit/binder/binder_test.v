@@ -685,7 +685,11 @@ declare namespace Intl {
 	assert bf.use_unmanaged_maps
 	assert bf.symbol_tables.use_small
 	assert bf.u_flow.count() == 0
-	assert bf.flow_count <= 1
+	assert bf.flow_count == 0
+	assert bf.flows.nodes.len == 0
+	assert bf.flows.nodes.cap == 0
+	assert bf.unreachable_flow == mem.nil_flow_id
+	assert bf.get_flow(mem.nil_flow_id).flags == binder.flow_none
 
 	win_sym := bf.lookup_local(sf.root, 'Window')
 	assert win_sym != mem.nil_symbol_id
@@ -699,4 +703,57 @@ declare namespace Intl {
 	bf.free()
 	mut sf_mut := sf
 	sf_mut.free()
+}
+
+fn test_wave16_binder_simd_cached_atoms_and_module_state() {
+	// Verify SIMD-accelerated ASCII helpers across short (<16B) and long (>=16B) inputs
+	assert binder.range_contains_ascii('declare global {}', 0, 14, 'namespace') == false
+	assert binder.range_contains_ascii('declare /* a long comment */ namespace global {}',
+		0, 39, 'namespace') == true
+	assert binder.range_contains_ascii('declare namespace global {}', 0, 18, 'namespace') == true
+	assert binder.range_contains_ascii('abcdef', 1, 5, 'cde') == true
+	assert binder.range_contains_ascii('abcdef', 1, 4, 'cde') == false
+	assert binder.slice_eq_ascii('  "use strict";', 2, 14, '"use strict"') == true
+	assert binder.slice_eq_ascii('  "use strict";', 2, 13, '"use strict"') == false
+
+	// Verify cached NameResolver atoms + preseeded AtomTable + alias module instance state
+	src := '
+const value = [1, 2] as const;
+export default function main() { return value; }
+namespace TypeOnly {
+	export interface Foo { a: number; }
+	type Hidden = string;
+	export { Hidden };
+}
+namespace Instantiated {
+	export const x = 1;
+	export { x as y };
+}
+'
+	mut pre_atoms := mem.new_preseeded_atom_table()
+	sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: 'w16.ts'
+		path:      '/w16.ts'
+	}, src, .ts, pre_atoms, unsafe { nil })
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	assert (bf.lazy_init_mask & binder.bf_atoms_cached) != 0
+	assert bf.cached_default_atom != mem.empty_atom_id
+	assert bf.cached_const_atom != mem.empty_atom_id
+
+	nr := binder.new_name_resolver(&bf, mod.CompilerOptions{}, binder.nil_symbol_table_id)
+	assert nr.default_atom == bf.cached_default_atom
+	assert nr.const_atom == bf.cached_const_atom
+	assert nr.resolve(sf.root, 'main', binder.sym_function) != mem.nil_symbol_id
+	assert nr.resolve(sf.root, 'const', binder.sym_value) == mem.nil_symbol_id
+
+	stmts := sf.statement_nodes()
+	type_only_ns := stmts[2]
+	inst_ns := stmts[3]
+	assert binder.get_module_instance_state(&sf, type_only_ns) == .non_instantiated
+	assert binder.get_module_instance_state(&sf, inst_ns) == .instantiated
+
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+	pre_atoms.free()
 }
