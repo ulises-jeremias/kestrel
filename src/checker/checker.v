@@ -245,8 +245,14 @@ pub mut:
 	object_has_tp_cache        mem.SwissMapU64[u8]
 	object_free_tp_cache       mem.SwissMapU64[u8]
 	active_instantiations      GuardMapU64[mem.TypeId]
+	inst_active_keys           [8]u64
+	inst_active_vals           [8]mem.TypeId
+	inst_stack_len             int
 	active_sig_insts           GuardMapU64[mem.SignatureId]
 	active_sig_inst_ids        GuardMapU64[u8]
+	sig_inst_active_keys       [8]u64
+	sig_inst_active_ids        [8]u32
+	sig_inst_stack_len         int
 	mapped_eval_depth          int
 	iterated_type_depth        int
 	in_free_vars_check         bool

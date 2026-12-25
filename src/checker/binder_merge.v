@@ -788,13 +788,13 @@ fn (mut env ProgramEnv) merge_all_files() {
 			did_parallel_sym_merge = true
 			env.identity_local_to_global = true
 			// Parallel Phase 1A: populate env.symbols, decl_arena, parent, export_symbol, child_edges
-			if n_files >= 64 && env.local_to_global_cap >= 16384 {
+			if n_files >= 256 && env.local_to_global_cap >= 64_000 {
 				mut next_f := u64(0)
-				n_workers := if env.local_to_global_cap >= 120_000 && n_files >= 512 {
+				n_workers := if env.local_to_global_cap >= 650_000 && n_files >= 1536 {
 					8
-				} else if env.local_to_global_cap >= 45_000 && n_files >= 256 {
+				} else if env.local_to_global_cap >= 450_000 && n_files >= 1024 {
 					6
-				} else if env.local_to_global_cap >= 30_000 {
+				} else if env.local_to_global_cap >= 220_000 && n_files >= 512 {
 					4
 				} else {
 					2
@@ -1279,7 +1279,13 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 @[direct_array_access]
 fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32, file_edge_start []u32, file_m_start []int, file_e_start []int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
-	batch := if n < 2048 { 8 } else { 32 }
+	batch := if n < 512 {
+		16
+	} else if n < 2048 {
+		24
+	} else {
+		32
+	}
 	child_dir := env.child_edges.dir_ptr
 	for {
 		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, u64(batch))
@@ -1347,8 +1353,10 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 						p.value_file = fid
 						p.value_decl = lsym.value_decl
 					}
-					p.decl_start = d_start
-					p.decl_len = d_len
+					if d_len > 0 {
+						p.decl_start = d_start
+						p.decl_len = d_len
+					}
 					if lsym.parent != mem.nil_symbol_id {
 						p.parent = GlobalSymbolId(sym_base + u32(lsym.parent))
 					}
