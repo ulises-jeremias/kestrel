@@ -789,26 +789,54 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 		}
 		head_ptr := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
 		mut n1 := 0
-		for n1 < 8192 {
+		mut eof := false
+		for 8192 - n1 >= 512 {
 			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(head_ptr + n1), voidptr(i64(8192 - n1))) })
-			if nr <= 0 {
+			if nr == 0 {
+				eof = true
 				break
+			}
+			if nr < 0 {
+				err_no := C.errno
+				if err_no == C.EINTR {
+					continue
+				}
+				if err_no == C.EINVAL && n1 > 0 {
+					break
+				}
+				unsafe {
+					C.close(fd)
+					mem.free_noscan(head_ptr)
+				}
+				return unsafe { nil }, 0, 0
 			}
 			n1 += nr
 		}
-		if n1 <= 0 {
+		if n1 <= 0 && eof {
 			unsafe {
 				C.close(fd)
 				mem.free_noscan(head_ptr)
 			}
 			return unsafe { nil }, 0, 1
 		}
-		if n1 >= 8192 {
+		if !eof {
 			tbuf := unsafe { &u8(mem.alloc_noscan_raw(4096)) }
 			for {
 				nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(tbuf), voidptr(i64(4096))) })
-				if nr <= 0 {
+				if nr == 0 {
 					break
+				}
+				if nr < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					unsafe {
+						C.close(fd)
+						mem.free_noscan(tbuf)
+						mem.free_noscan(head_ptr)
+					}
+					overflow.clear()
+					return unsafe { nil }, 0, 0
 				}
 				old_len := overflow.len
 				unsafe {

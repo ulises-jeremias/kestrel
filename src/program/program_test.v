@@ -683,10 +683,10 @@ fn test_skip_flows_klib_and_dts_computed_prop_safety() {
 }
 
 fn test_hash_joined_bytes_64_parity() {
-	base_dir := '/home/user/workspace/project/node_modules/package_alpha'
-	base_name := 'index.d.ts.extra.segment.txt'
-	for dlen in 0 .. 28 {
-		for nlen in 1 .. 28 {
+	base_dir := '/home/user/workspace/project/node_modules/package_alpha/dist/esm/subpath/very/long/directory/prefix/to/exercise/multi/block/hashing/beyond/128/bytes'
+	base_name := 'index.d.ts.extra.segment.with.very.long.filename.for.hash.parity.testing.0123456789'
+	for dlen in 0 .. base_dir.len + 1 {
+		for nlen in 1 .. base_name.len + 1 {
 			d := base_dir[..dlen]
 			n := base_name[..nlen]
 			full_no_sep := '${d}/${n}'
@@ -700,4 +700,32 @@ fn test_hash_joined_bytes_64_parity() {
 			}
 		}
 	}
+}
+
+fn test_sharded_dir_cache_large_directory_getdents64() {
+	tmp := make_temp_dir('large_dir_getdents64')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	big_dir := fs.combine_paths(tmp, 'many_entries')
+	os.mkdir_all(big_dir) or { panic(err) }
+	// 450 entries with ~55-byte filenames -> > 32 KiB of linux_dirent64 records
+	mut names := []string{cap: 450}
+	for i in 0 .. 450 {
+		nm := 'long_module_entry_name_for_getdents64_overflow_test_${i:04}.d.ts'
+		names << nm
+		os.write_file(fs.combine_paths(big_dir, nm), 'export const v${i}: number;\n') or {
+			panic(err)
+		}
+	}
+	mut cache := new_sharded_dir_cache(fs.new_os_fs())
+	defer {
+		cache.free()
+	}
+	for nm in names {
+		p := fs.combine_paths(big_dir, nm)
+		assert cache.file_exists(p)
+		assert !cache.directory_exists(p)
+	}
+	assert !cache.file_exists(fs.combine_paths(big_dir, 'nonexistent_entry_9999.d.ts'))
 }
