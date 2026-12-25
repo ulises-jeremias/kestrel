@@ -1039,28 +1039,40 @@ fn (c &Checker) should_skip_file_diagnostics(sf &ast.SourceFileData) bool {
 
 fn (mut c Checker) reset_per_file_caches() {
 	c.ts2589_nil_count = 0
-	big_fr := c.flow_ref_cache.count() > 8192
-	c.flow_ref_cache.clear()
-	if big_fr {
-		c.flow_ref_cache.shrink_to_fit()
+	if c.flow_ref_cache.count() > 0 {
+		big_fr := c.flow_ref_cache.count() > 8192
+		c.flow_ref_cache.clear()
+		if big_fr {
+			c.flow_ref_cache.shrink_to_fit()
+		}
 	}
-	big_fa := c.flow_assign_cache.count() > 8192
-	c.flow_assign_cache.clear()
-	if big_fa {
-		c.flow_assign_cache.shrink_to_fit()
+	if c.flow_assign_cache.count() > 0 {
+		big_fa := c.flow_assign_cache.count() > 8192
+		c.flow_assign_cache.clear()
+		if big_fa {
+			c.flow_assign_cache.shrink_to_fit()
+		}
 	}
-	big_fs := c.flow_state_map.count() > 4096
-	c.flow_state_map.clear()
-	if big_fs {
-		c.flow_state_map.shrink_to_fit()
+	if c.flow_state_map.count() > 0 {
+		big_fs := c.flow_state_map.count() > 4096
+		c.flow_state_map.clear()
+		if big_fs {
+			c.flow_state_map.shrink_to_fit()
+		}
 	}
-	c.flow_state_entries.clear()
-	big_rc := c.resolved_call_sigs.count() > 8192
-	c.resolved_call_sigs.clear()
-	if big_rc {
-		c.resolved_call_sigs.shrink_to_fit()
+	if c.flow_state_entries.len > 0 {
+		c.flow_state_entries.clear()
 	}
-	c.active_call_exprs.clear()
+	if c.resolved_call_sigs.count() > 0 {
+		big_rc := c.resolved_call_sigs.count() > 8192
+		c.resolved_call_sigs.clear()
+		if big_rc {
+			c.resolved_call_sigs.shrink_to_fit()
+		}
+	}
+	if c.active_call_exprs.count() > 0 {
+		c.active_call_exprs.clear()
+	}
 	for k in c.inf_ctx_used .. c.inf_ctx_pool.len {
 		if c.inf_ctx_pool[k].has_tp_cache.count() > 2048 {
 			c.inf_ctx_pool[k].has_tp_cache.clear()
@@ -1216,10 +1228,7 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	if c.flow_depth == 0 && (prev_file != file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
 	}
-	unsafe {
-		c.file_diagnostics.free()
-	}
-	c.file_diagnostics = []diag.Diagnostic{}
+	c.file_diagnostics.clear()
 	stmts := c.sf.statement_nodes()
 	for stmt in stmts {
 		if c.is_cancelled() {
@@ -1234,10 +1243,7 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 		}
 		c.check_source_element(stmt)
 	}
-	unsafe {
-		c.file_diagnostics.free()
-	}
-	c.file_diagnostics = []diag.Diagnostic{}
+	c.file_diagnostics.clear()
 	c.is_part_worker = false
 }
 
@@ -1677,6 +1683,10 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 			}
 			if init != mem.nil_node_id {
 				init_ty := c.check_expression_with_contextual_type(init, prop_ty)
+				if (c.store.flags(prop_ty) & (tf_any | tf_unknown)) == 0
+					&& prop_ty != c.store.undefined_type {
+					c.check_type_assignable_to(init_ty, prop_ty, el)
+				}
 				prop_ty = c.get_union_type_2(c.get_non_nullable_type(prop_ty), init_ty)
 			}
 			if binder.is_binding_pattern(c.sf, name) {
@@ -1709,6 +1719,10 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 			}
 			if init != mem.nil_node_id {
 				init_ty := c.check_expression_with_contextual_type(init, elem_ty)
+				if (c.store.flags(elem_ty) & (tf_any | tf_unknown)) == 0
+					&& elem_ty != c.store.undefined_type {
+					c.check_type_assignable_to(init_ty, elem_ty, el)
+				}
 				elem_ty = c.get_union_type_2(c.get_non_nullable_type(elem_ty), init_ty)
 			}
 			if binder.is_binding_pattern(c.sf, name) {
