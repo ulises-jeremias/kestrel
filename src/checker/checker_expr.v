@@ -189,36 +189,55 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 }
 
 fn (mut c Checker) is_literal_of_contextual_type(cand mem.TypeId, ctx_ty mem.TypeId) bool {
-	if ctx_ty == mem.nil_type_id {
+	return c.is_literal_of_contextual_type_depth(cand, ctx_ty, 0)
+}
+
+fn (mut c Checker) is_literal_of_contextual_type_depth(cand mem.TypeId, ctx_ty mem.TypeId, depth int) bool {
+	if ctx_ty == mem.nil_type_id || depth > 4 {
 		return false
 	}
 	f := c.store.flags(ctx_ty)
+	cand_f := c.store.flags(cand)
+	if (cand_f & tf_template_literal) != 0 {
+		d0 := c.store.get(ctx_ty)
+		if d0.kind == .type_reference && d0.type0 != mem.nil_type_id
+			&& (c.store.get(d0.type0).object_flags & of_alias_target) != 0 {
+			exp := if d0.scalar1 > 0 {
+				c.expand_deferred_alias_type_ref(ctx_ty)
+			} else {
+				c.get_declared_type_of_symbol(c.store.get(d0.type0).symbol)
+			}
+			if exp != mem.nil_type_id && exp != ctx_ty {
+				return c.is_literal_of_contextual_type_depth(cand, exp, depth + 1)
+			}
+		}
+	}
 	if (f & (tf_union | tf_intersection)) != 0 {
 		d := c.store.get(ctx_ty)
 		for i in 0 .. d.scalar1 {
-			if c.is_literal_of_contextual_type(cand, c.store.type_list_at(d.scalar0 + i)) {
+			if c.is_literal_of_contextual_type_depth(cand, c.store.type_list_at(d.scalar0 + i),
+				depth + 1) {
 				return true
 			}
 		}
 		return false
 	}
-	cand_f := c.store.flags(cand)
 	if (f & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
 		con := c.get_base_constraint_of_type(ctx_ty)
 		if con == mem.nil_type_id {
 			return false
 		}
 		cf := c.store.flags(con)
-		if ((cf & tf_string) != 0 && (cand_f & tf_string_literal) != 0)
+		if ((cf & tf_string) != 0 && (cand_f & (tf_string_literal | tf_template_literal)) != 0)
 			|| ((cf & tf_number) != 0 && (cand_f & tf_number_literal) != 0)
 			|| ((cf & tf_big_int) != 0 && (cand_f & tf_big_int_literal) != 0)
 			|| ((cf & tf_es_symbol) != 0 && (cand_f & tf_unique_es_symbol) != 0) {
 			return true
 		}
-		return c.is_literal_of_contextual_type(cand, con)
+		return c.is_literal_of_contextual_type_depth(cand, con, depth + 1)
 	}
 	return ((f & (tf_string_literal | tf_index | tf_template_literal | tf_string_mapping)) != 0
-		&& (cand_f & tf_string_literal) != 0)
+		&& (cand_f & (tf_string_literal | tf_template_literal)) != 0)
 		|| ((f & tf_number_literal) != 0 && (cand_f & tf_number_literal) != 0)
 		|| ((f & tf_big_int_literal) != 0 && (cand_f & tf_big_int_literal) != 0)
 		|| ((f & tf_boolean_literal) != 0 && (cand_f & tf_boolean_literal) != 0)
@@ -364,6 +383,10 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 				t_res
 			}
 			if (c.store.flags(res_tmpl) & tf_template_literal) != 0 {
+				if contextual != mem.nil_type_id
+					&& c.is_literal_of_contextual_type(res_tmpl, contextual) {
+					return res_tmpl
+				}
 				return c.store.string_type
 			}
 			return res_tmpl
@@ -1779,6 +1802,7 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 				}
 			}
 			.method_declaration {
+				c.check_type_parameters(c.sf.tree.type_parameters_of(p))
 				name_node := c.sf.tree.name_of(p)
 				natom := c.resolve_object_prop_name_atom(name_node)
 				mut ctx_prop := mem.nil_type_id
@@ -1804,7 +1828,18 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 						}
 					}
 					if csigs.len > 0 {
-						mat_csig_id := c.materialize_signature(csigs[0])
+						mut eff_csig_id := csigs[0]
+						raw_csig := c.store.get_sig(eff_csig_id)
+						if raw_csig.type_params_len > 0 {
+							impl_tps := c.get_type_parameters_of_declaration(p)
+							if impl_tps.len == int(raw_csig.type_params_len) {
+								ctx_tps := c.store.type_list_slice(raw_csig.type_params_start,
+									raw_csig.type_params_len)
+								eff_csig_id = c.instantiate_signature(eff_csig_id,
+									c.store.create_type_mapper(ctx_tps, impl_tps))
+							}
+						}
+						mat_csig_id := c.materialize_signature(eff_csig_id)
 						csig := c.store.get_sig(mat_csig_id)
 						if csig.params_len > 0 {
 							ctx_params = c.store.sig_param_slice(csig.params_start, csig.params_len)
@@ -3774,7 +3809,18 @@ fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.Typ
 			}
 		}
 		if csigs.len > 0 {
-			mat_csig_id := c.materialize_signature(csigs[0])
+			mut eff_csig_id := csigs[0]
+			raw_csig := c.store.get_sig(eff_csig_id)
+			if raw_csig.type_params_len > 0 {
+				impl_tps := c.get_type_parameters_of_declaration(node)
+				if impl_tps.len == int(raw_csig.type_params_len) {
+					ctx_tps := c.store.type_list_slice(raw_csig.type_params_start,
+						raw_csig.type_params_len)
+					eff_csig_id = c.instantiate_signature(eff_csig_id, c.store.create_type_mapper(ctx_tps,
+						impl_tps))
+				}
+			}
+			mat_csig_id := c.materialize_signature(eff_csig_id)
 			csig := c.store.get_sig(mat_csig_id)
 			if csig.params_len > 0 {
 				ctx_params = c.store.sig_param_slice(csig.params_start, csig.params_len)
@@ -3911,7 +3957,12 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 		p_ty := if pv.type_node != mem.nil_node_id {
 			c.get_type_from_type_node(pv.type_node)
 		} else if pv.initializer != mem.nil_node_id {
-			c.get_widened_mutable_type(c.check_expression(pv.initializer))
+			init_ty := c.get_widened_mutable_type(c.check_expression(pv.initializer))
+			if binder.is_binding_pattern(c.sf, pv.name) {
+				c.merge_binding_pattern_defaults_into_type(pv.name, init_ty)
+			} else {
+				init_ty
+			}
 		} else {
 			c.store.any_type
 		}
@@ -6467,7 +6518,12 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 		if pv.type_node != mem.nil_node_id {
 			p_ty = c.get_type_from_type_node(pv.type_node)
 		} else if pv.initializer != mem.nil_node_id && !skip_body_ret {
-			p_ty = c.get_widened_mutable_type(c.check_expression(pv.initializer))
+			init_ty := c.get_widened_mutable_type(c.check_expression(pv.initializer))
+			p_ty = if binder.is_binding_pattern(c.sf, pv.name) {
+				c.merge_binding_pattern_defaults_into_type(pv.name, init_ty)
+			} else {
+				init_ty
+			}
 		} else {
 			cp_ty := if is_rest {
 				c.get_contextual_rest_param_type_from_slice(ctx_params, i)

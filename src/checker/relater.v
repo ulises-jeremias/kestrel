@@ -1513,11 +1513,30 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 	// 4. Intersection target: source must be related to EVERY member of target
 	if (tf & tf_intersection) != 0 {
 		mut has_complex_member := false
+		mut all_obj_members := true
 		for i in 0 .. td.scalar1 {
-			m := c.store.type_list_at(td.scalar0 + i)
-			if (c.store.flags(m) & (tf_union | tf_type_parameter | tf_conditional | tf_indexed_access | tf_any | tf_unknown)) != 0 {
+			mf := c.store.flags(c.store.type_list_at(td.scalar0 + i))
+			if (mf & (tf_union | tf_type_parameter | tf_conditional | tf_indexed_access | tf_any | tf_unknown)) != 0 {
 				has_complex_member = true
+				all_obj_members = false
 				break
+			}
+			if (mf & tf_object) == 0 {
+				all_obj_members = false
+			}
+		}
+		if all_obj_members && !state.skip_weak_and_excess
+			&& (sf & tf_primitive) != 0 && (sf & (tf_undefined | tf_null | tf_void)) == 0 {
+			boxed := c.get_apparent_type(source)
+			if boxed != source && boxed != mem.nil_type_id {
+				tm := c.resolve_structured_type_members(target)
+				sm := c.resolve_structured_type_members(boxed)
+				sm_ptr := c.store.props.view_ptr(sm.props_start, sm.props_len)
+				tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
+				if !c.check_weak_and_excess_properties(boxed, target, c.store.get(boxed),
+					sm, tm, sm_ptr, tm_ptr, mut state) {
+					return .false_
+				}
 			}
 		}
 		if !has_complex_member && (sf & tf_object) != 0 {
@@ -2561,7 +2580,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 		all_opt := !tm.has_required_prop
 		if all_opt && sm.props_len > 0 {
 			mut has_common := false
-			use_t_lin := tm.props_len < 48 && !isnil(tm_ptr)
+			use_t_lin := tm.props_len < 24 && !isnil(tm_ptr)
 			for si in 0 .. sm.props_len {
 				sp_atom := if !isnil(sm_ptr) {
 					unsafe { sm_ptr[si].name_atom }
@@ -2597,7 +2616,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 	// 2. Excess property check for fresh object literal
 	if (sd.object_flags & of_fresh_literal) != 0 && tm.indices_len == 0 && !c.is_empty_object_type(target) {
 		is_jsx := (sd.object_flags & of_jsx_attributes) != 0
-		use_t_lin := tm.props_len < 48 && !isnil(tm_ptr)
+		use_t_lin := tm.props_len < 24 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
 			sp := if !isnil(sm_ptr) {
 				unsafe { sm_ptr[si] }
@@ -2831,6 +2850,10 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		&& state.error_node == mem.nil_node_id {
 		return .false_
 	}
+	if sm.props_len == 0 && !sm.has_string_index && !tm.has_required_prop && tm.indices_len == 0
+		&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 {
+		return .true_
+	}
 
 	// 3. Properties relation
 	mut s_this_mapper := nil_mapper_id
@@ -2848,7 +2871,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		}
 	}
 	if !tm.has_required_prop && tm.props_len >= 16 && sm.props_len < tm.props_len {
-		use_t_lin := tm.props_len < 48 && !isnil(tm_ptr)
+		use_t_lin := tm.props_len < 24 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
 			sp := if !isnil(sm_ptr) {
 				unsafe { sm_ptr[si] }
@@ -2935,7 +2958,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 		}
 	} else {
-		use_s_lin := sm.props_len < 48 && !isnil(sm_ptr)
+		use_s_lin := sm.props_len < 24 && !isnil(sm_ptr)
 		for ti in 0 .. tm.props_len {
 			tp := if !isnil(tm_ptr) {
 				unsafe { tm_ptr[ti] }
@@ -3125,6 +3148,18 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					}
 				}
 			}
+			if !sig_ok && tm.call_sigs_len > 1 {
+				erased_t := c.erase_sig_type_params(tsig_id)
+				for si in 0 .. sm.call_sigs_len {
+					ssig_id := c.store.sig_list_at(sm.call_sigs_start + si)
+					erased_s := c.erase_sig_type_params(ssig_id)
+					if (erased_t != tsig_id || erased_s != ssig_id)
+						&& c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
+						sig_ok = true
+						break
+					}
+				}
+			}
 			if !sig_ok {
 				return .false_
 			}
@@ -3158,6 +3193,18 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					}
 				}
 			}
+			if !sig_ok && tm.ctor_sigs_len > 1 {
+				erased_t := c.erase_sig_type_params(tsig_id)
+				for si in 0 .. sm.ctor_sigs_len {
+					ssig_id := c.store.sig_list_at(sm.ctor_sigs_start + si)
+					erased_s := c.erase_sig_type_params(ssig_id)
+					if (erased_t != tsig_id || erased_s != ssig_id)
+						&& c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
+						sig_ok = true
+						break
+					}
+				}
+			}
 			if !sig_ok {
 				return .false_
 			}
@@ -3165,6 +3212,32 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	}
 
 	return .true_
+}
+
+fn (mut c Checker) erase_sig_type_params(sig_id mem.SignatureId) mem.SignatureId {
+	if sig_id == mem.nil_signature_id {
+		return sig_id
+	}
+	sig := c.store.get_sig(sig_id)
+	if sig.type_params_len == 0 {
+		return sig_id
+	}
+	n := int(sig.type_params_len)
+	tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+	if n <= 8 {
+		mut anys := [8]mem.TypeId{}
+		for i in 0 .. n {
+			anys[i] = c.store.any_type
+		}
+		mapper := c.store.create_type_mapper(tps, ptr_view(unsafe { &anys[0] }, n))
+		return c.instantiate_signature(sig_id, mapper)
+	}
+	mut h_anys := []mem.TypeId{len: n, init: c.store.any_type}
+	mapper := c.store.create_type_mapper(tps, h_anys)
+	unsafe {
+		h_anys.free()
+	}
+	return c.instantiate_signature(sig_id, mapper)
 }
 
 fn (c &Checker) has_property_named(props []PropertyInfo, name mem.AtomId) bool {

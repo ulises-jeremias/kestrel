@@ -1930,13 +1930,17 @@ pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec str
 				'${joined}.tsx',
 				'${joined}.d.ts',
 				'${joined}.mts',
+				'${joined}.d.mts',
 				'${joined}.cts',
+				'${joined}.d.cts',
 				'${joined}.js',
 				'${joined}.jsx',
 				'${joined}.json',
 				fs.combine_paths(joined, 'index.ts'),
 				fs.combine_paths(joined, 'index.tsx'),
 				fs.combine_paths(joined, 'index.d.ts'),
+				fs.combine_paths(joined, 'index.d.mts'),
+				fs.combine_paths(joined, 'index.d.cts'),
 				fs.combine_paths(joined, 'index.js'),
 			]
 			for cand in candidates {
@@ -1944,10 +1948,24 @@ pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec str
 					return fid
 				}
 			}
-			// Handle .js -> .ts ESM specifier mapping
-			if clean.ends_with('.js') || clean.ends_with('.mjs') || clean.ends_with('.cjs') {
+			// Handle .js/.mjs/.cjs -> .ts/.mts/.d.mts/.cts/.d.cts ESM specifier mapping
+			if clean.ends_with('.js') {
 				stem := joined[..joined.len - 3]
-				for ext in ['.ts', '.tsx', '.d.ts', '.mts', '.cts'] {
+				for ext in ['.ts', '.tsx', '.d.ts', '.mts', '.d.mts', '.cts', '.d.cts'] {
+					if fid := env.file_by_path['${stem}${ext}'] {
+						return fid
+					}
+				}
+			} else if clean.ends_with('.mjs') {
+				stem := joined[..joined.len - 4]
+				for ext in ['.mts', '.d.mts', '.ts', '.tsx', '.d.ts'] {
+					if fid := env.file_by_path['${stem}${ext}'] {
+						return fid
+					}
+				}
+			} else if clean.ends_with('.cjs') {
+				stem := joined[..joined.len - 4]
+				for ext in ['.cts', '.d.cts', '.ts', '.tsx', '.d.ts'] {
 					if fid := env.file_by_path['${stem}${ext}'] {
 						return fid
 					}

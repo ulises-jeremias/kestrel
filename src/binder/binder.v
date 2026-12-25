@@ -166,7 +166,7 @@ fn lookup_pos_node(entries []PosNodeEntry, key i64) ?mem.NodeId {
 pub struct Binder {
 pub mut:
 	sf                              &ast.SourceFileData = unsafe { nil }
-	bound                           BoundFile
+	bound                           &BoundFile          = unsafe { nil }
 	cached                          BinderAtoms
 	container                       mem.NodeId
 	this_container                  mem.NodeId
@@ -209,17 +209,53 @@ pub mut:
 // Public Entrypoints (Thread-safe per-file binding)
 // ============================================================================
 
+// bind_source_file binds `sf` into a returned BoundFile.
 pub fn bind_source_file(sf &ast.SourceFileData, opts mod.CompilerOptions) BoundFile {
+	mut out := BoundFile{}
+	bind_source_file_into(mut out, sf, opts)
+	return out
+}
+
+// bind_source_file_into binds `sf` directly into caller-owned `out`.
+pub fn bind_source_file_into(mut out BoundFile, sf &ast.SourceFileData, opts mod.CompilerOptions) {
 	eff_atoms := if isnil(sf.tree.atoms) {
 		mem.new_atom_table()
 	} else {
 		unsafe { sf.tree.atoms }
 	}
 	cached := init_binder_atoms(eff_atoms)
-	return bind_source_file_with_atoms(sf, opts, eff_atoms, cached)
+	bind_source_file_with_atoms_into(mut out, sf, opts, eff_atoms, cached)
 }
 
+// bind_source_file_with_atoms binds `sf` using pre-resolved atoms into a returned BoundFile.
 pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) BoundFile {
+	mut out := BoundFile{}
+	bind_source_file_with_atoms_into(mut out, sf, opts, eff_atoms, cached)
+	return out
+}
+
+// bind_source_file_with_atoms_into zeroes `out` and binds `sf` directly in place.
+pub fn bind_source_file_with_atoms_into(mut out BoundFile, sf &ast.SourceFileData, opts mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
+	unsafe {
+		C.memset(voidptr(&out), 0, sizeof(BoundFile))
+	}
+	bind_source_file_with_atoms_into_zeroed(mut out, sf, opts, eff_atoms, cached)
+}
+
+// bind_source_file_into_zeroed binds `sf` directly into a caller-zeroed (e.g. calloc) `out`
+// without clearing `out` a second time or copying BoundFile by value.
+pub fn bind_source_file_into_zeroed(mut out BoundFile, sf &ast.SourceFileData, opts mod.CompilerOptions) {
+	eff_atoms := if isnil(sf.tree.atoms) {
+		mem.new_atom_table()
+	} else {
+		unsafe { sf.tree.atoms }
+	}
+	cached := init_binder_atoms(eff_atoms)
+	bind_source_file_with_atoms_into_zeroed(mut out, sf, opts, eff_atoms, cached)
+}
+
+// bind_source_file_with_atoms_into_zeroed binds `sf` using pre-resolved atoms directly into zeroed `out`.
+pub fn bind_source_file_with_atoms_into_zeroed(mut out BoundFile, sf &ast.SourceFileData, opts mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
 	file_strict := opts.always_strict != .ts_false
 		|| sf.external_module_indicator != mem.nil_node_id
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
@@ -233,15 +269,15 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	}
 	est_flows := if sf.is_declaration_file {
 		0
-	} else if raw_nodes / 8 + 4 > 6 {
-		raw_nodes / 8 + 4
+	} else if raw_nodes / 4 + 8 > 8 {
+		raw_nodes / 4 + 8
 	} else {
-		6
+		8
 	}
 	est_flow_map := if sf.is_declaration_file {
 		0
 	} else {
-		c := int(sf.identifier_count) / 2 + raw_nodes / 10
+		c := int(sf.identifier_count) / 2 + raw_nodes / 8
 		if c > 8 { c } else { 8 }
 	}
 	est_tables := if est_syms / 2 + 2 > 4 { est_syms / 2 + 2 } else { 4 }
@@ -254,52 +290,41 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	use_small_tables := true
 	skip_flow := sf.is_declaration_file
 
+	unsafe {
+		mut sf_slot := &&ast.SourceFileData(voidptr(&out.sf))
+		*sf_slot = sf
+	}
+	out.atoms = unsafe { eff_atoms }
+	out.symbols = new_symbol_slab(est_syms)
+	out.symbol_tables = new_symbol_table_pool_ex(est_tables, est_ak, use_small_tables)
+	out.use_unmanaged_maps = use_small_tables
+	out.flows = new_flow_pool(est_flows)
+	out.bind_diagnostics = unsafe { empty_diagnostics }
+	out.ambient_modules = unsafe { empty_ambient_modules }
+	out.pattern_ambient_modules = unsafe { empty_pattern_modules }
+	out.module_augmentations = unsafe { empty_node_ids }
+	out.module_export_symbols = unsafe { empty_symbol_ids }
+	out.js_doc_throws = unsafe { empty_js_doc_throws }
+	out.external_module_indicator = sf.external_module_indicator
+	out.common_js_module_indicator = sf.common_js_module_indicator
+	out.assignments = unsafe { empty_assignments }
+	out.private_name_classes = unsafe { empty_node_ids }
+	out.decl_arena = unsafe { empty_node_ids }
+	out.lazy_init_mask = bf_lazy_sentinel | bf_atoms_cached
+	out.cached_default_atom = cached.default_sym
+	out.cached_global_atom = cached.global_kw
+	out.cached_const_atom = cached.const_kw
+	out.u_sym = new_unmanaged_map_u32(est_syms)
+	if est_flow_map > 0 {
+		out.u_flow = new_unmanaged_map_u32(est_flow_map)
+	}
+
 	mut b := Binder{
 		sf:                          unsafe { sf }
+		bound:                       unsafe { &out }
 		cached:                      cached
 		file_is_strict:              file_strict
 		skip_flow:                   skip_flow
-		bound:                       BoundFile{
-			sf:                         unsafe { sf }
-			atoms:                      unsafe { eff_atoms }
-			symbols:                    new_symbol_slab(est_syms)
-			symbol_tables:              new_symbol_table_pool_ex(est_tables, est_ak, use_small_tables)
-			use_unmanaged_maps:         use_small_tables
-			node_to_symbol:             empty_ro_flat_map
-			node_to_local_symbol:       empty_ro_flat_map
-			node_to_locals:             empty_ro_flat_map
-			node_to_next_container:     empty_ro_flat_map
-			node_to_flow:               empty_ro_flat_map
-			node_to_end_flow:           empty_ro_flat_map
-			node_to_return_flow:        empty_ro_flat_map
-			node_to_fallthrough_flow:   empty_ro_flat_map
-			added_node_flags:           empty_ro_flat_map
-			cleared_node_flags:         empty_ro_flat_map
-			flows:                      new_flow_pool(est_flows)
-			bind_diagnostics:           unsafe { empty_diagnostics }
-			ambient_modules:            unsafe { empty_ambient_modules }
-			pattern_ambient_modules:    unsafe { empty_pattern_modules }
-			module_augmentations:       unsafe { empty_node_ids }
-			module_export_symbols:      unsafe { empty_symbol_ids }
-			js_doc_throws:              unsafe { empty_js_doc_throws }
-			node_to_jsdoc_throws:       empty_ro_flat_map
-			external_module_indicator:  sf.external_module_indicator
-			common_js_module_indicator: sf.common_js_module_indicator
-			assignments:                unsafe { empty_assignments }
-			private_name_classes:       unsafe { empty_node_ids }
-			decl_arena:                 unsafe { empty_node_ids }
-			unmanaged_decl_arena:       false
-			lazy_init_mask:             bf_lazy_sentinel | bf_atoms_cached
-			cached_default_atom:        cached.default_sym
-			cached_global_atom:         cached.global_kw
-			cached_const_atom:          cached.const_kw
-			u_sym:                      new_unmanaged_map_u32(est_syms)
-			u_flow:                     if est_flow_map > 0 {
-				new_unmanaged_map_u32(est_flow_map)
-			} else {
-				UnmanagedMapU32{}
-			}
-		}
 		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
 		module_instance_cache:       UnmanagedMapU32{}
@@ -382,7 +407,6 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			b.js_imports_by_pos.free()
 		}
 	}
-	return b.bound
 }
 
 struct ParallelBindState {

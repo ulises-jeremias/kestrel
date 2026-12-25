@@ -1762,6 +1762,7 @@ fn instantiate_snapshot_ex(snap &LibSnapshot, file_name string, path string, tex
 		export_statements:          snap.export_statements
 		has_arguments_identifier:   snap.has_arguments_identifier
 		text_len_cached:            u32(snap.text_len)
+		jsdoc_cache:                ast.empty_jsdoc_cache
 		tree:                       ast.AstTree{
 			pool:            mem.NodeSlabPool{
 				words:     words
@@ -2070,6 +2071,7 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 			lib_directives:             lib_directives
 			imports:                    imports
 			text_len_cached:            u32(hdr_text_len)
+			jsdoc_cache:                ast.empty_jsdoc_cache
 			tree:                       ast.AstTree{
 				atoms:           eff_atoms
 				frozen:          true
@@ -2177,6 +2179,7 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 		export_statements:          export_statements
 		has_arguments_identifier:   has_arguments_identifier
 		text_len_cached:            u32(hdr_text_len)
+		jsdoc_cache:                ast.empty_jsdoc_cache
 		tree:                       ast.AstTree{
 			pool:            mem.NodeSlabPool{
 				words:     words

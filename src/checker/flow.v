@@ -558,6 +558,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	mut back_dsts_buf := [64]int{}
 	mut back_dsts_len := 0
 	mut back_dsts_heap := []int{}
+	mut max_back_ant := 0
 	for i in 1 .. n {
 		fid := mem.FlowId(i)
 		fn_data := unsafe { &c.bf.flows.nodes[i] }
@@ -641,6 +642,9 @@ fn (mut c Checker) ensure_flow_skip_index() {
 						}
 					} else if ant >= i && ant < n {
 						has_back = true
+						if ant > max_back_ant {
+							max_back_ant = ant
+						}
 					}
 				}
 			} else if (fl & (binder.flow_label | binder.flow_loop_label)) != 0 {
@@ -654,6 +658,9 @@ fn (mut c Checker) ensure_flow_skip_index() {
 						}
 					} else if ant >= i && ant < n {
 						has_back = true
+						if ant > max_back_ant {
+							max_back_ant = ant
+						}
 					}
 				}
 			} else {
@@ -665,6 +672,9 @@ fn (mut c Checker) ensure_flow_skip_index() {
 					}
 				} else if ant >= i && ant < n {
 					has_back = true
+					if ant > max_back_ant {
+						max_back_ant = ant
+					}
 				}
 			}
 			if has_back {
@@ -737,10 +747,13 @@ fn (mut c Checker) ensure_flow_skip_index() {
 				min_dirty = bi
 			}
 		}
+		loop_limit := if max_back_ant + 1 < n { max_back_ant + 1 } else { n }
+		mut any_loop_pass := false
 		mut pass := 1
 		for pass < 10 && min_dirty < n {
 			pass++
-			for i in min_dirty .. n {
+			any_loop_pass = true
+			for i in min_dirty .. loop_limit {
 				fid := mem.FlowId(i)
 				fn_data := unsafe { &c.bf.flows.nodes[i] }
 				fl := fn_data.flags
@@ -844,6 +857,58 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			for i in min_dirty .. n {
 				c.flow_reach_opaque[i] = 1
 			}
+		} else if any_loop_pass && loop_limit < n {
+			for i in loop_limit .. n {
+				fid := mem.FlowId(i)
+				fn_data := unsafe { &c.bf.flows.nodes[i] }
+				fl := fn_data.flags
+				if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
+					continue
+				}
+				mut ro := c.flow_reach_opaque[i]
+				if ro != 0 {
+					continue
+				}
+				mut rb := c.flow_reach_bloom[i]
+				if (fl & binder.flow_reduce_label) != 0 {
+					rl := c.bf.flows.reduce_antecedent_len(fid)
+					for ri in 0 .. rl {
+						ant := int(c.bf.flows.reduce_antecedent_at(fid, ri))
+						if ant > 0 && ant < n {
+							ro |= c.flow_reach_opaque[ant]
+							if ro != 0 {
+								break
+							}
+							rb |= c.flow_reach_bloom[ant]
+						}
+					}
+				} else if (fl & (binder.flow_label | binder.flow_loop_label)) != 0 {
+					al := c.bf.flows.antecedent_len(fid)
+					for ai in 0 .. al {
+						ant := int(c.bf.flows.antecedent_at(fid, ai))
+						if ant > 0 && ant < n {
+							ro |= c.flow_reach_opaque[ant]
+							if ro != 0 {
+								break
+							}
+							rb |= c.flow_reach_bloom[ant]
+						}
+					}
+				} else {
+					ant := int(fn_data.antecedent)
+					if ant > 0 && ant < n {
+						ro |= c.flow_reach_opaque[ant]
+						if ro == 0 {
+							rb |= c.flow_reach_bloom[ant]
+						}
+					}
+				}
+				if ro != 0 {
+					c.flow_reach_opaque[i] = 1
+				} else if rb != c.flow_reach_bloom[i] {
+					c.flow_reach_bloom[i] = rb
+				}
+			}
 		}
 		if back_dsts_heap.len > 0 {
 			unsafe {
@@ -867,6 +932,13 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			}
 			fn_d := unsafe { &c.bf.flows.nodes[flow_id] }
 			fl := fn_d.flags
+			if (fl & binder.flow_unreachable) != 0 {
+				return c.store.never_type
+			}
+			if (fl & binder.flow_array_mutation) != 0 && fn_d.antecedent != mem.nil_flow_id {
+				flow_id = fn_d.antecedent
+				continue
+			}
 			if c.flow_node_opaque[flow_id] == 0
 				&& (c.flow_node_bloom[flow_id] & state.bloom_bit) == 0
 				&& (fl & (binder.flow_unreachable | binder.flow_start | binder.flow_call | binder.flow_reduce_label | binder.flow_loop_label)) == 0 {
@@ -4047,6 +4119,35 @@ fn (mut c Checker) is_definitely_assigned_at_flow(flow_id mem.FlowId, sym_id Glo
 			}
 		}
 		return true
+	}
+	if (f.flags & binder.flow_switch_clause) != 0 && f.clause_start == f.clause_end
+		&& f.switch_statement != mem.nil_node_id {
+		if c.is_definitely_assigned_at_flow(f.antecedent, sym_id, depth + 1) {
+			return true
+		}
+		sw_expr := c.sf.tree.expression_of(f.switch_statement)
+		case_block := c.sf.tree.get_node_field_row(f.switch_statement, &ast.slot_case_block)
+		if sw_expr != mem.nil_node_id && case_block != mem.nil_node_id {
+			sw_ty := c.check_expression(sw_expr)
+			if (c.store.flags(sw_ty) & (tf_any | tf_unknown)) == 0 {
+				clauses := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(case_block,
+					&ast.slot_clauses))
+				mut rem := sw_ty
+				for cl in clauses {
+					if c.sf.kind(cl) == .case_clause {
+						c_expr := c.sf.tree.expression_of(cl)
+						if c_expr != mem.nil_node_id {
+							c_ty := c.check_expression(c_expr)
+							rem = c.narrow_type_by_value_equality(rem, c_ty, false, true)
+						}
+					}
+				}
+				if (c.store.flags(rem) & tf_never) != 0 {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	return c.is_definitely_assigned_at_flow(f.antecedent, sym_id, depth + 1)
 }

@@ -44,6 +44,8 @@ pub:
 	kind CommentDirectiveKind
 }
 
+pub const empty_jsdoc_cache = map[u32][]mem.NodeId{}
+
 pub struct SourceFileParseOptions {
 pub:
 	file_name string
@@ -214,6 +216,8 @@ pub fn (mut sf SourceFileData) free() {
 				}
 			}
 		}
-		sf.jsdoc_cache.free()
+		if !isnil(sf.jsdoc_cache.data) && sf.jsdoc_cache.data != empty_jsdoc_cache.data {
+			sf.jsdoc_cache.free()
+		}
 	}
 }

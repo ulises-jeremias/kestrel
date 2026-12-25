@@ -365,7 +365,7 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 		}
 		unsafe {
 			if p.overflow.cap == 0 {
-				p.overflow = make_unmanaged_array[UnmanagedSymbolTableOverflow](2, 0)
+				p.overflow = make_unmanaged_array[UnmanagedSymbolTableOverflow](4, 0)
 			} else if p.overflow.len >= p.overflow.cap {
 				grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
 			}

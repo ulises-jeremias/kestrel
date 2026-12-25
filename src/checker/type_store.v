@@ -510,69 +510,71 @@ pub mut:
 	empty_object_type  mem.TypeId
 
 	// Interning caches (non-shared uses FlatMapU32/FlatMapU64; shared uses SharedHandleSet/SharedPairMap)
-	str_lit_map              mem.FlatMapU32
-	shared_str_lit_map       &mem.SharedPairMap = unsafe { nil }
-	fresh_str_lit_map        mem.FlatMapU32
-	shared_fresh_str_lit_map &mem.SharedPairMap = unsafe { nil }
-	num_lit_map              mem.SwissMapU64[mem.TypeId]
-	shared_num_lit_map       &mem.SharedPairMap = unsafe { nil }
-	fresh_num_lit_map        mem.SwissMapU64[mem.TypeId]
-	shared_fresh_num_lit_map &mem.SharedPairMap = unsafe { nil }
-	bigint_lit_map           mem.SwissMapU64[mem.TypeId]
-	shared_bigint_lit_map    &mem.SharedPairMap = unsafe { nil }
-	index_map                mem.SwissMapU64[mem.TypeId]
-	shared_index_map         &mem.SharedPairMap = unsafe { nil }
-	indexed_access_map       mem.SwissMapU64[mem.TypeId]
-	shared_indexed_access    &mem.SharedPairMap = unsafe { nil }
-	string_map_cache         mem.SwissMapU64[mem.TypeId]
-	shared_string_map        &mem.SharedPairMap = unsafe { nil }
-	substitution_map         mem.SwissMapU64[mem.TypeId]
-	shared_substitution_map  &mem.SharedPairMap = unsafe { nil }
-	instantiated_map         mem.SwissMapU64[mem.TypeId]
-	shared_type_ref_set      &mem.SharedHandleSet = unsafe { nil }
-	shared_single_tr_cache   &FastSharedPairCache = unsafe { nil }
-	shared_pair_tr_cache     &FastSharedPairCache = unsafe { nil }
-	shared_cycle_temp_cache  &FastSharedPairCache = unsafe { nil }
-	cycle_temp_cache         mem.SwissMapU64[u32]
-	shared_inst_cache        &FastSharedPairCache = unsafe { nil }
-	shared_sig_inst_cache    &FastSharedPairCache = unsafe { nil }
-	union_set                mem.SwissMapU64[mem.TypeId]
-	shared_union_set         &mem.SharedHandleSet = unsafe { nil }
-	intersection_set         mem.SwissMapU64[mem.TypeId]
-	shared_intersection_set  &mem.SharedHandleSet = unsafe { nil }
-	tuple_set                mem.SwissMapU64[mem.TypeId]
-	shared_tuple_set         &mem.SharedHandleSet = unsafe { nil }
-	members_ids              PageSlab[u64]
-	rm_plain_layouts         PageSlab[u64]
-	plain_bit_words          PageSlab[u64]
-	lazy_members             PageSlab[LazyMembers]
-	lazy_members_ids         PageSlab[u64]
-	lazy_prop_types          PageSlab[u64]
-	simple_mapper_map        mem.SwissMapU64[MapperId]
-	shared_simple_mapper     &mem.SharedPairMap   = unsafe { nil }
-	fast_simple_mapper       &FastSharedPairCache = unsafe { nil }
-	merged_mapper_map        mem.SwissMapU64[MapperId]
-	shared_merged_mapper     &mem.SharedPairMap   = unsafe { nil }
-	fast_merged_mapper       &FastSharedPairCache = unsafe { nil }
-	array_mapper_map         mem.SwissMapU64[MapperId]
-	shared_array_mapper      &mem.SharedHandleSet = unsafe { nil }
-	fast_array_mapper        &FastSharedPairCache = unsafe { nil }
-	alias_inst_map           mem.SwissMapU64[u32]
-	shared_alias_inst_set    &mem.SharedHandleSet = unsafe { nil }
-	mapped_set               mem.SwissMapU64[mem.TypeId]
-	shared_mapped_set        &mem.SharedHandleSet = unsafe { nil }
-	shared_evaluated_mapped  &mem.SharedPairMap   = unsafe { nil }
-	shared_this_types        &mem.SharedPairMap   = unsafe { nil }
-	fn_type_by_sig           mem.SwissMapU64[mem.TypeId]
-	shared_fn_type_by_sig    &mem.SharedPairMap = unsafe { nil }
-	sig_pred_map             mem.SwissMapU64[u32]
-	shared_sig_pred_map      &mem.SharedPairMap = unsafe { nil }
-	sig_mat_map              mem.SwissMapU64[mem.SignatureId]
-	shared_sig_mat_map       &mem.SharedPairMap = unsafe { nil }
-	fn_types_by_sig          PageSlab[u64]
-	tp_var_bits              PageSlab[u64]
-	has_this_type_bits       PageSlab[u64]
-	has_this_count           u64
+	str_lit_map               mem.FlatMapU32
+	shared_str_lit_map        &mem.SharedPairMap = unsafe { nil }
+	fresh_str_lit_map         mem.FlatMapU32
+	shared_fresh_str_lit_map  &mem.SharedPairMap = unsafe { nil }
+	num_lit_map               mem.SwissMapU64[mem.TypeId]
+	shared_num_lit_map        &mem.SharedPairMap = unsafe { nil }
+	fresh_num_lit_map         mem.SwissMapU64[mem.TypeId]
+	shared_fresh_num_lit_map  &mem.SharedPairMap = unsafe { nil }
+	bigint_lit_map            mem.SwissMapU64[mem.TypeId]
+	shared_bigint_lit_map     &mem.SharedPairMap = unsafe { nil }
+	index_map                 mem.SwissMapU64[mem.TypeId]
+	shared_index_map          &mem.SharedPairMap = unsafe { nil }
+	indexed_access_map        mem.SwissMapU64[mem.TypeId]
+	shared_indexed_access     &mem.SharedPairMap = unsafe { nil }
+	string_map_cache          mem.SwissMapU64[mem.TypeId]
+	shared_string_map         &mem.SharedPairMap = unsafe { nil }
+	substitution_map          mem.SwissMapU64[mem.TypeId]
+	shared_substitution_map   &mem.SharedPairMap = unsafe { nil }
+	instantiated_map          mem.SwissMapU64[mem.TypeId]
+	shared_type_ref_set       &mem.SharedHandleSet = unsafe { nil }
+	shared_single_tr_cache    &FastSharedPairCache = unsafe { nil }
+	shared_pair_tr_cache      &FastSharedPairCache = unsafe { nil }
+	shared_cycle_temp_cache   &FastSharedPairCache = unsafe { nil }
+	cycle_temp_cache          mem.SwissMapU64[u32]
+	shared_inst_cache         &FastSharedPairCache = unsafe { nil }
+	shared_sig_inst_cache     &FastSharedPairCache = unsafe { nil }
+	union_set                 mem.SwissMapU64[mem.TypeId]
+	shared_union_set          &mem.SharedHandleSet = unsafe { nil }
+	intersection_set          mem.SwissMapU64[mem.TypeId]
+	shared_intersection_set   &mem.SharedHandleSet = unsafe { nil }
+	tuple_set                 mem.SwissMapU64[mem.TypeId]
+	shared_tuple_set          &mem.SharedHandleSet = unsafe { nil }
+	members_ids               PageSlab[u64]
+	rm_plain_layouts          PageSlab[u64]
+	plain_bit_words           PageSlab[u64]
+	lazy_members              PageSlab[LazyMembers]
+	lazy_members_ids          PageSlab[u64]
+	lazy_prop_types           PageSlab[u64]
+	simple_mapper_map         mem.SwissMapU64[MapperId]
+	shared_simple_mapper      &mem.SharedPairMap   = unsafe { nil }
+	fast_simple_mapper        &FastSharedPairCache = unsafe { nil }
+	merged_mapper_map         mem.SwissMapU64[MapperId]
+	shared_merged_mapper      &mem.SharedPairMap   = unsafe { nil }
+	fast_merged_mapper        &FastSharedPairCache = unsafe { nil }
+	array_mapper_map          mem.SwissMapU64[MapperId]
+	shared_array_mapper       &mem.SharedHandleSet = unsafe { nil }
+	fast_array_mapper         &FastSharedPairCache = unsafe { nil }
+	alias_inst_map            mem.SwissMapU64[u32]
+	shared_alias_inst_set     &mem.SharedHandleSet = unsafe { nil }
+	mapped_set                mem.SwissMapU64[mem.TypeId]
+	shared_mapped_set         &mem.SharedHandleSet = unsafe { nil }
+	shared_evaluated_mapped   &mem.SharedPairMap   = unsafe { nil }
+	shared_this_types         &mem.SharedPairMap   = unsafe { nil }
+	fn_type_by_sig            mem.SwissMapU64[mem.TypeId]
+	shared_fn_type_by_sig     &mem.SharedPairMap = unsafe { nil }
+	sig_pred_map              mem.SwissMapU64[u32]
+	shared_sig_pred_map       &mem.SharedPairMap = unsafe { nil }
+	sig_mat_map               mem.SwissMapU64[mem.SignatureId]
+	shared_sig_mat_map        &mem.SharedPairMap = unsafe { nil }
+	resolved_sym_cache        mem.FlatMapU64[u32]
+	shared_resolved_sym_cache &FastSharedPairCache = unsafe { nil }
+	fn_types_by_sig           PageSlab[u64]
+	tp_var_bits               PageSlab[u64]
+	has_this_type_bits        PageSlab[u64]
+	has_this_count            u64
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
 	atom_length            mem.AtomId
@@ -764,7 +766,15 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_fn_type_by_sig = mem.new_shared_pair_map_with_cap(if is_small { 16 } else { 32 })
 		st.shared_sig_pred_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_sig_mat_map = mem.new_shared_pair_map_with_cap(16)
+		st.shared_resolved_sym_cache = new_fast_shared_pair_cache(if is_small {
+			16384
+		} else if is_med {
+			32768
+		} else {
+			65536
+		})
 	} else {
+		st.resolved_sym_cache = mem.new_flat_map_u64[u32](1024)
 		st.str_lit_map = mem.new_flat_map_u32(64)
 		st.fresh_str_lit_map = mem.new_flat_map_u32(64)
 		st.num_lit_map = mem.new_swiss_map_u64[mem.TypeId](64)
@@ -1095,7 +1105,7 @@ pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?Prope
 @[direct_array_access]
 fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
 	packed := if st.shared { stdatomic.load_u64(&rm.prop_map_packed) } else { rm.prop_map_packed }
-	if packed != 0 || rm.props_len < 48 {
+	if packed != 0 || rm.props_len < 24 {
 		return packed
 	}
 	mut st_mut := unsafe { st }
@@ -1202,7 +1212,7 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
 		return none
 	}
-	if rm.props_len >= 48 {
+	if rm.props_len >= 24 {
 		packed := st.ensure_prop_map_packed(rm)
 		pm_mask := u32(packed >> 32)
 		if pm_mask != 0 {
@@ -1245,7 +1255,7 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
 		return -1
 	}
-	if rm.props_len >= 48 {
+	if rm.props_len >= 24 {
 		packed := st.ensure_prop_map_packed(rm)
 		pm_mask := u32(packed >> 32)
 		if pm_mask != 0 {
@@ -2574,6 +2584,16 @@ fn eq_array_mapper_cb(raw voidptr, id u32) bool {
 	if md.kind != .array || md.list_len != u32(ctx.n) {
 		return false
 	}
+	p_ptr := ctx.st.mapper_pairs.view_ptr(md.list_start, u32(ctx.n))
+	if !isnil(p_ptr) {
+		for i in 0 .. ctx.n {
+			pair := unsafe { p_ptr[i] }
+			if pair.source != ctx.sources[i] || pair.target != ctx.targets[i] {
+				return false
+			}
+		}
+		return true
+	}
 	for i in 0 .. ctx.n {
 		pair := ctx.st.mapper_pairs.get(md.list_start + u32(i))
 		if pair.source != ctx.sources[i] || pair.target != ctx.targets[i] {
@@ -2853,18 +2873,23 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 	}
 	n := if sources.len < targets.len { sources.len } else { targets.len }
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(n)
-	mut all_eq := true
+	mut diff_cnt := 0
+	mut diff_idx := 0
 	for i in 0 .. n {
 		if sources[i] != targets[i] {
-			all_eq = false
+			diff_cnt++
+			diff_idx = i
 		}
 		h ^= u64(sources[i]) + 0x9e37_79b9_7f4a_7c15 + (h << 6) + (h >> 2)
 		h *= u64(0xbf58_476d_1ce4_e5b9)
 		h ^= u64(targets[i]) + 0x9e37_79b9_7f4a_7c15 + (h << 6) + (h >> 2)
 		h *= u64(0x94d0_49bb_1331_11eb)
 	}
-	if all_eq {
+	if diff_cnt == 0 {
 		return nil_mapper_id
+	}
+	if diff_cnt == 1 {
+		return st.create_simple_type_mapper(sources[diff_idx], targets[diff_idx])
 	}
 	h ^= h >> 31
 	if st.shared {
@@ -2873,11 +2898,22 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 				md := st.mappers.get(existing)
 				if md.kind == .array && md.list_len == u32(n) {
 					mut match_all := true
-					for i in 0 .. n {
-						pair := st.mapper_pairs.get(md.list_start + u32(i))
-						if pair.source != sources[i] || pair.target != targets[i] {
-							match_all = false
-							break
+					p_ptr := st.mapper_pairs.view_ptr(md.list_start, u32(n))
+					if !isnil(p_ptr) {
+						for i in 0 .. n {
+							pair := unsafe { p_ptr[i] }
+							if pair.source != sources[i] || pair.target != targets[i] {
+								match_all = false
+								break
+							}
+						}
+					} else {
+						for i in 0 .. n {
+							pair := st.mapper_pairs.get(md.list_start + u32(i))
+							if pair.source != sources[i] || pair.target != targets[i] {
+								match_all = false
+								break
+							}
 						}
 					}
 					if match_all {
@@ -4040,8 +4076,14 @@ pub fn (mut st TypeStore) free() {
 				free(st.shared_sig_mat_map)
 				st.shared_sig_mat_map = nil
 			}
+			if !isnil(st.shared_resolved_sym_cache) {
+				st.shared_resolved_sym_cache.free()
+				free(st.shared_resolved_sym_cache)
+				st.shared_resolved_sym_cache = nil
+			}
 		}
 	} else {
+		st.resolved_sym_cache.free()
 		st.str_lit_map.free()
 		st.fresh_str_lit_map.free()
 		st.num_lit_map.free()

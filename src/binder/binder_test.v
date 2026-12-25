@@ -426,3 +426,30 @@ export function caller() {
 	bf.free()
 	sf.free()
 }
+
+fn test_bind_source_file_into_zeroed() {
+	src := '
+export interface Foo { a: number; }
+export function bar(x: Foo): number {
+	if (x.a > 0) {
+		return x.a;
+	}
+	return 0;
+}
+'
+	mut sf := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
+	parser.parse_source_file_into(mut sf, ast.SourceFileParseOptions{
+		file_name: 'm.ts'
+		path:      '/m.ts'
+	}, src, .ts, unsafe { nil }, unsafe { nil })
+	mut bf := unsafe { &BoundFile(vcalloc(int(sizeof(BoundFile)))) }
+	bind_source_file_into_zeroed(mut bf, sf, mod.CompilerOptions{})
+	assert bf.sf == sf
+	assert bf.bind_diagnostics.len == 0
+	assert bf.lookup_symbol(bf.locals, 'Foo') != mem.nil_symbol_id
+	assert bf.lookup_symbol(bf.locals, 'bar') != mem.nil_symbol_id
+	assert bf.flow_count > 0
+
+	bf.free()
+	sf.free()
+}

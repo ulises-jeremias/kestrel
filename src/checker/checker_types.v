@@ -27,6 +27,35 @@ fn (c &Checker) current_global_id(local_sym mem.SymbolId) GlobalSymbolId {
 	return c.env.get_global_id(c.sf.file_id, local_sym)
 }
 
+@[inline]
+fn meaning_cache_tag(leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) u64 {
+	mut tag := u64(0)
+	if leaf_meaning == (binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias) {
+		tag = 1
+	} else if leaf_meaning == (binder.sym_type | binder.sym_alias) {
+		tag = 2
+	} else if leaf_meaning == (binder.sym_value | binder.sym_alias) {
+		tag = 3
+	} else if leaf_meaning == (binder.sym_namespace | binder.sym_alias) {
+		tag = 4
+	} else if leaf_meaning == binder.sym_type {
+		tag = 5
+	} else if leaf_meaning == binder.sym_value {
+		tag = 6
+	} else if leaf_meaning == binder.sym_namespace {
+		tag = 7
+	} else {
+		return 0
+	}
+	if ns_meaning == binder.sym_namespace {
+		return tag
+	}
+	if ns_meaning == leaf_meaning {
+		return tag | 8
+	}
+	return 0
+}
+
 @[direct_array_access]
 fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
 	if node == mem.nil_node_id || isnil(c.bf) {
@@ -53,6 +82,37 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 			}
 		}
 	}
+	mut rkey := u64(0)
+	mtag := meaning_cache_tag(leaf_meaning, ns_meaning)
+	if mtag != 0 && u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
+		rkey = (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | mtag
+		if c.store.shared {
+			if !isnil(c.store.shared_resolved_sym_cache) {
+				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
+					return GlobalSymbolId(cached - 1)
+				}
+			}
+		} else {
+			if cached := c.store.resolved_sym_cache.get(rkey) {
+				return GlobalSymbolId(cached - 1)
+			}
+		}
+	}
+	res_gid := c.resolve_symbol_uncached(node, leaf_meaning, ns_meaning)
+	if rkey != 0 {
+		if c.store.shared {
+			if !isnil(c.store.shared_resolved_sym_cache) {
+				c.store.shared_resolved_sym_cache.insert_or_get(rkey, u32(res_gid) + 1)
+			}
+		} else {
+			c.store.resolved_sym_cache.set(rkey, u32(res_gid) + 1)
+		}
+	}
+	return res_gid
+}
+
+@[direct_array_access]
+fn (mut c Checker) resolve_symbol_uncached(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
 	k := c.sf.kind(node)
 	if k == .identifier {
 		atom := c.sf.tree.identifier_atom(node)
@@ -3986,15 +4046,36 @@ pub fn (mut c Checker) get_union_type(types []mem.TypeId) mem.TypeId {
 			flat[j + 1] = key
 		}
 	} else {
+		mut s_keys := [64]u64{}
+		mut h_keys := if flat.len > 64 {
+			[]u64{len: flat.len}
+		} else {
+			empty_view[u64]()
+		}
+		mut keys_ptr := unsafe {
+			if flat.len <= 64 { &s_keys[0] } else { &h_keys[0] }
+		}
 		mut already_sorted := true
-		for i := 1; i < flat.len; i++ {
-			if c.union_member_less(flat[i], flat[i - 1]) {
-				already_sorted = false
-				break
+		unsafe {
+			keys_ptr[0] = c.union_sort_key(flat[0])
+			for i := 1; i < flat.len; i++ {
+				ki := c.union_sort_key(flat[i])
+				keys_ptr[i] = ki
+				if already_sorted {
+					kp := keys_ptr[i - 1]
+					if ki < kp || (ki == kp && c.union_member_less(flat[i], flat[i - 1])) {
+						already_sorted = false
+					}
+				}
 			}
 		}
 		if !already_sorted {
-			c.sort_union_members_qsort(mut flat, 0, flat.len - 1)
+			c.sort_union_members_qsort_keys(mut flat, keys_ptr, 0, flat.len - 1)
+		}
+		if flat.len > 64 {
+			unsafe {
+				h_keys.free()
+			}
 		}
 	}
 	res_u := c.store.get_union_type_raw(flat, mem.nil_type_id)
@@ -4004,48 +4085,121 @@ pub fn (mut c Checker) get_union_type(types []mem.TypeId) mem.TypeId {
 	return res_u
 }
 
-fn (c &Checker) sort_union_members_qsort(mut arr []mem.TypeId, lo_in int, hi_in int) {
+@[inline]
+fn inline_str_less(a string, b string) bool {
+	n := if a.len < b.len { a.len } else { b.len }
+	for i in 0 .. n {
+		if unsafe { a.str[i] != b.str[i] } {
+			return unsafe { a.str[i] < b.str[i] }
+		}
+	}
+	return a.len < b.len
+}
+
+@[inline]
+fn (c &Checker) union_sort_key(a mem.TypeId) u64 {
+	ta := c.store.get(a)
+	hi := u64(u8(ta.kind)) << 56
+	match ta.kind {
+		.intrinsic {
+			return hi | u64(u8(ta.intrinsic))
+		}
+		.literal {
+			lhi := hi | (u64(u8(ta.literal_kind)) << 48)
+			match ta.literal_kind {
+				.string, .big_int {
+					s := c.atom_text(mem.AtomId(ta.scalar0))
+					mut acc := u64(0)
+					limit := if s.len < 6 { s.len } else { 6 }
+					for i in 0 .. limit {
+						acc |= u64(unsafe { s.str[i] }) << u32((5 - i) * 8)
+					}
+					return lhi | acc
+				}
+				.boolean {
+					return lhi | u64(ta.scalar0 & 1)
+				}
+				.enum_literal {
+					return lhi | u64(u32(ta.symbol))
+				}
+				else {
+					return lhi
+				}
+			}
+		}
+		.type_parameter, .interface {
+			return hi | u64(u32(ta.symbol))
+		}
+		else {
+			return hi
+		}
+	}
+}
+
+@[inline]
+fn (c &Checker) union_keyed_less(ka u64, ta mem.TypeId, kb u64, tb mem.TypeId) bool {
+	if ka != kb {
+		return ka < kb
+	}
+	return c.union_member_less(ta, tb)
+}
+
+fn (c &Checker) sort_union_members_qsort_keys(mut arr []mem.TypeId, keys &u64, lo_in int, hi_in int) {
 	mut lo := lo_in
 	mut hi := hi_in
 	for lo < hi {
 		if hi - lo <= 16 {
 			for i := lo + 1; i <= hi; i++ {
-				key := arr[i]
+				key_t := arr[i]
+				key_k := unsafe { keys[i] }
 				mut j := i - 1
-				for j >= lo && c.union_member_less(key, arr[j]) {
+				for j >= lo && c.union_keyed_less(key_k, key_t, unsafe { keys[j] }, arr[j]) {
 					arr[j + 1] = arr[j]
+					unsafe {
+						keys[j + 1] = keys[j]
+					}
 					j--
 				}
-				arr[j + 1] = key
+				arr[j + 1] = key_t
+				unsafe {
+					keys[j + 1] = key_k
+				}
 			}
 			return
 		}
-		pivot := arr[lo + (hi - lo) / 2]
+		mid := lo + (hi - lo) / 2
+		pivot_t := arr[mid]
+		pivot_k := unsafe { keys[mid] }
 		mut i := lo
 		mut j := hi
 		for i <= j {
-			for c.union_member_less(arr[i], pivot) {
+			for c.union_keyed_less(unsafe { keys[i] }, arr[i], pivot_k, pivot_t) {
 				i++
 			}
-			for c.union_member_less(pivot, arr[j]) {
+			for c.union_keyed_less(pivot_k, pivot_t, unsafe { keys[j] }, arr[j]) {
 				j--
 			}
 			if i <= j {
-				tmp := arr[i]
+				tmp_t := arr[i]
 				arr[i] = arr[j]
-				arr[j] = tmp
+				arr[j] = tmp_t
+				unsafe {
+					tmp_k := keys[i]
+					keys[i] = keys[j]
+					keys[j] = tmp_k
+				}
 				i++
 				j--
 			}
 		}
 		if j - lo < hi - i {
 			if lo < j {
-				c.sort_union_members_qsort(mut arr, lo, j)
+				c.sort_union_members_qsort_keys(mut arr, keys, lo, j)
 			}
 			lo = i
 		} else {
 			if i < hi {
-				c.sort_union_members_qsort(mut arr, i, hi)
+				c.sort_union_members_qsort_keys(mut arr, keys, i, hi)
 			}
 			hi = j
 		}
@@ -4074,7 +4228,7 @@ fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 			match ta.literal_kind {
 				.string, .big_int {
 					if ta.scalar0 != tb.scalar0 {
-						return c.atom_text(mem.AtomId(ta.scalar0)) < c.atom_text(mem.AtomId(tb.scalar0))
+						return inline_str_less(c.atom_text(mem.AtomId(ta.scalar0)), c.atom_text(mem.AtomId(tb.scalar0)))
 					}
 				}
 				.number {
@@ -6771,7 +6925,7 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 	if m1 == nil_mapper_id {
 		return m2
 	}
-	if m2 == nil_mapper_id {
+	if m2 == nil_mapper_id || m1 == m2 {
 		return m1
 	}
 	md1 := c.store.mappers.get(u32(m1))
@@ -7093,19 +7247,25 @@ pub fn (mut c Checker) materialize_signature(sig_id mem.SignatureId) mem.Signatu
 }
 
 fn (mut c Checker) has_tuple_rest_inst_ex(sig_id mem.SignatureId, eff_mapper MapperId) bool {
-	if c.has_tuple_rest_inst(sig_id, eff_mapper) {
-		return true
-	}
 	sig := c.store.get_sig(sig_id)
 	if sig.params_len == 0 || (sig.flags & sig_has_rest_parameter) == 0 {
 		return false
 	}
 	for pi in 0 .. sig.params_len {
 		p := c.store.sig_param_at(sig.params_start + pi)
-		if p.is_rest {
-			if c.is_array_type(p.param_type) {
-				continue
-			}
+		if !p.is_rest {
+			continue
+		}
+		raw_pt := c.get_sig_param_type_raw(sig_id, pi)
+		pt_kind := c.store.kind(raw_pt)
+		if pt_kind == .tuple {
+			return true
+		}
+		if pt_kind == .type_parameter
+			&& c.store.kind(c.store.map_type_param(eff_mapper, raw_pt)) == .tuple {
+			return true
+		}
+		if !c.is_array_type(p.param_type) {
 			pty := c.instantiate_type(p.param_type, eff_mapper)
 			if c.store.kind(pty) == .tuple {
 				return true

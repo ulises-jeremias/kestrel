@@ -1768,9 +1768,8 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 		} else {
 			fn_ctx := c.get_contextual_type_for_node(fn_node)
 			if fn_ctx != mem.nil_type_id {
-				sigs := c.get_call_signatures_of_type(fn_ctx)
-				if sigs.len > 0 {
-					ctx_ret = c.get_sig_ret_type(sigs[0])
+				ctx_ret = c.get_contextual_sig_ret_for_fn(fn_ctx, fn_node)
+				if ctx_ret != mem.nil_type_id {
 					if is_gen {
 						ctx_ret = c.unwrap_generator_return_type(ctx_ret, is_async)
 					} else if is_async {
@@ -1866,6 +1865,83 @@ fn (c &Checker) type_includes_undefined_or_void(ty mem.TypeId) bool {
 	return false
 }
 
+fn (mut c Checker) merge_binding_pattern_defaults_into_type(pattern mem.NodeId, base_ty mem.TypeId) mem.TypeId {
+	if c.sf.kind(pattern) != .object_binding_pattern || base_ty == mem.nil_type_id
+		|| (c.store.flags(base_ty) & tf_object) == 0 {
+		return base_ty
+	}
+	elems := c.sf.tree.list_slice(c.sf.tree.elements_of(pattern))
+	if elems.len == 0 {
+		return base_ty
+	}
+	rm := c.resolve_structured_type_members(base_ty)
+	mut merged := []PropertyInfo{cap: int(rm.props_len) + elems.len}
+	for i in 0 .. rm.props_len {
+		merged << c.store.prop_at(rm.props_start + i)
+	}
+	mut added := false
+	for el in elems {
+		if c.sf.kind(el) != .binding_element {
+			continue
+		}
+		if c.sf.tree.get_node_field_row(el, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
+			continue
+		}
+		name := c.sf.tree.name_of(el)
+		prop_name_node := c.sf.tree.get_node_field_row(el, &ast.slot_property_name)
+		init := c.sf.tree.initializer_of(el)
+		key_node := if prop_name_node != mem.nil_node_id { prop_name_node } else { name }
+		key_txt := c.get_property_name_text(key_node)
+		if key_txt == '' {
+			continue
+		}
+		atom := c.intern_atom(key_txt)
+		mut exists := false
+		for p in merged {
+			if p.name_atom == atom {
+				exists = true
+				break
+			}
+		}
+		if exists {
+			continue
+		}
+		mut def_ty := mem.nil_type_id
+		if init != mem.nil_node_id {
+			def_ty = c.get_widened_mutable_type(c.check_expression(init))
+			if binder.is_binding_pattern(c.sf, name) {
+				def_ty = c.merge_binding_pattern_defaults_into_type(name, def_ty)
+			}
+		} else if binder.is_binding_pattern(c.sf, name) {
+			empty_o := c.create_anonymous_object_type(empty_view[PropertyInfo](),
+				empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+				empty_view[IndexInfo](), of_anonymous)
+			sub_ty := c.merge_binding_pattern_defaults_into_type(name, empty_o)
+			if sub_ty != empty_o {
+				def_ty = sub_ty
+			}
+		}
+		if def_ty != mem.nil_type_id {
+			merged << make_simple_prop(atom, nil_global_symbol_id, def_ty, prop_flag_optional,
+				c.sf.file_id, el)
+			added = true
+		}
+	}
+	if !added {
+		unsafe {
+			merged.free()
+		}
+		return base_ty
+	}
+	res := c.create_anonymous_object_type(merged, c.store.sig_list_slice(rm.call_sigs_start,
+		rm.call_sigs_len), c.store.sig_list_slice(rm.ctor_sigs_start, rm.ctor_sigs_len),
+		c.store.index_slice(rm.indices_start, rm.indices_len), of_anonymous)
+	unsafe {
+		merged.free()
+	}
+	return res
+}
+
 fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
 	params := c.sf.tree.list_slice(params_list)
 	for p in params {
@@ -1887,8 +1963,9 @@ fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
 			}
 		} else {
 			if pv.initializer != mem.nil_node_id {
-				init_ty := c.check_expression(pv.initializer)
+				mut init_ty := c.check_expression(pv.initializer)
 				if binder.is_binding_pattern(c.sf, pv.name) {
+					init_ty = c.merge_binding_pattern_defaults_into_type(pv.name, init_ty)
 					c.check_binding_pattern(pv.name, init_ty)
 				}
 			} else if c.no_implicit_any() && !c.has_contextual_parameter_type(p) {
@@ -2631,9 +2708,8 @@ fn (mut c Checker) check_return_statement(node mem.NodeId) {
 		} else {
 			fn_ctx := c.get_contextual_type_for_node(fn_node)
 			if fn_ctx != mem.nil_type_id {
-				sigs := c.get_call_signatures_of_type(fn_ctx)
-				if sigs.len > 0 {
-					expected_ret = c.get_sig_ret_type(sigs[0])
+				expected_ret = c.get_contextual_sig_ret_for_fn(fn_ctx, fn_node)
+				if expected_ret != mem.nil_type_id {
 					if is_gen {
 						expected_ret = c.unwrap_generator_return_type(expected_ret, is_async)
 					} else if is_async {
@@ -2673,6 +2749,24 @@ fn (mut c Checker) check_return_statement(node mem.NodeId) {
 			c.error_at_node(node, 2355)
 		}
 	}
+}
+
+fn (mut c Checker) get_contextual_sig_ret_for_fn(fn_ctx mem.TypeId, fn_node mem.NodeId) mem.TypeId {
+	sigs := c.get_call_signatures_of_type(fn_ctx)
+	if sigs.len == 0 {
+		return mem.nil_type_id
+	}
+	mut eff_sig_id := sigs[0]
+	raw_sig := c.store.get_sig(eff_sig_id)
+	if raw_sig.type_params_len > 0 {
+		impl_tps := c.get_type_parameters_of_declaration(fn_node)
+		if impl_tps.len == int(raw_sig.type_params_len) {
+			ctx_tps := c.store.type_list_slice(raw_sig.type_params_start, raw_sig.type_params_len)
+			eff_sig_id = c.instantiate_signature(eff_sig_id, c.store.create_type_mapper(ctx_tps,
+				impl_tps))
+		}
+	}
+	return c.get_sig_ret_type(eff_sig_id)
 }
 
 fn (c &Checker) type_allows_empty_return(ty mem.TypeId) bool {
