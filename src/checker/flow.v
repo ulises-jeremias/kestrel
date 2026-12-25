@@ -931,7 +931,20 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 		op := c.sf.kind(c.sf.tree.get_node_field_row(node, &ast.slot_operator_token))
 		if c.is_matching_reference(left, state) {
 			if op == .equals_token {
-				if (c.store.flags(state.declared_type) & tf_union) == 0 {
+				if !state.is_prop_chain && c.is_evolving_variable_ident(left) {
+					if c.file_idx == c.checking_file_idx {
+						fck := (u64(node) << 32) | u64(state.declared_type)
+						if cached := c.flow_assign_cache.get(fck) {
+							out = cached
+						} else {
+							rt := c.check_expression(right)
+							out = rt
+							c.flow_assign_cache.set(fck, out)
+						}
+					} else {
+						out = c.check_expression(right)
+					}
+				} else if (c.store.flags(state.declared_type) & tf_union) == 0 {
 					out = state.declared_type
 				} else if c.file_idx == c.checking_file_idx {
 					fck := (u64(node) << 32) | u64(state.declared_type)
@@ -985,7 +998,20 @@ fn (mut c Checker) narrow_type_by_assignment(antecedent mem.FlowId, node mem.Nod
 				op := c.sf.kind(c.sf.tree.get_node_field_row(parent, &ast.slot_operator_token))
 				right := c.sf.tree.get_node_field_row(parent, &ast.slot_right)
 				if op == .equals_token {
-					if (c.store.flags(state.declared_type) & tf_union) == 0 {
+					if !state.is_prop_chain && c.is_evolving_variable_ident(node) {
+						if c.file_idx == c.checking_file_idx {
+							fck := (u64(parent) << 32) | u64(state.declared_type)
+							if cached := c.flow_assign_cache.get(fck) {
+								out = cached
+							} else {
+								rt := c.check_expression(right)
+								out = rt
+								c.flow_assign_cache.set(fck, out)
+							}
+						} else {
+							out = c.check_expression(right)
+						}
+					} else if (c.store.flags(state.declared_type) & tf_union) == 0 {
 						out = state.declared_type
 					} else if c.file_idx == c.checking_file_idx {
 						fck := (u64(parent) << 32) | u64(state.declared_type)
@@ -2254,7 +2280,63 @@ fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeI
 	return ty
 }
 
-fn (mut c Checker) narrow_type_by_discriminant_property(ty mem.TypeId, prop_name string, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
+fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
+	mut cur := ty_in
+	for _ in 0 .. 4 {
+		d := c.store.get(cur)
+		if d.kind == .type_reference && d.type0 != mem.nil_type_id
+			&& (c.store.get(d.type0).object_flags & of_alias_target) != 0 {
+			next := c.expand_deferred_alias_type_ref(cur)
+			if next != mem.nil_type_id && next != cur {
+				cur = next
+				continue
+			}
+		} else if d.kind == .conditional {
+			if (c.store.flags(d.type0) & tf_union) != 0 {
+				is_exclude := (c.store.flags(d.type2) & tf_never) != 0
+					&& (d.type3 == d.type0 || c.store.kind(d.type3) == .type_parameter)
+				is_extract := (c.store.flags(d.type3) & tf_never) != 0
+					&& (d.type2 == d.type0 || c.store.kind(d.type2) == .type_parameter)
+				if is_exclude || is_extract {
+					ud := c.store.get(d.type0)
+					mut parts := []mem.TypeId{cap: int(ud.scalar1)}
+					for ui in 0 .. ud.scalar1 {
+						m := c.store.type_list_at(ud.scalar0 + ui)
+						ass := c.is_type_assignable_to(m, d.type1)
+						if (is_exclude && !ass) || (is_extract && ass) {
+							parts << m
+						}
+					}
+					res := if parts.len == 0 {
+						c.store.never_type
+					} else {
+						c.get_union_type(parts)
+					}
+					unsafe {
+						parts.free()
+					}
+					return res
+				}
+			}
+			con := c.get_base_constraint_of_type(cur)
+			if con != mem.nil_type_id && con != cur {
+				cur = con
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
+fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_name string, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
+	mut ty := ty_in
+	if (c.store.flags(ty) & tf_union) == 0 && c.store.kind(ty) in [.type_reference, .conditional] {
+		exp := c.resolve_flow_expandable_union(ty)
+		if exp != mem.nil_type_id && exp != ty {
+			ty = exp
+		}
+	}
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
 		mut parts := []mem.TypeId{cap: int(td.scalar1)}
@@ -2474,11 +2556,8 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 }
 
 fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.NodeId, assume_true bool, state &FlowAnalysisState) mem.TypeId {
-	callee := c.sf.tree.expression_of(call_node)
+	callee := binder.skip_parentheses(c.sf, c.sf.tree.expression_of(call_node))
 	args := c.sf.tree.list_slice(c.sf.tree.arguments_of(call_node))
-	if args.len == 0 {
-		return ty
-	}
 	mut any_match := false
 	for arg in args {
 		if c.is_matching_reference(arg, state) {
@@ -2486,11 +2565,20 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 			break
 		}
 	}
+	mut recv_expr := mem.nil_node_id
+	if callee != mem.nil_node_id
+		&& (c.sf.kind(callee) == .property_access_expression
+			|| c.sf.kind(callee) == .element_access_expression) {
+		recv_expr = c.sf.tree.expression_of(callee)
+		if !any_match && recv_expr != mem.nil_node_id && c.is_matching_reference(recv_expr, state) {
+			any_match = true
+		}
+	}
 	if !any_match {
 		return ty
 	}
 	// Built-in `Array.isArray(x)`
-	if c.sf.kind(callee) == .property_access_expression {
+	if args.len > 0 && c.sf.kind(callee) == .property_access_expression {
 		recv := c.sf.tree.expression_of(callee)
 		prop := c.sf.tree.text_of(c.sf.tree.name_of(callee))
 		if c.sf.kind(recv) == .identifier && c.sf.tree.identifier_text(recv) == 'Array'
@@ -2513,10 +2601,13 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 		mut first_pred_sig := mem.nil_signature_id
 		for sid in sigs {
 			s := c.store.get_sig(sid)
-			if s.has_type_predicate() && c.get_sig_predicate(sid).kind == .identifier {
-				pred_sigs++
-				if first_pred_sig == mem.nil_signature_id {
-					first_pred_sig = sid
+			if s.has_type_predicate() {
+				pk := c.get_sig_predicate(sid).kind
+				if pk == .identifier || pk == .this {
+					pred_sigs++
+					if first_pred_sig == mem.nil_signature_id {
+						first_pred_sig = sid
+					}
 				}
 			}
 		}
@@ -2548,6 +2639,11 @@ fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.N
 						out = c.narrow_type_by_assignability(ty, spred.target_type,
 							assume_true)
 					}
+				}
+			} else if spred.kind == .this && recv_expr != mem.nil_node_id
+				&& c.is_matching_reference(recv_expr, state) {
+				if spred.target_type != mem.nil_type_id {
+					out = c.narrow_type_by_assignability(ty, spred.target_type, assume_true)
 				}
 			}
 		}
@@ -2675,6 +2771,14 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 	if !is_direct && disc_prop == '' {
 		return ty
 	}
+	mut eff_ty := ty
+	if (c.store.flags(eff_ty) & tf_union) == 0
+		&& c.store.kind(eff_ty) in [.type_reference, .conditional] {
+		exp := c.resolve_flow_expandable_union(eff_ty)
+		if exp != mem.nil_type_id && exp != eff_ty {
+			eff_ty = exp
+		}
+	}
 
 	// Default clause or implicit post-switch fallthrough (`clause_start == clause_end`) narrows out all explicit case clause types
 	is_default := clause_start == clause_end
@@ -2692,9 +2796,9 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		if c_tys.len == 0 {
 			return ty
 		}
-		if !is_direct && (c.store.flags(ty) & tf_union) != 0 {
+		if !is_direct && (c.store.flags(eff_ty) & tf_union) != 0 {
 			atom := c.intern_atom(disc_prop)
-			td := c.store.get(ty)
+			td := c.store.get(eff_ty)
 			mut kept := []mem.TypeId{cap: int(td.scalar1)}
 			for mi in 0 .. td.scalar1 {
 				m := c.store.type_list_at(td.scalar0 + mi)
@@ -2719,7 +2823,7 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			}
 			return if kept.len == 0 { c.store.never_type } else { c.get_union_type(kept) }
 		}
-		mut cur := ty
+		mut cur := eff_ty
 		for ct in c_tys {
 			if is_direct {
 				cur = c.narrow_type_by_value_equality(cur, ct, false, true)
@@ -2730,7 +2834,7 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		return cur
 	}
 
-	if !is_direct && clause_end - clause_start > 1 && (c.store.flags(ty) & tf_union) != 0 {
+	if !is_direct && clause_end - clause_start > 1 && (c.store.flags(eff_ty) & tf_union) != 0 {
 		mut c_tys := []mem.TypeId{cap: clause_end - clause_start}
 		for i in clause_start .. clause_end {
 			if i < 0 || i >= clauses.len {
@@ -2748,7 +2852,7 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			return c.store.never_type
 		}
 		atom := c.intern_atom(disc_prop)
-		td := c.store.get(ty)
+		td := c.store.get(eff_ty)
 		mut kept := []mem.TypeId{cap: int(td.scalar1)}
 		for mi in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + mi)
@@ -2791,9 +2895,9 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			if c_expr != mem.nil_node_id {
 				c_ty := c.check_expression(c_expr)
 				narrowed := if is_direct {
-					c.narrow_type_by_value_equality(ty, c_ty, true, true)
+					c.narrow_type_by_value_equality(eff_ty, c_ty, true, true)
 				} else {
-					c.narrow_type_by_discriminant_property(ty, disc_prop, c_ty, true,
+					c.narrow_type_by_discriminant_property(eff_ty, disc_prop, c_ty, true,
 						true)
 				}
 				if (c.store.flags(narrowed) & tf_never) == 0 {
