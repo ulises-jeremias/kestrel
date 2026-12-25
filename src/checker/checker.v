@@ -1655,7 +1655,7 @@ fn (mut c Checker) check_binding_pattern(pattern mem.NodeId, parent_ty mem.TypeI
 					} else if (c.store.flags(parent_ty) & tf_union) != 0 {
 						// Destructuring optional/partial property with default or across union branches
 						members := c.get_union_members(parent_ty)
-						mut u_parts := []mem.TypeId{}
+						mut u_parts := []mem.TypeId{cap: members.len + 1}
 						for m in members {
 							if mp := c.get_property_of_type(m, atom) {
 								mut mt := mp.prop_type
@@ -2150,6 +2150,9 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 			if tok == .extends_keyword {
 				base_type = hty
 			} else if tok == .implements_keyword {
+				if implemented_types.len == 0 {
+					implemented_types = []mem.TypeId{cap: types.len}
+				}
 				implemented_types << hty
 			}
 		}

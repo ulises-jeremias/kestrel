@@ -3717,7 +3717,11 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 					}
 				}
 			} else if !is_array || (c.store.flags(eff_init) & tf_union) != 0 {
-				mut matched := []mem.TypeId{}
+				mut matched := []mem.TypeId{cap: if clause_end > clause_start {
+					clause_end - clause_start
+				} else {
+					4
+				}}
 				for ci in clause_start .. clause_end {
 					if ci < 0 || ci >= clauses.len {
 						continue
@@ -4345,7 +4349,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 					nm = target
 				} else if !c.flow_types_definitely_disjoint(m, target) {
 					if c.is_type_assignable_to(m, target) {
-						nm = m
+						nm = c.refine_mutually_assignable_narrowing(m, target)
 					} else if c.is_type_assignable_to(target, m) {
 						nm = target
 					} else if c.is_type_comparable_to(m, target) {
@@ -4419,7 +4423,7 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		if c.flow_types_definitely_disjoint(ty, target) {
 			res = c.store.never_type
 		} else if c.is_type_assignable_to(ty, target) {
-			res = ty
+			res = c.refine_mutually_assignable_narrowing(ty, target)
 		} else if c.is_type_assignable_to(target, ty) {
 			res = target
 		} else {
@@ -4438,6 +4442,33 @@ fn (mut c Checker) narrow_type_by_assignability(ty mem.TypeId, target mem.TypeId
 		c.flow_assign_cache.set(cache_key, res)
 	}
 	return res
+}
+
+fn (mut c Checker) refine_mutually_assignable_narrowing(m mem.TypeId, target mem.TypeId) mem.TypeId {
+	if m == target {
+		return m
+	}
+	mf := c.store.flags(m)
+	tf := c.store.flags(target)
+	if (mf & (tf_object | tf_intersection)) == 0 || (tf & (tf_object | tf_intersection)) == 0 {
+		return m
+	}
+	if !c.is_type_assignable_to(target, m) {
+		return m
+	}
+	m_rm := c.resolve_structured_type_members(m)
+	t_rm := c.resolve_structured_type_members(target)
+	if t_rm.props_len > m_rm.props_len && m_rm.call_sigs_len == 0 && t_rm.call_sigs_len == 0
+		&& m_rm.ctor_sigs_len == 0 && t_rm.ctor_sigs_len == 0 {
+		for pi in 0 .. m_rm.props_len {
+			mp := c.store.prop_at(m_rm.props_start + pi)
+			if c.store.find_property_in_members(t_rm, mp.name_atom) == none {
+				return m
+			}
+		}
+		return target
+	}
+	return m
 }
 
 pub fn (mut c Checker) remove_falsy_types(ty mem.TypeId) mem.TypeId {

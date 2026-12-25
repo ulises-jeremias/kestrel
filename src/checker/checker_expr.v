@@ -1008,7 +1008,7 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 					false, mem.nil_type_id)
 			}
 		} else {
-			mut compat_tuples := []mem.TypeId{}
+			mut compat_tuples := []mem.TypeId{cap: u_mems.len}
 			for um in u_mems {
 				umd := c.store.get(um)
 				if umd.kind == .tuple {
@@ -1029,7 +1029,7 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 			if compat_tuples.len > 0 {
 				mut out_elems := []TupleElementInfo{cap: elems.len}
 				for i, el in elems {
-					mut ctx_parts := []mem.TypeId{}
+					mut ctx_parts := []mem.TypeId{cap: compat_tuples.len}
 					for tm in compat_tuples {
 						tmd := c.store.get(tm)
 						if i < int(tmd.scalar1) {
@@ -4787,6 +4787,11 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 					for idx, ep in props {
 						prop_idx.set(u64(ep.name_atom), u32(idx))
 					}
+				} else if props.len == 0 && m_rm.props_len > 0 {
+					unsafe {
+						props.free()
+					}
+					props = []PropertyInfo{cap: int(m_rm.props_len)}
 				}
 				for i in 0 .. m_rm.props_len {
 					mut p := *c.store.props.get(m_rm.props_start + i)
@@ -4906,7 +4911,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 					}
 				}
 			}
-			mut props := []PropertyInfo{}
+			mut props := []PropertyInfo{cap: int(first_rm.props_len)}
 			for pi in 0 .. first_rm.props_len {
 				p := *c.store.props.get(first_rm.props_start + pi)
 				mut all_have := true
@@ -4953,6 +4958,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 							plen++
 						} else {
 							if extra_ptypes.len == 0 {
+								extra_ptypes = []mem.TypeId{cap: n_members}
 								for k in 0 .. plen {
 									extra_ptypes << fast_ptypes[k]
 								}
@@ -5487,12 +5493,27 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	limit0 := c.rules.limit_seq
 	c.resolving_members.set(u64(ty), 1)
 
+	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	mut own_props_cap := 0
+	for d in sym_decls {
+		dsf := c.env.source_file(d.file_id)
+		if !isnil(dsf) {
+			ml := dsf.tree.members_of(d.node)
+			if ml != mem.nil_node_list_id {
+				own_props_cap += dsf.tree.list_len(ml)
+			}
+		}
+	}
 	mut base_props := []PropertyInfo{}
 	mut base_prop_idx := mem.FlatMapU32{}
 	mut base_prop_idx_active := false
 	mut base_calls := []mem.SignatureId{}
 	mut base_ctors := []mem.SignatureId{}
-	mut props := []PropertyInfo{}
+	mut props := if own_props_cap > 0 {
+		[]PropertyInfo{cap: own_props_cap}
+	} else {
+		[]PropertyInfo{}
+	}
 	mut prop_idx := mem.FlatMapU32{}
 	mut prop_idx_active := false
 	mut calls := []mem.SignatureId{}
@@ -5504,7 +5525,6 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	mut incomplete_base := false
 
 	// First inherit from base classes / extended interfaces
-	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
 	canonical_tps := c.get_type_parameters_of_type(ty)
 	for di, d in sym_decls {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)

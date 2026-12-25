@@ -17,7 +17,7 @@ pub fn (mut c Checker) check_jsx_self_closing_element(node mem.NodeId) mem.TypeI
 
 pub fn (mut c Checker) check_jsx_fragment(node mem.NodeId) mem.TypeId {
 	children_list := c.sf.tree.get_list_field_row(node, &ast.slot_children)
-	c.check_jsx_children(children_list)
+	c.check_jsx_children(children_list, mem.nil_type_id, false)
 	jsx_elem := c.get_jsx_element_type()
 	if jsx_elem != mem.nil_type_id {
 		return jsx_elem
@@ -53,6 +53,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	mut props_type := mem.nil_type_id
 	mut sfc_sig_id := mem.nil_signature_id
 	mut sfc_has_tp := false
+	mut sfc_is_ctor := false
 	mut result_type := c.get_jsx_element_type()
 	if result_type == mem.nil_type_id {
 		result_type = c.store.any_type
@@ -156,7 +157,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 					}
 					intrinsic_elems := c.get_jsx_intrinsic_elements_type()
 					mut all_valid := members.len > 0
-					mut collected_props := []mem.TypeId{}
+					mut collected_props := []mem.TypeId{cap: members.len}
 					mut str_count := 0
 					for m in members {
 						mf := c.store.flags(m)
@@ -233,8 +234,19 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
 						}
 					} else if ctor_sigs.len > 0 {
+						mut eff_sig_id := ctor_sigs[0]
 						sig := c.store.get_sig(ctor_sigs[0])
-						instance_ty := c.get_sig_ret_type(ctor_sigs[0])
+						if sig.type_params_len > 0 && explicit_targs.len > 0 {
+							tp_list := c.store.type_list_slice(sig.type_params_start,
+								sig.type_params_len)
+							mapper := c.store.create_type_mapper(tp_list, explicit_targs)
+							eff_sig_id = c.instantiate_signature(ctor_sigs[0], mapper)
+						} else if sig.type_params_len > 0 {
+							sfc_sig_id = ctor_sigs[0]
+							sfc_has_tp = true
+							sfc_is_ctor = true
+						}
+						instance_ty := c.get_sig_ret_type(eff_sig_id)
 						attr_prop_atom := c.get_jsx_element_attributes_property_atom()
 						if attr_prop_atom != mem.empty_atom_id && instance_ty != mem.nil_type_id {
 							if prop := c.get_property_of_type(instance_ty, attr_prop_atom) {
@@ -242,13 +254,14 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 							}
 						}
 						if props_type == mem.nil_type_id {
-							if sig.params_len > 0 {
-								props_type = c.get_sig_param_type_raw(ctor_sigs[0], 0)
+							esig := c.store.get_sig(eff_sig_id)
+							if esig.params_len > 0 {
+								props_type = c.get_sig_param_type_raw(eff_sig_id, 0)
 							} else {
 								props_type = c.create_empty_object_type()
 							}
 						}
-						if explicit_targs.len == 0 && props_type != mem.nil_type_id {
+						if !sfc_has_tp && explicit_targs.len == 0 && props_type != mem.nil_type_id {
 							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
 						}
 					} else {
@@ -262,21 +275,30 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		}
 	}
 
-	// Build attribute object type and check against props_type
-	mut attr_res := c.check_jsx_attributes(attrs_node, props_type)
+	// Build attribute object type and check against props_type (two-pass when generic tag needs inference)
+	defer_ctx_sensitive := sfc_has_tp && sfc_sig_id != mem.nil_signature_id
+	mut attr_res := c.check_jsx_attributes(attrs_node, props_type, defer_ctx_sensitive)
 	defer {
 		unsafe {
 			attr_res.props.free()
+			attr_res.skipped_attrs.free()
 		}
 	}
-	children_ty := c.check_jsx_children(children_list)
+	children_atom := c.intern_atom('children')
+	ctx_children := if !defer_ctx_sensitive && props_type != mem.nil_type_id
+		&& (c.store.flags(props_type) & tf_any) == 0 {
+		c.get_type_of_property_of_contextual_type_atom(props_type, children_atom)
+	} else {
+		mem.nil_type_id
+	}
+	children_ty, deferred_child_expr := c.check_jsx_children(children_list, ctx_children,
+		defer_ctx_sensitive)
 	children_len := if children_list != mem.nil_node_list_id {
 		c.sf.tree.list_len(children_list)
 	} else {
 		0
 	}
 	if children_len > 0 && children_ty != mem.nil_type_id {
-		children_atom := c.intern_atom('children')
 		if !attr_res.props.any(it.name_atom == children_atom) {
 			attr_res.props << new_property_info(children_atom, children_ty)
 		}
@@ -302,33 +324,90 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		} else {
 			of_object_literal | of_fresh_literal | of_jsx_attributes
 		}
-		provided_obj := c.create_anonymous_object_type(attr_res.props,
+		mut provided_obj := c.create_anonymous_object_type(attr_res.props,
 			empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
 			obj_flags)
 		if sfc_has_tp && sfc_sig_id != mem.nil_signature_id {
+			raw_props_type := props_type
 			sig := c.store.get_sig(sfc_sig_id)
 			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
 			mut inf_ctx := c.acquire_inference_context(tp_list)
-			c.infer_types(mut inf_ctx, provided_obj, props_type, false, 0)
-			inferred := c.get_inferred_types(mut inf_ctx)
+			c.infer_types(mut inf_ctx, provided_obj, raw_props_type, false, 0)
+			inferred1 := c.get_inferred_types(mut inf_ctx)
 			c.release_inference_context(mut inf_ctx)
-			mapper := c.store.create_type_mapper(tp_list, inferred)
-			unsafe {
-				inferred.free()
+			mut mapper := c.store.create_type_mapper(tp_list, inferred1)
+			mut inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
+			mut isig := c.store.get_sig(inst_sig)
+			props_type = if sfc_is_ctor {
+				c.instantiate_type(raw_props_type, mapper)
+			} else if isig.params_len > 0 {
+				c.get_sig_param_type_raw(inst_sig, 0)
+			} else {
+				c.instantiate_type(raw_props_type, mapper)
 			}
-			inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
-			isig := c.store.get_sig(inst_sig)
-			if isig.params_len > 0 {
-				props_type = c.get_sig_param_type_raw(inst_sig, 0)
+			if attr_res.skipped_attrs.len > 0 || deferred_child_expr != mem.nil_node_id {
+				if attr_res.skipped_attrs.len > 0 {
+					c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
+				}
+				if deferred_child_expr != mem.nil_node_id {
+					ch_ctx := if props_type != mem.nil_type_id
+						&& (c.store.flags(props_type) & tf_any) == 0 {
+						c.get_type_of_property_of_contextual_type_atom(props_type, children_atom)
+					} else {
+						mem.nil_type_id
+					}
+					ch_ty := if ch_ctx != mem.nil_type_id {
+						c.check_expression_with_contextual_type(deferred_child_expr, ch_ctx)
+					} else {
+						c.check_expression(deferred_child_expr)
+					}
+					c.upsert_jsx_prop(mut attr_res.props, new_property_info(children_atom, ch_ty))
+				}
+				provided_obj = c.create_anonymous_object_type(attr_res.props,
+					empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+					empty_view[IndexInfo](), obj_flags)
+				mut inf_ctx2 := c.acquire_inference_context(tp_list)
+				c.infer_types(mut inf_ctx2, provided_obj, raw_props_type, false, 0)
+				inferred2 := c.get_inferred_types(mut inf_ctx2)
+				c.release_inference_context(mut inf_ctx2)
+				mut changed := inferred2.len != inferred1.len
+				if !changed {
+					for ii in 0 .. inferred2.len {
+						if inferred2[ii] != inferred1[ii] {
+							changed = true
+							break
+						}
+					}
+				}
+				if changed {
+					mapper = c.store.create_type_mapper(tp_list, inferred2)
+					inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
+					isig = c.store.get_sig(inst_sig)
+					props_type = if sfc_is_ctor {
+						c.instantiate_type(raw_props_type, mapper)
+					} else if isig.params_len > 0 {
+						c.get_sig_param_type_raw(inst_sig, 0)
+					} else {
+						c.instantiate_type(raw_props_type, mapper)
+					}
+				}
+				unsafe {
+					inferred2.free()
+				}
+			}
+			unsafe {
+				inferred1.free()
 			}
 			isig_ret := c.get_sig_ret_type(inst_sig)
-			if isig_ret != mem.nil_type_id && result_type == c.store.any_type {
+			if !sfc_is_ctor && isig_ret != mem.nil_type_id && result_type == c.store.any_type {
 				result_type = isig_ret
 			}
 		}
 		// Merge JSX.IntrinsicAttributes (e.g. `key`) into expected props if available
 		target_props := c.merge_jsx_intrinsic_attributes(props_type)
 		c.check_type_assignable_to(provided_obj, target_props, tag_name)
+	} else if deferred_child_expr != mem.nil_node_id {
+		c.check_expression(deferred_child_expr)
 	}
 	return result_type
 }
@@ -442,9 +521,22 @@ mut:
 	props          []PropertyInfo
 	has_spread     bool
 	has_any_spread bool
+	skipped_attrs  []int
 }
 
-fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props mem.TypeId) JsxAttrCheckResult {
+fn (mut c Checker) upsert_jsx_prop(mut props []PropertyInfo, p PropertyInfo) {
+	if p.name_atom != mem.empty_atom_id {
+		for i in 0 .. props.len {
+			if props[i].name_atom == p.name_atom {
+				props[i] = p
+				return
+			}
+		}
+	}
+	props << p
+}
+
+fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props mem.TypeId, defer_ctx_sensitive bool) JsxAttrCheckResult {
 	if attrs_node == mem.nil_node_id {
 		return JsxAttrCheckResult{}
 	}
@@ -455,6 +547,7 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 		0
 	}
 	mut out := if props_len > 0 { []PropertyInfo{cap: props_len} } else { []PropertyInfo{} }
+	mut skipped_attrs := []int{}
 	mut has_spread := false
 	mut has_any_spread := false
 	for pi in 0 .. props_len {
@@ -463,6 +556,14 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 		if ak == .jsx_attribute {
 			name_node := c.sf.tree.name_of(attr)
 			init := c.sf.tree.initializer_of(attr)
+			if defer_ctx_sensitive && init != mem.nil_node_id
+				&& c.sf.kind(init) == .jsx_expression {
+				expr := c.sf.tree.expression_of(init)
+				if expr != mem.nil_node_id && c.is_context_sensitive_expr(expr) {
+					skipped_attrs << pi
+					continue
+				}
+			}
 			atom := if c.sf.kind(name_node) == .identifier {
 				na := c.sf.tree.identifier_atom(name_node)
 				if na != mem.empty_atom_id {
@@ -516,57 +617,144 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 		props:          out
 		has_spread:     has_spread
 		has_any_spread: has_any_spread
+		skipped_attrs:  skipped_attrs
 	}
 }
 
-fn (mut c Checker) check_jsx_children(children_list mem.NodeListId) mem.TypeId {
+fn (mut c Checker) check_jsx_skipped_attributes(attrs_node mem.NodeId, expected_props mem.TypeId, mut res JsxAttrCheckResult) {
+	if attrs_node == mem.nil_node_id || res.skipped_attrs.len == 0 {
+		return
+	}
+	props_list_id := c.sf.tree.properties_of(attrs_node)
+	for pi in res.skipped_attrs {
+		attr := c.sf.tree.list_at(props_list_id, pi)
+		name_node := c.sf.tree.name_of(attr)
+		init := c.sf.tree.initializer_of(attr)
+		atom := if c.sf.kind(name_node) == .identifier {
+			na := c.sf.tree.identifier_atom(name_node)
+			if na != mem.empty_atom_id {
+				na
+			} else {
+				c.intern_atom(c.get_jsx_tag_name_text(name_node))
+			}
+		} else {
+			c.intern_atom(c.get_jsx_tag_name_text(name_node))
+		}
+		mut val_ty := c.store.true_type
+		if init != mem.nil_node_id && c.sf.kind(init) == .jsx_expression {
+			expr := c.sf.tree.expression_of(init)
+			if expr != mem.nil_node_id {
+				mut ctx_ty := mem.nil_type_id
+				if expected_props != mem.nil_type_id && (c.store.flags(expected_props) & tf_any) == 0 {
+					ctx_ty = c.get_type_of_property_of_contextual_type_atom(expected_props,
+						atom)
+				}
+				val_ty = if ctx_ty != mem.nil_type_id {
+					c.check_expression_with_contextual_type(expr, ctx_ty)
+				} else {
+					c.check_expression(expr)
+				}
+			}
+		}
+		c.upsert_jsx_prop(mut res.props, make_simple_prop(atom, nil_global_symbol_id, val_ty,
+			0, c.sf.file_id, attr))
+	}
+}
+
+fn (mut c Checker) check_jsx_children(children_list mem.NodeListId, ctx_children mem.TypeId, defer_ctx_expr bool) (mem.TypeId, mem.NodeId) {
 	clen := if children_list != mem.nil_node_list_id {
 		c.sf.tree.list_len(children_list)
 	} else {
 		0
 	}
 	if clen == 0 {
-		return mem.nil_type_id
+		return mem.nil_type_id, mem.nil_node_id
 	}
-	mut child_types := []mem.TypeId{}
+	mut sig_count := 0
+	mut single_expr_node := mem.nil_node_id
 	for ci in 0 .. clen {
 		ch := c.sf.tree.list_at(children_list, ci)
 		ck := c.sf.kind(ch)
+		if ck == .jsx_text_all_white_spaces {
+			continue
+		}
+		sig_count++
+		if sig_count == 1 && ck == .jsx_expression {
+			single_expr_node = c.sf.tree.expression_of(ch)
+		} else {
+			single_expr_node = mem.nil_node_id
+		}
+	}
+	if sig_count == 1 && single_expr_node != mem.nil_node_id {
+		if defer_ctx_expr && c.is_context_sensitive_expr(single_expr_node) {
+			return mem.nil_type_id, single_expr_node
+		}
+		ty := if ctx_children != mem.nil_type_id {
+			c.check_expression_with_contextual_type(single_expr_node, ctx_children)
+		} else {
+			c.check_expression(single_expr_node)
+		}
+		return ty, mem.nil_node_id
+	}
+	mut s_ch := [8]mem.TypeId{}
+	mut s_n := 0
+	mut h_ch := if clen > 8 { []mem.TypeId{cap: clen} } else { []mem.TypeId{} }
+	for ci in 0 .. clen {
+		ch := c.sf.tree.list_at(children_list, ci)
+		ck := c.sf.kind(ch)
+		mut cty := mem.nil_type_id
 		match ck {
 			.jsx_text {
-				child_types << c.store.string_type
+				cty = c.store.string_type
 			}
 			.jsx_text_all_white_spaces {}
 			.jsx_expression {
 				expr := c.sf.tree.expression_of(ch)
 				if expr != mem.nil_node_id {
-					child_types << c.check_expression(expr)
+					cty = c.check_expression(expr)
 				}
 			}
 			.jsx_element, .jsx_self_closing_element, .jsx_fragment {
-				child_types << c.check_expression(ch)
+				cty = c.check_expression(ch)
 			}
 			else {}
 		}
-	}
-	if child_types.len == 0 {
-		unsafe {
-			child_types.free()
+		if cty != mem.nil_type_id {
+			if clen <= 8 {
+				s_ch[s_n] = cty
+				s_n++
+			} else {
+				h_ch << cty
+			}
 		}
-		return mem.nil_type_id
 	}
-	if child_types.len == 1 {
-		c0 := child_types[0]
-		unsafe {
-			child_types.free()
+	if clen <= 8 {
+		if s_n == 0 {
+			return mem.nil_type_id, mem.nil_node_id
 		}
-		return c0
+		if s_n == 1 {
+			return s_ch[0], mem.nil_node_id
+		}
+		return c.create_array_type(c.get_union_type(s_ch[..s_n]), false), mem.nil_node_id
 	}
-	u_ch := c.get_union_type(child_types)
+	if h_ch.len == 0 {
+		unsafe {
+			h_ch.free()
+		}
+		return mem.nil_type_id, mem.nil_node_id
+	}
+	if h_ch.len == 1 {
+		c0 := h_ch[0]
+		unsafe {
+			h_ch.free()
+		}
+		return c0, mem.nil_node_id
+	}
+	u_ch := c.get_union_type(h_ch)
 	unsafe {
-		child_types.free()
+		h_ch.free()
 	}
-	return c.create_array_type(u_ch, false)
+	return c.create_array_type(u_ch, false), mem.nil_node_id
 }
 
 fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
@@ -588,17 +776,16 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 		return c.resolve_alias(jsx_sym)
 	}
 	jsx_atom := c.intern_atom('JSX')
-	mut candidates := []string{}
-	defer {
-		unsafe {
-			candidates.free()
-		}
+	mut cand_buf := [2]string{}
+	mut cand_n := 0
+	if c.env.options.react_namespace != '' && c.env.options.react_namespace != 'React' {
+		cand_buf[cand_n] = c.env.options.react_namespace
+		cand_n++
 	}
-	if c.env.options.react_namespace != '' {
-		candidates << c.env.options.react_namespace
-	}
-	candidates << 'React'
-	for cname in candidates {
+	cand_buf[cand_n] = 'React'
+	cand_n++
+	for ci in 0 .. cand_n {
+		cname := cand_buf[ci]
 		if !isnil(c.sf) {
 			stmts := c.sf.statement_nodes()
 			if stmts.len > 0 {
@@ -633,21 +820,24 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 		}
 	}
 	// Check `jsxImportSource` runtime, `react/jsx-runtime`, `react/jsx-dev-runtime`, or `react` module exports for `JSX`
-	mut mod_names := []string{}
-	defer {
-		unsafe {
-			mod_names.free()
-		}
-	}
+	mut mod_buf := [6]string{}
+	mut mod_n := 0
 	if c.env.options.jsx_import_source != '' {
-		mod_names << '${c.env.options.jsx_import_source}/jsx-runtime'
-		mod_names << '${c.env.options.jsx_import_source}/jsx-dev-runtime'
-		mod_names << c.env.options.jsx_import_source
+		mod_buf[mod_n] = '${c.env.options.jsx_import_source}/jsx-runtime'
+		mod_n++
+		mod_buf[mod_n] = '${c.env.options.jsx_import_source}/jsx-dev-runtime'
+		mod_n++
+		mod_buf[mod_n] = c.env.options.jsx_import_source
+		mod_n++
 	}
-	mod_names << 'react/jsx-runtime'
-	mod_names << 'react/jsx-dev-runtime'
-	mod_names << 'react'
-	for mod_name in mod_names {
+	mod_buf[mod_n] = 'react/jsx-runtime'
+	mod_n++
+	mod_buf[mod_n] = 'react/jsx-dev-runtime'
+	mod_n++
+	mod_buf[mod_n] = 'react'
+	mod_n++
+	for mi in 0 .. mod_n {
+		mod_name := mod_buf[mi]
 		amb := c.env.lookup_ambient_module(mod_name)
 		if amb != nil_global_symbol_id {
 			if jid := c.env.get_export(amb, jsx_atom) {
