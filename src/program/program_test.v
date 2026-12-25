@@ -626,14 +626,36 @@ fn test_skip_flows_klib_and_dts_computed_prop_safety() {
 	bf_sf_mut.free()
 	sf_sf_mut.free()
 
+	// Also verify list_only klib instantiation skips BoundFile while preserving metadata
+	mut scratch := []u8{}
+	mut dyn_buf := []mem.AtomId{}
+	defer {
+		if dyn_buf.cap > 0 {
+			mem.free_unmanaged_array(mut dyn_buf)
+		}
+	}
+	sf_lo, bf_lo, txt_lo, _ := store.try_instantiate_fast_ex_buf('lib.flows.d.ts', lib_path,
+		lib_path, int(tsmod.ScriptTarget.es2022), atoms2, mem.FileId(3), false, true,
+		true, true, mut scratch, mut dyn_buf) or {
+		panic('expected list_only klib hit')
+	}
+	assert txt_lo == ''
+	assert sf_lo.text == ''
+	assert sf_lo.node_count > 0
+	assert bf_lo.symbols.items.len == 0
+	mut sf_lo_mut := unsafe { sf_lo }
+	mut bf_lo_mut := unsafe { bf_lo }
+	bf_lo_mut.free()
+	sf_lo_mut.free()
+
 	// Exercise computed property names & ambient patterns across .d.ts text release in default & --fast modes
 	os.write_file(fs.combine_paths(tmp, 'types.d.ts'), 'export enum Sym { A = "propA" }\nexport const Key = "propB";\nexport declare class Base { [Sym.A](): number; [Key]: string; get?(): void; }\n') or {
 		panic(err)
 	}
-	os.write_file(fs.combine_paths(tmp, 'ambient.d.ts'), 'declare module "*.css" { const s: Record<string, string>; export default s; }\n') or {
+	os.write_file(fs.combine_paths(tmp, 'ambient.d.ts'), 'declare module "*.css" { const s: string; export default s; }\n') or {
 		panic(err)
 	}
-	os.write_file(fs.combine_paths(tmp, 'main.ts'), 'import { Sym, Key, Base } from "./types";\nexport class Sub extends Base {\n  [Sym.A](): number { return 1; }\n  [Key]: string = "ok";\n}\n') or {
+	os.write_file(fs.combine_paths(tmp, 'main.ts'), 'import { Sym, Key, Base } from "./types";\nimport style from "./app.css";\nexport const stLen: number = style.length;\nexport class Sub extends Base {\n  [Sym.A](): number { return 1; }\n  [Key]: string = "ok";\n}\n') or {
 		panic(err)
 	}
 	for use_fast in [false, true] {
@@ -651,6 +673,11 @@ fn test_skip_flows_klib_and_dts_computed_prop_safety() {
 		})
 		diags := prog.check_and_emit(false)
 		assert diags.len == 0
+		for sf in prog.files {
+			if sf.is_declaration_file {
+				assert sf.text == ''
+			}
+		}
 		prog.free()
 	}
 }

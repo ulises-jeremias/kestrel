@@ -9,6 +9,13 @@ import module as tsmod
 import os
 import sync
 
+$if linux && !freestanding && !syscalls {
+	#include <sys/mman.h>
+
+	fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
+	fn C.munmap(addr voidptr, len uint) int
+}
+
 const klib_magic = 'KLIB'
 const klib_version = u32(6)
 const klib_endian_tag = u32(0x12345678)
@@ -368,11 +375,17 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast(lib_name string, file_name 
 // control-flow slabs/maps on `.d.ts` lib files when type checking skips them.
 pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
 	mut scratch := []u8{}
+	mut dyn_remap_buf := []mem.AtomId{}
+	defer {
+		if dyn_remap_buf.cap > 0 {
+			mem.free_unmanaged_array(mut dyn_remap_buf)
+		}
+	}
 	return s.try_instantiate_fast_ex_buf(lib_name, file_name, path, target, atoms, file_id,
-		want_hash, skip_text, skip_flows, mut scratch)
+		want_hash, skip_text, skip_flows, false, mut scratch, mut dyn_remap_buf)
 }
 
-fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool, mut scratch []u8) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
+fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool, list_only bool, mut scratch []u8, mut dyn_remap_buf []mem.AtomId) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
 	if !s.enabled {
 		return none
 	}
@@ -455,8 +468,61 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 				} else {
 					read_file_exact_fast(file_name, st_size) or { return none }
 				}
-				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex(scratch, file_name, path,
-					text, atoms, file_id, skip_flows) or { return none }
+				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex_buf(scratch, file_name,
+					path, text, atoms, file_id, skip_flows, list_only, mut dyn_remap_buf) or {
+					return none
+				}
+				chash := if want_hash {
+					if chash_hdr != '' { chash_hdr } else { emit.compute_content_hash(text) }
+				} else {
+					''
+				}
+				return sf, bf, text, chash
+			}
+			if ksz > 40 && kst.st_size > 256 * 1024 {
+				mptr := unsafe { C.mmap(nil, uint(ksz), C.PROT_READ, C.MAP_PRIVATE, fd, 0) }
+				unsafe {
+					C.close(fd)
+				}
+				if mptr == unsafe { voidptr(-1) } || isnil(mptr) {
+					return none
+				}
+				view := unsafe {
+					array{
+						data:         mptr
+						len:          ksz
+						cap:          ksz
+						element_size: 1
+						flags:        .nofree
+					}
+				}
+				view_bytes := *unsafe { &[]u8(&view) }
+				if !check_klib_v6_stat(view_bytes, target, st_size, st_msec, st_mnsec) {
+					unsafe {
+						C.munmap(mptr, uint(ksz))
+					}
+					return none
+				}
+				text := if skip_text && !want_hash {
+					''
+				} else {
+					read_file_exact_fast(file_name, st_size) or {
+						unsafe {
+							C.munmap(mptr, uint(ksz))
+						}
+						return none
+					}
+				}
+				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex_buf(view_bytes, file_name,
+					path, text, atoms, file_id, skip_flows, list_only, mut dyn_remap_buf) or {
+					unsafe {
+						C.munmap(mptr, uint(ksz))
+					}
+					return none
+				}
+				unsafe {
+					C.munmap(mptr, uint(ksz))
+				}
 				chash := if want_hash {
 					if chash_hdr != '' { chash_hdr } else { emit.compute_content_hash(text) }
 				} else {
@@ -467,6 +533,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 			unsafe {
 				C.close(fd)
 			}
+			return none
 		}
 	}
 	if mut mp := os.mmap_open(disk_path, .read_only) {
@@ -1298,11 +1365,21 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 	has_unmanaged_da := flat_decls.len > 0
 
 	mut syms := make_unmanaged_array_raw[binder.SymbolData](snap_syms.len, snap_syms.len)
+	da_ptr := unsafe { &mem.NodeId(decl_arena.data) }
 	for i, sym in snap_syms {
 		mapped_atom := remap_snap_atom(sym.name_atom, snap_preseeded, dyn_remap, pre_remap,
 			fast_preseed)
 		decls := if sym.decl_len > 0 {
-			unsafe { decl_arena[int(sym.decl_off)..int(sym.decl_off + sym.decl_len)] }
+			arr := unsafe {
+				array{
+					data:         da_ptr + sym.decl_off
+					len:          int(sym.decl_len)
+					cap:          int(sym.decl_len)
+					element_size: int(sizeof(mem.NodeId))
+					flags:        .nofree
+				}
+			}
+			*unsafe { &[]mem.NodeId(&arr) }
 		} else {
 			[]mem.NodeId{}
 		}
@@ -1413,7 +1490,7 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		bf.lazy_init_mask |= binder.bf_map_symbol
 	}
 	p_off += int(pair_counts[0])
-	if pair_counts[1] > 0 {
+	if !skip_flows && pair_counts[1] > 0 {
 		bf.u_local_sym = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[1]))
 		bf.lazy_init_mask |= binder.bf_map_local_symbol
 	}
@@ -1423,7 +1500,7 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		bf.lazy_init_mask |= binder.bf_map_locals
 	}
 	p_off += int(pair_counts[2])
-	if pair_counts[3] > 0 {
+	if !skip_flows && pair_counts[3] > 0 {
 		bf.u_next_cont = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[3]))
 		bf.lazy_init_mask |= binder.bf_map_next_container
 	}
@@ -1448,12 +1525,12 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		bf.lazy_init_mask |= binder.bf_map_fallthrough_flow
 	}
 	p_off += int(pair_counts[7])
-	if pair_counts[8] > 0 {
+	if !skip_flows && pair_counts[8] > 0 {
 		bf.u_add_flags = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[8]))
 		bf.lazy_init_mask |= binder.bf_map_added_flags
 	}
 	p_off += int(pair_counts[8])
-	if pair_counts[9] > 0 {
+	if !skip_flows && pair_counts[9] > 0 {
 		bf.u_clr_flags = populate_unmanaged_node_pairs_slice(pairs_flat, p_off, int(pair_counts[9]))
 		bf.lazy_init_mask |= binder.bf_map_cleared_flags
 	}
@@ -1648,6 +1725,18 @@ fn instantiate_klib_v6_direct(data []u8, file_name string, path string, text str
 
 @[direct_array_access]
 fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool) !(&ast.SourceFileData, &binder.BoundFile, string) {
+	mut dyn_remap_buf := []mem.AtomId{}
+	defer {
+		if dyn_remap_buf.cap > 0 {
+			mem.free_unmanaged_array(mut dyn_remap_buf)
+		}
+	}
+	return instantiate_klib_v6_direct_ex_buf(data, file_name, path, text, atoms, file_id,
+		skip_flows, false, mut dyn_remap_buf)
+}
+
+@[direct_array_access]
+fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string) {
 	mut r := BinReader{
 		data: data
 	}
@@ -1688,7 +1777,7 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 	mut eff_atoms := if isnil(atoms) { mem.new_preseeded_atom_table() } else { unsafe { atoms } }
 	fast_preseed := snap_pre == 0 || (eff_atoms.is_preseeded()
 		&& snap_pre == u32(eff_atoms.preseeded_atom_count()))
-	mut pre_remap := if !fast_preseed && snap_pre > 0 {
+	mut pre_remap := if !list_only && !fast_preseed && snap_pre > 0 {
 		build_preseed_fallback_remap(snap_pre, eff_atoms)
 	} else {
 		[]mem.AtomId{}
@@ -1698,17 +1787,20 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 			mem.free_unmanaged_array(mut pre_remap)
 		}
 	}
-	mut dyn_remap := if str_count > 0 {
-		make_unmanaged_array_raw[mem.AtomId](str_count, str_count)
-	} else {
-		[]mem.AtomId{}
-	}
-	defer {
-		if dyn_remap.cap > 0 {
-			mem.free_unmanaged_array(mut dyn_remap)
+	mut dyn_remap := []mem.AtomId{}
+	if !list_only && str_count > 0 {
+		if dyn_remap_buf.cap < str_count {
+			if dyn_remap_buf.cap > 0 {
+				mem.free_unmanaged_array(mut dyn_remap_buf)
+			}
+			new_cap := if str_count < 256 { 256 } else { str_count }
+			dyn_remap_buf = make_unmanaged_array_raw[mem.AtomId](new_cap, str_count)
+		} else {
+			unsafe {
+				dyn_remap_buf.len = str_count
+			}
 		}
-	}
-	if str_count > 0 {
+		dyn_remap = unsafe { dyn_remap_buf }
 		blob_ptr := unsafe { &u8(&data[blob_off]) }
 		for i in 0 .. str_count {
 			s0 := offs_slice[i]
@@ -1730,42 +1822,44 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 	pre_ident_off := r.pos
 	r.pos += pre_ident_n * 4
 	pool_words_view := r.u32_view_len()!
-	mut words := if pool_words_view.len > 0 {
+	mut words := if !list_only && pool_words_view.len > 0 {
 		make_unmanaged_array_raw[u32](pool_words_view.len, pool_words_view.len)
-	} else {
+	} else if !list_only {
 		mem.make_unmanaged_array[u32](16, mem.node_header_words)
+	} else {
+		[]u32{}
 	}
-	if pool_words_view.len > 0 {
+	if !list_only && pool_words_view.len > 0 {
 		unsafe {
 			C.memcpy(words.data, pool_words_view.data, uint(pool_words_view.len) * 4)
 		}
-	}
-	if fast_preseed {
-		for w_idx in dyn_ident_word_offsets {
-			d_idx := words[w_idx] - snap_pre - 1
-			if d_idx < u32(dyn_remap.len) {
-				words[w_idx] = u32(dyn_remap[d_idx])
-			}
-		}
-	} else {
-		for w_idx in dyn_ident_word_offsets {
-			words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap, pre_remap,
-				false))
-		}
-		if pre_ident_n > 0 && snap_pre > 0 {
-			pre_arr := unsafe {
-				array{
-					data:         &data[pre_ident_off]
-					len:          pre_ident_n
-					cap:          pre_ident_n
-					element_size: 4
-					flags:        .nofree
+		if fast_preseed {
+			for w_idx in dyn_ident_word_offsets {
+				d_idx := words[w_idx] - snap_pre - 1
+				if d_idx < u32(dyn_remap.len) {
+					words[w_idx] = u32(dyn_remap[d_idx])
 				}
 			}
-			pre_ident_word_offsets := *unsafe { &[]u32(&pre_arr) }
-			for w_idx in pre_ident_word_offsets {
+		} else {
+			for w_idx in dyn_ident_word_offsets {
 				words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap,
 					pre_remap, false))
+			}
+			if pre_ident_n > 0 && snap_pre > 0 {
+				pre_arr := unsafe {
+					array{
+						data:         &data[pre_ident_off]
+						len:          pre_ident_n
+						cap:          pre_ident_n
+						element_size: 4
+						flags:        .nofree
+					}
+				}
+				pre_ident_word_offsets := *unsafe { &[]u32(&pre_arr) }
+				for w_idx in pre_ident_word_offsets {
+					words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap,
+						pre_remap, false))
+				}
 			}
 		}
 	}
@@ -1775,34 +1869,48 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 	lmn := int(r.u32()!)
 	lm_bytes := lmn * int(sizeof(ast.NodeListMeta))
 	r.need(lm_bytes)!
-	mut lmetas := if lmn > 0 {
-		make_unmanaged_array_raw[ast.NodeListMeta](lmn, lmn)
-	} else {
-		mem.make_unmanaged_array[ast.NodeListMeta](0, 0)
-	}
-	if lm_bytes > 0 {
-		unsafe {
-			C.memcpy(lmetas.data, &data[r.pos], uint(lm_bytes))
+	mut lmetas := []ast.NodeListMeta{}
+	if !list_only {
+		lmetas = if lmn > 0 {
+			make_unmanaged_array_raw[ast.NodeListMeta](lmn, lmn)
+		} else {
+			mem.make_unmanaged_array[ast.NodeListMeta](0, 0)
 		}
-		r.pos += lm_bytes
+		if lm_bytes > 0 {
+			unsafe {
+				C.memcpy(lmetas.data, &data[r.pos], uint(lm_bytes))
+			}
+		}
 	}
+	r.pos += lm_bytes
 
 	ln_view := r.u32_view_len()!
-	mut lnodes := if ln_view.len > 0 {
-		make_unmanaged_array_raw[mem.NodeId](ln_view.len, ln_view.len)
-	} else {
-		mem.make_unmanaged_array[mem.NodeId](0, 0)
-	}
-	if ln_view.len > 0 {
-		unsafe {
-			C.memcpy(lnodes.data, ln_view.data, uint(ln_view.len) * 4)
+	mut lnodes := []mem.NodeId{}
+	if !list_only {
+		lnodes = if ln_view.len > 0 {
+			make_unmanaged_array_raw[mem.NodeId](ln_view.len, ln_view.len)
+		} else {
+			mem.make_unmanaged_array[mem.NodeId](0, 0)
+		}
+		if ln_view.len > 0 {
+			unsafe {
+				C.memcpy(lnodes.data, ln_view.data, uint(ln_view.len) * 4)
+			}
 		}
 	}
 
 	tn := int(r.u32()!)
-	mut texts := []string{cap: tn}
-	for _ in 0 .. tn {
-		texts << r.read_str()!
+	mut texts := []string{cap: if list_only { 0 } else { tn }}
+	if list_only {
+		for _ in 0 .. tn {
+			sn := int(r.u32()!)
+			r.need(sn)!
+			r.pos += sn
+		}
+	} else {
+		for _ in 0 .. tn {
+			texts << r.read_str()!
+		}
 	}
 
 	sf_root := mem.NodeId(r.u32()!)
@@ -1946,6 +2054,13 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 			unmanaged_lists: true
 		}
 		frozen:                     true
+	}
+
+	if list_only {
+		if imports.len > 0 {
+			return error('klib: list_only requires tree for imports')
+		}
+		return sf, &binder.BoundFile{}, content_hash
 	}
 
 	// BoundFile POD views straight from mmap buffer

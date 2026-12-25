@@ -199,6 +199,8 @@ struct PendingFileJob {
 	lib_base       string
 	depth          int
 	package_id_key string
+mut:
+	pool_idx i32 = -1
 }
 
 struct ResolvedRefJob {
@@ -645,7 +647,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 	for idx, raw_root in opts.root_names {
 		from_tsconfig_files := opts.literal_file_names_len >= 0
 			&& idx < opts.literal_file_names_len
-		abs := fs.get_normalized_absolute_path(raw_root, cur_dir)
+		abs := if raw_root.len > 0 && raw_root[0] == `/` && !needs_path_norm(raw_root) {
+			raw_root
+		} else {
+			fs.get_normalized_absolute_path(raw_root, cur_dir)
+		}
 		display_path := if from_tsconfig_files { abs } else { raw_root }
 		reason_code := if from_tsconfig_files { u32(1409) } else { u32(1427) }
 		canon := if case_sensitive { abs } else { fs.get_canonical_file_name(abs, case_sensitive) }
@@ -681,11 +687,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 			}
 			continue
 		}
-		if seen_pool.insert_if_absent(canon, -1) {
+		p_slot := i32(initial_queue.len)
+		if seen_pool.insert_if_absent(canon, p_slot) {
 			initial_queue << PendingFileJob{
 				file_name:  abs
 				canon_path: canon
 				is_root:    true
+				pool_idx:   p_slot
 				reason:     if explain {
 					if from_tsconfig_files {
 						"Part of 'files' list in tsconfig.json"
@@ -723,12 +731,14 @@ pub fn create_program(opts ProgramOptions) &Program {
 			} else {
 				fs.get_canonical_file_name(full, case_sensitive)
 			}
-			if seen_pool.insert_if_absent(canon, -1) {
+			p_slot := i32(initial_queue.len)
+			if seen_pool.insert_if_absent(canon, p_slot) {
 				initial_queue << PendingFileJob{
 					file_name:  full
 					canon_path: canon
 					is_lib:     true
 					lib_base:   lf
+					pool_idx:   p_slot
 					reason:     if explain {
 						"Default library for target '${prog.options.get_emit_script_target().str()}'"
 					} else {
@@ -762,10 +772,12 @@ pub fn create_program(opts ProgramOptions) &Program {
 				} else {
 					fs.get_canonical_file_name(abs, case_sensitive)
 				}
-				if seen_pool.insert_if_absent(canon, -1) {
+				p_slot := i32(initial_queue.len)
+				if seen_pool.insert_if_absent(canon, p_slot) {
 					initial_queue << PendingFileJob{
 						file_name:  abs
 						canon_path: canon
+						pool_idx:   p_slot
 						reason:     if explain {
 							"Entry point for implicit type library '${tname}'"
 						} else {
@@ -805,7 +817,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 	}
 	target_int := int(prog.options.get_emit_script_target())
-	mut parsed_pool := []ParsedFileJobResult{cap: initial_queue.len * 8 + 256}
+	mut parsed_pool := []ParsedFileJobResult{len: initial_queue.len, cap: initial_queue.len * 8 + 256}
 	mut res_mode_cache := DirResModeCache{}
 	mut total_parse_ns := u64(0)
 	mut total_bind_ns := u64(0)
@@ -830,6 +842,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		mut q_head := 0
 		mut local_res := WorkerModResCache{}
 		mut klib_scratch := []u8{}
+		mut dyn_remap_buf := []mem.AtomId{}
 		for q_head < queue.len {
 			if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 				prog.cancelled = true
@@ -837,18 +850,20 @@ pub fn create_program(opts ProgramOptions) &Program {
 			}
 			job := queue[q_head]
 			q_head++
-			mut r := ParsedFileJobResult{}
+			p_idx := int(job.pool_idx)
 			process_single_file_job(job, eff_fs, atoms, prog.options, target_int, eff_lib_cache,
 				opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut klib_scratch,
-				lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs, prog.cancel, mut
-				r)
-			p_idx := parsed_pool.len
-			parsed_pool << r
-			seen_pool.set(r.job.canon_path, i32(p_idx))
+				mut dyn_remap_buf, lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs,
+				prog.cancel, mut parsed_pool[p_idx])
+			r := unsafe { &parsed_pool[p_idx] }
 			if r.ok {
 				for rr in r.next_refs {
-					if seen_pool.insert_if_absent(rr.job.canon_path, -1) {
-						queue << rr.job
+					next_idx := i32(parsed_pool.len)
+					if seen_pool.insert_if_absent(rr.job.canon_path, next_idx) {
+						parsed_pool << ParsedFileJobResult{}
+						mut qj := rr.job
+						qj.pool_idx = next_idx
+						queue << qj
 					}
 				}
 			}
@@ -856,6 +871,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 		local_res.free()
 		unsafe {
 			klib_scratch.free()
+		}
+		if dyn_remap_buf.cap > 0 {
+			mem.free_unmanaged_array(mut dyn_remap_buf)
 		}
 	} else {
 		mut worker_pool := new_program_worker_pool(workers, eff_fs, atoms, prog.options,
@@ -1059,18 +1077,17 @@ pub fn create_program(opts ProgramOptions) &Program {
 	prog.stats.lines = total_lines
 	prog.stats.identifiers = total_idents
 	prog.stats.symbols = total_syms
-	if !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true() {
-		for mut sf in prog.files {
-			if sf.identifiers.cap > 0 {
-				unsafe {
-					sf.identifiers.free()
-					sf.identifiers = []mem.AtomId{}
-				}
+	for mut sf in prog.files {
+		if sf.identifiers.cap > 0 {
+			unsafe {
+				sf.identifiers.free()
+				sf.identifiers = []mem.AtomId{}
 			}
 		}
-		if prog.files.len >= 2000 {
-			purge_allocator_pages()
-		}
+	}
+	if !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true()
+		&& prog.files.len >= 2000 {
+		purge_allocator_pages()
 	}
 	prog.stats.parse_time_ns = total_parse_ns
 	prog.stats.bind_time_ns = total_bind_ns
@@ -1299,14 +1316,19 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	mut local_jobs := []PendingFileJob{cap: 16}
 	mut batch_results := []ParsedFileJobResult{cap: 16}
-	mut new_jobs := []PendingFileJob{cap: 64}
-	mut lib_new_jobs := []PendingFileJob{cap: 32}
+	mut push_refs := []u32{cap: 96}
+	mut lib_push_refs := []u32{cap: 32}
+	mut overflow_jobs := []PendingFileJob{}
 	mut local_seen := UnmanagedStrU8Map{}
 	mut klib_scratch := []u8{}
+	mut dyn_remap_buf := []mem.AtomId{}
 	defer {
 		local_seen.clear()
 		unsafe {
 			klib_scratch.free()
+		}
+		if dyn_remap_buf.cap > 0 {
+			mem.free_unmanaged_array(mut dyn_remap_buf)
 		}
 	}
 	for {
@@ -1380,28 +1402,39 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 
 		bcount := local_jobs.len
 		batch_results.clear()
-		new_jobs.clear()
-		lib_new_jobs.clear()
+		push_refs.clear()
+		lib_push_refs.clear()
+		overflow_jobs.clear()
 		for i in 0 .. bcount {
 			batch_results << ParsedFileJobResult{}
 			process_single_file_job(local_jobs[i], p.fsys, p.atoms, p.opts, p.target,
 				p.lib_cache, p.file_cache, p.resolver, p.res_mode_cache, mut local_res,
-				mut klib_scratch, p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash,
-				p.explain_files, p.is_os_fs, p.cancel, mut batch_results[i])
+				mut klib_scratch, mut dyn_remap_buf, p.lib_dir, p.case_sensitive, p.allow_js,
+				p.compute_hash, p.explain_files, p.is_os_fs, p.cancel, mut batch_results[i])
 			r := unsafe { &batch_results[i] }
 			if r.ok {
-				if r.job.is_lib {
-					for rr in r.next_refs {
-						if local_seen.get(rr.job.canon_path) == 0 {
-							local_seen.set(rr.job.canon_path, 1)
-							lib_new_jobs << rr.job
+				if r.next_refs.len < 65536 {
+					hi := u32(i) << 16
+					if r.job.is_lib {
+						for j, rr in r.next_refs {
+							if local_seen.get(rr.job.canon_path) == 0 {
+								local_seen.set(rr.job.canon_path, 1)
+								lib_push_refs << (hi | u32(j))
+							}
+						}
+					} else {
+						for j, rr in r.next_refs {
+							if local_seen.get(rr.job.canon_path) == 0 {
+								local_seen.set(rr.job.canon_path, 1)
+								push_refs << (hi | u32(j))
+							}
 						}
 					}
 				} else {
 					for rr in r.next_refs {
 						if local_seen.get(rr.job.canon_path) == 0 {
 							local_seen.set(rr.job.canon_path, 1)
-							new_jobs << rr.job
+							overflow_jobs << rr.job
 						}
 					}
 				}
@@ -1410,15 +1443,21 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 
 		p.queue_mu.lock()
 		for i in 0 .. bcount {
-			p_idx := p.parsed_pool.len
-			p.parsed_pool << batch_results[i]
-			p.seen_pool.set(batch_results[i].job.canon_path, i32(p_idx))
+			slot := batch_results[i].job.pool_idx
+			p.parsed_pool[slot] = batch_results[i]
 		}
-		if lib_new_jobs.len > 0 {
+		if lib_push_refs.len > 0 {
 			push_start := p.queue.len
-			for lj in lib_new_jobs {
-				if p.seen_pool.insert_if_absent(lj.canon_path, -1) {
-					p.queue << lj
+			for pk in lib_push_refs {
+				bi := int(pk >> 16)
+				rj := int(pk & 0xffff)
+				lj := batch_results[bi].next_refs[rj].job
+				next_idx := i32(p.parsed_pool.len)
+				if p.seen_pool.insert_if_absent(lj.canon_path, next_idx) {
+					p.parsed_pool << ParsedFileJobResult{}
+					mut qj := lj
+					qj.pool_idx = next_idx
+					p.queue << qj
 				}
 			}
 			// Schedule lib.dom*.d.ts immediately at front of unclaimed queue so it never stalls the tail
@@ -1436,9 +1475,25 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				}
 			}
 		}
-		for nj in new_jobs {
-			if p.seen_pool.insert_if_absent(nj.canon_path, -1) {
-				p.queue << nj
+		for pk in push_refs {
+			bi := int(pk >> 16)
+			rj := int(pk & 0xffff)
+			nj := batch_results[bi].next_refs[rj].job
+			next_idx := i32(p.parsed_pool.len)
+			if p.seen_pool.insert_if_absent(nj.canon_path, next_idx) {
+				p.parsed_pool << ParsedFileJobResult{}
+				mut qj := nj
+				qj.pool_idx = next_idx
+				p.queue << qj
+			}
+		}
+		for oj in overflow_jobs {
+			next_idx := i32(p.parsed_pool.len)
+			if p.seen_pool.insert_if_absent(oj.canon_path, next_idx) {
+				p.parsed_pool << ParsedFileJobResult{}
+				mut qj := oj
+				qj.pool_idx = next_idx
+				p.queue << qj
 			}
 		}
 		p.in_flight -= bcount
@@ -2000,20 +2055,23 @@ fn needs_path_norm(p string) bool {
 	return p.len > 1 && p[p.len - 1] == `/`
 }
 
-fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
+fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.job = job
 
 	if job.is_lib && is_os_fs && !isnil(lib_cache) {
 		t0 := time.sys_mono_now()
 		mut lc := unsafe { lib_cache }
 		skip_lib_text := !compute_hash && (opts.list_files_only.is_true() || opts.no_check.is_true()
-			|| (opts.no_emit.is_true() && opts.skip_lib_check.is_true()))
+			|| (opts.no_emit.is_true() && (opts.skip_lib_check.is_true()
+				|| opts.skip_default_lib_check.is_true())))
 			&& fs.is_declaration_file_name(job.file_name)
 		skip_lib_flows := opts.list_files_only.is_true() || opts.no_check.is_true()
 			|| opts.skip_lib_check.is_true() || opts.skip_default_lib_check.is_true()
+		list_only := opts.list_files_only.is_true() && !opts.diagnostics.is_true()
+			&& !opts.extended_diagnostics.is_true()
 		if sf_snap, bf_snap, _, chash := lc.try_instantiate_fast_ex_buf(job.lib_base,
 			job.file_name, job.canon_path, target, atoms, 0, compute_hash, skip_lib_text,
-			skip_lib_flows, mut klib_scratch) {
+			skip_lib_flows, list_only, mut klib_scratch, mut dyn_remap_buf) {
 			res.ok = true
 			res.sf = sf_snap
 			res.bf = bf_snap
@@ -2514,11 +2572,8 @@ fn clone_if_sliced_into(s string, base u64, end u64) string {
 	return s
 }
 
-fn release_dts_text_safely(mut sf ast.SourceFileData, bf &binder.BoundFile) {
+fn release_dts_text_safely(mut sf ast.SourceFileData, mut bf binder.BoundFile) {
 	if sf.text.len == 0 || sf.file_name.contains('__kestrel_builtin_lib__') {
-		return
-	}
-	if !isnil(bf) && bf.pattern_ambient_modules.len > 0 {
 		return
 	}
 	if sf.text_len_cached == 0 {
@@ -2527,6 +2582,26 @@ fn release_dts_text_safely(mut sf ast.SourceFileData, bf &binder.BoundFile) {
 	unsafe {
 		base := u64(sf.text.str)
 		end := base + u64(sf.text.len)
+		if !isnil(bf) {
+			for i in 0 .. bf.ambient_modules.len {
+				am := bf.ambient_modules[i]
+				bf.ambient_modules[i] = binder.AmbientModuleInfo{
+					name:   clone_if_sliced_into(am.name, base, end)
+					node:   am.node
+					symbol: am.symbol
+				}
+			}
+			for i in 0 .. bf.pattern_ambient_modules.len {
+				pam := bf.pattern_ambient_modules[i]
+				bf.pattern_ambient_modules[i] = binder.PatternAmbientModule{
+					pattern: tsmod.Pattern{
+						text:       clone_if_sliced_into(pam.pattern.text, base, end)
+						star_index: pam.pattern.star_index
+					}
+					symbol:  pam.symbol
+				}
+			}
+		}
 		for i in 0 .. sf.tree.texts.len {
 			sf.tree.texts[i] = clone_if_sliced_into(sf.tree.texts[i], base, end)
 		}
@@ -2590,12 +2665,22 @@ fn release_dts_text_safely(mut sf ast.SourceFileData, bf &binder.BoundFile) {
 fn drop_unused_flow_data(mut bf binder.BoundFile) {
 	bf.flows.free()
 	if bf.use_unmanaged_maps {
+		bf.u_local_sym.free()
+		bf.u_next_cont.free()
 		bf.u_flow.free()
 		bf.u_end_flow.free()
 		bf.u_ret_flow.free()
 		bf.u_fall_flow.free()
+		bf.u_add_flags.free()
+		bf.u_clr_flags.free()
 	} else {
 		is_lazy := (bf.lazy_init_mask & binder.bf_lazy_sentinel) != 0
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_local_symbol) != 0 {
+			bf.node_to_local_symbol.free()
+		}
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_next_container) != 0 {
+			bf.node_to_next_container.free()
+		}
 		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_flow) != 0 {
 			bf.node_to_flow.free()
 		}
@@ -2608,8 +2693,14 @@ fn drop_unused_flow_data(mut bf binder.BoundFile) {
 		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_fallthrough_flow) != 0 {
 			bf.node_to_fallthrough_flow.free()
 		}
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_added_flags) != 0 {
+			bf.added_node_flags.free()
+		}
+		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_cleared_flags) != 0 {
+			bf.cleared_node_flags.free()
+		}
 		if is_lazy {
-			bf.lazy_init_mask &= ~(binder.bf_map_flow | binder.bf_map_end_flow | binder.bf_map_return_flow | binder.bf_map_fallthrough_flow)
+			bf.lazy_init_mask &= ~(binder.bf_map_local_symbol | binder.bf_map_next_container | binder.bf_map_flow | binder.bf_map_end_flow | binder.bf_map_return_flow | binder.bf_map_fallthrough_flow | binder.bf_map_added_flags | binder.bf_map_cleared_flags)
 		}
 	}
 	bf.unreachable_flow = mem.nil_flow_id
@@ -2775,17 +2866,20 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		t_e1 := time.sys_mono_now()
 		t_env_ns = t_e1 - t_e0
 		if isnil(p.file_cache) && (!emit_enabled || p.options.no_emit.is_true())
-			&& p.options.skip_lib_check.is_true() && bi_path == '' {
+			&& (p.options.skip_lib_check.is_true()
+				|| p.options.skip_default_lib_check.is_true()) && bi_path == '' {
+			skip_all_dts := p.options.skip_lib_check.is_true()
 			mut freed_text_bytes := 0
 			for i, mut sf in p.files {
-				if sf.is_declaration_file && sf.text.len > 0 {
+				if sf.is_declaration_file && sf.text.len > 0
+					&& (skip_all_dts || u32(sf.file_id) in p.default_lib_files) {
 					old_len := sf.text.len
-					bf := if i < p.bound_files.len {
+					mut bf := if i < p.bound_files.len {
 						p.bound_files[i]
 					} else {
 						unsafe { &binder.BoundFile(nil) }
 					}
-					release_dts_text_safely(mut sf, bf)
+					release_dts_text_safely(mut sf, mut bf)
 					if sf.text.len == 0 {
 						freed_text_bytes += old_len
 					}
