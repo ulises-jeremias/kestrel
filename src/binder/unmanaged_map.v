@@ -22,7 +22,7 @@ mut:
 
 @[inline]
 fn alloc_zeroed_u32_slots(cap int) &UnmanagedSlotU32 {
-	if cap <= 32 {
+	if cap <= 256 {
 		raw := mem.alloc_noscan_raw(uint(cap) * uint(sizeof(UnmanagedSlotU32)))
 		p := unsafe { &u64(raw) }
 		for i := 0; i < cap; i++ {
@@ -277,6 +277,14 @@ pub fn (m &UnmanagedMapU32) count() int {
 	return int(m.len)
 }
 
+@[inline]
+pub fn (m &UnmanagedMapU32) alloc_bytes() u64 {
+	if isnil(m.slots) {
+		return 0
+	}
+	return (u64(m.mask) + 1) * u64(sizeof(UnmanagedSlotU32))
+}
+
 pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
 	if m.slots == unsafe { nil } {
 		return
@@ -298,6 +306,35 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
 	target := if int(m.len) <= 5 { 8 } else { int(m.len) + (int(m.len) >> 1) }
 	for new_cap > 8 && (new_cap >> 1) >= target {
 		new_cap >>= 1
+	}
+	if new_cap < cur_cap {
+		m.rehash(new_cap)
+	}
+}
+
+// shrink_to_fit_readonly compacts an open-addressing map that will no longer be mutated
+// (e.g. post-bind BoundFile tables), freeing empty tables and allowing up to ~81% load.
+pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
+	if m.slots == unsafe { nil } {
+		return
+	}
+	if m.len == 0 || (m.len == 1 && m.has_zero) {
+		mem.free_noscan(m.slots)
+		m.slots = unsafe { nil }
+		m.mask = 0
+		m.grow = 0
+		return
+	}
+	active_non_zero := int(m.len) - if m.has_zero { 1 } else { 0 }
+	cur_cap := int(m.mask) + 1
+	mut new_cap := cur_cap
+	for new_cap > 4 {
+		half := new_cap >> 1
+		if active_non_zero * 16 <= half * 13 {
+			new_cap = half
+		} else {
+			break
+		}
 	}
 	if new_cap < cur_cap {
 		m.rehash(new_cap)

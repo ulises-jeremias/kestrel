@@ -5390,6 +5390,13 @@ pub fn (mut c Checker) get_conditional_type(check_t mem.TypeId, extends_t mem.Ty
 		&& !c.type_contains_outer_type_parameter(extends_t) {
 		return c.evaluate_conditional_type(check_t, extends_t, true_t, false_t)
 	}
+	if !c.type_contains_outer_type_parameter(extends_t)
+		&& c.is_single_call_sig_object(check_t)
+		&& c.object_could_contain_type_vars(extends_t) {
+		if ev := c.try_evaluate_structural_infer_conditional(check_t, extends_t, true_t) {
+			return ev
+		}
+	}
 	return c.store.alloc_raw_type(TypeData{
 		flags: tf_conditional
 		kind:  .conditional
@@ -5676,7 +5683,84 @@ fn (mut c Checker) get_simplified_conditional_type(ty mem.TypeId) mem.TypeId {
 				.substitution]) {
 		return c.evaluate_conditional_type(d.type0, d.type1, d.type2, d.type3)
 	}
+	if !c.type_contains_outer_type_parameter(d.type1)
+		&& c.is_single_call_sig_object(d.type0)
+		&& c.object_could_contain_type_vars(d.type1) {
+		if ev := c.try_evaluate_structural_infer_conditional(d.type0, d.type1, d.type2) {
+			return ev
+		}
+	}
 	return ty
+}
+
+@[inline]
+fn (c &Checker) is_single_call_sig_object(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return false
+	}
+	d := c.store.get(ty)
+	if d.kind != .object {
+		return false
+	}
+	if (d.object_flags & of_single_signature_type) != 0 {
+		return true
+	}
+	mid := c.store.get_members_id(ty)
+	if mid != 0 {
+		rm := c.store.members.get(mid)
+		return rm.call_sigs_len == 1 && rm.props_len == 0 && rm.ctor_sigs_len == 0
+			&& rm.indices_len == 0
+	}
+	return false
+}
+
+fn (mut c Checker) try_evaluate_structural_infer_conditional(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId) ?mem.TypeId {
+	mut infer_params := []mem.TypeId{}
+	c.infer_seen_scratch.clear()
+	c.collect_infer_type_params(extends_t, mut infer_params, 0)
+	if infer_params.len == 0 {
+		unsafe {
+			infer_params.free()
+		}
+		return none
+	}
+	mut inf_ctx := c.acquire_inference_context(infer_params)
+	c.infer_types(mut inf_ctx, check_t, extends_t, false, 0)
+	inferred := c.get_inferred_types(mut inf_ctx)
+	c.release_inference_context(mut inf_ctx)
+	for iv in inferred {
+		if iv == mem.nil_type_id {
+			unsafe {
+				inferred.free()
+				infer_params.free()
+			}
+			return none
+		}
+	}
+	mapper := c.store.create_type_mapper(infer_params, inferred)
+	mut constraints_ok := true
+	for i, itp in infer_params {
+		con := c.get_constraint_of_type_parameter(itp)
+		if con != mem.nil_type_id {
+			inst_con := c.instantiate_type(con, mapper)
+			if !c.is_type_assignable_to(inferred[i], inst_con) {
+				constraints_ok = false
+				break
+			}
+		}
+	}
+	unsafe {
+		inferred.free()
+		infer_params.free()
+	}
+	if !constraints_ok {
+		return none
+	}
+	inst_extends := c.instantiate_type(extends_t, mapper)
+	if c.is_type_assignable_to(check_t, inst_extends) {
+		return c.instantiate_type(true_t, mapper)
+	}
+	return none
 }
 
 fn (mut c Checker) evaluate_conditional_type(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId, false_t mem.TypeId) mem.TypeId {
@@ -5840,6 +5924,40 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 		c.collect_infer_type_params_stack(d.type0, mappers, m_len, mut out, depth + 1)
 	} else if (d.flags & tf_object) != 0
 		&& (d.kind != .interface || (d.object_flags & of_anonymous) != 0) {
+		if (d.object_flags & of_single_signature_type) != 0 {
+			sid := mem.SignatureId(d.scalar0)
+			if sid != mem.nil_signature_id {
+				sig := c.store.get_sig(sid)
+				mut next_mappers := [8]MapperId{}
+				mut next_ptr := unsafe { mappers }
+				mut next_len := m_len
+				if sig.is_lazy_shell() && sig.mapper != nil_mapper_id {
+					for mi in 0 .. m_len {
+						next_mappers[mi] = unsafe { mappers[mi] }
+					}
+					if next_len < 8 {
+						next_mappers[next_len] = sig.mapper
+						next_len++
+					}
+					next_ptr = unsafe { &next_mappers[0] }
+				}
+				for j in 0 .. sig.params_len {
+					sp := c.store.sig_params.get(sig.params_start + j)
+					c.collect_infer_type_params_stack(sp.param_type, next_ptr, next_len,
+						mut out, depth + 1)
+				}
+				c.collect_infer_type_params_stack(sig.resolved_ret_type, next_ptr, next_len,
+					mut out, depth + 1)
+				if sig.has_type_predicate() {
+					spred := c.get_sig_predicate(sid)
+					if spred.target_type != mem.nil_type_id {
+						c.collect_infer_type_params_stack(spred.target_type, next_ptr,
+							next_len, mut out, depth + 1)
+					}
+				}
+			}
+			return
+		}
 		if rm := c.store.get_members(ty) {
 			for i in 0 .. rm.props_len {
 				p := c.store.props.get(rm.props_start + i)
@@ -7412,8 +7530,8 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 	if md1.kind !in [.simple, .array] || md2.kind !in [.simple, .array] {
 		return nil_mapper_id
 	}
-	n1 := if md1.kind == .simple { 1 } else { int(md1.list_len) }
-	n2 := if md2.kind == .simple { 1 } else { int(md2.list_len) }
+	n1 := if md1.kind == .simple { 1 } else { int(md1.list_len()) }
+	n2 := if md2.kind == .simple { 1 } else { int(md2.list_len()) }
 	if n1 == 0 {
 		return m2
 	}
@@ -7427,12 +7545,12 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 	mut vals := [16]mem.TypeId{}
 	mut len := 0
 	if md1.kind == .simple {
-		tps[0] = md1.source
-		vals[0] = c.instantiate_type(md1.target, m2)
+		tps[0] = md1.source()
+		vals[0] = c.instantiate_type(md1.target(), m2)
 		len = 1
 	} else {
 		for i in 0 .. n1 {
-			pair := c.store.mapper_pairs.get(md1.list_start + u32(i))
+			pair := c.store.mapper_pairs.get(md1.list_start() + u32(i))
 			tps[len] = pair.source
 			vals[len] = c.instantiate_type(pair.target, m2)
 			len++
@@ -7441,19 +7559,19 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 	if md2.kind == .simple {
 		mut seen := false
 		for j in 0 .. len {
-			if tps[j] == md2.source {
+			if tps[j] == md2.source() {
 				seen = true
 				break
 			}
 		}
 		if !seen {
-			tps[len] = md2.source
-			vals[len] = md2.target
+			tps[len] = md2.source()
+			vals[len] = md2.target()
 			len++
 		}
 	} else {
 		for i in 0 .. n2 {
-			pair := c.store.mapper_pairs.get(md2.list_start + u32(i))
+			pair := c.store.mapper_pairs.get(md2.list_start() + u32(i))
 			mut seen := false
 			for j in 0 .. len {
 				if tps[j] == pair.source {
@@ -7966,6 +8084,37 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		c.store.combine_type_mappers(c.store.create_type_mapper(tp_old, tp_new), mapper)
 	} else {
 		mapper
+	}
+	if s_tp_changed_n > 0 {
+		for k in 0 .. s_tp_changed_n {
+			orig_d := c.store.get(s_tp_old[k])
+			fc := if orig_d.type0 != mem.nil_type_id {
+				c.instantiate_type(orig_d.type0, eff_mapper)
+			} else {
+				mem.nil_type_id
+			}
+			fd := if orig_d.type1 != mem.nil_type_id {
+				c.instantiate_type(orig_d.type1, eff_mapper)
+			} else {
+				mem.nil_type_id
+			}
+			c.store.set_type_parameter_bounds(s_tp_new[k], fc, fd)
+		}
+	} else if tp_old.len > 0 {
+		for k in 0 .. tp_old.len {
+			orig_d := c.store.get(tp_old[k])
+			fc := if orig_d.type0 != mem.nil_type_id {
+				c.instantiate_type(orig_d.type0, eff_mapper)
+			} else {
+				mem.nil_type_id
+			}
+			fd := if orig_d.type1 != mem.nil_type_id {
+				c.instantiate_type(orig_d.type1, eff_mapper)
+			} else {
+				mem.nil_type_id
+			}
+			c.store.set_type_parameter_bounds(tp_new[k], fc, fd)
+		}
 	}
 	rem_len := if sig.type_params_len <= 8 { s_rem_len } else { h_rem_tps.len }
 	mut sig_changed := s_tp_changed_n > 0 || tp_old.len > 0 || rem_len != int(sig.type_params_len)
@@ -9156,7 +9305,7 @@ fn (mut c Checker) object_could_contain_type_vars(ty mem.TypeId) bool {
 	can_cache_lazy := !res && d.kind == .object && (d.object_flags & of_instantiated) != 0
 		&& d.type0 != mem.nil_type_id && d.scalar0 != 0 && c.store.get_members(d.type0) != none
 	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none
-		|| can_cache_lazy {
+		|| (d.object_flags & of_single_signature_type) != 0 || can_cache_lazy {
 		c.object_has_tp_cache.set(u64(ty), v)
 		c.store.set_tp_var_bits(ty, if res { u8(12) } else { u8(4) })
 	}
@@ -9244,6 +9393,43 @@ fn (mut c Checker) type_has_any_vars_worker(ty mem.TypeId, depth int) bool {
 				}
 				return false
 			}
+		}
+		if (d.object_flags & of_single_signature_type) != 0 {
+			csid := mem.SignatureId(d.scalar0)
+			if csid != mem.nil_signature_id {
+				sig := c.store.get_sig(csid)
+				if sig.is_no_free_tv() && sig.type_params_len == 0 {
+					return false
+				}
+				sthis := c.get_sig_this_type(csid)
+				if sthis != mem.nil_type_id && c.type_has_any_vars_worker(sthis, depth + 1) {
+					return true
+				}
+				for ti in 0 .. sig.type_params_len {
+					if c.type_has_any_vars_worker(c.store.type_list_at(sig.type_params_start + ti),
+						depth + 1) {
+						return true
+					}
+				}
+				for pi in 0 .. sig.params_len {
+					if c.type_has_any_vars_worker(c.get_sig_param_type_raw(csid, pi),
+						depth + 1) {
+						return true
+					}
+				}
+				sret := c.get_sig_ret_type(csid)
+				if c.type_has_any_vars_worker(sret, depth + 1) {
+					return true
+				}
+				if sig.has_type_predicate() {
+					spred := c.get_sig_predicate(csid)
+					if spred.target_type != mem.nil_type_id
+						&& c.type_has_any_vars_worker(spred.target_type, depth + 1) {
+						return true
+					}
+				}
+			}
+			return false
 		}
 		rm := c.resolve_structured_type_members(ty)
 		for i in 0 .. rm.props_len {
@@ -9345,7 +9531,8 @@ fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	res := c.type_has_free_vars_worker(ty, empty_view[mem.TypeId](), 0)
 	c.in_free_vars_check = false
 	v := u8(if res { 2 } else { 1 })
-	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none {
+	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none
+		|| (d.object_flags & of_single_signature_type) != 0 {
 		c.object_free_tp_cache.set(u64(ty), v)
 		mut bits_out := if res { u8(3) } else { u8(1) }
 		if !res && d.kind == .type_reference {
@@ -9488,6 +9675,13 @@ fn (mut c Checker) type_has_free_vars_worker(ty mem.TypeId, bound_tps []mem.Type
 				}
 				return false
 			}
+		}
+		if (d.object_flags & of_single_signature_type) != 0 {
+			csid := mem.SignatureId(d.scalar0)
+			if csid == mem.nil_signature_id || c.store.get_sig(csid).is_no_free_tv() {
+				return false
+			}
+			return c.sig_has_free_vars(csid, bound_tps, depth)
 		}
 		rm := c.resolve_structured_type_members(ty)
 		for i in 0 .. rm.props_len {
@@ -9706,6 +9900,13 @@ fn (mut c Checker) type_has_free_vars_with_mapper(ty mem.TypeId, m1 MapperId, m2
 		if d.kind == .object && d.symbol != nil_global_symbol_id
 			&& (c.env.symbol_flags(d.symbol) & (binder.sym_class | binder.sym_enum | binder.sym_value_module)) != 0 {
 			return false
+		}
+		if (d.object_flags & of_single_signature_type) != 0 {
+			csid := mem.SignatureId(d.scalar0)
+			if csid == mem.nil_signature_id || c.store.get_sig(csid).is_no_free_tv() {
+				return false
+			}
+			return c.sig_has_free_vars_with_mapper(csid, m1, m2, bound_tps, depth)
 		}
 		if sub_rm := c.store.get_members(ty) {
 			for i in 0 .. sub_rm.props_len {

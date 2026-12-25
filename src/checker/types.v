@@ -723,15 +723,42 @@ pub enum MapperKind as u8 {
 	function = 3
 }
 
+// Compact MapperData (12 bytes, zero V pointers)
 pub struct MapperData {
 pub mut:
-	kind       MapperKind
-	source     mem.TypeId // simple: source type param
-	target     mem.TypeId // simple: target type
-	list_start u32        // array: index into MapperPair slab (sources/targets)
-	list_len   u32
-	mapper1    MapperId // merged: first mapper
-	mapper2    MapperId // merged: second mapper
+	kind MapperKind
+	val0 u32 // simple: source; array: list_start; merged: mapper1
+	val1 u32 // simple: target; array: list_len; merged: mapper2
+}
+
+@[inline]
+pub fn (m MapperData) source() mem.TypeId {
+	return mem.TypeId(m.val0)
+}
+
+@[inline]
+pub fn (m MapperData) target() mem.TypeId {
+	return mem.TypeId(m.val1)
+}
+
+@[inline]
+pub fn (m MapperData) list_start() u32 {
+	return m.val0
+}
+
+@[inline]
+pub fn (m MapperData) list_len() u32 {
+	return m.val1
+}
+
+@[inline]
+pub fn (m MapperData) mapper1() MapperId {
+	return MapperId(m.val0)
+}
+
+@[inline]
+pub fn (m MapperData) mapper2() MapperId {
+	return MapperId(m.val1)
 }
 
 pub struct MapperPair {

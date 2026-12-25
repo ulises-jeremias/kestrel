@@ -178,6 +178,16 @@ pub fn (mut t AstTree) freeze() {
 			}
 		}
 	}
+	if t.texts.data != unsafe { nil } && unsafe { (&array(&t.texts)).flags.has(.nofree) }
+		&& t.texts.cap > t.texts.len + 2 {
+		mut at := unsafe { &array(&t.texts) }
+		keep_t := if at.len > 0 { uint(at.len) } else { uint(1) }
+		next_t := unsafe { C.realloc(at.data, keep_t * sizeof(string)) }
+		if next_t != unsafe { nil } {
+			at.data = next_t
+			at.cap = if at.len > 0 { at.len } else { 1 }
+		}
+	}
 }
 
 @[inline; noalloc]
@@ -420,10 +430,44 @@ pub fn (mut t AstTree) add_text(s string) u32 {
 	}
 	if t.texts.len == 0 {
 		tcap := if t.init_text_cap > 0 { int(t.init_text_cap) } else { 16 }
-		t.texts = []string{cap: tcap}
-		t.texts << ''
+		$if gc_none ? {
+			ptr := mem.alloc_noscan_raw(uint(tcap) * uint(sizeof(string)))
+			unsafe {
+				mut p := &string(ptr)
+				p[0] = ''
+				t.texts = array{
+					data:         ptr
+					offset:       0
+					len:          1
+					cap:          tcap
+					flags:        .nofree
+					element_size: int(sizeof(string))
+				}
+			}
+		} $else {
+			t.texts = []string{cap: tcap}
+			t.texts << ''
+		}
 	}
 	idx := u32(t.texts.len)
+	if unsafe { (&array(&t.texts)).flags.has(.nofree) } {
+		mut a := unsafe { &array(&t.texts) }
+		if a.len >= a.cap {
+			new_cap := a.cap * 2
+			next := unsafe { C.realloc(a.data, uint(new_cap) * sizeof(string)) }
+			if _unlikely_(next == unsafe { nil }) {
+				panic('AstTree.add_text: out of memory')
+			}
+			a.data = next
+			a.cap = new_cap
+		}
+		unsafe {
+			mut p := &string(a.data)
+			p[a.len] = s
+		}
+		a.len++
+		return idx
+	}
 	t.texts << s
 	return idx
 }
@@ -1322,12 +1366,20 @@ pub fn (mut t AstTree) free() {
 		unsafe {
 			C.memset(&t.list_metas, 0, sizeof([]NodeListMeta))
 			C.memset(&t.list_nodes, 0, sizeof([]mem.NodeId))
-			t.texts.free()
 		}
 	} else {
 		unsafe {
 			t.list_metas.free()
 			t.list_nodes.free()
+		}
+	}
+	if t.texts.data != unsafe { nil } && unsafe { (&array(&t.texts)).flags.has(.nofree) } {
+		mem.free_noscan(t.texts.data)
+		unsafe {
+			C.memset(&t.texts, 0, sizeof([]string))
+		}
+	} else {
+		unsafe {
 			t.texts.free()
 		}
 	}

@@ -435,12 +435,44 @@ pub fn (env &ProgramEnv) get_member(gid GlobalSymbolId, atom mem.AtomId) ?Global
 	if gid == nil_global_symbol_id || atom == mem.empty_atom_id {
 		return none
 	}
+	mut eid := env.symbols[gid].first_member
+	if eid == 0 {
+		return none
+	}
+	mut steps := 0
+	for eid != 0 && steps < 6 {
+		edge := unsafe { env.child_edges.get(eid) }
+		if edge.name_atom == atom {
+			return edge.target
+		}
+		eid = edge.next
+		steps++
+	}
+	if eid == 0 {
+		return none
+	}
 	return env.member_map.get((u64(gid) << 32) | u64(atom))
 }
 
 @[inline]
 pub fn (env &ProgramEnv) get_export(gid GlobalSymbolId, atom mem.AtomId) ?GlobalSymbolId {
 	if gid == nil_global_symbol_id || atom == mem.empty_atom_id {
+		return none
+	}
+	mut eid := env.symbols[gid].first_export
+	if eid == 0 {
+		return none
+	}
+	mut steps := 0
+	for eid != 0 && steps < 6 {
+		edge := unsafe { env.child_edges.get(eid) }
+		if edge.name_atom == atom {
+			return edge.target
+		}
+		eid = edge.next
+		steps++
+	}
+	if eid == 0 {
 		return none
 	}
 	return env.export_map.get((u64(gid) << 32) | u64(atom))
@@ -501,11 +533,13 @@ fn (mut env ProgramEnv) link_edge_tail(gid GlobalSymbolId, is_export bool, first
 }
 
 @[inline]
-fn (mut env ProgramEnv) append_member_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
+fn (mut env ProgramEnv) append_member_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId, put_in_map bool) {
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
 		return
 	}
-	env.member_map.set((u64(gid) << 32) | u64(atom), target)
+	if put_in_map {
+		env.member_map.set((u64(gid) << 32) | u64(atom), target)
+	}
 	edge_id := env.child_edges.alloc_one(SymbolChildEdge{
 		name_atom: atom
 		target:    target
@@ -514,11 +548,13 @@ fn (mut env ProgramEnv) append_member_unchecked(gid GlobalSymbolId, atom mem.Ato
 }
 
 @[inline]
-fn (mut env ProgramEnv) append_export_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId) {
+fn (mut env ProgramEnv) append_export_unchecked(gid GlobalSymbolId, atom mem.AtomId, target GlobalSymbolId, put_in_map bool) {
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
 		return
 	}
-	env.export_map.set((u64(gid) << 32) | u64(atom), target)
+	if put_in_map {
+		env.export_map.set((u64(gid) << 32) | u64(atom), target)
+	}
 	edge_id := env.child_edges.alloc_one(SymbolChildEdge{
 		name_atom: atom
 		target:    target
@@ -530,14 +566,24 @@ fn (mut env ProgramEnv) set_member(gid GlobalSymbolId, atom mem.AtomId, target G
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
 		return
 	}
-	key := (u64(gid) << 32) | u64(atom)
-	if env.symbols[gid].first_member != 0 {
+	mut eid := env.symbols[gid].first_member
+	mut steps := 0
+	for eid != 0 && steps < 6 {
+		mut edge := unsafe { env.child_edges.get(eid) }
+		if edge.name_atom == atom {
+			edge.target = target
+			return
+		}
+		eid = edge.next
+		steps++
+	}
+	if steps >= 6 {
+		key := (u64(gid) << 32) | u64(atom)
 		if existing := env.member_map.get(key) {
 			if existing == target {
 				return
 			}
 			env.member_map.set(key, target)
-			mut eid := env.symbols[gid].first_member
 			for eid != 0 {
 				mut edge := unsafe { env.child_edges.get(eid) }
 				if edge.name_atom == atom {
@@ -548,8 +594,8 @@ fn (mut env ProgramEnv) set_member(gid GlobalSymbolId, atom mem.AtomId, target G
 			}
 			return
 		}
+		env.member_map.set(key, target)
 	}
-	env.member_map.set(key, target)
 	edge_id := env.child_edges.alloc_one(SymbolChildEdge{
 		name_atom: atom
 		target:    target
@@ -561,14 +607,24 @@ fn (mut env ProgramEnv) set_export(gid GlobalSymbolId, atom mem.AtomId, target G
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len || atom == mem.empty_atom_id {
 		return
 	}
-	key := (u64(gid) << 32) | u64(atom)
-	if env.symbols[gid].first_export != 0 {
+	mut eid := env.symbols[gid].first_export
+	mut steps := 0
+	for eid != 0 && steps < 6 {
+		mut edge := unsafe { env.child_edges.get(eid) }
+		if edge.name_atom == atom {
+			edge.target = target
+			return
+		}
+		eid = edge.next
+		steps++
+	}
+	if steps >= 6 {
+		key := (u64(gid) << 32) | u64(atom)
 		if existing := env.export_map.get(key) {
 			if existing == target {
 				return
 			}
 			env.export_map.set(key, target)
-			mut eid := env.symbols[gid].first_export
 			for eid != 0 {
 				mut edge := unsafe { env.child_edges.get(eid) }
 				if edge.name_atom == atom {
@@ -579,8 +635,8 @@ fn (mut env ProgramEnv) set_export(gid GlobalSymbolId, atom mem.AtomId, target G
 			}
 			return
 		}
+		env.export_map.set(key, target)
 	}
-	env.export_map.set(key, target)
 	edge_id := env.child_edges.alloc_one(SymbolChildEdge{
 		name_atom: atom
 		target:    target
@@ -756,21 +812,32 @@ fn (mut env ProgramEnv) merge_all_files() {
 			mut f_decls := 0
 			mut f_members := 0
 			mut f_exports := 0
+			mut f_kv_members := 0
+			mut f_kv_exports := 0
 			sym_n := bf.symbols.items.len
 			for s_i in 1 .. sym_n {
 				ls := unsafe { &bf.symbols.items[s_i] }
 				f_decls += int(ls.decl_len)
 				if ls.members != binder.nil_symbol_table_id {
-					f_members += bf.symbol_tables.len(ls.members)
+					ml := bf.symbol_tables.len(ls.members)
+					f_members += ml
+					if ml > 6 {
+						f_kv_members += ml - 6
+					}
 				}
 				if ls.exports != binder.nil_symbol_table_id {
-					f_exports += bf.symbol_tables.len(ls.exports)
+					el := bf.symbol_tables.len(ls.exports)
+					f_exports += el
+					if el > 6 {
+						f_kv_exports += el - 6
+					}
 				}
 			}
 			file_m_start[f_idx] = total_members
 			file_e_start[f_idx] = total_exports
-			total_members += f_members
-			total_exports += f_exports
+			file_edge_start[f_idx] = u32(total_edges)
+			total_members += f_kv_members
+			total_exports += f_kv_exports
 			total_edges += f_members + f_exports
 			if cur_chunk_len + f_decls > 1_048_576 && cur_chunk_len > 0 {
 				chunk_caps << cur_chunk_len
@@ -792,20 +859,20 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 		edge_base := env.child_edges.reserve_range(total_edges)
 		for f_idx in 0 .. n_files {
-			file_edge_start[f_idx] = edge_base + u32(file_m_start[f_idx] + file_e_start[f_idx])
+			file_edge_start[f_idx] += edge_base
 		}
 		if total_members > 0 {
 			mem_kvs = mem.alloc_noscan_array[EdgeKV](total_members)
 			if total_members > 8 {
 				env.member_map.free()
-				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members + (total_members >> 1))
+				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members + 16)
 			}
 		}
 		if total_exports > 0 {
 			exp_kvs = mem.alloc_noscan_array[EdgeKV](total_exports)
 			if total_exports > 8 {
 				env.export_map.free()
-				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports + (total_exports >> 1))
+				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports + 16)
 			}
 		}
 		unsafe {
@@ -962,16 +1029,18 @@ fn (mut env ProgramEnv) merge_all_files() {
 				if lsym.members != binder.nil_symbol_table_id {
 					mkeys := bf.symbol_tables.keys(lsym.members)
 					fresh_m := env.symbols[gid].first_member == 0
+					mut mi := 0
 					for k in mkeys {
 						msym := bf.symbol_tables.get(lsym.members, k)
 						if msym != mem.nil_symbol_id {
 							mgid := env.get_global_by_idx(f_idx, msym)
 							if mgid != nil_global_symbol_id {
 								if fresh_m {
-									env.append_member_unchecked(gid, k, mgid)
+									env.append_member_unchecked(gid, k, mgid, mi >= 6)
 								} else {
 									env.set_member(gid, k, mgid)
 								}
+								mi++
 							}
 						}
 					}
@@ -979,16 +1048,18 @@ fn (mut env ProgramEnv) merge_all_files() {
 				if lsym.exports != binder.nil_symbol_table_id {
 					ekeys := bf.symbol_tables.keys(lsym.exports)
 					fresh_e := env.symbols[gid].first_export == 0
+					mut ei := 0
 					for k in ekeys {
 						esym := bf.symbol_tables.get(lsym.exports, k)
 						if esym != mem.nil_symbol_id {
 							egid := env.get_global_by_idx(f_idx, esym)
 							if egid != nil_global_symbol_id {
 								if fresh_e {
-									env.append_export_unchecked(gid, k, egid)
+									env.append_export_unchecked(gid, k, egid, ei >= 6)
 								} else {
 									env.set_export(gid, k, egid)
 								}
+								ei++
 							}
 						}
 					}
@@ -1184,6 +1255,7 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 	mut last_ep := unsafe { &SymbolChildEdge(nil) }
 	mut cur_p_idx := -1
 	mut cur_pg := unsafe { &SlabPage[SymbolChildEdge](nil) }
+	mut edge_idx := 0
 	if tbl.use_small {
 		n := int(tbl.small_len)
 		off := int(tbl.small_off)
@@ -1215,11 +1287,14 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 				}
 				last_e = eid
 				last_ep = ep
-				mut dst := &kvs[kv_cursor]
-				dst.key = (u64(gid) << 32) | u64(k)
-				dst.target = mgid
+				if edge_idx >= 6 {
+					mut dst := &kvs[kv_cursor]
+					dst.key = (u64(gid) << 32) | u64(k)
+					dst.target = mgid
+					kv_cursor++
+				}
 			}
-			kv_cursor++
+			edge_idx++
 		}
 	} else if tbl.use_unmanaged_map {
 		ov := unsafe { &bf.symbol_tables.overflow[tbl.small_off] }
@@ -1248,11 +1323,14 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 				}
 				last_e = eid
 				last_ep = ep
-				mut dst := &kvs[kv_cursor]
-				dst.key = (u64(gid) << 32) | u64(k)
-				dst.target = mgid
+				if edge_idx >= 6 {
+					mut dst := &kvs[kv_cursor]
+					dst.key = (u64(gid) << 32) | u64(k)
+					dst.target = mgid
+					kv_cursor++
+				}
 			}
-			kv_cursor++
+			edge_idx++
 		}
 	} else {
 		for k in tbl.keys {
@@ -1281,16 +1359,28 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 					}
 					last_e = eid
 					last_ep = ep
-					mut dst := &kvs[kv_cursor]
-					dst.key = (u64(gid) << 32) | u64(k)
-					dst.target = mgid
+					if edge_idx >= 6 {
+						mut dst := &kvs[kv_cursor]
+						dst.key = (u64(gid) << 32) | u64(k)
+						dst.target = mgid
+						kv_cursor++
+					}
 				}
-				kv_cursor++
+				edge_idx++
 			}
 		}
 	}
 	if first_e != 0 {
-		env.link_edge_tail(gid, is_export, first_e, last_e)
+		unsafe {
+			mut sym := &env.symbols[gid]
+			if is_export {
+				sym.first_export = first_e
+				env.last_exports[gid] = last_e
+			} else {
+				sym.first_member = first_e
+				env.last_members[gid] = last_e
+			}
+		}
 	}
 	return edge_cursor, kv_cursor
 }
