@@ -2610,53 +2610,29 @@ fn release_dts_text_safely(mut sf ast.SourceFileData, mut bf binder.BoundFile) {
 			sf.ambient_module_names[i] = clone_if_sliced_into(sf.ambient_module_names[i],
 				base, end)
 		}
-		for i in 0 .. sf.amd_dependencies.len {
-			sf.amd_dependencies[i] = clone_if_sliced_into(sf.amd_dependencies[i], base,
-				end)
+		if sf.amd_dependencies.cap > 0 {
+			sf.amd_dependencies.free()
+			sf.amd_dependencies = []string{}
 		}
-		for i in 0 .. sf.referenced_files.len {
-			sf.referenced_files[i] = ast.FileReference{
-				range:           sf.referenced_files[i].range
-				file_name:       clone_if_sliced_into(sf.referenced_files[i].file_name,
-					base, end)
-				resolution_mode: sf.referenced_files[i].resolution_mode
-				preserve:        sf.referenced_files[i].preserve
-			}
+		if sf.referenced_files.cap > 0 {
+			sf.referenced_files.free()
+			sf.referenced_files = []ast.FileReference{}
 		}
-		for i in 0 .. sf.type_reference_directives.len {
-			sf.type_reference_directives[i] = ast.FileReference{
-				range:           sf.type_reference_directives[i].range
-				file_name:       clone_if_sliced_into(sf.type_reference_directives[i].file_name,
-					base, end)
-				resolution_mode: sf.type_reference_directives[i].resolution_mode
-				preserve:        sf.type_reference_directives[i].preserve
-			}
+		if sf.type_reference_directives.cap > 0 {
+			sf.type_reference_directives.free()
+			sf.type_reference_directives = []ast.FileReference{}
 		}
-		for i in 0 .. sf.lib_directives.len {
-			sf.lib_directives[i] = ast.FileReference{
-				range:           sf.lib_directives[i].range
-				file_name:       clone_if_sliced_into(sf.lib_directives[i].file_name,
-					base, end)
-				resolution_mode: sf.lib_directives[i].resolution_mode
-				preserve:        sf.lib_directives[i].preserve
-			}
+		if sf.lib_directives.cap > 0 {
+			sf.lib_directives.free()
+			sf.lib_directives = []ast.FileReference{}
 		}
-		for i in 0 .. sf.pragmas.len {
-			mut pr := sf.pragmas[i]
-			mut args := pr.args
-			for j in 0 .. args.len {
-				args[j] = ast.PragmaArgument{
-					name:  clone_if_sliced_into(args[j].name, base, end)
-					value: clone_if_sliced_into(args[j].value, base, end)
-					range: args[j].range
-				}
-			}
-			sf.pragmas[i] = ast.Pragma{
-				name:  clone_if_sliced_into(pr.name, base, end)
-				args:  args
-				range: pr.range
-				kind:  pr.kind
-			}
+		if sf.comment_directives.cap > 0 {
+			sf.comment_directives.free()
+			sf.comment_directives = []ast.CommentDirective{}
+		}
+		if sf.pragmas.cap > 0 {
+			sf.pragmas.free()
+			sf.pragmas = []ast.Pragma{}
 		}
 		sf.text.free()
 		sf.text = ''
@@ -2702,6 +2678,23 @@ fn drop_unused_flow_data(mut bf binder.BoundFile) {
 		}
 		if is_lazy {
 			bf.lazy_init_mask &= ~(binder.bf_map_local_symbol | binder.bf_map_next_container | binder.bf_map_flow | binder.bf_map_end_flow | binder.bf_map_return_flow | binder.bf_map_fallthrough_flow | binder.bf_map_added_flags | binder.bf_map_cleared_flags)
+		}
+	}
+	unsafe {
+		if bf.js_doc_throws.cap > 0 {
+			bf.js_doc_throws.free()
+			bf.js_doc_throws = []binder.JSDocThrowsInfo{}
+		}
+		if bf.node_to_jsdoc_throws.count() > 0 {
+			bf.node_to_jsdoc_throws.free()
+		}
+		if bf.assignments.cap > 0 {
+			bf.assignments.free()
+			bf.assignments = []binder.AssignmentInfo{}
+		}
+		if bf.private_name_classes.cap > 0 {
+			bf.private_name_classes.free()
+			bf.private_name_classes = []mem.NodeId{}
 		}
 	}
 	bf.unreachable_flow = mem.nil_flow_id
@@ -2873,6 +2866,13 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
 		t_e1 := time.sys_mono_now()
 		t_env_ns = t_e1 - t_e0
+		if bi_path == '' && isnil(p.file_cache) && (!emit_enabled || p.options.no_emit.is_true())
+			&& p.files.len >= 1500 {
+			unsafe {
+				p.resolved_imports.free()
+				p.resolved_imports = map[u64]mem.FileId{}
+			}
+		}
 		if isnil(p.file_cache) && (!emit_enabled || p.options.no_emit.is_true())
 			&& (p.options.skip_lib_check.is_true()
 				|| p.options.skip_default_lib_check.is_true()) && bi_path == '' {

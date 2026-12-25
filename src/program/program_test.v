@@ -681,3 +681,23 @@ fn test_skip_flows_klib_and_dts_computed_prop_safety() {
 		prog.free()
 	}
 }
+
+fn test_hash_joined_bytes_64_parity() {
+	base_dir := '/home/user/workspace/project/node_modules/package_alpha'
+	base_name := 'index.d.ts.extra.segment.txt'
+	for dlen in 0 .. 28 {
+		for nlen in 1 .. 28 {
+			d := base_dir[..dlen]
+			n := base_name[..nlen]
+			full_no_sep := '${d}/${n}'
+			assert hash_joined_bytes_64(d.str, d.len, false, n.str, n.len) == hash_bytes_64(full_no_sep.str,
+				full_no_sep.len)
+			if dlen > 0 {
+				d_sep := '${d}/'
+				full_sep := '${d_sep}${n}'
+				assert hash_joined_bytes_64(d_sep.str, d_sep.len, true, n.str, n.len) == hash_bytes_64(full_sep.str,
+					full_sep.len)
+			}
+		}
+	}
+}

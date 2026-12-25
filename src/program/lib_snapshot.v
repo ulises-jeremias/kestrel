@@ -1536,7 +1536,7 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		bf.lazy_init_mask |= binder.bf_map_cleared_flags
 	}
 	p_off += int(pair_counts[9])
-	if pair_counts[10] > 0 {
+	if !skip_flows && pair_counts[10] > 0 {
 		bf.node_to_jsdoc_throws = populate_flat_node_pairs_slice(pairs_flat, p_off, int(pair_counts[10]))
 		bf.lazy_init_mask |= binder.bf_map_jsdoc_throws
 	}
@@ -2168,13 +2168,23 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	jt_n := int(r.u32()!)
 	jt_bytes := jt_n * int(sizeof(binder.JSDocThrowsInfo))
 	r.need(jt_bytes)!
-	mut js_doc_throws := []binder.JSDocThrowsInfo{len: jt_n}
-	if jt_bytes > 0 {
+	mut js_doc_throws := []binder.JSDocThrowsInfo{}
+	if !skip_flows && jt_bytes > 0 {
+		jt_ptr := unsafe { malloc_noscan(jt_bytes) }
 		unsafe {
-			C.memcpy(js_doc_throws.data, &data[r.pos], uint(jt_bytes))
+			C.memcpy(jt_ptr, &data[r.pos], uint(jt_bytes))
 		}
-		r.pos += jt_bytes
+		jt_arr := unsafe {
+			array{
+				data:         jt_ptr
+				len:          jt_n
+				cap:          jt_n
+				element_size: int(sizeof(binder.JSDocThrowsInfo))
+			}
+		}
+		js_doc_throws = *unsafe { &[]binder.JSDocThrowsInfo(&jt_arr) }
 	}
+	r.pos += jt_bytes
 	bf_ext_mod_indicator := r.u32()!
 	bf_cjs_mod_indicator := r.u32()!
 	has_expando_assignments := r.bool()!
@@ -2182,14 +2192,31 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	asgn_n := int(r.u32()!)
 	asgn_bytes := asgn_n * int(sizeof(binder.AssignmentInfo))
 	r.need(asgn_bytes)!
-	mut assignments := []binder.AssignmentInfo{len: asgn_n}
-	if asgn_bytes > 0 {
+	mut assignments := []binder.AssignmentInfo{}
+	if !skip_flows && asgn_bytes > 0 {
+		asgn_ptr := unsafe { malloc_noscan(asgn_bytes) }
 		unsafe {
-			C.memcpy(assignments.data, &data[r.pos], uint(asgn_bytes))
+			C.memcpy(asgn_ptr, &data[r.pos], uint(asgn_bytes))
 		}
-		r.pos += asgn_bytes
+		asgn_arr := unsafe {
+			array{
+				data:         asgn_ptr
+				len:          asgn_n
+				cap:          asgn_n
+				element_size: int(sizeof(binder.AssignmentInfo))
+			}
+		}
+		assignments = *unsafe { &[]binder.AssignmentInfo(&asgn_arr) }
 	}
-	private_name_classes := r.u32_arr()!
+	r.pos += asgn_bytes
+	mut private_name_classes := []mem.NodeId{}
+	if skip_flows {
+		pnc_n := int(r.u32()!)
+		r.need(pnc_n * 4)!
+		r.pos += pnc_n * 4
+	} else {
+		private_name_classes = r.u32_arr()!
+	}
 	symbol_count := r.u32()!
 	flow_count := r.u32()!
 	unreachable_flow := r.u32()!
@@ -2574,15 +2601,24 @@ fn (mut r BinReader) u32_arr() ![]u32 {
 	if n < 0 {
 		return error('klib: negative length')
 	}
-	r.need(n * 4)!
-	mut arr := []u32{len: n}
-	if n > 0 {
-		unsafe {
-			C.memcpy(arr.data, &r.data[r.pos], uint(n) * 4)
-		}
-		r.pos += n * 4
+	if n == 0 {
+		return []u32{}
 	}
-	return arr
+	r.need(n * 4)!
+	ptr := unsafe { malloc_noscan(n * 4) }
+	unsafe {
+		C.memcpy(ptr, &r.data[r.pos], uint(n) * 4)
+	}
+	r.pos += n * 4
+	arr := unsafe {
+		array{
+			data:         ptr
+			len:          n
+			cap:          n
+			element_size: 4
+		}
+	}
+	return *unsafe { &[]u32(&arr) }
 }
 
 fn (mut r BinReader) i32_arr() ![]i32 {
@@ -2590,15 +2626,24 @@ fn (mut r BinReader) i32_arr() ![]i32 {
 	if n < 0 {
 		return error('klib: negative length')
 	}
-	r.need(n * 4)!
-	mut arr := []i32{len: n}
-	if n > 0 {
-		unsafe {
-			C.memcpy(arr.data, &r.data[r.pos], uint(n) * 4)
-		}
-		r.pos += n * 4
+	if n == 0 {
+		return []i32{}
 	}
-	return arr
+	r.need(n * 4)!
+	ptr := unsafe { malloc_noscan(n * 4) }
+	unsafe {
+		C.memcpy(ptr, &r.data[r.pos], uint(n) * 4)
+	}
+	r.pos += n * 4
+	arr := unsafe {
+		array{
+			data:         ptr
+			len:          n
+			cap:          n
+			element_size: 4
+		}
+	}
+	return *unsafe { &[]i32(&arr) }
 }
 
 fn (mut r BinReader) file_refs() ![]ast.FileReference {
@@ -2894,13 +2939,23 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 	jt_n := int(r.u32()!)
 	jt_bytes := jt_n * int(sizeof(binder.JSDocThrowsInfo))
 	r.need(jt_bytes)!
-	mut js_doc_throws := []binder.JSDocThrowsInfo{len: jt_n}
+	mut js_doc_throws := []binder.JSDocThrowsInfo{}
 	if jt_bytes > 0 {
+		jt_ptr := unsafe { malloc_noscan(jt_bytes) }
 		unsafe {
-			C.memcpy(js_doc_throws.data, &data[r.pos], uint(jt_bytes))
+			C.memcpy(jt_ptr, &data[r.pos], uint(jt_bytes))
 		}
-		r.pos += jt_bytes
+		jt_arr := unsafe {
+			array{
+				data:         jt_ptr
+				len:          jt_n
+				cap:          jt_n
+				element_size: int(sizeof(binder.JSDocThrowsInfo))
+			}
+		}
+		js_doc_throws = *unsafe { &[]binder.JSDocThrowsInfo(&jt_arr) }
 	}
+	r.pos += jt_bytes
 	bf_ext_mod_indicator := r.u32()!
 	bf_cjs_mod_indicator := r.u32()!
 	has_expando_assignments := r.bool()!
@@ -2908,13 +2963,23 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 	asgn_n := int(r.u32()!)
 	asgn_bytes := asgn_n * int(sizeof(binder.AssignmentInfo))
 	r.need(asgn_bytes)!
-	mut assignments := []binder.AssignmentInfo{len: asgn_n}
+	mut assignments := []binder.AssignmentInfo{}
 	if asgn_bytes > 0 {
+		asgn_ptr := unsafe { malloc_noscan(asgn_bytes) }
 		unsafe {
-			C.memcpy(assignments.data, &data[r.pos], uint(asgn_bytes))
+			C.memcpy(asgn_ptr, &data[r.pos], uint(asgn_bytes))
 		}
-		r.pos += asgn_bytes
+		asgn_arr := unsafe {
+			array{
+				data:         asgn_ptr
+				len:          asgn_n
+				cap:          asgn_n
+				element_size: int(sizeof(binder.AssignmentInfo))
+			}
+		}
+		assignments = *unsafe { &[]binder.AssignmentInfo(&asgn_arr) }
 	}
+	r.pos += asgn_bytes
 	private_name_classes := r.u32_arr()!
 	symbol_count := r.u32()!
 	flow_count := r.u32()!
