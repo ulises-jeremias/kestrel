@@ -601,3 +601,82 @@ void badOverlap;
 	], default_strict_opts())
 	assert res_rel.diagnostics.len == 1 && res_rel.diagnostics[0].code == 2352, 'expected only badOverlap TS2352, got: ${res_rel.diagnostics}'
 }
+
+fn test_wave26_equal_iterator_tagged_error_and_simplify() {
+	// 1. Equal<X, Y> + ReadonlyEquivalent + StrictEqualUsingTSInternalIdenticalToOperator
+	res_eq := run_check_with_options([
+		TestFileInput{
+			name: 'eq.ts'
+			text: '
+type Equal<X, Y> = (<T>() => T extends X ? 1 : 2) extends (<T>() => T extends Y ? 1 : 2) ? true : false;
+type StrictEq<L, R> = (<T>() => T extends (L & T) | T ? true : false) extends (<T>() => T extends (R & T) | T ? true : false) ? true : false;
+interface MyDate { getTime(): number; }
+const a: Equal<MyDate, MyDate> = true;
+const b: Equal<MyDate, number> = false;
+const c: Equal<{ readonly x: string }, { x: string }> = false;
+const d: StrictEq<MyDate, MyDate> = true;
+const e: StrictEq<MyDate, number> = false;
+void a; void b; void c; void d; void e;
+'
+		},
+	], default_strict_opts())
+	assert res_eq.diagnostics.len == 0, 'unexpected Equal errors: ${res_eq.diagnostics}'
+
+	// 2. Rest tuple-union parameter checking (Iterator.next signature pattern)
+	res_iter := run_check_with_options([
+		TestFileInput{
+			name: 'iter.ts'
+			text: '
+interface MyIter<T, TReturn = any, TNext = any> {
+  next(...[value]: [] | [TNext]): T | TReturn;
+}
+declare const itUndef: MyIter<number, any, undefined>;
+const itAny: MyIter<number> = itUndef;
+declare const itBool: MyIter<number, any, boolean>;
+const badIter: MyIter<number, any, undefined> = itBool;
+void itAny; void badIter;
+'
+		},
+	], default_strict_opts())
+	assert res_iter.diagnostics.len == 1 && res_iter.diagnostics[0].code == 2322, 'expected only badIter TS2322, got: ${res_iter.diagnostics}'
+
+	// 3. Base static properties visible on cyclic class ctor + concrete mapped/conditional Simplify
+	res_cls := run_check_with_options([
+		TestFileInput{
+			name: 'cls_rpc.ts'
+			text: '
+interface TopConstraint { readonly Type: unknown; readonly _tag: string; }
+declare function MakeUnion<const A extends ReadonlyArray<TopConstraint>>(items: A): { readonly Type: A[number]["Type"] };
+declare function TaggedBase<Self>(): <const Tag extends string>(tag: Tag) => {
+  new (): { readonly _tag: Tag };
+  readonly Type: { readonly _tag: Tag };
+  readonly _tag: Tag;
+};
+class ErrA extends TaggedBase<ErrA>()("ErrA") {}
+class ErrB extends TaggedBase<ErrB>()("ErrB") {
+  static fromCode(): AllErr {
+    return new ErrA();
+  }
+}
+const AllErr = MakeUnion([ErrA, ErrB]);
+type AllErr = typeof AllErr.Type;
+
+interface Rpc<Tag extends string, In, Out> { readonly _tag: Tag; readonly _in: In; readonly _out: Out; }
+interface Eff<A, E, R> { readonly _a: A; readonly _e: E; readonly _r: R; }
+type From<Rpcs extends Rpc<string, any, any>> = {
+  readonly [Current in Rpcs as Current["_tag"]]: (input: Current["_in"]) => Current["_out"];
+};
+type Simplify<T> = { [K in keyof T]: T[K] } & {};
+type MyRpcs = Rpc<"ping", { id: number }, string> | Rpc<"pong", { ok: boolean }, number>;
+declare const fac: Eff<Simplify<From<MyRpcs>>, never, never>;
+type Client = typeof fac extends Eff<infer C, any, any> ? C : never;
+type Tag = keyof Client & string;
+const t1: Tag = "ping";
+declare const client: Client;
+const outStr: string = client.ping({ id: 1 });
+void AllErr; void t1; void outStr;
+'
+		},
+	], default_strict_opts())
+	assert res_cls.diagnostics.len == 0, 'unexpected TaggedBase/Simplify errors: ${res_cls.diagnostics}'
+}

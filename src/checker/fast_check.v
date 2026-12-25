@@ -3,6 +3,7 @@ module checker
 import ast
 import diag
 import mem
+import os
 import sync
 import sync.stdatomic
 import time
@@ -457,6 +458,28 @@ pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
 	return none
 }
 
+pub fn (mut q FileQueue) free() {
+	unsafe {
+		q.weights.free()
+		for i in 0 .. q.importers.len {
+			q.importers[i].free()
+		}
+		q.importers.free()
+		q.open_imports.free()
+		q.taken.free()
+		q.in_order.free()
+		q.by_weight.free()
+		q.weight_rank.free()
+		q.ready_heap.free()
+	}
+}
+
+pub fn (mut t FilePartTracker) free() {
+	unsafe {
+		t.slots.free()
+	}
+}
+
 // ============================================================================
 // FastCheck Runner (--fast mode)
 // ============================================================================
@@ -554,6 +577,22 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	elapsed_shared := u64(time.ticks() - t0)
 	store.reclaim_retired()
 	sym_cache.reclaim_retired()
+	if os.getenv('KESTREL_TRACE_MEM') == '1' {
+		eprintln('[MEM_TRACE] files=${env.files.len} syms=${env.symbols.len}')
+		eprintln('  types:      cnt=${store.types.count()} MB=${f64(u64(store.types.count()) * sizeof(TypeData)) / 1048576.0:.2f} (elem=${sizeof(TypeData)}B)')
+		eprintln('  signatures: cnt=${store.signatures.count()} MB=${f64(u64(store.signatures.count()) * sizeof(SignatureData)) / 1048576.0:.2f} (elem=${sizeof(SignatureData)}B)')
+		eprintln('  members:    cnt=${store.members.count()} MB=${f64(u64(store.members.count()) * sizeof(ResolvedMembers)) / 1048576.0:.2f} (elem=${sizeof(ResolvedMembers)}B)')
+		eprintln('  props:      cnt=${store.props.count()} MB=${f64(u64(store.props.count()) * sizeof(PropertyInfo)) / 1048576.0:.2f} (elem=${sizeof(PropertyInfo)}B)')
+		eprintln('  sig_params: cnt=${store.sig_params.count()} MB=${f64(u64(store.sig_params.count()) * sizeof(SignatureParam)) / 1048576.0:.2f} (elem=${sizeof(SignatureParam)}B)')
+		eprintln('  type_lists: cnt=${store.type_lists.count()} MB=${f64(u64(store.type_lists.count()) * 4) / 1048576.0:.2f}')
+		eprintln('  sig_lists:  cnt=${store.sig_lists.count()} MB=${f64(u64(store.sig_lists.count()) * 4) / 1048576.0:.2f}')
+		eprintln('  tuple_elem: cnt=${store.tuple_elems.count()} MB=${f64(u64(store.tuple_elems.count()) * sizeof(TupleElementInfo)) / 1048576.0:.2f}')
+		eprintln('  indices:    cnt=${store.indices.count()} MB=${f64(u64(store.indices.count()) * sizeof(IndexInfo)) / 1048576.0:.2f}')
+		eprintln('  mappers:    cnt=${store.mappers.count()} pairs=${store.mapper_pairs.count()} MB=${f64(u64(store.mappers.count()) * sizeof(MapperData) + u64(store.mapper_pairs.count()) * sizeof(MapperPair)) / 1048576.0:.2f}')
+		eprintln('  lazy_mem:   cnt=${store.lazy_members.count()} ids=${store.lazy_members_ids.count()} prop_tys=${store.lazy_prop_types.count()}')
+		eprintln('  alias_inst: cnt=${store.alias_insts.count()} fn_by_sig=${store.fn_types_by_sig.count()} members_ids=${store.members_ids.count()}')
+		eprintln('  inst_cnt=${store.instantiation_count} shared_inst=${store.shared_inst_cache.count()} shared_sig_inst=${store.shared_sig_inst_cache.count()}')
+	}
 	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
 		parts_helped_val)
 	for i in 0 .. 5 {
@@ -582,10 +621,16 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 		for d in shared_state.outcomes[i].diags {
 			all_diags << d
 		}
+		unsafe {
+			shared_state.outcomes[i].diags.free()
+		}
 	}
 	unsafe {
+		shared_state.outcomes.free()
 		recheck_indices.free()
 	}
+	queue.free()
+	tracker.free()
 	sort_diagnostics_deterministically(mut all_diags, env)
 	all_diags = deduplicate_sorted_diagnostics(all_diags)
 
