@@ -193,6 +193,27 @@ fn make_unmanaged_array[T](cap int, init_len int) []T {
 	}
 }
 
+@[inline]
+fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
+	c := if cap < 8 {
+		8
+	} else if cap < init_len {
+		init_len
+	} else {
+		cap
+	}
+	ptr := mem.alloc_noscan_raw(uint(c) * uint(sizeof(T)))
+	return unsafe {
+		array{
+			data:         ptr
+			len:          init_len
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan
+		}
+	}
+}
+
 fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	if arr.data == unsafe { nil } || arr.cap == 0 {
 		new_cap := if min_cap < 8 { 8 } else { min_cap }
@@ -203,19 +224,42 @@ fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
 	if new_cap < min_cap {
 		new_cap = min_cap
 	}
-	next := mem.alloc_noscan_array[T](new_cap)
-	if arr.len > 0 {
-		unsafe {
-			C.memcpy(next, arr.data, uint(arr.len) * uint(sizeof(T)))
-		}
-	}
-	mem.free_noscan(arr.data)
+	elem_sz := uint(sizeof(T))
+	old_bytes := uint(arr.cap) * elem_sz
+	new_bytes := uint(new_cap) * elem_sz
+	next := mem.realloc_noscan_zero(arr.data, old_bytes, new_bytes)
 	unsafe {
 		arr = array{
 			data:         next
 			len:          arr.len
 			cap:          new_cap
-			element_size: int(sizeof(T))
+			element_size: int(elem_sz)
+			flags:        .noscan
+		}
+	}
+}
+
+fn grow_unmanaged_array_raw[T](mut arr []T, min_cap int) {
+	if arr.data == unsafe { nil } || arr.cap == 0 {
+		new_cap := if min_cap < 8 { 8 } else { min_cap }
+		arr = make_unmanaged_array_raw[T](new_cap, arr.len)
+		return
+	}
+	mut new_cap := arr.cap * 2
+	if new_cap < min_cap {
+		new_cap = min_cap
+	}
+	elem_sz := uint(sizeof(T))
+	next := unsafe { C.realloc(arr.data, uint(new_cap) * elem_sz) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('grow_unmanaged_array_raw: out of memory')
+	}
+	unsafe {
+		arr = array{
+			data:         next
+			len:          arr.len
+			cap:          new_cap
+			element_size: int(elem_sz)
 			flags:        .noscan
 		}
 	}
@@ -226,7 +270,7 @@ fn shrink_unmanaged_array[T](mut arr []T) {
 		return
 	}
 	slack := arr.cap - arr.len
-	if slack <= 16 && slack * 4 <= arr.cap {
+	if slack <= 8 || slack * 8 <= arr.cap {
 		return
 	}
 	next := unsafe { C.realloc(arr.data, uint(arr.len) * uint(sizeof(T))) }
@@ -277,8 +321,8 @@ pub fn new_symbol_table_pool_ex(cap int, arena_hint int, use_small bool) SymbolT
 		t_cap := if cap < 8 { 8 } else { cap }
 		return SymbolTablePool{
 			tables:           make_unmanaged_array[SymbolTableData](t_cap, 1)
-			arena_keys:       make_unmanaged_array[mem.AtomId](ak_cap, 0)
-			arena_vals:       make_unmanaged_array[mem.SymbolId](ak_cap, 0)
+			arena_keys:       make_unmanaged_array_raw[mem.AtomId](ak_cap, 0)
+			arena_vals:       make_unmanaged_array_raw[mem.SymbolId](ak_cap, 0)
 			use_small:        true
 			unmanaged_tables: true
 		}
@@ -315,7 +359,7 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 			ov_idx := u32(p.overflow.len)
 			mut ov := &(&UnmanagedSymbolTableOverflow(p.overflow.data))[ov_idx]
 			ov.u_entries = new_unmanaged_map_u32(initial_cap)
-			ov.u_keys = make_unmanaged_array[mem.AtomId](initial_cap, 0)
+			ov.u_keys = make_unmanaged_array_raw[mem.AtomId](initial_cap, 0)
 			p.overflow.len++
 			mut slot := &(&SymbolTableData(p.tables.data))[id]
 			slot.small_off = ov_idx
@@ -343,8 +387,8 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 fn (mut p SymbolTablePool) small_alloc_chunk(count int) u32 {
 	need := p.arena_keys.len + count
 	if need > p.arena_keys.cap {
-		grow_unmanaged_array(mut p.arena_keys, need)
-		grow_unmanaged_array(mut p.arena_vals, need)
+		grow_unmanaged_array_raw(mut p.arena_keys, need)
+		grow_unmanaged_array_raw(mut p.arena_vals, need)
 	}
 	off := u32(p.arena_keys.len)
 	unsafe {
@@ -361,7 +405,7 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 	off := int(tbl.small_off)
 	if p.unmanaged_tables {
 		mut m := new_unmanaged_map_u32(if n < 8 { 8 } else { n * 2 })
-		mut k_arr := make_unmanaged_array[mem.AtomId](if n < 8 { 8 } else { n * 2 }, n)
+		mut k_arr := make_unmanaged_array_raw[mem.AtomId](if n < 8 { 8 } else { n * 2 }, n)
 		for i := 0; i < n; i++ {
 			k := p.arena_keys[off + i]
 			v := p.arena_vals[off + i]
@@ -472,7 +516,7 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 		mut ov := &p.overflow[tbl.small_off]
 		if ov.u_entries.set_returning_inserted(u32(atom), u32(sym)) {
 			if ov.u_keys.len >= ov.u_keys.cap {
-				grow_unmanaged_array(mut ov.u_keys, ov.u_keys.len + 1)
+				grow_unmanaged_array_raw(mut ov.u_keys, ov.u_keys.len + 1)
 			}
 			unsafe {
 				(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
@@ -530,7 +574,7 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 		mut ov := &p.overflow[tbl.small_off]
 		if ov.u_entries.set_if_absent(u32(atom), u32(sym)) {
 			if ov.u_keys.len >= ov.u_keys.cap {
-				grow_unmanaged_array(mut ov.u_keys, ov.u_keys.len + 1)
+				grow_unmanaged_array_raw(mut ov.u_keys, ov.u_keys.len + 1)
 			}
 			unsafe {
 				(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
@@ -627,6 +671,10 @@ pub fn (mut p SymbolTablePool) freeze() {
 	shrink_unmanaged_array(mut p.arena_keys)
 	shrink_unmanaged_array(mut p.arena_vals)
 	shrink_unmanaged_array(mut p.overflow)
+	for i in 0 .. p.overflow.len {
+		shrink_unmanaged_array(mut p.overflow[i].u_keys)
+		p.overflow[i].u_entries.shrink_to_fit()
+	}
 }
 
 pub fn (mut p SymbolTablePool) free_unmanaged() {
@@ -748,7 +796,7 @@ pub fn (mut s SymbolSlab) alloc_with_node_cap(sym_id mem.SymbolId, node mem.Node
 	dlen := sym.declarations.len
 	if dlen == 0 {
 		if s.unmanaged {
-			mut d := make_unmanaged_array[mem.NodeId](2, 1)
+			mut d := make_unmanaged_array_raw[mem.NodeId](2, 1)
 			unsafe {
 				(&mem.NodeId(d.data))[0] = node
 			}
@@ -764,7 +812,7 @@ pub fn (mut s SymbolSlab) alloc_with_node_cap(sym_id mem.SymbolId, node mem.Node
 			return
 		}
 		if s.unmanaged {
-			mut d := make_unmanaged_array[mem.NodeId](4, 2)
+			mut d := make_unmanaged_array_raw[mem.NodeId](4, 2)
 			unsafe {
 				(&mem.NodeId(d.data))[0] = first
 				(&mem.NodeId(d.data))[1] = node
@@ -782,7 +830,7 @@ pub fn (mut s SymbolSlab) alloc_with_node_cap(sym_id mem.SymbolId, node mem.Node
 	}
 	if s.unmanaged {
 		if (sym.declarations.flags & .is_slice) != 0 || sym.declarations.cap == 0 {
-			mut d := make_unmanaged_array[mem.NodeId](dlen + 2, dlen + 1)
+			mut d := make_unmanaged_array_raw[mem.NodeId](dlen + 2, dlen + 1)
 			unsafe {
 				C.memcpy(d.data, sym.declarations.data, uint(dlen) * uint(sizeof(mem.NodeId)))
 				(&mem.NodeId(d.data))[dlen] = node
@@ -790,7 +838,7 @@ pub fn (mut s SymbolSlab) alloc_with_node_cap(sym_id mem.SymbolId, node mem.Node
 			sym.declarations = d
 		} else {
 			if sym.declarations.len >= sym.declarations.cap {
-				grow_unmanaged_array(mut sym.declarations, sym.declarations.len + 1)
+				grow_unmanaged_array_raw(mut sym.declarations, sym.declarations.len + 1)
 			}
 			unsafe {
 				(&mem.NodeId(sym.declarations.data))[dlen] = node

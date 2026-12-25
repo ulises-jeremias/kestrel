@@ -103,9 +103,9 @@ fn (mut p FlowPool) ensure_list_buf(need int) {
 	if p.unmanaged {
 		if p.list_buf.data == unsafe { nil } || p.list_buf.cap == 0 {
 			c := if need < 16 { 16 } else { need }
-			p.list_buf = make_unmanaged_array[mem.FlowId](c, 0)
+			p.list_buf = make_unmanaged_array_raw[mem.FlowId](c, 0)
 		} else if need > p.list_buf.cap {
-			grow_unmanaged_array(mut p.list_buf, need)
+			grow_unmanaged_array_raw(mut p.list_buf, need)
 		}
 		return
 	}

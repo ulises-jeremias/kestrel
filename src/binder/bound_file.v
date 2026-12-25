@@ -131,7 +131,7 @@ pub mut:
 fn (mut b BoundFile) ensure_local_symbol() {
 	if (b.lazy_init_mask & bf_map_local_symbol) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_local_sym = new_unmanaged_map_u32(8)
+			b.u_local_sym = new_unmanaged_map_u32(4)
 		} else {
 			b.node_to_local_symbol = mem.new_flat_map_u32(4)
 		}
@@ -143,7 +143,7 @@ fn (mut b BoundFile) ensure_local_symbol() {
 fn (mut b BoundFile) ensure_locals() {
 	if (b.lazy_init_mask & bf_map_locals) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_locals = new_unmanaged_map_u32(8)
+			b.u_locals = new_unmanaged_map_u32(4)
 		} else {
 			b.node_to_locals = mem.new_flat_map_u32(4)
 		}
@@ -155,7 +155,7 @@ fn (mut b BoundFile) ensure_locals() {
 fn (mut b BoundFile) ensure_next_container() {
 	if (b.lazy_init_mask & bf_map_next_container) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_next_cont = new_unmanaged_map_u32(8)
+			b.u_next_cont = new_unmanaged_map_u32(4)
 		} else {
 			b.node_to_next_container = mem.new_flat_map_u32(4)
 		}
@@ -167,7 +167,7 @@ fn (mut b BoundFile) ensure_next_container() {
 fn (mut b BoundFile) ensure_end_flow() {
 	if (b.lazy_init_mask & bf_map_end_flow) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_end_flow = new_unmanaged_map_u32(8)
+			b.u_end_flow = new_unmanaged_map_u32(4)
 		} else {
 			b.node_to_end_flow = mem.new_flat_map_u32(4)
 		}
@@ -208,7 +208,7 @@ fn (mut b BoundFile) ensure_added_flags() {
 
 fn (mut b BoundFile) node_to_added_flags_init() {
 	if b.use_unmanaged_maps {
-		b.u_add_flags = new_unmanaged_map_u32(8)
+		b.u_add_flags = new_unmanaged_map_u32(4)
 	} else {
 		b.added_node_flags = mem.new_flat_map_u32(4)
 	}
@@ -219,7 +219,7 @@ fn (mut b BoundFile) node_to_added_flags_init() {
 fn (mut b BoundFile) ensure_cleared_flags() {
 	if (b.lazy_init_mask & bf_map_cleared_flags) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_clr_flags = new_unmanaged_map_u32(8)
+			b.u_clr_flags = new_unmanaged_map_u32(4)
 		} else {
 			b.cleared_node_flags = mem.new_flat_map_u32(0)
 		}

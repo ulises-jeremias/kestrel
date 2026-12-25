@@ -272,26 +272,30 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 					}
 				}
 				.enum_declaration {
-					esym := r.bound.symbol_of(location)
-					if esym != mem.nil_symbol_id {
-						res := r.lookup_in_table_atom(r.bound.symbols.get(esym).exports,
-							name_atom, meaning & sym_enum_member)
-						if res != mem.nil_symbol_id {
-							return res
+					if (meaning & sym_enum_member) != 0 {
+						esym := r.bound.symbol_of(location)
+						if esym != mem.nil_symbol_id {
+							res := r.lookup_in_table_atom(r.bound.symbols.get(esym).exports,
+								name_atom, meaning & sym_enum_member)
+							if res != mem.nil_symbol_id {
+								return res
+							}
 						}
 					}
 				}
 				.class_declaration, .class_expression, .interface_declaration {
-					csym := r.bound.symbol_of(location)
-					if csym != mem.nil_symbol_id {
-						res := r.lookup_in_table_atom(r.bound.symbols.get(csym).members,
-							name_atom, meaning & sym_type)
-						if res != mem.nil_symbol_id
-							&& is_type_param_declared_in(r.bound, res, location) {
-							if last_location != mem.nil_node_id && is_static(sf, last_location) {
-								return mem.nil_symbol_id
+					if (meaning & sym_type) != 0 {
+						csym := r.bound.symbol_of(location)
+						if csym != mem.nil_symbol_id {
+							res := r.lookup_in_table_atom(r.bound.symbols.get(csym).members,
+								name_atom, meaning & sym_type)
+							if res != mem.nil_symbol_id
+								&& is_type_param_declared_in(r.bound, res, location) {
+								if last_location != mem.nil_node_id && is_static(sf, last_location) {
+									return mem.nil_symbol_id
+								}
+								return res
 							}
-							return res
 						}
 					}
 					if lk == .class_expression && (meaning & sym_class) != 0 {
@@ -337,9 +341,6 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 
 @[inline]
 fn is_const_assertion_atom(sf &ast.SourceFileData, node mem.NodeId, const_atom mem.AtomId) bool {
-	if sf.kind(node) != .as_expression {
-		return false
-	}
 	tn := fast_type_of(sf, node)
 	if sf.kind(tn) != .type_reference {
 		return false

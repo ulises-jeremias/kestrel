@@ -819,3 +819,50 @@ export declare interface WithThis { clone(): this; }
 	mut sf_dts_mut := sf_dts
 	sf_dts_mut.free()
 }
+
+fn test_wave17a_overflow_freeze_shrink_and_nr_class_value_skip() {
+	// Verify SymbolTablePool.freeze() shrinks overflow u_keys/u_entries cleanly
+	mut stp := binder.new_symbol_table_pool_ex(4, 16, true)
+	t := stp.alloc(128)
+	for i in 1 .. 15 {
+		stp.set(t, mem.AtomId(i), mem.SymbolId(i + 100))
+	}
+	stp.freeze()
+	for i in 1 .. 15 {
+		assert stp.get(t, mem.AtomId(i)) == mem.SymbolId(i + 100)
+	}
+	assert stp.overflow.len == 1
+	assert stp.overflow[0].u_keys.cap == 14
+	stp.free()
+
+	// Verify class/enum NameResolver value vs type lookup and overload declarations growth
+	src := '
+export const outerVal = 10;
+class Box<T> {
+	field: T;
+	method(x: T): number {
+		return outerVal;
+	}
+}
+enum Kind { A, B }
+'
+	sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'w17a.ts'
+		path:      '/w17a.ts'
+	}, src, .ts)
+	mut bf := binder.bind_source_file(&sf, mod.CompilerOptions{})
+	nr := binder.new_name_resolver(&bf, mod.CompilerOptions{}, binder.nil_symbol_table_id)
+	stmts := sf.statement_nodes()
+	cls := stmts[1]
+	members := sf.tree.list_slice(sf.tree.members_of(cls))
+	meth := members[1]
+	body := sf.tree.body_of(meth)
+	assert nr.resolve(body, 'outerVal', binder.sym_value | binder.sym_export_value) != mem.nil_symbol_id
+	assert nr.resolve(body, 'T', binder.sym_type) != mem.nil_symbol_id
+	assert nr.resolve(body, 'T', binder.sym_value) == mem.nil_symbol_id
+
+	bf.free_unmanaged()
+	bf.free()
+	mut sf_mut := sf
+	sf_mut.free()
+}

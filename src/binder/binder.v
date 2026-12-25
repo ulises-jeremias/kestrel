@@ -239,8 +239,8 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 	est_flow_map := if sf.is_declaration_file {
 		0
 	} else {
-		c := int(sf.identifier_count) + est_nodes / 6
-		if c > 24 { c } else { 24 }
+		c := int(sf.identifier_count) / 2 + est_nodes / 10
+		if c > 16 { c } else { 16 }
 	}
 	est_tables := if est_syms / 4 > 8 { est_syms / 4 } else { 8 }
 	use_small_tables := true
@@ -279,7 +279,7 @@ pub fn bind_source_file_with_atoms(sf &ast.SourceFileData, opts mod.CompilerOpti
 			common_js_module_indicator: sf.common_js_module_indicator
 			assignments:                unsafe { empty_assignments }
 			private_name_classes:       unsafe { empty_node_ids }
-			decl_arena:                 make_unmanaged_array[mem.NodeId](est_syms, 0)
+			decl_arena:                 make_unmanaged_array_raw[mem.NodeId](est_syms, 0)
 			unmanaged_decl_arena:       true
 			lazy_init_mask:             bf_lazy_sentinel | bf_atoms_cached
 			cached_default_atom:        cached.default_sym

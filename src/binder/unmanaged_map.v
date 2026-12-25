@@ -267,12 +267,12 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
 		return
 	}
 	cur_cap := int(m.mask) + 1
-	if cur_cap <= 16 || int(m.len) * 4 >= cur_cap {
+	if cur_cap <= 16 || int(m.len) * 3 >= cur_cap {
 		return
 	}
 	mut new_cap := cur_cap
-	target := if int(m.len) <= 8 { 16 } else { int(m.len) * 2 }
-	for new_cap > 16 && (new_cap >> 1) >= target {
+	target := if int(m.len) <= 5 { 8 } else { int(m.len) + (int(m.len) >> 1) }
+	for new_cap > 8 && (new_cap >> 1) >= target {
 		new_cap >>= 1
 	}
 	if new_cap < cur_cap {
