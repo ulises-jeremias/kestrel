@@ -2068,8 +2068,21 @@ fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
 			}
 		} else {
 			if pv.initializer != mem.nil_node_id {
-				mut init_ty := c.check_expression(pv.initializer)
-				if binder.is_binding_pattern(c.sf, pv.name) {
+				mut ctx_p_ty := mem.nil_type_id
+				if !binder.is_binding_pattern(c.sf, pv.name) {
+					psym := c.get_resolved_symbol(pv.name)
+					if psym != nil_global_symbol_id {
+						ctx_p_ty = c.symbol_links.get_or_default(u64(psym), SymbolLinks{}).resolved_type
+					}
+				}
+				mut init_ty := if ctx_p_ty != mem.nil_type_id {
+					c.check_expression_with_contextual_type(pv.initializer, ctx_p_ty)
+				} else {
+					c.check_expression(pv.initializer)
+				}
+				if ctx_p_ty != mem.nil_type_id {
+					c.check_type_assignable_to(init_ty, ctx_p_ty, pv.initializer)
+				} else if binder.is_binding_pattern(c.sf, pv.name) {
 					init_ty = c.merge_binding_pattern_defaults_into_type(pv.name, init_ty)
 					c.check_binding_pattern(pv.name, init_ty)
 				}

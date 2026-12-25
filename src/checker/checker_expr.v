@@ -4823,6 +4823,9 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 						c.merge_intersection_property(mut props, p)
 					}
 				}
+				if calls.len == 0 && m_rm.call_sigs_len > 0 {
+					calls = []mem.SignatureId{cap: int(m_rm.call_sigs_len)}
+				}
 				for i in 0 .. m_rm.call_sigs_len {
 					csid := c.store.sig_list_at(m_rm.call_sigs_start + i)
 					calls << if m_this_mapper != nil_mapper_id {
@@ -4831,6 +4834,9 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 						csid
 					}
 				}
+				if ctors.len == 0 && m_rm.ctor_sigs_len > 0 {
+					ctors = []mem.SignatureId{cap: int(m_rm.ctor_sigs_len)}
+				}
 				for i in 0 .. m_rm.ctor_sigs_len {
 					csid := c.store.sig_list_at(m_rm.ctor_sigs_start + i)
 					ctors << if m_this_mapper != nil_mapper_id {
@@ -4838,6 +4844,9 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 					} else {
 						csid
 					}
+				}
+				if indices.len == 0 && m_rm.indices_len > 0 {
+					indices = []IndexInfo{cap: int(m_rm.indices_len)}
 				}
 				for i in 0 .. m_rm.indices_len {
 					mut ix := c.store.index_at(m_rm.indices_start + i)

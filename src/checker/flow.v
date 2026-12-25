@@ -949,45 +949,38 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	mut flow_id := flow_id_in
 	mut hops := 0
 	flow_len := c.bf.flows.nodes.len
+	can_bloom := state.can_bloom_skip
+	rlen := c.flow_reach_bloom.len
+	can_reach_declared := can_bloom && state.initial_type == state.declared_type
+	bbit := state.bloom_bit
 	for flow_id != mem.nil_flow_id && int(flow_id) < flow_len && state.depth <= 128 && hops < 256 {
 		hops++
-		if state.can_bloom_skip && int(flow_id) < c.flow_reach_bloom.len {
-			if state.initial_type == state.declared_type && c.flow_reach_opaque[flow_id] == 0
-				&& (c.flow_reach_bloom[flow_id] & state.bloom_bit) == 0 {
-				return state.declared_type
-			}
-			fn_d := unsafe { &c.bf.flows.nodes[flow_id] }
-			fl := fn_d.flags
-			if (fl & binder.flow_unreachable) != 0 {
-				return c.store.never_type
-			}
-			if (fl & binder.flow_array_mutation) != 0 && fn_d.antecedent != mem.nil_flow_id {
-				flow_id = fn_d.antecedent
+		fn_d := unsafe { &c.bf.flows.nodes[flow_id] }
+		fl := fn_d.flags
+		if (fl & binder.flow_unreachable) != 0 {
+			return c.store.never_type
+		}
+		if (fl & binder.flow_array_mutation) != 0 && fn_d.antecedent != mem.nil_flow_id {
+			flow_id = fn_d.antecedent
+			continue
+		}
+		if (fl & binder.flow_label) != 0
+			&& (fl & (binder.flow_start | binder.flow_reduce_label | binder.flow_loop_label)) == 0 {
+			if c.bf.flows.antecedent_len(flow_id) == 1 {
+				flow_id = c.bf.flows.antecedent_at(flow_id, 0)
 				continue
 			}
-			if c.flow_node_opaque[flow_id] == 0
-				&& (c.flow_node_bloom[flow_id] & state.bloom_bit) == 0
-				&& (fl & (binder.flow_unreachable | binder.flow_start | binder.flow_call | binder.flow_reduce_label | binder.flow_loop_label)) == 0 {
-				if (fl & binder.flow_label) != 0 {
-					if c.bf.flows.antecedent_len(flow_id) == 1 {
-						flow_id = c.bf.flows.antecedent_at(flow_id, 0)
-						continue
-					}
-				} else if fn_d.antecedent != mem.nil_flow_id {
-					flow_id = fn_d.antecedent
-					continue
-				}
+			break
+		}
+		if can_bloom && int(flow_id) < rlen {
+			if can_reach_declared && c.flow_reach_opaque[flow_id] == 0
+				&& (c.flow_reach_bloom[flow_id] & bbit) == 0 {
+				return state.declared_type
 			}
-		} else {
-			fn_d := unsafe { &c.bf.flows.nodes[flow_id] }
-			fl := fn_d.flags
-			if (fl & binder.flow_label) != 0
-				&& (fl & (binder.flow_unreachable | binder.flow_start | binder.flow_reduce_label | binder.flow_loop_label)) == 0 {
-				if c.bf.flows.antecedent_len(flow_id) == 1 {
-					flow_id = c.bf.flows.antecedent_at(flow_id, 0)
-					continue
-				}
-			} else if (fl & binder.flow_array_mutation) != 0 && fn_d.antecedent != mem.nil_flow_id {
+			if c.flow_node_opaque[flow_id] == 0
+				&& (c.flow_node_bloom[flow_id] & bbit) == 0
+				&& (fl & (binder.flow_start | binder.flow_call | binder.flow_reduce_label | binder.flow_loop_label)) == 0
+				&& fn_d.antecedent != mem.nil_flow_id {
 				flow_id = fn_d.antecedent
 				continue
 			}
@@ -1025,17 +1018,18 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		&& c.bf.flows.antecedent_len(flow_id) == 0 {
 		return state.declared_type
 	}
-	if cached := c.flow_visited_pool[state.visited_idx].get(u64(flow_id)) {
+	mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
+	if cached := fvp.get(u64(flow_id)) {
 		return cached
 	}
 	ant_len := c.bf.flows.antecedent_len(flow_id)
 	if (fn_flags & binder.flow_loop_label) != 0 && ant_len > 0 {
 		// Evaluate pre-loop antecedent first so narrowed variables do not widen back to declared_type
 		// when never reassigned inside the loop body.
-		c.flow_visited_pool[state.visited_idx].set(u64(flow_id), c.store.never_type)
+		fvp.set(u64(flow_id), c.store.never_type)
 		state.depth++
 		entry_ty := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
-		c.flow_visited_pool[state.visited_idx].set(u64(flow_id), entry_ty)
+		fvp.set(u64(flow_id), entry_ty)
 		mut s_parts := [8]mem.TypeId{}
 		mut s_n := 0
 		mut h_parts := if ant_len > 8 { []mem.TypeId{cap: ant_len} } else { []mem.TypeId{} }
@@ -1081,23 +1075,23 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 				h_parts.free()
 			}
 		}
-		c.flow_visited_pool[state.visited_idx].set(u64(flow_id), res)
+		fvp.set(u64(flow_id), res)
 		if hops > 2 && flow_id_in != flow_id
 			&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
-			c.flow_visited_pool[state.visited_idx].set(u64(flow_id_in), res)
+			fvp.set(u64(flow_id_in), res)
 		}
 		return res
 	}
 	// Break cycles at non-loop labels with never_type (lattice bottom) so back-edges do not widen
 	// narrowed references back to declared_type.
-	c.flow_visited_pool[state.visited_idx].set(u64(flow_id), c.store.never_type)
+	fvp.set(u64(flow_id), c.store.never_type)
 	state.depth++
 	res := c.get_type_at_flow_node_worker(flow_id, mut state)
 	state.depth--
-	c.flow_visited_pool[state.visited_idx].set(u64(flow_id), res)
+	fvp.set(u64(flow_id), res)
 	if hops > 2 && flow_id_in != flow_id
 		&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
-		c.flow_visited_pool[state.visited_idx].set(u64(flow_id_in), res)
+		fvp.set(u64(flow_id_in), res)
 	}
 	return res
 }

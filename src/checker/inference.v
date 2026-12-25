@@ -261,7 +261,8 @@ fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty mem.TypeId, de
 	res := c.ctx_has_tp_inner(mut ctx, ty, depth)
 	if depth >= 1 {
 		if res {
-			if d.kind !in [.object, .interface] || c.store.get_members(ty) != none {
+			if d.kind !in [.object, .interface] || (d.object_flags & of_single_signature_type) != 0
+				|| c.store.get_members(ty) != none {
 				ctx.has_tp_cache.set(u64(ty), 2)
 			}
 		} else if !ctx.tp_seen_cycle && depth <= 4 {
@@ -320,6 +321,11 @@ fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, dep
 		.object, .interface {
 			if !c.object_could_contain_type_vars(ty) {
 				return false
+			}
+			if (d.object_flags & of_single_signature_type) != 0 {
+				csid := mem.SignatureId(d.scalar0)
+				return csid != mem.nil_signature_id && !c.store.get_sig(csid).is_no_free_tv()
+					&& c.sig_has_ctx_tp(mut ctx, csid, depth)
 			}
 			if rm := c.store.get_members(ty) {
 				for i in 0 .. rm.props_len {
@@ -490,6 +496,41 @@ fn (mut c Checker) ctx_has_tp_under_mapper(mut ctx InferenceContext, ty mem.Type
 		}
 		.object, .interface {
 			if !c.object_could_contain_type_vars(ty) {
+				return false
+			}
+			if (d.object_flags & of_single_signature_type) != 0 {
+				nsid := mem.SignatureId(d.scalar0)
+				if nsid == mem.nil_signature_id {
+					return false
+				}
+				nsig := c.store.get_sig(nsid)
+				if nsig.is_lazy_shell() {
+					return c.ctx_has_tp_worker(mut ctx, c.instantiate_type(ty, mapper), depth + 1)
+				}
+				if nsig.this_param_type != mem.nil_type_id
+					&& c.ctx_has_tp_under_mapper(mut ctx, nsig.this_param_type, mapper,
+						depth + 1) {
+					return true
+				}
+				for pi in 0 .. nsig.params_len {
+					if c.ctx_has_tp_under_mapper(mut ctx, c.store.sig_param_at(nsig.params_start + pi).param_type,
+						mapper, depth + 1) {
+						return true
+					}
+				}
+				if nsig.resolved_ret_type != mem.nil_type_id
+					&& c.ctx_has_tp_under_mapper(mut ctx, nsig.resolved_ret_type, mapper,
+						depth + 1) {
+					return true
+				}
+				if nsig.has_type_predicate() {
+					spred := c.store.sig_predicate(nsid)
+					if spred.target_type != mem.nil_type_id
+						&& c.ctx_has_tp_under_mapper(mut ctx, spred.target_type, mapper,
+							depth + 1) {
+						return true
+					}
+				}
 				return false
 			}
 			if rm := c.store.get_members(ty) {
@@ -2266,6 +2307,43 @@ fn (mut c Checker) fill_inferred_types_into(mut ctx InferenceContext, mut result
 	c.infer_depth--
 }
 
+fn (mut c Checker) widen_inferred_candidate(ty mem.TypeId) mem.TypeId {
+	d := c.store.get(ty)
+	if d.kind == .literal {
+		if d.literal_kind == .enum_literal {
+			return ty
+		}
+		if (d.object_flags & of_fresh_literal) != 0 {
+			return c.store.get_widened_literal_type(ty)
+		}
+		return ty
+	}
+	if (d.flags & tf_object) != 0 && (d.object_flags & of_fresh_literal) != 0 {
+		return c.get_regular_type_of_object_literal(ty)
+	}
+	if (d.flags & tf_union) != 0 {
+		mut widened := []mem.TypeId{cap: int(d.scalar1)}
+		mut changed := false
+		for ui in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + ui)
+			wm := c.widen_inferred_candidate(m)
+			if wm != m {
+				changed = true
+			}
+			widened << wm
+		}
+		res_w := if changed { c.get_union_type(widened) } else { ty }
+		unsafe {
+			widened.free()
+		}
+		return res_w
+	}
+	if (d.flags & (tf_undefined | tf_null)) != 0 && !c.strict_null_checks() {
+		return c.store.any_type
+	}
+	return ty
+}
+
 fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.TypeId {
 	info := ctx.inferences[idx]
 	if info.is_fixed && info.inferred_type != mem.nil_type_id {
@@ -2281,7 +2359,7 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 			inferred = if keep_literals {
 				c.store.get_regular_type_of_literal_type(c0)
 			} else {
-				c.get_widened_type(c0)
+				c.widen_inferred_candidate(c0)
 			}
 		} else {
 			mut cands := []mem.TypeId{cap: info.candidates.len}
@@ -2289,7 +2367,7 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 				if keep_literals {
 					cands << c.store.get_regular_type_of_literal_type(cand)
 				} else {
-					cands << c.get_widened_type(cand)
+					cands << c.widen_inferred_candidate(cand)
 				}
 			}
 			inferred = if c.infer_depth >= 8 {
@@ -2341,7 +2419,7 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 			return if keep_lit_fb {
 				c.store.get_regular_type_of_literal_type(c0)
 			} else {
-				c.get_widened_type(c0)
+				c.widen_inferred_candidate(c0)
 			}
 		}
 		if info.fallback_candidates.len <= 8 {
@@ -2350,7 +2428,7 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 				s_cands[ci] = if keep_lit_fb {
 					c.store.get_regular_type_of_literal_type(cand)
 				} else {
-					c.get_widened_type(cand)
+					c.widen_inferred_candidate(cand)
 				}
 			}
 			return if c.infer_depth >= 8 {
@@ -2364,7 +2442,7 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 			if keep_lit_fb {
 				cands << c.store.get_regular_type_of_literal_type(cand)
 			} else {
-				cands << c.get_widened_type(cand)
+				cands << c.widen_inferred_candidate(cand)
 			}
 		}
 		res_fb := if c.infer_depth >= 8 {
@@ -3554,7 +3632,15 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 								}
 							}
 							if !c.ctx_has_type_param(mut ctx, cand_p1) {
-								ctx_p1 = cand_p1
+								cf := c.store.flags(cand_p1)
+								if !(c.param_prefers_literal_inference(p_ty, type_params)
+									&& arg_k in [.string_literal, .no_substitution_template_literal,
+										.numeric_literal, .true_keyword, .false_keyword]
+									&& ((cf & tf_never) != 0
+										|| ((cf & (tf_string | tf_number | tf_boolean | tf_big_int)) != 0
+											&& (cf & tf_literal) == 0))) {
+									ctx_p1 = cand_p1
+								}
 							}
 						}
 					}
@@ -4203,7 +4289,7 @@ fn (mut c Checker) param_prefers_literal_inference_depth(p_ty mem.TypeId, type_p
 		return c.param_prefers_literal_inference_depth(d.type0, type_params, depth + 1)
 			|| c.param_prefers_literal_inference_depth(d.type1, type_params, depth + 1)
 	}
-	if (d.flags & tf_union) != 0 {
+	if (d.flags & (tf_union | tf_intersection)) != 0 {
 		for i in 0 .. d.scalar1 {
 			m := c.store.type_list_at(d.scalar0 + i)
 			if c.param_prefers_literal_inference_depth(m, type_params, depth + 1) {
@@ -4338,6 +4424,13 @@ fn (mut c Checker) param_prefers_tuple_inference(p_ty mem.TypeId, type_params []
 				return true
 			}
 		}
+	} else if (pd.flags & tf_intersection) != 0 {
+		for i in 0 .. pd.scalar1 {
+			m := c.store.type_list_at(pd.scalar0 + i)
+			if c.store.kind(m) == .tuple || c.param_prefers_tuple_inference(m, type_params) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -4350,7 +4443,7 @@ fn (mut c Checker) type_has_tuple_constraint(con mem.TypeId, depth int) bool {
 	if d.kind == .tuple {
 		return true
 	}
-	if (d.flags & tf_union) != 0 {
+	if (d.flags & (tf_union | tf_intersection)) != 0 {
 		for i in 0 .. d.scalar1 {
 			if c.type_has_tuple_constraint(c.store.type_list_at(d.scalar0 + i), depth + 1) {
 				return true
@@ -4700,6 +4793,9 @@ fn (mut c Checker) is_callable_param_type(ty mem.TypeId) bool {
 	if ty == mem.nil_type_id || (c.store.flags(ty) & (tf_object | tf_intersection | tf_union)) == 0 {
 		return false
 	}
+	if (c.store.get(ty).object_flags & of_single_signature_type) != 0 {
+		return true
+	}
 	if rm := c.store.get_members(ty) {
 		return rm.call_sigs_len > 0
 	}
@@ -4813,10 +4909,13 @@ fn (mut c Checker) type_can_accept_callable_depth(ty mem.TypeId, depth int) bool
 		}
 		for i in 0 .. d.scalar1 {
 			m := c.store.type_list_at(d.scalar0 + i)
-			mf := c.store.flags(m)
-			if (mf & (tf_primitive | tf_literal | tf_enum_literal | tf_void | tf_undefined | tf_null)) != 0
-				|| c.store.kind(m) == .tuple || c.is_array_type(m) {
+			md := c.store.get(m)
+			if (md.flags & (tf_primitive | tf_literal | tf_enum_literal | tf_void | tf_undefined | tf_null)) != 0
+				|| md.kind == .tuple || c.is_array_type(m) {
 				return false
+			}
+			if (md.object_flags & of_single_signature_type) != 0 {
+				return true
 			}
 			if rm_m := c.store.get_members(m) {
 				if rm_m.call_sigs_len > 0 {
@@ -4835,6 +4934,9 @@ fn (mut c Checker) type_can_accept_callable_depth(ty mem.TypeId, depth int) bool
 		return false
 	}
 	if (d.flags & tf_object) != 0 {
+		if (d.object_flags & of_single_signature_type) != 0 {
+			return true
+		}
 		if d.symbol != 0 {
 			sname := c.env.symbol_name(d.symbol)
 			if sname in ['Function', 'CallableFunction', 'NewableFunction', 'Object'] {
@@ -4916,6 +5018,19 @@ fn (mut c Checker) callable_type_accepts_param_count_depth(ty mem.TypeId, req_pa
 		mut saw_sig := false
 		for i in 0 .. d.scalar1 {
 			m := c.store.type_list_at(d.scalar0 + i)
+			md := c.store.get(m)
+			if (md.object_flags & of_single_signature_type) != 0 {
+				sid := mem.SignatureId(md.scalar0)
+				if sid != mem.nil_signature_id {
+					saw_sig = true
+					sig := c.store.get_sig(sid)
+					if (sig.flags & sig_has_rest_parameter) != 0
+						|| req_params <= int(sig.params_len) {
+						return true
+					}
+				}
+				continue
+			}
 			if rm := c.store.get_members(m) {
 				if rm.call_sigs_len > 0 {
 					saw_sig = true
@@ -4933,6 +5048,14 @@ fn (mut c Checker) callable_type_accepts_param_count_depth(ty mem.TypeId, req_pa
 		return !saw_sig
 	}
 	if (d.flags & tf_object) != 0 {
+		if (d.object_flags & of_single_signature_type) != 0 {
+			sid := mem.SignatureId(d.scalar0)
+			if sid == mem.nil_signature_id {
+				return true
+			}
+			sig := c.store.get_sig(sid)
+			return (sig.flags & sig_has_rest_parameter) != 0 || req_params <= int(sig.params_len)
+		}
 		if rm := c.store.get_members(ty) {
 			if rm.call_sigs_len == 0 {
 				return true
