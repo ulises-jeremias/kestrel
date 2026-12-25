@@ -519,53 +519,11 @@ fn make_atom_id(shard_idx int, local_idx u32) AtomId {
 	return AtomId((local_idx << atom_shard_bits) | u32(shard_idx))
 }
 
-// mem_eq_ptr compares two `len`-byte buffers with zero libc call overhead for short keys (<= 16 B).
+// mem_eq_ptr compares two `len`-byte buffers via mem_eq_simd (inline word XOR <= 16 B,
+// U8x16 SIMD 17..64 B, C.memcmp > 64 B).
 @[inline]
 fn mem_eq_ptr(a &u8, b &u8, len int) bool {
-	if len <= 0 {
-		return true
-	}
-	if len <= 16 {
-		if len >= 8 {
-			mut a0 := u64(0)
-			mut b0 := u64(0)
-			mut a1 := u64(0)
-			mut b1 := u64(0)
-			unsafe {
-				C.memcpy(&a0, a, 8)
-				C.memcpy(&b0, b, 8)
-				C.memcpy(&a1, a + len - 8, 8)
-				C.memcpy(&b1, b + len - 8, 8)
-			}
-			return ((a0 ^ b0) | (a1 ^ b1)) == 0
-		}
-		if len >= 4 {
-			mut a0 := u32(0)
-			mut b0 := u32(0)
-			mut a1 := u32(0)
-			mut b1 := u32(0)
-			unsafe {
-				C.memcpy(&a0, a, 4)
-				C.memcpy(&b0, b, 4)
-				C.memcpy(&a1, a + len - 4, 4)
-				C.memcpy(&b1, b + len - 4, 4)
-			}
-			return ((a0 ^ b0) | (a1 ^ b1)) == 0
-		}
-		unsafe {
-			if a[0] != b[0] {
-				return false
-			}
-			if len >= 2 && a[1] != b[1] {
-				return false
-			}
-			if len >= 3 && a[2] != b[2] {
-				return false
-			}
-			return true
-		}
-	}
-	return unsafe { C.memcmp(a, b, len) == 0 }
+	return mem_eq_simd(a, b, len)
 }
 
 @[direct_array_access; inline; noescape: 'ptr'; nonnull: 'ptr']

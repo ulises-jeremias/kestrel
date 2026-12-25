@@ -866,6 +866,169 @@ fn test_shrink_to_fit_arena_and_flat_maps() {
 	mut fm := new_flat_map[int](256)
 	fm.set(5, 55)
 	fm.shrink_to_fit()
-	assert fm.states.len == 16 && (fm.get(5) or { 0 }) == 55
+	assert fm.keys.len == 16 && (fm.get(5) or { 0 }) == 55
 	fm.free()
+}
+
+fn test_simd_scan_all_lengths_alignments_and_edge_cases() {
+	// Edge cases across len 0..66 and unaligned start offsets 0..15
+	mut base := []u8{len: 80, init: `a`}
+	for len in 0 .. 67 {
+		mut buf := base[..len].clone()
+		assert is_ascii_simd(buf)
+		assert is_ascii_simd(buf) == is_ascii_swar(buf)
+		assert count_byte_simd(buf, `a`) == len
+		assert count_byte_simd(buf, `z`) == 0
+		assert find_byte_simd(buf, 0, `z`) == -1
+		assert find_any_byte2_simd(buf, 0, `x`, `y`) == -1
+		assert find_any_byte3_simd(buf, 0, `x`, `y`, `z`) == -1
+		assert find_any_byte4_simd(buf, 0, `w`, `x`, `y`, `z`) == -1
+		assert has_lt_u8_simd(buf, 0, buf.len, 0x20) == -1
+		assert scan_ascii_ident_simd(buf, 0, buf.len) == len
+
+		if len > 0 {
+			for pos in [0, len / 2, len - 1] {
+				buf[pos] = `Z`
+				assert find_byte_simd(buf, 0, `Z`) == pos
+				assert find_byte_simd(buf, 0, `Z`) == find_byte_swar(buf, 0, `Z`)
+				assert find_any_byte4_simd(buf, 0, `q`, `r`, `Z`, `t`) == pos
+				assert find_any_byte4_simd(buf, 0, `q`, `r`, `Z`, `t`) == find_any_byte4(buf,
+					0, `q`, `r`, `Z`, `t`)
+				buf[pos] = 0x1f
+				assert has_lt_u8_simd(buf, 0, buf.len, 0x20) == pos
+				buf[pos] = 0x80
+				assert !is_ascii_simd(buf)
+				buf[pos] = `a`
+			}
+		}
+		unsafe {
+			buf.free()
+		}
+	}
+
+	// Unaligned slice offsets 0..15 with targets at boundaries 15, 16, 17, 31, 32, 33
+	mut unaligned_src := []u8{len: 96, init: `x`}
+	for off in 0 .. 16 {
+		mut sub := unaligned_src[off..].clone()
+		for bpos in [15, 16, 17, 31, 32, 33, 47, 48, 49] {
+			sub[bpos] = `\n`
+			hit_pos, has_hi := find_newline_simd(sub, 0)
+			assert hit_pos == bpos && !has_hi
+			assert find_any_byte2_simd(sub, 0, `\r`, `\n`) == bpos
+			assert find_any_byte3_simd(sub, 0, `\r`, 0xe2, `\n`) == bpos
+			sub[bpos] = `x`
+		}
+		unsafe {
+			sub.free()
+		}
+	}
+
+	// High-bit UTF-8, \r\n, and U+2028/U+2029 (0xE2 0x80 0xA8/0xA9)
+	utf8_sample := 'alpha_0123456789_beta\r\ngamma\u2028delta_🚀_end\n'.bytes()
+	p0, hi0 := find_newline_simd(utf8_sample, 0)
+	assert p0 == 21 && !hi0 && utf8_sample[p0] == `\r`
+	p1, hi1 := find_newline_simd(utf8_sample, p0 + 2)
+	assert p1 == 28 && hi1 && utf8_sample[p1] == 0xe2
+	p2, hi2 := find_newline_simd(utf8_sample, p1 + 3)
+	assert hi2 && utf8_sample[p2] == `\n`
+
+	// find_byte_str_simd
+	long_str := 'abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+	assert find_byte_str_simd(long_str, 0, `_`) == 36
+	assert find_byte_str_simd(long_str, 37, `!`) == -1
+
+	// skip_spaces_tabs_simd & scan_ascii_ident_simd across short & long spans
+	ws_buf := '   \t\t  \t   \t    \t   helloWorldLongIdentifier_0123456789$xyz!rest'.bytes()
+	ws_end := skip_spaces_tabs_simd(ws_buf, 0, ws_buf.len)
+	assert ws_buf[ws_end] == `h`
+	id_end := scan_ascii_ident_simd(ws_buf, ws_end, ws_buf.len)
+	assert ws_buf[id_end] == `!`
+	// Short fast-paths (<4 spaces, <=8 ident)
+	short_buf := '  foo_12+bar'.bytes()
+	s_ws := skip_spaces_tabs_simd(short_buf, 0, short_buf.len)
+	assert s_ws == 2
+	assert scan_ascii_ident_simd(short_buf, s_ws, short_buf.len) == 8
+
+	// mem_eq_simd across lengths 0..80
+	for n in 0 .. 81 {
+		mut a := []u8{len: n + 1, init: u8(`a` + (index % 26))}
+		mut b := a.clone()
+		assert mem_eq_simd(a.data, b.data, n)
+		if n > 0 {
+			for diff_at in [0, n / 2, n - 1] {
+				b[diff_at] ^= 1
+				assert !mem_eq_simd(a.data, b.data, n)
+				b[diff_at] ^= 1
+			}
+		}
+		unsafe {
+			a.free()
+			b.free()
+		}
+	}
+}
+
+fn test_swisstable_flat_map_and_swiss_u64() {
+	// FlatMap[V] SwissTable: insert, update, delete (tombstone), rehash, clear, shrink_to_fit
+	mut fm := new_flat_map[i64](8)
+	defer {
+		fm.free()
+	}
+	for i in u32(1) .. u32(1200) {
+		fm.set(i * 17, i64(i) * -100)
+	}
+	assert fm.count() == 1199
+	for i in u32(1) .. u32(1200) {
+		assert (fm.get(i * 17) or { 0 }) == i64(i) * -100
+		assert fm.get(i * 17 + 1) == none
+	}
+	// Delete 70% to exercise tombstones & rehash-without-doubling
+	for i in u32(1) .. u32(840) {
+		assert fm.delete(i * 17)
+		assert !fm.delete(i * 17)
+	}
+	assert fm.count() == 360
+	// Re-insert overlapping & new keys
+	for i in u32(1) .. u32(400) {
+		fm.set(i * 17, i64(i) * 77)
+	}
+	assert fm.count() == 759
+	for i in u32(1) .. u32(400) {
+		assert (fm.get(i * 17) or { 0 }) == i64(i) * 77
+	}
+	fm.clear()
+	assert fm.count() == 0
+	fm.set(42, 999)
+	assert (fm.get(42) or { 0 }) == 999
+	fm.shrink_to_fit()
+	assert (fm.get(42) or { 0 }) == 999
+
+	// SwissMapU64[V]: unmanaged C-heap SwissTable u64 -> V
+	mut sm := new_swiss_map_u64[u32](0)
+	defer {
+		sm.free()
+	}
+	assert sm.count() == 0 && sm.get(1) == none
+	for i in u64(1) .. u64(1500) {
+		k := (i << 32) | (i * 13 + 3)
+		sm.set(k, u32(i * 5))
+	}
+	assert sm.count() == 1499
+	for i in u64(1) .. u64(1500) {
+		k := (i << 32) | (i * 13 + 3)
+		assert sm.contains(k)
+		assert sm.get_or_default(k, 0) == u32(i * 5)
+	}
+	for i in u64(1) .. u64(900) {
+		k := (i << 32) | (i * 13 + 3)
+		assert sm.delete(k)
+		assert !sm.contains(k)
+	}
+	assert sm.count() == 600
+	sm.shrink_to_fit()
+	assert (sm.get((u64(1200) << 32) | (1200 * 13 + 3)) or { 0 }) == 1200 * 5
+	sm.clear()
+	assert sm.count() == 0
+	sm.set(0xffff_ffff_ffff_ffff, 77)
+	assert sm.get_or_default(0xffff_ffff_ffff_ffff, 0) == 77
 }
