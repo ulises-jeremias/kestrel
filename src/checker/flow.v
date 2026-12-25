@@ -668,7 +668,42 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	}
 	if pass >= 10 {
 		for i in 1 .. n {
-			c.flow_reach_opaque[i] = 1
+			fid := mem.FlowId(i)
+			fn_data := c.bf.get_flow(fid)
+			fl := fn_data.flags
+			if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
+				continue
+			}
+			mut rb := c.flow_reach_bloom[i]
+			mut ro := c.flow_reach_opaque[i]
+			if (fl & binder.flow_reduce_label) != 0 {
+				rl := c.bf.flows.reduce_antecedent_len(fid)
+				for ri in 0 .. rl {
+					ant := int(c.bf.flows.reduce_antecedent_at(fid, ri))
+					if ant > 0 && ant < n {
+						rb |= c.flow_reach_bloom[ant]
+						ro |= c.flow_reach_opaque[ant]
+					}
+				}
+			} else if (fl & (binder.flow_label | binder.flow_loop_label)) != 0 {
+				al := c.bf.flows.antecedent_len(fid)
+				for ai in 0 .. al {
+					ant := int(c.bf.flows.antecedent_at(fid, ai))
+					if ant > 0 && ant < n {
+						rb |= c.flow_reach_bloom[ant]
+						ro |= c.flow_reach_opaque[ant]
+					}
+				}
+			} else {
+				ant := int(fn_data.antecedent)
+				if ant > 0 && ant < n {
+					rb |= c.flow_reach_bloom[ant]
+					ro |= c.flow_reach_opaque[ant]
+				}
+			}
+			if rb != c.flow_reach_bloom[i] || ro != c.flow_reach_opaque[i] {
+				c.flow_reach_opaque[i] = 1
+			}
 		}
 	}
 }
@@ -776,6 +811,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			}
 		}
 		c.flow_visited_pool[state.visited_idx].set(u64(flow_id), res)
+		if hops > 2 && flow_id_in != flow_id {
+			c.flow_visited_pool[state.visited_idx].set(u64(flow_id_in), res)
+		}
 		return res
 	}
 	// Break cycles at non-loop labels with never_type (lattice bottom) so back-edges do not widen
@@ -785,6 +823,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	res := c.get_type_at_flow_node_worker(flow_id, mut state)
 	state.depth--
 	c.flow_visited_pool[state.visited_idx].set(u64(flow_id), res)
+	if hops > 2 && flow_id_in != flow_id {
+		c.flow_visited_pool[state.visited_idx].set(u64(flow_id_in), res)
+	}
 	return res
 }
 
@@ -2530,20 +2571,31 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 	}
 	if (c.store.flags(ty) & tf_union) != 0 {
 		td := c.store.get(ty)
+		mut is_known_prop := false
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if c.get_property_of_type(m, atom) != none || c.has_string_index_signature(m) {
+				is_known_prop = true
+				break
+			}
+		}
 		mut kept := []mem.TypeId{cap: int(td.scalar1)}
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
-			has_prop := c.get_property_of_type(m, atom) != none
+			prop_opt := c.get_property_of_type(m, atom)
+			has_prop := prop_opt != none
+			has_idx := !has_prop && c.has_string_index_signature(m)
 			if assume_true {
-				if has_prop || c.has_string_index_signature(m) {
+				if has_prop || has_idx {
 					kept << m
-				} else if (c.store.flags(m) & (tf_non_primitive | tf_unknown | tf_type_parameter)) != 0 {
+				} else if !is_known_prop
+					&& (c.store.flags(m) & (tf_non_primitive | tf_unknown | tf_type_parameter)) != 0 {
 					kept << c.get_intersection_type([m, c.create_in_narrow_prop_object(atom)])
 				}
 			} else {
 				if !has_prop {
 					kept << m
-				} else if prop := c.get_property_of_type(m, atom) {
+				} else if prop := prop_opt {
 					if prop.is_optional() {
 						kept << m
 					}
@@ -2551,9 +2603,16 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 			}
 		}
 		if kept.len == 0 {
+			unsafe {
+				kept.free()
+			}
 			return c.store.never_type
 		}
-		return c.get_union_type(kept)
+		res_in := c.get_union_type(kept)
+		unsafe {
+			kept.free()
+		}
+		return res_in
 	}
 	if assume_true && (c.store.flags(ty) & (tf_non_primitive | tf_unknown | tf_object)) != 0 {
 		if c.get_property_of_type(ty, atom) == none && !c.has_string_index_signature(ty) {
@@ -3071,10 +3130,42 @@ fn (mut c Checker) flow_extract_discriminant_unit_prop(ty mem.TypeId, prop_atom 
 	return mem.nil_type_id
 }
 
+@[inline]
+fn (mut c Checker) flow_discriminant_atom(idx int) mem.AtomId {
+	k := u64(idx + 1)
+	if cached := c.flow_assign_cache.get(k) {
+		return mem.AtomId(cached)
+	}
+	name := match idx {
+		0 { 'type' }
+		1 { '_tag' }
+		2 { 'kind' }
+		3 { 'tag' }
+		4 { 'status' }
+		else { '__typename' }
+	}
+	a := c.intern_atom(name)
+	c.flow_assign_cache.set(k, mem.TypeId(a))
+	return a
+}
+
 fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.TypeId) bool {
-	disc_names := ['type', '_tag', 'kind', 'tag', 'status', '__typename']!
-	for dname in disc_names {
-		atom := c.intern_atom(dname)
+	if (c.store.flags(a) & tf_object) != 0 {
+		if rm_a := c.store.get_members(a) {
+			if rm_a.props_len == 0 {
+				return false
+			}
+		}
+	}
+	if (c.store.flags(b) & tf_object) != 0 {
+		if rm_b := c.store.get_members(b) {
+			if rm_b.props_len == 0 {
+				return false
+			}
+		}
+	}
+	for di in 0 .. 6 {
+		atom := c.flow_discriminant_atom(di)
 		ua := c.flow_extract_discriminant_unit_prop(a, atom, 0)
 		if ua == mem.nil_type_id {
 			continue

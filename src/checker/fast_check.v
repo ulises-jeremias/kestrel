@@ -245,6 +245,87 @@ pub fn (mut q FileQueue) next() ?int {
 	return chosen
 }
 
+@[inline]
+fn (mut q FileQueue) pop_one_locked() int {
+	if q.remaining <= 0 {
+		return -1
+	}
+	mut chosen := -1
+	for {
+		cand := q.ready_pop()
+		if cand < 0 {
+			break
+		}
+		if !q.taken[cand] {
+			chosen = cand
+			break
+		}
+	}
+	if chosen < 0 {
+		for q.order_cursor < q.in_order.len && q.taken[q.in_order[q.order_cursor]] {
+			q.order_cursor++
+		}
+		if q.order_cursor < q.in_order.len {
+			chosen = q.in_order[q.order_cursor]
+		}
+	}
+	if chosen < 0 {
+		return -1
+	}
+	q.taken[chosen] = true
+	q.open_imports[chosen] = -1
+	q.remaining--
+	if q.left_weight >= q.weights[chosen] {
+		q.left_weight -= q.weights[chosen]
+	} else {
+		q.left_weight = 0
+	}
+	return chosen
+}
+
+pub fn (mut q FileQueue) next_batch(mut out [4]int) int {
+	q.mu.lock()
+	defer {
+		q.mu.unlock()
+	}
+	first := q.pop_one_locked()
+	if first < 0 {
+		return 0
+	}
+	out[0] = first
+	mut cnt := 1
+	mut wsum := q.weights[first]
+	if wsum < 800 && q.ready_heap.len > int(q.threads) {
+		for cnt < 4 && q.ready_heap.len > int(q.threads) {
+			top := q.ready_heap[0]
+			if q.taken[top] {
+				q.ready_pop()
+				continue
+			}
+			tw := q.weights[top]
+			if tw >= 800 || wsum + tw > 2400 {
+				break
+			}
+			cand := q.ready_pop()
+			if cand < 0 {
+				break
+			}
+			q.taken[cand] = true
+			q.open_imports[cand] = -1
+			q.remaining--
+			if q.left_weight >= tw {
+				q.left_weight -= tw
+			} else {
+				q.left_weight = 0
+			}
+			out[cnt] = cand
+			cnt++
+			wsum += tw
+		}
+	}
+	return cnt
+}
+
 pub fn (mut q FileQueue) done(file_idx int) {
 	if file_idx < 0 || file_idx >= q.importers.len || q.importers[file_idx].len == 0 {
 		return
@@ -258,6 +339,38 @@ pub fn (mut q FileQueue) done(file_idx int) {
 			q.open_imports[imp_idx]--
 			if q.open_imports[imp_idx] == 0 {
 				q.ready_push(imp_idx)
+			}
+		}
+	}
+}
+
+pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
+	mut need_lock := false
+	for i in 0 .. count {
+		fidx := unsafe { fidxs[i] }
+		if fidx >= 0 && fidx < q.importers.len && q.importers[fidx].len > 0 {
+			need_lock = true
+			break
+		}
+	}
+	if !need_lock {
+		return
+	}
+	q.mu.lock()
+	defer {
+		q.mu.unlock()
+	}
+	for i in 0 .. count {
+		fidx := unsafe { fidxs[i] }
+		if fidx < 0 || fidx >= q.importers.len {
+			continue
+		}
+		for imp_idx in q.importers[fidx] {
+			if !q.taken[imp_idx] && q.open_imports[imp_idx] > 0 {
+				q.open_imports[imp_idx]--
+				if q.open_imports[imp_idx] == 0 {
+					q.ready_push(imp_idx)
+				}
 			}
 		}
 	}
@@ -490,78 +603,98 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	defer {
 		c.free()
 	}
+	mut batch := [4]int{}
 	for {
 		if !isnil(s.cancel) && s.cancel.is_cancelled() {
 			break
 		}
-		if fidx := s.queue.next() {
-			sf := s.env.files[fidx]
-			track_part := sf.text.len >= 131072 && !c.should_skip_file_diagnostics(sf)
-			if track_part {
-				s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
+		n_batch := s.queue.next_batch(mut batch)
+		if n_batch > 0 {
+			mut done_cnt := 0
+			for bi in 0 .. n_batch {
+				if !isnil(s.cancel) && s.cancel.is_cancelled() {
+					break
+				}
+				fidx := batch[bi]
+				sf := s.env.files[fidx]
+				track_part := sf.text.len >= 131072 && !c.should_skip_file_diagnostics(sf)
+				if track_part {
+					s.tracker.begin_file(worker_id, fidx, i32(sf.text.len))
+				}
+				diags := c.check_source_file(fidx)
+				if track_part {
+					s.tracker.end_file(worker_id)
+				}
+				s.outcomes[fidx] = FastFileOutcome{
+					diags:         diags
+					needs_recheck: c.rules.needs_recheck
+				}
+				done_cnt++
 			}
-			diags := c.check_source_file(fidx)
-			if c.fast_node_types.count() > 16384 {
+			if done_cnt > 0 {
+				s.queue.done_batch(&batch[0], done_cnt)
+			}
+			if c.fast_node_types.count() > 4096 {
 				c.fast_node_types.clear()
 				c.fast_node_types.shrink_to_fit()
 			}
-			if c.symbol_links.count() > 16384 {
+			if c.symbol_links.count() > 8192 {
 				c.symbol_links.clear()
 				c.symbol_links.shrink_to_fit()
 			}
-			if c.instantiation_cache.count() > 32768 {
+			if c.instantiation_cache.count() > 8192 {
 				c.instantiation_cache.clear()
 				c.instantiation_cache.shrink_to_fit()
 			}
-			if c.sig_inst_cache.count() > 16384 {
+			if c.sig_inst_cache.count() > 4096 {
 				c.sig_inst_cache.clear()
 				c.sig_inst_cache.shrink_to_fit()
 			}
-			if c.flow_ref_cache.count() > 8192 {
+			if c.flow_ref_cache.count() > 4096 {
 				c.flow_ref_cache.clear()
 				c.flow_ref_cache.shrink_to_fit()
 			}
-			if c.flow_assign_cache.count() > 8192 {
+			if c.flow_assign_cache.count() > 4096 {
 				c.flow_assign_cache.clear()
 				c.flow_assign_cache.shrink_to_fit()
 			}
-			if c.resolved_call_sigs.count() > 8192 {
+			if c.resolved_call_sigs.count() > 4096 {
 				c.resolved_call_sigs.clear()
 				c.resolved_call_sigs.shrink_to_fit()
 			}
-			if c.node_checks.count() > 8192 {
+			if c.node_checks.count() > 4096 {
 				c.node_checks.clear()
 				c.node_checks.shrink_to_fit()
 			}
-			if c.base_rel_miss_cache.count() > 8192 {
+			if c.base_rel_miss_cache.count() > 4096 {
 				c.base_rel_miss_cache.clear()
 				c.base_rel_miss_cache.shrink_to_fit()
 			}
-			if c.sig_rel_cache.count() > 8192 {
+			if c.sig_rel_cache.count() > 4096 {
 				c.sig_rel_cache.clear()
 				c.sig_rel_cache.shrink_to_fit()
 			}
-			if c.object_prop_cache.count() > 8192 {
+			if c.object_prop_cache.count() > 4096 {
 				c.object_prop_cache.clear()
 				c.object_prop_cache.shrink_to_fit()
 			}
-			if c.expanded_alias_cache.count() > 8192 {
+			if c.expanded_alias_cache.count() > 4096 {
 				c.expanded_alias_cache.clear()
 				c.expanded_alias_cache.shrink_to_fit()
 			}
-			if c.evaluated_mapped_types.count() > 8192 {
+			if c.evaluated_mapped_types.count() > 4096 {
 				c.evaluated_mapped_types.clear()
 				c.evaluated_mapped_types.shrink_to_fit()
 			}
-			if c.base_constraint_cache.count() > 8192 {
+			if c.base_constraint_cache.count() > 4096 {
 				c.base_constraint_cache.clear()
 				c.base_constraint_cache.shrink_to_fit()
 			}
-			if c.object_has_tp_cache.count() > 8192 {
+			if c.object_has_tp_cache.count() > 4096 {
 				c.object_has_tp_cache.clear()
 				c.object_has_tp_cache.shrink_to_fit()
 			}
-			if c.object_free_tp_cache.count() > 8192 {
+			if c.object_free_tp_cache.count() > 4096 {
 				c.object_free_tp_cache.clear()
 				c.object_free_tp_cache.shrink_to_fit()
 			}
@@ -577,39 +710,39 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.type_variances.clear()
 				c.type_variances.shrink_to_fit()
 			}
-			if c.heritage_expr_types.count() > 4096 {
+			if c.heritage_expr_types.count() > 2048 {
 				c.heritage_expr_types.clear()
 				c.heritage_expr_types.shrink_to_fit()
 			}
-			if c.heritage_clause_types.count() > 4096 {
+			if c.heritage_clause_types.count() > 2048 {
 				c.heritage_clause_types.clear()
 				c.heritage_clause_types.shrink_to_fit()
 			}
-			if c.index_type_l1.count() > 4096 {
+			if c.index_type_l1.count() > 2048 {
 				c.index_type_l1.clear()
 				c.index_type_l1.shrink_to_fit()
 			}
-			if c.indexed_access_l1.count() > 4096 {
+			if c.indexed_access_l1.count() > 2048 {
 				c.indexed_access_l1.clear()
 				c.indexed_access_l1.shrink_to_fit()
 			}
-			if c.optional_types.count() > 4096 {
+			if c.optional_types.count() > 2048 {
 				c.optional_types.clear()
 				c.optional_types.shrink_to_fit()
 			}
-			if c.outer_tp_cache.count() > 8192 {
+			if c.outer_tp_cache.count() > 4096 {
 				c.outer_tp_cache.clear()
 				c.outer_tp_cache.shrink_to_fit()
 			}
-			if c.has_tp_cache.count() > 8192 {
+			if c.has_tp_cache.count() > 4096 {
 				c.has_tp_cache.clear()
 				c.has_tp_cache.shrink_to_fit()
 			}
-			if c.retried_incomplete_members.count() > 4096 {
+			if c.retried_incomplete_members.count() > 2048 {
 				c.retried_incomplete_members.clear()
 				c.retried_incomplete_members.shrink_to_fit()
 			}
-			if c.no_empty_single_base.count() > 4096 {
+			if c.no_empty_single_base.count() > 2048 {
 				c.no_empty_single_base.clear()
 				c.no_empty_single_base.shrink_to_fit()
 			}
@@ -659,14 +792,6 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.tag_memo_map.clear()
 				c.tag_memo_map.shrink_to_fit()
 				c.tag_memo_entries.clear()
-			}
-			if track_part {
-				s.tracker.end_file(worker_id)
-			}
-			s.queue.done(fidx)
-			s.outcomes[fidx] = FastFileOutcome{
-				diags:         diags
-				needs_recheck: c.rules.needs_recheck
 			}
 		} else if part := s.tracker.steal_part(131072) {
 			stdatomic.add_u64(&s.parts_helped, 1)

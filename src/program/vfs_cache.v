@@ -154,12 +154,11 @@ fn (mut m UnmanagedStrU8Map) rehash(new_cap int) {
 	mem.free_unmanaged_array(mut old)
 }
 
-@[direct_array_access]
-fn (m &UnmanagedStrU8Map) get(key string) u8 {
+@[direct_array_access; inline]
+fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
 	if m.slots.len == 0 || key == '' {
 		return 0
 	}
-	h := hash_bytes_64(key.str, key.len)
 	mut idx := u32(h) & m.mask
 	for {
 		s := m.slots[idx]
@@ -176,6 +175,14 @@ fn (m &UnmanagedStrU8Map) get(key string) u8 {
 		idx = (idx + 1) & m.mask
 	}
 	return 0
+}
+
+@[direct_array_access]
+fn (m &UnmanagedStrU8Map) get(key string) u8 {
+	if m.slots.len == 0 || key == '' {
+		return 0
+	}
+	return m.get_with_hash(key, hash_bytes_64(key.str, key.len))
 }
 
 @[direct_array_access]
@@ -593,35 +600,108 @@ fn vfs_shard_idx(path string) int {
 	return int(u32(hash_bytes_64(path.str, path.len)) & vfs_shard_mask)
 }
 
-@[direct_array_access; inline]
-fn split_parent_and_check_clean(norm string) (string, bool) {
+@[ignore_overflow; inline; noalloc]
+fn finalize_fnv64(h_in u64) u64 {
+	mut h := h_in
+	h ^= h >> 33
+	h *= u64(0xff51afd7ed558ccd)
+	h ^= h >> 33
+	return h | u64(1)
+}
+
+// split_parent_and_hash finds `parent` of `norm` (after `trim_trailing_sep_fast`), checks
+// cleanliness (`\` / `/./` / `/../`), and computes `(parent_hash, full_hash)` matching
+// `hash_bytes_64` bit-for-bit in a single forward pass.
+@[direct_array_access; ignore_overflow; inline]
+fn split_parent_and_hash(norm string) (string, bool, u64, u64) {
 	n := norm.len
 	if n == 0 || (n >= 2 && norm[1] == `:`) {
-		return '', false
+		return '', false, 0, hash_bytes_64(norm.str, n)
 	}
 	mut last_slash := -1
-	for i := 0; i < n; i++ {
-		c := norm[i]
-		if c == `\\` {
-			return '', false
-		}
+	mut has_special := false
+	mut k := n - 1
+	for k >= 0 {
+		c := norm[k]
 		if c == `/` {
-			last_slash = i
-			if i + 1 < n && norm[i + 1] == `.` {
-				if i + 2 == n || norm[i + 2] == `/` {
-					return '', false
+			last_slash = k
+			break
+		}
+		if c == `\\` || c == `.` {
+			has_special = true
+		}
+		k--
+	}
+	if last_slash < 0 {
+		return '', false, 0, hash_bytes_64(norm.str, n)
+	}
+	parent_len := if last_slash == 0 { 1 } else { last_slash }
+	parent := norm[..parent_len]
+	if parent == '' || parent == norm {
+		return '', false, 0, hash_bytes_64(norm.str, n)
+	}
+	mut h := u64(0xcbf29ce484222325)
+	mut i := 0
+	unsafe {
+		ptr := norm.str
+		for i + 8 <= parent_len {
+			w := u64(ptr[i]) | (u64(ptr[i + 1]) << 8) | (u64(ptr[i + 2]) << 16) | (u64(ptr[i + 3]) << 24) | (u64(ptr[i + 4]) << 32) | (u64(ptr[i + 5]) << 40) | (u64(ptr[i + 6]) << 48) | (u64(ptr[i + 7]) << 56)
+			if !has_special {
+				x_bs := w ^ u64(0x5c5c5c5c5c5c5c5c)
+				x_dot := w ^ u64(0x2e2e2e2e2e2e2e2e)
+				if (((x_bs - u64(0x0101010101010101)) & ~x_bs) | ((x_dot - u64(0x0101010101010101)) & ~x_dot)) & u64(0x8080808080808080) != 0 {
+					has_special = true
 				}
-				if norm[i + 2] == `.` && (i + 3 == n || norm[i + 3] == `/`) {
-					return '', false
+			}
+			h ^= w
+			h *= u64(0x9e3779b97f4a7c15)
+			h ^= h >> 29
+			i += 8
+		}
+		mut ph := h
+		mut pi := i
+		for pi < parent_len {
+			b := ptr[pi]
+			if b == `\\` || b == `.` {
+				has_special = true
+			}
+			ph ^= u64(b)
+			ph *= u64(0x100000001b3)
+			pi++
+		}
+		parent_hash := finalize_fnv64(ph)
+		for i + 8 <= n {
+			w := u64(ptr[i]) | (u64(ptr[i + 1]) << 8) | (u64(ptr[i + 2]) << 16) | (u64(ptr[i + 3]) << 24) | (u64(ptr[i + 4]) << 32) | (u64(ptr[i + 5]) << 40) | (u64(ptr[i + 6]) << 48) | (u64(ptr[i + 7]) << 56)
+			h ^= w
+			h *= u64(0x9e3779b97f4a7c15)
+			h ^= h >> 29
+			i += 8
+		}
+		for i < n {
+			h ^= u64(ptr[i])
+			h *= u64(0x100000001b3)
+			i++
+		}
+		full_hash := finalize_fnv64(h)
+		if !has_special {
+			return parent, true, parent_hash, full_hash
+		}
+		for j := 0; j < n; j++ {
+			c := norm[j]
+			if c == `\\` {
+				return '', false, parent_hash, full_hash
+			}
+			if c == `/` && j + 1 < n && norm[j + 1] == `.` {
+				if j + 2 == n || norm[j + 2] == `/` {
+					return '', false, parent_hash, full_hash
+				}
+				if norm[j + 2] == `.` && (j + 3 == n || norm[j + 3] == `/`) {
+					return '', false, parent_hash, full_hash
 				}
 			}
 		}
+		return parent, true, parent_hash, full_hash
 	}
-	if last_slash < 0 {
-		return '', false
-	}
-	parent := if last_slash == 0 { '/' } else { norm[..last_slash] }
-	return parent, parent != '' && parent != norm
 }
 
 @[inline; noalloc]
@@ -859,13 +939,13 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 }
 
 @[noinline]
-fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, want_dir bool) (bool, bool) {
+fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, parent_h u64, full_h u64, want_dir bool) (bool, bool) {
 	mut overflow := []u8{}
 	head_ptr, n1, scan_status := read_os_dir_raw_linux(parent, mut overflow)
 	self.shards[si].mu.lock()
-	mut prev := self.shards[si].kind_.get(norm)
+	mut prev := self.shards[si].kind_.get_with_hash(norm, full_h)
 	if prev == 0 {
-		ds2 := self.shards[si].dirs_scanned.get(parent)
+		ds2 := self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
 		if ds2 == 0 {
 			if scan_status == 1 {
 				if n1 > 0 && !isnil(head_ptr) {
@@ -876,7 +956,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 						self.shards[si])
 				}
 				self.shards[si].dirs_scanned.set(parent, 1)
-				prev = self.shards[si].kind_.get(norm)
+				prev = self.shards[si].kind_.get_with_hash(norm, full_h)
 				if prev == 0 {
 					self.shards[si].mu.unlock()
 					if !isnil(head_ptr) {
@@ -963,14 +1043,18 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 
 	mut parent := ''
 	mut can_dir_scan := false
+	mut parent_h := u64(0)
+	mut full_h := u64(0)
 	if self.is_os_fs {
-		parent, can_dir_scan = split_parent_and_check_clean(norm)
+		parent, can_dir_scan, parent_h, full_h = split_parent_and_hash(norm)
+	} else {
+		full_h = hash_bytes_64(norm.str, norm.len)
 	}
-	shard_key := if can_dir_scan { parent } else { norm }
-	si := vfs_shard_idx(shard_key)
+	shard_h := if can_dir_scan { parent_h } else { full_h }
+	si := int(u32(shard_h) & vfs_shard_mask)
 
 	self.shards[si].mu.rlock()
-	mut prev := self.shards[si].kind_.get(norm)
+	mut prev := self.shards[si].kind_.get_with_hash(norm, full_h)
 	if prev == vfs_kind_file {
 		self.shards[si].mu.runlock()
 		return !want_dir
@@ -989,7 +1073,7 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	}
 	mut ds := u8(0)
 	if can_dir_scan && prev == 0 {
-		ds = self.shards[si].dirs_scanned.get(parent)
+		ds = self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
 		if ds == 1 || ds == 2 {
 			self.shards[si].mu.runlock()
 			return false
@@ -998,7 +1082,7 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	self.shards[si].mu.runlock()
 
 	if can_dir_scan && prev == 0 {
-		handled, res := self.scan_and_lookup_kind(parent, norm, si, want_dir)
+		handled, res := self.scan_and_lookup_kind(parent, norm, si, parent_h, full_h, want_dir)
 		if handled {
 			return res
 		}
@@ -1150,12 +1234,16 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	norm := trim_trailing_sep_fast(path)
 	$if linux && !freestanding && !syscalls {
 		if c.is_os_fs && norm != '' {
-			parent, can_dir := split_parent_and_check_clean(norm)
+			parent, can_dir, parent_h, full_h := split_parent_and_hash(norm)
 			if can_dir {
-				psi := vfs_shard_idx(parent)
+				psi := int(u32(parent_h) & vfs_shard_mask)
 				c.shards[psi].mu.rlock()
-				pkind := c.shards[psi].kind_.get(norm)
-				pds := if pkind == 0 { c.shards[psi].dirs_scanned.get(parent) } else { u8(0) }
+				pkind := c.shards[psi].kind_.get_with_hash(norm, full_h)
+				pds := if pkind == 0 {
+					c.shards[psi].dirs_scanned.get_with_hash(parent, parent_h)
+				} else {
+					u8(0)
+				}
 				c.shards[psi].mu.runlock()
 				if pkind == vfs_kind_missing || pkind == vfs_kind_file
 					|| (pkind == 0 && (pds == 1 || pds == 2)) {

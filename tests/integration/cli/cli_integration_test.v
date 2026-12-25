@@ -986,3 +986,55 @@ fn test_cli_wave8_incremental_invalid_and_composite_unlisted() {
 	assert c_6307 == 2
 	assert out_6307.contains('index.ts(1,19): error TS6307:')
 }
+
+fn test_cli_wave18_sharded_vfs_paths_and_noemit_dts_cleanup() {
+	tmp := make_tmp_dir('wave18_vfs')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	sub_dir := fs.combine_paths(tmp, 'pkg.v1/src/nested/deeply/directory/segment')
+	nm_dir := fs.combine_paths(tmp, 'node_modules/.pnpm/dep@1.0.0/node_modules/dep')
+	os.mkdir_all(sub_dir) or { panic(err) }
+	os.mkdir_all(nm_dir) or { panic(err) }
+	os.symlink('.pnpm/dep@1.0.0/node_modules/dep', fs.combine_paths(tmp, 'node_modules/dep')) or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_dir, 'package.json'), '{"name":"dep","types":"index.d.ts"}') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(nm_dir, 'index.d.ts'), 'export interface Foo { a: string; }\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'pkg.v1/src/env.d.ts'), 'declare module "virtual-mod" { export const z: number; }\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(sub_dir, 'mod.ts'), 'import { Foo } from "dep";\nimport { z } from "virtual-mod";\nexport const v: Foo = { a: String(z) };\nexport const bad: number = v.a;\n') or {
+		panic(err)
+	}
+	os.write_file(fs.combine_paths(tmp, 'tsconfig.json'), '{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["pkg.v1/**/*"]
+}') or { panic(err) }
+
+	// Clean path + .pnpm dot-segment parent + ambient module .d.ts + --noEmit --skipLibCheck
+	c_def, out_def, _ := run_cli_mem(['kestrel', '-p', tmp, '--pretty', 'false'], tmp)
+	assert c_def == 2, 'unexpected code=${c_def} out=${out_def}'
+	assert out_def.contains('error TS2322:'), 'out=${out_def}'
+	assert out_def.contains('mod.ts(4,14): error TS2322:'), 'out=${out_def}'
+	assert !out_def.contains('TS2307'), 'out=${out_def}'
+
+	// Unclean path resolution (`./sub/../`) + --singleThreaded parity
+	unclean_file := '${tmp}/pkg.v1/src/nested/./deeply/../deeply/directory/segment/mod.ts'
+	c_sin, out_sin, _ := run_cli_mem(['kestrel', '--ignoreConfig', '--singleThreaded', '--noEmit',
+		'--skipLibCheck', '--pretty', 'false', fs.combine_paths(nm_dir, 'index.d.ts'),
+		fs.combine_paths(tmp, 'pkg.v1/src/env.d.ts'), unclean_file], tmp)
+	assert c_sin == 2, 'code=${c_sin} out=${out_sin}'
+	assert out_sin.contains('error TS2322:'), 'out=${out_sin}'
+}
