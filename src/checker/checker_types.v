@@ -4059,10 +4059,8 @@ fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 			}
 			match ta.literal_kind {
 				.string, .big_int {
-					sa := c.atom_text(mem.AtomId(ta.scalar0))
-					sb := c.atom_text(mem.AtomId(tb.scalar0))
-					if sa != sb {
-						return sa < sb
+					if ta.scalar0 != tb.scalar0 {
+						return c.atom_text(mem.AtomId(ta.scalar0)) < c.atom_text(mem.AtomId(tb.scalar0))
 					}
 				}
 				.number {
@@ -4706,6 +4704,9 @@ pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, a
 fn (mut c Checker) resolve_concrete_indexed_access(obj mem.TypeId, idx mem.TypeId, _acc AccessFlags) mem.TypeId {
 	if c.in_variance_probe {
 		c.variance_unmeasurable = true
+	}
+	if (c.store.flags(obj) & tf_never) != 0 {
+		return c.store.never_type
 	}
 	if (c.store.flags(idx) & tf_union) != 0 {
 		members := c.get_union_members(idx)
@@ -5404,6 +5405,38 @@ fn (mut c Checker) get_indexed_access_type_cached(obj mem.TypeId, idx mem.TypeId
 	return res
 }
 
+@[inline]
+fn inst_l1_get(slots &InstL1Slot, mask u64, key u64) u32 {
+	slot := unsafe { &slots[fast_mix64(key) & mask] }
+	if slot.k0 == key && slot.v0 != 0 {
+		return slot.v0
+	}
+	if slot.k1 == key && slot.v1 != 0 {
+		return slot.v1
+	}
+	return 0
+}
+
+@[inline]
+fn inst_l1_put(slots &InstL1Slot, mask u64, key u64, val u32) {
+	mut mslot := unsafe { &slots[fast_mix64(key) & mask] }
+	if mslot.k0 == key || mslot.v0 == 0 {
+		mslot.k0 = key
+		mslot.v0 = val
+	} else if mslot.k1 == key || mslot.v1 == 0 {
+		mslot.k1 = key
+		mslot.v1 = val
+	} else if (mslot.turn & 1) == 0 {
+		mslot.k0 = key
+		mslot.v0 = val
+		mslot.turn = 1
+	} else {
+		mslot.k1 = key
+		mslot.v1 = val
+		mslot.turn = 0
+	}
+}
+
 pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.TypeId {
 	if ty == mem.nil_type_id || mapper == nil_mapper_id {
 		return ty
@@ -5426,17 +5459,12 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 	}
 	ikey := (u64(ty) << 32) | u64(mapper)
 	if !isnil(c.inst_l1) {
-		l1_idx := fast_mix64(ikey) & c.inst_l1_mask
-		slot := unsafe { &c.inst_l1[l1_idx] }
-		if slot.key == ikey && slot.val != 0 {
-			return mem.TypeId(slot.val)
+		hit := inst_l1_get(c.inst_l1, c.inst_l1_mask, ikey)
+		if hit != 0 {
+			return mem.TypeId(hit)
 		}
 		if cached := c.instantiation_cache.get(ikey) {
-			unsafe {
-				mut mslot := &c.inst_l1[l1_idx]
-				mslot.key = ikey
-				mslot.val = u32(cached)
-			}
+			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(cached))
 			return cached
 		}
 		if (tv_bits & 1) == 0 && d0.kind in [.object, .union, .intersection, .tuple, .type_reference] {
@@ -5446,11 +5474,7 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 		}
 		if shared_cached := c.store.shared_inst_cache.get(ikey) {
 			c.instantiation_cache.set(ikey, mem.TypeId(shared_cached))
-			unsafe {
-				mut mslot := &c.inst_l1[l1_idx]
-				mslot.key = ikey
-				mslot.val = shared_cached
-			}
+			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, shared_cached)
 			return mem.TypeId(shared_cached)
 		}
 	} else {
@@ -5504,12 +5528,7 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 		}
 		c.instantiation_cache.set(ikey, final_res)
 		if !isnil(c.inst_l1) {
-			l1_idx := fast_mix64(ikey) & c.inst_l1_mask
-			unsafe {
-				mut mslot := &c.inst_l1[l1_idx]
-				mslot.key = ikey
-				mslot.val = u32(final_res)
-			}
+			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_res))
 		}
 	}
 	return final_res
@@ -6090,14 +6109,19 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 					ck_in := ck_e0.element_type
 					ext_in := ext_e0.element_type
 					if (c.store.flags(ext_in) & tf_never) != 0 {
-						mut ck_not_never := c.store.kind(ck_in) in [.type_reference, .interface,
-							.object, .literal, .intrinsic, .tuple]
+						if (c.store.flags(ck_in) & tf_never) != 0 {
+							return c.instantiate_type(d.type2, mapper)
+						}
+						mut ck_not_never := (c.store.flags(ck_in) & tf_never) == 0
+							&& c.store.kind(ck_in) in [.type_reference, .interface, .object, .literal,
+								.intrinsic, .tuple]
 						if !ck_not_never && (c.store.flags(ck_in) & tf_union) != 0 {
 							ck_ud := c.store.get(ck_in)
 							for ui in 0 .. ck_ud.scalar1 {
 								um := c.store.type_list_at(ck_ud.scalar0 + ui)
-								if c.store.kind(um) in [.type_reference, .interface, .object, .literal,
-									.intrinsic, .tuple] {
+								if (c.store.flags(um) & tf_never) == 0
+									&& c.store.kind(um) in [.type_reference, .interface, .object,
+										.literal, .intrinsic, .tuple] {
 									ck_not_never = true
 									break
 								}
@@ -6949,28 +6973,23 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	if sig_id == mem.nil_signature_id || mapper == nil_mapper_id {
 		return sig_id
 	}
+	sig0 := c.store.get_sig(sig_id)
+	if sig0.is_no_free_tv() {
+		return sig_id
+	}
 	skey := (u64(sig_id) << 32) | u64(mapper)
 	if !isnil(c.sig_inst_l1) {
-		sl1_idx := fast_mix64(skey) & c.sig_inst_l1_mask
-		slot := unsafe { &c.sig_inst_l1[sl1_idx] }
-		if slot.key == skey && slot.val != 0 {
-			return mem.SignatureId(slot.val)
+		shit := inst_l1_get(c.sig_inst_l1, c.sig_inst_l1_mask, skey)
+		if shit != 0 {
+			return mem.SignatureId(shit)
 		}
 		if cached := c.sig_inst_cache.get(skey) {
-			unsafe {
-				mut mslot := &c.sig_inst_l1[sl1_idx]
-				mslot.key = skey
-				mslot.val = u32(cached)
-			}
+			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(cached))
 			return cached
 		}
 		if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
 			c.sig_inst_cache.set(skey, mem.SignatureId(shared_cached))
-			unsafe {
-				mut mslot := &c.sig_inst_l1[sl1_idx]
-				mslot.key = skey
-				mslot.val = shared_cached
-			}
+			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, shared_cached)
 			return mem.SignatureId(shared_cached)
 		}
 	} else {
@@ -7008,7 +7027,6 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	c.instantiation_depth++
 	c.active_sig_insts.set(skey, sig_id)
 	c.active_sig_inst_ids.set(u64(sig_id), sig_reentry + 1)
-	sig0 := c.store.get_sig(sig_id)
 	if sig0.is_lazy_shell() {
 		base_sig := c.store.get_sig(sig0.target)
 		if sig0.type_params_len == 0 || sig0.type_params_start == base_sig.type_params_start {
@@ -7027,12 +7045,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 				}
 				c.sig_inst_cache.set(skey, composed)
 				if !isnil(c.sig_inst_l1) {
-					sl1_idx := fast_mix64(skey) & c.sig_inst_l1_mask
-					unsafe {
-						mut mslot := &c.sig_inst_l1[sl1_idx]
-						mslot.key = skey
-						mslot.val = u32(composed)
-					}
+					inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(composed))
 				}
 				return composed
 			}
@@ -7162,12 +7175,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		}
 		c.sig_inst_cache.set(skey, final_shell)
 		if !isnil(c.sig_inst_l1) {
-			sl1_idx := fast_mix64(skey) & c.sig_inst_l1_mask
-			unsafe {
-				mut mslot := &c.sig_inst_l1[sl1_idx]
-				mslot.key = skey
-				mslot.val = u32(final_shell)
-			}
+			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(final_shell))
 		}
 		return final_shell
 	}
@@ -7281,12 +7289,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 			c.store.shared_sig_inst_cache.insert_or_get(skey, u32(sig_id))
 		}
 		if !isnil(c.sig_inst_l1) {
-			sl1_idx := fast_mix64(skey) & c.sig_inst_l1_mask
-			unsafe {
-				mut mslot := &c.sig_inst_l1[sl1_idx]
-				mslot.key = skey
-				mslot.val = u32(sig_id)
-			}
+			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
 		} else {
 			c.sig_inst_cache.set(skey, sig_id)
 		}
@@ -7357,12 +7360,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	}
 	c.sig_inst_cache.set(skey, final_sig)
 	if !isnil(c.sig_inst_l1) {
-		sl1_idx := fast_mix64(skey) & c.sig_inst_l1_mask
-		unsafe {
-			mut mslot := &c.sig_inst_l1[sl1_idx]
-			mslot.key = skey
-			mslot.val = u32(final_sig)
-		}
+		inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(final_sig))
 	}
 	return final_sig
 }
@@ -7801,10 +7799,20 @@ fn (mut c Checker) apply_mapped_transform(ty mem.TypeId, add_opt bool, remove_op
 		}
 		props << np
 	}
+	mut out_indices := c.store.index_slice(rm.indices_start, rm.indices_len)
+	if add_opt && out_indices.len > 0 && c.strict_null_checks() {
+		for ii in 0 .. out_indices.len {
+			out_indices[ii].value_type = c.get_optional_type(out_indices[ii].value_type,
+				true)
+		}
+	}
 	res_mt := c.create_anonymous_object_type(props, empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
-		c.store.index_slice(rm.indices_start, rm.indices_len), of_anonymous)
+		out_indices, of_anonymous)
 	unsafe {
 		props.free()
+		if out_indices.len > 0 {
+			out_indices.free()
+		}
 	}
 	return res_mt
 }
@@ -8452,7 +8460,23 @@ fn (mut c Checker) object_could_contain_free_type_vars(ty mem.TypeId) bool {
 	v := u8(if res { 2 } else { 1 })
 	if res || (d.kind != .interface && d.kind != .object) || c.store.get_members(ty) != none {
 		c.object_free_tp_cache.set(u64(ty), v)
-		c.store.set_tp_var_bits(ty, if res { u8(3) } else { u8(1) })
+		mut bits_out := if res { u8(3) } else { u8(1) }
+		if !res && d.kind == .type_reference {
+			if d.type0 != mem.nil_type_id && (c.store.get(d.type0).object_flags & of_alias_target) == 0 {
+				c.store.set_tp_var_bits(d.type0, 1)
+			}
+			mut all_no_any := true
+			for ai in 0 .. d.scalar1 {
+				if (c.store.known_tp_var_mask(c.store.type_list_at(d.scalar0 + ai)) & 4) == 0 {
+					all_no_any = false
+					break
+				}
+			}
+			if all_no_any {
+				bits_out = 5
+			}
+		}
+		c.store.set_tp_var_bits(ty, bits_out)
 	}
 	return res
 }

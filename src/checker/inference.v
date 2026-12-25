@@ -7,16 +7,17 @@ import mem
 
 pub struct InferenceInfo {
 pub mut:
-	type_parameter    mem.TypeId
-	candidates        []mem.TypeId
-	contra_candidates []mem.TypeId
-	inferred_type     mem.TypeId
-	is_fixed          bool
-	is_const          bool
-	keep_literals     bool
-	has_constraint    bool
-	constraint        mem.TypeId
-	default_type      mem.TypeId
+	type_parameter      mem.TypeId
+	candidates          []mem.TypeId
+	contra_candidates   []mem.TypeId
+	fallback_candidates []mem.TypeId
+	inferred_type       mem.TypeId
+	is_fixed            bool
+	is_const            bool
+	keep_literals       bool
+	has_constraint      bool
+	constraint          mem.TypeId
+	default_type        mem.TypeId
 }
 
 pub struct InferenceContext {
@@ -42,6 +43,7 @@ pub fn (mut ctx InferenceContext) free() {
 		for mut inf in ctx.inferences {
 			inf.candidates.free()
 			inf.contra_candidates.free()
+			inf.fallback_candidates.free()
 		}
 		ctx.inferences.free()
 	}
@@ -99,6 +101,7 @@ fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) Inference
 				unsafe {
 					ctx.inferences[i].candidates.len = 0
 					ctx.inferences[i].contra_candidates.len = 0
+					ctx.inferences[i].fallback_candidates.len = 0
 				}
 				ctx.inferences[i].type_parameter = tp
 				ctx.inferences[i].inferred_type = mem.nil_type_id
@@ -122,6 +125,7 @@ fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) Inference
 			unsafe {
 				ctx.inferences[j].candidates.free()
 				ctx.inferences[j].contra_candidates.free()
+				ctx.inferences[j].fallback_candidates.free()
 			}
 		}
 		unsafe {
@@ -706,6 +710,14 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 					c.infer_types(mut ctx, rem_ty, tm, contravariant, depth + 1)
 				}
 			}
+		} else if tp_targets.len > 0 && !contravariant {
+			for tp in tp_targets {
+				idx := ctx.find_param_index(tp)
+				if idx >= 0 && !ctx.inferences[idx].is_fixed
+					&& source !in ctx.inferences[idx].fallback_candidates {
+					ctx.inferences[idx].fallback_candidates << source
+				}
+			}
 		}
 		unsafe {
 			non_tp_targets.free()
@@ -827,6 +839,15 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 					return
 				}
 				if matched_non_tp && s_tp_n > 0 {
+					if !contravariant {
+						for ti_k in 0 .. s_tp_n {
+							idx := ctx.find_param_index(s_tps[ti_k])
+							if idx >= 0 && !ctx.inferences[idx].is_fixed
+								&& source !in ctx.inferences[idx].fallback_candidates {
+								ctx.inferences[idx].fallback_candidates << source
+							}
+						}
+					}
 					return
 				}
 			}
@@ -915,6 +936,15 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				return
 			}
 			if matched_non_tp && tp_targets.len > 0 {
+				if !contravariant {
+					for tp in tp_targets {
+						idx := ctx.find_param_index(tp)
+						if idx >= 0 && !ctx.inferences[idx].is_fixed
+							&& source !in ctx.inferences[idx].fallback_candidates {
+							ctx.inferences[idx].fallback_candidates << source
+						}
+					}
+				}
 				unsafe {
 					tp_targets.free()
 					other_targets.free()
@@ -1626,6 +1656,35 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 	if info.contra_candidates.len > 0 {
 		return c.get_intersection_type(info.contra_candidates)
 	}
+	if info.fallback_candidates.len > 0 {
+		keep_lit_fb := info.is_const || info.keep_literals
+			|| c.constraint_preserves_literals(info.constraint)
+		if info.fallback_candidates.len == 1 {
+			c0 := info.fallback_candidates[0]
+			return if keep_lit_fb {
+				c.store.get_regular_type_of_literal_type(c0)
+			} else {
+				c.get_widened_type(c0)
+			}
+		}
+		mut cands := []mem.TypeId{cap: info.fallback_candidates.len}
+		for cand in info.fallback_candidates {
+			if keep_lit_fb {
+				cands << c.store.get_regular_type_of_literal_type(cand)
+			} else {
+				cands << c.get_widened_type(cand)
+			}
+		}
+		res_fb := if c.infer_depth >= 8 {
+			cands[0]
+		} else {
+			c.get_best_common_type(cands)
+		}
+		unsafe {
+			cands.free()
+		}
+		return res_fb
+	}
 	if info.default_type != mem.nil_type_id {
 		return c.instantiate_type_with_inferences(info.default_type, ctx)
 	}
@@ -1681,10 +1740,12 @@ fn (mut c Checker) create_pass2_fixing_mapper(type_params []mem.TypeId, mut ctx 
 	if type_params.len <= 8 {
 		mut s_vals := [8]mem.TypeId{}
 		for idx in 0 .. type_params.len {
-			if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0 {
+			if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0
+				|| ctx.inferences[idx].fallback_candidates.len > 0 {
 				s_vals[idx] = c.get_inferred_type_at(mut ctx, idx)
 			} else if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
-				|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
+				|| ret_ctx.inferences[idx].contra_candidates.len > 0
+				|| ret_ctx.inferences[idx].fallback_candidates.len > 0) {
 				s_vals[idx] = c.get_inferred_type_at(mut ret_ctx, idx)
 			} else {
 				s_vals[idx] = type_params[idx]
@@ -1694,10 +1755,12 @@ fn (mut c Checker) create_pass2_fixing_mapper(type_params []mem.TypeId, mut ctx 
 	}
 	mut vals := []mem.TypeId{cap: type_params.len}
 	for idx in 0 .. type_params.len {
-		if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0 {
+		if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0
+			|| ctx.inferences[idx].fallback_candidates.len > 0 {
 			vals << c.get_inferred_type_at(mut ctx, idx)
 		} else if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
-			|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
+			|| ret_ctx.inferences[idx].contra_candidates.len > 0
+			|| ret_ctx.inferences[idx].fallback_candidates.len > 0) {
 			vals << c.get_inferred_type_at(mut ret_ctx, idx)
 		} else {
 			vals << type_params[idx]
@@ -2568,12 +2631,12 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				} else if c.sf.kind(binder.skip_parentheses(c.sf, arg)) == .array_literal_expression
 					&& (c.param_prefers_literal_inference(p_ty, type_params)
 						|| c.param_prefers_tuple_inference(p_ty, type_params)
-						|| c.param_prefers_nested_tuple_elements(p_ty)) {
+						|| c.param_prefers_nested_tuple_elements(p_ty, type_params)) {
 					pref_lit := c.param_prefers_literal_inference(p_ty, type_params)
 					if c.param_prefers_tuple_inference(p_ty, type_params) {
 						c.check_array_literal_as_tuple(binder.skip_parentheses(c.sf, arg),
 							pref_lit)
-					} else if c.param_prefers_nested_tuple_elements(p_ty) {
+					} else if c.param_prefers_nested_tuple_elements(p_ty, type_params) {
 						c.check_array_literal_of_tuples(binder.skip_parentheses(c.sf, arg),
 							pref_lit)
 					} else {
@@ -2641,7 +2704,13 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 							}
 						}
 					}
-					c.check_expression_for_call(arg, ctx_p1, report_errors)
+					raw_a := c.check_expression_for_call(arg, ctx_p1, report_errors)
+					if ctx_p1 == mem.nil_type_id && (c.store.flags(raw_a) & tf_literal) != 0
+						&& c.is_literal_of_contextual_type(raw_a, p_ty) {
+						c.store.get_regular_type_of_literal_type(raw_a)
+					} else {
+						raw_a
+					}
 				}
 				pass1_args[i] = arg_ty
 				if c.is_callable_param_type(p_ty) && c.ctx_has_type_param(mut ctx, p_ty)
@@ -2700,7 +2769,8 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			if ctx_ret != mem.nil_type_id && raw_sig_ret != mem.nil_type_id && !has_ret_ctx {
 				mut missing_cands := false
 				for info in ctx.inferences {
-					if info.candidates.len == 0 && info.contra_candidates.len == 0 {
+					if info.candidates.len == 0 && info.contra_candidates.len == 0
+						&& info.fallback_candidates.len == 0 {
 						missing_cands = true
 						break
 					}
@@ -2737,8 +2807,10 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 			for idx in 0 .. ctx.inferences.len {
 				if ctx.inferences[idx].candidates.len == 0
 					&& ctx.inferences[idx].contra_candidates.len == 0
+					&& ctx.inferences[idx].fallback_candidates.len == 0
 					&& !(has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
-						|| ret_ctx.inferences[idx].contra_candidates.len > 0)) {
+						|| ret_ctx.inferences[idx].contra_candidates.len > 0
+						|| ret_ctx.inferences[idx].fallback_candidates.len > 0)) {
 					pass2_has_uninferred = true
 					break
 				}
@@ -2784,7 +2856,26 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 						return sig_id, raw_sig_ret, false
 					}
 				}
-				suppress_p2 := !report_errors || pass2_has_uninferred
+				mut has_nullable_p1_cand := false
+				if report_errors && !pass2_has_uninferred && is_fn_arg2
+					&& c.ctx_has_type_param(mut ctx, p_ty) {
+					for inf in ctx.inferences {
+						if !inf.is_fixed && inf.candidates.len > 0 {
+							mut all_nullish := true
+							for ccand in inf.candidates {
+								if (c.store.flags(ccand) & (tf_nullable | tf_void)) == 0 {
+									all_nullish = false
+									break
+								}
+							}
+							if all_nullish {
+								has_nullable_p1_cand = true
+								break
+							}
+						}
+					}
+				}
+				suppress_p2 := !report_errors || pass2_has_uninferred || has_nullable_p1_cand
 				p2_prev_hit := c.suppressed_diag_hit
 				if suppress_p2 {
 					c.suppressed_diag_hit = false
@@ -2824,7 +2915,8 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				}
 				mut had_empty := false
 				for info in ctx.inferences {
-					if info.candidates.len == 0 && info.contra_candidates.len == 0 {
+					if info.candidates.len == 0 && info.contra_candidates.len == 0
+						&& info.fallback_candidates.len == 0 {
 						had_empty = true
 						break
 					}
@@ -2856,6 +2948,9 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 						&& ctx.inferences[idx].contra_candidates.len == 0 {
 						ctx.inferences[idx].candidates << ret_ctx.inferences[idx].candidates
 						ctx.inferences[idx].contra_candidates << ret_ctx.inferences[idx].contra_candidates
+						if ctx.inferences[idx].fallback_candidates.len == 0 {
+							ctx.inferences[idx].fallback_candidates << ret_ctx.inferences[idx].fallback_candidates
+						}
 					}
 				}
 				c.release_inference_context(mut ret_ctx)
@@ -3255,11 +3350,11 @@ fn (mut c Checker) param_prefers_literal_inference_depth(p_ty mem.TypeId, type_p
 	return false
 }
 
-fn (c &Checker) param_prefers_nested_tuple_elements(p_ty mem.TypeId) bool {
-	return c.param_prefers_nested_tuple_elements_depth(p_ty, 0)
+fn (mut c Checker) param_prefers_nested_tuple_elements(p_ty mem.TypeId, type_params []mem.TypeId) bool {
+	return c.param_prefers_nested_tuple_elements_depth(p_ty, type_params, 0)
 }
 
-fn (c &Checker) param_prefers_nested_tuple_elements_depth(p_ty mem.TypeId, depth int) bool {
+fn (mut c Checker) param_prefers_nested_tuple_elements_depth(p_ty mem.TypeId, type_params []mem.TypeId, depth int) bool {
 	if p_ty == mem.nil_type_id || depth > 4 {
 		return false
 	}
@@ -3271,7 +3366,7 @@ fn (c &Checker) param_prefers_nested_tuple_elements_depth(p_ty mem.TypeId, depth
 			if (c.store.flags(m) & (tf_undefined | tf_null | tf_void | tf_never)) != 0 {
 				continue
 			}
-			if c.param_prefers_nested_tuple_elements_depth(m, depth + 1) {
+			if c.param_prefers_nested_tuple_elements_depth(m, type_params, depth + 1) {
 				return true
 			}
 		}
@@ -3282,11 +3377,24 @@ fn (c &Checker) param_prefers_nested_tuple_elements_depth(p_ty mem.TypeId, depth
 		if c.store.kind(elem) == .tuple {
 			return true
 		}
+		if c.store.kind(elem) == .type_parameter && elem in type_params {
+			con := c.get_base_constraint_of_type(elem)
+			if con != mem.nil_type_id && con != elem && c.type_has_tuple_constraint(con, 0) {
+				return true
+			}
+		}
 		if (c.store.flags(elem) & tf_union) != 0 {
 			ed2 := c.store.get(elem)
 			for j in 0 .. ed2.scalar1 {
-				if c.store.kind(c.store.type_list_at(ed2.scalar0 + j)) == .tuple {
+				em := c.store.type_list_at(ed2.scalar0 + j)
+				if c.store.kind(em) == .tuple {
 					return true
+				}
+				if c.store.kind(em) == .type_parameter && em in type_params {
+					con := c.get_base_constraint_of_type(em)
+					if con != mem.nil_type_id && con != em && c.type_has_tuple_constraint(con, 0) {
+						return true
+					}
 				}
 			}
 		}

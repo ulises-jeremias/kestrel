@@ -185,8 +185,11 @@ struct AtomInternCacheEntry {
 
 pub struct InstL1Slot {
 pub mut:
-	key u64
-	val u32
+	k0   u64
+	k1   u64
+	v0   u32
+	v1   u32
+	turn u8
 }
 
 struct TagMemoEntry {
@@ -572,8 +575,8 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		}
 	}
 	use_l1 := mode == .fast && !alone && eff_store.shared
-	inst_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](16384) } else { unsafe { nil } }
-	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](4096) } else { unsafe { nil } }
+	inst_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](8192) } else { unsafe { nil } }
+	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](2048) } else { unsafe { nil } }
 	mut atoms := unsafe { env.atoms }
 	return &Checker{
 		worker_id:           worker_id
@@ -585,9 +588,9 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		rules:               new_shared_rules(mode, alone)
 		shared_sym_types:    unsafe { shared_syms }
 		inst_l1:             inst_l1_ptr
-		inst_l1_mask:        if use_l1 { u64(16383) } else { 0 }
+		inst_l1_mask:        if use_l1 { u64(8191) } else { 0 }
 		sig_inst_l1:         sig_l1_ptr
-		sig_inst_l1_mask:    if use_l1 { u64(4095) } else { 0 }
+		sig_inst_l1_mask:    if use_l1 { u64(2047) } else { 0 }
 		jsx_atom:            if !isnil(atoms) { atoms.intern('JSX') } else { mem.empty_atom_id }
 		export_eq_atom:      if !isnil(atoms) { atoms.intern('export=') } else { mem.empty_atom_id }
 		global_this_atom:    if !isnil(atoms) {

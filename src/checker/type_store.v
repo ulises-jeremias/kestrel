@@ -1092,39 +1092,149 @@ pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?Prope
 	return none
 }
 
-@[direct_array_access; inline]
-pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
-	if rm.props_len == 0 || atom == mem.empty_atom_id {
-		return none
+@[direct_array_access]
+fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
+	packed := if st.shared { stdatomic.load_u64(&rm.prop_map_packed) } else { rm.prop_map_packed }
+	if packed != 0 || rm.props_len < 48 {
+		return packed
 	}
-	if rm.prop_map_mask != 0 {
-		buf := st.prop_map_bufs.get(rm.prop_map_start).ptr
-		cap := rm.prop_map_mask + 1
-		entries := unsafe { &u32(buf + int(cap + 16)) }
-		h := mem.hash_u64(u64(atom))
+	mut st_mut := unsafe { st }
+	mut rm_mut := unsafe { &ResolvedMembers(rm) }
+	props_len := int(rm.props_len)
+	p_st := rm.props_start
+	props_ptr := st.props.view_ptr(p_st, rm.props_len)
+	mut cap := u32(16)
+	target := (props_len * 8) / 7 + 1
+	for int(cap) < target {
+		cap <<= 1
+	}
+	pm_mask := cap - 1
+	buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
+	if cap <= 256 {
+		n_u64 := int((cap + 16) >> 3)
+		wptr := unsafe { &u64(buf) }
+		for wi in 0 .. n_u64 {
+			unsafe {
+				wptr[wi] = u64(0xffff_ffff_ffff_ffff)
+			}
+		}
+	} else {
+		unsafe {
+			C.memset(buf, 0xff, uint(cap + 16))
+		}
+	}
+	entries := unsafe { &u32(buf + int(cap + 16)) }
+	splat_empty := mem.splat_u8x16_fast(0xff)
+	for i in 0 .. props_len {
+		pa := if !isnil(props_ptr) {
+			unsafe { props_ptr[i] }.name_atom
+		} else {
+			st.props.get(p_st + u32(i)).name_atom
+		}
+		if pa == mem.empty_atom_id {
+			continue
+		}
+		h := mem.hash_u64(u64(pa))
 		h2 := u8(h & 0x7f)
 		splat_h2 := mem.splat_u8x16_fast(h2)
-		splat_empty := mem.splat_u8x16_fast(0xff)
-		mut pos := u32(h >> 7) & rm.prop_map_mask
+		mut pos := u32(h >> 7) & pm_mask
 		mut step := u32(0)
+		mut dup := false
 		for {
 			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
 			mut eq_mask := grp.eq(splat_h2).bitmask()
 			for eq_mask != 0 {
 				bit := mbits.trailing_zeros_16(eq_mask)
-				idx := (pos + u32(bit)) & rm.prop_map_mask
+				idx := (pos + u32(bit)) & pm_mask
 				entry := unsafe { entries[idx] }
-				prop := *st.props.get(entry)
-				if prop.name_atom == atom {
-					return prop
+				ea := if !isnil(props_ptr) {
+					unsafe { props_ptr[entry - p_st] }.name_atom
+				} else {
+					st.props.get(entry).name_atom
+				}
+				if ea == pa {
+					dup = true
+					break
 				}
 				eq_mask &= eq_mask - 1
 			}
-			if grp.eq(splat_empty).bitmask() != 0 {
-				return none
+			if dup {
+				break
+			}
+			emp := grp.eq(splat_empty).bitmask()
+			if emp != 0 {
+				bit := mbits.trailing_zeros_16(emp)
+				target_idx := (pos + u32(bit)) & pm_mask
+				unsafe {
+					buf[target_idx] = h2
+					if target_idx < 16 {
+						buf[cap + target_idx] = h2
+					}
+					entries[target_idx] = p_st + u32(i)
+				}
+				break
 			}
 			step += 16
-			pos = (pos + step) & rm.prop_map_mask
+			pos = (pos + step) & pm_mask
+		}
+	}
+	pm_start := st_mut.prop_map_bufs.alloc_one(PropMapBuf{
+		ptr: buf
+	})
+	new_packed := (u64(pm_mask) << 32) | u64(pm_start)
+	if st.shared {
+		if stdatomic.compare_and_swap_u64(&rm_mut.prop_map_packed, 0, new_packed) {
+			return new_packed
+		}
+		mut pb := unsafe { st_mut.prop_map_bufs.get(pm_start) }
+		unsafe {
+			pb.ptr = nil
+		}
+		mem.free_noscan(buf)
+		return stdatomic.load_u64(&rm.prop_map_packed)
+	}
+	rm_mut.prop_map_packed = new_packed
+	return new_packed
+}
+
+@[direct_array_access; inline]
+pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
+	if rm.props_len == 0 || atom == mem.empty_atom_id {
+		return none
+	}
+	if rm.props_len >= 48 {
+		packed := st.ensure_prop_map_packed(rm)
+		pm_mask := u32(packed >> 32)
+		if pm_mask != 0 {
+			pm_start := u32(packed)
+			buf := st.prop_map_bufs.get(pm_start).ptr
+			cap := pm_mask + 1
+			entries := unsafe { &u32(buf + int(cap + 16)) }
+			h := mem.hash_u64(u64(atom))
+			h2 := u8(h & 0x7f)
+			splat_h2 := mem.splat_u8x16_fast(h2)
+			splat_empty := mem.splat_u8x16_fast(0xff)
+			mut pos := u32(h >> 7) & pm_mask
+			mut step := u32(0)
+			for {
+				grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+				mut eq_mask := grp.eq(splat_h2).bitmask()
+				for eq_mask != 0 {
+					bit := mbits.trailing_zeros_16(eq_mask)
+					idx := (pos + u32(bit)) & pm_mask
+					entry := unsafe { entries[idx] }
+					prop := *st.props.get(entry)
+					if prop.name_atom == atom {
+						return prop
+					}
+					eq_mask &= eq_mask - 1
+				}
+				if grp.eq(splat_empty).bitmask() != 0 {
+					return none
+				}
+				step += 16
+				pos = (pos + step) & pm_mask
+			}
 		}
 	}
 	return st.find_property(rm.props_start, rm.props_len, atom)
@@ -1135,33 +1245,38 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
 		return -1
 	}
-	if rm.prop_map_mask != 0 {
-		buf := st.prop_map_bufs.get(rm.prop_map_start).ptr
-		cap := rm.prop_map_mask + 1
-		entries := unsafe { &u32(buf + int(cap + 16)) }
-		h := mem.hash_u64(u64(atom))
-		h2 := u8(h & 0x7f)
-		splat_h2 := mem.splat_u8x16_fast(h2)
-		splat_empty := mem.splat_u8x16_fast(0xff)
-		mut pos := u32(h >> 7) & rm.prop_map_mask
-		mut step := u32(0)
-		for {
-			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
-			mut eq_mask := grp.eq(splat_h2).bitmask()
-			for eq_mask != 0 {
-				bit := mbits.trailing_zeros_16(eq_mask)
-				idx := (pos + u32(bit)) & rm.prop_map_mask
-				entry := unsafe { entries[idx] }
-				if st.props.get(entry).name_atom == atom {
-					return int(entry - rm.props_start)
+	if rm.props_len >= 48 {
+		packed := st.ensure_prop_map_packed(rm)
+		pm_mask := u32(packed >> 32)
+		if pm_mask != 0 {
+			pm_start := u32(packed)
+			buf := st.prop_map_bufs.get(pm_start).ptr
+			cap := pm_mask + 1
+			entries := unsafe { &u32(buf + int(cap + 16)) }
+			h := mem.hash_u64(u64(atom))
+			h2 := u8(h & 0x7f)
+			splat_h2 := mem.splat_u8x16_fast(h2)
+			splat_empty := mem.splat_u8x16_fast(0xff)
+			mut pos := u32(h >> 7) & pm_mask
+			mut step := u32(0)
+			for {
+				grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+				mut eq_mask := grp.eq(splat_h2).bitmask()
+				for eq_mask != 0 {
+					bit := mbits.trailing_zeros_16(eq_mask)
+					idx := (pos + u32(bit)) & pm_mask
+					entry := unsafe { entries[idx] }
+					if st.props.get(entry).name_atom == atom {
+						return int(entry - rm.props_start)
+					}
+					eq_mask &= eq_mask - 1
 				}
-				eq_mask &= eq_mask - 1
+				if grp.eq(splat_empty).bitmask() != 0 {
+					return -1
+				}
+				step += 16
+				pos = (pos + step) & pm_mask
 			}
-			if grp.eq(splat_empty).bitmask() != 0 {
-				return -1
-			}
-			step += 16
-			pos = (pos + step) & rm.prop_map_mask
 		}
 	}
 	p_base := st.props.view_ptr(rm.props_start, rm.props_len)
@@ -1918,84 +2033,6 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 			break
 		}
 	}
-	mut pm_start := u32(0)
-	mut pm_mask := u32(0)
-	mut pm_buf := unsafe { &u8(nil) }
-	if props_len >= 48 {
-		mut cap := u32(16)
-		target := (props_len * 8) / 7 + 1
-		for int(cap) < target {
-			cap <<= 1
-		}
-		pm_mask = cap - 1
-		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
-		pm_buf = buf
-		if cap <= 256 {
-			n_u64 := int((cap + 16) >> 3)
-			wptr := unsafe { &u64(buf) }
-			for wi in 0 .. n_u64 {
-				unsafe {
-					wptr[wi] = u64(0xffff_ffff_ffff_ffff)
-				}
-			}
-		} else {
-			unsafe {
-				C.memset(buf, 0xff, uint(cap + 16))
-			}
-		}
-		entries := unsafe { &u32(buf + int(cap + 16)) }
-		splat_empty := mem.splat_u8x16_fast(0xff)
-		for i in 0 .. props_len {
-			pa := unsafe { props_ptr[i] }.name_atom
-			if pa == mem.empty_atom_id {
-				continue
-			}
-			h := mem.hash_u64(u64(pa))
-			h2 := u8(h & 0x7f)
-			splat_h2 := mem.splat_u8x16_fast(h2)
-			mut pos := u32(h >> 7) & pm_mask
-			mut step := u32(0)
-			mut dup := false
-			mut inserted := false
-			for {
-				grp := mem.load_u8x16_ptr(unsafe { buf + pos })
-				mut eq_mask := grp.eq(splat_h2).bitmask()
-				for eq_mask != 0 {
-					bit := mbits.trailing_zeros_16(eq_mask)
-					idx := (pos + u32(bit)) & pm_mask
-					entry := unsafe { entries[idx] }
-					if unsafe { props_ptr[entry - p_st] }.name_atom == pa {
-						dup = true
-						break
-					}
-					eq_mask &= eq_mask - 1
-				}
-				if dup {
-					break
-				}
-				emp := grp.eq(splat_empty).bitmask()
-				if emp != 0 {
-					bit := mbits.trailing_zeros_16(emp)
-					target_idx := (pos + u32(bit)) & pm_mask
-					unsafe {
-						buf[target_idx] = h2
-						if target_idx < 16 {
-							buf[cap + target_idx] = h2
-						}
-						entries[target_idx] = p_st + u32(i)
-					}
-					inserted = true
-					break
-				}
-				step += 16
-				pos = (pos + step) & pm_mask
-			}
-			_ = inserted
-		}
-		pm_start = st.prop_map_bufs.alloc_one(PropMapBuf{
-			ptr: buf
-		})
-	}
 	mut rm := ResolvedMembers{
 		props_start:       p_st
 		props_len:         p_ln
@@ -2006,8 +2043,6 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 		indices_start:     ix_st
 		indices_len:       ix_ln
 		has_required_prop: has_req
-		prop_map_start:    pm_start
-		prop_map_mask:     pm_mask
 	}
 	for i in 0 .. idx_len {
 		ix := unsafe { idx_ptr[i] }
@@ -2042,13 +2077,6 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	mid := st.members.alloc_one(rm)
 	winner := st.set_members_id_if_empty(id, mid)
-	if winner != mid && !isnil(pm_buf) {
-		mut pb := unsafe { st.prop_map_bufs.get(pm_start) }
-		unsafe {
-			pb.ptr = nil
-		}
-		mem.free_noscan(pm_buf)
-	}
 	return st.members.get(winner)
 }
 
@@ -2380,7 +2408,41 @@ pub fn (mut st TypeStore) alloc_raw_type(td TypeData) mem.TypeId {
 	return mem.TypeId(st.types.alloc_one(td))
 }
 
-pub fn (mut st TypeStore) alloc_signature(sig SignatureData) mem.SignatureId {
+@[inline]
+fn (st &TypeStore) is_sig_concrete_type(m mem.TypeId) bool {
+	if m == mem.nil_type_id {
+		return true
+	}
+	if m == st.resolving_type || m == st.error_type || m == st.wildcard_type || m == st.auto_type {
+		return false
+	}
+	f := st.flags(m)
+	if (f & (tf_string | tf_number | tf_boolean | tf_void | tf_undefined | tf_null | tf_never | tf_unknown | tf_big_int | tf_es_symbol | tf_any | tf_literal | tf_unique_es_symbol)) != 0 {
+		return true
+	}
+	return (st.get_tp_var_bits(m) & 5) == 5 && st.kind(m) != .interface
+}
+
+@[inline]
+fn (st &TypeStore) stamp_sig_no_free_tv(mut sig SignatureData, has_pred bool, pred TypePredicate) {
+	if sig.type_params_len == 0 && sig.resolved_ret_type != mem.nil_type_id
+		&& (sig.sig_bits & sig_bit_lazy_shell) == 0
+		&& st.is_sig_concrete_type(sig.resolved_ret_type)
+		&& st.is_sig_concrete_type(sig.this_param_type)
+		&& (!has_pred || st.is_sig_concrete_type(pred.target_type))
+		&& sig.params_len <= 8 {
+		for i in 0 .. sig.params_len {
+			if !st.is_sig_concrete_type(st.sig_param_at(sig.params_start + i).param_type) {
+				return
+			}
+		}
+		sig.sig_bits |= sig_bit_no_free_tv
+	}
+}
+
+pub fn (mut st TypeStore) alloc_signature(sig_in SignatureData) mem.SignatureId {
+	mut sig := sig_in
+	st.stamp_sig_no_free_tv(mut sig, false, TypePredicate{})
 	return mem.SignatureId(st.signatures.alloc_one(sig))
 }
 
@@ -2389,6 +2451,7 @@ pub fn (mut st TypeStore) alloc_signature_with_pred(sig_in SignatureData, has_pr
 	if has_pred {
 		sig.sig_bits |= sig_bit_has_predicate
 	}
+	st.stamp_sig_no_free_tv(mut sig, has_pred, pred)
 	sid := mem.SignatureId(st.signatures.alloc_one(sig))
 	if has_pred {
 		pid := st.sig_predicates.alloc_one(pred)
@@ -2699,6 +2762,9 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 		return nil_mapper_id
 	}
 	eff_tgt := if tgt != mem.nil_type_id { tgt } else { st.any_type }
+	if src == eff_tgt {
+		return nil_mapper_id
+	}
 	key := (u64(src) << 32) | u64(eff_tgt)
 	if st.shared {
 		if !isnil(st.fast_simple_mapper) {
@@ -2742,6 +2808,9 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 	}
 	if sources.len == 1 {
 		tgt := if targets.len > 0 { targets[0] } else { st.any_type }
+		if sources[0] == tgt {
+			return nil_mapper_id
+		}
 		key := (u64(sources[0]) << 32) | u64(tgt)
 		if st.shared {
 			if !isnil(st.fast_simple_mapper) {
@@ -2780,11 +2849,18 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 	}
 	n := if sources.len < targets.len { sources.len } else { targets.len }
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(n)
+	mut all_eq := true
 	for i in 0 .. n {
+		if sources[i] != targets[i] {
+			all_eq = false
+		}
 		h ^= u64(sources[i]) + 0x9e37_79b9_7f4a_7c15 + (h << 6) + (h >> 2)
 		h *= u64(0xbf58_476d_1ce4_e5b9)
 		h ^= u64(targets[i]) + 0x9e37_79b9_7f4a_7c15 + (h << 6) + (h >> 2)
 		h *= u64(0x94d0_49bb_1331_11eb)
+	}
+	if all_eq {
+		return nil_mapper_id
 	}
 	h ^= h >> 31
 	if st.shared {

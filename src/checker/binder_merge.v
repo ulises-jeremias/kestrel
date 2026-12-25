@@ -792,16 +792,20 @@ fn (mut env ProgramEnv) merge_all_files() {
 				mut next_f := u64(0)
 				n_workers := if env.local_to_global_cap >= 120_000 && n_files >= 512 {
 					8
-				} else if env.local_to_global_cap >= 45_000 {
+				} else if env.local_to_global_cap >= 45_000 && n_files >= 256 {
+					6
+				} else if env.local_to_global_cap >= 30_000 {
 					4
 				} else {
 					2
 				}
-				mut ths := []thread{cap: n_workers}
-				for _ in 0 .. n_workers {
+				mut ths := []thread{cap: n_workers - 1}
+				for _ in 0 .. n_workers - 1 {
 					ths << spawn env.merge_symbols_worker(&next_f, file_decl_start,
 						file_edge_start, file_m_start, file_e_start, mem_kvs, exp_kvs)
 				}
+				env.merge_symbols_worker(&next_f, file_decl_start, file_edge_start,
+					file_m_start, file_e_start, mem_kvs, exp_kvs)
 				for th in ths {
 					th.wait()
 				}
@@ -809,16 +813,6 @@ fn (mut env ProgramEnv) merge_all_files() {
 				mut next_f := u64(0)
 				env.merge_symbols_worker(&next_f, file_decl_start, file_edge_start,
 					file_m_start, file_e_start, mem_kvs, exp_kvs)
-			}
-			if total_members > 16 {
-				env.member_map.free()
-				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members +
-					(total_members >> 1) + 16)
-			}
-			if total_exports > 16 {
-				env.export_map.free()
-				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports +
-					(total_exports >> 1) + 16)
 			}
 			for i in 0 .. total_members {
 				kv := unsafe { mem_kvs[i] }
@@ -1310,6 +1304,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 			} else {
 				unsafe { &SymbolDecl(nil) }
 			}
+			has_chunk := !isnil(chunk_ptr)
 			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
 			bf_da := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
@@ -1320,7 +1315,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				satom := lsym.name_atom
 				d_len := lsym.decl_len
 				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
-				if d_len == 1 && !isnil(chunk_ptr) {
+				if d_len == 1 && has_chunk {
 					unsafe {
 						(&SymbolDecl(chunk_ptr))[d_off] = SymbolDecl{
 							file_id:   fid
@@ -1329,7 +1324,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 						}
 					}
 					d_off++
-				} else if d_len > 1 && !isnil(chunk_ptr) {
+				} else if d_len > 1 && has_chunk {
 					unsafe {
 						mut dst_ptr := &SymbolDecl(chunk_ptr) + d_off
 						src_ptr := bf_da + lsym.decl_start
@@ -1361,11 +1356,13 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 						p.export_symbol = GlobalSymbolId(sym_base + u32(lsym.export_symbol))
 					}
 				}
-				if lsym.members != binder.nil_symbol_table_id {
+				if lsym.members != binder.nil_symbol_table_id
+					&& bf.symbol_tables.len(lsym.members) > 0 {
 					edge_cursor, m_cursor = env.emit_parallel_edges(bf, lsym.members,
 						sym_base, gid, false, edge_cursor, m_cursor, mem_kvs, child_dir)
 				}
-				if lsym.exports != binder.nil_symbol_table_id {
+				if lsym.exports != binder.nil_symbol_table_id
+					&& bf.symbol_tables.len(lsym.exports) > 0 {
 					edge_cursor, e_cursor = env.emit_parallel_edges(bf, lsym.exports,
 						sym_base, gid, true, edge_cursor, e_cursor, exp_kvs, child_dir)
 				}
