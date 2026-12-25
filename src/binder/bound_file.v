@@ -144,7 +144,13 @@ fn (mut b BoundFile) ensure_local_symbol() {
 fn (mut b BoundFile) ensure_locals() {
 	if (b.lazy_init_mask & bf_map_locals) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_locals = new_unmanaged_map_u32(4)
+			mut hint := if !isnil(b.sf) { b.sf.node_count / 24 } else { 4 }
+			if hint < 4 {
+				hint = 4
+			} else if hint > 128 {
+				hint = 128
+			}
+			b.u_locals = new_unmanaged_map_u32(hint)
 		} else {
 			b.node_to_locals = mem.new_flat_map_u32(4)
 		}
@@ -168,7 +174,13 @@ fn (mut b BoundFile) ensure_next_container() {
 fn (mut b BoundFile) ensure_end_flow() {
 	if (b.lazy_init_mask & bf_map_end_flow) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_end_flow = new_unmanaged_map_u32(4)
+			mut hint := if !isnil(b.sf) { b.sf.node_count / 32 } else { 4 }
+			if hint < 4 {
+				hint = 4
+			} else if hint > 128 {
+				hint = 128
+			}
+			b.u_end_flow = new_unmanaged_map_u32(hint)
 		} else {
 			b.node_to_end_flow = mem.new_flat_map_u32(4)
 		}
@@ -209,7 +221,13 @@ fn (mut b BoundFile) ensure_added_flags() {
 
 fn (mut b BoundFile) node_to_added_flags_init() {
 	if b.use_unmanaged_maps {
-		b.u_add_flags = new_unmanaged_map_u32(4)
+		mut hint := if !isnil(b.sf) { b.sf.node_count / 20 } else { 4 }
+		if hint < 4 {
+			hint = 4
+		} else if hint > 128 {
+			hint = 128
+		}
+		b.u_add_flags = new_unmanaged_map_u32(hint)
 	} else {
 		b.added_node_flags = mem.new_flat_map_u32(4)
 	}
@@ -760,22 +778,53 @@ pub fn (mut b BoundFile) freeze() {
 		shrink_unmanaged_array(mut b.decl_arena)
 	}
 	if b.use_unmanaged_maps {
-		b.u_sym.shrink_to_fit()
-		b.u_flow.shrink_to_fit()
+		b.u_sym.shrink_to_fit_readonly()
+		b.u_flow.shrink_to_fit_readonly()
 		if (b.lazy_init_mask & bf_map_locals) != 0 {
-			b.u_locals.shrink_to_fit()
+			b.u_locals.shrink_to_fit_readonly()
 		}
 		if (b.lazy_init_mask & bf_map_local_symbol) != 0 {
-			b.u_local_sym.shrink_to_fit()
+			b.u_local_sym.shrink_to_fit_readonly()
 		}
 		if (b.lazy_init_mask & bf_map_next_container) != 0 {
-			b.u_next_cont.shrink_to_fit()
+			b.u_next_cont.shrink_to_fit_readonly()
 		}
 		if (b.lazy_init_mask & bf_map_end_flow) != 0 {
-			b.u_end_flow.shrink_to_fit()
+			b.u_end_flow.shrink_to_fit_readonly()
+		}
+		if (b.lazy_init_mask & bf_map_return_flow) != 0 {
+			b.u_ret_flow.shrink_to_fit_readonly()
+		}
+		if (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
+			b.u_fall_flow.shrink_to_fit_readonly()
 		}
 		if (b.lazy_init_mask & bf_map_added_flags) != 0 {
-			b.u_add_flags.shrink_to_fit()
+			b.u_add_flags.shrink_to_fit_readonly()
+		}
+		if (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
+			b.u_clr_flags.shrink_to_fit_readonly()
+		}
+	}
+}
+
+// free_post_merge_tables releases next_container map and module_export_symbols
+// after ProgramEnv has merged all files (--noEmit path); keeps symbol_tables/u_locals/u_local_sym/decl_arena for NameResolver.
+pub fn (mut b BoundFile) free_post_merge_tables() {
+	is_lazy := (b.lazy_init_mask & bf_lazy_sentinel) != 0
+	if b.use_unmanaged_maps {
+		b.u_next_cont.free()
+	} else {
+		if !is_lazy || (b.lazy_init_mask & bf_map_next_container) != 0 {
+			b.node_to_next_container.free()
+		}
+	}
+	if is_lazy {
+		b.lazy_init_mask &= ~bf_map_next_container
+	}
+	unsafe {
+		if b.module_export_symbols.cap > 0 {
+			b.module_export_symbols.free()
+			b.module_export_symbols = []mem.SymbolId{}
 		}
 	}
 }

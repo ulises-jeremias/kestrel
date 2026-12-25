@@ -657,7 +657,7 @@ pub fn (mut p SymbolTablePool) freeze() {
 	shrink_unmanaged_array(mut p.overflow)
 	for i in 0 .. p.overflow.len {
 		shrink_unmanaged_array(mut p.overflow[i].u_keys)
-		p.overflow[i].u_entries.shrink_to_fit()
+		p.overflow[i].u_entries.shrink_to_fit_readonly()
 	}
 }
 

@@ -345,6 +345,30 @@ pub fn well_known_atom_count() int {
 	return well_known_atom_texts.len - 1
 }
 
+// allocated_bytes returns approximate unmanaged bytes held across all AtomTable shards.
+pub fn (t &AtomTable) allocated_bytes() u64 {
+	mut total := u64(0)
+	for si in 0 .. atom_shard_count {
+		sh := unsafe { &t.shards[si] }
+		for ci in 0 .. sh.chunk_count {
+			if ci + 1 == sh.chunk_count {
+				total += u64(sh.active_chunk_cap)
+			} else {
+				total += u64(atom_chunk_size)
+			}
+		}
+		seg_count := (sh.meta_len + 1023) >> 10
+		total += u64(seg_count) * u64(1024) * u64(sizeof(AtomMeta))
+		for gi in 0 .. sh.slot_gen + 1 {
+			st := sh.slot_tables[gi]
+			if !isnil(st) {
+				total += u64(sizeof(AtomSlotTable)) + u64(st.cap) * u64(sizeof(u64))
+			}
+		}
+	}
+	return total
+}
+
 // well_known_atom_text returns the static text for fixed well-known AtomId `id`, or ''.
 @[direct_array_access; inline]
 pub fn well_known_atom_text(id AtomId) string {

@@ -195,6 +195,7 @@ pub mut:
 	has_module_cache                bool
 	file_is_strict                  bool
 	skip_flow                       bool
+	suppress_ident_flow             bool
 	not_const_enum_only_modules     []mem.SymbolId
 	module_instance_cache           UnmanagedMapU32
 	module_ancestors                []mem.NodeId
@@ -1346,6 +1347,8 @@ fn get_container_flags_with_kind(sf &ast.SourceFileData, node mem.NodeId, k ast.
 
 const bkf_passthrough_always = u8(1) << 0
 const bkf_passthrough_skip_flow = u8(1) << 1
+const bkf_suppress_flow = u8(1) << 2
+const bkf_unsuppress_flow = u8(1) << 3
 
 fn build_passthrough_kinds_table() []u8 {
 	mut tbl := []u8{len: ast.syntax_kind_count, init: u8(0)}
@@ -1416,6 +1419,45 @@ fn build_passthrough_kinds_table() []u8 {
 	for k in skip_flow_passthrough {
 		tbl[int(k)] |= bkf_passthrough_skip_flow
 	}
+	suppress_flow_kinds := [
+		ast.SyntaxKind.import_declaration,
+		.export_declaration,
+		.import_equals_declaration,
+		.namespace_export_declaration,
+		.interface_declaration,
+		.type_alias_declaration,
+		.type_literal,
+		.mapped_type,
+		.type_reference,
+		.union_type,
+		.intersection_type,
+		.array_type,
+		.tuple_type,
+		.parenthesized_type,
+		.literal_type,
+		.named_tuple_member,
+		.indexed_access_type,
+		.conditional_type,
+		.infer_type,
+		.type_operator,
+		.rest_type,
+		.optional_type,
+		.template_literal_type,
+		.template_literal_type_span,
+		.property_signature,
+		.method_signature,
+		.call_signature,
+		.construct_signature,
+		.index_signature,
+		.type_parameter,
+		.function_type,
+		.constructor_type,
+	]
+	for k in suppress_flow_kinds {
+		tbl[int(k)] |= bkf_suppress_flow
+	}
+	tbl[int(ast.SyntaxKind.type_query)] |= bkf_unsuppress_flow
+	tbl[int(ast.SyntaxKind.computed_property_name)] |= bkf_unsuppress_flow
 	return tbl
 }
 
@@ -1449,7 +1491,7 @@ fn (mut b Binder) bind_child(child mem.NodeId) {
 			b.bind_jsdoc_for_node(child)
 		}
 		if ck == .identifier {
-			if !b.skip_flow && _likely_(b.current_flow != mem.nil_flow_id) {
+			if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 				b.bound.set_flow(child, b.current_flow)
 			}
 			if _likely_(b.sf.parse_diagnostics.len == 0)
@@ -1481,7 +1523,7 @@ fn (mut b Binder) bind_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags
 		b.bind_jsdoc_for_node(node)
 	}
 	if k == .identifier {
-		if !b.skip_flow && _likely_(b.current_flow != mem.nil_flow_id) {
+		if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 			b.bound.set_flow(node, b.current_flow)
 		}
 		if _likely_(b.sf.parse_diagnostics.len == 0)
@@ -1512,13 +1554,25 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 	}
 
 	kidx := int(k)
+	kflags := if _likely_(kidx >= 0 && kidx < bind_kind_flags.len) {
+		bind_kind_flags[kidx]
+	} else {
+		u8(0)
+	}
+	prev_sup := b.suppress_ident_flow
+	if _unlikely_((kflags & (bkf_suppress_flow | bkf_unsuppress_flow)) != 0) {
+		if (kflags & bkf_suppress_flow) != 0 {
+			b.suppress_ident_flow = true
+		} else {
+			b.suppress_ident_flow = false
+		}
+	}
 	pass_mask := if b.skip_flow {
 		bkf_passthrough_always | bkf_passthrough_skip_flow
 	} else {
 		bkf_passthrough_always
 	}
-	if _likely_(kidx >= 0 && kidx < bind_kind_flags.len)
-		&& (bind_kind_flags[kidx] & pass_mask) != 0 {
+	if _likely_((kflags & pass_mask) != 0) {
 		mut this_err := (fl & ast.nf_this_node_has_error) != 0
 		saved_err := b.seen_parse_error
 		b.seen_parse_error = false
@@ -1530,6 +1584,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 			b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
 		}
 		b.seen_parse_error = saved_err || this_err
+		b.suppress_ident_flow = prev_sup
 		return
 	}
 
@@ -1736,6 +1791,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 		this_node_or_sub_has_err = true
 	}
 	b.seen_parse_error = saved_err
+	b.suppress_ident_flow = prev_sup
 	if this_node_or_sub_has_err {
 		b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
 		b.seen_parse_error = true
@@ -3014,7 +3070,19 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 		return
 	}
 
-	if u16(k) >= u16(ast.kind_first_statement) && u16(k) <= u16(ast.kind_last_statement) {
+	if !b.suppress_ident_flow && u16(k) >= u16(ast.kind_first_statement)
+		&& u16(k) <= u16(ast.kind_last_statement) && k !in [
+		ast.SyntaxKind.class_declaration,
+		.function_declaration,
+		.interface_declaration,
+		.type_alias_declaration,
+		.enum_declaration,
+		.module_declaration,
+		.import_declaration,
+		.import_equals_declaration,
+		.export_declaration,
+		.namespace_export_declaration,
+	] {
 		if b.current_flow != mem.nil_flow_id {
 			b.bound.set_flow(node, b.current_flow)
 		}
@@ -3838,9 +3906,36 @@ fn (mut b Binder) bind_conditional_expression_flow(node mem.NodeId) {
 	b.has_flow_effects = b.has_flow_effects || save_effects
 }
 
+@[inline]
+fn (mut b Binder) bind_decl_name_no_flow(name mem.NodeId) {
+	if name == mem.nil_node_id {
+		return
+	}
+	if b.sf.kind(name) == .identifier {
+		prev := b.suppress_ident_flow
+		b.suppress_ident_flow = true
+		b.bind_child(name)
+		b.suppress_ident_flow = prev
+		return
+	}
+	b.bind(name)
+}
+
 fn (mut b Binder) bind_variable_declaration_flow(node mem.NodeId) {
-	b.bind_each_child(node)
+	name := fast_name_of(b.sf, node)
+	b.bind_decl_name_no_flow(name)
+	excl := b.sf.tree.get_node_field_row(node, &ast.slot_exclamation_token)
+	if excl != mem.nil_node_id {
+		b.bind_child(excl)
+	}
+	ty := fast_type_of(b.sf, node)
+	if ty != mem.nil_node_id {
+		b.bind_child(ty)
+	}
 	init := fast_init_of(b.sf, node)
+	if init != mem.nil_node_id {
+		b.bind_child(init)
+	}
 	parent := b.sf.tree.parent(node)
 	gp := if parent != mem.nil_node_id { b.sf.tree.parent(parent) } else { mem.nil_node_id }
 	gpk := b.sf.kind(gp)
@@ -3991,7 +4086,7 @@ fn (mut b Binder) bind_parameter_flow(node mem.NodeId) {
 	b.bind(fast_q_token_of(b.sf, node))
 	b.bind(fast_type_of(b.sf, node))
 	b.bind_initializer(fast_init_of(b.sf, node))
-	b.bind(fast_name_of(b.sf, node))
+	b.bind_decl_name_no_flow(fast_name_of(b.sf, node))
 }
 
 fn (mut b Binder) bind_initializer(node mem.NodeId) {

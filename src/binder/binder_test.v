@@ -453,3 +453,53 @@ export function bar(x: Foo): number {
 	bf.free()
 	sf.free()
 }
+
+fn test_wave27_shrink_readonly_and_post_merge_cleanup() {
+	mut m_empty := new_unmanaged_map_u32(16)
+	m_empty.shrink_to_fit_readonly()
+	assert m_empty.alloc_bytes() == 0
+	assert m_empty.get_or_zero(42) == 0
+	m_empty.free()
+
+	mut m := new_unmanaged_map_u32(128)
+	m.set(0, 999)
+	for i in u32(1) .. u32(41) {
+		m.set(i * 3, i * 10)
+	}
+	before_b := m.alloc_bytes()
+	m.shrink_to_fit_readonly()
+	assert m.alloc_bytes() < before_b
+	assert m.get_or_zero(0) == 999
+	for i in u32(1) .. u32(41) {
+		assert m.get_or_zero(i * 3) == i * 10
+	}
+	m.free()
+
+	src := '
+interface BigType { a: string; b: number; }
+function f(x: string | number) {
+	if (typeof x === "string") {
+		interface Inner { [k: string]: typeof x; }
+		type T = typeof x;
+		return x;
+	}
+	return 0;
+}
+'
+	mut sf := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'w27.ts'
+		path:      '/w27.ts'
+	}, src, .ts)
+	mut bf := bind_source_file(&sf, mod.CompilerOptions{})
+	stmts := sf.statement_nodes()
+	assert stmts.len == 2
+	// Interface children should not allocate u_flow entries, while typeof x inside if-block does.
+	iface_decl := stmts[0]
+	assert bf.flow_of(iface_decl) == mem.nil_flow_id
+	bf.free_post_merge_tables()
+	// Symbol tables & locals must remain intact for NameResolver
+	assert bf.lookup_symbol(bf.locals, 'BigType') != mem.nil_symbol_id
+	assert bf.lookup_symbol(bf.locals, 'f') != mem.nil_symbol_id
+	bf.free()
+	sf.free()
+}
