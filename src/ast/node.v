@@ -24,6 +24,7 @@ pub mut:
 	next_id         u32            = 1
 	frozen          bool
 	unmanaged_lists bool
+	init_text_cap   u16
 }
 
 @[inline]
@@ -57,9 +58,43 @@ pub fn new_ast_tree(initial_words int, atoms &mem.AtomTable) AstTree {
 }
 
 pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nodes int, initial_texts int, atoms &mem.AtomTable) AstTree {
-	cap_metas := if initial_lists < 8 { 8 } else { initial_lists }
-	cap_nodes := if initial_list_nodes < 16 { 16 } else { initial_list_nodes }
-	_ = initial_texts
+	// Parser passes est_words = len/2, est_lists = len/96 for .d.ts (ratio ~48)
+	// vs est_words = len, est_lists = len/40 for .ts/.tsx (ratio ~40).
+	is_dts_hint := initial_words >= 512 && initial_lists > 0
+		&& (initial_words / initial_lists) >= 44
+	cap_words := if is_dts_hint {
+		initial_words + (initial_words >> 2)
+	} else if initial_words >= 256 {
+		w := initial_words + (initial_words >> 1) + (initial_words >> 3)
+		if w < 416 { 416 } else { w }
+	} else if initial_words < 64 {
+		64
+	} else {
+		initial_words
+	}
+	cap_metas := if is_dts_hint {
+		m := initial_lists + (initial_lists >> 1)
+		if m < 16 { 16 } else { m }
+	} else {
+		m := initial_lists * 2
+		if m < 24 { 24 } else { m }
+	}
+	cap_nodes := if is_dts_hint {
+		n := initial_list_nodes + (initial_list_nodes >> 2)
+		if n < 24 { 24 } else { n }
+	} else {
+		n := initial_list_nodes + (initial_list_nodes >> 1)
+		if n < 32 { 32 } else { n }
+	}
+	raw_t := if is_dts_hint { cap_words / 128 } else { cap_words / 96 }
+	est_t := if initial_texts > raw_t { initial_texts } else { raw_t }
+	clamped_t := if est_t < 16 {
+		u16(16)
+	} else if est_t > 128 {
+		u16(128)
+	} else {
+		u16(est_t)
+	}
 	metas_ptr := unsafe {
 		&NodeListMeta(mem.alloc_noscan_raw(uint(cap_metas) * uint(sizeof(NodeListMeta))))
 	}
@@ -85,7 +120,7 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	}
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	return AstTree{
-		pool:            mem.new_node_slab_pool(initial_words)
+		pool:            mem.new_node_slab_pool(cap_words)
 		list_metas:      wrap_noscan_metas(metas_ptr, 2, cap_metas)
 		list_nodes:      wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
 		texts:           []string{}
@@ -93,6 +128,7 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 		next_id:         1
 		frozen:          false
 		unmanaged_lists: true
+		init_text_cap:   clamped_t
 	}
 }
 
@@ -364,7 +400,8 @@ pub fn (mut t AstTree) add_text(s string) u32 {
 		return 0
 	}
 	if t.texts.len == 0 {
-		t.texts = []string{cap: 8}
+		tcap := if t.init_text_cap > 0 { int(t.init_text_cap) } else { 16 }
+		t.texts = []string{cap: tcap}
 		t.texts << ''
 	}
 	idx := u32(t.texts.len)

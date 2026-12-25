@@ -179,3 +179,36 @@ fn test_wave19_freeze_tight_shrink_list_copy_and_text_views() {
 	assert tree.list_nodes.cap == tree.list_nodes.len
 	tree.free()
 }
+
+fn test_wave21_ast_sizing_and_text_prealloc() {
+	assert sizeof(AstTree) <= 216
+
+	mut atoms := mem.new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+
+	// TS sizing hint (est_words / est_lists ~ 40 < 44) provides 1.625x words + 2x metas headroom
+	mut ts_tree := new_ast_tree_sized(4000, 100, 166, 16, atoms)
+	assert ts_tree.pool.words.cap >= 6000
+	assert ts_tree.list_metas.cap >= 200
+	assert ts_tree.list_nodes.cap >= 249
+	assert ts_tree.init_text_cap >= 48
+	mut f_ts := new_node_factory(&ts_tree, true)
+	for i in 0 .. 40 {
+		lit := f_ts.new_literal(.string_literal, 'str_${i}', tf_none, 0, 5, nf_none)
+		assert ts_tree.literal_text(lit) == 'str_${i}'
+	}
+	assert ts_tree.texts.len == 41
+	ts_tree.freeze()
+	assert ts_tree.pool.words.cap == ts_tree.pool.words.len
+	ts_tree.free()
+
+	// .d.ts sizing hint (est_words / est_lists ~ 48 >= 44) avoids excessive transient headroom
+	mut dts_tree := new_ast_tree_sized(4800, 100, 200, 4, atoms)
+	assert dts_tree.pool.words.cap == 6000
+	assert dts_tree.list_metas.cap == 150
+	assert dts_tree.list_nodes.cap == 250
+	dts_tree.freeze()
+	dts_tree.free()
+}
