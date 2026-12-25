@@ -87,7 +87,13 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 				total_nodes += sf.node_count
 			}
 			cpus := runtime.nr_cpus()
-			least := if cpus < 4 { cpus } else { 4 }
+			least := if active_files <= 16 && total_nodes <= 8000 {
+				if cpus < 2 { cpus } else { 2 }
+			} else if cpus < 4 {
+				cpus
+			} else {
+				4
+			}
 			cap_w := if cpus < 8 { cpus } else { 8 }
 			by_files := (active_files + 15) / 16
 			by_nodes := int(total_nodes / 4000)

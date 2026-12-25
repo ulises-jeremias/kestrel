@@ -50,7 +50,13 @@ pub fn run(args []string) int {
 pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int {
 	install_sigxfsz_handler()
 	t_cli_start := time.sys_mono_now()
-	cur_dir := fs.normalize_path(current_dir)
+	cur_dir := if current_dir != '' && current_dir[0] == `/` && !current_dir.contains('\\')
+		&& !current_dir.contains('/./') && !current_dir.contains('/../')
+		&& !(current_dir.len > 1 && current_dir[current_dir.len - 1] == `/`) {
+		current_dir
+	} else {
+		fs.normalize_path(current_dir)
+	}
 	raw_args := if args.len > 1 { args[1..] } else { []string{} }
 
 	// 1. Check --lsp and --api modes (M7 Language Server & Programmatic Compiler API)
@@ -524,7 +530,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					}
 				}
 			}
-			if !found_sf || txt == '' {
+			if !found_sf || (txt == '' && (pretty || lm.line_starts.len == 0)) {
 				if cached_txt := txt_cache[d.file_name] {
 					txt = cached_txt
 					lm = lm_cache[d.file_name]

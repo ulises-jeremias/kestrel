@@ -2407,6 +2407,23 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					break
 				}
 			}
+			mut ctx_arg_count := 0
+			if report_errors && !c.suppress_errors && pass2_has_uninferred {
+				for ai, a_node in args {
+					ap_ty := c.get_param_type_for_sig_id_arg(sig_id, ai, has_rest)
+					if ap_ty == mem.nil_type_id {
+						continue
+					}
+					if deferred_generic[ai] || c.is_context_sensitive_expr(a_node)
+						|| (c.sf.kind(a_node) == .call_expression
+							&& c.is_callable_param_type(ap_ty)) {
+						ctx_arg_count++
+						if ctx_arg_count > 1 {
+							break
+						}
+					}
+				}
+			}
 			for i, arg in args {
 				p_ty := c.get_param_type_for_sig_id_arg(sig_id, i, has_rest)
 				if p_ty == mem.nil_type_id {
@@ -2435,7 +2452,53 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 						}
 					}
 				}
-				suppress_p2 := !report_errors || pass2_has_uninferred
+				arg_sk2 := binder.skip_parentheses(c.sf, arg)
+				arg_sk2_k := c.sf.kind(arg_sk2)
+				is_fn_arg2 := arg_sk2_k == .arrow_function || arg_sk2_k == .function_expression
+				if !report_errors && is_fn_arg2 {
+					if !c.type_can_accept_callable(ctx_p_ty)
+						|| !c.callback_matches_contextual_arity(arg_sk2, ctx_p_ty) {
+						if has_ret_ctx {
+							c.release_inference_context(mut ret_ctx)
+						}
+						c.release_inference_context(mut ctx)
+						return sig_id, raw_sig_ret, false
+					}
+				}
+				if is_fn_arg2 && pass2_has_uninferred
+					&& c.ctx_has_type_param(mut ctx, ctx_p_ty)
+					&& !c.callable_params_have_uninferred_tp(p_ty, arg_sk2, mut ctx, has_ret_ctx,
+						mut ret_ctx) {
+					mut unk_tps := []mem.TypeId{}
+					mut unk_vals := []mem.TypeId{}
+					for idx, tp in type_params {
+						is_uninf := ctx.inferences[idx].candidates.len == 0
+							&& ctx.inferences[idx].contra_candidates.len == 0
+							&& !(has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
+								|| ret_ctx.inferences[idx].contra_candidates.len > 0))
+						if is_uninf {
+							tp_c := c.get_constraint_of_type_parameter(tp)
+							if tp_c == mem.nil_type_id
+								|| (c.store.flags(tp_c) & (tf_any | tf_unknown)) != 0 {
+								unk_tps << tp
+								unk_vals << c.store.unknown_type
+							}
+						}
+					}
+					if unk_tps.len > 0 {
+						unk_m := c.store.create_type_mapper(unk_tps, unk_vals)
+						ctx_p_ty = c.instantiate_type(ctx_p_ty, unk_m)
+					}
+					unsafe {
+						unk_tps.free()
+						unk_vals.free()
+					}
+				}
+				mut suppress_p2 := !report_errors || pass2_has_uninferred
+				if suppress_p2 && report_errors && !c.suppress_errors && is_fn_arg2
+					&& ctx_arg_count == 1 && !c.ctx_has_type_param(mut ctx, ctx_p_ty) {
+					suppress_p2 = false
+				}
 				p2_prev_hit := c.suppressed_diag_hit
 				if suppress_p2 {
 					c.suppressed_diag_hit = false
@@ -2457,6 +2520,22 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 				}
 				pass2_args[i] = arg_ty
 				pass2_ptys[i] = ctx_p_ty
+				if !report_errors && !c.ctx_has_type_param(mut ctx, p_ty)
+					&& !c.has_tuple_rest_inst(sig_id, mapper1) {
+					ok_p2 := if c.in_strict_overload_pass
+						&& (c.store.flags(arg_ty) & tf_any) != 0 {
+						c.is_type_strict_subtype_of(arg_ty, ctx_p_ty)
+					} else {
+						c.is_type_assignable_to(arg_ty, ctx_p_ty)
+					}
+					if !ok_p2 {
+						if has_ret_ctx {
+							c.release_inference_context(mut ret_ctx)
+						}
+						c.release_inference_context(mut ctx)
+						return sig_id, raw_sig_ret, false
+					}
+				}
 				mut had_empty := false
 				for info in ctx.inferences {
 					if info.candidates.len == 0 && info.contra_candidates.len == 0 {
@@ -3423,25 +3502,178 @@ fn (mut c Checker) type_can_accept_callable_depth(ty mem.TypeId, depth int) bool
 				return true
 			}
 		}
-		rm := c.resolve_structured_type_members(ty)
-		if rm.call_sigs_len > 0 || c.get_call_signatures_of_type(ty).len > 0 {
-			return true
-		}
-		if rm.props_len == 0 && rm.ctor_sigs_len == 0 && rm.indices_len == 0 {
-			return true
-		}
-		for pi in 0 .. rm.props_len {
-			p := c.store.prop_at(rm.props_start + pi)
-			if p.is_optional() {
-				continue
+		if rm := c.store.get_members(ty) {
+			if rm.call_sigs_len > 0 {
+				return true
 			}
-			pname := c.env.atom_text(p.name_atom)
-			if pname !in ['apply', 'bind', 'call', 'toString', 'length', 'name', 'prototype',
-				'arguments', 'caller'] && !pname.starts_with('__@') {
-				return false
+			if rm.props_len == 0 && rm.ctor_sigs_len == 0 && rm.indices_len == 0 {
+				return true
+			}
+			for pi in 0 .. rm.props_len {
+				p := c.store.prop_at(rm.props_start + pi)
+				if p.is_optional() {
+					continue
+				}
+				pname := c.env.atom_text(p.name_atom)
+				if pname !in ['apply', 'bind', 'call', 'toString', 'length', 'name', 'prototype',
+					'arguments', 'caller'] && !pname.starts_with('__@') {
+					return false
+				}
 			}
 		}
 		return true
+	}
+	return true
+}
+
+fn (c &Checker) count_required_callback_params(fn_node mem.NodeId) int {
+	p_list := c.sf.tree.parameters_of(fn_node)
+	p_len := c.sf.tree.list_len(p_list)
+	mut req := 0
+	for i in 0 .. p_len {
+		p := c.sf.tree.list_at(p_list, i)
+		pv := c.sf.tree.as_parameter_decl(p)
+		if pv.name != mem.nil_node_id && c.sf.kind(pv.name) in [.this_keyword, .this_type] {
+			continue
+		}
+		if pv.question_token != mem.nil_node_id || pv.initializer != mem.nil_node_id
+			|| pv.dot_dot_dot_token != mem.nil_node_id {
+			break
+		}
+		req++
+	}
+	return req
+}
+
+fn (mut c Checker) callback_matches_contextual_arity(fn_node mem.NodeId, ctx_ty mem.TypeId) bool {
+	if ctx_ty == mem.nil_type_id {
+		return true
+	}
+	req := c.count_required_callback_params(fn_node)
+	if req == 0 {
+		return true
+	}
+	return c.callable_type_accepts_param_count_depth(ctx_ty, req, 0)
+}
+
+fn (mut c Checker) callable_type_accepts_param_count_depth(ty mem.TypeId, req_params int, depth int) bool {
+	if ty == mem.nil_type_id || depth > 4 {
+		return true
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_any | tf_unknown | tf_never | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution | tf_non_primitive)) != 0 {
+		return true
+	}
+	if (d.flags & tf_union) != 0 {
+		for i in 0 .. d.scalar1 {
+			if c.callable_type_accepts_param_count_depth(c.store.type_list_at(d.scalar0 + i),
+				req_params, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if (d.flags & tf_intersection) != 0 {
+		mut saw_sig := false
+		for i in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + i)
+			if rm := c.store.get_members(m) {
+				if rm.call_sigs_len > 0 {
+					saw_sig = true
+					for si in 0 .. rm.call_sigs_len {
+						sid := c.store.sig_list_at(rm.call_sigs_start + si)
+						sig := c.store.get_sig(sid)
+						if (sig.flags & sig_has_rest_parameter) != 0
+							|| req_params <= int(sig.params_len) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return !saw_sig
+	}
+	if (d.flags & tf_object) != 0 {
+		if rm := c.store.get_members(ty) {
+			if rm.call_sigs_len == 0 {
+				return true
+			}
+			for si in 0 .. rm.call_sigs_len {
+				sid := c.store.sig_list_at(rm.call_sigs_start + si)
+				sig := c.store.get_sig(sid)
+				if (sig.flags & sig_has_rest_parameter) != 0 || req_params <= int(sig.params_len) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+fn (mut c Checker) type_has_uninferred_tp(ty mem.TypeId, mut ctx InferenceContext, has_ret_ctx bool, mut ret_ctx InferenceContext, depth int) bool {
+	if ty == mem.nil_type_id || depth > 5 {
+		return false
+	}
+	if !c.ctx_has_type_param(mut ctx, ty) {
+		return false
+	}
+	d := c.store.get(ty)
+	if d.kind == .type_parameter {
+		idx := ctx.find_param_index(ty)
+		if idx < 0 {
+			return false
+		}
+		if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0 {
+			return false
+		}
+		if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
+			|| ret_ctx.inferences[idx].contra_candidates.len > 0) {
+			return false
+		}
+		return true
+	}
+	if (d.flags & (tf_union | tf_intersection)) != 0 {
+		for i in 0 .. d.scalar1 {
+			if c.type_has_uninferred_tp(c.store.type_list_at(d.scalar0 + i), mut ctx,
+				has_ret_ctx, mut ret_ctx, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if d.kind == .type_reference {
+		for i in 0 .. d.scalar1 {
+			if c.type_has_uninferred_tp(c.store.type_list_at(d.scalar0 + i), mut ctx,
+				has_ret_ctx, mut ret_ctx, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+fn (mut c Checker) callable_params_have_uninferred_tp(p_ty mem.TypeId, fn_node mem.NodeId, mut ctx InferenceContext, has_ret_ctx bool, mut ret_ctx InferenceContext) bool {
+	p_len := c.sf.tree.list_len(c.sf.tree.parameters_of(fn_node))
+	if p_len == 0 {
+		return false
+	}
+	nn := c.get_non_nullable_type(p_ty)
+	if rm := c.store.get_members(nn) {
+		if rm.call_sigs_len == 1 {
+			sid := c.store.sig_list_at(rm.call_sigs_start)
+			sig := c.store.get_sig(sid)
+			limit := if p_len < int(sig.params_len) { p_len } else { int(sig.params_len) }
+			for pi in 0 .. limit {
+				pt := c.get_sig_param_type_raw(sid, u32(pi))
+				if c.type_has_uninferred_tp(pt, mut ctx, has_ret_ctx, mut ret_ctx, 0) {
+					return true
+				}
+			}
+			return false
+		}
 	}
 	return true
 }
