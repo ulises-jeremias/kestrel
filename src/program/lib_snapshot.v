@@ -1525,41 +1525,48 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		}
 	}
 
-	mut bf := &binder.BoundFile{
-		sf:                         unsafe { sf }
-		atoms:                      unsafe { eff_atoms }
-		symbols:                    binder.SymbolSlab{
-			items:     syms
-			unmanaged: true
+	mut bf := unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }
+	$if !gcboehm ? {
+		unsafe {
+			C.memset(bf, 0, sizeof(binder.BoundFile))
 		}
-		decl_arena:                 decl_arena
-		unmanaged_decl_arena:       has_unmanaged_da
-		symbol_tables:              sym_tables
-		flows:                      binder.FlowPool{
-			nodes:     flows
-			list_buf:  list_buf
-			unmanaged: !skip_flows && snap_flows.len > 0
-		}
-		bind_diagnostics:           bind_diagnostics
-		symbol:                     bf_symbol
-		locals:                     bf_locals
-		global_exports:             bf_global_exports
-		ambient_modules:            ambient_modules
-		pattern_ambient_modules:    pattern_ambient_modules
-		module_augmentations:       bf_module_augmentations
-		module_export_symbols:      module_export_symbols
-		js_doc_throws:              js_doc_throws
-		external_module_indicator:  bf_ext_mod_indicator
-		common_js_module_indicator: bf_cjs_mod_indicator
-		has_expando_assignments:    has_expando_assignments
-		assignments:                assignments
-		private_name_classes:       private_name_classes
-		use_unmanaged_maps:         true
-		lazy_init_mask:             binder.bf_lazy_sentinel
-		symbol_count:               symbol_count
-		flow_count:                 flow_count
-		unreachable_flow:           if skip_flows { mem.nil_flow_id } else { unreachable_flow }
 	}
+	unsafe {
+		mut sf_slot := &&ast.SourceFileData(&bf.sf)
+		*sf_slot = sf
+	}
+	bf.atoms = unsafe { eff_atoms }
+	bf.symbols = binder.SymbolSlab{
+		items:     syms
+		unmanaged: true
+	}
+	bf.decl_arena = decl_arena
+	bf.unmanaged_decl_arena = has_unmanaged_da
+	bf.symbol_tables = sym_tables
+	bf.flows = binder.FlowPool{
+		nodes:     flows
+		list_buf:  list_buf
+		unmanaged: !skip_flows && snap_flows.len > 0
+	}
+	bf.bind_diagnostics = bind_diagnostics
+	bf.symbol = bf_symbol
+	bf.locals = bf_locals
+	bf.global_exports = bf_global_exports
+	bf.ambient_modules = ambient_modules
+	bf.pattern_ambient_modules = pattern_ambient_modules
+	bf.module_augmentations = bf_module_augmentations
+	bf.module_export_symbols = module_export_symbols
+	bf.js_doc_throws = js_doc_throws
+	bf.external_module_indicator = bf_ext_mod_indicator
+	bf.common_js_module_indicator = bf_cjs_mod_indicator
+	bf.has_expando_assignments = has_expando_assignments
+	bf.assignments = assignments
+	bf.private_name_classes = private_name_classes
+	bf.use_unmanaged_maps = true
+	bf.lazy_init_mask = binder.bf_lazy_sentinel
+	bf.symbol_count = symbol_count
+	bf.flow_count = flow_count
+	bf.unreachable_flow = if skip_flows { mem.nil_flow_id } else { unreachable_flow }
 
 	mut p_off := 0
 	if pair_counts[0] > 0 {

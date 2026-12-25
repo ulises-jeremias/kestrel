@@ -209,7 +209,14 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 				mem.grow_unmanaged_array(mut m.text_arena, need)
 			}
 			unsafe {
-				C.memcpy(&m.text_arena[off], key.str, key.len)
+				if key.len <= 24 {
+					dst := &m.text_arena[off]
+					for ki in 0 .. key.len {
+						dst[ki] = key[ki]
+					}
+				} else {
+					C.memcpy(&m.text_arena[off], key.str, key.len)
+				}
 				m.text_arena.len = need
 			}
 			m.slots[idx] = UnmanagedStrSlot{
@@ -242,8 +249,8 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
 	if m.slots.len == 0 {
 		m.rehash(128)
-		if m.text_arena.cap < 4096 {
-			mem.grow_unmanaged_array(mut m.text_arena, 4096)
+		if m.text_arena.cap < 8192 {
+			mem.grow_unmanaged_array(mut m.text_arena, 8192)
 		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
@@ -259,13 +266,27 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 				mem.grow_unmanaged_array(mut m.text_arena, need)
 			}
 			unsafe {
-				C.memcpy(&m.text_arena[off], dir.str, dir.len)
+				if dir.len <= 24 {
+					dst := &m.text_arena[off]
+					for di in 0 .. dir.len {
+						dst[di] = dir[di]
+					}
+				} else {
+					C.memcpy(&m.text_arena[off], dir.str, dir.len)
+				}
 				mut p := int(off) + dir.len
 				if !has_sep {
 					m.text_arena[p] = `/`
 					p++
 				}
-				C.memcpy(&m.text_arena[p], name_ptr, name_len)
+				if name_len <= 24 {
+					ndst := &m.text_arena[p]
+					for ni in 0 .. name_len {
+						ndst[ni] = name_ptr[ni]
+					}
+				} else {
+					C.memcpy(&m.text_arena[p], name_ptr, name_len)
+				}
 				m.text_arena.len = need
 			}
 			m.slots[idx] = UnmanagedStrSlot{

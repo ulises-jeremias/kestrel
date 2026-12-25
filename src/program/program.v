@@ -376,12 +376,12 @@ fn (mut c WorkerModResCache) put(dir string, spec string, mode u8, entry WorkerM
 		return e_idx
 	}
 	if c.slots.len == 0 {
-		c.rehash(256)
-		if c.key_arena.cap < 4096 {
-			mem.grow_unmanaged_array(mut c.key_arena, 4096)
+		c.rehash(512)
+		if c.key_arena.cap < 16384 {
+			mem.grow_unmanaged_array(mut c.key_arena, 16384)
 		}
-		if c.entries.cap < 128 {
-			c.entries = []WorkerModResCacheEntry{cap: 128}
+		if c.entries.cap < 256 {
+			c.entries = []WorkerModResCacheEntry{cap: 256}
 		}
 	} else if c.len >= c.grow {
 		c.rehash(c.slots.len * 2)
@@ -400,10 +400,25 @@ fn (mut c WorkerModResCache) put(dir string, spec string, mode u8, entry WorkerM
 			}
 			unsafe {
 				if dir != '' {
-					C.memcpy(&c.key_arena[off], dir.str, dir.len)
+					if dir.len <= 24 {
+						dst := &c.key_arena[off]
+						for di in 0 .. dir.len {
+							dst[di] = dir[di]
+						}
+					} else {
+						C.memcpy(&c.key_arena[off], dir.str, dir.len)
+					}
 				}
 				if spec != '' {
-					C.memcpy(&c.key_arena[int(off) + dir.len], spec.str, spec.len)
+					sp_off := int(off) + dir.len
+					if spec.len <= 24 {
+						sdst := &c.key_arena[sp_off]
+						for si in 0 .. spec.len {
+							sdst[si] = spec[si]
+						}
+					} else {
+						C.memcpy(&c.key_arena[sp_off], spec.str, spec.len)
+					}
 				}
 				c.key_arena.len = need
 			}
@@ -1207,13 +1222,14 @@ mut:
 }
 
 fn new_parsed_result_pool(init_len int) ParsedResultPool {
-	init_chunks := (init_len + prog_pool_chunk_mask) >> prog_pool_chunk_shift
-	cap_chunks := if init_chunks < 16 { 16 } else { init_chunks * 2 }
+	req_chunks := (init_len + prog_pool_chunk_mask) >> prog_pool_chunk_shift
+	alloc_chunks := if init_len > 16 && req_chunks < 4 { 4 } else { req_chunks }
+	cap_chunks := if alloc_chunks < 16 { 16 } else { alloc_chunks * 2 }
 	mut p := ParsedResultPool{
 		chunks: [][]ParsedFileJobResult{cap: cap_chunks}
 		len:    init_len
 	}
-	for _ in 0 .. init_chunks {
+	for _ in 0 .. alloc_chunks {
 		p.chunks << []ParsedFileJobResult{len: prog_pool_chunk_size}
 	}
 	return p
@@ -1274,9 +1290,16 @@ mut:
 fn new_pending_job_queue(cap_hint int) PendingJobQueue {
 	init_chunks := (cap_hint + prog_pool_chunk_mask) >> prog_pool_chunk_shift
 	cap_chunks := if init_chunks < 16 { 16 } else { init_chunks }
-	return PendingJobQueue{
+	mut q := PendingJobQueue{
 		chunks: [][]PendingFileJob{cap: cap_chunks}
 	}
+	if cap_hint >= 1024 {
+		pre := if init_chunks > 4 { 4 } else { init_chunks }
+		for _ in 0 .. pre {
+			q.chunks << []PendingFileJob{len: prog_pool_chunk_size}
+		}
+	}
+	return q
 }
 
 @[inline]
@@ -1911,11 +1934,11 @@ fn compute_ref_attr_span(sf &ast.SourceFileData, tref ast.FileReference, attr st
 	return tref.range.pos, tref.range.end - tref.range.pos
 }
 
-fn should_elide_or_skip_resolved_module(resolved_m &tsmod.ResolvedModule, target_abs string, opts &tsmod.CompilerOptions, job_depth int, allow_js bool) (bool, int) {
-	is_from_nm := resolved_m.is_external_library_import
+@[inline]
+fn should_elide_or_skip_resolved_module(is_from_nm bool, resolved_extra_ext bool, target_abs string, opts &tsmod.CompilerOptions, job_depth int, allow_js bool) (bool, int) {
 	next_depth := if is_from_nm { job_depth + 1 } else { job_depth }
 	resolve_json := opts.resolve_json_module.is_true()
-	is_js := !resolved_m.resolved_using_extra_ext && !fs.has_ts_file_extension(target_abs)
+	is_js := !resolved_extra_ext && !fs.has_ts_file_extension(target_abs)
 		&& !(resolve_json && fs.has_json_file_extension(target_abs))
 	is_js_from_nm := is_from_nm && is_js && target_abs.contains('/node_modules/')
 	max_depth := opts.max_node_module_js_depth or { 0 }
@@ -2126,8 +2149,9 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					resolved_tslib.resolved_file_name
 				}
-				skip, next_depth := should_elide_or_skip_resolved_module(&resolved_tslib,
-					target_abs, opts, job.depth, allow_js)
+				skip, next_depth := should_elide_or_skip_resolved_module(resolved_tslib.is_external_library_import,
+					resolved_tslib.resolved_using_extra_ext, target_abs, opts, job.depth,
+					allow_js)
 				if !skip {
 					target_canon := if case_sensitive {
 						target_abs
@@ -2166,8 +2190,9 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			} else {
 				resolved_jsx.resolved_file_name
 			}
-			skip, next_depth := should_elide_or_skip_resolved_module(&resolved_jsx, target_abs,
-				opts, job.depth, allow_js)
+			skip, next_depth := should_elide_or_skip_resolved_module(resolved_jsx.is_external_library_import,
+				resolved_jsx.resolved_using_extra_ext, target_abs, opts, job.depth,
+				allow_js)
 			if !skip {
 				target_canon := if case_sensitive {
 					target_abs
@@ -2209,20 +2234,69 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		} else {
 			res_mode
 		}
-		mut e_idx := i32(-1)
-		mut trace_entry := WorkerModResCacheEntry{}
-		if !trace_res {
-			e_idx = local_res.get_idx(file_dir, mod_spec, u8(imp_mode))
-		}
-		if e_idx < 0 {
+		if trace_res {
 			resolved_m, m_traces := eff_res.resolve_module_name(mod_spec, sf.file_name,
 				imp_mode, none)
-			if trace_res {
-				for te in m_traces {
-					res.traces << te.format()
+			for te in m_traces {
+				res.traces << te.format()
+			}
+			if resolved_m.is_resolved() {
+				t_abs := if needs_path_norm(resolved_m.resolved_file_name) {
+					fs.normalize_path(resolved_m.resolved_file_name)
+				} else {
+					resolved_m.resolved_file_name
+				}
+				if res_code := tsmod.get_resolution_diagnostic_code(opts, &resolved_m,
+					sf.is_declaration_file) {
+					if res_code == 6263 || res_code == 7042 {
+						sp_rng := binder.get_error_range_for_node(sf, spec_node)
+						res.missing_refs << MissingRefDiagInfo{
+							pos:   sp_rng.pos
+							len:   sp_rng.end - sp_rng.pos
+							path:  mod_spec
+							path2: t_abs
+							code:  res_code
+						}
+						continue
+					}
+				}
+				skip, next_depth := should_elide_or_skip_resolved_module(resolved_m.is_external_library_import,
+					resolved_m.resolved_using_extra_ext, t_abs, opts, job.depth, allow_js)
+				if skip {
+					continue
+				}
+				t_canon := if case_sensitive {
+					t_abs
+				} else {
+					fs.get_canonical_file_name(t_abs, case_sensitive)
+				}
+				pkg_k := if resolved_m.package_id.name != '' {
+					resolved_m.package_id.str()
+				} else {
+					''
+				}
+				res.next_refs << ResolvedRefJob{
+					job:       PendingFileJob{
+						file_name:      t_abs
+						canon_path:     t_canon
+						depth:          next_depth
+						package_id_key: pkg_k
+						reason:         if explain_files {
+							"Imported via '${mod_spec}' from file '${sf.file_name}'"
+						} else {
+							''
+						}
+					}
+					is_import: true
+					imp_node:  imp_node
 				}
 			}
-			mut new_entry := WorkerModResCacheEntry{}
+			continue
+		}
+		mut e_idx := local_res.get_idx(file_dir, mod_spec, u8(imp_mode))
+		if e_idx < 0 {
+			resolved_m, _ := eff_res.resolve_module_name(mod_spec, sf.file_name, imp_mode,
+				none)
 			if resolved_m.is_resolved() {
 				t_abs := if needs_path_norm(resolved_m.resolved_file_name) {
 					fs.normalize_path(resolved_m.resolved_file_name)
@@ -2239,28 +2313,19 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					''
 				}
-				new_entry = WorkerModResCacheEntry{
+				e_idx = local_res.put(file_dir, mod_spec, u8(imp_mode), WorkerModResCacheEntry{
 					resolved:       resolved_m
 					target_abs:     t_abs
 					target_canon:   t_canon
 					package_id_key: pkg_k
-				}
+				})
 			} else {
-				new_entry = WorkerModResCacheEntry{
+				e_idx = local_res.put(file_dir, mod_spec, u8(imp_mode), WorkerModResCacheEntry{
 					resolved: resolved_m
-				}
-			}
-			if !trace_res {
-				e_idx = local_res.put(file_dir, mod_spec, u8(imp_mode), new_entry)
-			} else {
-				trace_entry = new_entry
+				})
 			}
 		}
-		cached_entry := if e_idx >= 0 {
-			unsafe { &local_res.entries[e_idx] }
-		} else {
-			&trace_entry
-		}
+		cached_entry := unsafe { &local_res.entries[e_idx] }
 		if cached_entry.resolved.is_resolved() {
 			if res_code := tsmod.get_resolution_diagnostic_code(opts, &cached_entry.resolved,
 				sf.is_declaration_file) {
@@ -2276,8 +2341,9 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					continue
 				}
 			}
-			skip, next_depth := should_elide_or_skip_resolved_module(&cached_entry.resolved,
-				cached_entry.target_abs, opts, job.depth, allow_js)
+			skip, next_depth := should_elide_or_skip_resolved_module(cached_entry.resolved.is_external_library_import,
+				cached_entry.resolved.resolved_using_extra_ext, cached_entry.target_abs,
+				opts, job.depth, allow_js)
 			if skip {
 				continue
 			}
@@ -2325,6 +2391,7 @@ fn needs_path_norm(p string) bool {
 
 fn process_single_file_job(job PendingFileJob, fsys fs.VFS, atoms &mem.AtomTable, opts tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.job = job
+	res.implied_format = .commonjs
 
 	if job.is_lib && is_os_fs && !isnil(lib_cache) {
 		t0 := time.sys_mono_now()
