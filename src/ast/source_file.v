@@ -42,6 +42,8 @@ pub struct CommentDirective {
 pub:
 	loc  TextRange
 	kind CommentDirectiveKind
+pub mut:
+	target_line int = -1
 }
 
 pub const empty_jsdoc_cache = map[u32][]mem.NodeId{}
@@ -106,6 +108,14 @@ pub fn (mut sf SourceFileData) freeze() {
 @[inline]
 pub fn (sf &SourceFileData) is_frozen() bool {
 	return sf.frozen && sf.tree.is_frozen()
+}
+
+@[inline]
+pub fn (sf &SourceFileData) source_len() int {
+	if sf.text_len_cached > 0 {
+		return int(sf.text_len_cached)
+	}
+	return sf.text.len
 }
 
 @[inline]

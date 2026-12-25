@@ -1366,6 +1366,12 @@ fn (mut p Parser) parse_source_file_worker_into(mut out ast.SourceFileData) {
 	}
 
 	line_map := diag.new_line_map(p.source_text)
+	if p.sc.state.comment_directives.len > 0 {
+		for i in 0 .. p.sc.state.comment_directives.len {
+			p.sc.state.comment_directives[i].target_line = compute_directive_target_line(p.source_text,
+				&line_map, p.sc.state.comment_directives[i].loc.end)
+		}
+	}
 	// Extract triple-slash directives & pragmas
 	refs, type_refs, lib_refs, amd_deps, pragmas, check_js := scan_directives_and_pragmas(p.source_text)
 
@@ -1777,4 +1783,42 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 
 fn parse_statement_cb(mut p Parser) mem.NodeId {
 	return p.parse_statement()
+}
+
+@[direct_array_access]
+fn compute_directive_target_line(text string, line_map &diag.LineMap, end_pos i32) int {
+	mut pos := int(end_pos)
+	for pos < text.len && text[pos] != `\n` {
+		pos++
+	}
+	for pos < text.len {
+		ch := text[pos]
+		if ch == ` ` || ch == `\t` || ch == `\r` || ch == `\n` {
+			pos++
+			continue
+		}
+		if ch == `/` && pos + 1 < text.len {
+			if text[pos + 1] == `/` {
+				pos += 2
+				for pos < text.len && text[pos] != `\n` {
+					pos++
+				}
+				continue
+			}
+			if text[pos + 1] == `*` {
+				pos += 2
+				for pos + 1 < text.len && !(text[pos] == `*` && text[pos + 1] == `/`) {
+					pos++
+				}
+				if pos + 1 < text.len {
+					pos += 2
+				} else {
+					pos = text.len
+				}
+				continue
+			}
+		}
+		break
+	}
+	return line_map.line_of_position(pos)
 }
