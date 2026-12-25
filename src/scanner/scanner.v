@@ -45,6 +45,7 @@ pub mut:
 	on_error         ?ErrorCallback
 	state            ScannerState
 	scratch_u8       []u8
+	is_ascii_src     bool
 }
 
 struct PooledNameCache {
@@ -72,26 +73,7 @@ fn find_byte_range(buf []u8, start int, end_pos int, target u8) int {
 		return -1
 	}
 	lim := if end_pos > buf.len { buf.len } else { end_pos }
-	mut i := start
-	splat := mem.splat_byte(target)
-	for i + 8 <= lim {
-		w := mem.load_u64_le(buf, i)
-		if mem.has_byte(w, splat) {
-			for k in 0 .. 8 {
-				if buf[i + k] == target {
-					return i + k
-				}
-			}
-		}
-		i += 8
-	}
-	for i < lim {
-		if buf[i] == target {
-			return i
-		}
-		i++
-	}
-	return -1
+	return mem.find_byte_simd(buf[..lim], start, target)
 }
 
 @[direct_array_access; inline]
@@ -100,36 +82,20 @@ fn find_newline_range(buf []u8, start int, end_pos int) int {
 		return -1
 	}
 	lim := if end_pos > buf.len { buf.len } else { end_pos }
-	mut i := start
-	splat_lf := mem.splat_byte(`\n`)
-	splat_cr := mem.splat_byte(`\r`)
-	splat_e2 := mem.splat_byte(0xe2)
-	for i + 8 <= lim {
-		w := mem.load_u64_le(buf, i)
-		if mem.has_byte(w, splat_lf) || mem.has_byte(w, splat_cr) || mem.has_byte(w, splat_e2) {
-			for k in 0 .. 8 {
-				c := buf[i + k]
-				if c == `\n` || c == `\r` {
-					return i + k
-				}
-				if c == 0xe2 && i + k + 2 < lim && buf[i + k + 1] == 0x80
-					&& (buf[i + k + 2] == 0xa8 || buf[i + k + 2] == 0xa9) {
-					return i + k
-				}
-			}
+	view := buf[..lim]
+	mut p := start
+	for p < lim {
+		nl, _ := mem.find_newline_simd(view, p)
+		if nl < 0 {
+			return -1
 		}
-		i += 8
-	}
-	for i < lim {
-		c := buf[i]
-		if c == `\n` || c == `\r` {
-			return i
+		if buf[nl] != 0xe2 {
+			return nl
 		}
-		if c == 0xe2 && i + 2 < lim && buf[i + 1] == 0x80
-			&& (buf[i + 2] == 0xa8 || buf[i + 2] == 0xa9) {
-			return i
+		if nl + 2 < lim && buf[nl + 1] == 0x80 && (buf[nl + 2] == 0xa8 || buf[nl + 2] == 0xa9) {
+			return nl
 		}
-		i++
+		p = nl + 1
 	}
 	return -1
 }
@@ -246,9 +212,10 @@ pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_tar
 	owns := isnil(atoms)
 	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
 	nc := if owns { mem.new_name_cache() } else { acquire_name_cache(eff_atoms) }
+	buf := unsafe { text.str.vbytes(text.len) }
 	return Scanner{
 		text:             text
-		buf:              unsafe { text.str.vbytes(text.len) }
+		buf:              buf
 		end:              text.len
 		language_variant: language_variant
 		script_target:    script_target
@@ -257,6 +224,7 @@ pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_tar
 		owns_atoms:       owns
 		name_cache:       nc
 		state:            ScannerState{}
+		is_ascii_src:     mem.is_ascii_simd(buf)
 	}
 }
 
@@ -265,11 +233,22 @@ pub fn (mut s Scanner) set_text(text string, start int, length int) {
 	s.text = text
 	s.buf = unsafe { text.str.vbytes(text.len) }
 	s.end = if length >= 0 && start + length <= text.len { start + length } else { text.len }
+	s.is_ascii_src = if start >= 0 && start <= s.end {
+		mem.is_ascii_simd(s.buf[start..s.end])
+	} else {
+		false
+	}
 	s.state = ScannerState{
 		pos:            start
 		full_start_pos: start
 		token_start:    start
 	}
+}
+
+// is_ascii_only reports whether the scanner's active source buffer contains only ASCII bytes.
+@[inline]
+pub fn (s &Scanner) is_ascii_only() bool {
+	return s.is_ascii_src
 }
 
 // reset_state rewinds the scanner cursor to pos and clears current token state.
@@ -591,6 +570,7 @@ fn (s &Scanner) char_size_at(pos int) (u32, int) {
 
 // ── Main scan loop ────────────────────────────────────────────────────────────
 
+// scan advances the scanner to the next token and returns its SyntaxKind.
 @[direct_array_access]
 pub fn (mut s Scanner) scan() ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
@@ -602,21 +582,28 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 		for s.state.pos < s.end {
 			b0 := s.buf[s.state.pos]
 			if b0 == ` ` {
-				if s.state.pos + 8 <= s.end
-					&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
-					s.state.pos += 8
-				} else {
+				if s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] != ` `
+					&& s.buf[s.state.pos + 1] != `\t` {
 					s.state.pos++
+				} else if s.state.pos + 8 <= s.end
+					&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
+					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 8, s.end)
+				} else {
+					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 1, s.end)
 				}
 				continue
 			}
 			if b0 == `\t` {
-				s.state.pos++
+				s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 1, s.end)
 				continue
 			}
 			if b0 == `\n` {
 				s.state.token_flags |= ast.tok_preceding_line_break
 				s.state.pos++
+				if s.state.pos < s.end
+					&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
+					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
+				}
 				continue
 			}
 			if b0 == `\r` {
@@ -624,6 +611,10 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				s.state.pos++
 				if s.state.pos < s.end && s.buf[s.state.pos] == `\n` {
 					s.state.pos++
+				}
+				if s.state.pos < s.end
+					&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
+					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
 				}
 				continue
 			}
@@ -1107,15 +1098,14 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 	start := s.state.pos
 	mut i := start + 1
 	end := s.end
-	for i + 8 <= end {
+	if i + 8 <= end {
 		bad := swar_non_ident_mask(mem.load_u64_le(s.buf, i))
 		if _likely_(bad != 0) {
 			i += bits.trailing_zeros_64(bad) >> 3
-			break
+		} else {
+			i = mem.scan_ascii_ident_simd(s.buf, i + 8, end)
 		}
-		i += 8
-	}
-	if i + 8 > end {
+	} else {
 		for i < end && ident_part_ascii[s.buf[i]] != 0 {
 			i++
 		}
@@ -1125,13 +1115,10 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		if nb == `\\` {
 			return s.scan_identifier_with_escape_from(start, i)
 		}
-		if nb >= 0x80 || (s.language_variant == .jsx && nb == `-`) {
-			// Check if non-ASCII is actually an identifier part (or JSX `-` in JSX identifier)
-			if nb >= 0x80 {
-				cp, sz := diag.decode_utf8_at(s.text, i)
-				if sz > 0 && is_identifier_part(cp, s.language_variant) {
-					return s.scan_unicode_identifier(start, i + sz)
-				}
+		if !s.is_ascii_src && nb >= 0x80 {
+			cp, sz := diag.decode_utf8_at(s.text, i)
+			if sz > 0 && is_identifier_part(cp, s.language_variant) {
+				return s.scan_unicode_identifier(start, i + sz)
 			}
 		}
 	}
@@ -1346,23 +1333,14 @@ fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 @[direct_array_access]
 fn (mut s Scanner) scan_single_line_comment() {
 	start := s.state.pos
-	nl := mem.find_newline_swar(s.buf, start + 2)
+	nl, has_non_ascii := mem.find_newline_simd(s.buf, start + 2)
 	mut end_pos := s.end
-	if nl >= 0 {
-		if s.buf[nl] == 0xe2 {
-			mut k := nl
-			for k < s.end {
-				c := s.buf[k]
-				if c == `\n` || c == `\r` {
-					break
-				}
-				if c == 0xe2 && k + 2 < s.end && s.buf[k + 1] == 0x80
-					&& (s.buf[k + 2] == 0xa8 || s.buf[k + 2] == 0xa9) {
-					break
-				}
-				k++
+	if nl >= 0 && nl < s.end {
+		if has_non_ascii && s.buf[nl] == 0xe2 {
+			end_pos = find_newline_range(s.buf, nl, s.end)
+			if end_pos < 0 {
+				end_pos = s.end
 			}
-			end_pos = k
 		} else {
 			end_pos = nl
 		}
@@ -1374,7 +1352,7 @@ fn (mut s Scanner) scan_single_line_comment() {
 @[direct_array_access]
 fn (mut s Scanner) scan_shebang() {
 	start := s.state.pos
-	nl := mem.find_newline_swar(s.buf, start + 2)
+	nl := find_newline_range(s.buf, start + 2, s.end)
 	if nl < 0 {
 		s.state.pos = s.end
 	} else {
@@ -1389,8 +1367,8 @@ fn (mut s Scanner) scan_multi_line_comment() {
 	is_jsdoc := p < s.end && s.buf[p] == `*` && (p + 1 >= s.end || s.buf[p + 1] != `/`)
 	mut closed := false
 	for p < s.end {
-		hit := mem.find_byte_swar(s.buf, p, `*`)
-		if hit < 0 {
+		hit := mem.find_byte_simd(s.buf, p, `*`)
+		if hit < 0 || hit >= s.end {
 			break
 		}
 		if hit + 1 < s.end && s.buf[hit + 1] == `/` {
@@ -1503,9 +1481,9 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 	s.state.pos++
 	start := s.state.pos
 	hit := if jsx_attribute {
-		mem.find_byte_swar(s.buf, start, quote)
+		mem.find_byte_simd(s.buf, start, quote)
 	} else {
-		mem.find_any_byte4(s.buf, start, quote, `\\`, `\n`, `\r`)
+		mem.find_any_byte4_simd(s.buf, start, quote, `\\`, `\n`, `\r`)
 	}
 	if hit < 0 || hit >= s.end {
 		s.state.token_value = s.text[start..s.end]
@@ -1547,9 +1525,9 @@ fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, j
 
 	for {
 		hit := if jsx_attribute {
-			mem.find_byte_swar(s.buf, s.state.pos, quote)
+			mem.find_byte_simd(s.buf, s.state.pos, quote)
 		} else {
-			mem.find_any_byte4(s.buf, s.state.pos, quote, `\\`, `\n`, `\r`)
+			mem.find_any_byte4_simd(s.buf, s.state.pos, quote, `\\`, `\n`, `\r`)
 		}
 		if hit < 0 || hit >= s.end {
 			for k in start .. s.end {
@@ -1794,7 +1772,7 @@ fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxK
 	start := s.state.pos
 
 	for {
-		hit := mem.find_any_byte4(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
+		hit := mem.find_any_byte4_simd(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
 		if hit < 0 || hit >= s.end {
 			s.state.token_value = s.text[start..s.end]
 			s.state.pos = s.end
@@ -1862,7 +1840,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 	start = s.state.pos
 
 	for {
-		hit := mem.find_any_byte4(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
+		hit := mem.find_any_byte4_simd(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
 		if hit < 0 || hit >= s.end {
 			for k in start .. s.end {
 				s.scratch_u8 << s.buf[k]
@@ -2148,6 +2126,7 @@ fn (mut s Scanner) scan_digits_with_separators(radix int) int {
 
 // ── Rescanning (Greater, Slash/RegExp, Template, JSX, Hash, Asterisk, Question) ──
 
+// re_scan_greater_token splits compound `>` tokens (>>, >>>, >=, etc.) into a single `>`.
 @[direct_array_access]
 pub fn (mut s Scanner) re_scan_greater_token() ast.SyntaxKind {
 	if s.state.token == .greater_than_token {
@@ -2237,7 +2216,7 @@ pub fn (mut s Scanner) re_scan_slash_token(report_errors bool) ast.SyntaxKind {
 		if c == `\n` || c == `\r` {
 			break
 		}
-		if c == 0xe2 && p + 2 < s.end && s.buf[p + 1] == 0x80
+		if !s.is_ascii_src && c == 0xe2 && p + 2 < s.end && s.buf[p + 1] == 0x80
 			&& (s.buf[p + 2] == 0xa8 || s.buf[p + 2] == 0xa9) {
 			break
 		}
@@ -2296,6 +2275,7 @@ pub fn (mut s Scanner) re_scan_slash_token(report_errors bool) ast.SyntaxKind {
 
 // ── JSX Scanning & Rescanning ─────────────────────────────────────────────────
 
+// scan_jsx_identifier rescans an identifier in JSX context to include `-` parts.
 @[direct_array_access]
 pub fn (mut s Scanner) scan_jsx_identifier() ast.SyntaxKind {
 	if s.state.token == .identifier || ast.is_keyword_kind(s.state.token) {
@@ -2304,7 +2284,7 @@ pub fn (mut s Scanner) scan_jsx_identifier() ast.SyntaxKind {
 			b := s.buf[p]
 			if b == `-` || ident_part_ascii[b] != 0 {
 				p++
-			} else if b >= 0x80 {
+			} else if !s.is_ascii_src && b >= 0x80 {
 				cp, sz := diag.decode_utf8_at(s.text, p)
 				if sz > 0 && is_identifier_part(cp, .jsx) {
 					p += sz
@@ -2418,6 +2398,7 @@ pub fn (mut s Scanner) re_scan_jsx_token(allow_multiline_jsx_text bool) ast.Synt
 
 // ── JSDoc Token Scanning ──────────────────────────────────────────────────────
 
+// scan_jsdoc_token scans tokens inside a JSDoc comment window.
 @[direct_array_access]
 pub fn (mut s Scanner) scan_jsdoc_token() ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
@@ -2587,7 +2568,7 @@ pub fn collect_leading_comment_ranges(text string, pos int, mut out []CommentRan
 			next := buf[p + 1]
 			if next == `/` {
 				cstart := p
-				nl := mem.find_newline_swar(buf, p + 2)
+				nl := find_newline_range(buf, p + 2, n)
 				cend := if nl < 0 { n } else { nl }
 				has_nl := nl >= 0
 				out << CommentRange{
@@ -2604,7 +2585,7 @@ pub fn collect_leading_comment_ranges(text string, pos int, mut out []CommentRan
 				mut q := p + 2
 				mut cend := n
 				for q < n {
-					hit := mem.find_byte_swar(buf, q, `*`)
+					hit := mem.find_byte_simd(buf, q, `*`)
 					if hit < 0 {
 						break
 					}
