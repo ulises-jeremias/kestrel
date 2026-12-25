@@ -790,9 +790,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 			// Parallel Phase 1A: populate env.symbols, decl_arena, parent, export_symbol, child_edges
 			if n_files >= 64 && env.local_to_global_cap >= 16384 {
 				mut next_f := u64(0)
-				n_workers := if env.local_to_global_cap >= 200_000 && n_files >= 512 {
+				n_workers := if env.local_to_global_cap >= 120_000 && n_files >= 512 {
 					8
-				} else if env.local_to_global_cap >= 80_000 {
+				} else if env.local_to_global_cap >= 45_000 {
 					4
 				} else {
 					2
@@ -809,6 +809,16 @@ fn (mut env ProgramEnv) merge_all_files() {
 				mut next_f := u64(0)
 				env.merge_symbols_worker(&next_f, file_decl_start, file_edge_start,
 					file_m_start, file_e_start, mem_kvs, exp_kvs)
+			}
+			if total_members > 16 {
+				env.member_map.free()
+				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members +
+					(total_members >> 1) + 16)
+			}
+			if total_exports > 16 {
+				env.export_map.free()
+				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports +
+					(total_exports >> 1) + 16)
 			}
 			for i in 0 .. total_members {
 				kv := unsafe { mem_kvs[i] }
@@ -851,11 +861,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 					continue
 				}
 				lsym := bf.symbols.get(lsym_id)
-				satom := if lsym.name_atom != mem.empty_atom_id {
-					lsym.name_atom
-				} else {
-					env.intern_atom(bf.symbol_name(lsym_id))
-				}
+				satom := lsym.name_atom
 				d_start, d_len := env.decl_arena.alloc_span(int(lsym.decl_len))
 				if d_len > 0 {
 					decls := env.decl_arena.get_span(d_start, d_len)
@@ -1135,7 +1141,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 	seen_global_nodes.free()
 }
 
-@[direct_array_access; inline]
+@[direct_array_access]
 fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr) (u32, int) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
@@ -1311,11 +1317,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start []u32,
 				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
 				gid := GlobalSymbolId(sym_base + u32(s_i))
-				satom := if lsym.name_atom != mem.empty_atom_id {
-					lsym.name_atom
-				} else {
-					env.intern_atom(bf.symbol_name(lsym_id))
-				}
+				satom := lsym.name_atom
 				d_len := lsym.decl_len
 				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
 				if d_len == 1 && !isnil(chunk_ptr) {

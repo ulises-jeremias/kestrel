@@ -209,7 +209,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			if uint(chunk) * sizeof(T) <= 256 {
+			if uint(chunk) * sizeof(T) <= 512 {
 				for i in 0 .. chunk {
 					unsafe {
 						pg.items[l_idx + i] = ptr[done + i]
@@ -250,7 +250,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		if uint(chunk) * sizeof(T) <= 256 {
+		if uint(chunk) * sizeof(T) <= 512 {
 			for i in 0 .. chunk {
 				unsafe {
 					pg.items[l_idx + i] = ptr[done + i]
@@ -532,6 +532,8 @@ pub mut:
 	shared_type_ref_set      &mem.SharedHandleSet = unsafe { nil }
 	shared_single_tr_cache   &FastSharedPairCache = unsafe { nil }
 	shared_pair_tr_cache     &FastSharedPairCache = unsafe { nil }
+	shared_cycle_temp_cache  &FastSharedPairCache = unsafe { nil }
+	cycle_temp_cache         mem.SwissMapU64[u32]
 	shared_inst_cache        &FastSharedPairCache = unsafe { nil }
 	shared_sig_inst_cache    &FastSharedPairCache = unsafe { nil }
 	union_set                mem.SwissMapU64[mem.TypeId]
@@ -671,6 +673,13 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			65536
 		})
+		st.shared_cycle_temp_cache = new_fast_shared_pair_cache(if is_small {
+			4096
+		} else if is_med {
+			8192
+		} else {
+			16384
+		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			32768
 		} else if is_med {
@@ -777,6 +786,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.fn_type_by_sig = mem.new_swiss_map_u64[mem.TypeId](512)
 		st.sig_pred_map = mem.new_swiss_map_u64[u32](32)
 		st.sig_mat_map = mem.new_swiss_map_u64[mem.SignatureId](32)
+		st.cycle_temp_cache = mem.new_swiss_map_u64[u32](128)
 	}
 	st.init_intrinsic_types()
 	return st
@@ -1475,10 +1485,134 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle_full(props []PropertyInfo
 	}
 }
 
+@[direct_array_access; unsafe]
+fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) bool {
+	if rm.props_len != props_len || rm.call_sigs_len != calls_len || rm.ctor_sigs_len != ctors_len
+		|| rm.indices_len != indices_len {
+		return false
+	}
+	if props_len > 0 {
+		p_view := st.props.view_ptr(rm.props_start, props_len)
+		if !isnil(p_view) {
+			for i in 0 .. int(props_len) {
+				a := unsafe { &p_view[i] }
+				b := unsafe { &props_ptr[i] }
+				if a.name_atom != b.name_atom || a.prop_type != b.prop_type
+					|| a.decl_file_and_flags != b.decl_file_and_flags || a.symbol != b.symbol
+					|| a.aux_id != b.aux_id {
+					return false
+				}
+			}
+		} else {
+			for i in 0 .. int(props_len) {
+				a := st.props.get(rm.props_start + u32(i))
+				b := unsafe { &props_ptr[i] }
+				if a.name_atom != b.name_atom || a.prop_type != b.prop_type
+					|| a.decl_file_and_flags != b.decl_file_and_flags || a.symbol != b.symbol
+					|| a.aux_id != b.aux_id {
+					return false
+				}
+			}
+		}
+	}
+	if calls_len > 0 {
+		c_view := st.sig_lists.view_ptr(rm.call_sigs_start, calls_len)
+		for i in 0 .. int(calls_len) {
+			a := if !isnil(c_view) {
+				unsafe { c_view[i] }
+			} else {
+				u32(st.sig_list_at(rm.call_sigs_start + u32(i)))
+			}
+			if a != u32(unsafe { calls_ptr[i] }) {
+				return false
+			}
+		}
+	}
+	if ctors_len > 0 {
+		ct_view := st.sig_lists.view_ptr(rm.ctor_sigs_start, ctors_len)
+		for i in 0 .. int(ctors_len) {
+			a := if !isnil(ct_view) {
+				unsafe { ct_view[i] }
+			} else {
+				u32(st.sig_list_at(rm.ctor_sigs_start + u32(i)))
+			}
+			if a != u32(unsafe { ctors_ptr[i] }) {
+				return false
+			}
+		}
+	}
+	if indices_len > 0 {
+		ix_view := st.indices.view_ptr(rm.indices_start, indices_len)
+		for i in 0 .. int(indices_len) {
+			a := if !isnil(ix_view) {
+				unsafe { &ix_view[i] }
+			} else {
+				st.indices.get(rm.indices_start + u32(i))
+			}
+			b := unsafe { &indices_ptr[i] }
+			if a.key_type != b.key_type || a.value_type != b.value_type
+				|| a.is_readonly != b.is_readonly || a.decl_file != b.decl_file
+				|| a.decl_node != b.decl_node {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 @[unsafe]
 pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) &ResolvedMembers {
 	if props_len == 0 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
 		return st.members.get(st.empty_members_id)
+	}
+	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(props_len) << 32) ^ (u64(calls_len) << 16) ^ (u64(ctors_len) << 8) ^ u64(indices_len)
+	unsafe {
+		for i in 0 .. int(props_len) {
+			p := &props_ptr[i]
+			h ^= (u64(p.name_atom) << 32) | u64(p.prop_type)
+			h *= u64(0xbf58_476d_1ce4_e5b9)
+			h ^= (u64(p.decl_file_and_flags) << 32) | u64(p.aux_id)
+			h ^= u64(p.symbol)
+			h = (h << 13) | (h >> 51)
+		}
+		for i in 0 .. int(calls_len) {
+			h ^= u64(calls_ptr[i]) + 0x9e3779b97f4a7c15
+			h *= u64(0x94d0_49bb_1331_11eb)
+		}
+		for i in 0 .. int(ctors_len) {
+			h ^= u64(ctors_ptr[i]) + 0x517cc1b727220a95
+			h *= u64(0x94d0_49bb_1331_11eb)
+		}
+		for i in 0 .. int(indices_len) {
+			ix := &indices_ptr[i]
+			h ^= (u64(ix.key_type) << 32) | u64(ix.value_type)
+			h *= u64(0xbf58_476d_1ce4_e5b9)
+		}
+	}
+	h ^= h >> 31
+	if h <= 1 {
+		h ^= u64(0x9e37_79b9_7f4a_7c15)
+	}
+	if st.shared {
+		if !isnil(st.shared_cycle_temp_cache) {
+			if cached_mid := st.shared_cycle_temp_cache.get(h) {
+				rm := st.members.get(cached_mid)
+				if unsafe {
+					st.cycle_members_match(rm, props_ptr, props_len, calls_ptr, calls_len,
+						ctors_ptr, ctors_len, indices_ptr, indices_len)
+				} {
+					return rm
+				}
+			}
+		}
+	} else if cached_mid := st.cycle_temp_cache.get(h) {
+		rm := st.members.get(cached_mid)
+		if unsafe {
+			st.cycle_members_match(rm, props_ptr, props_len, calls_ptr, calls_len,
+				ctors_ptr, ctors_len, indices_ptr, indices_len)
+		} {
+			return rm
+		}
 	}
 	mut has_req := false
 	unsafe {
@@ -1563,6 +1697,13 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyIn
 			number_index_ty:   num_ix_ty
 			has_required_prop: has_req
 		})
+		if st.shared {
+			if !isnil(st.shared_cycle_temp_cache) {
+				st.shared_cycle_temp_cache.insert_or_get(h, mid)
+			}
+		} else {
+			st.cycle_temp_cache.set(h, mid)
+		}
 		return st.members.get(mid)
 	}
 }
@@ -3724,6 +3865,11 @@ pub fn (mut st TypeStore) free() {
 				free(st.shared_pair_tr_cache)
 				st.shared_pair_tr_cache = nil
 			}
+			if !isnil(st.shared_cycle_temp_cache) {
+				st.shared_cycle_temp_cache.free()
+				free(st.shared_cycle_temp_cache)
+				st.shared_cycle_temp_cache = nil
+			}
 			if !isnil(st.shared_inst_cache) {
 				st.shared_inst_cache.free()
 				free(st.shared_inst_cache)
@@ -3837,5 +3983,6 @@ pub fn (mut st TypeStore) free() {
 		st.fn_type_by_sig.free()
 		st.sig_pred_map.free()
 		st.sig_mat_map.free()
+		st.cycle_temp_cache.free()
 	}
 }
