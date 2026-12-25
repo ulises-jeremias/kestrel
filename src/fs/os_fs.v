@@ -95,10 +95,14 @@ pub fn (f &OsFS) read_file(path string) ?string {
 @[direct_array_access]
 fn decode_source_bytes(raw string) string {
 	if raw.len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
-		return raw[3..]
+		trimmed := raw[3..].clone()
+		unsafe { raw.free() }
+		return trimmed
 	}
 	if _unlikely_(raw.len >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF))) {
-		return decode_utf16_source_bytes(raw)
+		decoded := decode_utf16_source_bytes(raw)
+		unsafe { raw.free() }
+		return decoded
 	}
 	return raw
 }
@@ -465,11 +469,18 @@ pub fn (mut c DirCache) disable_and_clear() {
 pub fn (mut c DirCache) clear() {
 	c.mu.lock()
 	c.gen++
-	c.file_exists_.clear()
-	c.dir_exists_.clear()
-	c.entries_.clear()
-	c.realpath_.clear()
-	c.stat_.clear()
+	unsafe {
+		c.file_exists_.free()
+		c.dir_exists_.free()
+		c.entries_.free()
+		c.realpath_.free()
+		c.stat_.free()
+	}
+	c.file_exists_ = map[string]bool{}
+	c.dir_exists_ = map[string]bool{}
+	c.entries_ = map[string]AccessibleEntries{}
+	c.realpath_ = map[string]string{}
+	c.stat_ = map[string]FileStat{}
 	c.mu.unlock()
 }
 
@@ -539,7 +550,7 @@ pub fn (c &DirCache) file_exists(path string) bool {
 	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
 		if self.gen == g {
-			self.file_exists_[path] = res
+			self.file_exists_[path.clone()] = res
 		}
 		self.mu.unlock()
 	}
@@ -575,7 +586,7 @@ pub fn (c &DirCache) directory_exists(path string) bool {
 	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
 		if self.gen == g {
-			self.dir_exists_[path] = res
+			self.dir_exists_[path.clone()] = res
 		}
 		self.mu.unlock()
 	}
@@ -612,7 +623,7 @@ pub fn (mut c DirCache) get_accessible_entries(path string) AccessibleEntries {
 	if en && stdatomic.load_u64(&c.enabled) != 0 {
 		c.mu.lock()
 		if c.gen == g {
-			c.entries_[path] = res
+			c.entries_[path.clone()] = res
 		}
 		c.mu.unlock()
 	}
@@ -636,7 +647,7 @@ pub fn (c &DirCache) realpath(path string) string {
 	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
 		if self.gen == g {
-			self.realpath_[path] = res
+			self.realpath_[path.clone()] = res
 		}
 		self.mu.unlock()
 	}
@@ -660,7 +671,7 @@ pub fn (c &DirCache) stat(path string) FileStat {
 	if en && stdatomic.load_u64(&self.enabled) != 0 {
 		self.mu.lock()
 		if self.gen == g {
-			self.stat_[path] = res
+			self.stat_[path.clone()] = res
 		}
 		self.mu.unlock()
 	}

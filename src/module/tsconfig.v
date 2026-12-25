@@ -1075,8 +1075,12 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 	}
 
 	if visitor.results.len == 1 {
-		visitor.results[0].sort()
-		return visitor.results[0]
+		mut res := visitor.results[0]
+		res.sort()
+		unsafe {
+			(&array(voidptr(&visitor.results))).free()
+		}
+		return res
 	}
 	mut total := 0
 	for i in 0 .. visitor.results.len {
@@ -1088,6 +1092,12 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		for item in visitor.results[i] {
 			out << item
 		}
+		unsafe {
+			(&array(voidptr(&visitor.results[i]))).free()
+		}
+	}
+	unsafe {
+		(&array(voidptr(&visitor.results))).free()
 	}
 	return out
 }
@@ -2552,6 +2562,9 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 				}
 			}
 		}
+		unsafe {
+			(&array(voidptr(&matched))).free()
+		}
 	}
 
 	mut result := []string{cap: literal_order.len + wildcard_order.len + json_order.len}
@@ -2566,7 +2579,13 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 	for k in json_order {
 		result << json_map[k]
 	}
-	return result, literal_order.len
+	n_literals := literal_order.len
+	unsafe {
+		(&array(voidptr(&literal_order))).free()
+		(&array(voidptr(&wildcard_order))).free()
+		(&array(voidptr(&json_order))).free()
+	}
+	return result, n_literals
 }
 
 pub fn get_wildcard_directories(include []string, exclude []string, cmp_opts fs.ComparePathsOptions) map[string]bool {

@@ -608,7 +608,138 @@ pub mut:
 	version_traces       []TraceEntry
 	peer_deps_loaded     bool
 	peer_deps_str        string
+	export_keys_loaded   bool
+	export_key_indices   []int
+	import_keys_loaded   bool
+	import_key_indices   []int
+	cleared              bool
 	mu                   sync.Mutex
+}
+
+fn compute_sorted_pattern_indices(lookup_table &JsonValue) []int {
+	mut indices := []int{cap: lookup_table.properties.len}
+	for i, prop in lookup_table.properties {
+		k := prop.key
+		if k.count('*') == 1 || k.ends_with('/') {
+			indices << i
+		}
+	}
+	if indices.len > 1 {
+		props := lookup_table.properties
+		indices.sort_with_compare(fn [props] (a &int, b &int) int {
+			return compare_pattern_keys(props[*a].key, props[*b].key)
+		})
+	}
+	return indices
+}
+
+pub fn (mut p PackageJson) get_pattern_indices(is_imports bool) []int {
+	p.mu.lock()
+	if is_imports {
+		if p.import_keys_loaded {
+			res := p.import_key_indices
+			p.mu.unlock()
+			return res
+		}
+		p.import_keys_loaded = true
+		p.import_key_indices = compute_sorted_pattern_indices(&p.fields.imports)
+		res := p.import_key_indices
+		p.mu.unlock()
+		return res
+	}
+	if p.export_keys_loaded {
+		res := p.export_key_indices
+		p.mu.unlock()
+		return res
+	}
+	p.export_keys_loaded = true
+	p.export_key_indices = compute_sorted_pattern_indices(&p.fields.exports)
+	res := p.export_key_indices
+	p.mu.unlock()
+	return res
+}
+
+fn free_expected_string_map(mut m ExpectedStringMap) {
+	if m.value.len > 0 {
+		for _, v in m.value {
+			unsafe {
+				if v.len > 0 {
+					v.free()
+				}
+			}
+		}
+	}
+	unsafe {
+		m.value.free()
+	}
+	m.value = map[string]string{}
+	m.valid = false
+}
+
+pub fn free_package_json(mut p PackageJson) {
+	p.mu.lock()
+	if p.cleared {
+		p.mu.unlock()
+		return
+	}
+	p.cleared = true
+	// Keep fields.name.value, fields.version.value, peer_deps_str intact because PackageId
+	// shallow-copies them into ResolvedModule / Program outputs.
+	unsafe {
+		if p.fields.pkg_type.value.len > 0 {
+			p.fields.pkg_type.value.free()
+			p.fields.pkg_type.value = ''
+		}
+		if p.fields.tsconfig.value.len > 0 {
+			p.fields.tsconfig.value.free()
+			p.fields.tsconfig.value = ''
+		}
+		if p.fields.main.value.len > 0 {
+			p.fields.main.value.free()
+			p.fields.main.value = ''
+		}
+		if p.fields.module_field.value.len > 0 {
+			p.fields.module_field.value.free()
+			p.fields.module_field.value = ''
+		}
+		if p.fields.types.value.len > 0 {
+			p.fields.types.value.free()
+			p.fields.types.value = ''
+		}
+		if p.fields.typings.value.len > 0 {
+			p.fields.typings.value.free()
+			p.fields.typings.value = ''
+		}
+	}
+	free_json_value(mut p.fields.side_effects)
+	free_json_value(mut p.fields.types_versions)
+	free_json_value(mut p.fields.imports)
+	free_json_value(mut p.fields.exports)
+	free_expected_string_map(mut p.fields.dependencies)
+	free_expected_string_map(mut p.fields.dev_dependencies)
+	free_expected_string_map(mut p.fields.peer_dependencies)
+	free_expected_string_map(mut p.fields.optional_dependencies)
+	unsafe {
+		// Strings in version_paths (pattern, version, subs elements) alias JsonValue strings
+		// already freed by free_json_value(mut p.fields.types_versions), so free array backing only.
+		for mut e in p.version_paths.paths.entries {
+			if mut subs := e.substitutions {
+				(&array(voidptr(&subs))).free()
+			}
+		}
+		(&array(voidptr(&p.version_paths.paths.entries))).free()
+		p.version_paths = VersionPaths{}
+		for mut t in p.version_traces {
+			(&array(voidptr(&t.args))).free()
+		}
+		(&array(voidptr(&p.version_traces))).free()
+		p.version_traces = []TraceEntry{}
+		p.export_key_indices.free()
+		p.export_key_indices = []int{}
+		p.import_key_indices.free()
+		p.import_key_indices = []int{}
+	}
+	p.mu.unlock()
 }
 
 pub fn (mut p PackageJson) get_version_paths(mut trace_out []TraceEntry, record_trace bool) VersionPaths {
@@ -940,7 +1071,7 @@ pub fn (mut c PackageJsonCache) set(package_json_path string, info &InfoCacheEnt
 		c.shards[si].mu.unlock()
 		return existing
 	}
-	c.shards[si].cache[key] = info
+	c.shards[si].cache[key.clone()] = info
 	c.shards[si].mu.unlock()
 	return info
 }
@@ -1004,9 +1135,27 @@ pub fn (mut c PackageJsonCache) clear() {
 	stdatomic.store_u64(&c.has_path_entries, 0)
 	for i in 0 .. package_json_cache_shards {
 		c.shards[i].mu.lock()
-		c.shards[i].cache.clear()
+		for _, entry in c.shards[i].cache {
+			if !isnil(entry) {
+				if mut pj := entry.contents {
+					free_package_json(mut pj)
+				}
+			}
+		}
+		for _, item in c.shards[i].dir_entries {
+			if !isnil(item.entry) {
+				if mut pj := item.entry.contents {
+					free_package_json(mut pj)
+				}
+			}
+		}
+		unsafe {
+			c.shards[i].cache.free()
+			c.shards[i].dir_entries.free()
+		}
+		c.shards[i].cache = map[string]&InfoCacheEntry{}
+		c.shards[i].dir_entries = []PackageJsonDirItem{}
 		c.shards[i].dir_heads.free()
-		c.shards[i].dir_entries.clear()
 		c.shards[i].mu.unlock()
 	}
 }

@@ -141,11 +141,13 @@ pub fn (o &OverlayFS) read_file(path string) ?string {
 	mut self := unsafe { o }
 	self.mu.rlock()
 	if entry := self.overlays[key] {
-		self.mu.runlock()
 		if entry.deleted {
+			self.mu.runlock()
 			return none
 		}
-		return entry.content
+		res := entry.content.clone()
+		self.mu.runlock()
+		return res
 	}
 	self.mu.runlock()
 	return o.base.read_file(path)

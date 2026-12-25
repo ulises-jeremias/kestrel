@@ -1288,3 +1288,68 @@ fn test_vitest_chai_and_config_stem_priority_parity() {
 	assert parsed.file_names == ['/vitchai/cfg/src/dup.js', '/vitchai/cfg/src/dup.ts',
 		'/vitchai/cfg/src/only_ts.ts']
 }
+
+fn test_resolver_clear_caches_and_stack_probe_parity() {
+	mut ov := make_test_vfs('/modmem')
+	// UTF-8 BOM package.json with wildcard exports, #imports, typesVersions, peerDependencies
+	ov.set_overlay('/modmem/node_modules/peer-dep/package.json', '{"name":"peer-dep","version":"1.2.3"}',
+		1)
+	ov.set_overlay('/modmem/node_modules/peer-dep/index.d.ts', 'export const p: number;',
+		1)
+	ov.set_overlay('/modmem/node_modules/bom-pkg/package.json', '\xef\xbb\xbf{"name":"bom-pkg","version":"2.0.0","exports":{".":{"types":"./dist/index.d.ts","default":"./dist/index.js"},"./*":{"types":"./dist/*.d.ts","default":"./dist/*.js"}},"imports":{"#sub/*":"./src/sub/*.ts"},"peerDependencies":{"peer-dep":"^1.0.0"}}',
+		1)
+	ov.set_overlay('/modmem/node_modules/bom-pkg/dist/index.d.ts', 'export const ok: boolean;',
+		1)
+	ov.set_overlay('/modmem/node_modules/bom-pkg/dist/util.d.ts', 'export const u: string;',
+		1)
+	ov.set_overlay('/modmem/node_modules/bom-pkg/src/sub/helper.ts', 'export const h = 1;',
+		1)
+	ov.set_overlay('/modmem/src/nested/deep/app.ts', "import 'bom-pkg';\nimport 'bom-pkg/util';\nimport './rel';\nimport 'missing-pkg';",
+		1)
+	ov.set_overlay('/modmem/src/nested/deep/rel.tsx', 'export const R = () => null;', 1)
+
+	mut resolver := new_module_resolver(ov, '/modmem', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+	})
+	r_root, _ := resolver.resolve_module_name('bom-pkg', '/modmem/src/nested/deep/app.ts',
+		.esnext, none)
+	assert r_root.resolved_file_name == '/modmem/node_modules/bom-pkg/dist/index.d.ts'
+	assert r_root.package_id.name == 'bom-pkg'
+	assert r_root.package_id.version == '2.0.0'
+	assert r_root.package_id.peer_dependencies == '+peer-dep@1.2.3'
+
+	r_sub, _ := resolver.resolve_module_name('bom-pkg/util', '/modmem/src/nested/deep/app.ts',
+		.esnext, none)
+	assert r_sub.resolved_file_name == '/modmem/node_modules/bom-pkg/dist/util.d.ts'
+
+	r_imp, _ := resolver.resolve_module_name('#sub/helper', '/modmem/node_modules/bom-pkg/src/entry.ts',
+		.esnext, none)
+	assert r_imp.resolved_file_name == '/modmem/node_modules/bom-pkg/src/sub/helper.ts'
+
+	r_rel, _ := resolver.resolve_module_name('./rel', '/modmem/src/nested/deep/app.ts',
+		.commonjs, none)
+	assert r_rel.resolved_file_name == '/modmem/src/nested/deep/rel.tsx'
+
+	r_miss, _ := resolver.resolve_module_name('missing-pkg', '/modmem/src/nested/deep/app.ts',
+		.esnext, none)
+	assert !r_miss.is_resolved()
+
+	// clear_caches() must be idempotent, preserve returned PackageId values, and allow clean re-resolution.
+	resolver.clear_caches()
+	resolver.clear_caches()
+	assert r_root.package_id.name == 'bom-pkg'
+	assert r_root.package_id.version == '2.0.0'
+	assert r_root.package_id.peer_dependencies == '+peer-dep@1.2.3'
+
+	r_sub2, _ := resolver.resolve_module_name('bom-pkg/util', '/modmem/src/nested/deep/app.ts',
+		.esnext, none)
+	assert r_sub2.resolved_file_name == '/modmem/node_modules/bom-pkg/dist/util.d.ts'
+
+	mut parsed_json := parse_jsonc('{"a":"hello","b":[1,"world",{"nested":"ok"}]}', JsonParseOptions{
+		allow_comments: true
+	})
+	assert !parsed_json.has_errors()
+	free_json_value(mut parsed_json.root)
+	assert parsed_json.root.kind == .not_present
+}

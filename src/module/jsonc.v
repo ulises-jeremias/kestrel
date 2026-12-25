@@ -273,15 +273,52 @@ pub fn (r &JsonParseResult) has_errors() bool {
 	return r.diagnostics.len > 0
 }
 
+pub fn free_json_value(mut v JsonValue) {
+	if v.kind == .string_kind {
+		if v.str_val.len > 0 {
+			unsafe { v.str_val.free() }
+		}
+		v.str_val = ''
+	} else if v.kind == .array_kind {
+		for i in 0 .. v.elements.len {
+			free_json_value(mut v.elements[i])
+		}
+		if v.elements.cap > 0 {
+			unsafe { v.elements.free() }
+		}
+		v.elements = []JsonValue{}
+	} else if v.kind == .object_kind {
+		for i in 0 .. v.properties.len {
+			if v.properties[i].key.len > 0 {
+				unsafe { v.properties[i].key.free() }
+			}
+			free_json_value(mut v.properties[i].value)
+		}
+		if v.properties.cap > 0 {
+			unsafe { v.properties.free() }
+		}
+		v.properties = []JsonProperty{}
+	}
+	v.kind = .not_present
+}
+
 pub fn parse_jsonc(text string, opts JsonParseOptions) JsonParseResult {
-	buf := unsafe { text.bytes() }
+	buf := unsafe {
+		array{
+			data:         text.str
+			len:          text.len
+			cap:          text.len
+			element_size: 1
+			flags:        .is_slice | .noscan_data
+		}
+	}
 	mut p := JsoncParser{
 		buf:  buf
 		n:    buf.len
 		opts: opts
 	}
 	// Skip UTF-8 BOM if present
-	if p.n >= 3 && buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf {
+	if p.n >= 3 && p.buf[0] == 0xef && p.buf[1] == 0xbb && p.buf[2] == 0xbf {
 		p.pos = 3
 	}
 	p.skip_trivia()
@@ -641,7 +678,7 @@ fn (mut p JsoncParser) parse_object() JsonValue {
 					}
 				}
 			} else {
-				seen[key] = props.len
+				seen[key.clone()] = props.len
 				props << JsonProperty{
 					key:     key
 					key_pos: i32(key_start)
@@ -676,7 +713,7 @@ fn (mut p JsoncParser) parse_object() JsonValue {
 				if props.len >= 8 {
 					seen_init = true
 					for i, pr in props {
-						seen[pr.key] = i
+						seen[pr.key.clone()] = i
 					}
 				}
 			}
@@ -704,6 +741,11 @@ fn (mut p JsoncParser) parse_object() JsonValue {
 			break
 		}
 		p.emit_error(i32(p.pos), 1, 1005, ',')
+	}
+	if seen_init {
+		unsafe {
+			seen.free()
+		}
 	}
 	return JsonValue{
 		kind:       .object_kind
@@ -975,7 +1017,7 @@ fn (mut p JsoncParser) parse_number() JsonValue {
 			}
 		}
 	}
-	num_str := unsafe { tos(&p.buf[start], p.pos - start).clone() }
+	num_str := unsafe { tos(&p.buf[start], p.pos - start) }
 	num := strconv.atof64(num_str) or { 0.0 }
 	return JsonValue{
 		kind:    .number_kind
@@ -1262,11 +1304,16 @@ fn (mut p JsoncParser) parse_expected_string_fast() (ExpectedString, bool) {
 			}
 		}
 	}
-	v := p.parse_value()
+	mut v := p.parse_value()
 	if p.diags.len > 0 {
+		free_json_value(mut v)
 		return ExpectedString{}, false
 	}
-	return parse_expected_string(v), true
+	es := parse_expected_string(v)
+	if v.kind != .string_kind {
+		free_json_value(mut v)
+	}
+	return es, true
 }
 
 // parse_package_json_selective parses only the PackageJson fields used during
@@ -1274,7 +1321,15 @@ fn (mut p JsoncParser) parse_expected_string_fast() (ExpectedString, bool) {
 // zero DOM or string allocations.
 @[direct_array_access]
 pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
-	buf := unsafe { text.bytes() }
+	buf := unsafe {
+		array{
+			data:         text.str
+			len:          text.len
+			cap:          text.len
+			element_size: 1
+			flags:        .is_slice | .noscan_data
+		}
+	}
 	mut p := JsoncParser{
 		buf:  buf
 		n:    buf.len
@@ -1285,7 +1340,7 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 			file_name:             'package.json'
 		}
 	}
-	if p.n >= 3 && buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf {
+	if p.n >= 3 && p.buf[0] == 0xef && p.buf[1] == 0xbb && p.buf[2] == 0xbf {
 		p.pos = 3
 	}
 	if !p.skip_strict_trivia() || p.pos >= p.n || p.buf[p.pos] != `{` {
@@ -1437,8 +1492,9 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 				if !p.skip_strict_trivia() || p.pos >= p.n {
 					return PackageJsonFields{}, false
 				}
-				v := p.parse_value()
+				mut v := p.parse_value()
 				if p.diags.len > 0 {
+					free_json_value(mut v)
 					return PackageJsonFields{}, false
 				}
 				match key_kind {
@@ -1446,7 +1502,24 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 					10 { fields.types_versions = v }
 					11 { fields.imports = v }
 					12 { fields.exports = v }
-					13 { fields.peer_dependencies = parse_expected_string_map(v) }
+					13 {
+						fields.peer_dependencies = parse_expected_string_map(v)
+						if v.kind == .object_kind {
+							for i in 0 .. v.properties.len {
+								if v.properties[i].value.kind != .string_kind {
+									if v.properties[i].key.len > 0 {
+										unsafe { v.properties[i].key.free() }
+									}
+									free_json_value(mut v.properties[i].value)
+								}
+							}
+							if v.properties.cap > 0 {
+								unsafe { v.properties.free() }
+							}
+						} else {
+							free_json_value(mut v)
+						}
+					}
 					else {}
 				}
 			}
