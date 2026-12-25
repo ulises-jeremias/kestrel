@@ -70,7 +70,10 @@ pub fn new_flow_pool(cap int) FlowPool {
 		}
 	}
 	eff_cap := if cap < 2 { 2 } else { cap }
-	ptr := mem.alloc_noscan_array[FlowNode](eff_cap)
+	ptr := mem.alloc_noscan_raw(uint(eff_cap) * uint(sizeof(FlowNode)))
+	unsafe {
+		C.memset(ptr, 0, sizeof(FlowNode))
+	}
 	nodes := unsafe {
 		array{
 			data:         ptr
@@ -92,7 +95,10 @@ fn (mut p FlowPool) ensure_nodes_init() {
 		return
 	}
 	if p.unmanaged {
-		p.nodes = make_unmanaged_array[FlowNode](8, 1)
+		p.nodes = make_unmanaged_array_raw[FlowNode](8, 1)
+		unsafe {
+			C.memset(p.nodes.data, 0, sizeof(FlowNode))
+		}
 	} else {
 		p.nodes = []FlowNode{len: 1, cap: 8}
 	}
@@ -137,12 +143,14 @@ pub fn (mut p FlowPool) alloc(flags FlowFlags, flow_container mem.NodeId) mem.Fl
 	id := mem.FlowId(p.nodes.len)
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
-			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
+			grow_unmanaged_array_raw(mut p.nodes, p.nodes.len + 1)
 		}
 		unsafe {
 			mut slot := &(&FlowNode(p.nodes.data))[id]
-			slot.flags = flags
-			slot.flow_container = flow_container
+			*slot = FlowNode{
+				flags:          flags
+				flow_container: flow_container
+			}
 			p.nodes.len++
 		}
 		return id
@@ -162,14 +170,16 @@ pub fn (mut p FlowPool) alloc_ex(flags FlowFlags, node mem.NodeId, antecedent me
 	id := mem.FlowId(p.nodes.len)
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
-			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
+			grow_unmanaged_array_raw(mut p.nodes, p.nodes.len + 1)
 		}
 		unsafe {
 			mut slot := &(&FlowNode(p.nodes.data))[id]
-			slot.flags = flags
-			slot.node = node
-			slot.flow_container = flow_container
-			slot.antecedent = antecedent
+			*slot = FlowNode{
+				flags:          flags
+				node:           node
+				flow_container: flow_container
+				antecedent:     antecedent
+			}
 			p.nodes.len++
 		}
 		return id
@@ -191,17 +201,19 @@ pub fn (mut p FlowPool) alloc_switch_clause(antecedent mem.FlowId, switch_stmt m
 	id := mem.FlowId(p.nodes.len)
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
-			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
+			grow_unmanaged_array_raw(mut p.nodes, p.nodes.len + 1)
 		}
 		unsafe {
 			mut slot := &(&FlowNode(p.nodes.data))[id]
-			slot.flags = flow_switch_clause
-			slot.node = switch_stmt
-			slot.flow_container = flow_container
-			slot.antecedent = antecedent
-			slot.switch_statement = switch_stmt
-			slot.clause_start = clause_start
-			slot.clause_end = clause_end
+			*slot = FlowNode{
+				flags:            flow_switch_clause
+				node:             switch_stmt
+				flow_container:   flow_container
+				antecedent:       antecedent
+				switch_statement: switch_stmt
+				clause_start:     clause_start
+				clause_end:       clause_end
+			}
 			p.nodes.len++
 		}
 		return id
@@ -237,17 +249,19 @@ pub fn (mut p FlowPool) alloc_reduce_label(target mem.FlowId, reduce_antecedents
 	}
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
-			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
+			grow_unmanaged_array_raw(mut p.nodes, p.nodes.len + 1)
 		}
 		unsafe {
 			mut slot := &(&FlowNode(p.nodes.data))[id]
-			slot.flags = flow_reduce_label
-			slot.flow_container = flow_container
-			slot.antecedent = antecedent
-			slot.reduce_target = target
-			slot.list_start = rstart
-			slot.list_len = u16(n)
-			slot.list_cap = u16(n)
+			*slot = FlowNode{
+				flags:          flow_reduce_label
+				flow_container: flow_container
+				antecedent:     antecedent
+				reduce_target:  target
+				list_start:     rstart
+				list_len:       u16(n)
+				list_cap:       u16(n)
+			}
 			p.nodes.len++
 		}
 		return id
@@ -285,17 +299,19 @@ pub fn (mut p FlowPool) alloc_reduce_label_from(target mem.FlowId, src_label mem
 	}
 	if p.unmanaged {
 		if p.nodes.len >= p.nodes.cap {
-			grow_unmanaged_array(mut p.nodes, p.nodes.len + 1)
+			grow_unmanaged_array_raw(mut p.nodes, p.nodes.len + 1)
 		}
 		unsafe {
 			mut slot := &(&FlowNode(p.nodes.data))[id]
-			slot.flags = flow_reduce_label
-			slot.flow_container = flow_container
-			slot.antecedent = antecedent
-			slot.reduce_target = target
-			slot.list_start = rstart
-			slot.list_len = u16(n)
-			slot.list_cap = u16(n)
+			*slot = FlowNode{
+				flags:          flow_reduce_label
+				flow_container: flow_container
+				antecedent:     antecedent
+				reduce_target:  target
+				list_start:     rstart
+				list_len:       u16(n)
+				list_cap:       u16(n)
+			}
 			p.nodes.len++
 		}
 		return id

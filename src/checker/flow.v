@@ -1566,13 +1566,17 @@ fn (mut c Checker) narrow_type_by_call(ant_ty mem.TypeId, call_node mem.NodeId, 
 	c.active_flow_calls.set(ckey, 1)
 	mut out := ant_ty
 	mut call_sig := c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
-	if call_sig == mem.nil_signature_id {
+	if call_sig == mem.nil_signature_id || !c.store.get_sig(call_sig).has_type_predicate() {
 		callee_ty := c.check_expression(callee)
 		sigs := c.get_call_signatures_of_type(callee_ty)
 		mut pred_sigs := 0
 		mut first_pred_sig := mem.nil_signature_id
 		for sid in sigs {
 			s := c.store.get_sig(sid)
+			has_rest_s := (s.flags & sig_has_rest_parameter) != 0
+			if !has_rest_s && args.len > int(s.params_len) {
+				continue
+			}
 			if s.has_type_predicate() {
 				spred := c.get_sig_predicate(sid)
 				if spred.kind == .asserts_ident || spred.kind == .asserts_this {
@@ -1591,11 +1595,13 @@ fn (mut c Checker) narrow_type_by_call(ant_ty mem.TypeId, call_node mem.NodeId, 
 					call_sig = first_pred_sig
 				}
 			}
-			if call_sig == mem.nil_signature_id && !c.active_call_exprs.contains(ckey) {
+			if (call_sig == mem.nil_signature_id
+				|| !c.store.get_sig(call_sig).has_type_predicate())
+				&& !c.active_call_exprs.contains(ckey) {
 				c.check_expression(call_node)
 				call_sig = c.resolved_call_sigs.get_or_default(ckey, mem.nil_signature_id)
 			}
-			if call_sig == mem.nil_signature_id {
+			if call_sig == mem.nil_signature_id || !c.store.get_sig(call_sig).has_type_predicate() {
 				call_sig = first_pred_sig
 			}
 		}
@@ -3389,21 +3395,16 @@ fn (mut c Checker) flow_extract_discriminant_unit_prop(ty mem.TypeId, prop_atom 
 
 @[inline]
 fn (mut c Checker) flow_discriminant_atom(idx int) mem.AtomId {
-	k := u64(idx + 1)
-	if cached := c.flow_assign_cache.get(k) {
-		return mem.AtomId(cached)
+	if !c.flow_disc_atoms_init {
+		c.flow_disc_atoms[0] = c.intern_atom('type')
+		c.flow_disc_atoms[1] = c.intern_atom('_tag')
+		c.flow_disc_atoms[2] = c.intern_atom('kind')
+		c.flow_disc_atoms[3] = c.intern_atom('tag')
+		c.flow_disc_atoms[4] = c.intern_atom('status')
+		c.flow_disc_atoms[5] = c.intern_atom('__typename')
+		c.flow_disc_atoms_init = true
 	}
-	name := match idx {
-		0 { 'type' }
-		1 { '_tag' }
-		2 { 'kind' }
-		3 { 'tag' }
-		4 { 'status' }
-		else { '__typename' }
-	}
-	a := c.intern_atom(name)
-	c.flow_assign_cache.set(k, mem.TypeId(a))
-	return a
+	return c.flow_disc_atoms[idx]
 }
 
 fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.TypeId) bool {
@@ -3421,8 +3422,24 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 			}
 		}
 	}
+	can_cache := u32(a) < u32(0x7FFF_FFFF) && u32(b) < u32(0x7FFF_FFFF)
+		&& c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
+		&& c.resolving_members.len == 0
+	mut pkey := u64(0)
+	if can_cache {
+		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
+		hi := if u32(a) < u32(b) { u32(b) } else { u32(a) }
+		pkey = (u64(1) << 62) | (u64(lo) << 31) | u64(hi)
+		if cached := c.flow_assign_cache.get(pkey) {
+			return cached != mem.nil_type_id
+		}
+	}
+	if !c.flow_disc_atoms_init {
+		c.flow_discriminant_atom(0)
+	}
+	mut disjoint := false
 	for di in 0 .. 6 {
-		atom := c.flow_discriminant_atom(di)
+		atom := c.flow_disc_atoms[di]
 		ua := c.flow_extract_discriminant_unit_prop(a, atom, 0)
 		if ua == mem.nil_type_id {
 			continue
@@ -3435,11 +3452,15 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 			uaf := c.store.flags(ua)
 			ubf := c.store.flags(ub)
 			if ((uaf | ubf) & (tf_enum_literal | tf_never | tf_any | tf_unknown)) == 0 {
-				return true
+				disjoint = true
+				break
 			}
 		}
 	}
-	return false
+	if can_cache {
+		c.flow_assign_cache.set(pkey, if disjoint { c.store.true_type } else { mem.nil_type_id })
+	}
+	return disjoint
 }
 
 fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeId, depth int) bool {

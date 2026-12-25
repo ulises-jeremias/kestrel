@@ -339,6 +339,8 @@ pub mut:
 	global_function_ty         mem.TypeId
 	fn_prop_atoms_init         bool
 	fn_prop_atoms              [7]mem.AtomId
+	flow_disc_atoms_init       bool
+	flow_disc_atoms            [6]mem.AtomId
 	object_prop_cache          mem.SwissMapU64[u32]
 	expanded_alias_cache       mem.FlatMapU64[mem.TypeId]
 	base_rel_miss_cache        mem.FlatMapU64[u8]
@@ -1072,6 +1074,24 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 			c.resolved_call_sigs.shrink_to_fit()
 		}
 		c.active_call_exprs.clear()
+		for k in c.inf_ctx_used .. c.inf_ctx_pool.len {
+			if c.inf_ctx_pool[k].has_tp_cache.count() > 2048 {
+				c.inf_ctx_pool[k].has_tp_cache.clear()
+				c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].visited_pos.count() > 2048 {
+				c.inf_ctx_pool[k].visited_pos.clear()
+				c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].visited_neg.count() > 2048 {
+				c.inf_ctx_pool[k].visited_neg.clear()
+				c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].tp_seen.count() > 256 {
+				c.inf_ctx_pool[k].tp_seen.clear()
+				c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
+			}
+		}
 		if c.instantiation_cache.count() > 131072 {
 			c.instantiation_cache.clear()
 			c.instantiation_cache.shrink_to_fit()

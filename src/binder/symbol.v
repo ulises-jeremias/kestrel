@@ -173,27 +173,6 @@ const empty_atom_ids = []mem.AtomId{}
 const empty_flat_map_u32 = mem.FlatMapU32{}
 
 @[inline]
-fn make_unmanaged_array[T](cap int, init_len int) []T {
-	c := if cap < 2 {
-		2
-	} else if cap < init_len {
-		init_len
-	} else {
-		cap
-	}
-	ptr := mem.alloc_noscan_array[T](c)
-	return unsafe {
-		array{
-			data:         ptr
-			len:          init_len
-			cap:          c
-			element_size: int(sizeof(T))
-			flags:        .noscan
-		}
-	}
-}
-
-@[inline]
 fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
 	c := if cap < 2 {
 		2
@@ -209,31 +188,6 @@ fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
 			len:          init_len
 			cap:          c
 			element_size: int(sizeof(T))
-			flags:        .noscan
-		}
-	}
-}
-
-fn grow_unmanaged_array[T](mut arr []T, min_cap int) {
-	if arr.data == unsafe { nil } || arr.cap == 0 {
-		new_cap := if min_cap < 4 { 4 } else { min_cap }
-		arr = make_unmanaged_array[T](new_cap, arr.len)
-		return
-	}
-	mut new_cap := arr.cap * 2
-	if new_cap < min_cap {
-		new_cap = min_cap
-	}
-	elem_sz := uint(sizeof(T))
-	old_bytes := uint(arr.cap) * elem_sz
-	new_bytes := uint(new_cap) * elem_sz
-	next := mem.realloc_noscan_zero(arr.data, old_bytes, new_bytes)
-	unsafe {
-		arr = array{
-			data:         next
-			len:          arr.len
-			cap:          new_cap
-			element_size: int(elem_sz)
 			flags:        .noscan
 		}
 	}
@@ -330,8 +284,12 @@ pub fn new_symbol_table_pool_ex(cap int, arena_hint int, use_small bool) SymbolT
 	if use_small {
 		ak_cap := if arena_hint < 8 { 8 } else { arena_hint }
 		t_cap := if cap < 4 { 4 } else { cap }
+		tables := make_unmanaged_array_raw[SymbolTableData](t_cap, 1)
+		unsafe {
+			C.memset(tables.data, 0, sizeof(SymbolTableData))
+		}
 		return SymbolTablePool{
-			tables:           make_unmanaged_array[SymbolTableData](t_cap, 1)
+			tables:           tables
 			arena_keys:       make_unmanaged_array_raw[mem.AtomId](ak_cap, 0)
 			arena_vals:       make_unmanaged_array_raw[mem.SymbolId](ak_cap, 0)
 			use_small:        true
@@ -353,29 +311,38 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 	id := SymbolTableId(p.tables.len)
 	if p.unmanaged_tables {
 		if p.tables.len >= p.tables.cap {
-			grow_unmanaged_array(mut p.tables, p.tables.len + 1)
+			grow_unmanaged_array_raw(mut p.tables, p.tables.len + 1)
 		}
 		if initial_cap <= small_table_max_cap {
 			unsafe {
 				mut slot := &(&SymbolTableData(p.tables.data))[id]
+				slot.small_off = 0
+				slot.small_len = 0
+				slot.small_cap = 0
 				slot.use_small = true
+				slot.use_unmanaged_map = false
 				p.tables.len++
 			}
 			return id
 		}
 		unsafe {
 			if p.overflow.cap == 0 {
-				p.overflow = make_unmanaged_array[UnmanagedSymbolTableOverflow](4, 0)
+				p.overflow = make_unmanaged_array_raw[UnmanagedSymbolTableOverflow](4, 0)
 			} else if p.overflow.len >= p.overflow.cap {
-				grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
+				grow_unmanaged_array_raw(mut p.overflow, p.overflow.len + 1)
 			}
 			ov_idx := u32(p.overflow.len)
 			mut ov := &(&UnmanagedSymbolTableOverflow(p.overflow.data))[ov_idx]
-			ov.u_entries = new_unmanaged_map_u32(initial_cap)
-			ov.u_keys = make_unmanaged_array_raw[mem.AtomId](initial_cap, 0)
+			*ov = UnmanagedSymbolTableOverflow{
+				u_entries: new_unmanaged_map_u32(initial_cap)
+				u_keys:    make_unmanaged_array_raw[mem.AtomId](initial_cap, 0)
+			}
 			p.overflow.len++
 			mut slot := &(&SymbolTableData(p.tables.data))[id]
 			slot.small_off = ov_idx
+			slot.small_len = 0
+			slot.small_cap = 0
+			slot.use_small = false
 			slot.use_unmanaged_map = true
 			p.tables.len++
 		}
@@ -428,15 +395,17 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 			m.set(u32(k), u32(v))
 		}
 		if p.overflow.cap == 0 {
-			p.overflow = make_unmanaged_array[UnmanagedSymbolTableOverflow](2, 0)
+			p.overflow = make_unmanaged_array_raw[UnmanagedSymbolTableOverflow](4, 0)
 		} else if p.overflow.len >= p.overflow.cap {
-			grow_unmanaged_array(mut p.overflow, p.overflow.len + 1)
+			grow_unmanaged_array_raw(mut p.overflow, p.overflow.len + 1)
 		}
 		ov_idx := u32(p.overflow.len)
 		unsafe {
 			mut ov := &(&UnmanagedSymbolTableOverflow(p.overflow.data))[ov_idx]
-			ov.u_entries = m
-			ov.u_keys = k_arr
+			*ov = UnmanagedSymbolTableOverflow{
+				u_entries: m
+				u_keys:    k_arr
+			}
 			p.overflow.len++
 		}
 		tbl = &p.tables[table_id]
@@ -777,8 +746,12 @@ pub mut:
 
 pub fn new_symbol_slab(cap int) SymbolSlab {
 	eff_cap := if cap < 8 { 8 } else { cap }
+	items := make_unmanaged_array_raw[SymbolData](eff_cap, 1)
+	unsafe {
+		C.memset(items.data, 0, sizeof(SymbolData))
+	}
 	return SymbolSlab{
-		items:     make_unmanaged_array[SymbolData](eff_cap, 1)
+		items:     items
 		unmanaged: true
 	}
 }
@@ -788,12 +761,14 @@ pub fn (mut s SymbolSlab) alloc(flags SymbolFlags, name_atom mem.AtomId) mem.Sym
 	id := mem.SymbolId(s.items.len)
 	if s.unmanaged {
 		if s.items.len >= s.items.cap {
-			grow_unmanaged_array(mut s.items, s.items.len + 1)
+			grow_unmanaged_array_raw(mut s.items, s.items.len + 1)
 		}
 		unsafe {
 			mut slot := &(&SymbolData(s.items.data))[id]
-			slot.flags = flags
-			slot.name_atom = name_atom
+			*slot = SymbolData{
+				flags:     flags
+				name_atom: name_atom
+			}
 			s.items.len++
 		}
 		return id

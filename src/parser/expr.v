@@ -352,7 +352,7 @@ fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.N
 		if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
 			|| p.tree.kind(arg0) == .no_substitution_template_literal)
 			&& p.tree.literal_text(arg0).len > 0 {
-			p.imports << arg0
+			p.push_import(arg0)
 		}
 	}
 	flags := if is_opt { ast.nf_optional_chain } else { ast.nf_none }
@@ -562,7 +562,7 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 					if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
 						|| p.tree.kind(arg0) == .no_substitution_template_literal)
 						&& p.tree.literal_text(arg0).len > 0 {
-						p.imports << arg0
+						p.push_import(arg0)
 					}
 				}
 				return p.finish_node(p.factory.new_call_expression(prop_acc, mem.nil_node_id,
@@ -588,7 +588,7 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 			if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
 				|| p.tree.kind(arg0) == .no_substitution_template_literal)
 				&& p.tree.literal_text(arg0).len > 0 {
-				p.imports << arg0
+				p.push_import(arg0)
 			}
 		}
 		return p.finish_node(p.factory.new_call_expression(imp_tok, mem.nil_node_id,

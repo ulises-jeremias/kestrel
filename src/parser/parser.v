@@ -54,7 +54,7 @@ struct ParserSnapshot {
 pub struct Parser {
 pub mut:
 	sc                        scanner.Scanner
-	tree                      ast.AstTree
+	tree                      &ast.AstTree = unsafe { nil }
 	factory                   ast.NodeFactory
 	opts                      ast.SourceFileParseOptions
 	source_text               string
@@ -331,10 +331,11 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 	}
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
 	est_scratch := if source_text.len > 4096 { 64 } else { 32 }
+	out.tree = ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts, eff_atoms)
 	mut p := Parser{
 		sc:               scanner.new_scanner(source_text, variant, .es_next, eff_atoms)
-		tree:             ast.new_ast_tree_sized(est_words, est_lists, est_list_nodes, est_texts,
-			eff_atoms)
+		tree:             unsafe { &out.tree }
+		factory:          ast.new_node_factory(unsafe { &out.tree }, true)
 		opts:             opts
 		source_text:      source_text
 		script_kind:      script_kind
@@ -343,7 +344,6 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		list_scratch:     []mem.NodeId{cap: est_scratch}
 		cancel_token:     unsafe { cancel }
 	}
-	p.factory = ast.new_node_factory(&p.tree, true)
 	p.initialize_source_flags()
 
 	// Forward scanner errors into parser diagnostics
@@ -376,6 +376,14 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		}
 	}
 	out.freeze()
+}
+
+@[inline]
+fn (mut p Parser) push_import(id mem.NodeId) {
+	if p.imports.cap == 0 {
+		p.imports = []mem.NodeId{cap: 8}
+	}
+	p.imports << id
 }
 
 @[inline]
@@ -1378,8 +1386,8 @@ fn (mut p Parser) parse_source_file_worker_into(mut out ast.SourceFileData) {
 	out.has_arguments_identifier = p.has_arguments_identifier
 	out.text_len_cached = u32(p.source_text.len)
 	out.jsdoc_cache = p.jsdoc_cache
-	out.tree = p.tree
 	out.frozen = false
+	out.tree_freed = false
 }
 
 fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
@@ -1484,8 +1492,8 @@ fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
 	out.has_arguments_identifier = false
 	out.text_len_cached = u32(p.source_text.len)
 	out.jsdoc_cache = ast.empty_jsdoc_cache
-	out.tree = p.tree
 	out.frozen = false
+	out.tree_freed = false
 }
 
 fn (p &Parser) json_node_span(node mem.NodeId) (int, int) {

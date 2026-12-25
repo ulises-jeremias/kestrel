@@ -92,6 +92,7 @@ pub mut:
 	jsdoc_cache                map[u32][]mem.NodeId
 	tree                       AstTree
 	frozen                     bool
+	tree_freed                 bool
 }
 
 pub fn (mut sf SourceFileData) freeze() {
@@ -157,9 +158,17 @@ pub fn (sf &SourceFileData) as_source_file() SourceFileNodeView {
 	return sf.tree.as_source_file(sf.root)
 }
 
+// free_tree_only releases the AstTree slabs while leaving SourceFileData metadata intact.
+pub fn (mut sf SourceFileData) free_tree_only() {
+	if !sf.tree_freed {
+		sf.tree.free()
+		sf.tree_freed = true
+	}
+}
+
 // free releases all unmanaged AST slabs and V-managed per-file buffers owned by SourceFileData.
 pub fn (mut sf SourceFileData) free() {
-	sf.tree.free()
+	sf.free_tree_only()
 	unsafe {
 		ls_ptr := sf.line_starts.data
 		lm_ptr := sf.line_map.line_starts.data

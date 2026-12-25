@@ -256,6 +256,51 @@ pub fn bind_source_file_into_zeroed(mut out BoundFile, sf &ast.SourceFileData, o
 
 // bind_source_file_with_atoms_into_zeroed binds `sf` using pre-resolved atoms directly into zeroed `out`.
 pub fn bind_source_file_with_atoms_into_zeroed(mut out BoundFile, sf &ast.SourceFileData, opts mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
+	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, &opts, eff_atoms, cached)
+}
+
+// bind_source_file_into_zeroed_ref binds `sf` using `&opts` directly into caller-zeroed `out`.
+pub fn bind_source_file_into_zeroed_ref(mut out BoundFile, sf &ast.SourceFileData, opts &mod.CompilerOptions) {
+	eff_atoms := if isnil(sf.tree.atoms) {
+		mem.new_atom_table()
+	} else {
+		unsafe { sf.tree.atoms }
+	}
+	cached := init_binder_atoms(eff_atoms)
+	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, opts, eff_atoms, cached)
+}
+
+// bind_source_file_into_uninit_ref binds `sf` using `&opts` directly into caller-allocated `out`
+// without requiring `out` to be pre-zeroed by calloc (initializes all live fields in place).
+pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileData, opts &mod.CompilerOptions) {
+	eff_atoms := if isnil(sf.tree.atoms) {
+		mem.new_atom_table()
+	} else {
+		unsafe { sf.tree.atoms }
+	}
+	cached := init_binder_atoms(eff_atoms)
+	out.symbol = mem.nil_symbol_id
+	out.locals = nil_symbol_table_id
+	out.global_exports = nil_symbol_table_id
+	out.has_expando_assignments = false
+	out.unmanaged_decl_arena = false
+	out.symbol_count = 0
+	out.flow_count = 0
+	out.unreachable_flow = mem.nil_flow_id
+	out.u_local_sym = UnmanagedMapU32{}
+	out.u_locals = UnmanagedMapU32{}
+	out.u_next_cont = UnmanagedMapU32{}
+	out.u_flow = UnmanagedMapU32{}
+	out.u_end_flow = UnmanagedMapU32{}
+	out.u_ret_flow = UnmanagedMapU32{}
+	out.u_fall_flow = UnmanagedMapU32{}
+	out.u_add_flags = UnmanagedMapU32{}
+	out.u_clr_flags = UnmanagedMapU32{}
+	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, opts, eff_atoms, cached)
+}
+
+// bind_source_file_with_atoms_into_zeroed_ref binds `sf` using pre-resolved atoms and `&opts` into `out`.
+pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.SourceFileData, opts &mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
 	file_strict := opts.always_strict != .ts_false
 		|| sf.external_module_indicator != mem.nil_node_id
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
