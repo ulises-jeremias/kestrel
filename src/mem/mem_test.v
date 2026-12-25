@@ -1196,3 +1196,69 @@ fn test_wave24_simd_mem_eq_medium_and_je_purge() {
 	_ = np.alloc_node_fields(10, 1, 0, 0, nil_node_id, 0, 1, 1, 1)
 	assert np.words.cap >= 512
 }
+
+struct W25SetCtx {
+	val u32
+}
+
+fn w25_eq_cb(raw voidptr, existing u32) bool {
+	c := unsafe { &W25SetCtx(raw) }
+	return c.val == existing
+}
+
+fn w25_alloc_cb(raw voidptr) u32 {
+	c := unsafe { &W25SetCtx(raw) }
+	return c.val
+}
+
+fn test_wave25_shared_load_factor_grow_and_decay40() {
+	// Verify SharedHandleSet bounds shard load <= 75% via find_or_insert_ctx (no 95%+ probe stalls)
+	mut set := new_shared_handle_set_with_cap(16)
+	defer {
+		set.free()
+	}
+	init_homes := set.total_homes()
+	assert init_homes == 1024
+	for i in u32(1) .. u32(900) {
+		mut ctx := W25SetCtx{
+			val: i
+		}
+		got := set.find_or_insert_ctx(hash_u32(i), voidptr(&ctx), w25_eq_cb, w25_alloc_cb)
+		assert got == i
+	}
+	// At 899 entries across 1024 initial homes (87.8%), multiple shards >= 75% must have grown!
+	assert set.total_homes() > init_homes
+	set.reclaim_retired()
+	for i in u32(1) .. u32(900) {
+		mut ctx := W25SetCtx{
+			val: i
+		}
+		assert set.find_ctx(hash_u32(i), voidptr(&ctx), w25_eq_cb) == i
+		assert set.find_or_insert_ctx(hash_u32(i), voidptr(&ctx), w25_eq_cb, w25_alloc_cb) == i
+	}
+
+	// Verify SharedPairMap bounds shard load <= 75% on reserve_or_get
+	mut pm := new_shared_pair_map_with_cap(16)
+	defer {
+		pm.free()
+	}
+	pm_init := pm.total_homes()
+	for i in u64(1) .. u64(900) {
+		mut ctx := W25SetCtx{
+			val: u32(i)
+		}
+		got := pm.reserve_or_get(i * 0x9e37_79b9_7f4a_7c15, voidptr(&ctx), fn (raw voidptr) u32 {
+			c := unsafe { &W25SetCtx(raw) }
+			return c.val
+		})
+		assert got == u32(i)
+	}
+	assert pm.total_homes() > pm_init
+	pm.reclaim_retired()
+	for i in u64(1) .. u64(900) {
+		assert (pm.get(i * 0x9e37_79b9_7f4a_7c15) or { 0 }) == u32(i)
+	}
+
+	_ = configure_allocator_decay(40, 0)
+	_ = purge_allocator_pages()
+}

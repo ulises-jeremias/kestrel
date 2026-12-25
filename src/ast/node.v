@@ -61,31 +61,34 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	// Parser passes est_words = len/2, est_lists = len/96 for .d.ts (ratio ~48)
 	// vs est_words = len, est_lists = len/40 for .ts/.tsx (ratio ~40).
 	// Require initial_words > 768 so <=768B .ts files (where est_lists=16 gives
-	// ratio up to 48) are not misclassified as .d.ts and given 1.5x instead of 2.25x.
+	// ratio up to 48) are not misclassified as .d.ts.
+	// Dense .d.ts files reach ~1.25x source bytes (2.5x est_words) and dense .ts
+	// files (e.g. effect/matcher.ts, schedule.ts) reach ~2.55x; freeze() trims
+	// any unused tail immediately post-parse so pre-parse headroom costs 0 final RSS.
 	is_dts_hint := initial_words > 768 && initial_lists > 0
 		&& (initial_words / initial_lists) >= 44
 	cap_words := if is_dts_hint {
-		initial_words + (initial_words >> 1)
+		initial_words * 2 + (initial_words >> 1)
 	} else if initial_words >= 256 {
-		w := initial_words * 2 + (initial_words >> 2)
-		if w < 576 { 576 } else { w }
+		w := initial_words * 2 + (initial_words >> 1) + (initial_words >> 4)
+		if w < 656 { 656 } else { w }
 	} else if initial_words < 64 {
 		64
 	} else {
 		initial_words
 	}
 	cap_metas := if is_dts_hint {
-		m := initial_lists + (initial_lists >> 1)
+		m := initial_lists * 2
 		if m < 16 { 16 } else { m }
 	} else {
 		m := initial_lists * 2 + (initial_lists >> 2)
 		if m < 24 { 24 } else { m }
 	}
 	cap_nodes := if is_dts_hint {
-		n := initial_list_nodes + (initial_list_nodes >> 1)
+		n := initial_list_nodes * 2
 		if n < 24 { 24 } else { n }
 	} else {
-		n := initial_list_nodes * 2 + (initial_list_nodes >> 2)
+		n := initial_list_nodes * 2 + (initial_list_nodes >> 1)
 		if n < 32 { 32 } else { n }
 	}
 	raw_t := if is_dts_hint { cap_words / 160 } else { cap_words / 128 }

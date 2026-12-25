@@ -91,7 +91,8 @@ pub fn purge_allocator_pages() bool {
 }
 
 fn init() {
-	// Reclaim freed dirty extents aggressively (10 ms) across multi-arena AST/binder bursts while
+	// Reclaim freed dirty extents at 40 ms across multi-arena AST/binder bursts while
 	// keeping muzzy_decay_ms=0 so freed pages return directly via MADV_DONTNEED.
-	_ = configure_allocator_decay(10, 0)
+	// 40 ms preserves the low-RSS floor while eliminating 10 ms mid-burst decay syscalls on fast runs.
+	_ = configure_allocator_decay(40, 0)
 }
