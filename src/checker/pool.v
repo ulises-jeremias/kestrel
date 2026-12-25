@@ -144,8 +144,14 @@ fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResu
 		for d in diags {
 			all_diags << d
 		}
-		if c.node_types.len > 32768 {
-			c.node_types.clear()
+		if (i & 31) == 31 {
+			c.prune_caches(true)
+			for ri in 0 .. 5 {
+				if !c.relations[ri].shared && c.relations[ri].local_map.count() > 262144 {
+					c.relations[ri].local_map.clear()
+					c.relations[ri].local_map.shrink_to_fit()
+				}
+			}
 		}
 	}
 
