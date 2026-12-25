@@ -329,10 +329,10 @@ fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_withou
 			} else {
 				if count == 8 {
 					for k in 0 .. 8 {
-						p.list_scratch << small[k]
+						p.push_scratch(small[k])
 					}
 				}
-				p.list_scratch << dec
+				p.push_scratch(dec)
 			}
 			count++
 			continue
@@ -375,10 +375,10 @@ fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_withou
 		} else {
 			if count == 8 {
 				for k in 0 .. 8 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << tok
+			p.push_scratch(tok)
 		}
 		count++
 	}
@@ -393,7 +393,7 @@ fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_withou
 		return p.factory.new_modifier_list_ptr(&small[0], count, start_pos, end)
 	}
 	res := p.factory.new_modifier_list_ptr(&p.list_scratch[scratch_base], count, start_pos, end)
-	p.list_scratch.trim(scratch_base)
+	p.trim_scratch(scratch_base)
 	return res
 }
 
@@ -429,12 +429,12 @@ fn (mut p Parser) parse_declaration() mem.NodeId {
 				const_tok := p.parse_token_node()
 				scratch_base := p.list_scratch.len
 				for m in p.tree.list_slice(mods) {
-					p.list_scratch << m
+					p.push_scratch(m)
 				}
-				p.list_scratch << const_tok
+				p.push_scratch(const_tok)
 				new_mods := p.factory.new_modifier_list_ptr(&p.list_scratch[scratch_base],
 					p.list_scratch.len - scratch_base, pos, i32(p.sc.token_full_start()))
-				p.list_scratch.trim(scratch_base)
+				p.trim_scratch(scratch_base)
 				return p.parse_enum_declaration_at(pos, new_mods)
 			}
 			return p.parse_variable_statement_at(pos, mods)
@@ -1005,10 +1005,10 @@ fn (mut p Parser) parse_heritage_clauses() mem.NodeListId {
 		} else {
 			if count == 4 {
 				for k in 0 .. 4 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << clause
+			p.push_scratch(clause)
 		}
 		count++
 	}
@@ -1020,7 +1020,7 @@ fn (mut p Parser) parse_heritage_clauses() mem.NodeListId {
 		return p.factory.new_node_list_ptr(&small[0], count, pos, end)
 	}
 	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, end)
-	p.list_scratch.trim(scratch_base)
+	p.trim_scratch(scratch_base)
 	return res
 }
 
@@ -1698,10 +1698,10 @@ fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) me
 				} else {
 					if extra_cnt == 8 {
 						for k in 0 .. 8 {
-							p.list_scratch << extra_small[k]
+							p.push_scratch(extra_small[k])
 						}
 					}
-					p.list_scratch << m
+					p.push_scratch(m)
 				}
 				extra_cnt++
 			}
@@ -1715,7 +1715,7 @@ fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) me
 		} else {
 			res_mods := p.factory.new_modifier_list_ptr(&p.list_scratch[scratch_base],
 				extra_cnt, pos, pos)
-			p.list_scratch.trim(scratch_base)
+			p.trim_scratch(scratch_base)
 			res_mods
 		}
 		id := p.factory.alloc(.namespace_export_declaration, ast.nb_none, ast.nf_none, pos, pos)

@@ -14,7 +14,7 @@ import sync.stdatomic
 const slab_page_shift = 10
 const slab_page_size = 1 << slab_page_shift // 1024
 const slab_page_mask = u32(slab_page_size - 1)
-const slab_init_dir_cap = 256
+const slab_init_dir_cap = 64
 
 struct SlabPage[T] {
 mut:
@@ -687,9 +687,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
 			64
 		} else if is_med {
-			256
+			128
 		} else {
-			1024
+			512
 		})
 		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small {
 			8192
@@ -706,11 +706,11 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			65536
 		})
 		st.shared_members_set = mem.new_shared_handle_set(if is_small {
-			128
+			64
 		} else if is_med {
-			512
+			128
 		} else {
-			2048
+			512
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			32768
@@ -948,6 +948,10 @@ pub fn (mut st TypeStore) set_signature_ret_type(id mem.SignatureId, ret mem.Typ
 	}
 	mut sd := unsafe { &SignatureData(st.signatures.get(u32(id))) }
 	sd.resolved_ret_type = ret
+	if (sd.sig_bits & (sig_bit_no_free_tv | sig_bit_lazy_shell | sig_bit_has_predicate)) == 0
+		&& sd.type_params_len == 0 && ret != mem.nil_type_id && sd.params_len <= 8 {
+		st.stamp_sig_no_free_tv(mut sd, false, TypePredicate{})
+	}
 	if st.shared {
 		st.signatures.mu.unlock()
 	}
@@ -1646,6 +1650,13 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 		|| rm.indices_len != indices_len {
 		return false
 	}
+	if props_len == 1 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
+		a := st.props.get(rm.props_start)
+		b := unsafe { &props_ptr[0] }
+		return a.name_atom == b.name_atom && a.prop_type == b.prop_type
+			&& a.decl_file_and_flags == b.decl_file_and_flags && a.symbol == b.symbol
+			&& a.aux_id == b.aux_id
+	}
 	if props_len > 0 {
 		p_view := st.props.view_ptr(rm.props_start, props_len)
 		if !isnil(p_view) {
@@ -1717,6 +1728,16 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 
 @[direct_array_access; unsafe]
 fn hash_members_raw(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u64 {
+	if props_len == 1 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
+		p := unsafe { &props_ptr[0] }
+		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(1) << 32)
+		h ^= (u64(p.name_atom) << 32) | u64(p.prop_type)
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		h ^= (u64(p.decl_file_and_flags) << 32) | u64(p.aux_id)
+		h ^= u64(p.symbol)
+		h ^= h >> 31
+		return if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
+	}
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(props_len) << 32) ^ (u64(calls_len) << 16) ^ (u64(ctors_len) << 8) ^ u64(indices_len)
 	unsafe {
 		for i in 0 .. int(props_len) {
@@ -2169,6 +2190,22 @@ pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.
 	return st.members.get(winner)
 }
 
+@[inline]
+fn (mut st TypeStore) set_fresh_single_call_sig_member(id mem.TypeId, sig mem.SignatureId, reuse_from mem.TypeId) {
+	mut mid := u32(0)
+	if reuse_from != mem.nil_type_id {
+		mid = st.get_members_id(reuse_from)
+	}
+	if mid == 0 {
+		cs_st := st.sig_lists.alloc_one(u32(sig))
+		mid = st.members.alloc_one(ResolvedMembers{
+			call_sigs_start: cs_st
+			call_sigs_len:   1
+		})
+	}
+	st.set_members_id_if_empty(id, mid)
+}
+
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
 	props_ptr := if props.len > 0 { &props[0] } else { unsafe { &PropertyInfo(nil) } }
 	calls_ptr := if call_sigs.len > 0 { &call_sigs[0] } else { unsafe { &mem.SignatureId(nil) } }
@@ -2538,7 +2575,7 @@ pub fn (st &TypeStore) is_sig_concrete_type(m mem.TypeId) bool {
 		return true
 	}
 	d := st.get(m)
-	return (st.get_tp_var_bits(m) & 5) == 5 && d.kind != .interface
+	return (st.get_tp_var_bits(m) & 0xf) == 5 && d.kind != .interface
 		&& (d.object_flags & (of_class | of_alias_target)) == 0
 }
 
@@ -2714,8 +2751,8 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreMapperCtx(raw) }
 	mut p_st := u32(0)
 	mut p_ln := u32(0)
-	if ctx.n <= 16 {
-		mut buf := [16]MapperPair{}
+	if ctx.n <= 8 {
+		mut buf := [8]MapperPair{}
 		for i in 0 .. ctx.n {
 			buf[i] = MapperPair{
 				source: ctx.sources[i]
@@ -2732,6 +2769,9 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 			}
 		}
 		p_st, p_ln = ctx.st.mapper_pairs.alloc_slice(pairs)
+		unsafe {
+			pairs.free()
+		}
 	}
 	return u32(ctx.st.alloc_mapper(MapperData{
 		kind:       .array
@@ -2827,19 +2867,22 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				}
 			}
 		} else {
+			mut other_tid := mem.nil_type_id
 			if u64(p_idx) < st.fn_types_by_sig.page_count {
 				pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }
-				existing := u32(unsafe { pg.items[l_idx] } >> shift)
+				word := unsafe { pg.items[l_idx] }
+				existing := u32(word >> shift)
 				if existing != 0 {
 					return mem.TypeId(existing)
 				}
+				other_tid = mem.TypeId(u32(word >> (32 - shift)))
 			}
 			tid := st.alloc_raw_type(TypeData{
 				flags:        tf_object
 				object_flags: eff_flags | of_members_resolved
 				kind:         .object
 			})
-			st.publish_single_call_sig_member(tid, sig)
+			st.set_fresh_single_call_sig_member(tid, sig, other_tid)
 			st.maybe_stamp_fn_tp_bits(tid, sig)
 			st.fn_types_by_sig.ensure_page_locked(p_idx)
 			pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }

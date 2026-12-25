@@ -341,7 +341,7 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		script_kind:      script_kind
 		language_variant: variant
 		jsdoc_cache:      ast.empty_jsdoc_cache
-		list_scratch:     []mem.NodeId{cap: est_scratch}
+		list_scratch:     mem.make_unmanaged_array_raw[mem.NodeId](est_scratch, 0)
 		cancel_token:     unsafe { cancel }
 	}
 	p.initialize_source_flags()
@@ -355,10 +355,8 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		p.parse_source_file_worker_into(mut out)
 	}
 	p.sc.free()
+	mem.free_unmanaged_array(mut p.list_scratch)
 	unsafe {
-		if p.list_scratch.cap > 0 {
-			p.list_scratch.free()
-		}
 		if p.jsdoc_ranges_scratch.cap > 0 {
 			p.jsdoc_ranges_scratch.free()
 		}
@@ -378,10 +376,28 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 	out.freeze()
 }
 
+@[direct_array_access; inline]
+fn (mut p Parser) push_scratch(id mem.NodeId) {
+	if p.list_scratch.len >= p.list_scratch.cap {
+		mem.grow_unmanaged_array_raw(mut p.list_scratch, p.list_scratch.len + 1)
+	}
+	unsafe {
+		(&mem.NodeId(p.list_scratch.data))[p.list_scratch.len] = id
+		p.list_scratch.len++
+	}
+}
+
+@[inline]
+fn (mut p Parser) trim_scratch(n int) {
+	unsafe {
+		p.list_scratch.len = n
+	}
+}
+
 @[inline]
 fn (mut p Parser) push_import(id mem.NodeId) {
 	if p.imports.cap == 0 {
-		p.imports = []mem.NodeId{cap: 8}
+		p.imports = []mem.NodeId{cap: 16}
 	}
 	p.imports << id
 }
@@ -1081,10 +1097,10 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 				} else {
 					if count == 8 {
 						for k in 0 .. 8 {
-							p.list_scratch << small[k]
+							p.push_scratch(small[k])
 						}
 					}
-					p.list_scratch << elem
+					p.push_scratch(elem)
 				}
 				count++
 			}
@@ -1110,7 +1126,7 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
 	}
 	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
-	p.list_scratch.trim(scratch_base)
+	p.trim_scratch(scratch_base)
 	return res
 }
 
@@ -1160,10 +1176,10 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 				} else {
 					if count == 8 {
 						for k in 0 .. 8 {
-							p.list_scratch << small[k]
+							p.push_scratch(small[k])
 						}
 					}
-					p.list_scratch << elem
+					p.push_scratch(elem)
 				}
 				count++
 			}
@@ -1211,7 +1227,7 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
 	}
 	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
-	p.list_scratch.trim(scratch_base)
+	p.trim_scratch(scratch_base)
 	return res
 }
 
@@ -1430,7 +1446,7 @@ fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
 					p.parse_object_literal_expression()
 				}
 			}
-			p.list_scratch << expr
+			p.push_scratch(expr)
 			if p.list_scratch.len - scratch_base == 1 && p.token != .end_of_file {
 				p.parse_error_at_current_token(1012)
 			}
@@ -1448,7 +1464,7 @@ fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
 			p.tree.set_field_row(root_expr, &ast.slot_elements, u32(list_id))
 			p.factory.set_list_parents(list_id, root_expr)
 		}
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		stmt := p.finish_node(p.factory.new_expression_statement(root_expr, pos, pos, ast.nf_none),
 			pos)
 		p.validate_json_value(root_expr)

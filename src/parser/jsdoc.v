@@ -48,8 +48,8 @@ fn (mut p Parser) parse_preceding_jsdoc_comments() []mem.NodeId {
 				&& p.source_text[cstart + 1] == `*` && p.source_text[cstart + 2] == `*`
 				&& (cstart + 3 == cend || p.source_text[cstart + 3] != `/`) {
 				// Store packed span in p.list_scratch temporarily so jsdoc_ranges_scratch stays safe
-				p.list_scratch << mem.NodeId(cstart)
-				p.list_scratch << mem.NodeId(cend)
+				p.push_scratch(mem.NodeId(cstart))
+				p.push_scratch(mem.NodeId(cend))
 			}
 		}
 	}
@@ -68,10 +68,10 @@ fn (mut p Parser) parse_preceding_jsdoc_comments() []mem.NodeId {
 		} else {
 			if count == 4 {
 				for k in 0 .. 4 {
-					p.list_scratch << small[k]
+					p.push_scratch(small[k])
 				}
 			}
-			p.list_scratch << jd
+			p.push_scratch(jd)
 		}
 		count++
 	}
@@ -85,7 +85,7 @@ fn (mut p Parser) parse_preceding_jsdoc_comments() []mem.NodeId {
 			res[k] = p.list_scratch[span_end + k]
 		}
 	}
-	p.list_scratch.trim(scratch_base)
+	p.trim_scratch(scratch_base)
 	return res
 }
 
@@ -123,10 +123,10 @@ pub fn (mut p Parser) parse_jsdoc_comment(start int, end int) mem.NodeId {
 			} else {
 				if tag_count == 8 {
 					for k in 0 .. 8 {
-						p.list_scratch << small_tags[k]
+						p.push_scratch(small_tags[k])
 					}
 				}
-				p.list_scratch << tag
+				p.push_scratch(tag)
 			}
 			tag_count++
 			continue
@@ -150,7 +150,7 @@ pub fn (mut p Parser) parse_jsdoc_comment(start int, end int) mem.NodeId {
 	} else {
 		tl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], tag_count, i32(start),
 			i32(end))
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		tl
 	}
 	mut comment_nodes := mem.nil_node_list_id
@@ -468,10 +468,10 @@ fn (mut p Parser) parse_jsdoc_template_tag(pos i32, tag_name mem.NodeId, comment
 		} else {
 			if tp_count == 4 {
 				for k in 0 .. 4 {
-					p.list_scratch << small_tp[k]
+					p.push_scratch(small_tp[k])
 				}
 			}
-			p.list_scratch << tp
+			p.push_scratch(tp)
 		}
 		tp_count++
 		if p.token == .comma_token {
@@ -489,7 +489,7 @@ fn (mut p Parser) parse_jsdoc_template_tag(pos i32, tag_name mem.NodeId, comment
 		p.factory.new_node_list_ptr(&small_tp[0], tp_count, tpos, tp_end)
 	} else {
 		tpl := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], tp_count, tpos, tp_end)
-		p.list_scratch.trim(scratch_base)
+		p.trim_scratch(scratch_base)
 		tpl
 	}
 	comment := p.parse_jsdoc_trailing_comment(comment_end)

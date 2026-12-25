@@ -44,8 +44,14 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		return declared_type
 	}
 	top_flow := c.bf.get_flow(flow)
-	is_closure_start := (top_flow.flags & binder.flow_start) != 0 && top_flow.node != mem.nil_node_id
-		&& (c.sf.kind(top_flow.node) == .arrow_function || c.sf.kind(top_flow.node) == .function_expression)
+	top_flow_k := if (top_flow.flags & binder.flow_start) != 0 && top_flow.node != mem.nil_node_id {
+		c.sf.kind(top_flow.node)
+	} else {
+		ast.SyntaxKind.unknown
+	}
+	is_closure_start := top_flow_k in [.arrow_function, .function_expression]
+		|| (top_flow_k in [.method_declaration, .get_accessor, .set_accessor]
+			&& c.sf.kind(c.sf.tree.parent(top_flow.node)) == .object_literal_expression)
 	if (top_flow.flags & binder.flow_start) != 0 && !is_closure_start
 		&& (initial_type == mem.nil_type_id || initial_type == declared_type) {
 		if c.flow_depth == 0 && c.strict_null_checks() {
@@ -94,8 +100,16 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	if !c.is_destructured_binding_symbol(target_sym) {
 		c.ensure_flow_skip_index()
 		if c.flow_skip_file == c.file_idx && int(flow) < c.flow_reach_bloom.len {
-			state.can_bloom_skip = true
-			if state.initial_type == declared_type && c.flow_reach_opaque[flow] == 0
+			ref_fn := if flow_container != mem.nil_node_id {
+				flow_container
+			} else {
+				c.get_containing_function(reference)
+			}
+			is_outer_captured := !state.is_prop_chain && target_sym != nil_global_symbol_id
+				&& ref_fn != mem.nil_node_id && c.symbol_decl_container(target_sym) != ref_fn
+			state.can_bloom_skip = !is_outer_captured
+			if state.can_bloom_skip && state.initial_type == declared_type
+				&& c.flow_reach_opaque[flow] == 0
 				&& (c.flow_reach_bloom[flow] & state.bloom_bit) == 0 {
 				c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
 					declared_type: declared_type
@@ -994,7 +1008,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			return state.initial_type
 		}
 		fn_k := c.sf.kind(fn_data.node)
-		if fn_k != .arrow_function && fn_k != .function_expression {
+		if fn_k !in [.arrow_function, .function_expression]
+			&& !(fn_k in [.method_declaration, .get_accessor, .set_accessor]
+				&& c.sf.kind(c.sf.tree.parent(fn_data.node)) == .object_literal_expression) {
 			return state.initial_type
 		}
 	}
@@ -1097,10 +1113,12 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		if fn_data.node != mem.nil_node_id && !state.is_prop_chain
 			&& state.target_sym != nil_global_symbol_id {
 			fn_k := c.sf.kind(fn_data.node)
-			if (fn_k == .arrow_function || fn_k == .function_expression)
+			if (fn_k in [.arrow_function, .function_expression]
+				|| (fn_k in [.method_declaration, .get_accessor, .set_accessor]
+					&& c.sf.kind(c.sf.tree.parent(fn_data.node)) == .object_literal_expression))
 				&& !c.is_symbol_reassigned_for_closure(state.target_sym, fn_data.node) {
 				mut outer_flow := c.bf.flow_of(fn_data.node)
-				if outer_flow == mem.nil_flow_id {
+				if outer_flow == mem.nil_flow_id || outer_flow == flow_id {
 					outer_flow = c.find_outer_flow_for_closure(fn_data.node, flow_id)
 				}
 				if outer_flow != mem.nil_flow_id && outer_flow != flow_id {
@@ -5075,7 +5093,7 @@ fn (mut c Checker) is_symbol_reassigned_for_closure(sym_id GlobalSymbolId, fn_no
 
 fn (c &Checker) find_outer_flow_for_closure(fn_node mem.NodeId, start_flow_id mem.FlowId) mem.FlowId {
 	mut cur := fn_node
-	for _ in 0 .. 4 {
+	for _ in 0 .. 6 {
 		p := c.sf.tree.parent(cur)
 		if p == mem.nil_node_id {
 			break
@@ -5109,6 +5127,20 @@ fn (c &Checker) find_outer_flow_for_closure(fn_node mem.NodeId, start_flow_id me
 					callee = c.sf.tree.expression_of(callee)
 				} else {
 					break
+				}
+			}
+		} else if pk == .if_statement {
+			cond_n := c.sf.tree.expression_of(p)
+			then_n := c.sf.tree.get_node_field_row(p, &ast.slot_then_statement)
+			else_n := c.sf.tree.get_node_field_row(p, &ast.slot_else_statement)
+			if cond_n != mem.nil_node_id && (cur == then_n || cur == else_n) {
+				want_true := cur == then_n
+				for fi := int(start_flow_id) - 1; fi >= 1; fi-- {
+					fn_i := c.bf.flows.nodes[fi]
+					if (fn_i.flags & binder.flow_condition) != 0 && fn_i.node == cond_n
+						&& ((fn_i.flags & binder.flow_true_condition) != 0) == want_true {
+						return mem.FlowId(fi)
+					}
 				}
 			}
 		} else if pk == .function_declaration || pk == .function_expression
