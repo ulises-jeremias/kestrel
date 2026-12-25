@@ -859,12 +859,17 @@ pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) boo
 		&& sf.tree.identifier_text(name) == 'global' {
 		npos := int(sf.pos(node))
 		name_pos := int(sf.pos(name))
-		if npos >= 0 && name_pos >= npos && name_pos <= sf.text.len {
-			if name_pos == npos {
+		if npos >= 0 && name_pos >= npos {
+			if name_pos <= sf.text.len {
+				if name_pos == npos {
+					return true
+				}
+				return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
+					&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
+			}
+			if sf.text.len == 0 && name_pos - npos <= 8 {
 				return true
 			}
-			return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
-				&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
 		}
 	}
 	return false
@@ -883,12 +888,17 @@ pub fn is_global_scope_augmentation_atom(sf &ast.SourceFileData, node mem.NodeId
 		if sf.kind(name) == .identifier && fast_ident_atom(sf, name) == global_atom {
 			npos := int(sf.pos(node))
 			name_pos := int(sf.pos(name))
-			if npos >= 0 && name_pos >= npos && name_pos <= sf.text.len {
-				if name_pos == npos {
+			if npos >= 0 && name_pos >= npos {
+				if name_pos <= sf.text.len {
+					if name_pos == npos {
+						return true
+					}
+					return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
+						&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
+				}
+				if sf.text.len == 0 && name_pos - npos <= 8 {
 					return true
 				}
-				return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
-					&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
 			}
 		}
 	}

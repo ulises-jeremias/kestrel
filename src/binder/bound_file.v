@@ -103,6 +103,7 @@ pub mut:
 	external_module_indicator  mem.NodeId
 	common_js_module_indicator mem.NodeId
 	has_expando_assignments    bool
+	has_global_aug             bool
 	assignments                []AssignmentInfo
 	private_name_classes       []mem.NodeId
 	decl_arena                 []mem.NodeId

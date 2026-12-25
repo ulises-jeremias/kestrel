@@ -2795,9 +2795,11 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 			&& (opts.skip_lib_check.is_true()
 				|| (job.is_lib && opts.skip_default_lib_check.is_true())) {
 			drop_unused_flow_data(mut bf_ptr)
-			if sf_ptr.module_augmentations.len == 0 && sf_ptr.parse_diagnostics.len == 0
-				&& sf_ptr.js_diagnostics.len == 0 && sf_ptr.jsdoc_diagnostics.len == 0
-				&& bf_ptr.bind_diagnostics.len == 0 && res.missing_refs.len == 0 {
+			if !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
+				&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
+				&& sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
+				&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
+				&& res.missing_refs.len == 0 {
 				release_dts_text_safely(mut sf_ptr, mut bf_ptr)
 			}
 		}
