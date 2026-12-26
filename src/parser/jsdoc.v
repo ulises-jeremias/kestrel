@@ -408,11 +408,14 @@ fn (mut p Parser) parse_jsdoc_parameter_or_property_tag(kind ast.SyntaxKind, pos
 	}
 	name := p.parse_jsdoc_entity_name()
 	if is_bracketed {
-		if p.token == .equals_token {
-			// Skip default value inside `[x = default]`
-			for p.token != .close_bracket_token && p.token != .end_of_file {
-				p.next_jsdoc_token()
+		// Skip non-identifier segments (e.g. `[data-test-name]` or `[x = default]`) until `]`
+		for p.token != .close_bracket_token && p.token != .end_of_file
+			&& p.token != .new_line_trivia && p.token != .at_token {
+			if p.token == .asterisk_token && p.sc.token_end() < comment_end
+				&& p.source_text[p.sc.token_end()] == `/` {
+				break
 			}
+			p.next_jsdoc_token()
 		}
 		if p.token == .close_bracket_token {
 			p.next_jsdoc_token()

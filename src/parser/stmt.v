@@ -248,13 +248,13 @@ fn (mut p Parser) is_await_using_declaration() bool {
 fn (mut p Parser) is_start_of_declaration() bool {
 	return p.look_ahead_bool(fn (mut p Parser) bool {
 		mut has_modifiers := false
-		for p.token == .at_token {
-			p.parse_decorator()
-			has_modifiers = true
-		}
 		mut has_ambient_or_export := false
-		for ast.is_modifier_kind(p.token) {
+		for p.token == .at_token || ast.is_modifier_kind(p.token) {
 			has_modifiers = true
+			if p.token == .at_token {
+				p.parse_decorator()
+				continue
+			}
 			if p.token == .async_keyword {
 				nt := p.next_token()
 				if nt == .function_keyword && !p.sc.has_preceding_line_break() {
@@ -546,7 +546,16 @@ fn parse_variable_declaration_cb(mut p Parser) mem.NodeId {
 
 fn (mut p Parser) parse_variable_declaration() mem.NodeId {
 	pos := p.node_pos()
-	name := p.parse_binding_name()
+	name := if p.token == .private_identifier {
+		npos := p.node_pos()
+		p.parse_error_at_current_token(18029)
+		atom := p.sc.token_atom()
+		p.identifier_count++
+		p.next_token()
+		p.finish_node(p.factory.new_identifier(atom, npos, npos, ast.nf_none), npos)
+	} else {
+		p.parse_binding_name()
+	}
 	excl := if p.token == .exclamation_token && !p.sc.has_preceding_line_break() {
 		p.parse_token_node()
 	} else {
@@ -887,15 +896,38 @@ fn (mut p Parser) parse_error_for_missing_semicolon(expr mem.NodeId) {
 		}
 		if e > s {
 			dlen := e - s
-			is_decl_kw := (dlen == 3 && p.source_text[s] == `l` && p.source_text[s + 1] == `e`
-				&& p.source_text[s + 2] == `t`)
-				|| (dlen == 3 && p.source_text[s] == `v` && p.source_text[s + 1] == `a`
-					&& p.source_text[s + 2] == `r`)
-				|| (dlen == 5 && p.source_text[s] == `c` && p.source_text[s + 1] == `o`
-					&& p.source_text[s + 2] == `n` && p.source_text[s + 3] == `s`
-					&& p.source_text[s + 4] == `t`)
-			if is_decl_kw {
-				p.parse_error_at_position(s, dlen, 1435)
+			txt := p.source_text[s..e]
+			if txt == 'let' || txt == 'var' || txt == 'const' {
+				p.parse_error_at_position(s, e - s, 1440)
+				return
+			}
+			if txt == 'interface' {
+				if p.token == .open_brace_token {
+					p.parse_error_at_current_token(1438)
+				} else {
+					p.parse_error_at_current_token(2427, p.current_token_error_text())
+				}
+				return
+			}
+			if txt == 'is' {
+				tend := p.sc.token_start()
+				p.parse_error_at_position(s, if tend > s { tend - s } else { dlen }, 1228)
+				return
+			}
+			if txt == 'module' || txt == 'namespace' {
+				if p.token == .open_brace_token {
+					p.parse_error_at_current_token(1437)
+				} else {
+					p.parse_error_at_current_token(2819, p.current_token_error_text())
+				}
+				return
+			}
+			if txt == 'type' {
+				if p.token == .equals_token {
+					p.parse_error_at_current_token(1439)
+				} else {
+					p.parse_error_at_current_token(2457, p.current_token_error_text())
+				}
 				return
 			}
 			p.parse_error_at_position(s, dlen, 1434)
@@ -1283,9 +1315,11 @@ fn (mut p Parser) parse_interface_declaration_at(pos i32, mods mem.NodeListId) m
 	tparams := p.parse_type_parameters()
 	heritage := p.parse_heritage_clauses()
 	open_pos := p.token_pos()
-	p.parse_expected(.open_brace_token)
-	members := p.parse_list(.type_members, parse_type_member_cb)
-	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
+	mut members := mem.empty_node_list_id
+	if p.parse_expected(.open_brace_token) {
+		members = p.parse_list(.type_members, parse_type_member_cb)
+		p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
+	}
 	id := p.factory.alloc(.interface_declaration, ast.nb_none, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
@@ -1324,9 +1358,11 @@ fn (mut p Parser) parse_enum_declaration_at(pos i32, mods mem.NodeListId) mem.No
 	p.parse_expected(.enum_keyword)
 	name := p.parse_identifier()
 	open_pos := p.token_pos()
-	p.parse_expected(.open_brace_token)
-	members := p.parse_delimited_list(.enum_members, parse_enum_member_cb, false)
-	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
+	mut members := mem.empty_node_list_id
+	if p.parse_expected(.open_brace_token) {
+		members = p.parse_delimited_list(.enum_members, parse_enum_member_cb, false)
+		p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
+	}
 	id := p.factory.alloc(.enum_declaration, ast.nb_none, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
