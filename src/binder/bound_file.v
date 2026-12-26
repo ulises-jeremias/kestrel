@@ -116,6 +116,8 @@ pub mut:
 	cached_default_atom        mem.AtomId
 	cached_global_atom         mem.AtomId
 	cached_const_atom          mem.AtomId
+	flow_alias_bloom           [4]u64
+	has_flow_alias_bloom       bool
 	u_sym                      UnmanagedMapU32
 	u_local_sym                UnmanagedMapU32
 	u_locals                   UnmanagedMapU32
