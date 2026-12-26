@@ -4794,7 +4794,7 @@ fn normalize_path_for_cjs_resolution(containing_dir string, module_name string) 
 		&& module_name.len >= 3 && module_name[0] == `.` && module_name[1] == `/`
 		&& !res_has_u8(module_name, `\\`) && !res_has_dot_segments(module_name)
 		&& !res_has_double_slash(module_name) {
-		return append_path_segment(containing_dir, module_name[2..])
+		return append_path_segment(containing_dir, res_str_view(module_name, 2, module_name.len))
 	}
 	combined := fs.combine_path2(containing_dir, module_name)
 	norm := fs.normalize_path(combined)

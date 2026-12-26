@@ -345,6 +345,21 @@ pub fn (mut s LibSnapshotStore) clear_memory() {
 	s.mu.unlock()
 }
 
+@[inline]
+fn write_u64_le_at(mut data []u8, off int, v u64) {
+	unsafe {
+		mut p := &u8(data.data) + off
+		p[0] = u8(v)
+		p[1] = u8(v >> 8)
+		p[2] = u8(v >> 16)
+		p[3] = u8(v >> 24)
+		p[4] = u8(v >> 32)
+		p[5] = u8(v >> 40)
+		p[6] = u8(v >> 48)
+		p[7] = u8(v >> 56)
+	}
+}
+
 fn check_klib_v6_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i64) bool {
 	if data.len < 40 {
 		return false
@@ -683,10 +698,41 @@ pub fn (mut s LibSnapshotStore) try_instantiate(lib_name string, file_name strin
 			view := unsafe { mp.bytes() }
 			if !s.keep_in_memory {
 				if check_klib_v6_text(view, target, u64(text.len), h0, h1) {
+					mut healed := []u8{}
+					if file_name != '' {
+						stat_ok, st_sz, st_ms, st_mns := stat_os_lib_file(file_name)
+						if stat_ok && !check_klib_v6_stat(view, target, st_sz, st_ms, st_mns) {
+							healed = []u8{len: view.len}
+							unsafe {
+								C.memcpy(healed.data, view.data, uint(view.len))
+							}
+							write_u64_le_at(mut healed, 16, st_sz)
+							write_u64_le_at(mut healed, 24, u64(st_ms))
+							write_u64_le_at(mut healed, 32, u64(st_mns))
+						}
+					}
 					if sf_dir, bf_dir, _ := instantiate_klib_v6_direct(view, file_name,
 						path, text, atoms, file_id) {
 						mp.close()
+						if healed.len >= 40 {
+							tmp_path := '${disk_path}.heal.${os.getpid()}.${u64(voidptr(sf_dir))}'
+							if _ := os.write_file_array(tmp_path, healed) {
+								os.mv(tmp_path, disk_path) or {
+									os.rm(tmp_path) or {}
+								}
+							} else {
+								os.rm(tmp_path) or {}
+							}
+							unsafe {
+								healed.free()
+							}
+						}
 						return sf_dir, bf_dir
+					}
+					if healed.cap > 0 {
+						unsafe {
+							healed.free()
+						}
 					}
 				}
 				mp.close()
