@@ -1262,6 +1262,9 @@ pub fn (mut c Checker) get_declared_type_of_symbol(sym_id_in GlobalSymbolId) mem
 	sym_id := c.resolve_alias(sym_id_in)
 	if links := c.symbol_links.get(u64(sym_id)) {
 		if links.declared_type != mem.nil_type_id {
+			if c.store.shared && c.resolving_declared_symbols.contains(u64(sym_id)) {
+				c.def_cycle_seq++
+			}
 			return links.declared_type
 		}
 	}
@@ -1417,6 +1420,9 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 	}
 	if links := c.symbol_links.get(u64(sym_id)) {
 		if links.declared_type != mem.nil_type_id {
+			if c.store.shared && c.resolving_declared_symbols.contains(u64(sym_id)) {
+				c.def_cycle_seq++
+			}
 			return links.declared_type
 		}
 	}
@@ -1828,6 +1834,9 @@ fn (c &Checker) eval_const_enum_number(node_in mem.NodeId) ?f64 {
 fn (mut c Checker) get_declared_type_of_enum_member(sym_id GlobalSymbolId) mem.TypeId {
 	if links := c.symbol_links.get(u64(sym_id)) {
 		if links.declared_type != mem.nil_type_id {
+			if c.store.shared && c.resolving_declared_symbols.contains(u64(sym_id)) {
+				c.def_cycle_seq++
+			}
 			return links.declared_type
 		}
 	}
@@ -2549,14 +2558,212 @@ fn (mut c Checker) collect_module_export_props(sym_id GlobalSymbolId, mut props 
 // Type Node -> TypeId Resolution
 // ============================================================================
 
+fn (mut c Checker) sig_safe_for_shared_dts_depth(sig_id mem.SignatureId, depth int) bool {
+	if sig_id == mem.nil_signature_id || depth > 16 {
+		return false
+	}
+	if (c.store.get_sig_tp_var_bits(sig_id) & 1) != 0 {
+		return true
+	}
+	sig := c.store.get_sig(sig_id)
+	if (sig.sig_bits & sig_bit_lazy_shell) != 0 {
+		return false
+	}
+	for i in 0 .. sig.type_params_len {
+		if !c.type_safe_for_shared_dts_depth(c.store.type_list_at(sig.type_params_start + i),
+			depth + 1) {
+			return false
+		}
+	}
+	if sig.this_param_type != mem.nil_type_id
+		&& !c.type_safe_for_shared_dts_depth(sig.this_param_type, depth + 1) {
+		return false
+	}
+	for i in 0 .. sig.params_len {
+		if !c.type_safe_for_shared_dts_depth(c.store.sig_param_at(sig.params_start + i).param_type,
+			depth + 1) {
+			return false
+		}
+	}
+	if sig.resolved_ret_type != mem.nil_type_id
+		&& !c.type_safe_for_shared_dts_depth(sig.resolved_ret_type, depth + 1) {
+		return false
+	}
+	if sig.has_type_predicate() {
+		spred := c.store.sig_predicate(sig_id)
+		if spred.target_type != mem.nil_type_id
+			&& !c.type_safe_for_shared_dts_depth(spred.target_type, depth + 1) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut c Checker) type_safe_for_shared_dts_depth(ty mem.TypeId, depth int) bool {
+	if ty == mem.nil_type_id || ty == c.store.error_type || ty == c.store.resolving_type
+		|| depth > 16 {
+		return false
+	}
+	if (c.store.get_tp_var_bits(ty) & 3) == 1 {
+		return true
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return true
+	}
+	if d.kind == .type_parameter {
+		if (d.extra_u8 & 4) != 0 {
+			return d.symbol == nil_global_symbol_id || (!isnil(c.shared_sym_types)
+				&& c.shared_sym_types.load_slot(c.shared_sym_types.this_types, d.symbol) == u64(ty))
+		}
+		return d.symbol != nil_global_symbol_id && !isnil(c.shared_sym_types)
+			&& !c.resolving_declared_symbols.contains(u64(d.symbol))
+			&& c.shared_sym_types.load_slot(c.shared_sym_types.declared_types, d.symbol) == u64(ty)
+	}
+	if d.kind == .interface {
+		if d.symbol == nil_global_symbol_id || (d.object_flags & (of_alias_target | of_noinfer)) != 0 {
+			return true
+		}
+		return !isnil(c.shared_sym_types)
+			&& c.shared_sym_types.load_slot(c.shared_sym_types.declared_types, d.symbol) == u64(ty)
+	}
+	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
+		|| d.kind == .template_literal {
+		if d.kind == .type_reference && d.type0 != mem.nil_type_id
+			&& !c.type_safe_for_shared_dts_depth(d.type0, depth + 1) {
+			return false
+		}
+		for i in 0 .. d.scalar1 {
+			if !c.type_safe_for_shared_dts_depth(c.store.type_list_at(d.scalar0 + i),
+				depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if d.kind == .tuple {
+		for i in 0 .. d.scalar1 {
+			if !c.type_safe_for_shared_dts_depth(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+				depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if d.kind == .conditional {
+		return c.type_safe_for_shared_dts_depth(d.type0, depth + 1)
+			&& c.type_safe_for_shared_dts_depth(d.type1, depth + 1)
+			&& c.type_safe_for_shared_dts_depth(d.type2, depth + 1)
+			&& c.type_safe_for_shared_dts_depth(d.type3, depth + 1)
+	}
+	if d.kind == .indexed_access || d.kind == .substitution {
+		return c.type_safe_for_shared_dts_depth(d.type0, depth + 1)
+			&& c.type_safe_for_shared_dts_depth(d.type1, depth + 1)
+	}
+	if d.kind == .index || d.kind == .string_mapping {
+		return c.type_safe_for_shared_dts_depth(d.type0, depth + 1)
+	}
+	if d.kind == .mapped {
+		return c.type_safe_for_shared_dts_depth(d.type0, depth + 1)
+			&& c.type_safe_for_shared_dts_depth(d.type1, depth + 1)
+			&& c.type_safe_for_shared_dts_depth(d.type2, depth + 1)
+			&& (d.type3 == mem.nil_type_id
+				|| c.type_safe_for_shared_dts_depth(d.type3, depth + 1))
+	}
+	if d.kind == .object {
+		if (d.object_flags & of_single_signature_type) != 0 {
+			return c.sig_safe_for_shared_dts_depth(mem.SignatureId(d.scalar0), depth + 1)
+		}
+		if rm := c.store.get_members(ty) {
+			if rm.props_len > 64 || rm.call_sigs_len > 16 || rm.ctor_sigs_len > 16
+				|| rm.indices_len > 8 {
+				return false
+			}
+			for pi in 0 .. rm.props_len {
+				if !c.type_safe_for_shared_dts_depth(c.store.prop_at(rm.props_start + pi).prop_type,
+					depth + 1) {
+					return false
+				}
+			}
+			for ci in 0 .. rm.call_sigs_len {
+				if !c.sig_safe_for_shared_dts_depth(c.store.sig_list_at(rm.call_sigs_start + ci),
+					depth + 1) {
+					return false
+				}
+			}
+			for ci in 0 .. rm.ctor_sigs_len {
+				if !c.sig_safe_for_shared_dts_depth(c.store.sig_list_at(rm.ctor_sigs_start + ci),
+					depth + 1) {
+					return false
+				}
+			}
+			for ii in 0 .. rm.indices_len {
+				idx_info := c.store.index_at(rm.indices_start + ii)
+				if !c.type_safe_for_shared_dts_depth(idx_info.key_type, depth + 1)
+					|| !c.type_safe_for_shared_dts_depth(idx_info.value_type, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	if node == mem.nil_node_id {
 		return c.store.any_type
+	}
+	k := c.sf.kind(node)
+	match k {
+		.any_keyword, .intrinsic_keyword, .const_keyword {
+			return c.store.any_type
+		}
+		.unknown_keyword {
+			return c.store.unknown_type
+		}
+		.string_keyword {
+			return c.store.string_type
+		}
+		.number_keyword {
+			return c.store.number_type
+		}
+		.boolean_keyword {
+			return c.store.boolean_type
+		}
+		.big_int_keyword {
+			return c.store.big_int_type
+		}
+		.symbol_keyword {
+			return c.store.es_symbol_type
+		}
+		.void_keyword {
+			return c.store.void_type
+		}
+		.undefined_keyword {
+			return c.store.undefined_type
+		}
+		.null_keyword {
+			return c.store.null_type
+		}
+		.never_keyword {
+			return c.store.never_type
+		}
+		.object_keyword {
+			return c.store.non_primitive_type
+		}
+		else {}
 	}
 	kkey := node_key(c.sf.file_id, node)
 	if c.store.shared {
 		if cached := c.fast_node_types.get(kkey) {
 			return cached
+		}
+		if c.sf.is_declaration_file && !isnil(c.store.shared_dts_node_types) {
+			if dts_cached := c.store.get_dts_node_type(c.sf.file_id, node) {
+				c.fast_node_types.set(kkey, dts_cached)
+				return dts_cached
+			}
 		}
 	} else {
 		if cached := c.node_types[kkey] {
@@ -2569,6 +2776,7 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 		return c.store.any_type
 	}
 	n_dseq0 := c.def_cycle_seq
+	n_cseq0 := c.rules.cycle_seq
 	n_lim0 := c.rules.limit_seq
 	c.resolving_type_nodes.set(kkey, 1)
 	ty := c.get_type_from_type_node_worker(node)
@@ -2576,14 +2784,21 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	n_cycle_tainted := c.def_cycle_seq != n_dseq0
 		&& (c.resolving_declared_symbols.count() > 0 || c.resolving_members.count() > 0
 			|| ty == c.store.any_type)
-	if c.rules.limit_seq == n_lim0 && !n_cycle_tainted && ty != c.store.resolving_type {
+	mut final_ty := ty
+	if c.rules.limit_seq == n_lim0 && !n_cycle_tainted && ty != c.store.resolving_type
+		&& ty != mem.nil_type_id {
 		if c.store.shared {
-			c.fast_node_types.set(kkey, ty)
+			if c.sf.is_declaration_file && !isnil(c.store.shared_dts_node_types)
+				&& c.def_cycle_seq == n_dseq0 && c.rules.cycle_seq == n_cseq0
+				&& c.type_safe_for_shared_dts_depth(ty, 0) {
+				final_ty = c.store.insert_dts_node_type(c.sf.file_id, node, ty)
+			}
+			c.fast_node_types.set(kkey, final_ty)
 		} else {
-			c.node_types[kkey] = ty
+			c.node_types[kkey] = final_ty
 		}
 	}
-	return ty
+	return final_ty
 }
 
 fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
