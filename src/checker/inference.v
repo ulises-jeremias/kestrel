@@ -4478,7 +4478,17 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		}
 		if report_errors {
 			err_arg := if arg != mem.nil_node_id { arg } else { call_expr }
-			if !c.check_type_assignable_to_with_code(arg_ty, p_ty, err_arg, 2345) {
+			mut chk_p_ty := p_ty
+			if (c.store.get(arg_ty).object_flags & of_fresh_literal) != 0
+				&& (c.store.flags(p_ty) & tf_union) != 0 {
+				non_null_p := c.get_non_nullable_type(p_ty)
+				if non_null_p != mem.nil_type_id && non_null_p != p_ty
+					&& (c.store.flags(non_null_p) & tf_never) == 0
+					&& (c.store.flags(non_null_p) & (tf_object | tf_intersection)) != 0 {
+					chk_p_ty = non_null_p
+				}
+			}
+			if !c.check_type_assignable_to_with_code(arg_ty, chk_p_ty, err_arg, 2345) {
 				all_ok = false
 			}
 		} else {
