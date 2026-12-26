@@ -317,14 +317,13 @@ fn migrate_set_shard_locked(mut sh SharedSetShard, cur_gen u64, target_homes u32
 fn (mut s SharedHandleSet) grow_shard(shard_idx int, expected_gen u64) {
 	mut sh := unsafe { &s.shards[shard_idx] }
 	sh.grow_mu.lock()
-	defer {
-		sh.grow_mu.unlock()
-	}
 	cur_gen := atomic_load_acq_u64(&sh.gen)
 	if cur_gen != expected_gen {
+		sh.grow_mu.unlock()
 		return
 	}
 	migrate_set_shard_locked(mut sh, cur_gen, 0)
+	sh.grow_mu.unlock()
 }
 
 // contains checks lock-free whether `(hash, id)` is present in the set.
@@ -580,12 +579,13 @@ pub fn (s &SharedHandleSet) count() int {
 }
 
 // total_homes returns total primary home slots allocated across all 64 shards.
+@[noalloc]
 pub fn (s &SharedHandleSet) total_homes() int {
 	mut total := 0
 	for i in 0 .. shared_shards {
 		g := atomic_load_acq_u64(&s.shards[i].gen)
 		arr := s.shards[i].arrs[g]
-		if unsafe { arr != nil } {
+		if !isnil(arr) {
 			total += int(arr.homes)
 		}
 	}
@@ -881,14 +881,13 @@ fn migrate_pair_shard_locked(mut sh SharedPairShard, cur_gen u64, target_homes u
 fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 	mut sh := unsafe { &m.shards[shard_idx] }
 	sh.grow_mu.lock()
-	defer {
-		sh.grow_mu.unlock()
-	}
 	cur_gen := atomic_load_acq_u64(&sh.gen)
 	if cur_gen != expected_gen {
+		sh.grow_mu.unlock()
 		return
 	}
 	migrate_pair_shard_locked(mut sh, cur_gen, 0)
+	sh.grow_mu.unlock()
 }
 
 @[noinline]
@@ -1129,12 +1128,13 @@ pub fn (m &SharedPairMap) count() int {
 }
 
 // total_homes returns total primary home slots allocated across all 64 shards.
+@[noalloc]
 pub fn (m &SharedPairMap) total_homes() int {
 	mut total := 0
 	for i in 0 .. shared_shards {
 		g := atomic_load_acq_u64(&m.shards[i].gen)
 		arr := m.shards[i].arrs[g]
-		if unsafe { arr != nil } {
+		if !isnil(arr) {
 			total += int(arr.homes)
 		}
 	}
