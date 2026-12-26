@@ -186,9 +186,10 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 		}
 		res.emitted_files << EmittedFile{
 			file_name: paths.js_file_path
-			text:      js_printer.writer.text()
+			text:      js_printer.writer.text_and_free()
 			write_bom: p_opts.write_byte_order_mark
 		}
+		js_printer.sm.free()
 	}
 
 	// 2. Declaration (.d.ts / .d.mts / .d.cts) emit
@@ -231,9 +232,10 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 		}
 		res.emitted_files << EmittedFile{
 			file_name: paths.declaration_file_path
-			text:      dts_printer.writer.text()
+			text:      dts_printer.writer.text_and_free()
 			write_bom: p_opts.write_byte_order_mark
 		}
+		dts_printer.sm.free()
 	}
 
 	for d in t_opts.diagnostics {

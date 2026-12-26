@@ -157,7 +157,7 @@ pub fn (mut m FlatMapU32) set(key u32, val u32) {
 }
 
 // get retrieves the value mapped to `key`, or none if absent.
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (m &FlatMapU32) get(key u32) ?u32 {
 	if m.len == 0 {
 		return none
@@ -186,7 +186,7 @@ pub fn (m &FlatMapU32) get(key u32) ?u32 {
 }
 
 // get_or_default returns the mapped value for `key` or `default_val` if absent.
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
 	if m.len == 0 {
 		return default_val
@@ -215,7 +215,7 @@ pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
 }
 
 // contains returns true if `key` exists in the map.
-@[inline]
+@[inline; noalloc]
 pub fn (m &FlatMapU32) contains(key u32) bool {
 	if _ := m.get(key) {
 		return true

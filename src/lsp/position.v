@@ -158,7 +158,7 @@ fn percent_encode_path(s string) string {
 			sb.write_u8(hex[c & 0x0F])
 		}
 	}
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 // ── LineMap Offset Conversions ────────────────────────────────────────────────

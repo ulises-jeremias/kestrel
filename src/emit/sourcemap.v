@@ -163,7 +163,7 @@ pub fn encode_vlq_into(mut sb strings.Builder, in_value int) {
 pub fn encode_vlq(in_value int) string {
 	mut sb := strings.new_builder(8)
 	encode_vlq_into(mut sb, in_value)
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 fn decode_base64_digit(ch u8) int {
@@ -475,11 +475,34 @@ pub fn (mut gen SourceMapGenerator) to_json() string {
 		sb.write_u8(`]`)
 	}
 	sb.write_u8(`}`)
-	return sb.str()
+	unsafe {
+		raw.mappings.free()
+		raw.sources.free()
+		raw.names.free()
+		raw.sources_content.free()
+	}
+	return unsafe { sb.str_and_free() }
+}
+
+// free releases the source map generator's builder and lookup tables.
+pub fn (mut gen SourceMapGenerator) free() {
+	unsafe {
+		gen.mappings.free()
+		gen.source_to_source_index.free()
+		gen.name_to_name_index.free()
+		gen.sources.free()
+		gen.raw_sources.free()
+		gen.names.free()
+		gen.sources_content.free()
+	}
 }
 
 // base64_data_url implements the emit base64 data url operation.
 pub fn (mut gen SourceMapGenerator) base64_data_url() string {
 	json_str := gen.to_json()
-	return 'data:application/json;base64,' + base64.encode_str(json_str)
+	encoded := base64.encode_str(json_str)
+	unsafe {
+		json_str.free()
+	}
+	return 'data:application/json;base64,' + encoded
 }

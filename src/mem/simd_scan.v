@@ -5,39 +5,29 @@ import simd
 
 // Portable SIMD byte-scanning primitives using vlib/simd (128-bit U8x16 / I8x16 / Mask8x16).
 //
-// Portability & codegen notes (verified via objdump on V 0.5.3 d66e431):
-// 1. On default x86-64 builds (SSE2, no -mavx2), GCC scalarizes `U8x32` comparisons
-//    into 32 byte-by-byte stack comparisons (~10x slower), whereas `2 x U8x16`
-//    emits true SSE2 `movdqu`/`pcmpeqb`/`pmovmskb` on BOTH GCC and Clang, widens
-//    cleanly under `-mavx2`, lowers to NEON on ARM64, and falls back to scalar on TCC.
-// 2. `simd.splat_u8x16` in vlib/simd is not marked `@[inline]`, causing out-of-line
-//    calls under GCC without LTO. Local `@[inline] splat_u8x16_fast` lowers to 1 imul.
-// 3. `U8x16` unsigned `<`/`>=` lacks a direct SSE2 instruction (`pcmpgtb` is signed),
+// Portability & codegen notes (verified via objdump on V 0.5.3 65b0966 with #36135):
+// 1. Upstream PR #36135 added `@[inline]` to `simd.splat_*`/`load_*` and split 256/512-bit
+//    `v_simd_*` ops into 2x128-bit SSE2 on default x86-64 GCC without `-mavx2`.
+// 2. We retain `2 x U8x16` in scanning loops for early-exit on the first 16 bytes and slightly
+//    faster Clang/SSE2 throughput, while delegating `splat_u8x16_fast` / `splat_i8x16_fast`
+//    to stock `simd.splat_u8x16` / `simd.splat_i8x16`.
+// 3. We retain `load_u8x16` / `load_u8x16_ptr` / `load_u8x32` (`C.memcpy`) inside bounds-checked
+//    loops because `simd.load_u8x*_at` executes a per-iteration `range_panic` bounds check
+//    (~5.7 ms vs ~8.5-9.0 ms on 4 MiB x 50 rounds).
+// 4. `U8x16` unsigned `<`/`>=` lacks a direct SSE2 instruction (`pcmpgtb` is signed),
 //    so `I8x16.lt` with `0x80` XOR bias or `to_i8x16().lt(0)` is used for `>= 0x80`
 //    and `< bound` so BOTH GCC and Clang emit single-instruction `pcmpgtb`.
 
-// splat_u8x16_fast replicates byte `b` across 16 lanes using a single 64-bit multiply.
-@[ignore_overflow; inline]
+// splat_u8x16_fast replicates byte `b` across 16 lanes via stock inlined `simd.splat_u8x16`.
+@[inline]
 pub fn splat_u8x16_fast(b u8) simd.U8x16 {
-	w := u64(b) * u64(0x0101_0101_0101_0101)
-	pair := [w, w]!
-	mut v := simd.U8x16{}
-	unsafe {
-		C.memcpy(&v, &pair[0], 16)
-	}
-	return v
+	return simd.splat_u8x16(b)
 }
 
-// splat_i8x16_fast replicates signed byte `b` across 16 lanes using a single 64-bit multiply.
-@[ignore_overflow; inline]
+// splat_i8x16_fast replicates signed byte `b` across 16 lanes via stock inlined `simd.splat_i8x16`.
+@[inline]
 pub fn splat_i8x16_fast(b i8) simd.I8x16 {
-	w := u64(u8(b)) * u64(0x0101_0101_0101_0101)
-	pair := [w, w]!
-	mut v := simd.I8x16{}
-	unsafe {
-		C.memcpy(&v, &pair[0], 16)
-	}
-	return v
+	return simd.splat_i8x16(b)
 }
 
 // load_u8x16 loads 16 bytes from `buf[pos..pos+16]` into a simd.U8x16 register.

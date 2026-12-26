@@ -364,7 +364,7 @@ pub fn (b &BuildInfo) to_json() string {
 		first = prog.write_fields_json(mut sb, first)
 	}
 	sb.write_u8(`}`)
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first bool) bool {

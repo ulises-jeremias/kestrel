@@ -317,7 +317,7 @@ mut:
 // AtomTable is a 64-shard concurrent string interner storing flat unmanaged C-heap
 // byte chunks and u32 metadata (zero Boehm GC overhead). AtomId(0) is always "".
 // Lock-free on all lookups and intern hits via release/acquire slot-table & meta publication.
-// Note: @[nocopy] omitted on AtomTable because V 0.5.3 rejects `&AtomTable = unsafe { nil }` defaults.
+@[nocopy]
 pub struct AtomTable {
 mut:
 	shards          [64]AtomShard
@@ -370,7 +370,7 @@ pub fn (t &AtomTable) allocated_bytes() u64 {
 }
 
 // well_known_atom_text returns the static text for fixed well-known AtomId `id`, or ''.
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn well_known_atom_text(id AtomId) string {
 	if id == empty_atom_id || int(id) >= well_known_atom_texts.len {
 		return ''
@@ -482,7 +482,27 @@ pub fn hash_ptr_32(ptr &u8, n int) u32 {
 	mut h := k1 ^ u64(n)
 	mut a := u64(0)
 	mut b := u64(0)
-	if n > 16 {
+	if _likely_(n <= 16) {
+		if n >= 8 {
+			unsafe {
+				C.memcpy(&a, ptr, 8)
+				C.memcpy(&b, ptr + n - 8, 8)
+			}
+		} else if n >= 4 {
+			mut lo4 := u32(0)
+			mut hi4 := u32(0)
+			unsafe {
+				C.memcpy(&lo4, ptr, 4)
+				C.memcpy(&hi4, ptr + n - 4, 4)
+			}
+			a = u64(lo4)
+			b = u64(hi4)
+		} else {
+			unsafe {
+				a = (u64(ptr[0]) << 16) | (u64(ptr[n >> 1]) << 8) | u64(ptr[n - 1])
+			}
+		}
+	} else {
 		mut at := 0
 		if n > 32 {
 			mut h1 := k2 ^ u64(n)
@@ -519,24 +539,6 @@ pub fn hash_ptr_32(ptr &u8, n int) u32 {
 		unsafe {
 			C.memcpy(&a, ptr + n - 16, 8)
 			C.memcpy(&b, ptr + n - 8, 8)
-		}
-	} else if n >= 8 {
-		unsafe {
-			C.memcpy(&a, ptr, 8)
-			C.memcpy(&b, ptr + n - 8, 8)
-		}
-	} else if n >= 4 {
-		mut lo4 := u32(0)
-		mut hi4 := u32(0)
-		unsafe {
-			C.memcpy(&lo4, ptr, 4)
-			C.memcpy(&hi4, ptr + n - 4, 4)
-		}
-		a = u64(lo4)
-		b = u64(hi4)
-	} else {
-		unsafe {
-			a = (u64(ptr[0]) << 16) | (u64(ptr[n >> 1]) << 8) | u64(ptr[n - 1])
 		}
 	}
 	hi2, lo2 := bits.mul_64(a ^ h, b ^ k2)

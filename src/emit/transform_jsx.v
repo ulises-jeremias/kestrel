@@ -419,5 +419,5 @@ fn clean_jsx_text(raw string) string {
 		sb.write_string(trimmed)
 		non_empty_count++
 	}
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }

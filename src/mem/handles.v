@@ -95,7 +95,7 @@ pub fn (mut a AtomicIdAllocator) alloc() u32 {
 }
 
 // count returns the total number of allocated IDs.
-@[inline]
+@[inline; noalloc]
 pub fn (a &AtomicIdAllocator) count() u32 {
 	cur := stdatomic.load_u64(&a.next)
 	return if cur > 0 { u32(cur - 1) } else { u32(0) }
