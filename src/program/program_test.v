@@ -1612,3 +1612,93 @@ fn test_sharded_dir_cache_read_file_boundaries() {
 	}
 	assert cache.read_file(tmp) == none
 }
+
+fn test_wave37_composite_with_no_emit_enables_leaf_release_and_skips_hashes() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w37_comp_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	dep_path := fs.combine_paths(tmp, 'dep.ts')
+	leaf_path := fs.combine_paths(tmp, 'leaf.ts')
+	cfg_path := fs.combine_paths(tmp, 'tsconfig.json')
+	os.write_file(dep_path, 'export const a = 1;\n') or { panic(err) }
+	os.write_file(leaf_path, 'import { a } from "./dep";\nexport const b: string = a;\n') or {
+		panic(err)
+	}
+	os.write_file(cfg_path, '{"compilerOptions":{"composite":true,"target":"es2022"}}') or {
+		panic(err)
+	}
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [leaf_path]
+		options:     tsmod.CompilerOptions{
+			target:           .es2022
+			module:           .commonjs
+			composite:        .ts_true
+			incremental:      .ts_true
+			config_file_path: cfg_path
+			no_lib:           .ts_true
+			no_emit:          .ts_true
+			skip_lib_check:   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.file_hashes.len == 0
+	assert prog.file_deps.len == 0
+	assert prog.leaf_release_allowed.len == prog.files.len
+	mut leaf_idx := -1
+	for i, sf in prog.files {
+		if sf.file_name == leaf_path {
+			leaf_idx = i
+		}
+	}
+	assert leaf_idx >= 0
+	assert prog.leaf_release_allowed[leaf_idx]
+
+	diags := prog.check_and_emit(false)
+	assert diags.len >= 1
+	assert prog.files[leaf_idx].tree_freed
+}
+
+fn test_wave37_no_check_drops_line_starts_and_preserves_line_count() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w37_nc_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	app_path := fs.combine_paths(tmp, 'app.ts')
+	os.write_file(app_path, 'const x = 1;\nconst y = 2;\nconst z = 3;\n') or { panic(err) }
+
+	osfs := fs.new_os_fs()
+	mut sharded := new_sharded_dir_cache(osfs)
+	defer {
+		sharded.free()
+	}
+	mut prog := create_program(ProgramOptions{
+		root_names:       [app_path]
+		options:          tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			no_check:       .ts_true
+			skip_lib_check: .ts_true
+		}
+		fsys:             sharded
+		sharded_fs_cache: sharded
+		current_dir:      tmp
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.files.len == 1
+	assert prog.stats.lines == 4
+	assert prog.files[0].tree_freed
+	assert prog.files[0].line_starts.cap == 0
+	diags := prog.check_and_emit(false)
+	assert diags.len == 0
+}
