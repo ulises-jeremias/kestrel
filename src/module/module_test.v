@@ -1561,3 +1561,63 @@ fn test_wave38_res_dir_view_package_view_trailer_and_trace_safety() {
 	}
 	tr_res.clear_caches()
 }
+
+fn test_wave38_nested_node_modules_chain_clear_caches_no_double_free() {
+	mut ov := make_test_vfs('/nm_df')
+	// Nested ancestor node_modules + @types directories shared across multiple child directories
+	ov.set_overlay('/nm_df/node_modules/root-pkg/package.json', '{"name":"root-pkg","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/nm_df/node_modules/root-pkg/index.d.ts', 'export const r = 1;',
+		1)
+	ov.set_overlay('/nm_df/node_modules/@types/typed-root/package.json', '{"name":"@types/typed-root","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/nm_df/node_modules/@types/typed-root/index.d.ts', 'export const tr = 1;',
+		1)
+	ov.set_overlay('/nm_df/packages/node_modules/pkgs-only/package.json', '{"name":"pkgs-only","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/nm_df/packages/node_modules/pkgs-only/index.d.ts', 'export const p = 1;',
+		1)
+	ov.set_overlay('/nm_df/packages/shared/node_modules/shared-pkg/package.json', '{"name":"shared-pkg","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/nm_df/packages/shared/node_modules/shared-pkg/index.d.ts', 'export const s = 1;',
+		1)
+	ov.set_overlay('/nm_df/packages/shared/node_modules/@types/shared-t/package.json', '{"name":"@types/shared-t","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/nm_df/packages/shared/node_modules/@types/shared-t/index.d.ts', 'export const st = 1;',
+		1)
+	ov.set_overlay('/nm_df/packages/shared/src/a.ts', '', 1)
+	ov.set_overlay('/nm_df/packages/shared/src/sub/b.ts', '', 1)
+	ov.set_overlay('/nm_df/packages/other/src/c.ts', '', 1)
+
+	mut res := new_module_resolver(ov, '/nm_df', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+	})
+
+	// Populate multiple nm_chain_shards entries sharing ancestor NmDirPair strings
+	r1, _ := res.resolve_module_name('root-pkg', '/nm_df/packages/shared/src/sub/b.ts',
+		.esnext, none)
+	assert r1.resolved_file_name == '/nm_df/node_modules/root-pkg/index.d.ts'
+	r2, _ := res.resolve_module_name('shared-pkg', '/nm_df/packages/shared/src/a.ts',
+		.esnext, none)
+	assert r2.resolved_file_name == '/nm_df/packages/shared/node_modules/shared-pkg/index.d.ts'
+	r3, _ := res.resolve_module_name('pkgs-only', '/nm_df/packages/other/src/c.ts', .esnext,
+		none)
+	assert r3.resolved_file_name == '/nm_df/packages/node_modules/pkgs-only/index.d.ts'
+	r4, _ := res.resolve_module_name('typed-root', '/nm_df/packages/shared/src/sub/b.ts',
+		.esnext, none)
+	assert r4.resolved_file_name == '/nm_df/node_modules/@types/typed-root/index.d.ts'
+	r5, _ := res.resolve_module_name('shared-t', '/nm_df/packages/shared/src/a.ts', .esnext,
+		none)
+	assert r5.resolved_file_name == '/nm_df/packages/shared/node_modules/@types/shared-t/index.d.ts'
+
+	// Must not double-free shared NmDirPair.nm_dir / types_dir strings under -gc none
+	res.clear_caches()
+	res.clear_caches()
+
+	// Re-resolve cleanly after clearing caches and clear again
+	r6, _ := res.resolve_module_name('root-pkg', '/nm_df/packages/shared/src/sub/b.ts',
+		.esnext, none)
+	assert r6.resolved_file_name == '/nm_df/node_modules/root-pkg/index.d.ts'
+	res.clear_caches()
+}

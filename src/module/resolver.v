@@ -1154,6 +1154,7 @@ pub fn new_module_resolver_with_options(vfs_in fs.VFS, current_dir string, optio
 
 pub fn (mut r ModuleResolver) clear_caches() {
 	mut freed_chains := map[u64]bool{}
+	mut freed_nm_strs := map[u64]bool{}
 	for i in 0 .. resolver_cache_shards {
 		r.mod_shards[i].mu.lock()
 		r.mod_shards[i].heads.free()
@@ -1261,13 +1262,21 @@ pub fn (mut r ModuleResolver) clear_caches() {
 					$if !gcboehm ? {
 						for pair in item.chain {
 							if pair.nm_dir.len > 0 && pair.nm_dir.is_lit == 0 {
-								unsafe {
-									pair.nm_dir.free()
+								nm_ptr := u64(pair.nm_dir.str)
+								if nm_ptr !in freed_nm_strs {
+									freed_nm_strs[nm_ptr] = true
+									unsafe {
+										pair.nm_dir.free()
+									}
 								}
 							}
 							if pair.types_dir.len > 0 && pair.types_dir.is_lit == 0 {
-								unsafe {
-									pair.types_dir.free()
+								types_ptr := u64(pair.types_dir.str)
+								if types_ptr !in freed_nm_strs {
+									freed_nm_strs[types_ptr] = true
+									unsafe {
+										pair.types_dir.free()
+									}
 								}
 							}
 						}
@@ -1286,6 +1295,7 @@ pub fn (mut r ModuleResolver) clear_caches() {
 	}
 	unsafe {
 		freed_chains.free()
+		freed_nm_strs.free()
 	}
 	for i in 0 .. dir_listing_shards {
 		r.dir_listing_shards[i].mu.lock()
@@ -3311,6 +3321,25 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]N
 			sdir := item.scope_dir
 			hnm := item.has_nm_seg
 			r.nm_chain_shards[si].mu.unlock()
+			if has_local {
+				$if !gcboehm ? {
+					if local_pair.nm_dir.len > 0 && local_pair.nm_dir.is_lit == 0 {
+						unsafe {
+							local_pair.nm_dir.free()
+						}
+					}
+					if local_pair.types_dir.len > 0 && local_pair.types_dir.is_lit == 0 {
+						unsafe {
+							local_pair.types_dir.free()
+						}
+					}
+					if chain.cap > 0 {
+						unsafe {
+							chain.free()
+						}
+					}
+				}
+			}
 			return res, sig, top, sdir, hnm
 		}
 		c2 = int(item.next) + 1
