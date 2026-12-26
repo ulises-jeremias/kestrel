@@ -1,6 +1,7 @@
 module module
 
 import fs
+import os
 import sync
 
 fn make_test_vfs(root string) &fs.OverlayFS {
@@ -1687,4 +1688,73 @@ fn test_wave40_cached_lookup_trace_and_types_versions_trace() {
 	assert ext_traces.any(it.code == 6208 && it.format().contains('matching compiler version') == false && it.format().contains('matches compiler version'))
 	assert !ext_traces.any(it.code == 6091)
 	tr_res.clear_caches()
+}
+
+fn test_wave46_concurrent_package_json_single_flight() {
+	mut ov := make_test_vfs('/w46sf')
+	ov.set_overlay('/w46sf/app/src/main.ts', 'export const a = 1;', 1)
+	ov.set_overlay('/w46sf/app/node_modules/alpha/package.json', '{"name":"alpha","version":"1.0.0","types":"./index.d.ts"}',
+		1)
+	ov.set_overlay('/w46sf/app/node_modules/alpha/index.d.ts', 'export const alpha: number;',
+		1)
+	ov.set_overlay('/w46sf/app/node_modules/empty-pj/package.json', '', 1)
+	ov.set_overlay('/w46sf/app/node_modules/empty-pj/index.d.ts', 'export const emp: number;',
+		1)
+	ov.set_overlay('/w46sf/app/node_modules/no-pj/index.d.ts', 'export const nopj: number;',
+		1)
+
+	mut r := new_module_resolver(ov, '/w46sf/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+	mut wg := sync.new_waitgroup()
+	wg.add(8)
+	for _ in 0 .. 8 {
+		spawn fn (mut res ModuleResolver, mut w sync.WaitGroup) {
+			defer {
+				w.done()
+			}
+			_ = res.get_default_resolution_mode_for_file('/w46sf/app/src/main.ts')
+			ra, _ := res.resolve_module_name('alpha', '/w46sf/app/src/main.ts', .esnext,
+				none)
+			assert ra.resolved_file_name == '/w46sf/app/node_modules/alpha/index.d.ts'
+			re, _ := res.resolve_module_name('empty-pj', '/w46sf/app/src/main.ts',
+				.esnext, none)
+			assert re.resolved_file_name == '/w46sf/app/node_modules/empty-pj/index.d.ts'
+			rn, _ := res.resolve_module_name('no-pj', '/w46sf/app/src/main.ts', .esnext,
+				none)
+			assert rn.resolved_file_name == '/w46sf/app/node_modules/no-pj/index.d.ts'
+			rm, _ := res.resolve_module_name('missing-pkg', '/w46sf/app/src/main.ts',
+				.esnext, none)
+			assert !rm.is_resolved()
+		}(mut r, mut wg)
+	}
+	wg.wait()
+	r.clear_caches()
+}
+
+fn test_wave46_parallel_read_directory_equivalence() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w46_par_glob_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	for i in 0 .. 40 {
+		sub := os.join_path(tmp, 'src', 'mod_${i:02d}')
+		os.mkdir_all(sub) or { panic(err) }
+		os.write_file(os.join_path(sub, 'index.ts'), 'export const v = ${i};') or { panic(err) }
+		os.write_file(os.join_path(sub, 'view.tsx'), 'export const c = null;') or { panic(err) }
+		os.write_file(os.join_path(sub, 'notes.txt'), 'skip') or { panic(err) }
+		ign := os.join_path(sub, 'ignored')
+		os.mkdir_all(ign) or { panic(err) }
+		os.write_file(os.join_path(ign, 'bad.ts'), 'export const bad = 1;') or { panic(err) }
+	}
+	osfs := fs.new_os_fs_with_case(true)
+	exts := ['.ts', '.tsx', '.d.ts']
+	incs := ['src/**/*']
+	excs := ['**/ignored/**']
+	par_res := read_directory(osfs, tmp, tmp, exts, excs, incs, unlimited_depth)
+	seq_res := read_directory(osfs, tmp, tmp, exts, excs, incs, 100000)
+	assert par_res.len == 80
+	assert par_res == seq_res
 }

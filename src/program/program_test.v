@@ -2239,3 +2239,41 @@ fn test_wave44_klib_stale_mtime_self_heal() {
 		}
 	}
 }
+
+fn test_wave46_sharded_dir_cache_read_file_negative_cache_and_parallel_glob() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w46_vfs_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	scan_dir := os.join_path(tmp, 'scan_dir')
+	os.mkdir_all(scan_dir) or { panic(err) }
+	os.write_file(os.join_path(scan_dir, 'present.txt'), 'hello') or { panic(err) }
+
+	mut sc := new_sharded_dir_cache(fs.new_os_fs_with_case(true))
+	defer {
+		sc.free()
+	}
+	ent := sc.get_accessible_entries(scan_dir)
+	assert ent.files == ['present.txt']
+
+	// Bypass ShardedDirCache to test that scanned directories short-circuit missing read_file.
+	late_pj := os.join_path(scan_dir, 'package.json')
+	os.write_file(late_pj, '{"name":"late"}') or { panic(err) }
+	if _ := sc.read_file(late_pj) {
+		panic('expected ShardedDirCache.read_file to short-circuit absent file in scanned dir')
+	}
+	sc.invalidate(late_pj)
+	got := sc.read_file(late_pj) or { panic('expected read_file to succeed after invalidate') }
+	assert got == '{"name":"late"}'
+
+	for i in 0 .. 40 {
+		sub := os.join_path(tmp, 'pkg', 'd_${i:02d}')
+		os.mkdir_all(sub) or { panic(err) }
+		os.write_file(os.join_path(sub, 'a.ts'), 'export const a = ${i};') or { panic(err) }
+	}
+	par := tsmod.read_directory(sc, tmp, tmp, ['.ts'], []string{}, ['pkg/**/*'], tsmod.unlimited_depth)
+	seq := tsmod.read_directory(sc, tmp, tmp, ['.ts'], []string{}, ['pkg/**/*'], 100000)
+	assert par.len == 40
+	assert par == seq
+}

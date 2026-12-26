@@ -1125,6 +1125,7 @@ mut:
 	dir_listing_shards  [dir_listing_shards]DirListingShard
 	pkg_scope_shards    [resolver_cache_shards]PkgScopeShard
 	nm_chain_shards     [resolver_cache_shards]NmChainShard
+	pkg_load_mu         [256]sync.Mutex
 	paths_once_mu       sync.Mutex
 	paths_parsed        bool
 	paths_parsed_atomic u64
@@ -4526,6 +4527,104 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 			}
 		}
 	}
+	return s.load_package_json_info_locked(pkg_dir, check_dir_exists, is_clean_dir, can_dir_cache,
+		skip_path_cache, pj_probe, ok_pj, pkg_json_path)
+}
+
+fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_dir_exists bool, is_clean_dir bool, can_dir_cache bool, skip_path_cache bool, pj_probe string, ok_pj bool, pkg_json_path_in string) PkgJsonLookup {
+	pj_mu_idx := if pkg_dir.len > 0 { int(hash_str64(pkg_dir) & 255) } else { 0 }
+	s.resolver.pkg_load_mu[pj_mu_idx].lock()
+	defer {
+		s.resolver.pkg_load_mu[pj_mu_idx].unlock()
+	}
+	if is_clean_dir {
+		if existing := s.resolver.package_json_cache.get_by_dir(pkg_dir) {
+			if existing.exists() {
+				if _unlikely_(s.trace_enabled) {
+					tmp_pj := append_path_segment(pkg_dir, 'package.json')
+					s.trace(6239, tmp_pj)
+					unsafe {
+						tmp_pj.free()
+					}
+				}
+				out_entry := if existing.package_directory == pkg_dir {
+					existing
+				} else {
+					existing.with_package_directory(pkg_dir.clone())
+				}
+				return PkgJsonLookup{
+					entry: out_entry
+				}
+			}
+			if !check_dir_exists || existing.dir_state != 0 {
+				if _unlikely_(s.trace_enabled) && existing.directory_exists {
+					tmp_pj := append_path_segment(pkg_dir, 'package.json')
+					s.trace(6240, tmp_pj)
+					unsafe {
+						tmp_pj.free()
+					}
+				}
+				return PkgJsonLookup{
+					dir_missing: existing.dir_state == 1
+				}
+			}
+			dir_ok := s.cached_dir_exists(pkg_dir)
+			if _unlikely_(s.trace_enabled) && dir_ok {
+				tmp_pj := append_path_segment(pkg_dir, 'package.json')
+				s.trace(6240, tmp_pj)
+				unsafe {
+					tmp_pj.free()
+				}
+			}
+			return PkgJsonLookup{
+				dir_missing: !dir_ok
+			}
+		}
+	}
+	mut pkg_json_path := pkg_json_path_in
+	if !skip_path_cache {
+		lookup_pj := if ok_pj {
+			pj_probe
+		} else {
+			if pkg_json_path == '' {
+				pkg_json_path = append_path_segment(pkg_dir, 'package.json')
+			}
+			pkg_json_path
+		}
+		if existing := s.resolver.package_json_cache.get(lookup_pj) {
+			if can_dir_cache {
+				s.resolver.package_json_cache.set_by_dir(pkg_dir.clone(), existing)
+			}
+			if existing.exists() {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6239, lookup_pj)
+				}
+				out_entry := if existing.package_directory == pkg_dir {
+					existing
+				} else {
+					existing.with_package_directory(pkg_dir.clone())
+				}
+				return PkgJsonLookup{
+					entry: out_entry
+				}
+			}
+			if !check_dir_exists || existing.dir_state != 0 {
+				if _unlikely_(s.trace_enabled) && existing.directory_exists {
+					s.trace(6240, lookup_pj)
+				}
+				return PkgJsonLookup{
+					dir_missing: existing.dir_state == 1
+				}
+			}
+			dir_ok := s.cached_dir_exists(pkg_dir)
+			if _unlikely_(s.trace_enabled) && dir_ok {
+				s.trace(6240, lookup_pj)
+			}
+			return PkgJsonLookup{
+				dir_missing: !dir_ok
+			}
+		}
+	}
 	dir_exists := if check_dir_exists || s.trace_enabled {
 		s.cached_dir_exists(pkg_dir)
 	} else {
@@ -4540,11 +4639,16 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 			}
 			pkg_json_path
 		}
+		mut found_pj := false
+		mut contents := ''
 		if s.cached_file_exists(probe_pj) {
 			if _unlikely_(s.trace_enabled) {
 				s.trace(6099, probe_pj)
 			}
-			contents := s.resolver.vfs.read_file(probe_pj) or { '' }
+			contents = s.resolver.vfs.read_file(probe_pj) or { '' }
+			found_pj = true
+		}
+		if found_pj {
 			fields, parseable := parse_package_json_selective(contents)
 			unsafe {
 				contents.free()
