@@ -637,46 +637,21 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 		if atom == c.undefined_atom {
 			return c.store.undefined_type
 		}
-		mut sym_id := nil_global_symbol_id
-		mut sym_cached := false
-		mut rkey := u64(0)
-		if u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
-			cand_key := (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | 14
-			if c.store.shared {
-				if cached := c.res_sym_l1_get(cand_key) {
-					sym_id = GlobalSymbolId(cached - 1)
-					sym_cached = true
-				} else if c.sf.kind(c.sf.tree.parent(node)) != .shorthand_property_assignment {
-					rkey = cand_key
-					if !isnil(c.store.shared_resolved_sym_cache) {
-						if cached := c.store.shared_resolved_sym_cache.get(rkey) {
-							c.res_sym_l1_put(rkey, cached)
-							sym_id = GlobalSymbolId(cached - 1)
-							sym_cached = true
-						}
-					}
-				}
-			} else if c.sf.kind(c.sf.tree.parent(node)) != .shorthand_property_assignment {
-				rkey = cand_key
-				if cached := c.store.resolved_sym_cache.get(rkey) {
-					sym_id = GlobalSymbolId(cached - 1)
-					sym_cached = true
-				}
-			}
+		rkey := if u32(c.sf.file_id) > 0 && u32(c.sf.file_id) < 65536 && u32(node) > 0
+			&& u32(node) < 0x1000_0000 {
+			(u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4)
+		} else {
+			u64(0)
 		}
-		if !sym_cached {
-			sym_id = c.resolve_name_atom(node, atom, binder.sym_value | binder.sym_alias)
-			if rkey != 0 {
-				val := u32(sym_id) + 1
-				if c.store.shared {
-					c.res_sym_l1_put(rkey, val)
-					if !isnil(c.store.shared_resolved_sym_cache) {
-						c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
-					}
-				} else {
-					c.store.resolved_sym_cache.set(rkey, val)
-				}
+		mut sym_id := nil_global_symbol_id
+		if rkey != 0 && c.store.shared {
+			if cached := c.res_sym_l1_get(rkey) {
+				sym_id = GlobalSymbolId(cached - 1)
+			} else {
+				sym_id = c.check_identifier_resolve_miss(node, atom, rkey)
 			}
+		} else {
+			sym_id = c.check_identifier_resolve_miss(node, atom, rkey)
 		}
 		if sym_id == nil_global_symbol_id {
 			return c.check_identifier_unresolved(node, atom)
@@ -685,6 +660,35 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 		return c.get_flow_type_of_reference(node, decl_ty, decl_ty, mem.nil_node_id)
 	}
 	return c.check_identifier_text_fallback(node)
+}
+
+@[noinline]
+fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomId, rkey u64) GlobalSymbolId {
+	if rkey != 0 {
+		if c.store.shared {
+			if !isnil(c.store.shared_resolved_sym_cache) {
+				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
+					c.res_sym_l1_put(rkey, cached)
+					return GlobalSymbolId(cached - 1)
+				}
+			}
+		} else if cached := c.store.resolved_sym_cache.get(rkey) {
+			return GlobalSymbolId(cached - 1)
+		}
+	}
+	sym_id := c.resolve_name_atom(node, atom, binder.sym_value | binder.sym_alias)
+	if rkey != 0 {
+		val := u32(sym_id) + 1
+		if c.store.shared {
+			c.res_sym_l1_put(rkey, val)
+			if !isnil(c.store.shared_resolved_sym_cache) {
+				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
+			}
+		} else {
+			c.store.resolved_sym_cache.set(rkey, val)
+		}
+	}
+	return sym_id
 }
 
 @[noinline]
@@ -1211,6 +1215,9 @@ fn (mut c Checker) get_contextual_param_type_at_sig(sig_id mem.SignatureId, idx 
 		if p.is_rest {
 			return c.unwrap_rest_param_element_type(pt, 0)
 		}
+		if p.is_optional && c.strict_null_checks() {
+			return c.get_optional_type(pt, true)
+		}
 		return pt
 	}
 	last := c.store.sig_param_at(sig.params_start + sig.params_len - 1)
@@ -1222,7 +1229,7 @@ fn (mut c Checker) get_contextual_param_type_at_sig(sig_id mem.SignatureId, idx 
 	return mem.nil_type_id
 }
 
-fn (c &Checker) get_contextual_param_type_at(start u32, len u32, idx int) mem.TypeId {
+fn (mut c Checker) get_contextual_param_type_at(start u32, len u32, idx int) mem.TypeId {
 	if len == 0 || idx < 0 {
 		return mem.nil_type_id
 	}
@@ -1231,6 +1238,9 @@ fn (c &Checker) get_contextual_param_type_at(start u32, len u32, idx int) mem.Ty
 		pt := c.unwrap_noinfer_type(p.param_type)
 		if p.is_rest {
 			return c.unwrap_rest_param_element_type(pt, 0)
+		}
+		if p.is_optional && c.strict_null_checks() {
+			return c.get_optional_type(pt, true)
 		}
 		return pt
 	}
@@ -1242,7 +1252,7 @@ fn (c &Checker) get_contextual_param_type_at(start u32, len u32, idx int) mem.Ty
 	return mem.nil_type_id
 }
 
-fn (c &Checker) get_contextual_param_type_from_slice(ctx_params []SignatureParam, idx int) mem.TypeId {
+fn (mut c Checker) get_contextual_param_type_from_slice(ctx_params []SignatureParam, idx int) mem.TypeId {
 	if ctx_params.len == 0 || idx < 0 {
 		return mem.nil_type_id
 	}
@@ -1251,6 +1261,9 @@ fn (c &Checker) get_contextual_param_type_from_slice(ctx_params []SignatureParam
 		pt := c.unwrap_noinfer_type(p.param_type)
 		if p.is_rest {
 			return c.unwrap_rest_param_element_type(pt, 0)
+		}
+		if p.is_optional && c.strict_null_checks() {
+			return c.get_optional_type(pt, true)
 		}
 		return pt
 	}
@@ -2402,6 +2415,19 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 						obj_members.free()
 					}
 				} else if (spf & (tf_object | tf_intersection)) != 0 {
+					if (spf & tf_intersection) != 0 {
+						sp_id := c.store.get(sp_ty)
+						for im_i in 0 .. sp_id.scalar1 {
+							im := c.store.type_list_at(sp_id.scalar0 + im_i)
+							im_d := c.store.get(im)
+							if (im_d.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
+								|| im_d.kind == .mapped
+								|| (im_d.kind == .type_reference && im_d.type0 != mem.nil_type_id
+									&& (c.store.get(im_d.type0).object_flags & of_alias_target) != 0) {
+								generic_spreads << im
+							}
+						}
+					}
 					rm := c.resolve_structured_type_members(sp_ty)
 					for si in 0 .. rm.indices_len {
 						spread_indexes << c.store.index_at(rm.indices_start + si)
