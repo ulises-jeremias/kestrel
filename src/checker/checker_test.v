@@ -1414,3 +1414,49 @@ fn test_wave33_fast_pair_union_isect_cache_and_free() {
 	assert st.fast_pair_isect_cache_bytes() == 0
 	atoms.free()
 }
+
+fn test_wave34_multi_elem_union_isect_and_single_call_sig_dedup() {
+	mut atoms := mem.new_atom_table()
+	mut st := new_type_store_sized(true, atoms, 1000)
+
+	// 3-element and 4-element unions/intersections hit bit-63 fast_pair_union/isect_cache
+	u3_a := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type], mem.nil_type_id)
+	u3_b := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type], mem.nil_type_id)
+	assert u3_a == u3_b
+	u3_key := hash_type_list([st.string_type, st.number_type, st.boolean_type]) | (u64(1) << 63)
+	assert st.fast_pair_union_cache.get(u3_key) or { u32(0) } == u32(u3_a)
+
+	u4_a := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type, st.null_type],
+		mem.nil_type_id)
+	u4_b := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type, st.null_type],
+		mem.nil_type_id)
+	assert u4_a == u4_b && u4_a != u3_a
+
+	i3_a := st.get_intersection_type_raw([st.string_type, st.number_type, st.boolean_type])
+	i3_b := st.get_intersection_type_raw([st.string_type, st.number_type, st.boolean_type])
+	assert i3_a == i3_b
+	i3_key := hash_type_list([st.string_type, st.number_type, st.boolean_type]) | (u64(1) << 63)
+	assert st.fast_pair_isect_cache.get(i3_key) or { u32(0) } == u32(i3_a)
+
+	// publish_single_call_sig_member deduplicates ResolvedMembers via fast_members_cache
+	sig := st.alloc_signature(SignatureData{
+		resolved_ret_type: st.string_type
+	})
+	t1 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t2 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm1 := st.publish_single_call_sig_member(t1, sig)
+	cnt_after_1 := st.members.count()
+	rm2 := st.publish_single_call_sig_member(t2, sig)
+	assert rm1 == rm2
+	assert st.members.count() == cnt_after_1
+	assert st.get_members_id(t1) == st.get_members_id(t2)
+
+	st.free()
+	atoms.free()
+}
