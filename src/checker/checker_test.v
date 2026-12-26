@@ -1511,3 +1511,69 @@ fn test_wave35_find_property_and_cycle_members_match() {
 	st.free()
 	atoms.free()
 }
+
+fn test_wave36_packed_prop_map_ptr_and_two_bucket_cache() {
+	mut atoms := mem.new_atom_table()
+	mut st := new_type_store_sized(true, atoms, 1000)
+
+	// Verify direct pointer + log2_cap packing on >=24-prop ResolvedMembers
+	mut props := []PropertyInfo{cap: 36}
+	for i in 0 .. 36 {
+		pa := atoms.intern('w36_prop_${i}')
+		props << make_simple_prop(pa, GlobalSymbolId(i + 1), st.number_type, 0, mem.FileId(1),
+			mem.NodeId(i + 100))
+	}
+	tid := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm := st.publish_members(tid, props, [], [], [])
+	assert rm.prop_map_packed == 0
+	p0 := st.find_property_in_members(rm, atoms.intern('w36_prop_0')) or {
+		panic('missing w36_prop_0')
+	}
+	assert p0.symbol == GlobalSymbolId(1)
+	assert rm.prop_map_packed != 0
+	assert (rm.prop_map_packed >> 58) == 6 // cap=64 for 36 props ((36*4)/3 + 1 = 49 -> 64)
+	assert st.prop_map_bufs.count() == 1
+	assert st.find_property_index_in_members(rm, atoms.intern('w36_prop_35')) == 35
+	assert st.find_property_index_in_members(rm, atoms.intern('w36_missing')) == -1
+	unsafe {
+		props.free()
+	}
+
+	// Verify FastSharedPairCache 4-way single-bucket lookup & insert_or_get
+	mut cache := new_fast_shared_pair_cache(8) // 2 buckets of 4 slots
+	mut bucket0_keys := []u64{}
+	mut k := u64(2)
+	for bucket0_keys.len < 4 {
+		if (fast_pair_hash(k) & cache.bucket_mask) == 0 {
+			bucket0_keys << k
+		}
+		k++
+	}
+	for idx, key in bucket0_keys {
+		assert cache.insert_or_get(key, u32(idx + 10)) == u32(idx + 10)
+	}
+	for idx, key in bucket0_keys {
+		assert cache.get(key) or { panic('missing key ${idx}') } == u32(idx + 10)
+	}
+	assert cache.get(u64(999999999)) == none
+	unsafe {
+		bucket0_keys.free()
+	}
+	cache.free()
+
+	// Verify 2/3/4-member union & intersection caching
+	u2 := st.get_union_type_raw([st.string_type, st.number_type], mem.nil_type_id)
+	assert st.get_union_type_raw([st.string_type, st.number_type], mem.nil_type_id) == u2
+	u3 := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type], mem.nil_type_id)
+	assert st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type], mem.nil_type_id) == u3
+	u4 := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type, st.big_int_type],
+		mem.nil_type_id)
+	assert st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type, st.big_int_type],
+		mem.nil_type_id) == u4
+
+	st.free()
+	atoms.free()
+}
