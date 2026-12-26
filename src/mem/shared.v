@@ -70,7 +70,8 @@ mut:
 
 @[ignore_overflow; inline]
 fn shared_pin_index(local_addr voidptr) int {
-	x := u64(local_addr) >> 12
+	a := u64(local_addr)
+	x := (a >> 12) ^ (a >> 21)
 	return int(((x ^ (x >> 13)) * u64(0x9e37_79b9_7f4a_7c15)) >> 58) & (shared_pin_slots - 1)
 }
 
@@ -93,10 +94,11 @@ fn shared_shard_of(mixed u32) int {
 
 struct SharedSetArray {
 mut:
-	slots &u64 = unsafe { nil }
-	total int // homes + shared_tail_slots
-	mask  u32
-	homes u32
+	slots    &u64 = unsafe { nil }
+	max_load u64
+	total    int // homes + shared_tail_slots
+	mask     u32
+	homes    u32
 }
 
 fn new_shared_set_array(homes u32) &SharedSetArray {
@@ -107,6 +109,7 @@ fn new_shared_set_array(homes u32) &SharedSetArray {
 	}
 	mut arr := alloc_noscan_item[SharedSetArray]()
 	arr.slots = slots
+	arr.max_load = u64(homes - (homes >> 2)) // 75% load bound
 	arr.total = total
 	arr.mask = homes - 1
 	arr.homes = homes
@@ -175,7 +178,7 @@ pub fn new_shared_handle_set_total(total_cap int) &SharedHandleSet {
 	return new_shared_handle_set_with_cap(per_shard)
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut s SharedHandleSet) enter_pin(pin_idx int) int {
 	mut e := int(stdatomic.load_u64(&s.epoch) & 1)
 	for {
@@ -190,7 +193,7 @@ fn (mut s SharedHandleSet) enter_pin(pin_idx int) int {
 	return e
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut s SharedHandleSet) exit_pin(e int, pin_idx int) {
 	stdatomic.sub_u64(&s.pins[e][pin_idx].active, 1)
 }
@@ -290,25 +293,25 @@ pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 	e := ms.enter_pin(pin_idx)
 	g = stdatomic.load_u64(&sh.gen)
 	for {
-		arr := sh.arrs[g]
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		mut idx := int(m & arr.mask)
 		for {
 			cur := stdatomic.load_u64(unsafe { &arr.slots[idx] })
-			if cur == 0 || cur == set_slot_end {
+			if _unlikely_(u32(cur) == 0) {
+				if cur == set_slot_frozen {
+					mut g2 := stdatomic.load_u64(&sh.gen)
+					for g2 == g {
+						g2 = stdatomic.load_u64(&sh.gen)
+					}
+					g = g2
+					break
+				}
 				ms.exit_pin(e, pin_idx)
 				return false
 			}
 			if cur == target {
 				ms.exit_pin(e, pin_idx)
 				return true
-			}
-			if cur == set_slot_frozen {
-				mut g2 := stdatomic.load_u64(&sh.gen)
-				for g2 == g {
-					g2 = stdatomic.load_u64(&sh.gen)
-				}
-				g = g2
-				break
 			}
 			idx++
 		}
@@ -328,28 +331,26 @@ pub fn (s &SharedHandleSet) find(hash u32, eq fn (u32) bool) u32 {
 	e := ms.enter_pin(pin_idx)
 	g = stdatomic.load_u64(&sh.gen)
 	for {
-		arr := sh.arrs[g]
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		mut idx := int(m & arr.mask)
 		for {
 			cur := stdatomic.load_u64(unsafe { &arr.slots[idx] })
-			if cur == 0 || cur == set_slot_end {
+			existing := u32(cur)
+			if _unlikely_(existing == 0) {
+				if cur == set_slot_frozen {
+					mut g2 := stdatomic.load_u64(&sh.gen)
+					for g2 == g {
+						g2 = stdatomic.load_u64(&sh.gen)
+					}
+					g = g2
+					break
+				}
 				ms.exit_pin(e, pin_idx)
 				return 0
 			}
-			if cur == set_slot_frozen {
-				mut g2 := stdatomic.load_u64(&sh.gen)
-				for g2 == g {
-					g2 = stdatomic.load_u64(&sh.gen)
-				}
-				g = g2
-				break
-			}
-			if u32(cur >> 32) == hash {
-				existing := u32(cur)
-				if eq(existing) {
-					ms.exit_pin(e, pin_idx)
-					return existing
-				}
+			if u32(cur >> 32) == hash && eq(existing) {
+				ms.exit_pin(e, pin_idx)
+				return existing
 			}
 			idx++
 		}
@@ -369,28 +370,26 @@ pub fn (s &SharedHandleSet) find_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32)
 	e := ms.enter_pin(pin_idx)
 	g = stdatomic.load_u64(&sh.gen)
 	for {
-		arr := sh.arrs[g]
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		mut idx := int(m & arr.mask)
 		for {
 			cur := stdatomic.load_u64(unsafe { &arr.slots[idx] })
-			if cur == 0 || cur == set_slot_end {
+			existing := u32(cur)
+			if _unlikely_(existing == 0) {
+				if cur == set_slot_frozen {
+					mut g2 := stdatomic.load_u64(&sh.gen)
+					for g2 == g {
+						g2 = stdatomic.load_u64(&sh.gen)
+					}
+					g = g2
+					break
+				}
 				ms.exit_pin(e, pin_idx)
 				return 0
 			}
-			if cur == set_slot_frozen {
-				mut g2 := stdatomic.load_u64(&sh.gen)
-				for g2 == g {
-					g2 = stdatomic.load_u64(&sh.gen)
-				}
-				g = g2
-				break
-			}
-			if u32(cur >> 32) == hash {
-				existing := u32(cur)
-				if eq(ctx, existing) {
-					ms.exit_pin(e, pin_idx)
-					return existing
-				}
+			if u32(cur >> 32) == hash && eq(ctx, existing) {
+				ms.exit_pin(e, pin_idx)
+				return existing
 			}
 			idx++
 		}
@@ -413,8 +412,8 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 	e := s.enter_pin(pin_idx)
 	for {
 		g = stdatomic.load_u64(&sh.gen)
-		arr := sh.arrs[g]
-		max_load := u64(arr.homes - (arr.homes >> 2))
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		max_load := arr.max_load
 		mut idx := int(m & arr.mask)
 		for {
 			cur := stdatomic.load_u64(unsafe { &arr.slots[idx] })
@@ -422,8 +421,8 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 				s.exit_pin(e, pin_idx)
 				return false
 			}
-			if cur == 0 {
-				if stdatomic.load_u64(&sh.count) >= max_load {
+			if _unlikely_(u32(cur) == 0) {
+				if cur != 0 || stdatomic.load_u64(&sh.count) >= max_load {
 					s.grow_shard(shard_idx, g)
 					break
 				}
@@ -433,10 +432,6 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 					return true
 				}
 				continue
-			}
-			if cur == set_slot_frozen || cur == set_slot_end {
-				s.grow_shard(shard_idx, g)
-				break
 			}
 			idx++
 		}
@@ -457,13 +452,14 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 	e := s.enter_pin(pin_idx)
 	for {
 		g = stdatomic.load_u64(&sh.gen)
-		arr := sh.arrs[g]
-		max_load := u64(arr.homes - (arr.homes >> 2))
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		max_load := arr.max_load
 		mut idx := int(m & arr.mask)
 		for {
 			cur := stdatomic.load_u64(unsafe { &arr.slots[idx] })
-			if cur == 0 {
-				if stdatomic.load_u64(&sh.count) >= max_load {
+			existing := u32(cur)
+			if _unlikely_(existing == 0) {
+				if cur != 0 || stdatomic.load_u64(&sh.count) >= max_load {
 					s.grow_shard(shard_idx, g)
 					break
 				}
@@ -478,16 +474,9 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 				}
 				continue
 			}
-			if cur == set_slot_frozen || cur == set_slot_end {
-				s.grow_shard(shard_idx, g)
-				break
-			}
-			if u32(cur >> 32) == hash {
-				existing := u32(cur)
-				if eq(existing) {
-					s.exit_pin(e, pin_idx)
-					return existing
-				}
+			if u32(cur >> 32) == hash && eq(existing) {
+				s.exit_pin(e, pin_idx)
+				return existing
 			}
 			idx++
 		}
@@ -497,6 +486,7 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 }
 
 // find_or_insert_ctx is the zero-closure-allocation variant of find_or_insert.
+@[direct_array_access]
 pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
@@ -507,13 +497,14 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 	e := s.enter_pin(pin_idx)
 	for {
 		g = stdatomic.load_u64(&sh.gen)
-		arr := sh.arrs[g]
-		max_load := u64(arr.homes - (arr.homes >> 2))
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		max_load := arr.max_load
 		mut idx := int(m & arr.mask)
 		for {
 			cur := stdatomic.load_u64(unsafe { &arr.slots[idx] })
-			if cur == 0 {
-				if stdatomic.load_u64(&sh.count) >= max_load {
+			existing := u32(cur)
+			if _unlikely_(existing == 0) {
+				if cur != 0 || stdatomic.load_u64(&sh.count) >= max_load {
 					s.grow_shard(shard_idx, g)
 					break
 				}
@@ -528,16 +519,9 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 				}
 				continue
 			}
-			if cur == set_slot_frozen || cur == set_slot_end {
-				s.grow_shard(shard_idx, g)
-				break
-			}
-			if u32(cur >> 32) == hash {
-				existing := u32(cur)
-				if eq(ctx, existing) {
-					s.exit_pin(e, pin_idx)
-					return existing
-				}
+			if u32(cur >> 32) == hash && eq(ctx, existing) {
+				s.exit_pin(e, pin_idx)
+				return existing
 			}
 			idx++
 		}
@@ -706,10 +690,11 @@ const pair_end_key = u64(0xffff_ffff_ffff_ffff)
 
 struct SharedPairArray {
 mut:
-	words &u64 = unsafe { nil } // 2 * (homes + shared_tail_slots + 1)
-	total int // homes + shared_tail_slots
-	mask  u32
-	homes u32
+	words    &u64 = unsafe { nil } // 2 * (homes + shared_tail_slots + 1)
+	max_load u64
+	total    int // homes + shared_tail_slots
+	mask     u32
+	homes    u32
 }
 
 fn new_shared_pair_array(homes u32) &SharedPairArray {
@@ -720,6 +705,7 @@ fn new_shared_pair_array(homes u32) &SharedPairArray {
 	}
 	mut arr := alloc_noscan_item[SharedPairArray]()
 	arr.words = words
+	arr.max_load = u64(homes - (homes >> 2)) // 75% load bound
 	arr.total = total
 	arr.mask = homes - 1
 	arr.homes = homes
@@ -791,7 +777,7 @@ pub fn new_shared_pair_map_total(total_cap int) &SharedPairMap {
 	return new_shared_pair_map_with_cap(per_shard)
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut m SharedPairMap) enter_pin(pin_idx int) int {
 	mut e := int(stdatomic.load_u64(&m.epoch) & 1)
 	for {
@@ -806,7 +792,7 @@ fn (mut m SharedPairMap) enter_pin(pin_idx int) int {
 	return e
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut m SharedPairMap) exit_pin(e int, pin_idx int) {
 	stdatomic.sub_u64(&m.pins[e][pin_idx].active, 1)
 }
@@ -914,6 +900,7 @@ fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 }
 
 // get performs a lock-free lookup for `key`, returning none if absent.
+@[direct_array_access]
 pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		if cell_ptr := m.special_cell_raw(key) {
@@ -936,7 +923,7 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	e := mm.enter_pin(pin_idx)
 	g = stdatomic.load_u64(&sh.gen)
 	for {
-		arr := sh.arrs[g]
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		mut idx := int(pm & arr.mask)
 		for {
 			k := stdatomic.load_u64(unsafe { &arr.words[idx * 2] })
@@ -952,7 +939,7 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 				mm.exit_pin(e, pin_idx)
 				return u32(cell)
 			}
-			if k == pair_frozen_key {
+			if _unlikely_(k == pair_frozen_key) {
 				mut g2 := stdatomic.load_u64(&sh.gen)
 				for g2 == g {
 					g2 = stdatomic.load_u64(&sh.gen)
@@ -968,6 +955,7 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 }
 
 // insert_or_get inserts (key -> val) if absent, returning the winning value.
+@[direct_array_access]
 pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		if cell_ptr := m.special_cell_raw(key) {
@@ -987,20 +975,22 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	mut g := u64(0)
 	pin_idx := shared_pin_index(unsafe { voidptr(&g) })
 	e := m.enter_pin(pin_idx)
+	sh := unsafe { &m.shards[shard_idx] }
 	for {
-		g = stdatomic.load_u64(&m.shards[shard_idx].gen)
-		arr := m.shards[shard_idx].arrs[g]
+		g = stdatomic.load_u64(&sh.gen)
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		max_load := arr.max_load
 		mut idx := int(pm & arr.mask)
 		for {
 			k := stdatomic.load_u64(unsafe { &arr.words[idx * 2] })
 			if k == 0 {
-				if stdatomic.load_u64(&m.shards[shard_idx].count) >= u64(arr.homes - (arr.homes >> 2)) {
+				if stdatomic.load_u64(&sh.count) >= max_load {
 					m.grow_shard(shard_idx, g)
 					break
 				}
 				if stdatomic.compare_and_swap_u64(unsafe { &arr.words[idx * 2] }, 0, key) {
 					stdatomic.store_u64(unsafe { &arr.words[idx * 2 + 1] }, pair_present | u64(val))
-					stdatomic.add_u64(&m.shards[shard_idx].count, 1)
+					stdatomic.add_u64(&sh.count, 1)
 					m.exit_pin(e, pin_idx)
 					return val
 				}
@@ -1014,7 +1004,7 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 				m.exit_pin(e, pin_idx)
 				return u32(cell)
 			}
-			if k == pair_frozen_key || k == pair_end_key {
+			if _unlikely_(k >= pair_frozen_key) {
 				m.grow_shard(shard_idx, g)
 				break
 			}
@@ -1047,6 +1037,7 @@ pub fn (mut m SharedPairMap) get_or_insert_ctx(key u64, ctx voidptr, create fn (
 // reserve_or_get atomically reserves the slot BEFORE calling create(ctx),
 // guaranteeing create(ctx) runs at most once per key across all threads.
 // Precondition: create(ctx) MUST NOT re-entrantly access this same SharedPairMap.
+@[direct_array_access]
 pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		if cell_ptr := m.special_cell_raw(key) {
@@ -1068,21 +1059,23 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 	mut g := u64(0)
 	pin_idx := shared_pin_index(unsafe { voidptr(&g) })
 	e := m.enter_pin(pin_idx)
+	sh := unsafe { &m.shards[shard_idx] }
 	for {
-		g = stdatomic.load_u64(&m.shards[shard_idx].gen)
-		arr := m.shards[shard_idx].arrs[g]
+		g = stdatomic.load_u64(&sh.gen)
+		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		max_load := arr.max_load
 		mut idx := int(pm & arr.mask)
 		for {
 			k := stdatomic.load_u64(unsafe { &arr.words[idx * 2] })
 			if k == 0 {
-				if stdatomic.load_u64(&m.shards[shard_idx].count) >= u64(arr.homes - (arr.homes >> 2)) {
+				if stdatomic.load_u64(&sh.count) >= max_load {
 					m.grow_shard(shard_idx, g)
 					break
 				}
 				if stdatomic.compare_and_swap_u64(unsafe { &arr.words[idx * 2] }, 0, key) {
 					val := create(ctx)
 					stdatomic.store_u64(unsafe { &arr.words[idx * 2 + 1] }, pair_present | u64(val))
-					stdatomic.add_u64(&m.shards[shard_idx].count, 1)
+					stdatomic.add_u64(&sh.count, 1)
 					m.exit_pin(e, pin_idx)
 					return val
 				}
@@ -1096,7 +1089,7 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 				m.exit_pin(e, pin_idx)
 				return u32(cell)
 			}
-			if k == pair_frozen_key || k == pair_end_key {
+			if _unlikely_(k >= pair_frozen_key) {
 				m.grow_shard(shard_idx, g)
 				break
 			}

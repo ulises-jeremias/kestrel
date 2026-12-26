@@ -1,8 +1,58 @@
 module binder
 
 import ast
+import fs
 import mem
 import scanner
+
+const released_text_fs = fs.OsFS{
+	case_sensitive: true
+}
+
+struct ReleasedTextHolder {
+mut:
+	buf string
+}
+
+@[inline]
+fn (mut h ReleasedTextHolder) text_for(sf &ast.SourceFileData) string {
+	if sf.text.len > 0 {
+		return sf.text
+	}
+	if h.buf.len > 0 {
+		return h.buf
+	}
+	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
+		if txt := released_text_fs.read_file(sf.file_name) {
+			h.buf = txt
+			return h.buf
+		}
+	}
+	return ''
+}
+
+@[inline]
+fn (mut h ReleasedTextHolder) free() {
+	if h.buf.len > 0 {
+		unsafe {
+			h.buf.free()
+		}
+		h.buf = ''
+	}
+}
+
+fn get_range_of_token_in_text(sf &ast.SourceFileData, txt string, pos int) ast.TextRange {
+	mut sc := scanner.new_scanner(txt, sf.language_variant, .es_next, sf.tree.atoms)
+	sc.reset_state(pos)
+	sc.scan()
+	start := sc.token_start()
+	end := sc.token_end()
+	sc.free()
+	return ast.TextRange{
+		pos: i32(start)
+		end: i32(end)
+	}
+}
 
 // ============================================================================
 // Trivia & Error Span Helpers (matching TS7 internal/scanner/scanner.go)
@@ -61,16 +111,11 @@ pub fn skip_trivia(text string, start_pos int) int {
 }
 
 pub fn get_range_of_token_at_position(sf &ast.SourceFileData, pos int) ast.TextRange {
-	mut sc := scanner.new_scanner(sf.text, sf.language_variant, .es_next, sf.tree.atoms)
-	sc.reset_state(pos)
-	sc.scan()
-	start := sc.token_start()
-	end := sc.token_end()
-	sc.free()
-	return ast.TextRange{
-		pos: i32(start)
-		end: i32(end)
-	}
+	mut h := ReleasedTextHolder{}
+	txt := h.text_for(sf)
+	tr := get_range_of_token_in_text(sf, txt, pos)
+	h.free()
+	return tr
 }
 
 pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.TextRange {
@@ -80,16 +125,21 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 			end: 0
 		}
 	}
+	mut h := ReleasedTextHolder{}
+	defer {
+		h.free()
+	}
 	k := sf.kind(node)
 	if k == .source_file {
-		pos := skip_trivia(sf.text, 0)
-		if pos == sf.text.len {
+		txt := h.text_for(sf)
+		pos := skip_trivia(txt, 0)
+		if pos == txt.len {
 			return ast.TextRange{
 				pos: 0
 				end: 0
 			}
 		}
-		return get_range_of_token_at_position(sf, pos)
+		return get_range_of_token_in_text(sf, txt, pos)
 	}
 	mut error_node := node
 	flags := sf.tree.flags(node)
@@ -110,7 +160,8 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 			error_node = fast_name_of(sf, node)
 		}
 		.case_clause, .default_clause {
-			start := skip_trivia(sf.text, int(sf.pos(node)))
+			txt := h.text_for(sf)
+			start := skip_trivia(txt, int(sf.pos(node)))
 			mut end := int(sf.end(node))
 			stmts := fast_stmts_of(sf, node)
 			if sf.tree.list_len(stmts) > 0 {
@@ -122,12 +173,14 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 			}
 		}
 		.return_statement, .yield_expression {
-			pos := skip_trivia(sf.text, int(sf.pos(node)))
-			return get_range_of_token_at_position(sf, pos)
+			txt := h.text_for(sf)
+			pos := skip_trivia(txt, int(sf.pos(node)))
+			return get_range_of_token_in_text(sf, txt, pos)
 		}
 		.constructor {
 			if (flags & ast.nf_reparsed) == 0 {
-				mut sc := scanner.new_scanner(sf.text, sf.language_variant, .es_next, sf.tree.atoms)
+				txt := h.text_for(sf)
+				mut sc := scanner.new_scanner(txt, sf.language_variant, .es_next, sf.tree.atoms)
 				sc.reset_state(int(sf.pos(node)))
 				mut tok := sc.scan()
 				for tok != .constructor_keyword && tok != .string_literal && tok != .end_of_file {
@@ -144,12 +197,14 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 		else {}
 	}
 	if error_node == mem.nil_node_id {
-		return get_range_of_token_at_position(sf, int(sf.pos(node)))
+		txt := h.text_for(sf)
+		return get_range_of_token_in_text(sf, txt, int(sf.pos(node)))
 	}
 	mut pos := int(sf.pos(error_node))
 	ek := sf.kind(error_node)
 	if !sf.tree.node_is_missing(error_node) && ek != .jsx_text && ek != .jsx_text_all_white_spaces {
-		pos = skip_trivia(sf.text, pos)
+		txt := h.text_for(sf)
+		pos = skip_trivia(txt, pos)
 	}
 	end := int(sf.end(error_node))
 	return ast.TextRange{
@@ -741,9 +796,15 @@ pub fn declaration_name_to_string(sf &ast.SourceFileData, name mem.NodeId) strin
 		}
 		s := sf.pos(name)
 		e := sf.end(name)
-		if s >= 0 && int(e) <= sf.text.len && s <= e {
-			return sf.text[s..e].trim_space()
+		mut h := ReleasedTextHolder{}
+		txt := h.text_for(sf)
+		if s >= 0 && int(e) <= txt.len && s <= e {
+			trimmed := txt[s..e].trim_space()
+			res := if h.buf.len > 0 { trimmed.clone() } else { trimmed }
+			h.free()
+			return res
 		}
+		h.free()
 		return '(computed)'
 	}
 	if k == .qualified_name {

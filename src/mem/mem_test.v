@@ -1300,3 +1300,22 @@ fn test_wave26_swiss_tomb0_fast_path_and_flat_u64_inline_init() {
 		assert (sm.get(i * 31 + 1) or { 0 }) == u32(i * 7)
 	}
 }
+
+fn test_wave30_shared_set_hash1_hash2_sentinel_distinction() {
+	// Verify hash values 1 and 2 (same high u32 as set_slot_frozen/set_slot_end) remain valid keys
+	mut set := new_shared_handle_set_with_cap(16)
+	defer {
+		set.free()
+	}
+	assert set.insert(1, 101)
+	assert set.insert(2, 202)
+	assert !set.insert(1, 101)
+	assert set.contains(1, 101)
+	assert set.contains(2, 202)
+	mut id1 := u32(101)
+	mut id2 := u32(202)
+	assert set.find_ctx(1, voidptr(&id1), w25_eq_cb) == 101
+	assert set.find_ctx(2, voidptr(&id2), w25_eq_cb) == 202
+	assert set.find_or_insert_ctx(1, voidptr(&id1), w25_eq_cb, w25_alloc_cb) == 101
+	assert set.find_or_insert_ctx(2, voidptr(&id2), w25_eq_cb, w25_alloc_cb) == 202
+}

@@ -254,6 +254,9 @@ struct WorkerModResCacheEntry {
 	target_abs     string
 	target_canon   string
 	package_id_key string
+	check_res_diag bool
+	is_js          bool
+	is_js_from_nm  bool
 }
 
 struct WorkerModResSlot {
@@ -358,8 +361,8 @@ fn (c &WorkerModResCache) get_idx_hashed(dir string, spec string, mode u8, h u64
 			&& s.spec_len == u16(spec.len) {
 			unsafe {
 				base := &c.key_arena[s.off]
-				if (dir == '' || C.memcmp(base, dir.str, dir.len) == 0)
-					&& (spec == '' || C.memcmp(base + dir.len, spec.str, spec.len) == 0) {
+				if (dir.len == 0 || mem.mem_eq_simd(base, dir.str, dir.len))
+					&& (spec.len == 0 || mem.mem_eq_simd(base + dir.len, spec.str, spec.len)) {
 					return s.entry_idx
 				}
 			}
@@ -399,7 +402,7 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 				mem.grow_unmanaged_array_raw(mut c.key_arena, need)
 			}
 			unsafe {
-				if dir != '' {
+				if dir.len > 0 {
 					if dir.len <= 24 {
 						dst := &c.key_arena[off]
 						for di in 0 .. dir.len {
@@ -409,7 +412,7 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 						C.memcpy(&c.key_arena[off], dir.str, dir.len)
 					}
 				}
-				if spec != '' {
+				if spec.len > 0 {
 					sp_off := int(off) + dir.len
 					if spec.len <= 24 {
 						sdst := &c.key_arena[sp_off]
@@ -437,8 +440,8 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 			&& s.spec_len == u16(spec.len) {
 			unsafe {
 				base := &c.key_arena[s.off]
-				if (dir == '' || C.memcmp(base, dir.str, dir.len) == 0)
-					&& (spec == '' || C.memcmp(base + dir.len, spec.str, spec.len) == 0) {
+				if (dir.len == 0 || mem.mem_eq_simd(base, dir.str, dir.len))
+					&& (spec.len == 0 || mem.mem_eq_simd(base + dir.len, spec.str, spec.len)) {
 					c.entries[s.entry_idx] = *entry
 					return s.entry_idx
 				}
@@ -2437,16 +2440,28 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				} else {
 					fs.get_canonical_file_name(t_abs, case_sensitive)
 				}
-				pkg_k := if resolved_m.package_id.name != '' {
+				pkg_k := if resolved_m.package_id.name.len > 0 {
 					resolved_m.package_id.str()
 				} else {
 					''
 				}
+				ext := resolved_m.extension
+				check_diag := !resolved_m.resolved_using_extra_ext && ext != fs.ext_ts
+					&& ext != fs.ext_dts && ext != fs.ext_mts && ext != fs.ext_dmts
+					&& ext != fs.ext_cts && ext != fs.ext_dcts
+				resolve_json := opts.resolve_json_module.is_true()
+				is_js := !resolved_m.resolved_using_extra_ext && !fs.has_ts_file_extension(t_abs)
+					&& !(resolve_json && fs.has_json_file_extension(t_abs))
+				is_js_from_nm := resolved_m.is_external_library_import && is_js
+					&& t_abs.contains('/node_modules/')
 				new_entry := WorkerModResCacheEntry{
 					resolved:       resolved_m
 					target_abs:     t_abs
 					target_canon:   t_canon
 					package_id_key: pkg_k
+					check_res_diag: check_diag
+					is_js:          is_js
+					is_js_from_nm:  is_js_from_nm
 				}
 				e_idx = local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h,
 					&new_entry)
@@ -2460,10 +2475,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		}
 		cached_entry := unsafe { &local_res.entries[e_idx] }
 		if cached_entry.resolved.is_resolved() {
-			ext := cached_entry.resolved.extension
-			if !cached_entry.resolved.resolved_using_extra_ext && ext != fs.ext_ts
-				&& ext != fs.ext_dts && ext != fs.ext_mts && ext != fs.ext_dmts
-				&& ext != fs.ext_cts && ext != fs.ext_dcts {
+			if cached_entry.check_res_diag {
 				if res_code := tsmod.get_resolution_diagnostic_code(opts, &cached_entry.resolved,
 					sf.is_declaration_file) {
 					if res_code == 6263 || res_code == 7042 {
@@ -2479,10 +2491,14 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					}
 				}
 			}
-			skip, next_depth := should_elide_or_skip_resolved_module(cached_entry.resolved.is_external_library_import,
-				cached_entry.resolved.resolved_using_extra_ext, cached_entry.target_abs,
-				opts, job.depth, allow_js)
-			if skip {
+			next_depth := if cached_entry.resolved.is_external_library_import {
+				job.depth + 1
+			} else {
+				job.depth
+			}
+			max_depth := opts.max_node_module_js_depth or { 0 }
+			if (cached_entry.is_js_from_nm && next_depth > max_depth)
+				|| (cached_entry.is_js && !allow_js) {
 				continue
 			}
 			push_next_ref(mut res, cap_refs, ResolvedRefJob{
@@ -3693,6 +3709,9 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 				}
 			}
 		}
+		if no_emit_only && !p.options.pretty.is_true() && p.is_os_fs {
+			p.release_non_pretty_source_texts(false)
+		}
 		if p.files.len >= 1500 && isnil(p.file_cache) {
 			purge_allocator_pages()
 		}
@@ -3712,7 +3731,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
 			trace_prog_memory('post_check', p.files, p.bound_files, p.atoms, p.leaf_release_allowed)
 		}
-		if no_emit_only && !p.options.pretty.is_true() {
+		if no_emit_only && !p.options.pretty.is_true() && !p.is_os_fs {
 			p.release_non_pretty_source_texts(false)
 		}
 		if check_res.cancelled {

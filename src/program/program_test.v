@@ -1227,3 +1227,47 @@ fn test_wave29_program_check_and_emit_leaf_release_wiring() {
 		prog.free()
 	}
 }
+
+fn test_wave30_precheck_ts_text_release_exact_error_spans() {
+	tmp := make_temp_dir('w30_precheck_spans')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	dep_path := fs.combine_paths(tmp, 'dep.ts')
+	app_path := fs.combine_paths(tmp, 'app.ts')
+	dep_src := 'export const depVal: number = "err_in_dep";\nexport class Box {\n    constructor(x: number) {}\n}\n'
+	app_src := 'import { depVal, Box } from "./dep";\nexport const sym = Symbol("k");\nexport const   badVar: number = depVal ? "bad" : "bad2";\nconst b = new Box("wrong");\nconst obj = { [sym]: 1 };\nexport const cpErr: string = obj[sym];\n'
+	os.write_file(dep_path, dep_src) or { panic(err) }
+	os.write_file(app_path, app_src) or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [app_path]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	diags := prog.check_and_emit(false)
+	mut found_bad_var := false
+	mut bad_var_start := -1
+	for d in diags {
+		if d.file_name == app_path && d.code == 2322 {
+			// Verify `badVar` error starts at `badVar`, not on leading spaces after `const`
+			if app_src[d.start..d.start + d.length] == 'badVar' {
+				found_bad_var = true
+				bad_var_start = int(d.start)
+			}
+		}
+	}
+	assert found_bad_var, 'expected exact badVar span in ${diags}'
+	assert app_src.index('badVar') or { -1 } == bad_var_start
+	for sf in prog.files {
+		assert sf.text == ''
+		assert sf.source_len() > 0
+	}
+	prog.free()
+}
