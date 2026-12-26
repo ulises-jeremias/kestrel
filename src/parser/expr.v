@@ -18,9 +18,17 @@ fn (p &Parser) is_start_of_expression() bool {
 			true
 		}
 		else {
-			ast.is_contextual_keyword_kind(p.token)
+			ast.is_contextual_keyword_kind(p.token) || p.is_binary_operator()
 		}
 	}
+}
+
+@[inline]
+fn (p &Parser) is_binary_operator() bool {
+	if p.in_context(ast.nf_disallow_in_context) && p.token == .in_keyword {
+		return false
+	}
+	return int(ast.get_binary_operator_precedence(p.token)) > int(ast.OperatorPrecedence.assignment)
 }
 
 fn (mut p Parser) parse_expression() mem.NodeId {
@@ -45,7 +53,7 @@ fn (mut p Parser) parse_assignment_expression_or_higher() mem.NodeId {
 }
 
 fn (mut p Parser) parse_assignment_expression_or_higher_inner() mem.NodeId {
-	if p.token == .yield_keyword && p.in_context(ast.nf_yield_context) {
+	if p.token == .yield_keyword && p.is_yield_expression() {
 		return p.parse_yield_expression()
 	}
 	if p.is_arrow_function() {
@@ -105,7 +113,7 @@ fn (mut p Parser) parse_binary_expression_rest(pos i32, left_init mem.NodeId, mi
 			p.tree.set_field_row(id, &ast.slot_type, u32(t))
 			p.factory.set_parent_if_needed(left, id)
 			p.factory.set_parent_if_needed(t, id)
-			left = p.finish_node(id, pos)
+			left = p.check_js_syntax(p.finish_node(id, pos))
 			continue
 		}
 		if p.token == .satisfies_keyword {
@@ -116,7 +124,7 @@ fn (mut p Parser) parse_binary_expression_rest(pos i32, left_init mem.NodeId, mi
 			p.tree.set_field_row(id, &ast.slot_type, u32(t))
 			p.factory.set_parent_if_needed(left, id)
 			p.factory.set_parent_if_needed(t, id)
-			left = p.finish_node(id, pos)
+			left = p.check_js_syntax(p.finish_node(id, pos))
 			continue
 		}
 
@@ -192,11 +200,13 @@ fn (mut p Parser) parse_unary_expression_worker(must_be_unary bool) mem.NodeId {
 		.less_than_token {
 			if p.language_variant == .jsx {
 				if must_be_unary {
-					return p.parse_jsx_element_or_self_closing_element_or_fragment(false)
+					return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
+						true, -1, true)
 				}
 				nt := p.peek_token()
 				if nt == .identifier || ast.is_keyword_kind(nt) || nt == .greater_than_token {
-					return p.parse_jsx_element_or_self_closing_element_or_fragment(false)
+					return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
+						true, -1, false)
 				}
 			} else {
 				return p.parse_type_assertion()
@@ -327,7 +337,7 @@ fn (mut p Parser) parse_call_expression_rest(pos i32, expr_init mem.NodeId) mem.
 				id := p.factory.alloc(.non_null_expression, ast.nb_none, ast.nf_none, pos, pos)
 				p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 				p.factory.set_parent_if_needed(expr, id)
-				expr = p.finish_node(id, pos)
+				expr = p.check_js_syntax(p.finish_node(id, pos))
 			}
 			else {
 				break
@@ -356,8 +366,8 @@ fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.N
 		}
 	}
 	flags := if is_opt { ast.nf_optional_chain } else { ast.nf_none }
-	return p.finish_node(p.factory.new_call_expression(expr, qdot, targs, args, pos, pos, flags),
-		pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_call_expression(expr, qdot, targs, args,
+		pos, pos, flags), pos))
 }
 
 @[noinline]
@@ -412,7 +422,7 @@ fn (mut p Parser) parse_type_arg_call_rest(pos i32, expr mem.NodeId, in_optional
 		p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 		p.factory.set_parent_if_needed(expr, id)
 		p.factory.set_list_parents(targs, id)
-		return p.finish_node(id, pos)
+		return p.check_js_syntax(p.finish_node(id, pos))
 	}
 	return none
 }
@@ -429,7 +439,7 @@ fn (mut p Parser) parse_tagged_template_rest(pos i32, expr mem.NodeId, targs mem
 	p.tree.set_field_row(id, &ast.slot_template, u32(tmpl))
 	p.factory.set_parent_if_needed(expr, id)
 	p.factory.set_parent_if_needed(tmpl, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) try_parse_call_type_arguments() ?mem.NodeListId {
@@ -499,7 +509,8 @@ fn (mut p Parser) parse_new_expression_or_meta_property() mem.NodeId {
 		args = p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
 		p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
 	}
-	return p.finish_node(p.factory.new_new_expression(expr, targs, args, pos, pos, ast.nf_none), pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_new_expression(expr, targs, args, pos,
+		pos, ast.nf_none), pos))
 }
 
 fn (mut p Parser) parse_left_hand_side_expression_or_higher_no_call(pos i32) mem.NodeId {
@@ -922,11 +933,24 @@ fn (mut p Parser) parse_function_expression(mods mem.NodeListId) mem.NodeId {
 	p.factory.set_list_parents(params, id)
 	p.factory.set_parent_if_needed(ret_type, id)
 	p.factory.set_parent_if_needed(body, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_class_expression(mods mem.NodeListId) mem.NodeId {
 	return p.parse_class_like(.class_expression, p.node_pos(), mods)
+}
+
+fn (mut p Parser) is_yield_expression() bool {
+	if p.in_context(ast.nf_yield_context) {
+		return true
+	}
+	return p.look_ahead_bool(fn (mut p Parser) bool {
+		p.next_token()
+		return !p.sc.has_preceding_line_break()
+			&& (p.token == .identifier || ast.is_keyword_kind(p.token)
+				|| p.token == .numeric_literal || p.token == .big_int_literal
+				|| p.token == .string_literal)
+	})
 }
 
 fn (mut p Parser) parse_yield_expression() mem.NodeId {
@@ -1114,8 +1138,8 @@ fn (mut p Parser) parse_arrow_function() mem.NodeId {
 		p.parse_assignment_expression_or_higher()
 	}
 	p.context_flags = saved
-	return p.finish_node(p.factory.new_arrow_function(mods, tparams, params, ret_type, arrow_tok,
-		body, pos, pos, ast.nf_none), pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_arrow_function(mods, tparams, params,
+		ret_type, arrow_tok, body, pos, pos, ast.nf_none), pos))
 }
 
 fn (mut p Parser) parse_decorator() mem.NodeId {
@@ -1161,8 +1185,8 @@ fn parse_parameter_cb(mut p Parser) mem.NodeId {
 	} else {
 		mem.nil_node_id
 	}
-	return p.finish_node(p.factory.new_parameter_declaration(mods, dot_dot_dot, name, qtok,
-		type_node, init, pos, pos, ast.nf_none), pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_parameter_declaration(mods, dot_dot_dot,
+		name, qtok, type_node, init, pos, pos, ast.nf_none), pos))
 }
 
 @[inline]
@@ -1177,7 +1201,7 @@ fn is_lhs_expression_kind(kind ast.SyntaxKind) bool {
 		.template_expression, .false_keyword, .null_keyword, .this_keyword,
 		.true_keyword, .super_keyword, .non_null_expression,
 		.expression_with_type_arguments, .meta_property, .import_keyword,
-		.missing_declaration {
+		.missing_declaration, .omitted_expression {
 			true
 		}
 		else {

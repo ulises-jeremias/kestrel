@@ -500,8 +500,8 @@ fn (mut p Parser) parse_variable_statement(mods mem.NodeListId) mem.NodeId {
 fn (mut p Parser) parse_variable_statement_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	decl_list := p.parse_variable_declaration_list(false)
 	p.parse_semicolon()
-	return p.finish_node(p.factory.new_variable_statement(mods, decl_list, pos, pos, ast.nf_none),
-		pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_variable_statement(mods, decl_list,
+		pos, pos, ast.nf_none), pos))
 }
 
 fn (mut p Parser) parse_variable_declaration_list(in_for_header bool) mem.NodeId {
@@ -558,8 +558,8 @@ fn (mut p Parser) parse_variable_declaration() mem.NodeId {
 	} else {
 		mem.nil_node_id
 	}
-	return p.finish_node(p.factory.new_variable_declaration(name, excl, type_node, init, pos, pos,
-		ast.nf_none), pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_variable_declaration(name, excl,
+		type_node, init, pos, pos, ast.nf_none), pos))
 }
 
 fn (mut p Parser) parse_if_statement() mem.NodeId {
@@ -921,8 +921,8 @@ fn (mut p Parser) parse_function_declaration_at(pos i32, mods mem.NodeListId) me
 	params := p.parse_parameter_list()
 	ret_type := p.parse_return_type(.colon_token)
 	body := p.parse_function_body(is_async, is_gen, true)
-	return p.finish_node(p.factory.new_function_declaration(mods, asterisk, name, tparams, params,
-		ret_type, body, pos, pos, ast.nf_none), pos)
+	return p.check_js_syntax(p.finish_node(p.factory.new_function_declaration(mods, asterisk,
+		name, tparams, params, ret_type, body, pos, pos, ast.nf_none), pos))
 }
 
 fn (mut p Parser) parse_function_body(is_async bool, is_generator bool, allow_missing bool) mem.NodeId {
@@ -964,9 +964,11 @@ fn (mut p Parser) parse_class_like(kind ast.SyntaxKind, pos i32, mods mem.NodeLi
 	tparams := p.parse_type_parameters()
 	heritage := p.parse_heritage_clauses()
 	open_pos := p.token_pos()
-	p.parse_expected(.open_brace_token)
-	members := p.parse_list(.class_members, parse_class_member_cb)
-	p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
+	mut members := mem.empty_node_list_id
+	if p.parse_expected(.open_brace_token) {
+		members = p.parse_list(.class_members, parse_class_member_cb)
+		p.parse_expected_matching(.close_brace_token, .open_brace_token, open_pos)
+	}
 	id := p.factory.alloc(kind, ast.nb_none, ast.nf_none, pos, pos)
 	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
@@ -978,7 +980,7 @@ fn (mut p Parser) parse_class_like(kind ast.SyntaxKind, pos i32, mods mem.NodeLi
 	p.factory.set_list_parents(tparams, id)
 	p.factory.set_list_parents(heritage, id)
 	p.factory.set_list_parents(members, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_heritage_clauses() mem.NodeListId {
@@ -999,7 +1001,7 @@ fn (mut p Parser) parse_heritage_clauses() mem.NodeListId {
 		p.tree.set_field_row(cid, &ast.slot_token, u32(kw))
 		p.tree.set_field_row(cid, &ast.slot_types, u32(types))
 		p.factory.set_list_parents(types, cid)
-		clause := p.finish_node(cid, cpos)
+		clause := p.check_js_syntax(p.finish_node(cid, cpos))
 		if count < 4 {
 			small[count] = clause
 		} else {
@@ -1033,7 +1035,7 @@ fn parse_heritage_clause_element_cb(mut p Parser) mem.NodeId {
 	p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
 	p.factory.set_parent_if_needed(expr, id)
 	p.factory.set_list_parents(targs, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) is_start_of_class_member() bool {
@@ -1165,7 +1167,7 @@ fn (mut p Parser) parse_class_member_inner() mem.NodeId {
 				p.factory.set_list_parents(params, id)
 				p.factory.set_parent_if_needed(ret_type, id)
 				p.factory.set_parent_if_needed(body, id)
-				res = p.finish_node(id, pos)
+				res = p.check_js_syntax(p.finish_node(id, pos))
 			} else {
 				postfix := if p.token == .question_token || p.token == .exclamation_token {
 					p.parse_token_node()
@@ -1199,7 +1201,7 @@ fn (mut p Parser) parse_class_member_inner() mem.NodeId {
 				p.factory.set_parent_if_needed(postfix, id)
 				p.factory.set_parent_if_needed(type_node, id)
 				p.factory.set_parent_if_needed(init, id)
-				res = p.finish_node(id, pos)
+				res = p.check_js_syntax(p.finish_node(id, pos))
 			}
 		}
 	}
@@ -1247,7 +1249,7 @@ fn (mut p Parser) parse_constructor_declaration(pos i32, mods mem.NodeListId) me
 	p.factory.set_list_parents(params, id)
 	p.factory.set_parent_if_needed(ret_type, id)
 	p.factory.set_parent_if_needed(body, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_accessor_declaration(pos i32, mods mem.NodeListId, kind ast.SyntaxKind) mem.NodeId {
@@ -1272,7 +1274,7 @@ fn (mut p Parser) parse_accessor_declaration(pos i32, mods mem.NodeListId, kind 
 	p.factory.set_list_parents(params, id)
 	p.factory.set_parent_if_needed(ret_type, id)
 	p.factory.set_parent_if_needed(body, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_interface_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
@@ -1295,7 +1297,7 @@ fn (mut p Parser) parse_interface_declaration_at(pos i32, mods mem.NodeListId) m
 	p.factory.set_list_parents(tparams, id)
 	p.factory.set_list_parents(heritage, id)
 	p.factory.set_list_parents(members, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_type_alias_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
@@ -1314,7 +1316,7 @@ fn (mut p Parser) parse_type_alias_declaration_at(pos i32, mods mem.NodeListId) 
 	p.factory.set_parent_if_needed(name, id)
 	p.factory.set_list_parents(tparams, id)
 	p.factory.set_parent_if_needed(type_node, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_enum_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
@@ -1332,7 +1334,7 @@ fn (mut p Parser) parse_enum_declaration_at(pos i32, mods mem.NodeListId) mem.No
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_parent_if_needed(name, id)
 	p.factory.set_list_parents(members, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn parse_enum_member_cb(mut p Parser) mem.NodeId {
@@ -1386,7 +1388,7 @@ fn (mut p Parser) parse_module_declaration_at(pos i32, mods mem.NodeListId) mem.
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_parent_if_needed(name, id)
 	p.factory.set_parent_if_needed(body, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_module_body(parent_pos i32, _flags ast.NodeFlags) mem.NodeId {
@@ -1451,7 +1453,7 @@ fn (mut p Parser) parse_import_declaration_or_import_equals_at(pos i32, mods mem
 		p.factory.set_list_parents(mods, id)
 		p.factory.set_parent_if_needed(name, id)
 		p.factory.set_parent_if_needed(mref, id)
-		return p.finish_node(id, pos)
+		return p.check_js_syntax(p.finish_node(id, pos))
 	}
 
 	mut clause := mem.nil_node_id
@@ -1488,7 +1490,7 @@ fn (mut p Parser) parse_import_declaration_or_import_equals_at(pos i32, mods mem
 	p.factory.set_parent_if_needed(clause, id)
 	p.factory.set_parent_if_needed(mod_spec, id)
 	p.factory.set_parent_if_needed(attrs, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_module_reference() mem.NodeId {
@@ -1612,7 +1614,7 @@ fn parse_import_specifier_cb(mut p Parser) mem.NodeId {
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
 	p.factory.set_parent_if_needed(prop_name, id)
 	p.factory.set_parent_if_needed(name, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_import_attributes() mem.NodeId {
@@ -1679,7 +1681,7 @@ fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) me
 		p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
 		p.factory.set_list_parents(mods, id)
 		p.factory.set_parent_if_needed(expr, id)
-		return p.finish_node(id, pos)
+		return p.check_js_syntax(p.finish_node(id, pos))
 	}
 	// `export as namespace Foo;`
 	if p.token == .as_keyword && p.peek_token() == .namespace_keyword {
@@ -1767,7 +1769,7 @@ fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) me
 	p.factory.set_parent_if_needed(export_clause, id)
 	p.factory.set_parent_if_needed(mod_spec, id)
 	p.factory.set_parent_if_needed(attrs, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) parse_named_exports() mem.NodeId {
@@ -1812,5 +1814,5 @@ fn parse_export_specifier_cb(mut p Parser) mem.NodeId {
 	p.tree.set_field_row(id, &ast.slot_name, u32(name))
 	p.factory.set_parent_if_needed(prop_name, id)
 	p.factory.set_parent_if_needed(name, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }

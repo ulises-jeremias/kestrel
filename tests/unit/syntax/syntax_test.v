@@ -989,3 +989,85 @@ const s = ("x\\ny");
 	sf.free()
 	sf.free()
 }
+
+fn test_wave39_parser_syntax_and_js_parity() {
+	// 1. TS2657 for adjacent JSX elements / fragments in expression context
+	mut sf_jsx_adj := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'adj.tsx'
+		path:      'adj.tsx'
+	}, 'const a = <div /><span />;\nconst b = <></><span />;\nconst c = <div attr=<span /><span /> />;\nconst d = +<div /><span />;\nconst e = <div><span /><span /></div>;\n',
+		.tsx)
+	adj_2657 := sf_jsx_adj.parse_diagnostics.filter(it.code == 2657)
+	assert adj_2657.len == 3
+	assert adj_2657[0].start == 10 // <div />...
+	assert adj_2657[1].start == 37 // <></>...
+	assert adj_2657[2].start == 72 // attr=<span />...
+	sf_jsx_adj.free()
+
+	// 2. JSX closing tag colon recovery emits TS1109 after TS1005 ',' at '>'
+	mut sf_ns := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'ns_close.tsx'
+		path:      'ns_close.tsx'
+	}, 'var tooManySeparators2 = <a:ele:ment></a:ele:ment>;', .tsx)
+	assert sf_ns.parse_diagnostics.map(it.code) == [u32(1003), 1005, 1005, 1109]
+	sf_ns.free()
+
+	// 3. check_js_syntax populates js_diagnostics for TypeScript-only constructs in JS/JSX
+	js_src := '
+import type { Foo } from "./foo";
+import { type Bar } from "./foo";
+import x = require("./x");
+export type { Foo };
+export { type Bar };
+export = 1;
+type A = number;
+interface I {}
+enum E { X }
+namespace N {}
+class C implements I { private p?: number; m<T>(public z: T) {} }
+function f(): void;
+const v: number = 1;
+const a = (v as any)! satisfies any;
+class D extends Base<number> {}
+/** @typedef {{ x: number }} ReparsedOk */
+'
+	mut sf_js := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'check.js'
+		path:      'check.js'
+	}, js_src, .js)
+	js_codes := sf_js.js_diagnostics.map(it.code)
+	assert 8002 in js_codes
+	assert 8003 in js_codes
+	assert 8004 in js_codes
+	assert 8005 in js_codes
+	assert 8006 in js_codes
+	assert 8008 in js_codes
+	assert 8009 in js_codes
+	assert 8010 in js_codes
+	assert 8011 in js_codes
+	assert 8012 in js_codes
+	assert 8013 in js_codes
+	assert 8016 in js_codes
+	assert 8017 in js_codes
+	assert 8037 in js_codes
+	sf_js.free()
+
+	// Reparsed JSDoc in clean JS produces 0 js_diagnostics
+	mut sf_js_ok := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'jsdoc_ok.js'
+		path:      'jsdoc_ok.js'
+	}, '/** @typedef {{ a: number }} T */\n/** @param {T} x */\nfunction f(x) { return x.a; }\n',
+		.js)
+	assert sf_js_ok.parse_diagnostics.len == 0
+	assert sf_js_ok.js_diagnostics.len == 0
+	sf_js_ok.free()
+
+	// 4. Class missing '{' does not swallow following statements into class_members, and yield <lit> recovers cleanly
+	mut sf_cls := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'cls_recover.ts'
+		path:      'cls_recover.ts'
+	}, 'class A .\npublic method1(val: number) {}\nconst f = () => { yield 0; };\n', .ts)
+	assert sf_cls.parse_diagnostics.any(it.code == 1005)
+	assert !sf_cls.parse_diagnostics.any(it.code == 1434)
+	sf_cls.free()
+}

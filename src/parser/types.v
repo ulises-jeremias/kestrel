@@ -879,7 +879,7 @@ fn (mut p Parser) parse_type_member() mem.NodeId {
 		p.factory.set_list_parents(tparams, id)
 		p.factory.set_list_parents(params, id)
 		p.factory.set_parent_if_needed(ret_type, id)
-		return p.finish_node(id, pos)
+		return p.check_js_syntax(p.finish_node(id, pos))
 	}
 	type_node := p.parse_type_annotation()
 	p.parse_type_member_semicolon()
@@ -981,7 +981,7 @@ fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_list_parents(params, id)
 	p.factory.set_parent_if_needed(type_node, id)
-	return p.finish_node(id, pos)
+	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
 fn (mut p Parser) is_start_of_function_or_constructor_type() bool {

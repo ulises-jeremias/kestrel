@@ -811,6 +811,208 @@ fn (mut p Parser) parse_error_at_position(start int, length int, code u32, args 
 	p.parse_error_at(start, length, code, ...args)
 }
 
+@[inline]
+fn (p &Parser) skip_trivia_pos(pos int) int {
+	return scanner.skip_trivia(p.source_text, pos)
+}
+
+@[noinline]
+fn (mut p Parser) js_error_at_range(pos i32, end i32, code u32, args ...string) {
+	start := p.skip_trivia_pos(int(pos))
+	len := if int(end) > start { int(end) - start } else { 0 }
+	if p.speculative_depth > 0 {
+		p.js_diagnostics << diag.Diagnostic{
+			start: i32(start)
+			code:  code
+		}
+		return
+	}
+	p.js_diagnostics << diag.new_diagnostic_by_code(mem.FileId(0), p.opts.file_name, i32(start),
+		i32(len), code, ...args)
+}
+
+@[inline]
+fn (mut p Parser) js_error_at_node(nid mem.NodeId, code u32, args ...string) {
+	if nid == mem.nil_node_id {
+		return
+	}
+	p.js_error_at_range(p.tree.pos(nid), p.tree.end(nid), code, ...args)
+}
+
+@[inline]
+fn (mut p Parser) js_error_at_list(lid mem.NodeListId, code u32, args ...string) {
+	meta := p.tree.list_meta(lid)
+	p.js_error_at_range(meta.pos, meta.end, code, ...args)
+}
+
+@[inline]
+fn is_function_like_for_js_check(k ast.SyntaxKind) bool {
+	return k in [.function_declaration, .method_declaration, .constructor, .get_accessor,
+		.set_accessor, .function_expression, .arrow_function, .method_signature]
+}
+
+@[inline]
+fn (mut p Parser) check_js_syntax(node mem.NodeId) mem.NodeId {
+	if _unlikely_(p.is_js()) {
+		p.check_js_syntax_slow(node)
+	}
+	return node
+}
+
+@[noinline]
+fn (mut p Parser) check_js_syntax_slow(node mem.NodeId) {
+	if node == mem.nil_node_id || (p.tree.flags(node) & (ast.nf_jsdoc | ast.nf_reparsed)) != 0 {
+		return
+	}
+	k := p.tree.kind(node)
+	match k {
+		.parameter, .property_declaration, .method_declaration {
+			qtok := if k == .parameter {
+				p.tree.get_node_field_row(node, &ast.slot_question_token)
+			} else {
+				p.tree.get_node_field_row(node, &ast.slot_postfix_token)
+			}
+			if qtok != mem.nil_node_id && (p.tree.flags(qtok) & ast.nf_reparsed) == 0
+				&& p.tree.kind(qtok) == .question_token {
+				p.js_error_at_node(qtok, 8009, '?')
+			}
+			has_body := p.tree.get_node_field_row(node, &ast.slot_body) != mem.nil_node_id
+			if is_function_like_for_js_check(k) && !has_body {
+				p.js_error_at_node(node, 8017)
+			} else {
+				tnode := p.tree.get_node_field_row(node, &ast.slot_type)
+				if tnode != mem.nil_node_id && (p.tree.flags(tnode) & ast.nf_reparsed) == 0 {
+					p.js_error_at_node(tnode, 8010)
+				}
+			}
+		}
+		.method_signature, .constructor, .get_accessor, .set_accessor, .function_expression,
+		.function_declaration, .arrow_function, .variable_declaration, .index_signature {
+			has_body := k != .method_signature
+				&& p.tree.get_node_field_row(node, &ast.slot_body) != mem.nil_node_id
+			if is_function_like_for_js_check(k) && !has_body {
+				p.js_error_at_node(node, 8017)
+			} else {
+				tnode := p.tree.get_node_field_row(node, &ast.slot_type)
+				if tnode != mem.nil_node_id && (p.tree.flags(tnode) & ast.nf_reparsed) == 0 {
+					p.js_error_at_node(tnode, 8010)
+				}
+			}
+		}
+		.import_declaration {
+			clause := p.tree.get_node_field_row(node, &ast.slot_import_clause)
+			if clause != mem.nil_node_id
+				&& p.tree.get_field_row(clause, &ast.slot_phase_modifier) == u32(ast.SyntaxKind.type_keyword) {
+				p.js_error_at_node(node, 8006, 'import type')
+			}
+		}
+		.export_declaration {
+			if p.tree.has_bit(node, ast.nb_is_type_only) {
+				p.js_error_at_node(node, 8006, 'export type')
+			}
+		}
+		.import_specifier {
+			if p.tree.has_bit(node, ast.nb_is_type_only) {
+				p.js_error_at_node(node, 8006, 'import...type')
+			}
+		}
+		.export_specifier {
+			if p.tree.has_bit(node, ast.nb_is_type_only) {
+				p.js_error_at_node(node, 8006, 'export...type')
+			}
+		}
+		.import_equals_declaration {
+			p.js_error_at_node(node, 8002)
+		}
+		.export_assignment {
+			if p.tree.has_bit(node, ast.nb_is_export_equals) {
+				p.js_error_at_node(node, 8003)
+			}
+		}
+		.heritage_clause {
+			if p.tree.get_field_row(node, &ast.slot_token) == u32(ast.SyntaxKind.implements_keyword) {
+				p.js_error_at_node(node, 8005)
+			}
+		}
+		.interface_declaration {
+			p.js_error_at_node(p.tree.get_node_field_row(node, &ast.slot_name), 8006,
+				'interface')
+		}
+		.module_declaration {
+			kw := unsafe { ast.SyntaxKind(p.tree.get_field_row(node, &ast.slot_keyword)) }
+			p.js_error_at_node(p.tree.get_node_field_row(node, &ast.slot_name), 8006,
+				ast.token_to_string(kw))
+		}
+		.type_alias_declaration {
+			p.js_error_at_node(p.tree.get_node_field_row(node, &ast.slot_name), 8008)
+		}
+		.enum_declaration {
+			p.js_error_at_node(p.tree.get_node_field_row(node, &ast.slot_name), 8006, 'enum')
+		}
+		.non_null_expression {
+			p.js_error_at_node(node, 8013)
+		}
+		.as_expression {
+			p.js_error_at_node(p.tree.get_node_field_row(node, &ast.slot_type), 8016)
+		}
+		.satisfies_expression {
+			p.js_error_at_node(p.tree.get_node_field_row(node, &ast.slot_type), 8037)
+		}
+		else {}
+	}
+	match k {
+		.class_declaration, .class_expression, .method_declaration, .constructor, .get_accessor,
+		.set_accessor, .function_expression, .function_declaration, .arrow_function,
+		.variable_statement, .property_declaration {
+			if k != .variable_statement && k != .property_declaration {
+				tparams := p.tree.get_list_field_row(node, &ast.slot_type_parameters)
+				if tparams != mem.nil_node_list_id {
+					for tp in p.tree.list_slice(tparams) {
+						if (p.tree.flags(tp) & ast.nf_reparsed) == 0 {
+							p.js_error_at_list(tparams, 8004)
+							break
+						}
+					}
+				}
+			}
+			mods := p.tree.get_list_field_row(node, &ast.slot_modifiers)
+			if mods != mem.nil_node_list_id {
+				for m in p.tree.list_slice(mods) {
+					mk := p.tree.kind(m)
+					if (p.tree.flags(m) & ast.nf_reparsed) == 0 && mk != .decorator
+						&& (ast.modifier_to_flag(mk) & ast.mf_javascript) == 0 {
+						p.js_error_at_node(m, 8009, ast.token_to_string(mk))
+					}
+				}
+			}
+		}
+		.parameter {
+			mods := p.tree.get_list_field_row(node, &ast.slot_modifiers)
+			if mods != mem.nil_node_list_id {
+				for m in p.tree.list_slice(mods) {
+					if ast.is_modifier_kind(p.tree.kind(m)) {
+						p.js_error_at_list(mods, 8012)
+						break
+					}
+				}
+			}
+		}
+		.call_expression, .new_expression, .expression_with_type_arguments,
+		.jsx_self_closing_element, .jsx_opening_element, .tagged_template_expression {
+			targs := p.tree.get_list_field_row(node, &ast.slot_type_arguments)
+			if targs != mem.nil_node_list_id {
+				for ta in p.tree.list_slice(targs) {
+					if (p.tree.flags(ta) & ast.nf_reparsed) == 0 {
+						p.js_error_at_list(targs, 8011)
+						break
+					}
+				}
+			}
+		}
+		else {}
+	}
+}
+
 // ── Token Expectations & Helpers ──────────────────────────────────────────────
 
 @[inline]
