@@ -1477,3 +1477,222 @@ fn test_wave38_atom_shard_cache_line_and_long_hash_parity() {
 		}
 	}
 }
+
+fn test_wave42_atomics_acquire_release_relaxed_and_cas() {
+	mut val := u64(0)
+	atomic_store_rel_u64(&val, 42)
+	assert atomic_load_acq_u64(&val) == 42
+	atomic_store_rlx_u64(&val, 99)
+	assert atomic_load_rlx_u64(&val) == 99
+	assert !atomic_cas_acq_rel_u64(&val, 10, 200)
+	assert atomic_load_acq_u64(&val) == 99
+	assert atomic_cas_acq_rel_u64(&val, 99, 200)
+	assert atomic_load_acq_u64(&val) == 200
+	prev := atomic_fetch_add_rlx_u64(&val, 7)
+	assert prev == 200
+	assert atomic_load_rlx_u64(&val) == 207
+
+	mut cnt := i32(32)
+	atomic_store_rlx_i32(&cnt, 48)
+	assert atomic_load_rlx_i32(&cnt) == 48
+	old_cnt := atomic_fetch_sub_rlx_i32(&cnt, 16)
+	assert old_cnt == 48
+	assert atomic_load_rlx_i32(&cnt) == 32
+}
+
+fn test_wave42_shared_epoch_free_batched_room_grow_shrink() {
+	// Start tiny so multiple grows cross homes >= 1024 (batched room step=16) and >7 grows (retired_extra).
+	mut sset := new_shared_handle_set_total(16)
+	defer {
+		sset.free()
+	}
+	mut pmap := new_shared_pair_map_total(16)
+	defer {
+		pmap.free()
+	}
+
+	n := 4500
+	for i in 1 .. n + 1 {
+		h := u32(i * 2654435761)
+		v := u32(i * 10 + 3)
+		assert sset.insert(h, v)
+		k := (u64(i) << 32) | u64(i ^ 0x55aa)
+		assert pmap.insert_or_get(k, v) == v
+		if i % 1000 == 0 {
+			sset.reclaim_retired()
+			pmap.reclaim_retired()
+		}
+	}
+	assert sset.count() == n
+	assert pmap.count() == n
+	assert sset.total_homes() >= 1024
+	assert pmap.total_homes() >= 1024
+
+	for i in 1 .. n + 1 {
+		h := u32(i * 2654435761)
+		v := u32(i * 10 + 3)
+		assert sset.contains(h, v)
+		assert sset.find_ctx(h, voidptr(&v), fn (ctx voidptr, val u32) bool {
+			target := unsafe { *(&u32(ctx)) }
+			return val == target
+		}) == v
+		k := (u64(i) << 32) | u64(i ^ 0x55aa)
+		assert (pmap.get(k) or { u32(0) }) == v
+	}
+
+	before_set_homes := sset.total_homes()
+	before_map_homes := pmap.total_homes()
+	sset.shrink()
+	pmap.shrink()
+	assert sset.total_homes() <= before_set_homes
+	assert pmap.total_homes() <= before_map_homes
+	assert sset.count() == n
+	assert pmap.count() == n
+	for i in 1 .. n + 1 {
+		h := u32(i * 2654435761)
+		v := u32(i * 10 + 3)
+		assert sset.contains(h, v)
+		k := (u64(i) << 32) | u64(i ^ 0x55aa)
+		assert (pmap.get(k) or { u32(0) }) == v
+	}
+}
+
+fn test_wave42_shared_concurrent_grow_past_batched_threshold() {
+	mut sset := new_shared_handle_set_total(32)
+	defer {
+		sset.free()
+	}
+	mut pmap := new_shared_pair_map_total(32)
+	defer {
+		pmap.free()
+	}
+
+	worker := fn (tid int, sset_ptr voidptr, pmap_ptr voidptr) {
+		mut s := unsafe { &SharedHandleSet(sset_ptr) }
+		mut m := unsafe { &SharedPairMap(pmap_ptr) }
+		// Shared keys + disjoint keys per thread across >2000 inserts to trigger grow + batched room.
+		for i in 1 .. 1501 {
+			shared_k := u64(i) * 1000003 + 7
+			got_shared := m.insert_or_get(shared_k, u32(i))
+			assert got_shared == u32(i)
+			assert (m.get(shared_k) or { u32(0) }) == u32(i)
+
+			uniq_k := (u64(tid + 1) << 40) | u64(i)
+			assert m.insert_or_get(uniq_k, u32(i + tid)) == u32(i + tid)
+
+			sh := u32(i * 7919)
+			sv := u32(i * 17 + 1)
+			s.find_or_insert_ctx(sh, voidptr(&sv), fn (ctx voidptr, val u32) bool {
+				return val == unsafe { *(&u32(ctx)) }
+			}, fn (ctx voidptr) u32 {
+				return unsafe { *(&u32(ctx)) }
+			})
+			uh := u32((tid + 1) * 100000 + i)
+			uv := u32(uh + 5)
+			s.insert(uh, uv)
+			if i % 250 == 0 {
+				s.reclaim_retired()
+				m.reclaim_retired()
+			}
+		}
+	}
+
+	mut threads := []thread{}
+	for t in 0 .. 4 {
+		threads << spawn worker(t, voidptr(sset), voidptr(pmap))
+	}
+	for th in threads {
+		th.wait()
+	}
+
+	// 1500 shared + 4 * 1500 unique = 7500 entries each
+	assert pmap.count() == 7500
+	assert sset.count() == 7500
+}
+
+fn test_wave42_maps_inline_fast_and_probe_paths() {
+	// 1. SwissMapU64: fast single-group hit/miss + multi-group probe after tombstones/deletes
+	mut sm := new_swiss_map_u64[u32](16)
+	defer {
+		sm.free()
+	}
+	assert sm.get(999) == none
+	for i in 1 .. 120 {
+		sm.set(u64(i) * 16 + 1, u32(i * 3))
+	}
+	// Delete half to create tombstones so subsequent lookups traverse probe groups/slots.
+	for i in 1 .. 60 {
+		assert sm.delete(u64(i) * 16 + 1)
+	}
+	for i in 60 .. 120 {
+		assert (sm.get(u64(i) * 16 + 1) or { u32(0) }) == u32(i * 3)
+	}
+	for i in 1 .. 60 {
+		assert sm.get(u64(i) * 16 + 1) == none
+	}
+
+	// 2. FlatMapU64: fast 1st-probe hit/miss + multi-probe collision chain
+	mut fm64 := new_flat_map_u64[u32](16)
+	defer {
+		fm64.free()
+	}
+	assert !fm64.contains(42)
+	assert fm64.get_or_default(42, 777) == 777
+	for i in 1 .. 100 {
+		fm64.set(u64(i) * 32 + 5, u32(i + 100))
+	}
+	for i in 1 .. 50 {
+		assert fm64.delete(u64(i) * 32 + 5)
+	}
+	for i in 50 .. 100 {
+		k := u64(i) * 32 + 5
+		assert fm64.contains(k)
+		assert (fm64.get(k) or { u32(0) }) == u32(i + 100)
+		assert fm64.get_or_default(k, 0) == u32(i + 100)
+	}
+	for i in 1 .. 50 {
+		k := u64(i) * 32 + 5
+		assert !fm64.contains(k)
+		assert fm64.get(k) == none
+		assert fm64.get_or_default(k, 888) == 888
+	}
+
+	// 3. FlatMapU32: fast 1st-probe + multi-probe collision chain
+	mut fm32 := new_flat_map_u32(16)
+	defer {
+		fm32.free()
+	}
+	assert fm32.get_or_default(123, 999) == 999
+	for i in 1 .. 90 {
+		fm32.set(u32(i * 16 + 3), u32(i * 7))
+	}
+	for i in 1 .. 45 {
+		assert fm32.delete(u32(i * 16 + 3))
+	}
+	for i in 45 .. 90 {
+		assert (fm32.get(u32(i * 16 + 3)) or { u32(0) }) == u32(i * 7)
+		assert fm32.get_or_default(u32(i * 16 + 3), 0) == u32(i * 7)
+	}
+	for i in 1 .. 45 {
+		assert fm32.get(u32(i * 16 + 3)) == none
+	}
+
+	// 4. FlatMap[V] u32 key: fast 1st-probe + multi-probe collision chain
+	mut fms := new_flat_map[u32](16)
+	defer {
+		fms.free()
+	}
+	assert fms.get(u32(99999)) == none
+	for i in 1 .. 80 {
+		fms.set(u32(i * 16 + 7), u32(i * 11))
+	}
+	for i in 1 .. 40 {
+		assert fms.delete(u32(i * 16 + 7))
+	}
+	for i in 40 .. 80 {
+		assert (fms.get(u32(i * 16 + 7)) or { u32(0) }) == u32(i * 11)
+	}
+	for i in 1 .. 40 {
+		assert fms.get(u32(i * 16 + 7)) == none
+	}
+}
