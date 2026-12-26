@@ -1392,123 +1392,388 @@ fn (mut c Checker) relate_simple_types(source mem.TypeId, target mem.TypeId, sd 
 	return .false_
 }
 
+@[noinline]
+fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) ?Ternary {
+	if sd.kind == .indexed_access {
+		resolved := c.get_simplified_type(source, false)
+		if resolved != source && resolved != mem.nil_type_id {
+			return c.relate_types(resolved, target, mut state)
+		}
+	}
+	if td.kind == .indexed_access {
+		resolved := c.get_simplified_type(target, false)
+		if resolved != target && resolved != mem.nil_type_id {
+			return c.relate_types(source, resolved, mut state)
+		}
+	}
+	if sd.kind == .conditional {
+		resolved := c.get_simplified_conditional_type(source)
+		if resolved != source && resolved != mem.nil_type_id {
+			return c.relate_types(resolved, target, mut state)
+		}
+		if state.kind == .assignable && td.kind != .conditional {
+			saved_err := state.error_node
+			state.error_node = mem.nil_node_id
+			mut t_branch := sd.type2
+			if sd.type2 == sd.type0 {
+				mut ibuf := [2]mem.TypeId{}
+				ibuf[0] = sd.type0
+				ibuf[1] = sd.type1
+				t_branch = c.get_intersection_type(ptr_view(unsafe { &ibuf[0] }, 2))
+			}
+			if sd.type1 != mem.nil_type_id
+				&& (c.store.flags(sd.type1) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
+				mut infer_p := []mem.TypeId{}
+				c.infer_seen_scratch.clear()
+				c.collect_infer_type_params(sd.type1, mut infer_p, 0)
+				if infer_p.len > 0 {
+					mut inf_vals := []mem.TypeId{cap: infer_p.len}
+					for ip in infer_p {
+						con := c.get_constraint_of_type_parameter(ip)
+						if con != mem.nil_type_id && con != ip {
+							inf_vals << con
+						} else {
+							inf_vals << c.store.any_type
+						}
+					}
+					inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
+					unsafe {
+						inf_vals.free()
+						infer_p.free()
+					}
+					t_branch = c.instantiate_type(t_branch, inf_mapper)
+				} else {
+					unsafe {
+						infer_p.free()
+					}
+				}
+			}
+			mut f_branch := sd.type3
+			if (c.store.flags(t_branch) & tf_any) != 0 && (c.store.flags(f_branch) & tf_any) == 0 {
+				t_branch = c.store.never_type
+			} else if (c.store.flags(f_branch) & tf_any) != 0
+				&& (c.store.flags(t_branch) & tf_any) == 0 {
+				f_branch = c.store.never_type
+			}
+			t_ok := c.relate_types(t_branch, target, mut state)
+			f_ok := if t_ok != .false_ {
+				c.relate_types(f_branch, target, mut state)
+			} else {
+				Ternary.false_
+			}
+			state.error_node = saved_err
+			if t_ok != .false_ && f_ok != .false_ {
+				return if t_ok == .maybe || f_ok == .maybe {
+					Ternary.maybe
+				} else {
+					Ternary.true_
+				}
+			}
+		}
+	}
+	if td.kind == .conditional {
+		resolved := c.get_simplified_conditional_type(target)
+		if resolved != target && resolved != mem.nil_type_id {
+			return c.relate_types(source, resolved, mut state)
+		}
+		if state.kind == .assignable && c.store.kind(td.type0) != .type_parameter
+			&& !c.object_could_contain_type_vars(td.type1)
+			&& td.type2 != mem.nil_type_id && td.type3 != mem.nil_type_id && state.depth < 16 {
+			saved_err := state.error_node
+			saved_ovr := state.error_node_override
+			state.error_node = mem.nil_node_id
+			ok2 := c.relate_types(source, td.type2, mut state) != .false_
+			ok3 := ok2 && c.relate_types(source, td.type3, mut state) != .false_
+			state.error_node = saved_err
+			state.error_node_override = saved_ovr
+			if ok3 {
+				return .true_
+			}
+		}
+		if state.kind == .comparable {
+			con := c.get_base_constraint_of_type(target)
+			if con != mem.nil_type_id && con != target
+				&& c.relate_types(source, con, mut state) != .false_ {
+				return .true_
+			}
+		}
+	}
+	if sd.kind == .conditional && td.kind == .conditional {
+		if c.is_type_identical_to(sd.type0, td.type0)
+			&& c.is_type_identical_to(sd.type1, td.type1)
+			&& c.relate_types(sd.type2, td.type2, mut state) != .false_
+			&& c.relate_types(sd.type3, td.type3, mut state) != .false_ {
+			return .true_
+		}
+	}
+	return none
+}
+
+@[noinline]
+fn (mut c Checker) relate_target_union_split_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState, saved_code u32, saved_src mem.TypeId, saved_tgt mem.TypeId, saved_atom mem.AtomId, saved_args []string) ?Ternary {
+	is_anon_or_lit := (sd.object_flags & (of_anonymous | of_object_literal)) != 0
+	max_split_props := if is_anon_or_lit { 24 } else { 12 }
+	sm := c.resolve_structured_type_members(source)
+	if !(sm.props_len > 0 && sm.props_len <= u32(max_split_props)
+		&& sm.call_sigs_len == 0 && sm.ctor_sigs_len == 0) {
+		return none
+	}
+	state.union_split_depth++
+	np := int(sm.props_len)
+	mut split_vars := [18]mem.TypeId{}
+	for pi in 0 .. np {
+		sp := c.store.prop_at(sm.props_start + u32(pi))
+		mut sp_ty := sp.prop_type
+		if state.override_count > 0 {
+			ov := state.get_override_for(source, sp.name_atom)
+			if ov != mem.nil_type_id {
+				sp_ty = ov
+			}
+		}
+		sp_d := c.store.types.get_unchecked(u32(sp_ty))
+		is_bool_split := (sp_d.flags & tf_boolean) != 0
+		is_union_split := (sp_d.flags & tf_union) != 0 && sp_d.scalar1 >= 2
+			&& sp_d.scalar1 <= 16
+		if !is_bool_split && !is_union_split {
+			continue
+		}
+		mut n_vars := 0
+		if is_bool_split {
+			split_vars[0] = c.store.true_type
+			split_vars[1] = c.store.false_type
+			n_vars = 2
+		} else {
+			mut all_unit := true
+			for vi in 0 .. sp_d.scalar1 {
+				um := c.store.type_list_at(sp_d.scalar0 + vi)
+				mf := c.store.flags(um)
+				if (mf & tf_unit) != 0 {
+					if n_vars >= 16 {
+						all_unit = false
+						break
+					}
+					split_vars[n_vars] = um
+					n_vars++
+				} else if (mf & tf_boolean) != 0 {
+					if n_vars + 2 > 16 {
+						all_unit = false
+						break
+					}
+					split_vars[n_vars] = c.store.true_type
+					split_vars[n_vars + 1] = c.store.false_type
+					n_vars += 2
+				} else {
+					all_unit = false
+					break
+				}
+			}
+			if !all_unit || n_vars < 2 {
+				continue
+			}
+		}
+		mut first_pt := mem.nil_type_id
+		mut has_diff := false
+		mut saw_missing := false
+		mut saw_unit_tgt := false
+		for ti in 0 .. td.scalar1 {
+			tm := c.store.type_list_at(td.scalar0 + ti)
+			if tp := c.get_property_of_type(tm, sp.name_atom) {
+				if (c.store.flags(tp.prop_type) & (tf_unit | tf_boolean)) != 0 {
+					saw_unit_tgt = true
+				}
+				if first_pt == mem.nil_type_id {
+					first_pt = tp.prop_type
+				} else if tp.prop_type != first_pt {
+					has_diff = true
+					break
+				}
+			} else {
+				saw_missing = true
+			}
+			if saw_missing && first_pt != mem.nil_type_id && saw_unit_tgt {
+				has_diff = true
+				break
+			}
+		}
+		if !has_diff {
+			continue
+		}
+		if !state.push_override(source, sp.name_atom, split_vars[0]) {
+			continue
+		}
+		state.pop_override()
+		mut all_variants_ok := true
+		mut variant_res := Ternary.true_
+		for vi in 0 .. n_vars {
+			state.push_override(source, sp.name_atom, split_vars[vi])
+			vr := c.relate_types(source, target, mut state)
+			state.pop_override()
+			if vr == .false_ {
+				all_variants_ok = false
+				break
+			}
+			if vr == .maybe {
+				variant_res = .maybe
+			}
+		}
+		if all_variants_ok {
+			state.union_split_depth--
+			state.error_code = saved_code
+			state.error_src_ty = saved_src
+			state.error_tgt_ty = saved_tgt
+			state.error_prop_atom = saved_atom
+			if saved_args.len > 0 {
+				state.error_args = saved_args
+			} else if state.error_args.len > 0 {
+				state.error_args.clear()
+			}
+			return variant_res
+		}
+		state.error_code = saved_code
+		state.error_src_ty = saved_src
+		state.error_tgt_ty = saved_tgt
+		state.error_prop_atom = saved_atom
+		if saved_args.len > 0 {
+			state.error_args = saved_args
+		} else if state.error_args.len > 0 {
+			state.error_args.clear()
+		}
+	}
+	state.union_split_depth--
+	return none
+}
+
+@[noinline]
+fn (mut c Checker) relate_mapped_types_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) ?Ternary {
+	if td.kind == .mapped && state.kind != .identical {
+		ev_t := c.evaluate_mapped_type(target)
+		if ev_t != target && ev_t != mem.nil_type_id {
+			return c.relate_types(source, ev_t, mut state)
+		}
+		if td.type3 == mem.nil_type_id && (td.scalar0 & 8) == 0 && state.expand_depth < 16 {
+			t_con_d := c.store.types.get_unchecked(u32(td.type2))
+			if t_con_d.kind == .index && t_con_d.type0 != mem.nil_type_id
+				&& t_con_d.type0 != target {
+				t_src := t_con_d.type0
+				tmpl_d := c.store.types.get_unchecked(u32(td.type1))
+				mut tmpl_ok := tmpl_d.kind == .indexed_access && tmpl_d.type0 == t_src
+					&& tmpl_d.type1 == td.type0
+				if !tmpl_ok {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					ia := c.get_indexed_access_type(t_src, td.type0, AccessFlags(0))
+					tmpl_ok = c.relate_types(ia, td.type1, mut state) != .false_
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+				}
+				if tmpl_ok {
+					if source == t_src {
+						return .true_
+					}
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					state.expand_depth++
+					r := c.relate_types(source, t_src, mut state)
+					state.expand_depth--
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+					if r != .false_ {
+						return r
+					}
+				}
+			}
+		}
+	}
+
+	if sd.kind == .mapped {
+		ev := c.evaluate_mapped_type(source)
+		if ev != source && ev != mem.nil_type_id {
+			return c.relate_types(ev, target, mut state)
+		}
+		if state.expand_depth < 16 {
+			bc := c.get_base_constraint_of_type(source)
+			if bc != mem.nil_type_id && bc != source {
+				state.expand_depth++
+				r := c.relate_types(bc, target, mut state)
+				state.expand_depth--
+				return r
+			}
+		}
+		if state.kind != .identical && sd.type3 == mem.nil_type_id && (sd.scalar0 & 4) == 0
+			&& state.expand_depth < 16 {
+			s_con_d := c.store.types.get_unchecked(u32(sd.type2))
+			if s_con_d.kind == .index && s_con_d.type0 != mem.nil_type_id
+				&& s_con_d.type0 != source {
+				s_src := s_con_d.type0
+				s_tmpl_d := c.store.types.get_unchecked(u32(sd.type1))
+				mut s_tmpl_ok := s_tmpl_d.kind == .indexed_access && s_tmpl_d.type0 == s_src
+					&& s_tmpl_d.type1 == sd.type0
+				if !s_tmpl_ok {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					ia := c.get_indexed_access_type(s_src, sd.type0, AccessFlags(0))
+					s_tmpl_ok = c.relate_types(sd.type1, ia, mut state) != .false_
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+				}
+				if s_tmpl_ok {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					state.expand_depth++
+					r := c.relate_types(s_src, target, mut state)
+					state.expand_depth--
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+					if r != .false_ {
+						return r
+					}
+				}
+			}
+		}
+	}
+	return none
+}
+
+@[noinline]
+fn (mut c Checker) relate_derived_base_type_slow(source mem.TypeId, target mem.TypeId, mut state RelationState) ?Ternary {
+	mut eff_tgt := target
+	for _ in 0 .. 4 {
+		etd := c.store.types.get_unchecked(u32(eff_tgt))
+		if etd.kind != .type_reference || etd.scalar1 == 0 {
+			break
+		}
+		if base_match := c.find_base_type_matching(source, source, etd.type0, 0) {
+			bm_d := c.store.types.get_unchecked(u32(base_match))
+			if bm_d.kind == .type_reference && bm_d.scalar1 == etd.scalar1 {
+				vr := c.relate_same_target_type_args(etd.type0, bm_d.scalar0,
+					etd.scalar0, etd.scalar1, mut state)
+				if vr == .true_ {
+					return .true_
+				}
+			}
+			break
+		}
+		if next_tgt := c.unwrap_empty_single_base_interface(eff_tgt) {
+			eff_tgt = next_tgt
+			continue
+		}
+		break
+	}
+	return none
+}
+
 fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	sf := sd.flags
 	tf := td.flags
 
 	// 1. Resolve simplifiable types (indexed access, conditional) if concrete
 	if _unlikely_(((sf | tf) & (tf_indexed_access | tf_conditional)) != 0) {
-		if sd.kind == .indexed_access {
-			resolved := c.get_simplified_type(source, false)
-			if resolved != source && resolved != mem.nil_type_id {
-				return c.relate_types(resolved, target, mut state)
-			}
-		}
-		if td.kind == .indexed_access {
-			resolved := c.get_simplified_type(target, false)
-			if resolved != target && resolved != mem.nil_type_id {
-				return c.relate_types(source, resolved, mut state)
-			}
-		}
-		if sd.kind == .conditional {
-			resolved := c.get_simplified_conditional_type(source)
-			if resolved != source && resolved != mem.nil_type_id {
-				return c.relate_types(resolved, target, mut state)
-			}
-			if state.kind == .assignable && td.kind != .conditional {
-				saved_err := state.error_node
-				state.error_node = mem.nil_node_id
-				mut t_branch := sd.type2
-				if sd.type2 == sd.type0 {
-					mut ibuf := [2]mem.TypeId{}
-					ibuf[0] = sd.type0
-					ibuf[1] = sd.type1
-					t_branch = c.get_intersection_type(ptr_view(unsafe { &ibuf[0] }, 2))
-				}
-				if sd.type1 != mem.nil_type_id
-					&& (c.store.flags(sd.type1) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-					mut infer_p := []mem.TypeId{}
-					c.infer_seen_scratch.clear()
-					c.collect_infer_type_params(sd.type1, mut infer_p, 0)
-					if infer_p.len > 0 {
-						mut inf_vals := []mem.TypeId{cap: infer_p.len}
-						for ip in infer_p {
-							con := c.get_constraint_of_type_parameter(ip)
-							if con != mem.nil_type_id && con != ip {
-								inf_vals << con
-							} else {
-								inf_vals << c.store.any_type
-							}
-						}
-						inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
-						unsafe {
-							inf_vals.free()
-							infer_p.free()
-						}
-						t_branch = c.instantiate_type(t_branch, inf_mapper)
-					} else {
-						unsafe {
-							infer_p.free()
-						}
-					}
-				}
-				mut f_branch := sd.type3
-				if (c.store.flags(t_branch) & tf_any) != 0 && (c.store.flags(f_branch) & tf_any) == 0 {
-					t_branch = c.store.never_type
-				} else if (c.store.flags(f_branch) & tf_any) != 0
-					&& (c.store.flags(t_branch) & tf_any) == 0 {
-					f_branch = c.store.never_type
-				}
-				t_ok := c.relate_types(t_branch, target, mut state)
-				f_ok := if t_ok != .false_ {
-					c.relate_types(f_branch, target, mut state)
-				} else {
-					Ternary.false_
-				}
-				state.error_node = saved_err
-				if t_ok != .false_ && f_ok != .false_ {
-					return if t_ok == .maybe || f_ok == .maybe {
-						Ternary.maybe
-					} else {
-						Ternary.true_
-					}
-				}
-			}
-		}
-		if td.kind == .conditional {
-			resolved := c.get_simplified_conditional_type(target)
-			if resolved != target && resolved != mem.nil_type_id {
-				return c.relate_types(source, resolved, mut state)
-			}
-			if state.kind == .assignable && c.store.kind(td.type0) != .type_parameter
-				&& !c.object_could_contain_type_vars(td.type1)
-				&& td.type2 != mem.nil_type_id && td.type3 != mem.nil_type_id && state.depth < 16 {
-				saved_err := state.error_node
-				saved_ovr := state.error_node_override
-				state.error_node = mem.nil_node_id
-				ok2 := c.relate_types(source, td.type2, mut state) != .false_
-				ok3 := ok2 && c.relate_types(source, td.type3, mut state) != .false_
-				state.error_node = saved_err
-				state.error_node_override = saved_ovr
-				if ok3 {
-					return .true_
-				}
-			}
-			if state.kind == .comparable {
-				con := c.get_base_constraint_of_type(target)
-				if con != mem.nil_type_id && con != target
-					&& c.relate_types(source, con, mut state) != .false_ {
-					return .true_
-				}
-			}
-		}
-		if sd.kind == .conditional && td.kind == .conditional {
-			if c.is_type_identical_to(sd.type0, td.type0)
-				&& c.is_type_identical_to(sd.type1, td.type1)
-				&& c.relate_types(sd.type2, td.type2, mut state) != .false_
-				&& c.relate_types(sd.type3, td.type3, mut state) != .false_ {
-				return .true_
-			}
+		if r_s := c.relate_simplifiable_types_slow(source, target, sd, td, mut state) {
+			return r_s
 		}
 	}
 	if state.expand_depth < 16 && ((sd.kind == .type_reference && (c.store.types.get_unchecked(u32(sd.type0)).object_flags & of_alias_target) != 0
@@ -1629,7 +1894,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		saved_args := if track_err && state.error_args.len > 0 {
 			state.error_args.clone()
 		} else {
-			[]string{}
+			empty_view[string]()
 		}
 		for i in 0 .. td.scalar1 {
 			if i < 64 && (skip_mask & (u64(1) << u32(i))) != 0 {
@@ -1656,7 +1921,11 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 					state.error_src_ty = saved_src
 					state.error_tgt_ty = saved_tgt
 					state.error_prop_atom = saved_atom
-					state.error_args = saved_args
+					if saved_args.len > 0 {
+						state.error_args = saved_args
+					} else if state.error_args.len > 0 {
+						state.error_args.clear()
+					}
 				}
 				return r
 			}
@@ -1666,134 +1935,20 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			state.error_src_ty = saved_src
 			state.error_tgt_ty = saved_tgt
 			state.error_prop_atom = saved_atom
-			state.error_args = saved_args
+			if saved_args.len > 0 {
+				state.error_args = saved_args
+			} else if state.error_args.len > 0 {
+				state.error_args.clear()
+			}
 		}
 		if (sf & tf_object) != 0 && (sd.object_flags & of_single_signature_type) == 0
 			&& state.depth < 8 && state.union_split_depth < 2
 			&& td.scalar1 >= 2 && td.scalar1 <= 128
 			&& ((sd.object_flags & (of_anonymous | of_object_literal)) != 0
 				|| sd.kind in [.object, .interface, .type_reference]) {
-			is_anon_or_lit := (sd.object_flags & (of_anonymous | of_object_literal)) != 0
-			max_split_props := if is_anon_or_lit { 24 } else { 12 }
-			sm := c.resolve_structured_type_members(source)
-			if sm.props_len > 0 && sm.props_len <= u32(max_split_props)
-				&& sm.call_sigs_len == 0 && sm.ctor_sigs_len == 0 {
-				state.union_split_depth++
-				np := int(sm.props_len)
-				mut split_vars := [18]mem.TypeId{}
-				for pi in 0 .. np {
-					sp := c.store.prop_at(sm.props_start + u32(pi))
-					mut sp_ty := sp.prop_type
-					if state.override_count > 0 {
-						ov := state.get_override_for(source, sp.name_atom)
-						if ov != mem.nil_type_id {
-							sp_ty = ov
-						}
-					}
-					sp_d := c.store.types.get_unchecked(u32(sp_ty))
-					is_bool_split := (sp_d.flags & tf_boolean) != 0
-					is_union_split := (sp_d.flags & tf_union) != 0 && sp_d.scalar1 >= 2
-						&& sp_d.scalar1 <= 16
-					if !is_bool_split && !is_union_split {
-						continue
-					}
-					mut n_vars := 0
-					if is_bool_split {
-						split_vars[0] = c.store.true_type
-						split_vars[1] = c.store.false_type
-						n_vars = 2
-					} else {
-						mut all_unit := true
-						for vi in 0 .. sp_d.scalar1 {
-							um := c.store.type_list_at(sp_d.scalar0 + vi)
-							mf := c.store.flags(um)
-							if (mf & tf_unit) != 0 {
-								if n_vars >= 16 {
-									all_unit = false
-									break
-								}
-								split_vars[n_vars] = um
-								n_vars++
-							} else if (mf & tf_boolean) != 0 {
-								if n_vars + 2 > 16 {
-									all_unit = false
-									break
-								}
-								split_vars[n_vars] = c.store.true_type
-								split_vars[n_vars + 1] = c.store.false_type
-								n_vars += 2
-							} else {
-								all_unit = false
-								break
-							}
-						}
-						if !all_unit || n_vars < 2 {
-							continue
-						}
-					}
-					// Only split when target union actually discriminates on this property
-					// (either 2+ distinct property types or unit/boolean literal vs missing/different).
-					mut first_pt := mem.nil_type_id
-					mut has_diff := false
-					mut saw_missing := false
-					mut saw_unit_tgt := false
-					for ti in 0 .. td.scalar1 {
-						tm := c.store.type_list_at(td.scalar0 + ti)
-						if tp := c.get_property_of_type(tm, sp.name_atom) {
-							if (c.store.flags(tp.prop_type) & (tf_unit | tf_boolean)) != 0 {
-								saw_unit_tgt = true
-							}
-							if first_pt == mem.nil_type_id {
-								first_pt = tp.prop_type
-							} else if tp.prop_type != first_pt {
-								has_diff = true
-								break
-							}
-						} else {
-							saw_missing = true
-						}
-						if saw_missing && first_pt != mem.nil_type_id && saw_unit_tgt {
-							has_diff = true
-							break
-						}
-					}
-					if !has_diff {
-						continue
-					}
-					if !state.push_override(source, sp.name_atom, split_vars[0]) {
-						continue
-					}
-					state.pop_override()
-					mut all_variants_ok := true
-					mut variant_res := Ternary.true_
-					for vi in 0 .. n_vars {
-						state.push_override(source, sp.name_atom, split_vars[vi])
-						vr := c.relate_types(source, target, mut state)
-						state.pop_override()
-						if vr == .false_ {
-							all_variants_ok = false
-							break
-						}
-						if vr == .maybe {
-							variant_res = .maybe
-						}
-					}
-					if all_variants_ok {
-						state.union_split_depth--
-						state.error_code = saved_code
-						state.error_src_ty = saved_src
-						state.error_tgt_ty = saved_tgt
-						state.error_prop_atom = saved_atom
-						state.error_args = saved_args
-						return variant_res
-					}
-					state.error_code = saved_code
-					state.error_src_ty = saved_src
-					state.error_tgt_ty = saved_tgt
-					state.error_prop_atom = saved_atom
-					state.error_args = saved_args
-				}
-				state.union_split_depth--
+			if r_split := c.relate_target_union_split_slow(source, target, sd, td, mut state,
+				saved_code, saved_src, saved_tgt, saved_atom, saved_args) {
+				return r_split
 			}
 		}
 		if state.expand_depth < 16 && (sd.kind == .type_parameter || sd.kind == .indexed_access) {
@@ -2147,7 +2302,7 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			saved_args := if state.error_args.len > 0 {
 				state.error_args.clone()
 			} else {
-				[]string{}
+				empty_view[string]()
 			}
 			r := c.relate_types(boxed, target, mut state)
 			if r == .false_ {
@@ -2155,7 +2310,11 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				state.error_src_ty = saved_src
 				state.error_tgt_ty = saved_tgt
 				state.error_prop_atom = saved_atom
-				state.error_args = saved_args
+				if saved_args.len > 0 {
+					state.error_args = saved_args
+				} else if state.error_args.len > 0 {
+					state.error_args.clear()
+				}
 			}
 			return r
 		}
@@ -2175,94 +2334,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		return c.relate_types(source, td.type0, mut state)
 	}
 
-	if td.kind == .mapped && state.kind != .identical {
-		ev_t := c.evaluate_mapped_type(target)
-		if ev_t != target && ev_t != mem.nil_type_id {
-			return c.relate_types(source, ev_t, mut state)
-		}
-		if td.type3 == mem.nil_type_id && (td.scalar0 & 8) == 0 && state.expand_depth < 16 {
-			t_con_d := c.store.types.get_unchecked(u32(td.type2))
-			if t_con_d.kind == .index && t_con_d.type0 != mem.nil_type_id
-				&& t_con_d.type0 != target {
-				t_src := t_con_d.type0
-				tmpl_d := c.store.types.get_unchecked(u32(td.type1))
-				mut tmpl_ok := tmpl_d.kind == .indexed_access && tmpl_d.type0 == t_src
-					&& tmpl_d.type1 == td.type0
-				if !tmpl_ok {
-					saved_err := state.error_node
-					saved_ovr := state.error_node_override
-					state.error_node = mem.nil_node_id
-					ia := c.get_indexed_access_type(t_src, td.type0, AccessFlags(0))
-					tmpl_ok = c.relate_types(ia, td.type1, mut state) != .false_
-					state.error_node = saved_err
-					state.error_node_override = saved_ovr
-				}
-				if tmpl_ok {
-					if source == t_src {
-						return .true_
-					}
-					saved_err := state.error_node
-					saved_ovr := state.error_node_override
-					state.error_node = mem.nil_node_id
-					state.expand_depth++
-					r := c.relate_types(source, t_src, mut state)
-					state.expand_depth--
-					state.error_node = saved_err
-					state.error_node_override = saved_ovr
-					if r != .false_ {
-						return r
-					}
-				}
-			}
-		}
-	}
-
-	if sd.kind == .mapped {
-		ev := c.evaluate_mapped_type(source)
-		if ev != source && ev != mem.nil_type_id {
-			return c.relate_types(ev, target, mut state)
-		}
-		if state.expand_depth < 16 {
-			bc := c.get_base_constraint_of_type(source)
-			if bc != mem.nil_type_id && bc != source {
-				state.expand_depth++
-				r := c.relate_types(bc, target, mut state)
-				state.expand_depth--
-				return r
-			}
-		}
-		if state.kind != .identical && sd.type3 == mem.nil_type_id && (sd.scalar0 & 4) == 0
-			&& state.expand_depth < 16 {
-			s_con_d := c.store.types.get_unchecked(u32(sd.type2))
-			if s_con_d.kind == .index && s_con_d.type0 != mem.nil_type_id
-				&& s_con_d.type0 != source {
-				s_src := s_con_d.type0
-				s_tmpl_d := c.store.types.get_unchecked(u32(sd.type1))
-				mut s_tmpl_ok := s_tmpl_d.kind == .indexed_access && s_tmpl_d.type0 == s_src
-					&& s_tmpl_d.type1 == sd.type0
-				if !s_tmpl_ok {
-					saved_err := state.error_node
-					saved_ovr := state.error_node_override
-					state.error_node = mem.nil_node_id
-					ia := c.get_indexed_access_type(s_src, sd.type0, AccessFlags(0))
-					s_tmpl_ok = c.relate_types(sd.type1, ia, mut state) != .false_
-					state.error_node = saved_err
-					state.error_node_override = saved_ovr
-				}
-				if s_tmpl_ok {
-					saved_err := state.error_node
-					saved_ovr := state.error_node_override
-					state.error_node = mem.nil_node_id
-					state.expand_depth++
-					r := c.relate_types(s_src, target, mut state)
-					state.expand_depth--
-					state.error_node = saved_err
-					state.error_node_override = saved_ovr
-					if r != .false_ {
-						return r
-					}
-				}
-			}
+	if (td.kind == .mapped && state.kind != .identical) || sd.kind == .mapped {
+		if rm_m := c.relate_mapped_types_slow(source, target, sd, td, mut state) {
+			return rm_m
 		}
 	}
 
@@ -2406,32 +2480,9 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			&& (sd.kind == .type_reference || sd.kind == .interface)
 			&& sd.type0 != td.type0
 			&& (c.store.types.get_unchecked(u32(td.type0)).object_flags & of_alias_target) == 0 {
-			mut eff_tgt := target
-			mut matched_base := false
-			for _ in 0 .. 4 {
-				etd := c.store.types.get_unchecked(u32(eff_tgt))
-				if etd.kind != .type_reference || etd.scalar1 == 0 {
-					break
-				}
-				if base_match := c.find_base_type_matching(source, source, etd.type0, 0) {
-					bm_d := c.store.types.get_unchecked(u32(base_match))
-					if bm_d.kind == .type_reference && bm_d.scalar1 == etd.scalar1 {
-						vr := c.relate_same_target_type_args(etd.type0, bm_d.scalar0,
-							etd.scalar0, etd.scalar1, mut state)
-						if vr == .true_ {
-							return .true_
-						}
-					}
-					matched_base = true
-					break
-				}
-				if next_tgt := c.unwrap_empty_single_base_interface(eff_tgt) {
-					eff_tgt = next_tgt
-					continue
-				}
-				break
+			if r_b := c.relate_derived_base_type_slow(source, target, mut state) {
+				return r_b
 			}
-			_ = matched_base
 		}
 
 		// Tuple-to-tuple relation
@@ -2538,15 +2589,18 @@ fn (mut c Checker) ensure_variance_markers() {
 	c.var_marker_super = c.create_anonymous_object_type([
 		make_simple_prop(v_atom, nil_global_symbol_id, c.store.string_type, prop_flag_readonly,
 			mem.nil_file_id, mem.nil_node_id),
-	], []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{}, of_anonymous)
+	], empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
+		of_anonymous)
 	c.var_marker_sub = c.create_anonymous_object_type([
 		make_simple_prop(v_atom, nil_global_symbol_id, sub_lit, prop_flag_readonly,
 			mem.nil_file_id, mem.nil_node_id),
-	], []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{}, of_anonymous)
+	], empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
+		of_anonymous)
 	c.var_marker_other = c.create_anonymous_object_type([
 		make_simple_prop(w_atom, nil_global_symbol_id, c.store.number_type, prop_flag_readonly,
 			mem.nil_file_id, mem.nil_node_id),
-	], []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{}, of_anonymous)
+	], empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
+		of_anonymous)
 }
 
 fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.TypeId, target_decl mem.TypeId, depth int) ?mem.TypeId {
@@ -2622,12 +2676,9 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 	} else if cur_this != mem.nil_type_id {
 		mapper = c.store.create_simple_type_mapper(cur_this, orig_source)
 	}
-	mut bases := []mem.TypeId{}
-	defer {
-		unsafe {
-			bases.free()
-		}
-	}
+	mut s_bases := [8]mem.TypeId{}
+	mut s_bn := 0
+	mut h_bases := empty_view[mem.TypeId]()
 	for d in c.env.decl_arena.get_span(sym.decl_start, sym.decl_len) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
@@ -2641,23 +2692,52 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 					bty = c.instantiate_type(bty, mapper)
 				}
 				if bty != mem.nil_type_id && bty != cur_ty {
-					bases << bty
+					if s_bn < 8 && h_bases.len == 0 {
+						s_bases[s_bn] = bty
+						s_bn++
+					} else {
+						if h_bases.len == 0 {
+							h_bases = []mem.TypeId{cap: 16}
+							for bi in 0 .. s_bn {
+								h_bases << s_bases[bi]
+							}
+						}
+						h_bases << bty
+					}
 				}
 			}
 		}
 		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
+	bases := if h_bases.len > 0 {
+		h_bases
+	} else {
+		ptr_view(unsafe { &s_bases[0] }, s_bn)
+	}
+	mut matched := mem.nil_type_id
 	for bty in bases {
 		bd := c.store.types.get_unchecked(u32(bty))
 		if bd.kind == .type_reference && (bd.type0 == target_decl
 			|| c.same_target_symbol(bd.type0, target_decl)) {
-			return bty
+			matched = bty
+			break
 		}
 	}
-	for bty in bases {
-		if found := c.find_base_type_matching(bty, orig_source, target_decl, depth + 1) {
-			return found
+	if matched == mem.nil_type_id {
+		for bty in bases {
+			if found := c.find_base_type_matching(bty, orig_source, target_decl, depth + 1) {
+				matched = found
+				break
+			}
 		}
+	}
+	if h_bases.len > 0 {
+		unsafe {
+			h_bases.free()
+		}
+	}
+	if matched != mem.nil_type_id {
+		return matched
 	}
 	c.base_rel_miss_cache.set(miss_key, 1)
 	return none
