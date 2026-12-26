@@ -727,6 +727,87 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 	return c.check_identifier_text_fallback(node)
 }
 
+@[direct_array_access; inline]
+fn (c &Checker) current_global_id_expr_fast(local_sym mem.SymbolId) GlobalSymbolId {
+	if c.file_idx >= 0 && c.file_idx < c.env.files.len
+		&& voidptr(c.env.files[c.file_idx]) == voidptr(c.sf) {
+		return c.env.get_global_by_idx(c.file_idx, local_sym)
+	}
+	return c.env.get_global_id(c.sf.file_id, local_sym)
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.AtomId, rkey u64) GlobalSymbolId {
+	if atom == mem.empty_atom_id || isnil(c.bf) {
+		return nil_global_symbol_id
+	}
+	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
+		c.cur_nr = binder.new_name_resolver(c.bf, c.env.options, binder.nil_symbol_table_id)
+		c.cur_bf_has_mod = c.compute_bf_has_mod_decls()
+	}
+	mut sym_id := nil_global_symbol_id
+	local_sym := c.cur_nr.resolve_atom(node, atom, binder.sym_value | binder.sym_alias)
+	if local_sym != mem.nil_symbol_id {
+		gid := c.current_global_id_expr_fast(local_sym)
+		if gid != nil_global_symbol_id {
+			if (c.env.symbol_flags(gid) & binder.sym_alias) != 0 {
+				target := c.resolve_alias(gid)
+				if target != nil_global_symbol_id && target != gid
+					&& (c.env.symbol_flags(target) & binder.sym_alias) == 0
+					&& (c.env.symbol_flags(target) & binder.sym_value) == 0 {
+					// Value-only / non-type alias check: fall through to module/global scope.
+				} else {
+					sym_id = gid
+				}
+			} else {
+				sym_id = gid
+			}
+		}
+	}
+	if sym_id == nil_global_symbol_id && c.cur_bf_has_mod && node != mem.nil_node_id {
+		mut cur := node
+		for cur != mem.nil_node_id {
+			if c.sf.kind(cur) == .module_declaration {
+				mod_gid := c.get_resolved_module_symbol(cur)
+				if mod_gid != nil_global_symbol_id {
+					if exp_gid := c.env.get_export(mod_gid, atom) {
+						if (c.env.symbol_flags(exp_gid) & (binder.sym_value | binder.sym_alias)) != 0 {
+							sym_id = exp_gid
+							break
+						}
+					}
+					if mem_gid := c.env.get_member(mod_gid, atom) {
+						if (c.env.symbol_flags(mem_gid) & (binder.sym_value | binder.sym_alias)) != 0 {
+							sym_id = mem_gid
+							break
+						}
+					}
+				}
+			}
+			cur = c.sf.tree.parent(cur)
+		}
+	}
+	if sym_id == nil_global_symbol_id {
+		ggid := c.env.lookup_global_atom(atom)
+		if ggid != nil_global_symbol_id
+			&& (c.env.symbol_flags(ggid) & (binder.sym_value | binder.sym_alias)) != 0 {
+			sym_id = ggid
+		}
+	}
+	if rkey != 0 {
+		val := u32(sym_id) + 1
+		if c.store.shared {
+			c.res_sym_l1_put(rkey, val)
+			if !isnil(c.store.shared_resolved_sym_cache) {
+				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
+			}
+		} else {
+			c.store.resolved_sym_cache.set(rkey, val)
+		}
+	}
+	return sym_id
+}
+
 @[noinline]
 fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomId, rkey u64) GlobalSymbolId {
 	if rkey != 0 {
@@ -741,19 +822,7 @@ fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomI
 			return GlobalSymbolId(cached - 1)
 		}
 	}
-	sym_id := c.resolve_name_atom(node, atom, binder.sym_value | binder.sym_alias)
-	if rkey != 0 {
-		val := u32(sym_id) + 1
-		if c.store.shared {
-			c.res_sym_l1_put(rkey, val)
-			if !isnil(c.store.shared_resolved_sym_cache) {
-				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
-			}
-		} else {
-			c.store.resolved_sym_cache.set(rkey, val)
-		}
-	}
-	return sym_id
+	return c.resolve_value_name_atom_miss_slow(node, atom, rkey)
 }
 
 @[noinline]

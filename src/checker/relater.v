@@ -3475,6 +3475,30 @@ fn (mut c Checker) pre_resolve_lazy_source_members_slow(_source mem.TypeId, sd &
 	return lsr
 }
 
+@[noinline]
+fn (mut c Checker) instantiate_signature_rel_noinline(sig_id mem.SignatureId, mapper MapperId) mem.SignatureId {
+	if sig_id == mem.nil_signature_id || mapper == nil_mapper_id {
+		return sig_id
+	}
+	sig0 := c.store.get_sig(sig_id)
+	if sig0.is_no_free_tv() || ((c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 && sig0.type_params_len == 0) {
+		return sig_id
+	}
+	return c.instantiate_signature(sig_id, mapper)
+}
+
+@[noinline]
+fn (mut c Checker) prop_with_types_rel(p PropertyInfo, pt mem.TypeId, wt mem.TypeId) PropertyInfo {
+	return c.store.with_prop_types(p, pt, wt)
+}
+
+@[noinline]
+fn (mut c Checker) lazy_prop_map_store_sig_rel(ck u64, sig_id mem.SignatureId, p PropertyInfo) {
+	if u32(sig_id) < u32(0x1fff_ffff) {
+		c.lazy_prop_map.set(ck, pack_lazy_sig_cache_entry(sig_id, p))
+	}
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, source mem.TypeId, sd &TypeData, atom mem.AtomId, can_unbox_sig bool) (LazyRawMember, bool) {
 	mut s_idx := -1
@@ -3494,9 +3518,15 @@ fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, sou
 			}
 		} else {
 			s_idx = c.store.find_property_index_in_members(s_rm, atom)
+			if s_idx >= 0 {
+				lsr.next_s_lt = u32(s_idx) + 1
+			}
 		}
 	} else {
 		s_idx = c.store.find_property_index_in_members(s_rm, atom)
+		if s_idx >= 0 {
+			lsr.next_s_lt = u32(s_idx) + 1
+		}
 	}
 	if s_idx < 0 {
 		return LazyRawMember{}, false
@@ -3518,8 +3548,31 @@ fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, sou
 	if can_unbox_sig && !sp0.has_write() && !sp0.is_private() && !sp0.is_protected()
 		&& (c.store.types.get_unchecked(u32(sp0.prop_type)).object_flags & of_single_signature_type) != 0 {
 		base_sig := mem.SignatureId(c.store.types.get_unchecked(u32(sp0.prop_type)).scalar0)
+		base_sig_d := c.store.get_sig(base_sig)
+		if base_sig_d.is_no_free_tv()
+			|| ((c.store.get_sig_tp_var_bits(base_sig) & 3) == 1 && base_sig_d.type_params_len == 0) {
+			return LazyRawMember{
+				status:   .found
+				prop:     sp0
+				is_plain: true
+				sig_id:   base_sig
+			}, true
+		}
 		mut inst_sig := base_sig
 		if lsr.s_is_tr {
+			s_ck := (u64(u32(source)) << 32) | u64(atom)
+			if c.lazy_prop_map.count() > 0 {
+				if cached_s := c.lazy_prop_map.get(s_ck) {
+					if cached_s != 0xffff_ffff && (cached_s & u32(0x8000_0000)) != 0 {
+						return LazyRawMember{
+							status:   .found
+							prop:     sp0
+							is_plain: true
+							sig_id:   mem.SignatureId(cached_s & u32(0x1fff_ffff))
+						}, true
+					}
+				}
+			}
 			if !lsr.s_mapper_init {
 				s_base_rm_id := c.store.get_members_id(sd.type0)
 				lsr.s_lm_id, lsr.s_mapper = c.init_lazy_members_and_mapper(source, sd,
@@ -3527,7 +3580,8 @@ fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, sou
 				lsr.s_mapper_init = true
 			}
 			if lsr.s_mapper != nil_mapper_id {
-				inst_sig = c.instantiate_signature(base_sig, lsr.s_mapper)
+				inst_sig = c.instantiate_signature_rel_noinline(base_sig, lsr.s_mapper)
+				c.lazy_prop_map_store_sig_rel(s_ck, inst_sig, sp0)
 			}
 		} else {
 			inst_sig = c.instantiate_sig_with_mappers(base_sig, lsr.s_m1, lsr.s_m2)
@@ -3561,7 +3615,7 @@ fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, sou
 			wt := mem.TypeId(u32((slot_val >> 32) & u64(0x7fff_ffff)))
 			return LazyRawMember{
 				status:   .found
-				prop:     c.store.with_prop_types(sp0, pt, wt)
+				prop:     c.prop_with_types_rel(sp0, pt, wt)
 				is_plain: true
 			}, true
 		}
@@ -3571,7 +3625,7 @@ fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, sou
 		c.store.cas_lazy_prop_slot(slot_idx, pt, wt)
 		return LazyRawMember{
 			status:   .found
-			prop:     c.store.with_prop_types(sp0, pt, wt)
+			prop:     c.prop_with_types_rel(sp0, pt, wt)
 			is_plain: true
 		}, true
 	}
@@ -3590,47 +3644,59 @@ fn (mut c Checker) resolve_lazy_source_prop_slow(mut lsr LazySourceResolver, sou
 	}
 	return LazyRawMember{
 		status:   .found
-		prop:     c.store.with_prop_types(sp0, pt, wt)
+		prop:     c.prop_with_types_rel(sp0, pt, wt)
 		is_plain: true
 	}, true
+}
+
+@[noinline]
+fn (mut c Checker) relate_lazy_target_unbox_sig_miss_slow(target mem.TypeId, td &TypeData, t_base_rm_id u32, t_base_rm &ResolvedMembers, tp0 PropertyInfo, t_raw_sig_id mem.SignatureId, t_ck u64, mut t_lm_id_ref &u32, mut t_mapper_ref &MapperId, mut t_mapper_init_ref &bool) mem.SignatureId {
+	if !(*t_mapper_init_ref) {
+		lm_i, m_i := c.init_lazy_members_and_mapper(target, td, t_base_rm_id, t_base_rm)
+		unsafe {
+			*t_lm_id_ref = lm_i
+			*t_mapper_ref = m_i
+			*t_mapper_init_ref = true
+		}
+	}
+	t_mapper := unsafe { *t_mapper_ref }
+	mut t_sig := t_raw_sig_id
+	if t_mapper != nil_mapper_id {
+		t_sig = c.instantiate_signature_rel_noinline(t_sig, t_mapper)
+	}
+	c.lazy_prop_map_store_sig_rel(t_ck, t_sig, tp0)
+	return t_sig
 }
 
 @[noinline]
 fn (mut c Checker) relate_lazy_target_unbox_sig_slow(target mem.TypeId, td &TypeData, t_base_rm_id u32, t_base_rm &ResolvedMembers, tp0 PropertyInfo, t_is_plain bool, s_sig_id mem.SignatureId, s_this_mapper MapperId, t_raw_sig_id mem.SignatureId, mut t_lm_id_ref &u32, mut t_mapper_ref &MapperId, mut t_mapper_init_ref &bool, mut state RelationState) Ternary {
 	mut s_sig := s_sig_id
 	if s_this_mapper != nil_mapper_id {
-		s_sig = c.instantiate_signature(s_sig, s_this_mapper)
+		s_sig = c.instantiate_signature_rel_noinline(s_sig, s_this_mapper)
 	}
-	t_ck := (u64(u32(target)) << 32) | u64(tp0.name_atom)
 	mut t_sig := t_raw_sig_id
 	if !t_is_plain {
-		if cached_t := c.lazy_prop_map.get(t_ck) {
-			if cached_t != 0xffff_ffff && (cached_t & u32(0x8000_0000)) != 0 {
-				t_sig = mem.SignatureId(cached_t & u32(0x1fff_ffff))
-			} else if cached_t != 0xffff_ffff {
-				cp := c.lazy_props[int(cached_t - 1)]
-				cpd := c.store.types.get_unchecked(u32(cp.prop_type))
-				if (cpd.object_flags & of_single_signature_type) != 0 {
-					t_sig = mem.SignatureId(cpd.scalar0)
+		tsig0 := c.store.get_sig(t_raw_sig_id)
+		if !tsig0.is_no_free_tv()
+			&& ((c.store.get_sig_tp_var_bits(t_raw_sig_id) & 3) != 1 || tsig0.type_params_len > 0) {
+			t_ck := (u64(u32(target)) << 32) | u64(tp0.name_atom)
+			if c.lazy_prop_map.count() > 0 {
+				if cached_t := c.lazy_prop_map.get(t_ck) {
+					if cached_t != 0xffff_ffff && (cached_t & u32(0x8000_0000)) != 0 {
+						t_sig = mem.SignatureId(cached_t & u32(0x1fff_ffff))
+					} else if cached_t != 0xffff_ffff {
+						cp := c.lazy_props[int(cached_t - 1)]
+						cpd := c.store.types.get_unchecked(u32(cp.prop_type))
+						if (cpd.object_flags & of_single_signature_type) != 0 {
+							t_sig = mem.SignatureId(cpd.scalar0)
+						}
+					}
+					return c.relate_signatures(s_sig, t_sig, mut state)
 				}
 			}
-		} else {
-			if !(*t_mapper_init_ref) {
-				lm_i, m_i := c.init_lazy_members_and_mapper(target, td, t_base_rm_id,
-					t_base_rm)
-				unsafe {
-					*t_lm_id_ref = lm_i
-					*t_mapper_ref = m_i
-					*t_mapper_init_ref = true
-				}
-			}
-			t_mapper := unsafe { *t_mapper_ref }
-			if t_mapper != nil_mapper_id {
-				t_sig = c.instantiate_signature(t_sig, t_mapper)
-			}
-			if u32(t_sig) < u32(0x1fff_ffff) {
-				c.lazy_prop_map.set(t_ck, pack_lazy_sig_cache_entry(t_sig, tp0))
-			}
+			t_sig = c.relate_lazy_target_unbox_sig_miss_slow(target, td, t_base_rm_id,
+				t_base_rm, tp0, t_raw_sig_id, t_ck, mut t_lm_id_ref, mut t_mapper_ref,
+				mut t_mapper_init_ref)
 		}
 	}
 	return c.relate_signatures(s_sig, t_sig, mut state)
@@ -3840,8 +3906,12 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 			if can_unbox_sig && s_sig_id != mem.nil_signature_id
 				&& (t_raw_d.object_flags & of_single_signature_type) != 0
 				&& (s_raw.prop.is_optional() == tp0.is_optional() || !s_raw.prop.is_optional()) {
+				t_raw_sig := mem.SignatureId(t_raw_d.scalar0)
+				if t_is_plain && s_this_mapper == nil_mapper_id && s_sig_id == t_raw_sig {
+					continue
+				}
 				pr := c.relate_lazy_target_unbox_sig_slow(target, td, t_base_rm_id, t_base_rm,
-					tp0, t_is_plain, s_sig_id, s_this_mapper, mem.SignatureId(t_raw_d.scalar0),
+					tp0, t_is_plain, s_sig_id, s_this_mapper, t_raw_sig,
 					mut &t_lm_id, mut &t_mapper, mut &t_mapper_init, mut state)
 				if pr == .false_ {
 					return .false_
