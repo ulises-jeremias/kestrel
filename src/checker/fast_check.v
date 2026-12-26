@@ -31,6 +31,20 @@ pub mut:
 }
 
 // ============================================================================
+// ResSymL2Slot: Per-worker 16K direct-mapped L2 symbol resolution cache
+// ============================================================================
+
+pub const res_sym_l2_slots = 16384
+pub const res_sym_l2_mask = u64(16383)
+
+pub struct ResSymL2Slot {
+pub mut:
+	key u64
+	val u32
+	pad u32
+}
+
+// ============================================================================
 // FileQueue: Dependency-aware & weight-prioritized work-stealing queue
 // ============================================================================
 
@@ -811,8 +825,13 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
 	mut union_rings := []UnionCallRing{len: eff_workers}
+	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * res_sym_l2_slots)
+	unsafe {
+		C.memset(res_sym_l2_ptr, 0, u64(eff_workers * res_sym_l2_slots) * sizeof(ResSymL2Slot))
+	}
 	sym_cache.tags[1] = u64(union_rings.data)
 	sym_cache.tags[2] = u64(eff_workers)
+	sym_cache.tags[3] = u64(res_sym_l2_ptr)
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
 	has_flow_release := pool_opts.release_flows_after_check
 	has_release := has_leaf_release
@@ -917,8 +936,10 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	store.free()
 	sym_cache.tags[1] = 0
 	sym_cache.tags[2] = 0
+	sym_cache.tags[3] = 0
 	unsafe {
 		union_rings.free()
+		mem.free_noscan(res_sym_l2_ptr)
 	}
 	sym_cache.free()
 	$if !gcboehm ? {
