@@ -1071,3 +1071,114 @@ class D extends Base<number> {}
 	assert !sf_cls.parse_diagnostics.any(it.code == 1434)
 	sf_cls.free()
 }
+
+fn test_wave40_parser_grammar_and_recovery() {
+	// 1. Expression grammar checks: super, optional chain, new?., instantiation., exponentiation
+	expr_src := '
+class C extends B {
+	m() {
+		super<number>();
+		super;
+	}
+}
+const p1 = a?.#priv;
+const p2 = a?.b.#priv;
+const n1 = new Foo?.bar();
+const i1 = fn<number>.toString;
+const e1 = -x ** 2;
+const e2 = (<number>x) ** 2;
+const e3 = <number>x ** 2;
+async function af(x: any) { return await x ** 2; }
+const #bad = 1;
+'
+	mut sf_expr := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'expr_grammar.ts'
+		path:      'expr_grammar.ts'
+	}, expr_src, .ts)
+	expr_codes := sf_expr.parse_diagnostics.map(it.code)
+	assert 2754 in expr_codes
+	assert 1034 in expr_codes
+	assert 18030 in expr_codes
+	assert 1209 in expr_codes
+	assert 1477 in expr_codes
+	assert 17006 in expr_codes
+	assert 17007 in expr_codes
+	assert 18029 in expr_codes
+	sf_expr.free()
+
+	// 2. Declaration keyword error reporting
+	decl_src := '
+let 1;
+interface {}
+interface class {}
+namespace {}
+namespace function {}
+type if = number;
+is string;
+'
+	mut sf_decl := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'decl_errs.ts'
+		path:      'decl_errs.ts'
+	}, decl_src, .ts)
+	decl_codes := sf_decl.parse_diagnostics.map(it.code)
+	assert 1440 in decl_codes
+	assert 1438 in decl_codes
+	assert 2427 in decl_codes
+	assert 1437 in decl_codes
+	assert 2819 in decl_codes
+	assert 2457 in decl_codes
+	assert 1228 in decl_codes
+	sf_decl.free()
+
+	// 3. Index signature vs computed property disambiguation
+	idx_src := '
+interface I {
+	[]: any;
+	[readonly k: string]: any;
+	[k?: string]: any;
+	[k?]: any;
+	[cond ? a : b]: number;
+}
+'
+	mut sf_idx := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'idx_sig.ts'
+		path:      'idx_sig.ts'
+	}, idx_src, .ts)
+	idx_stmt := sf_idx.statement_nodes()[0]
+	idx_members := sf_idx.tree.list_slice(sf_idx.tree.get_list_field_row(idx_stmt, &ast.slot_members))
+	assert idx_members.len == 5
+	assert sf_idx.kind(idx_members[0]) == .index_signature
+	assert sf_idx.kind(idx_members[1]) == .index_signature
+	assert sf_idx.kind(idx_members[2]) == .index_signature
+	assert sf_idx.kind(idx_members[3]) == .index_signature
+	assert sf_idx.kind(idx_members[4]) == .property_signature
+	sf_idx.free()
+
+	// 4. JSDoc bracketed hyphenated names & JS decorator placement checks
+	js_src := '
+/**
+ * @typedef {Object} Props
+ * @property {string} [data-test-name] attr
+ * @param {Props} [props-like] param
+ */
+@dec function badFn() {}
+export @dec default class D {}
+@dec export @dec2 class E {}
+'
+	mut sf_js := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'js_dec.js'
+		path:      'js_dec.js'
+	}, js_src, .js)
+	assert sf_js.parse_diagnostics.len == 0
+	assert 1206 in sf_js.js_diagnostics.map(it.code)
+	assert 8038 in sf_js.js_diagnostics.map(it.code)
+	sf_js.free()
+
+	// 5. Interface / enum missing '{' does not consume following top-level declarations
+	mut sf_iface := parser.parse_source_file(ast.SourceFileParseOptions{
+		file_name: 'iface_enum_rec.ts'
+		path:      'iface_enum_rec.ts'
+	}, 'interface A .\nconst x = 1;\nenum E .\nconst y = 2;\n', .ts)
+	assert sf_iface.statement_nodes().len >= 4
+	sf_iface.free()
+}

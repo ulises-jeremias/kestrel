@@ -912,17 +912,37 @@ fn (mut p Parser) is_index_signature() bool {
 	}
 	m := p.sc.mark()
 	t1 := p.sc.scan()
-	if t1 == .dot_dot_dot_token {
+	if t1 == .dot_dot_dot_token || t1 == .close_bracket_token {
 		p.sc.rewind(m)
 		return true
 	}
-	if t1 != .identifier && !ast.is_contextual_keyword_kind(t1) && !ast.is_modifier_kind(t1) {
+	mut t2 := ast.SyntaxKind.unknown
+	if ast.is_modifier_kind(t1) {
+		id_tok := p.sc.scan()
+		if id_tok != .identifier && !ast.is_contextual_keyword_kind(id_tok)
+			&& !ast.is_strict_mode_reserved_word_kind(id_tok) {
+			p.sc.rewind(m)
+			return false
+		}
+		t2 = p.sc.scan()
+	} else if t1 == .identifier || ast.is_contextual_keyword_kind(t1)
+		|| ast.is_strict_mode_reserved_word_kind(t1) {
+		t2 = p.sc.scan()
+	} else {
 		p.sc.rewind(m)
 		return false
 	}
-	t2 := p.sc.scan()
+	if t2 == .colon_token || t2 == .comma_token {
+		p.sc.rewind(m)
+		return true
+	}
+	if t2 != .question_token {
+		p.sc.rewind(m)
+		return false
+	}
+	t3 := p.sc.scan()
 	p.sc.rewind(m)
-	return t2 == .colon_token || t2 == .comma_token || ast.is_modifier_kind(t2)
+	return t3 == .colon_token || t3 == .comma_token || t3 == .close_bracket_token
 }
 
 fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId) mem.NodeId {

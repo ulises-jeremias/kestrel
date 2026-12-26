@@ -816,6 +816,20 @@ fn (p &Parser) skip_trivia_pos(pos int) int {
 	return scanner.skip_trivia(p.source_text, pos)
 }
 
+@[inline]
+fn (mut p Parser) current_token_error_text() string {
+	val := p.sc.token_value()
+	if val.len > 0 {
+		return val
+	}
+	s := p.sc.token_start()
+	e := p.sc.token_end()
+	if e > s && s >= 0 && e <= p.source_text.len {
+		return p.source_text[s..e]
+	}
+	return ast.token_to_string(p.token)
+}
+
 @[noinline]
 fn (mut p Parser) js_error_at_range(pos i32, end i32, code u32, args ...string) {
 	start := p.skip_trivia_pos(int(pos))
@@ -960,6 +974,7 @@ fn (mut p Parser) check_js_syntax_slow(node mem.NodeId) {
 		}
 		else {}
 	}
+	p.check_js_decorator_syntax(node, k)
 	match k {
 		.class_declaration, .class_expression, .method_declaration, .constructor, .get_accessor,
 		.set_accessor, .function_expression, .function_declaration, .arrow_function,
@@ -1010,6 +1025,57 @@ fn (mut p Parser) check_js_syntax_slow(node mem.NodeId) {
 			}
 		}
 		else {}
+	}
+}
+
+@[noinline]
+fn (mut p Parser) check_js_decorator_syntax(node mem.NodeId, k ast.SyntaxKind) {
+	mods := p.tree.get_list_field_row(node, &ast.slot_modifiers)
+	if mods == mem.nil_node_list_id {
+		return
+	}
+	mod_slice := p.tree.list_slice(mods)
+	if mod_slice.len == 0 {
+		return
+	}
+	can_have_dec := k in [.class_declaration, .class_expression, .property_declaration,
+		.method_declaration, .get_accessor, .set_accessor, .parameter]
+	if !can_have_dec {
+		for m in mod_slice {
+			if p.tree.kind(m) == .decorator {
+				p.js_error_at_node(m, 1206)
+				break
+			}
+		}
+		return
+	}
+	if k != .class_declaration {
+		return
+	}
+	mut dec_idx := -1
+	mut exp_idx := -1
+	mut def_idx := -1
+	for i, m in mod_slice {
+		mk := p.tree.kind(m)
+		if mk == .decorator && dec_idx < 0 {
+			dec_idx = i
+		} else if mk == .export_keyword && exp_idx < 0 {
+			exp_idx = i
+		} else if mk == .default_keyword && def_idx < 0 {
+			def_idx = i
+		}
+	}
+	if dec_idx >= 0 && exp_idx >= 0 {
+		if dec_idx > exp_idx && def_idx >= 0 && dec_idx < def_idx {
+			p.js_error_at_node(mod_slice[dec_idx], 1206)
+		} else if dec_idx < exp_idx {
+			for i in exp_idx .. mod_slice.len {
+				if p.tree.kind(mod_slice[i]) == .decorator {
+					p.js_error_at_node(mod_slice[i], 8038)
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -1308,7 +1374,8 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 			p.is_start_of_property_name()
 		}
 		.variable_declarations {
-			p.is_identifier() || p.token == .open_brace_token || p.token == .open_bracket_token
+			p.is_identifier() || p.token == .private_identifier || p.token == .open_brace_token
+				|| p.token == .open_bracket_token
 		}
 		.object_binding_elements {
 			p.token == .dot_dot_dot_token || p.is_start_of_property_name()
