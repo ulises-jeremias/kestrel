@@ -676,6 +676,44 @@ fn (mut s Scanner) scan_non_ascii_or_invalid(b u8) (ast.SyntaxKind, bool) {
 	return .unknown, false
 }
 
+@[direct_array_access; noinline]
+fn (mut s Scanner) skip_trivia_slow() {
+	for s.state.pos < s.end {
+		b0 := s.buf[s.state.pos]
+		if b0 == ` ` {
+			if s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] != ` `
+				&& s.buf[s.state.pos + 1] != `\t` {
+				s.state.pos++
+			} else if s.state.pos + 8 <= s.end
+				&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
+				s.state.pos = s.skip_long_spaces(s.state.pos + 8)
+			} else {
+				s.state.pos = s.skip_indent_from(s.state.pos + 1)
+			}
+			continue
+		}
+		if b0 == `\t` {
+			s.state.pos = s.skip_indent_from(s.state.pos + 1)
+			continue
+		}
+		if b0 == `\n` {
+			s.state.token_flags |= ast.tok_preceding_line_break
+			s.state.pos = s.skip_indent_from(s.state.pos + 1)
+			continue
+		}
+		if b0 == `\r` {
+			s.state.token_flags |= ast.tok_preceding_line_break
+			s.state.pos++
+			if s.state.pos < s.end && s.buf[s.state.pos] == `\n` {
+				s.state.pos++
+			}
+			s.state.pos = s.skip_indent_from(s.state.pos)
+			continue
+		}
+		break
+	}
+}
+
 @[direct_array_access]
 pub fn (mut s Scanner) scan() ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
@@ -691,41 +729,14 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 			// Common non-whitespace case: skip the trivia loop completely
 		} else if b_fast == ` ` && s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] > ` ` {
 			s.state.pos++
-		} else {
-			for s.state.pos < s.end {
-				b0 := s.buf[s.state.pos]
-				if b0 == ` ` {
-					if s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] != ` `
-						&& s.buf[s.state.pos + 1] != `\t` {
-						s.state.pos++
-					} else if s.state.pos + 8 <= s.end
-						&& mem.load_u64_le(s.buf, s.state.pos) == u64(0x2020_2020_2020_2020) {
-						s.state.pos = s.skip_long_spaces(s.state.pos + 8)
-					} else {
-						s.state.pos = s.skip_indent_from(s.state.pos + 1)
-					}
-					continue
-				}
-				if b0 == `\t` {
-					s.state.pos = s.skip_indent_from(s.state.pos + 1)
-					continue
-				}
-				if b0 == `\n` {
-					s.state.token_flags |= ast.tok_preceding_line_break
-					s.state.pos = s.skip_indent_from(s.state.pos + 1)
-					continue
-				}
-				if b0 == `\r` {
-					s.state.token_flags |= ast.tok_preceding_line_break
-					s.state.pos++
-					if s.state.pos < s.end && s.buf[s.state.pos] == `\n` {
-						s.state.pos++
-					}
-					s.state.pos = s.skip_indent_from(s.state.pos)
-					continue
-				}
-				break
+		} else if b_fast == `\n` {
+			s.state.token_flags |= ast.tok_preceding_line_break
+			s.state.pos = s.skip_indent_from(s.state.pos + 1)
+			if s.state.pos < s.end && s.buf[s.state.pos] <= ` ` {
+				s.skip_trivia_slow()
 			}
+		} else {
+			s.skip_trivia_slow()
 		}
 	}
 
@@ -748,6 +759,22 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 			}
 			if f == first_name {
 				return s.scan_ascii_identifier()
+			}
+			if f == first_dot {
+				if s.state.pos + 1 < s.end {
+					n1 := s.buf[s.state.pos + 1]
+					if n1 >= `0` && n1 <= `9` {
+						return s.scan_number()
+					}
+					if n1 == `.` && s.state.pos + 2 < s.end && s.buf[s.state.pos + 2] == `.` {
+						s.state.pos += 3
+						s.state.token = .dot_dot_dot_token
+						return .dot_dot_dot_token
+					}
+				}
+				s.state.pos++
+				s.state.token = .dot_token
+				return .dot_token
 			}
 		}
 
@@ -799,21 +826,6 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 			}
 			`0`...`9` {
 				return s.scan_number()
-			}
-			`.` {
-				if s.state.pos + 1 < s.end && s.buf[s.state.pos + 1] >= `0`
-					&& s.buf[s.state.pos + 1] <= `9` {
-					return s.scan_number()
-				}
-				if s.state.pos + 2 < s.end && s.buf[s.state.pos + 1] == `.`
-					&& s.buf[s.state.pos + 2] == `.` {
-					s.state.pos += 3
-					s.state.token = .dot_dot_dot_token
-					return .dot_dot_dot_token
-				}
-				s.state.pos++
-				s.state.token = .dot_token
-				return .dot_token
 			}
 			`/` {
 				if s.state.pos + 1 < s.end {
@@ -947,16 +959,17 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				return .exclamation_token
 			}
 			`<` {
-				if _unlikely_(s.is_conflict_marker_trivia_at(s.state.pos)) {
-					tok, cont := s.scan_conflict_marker_branch()
-					if cont {
-						continue
-					}
-					return tok
-				}
 				if s.state.pos + 1 < s.end {
 					next := s.buf[s.state.pos + 1]
 					if next == `<` {
+						if _unlikely_(s.state.pos + 2 < s.end && s.buf[s.state.pos + 2] == `<`
+							&& s.is_conflict_marker_trivia_at(s.state.pos)) {
+							tok, cont := s.scan_conflict_marker_branch()
+							if cont {
+								continue
+							}
+							return tok
+						}
 						if s.state.pos + 2 < s.end && s.buf[s.state.pos + 2] == `=` {
 							s.state.pos += 3
 							s.state.token = .less_than_less_than_equals_token
@@ -982,19 +995,19 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				return .less_than_token
 			}
 			`>` {
-				if _unlikely_(s.is_conflict_marker_trivia_at(s.state.pos)) {
-					tok, cont := s.scan_conflict_marker_branch()
-					if cont {
-						continue
-					}
-					return tok
-				}
 				if s.state.pos + 1 < s.end {
 					next := s.buf[s.state.pos + 1]
 					if next == `>` {
 						if s.state.pos + 2 < s.end {
 							n2 := s.buf[s.state.pos + 2]
 							if n2 == `>` {
+								if _unlikely_(s.is_conflict_marker_trivia_at(s.state.pos)) {
+									tok, cont := s.scan_conflict_marker_branch()
+									if cont {
+										continue
+									}
+									return tok
+								}
 								if s.state.pos + 3 < s.end && s.buf[s.state.pos + 3] == `=` {
 									s.state.pos += 4
 									s.state.token = .greater_than_greater_than_greater_than_equals_token
@@ -1144,11 +1157,6 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 
 // ── Identifiers & Keywords (NameCache + SWAR/table fast-path) ─────────────────
 
-@[inline]
-fn kw_lookup_u16(b []u8) u16 {
-	return u16(lookup_keyword_bytes(b))
-}
-
 @[ignore_overflow; inline]
 fn swar_non_ident_mask(w u64) u64 {
 	lo7 := w & 0x7f7f_7f7f_7f7f_7f7f
@@ -1200,22 +1208,16 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		if start + 16 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
 			if len <= 8 {
-				if len < 8 {
-					lo &= (u64(1) << (u64(len) * 8)) - 1
-				}
+				lo &= (~u64(0)) >> u64(64 - (len << 3))
 			} else {
 				hi = mem.load_u64_le(s.buf, start + 8)
-				if len < 16 {
-					hi &= (u64(1) << (u64(len - 8) * 8)) - 1
-				}
+				hi &= (~u64(0)) >> u64(64 - ((len - 8) << 3))
 			}
 		} else if len <= 8 && start + 8 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
-			if len < 8 {
-				lo &= (u64(1) << (u64(len) * 8)) - 1
-			}
+			lo &= (~u64(0)) >> u64(64 - (len << 3))
 		} else {
-			lo, hi = mem.load_short_words(s.buf, start, len)
+			lo, hi = mem.load_short_words_tail(s.buf, start, len)
 		}
 		idx := int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
 		slot := s.name_cache.short[idx]
@@ -1342,22 +1344,16 @@ fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKin
 		if start + 16 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
 			if len <= 8 {
-				if len < 8 {
-					lo &= (u64(1) << (u64(len) * 8)) - 1
-				}
+				lo &= (~u64(0)) >> u64(64 - (len << 3))
 			} else {
 				hi = mem.load_u64_le(s.buf, start + 8)
-				if len < 16 {
-					hi &= (u64(1) << (u64(len - 8) * 8)) - 1
-				}
+				hi &= (~u64(0)) >> u64(64 - ((len - 8) << 3))
 			}
 		} else if len <= 8 && start + 8 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
-			if len < 8 {
-				lo &= (u64(1) << (u64(len) * 8)) - 1
-			}
+			lo &= (~u64(0)) >> u64(64 - (len << 3))
 		} else {
-			lo, hi = mem.load_short_words(s.buf, start, len)
+			lo, hi = mem.load_short_words_tail(s.buf, start, len)
 		}
 		idx := int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
 		slot := s.name_cache.short[idx]
@@ -1427,11 +1423,10 @@ fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKi
 		s.state.token_atom = atom
 		return .identifier
 	}
-	atom, kind_u16 := s.name_cache.get_or_intern(mut a, s.buf, start, len, kw_lookup_u16)
-	kind := unsafe { ast.SyntaxKind(kind_u16) }
-	s.state.token = kind
+	atom := s.name_cache.get_or_intern_very_long(mut a, s.buf, start, len)
+	s.state.token = .identifier
 	s.state.token_atom = atom
-	return kind
+	return .identifier
 }
 
 @[direct_array_access]
@@ -1568,7 +1563,7 @@ fn (mut s Scanner) scan_identifier_with_escape_from(start int, escape_pos int) a
 	return .identifier
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 	hash_pos := s.state.pos
 	s.state.pos++
@@ -1632,7 +1627,7 @@ fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 
 // ── Comments & Directives (SWAR accelerated) ──────────────────────────────────
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_single_line_comment() {
 	start := s.state.pos
 	nl, has_non_ascii := mem.find_newline_simd(s.buf, start + 2)
@@ -1655,7 +1650,7 @@ fn (mut s Scanner) scan_single_line_comment() {
 	s.check_comment_directive(start, end_pos)
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_shebang() {
 	start := s.state.pos
 	nl := find_newline_range(s.buf, start + 2, s.end)
@@ -1666,7 +1661,7 @@ fn (mut s Scanner) scan_shebang() {
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_multi_line_comment() {
 	start := s.state.pos
 	mut p := start + 2
@@ -1801,7 +1796,15 @@ fn (mut s Scanner) scan_conflict_marker_trivia(pos int) int {
 
 // ── Strings (SWAR fast-path) ──────────────────────────────────────────────────
 
-@[direct_array_access]
+@[direct_array_access; noinline]
+fn (mut s Scanner) scan_string_unterminated(start int, end_pos int) {
+	s.state.token_value = s.text[start..end_pos]
+	s.state.pos = end_pos
+	s.state.token_flags |= ast.tok_unterminated
+	s.err_at_cur(1002) // Unterminated string literal.
+}
+
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_string(jsx_attribute bool) {
 	quote := s.buf[s.state.pos]
 	if quote == `'` {
@@ -1815,10 +1818,7 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 		mem.find_any_byte4_simd(s.buf, start, quote, `\\`, `\n`, `\r`)
 	}
 	if hit < 0 || hit >= s.end {
-		s.state.token_value = s.text[start..s.end]
-		s.state.pos = s.end
-		s.state.token_flags |= ast.tok_unterminated
-		s.err_at_cur(1002) // Unterminated string literal.
+		s.scan_string_unterminated(start, s.end)
 		return
 	}
 	c := s.buf[hit]
@@ -1827,10 +1827,7 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 		return
 	}
 	if c == `\n` || c == `\r` {
-		s.state.token_value = s.text[start..hit]
-		s.state.pos = hit
-		s.state.token_flags |= ast.tok_unterminated
-		s.err_at_cur(1002)
+		s.scan_string_unterminated(start, hit)
 		return
 	}
 	s.scan_string_escaped(quote, start, hit, jsx_attribute)
@@ -2094,7 +2091,21 @@ fn append_utf8(mut out []u8, cp u32) {
 
 // ── Templates (SWAR accelerated) ──────────────────────────────────────────────
 
-@[direct_array_access]
+@[direct_array_access; noinline]
+fn (mut s Scanner) scan_template_unterminated(started_with_backtick bool, start int) ast.SyntaxKind {
+	s.state.token_value = s.text[start..s.end]
+	s.state.pos = s.end
+	s.state.token_flags |= ast.tok_unterminated
+	s.err_at_cur(1160) // Unterminated template literal.
+	s.state.token = if started_with_backtick {
+		ast.SyntaxKind.no_substitution_template_literal
+	} else {
+		ast.SyntaxKind.template_tail
+	}
+	return s.state.token
+}
+
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxKind {
 	started_with_backtick := s.buf[s.state.pos] == `\``
 	s.state.pos++
@@ -2103,16 +2114,7 @@ fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxK
 	for {
 		hit := mem.find_any_byte4_simd(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
 		if hit < 0 || hit >= s.end {
-			s.state.token_value = s.text[start..s.end]
-			s.state.pos = s.end
-			s.state.token_flags |= ast.tok_unterminated
-			s.err_at_cur(1160) // Unterminated template literal.
-			s.state.token = if started_with_backtick {
-				ast.SyntaxKind.no_substitution_template_literal
-			} else {
-				ast.SyntaxKind.template_tail
-			}
-			return s.state.token
+			return s.scan_template_unterminated(started_with_backtick, start)
 		}
 		c := s.buf[hit]
 		if c == `\`` {
@@ -2247,7 +2249,7 @@ fn is_template_tagged(is_tagged bool) bool {
 
 // ── Numbers (Decimal, Hex, Binary, Octal, BigInt, Separators) ─────────────────
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut s Scanner) scan_number() ast.SyntaxKind {
 	start := s.state.pos
 	first := s.buf[start]

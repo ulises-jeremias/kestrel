@@ -364,6 +364,7 @@ pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 }
 
 // find performs a lock-free lookup matching hash and eq(existing_id). Returns 0 if absent.
+@[direct_array_access]
 pub fn (s &SharedHandleSet) find(hash u32, eq fn (u32) bool) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
@@ -396,6 +397,7 @@ pub fn (s &SharedHandleSet) find(hash u32, eq fn (u32) bool) u32 {
 }
 
 // find_ctx performs a zero-allocation lock-free lookup using a caller context pointer.
+@[direct_array_access]
 pub fn (s &SharedHandleSet) find_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
@@ -428,6 +430,7 @@ pub fn (s &SharedHandleSet) find_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32)
 }
 
 // insert inserts (hash, id) if not already present. Returns true if newly inserted.
+@[direct_array_access]
 pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 	if id == 0 {
 		return false
@@ -470,6 +473,7 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 
 // find_or_insert looks up an entry matching hash and eq(existing_id).
 // Only calls alloc_id() when hitting an empty slot (speculative-avoidance).
+@[direct_array_access]
 pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
@@ -887,20 +891,25 @@ fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 	migrate_pair_shard_locked(mut sh, cur_gen, 0)
 }
 
+@[noinline]
+fn (m &SharedPairMap) get_special(key u64) ?u32 {
+	if cell_ptr := m.special_cell_raw(key) {
+		mut cell := atomic_load_acq_u64(cell_ptr)
+		for cell == pair_reserving {
+			cell = atomic_load_acq_u64(cell_ptr)
+		}
+		if (cell & pair_present) != 0 {
+			return u32(cell)
+		}
+	}
+	return none
+}
+
 // get performs a lock-free lookup for `key`, returning none if absent.
 @[direct_array_access]
 pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		if cell_ptr := m.special_cell_raw(key) {
-			mut cell := atomic_load_acq_u64(cell_ptr)
-			for cell == pair_reserving {
-				cell = atomic_load_acq_u64(cell_ptr)
-			}
-			if (cell & pair_present) != 0 {
-				return u32(cell)
-			}
-			return none
-		}
+		return m.get_special(key)
 	}
 	pm := mix_pair64(key)
 	shard_idx := shared_shard_of(pm)
@@ -935,21 +944,27 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	return none
 }
 
+@[noinline]
+fn (mut m SharedPairMap) insert_or_get_special(key u64, val u32) u32 {
+	if cell_ptr := m.special_cell_raw(key) {
+		for {
+			cur := atomic_load_acq_u64(cell_ptr)
+			if (cur & pair_present) != 0 {
+				return u32(cur)
+			}
+			if cur == 0 && atomic_cas_acq_rel_u64(cell_ptr, 0, pair_present | u64(val)) {
+				return val
+			}
+		}
+	}
+	return val
+}
+
 // insert_or_get inserts (key -> val) if absent, returning the winning value.
 @[direct_array_access]
 pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		if cell_ptr := m.special_cell_raw(key) {
-			for {
-				cur := atomic_load_acq_u64(cell_ptr)
-				if (cur & pair_present) != 0 {
-					return u32(cur)
-				}
-				if cur == 0 && atomic_cas_acq_rel_u64(cell_ptr, 0, pair_present | u64(val)) {
-					return val
-				}
-			}
-		}
+		return m.insert_or_get_special(key, val)
 	}
 	pm := mix_pair64(key)
 	shard_idx := shared_shard_of(pm)
@@ -1014,25 +1029,31 @@ pub fn (mut m SharedPairMap) get_or_insert_ctx(key u64, ctx voidptr, create fn (
 	return m.insert_or_get(key, val)
 }
 
+@[noinline]
+fn (mut m SharedPairMap) reserve_or_get_special(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
+	if cell_ptr := m.special_cell_raw(key) {
+		for {
+			cur := atomic_load_acq_u64(cell_ptr)
+			if (cur & pair_present) != 0 {
+				return u32(cur)
+			}
+			if cur == 0 && atomic_cas_acq_rel_u64(cell_ptr, 0, pair_reserving) {
+				val := create(ctx)
+				atomic_store_rel_u64(cell_ptr, pair_present | u64(val))
+				return val
+			}
+		}
+	}
+	return 0
+}
+
 // reserve_or_get atomically reserves the slot BEFORE calling create(ctx),
 // guaranteeing create(ctx) runs at most once per key across all threads.
 // Precondition: create(ctx) MUST NOT re-entrantly access this same SharedPairMap.
 @[direct_array_access]
 pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		if cell_ptr := m.special_cell_raw(key) {
-			for {
-				cur := atomic_load_acq_u64(cell_ptr)
-				if (cur & pair_present) != 0 {
-					return u32(cur)
-				}
-				if cur == 0 && atomic_cas_acq_rel_u64(cell_ptr, 0, pair_reserving) {
-					val := create(ctx)
-					atomic_store_rel_u64(cell_ptr, pair_present | u64(val))
-					return val
-				}
-			}
-		}
+		return m.reserve_or_get_special(key, ctx, create)
 	}
 	pm := mix_pair64(key)
 	shard_idx := shared_shard_of(pm)
