@@ -138,11 +138,11 @@ pub fn (f &OsFS) read_file(path string) ?string {
 			if fd < 0 {
 				return none
 			}
-			mut sbuf := [16384]u8{}
+			mut sbuf := [4096]u8{}
 			sptr := unsafe { &u8(sbuf) }
 			mut total := 0
-			for total < 16384 {
-				n := unsafe { C.read(fd, sptr + total, 16384 - total) }
+			for total < 4096 {
+				n := unsafe { C.read(fd, sptr + total, 4096 - total) }
 				if n < 0 {
 					if C.errno == C.EINTR {
 						continue
@@ -159,7 +159,7 @@ pub fn (f &OsFS) read_file(path string) ?string {
 					return decode_os_scratch_bytes(sptr, total)
 				}
 				total += int(n)
-				if total < 16384 {
+				if total < 4096 {
 					unsafe {
 						C.close(fd)
 					}

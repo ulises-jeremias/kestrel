@@ -245,6 +245,7 @@ mut:
 	missing_refs    []MissingRefDiagInfo
 	traces          []string
 	no_check_allocs u64
+	no_check_lines  u32
 }
 
 struct IncomingImportRef {
@@ -376,11 +377,33 @@ fn (c &WorkerModResCache) get_idx_hashed(dir string, spec string, mode u8, h u64
 }
 
 @[direct_array_access]
+fn (mut c WorkerModResCache) push_entry(entry &WorkerModResCacheEntry) i32 {
+	idx := i32(c.entries.len)
+	$if !gcboehm ? {
+		if c.entries.cap == 0 {
+			c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](512, 0)
+		} else if c.entries.len >= c.entries.cap {
+			mem.grow_unmanaged_array_raw(mut c.entries, c.entries.len + 1)
+		}
+		unsafe {
+			mut entries_ptr := &WorkerModResCacheEntry(c.entries.data)
+			entries_ptr[c.entries.len] = *entry
+			mut a := &array(&c.entries)
+			a.len++
+		}
+	} $else {
+		if c.entries.cap == 0 {
+			c.entries = []WorkerModResCacheEntry{cap: 512}
+		}
+		c.entries << unsafe { *entry }
+	}
+	return idx
+}
+
+@[direct_array_access]
 fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64, entry &WorkerModResCacheEntry) i32 {
 	if dir.len > 65535 || spec.len > 65535 {
-		e_idx := i32(c.entries.len)
-		c.entries << *entry
-		return e_idx
+		return c.push_entry(entry)
 	}
 	if c.slots.len == 0 {
 		c.rehash(512)
@@ -388,7 +411,12 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 			mem.grow_unmanaged_array_raw(mut c.key_arena, 65536)
 		}
 		if c.entries.cap < 512 {
-			c.entries = []WorkerModResCacheEntry{cap: 512}
+			$if !gcboehm ? {
+				c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](512,
+					0)
+			} $else {
+				c.entries = []WorkerModResCacheEntry{cap: 512}
+			}
 		}
 	} else if c.len >= c.grow {
 		c.rehash(c.slots.len * 2)
@@ -397,8 +425,7 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 	for {
 		s := c.slots[idx]
 		if s.hash == 0 {
-			e_idx := i32(c.entries.len)
-			c.entries << *entry
+			e_idx := c.push_entry(entry)
 			off := u32(c.key_arena.len)
 			need := c.key_arena.len + dir.len + spec.len
 			if need > c.key_arena.cap {
@@ -461,8 +488,12 @@ fn (mut c WorkerModResCache) free() {
 	c.mask = 0
 	c.len = 0
 	c.grow = 0
-	unsafe {
-		c.entries.free()
+	$if !gcboehm ? {
+		mem.free_unmanaged_array(mut c.entries)
+	} $else {
+		unsafe {
+			c.entries.free()
+		}
 	}
 }
 
@@ -932,7 +963,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		eprintln('[TRACE create_program] roots=${initial_queue.len} in ${f64(t_roots_done - t_init_done) / 1e6:.1f}ms')
 	}
 
-	is_inc := prog.options.is_incremental()
+	is_inc := prog.options.is_incremental() && !prog.options.no_emit.is_true()
 	timing_mode := if trace {
 		u8(2)
 	} else if prog.options.diagnostics.is_true() || prog.options.extended_diagnostics.is_true() {
@@ -944,7 +975,6 @@ pub fn create_program(opts ProgramOptions) &Program {
 	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
 		&& prog.options.no_check.is_true()
 		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
-		&& !prog.options.composite.is_true() && !prog.options.incremental.is_true()
 	if workers <= 1 || initial_queue.len == 0 {
 		mut queue := new_pending_job_queue(initial_queue.len + 256)
 		for qi, j in initial_queue {
@@ -1093,7 +1123,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 		mut sf := r.sf
 		mut bf := r.bf
 		sf.file_id = fid
-		total_lines += sf.line_map.line_count()
+		total_lines += if r.no_check_lines > 0 {
+			int(r.no_check_lines)
+		} else {
+			sf.line_map.line_count()
+		}
 		total_idents += i64(sf.identifier_count)
 		total_syms += int(bf.symbol_count)
 		if sf.identifiers.cap > 0 {
@@ -1181,8 +1215,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	need_resolved_imports := !(prog.options.list_files_only.is_true()
 		|| (prog.options.no_check.is_true() && !is_inc && isnil(opts.file_cache)))
 	track_leaf_release := isnil(opts.file_cache) && prog.options.no_emit.is_true() && !is_inc
-		&& !prog.options.composite.is_true() && !prog.options.list_files_only.is_true()
-		&& !prog.options.no_check.is_true()
+		&& !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true()
 	mut importer_counts := if track_leaf_release { []u32{len: prog.files.len} } else { []u32{} }
 	if need_resolved_imports || collect_incoming || is_inc || track_leaf_release {
 		for f_idx, p_idx in ordered_pool_idxs {
@@ -2024,11 +2057,49 @@ fn extract_jsx_pragma_value(text string, tag string) string {
 	return ''
 }
 
+@[direct_array_access; inline]
+fn fast_script_kind_from_file_name(file_name string) ast.ScriptKind {
+	n := file_name.len
+	if n >= 3 {
+		c1 := file_name[n - 1]
+		c2 := file_name[n - 2]
+		c3 := file_name[n - 3]
+		if c3 == `.` && c2 == `t` && c1 == `s` {
+			return .ts
+		}
+		if c3 == `.` && c2 == `j` && c1 == `s` {
+			return .js
+		}
+		if n >= 4 {
+			c4 := file_name[n - 4]
+			if c4 == `.` {
+				if c3 == `t` && c2 == `s` && c1 == `x` {
+					return .tsx
+				}
+				if c3 == `j` && c2 == `s` && c1 == `x` {
+					return .jsx
+				}
+				if (c3 == `m` || c3 == `c`) && c2 == `t` && c1 == `s` {
+					return .ts
+				}
+				if (c3 == `m` || c3 == `c`) && c2 == `j` && c1 == `s` {
+					return .js
+				}
+			}
+			if n >= 5 && file_name[n - 5] == `.` && c4 == `j` && c3 == `s` && c2 == `o`
+				&& c1 == `n` {
+				return .json
+			}
+		}
+	}
+	return ast.script_kind_from_file_name(file_name)
+}
+
 fn get_jsx_runtime_specifier(sf &ast.SourceFileData, opts &tsmod.CompilerOptions) string {
 	if sf.is_declaration_file {
 		return ''
 	}
-	sk := ast.script_kind_from_file_name(sf.file_name)
+	sk := fast_script_kind_from_file_name(sf.file_name)
 	if sk != .tsx && sk != .jsx && sk != .js {
 		return ''
 	}
@@ -2180,7 +2251,41 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		}
 		return
 	}
-	file_dir := fs.get_directory_path(sf.file_name)
+	mut last_slash := -1
+	mut has_bs := false
+	for i := sf.file_name.len - 1; i >= 0; i-- {
+		ch := sf.file_name[i]
+		if ch == `/` {
+			last_slash = i
+			break
+		}
+		if ch == `\\` || ch == `:` {
+			has_bs = true
+			break
+		}
+	}
+	mut file_dir := ''
+	mut alloc_dir := false
+	if !has_bs && last_slash >= 0 {
+		dlen := if last_slash == 0 { 1 } else { last_slash }
+		file_dir = unsafe {
+			string{
+				str:    sf.file_name.str
+				len:    dlen
+				is_lit: 1
+			}
+		}
+	} else {
+		file_dir = fs.get_directory_path(sf.file_name)
+		alloc_dir = true
+	}
+	defer {
+		if alloc_dir && file_dir.len > 0 && file_dir.is_lit == 0 {
+			unsafe {
+				file_dir.free()
+			}
+		}
+	}
 	cap_refs := sf.imports.len + sf.referenced_files.len + sf.type_reference_directives.len +
 		sf.lib_directives.len + (if jsx_spec != '' { 1 } else { 0 }) +
 		(if opts.import_helpers.is_true() { 1 } else { 0 })
@@ -2599,7 +2704,7 @@ fn needs_path_norm(p string) bool {
 	return p.len > 1 && p[p.len - 1] == `/`
 }
 
-fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult) {
+fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult, drop_lines bool) {
 	if isnil(res.sf) || isnil(res.bf) {
 		return
 	}
@@ -2611,9 +2716,55 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult) {
 		|| sf.jsdoc_diagnostics.len > 0 || bf.bind_diagnostics.len > 0
 		|| res.missing_refs.len > 0
 	if !has_diags {
-		release_dts_text_safely(mut sf, mut bf)
+		if drop_lines {
+			res.no_check_lines = u32(sf.line_map.line_count())
+			unsafe {
+				ls_ptr := sf.line_starts.data
+				lm_ptr := sf.line_map.line_starts.data
+				if sf.line_starts.cap > 0 && !isnil(ls_ptr) {
+					sf.line_starts.free()
+				}
+				sf.line_starts = []
+				if sf.line_map.line_starts.cap > 0 && !isnil(lm_ptr) && lm_ptr != ls_ptr {
+					sf.line_map.line_starts.free()
+				}
+				sf.line_map.line_starts = []
+			}
+		}
 		sf.free_tree_only()
+		if sf.text_len_cached == 0 && sf.text.len > 0 {
+			sf.text_len_cached = u32(sf.text.len)
+		}
 		unsafe {
+			if sf.amd_dependencies.cap > 0 {
+				sf.amd_dependencies.free()
+				sf.amd_dependencies = []string{}
+			}
+			if sf.referenced_files.cap > 0 {
+				sf.referenced_files.free()
+				sf.referenced_files = []ast.FileReference{}
+			}
+			if sf.type_reference_directives.cap > 0 {
+				sf.type_reference_directives.free()
+				sf.type_reference_directives = []ast.FileReference{}
+			}
+			if sf.lib_directives.cap > 0 {
+				sf.lib_directives.free()
+				sf.lib_directives = []ast.FileReference{}
+			}
+			if sf.comment_directives.cap > 0 {
+				sf.comment_directives.free()
+				sf.comment_directives = []ast.CommentDirective{}
+			}
+			if sf.pragmas.cap > 0 {
+				sf.pragmas.free()
+				sf.pragmas = []ast.Pragma{}
+			}
+			if sf.text.len > 0 && sf.text.str != fallback_minimal_lib_dts.str
+				&& !sf.file_name.contains('__kestrel_builtin_lib__') {
+				sf.text.free()
+			}
+			sf.text = ''
 			if sf.imports.cap > 0 {
 				sf.imports.free()
 				sf.imports = []mem.NodeId{}
@@ -2929,7 +3080,7 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 			populate_job_refs(mut res, fsys, opts, resolver, res_mode_cache, mut local_res,
 				lib_dir, case_sensitive, allow_js, explain_files, trace_timings)
 			if drop_no_check {
-				drop_no_check_slabs_for_job(mut res)
+				drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true())
 			}
 			return
 		}
@@ -3014,7 +3165,7 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 			populate_job_refs(mut res, fsys, opts, resolver, res_mode_cache, mut local_res,
 				lib_dir, case_sensitive, allow_js, explain_files, trace_timings)
 			if drop_no_check {
-				drop_no_check_slabs_for_job(mut res)
+				drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true())
 			}
 			return
 		}
@@ -3022,7 +3173,7 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 
 	// Full parse + bind directly into caller-owned heap structs (zero ABI struct-return memcpy)
 	tp0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
-	sk := ast.script_kind_from_file_name(job.file_name)
+	sk := fast_script_kind_from_file_name(job.file_name)
 	mut sf_ptr := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
 	parser.parse_source_file_into_with_cache(mut sf_ptr, ast.SourceFileParseOptions{
 		file_name: job.file_name
@@ -3075,9 +3226,8 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 		lib_dir, case_sensitive, allow_js, explain_files, trace_timings)
 
 	if drop_no_check {
-		drop_no_check_slabs_for_job(mut res)
-	} else if !compute_hash && isnil(file_cache) && opts.no_emit.is_true() && !opts.composite.is_true()
-		&& !opts.incremental.is_true() {
+		drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true())
+	} else if !compute_hash && isnil(file_cache) && opts.no_emit.is_true() {
 		can_free_buf := is_os_fs && !used_fallback
 		if opts.no_check.is_true() {
 			drop_unused_flow_data(mut bf_ptr)
@@ -3777,7 +3927,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 
 	// BuildInfo incremental read (when --incremental is set)
 	mut prev_build_info := ?emit.BuildInfo(none)
-	bi_path := if p.options.is_incremental() {
+	bi_path := if p.options.is_incremental() && emit_enabled && !p.options.no_emit.is_true() {
 		resolve_build_info_file_path(&p.options, p.current_dir)
 	} else {
 		''
@@ -4204,8 +4354,10 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 	mut dts_text := u64(0)
 	mut line_starts_b := u64(0)
 	mut ts_words_b := u64(0)
+	mut ts_words_used_b := u64(0)
 	mut dts_words_b := u64(0)
 	mut tree_lists_b := u64(0)
+	mut tree_lists_used_b := u64(0)
 	mut tree_texts_b := u64(0)
 	mut sf_other_b := u64(0)
 	mut sf_texts_heap_b := u64(0)
@@ -4245,15 +4397,20 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 		line_starts_b += u64(sf.line_starts.cap) * 4
 		if !sf.tree_freed {
 			wb := u64(sf.tree.pool.words.cap) * 4
+			wbu := u64(sf.tree.pool.words.len) * 4
 			if sf.is_declaration_file {
 				dts_words_b += wb
 			} else {
 				ts_words_b += wb
+				ts_words_used_b += wbu
 			}
 			lb := u64(sf.tree.list_metas.cap) * u64(sizeof(ast.NodeListMeta)) +
 				u64(sf.tree.list_nodes.cap) * 4
+			lbu := u64(sf.tree.list_metas.len) * u64(sizeof(ast.NodeListMeta)) +
+				u64(sf.tree.list_nodes.len) * 4
 			tb := u64(sf.tree.texts.cap) * u64(sizeof(string))
 			tree_lists_b += lb
+			tree_lists_used_b += lbu
 			tree_texts_b += tb
 			file_b += wb + lb + tb
 			base := u64(sf.text.str)
@@ -4332,7 +4489,7 @@ fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&bin
 	je_alloc, je_act, je_res := mem.allocator_mem_stats()
 	atoms_b := if !isnil(atoms) { atoms.allocated_bytes() } else { u64(0) }
 	mb := f64(1024 * 1024)
-	eprintln('[MEM_TRACE_PROG ${tag}] files=${files.len} leaf=${leaf_cnt}/${f64(leaf_bytes) / mb:.1f}M rss=${f64(rss_b) / mb:.1f}M je(alloc=${f64(je_alloc) / mb:.1f}M act=${f64(je_act) / mb:.1f}M res=${f64(je_res) / mb:.1f}M) atoms=${f64(atoms_b) / mb:.1f}M structs=${f64(structs_b) / mb:.1f}M | sf_total=${f64(sf_sum) / mb:.1f}M (ts_txt=${f64(ts_text) / mb:.1f} dts_txt=${f64(dts_text) / mb:.1f} ls=${f64(line_starts_b) / mb:.1f} lm_dup=${f64(sf_lm_dup_b) / mb:.1f} ts_w=${f64(ts_words_b) / mb:.1f} dts_w=${f64(dts_words_b) / mb:.1f} lists=${f64(tree_lists_b) / mb:.1f} texts=${f64(tree_texts_b) / mb:.1f} txt_h=${f64(sf_texts_heap_b) / mb:.1f} other=${f64(sf_other_b) / mb:.1f}) | bf_total=${f64(bf_sum) / mb:.1f}M (syms=${f64(bf_syms_b) / mb:.1f} decl=${f64(bf_decl_b) / mb:.1f} stbl=${f64(bf_stbl_meta_b + bf_stbl_arena_b + bf_stbl_ov_b) / mb:.1f} flows=${f64(bf_flows_b) / mb:.1f} u_sym=${f64(bf_u_sym_b) / mb:.1f}/${bf_u_sym_cnt} u_loc=${f64(bf_u_locals_b) / mb:.1f} u_flow=${f64(bf_u_flow_only_b) / mb:.1f}/${bf_u_flow_cnt} u_add=${f64(bf_u_add_b) / mb:.1f} u_fmisc=${f64(bf_u_flow_misc_b) / mb:.1f} u_oth=${f64(bf_u_other_b) / mb:.1f} misc=${f64(bf_misc_b) / mb:.1f})')
+	eprintln('[MEM_TRACE_PROG ${tag}] files=${files.len} leaf=${leaf_cnt}/${f64(leaf_bytes) / mb:.1f}M rss=${f64(rss_b) / mb:.1f}M je(alloc=${f64(je_alloc) / mb:.1f}M act=${f64(je_act) / mb:.1f}M res=${f64(je_res) / mb:.1f}M) atoms=${f64(atoms_b) / mb:.1f}M structs=${f64(structs_b) / mb:.1f}M | sf_total=${f64(sf_sum) / mb:.1f}M (ts_txt=${f64(ts_text) / mb:.1f} dts_txt=${f64(dts_text) / mb:.1f} ls=${f64(line_starts_b) / mb:.1f} lm_dup=${f64(sf_lm_dup_b) / mb:.1f} ts_w=${f64(ts_words_b) / mb:.1f}/${f64(ts_words_used_b) / mb:.1f} dts_w=${f64(dts_words_b) / mb:.1f} lists=${f64(tree_lists_b) / mb:.1f}/${f64(tree_lists_used_b) / mb:.1f} texts=${f64(tree_texts_b) / mb:.1f} txt_h=${f64(sf_texts_heap_b) / mb:.1f} other=${f64(sf_other_b) / mb:.1f}) | bf_total=${f64(bf_sum) / mb:.1f}M (syms=${f64(bf_syms_b) / mb:.1f} decl=${f64(bf_decl_b) / mb:.1f} stbl=${f64(bf_stbl_meta_b + bf_stbl_arena_b + bf_stbl_ov_b) / mb:.1f} flows=${f64(bf_flows_b) / mb:.1f} u_sym=${f64(bf_u_sym_b) / mb:.1f}/${bf_u_sym_cnt} u_loc=${f64(bf_u_locals_b) / mb:.1f} u_flow=${f64(bf_u_flow_only_b) / mb:.1f}/${bf_u_flow_cnt} u_add=${f64(bf_u_add_b) / mb:.1f} u_fmisc=${f64(bf_u_flow_misc_b) / mb:.1f} u_oth=${f64(bf_u_other_b) / mb:.1f} misc=${f64(bf_misc_b) / mb:.1f})')
 }
 
 fn rel_to_build_info(bi_dir string, path string, cmp_opts fs.ComparePathsOptions) string {

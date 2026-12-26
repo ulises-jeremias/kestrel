@@ -87,6 +87,7 @@ pub mut:
 	jsdoc_text_buf            []u8
 	jsdoc_trail_buf           []u8
 	parse_depth               int
+	speculative_depth         int
 	cancel_token              &mem.CancelToken = unsafe { nil }
 	cancelled                 bool
 }
@@ -590,7 +591,9 @@ fn (mut p Parser) restore_jsdoc_snapshot(snap ParserSnapshot) {
 
 fn (mut p Parser) look_ahead_bool(pred fn (mut Parser) bool) bool {
 	snap := p.save_snapshot()
+	p.speculative_depth++
 	res := pred(mut p)
+	p.speculative_depth--
 	p.restore_snapshot(snap)
 	return res
 }
@@ -606,7 +609,9 @@ fn (mut p Parser) try_parse_bool(pred fn (mut Parser) bool) bool {
 
 fn (mut p Parser) try_parse_node(parse_fn fn (mut Parser) mem.NodeId) mem.NodeId {
 	snap := p.save_snapshot()
+	p.speculative_depth++
 	node := parse_fn(mut p)
+	p.speculative_depth--
 	if node == mem.nil_node_id || p.diagnostics.len > snap.diag_len {
 		p.restore_snapshot(snap)
 		return mem.nil_node_id
@@ -758,6 +763,13 @@ fn (mut p Parser) finish_node_with_end(id mem.NodeId, pos i32, end i32) mem.Node
 fn (mut p Parser) parse_error_at(start int, length int, code u32, args ...string) {
 	p.has_parse_error = true
 	if p.diagnostics.len > 0 && p.diagnostics[p.diagnostics.len - 1].start == i32(start) {
+		return
+	}
+	if p.speculative_depth > 0 {
+		p.diagnostics << diag.Diagnostic{
+			start: i32(start)
+			code:  code
+		}
 		return
 	}
 	d := diag.new_diagnostic_by_code(mem.FileId(0), p.opts.file_name, i32(start), i32(length),
@@ -1166,7 +1178,8 @@ fn (mut p Parser) parse_list(ctx ParsingContext, parse_elem fn (mut Parser) mem.
 		return p.factory.new_node_list_1(small[0], pos, eff_end)
 	}
 	if count <= 8 {
-		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
+		return p.factory.new_node_list_ptr(unsafe { &mem.NodeId(small) }, count, pos,
+			eff_end)
 	}
 	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
 	p.trim_scratch(scratch_base)
@@ -1267,7 +1280,8 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 		return p.factory.new_node_list_1(small[0], pos, eff_end)
 	}
 	if count <= 8 {
-		return p.factory.new_node_list_ptr(&small[0], count, pos, eff_end)
+		return p.factory.new_node_list_ptr(unsafe { &mem.NodeId(small) }, count, pos,
+			eff_end)
 	}
 	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
 	p.trim_scratch(scratch_base)
@@ -1434,6 +1448,24 @@ fn (mut p Parser) parse_source_file_worker_into(mut out ast.SourceFileData) {
 	out.root = sf_node
 	out.script_kind = p.script_kind
 	out.language_variant = p.language_variant
+	unsafe {
+		if p.diagnostics.len == 0 && p.diagnostics.cap > 0 {
+			p.diagnostics.free()
+			p.diagnostics = []diag.Diagnostic{}
+		}
+		if p.js_diagnostics.len == 0 && p.js_diagnostics.cap > 0 {
+			p.js_diagnostics.free()
+			p.js_diagnostics = []diag.Diagnostic{}
+		}
+		if p.jsdoc_diagnostics.len == 0 && p.jsdoc_diagnostics.cap > 0 {
+			p.jsdoc_diagnostics.free()
+			p.jsdoc_diagnostics = []diag.Diagnostic{}
+		}
+		if p.sc.state.comment_directives.len == 0 && p.sc.state.comment_directives.cap > 0 {
+			p.sc.state.comment_directives.free()
+			p.sc.state.comment_directives = []ast.CommentDirective{}
+		}
+	}
 	out.parse_diagnostics = p.diagnostics
 	out.js_diagnostics = p.js_diagnostics
 	out.jsdoc_diagnostics = p.jsdoc_diagnostics
@@ -1540,6 +1572,24 @@ fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
 	out.root = sf_node
 	out.script_kind = .json
 	out.language_variant = .standard
+	unsafe {
+		if p.diagnostics.len == 0 && p.diagnostics.cap > 0 {
+			p.diagnostics.free()
+			p.diagnostics = []diag.Diagnostic{}
+		}
+		if p.js_diagnostics.len == 0 && p.js_diagnostics.cap > 0 {
+			p.js_diagnostics.free()
+			p.js_diagnostics = []diag.Diagnostic{}
+		}
+		if p.jsdoc_diagnostics.len == 0 && p.jsdoc_diagnostics.cap > 0 {
+			p.jsdoc_diagnostics.free()
+			p.jsdoc_diagnostics = []diag.Diagnostic{}
+		}
+		if p.sc.state.comment_directives.len == 0 && p.sc.state.comment_directives.cap > 0 {
+			p.sc.state.comment_directives.free()
+			p.sc.state.comment_directives = []ast.CommentDirective{}
+		}
+	}
 	out.parse_diagnostics = p.diagnostics
 	out.js_diagnostics = []diag.Diagnostic{}
 	out.jsdoc_diagnostics = []diag.Diagnostic{}

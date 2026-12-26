@@ -435,7 +435,7 @@ pub fn (mut t AstTree) add_text(s string) u32 {
 	}
 	if t.texts.len == 0 {
 		tcap := if t.init_text_cap > 0 { int(t.init_text_cap) } else { 16 }
-		$if gc_none ? {
+		$if !gcboehm ? {
 			ptr := mem.alloc_noscan_raw(uint(tcap) * uint(sizeof(string)))
 			unsafe {
 				mut p := &string(ptr)

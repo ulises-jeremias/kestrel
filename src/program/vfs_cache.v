@@ -656,10 +656,10 @@ fn finalize_fnv64(h_in u64) u64 {
 // cleanliness (`\` / `/./` / `/../`), and computes `(parent_hash, full_hash)` matching
 // `hash_bytes_64` bit-for-bit in a single forward pass.
 @[direct_array_access; ignore_overflow; inline]
-fn split_parent_and_hash(norm string) (string, bool, u64, u64) {
+fn split_parent_and_hash(norm string) (int, bool, u64, u64) {
 	n := norm.len
 	if n == 0 || (n >= 2 && norm[1] == `:`) {
-		return '', false, 0, hash_bytes_64(norm.str, n)
+		return 0, false, 0, hash_bytes_64(norm.str, n)
 	}
 	mut last_slash := -1
 	mut has_special := false
@@ -676,12 +676,11 @@ fn split_parent_and_hash(norm string) (string, bool, u64, u64) {
 		k--
 	}
 	if last_slash < 0 {
-		return '', false, 0, hash_bytes_64(norm.str, n)
+		return 0, false, 0, hash_bytes_64(norm.str, n)
 	}
 	parent_len := if last_slash == 0 { 1 } else { last_slash }
-	parent := norm[..parent_len]
-	if parent.len == 0 || parent == norm {
-		return '', false, 0, hash_bytes_64(norm.str, n)
+	if parent_len == 0 || parent_len == n {
+		return 0, false, 0, hash_bytes_64(norm.str, n)
 	}
 	mut h := u64(0xcbf29ce484222325)
 	mut i := 0
@@ -727,23 +726,23 @@ fn split_parent_and_hash(norm string) (string, bool, u64, u64) {
 		}
 		full_hash := finalize_fnv64(h)
 		if !has_special {
-			return parent, true, parent_hash, full_hash
+			return parent_len, true, parent_hash, full_hash
 		}
 		for j := 0; j < n; j++ {
 			c := norm[j]
 			if c == `\\` {
-				return '', false, parent_hash, full_hash
+				return 0, false, parent_hash, full_hash
 			}
 			if c == `/` && j + 1 < n && norm[j + 1] == `.` {
 				if j + 2 == n || norm[j + 2] == `/` {
-					return '', false, parent_hash, full_hash
+					return 0, false, parent_hash, full_hash
 				}
 				if norm[j + 2] == `.` && (j + 3 == n || norm[j + 3] == `/`) {
-					return '', false, parent_hash, full_hash
+					return 0, false, parent_hash, full_hash
 				}
 			}
 		}
-		return parent, true, parent_hash, full_hash
+		return parent_len, true, parent_hash, full_hash
 	}
 }
 
@@ -903,18 +902,36 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 
 fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 	$if linux && !freestanding && !syscalls {
-		if dir.ends_with('/.pnpm') {
+		if dir.ends_with('/.pnpm') || dir.len == 0 {
 			return unsafe { nil }, 0, 0
 		}
-		fd := unsafe { C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0) }
+		head_ptr := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
+		mut fd := -1
+		unsafe {
+			if dir.str[dir.len] == 0 {
+				fd = C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0)
+			} else if dir.len < 4096 {
+				C.memcpy(head_ptr, dir.str, dir.len)
+				head_ptr[dir.len] = 0
+				fd = C.open(&char(head_ptr), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC,
+					0)
+			} else {
+				dir_z := dir.clone()
+				fd = C.open(&char(dir_z.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC,
+					0)
+				dir_z.free()
+			}
+		}
 		if fd < 0 {
 			err_no := C.errno
+			unsafe {
+				mem.free_noscan(head_ptr)
+			}
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
 				return unsafe { nil }, 0, 2
 			}
 			return unsafe { nil }, 0, 0
 		}
-		head_ptr := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
 		mut n1 := 0
 		mut eof := false
 		for 8192 - n1 >= 512 {
@@ -1088,14 +1105,25 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 		}
 	}
 
-	mut parent := ''
+	mut parent_len := 0
 	mut can_dir_scan := false
 	mut parent_h := u64(0)
 	mut full_h := u64(0)
 	if self.is_os_fs {
-		parent, can_dir_scan, parent_h, full_h = split_parent_and_hash(norm)
+		parent_len, can_dir_scan, parent_h, full_h = split_parent_and_hash(norm)
 	} else {
 		full_h = hash_bytes_64(norm.str, norm.len)
+	}
+	parent := if parent_len > 0 {
+		unsafe {
+			string{
+				str:    norm.str
+				len:    parent_len
+				is_lit: 1
+			}
+		}
+	} else {
+		''
 	}
 	shard_h := if can_dir_scan { parent_h } else { full_h }
 	si := int(u32(shard_h) & vfs_shard_mask)
@@ -1314,8 +1342,15 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	norm := trim_trailing_sep_fast(path)
 	$if linux && !freestanding && !syscalls {
 		if c.is_os_fs && norm != '' {
-			parent, can_dir, parent_h, full_h := split_parent_and_hash(norm)
+			parent_len, can_dir, parent_h, full_h := split_parent_and_hash(norm)
 			if can_dir {
+				parent := unsafe {
+					string{
+						str:    norm.str
+						len:    parent_len
+						is_lit: 1
+					}
+				}
 				psi := int(u32(parent_h) & vfs_shard_mask)
 				c.shards[psi].mu.rlock()
 				pkind := c.shards[psi].kind_.get_with_hash(norm, full_h)
@@ -1477,12 +1512,44 @@ fn (mut c DirResModeCache) get_or_resolve(file_name string, resolver &tsmod.Modu
 		}
 		return .commonjs
 	}
-	dir := fs.get_directory_path(file_name)
+	mut last_slash := -1
+	mut has_bs := false
+	for i := file_name.len - 1; i >= 0; i-- {
+		ch := file_name[i]
+		if ch == `/` {
+			last_slash = i
+			break
+		}
+		if ch == `\\` || ch == `:` {
+			has_bs = true
+			break
+		}
+	}
+	mut dir := ''
+	mut alloc_dir := false
+	if !has_bs && last_slash >= 0 {
+		dlen := if last_slash == 0 { 1 } else { last_slash }
+		dir = unsafe {
+			string{
+				str:    file_name.str
+				len:    dlen
+				is_lit: 1
+			}
+		}
+	} else {
+		dir = fs.get_directory_path(file_name)
+		alloc_dir = true
+	}
 	si := vfs_shard_idx(dir)
 	c.shards[si].mu.rlock()
 	cached := c.shards[si].modes.get(dir)
 	c.shards[si].mu.runlock()
 	if cached != 0 {
+		if alloc_dir && dir.len > 0 && dir.is_lit == 0 {
+			unsafe {
+				dir.free()
+			}
+		}
 		return unsafe { tsmod.ResolutionMode(cached - 1) }
 	}
 
@@ -1491,5 +1558,10 @@ fn (mut c DirResModeCache) get_or_resolve(file_name string, resolver &tsmod.Modu
 	c.shards[si].mu.lock()
 	c.shards[si].modes.set(dir, u8(resolved) + 1)
 	c.shards[si].mu.unlock()
+	if alloc_dir && dir.len > 0 && dir.is_lit == 0 {
+		unsafe {
+			dir.free()
+		}
+	}
 	return resolved
 }
