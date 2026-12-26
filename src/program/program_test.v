@@ -2343,4 +2343,22 @@ fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
 			txt_big.free()
 		}
 	}
+
+	// Empty directory known_dir fast-path + missing file status
+	empty_sub := os.join_path(tmp, 'empty_known_sub')
+	os.mkdir_all(empty_sub) or { panic(err) }
+	assert sc.directory_exists(empty_sub)
+	empty_ent := sc.get_accessible_entries(empty_sub)
+	assert empty_ent.files.len == 0
+	assert empty_ent.directories.len == 0
+	missing_ent := sc.get_accessible_entries(os.join_path(tmp, 'does_not_exist_dir'))
+	assert missing_ent.files.len == 0
+	assert missing_ent.directories.len == 0
+	st_miss, txt_miss, _ := read_os_source_fast_buf_ex(os.join_path(tmp, 'no_such_file.ts'),
+		scratch, 131072, true)
+	assert st_miss == 2
+	assert txt_miss.len == 0
+	st_dir, txt_dir, _ := read_os_source_fast_buf_ex(empty_sub, scratch, 131072, true)
+	assert st_dir == 2
+	assert txt_dir.len == 0
 }

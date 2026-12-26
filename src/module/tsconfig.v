@@ -874,6 +874,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 			}
 		}
 		if matched_idx >= 0 && matched_idx < v.results.len {
+			if v.results[matched_idx].cap == 0 && entries.files.len > 4 {
+				v.results[matched_idx] = []string{cap: entries.files.len}
+			}
 			v.results[matched_idx] << path_prefix + file
 		}
 	}
@@ -1002,6 +1005,9 @@ fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resol
 			}
 		}
 		if matched_idx >= 0 && matched_idx < v.results.len {
+			if v.results[matched_idx].cap == 0 && entries.files.len > 4 {
+				v.results[matched_idx] = []string{cap: entries.files.len}
+			}
 			v.results[matched_idx] << path_prefix + file
 		}
 	}
@@ -1467,62 +1473,8 @@ pub fn parse_tsconfig(config_file_name string, host fs.VFS, current_dir string, 
 		ext_cache)
 }
 
-pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache) ParsedCommandLine {
-	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
-	base_path := fs.get_directory_path(abs_config)
-	parsed := parse_jsonc(json_text, JsonParseOptions{
-		allow_comments:        true
-		allow_trailing_commas: true
-		allow_duplicate_keys:  true
-		file_name:             abs_config
-	})
-	mut errors := parsed.diagnostics.clone()
-	mut root := parsed.root
-	if root.kind == .not_present {
-		root = JsonValue{
-			kind: .object_kind
-		}
-	} else if root.kind != .object_kind {
-		base_name := if fs.get_base_file_name(abs_config) == 'jsconfig.json' {
-			'jsconfig.json'
-		} else {
-			'tsconfig.json'
-		}
-		errors << diag.new_diagnostic_by_code(0, abs_config, root.pos, root.end - root.pos,
-			5092, base_name)
-		if root.kind == .array_kind && root.elements.len > 0
-			&& root.elements[0].kind == .object_kind {
-			root = root.elements[0]
-		} else {
-			root = JsonValue{
-				kind: .object_kind
-			}
-		}
-	}
-
-	mut resolution_stack := []string{cap: 4}
-	mut compiler_opts, mut type_acq, mut watch_opts, mut raw, mut extended_files, cfg_errors := parse_config_recursive(root, abs_config, base_path, host, current_dir, mut resolution_stack, ext_cache)
-	errors << cfg_errors
-
-	if existing := existing_options {
-		merge_compiler_options(mut compiler_opts, &existing, JsonValue{})
-	}
-	handle_config_dir_substitution(mut compiler_opts, base_path)
-	compiler_opts.config_file_path = fs.normalize_slashes(abs_config)
-
-	// Enforce composite: true => declaration: true and incremental: true
-	enforce_and_validate_compiler_options_with_raw(mut compiler_opts, abs_config, raw, mut
-		errors)
-
-	// Extract files, include, exclude, references, compileOnSave
-	mut compile_on_save := false
-	if cos := raw.get('compileOnSave') {
-		if cos.kind == .bool_kind {
-			compile_on_save = cos.bool_val
-		}
-	}
-
-	mut specs := ConfigFileSpecs{}
+@[noinline]
+fn parse_tsconfig_files_and_refs(raw JsonValue, abs_config string, base_path string, mut specs ConfigFileSpecs, mut errors []diag.Diagnostic) ([]string, []ProjectReference) {
 	mut raw_files := []string{}
 	if fval := raw.get('files') {
 		if fval.kind == .array_kind {
@@ -1595,7 +1547,11 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if specs.has_files && raw_files.len == 0 && refs.len == 0 && !raw.has('extends') {
 		errors << diag.new_diagnostic_by_code(0, abs_config, 0, 0, 18002, abs_config)
 	}
+	return raw_files, refs
+}
 
+@[noinline]
+fn parse_tsconfig_include_exclude_specs(raw JsonValue, compiler_opts &CompilerOptions, abs_config string, base_path string, raw_files []string, mut specs ConfigFileSpecs, mut errors []diag.Diagnostic) ([]string, []string) {
 	mut raw_include := []string{}
 	mut raw_include_elems := []JsonValue{}
 	if ival := raw.get('include') {
@@ -1673,7 +1629,6 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 		specs.is_default_include_spec = true
 	}
 
-	// Validate include/exclude specs and substitute ${configDir}
 	if specs.has_include {
 		valid_inc := validate_spec_entries(raw_include_elems, true, abs_config, mut errors)
 		specs.validated_include_specs = substitute_config_dir_array(valid_inc, base_path)
@@ -1685,26 +1640,94 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 	if specs.has_files {
 		specs.validated_files_spec = substitute_config_dir_array(raw_files, base_path)
 	}
+	return raw_include, raw_exclude
+}
+
+@[noinline]
+fn report_tsconfig_no_inputs_cold(raw_include []string, raw_exclude []string, abs_config string, mut errors []diag.Diagnostic) {
+	inc_str := JsonValue{
+		kind:     .array_kind
+		elements: raw_include.map(JsonValue{
+			kind:    .string_kind
+			str_val: it
+		})
+	}.stringify()
+	exc_str := JsonValue{
+		kind:     .array_kind
+		elements: raw_exclude.map(JsonValue{
+			kind:    .string_kind
+			str_val: it
+		})
+	}.stringify()
+	errors << diag.new_diagnostic_by_code(0, abs_config, 0, 0, 18003, abs_config, inc_str,
+		exc_str)
+}
+
+pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache) ParsedCommandLine {
+	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
+	base_path := fs.get_directory_path(abs_config)
+	parsed := parse_jsonc(json_text, JsonParseOptions{
+		allow_comments:        true
+		allow_trailing_commas: true
+		allow_duplicate_keys:  true
+		file_name:             abs_config
+	})
+	mut errors := parsed.diagnostics.clone()
+	mut root := parsed.root
+	if root.kind == .not_present {
+		root = JsonValue{
+			kind: .object_kind
+		}
+	} else if root.kind != .object_kind {
+		base_name := if fs.get_base_file_name(abs_config) == 'jsconfig.json' {
+			'jsconfig.json'
+		} else {
+			'tsconfig.json'
+		}
+		errors << diag.new_diagnostic_by_code(0, abs_config, root.pos, root.end - root.pos,
+			5092, base_name)
+		if root.kind == .array_kind && root.elements.len > 0
+			&& root.elements[0].kind == .object_kind {
+			root = root.elements[0]
+		} else {
+			root = JsonValue{
+				kind: .object_kind
+			}
+		}
+	}
+
+	mut resolution_stack := []string{cap: 4}
+	mut compiler_opts, mut type_acq, mut watch_opts, mut raw, mut extended_files, cfg_errors := parse_config_recursive(root, abs_config, base_path, host, current_dir, mut resolution_stack, ext_cache)
+	errors << cfg_errors
+
+	if existing := existing_options {
+		merge_compiler_options(mut compiler_opts, &existing, JsonValue{})
+	}
+	handle_config_dir_substitution(mut compiler_opts, base_path)
+	compiler_opts.config_file_path = fs.normalize_slashes(abs_config)
+
+	// Enforce composite: true => declaration: true and incremental: true
+	enforce_and_validate_compiler_options_with_raw(mut compiler_opts, abs_config, raw, mut
+		errors)
+
+	// Extract files, include, exclude, references, compileOnSave
+	mut compile_on_save := false
+	if cos := raw.get('compileOnSave') {
+		if cos.kind == .bool_kind {
+			compile_on_save = cos.bool_val
+		}
+	}
+
+	mut specs := ConfigFileSpecs{}
+	raw_files, refs := parse_tsconfig_files_and_refs(raw, abs_config, base_path, mut specs, mut
+		errors)
+	raw_include, raw_exclude := parse_tsconfig_include_exclude_specs(raw, &compiler_opts,
+		abs_config, base_path, raw_files, mut specs, mut errors)
 
 	file_names, literal_len := get_file_names_from_config_specs(&specs, base_path, &compiler_opts,
 		host)
 	if file_names.len == 0 && !specs.has_files && refs.len == 0 {
-		inc_str := JsonValue{
-			kind:     .array_kind
-			elements: raw_include.map(JsonValue{
-				kind:    .string_kind
-				str_val: it
-			})
-		}.stringify()
-		exc_str := JsonValue{
-			kind:     .array_kind
-			elements: raw_exclude.map(JsonValue{
-				kind:    .string_kind
-				str_val: it
-			})
-		}.stringify()
-		errors << diag.new_diagnostic_by_code(0, abs_config, 0, 0, 18003, abs_config,
-			inc_str, exc_str)
+		report_tsconfig_no_inputs_cold(raw_include, raw_exclude, abs_config, mut errors)
 	}
 
 	cmp_opts := fs.ComparePathsOptions{
@@ -1753,6 +1776,7 @@ fn default_type_acquisition_for_config(config_file_name string) TypeAcquisition 
 	return TypeAcquisition{}
 }
 
+@[noinline]
 fn parse_config_recursive(root JsonValue, config_file_name string, base_path string, host fs.VFS, current_dir string, mut resolution_stack []string, ext_cache ?&ExtendedConfigCache) (CompilerOptions, TypeAcquisition, WatchOptions, JsonValue, []string, []diag.Diagnostic) {
 	norm_base := fs.normalize_slashes(base_path)
 	canon_path := fs.to_path(config_file_name, current_dir, host.use_case_sensitive_file_names())
@@ -2338,6 +2362,7 @@ fn find_paths_sub_span(prop ?JsonProperty, sub_idx int) (i32, i32) {
 	return 0, 0
 }
 
+@[noinline]
 fn enforce_and_validate_compiler_options_with_raw(mut opts CompilerOptions, config_file_name string, raw JsonValue, mut errors []diag.Diagnostic) {
 	if opts.composite.is_true() {
 		if opts.declaration.is_false() {
@@ -2546,6 +2571,7 @@ fn substitute_config_dir_array(list []string, base_path string) []string {
 	return out
 }
 
+@[noinline]
 fn handle_config_dir_substitution(mut opts CompilerOptions, base_path string) {
 	if p := opts.paths {
 		mut new_p := OrderedPaths{}
@@ -2592,6 +2618,7 @@ fn handle_config_dir_substitution(mut opts CompilerOptions, base_path string) {
 	}
 }
 
+@[noinline]
 fn validate_spec_entries(entries []JsonValue, disallow_trailing_recursion bool, config_file_name string, mut errors []diag.Diagnostic) []string {
 	mut out := []string{cap: entries.len}
 	for entry in entries {
@@ -2773,6 +2800,7 @@ fn classify_ts_js_ext(file string) (int, int) {
 	return -1, 0
 }
 
+@[noinline]
 fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string, opts &CompilerOptions, host fs.VFS) ([]string, int) {
 	base_path := fs.normalize_path(base_path_in)
 	case_sensitive := host.use_case_sensitive_file_names()
@@ -2916,6 +2944,7 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 	return result, n_literals
 }
 
+@[noinline]
 pub fn get_wildcard_directories(include []string, exclude []string, cmp_opts fs.ComparePathsOptions) map[string]bool {
 	mut dirs := map[string]bool{}
 	if include.len == 0 {
