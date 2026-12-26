@@ -928,7 +928,7 @@ fn count_single_file_merge(bf &binder.BoundFile) FileMergeCounts {
 @[direct_array_access]
 fn (mut env ProgramEnv) count_file_merge_worker(counts &FileMergeCounts) {
 	n := env.bound_files.len
-	batch := if n < 512 { 16 } else { 32 }
+	batch := if n < 2048 { 8 } else { 16 }
 	for {
 		old_f := stdatomic.fetch_add_u64(&env.next_merge_cnt, u64(batch))
 		if int(old_f) >= n {
@@ -1106,8 +1106,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 	}
 	// Pass 1: allocate any remaining symbols if needed, populate members/exports if fallback,
 	// and merge top-level script globals + ambient modules.
+	mut aug_file_indices := []int{}
 	for f_idx in 0 .. n_files {
 		bf := env.bound_files[f_idx]
+		if bf.module_augmentations.len > 0 {
+			aug_file_indices << f_idx
+		}
 		sf := env.files[f_idx]
 		fid := sf.file_id
 		if !did_parallel_sym_merge {
@@ -1341,7 +1345,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 	}
 
 	// Pass 2: Merge module augmentations (`declare module "x" { ... }` inside external modules)
-	for f_idx in 0 .. env.bound_files.len {
+	for f_idx in aug_file_indices {
 		bf := env.bound_files[f_idx]
 		sf := env.files[f_idx]
 		for aug_node in bf.module_augmentations {
@@ -1383,6 +1387,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 	}
 	seen_global_nodes.free()
 	env.last_edge_map.free()
+	unsafe {
+		aug_file_indices.free()
+	}
 }
 
 @[direct_array_access]
@@ -1728,13 +1735,7 @@ fn emit_parallel_table_edges(bf &binder.BoundFile, tbl &binder.SymbolTableData, 
 @[direct_array_access]
 fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_start &u32, file_m_start &int, file_e_start &int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
-	batch := if n < 512 {
-		8
-	} else if n >= 4096 {
-		128
-	} else {
-		32
-	}
+	batch := if n < 2048 { 4 } else { 8 }
 	child_dir := env.child_edges.dir_ptr
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 	mut edge_cur := EdgePageCursor{
