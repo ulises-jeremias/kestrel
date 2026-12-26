@@ -288,10 +288,15 @@ mut:
 
 struct AtomSlotTable {
 mut:
-	slots &u64 = unsafe { nil } // packed (u64(hash) << 32) | u64(atom_id), 0 = empty
-	mask  u32
-	cap   int
-	grow  int
+	mask u32
+	cap  u32
+	grow u32
+	pad  u32
+}
+
+@[inline]
+fn (t &AtomSlotTable) slots_ptr() &u64 {
+	return unsafe { &u64(&u8(t) + 16) }
 }
 
 struct AtomShardCold {
@@ -424,7 +429,7 @@ pub fn (t &AtomTable) preseeded_atom_count() int {
 
 @[inline]
 fn meta_seg_coords(local_idx u32) (int, int) {
-	if local_idx < 64 {
+	if _unlikely_(local_idx < 64) {
 		return 0, int(local_idx)
 	}
 	msb := bits.len_32(local_idx) - 1
@@ -432,17 +437,15 @@ fn meta_seg_coords(local_idx u32) (int, int) {
 }
 
 fn new_atom_slot_table(cap int) &AtomSlotTable {
-	hdr_bytes := uint((int(sizeof(AtomSlotTable)) + 31) & ~31)
-	total_bytes := hdr_bytes + uint(cap) * uint(sizeof(u64))
+	total_bytes := uint(16) + uint(cap) * uint(sizeof(u64))
 	raw := alloc_noscan_raw(total_bytes)
 	unsafe {
 		C.memset(raw, 0, total_bytes)
 	}
 	mut tbl := unsafe { &AtomSlotTable(raw) }
-	tbl.slots = unsafe { &u64(&u8(raw) + hdr_bytes) }
 	tbl.mask = u32(cap - 1)
-	tbl.cap = cap
-	tbl.grow = (cap * 5) >> 3
+	tbl.cap = u32(cap)
+	tbl.grow = u32((cap * 5) >> 3)
 	return tbl
 }
 
@@ -608,13 +611,15 @@ fn mem_eq_ptr(a &u8, b &u8, len int) bool {
 
 @[direct_array_access; inline; noescape: 'ptr'; nonnull: 'ptr']
 fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, ptr &u8, len int, hash u32) AtomId {
-	mut idx := (hash ^ (hash >> 16)) & tbl.mask
+	slots := tbl.slots_ptr()
+	mask := tbl.mask
+	mut idx := (hash ^ (hash >> 16)) & mask
 	for {
-		slot := stdatomic.load_u64(unsafe { &tbl.slots[idx] })
+		slot := stdatomic.load_u64(unsafe { &slots[idx] })
 		if slot == 0 {
 			return empty_atom_id
 		}
-		if u32(slot >> 32) == hash {
+		if _likely_(u32(slot >> 32) == hash) {
 			aid := AtomId(u32(slot))
 			if aid <= preseeded_count {
 				wk := well_known_atom_texts[aid]
@@ -625,12 +630,12 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, pt
 				local_idx := aid >> atom_shard_bits
 				seg, off := meta_seg_coords(local_idx)
 				meta := unsafe { s.meta_segs[seg][off] }
-				if int(meta.len) == len && mem_eq_ptr(meta.ptr, ptr, len) {
+				if _likely_(int(meta.len) == len && mem_eq_ptr(meta.ptr, ptr, len)) {
 					return aid
 				}
 			}
 		}
-		idx = (idx + 1) & tbl.mask
+		idx = (idx + 1) & mask
 	}
 	return empty_atom_id
 }
@@ -638,22 +643,24 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, pt
 fn (mut s AtomShard) rehash() {
 	mut c := s.cold
 	old_tbl := c.slot_tables[c.slot_gen]
-	new_cap := old_tbl.cap * 2
+	new_cap := int(old_tbl.cap) * 2
 	next_gen := c.slot_gen + 1
 	if next_gen >= atom_max_slot_gens {
 		panic('AtomShard exceeded maximum slot table generation count')
 	}
 	mut new_tbl := new_atom_slot_table(new_cap)
-	for i in 0 .. old_tbl.cap {
-		slot := stdatomic.load_u64(unsafe { &old_tbl.slots[i] })
+	old_slots := old_tbl.slots_ptr()
+	new_slots := new_tbl.slots_ptr()
+	for i in 0 .. int(old_tbl.cap) {
+		slot := stdatomic.load_u64(unsafe { &old_slots[i] })
 		if slot != 0 {
 			h := u32(slot >> 32)
 			mut idx := (h ^ (h >> 16)) & new_tbl.mask
-			for unsafe { new_tbl.slots[idx] } != 0 {
+			for unsafe { new_slots[idx] } != 0 {
 				idx = (idx + 1) & new_tbl.mask
 			}
 			unsafe {
-				new_tbl.slots[idx] = slot
+				new_slots[idx] = slot
 			}
 		}
 	}
@@ -668,7 +675,7 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 	s.ensure_meta_lazy(base_local)
 	mut c := s.cold
 	mut cur_tbl := c.slot_tables[c.slot_gen]
-	if _unlikely_(c.count >= cur_tbl.grow) {
+	if _unlikely_(c.count >= int(cur_tbl.grow)) {
 		s.rehash()
 		cur_tbl = c.slot_tables[c.slot_gen]
 	}
@@ -725,11 +732,12 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 
 	aid := make_atom_id(shard_idx, local_idx)
 	packed := (u64(hash) << 32) | u64(aid)
+	cur_slots := cur_tbl.slots_ptr()
 	mut idx := (hash ^ (hash >> 16)) & cur_tbl.mask
-	for stdatomic.load_u64(unsafe { &cur_tbl.slots[idx] }) != 0 {
+	for stdatomic.load_u64(unsafe { &cur_slots[idx] }) != 0 {
 		idx = (idx + 1) & cur_tbl.mask
 	}
-	stdatomic.store_u64(unsafe { &cur_tbl.slots[idx] }, packed)
+	stdatomic.store_u64(unsafe { &cur_slots[idx] }, packed)
 	c.count++
 	stdatomic.add_u64(&s.published_count, 1)
 	return aid
@@ -759,15 +767,16 @@ pub fn (mut t AtomTable) preseed_well_known_atoms() bool {
 		sh.mu.lock()
 		mut tbl := sh.ensure_slot_table(atom_preseed_base_local)
 		mut c := sh.cold
-		if c.count >= tbl.grow {
+		if c.count >= int(tbl.grow) {
 			sh.rehash()
 			tbl = c.slot_tables[c.slot_gen]
 		}
+		slots := tbl.slots_ptr()
 		mut idx := (h ^ (h >> 16)) & tbl.mask
-		for stdatomic.load_u64(unsafe { &tbl.slots[idx] }) != 0 {
+		for stdatomic.load_u64(unsafe { &slots[idx] }) != 0 {
 			idx = (idx + 1) & tbl.mask
 		}
-		stdatomic.store_u64(unsafe { &tbl.slots[idx] }, (u64(h) << 32) | u64(i))
+		stdatomic.store_u64(unsafe { &slots[idx] }, (u64(h) << 32) | u64(i))
 		c.count++
 		sh.mu.unlock()
 	}

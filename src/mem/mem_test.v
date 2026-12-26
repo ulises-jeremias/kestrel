@@ -1394,3 +1394,26 @@ fn test_wave34_atom_shard_cold_hash_unroll_and_flatmap_u32_lazy() {
 	}
 	assert atoms.count() >= 2564
 }
+
+fn test_wave36_atom_slot_table_16b_header_and_rehash() {
+	mut atoms := new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+	assert sizeof(AtomSlotTable) == 16
+	mut ids := []AtomId{cap: 6000}
+	for i in 0 .. 6000 {
+		s := 'w36_id_${i}_alpha'
+		id := atoms.intern(s)
+		ids << id
+		assert atoms.intern_ptr(unsafe { &u8(s.str) }, s.len) == id
+	}
+	for i, id in ids {
+		s := 'w36_id_${i}_alpha'
+		assert atoms.text_view(id) == s
+		assert atoms.equals_str(id, s)
+	}
+	unsafe {
+		ids.free()
+	}
+}
