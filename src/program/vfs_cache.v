@@ -1205,119 +1205,6 @@ pub fn (c &ShardedDirCache) directory_exists(path string) bool {
 
 // read_file reads the UTF-8 decoded contents of `path` from the underlying VFS.
 pub fn (c &ShardedDirCache) read_file(path string) ?string {
-	$if linux && !freestanding && !syscalls {
-		if c.is_os_fs && path.len > 0 && !path.starts_with('/proc/') && !path.starts_with('/sys/') {
-			fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
-			if fd < 0 {
-				return none
-			}
-			mut sbuf := [4096]u8{}
-			sptr := unsafe { &u8(sbuf) }
-			mut total := 0
-			for total < 4096 {
-				n := unsafe { C.read(fd, sptr + total, 4096 - total) }
-				if n < 0 {
-					if C.errno == C.EINTR {
-						continue
-					}
-					unsafe {
-						C.close(fd)
-					}
-					return none
-				}
-				if n == 0 {
-					unsafe {
-						C.close(fd)
-					}
-					return decode_scratch_bytes_exact(sptr, total)
-				}
-				total += int(n)
-				if total < 4096 {
-					unsafe {
-						C.close(fd)
-					}
-					return decode_scratch_bytes_exact(sptr, total)
-				}
-			}
-			mut st := C.stat{}
-			if unsafe { C.fstat(fd, &st) } != 0 {
-				unsafe {
-					C.close(fd)
-				}
-				return none
-			}
-			mode := st.st_mode & os.s_ifmt
-			if mode == os.s_ifdir {
-				unsafe {
-					C.close(fd)
-				}
-				return none
-			}
-			if mode != os.s_ifreg || st.st_size > 0x7fff_fffe {
-				unsafe {
-					C.close(fd)
-				}
-				return c.base.read_file(path)
-			}
-			sz := int(st.st_size)
-			if sz <= total {
-				unsafe {
-					C.close(fd)
-				}
-				return decode_scratch_bytes_exact(sptr, total)
-			}
-			mut buf := unsafe { malloc_noscan(sz + 1) }
-			if isnil(buf) {
-				unsafe {
-					C.close(fd)
-				}
-				return none
-			}
-			unsafe {
-				vmemcpy(buf, sptr, total)
-			}
-			for total < sz {
-				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
-				if n < 0 {
-					if C.errno == C.EINTR {
-						continue
-					}
-					unsafe {
-						C.close(fd)
-						free(buf)
-					}
-					return none
-				}
-				if n == 0 {
-					break
-				}
-				total += int(n)
-			}
-			unsafe {
-				C.close(fd)
-			}
-			if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
-				unsafe {
-					vmemmove(buf, buf + 3, total - 3)
-					buf[total - 3] = 0
-					return tos(buf, total - 3)
-				}
-			}
-			if _unlikely_(total >= 2 && unsafe {
-				(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
-			}) {
-				out := decode_utf16_bytes(unsafe { &u8(buf) }, total)
-				unsafe {
-					free(buf)
-				}
-				return out
-			}
-			unsafe {
-				buf[total] = 0
-				return tos(buf, total)
-			}
-		}
-	}
 	return c.base.read_file(path)
 }
 
@@ -1390,6 +1277,22 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	} else {
 		mut ex := c.shards[si].ensure_extra()
 		ex.entries_[norm] = res
+		if c.is_os_fs && norm != '' && !needs_path_norm(norm)
+			&& c.shards[si].dirs_scanned.get(norm) == 0 {
+			for fn_name in res.files {
+				if fn_name.len > 0 {
+					c.shards[si].kind_.set_joined(norm, fn_name.str, fn_name.len,
+						vfs_kind_file)
+				}
+			}
+			for dn_name in res.directories {
+				if dn_name.len > 0 {
+					c.shards[si].kind_.set_joined(norm, dn_name.str, dn_name.len,
+						vfs_kind_dir)
+				}
+			}
+			c.shards[si].dirs_scanned.set(norm, 1)
+		}
 	}
 	c.shards[si].mu.unlock()
 	return res

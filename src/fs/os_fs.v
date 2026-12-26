@@ -5,9 +5,68 @@ import sync
 import sync.stdatomic
 
 $if linux && !freestanding && !syscalls {
+	#include <pthread.h>
 	#include <sys/syscall.h>
 
 	fn C.syscall(number i64, args ...voidptr) i64
+	fn C.pthread_key_create(key &C.pthread_key_t, dtor voidptr) i32
+	fn C.pthread_getspecific(key C.pthread_key_t) voidptr
+	fn C.pthread_setspecific(key C.pthread_key_t, val voidptr) i32
+}
+
+$if linux && !freestanding && !syscalls {
+	struct OsReadTlsState {
+	mut:
+		init_state u32
+		key        C.pthread_key_t
+	}
+
+	const g_os_read_tls = &OsReadTlsState{}
+
+	fn os_read_tls_dtor(ptr voidptr) {
+		if !isnil(ptr) {
+			unsafe {
+				C.free(ptr)
+			}
+		}
+	}
+
+	@[inline]
+	fn get_os_read_tls_scratch() &u8 {
+		mut st := unsafe { g_os_read_tls }
+		for {
+			cur := stdatomic.load_u32(&st.init_state)
+			if cur == 2 {
+				break
+			}
+			if cur == 0 && stdatomic.compare_and_swap_u32(&st.init_state, 0, 1) {
+				rc := unsafe { C.pthread_key_create(&st.key, voidptr(os_read_tls_dtor)) }
+				stdatomic.store_u32(&st.init_state, if rc == 0 { u32(2) } else { u32(3) })
+				if rc != 0 {
+					return unsafe { nil }
+				}
+				break
+			}
+			if cur == 3 {
+				return unsafe { nil }
+			}
+		}
+		ptr := unsafe { C.pthread_getspecific(st.key) }
+		if !isnil(ptr) {
+			return unsafe { &u8(ptr) }
+		}
+		buf := unsafe { C.malloc(65536) }
+		if isnil(buf) {
+			return unsafe { nil }
+		}
+		if unsafe { C.pthread_setspecific(st.key, buf) } != 0 {
+			unsafe {
+				C.free(buf)
+			}
+			return unsafe { nil }
+		}
+		return unsafe { &u8(buf) }
+	}
 }
 
 fn detect_case_sensitivity() bool {
@@ -137,6 +196,106 @@ pub fn (f &OsFS) read_file(path string) ?string {
 			fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
 			if fd < 0 {
 				return none
+			}
+			tls_ptr := get_os_read_tls_scratch()
+			if !isnil(tls_ptr) {
+				mut total := 0
+				for total < 65536 {
+					n := unsafe { C.read(fd, tls_ptr + total, 65536 - total) }
+					if n < 0 {
+						if C.errno == C.EINTR {
+							continue
+						}
+						unsafe {
+							C.close(fd)
+						}
+						return none
+					}
+					if n == 0 {
+						unsafe {
+							C.close(fd)
+						}
+						return decode_os_scratch_bytes(tls_ptr, total)
+					}
+					total += int(n)
+					if total < 65536 {
+						unsafe {
+							C.close(fd)
+						}
+						return decode_os_scratch_bytes(tls_ptr, total)
+					}
+				}
+				mut st := C.stat{}
+				if unsafe { C.fstat(fd, &st) } != 0 {
+					unsafe {
+						C.close(fd)
+					}
+					return none
+				}
+				if (st.st_mode & os.s_ifmt) != os.s_ifreg {
+					unsafe {
+						C.close(fd)
+					}
+					return none
+				}
+				sz := int(st.st_size)
+				if sz <= total {
+					unsafe {
+						C.close(fd)
+					}
+					return decode_os_scratch_bytes(tls_ptr, total)
+				}
+				mut buf := unsafe { malloc_noscan(sz + 1) }
+				if isnil(buf) {
+					unsafe {
+						C.close(fd)
+					}
+					return none
+				}
+				unsafe {
+					vmemcpy(buf, tls_ptr, total)
+				}
+				for total < sz {
+					n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+					if n < 0 {
+						if C.errno == C.EINTR {
+							continue
+						}
+						unsafe {
+							C.close(fd)
+							free(buf)
+						}
+						return none
+					}
+					if n == 0 {
+						break
+					}
+					total += int(n)
+				}
+				unsafe {
+					C.close(fd)
+				}
+				if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+					unsafe {
+						vmemmove(buf, buf + 3, total - 3)
+						buf[total - 3] = 0
+						return tos(buf, total - 3)
+					}
+				}
+				if total >= 2 && unsafe {
+					(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+				} {
+					raw := unsafe { tos(buf, total) }
+					decoded := decode_utf16_source_bytes(raw)
+					unsafe {
+						free(buf)
+					}
+					return decoded
+				}
+				unsafe {
+					buf[total] = 0
+					return tos(buf, total)
+				}
 			}
 			mut sbuf := [4096]u8{}
 			sptr := unsafe { &u8(sbuf) }

@@ -1176,7 +1176,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 		if trace_res && r.traces.len > 0 {
 			for tl in r.traces {
-				prog.trace_lines << tl
+				prog.trace_lines << tl.clone()
 			}
 		}
 		if r.content_hash != '' {
@@ -2431,8 +2431,13 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		is_js := fs.has_js_file_extension(sf.file_name)
 		is_ext_mod := sf.external_module_indicator != mem.nil_node_id
 		if is_js || (!sf.is_declaration_file && (opts.get_isolated_modules() || is_ext_mod)) {
-			resolved_tslib, _ := eff_res.resolve_module_name('tslib', sf.file_name, res_mode,
-				none)
+			resolved_tslib, tslib_traces := eff_res.resolve_module_name('tslib', sf.file_name,
+				res_mode, none)
+			if trace_res {
+				for te in tslib_traces {
+					res.traces << te.format()
+				}
+			}
 			if resolved_tslib.is_resolved() {
 				target_abs := if needs_path_norm(resolved_tslib.resolved_file_name) {
 					fs.normalize_path(resolved_tslib.resolved_file_name)
@@ -2473,7 +2478,13 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 
 	// Synthetic JSX runtime import (react/jsx-runtime, @emotion/react/jsx-runtime, etc.)
 	if jsx_spec != '' {
-		resolved_jsx, _ := eff_res.resolve_module_name(jsx_spec, sf.file_name, res_mode, none)
+		resolved_jsx, jsx_traces := eff_res.resolve_module_name(jsx_spec, sf.file_name,
+			res_mode, none)
+		if trace_res {
+			for te in jsx_traces {
+				res.traces << te.format()
+			}
+		}
 		if resolved_jsx.is_resolved() {
 			target_abs := if needs_path_norm(resolved_jsx.resolved_file_name) {
 				fs.normalize_path(resolved_jsx.resolved_file_name)
@@ -2778,6 +2789,8 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult, drop_lines bool) {
 				sf.ambient_module_names = []string{}
 			}
 		}
+	} else if !sf.frozen {
+		sf.freeze()
 	}
 	bf.free_unmanaged()
 	unsafe {
@@ -3175,10 +3188,10 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	tp0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 	sk := fast_script_kind_from_file_name(job.file_name)
 	mut sf_ptr := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
-	parser.parse_source_file_into_with_cache(mut sf_ptr, ast.SourceFileParseOptions{
+	parser.parse_source_file_into_with_cache_ex(mut sf_ptr, ast.SourceFileParseOptions{
 		file_name: job.file_name
 		path:      job.canon_path
-	}, text, sk, atoms, mut worker_nc, cancel)
+	}, text, sk, atoms, mut worker_nc, cancel, !drop_no_check || job.is_lib)
 	tp1 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 
 	mut bf_ptr := unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }

@@ -1702,3 +1702,71 @@ fn test_wave37_no_check_drops_line_starts_and_preserves_line_count() {
 	diags := prog.check_and_emit(false)
 	assert diags.len == 0
 }
+
+fn test_wave38_trace_resolution_strings_valid_under_no_gc() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w38_trace_${os.getpid()}')
+	pkg_dir := os.join_path(tmp, 'node_modules', '@types', 'react')
+	os.mkdir_all(pkg_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(os.join_path(pkg_dir, 'package.json'), '{"name":"@types/react","version":"0.0.1","main":"","types":"index.d.ts"}\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(pkg_dir, 'index.d.ts'), 'declare namespace JSX { interface IntrinsicElements { [x: string]: any; } }\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(pkg_dir, 'jsx-runtime.d.ts'), 'import "./";\n') or { panic(err) }
+	app_path := fs.combine_paths(tmp, 'file.tsx')
+	os.write_file(app_path, 'export const a = <div></div>;\n') or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [app_path]
+		options:     tsmod.CompilerOptions{
+			target:           .es2015
+			module:           .nodenext
+			jsx:              .react_jsx
+			trace_resolution: .ts_true
+			no_lib:           .ts_true
+			no_emit:          .ts_true
+			skip_lib_check:   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.trace_lines.len > 0
+	joined := prog.trace_lines.join('\n')
+	assert joined.contains("Resolving module 'react/jsx-runtime'")
+	assert joined.contains("Resolving module './'")
+	for tl in prog.trace_lines {
+		assert tl.len > 0
+		assert !tl.contains('\x00')
+	}
+}
+
+fn test_wave38_sharded_get_accessible_entries_populates_kind_cache() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w38_vfs_${os.getpid()}')
+	sub := os.join_path(tmp, 'sub')
+	os.mkdir_all(sub) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	f1 := os.join_path(tmp, 'a.ts')
+	os.write_file(f1, 'export const x = 1;\n') or { panic(err) }
+
+	mut osfs := fs.new_os_fs()
+	mut sc := new_sharded_dir_cache(osfs)
+	defer {
+		sc.free()
+	}
+	entries := sc.get_accessible_entries(tmp)
+	assert 'a.ts' in entries.files
+	assert 'sub' in entries.directories
+	si := vfs_shard_idx(tmp)
+	assert sc.shards[si].dirs_scanned.get(tmp) == 1
+	assert sc.file_exists(f1)
+	assert sc.directory_exists(sub)
+	assert !sc.file_exists(os.join_path(tmp, 'missing.ts'))
+}

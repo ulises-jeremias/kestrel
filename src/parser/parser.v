@@ -316,6 +316,13 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 
 // parse_source_file_into_with_cache parses source_text using a caller-owned reusable NameCache.
 pub fn parse_source_file_into_with_cache(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, mut nc mem.NameCache, cancel &mem.CancelToken) {
+	parse_source_file_into_with_cache_ex(mut out, opts, source_text, script_kind, atoms, mut
+		nc, cancel, true)
+}
+
+// parse_source_file_into_with_cache_ex parses source_text using a caller-owned NameCache,
+// optionally skipping post-parse `freeze()` when the caller immediately drops the AST slabs.
+pub fn parse_source_file_into_with_cache_ex(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, mut nc mem.NameCache, cancel &mem.CancelToken, freeze_tree bool) {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { atoms }
 	variant := if script_kind == .js || script_kind == .jsx || script_kind == .tsx
 		|| script_kind == .json {
@@ -397,7 +404,22 @@ pub fn parse_source_file_into_with_cache(mut out ast.SourceFileData, opts ast.So
 			p.not_type_arguments.slots.free()
 		}
 	}
-	out.freeze()
+	if freeze_tree {
+		if out.line_starts.cap > out.line_starts.len + 64 {
+			mut trimmed := []i32{len: out.line_starts.len}
+			unsafe {
+				mut old_ls := out.line_starts
+				C.memcpy(trimmed.data, old_ls.data, uint(old_ls.len) * sizeof(i32))
+				old_ls.free()
+			}
+			out.line_starts = trimmed
+			out.line_map = diag.LineMap{
+				line_starts: trimmed
+				is_ascii:    out.line_map.is_ascii
+			}
+		}
+		out.freeze()
+	}
 }
 
 @[direct_array_access; inline]
