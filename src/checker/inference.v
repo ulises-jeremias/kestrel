@@ -1176,6 +1176,34 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 					}
 					return
 				}
+				if s_tp_n > 0 && s_other_n > 0 && !contravariant {
+					mut has_matching_constrained_tp := false
+					for ti_k in 0 .. s_tp_n {
+						tp_con := c.get_constraint_of_type_parameter(s_tps[ti_k])
+						if tp_con != mem.nil_type_id
+							&& (c.store.flags(tp_con) & (tf_any | tf_unknown)) == 0
+							&& c.is_type_assignable_to(source, tp_con) {
+							has_matching_constrained_tp = true
+							break
+						}
+					}
+					if has_matching_constrained_tp {
+						mut all_non_callable_other := true
+						for oi in 0 .. s_other_n {
+							if c.is_callable_param_type(s_others[oi]) {
+								all_non_callable_other = false
+								break
+							}
+						}
+						if all_non_callable_other {
+							for ti_k in 0 .. s_tp_n {
+								c.infer_types(mut ctx, source, s_tps[ti_k], contravariant,
+									depth + 1)
+							}
+							return
+						}
+					}
+				}
 			}
 			for ti in 0 .. td.scalar1 {
 				tm := c.store.type_list_at(td.scalar0 + ti)
@@ -1326,6 +1354,38 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 					matched_struct.free()
 				}
 				return
+			}
+			if tp_targets.len > 0 && other_targets.len > 0 && !contravariant {
+				mut has_matching_constrained_tp := false
+				for tp in tp_targets {
+					tp_con := c.get_constraint_of_type_parameter(tp)
+					if tp_con != mem.nil_type_id
+						&& (c.store.flags(tp_con) & (tf_any | tf_unknown)) == 0
+						&& c.is_type_assignable_to(source, tp_con) {
+						has_matching_constrained_tp = true
+						break
+					}
+				}
+				if has_matching_constrained_tp {
+					mut all_non_callable_other := true
+					for om in other_targets {
+						if c.is_callable_param_type(om) {
+							all_non_callable_other = false
+							break
+						}
+					}
+					if all_non_callable_other {
+						for tp in tp_targets {
+							c.infer_types(mut ctx, source, tp, contravariant, depth + 1)
+						}
+						unsafe {
+							tp_targets.free()
+							other_targets.free()
+							matched_struct.free()
+						}
+						return
+					}
+				}
 			}
 			unsafe {
 				matched_struct.free()
@@ -2970,8 +3030,7 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 				continue
 			}
 			mut skip_pre := c.is_context_sensitive_for_call_cache(arg)
-				|| (sigs.len <= 12
-					&& c.sf.kind(arg) in [.object_literal_expression, .array_literal_expression])
+				|| c.sf.kind(arg) in [.object_literal_expression, .array_literal_expression]
 			if !skip_pre && c.sf.kind(arg) == .call_expression {
 				for sid in sigs {
 					sd := c.store.get_sig(sid)
