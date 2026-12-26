@@ -1118,13 +1118,13 @@ pub mut:
 	package_json_cache &PackageJsonCache
 mut:
 	use_local_fs_cache  bool
-	mod_shards          [resolver_cache_shards]ModuleCacheShard
-	nonrel_shards       [resolver_cache_shards]NonRelCacheShard
-	type_shards         [resolver_cache_shards]TypeRefCacheShard
-	fs_shards           [resolver_cache_shards]FsCacheShard
-	dir_listing_shards  [dir_listing_shards]DirListingShard
-	pkg_scope_shards    [resolver_cache_shards]PkgScopeShard
-	nm_chain_shards     [resolver_cache_shards]NmChainShard
+	mod_shards          []ModuleCacheShard
+	nonrel_shards       []NonRelCacheShard
+	type_shards         []TypeRefCacheShard
+	fs_shards           []FsCacheShard
+	dir_listing_shards  []DirListingShard
+	pkg_scope_shards    []PkgScopeShard
+	nm_chain_shards     []NmChainShard
 	pkg_load_mu         [256]sync.Mutex
 	paths_once_mu       sync.Mutex
 	paths_parsed        bool
@@ -1137,10 +1137,34 @@ pub fn new_module_resolver(vfs_in fs.VFS, current_dir string, options CompilerOp
 		new_package_json_cache(current_dir, vfs_in.use_case_sensitive_file_names()))
 }
 
+@[noinline]
+fn init_resolver_shards(mut r ModuleResolver, use_local bool) {
+	r.mod_shards = []ModuleCacheShard{cap: resolver_cache_shards}
+	r.nonrel_shards = []NonRelCacheShard{cap: resolver_cache_shards}
+	r.type_shards = []TypeRefCacheShard{cap: resolver_cache_shards}
+	r.fs_shards = []FsCacheShard{cap: resolver_cache_shards}
+	r.pkg_scope_shards = []PkgScopeShard{cap: resolver_cache_shards}
+	r.nm_chain_shards = []NmChainShard{cap: resolver_cache_shards}
+	for _ in 0 .. resolver_cache_shards {
+		r.mod_shards << ModuleCacheShard{}
+		r.nonrel_shards << NonRelCacheShard{}
+		r.type_shards << TypeRefCacheShard{}
+		r.fs_shards << FsCacheShard{}
+		r.pkg_scope_shards << PkgScopeShard{}
+		r.nm_chain_shards << NmChainShard{}
+	}
+	if use_local {
+		r.dir_listing_shards = []DirListingShard{cap: dir_listing_shards}
+		for _ in 0 .. dir_listing_shards {
+			r.dir_listing_shards << DirListingShard{}
+		}
+	}
+}
+
 pub fn new_module_resolver_with_options(vfs_in fs.VFS, current_dir string, options CompilerOptions, typings_location string, project_name string, extra_extensions []string, pkg_cache &PackageJsonCache) &ModuleResolver {
 	norm_dir := fs.normalize_path(current_dir)
 	use_local := (vfs_in is fs.OsFS) || (vfs_in is fs.OverlayFS)
-	return &ModuleResolver{
+	mut r := &ModuleResolver{
 		vfs:                           vfs_in
 		current_directory:             norm_dir
 		use_case_sensitive_file_names: vfs_in.use_case_sensitive_file_names()
@@ -1151,6 +1175,8 @@ pub fn new_module_resolver_with_options(vfs_in fs.VFS, current_dir string, optio
 		package_json_cache:            pkg_cache
 		use_local_fs_cache:            use_local
 	}
+	init_resolver_shards(mut r, use_local)
+	return r
 }
 
 pub fn (mut r ModuleResolver) clear_caches() {
@@ -1298,7 +1324,7 @@ pub fn (mut r ModuleResolver) clear_caches() {
 		freed_chains.free()
 		freed_nm_strs.free()
 	}
-	for i in 0 .. dir_listing_shards {
+	for i in 0 .. r.dir_listing_shards.len {
 		r.dir_listing_shards[i].mu.lock()
 		$if !gcboehm ? {
 			for k, _ in r.dir_listing_shards[i].items {
