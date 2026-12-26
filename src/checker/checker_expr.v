@@ -9113,7 +9113,6 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 				status: .fallback
 			}
 		}
-		c.resolving_lazy_props.set(cache_key, 1)
 		t_rm := c.resolve_structured_type_members(d.type0)
 		target_rm_id := c.store.get_members_id(d.type0)
 		if target_rm_id != 0 {
@@ -9125,7 +9124,6 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 				is_p := all_plain || (plain_len > 0
 					&& (*c.store.plain_bit_words.get(plain_start + u32(prop_idx >> 6)) & (u64(1) << (u32(prop_idx) & 63))) != 0)
 				if is_p {
-					c.resolving_lazy_props.delete(cache_key)
 					c.lazy_props << p
 					c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 					return LazyRawMember{
@@ -9134,6 +9132,7 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 						is_plain: true
 					}
 				}
+				c.resolving_lazy_props.set(cache_key, 1)
 				if unbox_sig && !p.has_write() && !p.is_private() && !p.is_protected()
 					&& (c.store.get(p.prop_type).object_flags & of_single_signature_type) != 0 {
 					base_sig := mem.SignatureId(c.store.get(p.prop_type).scalar0)
@@ -9151,16 +9150,51 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 						sig_id:   inst_sig
 					}
 				}
+				mapper := MapperId(d.scalar0)
+				m2 := MapperId(d.scalar1)
+				pt0 := c.instantiate_type(p.prop_type, mapper)
+				pt := if m2 != nil_mapper_id {
+					c.instantiate_type(pt0, m2)
+				} else {
+					pt0
+				}
+				p_wt := c.store.prop_write_type(p)
+				wt := if p_wt == p.prop_type {
+					pt
+				} else {
+					wt0 := c.instantiate_type(p_wt, mapper)
+					if m2 != nil_mapper_id {
+						c.instantiate_type(wt0, m2)
+					} else {
+						wt0
+					}
+				}
+				res_p := c.store.with_prop_types(p, pt, wt)
+				c.resolving_lazy_props.delete(cache_key)
+				c.lazy_props << res_p
+				c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+				return LazyRawMember{
+					status:   .found
+					prop:     res_p
+					is_plain: true
+				}
+			}
+			if t_rm.indices_len > 0
+				|| ((t_rm.call_sigs_len > 0 || t_rm.ctor_sigs_len > 0) && c.is_fn_prop_atom(atom)) {
+				return LazyRawMember{
+					status: .fallback
+				}
+			}
+			c.lazy_prop_map.set(cache_key, 0xffff_ffff)
+			return LazyRawMember{
+				status: .not_found
 			}
 		}
-		c.resolving_lazy_props.delete(cache_key)
-	} else if unbox_sig && d.kind == .type_reference && d.scalar1 > 0
-		&& d.type0 != mem.nil_type_id {
+	} else if d.kind == .type_reference && d.scalar1 > 0 && d.type0 != mem.nil_type_id {
 		target_ty := d.type0
 		td := c.store.get(target_ty)
 		if td.kind in [.interface, .object] && (td.object_flags & of_alias_target) == 0
 			&& !c.resolving_members.contains(u64(target_ty)) {
-			c.resolving_lazy_props.set(cache_key, 1)
 			t_rm := c.resolve_structured_type_members(target_ty)
 			target_rm_id := c.store.get_members_id(target_ty)
 			if target_rm_id != 0 {
@@ -9171,7 +9205,6 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 						t_rm)
 					if all_plain || (plain_len > 0
 						&& (*c.store.plain_bit_words.get(plain_start + u32(prop_idx >> 6)) & (u64(1) << (u32(prop_idx) & 63))) != 0) {
-						c.resolving_lazy_props.delete(cache_key)
 						c.lazy_props << p
 						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 						return LazyRawMember{
@@ -9180,23 +9213,24 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 							is_plain: true
 						}
 					}
-					if !p.has_write() && !p.is_private() && !p.is_protected()
+					args_ref := c.store.type_list_slice(d.scalar0, d.scalar1)
+					lm_id := c.get_or_create_lazy_members_id(ty, target_ty, target_rm_id,
+						t_rm, args_ref)
+					if args_ref.len > 0
+						&& c.store.type_lists.view_ptr(d.scalar0, d.scalar1) == unsafe { nil } {
+						unsafe {
+							args_ref.free()
+						}
+					}
+					m := if lm_id != 0 {
+						c.store.lazy_members.get(lm_id).mapper
+					} else {
+						nil_mapper_id
+					}
+					if unbox_sig && !p.has_write() && !p.is_private() && !p.is_protected()
 						&& (c.store.get(p.prop_type).object_flags & of_single_signature_type) != 0 {
-						args_ref := c.store.type_list_slice(d.scalar0, d.scalar1)
-						lm_id := c.get_or_create_lazy_members_id(ty, target_ty, target_rm_id,
-							t_rm, args_ref)
-						if args_ref.len > 0
-							&& c.store.type_lists.view_ptr(d.scalar0, d.scalar1) == unsafe { nil } {
-							unsafe {
-								args_ref.free()
-							}
-						}
 						base_sig := mem.SignatureId(c.store.get(p.prop_type).scalar0)
-						m := if lm_id != 0 {
-							c.store.lazy_members.get(lm_id).mapper
-						} else {
-							nil_mapper_id
-						}
+						c.resolving_lazy_props.set(cache_key, 1)
 						inst_sig := if m != nil_mapper_id {
 							c.instantiate_signature(base_sig, m)
 						} else {
@@ -9214,8 +9248,49 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 							sig_id:   inst_sig
 						}
 					}
-				} else {
+					if lm_id == 0 || m == nil_mapper_id {
+						c.lazy_props << p
+						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+						return LazyRawMember{
+							status:   .found
+							prop:     p
+							is_plain: true
+						}
+					}
+					lm := c.store.lazy_members.get(lm_id)
+					slot_idx := lm.slots_start + u32(prop_idx)
+					slot_val := c.store.get_lazy_prop_slot(slot_idx)
+					if (slot_val & (u64(1) << 63)) != 0 {
+						pt := mem.TypeId(u32(slot_val))
+						wt := mem.TypeId(u32((slot_val >> 32) & u64(0x7fff_ffff)))
+						res_p := c.store.with_prop_types(p, pt, wt)
+						c.lazy_props << res_p
+						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+						return LazyRawMember{
+							status:   .found
+							prop:     res_p
+							is_plain: true
+						}
+					}
+					c.resolving_lazy_props.set(cache_key, 1)
+					pt := c.instantiate_type(p.prop_type, m)
+					p_wt := c.store.prop_write_type(p)
+					wt := if p_wt == p.prop_type {
+						pt
+					} else {
+						c.instantiate_type(p_wt, m)
+					}
+					c.store.cas_lazy_prop_slot(slot_idx, pt, wt)
+					res_p := c.store.with_prop_types(p, pt, wt)
 					c.resolving_lazy_props.delete(cache_key)
+					c.lazy_props << res_p
+					c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+					return LazyRawMember{
+						status:   .found
+						prop:     res_p
+						is_plain: true
+					}
+				} else {
 					if t_rm.indices_len > 0
 						|| ((t_rm.call_sigs_len > 0 || t_rm.ctor_sigs_len > 0)
 							&& c.is_fn_prop_atom(atom)) {
@@ -9229,7 +9304,6 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 					}
 				}
 			}
-			c.resolving_lazy_props.delete(cache_key)
 		}
 	}
 	lres := c.try_get_property_of_type_lazy(ty, atom)
@@ -9330,10 +9404,10 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 				status: .fallback
 			}
 		}
-		c.resolving_lazy_props.set(cache_key, 1)
 		t_rm := c.resolve_structured_type_members(d.type0)
 		if c.store.get_members(d.type0) != none {
 			if p := c.store.find_property_in_members(t_rm, atom) {
+				c.resolving_lazy_props.set(cache_key, 1)
 				mapper := MapperId(d.scalar0)
 				m2 := MapperId(d.scalar1)
 				pt0 := c.instantiate_type(p.prop_type, mapper)
@@ -9362,7 +9436,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 					prop:   res_p
 				}
 			}
-			c.resolving_lazy_props.delete(cache_key)
 			if t_rm.indices_len > 0
 				|| ((t_rm.call_sigs_len > 0 || t_rm.ctor_sigs_len > 0) && c.is_fn_prop_atom(atom)) {
 				return LazyPropResult{
@@ -9374,7 +9447,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 				status: .not_found
 			}
 		}
-		c.resolving_lazy_props.delete(cache_key)
 		return LazyPropResult{
 			status: .fallback
 		}
@@ -9389,7 +9461,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 			}
 		}
 		if d.scalar1 > 0 {
-			c.resolving_lazy_props.set(cache_key, 1)
 			t_rm := c.resolve_structured_type_members(target_ty)
 			target_rm_id := c.store.get_members_id(target_ty)
 			if target_rm_id != 0 {
@@ -9400,7 +9471,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 						t_rm)
 					if all_plain || (plain_len > 0
 						&& (*c.store.plain_bit_words.get(plain_start + u32(prop_idx >> 6)) & (u64(1) << (u32(prop_idx) & 63))) != 0) {
-						c.resolving_lazy_props.delete(cache_key)
 						c.lazy_props << p
 						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 						return LazyPropResult{
@@ -9417,7 +9487,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 						}
 					}
 					if lm_id == 0 {
-						c.resolving_lazy_props.delete(cache_key)
 						c.lazy_props << p
 						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 						return LazyPropResult{
@@ -9427,7 +9496,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 					}
 					lm := c.store.lazy_members.get(lm_id)
 					if lm.mapper == nil_mapper_id {
-						c.resolving_lazy_props.delete(cache_key)
 						c.lazy_props << p
 						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 						return LazyPropResult{
@@ -9441,7 +9509,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 						pt := mem.TypeId(u32(slot_val))
 						wt := mem.TypeId(u32((slot_val >> 32) & u64(0x7fff_ffff)))
 						res_p := c.store.with_prop_types(p, pt, wt)
-						c.resolving_lazy_props.delete(cache_key)
 						c.lazy_props << res_p
 						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 						return LazyPropResult{
@@ -9449,6 +9516,7 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 							prop:   res_p
 						}
 					}
+					c.resolving_lazy_props.set(cache_key, 1)
 					pt := c.instantiate_type(p.prop_type, lm.mapper)
 					p_wt := c.store.prop_write_type(p)
 					wt := if p_wt == p.prop_type {
@@ -9466,7 +9534,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 						prop:   res_p
 					}
 				}
-				c.resolving_lazy_props.delete(cache_key)
 				if t_rm.indices_len > 0 {
 					return LazyPropResult{
 						status: .fallback
@@ -9477,7 +9544,6 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 					status: .not_found
 				}
 			}
-			c.resolving_lazy_props.delete(cache_key)
 		}
 		if td.kind != .interface || td.symbol == nil_global_symbol_id {
 			return LazyPropResult{
