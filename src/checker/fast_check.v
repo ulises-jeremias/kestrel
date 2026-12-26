@@ -1066,7 +1066,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
-	mut facts := if eff_workers > 1 && n >= 1500 {
+	mut facts := if eff_workers > 1 && n >= 200 {
 		new_facts_in_work()
 	} else {
 		unsafe { &FactsInWork(nil) }
@@ -1362,7 +1362,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		} else if mut job := s.tracker.try_steal_stmts() {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
-		} else if part := s.tracker.steal_part(65536) {
+		} else if part := s.tracker.steal_part(4096) {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
 			if s.has_release {

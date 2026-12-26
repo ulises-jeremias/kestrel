@@ -4,6 +4,7 @@ import ast
 import binder
 import mem
 import module as tsmod
+import os
 import runtime
 import time
 
@@ -18,6 +19,271 @@ pub mut:
 	clear_leaf_text           bool
 }
 
+fn unescape_mountinfo_path(s string) ?string {
+	if !s.contains('\\') {
+		return s
+	}
+	mut out := []u8{cap: s.len}
+	mut i := 0
+	for i < s.len {
+		if s[i] == `\\` {
+			if i + 3 >= s.len {
+				return none
+			}
+			d0 := s[i + 1]
+			d1 := s[i + 2]
+			d2 := s[i + 3]
+			if d0 < `0` || d0 > `7` || d1 < `0` || d1 > `7` || d2 < `0` || d2 > `7` {
+				return none
+			}
+			val := ((int(d0 - `0`) << 6) | (int(d1 - `0`) << 3) | int(d2 - `0`))
+			if val > 255 {
+				return none
+			}
+			out << u8(val)
+			i += 4
+		} else {
+			out << s[i]
+			i++
+		}
+	}
+	return out.bytestr()
+}
+
+fn has_cgroup_path_prefix(p string, prefix string) bool {
+	if prefix.len == 0 {
+		return false
+	}
+	if prefix.len == 1 {
+		return p.len > 0 && p[0] == prefix[0]
+	}
+	return p.starts_with(prefix) && (p.len == prefix.len || p[prefix.len] == `/`)
+}
+
+pub fn parse_cpu_cgroup_text(text string) ?(string, bool) {
+	mut v2_path := ''
+	mut has_v2 := false
+	for raw_line in text.split('\n') {
+		line := raw_line.trim_right('\r')
+		if line.len == 0 {
+			continue
+		}
+		c1 := line.index_u8(`:`)
+		if c1 < 0 {
+			return none
+		}
+		rest := line[c1 + 1..]
+		c2 := rest.index_u8(`:`)
+		if c2 < 0 {
+			return none
+		}
+		hierarchy := line[..c1]
+		controllers := rest[..c2]
+		path := rest[c2 + 1..]
+		if !path.starts_with('/') {
+			return none
+		}
+		if hierarchy == '0' {
+			v2_path = path
+			has_v2 = true
+		} else {
+			for ctrl in controllers.split(',') {
+				if ctrl == 'cpu' {
+					return path, true
+				}
+			}
+		}
+	}
+	if has_v2 {
+		return v2_path, false
+	}
+	return none
+}
+
+pub fn parse_cpu_mount_text(text string, cgroup string, v1 bool) ?string {
+	for raw_line in text.split('\n') {
+		line := raw_line.trim_right('\r')
+		if line.len == 0 {
+			continue
+		}
+		sep_idx := line.index(' - ') or { continue }
+		head := line[..sep_idx]
+		tail := line[sep_idx + 3..]
+		hfields := head.split(' ')
+		if hfields.len < 5 {
+			continue
+		}
+		tfields := tail.split(' ')
+		if tfields.len == 0 {
+			continue
+		}
+		fstype := tfields[0]
+		mut matches := false
+		if v1 {
+			if fstype == 'cgroup' && tfields.len >= 3 {
+				for opt in tfields[2].split(',') {
+					if opt == 'cpu' {
+						matches = true
+						break
+					}
+				}
+			}
+		} else if fstype == 'cgroup2' {
+			matches = true
+		}
+		if !matches {
+			continue
+		}
+		root := unescape_mountinfo_path(hfields[3]) or { continue }
+		if !has_cgroup_path_prefix(cgroup, root) {
+			continue
+		}
+		rel := if root.len == 1 && cgroup.len > 1 {
+			cgroup
+		} else {
+			cgroup[root.len..]
+		}
+		if has_cgroup_path_prefix(rel, '/..') {
+			continue
+		}
+		mount := unescape_mountinfo_path(hfields[4]) or { continue }
+		return '${mount}${rel}'
+	}
+	return none
+}
+
+pub fn parse_cgroup_v2_cpu_max(text string) ?int {
+	trimmed := text.trim_space()
+	sp := trimmed.index_u8(` `)
+	if sp <= 0 {
+		return none
+	}
+	quota_str := trimmed[..sp]
+	if quota_str == 'max' {
+		return none
+	}
+	period_str := trimmed[sp + 1..].trim_space()
+	quota := quota_str.parse_int(10, 64) or { return none }
+	period := period_str.parse_int(10, 64) or { return none }
+	if quota < 0 || period <= 0 {
+		return none
+	}
+	return int(quota / period)
+}
+
+pub fn parse_cgroup_v1_quota(quota_text string, period_text string) ?int {
+	q_line := quota_text.trim_space()
+	p_line := period_text.trim_space()
+	quota := q_line.parse_int(10, 64) or { return none }
+	period := p_line.parse_int(10, 64) or { return none }
+	if quota < 0 || period <= 0 {
+		return none
+	}
+	return int(quota / period)
+}
+
+fn cgroup_whole_cpus() ?int {
+	$if linux {
+		cgroups := os.read_file('/proc/self/cgroup') or { return none }
+		cg_path, v1 := parse_cpu_cgroup_text(cgroups) or { return none }
+		mut top := '/sys/fs/cgroup'
+		mut dir := ''
+		if v1 {
+			top = '/'
+			mountinfo := os.read_file('/proc/self/mountinfo') or { return none }
+			dir = parse_cpu_mount_text(mountinfo, cg_path, true) or { return none }
+		} else {
+			trimmed := cg_path.trim_right('/')
+			dir = '${top}${trimmed}'
+			if !os.exists('${dir}/cgroup.controllers') {
+				return none
+			}
+		}
+		mut lowest := -1
+		for dir.starts_with(top) {
+			if v1 {
+				q_txt := os.read_file('${dir}/cpu.cfs_quota_us') or { '' }
+				p_txt := os.read_file('${dir}/cpu.cfs_period_us') or { '' }
+				if q_txt.len > 0 && p_txt.len > 0 {
+					if cpus := parse_cgroup_v1_quota(q_txt, p_txt) {
+						if lowest < 0 || cpus < lowest {
+							lowest = cpus
+						}
+					}
+				}
+			} else {
+				max_txt := os.read_file('${dir}/cpu.max') or { '' }
+				if max_txt.len > 0 {
+					if cpus := parse_cgroup_v2_cpu_max(max_txt) {
+						if lowest < 0 || cpus < lowest {
+							lowest = cpus
+						}
+					}
+				}
+			}
+			slash := dir.last_index_u8(`/`)
+			if slash <= 0 {
+				break
+			}
+			dir = dir[..slash]
+		}
+		if lowest >= 0 {
+			return lowest
+		}
+	}
+	return none
+}
+
+pub fn effective_fast_cpus() int {
+	nr := runtime.nr_cpus()
+	mut cpus := if nr > 16 {
+		16
+	} else if nr > 0 {
+		nr
+	} else {
+		1
+	}
+	if cg := cgroup_whole_cpus() {
+		eff_cg := if cg < 1 { 1 } else { cg }
+		if eff_cg < cpus {
+			cpus = eff_cg
+		}
+	}
+	return if cpus < 1 { 1 } else { cpus }
+}
+
+pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_nodes u64, eff_cpus int) int {
+	cap_w := if eff_cpus > 16 {
+		16
+	} else if eff_cpus < 1 {
+		1
+	} else {
+		eff_cpus
+	}
+	least := if active_files <= 16 && total_nodes <= 8000 {
+		if cap_w < 2 { cap_w } else { 2 }
+	} else if cap_w < 4 {
+		cap_w
+	} else {
+		4
+	}
+	eff_files := if non_lib_files > 0 { non_lib_files } else { active_files }
+	by_files := (eff_files + 31) / 32
+	by_nodes := int(total_nodes / 5000)
+	filled := if by_files > by_nodes { by_files } else { by_nodes }
+	mut eff_w := if filled < least {
+		least
+	} else if filled > cap_w {
+		cap_w
+	} else {
+		filled
+	}
+	if active_files > 0 && eff_w > active_files {
+		eff_w = active_files
+	}
+	return eff_w
+}
+
 pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken) CheckerPoolOptions {
 	if opts.single_threaded == .ts_true {
 		return CheckerPoolOptions{
@@ -28,14 +294,7 @@ pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken)
 		}
 	}
 	if opts.fast == .ts_true {
-		cpus := runtime.nr_cpus()
-		max_fast := if cpus > 8 {
-			8
-		} else if cpus > 1 {
-			cpus
-		} else {
-			4
-		}
+		max_fast := effective_fast_cpus()
 		mut explicit := false
 		mut n := max_fast
 		if cc := opts.checkers {
@@ -95,32 +354,9 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 					total_nodes += sf.node_count
 				}
 			}
-			cpus := runtime.nr_cpus()
-			least := if active_files <= 16 && total_nodes <= 8000 {
-				if cpus < 2 { cpus } else { 2 }
-			} else if cpus < 4 {
-				cpus
-			} else {
-				4
-			}
-			mut cap_w := if cpus < 8 { cpus } else { 8 }
-			if non_lib_files > 0 && non_lib_files <= 128 && total_nodes <= 160_000 && cap_w > 4 {
-				cap_w = 4
-			}
-			eff_files := if non_lib_files > 0 { non_lib_files } else { active_files }
-			by_files := (eff_files + 7) / 8
-			by_nodes := int(total_nodes / 3000)
-			filled := if by_files > by_nodes { by_files } else { by_nodes }
-			eff_w = if filled < least {
-				least
-			} else if filled > cap_w {
-				cap_w
-			} else {
-				filled
-			}
-			if eff_w > active_files && active_files > 0 {
-				eff_w = active_files
-			} else if active_files == 0 && env.files.len > 0 {
+			eff_w = compute_fast_worker_count(active_files, non_lib_files, total_nodes,
+				effective_fast_cpus())
+			if active_files == 0 && env.files.len > 0 {
 				eff_w = 1
 			}
 		}
