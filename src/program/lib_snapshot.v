@@ -1430,6 +1430,7 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 		} else {
 			mut u_entries := binder.new_unmanaged_map_u32(tlen)
 			mut u_keys := make_unmanaged_array_raw[mem.AtomId](tlen, tlen)
+			mut u_vals := make_unmanaged_array_raw[mem.SymbolId](tlen, tlen)
 			if fast_preseed {
 				for j in 0 .. tlen {
 					sk := tbl_keys.u32_at(kv_cursor + j)
@@ -1446,6 +1447,7 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 					}
 					unsafe {
 						(&mem.AtomId(u_keys.data))[j] = mapped
+						(&mem.SymbolId(u_vals.data))[j] = mem.SymbolId(sv)
 					}
 					u_entries.set(u32(mapped), sv)
 				}
@@ -1457,6 +1459,7 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 						false)
 					unsafe {
 						(&mem.AtomId(u_keys.data))[j] = mapped
+						(&mem.SymbolId(u_vals.data))[j] = mem.SymbolId(sv)
 					}
 					u_entries.set(u32(mapped), sv)
 				}
@@ -1464,8 +1467,11 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 			ov_idx := u32(pool.overflow.len)
 			unsafe {
 				mut ov := &(&binder.UnmanagedSymbolTableOverflow(pool.overflow.data))[ov_idx]
-				ov.u_entries = u_entries
-				ov.u_keys = u_keys
+				*ov = binder.UnmanagedSymbolTableOverflow{
+					u_entries: u_entries
+					u_keys:    u_keys
+					u_vals:    u_vals
+				}
 				pool.overflow.len++
 				mut slot := &(&binder.SymbolTableData(pool.tables.data))[tid]
 				slot.small_off = ov_idx
