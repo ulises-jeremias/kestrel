@@ -1207,7 +1207,8 @@ fn (mut c Checker) merge_jsx_intrinsic_attributes(props_ty mem.TypeId) mem.TypeI
 		if cached := c.jsx_merged_props.get(mkey) {
 			return cached
 		}
-		merged := c.get_intersection_type([props_ty, ia])
+		mut pbuf := [props_ty, ia]!
+		merged := c.get_intersection_type(ptr_view(unsafe { &pbuf[0] }, 2))
 		c.jsx_merged_props.set(mkey, merged)
 		return merged
 	}
