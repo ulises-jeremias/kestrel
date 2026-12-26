@@ -971,16 +971,17 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 		mut fd := -1
 		unsafe {
 			if dir.str[dir.len] == 0 {
-				fd = C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0)
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(dir.str),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
 			} else if dir.len < 4096 {
 				C.memcpy(head_ptr, dir.str, dir.len)
 				head_ptr[dir.len] = 0
-				fd = C.open(&char(head_ptr), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC,
-					0)
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(head_ptr),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
 			} else {
 				dir_z := dir.clone()
-				fd = C.open(&char(dir_z.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC,
-					0)
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(dir_z.str),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
 				dir_z.free()
 			}
 		}
@@ -1013,7 +1014,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 					break
 				}
 				unsafe {
-					C.close(fd)
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
 					if owns_head {
 						mem.free_noscan(head_ptr)
 					}
@@ -1024,7 +1025,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 		}
 		if n1 <= 0 && eof {
 			unsafe {
-				C.close(fd)
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 				if owns_head {
 					mem.free_noscan(head_ptr)
 				}
@@ -1043,7 +1044,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 						continue
 					}
 					unsafe {
-						C.close(fd)
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
 						mem.free_noscan(tbuf)
 						if owns_head {
 							mem.free_noscan(head_ptr)
@@ -1063,7 +1064,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 			}
 		}
 		unsafe {
-			C.close(fd)
+			C.syscall(C.SYS_close, voidptr(i64(fd)))
 		}
 		return head_ptr, n1, 1, owns_head
 	}
@@ -1371,6 +1372,7 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 		return c.base.get_accessible_entries(path)
 	}
 	norm := trim_trailing_sep_fast(path)
+	mut known_dir := false
 	$if linux && !freestanding && !syscalls {
 		if c.is_os_fs && norm != '' {
 			parent_len, can_dir, parent_h, full_h := split_parent_and_hash(norm)
@@ -1391,7 +1393,9 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 					u8(0)
 				}
 				c.shards[psi].mu.runlock()
-				if pkind == vfs_kind_missing || pkind == vfs_kind_file
+				if pkind == vfs_kind_dir {
+					known_dir = true
+				} else if pkind == vfs_kind_missing || pkind == vfs_kind_file
 					|| (pkind == 0 && (pds == 1 || pds == 2)) {
 					return fs.AccessibleEntries{}
 				}
@@ -1429,8 +1433,8 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	c.shards[si].mu.runlock()
 
 	res := c.base.get_accessible_entries(path)
-	is_missing_dir := res.files.len == 0 && res.directories.len == 0 && res.symlinks.len == 0
-		&& c.is_os_fs && c.probe_os_kind(norm) != vfs_kind_dir
+	is_missing_dir := !known_dir && res.files.len == 0 && res.directories.len == 0
+		&& res.symlinks.len == 0 && c.is_os_fs && c.probe_os_kind(norm) != vfs_kind_dir
 	c.shards[si].mu.lock()
 	if is_missing_dir {
 		c.shards[si].dirs_scanned.set(norm, 2)
