@@ -8,6 +8,248 @@ import sync
 import sync.stdatomic
 import time
 
+fn C.pthread_cond_broadcast(voidptr) i32
+
+// ============================================================================
+// FactsInWork: 16-shard non-blocking/micro-timed dedup for heavy exports
+// ============================================================================
+
+const facts_places = 4096
+const facts_words = 2048
+const facts_shards = 16
+const facts_max_workers = 64
+const facts_fact_mask = (u64(1) << 40) - 1
+const facts_thread_mask = ((u64(1) << 16) - 1) << 40
+const facts_waited_bit = u64(1) << 63
+const facts_wait_step_ns = i64(200_000)
+const facts_longest_wait_ms = i64(50)
+
+struct FactShard {
+mut:
+	mu   C.pthread_mutex_t
+	cond C.pthread_cond_t
+}
+
+@[nocopy]
+pub struct FactsInWork {
+mut:
+	places      &u64       = unsafe { nil }
+	priv        &u64       = unsafe { nil }
+	shards      &FactShard = unsafe { nil }
+	worker_wait [64]u64
+}
+
+@[inline]
+fn atomic_swap_u64(ptr &u64, val u64) u64 {
+	mut cur := stdatomic.load_u64(ptr)
+	for !stdatomic.compare_and_swap_u64(ptr, cur, val) {
+		cur = stdatomic.load_u64(ptr)
+	}
+	return cur
+}
+
+@[inline]
+fn atomic_fetch_or_u64(ptr &u64, bits u64) u64 {
+	mut cur := stdatomic.load_u64(ptr)
+	for {
+		if (cur & bits) == bits {
+			return cur
+		}
+		if stdatomic.compare_and_swap_u64(ptr, cur, cur | bits) {
+			return cur
+		}
+		cur = stdatomic.load_u64(ptr)
+	}
+	return cur
+}
+
+pub fn new_facts_in_work() &FactsInWork {
+	mut places := mem.alloc_noscan_array[u64](facts_places)
+	mut priv := mem.alloc_noscan_array[u64](facts_words)
+	mut shards := mem.alloc_noscan_array[FactShard](facts_shards)
+	unsafe {
+		C.memset(places, 0, u64(facts_places) * sizeof(u64))
+		C.memset(priv, 0, u64(facts_words) * sizeof(u64))
+		C.memset(shards, 0, u64(facts_shards) * sizeof(FactShard))
+		for i in 0 .. facts_shards {
+			C.pthread_mutex_init(&shards[i].mu, nil)
+			C.pthread_cond_init(&shards[i].cond, nil)
+		}
+	}
+	return &FactsInWork{
+		places: places
+		priv:   priv
+		shards: shards
+	}
+}
+
+pub fn (mut f FactsInWork) free() {
+	if !isnil(f.shards) {
+		unsafe {
+			for i in 0 .. facts_shards {
+				C.pthread_cond_destroy(&f.shards[i].cond)
+				C.pthread_mutex_destroy(&f.shards[i].mu)
+			}
+			mem.free_noscan(f.shards)
+			f.shards = nil
+		}
+	}
+	if !isnil(f.places) {
+		unsafe {
+			mem.free_noscan(f.places)
+			f.places = nil
+		}
+	}
+	if !isnil(f.priv) {
+		unsafe {
+			mem.free_noscan(f.priv)
+			f.priv = nil
+		}
+	}
+}
+
+@[inline]
+fn fact_slot_idx(fact u64) u64 {
+	return ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & u64(facts_places - 1)
+}
+
+@[inline]
+fn (f &FactsInWork) place_ptr_slot(slot_idx u64) &u64 {
+	return unsafe { f.places + slot_idx }
+}
+
+@[inline]
+fn (f &FactsInWork) is_private(fact u64) bool {
+	h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
+	widx := (h >> 6) & u64(facts_words - 1)
+	bit := u64(1) << (h & 63)
+	return (stdatomic.load_u64(unsafe { f.priv + widx }) & bit) != 0
+}
+
+@[direct_array_access]
+fn (f &FactsInWork) is_circle(fact u64, me u64) bool {
+	mut cur_fact := fact
+	for _ in 0 .. facts_max_workers {
+		now := stdatomic.load_u64(f.place_ptr_slot(fact_slot_idx(cur_fact)))
+		if (now & facts_fact_mask) != cur_fact {
+			return false
+		}
+		holder := now & facts_thread_mask
+		if holder == me {
+			return true
+		}
+		hw := int(holder >> 40) - 1
+		if hw < 0 || hw >= facts_max_workers {
+			return false
+		}
+		next_fact := stdatomic.load_u64(unsafe { &f.worker_wait[0] + hw })
+		if next_fact == 0 {
+			return false
+		}
+		cur_fact = next_fact
+	}
+	return true
+}
+
+@[noinline]
+fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelToken) bool {
+	w := int(me >> 40) - 1
+	if w < 0 || w >= facts_max_workers {
+		return false
+	}
+	place_ptr := f.place_ptr_slot(slot_idx)
+	shard := unsafe { &f.shards[slot_idx & u64(facts_shards - 1)] }
+	ww_ptr := unsafe { &f.worker_wait[0] + w }
+	start_ms := time.ticks()
+	C.pthread_mutex_lock(&shard.mu)
+	stdatomic.store_u64(ww_ptr, fact)
+	for {
+		now := stdatomic.load_u64(place_ptr)
+		if (now & facts_fact_mask) != fact || (!isnil(cancel) && cancel.is_cancelled())
+			|| (time.ticks() - start_ms) >= facts_longest_wait_ms || f.is_circle(fact, me) {
+			break
+		}
+		if !stdatomic.compare_and_swap_u64(place_ptr, now, now | facts_waited_bit) {
+			continue
+		}
+		mut ts := C.timespec{}
+		C.clock_gettime(C.CLOCK_REALTIME, &ts)
+		add_ns := ts.tv_nsec + facts_wait_step_ns
+		if add_ns >= 1_000_000_000 {
+			ts.tv_sec += add_ns / 1_000_000_000
+			ts.tv_nsec = add_ns % 1_000_000_000
+		} else {
+			ts.tv_nsec = add_ns
+		}
+		C.pthread_cond_timedwait(&shard.cond, &shard.mu, &ts)
+	}
+	stdatomic.store_u64(ww_ptr, 0)
+	C.pthread_mutex_unlock(&shard.mu)
+	return !f.is_private(fact) && stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me)
+}
+
+pub fn (mut f FactsInWork) begin(fact u64, me u64, cancel &mem.CancelToken) bool {
+	if me == 0 || fact == 0 || (fact & ~facts_fact_mask) != 0 || f.is_private(fact) {
+		return false
+	}
+	slot_idx := fact_slot_idx(fact)
+	place_ptr := f.place_ptr_slot(slot_idx)
+	if stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me) {
+		return true
+	}
+	now := stdatomic.load_u64(place_ptr)
+	if (now & facts_fact_mask) == fact && (now & facts_thread_mask) != me {
+		return f.wait(fact, me, slot_idx, cancel)
+	}
+	return false
+}
+
+@[noinline]
+fn (mut f FactsInWork) tell_shard(shard_idx u64) {
+	shard := unsafe { &f.shards[shard_idx & u64(facts_shards - 1)] }
+	C.pthread_mutex_lock(&shard.mu)
+	C.pthread_cond_broadcast(&shard.cond)
+	C.pthread_mutex_unlock(&shard.mu)
+}
+
+pub fn (mut f FactsInWork) end(fact u64, is_private bool) {
+	if is_private {
+		h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
+		widx := (h >> 6) & u64(facts_words - 1)
+		bit := u64(1) << (h & 63)
+		atomic_fetch_or_u64(unsafe { f.priv + widx }, bit)
+	}
+	slot_idx := fact_slot_idx(fact)
+	prev := atomic_swap_u64(f.place_ptr_slot(slot_idx), 0)
+	if (prev & facts_waited_bit) != 0 {
+		f.tell_shard(slot_idx)
+	}
+}
+
+pub fn (mut f FactsInWork) leave(me u64) {
+	if me == 0 || isnil(f.places) {
+		return
+	}
+	mut woke_mask := u32(0)
+	for i in 0 .. facts_places {
+		ptr := unsafe { f.places + i }
+		now := stdatomic.load_u64(ptr)
+		if (now & facts_thread_mask) == me {
+			prev := atomic_swap_u64(ptr, 0)
+			if (prev & facts_waited_bit) != 0 {
+				woke_mask |= u32(1) << u32(i & (facts_shards - 1))
+			}
+		}
+	}
+	if woke_mask != 0 {
+		for s in 0 .. facts_shards {
+			if (woke_mask & (u32(1) << u32(s))) != 0 {
+				f.tell_shard(u64(s))
+			}
+		}
+	}
+}
+
 // ============================================================================
 // UnionCallRing: Per-worker direct-mapped memo for 2..4-member get_union_type
 // ============================================================================
@@ -824,11 +1066,13 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
+	mut facts := new_facts_in_work()
 	mut union_rings := []UnionCallRing{len: eff_workers}
 	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * res_sym_l2_slots)
 	unsafe {
 		C.memset(res_sym_l2_ptr, 0, u64(eff_workers * res_sym_l2_slots) * sizeof(ResSymL2Slot))
 	}
+	sym_cache.tags[0] = u64(voidptr(facts))
 	sym_cache.tags[1] = u64(union_rings.data)
 	sym_cache.tags[2] = u64(eff_workers)
 	sym_cache.tags[3] = u64(res_sym_l2_ptr)
@@ -934,12 +1178,19 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		rels[i].free()
 	}
 	store.free()
+	sym_cache.tags[0] = 0
 	sym_cache.tags[1] = 0
 	sym_cache.tags[2] = 0
 	sym_cache.tags[3] = 0
+	facts.free()
 	unsafe {
 		union_rings.free()
 		mem.free_noscan(res_sym_l2_ptr)
+	}
+	$if !gcboehm ? {
+		unsafe {
+			free(facts)
+		}
 	}
 	sym_cache.free()
 	$if !gcboehm ? {
@@ -1037,6 +1288,10 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
 		s.cancel)
 	defer {
+		if !isnil(s.sym_cache) && s.sym_cache.tags[0] != 0 {
+			mut fptr := unsafe { &FactsInWork(voidptr(s.sym_cache.tags[0])) }
+			fptr.leave(u64(worker_id + 1) << 40)
+		}
 		if s.trace_mem {
 			stdatomic.add_u64(&s.w_sym_links, c.symbol_links.count())
 			stdatomic.add_u64(&s.w_inst_cache, c.instantiation_cache.count())
