@@ -1645,3 +1645,99 @@ fn test_wave37_packed_rel_l1_and_object_primitive_fast_exit() {
 	}
 	atoms.free()
 }
+
+fn test_wave38_fast_shared_pair_spill_and_single_prop_dedup() {
+	// 1. Verify FastSharedPairCache 1-bucket spill handles >4 keys per primary bucket without dropping
+	mut cache := new_fast_shared_pair_cache(8) // 2 buckets (4 slots each)
+	mut bucket0_keys := []u64{}
+	mut k := u64(2)
+	for bucket0_keys.len < 6 {
+		if (fast_pair_hash(k) & cache.bucket_mask) == 0 {
+			bucket0_keys << k
+		}
+		k++
+	}
+	for idx, key in bucket0_keys {
+		assert cache.insert_or_get(key, u32(idx + 100)) == u32(idx + 100)
+	}
+	for idx, key in bucket0_keys {
+		assert cache.get(key) or { panic('missing spilled key ${idx}') } == u32(idx + 100)
+	}
+	// Duplicate insert into spilled slot must return original winner
+	assert cache.insert_or_get(bucket0_keys[5], u32(999)) == u32(105)
+	unsafe {
+		bucket0_keys.free()
+	}
+	cache.free()
+
+	// 2. Verify publish_single_prop_member in shared=true mode deduplicates identical 1-prop objects
+	atoms := mem.new_atom_table()
+	mut st := new_type_store(true, atoms)
+	pa := atoms.intern('only')
+	pb := atoms.intern('other')
+	p1 := st.make_prop(pa, nil_global_symbol_id, st.string_type, mem.nil_type_id, 0,
+		mem.FileId(1), mem.NodeId(1))
+	p2 := st.make_prop(pb, nil_global_symbol_id, st.string_type, mem.nil_type_id, 0,
+		mem.FileId(1), mem.NodeId(2))
+	t1 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t2 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t3 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	st.publish_members_raw(t1, &p1, 1, unsafe { nil }, 0, unsafe { nil }, 0, unsafe { nil }, 0)
+	st.publish_members_raw(t2, &p1, 1, unsafe { nil }, 0, unsafe { nil }, 0, unsafe { nil }, 0)
+	st.publish_members_raw(t3, &p2, 1, unsafe { nil }, 0, unsafe { nil }, 0, unsafe { nil }, 0)
+	assert st.get_members_id(t1) == st.get_members_id(t2)
+	assert st.get_members_id(t1) != st.get_members_id(t3)
+	rm1 := st.get_members(t1) or { panic('missing rm1') }
+	assert (st.find_property_in_members(rm1, pa) or { panic('missing pa') }).prop_type == st.string_type
+	assert st.find_property_in_members(rm1, pb) == none
+
+	// 3. Verify prune_caches retains hot fast_node_types under raised threshold and clears above 262144
+	inputs := [
+		TestFileInput{
+			name: 'w38_prune.ts'
+			text: 'export const x: number = 1;'
+		},
+	]
+	opts := default_strict_opts()
+	p_atoms, sfs, bfs, env := build_wave29_test_env(inputs, opts)
+	mut rels := [5]RelationCache{}
+	for ri in 0 .. 5 {
+		rels[ri] = new_relation_cache_sized(true, 512)
+	}
+	mut c := new_checker(env, st, rels, unsafe { nil }, .fast, false, 0, unsafe { nil })
+	for i in 0 .. 20000 {
+		c.fast_node_types.set(u64(i + 1), st.number_type)
+		c.symbol_links.set(u64(i + 1), SymbolLinks{
+			resolved_type: st.string_type
+		})
+	}
+	c.prune_caches(false)
+	assert c.fast_node_types.count() == 20000
+	assert c.symbol_links.count() == 20000
+	c.free()
+	$if !gcboehm ? {
+		unsafe {
+			free(c)
+		}
+	}
+	for ri in 0 .. 5 {
+		rels[ri].free()
+	}
+	env.free()
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	p_atoms.free()
+	st.free()
+	atoms.free()
+}

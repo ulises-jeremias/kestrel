@@ -488,6 +488,29 @@ fn fast_pair_hash(key u64) u64 {
 	return h
 }
 
+@[noinline]
+fn (c &FastSharedPairCache) get_spill(b_idx u64, key u64) ?u32 {
+	if c.bucket_mask == 0 {
+		return none
+	}
+	b2 := (b_idx + 1) & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b2 * 8] }
+	for p in 0 .. 4 {
+		k := stdatomic.load_u64(unsafe { s_ptr + p })
+		if k == key {
+			v := stdatomic.load_u64(unsafe { s_ptr + 4 + p })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+			return none
+		}
+		if k == 0 {
+			return none
+		}
+	}
+	return none
+}
+
 @[inline]
 fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	if isnil(c.slots) || key <= 1 {
@@ -508,7 +531,43 @@ fn (c &FastSharedPairCache) get(key u64) ?u32 {
 			return none
 		}
 	}
-	return none
+	return c.get_spill(b_idx, key)
+}
+
+@[noinline]
+fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) u32 {
+	if c.bucket_mask == 0 {
+		return val
+	}
+	b2 := (b_idx + 1) & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b2 * 8] }
+	for p in 0 .. 4 {
+		k_ptr := unsafe { s_ptr + p }
+		v_ptr := unsafe { s_ptr + 4 + p }
+		k := stdatomic.load_u64(k_ptr)
+		if k == key {
+			v := stdatomic.load_u64(v_ptr)
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+			return val
+		}
+		if k == 0 {
+			if stdatomic.compare_and_swap_u64(k_ptr, 0, 1) {
+				stdatomic.store_u64(v_ptr, (u64(1) << 32) | u64(val))
+				stdatomic.store_u64(k_ptr, key)
+				return val
+			}
+			k2 := stdatomic.load_u64(k_ptr)
+			if k2 == key {
+				v := stdatomic.load_u64(v_ptr)
+				if (v & (u64(1) << 32)) != 0 {
+					return u32(v)
+				}
+			}
+		}
+	}
+	return val
 }
 
 @[inline]
@@ -544,7 +603,7 @@ fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 			}
 		}
 	}
-	return val
+	return c.insert_or_get_spill(b_idx, key, val)
 }
 
 fn (c &FastSharedPairCache) count() u64 {
@@ -814,14 +873,16 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.fast_members_cache = new_fast_shared_pair_cache(if is_small {
 			16384
 		} else if is_med {
-			131072
+			262144
 		} else {
 			524288
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
 		} else if is_med {
-			524288
+			1048576
+		} else if size_hint <= 1_200_000 {
+			4194304
 		} else {
 			2097152
 		})
@@ -1425,53 +1486,124 @@ fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
 	return st.build_prop_map_packed(rm)
 }
 
+@[direct_array_access; noinline]
+fn (st &TypeStore) find_property_simd_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
+	mut packed := if st.shared {
+		stdatomic.load_u64(&rm.prop_map_packed)
+	} else {
+		rm.prop_map_packed
+	}
+	if packed == 0 {
+		packed = st.build_prop_map_packed(rm)
+	}
+	if packed != 0 {
+		cap := u32(1) << u32(packed >> 58)
+		pm_mask := cap - 1
+		buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
+		entries := unsafe { &u32(buf + int(cap + 16)) }
+		h := mem.hash_u64(u64(atom))
+		h2 := u8(h & 0x7f)
+		splat_h2 := mem.splat_u8x16_fast(h2)
+		splat_empty := mem.splat_u8x16_fast(0xff)
+		p_view := st.props.view_ptr(rm.props_start, rm.props_len)
+		p_st := rm.props_start
+		mut pos := u32(h >> 7) & pm_mask
+		mut step := u32(0)
+		for {
+			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+			mut eq_mask := grp.eq(splat_h2).bitmask()
+			for eq_mask != 0 {
+				bit := mbits.trailing_zeros_16(eq_mask)
+				idx := (pos + u32(bit)) & pm_mask
+				entry := unsafe { entries[idx] }
+				p := if !isnil(p_view) {
+					unsafe { &p_view[entry - p_st] }
+				} else {
+					st.props.get_unchecked(entry)
+				}
+				if p.name_atom == atom {
+					return *p
+				}
+				eq_mask &= eq_mask - 1
+			}
+			if grp.eq(splat_empty).bitmask() != 0 {
+				return none
+			}
+			step += 16
+			pos = (pos + step) & pm_mask
+		}
+	}
+	return st.find_property(rm.props_start, rm.props_len, atom)
+}
+
 @[direct_array_access; inline]
 pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
 		return none
 	}
+	if rm.props_len == 1 {
+		p := st.props.get_unchecked(rm.props_start)
+		return if p.name_atom == atom { *p } else { none }
+	}
 	if rm.props_len >= 24 {
-		mut packed := if st.shared {
-			stdatomic.load_u64(&rm.prop_map_packed)
-		} else {
-			rm.prop_map_packed
-		}
-		if packed == 0 {
-			packed = st.build_prop_map_packed(rm)
-		}
-		if packed != 0 {
-			cap := u32(1) << u32(packed >> 58)
-			pm_mask := cap - 1
-			buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
-			entries := unsafe { &u32(buf + int(cap + 16)) }
-			h := mem.hash_u64(u64(atom))
-			h2 := u8(h & 0x7f)
-			splat_h2 := mem.splat_u8x16_fast(h2)
-			splat_empty := mem.splat_u8x16_fast(0xff)
-			mut pos := u32(h >> 7) & pm_mask
-			mut step := u32(0)
-			for {
-				grp := mem.load_u8x16_ptr(unsafe { buf + pos })
-				mut eq_mask := grp.eq(splat_h2).bitmask()
-				for eq_mask != 0 {
-					bit := mbits.trailing_zeros_16(eq_mask)
-					idx := (pos + u32(bit)) & pm_mask
-					entry := unsafe { entries[idx] }
-					p := st.props.get_unchecked(entry)
-					if p.name_atom == atom {
-						return *p
-					}
-					eq_mask &= eq_mask - 1
-				}
-				if grp.eq(splat_empty).bitmask() != 0 {
-					return none
-				}
-				step += 16
-				pos = (pos + step) & pm_mask
-			}
-		}
+		return st.find_property_simd_in_members(rm, atom)
 	}
 	return st.find_property(rm.props_start, rm.props_len, atom)
+}
+
+@[direct_array_access; noinline]
+fn (st &TypeStore) find_property_index_simd_in_members(rm &ResolvedMembers, atom mem.AtomId) int {
+	mut packed := if st.shared {
+		stdatomic.load_u64(&rm.prop_map_packed)
+	} else {
+		rm.prop_map_packed
+	}
+	if packed == 0 {
+		packed = st.build_prop_map_packed(rm)
+	}
+	if packed != 0 {
+		cap := u32(1) << u32(packed >> 58)
+		pm_mask := cap - 1
+		buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
+		entries := unsafe { &u32(buf + int(cap + 16)) }
+		h := mem.hash_u64(u64(atom))
+		h2 := u8(h & 0x7f)
+		splat_h2 := mem.splat_u8x16_fast(h2)
+		splat_empty := mem.splat_u8x16_fast(0xff)
+		p_view := st.props.view_ptr(rm.props_start, rm.props_len)
+		p_st := rm.props_start
+		mut pos := u32(h >> 7) & pm_mask
+		mut step := u32(0)
+		for {
+			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
+			mut eq_mask := grp.eq(splat_h2).bitmask()
+			for eq_mask != 0 {
+				bit := mbits.trailing_zeros_16(eq_mask)
+				idx := (pos + u32(bit)) & pm_mask
+				entry := unsafe { entries[idx] }
+				p := if !isnil(p_view) {
+					unsafe { &p_view[entry - p_st] }
+				} else {
+					st.props.get_unchecked(entry)
+				}
+				if p.name_atom == atom {
+					return int(entry - p_st)
+				}
+				eq_mask &= eq_mask - 1
+			}
+			if grp.eq(splat_empty).bitmask() != 0 {
+				return -1
+			}
+			step += 16
+			pos = (pos + step) & pm_mask
+		}
+	}
+	for i in 0 .. rm.props_len {
+		if st.props.get_unchecked(rm.props_start + i).name_atom == atom {
+			return int(i)
+		}
+	}
+	return -1
 }
 
 @[direct_array_access; inline]
@@ -1480,44 +1612,7 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 		return -1
 	}
 	if rm.props_len >= 24 {
-		mut packed := if st.shared {
-			stdatomic.load_u64(&rm.prop_map_packed)
-		} else {
-			rm.prop_map_packed
-		}
-		if packed == 0 {
-			packed = st.build_prop_map_packed(rm)
-		}
-		if packed != 0 {
-			cap := u32(1) << u32(packed >> 58)
-			pm_mask := cap - 1
-			buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
-			entries := unsafe { &u32(buf + int(cap + 16)) }
-			h := mem.hash_u64(u64(atom))
-			h2 := u8(h & 0x7f)
-			splat_h2 := mem.splat_u8x16_fast(h2)
-			splat_empty := mem.splat_u8x16_fast(0xff)
-			mut pos := u32(h >> 7) & pm_mask
-			mut step := u32(0)
-			for {
-				grp := mem.load_u8x16_ptr(unsafe { buf + pos })
-				mut eq_mask := grp.eq(splat_h2).bitmask()
-				for eq_mask != 0 {
-					bit := mbits.trailing_zeros_16(eq_mask)
-					idx := (pos + u32(bit)) & pm_mask
-					entry := unsafe { entries[idx] }
-					if st.props.get_unchecked(entry).name_atom == atom {
-						return int(entry - rm.props_start)
-					}
-					eq_mask &= eq_mask - 1
-				}
-				if grp.eq(splat_empty).bitmask() != 0 {
-					return -1
-				}
-				step += 16
-				pos = (pos + step) & pm_mask
-			}
-		}
+		return st.find_property_index_simd_in_members(rm, atom)
 	}
 	p_base := st.props.view_ptr(rm.props_start, rm.props_len)
 	if !isnil(p_base) {
@@ -2595,6 +2690,52 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 		ctors_ptr, ctor_sigs.len, idx_ptr, indices.len)
 }
 
+pub fn (mut st TypeStore) publish_single_prop_member(id mem.TypeId, p0 PropertyInfo) &ResolvedMembers {
+	mid0 := st.get_members_id(id)
+	if mid0 != 0 {
+		return st.members.get_unchecked(mid0)
+	}
+	if st.shared && !isnil(st.fast_members_cache) {
+		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(1) << 32)
+		h ^= (u64(p0.name_atom) << 32) | u64(p0.prop_type)
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		h ^= (u64(p0.decl_file_and_flags) << 32) | u64(p0.aux_id)
+		h ^= u64(p0.symbol)
+		h ^= h >> 31
+		if h <= 1 {
+			h ^= u64(0x9e37_79b9_7f4a_7c15)
+		}
+		if cached_mid := st.fast_members_cache.get(h) {
+			rm := st.members.get_unchecked(cached_mid)
+			if rm.props_len == 1 && rm.call_sigs_len == 0 && rm.ctor_sigs_len == 0
+				&& rm.indices_len == 0 {
+				a := st.props.get_unchecked(rm.props_start)
+				if a.name_atom == p0.name_atom && a.prop_type == p0.prop_type
+					&& a.decl_file_and_flags == p0.decl_file_and_flags
+					&& a.symbol == p0.symbol && a.aux_id == p0.aux_id {
+					winner := st.set_members_id_if_empty(id, cached_mid)
+					return st.members.get_unchecked(winner)
+				}
+			}
+		}
+		p_st := st.props.alloc_one(p0)
+		mid := st.members.alloc_one(ResolvedMembers{
+			props_start:       p_st
+			props_len:         1
+			has_required_prop: !p0.is_optional()
+		})
+		st.fast_members_cache.insert_or_get(h, mid)
+		winner := st.set_members_id_if_empty(id, mid)
+		return st.members.get_unchecked(winner)
+	}
+	mid := unsafe {
+		st.find_or_alloc_members_raw(&p0, 1, unsafe { nil }, 0, unsafe { nil }, 0,
+			unsafe { nil }, 0)
+	}
+	winner := st.set_members_id_if_empty(id, mid)
+	return st.members.get_unchecked(winner)
+}
+
 pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &PropertyInfo, props_len int, calls_ptr &mem.SignatureId, calls_len int, ctors_ptr &mem.SignatureId, ctors_len int, idx_ptr &IndexInfo, idx_len int) &ResolvedMembers {
 	mid0 := st.get_members_id(id)
 	if mid0 != 0 {
@@ -2606,6 +2747,9 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	if props_len == 0 && calls_len == 1 && ctors_len == 0 && idx_len == 0 {
 		return st.publish_single_call_sig_member(id, unsafe { calls_ptr[0] })
+	}
+	if props_len == 1 && calls_len == 0 && ctors_len == 0 && idx_len == 0 {
+		return st.publish_single_prop_member(id, unsafe { props_ptr[0] })
 	}
 	mid := unsafe {
 		st.find_or_alloc_members_raw(props_ptr, u32(props_len), calls_ptr, u32(calls_len),
