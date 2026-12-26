@@ -1825,3 +1825,73 @@ fn test_wave39_shared_dts_node_types_and_small_props_publish() {
 	st.free()
 	atoms.free()
 }
+
+fn test_wave40_fast_cache_simd_lookup_and_union_isect_flags() {
+	atoms := mem.new_atom_table()
+	mut st := new_type_store_sized(true, atoms, 100_000)
+
+	// 1. known_tp_var_mask_with_flags matches known_tp_var_mask across type categories
+	tp_id := st.alloc_raw_type(TypeData{
+		flags: tf_type_parameter
+		kind:  .type_parameter
+	})
+	st.set_tp_var_bits(tp_id, 2)
+	lit_id := st.get_string_literal_type('w40_lit', false)
+	for tid in [mem.nil_type_id, st.string_type, st.number_type, lit_id, tp_id] {
+		f := if tid == mem.nil_type_id { TypeFlags(0) } else { st.flags(tid) }
+		assert st.known_tp_var_mask_with_flags(tid, f) == st.known_tp_var_mask(tid)
+	}
+
+	// 2. 2-member and 3-member union/intersection interning propagates tp_var_bits and object_flags
+	u2 := st.get_union_type_raw([st.string_type, st.number_type], mem.nil_type_id)
+	assert st.get_union_type_raw([st.string_type, st.number_type], mem.nil_type_id) == u2
+	assert (st.get_tp_var_bits(u2) & 5) == 5
+
+	u2_tp := st.get_union_type_raw([st.string_type, tp_id], mem.nil_type_id)
+	assert (st.get_tp_var_bits(u2_tp) & 1) == 0
+
+	i2 := st.get_intersection_type_raw([st.string_type, st.number_type])
+	assert st.get_intersection_type_raw([st.string_type, st.number_type]) == i2
+	assert (st.get_tp_var_bits(i2) & 5) == 5
+
+	i3_tp := st.get_intersection_type_raw([st.string_type, st.number_type, tp_id])
+	assert (st.get_tp_var_bits(i3_tp) & 1) == 0
+
+	// 3. find_property_simd_in_members lazy view_ptr handles both hits and misses cleanly (>= 24 props)
+	mut big_props := []PropertyInfo{cap: 28}
+	mut p_names := []mem.AtomId{cap: 28}
+	for i in 0 .. 28 {
+		pa := atoms.intern('w40_prop_${i}')
+		p_names << pa
+		big_props << st.make_prop(pa, nil_global_symbol_id, st.number_type, mem.nil_type_id,
+			0, mem.FileId(1), mem.NodeId(i + 1))
+	}
+	obj_big := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm_big := st.publish_members(obj_big, big_props, [], [], [])
+	assert rm_big.props_len == 28
+	assert st.get_members(obj_big) or { panic('missing members') } == rm_big
+	hit0 := st.find_property_in_members(rm_big, p_names[0]) or { panic('missing prop 0') }
+	assert hit0.name_atom == p_names[0]
+	hit27 := st.find_property_in_members(rm_big, p_names[27]) or { panic('missing prop 27') }
+	assert hit27.name_atom == p_names[27]
+	miss_atom := atoms.intern('w40_prop_missing')
+	assert st.find_property_in_members(rm_big, miss_atom) == none
+	assert st.find_property_index_simd_in_members(rm_big, p_names[15]) == 15
+	assert st.find_property_index_simd_in_members(rm_big, miss_atom) == -1
+
+	// 4. RelationCache L1 skip-shared invariant preserves shared_map lookup across workers
+	mut rc := new_relation_cache_sized(true, 16)
+	rc.init_l1(64)
+	rc.set(st.string_type, st.number_type, .true_)
+	assert rc.get(st.string_type, st.number_type) == .true_
+	rc.set(st.string_type, st.number_type, .true_)
+	assert rc.shared_map.get(rel_key(st.string_type, st.number_type)) or { 0 } == u32(Ternary.true_)
+	rc.free_l1()
+	rc.free()
+
+	st.free()
+	atoms.free()
+}

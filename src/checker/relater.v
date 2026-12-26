@@ -109,22 +109,26 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 	}
 	k := rel_key(source, target)
 	if rc.shared {
+		mut skip_shared := false
 		if !isnil(rc.l1_slots) && (k >> 62) == 0 {
 			l1_idx := fast_mix64(k) & rc.l1_mask
 			enc := u64(if u8(res) == 0 { 1 } else { u8(res) }) << 62
+			entry := enc | k
 			unsafe {
 				mut mslot := &rc.l1_slots[l1_idx]
-				if (mslot.e0 & rel_l1_key_mask) == k || mslot.e0 == 0 {
-					mslot.e0 = enc | k
+				if mslot.e0 == entry || mslot.e1 == entry {
+					skip_shared = true
+				} else if (mslot.e0 & rel_l1_key_mask) == k || mslot.e0 == 0 {
+					mslot.e0 = entry
 				} else if (mslot.e1 & rel_l1_key_mask) == k || mslot.e1 == 0 {
-					mslot.e1 = enc | k
+					mslot.e1 = entry
 				} else {
 					mslot.e1 = mslot.e0
-					mslot.e0 = enc | k
+					mslot.e0 = entry
 				}
 			}
 		}
-		if res == .true_ {
+		if res == .true_ && !skip_shared {
 			rc.shared_map.insert_or_get(k, u32(res))
 		}
 		return
@@ -3650,30 +3654,34 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	if !tm.has_required_prop && tm.props_len >= 16 && sm.props_len < tm.props_len {
 		use_t_lin := tm.props_len < 24 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
+			mut sp_buf := PropertyInfo{}
 			sp := if !isnil(sm_ptr) {
-				unsafe { sm_ptr[si] }
+				unsafe { &sm_ptr[si] }
 			} else {
-				c.store.prop_at(sm.props_start + si)
+				sp_buf = c.store.prop_at(sm.props_start + si)
+				&sp_buf
 			}
 			mut found_tp := false
-			mut tp := PropertyInfo{}
+			mut tp_buf := PropertyInfo{}
+			mut tp := unsafe { &PropertyInfo(nil) }
 			if use_t_lin {
 				for ti in 0 .. tm.props_len {
 					cand := unsafe { &tm_ptr[ti] }
 					if cand.name_atom == sp.name_atom {
-						tp = *cand
+						tp = cand
 						found_tp = true
 						break
 					}
 				}
 			} else if t_hit := c.store.find_property_in_members(tm, sp.name_atom) {
-				tp = t_hit
+				tp_buf = t_hit
+				tp = &tp_buf
 				found_tp = true
 			}
 			if found_tp {
 				matched_props++
 				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
-					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
+					&& !c.check_private_protected_property_compatible(sd, td, *sp, *tp) {
 					return .false_
 				}
 				if sp.is_optional() && !tp.is_optional() && !is_comp {
@@ -3715,7 +3723,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					if state.error_node != mem.nil_node_id && state.error_code == 0
 						&& (sd.object_flags & of_object_literal) != 0
 						&& sp.decl_file() == c.sf.file_id {
-						sp_dn := c.store.prop_decl_node(sp)
+						sp_dn := c.store.prop_decl_node(*sp)
 						if sp_dn != mem.nil_node_id {
 							s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
 							state.error_code = 2322
@@ -3742,24 +3750,28 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		mut fn_rm_loaded := false
 		mut fn_rm := unsafe { &ResolvedMembers(nil) }
 		for ti in 0 .. tm.props_len {
+			mut tp_buf := PropertyInfo{}
 			tp := if !isnil(tm_ptr) {
-				unsafe { tm_ptr[ti] }
+				unsafe { &tm_ptr[ti] }
 			} else {
-				c.store.prop_at(tm.props_start + ti)
+				tp_buf = c.store.prop_at(tm.props_start + ti)
+				&tp_buf
 			}
 			mut found_sp := false
-			mut sp := PropertyInfo{}
+			mut sp_buf := PropertyInfo{}
+			mut sp := unsafe { &PropertyInfo(nil) }
 			if use_s_lin {
 				for si in 0 .. sm.props_len {
 					cand := unsafe { &sm_ptr[si] }
 					if cand.name_atom == tp.name_atom {
-						sp = *cand
+						sp = cand
 						found_sp = true
 						break
 					}
 				}
 			} else if s_hit := c.store.find_property_in_members(sm, tp.name_atom) {
-				sp = s_hit
+				sp_buf = s_hit
+				sp = &sp_buf
 				found_sp = true
 			}
 			if !found_sp && has_fn_apparent {
@@ -3772,7 +3784,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				}
 				if !isnil(fn_rm) {
 					if fn_hit := c.store.find_property_in_members(fn_rm, tp.name_atom) {
-						sp = fn_hit
+						sp_buf = fn_hit
+						sp = &sp_buf
 						found_sp = true
 					}
 				}
@@ -3781,7 +3794,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				matched_props++
 				// Private/protected nominal check
 				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
-					&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
+					&& !c.check_private_protected_property_compatible(sd, td, *sp, *tp) {
 					return .false_
 				}
 				if sp.is_optional() && !tp.is_optional() && !is_comp {
@@ -3824,7 +3837,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					if state.error_node != mem.nil_node_id && state.error_code == 0
 						&& (sd.object_flags & of_object_literal) != 0
 						&& sp.decl_file() == c.sf.file_id {
-						sp_dn := c.store.prop_decl_node(sp)
+						sp_dn := c.store.prop_decl_node(*sp)
 						if sp_dn != mem.nil_node_id {
 							s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
 							state.error_code = 2322
@@ -4270,7 +4283,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 	}
 
 	mut eff_ssig_id := source_id
-	mut eff_ssig := *ssig
+	mut eff_ssig := unsafe { &SignatureData(ssig) }
 
 	// Instantiate generic source signature with target's type params or inferred from target signature
 	if ssig.type_params_len > 0 {
@@ -4291,7 +4304,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 			}
 			if cons_ok {
 				cand_id := c.instantiate_signature(source_id, mapper)
-				cand_sig := *c.store.get_sig(cand_id)
+				cand_sig := c.store.get_sig(cand_id)
 				if state.kind == .identical {
 					eff_ssig_id = cand_id
 					eff_ssig = cand_sig
@@ -4308,7 +4321,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 					}
 					eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig,
 						target_id, *tsig, s_tp)
-					eff_ssig = *c.store.get_sig(eff_ssig_id)
+					eff_ssig = c.store.get_sig(eff_ssig_id)
 				}
 			} else {
 				if state.kind == .identical {
@@ -4316,7 +4329,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 				}
 				eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
 					*tsig, s_tp)
-				eff_ssig = *c.store.get_sig(eff_ssig_id)
+				eff_ssig = c.store.get_sig(eff_ssig_id)
 			}
 		} else {
 			if state.kind == .identical {
@@ -4324,7 +4337,7 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 			}
 			eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
 				*tsig, s_tp)
-			eff_ssig = *c.store.get_sig(eff_ssig_id)
+			eff_ssig = c.store.get_sig(eff_ssig_id)
 		}
 	}
 
@@ -4332,93 +4345,99 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 		sig_mode)
 }
 
-fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig SignatureData, target_id mem.SignatureId, tsig &SignatureData, mut state RelationState, sig_mode u8) Ternary {
+fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, target_id mem.SignatureId, tsig &SignatureData, mut state RelationState, sig_mode u8) Ternary {
 	was_in_sig := state.in_signature
 	state.in_signature = true
 
-	// Source cannot require more parameters than target provides (unless target has rest)
-	t_eff_len, t_has_rest, t_unbounded_rest := c.sig_eff_param_shape(target_id)
-	if c.get_sig_min_arg_count(eff_ssig_id) > t_eff_len && !t_unbounded_rest {
-		state.in_signature = was_in_sig
-		return .false_
-	}
-	if !t_unbounded_rest && tsig.params_len > 0
-		&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest {
-		t_min_eff := c.sig_min_eff_param_len(target_id)
-		if c.get_sig_min_arg_count(eff_ssig_id) > t_min_eff {
+	if eff_ssig.params_len > 0 || tsig.params_len > 0 {
+		// Source cannot require more parameters than target provides (unless target has rest)
+		t_eff_len, t_has_rest, t_unbounded_rest := c.sig_eff_param_shape(target_id)
+		s_min_args := c.get_sig_min_arg_count(eff_ssig_id)
+		if s_min_args > t_eff_len && !t_unbounded_rest {
 			state.in_signature = was_in_sig
 			return .false_
 		}
-	}
-
-	in_callback := (sig_mode & sig_mode_callback) != 0
-	strict_fn := !in_callback && c.strict_function_types() && (eff_ssig.flags & sig_is_method) == 0
-		&& (tsig.flags & sig_is_method) == 0
-	s_eff_len, s_has_rest, _ := c.sig_eff_param_shape(eff_ssig_id)
-
-	// If both signatures end in a tuple/tuple-union rest parameter at the same index, compare rest types directly
-	if eff_ssig.params_len > 0 && eff_ssig.params_len == tsig.params_len
-		&& c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
-		&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest {
-		s_rest_pt := c.get_sig_param_type_raw(eff_ssig_id, eff_ssig.params_len - 1)
-		t_rest_pt := c.get_sig_param_type_raw(target_id, tsig.params_len - 1)
-		if (c.store.flags(s_rest_pt) & tf_union) != 0
-			|| (c.store.flags(t_rest_pt) & tf_union) != 0 {
-			rest_ok := if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
-				c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
-			} else {
-				c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
-					|| c.relate_types(s_rest_pt, t_rest_pt, mut state) != .false_
-			}
-			if !rest_ok {
+		if !t_unbounded_rest && tsig.params_len > 0
+			&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest {
+			t_min_eff := c.sig_min_eff_param_len(target_id)
+			if s_min_args > t_min_eff {
 				state.in_signature = was_in_sig
 				return .false_
 			}
 		}
-	}
 
-	// Parameter-by-parameter check
-	max_p := if s_eff_len > t_eff_len {
-		s_eff_len
-	} else {
-		t_eff_len
-	}
-	for i in 0 .. max_p {
-		s_ty := c.get_sig_param_type_at(eff_ssig_id, i, s_has_rest)
-		t_ty := c.get_sig_param_type_at(target_id, i, t_has_rest)
-		if s_ty == mem.nil_type_id || t_ty == mem.nil_type_id {
-			break
-		}
-		if !in_callback && s_ty != t_ty && c.null_undef_mask(s_ty) == c.null_undef_mask(t_ty) {
-			s_cb := c.get_single_call_signature(c.get_non_nullable_type(s_ty))
-			if s_cb != mem.nil_signature_id && !c.store.get_sig(s_cb).has_type_predicate() {
-				t_cb := c.get_single_call_signature(c.get_non_nullable_type(t_ty))
-				if t_cb != mem.nil_signature_id && !c.store.get_sig(t_cb).has_type_predicate() {
-					cb_mode := if strict_fn {
-						sig_mode_strict_callback
-					} else {
-						sig_mode_bivariant_callback
-					}
-					if c.relate_signatures_ex(t_cb, s_cb, mut state, cb_mode) == .false_ {
-						state.in_signature = was_in_sig
-						return .false_
-					}
-					continue
+		in_callback := (sig_mode & sig_mode_callback) != 0
+		strict_fn := !in_callback && c.strict_function_types()
+			&& (eff_ssig.flags & sig_is_method) == 0 && (tsig.flags & sig_is_method) == 0
+		s_eff_len, s_has_rest, _ := c.sig_eff_param_shape(eff_ssig_id)
+
+		// If both signatures end in a tuple/tuple-union rest parameter at the same index, compare rest types directly
+		if eff_ssig.params_len > 0 && eff_ssig.params_len == tsig.params_len
+			&& c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
+			&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest {
+			s_rest_pt := c.get_sig_param_type_raw(eff_ssig_id, eff_ssig.params_len - 1)
+			t_rest_pt := c.get_sig_param_type_raw(target_id, tsig.params_len - 1)
+			if (c.store.flags(s_rest_pt) & tf_union) != 0
+				|| (c.store.flags(t_rest_pt) & tf_union) != 0 {
+				rest_ok := if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
+					c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
+				} else {
+					c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
+						|| c.relate_types(s_rest_pt, t_rest_pt, mut state) != .false_
+				}
+				if !rest_ok {
+					state.in_signature = was_in_sig
+					return .false_
 				}
 			}
 		}
-		if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
-			// Contravariant: target param assignable to source param
-			if c.relate_types(t_ty, s_ty, mut state) == .false_ {
-				state.in_signature = was_in_sig
-				return .false_
-			}
+
+		// Parameter-by-parameter check
+		max_p := if s_eff_len > t_eff_len {
+			s_eff_len
 		} else {
-			// Bivariant
-			if c.relate_types(t_ty, s_ty, mut state) == .false_
-				&& c.relate_types(s_ty, t_ty, mut state) == .false_ {
-				state.in_signature = was_in_sig
-				return .false_
+			t_eff_len
+		}
+		for i in 0 .. max_p {
+			s_ty := c.get_sig_param_type_at(eff_ssig_id, i, s_has_rest)
+			t_ty := c.get_sig_param_type_at(target_id, i, t_has_rest)
+			if s_ty == mem.nil_type_id || t_ty == mem.nil_type_id {
+				break
+			}
+			if !in_callback && s_ty != t_ty
+				&& (c.store.flags(s_ty) & (tf_object | tf_union)) != 0
+				&& (c.store.flags(t_ty) & (tf_object | tf_union)) != 0
+				&& c.null_undef_mask(s_ty) == c.null_undef_mask(t_ty) {
+				s_cb := c.get_single_call_signature(c.get_non_nullable_type(s_ty))
+				if s_cb != mem.nil_signature_id && !c.store.get_sig(s_cb).has_type_predicate() {
+					t_cb := c.get_single_call_signature(c.get_non_nullable_type(t_ty))
+					if t_cb != mem.nil_signature_id && !c.store.get_sig(t_cb).has_type_predicate() {
+						cb_mode := if strict_fn {
+							sig_mode_strict_callback
+						} else {
+							sig_mode_bivariant_callback
+						}
+						if c.relate_signatures_ex(t_cb, s_cb, mut state, cb_mode) == .false_ {
+							state.in_signature = was_in_sig
+							return .false_
+						}
+						continue
+					}
+				}
+			}
+			if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
+				// Contravariant: target param assignable to source param
+				if c.relate_types(t_ty, s_ty, mut state) == .false_ {
+					state.in_signature = was_in_sig
+					return .false_
+				}
+			} else {
+				// Bivariant
+				if c.relate_types(t_ty, s_ty, mut state) == .false_
+					&& c.relate_types(s_ty, t_ty, mut state) == .false_ {
+					state.in_signature = was_in_sig
+					return .false_
+				}
 			}
 		}
 	}
