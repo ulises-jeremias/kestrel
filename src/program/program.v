@@ -952,6 +952,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		mut local_res := WorkerModResCache{}
 		mut klib_scratch := []u8{cap: 65536}
 		mut dyn_remap_buf := []mem.AtomId{}
+		read_scratch := unsafe { &u8(mem.alloc_noscan_raw(65536)) }
 		for queue.head < queue.len {
 			if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 				prog.cancelled = true
@@ -963,8 +964,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 			mut r := parsed_pool.slot_ptr(p_idx)
 			process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
 				opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut klib_scratch,
-				mut dyn_remap_buf, lib_dir, case_sensitive, allow_js, is_inc, explain,
-				is_os_fs, drop_no_check_slabs, timing_mode, prog.cancel, mut r)
+				mut dyn_remap_buf, read_scratch, 65536, lib_dir, case_sensitive, allow_js,
+				is_inc, explain, is_os_fs, drop_no_check_slabs, timing_mode, prog.cancel, mut r)
 			if r.ok {
 				for rr in r.next_refs {
 					cand_idx := i32(parsed_pool.len)
@@ -984,6 +985,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 		local_res.free()
 		unsafe {
 			klib_scratch.free()
+			if !isnil(read_scratch) {
+				mem.free_noscan(read_scratch)
+			}
 		}
 		if dyn_remap_buf.cap > 0 {
 			mem.free_unmanaged_array(mut dyn_remap_buf)
@@ -1656,17 +1660,21 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 }
 
 fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
-	mut slot_ptrs := []&ParsedFileJobResult{len: 16, init: unsafe { &ParsedFileJobResult(nil) }}
+	mut slot_ptrs := []&ParsedFileJobResult{len: 32, init: unsafe { &ParsedFileJobResult(nil) }}
 	mut push_refs := []u32{cap: 256}
 	mut lib_push_refs := []u32{cap: 64}
 	mut overflow_jobs := []PendingFileJob{}
 	mut local_seen := UnmanagedPtrStrU8Set{}
 	mut klib_scratch := []u8{cap: 65536}
 	mut dyn_remap_buf := []mem.AtomId{}
+	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(65536)) }
 	defer {
 		local_seen.clear()
 		unsafe {
 			klib_scratch.free()
+			if !isnil(read_scratch) {
+				mem.free_noscan(read_scratch)
+			}
 			push_refs.free()
 			lib_push_refs.free()
 			overflow_jobs.free()
@@ -1713,6 +1721,8 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				} else {
 					1
 				}
+			} else if avail > 512 {
+				32
 			} else if avail > 128 {
 				16
 			} else if avail > 32 {
@@ -1801,8 +1811,9 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			mut r := slot_ptrs[i]
 			process_single_file_job(p.fsys, p.atoms, p.opts, p.target, p.lib_cache,
 				p.file_cache, p.resolver, p.res_mode_cache, mut local_res, mut klib_scratch,
-				mut dyn_remap_buf, p.lib_dir, p.case_sensitive, p.allow_js, p.compute_hash,
-				p.explain_files, p.is_os_fs, p.drop_no_check, p.timing_mode, p.cancel, mut r)
+				mut dyn_remap_buf, read_scratch, 65536, p.lib_dir, p.case_sensitive,
+				p.allow_js, p.compute_hash, p.explain_files, p.is_os_fs, p.drop_no_check,
+				p.timing_mode, p.cancel, mut r)
 			if r.ok {
 				if r.next_refs.len < 65536 {
 					hi := u32(i) << 16
@@ -2607,7 +2618,42 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult) {
 	}
 }
 
-fn read_os_source_fast(path string) (u8, string) {
+@[inline]
+fn decode_scratch_bytes_exact(src &u8, total int) string {
+	if total <= 0 {
+		return ''
+	}
+	if total >= 3 && unsafe { src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF } {
+		n := total - 3
+		mut out := unsafe { malloc_noscan(n + 1) }
+		if isnil(out) {
+			return ''
+		}
+		unsafe {
+			if n > 0 {
+				vmemcpy(out, src + 3, n)
+			}
+			out[n] = 0
+			return tos(out, n)
+		}
+	}
+	if _unlikely_(total >= 2 && unsafe {
+		(src[0] == 0xFF && src[1] == 0xFE) || (src[0] == 0xFE && src[1] == 0xFF)
+	}) {
+		return decode_utf16_bytes(src, total)
+	}
+	mut out := unsafe { malloc_noscan(total + 1) }
+	if isnil(out) {
+		return ''
+	}
+	unsafe {
+		vmemcpy(out, src, total)
+		out[total] = 0
+		return tos(out, total)
+	}
+}
+
+fn read_os_source_fast_buf(path string, scratch &u8, scratch_cap int) (u8, string) {
 	$if linux && !freestanding && !syscalls {
 		if path.len == 0 {
 			return 2, ''
@@ -2622,6 +2668,113 @@ fn read_os_source_fast(path string) (u8, string) {
 				return 3, ''
 			}
 			return 0, ''
+		}
+		if !isnil(scratch) && scratch_cap > 0 {
+			mut total := 0
+			for total < scratch_cap {
+				n := unsafe { C.read(fd, scratch + total, scratch_cap - total) }
+				if n < 0 {
+					err_no := C.errno
+					if err_no == C.EINTR {
+						continue
+					}
+					unsafe {
+						C.close(fd)
+					}
+					if err_no == C.EISDIR {
+						return 2, ''
+					}
+					return 0, ''
+				}
+				if n == 0 {
+					unsafe {
+						C.close(fd)
+					}
+					return 1, decode_scratch_bytes_exact(scratch, total)
+				}
+				total += int(n)
+				// Regular Linux local files < scratch_cap complete in a single read (skipping fstat)
+				if total < scratch_cap {
+					unsafe {
+						C.close(fd)
+					}
+					return 1, decode_scratch_bytes_exact(scratch, total)
+				}
+			}
+			mut st := C.stat{}
+			if unsafe { C.fstat(fd, &st) } != 0 {
+				unsafe {
+					C.close(fd)
+				}
+				return 0, ''
+			}
+			ft := st.st_mode & os.s_ifmt
+			if ft != os.s_ifreg {
+				unsafe {
+					C.close(fd)
+				}
+				if ft == os.s_ifdir {
+					return 2, ''
+				}
+				return 0, ''
+			}
+			sz := int(st.st_size)
+			if sz <= total {
+				unsafe {
+					C.close(fd)
+				}
+				return 1, decode_scratch_bytes_exact(scratch, total)
+			}
+			mut buf := unsafe { malloc_noscan(sz + 1) }
+			if isnil(buf) {
+				unsafe {
+					C.close(fd)
+				}
+				return 0, ''
+			}
+			unsafe {
+				vmemcpy(buf, scratch, total)
+			}
+			for total < sz {
+				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					unsafe {
+						C.close(fd)
+						free(buf)
+					}
+					return 0, ''
+				}
+				if n == 0 {
+					break
+				}
+				total += int(n)
+			}
+			unsafe {
+				C.close(fd)
+			}
+			if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+				unsafe {
+					vmemmove(buf, buf + 3, total - 3)
+					buf[total - 3] = 0
+					return 1, tos(buf, total - 3)
+				}
+			}
+			if _unlikely_(total >= 2 && unsafe {
+				(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+			}) {
+				out := decode_utf16_bytes(unsafe { &u8(buf) }, total)
+				unsafe {
+					free(buf)
+				}
+				return 1, out
+			}
+			unsafe {
+				buf[total] = 0
+				return 1, tos(buf, total)
+			}
 		}
 		mut st := C.stat{}
 		if unsafe { C.fstat(fd, &st) } != 0 {
@@ -2699,7 +2852,7 @@ fn read_os_source_fast(path string) (u8, string) {
 	return 0, ''
 }
 
-fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, timing_mode u8, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
+fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, read_scratch &u8, read_scratch_cap int, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, timing_mode u8, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.implied_format = .commonjs
 	job := &res.job
 	want_diag_times := timing_mode >= 1
@@ -2744,7 +2897,7 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	mut used_fallback := false
 	mut os_status := u8(0)
 	if is_os_fs {
-		os_status, text = read_os_source_fast(job.file_name)
+		os_status, text = read_os_source_fast_buf(job.file_name, read_scratch, read_scratch_cap)
 	}
 	if os_status == 1 {
 	} else if os_status == 3 {

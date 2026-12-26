@@ -1271,3 +1271,69 @@ fn test_wave30_precheck_ts_text_release_exact_error_spans() {
 	}
 	prog.free()
 }
+
+fn test_wave31_3syscall_scratch_read_boundaries_and_sharded_read_file() {
+	tmp := make_temp_dir('w31_3syscall_read')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os_fs := fs.new_os_fs()
+	mut sc := new_sharded_dir_cache(os_fs)
+	defer {
+		sc.free()
+	}
+
+	// Test ShardedDirCache.read_file on exact 4096B, >4096B, BOM, empty, dir
+	exact4k := 'x'.repeat(4096)
+	over4k := 'y'.repeat(6000)
+	p4k := fs.combine_paths(tmp, 'exact4k.txt')
+	p5k := fs.combine_paths(tmp, 'over4k.txt')
+	pbom := fs.combine_paths(tmp, 'bom.txt')
+	os.write_file(p4k, exact4k) or { panic(err) }
+	os.write_file(p5k, over4k) or { panic(err) }
+	os.write_file(pbom, '\xef\xbb\xbfhello') or { panic(err) }
+	assert sc.read_file(tmp) == none
+	assert (sc.read_file(p4k) or { '' }) == exact4k
+	assert (sc.read_file(p5k) or { '' }) == over4k
+	assert (sc.read_file(pbom) or { '' }) == 'hello'
+
+	// Test Program worker 64KB read_scratch boundaries (small, exact 65536B, >65536B)
+	small_ts := fs.combine_paths(tmp, 'small.ts')
+	exact64k_ts := fs.combine_paths(tmp, 'exact64k.ts')
+	big70k_ts := fs.combine_paths(tmp, 'big70k.ts')
+	pad64k := '// ' + 'z'.repeat(65536 - 27) + '\nexport const e64: number = "bad";\n'
+	// Construct exact 65536B valid TS file
+	exact_body := 'export const ok64 = 1;\n'
+	exact_src := '// ' + 'a'.repeat(65536 - exact_body.len - 4) + '\n' + exact_body
+	assert exact_src.len == 65536
+	big_src := '// ' + 'b'.repeat(70000) + '\nexport const bigErr: number = "oops";\n'
+	_ = pad64k
+
+	os.write_file(small_ts, 'export const ok1: number = 1;\n') or { panic(err) }
+	os.write_file(exact64k_ts, exact_src) or { panic(err) }
+	os.write_file(big70k_ts, big_src) or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [small_ts, exact64k_ts, big70k_ts]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	diags := prog.check_and_emit(false)
+	assert diags.len == 1
+	assert diags[0].file_name == big70k_ts
+	assert diags[0].code == 2322
+	for sf in prog.files {
+		if sf.file_name == exact64k_ts {
+			assert sf.source_len() == 65536
+		} else if sf.file_name == big70k_ts {
+			assert sf.source_len() == big_src.len
+		}
+	}
+	prog.free()
+}

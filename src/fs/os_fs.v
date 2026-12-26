@@ -87,88 +87,152 @@ pub fn (f &OsFS) directory_exists(path string) bool {
 	return os.is_dir(path)
 }
 
+@[inline]
+fn decode_os_scratch_bytes(src &u8, total int) string {
+	if total <= 0 {
+		return ''
+	}
+	if total >= 3 && unsafe { src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF } {
+		n := total - 3
+		mut out := unsafe { malloc_noscan(n + 1) }
+		if isnil(out) {
+			return ''
+		}
+		unsafe {
+			if n > 0 {
+				vmemcpy(out, src + 3, n)
+			}
+			out[n] = 0
+			return tos(out, n)
+		}
+	}
+	if _unlikely_(total >= 2 && unsafe {
+		(src[0] == 0xFF && src[1] == 0xFE) || (src[0] == 0xFE && src[1] == 0xFF)
+	}) {
+		return decode_utf16_source_bytes(unsafe { tos(src, total) })
+	}
+	mut out := unsafe { malloc_noscan(total + 1) }
+	if isnil(out) {
+		return ''
+	}
+	unsafe {
+		vmemcpy(out, src, total)
+		out[total] = 0
+		return tos(out, total)
+	}
+}
+
 pub fn (f &OsFS) read_file(path string) ?string {
 	$if linux && !freestanding && !syscalls {
 		if path.len == 0 {
 			return none
 		}
-		fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
-		if fd < 0 {
-			return none
-		}
-		mut st := C.stat{}
-		if unsafe { C.fstat(fd, &st) } != 0 {
-			unsafe {
-				C.close(fd)
+		if !path.starts_with('/proc/') && !path.starts_with('/sys/') {
+			fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
+			if fd < 0 {
+				return none
 			}
-			return none
-		}
-		if (st.st_mode & os.s_ifmt) != os.s_ifreg {
-			unsafe {
-				C.close(fd)
-			}
-			return none
-		}
-		sz := int(st.st_size)
-		if sz <= 0 {
-			unsafe {
-				C.close(fd)
-			}
-			if path.starts_with('/proc/') || path.starts_with('/sys/') {
-				content := os.read_file(path) or { return none }
-				return decode_source_bytes(content)
-			}
-			return ''
-		}
-		mut buf := unsafe { malloc_noscan(sz + 1) }
-		if isnil(buf) {
-			unsafe {
-				C.close(fd)
-			}
-			return none
-		}
-		mut total := 0
-		for total < sz {
-			n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
-			if n < 0 {
-				if C.errno == C.EINTR {
-					continue
+			mut sbuf := [4096]u8{}
+			mut total := 0
+			for total < 4096 {
+				n := unsafe { C.read(fd, &sbuf[0] + total, 4096 - total) }
+				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					unsafe {
+						C.close(fd)
+					}
+					return none
 				}
+				if n == 0 {
+					unsafe {
+						C.close(fd)
+					}
+					return decode_os_scratch_bytes(unsafe { &u8(&sbuf[0]) }, total)
+				}
+				total += int(n)
+				if total < 4096 {
+					unsafe {
+						C.close(fd)
+					}
+					return decode_os_scratch_bytes(unsafe { &u8(&sbuf[0]) }, total)
+				}
+			}
+			mut st := C.stat{}
+			if unsafe { C.fstat(fd, &st) } != 0 {
 				unsafe {
 					C.close(fd)
-					free(buf)
 				}
 				return none
 			}
-			if n == 0 {
-				break
+			if (st.st_mode & os.s_ifmt) != os.s_ifreg {
+				unsafe {
+					C.close(fd)
+				}
+				return none
 			}
-			total += int(n)
-		}
-		unsafe {
-			C.close(fd)
-		}
-		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+			sz := int(st.st_size)
+			if sz <= total {
+				unsafe {
+					C.close(fd)
+				}
+				return decode_os_scratch_bytes(unsafe { &u8(&sbuf[0]) }, total)
+			}
+			mut buf := unsafe { malloc_noscan(sz + 1) }
+			if isnil(buf) {
+				unsafe {
+					C.close(fd)
+				}
+				return none
+			}
 			unsafe {
-				vmemmove(buf, buf + 3, total - 3)
-				buf[total - 3] = 0
-				return tos(buf, total - 3)
+				vmemcpy(buf, &sbuf[0], total)
 			}
-		}
-		if total >= 2 && unsafe {
-			(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
-		} {
-			raw := unsafe { tos(buf, total) }
-			decoded := decode_utf16_source_bytes(raw)
+			for total < sz {
+				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					unsafe {
+						C.close(fd)
+						free(buf)
+					}
+					return none
+				}
+				if n == 0 {
+					break
+				}
+				total += int(n)
+			}
 			unsafe {
-				free(buf)
+				C.close(fd)
 			}
-			return decoded
+			if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+				unsafe {
+					vmemmove(buf, buf + 3, total - 3)
+					buf[total - 3] = 0
+					return tos(buf, total - 3)
+				}
+			}
+			if total >= 2 && unsafe {
+				(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+			} {
+				raw := unsafe { tos(buf, total) }
+				decoded := decode_utf16_source_bytes(raw)
+				unsafe {
+					free(buf)
+				}
+				return decoded
+			}
+			unsafe {
+				buf[total] = 0
+				return tos(buf, total)
+			}
 		}
-		unsafe {
-			buf[total] = 0
-			return tos(buf, total)
-		}
+		content := os.read_file(path) or { return none }
+		return decode_source_bytes(content)
 	}
 	content := os.read_file(path) or { return none }
 	return decode_source_bytes(content)

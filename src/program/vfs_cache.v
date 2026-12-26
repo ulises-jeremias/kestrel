@@ -156,7 +156,7 @@ fn (mut m UnmanagedStrU8Map) rehash(new_cap int) {
 
 @[direct_array_access; inline]
 fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
-	if m.slots.len == 0 || key == '' {
+	if m.slots.len == 0 || key.len == 0 {
 		return 0
 	}
 	mut idx := u32(h) & m.mask
@@ -167,7 +167,7 @@ fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
 		}
 		if s.hash == h && s.len == u32(key.len) {
 			unsafe {
-				if C.memcmp(&m.text_arena[s.off], key.str, key.len) == 0 {
+				if mem.mem_eq_simd(&m.text_arena[s.off], key.str, key.len) {
 					return s.val
 				}
 			}
@@ -179,7 +179,7 @@ fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
 
 @[direct_array_access]
 fn (m &UnmanagedStrU8Map) get(key string) u8 {
-	if m.slots.len == 0 || key == '' {
+	if m.slots.len == 0 || key.len == 0 {
 		return 0
 	}
 	return m.get_with_hash(key, hash_bytes_64(key.str, key.len))
@@ -187,7 +187,7 @@ fn (m &UnmanagedStrU8Map) get(key string) u8 {
 
 @[direct_array_access]
 fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
-	if key == '' {
+	if key.len == 0 {
 		return
 	}
 	if m.slots.len == 0 {
@@ -230,7 +230,7 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 		}
 		if s.hash == h && s.len == u32(key.len) {
 			unsafe {
-				if C.memcmp(&m.text_arena[s.off], key.str, key.len) == 0 {
+				if mem.mem_eq_simd(&m.text_arena[s.off], key.str, key.len) {
 					m.slots[idx].val = val
 					return
 				}
@@ -680,7 +680,7 @@ fn split_parent_and_hash(norm string) (string, bool, u64, u64) {
 	}
 	parent_len := if last_slash == 0 { 1 } else { last_slash }
 	parent := norm[..parent_len]
-	if parent == '' || parent == norm {
+	if parent.len == 0 || parent == norm {
 		return '', false, 0, hash_bytes_64(norm.str, n)
 	}
 	mut h := u64(0xcbf29ce484222325)
@@ -1178,10 +1178,37 @@ pub fn (c &ShardedDirCache) directory_exists(path string) bool {
 // read_file reads the UTF-8 decoded contents of `path` from the underlying VFS.
 pub fn (c &ShardedDirCache) read_file(path string) ?string {
 	$if linux && !freestanding && !syscalls {
-		if c.is_os_fs && path != '' {
+		if c.is_os_fs && path.len > 0 && !path.starts_with('/proc/') && !path.starts_with('/sys/') {
 			fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
 			if fd < 0 {
 				return none
+			}
+			mut sbuf := [4096]u8{}
+			mut total := 0
+			for total < 4096 {
+				n := unsafe { C.read(fd, &sbuf[0] + total, 4096 - total) }
+				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					unsafe {
+						C.close(fd)
+					}
+					return none
+				}
+				if n == 0 {
+					unsafe {
+						C.close(fd)
+					}
+					return decode_scratch_bytes_exact(unsafe { &u8(&sbuf[0]) }, total)
+				}
+				total += int(n)
+				if total < 4096 {
+					unsafe {
+						C.close(fd)
+					}
+					return decode_scratch_bytes_exact(unsafe { &u8(&sbuf[0]) }, total)
+				}
 			}
 			mut st := C.stat{}
 			if unsafe { C.fstat(fd, &st) } != 0 {
@@ -1204,11 +1231,11 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				return c.base.read_file(path)
 			}
 			sz := int(st.st_size)
-			if sz <= 0 {
+			if sz <= total {
 				unsafe {
 					C.close(fd)
 				}
-				return ''
+				return decode_scratch_bytes_exact(unsafe { &u8(&sbuf[0]) }, total)
 			}
 			mut buf := unsafe { malloc_noscan(sz + 1) }
 			if isnil(buf) {
@@ -1217,10 +1244,15 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				}
 				return none
 			}
-			mut total := 0
+			unsafe {
+				vmemcpy(buf, &sbuf[0], total)
+			}
 			for total < sz {
 				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
 				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
 					unsafe {
 						C.close(fd)
 						free(buf)
@@ -1236,11 +1268,11 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				C.close(fd)
 			}
 			if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
-				out := unsafe { tos(buf + 3, total - 3).clone() }
 				unsafe {
-					free(buf)
+					vmemmove(buf, buf + 3, total - 3)
+					buf[total - 3] = 0
+					return tos(buf, total - 3)
 				}
-				return out
 			}
 			if _unlikely_(total >= 2 && unsafe {
 				(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
@@ -1331,8 +1363,9 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 pub fn (c &ShardedDirCache) realpath(path string) string {
 	mut self := unsafe { c }
 	en := stdatomic.load_u64(&self.enabled) != 0
+	mut si := 0
 	if en {
-		si := vfs_shard_idx(path)
+		si = vfs_shard_idx(path)
 		self.shards[si].mu.rlock()
 		if !isnil(self.shards[si].extra) {
 			if v := self.shards[si].extra.realpath_[path] {
@@ -1344,7 +1377,6 @@ pub fn (c &ShardedDirCache) realpath(path string) string {
 	}
 	res := self.base.realpath(path)
 	if en {
-		si := vfs_shard_idx(path)
 		self.shards[si].mu.lock()
 		mut ex := self.shards[si].ensure_extra()
 		ex.realpath_[path] = res
@@ -1357,8 +1389,9 @@ pub fn (c &ShardedDirCache) realpath(path string) string {
 pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 	mut self := unsafe { c }
 	en := stdatomic.load_u64(&self.enabled) != 0
+	mut si := 0
 	if en {
-		si := vfs_shard_idx(path)
+		si = vfs_shard_idx(path)
 		self.shards[si].mu.rlock()
 		if !isnil(self.shards[si].extra) {
 			if v := self.shards[si].extra.stat_[path] {
@@ -1370,7 +1403,6 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 	}
 	res := self.base.stat(path)
 	if en {
-		si := vfs_shard_idx(path)
 		self.shards[si].mu.lock()
 		mut ex := self.shards[si].ensure_extra()
 		ex.stat_[path] = res

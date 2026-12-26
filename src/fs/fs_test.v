@@ -209,3 +209,35 @@ fn test_fast_posix_path_reduction_and_extensions() {
 	assert norm_deep.ends_with('/s138/leaf')
 	assert !norm_deep.contains('s139')
 }
+
+fn test_os_fs_read_file_3syscall_boundaries() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_fs_w31_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os_fs := new_os_fs()
+
+	// Directory returns none
+	assert os_fs.read_file(tmp) == none
+	// Empty file
+	empty_p := os.join_path(tmp, 'empty.txt')
+	os.write_file(empty_p, '') or { panic(err) }
+	assert (os_fs.read_file(empty_p) or { 'fail' }) == ''
+	// Exact 4096B boundary + >4096B + UTF-8 BOM + UTF-16 LE BOM
+	exact4k := 'a'.repeat(4096)
+	over4k := 'b'.repeat(5000)
+	p4k := os.join_path(tmp, 'exact4k.txt')
+	p5k := os.join_path(tmp, 'over4k.txt')
+	pbom := os.join_path(tmp, 'bom.txt')
+	putf16 := os.join_path(tmp, 'utf16.txt')
+	os.write_file(p4k, exact4k) or { panic(err) }
+	os.write_file(p5k, over4k) or { panic(err) }
+	os.write_file(pbom, '\xef\xbb\xbf' + over4k) or { panic(err) }
+	os.write_file(putf16, '\xff\xfeA\x00B\x00') or { panic(err) }
+
+	assert (os_fs.read_file(p4k) or { '' }) == exact4k
+	assert (os_fs.read_file(p5k) or { '' }) == over4k
+	assert (os_fs.read_file(pbom) or { '' }) == over4k
+	assert (os_fs.read_file(putf16) or { '' }) == 'AB'
+}
