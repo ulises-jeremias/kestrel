@@ -40,7 +40,8 @@ pub const sym_module_exports = SymbolFlags(1) << 27 // Symbol for CommonJS `modu
 pub const sym_const_enum_only_module = SymbolFlags(1) << 28 // Module contains only const enums or modules with only const enums
 pub const sym_replaceable_by_method = SymbolFlags(1) << 29 // JS constructor-declared property replaceable by method
 pub const sym_global_lookup = SymbolFlags(1) << 30 // Flag to signal global lookup
-pub const sym_all = (SymbolFlags(1) << 30) - 1 // All flags except sym_global_lookup
+pub const sym_needs_def_assign = SymbolFlags(1) << 31 // Non-ambient VariableDeclaration without initializer or `!`, outside for-in/for-of
+pub const sym_all = (SymbolFlags(1) << 30) - 1 // All flags except sym_global_lookup / sym_needs_def_assign
 
 // Composite symbol flag masks
 pub const sym_enum = sym_regular_enum | sym_const_enum

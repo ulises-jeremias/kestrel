@@ -2490,15 +2490,38 @@ fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) 
 				}
 			}
 		}
+		mut extra_def_assign := sym_none
+		if !b.sf.is_declaration_file && b.sf.kind(node) == .variable_declaration {
+			vd := b.sf.tree.as_variable_decl(node)
+			if vd.initializer == mem.nil_node_id
+				&& (get_combined_modifier_flags(b.sf, node) & ast.mf_ambient) == 0
+				&& b.sf.tree.get_node_field_row(node, &ast.slot_exclamation_token) == mem.nil_node_id {
+				parent := b.sf.tree.parent(node)
+				mut in_for := false
+				if parent != mem.nil_node_id {
+					gp := b.sf.tree.parent(parent)
+					if gp != mem.nil_node_id {
+						gpk := b.sf.kind(gp)
+						if gpk == .for_in_statement || gpk == .for_of_statement {
+							in_for = true
+						}
+					}
+				}
+				if !in_for {
+					extra_def_assign = sym_needs_def_assign
+				}
+			}
+		}
 		if is_variable_declaration_initialized_to_require_atom(b.sf, node, b.cached.require_kw) {
 			b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
 		} else if is_block_or_catch_scoped(b.sf, node) {
-			b.bind_block_scoped_declaration(node, sym_block_scoped_variable, sym_block_scoped_variable_excludes)
+			b.bind_block_scoped_declaration(node, sym_block_scoped_variable | extra_def_assign,
+				sym_block_scoped_variable_excludes)
 		} else if is_part_of_parameter_declaration(b.sf, node) {
 			b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable,
 				sym_parameter_excludes)
 		} else {
-			b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable,
+			b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable | extra_def_assign,
 				sym_function_scoped_variable_excludes)
 		}
 	}

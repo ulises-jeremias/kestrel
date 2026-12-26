@@ -75,22 +75,17 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			&& c.sf.kind(c.sf.tree.parent(top_flow.node)) == .object_literal_expression)
 	if (top_flow.flags & binder.flow_start) != 0 && !is_closure_start
 		&& (initial_type == mem.nil_type_id || initial_type == declared_type) {
-		if c.flow_depth == 0 && c.strict_null_checks() && !c.sf.is_declaration_file
-			&& c.sf.kind(reference) == .identifier {
+		if _unlikely_(c.flow_depth == 0 && !c.suppress_errors && c.strict_null_checks()
+			&& !c.sf.is_declaration_file && c.sf.kind(reference) == .identifier) {
 			tsym := c.get_resolved_symbol(reference)
 			if tsym != nil_global_symbol_id
-				&& c.is_variable_requiring_definite_assignment(tsym, reference) {
-				c.flow_seen_scratch.clear()
-				if !c.is_definitely_assigned_at_flow(flow, tsym, 0) {
-					if !c.type_includes_undefined_or_void(declared_type) {
-						c.error_at_node(reference, 2454, c.sf.tree.text_of(reference))
-					}
-				}
+				&& (c.env.get_symbol_compact(tsym).flags & binder.sym_needs_def_assign) != 0 {
+				c.check_ts2454_at_flow(flow, tsym, reference, declared_type)
 			}
 		}
 		return declared_type
 	}
-	if c.active_flow_refs.contains(rkey) {
+	if c.flow_depth > 0 && c.active_flow_refs.contains(rkey) {
 		return declared_type
 	}
 	mut state := unsafe { &c.flow_state_pool[c.flow_depth] }
@@ -197,14 +192,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 					declared_type: declared_type
 					result_type:   declared_type
 				})
-				if maybe_def_assign && c.flow_depth == 0 && c.strict_null_checks()
-					&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
-					c.flow_seen_scratch.clear()
-					if !c.is_definitely_assigned_at_flow(flow, target_sym, 0) {
-						if !c.type_includes_undefined_or_void(declared_type) {
-							c.error_at_node(reference, 2454, c.sf.tree.text_of(reference))
-						}
-					}
+				if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
+					&& c.strict_null_checks()) {
+					c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
 				}
 				return declared_type
 			}
@@ -235,14 +225,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 					declared_type: declared_type
 					result_type:   ent.result_type
 				})
-				if maybe_def_assign && c.flow_depth == 0 && c.strict_null_checks()
-					&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
-					c.flow_seen_scratch.clear()
-					if !c.is_definitely_assigned_at_flow(flow, target_sym, 0) {
-						if !c.type_includes_undefined_or_void(declared_type) {
-							c.error_at_node(reference, 2454, c.sf.tree.text_of(reference))
-						}
-					}
+				if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
+					&& c.strict_null_checks()) {
+					c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
 				}
 				return ent.result_type
 			}
@@ -277,17 +262,25 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		result_type:   eff_res
 	})
 	// Check definite assignment (TS2454) for uninitialized non-optional variables
-	if maybe_def_assign && c.flow_depth == 0 && c.strict_null_checks()
-		&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
-		// If flow reaches FlowStart with initial_type (unassigned) and declared_type doesn't include undefined
-		c.flow_seen_scratch.clear()
-		if !c.is_definitely_assigned_at_flow(flow, target_sym, 0) {
+	if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
+		&& c.strict_null_checks()) {
+		c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
+	}
+	return eff_res
+}
+
+@[noinline]
+fn (mut c Checker) check_ts2454_at_flow(flow mem.FlowId, sym_id GlobalSymbolId, reference mem.NodeId, declared_type mem.TypeId) {
+	if c.is_variable_requiring_definite_assignment(sym_id, reference) {
+		if c.flow_seen_scratch.count() > 0 {
+			c.flow_seen_scratch.clear()
+		}
+		if !c.is_definitely_assigned_at_flow(flow, sym_id, 0) {
 			if !c.type_includes_undefined_or_void(declared_type) {
 				c.error_at_node(reference, 2454, c.sf.tree.text_of(reference))
 			}
 		}
 	}
-	return eff_res
 }
 
 @[direct_array_access]
@@ -851,7 +844,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	list_buf_len := c.bf.flows.list_buf.len
 	mut back_dsts_buf := [64]int{}
 	mut back_dsts_len := 0
-	mut back_dsts_heap := []int{}
+	mut back_dsts_heap := empty_view[int]()
 	mut max_back_ant := 0
 	mut cond_cache_node := [64]mem.NodeId{}
 	mut cond_cache_mask := [64]u64{}
@@ -1476,7 +1469,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	fvp.set(u64(flow_id), entry_ty)
 	mut s_parts := [8]mem.TypeId{}
 	mut s_n := 0
-	mut h_parts := if ant_len > 8 { []mem.TypeId{cap: ant_len} } else { []mem.TypeId{} }
+	mut h_parts := if ant_len > 8 { []mem.TypeId{cap: ant_len} } else { empty_view[mem.TypeId]() }
 	mut all_same := true
 	mut first_ty := mem.nil_type_id
 	if (c.store.flags(entry_ty) & tf_never) == 0 {
@@ -5785,33 +5778,13 @@ fn (mut c Checker) get_sym_flow_meta(sym_id GlobalSymbolId) DeclContCacheEntry {
 	}
 	cs := c.env.get_symbol_compact(sym_id)
 	is_var := (cs.flags & binder.sym_variable) != 0
+	maybe_def_assign := (cs.flags & binder.sym_needs_def_assign) != 0
 	mut is_destr := false
-	mut maybe_def_assign := false
 	mut decl0_node := mem.nil_node_id
 	mut decl0_in_file := false
 	if cs.value_file == c.sf.file_id && cs.value_decl != mem.nil_node_id {
-		dk := c.sf.kind(cs.value_decl)
-		if is_var && cs.decl_len == 1 && dk == .binding_element {
+		if is_var && cs.decl_len == 1 && c.sf.kind(cs.value_decl) == .binding_element {
 			is_destr = true
-		} else if is_var && !c.sf.is_declaration_file && dk == .variable_declaration {
-			if (binder.get_combined_modifier_flags(c.sf, cs.value_decl) & ast.mf_ambient) == 0
-				&& c.sf.tree.initializer_of(cs.value_decl) == mem.nil_node_id
-				&& c.sf.tree.get_node_field_row(cs.value_decl, &ast.slot_exclamation_token) == mem.nil_node_id {
-				parent := c.sf.tree.parent(cs.value_decl)
-				mut in_for := false
-				if parent != mem.nil_node_id {
-					gp := c.sf.tree.parent(parent)
-					if gp != mem.nil_node_id {
-						gpk := c.sf.kind(gp)
-						if gpk == .for_in_statement || gpk == .for_of_statement {
-							in_for = true
-						}
-					}
-				}
-				if !in_for {
-					maybe_def_assign = true
-				}
-			}
 		}
 		if cs.decl_len == 1 {
 			decl0_node = cs.value_decl
