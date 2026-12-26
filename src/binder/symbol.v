@@ -646,6 +646,117 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 	}
 }
 
+// get_or_insert_new_decl looks up `atom` in `table_id` and returns `(sym_id, is_new)`.
+// On a miss, it allocates a fresh `SymbolData` initialized with `(flags, atom, decl, parent, value_decl)`
+// and inserts it directly without re-scanning small tables or double-probing on insert.
+@[direct_array_access]
+pub fn (mut p SymbolTablePool) get_or_insert_new_decl(table_id SymbolTableId, atom mem.AtomId, mut symbols SymbolSlab, flags SymbolFlags, decl mem.NodeId, parent mem.SymbolId, value_decl mem.NodeId) (mem.SymbolId, bool) {
+	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
+		return symbols.alloc_decl(flags, atom, decl, parent, value_decl), true
+	}
+	mut tbl := &p.tables[table_id]
+	if _likely_(tbl.use_small) {
+		n := int(tbl.small_len)
+		off := int(tbl.small_off)
+		for i := off; i < off + n; i++ {
+			if p.arena_keys[i] == atom {
+				return p.arena_vals[i], false
+			}
+		}
+		sym := symbols.alloc_decl(flags, atom, decl, parent, value_decl)
+		if _likely_(n < int(tbl.small_cap)) {
+			p.arena_keys[off + n] = atom
+			p.arena_vals[off + n] = sym
+			tbl.small_len++
+			return sym, true
+		}
+		p.insert_new_small_grow(table_id, atom, sym)
+		return sym, true
+	}
+	if _likely_(tbl.use_unmanaged_map) {
+		ov_idx := tbl.small_off
+		existing := p.overflow[ov_idx].u_entries.get_or_zero(u32(atom))
+		if existing != 0 {
+			return mem.SymbolId(existing), false
+		}
+		sym := symbols.alloc_decl(flags, atom, decl, parent, value_decl)
+		p.insert_new_overflow(ov_idx, atom, sym)
+		return sym, true
+	}
+	if int(tbl.small_off) < p.legacy_overflow.len {
+		mut lov := &p.legacy_overflow[tbl.small_off]
+		if val := lov.entries.get(u32(atom)) {
+			return mem.SymbolId(val), false
+		}
+		sym := symbols.alloc_decl(flags, atom, decl, parent, value_decl)
+		lov.keys << atom
+		lov.entries.set(u32(atom), u32(sym))
+		return sym, true
+	}
+	return symbols.alloc_decl(flags, atom, decl, parent, value_decl), true
+}
+
+@[direct_array_access; noinline]
+fn (mut p SymbolTablePool) insert_new_small_grow(table_id SymbolTableId, atom mem.AtomId, sym mem.SymbolId) {
+	mut tbl := &p.tables[table_id]
+	n := int(tbl.small_len)
+	off := int(tbl.small_off)
+	if n < small_table_max_cap {
+		if tbl.small_cap > 0 && off + int(tbl.small_cap) == p.arena_keys.len {
+			p.small_alloc_chunk(small_table_max_cap - int(tbl.small_cap))
+			p.arena_keys[off + n] = atom
+			p.arena_vals[off + n] = sym
+			tbl.small_cap = u16(small_table_max_cap)
+			tbl.small_len = u16(n + 1)
+			return
+		}
+		new_cap := if tbl.small_cap == 0 { 4 } else { small_table_max_cap }
+		new_off := p.small_alloc_chunk(new_cap)
+		mut t2 := &p.tables[table_id]
+		for i := 0; i < n; i++ {
+			p.arena_keys[int(new_off) + i] = p.arena_keys[off + i]
+			p.arena_vals[int(new_off) + i] = p.arena_vals[off + i]
+		}
+		p.arena_keys[int(new_off) + n] = atom
+		p.arena_vals[int(new_off) + n] = sym
+		t2.small_off = new_off
+		t2.small_cap = u16(new_cap)
+		t2.small_len = u16(n + 1)
+		return
+	}
+	p.promote_small(table_id)
+	tbl = &p.tables[table_id]
+	if tbl.use_unmanaged_map {
+		p.insert_new_overflow(tbl.small_off, atom, sym)
+		return
+	}
+	mut lov := &p.legacy_overflow[tbl.small_off]
+	lov.keys << atom
+	lov.entries.set(u32(atom), u32(sym))
+}
+
+@[direct_array_access; noinline]
+fn (mut p SymbolTablePool) insert_new_overflow(ov_idx u32, atom mem.AtomId, sym mem.SymbolId) {
+	mut ov := &p.overflow[ov_idx]
+	if ov.u_entries.set_if_absent(u32(atom), u32(sym)) {
+		sync_vals := ov.u_vals.len == ov.u_keys.len && ov.u_vals.cap > 0
+		if ov.u_keys.len >= ov.u_keys.cap {
+			grow_unmanaged_array_raw(mut ov.u_keys, ov.u_keys.len + 1)
+		}
+		if sync_vals && ov.u_vals.len >= ov.u_vals.cap {
+			grow_unmanaged_array_raw(mut ov.u_vals, ov.u_vals.len + 1)
+		}
+		unsafe {
+			(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
+			ov.u_keys.len++
+			if sync_vals {
+				(&mem.SymbolId(ov.u_vals.data))[ov.u_vals.len] = sym
+				ov.u_vals.len++
+			}
+		}
+	}
+}
+
 @[direct_array_access; inline]
 pub fn (p &SymbolTablePool) len(table_id SymbolTableId) int {
 	if _unlikely_(table_id == nil_symbol_table_id || int(table_id) >= p.tables.len) {
@@ -929,6 +1040,38 @@ pub fn (mut s SymbolSlab) alloc(flags SymbolFlags, name_atom mem.AtomId) mem.Sym
 	s.items << SymbolData{
 		flags:     flags
 		name_atom: name_atom
+	}
+	return id
+}
+
+@[direct_array_access; inline]
+pub fn (mut s SymbolSlab) alloc_decl(flags SymbolFlags, name_atom mem.AtomId, decl mem.NodeId, parent mem.SymbolId, value_decl mem.NodeId) mem.SymbolId {
+	id := mem.SymbolId(s.items.len)
+	if s.unmanaged {
+		if _unlikely_(s.items.len >= s.items.cap) {
+			grow_unmanaged_array_raw(mut s.items, s.items.len + 1)
+		}
+		unsafe {
+			mut slot := &(&SymbolData(s.items.data))[id]
+			*slot = SymbolData{
+				flags:      flags
+				name_atom:  name_atom
+				value_decl: value_decl
+				parent:     parent
+				decl_start: u32(decl)
+				decl_len:   1
+			}
+			s.items.len++
+		}
+		return id
+	}
+	s.items << SymbolData{
+		flags:      flags
+		name_atom:  name_atom
+		value_decl: value_decl
+		parent:     parent
+		decl_start: u32(decl)
+		decl_len:   1
 	}
 	return id
 }
