@@ -790,7 +790,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	size_hint := env.symbols.len
 	mut store := new_type_store_sized(true, env.atoms, size_hint)
 	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
-		8192
+		16384
 	} else if size_hint > 0 && size_hint <= 600_000 {
 		32768
 	} else {
