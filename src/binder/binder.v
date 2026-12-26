@@ -1776,23 +1776,8 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 					}
 					else {}
 				}
-				b.bind_call_expression(node)
-			} else if _likely_(!b.in_assignment_pattern
-				&& b.current_flow != b.bound.unreachable_flow) {
-				mut this_err := (fl & ast.nf_this_node_has_error) != 0
-				saved_err := b.seen_parse_error
-				b.seen_parse_error = false
-				b.bind_each_child_cls(node, cls)
-				if _unlikely_(b.seen_parse_error) {
-					this_err = true
-				}
-				if _unlikely_(this_err) {
-					b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
-				}
-				b.seen_parse_error = saved_err || this_err
-				b.suppress_ident_flow = prev_sup
-				return
 			}
+			b.bind_call_expression(node)
 		}
 		.type_alias_declaration {
 			b.bind_block_scoped_declaration(node, sym_type_alias, sym_type_alias_excludes)

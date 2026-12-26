@@ -701,3 +701,64 @@ fn test_wave44_binder_fast_paths_ts_and_js() {
 	bf_js.free()
 	sf_js.free()
 }
+
+fn test_wave44b_ts_call_expression_flow_and_optional_chain() {
+	src := '
+class Base { constructor(x: number) {} }
+class Derived extends Base {
+	items: string[] = [];
+	check(booleanSet: Set<string> | undefined, rest: string) {
+		super(1);
+		this.items.push(rest);
+		if (booleanSet?.has(rest)) {
+			return 1;
+		}
+		if (booleanSet?.has("other")) {
+			return 2;
+		}
+		return 0;
+	}
+}
+'
+	mut sf, mut bf := parse_and_bind('w44b_call_flow.ts', src, .ts)
+	mut has_arr_mut := false
+	mut has_call_flow := false
+	mut cond_count := 0
+	for i in 1 .. bf.flows.nodes.len {
+		f := unsafe { &bf.flows.nodes[i] }
+		if (f.flags & flow_array_mutation) != 0 {
+			has_arr_mut = true
+		}
+		if (f.flags & flow_call) != 0 {
+			has_call_flow = true
+		}
+		if (f.flags & flow_condition) != 0 {
+			cond_count++
+		}
+	}
+	assert has_arr_mut
+	assert has_call_flow
+	assert cond_count >= 2
+	// Ensure optional-chain short-circuiting produces branch labels without leaking unreachable flow.
+	mut label_count := 0
+	mut unreachable_count := 0
+	for i in 1 .. bf.flows.nodes.len {
+		f := unsafe { &bf.flows.nodes[i] }
+		if (f.flags & flow_unreachable) != 0 && mem.FlowId(i) != bf.unreachable_flow {
+			unreachable_count++
+		}
+		if (f.flags & flow_label) != 0 {
+			label_count++
+		}
+	}
+	assert label_count >= 1
+	assert unreachable_count == 0
+	bf.free()
+	sf.free()
+
+	mut sf_cjs, mut bf_cjs := parse_and_bind('w44b_cjs.ts', 'const mod = require("pkg");\n',
+		.ts)
+	assert bf_cjs.common_js_module_indicator != mem.nil_node_id
+	bf_cjs.free()
+	sf_cjs.free()
+}
