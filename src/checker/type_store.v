@@ -755,11 +755,13 @@ pub mut:
 	shared_sig_mat_map        &mem.SharedPairMap = unsafe { nil }
 	resolved_sym_cache        mem.FlatMapU64[u32]
 	shared_resolved_sym_cache &FastSharedPairCache = unsafe { nil }
+	shared_dts_node_types     &FastSharedPairCache = unsafe { nil }
 	fn_types_by_sig           PageSlab[u64]
 	tp_var_bits               PageSlab[u64]
 	sig_tp_var_bits           PageSlab[u64]
 	has_this_type_bits        PageSlab[u64]
 	has_this_count            u64
+	has_noinfer_flag          u64
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
 	atom_length            mem.AtomId
@@ -985,6 +987,15 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			1048576
 		})
+		if size_hint == 0 || size_hint > 32768 {
+			st.shared_dts_node_types = new_fast_shared_pair_cache(if is_small {
+				32768
+			} else if is_med {
+				131072
+			} else {
+				262144
+			})
+		}
 	} else {
 		st.resolved_sym_cache = mem.new_flat_map_u64[u32](1024)
 		st.str_lit_map = mem.new_flat_map_u32(64)
@@ -2079,15 +2090,44 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 
 @[direct_array_access; unsafe]
 fn hash_members_raw(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u64 {
-	if props_len == 1 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
-		p := unsafe { &props_ptr[0] }
-		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(1) << 32)
-		h ^= (u64(p.name_atom) << 32) | u64(p.prop_type)
-		h *= u64(0xbf58_476d_1ce4_e5b9)
-		h ^= (u64(p.decl_file_and_flags) << 32) | u64(p.aux_id)
-		h ^= u64(p.symbol)
-		h ^= h >> 31
-		return if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
+	if calls_len == 0 && ctors_len == 0 && indices_len == 0 {
+		if props_len == 1 {
+			p := unsafe { &props_ptr[0] }
+			mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(1) << 32)
+			h ^= (u64(p.name_atom) << 32) | u64(p.prop_type)
+			h *= u64(0xbf58_476d_1ce4_e5b9)
+			h ^= (u64(p.decl_file_and_flags) << 32) | u64(p.aux_id)
+			h ^= u64(p.symbol)
+			h ^= h >> 31
+			return if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
+		}
+		if props_len == 2 {
+			unsafe {
+				p0 := &props_ptr[0]
+				p1 := &props_ptr[1]
+				mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(2) << 32)
+				h = ((h ^ ((u64(p0.name_atom) << 32) | u64(p0.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p0.decl_file_and_flags) << 32) | u64(p0.aux_id)) ^ u64(p0.symbol)
+				h = (h << 13) | (h >> 51)
+				h = ((h ^ ((u64(p1.name_atom) << 32) | u64(p1.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p1.decl_file_and_flags) << 32) | u64(p1.aux_id)) ^ u64(p1.symbol)
+				h ^= h >> 31
+				return if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
+			}
+		}
+		if props_len == 3 {
+			unsafe {
+				p0 := &props_ptr[0]
+				p1 := &props_ptr[1]
+				p2 := &props_ptr[2]
+				mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(3) << 32)
+				h = ((h ^ ((u64(p0.name_atom) << 32) | u64(p0.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p0.decl_file_and_flags) << 32) | u64(p0.aux_id)) ^ u64(p0.symbol)
+				h = (h << 13) | (h >> 51)
+				h = ((h ^ ((u64(p1.name_atom) << 32) | u64(p1.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p1.decl_file_and_flags) << 32) | u64(p1.aux_id)) ^ u64(p1.symbol)
+				h = (h << 13) | (h >> 51)
+				h = ((h ^ ((u64(p2.name_atom) << 32) | u64(p2.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p2.decl_file_and_flags) << 32) | u64(p2.aux_id)) ^ u64(p2.symbol)
+				h ^= h >> 31
+				return if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
+			}
+		}
 	}
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(props_len) << 32) ^ (u64(calls_len) << 16) ^ (u64(ctors_len) << 8) ^ u64(indices_len)
 	unsafe {
@@ -2736,6 +2776,67 @@ pub fn (mut st TypeStore) publish_single_prop_member(id mem.TypeId, p0 PropertyI
 	return st.members.get_unchecked(winner)
 }
 
+@[direct_array_access; unsafe]
+pub fn (mut st TypeStore) publish_small_props_member(id mem.TypeId, props_ptr &PropertyInfo, props_len u32) &ResolvedMembers {
+	mid0 := st.get_members_id(id)
+	if mid0 != 0 {
+		return st.members.get_unchecked(mid0)
+	}
+	if st.shared && !isnil(st.fast_members_cache) {
+		h := unsafe {
+			hash_members_raw(props_ptr, props_len, unsafe { nil }, 0, unsafe { nil },
+				0, unsafe { nil }, 0)
+		}
+		if cached_mid := st.fast_members_cache.get(h) {
+			rm := st.members.get_unchecked(cached_mid)
+			if rm.props_len == props_len && rm.call_sigs_len == 0 && rm.ctor_sigs_len == 0
+				&& rm.indices_len == 0 {
+				p_view := st.props.view_ptr(rm.props_start, props_len)
+				if !isnil(p_view) {
+					mut diff := u32(0)
+					for i in 0 .. int(props_len) {
+						a := unsafe { &p_view[i] }
+						b := unsafe { &props_ptr[i] }
+						diff |= (a.name_atom ^ b.name_atom) | (a.prop_type ^ b.prop_type) | (a.decl_file_and_flags ^ b.decl_file_and_flags) | (a.symbol ^ b.symbol) | (a.aux_id ^ b.aux_id)
+					}
+					if diff == 0 {
+						winner := st.set_members_id_if_empty(id, cached_mid)
+						return st.members.get_unchecked(winner)
+					}
+				} else if unsafe {
+					st.cycle_members_match(rm, props_ptr, props_len, unsafe { nil }, 0,
+						unsafe { nil }, 0, unsafe { nil }, 0)
+				} {
+					winner := st.set_members_id_if_empty(id, cached_mid)
+					return st.members.get_unchecked(winner)
+				}
+			}
+		}
+		mut has_req := false
+		for i in 0 .. int(props_len) {
+			if !unsafe { props_ptr[i].is_optional() } {
+				has_req = true
+				break
+			}
+		}
+		p_st, p_ln := unsafe { st.props.alloc_slice_raw(props_ptr, int(props_len)) }
+		mid := st.members.alloc_one(ResolvedMembers{
+			props_start:       p_st
+			props_len:         p_ln
+			has_required_prop: has_req
+		})
+		st.fast_members_cache.insert_or_get(h, mid)
+		winner := st.set_members_id_if_empty(id, mid)
+		return st.members.get_unchecked(winner)
+	}
+	mid := unsafe {
+		st.find_or_alloc_members_raw(props_ptr, props_len, unsafe { nil }, 0, unsafe { nil },
+			0, unsafe { nil }, 0)
+	}
+	winner := st.set_members_id_if_empty(id, mid)
+	return st.members.get_unchecked(winner)
+}
+
 pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &PropertyInfo, props_len int, calls_ptr &mem.SignatureId, calls_len int, ctors_ptr &mem.SignatureId, ctors_len int, idx_ptr &IndexInfo, idx_len int) &ResolvedMembers {
 	mid0 := st.get_members_id(id)
 	if mid0 != 0 {
@@ -2750,6 +2851,9 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 	}
 	if props_len == 1 && calls_len == 0 && ctors_len == 0 && idx_len == 0 {
 		return st.publish_single_prop_member(id, unsafe { props_ptr[0] })
+	}
+	if props_len >= 2 && props_len <= 4 && calls_len == 0 && ctors_len == 0 && idx_len == 0 {
+		return unsafe { st.publish_small_props_member(id, props_ptr, u32(props_len)) }
 	}
 	mid := unsafe {
 		st.find_or_alloc_members_raw(props_ptr, u32(props_len), calls_ptr, u32(calls_len),
@@ -3111,8 +3215,53 @@ fn hash_type_list(types []mem.TypeId) u64 {
 	return h ^ (h >> 31)
 }
 
+@[inline; noalloc]
+pub fn (st &TypeStore) has_noinfer_types() bool {
+	return stdatomic.load_u64(&st.has_noinfer_flag) != 0
+}
+
+@[inline]
+pub fn (st &TypeStore) get_dts_node_type(file_id mem.FileId, node_id mem.NodeId) ?mem.TypeId {
+	if isnil(st.shared_dts_node_types) || node_id == mem.nil_node_id {
+		return none
+	}
+	if v := st.shared_dts_node_types.get((u64(file_id) << 32) | u64(node_id)) {
+		return mem.TypeId(v)
+	}
+	return none
+}
+
+@[inline]
+pub fn (mut st TypeStore) insert_dts_node_type(file_id mem.FileId, node_id mem.NodeId, ty mem.TypeId) mem.TypeId {
+	if isnil(st.shared_dts_node_types) || node_id == mem.nil_node_id {
+		return ty
+	}
+	return mem.TypeId(st.shared_dts_node_types.insert_or_get((u64(file_id) << 32) | u64(node_id),
+		u32(ty)))
+}
+
+@[noalloc]
+pub fn (st &TypeStore) shared_dts_node_types_bytes() u64 {
+	return if !isnil(st.shared_dts_node_types) {
+		st.shared_dts_node_types.alloc_bytes()
+	} else {
+		u64(0)
+	}
+}
+
+pub fn (st &TypeStore) shared_dts_node_types_count() u64 {
+	return if !isnil(st.shared_dts_node_types) {
+		st.shared_dts_node_types.count()
+	} else {
+		u64(0)
+	}
+}
+
 @[inline]
 pub fn (mut st TypeStore) alloc_raw_type(td TypeData) mem.TypeId {
+	if _unlikely_((td.object_flags & of_noinfer) != 0) {
+		stdatomic.store_u64(&st.has_noinfer_flag, 1)
+	}
 	return mem.TypeId(st.types.alloc_one(td))
 }
 
@@ -4986,6 +5135,11 @@ pub fn (mut st TypeStore) free() {
 				st.shared_resolved_sym_cache.free()
 				free(st.shared_resolved_sym_cache)
 				st.shared_resolved_sym_cache = nil
+			}
+			if !isnil(st.shared_dts_node_types) {
+				st.shared_dts_node_types.free()
+				free(st.shared_dts_node_types)
+				st.shared_dts_node_types = nil
 			}
 		}
 	} else {

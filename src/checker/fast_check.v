@@ -870,12 +870,12 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		eprintln('  mappers:    cnt=${store.mappers.count()} pairs=${store.mapper_pairs.count()} allocMB=${f64(store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes()) / 1048576.0:.2f}')
 		eprintln('  side_slabs: mem_ids=${f64(store.members_ids.alloc_bytes()) / 1048576.0:.2f} plain=${f64(store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes()) / 1048576.0:.2f} lazy=${f64(store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes()) / 1048576.0:.2f} fn_sig=${f64(store.fn_types_by_sig.alloc_bytes()) / 1048576.0:.2f} tp_bits=${f64(store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()) / 1048576.0:.2f}')
 		eprintln('  ALL_SLABS_MB=${f64(slabs_bytes) / 1048576.0:.2f} prop_map_bufs_cnt=${store.prop_map_bufs.count()} alias_inst=${store.alias_insts.count()}')
-		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_pair_union_cache_bytes() + store.fast_pair_isect_cache_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes()
+		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_pair_union_cache_bytes() + store.fast_pair_isect_cache_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes() + store.shared_dts_node_types_bytes()
 		mut rel_bytes := u64(0)
 		for ri in 0 .. 5 {
 			rel_bytes += rels[ri].shared_map.alloc_bytes()
 		}
-		eprintln('  fast_pair_caches_MB=${f64(fast_caches_bytes) / 1048576.0:.2f} (inst=${store.shared_inst_cache.count()} sig_inst=${store.shared_sig_inst_cache.count()} rsym=${store.shared_resolved_sym_cache.count()}) rel_caches_MB=${f64(rel_bytes) / 1048576.0:.2f}')
+		eprintln('  fast_pair_caches_MB=${f64(fast_caches_bytes) / 1048576.0:.2f} (inst=${store.shared_inst_cache.count()} sig_inst=${store.shared_sig_inst_cache.count()} rsym=${store.shared_resolved_sym_cache.count()} dts=${store.shared_dts_node_types_count()}) rel_caches_MB=${f64(rel_bytes) / 1048576.0:.2f}')
 		eprintln('  shared_sets: type_ref=${store.shared_type_ref_set.count()} members=${store.shared_members_set.count()} union=${store.shared_union_set.count()} isect=${store.shared_intersection_set.count()} tuple=${store.shared_tuple_set.count()} alias=${store.shared_alias_inst_set.count()} mapped=${store.shared_mapped_set.count()}')
 		fn_cnt := if !isnil(store.shared_fn_type_by_sig) {
 			store.shared_fn_type_by_sig.count()
@@ -1163,51 +1163,40 @@ fn (mut c Checker) prune_caches(single_threaded bool) {
 	if c.no_empty_single_base.count() > 16384 {
 		c.no_empty_single_base.clear()
 	}
-	if c.jsx_ns_cache.count() > 2048 {
+	if c.jsx_ns_cache.count() > 8192 {
 		c.jsx_ns_cache.clear()
-		c.jsx_ns_cache.shrink_to_fit()
 	}
-	if c.jsx_merged_props.count() > 2048 {
+	if c.jsx_merged_props.count() > 8192 {
 		c.jsx_merged_props.clear()
-		c.jsx_merged_props.shrink_to_fit()
 	}
-	if c.jsx_intrinsic_cache.count() > 2048 {
+	if c.jsx_intrinsic_cache.count() > 8192 {
 		c.jsx_intrinsic_cache.clear()
-		c.jsx_intrinsic_cache.shrink_to_fit()
 	}
-	if c.jsx_comp_props_cache.count() > 2048 {
+	if c.jsx_comp_props_cache.count() > 8192 {
 		c.jsx_comp_props_cache.clear()
-		c.jsx_comp_props_cache.shrink_to_fit()
 	}
-	if c.jsx_attr_prop_cache.count() > 2048 {
+	if c.jsx_attr_prop_cache.count() > 8192 {
 		c.jsx_attr_prop_cache.clear()
-		c.jsx_attr_prop_cache.shrink_to_fit()
 	}
-	if c.jsx_member_types.count() > 2048 {
+	if c.jsx_member_types.count() > 8192 {
 		c.jsx_member_types.clear()
-		c.jsx_member_types.shrink_to_fit()
 	}
-	if c.cyclic_return_hit.count() > 2048 {
+	if c.cyclic_return_hit.count() > 8192 {
 		c.cyclic_return_hit.clear()
-		c.cyclic_return_hit.shrink_to_fit()
 	}
-	if c.cyclic_fn_expr_hit.count() > 2048 {
+	if c.cyclic_fn_expr_hit.count() > 8192 {
 		c.cyclic_fn_expr_hit.clear()
-		c.cyclic_fn_expr_hit.shrink_to_fit()
 	}
-	if c.flow_state_entries.len > 4096 {
+	if c.flow_state_entries.len > 16384 {
 		c.flow_state_map.clear()
-		c.flow_state_map.shrink_to_fit()
 		c.flow_state_entries.clear()
 	}
-	if c.lazy_props.len > 4096 {
+	if c.lazy_props.len > 16384 {
 		c.lazy_prop_map.clear()
-		c.lazy_prop_map.shrink_to_fit()
 		c.lazy_props.clear()
 	}
-	if c.tag_memo_entries.len > 4096 {
+	if c.tag_memo_entries.len > 16384 {
 		c.tag_memo_map.clear()
-		c.tag_memo_map.shrink_to_fit()
 		c.tag_memo_entries.clear()
 	}
 }

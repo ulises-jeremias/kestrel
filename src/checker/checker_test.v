@@ -1741,3 +1741,87 @@ fn test_wave38_fast_shared_pair_spill_and_single_prop_dedup() {
 	st.free()
 	atoms.free()
 }
+
+fn test_wave39_shared_dts_node_types_and_small_props_publish() {
+	atoms := mem.new_atom_table()
+	// 1. Small size_hint <= 32768 leaves shared_dts_node_types nil
+	mut st_tiny := new_type_store_sized(true, atoms, 16_000)
+	assert st_tiny.shared_dts_node_types_bytes() == 0
+	assert st_tiny.get_dts_node_type(mem.FileId(1), mem.NodeId(42)) == none
+	assert st_tiny.insert_dts_node_type(mem.FileId(1), mem.NodeId(42), st_tiny.string_type) == st_tiny.string_type
+	st_tiny.free()
+
+	// 2. Normal/large size_hint allocates shared_dts_node_types, caches & returns canonical winner
+	mut st := new_type_store_sized(true, atoms, 100_000)
+	assert st.shared_dts_node_types_bytes() > 0
+	assert !st.has_noinfer_types()
+	assert st.get_dts_node_type(mem.FileId(2), mem.NodeId(100)) == none
+	assert st.insert_dts_node_type(mem.FileId(2), mem.NodeId(100), st.number_type) == st.number_type
+	assert st.get_dts_node_type(mem.FileId(2), mem.NodeId(100)) or { panic('missing dts node') } == st.number_type
+	assert st.insert_dts_node_type(mem.FileId(2), mem.NodeId(100), st.boolean_type) == st.number_type
+	assert st.shared_dts_node_types_count() == 1
+
+	// 3. NoInfer type allocation flips has_noinfer_types() atomically
+	_ = st.alloc_raw_type(TypeData{
+		flags:        tf_object
+		object_flags: of_interface | of_noinfer
+		kind:         .interface
+	})
+	assert st.has_noinfer_types()
+
+	// 4. publish_small_props_member deduplicates 2/3/4-prop objects without SharedHandleSet lock
+	pa := atoms.intern('w39_a')
+	pb := atoms.intern('w39_b')
+	pc := atoms.intern('w39_c')
+	pd := atoms.intern('w39_d')
+	props3_a := [
+		st.make_prop(pa, nil_global_symbol_id, st.string_type, mem.nil_type_id, 0,
+			mem.FileId(1), mem.NodeId(1)),
+		st.make_prop(pb, nil_global_symbol_id, st.number_type, mem.nil_type_id, 0,
+			mem.FileId(1), mem.NodeId(2)),
+		st.make_prop(pc, nil_global_symbol_id, st.boolean_type, mem.nil_type_id, 0,
+			mem.FileId(1), mem.NodeId(3)),
+	]
+	props3_b := [
+		st.make_prop(pa, nil_global_symbol_id, st.string_type, mem.nil_type_id, 0,
+			mem.FileId(1), mem.NodeId(1)),
+		st.make_prop(pb, nil_global_symbol_id, st.boolean_type, mem.nil_type_id, 0,
+			mem.FileId(1), mem.NodeId(2)),
+		st.make_prop(pc, nil_global_symbol_id, st.boolean_type, mem.nil_type_id, 0,
+			mem.FileId(1), mem.NodeId(3)),
+	]
+	t1 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t2 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t3 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	st.publish_members(t1, props3_a, [], [], [])
+	st.publish_members(t2, props3_a, [], [], [])
+	st.publish_members(t3, props3_b, [], [], [])
+	assert st.get_members_id(t1) == st.get_members_id(t2)
+	assert st.get_members_id(t1) != st.get_members_id(t3)
+
+	props4 := [props3_a[0], props3_a[1], props3_a[2], st.make_prop(pd, nil_global_symbol_id, st.string_type, mem.nil_type_id, 0,
+		mem.FileId(1), mem.NodeId(4))]
+	t4a := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t4b := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	st.publish_members(t4a, props4, [], [], [])
+	st.publish_members(t4b, props4, [], [], [])
+	assert st.get_members_id(t4a) == st.get_members_id(t4b)
+
+	st.free()
+	atoms.free()
+}
