@@ -118,8 +118,12 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 	if mtag != 0 && u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
 		rkey = (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | mtag
 		if c.store.shared {
+			if cached := c.res_sym_l1_get(rkey) {
+				return GlobalSymbolId(cached - 1)
+			}
 			if !isnil(c.store.shared_resolved_sym_cache) {
 				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
+					c.res_sym_l1_put(rkey, cached)
 					return GlobalSymbolId(cached - 1)
 				}
 			}
@@ -131,12 +135,14 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 	}
 	res_gid := c.resolve_symbol_uncached(node, leaf_meaning, ns_meaning)
 	if rkey != 0 {
+		val := u32(res_gid) + 1
 		if c.store.shared {
+			c.res_sym_l1_put(rkey, val)
 			if !isnil(c.store.shared_resolved_sym_cache) {
-				c.store.shared_resolved_sym_cache.insert_or_get(rkey, u32(res_gid) + 1)
+				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
 			}
 		} else {
-			c.store.resolved_sym_cache.set(rkey, u32(res_gid) + 1)
+			c.store.resolved_sym_cache.set(rkey, val)
 		}
 	}
 	return res_gid
