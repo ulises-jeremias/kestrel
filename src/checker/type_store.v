@@ -772,7 +772,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			131072
 		} else {
-			262144
+			524288
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
@@ -802,7 +802,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			65536
 		} else {
-			131072
+			262144
 		})
 		st.shared_intersection_set = mem.new_shared_handle_set(if is_small {
 			16
@@ -816,7 +816,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			32768
 		} else {
-			65536
+			131072
 		})
 		st.shared_tuple_set = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
 		st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(if is_small {
@@ -878,7 +878,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			262144
 		} else {
-			524288
+			1048576
 		})
 	} else {
 		st.resolved_sym_cache = mem.new_flat_map_u64[u32](1024)
@@ -1266,23 +1266,25 @@ pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?Prope
 }
 
 @[direct_array_access]
-fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
-	packed := if st.shared { stdatomic.load_u64(&rm.prop_map_packed) } else { rm.prop_map_packed }
-	if packed != 0 || rm.props_len < 24 {
-		return packed
-	}
+fn (st &TypeStore) build_prop_map_packed(rm &ResolvedMembers) u64 {
 	mut st_mut := unsafe { st }
 	mut rm_mut := unsafe { &ResolvedMembers(rm) }
 	props_len := int(rm.props_len)
 	p_st := rm.props_start
 	props_ptr := st.props.view_ptr(p_st, rm.props_len)
 	mut cap := u32(16)
+	mut log2_cap := u32(4)
 	target := (props_len * 4) / 3 + 1
 	for int(cap) < target {
 		cap <<= 1
+		log2_cap++
 	}
 	pm_mask := cap - 1
 	buf := unsafe { &u8(mem.alloc_noscan_raw(uint(cap + 16) + uint(cap) * 4)) }
+	if (u64(buf) >> 58) != 0 {
+		mem.free_noscan(buf)
+		return 0
+	}
 	if cap <= 256 {
 		n_u64 := int((cap + 16) >> 3)
 		wptr := unsafe { &u64(buf) }
@@ -1354,7 +1356,7 @@ fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
 	pm_start := st_mut.prop_map_bufs.alloc_one(PropMapBuf{
 		ptr: buf
 	})
-	new_packed := (u64(pm_mask) << 32) | u64(pm_start)
+	new_packed := (u64(log2_cap) << 58) | u64(buf)
 	if st.shared {
 		if stdatomic.compare_and_swap_u64(&rm_mut.prop_map_packed, 0, new_packed) {
 			return new_packed
@@ -1370,18 +1372,33 @@ fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
 	return new_packed
 }
 
+@[inline]
+fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
+	packed := if st.shared { stdatomic.load_u64(&rm.prop_map_packed) } else { rm.prop_map_packed }
+	if packed != 0 || rm.props_len < 24 {
+		return packed
+	}
+	return st.build_prop_map_packed(rm)
+}
+
 @[direct_array_access; inline]
 pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
 		return none
 	}
 	if rm.props_len >= 24 {
-		packed := st.ensure_prop_map_packed(rm)
-		pm_mask := u32(packed >> 32)
-		if pm_mask != 0 {
-			pm_start := u32(packed)
-			buf := st.prop_map_bufs.get_unchecked(pm_start).ptr
-			cap := pm_mask + 1
+		mut packed := if st.shared {
+			stdatomic.load_u64(&rm.prop_map_packed)
+		} else {
+			rm.prop_map_packed
+		}
+		if packed == 0 {
+			packed = st.build_prop_map_packed(rm)
+		}
+		if packed != 0 {
+			cap := u32(1) << u32(packed >> 58)
+			pm_mask := cap - 1
+			buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
 			entries := unsafe { &u32(buf + int(cap + 16)) }
 			h := mem.hash_u64(u64(atom))
 			h2 := u8(h & 0x7f)
@@ -1419,12 +1436,18 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 		return -1
 	}
 	if rm.props_len >= 24 {
-		packed := st.ensure_prop_map_packed(rm)
-		pm_mask := u32(packed >> 32)
-		if pm_mask != 0 {
-			pm_start := u32(packed)
-			buf := st.prop_map_bufs.get_unchecked(pm_start).ptr
-			cap := pm_mask + 1
+		mut packed := if st.shared {
+			stdatomic.load_u64(&rm.prop_map_packed)
+		} else {
+			rm.prop_map_packed
+		}
+		if packed == 0 {
+			packed = st.build_prop_map_packed(rm)
+		}
+		if packed != 0 {
+			cap := u32(1) << u32(packed >> 58)
+			pm_mask := cap - 1
+			buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
 			entries := unsafe { &u32(buf + int(cap + 16)) }
 			h := mem.hash_u64(u64(atom))
 			h2 := u8(h & 0x7f)
@@ -1606,7 +1629,7 @@ pub fn (st &TypeStore) get_members(id mem.TypeId) ?&ResolvedMembers {
 	mid := st.get_members_id(id)
 	if mid == 0 {
 		if id != mem.nil_type_id {
-			d := st.get(id)
+			d := st.types.get(u32(id))
 			if (d.object_flags & of_single_signature_type) != 0 && d.scalar0 != 0 {
 				mut mst := unsafe { &TypeStore(st) }
 				return mst.publish_single_call_sig_member(id, mem.SignatureId(d.scalar0))
@@ -1614,7 +1637,7 @@ pub fn (st &TypeStore) get_members(id mem.TypeId) ?&ResolvedMembers {
 		}
 		return none
 	}
-	return st.members.get(mid)
+	return st.members.get_unchecked(mid)
 }
 
 @[inline]
@@ -1995,7 +2018,7 @@ mut:
 
 fn eq_members_raw_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreMembersRawCtx(raw) }
-	rm := ctx.st.members.get(id)
+	rm := ctx.st.members.get_unchecked(id)
 	return unsafe {
 		ctx.st.cycle_members_match(rm, ctx.props_ptr, ctx.props_len, ctx.calls_ptr, ctx.calls_len,
 			ctx.ctors_ptr, ctx.ctors_len, ctx.indices_ptr, ctx.indices_len)
@@ -2198,7 +2221,7 @@ pub fn (mut st TypeStore) alloc_temp_members_for_cycle_raw(props_ptr &PropertyIn
 		st.find_or_alloc_members_raw(props_ptr, props_len, calls_ptr, calls_len, ctors_ptr,
 			ctors_len, indices_ptr, indices_len)
 	}
-	return st.members.get(mid)
+	return st.members.get_unchecked(mid)
 }
 
 pub fn (mut st TypeStore) set_type_parameter_bounds(id mem.TypeId, con mem.TypeId, def mem.TypeId) {
@@ -2218,13 +2241,13 @@ pub fn (mut st TypeStore) set_type_parameter_bounds(id mem.TypeId, con mem.TypeI
 
 pub fn (mut st TypeStore) alias_members(id mem.TypeId, mid u32) &ResolvedMembers {
 	if mid == 0 {
-		return st.members.get(st.empty_members_id)
+		return st.members.get_unchecked(st.empty_members_id)
 	}
 	if existing := st.get_members(id) {
 		return existing
 	}
 	winner := st.set_members_id_if_empty(id, mid)
-	return st.members.get(winner)
+	return st.members.get_unchecked(winner)
 }
 
 pub fn (mut st TypeStore) set_type_object_flags(id mem.TypeId, bits ObjectFlags) {
@@ -2465,7 +2488,7 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.SignatureId) &ResolvedMembers {
 	mid0 := st.get_members_id(id)
 	if mid0 != 0 {
-		return st.members.get(mid0)
+		return st.members.get_unchecked(mid0)
 	}
 	if st.shared && !isnil(st.fast_members_cache) {
 		skey := (u64(sig) * u64(0x94d0_49bb_1331_11eb)) ^ u64(0x51a1_0001)
@@ -2474,7 +2497,7 @@ pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.
 			if rm.props_len == 0 && rm.call_sigs_len == 1 && rm.ctor_sigs_len == 0
 				&& rm.indices_len == 0 && st.sig_list_at(rm.call_sigs_start) == sig {
 				winner := st.set_members_id_if_empty(id, cached_mid)
-				return st.members.get(winner)
+				return st.members.get_unchecked(winner)
 			}
 		}
 		cs_st := st.sig_lists.alloc_one(u32(sig))
@@ -2484,7 +2507,7 @@ pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.
 		})
 		st.fast_members_cache.insert_or_get(skey, mid)
 		winner := st.set_members_id_if_empty(id, mid)
-		return st.members.get(winner)
+		return st.members.get_unchecked(winner)
 	}
 	cs_st := st.sig_lists.alloc_one(u32(sig))
 	mid := st.members.alloc_one(ResolvedMembers{
@@ -2492,7 +2515,7 @@ pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.
 		call_sigs_len:   1
 	})
 	winner := st.set_members_id_if_empty(id, mid)
-	return st.members.get(winner)
+	return st.members.get_unchecked(winner)
 }
 
 @[noalloc]
@@ -2531,11 +2554,11 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &PropertyInfo, props_len int, calls_ptr &mem.SignatureId, calls_len int, ctors_ptr &mem.SignatureId, ctors_len int, idx_ptr &IndexInfo, idx_len int) &ResolvedMembers {
 	mid0 := st.get_members_id(id)
 	if mid0 != 0 {
-		return st.members.get(mid0)
+		return st.members.get_unchecked(mid0)
 	}
 	if props_len == 0 && calls_len == 0 && ctors_len == 0 && idx_len == 0 {
 		winner := st.set_members_id_if_empty(id, st.empty_members_id)
-		return st.members.get(winner)
+		return st.members.get_unchecked(winner)
 	}
 	if props_len == 0 && calls_len == 1 && ctors_len == 0 && idx_len == 0 {
 		return st.publish_single_call_sig_member(id, unsafe { calls_ptr[0] })
@@ -2545,7 +2568,7 @@ pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &Property
 			ctors_ptr, u32(ctors_len), idx_ptr, u32(idx_len))
 	}
 	winner := st.set_members_id_if_empty(id, mid)
-	return st.members.get(winner)
+	return st.members.get_unchecked(winner)
 }
 
 // ── Literal Type Interning ────────────────────────────────────────────────────
@@ -2864,6 +2887,12 @@ pub fn (mut st TypeStore) get_widened_literal_type(id mem.TypeId) mem.TypeId {
 
 @[direct_array_access; inline; noalloc]
 fn hash_type_list(types []mem.TypeId) u64 {
+	if types.len == 1 {
+		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(1)
+		h ^= u64(types[0])
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		return h ^ (h >> 31)
+	}
 	if types.len == 2 {
 		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(2)
 		h ^= (u64(types[0]) << 32) | u64(types[1])
@@ -3402,7 +3431,7 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 	if st.shared {
 		if !isnil(st.fast_array_mapper) {
 			if existing := st.fast_array_mapper.get(h) {
-				md := st.mappers.get(existing)
+				md := st.mappers.get_unchecked(existing)
 				if md.kind == .array && md.list_len() == u32(n) {
 					mut match_all := true
 					p_ptr := st.mapper_pairs.view_ptr(md.list_start(), u32(n))
@@ -3522,7 +3551,7 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 	}
 	mut cur := mapper
 	for depth := 0; depth < 64 && cur != nil_mapper_id; depth++ {
-		md := st.mappers.get(u32(cur))
+		md := st.mappers.get_unchecked(u32(cur))
 		match md.kind {
 			.simple {
 				if md.source() == tp {
@@ -3570,9 +3599,21 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 fn (st &TypeStore) type_list_matches(start u32, items []mem.TypeId) bool {
 	v := st.type_lists.view_ptr(start, u32(items.len))
 	if !isnil(v) {
-		for i in 0 .. items.len {
-			if unsafe { v[i] } != u32(items[i]) {
-				return false
+		unsafe {
+			if items.len == 2 {
+				return v[0] == u32(items[0]) && v[1] == u32(items[1])
+			}
+			if items.len == 3 {
+				return v[0] == u32(items[0]) && v[1] == u32(items[1]) && v[2] == u32(items[2])
+			}
+			if items.len == 4 {
+				return v[0] == u32(items[0]) && v[1] == u32(items[1]) && v[2] == u32(items[2])
+					&& v[3] == u32(items[3])
+			}
+			for i in 0 .. items.len {
+				if v[i] != u32(items[i]) {
+					return false
+				}
 			}
 		}
 		return true
@@ -3588,7 +3629,7 @@ fn (st &TypeStore) type_list_matches(start u32, items []mem.TypeId) bool {
 @[direct_array_access]
 fn eq_union_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTypeListCtx(raw) }
-	et := ctx.st.get(mem.TypeId(id))
+	et := ctx.st.types.get_unchecked(id)
 	if et.kind != .union || et.scalar1 != u32(ctx.items.len) || et.type0 != ctx.origin {
 		return false
 	}
@@ -3625,7 +3666,7 @@ fn alloc_union_cb(raw voidptr) u32 {
 	mut obj_flags := of_none
 	mut tp_bits := u8(5)
 	for m in ctx.items {
-		obj_flags |= ctx.st.get(m).object_flags & of_propagating_flags
+		obj_flags |= ctx.st.types.get_unchecked(u32(m)).object_flags & of_propagating_flags
 		if tp_bits != 0 {
 			tp_bits &= ctx.st.known_tp_var_mask(m)
 		}
@@ -3647,7 +3688,7 @@ fn alloc_union_cb(raw voidptr) u32 {
 @[direct_array_access]
 fn eq_intersection_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTypeListCtx(raw) }
-	et := ctx.st.get(mem.TypeId(id))
+	et := ctx.st.types.get_unchecked(id)
 	if et.kind != .intersection || et.scalar1 != u32(ctx.items.len) {
 		return false
 	}
@@ -3706,7 +3747,7 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 		h := hash_type_list(members)
 		ukey := h | (u64(1) << 63)
 		if cached := st.fast_pair_union_cache.get(ukey) {
-			et := st.get(mem.TypeId(cached))
+			et := st.types.get_unchecked(cached)
 			if et.kind == .union && et.scalar1 == u32(members.len) && et.type0 == mem.nil_type_id
 				&& st.type_list_matches(et.scalar0, members) {
 				return mem.TypeId(cached)
@@ -3799,7 +3840,7 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 		h := hash_type_list(members)
 		ikey := h | (u64(1) << 63)
 		if cached := st.fast_pair_isect_cache.get(ikey) {
-			et := st.get(mem.TypeId(cached))
+			et := st.types.get_unchecked(cached)
 			if et.kind == .intersection && et.scalar1 == u32(members.len)
 				&& st.type_list_matches(et.scalar0, members) {
 				return mem.TypeId(cached)
@@ -4060,7 +4101,7 @@ pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint 
 
 fn eq_tuple_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTupleCtx(raw) }
-	et := ctx.st.get(mem.TypeId(id))
+	et := ctx.st.types.get_unchecked(id)
 	if et.kind != .tuple || et.type0 != ctx.target || et.scalar1 != u32(ctx.elems.len)
 		|| ((et.object_flags & of_is_readonly) != 0) != ctx.is_readonly {
 		return false
@@ -4170,7 +4211,7 @@ fn of_object_flags_mask_tuple() ObjectFlags {
 
 fn eq_type_ref_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTypeListCtx(raw) }
-	et := ctx.st.get(mem.TypeId(id))
+	et := ctx.st.types.get_unchecked(id)
 	if et.kind != .type_reference || et.type0 != ctx.origin || et.scalar1 != u32(ctx.items.len) {
 		return false
 	}
@@ -4198,7 +4239,7 @@ fn eq_type_ref_cb(raw voidptr, id u32) bool {
 fn alloc_type_ref_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
-	target_data := ctx.st.get(ctx.origin)
+	target_data := ctx.st.types.get_unchecked(u32(ctx.origin))
 	mut tp_bits := u8(4)
 	if (target_data.object_flags & of_alias_target) == 0
 		&& ((target_data.kind == .interface && (target_data.object_flags & of_anonymous) == 0)
@@ -4252,10 +4293,9 @@ pub fn (mut st TypeStore) create_type_reference(target mem.TypeId, type_args []m
 	if st.shared && type_args.len == 2 && !isnil(st.shared_pair_tr_cache) {
 		pk := if h <= 1 { h ^ u64(0x9e37_79b9_7f4a_7c15) } else { h }
 		if cached := st.shared_pair_tr_cache.get(pk) {
-			et := st.get(mem.TypeId(cached))
+			et := st.types.get_unchecked(cached)
 			if et.kind == .type_reference && et.type0 == target && et.scalar1 == 2
-				&& st.type_list_at(et.scalar0) == type_args[0]
-				&& st.type_list_at(et.scalar0 + 1) == type_args[1] {
+				&& st.type_list_matches(et.scalar0, type_args) {
 				return mem.TypeId(cached)
 			}
 		}
