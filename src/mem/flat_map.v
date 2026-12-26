@@ -88,7 +88,7 @@ pub fn hash_u32(x u32) u32 {
 	return h
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut m FlatMapU32) rehash(new_cap int) {
 	old := m.slots
 	m.slots = make_flat_slots_u32(new_cap)
@@ -404,7 +404,7 @@ pub fn new_flat_map[V](initial_cap int) FlatMap[V] {
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut m FlatMap[V]) rehash(new_cap int) {
 	old_ctrl := m.ctrl
 	old_keys := m.keys
@@ -732,6 +732,7 @@ pub fn new_flat_map_u64[V](initial_cap int) FlatMapU64[V] {
 	}
 }
 
+@[noinline]
 fn (mut m FlatMapU64[V]) rehash(new_cap int) {
 	old_states := m.states
 	old_keys := m.keys
@@ -1079,6 +1080,7 @@ fn (mut m SwissMapU64[V]) set_ctrl(idx u64, tag u8) {
 	}
 }
 
+@[noinline]
 fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 	old_ctrl := m.ctrl
 	old_keys := m.keys
