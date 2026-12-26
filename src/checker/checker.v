@@ -137,6 +137,8 @@ fn fm64_del_reset[V](mut m mem.FlatMapU64[V], k u64) {
 	}
 }
 
+const empty_checker_diags = []diag.Diagnostic{}
+
 struct FlowRefCacheEntry {
 	declared_type mem.TypeId
 	result_type   mem.TypeId
@@ -1239,7 +1241,7 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 @[direct_array_access]
 pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id int, tracker &FilePartTracker) []diag.Diagnostic {
 	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
-		return []diag.Diagnostic{}
+		return empty_checker_diags
 	}
 	t0 := time.ticks()
 	c.sf = c.env.files[file_idx]
@@ -1260,13 +1262,13 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 		c.checking_file_idx = prev_checking
 		c.stats.files_checked++
 		c.stats.check_time_ns += u64(time.ticks() - t0) * 1_000_000
-		return []diag.Diagnostic{}
+		return empty_checker_diags
 	}
 	if c.sf.script_kind == .json || c.should_skip_file_diagnostics(c.sf) {
 		c.checking_file_idx = prev_checking
 		c.stats.files_checked++
 		c.stats.check_time_ns += u64(time.ticks() - t0) * 1_000_000
-		return []diag.Diagnostic{}
+		return empty_checker_diags
 	}
 
 	// Check each top-level statement (splitting large/medium files dynamically across idle workers)
@@ -1346,7 +1348,7 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePartJob, tracker &FilePartTracker) {
 	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
 		mut mt := unsafe { tracker }
-		mt.finish_stolen_stmts(mut slot, []diag.Diagnostic{}, false)
+		mt.finish_stolen_stmts(mut slot, empty_checker_diags, false)
 		return
 	}
 	c.sf = c.env.files[file_idx]
