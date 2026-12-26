@@ -1066,7 +1066,11 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
-	mut facts := new_facts_in_work()
+	mut facts := if eff_workers > 1 && n >= 1500 {
+		new_facts_in_work()
+	} else {
+		unsafe { &FactsInWork(nil) }
+	}
 	mut union_rings := []UnionCallRing{len: eff_workers}
 	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * res_sym_l2_slots)
 	unsafe {
@@ -1182,15 +1186,17 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	sym_cache.tags[1] = 0
 	sym_cache.tags[2] = 0
 	sym_cache.tags[3] = 0
-	facts.free()
+	if !isnil(facts) {
+		facts.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(facts)
+			}
+		}
+	}
 	unsafe {
 		union_rings.free()
 		mem.free_noscan(res_sym_l2_ptr)
-	}
-	$if !gcboehm ? {
-		unsafe {
-			free(facts)
-		}
 	}
 	sym_cache.free()
 	$if !gcboehm ? {
@@ -1287,6 +1293,13 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
 		s.cancel)
+	if s.env.files.len >= 1500 {
+		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](4096)
+		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](2048)
+	} else {
+		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](1024)
+		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](512)
+	}
 	defer {
 		if !isnil(s.sym_cache) && s.sym_cache.tags[0] != 0 {
 			mut fptr := unsafe { &FactsInWork(voidptr(s.sym_cache.tags[0])) }

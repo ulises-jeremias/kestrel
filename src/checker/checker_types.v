@@ -161,6 +161,7 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	mut l2_base := unsafe { &ResSymL2Slot(nil) }
 	mut l2_idx := u64(0)
 	mut use_shared_sym := false
+	k := c.sf.kind(node)
 	if rkey != 0 {
 		if c.store.shared {
 			if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
@@ -176,7 +177,7 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 			}
 			use_shared_sym = !isnil(c.store.shared_resolved_sym_cache)
 				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx
-					|| c.sf.kind(node) != .identifier)
+					|| k != .identifier)
 			if use_shared_sym {
 				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
 					c.res_sym_l1_put(rkey, cached)
@@ -194,7 +195,7 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 			}
 		}
 	}
-	res_gid := c.resolve_symbol_uncached(node, leaf_meaning, ns_meaning)
+	res_gid := c.resolve_symbol_uncached_kind(node, k, leaf_meaning, ns_meaning)
 	if rkey != 0 {
 		val := u32(res_gid) + 1
 		if c.store.shared {
@@ -215,6 +216,47 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 }
 
 @[direct_array_access]
+fn (mut c Checker) resolve_member_symbol_cached(resolved_l GlobalSymbolId, atom mem.AtomId, rname string) GlobalSymbolId {
+	if resolved_l == nil_global_symbol_id || atom == mem.empty_atom_id {
+		return nil_global_symbol_id
+	}
+	mkey := if c.store.shared && u32(resolved_l) < 0x8000_0000 && u32(atom) < 0x8000_0000 {
+		(u64(1) << 63) | (u64(u32(resolved_l)) << 31) | u64(u32(atom))
+	} else {
+		u64(0)
+	}
+	mut l2_base := unsafe { &ResSymL2Slot(nil) }
+	mut l2_idx := u64(0)
+	if mkey != 0 {
+		if cached := c.res_sym_l1_get(mkey) {
+			return GlobalSymbolId(cached - 1)
+		}
+		if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
+			&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
+			l2_base = unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * res_sym_l2_slots) }
+			l2_idx = (((mkey ^ (mkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & res_sym_l2_mask
+			l2_slot := unsafe { &l2_base[l2_idx] }
+			if l2_slot.key == mkey {
+				cached := l2_slot.val
+				c.res_sym_l1_put(mkey, cached)
+				return GlobalSymbolId(cached - 1)
+			}
+		}
+	}
+	res := c.resolve_member_symbol(resolved_l, atom, rname)
+	if mkey != 0 {
+		val := u32(res) + 1
+		c.res_sym_l1_put(mkey, val)
+		if !isnil(l2_base) {
+			mut l2_slot := unsafe { &l2_base[l2_idx] }
+			l2_slot.key = mkey
+			l2_slot.val = val
+		}
+	}
+	return res
+}
+
+@[direct_array_access; noinline]
 fn (mut c Checker) resolve_member_symbol(resolved_l GlobalSymbolId, atom mem.AtomId, rname string) GlobalSymbolId {
 	rl_sym := c.env.get_symbol_compact(resolved_l)
 	if rl_sym.first_export != 0 {
@@ -255,8 +297,7 @@ fn (mut c Checker) resolve_member_symbol(resolved_l GlobalSymbolId, atom mem.Ato
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) resolve_symbol_uncached(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
-	k := c.sf.kind(node)
+fn (mut c Checker) resolve_symbol_uncached_kind(node mem.NodeId, k ast.SyntaxKind, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
 	if k == .identifier {
 		atom := c.sf.tree.identifier_atom(node)
 		res := c.resolve_name_atom(node, atom, leaf_meaning)
@@ -275,7 +316,7 @@ fn (mut c Checker) resolve_symbol_uncached(node mem.NodeId, leaf_meaning binder.
 			if atom == mem.empty_atom_id {
 				atom = c.intern_atom(c.sf.tree.identifier_text(right))
 			}
-			return c.resolve_member_symbol(resolved_l, atom, '')
+			return c.resolve_member_symbol_cached(resolved_l, atom, '')
 		} else if c.sf.kind(left) == .identifier
 			&& c.sf.tree.identifier_atom(left) == c.global_this_atom {
 			mut atom := c.sf.tree.identifier_atom(right)
@@ -309,7 +350,7 @@ fn (mut c Checker) resolve_symbol_uncached(node mem.NodeId, leaf_meaning binder.
 				}
 			}
 			if atom != mem.empty_atom_id {
-				return c.resolve_member_symbol(resolved_l, atom, rname)
+				return c.resolve_member_symbol_cached(resolved_l, atom, rname)
 			}
 		}
 	}
@@ -3826,6 +3867,9 @@ fn (mut c Checker) get_or_alloc_noinfer_target(sym_id GlobalSymbolId) mem.TypeId
 		final_tid = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.alias_targets,
 			sym_id, u64(tid)))
 	}
+	if c.interface_is_top_level(sym_id) {
+		c.store.set_tp_var_bits(final_tid, 5)
+	}
 	c.alias_targets.set(u64(sym_id), final_tid)
 	return final_tid
 }
@@ -3867,6 +3911,9 @@ fn (mut c Checker) get_or_alloc_alias_target(sym_id GlobalSymbolId) mem.TypeId {
 	if !isnil(c.shared_sym_types) {
 		final_tid = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.alias_targets,
 			sym_id, u64(tid)))
+	}
+	if c.interface_is_top_level(sym_id) {
+		c.store.set_tp_var_bits(final_tid, 5)
 	}
 	c.alias_targets.set(u64(sym_id), final_tid)
 	return final_tid
@@ -4990,6 +5037,16 @@ pub fn (mut c Checker) get_union_type(types []mem.TypeId) mem.TypeId {
 			}
 			return c.store.get_union_type_raw(ptr_view(unsafe { &buf[0] }, 2), mem.nil_type_id)
 		}
+		return c.get_union_type_ring_slow(types)
+	}
+	return c.get_union_type_ring_slow(types)
+}
+
+@[noinline]
+fn (mut c Checker) get_union_type_ring_slow(types []mem.TypeId) mem.TypeId {
+	if types.len == 2 {
+		t0 := types[0]
+		t1 := types[1]
 		if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[1] != 0 && c.worker_id >= 0
 			&& u64(c.worker_id) < c.shared_sym_types.tags[2] {
 			ring := unsafe { &UnionCallRing(voidptr(c.shared_sym_types.tags[1])) + c.worker_id }
@@ -8480,6 +8537,65 @@ fn (c &Checker) is_elem_trivially_disjoint(el mem.TypeId, sources_mask u64) bool
 	return false
 }
 
+@[noinline]
+fn (mut c Checker) cache_instantiation_local(ikey u64, ty mem.TypeId) mem.TypeId {
+	c.instantiation_cache.set(ikey, ty)
+	if !isnil(c.inst_l1) {
+		inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
+	}
+	return ty
+}
+
+@[noinline]
+fn (mut c Checker) cache_instantiation_result(ikey u64, res mem.TypeId, publish_shared bool) mem.TypeId {
+	mut final_res := res
+	if publish_shared && c.store.shared {
+		final_res = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res)))
+	}
+	c.instantiation_cache.set(ikey, final_res)
+	if !isnil(c.inst_l1) {
+		inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_res))
+	}
+	return final_res
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) instantiate_union_2_slow(ty mem.TypeId, d0 &TypeData, tv_bits u8, mapper MapperId, sources_mask u64, ikey u64) mem.TypeId {
+	u0 := c.store.type_list_at(d0.scalar0)
+	u1 := c.store.type_list_at(d0.scalar0 + 1)
+	seq0 := c.rules.cycle_seq
+	lim0 := c.rules.limit_seq
+	dseq0 := c.def_cycle_seq
+	nu0 := c.instantiate_elem_with_mask(u0, mapper, sources_mask)
+	nu1 := c.instantiate_elem_with_mask(u1, mapper, sources_mask)
+	if nu0 == u0 && nu1 == u1 {
+		if c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+			if (tv_bits & 1) == 0 {
+				b0 := c.store.known_tp_var_mask(u0)
+				b1 := c.store.known_tp_var_mask(u1)
+				if (b0 & 3) == 1 && (b1 & 3) == 1 {
+					c.store.set_tp_var_bits(ty, if (b0 & 12) == 4 && (b1 & 12) == 4 {
+						u8(5)
+					} else {
+						u8(1)
+					})
+				}
+			}
+			return c.cache_instantiation_local(ikey, ty)
+		}
+		if !isnil(c.inst_l1) {
+			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
+		}
+		return ty
+	}
+	res_u := c.get_union_type_2(nu0, nu1)
+	if res_u != c.store.error_type && res_u != c.store.resolving_type
+		&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+		return c.cache_instantiation_result(ikey, res_u, true)
+	}
+	return res_u
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) instantiate_tr_1to3_slow(ty mem.TypeId, d0 &TypeData, mapper MapperId, sources_mask u64, ikey u64, a0 mem.TypeId, a1 mem.TypeId, a2 mem.TypeId) mem.TypeId {
 	if c.get_active_inst(ikey) != none {
@@ -8518,18 +8634,11 @@ fn (mut c Checker) instantiate_tr_1to3_slow(ty mem.TypeId, d0 &TypeData, mapper 
 		tr_buf[2] = na2
 		c.store.create_type_reference(d0.type0, ptr_view(unsafe { &tr_buf[0] }, int(d0.scalar1)))
 	}
-	mut final_tr := res_tr
 	if res_tr != c.store.error_type && res_tr != c.store.resolving_type && c.rules.cycle_seq == seq0
 		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-		if res_tr != ty && c.store.shared {
-			final_tr = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res_tr)))
-		}
-		c.instantiation_cache.set(ikey, final_tr)
-		if !isnil(c.inst_l1) {
-			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_tr))
-		}
+		return c.cache_instantiation_result(ikey, res_tr, res_tr != ty)
 	}
-	return final_tr
+	return res_tr
 }
 
 @[direct_array_access; noinline]
@@ -8542,11 +8651,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	}
 	if c.store.shared {
 		if shared_cached := c.store.shared_inst_cache.get(ikey) {
-			c.instantiation_cache.set(ikey, mem.TypeId(shared_cached))
-			if !isnil(c.inst_l1) {
-				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, shared_cached)
-			}
-			return mem.TypeId(shared_cached)
+			return c.cache_instantiation_local(ikey, mem.TypeId(shared_cached))
 		}
 	}
 	sources_mask := c.store.mapper_sources_mask(mapper)
@@ -8568,46 +8673,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	}
 	if d0.kind == .union && d0.scalar1 == 2 && c.instantiation_depth < max_instantiation_depth - 2
 		&& c.current_inst_count + 4 <= max_instantiation_count {
-		u0 := c.store.type_list_at(d0.scalar0)
-		u1 := c.store.type_list_at(d0.scalar0 + 1)
-		seq0 := c.rules.cycle_seq
-		lim0 := c.rules.limit_seq
-		dseq0 := c.def_cycle_seq
-		nu0 := c.instantiate_elem_with_mask(u0, mapper, sources_mask)
-		nu1 := c.instantiate_elem_with_mask(u1, mapper, sources_mask)
-		if nu0 == u0 && nu1 == u1 {
-			if c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-				if (tv_bits & 1) == 0 {
-					b0 := c.store.known_tp_var_mask(u0)
-					b1 := c.store.known_tp_var_mask(u1)
-					if (b0 & 3) == 1 && (b1 & 3) == 1 {
-						c.store.set_tp_var_bits(ty, if (b0 & 12) == 4 && (b1 & 12) == 4 {
-							u8(5)
-						} else {
-							u8(1)
-						})
-					}
-				}
-				c.instantiation_cache.set(ikey, ty)
-			}
-			if !isnil(c.inst_l1) {
-				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
-			}
-			return ty
-		}
-		res_u := c.get_union_type_2(nu0, nu1)
-		mut final_u := res_u
-		if res_u != c.store.error_type && res_u != c.store.resolving_type
-			&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-			if c.store.shared {
-				final_u = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res_u)))
-			}
-			c.instantiation_cache.set(ikey, final_u)
-			if !isnil(c.inst_l1) {
-				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_u))
-			}
-		}
-		return final_u
+		return c.instantiate_union_2_slow(ty, d0, tv_bits, mapper, sources_mask, ikey)
 	}
 	if d0.kind == .type_reference && d0.scalar1 >= 1 && d0.scalar1 <= 3
 		&& d0.type0 != mem.nil_type_id && c.instantiation_depth < max_instantiation_depth - 2
@@ -8635,11 +8701,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 				if c.is_elem_trivially_disjoint(a0, sources_mask)
 					&& (a1 == mem.nil_type_id || c.is_elem_trivially_disjoint(a1, sources_mask))
 					&& (a2 == mem.nil_type_id || c.is_elem_trivially_disjoint(a2, sources_mask)) {
-					c.instantiation_cache.set(ikey, ty)
-					if !isnil(c.inst_l1) {
-						inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
-					}
-					return ty
+					return c.cache_instantiation_local(ikey, ty)
 				}
 				res_tr := c.instantiate_tr_1to3_slow(ty, d0, mapper, sources_mask, ikey,
 					a0, a1, a2)
@@ -8663,11 +8725,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 			c.mapper_disjoint_fallback(ty, mapper)
 		}
 		if disjoint {
-			c.instantiation_cache.set(ikey, ty)
-			if !isnil(c.inst_l1) {
-				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
-			}
-			return ty
+			return c.cache_instantiation_local(ikey, ty)
 		}
 	}
 	c.local_inst_count++
@@ -8694,18 +8752,11 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	res := c.instantiate_type_worker(ty, mapper, ikey)
 	c.pop_active_inst(ikey)
 	c.instantiation_depth--
-	mut final_res := res
 	if res != c.store.error_type && res != c.store.resolving_type
 		&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-		if c.store.shared {
-			final_res = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res)))
-		}
-		c.instantiation_cache.set(ikey, final_res)
-		if !isnil(c.inst_l1) {
-			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_res))
-		}
+		return c.cache_instantiation_result(ikey, res, true)
 	}
-	return final_res
+	return res
 }
 
 @[direct_array_access; noinline]
@@ -10889,6 +10940,75 @@ fn (mut c Checker) stamp_sig_tp_var_bits(sig_id mem.SignatureId) u8 {
 	return 1
 }
 
+@[noinline]
+fn (mut c Checker) cache_sig_inst_result(skey u64, res mem.SignatureId, publish_shared bool) mem.SignatureId {
+	mut final_res := res
+	if publish_shared && c.store.shared {
+		final_res = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(skey,
+			u32(res)))
+	}
+	c.sig_inst_cache.set(skey, final_res)
+	if !isnil(c.sig_inst_l1) {
+		inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(final_res))
+	}
+	return final_res
+}
+
+@[noinline]
+fn (mut c Checker) stamp_lazy_shell_tp_var_bits(sig_id mem.SignatureId, sig0 &SignatureData) u8 {
+	if sig0.type_params_len != 0 || sig0.mapper == nil_mapper_id {
+		return 0
+	}
+	base_sig := c.store.get_sig(sig0.target)
+	if base_sig.is_lazy_shell() || base_sig.type_params_len != 0 || base_sig.params_len > 8
+		|| base_sig.resolved_ret_type == mem.nil_type_id {
+		return 0
+	}
+	if (c.store.get_sig_tp_var_bits(sig0.target) & 3) == 1 {
+		c.store.set_sig_tp_var_bits(sig_id, 1)
+		return 1
+	}
+	mut tps := [16]mem.TypeId{}
+	mut vals := [16]mem.TypeId{}
+	mut n := 0
+	if !append_mapper_pairs(c.store, sig0.mapper, unsafe { &tps[0] }, unsafe { &vals[0] },
+		mut &n, 0) {
+		c.store.set_sig_tp_var_bits(sig_id, 3)
+		return 3
+	}
+	nil_tp_ptr := &mem.TypeId(unsafe { nil })
+	for i in 0 .. n {
+		vi := vals[i]
+		if !c.store.is_known_no_free_tv(vi)
+			&& !c.type_has_no_free_vars_except(vi, nil_tp_ptr, 0, 0) {
+			c.store.set_sig_tp_var_bits(sig_id, 3)
+			return 3
+		}
+	}
+	tp_ptr := if n > 0 { unsafe { &tps[0] } } else { nil_tp_ptr }
+	if !c.type_has_no_free_vars_except(base_sig.resolved_ret_type, tp_ptr, n, 0)
+		|| !c.type_has_no_free_vars_except(base_sig.this_param_type, tp_ptr, n, 0) {
+		c.store.set_sig_tp_var_bits(sig_id, 3)
+		return 3
+	}
+	for pi in 0 .. base_sig.params_len {
+		pt := c.store.sig_param_at(base_sig.params_start + pi).param_type
+		if pt == mem.nil_type_id || !c.type_has_no_free_vars_except(pt, tp_ptr, n, 0) {
+			c.store.set_sig_tp_var_bits(sig_id, 3)
+			return 3
+		}
+	}
+	if base_sig.has_type_predicate() {
+		spred := c.store.sig_predicate(sig0.target)
+		if !c.type_has_no_free_vars_except(spred.target_type, tp_ptr, n, 0) {
+			c.store.set_sig_tp_var_bits(sig_id, 3)
+			return 3
+		}
+	}
+	c.store.set_sig_tp_var_bits(sig_id, 1)
+	return 1
+}
+
 pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper MapperId) mem.SignatureId {
 	if sig_id == mem.nil_signature_id || mapper == nil_mapper_id {
 		return sig_id
@@ -10913,9 +11033,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		}
 		if c.store.shared {
 			if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
-				c.sig_inst_cache.set(skey, mem.SignatureId(shared_cached))
-				inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, shared_cached)
-				return mem.SignatureId(shared_cached)
+				return c.cache_sig_inst_result(skey, mem.SignatureId(shared_cached), false)
 			}
 		}
 	} else {
@@ -10924,14 +11042,21 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		}
 		if c.store.shared {
 			if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
-				c.sig_inst_cache.set(skey, mem.SignatureId(shared_cached))
-				return mem.SignatureId(shared_cached)
+				return c.cache_sig_inst_result(skey, mem.SignatureId(shared_cached), false)
 			}
 		}
 	}
-	if (sig_tv & 1) == 0 && !sig0.is_lazy_shell() && sig0.params_len <= 16
-		&& sig0.type_params_len <= 8 {
-		sig_tv = c.stamp_sig_tp_var_bits(sig_id)
+	if (sig_tv & 1) == 0 && sig0.params_len <= 8 {
+		if sig0.is_lazy_shell() {
+			if sig0.type_params_len == 0 {
+				sig_tv = c.stamp_lazy_shell_tp_var_bits(sig_id, sig0)
+				if (sig_tv & 3) == 1 {
+					return sig_id
+				}
+			}
+		} else if sig0.type_params_len <= 8 {
+			sig_tv = c.stamp_sig_tp_var_bits(sig_id)
+		}
 	}
 	sources_mask := c.store.mapper_sources_mask(mapper)
 	if sources_mask == 0 {
@@ -11045,36 +11170,22 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 			target:            sig_id
 			mapper:            mapper
 		})
-		mut final_shell := shell_id
-		if c.store.shared && c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 {
-			final_shell = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(skey,
-				u32(shell_id)))
-		}
-		c.sig_inst_cache.set(skey, final_shell)
-		if !isnil(c.sig_inst_l1) {
-			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(final_shell))
-		}
-		return final_shell
+		return c.cache_sig_inst_result(skey, shell_id, c.rules.cycle_seq == seq0
+			&& c.rules.limit_seq == lim0)
 	}
 	return c.instantiate_signature_slow(sig_id, sig0, mapper, skey, sig_reentry, seq0, lim0)
 }
 
 @[noinline]
-fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0 SignatureData, mapper MapperId, skey u64, sig_reentry u8, seq0 u32, lim0 u32) mem.SignatureId {
+fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0 &SignatureData, mapper MapperId, skey u64, sig_reentry u8, seq0 u32, lim0 u32) mem.SignatureId {
 	base_sig := c.store.get_sig(sig0.target)
 	if sig0.type_params_len == 0 || sig0.type_params_start == base_sig.type_params_start {
 		comp := c.compose_sequential_mapper(sig0.mapper, mapper)
 		if comp == sig0.mapper {
 			c.instantiation_depth--
 			c.pop_active_sig_inst(skey, sig_id, sig_reentry)
-			if c.store.shared && c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 {
-				c.store.shared_sig_inst_cache.insert_or_get(skey, u32(sig_id))
-			}
-			c.sig_inst_cache.set(skey, sig_id)
-			if !isnil(c.sig_inst_l1) {
-				inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
-			}
-			return sig_id
+			return c.cache_sig_inst_result(skey, sig_id, c.rules.cycle_seq == seq0
+				&& c.rules.limit_seq == lim0)
 		}
 		if comp != nil_mapper_id {
 			c.instantiation_depth--
@@ -11087,17 +11198,11 @@ fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0
 			} else {
 				c.instantiate_signature(sig0.target, comp)
 			}
-			if c.store.shared && c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 {
-				c.store.shared_sig_inst_cache.insert_or_get(skey, u32(composed))
-			}
-			c.sig_inst_cache.set(skey, composed)
-			if !isnil(c.sig_inst_l1) {
-				inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(composed))
-			}
-			return composed
+			return c.cache_sig_inst_result(skey, composed, c.rules.cycle_seq == seq0
+				&& c.rules.limit_seq == lim0)
 		}
 	} else if sig0.type_params_len <= 8 {
-		return c.instantiate_lazy_shell_rem_tps(sig_id, sig0, mapper, skey, sig_reentry,
+		return c.instantiate_lazy_shell_rem_tps(sig_id, *sig0, mapper, skey, sig_reentry,
 			seq0, lim0)
 	}
 	mat_sig_id := c.materialize_signature(sig_id)
@@ -11123,11 +11228,7 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 	}
 	if c.store.shared {
 		if shared_cached := c.store.shared_sig_inst_cache.get(tkey) {
-			c.sig_inst_cache.set(tkey, mem.SignatureId(shared_cached))
-			if !isnil(c.sig_inst_l1) {
-				inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, tkey, shared_cached)
-			}
-			return mem.SignatureId(shared_cached)
+			return c.cache_sig_inst_result(tkey, mem.SignatureId(shared_cached), false)
 		}
 	}
 	shell_id := c.store.alloc_signature(SignatureData{
@@ -11147,16 +11248,8 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 		target:            target_id
 		mapper:            comp
 	})
-	mut final_shell := shell_id
-	if c.store.shared && c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 {
-		final_shell = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(tkey,
-			u32(shell_id)))
-	}
-	c.sig_inst_cache.set(tkey, final_shell)
-	if !isnil(c.sig_inst_l1) {
-		inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, tkey, u32(final_shell))
-	}
-	return final_shell
+	return c.cache_sig_inst_result(tkey, shell_id, c.rules.cycle_seq == seq0
+		&& c.rules.limit_seq == lim0)
 }
 
 @[noinline]
