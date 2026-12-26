@@ -2456,6 +2456,32 @@ fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) 
 	name := fast_name_of(b.sf, node)
 	b.check_strict_mode_eval_or_arguments(node, name)
 	if name != mem.nil_node_id && !is_binding_pattern(b.sf, name) {
+		if !b.sf.is_declaration_file && b.sf.kind(name) == .identifier {
+			nk := b.sf.kind(node)
+			if nk == .binding_element {
+				a := b.sf.tree.identifier_atom(name)
+				eff_a := if a != mem.empty_atom_id {
+					a
+				} else {
+					b.intern(b.sf.tree.identifier_text(name))
+				}
+				b.bound.has_flow_alias_bloom = true
+				b.bound.flow_alias_bloom[(u32(eff_a) >> 6) & 3] |= u64(1) << (u32(eff_a) & 63)
+			} else if nk == .variable_declaration
+				&& (get_combined_node_flags(b.sf, node) & ast.nf_const) != 0 {
+				vd := b.sf.tree.as_variable_decl(node)
+				if vd.type_node == mem.nil_node_id && vd.initializer != mem.nil_node_id {
+					a := b.sf.tree.identifier_atom(name)
+					eff_a := if a != mem.empty_atom_id {
+						a
+					} else {
+						b.intern(b.sf.tree.identifier_text(name))
+					}
+					b.bound.has_flow_alias_bloom = true
+					b.bound.flow_alias_bloom[(u32(eff_a) >> 6) & 3] |= u64(1) << (u32(eff_a) & 63)
+				}
+			}
+		}
 		if is_variable_declaration_initialized_to_require_atom(b.sf, node, b.cached.require_kw) {
 			b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
 		} else if is_block_or_catch_scoped(b.sf, node) {

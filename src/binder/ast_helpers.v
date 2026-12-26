@@ -248,9 +248,28 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 	ek := sf.kind(error_node)
 	if pos < end && !sf.tree.node_is_missing(error_node) && ek != .jsx_text
 		&& ek != .jsx_text_all_white_spaces {
-		if (ek == .identifier || ek == .private_identifier)
+		kw_len := match ek {
+			.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
+			.false_keyword, .super_keyword, .never_keyword { 5 }
+			.any_keyword { 3 }
+			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
+			.big_int_keyword {
+				6
+			}
+			.boolean_keyword, .unknown_keyword { 7 }
+			.undefined_keyword { 9 }
+			else { 0 }
+		}
+		if kw_len > 0 && end - pos >= kw_len {
+			pos = end - kw_len
+		} else if (ek == .identifier || ek == .private_identifier)
 			&& end - pos == sf.tree.identifier_text(error_node).len {
 			// Span matches exact token bytes without leading trivia or unicode escapes.
+		} else if ek == .numeric_literal && end - pos == sf.tree.literal_text(error_node).len {
+			// Exact un-padded numeric literal span.
+		} else if (ek == .string_literal || ek == .no_substitution_template_literal)
+			&& end - pos == sf.tree.literal_text(error_node).len + 2 {
+			// Exact un-padded unescaped quoted literal span.
 		} else {
 			txt := cache.text_for(sf)
 			pos = skip_trivia(txt, pos)
