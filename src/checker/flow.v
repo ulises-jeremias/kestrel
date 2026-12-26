@@ -372,6 +372,13 @@ fn (c &Checker) is_destructured_binding_symbol(sym_id GlobalSymbolId) bool {
 	if sym_id == nil_global_symbol_id || isnil(c.sf) {
 		return false
 	}
+	cs := c.env.get_symbol_compact(sym_id)
+	if (cs.flags & binder.sym_variable) == 0 || cs.decl_len != 1 {
+		return false
+	}
+	if cs.value_file == c.sf.file_id && cs.value_decl != mem.nil_node_id {
+		return c.sf.kind(cs.value_decl) == .binding_element
+	}
 	decls := c.env.symbol_decls(sym_id)
 	if decls.len != 1 || decls[0].file_id != c.sf.file_id {
 		return false
@@ -415,6 +422,7 @@ fn (mut c Checker) collect_condition_bloom(cond_node mem.NodeId) (u64, bool) {
 	if cond_node == mem.nil_node_id {
 		return 0, false
 	}
+	has_alias := c.has_flow_alias_bl
 	mut mask := u64(0)
 	mut stack := [48]mem.NodeId{}
 	mut alias_depth := [48]u8{}
@@ -443,7 +451,8 @@ fn (mut c Checker) collect_condition_bloom(cond_node mem.NodeId) (u64, bool) {
 					c.intern_atom(c.sf.tree.identifier_text(cur))
 				}
 				mask |= u64(1) << (u32(eff_a) & 63)
-				if ad < 3 {
+				if ad < 3 && has_alias
+					&& (c.flow_alias_bloom[(u32(eff_a) >> 6) & 3] & (u64(1) << (u32(eff_a) & 63))) != 0 {
 					sym := c.get_resolved_symbol(cur)
 					if sym != nil_global_symbol_id {
 						cs := c.env.get_symbol_compact(sym)
@@ -611,6 +620,35 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	c.flow_reach_bloom[0] = 0
 	c.flow_node_opaque[0] = 0
 	c.flow_reach_opaque[0] = 0
+	c.flow_alias_bloom[0] = 0
+	c.flow_alias_bloom[1] = 0
+	c.flow_alias_bloom[2] = 0
+	c.flow_alias_bloom[3] = 0
+	mut has_alias_bl := false
+	bf_syms := unsafe { &binder.SymbolData(c.bf.symbols.items.data) }
+	bf_sym_n := c.bf.symbols.items.len
+	for s_i in 1 .. bf_sym_n {
+		lsym := unsafe { &bf_syms[s_i] }
+		if (lsym.flags & binder.sym_variable) != 0 && lsym.decl_len == 1
+			&& lsym.name_atom != mem.empty_atom_id {
+			dn := mem.NodeId(lsym.decl_start)
+			if dn != mem.nil_node_id {
+				dk := c.sf.kind(dn)
+				if dk == .binding_element {
+					has_alias_bl = true
+					c.flow_alias_bloom[(u32(lsym.name_atom) >> 6) & 3] |= u64(1) << (u32(lsym.name_atom) & 63)
+				} else if dk == .variable_declaration
+					&& (binder.get_combined_node_flags(c.sf, dn) & ast.nf_const) != 0 {
+					vd := c.sf.tree.as_variable_decl(dn)
+					if vd.type_node == mem.nil_node_id && vd.initializer != mem.nil_node_id {
+						has_alias_bl = true
+						c.flow_alias_bloom[(u32(lsym.name_atom) >> 6) & 3] |= u64(1) << (u32(lsym.name_atom) & 63)
+					}
+				}
+			}
+		}
+	}
+	c.has_flow_alias_bl = has_alias_bl
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
 	list_buf_len := c.bf.flows.list_buf.len
@@ -618,9 +656,9 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	mut back_dsts_len := 0
 	mut back_dsts_heap := []int{}
 	mut max_back_ant := 0
-	mut cond_cache_node := [4]mem.NodeId{}
-	mut cond_cache_mask := [4]u64{}
-	mut cond_cache_op := [4]u8{}
+	mut cond_cache_node := [16]mem.NodeId{}
+	mut cond_cache_mask := [16]u64{}
+	mut cond_cache_op := [16]u8{}
 	for i in 1 .. n {
 		fn_data := unsafe { &flow_nodes[i] }
 		fl := fn_data.flags
@@ -690,7 +728,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			}
 		} else if (fl & binder.flow_condition) != 0 {
 			cn := fn_data.node
-			cslot := u32(cn) & 3
+			cslot := u32(cn) & 15
 			if cn != mem.nil_node_id && cond_cache_node[cslot] == cn {
 				m = cond_cache_mask[cslot]
 				op = cond_cache_op[cslot]
@@ -1028,10 +1066,12 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			break
 		}
 		if can_node_bloom && int(flow_id) < rlen {
-			if c.flow_node_opaque[flow_id] == 0
-				&& (c.flow_node_bloom[flow_id] & bbit) == 0
-				&& (fl & (binder.flow_start | binder.flow_call)) == 0
-				&& fn_d.antecedent != mem.nil_flow_id {
+			nop := c.flow_node_opaque[flow_id]
+			if (nop & 4) != 0 {
+				return c.store.never_type
+			}
+			if (nop & 1) == 0 && (c.flow_node_bloom[flow_id] & bbit) == 0
+				&& (fl & binder.flow_start) == 0 && fn_d.antecedent != mem.nil_flow_id {
 				flow_id = fn_d.antecedent
 				continue
 			}
@@ -1179,7 +1219,10 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 	}
 	if (flags & binder.flow_call) != 0 {
 		ant_ty := c.get_type_at_flow_node(fn_data.antecedent, mut state)
-		return c.narrow_type_by_call(ant_ty, fn_data.node, mut state)
+		if (c.store.flags(ant_ty) & tf_never) != 0 {
+			return c.store.never_type
+		}
+		return c.narrow_type_by_call_at_flow(ant_ty, flow_id, fn_data.node, mut state)
 	}
 	if (flags & binder.flow_condition) != 0 {
 		ant_ty := c.get_type_at_flow_node(fn_data.antecedent, mut state)
@@ -1678,11 +1721,41 @@ fn (mut c Checker) is_call_returning_never(call_node mem.NodeId) bool {
 }
 
 fn (mut c Checker) narrow_type_by_call(ant_ty mem.TypeId, call_node mem.NodeId, mut state FlowAnalysisState) mem.TypeId {
+	return c.narrow_type_by_call_at_flow(ant_ty, mem.nil_flow_id, call_node, mut state)
+}
+
+fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.FlowId, call_node mem.NodeId, mut state FlowAnalysisState) mem.TypeId {
 	if call_node == mem.nil_node_id || c.sf.kind(call_node) != .call_expression {
 		return ant_ty
 	}
-	if c.is_call_returning_never(call_node) {
+	has_skip := flow_id != mem.nil_flow_id && state.can_node_bloom
+		&& c.flow_skip_file == c.file_idx && int(flow_id) < c.flow_node_opaque.len
+	cached_op := if has_skip { c.flow_node_opaque[flow_id] } else { u8(0) }
+	if (cached_op & 4) != 0 {
 		return c.store.never_type
+	}
+	if (cached_op & 2) == 0 {
+		if c.is_call_returning_never(call_node) {
+			if has_skip {
+				ck0 := node_key(c.sf.file_id, call_node)
+				if !c.active_flow_calls.contains(ck0) && !c.active_call_exprs.contains(ck0) {
+					c.flow_node_opaque[flow_id] = 4
+				}
+			}
+			return c.store.never_type
+		}
+		if has_skip {
+			ck0 := node_key(c.sf.file_id, call_node)
+			if !c.active_flow_calls.contains(ck0) && !c.active_call_exprs.contains(ck0) {
+				cm, cop := c.collect_condition_bloom(call_node)
+				if !cop {
+					c.flow_node_bloom[flow_id] = cm
+					c.flow_node_opaque[flow_id] = 2
+				} else {
+					c.flow_node_opaque[flow_id] = 3
+				}
+			}
+		}
 	}
 	callee := c.sf.tree.expression_of(call_node)
 	args := c.sf.tree.list_slice(c.sf.tree.arguments_of(call_node))
