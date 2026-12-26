@@ -593,7 +593,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	}
 	use_l1 := mode == .fast && !alone && eff_store.shared
 	inst_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](8192) } else { unsafe { nil } }
-	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](2048) } else { unsafe { nil } }
+	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](4096) } else { unsafe { nil } }
 	res_sym_l1_ptr := if use_l1 {
 		mem.alloc_noscan_array[ResSymL1Slot](2048)
 	} else {
@@ -612,7 +612,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		inst_l1:             inst_l1_ptr
 		inst_l1_mask:        if use_l1 { u64(8191) } else { 0 }
 		sig_inst_l1:         sig_l1_ptr
-		sig_inst_l1_mask:    if use_l1 { u64(2047) } else { 0 }
+		sig_inst_l1_mask:    if use_l1 { u64(4095) } else { 0 }
 		res_sym_l1:          res_sym_l1_ptr
 		res_sym_l1_mask:     if use_l1 { u64(2047) } else { 0 }
 		jsx_atom:            if !isnil(atoms) { atoms.intern('JSX') } else { mem.empty_atom_id }
@@ -1214,6 +1214,11 @@ fn (mut c Checker) reset_per_file_caches() {
 }
 
 pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
+	return c.check_source_file_with_tracker(file_idx, -1, unsafe { nil })
+}
+
+@[direct_array_access]
+pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id int, tracker &FilePartTracker) []diag.Diagnostic {
 	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
 		return []diag.Diagnostic{}
 	}
@@ -1245,16 +1250,53 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 		return []diag.Diagnostic{}
 	}
 
-	// Check each top-level statement
+	// Check each top-level statement (splitting large/medium files dynamically across idle workers)
 	stmts := c.sf.statement_nodes()
-	for stmt in stmts {
-		if c.is_cancelled() {
-			break
+	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	if !isnil(tracker) && worker_id >= 0 && tlen >= 65536 && stmts.len >= 12 {
+		mut mt := unsafe { tracker }
+		if mut slot := mt.begin_file_stmts(worker_id, file_idx, stmts) {
+			for {
+				if c.is_cancelled() {
+					break
+				}
+				si := int(stdatomic.add_u64(&slot.next_stmt, 1) - 1)
+				if si >= stmts.len {
+					break
+				}
+				c.check_source_element(stmts[si])
+			}
+			extra, helper_recheck := mt.end_file_stmts(worker_id)
+			for d in extra {
+				c.file_diagnostics << d
+			}
+			unsafe {
+				extra.free()
+			}
+			if helper_recheck {
+				c.rules.needs_recheck = true
+			}
+		} else {
+			for stmt in stmts {
+				if c.is_cancelled() {
+					break
+				}
+				c.check_source_element(stmt)
+			}
 		}
-		if c.part_end_pos >= 0 && c.sf.pos(stmt) >= c.part_end_pos {
-			break
+	} else {
+		for stmt in stmts {
+			if c.is_cancelled() {
+				break
+			}
+			if c.part_end_pos >= 0 && c.sf.pos(stmt) >= c.part_end_pos {
+				break
+			}
+			c.check_source_element(stmt)
 		}
-		c.check_source_element(stmt)
+	}
+	unsafe {
+		stmts.free()
 	}
 
 	// Apply comment directives (@ts-ignore / @ts-expect-error)
@@ -1278,6 +1320,53 @@ pub fn (mut c Checker) check_source_file(file_idx int) []diag.Diagnostic {
 	c.stats.files_checked++
 	c.stats.check_time_ns += dt_ms * 1_000_000
 	return filtered
+}
+
+@[direct_array_access]
+pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePartJob, tracker &FilePartTracker) {
+	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
+		mut mt := unsafe { tracker }
+		mt.finish_stolen_stmts(mut slot, []diag.Diagnostic{}, false)
+		return
+	}
+	c.sf = c.env.files[file_idx]
+	c.inst_budget_resets = 0
+	c.current_inst_count = 0
+	c.bf = c.env.bound_files[file_idx]
+	c.file_idx = file_idx
+	prev_checking := c.checking_file_idx
+	c.checking_file_idx = file_idx
+	c.rules.reset_for_file()
+	if prev_checking < 0 && c.flow_depth == 0 {
+		c.reset_per_file_caches()
+	}
+	c.file_diagnostics = []diag.Diagnostic{}
+	stmts := slot.stmts
+	for {
+		if c.is_cancelled() {
+			break
+		}
+		si := int(stdatomic.add_u64(&slot.next_stmt, 1) - 1)
+		if si >= stmts.len {
+			break
+		}
+		c.check_source_element(stmts[si])
+	}
+	if c.local_inst_count > 0 {
+		if c.store.shared {
+			stdatomic.add_u64(&c.store.instantiation_count, int(c.local_inst_count))
+		} else {
+			c.store.instantiation_count += c.local_inst_count
+		}
+		c.local_inst_count = 0
+	}
+	mut mt := unsafe { tracker }
+	mt.finish_stolen_stmts(mut slot, c.file_diagnostics, c.rules.needs_recheck)
+	unsafe {
+		c.file_diagnostics.free()
+	}
+	c.file_diagnostics = []diag.Diagnostic{}
+	c.checking_file_idx = prev_checking
 }
 
 pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_pos i32) {

@@ -1199,3 +1199,122 @@ fn test_create_type_mapper_fast_paths_and_single_sig_members() {
 		atoms.free()
 	}
 }
+
+fn test_wave32_stmt_steal_and_batch_tail_determinism() {
+	// >64KB file with many statements, errors, and @ts-expect-error directives
+	mut lines := []string{cap: 2200}
+	lines << 'import { g } from "./mid";'
+	for i in 0 .. 2050 {
+		lines << 'export const ok_${i}: string = g(${i});'
+	}
+	lines << '// @ts-expect-error intentional mismatch'
+	lines << 'export const suppressed_err: number = g("bad");'
+	lines << 'export const real_err_1: number = g("oops1");'
+	lines << 'export const real_err_2: number = g("oops2");'
+	big_text := lines.join('\n')
+	assert big_text.len >= 65536
+
+	inputs := [
+		TestFileInput{
+			name: 'dep.ts'
+			text: 'export function f(x: string | number): string { return String(x); }'
+		},
+		TestFileInput{
+			name: 'mid.ts'
+			text: 'import { f } from "./dep"; export function g(v: string | number) { return f(v); }'
+		},
+		TestFileInput{
+			name: 'big_leaf.ts'
+			text: big_text
+		},
+	]
+	mut opts := default_strict_opts()
+	opts.fast = .ts_true
+
+	a0, sfs0, bfs0, mut env0 := build_wave29_test_env(inputs, opts)
+	st_res := check_program_with_env(env0, CheckerPoolOptions{
+		mode:          .single_threaded
+		checker_count: 1
+	})
+	assert st_res.diagnostics.len == 2
+
+	for w in [1, 4, 8] {
+		a, sfs, bfs, mut env := build_wave29_test_env(inputs, opts)
+		res := check_program_with_env(env, CheckerPoolOptions{
+			mode:                      .fast
+			checker_count:             w
+			leaf_release_allowed:      [false, false, true]
+			release_flows_after_check: true
+			clear_leaf_text:           true
+		})
+		assert res.diagnostics.len == st_res.diagnostics.len
+		for i in 0 .. st_res.diagnostics.len {
+			assert res.diagnostics[i].code == st_res.diagnostics[i].code
+			assert res.diagnostics[i].start == st_res.diagnostics[i].start
+			assert res.diagnostics[i].message == st_res.diagnostics[i].message
+		}
+		assert sfs[2].tree_freed && sfs[2].text.len == 0
+		env.free()
+		for i in 0 .. bfs.len {
+			bfs[i].free()
+			sfs[i].free()
+		}
+		a.free()
+	}
+
+	// Direct FilePartTracker statement-cursor stealing sanity check
+	mut tracker := new_file_part_tracker(2)
+	mut stmts := []mem.NodeId{cap: 16}
+	for i in 1 .. 17 {
+		stmts << mem.NodeId(i)
+	}
+	mut slot := tracker.begin_file_stmts(0, 2, stmts) or { panic('expected active slot') }
+	mut stolen := tracker.try_steal_stmts() or { panic('expected stolen stmt job') }
+	assert stolen.file_idx == 2 && stolen.stmts.len == 16
+	tracker.finish_stolen_stmts(mut stolen.slot, []diag.Diagnostic{}, true)
+	extra, recheck := tracker.end_file_stmts(0)
+	assert extra.len == 0 && recheck
+	assert slot.file_idx == -1
+	tracker.free()
+
+	env0.free()
+	for i in 0 .. bfs0.len {
+		bfs0[i].free()
+		sfs0[i].free()
+	}
+	a0.free()
+}
+
+fn test_wave32_file_queue_tail_no_hoard() {
+	// 10 independent small files with 2 workers: first 2 batches can take up to 4 when remaining > 8,
+	// then tail (remaining <= 2 * 4 == 8) strictly shrinks batch size to 1.
+	mut inputs := []TestFileInput{cap: 10}
+	for i in 0 .. 10 {
+		inputs << TestFileInput{
+			name: 'f${i}.ts'
+			text: 'export const x${i} = ${i};'
+		}
+	}
+	opts := default_strict_opts()
+	atoms, sfs, bfs, mut env := build_wave29_test_env(inputs, opts)
+	mut q := new_file_queue(env, 2)
+	mut batch := [4]int{}
+	// First pop: remaining is 10 > 2*4, so batching is allowed (>1)
+	n1 := q.next_batch(mut batch)
+	assert n1 > 1
+	// After popping n1 files, remaining <= 8, so next_batch must return strictly 1
+	for {
+		n := q.next_batch(mut batch)
+		if n == 0 {
+			break
+		}
+		assert n == 1
+	}
+	q.free()
+	env.free()
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	atoms.free()
+}
