@@ -1460,3 +1460,54 @@ fn test_wave34_multi_elem_union_isect_and_single_call_sig_dedup() {
 	st.free()
 	atoms.free()
 }
+
+fn test_wave35_find_property_and_cycle_members_match() {
+	mut atoms := mem.new_atom_table()
+	mut st := new_type_store_sized(true, atoms, 1000)
+
+	// Test boundary property counts (<24 unrolled path & >=24 SIMD packed map path)
+	for count in [1, 3, 4, 5, 8, 9, 23, 24, 28, 32] {
+		mut props := []PropertyInfo{cap: count}
+		for i in 0 .. count {
+			pa := atoms.intern('p_${count}_${i}')
+			props << make_simple_prop(pa, GlobalSymbolId(i + 1), st.string_type, 0, mem.FileId(1),
+				mem.NodeId(i + 10))
+		}
+		tid := st.alloc_raw_type(TypeData{
+			flags: tf_object
+			kind:  .object
+		})
+		rm := st.publish_members(tid, props, [], [], [])
+		for i in 0 .. count {
+			pa := atoms.intern('p_${count}_${i}')
+			got := st.find_property_in_members(rm, pa) or { panic('missing prop ${count}:${i}') }
+			assert got.name_atom == pa
+			assert got.symbol == GlobalSymbolId(i + 1)
+			assert st.find_property_index_in_members(rm, pa) == i
+		}
+		missing := atoms.intern('missing_${count}')
+		assert st.find_property_in_members(rm, missing) == none
+		assert st.find_property_index_in_members(rm, missing) == -1
+		if count >= 16 {
+			assert unsafe {
+				st.cycle_members_match(rm, &props[0], u32(count), &mem.SignatureId(nil),
+					0, &mem.SignatureId(nil), 0, &IndexInfo(nil), 0)
+			}
+			mut diff_props := props.clone()
+			diff_props[count - 1].aux_id += 1
+			assert !unsafe {
+				st.cycle_members_match(rm, &diff_props[0], u32(count), &mem.SignatureId(nil),
+					0, &mem.SignatureId(nil), 0, &IndexInfo(nil), 0)
+			}
+			unsafe {
+				diff_props.free()
+			}
+		}
+		unsafe {
+			props.free()
+		}
+	}
+
+	st.free()
+	atoms.free()
+}

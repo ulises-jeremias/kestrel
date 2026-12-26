@@ -1228,11 +1228,31 @@ pub fn (st &TypeStore) tuple_elem_at(idx u32) TupleElementInfo {
 pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?PropertyInfo {
 	p_base := st.props.view_ptr(start, len)
 	if !isnil(p_base) {
-		for i in 0 .. len {
+		n := int(len)
+		mut i := 0
+		for i + 4 <= n {
+			unsafe {
+				if p_base[i].name_atom == atom {
+					return p_base[i]
+				}
+				if p_base[i + 1].name_atom == atom {
+					return p_base[i + 1]
+				}
+				if p_base[i + 2].name_atom == atom {
+					return p_base[i + 2]
+				}
+				if p_base[i + 3].name_atom == atom {
+					return p_base[i + 3]
+				}
+			}
+			i += 4
+		}
+		for i < n {
 			p := unsafe { &p_base[i] }
 			if p.name_atom == atom {
 				return *p
 			}
+			i++
 		}
 		return none
 	}
@@ -1257,7 +1277,7 @@ fn (st &TypeStore) ensure_prop_map_packed(rm &ResolvedMembers) u64 {
 	p_st := rm.props_start
 	props_ptr := st.props.view_ptr(p_st, rm.props_len)
 	mut cap := u32(16)
-	target := (props_len * 8) / 7 + 1
+	target := (props_len * 4) / 3 + 1
 	for int(cap) < target {
 		cap <<= 1
 	}
@@ -1376,9 +1396,9 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 					bit := mbits.trailing_zeros_16(eq_mask)
 					idx := (pos + u32(bit)) & pm_mask
 					entry := unsafe { entries[idx] }
-					prop := *st.props.get_unchecked(entry)
-					if prop.name_atom == atom {
-						return prop
+					p := st.props.get_unchecked(entry)
+					if p.name_atom == atom {
+						return *p
 					}
 					eq_mask &= eq_mask - 1
 				}
@@ -1434,10 +1454,30 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 	}
 	p_base := st.props.view_ptr(rm.props_start, rm.props_len)
 	if !isnil(p_base) {
-		for i in 0 .. rm.props_len {
-			if unsafe { p_base[i].name_atom == atom } {
-				return int(i)
+		n := int(rm.props_len)
+		mut i := 0
+		for i + 4 <= n {
+			unsafe {
+				if p_base[i].name_atom == atom {
+					return i
+				}
+				if p_base[i + 1].name_atom == atom {
+					return i + 1
+				}
+				if p_base[i + 2].name_atom == atom {
+					return i + 2
+				}
+				if p_base[i + 3].name_atom == atom {
+					return i + 3
+				}
 			}
+			i += 4
+		}
+		for i < n {
+			if unsafe { p_base[i].name_atom == atom } {
+				return i
+			}
+			i++
 		}
 		return -1
 	}
@@ -1786,7 +1826,7 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 				if diff != 0 {
 					return false
 				}
-			} else {
+			} else if props_len < 16 {
 				mut i := 0
 				n := int(props_len)
 				for i + 8 <= n {
@@ -1812,6 +1852,10 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 					if diff != 0 {
 						return false
 					}
+				}
+			} else {
+				if unsafe { C.memcmp(p_view, props_ptr, uint(props_len) * sizeof(PropertyInfo)) } != 0 {
+					return false
 				}
 			}
 		} else {
