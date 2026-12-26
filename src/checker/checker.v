@@ -192,6 +192,12 @@ pub mut:
 	turn u8
 }
 
+pub struct ResSymL1Slot {
+pub mut:
+	key u64
+	val u32
+}
+
 struct TagMemoEntry {
 	root        u32
 	member      mem.TypeId
@@ -390,6 +396,8 @@ pub mut:
 	inst_l1_mask      u64
 	sig_inst_l1       &InstL1Slot = unsafe { nil }
 	sig_inst_l1_mask  u64
+	res_sym_l1        &ResSymL1Slot = unsafe { nil }
+	res_sym_l1_mask   u64
 	tag_memo_map      mem.FlatMapU64[u32]
 	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
@@ -586,6 +594,11 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	use_l1 := mode == .fast && !alone && eff_store.shared
 	inst_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](8192) } else { unsafe { nil } }
 	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](2048) } else { unsafe { nil } }
+	res_sym_l1_ptr := if use_l1 {
+		mem.alloc_noscan_array[ResSymL1Slot](2048)
+	} else {
+		unsafe { nil }
+	}
 	mut atoms := unsafe { env.atoms }
 	return &Checker{
 		worker_id:           worker_id
@@ -600,6 +613,8 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		inst_l1_mask:        if use_l1 { u64(8191) } else { 0 }
 		sig_inst_l1:         sig_l1_ptr
 		sig_inst_l1_mask:    if use_l1 { u64(2047) } else { 0 }
+		res_sym_l1:          res_sym_l1_ptr
+		res_sym_l1_mask:     if use_l1 { u64(2047) } else { 0 }
 		jsx_atom:            if !isnil(atoms) { atoms.intern('JSX') } else { mem.empty_atom_id }
 		export_eq_atom:      if !isnil(atoms) { atoms.intern('export=') } else { mem.empty_atom_id }
 		global_this_atom:    if !isnil(atoms) {
@@ -783,6 +798,10 @@ pub fn (mut c Checker) free() {
 		if !isnil(c.sig_inst_l1) {
 			mem.free_noscan(c.sig_inst_l1)
 			c.sig_inst_l1 = unsafe { nil }
+		}
+		if !isnil(c.res_sym_l1) {
+			mem.free_noscan(c.res_sym_l1)
+			c.res_sym_l1 = unsafe { nil }
 		}
 		c.tag_memo_entries.free()
 	}
@@ -1037,6 +1056,30 @@ fn (c &Checker) should_skip_file_diagnostics(sf &ast.SourceFileData) bool {
 // Main File Checking Entrypoint
 // ============================================================================
 
+@[inline]
+pub fn (c &Checker) res_sym_l1_get(key u64) ?u32 {
+	if isnil(c.res_sym_l1) || key == 0 {
+		return none
+	}
+	idx := (((key ^ (key >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & c.res_sym_l1_mask
+	slot := unsafe { &c.res_sym_l1[idx] }
+	if slot.key == key {
+		return slot.val
+	}
+	return none
+}
+
+@[inline]
+pub fn (mut c Checker) res_sym_l1_put(key u64, val u32) {
+	if isnil(c.res_sym_l1) || key == 0 {
+		return
+	}
+	idx := (((key ^ (key >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & c.res_sym_l1_mask
+	mut slot := unsafe { &c.res_sym_l1[idx] }
+	slot.key = key
+	slot.val = val
+}
+
 fn (mut c Checker) reset_per_file_caches() {
 	c.ts2589_nil_count = 0
 	if c.flow_ref_cache.count() > 0 {
@@ -1091,44 +1134,71 @@ fn (mut c Checker) reset_per_file_caches() {
 			c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
 		}
 	}
-	if c.instantiation_cache.count() > 131072 {
+	shared_mode := c.store.shared
+	inst_cap := u64(131072)
+	memo_cap := u64(65536)
+	if c.instantiation_cache.count() > inst_cap {
 		c.instantiation_cache.clear()
 		c.instantiation_cache.shrink_to_fit()
 	}
-	if c.sig_inst_cache.count() > 65536 {
+	if c.sig_inst_cache.count() > memo_cap {
 		c.sig_inst_cache.clear()
 		c.sig_inst_cache.shrink_to_fit()
 	}
-	if c.sig_rel_cache.count() > 65536 {
+	if c.sig_rel_cache.count() > memo_cap {
 		c.sig_rel_cache.clear()
 		c.sig_rel_cache.shrink_to_fit()
 	}
-	if c.object_prop_cache.count() > 65536 {
+	if c.object_prop_cache.count() > memo_cap {
 		c.object_prop_cache.clear()
 		c.object_prop_cache.shrink_to_fit()
 	}
-	if c.tag_memo_map.count() > 65536 {
+	if c.tag_memo_map.count() > memo_cap {
 		c.tag_memo_map.clear()
 		c.tag_memo_map.shrink_to_fit()
 		c.tag_memo_entries.clear()
 	}
-	if c.evaluated_mapped_types.count() > 65536 {
+	if c.evaluated_mapped_types.count() > memo_cap {
 		c.evaluated_mapped_types.clear()
 		c.evaluated_mapped_types.shrink_to_fit()
 	}
-	if c.expanded_alias_cache.count() > 65536 {
+	if c.expanded_alias_cache.count() > memo_cap {
 		c.expanded_alias_cache.clear()
 		c.expanded_alias_cache.shrink_to_fit()
 	}
-	if c.base_rel_miss_cache.count() > 65536 {
+	if c.base_rel_miss_cache.count() > memo_cap {
 		c.base_rel_miss_cache.clear()
 		c.base_rel_miss_cache.shrink_to_fit()
 	}
-	if c.no_empty_single_base.count() > 65536 {
+	if c.no_empty_single_base.count() > memo_cap {
 		c.no_empty_single_base.clear()
 		c.no_empty_single_base.shrink_to_fit()
 	}
-	if c.store.shared {
+	if shared_mode {
+		if c.has_tp_cache.count() > 32768 {
+			c.has_tp_cache.clear()
+			c.has_tp_cache.shrink_to_fit()
+		}
+		if c.outer_tp_cache.count() > 32768 {
+			c.outer_tp_cache.clear()
+			c.outer_tp_cache.shrink_to_fit()
+		}
+		if c.object_has_tp_cache.count() > 32768 {
+			c.object_has_tp_cache.clear()
+			c.object_has_tp_cache.shrink_to_fit()
+		}
+		if c.object_free_tp_cache.count() > 32768 {
+			c.object_free_tp_cache.clear()
+			c.object_free_tp_cache.shrink_to_fit()
+		}
+		if c.index_type_l1.count() > 8192 {
+			c.index_type_l1.clear()
+			c.index_type_l1.shrink_to_fit()
+		}
+		if c.indexed_access_l1.count() > 8192 {
+			c.indexed_access_l1.clear()
+			c.indexed_access_l1.shrink_to_fit()
+		}
 		if c.lazy_props.len > 32768 {
 			c.lazy_props.clear()
 			c.lazy_prop_map.clear()
