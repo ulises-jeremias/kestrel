@@ -2075,3 +2075,99 @@ fn test_wave41_no_check_skip_bind_and_borrowed_text_with_diags() {
 	assert diags[0].file_name == bad
 	assert diags[0].code == 1109
 }
+
+fn test_wave42_klib_v7_fast_prefix_list_only_with_line_count() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w42_klib7_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cache_dir := fs.combine_paths(tmp, 'cache')
+	lib_path := fs.combine_paths(tmp, 'lib.w42.d.ts')
+	src_text := '/// <reference lib="es5" />\ninterface W42A { a: number; }\ninterface W42B { b: string; }\n'
+	os.write_file(lib_path, src_text) or { panic(err) }
+
+	mut store1 := new_lib_snapshot_store(cache_dir)
+	store1.keep_in_memory = false
+	atoms1 := mem.new_preseeded_atom_table()
+	sf1 := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, src_text, .ts, atoms1, mem.new_cancel_token())
+	bf1 := binder.bind_source_file(&sf1, tsmod.CompilerOptions{})
+	store1.save_snapshot_with_stat('lib.w42.d.ts', lib_path, sf1.text, 'h_w42', 11,
+		&sf1, &bf1)
+
+	mut store2 := new_lib_snapshot_store(cache_dir)
+	store2.keep_in_memory = false
+	atoms2 := mem.new_preseeded_atom_table()
+	mut scratch := []u8{}
+	mut dyn_remap := []mem.AtomId{}
+	mut sf_lo, mut bf_lo, txt_lo, _, lcnt := store2.try_instantiate_fast_ex_buf_with_lines('lib.w42.d.ts',
+		lib_path, lib_path, 11, atoms2, 1, false, true, true, true, mut scratch, mut dyn_remap) or {
+		panic('expected .v7.klib list_only prefix hit')
+	}
+	assert txt_lo == ''
+	assert lcnt == u32(sf1.line_map.line_count())
+	assert sf_lo.node_count == sf1.node_count
+	assert sf_lo.identifier_count == sf1.identifier_count
+	assert sf_lo.lib_directives.len == 1
+	assert sf_lo.lib_directives[0].file_name == 'es5'
+	assert bf_lo.symbol_count == bf1.symbol_count
+	assert sf_lo.line_starts.len == 0
+	unsafe {
+		if !isnil(bf_lo) {
+			bf_lo.free()
+		}
+		if !isnil(sf_lo) {
+			sf_lo.free()
+		}
+	}
+}
+
+fn test_wave42_single_threaded_node_next_esm_trace_resolution() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w42_esm_st_${os.getpid()}')
+	pkg_dir := os.join_path(tmp, 'node_modules', '@types', 'react')
+	os.mkdir_all(pkg_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(os.join_path(tmp, 'package.json'), '{"type":"module"}\n') or { panic(err) }
+	pkg_json_path := fs.combine_paths(pkg_dir, 'package.json')
+	os.write_file(pkg_json_path, '{"name":"@types/react","version":"0.0.1","main":"","types":"index.d.ts","exports":{"./*.js":"./*.js","./*":"./*.js"}}\n') or {
+		panic(err)
+	}
+	idx_dts := fs.combine_paths(pkg_dir, 'index.d.ts')
+	jsx_rt := fs.combine_paths(pkg_dir, 'jsx-runtime.d.ts')
+	jsx_dev := fs.combine_paths(pkg_dir, 'jsx-dev-runtime.d.ts')
+	os.write_file(idx_dts, 'declare namespace JSX { interface IntrinsicElements { [x: string]: any; } }\n') or {
+		panic(err)
+	}
+	os.write_file(jsx_rt, 'import "./";\n') or { panic(err) }
+	os.write_file(jsx_dev, 'import "./";\n') or { panic(err) }
+	app_path := fs.combine_paths(tmp, 'file.tsx')
+	os.write_file(app_path, 'export const a = <div></div>;\n') or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [app_path, idx_dts, jsx_rt, jsx_dev]
+		options:     tsmod.CompilerOptions{
+			target:           .es2015
+			module:           .nodenext
+			jsx:              .react_jsx
+			single_threaded:  .ts_true
+			trace_resolution: .ts_true
+			no_lib:           .ts_true
+			no_emit:          .ts_true
+			skip_lib_check:   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	joined := prog.trace_lines.join('\n')
+	assert joined.contains("File '${pkg_json_path}' exists according to earlier cached lookups.")
+	idx_jsx := joined.index("Resolving module 'react/jsx-runtime' from '${app_path}'") or { -1 }
+	idx_rel := joined.index("Resolving module './' from '${jsx_rt}'") or { -1 }
+	assert idx_jsx >= 0 && idx_rel > idx_jsx
+}

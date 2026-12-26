@@ -17,7 +17,10 @@ $if linux && !freestanding && !syscalls {
 }
 
 const klib_magic = 'KLIB'
-const klib_version = u32(6)
+const klib_version = u32(7)
+
+fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
+
 const klib_endian_tag = u32(0x12345678)
 
 // compute_text_fingerprint computes a 128-bit content fingerprint for snapshot cache keys.
@@ -393,6 +396,13 @@ pub fn (mut s LibSnapshotStore) try_instantiate_fast_ex(lib_name string, file_na
 }
 
 fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool, list_only bool, mut scratch []u8, mut dyn_remap_buf []mem.AtomId) ?(&ast.SourceFileData, &binder.BoundFile, string, string) {
+	sf, bf, txt, chash, _ := s.try_instantiate_fast_ex_buf_with_lines(lib_name, file_name,
+		path, target, atoms, file_id, want_hash, skip_text, skip_flows, list_only,
+		mut scratch, mut dyn_remap_buf) or { return none }
+	return sf, bf, txt, chash
+}
+
+fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name string, file_name string, path string, target int, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_text bool, skip_flows bool, list_only bool, mut scratch []u8, mut dyn_remap_buf []mem.AtomId) ?(&ast.SourceFileData, &binder.BoundFile, string, string, u32) {
 	if !s.enabled {
 		return none
 	}
@@ -423,7 +433,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 			} else {
 				''
 			}
-			return sf, bf, text, chash
+			return sf, bf, text, chash, u32(snap.line_starts.len)
 		}
 	}
 
@@ -436,6 +446,48 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 			fd := unsafe { C.open(&char(disk_path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
 			if fd < 0 {
 				return none
+			}
+			if list_only && !want_hash {
+				if scratch.cap < 4096 {
+					scratch = []u8{len: 4096, cap: 65536}
+				} else {
+					unsafe {
+						scratch.len = 4096
+					}
+				}
+				mut got0 := 0
+				for got0 < 4096 {
+					nr := unsafe { C.pread(fd, &u8(scratch.data) + got0, u64(4096 - got0), i64(got0)) }
+					if nr < 0 {
+						if C.errno == C.EINTR {
+							continue
+						}
+						break
+					}
+					if nr == 0 {
+						break
+					}
+					got0 += int(nr)
+				}
+				if got0 > 40 {
+					unsafe {
+						scratch.len = got0
+					}
+					if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_mnsec) {
+						unsafe {
+							C.close(fd)
+						}
+						return none
+					}
+					if sf0, bf0, _, lcnt0 := instantiate_klib_v6_direct_ex_buf(scratch,
+						file_name, path, '', atoms, file_id, false, skip_flows, true,
+						mut dyn_remap_buf) {
+						unsafe {
+							C.close(fd)
+						}
+						return sf0, bf0, '', '', lcnt0
+					}
+				}
 			}
 			mut kst := C.stat{}
 			if unsafe { C.fstat(fd, &kst) } != 0 || (kst.st_mode & os.s_ifmt) != os.s_ifreg {
@@ -475,16 +527,15 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 				} else {
 					read_file_exact_fast(file_name, st_size) or { return none }
 				}
-				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex_buf(scratch, file_name,
-					path, text, atoms, file_id, want_hash, skip_flows, list_only, mut dyn_remap_buf) or {
-					return none
-				}
+				sf, bf, chash_hdr, lcnt := instantiate_klib_v6_direct_ex_buf(scratch,
+					file_name, path, text, atoms, file_id, want_hash, skip_flows, list_only,
+					mut dyn_remap_buf) or { return none }
 				chash := if want_hash {
 					if chash_hdr != '' { chash_hdr } else { emit.compute_content_hash(text) }
 				} else {
 					''
 				}
-				return sf, bf, text, chash
+				return sf, bf, text, chash, lcnt
 			}
 			if ksz > 40 && kst.st_size > 256 * 1024 {
 				mptr := unsafe { C.mmap(nil, uint(ksz), C.PROT_READ, C.MAP_PRIVATE, fd, 0) }
@@ -520,8 +571,9 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 						return none
 					}
 				}
-				sf, bf, chash_hdr := instantiate_klib_v6_direct_ex_buf(view_bytes, file_name,
-					path, text, atoms, file_id, want_hash, skip_flows, list_only, mut dyn_remap_buf) or {
+				sf, bf, chash_hdr, lcnt := instantiate_klib_v6_direct_ex_buf(view_bytes,
+					file_name, path, text, atoms, file_id, want_hash, skip_flows, list_only,
+					mut dyn_remap_buf) or {
 					unsafe {
 						C.munmap(mptr, uint(ksz))
 					}
@@ -535,7 +587,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 				} else {
 					''
 				}
-				return sf, bf, text, chash
+				return sf, bf, text, chash, lcnt
 			}
 			unsafe {
 				C.close(fd)
@@ -569,7 +621,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 			} else {
 				''
 			}
-			return sf, bf, text, chash
+			return sf, bf, text, chash, u32(sf.line_map.line_count())
 		}
 		dec := decode_lib_snapshot(view) or {
 			mp.close()
@@ -601,7 +653,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 		} else {
 			''
 		}
-		return sf, bf, text, chash
+		return sf, bf, text, chash, u32(snap.line_starts.len)
 	}
 	return none
 }
@@ -1914,12 +1966,13 @@ fn instantiate_klib_v6_direct_ex(data []u8, file_name string, path string, text 
 			mem.free_unmanaged_array(mut dyn_remap_buf)
 		}
 	}
-	return instantiate_klib_v6_direct_ex_buf(data, file_name, path, text, atoms, file_id,
-		true, skip_flows, false, mut dyn_remap_buf)
+	sf, bf, chash, _ := instantiate_klib_v6_direct_ex_buf(data, file_name, path, text, atoms,
+		file_id, true, skip_flows, false, mut dyn_remap_buf)!
+	return sf, bf, chash
 }
 
 @[direct_array_access]
-fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string) {
+fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string, u32) {
 	mut r := BinReader{
 		data: data
 	}
@@ -1953,6 +2006,58 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	}
 	r.skip_str()! // lib_name
 
+	// v7 fast prefix metadata (allows O(1) 4KB pread without mmap/skip on list_only & noCheck)
+	sf_root := mem.NodeId(r.u32()!)
+	script_kind := unsafe { ast.ScriptKind(r.i32()!) }
+	language_variant := unsafe { ast.LanguageVariant(r.u8()!) }
+	is_declaration_file := r.bool()!
+	node_count := r.i32()!
+	identifier_count := r.i32()!
+	hdr_symbol_count := r.u32()!
+	hdr_line_count := r.u32()!
+	external_module_indicator := r.u32()!
+	common_js_module_indicator := r.u32()!
+	referenced_files := r.file_refs()!
+	type_reference_directives := r.file_refs()!
+	lib_directives := r.file_refs()!
+	imports := r.u32_arr()!
+
+	mut eff_atoms := if isnil(atoms) { mem.new_preseeded_atom_table() } else { unsafe { atoms } }
+	if list_only {
+		if imports.len > 0 {
+			return error('klib: list_only requires tree for imports')
+		}
+		mut sf_lo := &ast.SourceFileData{
+			file_id:                    file_id
+			file_name:                  file_name
+			path:                       path
+			text:                       text
+			root:                       sf_root
+			script_kind:                script_kind
+			language_variant:           language_variant
+			is_declaration_file:        is_declaration_file
+			external_module_indicator:  external_module_indicator
+			common_js_module_indicator: common_js_module_indicator
+			node_count:                 node_count
+			identifier_count:           identifier_count
+			referenced_files:           referenced_files
+			type_reference_directives:  type_reference_directives
+			lib_directives:             lib_directives
+			imports:                    imports
+			text_len_cached:            u32(hdr_text_len)
+			jsdoc_cache:                ast.empty_jsdoc_cache
+			tree:                       ast.AstTree{
+				atoms:           eff_atoms
+				frozen:          true
+				unmanaged_lists: true
+			}
+			frozen:                     true
+		}
+		return sf_lo, &binder.BoundFile{
+			symbol_count: hdr_symbol_count
+		}, content_hash, hdr_line_count
+	}
+
 	// Direct zero-copy view into mmap dynamic atom string blob + precomputed hashes
 	str_count := int(r.u32()!)
 	offs_slice := r.pod_bytes_view(str_count + 1, 4)!
@@ -1962,10 +2067,9 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	blob_off := r.pos
 	r.pos += blob_len
 
-	mut eff_atoms := if isnil(atoms) { mem.new_preseeded_atom_table() } else { unsafe { atoms } }
 	fast_preseed := snap_pre == 0 || (eff_atoms.is_preseeded()
 		&& snap_pre == u32(eff_atoms.preseeded_atom_count()))
-	mut pre_remap := if !list_only && !fast_preseed && snap_pre > 0 {
+	mut pre_remap := if !fast_preseed && snap_pre > 0 {
 		build_preseed_fallback_remap(snap_pre, eff_atoms)
 	} else {
 		[]mem.AtomId{}
@@ -1976,7 +2080,7 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 		}
 	}
 	mut dyn_remap := []mem.AtomId{}
-	if !list_only && str_count > 0 {
+	if str_count > 0 {
 		if dyn_remap_buf.cap < str_count {
 			if dyn_remap_buf.cap > 0 {
 				mem.free_unmanaged_array(mut dyn_remap_buf)
@@ -2078,96 +2182,26 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	}
 
 	tn := int(r.u32()!)
-	mut texts := []string{cap: if list_only { 0 } else { tn }}
-	if list_only {
-		for _ in 0 .. tn {
-			sn := int(r.u32()!)
-			r.need(sn)!
-			r.pos += sn
-		}
-	} else {
-		for _ in 0 .. tn {
-			texts << r.read_str()!
-		}
+	mut texts := []string{cap: tn}
+	for _ in 0 .. tn {
+		texts << r.read_str()!
 	}
 
-	sf_root := mem.NodeId(r.u32()!)
-	mut line_starts := []i32{}
-	mut line_is_ascii := true
-	if list_only {
-		ls_n := int(r.u32()!)
-		r.need(ls_n * 4)!
-		r.pos += ls_n * 4
-		_ = r.bool()!
-	} else {
-		line_starts = r.i32_arr()!
-		line_is_ascii = r.bool()!
-	}
-	script_kind := unsafe { ast.ScriptKind(r.i32()!) }
-	language_variant := unsafe { ast.LanguageVariant(r.u8()!) }
-	is_declaration_file := r.bool()!
-	node_count := r.i32()!
-	identifier_count := r.i32()!
+	line_starts := r.i32_arr()!
+	line_is_ascii := r.bool()!
 	has_decorated_parameter := r.bool()!
 	has_enum_declaration := r.bool()!
 	export_statements := r.i32()!
 	has_arguments_identifier := r.bool()!
-	external_module_indicator := r.u32()!
-	common_js_module_indicator := r.u32()!
 
 	idents_n := int(r.u32()!)
 	r.need(idents_n * 4)!
 	r.pos += idents_n * 4
 
-	referenced_files := r.file_refs()!
-	type_reference_directives := r.file_refs()!
-	lib_directives := r.file_refs()!
 	adn := int(r.u32()!)
-	mut amd_deps := []string{cap: if list_only { 0 } else { adn }}
+	mut amd_deps := []string{cap: adn}
 	for _ in 0 .. adn {
-		if list_only {
-			r.skip_str()!
-		} else {
-			amd_deps << r.read_str()!
-		}
-	}
-	imports := r.u32_arr()!
-	if list_only {
-		if imports.len > 0 {
-			return error('klib: list_only requires tree for imports')
-		}
-		mut sf_lo := &ast.SourceFileData{
-			file_id:                    file_id
-			file_name:                  file_name
-			path:                       path
-			text:                       text
-			line_map:                   diag.LineMap{
-				line_starts: line_starts
-				is_ascii:    line_is_ascii
-			}
-			line_starts:                line_starts
-			root:                       sf_root
-			script_kind:                script_kind
-			language_variant:           language_variant
-			is_declaration_file:        is_declaration_file
-			external_module_indicator:  external_module_indicator
-			common_js_module_indicator: common_js_module_indicator
-			node_count:                 node_count
-			identifier_count:           identifier_count
-			referenced_files:           referenced_files
-			type_reference_directives:  type_reference_directives
-			lib_directives:             lib_directives
-			imports:                    imports
-			text_len_cached:            u32(hdr_text_len)
-			jsdoc_cache:                ast.empty_jsdoc_cache
-			tree:                       ast.AstTree{
-				atoms:           eff_atoms
-				frozen:          true
-				unmanaged_lists: true
-			}
-			frozen:                     true
-		}
-		return sf_lo, &binder.BoundFile{}, content_hash
+		amd_deps << r.read_str()!
 	}
 	module_augmentations := r.u32_arr()!
 	amn := int(r.u32()!)
@@ -2412,7 +2446,7 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 		assignments, private_name_classes, symbol_count, flow_count, unreachable_flow,
 		skip_flows)
 
-	return sf, bf, content_hash
+	return sf, bf, content_hash, hdr_line_count
 }
 
 // ============================================================================
@@ -2543,6 +2577,21 @@ pub fn encode_lib_snapshot(s &LibSnapshot) []u8 {
 	w.write_str(s.content_hash)
 	w.write_str(s.lib_name)
 
+	w.u32(s.sf_root)
+	w.i32(int(s.script_kind))
+	w.u8(u8(s.language_variant))
+	w.bool(s.is_declaration_file)
+	w.i32(s.node_count)
+	w.i32(s.identifier_count)
+	w.u32(s.symbol_count)
+	w.u32(u32(s.line_starts.len))
+	w.u32(s.external_module_indicator)
+	w.u32(s.common_js_module_indicator)
+	w.file_refs(s.referenced_files)
+	w.file_refs(s.type_reference_directives)
+	w.file_refs(s.lib_directives)
+	w.u32_arr(s.imports)
+
 	w.u32(s.str_count)
 	w.pod_bytes(s.str_offs.data, (int(s.str_count) + 1) * 4)
 	w.pod_bytes(s.str_hashes.data, int(s.str_count) * 4)
@@ -2567,29 +2616,17 @@ pub fn encode_lib_snapshot(s &LibSnapshot) []u8 {
 		w.write_str(t)
 	}
 
-	w.u32(s.sf_root)
 	w.i32_arr(s.line_starts)
 	w.bool(s.line_is_ascii)
-	w.i32(int(s.script_kind))
-	w.u8(u8(s.language_variant))
-	w.bool(s.is_declaration_file)
-	w.i32(s.node_count)
-	w.i32(s.identifier_count)
 	w.bool(s.has_decorated_parameter)
 	w.bool(s.has_enum_declaration)
 	w.i32(s.export_statements)
 	w.bool(s.has_arguments_identifier)
-	w.u32(s.external_module_indicator)
-	w.u32(s.common_js_module_indicator)
 	w.u32_arr(s.identifiers)
-	w.file_refs(s.referenced_files)
-	w.file_refs(s.type_reference_directives)
-	w.file_refs(s.lib_directives)
 	w.u32(u32(s.amd_dependencies.len))
 	for ad in s.amd_dependencies {
 		w.write_str(ad)
 	}
-	w.u32_arr(s.imports)
 	w.u32_arr(s.module_augmentations)
 	w.u32(u32(s.ambient_module_names.len))
 	for am in s.ambient_module_names {
@@ -2926,6 +2963,21 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 	content_hash := r.read_str()!
 	lib_name := r.read_str()!
 
+	sf_root := mem.NodeId(r.u32()!)
+	script_kind := unsafe { ast.ScriptKind(r.i32()!) }
+	language_variant := unsafe { ast.LanguageVariant(r.u8()!) }
+	is_declaration_file := r.bool()!
+	node_count := r.i32()!
+	identifier_count := r.i32()!
+	_ = r.u32()! // symbol_count
+	_ = r.u32()! // line_count
+	external_module_indicator := r.u32()!
+	common_js_module_indicator := r.u32()!
+	referenced_files := r.file_refs()!
+	type_reference_directives := r.file_refs()!
+	lib_directives := r.file_refs()!
+	imports := r.u32_arr()!
+
 	str_count := r.u32()!
 	sc := int(str_count)
 	r.need((sc + 1) * 4)!
@@ -2976,30 +3028,18 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 		texts << r.read_str()!
 	}
 
-	sf_root := mem.NodeId(r.u32()!)
 	line_starts := r.i32_arr()!
 	line_is_ascii := r.bool()!
-	script_kind := unsafe { ast.ScriptKind(r.i32()!) }
-	language_variant := unsafe { ast.LanguageVariant(r.u8()!) }
-	is_declaration_file := r.bool()!
-	node_count := r.i32()!
-	identifier_count := r.i32()!
 	has_decorated_parameter := r.bool()!
 	has_enum_declaration := r.bool()!
 	export_statements := r.i32()!
 	has_arguments_identifier := r.bool()!
-	external_module_indicator := r.u32()!
-	common_js_module_indicator := r.u32()!
 	identifiers := r.u32_arr()!
-	referenced_files := r.file_refs()!
-	type_reference_directives := r.file_refs()!
-	lib_directives := r.file_refs()!
 	adn := int(r.u32()!)
 	mut amd_deps := []string{cap: adn}
 	for _ in 0 .. adn {
 		amd_deps << r.read_str()!
 	}
-	imports := r.u32_arr()!
 	module_augmentations := r.u32_arr()!
 	amn := int(r.u32()!)
 	mut ambient_module_names := []string{cap: amn}

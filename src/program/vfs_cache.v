@@ -1482,16 +1482,34 @@ fn (mut c DirResModeCache) get_or_resolve(file_name string, resolver &tsmod.Modu
 		dir = fs.get_directory_path(file_name)
 		alloc_dir = true
 	}
+	res := c.get_or_resolve_dir(file_name, dir, resolver, mk, mr)
+	if alloc_dir && dir.len > 0 && dir.is_lit == 0 {
+		unsafe {
+			dir.free()
+		}
+	}
+	return res
+}
+
+fn (mut c DirResModeCache) get_or_resolve_dir(file_name string, dir string, resolver &tsmod.ModuleResolver, mk tsmod.ModuleKind, mr tsmod.ModuleResolutionKind) tsmod.ResolutionMode {
+	if has_esm_extension_fast(file_name) {
+		return .esnext
+	}
+	if has_cjs_extension_fast(file_name) {
+		return .commonjs
+	}
+	if !(int(mk) >= int(tsmod.ModuleKind.node16) && int(mk) <= int(tsmod.ModuleKind.nodenext))
+		&& mr != .node16 && mr != .nodenext {
+		if mk.is_non_node_esm() || mk == .preserve {
+			return .esnext
+		}
+		return .commonjs
+	}
 	si := vfs_shard_idx(dir)
 	c.shards[si].mu.rlock()
 	cached := c.shards[si].modes.get(dir)
 	c.shards[si].mu.runlock()
 	if cached != 0 {
-		if alloc_dir && dir.len > 0 && dir.is_lit == 0 {
-			unsafe {
-				dir.free()
-			}
-		}
 		return unsafe { tsmod.ResolutionMode(cached - 1) }
 	}
 
@@ -1500,10 +1518,5 @@ fn (mut c DirResModeCache) get_or_resolve(file_name string, resolver &tsmod.Modu
 	c.shards[si].mu.lock()
 	c.shards[si].modes.set(dir, u8(resolved) + 1)
 	c.shards[si].mu.unlock()
-	if alloc_dir && dir.len > 0 && dir.is_lit == 0 {
-		unsafe {
-			dir.free()
-		}
-	}
 	return resolved
 }
