@@ -655,6 +655,11 @@ pub fn (mut t FilePartTracker) free() {
 		unsafe {
 			s.helper_diags.free()
 		}
+		$if !gcboehm ? {
+			unsafe {
+				free(s)
+			}
+		}
 	}
 	unsafe {
 		t.slots.free()
@@ -901,6 +906,12 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	}
 	store.free()
 	sym_cache.free()
+	$if !gcboehm ? {
+		unsafe {
+			free(store)
+			free(sym_cache)
+		}
+	}
 	if trace_mem {
 		eprintln('  rss_post_free=${trace_proc_rss_mb():.1f}MB')
 	}
@@ -919,8 +930,16 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 			}
 			rechecked++
 		}
-		iso.store.free()
+		iso_st := iso.store
 		iso.free()
+		$if !gcboehm ? {
+			unsafe {
+				if !isnil(iso_st) {
+					free(iso_st)
+				}
+				free(iso)
+			}
+		}
 	}
 	if has_flow_release {
 		for i in 0 .. n {
@@ -958,6 +977,13 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	}
 	queue.free()
 	tracker.free()
+	$if !gcboehm ? {
+		unsafe {
+			free(queue)
+			free(tracker)
+			free(shared_state)
+		}
+	}
 	sort_diagnostics_deterministically(mut all_diags, env)
 	all_diags = deduplicate_sorted_diagnostics(all_diags)
 
@@ -986,6 +1012,11 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			stdatomic.add_u64(&s.w_other_caches, c.resolved_call_sigs.count() + c.expanded_alias_cache.count() + c.base_constraint_cache.count() + c.evaluated_mapped_types.count() + c.has_tp_cache.count() + c.outer_tp_cache.count() + c.object_has_tp_cache.count() + c.object_free_tp_cache.count())
 		}
 		c.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(c)
+			}
+		}
 	}
 	mut batch := [4]int{}
 	for {

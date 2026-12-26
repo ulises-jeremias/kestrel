@@ -1577,3 +1577,71 @@ fn test_wave36_packed_prop_map_ptr_and_two_bucket_cache() {
 	st.free()
 	atoms.free()
 }
+
+fn test_wave37_packed_rel_l1_and_object_primitive_fast_exit() {
+	assert sizeof(RelL1Slot) == 16
+	mut rc := new_relation_cache_sized(true, 1024)
+	rc.init_l1(64)
+	s1 := mem.TypeId(10)
+	t1 := mem.TypeId(20)
+	t2 := mem.TypeId(30)
+	t3 := mem.TypeId(40)
+	assert rc.get(s1, t1) == .unknown
+	rc.set(s1, t1, .false_)
+	assert rc.get(s1, t1) == .false_
+	rc.set(s1, t2, .maybe)
+	assert rc.get(s1, t2) == .maybe
+	rc.set(s1, t3, .true_)
+	assert rc.get(s1, t3) == .true_
+	l1_slot_t3 := unsafe { rc.l1_slots[fast_mix64(rel_key(s1, t3)) & rc.l1_mask] }
+	assert (l1_slot_t3.e0 >> 62) == 3 || (l1_slot_t3.e1 >> 62) == 3
+	rc.free_l1()
+	rc.free()
+
+	inputs := [
+		TestFileInput{
+			name: 'w37_rel.ts'
+			text: 'export const obj = { a: 1 }; export const s: string = obj;'
+		},
+	]
+	opts := default_strict_opts()
+	atoms, sfs, bfs, mut env := build_wave29_test_env(inputs, opts)
+	mut empty_rels := [5]RelationCache{}
+	mut c := new_checker(env, unsafe { nil }, empty_rels, unsafe { nil }, .single_threaded,
+		false, 0, unsafe { nil })
+	pa := atoms.intern('a')
+	obj_ty := c.create_anonymous_object_type([
+		make_simple_prop(pa, nil_global_symbol_id, c.store.number_type, 0, mem.FileId(1),
+			mem.NodeId(1)),
+	], []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{}, of_anonymous)
+	assert !c.is_type_assignable_to(obj_ty, c.store.string_type)
+	assert !c.is_type_assignable_to(obj_ty, c.store.number_type)
+	assert !c.is_type_assignable_to(obj_ty, c.store.boolean_type)
+	assert !c.is_type_assignable_to(obj_ty, c.store.get_string_literal_type('x', false))
+	assert !c.is_type_comparable_to(obj_ty, c.store.string_type)
+	assert c.is_type_assignable_to(obj_ty, c.store.any_type)
+	assert c.is_type_assignable_to(obj_ty, c.store.unknown_type)
+	assert !c.is_type_assignable_to(c.store.undefined_type, obj_ty)
+	assert !c.is_type_assignable_to(c.store.null_type, obj_ty)
+	assert !c.is_type_assignable_to(c.store.void_type, obj_ty)
+	assert !c.is_type_assignable_to(c.store.string_type, c.store.number_type)
+	assert c.is_type_assignable_to(c.store.get_string_literal_type('x', false), c.store.string_type)
+	assert c.is_type_comparable_to(c.store.number_type, c.store.get_number_literal_type(42,
+		false))
+	c_st := c.store
+	c.free()
+	$if !gcboehm ? {
+		unsafe {
+			if !isnil(c_st) {
+				free(c_st)
+			}
+			free(c)
+		}
+	}
+	env.free()
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	atoms.free()
+}

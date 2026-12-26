@@ -143,16 +143,25 @@ pub fn (mut s PageSlab[T]) reserve_range(n int) u32 {
 	return start
 }
 
+@[noinline]
+fn (mut s PageSlab[T]) ensure_page_sync(p_idx int) {
+	if s.shared {
+		s.mu.lock()
+		s.ensure_page_locked(p_idx)
+		s.mu.unlock()
+		return
+	}
+	s.ensure_page_locked(p_idx)
+}
+
 @[direct_array_access]
 pub fn (mut s PageSlab[T]) alloc_one(val T) u32 {
 	if s.shared {
 		id := u32(stdatomic.add_u64(&s.len, 1) - 1)
 		p_idx := int(id >> slab_page_shift)
 		l_idx := int(id & slab_page_mask)
-		if u64(p_idx) >= stdatomic.load_u64(&s.page_count) {
-			s.mu.lock()
-			s.ensure_page_locked(p_idx)
-			s.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&s.page_count)) {
+			s.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[T](dir[p_idx]) }
@@ -164,7 +173,9 @@ pub fn (mut s PageSlab[T]) alloc_one(val T) u32 {
 	id := u32(s.len)
 	p_idx := int(id >> slab_page_shift)
 	l_idx := int(id & slab_page_mask)
-	s.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= s.page_count) {
+		s.ensure_page_sync(p_idx)
+	}
 	pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
 	unsafe {
 		pg.items[l_idx] = val
@@ -225,6 +236,22 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			}
 			return start, n
 		}
+		if p0 == last_p {
+			l0 := int(start & slab_page_mask)
+			pg := unsafe { &SlabPage[T](dir[p0]) }
+			if uint(count) * sizeof(T) <= 2048 {
+				for i in 0 .. count {
+					unsafe {
+						pg.items[l0 + i] = ptr[i]
+					}
+				}
+			} else {
+				unsafe {
+					C.memcpy(&pg.items[l0], ptr, uint(count) * sizeof(T))
+				}
+			}
+			return start, n
+		}
 		mut rem := count
 		mut done := 0
 		mut cur := start
@@ -234,7 +261,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			if uint(chunk) * sizeof(T) <= 512 {
+			if uint(chunk) * sizeof(T) <= 2048 {
 				for i in 0 .. chunk {
 					unsafe {
 						pg.items[l_idx + i] = ptr[done + i]
@@ -284,6 +311,23 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		s.len = u64(start + n)
 		return start, n
 	}
+	if p0 == last_p {
+		l0 := int(start & slab_page_mask)
+		pg := unsafe { &SlabPage[T](s.dir_ptr[p0]) }
+		if uint(count) * sizeof(T) <= 2048 {
+			for i in 0 .. count {
+				unsafe {
+					pg.items[l0 + i] = ptr[i]
+				}
+			}
+		} else {
+			unsafe {
+				C.memcpy(&pg.items[l0], ptr, uint(count) * sizeof(T))
+			}
+		}
+		s.len = u64(start + n)
+		return start, n
+	}
 	mut rem := count
 	mut done := 0
 	mut cur := start
@@ -293,7 +337,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		if uint(chunk) * sizeof(T) <= 512 {
+		if uint(chunk) * sizeof(T) <= 2048 {
 			for i in 0 .. chunk {
 				unsafe {
 					pg.items[l_idx + i] = ptr[done + i]
@@ -744,7 +788,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			512
 		} else {
-			512
+			4096
 		})
 		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small {
 			16384
@@ -763,9 +807,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_members_set = mem.new_shared_handle_set(if is_small {
 			64
 		} else if is_med {
-			512
+			1024
 		} else {
-			512
+			4096
 		})
 		st.fast_members_cache = new_fast_shared_pair_cache(if is_small {
 			16384
@@ -793,9 +837,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_union_set = mem.new_shared_handle_set(if is_small {
 			64
 		} else if is_med {
-			256
+			512
 		} else {
-			1024
+			4096
 		})
 		st.fast_pair_union_cache = new_fast_shared_pair_cache(if is_small {
 			8192
@@ -807,9 +851,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_intersection_set = mem.new_shared_handle_set(if is_small {
 			16
 		} else if is_med {
-			128
+			256
 		} else {
-			128
+			1024
 		})
 		st.fast_pair_isect_cache = new_fast_shared_pair_cache(if is_small {
 			4096
@@ -1849,7 +1893,7 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 				if diff != 0 {
 					return false
 				}
-			} else if props_len < 16 {
+			} else if props_len <= 64 {
 				mut i := 0
 				n := int(props_len)
 				for i + 8 <= n {
@@ -2081,7 +2125,7 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 			ix := indices_ptr[i]
 			kf := st.flags(ix.key_type)
 			if (kf & tf_union) != 0 {
-				kd := st.get(ix.key_type)
+				kd := st.types.get_unchecked(u32(ix.key_type))
 				for mi in 0 .. kd.scalar1 {
 					mk := st.type_list_at(kd.scalar0 + mi)
 					mf := st.flags(mk)
@@ -2923,6 +2967,7 @@ fn hash_type_list(types []mem.TypeId) u64 {
 	return h ^ (h >> 31)
 }
 
+@[inline]
 pub fn (mut st TypeStore) alloc_raw_type(td TypeData) mem.TypeId {
 	return mem.TypeId(st.types.alloc_one(td))
 }
