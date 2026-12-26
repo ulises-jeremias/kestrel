@@ -637,7 +637,42 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 		if atom == c.undefined_atom {
 			return c.store.undefined_type
 		}
-		sym_id := c.resolve_name_atom(node, atom, binder.sym_value | binder.sym_alias)
+		mut sym_id := nil_global_symbol_id
+		mut sym_cached := false
+		mut rkey := u64(0)
+		if u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000
+			&& c.sf.kind(c.sf.tree.parent(node)) != .shorthand_property_assignment {
+			rkey = (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | 14
+			if c.store.shared {
+				if cached := c.res_sym_l1_get(rkey) {
+					sym_id = GlobalSymbolId(cached - 1)
+					sym_cached = true
+				} else if !isnil(c.store.shared_resolved_sym_cache) {
+					if cached := c.store.shared_resolved_sym_cache.get(rkey) {
+						c.res_sym_l1_put(rkey, cached)
+						sym_id = GlobalSymbolId(cached - 1)
+						sym_cached = true
+					}
+				}
+			} else if cached := c.store.resolved_sym_cache.get(rkey) {
+				sym_id = GlobalSymbolId(cached - 1)
+				sym_cached = true
+			}
+		}
+		if !sym_cached {
+			sym_id = c.resolve_name_atom(node, atom, binder.sym_value | binder.sym_alias)
+			if rkey != 0 {
+				val := u32(sym_id) + 1
+				if c.store.shared {
+					c.res_sym_l1_put(rkey, val)
+					if !isnil(c.store.shared_resolved_sym_cache) {
+						c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
+					}
+				} else {
+					c.store.resolved_sym_cache.set(rkey, val)
+				}
+			}
+		}
 		if sym_id == nil_global_symbol_id {
 			name := c.atom_text(atom)
 			if atom == c.arguments_atom && c.is_in_non_arrow_function(node) {
@@ -7888,7 +7923,7 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 				if cached == 0xffff_ffff {
 					return none
 				}
-				return c.lazy_props[int(cached - 1)]
+				return c.lazy_prop_from_cache_entry(atom, cached)
 			}
 		}
 		if !c.resolving_lazy_props.contains(cache_key) {
@@ -8079,7 +8114,7 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 				tp_list := c.get_type_parameters_of_type(target)
 				if tp_list.len > 0 && d_head.scalar1 > 0 {
 					mapper := if tp_list.len == 1 {
-						c.store.create_type_mapper(tp_list, [c.store.type_list_at(d_head.scalar0)])
+						c.store.create_simple_type_mapper(tp_list[0], c.store.type_list_at(d_head.scalar0))
 					} else {
 						args := c.store.type_list_slice(d_head.scalar0, d_head.scalar1)
 						eff_args := c.pad_type_arguments_with_defaults(tp_list, args)
@@ -8118,6 +8153,27 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 				}
 			}
 			return none
+		}
+		if lres.status == .not_found {
+			is_noncallable_ref := (d_head.kind == .type_reference && d_head.type0 != mem.nil_type_id
+				&& (c.store.get(d_head.type0).object_flags & of_alias_target) == 0)
+				|| (d_head.kind == .object && (d_head.object_flags & of_instantiated) != 0
+					&& d_head.type0 != mem.nil_type_id)
+			if is_noncallable_ref {
+				if base_rm := c.store.get_members(d_head.type0) {
+					if base_rm.call_sigs_len == 0 && base_rm.ctor_sigs_len == 0
+						&& base_rm.indices_len == 0 {
+						if (f & (tf_null | tf_undefined | tf_void | tf_never)) == 0 {
+							if obj_prop := c.get_global_object_property(atom) {
+								if c.global_object_ty != ty {
+									return obj_prop
+								}
+							}
+						}
+						return none
+					}
+				}
+			}
 		}
 	}
 	rm := c.resolve_structured_type_members(ty)
@@ -8400,6 +8456,267 @@ struct LazyPropResult {
 	prop   PropertyInfo
 }
 
+struct LazyRawMember {
+	status   LazyPropStatus
+	prop     PropertyInfo
+	is_plain bool
+	sig_id   mem.SignatureId = mem.nil_signature_id
+}
+
+@[inline]
+fn (mut c Checker) lazy_prop_from_cache_entry(atom mem.AtomId, cached u32) PropertyInfo {
+	if (cached & u32(0x8000_0000)) != 0 {
+		sig_id := mem.SignatureId(cached & u32(0x1fff_ffff))
+		is_opt := (cached & u32(0x4000_0000)) != 0
+		is_ro := (cached & u32(0x2000_0000)) != 0
+		fn_ty := c.store.get_or_create_function_type(sig_id, of_anonymous | of_instantiated)
+		return make_simple_prop(atom, nil_global_symbol_id, fn_ty,
+			pack_prop_flags(is_opt, is_ro, true, false, false, false, false),
+			mem.nil_file_id, mem.nil_node_id)
+	}
+	return c.lazy_props[int(cached - 1)]
+}
+
+@[inline]
+fn pack_lazy_sig_cache_entry(sig_id mem.SignatureId, p PropertyInfo) u32 {
+	return u32(0x8000_0000) | (if p.is_optional() { u32(0x4000_0000) } else { u32(0) }) | (if p.is_readonly() {
+		u32(0x2000_0000)
+	} else {
+		u32(0)
+	}) | u32(sig_id)
+}
+
+@[inline]
+fn (mut c Checker) instantiate_sig_with_mappers(sig_id mem.SignatureId, m1 MapperId, m2 MapperId) mem.SignatureId {
+	mut s := sig_id
+	if m1 != nil_mapper_id {
+		s = c.instantiate_signature(s, m1)
+	}
+	if m2 != nil_mapper_id {
+		s = c.instantiate_signature(s, m2)
+	}
+	return s
+}
+
+fn (mut c Checker) build_type_ref_mapper_for_ty(ty mem.TypeId, d &TypeData) MapperId {
+	lm_id := c.store.get_lazy_members_id(ty)
+	if lm_id != 0 {
+		lm := c.store.lazy_members.get(lm_id)
+		if lm.mapper != nil_mapper_id {
+			return lm.mapper
+		}
+	}
+	target_ty := d.type0
+	tp_list := c.get_type_parameters_of_type(target_ty)
+	target_this := c.get_this_type_if_present(target_ty) or { mem.nil_type_id }
+	if (tp_list.len == 0 && target_this == mem.nil_type_id) || d.scalar1 == 0 {
+		return nil_mapper_id
+	}
+	args := c.store.type_list_slice(d.scalar0, d.scalar1)
+	m := c.build_type_ref_mapper(ty, target_ty, args, tp_list, target_this)
+	if args.len > 0 && c.store.type_lists.view_ptr(d.scalar0, d.scalar1) == unsafe { nil } {
+		unsafe {
+			args.free()
+		}
+	}
+	return m
+}
+
+fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox_sig bool) LazyRawMember {
+	if ty == mem.nil_type_id || atom == mem.empty_atom_id {
+		return LazyRawMember{
+			status: .fallback
+		}
+	}
+	if rm := c.store.get_members(ty) {
+		if p := c.store.find_property_in_members(rm, atom) {
+			return LazyRawMember{
+				status:   .found
+				prop:     p
+				is_plain: true
+			}
+		}
+		if rm.indices_len > 0
+			|| ((rm.call_sigs_len > 0 || rm.ctor_sigs_len > 0) && c.is_fn_prop_atom(atom)) {
+			return LazyRawMember{
+				status: .fallback
+			}
+		}
+		return LazyRawMember{
+			status: .not_found
+		}
+	}
+	d := c.store.get(ty)
+	if c.resolving_members.count() > 0 && c.resolving_members.contains(u64(ty)) {
+		return LazyRawMember{
+			status: .fallback
+		}
+	}
+	cache_key := (u64(u32(ty)) << 32) | u64(atom)
+	if cached := c.lazy_prop_map.get(cache_key) {
+		if cached == 0xffff_ffff {
+			return LazyRawMember{
+				status: .not_found
+			}
+		}
+		if unbox_sig && (cached & u32(0x8000_0000)) != 0 {
+			sig_id := mem.SignatureId(cached & u32(0x1fff_ffff))
+			is_opt := (cached & u32(0x4000_0000)) != 0
+			is_ro := (cached & u32(0x2000_0000)) != 0
+			return LazyRawMember{
+				status:   .found
+				prop:     make_simple_prop(atom, nil_global_symbol_id, mem.nil_type_id,
+					pack_prop_flags(is_opt, is_ro, true, false, false, false, false),
+					mem.nil_file_id, mem.nil_node_id)
+				is_plain: true
+				sig_id:   sig_id
+			}
+		}
+		return LazyRawMember{
+			status:   .found
+			prop:     c.lazy_prop_from_cache_entry(atom, cached)
+			is_plain: true
+		}
+	}
+	if c.resolving_lazy_props.count() > 0 && c.resolving_lazy_props.contains(cache_key) {
+		return LazyRawMember{
+			status: .fallback
+		}
+	}
+	if d.kind == .object && (d.object_flags & of_instantiated) != 0
+		&& d.type0 != mem.nil_type_id && d.scalar0 != 0 {
+		if c.resolving_members.contains(u64(d.type0)) {
+			return LazyRawMember{
+				status: .fallback
+			}
+		}
+		c.resolving_lazy_props.set(cache_key, 1)
+		t_rm := c.resolve_structured_type_members(d.type0)
+		target_rm_id := c.store.get_members_id(d.type0)
+		if target_rm_id != 0 {
+			prop_idx := c.store.find_property_index_in_members(t_rm, atom)
+			if prop_idx >= 0 {
+				p := c.store.prop_at(t_rm.props_start + u32(prop_idx))
+				plain_start, plain_len, all_plain := c.get_or_build_plain_layout(target_rm_id,
+					t_rm)
+				is_p := all_plain || (plain_len > 0
+					&& (*c.store.plain_bit_words.get(plain_start + u32(prop_idx >> 6)) & (u64(1) << (u32(prop_idx) & 63))) != 0)
+				if is_p {
+					c.resolving_lazy_props.delete(cache_key)
+					c.lazy_props << p
+					c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+					return LazyRawMember{
+						status:   .found
+						prop:     p
+						is_plain: true
+					}
+				}
+				if unbox_sig && !p.has_write() && !p.is_private() && !p.is_protected()
+					&& (c.store.get(p.prop_type).object_flags & of_single_signature_type) != 0 {
+					base_sig := mem.SignatureId(c.store.get(p.prop_type).scalar0)
+					inst_sig := c.instantiate_sig_with_mappers(base_sig, MapperId(d.scalar0),
+						MapperId(d.scalar1))
+					c.resolving_lazy_props.delete(cache_key)
+					if u32(inst_sig) < u32(0x1fff_ffff) {
+						c.lazy_prop_map.set(cache_key, pack_lazy_sig_cache_entry(inst_sig,
+							p))
+					}
+					return LazyRawMember{
+						status:   .found
+						prop:     p
+						is_plain: true
+						sig_id:   inst_sig
+					}
+				}
+			}
+		}
+		c.resolving_lazy_props.delete(cache_key)
+	} else if unbox_sig && d.kind == .type_reference && d.scalar1 > 0
+		&& d.type0 != mem.nil_type_id {
+		target_ty := d.type0
+		td := c.store.get(target_ty)
+		if td.kind in [.interface, .object] && (td.object_flags & of_alias_target) == 0
+			&& !c.resolving_members.contains(u64(target_ty)) {
+			c.resolving_lazy_props.set(cache_key, 1)
+			t_rm := c.resolve_structured_type_members(target_ty)
+			target_rm_id := c.store.get_members_id(target_ty)
+			if target_rm_id != 0 {
+				prop_idx := c.store.find_property_index_in_members(t_rm, atom)
+				if prop_idx >= 0 {
+					p := c.store.prop_at(t_rm.props_start + u32(prop_idx))
+					plain_start, plain_len, all_plain := c.get_or_build_plain_layout(target_rm_id,
+						t_rm)
+					if all_plain || (plain_len > 0
+						&& (*c.store.plain_bit_words.get(plain_start + u32(prop_idx >> 6)) & (u64(1) << (u32(prop_idx) & 63))) != 0) {
+						c.resolving_lazy_props.delete(cache_key)
+						c.lazy_props << p
+						c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+						return LazyRawMember{
+							status:   .found
+							prop:     p
+							is_plain: true
+						}
+					}
+					if !p.has_write() && !p.is_private() && !p.is_protected()
+						&& (c.store.get(p.prop_type).object_flags & of_single_signature_type) != 0 {
+						args_ref := c.store.type_list_slice(d.scalar0, d.scalar1)
+						lm_id := c.get_or_create_lazy_members_id(ty, target_ty, target_rm_id,
+							t_rm, args_ref)
+						if args_ref.len > 0
+							&& c.store.type_lists.view_ptr(d.scalar0, d.scalar1) == unsafe { nil } {
+							unsafe {
+								args_ref.free()
+							}
+						}
+						base_sig := mem.SignatureId(c.store.get(p.prop_type).scalar0)
+						m := if lm_id != 0 {
+							c.store.lazy_members.get(lm_id).mapper
+						} else {
+							nil_mapper_id
+						}
+						inst_sig := if m != nil_mapper_id {
+							c.instantiate_signature(base_sig, m)
+						} else {
+							base_sig
+						}
+						c.resolving_lazy_props.delete(cache_key)
+						if u32(inst_sig) < u32(0x1fff_ffff) {
+							c.lazy_prop_map.set(cache_key, pack_lazy_sig_cache_entry(inst_sig,
+								p))
+						}
+						return LazyRawMember{
+							status:   .found
+							prop:     p
+							is_plain: true
+							sig_id:   inst_sig
+						}
+					}
+				} else {
+					c.resolving_lazy_props.delete(cache_key)
+					if t_rm.indices_len > 0
+						|| ((t_rm.call_sigs_len > 0 || t_rm.ctor_sigs_len > 0)
+							&& c.is_fn_prop_atom(atom)) {
+						return LazyRawMember{
+							status: .fallback
+						}
+					}
+					c.lazy_prop_map.set(cache_key, 0xffff_ffff)
+					return LazyRawMember{
+						status: .not_found
+					}
+				}
+			}
+			c.resolving_lazy_props.delete(cache_key)
+		}
+	}
+	lres := c.try_get_property_of_type_lazy(ty, atom)
+	return LazyRawMember{
+		status:   lres.status
+		prop:     lres.prop
+		is_plain: true
+	}
+}
+
 fn (mut c Checker) try_get_property_of_type_lazy(ty mem.TypeId, atom mem.AtomId) LazyPropResult {
 	return c.try_get_property_of_type_lazy_depth(ty, atom, 0)
 }
@@ -8433,7 +8750,7 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 		}
 		return LazyPropResult{
 			status: .found
-			prop:   c.lazy_props[int(cached - 1)]
+			prop:   c.lazy_prop_from_cache_entry(atom, cached)
 		}
 	}
 	if c.resolving_lazy_props.count() > 0 && c.resolving_lazy_props.contains(cache_key) {
@@ -8827,6 +9144,36 @@ pub fn (mut c Checker) get_index_type_of_type_by_kind(ty_in mem.TypeId, kind Ind
 	if kind == .number && c.store.kind(ty) == .type_reference && c.is_array_type(ty) {
 		return c.get_element_type_of_array_type(ty)
 	}
+	if c.store.get_members(ty) == none {
+		di := c.store.get(ty)
+		if (di.flags & tf_intersection) != 0 {
+			mut has_any_idx := false
+			for mi in 0 .. di.scalar1 {
+				m := c.store.type_list_at(di.scalar0 + mi)
+				if c.get_index_type_of_type_by_kind(m, kind) != none {
+					has_any_idx = true
+					break
+				}
+			}
+			if !has_any_idx {
+				return none
+			}
+		} else if ((di.kind == .type_reference && di.type0 != mem.nil_type_id
+			&& (c.store.get(di.type0).object_flags & of_alias_target) == 0)
+			|| (di.kind == .object && (di.object_flags & of_instantiated) != 0
+				&& di.type0 != mem.nil_type_id))
+			&& !c.resolving_members.contains(u64(ty))
+			&& !c.resolving_members.contains(u64(di.type0)) {
+			base_rm := c.resolve_structured_type_members(di.type0)
+			if base_rm.indices_len == 0 && !base_rm.has_string_index && !base_rm.has_number_index {
+				return none
+			}
+			if (kind == .string && !base_rm.has_string_index)
+				|| (kind == .number && !base_rm.has_number_index) {
+				return none
+			}
+		}
+	}
 	rm := c.resolve_structured_type_members(ty)
 	if kind == .string && rm.has_string_index {
 		return rm.string_index_ty
@@ -8883,6 +9230,63 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 	if d.kind == .type_reference && c.is_array_type(ty) {
 		return []mem.SignatureId{}
 	}
+	if c.store.get_members(ty) == none {
+		if (d.flags & tf_intersection) != 0 {
+			mut any_callable := false
+			for mi in 0 .. d.scalar1 {
+				m := c.store.type_list_at(d.scalar0 + mi)
+				if c.is_callable_param_type(m) {
+					any_callable = true
+					break
+				}
+			}
+			if !any_callable {
+				return []mem.SignatureId{}
+			}
+		} else if ((d.kind == .type_reference && d.type0 != mem.nil_type_id
+			&& (c.store.get(d.type0).object_flags & of_alias_target) == 0)
+			|| (d.kind == .object && (d.object_flags & of_instantiated) != 0
+				&& d.type0 != mem.nil_type_id && d.scalar0 != 0))
+			&& !c.resolving_members.contains(u64(ty))
+			&& !c.resolving_members.contains(u64(d.type0)) {
+			base_rm := c.resolve_structured_type_members(d.type0)
+			if base_rm.call_sigs_len == 0 {
+				if c.function_sym_gid != nil_global_symbol_id
+					&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid
+						|| c.store.get(d.type0).symbol == c.function_sym_gid) {
+					// Fall through to Function fallback below.
+				} else {
+					return []mem.SignatureId{}
+				}
+			} else if base_rm.props_len > 0 {
+				if d.kind == .type_reference && d.scalar1 > 0 {
+					m := c.build_type_ref_mapper_for_ty(ty, d)
+					mut out := []mem.SignatureId{cap: int(base_rm.call_sigs_len)}
+					for ci in 0 .. base_rm.call_sigs_len {
+						sid := c.store.sig_list_at(base_rm.call_sigs_start + ci)
+						out << c.instantiate_signature(sid, m)
+					}
+					return out
+				} else {
+					m1 := MapperId(d.scalar0)
+					m2 := MapperId(d.scalar1)
+					mut raw_out := []mem.SignatureId{cap: int(base_rm.call_sigs_len)}
+					for ci in 0 .. base_rm.call_sigs_len {
+						sid := c.store.sig_list_at(base_rm.call_sigs_start + ci)
+						raw_out << c.materialize_if_rest_shell(c.instantiate_sig_with_mappers(sid,
+							m1, m2))
+					}
+					res := c.instantiate_this_in_sigs(ty, raw_out)
+					if res.data != raw_out.data {
+						unsafe {
+							raw_out.free()
+						}
+					}
+					return res
+				}
+			}
+		}
+	}
 	rm := c.resolve_structured_type_members(ty)
 	if rm.call_sigs_len == 0 {
 		if c.function_sym_gid != nil_global_symbol_id
@@ -8929,6 +9333,65 @@ pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.
 	}
 	if c.store.kind(ty) == .type_reference && c.is_array_type(ty) {
 		return []mem.SignatureId{}
+	}
+	if c.store.get_members(ty) == none {
+		dc := c.store.get(ty)
+		if (dc.flags & tf_intersection) != 0 {
+			mut any_ctor := false
+			for mi in 0 .. dc.scalar1 {
+				m := c.store.type_list_at(dc.scalar0 + mi)
+				if (c.store.flags(m) & (tf_object | tf_intersection | tf_type_variable)) != 0
+					&& c.get_construct_signatures_of_type(m).len > 0 {
+					any_ctor = true
+					break
+				}
+			}
+			if !any_ctor {
+				return []mem.SignatureId{}
+			}
+		} else if ((dc.kind == .type_reference && dc.type0 != mem.nil_type_id
+			&& (c.store.get(dc.type0).object_flags & of_alias_target) == 0)
+			|| (dc.kind == .object && (dc.object_flags & of_instantiated) != 0
+				&& dc.type0 != mem.nil_type_id && dc.scalar0 != 0))
+			&& !c.resolving_members.contains(u64(ty))
+			&& !c.resolving_members.contains(u64(dc.type0)) {
+			base_rm := c.resolve_structured_type_members(dc.type0)
+			if base_rm.ctor_sigs_len == 0 {
+				return []mem.SignatureId{}
+			} else if base_rm.props_len > 0 {
+				if dc.kind == .type_reference {
+					m := c.build_type_ref_mapper_for_ty(ty, dc)
+					mut out := []mem.SignatureId{cap: int(base_rm.ctor_sigs_len)}
+					for ci in 0 .. base_rm.ctor_sigs_len {
+						sid := c.store.sig_list_at(base_rm.ctor_sigs_start + ci)
+						out << c.instantiate_signature(sid, m)
+					}
+					res := c.instantiate_this_in_sigs(ty, out)
+					if res.data != out.data {
+						unsafe {
+							out.free()
+						}
+					}
+					return res
+				} else {
+					m1 := MapperId(dc.scalar0)
+					m2 := MapperId(dc.scalar1)
+					mut out := []mem.SignatureId{cap: int(base_rm.ctor_sigs_len)}
+					for ci in 0 .. base_rm.ctor_sigs_len {
+						sid := c.store.sig_list_at(base_rm.ctor_sigs_start + ci)
+						out << c.materialize_if_rest_shell(c.instantiate_sig_with_mappers(sid,
+							m1, m2))
+					}
+					res := c.instantiate_this_in_sigs(ty, out)
+					if res.data != out.data {
+						unsafe {
+							out.free()
+						}
+					}
+					return res
+				}
+			}
+		}
 	}
 	rm := c.resolve_structured_type_members(ty)
 	if rm.ctor_sigs_len == 0 {
