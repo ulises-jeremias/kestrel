@@ -146,6 +146,40 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 	t.init_text_cap = clamped_t
 }
 
+@[inline]
+fn je_bin_size(b uint) uint {
+	if b <= 8 {
+		return 8
+	}
+	if b <= 128 {
+		return (b + 15) & ~uint(15)
+	}
+	v := u64(b - 1)
+	mut msb := u32(0)
+	mut t := v
+	if (t >> 16) != 0 {
+		msb += 16
+		t >>= 16
+	}
+	if (t >> 8) != 0 {
+		msb += 8
+		t >>= 8
+	}
+	if (t >> 4) != 0 {
+		msb += 4
+		t >>= 4
+	}
+	if (t >> 2) != 0 {
+		msb += 2
+		t >>= 2
+	}
+	if (t >> 1) != 0 {
+		msb++
+	}
+	step := uint(1) << (msb - 2)
+	return uint((v + u64(step)) & ~u64(step - 1))
+}
+
 pub fn (mut t AstTree) freeze() {
 	t.frozen = true
 	if t.pool.unmanaged && t.pool.words.data != unsafe { nil }
@@ -159,13 +193,15 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.unmanaged_lists {
-		if t.list_metas.cap > t.list_metas.len + 4 && t.list_metas.data != unsafe { nil } {
+		if t.list_metas.cap > t.list_metas.len + 1 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
-			next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
-			if next_m != unsafe { nil } {
-				am.data = next_m
-				am.cap = if am.len > 0 { am.len } else { 1 }
+			if je_bin_size(keep_m * sizeof(NodeListMeta)) < je_bin_size(uint(am.cap) * sizeof(NodeListMeta)) {
+				next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
+				if next_m != unsafe { nil } {
+					am.data = next_m
+					am.cap = if am.len > 0 { am.len } else { 1 }
+				}
 			}
 		}
 		if t.list_nodes.data != unsafe { nil } {
@@ -174,7 +210,8 @@ pub fn (mut t AstTree) freeze() {
 				mem.free_noscan(an.data)
 				an.data = unsafe { nil }
 				an.cap = 0
-			} else if t.list_nodes.cap > t.list_nodes.len + 8 {
+			} else if t.list_nodes.cap > t.list_nodes.len + 4
+				&& je_bin_size(uint(an.len) * sizeof(mem.NodeId)) < je_bin_size(uint(an.cap) * sizeof(mem.NodeId)) {
 				next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
 				if next_n != unsafe { nil } {
 					an.data = next_n
@@ -184,13 +221,15 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.texts.data != unsafe { nil } && unsafe { (&array(&t.texts)).flags.has(.nofree) }
-		&& t.texts.cap > t.texts.len + 2 {
+		&& t.texts.cap > t.texts.len + 1 {
 		mut at := unsafe { &array(&t.texts) }
 		keep_t := if at.len > 0 { uint(at.len) } else { uint(1) }
-		next_t := unsafe { C.realloc(at.data, keep_t * sizeof(string)) }
-		if next_t != unsafe { nil } {
-			at.data = next_t
-			at.cap = if at.len > 0 { at.len } else { 1 }
+		if je_bin_size(keep_t * sizeof(string)) < je_bin_size(uint(at.cap) * sizeof(string)) {
+			next_t := unsafe { C.realloc(at.data, keep_t * sizeof(string)) }
+			if next_t != unsafe { nil } {
+				at.data = next_t
+				at.cap = if at.len > 0 { at.len } else { 1 }
+			}
 		}
 	}
 }

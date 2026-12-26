@@ -32,7 +32,7 @@ $if linux && !freestanding && !syscalls {
 	}
 
 	@[inline]
-	fn get_os_read_tls_scratch() &u8 {
+	pub fn get_os_read_tls_scratch() &u8 {
 		mut st := unsafe { g_os_read_tls }
 		for {
 			cur := stdatomic.load_u32(&st.init_state)
@@ -297,8 +297,13 @@ pub fn (f &OsFS) read_file(path string) ?string {
 					return tos(buf, total)
 				}
 			}
-			mut sbuf := [4096]u8{}
-			sptr := unsafe { &u8(sbuf) }
+			sptr := unsafe { &u8(malloc_noscan(4096)) }
+			if isnil(sptr) {
+				unsafe {
+					C.close(fd)
+				}
+				return none
+			}
 			mut total := 0
 			for total < 4096 {
 				n := unsafe { C.read(fd, sptr + total, 4096 - total) }
@@ -308,6 +313,7 @@ pub fn (f &OsFS) read_file(path string) ?string {
 					}
 					unsafe {
 						C.close(fd)
+						free(sptr)
 					}
 					return none
 				}
@@ -315,26 +321,36 @@ pub fn (f &OsFS) read_file(path string) ?string {
 					unsafe {
 						C.close(fd)
 					}
-					return decode_os_scratch_bytes(sptr, total)
+					out := decode_os_scratch_bytes(sptr, total)
+					unsafe {
+						free(sptr)
+					}
+					return out
 				}
 				total += int(n)
 				if total < 4096 {
 					unsafe {
 						C.close(fd)
 					}
-					return decode_os_scratch_bytes(sptr, total)
+					out := decode_os_scratch_bytes(sptr, total)
+					unsafe {
+						free(sptr)
+					}
+					return out
 				}
 			}
 			mut st := C.stat{}
 			if unsafe { C.fstat(fd, &st) } != 0 {
 				unsafe {
 					C.close(fd)
+					free(sptr)
 				}
 				return none
 			}
 			if (st.st_mode & os.s_ifmt) != os.s_ifreg {
 				unsafe {
 					C.close(fd)
+					free(sptr)
 				}
 				return none
 			}
@@ -343,17 +359,23 @@ pub fn (f &OsFS) read_file(path string) ?string {
 				unsafe {
 					C.close(fd)
 				}
-				return decode_os_scratch_bytes(sptr, total)
+				out := decode_os_scratch_bytes(sptr, total)
+				unsafe {
+					free(sptr)
+				}
+				return out
 			}
 			mut buf := unsafe { malloc_noscan(sz + 1) }
 			if isnil(buf) {
 				unsafe {
 					C.close(fd)
+					free(sptr)
 				}
 				return none
 			}
 			unsafe {
 				vmemcpy(buf, sptr, total)
+				free(sptr)
 			}
 			for total < sz {
 				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
@@ -526,14 +548,20 @@ fn build_cpath_buf(buf_ptr &u8, buf_cap int, dir string, has_slash bool, bptr &u
 
 @[noinline]
 fn append_accessible_special_entry(mut res AccessibleEntries, path string, has_slash bool, name string, d_type u8, bptr &u8) {
-	mut cbuf := [4096]u8{}
-	cptr := unsafe { &u8(cbuf) }
+	cptr := unsafe { &u8(malloc_noscan(4096)) }
+	defer {
+		if !isnil(cptr) {
+			unsafe {
+				free(cptr)
+			}
+		}
+	}
 	mut st := C.stat{}
 	mut lst := C.stat{}
 	if d_type == 10 {
 		// DT_LNK: symlink -> 1 stat call for target type (zero heap path alloc)
 		res.symlinks << name
-		if build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
+		if !isnil(cptr) && build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
 			cpath := unsafe { &char(cptr) }
 			if unsafe { C.stat(cpath, &st) } == 0 {
 				m := st.st_mode & os.s_ifmt
@@ -557,7 +585,7 @@ fn append_accessible_special_entry(mut res AccessibleEntries, path string, has_s
 		return
 	}
 	// DT_UNKNOWN or other: 1 lstat (+ 1 stat only if symlink)
-	if build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
+	if !isnil(cptr) && build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
 		cpath := unsafe { &char(cptr) }
 		if unsafe { C.lstat(cpath, &lst) } == 0 {
 			lm := lst.st_mode & os.s_ifmt
@@ -612,10 +640,23 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 			return res
 		}
 		has_slash := path[path.len - 1] == `/` || path[path.len - 1] == `\\`
-		mut dbuf := [8192]u8{}
-		dptr := unsafe { &u8(dbuf) }
+		tls_ptr := get_os_read_tls_scratch()
+		owns_dptr := isnil(tls_ptr)
+		dbuf_cap := if owns_dptr { 16384 } else { 65536 }
+		dptr := if owns_dptr { unsafe { &u8(malloc_noscan(dbuf_cap)) } } else { tls_ptr }
+		if isnil(dptr) {
+			unsafe { C.close(fd) }
+			return res
+		}
+		defer {
+			if owns_dptr {
+				unsafe {
+					free(dptr)
+				}
+			}
+		}
 		for {
-			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(dptr), voidptr(i64(8192))) })
+			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(dptr), voidptr(i64(dbuf_cap))) })
 			if nr == 0 {
 				break
 			}
@@ -627,11 +668,11 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 			}
 			mut bpos := 0
 			for bpos + 19 <= nr {
-				reclen := int(u16(dbuf[bpos + 16]) | (u16(dbuf[bpos + 17]) << 8))
+				reclen := unsafe { int(u16(dptr[bpos + 16]) | (u16(dptr[bpos + 17]) << 8)) }
 				if reclen < 20 || bpos + reclen > nr {
 					break
 				}
-				d_type := dbuf[bpos + 18]
+				d_type := unsafe { dptr[bpos + 18] }
 				bptr := unsafe { dptr + bpos + 19 }
 				max_nlen := reclen - 19
 				mut nlen := 0

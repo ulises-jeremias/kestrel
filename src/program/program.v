@@ -210,6 +210,8 @@ struct ResolvedRefJob {
 	job         PendingFileJob
 	is_import   bool
 	imp_node    mem.NodeId
+	imp_pos     i32 = -1
+	imp_len     i32
 	is_file_dep bool
 mut:
 	dst_pool_idx i32 = -1
@@ -251,6 +253,8 @@ mut:
 struct IncomingImportRef {
 	src_fid  mem.FileId
 	imp_node mem.NodeId
+	imp_pos  i32 = -1
+	imp_len  i32
 }
 
 struct WorkerModResCacheEntry {
@@ -548,6 +552,7 @@ pub mut:
 	file_hashes             map[string]string
 	dts_signatures          map[u32]string
 	leaf_release_allowed    []bool
+	elided_side_effect_locs []u64
 }
 
 @[inline]
@@ -1073,9 +1078,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 
 	// Deterministic post-order DFS collection + PackageId deduplication (matching TS7 filesParser.getProcessedFiles)
 	mut dfs_state := DfsCollectState{
-		visited_pool:  []bool{len: parsed_pool.len}
-		lib_pool_idxs: []int{cap: 128}
-		usr_pool_idxs: []int{cap: parsed_pool.len}
+		visited_pool:        []bool{len: parsed_pool.len}
+		lib_pool_idxs:       []int{cap: 128}
+		usr_pool_idxs:       []int{cap: parsed_pool.len}
+		record_pre_order:    trace_res
+		pre_order_pool_idxs: if trace_res { []int{cap: parsed_pool.len} } else { []int{} }
 	}
 	for job in initial_queue {
 		collect_dfs_job(job, mut parsed_pool, &seen_pool, lib_dir_canon, dedup_pkgs, prog.owns_atoms, mut
@@ -1174,7 +1181,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 				reason:    r.job.reason
 			}
 		}
-		if trace_res && r.traces.len > 0 {
+		if trace_res && dfs_state.pre_order_pool_idxs.len == 0 && r.traces.len > 0 {
 			for tl in r.traces {
 				prog.trace_lines << tl.clone()
 			}
@@ -1183,12 +1190,24 @@ pub fn create_program(opts ProgramOptions) &Program {
 			prog.file_hashes[r.job.canon_path] = r.content_hash
 		}
 		for mr in r.missing_refs {
+			if mr.code == 0 {
+				prog.elided_side_effect_locs << (u64(fid) << 32) | u64(u32(mr.pos))
+				continue
+			}
 			if mr.path2 != '' {
 				prog.program_diagnostics << diag.new_diagnostic_by_code(fid, sf.file_name,
 					mr.pos, mr.len, mr.code, mr.path, mr.path2)
 			} else {
 				prog.program_diagnostics << diag.new_diagnostic_by_code(fid, sf.file_name,
 					mr.pos, mr.len, mr.code, mr.path)
+			}
+		}
+	}
+	if trace_res && dfs_state.pre_order_pool_idxs.len > 0 {
+		for po_idx in dfs_state.pre_order_pool_idxs {
+			pr := parsed_pool.slot_ptr(po_idx)
+			for tl in pr.traces {
+				prog.trace_lines << tl.clone()
 			}
 		}
 	}
@@ -1245,6 +1264,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 								incoming_by_dst[u32(dst_fid)] << IncomingImportRef{
 									src_fid:  src_fid
 									imp_node: rr.imp_node
+									imp_pos:  rr.imp_pos
+									imp_len:  rr.imp_len
 								}
 							}
 							if is_inc {
@@ -1292,6 +1313,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		dfs_state.visited_pool.free()
 		dfs_state.lib_pool_idxs.free()
 		dfs_state.usr_pool_idxs.free()
+		dfs_state.pre_order_pool_idxs.free()
 		dfs_state.pkg_to_canon.free()
 		dfs_state.redirects.free()
 		dfs_state.missing_roots.free()
@@ -1479,13 +1501,15 @@ fn (mut q PendingJobQueue) free() {
 
 struct DfsCollectState {
 mut:
-	visited_pool  []bool
-	pkg_to_canon  map[string]string
-	redirects     [][2]string
-	lib_pool_idxs []int
-	usr_pool_idxs []int
-	missing_roots []PendingFileJob
-	missing_seen  map[string]bool
+	visited_pool        []bool
+	pkg_to_canon        map[string]string
+	redirects           [][2]string
+	lib_pool_idxs       []int
+	usr_pool_idxs       []int
+	record_pre_order    bool
+	pre_order_pool_idxs []int
+	missing_roots       []PendingFileJob
+	missing_seen        map[string]bool
 }
 
 fn default_lib_file_priority(file_name string, lib_dir_canon string, case_sensitive bool) int {
@@ -1553,6 +1577,9 @@ fn collect_dfs_job_idx(p_idx int, job PendingFileJob, mut parsed_pool ParsedResu
 		}
 		st.pkg_to_canon[eff_pkg] = job.canon_path
 	}
+	if st.record_pre_order {
+		st.pre_order_pool_idxs << p_idx
+	}
 	for mut rr in r.next_refs {
 		mut dst_idx := int(rr.dst_pool_idx)
 		if dst_idx < 0 {
@@ -1574,6 +1601,15 @@ fn collect_dfs_job_idx(p_idx int, job PendingFileJob, mut parsed_pool ParsedResu
 	} else {
 		st.usr_pool_idxs << p_idx
 	}
+}
+
+fn is_side_effect_import_spec(sf &ast.SourceFileData, imp_node mem.NodeId) bool {
+	if sf.kind(imp_node) == .import_declaration {
+		return sf.tree.get_node_field_row(imp_node, &ast.slot_import_clause) == mem.nil_node_id
+	}
+	p_node := sf.tree.parent(imp_node)
+	return p_node != mem.nil_node_id && sf.kind(p_node) == .import_declaration
+		&& sf.tree.get_node_field_row(p_node, &ast.slot_import_clause) == mem.nil_node_id
 }
 
 fn extract_import_specifier_and_node(sf &ast.SourceFileData, imp_node mem.NodeId) (string, mem.NodeId) {
@@ -2214,6 +2250,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	mut eff_res := unsafe { resolver }
 	mut rmc := unsafe { res_mode_cache }
 	trace_res := opts.trace_resolution.is_true()
+	precompute_imp_spans := opts.composite.is_true() && opts.no_check.is_true()
+		&& opts.no_emit.is_true()
 
 	mk := opts.get_emit_module_kind()
 	mr := opts.get_module_resolution_kind()
@@ -2564,6 +2602,13 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				skip, next_depth := should_elide_or_skip_resolved_module(resolved_m.is_external_library_import,
 					resolved_m.resolved_using_extra_ext, t_abs, opts, job.depth, allow_js)
 				if skip {
+					if is_side_effect_import_spec(sf, imp_node) {
+						sp_rng := binder.get_error_range_for_node(sf, spec_node)
+						res.missing_refs << MissingRefDiagInfo{
+							pos:  sp_rng.pos
+							code: 0
+						}
+					}
 					continue
 				}
 				t_canon := if case_sensitive {
@@ -2575,6 +2620,13 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					resolved_m.package_id.str()
 				} else {
 					''
+				}
+				mut imp_pos := i32(-1)
+				mut imp_len := i32(0)
+				if precompute_imp_spans && spec_node != mem.nil_node_id {
+					sp_rng := binder.get_error_range_for_node(sf, spec_node)
+					imp_pos = sp_rng.pos
+					imp_len = sp_rng.end - sp_rng.pos
 				}
 				push_next_ref(mut res, cap_refs, ResolvedRefJob{
 					job:       PendingFileJob{
@@ -2590,6 +2642,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 					}
 					is_import: true
 					imp_node:  imp_node
+					imp_pos:   imp_pos
+					imp_len:   imp_len
 				})
 			}
 			continue
@@ -2669,7 +2723,21 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			max_depth := opts.max_node_module_js_depth or { 0 }
 			if (cached_entry.is_js_from_nm && next_depth > max_depth)
 				|| (cached_entry.is_js && !allow_js) {
+				if is_side_effect_import_spec(sf, imp_node) {
+					sp_rng := binder.get_error_range_for_node(sf, spec_node)
+					res.missing_refs << MissingRefDiagInfo{
+						pos:  sp_rng.pos
+						code: 0
+					}
+				}
 				continue
+			}
+			mut imp_pos := i32(-1)
+			mut imp_len := i32(0)
+			if precompute_imp_spans && spec_node != mem.nil_node_id {
+				sp_rng := binder.get_error_range_for_node(sf, spec_node)
+				imp_pos = sp_rng.pos
+				imp_len = sp_rng.end - sp_rng.pos
 			}
 			push_next_ref(mut res, cap_refs, ResolvedRefJob{
 				job:       PendingFileJob{
@@ -2685,6 +2753,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				}
 				is_import: true
 				imp_node:  imp_node
+				imp_pos:   imp_pos
+				imp_len:   imp_len
 			})
 		}
 	}
@@ -3660,6 +3730,15 @@ fn (mut p Program) validate_composite_file_list(incoming_by_dst &map[u32][]Incom
 				continue
 			}
 			src_sf := p.files[src_idx]
+			if ir.imp_pos >= 0 {
+				p.program_diagnostics << diag.new_diagnostic_by_code(ir.src_fid, src_sf.file_name,
+					ir.imp_pos, ir.imp_len, 6307, sf.file_name, p.options.config_file_path)
+				emitted = true
+				continue
+			}
+			if src_sf.tree_freed || src_sf.tree.pool.words.len == 0 {
+				continue
+			}
 			_, spec_node := extract_import_specifier_and_node(src_sf, ir.imp_node)
 			if spec_node == mem.nil_node_id {
 				continue
@@ -3898,6 +3977,9 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	}
 	mut bind_and_sem_diags := []diag.Diagnostic{}
 	mut res_diag_locs := map[u64]bool{}
+	for loc in p.elided_side_effect_locs {
+		res_diag_locs[loc] = true
+	}
 	for d in p.program_diagnostics {
 		if d.file_id != mem.nil_file_id && p.should_skip_type_check_by_id(d.file_id) {
 			continue
@@ -5021,6 +5103,10 @@ pub fn (mut p Program) free() {
 		if p.leaf_release_allowed.cap > 0 {
 			p.leaf_release_allowed.free()
 			p.leaf_release_allowed = []bool{}
+		}
+		if p.elided_side_effect_locs.cap > 0 {
+			p.elided_side_effect_locs.free()
+			p.elided_side_effect_locs = []u64{}
 		}
 	}
 }
