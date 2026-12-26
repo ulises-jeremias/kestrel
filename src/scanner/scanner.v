@@ -1663,9 +1663,11 @@ fn (mut s Scanner) scan_multi_line_comment() {
 		s.state.pos = s.end
 		s.err_at_cur(1010) // '*/' expected.
 	}
-	nl := find_newline_range(s.buf, start, s.state.pos)
-	if nl >= 0 {
-		s.state.token_flags |= ast.tok_preceding_line_break
+	if (s.state.token_flags & ast.tok_preceding_line_break) == 0 {
+		nl := find_newline_range(s.buf, start, s.state.pos)
+		if nl >= 0 {
+			s.state.token_flags |= ast.tok_preceding_line_break
+		}
 	}
 	if is_jsdoc {
 		s.state.token_flags |= ast.tok_preceding_jsdoc_comment

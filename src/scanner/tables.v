@@ -2751,7 +2751,11 @@ pub fn skip_trivia_ex(text string, start_pos int, stop_after_line_break bool, st
 	for pos < n {
 		b := buf[pos]
 		match b {
-			` `, `\t`, `\v`, `\f` {
+			` `, `\t` {
+				pos = mem.skip_spaces_tabs_simd(buf, pos + 1, n)
+				continue
+			}
+			`\v`, `\f` {
 				pos++
 				continue
 			}
@@ -2780,7 +2784,7 @@ pub fn skip_trivia_ex(text string, start_pos int, stop_after_line_break bool, st
 				}
 				next := buf[pos + 1]
 				if next == `/` {
-					nl := mem.find_newline_swar(buf, pos + 2)
+					nl, _ := mem.find_newline_simd(buf, pos + 2)
 					if nl < 0 {
 						return n
 					}
@@ -2806,7 +2810,7 @@ pub fn skip_trivia_ex(text string, start_pos int, stop_after_line_break bool, st
 				if next == `*` {
 					mut p := pos + 2
 					for p < n {
-						hit := mem.find_byte_swar(buf, p, `*`)
+						hit := mem.find_byte_simd(buf, p, `*`)
 						if hit < 0 {
 							return n
 						}
@@ -2834,7 +2838,7 @@ pub fn skip_trivia_ex(text string, start_pos int, stop_after_line_break bool, st
 			`#` {
 				// Shebang trivia only at position 0
 				if pos == 0 && pos + 1 < n && buf[pos + 1] == `!` {
-					nl := mem.find_newline_swar(buf, pos + 2)
+					nl, _ := mem.find_newline_simd(buf, pos + 2)
 					pos = if nl < 0 { n } else { nl }
 					continue
 				}

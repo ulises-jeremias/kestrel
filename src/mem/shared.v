@@ -451,14 +451,12 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 					break
 				}
 				if atomic_cas_acq_rel_u64(unsafe { &arr.slots[idx] }, 0, packed) {
-					if arr.homes < 1024 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 1) <= 1 {
+					if arr.homes < 256 {
+						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							s.grow_shard(shard_idx, g)
 						}
-					} else if (idx & 15) == 0 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
-							s.grow_shard(shard_idx, g)
-						}
+					} else if (idx & 15) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						s.grow_shard(shard_idx, g)
 					}
 					return true
 				}
@@ -494,14 +492,12 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 				}
 				packed := (u64(hash) << 32) | u64(candidate)
 				if atomic_cas_acq_rel_u64(unsafe { &arr.slots[idx] }, 0, packed) {
-					if arr.homes < 1024 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 1) <= 1 {
+					if arr.homes < 256 {
+						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							s.grow_shard(shard_idx, g)
 						}
-					} else if (idx & 15) == 0 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
-							s.grow_shard(shard_idx, g)
-						}
+					} else if (idx & 15) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						s.grow_shard(shard_idx, g)
 					}
 					return candidate
 				}
@@ -540,14 +536,12 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 				}
 				packed := (u64(hash) << 32) | u64(candidate)
 				if atomic_cas_acq_rel_u64(unsafe { &arr.slots[idx] }, 0, packed) {
-					if arr.homes < 1024 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 1) <= 1 {
+					if arr.homes < 256 {
+						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							s.grow_shard(shard_idx, g)
 						}
-					} else if (idx & 15) == 0 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
-							s.grow_shard(shard_idx, g)
-						}
+					} else if (idx & 15) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						s.grow_shard(shard_idx, g)
 					}
 					return candidate
 				}
@@ -973,14 +967,12 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 				}
 				if atomic_cas_acq_rel_u64(unsafe { &arr.words[idx * 2] }, 0, key) {
 					atomic_store_rel_u64(unsafe { &arr.words[idx * 2 + 1] }, pair_present | u64(val))
-					if arr.homes < 1024 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 1) <= 1 {
+					if arr.homes < 256 {
+						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							m.grow_shard(shard_idx, g)
 						}
-					} else if (idx & 15) == 0 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
-							m.grow_shard(shard_idx, g)
-						}
+					} else if (idx & 15) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						m.grow_shard(shard_idx, g)
 					}
 					return val
 				}
@@ -1059,14 +1051,12 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 				if atomic_cas_acq_rel_u64(unsafe { &arr.words[idx * 2] }, 0, key) {
 					val := create(ctx)
 					atomic_store_rel_u64(unsafe { &arr.words[idx * 2 + 1] }, pair_present | u64(val))
-					if arr.homes < 1024 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 1) <= 1 {
+					if arr.homes < 256 {
+						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							m.grow_shard(shard_idx, g)
 						}
-					} else if (idx & 15) == 0 {
-						if atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
-							m.grow_shard(shard_idx, g)
-						}
+					} else if (idx & 15) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						m.grow_shard(shard_idx, g)
 					}
 					return val
 				}
