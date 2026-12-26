@@ -15,8 +15,8 @@ pub const max_union_size = 100000
 
 struct GuardMapU64[V] {
 mut:
-	keys [64]u64
-	vals [64]V
+	keys [16]u64
+	vals [16]V
 	len  int
 	over mem.FlatMapU64[V]
 }
@@ -72,7 +72,7 @@ fn (mut g GuardMapU64[V]) set(key u64, val V) {
 		g.over.set(key, val)
 		return
 	}
-	if g.len < 64 {
+	if g.len < 16 {
 		g.keys[g.len] = key
 		g.vals[g.len] = val
 		g.len++
@@ -305,8 +305,10 @@ pub mut:
 	narrow_alias_depth         int
 	active_call_exprs          GuardMapU64[u8]
 	flow_ref_cache             mem.FlatMapU64[FlowRefCacheEntry]
+	flow_ref_init              bool
 	flow_assign_cache          mem.FlatMapU64[mem.TypeId]
 	flow_state_map             mem.FlatMapU64[u32]
+	flow_state_init            bool
 	flow_state_entries         []FlowStateCacheEntry
 	type_variances             mem.FlatMapU64[u64]
 	heritage_expr_types        mem.FlatMapU64[mem.TypeId]
@@ -591,128 +593,92 @@ fn (mut s SharedSymbolCache) cas_slot(arr &u64, sym_id GlobalSymbolId, val u64) 
 	return val
 }
 
+@[noinline]
+fn (mut c Checker) init_builtin_atoms(env &ProgramEnv) {
+	mut atoms := unsafe { env.atoms }
+	if !isnil(atoms) {
+		c.jsx_atom = atoms.intern('JSX')
+		c.export_eq_atom = atoms.intern('export=')
+		c.global_this_atom = atoms.intern('globalThis')
+		c.array_atom = atoms.intern('Array')
+		c.readonly_array_atom = atoms.intern('ReadonlyArray')
+		c.no_infer_atom = atoms.intern('NoInfer')
+		c.extract_atom = atoms.intern('Extract')
+		c.exclude_atom = atoms.intern('Exclude')
+		c.undefined_atom = atoms.intern('undefined')
+		c.arguments_atom = atoms.intern('arguments')
+		c.then_atom = atoms.intern('then')
+		c.promise_atom = atoms.intern('Promise')
+		c.promise_like_atom = atoms.intern('PromiseLike')
+		c.next_atom = atoms.intern('next')
+		c.done_atom = atoms.intern('done')
+		c.value_atom = atoms.intern('value')
+		c.async_iter_atom = atoms.intern('[Symbol.asyncIterator]')
+		c.iter_atom = atoms.intern('[Symbol.iterator]')
+		c.gen_atom = atoms.intern('Generator')
+		c.async_gen_atom = atoms.intern('AsyncGenerator')
+		c.iter_obj_atom = atoms.intern('IteratorObject')
+		c.iter_if_atom = atoms.intern('Iterator')
+		c.async_iter_if_atom = atoms.intern('AsyncIterator')
+		c.arg_atoms = [atoms.intern('a0'), atoms.intern('a1'), atoms.intern('a2'), atoms.intern('a3'),
+			atoms.intern('a4'), atoms.intern('a5'), atoms.intern('a6'), atoms.intern('a7')]!
+	}
+	c.function_sym_gid = env.lookup_global('Function')
+}
+
 pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]RelationCache, shared_syms &SharedSymbolCache, mode CheckExecutionMode, alone bool, worker_id int, cancel &mem.CancelToken) &Checker {
 	eff_store := if isnil(store) {
 		new_type_store(false, env.atoms)
 	} else {
 		unsafe { store }
 	}
+	is_small_prog := env.files.len < 1500
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
-		rels[0].init_l1(8192)
-		rels[1].init_l1(512)
-		rels[2].init_l1(512)
-		rels[3].init_l1(512)
-		rels[4].init_l1(512)
+		rels[0].init_l1(if is_small_prog { 2048 } else { 8192 })
+		small_rel_l1 := if is_small_prog { 256 } else { 512 }
+		rels[1].init_l1(small_rel_l1)
+		rels[2].init_l1(small_rel_l1)
+		rels[3].init_l1(small_rel_l1)
+		rels[4].init_l1(small_rel_l1)
 	} else {
 		for i in 0 .. 5 {
 			rels[i] = new_relation_cache(false)
 		}
 	}
 	use_l1 := mode == .fast && !alone && eff_store.shared
-	inst_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](8192) } else { unsafe { nil } }
-	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](4096) } else { unsafe { nil } }
+	inst_cap := if is_small_prog { 2048 } else { 8192 }
+	sig_cap := if is_small_prog { 1024 } else { 4096 }
+	inst_l1_ptr := if use_l1 {
+		mem.alloc_noscan_array[InstL1Slot](inst_cap)
+	} else {
+		unsafe { nil }
+	}
+	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](sig_cap) } else { unsafe { nil } }
 	res_sym_l1_ptr := if use_l1 {
 		mem.alloc_noscan_array[ResSymL1Slot](2048)
 	} else {
 		unsafe { nil }
 	}
-	mut atoms := unsafe { env.atoms }
-	return &Checker{
-		worker_id:           worker_id
-		env:                 unsafe { env }
-		cancel:              unsafe { cancel }
-		store:               eff_store
-		owns_store:          isnil(store)
-		relations:           rels
-		rules:               new_shared_rules(mode, alone)
-		shared_sym_types:    unsafe { shared_syms }
-		inst_l1:             inst_l1_ptr
-		inst_l1_mask:        if use_l1 { u64(8191) } else { 0 }
-		sig_inst_l1:         sig_l1_ptr
-		sig_inst_l1_mask:    if use_l1 { u64(4095) } else { 0 }
-		res_sym_l1:          res_sym_l1_ptr
-		res_sym_l1_mask:     if use_l1 { u64(2047) } else { 0 }
-		jsx_atom:            if !isnil(atoms) { atoms.intern('JSX') } else { mem.empty_atom_id }
-		export_eq_atom:      if !isnil(atoms) { atoms.intern('export=') } else { mem.empty_atom_id }
-		global_this_atom:    if !isnil(atoms) {
-			atoms.intern('globalThis')
-		} else {
-			mem.empty_atom_id
-		}
-		array_atom:          if !isnil(atoms) { atoms.intern('Array') } else { mem.empty_atom_id }
-		readonly_array_atom: if !isnil(atoms) {
-			atoms.intern('ReadonlyArray')
-		} else {
-			mem.empty_atom_id
-		}
-		no_infer_atom:       if !isnil(atoms) { atoms.intern('NoInfer') } else { mem.empty_atom_id }
-		extract_atom:        if !isnil(atoms) { atoms.intern('Extract') } else { mem.empty_atom_id }
-		exclude_atom:        if !isnil(atoms) { atoms.intern('Exclude') } else { mem.empty_atom_id }
-		undefined_atom:      if !isnil(atoms) {
-			atoms.intern('undefined')
-		} else {
-			mem.empty_atom_id
-		}
-		arguments_atom:      if !isnil(atoms) {
-			atoms.intern('arguments')
-		} else {
-			mem.empty_atom_id
-		}
-		then_atom:           if !isnil(atoms) { atoms.intern('then') } else { mem.empty_atom_id }
-		promise_atom:        if !isnil(atoms) { atoms.intern('Promise') } else { mem.empty_atom_id }
-		promise_like_atom:   if !isnil(atoms) {
-			atoms.intern('PromiseLike')
-		} else {
-			mem.empty_atom_id
-		}
-		next_atom:           if !isnil(atoms) { atoms.intern('next') } else { mem.empty_atom_id }
-		done_atom:           if !isnil(atoms) { atoms.intern('done') } else { mem.empty_atom_id }
-		value_atom:          if !isnil(atoms) { atoms.intern('value') } else { mem.empty_atom_id }
-		async_iter_atom:     if !isnil(atoms) {
-			atoms.intern('[Symbol.asyncIterator]')
-		} else {
-			mem.empty_atom_id
-		}
-		iter_atom:           if !isnil(atoms) {
-			atoms.intern('[Symbol.iterator]')
-		} else {
-			mem.empty_atom_id
-		}
-		gen_atom:            if !isnil(atoms) {
-			atoms.intern('Generator')
-		} else {
-			mem.empty_atom_id
-		}
-		async_gen_atom:      if !isnil(atoms) {
-			atoms.intern('AsyncGenerator')
-		} else {
-			mem.empty_atom_id
-		}
-		iter_obj_atom:       if !isnil(atoms) {
-			atoms.intern('IteratorObject')
-		} else {
-			mem.empty_atom_id
-		}
-		iter_if_atom:        if !isnil(atoms) {
-			atoms.intern('Iterator')
-		} else {
-			mem.empty_atom_id
-		}
-		async_iter_if_atom:  if !isnil(atoms) {
-			atoms.intern('AsyncIterator')
-		} else {
-			mem.empty_atom_id
-		}
-		function_sym_gid:    env.lookup_global('Function')
-		arg_atoms:           if !isnil(atoms) {
-			[atoms.intern('a0'), atoms.intern('a1'), atoms.intern('a2'), atoms.intern('a3'),
-				atoms.intern('a4'), atoms.intern('a5'), atoms.intern('a6'), atoms.intern('a7')]!
-		} else {
-			[8]mem.AtomId{}
-		}
+	mut c := &Checker{
+		worker_id:        worker_id
+		env:              unsafe { env }
+		cancel:           unsafe { cancel }
+		store:            eff_store
+		owns_store:       isnil(store)
+		relations:        rels
+		rules:            new_shared_rules(mode, alone)
+		shared_sym_types: unsafe { shared_syms }
+		inst_l1:          inst_l1_ptr
+		inst_l1_mask:     if use_l1 { u64(inst_cap - 1) } else { 0 }
+		sig_inst_l1:      sig_l1_ptr
+		sig_inst_l1_mask: if use_l1 { u64(sig_cap - 1) } else { 0 }
+		res_sym_l1:       res_sym_l1_ptr
+		res_sym_l1_mask:  if use_l1 { u64(2047) } else { 0 }
 	}
+	c.init_builtin_atoms(env)
+	return c
 }
 
 pub fn (mut c Checker) free() {
@@ -1104,7 +1070,7 @@ pub fn (mut c Checker) res_sym_l1_put(key u64, val u32) {
 fn (mut c Checker) reset_per_file_caches() {
 	c.ts2589_nil_count = 0
 	if c.flow_ref_cache.count() > 0 {
-		big_fr := c.flow_ref_cache.count() > 8192
+		big_fr := c.flow_ref_cache.count() > 16384
 		c.flow_ref_cache.clear()
 		if big_fr {
 			c.flow_ref_cache.shrink_to_fit()

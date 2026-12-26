@@ -193,8 +193,9 @@ pub mut:
 	file_idx_by_id           mem.FlatMapU32 // FileId -> 0-based index in files
 	file_by_path             map[string]mem.FileId
 	symbols                  []CompactGlobalSymbol // indexed by GlobalSymbolId (0 = nil)
-	local_to_global_flat     &u32 = unsafe { nil } // flat unmanaged array: file_sym_base[f_idx] + u32(local_sym) -> GlobalSymbolId
+	local_to_global_flat     &u32 = unsafe { nil } // flat unmanaged array (fallback when !identity_local_to_global)
 	local_to_global_cap      int
+	global_overrides         mem.FlatMapU32 // sparse off -> GlobalSymbolId overrides when identity_local_to_global
 	file_sym_base            []u32
 	file_sym_len             []u32
 	member_map               mem.FlatMapU64[GlobalSymbolId] // (u64(sym_id) << 32) | u64(atom) -> target GlobalSymbolId
@@ -256,7 +257,6 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		bound_files:           bound_files
 		file_idx_by_id:        mem.new_flat_map_u32(if files.len < 8 { 8 } else { files.len })
 		symbols:               syms_arr
-		local_to_global_flat:  mem.alloc_noscan_array[u32](flat_len)
 		local_to_global_cap:   flat_len
 		file_sym_base:         file_sym_base
 		file_sym_len:          file_sym_len
@@ -432,7 +432,7 @@ pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
 
 @[direct_array_access; inline]
 pub fn (env &ProgramEnv) get_global_id(fid mem.FileId, local_sym mem.SymbolId) GlobalSymbolId {
-	if local_sym == mem.nil_symbol_id || isnil(env.local_to_global_flat) {
+	if local_sym == mem.nil_symbol_id {
 		return nil_global_symbol_id
 	}
 	idx := env.file_index(fid)
@@ -440,35 +440,59 @@ pub fn (env &ProgramEnv) get_global_id(fid mem.FileId, local_sym mem.SymbolId) G
 		return nil_global_symbol_id
 	}
 	off := env.file_sym_base[idx] + u32(local_sym)
-	v := unsafe { env.local_to_global_flat[off] }
-	if v != 0 {
-		return GlobalSymbolId(v)
+	if env.identity_local_to_global {
+		if env.global_overrides.count() > 0 {
+			ov := env.global_overrides.get_or_default(off, 0)
+			if ov != 0 {
+				return GlobalSymbolId(ov)
+			}
+		}
+		return GlobalSymbolId(off)
 	}
-	return GlobalSymbolId(if env.identity_local_to_global { off } else { u32(0) })
+	if isnil(env.local_to_global_flat) {
+		return nil_global_symbol_id
+	}
+	return GlobalSymbolId(unsafe { env.local_to_global_flat[off] })
 }
 
 @[direct_array_access; inline; noalloc]
 fn (env &ProgramEnv) get_global_by_idx(f_idx int, local_sym mem.SymbolId) GlobalSymbolId {
-	if local_sym == mem.nil_symbol_id || isnil(env.local_to_global_flat)
+	if local_sym == mem.nil_symbol_id
 		|| f_idx < 0 || f_idx >= env.file_sym_len.len || u32(local_sym) >= env.file_sym_len[f_idx] {
 		return nil_global_symbol_id
 	}
 	off := env.file_sym_base[f_idx] + u32(local_sym)
-	v := unsafe { env.local_to_global_flat[off] }
-	if v != 0 {
-		return GlobalSymbolId(v)
+	if env.identity_local_to_global {
+		if env.global_overrides.count() > 0 {
+			ov := env.global_overrides.get_or_default(off, 0)
+			if ov != 0 {
+				return GlobalSymbolId(ov)
+			}
+		}
+		return GlobalSymbolId(off)
 	}
-	return GlobalSymbolId(if env.identity_local_to_global { off } else { u32(0) })
+	if isnil(env.local_to_global_flat) {
+		return nil_global_symbol_id
+	}
+	return GlobalSymbolId(unsafe { env.local_to_global_flat[off] })
 }
 
 @[inline]
 fn (mut env ProgramEnv) set_global_by_idx(f_idx int, local_sym mem.SymbolId, gid GlobalSymbolId) {
-	if local_sym == mem.nil_symbol_id || isnil(env.local_to_global_flat)
+	if local_sym == mem.nil_symbol_id
 		|| f_idx < 0 || f_idx >= env.file_sym_len.len || u32(local_sym) >= env.file_sym_len[f_idx] {
 		return
 	}
+	off := env.file_sym_base[f_idx] + u32(local_sym)
+	if env.identity_local_to_global {
+		env.global_overrides.set(off, u32(gid))
+		return
+	}
+	if isnil(env.local_to_global_flat) {
+		env.local_to_global_flat = mem.alloc_noscan_array[u32](env.local_to_global_cap)
+	}
 	unsafe {
-		env.local_to_global_flat[env.file_sym_base[f_idx] + u32(local_sym)] = u32(gid)
+		env.local_to_global_flat[off] = u32(gid)
 	}
 }
 
@@ -1571,7 +1595,7 @@ fn emit_parallel_many_small_edges(bf_akeys &mem.AtomId, bf_avals &mem.SymbolId, 
 	return edge_cursor, kv_cursor, first_e
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn emit_parallel_large_edges(bf &binder.BoundFile, tbl &binder.SymbolTableData, gid GlobalSymbolId, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, mut cur EdgePageCursor) (u32, int, u32) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
@@ -1720,7 +1744,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 	batch := if n < 512 {
 		8
 	} else if n >= 4096 {
-		64
+		128
 	} else {
 		16
 	}
@@ -1776,6 +1800,44 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
 				d_len := lsym.decl_len
+				if _likely_(d_len == 1 && lsym.members == binder.nil_symbol_table_id
+					&& lsym.exports == binder.nil_symbol_table_id && !isnil(decl_dst)) {
+					d_start := d_pack
+					d_pack++
+					unsafe {
+						*decl_dst = SymbolDecl{
+							file_id:   fid
+							node:      mem.NodeId(lsym.decl_start)
+							local_sym: lsym_id
+						}
+						decl_dst++
+						sym_ep.flags = lsym.flags
+						sym_ep.name_atom = lsym.name_atom
+						sym_ep.value_file = if lsym.value_decl != mem.nil_node_id {
+							fid
+						} else {
+							mem.nil_file_id
+						}
+						sym_ep.value_decl = lsym.value_decl
+						sym_ep.decl_start = d_start
+						sym_ep.decl_len = 1
+						sym_ep.first_member = 0
+						sym_ep.first_export = 0
+						sym_ep.parent = if lsym.parent != mem.nil_symbol_id {
+							GlobalSymbolId(sym_base + u32(lsym.parent))
+						} else {
+							nil_global_symbol_id
+						}
+						sym_ep.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
+							GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+						} else {
+							nil_global_symbol_id
+						}
+						sym_ep.is_builtin = false
+						sym_ep++
+					}
+					continue
+				}
 				mut d_start := u32(0)
 				if _likely_(d_len == 1 && !isnil(decl_dst)) {
 					d_start = d_pack
@@ -2702,6 +2764,7 @@ pub fn (mut env ProgramEnv) free() {
 	env.export_map.free()
 	env.resolved_import_specs.free()
 	env.last_edge_map.free()
+	env.global_overrides.free()
 	env.child_edges.free()
 	env.decl_arena.free()
 	if !isnil(env.local_to_global_flat) {
