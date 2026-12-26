@@ -4,6 +4,7 @@ import ast
 import binder
 import mem
 import scanner
+import strings
 
 // ============================================================================
 // Symbol Resolution Across Lexical Scopes & ProgramEnv
@@ -4017,7 +4018,8 @@ fn (mut c Checker) evaluate_mapped_type_worker(mapped_id mem.TypeId) mem.TypeId 
 			}
 		}
 		if !can_map_concrete_union {
-			if name_ty == mem.nil_type_id && homomorphic_source != mem.nil_type_id {
+			if name_ty == mem.nil_type_id && homomorphic_source != mem.nil_type_id
+				&& con_d.kind == .index && con_d.type0 == homomorphic_source {
 				tmpl_d := c.store.get(tmpl_ty)
 				if tmpl_d.kind == .indexed_access && tmpl_d.type0 == homomorphic_source
 					&& tmpl_d.type1 == tp_ty {
@@ -4286,7 +4288,7 @@ fn (mut c Checker) get_type_from_template_literal_type_node(node mem.NodeId) mem
 
 pub fn (mut c Checker) get_template_literal_type(parts []mem.TypeId) mem.TypeId {
 	// Expand Cartesian product of literal unions up to limit
-	mut strings := ['']
+	mut strs := ['']
 	mut has_open := false
 	for p in parts {
 		if c.type_contains_type_parameter(p) || (c.store.flags(p) & (tf_string | tf_number | tf_big_int | tf_template_literal | tf_string_mapping)) != 0 {
@@ -4295,7 +4297,7 @@ pub fn (mut c Checker) get_template_literal_type(parts []mem.TypeId) mem.TypeId 
 		}
 		members := c.get_union_members(p)
 		mut next := []string{}
-		for s in strings {
+		for s in strs {
 			for m in members {
 				m_str := c.literal_to_template_text(m) or {
 					has_open = true
@@ -4314,22 +4316,22 @@ pub fn (mut c Checker) get_template_literal_type(parts []mem.TypeId) mem.TypeId 
 		if has_open {
 			break
 		}
-		strings = next.clone()
+		strs = next.clone()
 	}
 	if !has_open {
-		mut lit_types := []mem.TypeId{cap: strings.len}
-		for s in strings {
+		mut lit_types := []mem.TypeId{cap: strs.len}
+		for s in strs {
 			lit_types << c.store.get_string_literal_type(s, false)
 		}
 		res_tl := c.get_union_type(lit_types)
 		unsafe {
 			lit_types.free()
-			strings.free()
+			strs.free()
 		}
 		return res_tl
 	}
 	unsafe {
-		strings.free()
+		strs.free()
 	}
 	ls, ln := c.store.alloc_type_list(parts)
 	mut tp_bits := u8(5)
@@ -6726,15 +6728,24 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 		c.store.set_tp_var_bits(ty, 5)
 		return ty
 	}
-	if (tv_bits & 1) == 0 && d0.kind == .type_reference && d0.scalar1 == 1
+	if (tv_bits & 1) == 0 && d0.kind == .type_reference && d0.scalar1 >= 1 && d0.scalar1 <= 4
 		&& d0.type0 != mem.nil_type_id {
 		td0 := c.store.get(d0.type0)
 		if td0.kind == .interface && (td0.object_flags & of_alias_target) == 0
 			&& (c.store.get_tp_var_bits(d0.type0) & 3) == 1 {
-			ta0 := c.store.type_list_at(d0.scalar0)
-			ta0_bits := c.store.get_tp_var_bits(ta0)
-			if (ta0_bits & 3) == 1 {
-				c.store.set_tp_var_bits(ty, if (ta0_bits & 4) != 0 { u8(5) } else { u8(1) })
+			mut all_conc := true
+			mut any_type := u8(0)
+			for ai in 0 .. d0.scalar1 {
+				ta := c.store.type_list_at(d0.scalar0 + ai)
+				ta_bits := c.store.get_tp_var_bits(ta)
+				if (ta_bits & 3) != 1 {
+					all_conc = false
+					break
+				}
+				any_type |= ta_bits & 4
+			}
+			if all_conc {
+				c.store.set_tp_var_bits(ty, u8(1) | any_type)
 				return ty
 			}
 		}
@@ -7610,7 +7621,9 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 			if !c.type_contains_type_parameter(con) {
 				return c.evaluate_mapped_type(new_mapped)
 			}
-			if d.type3 == mem.nil_type_id && inst_hs != mem.nil_type_id {
+			con_d2 := c.store.get(con)
+			if d.type3 == mem.nil_type_id && inst_hs != mem.nil_type_id
+				&& con_d2.kind == .index && con_d2.type0 == inst_hs {
 				tmpl_d := c.store.get(tmpl)
 				if tmpl_d.kind == .indexed_access && tmpl_d.type0 == inst_hs
 					&& tmpl_d.type1 == d.type0 {
@@ -8402,6 +8415,9 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 		return sig_id
 	}
 	mut sig_tv := c.store.get_sig_tp_var_bits(sig_id)
+	if (sig_tv & 1) == 0 && !sig0.is_lazy_shell() && sig0.params_len <= 8 {
+		sig_tv = c.stamp_sig_tp_var_bits(sig_id)
+	}
 	md_m := c.store.mappers.get(u32(mapper))
 	is_simple_m := md_m.kind == .simple
 	simple_src := if is_simple_m { md_m.source() } else { mem.nil_type_id }
@@ -8455,42 +8471,6 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 			if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
 				c.sig_inst_cache.set(skey, mem.SignatureId(shared_cached))
 				return mem.SignatureId(shared_cached)
-			}
-		}
-	}
-	if (sig_tv & 1) == 0 && !sig0.is_lazy_shell() && sig0.params_len <= 8 {
-		sig_tv = c.stamp_sig_tp_var_bits(sig_id)
-		if (sig_tv & 3) == 1 {
-			mut skip_it := sig0.type_params_len == 0
-			if !skip_it {
-				mut maps_own := false
-				if is_simple_m {
-					for ti in 0 .. sig0.type_params_len {
-						if c.store.type_list_at(sig0.type_params_start + ti) == simple_src {
-							maps_own = true
-							break
-						}
-					}
-				} else {
-					for ti in 0 .. sig0.type_params_len {
-						tp := c.store.type_list_at(sig0.type_params_start + ti)
-						if c.store.map_type_param(mapper, tp) != tp {
-							maps_own = true
-							break
-						}
-					}
-				}
-				skip_it = !maps_own
-			}
-			if skip_it {
-				if c.store.shared {
-					c.store.shared_sig_inst_cache.insert_or_get(skey, u32(sig_id))
-				}
-				c.sig_inst_cache.set(skey, sig_id)
-				if !isnil(c.sig_inst_l1) {
-					inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
-				}
-				return sig_id
 			}
 		}
 	}
@@ -12069,9 +12049,13 @@ fn (mut c Checker) get_apparent_type(ty mem.TypeId) mem.TypeId {
 	return ty
 }
 
+const type_to_string_char_budget = 320
+
 @[noinline]
 pub fn (mut c Checker) type_to_string(ty mem.TypeId) string {
-	return c.type_to_string_depth(ty, 0)
+	mut sb := strings.new_builder(128)
+	c.write_type_to_builder(mut sb, ty, 0)
+	return unsafe { sb.str_and_free() }
 }
 
 fn (c &Checker) format_symbol_display_name(sym_id GlobalSymbolId) string {
@@ -12095,14 +12079,15 @@ fn (c &Checker) format_symbol_display_name(sym_id GlobalSymbolId) string {
 	return binder.escape_internal_symbol_name(name)
 }
 
-fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
+fn (mut c Checker) write_type_to_builder(mut sb strings.Builder, ty mem.TypeId, depth int) {
 	if ty == mem.nil_type_id || depth > 5 {
-		return 'any'
+		sb.write_string('any')
+		return
 	}
 	d := c.store.get(ty)
 	match d.kind {
 		.intrinsic {
-			return match d.intrinsic {
+			sb.write_string(match d.intrinsic {
 				.any, .error, .wildcard, .auto, .resolving { 'any' }
 				.unknown { 'unknown' }
 				.string { 'string' }
@@ -12116,233 +12101,373 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 				.never, .silent_never { 'never' }
 				.non_primitive { 'object' }
 				else { 'any' }
-			}
+			})
 		}
 		.literal {
-			return match d.literal_kind {
-				.string { '"${c.atom_text(mem.AtomId(d.scalar0))}"' }
-				.number { scanner.js_number_to_string(d.f64_val()) }
-				.boolean {
-					if d.scalar0 != 0 { 'true' } else { 'false' }
+			match d.literal_kind {
+				.string {
+					sb.write_u8(`"`)
+					sb.write_string(c.atom_text(mem.AtomId(d.scalar0)))
+					sb.write_u8(`"`)
 				}
-				.big_int { '${c.atom_text(mem.AtomId(d.scalar0))}n' }
+				.number {
+					sb.write_string(scanner.js_number_to_string(d.f64_val()))
+				}
+				.boolean {
+					sb.write_string(if d.scalar0 != 0 { 'true' } else { 'false' })
+				}
+				.big_int {
+					sb.write_string(c.atom_text(mem.AtomId(d.scalar0)))
+					sb.write_u8(`n`)
+				}
 				.enum_literal {
 					if d.symbol != nil_global_symbol_id {
-						c.format_symbol_display_name(d.symbol)
+						sb.write_string(c.format_symbol_display_name(d.symbol))
 					} else {
-						'enum'
+						sb.write_string('enum')
 					}
 				}
-				else { 'literal' }
+				else {
+					sb.write_string('literal')
+				}
 			}
 		}
 		.unique_es_symbol {
-			return 'unique symbol'
+			sb.write_string('unique symbol')
 		}
 		.type_parameter {
 			if (d.extra_u8 & 4) != 0 {
-				return 'this'
+				sb.write_string('this')
+			} else if d.symbol != nil_global_symbol_id {
+				sb.write_string(c.format_symbol_display_name(d.symbol))
+			} else {
+				sb.write_u8(`T`)
 			}
-			if d.symbol != nil_global_symbol_id {
-				return c.format_symbol_display_name(d.symbol)
-			}
-			return 'T'
 		}
 		.union {
 			total := int(d.scalar1)
-			limit := if total > 16 { 12 } else { total }
-			mut parts := []string{cap: limit + 2}
+			max_lim := if depth == 0 {
+				12
+			} else if depth == 1 {
+				6
+			} else {
+				3
+			}
+			limit := if total > max_lim { max_lim } else { total }
+			mut printed := 0
 			for i in 0 .. limit {
-				m := c.store.type_list_at(d.scalar0 + u32(i))
-				mut s := c.type_to_string_depth(m, depth + 1)
-				if c.is_function_object_type(m) && total > 1 {
-					s = '(${s})'
+				if i > 0 {
+					if sb.len >= type_to_string_char_budget {
+						sb.write_string(' | ... ')
+						sb.write_decimal(total - printed)
+						sb.write_string(' more ...')
+						return
+					}
+					sb.write_string(' | ')
 				}
-				parts << s
+				m := c.store.type_list_at(d.scalar0 + u32(i))
+				wrap := total > 1 && c.is_function_object_type(m)
+				if wrap {
+					sb.write_u8(`(`)
+				}
+				c.write_type_to_builder(mut sb, m, depth + 1)
+				if wrap {
+					sb.write_u8(`)`)
+				}
+				printed++
 			}
-			if total > limit {
-				parts << '... ${total - limit} more ...'
+			if total > printed {
+				sb.write_string(' | ... ')
+				sb.write_decimal(total - printed)
+				sb.write_string(' more ...')
 			}
-			return parts.join(' | ')
 		}
 		.intersection {
 			total := int(d.scalar1)
-			limit := if total > 16 { 12 } else { total }
-			mut parts := []string{cap: limit + 2}
+			max_lim := if depth == 0 {
+				12
+			} else if depth == 1 {
+				6
+			} else {
+				3
+			}
+			limit := if total > max_lim { max_lim } else { total }
+			mut printed := 0
 			for i in 0 .. limit {
-				m := c.store.type_list_at(d.scalar0 + u32(i))
-				mut s := c.type_to_string_depth(m, depth + 1)
-				if (c.is_function_object_type(m) || (c.store.flags(m) & tf_union) != 0)
-					&& total > 1 {
-					s = '(${s})'
+				if i > 0 {
+					if sb.len >= type_to_string_char_budget {
+						sb.write_string(' & ... ')
+						sb.write_decimal(total - printed)
+						sb.write_string(' more ...')
+						return
+					}
+					sb.write_string(' & ')
 				}
-				parts << s
+				m := c.store.type_list_at(d.scalar0 + u32(i))
+				wrap := total > 1
+					&& (c.is_function_object_type(m) || (c.store.flags(m) & tf_union) != 0)
+				if wrap {
+					sb.write_u8(`(`)
+				}
+				c.write_type_to_builder(mut sb, m, depth + 1)
+				if wrap {
+					sb.write_u8(`)`)
+				}
+				printed++
 			}
-			if total > limit {
-				parts << '... ${total - limit} more ...'
+			if total > printed {
+				sb.write_string(' & ... ')
+				sb.write_decimal(total - printed)
+				sb.write_string(' more ...')
 			}
-			return parts.join(' & ')
 		}
 		.tuple {
 			total := int(d.scalar1)
+			sb.write_u8(`[`)
 			if total > 4 {
-				mut parts := []string{}
-				mut acc_len := 0
-				mut truncated := false
+				start_sb_len := sb.len
 				for i in 0 .. total - 1 {
-					e := c.store.tuple_elem_at(d.scalar0 + u32(i))
-					es := c.type_to_string_depth(e.element_type, depth + 1)
-					s := if e.is_rest {
-						'...${es}[]'
-					} else if e.is_optional {
-						'${es}?'
-					} else {
-						es
+					if i > 0 {
+						sb.write_string(', ')
 					}
-					next_len := acc_len + s.len + (if i > 0 { 2 } else { 0 })
-					if i >= 1 && next_len > 160 {
-						parts << '... ${total - i - 1} more ...'
+					if i >= 1 && (sb.len - start_sb_len) > 160 {
+						sb.write_string('... ')
+						sb.write_decimal(total - i - 1)
+						sb.write_string(' more ..., ')
 						le := c.store.tuple_elem_at(d.scalar0 + u32(total - 1))
-						les := c.type_to_string_depth(le.element_type, depth + 1)
-						ls := if le.is_rest {
-							'...${les}[]'
-						} else if le.is_optional {
-							'${les}?'
+						if le.is_rest {
+							sb.write_string('...')
+							c.write_type_to_builder(mut sb, le.element_type, depth + 1)
+							sb.write_string('[]')
 						} else {
-							les
+							c.write_type_to_builder(mut sb, le.element_type, depth + 1)
+							if le.is_optional {
+								sb.write_u8(`?`)
+							}
 						}
-						parts << ls
-						truncated = true
-						break
+						sb.write_u8(`]`)
+						return
 					}
-					parts << s
-					acc_len = next_len
+					e := c.store.tuple_elem_at(d.scalar0 + u32(i))
+					if e.is_rest {
+						sb.write_string('...')
+						c.write_type_to_builder(mut sb, e.element_type, depth + 1)
+						sb.write_string('[]')
+					} else {
+						c.write_type_to_builder(mut sb, e.element_type, depth + 1)
+						if e.is_optional {
+							sb.write_u8(`?`)
+						}
+					}
 				}
-				if truncated {
-					return '[${parts.join(', ')}]'
+				if total > 1 {
+					sb.write_string(', ')
 				}
-			}
-			mut parts := []string{cap: total}
-			for i in 0 .. total {
-				e := c.store.tuple_elem_at(d.scalar0 + u32(i))
-				es := c.type_to_string_depth(e.element_type, depth + 1)
-				if e.is_rest {
-					parts << '...${es}[]'
-				} else if e.is_optional {
-					parts << '${es}?'
+				le := c.store.tuple_elem_at(d.scalar0 + u32(total - 1))
+				if le.is_rest {
+					sb.write_string('...')
+					c.write_type_to_builder(mut sb, le.element_type, depth + 1)
+					sb.write_string('[]')
 				} else {
-					parts << es
+					c.write_type_to_builder(mut sb, le.element_type, depth + 1)
+					if le.is_optional {
+						sb.write_u8(`?`)
+					}
+				}
+				sb.write_u8(`]`)
+				return
+			}
+			for i in 0 .. total {
+				if i > 0 {
+					sb.write_string(', ')
+				}
+				e := c.store.tuple_elem_at(d.scalar0 + u32(i))
+				if e.is_rest {
+					sb.write_string('...')
+					c.write_type_to_builder(mut sb, e.element_type, depth + 1)
+					sb.write_string('[]')
+				} else {
+					c.write_type_to_builder(mut sb, e.element_type, depth + 1)
+					if e.is_optional {
+						sb.write_u8(`?`)
+					}
 				}
 			}
-			return '[${parts.join(', ')}]'
+			sb.write_u8(`]`)
 		}
 		.type_reference {
-			tname := if d.type0 != mem.nil_type_id && c.store.get(d.type0).symbol != nil_global_symbol_id {
+			tname := if d.type0 != mem.nil_type_id
+				&& c.store.get(d.type0).symbol != nil_global_symbol_id {
 				c.format_symbol_display_name(c.store.get(d.type0).symbol)
 			} else {
 				'Array'
 			}
 			n := int(d.scalar1)
-			mut ap := []string{cap: n}
-			for i in 0 .. n {
-				a := c.store.type_list_at(d.scalar0 + u32(i))
-				ap << c.type_to_string_depth(a, depth + 1)
-			}
-			if tname == 'Array' && ap.len == 1 {
+			if tname == 'Array' && n == 1 {
 				a0 := c.store.type_list_at(d.scalar0)
-				if (c.store.flags(a0) & (tf_union | tf_intersection)) != 0
-					|| c.is_function_object_type(a0) {
-					return '(${ap[0]})[]'
+				wrap := (c.store.flags(a0) & (tf_union | tf_intersection)) != 0
+					|| c.is_function_object_type(a0)
+				if wrap {
+					sb.write_u8(`(`)
 				}
-				return '${ap[0]}[]'
+				c.write_type_to_builder(mut sb, a0, depth + 1)
+				if wrap {
+					sb.write_u8(`)`)
+				}
+				sb.write_string('[]')
+				return
 			}
-			return '${tname}<${ap.join(', ')}>'
+			sb.write_string(tname)
+			sb.write_u8(`<`)
+			for i in 0 .. n {
+				if i > 0 {
+					if sb.len >= type_to_string_char_budget {
+						sb.write_string(', ...')
+						break
+					}
+					sb.write_string(', ')
+				}
+				a := c.store.type_list_at(d.scalar0 + u32(i))
+				c.write_type_to_builder(mut sb, a, depth + 1)
+			}
+			sb.write_u8(`>`)
 		}
 		.interface {
 			if d.symbol != nil_global_symbol_id {
-				return c.format_symbol_display_name(d.symbol)
+				sb.write_string(c.format_symbol_display_name(d.symbol))
+			} else {
+				sb.write_string('interface')
 			}
-			return 'interface'
 		}
 		.object {
 			if d.symbol != nil_global_symbol_id {
 				sym := c.env.get_symbol_compact(d.symbol)
 				if (sym.flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
-					return 'typeof ${c.format_symbol_display_name(d.symbol)}'
+					sb.write_string('typeof ')
+					sb.write_string(c.format_symbol_display_name(d.symbol))
+					return
 				}
 			}
-			if depth >= 5 && c.store.get_members(ty) == none {
-				return '{ ... }'
+			if depth >= 3 && c.store.get_members(ty) == none {
+				sb.write_string('{ ... }')
+				return
 			}
 			rm := c.resolve_structured_type_members(ty)
 			if rm.call_sigs_len > 0 && rm.props_len == 0 {
 				csid := c.store.sig_list_at(rm.call_sigs_start)
 				sig := c.store.get_sig(csid)
 				plen := int(sig.params_len)
-				mut pstrs := []string{cap: plen}
+				sb.write_u8(`(`)
 				for i in 0 .. plen {
-					p := c.store.sig_param_at(sig.params_start + u32(i))
-					pn := if p.name_atom != mem.empty_atom_id {
-						c.atom_text(p.name_atom)
-					} else {
-						'arg${i}'
+					if i > 0 {
+						sb.write_string(', ')
 					}
-					pt_str := if depth >= 5 {
-						'any'
+					p := c.store.sig_param_at(sig.params_start + u32(i))
+					if p.name_atom != mem.empty_atom_id {
+						sb.write_string(c.atom_text(p.name_atom))
+					} else {
+						sb.write_string('arg')
+						sb.write_decimal(i)
+					}
+					sb.write_string(': ')
+					if depth >= 4 || sb.len >= type_to_string_char_budget {
+						sb.write_string('any')
 					} else {
 						p_ty := c.get_sig_param_type_raw(csid, u32(i))
-						c.type_to_string_depth(p_ty, depth + 1)
+						c.write_type_to_builder(mut sb, p_ty, depth + 1)
 					}
-					pstrs << '${pn}: ${pt_str}'
 				}
-				ret_str := if depth >= 5 {
-					'any'
+				sb.write_string(') => ')
+				if depth >= 4 || sb.len >= type_to_string_char_budget {
+					sb.write_string('any')
 				} else {
 					sret := c.get_sig_ret_type(csid)
-					c.type_to_string_depth(sret, depth + 1)
+					c.write_type_to_builder(mut sb, sret, depth + 1)
 				}
-				return '(${pstrs.join(', ')}) => ${ret_str}'
+				return
 			}
 			total := int(rm.props_len)
 			if total == 0 && rm.indices_len == 0 {
-				return '{}'
+				sb.write_string('{}')
+				return
 			}
-			limit := if total > 12 { 10 } else { total }
-			mut pstrs := []string{cap: limit + int(rm.indices_len) + 1}
+			if depth >= 2 {
+				sb.write_string('{ ... }')
+				return
+			}
+			max_props := if depth == 0 { 10 } else { 4 }
+			limit := if total > max_props { max_props } else { total }
+			sb.write_string('{ ')
+			mut any_written := false
 			for ii in 0 .. rm.indices_len {
+				if any_written {
+					sb.write_string('; ')
+				}
 				ix := c.store.index_at(rm.indices_start + ii)
-				ro := if ix.is_readonly { 'readonly ' } else { '' }
-				pstrs << '${ro}[x: ${c.type_to_string_depth(ix.key_type, depth + 1)}]: ${c.type_to_string_depth(ix.value_type, depth + 1)}'
+				if ix.is_readonly {
+					sb.write_string('readonly ')
+				}
+				sb.write_string('[x: ')
+				c.write_type_to_builder(mut sb, ix.key_type, depth + 1)
+				sb.write_string(']: ')
+				c.write_type_to_builder(mut sb, ix.value_type, depth + 1)
+				any_written = true
 			}
+			mut printed := 0
 			for i in 0 .. limit {
+				if any_written {
+					if i >= 1 && sb.len >= type_to_string_char_budget {
+						break
+					}
+					sb.write_string('; ')
+				}
 				p := c.store.prop_at(rm.props_start + u32(i))
-				ro := if p.is_readonly() { 'readonly ' } else { '' }
-				opt := if p.is_optional() { '?' } else { '' }
-				pstrs << '${ro}${c.atom_text(p.name_atom)}${opt}: ${c.type_to_string_depth(p.prop_type, depth + 1)}'
+				if p.is_readonly() {
+					sb.write_string('readonly ')
+				}
+				sb.write_string(c.atom_text(p.name_atom))
+				if p.is_optional() {
+					sb.write_u8(`?`)
+				}
+				sb.write_string(': ')
+				c.write_type_to_builder(mut sb, p.prop_type, depth + 1)
+				any_written = true
+				printed++
 			}
-			if total > limit {
-				pstrs << '... ${total - limit} more ...'
+			if total > printed {
+				if any_written {
+					sb.write_string('; ')
+				}
+				sb.write_string('... ')
+				sb.write_decimal(total - printed)
+				sb.write_string(' more ...')
 			}
-			return '{ ${pstrs.join('; ')}; }'
+			sb.write_string('; }')
 		}
 		.index {
-			return 'keyof ${c.type_to_string_depth(d.type0, depth + 1)}'
+			sb.write_string('keyof ')
+			c.write_type_to_builder(mut sb, d.type0, depth + 1)
 		}
 		.indexed_access {
-			return '${c.type_to_string_depth(d.type0, depth + 1)}[${c.type_to_string_depth(d.type1, depth + 1)}]'
+			c.write_type_to_builder(mut sb, d.type0, depth + 1)
+			sb.write_u8(`[`)
+			c.write_type_to_builder(mut sb, d.type1, depth + 1)
+			sb.write_u8(`]`)
 		}
 		.template_literal {
-			mut out := '`'
+			sb.write_u8(u8(96))
 			for i in 0 .. d.scalar1 {
 				p := c.store.type_list_at(d.scalar0 + i)
 				pd := c.store.get(p)
 				if (pd.flags & tf_string_literal) != 0 {
-					out += c.atom_text(mem.AtomId(pd.scalar0))
+					sb.write_string(c.atom_text(mem.AtomId(pd.scalar0)))
 				} else {
-					out += '\${${c.type_to_string_depth(p, depth + 1)}}'
+					sb.write_string(r'${')
+					c.write_type_to_builder(mut sb, p, depth + 1)
+					sb.write_u8(`}`)
 				}
 			}
-			return out + '`'
+			sb.write_u8(u8(96))
 		}
 		.string_mapping {
 			sm_kind := unsafe { StringMappingKind(u8(d.scalar0)) }
@@ -12352,13 +12477,22 @@ fn (mut c Checker) type_to_string_depth(ty mem.TypeId, depth int) string {
 				.capitalize { 'Capitalize' }
 				.uncapitalize { 'Uncapitalize' }
 			}
-			return '${kname}<${c.type_to_string_depth(d.type0, depth + 1)}>'
+			sb.write_string(kname)
+			sb.write_u8(`<`)
+			c.write_type_to_builder(mut sb, d.type0, depth + 1)
+			sb.write_u8(`>`)
 		}
 		.conditional {
-			return '${c.type_to_string_depth(d.type0, depth + 1)} extends ${c.type_to_string_depth(d.type1, depth + 1)} ? ${c.type_to_string_depth(d.type2, depth + 1)} : ${c.type_to_string_depth(d.type3, depth + 1)}'
+			c.write_type_to_builder(mut sb, d.type0, depth + 1)
+			sb.write_string(' extends ')
+			c.write_type_to_builder(mut sb, d.type1, depth + 1)
+			sb.write_string(' ? ')
+			c.write_type_to_builder(mut sb, d.type2, depth + 1)
+			sb.write_string(' : ')
+			c.write_type_to_builder(mut sb, d.type3, depth + 1)
 		}
 		else {
-			return 'object'
+			sb.write_string('object')
 		}
 	}
 }
