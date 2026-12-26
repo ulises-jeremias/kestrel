@@ -861,8 +861,15 @@ fn (mut p Parser) js_error_at_list(lid mem.NodeListId, code u32, args ...string)
 
 @[inline]
 fn is_function_like_for_js_check(k ast.SyntaxKind) bool {
-	return k in [.function_declaration, .method_declaration, .constructor, .get_accessor,
-		.set_accessor, .function_expression, .arrow_function, .method_signature]
+	return match k {
+		.function_declaration, .method_declaration, .constructor, .get_accessor,
+		.set_accessor, .function_expression, .arrow_function, .method_signature {
+			true
+		}
+		else {
+			false
+		}
+	}
 }
 
 @[inline]
@@ -1038,8 +1045,15 @@ fn (mut p Parser) check_js_decorator_syntax(node mem.NodeId, k ast.SyntaxKind) {
 	if mod_slice.len == 0 {
 		return
 	}
-	can_have_dec := k in [.class_declaration, .class_expression, .property_declaration,
-		.method_declaration, .get_accessor, .set_accessor, .parameter]
+	can_have_dec := match k {
+		.class_declaration, .class_expression, .property_declaration, .method_declaration,
+		.get_accessor, .set_accessor, .parameter {
+			true
+		}
+		else {
+			false
+		}
+	}
 	if !can_have_dec {
 		for m in mod_slice {
 			if p.tree.kind(m) == .decorator {
@@ -1186,20 +1200,31 @@ fn (mut p Parser) parse_missing_identifier(code u32, pos i32) mem.NodeId {
 	return p.finish_node_with_end(id, pos, pos)
 }
 
+@[noinline]
+fn (mut p Parser) intern_keyword_token_atom() mem.AtomId {
+	return p.tree.intern_atom(ast.token_to_string(p.token))
+}
+
+@[noinline]
+fn (mut p Parser) check_arguments_token_slow() {
+	if p.sc.token_equals('arguments') {
+		p.has_arguments_identifier = true
+	}
+}
+
 @[inline]
 fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 	pos := p.node_pos()
 	if _likely_(p.is_identifier()) {
 		mut atom := p.sc.token_atom()
 		if _unlikely_(atom == mem.empty_atom_id) {
-			atom = p.tree.intern_atom(ast.token_to_string(p.token))
+			atom = p.intern_keyword_token_atom()
 		}
 		p.identifier_count++
 		if _unlikely_(atom == p.arguments_atom) {
 			p.has_arguments_identifier = true
-		} else if _unlikely_(p.arguments_atom == mem.empty_atom_id
-			&& p.sc.token_equals('arguments')) {
-			p.has_arguments_identifier = true
+		} else if _unlikely_(p.arguments_atom == mem.empty_atom_id) {
+			p.check_arguments_token_slow()
 		}
 		has_ext := p.sc.has_extended_unicode_escape()
 		p.next_token()
@@ -1229,7 +1254,7 @@ fn (mut p Parser) parse_identifier_name() mem.NodeId {
 	if _likely_(p.token == .identifier || ast.is_keyword_kind(p.token)) {
 		mut atom := p.sc.token_atom()
 		if _unlikely_(atom == mem.empty_atom_id) {
-			atom = p.tree.intern_atom(ast.token_to_string(p.token))
+			atom = p.intern_keyword_token_atom()
 		}
 		p.identifier_count++
 		p.next_token()

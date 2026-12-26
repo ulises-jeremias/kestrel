@@ -144,6 +144,26 @@ fn (mut p Parser) parse_unary_expression_or_higher() mem.NodeId {
 }
 
 fn (mut p Parser) parse_unary_expression_worker(must_be_unary bool) mem.NodeId {
+	if _likely_(p.token == .identifier) {
+		pos := p.node_pos()
+		mut expr := p.parse_identifier()
+		match p.token {
+			.open_paren_token, .dot_token, .open_bracket_token, .question_dot_token,
+			.less_than_token, .less_than_less_than_token, .no_substitution_template_literal,
+			.template_head, .exclamation_token {
+				expr = p.parse_call_expression_rest(pos, expr)
+			}
+			else {}
+		}
+		if _unlikely_((p.token == .plus_plus_token || p.token == .minus_minus_token)
+			&& !p.sc.has_preceding_line_break()) {
+			op := p.token
+			p.next_token()
+			return p.finish_node(p.factory.new_postfix_unary_expression(expr, op, pos, pos,
+				ast.nf_none), pos)
+		}
+		return expr
+	}
 	match p.token {
 		.plus_plus_token, .minus_minus_token {
 			return p.parse_prefix_unary_expression()
@@ -152,89 +172,93 @@ fn (mut p Parser) parse_unary_expression_worker(must_be_unary bool) mem.NodeId {
 			return p.parse_simple_prefix_unary_expression()
 		}
 		.delete_keyword {
-			pos := p.node_pos()
-			op := p.token
-			p.next_token()
-			operand := p.parse_unary_expression_worker(true)
-			id := p.factory.alloc(.delete_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
-			p.factory.set_parent_if_needed(operand, id)
-			res := p.finish_node(id, pos)
-			p.check_exponentiation_lhs_unary(res, pos, op)
-			return res
+			return p.parse_unary_keyword_expr(.delete_expression)
 		}
 		.type_of_keyword {
-			pos := p.node_pos()
-			op := p.token
-			p.next_token()
-			operand := p.parse_unary_expression_worker(true)
-			id := p.factory.alloc(.type_of_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
-			p.factory.set_parent_if_needed(operand, id)
-			res := p.finish_node(id, pos)
-			p.check_exponentiation_lhs_unary(res, pos, op)
-			return res
+			return p.parse_unary_keyword_expr(.type_of_expression)
 		}
 		.void_keyword {
-			pos := p.node_pos()
-			op := p.token
-			p.next_token()
-			operand := p.parse_unary_expression_worker(true)
-			id := p.factory.alloc(.void_expression, ast.nb_none, ast.nf_none, pos, pos)
-			p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
-			p.factory.set_parent_if_needed(operand, id)
-			res := p.finish_node(id, pos)
-			p.check_exponentiation_lhs_unary(res, pos, op)
-			return res
+			return p.parse_unary_keyword_expr(.void_expression)
 		}
 		.await_keyword {
-			pos := p.node_pos()
-			mut is_await_expr := p.in_context(ast.nf_await_context)
-			if !is_await_expr {
-				nt := p.peek_token()
-				is_await_expr = nt != .comma_token && nt != .close_paren_token
-					&& nt != .semicolon_token && nt != .colon_token && nt != .close_bracket_token
-					&& nt != .close_brace_token && nt != .equals_greater_than_token
-					&& nt != .equals_token && !ast.is_binary_operator_kind(nt)
-			}
-			if is_await_expr {
-				p.next_token()
-				operand := p.parse_unary_expression_worker(true)
-				id := p.factory.alloc(.await_expression, ast.nb_none, ast.nf_none, pos, pos)
-				p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
-				p.factory.set_parent_if_needed(operand, id)
-				res := p.finish_node(id, pos)
-				p.check_exponentiation_lhs_unary(res, pos, .await_keyword)
+			res := p.parse_await_unary_expr()
+			if res != mem.nil_node_id {
 				return res
 			}
 		}
 		.less_than_token {
-			if p.language_variant == .jsx {
-				if must_be_unary {
-					return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
-						true, -1, true)
-				}
-				nt := p.peek_token()
-				if nt == .identifier || ast.is_keyword_kind(nt) || nt == .greater_than_token {
-					return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
-						true, -1, false)
-				}
-			} else {
-				return p.parse_type_assertion()
+			res := p.parse_unary_less_than_expr(must_be_unary)
+			if res != mem.nil_node_id {
+				return res
 			}
 		}
 		else {}
 	}
 	pos := p.node_pos()
 	expr := p.parse_left_hand_side_expression_or_higher()
-	if (p.token == .plus_plus_token || p.token == .minus_minus_token)
-		&& !p.sc.has_preceding_line_break() {
+	if _unlikely_((p.token == .plus_plus_token || p.token == .minus_minus_token)
+		&& !p.sc.has_preceding_line_break()) {
 		op := p.token
 		p.next_token()
 		return p.finish_node(p.factory.new_postfix_unary_expression(expr, op, pos, pos, ast.nf_none),
 			pos)
 	}
 	return expr
+}
+
+@[noinline]
+fn (mut p Parser) parse_unary_keyword_expr(expr_kind ast.SyntaxKind) mem.NodeId {
+	pos := p.node_pos()
+	op := p.token
+	p.next_token()
+	operand := p.parse_unary_expression_worker(true)
+	id := p.factory.alloc(expr_kind, ast.nb_none, ast.nf_none, pos, pos)
+	p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
+	p.factory.set_parent_if_needed(operand, id)
+	res := p.finish_node(id, pos)
+	p.check_exponentiation_lhs_unary(res, pos, op)
+	return res
+}
+
+@[noinline]
+fn (mut p Parser) parse_await_unary_expr() mem.NodeId {
+	pos := p.node_pos()
+	mut is_await_expr := p.in_context(ast.nf_await_context)
+	if !is_await_expr {
+		nt := p.peek_token()
+		is_await_expr = nt != .comma_token && nt != .close_paren_token && nt != .semicolon_token
+			&& nt != .colon_token && nt != .close_bracket_token && nt != .close_brace_token
+			&& nt != .equals_greater_than_token && nt != .equals_token
+			&& !ast.is_binary_operator_kind(nt)
+	}
+	if !is_await_expr {
+		return mem.nil_node_id
+	}
+	p.next_token()
+	operand := p.parse_unary_expression_worker(true)
+	id := p.factory.alloc(.await_expression, ast.nb_none, ast.nf_none, pos, pos)
+	p.tree.set_field_row(id, &ast.slot_expression, u32(operand))
+	p.factory.set_parent_if_needed(operand, id)
+	res := p.finish_node(id, pos)
+	p.check_exponentiation_lhs_unary(res, pos, .await_keyword)
+	return res
+}
+
+@[noinline]
+fn (mut p Parser) parse_unary_less_than_expr(must_be_unary bool) mem.NodeId {
+	if p.language_variant == .jsx {
+		if must_be_unary {
+			return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false, true,
+				-1, true)
+		}
+		nt := p.peek_token()
+		if nt == .identifier || ast.is_keyword_kind(nt) || nt == .greater_than_token {
+			return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false, true,
+				-1, false)
+		}
+		return mem.nil_node_id
+	}
+	return p.parse_type_assertion()
 }
 
 fn (mut p Parser) parse_prefix_unary_expression() mem.NodeId {
@@ -271,6 +295,7 @@ fn (mut p Parser) parse_simple_prefix_unary_expression() mem.NodeId {
 	return res
 }
 
+@[noinline]
 fn (mut p Parser) parse_type_assertion() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.less_than_token)
@@ -304,6 +329,7 @@ fn (mut p Parser) parse_update_expression() mem.NodeId {
 	return expr
 }
 
+@[noinline]
 fn (mut p Parser) parse_super_expression() mem.NodeId {
 	pos := p.node_pos()
 	mut expr := p.parse_token_node()
@@ -351,6 +377,24 @@ fn (mut p Parser) parse_left_hand_side_expression_or_higher() mem.NodeId {
 	return p.parse_call_expression_rest(pos, expr)
 }
 
+@[noinline]
+fn (mut p Parser) report_property_access_error_slow(expr mem.NodeId, name mem.NodeId, in_optional_chain bool) {
+	if in_optional_chain && p.tree.kind(name) == .private_identifier {
+		nstart := p.skip_trivia_pos(int(p.tree.pos(name)))
+		nend := int(p.tree.end(name))
+		p.parse_error_at_position(nstart, if nend > nstart { nend - nstart } else { 0 }, 18030)
+	}
+	if p.tree.kind(expr) == .expression_with_type_arguments {
+		targs := p.tree.get_list_field_row(expr, &ast.slot_type_arguments)
+		if targs != mem.nil_node_list_id {
+			meta := p.tree.list_meta(targs)
+			lstart := if int(meta.pos) > 0 { int(meta.pos) - 1 } else { 0 }
+			lend := p.skip_trivia_pos(int(meta.end)) + 1
+			p.parse_error_at_position(lstart, if lend > lstart { lend - lstart } else { 0 }, 1477)
+		}
+	}
+}
+
 fn (mut p Parser) parse_call_expression_rest(pos i32, expr_init mem.NodeId) mem.NodeId {
 	mut expr := expr_init
 	mut in_optional_chain := false
@@ -362,31 +406,20 @@ fn (mut p Parser) parse_call_expression_rest(pos i32, expr_init mem.NodeId) mem.
 			}
 			.dot_token {
 				p.next_token()
-				name := if p.token == .private_identifier {
+				name := if _unlikely_(p.token == .private_identifier) {
 					p.parse_private_identifier()
 				} else {
 					p.parse_identifier_name()
 				}
-				if in_optional_chain && p.tree.kind(name) == .private_identifier {
-					nstart := p.skip_trivia_pos(int(p.tree.pos(name)))
-					nend := int(p.tree.end(name))
-					p.parse_error_at_position(nstart, if nend > nstart { nend - nstart } else { 0 },
-						18030)
+				if _unlikely_((in_optional_chain && p.tree.kind(name) == .private_identifier)
+					|| p.tree.kind(expr) == .expression_with_type_arguments) {
+					p.report_property_access_error_slow(expr, name, in_optional_chain)
 				}
-				if p.tree.kind(expr) == .expression_with_type_arguments {
-					targs := p.tree.get_list_field_row(expr, &ast.slot_type_arguments)
-					if targs != mem.nil_node_list_id {
-						meta := p.tree.list_meta(targs)
-						lstart := if int(meta.pos) > 0 { int(meta.pos) - 1 } else { 0 }
-						lend := p.skip_trivia_pos(int(meta.end)) + 1
-						p.parse_error_at_position(lstart, if lend > lstart {
-							lend - lstart
-						} else {
-							0
-						}, 1477)
-					}
+				flags := if _unlikely_(in_optional_chain) {
+					ast.nf_optional_chain
+				} else {
+					ast.nf_none
 				}
-				flags := if in_optional_chain { ast.nf_optional_chain } else { ast.nf_none }
 				expr = p.finish_node(p.factory.new_property_access_expression(expr, mem.nil_node_id,
 					name, pos, pos, flags), pos)
 			}
@@ -1049,6 +1082,7 @@ fn (mut p Parser) is_yield_expression() bool {
 	})
 }
 
+@[noinline]
 fn (mut p Parser) parse_yield_expression() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.yield_keyword)

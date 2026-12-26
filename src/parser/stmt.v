@@ -605,6 +605,7 @@ fn (mut p Parser) parse_if_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_do_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.do_keyword)
@@ -623,6 +624,7 @@ fn (mut p Parser) parse_do_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_while_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.while_keyword)
@@ -639,6 +641,7 @@ fn (mut p Parser) parse_while_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_for_or_for_in_or_for_of_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.for_keyword)
@@ -734,6 +737,7 @@ fn (mut p Parser) parse_return_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_with_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.with_keyword)
@@ -752,6 +756,7 @@ fn (mut p Parser) parse_with_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_switch_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.switch_keyword)
@@ -800,6 +805,7 @@ fn parse_case_or_default_clause_cb(mut p Parser) mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_throw_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.throw_keyword)
@@ -814,6 +820,7 @@ fn (mut p Parser) parse_throw_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_try_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.try_keyword)
@@ -858,6 +865,7 @@ fn (mut p Parser) parse_catch_clause() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_debugger_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.debugger_keyword)
