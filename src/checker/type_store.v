@@ -753,14 +753,13 @@ fn fast_mix64(x u64) u64 {
 	return h
 }
 
-// Fixed-bucket lock-free write-once 4-probe atomic pair cache with lazy overflow map.
-// Never locks on lookups, never tears reads, never drops overflowed keys, and is freed in O(1).
+// Fixed-capacity lock-free write-once 4-probe atomic pair cache with 1-bucket spill.
+// Never grows, never locks, never tears reads, and is freed in O(1).
 @[nocopy]
 pub struct FastSharedPairCache {
 mut:
-	slots         &u64 = unsafe { nil }
-	bucket_mask   u64
-	overflow_addr u64
+	slots       &u64 = unsafe { nil }
+	bucket_mask u64
 }
 
 pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
@@ -783,45 +782,24 @@ fn fast_pair_hash(key u64) u64 {
 }
 
 @[noinline]
-fn (mut c FastSharedPairCache) get_or_init_overflow() &mem.SharedPairMap {
-	cur := mem.atomic_load_acq_u64(&c.overflow_addr)
-	if cur != 0 {
-		return unsafe { &mem.SharedPairMap(voidptr(cur)) }
-	}
-	mut fresh := mem.new_shared_pair_map_with_cap(16)
-	if mem.atomic_cas_acq_rel_u64(&c.overflow_addr, 0, u64(voidptr(fresh))) {
-		return fresh
-	}
-	fresh.free()
-	unsafe {
-		free(fresh)
-	}
-	return unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&c.overflow_addr))) }
-}
-
-@[noinline]
 fn (c &FastSharedPairCache) get_spill(b_idx u64, key u64) ?u32 {
-	if c.bucket_mask != 0 {
-		b2 := (b_idx + 1) & c.bucket_mask
-		s_ptr := unsafe { &c.slots[b2 * 8] }
-		for p in 0 .. 4 {
-			k := mem.atomic_load_acq_u64(unsafe { s_ptr + p })
-			if k == key {
-				mut v := mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
-				for (v & (u64(1) << 32)) == 0 {
-					v = mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
-				}
-				return u32(v)
-			}
-			if k == 0 {
-				return none
-			}
-		}
+	if c.bucket_mask == 0 {
+		return none
 	}
-	ov_addr := mem.atomic_load_acq_u64(&c.overflow_addr)
-	if ov_addr != 0 {
-		ov := unsafe { &mem.SharedPairMap(voidptr(ov_addr)) }
-		return ov.get(key)
+	b2 := (b_idx + 1) & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b2 * 8] }
+	for p in 0 .. 4 {
+		k := mem.atomic_load_acq_u64(unsafe { s_ptr + p })
+		if k == key {
+			mut v := mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
+			for (v & (u64(1) << 32)) == 0 {
+				v = mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
+			}
+			return u32(v)
+		}
+		if k == 0 {
+			return none
+		}
 	}
 	return none
 }
@@ -851,38 +829,38 @@ pub fn (c &FastSharedPairCache) get(key u64) ?u32 {
 
 @[noinline]
 fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) u32 {
-	if c.bucket_mask != 0 {
-		b2 := (b_idx + 1) & c.bucket_mask
-		s_ptr := unsafe { &c.slots[b2 * 8] }
-		for p in 0 .. 4 {
-			k_ptr := unsafe { s_ptr + p }
-			v_ptr := unsafe { s_ptr + 4 + p }
-			k := mem.atomic_load_acq_u64(k_ptr)
-			if k == key {
+	if c.bucket_mask == 0 {
+		return val
+	}
+	b2 := (b_idx + 1) & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b2 * 8] }
+	for p in 0 .. 4 {
+		k_ptr := unsafe { s_ptr + p }
+		v_ptr := unsafe { s_ptr + 4 + p }
+		k := mem.atomic_load_acq_u64(k_ptr)
+		if k == key {
+			mut v := mem.atomic_load_acq_u64(v_ptr)
+			for (v & (u64(1) << 32)) == 0 {
+				v = mem.atomic_load_acq_u64(v_ptr)
+			}
+			return u32(v)
+		}
+		if k == 0 {
+			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
+				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
+				return val
+			}
+			k2 := mem.atomic_load_acq_u64(k_ptr)
+			if k2 == key {
 				mut v := mem.atomic_load_acq_u64(v_ptr)
 				for (v & (u64(1) << 32)) == 0 {
 					v = mem.atomic_load_acq_u64(v_ptr)
 				}
 				return u32(v)
 			}
-			if k == 0 {
-				if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
-					mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
-					return val
-				}
-				k2 := mem.atomic_load_acq_u64(k_ptr)
-				if k2 == key {
-					mut v := mem.atomic_load_acq_u64(v_ptr)
-					for (v & (u64(1) << 32)) == 0 {
-						v = mem.atomic_load_acq_u64(v_ptr)
-					}
-					return u32(v)
-				}
-			}
 		}
 	}
-	mut ov := c.get_or_init_overflow()
-	return ov.insert_or_get(key, val)
+	return val
 }
 
 @[noinline]
@@ -936,37 +914,18 @@ pub fn (c &FastSharedPairCache) count() u64 {
 			}
 		}
 	}
-	ov_addr := mem.atomic_load_acq_u64(&c.overflow_addr)
-	if ov_addr != 0 {
-		ov := unsafe { &mem.SharedPairMap(voidptr(ov_addr)) }
-		n += u64(ov.count())
-	}
 	return n
 }
 
+@[noalloc]
 pub fn (c &FastSharedPairCache) alloc_bytes() u64 {
 	if isnil(c.slots) {
 		return 0
 	}
-	mut bytes := (c.bucket_mask + 1) * 64
-	ov_addr := mem.atomic_load_acq_u64(&c.overflow_addr)
-	if ov_addr != 0 {
-		ov := unsafe { &mem.SharedPairMap(voidptr(ov_addr)) }
-		bytes += u64(ov.total_homes()) * 16
-	}
-	return bytes
+	return (c.bucket_mask + 1) * 64
 }
 
 pub fn (mut c FastSharedPairCache) free() {
-	ov_addr := mem.atomic_load_acq_u64(&c.overflow_addr)
-	if ov_addr != 0 {
-		mut ov := unsafe { &mem.SharedPairMap(voidptr(ov_addr)) }
-		ov.free()
-		unsafe {
-			free(ov)
-		}
-		mem.atomic_store_rel_u64(&c.overflow_addr, 0)
-	}
 	if !isnil(c.slots) {
 		mem.free_noscan(c.slots)
 		c.slots = unsafe { nil }
@@ -1039,6 +998,8 @@ pub mut:
 	shared_index_map          &mem.SharedPairMap = unsafe { nil }
 	indexed_access_map        mem.SwissMapU64[mem.TypeId]
 	shared_indexed_access     &mem.SharedPairMap = unsafe { nil }
+	indexed_access_ex_map     mem.SwissMapU64[mem.TypeId]
+	shared_indexed_access_ex  &mem.SharedHandleSet = unsafe { nil }
 	string_map_cache          mem.SwissMapU64[mem.TypeId]
 	shared_string_map         &mem.SharedPairMap = unsafe { nil }
 	substitution_map          mem.SwissMapU64[mem.TypeId]
@@ -1217,6 +1178,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			64
 		})
+		st.shared_indexed_access_ex = mem.new_shared_handle_set_with_cap(16)
 		st.shared_string_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_substitution_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
@@ -1253,7 +1215,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.fast_members_cache = new_fast_shared_pair_cache(if is_small {
 			16384
 		} else if is_med_lo {
-			65536
+			131072
 		} else if is_med {
 			262144
 		} else {
@@ -1261,9 +1223,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
-		} else if is_med_lo {
-			524288
-		} else if is_med {
+		} else if is_med_lo || is_med {
 			1048576
 		} else if size_hint <= 1_200_000 {
 			4194304
@@ -1399,7 +1359,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_resolved_sym_cache = new_fast_shared_pair_cache(if is_small {
 			32768
 		} else if is_med_lo {
-			65536
+			131072
 		} else if is_med {
 			262144
 		} else {
@@ -1409,7 +1369,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			st.shared_dts_node_types = new_fast_shared_pair_cache(if is_small {
 				32768
 			} else if is_med_lo {
-				65536
+				131072
 			} else if is_med {
 				262144
 			} else {
@@ -1425,6 +1385,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.bigint_lit_map = mem.new_swiss_map_u64[mem.TypeId](16)
 		st.index_map = mem.new_swiss_map_u64[mem.TypeId](64)
 		st.indexed_access_map = mem.new_swiss_map_u64[mem.TypeId](64)
+		st.indexed_access_ex_map = mem.new_swiss_map_u64[mem.TypeId](32)
 		st.string_map_cache = mem.new_swiss_map_u64[mem.TypeId](16)
 		st.substitution_map = mem.new_swiss_map_u64[mem.TypeId](32)
 		st.instantiated_map = mem.new_swiss_map_u64[mem.TypeId](1024)
@@ -2687,58 +2648,53 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 	if props_len > 0 {
 		p_st, p_ln = unsafe { st.props.alloc_slice_raw(props_ptr, int(props_len)) }
 	}
-	if calls_len == 0 && ctors_len == 0 && indices_len == 0 {
-		return st.members.alloc_one(ResolvedMembers{
-			props_start:       p_st
-			props_len:         p_ln
-			has_required_prop: has_req
-		})
-	}
+	mut c_st := u32(0)
+	mut c_ln := u32(0)
+	mut ct_st := u32(0)
+	mut ct_ln := u32(0)
+	mut ix_st := u32(0)
+	mut ix_ln := u32(0)
 	mut has_str_ix := false
 	mut str_ix_ty := mem.nil_type_id
 	mut str_ix_ro := false
 	mut has_num_ix := false
 	mut num_ix_ty := mem.nil_type_id
 	mut num_ix_ro := false
-	if _unlikely_(indices_len > 0) {
-		has_str_ix, str_ix_ty, str_ix_ro, has_num_ix, num_ix_ty, num_ix_ro = unsafe {
-			st.summarize_indices_for_members(indices_ptr, int(indices_len))
+	if _unlikely_(calls_len > 0 || ctors_len > 0 || indices_len > 0) {
+		if _unlikely_(indices_len > 0) {
+			has_str_ix, str_ix_ty, str_ix_ro, has_num_ix, num_ix_ty, num_ix_ro = unsafe {
+				st.summarize_indices_for_members(indices_ptr, int(indices_len))
+			}
+		}
+		unsafe {
+			if calls_len > 0 {
+				c_st, c_ln = st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
+			}
+			if ctors_len > 0 {
+				ct_st, ct_ln = st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
+			}
+			if indices_len > 0 {
+				ix_st, ix_ln = st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
+			}
 		}
 	}
-	unsafe {
-		mut c_st := u32(0)
-		mut c_ln := u32(0)
-		if calls_len > 0 {
-			c_st, c_ln = st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
-		}
-		mut ct_st := u32(0)
-		mut ct_ln := u32(0)
-		if ctors_len > 0 {
-			ct_st, ct_ln = st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
-		}
-		mut ix_st := u32(0)
-		mut ix_ln := u32(0)
-		if indices_len > 0 {
-			ix_st, ix_ln = st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
-		}
-		return st.members.alloc_one(ResolvedMembers{
-			props_start:       p_st
-			props_len:         p_ln
-			call_sigs_start:   c_st
-			call_sigs_len:     c_ln
-			ctor_sigs_start:   ct_st
-			ctor_sigs_len:     ct_ln
-			indices_start:     ix_st
-			indices_len:       ix_ln
-			has_string_index:  has_str_ix
-			string_index_ty:   str_ix_ty
-			has_number_index:  has_num_ix
-			number_index_ty:   num_ix_ty
-			string_readonly:   str_ix_ro
-			number_readonly:   num_ix_ro
-			has_required_prop: has_req
-		})
-	}
+	return st.members.alloc_one(ResolvedMembers{
+		props_start:       p_st
+		props_len:         p_ln
+		call_sigs_start:   c_st
+		call_sigs_len:     c_ln
+		ctor_sigs_start:   ct_st
+		ctor_sigs_len:     ct_ln
+		indices_start:     ix_st
+		indices_len:       ix_ln
+		has_string_index:  has_str_ix
+		string_index_ty:   str_ix_ty
+		has_number_index:  has_num_ix
+		number_index_ty:   num_ix_ty
+		string_readonly:   str_ix_ro
+		number_readonly:   num_ix_ro
+		has_required_prop: has_req
+	})
 }
 
 @[direct_array_access; noinline; unsafe]
@@ -3071,10 +3027,12 @@ pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.
 	return st.publish_single_call_sig_member_fresh(id, sig)
 }
 
+@[noalloc]
 pub fn (st &TypeStore) shared_members_cache_bytes() u64 {
 	return if !isnil(st.fast_members_cache) { st.fast_members_cache.alloc_bytes() } else { u64(0) }
 }
 
+@[noalloc]
 pub fn (st &TypeStore) fast_pair_union_cache_bytes() u64 {
 	return if !isnil(st.fast_pair_union_cache) {
 		st.fast_pair_union_cache.alloc_bytes()
@@ -3083,6 +3041,7 @@ pub fn (st &TypeStore) fast_pair_union_cache_bytes() u64 {
 	}
 }
 
+@[noalloc]
 pub fn (st &TypeStore) fast_pair_isect_cache_bytes() u64 {
 	return if !isnil(st.fast_pair_isect_cache) {
 		st.fast_pair_isect_cache.alloc_bytes()
@@ -3625,6 +3584,7 @@ pub fn (mut st TypeStore) insert_dts_node_type(file_id mem.FileId, node_id mem.N
 		u32(ty)))
 }
 
+@[noalloc]
 pub fn (st &TypeStore) shared_dts_node_types_bytes() u64 {
 	return if !isnil(st.shared_dts_node_types) {
 		st.shared_dts_node_types.alloc_bytes()
@@ -4824,7 +4784,66 @@ fn create_indexed_access_cb(raw voidptr) u32 {
 	return tid
 }
 
+fn eq_indexed_access_ex_cb(raw voidptr, id u32) bool {
+	ctx := unsafe { &StoreIndexedAccessCtx(raw) }
+	td := ctx.st.types.get_unchecked(id)
+	return td.kind == .indexed_access && td.type0 == ctx.obj && td.type1 == ctx.idx
+		&& td.scalar0 == u32(ctx.access_flags)
+}
+
+@[noinline]
+fn (mut st TypeStore) get_indexed_access_type_ex_raw(obj mem.TypeId, idx mem.TypeId, access_flags AccessFlags) mem.TypeId {
+	mut h := ((u64(obj) << 32) | u64(idx)) ^ (u64(access_flags) * u64(0x9e37_79b9_7f4a_7c15))
+	h *= u64(0xbf58_476d_1ce4_e5b9)
+	h ^= h >> 31
+	if st.shared {
+		mut ctx := StoreIndexedAccessCtx{
+			st:           unsafe { st }
+			obj:          obj
+			idx:          idx
+			access_flags: access_flags
+		}
+		return mem.TypeId(st.shared_indexed_access_ex.find_or_insert_ctx(u32(h ^ (h >> 32)),
+			voidptr(&ctx), eq_indexed_access_ex_cb, create_indexed_access_cb))
+	}
+	if existing := st.indexed_access_ex_map.get(h) {
+		td := st.types.get_unchecked(u32(existing))
+		if td.type0 == obj && td.type1 == idx && td.scalar0 == u32(access_flags) {
+			return existing
+		}
+		// Rare 64-bit hash collision: keep sound distinct TypeData
+		tid_col := mem.TypeId(st.types.alloc_one(TypeData{
+			flags:   tf_indexed_access
+			kind:    .indexed_access
+			type0:   obj
+			type1:   idx
+			scalar0: access_flags
+		}))
+		tp_bits_col := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
+		if tp_bits_col != 0 {
+			st.set_tp_var_bits(tid_col, tp_bits_col)
+		}
+		return tid_col
+	}
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
+		flags:   tf_indexed_access
+		kind:    .indexed_access
+		type0:   obj
+		type1:   idx
+		scalar0: access_flags
+	}))
+	tp_bits := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
+	if tp_bits != 0 {
+		st.set_tp_var_bits(tid, tp_bits)
+	}
+	st.indexed_access_ex_map.set(h, tid)
+	return tid
+}
+
 pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.TypeId, access_flags AccessFlags) mem.TypeId {
+	if _unlikely_(access_flags != 0) {
+		return st.get_indexed_access_type_ex_raw(obj, idx, access_flags)
+	}
 	key := (u64(obj) << 32) | u64(idx)
 	if st.shared {
 		if existing := st.shared_indexed_access.get(key) {
@@ -4834,7 +4853,7 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 			st:           unsafe { st }
 			obj:          obj
 			idx:          idx
-			access_flags: access_flags
+			access_flags: 0
 		}
 		return mem.TypeId(st.shared_indexed_access.reserve_or_get(key, voidptr(&ctx),
 			create_indexed_access_cb))
@@ -4847,7 +4866,7 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 		kind:    .indexed_access
 		type0:   obj
 		type1:   idx
-		scalar0: access_flags
+		scalar0: 0
 	}))
 	tp_bits := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
 	if tp_bits != 0 {
@@ -5393,6 +5412,9 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_indexed_access) {
 			st.shared_indexed_access.reclaim_retired()
 		}
+		if !isnil(st.shared_indexed_access_ex) {
+			st.shared_indexed_access_ex.reclaim_retired()
+		}
 		if !isnil(st.shared_string_map) {
 			st.shared_string_map.reclaim_retired()
 		}
@@ -5520,6 +5542,11 @@ pub fn (mut st TypeStore) free() {
 				st.shared_indexed_access.free()
 				free(st.shared_indexed_access)
 				st.shared_indexed_access = nil
+			}
+			if !isnil(st.shared_indexed_access_ex) {
+				st.shared_indexed_access_ex.free()
+				free(st.shared_indexed_access_ex)
+				st.shared_indexed_access_ex = nil
 			}
 			if !isnil(st.shared_string_map) {
 				st.shared_string_map.free()
@@ -5676,6 +5703,7 @@ pub fn (mut st TypeStore) free() {
 		st.bigint_lit_map.free()
 		st.index_map.free()
 		st.indexed_access_map.free()
+		st.indexed_access_ex_map.free()
 		st.string_map_cache.free()
 		st.substitution_map.free()
 		st.instantiated_map.free()
