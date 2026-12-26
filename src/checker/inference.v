@@ -4575,6 +4575,49 @@ fn (mut c Checker) object_param_prefers_literal_inference_depth(p_ty mem.TypeId,
 	if (d.flags & tf_structured_type) == 0 && d.kind != .mapped {
 		return false
 	}
+	if (d.object_flags & of_single_signature_type) != 0 {
+		return false
+	}
+	if c.store.get_members(eff) == none
+		&& ((d.kind == .type_reference && d.type0 != mem.nil_type_id
+			&& (c.store.get(d.type0).object_flags & of_alias_target) == 0)
+			|| (d.kind == .object && (d.object_flags & of_instantiated) != 0
+				&& d.type0 != mem.nil_type_id))
+		&& !c.resolving_members.contains(u64(eff))
+		&& !c.resolving_members.contains(u64(d.type0)) {
+		base_rm := c.resolve_structured_type_members(d.type0)
+		if base_rm.props_len > 64 {
+			return false
+		}
+		mut saw_fb := false
+		for i in 0 .. base_rm.props_len {
+			p0 := c.store.prop_at(base_rm.props_start + i)
+			if p0.is_method()
+				|| (c.store.get(p0.prop_type).object_flags & of_single_signature_type) != 0 {
+				continue
+			}
+			lres := c.try_get_property_of_type_lazy(eff, p0.name_atom)
+			if lres.status == .fallback {
+				saw_fb = true
+				break
+			}
+			if lres.status == .found {
+				pf := c.store.flags(lres.prop.prop_type)
+				if (pf & (tf_union | tf_intersection)) == 0
+					&& (pf & (tf_primitive | tf_literal | tf_enum_literal | tf_void | tf_undefined | tf_null | tf_never | tf_any | tf_unknown | tf_non_primitive)) != 0 {
+					continue
+				}
+				if c.param_prefers_literal_inference(lres.prop.prop_type, type_params)
+					|| c.object_param_prefers_literal_inference_depth(lres.prop.prop_type,
+						type_params, depth + 1, visited, next_vlen) {
+					return true
+				}
+			}
+		}
+		if !saw_fb {
+			return false
+		}
+	}
 	rm := c.resolve_structured_type_members(eff)
 	if rm.props_len > 64 {
 		return false
@@ -5179,11 +5222,46 @@ fn (mut c Checker) is_callable_param_type(ty mem.TypeId) bool {
 	if ty == mem.nil_type_id || (c.store.flags(ty) & (tf_object | tf_intersection | tf_union)) == 0 {
 		return false
 	}
-	if (c.store.get(ty).object_flags & of_single_signature_type) != 0 {
+	d := c.store.get(ty)
+	if (d.object_flags & of_single_signature_type) != 0 {
 		return true
 	}
 	if rm := c.store.get_members(ty) {
 		return rm.call_sigs_len > 0
+	}
+	if (d.flags & tf_intersection) != 0 {
+		for mi in 0 .. d.scalar1 {
+			if c.is_callable_param_type(c.store.type_list_at(d.scalar0 + mi)) {
+				return true
+			}
+		}
+		return false
+	}
+	if (d.flags & tf_union) != 0 {
+		if d.scalar1 == 0 {
+			return false
+		}
+		for mi in 0 .. d.scalar1 {
+			if !c.is_callable_param_type(c.store.type_list_at(d.scalar0 + mi)) {
+				return false
+			}
+		}
+		return true
+	}
+	if d.kind == .type_reference && c.is_array_type(ty) {
+		return false
+	}
+	if ((d.kind == .type_reference && d.type0 != mem.nil_type_id
+		&& (c.store.get(d.type0).object_flags & of_alias_target) == 0)
+		|| (d.kind == .object && (d.object_flags & of_instantiated) != 0
+			&& d.type0 != mem.nil_type_id))
+		&& !c.resolving_members.contains(u64(ty))
+		&& !c.resolving_members.contains(u64(d.type0)) {
+		base_rm := c.resolve_structured_type_members(d.type0)
+		return base_rm.call_sigs_len > 0
+			|| (c.function_sym_gid != nil_global_symbol_id
+				&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid
+					|| c.store.get(d.type0).symbol == c.function_sym_gid))
 	}
 	return c.get_call_signatures_of_type(ty).len > 0
 }
