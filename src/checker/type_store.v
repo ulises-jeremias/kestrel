@@ -420,16 +420,27 @@ fn fast_mix64(x u64) u64 {
 // Never grows, never locks, never tears reads, and is freed in O(1).
 pub struct FastSharedPairCache {
 mut:
-	slots &u64 = unsafe { nil }
-	mask  u64
+	slots       &u64 = unsafe { nil }
+	bucket_mask u64
 }
 
 fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
-	slots := mem.alloc_noscan_array[u64](pow2_slots * 2)
-	return &FastSharedPairCache{
-		slots: slots
-		mask:  u64(pow2_slots - 1)
+	if pow2_slots <= 0 {
+		return &FastSharedPairCache{}
 	}
+	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
+	slots := mem.alloc_noscan_array[u64](eff_slots * 2)
+	return &FastSharedPairCache{
+		slots:       slots
+		bucket_mask: u64((eff_slots >> 2) - 1)
+	}
+}
+
+@[inline]
+fn fast_pair_hash(key u64) u64 {
+	mut h := (key ^ (key >> 29)) * u64(0xbf58476d1ce4e5b9)
+	h ^= h >> 27
+	return h
 }
 
 @[inline]
@@ -437,40 +448,19 @@ fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	if isnil(c.slots) || key <= 1 {
 		return none
 	}
-	base := (fast_mix64(key) & c.mask) & ~u64(3)
-	s_ptr := unsafe { &c.slots[base * 2] }
-	k0 := stdatomic.load_u64(s_ptr)
-	if k0 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 1 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
+	b_idx := fast_pair_hash(key) & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
+	for p in 0 .. 4 {
+		k := stdatomic.load_u64(unsafe { s_ptr + p })
+		if k == key {
+			v := stdatomic.load_u64(unsafe { s_ptr + 4 + p })
+			if (v & (u64(1) << 32)) != 0 {
+				return u32(v)
+			}
+			return none
 		}
-	} else if k0 == 0 {
-		return none
-	}
-	k1 := stdatomic.load_u64(unsafe { s_ptr + 2 })
-	if k1 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 3 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
-		}
-	} else if k1 == 0 {
-		return none
-	}
-	k2 := stdatomic.load_u64(unsafe { s_ptr + 4 })
-	if k2 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 5 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
-		}
-	} else if k2 == 0 {
-		return none
-	}
-	k3 := stdatomic.load_u64(unsafe { s_ptr + 6 })
-	if k3 == key {
-		v := stdatomic.load_u64(unsafe { s_ptr + 7 })
-		if (v & (u64(1) << 32)) != 0 {
-			return u32(v)
+		if k == 0 {
+			return none
 		}
 	}
 	return none
@@ -481,11 +471,11 @@ fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	if isnil(c.slots) || key <= 1 {
 		return val
 	}
-	base := (fast_mix64(key) & c.mask) & ~u64(3)
-	s_ptr := unsafe { &c.slots[base * 2] }
+	b_idx := fast_pair_hash(key) & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
-		k_ptr := unsafe { s_ptr + p * 2 }
-		v_ptr := unsafe { k_ptr + 1 }
+		k_ptr := unsafe { s_ptr + p }
+		v_ptr := unsafe { s_ptr + 4 + p }
 		k := stdatomic.load_u64(k_ptr)
 		if k == key {
 			v := stdatomic.load_u64(v_ptr)
@@ -516,12 +506,15 @@ fn (c &FastSharedPairCache) count() u64 {
 	if isnil(c.slots) {
 		return 0
 	}
-	total := c.mask + 1
+	total_buckets := c.bucket_mask + 1
 	mut n := u64(0)
-	for i := u64(0); i < total; i++ {
-		v := stdatomic.load_u64(unsafe { &c.slots[i * 2 + 1] })
-		if (v & (u64(1) << 32)) != 0 {
-			n++
+	for b := u64(0); b < total_buckets; b++ {
+		off := b * 8
+		for p in 0 .. 4 {
+			v := stdatomic.load_u64(unsafe { &c.slots[off + 4 + u64(p)] })
+			if (v & (u64(1) << 32)) != 0 {
+				n++
+			}
 		}
 	}
 	return n
@@ -531,7 +524,7 @@ fn (c &FastSharedPairCache) alloc_bytes() u64 {
 	if isnil(c.slots) {
 		return 0
 	}
-	return (c.mask + 1) * 16
+	return (c.bucket_mask + 1) * 64
 }
 
 fn (mut c FastSharedPairCache) free() {
@@ -750,16 +743,16 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			512
 		})
 		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small {
-			8192
+			16384
 		} else if is_med {
-			32768
-		} else {
 			65536
+		} else {
+			131072
 		})
 		st.shared_pair_tr_cache = new_fast_shared_pair_cache(if is_small {
 			8192
 		} else if is_med {
-			16384
+			32768
 		} else {
 			65536
 		})
@@ -771,16 +764,16 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			512
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
-			32768
+			16384
 		} else if is_med {
-			262144
+			131072
 		} else {
 			1048576
 		})
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(if is_small {
-			16384
+			8192
 		} else if is_med {
-			131072
+			32768
 		} else {
 			524288
 		})
@@ -807,11 +800,11 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			512
 		})
 		st.fast_simple_mapper = new_fast_shared_pair_cache(if is_small {
-			4096
+			8192
 		} else if is_med {
-			16384
-		} else {
 			65536
+		} else {
+			262144
 		})
 		st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(if is_small {
 			16
@@ -829,11 +822,11 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.shared_array_mapper = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
 		st.fast_array_mapper = new_fast_shared_pair_cache(if is_small {
-			4096
+			8192
 		} else if is_med {
-			16384
+			131072
 		} else {
-			32768
+			262144
 		})
 		st.shared_alias_inst_set = mem.new_shared_handle_set(if is_small {
 			16
@@ -854,11 +847,11 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_sig_pred_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_sig_mat_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_resolved_sym_cache = new_fast_shared_pair_cache(if is_small {
-			16384
+			32768
 		} else if is_med {
-			65536
+			262144
 		} else {
-			131072
+			524288
 		})
 	} else {
 		st.resolved_sym_cache = mem.new_flat_map_u64[u32](1024)
@@ -1747,7 +1740,7 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 		return false
 	}
 	if props_len == 1 && calls_len == 0 && ctors_len == 0 && indices_len == 0 {
-		a := st.props.get(rm.props_start)
+		a := st.props.get_unchecked(rm.props_start)
 		b := unsafe { &props_ptr[0] }
 		return a.name_atom == b.name_atom && a.prop_type == b.prop_type
 			&& a.decl_file_and_flags == b.decl_file_and_flags && a.symbol == b.symbol
@@ -1756,13 +1749,25 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 	if props_len > 0 {
 		p_view := st.props.view_ptr(rm.props_start, props_len)
 		if !isnil(p_view) {
-			for i in 0 .. int(props_len) {
-				a := unsafe { &p_view[i] }
-				b := unsafe { &props_ptr[i] }
-				if a.name_atom != b.name_atom || a.prop_type != b.prop_type
-					|| a.decl_file_and_flags != b.decl_file_and_flags || a.symbol != b.symbol
-					|| a.aux_id != b.aux_id {
+			if props_len <= 8 {
+				mut diff := u32(0)
+				for i in 0 .. int(props_len) {
+					a := unsafe { &p_view[i] }
+					b := unsafe { &props_ptr[i] }
+					diff |= (a.name_atom ^ b.name_atom) | (a.prop_type ^ b.prop_type) | (a.decl_file_and_flags ^ b.decl_file_and_flags) | (a.symbol ^ b.symbol) | (a.aux_id ^ b.aux_id)
+				}
+				if diff != 0 {
 					return false
+				}
+			} else {
+				for i in 0 .. int(props_len) {
+					a := unsafe { &p_view[i] }
+					b := unsafe { &props_ptr[i] }
+					if a.name_atom != b.name_atom || a.prop_type != b.prop_type
+						|| a.decl_file_and_flags != b.decl_file_and_flags || a.symbol != b.symbol
+						|| a.aux_id != b.aux_id {
+						return false
+					}
 				}
 			}
 		} else {
@@ -2954,8 +2959,8 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreMapperCtx(raw) }
 	mut p_st := u32(0)
 	mut p_ln := u32(0)
-	if ctx.n <= 8 {
-		mut buf := [8]MapperPair{}
+	if ctx.n <= 16 {
+		mut buf := [16]MapperPair{}
 		for i in 0 .. ctx.n {
 			buf[i] = MapperPair{
 				source: ctx.sources[i]

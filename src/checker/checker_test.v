@@ -1007,3 +1007,80 @@ void ok_suppressed;
 	assert !isnil(vp) && unsafe { vp[9] } == 20
 	slab.free()
 }
+
+fn test_wave30_fast_pair_cache_and_cycle_members() {
+	mut nil_cache := new_fast_shared_pair_cache(0)
+	assert nil_cache.get(42) == none
+	assert nil_cache.insert_or_get(42, 99) == 99
+	assert nil_cache.count() == 0 && nil_cache.alloc_bytes() == 0
+	nil_cache.free()
+	unsafe {
+		free(nil_cache)
+	}
+
+	mut fc := new_fast_shared_pair_cache(64)
+	assert fc.alloc_bytes() == 64 * 16
+	for k in u64(2) .. u64(40) {
+		assert fc.insert_or_get(k, u32(k + 100)) == u32(k + 100)
+	}
+	assert fc.count() > 0
+	for k in u64(2) .. u64(40) {
+		if v := fc.get(k) {
+			assert v == u32(k + 100)
+		}
+	}
+	assert fc.get(999999) == none
+	fc.free()
+	unsafe {
+		free(fc)
+	}
+
+	mut atoms := mem.new_atom_table()
+	mut st := new_type_store(true, atoms)
+	mut p4 := []PropertyInfo{cap: 4}
+	for i in 0 .. 4 {
+		p4 << st.make_prop(atoms.intern('k${i}'), nil_global_symbol_id, st.string_type,
+			mem.nil_type_id, 0, mem.FileId(1), mem.NodeId(u32(i + 1)))
+	}
+	t1 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t2 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm1 := st.publish_members(t1, p4, []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{})
+	rm2 := st.publish_members(t2, p4, []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{})
+	assert rm1.props_start == rm2.props_start && rm1.props_len == 4
+
+	mut p4_diff := p4.clone()
+	p4_diff[3] = st.make_prop(atoms.intern('k3'), nil_global_symbol_id, st.number_type,
+		mem.nil_type_id, 0, mem.FileId(1), mem.NodeId(4))
+	t3 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm3 := st.publish_members(t3, p4_diff, []mem.SignatureId{}, []mem.SignatureId{},
+		[]IndexInfo{})
+	assert rm3.props_start != rm1.props_start
+
+	mut p12 := []PropertyInfo{cap: 12}
+	for i in 0 .. 12 {
+		p12 << st.make_prop(atoms.intern('m${i}'), nil_global_symbol_id, st.boolean_type,
+			mem.nil_type_id, 0, mem.FileId(1), mem.NodeId(u32(i + 10)))
+	}
+	t4 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	t5 := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm4 := st.publish_members(t4, p12, []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{})
+	rm5 := st.publish_members(t5, p12, []mem.SignatureId{}, []mem.SignatureId{}, []IndexInfo{})
+	assert rm4.props_start == rm5.props_start && rm4.props_len == 12
+	st.free()
+	atoms.free()
+}

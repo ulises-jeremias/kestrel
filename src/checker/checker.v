@@ -573,7 +573,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
-		rels[0].init_l1(4096)
+		rels[0].init_l1(8192)
 		rels[1].init_l1(512)
 		rels[2].init_l1(512)
 		rels[3].init_l1(512)
