@@ -331,6 +331,7 @@ pub mut:
 	flow_reach_bloom           []u64
 	flow_node_opaque           []u8
 	flow_reach_opaque          []u8
+	flow_start_jump            []u32
 	rel_scratch_pool           [16]RelationState
 	rel_scratch_used           int
 	inf_ctx_pool               [16]InferenceContext
@@ -802,6 +803,7 @@ pub fn (mut c Checker) free() {
 		c.flow_reach_bloom.free()
 		c.flow_node_opaque.free()
 		c.flow_reach_opaque.free()
+		c.flow_start_jump.free()
 		if !isnil(c.inst_l1) {
 			mem.free_noscan(c.inst_l1)
 			c.inst_l1 = unsafe { nil }
