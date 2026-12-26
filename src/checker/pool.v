@@ -182,8 +182,16 @@ fn run_single_threaded_check_with_options(env &ProgramEnv, pool_opts CheckerPool
 	stats := collect_checker_stats(env, c.store, c.relations, elapsed, u64(env.files.len),
 		0, 0)
 
-	c.store.free()
+	st_ptr := c.store
 	c.free()
+	$if !gcboehm ? {
+		unsafe {
+			if !isnil(st_ptr) {
+				free(st_ptr)
+			}
+			free(c)
+		}
+	}
 
 	return CheckResult{
 		diagnostics: all_diags
