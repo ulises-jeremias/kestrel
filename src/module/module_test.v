@@ -1656,3 +1656,35 @@ fn test_wave39_subpath_package_id_and_trace_fields() {
 	assert rel_traces.any(it.code == 6101 && it.format().contains("'types'"))
 	res.clear_caches()
 }
+
+fn test_wave40_cached_lookup_trace_and_types_versions_trace() {
+	mut ov := make_test_vfs('/w40tr')
+	ov.set_overlay('/w40tr/proj/file.tsx', 'export {};', 1)
+	ov.set_overlay('/w40tr/proj/node_modules/ext/package.json', '{"name":"ext","version":"1.0.0","types":"index","typesVersions":{">=3.1.0-0":{"*":["ts3.1/*"]}}}',
+		1)
+	ov.set_overlay('/w40tr/proj/node_modules/ext/ts3.1/index.d.ts', 'export const x = 1;',
+		1)
+
+	// Step 1: non-trace implied mode primes package_json_cache (check_dir_exists=false)
+	mut non_trace_res := new_module_resolver(ov, '/w40tr/proj', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+	})
+	_ = non_trace_res.get_default_resolution_mode_for_file('/w40tr/proj/file.tsx')
+
+	// Step 2: trace resolver sharing package_json_cache should report cached negative lookup (6240)
+	// and typesVersions 6208 without duplicate 6091
+	mut tr_res := new_module_resolver_with_options(ov, '/w40tr/proj', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+		trace_resolution:  .ts_true
+	}, '', '', []string{}, non_trace_res.package_json_cache)
+
+	r_ext, ext_traces := tr_res.resolve_module_name('ext', '/w40tr/proj/file.tsx', .commonjs,
+		none)
+	assert r_ext.resolved_file_name == '/w40tr/proj/node_modules/ext/ts3.1/index.d.ts'
+	assert ext_traces.any(it.code == 6240 && it.format().contains('does not exist according to earlier cached lookups'))
+	assert ext_traces.any(it.code == 6208 && it.format().contains('matching compiler version') == false && it.format().contains('matches compiler version'))
+	assert !ext_traces.any(it.code == 6091)
+	tr_res.clear_caches()
+}

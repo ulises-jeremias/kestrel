@@ -2604,6 +2604,9 @@ fn (mut s ResolutionState) try_load_module_using_paths_if_eligible() ?InternalRe
 	if paths.len() == 0 || fs.path_is_relative(s.name) {
 		return none
 	}
+	if _unlikely_(s.trace_enabled) {
+		s.trace(6091, s.name)
+	}
 	base_dir := s.compiler_options.get_paths_base_path(s.resolver.current_directory)
 	pp := s.resolver.get_parsed_patterns_for_paths(&s.resolver.compiler_options)
 	if s.compiler_options.paths_base_path == s.resolver.compiler_options.paths_base_path
@@ -2623,9 +2626,6 @@ fn (mut s ResolutionState) try_load_module_using_paths_if_eligible() ?InternalRe
 type PathLoader = fn (mut st ResolutionState, exts int, cand string) ?InternalResolved
 
 fn (mut s ResolutionState) try_load_module_using_paths(exts int, module_name string, containing_dir string, paths OrderedPaths, pp ParsedPatterns, loader PathLoader) ?InternalResolved {
-	if _unlikely_(s.trace_enabled) {
-		s.trace(6091, module_name)
-	}
 	matched := match_pattern_or_exact_val(pp, module_name)
 	if !matched.is_valid() {
 		return none
@@ -4270,6 +4270,9 @@ fn (mut s ResolutionState) load_node_module_from_directory_worker_checked(exts i
 			}
 			fs.get_relative_path_from_directory(cand, idx, fs.ComparePathsOptions{})
 		}
+		if _unlikely_(s.trace_enabled) && vp.version != '' {
+			s.trace(6208, vp.version, ts_version_string, mod_name)
+		}
 		pp := try_parse_patterns_val(vp.paths)
 		if res := s.try_load_module_using_paths(exts, mod_name, cand, vp.paths, pp,
 			fn [package_file, is_cjs_pkg] (mut st ResolutionState, ex int, c string) ?InternalResolved {
@@ -4463,6 +4466,17 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 					dir_missing: existing.dir_state == 1
 				}
 			}
+			dir_ok := s.cached_dir_exists(pkg_dir)
+			if _unlikely_(s.trace_enabled) && dir_ok {
+				tmp_pj := append_path_segment(pkg_dir, 'package.json')
+				s.trace(6240, tmp_pj)
+				unsafe {
+					tmp_pj.free()
+				}
+			}
+			return PkgJsonLookup{
+				dir_missing: !dir_ok
+			}
 		}
 	}
 	skip_path_cache := is_clean_dir
@@ -4505,6 +4519,13 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 				return PkgJsonLookup{
 					dir_missing: existing.dir_state == 1
 				}
+			}
+			dir_ok := s.cached_dir_exists(pkg_dir)
+			if _unlikely_(s.trace_enabled) && dir_ok {
+				s.trace(6240, lookup_pj)
+			}
+			return PkgJsonLookup{
+				dir_missing: !dir_ok
 			}
 		}
 	}
