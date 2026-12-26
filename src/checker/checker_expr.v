@@ -4316,9 +4316,15 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 				if inst_a != ty && inst_a != mem.nil_type_id {
 					rm_a := c.resolve_structured_type_members(inst_a)
 					c.resolving_members.delete(u64(ty))
-					if c.store.get_members(inst_a) != none && c.rules.limit_seq == limit0
+					if c.rules.limit_seq == limit0 && c.rules.cycle_seq == cycle0
 						&& c.def_cycle_seq == dseq0 {
-						return c.store.alias_members(ty, c.store.get_members_id(inst_a))
+						if c.store.get_members(inst_a) != none {
+							return c.store.alias_members(ty, c.store.get_members_id(inst_a))
+						}
+						if rm_a.props_len == 0 && rm_a.call_sigs_len == 0 && rm_a.ctor_sigs_len == 0
+							&& rm_a.indices_len == 0 && c.resolving_members.count() == 0 {
+							return c.store.alias_members(ty, c.store.empty_members_id)
+						}
 					}
 					return rm_a
 				}
@@ -5034,10 +5040,17 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 				return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
 			}
 			if d.type2 != mem.nil_type_id && d.type3 != mem.nil_type_id {
+				limit0 := c.rules.limit_seq
+				cycle0 := c.rules.cycle_seq
+				dseq0 := c.def_cycle_seq
 				c.resolving_members.set(u64(ty), 1)
 				upper := c.get_union_type_2(d.type2, d.type3)
 				rm := c.resolve_structured_type_members(upper)
 				c.resolving_members.delete(u64(ty))
+				if c.store.get_members(upper) != none && c.rules.limit_seq == limit0
+					&& c.rules.cycle_seq == cycle0 && c.def_cycle_seq == dseq0 {
+					return c.store.alias_members(ty, c.store.get_members_id(upper))
+				}
 				return rm
 			}
 			return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
@@ -8274,7 +8287,11 @@ fn (mut c Checker) get_or_create_lazy_members_id(ty mem.TypeId, target mem.TypeI
 	if mapper == nil_mapper_id {
 		return 0
 	}
-	slots_st := c.store.lazy_prop_types.alloc_zeroed(int(t_rm.props_len))
+	slots_st := if t_rm.props_len > 0 {
+		c.store.lazy_prop_types.alloc_zeroed(int(t_rm.props_len))
+	} else {
+		u32(0)
+	}
 	lid := c.store.lazy_members.alloc_one(LazyMembers{
 		target_rm_id: target_rm_id
 		mapper:       mapper
@@ -8387,7 +8404,9 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 		}
 	}
 	d := c.store.get(ty)
-	if (d.flags & tf_object) == 0 || d.kind !in [.interface, .type_reference]
+	is_inst_obj := d.kind == .object && (d.object_flags & of_instantiated) != 0
+		&& d.type0 != mem.nil_type_id && d.scalar0 != 0
+	if (d.flags & tf_object) == 0 || (d.kind !in [.interface, .type_reference] && !is_inst_obj)
 		|| (d.object_flags & of_alias_target) != 0 {
 		return LazyPropResult{
 			status: .fallback
@@ -8459,7 +8478,8 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 				}
 			}
 			c.resolving_lazy_props.delete(cache_key)
-			if t_rm.indices_len > 0 {
+			if t_rm.indices_len > 0
+				|| ((t_rm.call_sigs_len > 0 || t_rm.ctor_sigs_len > 0) && c.is_fn_prop_atom(atom)) {
 				return LazyPropResult{
 					status: .fallback
 				}
