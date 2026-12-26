@@ -1274,7 +1274,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		prog.resolver.clear_caches()
 	}
 	if owns_dir_cache && !prog.options.list_files_only.is_true()
-		&& (!prog.options.no_check.is_true() || prog.cached_no_check_allocs > 0)
+		&& (!prog.options.no_check.is_true() || !prog.options.no_emit.is_true())
 		&& prog.files.len >= 1500 {
 		purge_allocator_pages()
 	}
@@ -3981,7 +3981,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		p.stats.subtype_cache_size = check_res.stats.subtype_cache_size
 		p.stats.strict_subtype_cache_size = check_res.stats.strict_subtype_cache_size
 		p.stats.check_time_ns = chk_ns
-	} else if p.files.len >= 1500 && isnil(p.file_cache) {
+	} else if p.files.len >= 1500 && isnil(p.file_cache) && !no_emit_only {
 		if !isnil(p.resolver) {
 			p.resolver.clear_caches()
 		}

@@ -1526,3 +1526,70 @@ fn test_wave33_worker_pool_dfs_edge_integrity_vs_single_threaded() {
 	prog_mt.free()
 	prog_st.free()
 }
+
+fn test_osfs_read_file_32k_boundary_and_bom() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_osfs_read_32k_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	osfs := fs.new_os_fs()
+	sizes := [0, 1, 4095, 4096, 4097, 32767, 32768, 32769, 80000]
+	for sz in sizes {
+		p := os.join_path(tmp, 'f_${sz}.txt')
+		payload := 'a'.repeat(sz)
+		os.write_file(p, payload) or { panic(err) }
+		got := osfs.read_file(p) or { panic('failed to read ${p}') }
+		assert got.len == sz
+		assert got == payload
+	}
+	bom_p := os.join_path(tmp, 'bom_32k.txt')
+	bom_body := 'b'.repeat(32770)
+	mut bom_bytes := [u8(0xEF), 0xBB, 0xBF]
+	bom_bytes << bom_body.bytes()
+	os.write_file_array(bom_p, bom_bytes) or { panic(err) }
+	got_bom := osfs.read_file(bom_p) or { panic('failed to read bom file') }
+	assert got_bom == bom_body
+	assert osfs.read_file(tmp) == none
+	assert osfs.read_file(os.join_path(tmp, 'does_not_exist.ts')) == none
+}
+
+fn test_osfs_get_accessible_entries_large_getdents64_and_symlinks() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_osfs_getdents_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mut osfs := fs.new_os_fs()
+	for i in 0 .. 450 {
+		p := os.join_path(tmp, 'entry_with_long_name_for_getdents_wrap_${i:04}.ts')
+		os.write_file(p, 'export const v${i} = ${i};\n') or { panic(err) }
+	}
+	for d in 0 .. 3 {
+		sub := os.join_path(tmp, 'subdir_${d}')
+		os.mkdir_all(sub) or { panic(err) }
+	}
+	target_f := os.join_path(tmp, 'entry_with_long_name_for_getdents_wrap_0000.ts')
+	target_d := os.join_path(tmp, 'subdir_0')
+	os.symlink(target_f, os.join_path(tmp, 'sym_file.ts')) or { panic(err) }
+	os.symlink(target_d, os.join_path(tmp, 'sym_dir')) or { panic(err) }
+
+	entries := osfs.get_accessible_entries(tmp)
+	assert entries.files.len == 451
+	assert entries.directories.len == 4
+	assert entries.symlinks.len == 2
+	assert 'sym_file.ts' in entries.files
+	assert 'sym_dir' in entries.directories
+	assert 'entry_with_long_name_for_getdents_wrap_0449.ts' in entries.files
+	assert 'subdir_2' in entries.directories
+
+	empty_sub := os.join_path(tmp, 'subdir_1')
+	empty_entries := osfs.get_accessible_entries(empty_sub)
+	assert empty_entries.files.len == 0
+	assert empty_entries.directories.len == 0
+	assert empty_entries.symlinks.len == 0
+
+	missing_entries := osfs.get_accessible_entries(os.join_path(tmp, 'missing_dir'))
+	assert missing_entries.files.len == 0
+	assert missing_entries.directories.len == 0
+}

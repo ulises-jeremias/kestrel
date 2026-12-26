@@ -548,7 +548,7 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
 	mut best_idx := -1
-	mut best_rem := 1
+	mut best_rem := 3
 	for i in 0 .. t.slots.len {
 		mut s := t.slots[i]
 		s.mu.lock()
@@ -569,7 +569,7 @@ pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
 	best.mu.lock()
 	if best.file_idx >= 0 && !best.closing && best.total_stmts > 0 {
 		cur := int(stdatomic.load_u64(&best.next_stmt))
-		if best.total_stmts - cur >= 2 {
+		if best.total_stmts - cur >= 4 {
 			fidx := best.file_idx
 			stmts := best.stmts
 			best.active_helpers++
