@@ -605,7 +605,7 @@ fn (s &Scanner) char_size_at(pos int) (u32, int) {
 pub fn (mut s Scanner) scan() ast.SyntaxKind {
 	s.state.full_start_pos = s.state.pos
 	s.state.token_flags = ast.tok_none
-	if s.state.token_value.len != 0 {
+	if _unlikely_(s.state.token_value.len != 0) {
 		s.state.token_value = ''
 	}
 	s.state.token_atom = mem.empty_atom_id
@@ -1183,55 +1183,16 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		if _likely_(m0 != 0) {
 			i += bits.trailing_zeros_16(m0)
 		} else {
-			i += 16
-			mut found_end := false
-			for i + 16 <= end {
-				v := mem.load_u8x16(s.buf, i)
-				lv := v.or(s20)
-				alpha := (lv + s_a_bias).to_i8x16().lt(s_a_lim)
-				digit := (v + s_d_bias).to_i8x16().lt(s_d_lim)
-				extra := v.eq(sus).or(v.eq(sdol))
-				m := alpha.or(digit).or(extra).not().bitmask()
-				if m != 0 {
-					i += bits.trailing_zeros_16(m)
-					found_end = true
-					break
-				}
-				i += 16
-			}
-			if !found_end {
-				for i < end && ident_part_ascii[s.buf[i]] != 0 {
-					i++
-				}
-			}
-		}
-	} else if i + 8 <= end {
-		bad := swar_non_ident_mask(mem.load_u64_le(s.buf, i))
-		if _likely_(bad != 0) {
-			i += bits.trailing_zeros_64(bad) >> 3
-		} else {
-			i = mem.scan_ascii_ident_simd(s.buf, i + 8, end)
+			return s.scan_ascii_identifier_tail(start, i + 16)
 		}
 	} else {
-		for i < end && ident_part_ascii[s.buf[i]] != 0 {
-			i++
-		}
+		return s.scan_ascii_identifier_tail(start, i)
 	}
-	if i < end {
-		nb := s.buf[i]
-		if nb == `\\` {
-			return s.scan_identifier_with_escape_from(start, i)
-		}
-		if !s.is_ascii_src && nb >= 0x80 {
-			cp, sz := diag.decode_utf8_at(s.text, i)
-			if sz > 0 && is_identifier_part(cp, s.language_variant) {
-				return s.scan_unicode_identifier(start, i + sz)
-			}
-		}
+	if _unlikely_(i < end && (s.buf[i] == `\\` || (!s.is_ascii_src && s.buf[i] >= 0x80))) {
+		return s.scan_ascii_identifier_escape_or_utf8(start, i)
 	}
 	s.state.pos = i
 	len := i - start
-	mut a := s.atoms
 	if _likely_(len <= 16 && s.name_cache.short.len == mem.name_cache_short_slots) {
 		mut lo := u64(0)
 		mut hi := u64(0)
@@ -1263,28 +1224,143 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 			s.state.token_atom = alt.atom
 			return kind
 		}
-		ptr := unsafe { &u8(s.buf.data) + start }
-		atom := a.intern_ptr(ptr, len)
-		kind_u16 := if len == 1 || len > 11 {
-			u16(ast.SyntaxKind.identifier)
-		} else {
-			u16(lookup_keyword_bytes(s.buf[start..i]))
-		}
-		if slot.atom != mem.empty_atom_id {
-			s.name_cache.short[idx ^ 1] = slot
-		}
-		s.name_cache.short[idx] = mem.ShortNameSlot{
-			lo:   lo
-			hi:   hi
-			atom: atom
-			kind: kind_u16
-			len:  u8(len)
-		}
-		kind := unsafe { ast.SyntaxKind(kind_u16) }
-		s.state.token = kind
-		s.state.token_atom = atom
-		return kind
+		return s.finish_ascii_identifier_short_miss(start, len, lo, hi, idx)
 	}
+	return s.finish_ascii_identifier_long(start, len)
+}
+
+@[direct_array_access; noinline]
+fn (mut s Scanner) scan_ascii_identifier_escape_or_utf8(start int, i int) ast.SyntaxKind {
+	nb := s.buf[i]
+	if nb == `\\` {
+		return s.scan_identifier_with_escape_from(start, i)
+	}
+	cp, sz := diag.decode_utf8_at(s.text, i)
+	if sz > 0 && is_identifier_part(cp, s.language_variant) {
+		return s.scan_unicode_identifier(start, i + sz)
+	}
+	s.state.pos = i
+	return s.finish_ascii_identifier_any(start, i - start)
+}
+
+@[direct_array_access; ignore_overflow; noinline]
+fn (mut s Scanner) scan_ascii_identifier_tail(start int, i_in int) ast.SyntaxKind {
+	mut i := i_in
+	end := s.end
+	if i + 16 <= end {
+		s20 := mem.splat_u8x16_fast(0x20)
+		s_a_bias := mem.splat_u8x16_fast(u8(0x80) - `a`)
+		s_d_bias := mem.splat_u8x16_fast(u8(0x80) - `0`)
+		s_a_lim := mem.splat_i8x16_fast(i8(-128 + 26))
+		s_d_lim := mem.splat_i8x16_fast(i8(-128 + 10))
+		sus := mem.splat_u8x16_fast(`_`)
+		sdol := mem.splat_u8x16_fast(`$`)
+		mut found_end := false
+		for i + 16 <= end {
+			v := mem.load_u8x16(s.buf, i)
+			lv := v.or(s20)
+			alpha := (lv + s_a_bias).to_i8x16().lt(s_a_lim)
+			digit := (v + s_d_bias).to_i8x16().lt(s_d_lim)
+			extra := v.eq(sus).or(v.eq(sdol))
+			m := alpha.or(digit).or(extra).not().bitmask()
+			if m != 0 {
+				i += bits.trailing_zeros_16(m)
+				found_end = true
+				break
+			}
+			i += 16
+		}
+		if !found_end {
+			for i < end && ident_part_ascii[s.buf[i]] != 0 {
+				i++
+			}
+		}
+	} else if i + 8 <= end {
+		bad := swar_non_ident_mask(mem.load_u64_le(s.buf, i))
+		if _likely_(bad != 0) {
+			i += bits.trailing_zeros_64(bad) >> 3
+		} else {
+			i = mem.scan_ascii_ident_simd(s.buf, i + 8, end)
+		}
+	} else {
+		for i < end && ident_part_ascii[s.buf[i]] != 0 {
+			i++
+		}
+	}
+	if i < end && (s.buf[i] == `\\` || (!s.is_ascii_src && s.buf[i] >= 0x80)) {
+		return s.scan_ascii_identifier_escape_or_utf8(start, i)
+	}
+	s.state.pos = i
+	return s.finish_ascii_identifier_any(start, i - start)
+}
+
+@[direct_array_access; ignore_overflow; noinline]
+fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64, hi u64, idx int) ast.SyntaxKind {
+	mut a := s.atoms
+	ptr := unsafe { &u8(s.buf.data) + start }
+	atom := a.intern_ptr(ptr, len)
+	kind_u16 := if len == 1 || len > 11 {
+		u16(ast.SyntaxKind.identifier)
+	} else {
+		u16(lookup_keyword_bytes(s.buf[start..start + len]))
+	}
+	slot := s.name_cache.short[idx]
+	if slot.atom != mem.empty_atom_id {
+		s.name_cache.short[idx ^ 1] = slot
+	}
+	s.name_cache.short[idx] = mem.ShortNameSlot{
+		lo:   lo
+		hi:   hi
+		atom: atom
+		kind: kind_u16
+		len:  u8(len)
+	}
+	kind := unsafe { ast.SyntaxKind(kind_u16) }
+	s.state.token = kind
+	s.state.token_atom = atom
+	return kind
+}
+
+@[direct_array_access; ignore_overflow; noinline]
+fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKind {
+	if _likely_(len <= 16 && s.name_cache.short.len == mem.name_cache_short_slots) {
+		mut lo := u64(0)
+		mut hi := u64(0)
+		if len <= 8 && start + 8 <= s.buf.len {
+			lo = mem.load_u64_le(s.buf, start)
+			if len < 8 {
+				lo &= (u64(1) << (u64(len) * 8)) - 1
+			}
+		} else {
+			lo, hi = mem.load_short_words(s.buf, start, len)
+		}
+		idx := int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
+		slot := s.name_cache.short[idx]
+		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
+			&& slot.atom != mem.empty_atom_id) {
+			kind := unsafe { ast.SyntaxKind(slot.kind) }
+			s.state.token = kind
+			s.state.token_atom = slot.atom
+			return kind
+		}
+		alt := s.name_cache.short[idx ^ 1]
+		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
+			&& alt.atom != mem.empty_atom_id {
+			s.name_cache.short[idx ^ 1] = slot
+			s.name_cache.short[idx] = alt
+			kind := unsafe { ast.SyntaxKind(alt.kind) }
+			s.state.token = kind
+			s.state.token_atom = alt.atom
+			return kind
+		}
+		return s.finish_ascii_identifier_short_miss(start, len, lo, hi, idx)
+	}
+	return s.finish_ascii_identifier_long(start, len)
+}
+
+@[direct_array_access; ignore_overflow; noinline]
+fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKind {
+	mut a := s.atoms
 	if len <= 32 && s.name_cache.long.len == mem.name_cache_long_slots {
 		w0, w1, w2, w3 := mem.load_long_words(s.buf, start, len)
 		mixed0 := w0 ^ ((w2 << 32) | (w2 >> 32))

@@ -79,6 +79,7 @@ pub mut:
 	has_enum_declaration      bool
 	export_statements         int
 	has_arguments_identifier  bool
+	arguments_atom            mem.AtomId = mem.empty_atom_id
 	not_parenthesized_arrow   PosSet
 	not_type_arguments        PosSet
 	list_scratch              []mem.NodeId
@@ -349,6 +350,8 @@ pub fn parse_source_file_into_with_cache(mut out ast.SourceFileData, opts ast.So
 	est_scratch := if source_text.len > 4096 { 64 } else { 32 }
 	ast.init_ast_tree_sized_into(mut out.tree, est_words, est_lists, est_list_nodes,
 		est_texts, eff_atoms)
+	mut eff_atoms_mut := unsafe { eff_atoms }
+	arg_atom := eff_atoms_mut.get('arguments') or { mem.empty_atom_id }
 	mut p := Parser{
 		tree:             unsafe { &out.tree }
 		factory:          ast.new_node_factory(unsafe { &out.tree }, true)
@@ -357,6 +360,7 @@ pub fn parse_source_file_into_with_cache(mut out ast.SourceFileData, opts ast.So
 		script_kind:      script_kind
 		language_variant: variant
 		jsdoc_cache:      ast.empty_jsdoc_cache
+		arguments_atom:   arg_atom
 		list_scratch:     mem.make_unmanaged_array_raw[mem.NodeId](est_scratch, 0)
 		cancel_token:     unsafe { cancel }
 	}
@@ -797,7 +801,14 @@ fn (mut p Parser) parse_token_node() mem.NodeId {
 	pos := p.node_pos()
 	k := p.token
 	p.next_token()
-	return p.finish_node(p.factory.new_token(k, pos, pos, ast.nf_none), pos)
+	end := i32(p.sc.token_full_start())
+	eff_end := if end < pos { pos } else { end }
+	mut flags := p.context_flags & ast.nf_context_flags
+	if _unlikely_(p.has_parse_error) {
+		flags |= ast.nf_this_node_has_error
+		p.has_parse_error = false
+	}
+	return p.factory.new_token(k, pos, eff_end, flags)
 }
 
 fn (mut p Parser) create_missing_node(kind ast.SyntaxKind, report_at_current bool, code u32, args ...string) mem.NodeId {
@@ -882,18 +893,25 @@ fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 			atom = p.tree.intern_atom(ast.token_to_string(p.token))
 		}
 		p.identifier_count++
-		if _unlikely_(p.sc.token_equals('arguments')) {
+		if _unlikely_(atom == p.arguments_atom) {
+			p.has_arguments_identifier = true
+		} else if _unlikely_(p.arguments_atom == mem.empty_atom_id
+			&& p.sc.token_equals('arguments')) {
 			p.has_arguments_identifier = true
 		}
 		has_ext := p.sc.has_extended_unicode_escape()
 		p.next_token()
-		flags := if _unlikely_(has_ext) {
-			ast.nf_identifier_has_extended_unicode_escape
-		} else {
-			ast.nf_none
+		end := i32(p.sc.token_full_start())
+		eff_end := if end < pos { pos } else { end }
+		mut flags := p.context_flags & ast.nf_context_flags
+		if _unlikely_(has_ext) {
+			flags |= ast.nf_identifier_has_extended_unicode_escape
 		}
-		id := p.factory.new_identifier(atom, pos, pos, flags)
-		return p.finish_node(id, pos)
+		if _unlikely_(p.has_parse_error) {
+			flags |= ast.nf_this_node_has_error
+			p.has_parse_error = false
+		}
+		return p.factory.new_identifier(atom, pos, eff_end, flags)
 	}
 	return p.parse_missing_identifier(code, pos)
 }
@@ -913,8 +931,14 @@ fn (mut p Parser) parse_identifier_name() mem.NodeId {
 		}
 		p.identifier_count++
 		p.next_token()
-		id := p.factory.new_identifier(atom, pos, pos, ast.nf_none)
-		return p.finish_node(id, pos)
+		end := i32(p.sc.token_full_start())
+		eff_end := if end < pos { pos } else { end }
+		mut flags := p.context_flags & ast.nf_context_flags
+		if _unlikely_(p.has_parse_error) {
+			flags |= ast.nf_this_node_has_error
+			p.has_parse_error = false
+		}
+		return p.factory.new_identifier(atom, pos, eff_end, flags)
 	}
 	return p.parse_missing_identifier(1003, pos)
 }
