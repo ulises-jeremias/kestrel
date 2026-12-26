@@ -3,6 +3,8 @@ module mem
 import math.bits
 import simd
 
+fn C.__builtin_prefetch(addr voidptr, rw int, locality int)
+
 const empty_key_u32 = u32(0xffff_ffff)
 const tombstone_key_u32 = u32(0xffff_fffe)
 
@@ -534,22 +536,21 @@ pub fn (m &FlatMap[V]) get(key u32) ?V {
 	h := hash_u32(key)
 	h2 := u8(h & 0x7f)
 	splat_h2 := splat_u8x16_fast(h2)
-	splat_empty := splat_u8x16_fast(swiss_empty)
 	pos := (h >> 7) & m.mask
 	grp := load_u8x16(m.ctrl, int(pos))
 	eq_mask := grp.eq(splat_h2).bitmask()
-	if eq_mask != 0 {
+	if _likely_(eq_mask != 0) {
 		bit := bits.trailing_zeros_16(eq_mask)
 		idx := (pos + u32(bit)) & m.mask
 		if _likely_(m.keys[idx] == key) {
 			return m.vals[idx]
 		}
-		if (eq_mask & (eq_mask - 1)) == 0 && grp.eq(splat_empty).bitmask() != 0 {
+		if (eq_mask & (eq_mask - 1)) == 0 && grp.eq(splat_u8x16_fast(swiss_empty)).bitmask() != 0 {
 			return none
 		}
 		return m.get_slow(h, key)
 	}
-	if _likely_(grp.eq(splat_empty).bitmask() != 0) {
+	if _likely_(grp.eq(splat_u8x16_fast(swiss_empty)).bitmask() != 0) {
 		return none
 	}
 	return m.get_slow(h, key)
@@ -1142,7 +1143,6 @@ pub fn (mut m SwissMapU64[V]) set(key u64, val V) {
 	h := hash_u64(key)
 	h2 := u8(h & 0x7f)
 	splat_h2 := splat_u8x16_fast(h2)
-	splat_empty := splat_u8x16_fast(swiss_empty)
 	mut pos := (h >> 7) & m.mask
 	mut step := u64(0)
 	mut first_avail := i64(-1)
@@ -1176,7 +1176,7 @@ pub fn (mut m SwissMapU64[V]) set(key u64, val V) {
 			if first_avail < 0 {
 				first_avail = i64((pos + u64(bits.trailing_zeros_16(avail))) & m.mask)
 			}
-			if grp.eq(splat_empty).bitmask() != 0 {
+			if grp.eq(splat_u8x16_fast(swiss_empty)).bitmask() != 0 {
 				target := u64(first_avail)
 				if unsafe { m.ctrl[target] } == swiss_tomb {
 					m.tombstones--
@@ -1230,23 +1230,27 @@ pub fn (m &SwissMapU64[V]) get(key u64) ?V {
 	}
 	h := hash_u64(key)
 	h2 := u8(h & 0x7f)
-	splat_h2 := splat_u8x16_fast(h2)
-	splat_empty := splat_u8x16_fast(swiss_empty)
 	pos := (h >> 7) & m.mask
+	$if !tinyc {
+		unsafe {
+			C.__builtin_prefetch(m.keys + pos, 0, 1)
+		}
+	}
+	splat_h2 := splat_u8x16_fast(h2)
 	grp := load_u8x16_ptr(unsafe { m.ctrl + pos })
 	eq_mask := grp.eq(splat_h2).bitmask()
-	if eq_mask != 0 {
+	if _likely_(eq_mask != 0) {
 		bit := bits.trailing_zeros_16(eq_mask)
 		idx := (pos + u64(bit)) & m.mask
 		if _likely_(unsafe { m.keys[idx] } == key) {
 			return unsafe { m.vals[idx] }
 		}
-		if (eq_mask & (eq_mask - 1)) == 0 && grp.eq(splat_empty).bitmask() != 0 {
+		if (eq_mask & (eq_mask - 1)) == 0 && grp.eq(splat_u8x16_fast(swiss_empty)).bitmask() != 0 {
 			return none
 		}
 		return m.get_slow(h, key)
 	}
-	if _likely_(grp.eq(splat_empty).bitmask() != 0) {
+	if _likely_(grp.eq(splat_u8x16_fast(swiss_empty)).bitmask() != 0) {
 		return none
 	}
 	return m.get_slow(h, key)
