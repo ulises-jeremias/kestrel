@@ -705,6 +705,7 @@ fn (mut b Binder) ensure_computed_atom() mem.AtomId {
 	return b.cached.computed
 }
 
+@[noinline]
 fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
 	k := b.sf.kind(node)
 	is_default_export := has_syntactic_modifier(b.sf, node, ast.mf_default)
@@ -1590,7 +1591,7 @@ fn (mut b Binder) bind_child(child mem.NodeId) {
 	b.bind_non_token(child, ck, fl, u8((w0 >> 16) & 0xff))
 }
 
-@[inline]
+@[noinline]
 fn (mut b Binder) bind_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags) {
 	if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
 		b.bind_jsdoc_for_node(node)
@@ -3349,7 +3350,7 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 	b.bind_each_child_cls(node, b.sf.tree.class(node))
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	mut walk := ast.class_walk[cls]
 	words := unsafe { &u32(b.sf.tree.pool.words.data) }
@@ -3421,7 +3422,7 @@ fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_each_statement_functions_first(statements mem.NodeListId) {
 	if statements <= mem.empty_node_list_id || int(statements) >= b.sf.tree.list_metas.len {
 		return
@@ -3622,6 +3623,7 @@ fn (mut b Binder) bind_for_in_or_for_of_statement(node mem.NodeId) {
 	b.current_flow = b.finish_flow_label(post_loop_label)
 }
 
+@[noinline]
 fn (mut b Binder) bind_if_statement(node mem.NodeId) {
 	then_label := b.create_branch_label()
 	else_label := b.create_branch_label()
@@ -3636,6 +3638,7 @@ fn (mut b Binder) bind_if_statement(node mem.NodeId) {
 	b.current_flow = b.finish_flow_label(post_if_label)
 }
 
+@[noinline]
 fn (mut b Binder) bind_return_statement(node mem.NodeId) {
 	b.bind(fast_expr_of(b.sf, node))
 	if b.current_return_target != mem.nil_flow_id {
@@ -3837,6 +3840,7 @@ fn (mut b Binder) bind_case_or_default_clause(node mem.NodeId) {
 	b.bind_node_list(fast_stmts_of(b.sf, node))
 }
 
+@[noinline]
 fn (mut b Binder) bind_expression_statement(node mem.NodeId) {
 	expr := fast_expr_of(b.sf, node)
 	b.bind(expr)
@@ -3872,6 +3876,7 @@ fn (mut b Binder) bind_labeled_statement(node mem.NodeId) {
 	b.current_flow = b.finish_flow_label(post_label)
 }
 
+@[noinline]
 fn (mut b Binder) bind_prefix_unary_expression_flow(node mem.NodeId) {
 	op := fast_op_kind(b.sf, node)
 	if op == .exclamation_token {
@@ -3889,6 +3894,7 @@ fn (mut b Binder) bind_prefix_unary_expression_flow(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_postfix_unary_expression_flow(node mem.NodeId) {
 	op := fast_op_kind(b.sf, node)
 	b.bind_each_child(node)
@@ -3922,6 +3928,7 @@ fn (mut b Binder) bind_destructuring_assignment_flow(node mem.NodeId) {
 	b.bind_assignment_target_flow(left)
 }
 
+@[noinline]
 fn (mut b Binder) bind_binary_expression_flow(node mem.NodeId) {
 	op_tok := fast_op_tok_of(b.sf, node)
 	op := b.sf.kind(op_tok)
@@ -4081,6 +4088,7 @@ fn (mut b Binder) bind_decl_name_no_flow(name mem.NodeId) {
 	b.bind(name)
 }
 
+@[noinline]
 fn (mut b Binder) bind_variable_declaration_flow(node mem.NodeId) {
 	name := fast_name_of(b.sf, node)
 	b.bind_decl_name_no_flow(name)
@@ -4123,6 +4131,7 @@ fn (mut b Binder) bind_access_expression_flow(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_optional_chain_flow(node mem.NodeId) {
 	if b.is_top_level_logical_expression(node) {
 		post_label := b.create_branch_label()
@@ -4198,6 +4207,7 @@ fn (mut b Binder) bind_optional_chain_rest(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_call_expression_flow(node mem.NodeId) {
 	call_expr := fast_expr_of(b.sf, node)
 	if is_optional_chain(b.sf, node) {
@@ -4233,6 +4243,7 @@ fn (mut b Binder) bind_non_null_expression_flow(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_binding_element_flow(node mem.NodeId) {
 	b.bind(fast_dot_dot_dot_of(b.sf, node))
 	b.bind(fast_prop_name_of(b.sf, node))
@@ -4240,6 +4251,7 @@ fn (mut b Binder) bind_binding_element_flow(node mem.NodeId) {
 	b.bind(fast_name_of(b.sf, node))
 }
 
+@[noinline]
 fn (mut b Binder) bind_parameter_flow(node mem.NodeId) {
 	b.bind_node_list(fast_mods_of(b.sf, node))
 	b.bind(fast_dot_dot_dot_of(b.sf, node))
