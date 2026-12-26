@@ -640,23 +640,28 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 		mut sym_id := nil_global_symbol_id
 		mut sym_cached := false
 		mut rkey := u64(0)
-		if u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000
-			&& c.sf.kind(c.sf.tree.parent(node)) != .shorthand_property_assignment {
-			rkey = (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | 14
+		if u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
+			cand_key := (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | 14
 			if c.store.shared {
-				if cached := c.res_sym_l1_get(rkey) {
+				if cached := c.res_sym_l1_get(cand_key) {
 					sym_id = GlobalSymbolId(cached - 1)
 					sym_cached = true
-				} else if !isnil(c.store.shared_resolved_sym_cache) {
-					if cached := c.store.shared_resolved_sym_cache.get(rkey) {
-						c.res_sym_l1_put(rkey, cached)
-						sym_id = GlobalSymbolId(cached - 1)
-						sym_cached = true
+				} else if c.sf.kind(c.sf.tree.parent(node)) != .shorthand_property_assignment {
+					rkey = cand_key
+					if !isnil(c.store.shared_resolved_sym_cache) {
+						if cached := c.store.shared_resolved_sym_cache.get(rkey) {
+							c.res_sym_l1_put(rkey, cached)
+							sym_id = GlobalSymbolId(cached - 1)
+							sym_cached = true
+						}
 					}
 				}
-			} else if cached := c.store.resolved_sym_cache.get(rkey) {
-				sym_id = GlobalSymbolId(cached - 1)
-				sym_cached = true
+			} else if c.sf.kind(c.sf.tree.parent(node)) != .shorthand_property_assignment {
+				rkey = cand_key
+				if cached := c.store.resolved_sym_cache.get(rkey) {
+					sym_id = GlobalSymbolId(cached - 1)
+					sym_cached = true
+				}
 			}
 		}
 		if !sym_cached {
@@ -6435,7 +6440,7 @@ fn (c &Checker) unwrap_heritage_expr_node(ht_in mem.NodeId) (mem.NodeId, mem.Nod
 	return ht, if ht != mem.nil_node_id { c.sf.tree.expression_of(ht) } else { mem.nil_node_id }
 }
 
-fn (mut c Checker) get_type_from_heritage_clause_element(ht_in mem.NodeId) mem.TypeId {
+fn (mut c Checker) get_type_from_heritage_clause_element_raw(ht_in mem.NodeId) mem.TypeId {
 	hc_key := (u64(c.sf.file_id) << 32) | u64(ht_in)
 	if cached_hc := c.heritage_clause_types.get(hc_key) {
 		return cached_hc
@@ -6445,6 +6450,143 @@ fn (mut c Checker) get_type_from_heritage_clause_element(ht_in mem.NodeId) mem.T
 	res := c.compute_type_from_heritage_clause_element(ht_in)
 	if res != mem.nil_type_id && c.rules.cycle_seq == hc_cyc0 && c.rules.limit_seq == hc_lim0 {
 		c.heritage_clause_types.set(hc_key, res)
+	}
+	return res
+}
+
+fn (mut c Checker) base_type_reaches_target(start_base mem.TypeId, target_ty mem.TypeId) bool {
+	if start_base == mem.nil_type_id || target_ty == mem.nil_type_id {
+		return false
+	}
+	d0 := c.store.get(start_base)
+	mut fast_cur := start_base
+	if d0.kind == .type_reference && d0.type0 != mem.nil_type_id
+		&& (c.store.get(d0.type0).object_flags & of_alias_target) == 0 {
+		fast_cur = d0.type0
+	}
+	if fast_cur == target_ty {
+		return true
+	}
+	if d0.kind !in [.interface, .object, .type_reference, .intersection] {
+		return false
+	}
+	mut seen := mem.new_flat_map_u64[u8](32)
+	mut queue := []mem.TypeId{cap: 16}
+	defer {
+		seen.free()
+		unsafe {
+			queue.free()
+		}
+	}
+	queue << start_base
+	for queue.len > 0 {
+		t := queue.pop()
+		if t == mem.nil_type_id || seen.contains(u64(t)) {
+			continue
+		}
+		seen.set(u64(t), 1)
+		td := c.store.get(t)
+		if td.kind == .intersection {
+			for i in 0 .. td.scalar1 {
+				mt := c.store.type_list_at(td.scalar0 + i)
+				if mt != mem.nil_type_id && !seen.contains(u64(mt)) {
+					queue << mt
+				}
+			}
+			continue
+		}
+		if td.kind == .type_reference && td.type0 != mem.nil_type_id {
+			t0_d := c.store.get(td.type0)
+			if (t0_d.object_flags & of_alias_target) != 0 {
+				exp := c.expand_deferred_alias_type_ref(t)
+				if exp != mem.nil_type_id && exp != t && !seen.contains(u64(exp)) {
+					queue << exp
+				}
+				continue
+			}
+			if !seen.contains(u64(td.type0)) {
+				queue << td.type0
+			}
+			continue
+		}
+		if t == target_ty {
+			return true
+		}
+		if td.kind !in [.interface, .object] || td.symbol == nil_global_symbol_id {
+			continue
+		}
+		sym := c.env.get_symbol_compact(td.symbol)
+		decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+		for d in decls {
+			dsf := c.env.source_file(d.file_id)
+			if isnil(dsf)
+				|| dsf.kind(d.node) !in [.interface_declaration, .class_declaration, .class_expression] {
+				continue
+			}
+			prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
+			for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
+				tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
+				if tok != .extends_keyword {
+					continue
+				}
+				for ht in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types)) {
+					bty := c.get_type_from_heritage_clause_element_raw(ht)
+					if bty != mem.nil_type_id && !seen.contains(u64(bty)) {
+						queue << bty
+					}
+				}
+			}
+			c.restore_file(prev_sf, prev_bf, prev_idx)
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) check_heritage_element_cycle(ht_in mem.NodeId, base_ty mem.TypeId) {
+	p := c.sf.tree.parent(ht_in)
+	if p == mem.nil_node_id || c.sf.kind(p) != .heritage_clause {
+		return
+	}
+	tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(p, &ast.slot_token))) }
+	if tok != .extends_keyword {
+		return
+	}
+	decl_node := c.sf.tree.parent(p)
+	if decl_node == mem.nil_node_id
+		|| c.sf.kind(decl_node) !in [.interface_declaration, .class_declaration, .class_expression] {
+		return
+	}
+	decl_rep_key := (u64(3) << 62) | (u64(c.sf.file_id) << 32) | u64(decl_node)
+	if c.heritage_expr_types.get(decl_rep_key) != none {
+		return
+	}
+	sym_id := c.get_resolved_symbol(decl_node)
+	if sym_id == nil_global_symbol_id {
+		return
+	}
+	decl_ty := c.get_declared_type_of_symbol(sym_id)
+	if decl_ty == mem.nil_type_id {
+		return
+	}
+	if c.base_type_reaches_target(base_ty, decl_ty) {
+		c.heritage_expr_types.set(decl_rep_key, mem.TypeId(1))
+		name_node := c.sf.tree.name_of(decl_node)
+		err_node := if name_node != mem.nil_node_id { name_node } else { decl_node }
+		c.error_at_node(err_node, 2310, c.type_to_string(decl_ty))
+	}
+}
+
+fn (mut c Checker) get_type_from_heritage_clause_element(ht_in mem.NodeId) mem.TypeId {
+	res := c.get_type_from_heritage_clause_element_raw(ht_in)
+	if res != mem.nil_type_id && c.resolving_members.count() == 0 && !c.suppress_errors
+		&& !c.is_part_worker && c.flow_depth == 0
+		&& (c.checking_file_idx < 0 || c.file_idx == c.checking_file_idx)
+		&& !c.should_skip_file_diagnostics(c.sf) {
+		chk_key := (u64(1) << 63) | (u64(c.sf.file_id) << 32) | u64(ht_in)
+		if c.heritage_expr_types.get(chk_key) == none {
+			c.heritage_expr_types.set(chk_key, mem.TypeId(1))
+			c.check_heritage_element_cycle(ht_in, res)
+		}
 	}
 	return res
 }
@@ -8153,7 +8295,9 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 		}
 	}
 	if c.store.get_members(ty) == none {
-		lres := c.try_get_property_of_type_lazy_depth(ty, atom, depth + 1)
+		mut fb := LazyPropFallbackState{}
+		lres := c.try_get_property_of_type_lazy_depth(ty, atom, depth + 1, mut fb)
+		fb.free()
 		if lres.status == .found {
 			eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 			return c.instantiate_this_in_prop_to(ty, eff_this, lres.prop)
@@ -8737,11 +8881,40 @@ fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox
 	}
 }
 
-fn (mut c Checker) try_get_property_of_type_lazy(ty mem.TypeId, atom mem.AtomId) LazyPropResult {
-	return c.try_get_property_of_type_lazy_depth(ty, atom, 0)
+struct LazyPropFallbackState {
+mut:
+	active bool
+	seen   mem.FlatMapU64[u8]
 }
 
-fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.AtomId, depth int) LazyPropResult {
+fn (mut fb LazyPropFallbackState) free() {
+	if fb.active {
+		fb.seen.free()
+		fb.active = false
+	}
+}
+
+fn (mut fb LazyPropFallbackState) record_fallback(cache_key u64, depth_plus1 u8) {
+	if !fb.active {
+		fb.seen = mem.new_flat_map_u64[u8](32)
+		fb.active = true
+	}
+	if prev := fb.seen.get(cache_key) {
+		if depth_plus1 >= prev {
+			return
+		}
+	}
+	fb.seen.set(cache_key, depth_plus1)
+}
+
+fn (mut c Checker) try_get_property_of_type_lazy(ty mem.TypeId, atom mem.AtomId) LazyPropResult {
+	mut fb := LazyPropFallbackState{}
+	res := c.try_get_property_of_type_lazy_depth(ty, atom, 0, mut fb)
+	fb.free()
+	return res
+}
+
+fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.AtomId, depth int, mut fb LazyPropFallbackState) LazyPropResult {
 	if ty == mem.nil_type_id || atom == mem.empty_atom_id || depth >= max_prop_lookup_depth {
 		return LazyPropResult{
 			status: .fallback
@@ -8771,6 +8944,15 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 		return LazyPropResult{
 			status: .found
 			prop:   c.lazy_prop_from_cache_entry(atom, cached)
+		}
+	}
+	if fb.active {
+		if prev_d := fb.seen.get(cache_key) {
+			if depth + 1 >= int(prev_d) {
+				return LazyPropResult{
+					status: .fallback
+				}
+			}
 		}
 	}
 	if c.resolving_lazy_props.count() > 0 && c.resolving_lazy_props.contains(cache_key) {
@@ -9067,7 +9249,7 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 						bp = fp
 					}
 				} else {
-					sub := c.try_get_property_of_type_lazy_depth(base_ty, atom, depth + 1)
+					sub := c.try_get_property_of_type_lazy_depth(base_ty, atom, depth + 1, mut fb)
 					if sub.status == .found {
 						found_bp = true
 						bp = sub.prop
@@ -9103,7 +9285,7 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 										}
 									} else {
 										sub2 := c.try_get_property_of_type_lazy_depth(eff_base, atom,
-											depth + 1)
+											depth + 1, mut fb)
 										if sub2.status == .found {
 											bp = sub2.prop
 										}
@@ -9136,6 +9318,8 @@ fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.A
 	}
 	c.resolving_lazy_props.delete(cache_key)
 	if saw_fallback {
+		d_clamped := if depth + 1 > 255 { u8(255) } else { u8(depth + 1) }
+		fb.record_fallback(cache_key, d_clamped)
 		return LazyPropResult{
 			status: .fallback
 		}

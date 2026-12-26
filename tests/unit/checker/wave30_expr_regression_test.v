@@ -97,8 +97,10 @@ const l2: string = interLarge.h;
 const l3: number = interLarge.j;
 '
 	r_fast := w30_check_mode(src, .fast)
-	assert r_fast.diagnostics.len == 1
-	assert r_fast.diagnostics[0].code == 2339
+	assert r_fast.diagnostics.len == 3
+	mut codes := r_fast.diagnostics.map(it.code)
+	codes.sort()
+	assert codes == [u32(2310), u32(2310), u32(2339)]
 }
 
 fn test_wave30_recursive_interface_and_in_progress_props() {

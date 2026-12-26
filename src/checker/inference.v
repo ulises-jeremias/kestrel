@@ -205,8 +205,24 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 	if (tv & 4) != 0 && (tv & 8) == 0 {
 		return false
 	}
-	if d0.kind == .type_reference && d0.scalar1 == 0 {
-		return false
+	if d0.kind == .type_reference {
+		if d0.scalar1 == 0 {
+			return false
+		}
+		if d0.scalar1 == 1 {
+			a0 := c.store.type_list_at(d0.scalar0)
+			ad0 := c.store.get(a0)
+			if ad0.kind == .type_parameter {
+				return ctx.find_param_index(a0) >= 0
+			}
+			if (ad0.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+				return false
+			}
+			atv := c.store.get_tp_var_bits(a0)
+			if (atv & 4) != 0 && (atv & 8) == 0 {
+				return false
+			}
+		}
 	}
 	if cached := ctx.has_tp_cache.get(u64(ty)) {
 		return cached == 2
@@ -216,7 +232,7 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 		ctx.tp_seen.clear()
 	}
 	ctx.tp_seen_cycle = false
-	res := c.ctx_has_tp_worker(mut ctx, ty, 0)
+	res := c.ctx_has_tp_inner(mut ctx, ty, d0, 0)
 	if !ctx.tp_seen_cycle {
 		ctx.has_tp_cache.set(u64(ty), u8(if res { 2 } else { 1 }))
 	}
@@ -317,6 +333,10 @@ fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, d &
 			return false
 		}
 		.type_reference {
+			if d.scalar1 == 1 {
+				return c.ctx_has_tp_worker(mut ctx, c.store.type_list_at(d.scalar0),
+					depth + 1)
+			}
 			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 			if !isnil(ptr) {
 				for i in 0 .. int(d.scalar1) {
@@ -754,19 +774,22 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	if ctx.skip_identical && source == target {
 		return
 	}
-	if !c.ctx_has_type_param(mut ctx, target) {
-		return
-	}
 	vkey := (u64(source) << 32) | u64(target)
 	if contravariant {
 		if ctx.visited_neg.contains(vkey) {
 			return
 		}
-		ctx.visited_neg.set(vkey, 1)
 	} else {
 		if ctx.visited_pos.contains(vkey) {
 			return
 		}
+	}
+	if !c.ctx_has_type_param(mut ctx, target) {
+		return
+	}
+	if contravariant {
+		ctx.visited_neg.set(vkey, 1)
+	} else {
 		ctx.visited_pos.set(vkey, 1)
 	}
 	// Check if target is a `NoInfer<T>` marker
