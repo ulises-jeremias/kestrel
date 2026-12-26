@@ -577,3 +577,49 @@ export function cfaCheck(x: string | number | null) {
 	bf.free()
 	sf.free()
 }
+
+fn test_wave31_export_equals_namespace_reexport_augmentation_binding() {
+	fastify_src := '
+import { FastifyInstance } from "./types/instance";
+declare namespace fastify {
+	export type { FastifyInstance };
+}
+declare function fastify(): FastifyInstance;
+export = fastify;
+'
+	mut sf1, mut bf1 := parse_and_bind('fastify.d.ts', fastify_src, .ts)
+	assert sf1.parse_diagnostics.len == 0
+	assert bf1.is_external_module()
+	assert bf1.symbol != mem.nil_symbol_id
+
+	eq_sym := bf1.lookup_export(bf1.symbol, internal_symbol_name_export_equals)
+	assert eq_sym != mem.nil_symbol_id
+	ns_local := bf1.lookup_local(sf1.root, 'fastify')
+	assert ns_local != mem.nil_symbol_id
+	assert (bf1.get_symbol(ns_local).flags & (sym_function | sym_value_module)) != 0
+	reexp_fi := bf1.lookup_export(ns_local, 'FastifyInstance')
+	assert reexp_fi != mem.nil_symbol_id
+	assert (bf1.get_symbol(reexp_fi).flags & sym_alias) != 0
+	imp_fi := bf1.lookup_local(sf1.root, 'FastifyInstance')
+	assert imp_fi != mem.nil_symbol_id
+	assert imp_fi != reexp_fi
+
+	aug_src := '
+import * as fastify from "fastify";
+declare module "fastify" {
+	interface FastifyInstance { websocketServer: number; }
+}
+export {};
+'
+	mut sf2, mut bf2 := parse_and_bind('ws.d.ts', aug_src, .ts)
+	assert sf2.parse_diagnostics.len == 0
+	assert bf2.module_augmentations.len == 1
+	aug_sym := bf2.symbol_of(bf2.module_augmentations[0])
+	assert aug_sym != mem.nil_symbol_id
+	assert bf2.lookup_export(aug_sym, 'FastifyInstance') != mem.nil_symbol_id
+
+	bf2.free()
+	sf2.free()
+	bf1.free()
+	sf1.free()
+}

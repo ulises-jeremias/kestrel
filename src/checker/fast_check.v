@@ -31,7 +31,7 @@ mut:
 	threads       u64
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut q FileQueue) ready_push(idx int) {
 	q.ready_heap << idx
 	mut pos := q.ready_heap.len - 1
@@ -48,7 +48,7 @@ fn (mut q FileQueue) ready_push(idx int) {
 	q.ready_heap[pos] = idx
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut q FileQueue) ready_pop() int {
 	n := q.ready_heap.len
 	if n == 0 {
@@ -351,6 +351,7 @@ pub fn (mut q FileQueue) done(file_idx int) {
 	}
 }
 
+@[direct_array_access]
 pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
 	mut need_lock := false
 	for i in 0 .. count {
@@ -698,7 +699,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		eprintln('  mappers:    cnt=${store.mappers.count()} pairs=${store.mapper_pairs.count()} allocMB=${f64(store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes()) / 1048576.0:.2f}')
 		eprintln('  side_slabs: mem_ids=${f64(store.members_ids.alloc_bytes()) / 1048576.0:.2f} plain=${f64(store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes()) / 1048576.0:.2f} lazy=${f64(store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes()) / 1048576.0:.2f} fn_sig=${f64(store.fn_types_by_sig.alloc_bytes()) / 1048576.0:.2f} tp_bits=${f64(store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()) / 1048576.0:.2f}')
 		eprintln('  ALL_SLABS_MB=${f64(slabs_bytes) / 1048576.0:.2f} prop_map_bufs_cnt=${store.prop_map_bufs.count()} alias_inst=${store.alias_insts.count()}')
-		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes()
+		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes()
 		mut rel_bytes := u64(0)
 		for ri in 0 .. 5 {
 			rel_bytes += rels[ri].shared_map.alloc_bytes()
@@ -881,16 +882,26 @@ fn (mut c Checker) prune_caches(single_threaded bool) {
 		return
 	}
 	if c.fast_node_types.count() > 16384 {
+		big := c.fast_node_types.count() > 32768
 		c.fast_node_types.clear()
+		if big {
+			c.fast_node_types.shrink_to_fit()
+		}
 	}
 	if c.symbol_links.count() > 16384 {
+		big := c.symbol_links.count() > 32768
 		c.symbol_links.clear()
+		if big {
+			c.symbol_links.shrink_to_fit()
+		}
 	}
 	if c.instantiation_cache.count() > 65536 {
 		c.instantiation_cache.clear()
+		c.instantiation_cache.shrink_to_fit()
 	}
 	if c.sig_inst_cache.count() > 32768 {
 		c.sig_inst_cache.clear()
+		c.sig_inst_cache.shrink_to_fit()
 	}
 	if c.flow_ref_cache.count() > 8192 {
 		c.flow_ref_cache.clear()
@@ -905,28 +916,56 @@ fn (mut c Checker) prune_caches(single_threaded bool) {
 		c.node_checks.clear()
 	}
 	if c.base_rel_miss_cache.count() > 8192 {
+		big := c.base_rel_miss_cache.count() > 32768
 		c.base_rel_miss_cache.clear()
+		if big {
+			c.base_rel_miss_cache.shrink_to_fit()
+		}
 	}
 	if c.sig_rel_cache.count() > 8192 {
+		big := c.sig_rel_cache.count() > 32768
 		c.sig_rel_cache.clear()
+		if big {
+			c.sig_rel_cache.shrink_to_fit()
+		}
 	}
 	if c.object_prop_cache.count() > 8192 {
+		big := c.object_prop_cache.count() > 32768
 		c.object_prop_cache.clear()
+		if big {
+			c.object_prop_cache.shrink_to_fit()
+		}
 	}
 	if c.expanded_alias_cache.count() > 8192 {
+		big := c.expanded_alias_cache.count() > 32768
 		c.expanded_alias_cache.clear()
+		if big {
+			c.expanded_alias_cache.shrink_to_fit()
+		}
 	}
 	if c.evaluated_mapped_types.count() > 8192 {
+		big := c.evaluated_mapped_types.count() > 32768
 		c.evaluated_mapped_types.clear()
+		if big {
+			c.evaluated_mapped_types.shrink_to_fit()
+		}
 	}
 	if c.base_constraint_cache.count() > 8192 {
 		c.base_constraint_cache.clear()
 	}
 	if c.object_has_tp_cache.count() > 8192 {
+		big := c.object_has_tp_cache.count() > 32768
 		c.object_has_tp_cache.clear()
+		if big {
+			c.object_has_tp_cache.shrink_to_fit()
+		}
 	}
 	if c.object_free_tp_cache.count() > 8192 {
+		big := c.object_free_tp_cache.count() > 32768
 		c.object_free_tp_cache.clear()
+		if big {
+			c.object_free_tp_cache.shrink_to_fit()
+		}
 	}
 	if c.alias_targets.count() > 4096 {
 		c.alias_targets.clear()

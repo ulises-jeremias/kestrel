@@ -1952,6 +1952,97 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		return c.relate_types(source, td.type0, mut state)
 	}
 
+	if td.kind == .mapped && state.kind != .identical {
+		ev_t := c.evaluate_mapped_type(target)
+		if ev_t != target && ev_t != mem.nil_type_id {
+			return c.relate_types(source, ev_t, mut state)
+		}
+		if td.type3 == mem.nil_type_id && (td.scalar0 & 8) == 0 && state.expand_depth < 16 {
+			t_con_d := c.store.get(td.type2)
+			if t_con_d.kind == .index && t_con_d.type0 != mem.nil_type_id
+				&& t_con_d.type0 != target {
+				t_src := t_con_d.type0
+				tmpl_d := c.store.get(td.type1)
+				mut tmpl_ok := tmpl_d.kind == .indexed_access && tmpl_d.type0 == t_src
+					&& tmpl_d.type1 == td.type0
+				if !tmpl_ok {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					ia := c.get_indexed_access_type(t_src, td.type0, AccessFlags(0))
+					tmpl_ok = c.relate_types(ia, td.type1, mut state) != .false_
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+				}
+				if tmpl_ok {
+					if source == t_src {
+						return .true_
+					}
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					state.expand_depth++
+					r := c.relate_types(source, t_src, mut state)
+					state.expand_depth--
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+					if r != .false_ {
+						return r
+					}
+				}
+			}
+		}
+	}
+
+	if sd.kind == .mapped {
+		ev := c.evaluate_mapped_type(source)
+		if ev != source && ev != mem.nil_type_id {
+			return c.relate_types(ev, target, mut state)
+		}
+		if state.expand_depth < 16 {
+			bc := c.get_base_constraint_of_type(source)
+			if bc != mem.nil_type_id && bc != source {
+				state.expand_depth++
+				r := c.relate_types(bc, target, mut state)
+				state.expand_depth--
+				return r
+			}
+		}
+		if state.kind != .identical && sd.type3 == mem.nil_type_id && (sd.scalar0 & 4) == 0
+			&& state.expand_depth < 16 {
+			s_con_d := c.store.get(sd.type2)
+			if s_con_d.kind == .index && s_con_d.type0 != mem.nil_type_id
+				&& s_con_d.type0 != source {
+				s_src := s_con_d.type0
+				s_tmpl_d := c.store.get(sd.type1)
+				mut s_tmpl_ok := s_tmpl_d.kind == .indexed_access && s_tmpl_d.type0 == s_src
+					&& s_tmpl_d.type1 == sd.type0
+				if !s_tmpl_ok {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					ia := c.get_indexed_access_type(s_src, sd.type0, AccessFlags(0))
+					s_tmpl_ok = c.relate_types(sd.type1, ia, mut state) != .false_
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+				}
+				if s_tmpl_ok {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					state.expand_depth++
+					r := c.relate_types(s_src, target, mut state)
+					state.expand_depth--
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+					if r != .false_ {
+						return r
+					}
+				}
+			}
+		}
+	}
+
 	if sd.kind == .type_parameter {
 		if td.kind == .type_parameter && (sd.symbol == td.symbol || ((sd.extra_u8 & 4) != 0 && (td.extra_u8 & 4) != 0)) {
 			if sd.symbol == td.symbol && sd.type0 == td.type0 {
@@ -2049,22 +2140,6 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			if ev != mem.nil_type_id && ev != source && ev != c.store.any_type {
 				return c.relate_types(ev, target, mut state)
 			}
-		}
-		if state.expand_depth < 16 {
-			bc := c.get_base_constraint_of_type(source)
-			if bc != mem.nil_type_id && bc != source {
-				state.expand_depth++
-				r := c.relate_types(bc, target, mut state)
-				state.expand_depth--
-				return r
-			}
-		}
-	}
-
-	if sd.kind == .mapped {
-		ev := c.evaluate_mapped_type(source)
-		if ev != source && ev != mem.nil_type_id {
-			return c.relate_types(ev, target, mut state)
 		}
 		if state.expand_depth < 16 {
 			bc := c.get_base_constraint_of_type(source)
@@ -3587,6 +3662,50 @@ fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem
 	return res
 }
 
+fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, ssig SignatureData, target_id mem.SignatureId, tsig SignatureData, s_tp []mem.TypeId) mem.SignatureId {
+	mut s_ctx := c.acquire_inference_context(s_tp)
+	np := if ssig.params_len < tsig.params_len {
+		ssig.params_len
+	} else {
+		tsig.params_len
+	}
+	for i in 0 .. np {
+		sp0 := c.get_sig_param_type_raw(source_id, i)
+		tp0 := c.get_sig_param_type_raw(target_id, i)
+		c.infer_types(mut s_ctx, tp0, sp0, false, 0)
+	}
+	s_ret0 := c.get_sig_ret_type(source_id)
+	t_ret0 := c.get_sig_ret_type(target_id)
+	if s_ret0 != mem.nil_type_id && t_ret0 != mem.nil_type_id {
+		mut has_missing := false
+		for info in s_ctx.inferences {
+			if info.candidates.len == 0 && info.contra_candidates.len == 0 {
+				has_missing = true
+				break
+			}
+		}
+		if has_missing {
+			c.infer_types(mut s_ctx, t_ret0, s_ret0, false, 0)
+		}
+	}
+	mut inferred := c.get_inferred_types(mut s_ctx)
+	for i in 0 .. s_ctx.inferences.len {
+		info := s_ctx.inferences[i]
+		if info.has_constraint && info.constraint != mem.nil_type_id {
+			inst_con := c.instantiate_type_with_inferences(info.constraint, s_ctx)
+			if inst_con != mem.nil_type_id && !c.is_type_assignable_to(inferred[i], inst_con) {
+				inferred[i] = inst_con
+			}
+		}
+	}
+	c.release_inference_context(mut s_ctx)
+	mapper := c.store.create_type_mapper(s_tp, inferred)
+	unsafe {
+		inferred.free()
+	}
+	return c.instantiate_signature(source_id, mapper)
+}
+
 fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id mem.SignatureId, mut state RelationState, sig_mode u8) Ternary {
 	ssig := c.store.get_sig(source_id)
 	tsig := c.store.get_sig(target_id)
@@ -3604,47 +3723,61 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 		if tsig.type_params_len == ssig.type_params_len {
 			t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
 			mapper := c.store.create_type_mapper(s_tp, t_tp)
-			eff_ssig_id = c.instantiate_signature(source_id, mapper)
-			eff_ssig = *c.store.get_sig(eff_ssig_id)
-		} else if tsig.type_params_len == 0 {
-			mut s_ctx := c.acquire_inference_context(s_tp)
-			np := if ssig.params_len < tsig.params_len {
-				ssig.params_len
-			} else {
-				tsig.params_len
-			}
-			for i in 0 .. np {
-				sp0 := c.get_sig_param_type_raw(source_id, i)
-				tp0 := c.get_sig_param_type_raw(target_id, i)
-				c.infer_types(mut s_ctx, tp0, sp0, false, 0)
-			}
-			s_ret0 := c.get_sig_ret_type(source_id)
-			t_ret0 := c.get_sig_ret_type(target_id)
-			if s_ret0 != mem.nil_type_id && t_ret0 != mem.nil_type_id {
-				mut has_missing := false
-				for info in s_ctx.inferences {
-					if info.candidates.len == 0 && info.contra_candidates.len == 0 {
-						has_missing = true
+			mut cons_ok := true
+			for i in 0 .. s_tp.len {
+				s_con := c.get_constraint_of_type_parameter(s_tp[i])
+				if s_con != mem.nil_type_id {
+					inst_con := c.instantiate_type(s_con, mapper)
+					if !c.is_type_assignable_to(t_tp[i], inst_con) {
+						cons_ok = false
 						break
 					}
 				}
-				if has_missing {
-					c.infer_types(mut s_ctx, t_ret0, s_ret0, false, 0)
+			}
+			if cons_ok {
+				cand_id := c.instantiate_signature(source_id, mapper)
+				cand_sig := *c.store.get_sig(cand_id)
+				if state.kind == .identical {
+					eff_ssig_id = cand_id
+					eff_ssig = cand_sig
+				} else {
+					saved_err := state.error_node
+					saved_ovr := state.error_node_override
+					state.error_node = mem.nil_node_id
+					r_fast := c.relate_signatures_body(cand_id, cand_sig, target_id,
+						tsig, mut state, sig_mode)
+					state.error_node = saved_err
+					state.error_node_override = saved_ovr
+					if r_fast != .false_ {
+						return r_fast
+					}
+					eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig,
+						target_id, *tsig, s_tp)
+					eff_ssig = *c.store.get_sig(eff_ssig_id)
 				}
+			} else {
+				if state.kind == .identical {
+					return .false_
+				}
+				eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
+					*tsig, s_tp)
+				eff_ssig = *c.store.get_sig(eff_ssig_id)
 			}
-			inferred := c.get_inferred_types(mut s_ctx)
-			c.release_inference_context(mut s_ctx)
-			mapper := c.store.create_type_mapper(s_tp, inferred)
-			unsafe {
-				inferred.free()
-			}
-			eff_ssig_id = c.instantiate_signature(source_id, mapper)
-			eff_ssig = *c.store.get_sig(eff_ssig_id)
 		} else {
-			return .false_
+			if state.kind == .identical {
+				return .false_
+			}
+			eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
+				*tsig, s_tp)
+			eff_ssig = *c.store.get_sig(eff_ssig_id)
 		}
 	}
 
+	return c.relate_signatures_body(eff_ssig_id, eff_ssig, target_id, tsig, mut state,
+		sig_mode)
+}
+
+fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig SignatureData, target_id mem.SignatureId, tsig &SignatureData, mut state RelationState, sig_mode u8) Ternary {
 	was_in_sig := state.in_signature
 	state.in_signature = true
 

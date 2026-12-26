@@ -1353,3 +1353,37 @@ fn test_resolver_clear_caches_and_stack_probe_parity() {
 	free_json_value(mut parsed_json.root)
 	assert parsed_json.root.kind == .not_present
 }
+
+fn test_wave31_resolver_mru_dir_simd_and_trace_builder() {
+	long_path := '/workspace/packages/server/src/adapters/fastify/fastifyTRPCPlugin.ts'
+	assert res_has_u8(long_path, `/`)
+	assert !res_has_u8(long_path, `\\`)
+	assert res_index_u8(long_path, `:`) == -1
+	assert res_index_u8(long_path, `.`) == long_path.len - 3
+	assert format_conditions_trace(['import', 'types', 'node']) == "'import', 'types', 'node'"
+	assert format_conditions_trace([]) == ''
+
+	mut ov := make_test_vfs('/w31')
+	ov.set_overlay('/w31/src/a/one.ts', 'export const a = 1;', 1)
+	ov.set_overlay('/w31/src/b/two.tsx', 'export const b = 2;', 1)
+	ov.set_overlay('/w31/src/c/dir/index.d.ts', 'export const c: number;', 1)
+	ov.set_overlay('/w31/src/entry.ts', '', 1)
+
+	mut resolver := new_module_resolver(ov, '/w31', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+		trace_resolution:  .ts_true
+	})
+	r1, t1 := resolver.resolve_module_name('./a/one', '/w31/src/entry.ts', .commonjs,
+		none)
+	assert r1.resolved_file_name == '/w31/src/a/one.ts'
+	assert t1.len > 0
+
+	r2, _ := resolver.resolve_module_name('./b/two', '/w31/src/entry.ts', .commonjs, none)
+	assert r2.resolved_file_name == '/w31/src/b/two.tsx'
+
+	r3, _ := resolver.resolve_module_name('./c/dir', '/w31/src/entry.ts', .commonjs, none)
+	assert r3.resolved_file_name == '/w31/src/c/dir/index.d.ts'
+
+	resolver.clear_caches()
+}

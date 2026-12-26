@@ -1084,3 +1084,118 @@ fn test_wave30_fast_pair_cache_and_cycle_members() {
 	st.free()
 	atoms.free()
 }
+
+fn test_res_sym_l1_cache() {
+	mut atoms := mem.new_atom_table()
+	opts := default_strict_opts()
+	mut env := build_program_env([]&ast.SourceFileData{}, []&binder.BoundFile{}, opts,
+		map[u64]mem.FileId{})
+	mut store := new_type_store(true, atoms)
+	mut rels := [5]RelationCache{}
+	for i in 0 .. 5 {
+		rels[i] = new_relation_cache(true)
+	}
+	mut sym_cache := new_shared_symbol_cache(16)
+	mut c := new_checker(env, store, rels, sym_cache, .fast, false, 0, unsafe { nil })
+	assert !isnil(c.res_sym_l1)
+	assert c.res_sym_l1_mask == u64(2047)
+	assert c.res_sym_l1_get(0) == none
+
+	// Sentinel-free zero value support (e.g., nil_global_symbol_id + 1 == 0)
+	k0 := (u64(1) << 32) | (u64(10) << 4) | u64(1)
+	c.res_sym_l1_put(k0, 0)
+	assert (c.res_sym_l1_get(k0) or { u32(999) }) == 0
+
+	mut keys := []u64{cap: 32}
+	for i in u64(1) .. u64(33) {
+		k := (u64(2) << 32) | (i << 4) | u64((i % 13) + 1)
+		keys << k
+		c.res_sym_l1_put(k, u32(i * 17))
+	}
+	for idx, k in keys {
+		if v := c.res_sym_l1_get(k) {
+			assert v == u32((idx + 1) * 17)
+		}
+	}
+	// Exact lookup for last inserted key
+	assert (c.res_sym_l1_get(keys[keys.len - 1]) or { u32(0) }) == u32(32 * 17)
+
+	c.free()
+	assert isnil(c.res_sym_l1)
+
+	// Non-fast mode does not allocate res_sym_l1 and safely no-ops
+	mut c_iso := new_checker(env, unsafe { nil }, rels, unsafe { nil }, .single_threaded,
+		true, 0, unsafe { nil })
+	assert isnil(c_iso.res_sym_l1)
+	c_iso.res_sym_l1_put(k0, 42)
+	assert c_iso.res_sym_l1_get(k0) == none
+	c_iso.free()
+
+	for i in 0 .. 5 {
+		rels[i].free()
+	}
+	sym_cache.free()
+	store.free()
+	env.free()
+	atoms.free()
+}
+
+fn test_create_type_mapper_fast_paths_and_single_sig_members() {
+	for is_shared in [false, true] {
+		mut atoms := mem.new_atom_table()
+		mut st := new_type_store(is_shared, atoms)
+
+		tp0 := st.alloc_raw_type(TypeData{
+			flags: tf_type_parameter
+			kind:  .type_parameter
+		})
+		tp1 := st.alloc_raw_type(TypeData{
+			flags: tf_type_parameter
+			kind:  .type_parameter
+		})
+		tp2 := st.alloc_raw_type(TypeData{
+			flags: tf_type_parameter
+			kind:  .type_parameter
+		})
+
+		assert st.create_type_mapper([]mem.TypeId{}, []mem.TypeId{}) == nil_mapper_id
+		assert st.create_type_mapper([tp0], [tp0]) == nil_mapper_id
+		m1a := st.create_type_mapper([tp0], [st.string_type])
+		m1b := st.create_type_mapper([tp0], [st.string_type])
+		assert m1a != nil_mapper_id && m1a == m1b
+		assert st.map_type_param(m1a, tp0) == st.string_type
+
+		// n == 2 fast path: both identity, 1 diff, and 2 diffs
+		assert st.create_type_mapper([tp0, tp1], [tp0, tp1]) == nil_mapper_id
+		m2_one := st.create_type_mapper([tp0, tp1], [tp0, st.number_type])
+		assert m2_one != nil_mapper_id && st.map_type_param(m2_one, tp1) == st.number_type
+		assert st.map_type_param(m2_one, tp0) == tp0
+		m2a := st.create_type_mapper([tp0, tp1], [st.string_type, st.number_type])
+		m2b := st.create_type_mapper([tp0, tp1], [st.string_type, st.number_type])
+		assert m2a != nil_mapper_id && m2a == m2b
+		assert st.map_type_param(m2a, tp0) == st.string_type
+		assert st.map_type_param(m2a, tp1) == st.number_type
+
+		// n == 3 path
+		assert st.create_type_mapper([tp0, tp1, tp2], [tp0, tp1, tp2]) == nil_mapper_id
+		m3_one := st.create_type_mapper([tp0, tp1, tp2], [tp0, st.boolean_type, tp2])
+		assert st.map_type_param(m3_one, tp1) == st.boolean_type
+		m3a := st.create_type_mapper([tp0, tp1, tp2], [st.string_type, st.number_type, st.boolean_type])
+		m3b := st.create_type_mapper([tp0, tp1, tp2], [st.string_type, st.number_type, st.boolean_type])
+		assert m3a != nil_mapper_id && m3a == m3b
+		assert st.map_type_param(m3a, tp2) == st.boolean_type
+
+		// Single call signature lazy members without single_sig_rm_ids side slab
+		sig := st.alloc_signature(SignatureData{
+			resolved_ret_type: st.string_type
+		})
+		fn_ty := st.get_or_create_function_type(sig, of_none)
+		rm_a := st.get_members(fn_ty) or { panic('expected single signature members') }
+		rm_b := st.get_members(fn_ty) or { panic('expected cached single signature members') }
+		assert rm_a.call_sigs_len == 1 && rm_a.call_sigs_start == rm_b.call_sigs_start
+		assert st.sig_list_at(rm_a.call_sigs_start) == sig
+
+		st.free()
+		atoms.free()
+	}
+}

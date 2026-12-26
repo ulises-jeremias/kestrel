@@ -550,7 +550,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	if c.flow_skip_file == c.file_idx {
 		return
 	}
-	if isnil(c.bf) || isnil(c.sf) || c.bf.flows.nodes.len < 32 {
+	if isnil(c.bf) || isnil(c.sf) || c.bf.flows.nodes.len < 48 {
 		return
 	}
 	n := c.bf.flows.nodes.len
@@ -767,7 +767,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		mut any_loop_pass := false
 		mut any_changed := false
 		mut pass := 1
-		for pass < 10 && min_dirty < n {
+		for pass < 4 && min_dirty < n {
 			pass++
 			any_loop_pass = true
 			mut pass_changed := false
@@ -964,6 +964,10 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			flow_id = fn_d.antecedent
 			continue
 		}
+		if can_reach_declared && int(flow_id) < rlen && c.flow_reach_opaque[flow_id] == 0
+			&& (c.flow_reach_bloom[flow_id] & bbit) == 0 {
+			return state.declared_type
+		}
 		if (fl & binder.flow_label) != 0
 			&& (fl & (binder.flow_start | binder.flow_reduce_label | binder.flow_loop_label)) == 0 {
 			if c.bf.flows.antecedent_len(flow_id) == 1 {
@@ -973,10 +977,6 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			break
 		}
 		if can_bloom && int(flow_id) < rlen {
-			if can_reach_declared && c.flow_reach_opaque[flow_id] == 0
-				&& (c.flow_reach_bloom[flow_id] & bbit) == 0 {
-				return state.declared_type
-			}
 			if c.flow_node_opaque[flow_id] == 0
 				&& (c.flow_node_bloom[flow_id] & bbit) == 0
 				&& (fl & (binder.flow_start | binder.flow_call | binder.flow_reduce_label | binder.flow_loop_label)) == 0

@@ -3,6 +3,7 @@ module module
 import diag
 import fs
 import mem
+import strings
 import sync
 import sync.stdatomic
 
@@ -512,8 +513,8 @@ struct TypeRefCacheKey {
 	from_inferred_types  bool
 }
 
-const resolver_cache_shards = 32
-const dir_listing_shards = 32
+const resolver_cache_shards = 64
+const dir_listing_shards = 64
 
 struct ModuleCacheItem {
 	hash           u64
@@ -657,6 +658,9 @@ fn sorted_contains_str(arr []string, target string) bool {
 
 @[direct_array_access; inline]
 fn res_has_u8(s string, b u8) bool {
+	if s.len >= 16 {
+		return mem.find_byte_str_simd(s, 0, b) >= 0
+	}
 	for i in 0 .. s.len {
 		if s[i] == b {
 			return true
@@ -667,6 +671,9 @@ fn res_has_u8(s string, b u8) bool {
 
 @[direct_array_access; inline]
 fn res_index_u8(s string, b u8) int {
+	if s.len >= 16 {
+		return mem.find_byte_str_simd(s, 0, b)
+	}
 	for i in 0 .. s.len {
 		if s[i] == b {
 			return i
@@ -1370,11 +1377,16 @@ fn format_conditions_trace(conditions []string) string {
 	if conditions.len == 0 {
 		return ''
 	}
-	mut out := "'" + conditions[0] + "'"
+	mut sb := strings.new_builder(conditions.len * 10)
+	sb.write_u8(`'`)
+	sb.write_string(conditions[0])
+	sb.write_u8(`'`)
 	for i in 1 .. conditions.len {
-		out += ", '" + conditions[i] + "'"
+		sb.write_string(", '")
+		sb.write_string(conditions[i])
+		sb.write_u8(`'`)
 	}
-	return out
+	return unsafe { sb.str_and_free() }
 }
 
 fn format_extensions_trace(exts int) string {
@@ -1836,6 +1848,73 @@ mut:
 	probe_sub                    [1024]u8
 	probe_pj                     [1024]u8
 	probe_ext                    [1024]u8
+	dir0_buf                     [512]u8
+	dir1_buf                     [512]u8
+	dir0_len                     int
+	dir1_len                     int
+	dir0_ent                     DirListingEntry
+	dir1_ent                     DirListingEntry
+	next_dir_slot                u8
+}
+
+@[direct_array_access; inline]
+fn (mut s ResolutionState) dir_listing_for(parent string) DirListingEntry {
+	plen := parent.len
+	if plen <= 512 {
+		if s.dir0_len == plen && plen > 0
+			&& unsafe { mem.mem_eq_simd(&s.dir0_buf[0], parent.str, plen) } {
+			return s.dir0_ent
+		}
+		if s.dir1_len == plen && plen > 0
+			&& unsafe { mem.mem_eq_simd(&s.dir1_buf[0], parent.str, plen) } {
+			return s.dir1_ent
+		}
+		ent := s.resolver.get_or_load_dir_listing(parent)
+		if s.next_dir_slot == 0 {
+			unsafe {
+				vmemcpy(&s.dir0_buf[0], parent.str, plen)
+			}
+			s.dir0_len = plen
+			s.dir0_ent = ent
+			s.next_dir_slot = 1
+		} else {
+			unsafe {
+				vmemcpy(&s.dir1_buf[0], parent.str, plen)
+			}
+			s.dir1_len = plen
+			s.dir1_ent = ent
+			s.next_dir_slot = 0
+		}
+		return ent
+	}
+	return s.resolver.get_or_load_dir_listing(parent)
+}
+
+@[inline]
+fn (mut s ResolutionState) cached_dir_exists(path string) bool {
+	if s.resolver.use_local_fs_cache && s.resolver.use_case_sensitive_file_names {
+		trimmed := fs.remove_trailing_directory_separator(path)
+		parent, base := split_parent_base(trimmed)
+		if parent != '' && base != '' && !parent.ends_with('/node_modules')
+			&& !parent.ends_with('/@types') {
+			ent := s.dir_listing_for(parent)
+			return ent.state == 2 && sorted_contains_str(ent.dirs, base)
+		}
+	}
+	return s.resolver.cached_dir_exists(path)
+}
+
+@[inline]
+fn (mut s ResolutionState) cached_file_exists(path string) bool {
+	if s.resolver.use_local_fs_cache && s.resolver.use_case_sensitive_file_names {
+		parent, base := split_parent_base(path)
+		if parent != '' && base != '' && !parent.ends_with('/node_modules')
+			&& !parent.ends_with('/@types') {
+			ent := s.dir_listing_for(parent)
+			return ent.state == 2 && ent.files.len > 0 && sorted_contains_str(ent.files, base)
+		}
+	}
+	return s.resolver.cached_file_exists(path)
 }
 
 fn (mut s ResolutionState) trace(code u32, args ...string) {
@@ -1851,7 +1930,7 @@ fn (mut s ResolutionState) resolve_type_reference_directive(type_roots []string,
 	if type_roots.len > 0 {
 		for type_root in type_roots {
 			candidate := s.get_candidate_from_type_root(type_root)
-			if !s.resolver.cached_dir_exists(type_root) {
+			if !s.cached_dir_exists(type_root) {
 				continue
 			}
 			if from_config {
@@ -2041,7 +2120,7 @@ fn (mut s ResolutionState) resolve_from_type_root() ?InternalResolved {
 	type_roots := s.compiler_options.type_roots or { return none }
 	for root in type_roots {
 		cand := s.get_candidate_from_type_root(root)
-		if !s.resolver.cached_dir_exists(root) {
+		if !s.cached_dir_exists(root) {
 			continue
 		}
 		if rf := s.load_module_from_file(ext_flag_dts, cand) {
@@ -2607,7 +2686,7 @@ fn (mut s ResolutionState) try_load_input_file_for_path(final_path string, entry
 							continue
 						}
 						cand_input := fs.change_extension(possible_base, pext)
-						if s.resolver.cached_file_exists(cand_input) {
+						if s.cached_file_exists(cand_input) {
 							if res := s.load_file_name_from_package_json_field(s.extensions,
 								cand_input, '') {
 								return res
@@ -2876,7 +2955,7 @@ fn (mut s ResolutionState) load_module_from_nearest_node_modules_worker(exts int
 
 fn (mut s ResolutionState) load_module_from_immediate_node_modules_directory(exts int, directory string, types_scope_only bool) ?InternalResolved {
 	nm_folder := append_path_segment(directory, 'node_modules')
-	if !s.resolver.cached_dir_exists(nm_folder) {
+	if !s.cached_dir_exists(nm_folder) {
 		if _unlikely_(s.trace_enabled) {
 			s.trace(6148, nm_folder)
 		}
@@ -2889,7 +2968,7 @@ fn (mut s ResolutionState) load_module_from_immediate_node_modules_directory(ext
 	}
 	if (exts & ext_flag_dts) != 0 {
 		nm_types := append_path_segment(nm_folder, '@types')
-		if !s.resolver.cached_dir_exists(nm_types) {
+		if !s.cached_dir_exists(nm_types) {
 			if _unlikely_(s.trace_enabled) {
 				s.trace(6148, nm_types)
 			}
@@ -3053,7 +3132,7 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 	}
 
 	if s.resolve_package_dir_only {
-		if s.resolver.cached_dir_exists(pkg_dir) {
+		if s.cached_dir_exists(pkg_dir) {
 			return InternalResolved{
 				path: pkg_dir
 			}
@@ -3225,7 +3304,7 @@ fn (mut s ResolutionState) node_load_module_by_relative_name(exts int, cand stri
 	}
 	if !fs.has_trailing_directory_separator(cand) {
 		parent := fs.get_directory_path(cand)
-		if !s.resolver.cached_dir_exists(parent) {
+		if !s.cached_dir_exists(parent) {
 			if _unlikely_(s.trace_enabled) {
 				s.trace(6148, parent)
 			}
@@ -3244,7 +3323,7 @@ fn (mut s ResolutionState) node_load_module_by_relative_name(exts int, cand stri
 			return res
 		}
 	}
-	if !s.resolver.cached_dir_exists(cand) {
+	if !s.cached_dir_exists(cand) {
 		if _unlikely_(s.trace_enabled) {
 			s.trace(6148, cand)
 		}
@@ -3332,7 +3411,7 @@ fn (mut s ResolutionState) try_adding_extensions(extensionless string, exts int,
 fn (mut s ResolutionState) try_adding_extensions_checked(extensionless string, exts int, orig_ext string, parent_checked bool) ?InternalResolved {
 	if !parent_checked {
 		dir := fs.get_directory_path(extensionless)
-		if dir != '' && !s.resolver.cached_dir_exists(dir) {
+		if dir != '' && !s.cached_dir_exists(dir) {
 			if _unlikely_(s.trace_enabled) {
 				s.trace(6148, dir)
 			}
@@ -3476,7 +3555,7 @@ fn (mut s ResolutionState) try_extension(ext string, extensionless string, resol
 			probe, ok_probe := stack_join_suffix_ptr(unsafe { &s.probe_ext[0] }, 1024,
 				extensionless, ext)
 			if ok_probe {
-				if s.resolver.cached_file_exists(probe) {
+				if s.cached_file_exists(probe) {
 					return InternalResolved{
 						path:                  extensionless + ext
 						extension:             ext
@@ -3521,7 +3600,7 @@ fn (mut s ResolutionState) try_file(file_name string) (string, bool) {
 }
 
 fn (mut s ResolutionState) try_file_lookup(file_name string) bool {
-	if s.resolver.cached_file_exists(file_name) {
+	if s.cached_file_exists(file_name) {
 		if _unlikely_(s.trace_enabled) {
 			s.trace(6097, file_name)
 		}
@@ -3602,7 +3681,7 @@ fn (mut s ResolutionState) load_node_module_from_directory_worker_checked(exts i
 	}
 
 	if !s.esm_mode {
-		if !dir_exists_checked && !s.resolver.cached_dir_exists(cand) {
+		if !dir_exists_checked && !s.cached_dir_exists(cand) {
 			return none
 		}
 		idx_seg := if s.is_config_lookup { 'tsconfig' } else { 'index' }
@@ -3790,7 +3869,7 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 		}
 	}
 	dir_exists := if check_dir_exists || s.trace_enabled {
-		s.resolver.cached_dir_exists(pkg_dir)
+		s.cached_dir_exists(pkg_dir)
 	} else {
 		true
 	}
@@ -3803,7 +3882,7 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 			}
 			pkg_json_path
 		}
-		if s.resolver.cached_file_exists(probe_pj) {
+		if s.cached_file_exists(probe_pj) {
 			if _unlikely_(s.trace_enabled) {
 				s.trace(6099, probe_pj)
 			}
