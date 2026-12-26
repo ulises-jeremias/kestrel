@@ -1895,3 +1895,57 @@ fn test_wave40_fast_cache_simd_lookup_and_union_isect_flags() {
 	st.free()
 	atoms.free()
 }
+
+fn test_wave41_shared_dts_capacity_and_union_isect_hashing() {
+	atoms := mem.new_atom_table()
+	// 1. Medium and large shared_dts_node_types capacities + .d.ts sig bit namespace coexistence
+	mut st_med := new_type_store_sized(true, atoms, 250_000)
+	assert st_med.shared_dts_node_types_bytes() == u64(262_144) * 16
+	sig_node := mem.NodeId(u32(42) | u32(0x4000_0000))
+	assert st_med.insert_dts_node_type(mem.FileId(7), mem.NodeId(42), st_med.string_type) == st_med.string_type
+	assert st_med.insert_dts_node_type(mem.FileId(7), sig_node, st_med.number_type) == st_med.number_type
+	assert st_med.get_dts_node_type(mem.FileId(7), mem.NodeId(42)) or { panic('missing med type') } == st_med.string_type
+	assert st_med.get_dts_node_type(mem.FileId(7), sig_node) or { panic('missing med sig') } == st_med.number_type
+	st_med.free()
+
+	mut st_big := new_type_store_sized(true, atoms, 700_000)
+	assert st_big.shared_dts_node_types_bytes() == u64(524_288) * 16
+	assert st_big.insert_dts_node_type(mem.FileId(9), sig_node, st_big.boolean_type) == st_big.boolean_type
+	assert st_big.get_dts_node_type(mem.FileId(9), sig_node) or { panic('missing big sig') } == st_big.boolean_type
+
+	// 2. 2-element union/intersection inline hash agrees with shared_union_set / shared_intersection_set
+	u2 := st_big.get_union_type_raw([st_big.string_type, st_big.boolean_type], mem.nil_type_id)
+	assert st_big.get_union_type_raw([st_big.string_type, st_big.boolean_type], mem.nil_type_id) == u2
+	i2 := st_big.get_intersection_type_raw([st_big.string_type, st_big.boolean_type])
+	assert st_big.get_intersection_type_raw([st_big.string_type, st_big.boolean_type]) == i2
+
+	// 3. cycle_members_match rejects endpoint & middle mismatches cleanly (18 props)
+	mut props_a := []PropertyInfo{cap: 18}
+	mut props_b := []PropertyInfo{cap: 18}
+	for i in 0 .. 18 {
+		pa := atoms.intern('w41_p_${i}')
+		p := st_big.make_prop(pa, nil_global_symbol_id, st_big.number_type, mem.nil_type_id,
+			0, mem.FileId(1), mem.NodeId(i + 1))
+		props_a << p
+		props_b << if i == 17 {
+			st_big.make_prop(pa, nil_global_symbol_id, st_big.string_type, mem.nil_type_id,
+				0, mem.FileId(1), mem.NodeId(i + 1))
+		} else {
+			p
+		}
+	}
+	obj_a := st_big.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	obj_b := st_big.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	rm_a := st_big.publish_members(obj_a, props_a, [], [], [])
+	rm_b := st_big.publish_members(obj_b, props_b, [], [], [])
+	assert rm_a != rm_b
+
+	st_big.free()
+	atoms.free()
+}

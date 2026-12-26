@@ -1425,7 +1425,8 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 					ibuf[1] = sd.type1
 					t_branch = c.get_intersection_type(ptr_view(unsafe { &ibuf[0] }, 2))
 				}
-				if sd.type1 != mem.nil_type_id {
+				if sd.type1 != mem.nil_type_id
+					&& (c.store.flags(sd.type1) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
 					mut infer_p := []mem.TypeId{}
 					c.infer_seen_scratch.clear()
 					c.collect_infer_type_params(sd.type1, mut infer_p, 0)
@@ -1844,10 +1845,16 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 4. Intersection target: source must be related to EVERY member of target
 	if (tf & tf_intersection) != 0 {
+		t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 		mut has_complex_member := false
 		mut all_obj_members := true
 		for i in 0 .. td.scalar1 {
-			mf := c.store.flags(c.store.type_list_at(td.scalar0 + i))
+			m := if !isnil(t_ptr) {
+				unsafe { t_ptr[i] }
+			} else {
+				c.store.type_list_at(td.scalar0 + i)
+			}
+			mf := c.store.flags(m)
 			if (mf & (tf_union | tf_type_parameter | tf_conditional | tf_indexed_access | tf_any | tf_unknown)) != 0 {
 				has_complex_member = true
 				all_obj_members = false
@@ -1892,7 +1899,11 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		mut all_ok := Ternary.true_
 		for i in 0 .. td.scalar1 {
 			state.skip_weak_and_excess = true
-			m := c.store.type_list_at(td.scalar0 + i)
+			m := if !isnil(t_ptr) {
+				unsafe { t_ptr[i] }
+			} else {
+				c.store.type_list_at(td.scalar0 + i)
+			}
 			r := c.relate_types(source, m, mut state)
 			if r == .false_ {
 				state.skip_weak_and_excess = saved_skip
@@ -1908,11 +1919,16 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 5. Intersection source: at least one member OR combined structured object relates to target
 	if (sf & tf_intersection) != 0 {
+		s_ptr := c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1)
 		if td.kind == .object && (tf & (tf_union | tf_intersection | tf_instantiable)) == 0
 			&& (sf & tf_instantiable) == 0 {
 			mut all_plain_obj := true
 			for i in 0 .. sd.scalar1 {
-				m := c.store.type_list_at(sd.scalar0 + i)
+				m := if !isnil(s_ptr) {
+					unsafe { s_ptr[i] }
+				} else {
+					c.store.type_list_at(sd.scalar0 + i)
+				}
 				md := c.store.types.get_unchecked(u32(m))
 				if md.kind != .object || (md.flags & tf_instantiable) != 0
 					|| (md.object_flags & (of_class_or_interface | of_mapped | of_reverse_mapped)) != 0 {
@@ -1928,7 +1944,11 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			}
 		}
 		for i in 0 .. sd.scalar1 {
-			m := c.store.type_list_at(sd.scalar0 + i)
+			m := if !isnil(s_ptr) {
+				unsafe { s_ptr[i] }
+			} else {
+				c.store.type_list_at(sd.scalar0 + i)
+			}
 			r := c.relate_types(m, target, mut state)
 			if r != .false_ {
 				return r
@@ -2962,16 +2982,30 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 	if s_min < t_min {
 		return .false_
 	}
+	s_tptr := c.store.tuple_elems.view_ptr(sd.scalar0, u32(s_len))
+	t_tptr := c.store.tuple_elems.view_ptr(td.scalar0, u32(t_len))
 	mut has_t_rest := false
 	for i in 0 .. t_len {
-		if c.store.tuple_elem_at(td.scalar0 + u32(i)).is_rest {
+		te_r := if !isnil(t_tptr) {
+			unsafe { &t_tptr[i] }
+		} else {
+			te_buf := c.store.tuple_elem_at(td.scalar0 + u32(i))
+			&te_buf
+		}
+		if te_r.is_rest {
 			has_t_rest = true
 			break
 		}
 	}
 	mut has_s_rest := false
 	for i in 0 .. s_len {
-		if c.store.tuple_elem_at(sd.scalar0 + u32(i)).is_rest {
+		se_r := if !isnil(s_tptr) {
+			unsafe { &s_tptr[i] }
+		} else {
+			se_buf := c.store.tuple_elem_at(sd.scalar0 + u32(i))
+			&se_buf
+		}
+		if se_r.is_rest {
 			has_s_rest = true
 			break
 		}
@@ -2982,7 +3016,13 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 	}
 	// Element-by-element assignability
 	for i in 0 .. t_len {
-		te := c.store.tuple_elem_at(td.scalar0 + u32(i))
+		mut te_buf := TupleElementInfo{}
+		te := if !isnil(t_tptr) {
+			unsafe { &t_tptr[i] }
+		} else {
+			te_buf = c.store.tuple_elem_at(td.scalar0 + u32(i))
+			&te_buf
+		}
 		if te.is_rest {
 			trailing_t := t_len - 1 - i
 			s_mid_end := s_len - trailing_t
@@ -2992,8 +3032,20 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 			for k in 0 .. trailing_t {
 				si := s_mid_end + k
 				ti := i + 1 + k
-				se := c.store.tuple_elem_at(sd.scalar0 + u32(si))
-				t_end_e := c.store.tuple_elem_at(td.scalar0 + u32(ti))
+				mut se_buf := TupleElementInfo{}
+				se := if !isnil(s_tptr) {
+					unsafe { &s_tptr[si] }
+				} else {
+					se_buf = c.store.tuple_elem_at(sd.scalar0 + u32(si))
+					&se_buf
+				}
+				mut t_end_buf := TupleElementInfo{}
+				t_end_e := if !isnil(t_tptr) {
+					unsafe { &t_tptr[ti] }
+				} else {
+					t_end_buf = c.store.tuple_elem_at(td.scalar0 + u32(ti))
+					&t_end_buf
+				}
 				if se.is_rest && !t_end_e.is_rest {
 					return .false_
 				}
@@ -3005,7 +3057,13 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 				}
 			}
 			for j in i .. s_mid_end {
-				se := c.store.tuple_elem_at(sd.scalar0 + u32(j))
+				mut se_buf := TupleElementInfo{}
+				se := if !isnil(s_tptr) {
+					unsafe { &s_tptr[j] }
+				} else {
+					se_buf = c.store.tuple_elem_at(sd.scalar0 + u32(j))
+					&se_buf
+				}
 				mut s_cmp := se.element_type
 				mut t_cmp := te.element_type
 				if (te.flags & elem_variadic) != 0 {
@@ -3024,7 +3082,13 @@ fn (mut c Checker) relate_tuple_types(_source mem.TypeId, _target mem.TypeId, sd
 			break
 		}
 		if i < s_len {
-			se := c.store.tuple_elem_at(sd.scalar0 + u32(i))
+			mut se_buf := TupleElementInfo{}
+			se := if !isnil(s_tptr) {
+				unsafe { &s_tptr[i] }
+			} else {
+				se_buf = c.store.tuple_elem_at(sd.scalar0 + u32(i))
+				&se_buf
+			}
 			if se.is_optional && !te.is_optional {
 				return .false_
 			}
@@ -3063,7 +3127,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 					if has_common {
 						break
 					}
-				} else if c.store.find_property_in_members(tm, sp_atom) != none {
+				} else if c.store.find_property_index_in_members(tm, sp_atom) >= 0 {
 					has_common = true
 					break
 				}
@@ -3084,10 +3148,12 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 		is_jsx := (sd.object_flags & of_jsx_attributes) != 0
 		use_t_lin := tm.props_len < 24 && !isnil(tm_ptr)
 		for si in 0 .. sm.props_len {
+			mut sp_buf := PropertyInfo{}
 			sp := if !isnil(sm_ptr) {
-				unsafe { sm_ptr[si] }
+				unsafe { &sm_ptr[si] }
 			} else {
-				c.store.prop_at(sm.props_start + si)
+				sp_buf = c.store.prop_at(sm.props_start + si)
+				&sp_buf
 			}
 			if is_jsx && c.atom_text(sp.name_atom).contains('-') {
 				continue
@@ -3100,7 +3166,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 						break
 					}
 				}
-			} else if c.store.find_property_in_members(tm, sp.name_atom) != none {
+			} else if c.store.find_property_index_in_members(tm, sp.name_atom) >= 0 {
 				found_t = true
 			}
 			if !found_t {
@@ -3108,7 +3174,7 @@ fn (mut c Checker) check_weak_and_excess_properties(source mem.TypeId, target me
 					state.error_code = 2353
 					state.error_prop_atom = sp.name_atom
 					state.error_tgt_ty = target
-					sp_dn := c.store.prop_decl_node(sp)
+					sp_dn := c.store.prop_decl_node(*sp)
 					if sp.decl_file() == c.sf.file_id && sp_dn != mem.nil_node_id {
 						state.error_node_override = sp_dn
 					}
@@ -3476,10 +3542,12 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			mut lazy_ok := true
 			mut lazy_res := Ternary.true_
 			for ti in 0 .. tm.props_len {
+				mut tp_buf := PropertyInfo{}
 				tp := if !isnil(tm_lazy_ptr) {
-					unsafe { tm_lazy_ptr[ti] }
+					unsafe { &tm_lazy_ptr[ti] }
 				} else {
-					c.store.prop_at(tm.props_start + ti)
+					tp_buf = c.store.prop_at(tm.props_start + ti)
+					&tp_buf
 				}
 				if tp.is_private() || tp.is_protected() || tp.has_write() {
 					lazy_ok = false
