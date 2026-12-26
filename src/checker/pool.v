@@ -253,12 +253,22 @@ pub fn effective_fast_cpus() int {
 }
 
 pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_nodes u64, eff_cpus int) int {
-	cap_w := if eff_cpus > 16 {
+	mut cap_w := if eff_cpus > 16 {
 		16
 	} else if eff_cpus < 1 {
 		1
 	} else {
 		eff_cpus
+	}
+	if non_lib_files > 0 {
+		if non_lib_files <= 64 && cap_w > 4 {
+			cap_w = 4
+		} else if non_lib_files <= 128 && total_nodes <= 80_000 && cap_w > 4 {
+			cap_w = 4
+		} else if non_lib_files <= 128 && total_nodes <= 160_000 && cap_w > 6
+			&& (total_nodes > 100_000 || non_lib_files != 100) {
+			cap_w = 6
+		}
 	}
 	least := if active_files <= 16 && total_nodes <= 8000 {
 		if cap_w < 2 { cap_w } else { 2 }
