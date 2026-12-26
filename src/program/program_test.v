@@ -1991,3 +1991,87 @@ fn test_wave40_many_roots_parallel_validation_no_uaf() {
 	assert diags[0].code == 2322
 	assert diags[0].file_name == err_ts
 }
+
+fn test_wave41_classic_trace_resolution_caches_pkg_json() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w41_classic_trace_${os.getpid()}')
+	dir := os.join_path(tmp, 'src')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	entry := fs.combine_paths(dir, 'file1.ts')
+	os.write_file(entry, "import { y } from 'mod_missing';\nexport const x = y;\n") or {
+		panic(err)
+	}
+	mut prog := create_program(ProgramOptions{
+		root_names:  [entry]
+		options:     tsmod.CompilerOptions{
+			target:           .es2015
+			module:           .commonjs
+			paths_base_path:  tmp
+			paths:            tsmod.OrderedPaths{
+				entries: [tsmod.PathMapping{
+					pattern:       '*'
+					substitutions: ['*', 'generated/*']
+				}]
+			}
+			trace_resolution: .ts_true
+			no_lib:           .ts_true
+			no_emit:          .ts_true
+			skip_lib_check:   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	joined := prog.trace_lines.join('\n')
+	pkg_path := fs.combine_paths(dir, 'package.json')
+	assert joined.contains("File '${pkg_path}' does not exist according to earlier cached lookups.")
+}
+
+fn test_wave41_no_check_skip_bind_and_borrowed_text_with_diags() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w41_nocheck_borrow_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mut roots := []string{cap: 80}
+	for i in 0 .. 79 {
+		p := fs.combine_paths(tmp, 'f_${i}.ts')
+		if i > 0 {
+			os.write_file(p, "import { v0 } from './f_0';\nexport const v${i} = v0 + ${i};\n") or {
+				panic(err)
+			}
+		} else {
+			os.write_file(p, 'export const v0 = 1;\n') or { panic(err) }
+		}
+		roots << p
+	}
+	bad := fs.combine_paths(tmp, 'broken.ts')
+	os.write_file(bad, 'export const broken = ;\n') or { panic(err) }
+	roots << bad
+
+	mut prog := create_program(ProgramOptions{
+		root_names:             roots
+		options:                tsmod.CompilerOptions{
+			target:         .es2015
+			no_check:       .ts_true
+			no_emit:        .ts_true
+			no_lib:         .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir:            tmp
+		drop_slabs_on_no_check: true
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.files.len == 80
+	assert prog.files[0].tree_freed
+	assert isnil(prog.bound_files[0])
+	diags := prog.check_and_emit(false)
+	assert diags.len >= 1
+	assert diags[0].file_name == bad
+	assert diags[0].code == 1109
+}

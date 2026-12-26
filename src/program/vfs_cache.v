@@ -402,7 +402,7 @@ fn (m &UnmanagedStrI32Map) get_or(key string, missing_val i32) i32 {
 		}
 		if s.hash == h && s.len == u32(key.len) {
 			unsafe {
-				if key == '' || C.memcmp(&m.text_arena[s.off], key.str, key.len) == 0 {
+				if key == '' || mem.mem_eq_simd(&m.text_arena[s.off], key.str, key.len) {
 					return s.val
 				}
 			}
@@ -505,6 +505,30 @@ fn (mut m UnmanagedStrI32Map) insert_if_absent(key string, val i32) bool {
 		idx = (idx + 1) & m.mask
 	}
 	return false
+}
+
+fn (m &UnmanagedStrI32Map) clone_unmanaged() UnmanagedStrI32Map {
+	if m.slots.len == 0 {
+		return UnmanagedStrI32Map{}
+	}
+	mut next_slots := mem.make_unmanaged_array[UnmanagedStrI32Slot](m.slots.len, m.slots.len)
+	unsafe {
+		C.memcpy(next_slots.data, m.slots.data, uint(m.slots.len) * sizeof(UnmanagedStrI32Slot))
+	}
+	mut next_arena := []u8{}
+	if m.text_arena.len > 0 {
+		next_arena = mem.make_unmanaged_array[u8](m.text_arena.len, m.text_arena.len)
+		unsafe {
+			C.memcpy(next_arena.data, m.text_arena.data, uint(m.text_arena.len))
+		}
+	}
+	return UnmanagedStrI32Map{
+		slots:      next_slots
+		text_arena: next_arena
+		mask:       m.mask
+		len:        m.len
+		grow:       m.grow
+	}
 }
 
 fn (mut m UnmanagedStrI32Map) clear() {
