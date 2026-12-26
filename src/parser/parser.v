@@ -450,7 +450,7 @@ fn (mut p Parser) push_import(id mem.NodeId) {
 
 @[inline]
 fn (mut p Parser) set_jsdoc_cache(node mem.NodeId, nodes []mem.NodeId) {
-	if p.jsdoc_cache.len == 0 && unsafe { isnil(p.jsdoc_cache.data) || p.jsdoc_cache.data == ast.empty_jsdoc_cache.data } {
+	if p.jsdoc_cache.len == 0 {
 		p.jsdoc_cache = map[u32][]mem.NodeId{}
 	}
 	p.jsdoc_cache[u32(node)] = nodes

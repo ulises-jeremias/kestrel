@@ -220,6 +220,40 @@ fn grow_unmanaged_array_raw[T](mut arr []T, min_cap int) {
 	}
 }
 
+@[inline]
+fn binder_je_bin_size(b uint) uint {
+	if b <= 8 {
+		return 8
+	}
+	if b <= 128 {
+		return (b + 15) & ~uint(15)
+	}
+	v := u64(b - 1)
+	mut msb := u32(0)
+	mut t := v
+	if (t >> 16) != 0 {
+		msb += 16
+		t >>= 16
+	}
+	if (t >> 8) != 0 {
+		msb += 8
+		t >>= 8
+	}
+	if (t >> 4) != 0 {
+		msb += 4
+		t >>= 4
+	}
+	if (t >> 2) != 0 {
+		msb += 2
+		t >>= 2
+	}
+	if (t >> 1) != 0 {
+		msb++
+	}
+	step := uint(1) << (msb - 2)
+	return uint((v + u64(step)) & ~u64(step - 1))
+}
+
 fn shrink_unmanaged_array[T](mut arr []T) {
 	if arr.data == unsafe { nil } {
 		return
@@ -234,12 +268,12 @@ fn shrink_unmanaged_array[T](mut arr []T) {
 	if arr.cap <= arr.len {
 		return
 	}
-	slack := arr.cap - arr.len
-	slack_bytes := slack * int(sizeof(T))
-	if slack_bytes < 32 && (slack <= 2 || slack * 8 <= arr.cap) {
+	keep_bytes := uint(arr.len) * uint(sizeof(T))
+	cap_bytes := uint(arr.cap) * uint(sizeof(T))
+	if binder_je_bin_size(keep_bytes) >= binder_je_bin_size(cap_bytes) {
 		return
 	}
-	next := unsafe { C.realloc(arr.data, uint(arr.len) * uint(sizeof(T))) }
+	next := unsafe { C.realloc(arr.data, keep_bytes) }
 	if next != unsafe { nil } {
 		unsafe {
 			arr.data = next

@@ -240,8 +240,6 @@ pub fn (mut sf SourceFileData) free_post_check_leaf(clear_text bool) {
 					v.free()
 				}
 			}
-		}
-		if !isnil(sf.jsdoc_cache.data) && sf.jsdoc_cache.data != empty_jsdoc_cache.data {
 			sf.jsdoc_cache.free()
 			sf.jsdoc_cache = empty_jsdoc_cache
 		}
@@ -327,8 +325,6 @@ pub fn (mut sf SourceFileData) free() {
 					v.free()
 				}
 			}
-		}
-		if !isnil(sf.jsdoc_cache.data) && sf.jsdoc_cache.data != empty_jsdoc_cache.data {
 			sf.jsdoc_cache.free()
 			sf.jsdoc_cache = empty_jsdoc_cache
 		}
