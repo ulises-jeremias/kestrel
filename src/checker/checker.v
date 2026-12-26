@@ -198,6 +198,13 @@ pub mut:
 	val u32
 }
 
+struct DeclContCacheEntry {
+mut:
+	sym       GlobalSymbolId
+	file_idx  int
+	container mem.NodeId
+}
+
 struct TagMemoEntry {
 	root        u32
 	member      mem.TypeId
@@ -398,6 +405,7 @@ pub mut:
 	sig_inst_l1_mask  u64
 	res_sym_l1        &ResSymL1Slot = unsafe { nil }
 	res_sym_l1_mask   u64
+	decl_cont_cache   [128]DeclContCacheEntry
 	tag_memo_map      mem.FlatMapU64[u32]
 	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
@@ -1056,9 +1064,9 @@ fn (c &Checker) should_skip_file_diagnostics(sf &ast.SourceFileData) bool {
 // Main File Checking Entrypoint
 // ============================================================================
 
-@[inline]
+@[direct_array_access; inline]
 pub fn (c &Checker) res_sym_l1_get(key u64) ?u32 {
-	if isnil(c.res_sym_l1) || key == 0 {
+	if _unlikely_(isnil(c.res_sym_l1) || key == 0) {
 		return none
 	}
 	idx := (((key ^ (key >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & c.res_sym_l1_mask
@@ -1069,9 +1077,9 @@ pub fn (c &Checker) res_sym_l1_get(key u64) ?u32 {
 	return none
 }
 
-@[inline]
+@[direct_array_access; inline]
 pub fn (mut c Checker) res_sym_l1_put(key u64, val u32) {
-	if isnil(c.res_sym_l1) || key == 0 {
+	if _unlikely_(isnil(c.res_sym_l1) || key == 0) {
 		return
 	}
 	idx := (((key ^ (key >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & c.res_sym_l1_mask
