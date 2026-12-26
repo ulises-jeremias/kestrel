@@ -634,15 +634,26 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 					continue
 				}
 				if b0 == `\t` {
-					s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos + 1, s.end)
+					mut sp := s.state.pos + 1
+					for _ in 0 .. 7 {
+						if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
+							sp++
+						} else {
+							break
+						}
+					}
+					if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
+						sp = mem.skip_spaces_tabs_simd(s.buf, sp, s.end)
+					}
+					s.state.pos = sp
 					continue
 				}
 				if b0 == `\n` {
 					s.state.token_flags |= ast.tok_preceding_line_break
 					s.state.pos++
 					mut sp := s.state.pos
-					for _ in 0 .. 4 {
-						if sp < s.end && s.buf[sp] == ` ` {
+					for _ in 0 .. 8 {
+						if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
 							sp++
 						} else {
 							break
@@ -661,8 +672,8 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 						s.state.pos++
 					}
 					mut sp := s.state.pos
-					for _ in 0 .. 4 {
-						if sp < s.end && s.buf[sp] == ` ` {
+					for _ in 0 .. 8 {
+						if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
 							sp++
 						} else {
 							break
