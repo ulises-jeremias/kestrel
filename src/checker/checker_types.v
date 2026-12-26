@@ -6793,7 +6793,17 @@ fn (c &Checker) sig_could_reference_any_tp(sig_id mem.SignatureId, tps &mem.Type
 	if sig.is_lazy_shell() {
 		base_sig := c.store.get_sig(sig.target)
 		if sig.type_params_len > 0 && sig.type_params_start != base_sig.type_params_start {
-			return true
+			for ti in 0 .. sig.type_params_len {
+				tp := c.store.type_list_at(sig.type_params_start + ti)
+				if tp_in_slice(tps, n, tp) {
+					return true
+				}
+				tpd := c.store.get(tp)
+				if c.type_could_reference_any_tp(tpd.type0, tps, n, depth + 1)
+					|| c.type_could_reference_any_tp(tpd.type1, tps, n, depth + 1) {
+					return true
+				}
+			}
 		}
 		if c.mapper_targets_could_reference_any_tp(sig.mapper, tps, n, depth + 1) {
 			return true
@@ -7497,27 +7507,34 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 		if d0.type0 != mem.nil_type_id && d0.kind == .type_reference && d0.scalar1 >= 1
 			&& d0.scalar1 <= 16 {
 			td0 := c.store.get(d0.type0)
-			if td0.kind == .interface && (td0.object_flags & of_alias_target) == 0
-				&& (c.store.get_tp_var_bits(d0.type0) & 3) == 1 {
-				mut all_conc := true
-				mut all_no_any := (c.store.get_tp_var_bits(d0.type0) & 12) == 4
-				for ai in 0 .. d0.scalar1 {
-					ta := c.store.type_list_at(d0.scalar0 + ai)
-					ta_bits := c.store.get_tp_var_bits(ta)
-					if (ta_bits & 3) != 1 {
-						all_conc = false
-						break
-					}
-					if (ta_bits & 12) != 4 {
-						all_no_any = false
-					}
+			if td0.kind == .interface && (td0.object_flags & of_alias_target) == 0 {
+				mut td0_bits := c.store.get_tp_var_bits(d0.type0)
+				if (td0_bits & 1) == 0 && (td0.object_flags & of_anonymous) == 0
+					&& c.interface_is_top_level(td0.symbol) {
+					c.store.set_tp_var_bits(d0.type0, 5)
+					td0_bits = 5
 				}
-				if all_conc {
-					c.store.set_tp_var_bits(ty, if all_no_any { u8(5) } else { u8(1) })
-					if !isnil(c.inst_l1) {
-						inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
+				if (td0_bits & 3) == 1 {
+					mut all_conc := true
+					mut all_no_any := (td0_bits & 12) == 4
+					for ai in 0 .. d0.scalar1 {
+						ta := c.store.type_list_at(d0.scalar0 + ai)
+						ta_bits := c.store.get_tp_var_bits(ta)
+						if (ta_bits & 3) != 1 {
+							all_conc = false
+							break
+						}
+						if (ta_bits & 12) != 4 {
+							all_no_any = false
+						}
 					}
-					return ty
+					if all_conc {
+						c.store.set_tp_var_bits(ty, if all_no_any { u8(5) } else { u8(1) })
+						if !isnil(c.inst_l1) {
+							inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
+						}
+						return ty
+					}
 				}
 			}
 		} else if d0.kind in [.object, .union, .intersection, .tuple, .type_reference] {
@@ -7533,6 +7550,115 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 			inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
 		}
 		return ty
+	}
+	if d0.kind == .union && d0.scalar1 == 2 && c.instantiation_depth < max_instantiation_depth - 2
+		&& c.current_inst_count + 4 <= max_instantiation_count {
+		u0 := c.store.type_list_at(d0.scalar0)
+		u1 := c.store.type_list_at(d0.scalar0 + 1)
+		seq0 := c.rules.cycle_seq
+		lim0 := c.rules.limit_seq
+		dseq0 := c.def_cycle_seq
+		nu0 := c.instantiate_type(u0, mapper)
+		nu1 := c.instantiate_type(u1, mapper)
+		if nu0 == u0 && nu1 == u1 {
+			if (tv_bits & 1) == 0 && c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0
+				&& c.def_cycle_seq == dseq0 {
+				b0 := c.store.known_tp_var_mask(u0)
+				b1 := c.store.known_tp_var_mask(u1)
+				if (b0 & 3) == 1 && (b1 & 3) == 1 {
+					c.store.set_tp_var_bits(ty, if (b0 & 12) == 4 && (b1 & 12) == 4 {
+						u8(5)
+					} else {
+						u8(1)
+					})
+				}
+			}
+			if !isnil(c.inst_l1) {
+				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
+			}
+			return ty
+		}
+		mut ubuf := [nu0, nu1]!
+		res_u := c.get_union_type(ptr_view(unsafe { &ubuf[0] }, 2))
+		mut final_u := res_u
+		if res_u != c.store.error_type && res_u != c.store.resolving_type
+			&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+			if c.store.shared {
+				final_u = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res_u)))
+			}
+			c.instantiation_cache.set(ikey, final_u)
+			if !isnil(c.inst_l1) {
+				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_u))
+			}
+		}
+		return final_u
+	}
+	if d0.kind == .type_reference && (d0.scalar1 == 1 || d0.scalar1 == 2)
+		&& d0.type0 != mem.nil_type_id && c.instantiation_depth < max_instantiation_depth - 2
+		&& c.current_inst_count + 4 <= max_instantiation_count {
+		td0_fast := c.store.get(d0.type0)
+		if td0_fast.kind == .interface && (td0_fast.object_flags & of_alias_target) == 0 {
+			mut is_non_alias_iface := true
+			if td0_fast.symbol != nil_global_symbol_id {
+				if (c.env.symbol_flags(td0_fast.symbol) & binder.sym_type_alias) != 0 {
+					is_non_alias_iface = false
+				}
+			}
+			if is_non_alias_iface {
+				a0 := c.store.type_list_at(d0.scalar0)
+				a1 := if d0.scalar1 == 2 {
+					c.store.type_list_at(d0.scalar0 + 1)
+				} else {
+					mem.nil_type_id
+				}
+				if c.get_active_inst(ikey) == none {
+					c.local_inst_count++
+					if c.instantiation_depth == 0 {
+						c.current_inst_count = 0
+						c.inst_budget_resets = 0
+					}
+					c.current_inst_count++
+					c.instantiation_depth++
+					seq0 := c.rules.cycle_seq
+					lim0 := c.rules.limit_seq
+					dseq0 := c.def_cycle_seq
+					c.push_active_inst(ikey, ty)
+					na0 := c.instantiate_type(a0, mapper)
+					na1 := if d0.scalar1 == 2 {
+						c.instantiate_type(a1, mapper)
+					} else {
+						mem.nil_type_id
+					}
+					c.pop_active_inst(ikey)
+					c.instantiation_depth--
+					res_tr := if na0 == a0 && na1 == a1 {
+						ty
+					} else if d0.scalar1 == 1 {
+						mut tr_buf := [na0]!
+						c.store.create_type_reference(d0.type0, ptr_view(unsafe { &tr_buf[0] },
+							1))
+					} else {
+						mut tr_buf2 := [na0, na1]!
+						c.store.create_type_reference(d0.type0, ptr_view(unsafe { &tr_buf2[0] },
+							2))
+					}
+					mut final_tr := res_tr
+					if res_tr != c.store.error_type && res_tr != c.store.resolving_type
+						&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0
+						&& c.def_cycle_seq == dseq0 {
+						if res_tr != ty && c.store.shared {
+							final_tr = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey,
+								u32(res_tr)))
+						}
+						c.instantiation_cache.set(ikey, final_tr)
+						if !isnil(c.inst_l1) {
+							inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_tr))
+						}
+					}
+					return final_tr
+				}
+			}
+		}
 	}
 	if (d0.kind == .object && ((d0.object_flags & of_single_signature_type) != 0
 		|| ((d0.object_flags & of_instantiated) != 0 && d0.type0 != mem.nil_type_id
@@ -8919,11 +9045,21 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 		if n1 > 16 {
 			return nil_mapper_id
 		}
-		for i in 0 .. n1 {
-			pair := c.store.mapper_pairs.get(md1.list_start() + u32(i))
-			tps[len] = pair.source
-			vals[len] = pair.target
-			len++
+		p_ptr := c.store.mapper_pairs.view_ptr(md1.list_start(), md1.list_len())
+		if !isnil(p_ptr) {
+			for i in 0 .. n1 {
+				pair := unsafe { p_ptr[i] }
+				tps[i] = pair.source
+				vals[i] = pair.target
+			}
+			len = n1
+		} else {
+			for i in 0 .. n1 {
+				pair := c.store.mapper_pairs.get(md1.list_start() + u32(i))
+				tps[i] = pair.source
+				vals[i] = pair.target
+			}
+			len = n1
 		}
 	} else if !append_mapper_pairs(c.store, m1, unsafe { &tps[0] }, unsafe { &vals[0] },
 		mut &len, 0) {
@@ -8935,8 +9071,13 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 	}
 	mut any_changed := false
 	for i in 0 .. n1 {
-		nv := c.instantiate_type(vals[i], m2)
-		if nv != vals[i] {
+		vi := vals[i]
+		vbits := c.store.get_tp_var_bits(vi)
+		if (vbits & 3) == 1 {
+			continue
+		}
+		nv := c.instantiate_type(vi, m2)
+		if nv != vi {
 			any_changed = true
 			vals[i] = nv
 		}
