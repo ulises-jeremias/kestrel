@@ -194,6 +194,7 @@ pub mut:
 	seen_common_js_module_indicator bool
 	has_module_cache                bool
 	file_is_strict                  bool
+	in_js_file                      bool
 	skip_flow                       bool
 	suppress_ident_flow             bool
 	not_const_enum_only_modules     []mem.SymbolId
@@ -372,6 +373,7 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		bound:                       unsafe { &out }
 		cached:                      cached
 		file_is_strict:              file_strict
+		in_js_file:                  sf.is_js()
 		skip_flow:                   skip_flow
 		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
@@ -1352,6 +1354,7 @@ const bkf_passthrough_always = u8(1) << 0
 const bkf_passthrough_skip_flow = u8(1) << 1
 const bkf_suppress_flow = u8(1) << 2
 const bkf_unsuppress_flow = u8(1) << 3
+const bkf_skip_stmt_flow = u8(1) << 4
 
 fn build_passthrough_kinds_table() []u8 {
 	mut tbl := []u8{len: ast.syntax_kind_count, init: u8(0)}
@@ -1461,6 +1464,21 @@ fn build_passthrough_kinds_table() []u8 {
 	}
 	tbl[int(ast.SyntaxKind.type_query)] |= bkf_unsuppress_flow
 	tbl[int(ast.SyntaxKind.computed_property_name)] |= bkf_unsuppress_flow
+	skip_stmt_flow_kinds := [
+		ast.SyntaxKind.class_declaration,
+		.function_declaration,
+		.interface_declaration,
+		.type_alias_declaration,
+		.enum_declaration,
+		.module_declaration,
+		.import_declaration,
+		.import_equals_declaration,
+		.export_declaration,
+		.namespace_export_declaration,
+	]
+	for k in skip_stmt_flow_kinds {
+		tbl[int(k)] |= bkf_skip_stmt_flow
+	}
 	return tbl
 }
 
@@ -1481,6 +1499,27 @@ fn (mut b Binder) bind(node mem.NodeId) {
 	b.bind_non_token(node, k, fl, u8((w0 >> 16) & 0xff))
 }
 
+@[noinline]
+fn (mut b Binder) bind_token_rare(child mem.NodeId, ck ast.SyntaxKind, fl ast.NodeFlags) {
+	if (fl & ast.nf_has_jsdoc) != 0 {
+		b.bind_jsdoc_for_node(child)
+	}
+	if ck == .this_keyword || ck == .super_keyword {
+		if ck == .this_keyword {
+			b.seen_this_keyword = true
+		}
+		if !b.skip_flow && b.current_flow != mem.nil_flow_id {
+			b.bound.set_flow(child, b.current_flow)
+		}
+	} else if ck == .private_identifier {
+		b.check_private_identifier(child)
+	}
+	if (fl & ast.nf_this_node_has_error) != 0 {
+		b.add_node_flags(child, ast.nf_this_node_or_any_sub_nodes_has_error)
+		b.seen_parse_error = true
+	}
+}
+
 @[direct_array_access; inline]
 fn (mut b Binder) bind_child(child mem.NodeId) {
 	if _unlikely_(child == mem.nil_node_id) {
@@ -1490,30 +1529,33 @@ fn (mut b Binder) bind_child(child mem.NodeId) {
 	ck := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
 	fl := b.sf.tree.pool.words[int(child) + 1]
 	if u16(ck) <= u16(ast.kind_last_token) {
-		if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
-			b.bind_jsdoc_for_node(child)
-		}
 		if ck == .identifier {
+			if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
+				b.bind_jsdoc_for_node(child)
+			}
 			if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 				b.bound.set_flow(child, b.current_flow)
 			}
 			if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
 				&& _likely_(b.sf.parse_diagnostics.len == 0) {
-				b.check_contextual_identifier(child)
+				txt_idx := int(ast.slot_text[u8((w0 >> 16) & 0xff)])
+				if _likely_(txt_idx >= 0) {
+					atom := mem.AtomId(b.sf.tree.pool.words[int(child) + mem.node_header_words +
+						txt_idx])
+					if _unlikely_(u32(atom) - 1 < b.cached.max_kw_atom) {
+						b.check_contextual_identifier_slow(child, atom)
+					}
+				}
 			}
-		} else if _unlikely_(ck == .this_keyword || ck == .super_keyword) {
-			if ck == .this_keyword {
-				b.seen_this_keyword = true
+			if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
+				b.add_node_flags(child, ast.nf_this_node_or_any_sub_nodes_has_error)
+				b.seen_parse_error = true
 			}
-			if !b.skip_flow && b.current_flow != mem.nil_flow_id {
-				b.bound.set_flow(child, b.current_flow)
-			}
-		} else if _unlikely_(ck == .private_identifier) {
-			b.check_private_identifier(child)
+			return
 		}
-		if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
-			b.add_node_flags(child, ast.nf_this_node_or_any_sub_nodes_has_error)
-			b.seen_parse_error = true
+		if _unlikely_(ck == .this_keyword || ck == .super_keyword || ck == .private_identifier
+			|| (fl & (ast.nf_has_jsdoc | ast.nf_this_node_has_error)) != 0) {
+			b.bind_token_rare(child, ck, fl)
 		}
 		return
 	}
@@ -1725,7 +1767,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 			b.bind_block_scoped_declaration(node, sym_interface, sym_interface_excludes)
 		}
 		.call_expression {
-			if is_in_js_file(b.sf, node) {
+			if _unlikely_(b.in_js_file) {
 				match get_assignment_declaration_kind_atoms(b.sf, node, b.cached.module_kw,
 					b.cached.exports_kw, b.cached.object_kw, b.cached.define_prop_kw) {
 					.object_define_property_value { b.bind_expando_property_assignment(node) }
@@ -1735,6 +1777,21 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 					else {}
 				}
 				b.bind_call_expression(node)
+			} else if _likely_(!b.in_assignment_pattern
+				&& b.current_flow != b.bound.unreachable_flow) {
+				mut this_err := (fl & ast.nf_this_node_has_error) != 0
+				saved_err := b.seen_parse_error
+				b.seen_parse_error = false
+				b.bind_each_child_cls(node, cls)
+				if _unlikely_(b.seen_parse_error) {
+					this_err = true
+				}
+				if _unlikely_(this_err) {
+					b.add_node_flags(node, ast.nf_this_node_or_any_sub_nodes_has_error)
+				}
+				b.seen_parse_error = saved_err || this_err
+				b.suppress_ident_flow = prev_sup
+				return
 			}
 		}
 		.type_alias_declaration {
@@ -2742,13 +2799,9 @@ fn (b &Binder) is_in_strict_mode(node mem.NodeId) bool {
 	return false
 }
 
-@[inline]
-fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
-	atom := fast_ident_atom(b.sf, node)
+@[noinline]
+fn (mut b Binder) check_contextual_identifier_slow(node mem.NodeId, atom mem.AtomId) {
 	c := &b.cached
-	if _likely_(u32(atom) - 1 >= c.max_kw_atom) {
-		return
-	}
 	is_future := (c.kw_implements != mem.empty_atom_id && atom == c.kw_implements)
 		|| (c.kw_interface != mem.empty_atom_id && atom == c.kw_interface)
 		|| (c.kw_let != mem.empty_atom_id && atom == c.kw_let)
@@ -2780,6 +2833,15 @@ fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
 			}
 		}
 	}
+}
+
+@[inline]
+fn (mut b Binder) check_contextual_identifier(node mem.NodeId) {
+	atom := fast_ident_atom(b.sf, node)
+	if _likely_(u32(atom) - 1 >= b.cached.max_kw_atom) {
+		return
+	}
+	b.check_contextual_identifier_slow(node, atom)
 }
 
 @[inline]
@@ -3131,18 +3193,8 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 	}
 
 	if !b.suppress_ident_flow && u16(k) >= u16(ast.kind_first_statement)
-		&& u16(k) <= u16(ast.kind_last_statement) && k !in [
-		ast.SyntaxKind.class_declaration,
-		.function_declaration,
-		.interface_declaration,
-		.type_alias_declaration,
-		.enum_declaration,
-		.module_declaration,
-		.import_declaration,
-		.import_equals_declaration,
-		.export_declaration,
-		.namespace_export_declaration,
-	] {
+		&& u16(k) <= u16(ast.kind_last_statement)
+		&& (bind_kind_flags[int(k)] & bkf_skip_stmt_flow) == 0 {
 		if b.current_flow != mem.nil_flow_id {
 			b.bound.set_flow(node, b.current_flow)
 		}
@@ -3266,6 +3318,8 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	mut walk := ast.class_walk[cls]
 	words := unsafe { &u32(b.sf.tree.pool.words.data) }
+	list_metas := b.sf.tree.list_metas
+	list_nodes := b.sf.tree.list_nodes
 	base := int(node) + mem.node_header_words
 	mut slot_idx := 0
 	for walk != 0 {
@@ -3273,26 +3327,24 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		val := unsafe { words[base + slot_idx] }
 		if val != 0 {
 			if ((u32(1) << code) & walk_list_mask) != 0 {
-				list_id := mem.NodeListId(val)
-				if list_id > mem.empty_node_list_id {
-					meta := b.sf.tree.list_meta(list_id)
-					start := int(meta.start)
-					end := start + int(meta.len)
+				list_id := int(val)
+				if list_id > int(mem.empty_node_list_id) && list_id < list_metas.len {
+					start := int(list_metas[list_id].start)
+					end := start + int(list_metas[list_id].len)
 					for i in start .. end {
-						child := b.sf.tree.list_nodes[i]
+						child := list_nodes[i]
 						if child != mem.nil_node_id {
 							b.bind_child(child)
 						}
 					}
 				}
 			} else if code == ast.walk_modifier_list {
-				list_id := mem.NodeListId(val)
-				if list_id > mem.empty_node_list_id {
-					meta := b.sf.tree.list_meta(list_id)
-					start := int(meta.start)
-					end := start + int(meta.len)
+				list_id := int(val)
+				if list_id > int(mem.empty_node_list_id) && list_id < list_metas.len {
+					start := int(list_metas[list_id].start)
+					end := start + int(list_metas[list_id].len)
 					for i in start .. end {
-						child := b.sf.tree.list_nodes[i]
+						child := list_nodes[i]
 						if child != mem.nil_node_id {
 							cw0 := unsafe { words[child] }
 							ck := unsafe { ast.SyntaxKind(u16(cw0 & 0xffff)) }
@@ -3321,12 +3373,11 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 
 @[direct_array_access]
 fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
-	if list_id <= mem.empty_node_list_id {
+	if list_id <= mem.empty_node_list_id || int(list_id) >= b.sf.tree.list_metas.len {
 		return
 	}
-	meta := b.sf.tree.list_meta(list_id)
-	start := int(meta.start)
-	end := start + int(meta.len)
+	start := int(b.sf.tree.list_metas[list_id].start)
+	end := start + int(b.sf.tree.list_metas[list_id].len)
 	for i in start .. end {
 		child := b.sf.tree.list_nodes[i]
 		if child != mem.nil_node_id {
@@ -3337,12 +3388,11 @@ fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
 
 @[direct_array_access]
 fn (mut b Binder) bind_each_statement_functions_first(statements mem.NodeListId) {
-	if statements <= mem.empty_node_list_id {
+	if statements <= mem.empty_node_list_id || int(statements) >= b.sf.tree.list_metas.len {
 		return
 	}
-	meta := b.sf.tree.list_meta(statements)
-	start := int(meta.start)
-	end := start + int(meta.len)
+	start := int(b.sf.tree.list_metas[statements].start)
+	end := start + int(b.sf.tree.list_metas[statements].len)
 	for i in start .. end {
 		n := b.sf.tree.list_nodes[i]
 		if n != mem.nil_node_id && b.sf.kind(n) == .function_declaration {

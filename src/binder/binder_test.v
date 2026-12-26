@@ -684,3 +684,20 @@ export function outer(flag: boolean) {
 	bf.free()
 	sf.free()
 }
+
+fn test_wave44_binder_fast_paths_ts_and_js() {
+	// Verify contextual keyword diagnostic still fires cleanly when inline check_contextual_identifier
+	// fast-path hits a keyword atom, plus JS expando calls.
+	ts_src := 'export function f() { return implements; }\nfunction g() { return 1; f(); }\n'
+	mut sf_ts, mut bf_ts := parse_and_bind('w44_ctx.ts', ts_src, .ts)
+	assert sf_ts.parse_diagnostics.len == 0
+	assert bf_ts.bind_diagnostics.any(it.code == 1214)
+	bf_ts.free()
+	sf_ts.free()
+
+	js_src := 'function F() {}\nObject.defineProperty(F, "b", { value: 2 });\n'
+	mut sf_js, mut bf_js := parse_and_bind('w44_js.js', js_src, .js)
+	assert bf_js.has_expando_assignments
+	bf_js.free()
+	sf_js.free()
+}

@@ -2171,3 +2171,71 @@ fn test_wave42_single_threaded_node_next_esm_trace_resolution() {
 	idx_rel := joined.index("Resolving module './' from '${jsx_rt}'") or { -1 }
 	assert idx_jsx >= 0 && idx_rel > idx_jsx
 }
+
+fn test_wave44_klib_stale_mtime_self_heal() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w44_klib_heal_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cache_dir := fs.combine_paths(tmp, 'cache')
+	lib_path := fs.combine_paths(tmp, 'lib.w44.d.ts')
+	src_text := 'interface W44Heal { value: number; }\n'
+	os.write_file(lib_path, src_text) or { panic(err) }
+
+	mut store1 := new_lib_snapshot_store(cache_dir)
+	store1.keep_in_memory = false
+	atoms1 := mem.new_preseeded_atom_table()
+	sf1 := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, src_text, .ts, atoms1, mem.new_cancel_token())
+	bf1 := binder.bind_source_file(&sf1, tsmod.CompilerOptions{})
+	store1.save_snapshot_with_stat('lib.w44.d.ts', lib_path, sf1.text, 'h_w44', 11,
+		&sf1, &bf1)
+
+	// Simulate fresh checkout / stale mtime with identical file contents.
+	os.utime(lib_path, 1700000100, 1700000100) or { panic(err) }
+
+	mut store2 := new_lib_snapshot_store(cache_dir)
+	store2.keep_in_memory = false
+	atoms2 := mem.new_preseeded_atom_table()
+	mut scratch := []u8{}
+	mut dyn_remap := []mem.AtomId{}
+	if _, _, _, _, _ := store2.try_instantiate_fast_ex_buf_with_lines('lib.w44.d.ts',
+		lib_path, lib_path, 11, atoms2, 1, false, true, true, true, mut scratch, mut dyn_remap) {
+		panic('expected stale mtime to miss stat fast check before healing')
+	}
+
+	// Text-verified fallback should hit AND heal `.v7.klib` stat header in place.
+	mut sf_h, mut bf_h := store2.try_instantiate('lib.w44.d.ts', lib_path, lib_path,
+		src_text, 11, atoms2, 1) or { panic('expected text-verified klib hit') }
+	unsafe {
+		if !isnil(bf_h) {
+			bf_h.free()
+		}
+		if !isnil(sf_h) {
+			sf_h.free()
+		}
+	}
+
+	// Next fast stat check must succeed without reading disk source text.
+	mut store3 := new_lib_snapshot_store(cache_dir)
+	store3.keep_in_memory = false
+	atoms3 := mem.new_preseeded_atom_table()
+	mut sf_fast, mut bf_fast, txt_fast, _, lcnt := store3.try_instantiate_fast_ex_buf_with_lines('lib.w44.d.ts',
+		lib_path, lib_path, 11, atoms3, 1, false, true, true, true, mut scratch, mut dyn_remap) or {
+		panic('expected healed .v7.klib stat fast hit')
+	}
+	assert txt_fast == ''
+	assert lcnt == u32(sf1.line_map.line_count())
+	assert sf_fast.node_count == sf1.node_count
+	unsafe {
+		if !isnil(bf_fast) {
+			bf_fast.free()
+		}
+		if !isnil(sf_fast) {
+			sf_fast.free()
+		}
+	}
+}

@@ -572,11 +572,26 @@ fn join_clean_child(dir string, child string) string {
 	return fs.combine_paths(dir, child)
 }
 
+@[direct_array_access; inline; noalloc]
+fn is_clean_dot_slash_rel(rel string) bool {
+	if rel.len < 3 || rel[0] != `.` || rel[1] != `/` || rel[rel.len - 1] == `/` {
+		return false
+	}
+	for i := 2; i < rel.len; i++ {
+		c := rel[i]
+		if c == `\\` {
+			return false
+		}
+		if c == `/` && i + 1 < rel.len && (rel[i + 1] == `.` || rel[i + 1] == `/`) {
+			return false
+		}
+	}
+	return true
+}
+
 @[inline]
 fn fast_join_clean_rel(dir string, rel string) string {
-	if dir != '' && rel.len >= 3 && rel[0] == `.` && rel[1] == `/` && !needs_path_norm(dir)
-		&& !rel[2..].contains('\\') && !rel[2..].contains('/.') && !rel[2..].contains('//')
-		&& rel[rel.len - 1] != `/` {
+	if dir != '' && is_clean_dot_slash_rel(rel) && !needs_path_norm(dir) {
 		n := dir.len + rel.len - 1
 		unsafe {
 			buf := malloc_noscan(n + 1)
