@@ -186,10 +186,12 @@ pub fn (mut t AstTree) freeze() {
 		&& t.pool.words.cap > t.pool.words.len + 16 {
 		mut a := unsafe { &array(&t.pool.words) }
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
-		next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
-		if next != unsafe { nil } {
-			a.data = next
-			a.cap = if a.len > 0 { a.len } else { 1 }
+		if je_bin_size(keep * sizeof(u32)) < je_bin_size(uint(a.cap) * sizeof(u32)) {
+			next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
+			if next != unsafe { nil } {
+				a.data = next
+				a.cap = if a.len > 0 { a.len } else { 1 }
+			}
 		}
 	}
 	if t.unmanaged_lists {

@@ -486,6 +486,28 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 	return -1
 }
 
+fn (mut c WorkerModResCache) reserve_init(slots_cap int) {
+	if c.slots.len != 0 || slots_cap <= 0 {
+		return
+	}
+	mut pow2 := 512
+	for pow2 < slots_cap {
+		pow2 <<= 1
+	}
+	c.rehash(pow2)
+	if c.key_arena.cap < 65536 {
+		mem.grow_unmanaged_array_raw(mut c.key_arena, 65536)
+	}
+	ent_cap := (pow2 * 3) >> 2
+	if c.entries.cap < ent_cap {
+		$if !gcboehm ? {
+			c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](ent_cap, 0)
+		} $else {
+			c.entries = []WorkerModResCacheEntry{cap: ent_cap}
+		}
+	}
+}
+
 fn (mut c WorkerModResCache) free() {
 	mem.free_unmanaged_array(mut c.slots)
 	mem.free_unmanaged_array(mut c.key_arena)
@@ -604,12 +626,33 @@ fn fast_join_clean_rel(dir string, rel string) string {
 	return fs.get_normalized_absolute_path(rel, dir)
 }
 
+@[inline]
+fn os_reg_file_exists_direct(path string) bool {
+	$if linux && !freestanding && !syscalls {
+		mut st := C.stat{}
+		unsafe {
+			if C.stat(&char(path.str), &st) != 0 {
+				return false
+			}
+			return (st.st_mode & os.s_ifmt) == os.s_ifreg
+		}
+	}
+	return os.is_file(path)
+}
+
 fn has_lib_files(dir string, fsys fs.VFS) bool {
 	if dir == '' {
 		return false
 	}
-	return fsys.file_exists(join_clean_child(dir, 'lib.es5.d.ts'))
-		|| fsys.file_exists(join_clean_child(dir, 'lib.d.ts'))
+	es5 := join_clean_child(dir, 'lib.es5.d.ts')
+	libd := join_clean_child(dir, 'lib.d.ts')
+	if fsys is fs.OsFS {
+		return os_reg_file_exists_direct(es5) || os_reg_file_exists_direct(libd)
+	}
+	if fsys is ShardedDirCache && fsys.is_os_fs {
+		return os_reg_file_exists_direct(es5) || os_reg_file_exists_direct(libd)
+	}
+	return fsys.file_exists(es5) || fsys.file_exists(libd)
 }
 
 // resolve_default_lib_dir locates the directory containing default `lib.*.d.ts` files.
@@ -625,15 +668,18 @@ pub fn resolve_default_lib_dir(explicit string, fsys fs.VFS, current_dir string)
 		} else {
 			raw_exe_dir
 		}
-		if has_lib_files(exe_dir, fsys) {
-			return exe_dir
-		}
 		adj_lib := join_clean_child(exe_dir, 'lib')
 		if has_lib_files(adj_lib, fsys) {
 			return adj_lib
 		}
-		mut cur := exe_dir
-		for _ in 0 .. 6 {
+		if has_lib_files(exe_dir, fsys) {
+			return exe_dir
+		}
+		mut cur := fs.get_directory_path(exe_dir)
+		for _ in 0 .. 5 {
+			if cur == '' || cur == exe_dir {
+				break
+			}
 			cand := join_clean_child(cur, 'lib')
 			if has_lib_files(cand, fsys) {
 				return cand
@@ -647,8 +693,8 @@ pub fn resolve_default_lib_dir(explicit string, fsys fs.VFS, current_dir string)
 	}
 	wd := os.getwd()
 	wd_norm := if needs_path_norm(wd) { fs.normalize_path(wd) } else { wd }
-	for start in [current_dir, wd_norm] {
-		if start == '' {
+	for s_idx, start in [current_dir, wd_norm] {
+		if start == '' || (s_idx == 1 && start == current_dir) {
 			continue
 		}
 		mut cur := if needs_path_norm(start) { fs.normalize_path(start) } else { start }
@@ -1822,6 +1868,7 @@ struct ProgramWorkerPool {
 	is_os_fs       bool
 	drop_no_check  bool
 	timing_mode    u8
+	init_pool_len  int
 	cancel         &mem.CancelToken = unsafe { nil }
 mut:
 	work_state       u64
@@ -1886,6 +1933,7 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 		is_os_fs:       is_os_fs
 		drop_no_check:  drop_no_check
 		timing_mode:    timing_mode
+		init_pool_len:  parsed_pool.len
 		cancel:         unsafe { cancel }
 		work_state:     u64(queue.len)
 		wake_sem:       sync.new_semaphore()
@@ -1902,14 +1950,18 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 }
 
 fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
+	if p.init_pool_len > 512 {
+		local_res.reserve_init(2048)
+	}
 	mut slot_ptrs := []&ParsedFileJobResult{len: 32, init: unsafe { &ParsedFileJobResult(nil) }}
-	mut push_refs := []u32{cap: 256}
-	mut lib_push_refs := []u32{cap: 64}
-	mut overflow_jobs := []PendingFileJob{}
+	mut push_refs := []u32{cap: 512}
+	mut lib_push_refs := []u32{cap: 128}
+	mut overflow_jobs := []PendingFileJob{cap: 64}
 	mut local_seen := UnmanagedPtrStrU8Set{}
+	local_seen.rehash(if p.init_pool_len > 512 { 1024 } else { 256 })
 	mut worker_nc := scanner.acquire_name_cache(p.atoms)
 	mut klib_scratch := []u8{cap: 65536}
-	mut dyn_remap_buf := []mem.AtomId{}
+	mut dyn_remap_buf := mem.make_unmanaged_array_raw[mem.AtomId](512, 0)
 	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(65537)) }
 	defer {
 		local_seen.clear()

@@ -3,7 +3,10 @@ module binder
 import ast
 import fs
 import mem
+import os
 import scanner
+
+fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
 
 const released_text_fs = fs.OsFS{
 	case_sensitive: true
@@ -16,8 +19,12 @@ mut:
 
 pub struct ErrorTextCache {
 pub mut:
-	file_id mem.FileId
-	text    string
+	file_id   mem.FileId
+	text      string
+	win_buf   &u8 = unsafe { nil }
+	win_cap   int
+	win_start int
+	win_len   int
 }
 
 @[inline]
@@ -28,7 +35,147 @@ pub fn (mut c ErrorTextCache) free() {
 		}
 		c.text = ''
 	}
+	if !isnil(c.win_buf) {
+		unsafe {
+			mem.free_noscan(c.win_buf)
+		}
+		c.win_buf = unsafe { nil }
+	}
+	c.win_cap = 0
+	c.win_start = 0
+	c.win_len = 0
 	c.file_id = mem.nil_file_id
+}
+
+fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, start_pos int, min_len int) (bool, int) {
+	$if linux && !freestanding && !syscalls {
+		if file_name.len == 0 || expected_text_len <= 0 || start_pos < 0
+			|| start_pos >= expected_text_len {
+			return false, 0
+		}
+		fd := unsafe { C.open(&char(file_name.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
+		if fd < 0 {
+			return false, 0
+		}
+		mut st := C.stat{}
+		if unsafe { C.fstat(fd, &st) } != 0 || u64(st.st_size) != u64(expected_text_len) {
+			unsafe {
+				C.close(fd)
+			}
+			return false, 0
+		}
+		rem := expected_text_len - start_pos
+		mut want := if min_len > 4096 { min_len } else { 4096 }
+		if want > rem {
+			want = rem
+		}
+		if c.win_cap < want + 1 {
+			next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
+			if !isnil(c.win_buf) {
+				unsafe {
+					mem.free_noscan(c.win_buf)
+				}
+			}
+			c.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
+			if isnil(c.win_buf) {
+				c.win_cap = 0
+				unsafe {
+					C.close(fd)
+				}
+				return false, 0
+			}
+			c.win_cap = next_cap
+		}
+		mut got := 0
+		for got < want {
+			nr := unsafe { C.pread(fd, c.win_buf + got, u64(want - got), i64(start_pos + got)) }
+			if nr < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				break
+			}
+			if nr == 0 {
+				break
+			}
+			got += int(nr)
+		}
+		unsafe {
+			C.close(fd)
+			c.win_buf[got] = 0
+		}
+		if got == 0 {
+			return false, 0
+		}
+		return true, got
+	}
+	return false, 0
+}
+
+@[inline]
+fn (mut c ErrorTextCache) window_at(sf &ast.SourceFileData, pos int, min_len int) (string, int) {
+	if sf.text.len > 0 {
+		return sf.text, 0
+	}
+	if c.file_id == sf.file_id && c.text.len > 0 {
+		return c.text, 0
+	}
+	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
+		eff_pos := if pos < 0 {
+			0
+		} else if pos > int(sf.text_len_cached) {
+			int(sf.text_len_cached)
+		} else {
+			pos
+		}
+		if c.file_id == sf.file_id && !isnil(c.win_buf) && eff_pos >= c.win_start
+			&& (eff_pos + min_len <= c.win_start + c.win_len
+				|| c.win_start + c.win_len >= int(sf.text_len_cached)) {
+			return unsafe { tos(c.win_buf, c.win_len) }, c.win_start
+		}
+		ok, got := c.read_window(sf.file_name, int(sf.text_len_cached), eff_pos, min_len)
+		if ok {
+			c.file_id = sf.file_id
+			c.win_start = eff_pos
+			c.win_len = got
+			return unsafe { tos(c.win_buf, got) }, eff_pos
+		}
+	}
+	return c.text_for(sf), 0
+}
+
+@[inline]
+fn skip_trivia_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) int {
+	win, base := cache.window_at(sf, pos, 256)
+	if win.len == 0 {
+		return pos
+	}
+	rel := skip_trivia(win, pos - base)
+	if rel == win.len && base + win.len < int(sf.text_len_cached) && base + win.len > 0 {
+		txt := cache.text_for(sf)
+		return skip_trivia(txt, pos)
+	}
+	return base + rel
+}
+
+@[inline]
+fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) ast.TextRange {
+	win, base := cache.window_at(sf, pos, 256)
+	if win.len == 0 {
+		return ast.TextRange{
+			pos: i32(pos)
+			end: i32(pos)
+		}
+	}
+	tr := get_range_of_token_in_text(sf, win, pos - base)
+	if int(tr.end) >= win.len && base + win.len < int(sf.text_len_cached) {
+		txt := cache.text_for(sf)
+		return get_range_of_token_in_text(sf, txt, pos)
+	}
+	return ast.TextRange{
+		pos: i32(base) + tr.pos
+		end: i32(base) + tr.end
+	}
 }
 
 @[inline]
@@ -174,15 +321,15 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 	}
 	k := sf.kind(node)
 	if k == .source_file {
-		txt := cache.text_for(sf)
-		pos := skip_trivia(txt, 0)
-		if pos == txt.len {
+		pos := skip_trivia_cached(sf, 0, mut cache)
+		txt_len := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
+		if txt_len > 0 && pos >= txt_len {
 			return ast.TextRange{
 				pos: 0
 				end: 0
 			}
 		}
-		return get_range_of_token_in_text(sf, txt, pos)
+		return get_range_of_token_cached(sf, pos, mut cache)
 	}
 	mut error_node := node
 	flags := sf.tree.flags(node)
@@ -203,8 +350,7 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 			error_node = fast_name_of(sf, node)
 		}
 		.case_clause, .default_clause {
-			txt := cache.text_for(sf)
-			start := skip_trivia(txt, int(sf.pos(node)))
+			start := skip_trivia_cached(sf, int(sf.pos(node)), mut cache)
 			mut end := int(sf.end(node))
 			stmts := fast_stmts_of(sf, node)
 			if sf.tree.list_len(stmts) > 0 {
@@ -216,22 +362,41 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 			}
 		}
 		.return_statement, .yield_expression {
-			txt := cache.text_for(sf)
-			pos := skip_trivia(txt, int(sf.pos(node)))
-			return get_range_of_token_in_text(sf, txt, pos)
+			pos := skip_trivia_cached(sf, int(sf.pos(node)), mut cache)
+			return get_range_of_token_cached(sf, pos, mut cache)
 		}
 		.constructor {
 			if (flags & ast.nf_reparsed) == 0 {
-				txt := cache.text_for(sf)
-				mut sc := scanner.new_scanner(txt, sf.language_variant, .es_next, sf.tree.atoms)
-				sc.reset_state(int(sf.pos(node)))
+				start_pos := int(sf.pos(node))
+				span := int(sf.end(node)) - start_pos + 16
+				win, base := cache.window_at(sf, start_pos, if span > 256 { span } else { 256 })
+				mut sc := scanner.new_scanner(win, sf.language_variant, .es_next, sf.tree.atoms)
+				sc.reset_state(start_pos - base)
 				mut tok := sc.scan()
 				for tok != .constructor_keyword && tok != .string_literal && tok != .end_of_file {
 					tok = sc.scan()
 				}
+				if tok == .end_of_file && base + win.len < int(sf.text_len_cached) {
+					sc.free()
+					txt := cache.text_for(sf)
+					mut sc2 := scanner.new_scanner(txt, sf.language_variant, .es_next,
+						sf.tree.atoms)
+					sc2.reset_state(start_pos)
+					mut tok2 := sc2.scan()
+					for tok2 != .constructor_keyword && tok2 != .string_literal
+						&& tok2 != .end_of_file {
+						tok2 = sc2.scan()
+					}
+					tr2 := ast.TextRange{
+						pos: i32(sc2.token_start())
+						end: i32(sc2.token_end())
+					}
+					sc2.free()
+					return tr2
+				}
 				tr := ast.TextRange{
-					pos: i32(sc.token_start())
-					end: i32(sc.token_end())
+					pos: i32(base + sc.token_start())
+					end: i32(base + sc.token_end())
 				}
 				sc.free()
 				return tr
@@ -240,8 +405,7 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 		else {}
 	}
 	if error_node == mem.nil_node_id {
-		txt := cache.text_for(sf)
-		return get_range_of_token_in_text(sf, txt, int(sf.pos(node)))
+		return get_range_of_token_cached(sf, int(sf.pos(node)), mut cache)
 	}
 	mut pos := int(sf.pos(error_node))
 	end := int(sf.end(error_node))
@@ -271,8 +435,7 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 			&& end - pos == sf.tree.literal_text(error_node).len + 2 {
 			// Exact un-padded unescaped quoted literal span.
 		} else {
-			txt := cache.text_for(sf)
-			pos = skip_trivia(txt, pos)
+			pos = skip_trivia_cached(sf, pos, mut cache)
 		}
 	}
 	return ast.TextRange{
