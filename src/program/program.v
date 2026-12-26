@@ -11,6 +11,7 @@ import module as tsmod
 import os
 import parser
 import runtime
+import scanner
 import sync
 import sync.stdatomic
 import time
@@ -210,6 +211,8 @@ struct ResolvedRefJob {
 	is_import   bool
 	imp_node    mem.NodeId
 	is_file_dep bool
+mut:
+	dst_pool_idx i32 = -1
 }
 
 struct MissingRefDiagInfo {
@@ -950,6 +953,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 			queue.push_idx(i32(qi), j.is_lib, is_heavy)
 		}
 		mut local_res := WorkerModResCache{}
+		mut worker_nc := scanner.acquire_name_cache(atoms)
 		mut klib_scratch := []u8{cap: 65536}
 		mut dyn_remap_buf := []mem.AtomId{}
 		read_scratch := unsafe { &u8(mem.alloc_noscan_raw(65536)) }
@@ -963,26 +967,30 @@ pub fn create_program(opts ProgramOptions) &Program {
 			p_idx := int(q_item & q_pool_idx_mask)
 			mut r := parsed_pool.slot_ptr(p_idx)
 			process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
-				opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut klib_scratch,
-				mut dyn_remap_buf, read_scratch, 65536, lib_dir, case_sensitive, allow_js,
-				is_inc, explain, is_os_fs, drop_no_check_slabs, timing_mode, prog.cancel, mut r)
+				opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut worker_nc,
+				mut klib_scratch, mut dyn_remap_buf, read_scratch, 65536, lib_dir, case_sensitive,
+				allow_js, is_inc, explain, is_os_fs, drop_no_check_slabs, timing_mode, prog.cancel, mut r)
 			if r.ok {
-				for rr in r.next_refs {
+				for mut rr in r.next_refs {
 					cand_idx := i32(parsed_pool.len)
 					if seen_pool.insert_if_absent(rr.job.canon_path, cand_idx) {
 						next_idx := parsed_pool.alloc_slot()
+						rr.dst_pool_idx = next_idx
 						mut next_slot := parsed_pool.slot_ptr(int(next_idx))
 						next_slot.job = rr.job
 						next_slot.job.pool_idx = next_idx
 						is_heavy := rr.job.is_lib && (rr.job.lib_base.starts_with('lib.dom')
 							|| rr.job.lib_base.starts_with('lib.webworker'))
 						queue.push_idx(next_idx, rr.job.is_lib, is_heavy)
+					} else {
+						rr.dst_pool_idx = seen_pool.get_or(rr.job.canon_path, -1)
 					}
 				}
 			}
 		}
 		queue.free()
 		local_res.free()
+		scanner.release_name_cache(mut worker_nc, atoms)
 		unsafe {
 			klib_scratch.free()
 			if !isnil(read_scratch) {
@@ -1170,7 +1178,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 			src_fid := prog.files[f_idx].file_id
 			for rr in r.next_refs {
 				if rr.is_import || rr.is_file_dep {
-					dst_p_idx := seen_pool.get_or(rr.job.canon_path, -1)
+					dst_p_idx := if rr.dst_pool_idx >= 0 {
+						int(rr.dst_pool_idx)
+					} else {
+						seen_pool.get_or(rr.job.canon_path, -1)
+					}
 					if dst_p_idx >= 0 {
 						dst_fp1 := pool_to_file_p1[dst_p_idx]
 						if dst_fp1 > 0 {
@@ -1465,10 +1477,22 @@ fn default_lib_file_priority(file_name string, lib_dir_canon string, case_sensit
 }
 
 fn collect_dfs_job(job PendingFileJob, mut parsed_pool ParsedResultPool, canon_to_pool_idx &UnmanagedStrI32Map, lib_dir_canon string, dedup_pkgs bool, owns_atoms bool, mut st DfsCollectState) {
-	p_idx := int(canon_to_pool_idx.get_or(job.canon_path, -2))
+	p_idx := if job.pool_idx >= 0 {
+		int(job.pool_idx)
+	} else {
+		int(canon_to_pool_idx.get_or(job.canon_path, -2))
+	}
 	if p_idx < 0 || p_idx >= parsed_pool.len {
 		return
 	}
+	if st.visited_pool[p_idx] {
+		return
+	}
+	collect_dfs_job_idx(p_idx, job, mut parsed_pool, canon_to_pool_idx, lib_dir_canon,
+		dedup_pkgs, owns_atoms, mut st)
+}
+
+fn collect_dfs_job_idx(p_idx int, job PendingFileJob, mut parsed_pool ParsedResultPool, canon_to_pool_idx &UnmanagedStrI32Map, lib_dir_canon string, dedup_pkgs bool, owns_atoms bool, mut st DfsCollectState) {
 	mut r := parsed_pool.slot_ptr(p_idx)
 	if r.unreadable {
 		return
@@ -1502,9 +1526,18 @@ fn collect_dfs_job(job PendingFileJob, mut parsed_pool ParsedResultPool, canon_t
 		}
 		st.pkg_to_canon[eff_pkg] = job.canon_path
 	}
-	for rr in r.next_refs {
-		collect_dfs_job(rr.job, mut parsed_pool, canon_to_pool_idx, lib_dir_canon, dedup_pkgs,
-			owns_atoms, mut st)
+	for mut rr in r.next_refs {
+		mut dst_idx := int(rr.dst_pool_idx)
+		if dst_idx < 0 {
+			dst_idx = int(canon_to_pool_idx.get_or(rr.job.canon_path, -2))
+			if dst_idx >= 0 {
+				rr.dst_pool_idx = i32(dst_idx)
+			}
+		}
+		if dst_idx >= 0 && dst_idx < parsed_pool.len && !st.visited_pool[dst_idx] {
+			collect_dfs_job_idx(dst_idx, rr.job, mut parsed_pool, canon_to_pool_idx,
+				lib_dir_canon, dedup_pkgs, owns_atoms, mut st)
+		}
 	}
 	is_lib_entry := r.job.is_lib
 		|| (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
@@ -1665,11 +1698,13 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	mut lib_push_refs := []u32{cap: 64}
 	mut overflow_jobs := []PendingFileJob{}
 	mut local_seen := UnmanagedPtrStrU8Set{}
+	mut worker_nc := scanner.acquire_name_cache(p.atoms)
 	mut klib_scratch := []u8{cap: 65536}
 	mut dyn_remap_buf := []mem.AtomId{}
 	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(65536)) }
 	defer {
 		local_seen.clear()
+		scanner.release_name_cache(mut worker_nc, p.atoms)
 		unsafe {
 			klib_scratch.free()
 			if !isnil(read_scratch) {
@@ -1810,10 +1845,10 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 		for i in 0 .. bcount {
 			mut r := slot_ptrs[i]
 			process_single_file_job(p.fsys, p.atoms, p.opts, p.target, p.lib_cache,
-				p.file_cache, p.resolver, p.res_mode_cache, mut local_res, mut klib_scratch,
-				mut dyn_remap_buf, read_scratch, 65536, p.lib_dir, p.case_sensitive,
-				p.allow_js, p.compute_hash, p.explain_files, p.is_os_fs, p.drop_no_check,
-				p.timing_mode, p.cancel, mut r)
+				p.file_cache, p.resolver, p.res_mode_cache, mut local_res, mut worker_nc,
+				mut klib_scratch, mut dyn_remap_buf, read_scratch, 65536, p.lib_dir,
+				p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files, p.is_os_fs,
+				p.drop_no_check, p.timing_mode, p.cancel, mut r)
 			if r.ok {
 				if r.next_refs.len < 65536 {
 					hi := u32(i) << 16
@@ -1850,12 +1885,16 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				cand_idx := i32(p.parsed_pool.len)
 				if p.seen_pool.insert_if_absent(lj.canon_path, cand_idx) {
 					next_idx := p.parsed_pool.alloc_slot()
+					slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
 					mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
 					next_slot.job = lj
 					next_slot.job.pool_idx = next_idx
 					is_heavy := lj.lib_base.starts_with('lib.dom')
 						|| lj.lib_base.starts_with('lib.webworker')
 					p.queue.push_idx(next_idx, lj.is_lib, is_heavy)
+				} else {
+					slot_ptrs[bi].next_refs[rj].dst_pool_idx = p.seen_pool.get_or(lj.canon_path,
+						-1)
 				}
 			}
 			// Schedule lib.dom*.d.ts immediately at front of unclaimed queue so it never stalls the tail
@@ -1881,12 +1920,16 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			cand_idx := i32(p.parsed_pool.len)
 			if p.seen_pool.insert_if_absent(nj.canon_path, cand_idx) {
 				next_idx := p.parsed_pool.alloc_slot()
+				slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
 				mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
 				next_slot.job = nj
 				next_slot.job.pool_idx = next_idx
 				is_heavy := nj.is_lib
 					&& (nj.lib_base.starts_with('lib.dom') || nj.lib_base.starts_with('lib.webworker'))
 				p.queue.push_idx(next_idx, nj.is_lib, is_heavy)
+			} else {
+				slot_ptrs[bi].next_refs[rj].dst_pool_idx = p.seen_pool.get_or(nj.canon_path,
+					-1)
 			}
 		}
 		for oj in overflow_jobs {
@@ -2852,7 +2895,7 @@ fn read_os_source_fast_buf(path string, scratch &u8, scratch_cap int) (u8, strin
 	return 0, ''
 }
 
-fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, read_scratch &u8, read_scratch_cap int, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, timing_mode u8, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
+fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut worker_nc mem.NameCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, read_scratch &u8, read_scratch_cap int, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, timing_mode u8, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.implied_format = .commonjs
 	job := &res.job
 	want_diag_times := timing_mode >= 1
@@ -2981,10 +3024,10 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	tp0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 	sk := ast.script_kind_from_file_name(job.file_name)
 	mut sf_ptr := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
-	parser.parse_source_file_into(mut sf_ptr, ast.SourceFileParseOptions{
+	parser.parse_source_file_into_with_cache(mut sf_ptr, ast.SourceFileParseOptions{
 		file_name: job.file_name
 		path:      job.canon_path
-	}, text, sk, atoms, cancel)
+	}, text, sk, atoms, mut worker_nc, cancel)
 	tp1 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 
 	mut bf_ptr := unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }
@@ -3841,6 +3884,38 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 						if sf.jsdoc_diagnostics.cap > 0 {
 							sf.jsdoc_diagnostics.free()
 							sf.jsdoc_diagnostics = []diag.Diagnostic{}
+						}
+						if sf.referenced_files.cap > 0 {
+							sf.referenced_files.free()
+							sf.referenced_files = []ast.FileReference{}
+						}
+						if sf.type_reference_directives.cap > 0 {
+							sf.type_reference_directives.free()
+							sf.type_reference_directives = []ast.FileReference{}
+						}
+						if sf.lib_directives.cap > 0 {
+							sf.lib_directives.free()
+							sf.lib_directives = []ast.FileReference{}
+						}
+						if sf.amd_dependencies.cap > 0 {
+							sf.amd_dependencies.free()
+							sf.amd_dependencies = []string{}
+						}
+						if sf.pragmas.cap > 0 {
+							sf.pragmas.free()
+							sf.pragmas = []ast.Pragma{}
+						}
+						if sf.module_augmentations.cap > 0 {
+							sf.module_augmentations.free()
+							sf.module_augmentations = []mem.NodeId{}
+						}
+						if sf.ambient_module_names.cap > 0 {
+							sf.ambient_module_names.free()
+							sf.ambient_module_names = []string{}
+						}
+						if !p.options.fast.is_true() && sf.imports.cap > 0 {
+							sf.imports.free()
+							sf.imports = []mem.NodeId{}
 						}
 					}
 				}
