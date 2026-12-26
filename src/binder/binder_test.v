@@ -3,6 +3,7 @@ module binder
 import ast
 import mem
 import module as mod
+import os
 import parser
 
 fn parse_and_bind(file_name string, src string, sk ast.ScriptKind) (ast.SourceFileData, BoundFile) {
@@ -761,4 +762,84 @@ class Derived extends Base {
 	assert bf_cjs.common_js_module_indicator != mem.nil_node_id
 	bf_cjs.free()
 	sf_cjs.free()
+}
+
+fn test_wave45_error_text_cache_window_pread() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w45_err_win_${os.getpid()}.ts')
+	pad := 'export const pad_val_line_w45 = 1234567890;\n'
+	src := pad.repeat(140) +
+		'class W45 {\n  /* leading */ constructor() {}\n  check() {\n    /* ret */ return 42;\n  }\n}\n'
+	os.write_file(tmp, src) or { panic(err) }
+	defer {
+		os.rm(tmp) or {}
+	}
+
+	atoms := mem.new_atom_table()
+	mut sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: tmp
+		path:      tmp
+	}, src, .ts, atoms, unsafe { nil })
+	defer {
+		sf.free()
+	}
+
+	stmts := sf.tree.list_slice(sf.tree.statements_of(sf.root))
+	assert stmts.len >= 2
+	cls_node := stmts[stmts.len - 1]
+	members := sf.tree.list_slice(sf.tree.members_of(cls_node))
+	assert members.len >= 2
+	ctor_node := members[0]
+	meth_node := members[1]
+	meth_body := fast_body_of(&sf, meth_node)
+	ret_stmt := sf.tree.list_slice(sf.tree.statements_of(meth_body))[0]
+
+	mut mem_cache := ErrorTextCache{}
+	r_src_exp := get_error_range_for_node_cached(&sf, sf.root, mut mem_cache)
+	r_ctor_exp := get_error_range_for_node_cached(&sf, ctor_node, mut mem_cache)
+	r_ret_exp := get_error_range_for_node_cached(&sf, ret_stmt, mut mem_cache)
+	mem_cache.free()
+
+	// Release sf.text like Program.release_non_pretty_source_texts and verify bounded pread window parity.
+	sf.text_len_cached = u32(src.len)
+	sf.text = ''
+
+	mut disk_cache := ErrorTextCache{}
+	defer {
+		disk_cache.free()
+	}
+	r_src_got := get_error_range_for_node_cached(&sf, sf.root, mut disk_cache)
+	r_ctor_got := get_error_range_for_node_cached(&sf, ctor_node, mut disk_cache)
+	r_ret_got := get_error_range_for_node_cached(&sf, ret_stmt, mut disk_cache)
+
+	assert disk_cache.text == ''
+	assert disk_cache.win_len > 0 && disk_cache.win_len <= 4096
+	assert r_src_got == r_src_exp
+	assert r_ctor_got == r_ctor_exp
+	assert r_ret_got == r_ret_exp
+
+	// Also verify >4KB leading comment fallback matches full-file reading cleanly.
+	tmp_fb := os.join_path(os.temp_dir(), 'kestrel_w45_err_fb_${os.getpid()}.ts')
+	src_fb := ('// ' + 'x'.repeat(120) + '\n').repeat(45) + 'export const ok = 1;\n'
+	os.write_file(tmp_fb, src_fb) or { panic(err) }
+	defer {
+		os.rm(tmp_fb) or {}
+	}
+	mut sf_fb := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: tmp_fb
+		path:      tmp_fb
+	}, src_fb, .ts, atoms, unsafe { nil })
+	defer {
+		sf_fb.free()
+	}
+	mut mc2 := ErrorTextCache{}
+	r_fb_exp := get_error_range_for_node_cached(&sf_fb, sf_fb.root, mut mc2)
+	mc2.free()
+	sf_fb.text_len_cached = u32(src_fb.len)
+	sf_fb.text = ''
+	mut dc2 := ErrorTextCache{}
+	defer {
+		dc2.free()
+	}
+	r_fb_got := get_error_range_for_node_cached(&sf_fb, sf_fb.root, mut dc2)
+	assert r_fb_got == r_fb_exp
 }

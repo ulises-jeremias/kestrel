@@ -21,6 +21,36 @@ const klib_version = u32(7)
 
 fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
 
+fn write_all_fd(fd int, ptr &u8, total int) bool {
+	mut off := 0
+	for off < total {
+		nw := unsafe { C.write(fd, voidptr(ptr + off), total - off) }
+		if nw <= 0 {
+			if nw < 0 && C.errno == C.EINTR {
+				continue
+			}
+			return false
+		}
+		off += int(nw)
+	}
+	return true
+}
+
+fn write_file_posix(path string, ptr &u8, total int) bool {
+	$if linux && !freestanding && !syscalls {
+		fd := unsafe { C.open(&char(path.str), C.O_WRONLY | C.O_CREAT | C.O_TRUNC | C.O_CLOEXEC, 0o644) }
+		if fd < 0 {
+			return false
+		}
+		ok := write_all_fd(fd, ptr, total)
+		unsafe {
+			C.close(fd)
+		}
+		return ok
+	}
+	return false
+}
+
 const klib_endian_tag = u32(0x12345678)
 
 // compute_text_fingerprint computes a 128-bit content fingerprint for snapshot cache keys.
@@ -698,41 +728,77 @@ pub fn (mut s LibSnapshotStore) try_instantiate(lib_name string, file_name strin
 			view := unsafe { mp.bytes() }
 			if !s.keep_in_memory {
 				if check_klib_v6_text(view, target, u64(text.len), h0, h1) {
-					mut healed := []u8{}
-					if file_name != '' {
-						stat_ok, st_sz, st_ms, st_mns := stat_os_lib_file(file_name)
-						if stat_ok && !check_klib_v6_stat(view, target, st_sz, st_ms, st_mns) {
-							healed = []u8{len: view.len}
-							unsafe {
-								C.memcpy(healed.data, view.data, uint(view.len))
-							}
-							write_u64_le_at(mut healed, 16, st_sz)
-							write_u64_le_at(mut healed, 24, u64(st_ms))
-							write_u64_le_at(mut healed, 32, u64(st_mns))
+					mut need_heal := false
+					mut st_sz := u64(0)
+					mut st_ms := i64(0)
+					mut st_mns := i64(0)
+					if file_name != '' && view.len >= 40 {
+						stat_ok, ssz, sms, smns := stat_os_lib_file(file_name)
+						if stat_ok && !check_klib_v6_stat(view, target, ssz, sms, smns) {
+							need_heal = true
+							st_sz = ssz
+							st_ms = sms
+							st_mns = smns
 						}
 					}
 					if sf_dir, bf_dir, _ := instantiate_klib_v6_direct(view, file_name,
 						path, text, atoms, file_id) {
-						mp.close()
-						if healed.len >= 40 {
-							tmp_path := '${disk_path}.heal.${os.getpid()}.${u64(voidptr(sf_dir))}'
-							if _ := os.write_file_array(tmp_path, healed) {
-								os.mv(tmp_path, disk_path) or {
+						mut wrote_heal := false
+						mut tmp_path := ''
+						if need_heal {
+							tmp_path = '${disk_path}.heal.${os.getpid()}.${u64(voidptr(sf_dir))}'
+							$if linux && !freestanding && !syscalls {
+								wfd := unsafe { C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_TRUNC | C.O_CLOEXEC, 0o644) }
+								if wfd >= 0 {
+									mut hdr := []u8{len: 40}
+									unsafe {
+										C.memcpy(hdr.data, view.data, 40)
+									}
+									write_u64_le_at(mut hdr, 16, st_sz)
+									write_u64_le_at(mut hdr, 24, u64(st_ms))
+									write_u64_le_at(mut hdr, 32, u64(st_mns))
+									ok1 := write_all_fd(wfd, unsafe { &u8(hdr.data) },
+										40)
+									ok2 := if ok1 && view.len > 40 {
+										write_all_fd(wfd, unsafe { &u8(view.data) + 40 },
+											view.len - 40)
+									} else {
+										ok1
+									}
+									unsafe {
+										C.close(wfd)
+										hdr.free()
+									}
+									wrote_heal = ok1 && ok2
+									if !wrote_heal {
+										os.rm(tmp_path) or {}
+									}
+								}
+							} $else {
+								mut healed := []u8{len: view.len}
+								unsafe {
+									C.memcpy(healed.data, view.data, uint(view.len))
+								}
+								write_u64_le_at(mut healed, 16, st_sz)
+								write_u64_le_at(mut healed, 24, u64(st_ms))
+								write_u64_le_at(mut healed, 32, u64(st_mns))
+								if _ := os.write_file_array(tmp_path, healed) {
+									wrote_heal = true
+								} else {
 									os.rm(tmp_path) or {}
 								}
-							} else {
-								os.rm(tmp_path) or {}
+								unsafe {
+									healed.free()
+								}
 							}
-							unsafe {
-								healed.free()
+						}
+						mp.close()
+						if wrote_heal {
+							os.mv(tmp_path, disk_path) or {
+								os.rm(tmp_path) or {}
 							}
 						}
 						return sf_dir, bf_dir
-					}
-					if healed.cap > 0 {
-						unsafe {
-							healed.free()
-						}
 					}
 				}
 				mp.close()
@@ -852,12 +918,23 @@ pub fn (mut s LibSnapshotStore) save_snapshot_with_stat(lib_name string, file_na
 		}
 		encoded := encode_lib_snapshot(snap_ptr)
 		tmp_path := '${disk_path}.tmp.${os.getpid()}'
-		os.write_file_array(tmp_path, encoded) or {
-			os.rm(tmp_path) or {}
-			return
+		mut wrote := false
+		$if linux && !freestanding && !syscalls {
+			wrote = write_file_posix(tmp_path, unsafe { &u8(encoded.data) }, encoded.len)
+			if !wrote {
+				os.rm(tmp_path) or {}
+			}
+		} $else {
+			if _ := os.write_file_array(tmp_path, encoded) {
+				wrote = true
+			} else {
+				os.rm(tmp_path) or {}
+			}
 		}
-		os.mv(tmp_path, disk_path) or {
-			os.rm(tmp_path) or {}
+		if wrote {
+			os.mv(tmp_path, disk_path) or {
+				os.rm(tmp_path) or {}
+			}
 		}
 	}
 }
