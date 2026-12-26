@@ -6,79 +6,111 @@ import mem
 // ── JSX / TSX Parsing ─────────────────────────────────────────────────────────
 
 fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment(in_children bool) mem.NodeId {
+	return p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(in_children, false,
+		-1, false)
+}
+
+fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment_ctx(in_children bool, in_expr_ctx bool, top_invalid_pos i32, must_be_unary bool) mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.less_than_token)
+	mut result := mem.nil_node_id
 	if p.token == .greater_than_token {
-		return p.parse_jsx_fragment_after_less_than(pos, in_children)
-	}
-	tag_name := p.parse_jsx_element_name()
-	targs := p.try_parse_type_arguments()
-	attrs := p.parse_jsx_attributes()
-	p.jsx_re_scan_greater_token()
-	if p.token == .slash_token {
-		p.next_token()
+		result = p.parse_jsx_fragment_after_less_than(pos, in_children)
+	} else {
+		tag_name := p.parse_jsx_element_name()
+		targs := p.try_parse_type_arguments()
+		attrs := p.parse_jsx_attributes()
 		p.jsx_re_scan_greater_token()
-		end := i32(p.sc.token_end())
-		if in_children {
+		if p.token == .slash_token {
+			p.next_token()
+			p.jsx_re_scan_greater_token()
+			end := i32(p.sc.token_end())
+			if in_children {
+				if p.token != .greater_than_token {
+					p.parse_error_at_current_token(1005, '>')
+				}
+			} else {
+				p.parse_expected(.greater_than_token)
+			}
+			id := p.factory.alloc(.jsx_self_closing_element, ast.nb_none, ast.nf_none,
+				pos, end)
+			p.tree.set_field_row(id, &ast.slot_tag_name, u32(tag_name))
+			p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
+			p.tree.set_field_row(id, &ast.slot_attributes, u32(attrs))
+			p.factory.set_parent_if_needed(tag_name, id)
+			p.factory.set_list_parents(targs, id)
+			p.factory.set_parent_if_needed(attrs, id)
+			result = p.check_js_syntax(if in_children {
+				p.finish_node_with_end(id, pos, end)
+			} else {
+				p.finish_node(id, pos)
+			})
+		} else {
+			// Do NOT advance with normal scan after '>' — JSX children use scan_jsx_token!
 			if p.token != .greater_than_token {
 				p.parse_error_at_current_token(1005, '>')
 			}
-		} else {
-			p.parse_expected(.greater_than_token)
-		}
-		id := p.factory.alloc(.jsx_self_closing_element, ast.nb_none, ast.nf_none, pos, end)
-		p.tree.set_field_row(id, &ast.slot_tag_name, u32(tag_name))
-		p.tree.set_field_row(id, &ast.slot_type_arguments, u32(targs))
-		p.tree.set_field_row(id, &ast.slot_attributes, u32(attrs))
-		p.factory.set_parent_if_needed(tag_name, id)
-		p.factory.set_list_parents(targs, id)
-		p.factory.set_parent_if_needed(attrs, id)
-		return if in_children {
-			p.finish_node_with_end(id, pos, end)
-		} else {
-			p.finish_node(id, pos)
-		}
-	}
-	// Do NOT advance with normal scan after '>' — JSX children use scan_jsx_token!
-	if p.token != .greater_than_token {
-		p.parse_error_at_current_token(1005, '>')
-	}
-	opening := p.factory.alloc(.jsx_opening_element, ast.nb_none, ast.nf_none, pos,
-		i32(p.sc.token_end()))
-	p.tree.set_field_row(opening, &ast.slot_tag_name, u32(tag_name))
-	p.tree.set_field_row(opening, &ast.slot_type_arguments, u32(targs))
-	p.tree.set_field_row(opening, &ast.slot_attributes, u32(attrs))
-	p.factory.set_parent_if_needed(tag_name, opening)
-	p.factory.set_list_parents(targs, opening)
-	p.factory.set_parent_if_needed(attrs, opening)
-	opening_finished := p.finish_node_with_end(opening, pos, i32(p.sc.token_end()))
+			opening := p.factory.alloc(.jsx_opening_element, ast.nb_none, ast.nf_none,
+				pos, i32(p.sc.token_end()))
+			p.tree.set_field_row(opening, &ast.slot_tag_name, u32(tag_name))
+			p.tree.set_field_row(opening, &ast.slot_type_arguments, u32(targs))
+			p.tree.set_field_row(opening, &ast.slot_attributes, u32(attrs))
+			p.factory.set_parent_if_needed(tag_name, opening)
+			p.factory.set_list_parents(targs, opening)
+			p.factory.set_parent_if_needed(attrs, opening)
+			opening_finished := p.check_js_syntax(p.finish_node_with_end(opening, pos,
+				i32(p.sc.token_end())))
 
-	children := p.parse_jsx_children()
-	if p.token == .end_of_file {
-		tpos := int(p.tree.pos(tag_name))
-		tend := int(p.tree.end(tag_name))
-		mut tstart := tpos
-		for tstart < tend && (p.source_text[tstart] == ` ` || p.source_text[tstart] == `\t`
-			|| p.source_text[tstart] == `\n` || p.source_text[tstart] == `\r`) {
-			tstart++
+			children := p.parse_jsx_children()
+			if p.token == .end_of_file {
+				tpos := int(p.tree.pos(tag_name))
+				tend := int(p.tree.end(tag_name))
+				mut tstart := tpos
+				for tstart < tend && (p.source_text[tstart] == ` `
+					|| p.source_text[tstart] == `\t` || p.source_text[tstart] == `\n`
+					|| p.source_text[tstart] == `\r`) {
+					tstart++
+				}
+				tag_text := if tend > tstart { p.source_text[tstart..tend] } else { '' }
+				p.parse_error_at_position(tstart, if tend > tstart {
+					tend - tstart
+				} else {
+					0
+				}, 17008, tag_text)
+			}
+			closing, closing_end := p.parse_jsx_closing_element(in_children)
+			elem := p.factory.alloc(.jsx_element, ast.nb_none, ast.nf_none, pos, closing_end)
+			p.tree.set_field_row(elem, &ast.slot_opening_element, u32(opening_finished))
+			p.tree.set_field_row(elem, &ast.slot_children, u32(children))
+			p.tree.set_field_row(elem, &ast.slot_closing_element, u32(closing))
+			p.factory.set_parent_if_needed(opening_finished, elem)
+			p.factory.set_list_parents(children, elem)
+			p.factory.set_parent_if_needed(closing, elem)
+			result = if in_children {
+				p.finish_node_with_end(elem, pos, closing_end)
+			} else {
+				p.finish_node(elem, pos)
+			}
 		}
-		tag_text := if tend > tstart { p.source_text[tstart..tend] } else { '' }
-		p.parse_error_at_position(tstart, if tend > tstart { tend - tstart } else { 0 },
-			17008, tag_text)
 	}
-	closing, closing_end := p.parse_jsx_closing_element(in_children)
-	elem := p.factory.alloc(.jsx_element, ast.nb_none, ast.nf_none, pos, closing_end)
-	p.tree.set_field_row(elem, &ast.slot_opening_element, u32(opening_finished))
-	p.tree.set_field_row(elem, &ast.slot_children, u32(children))
-	p.tree.set_field_row(elem, &ast.slot_closing_element, u32(closing))
-	p.factory.set_parent_if_needed(opening_finished, elem)
-	p.factory.set_list_parents(children, elem)
-	p.factory.set_parent_if_needed(closing, elem)
-	return if in_children {
-		p.finish_node_with_end(elem, pos, closing_end)
-	} else {
-		p.finish_node(elem, pos)
+	if !must_be_unary && in_expr_ctx && p.token == .less_than_token {
+		top_bad_pos := if top_invalid_pos < 0 { pos } else { top_invalid_pos }
+		invalid_elem := p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
+			true, top_bad_pos, false)
+		inv_pos := p.tree.pos(invalid_elem)
+		op_tok := p.finish_node_with_end(p.factory.new_token(.comma_token, inv_pos, inv_pos,
+			ast.nf_none), inv_pos, inv_pos)
+		err_start := p.skip_trivia_pos(int(top_bad_pos))
+		err_end := int(p.tree.end(invalid_elem))
+		p.parse_error_at_position(err_start, if err_end > err_start {
+			err_end - err_start
+		} else {
+			0
+		}, 2657)
+		result = p.finish_node(p.factory.new_binary_expression(result, op_tok, invalid_elem,
+			pos, pos, ast.nf_none), pos)
 	}
+	return result
 }
 
 fn (mut p Parser) parse_jsx_fragment_after_less_than(pos i32, in_children bool) mem.NodeId {
@@ -192,7 +224,8 @@ fn (mut p Parser) parse_jsx_attributes() mem.NodeId {
 					p.parse_jsx_expression(false)
 				}
 				.less_than_token {
-					p.parse_jsx_element_or_self_closing_element_or_fragment(false)
+					p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
+						true, -1, false)
 				}
 				else {
 					p.parse_error_at_current_token(1003)
