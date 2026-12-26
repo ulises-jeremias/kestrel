@@ -2456,6 +2456,14 @@ fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) 
 	name := fast_name_of(b.sf, node)
 	b.check_strict_mode_eval_or_arguments(node, name)
 	if name != mem.nil_node_id && !is_binding_pattern(b.sf, name) {
+		if b.sf.kind(name) == .identifier {
+			if b.cached.kw_let != mem.empty_atom_id && fast_ident_atom(b.sf, name) == b.cached.kw_let {
+				cf := get_combined_node_flags(b.sf, node)
+				if (cf & (ast.nf_let | ast.nf_const)) != 0 && (cf & ast.nf_ambient) == 0 {
+					b.error_on_node(name, 2480)
+				}
+			}
+		}
 		if !b.sf.is_declaration_file && b.sf.kind(name) == .identifier {
 			nk := b.sf.kind(node)
 			if nk == .binding_element {

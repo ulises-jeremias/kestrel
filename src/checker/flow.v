@@ -52,6 +52,14 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		|| c.bf.flows.nodes.len <= 1 {
 		return declared_type
 	}
+	rkey := node_key(c.sf.file_id, reference)
+	if c.flow_ref_cache.count() > 0 {
+		if cached := c.flow_ref_cache.get(rkey) {
+			if cached.declared_type == declared_type {
+				return cached.result_type
+			}
+		}
+	}
 	flow := c.bf.flow_of(reference)
 	if flow == mem.nil_flow_id || int(flow) >= c.bf.flows.nodes.len {
 		return declared_type
@@ -67,7 +75,8 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			&& c.sf.kind(c.sf.tree.parent(top_flow.node)) == .object_literal_expression)
 	if (top_flow.flags & binder.flow_start) != 0 && !is_closure_start
 		&& (initial_type == mem.nil_type_id || initial_type == declared_type) {
-		if c.flow_depth == 0 && c.strict_null_checks() && !c.sf.is_declaration_file && c.sf.kind(reference) == .identifier {
+		if c.flow_depth == 0 && c.strict_null_checks() && !c.sf.is_declaration_file
+			&& c.sf.kind(reference) == .identifier {
 			tsym := c.get_resolved_symbol(reference)
 			if tsym != nil_global_symbol_id
 				&& c.is_variable_requiring_definite_assignment(tsym, reference) {
@@ -80,12 +89,6 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			}
 		}
 		return declared_type
-	}
-	rkey := node_key(c.sf.file_id, reference)
-	if cached := c.flow_ref_cache.get(rkey) {
-		if cached.declared_type == declared_type {
-			return cached.result_type
-		}
 	}
 	if c.active_flow_refs.contains(rkey) {
 		return declared_type
@@ -101,21 +104,46 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.can_node_bloom = false
 	state.can_bloom_skip = false
 	state.bloom_bit = 0
-	state.prop_len = 0
-	state.extra_atoms.clear()
-	if !c.fill_reference_chain(reference, mut state) {
-		return declared_type
+	if state.extra_atoms.len > 0 {
+		state.extra_atoms.clear()
+	}
+	ref_k := c.sf.kind(reference)
+	if ref_k == .identifier {
+		a := c.sf.tree.identifier_atom(reference)
+		eff_a := if a != mem.empty_atom_id {
+			a
+		} else {
+			c.intern_atom(c.sf.tree.identifier_text(reference))
+		}
+		state.prop_len = 1
+		state.prop_atoms[0] = eff_a
+	} else {
+		state.prop_len = 0
+		if !c.fill_reference_chain(reference, mut state) {
+			return declared_type
+		}
 	}
 	target_sym := c.get_resolved_symbol(reference)
 	state.target_sym = target_sym
 	state.is_prop_chain = state.prop_len > 1
 	root_atom := state.prop_at(0)
 	state.bloom_bit = u64(1) << (u32(root_atom) & 63)
-	is_destr := c.is_destructured_binding_symbol(target_sym)
+	sym_meta := c.get_sym_flow_meta(target_sym)
+	is_destr := sym_meta.is_destructured
+	maybe_def_assign := sym_meta.maybe_def_assign
 	state.is_destructured = is_destr
 	mut eff_flow := flow
 	if !is_destr {
-		c.ensure_flow_skip_index()
+		fn_count := c.bf.flows.nodes.len
+		if fn_count >= 48 {
+			if c.flow_skip_steps_file != c.file_idx {
+				c.flow_skip_steps_file = c.file_idx
+				c.flow_skip_steps = 0
+			}
+			if c.flow_skip_file == c.file_idx || fn_count >= 128 || c.flow_skip_steps >= 48 {
+				c.ensure_flow_skip_index()
+			}
+		}
 		if c.flow_skip_file == c.file_idx && int(eff_flow) < c.flow_reach_bloom.len {
 			state.can_node_bloom = true
 			mut cur_fn := mem.nil_node_id
@@ -127,7 +155,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				} else {
 					c.get_containing_function(reference)
 				}
-				decl_fn = c.symbol_decl_container(target_sym)
+				decl_fn = sym_meta.container
 				is_outer_captured = cur_fn != mem.nil_node_id && decl_fn != cur_fn
 			}
 			// If outer-captured inside closure(s) with 0 local narrowings, skip straight out to outer_flow.
@@ -169,7 +197,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 					declared_type: declared_type
 					result_type:   declared_type
 				})
-				if c.flow_depth == 0 && c.strict_null_checks() && target_sym != nil_global_symbol_id
+				if maybe_def_assign && c.flow_depth == 0 && c.strict_null_checks()
 					&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
 					c.flow_seen_scratch.clear()
 					if !c.is_definitely_assigned_at_flow(flow, target_sym, 0) {
@@ -207,7 +235,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 					declared_type: declared_type
 					result_type:   ent.result_type
 				})
-				if c.flow_depth == 0 && c.strict_null_checks()
+				if maybe_def_assign && c.flow_depth == 0 && c.strict_null_checks()
 					&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
 					c.flow_seen_scratch.clear()
 					if !c.is_definitely_assigned_at_flow(flow, target_sym, 0) {
@@ -249,7 +277,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		result_type:   eff_res
 	})
 	// Check definite assignment (TS2454) for uninitialized non-optional variables
-	if c.flow_depth == 0 && c.strict_null_checks() && target_sym != nil_global_symbol_id
+	if maybe_def_assign && c.flow_depth == 0 && c.strict_null_checks()
 		&& c.is_variable_requiring_definite_assignment(target_sym, reference) {
 		// If flow reaches FlowStart with initial_type (unassigned) and declared_type doesn't include undefined
 		c.flow_seen_scratch.clear()
@@ -1362,6 +1390,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		}
 		break
 	}
+	if !can_node_bloom {
+		c.flow_skip_steps += hops + 1
+	}
 	if flow_id == mem.nil_flow_id || int(flow_id) >= flow_len {
 		return state.declared_type
 	}
@@ -1566,7 +1597,8 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 			if n1 || t0 == t1 {
 				return t0
 			}
-			return c.get_union_type([t0, t1])
+			pair_r := [t0, t1]!
+			return c.get_union_type(ptr_view(unsafe { &pair_r[0] }, 2))
 		}
 		mut s_parts := [8]mem.TypeId{}
 		mut s_n := 0
@@ -1638,7 +1670,8 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 			if n1 || t0 == t1 {
 				return t0
 			}
-			return c.get_union_type([t0, t1])
+			pair_l := [t0, t1]!
+			return c.get_union_type(ptr_view(unsafe { &pair_l[0] }, 2))
 		}
 		mut s_parts := [8]mem.TypeId{}
 		mut s_n := 0
@@ -4559,6 +4592,11 @@ fn (mut c Checker) flow_discriminant_atom(idx int) mem.AtomId {
 
 @[direct_array_access]
 fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.TypeId) bool {
+	af := c.store.flags(a)
+	bf := c.store.flags(b)
+	if (af & (tf_object | tf_intersection)) == 0 || (bf & (tf_object | tf_intersection)) == 0 {
+		return false
+	}
 	can_cache := u32(a) < u32(0x7FFF_FFFF) && u32(b) < u32(0x7FFF_FFFF)
 		&& c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
 		&& c.resolving_members.len == 0
@@ -4574,7 +4612,6 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 	if !c.flow_disc_atoms_init {
 		c.flow_discriminant_atom(0)
 	}
-	af := c.store.flags(a)
 	mut ua_arr := [6]mem.TypeId{}
 	mut any_a := false
 	d0 := c.flow_disc_atoms[0]
@@ -4594,7 +4631,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 				return false
 			}
 			has_rm_a = true
-			if m_a.props_len < 24 {
+			if m_a.props_len <= 64 {
 				p_view := c.store.props.view_ptr(m_a.props_start, m_a.props_len)
 				if !isnil(p_view) {
 					mut seen_a := u8(0)
@@ -4674,7 +4711,6 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 		}
 		return false
 	}
-	bf := c.store.flags(b)
 	mut has_rm_b := false
 	mut rm_b := ResolvedMembers{}
 	if (bf & tf_object) != 0 {
@@ -5732,11 +5768,118 @@ fn (c &Checker) classify_assignment_context(assign_node mem.NodeId, decl_contain
 	return bits
 }
 
+@[direct_array_access]
+fn (mut c Checker) get_sym_flow_meta(sym_id GlobalSymbolId) DeclContCacheEntry {
+	if sym_id == nil_global_symbol_id {
+		return DeclContCacheEntry{}
+	}
+	cidx := ((u32(sym_id) * u32(0x9e37_79b1)) >> 24) & 255
+	slot := unsafe { &c.decl_cont_cache[cidx] }
+	if slot.sym == sym_id && slot.file_idx == c.file_idx && slot.meta_valid {
+		return *slot
+	}
+	mut res_container := mem.nil_node_id
+	mut has_container := slot.sym == sym_id && slot.file_idx == c.file_idx
+	if has_container {
+		res_container = slot.container
+	}
+	cs := c.env.get_symbol_compact(sym_id)
+	is_var := (cs.flags & binder.sym_variable) != 0
+	mut is_destr := false
+	mut maybe_def_assign := false
+	mut decl0_node := mem.nil_node_id
+	mut decl0_in_file := false
+	if cs.value_file == c.sf.file_id && cs.value_decl != mem.nil_node_id {
+		dk := c.sf.kind(cs.value_decl)
+		if is_var && cs.decl_len == 1 && dk == .binding_element {
+			is_destr = true
+		} else if is_var && !c.sf.is_declaration_file && dk == .variable_declaration {
+			if (binder.get_combined_modifier_flags(c.sf, cs.value_decl) & ast.mf_ambient) == 0
+				&& c.sf.tree.initializer_of(cs.value_decl) == mem.nil_node_id
+				&& c.sf.tree.get_node_field_row(cs.value_decl, &ast.slot_exclamation_token) == mem.nil_node_id {
+				parent := c.sf.tree.parent(cs.value_decl)
+				mut in_for := false
+				if parent != mem.nil_node_id {
+					gp := c.sf.tree.parent(parent)
+					if gp != mem.nil_node_id {
+						gpk := c.sf.kind(gp)
+						if gpk == .for_in_statement || gpk == .for_of_statement {
+							in_for = true
+						}
+					}
+				}
+				if !in_for {
+					maybe_def_assign = true
+				}
+			}
+		}
+		if cs.decl_len == 1 {
+			decl0_node = cs.value_decl
+			decl0_in_file = true
+		}
+	}
+	if !has_container || (!decl0_in_file && is_var && cs.decl_len == 1
+		&& cs.value_file == mem.nil_file_id) {
+		decls := c.env.symbol_decls(sym_id)
+		if decls.len == 1 && decls[0].file_id == c.sf.file_id && is_var
+			&& c.sf.kind(decls[0].node) == .binding_element {
+			is_destr = true
+		}
+		if !has_container {
+			dnode := if decl0_in_file {
+				decl0_node
+			} else if decls.len > 0 && decls[0].file_id == c.sf.file_id {
+				decls[0].node
+			} else {
+				mem.nil_node_id
+			}
+			if dnode != mem.nil_node_id {
+				mut cur := c.sf.tree.parent(dnode)
+				for cur != mem.nil_node_id {
+					k := c.sf.kind(cur)
+					if k == .arrow_function || k == .function_expression
+						|| k == .function_declaration || k == .method_declaration
+						|| k == .get_accessor || k == .set_accessor || k == .constructor
+						|| k == .source_file {
+						res_container = cur
+						break
+					}
+					cur = c.sf.tree.parent(cur)
+				}
+			}
+		}
+	} else if !has_container && decl0_in_file {
+		mut cur := c.sf.tree.parent(decl0_node)
+		for cur != mem.nil_node_id {
+			k := c.sf.kind(cur)
+			if k == .arrow_function || k == .function_expression || k == .function_declaration
+				|| k == .method_declaration || k == .get_accessor || k == .set_accessor
+				|| k == .constructor || k == .source_file {
+				res_container = cur
+				break
+			}
+			cur = c.sf.tree.parent(cur)
+		}
+	}
+	entry := DeclContCacheEntry{
+		sym:              sym_id
+		file_idx:         c.file_idx
+		container:        res_container
+		is_destructured:  is_destr
+		maybe_def_assign: maybe_def_assign
+		meta_valid:       true
+	}
+	unsafe {
+		c.decl_cont_cache[cidx] = entry
+	}
+	return entry
+}
+
 fn (mut c Checker) symbol_decl_container(sym_id GlobalSymbolId) mem.NodeId {
 	if sym_id == nil_global_symbol_id {
 		return mem.nil_node_id
 	}
-	cidx := ((u32(sym_id) * u32(0x9e37_79b1)) >> 25) & 127
+	cidx := ((u32(sym_id) * u32(0x9e37_79b1)) >> 24) & 255
 	slot := unsafe { &c.decl_cont_cache[cidx] }
 	if slot.sym == sym_id && slot.file_idx == c.file_idx {
 		return slot.container
@@ -5761,6 +5904,7 @@ fn (mut c Checker) symbol_decl_container(sym_id GlobalSymbolId) mem.NodeId {
 		mslot.sym = sym_id
 		mslot.file_idx = c.file_idx
 		mslot.container = res
+		mslot.meta_valid = false
 	}
 	return res
 }
