@@ -1549,11 +1549,30 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 
 	// Tuple to Tuple / Array inference
 	if sd.kind == .tuple && td.kind == .tuple {
-		for i in 0 .. int(td.scalar1) {
+		s_len := int(sd.scalar1)
+		t_len := int(td.scalar1)
+		for i in 0 .. t_len {
 			te := c.store.tuple_elem_at(td.scalar0 + u32(i))
-			if te.is_rest {
-				if i < int(sd.scalar1) {
-					n_rest := int(sd.scalar1) - i
+			if te.is_rest || te.flags == elem_variadic {
+				trailing_t := t_len - 1 - i
+				s_mid_end := s_len - trailing_t
+				if s_mid_end < i {
+					break
+				}
+				for k in 0 .. trailing_t {
+					se_tail := c.store.tuple_elem_at(sd.scalar0 + u32(s_mid_end + k))
+					te_tail := c.store.tuple_elem_at(td.scalar0 + u32(i + 1 + k))
+					se_tail_ty := if se_tail.is_optional && !te_tail.is_optional
+						&& c.strict_null_checks() {
+						c.get_optional_type(se_tail.element_type, true)
+					} else {
+						se_tail.element_type
+					}
+					c.infer_types(mut ctx, se_tail_ty, te_tail.element_type, contravariant,
+						depth + 1)
+				}
+				n_rest := s_mid_end - i
+				if n_rest > 0 {
 					if n_rest <= 8 {
 						mut s_rest := [8]TupleElementInfo{}
 						for j in 0 .. n_rest {
@@ -1565,7 +1584,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 							depth + 1)
 					} else {
 						mut rest_elems := []TupleElementInfo{cap: n_rest}
-						for j in i .. int(sd.scalar1) {
+						for j in i .. s_mid_end {
 							rest_elems << c.store.tuple_elem_at(sd.scalar0 + u32(j))
 						}
 						rest_tuple := c.store.create_tuple_type(rest_elems, false,
@@ -1576,8 +1595,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 						c.infer_types(mut ctx, rest_tuple, te.element_type, contravariant,
 							depth + 1)
 					}
-				} else if i == int(sd.scalar1)
-					&& c.store.kind(te.element_type) == .type_parameter
+				} else if c.store.kind(te.element_type) == .type_parameter
 					&& c.ctx_has_type_param(mut ctx, te.element_type) {
 					empty_tup := c.store.create_tuple_type(empty_view[TupleElementInfo](),
 						false, mem.nil_type_id)
@@ -1585,7 +1603,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				}
 				break
 			}
-			if i < int(sd.scalar1) {
+			if i < s_len {
 				se := c.store.tuple_elem_at(sd.scalar0 + u32(i))
 				c.infer_types(mut ctx, se.element_type, te.element_type, contravariant,
 					depth + 1)
@@ -2145,29 +2163,18 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 				rest_tup := c.store.create_tuple_type(empty_view[TupleElementInfo](), false,
 					mem.nil_type_id)
 				c.infer_types(mut ctx, rest_tup, tp_rest_ty, !contravariant, depth + 1)
-			} else if s_len - rest_i <= 8 {
-				mut s_elems := [8]TupleElementInfo{}
-				n_re := s_len - rest_i
-				for i in 0 .. n_re {
-					sp := c.store.sig_param_at(eff_ssig.params_start + u32(rest_i + i))
-					mut elem_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(rest_i + i))
-					if sp.is_rest {
-						elem_ty = c.get_element_type_of_array_type(elem_ty)
-					}
-					s_elems[i] = TupleElementInfo{
-						element_type: elem_ty
-						is_optional:  sp.is_optional
-						is_rest:      sp.is_rest
-					}
-				}
-				rest_tup := c.store.create_tuple_type(ptr_view(unsafe { &s_elems[0] }, n_re),
-					false, mem.nil_type_id)
-				c.infer_types(mut ctx, rest_tup, tp_rest_ty, !contravariant, depth + 1)
 			} else {
 				mut rest_elems := []TupleElementInfo{cap: s_len - rest_i}
 				for i in rest_i .. s_len {
 					sp := c.store.sig_param_at(eff_ssig.params_start + u32(i))
 					mut elem_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(i))
+					if sp.is_rest && c.store.kind(elem_ty) == .tuple {
+						td_sub := c.store.get(elem_ty)
+						for si in 0 .. td_sub.scalar1 {
+							rest_elems << c.store.tuple_elem_at(td_sub.scalar0 + si)
+						}
+						continue
+					}
 					if sp.is_rest {
 						elem_ty = c.get_element_type_of_array_type(elem_ty)
 					}
@@ -3487,7 +3494,11 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 	}
 	if type_params.len > 0 {
 		if explicit_type_args.len > 0 {
-			eff_type_args := c.fill_default_type_arguments(type_params, explicit_type_args)
+			mut eff_buf := [16]mem.TypeId{}
+			eff_type_args := c.fill_default_type_arguments_into(type_params, explicit_type_args,
+				unsafe { &eff_buf[0] }, 16)
+			eff_heap := eff_type_args.data != explicit_type_args.data
+				&& eff_type_args.data != unsafe { &eff_buf[0] }
 			mapper = c.store.create_type_mapper(type_params, eff_type_args)
 			// Check type argument constraints
 			for i, tp in type_params {
@@ -3499,7 +3510,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 							c.error_at_node(call_expr, 2344, c.type_to_string(eff_type_args[i]),
 								c.type_to_string(inst_con))
 						}
-						if eff_type_args.data != explicit_type_args.data {
+						if eff_heap {
 							unsafe {
 								eff_type_args.free()
 							}
@@ -3508,7 +3519,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 					}
 				}
 			}
-			if eff_type_args.data != explicit_type_args.data {
+			if eff_heap {
 				unsafe {
 					eff_type_args.free()
 				}

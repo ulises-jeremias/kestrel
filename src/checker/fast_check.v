@@ -1,7 +1,6 @@
 module checker
 
 import ast
-import binder
 import diag
 import mem
 import os
@@ -110,11 +109,11 @@ fn should_skip_queue_file(env &ProgramEnv, sf &ast.SourceFileData) bool {
 }
 
 pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
-	q, _ := new_file_queue_internal(env, worker_count, false)
+	mut q := new_file_queue_internal(env, worker_count)
 	return q
 }
 
-fn new_file_queue_internal(env &ProgramEnv, worker_count int, keep_deps bool) (&FileQueue, [][]int) {
+fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	n := env.files.len
 	mut weights := []u64{len: n}
 	mut imports := [][]int{len: n}
@@ -166,15 +165,11 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int, keep_deps bool) (&
 		}
 		open_imports[i] = imports[i].len
 	}
-	if !keep_deps {
-		unsafe {
-			for i in 0 .. n {
-				imports[i].free()
-			}
-			imports.free()
-		}
-	}
 	unsafe {
+		for i in 0 .. n {
+			imports[i].free()
+		}
+		imports.free()
 		skipped.free()
 	}
 
@@ -213,7 +208,7 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int, keep_deps bool) (&
 			q.ready_heap << idx
 		}
 	}
-	return q, if keep_deps { imports } else { [][]int{} }
+	return q
 }
 
 pub fn (mut q FileQueue) next() ?int {
@@ -521,33 +516,29 @@ fn trace_proc_rss_mb() f64 {
 
 struct FastWorkerShared {
 mut:
-	env                       &ProgramEnv
-	store                     &TypeStore
-	rels                      [5]RelationCache
-	sym_cache                 &SharedSymbolCache
-	queue                     &FileQueue
-	tracker                   &FilePartTracker
-	cancel                    &mem.CancelToken
-	outcomes                  []FastFileOutcome
-	parts_helped              u64
-	batches_done              u64
-	trace_mem                 bool
-	w_sym_links               u64
-	w_inst_cache              u64
-	w_sig_cache               u64
-	w_prop_cache              u64
-	w_node_types              u64
-	w_node_checks             u64
-	w_flow_caches             u64
-	w_other_caches            u64
-	leaf_release_allowed      []bool
-	release_flows_after_check bool
-	clear_leaf_text           bool
-	has_release               bool
-	in_flight                 &u64 = unsafe { nil }
-	flow_eligible             []bool
-	flow_ref_cnt              &u64 = unsafe { nil }
-	trans_deps                [][]int
+	env                  &ProgramEnv
+	store                &TypeStore
+	rels                 [5]RelationCache
+	sym_cache            &SharedSymbolCache
+	queue                &FileQueue
+	tracker              &FilePartTracker
+	cancel               &mem.CancelToken
+	outcomes             []FastFileOutcome
+	parts_helped         u64
+	batches_done         u64
+	trace_mem            bool
+	w_sym_links          u64
+	w_inst_cache         u64
+	w_sig_cache          u64
+	w_prop_cache         u64
+	w_node_types         u64
+	w_node_checks        u64
+	w_flow_caches        u64
+	w_other_caches       u64
+	leaf_release_allowed []bool
+	clear_leaf_text      bool
+	has_release          bool
+	in_flight            &u64 = unsafe { nil }
 }
 
 fn is_flow_release_eligible(env &ProgramEnv, i int) bool {
@@ -556,15 +547,11 @@ fn is_flow_release_eligible(env &ProgramEnv, i int) bool {
 	}
 	if i < env.files.len && !isnil(env.files[i]) {
 		sf := env.files[i]
-		if sf.is_declaration_file || sf.module_augmentations.len > 0
-			|| sf.ambient_module_names.len > 0 || should_skip_queue_file(env, sf) {
+		if sf.is_declaration_file || should_skip_queue_file(env, sf) {
 			return false
 		}
 	}
-	bf := env.bound_files[i]
-	return bf.is_external_module() && !bf.has_global_aug && bf.module_augmentations.len == 0
-		&& bf.ambient_modules.len == 0 && bf.pattern_ambient_modules.len == 0
-		&& bf.global_exports == binder.nil_symbol_table_id
+	return true
 }
 
 fn release_checked_file_in_env(env &ProgramEnv, fi int, clear_text bool) {
@@ -597,18 +584,6 @@ fn release_file_flows_in_env(env &ProgramEnv, fi int) {
 fn (mut s FastWorkerShared) release_file_resources(fidx int) {
 	if fidx < s.leaf_release_allowed.len && s.leaf_release_allowed[fidx] {
 		release_checked_file_in_env(s.env, fidx, s.clear_leaf_text)
-	} else if s.release_flows_after_check && fidx < s.flow_eligible.len && s.flow_eligible[fidx]
-		&& !isnil(s.flow_ref_cnt) {
-		if stdatomic.sub_u64(unsafe { s.flow_ref_cnt + fidx }, 1) == 0 {
-			release_file_flows_in_env(s.env, fidx)
-		}
-	}
-	if s.release_flows_after_check && fidx < s.trans_deps.len && !isnil(s.flow_ref_cnt) {
-		for dep in s.trans_deps[fidx] {
-			if stdatomic.sub_u64(unsafe { s.flow_ref_cnt + dep }, 1) == 0 {
-				release_file_flows_in_env(s.env, dep)
-			}
-		}
 	}
 }
 
@@ -643,19 +618,13 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	size_hint := env.symbols.len
 	mut store := new_type_store_sized(true, env.atoms, size_hint)
 	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
-		16384
+		8192
 	} else if size_hint > 0 && size_hint <= 600_000 {
+		32768
+	} else {
 		65536
-	} else {
-		262144
 	}
-	rel_other_cap := if size_hint > 0 && size_hint <= 180_000 {
-		2048
-	} else if size_hint > 0 && size_hint <= 600_000 {
-		4096
-	} else {
-		16384
-	}
+	rel_other_cap := 512
 	mut rels := [5]RelationCache{}
 	rels[0] = new_relation_cache_sized(true, rel0_cap)
 	for i in 1 .. 5 {
@@ -664,92 +633,28 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
 	has_flow_release := pool_opts.release_flows_after_check
-	has_release := has_leaf_release || has_flow_release
-	queue, mut raw_imports := new_file_queue_internal(env, eff_workers, has_flow_release)
+	has_release := has_leaf_release
+	queue := new_file_queue_internal(env, eff_workers)
 	mut tracker := new_file_part_tracker(eff_workers)
 	in_flight := if has_release { mem.alloc_noscan_array[u64](n) } else { unsafe { &u64(nil) } }
 	if has_release {
 		tracker.set_in_flight(in_flight)
 	}
-	mut flow_eligible := if has_flow_release { []bool{len: n} } else { []bool{} }
-	mut flow_ref_cnt := if has_flow_release {
-		mem.alloc_noscan_array[u64](n)
-	} else {
-		unsafe { &u64(nil) }
-	}
-	mut trans_deps := if has_flow_release { [][]int{len: n} } else { [][]int{} }
-	if has_flow_release {
-		for i in 0 .. n {
-			is_leaf := has_leaf_release && pool_opts.leaf_release_allowed[i]
-			if !is_leaf && is_flow_release_eligible(env, i) {
-				flow_eligible[i] = true
-				unsafe {
-					flow_ref_cnt[i] = 1
-				}
-			}
-		}
-		mut seen_gen := []u32{len: n}
-		mut bfs_q := []int{cap: 64}
-		mut gen := u32(0)
-		for i in 0 .. n {
-			if raw_imports[i].len == 0 || should_skip_queue_file(env, env.files[i]) {
-				continue
-			}
-			gen++
-			seen_gen[i] = gen
-			bfs_q.clear()
-			for dep in raw_imports[i] {
-				if seen_gen[dep] != gen {
-					seen_gen[dep] = gen
-					bfs_q << dep
-				}
-			}
-			mut head := 0
-			for head < bfs_q.len {
-				u := bfs_q[head]
-				head++
-				if flow_eligible[u] {
-					trans_deps[i] << u
-					unsafe {
-						flow_ref_cnt[u]++
-					}
-				}
-				for v in raw_imports[u] {
-					if seen_gen[v] != gen {
-						seen_gen[v] = gen
-						bfs_q << v
-					}
-				}
-			}
-		}
-		unsafe {
-			for i in 0 .. raw_imports.len {
-				raw_imports[i].free()
-			}
-			raw_imports.free()
-			seen_gen.free()
-			bfs_q.free()
-		}
-	}
 
 	mut shared_state := &FastWorkerShared{
-		env:                       unsafe { env }
-		store:                     store
-		rels:                      rels
-		sym_cache:                 sym_cache
-		queue:                     queue
-		tracker:                   tracker
-		cancel:                    unsafe { cancel }
-		outcomes:                  []FastFileOutcome{len: n}
-		trace_mem:                 trace_mem
-		leaf_release_allowed:      pool_opts.leaf_release_allowed
-		release_flows_after_check: has_flow_release
-		clear_leaf_text:           pool_opts.clear_leaf_text
-		has_release:               has_release
-		in_flight:                 in_flight
-		flow_eligible:             flow_eligible
-		flow_ref_cnt:              flow_ref_cnt
-		trans_deps:                trans_deps
+		env:                  unsafe { env }
+		store:                store
+		rels:                 rels
+		sym_cache:            sym_cache
+		queue:                queue
+		tracker:              tracker
+		cancel:               unsafe { cancel }
+		outcomes:             []FastFileOutcome{len: n}
+		trace_mem:            trace_mem
+		leaf_release_allowed: pool_opts.leaf_release_allowed
+		clear_leaf_text:      pool_opts.clear_leaf_text
+		has_release:          has_release
+		in_flight:            in_flight
 	}
 
 	if eff_workers == 1 {
@@ -850,6 +755,16 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		iso.store.free()
 		iso.free()
 	}
+	if has_flow_release {
+		for i in 0 .. n {
+			if has_leaf_release && pool_opts.leaf_release_allowed[i] {
+				continue
+			}
+			if is_flow_release_eligible(env, i) {
+				release_file_flows_in_env(env, i)
+			}
+		}
+	}
 
 	mut all_diags := env.merge_diagnostics.clone()
 	for i in 0 .. n {
@@ -865,18 +780,6 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		recheck_indices.free()
 		if !isnil(in_flight) {
 			mem.free_noscan(in_flight)
-		}
-		if !isnil(flow_ref_cnt) {
-			mem.free_noscan(flow_ref_cnt)
-		}
-		if flow_eligible.cap > 0 {
-			flow_eligible.free()
-		}
-		for i in 0 .. trans_deps.len {
-			trans_deps[i].free()
-		}
-		if trans_deps.cap > 0 {
-			trans_deps.free()
 		}
 	}
 	queue.free()

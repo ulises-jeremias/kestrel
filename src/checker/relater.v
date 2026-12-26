@@ -1307,6 +1307,20 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 		if resolved != target && resolved != mem.nil_type_id {
 			return c.relate_types(source, resolved, mut state)
 		}
+		if state.kind == .assignable && c.store.kind(td.type0) != .type_parameter
+			&& !c.object_could_contain_type_vars(td.type1)
+			&& td.type2 != mem.nil_type_id && td.type3 != mem.nil_type_id && state.depth < 16 {
+			saved_err := state.error_node
+			saved_ovr := state.error_node_override
+			state.error_node = mem.nil_node_id
+			ok2 := c.relate_types(source, td.type2, mut state) != .false_
+			ok3 := ok2 && c.relate_types(source, td.type3, mut state) != .false_
+			state.error_node = saved_err
+			state.error_node_override = saved_ovr
+			if ok3 {
+				return .true_
+			}
+		}
 		if state.kind == .comparable {
 			con := c.get_base_constraint_of_type(target)
 			if con != mem.nil_type_id && con != target && c.relate_types(source, con, mut state) != .false_ {
@@ -1593,10 +1607,33 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			}
 		}
 		if (sf & tf_intersection) != 0 {
-			for i in 0 .. sd.scalar1 {
-				m := c.store.type_list_at(sd.scalar0 + i)
-				r := c.relate_types(m, target, mut state)
-				if r != .false_ {
+			mut all_plain_obj := (sf & tf_instantiable) == 0
+			if all_plain_obj {
+				for i in 0 .. sd.scalar1 {
+					m := c.store.type_list_at(sd.scalar0 + i)
+					md := c.store.get(m)
+					if md.kind != .object || (md.flags & tf_instantiable) != 0
+						|| (md.object_flags & (of_class_or_interface | of_mapped | of_reverse_mapped)) != 0 {
+						all_plain_obj = false
+						break
+					}
+				}
+			}
+			if !all_plain_obj {
+				for i in 0 .. sd.scalar1 {
+					m := c.store.type_list_at(sd.scalar0 + i)
+					r := c.relate_types(m, target, mut state)
+					if r != .false_ {
+						return r
+					}
+				}
+			}
+			if state.expand_depth < 16 {
+				bc := c.get_base_constraint_of_type(source)
+				if bc != mem.nil_type_id && bc != source {
+					state.expand_depth++
+					r := c.relate_types(bc, target, mut state)
+					state.expand_depth--
 					return r
 				}
 			}
@@ -1669,6 +1706,25 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 5. Intersection source: at least one member OR combined structured object relates to target
 	if (sf & tf_intersection) != 0 {
+		if td.kind == .object && (tf & (tf_union | tf_intersection | tf_instantiable)) == 0
+			&& (sf & tf_instantiable) == 0 {
+			mut all_plain_obj := true
+			for i in 0 .. sd.scalar1 {
+				m := c.store.type_list_at(sd.scalar0 + i)
+				md := c.store.get(m)
+				if md.kind != .object || (md.flags & tf_instantiable) != 0
+					|| (md.object_flags & (of_class_or_interface | of_mapped | of_reverse_mapped)) != 0 {
+					all_plain_obj = false
+					break
+				}
+			}
+			if all_plain_obj {
+				tm := c.resolve_structured_type_members(target)
+				if tm.indices_len > 0 {
+					return c.relate_structured_types(source, target, mut state)
+				}
+			}
+		}
 		for i in 0 .. sd.scalar1 {
 			m := c.store.type_list_at(sd.scalar0 + i)
 			r := c.relate_types(m, target, mut state)
@@ -1677,7 +1733,19 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			}
 		}
 		if (tf & tf_object) != 0 {
-			return c.relate_structured_types(source, target, mut state)
+			r_st := c.relate_structured_types(source, target, mut state)
+			if r_st != .false_ {
+				return r_st
+			}
+		}
+		if state.expand_depth < 16 {
+			bc := c.get_base_constraint_of_type(source)
+			if bc != mem.nil_type_id && bc != source {
+				state.expand_depth++
+				r := c.relate_types(bc, target, mut state)
+				state.expand_depth--
+				return r
+			}
 		}
 		return .false_
 	}
@@ -2501,16 +2569,22 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 				packed |= u64(6) << u32(i * 4)
 				continue
 			}
-			m_sub = c.get_intersection_type([con, c.var_marker_sub])
-			m_super = c.get_intersection_type([con, c.var_marker_super])
-			m_other = c.get_intersection_type([con, c.var_marker_other])
+			mut b_sub := [con, c.var_marker_sub]!
+			mut b_super := [con, c.var_marker_super]!
+			mut b_other := [con, c.var_marker_other]!
+			m_sub = c.get_intersection_type(ptr_view(unsafe { &b_sub[0] }, 2))
+			m_super = c.get_intersection_type(ptr_view(unsafe { &b_super[0] }, 2))
+			m_other = c.get_intersection_type(ptr_view(unsafe { &b_other[0] }, 2))
 		}
 		args_sub[i] = m_sub
 		args_super[i] = m_super
 		args_other[i] = m_other
-		t_sub := c.store.create_type_reference(target_type, args_sub[..n])
-		t_super := c.store.create_type_reference(target_type, args_super[..n])
-		t_other := c.store.create_type_reference(target_type, args_other[..n])
+		t_sub := c.store.create_type_reference(target_type, ptr_view(unsafe { &args_sub[0] },
+			n))
+		t_super := c.store.create_type_reference(target_type, ptr_view(unsafe { &args_super[0] },
+			n))
+		t_other := c.store.create_type_reference(target_type, ptr_view(unsafe { &args_other[0] },
+			n))
 		args_sub[i] = type_params[i]
 		args_super[i] = type_params[i]
 		args_other[i] = type_params[i]
@@ -2577,7 +2651,9 @@ fn (mut c Checker) relate_same_target_type_args(target_type mem.TypeId, s_start 
 			}
 			5 {}
 			else {
-				all_ok = false
+				if (c.store.flags(sa) & tf_any) == 0 && (c.store.flags(ta) & tf_any) == 0 {
+					all_ok = false
+				}
 			}
 		}
 	}
@@ -3234,13 +3310,16 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 			// Fresh object literal / interface without explicit index signature:
 			// in TS, anonymous object types satisfy index signature if all their properties do;
-			// interfaces without index signature fail `TS2322` ("Index signature for type '...' is missing in type '...'").
-			if (sd.object_flags & of_interface) != 0 && (sd.object_flags & of_class) == 0 {
+			// interfaces/classes/tuples without index signature fail `TS2322` ("Index signature for type '...' is missing in type '...'").
+			is_num_key := (t_kt.flags & tf_number) != 0
+			if (sd.object_flags & of_interface) != 0
+				|| (sd.kind == .type_reference
+					&& (c.store.get(sd.type0).object_flags & of_interface) != 0)
+				|| (sd.kind == .tuple && !is_num_key) {
 				return .false_
 			}
 			is_pattern_key := t_kt.kind == .template_literal
 				|| (t_kt.flags & (tf_string_literal | tf_enum_literal | tf_unique_es_symbol)) != 0
-			is_num_key := (t_kt.flags & tf_number) != 0
 			is_sym_key := (t_kt.flags & tf_es_symbol) != 0
 			for si in 0 .. sm.props_len {
 				sp := c.store.prop_at(sm.props_start + si)
