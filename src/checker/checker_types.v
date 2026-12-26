@@ -297,15 +297,7 @@ fn (mut c Checker) resolve_member_symbol(resolved_l GlobalSymbolId, atom mem.Ato
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) resolve_symbol_uncached_kind(node mem.NodeId, k ast.SyntaxKind, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
-	if k == .identifier {
-		atom := c.sf.tree.identifier_atom(node)
-		res := c.resolve_name_atom(node, atom, leaf_meaning)
-		if res == nil_global_symbol_id && atom != mem.empty_atom_id && atom == c.jsx_atom {
-			return c.get_jsx_namespace_symbol()
-		}
-		return res
-	}
+fn (mut c Checker) resolve_qualified_or_prop_symbol(node mem.NodeId, k ast.SyntaxKind, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
 	if k == .qualified_name {
 		left := c.sf.tree.get_node_field_row(node, &ast.slot_left)
 		right := c.sf.tree.get_node_field_row(node, &ast.slot_right)
@@ -357,6 +349,20 @@ fn (mut c Checker) resolve_symbol_uncached_kind(node mem.NodeId, k ast.SyntaxKin
 	return nil_global_symbol_id
 }
 
+@[direct_array_access; noinline]
+fn (mut c Checker) resolve_symbol_uncached_kind(node mem.NodeId, k ast.SyntaxKind, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags) GlobalSymbolId {
+	if k == .identifier {
+		atom := c.sf.tree.identifier_atom(node)
+		res := c.resolve_name_atom(node, atom, leaf_meaning)
+		if res == nil_global_symbol_id && atom != mem.empty_atom_id && atom == c.jsx_atom {
+			return c.get_jsx_namespace_symbol()
+		}
+		return res
+	}
+	return c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
+}
+
+@[noinline]
 fn (mut c Checker) compute_bf_has_mod_decls() bool {
 	if isnil(c.bf) {
 		return false
@@ -369,6 +375,31 @@ fn (mut c Checker) compute_bf_has_mod_decls() bool {
 	return false
 }
 
+@[noinline]
+fn (mut c Checker) resolve_in_enclosing_modules(location mem.NodeId, atom mem.AtomId, meaning binder.SymbolFlags) GlobalSymbolId {
+	mut cur := location
+	for cur != mem.nil_node_id {
+		if c.sf.kind(cur) == .module_declaration {
+			mod_gid := c.get_resolved_module_symbol(cur)
+			if mod_gid != nil_global_symbol_id {
+				if exp_gid := c.env.get_export(mod_gid, atom) {
+					if (c.env.symbol_flags(exp_gid) & meaning) != 0 {
+						return exp_gid
+					}
+				}
+				if mem_gid := c.env.get_member(mod_gid, atom) {
+					if (c.env.symbol_flags(mem_gid) & meaning) != 0 {
+						return mem_gid
+					}
+				}
+			}
+		}
+		cur = c.sf.tree.parent(cur)
+	}
+	return nil_global_symbol_id
+}
+
+@[noinline]
 pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, meaning binder.SymbolFlags) GlobalSymbolId {
 	if atom == mem.empty_atom_id || isnil(c.bf) {
 		return nil_global_symbol_id
@@ -397,24 +428,9 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 		}
 	}
 	if c.cur_bf_has_mod && location != mem.nil_node_id {
-		mut cur := location
-		for cur != mem.nil_node_id {
-			if c.sf.kind(cur) == .module_declaration {
-				mod_gid := c.get_resolved_module_symbol(cur)
-				if mod_gid != nil_global_symbol_id {
-					if exp_gid := c.env.get_export(mod_gid, atom) {
-						if (c.env.symbol_flags(exp_gid) & meaning) != 0 {
-							return exp_gid
-						}
-					}
-					if mem_gid := c.env.get_member(mod_gid, atom) {
-						if (c.env.symbol_flags(mem_gid) & meaning) != 0 {
-							return mem_gid
-						}
-					}
-				}
-			}
-			cur = c.sf.tree.parent(cur)
+		mod_res := c.resolve_in_enclosing_modules(location, atom, meaning)
+		if mod_res != nil_global_symbol_id {
+			return mod_res
 		}
 	}
 	ggid := c.env.lookup_global_atom(atom)
@@ -433,6 +449,7 @@ pub fn (mut c Checker) resolve_name(location mem.NodeId, name string, meaning bi
 	return c.resolve_name_atom(location, c.intern_atom(name), meaning)
 }
 
+@[noinline]
 fn (mut c Checker) get_resolved_module_symbol(mod_node mem.NodeId) GlobalSymbolId {
 	if mod_node == mem.nil_node_id {
 		return nil_global_symbol_id
@@ -7765,6 +7782,174 @@ fn (c &Checker) type_could_reference_tp_mask(ty mem.TypeId, mask u64, depth int)
 	}
 }
 
+@[direct_array_access]
+fn (c &Checker) type_could_reference_tp_mask_excl(ty mem.TypeId, mask u64, excl &mem.TypeId, excl_n int, depth int) bool {
+	if ty == mem.nil_type_id || mask == 0 {
+		return false
+	}
+	if mask == ~u64(0) || depth > 8 {
+		return true
+	}
+	tv := c.store.get_tp_var_bits(ty)
+	if (tv & 3) == 1 {
+		return false
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
+	if d.kind == .type_parameter {
+		if (mask & (u64(1) << (u32(ty) & 63))) == 0 {
+			return false
+		}
+		return !tp_in_slice(excl, excl_n, ty)
+	}
+	match d.kind {
+		.union, .intersection, .template_literal {
+			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+			if !isnil(ptr) {
+				for i in 0 .. int(d.scalar1) {
+					if c.type_could_reference_tp_mask_excl(unsafe { ptr[i] }, mask, excl,
+						excl_n, depth + 1) {
+						return true
+					}
+				}
+				return false
+			}
+			for i in 0 .. d.scalar1 {
+				if c.type_could_reference_tp_mask_excl(c.store.type_list_at(d.scalar0 + i),
+					mask, excl, excl_n, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.tuple {
+			t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
+			if !isnil(t_ptr) {
+				for i in 0 .. int(d.scalar1) {
+					if c.type_could_reference_tp_mask_excl(unsafe { t_ptr[i].element_type },
+						mask, excl, excl_n, depth + 1) {
+						return true
+					}
+				}
+				return false
+			}
+			for i in 0 .. d.scalar1 {
+				if c.type_could_reference_tp_mask_excl(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+					mask, excl, excl_n, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.type_reference {
+			if d.type0 == mem.nil_type_id {
+				return true
+			}
+			if (c.store.get_tp_var_bits(d.type0) & 3) != 1 {
+				td0 := c.store.get(d.type0)
+				if !c.interface_is_top_level(td0.symbol) {
+					return true
+				}
+				is_top_iface := td0.kind == .interface && (td0.object_flags & of_anonymous) == 0
+				is_top_alias := (td0.object_flags & of_alias_target) != 0
+					&& td0.symbol != nil_global_symbol_id
+				is_top_class := td0.kind == .object && td0.symbol != nil_global_symbol_id
+					&& (c.env.symbol_flags(td0.symbol) & binder.sym_class) != 0
+				is_top_sym_alias := !is_top_alias && td0.symbol != nil_global_symbol_id
+					&& (c.env.symbol_flags(td0.symbol) & binder.sym_type_alias) != 0
+				if !is_top_iface && !is_top_alias && !is_top_class && !is_top_sym_alias {
+					return true
+				}
+			}
+			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+			if !isnil(ptr) {
+				for i in 0 .. int(d.scalar1) {
+					if c.type_could_reference_tp_mask_excl(unsafe { ptr[i] }, mask, excl,
+						excl_n, depth + 1) {
+						return true
+					}
+				}
+				return false
+			}
+			for i in 0 .. d.scalar1 {
+				if c.type_could_reference_tp_mask_excl(c.store.type_list_at(d.scalar0 + i),
+					mask, excl, excl_n, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.index, .string_mapping {
+			return c.type_could_reference_tp_mask_excl(d.type0, mask, excl, excl_n,
+				depth + 1)
+		}
+		.indexed_access, .substitution {
+			return c.type_could_reference_tp_mask_excl(d.type0, mask, excl, excl_n,
+				depth + 1)
+				|| c.type_could_reference_tp_mask_excl(d.type1, mask, excl, excl_n, depth + 1)
+		}
+		.conditional {
+			return c.type_could_reference_tp_mask_excl(d.type0, mask, excl, excl_n,
+				depth + 1)
+				|| c.type_could_reference_tp_mask_excl(d.type1, mask, excl, excl_n, depth + 1)
+				|| c.type_could_reference_tp_mask_excl(d.type2, mask, excl, excl_n, depth + 1)
+				|| c.type_could_reference_tp_mask_excl(d.type3, mask, excl, excl_n, depth + 1)
+		}
+		.interface {
+			return !((d.object_flags & of_anonymous) == 0 && c.interface_is_top_level(d.symbol))
+		}
+		else {
+			return true
+		}
+	}
+}
+
+@[noinline]
+fn (c &Checker) sig_could_reference_tp_mask_excl(sig_id mem.SignatureId, mask u64, excl_mapper MapperId, depth int) bool {
+	if depth > 8 {
+		return true
+	}
+	base_sig := c.store.get_sig(sig_id)
+	if base_sig.is_lazy_shell() || base_sig.type_params_len != 0
+		|| base_sig.resolved_ret_type == mem.nil_type_id {
+		return true
+	}
+	mut excl_tps := [16]mem.TypeId{}
+	mut excl_n := 0
+	if !extract_mapper_sources(c.store, excl_mapper, unsafe { &excl_tps[0] }, mut &excl_n, 0) {
+		return true
+	}
+	if excl_n == 0 {
+		return c.sig_could_reference_tp_mask(sig_id, mask, depth)
+	}
+	excl_ptr := unsafe { &excl_tps[0] }
+	if base_sig.this_param_type != mem.nil_type_id
+		&& c.type_could_reference_tp_mask_excl(base_sig.this_param_type, mask, excl_ptr,
+			excl_n, depth + 1) {
+		return true
+	}
+	for pi in 0 .. base_sig.params_len {
+		if c.type_could_reference_tp_mask_excl(c.store.sig_param_at(base_sig.params_start + pi).param_type,
+			mask, excl_ptr, excl_n, depth + 1) {
+			return true
+		}
+	}
+	if c.type_could_reference_tp_mask_excl(base_sig.resolved_ret_type, mask, excl_ptr,
+		excl_n, depth + 1) {
+		return true
+	}
+	if base_sig.has_type_predicate() {
+		spred := c.store.sig_predicate(sig_id)
+		if c.type_could_reference_tp_mask_excl(spred.target_type, mask, excl_ptr, excl_n,
+			depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
 fn (c &Checker) sig_could_reference_tp_mask(sig_id mem.SignatureId, mask u64, depth int) bool {
 	if sig_id == mem.nil_signature_id || mask == 0 {
 		return false
@@ -7800,6 +7985,9 @@ fn (c &Checker) sig_could_reference_tp_mask(sig_id mem.SignatureId, mask u64, de
 		sm_mask := c.store.mapper_sources_mask(sig.mapper)
 		if (sm_mask & mask) == 0 {
 			return c.sig_could_reference_tp_mask(sig.target, mask, depth + 1)
+		}
+		if sig.type_params_len == 0 && !base_sig.is_lazy_shell() && base_sig.type_params_len == 0 {
+			return c.sig_could_reference_tp_mask_excl(sig.target, mask, sig.mapper, depth + 1)
 		}
 		return true
 	}
@@ -8550,7 +8738,10 @@ fn (mut c Checker) cache_instantiation_local(ikey u64, ty mem.TypeId) mem.TypeId
 fn (mut c Checker) cache_instantiation_result(ikey u64, res mem.TypeId, publish_shared bool) mem.TypeId {
 	mut final_res := res
 	if publish_shared && c.store.shared {
-		final_res = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res)))
+		m_id := u32(ikey)
+		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+			final_res = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res)))
+		}
 	}
 	c.instantiation_cache.set(ikey, final_res)
 	if !isnil(c.inst_l1) {
@@ -8591,7 +8782,7 @@ fn (mut c Checker) instantiate_union_2_slow(ty mem.TypeId, d0 &TypeData, tv_bits
 	res_u := c.get_union_type_2(nu0, nu1)
 	if res_u != c.store.error_type && res_u != c.store.resolving_type
 		&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-		return c.cache_instantiation_result(ikey, res_u, true)
+		return c.cache_instantiation_result(ikey, res_u, res_u != ty)
 	}
 	return res_u
 }
@@ -8651,7 +8842,10 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	}
 	if c.store.shared {
 		if shared_cached := c.store.shared_inst_cache.get(ikey) {
-			return c.cache_instantiation_local(ikey, mem.TypeId(shared_cached))
+			if !isnil(c.inst_l1) {
+				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, shared_cached)
+			}
+			return mem.TypeId(shared_cached)
 		}
 	}
 	sources_mask := c.store.mapper_sources_mask(mapper)
@@ -8754,7 +8948,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	c.instantiation_depth--
 	if res != c.store.error_type && res != c.store.resolving_type
 		&& c.rules.cycle_seq == seq0 && c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-		return c.cache_instantiation_result(ikey, res, true)
+		return c.cache_instantiation_result(ikey, res, res != ty)
 	}
 	return res
 }
@@ -10767,13 +10961,15 @@ fn (c &Checker) type_has_no_free_vars_except(ty mem.TypeId, bound &mem.TypeId, b
 			}
 			td0 := c.store.get(d.type0)
 			if (td0.object_flags & of_alias_target) != 0 {
-				return false
-			}
-			if td0.symbol != nil_global_symbol_id
+				if bound_n == 0 || !c.interface_is_top_level(td0.symbol) {
+					return false
+				}
+			} else if td0.symbol != nil_global_symbol_id
 				&& (c.env.symbol_flags(td0.symbol) & binder.sym_type_alias) != 0 {
-				return false
-			}
-			if !(td0.kind == .interface && (td0.object_flags & of_anonymous) == 0
+				if bound_n == 0 || !c.interface_is_top_level(td0.symbol) {
+					return false
+				}
+			} else if !(td0.kind == .interface && (td0.object_flags & of_anonymous) == 0
 				&& c.interface_is_top_level(td0.symbol))
 				&& !(td0.kind == .object && td0.symbol != nil_global_symbol_id
 					&& (c.env.symbol_flags(td0.symbol) & binder.sym_class) != 0) {
@@ -10944,8 +11140,11 @@ fn (mut c Checker) stamp_sig_tp_var_bits(sig_id mem.SignatureId) u8 {
 fn (mut c Checker) cache_sig_inst_result(skey u64, res mem.SignatureId, publish_shared bool) mem.SignatureId {
 	mut final_res := res
 	if publish_shared && c.store.shared {
-		final_res = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(skey,
-			u32(res)))
+		m_id := u32(skey)
+		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+			final_res = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(skey,
+				u32(res)))
+		}
 	}
 	c.sig_inst_cache.set(skey, final_res)
 	if !isnil(c.sig_inst_l1) {
@@ -10960,7 +11159,7 @@ fn (mut c Checker) stamp_lazy_shell_tp_var_bits(sig_id mem.SignatureId, sig0 &Si
 		return 0
 	}
 	base_sig := c.store.get_sig(sig0.target)
-	if base_sig.is_lazy_shell() || base_sig.type_params_len != 0 || base_sig.params_len > 8
+	if base_sig.is_lazy_shell() || base_sig.type_params_len != 0 || base_sig.params_len > 16
 		|| base_sig.resolved_ret_type == mem.nil_type_id {
 		return 0
 	}
@@ -11046,7 +11245,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 			}
 		}
 	}
-	if (sig_tv & 1) == 0 && sig0.params_len <= 8 {
+	if (sig_tv & 1) == 0 && sig0.params_len <= 16 {
 		if sig0.is_lazy_shell() {
 			if sig0.type_params_len == 0 {
 				sig_tv = c.stamp_lazy_shell_tp_var_bits(sig_id, sig0)
@@ -11054,7 +11253,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 					return sig_id
 				}
 			}
-		} else if sig0.type_params_len <= 8 {
+		} else if sig0.params_len <= 8 && sig0.type_params_len <= 8 {
 			sig_tv = c.stamp_sig_tp_var_bits(sig_id)
 		}
 	}
@@ -11184,8 +11383,7 @@ fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0
 		if comp == sig0.mapper {
 			c.instantiation_depth--
 			c.pop_active_sig_inst(skey, sig_id, sig_reentry)
-			return c.cache_sig_inst_result(skey, sig_id, c.rules.cycle_seq == seq0
-				&& c.rules.limit_seq == lim0)
+			return c.cache_sig_inst_result(skey, sig_id, false)
 		}
 		if comp != nil_mapper_id {
 			c.instantiation_depth--
@@ -11194,12 +11392,12 @@ fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0
 				&& (base_sig.flags & sig_has_rest_parameter) == 0
 				&& !(base_sig.params_len == 0 && base_sig.resolved_ret_type == mem.nil_type_id
 					&& base_sig.this_param_type == mem.nil_type_id && !base_sig.has_type_predicate()) {
-				c.instantiate_non_generic_shell_target(sig0.target, base_sig, comp, seq0, lim0)
+				c.instantiate_non_generic_shell_target(sig0.target, base_sig, comp)
 			} else {
 				c.instantiate_signature(sig0.target, comp)
 			}
 			return c.cache_sig_inst_result(skey, composed, c.rules.cycle_seq == seq0
-				&& c.rules.limit_seq == lim0)
+				&& c.rules.limit_seq == lim0 && composed != sig_id)
 		}
 	} else if sig0.type_params_len <= 8 {
 		return c.instantiate_lazy_shell_rem_tps(sig_id, *sig0, mapper, skey, sig_reentry,
@@ -11212,23 +11410,12 @@ fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureId, base_sig &SignatureData, comp MapperId, seq0 u32, lim0 u32) mem.SignatureId {
+fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureId, base_sig &SignatureData, comp MapperId) mem.SignatureId {
 	tkey := (u64(target_id) << 32) | u64(comp)
 	if !isnil(c.sig_inst_l1) {
 		thit := inst_l1_get(c.sig_inst_l1, c.sig_inst_l1_mask, tkey)
 		if thit != 0 {
 			return mem.SignatureId(thit)
-		}
-	}
-	if cached := c.sig_inst_cache.get(tkey) {
-		if !isnil(c.sig_inst_l1) {
-			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, tkey, u32(cached))
-		}
-		return cached
-	}
-	if c.store.shared {
-		if shared_cached := c.store.shared_sig_inst_cache.get(tkey) {
-			return c.cache_sig_inst_result(tkey, mem.SignatureId(shared_cached), false)
 		}
 	}
 	shell_id := c.store.alloc_signature(SignatureData{
@@ -11248,8 +11435,10 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 		target:            target_id
 		mapper:            comp
 	})
-	return c.cache_sig_inst_result(tkey, shell_id, c.rules.cycle_seq == seq0
-		&& c.rules.limit_seq == lim0)
+	if !isnil(c.sig_inst_l1) {
+		inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, tkey, u32(shell_id))
+	}
+	return shell_id
 }
 
 @[noinline]
