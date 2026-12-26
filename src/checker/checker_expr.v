@@ -92,11 +92,7 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 				}
 			}
 		}
-		fn_param_view := if s_fp_n > 0 {
-			ptr_view(unsafe { &s_fp_tys[0] }, s_fp_n)
-		} else {
-			h_fp_tys
-		}
+		fp_len := if s_fp_n > 0 { s_fp_n } else { h_fp_tys.len }
 		no_sup_reuse := has_fn_key || c.is_literal_aggregate_expr(fn_node)
 		for mut e in cc.entries {
 			if e.node != node {
@@ -104,16 +100,34 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 			}
 			mut hit := e.contextual == contextual
 				&& (c.suppress_errors || !e.suppressed_hit || !no_sup_reuse)
-			if !hit && has_fn_key && e.has_fn_key && e.fn_param_types == fn_param_view {
-				if e.fn_ctx_ret == fn_ctx_ret && (c.suppress_errors || !e.suppressed_hit) {
-					hit = true
-				} else if e.fn_ctx_ret == mem.nil_type_id && fn_ctx_ret != mem.nil_type_id
-					&& (!e.suppressed_hit || c.suppress_errors) && e.diags.len == 0
-					&& e.fn_ret_ty != mem.nil_type_id
-					&& (e.fn_ret_ty == fn_ctx_ret
-						|| c.is_type_assignable_to(e.fn_ret_ty, fn_ctx_ret)
-						|| (c.store.flags(fn_ctx_ret) & tf_void) != 0) {
-					hit = true
+			if !hit && has_fn_key && e.has_fn_key && e.fn_param_types.len == fp_len {
+				mut fp_eq := true
+				if s_fp_n > 0 {
+					for fpi in 0 .. s_fp_n {
+						if e.fn_param_types[fpi] != s_fp_tys[fpi] {
+							fp_eq = false
+							break
+						}
+					}
+				} else {
+					for fpi in 0 .. h_fp_tys.len {
+						if e.fn_param_types[fpi] != h_fp_tys[fpi] {
+							fp_eq = false
+							break
+						}
+					}
+				}
+				if fp_eq {
+					if e.fn_ctx_ret == fn_ctx_ret && (c.suppress_errors || !e.suppressed_hit) {
+						hit = true
+					} else if e.fn_ctx_ret == mem.nil_type_id && fn_ctx_ret != mem.nil_type_id
+						&& (!e.suppressed_hit || c.suppress_errors) && e.diags.len == 0
+						&& e.fn_ret_ty != mem.nil_type_id
+						&& (e.fn_ret_ty == fn_ctx_ret
+							|| c.is_type_assignable_to(e.fn_ret_ty, fn_ctx_ret)
+							|| (c.store.flags(fn_ctx_ret) & tf_void) != 0) {
+						hit = true
+					}
 				}
 			}
 			if hit {
@@ -135,10 +149,12 @@ pub fn (mut c Checker) check_expression_with_contextual_type(node mem.NodeId, co
 				return e.res_ty
 			}
 		}
-		mut fn_param_tys := if s_fp_n > 0 {
-			fn_param_view.clone()
-		} else {
-			h_fp_tys
+		mut fn_param_tys := h_fp_tys
+		if s_fp_n > 0 {
+			fn_param_tys = []mem.TypeId{len: s_fp_n}
+			for fpi in 0 .. s_fp_n {
+				fn_param_tys[fpi] = s_fp_tys[fpi]
+			}
 		}
 		c.active_call_cache = unsafe { nil }
 		diag_mark := if cc.can_rollback { c.file_diagnostics.len } else { 0 }
@@ -4218,6 +4234,21 @@ fn (mut c Checker) get_signature_header_without_return(decl mem.NodeId) mem.Sign
 // Structured Type Member Resolution & Signature Building
 // ============================================================================
 
+fn push_resolving_tr_prop_slot(mut c Checker, ty mem.TypeId, props &PropertyInfo, p_len int) bool {
+	if p_len <= 0 || c.resolving_tr_props_len >= 8 {
+		return false
+	}
+	unsafe {
+		c.resolving_tr_props[c.resolving_tr_props_len] = ResolvingTrPropSlot{
+			ty:    ty
+			props: props
+			len:   p_len
+		}
+	}
+	c.resolving_tr_props_len++
+	return true
+}
+
 pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &ResolvedMembers {
 	ty := c.unwrap_noinfer_type(ty_in)
 	if existing := c.store.get_members(ty) {
@@ -4411,19 +4442,13 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 			}
 			mut pushed_tr_slot := false
 			if has_this_tp && p_len > 0 && c.resolving_tr_props_len < 8 {
-				c.resolving_tr_props[c.resolving_tr_props_len] = ResolvingTrPropSlot{
-					ty:    ty
-					props: unsafe {
-						if p_len <= 16 {
-							&s_props[0]
-						} else {
-							&h_props[0]
-						}
+				pushed_tr_slot = push_resolving_tr_prop_slot(mut c, ty, unsafe {
+					if p_len <= 16 {
+						&s_props[0]
+					} else {
+						&h_props[0]
 					}
-					len:   p_len
-				}
-				c.resolving_tr_props_len++
-				pushed_tr_slot = true
+				}, p_len)
 			}
 			if has_this_tp {
 				for i in 0 .. t_rm.props_len {
@@ -4510,55 +4535,46 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 				c.resolving_tr_props_len--
 			}
 			c.resolving_members.delete(u64(ty))
-			p_view := if p_len == 0 {
-				empty_view[PropertyInfo]()
-			} else if p_len <= 16 {
-				ptr_view(unsafe { &s_props[0] }, p_len)
-			} else {
-				h_props
-			}
-			c_view := if c_len == 0 {
-				empty_view[mem.SignatureId]()
-			} else if c_len <= 8 {
-				ptr_view(unsafe { &s_calls[0] }, c_len)
-			} else {
-				h_calls
-			}
-			ct_view := if ct_len == 0 {
-				empty_view[mem.SignatureId]()
-			} else if ct_len <= 4 {
-				ptr_view(unsafe { &s_ctors[0] }, ct_len)
-			} else {
-				h_ctors
-			}
-			ix_view := if ix_len == 0 {
-				empty_view[IndexInfo]()
-			} else if ix_len <= 4 {
-				ptr_view(unsafe { &s_ixs[0] }, ix_len)
-			} else {
-				h_ixs
-			}
-			if c.rules.limit_seq != limit0 || c.def_cycle_seq != dseq0
-				|| (c.resolving_members.count() > 0 && !target_published && c.rules.cycle_seq != cycle0) {
-				res_tmp := c.store.alloc_temp_members_for_cycle_full(p_view, c_view, ct_view,
-					ix_view)
-				unsafe {
-					if p_len > 16 {
-						h_props.free()
-					}
-					if c_len > 8 {
-						h_calls.free()
-					}
-					if ct_len > 4 {
-						h_ctors.free()
-					}
-					if ix_len > 4 {
-						h_ixs.free()
-					}
+			mut res_mid := u32(0)
+			unsafe {
+				p_ptr := if p_len == 0 {
+					&PropertyInfo(nil)
+				} else if p_len <= 16 {
+					&s_props[0]
+				} else {
+					&h_props[0]
 				}
-				return res_tmp
+				c_ptr := if c_len == 0 {
+					&mem.SignatureId(nil)
+				} else if c_len <= 8 {
+					&s_calls[0]
+				} else {
+					&h_calls[0]
+				}
+				ct_ptr := if ct_len == 0 {
+					&mem.SignatureId(nil)
+				} else if ct_len <= 4 {
+					&s_ctors[0]
+				} else {
+					&h_ctors[0]
+				}
+				ix_ptr := if ix_len == 0 {
+					&IndexInfo(nil)
+				} else if ix_len <= 4 {
+					&s_ixs[0]
+				} else {
+					&h_ixs[0]
+				}
+				if c.rules.limit_seq != limit0 || c.def_cycle_seq != dseq0
+					|| (c.resolving_members.count() > 0 && !target_published && c.rules.cycle_seq != cycle0) {
+					res_mid = c.store.find_or_alloc_members_raw(p_ptr, u32(p_len), c_ptr,
+						u32(c_len), ct_ptr, u32(ct_len), ix_ptr, u32(ix_len))
+				} else {
+					c.store.publish_members_raw(ty, p_ptr, p_len, c_ptr, c_len, ct_ptr,
+						ct_len, ix_ptr, ix_len)
+					res_mid = c.store.get_members_id(ty)
+				}
 			}
-			res_pub := c.store.publish_members(ty, p_view, c_view, ct_view, ix_view)
 			unsafe {
 				if p_len > 16 {
 					h_props.free()
@@ -4573,7 +4589,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 					h_ixs.free()
 				}
 			}
-			return res_pub
+			return c.store.members.get(res_mid)
 		}
 		.interface {
 			if (d.object_flags & of_alias_target) != 0 {
@@ -5073,7 +5089,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 				m2 := MapperId(d.scalar1)
 				mut hit_resolving := false
 				p_len := int(src_rm.props_len)
-				mut s_props := [16]PropertyInfo{}
+				mut inst_s_props := [16]PropertyInfo{}
 				mut h_props := if p_len > 16 {
 					[]PropertyInfo{cap: p_len}
 				} else {
@@ -5103,7 +5119,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 					}
 					pi_out := c.store.with_prop_types(p, pt, wt)
 					if p_len <= 16 {
-						s_props[int(pi)] = pi_out
+						inst_s_props[int(pi)] = pi_out
 					} else {
 						h_props << pi_out
 					}
@@ -5183,55 +5199,46 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 					}
 				}
 				c.resolving_members.delete(u64(ty))
-				p_view := if p_len == 0 {
-					empty_view[PropertyInfo]()
-				} else if p_len <= 16 {
-					ptr_view(unsafe { &s_props[0] }, p_len)
-				} else {
-					h_props
-				}
-				c_view := if c_len == 0 {
-					empty_view[mem.SignatureId]()
-				} else if c_len <= 8 {
-					ptr_view(unsafe { &s_calls[0] }, c_len)
-				} else {
-					h_calls
-				}
-				ct_view := if ct_len == 0 {
-					empty_view[mem.SignatureId]()
-				} else if ct_len <= 4 {
-					ptr_view(unsafe { &s_ctors[0] }, ct_len)
-				} else {
-					h_ctors
-				}
-				ix_view := if ix_len == 0 {
-					empty_view[IndexInfo]()
-				} else if ix_len <= 4 {
-					ptr_view(unsafe { &s_ixs[0] }, ix_len)
-				} else {
-					h_ixs
-				}
-				if hit_resolving || c.rules.limit_seq != limit0 || c.def_cycle_seq != dseq0
-					|| (c.resolving_members.count() > 0 && !src_published) {
-					res_tmp := c.store.alloc_temp_members_for_cycle_full(p_view, c_view,
-						ct_view, ix_view)
-					unsafe {
-						if p_len > 16 {
-							h_props.free()
-						}
-						if c_len > 8 {
-							h_calls.free()
-						}
-						if ct_len > 4 {
-							h_ctors.free()
-						}
-						if ix_len > 4 {
-							h_ixs.free()
-						}
+				mut res_mid := u32(0)
+				unsafe {
+					p_ptr := if p_len == 0 {
+						&PropertyInfo(nil)
+					} else if p_len <= 16 {
+						&inst_s_props[0]
+					} else {
+						&h_props[0]
 					}
-					return res_tmp
+					c_ptr := if c_len == 0 {
+						&mem.SignatureId(nil)
+					} else if c_len <= 8 {
+						&s_calls[0]
+					} else {
+						&h_calls[0]
+					}
+					ct_ptr := if ct_len == 0 {
+						&mem.SignatureId(nil)
+					} else if ct_len <= 4 {
+						&s_ctors[0]
+					} else {
+						&h_ctors[0]
+					}
+					ix_ptr := if ix_len == 0 {
+						&IndexInfo(nil)
+					} else if ix_len <= 4 {
+						&s_ixs[0]
+					} else {
+						&h_ixs[0]
+					}
+					if hit_resolving || c.rules.limit_seq != limit0 || c.def_cycle_seq != dseq0
+						|| (c.resolving_members.count() > 0 && !src_published) {
+						res_mid = c.store.find_or_alloc_members_raw(p_ptr, u32(p_len),
+							c_ptr, u32(c_len), ct_ptr, u32(ct_len), ix_ptr, u32(ix_len))
+					} else {
+						c.store.publish_members_raw(ty, p_ptr, p_len, c_ptr, c_len,
+							ct_ptr, ct_len, ix_ptr, ix_len)
+						res_mid = c.store.get_members_id(ty)
+					}
 				}
-				res_pub := c.store.publish_members(ty, p_view, c_view, ct_view, ix_view)
 				unsafe {
 					if p_len > 16 {
 						h_props.free()
@@ -5246,7 +5253,7 @@ pub fn (mut c Checker) resolve_structured_type_members(ty_in mem.TypeId) &Resolv
 						h_ixs.free()
 					}
 				}
-				return res_pub
+				return c.store.members.get(res_mid)
 			}
 			return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
 				empty_view[mem.SignatureId](), empty_view[IndexInfo]())
