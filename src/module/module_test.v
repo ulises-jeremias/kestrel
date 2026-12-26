@@ -1621,3 +1621,38 @@ fn test_wave38_nested_node_modules_chain_clear_caches_no_double_free() {
 	assert r6.resolved_file_name == '/nm_df/node_modules/root-pkg/index.d.ts'
 	res.clear_caches()
 }
+
+fn test_wave39_subpath_package_id_and_trace_fields() {
+	mut ov := make_test_vfs('/w39tr')
+	ov.set_overlay('/w39tr/file.tsx', 'export {};', 1)
+	ov.set_overlay('/w39tr/node_modules/@types/react/package.json', '{"name":"@types/react","version":"0.0.1","main":"","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/w39tr/node_modules/@types/react/index.d.ts', 'export const r = 1;',
+		1)
+	ov.set_overlay('/w39tr/node_modules/@types/react/jsx-runtime.d.ts', 'import "./";',
+		1)
+
+	mut res := new_module_resolver(ov, '/w39tr', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+		trace_resolution:  .ts_true
+	})
+	rt, rt_traces := res.resolve_module_name('react/jsx-runtime', '/w39tr/file.tsx',
+		.commonjs, none)
+	assert rt.is_resolved()
+	assert rt.resolved_file_name == '/w39tr/node_modules/@types/react/jsx-runtime.d.ts'
+	assert rt.package_id.name == '@types/react'
+	assert rt.package_id.version == '0.0.1'
+	assert rt.package_id.sub_module_name == 'jsx-runtime.d.ts'
+	assert rt_traces.any(it.code == 6100 && it.format().contains("'typesVersions'"))
+	assert rt_traces.any(it.code == 6100 && it.format().contains("'peerDependencies'"))
+	assert rt_traces.any(it.code == 6130 && it.format().contains('Resolving real path for'))
+	assert rt_traces.any(it.code == 6218 && it.format().contains('@types/react/jsx-runtime.d.ts@0.0.1'))
+
+	rel, rel_traces := res.resolve_module_name('./', '/w39tr/node_modules/@types/react/jsx-runtime.d.ts',
+		.commonjs, none)
+	assert rel.resolved_file_name == '/w39tr/node_modules/@types/react/index.d.ts'
+	assert rel_traces.any(it.code == 6100 && it.format().contains("'typings'"))
+	assert rel_traces.any(it.code == 6101 && it.format().contains("'types'"))
+	res.clear_caches()
+}

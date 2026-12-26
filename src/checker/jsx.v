@@ -25,10 +25,218 @@ pub fn (mut c Checker) check_jsx_fragment(node mem.NodeId) mem.TypeId {
 	return c.store.any_type
 }
 
+fn (mut c Checker) get_jsx_runtime_module_specifier() string {
+	imp_src := if c.env.options.jsx_import_source != '' {
+		c.env.options.jsx_import_source
+	} else {
+		'react'
+	}
+	if c.env.options.jsx == .react_jsxdev {
+		return '${imp_src}/jsx-dev-runtime'
+	}
+	return '${imp_src}/jsx-runtime'
+}
+
+fn (mut c Checker) check_jsx_runtime_module_precondition(opening mem.NodeId) {
+	if c.env.options.jsx !in [.react_jsx, .react_jsxdev] || isnil(c.sf) {
+		return
+	}
+	key := (u64(1) << 32) | u64(u32(c.sf.file_id))
+	if c.jsx_ns_cache.contains(key) {
+		return
+	}
+	rt_mod := c.get_jsx_runtime_module_specifier()
+	mut found := c.env.lookup_ambient_module(rt_mod) != nil_global_symbol_id
+	if !found {
+		found = c.env.resolve_import_node(c.sf.file_id, mem.nil_node_id, rt_mod) != mem.nil_file_id
+	}
+	c.jsx_ns_cache.set(key, if found { u32(1) } else { u32(2) })
+	if !found && c.get_jsx_namespace_symbol() == nil_global_symbol_id && c.can_emit_diag() {
+		c.error_at_node(opening, 2875, rt_mod)
+	}
+}
+
+fn (c &Checker) jsx_factory_root_name() string {
+	if c.env.options.jsx_factory != '' {
+		dot := c.env.options.jsx_factory.index('.') or { return c.env.options.jsx_factory }
+		return c.env.options.jsx_factory[..dot]
+	}
+	if c.env.options.react_namespace != '' {
+		return c.env.options.react_namespace
+	}
+	return 'React'
+}
+
+fn (mut c Checker) check_jsx_factory_in_scope(tag_name mem.NodeId) {
+	if c.env.options.jsx != .react || !c.can_emit_diag() {
+		return
+	}
+	root := c.jsx_factory_root_name()
+	if root == '' {
+		return
+	}
+	if c.env.lookup_global(root) == nil_global_symbol_id
+		&& c.resolve_name(tag_name, root, binder.sym_value | binder.sym_alias | binder.sym_namespace) == nil_global_symbol_id {
+		if c.env.options.jsx_factory != '' {
+			c.error_at_node(tag_name, 2304, root)
+		} else {
+			c.error_at_node(tag_name, 2874, root)
+		}
+	}
+}
+
+fn (mut c Checker) get_jsx_intrinsic_index_type(intrinsic_elems mem.TypeId, atom mem.AtomId) ?mem.TypeId {
+	if idx_ty := c.get_index_type_of_type_by_kind(intrinsic_elems, .string) {
+		return idx_ty
+	}
+	rm := c.resolve_structured_type_members(intrinsic_elems)
+	if rm.indices_len == 0 {
+		return none
+	}
+	tag_lit := c.store.get_string_literal_type_atom(atom, false)
+	mut matched := []mem.TypeId{cap: 2}
+	defer {
+		unsafe {
+			matched.free()
+		}
+	}
+	for i in 0 .. rm.indices_len {
+		ix := c.store.index_at(rm.indices_start + i)
+		if ix.key_type == mem.nil_type_id {
+			continue
+		}
+		kf := c.store.flags(ix.key_type)
+		if (kf & (tf_number | tf_es_symbol | tf_unique_es_symbol)) != 0 {
+			continue
+		}
+		if c.is_type_assignable_to(tag_lit, ix.key_type) && ix.value_type != mem.nil_type_id {
+			matched << ix.value_type
+		}
+	}
+	if matched.len == 0 {
+		return none
+	}
+	if matched.len == 1 {
+		return matched[0]
+	}
+	return c.get_intersection_type(matched)
+}
+
+fn (mut c Checker) count_semantic_jsx_children(children_list mem.NodeListId) int {
+	if children_list == mem.nil_node_list_id {
+		return 0
+	}
+	clen := c.sf.tree.list_len(children_list)
+	mut count := 0
+	for ci in 0 .. clen {
+		ch := c.sf.tree.list_at(children_list, ci)
+		if c.sf.kind(ch) != .jsx_text_all_white_spaces {
+			count++
+		}
+	}
+	return count
+}
+
+fn (mut c Checker) get_jsx_children_prop_name() (string, bool) {
+	if c.env.options.jsx in [.react_jsx, .react_jsxdev] {
+		return 'children', true
+	}
+	jsx_sym := c.get_jsx_namespace_symbol()
+	if jsx_sym == nil_global_symbol_id {
+		return '', false
+	}
+	elem_children_atom := c.intern_atom('ElementChildrenAttribute')
+	if cid := c.env.get_export(jsx_sym, elem_children_atom) {
+		cty := c.get_declared_type_of_symbol(cid)
+		if cty != mem.nil_type_id {
+			rm := c.resolve_structured_type_members(cty)
+			if rm.props_len == 0 {
+				return '', false
+			}
+			if rm.props_len == 1 {
+				p := c.store.prop_at(rm.props_start)
+				return c.atom_text(p.name_atom), true
+			}
+		}
+	}
+	return 'children', true
+}
+
+fn (mut c Checker) is_jsx_children_array_like(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
+		return false
+	}
+	d := c.store.get(ty)
+	if (d.flags & tf_string_like) != 0 {
+		return false
+	}
+	if d.kind == .tuple || c.is_array_type(ty) {
+		return true
+	}
+	if c.get_index_type_of_type_by_kind(ty, .number) != none {
+		return true
+	}
+	sym_iter := c.intern_atom('[Symbol.iterator]')
+	return c.get_property_of_type(ty, sym_iter) != none
+}
+
+fn (mut c Checker) check_jsx_children_arity_mismatch(target_props mem.TypeId, children_prop_name string, children_len int, provided_children_ty mem.TypeId, has_children_in_provided bool, tag_name mem.NodeId) bool {
+	if children_len == 0 || target_props == mem.nil_type_id {
+		return false
+	}
+	cname := if children_prop_name != '' { children_prop_name } else { 'children' }
+	catom := c.intern_atom(cname)
+	prop := c.get_property_of_type(target_props, catom) or { return false }
+	children_target_ty := prop.prop_type
+	if children_target_ty == mem.nil_type_id || (c.store.flags(children_target_ty) & tf_any) != 0 {
+		return false
+	}
+	mut has_array_part := false
+	mut has_non_array_part := false
+	if (c.store.flags(children_target_ty) & tf_union) != 0 {
+		members := c.get_union_members(children_target_ty)
+		for m in members {
+			if c.is_jsx_children_array_like(m) {
+				has_array_part = true
+			} else {
+				has_non_array_part = true
+			}
+		}
+	} else {
+		if c.is_jsx_children_array_like(children_target_ty) {
+			has_array_part = true
+		} else {
+			has_non_array_part = true
+		}
+	}
+	src_children_ty := if has_children_in_provided && provided_children_ty != mem.nil_type_id {
+		provided_children_ty
+	} else {
+		c.store.undefined_type
+	}
+	if children_len > 1 && !has_array_part {
+		if !has_children_in_provided || !c.is_type_assignable_to(src_children_ty, children_target_ty) {
+			if c.can_emit_diag() {
+				c.error_at_node(tag_name, 2746, cname, c.type_to_string(children_target_ty))
+			}
+			return true
+		}
+	} else if children_len == 1 && !has_non_array_part {
+		if !has_children_in_provided || !c.is_type_assignable_to(src_children_ty, children_target_ty) {
+			if c.can_emit_diag() {
+				c.error_at_node(tag_name, 2745, cname, c.type_to_string(children_target_ty))
+			}
+			return true
+		}
+	}
+	return false
+}
+
 fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing mem.NodeId, children_list mem.NodeListId) mem.TypeId {
 	if opening == mem.nil_node_id {
 		return c.store.any_type
 	}
+	c.check_jsx_runtime_module_precondition(opening)
 	tag_name := c.sf.tree.get_node_field_row(opening, &ast.slot_tag_name)
 	attrs_node := c.sf.tree.get_node_field_row(opening, &ast.slot_attributes)
 	type_args_list := c.sf.tree.type_arguments_of(opening)
@@ -60,6 +268,9 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	}
 
 	if is_intrinsic {
+		if c.env.options.jsx == .react && c.env.options.jsx_factory != '' {
+			c.check_jsx_factory_in_scope(tag_name)
+		}
 		intrinsic_elems := c.get_jsx_intrinsic_elements_type()
 		if intrinsic_elems != mem.nil_type_id {
 			atom := if c.sf.kind(tag_name) == .identifier {
@@ -78,7 +289,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			} else if prop := c.get_property_of_type(intrinsic_elems, atom) {
 				props_type = prop.prop_type
 				c.jsx_intrinsic_cache.set(ikey, props_type)
-			} else if idx_ty := c.get_index_type_of_type_by_kind(intrinsic_elems, .string) {
+			} else if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
 				props_type = idx_ty
 				c.jsx_intrinsic_cache.set(ikey, props_type)
 			} else if c.can_emit_diag() {
@@ -92,19 +303,25 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			props_type = c.store.any_type
 		} else {
 			// No JSX.IntrinsicElements declared in scope
-			c.error_at_node(opening, 7026, 'IntrinsicElements')
-			if c.env.options.jsx == .react
-				&& c.env.lookup_global('React') == nil_global_symbol_id
-				&& c.resolve_name(tag_name, 'React', binder.sym_value | binder.sym_alias) == nil_global_symbol_id {
-				c.error_at_node(tag_name, 2874, 'React')
+			if c.no_implicit_any() && c.can_emit_diag() {
+				c.error_at_node(opening, 7026, 'IntrinsicElements')
+				if closing != mem.nil_node_id {
+					c.error_at_node(closing, 7026, 'IntrinsicElements')
+				}
 			}
-			if closing != mem.nil_node_id {
-				c.error_at_node(closing, 7026, 'IntrinsicElements')
-			}
+			c.check_jsx_factory_in_scope(tag_name)
 			props_type = c.store.any_type
 		}
 	} else {
 		// Component (Function or Class)
+		if c.env.options.jsx == .react {
+			if c.env.options.jsx_factory != '' {
+				c.check_jsx_factory_in_scope(tag_name)
+			} else if c.get_jsx_intrinsic_elements_type() == mem.nil_type_id
+				&& result_type == c.store.any_type {
+				c.check_jsx_factory_in_scope(tag_name)
+			}
+		}
 		tag_ty := c.check_expression(tag_name)
 		if (c.store.flags(tag_ty) & tf_any) != 0 {
 			props_type = c.store.any_type
@@ -118,7 +335,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 					atom := mem.AtomId(c.store.get(tag_ty).scalar0)
 					if prop := c.get_property_of_type(intrinsic_elems, atom) {
 						props_type = prop.prop_type
-					} else if idx_ty := c.get_index_type_of_type_by_kind(intrinsic_elems, .string) {
+					} else if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
 						props_type = idx_ty
 					}
 				}
@@ -284,24 +501,29 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			attr_res.skipped_attrs.free()
 		}
 	}
-	children_atom := c.intern_atom('children')
-	ctx_children := if !defer_ctx_sensitive && props_type != mem.nil_type_id
-		&& (c.store.flags(props_type) & tf_any) == 0 {
+	children_prop_name, has_children_prop_name := c.get_jsx_children_prop_name()
+	children_atom := if has_children_prop_name {
+		c.intern_atom(children_prop_name)
+	} else {
+		mem.empty_atom_id
+	}
+	ctx_children := if has_children_prop_name && !defer_ctx_sensitive
+		&& props_type != mem.nil_type_id && (c.store.flags(props_type) & tf_any) == 0 {
 		c.get_type_of_property_of_contextual_type_atom(props_type, children_atom)
 	} else {
 		mem.nil_type_id
 	}
 	children_ty, deferred_child_expr := c.check_jsx_children(children_list, ctx_children,
 		defer_ctx_sensitive)
-	children_len := if children_list != mem.nil_node_list_id {
-		c.sf.tree.list_len(children_list)
-	} else {
-		0
-	}
-	if children_len > 0 && children_ty != mem.nil_type_id {
+	children_len := c.count_semantic_jsx_children(children_list)
+	mut has_children_in_provided := false
+	if has_children_prop_name && children_len > 0 && children_ty != mem.nil_type_id {
 		if !attr_res.props.any(it.name_atom == children_atom) {
 			attr_res.props << new_property_info(children_atom, children_ty)
 		}
+		has_children_in_provided = true
+	} else if children_atom != mem.empty_atom_id {
+		has_children_in_provided = attr_res.props.any(it.name_atom == children_atom)
 	}
 	if props_type != mem.nil_type_id && (c.store.flags(props_type) & tf_any) == 0 && !attr_res.has_any_spread {
 		if !sfc_has_tp {
@@ -311,6 +533,10 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 				tm := c.resolve_structured_type_members(target_props)
 				if !tm.has_required_prop && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
 					&& tm.indices_len == 0 && tm.props_len > 0 {
+					if c.check_jsx_children_arity_mismatch(target_props, children_prop_name,
+						children_len, children_ty, has_children_in_provided, tag_name) {
+						return result_type
+					}
 					if c.check_jsx_attrs_direct(attr_res.props, attr_res.has_spread, target_props,
 						tm, tag_name) {
 						return result_type
@@ -512,7 +738,10 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		}
 		// Merge JSX.IntrinsicAttributes (e.g. `key`) into expected props if available
 		target_props := c.merge_jsx_intrinsic_attributes(props_type)
-		c.check_type_assignable_to(provided_obj, target_props, tag_name)
+		if !c.check_jsx_children_arity_mismatch(target_props, children_prop_name, children_len,
+			children_ty, has_children_in_provided, tag_name) {
+			c.check_type_assignable_to(provided_obj, target_props, tag_name)
+		}
 	} else if deferred_child_expr != mem.nil_node_id {
 		c.check_expression(deferred_child_expr)
 	}
@@ -1008,11 +1237,58 @@ fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
 }
 
 fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
+	jsx_atom := c.intern_atom('JSX')
+	if c.env.options.jsx_factory != '' && !isnil(c.sf) {
+		stmts := c.sf.statement_nodes()
+		if stmts.len > 0 {
+			parts := c.env.options.jsx_factory.split('.')
+			defer {
+				unsafe {
+					parts.free()
+				}
+			}
+			mut cur_sym := c.resolve_name(stmts[0], parts[0], binder.sym_namespace | binder.sym_value | binder.sym_alias)
+			if cur_sym != nil_global_symbol_id {
+				cur_sym = c.resolve_alias(cur_sym)
+				if parts.len > 1 {
+					for pi in 1 .. parts.len - 1 {
+						part_atom := c.intern_atom(parts[pi])
+						if nxt := c.env.get_export(cur_sym, part_atom) {
+							cur_sym = c.resolve_alias(nxt)
+						} else {
+							cur_sym = nil_global_symbol_id
+							break
+						}
+					}
+				}
+				if cur_sym != nil_global_symbol_id {
+					if jid := c.env.get_export(cur_sym, jsx_atom) {
+						return c.resolve_alias(jid)
+					}
+					exp_eq_atom := c.intern_atom('export=')
+					if eq := c.env.get_export(cur_sym, exp_eq_atom) {
+						req := c.resolve_alias(eq)
+						if jid := c.env.get_export(req, jsx_atom) {
+							return c.resolve_alias(jid)
+						}
+					}
+				}
+			}
+		}
+	}
+	if !isnil(c.sf) {
+		stmts := c.sf.statement_nodes()
+		if stmts.len > 0 {
+			local_jsx := c.resolve_name(stmts[0], 'JSX', binder.sym_namespace | binder.sym_alias)
+			if local_jsx != nil_global_symbol_id {
+				return c.resolve_alias(local_jsx)
+			}
+		}
+	}
 	jsx_sym := c.env.lookup_global('JSX')
 	if jsx_sym != nil_global_symbol_id {
 		return c.resolve_alias(jsx_sym)
 	}
-	jsx_atom := c.intern_atom('JSX')
 	mut cand_buf := [2]string{}
 	mut cand_n := 0
 	if c.env.options.react_namespace != '' && c.env.options.react_namespace != 'React' {
