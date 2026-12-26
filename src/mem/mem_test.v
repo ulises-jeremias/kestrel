@@ -1439,3 +1439,41 @@ fn test_wave37_mem_eq_ptr_inline_and_long_parity() {
 		}
 	}
 }
+
+fn test_wave38_atom_shard_cache_line_and_long_hash_parity() {
+	mut pre := new_preseeded_atom_table()
+	defer {
+		pre.free()
+	}
+	assert pre.is_preseeded()
+	for si in 0 .. atom_shard_count {
+		assert pre.shards[si].preseeded_count == u32(well_known_atom_count())
+	}
+
+	mut unpre := new_atom_table()
+	defer {
+		unpre.free()
+	}
+	assert !unpre.is_preseeded()
+	assert unpre.shards[0].preseeded_count == 0
+
+	for n in 1 .. 97 {
+		mut bytes := []u8{len: n}
+		for i in 0 .. n {
+			bytes[i] = u8(`a` + (i % 26))
+		}
+		h := hash_ptr_32(unsafe { &u8(bytes.data) }, n)
+		if n > 32 {
+			assert h == hash_ptr_32_long(unsafe { &u8(bytes.data) }, n)
+		}
+		p_id := pre.intern_bytes(bytes)
+		u_id := unpre.intern_bytes(bytes)
+		assert pre.intern_ptr_with_hash(unsafe { &u8(bytes.data) }, n, h) == p_id
+		assert unpre.intern_ptr_with_hash(unsafe { &u8(bytes.data) }, n, h) == u_id
+		assert pre.text_view(p_id) == bytes.bytestr()
+		assert unpre.text_view(u_id) == bytes.bytestr()
+		unsafe {
+			bytes.free()
+		}
+	}
+}

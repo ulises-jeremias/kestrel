@@ -1498,3 +1498,66 @@ fn test_wave37_split_parent_base_view_and_dir_listing_zero_leak() {
 	assert resolver.cached_dir_exists('/w37/src/sub/')
 	resolver.clear_caches()
 }
+
+fn test_wave38_res_dir_view_package_view_trailer_and_trace_safety() {
+	d1, b1 := res_dir_view_checked('/a/b/c.ts')
+	assert d1 == '/a/b' && b1
+	d2, b2 := res_dir_view_checked('/root.ts')
+	assert d2 == '/' && b2
+	d3, b3 := res_dir_view_checked('c:/root/folder1/file1.ts')
+	assert d3 == 'c:/root/folder1' && !b3
+	res_free_unowned(d3, b3)
+
+	for spec in ['lodash', 'lodash/fp', '@scope/pkg', '@scope/pkg/sub/path'] {
+		p_a, r_a := parse_package_name(spec)
+		p_b, r_b := parse_package_name_view(spec)
+		assert p_a == p_b && r_a == r_b
+	}
+
+	assert !matches_pattern_with_trailer('./a*a', './a')
+	assert matches_pattern_with_trailer('./a*a', './aa')
+	assert matches_pattern_with_trailer('./a*a', './axya')
+	assert matches_pattern_with_trailer('./*.js', './foo.js')
+
+	mut ov := make_test_vfs('/w38trace')
+	ov.set_overlay('/w38trace/root/tsconfig.json', '{"compilerOptions":{"baseUrl":".","paths":{"*":["*","generated/*"]}}}',
+		1)
+	ov.set_overlay('/w38trace/root/folder1/file1.ts', '', 1)
+	ov.set_overlay('/w38trace/root/generated/folder3/file2.ts', 'export const y = 1;', 1)
+	ov.set_overlay('/w38trace/node_modules/@types/react/package.json', '{"name":"@types/react","version":"0.0.1","main":"","types":"index.d.ts"}',
+		1)
+	ov.set_overlay('/w38trace/node_modules/@types/react/index.d.ts', 'export const x = 1;',
+		1)
+	ov.set_overlay('/w38trace/node_modules/@types/react/jsx-runtime.d.ts', 'import "./";',
+		1)
+
+	mut w38_paths := OrderedPaths{}
+	w38_paths.set('*', ['*', 'generated/*'])
+	mut tr_res := new_module_resolver(ov, '/w38trace/root', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+		trace_resolution:  .ts_true
+		base_url:          '/w38trace/root'
+		paths_base_path:   '/w38trace/root'
+		paths:             w38_paths
+	})
+	rm, traces := tr_res.resolve_module_name('folder3/file2', '/w38trace/root/folder1/file1.ts',
+		.commonjs, none)
+	assert rm.is_resolved()
+	assert rm.resolved_file_name == '/w38trace/root/generated/folder3/file2.ts'
+	assert traces.len > 0
+	for te in traces {
+		line := te.format()
+		assert line.len > 0
+		assert !line.contains('\x00')
+	}
+	rj, rj_traces := tr_res.resolve_module_name('./', '/w38trace/node_modules/@types/react/jsx-runtime.d.ts',
+		.commonjs, none)
+	assert rj.resolved_file_name == '/w38trace/node_modules/@types/react/index.d.ts'
+	for te in rj_traces {
+		line := te.format()
+		assert line.len > 0
+		assert !line.contains('\x00')
+	}
+	tr_res.clear_caches()
+}

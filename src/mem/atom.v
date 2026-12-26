@@ -315,10 +315,12 @@ mut:
 @[aligned: 64]
 struct AtomShard {
 mut:
-	// Cache line 0: hottest lock-free read fields (published_meta_len, cur_slot_table, meta_segs[0..5])
-	published_meta_len u64
+	// Cache line 0 (64 B): cur_slot_table + preseeded_count + meta_segs[0..5]
 	cur_slot_table     u64 // atomic pointer (&AtomSlotTable)
+	preseeded_count    u32
+	pad0               u32
 	meta_segs          [atom_meta_segs]&AtomMeta
+	published_meta_len u64
 	published_count    u64
 	cold               &AtomShardCold = unsafe { nil }
 	mu                 sync.Mutex
@@ -429,7 +431,7 @@ pub fn (t &AtomTable) preseeded_atom_count() int {
 
 @[inline]
 fn meta_seg_coords(local_idx u32) (int, int) {
-	if _unlikely_(local_idx < 64) {
+	if local_idx < 64 {
 		return 0, int(local_idx)
 	}
 	msb := bits.len_32(local_idx) - 1
@@ -499,11 +501,61 @@ pub fn hash_bytes_32(data []u8) u32 {
 	return hash_ptr_32(unsafe { &u8(data.data) }, data.len)
 }
 
+@[noinline; noescape: 'ptr'; nonnull: 'ptr'; ignore_overflow]
+fn hash_ptr_32_long(ptr &u8, n int) u32 {
+	k1 := u64(0x2d35_8dcc_aa6c_78a5)
+	k2 := u64(0x8bb8_4b93_962e_acc9)
+	mut h := k1 ^ u64(n)
+	mut h1 := k2 ^ u64(n)
+	mut at := 0
+	for at + 32 < n {
+		mut w0 := u64(0)
+		mut w1 := u64(0)
+		mut w2 := u64(0)
+		mut w3 := u64(0)
+		unsafe {
+			C.memcpy(&w0, ptr + at, 8)
+			C.memcpy(&w1, ptr + at + 8, 8)
+			C.memcpy(&w2, ptr + at + 16, 8)
+			C.memcpy(&w3, ptr + at + 24, 8)
+		}
+		hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
+		hi1, lo1 := bits.mul_64(w2 ^ h1, w3 ^ k1)
+		h = lo0 ^ hi0
+		h1 = lo1 ^ hi1
+		at += 32
+	}
+	h ^= h1
+	for at + 16 < n {
+		mut w0 := u64(0)
+		mut w1 := u64(0)
+		unsafe {
+			C.memcpy(&w0, ptr + at, 8)
+			C.memcpy(&w1, ptr + at + 8, 8)
+		}
+		hi, lo := bits.mul_64(w0 ^ h, w1 ^ k2)
+		h = lo ^ hi
+		at += 16
+	}
+	mut a := u64(0)
+	mut b := u64(0)
+	unsafe {
+		C.memcpy(&a, ptr + n - 16, 8)
+		C.memcpy(&b, ptr + n - 8, 8)
+	}
+	hi2, lo2 := bits.mul_64(a ^ h, b ^ k2)
+	mixed := lo2 ^ hi2
+	return u32(mixed ^ (mixed >> 32))
+}
+
 // hash_ptr_32 computes a fast 32-bit hash over `n` bytes starting at `ptr`.
 @[inline; noescape: 'ptr'; nonnull: 'ptr'; ignore_overflow]
 pub fn hash_ptr_32(ptr &u8, n int) u32 {
 	if n <= 0 {
 		return 0
+	}
+	if _unlikely_(n > 32) {
+		return hash_ptr_32_long(ptr, n)
 	}
 	k1 := u64(0x2d35_8dcc_aa6c_78a5)
 	k2 := u64(0x8bb8_4b93_962e_acc9)
@@ -530,7 +582,7 @@ pub fn hash_ptr_32(ptr &u8, n int) u32 {
 				a = (u64(ptr[0]) << 16) | (u64(ptr[n >> 1]) << 8) | u64(ptr[n - 1])
 			}
 		}
-	} else if n <= 32 {
+	} else {
 		mut w0 := u64(0)
 		mut w1 := u64(0)
 		unsafe {
@@ -541,42 +593,6 @@ pub fn hash_ptr_32(ptr &u8, n int) u32 {
 		}
 		hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
 		h = lo0 ^ hi0
-	} else {
-		mut at := 0
-		mut h1 := k2 ^ u64(n)
-		for at + 32 < n {
-			mut w0 := u64(0)
-			mut w1 := u64(0)
-			mut w2 := u64(0)
-			mut w3 := u64(0)
-			unsafe {
-				C.memcpy(&w0, ptr + at, 8)
-				C.memcpy(&w1, ptr + at + 8, 8)
-				C.memcpy(&w2, ptr + at + 16, 8)
-				C.memcpy(&w3, ptr + at + 24, 8)
-			}
-			hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
-			hi1, lo1 := bits.mul_64(w2 ^ h1, w3 ^ k1)
-			h = lo0 ^ hi0
-			h1 = lo1 ^ hi1
-			at += 32
-		}
-		h ^= h1
-		for at + 16 < n {
-			mut w0 := u64(0)
-			mut w1 := u64(0)
-			unsafe {
-				C.memcpy(&w0, ptr + at, 8)
-				C.memcpy(&w1, ptr + at + 8, 8)
-			}
-			hi, lo := bits.mul_64(w0 ^ h, w1 ^ k2)
-			h = lo ^ hi
-			at += 16
-		}
-		unsafe {
-			C.memcpy(&a, ptr + n - 16, 8)
-			C.memcpy(&b, ptr + n - 8, 8)
-		}
 	}
 	hi2, lo2 := bits.mul_64(a ^ h, b ^ k2)
 	mixed := lo2 ^ hi2
@@ -658,9 +674,10 @@ fn mem_eq_ptr(a &u8, b &u8, len int) bool {
 }
 
 @[direct_array_access; inline; noescape: 'ptr'; nonnull: 'ptr']
-fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, ptr &u8, len int, hash u32) AtomId {
+fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, ptr &u8, len int, hash u32) AtomId {
 	slots := tbl.slots_ptr()
 	mask := tbl.mask
+	preseeded_count := s.preseeded_count
 	mut idx := (hash ^ (hash >> 16)) & mask
 	for {
 		slot := stdatomic.load_u64(unsafe { &slots[idx] })
@@ -810,6 +827,9 @@ pub fn (mut t AtomTable) preseed_well_known_atoms() bool {
 		return false
 	}
 	t.preseeded_count = u32(n)
+	for si in 0 .. atom_shard_count {
+		t.shards[si].preseeded_count = u32(n)
+	}
 	for i in 1 .. well_known_atom_texts.len {
 		s := well_known_atom_texts[i]
 		h := hash_string_32(s)
@@ -877,8 +897,7 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 	if !isnil(msh.cold) {
 		c := msh.cold
 		if !isnil(c.slot_tables[c.slot_gen]) {
-			existing2 := msh.find_atom_lockfree(c.slot_tables[c.slot_gen], t.preseeded_count,
-				ptr, len, hash)
+			existing2 := msh.find_atom_lockfree(c.slot_tables[c.slot_gen], ptr, len, hash)
 			if existing2 != empty_atom_id {
 				msh.mu.unlock()
 				return existing2
@@ -903,7 +922,7 @@ pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId
 	tbl_u64 := stdatomic.load_u64(&sh.cur_slot_table)
 	if _likely_(tbl_u64 != 0) {
 		tbl := unsafe { &AtomSlotTable(voidptr(tbl_u64)) }
-		existing := sh.find_atom_lockfree(tbl, t.preseeded_count, ptr, len, hash)
+		existing := sh.find_atom_lockfree(tbl, ptr, len, hash)
 		if _likely_(existing != empty_atom_id) {
 			return existing
 		}
@@ -941,7 +960,7 @@ pub fn (mut t AtomTable) get_ptr(ptr &u8, len int) ?AtomId {
 		return none
 	}
 	tbl := unsafe { &AtomSlotTable(voidptr(tbl_u64)) }
-	found := sh.find_atom_lockfree(tbl, t.preseeded_count, ptr, len, h)
+	found := sh.find_atom_lockfree(tbl, ptr, len, h)
 	if found == empty_atom_id {
 		return none
 	}
