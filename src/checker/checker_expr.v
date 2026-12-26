@@ -674,29 +674,39 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 			}
 		}
 		if sym_id == nil_global_symbol_id {
-			name := c.atom_text(atom)
-			if atom == c.arguments_atom && c.is_in_non_arrow_function(node) {
-				if gid := c.env.globals[c.intern_atom('IArguments')] {
-					return c.get_declared_type_of_symbol(gid)
-				}
-				return c.create_arguments_fallback_type()
-			}
-			type_sym := c.resolve_name_atom(node, atom, binder.sym_type)
-			if type_sym != nil_global_symbol_id {
-				c.error_at_node(node, 2693, name)
-				return c.store.error_type
-			}
-			req_lib := known_lib_for_global_identifier(name)
-			if req_lib != '' {
-				c.error_at_node(node, 2583, name, req_lib)
-				return c.store.error_type
-			}
-			c.error_at_node(node, 2304, name)
-			return c.store.error_type
+			return c.check_identifier_unresolved(node, atom)
 		}
 		decl_ty := c.get_type_of_symbol(sym_id)
 		return c.get_flow_type_of_reference(node, decl_ty, decl_ty, mem.nil_node_id)
 	}
+	return c.check_identifier_text_fallback(node)
+}
+
+@[noinline]
+fn (mut c Checker) check_identifier_unresolved(node mem.NodeId, atom mem.AtomId) mem.TypeId {
+	name := c.atom_text(atom)
+	if atom == c.arguments_atom && c.is_in_non_arrow_function(node) {
+		if gid := c.env.globals[c.intern_atom('IArguments')] {
+			return c.get_declared_type_of_symbol(gid)
+		}
+		return c.create_arguments_fallback_type()
+	}
+	type_sym := c.resolve_name_atom(node, atom, binder.sym_type)
+	if type_sym != nil_global_symbol_id {
+		c.error_at_node(node, 2693, name)
+		return c.store.error_type
+	}
+	req_lib := known_lib_for_global_identifier(name)
+	if req_lib != '' {
+		c.error_at_node(node, 2583, name, req_lib)
+		return c.store.error_type
+	}
+	c.error_at_node(node, 2304, name)
+	return c.store.error_type
+}
+
+@[noinline]
+fn (mut c Checker) check_identifier_text_fallback(node mem.NodeId) mem.TypeId {
 	name := c.sf.tree.identifier_text(node)
 	if name == 'undefined' {
 		return c.store.undefined_type
@@ -7805,6 +7815,10 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	f := d_head.flags
 	if d_head.kind == .type_reference && d_head.type0 != mem.nil_type_id {
 		t0_d := c.store.get(d_head.type0)
+		if (t0_d.object_flags & of_alias_target) != 0 && t0_d.symbol != nil_global_symbol_id
+			&& c.resolving_declared_symbols.contains(u64(t0_d.symbol)) {
+			return none
+		}
 		if c.is_deferred_cond_or_indexed_alias(d_head.type0)
 			|| ((t0_d.object_flags & of_alias_target) != 0
 				&& (!c.type_has_actual_type_parameter(ty)
@@ -8276,6 +8290,12 @@ fn (mut c Checker) get_or_build_plain_layout(rm_id u32, rm &ResolvedMembers) (u3
 
 fn (mut c Checker) build_type_ref_mapper(ty mem.TypeId, _target mem.TypeId, args []mem.TypeId, tp_list []mem.TypeId, target_this mem.TypeId) MapperId {
 	if target_this == mem.nil_type_id {
+		if tp_list.len == 1 && args.len >= 1 {
+			if args[0] == tp_list[0] {
+				return nil_mapper_id
+			}
+			return c.store.create_simple_type_mapper(tp_list[0], args[0])
+		}
 		if tp_list.len > 0 {
 			base_args := if args.len > tp_list.len { args[..tp_list.len] } else { args }
 			eff_args := c.pad_type_arguments_with_defaults(tp_list, base_args)
