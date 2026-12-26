@@ -118,9 +118,7 @@ pub fn allocator_mem_stats() (u64, u64, u64) {
 }
 
 fn init() {
-	// Reclaim freed dirty extents at 20 ms across multi-arena AST/binder bursts while
-	// keeping muzzy_decay_ms=0 so freed pages return directly via MADV_DONTNEED.
-	// 20 ms sits right at the empirical RSS-vs-speed knee (-169M resident vs 40 ms on t3-server
-	// while avoiding 10 ms decay thrash on fast runs).
-	_ = configure_allocator_decay(20, 0)
+	// Keep dirty_decay_ms at 200 ms so short compiles avoid mid-compile
+	// madvise(MADV_DONTNEED) churn while preserving tight Peak RSS on large repos.
+	_ = configure_allocator_decay(200, 0)
 }

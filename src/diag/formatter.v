@@ -11,7 +11,7 @@ const ansi_cyan = '\x1b[96m'
 const ansi_gutter = '\x1b[7m'
 const ansi_reset = '\x1b[0m'
 
-const empty_line_map = LineMap{
+pub const empty_line_map = LineMap{
 	line_starts: [i32(0)]
 	is_ascii:    true
 }
@@ -282,7 +282,11 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 
 	if !opts.pretty {
 		if d.file_name.len > 0 {
-			line, col := lm.line_and_utf16_column(text, int(d.start))
+			line, col := if text == '' && lm.is_ascii {
+				lm.line_and_utf8_column(int(d.start))
+			} else {
+				lm.line_and_utf16_column(text, int(d.start))
+			}
 			write_display_path(mut sb, d.file_name, opts)
 			sb.write_byte(`(`)
 			sb.write_decimal(i64(line + 1))
@@ -301,7 +305,11 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 	}
 
 	if d.file_name.len > 0 {
-		line, col := lm.line_and_utf16_column(text, int(d.start))
+		line, col := if text == '' && lm.is_ascii {
+			lm.line_and_utf8_column(int(d.start))
+		} else {
+			lm.line_and_utf16_column(text, int(d.start))
+		}
 		sb.write_string(ansi_cyan)
 		write_display_path(mut sb, d.file_name, opts)
 		sb.write_string(ansi_reset)
