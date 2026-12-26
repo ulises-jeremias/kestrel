@@ -5,6 +5,305 @@ import mem
 import scanner
 import sync
 
+$if (linux || macos) && !freestanding && !syscalls {
+	#include <sys/mman.h>
+
+	fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
+	fn C.mprotect(addr voidptr, len uint, prot int) int
+	fn C.munmap(addr voidptr, len uint) int
+}
+
+// ============================================================================
+// FlatSlab[T]: Contiguous mmap virtual-reserved arena with on-demand mprotect.
+// Base address is fixed for lifetime: get(id) is a single base[id] load with
+// zero directory pointer chases, zero shift/mask, and contiguous view_ptr().
+// ============================================================================
+
+const flat_slab_page_bytes = u64(4096)
+
+pub struct FlatSlab[T] {
+pub:
+	shared bool
+pub mut:
+	base            &T = unsafe { nil }
+	committed_items u64
+	reserve_items   u64
+	reserve_bytes   u64
+	committed_bytes u64
+	step_bytes      u64
+	mu              sync.Mutex
+	// `mu` (40B on Linux) separates cache-line 0 (read-mostly base/committed_items)
+	// from hot atomic allocation cursor `len`.
+	len u64
+}
+
+@[inline]
+fn flat_slab_round_up(n u64, align u64) u64 {
+	return ((n + align - 1) / align) * align
+}
+
+pub fn new_flat_slab[T](shared bool, reserve_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
+	step_bytes := flat_slab_round_up(if step_bytes_in < flat_slab_page_bytes {
+		flat_slab_page_bytes
+	} else {
+		step_bytes_in
+	}, flat_slab_page_bytes)
+	reserve_bytes := flat_slab_round_up(if reserve_bytes_in < step_bytes {
+		step_bytes
+	} else {
+		reserve_bytes_in
+	}, step_bytes)
+	elem_sz := u64(sizeof(T))
+	init_bytes := flat_slab_round_up(if elem_sz > flat_slab_page_bytes {
+		elem_sz
+	} else {
+		flat_slab_page_bytes
+	}, flat_slab_page_bytes)
+	mut raw := voidptr(nil)
+	$if (linux || macos) && !freestanding && !syscalls {
+		mmap_flags := $if linux {
+			C.MAP_PRIVATE | C.MAP_ANONYMOUS | C.MAP_NORESERVE
+		} $else {
+			C.MAP_PRIVATE | C.MAP_ANONYMOUS
+		}
+		raw = unsafe { C.mmap(nil, uint(reserve_bytes), C.PROT_NONE, mmap_flags, -1, 0) }
+		if isnil(raw) || raw == voidptr(C.MAP_FAILED) {
+			panic('FlatSlab mmap reserve failed (${reserve_bytes} bytes)')
+		}
+		if unsafe { C.mprotect(raw, uint(init_bytes), C.PROT_READ | C.PROT_WRITE) } != 0 {
+			unsafe {
+				C.munmap(raw, uint(reserve_bytes))
+			}
+			panic('FlatSlab initial mprotect failed')
+		}
+	} $else {
+		raw = unsafe { C.calloc(1, uint(reserve_bytes)) }
+		if isnil(raw) {
+			panic('FlatSlab calloc fallback failed (${reserve_bytes} bytes)')
+		}
+	}
+	init_items := init_bytes / elem_sz
+	reserve_items := reserve_bytes / elem_sz
+	mut s := FlatSlab[T]{
+		shared:          shared
+		base:            unsafe { &T(raw) }
+		reserve_items:   reserve_items
+		reserve_bytes:   reserve_bytes
+		committed_bytes: init_bytes
+		step_bytes:      step_bytes
+		len:             1 // index 0 reserved as nil
+	}
+	mem.atomic_store_rel_u64(&s.committed_items, init_items)
+	return s
+}
+
+@[inline]
+pub fn (s &FlatSlab[T]) get(id u32) &T {
+	eff := if _unlikely_(u64(id) >= mem.atomic_load_acq_u64(&s.committed_items)) {
+		u32(0)
+	} else {
+		id
+	}
+	return unsafe { &s.base[eff] }
+}
+
+@[inline]
+pub fn (s &FlatSlab[T]) get_unchecked(id u32) &T {
+	return unsafe { &s.base[id] }
+}
+
+@[noinline]
+fn (mut s FlatSlab[T]) ensure_committed_locked(need_items u64) {
+	if mem.atomic_load_acq_u64(&s.committed_items) >= need_items {
+		return
+	}
+	elem_sz := u64(sizeof(T))
+	need_bytes := need_items * elem_sz
+	mut new_bytes := flat_slab_round_up(need_bytes, s.step_bytes)
+	if new_bytes > s.reserve_bytes {
+		new_bytes = s.reserve_bytes
+	}
+	if new_bytes < need_bytes {
+		panic('FlatSlab virtual reserve exhausted (${need_bytes} > ${s.reserve_bytes})')
+	}
+	old_bytes := s.committed_bytes
+	if new_bytes > old_bytes {
+		$if (linux || macos) && !freestanding && !syscalls {
+			delta := new_bytes - old_bytes
+			ptr := unsafe { voidptr(&u8(s.base) + old_bytes) }
+			if unsafe { C.mprotect(ptr, uint(delta), C.PROT_READ | C.PROT_WRITE) } != 0 {
+				panic('FlatSlab mprotect failed (${delta} bytes)')
+			}
+		}
+		s.committed_bytes = new_bytes
+	}
+	mem.atomic_store_rel_u64(&s.committed_items, new_bytes / elem_sz)
+}
+
+@[noinline]
+fn (mut s FlatSlab[T]) ensure_committed_sync(need_items u64) {
+	if s.shared {
+		s.mu.lock()
+		s.ensure_committed_locked(need_items)
+		s.mu.unlock()
+		return
+	}
+	s.ensure_committed_locked(need_items)
+}
+
+@[direct_array_access; inline]
+pub fn (mut s FlatSlab[T]) alloc_one(val T) u32 {
+	if s.shared {
+		id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
+		if _unlikely_(u64(id) >= mem.atomic_load_acq_u64(&s.committed_items)) {
+			s.ensure_committed_sync(u64(id) + 1)
+		}
+		unsafe {
+			s.base[id] = val
+		}
+		return id
+	}
+	id := u32(s.len)
+	if _unlikely_(u64(id) >= s.committed_items) {
+		s.ensure_committed_locked(u64(id) + 1)
+	}
+	unsafe {
+		s.base[id] = val
+	}
+	s.len = u64(id + 1)
+	return id
+}
+
+@[direct_array_access]
+pub fn (mut s FlatSlab[T]) alloc_slice(vals []T) (u32, u32) {
+	if vals.len == 0 {
+		return 0, 0
+	}
+	return s.alloc_slice_raw(unsafe { &T(vals.data) }, vals.len)
+}
+
+@[direct_array_access]
+pub fn (mut s FlatSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
+	if count <= 0 || isnil(ptr) {
+		return 0, 0
+	}
+	n := u32(count)
+	mut start := u32(0)
+	if s.shared {
+		start = u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(count)))
+		need := u64(start) + u64(n)
+		if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
+			s.ensure_committed_sync(need)
+		}
+	} else {
+		start = u32(s.len)
+		need := u64(start) + u64(n)
+		if _unlikely_(need > s.committed_items) {
+			s.ensure_committed_locked(need)
+		}
+		s.len = need
+	}
+	dst := unsafe { &s.base[start] }
+	if count <= 4 {
+		unsafe {
+			dst[0] = ptr[0]
+			if count >= 2 {
+				dst[1] = ptr[1]
+			}
+			if count >= 3 {
+				dst[2] = ptr[2]
+			}
+			if count == 4 {
+				dst[3] = ptr[3]
+			}
+		}
+		return start, n
+	}
+	if uint(count) * sizeof(T) <= 2048 {
+		for i in 0 .. count {
+			unsafe {
+				dst[i] = ptr[i]
+			}
+		}
+	} else {
+		unsafe {
+			C.memcpy(dst, ptr, uint(count) * sizeof(T))
+		}
+	}
+	return start, n
+}
+
+@[direct_array_access]
+pub fn (mut s FlatSlab[T]) alloc_zeroed(count int) u32 {
+	if count <= 0 {
+		return 0
+	}
+	if s.shared {
+		start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(count)))
+		need := u64(start) + u64(count)
+		if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
+			s.ensure_committed_sync(need)
+		}
+		return start
+	}
+	start := u32(s.len)
+	need := u64(start) + u64(count)
+	if _unlikely_(need > s.committed_items) {
+		s.ensure_committed_locked(need)
+	}
+	s.len = need
+	return start
+}
+
+@[inline]
+pub fn (s &FlatSlab[T]) count() u32 {
+	l := if s.shared { mem.atomic_load_rlx_u64(&s.len) } else { s.len }
+	return if l > 0 { u32(l - 1) } else { u32(0) }
+}
+
+@[inline]
+pub fn (s &FlatSlab[T]) view_ptr(start u32, len u32) &T {
+	nil_ptr := unsafe { &T(nil) }
+	if _unlikely_(len == 0 || start == 0) {
+		return nil_ptr
+	}
+	if _unlikely_(u64(start) + u64(len) > mem.atomic_load_acq_u64(&s.committed_items)) {
+		return nil_ptr
+	}
+	return unsafe { &s.base[start] }
+}
+
+@[noalloc]
+pub fn (s &FlatSlab[T]) alloc_bytes() u64 {
+	return if s.shared {
+		mem.atomic_load_acq_u64(&s.committed_bytes)
+	} else {
+		s.committed_bytes
+	}
+}
+
+pub fn (mut s FlatSlab[T]) free() {
+	if !isnil(s.base) {
+		$if (linux || macos) && !freestanding && !syscalls {
+			if s.reserve_bytes > 0 {
+				unsafe {
+					C.munmap(voidptr(s.base), uint(s.reserve_bytes))
+				}
+			}
+		} $else {
+			unsafe {
+				C.free(voidptr(s.base))
+			}
+		}
+		s.base = unsafe { nil }
+	}
+	s.committed_items = 0
+	s.committed_bytes = 0
+	s.reserve_items = 0
+	s.reserve_bytes = 0
+	s.len = 0
+}
+
 // ============================================================================
 // PageSlab[T]: Fixed-page slab (1024 items/page) with zero reallocation.
 // Safe for lock-free concurrent reads when published via mem.atomic_* / SharedPairMap.
@@ -636,21 +935,21 @@ pub:
 	shared bool
 pub mut:
 	atoms          &mem.AtomTable = unsafe { nil }
-	types          PageSlab[TypeData]
-	signatures     PageSlab[SignatureData]
-	type_lists     PageSlab[u32]
-	sig_lists      PageSlab[u32]
-	tuple_elems    PageSlab[TupleElementInfo]
-	sig_params     PageSlab[SignatureParam]
-	props          PageSlab[PropertyInfo]
-	prop_extras    PageSlab[PropWriteExtra]
-	prop_map_bufs  PageSlab[PropMapBuf]
-	sig_predicates PageSlab[TypePredicate]
-	indices        PageSlab[IndexInfo]
-	members        PageSlab[ResolvedMembers]
-	mappers        PageSlab[MapperData]
-	mapper_pairs   PageSlab[MapperPair]
-	alias_insts    PageSlab[AliasInstData]
+	types          FlatSlab[TypeData]
+	signatures     FlatSlab[SignatureData]
+	type_lists     FlatSlab[u32]
+	sig_lists      FlatSlab[u32]
+	tuple_elems    FlatSlab[TupleElementInfo]
+	sig_params     FlatSlab[SignatureParam]
+	props          FlatSlab[PropertyInfo]
+	prop_extras    FlatSlab[PropWriteExtra]
+	prop_map_bufs  FlatSlab[PropMapBuf]
+	sig_predicates FlatSlab[TypePredicate]
+	indices        FlatSlab[IndexInfo]
+	members        FlatSlab[ResolvedMembers]
+	mappers        FlatSlab[MapperData]
+	mapper_pairs   FlatSlab[MapperPair]
+	alias_insts    FlatSlab[AliasInstData]
 
 	// Canonical intrinsic TypeIds (allocated at store init, identical across workers)
 	any_type           mem.TypeId
@@ -712,12 +1011,12 @@ pub mut:
 	fast_pair_isect_cache     &FastSharedPairCache = unsafe { nil }
 	tuple_set                 mem.SwissMapU64[mem.TypeId]
 	shared_tuple_set          &mem.SharedHandleSet = unsafe { nil }
-	members_ids               PageSlab[u64]
-	rm_plain_layouts          PageSlab[u64]
-	plain_bit_words           PageSlab[u64]
-	lazy_members              PageSlab[LazyMembers]
-	lazy_members_ids          PageSlab[u64]
-	lazy_prop_types           PageSlab[u64]
+	members_ids               FlatSlab[u64]
+	rm_plain_layouts          FlatSlab[u64]
+	plain_bit_words           FlatSlab[u64]
+	lazy_members              FlatSlab[LazyMembers]
+	lazy_members_ids          FlatSlab[u64]
+	lazy_prop_types           FlatSlab[u64]
 	simple_mapper_map         mem.SwissMapU64[MapperId]
 	shared_simple_mapper      &mem.SharedPairMap   = unsafe { nil }
 	fast_simple_mapper        &FastSharedPairCache = unsafe { nil }
@@ -742,10 +1041,10 @@ pub mut:
 	resolved_sym_cache        mem.FlatMapU64[u32]
 	shared_resolved_sym_cache &FastSharedPairCache = unsafe { nil }
 	shared_dts_node_types     &FastSharedPairCache = unsafe { nil }
-	fn_types_by_sig           PageSlab[u64]
-	tp_var_bits               PageSlab[u64]
-	sig_tp_var_bits           PageSlab[u64]
-	has_this_type_bits        PageSlab[u64]
+	fn_types_by_sig           FlatSlab[u64]
+	tp_var_bits               FlatSlab[u64]
+	sig_tp_var_bits           FlatSlab[u64]
+	has_this_type_bits        FlatSlab[u64]
 	has_this_count            u64
 	has_noinfer_flag          u64
 
@@ -781,38 +1080,69 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 
 pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &TypeStore {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
+	is_small := size_hint > 0 && size_hint <= 110_000
+	is_med := !is_small && size_hint > 0 && size_hint <= 600_000
+	mb := u64(1024 * 1024)
+	res_types := if is_small {
+		64 * mb
+	} else if shared {
+		1024 * mb
+	} else {
+		256 * mb
+	}
+	res_big := if is_small {
+		64 * mb
+	} else if shared {
+		512 * mb
+	} else {
+		128 * mb
+	}
+	res_med := if is_small {
+		32 * mb
+	} else if shared {
+		256 * mb
+	} else {
+		64 * mb
+	}
+	res_sm := if is_small {
+		16 * mb
+	} else if shared {
+		64 * mb
+	} else {
+		32 * mb
+	}
+	step_big := u64(65536)
+	step_sm := u64(16384)
 	mut st := &TypeStore{
 		shared:             shared
 		atoms:              eff_atoms
-		types:              new_page_slab[TypeData](shared)
-		signatures:         new_page_slab[SignatureData](shared)
-		type_lists:         new_page_slab[u32](shared)
-		sig_lists:          new_page_slab[u32](shared)
-		tuple_elems:        new_page_slab[TupleElementInfo](shared)
-		sig_params:         new_page_slab[SignatureParam](shared)
-		props:              new_page_slab[PropertyInfo](shared)
-		prop_extras:        new_page_slab[PropWriteExtra](shared)
-		prop_map_bufs:      new_page_slab[PropMapBuf](shared)
-		sig_predicates:     new_page_slab[TypePredicate](shared)
-		indices:            new_page_slab[IndexInfo](shared)
-		members:            new_page_slab[ResolvedMembers](shared)
-		members_ids:        new_page_slab[u64](shared)
-		rm_plain_layouts:   new_page_slab[u64](shared)
-		plain_bit_words:    new_page_slab[u64](shared)
-		lazy_members:       new_page_slab[LazyMembers](shared)
-		lazy_members_ids:   new_page_slab[u64](shared)
-		lazy_prop_types:    new_page_slab[u64](shared)
-		mappers:            new_page_slab[MapperData](shared)
-		mapper_pairs:       new_page_slab[MapperPair](shared)
-		alias_insts:        new_page_slab[AliasInstData](shared)
-		fn_types_by_sig:    new_page_slab[u64](shared)
-		tp_var_bits:        new_page_slab[u64](shared)
-		sig_tp_var_bits:    new_page_slab[u64](shared)
-		has_this_type_bits: new_page_slab[u64](shared)
+		types:              new_flat_slab[TypeData](shared, res_types, step_big)
+		signatures:         new_flat_slab[SignatureData](shared, res_big, step_big)
+		type_lists:         new_flat_slab[u32](shared, res_big, step_sm)
+		sig_lists:          new_flat_slab[u32](shared, res_med, step_sm)
+		tuple_elems:        new_flat_slab[TupleElementInfo](shared, res_med, step_big)
+		sig_params:         new_flat_slab[SignatureParam](shared, res_med, step_big)
+		props:              new_flat_slab[PropertyInfo](shared, res_big, step_big)
+		prop_extras:        new_flat_slab[PropWriteExtra](shared, res_sm, step_sm)
+		prop_map_bufs:      new_flat_slab[PropMapBuf](shared, res_sm, step_sm)
+		sig_predicates:     new_flat_slab[TypePredicate](shared, res_sm, step_big)
+		indices:            new_flat_slab[IndexInfo](shared, res_med, step_big)
+		members:            new_flat_slab[ResolvedMembers](shared, res_types, step_big)
+		members_ids:        new_flat_slab[u64](shared, res_med, step_sm)
+		rm_plain_layouts:   new_flat_slab[u64](shared, res_med, step_sm)
+		plain_bit_words:    new_flat_slab[u64](shared, res_sm, step_sm)
+		lazy_members:       new_flat_slab[LazyMembers](shared, res_med, step_big)
+		lazy_members_ids:   new_flat_slab[u64](shared, res_med, step_sm)
+		lazy_prop_types:    new_flat_slab[u64](shared, res_med, step_sm)
+		mappers:            new_flat_slab[MapperData](shared, res_med, step_big)
+		mapper_pairs:       new_flat_slab[MapperPair](shared, res_med, step_sm)
+		alias_insts:        new_flat_slab[AliasInstData](shared, res_sm, step_big)
+		fn_types_by_sig:    new_flat_slab[u64](shared, res_med, step_sm)
+		tp_var_bits:        new_flat_slab[u64](shared, res_med, step_sm)
+		sig_tp_var_bits:    new_flat_slab[u64](shared, res_med, step_sm)
+		has_this_type_bits: new_flat_slab[u64](shared, res_sm, step_sm)
 	}
 	if shared {
-		is_small := size_hint > 0 && size_hint <= 110_000
-		is_med := !is_small && size_hint > 0 && size_hint <= 600_000
 		// Note: new_shared_pair_map_with_cap / new_shared_handle_set size EACH of 64 shards,
 		// so pass (target_total >> 6), clamped at minimum shard size.
 		st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(16)
@@ -940,7 +1270,13 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			65536
 		})
-		st.shared_array_mapper = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
+		st.shared_array_mapper = mem.new_shared_handle_set(if is_small {
+			16
+		} else if is_med {
+			64
+		} else {
+			128
+		})
 		st.fast_array_mapper = new_fast_shared_pair_cache(if is_small {
 			8192
 		} else if is_med {
@@ -1720,31 +2056,24 @@ pub fn (st &TypeStore) get_members_id(id mem.TypeId) u32 {
 		return 0
 	}
 	word_idx := u32(id) >> 1
-	p_idx := int(word_idx >> slab_page_shift)
-	cnt := mem.atomic_load_acq_u64(&st.members_ids.page_count)
-	if _unlikely_(u64(p_idx) >= cnt) {
+	if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.members_ids.committed_items)) {
 		return 0
 	}
 	shift := (u32(id) & 1) * 32
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.members_ids.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	w := mem.atomic_load_acq_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
+	w := mem.atomic_load_acq_u64(unsafe { &st.members_ids.base[word_idx] })
 	return u32(w >> shift)
 }
 
+@[noinline]
 fn (mut st TypeStore) set_members_id_if_empty(id mem.TypeId, mid u32) u32 {
 	word_idx := u32(id) >> 1
-	p_idx := int(word_idx >> slab_page_shift)
-	l_idx := int(word_idx & slab_page_mask)
 	shift := (u32(id) & 1) * 32
 	val_shifted := u64(mid) << shift
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.members_ids.page_count)) {
-			st.members_ids.ensure_page_sync(p_idx)
+		if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.members_ids.committed_items)) {
+			st.members_ids.ensure_committed_sync(u64(word_idx) + 1)
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.members_ids.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.members_ids.base[word_idx] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			existing := u32(cur >> shift)
@@ -1756,17 +2085,16 @@ fn (mut st TypeStore) set_members_id_if_empty(id mem.TypeId, mid u32) u32 {
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.members_ids.page_count) {
-		st.members_ids.ensure_page_locked(p_idx)
+	if _unlikely_(u64(word_idx) >= st.members_ids.committed_items) {
+		st.members_ids.ensure_committed_locked(u64(word_idx) + 1)
 	}
-	pg := unsafe { &SlabPage[u64](st.members_ids.dir_ptr[p_idx]) }
-	cur := unsafe { pg.items[l_idx] }
+	cur := unsafe { st.members_ids.base[word_idx] }
 	existing := u32(cur >> shift)
 	if _unlikely_(existing != 0) {
 		return existing
 	}
 	unsafe {
-		pg.items[l_idx] = cur | val_shifted
+		st.members_ids.base[word_idx] = cur | val_shifted
 	}
 	return mid
 }
@@ -1792,29 +2120,21 @@ pub fn (st &TypeStore) get_rm_plain_layout(rm_id u32) u64 {
 	if _unlikely_(rm_id == 0) {
 		return 0
 	}
-	p_idx := int(rm_id >> slab_page_shift)
-	l_idx := int(rm_id & slab_page_mask)
-	if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.rm_plain_layouts.page_count)) {
+	if _unlikely_(u64(rm_id) >= mem.atomic_load_acq_u64(&st.rm_plain_layouts.committed_items)) {
 		return 0
 	}
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.rm_plain_layouts.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	return mem.atomic_load_acq_u64(unsafe { &pg.items[l_idx] })
+	return mem.atomic_load_acq_u64(unsafe { &st.rm_plain_layouts.base[rm_id] })
 }
 
 pub fn (mut st TypeStore) set_rm_plain_layout_if_empty(rm_id u32, packed u64) u64 {
 	if _unlikely_(rm_id == 0 || packed == 0) {
 		return packed
 	}
-	p_idx := int(rm_id >> slab_page_shift)
-	l_idx := int(rm_id & slab_page_mask)
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.rm_plain_layouts.page_count)) {
-			st.rm_plain_layouts.ensure_page_sync(p_idx)
+		if _unlikely_(u64(rm_id) >= mem.atomic_load_acq_u64(&st.rm_plain_layouts.committed_items)) {
+			st.rm_plain_layouts.ensure_committed_sync(u64(rm_id) + 1)
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.rm_plain_layouts.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.rm_plain_layouts.base[rm_id] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			if cur != 0 {
@@ -1825,16 +2145,15 @@ pub fn (mut st TypeStore) set_rm_plain_layout_if_empty(rm_id u32, packed u64) u6
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.rm_plain_layouts.page_count) {
-		st.rm_plain_layouts.ensure_page_locked(p_idx)
+	if _unlikely_(u64(rm_id) >= st.rm_plain_layouts.committed_items) {
+		st.rm_plain_layouts.ensure_committed_locked(u64(rm_id) + 1)
 	}
-	pg := unsafe { &SlabPage[u64](st.rm_plain_layouts.dir_ptr[p_idx]) }
-	cur := unsafe { pg.items[l_idx] }
+	cur := unsafe { st.rm_plain_layouts.base[rm_id] }
 	if cur != 0 {
 		return cur
 	}
 	unsafe {
-		pg.items[l_idx] = packed
+		st.rm_plain_layouts.base[rm_id] = packed
 	}
 	return packed
 }
@@ -1845,30 +2164,23 @@ pub fn (st &TypeStore) get_lazy_members_id(id mem.TypeId) u32 {
 		return 0
 	}
 	word_idx := u32(id) >> 1
-	p_idx := int(word_idx >> slab_page_shift)
-	if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.lazy_members_ids.page_count)) {
+	if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.lazy_members_ids.committed_items)) {
 		return 0
 	}
 	shift := (u32(id) & 1) * 32
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.lazy_members_ids.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	w := mem.atomic_load_acq_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
+	w := mem.atomic_load_acq_u64(unsafe { &st.lazy_members_ids.base[word_idx] })
 	return u32(w >> shift)
 }
 
 pub fn (mut st TypeStore) set_lazy_members_id_if_empty(id mem.TypeId, lid u32) u32 {
 	word_idx := u32(id) >> 1
-	p_idx := int(word_idx >> slab_page_shift)
-	l_idx := int(word_idx & slab_page_mask)
 	shift := (u32(id) & 1) * 32
 	val_shifted := u64(lid) << shift
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.lazy_members_ids.page_count)) {
-			st.lazy_members_ids.ensure_page_sync(p_idx)
+		if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.lazy_members_ids.committed_items)) {
+			st.lazy_members_ids.ensure_committed_sync(u64(word_idx) + 1)
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.lazy_members_ids.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.lazy_members_ids.base[word_idx] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			existing := u32(cur >> shift)
@@ -1880,54 +2192,47 @@ pub fn (mut st TypeStore) set_lazy_members_id_if_empty(id mem.TypeId, lid u32) u
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.lazy_members_ids.page_count) {
-		st.lazy_members_ids.ensure_page_locked(p_idx)
+	if _unlikely_(u64(word_idx) >= st.lazy_members_ids.committed_items) {
+		st.lazy_members_ids.ensure_committed_locked(u64(word_idx) + 1)
 	}
-	pg := unsafe { &SlabPage[u64](st.lazy_members_ids.dir_ptr[p_idx]) }
-	cur := unsafe { pg.items[l_idx] }
+	cur := unsafe { st.lazy_members_ids.base[word_idx] }
 	existing := u32(cur >> shift)
 	if existing != 0 {
 		return existing
 	}
 	unsafe {
-		pg.items[l_idx] = cur | val_shifted
+		st.lazy_members_ids.base[word_idx] = cur | val_shifted
 	}
 	return lid
 }
 
 @[inline]
 pub fn (st &TypeStore) get_lazy_prop_slot(slot_idx u32) u64 {
-	p_idx := int(slot_idx >> slab_page_shift)
-	l_idx := int(slot_idx & slab_page_mask)
-	if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.lazy_prop_types.page_count)) {
+	if _unlikely_(u64(slot_idx) >= mem.atomic_load_acq_u64(&st.lazy_prop_types.committed_items)) {
 		return 0
 	}
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.lazy_prop_types.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	return mem.atomic_load_acq_u64(unsafe { &pg.items[l_idx] })
+	return mem.atomic_load_acq_u64(unsafe { &st.lazy_prop_types.base[slot_idx] })
 }
 
 @[inline]
 pub fn (mut st TypeStore) cas_lazy_prop_slot(slot_idx u32, pt mem.TypeId, wt mem.TypeId) u64 {
 	packed := (u64(1) << 63) | (u64(u32(wt) & u32(0x7fff_ffff)) << 32) | u64(u32(pt))
-	p_idx := int(slot_idx >> slab_page_shift)
-	l_idx := int(slot_idx & slab_page_mask)
 	if st.shared {
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.lazy_prop_types.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		if _unlikely_(u64(slot_idx) >= mem.atomic_load_acq_u64(&st.lazy_prop_types.committed_items)) {
+			st.lazy_prop_types.ensure_committed_sync(u64(slot_idx) + 1)
+		}
+		ptr := unsafe { &st.lazy_prop_types.base[slot_idx] }
 		if mem.atomic_cas_acq_rel_u64(ptr, 0, packed) {
 			return packed
 		}
 		return mem.atomic_load_acq_u64(ptr)
 	}
-	pg := unsafe { &SlabPage[u64](st.lazy_prop_types.dir_ptr[p_idx]) }
-	cur := unsafe { pg.items[l_idx] }
+	cur := unsafe { st.lazy_prop_types.base[slot_idx] }
 	if cur != 0 {
 		return cur
 	}
 	unsafe {
-		pg.items[l_idx] = packed
+		st.lazy_prop_types.base[slot_idx] = packed
 	}
 	return packed
 }
@@ -2461,14 +2766,10 @@ pub fn (st &TypeStore) get_tp_var_bits(id mem.TypeId) u8 {
 		return 0
 	}
 	word_idx := u32(id) >> 4
-	p_idx := int(word_idx >> slab_page_shift)
-	cnt := mem.atomic_load_acq_u64(&st.tp_var_bits.page_count)
-	if _unlikely_(u64(p_idx) >= cnt) {
+	if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.tp_var_bits.committed_items)) {
 		return 0
 	}
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.tp_var_bits.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	w := mem.atomic_load_acq_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
+	w := mem.atomic_load_acq_u64(unsafe { &st.tp_var_bits.base[word_idx] })
 	return u8((w >> ((u32(id) & 15) * 4)) & 0xf)
 }
 
@@ -2477,16 +2778,12 @@ pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
 		return
 	}
 	word_idx := u32(id) >> 4
-	p_idx := int(word_idx >> slab_page_shift)
-	l_idx := int(word_idx & slab_page_mask)
 	mask := u64(bits & 0xf) << ((u32(id) & 15) * 4)
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.tp_var_bits.page_count)) {
-			st.tp_var_bits.ensure_page_sync(p_idx)
+		if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.tp_var_bits.committed_items)) {
+			st.tp_var_bits.ensure_committed_sync(u64(word_idx) + 1)
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.tp_var_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.tp_var_bits.base[word_idx] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			if (cur & mask) == mask {
@@ -2497,12 +2794,11 @@ pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.tp_var_bits.page_count) {
-		st.tp_var_bits.ensure_page_locked(p_idx)
+	if _unlikely_(u64(word_idx) >= st.tp_var_bits.committed_items) {
+		st.tp_var_bits.ensure_committed_locked(u64(word_idx) + 1)
 	}
-	pg := unsafe { &SlabPage[u64](st.tp_var_bits.dir_ptr[p_idx]) }
 	unsafe {
-		pg.items[l_idx] |= mask
+		st.tp_var_bits.base[word_idx] |= mask
 	}
 }
 
@@ -2514,14 +2810,10 @@ pub fn (st &TypeStore) get_sig_tp_var_bits(id mem.SignatureId) u8 {
 		return 0
 	}
 	word_idx := u32(id) >> 5
-	p_idx := int(word_idx >> slab_page_shift)
-	cnt := mem.atomic_load_acq_u64(&st.sig_tp_var_bits.page_count)
-	if _unlikely_(u64(p_idx) >= cnt) {
+	if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.sig_tp_var_bits.committed_items)) {
 		return 0
 	}
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	w := mem.atomic_load_acq_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
+	w := mem.atomic_load_acq_u64(unsafe { &st.sig_tp_var_bits.base[word_idx] })
 	return u8((w >> ((u32(id) & 31) * 2)) & 0x3)
 }
 
@@ -2530,16 +2822,12 @@ pub fn (mut st TypeStore) set_sig_tp_var_bits(id mem.SignatureId, bits u8) {
 		return
 	}
 	word_idx := u32(id) >> 5
-	p_idx := int(word_idx >> slab_page_shift)
-	l_idx := int(word_idx & slab_page_mask)
 	mask := u64(bits & 0x3) << ((u32(id) & 31) * 2)
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.sig_tp_var_bits.page_count)) {
-			st.sig_tp_var_bits.ensure_page_sync(p_idx)
+		if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.sig_tp_var_bits.committed_items)) {
+			st.sig_tp_var_bits.ensure_committed_sync(u64(word_idx) + 1)
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.sig_tp_var_bits.base[word_idx] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			if (cur & mask) == mask {
@@ -2550,12 +2838,11 @@ pub fn (mut st TypeStore) set_sig_tp_var_bits(id mem.SignatureId, bits u8) {
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.sig_tp_var_bits.page_count) {
-		st.sig_tp_var_bits.ensure_page_locked(p_idx)
+	if _unlikely_(u64(word_idx) >= st.sig_tp_var_bits.committed_items) {
+		st.sig_tp_var_bits.ensure_committed_locked(u64(word_idx) + 1)
 	}
-	pg := unsafe { &SlabPage[u64](st.sig_tp_var_bits.dir_ptr[p_idx]) }
 	unsafe {
-		pg.items[l_idx] |= mask
+		st.sig_tp_var_bits.base[word_idx] |= mask
 	}
 }
 
@@ -2564,16 +2851,12 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 		return
 	}
 	word_idx := u32(id) >> 5
-	p_idx := int(word_idx >> slab_page_shift)
-	l_idx := int(word_idx & slab_page_mask)
 	clear_mask := u64(0x3) << ((u32(id) & 31) * 2)
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.sig_tp_var_bits.page_count)) {
+		if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.sig_tp_var_bits.committed_items)) {
 			return
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.sig_tp_var_bits.base[word_idx] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			if (cur & clear_mask) == 0 {
@@ -2584,12 +2867,11 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.sig_tp_var_bits.page_count) {
+	if _unlikely_(u64(word_idx) >= st.sig_tp_var_bits.committed_items) {
 		return
 	}
-	pg := unsafe { &SlabPage[u64](st.sig_tp_var_bits.dir_ptr[p_idx]) }
 	unsafe {
-		pg.items[l_idx] &= ~clear_mask
+		st.sig_tp_var_bits.base[word_idx] &= ~clear_mask
 	}
 }
 
@@ -2602,14 +2884,10 @@ pub fn (st &TypeStore) has_this_type(id mem.TypeId) bool {
 		return false
 	}
 	word_idx := u32(id) >> 6
-	p_idx := int(word_idx >> slab_page_shift)
-	cnt := mem.atomic_load_acq_u64(&st.has_this_type_bits.page_count)
-	if _unlikely_(u64(p_idx) >= cnt) {
+	if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.has_this_type_bits.committed_items)) {
 		return false
 	}
-	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.has_this_type_bits.pages_dir_addr))) }
-	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-	w := mem.atomic_load_acq_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
+	w := mem.atomic_load_acq_u64(unsafe { &st.has_this_type_bits.base[word_idx] })
 	return (w & (u64(1) << (u32(id) & 63))) != 0
 }
 
@@ -2618,16 +2896,12 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 		return
 	}
 	word_idx := u32(id) >> 6
-	p_idx := int(word_idx >> slab_page_shift)
-	l_idx := int(word_idx & slab_page_mask)
 	mask := u64(1) << (u32(id) & 63)
 	if st.shared {
-		if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.has_this_type_bits.page_count)) {
-			st.has_this_type_bits.ensure_page_sync(p_idx)
+		if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.has_this_type_bits.committed_items)) {
+			st.has_this_type_bits.ensure_committed_sync(u64(word_idx) + 1)
 		}
-		dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.has_this_type_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		ptr := unsafe { &pg.items[l_idx] }
+		ptr := unsafe { &st.has_this_type_bits.base[word_idx] }
 		for {
 			cur := mem.atomic_load_acq_u64(ptr)
 			if (cur & mask) != 0 {
@@ -2639,19 +2913,17 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 			}
 		}
 	}
-	if _unlikely_(u64(p_idx) >= st.has_this_type_bits.page_count) {
-		st.has_this_type_bits.ensure_page_locked(p_idx)
+	if _unlikely_(u64(word_idx) >= st.has_this_type_bits.committed_items) {
+		st.has_this_type_bits.ensure_committed_locked(u64(word_idx) + 1)
 	}
-	pg := unsafe { &SlabPage[u64](st.has_this_type_bits.dir_ptr[p_idx]) }
 	unsafe {
-		if (pg.items[l_idx] & mask) == 0 {
-			pg.items[l_idx] |= mask
+		if (st.has_this_type_bits.base[word_idx] & mask) == 0 {
+			st.has_this_type_bits.base[word_idx] |= mask
 			st.has_this_count++
 		}
 	}
 }
 
-@[inline]
 fn (mut st TypeStore) publish_single_call_sig_member_fresh(id mem.TypeId, sig mem.SignatureId) &ResolvedMembers {
 	if st.shared && !isnil(st.fast_members_cache) {
 		skey := (u64(sig) * u64(0x94d0_49bb_1331_11eb)) ^ u64(0x51a1_0001)
@@ -2722,7 +2994,6 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 		ctors_ptr, ctor_sigs.len, idx_ptr, indices.len)
 }
 
-@[inline]
 fn (mut st TypeStore) publish_single_prop_member_fresh(id mem.TypeId, p0 &PropertyInfo) &ResolvedMembers {
 	if st.shared && !isnil(st.fast_members_cache) {
 		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(1) << 32)
@@ -2773,7 +3044,7 @@ pub fn (mut st TypeStore) publish_single_prop_member(id mem.TypeId, p0 PropertyI
 	return st.publish_single_prop_member_fresh(id, &p0)
 }
 
-@[direct_array_access; inline; unsafe]
+@[direct_array_access; unsafe]
 fn (mut st TypeStore) publish_small_props_member_fresh(id mem.TypeId, props_ptr &PropertyInfo, props_len u32) &ResolvedMembers {
 	if st.shared && !isnil(st.fast_members_cache) {
 		h := unsafe {
@@ -3460,12 +3731,12 @@ pub fn (mut st TypeStore) alloc_mapper(md MapperData) MapperId {
 
 fn create_simple_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
-	return u32(ctx.st.alloc_mapper(MapperData{
+	return ctx.st.mappers.alloc_one(MapperData{
 		kind:         .simple
 		val0:         ctx.a
 		val1:         ctx.b
 		sources_mask: tp_mask_bit(mem.TypeId(ctx.a))
-	}))
+	})
 }
 
 @[direct_array_access]
@@ -3528,23 +3799,23 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 			pairs.free()
 		}
 	}
-	return u32(ctx.st.alloc_mapper(MapperData{
+	return ctx.st.mappers.alloc_one(MapperData{
 		kind:         .array
 		val0:         p_st
 		val1:         p_ln
 		sources_mask: mask
-	}))
+	})
 }
 
 fn create_merged_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	mask := ctx.st.mapper_sources_mask(MapperId(ctx.a)) | ctx.st.mapper_sources_mask(MapperId(ctx.b))
-	return u32(ctx.st.alloc_mapper(MapperData{
+	return ctx.st.mappers.alloc_one(MapperData{
 		kind:         .merged
 		val0:         ctx.a
 		val1:         ctx.b
 		sources_mask: mask
-	}))
+	})
 }
 
 fn (mut st TypeStore) maybe_stamp_fn_tp_bits(tid mem.TypeId, sig mem.SignatureId) {
@@ -3598,14 +3869,10 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 	eff_flags := obj_flags & (of_anonymous | of_instantiated)
 	if eff_flags == of_anonymous || eff_flags == (of_anonymous | of_instantiated) {
 		shift := if eff_flags == of_anonymous { 0 } else { 32 }
-		p_idx := int(u32(sig) >> slab_page_shift)
-		l_idx := int(u32(sig) & slab_page_mask)
+		idx := u32(sig)
 		if st.shared {
-			cnt := mem.atomic_load_acq_u64(&st.fn_types_by_sig.page_count)
-			if u64(p_idx) < cnt {
-				dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.fn_types_by_sig.pages_dir_addr))) }
-				pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-				w := mem.atomic_load_acq_u64(unsafe { &pg.items[l_idx] })
+			if u64(idx) < mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items) {
+				w := mem.atomic_load_acq_u64(unsafe { &st.fn_types_by_sig.base[idx] })
 				existing := u32(w >> shift)
 				if existing != 0 {
 					return mem.TypeId(existing)
@@ -3618,12 +3885,10 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				scalar0:      u32(sig)
 			})
 			st.maybe_stamp_fn_tp_bits(tid, sig)
-			if _unlikely_(u64(p_idx) >= mem.atomic_load_acq_u64(&st.fn_types_by_sig.page_count)) {
-				st.fn_types_by_sig.ensure_page_sync(p_idx)
+			if _unlikely_(u64(idx) >= mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items)) {
+				st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
 			}
-			dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&st.fn_types_by_sig.pages_dir_addr))) }
-			pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-			ptr := unsafe { &pg.items[l_idx] }
+			ptr := unsafe { &st.fn_types_by_sig.base[idx] }
 			val_shifted := u64(tid) << shift
 			for {
 				cur := mem.atomic_load_acq_u64(ptr)
@@ -3636,9 +3901,8 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				}
 			}
 		} else {
-			if u64(p_idx) < st.fn_types_by_sig.page_count {
-				pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }
-				word := unsafe { pg.items[l_idx] }
+			if u64(idx) < st.fn_types_by_sig.committed_items {
+				word := unsafe { st.fn_types_by_sig.base[idx] }
 				existing := u32(word >> shift)
 				if existing != 0 {
 					return mem.TypeId(existing)
@@ -3651,12 +3915,11 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				scalar0:      u32(sig)
 			})
 			st.maybe_stamp_fn_tp_bits(tid, sig)
-			if _unlikely_(u64(p_idx) >= st.fn_types_by_sig.page_count) {
-				st.fn_types_by_sig.ensure_page_locked(p_idx)
+			if _unlikely_(u64(idx) >= st.fn_types_by_sig.committed_items) {
+				st.fn_types_by_sig.ensure_committed_locked(u64(idx) + 1)
 			}
-			pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }
 			unsafe {
-				pg.items[l_idx] |= u64(tid) << shift
+				st.fn_types_by_sig.base[idx] |= u64(tid) << shift
 			}
 			return tid
 		}
@@ -3691,21 +3954,9 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 	return tid
 }
 
-pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.TypeId) MapperId {
-	if src == mem.nil_type_id {
-		return nil_mapper_id
-	}
-	eff_tgt := if tgt != mem.nil_type_id { tgt } else { st.any_type }
-	if src == eff_tgt {
-		return nil_mapper_id
-	}
-	key := (u64(src) << 32) | u64(eff_tgt)
+@[noinline]
+fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem.TypeId, key u64) MapperId {
 	if st.shared {
-		if !isnil(st.fast_simple_mapper) {
-			if existing := st.fast_simple_mapper.get(key) {
-				return MapperId(existing)
-			}
-		}
 		if existing := st.shared_simple_mapper.get(key) {
 			if !isnil(st.fast_simple_mapper) {
 				st.fast_simple_mapper.insert_or_get(key, existing)
@@ -3727,13 +3978,57 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 	if existing := st.simple_mapper_map.get(key) {
 		return existing
 	}
-	mid := st.alloc_mapper(MapperData{
+	mid := MapperId(st.mappers.alloc_one(MapperData{
 		kind:         .simple
 		val0:         u32(src)
 		val1:         u32(eff_tgt)
 		sources_mask: tp_mask_bit(src)
-	})
+	}))
 	st.simple_mapper_map.set(key, mid)
+	return mid
+}
+
+@[inline]
+pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.TypeId) MapperId {
+	if src == mem.nil_type_id {
+		return nil_mapper_id
+	}
+	eff_tgt := if tgt != mem.nil_type_id { tgt } else { st.any_type }
+	if src == eff_tgt {
+		return nil_mapper_id
+	}
+	key := (u64(src) << 32) | u64(eff_tgt)
+	if st.shared && !isnil(st.fast_simple_mapper) {
+		if existing := st.fast_simple_mapper.get(key) {
+			return MapperId(existing)
+		}
+	}
+	return st.create_simple_type_mapper_slow(src, eff_tgt, key)
+}
+
+@[noinline]
+fn (mut st TypeStore) create_array_mapper_slow(h u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
+	mut ctx := StoreMapperCtx{
+		st:      unsafe { st }
+		sources: sources
+		targets: targets
+		n:       n
+	}
+	if st.shared {
+		res := st.shared_array_mapper.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_array_mapper_cb, alloc_array_mapper_cb)
+		if !isnil(st.fast_array_mapper) {
+			st.fast_array_mapper.insert_or_get(h, res)
+		}
+		return MapperId(res)
+	}
+	if existing := st.array_mapper_map.get(h) {
+		if eq_array_mapper_cb(voidptr(&ctx), u32(existing)) {
+			return existing
+		}
+	}
+	mid := MapperId(alloc_array_mapper_cb(voidptr(&ctx)))
+	st.array_mapper_map.set(h, mid)
 	return mid
 }
 
@@ -3743,47 +4038,8 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 		return nil_mapper_id
 	}
 	if sources.len == 1 {
-		s0 := sources[0]
 		tgt := if targets.len > 0 { targets[0] } else { st.any_type }
-		if s0 == tgt {
-			return nil_mapper_id
-		}
-		key := (u64(s0) << 32) | u64(tgt)
-		if st.shared {
-			if !isnil(st.fast_simple_mapper) {
-				if existing := st.fast_simple_mapper.get(key) {
-					return MapperId(existing)
-				}
-			}
-			if existing := st.shared_simple_mapper.get(key) {
-				if !isnil(st.fast_simple_mapper) {
-					st.fast_simple_mapper.insert_or_get(key, existing)
-				}
-				return MapperId(existing)
-			}
-			mut ctx := StoreU32PairCtx{
-				st: unsafe { st }
-				a:  u32(s0)
-				b:  u32(tgt)
-			}
-			res := st.shared_simple_mapper.reserve_or_get(key, voidptr(&ctx),
-				create_simple_mapper_cb)
-			if !isnil(st.fast_simple_mapper) {
-				st.fast_simple_mapper.insert_or_get(key, res)
-			}
-			return MapperId(res)
-		}
-		if existing := st.simple_mapper_map.get(key) {
-			return existing
-		}
-		mid := st.alloc_mapper(MapperData{
-			kind:         .simple
-			val0:         u32(s0)
-			val1:         u32(tgt)
-			sources_mask: tp_mask_bit(s0)
-		})
-		st.simple_mapper_map.set(key, mid)
-		return mid
+		return st.create_simple_type_mapper(sources[0], tgt)
 	}
 	n := if sources.len < targets.len { sources.len } else { targets.len }
 	mut h := u64(0)
@@ -3804,115 +4060,124 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 		h ^= (u64(s1) << 32) | u64(t1)
 		h *= u64(0xbf58_476d_1ce4_e5b9)
 		h ^= h >> 31
-	} else {
-		h = u64(0x9e37_79b9_7f4a_7c15) ^ u64(n)
-		mut diff_cnt := 0
-		mut diff_idx := 0
-		for i in 0 .. n {
-			si := sources[i]
-			ti := targets[i]
-			if si != ti {
-				diff_cnt++
-				diff_idx = i
-			}
-			h ^= (u64(si) << 32) | u64(ti)
-			h *= u64(0xbf58_476d_1ce4_e5b9)
+		if _unlikely_(h <= 1) {
+			h ^= u64(0x9e37_79b9_7f4a_7c15)
 		}
-		if diff_cnt == 0 {
-			return nil_mapper_id
-		}
-		if diff_cnt == 1 {
-			return st.create_simple_type_mapper(sources[diff_idx], targets[diff_idx])
-		}
-		h ^= h >> 31
-	}
-	if st.shared {
-		if !isnil(st.fast_array_mapper) {
+		if st.shared && !isnil(st.fast_array_mapper) {
 			if existing := st.fast_array_mapper.get(h) {
 				md := st.mappers.get_unchecked(existing)
-				if md.kind == .array && md.list_len() == u32(n) {
-					mut match_all := true
-					p_ptr := st.mapper_pairs.view_ptr(md.list_start(), u32(n))
-					if !isnil(p_ptr) {
-						for i in 0 .. n {
-							pair := unsafe { p_ptr[i] }
-							if pair.source != sources[i] || pair.target != targets[i] {
-								match_all = false
-								break
-							}
-						}
-					} else {
-						for i in 0 .. n {
-							pair := st.mapper_pairs.get(md.list_start() + u32(i))
-							if pair.source != sources[i] || pair.target != targets[i] {
-								match_all = false
-								break
-							}
-						}
-					}
-					if match_all {
+				if md.kind == .array && md.list_len() == 2 {
+					p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+					if unsafe {
+						p_ptr[0].source == s0 && p_ptr[0].target == t0 && p_ptr[1].source == s1
+							&& p_ptr[1].target == t1
+					} {
 						return MapperId(existing)
 					}
 				}
 			}
 		}
-		mut ctx := StoreMapperCtx{
-			st:      unsafe { st }
-			sources: sources
-			targets: targets
-			n:       n
-		}
-		res := st.shared_array_mapper.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
-			eq_array_mapper_cb, alloc_array_mapper_cb)
-		if !isnil(st.fast_array_mapper) {
-			st.fast_array_mapper.insert_or_get(h, res)
-		}
-		return MapperId(res)
+		return st.create_array_mapper_slow(h, sources, targets, 2)
 	}
-	if existing := st.array_mapper_map.get(h) {
-		md := st.mappers.get(u32(existing))
-		if md.kind == .array && md.list_len() == u32(n) {
-			mut match_all := true
-			for i in 0 .. n {
-				pair := st.mapper_pairs.get(md.list_start() + u32(i))
-				if pair.source != sources[i] || pair.target != targets[i] {
-					match_all = false
-					break
+	if n == 3 {
+		s0 := sources[0]
+		t0 := targets[0]
+		s1 := sources[1]
+		t1 := targets[1]
+		s2 := sources[2]
+		t2 := targets[2]
+		d0 := s0 != t0
+		d1 := s1 != t1
+		d2 := s2 != t2
+		diff_cnt := int(d0) + int(d1) + int(d2)
+		if diff_cnt == 0 {
+			return nil_mapper_id
+		}
+		if diff_cnt == 1 {
+			return if d0 {
+				st.create_simple_type_mapper(s0, t0)
+			} else if d1 {
+				st.create_simple_type_mapper(s1, t1)
+			} else {
+				st.create_simple_type_mapper(s2, t2)
+			}
+		}
+		h = u64(0x9e37_79b9_7f4a_7c15) ^ u64(3)
+		h ^= (u64(s0) << 32) | u64(t0)
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		h ^= (u64(s1) << 32) | u64(t1)
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		h ^= (u64(s2) << 32) | u64(t2)
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		h ^= h >> 31
+		if _unlikely_(h <= 1) {
+			h ^= u64(0x9e37_79b9_7f4a_7c15)
+		}
+		if st.shared && !isnil(st.fast_array_mapper) {
+			if existing := st.fast_array_mapper.get(h) {
+				md := st.mappers.get_unchecked(existing)
+				if md.kind == .array && md.list_len() == 3 {
+					p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+					if unsafe {
+						p_ptr[0].source == s0 && p_ptr[0].target == t0 && p_ptr[1].source == s1
+							&& p_ptr[1].target == t1 && p_ptr[2].source == s2
+							&& p_ptr[2].target == t2
+					} {
+						return MapperId(existing)
+					}
 				}
 			}
-			if match_all {
-				return existing
+		}
+		return st.create_array_mapper_slow(h, sources, targets, 3)
+	}
+	h = u64(0x9e37_79b9_7f4a_7c15) ^ u64(n)
+	mut diff_cnt := 0
+	mut diff_idx := 0
+	for i in 0 .. n {
+		si := sources[i]
+		ti := targets[i]
+		if si != ti {
+			diff_cnt++
+			diff_idx = i
+		}
+		h ^= (u64(si) << 32) | u64(ti)
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+	}
+	if diff_cnt == 0 {
+		return nil_mapper_id
+	}
+	if diff_cnt == 1 {
+		return st.create_simple_type_mapper(sources[diff_idx], targets[diff_idx])
+	}
+	h ^= h >> 31
+	if _unlikely_(h <= 1) {
+		h ^= u64(0x9e37_79b9_7f4a_7c15)
+	}
+	if st.shared && !isnil(st.fast_array_mapper) {
+		if existing := st.fast_array_mapper.get(h) {
+			md := st.mappers.get_unchecked(existing)
+			if md.kind == .array && md.list_len() == u32(n) {
+				mut match_all := true
+				p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+				for i in 0 .. n {
+					pair := unsafe { p_ptr[i] }
+					if pair.source != sources[i] || pair.target != targets[i] {
+						match_all = false
+						break
+					}
+				}
+				if match_all {
+					return MapperId(existing)
+				}
 			}
 		}
 	}
-	mut ctx := StoreMapperCtx{
-		st:      unsafe { st }
-		sources: sources
-		targets: targets
-		n:       n
-	}
-	mid := MapperId(alloc_array_mapper_cb(voidptr(&ctx)))
-	st.array_mapper_map.set(h, mid)
-	return mid
+	return st.create_array_mapper_slow(h, sources, targets, n)
 }
 
-pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperId {
-	if m1 == nil_mapper_id {
-		return m2
-	}
-	if m2 == nil_mapper_id {
-		return m1
-	}
-	if m1 == m2 {
-		return m1
-	}
-	key := (u64(m1) << 32) | u64(m2)
+@[noinline]
+fn (mut st TypeStore) combine_type_mappers_slow(m1 MapperId, m2 MapperId, key u64) MapperId {
 	if st.shared {
-		if !isnil(st.fast_merged_mapper) {
-			if existing := st.fast_merged_mapper.get(key) {
-				return MapperId(existing)
-			}
-		}
 		if existing := st.shared_merged_mapper.get(key) {
 			if !isnil(st.fast_merged_mapper) {
 				st.fast_merged_mapper.insert_or_get(key, existing)
@@ -3934,14 +4199,34 @@ pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperI
 	if existing := st.merged_mapper_map.get(key) {
 		return existing
 	}
-	mid := st.alloc_mapper(MapperData{
+	mid := MapperId(st.mappers.alloc_one(MapperData{
 		kind:         .merged
 		val0:         u32(m1)
 		val1:         u32(m2)
 		sources_mask: st.mapper_sources_mask(m1) | st.mapper_sources_mask(m2)
-	})
+	}))
 	st.merged_mapper_map.set(key, mid)
 	return mid
+}
+
+@[inline]
+pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperId {
+	if m1 == nil_mapper_id {
+		return m2
+	}
+	if m2 == nil_mapper_id {
+		return m1
+	}
+	if m1 == m2 {
+		return m1
+	}
+	key := (u64(m1) << 32) | u64(m2)
+	if st.shared && !isnil(st.fast_merged_mapper) {
+		if existing := st.fast_merged_mapper.get(key) {
+			return MapperId(existing)
+		}
+	}
+	return st.combine_type_mappers_slow(m1, m2, key)
 }
 
 pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId {
@@ -4149,33 +4434,9 @@ fn alloc_intersection_cb(raw voidptr) u32 {
 	return tid
 }
 
-// get_union_type_raw interns an already flattened/sorted/deduplicated union member list.
-@[direct_array_access]
-pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.TypeId) mem.TypeId {
-	if members.len == 0 {
-		return st.never_type
-	}
-	if members.len == 1 {
-		return members[0]
-	}
+@[noinline]
+fn (mut st TypeStore) get_union_type_raw_slow(members []mem.TypeId, origin mem.TypeId) mem.TypeId {
 	if st.shared && origin == mem.nil_type_id && !isnil(st.fast_pair_union_cache) {
-		if members.len == 2 && u32(members[0]) < u32(0x8000_0000) {
-			ukey := (u64(members[0]) << 32) | u64(members[1])
-			if cached := st.fast_pair_union_cache.get(ukey) {
-				return mem.TypeId(cached)
-			}
-			mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ukey) * u64(0xbf58_476d_1ce4_e5b9)
-			h ^= h >> 31
-			mut ctx := StoreTypeListCtx{
-				st:     unsafe { st }
-				items:  members
-				origin: origin
-			}
-			res := st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
-				eq_union_cb, alloc_union_cb)
-			st.fast_pair_union_cache.insert_or_get(ukey, res)
-			return mem.TypeId(res)
-		}
 		h := hash_type_list(members)
 		ukey := h | (u64(1) << 63)
 		if cached := st.fast_pair_union_cache.get(ukey) {
@@ -4207,17 +4468,9 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 	}
 	if existing := st.union_set.get(h) {
 		et := st.get(existing)
-		if et.scalar1 == u32(members.len) && et.type0 == origin {
-			mut match_all := true
-			for i in 0 .. members.len {
-				if st.type_list_at(et.scalar0 + u32(i)) != members[i] {
-					match_all = false
-					break
-				}
-			}
-			if match_all {
-				return existing
-			}
+		if et.scalar1 == u32(members.len) && et.type0 == origin
+			&& st.type_list_matches(et.scalar0, members) {
+			return existing
 		}
 	}
 	ls, ln := st.alloc_type_list(members)
@@ -4245,32 +4498,44 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 	return tid
 }
 
-// get_intersection_type_raw interns an already flattened/deduplicated intersection member list.
+@[noinline]
+fn (mut st TypeStore) get_union_pair_miss_slow(members []mem.TypeId, ukey u64) mem.TypeId {
+	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ukey) * u64(0xbf58_476d_1ce4_e5b9)
+	h ^= h >> 31
+	mut ctx := StoreTypeListCtx{
+		st:     unsafe { st }
+		items:  members
+		origin: mem.nil_type_id
+	}
+	res := st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_cb,
+		alloc_union_cb)
+	st.fast_pair_union_cache.insert_or_get(ukey, res)
+	return mem.TypeId(res)
+}
+
+// get_union_type_raw interns an already flattened/sorted/deduplicated union member list.
 @[direct_array_access]
-pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.TypeId {
+pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.TypeId) mem.TypeId {
 	if members.len == 0 {
-		return st.unknown_type
+		return st.never_type
 	}
 	if members.len == 1 {
 		return members[0]
 	}
-	if st.shared && !isnil(st.fast_pair_isect_cache) {
-		if members.len == 2 && u32(members[0]) < u32(0x8000_0000) {
-			ikey := (u64(members[0]) << 32) | u64(members[1])
-			if cached := st.fast_pair_isect_cache.get(ikey) {
-				return mem.TypeId(cached)
-			}
-			mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ikey) * u64(0xbf58_476d_1ce4_e5b9)
-			h ^= h >> 31
-			mut ctx := StoreTypeListCtx{
-				st:    unsafe { st }
-				items: members
-			}
-			res := st.shared_intersection_set.find_or_insert_ctx(u32(h ^ (h >> 32)),
-				voidptr(&ctx), eq_intersection_cb, alloc_intersection_cb)
-			st.fast_pair_isect_cache.insert_or_get(ikey, res)
-			return mem.TypeId(res)
+	if _likely_(st.shared && origin == mem.nil_type_id && !isnil(st.fast_pair_union_cache))
+		&& members.len == 2 && u32(members[0]) < u32(0x8000_0000) {
+		ukey := (u64(members[0]) << 32) | u64(members[1])
+		if cached := st.fast_pair_union_cache.get(ukey) {
+			return mem.TypeId(cached)
 		}
+		return st.get_union_pair_miss_slow(members, ukey)
+	}
+	return st.get_union_type_raw_slow(members, origin)
+}
+
+@[noinline]
+fn (mut st TypeStore) get_intersection_type_raw_slow(members []mem.TypeId) mem.TypeId {
+	if st.shared && !isnil(st.fast_pair_isect_cache) {
 		h := hash_type_list(members)
 		ikey := h | (u64(1) << 63)
 		if cached := st.fast_pair_isect_cache.get(ikey) {
@@ -4300,17 +4565,8 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 	}
 	if existing := st.intersection_set.get(h) {
 		et := st.get(existing)
-		if et.scalar1 == u32(members.len) {
-			mut match_all := true
-			for i in 0 .. members.len {
-				if st.type_list_at(et.scalar0 + u32(i)) != members[i] {
-					match_all = false
-					break
-				}
-			}
-			if match_all {
-				return existing
-			}
+		if et.scalar1 == u32(members.len) && st.type_list_matches(et.scalar0, members) {
+			return existing
 		}
 	}
 	ls, ln := st.alloc_type_list(members)
@@ -4333,6 +4589,40 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 	}
 	st.intersection_set.set(h, tid)
 	return tid
+}
+
+@[noinline]
+fn (mut st TypeStore) get_intersection_pair_miss_slow(members []mem.TypeId, ikey u64) mem.TypeId {
+	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ikey) * u64(0xbf58_476d_1ce4_e5b9)
+	h ^= h >> 31
+	mut ctx := StoreTypeListCtx{
+		st:    unsafe { st }
+		items: members
+	}
+	res := st.shared_intersection_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+		eq_intersection_cb, alloc_intersection_cb)
+	st.fast_pair_isect_cache.insert_or_get(ikey, res)
+	return mem.TypeId(res)
+}
+
+// get_intersection_type_raw interns an already flattened/deduplicated intersection member list.
+@[direct_array_access]
+pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.TypeId {
+	if members.len == 0 {
+		return st.unknown_type
+	}
+	if members.len == 1 {
+		return members[0]
+	}
+	if _likely_(st.shared && !isnil(st.fast_pair_isect_cache)) && members.len == 2
+		&& u32(members[0]) < u32(0x8000_0000) {
+		ikey := (u64(members[0]) << 32) | u64(members[1])
+		if cached := st.fast_pair_isect_cache.get(ikey) {
+			return mem.TypeId(cached)
+		}
+		return st.get_intersection_pair_miss_slow(members, ikey)
+	}
+	return st.get_intersection_type_raw_slow(members)
 }
 
 fn create_index_type_cb(raw voidptr) u32 {
