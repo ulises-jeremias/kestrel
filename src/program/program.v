@@ -3699,7 +3699,12 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
 			trace_prog_memory('pre_check', p.files, p.bound_files, p.atoms, p.leaf_release_allowed)
 		}
-		pool_opts := checker.resolve_pool_options(p.options, p.cancel)
+		mut pool_opts := checker.resolve_pool_options(p.options, p.cancel)
+		if no_emit_only {
+			pool_opts.leaf_release_allowed = p.leaf_release_allowed
+			pool_opts.release_flows_after_check = true
+			pool_opts.clear_leaf_text = p.is_os_fs && !p.options.pretty.is_true()
+		}
 		t_chk0 := time.sys_mono_now()
 		check_res = checker.check_program_with_env(env, pool_opts)
 		chk_ns := time.sys_mono_now() - t_chk0

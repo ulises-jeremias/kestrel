@@ -1123,7 +1123,10 @@ fn test_wave29_ts_text_release_comment_directive_and_source_len() {
 	assert prog.files[idx_plain].text == ''
 	assert prog.files[idx_plain].source_len() == plain_src.len
 	assert prog.files[idx_plain].line_starts.len > 0
-	assert prog.files[idx_dir].text != ''
+	// directive.ts is also a verified leaf external module, so checker releases it after applying @ts-expect-error
+	assert prog.files[idx_dir].tree_freed
+	assert prog.files[idx_dir].text == ''
+	assert prog.files[idx_dir].source_len() == directive_src.len
 	prog.free()
 
 	mut prog_pretty := create_program(ProgramOptions{
@@ -1149,4 +1152,78 @@ fn test_wave29_ts_text_release_comment_directive_and_source_len() {
 	}
 	assert found_pretty_plain
 	prog_pretty.free()
+}
+
+fn test_wave29_program_check_and_emit_leaf_release_wiring() {
+	tmp := make_temp_dir('w29_leaf_wiring')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	dep_path := fs.combine_paths(tmp, 'dep.ts')
+	leaf_path := fs.combine_paths(tmp, 'leaf.ts')
+	leaf2_path := fs.combine_paths(tmp, 'leaf2.ts')
+
+	os.write_file(dep_path, 'export function fmtValue(x: string | number): string {\n\tif (typeof x === "string") return x;\n\treturn String(x);\n}\n') or {
+		panic(err)
+	}
+	os.write_file(leaf_path, 'import { fmtValue } from "./dep";\nexport const bad: number = fmtValue(42);\n') or {
+		panic(err)
+	}
+	os.write_file(leaf2_path, 'import { fmtValue } from "./dep";\nexport const ok: string = fmtValue("hi");\n') or {
+		panic(err)
+	}
+
+	for mode in [0, 1, 2] {
+		mut prog := create_program(ProgramOptions{
+			root_names:  [leaf_path, leaf2_path]
+			options:     tsmod.CompilerOptions{
+				target:          .es2022
+				module:          .commonjs
+				no_lib:          .ts_true
+				no_emit:         .ts_true
+				skip_lib_check:  .ts_true
+				fast:            if mode == 1 {
+					tsmod.Tristate.ts_true
+				} else {
+					tsmod.Tristate.ts_false
+				}
+				single_threaded: if mode == 2 {
+					tsmod.Tristate.ts_true
+				} else {
+					tsmod.Tristate.ts_false
+				}
+			}
+			current_dir: tmp
+		})
+		mut idx_dep := -1
+		mut idx_leaf := -1
+		mut idx_leaf2 := -1
+		for i, sf in prog.files {
+			if sf.file_name == dep_path {
+				idx_dep = i
+			} else if sf.file_name == leaf_path {
+				idx_leaf = i
+			} else if sf.file_name == leaf2_path {
+				idx_leaf2 = i
+			}
+		}
+		assert idx_dep >= 0 && idx_leaf >= 0 && idx_leaf2 >= 0
+		assert !prog.leaf_release_allowed[idx_dep]
+		assert prog.leaf_release_allowed[idx_leaf]
+		assert prog.leaf_release_allowed[idx_leaf2]
+
+		diags := prog.check_and_emit(false)
+		assert diags.len == 1, 'mode=${mode} unexpected diags=${diags}'
+		assert diags[0].code == 2322
+		assert diags[0].file_name == leaf_path
+
+		assert !prog.files[idx_dep].tree_freed
+		assert prog.files[idx_leaf].tree_freed
+		assert prog.files[idx_leaf2].tree_freed
+		assert prog.files[idx_leaf].text == ''
+		assert prog.files[idx_leaf2].text == ''
+		assert prog.files[idx_leaf].line_starts.len > 0
+		assert prog.bound_files[idx_dep].flow_count == 0
+		prog.free()
+	}
 }
