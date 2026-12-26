@@ -561,11 +561,10 @@ fn test_purge_allocator_pages_and_dead_dts_drop() {
 	assert diags.len == 1
 	assert diags[0].code == 2322
 	for i, sf in prog.files {
+		assert sf.text == ''
+		assert sf.source_len() > 0
 		if sf.is_declaration_file {
 			assert prog.bound_files[i].flows.nodes.len == 0
-			assert sf.text == ''
-		} else {
-			assert sf.text != ''
 		}
 	}
 }
@@ -1053,4 +1052,101 @@ fn test_wave28_leaf_release_and_flow_cleanup() {
 	// Calling release_checked_file again + prog.free() must remain 100% idempotent
 	prog.release_checked_file(idx_leaf)
 	prog.free()
+}
+
+fn test_wave29_ts_text_release_comment_directive_and_source_len() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w29_ts_text_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os_fs := fs.new_os_fs()
+
+	plain_src := 'export const label: string = "hello_w29";\nexport const bad: number = label;\n'
+	plain_path := fs.combine_paths(tmp, 'plain.ts')
+	directive_src := '// @ts-expect-error\n// comment between\n\nexport const ok: number = "suppressed";\n'
+	directive_path := fs.combine_paths(tmp, 'directive.ts')
+	ref_target_src := 'export const fromRef = 123;\n'
+	ref_target_path := fs.combine_paths(tmp, 'ref_target.ts')
+	ref_caller_src := '/// <reference path="./ref_target.ts" />\nexport const callerVal = "ok";\n'
+	ref_caller_path := fs.combine_paths(tmp, 'ref_caller.ts')
+	bom_path := fs.combine_paths(tmp, 'bom.txt')
+	empty_path := fs.combine_paths(tmp, 'empty.txt')
+
+	os.write_file(plain_path, plain_src) or { panic(err) }
+	os.write_file(directive_path, directive_src) or { panic(err) }
+	os.write_file(ref_target_path, ref_target_src) or { panic(err) }
+	os.write_file(ref_caller_path, ref_caller_src) or { panic(err) }
+	os.write_file(bom_path, '\xef\xbb\xbfhello bom') or { panic(err) }
+	os.write_file(empty_path, '') or { panic(err) }
+
+	assert (os_fs.read_file(bom_path) or { '' }) == 'hello bom'
+	assert (os_fs.read_file(empty_path) or { 'bad' }) == ''
+	assert os_fs.read_file(fs.combine_paths(tmp, 'does_not_exist.txt')) == none
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [plain_path, directive_path, ref_caller_path]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	mut idx_plain := -1
+	mut idx_dir := -1
+	mut idx_ref_target := -1
+	mut idx_ref_caller := -1
+	for i, sf in prog.files {
+		if sf.file_name == plain_path {
+			idx_plain = i
+		} else if sf.file_name == directive_path {
+			idx_dir = i
+		} else if sf.file_name == ref_target_path {
+			idx_ref_target = i
+		} else if sf.file_name == ref_caller_path {
+			idx_ref_caller = i
+		}
+	}
+	assert idx_plain >= 0 && idx_dir >= 0 && idx_ref_target >= 0 && idx_ref_caller >= 0
+	// Triple-slash target must NOT be eligible for leaf release; caller is a leaf.
+	assert !prog.leaf_release_allowed[idx_ref_target]
+	assert prog.leaf_release_allowed[idx_ref_caller]
+	assert prog.files[idx_dir].comment_directives.len == 1
+	assert prog.files[idx_dir].comment_directives[0].target_line == 3
+
+	diags := prog.check_and_emit(false)
+	assert diags.len == 1
+	assert diags[0].file_name == plain_path
+	assert prog.files[idx_plain].text == ''
+	assert prog.files[idx_plain].source_len() == plain_src.len
+	assert prog.files[idx_plain].line_starts.len > 0
+	assert prog.files[idx_dir].text != ''
+	prog.free()
+
+	mut prog_pretty := create_program(ProgramOptions{
+		root_names:  [plain_path]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+			pretty:         .ts_true
+		}
+		current_dir: tmp
+	})
+	_ = prog_pretty.check_and_emit(false)
+	mut found_pretty_plain := false
+	for sf in prog_pretty.files {
+		if sf.file_name == plain_path {
+			found_pretty_plain = true
+			assert sf.text == plain_src
+			assert sf.source_len() == plain_src.len
+		}
+	}
+	assert found_pretty_plain
+	prog_pretty.free()
 }

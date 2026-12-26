@@ -235,7 +235,7 @@ fn shrink_unmanaged_array[T](mut arr []T) {
 	}
 	slack := arr.cap - arr.len
 	slack_bytes := slack * int(sizeof(T))
-	if slack_bytes < 64 && (slack <= 4 || slack * 8 <= arr.cap) {
+	if slack_bytes < 32 && (slack <= 2 || slack * 8 <= arr.cap) {
 		return
 	}
 	next := unsafe { C.realloc(arr.data, uint(arr.len) * uint(sizeof(T))) }
@@ -253,10 +253,14 @@ pub mut:
 	u_keys    []mem.AtomId
 }
 
+pub struct LegacySymbolTableOverflow {
+pub mut:
+	entries mem.FlatMapU32
+	keys    []mem.AtomId
+}
+
 pub struct SymbolTableData {
 pub mut:
-	entries           mem.FlatMapU32
-	keys              []mem.AtomId
 	small_off         u32
 	small_len         u16
 	small_cap         u16
@@ -268,6 +272,7 @@ pub struct SymbolTablePool {
 pub mut:
 	tables           []SymbolTableData
 	overflow         []UnmanagedSymbolTableOverflow
+	legacy_overflow  []LegacySymbolTableOverflow
 	arena_keys       []mem.AtomId
 	arena_vals       []mem.SymbolId
 	use_small        bool
@@ -298,10 +303,7 @@ pub fn new_symbol_table_pool_ex(cap int, arena_hint int, use_small bool) SymbolT
 	}
 	mut tables := []SymbolTableData{cap: if cap < 8 { 8 } else { cap }}
 	// Index 0 = nil table
-	tables << SymbolTableData{
-		entries: unsafe { empty_flat_map_u32 }
-		keys:    unsafe { empty_atom_ids }
-	}
+	tables << SymbolTableData{}
 	return SymbolTablePool{
 		tables: tables
 	}
@@ -327,7 +329,7 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 		}
 		unsafe {
 			if p.overflow.cap == 0 {
-				p.overflow = make_unmanaged_array_raw[UnmanagedSymbolTableOverflow](4, 0)
+				p.overflow = make_unmanaged_array_raw[UnmanagedSymbolTableOverflow](2, 0)
 			} else if p.overflow.len >= p.overflow.cap {
 				grow_unmanaged_array_raw(mut p.overflow, p.overflow.len + 1)
 			}
@@ -350,15 +352,17 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 	}
 	if p.use_small && initial_cap <= small_table_max_cap {
 		p.tables << SymbolTableData{
-			entries:   unsafe { empty_flat_map_u32 }
-			keys:      unsafe { empty_atom_ids }
 			use_small: true
 		}
 		return id
 	}
-	p.tables << SymbolTableData{
+	ov_idx := u32(p.legacy_overflow.len)
+	p.legacy_overflow << LegacySymbolTableOverflow{
 		entries: mem.new_flat_map_u32(initial_cap)
 		keys:    []mem.AtomId{cap: if initial_cap < 2 { 2 } else { initial_cap }}
+	}
+	p.tables << SymbolTableData{
+		small_off: ov_idx
 	}
 	return id
 }
@@ -383,6 +387,7 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 	mut tbl := &p.tables[table_id]
 	n := int(tbl.small_len)
 	off := int(tbl.small_off)
+	cap_was := int(tbl.small_cap)
 	if p.unmanaged_tables {
 		mut m := new_unmanaged_map_u32(if n < 8 { 8 } else { n * 2 })
 		mut k_arr := make_unmanaged_array_raw[mem.AtomId](if n < 8 { 8 } else { n * 2 }, n)
@@ -394,8 +399,14 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 			}
 			m.set(u32(k), u32(v))
 		}
+		if cap_was > 0 && off + cap_was == p.arena_keys.len {
+			unsafe {
+				p.arena_keys.len = off
+				p.arena_vals.len = off
+			}
+		}
 		if p.overflow.cap == 0 {
-			p.overflow = make_unmanaged_array_raw[UnmanagedSymbolTableOverflow](4, 0)
+			p.overflow = make_unmanaged_array_raw[UnmanagedSymbolTableOverflow](2, 0)
 		} else if p.overflow.len >= p.overflow.cap {
 			grow_unmanaged_array_raw(mut p.overflow, p.overflow.len + 1)
 		}
@@ -424,10 +435,20 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 		k_arr << k
 		m.set(u32(k), u32(v))
 	}
-	tbl.entries = m
-	tbl.keys = k_arr
+	if cap_was > 0 && off + cap_was == p.arena_keys.len {
+		unsafe {
+			p.arena_keys.len = off
+			p.arena_vals.len = off
+		}
+	}
+	ov_idx := u32(p.legacy_overflow.len)
+	p.legacy_overflow << LegacySymbolTableOverflow{
+		entries: m
+		keys:    k_arr
+	}
+	tbl.small_off = ov_idx
 	tbl.use_small = false
-	tbl.small_off = 0
+	tbl.use_unmanaged_map = false
 	tbl.small_len = 0
 	tbl.small_cap = 0
 }
@@ -448,10 +469,13 @@ pub fn (p &SymbolTablePool) get(table_id SymbolTableId, atom mem.AtomId) mem.Sym
 		}
 		return mem.nil_symbol_id
 	}
-	if tbl.use_unmanaged_map {
+	if _likely_(tbl.use_unmanaged_map) {
 		return mem.SymbolId(p.overflow[tbl.small_off].u_entries.get_or_zero(u32(atom)))
 	}
-	if val := tbl.entries.get(u32(atom)) {
+	if int(tbl.small_off) >= p.legacy_overflow.len {
+		return mem.nil_symbol_id
+	}
+	if val := p.legacy_overflow[tbl.small_off].entries.get(u32(atom)) {
 		return mem.SymbolId(val)
 	}
 	return mem.nil_symbol_id
@@ -479,6 +503,14 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 			return
 		}
 		if n < small_table_max_cap {
+			if tbl.small_cap > 0 && off + int(tbl.small_cap) == p.arena_keys.len {
+				p.small_alloc_chunk(small_table_max_cap - int(tbl.small_cap))
+				p.arena_keys[off + n] = atom
+				p.arena_vals[off + n] = sym
+				tbl.small_cap = u16(small_table_max_cap)
+				tbl.small_len = u16(n + 1)
+				return
+			}
 			new_cap := if tbl.small_cap == 0 { 4 } else { small_table_max_cap }
 			new_off := p.small_alloc_chunk(new_cap)
 			mut t2 := &p.tables[table_id]
@@ -509,10 +541,11 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 		}
 		return
 	}
-	prev := tbl.entries.count()
-	tbl.entries.set(u32(atom), u32(sym))
-	if tbl.entries.count() != prev {
-		tbl.keys << atom
+	mut lov := &p.legacy_overflow[tbl.small_off]
+	prev := lov.entries.count()
+	lov.entries.set(u32(atom), u32(sym))
+	if lov.entries.count() != prev {
+		lov.keys << atom
 	}
 }
 
@@ -537,6 +570,14 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 			return
 		}
 		if n < small_table_max_cap {
+			if tbl.small_cap > 0 && off + int(tbl.small_cap) == p.arena_keys.len {
+				p.small_alloc_chunk(small_table_max_cap - int(tbl.small_cap))
+				p.arena_keys[off + n] = atom
+				p.arena_vals[off + n] = sym
+				tbl.small_cap = u16(small_table_max_cap)
+				tbl.small_len = u16(n + 1)
+				return
+			}
 			new_cap := if tbl.small_cap == 0 { 4 } else { small_table_max_cap }
 			new_off := p.small_alloc_chunk(new_cap)
 			mut t2 := &p.tables[table_id]
@@ -567,9 +608,10 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 		}
 		return
 	}
-	if tbl.entries.get(u32(atom)) == none {
-		tbl.keys << atom
-		tbl.entries.set(u32(atom), u32(sym))
+	mut lov := &p.legacy_overflow[tbl.small_off]
+	if lov.entries.get(u32(atom)) == none {
+		lov.keys << atom
+		lov.entries.set(u32(atom), u32(sym))
 	}
 }
 
@@ -585,7 +627,10 @@ pub fn (p &SymbolTablePool) len(table_id SymbolTableId) int {
 	if tbl.use_unmanaged_map {
 		return p.overflow[tbl.small_off].u_entries.count()
 	}
-	return tbl.entries.count()
+	if int(tbl.small_off) >= p.legacy_overflow.len {
+		return 0
+	}
+	return p.legacy_overflow[tbl.small_off].entries.count()
 }
 
 @[direct_array_access]
@@ -604,7 +649,10 @@ pub fn (p &SymbolTablePool) keys(table_id SymbolTableId) []mem.AtomId {
 	if tbl.use_unmanaged_map {
 		return p.overflow[tbl.small_off].u_keys
 	}
-	return tbl.keys
+	if int(tbl.small_off) >= p.legacy_overflow.len {
+		return unsafe { empty_atom_ids }
+	}
+	return p.legacy_overflow[tbl.small_off].keys
 }
 
 @[direct_array_access]
@@ -636,9 +684,13 @@ pub fn (p &SymbolTablePool) values(table_id SymbolTableId) []mem.SymbolId {
 		}
 		return out
 	}
-	mut out := []mem.SymbolId{cap: tbl.keys.len}
-	for k in tbl.keys {
-		if v := tbl.entries.get(u32(k)) {
+	if int(tbl.small_off) >= p.legacy_overflow.len {
+		return []mem.SymbolId{}
+	}
+	lov := &p.legacy_overflow[tbl.small_off]
+	mut out := []mem.SymbolId{cap: lov.keys.len}
+	for k in lov.keys {
+		if v := lov.entries.get(u32(k)) {
 			if v != u32(mem.nil_symbol_id) {
 				out << mem.SymbolId(v)
 			}
@@ -678,8 +730,12 @@ pub fn (p &SymbolTablePool) each_entry(table_id SymbolTableId, cb fn (mem.AtomId
 		}
 		return
 	}
-	for k in tbl.keys {
-		if v := tbl.entries.get(u32(k)) {
+	if int(tbl.small_off) >= p.legacy_overflow.len {
+		return
+	}
+	lov := &p.legacy_overflow[tbl.small_off]
+	for k in lov.keys {
+		if v := lov.entries.get(u32(k)) {
 			cb(k, mem.SymbolId(v))
 		}
 	}
@@ -738,16 +794,20 @@ pub fn (mut p SymbolTablePool) free_unmanaged() {
 
 pub fn (mut p SymbolTablePool) free() {
 	p.free_unmanaged()
-	for i in 1 .. p.tables.len {
-		if !p.tables[i].use_small && !p.tables[i].use_unmanaged_map {
-			p.tables[i].entries.free()
-			if p.tables[i].keys.cap > 0 {
-				unsafe {
-					p.tables[i].keys.free()
-				}
+	for i in 0 .. p.legacy_overflow.len {
+		p.legacy_overflow[i].entries.free()
+		if p.legacy_overflow[i].keys.cap > 0 {
+			unsafe {
+				p.legacy_overflow[i].keys.free()
 			}
 		}
 	}
+	if p.legacy_overflow.cap > 0 {
+		unsafe {
+			p.legacy_overflow.free()
+		}
+	}
+	p.legacy_overflow = []LegacySymbolTableOverflow{}
 	if p.tables.cap > 0 {
 		unsafe {
 			p.tables.free()

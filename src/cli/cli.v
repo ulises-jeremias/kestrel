@@ -543,13 +543,16 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					}
 				}
 			}
-			if !found_sf || (txt == '' && (pretty || lm.line_starts.len == 0)) {
+			if !found_sf
+				|| (txt == '' && (pretty || lm.line_starts.len == 0 || d.start > 0 || d.related.len > 0)) {
 				if cached_txt := txt_cache[d.file_name] {
 					txt = cached_txt
 					lm = lm_cache[d.file_name]
 				} else if read_txt := fsys.read_file(d.file_name) {
 					txt = read_txt
-					lm = diag.new_line_map(txt)
+					if !found_sf || lm.line_starts.len == 0 {
+						lm = diag.new_line_map(txt)
+					}
 					txt_cache[d.file_name] = txt
 					lm_cache[d.file_name] = lm
 				}

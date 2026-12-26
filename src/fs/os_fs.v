@@ -88,6 +88,88 @@ pub fn (f &OsFS) directory_exists(path string) bool {
 }
 
 pub fn (f &OsFS) read_file(path string) ?string {
+	$if linux && !freestanding && !syscalls {
+		if path.len == 0 {
+			return none
+		}
+		fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC, 0) }
+		if fd < 0 {
+			return none
+		}
+		mut st := C.stat{}
+		if unsafe { C.fstat(fd, &st) } != 0 {
+			unsafe {
+				C.close(fd)
+			}
+			return none
+		}
+		if (st.st_mode & os.s_ifmt) != os.s_ifreg {
+			unsafe {
+				C.close(fd)
+			}
+			return none
+		}
+		sz := int(st.st_size)
+		if sz <= 0 {
+			unsafe {
+				C.close(fd)
+			}
+			if path.starts_with('/proc/') || path.starts_with('/sys/') {
+				content := os.read_file(path) or { return none }
+				return decode_source_bytes(content)
+			}
+			return ''
+		}
+		mut buf := unsafe { malloc_noscan(sz + 1) }
+		if isnil(buf) {
+			unsafe {
+				C.close(fd)
+			}
+			return none
+		}
+		mut total := 0
+		for total < sz {
+			n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+			if n < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				unsafe {
+					C.close(fd)
+					free(buf)
+				}
+				return none
+			}
+			if n == 0 {
+				break
+			}
+			total += int(n)
+		}
+		unsafe {
+			C.close(fd)
+		}
+		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+			unsafe {
+				vmemmove(buf, buf + 3, total - 3)
+				buf[total - 3] = 0
+				return tos(buf, total - 3)
+			}
+		}
+		if total >= 2 && unsafe {
+			(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+		} {
+			raw := unsafe { tos(buf, total) }
+			decoded := decode_utf16_source_bytes(raw)
+			unsafe {
+				free(buf)
+			}
+			return decoded
+		}
+		unsafe {
+			buf[total] = 0
+			return tos(buf, total)
+		}
+	}
 	content := os.read_file(path) or { return none }
 	return decode_source_bytes(content)
 }

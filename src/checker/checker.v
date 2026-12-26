@@ -1256,6 +1256,9 @@ fn (c &Checker) should_check_js_file(sf &ast.SourceFileData) bool {
 
 fn next_code_line_after_directive(sf &ast.SourceFileData, end_pos i32) int {
 	text := sf.text
+	if text.len == 0 {
+		return sf.line_map.line_of_position(int(end_pos))
+	}
 	mut pos := int(end_pos)
 	for pos < text.len && text[pos] != `\n` {
 		pos++

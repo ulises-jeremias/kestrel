@@ -9,10 +9,13 @@ import time
 
 pub struct CheckerPoolOptions {
 pub mut:
-	mode                  CheckExecutionMode = .parallel
-	checker_count         int                = 4
-	has_explicit_checkers bool
-	cancel                &mem.CancelToken = unsafe { nil }
+	mode                      CheckExecutionMode = .parallel
+	checker_count             int                = 4
+	has_explicit_checkers     bool
+	cancel                    &mem.CancelToken = unsafe { nil }
+	leaf_release_allowed      []bool
+	release_flows_after_check bool
+	clear_leaf_text           bool
 }
 
 pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken) CheckerPoolOptions {
@@ -121,16 +124,25 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 				eff_w = 1
 			}
 		}
-		return run_fast_check(env, eff_w, pool_opts.cancel)
+		return run_fast_check_with_options(env, eff_w, pool_opts)
 	}
 	if pool_opts.mode == .single_threaded || pool_opts.checker_count <= 1 || env.files.len <= 1 {
-		return run_single_threaded_check(env, pool_opts.cancel)
+		return run_single_threaded_check_with_options(env, pool_opts)
 	}
-	return run_parallel_check(env, pool_opts.checker_count, pool_opts.cancel)
+	return run_parallel_check_with_options(env, pool_opts.checker_count, pool_opts)
 }
 
-fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResult {
+pub fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResult {
+	return run_single_threaded_check_with_options(env, CheckerPoolOptions{
+		mode:          .single_threaded
+		checker_count: 1
+		cancel:        unsafe { cancel }
+	})
+}
+
+fn run_single_threaded_check_with_options(env &ProgramEnv, pool_opts CheckerPoolOptions) CheckResult {
 	t0 := time.ticks()
+	cancel := pool_opts.cancel
 	mut empty_rels := [5]RelationCache{}
 	mut c := new_checker(env, unsafe { nil }, empty_rels, unsafe { nil }, .single_threaded,
 		false, 0, cancel)
@@ -144,9 +156,22 @@ fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResu
 		for d in diags {
 			all_diags << d
 		}
+		if i < pool_opts.leaf_release_allowed.len && pool_opts.leaf_release_allowed[i] {
+			release_checked_file_in_env(env, i, pool_opts.clear_leaf_text)
+		}
 		if (i & 31) == 31 {
 			if c.node_types.len > 32768 {
 				c.node_types.clear()
+			}
+		}
+	}
+	if pool_opts.release_flows_after_check {
+		for i in 0 .. env.files.len {
+			if i < pool_opts.leaf_release_allowed.len && pool_opts.leaf_release_allowed[i] {
+				continue
+			}
+			if is_flow_release_eligible(env, i) {
+				release_file_flows_in_env(env, i)
 			}
 		}
 	}
@@ -167,10 +192,10 @@ fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) CheckResu
 	}
 }
 
-fn run_parallel_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken) CheckResult {
+fn run_parallel_check_with_options(env &ProgramEnv, worker_count int, pool_opts CheckerPoolOptions) CheckResult {
 	eff_workers := if worker_count > env.files.len { env.files.len } else { worker_count }
 	if eff_workers <= 1 {
-		return run_single_threaded_check(env, cancel)
+		return run_single_threaded_check_with_options(env, pool_opts)
 	}
-	return run_fast_check(env, eff_workers, cancel)
+	return run_fast_check_with_options(env, eff_workers, pool_opts)
 }

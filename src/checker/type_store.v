@@ -30,7 +30,9 @@ mut:
 	dir_ptr        &voidptr = unsafe { nil }
 	dir_cap        int
 	old_dirs       []voidptr
+	pad0           [8]u64
 	len            u64
+	pad1           [7]u64
 }
 
 pub fn new_page_slab[T](shared bool) PageSlab[T] {
@@ -64,6 +66,19 @@ pub fn (s &PageSlab[T]) get(id u32) &T {
 	}
 	eff_p := if u64(p_idx) >= s.page_count { 0 } else { p_idx }
 	pg := unsafe { &SlabPage[T](s.dir_ptr[eff_p]) }
+	return unsafe { &pg.items[l_idx] }
+}
+
+@[direct_array_access; inline]
+pub fn (s &PageSlab[T]) get_unchecked(id u32) &T {
+	p_idx := int(id >> slab_page_shift)
+	l_idx := int(id & slab_page_mask)
+	if s.shared {
+		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
+		pg := unsafe { &SlabPage[T](dir[p_idx]) }
+		return unsafe { &pg.items[l_idx] }
+	}
+	pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
 	return unsafe { &pg.items[l_idx] }
 }
 
@@ -219,7 +234,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			room := slab_page_size - l_idx
 			chunk := if rem < room { rem } else { room }
 			pg := unsafe { &SlabPage[T](dir[p_idx]) }
-			if uint(chunk) * sizeof(T) <= 2048 {
+			if uint(chunk) * sizeof(T) <= 256 {
 				for i in 0 .. chunk {
 					unsafe {
 						pg.items[l_idx + i] = ptr[done + i]
@@ -278,7 +293,7 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		room := slab_page_size - l_idx
 		chunk := if rem < room { rem } else { room }
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
-		if uint(chunk) * sizeof(T) <= 2048 {
+		if uint(chunk) * sizeof(T) <= 256 {
 			for i in 0 .. chunk {
 				unsafe {
 					pg.items[l_idx + i] = ptr[done + i]
@@ -330,7 +345,7 @@ pub fn (s &PageSlab[T]) count() u32 {
 @[direct_array_access; inline]
 pub fn (s &PageSlab[T]) view_ptr(start u32, len u32) &T {
 	nil_ptr := unsafe { &T(nil) }
-	if len == 0 {
+	if len == 0 || start == 0 {
 		return nil_ptr
 	}
 	first_p := int(start >> slab_page_shift)
@@ -338,9 +353,8 @@ pub fn (s &PageSlab[T]) view_ptr(start u32, len u32) &T {
 	if first_p != last_p {
 		return nil_ptr
 	}
-	cnt := if s.shared { stdatomic.load_u64(&s.len) } else { s.len }
 	p_cnt := int(if s.shared { stdatomic.load_u64(&s.page_count) } else { s.page_count })
-	if first_p >= p_cnt || u64(start + len) > cnt {
+	if first_p >= p_cnt {
 		return nil_ptr
 	}
 	dir := if s.shared {
@@ -423,55 +437,40 @@ fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	if isnil(c.slots) || key <= 1 {
 		return none
 	}
-	base := fast_mix64(key) & c.mask
-	if base + 3 <= c.mask {
-		s_ptr := unsafe { &c.slots[base * 2] }
-		k0 := stdatomic.load_u64(s_ptr)
-		if k0 == key {
-			v := stdatomic.load_u64(unsafe { s_ptr + 1 })
-			if (v & (u64(1) << 32)) != 0 {
-				return u32(v)
-			}
-		} else if k0 == 0 {
-			return none
+	base := (fast_mix64(key) & c.mask) & ~u64(3)
+	s_ptr := unsafe { &c.slots[base * 2] }
+	k0 := stdatomic.load_u64(s_ptr)
+	if k0 == key {
+		v := stdatomic.load_u64(unsafe { s_ptr + 1 })
+		if (v & (u64(1) << 32)) != 0 {
+			return u32(v)
 		}
-		k1 := stdatomic.load_u64(unsafe { s_ptr + 2 })
-		if k1 == key {
-			v := stdatomic.load_u64(unsafe { s_ptr + 3 })
-			if (v & (u64(1) << 32)) != 0 {
-				return u32(v)
-			}
-		} else if k1 == 0 {
-			return none
-		}
-		k2 := stdatomic.load_u64(unsafe { s_ptr + 4 })
-		if k2 == key {
-			v := stdatomic.load_u64(unsafe { s_ptr + 5 })
-			if (v & (u64(1) << 32)) != 0 {
-				return u32(v)
-			}
-		} else if k2 == 0 {
-			return none
-		}
-		k3 := stdatomic.load_u64(unsafe { s_ptr + 6 })
-		if k3 == key {
-			v := stdatomic.load_u64(unsafe { s_ptr + 7 })
-			if (v & (u64(1) << 32)) != 0 {
-				return u32(v)
-			}
-		}
+	} else if k0 == 0 {
 		return none
 	}
-	for p in 0 .. 4 {
-		idx := (base + u64(p)) & c.mask
-		k := stdatomic.load_u64(unsafe { &c.slots[idx * 2] })
-		if k == key {
-			v := stdatomic.load_u64(unsafe { &c.slots[idx * 2 + 1] })
-			if (v & (u64(1) << 32)) != 0 {
-				return u32(v)
-			}
-		} else if k == 0 {
-			return none
+	k1 := stdatomic.load_u64(unsafe { s_ptr + 2 })
+	if k1 == key {
+		v := stdatomic.load_u64(unsafe { s_ptr + 3 })
+		if (v & (u64(1) << 32)) != 0 {
+			return u32(v)
+		}
+	} else if k1 == 0 {
+		return none
+	}
+	k2 := stdatomic.load_u64(unsafe { s_ptr + 4 })
+	if k2 == key {
+		v := stdatomic.load_u64(unsafe { s_ptr + 5 })
+		if (v & (u64(1) << 32)) != 0 {
+			return u32(v)
+		}
+	} else if k2 == 0 {
+		return none
+	}
+	k3 := stdatomic.load_u64(unsafe { s_ptr + 6 })
+	if k3 == key {
+		v := stdatomic.load_u64(unsafe { s_ptr + 7 })
+		if (v & (u64(1) << 32)) != 0 {
+			return u32(v)
 		}
 	}
 	return none
@@ -482,26 +481,28 @@ fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	if isnil(c.slots) || key <= 1 {
 		return val
 	}
-	base := fast_mix64(key) & c.mask
+	base := (fast_mix64(key) & c.mask) & ~u64(3)
+	s_ptr := unsafe { &c.slots[base * 2] }
 	for p in 0 .. 4 {
-		idx := (base + u64(p)) & c.mask
-		k := stdatomic.load_u64(unsafe { &c.slots[idx * 2] })
+		k_ptr := unsafe { s_ptr + p * 2 }
+		v_ptr := unsafe { k_ptr + 1 }
+		k := stdatomic.load_u64(k_ptr)
 		if k == key {
-			v := stdatomic.load_u64(unsafe { &c.slots[idx * 2 + 1] })
+			v := stdatomic.load_u64(v_ptr)
 			if (v & (u64(1) << 32)) != 0 {
 				return u32(v)
 			}
 			return val
 		}
 		if k == 0 {
-			if stdatomic.compare_and_swap_u64(unsafe { &c.slots[idx * 2] }, 0, 1) {
-				stdatomic.store_u64(unsafe { &c.slots[idx * 2 + 1] }, (u64(1) << 32) | u64(val))
-				stdatomic.store_u64(unsafe { &c.slots[idx * 2] }, key)
+			if stdatomic.compare_and_swap_u64(k_ptr, 0, 1) {
+				stdatomic.store_u64(v_ptr, (u64(1) << 32) | u64(val))
+				stdatomic.store_u64(k_ptr, key)
 				return val
 			}
-			k2 := stdatomic.load_u64(unsafe { &c.slots[idx * 2] })
+			k2 := stdatomic.load_u64(k_ptr)
 			if k2 == key {
-				v := stdatomic.load_u64(unsafe { &c.slots[idx * 2 + 1] })
+				v := stdatomic.load_u64(v_ptr)
 				if (v & (u64(1) << 32)) != 0 {
 					return u32(v)
 				}
@@ -744,7 +745,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
 			64
 		} else if is_med {
-			128
+			512
 		} else {
 			512
 		})
@@ -765,7 +766,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_members_set = mem.new_shared_handle_set(if is_small {
 			64
 		} else if is_med {
-			128
+			512
 		} else {
 			512
 		})
@@ -779,7 +780,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(if is_small {
 			16384
 		} else if is_med {
-			65536
+			131072
 		} else {
 			524288
 		})
@@ -793,7 +794,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_intersection_set = mem.new_shared_handle_set(if is_small {
 			16
 		} else if is_med {
-			32
+			128
 		} else {
 			128
 		})
@@ -1339,7 +1340,7 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 		pm_mask := u32(packed >> 32)
 		if pm_mask != 0 {
 			pm_start := u32(packed)
-			buf := st.prop_map_bufs.get(pm_start).ptr
+			buf := st.prop_map_bufs.get_unchecked(pm_start).ptr
 			cap := pm_mask + 1
 			entries := unsafe { &u32(buf + int(cap + 16)) }
 			h := mem.hash_u64(u64(atom))
@@ -1355,7 +1356,7 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 					bit := mbits.trailing_zeros_16(eq_mask)
 					idx := (pos + u32(bit)) & pm_mask
 					entry := unsafe { entries[idx] }
-					prop := *st.props.get(entry)
+					prop := *st.props.get_unchecked(entry)
 					if prop.name_atom == atom {
 						return prop
 					}
@@ -1382,7 +1383,7 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 		pm_mask := u32(packed >> 32)
 		if pm_mask != 0 {
 			pm_start := u32(packed)
-			buf := st.prop_map_bufs.get(pm_start).ptr
+			buf := st.prop_map_bufs.get_unchecked(pm_start).ptr
 			cap := pm_mask + 1
 			entries := unsafe { &u32(buf + int(cap + 16)) }
 			h := mem.hash_u64(u64(atom))
@@ -1398,7 +1399,7 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 					bit := mbits.trailing_zeros_16(eq_mask)
 					idx := (pos + u32(bit)) & pm_mask
 					entry := unsafe { entries[idx] }
-					if st.props.get(entry).name_atom == atom {
+					if st.props.get_unchecked(entry).name_atom == atom {
 						return int(entry - rm.props_start)
 					}
 					eq_mask &= eq_mask - 1
@@ -3414,6 +3415,15 @@ fn eq_union_cb(raw voidptr, id u32) bool {
 	if et.kind != .union || et.scalar1 != u32(ctx.items.len) || et.type0 != ctx.origin {
 		return false
 	}
+	v := ctx.st.type_lists.view_ptr(et.scalar0, et.scalar1)
+	if !isnil(v) {
+		for i in 0 .. ctx.items.len {
+			if unsafe { v[i] } != u32(ctx.items[i]) {
+				return false
+			}
+		}
+		return true
+	}
 	for i in 0 .. ctx.items.len {
 		if ctx.st.type_list_at(et.scalar0 + u32(i)) != ctx.items[i] {
 			return false
@@ -3475,6 +3485,15 @@ fn eq_intersection_cb(raw voidptr, id u32) bool {
 	et := ctx.st.get(mem.TypeId(id))
 	if et.kind != .intersection || et.scalar1 != u32(ctx.items.len) {
 		return false
+	}
+	v := ctx.st.type_lists.view_ptr(et.scalar0, et.scalar1)
+	if !isnil(v) {
+		for i in 0 .. ctx.items.len {
+			if unsafe { v[i] } != u32(ctx.items[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	for i in 0 .. ctx.items.len {
 		if ctx.st.type_list_at(et.scalar0 + u32(i)) != ctx.items[i] {
@@ -3930,6 +3949,18 @@ fn eq_type_ref_cb(raw voidptr, id u32) bool {
 	et := ctx.st.get(mem.TypeId(id))
 	if et.kind != .type_reference || et.type0 != ctx.origin || et.scalar1 != u32(ctx.items.len) {
 		return false
+	}
+	if et.scalar1 == 1 {
+		return ctx.st.type_list_at(et.scalar0) == ctx.items[0]
+	}
+	v := ctx.st.type_lists.view_ptr(et.scalar0, et.scalar1)
+	if !isnil(v) {
+		for i in 0 .. ctx.items.len {
+			if unsafe { v[i] } != u32(ctx.items[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	for i in 0 .. ctx.items.len {
 		if ctx.st.type_list_at(et.scalar0 + u32(i)) != ctx.items[i] {

@@ -22,7 +22,7 @@ fn run_check_with_options(inputs []TestFileInput, opts tsmod.CompilerOptions) Ch
 		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
 			file_name: inp.name
 			path:      inp.name
-		}, inp.text, sk, atoms, unsafe { nil })
+		}, inp.text.clone(), sk, atoms, unsafe { nil })
 		unsafe {
 			*sf_ptr = sf
 		}
@@ -817,4 +817,193 @@ export const jo_err: JsonObject = fd;
 	assert st.prop_at(rm.props_start + 23).name_atom == atoms.intern('p23')
 	st.free()
 	atoms.free()
+}
+
+fn build_wave29_test_env(inputs []TestFileInput, opts tsmod.CompilerOptions) (&mem.AtomTable, []&ast.SourceFileData, []&binder.BoundFile, &ProgramEnv) {
+	atoms := mem.new_atom_table()
+	mut sfs := []&ast.SourceFileData{cap: inputs.len}
+	mut bfs := []&binder.BoundFile{cap: inputs.len}
+	mut name_to_fid := map[string]mem.FileId{}
+	for i, inp in inputs {
+		sk := ast.script_kind_from_file_name(inp.name)
+		mut sf_ptr := &ast.SourceFileData{}
+		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: inp.name
+			path:      inp.name
+		}, inp.text.clone(), sk, atoms, unsafe { nil })
+		unsafe {
+			*sf_ptr = sf
+		}
+		fid := mem.FileId(i + 1)
+		sf_ptr.file_id = fid
+		bf := binder.bind_source_file(sf_ptr, opts)
+		mut bf_ptr := &binder.BoundFile{}
+		unsafe {
+			*bf_ptr = bf
+		}
+		sfs << sf_ptr
+		bfs << bf_ptr
+		name_to_fid[inp.name] = fid
+	}
+	mut resolved_imports := map[u64]mem.FileId{}
+	for sf in sfs {
+		for imp in sf.imports {
+			spec := if sf.kind(imp) == .string_literal {
+				sf.tree.literal_text(imp)
+			} else {
+				ms := sf.tree.get_node_field_row(imp, &ast.slot_module_specifier)
+				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+			}
+			if spec.starts_with('./') {
+				target_name := spec[2..] + '.ts'
+				if tfid := name_to_fid[target_name] {
+					key := (u64(sf.file_id) << 32) | u64(imp)
+					resolved_imports[key] = tfid
+				}
+			}
+		}
+	}
+	env := build_program_env(sfs, bfs, opts, resolved_imports)
+	return atoms, sfs, bfs, env
+}
+
+fn test_wave29_leaf_flow_release_and_fast_cache() {
+	// Build a large leaf file (>131072 bytes) to exercise FilePartTracker.steal_part + in_flight
+	mut big_lines := []string{cap: 4200}
+	big_lines << 'import { g } from "./mid";'
+	for i in 0 .. 4100 {
+		big_lines << 'export const v_${i}: string = g(${i});'
+	}
+	big_lines << 'export const big_bad: number = g("bad");'
+	big_text := big_lines.join('\n')
+	assert big_text.len >= 131072
+
+	inputs := [
+		TestFileInput{
+			name: 'dep.ts'
+			text: '
+export function f(x: string | number): string {
+	if (typeof x === "string") {
+		return x;
+	}
+	return String(x);
+}
+'
+		},
+		TestFileInput{
+			name: 'mid.ts'
+			text: '
+import { f } from "./dep";
+export function g(v: string | number) {
+	return f(v);
+}
+'
+		},
+		TestFileInput{
+			name: 'leaf_big.ts'
+			text: big_text
+		},
+		TestFileInput{
+			name: 'leaf_err.ts'
+			text: '
+import { g } from "./mid";
+// @ts-expect-error intentional type mismatch
+const ok_suppressed: number = g("str");
+export const real_err: number = g(1);
+void ok_suppressed;
+'
+		},
+	]
+	mut opts := default_strict_opts()
+	opts.fast = .ts_true
+	opts.checkers = 4
+
+	a0, sfs0, bfs0, mut env0 := build_wave29_test_env(inputs, opts)
+	base_res := check_program_with_env(env0, CheckerPoolOptions{
+		mode:          .fast
+		checker_count: 4
+	})
+	assert base_res.diagnostics.len == 2, 'expected 2 baseline diagnostics, got ${base_res.diagnostics}'
+
+	// Verify fast check with leaf_release_allowed + release_flows_after_check + clear_leaf_text
+	a1, sfs1, bfs1, mut env1 := build_wave29_test_env(inputs, opts)
+	rel_res := check_program_with_env(env1, CheckerPoolOptions{
+		mode:                      .fast
+		checker_count:             4
+		leaf_release_allowed:      [false, false, true, true]
+		release_flows_after_check: true
+		clear_leaf_text:           true
+	})
+	assert rel_res.diagnostics.len == base_res.diagnostics.len
+	for i in 0 .. base_res.diagnostics.len {
+		assert rel_res.diagnostics[i].code == base_res.diagnostics[i].code
+		assert rel_res.diagnostics[i].file_name == base_res.diagnostics[i].file_name
+		assert rel_res.diagnostics[i].message == base_res.diagnostics[i].message
+	}
+	assert sfs1[2].tree_freed && sfs1[2].text.len == 0
+	assert sfs1[3].tree_freed && sfs1[3].text.len == 0
+	assert bfs1[0].flows.nodes.len == 0 && bfs1[1].flows.nodes.len == 0
+	assert rel_res.stats.symbols == base_res.stats.symbols
+	assert rel_res.stats.identifiers == base_res.stats.identifiers
+	assert next_code_line_after_directive(sfs1[3], 10) >= 0
+
+	// Verify single_threaded mode with leaf_release_allowed + release_flows_after_check
+	a2, sfs2, bfs2, mut env2 := build_wave29_test_env(inputs, opts)
+	st_res := check_program_with_env(env2, CheckerPoolOptions{
+		mode:                      .single_threaded
+		checker_count:             1
+		leaf_release_allowed:      [false, false, true, true]
+		release_flows_after_check: true
+		clear_leaf_text:           true
+	})
+	assert st_res.diagnostics.len == base_res.diagnostics.len
+	assert sfs2[2].tree_freed && sfs2[2].text.len == 0
+	assert bfs2[0].flows.nodes.len == 0 && bfs2[1].flows.nodes.len == 0
+
+	for i in 0 .. bfs0.len {
+		bfs0[i].free()
+		sfs0[i].free()
+		bfs1[i].free()
+		sfs1[i].free()
+		bfs2[i].free()
+		sfs2[i].free()
+	}
+	env0.free()
+	env1.free()
+	env2.free()
+	a0.free()
+	a1.free()
+	a2.free()
+
+	// FastSharedPairCache 4-way cache-line aligned insert_or_get / get + PageSlab page-crossings
+	mut fcache := new_fast_shared_pair_cache(256)
+	for k in u64(2) .. u64(100) {
+		val := u32(k * 7 + 3)
+		assert fcache.insert_or_get(k, val) == val
+	}
+	for k in u64(2) .. u64(100) {
+		if got := fcache.get(k) {
+			assert got == u32(k * 7 + 3)
+		}
+	}
+	fcache.free()
+	unsafe {
+		free(fcache)
+	}
+
+	mut slab := new_page_slab[u32](true)
+	mut vals := []u32{len: 1050}
+	for i in 0 .. 1050 {
+		vals[i] = u32(i + 11)
+	}
+	s0, l0 := slab.alloc_slice(vals)
+	assert s0 == 1 && l0 == 1050
+	assert *slab.get_unchecked(s0) == 11
+	assert *slab.get_unchecked(s0 + 1049) == 1060
+	// Across page boundary: view_ptr returns nil; single-page slice returns non-nil
+	assert isnil(slab.view_ptr(s0, l0))
+	s1, l1 := slab.alloc_slice(vals[0..10])
+	vp := slab.view_ptr(s1, l1)
+	assert !isnil(vp) && unsafe { vp[9] } == 20
+	slab.free()
 }

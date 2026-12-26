@@ -3219,11 +3219,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		for si in 0 .. sm.indices_len {
 			s_ix := c.store.index_at(sm.indices_start + si)
 			s_kt := c.store.get(s_ix.key_type)
-			if s_kt.flags == t_kt.flags
-				|| ((s_kt.flags & tf_string) != 0 && (t_kt.flags & tf_number) != 0)
-				|| (t_kt.kind == .template_literal
-					&& ((s_kt.flags & tf_string) != 0
-						|| (s_kt.kind == .template_literal && c.is_type_assignable_to(t_ix.key_type, s_ix.key_type)))) {
+			if c.index_key_covers(s_ix.key_type, s_kt, t_ix.key_type, t_kt) {
 				matched = true
 				if c.relate_types(s_ix.value_type, t_ix.value_type, mut state) == .false_ {
 					return .false_
@@ -3250,7 +3246,9 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				sp := c.store.prop_at(sm.props_start + si)
 				if is_sym_key {
 					pname := c.atom_text(sp.name_atom)
-					if !pname.starts_with('__@') && !pname.starts_with('[Symbol.') {
+					if pname.len < 4
+						|| !((pname[0] == `_` && pname.starts_with('__@'))
+							|| (pname[0] == `[` && pname.starts_with('[Symbol.'))) {
 						continue
 					}
 				} else if is_pattern_key {
@@ -3896,4 +3894,49 @@ fn (c &Checker) get_param_type_at(params []SignatureParam, idx int, has_rest boo
 		return c.get_element_type_of_array_type(last.param_type)
 	}
 	return mem.nil_type_id
+}
+
+fn (mut c Checker) index_key_covers(s_key mem.TypeId, s_kt TypeData, t_key mem.TypeId, t_kt TypeData) bool {
+	if s_key == t_key {
+		return true
+	}
+	if t_kt.kind == .union {
+		for ui in 0 .. t_kt.scalar1 {
+			um := c.store.type_list_at(t_kt.scalar0 + ui)
+			if !c.index_key_covers(s_key, s_kt, um, c.store.get(um)) {
+				return false
+			}
+		}
+		return t_kt.scalar1 > 0
+	}
+	if s_kt.kind == .union {
+		for ui in 0 .. s_kt.scalar1 {
+			um := c.store.type_list_at(s_kt.scalar0 + ui)
+			if c.index_key_covers(um, c.store.get(um), t_key, t_kt) {
+				return true
+			}
+		}
+		return false
+	}
+	if (s_kt.flags & tf_string) != 0
+		&& ((t_kt.flags & (tf_string | tf_number | tf_string_literal | tf_number_literal | tf_enum | tf_enum_literal)) != 0
+			|| t_kt.kind == .template_literal) {
+		return true
+	}
+	if (s_kt.flags & tf_number) != 0
+		&& (t_kt.flags & (tf_number | tf_number_literal)) != 0 {
+		return true
+	}
+	if (s_kt.flags & tf_es_symbol) != 0
+		&& (t_kt.flags & (tf_es_symbol | tf_unique_es_symbol)) != 0 {
+		return true
+	}
+	if s_kt.kind == .template_literal
+		&& (t_kt.kind == .template_literal || (t_kt.flags & tf_string_literal) != 0) {
+		return c.is_type_assignable_to(t_key, s_key)
+	}
+	if (t_kt.flags & (tf_string_literal | tf_enum_literal | tf_unique_es_symbol)) != 0 {
+		return c.is_type_assignable_to(t_key, s_key)
+	}
+	return false
 }

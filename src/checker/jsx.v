@@ -333,37 +333,54 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
 			mut inf_ctx := c.acquire_inference_context(tp_list)
 			c.infer_types(mut inf_ctx, provided_obj, raw_props_type, false, 0)
-			inferred1 := c.get_inferred_types(mut inf_ctx)
+			mut inf1_buf := [8]mem.TypeId{}
+			mut inferred1 := if tp_list.len <= 8 {
+				ptr_view(unsafe { &inf1_buf[0] }, tp_list.len)
+			} else {
+				[]mem.TypeId{len: tp_list.len}
+			}
+			c.fill_inferred_types_into(mut inf_ctx, mut inferred1)
 			mut spec_props_type := props_type
 			mut has_uninferred := false
-			if attr_res.skipped_attrs.len > 0 && tp_list.len > 0 {
-				mut spec_vals := []mem.TypeId{len: tp_list.len}
-				for ti in 0 .. tp_list.len {
-					inf_e := inf_ctx.inferences[ti]
-					if inf_e.candidates.len == 0 && inf_e.contra_candidates.len == 0
-						&& inf_e.fallback_candidates.len == 0
-						&& !c.jsx_tp_in_skipped_attr_params(attrs_node, attr_res.skipped_attrs,
-							raw_props_type, tp_list[ti]) {
-						spec_vals[ti] = tp_list[ti]
-						has_uninferred = true
+			if attr_res.skipped_attrs.len > 0 && tp_list.len > 0 && tp_list.len <= 64 {
+				in_param_mask, in_non_param_mask := c.jsx_classify_skipped_attrs(attrs_node,
+					attr_res.skipped_attrs, raw_props_type, tp_list)
+				if in_non_param_mask != 0 {
+					mut spec_buf := [8]mem.TypeId{}
+					mut spec_vals := if tp_list.len <= 8 {
+						ptr_view(unsafe { &spec_buf[0] }, tp_list.len)
 					} else {
-						spec_vals[ti] = inferred1[ti]
+						[]mem.TypeId{len: tp_list.len}
 					}
-				}
-				if has_uninferred {
-					spec_mapper := c.store.create_type_mapper(tp_list, spec_vals)
-					spec_sig := c.instantiate_signature(sfc_sig_id, spec_mapper)
-					spec_isig := c.store.get_sig(spec_sig)
-					spec_props_type = if sfc_is_ctor {
-						c.instantiate_type(raw_props_type, spec_mapper)
-					} else if spec_isig.params_len > 0 {
-						c.get_sig_param_type_raw(spec_sig, 0)
-					} else {
-						c.instantiate_type(raw_props_type, spec_mapper)
+					for ti in 0 .. tp_list.len {
+						inf_e := inf_ctx.inferences[ti]
+						bit := u64(1) << ti
+						if inf_e.candidates.len == 0 && inf_e.contra_candidates.len == 0
+							&& inf_e.fallback_candidates.len == 0
+							&& (in_param_mask & bit) == 0 && (in_non_param_mask & bit) != 0 {
+							spec_vals[ti] = tp_list[ti]
+							has_uninferred = true
+						} else {
+							spec_vals[ti] = inferred1[ti]
+						}
 					}
-				}
-				unsafe {
-					spec_vals.free()
+					if has_uninferred {
+						spec_mapper := c.store.create_type_mapper(tp_list, spec_vals)
+						spec_sig := c.instantiate_signature(sfc_sig_id, spec_mapper)
+						spec_isig := c.store.get_sig(spec_sig)
+						spec_props_type = if sfc_is_ctor {
+							c.instantiate_type(raw_props_type, spec_mapper)
+						} else if spec_isig.params_len > 0 {
+							c.get_sig_param_type_raw(spec_sig, 0)
+						} else {
+							c.instantiate_type(raw_props_type, spec_mapper)
+						}
+					}
+					if tp_list.len > 8 {
+						unsafe {
+							spec_vals.free()
+						}
+					}
 				}
 			}
 			c.release_inference_context(mut inf_ctx)
@@ -398,7 +415,13 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 						mut inf_ctx_mid := c.acquire_inference_context(tp_list)
 						c.infer_types(mut inf_ctx_mid, provided_obj, raw_props_type, false,
 							0)
-						inferred_mid := c.get_inferred_types(mut inf_ctx_mid)
+						mut mid_buf := [8]mem.TypeId{}
+						mut inferred_mid := if tp_list.len <= 8 {
+							ptr_view(unsafe { &mid_buf[0] }, tp_list.len)
+						} else {
+							[]mem.TypeId{len: tp_list.len}
+						}
+						c.fill_inferred_types_into(mut inf_ctx_mid, mut inferred_mid)
 						c.release_inference_context(mut inf_ctx_mid)
 						mapper = c.store.create_type_mapper(tp_list, inferred_mid)
 						inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
@@ -410,8 +433,10 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 						} else {
 							c.instantiate_type(raw_props_type, mapper)
 						}
-						unsafe {
-							inferred_mid.free()
+						if tp_list.len > 8 {
+							unsafe {
+								inferred_mid.free()
+							}
 						}
 						if has_uninferred {
 							c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
@@ -439,7 +464,13 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 						empty_view[IndexInfo](), obj_flags)
 					mut inf_ctx2 := c.acquire_inference_context(tp_list)
 					c.infer_types(mut inf_ctx2, provided_obj, raw_props_type, false, 0)
-					inferred2 := c.get_inferred_types(mut inf_ctx2)
+					mut inf2_buf := [8]mem.TypeId{}
+					mut inferred2 := if tp_list.len <= 8 {
+						ptr_view(unsafe { &inf2_buf[0] }, tp_list.len)
+					} else {
+						[]mem.TypeId{len: tp_list.len}
+					}
+					c.fill_inferred_types_into(mut inf_ctx2, mut inferred2)
 					c.release_inference_context(mut inf_ctx2)
 					mut changed := inferred2.len != inferred1.len
 					if !changed {
@@ -462,13 +493,17 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 							c.instantiate_type(raw_props_type, mapper)
 						}
 					}
-					unsafe {
-						inferred2.free()
+					if tp_list.len > 8 {
+						unsafe {
+							inferred2.free()
+						}
 					}
 				}
 			}
-			unsafe {
-				inferred1.free()
+			if tp_list.len > 8 {
+				unsafe {
+					inferred1.free()
+				}
 			}
 			isig_ret := c.get_sig_ret_type(inst_sig)
 			if !sfc_is_ctor && isig_ret != mem.nil_type_id && result_type == c.store.any_type {
@@ -739,10 +774,12 @@ fn (c &Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth int) 
 	return false
 }
 
-fn (mut c Checker) jsx_tp_in_skipped_attr_params(attrs_node mem.NodeId, skipped_attrs []int, raw_props_type mem.TypeId, tp mem.TypeId) bool {
-	if attrs_node == mem.nil_node_id || raw_props_type == mem.nil_type_id || tp == mem.nil_type_id {
-		return false
+fn (mut c Checker) jsx_classify_skipped_attrs(attrs_node mem.NodeId, skipped_attrs []int, raw_props_type mem.TypeId, tp_list []mem.TypeId) (u64, u64) {
+	if attrs_node == mem.nil_node_id || raw_props_type == mem.nil_type_id || tp_list.len == 0 {
+		return 0, 0
 	}
+	mut in_param := u64(0)
+	mut in_non_param := u64(0)
 	props_list_id := c.sf.tree.properties_of(attrs_node)
 	for pi in skipped_attrs {
 		attr := c.sf.tree.list_at(props_list_id, pi)
@@ -761,18 +798,64 @@ fn (mut c Checker) jsx_tp_in_skipped_attr_params(attrs_node mem.NodeId, skipped_
 		if ctx_ty == mem.nil_type_id {
 			continue
 		}
+		cd := c.store.get(ctx_ty)
+		if (cd.flags & tf_object) != 0 && (cd.object_flags & of_single_signature_type) != 0 {
+			sid := mem.SignatureId(cd.scalar0)
+			if sid != mem.nil_signature_id {
+				s := c.store.get_sig(sid)
+				for si in 0 .. s.params_len {
+					pty := c.get_sig_param_type_raw(sid, si)
+					if pty != mem.nil_type_id {
+						for ti, tp in tp_list {
+							if c.jsx_type_mentions_param(pty, tp, 0) {
+								in_param |= u64(1) << ti
+							}
+						}
+					}
+				}
+				rty := c.get_sig_ret_type(sid)
+				if rty != mem.nil_type_id {
+					for ti, tp in tp_list {
+						if c.jsx_type_mentions_param(rty, tp, 0) {
+							in_non_param |= u64(1) << ti
+						}
+					}
+				}
+			}
+			continue
+		}
 		sigs := c.get_call_signatures_of_type(ctx_ty)
-		for sid in sigs {
-			s := c.store.get_sig(sid)
-			for si in 0 .. s.params_len {
-				pty := c.get_sig_param_type_raw(sid, si)
-				if pty != mem.nil_type_id && c.jsx_type_mentions_param(pty, tp, 0) {
-					return true
+		if sigs.len > 0 {
+			for sid in sigs {
+				s := c.store.get_sig(sid)
+				for si in 0 .. s.params_len {
+					pty := c.get_sig_param_type_raw(sid, si)
+					if pty != mem.nil_type_id {
+						for ti, tp in tp_list {
+							if c.jsx_type_mentions_param(pty, tp, 0) {
+								in_param |= u64(1) << ti
+							}
+						}
+					}
+				}
+				rty := c.get_sig_ret_type(sid)
+				if rty != mem.nil_type_id {
+					for ti, tp in tp_list {
+						if c.jsx_type_mentions_param(rty, tp, 0) {
+							in_non_param |= u64(1) << ti
+						}
+					}
+				}
+			}
+		} else {
+			for ti, tp in tp_list {
+				if c.jsx_type_mentions_param(ctx_ty, tp, 0) {
+					in_non_param |= u64(1) << ti
 				}
 			}
 		}
 	}
-	return false
+	return in_param, in_non_param
 }
 
 fn (mut c Checker) check_jsx_skipped_attributes(attrs_node mem.NodeId, expected_props mem.TypeId, mut res JsxAttrCheckResult) {
