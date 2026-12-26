@@ -325,28 +325,6 @@ fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, dep
 				return csid != mem.nil_signature_id && !c.store.get_sig(csid).is_no_free_tv()
 					&& c.sig_has_ctx_tp(mut ctx, csid, depth)
 			}
-			if d.kind == .object && (d.object_flags & of_instantiated) != 0
-				&& d.type0 != mem.nil_type_id && d.scalar0 != 0 && d.scalar1 == 0
-				&& c.store.get_members(ty) == none {
-				if base_rm := c.store.get_members(d.type0) {
-					m1 := MapperId(d.scalar0)
-					for i in 0 .. base_rm.props_len {
-						if c.ctx_has_tp_under_mapper(mut ctx, c.store.prop_at(base_rm.props_start + i).prop_type,
-							m1, depth + 1) {
-							return true
-						}
-					}
-					for i in 0 .. base_rm.indices_len {
-						if c.ctx_has_tp_under_mapper(mut ctx, c.store.index_at(base_rm.indices_start + i).value_type,
-							m1, depth + 1) {
-							return true
-						}
-					}
-					if base_rm.call_sigs_len == 0 && base_rm.ctor_sigs_len == 0 {
-						return false
-					}
-				}
-			}
 			if !c.object_could_contain_type_vars(ty) {
 				return false
 			}
@@ -1710,11 +1688,23 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			return
 		}
 		mut any_tp := tm.call_sigs_len > 0 || tm.ctor_sigs_len > 0
-		if !any_tp {
-			for ti in 0 .. tm.props_len {
-				if c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
-					any_tp = true
-					break
+		mut prop_tp_mask := u32(0)
+		mut has_prop_tp_mask := false
+		if !any_tp && tm.props_len > 0 {
+			if tm.props_len <= 32 {
+				has_prop_tp_mask = true
+				for ti in 0 .. tm.props_len {
+					if c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
+						any_tp = true
+						prop_tp_mask |= u32(1) << ti
+					}
+				}
+			} else {
+				for ti in 0 .. tm.props_len {
+					if c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
+						any_tp = true
+						break
+					}
 				}
 			}
 		}
@@ -1728,54 +1718,6 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 		if !any_tp {
 			return
-		}
-		if tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0
-			&& tm.props_len > 0 && tm.props_len <= 16 && c.store.get_members(source) == none
-			&& (sd.kind in [.interface, .type_reference]
-				|| (sd.kind == .object && (sd.object_flags & of_instantiated) != 0)) {
-			mut lazy_ok := true
-			mut s_props := [16]PropertyInfo{}
-			mut s_has := [16]bool{}
-			for ti in 0 .. int(tm.props_len) {
-				tp := c.store.prop_at(tm.props_start + u32(ti))
-				lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
-				if lres.status == .fallback {
-					lazy_ok = false
-					break
-				}
-				if lres.status == .found {
-					s_props[ti] = c.instantiate_this_in_prop(source, lres.prop)
-					s_has[ti] = true
-				}
-			}
-			if lazy_ok {
-				for ti in 0 .. int(tm.props_len) {
-					if !s_has[ti] {
-						continue
-					}
-					tp := c.store.prop_at(tm.props_start + u32(ti))
-					if (c.store.flags(tp.prop_type) & tf_unit) != 0 {
-						sp := s_props[ti]
-						if (c.store.flags(sp.prop_type) & tf_unit) != 0
-							&& sp.prop_type != tp.prop_type
-							&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
-							return
-						}
-					}
-				}
-				for ti in 0 .. int(tm.props_len) {
-					if !s_has[ti] {
-						continue
-					}
-					tp := c.store.prop_at(tm.props_start + u32(ti))
-					if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
-						continue
-					}
-					c.infer_types(mut ctx, s_props[ti].prop_type, tp.prop_type, contravariant,
-						depth + 1)
-				}
-				return
-			}
 		}
 		sm := c.resolve_structured_type_members(source)
 
@@ -1793,10 +1735,14 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 
 		for ti in 0 .. tm.props_len {
-			tp := c.store.prop_at(tm.props_start + ti)
-			if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
+			if has_prop_tp_mask {
+				if (prop_tp_mask & (u32(1) << ti)) == 0 {
+					continue
+				}
+			} else if !c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
 				continue
 			}
+			tp := c.store.prop_at(tm.props_start + ti)
 			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
 				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
 			}
@@ -2110,37 +2056,71 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	mut eff_tsig := *tsig
 	used_s_ctx := ssig.type_params_len > 0 && tsig.type_params_len == 0
 	if tsig.type_params_len > 0 && ssig.type_params_len == 0 {
-		t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
-		mut t_vals := []mem.TypeId{len: t_tp.len}
-		for ti, tp in t_tp {
-			con := c.get_constraint_of_type_parameter(tp)
-			t_vals[ti] = if con != mem.nil_type_id && con != tp {
-				con
-			} else {
-				c.store.unknown_type
-			}
-		}
-		// Erase any intra-signature type parameter references inside constraints.
-		mut unk_vals := []mem.TypeId{len: t_tp.len, init: c.store.unknown_type}
-		unk_mapper := c.store.create_type_mapper(t_tp, unk_vals)
-		for ti in 0 .. t_vals.len {
-			for other_tp in t_tp {
-				if t_vals[ti] == other_tp {
-					t_vals[ti] = c.store.unknown_type
-					break
+		if tsig.type_params_len <= 8 {
+			tn := int(tsig.type_params_len)
+			mut s_ttp := [8]mem.TypeId{}
+			mut s_vals := [8]mem.TypeId{}
+			mut s_unk := [8]mem.TypeId{}
+			for ti in 0 .. tn {
+				tp := c.store.type_list_at(tsig.type_params_start + u32(ti))
+				s_ttp[ti] = tp
+				s_unk[ti] = c.store.unknown_type
+				con := c.get_constraint_of_type_parameter(tp)
+				s_vals[ti] = if con != mem.nil_type_id && con != tp {
+					con
+				} else {
+					c.store.unknown_type
 				}
 			}
-			if t_vals[ti] != c.store.unknown_type {
-				t_vals[ti] = c.instantiate_type(t_vals[ti], unk_mapper)
+			ttp_v := ptr_view(unsafe { &s_ttp[0] }, tn)
+			unk_mapper := c.store.create_type_mapper(ttp_v, ptr_view(unsafe { &s_unk[0] }, tn))
+			for ti in 0 .. tn {
+				for oti in 0 .. tn {
+					if s_vals[ti] == s_ttp[oti] {
+						s_vals[ti] = c.store.unknown_type
+						break
+					}
+				}
+				if s_vals[ti] != c.store.unknown_type {
+					s_vals[ti] = c.instantiate_type(s_vals[ti], unk_mapper)
+				}
 			}
+			t_erase_mapper := c.store.create_type_mapper(ttp_v, ptr_view(unsafe { &s_vals[0] }, tn))
+			eff_tsig_id = c.instantiate_signature(t_call0, t_erase_mapper)
+			eff_tsig = *c.store.get_sig(eff_tsig_id)
+		} else {
+			t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
+			mut t_vals := []mem.TypeId{len: t_tp.len}
+			for ti, tp in t_tp {
+				con := c.get_constraint_of_type_parameter(tp)
+				t_vals[ti] = if con != mem.nil_type_id && con != tp {
+					con
+				} else {
+					c.store.unknown_type
+				}
+			}
+			// Erase any intra-signature type parameter references inside constraints.
+			mut unk_vals := []mem.TypeId{len: t_tp.len, init: c.store.unknown_type}
+			unk_mapper := c.store.create_type_mapper(t_tp, unk_vals)
+			for ti in 0 .. t_vals.len {
+				for other_tp in t_tp {
+					if t_vals[ti] == other_tp {
+						t_vals[ti] = c.store.unknown_type
+						break
+					}
+				}
+				if t_vals[ti] != c.store.unknown_type {
+					t_vals[ti] = c.instantiate_type(t_vals[ti], unk_mapper)
+				}
+			}
+			t_erase_mapper := c.store.create_type_mapper(t_tp, t_vals)
+			unsafe {
+				t_vals.free()
+				unk_vals.free()
+			}
+			eff_tsig_id = c.instantiate_signature(t_call0, t_erase_mapper)
+			eff_tsig = *c.store.get_sig(eff_tsig_id)
 		}
-		t_erase_mapper := c.store.create_type_mapper(t_tp, t_vals)
-		unsafe {
-			t_vals.free()
-			unk_vals.free()
-		}
-		eff_tsig_id = c.instantiate_signature(t_call0, t_erase_mapper)
-		eff_tsig = *c.store.get_sig(eff_tsig_id)
 	}
 	if ssig.type_params_len > 0 && tsig.type_params_len > 0 {
 		if ssig.type_params_len != tsig.type_params_len {
@@ -2216,13 +2196,21 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 			mut s_inf_buf := [8]mem.TypeId{}
 			mut s_inf_view := ptr_view(unsafe { &s_inf_buf[0] }, s_tp.len)
 			c.fill_inferred_types_into(mut s_ctx, mut s_inf_view)
+			s_mapper := if s_ctx.mapper != nil_mapper_id {
+				s_ctx.mapper
+			} else {
+				c.store.create_type_mapper(s_tp, s_inf_view)
+			}
 			c.release_inference_context(mut s_ctx)
-			s_mapper := c.store.create_type_mapper(s_tp, s_inf_view)
 			eff_ssig_id = c.instantiate_signature(s_call0, s_mapper)
 		} else {
 			s_inferred := c.get_inferred_types(mut s_ctx)
+			s_mapper := if s_ctx.mapper != nil_mapper_id {
+				s_ctx.mapper
+			} else {
+				c.store.create_type_mapper(s_tp, s_inferred)
+			}
 			c.release_inference_context(mut s_ctx)
-			s_mapper := c.store.create_type_mapper(s_tp, s_inferred)
 			unsafe {
 				s_inferred.free()
 			}

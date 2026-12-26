@@ -2706,7 +2706,11 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		c.in_variance_probe = true
 		c.variance_unmeasurable = false
 		cov := c.is_type_assignable_to(t_sub, t_super)
-		contra := c.is_type_assignable_to(t_super, t_sub)
+		contra := if !c.variance_unmeasurable {
+			c.is_type_assignable_to(t_super, t_sub)
+		} else {
+			false
+		}
 		mut v := u64(0)
 		if c.variance_unmeasurable {
 			v = 6
@@ -3006,11 +3010,186 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		}
 		return .false_
 	}
-	tm := c.resolve_structured_type_members(target)
 	mut sm := unsafe { &ResolvedMembers(nil) }
 	if existing_sm := c.store.get_members(source) {
 		sm = existing_sm
 	}
+	// Lazy target + lazy source path: when `target` is an unmaterialized generic TypeReference
+	// or instantiated object (e.g. `ProcedureBuilder<...>`, `Locator`, `Schema<...>`), check
+	// properties one-by-one from its base `ResolvedMembers` so early property mismatches or
+	// variance probes avoid instantiating all 15-60 unaccessed methods/properties up front.
+	if (sd.object_flags & of_fresh_literal) == 0 && (sd.object_flags & of_single_signature_type) == 0
+		&& (sd.flags & tf_object) != 0 && (td.flags & tf_object) != 0
+		&& state.kind != .comparable && c.store.get_members(target) == none
+		&& !c.resolving_members.contains(u64(target)) && !c.resolving_members.contains(u64(source))
+		&& (!isnil(sm) || sd.kind in [.interface, .type_reference]
+			|| (sd.kind == .object && (sd.object_flags & of_instantiated) != 0
+				&& sd.type0 != mem.nil_type_id && sd.scalar0 != 0)) {
+		is_lazy_t_tr := td.kind == .type_reference && td.scalar1 > 0
+			&& td.type0 != mem.nil_type_id && (c.store.get(td.type0).object_flags & of_alias_target) == 0
+		if is_lazy_t_tr && !c.resolving_members.contains(u64(td.type0)) {
+			t_base_rm := c.resolve_structured_type_members(td.type0)
+			if c.store.get_members(td.type0) != none && t_base_rm.call_sigs_len == 0
+				&& t_base_rm.ctor_sigs_len == 0 && t_base_rm.indices_len == 0
+				&& t_base_rm.props_len > 0 && t_base_rm.props_len <= 64
+				&& t_base_rm.has_required_prop {
+				if !isnil(sm) && sm.props_len == 0 && sm.call_sigs_len == 0
+					&& sm.ctor_sigs_len == 0 && !sm.has_string_index
+					&& state.error_node == mem.nil_node_id {
+					return .false_
+				}
+				state.skip_weak_and_excess = false
+				exact_opt_lt := c.exact_optional_property_types()
+				strict_null_lt := c.strict_null_checks()
+				t_base_ptr := c.store.props.view_ptr(t_base_rm.props_start, t_base_rm.props_len)
+				sm_lt_ptr := if !isnil(sm) {
+					c.store.props.view_ptr(sm.props_start, sm.props_len)
+				} else {
+					unsafe { &PropertyInfo(nil) }
+				}
+				use_s_lin_lt := !isnil(sm) && sm.props_len < 24 && !isnil(sm_lt_ptr)
+				sm_has_fn_or_idx := !isnil(sm)
+					&& (sm.has_string_index || sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0)
+				mut lazy_tgt_ok := true
+				mut lazy_tgt_res := Ternary.true_
+				n_passes_lt := if state.error_node == mem.nil_node_id { 2 } else { 1 }
+				for pass_lt in 0 .. n_passes_lt {
+					if !lazy_tgt_ok {
+						break
+					}
+					for ti in 0 .. t_base_rm.props_len {
+						tp0 := if !isnil(t_base_ptr) {
+							unsafe { t_base_ptr[ti] }
+						} else {
+							c.store.prop_at(t_base_rm.props_start + ti)
+						}
+						if n_passes_lt == 2 && ((pass_lt == 0) == tp0.is_method()) {
+							continue
+						}
+						if tp0.is_private() || tp0.is_protected() || tp0.has_write() {
+							lazy_tgt_ok = false
+							break
+						}
+						mut found_sp := false
+						mut sp := PropertyInfo{}
+						if !isnil(sm) {
+							if use_s_lin_lt {
+								for si in 0 .. sm.props_len {
+									cand := unsafe { &sm_lt_ptr[si] }
+									if cand.name_atom == tp0.name_atom {
+										sp = *cand
+										found_sp = true
+										break
+									}
+								}
+							} else if s_hit := c.store.find_property_in_members(sm, tp0.name_atom) {
+								sp = s_hit
+								found_sp = true
+							}
+							if !found_sp && sm_has_fn_or_idx {
+								lazy_tgt_ok = false
+								break
+							}
+						} else {
+							s_lres := c.try_get_property_of_type_lazy(source, tp0.name_atom)
+							if s_lres.status == .fallback {
+								lazy_tgt_ok = false
+								break
+							}
+							if s_lres.status == .found {
+								sp = if sd.kind == .interface
+									|| (sd.kind == .type_reference && sd.scalar1 == 0) {
+									c.instantiate_this_in_prop(source, s_lres.prop)
+								} else {
+									s_lres.prop
+								}
+								found_sp = true
+							}
+						}
+						if !found_sp {
+							if !tp0.is_optional() {
+								is_s_arr_or_tup := c.is_array_type(source) || sd.kind == .tuple
+								is_t_arr_or_tup := c.is_array_type(target) || td.kind == .tuple
+								if state.error_node != mem.nil_node_id && state.error_code == 0
+									&& !state.in_signature
+									&& is_s_arr_or_tup == is_t_arr_or_tup {
+									state.error_code = 2741
+									state.error_prop_atom = tp0.name_atom
+									state.error_src_ty = source
+									state.error_tgt_ty = target
+								}
+								return .false_
+							}
+							continue
+						}
+						if sp.is_private() || sp.is_protected() || sp.has_write() {
+							lazy_tgt_ok = false
+							break
+						}
+						if sp.is_optional() && !tp0.is_optional() {
+							if state.error_node != mem.nil_node_id && state.error_code == 0 {
+								state.error_code = 2322
+								state.error_src_ty = source
+								state.error_tgt_ty = target
+							}
+							return .false_
+						}
+						t_lres := c.try_get_property_of_type_lazy(target, tp0.name_atom)
+						if t_lres.status != .found {
+							lazy_tgt_ok = false
+							break
+						}
+						tp := t_lres.prop
+						if tp.is_private() || tp.is_protected() || tp.has_write() {
+							lazy_tgt_ok = false
+							break
+						}
+						mut s_prop_ty := sp.prop_type
+						mut sp_ov := mem.nil_type_id
+						if _unlikely_(state.override_count > 0) {
+							sp_ov = state.get_override_for(source, tp0.name_atom)
+							if sp_ov != mem.nil_type_id {
+								s_prop_ty = sp_ov
+							}
+						}
+						mut t_prop_ty := tp.prop_type
+						if sp.is_optional() && strict_null_lt && !exact_opt_lt {
+							s_prop_ty = c.get_optional_type(s_prop_ty, true)
+						}
+						if tp.is_optional() && strict_null_lt && !exact_opt_lt
+							&& (sp.is_optional() || (c.store.flags(s_prop_ty) & (tf_undefined | tf_any | tf_unknown | tf_void | tf_type_variable | tf_union)) != 0 || c.store.kind(s_prop_ty) in [
+								.conditional,
+								.indexed_access,
+							]) {
+							t_prop_ty = c.get_optional_type(t_prop_ty, true)
+						}
+						pr := c.relate_types(s_prop_ty, t_prop_ty, mut state)
+						if pr == .false_ {
+							return .false_
+						}
+						if pr == .maybe {
+							lazy_tgt_res = .maybe
+						}
+						if exact_opt_lt && tp.is_optional() && !sp.is_optional() {
+							sp_raw_ty := if sp_ov != mem.nil_type_id {
+								sp_ov
+							} else {
+								sp.prop_type
+							}
+							if (c.store.flags(sp_raw_ty) & tf_undefined) != 0
+								&& (c.store.flags(tp.prop_type) & tf_undefined) == 0 {
+								return .false_
+							}
+						}
+					}
+				}
+				if lazy_tgt_ok {
+					return lazy_tgt_res
+				}
+			}
+		}
+	}
+	tm := c.resolve_structured_type_members(target)
 	if isnil(sm) && (sd.object_flags & of_single_signature_type) != 0 {
 		if tm.props_len == 0 && tm.indices_len == 0 && tm.ctor_sigs_len == 0 {
 			if tm.call_sigs_len == 0 {
@@ -3090,7 +3269,12 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					}
 					continue
 				}
-				sp := c.instantiate_this_in_prop(source, lres.prop)
+				sp := if sd.kind == .interface
+					|| (sd.kind == .type_reference && sd.scalar1 == 0) {
+					c.instantiate_this_in_prop(source, lres.prop)
+				} else {
+					lres.prop
+				}
 				if sp.is_private() || sp.is_protected() || sp.has_write() {
 					lazy_ok = false
 					break

@@ -92,6 +92,16 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 	if node == mem.nil_node_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
+	mut rkey := u64(0)
+	mtag := meaning_cache_tag(leaf_meaning, ns_meaning)
+	if mtag != 0 && u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
+		rkey = (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | mtag
+		if c.store.shared {
+			if cached := c.res_sym_l1_get(rkey) {
+				return GlobalSymbolId(cached - 1)
+			}
+		}
+	}
 	lsym := c.bf.symbol_of(node)
 	if lsym != mem.nil_symbol_id {
 		gid := c.current_global_id(lsym)
@@ -113,14 +123,8 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 			}
 		}
 	}
-	mut rkey := u64(0)
-	mtag := meaning_cache_tag(leaf_meaning, ns_meaning)
-	if mtag != 0 && u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
-		rkey = (u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | mtag
+	if rkey != 0 {
 		if c.store.shared {
-			if cached := c.res_sym_l1_get(rkey) {
-				return GlobalSymbolId(cached - 1)
-			}
 			if !isnil(c.store.shared_resolved_sym_cache) {
 				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
 					c.res_sym_l1_put(rkey, cached)
@@ -6392,7 +6396,7 @@ fn extract_mapper_sources(st &TypeStore, m MapperId, out_tps &mem.TypeId, mut ou
 	if md.kind == .simple {
 		src := md.source()
 		if !tp_in_slice(out_tps, *out_len, src) {
-			if *out_len >= 8 {
+			if *out_len >= 16 {
 				return false
 			}
 			unsafe {
@@ -6409,7 +6413,7 @@ fn extract_mapper_sources(st &TypeStore, m MapperId, out_tps &mem.TypeId, mut ou
 		for i in 0 .. ln {
 			src := st.mapper_pairs.get(st_i + i).source
 			if !tp_in_slice(out_tps, *out_len, src) {
-				if *out_len >= 8 {
+				if *out_len >= 16 {
 					return false
 				}
 				unsafe {
@@ -6648,17 +6652,20 @@ fn (c &Checker) sig_could_reference_any_tp(sig_id mem.SignatureId, tps &mem.Type
 		if c.mapper_targets_could_reference_any_tp(sig.mapper, tps, n, depth + 1) {
 			return true
 		}
-		mut m_keys := [8]mem.TypeId{}
+		mut m_keys := [16]mem.TypeId{}
 		mut m_klen := 0
 		if !extract_mapper_sources(c.store, sig.mapper, unsafe { &m_keys[0] }, mut &m_klen,
 			0) {
 			return true
 		}
-		mut unshad := [8]mem.TypeId{}
+		mut unshad := [16]mem.TypeId{}
 		mut unshad_n := 0
 		for i in 0 .. n {
 			tp := unsafe { tps[i] }
 			if !tp_in_slice(unsafe { &m_keys[0] }, m_klen, tp) {
+				if unshad_n >= 16 {
+					return true
+				}
 				unshad[unshad_n] = tp
 				unshad_n++
 			}
@@ -7321,7 +7328,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 			return ty
 		}
 		if d0.type0 != mem.nil_type_id && d0.kind == .type_reference && d0.scalar1 >= 1
-			&& d0.scalar1 <= 8 {
+			&& d0.scalar1 <= 16 {
 			td0 := c.store.get(d0.type0)
 			if td0.kind == .interface && (td0.object_flags & of_alias_target) == 0
 				&& (c.store.get_tp_var_bits(d0.type0) & 3) == 1 {
@@ -7355,10 +7362,10 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 		|| d0.kind in [.index, .indexed_access, .template_literal, .string_mapping, .substitution,
 			.tuple]
 		|| (d0.kind in [.union, .intersection] && d0.scalar1 <= 16)
-		|| (d0.kind == .type_reference && d0.scalar1 <= 8 && d0.type0 != mem.nil_type_id
+		|| (d0.kind == .type_reference && d0.scalar1 <= 16 && d0.type0 != mem.nil_type_id
 			&& (c.store.get(d0.type0).object_flags & of_alias_target) == 0
 			&& (c.env.symbol_flags(c.store.get(d0.type0).symbol) & binder.sym_type_alias) == 0) {
-		mut m_tps := [8]mem.TypeId{}
+		mut m_tps := [16]mem.TypeId{}
 		mut m_n := 0
 		if extract_mapper_sources(c.store, mapper, unsafe { &m_tps[0] }, mut &m_n, 0)
 			&& (m_n == 0 || !c.type_could_reference_any_tp(ty, unsafe { &m_tps[0] }, m_n, 0)) {
@@ -9279,7 +9286,7 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 			return sig_id
 		}
 	} else {
-		mut m_tps := [8]mem.TypeId{}
+		mut m_tps := [16]mem.TypeId{}
 		mut m_n := 0
 		if extract_mapper_sources(c.store, mapper, unsafe { &m_tps[0] }, mut &m_n, 0)
 			&& (m_n == 0 || !c.sig_could_reference_any_tp(sig_id, unsafe { &m_tps[0] }, m_n, 0)) {
@@ -12241,6 +12248,21 @@ fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId 
 	d := c.store.get(ty)
 	if (d.flags & tf_union) != 0 {
 		members := c.get_union_members(ty)
+		if members.len <= 16 {
+			mut s_out := [16]mem.TypeId{}
+			mut changed := false
+			for i, m in members {
+				rm := c.get_regular_type_of_object_literal(m)
+				if rm != m {
+					changed = true
+				}
+				s_out[i] = rm
+			}
+			if changed {
+				return c.get_union_type(ptr_view(unsafe { &s_out[0] }, members.len))
+			}
+			return ty
+		}
 		mut out := []mem.TypeId{cap: members.len}
 		mut changed := false
 		for m in members {
@@ -12250,15 +12272,23 @@ fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId 
 			}
 			out << rm
 		}
-		if changed {
-			return c.get_union_type(out)
+		res_u := if changed { c.get_union_type(out) } else { ty }
+		unsafe {
+			out.free()
 		}
-		return ty
+		return res_u
 	}
 	if (d.flags & tf_object) == 0 || (d.object_flags & of_fresh_literal) == 0 {
 		return ty
 	}
 	if rm := c.store.get_members(ty) {
+		p_n := int(rm.props_len)
+		mut s_props := [16]PropertyInfo{}
+		mut h_props := if p_n > 16 {
+			[]PropertyInfo{cap: p_n}
+		} else {
+			empty_view[PropertyInfo]()
+		}
 		mut any_changed := false
 		for pi in 0 .. rm.props_len {
 			p := c.store.prop_at(rm.props_start + pi)
@@ -12267,10 +12297,20 @@ fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId 
 			wt := if p_wt == p.prop_type { pt } else { c.get_regular_type_of_object_literal(p_wt) }
 			if pt != p.prop_type || wt != p_wt {
 				any_changed = true
-				break
+			}
+			np := c.store.with_prop_types(p, pt, wt)
+			if p_n <= 16 {
+				s_props[int(pi)] = np
+			} else {
+				h_props << np
 			}
 		}
 		if !any_changed {
+			if p_n > 16 {
+				unsafe {
+					h_props.free()
+				}
+			}
 			tid := c.store.alloc_raw_type(TypeData{
 				flags:        tf_object
 				object_flags: (d.object_flags & ~of_fresh_literal) | of_members_resolved
@@ -12278,25 +12318,6 @@ fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId 
 			})
 			c.store.alias_members(tid, c.store.get_members_id(ty))
 			return tid
-		}
-		p_n := int(rm.props_len)
-		mut s_props := [16]PropertyInfo{}
-		mut h_props := if p_n > 16 {
-			[]PropertyInfo{cap: p_n}
-		} else {
-			empty_view[PropertyInfo]()
-		}
-		for pi in 0 .. rm.props_len {
-			p := c.store.prop_at(rm.props_start + pi)
-			pt := c.get_regular_type_of_object_literal(p.prop_type)
-			p_wt := c.store.prop_write_type(p)
-			wt := if p_wt == p.prop_type { pt } else { c.get_regular_type_of_object_literal(p_wt) }
-			np := c.store.with_prop_types(p, pt, wt)
-			if p_n <= 16 {
-				s_props[int(pi)] = np
-			} else {
-				h_props << np
-			}
 		}
 		calls := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
 		ctors := c.store.sig_list_slice(rm.ctor_sigs_start, rm.ctor_sigs_len)
