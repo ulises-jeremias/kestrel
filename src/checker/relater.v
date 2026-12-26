@@ -102,6 +102,11 @@ pub fn (rc &RelationCache) get(source mem.TypeId, target mem.TypeId) Ternary {
 	return .unknown
 }
 
+@[noinline]
+fn (mut rc RelationCache) shared_set_noinline(k u64, res Ternary) {
+	rc.shared_map.insert_or_get(k, u32(res))
+}
+
 @[inline]
 pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Ternary) {
 	if res == .unknown {
@@ -129,7 +134,7 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 			}
 		}
 		if res == .true_ && !skip_shared {
-			rc.shared_map.insert_or_get(k, u32(res))
+			rc.shared_set_noinline(k, res)
 		}
 		return
 	}
@@ -4821,6 +4826,7 @@ fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem
 	return res
 }
 
+@[noinline]
 fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, ssig SignatureData, target_id mem.SignatureId, tsig SignatureData, s_tp []mem.TypeId) mem.SignatureId {
 	mut s_ctx := c.acquire_inference_context(s_tp)
 	np := if ssig.params_len < tsig.params_len {
@@ -4892,9 +4898,66 @@ fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, s
 			inferred.free()
 		}
 	}
-	return c.instantiate_signature(source_id, mapper)
+	return c.instantiate_signature_rel_noinline(source_id, mapper)
 }
 
+@[noinline]
+fn (mut c Checker) relate_signatures_generic_slow(source_id mem.SignatureId, ssig &SignatureData, target_id mem.SignatureId, tsig &SignatureData, mut state RelationState, sig_mode u8) Ternary {
+	s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
+	mut eff_ssig_id := source_id
+	if tsig.type_params_len == ssig.type_params_len {
+		t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
+		mapper := c.store.create_type_mapper(s_tp, t_tp)
+		mut cons_ok := true
+		for i in 0 .. s_tp.len {
+			s_con := c.get_constraint_of_type_parameter(s_tp[i])
+			if s_con != mem.nil_type_id {
+				inst_con := c.instantiate_type(s_con, mapper)
+				if !c.is_type_assignable_to(t_tp[i], inst_con) {
+					cons_ok = false
+					break
+				}
+			}
+		}
+		if cons_ok {
+			cand_id := c.instantiate_signature_rel_noinline(source_id, mapper)
+			cand_sig := c.store.get_sig(cand_id)
+			if state.kind == .identical {
+				return c.relate_signatures_body(cand_id, cand_sig, target_id, tsig,
+					mut state, sig_mode)
+			}
+			saved_err := state.error_node
+			saved_ovr := state.error_node_override
+			state.error_node = mem.nil_node_id
+			r_fast := c.relate_signatures_body(cand_id, cand_sig, target_id, tsig,
+				mut state, sig_mode)
+			state.error_node = saved_err
+			state.error_node_override = saved_ovr
+			if r_fast != .false_ {
+				return r_fast
+			}
+			eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
+				*tsig, s_tp)
+		} else {
+			if state.kind == .identical {
+				return .false_
+			}
+			eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
+				*tsig, s_tp)
+		}
+	} else {
+		if state.kind == .identical {
+			return .false_
+		}
+		eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
+			*tsig, s_tp)
+	}
+	eff_ssig := c.store.get_sig(eff_ssig_id)
+	return c.relate_signatures_body(eff_ssig_id, eff_ssig, target_id, tsig, mut state,
+		sig_mode)
+}
+
+@[noinline]
 fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id mem.SignatureId, mut state RelationState, sig_mode u8) Ternary {
 	ssig := c.store.get_sig(source_id)
 	tsig := c.store.get_sig(target_id)
@@ -4902,70 +4965,50 @@ fn (mut c Checker) relate_signatures_worker(source_id mem.SignatureId, target_id
 	if (ssig.flags & sig_abstract) != 0 && (tsig.flags & sig_abstract) == 0 {
 		return .false_
 	}
-
-	mut eff_ssig_id := source_id
-	mut eff_ssig := unsafe { &SignatureData(ssig) }
-
-	// Instantiate generic source signature with target's type params or inferred from target signature
 	if ssig.type_params_len > 0 {
-		s_tp := c.store.type_list_slice(ssig.type_params_start, ssig.type_params_len)
-		if tsig.type_params_len == ssig.type_params_len {
-			t_tp := c.store.type_list_slice(tsig.type_params_start, tsig.type_params_len)
-			mapper := c.store.create_type_mapper(s_tp, t_tp)
-			mut cons_ok := true
-			for i in 0 .. s_tp.len {
-				s_con := c.get_constraint_of_type_parameter(s_tp[i])
-				if s_con != mem.nil_type_id {
-					inst_con := c.instantiate_type(s_con, mapper)
-					if !c.is_type_assignable_to(t_tp[i], inst_con) {
-						cons_ok = false
-						break
-					}
-				}
-			}
-			if cons_ok {
-				cand_id := c.instantiate_signature(source_id, mapper)
-				cand_sig := c.store.get_sig(cand_id)
-				if state.kind == .identical {
-					eff_ssig_id = cand_id
-					eff_ssig = cand_sig
-				} else {
-					saved_err := state.error_node
-					saved_ovr := state.error_node_override
-					state.error_node = mem.nil_node_id
-					r_fast := c.relate_signatures_body(cand_id, cand_sig, target_id,
-						tsig, mut state, sig_mode)
-					state.error_node = saved_err
-					state.error_node_override = saved_ovr
-					if r_fast != .false_ {
-						return r_fast
-					}
-					eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig,
-						target_id, *tsig, s_tp)
-					eff_ssig = c.store.get_sig(eff_ssig_id)
-				}
-			} else {
-				if state.kind == .identical {
-					return .false_
-				}
-				eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
-					*tsig, s_tp)
-				eff_ssig = c.store.get_sig(eff_ssig_id)
-			}
-		} else {
-			if state.kind == .identical {
-				return .false_
-			}
-			eff_ssig_id = c.instantiate_signature_for_target(source_id, *ssig, target_id,
-				*tsig, s_tp)
-			eff_ssig = c.store.get_sig(eff_ssig_id)
-		}
+		return c.relate_signatures_generic_slow(source_id, ssig, target_id, tsig,
+			mut state, sig_mode)
 	}
-
-	return c.relate_signatures_body(eff_ssig_id, eff_ssig, target_id, tsig, mut state,
-		sig_mode)
+	return c.relate_signatures_body(source_id, ssig, target_id, tsig, mut state, sig_mode)
 }
 
+@[noinline]
+fn (mut c Checker) relate_sig_rest_union_slow(eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, target_id mem.SignatureId, tsig &SignatureData, strict_fn bool, sig_mode u8, mut state RelationState) bool {
+	s_rest_pt := c.get_sig_param_type_raw(eff_ssig_id, eff_ssig.params_len - 1)
+	t_rest_pt := c.get_sig_param_type_raw(target_id, tsig.params_len - 1)
+	if (c.store.flags(s_rest_pt) & tf_union) != 0
+		|| (c.store.flags(t_rest_pt) & tf_union) != 0 {
+		if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
+			return c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
+		}
+		return c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
+			|| c.relate_types(s_rest_pt, t_rest_pt, mut state) != .false_
+	}
+	return true
+}
+
+@[noinline]
+fn (mut c Checker) relate_sig_cb_param_slow(s_ty mem.TypeId, t_ty mem.TypeId, strict_fn bool, mut state RelationState) ?bool {
+	if c.null_undef_mask(s_ty) != c.null_undef_mask(t_ty) {
+		return none
+	}
+	s_cb := c.get_single_call_signature(c.get_non_nullable_type(s_ty))
+	if s_cb == mem.nil_signature_id || c.store.get_sig(s_cb).has_type_predicate() {
+		return none
+	}
+	t_cb := c.get_single_call_signature(c.get_non_nullable_type(t_ty))
+	if t_cb == mem.nil_signature_id || c.store.get_sig(t_cb).has_type_predicate() {
+		return none
+	}
+	cb_mode := if strict_fn {
+		sig_mode_strict_callback
+	} else {
+		sig_mode_bivariant_callback
+	}
+	return c.relate_signatures_ex(t_cb, s_cb, mut state, cb_mode) != .false_
+}
+
+@[noinline]
 fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, target_id mem.SignatureId, tsig &SignatureData, mut state RelationState, sig_mode u8) Ternary {
 	was_in_sig := state.in_signature
 	state.in_signature = true
@@ -4996,20 +5039,10 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 		if eff_ssig.params_len > 0 && eff_ssig.params_len == tsig.params_len
 			&& c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
 			&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest {
-			s_rest_pt := c.get_sig_param_type_raw(eff_ssig_id, eff_ssig.params_len - 1)
-			t_rest_pt := c.get_sig_param_type_raw(target_id, tsig.params_len - 1)
-			if (c.store.flags(s_rest_pt) & tf_union) != 0
-				|| (c.store.flags(t_rest_pt) & tf_union) != 0 {
-				rest_ok := if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
-					c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
-				} else {
-					c.relate_types(t_rest_pt, s_rest_pt, mut state) != .false_
-						|| c.relate_types(s_rest_pt, t_rest_pt, mut state) != .false_
-				}
-				if !rest_ok {
-					state.in_signature = was_in_sig
-					return .false_
-				}
+			if !c.relate_sig_rest_union_slow(eff_ssig_id, eff_ssig, target_id, tsig,
+				strict_fn, sig_mode, mut state) {
+				state.in_signature = was_in_sig
+				return .false_
 			}
 		}
 
@@ -5027,23 +5060,13 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 			}
 			if !in_callback && s_ty != t_ty
 				&& (c.store.flags(s_ty) & (tf_object | tf_union)) != 0
-				&& (c.store.flags(t_ty) & (tf_object | tf_union)) != 0
-				&& c.null_undef_mask(s_ty) == c.null_undef_mask(t_ty) {
-				s_cb := c.get_single_call_signature(c.get_non_nullable_type(s_ty))
-				if s_cb != mem.nil_signature_id && !c.store.get_sig(s_cb).has_type_predicate() {
-					t_cb := c.get_single_call_signature(c.get_non_nullable_type(t_ty))
-					if t_cb != mem.nil_signature_id && !c.store.get_sig(t_cb).has_type_predicate() {
-						cb_mode := if strict_fn {
-							sig_mode_strict_callback
-						} else {
-							sig_mode_bivariant_callback
-						}
-						if c.relate_signatures_ex(t_cb, s_cb, mut state, cb_mode) == .false_ {
-							state.in_signature = was_in_sig
-							return .false_
-						}
-						continue
+				&& (c.store.flags(t_ty) & (tf_object | tf_union)) != 0 {
+				if cb_res := c.relate_sig_cb_param_slow(s_ty, t_ty, strict_fn, mut state) {
+					if !cb_res {
+						state.in_signature = was_in_sig
+						return .false_
 					}
+					continue
 				}
 			}
 			if strict_fn || (sig_mode & sig_mode_strict_callback) != 0 {
@@ -5104,6 +5127,7 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 	return .true_
 }
 
+@[noinline]
 fn (mut c Checker) sig_min_eff_param_len(sig_id mem.SignatureId) u32 {
 	sig := c.store.get_sig(sig_id)
 	if sig.params_len == 0 {
@@ -5139,6 +5163,7 @@ fn (mut c Checker) sig_min_eff_param_len(sig_id mem.SignatureId) u32 {
 	return sig.params_len - 1
 }
 
+@[noinline]
 fn (mut c Checker) sig_eff_param_shape(sig_id mem.SignatureId) (u32, bool, bool) {
 	sig := c.store.get_sig(sig_id)
 	if sig.params_len == 0 {
@@ -5188,6 +5213,7 @@ fn (mut c Checker) sig_eff_param_shape(sig_id mem.SignatureId) (u32, bool, bool)
 	return sig.params_len, true, true
 }
 
+@[noinline]
 fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_rest bool) mem.TypeId {
 	sig := c.store.get_sig(sig_id)
 	if sig.params_len == 0 {
