@@ -536,17 +536,17 @@ pub fn (b &BoundFile) node_flags_of(node mem.NodeId) ast.NodeFlags {
 	return flags
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (b &BoundFile) get_symbol(id mem.SymbolId) &SymbolData {
 	return b.symbols.get(id)
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (b &BoundFile) decl_count(id mem.SymbolId) int {
 	return int(b.symbols.get(id).decl_len)
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (b &BoundFile) first_decl(id mem.SymbolId) mem.NodeId {
 	sym := b.symbols.get(id)
 	if sym.decl_len == 0 {
@@ -558,7 +558,7 @@ pub fn (b &BoundFile) first_decl(id mem.SymbolId) mem.NodeId {
 	return b.decl_arena[sym.decl_start]
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (b &BoundFile) decl_at(id mem.SymbolId, idx int) mem.NodeId {
 	sym := b.symbols.get(id)
 	if idx < 0 || u32(idx) >= sym.decl_len {

@@ -20,6 +20,7 @@ mut:
 	initial_type   mem.TypeId
 	declared_type  mem.TypeId
 	is_prop_chain  bool
+	can_node_bloom bool
 	can_bloom_skip bool
 	bloom_bit      u64
 	prop_len       int
@@ -40,10 +41,10 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		return declared_type
 	}
 	flow := c.bf.flow_of(reference)
-	if flow == mem.nil_flow_id {
+	if flow == mem.nil_flow_id || int(flow) >= c.bf.flows.nodes.len {
 		return declared_type
 	}
-	top_flow := c.bf.get_flow(flow)
+	top_flow := unsafe { &c.bf.flows.nodes[flow] }
 	top_flow_k := if (top_flow.flags & binder.flow_start) != 0 && top_flow.node != mem.nil_node_id {
 		c.sf.kind(top_flow.node)
 	} else {
@@ -54,7 +55,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			&& c.sf.kind(c.sf.tree.parent(top_flow.node)) == .object_literal_expression)
 	if (top_flow.flags & binder.flow_start) != 0 && !is_closure_start
 		&& (initial_type == mem.nil_type_id || initial_type == declared_type) {
-		if c.flow_depth == 0 && c.strict_null_checks() {
+		if c.flow_depth == 0 && c.strict_null_checks() && !c.sf.is_declaration_file && c.sf.kind(reference) == .identifier {
 			tsym := c.get_resolved_symbol(reference)
 			if tsym != nil_global_symbol_id
 				&& c.is_variable_requiring_definite_assignment(tsym, reference) {
@@ -85,6 +86,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.initial_type = if initial_type != mem.nil_type_id { initial_type } else { declared_type }
 	state.declared_type = declared_type
 	state.is_prop_chain = false
+	state.can_node_bloom = false
 	state.can_bloom_skip = false
 	state.bloom_bit = 0
 	state.prop_len = 0
@@ -100,13 +102,17 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	if !c.is_destructured_binding_symbol(target_sym) {
 		c.ensure_flow_skip_index()
 		if c.flow_skip_file == c.file_idx && int(flow) < c.flow_reach_bloom.len {
-			ref_fn := if flow_container != mem.nil_node_id {
-				flow_container
-			} else {
-				c.get_containing_function(reference)
+			state.can_node_bloom = true
+			mut is_outer_captured := false
+			if !state.is_prop_chain && target_sym != nil_global_symbol_id {
+				ref_fn := if flow_container != mem.nil_node_id {
+					flow_container
+				} else {
+					c.get_containing_function(reference)
+				}
+				is_outer_captured = ref_fn != mem.nil_node_id
+					&& c.symbol_decl_container(target_sym) != ref_fn
 			}
-			is_outer_captured := !state.is_prop_chain && target_sym != nil_global_symbol_id
-				&& ref_fn != mem.nil_node_id && c.symbol_decl_container(target_sym) != ref_fn
 			state.can_bloom_skip = !is_outer_captured
 			if state.can_bloom_skip && state.initial_type == declared_type
 				&& c.flow_reach_opaque[flow] == 0
@@ -575,6 +581,9 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	mut back_dsts_len := 0
 	mut back_dsts_heap := []int{}
 	mut max_back_ant := 0
+	mut cond_cache_node := [4]mem.NodeId{}
+	mut cond_cache_mask := [4]u64{}
+	mut cond_cache_op := [4]u8{}
 	for i in 1 .. n {
 		fid := mem.FlowId(i)
 		fn_data := unsafe { &c.bf.flows.nodes[i] }
@@ -584,12 +593,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		if (fl & binder.flow_unreachable) != 0 {
 			op = 1
 		} else if (fl & binder.flow_start) != 0 {
-			if fn_data.node != mem.nil_node_id {
-				sk := c.sf.kind(fn_data.node)
-				if sk == .arrow_function || sk == .function_expression {
-					op = 1
-				}
-			}
+			// Closure outer-capture reachability is gated per reference via state.can_bloom_skip.
 		} else if (fl & binder.flow_call) != 0 {
 			op = 1
 		} else if (fl & binder.flow_assignment) != 0 {
@@ -620,10 +624,22 @@ fn (mut c Checker) ensure_flow_skip_index() {
 				op = 1
 			}
 		} else if (fl & binder.flow_condition) != 0 {
-			cm, cop := c.collect_condition_bloom(fn_data.node)
-			m = cm
-			if cop {
-				op = 1
+			cn := fn_data.node
+			cslot := u32(cn) & 3
+			if cn != mem.nil_node_id && cond_cache_node[cslot] == cn {
+				m = cond_cache_mask[cslot]
+				op = cond_cache_op[cslot]
+			} else {
+				cm, cop := c.collect_condition_bloom(cn)
+				m = cm
+				if cop {
+					op = 1
+				}
+				if cn != mem.nil_node_id {
+					cond_cache_node[cslot] = cn
+					cond_cache_mask[cslot] = m
+					cond_cache_op[cslot] = op
+				}
 			}
 		} else if (fl & binder.flow_switch_clause) != 0 {
 			if fn_data.switch_statement != mem.nil_node_id {
@@ -949,9 +965,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	mut flow_id := flow_id_in
 	mut hops := 0
 	flow_len := c.bf.flows.nodes.len
-	can_bloom := state.can_bloom_skip
+	can_node_bloom := state.can_node_bloom
 	rlen := c.flow_reach_bloom.len
-	can_reach_declared := can_bloom && state.initial_type == state.declared_type
+	can_reach_declared := state.can_bloom_skip && state.initial_type == state.declared_type
 	bbit := state.bloom_bit
 	for flow_id != mem.nil_flow_id && int(flow_id) < flow_len && state.depth <= 128 && hops < 256 {
 		hops++
@@ -976,7 +992,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			}
 			break
 		}
-		if can_bloom && int(flow_id) < rlen {
+		if can_node_bloom && int(flow_id) < rlen {
 			if c.flow_node_opaque[flow_id] == 0
 				&& (c.flow_node_bloom[flow_id] & bbit) == 0
 				&& (fl & (binder.flow_start | binder.flow_call | binder.flow_reduce_label | binder.flow_loop_label)) == 0
@@ -1097,7 +1113,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 }
 
 fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state FlowAnalysisState) mem.TypeId {
-	fn_data := c.bf.get_flow(flow_id)
+	fn_data := unsafe { &c.bf.flows.nodes[flow_id] }
 	flags := fn_data.flags
 
 	if (flags & binder.flow_unreachable) != 0 {
@@ -1110,7 +1126,7 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 			if (fn_k in [.arrow_function, .function_expression]
 				|| (fn_k in [.method_declaration, .get_accessor, .set_accessor]
 					&& c.sf.kind(c.sf.tree.parent(fn_data.node)) == .object_literal_expression))
-				&& !c.is_symbol_reassigned_for_closure(state.target_sym, fn_data.node) {
+				&& c.symbol_decl_container(state.target_sym) != fn_data.node && !c.is_symbol_reassigned_for_closure(state.target_sym, fn_data.node) {
 				mut outer_flow := c.bf.flow_of(fn_data.node)
 				if outer_flow == mem.nil_flow_id || outer_flow == flow_id {
 					outer_flow = c.find_outer_flow_for_closure(fn_data.node, flow_id)
@@ -4766,7 +4782,13 @@ fn (mut c Checker) get_non_nullable_type_depth(ty mem.TypeId, depth int) mem.Typ
 }
 
 fn (c &Checker) is_variable_requiring_definite_assignment(sym_id GlobalSymbolId, ref mem.NodeId) bool {
+	if c.sf.is_declaration_file {
+		return false
+	}
 	if ref != mem.nil_node_id {
+		if c.sf.kind(ref) != .identifier {
+			return false
+		}
 		mut cur_p := c.sf.tree.parent(ref)
 		for cur_p != mem.nil_node_id && c.sf.kind(cur_p) == .parenthesized_expression {
 			cur_p = c.sf.tree.parent(cur_p)

@@ -39,7 +39,7 @@ pub fn new_shared_rules(mode CheckExecutionMode, alone bool) SharedRules {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (mut r SharedRules) reset_for_file() {
 	r.needs_recheck = false
 	r.saw_cycle = false
@@ -47,7 +47,7 @@ pub fn (mut r SharedRules) reset_for_file() {
 	r.saw_order_doubt = false
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (mut r SharedRules) note_cycle() {
 	r.cycle_seq++
 	if r.enabled && r.track_cycles {
@@ -55,7 +55,7 @@ pub fn (mut r SharedRules) note_cycle() {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (mut r SharedRules) note_limit() {
 	r.cycle_seq++
 	r.limit_seq++
@@ -64,7 +64,7 @@ pub fn (mut r SharedRules) note_limit() {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (mut r SharedRules) note_order_doubt() {
 	if r.enabled && r.track_order {
 		r.saw_order_doubt = true

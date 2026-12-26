@@ -835,77 +835,77 @@ pub fn (mut c Checker) free() {
 
 // ── Strict Option Helpers ─────────────────────────────────────────────────────
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) strict_null_checks() bool {
 	return c.env.options.get_strict_option_value(c.env.options.strict_null_checks)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) no_implicit_any() bool {
 	return c.env.options.get_strict_option_value(c.env.options.no_implicit_any)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) strict_function_types() bool {
 	return c.env.options.get_strict_option_value(c.env.options.strict_function_types)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) strict_bind_call_apply() bool {
 	return c.env.options.get_strict_option_value(c.env.options.strict_bind_call_apply)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) strict_property_initialization() bool {
 	return c.env.options.get_strict_option_value(c.env.options.strict_property_initialization)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) use_unknown_in_catch_variables() bool {
 	return c.env.options.get_strict_option_value(c.env.options.use_unknown_in_catch_variables)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) no_implicit_this() bool {
 	return c.env.options.get_strict_option_value(c.env.options.no_implicit_this)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) exact_optional_property_types() bool {
 	return c.env.options.exact_optional_property_types == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) no_unchecked_indexed_access() bool {
 	return c.env.options.no_unchecked_indexed_access == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) no_implicit_override() bool {
 	return c.env.options.no_implicit_override == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) no_implicit_returns() bool {
 	return c.env.options.no_implicit_returns == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) isolated_declarations() bool {
 	return c.env.options.isolated_declarations == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) erasable_syntax_only() bool {
 	return c.env.options.erasable_syntax_only == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (c &Checker) verbatim_module_syntax() bool {
 	return c.env.options.verbatim_module_syntax == .ts_true
 }
 
-@[inline]
+@[inline; noalloc]
 fn (c &Checker) is_cancelled() bool {
 	return !isnil(c.cancel) && c.cancel.is_cancelled()
 }
@@ -949,7 +949,7 @@ fn (c &Checker) symbol_name(sym_id GlobalSymbolId) string {
 	return c.atom_text(c.env.get_symbol_compact(sym_id).name_atom)
 }
 
-@[inline]
+@[inline; noalloc]
 fn node_key(fid mem.FileId, nid mem.NodeId) u64 {
 	return (u64(fid) << 32) | u64(nid)
 }

@@ -646,3 +646,41 @@ x++;
 	bf.free()
 	sf.free()
 }
+
+fn test_wave33_noalloc_readers_and_closure_condition_flows() {
+	src := '
+export function outer(flag: boolean) {
+	let captured: string | null = flag ? "ok" : null;
+	const arrow = (localParam: number | string) => {
+		if (typeof localParam === "string") {
+			return localParam.length + (captured ? captured.length : 0);
+		}
+		if (captured !== null && flag) {
+			return localParam + captured.length;
+		}
+		return localParam;
+	};
+	return arrow;
+}
+'
+	mut sf, mut bf := parse_and_bind('w33_flow.ts', src, .ts)
+	assert bf.symbols.count() > 0
+	outer_sym := bf.lookup_symbol(bf.locals, 'outer')
+	assert outer_sym != mem.nil_symbol_id
+	assert bf.decl_count(outer_sym) == 1
+	assert bf.first_decl(outer_sym) != mem.nil_node_id
+	assert bf.decl_at(outer_sym, 0) == bf.first_decl(outer_sym)
+	assert bf.decl_at(outer_sym, 1) == mem.nil_node_id
+	assert bf.get_symbol(outer_sym).flags != sym_none
+
+	mut cond_nodes := map[u32]int{}
+	for i in 1 .. bf.flows.nodes.len {
+		f := unsafe { &bf.flows.nodes[i] }
+		if (f.flags & flow_condition) != 0 && f.node != mem.nil_node_id {
+			cond_nodes[u32(f.node)] = cond_nodes[u32(f.node)] + 1
+		}
+	}
+	assert cond_nodes.len >= 2
+	bf.free()
+	sf.free()
+}
