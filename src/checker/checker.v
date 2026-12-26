@@ -200,9 +200,12 @@ pub mut:
 
 struct DeclContCacheEntry {
 mut:
-	sym       GlobalSymbolId
-	file_idx  int
-	container mem.NodeId
+	sym              GlobalSymbolId
+	file_idx         int
+	container        mem.NodeId
+	is_destructured  bool
+	maybe_def_assign bool
+	meta_valid       bool
 }
 
 struct TagMemoEntry {
@@ -327,6 +330,8 @@ pub mut:
 	flow_state_pool            [8]FlowAnalysisState
 	any_index_type             mem.TypeId
 	flow_skip_file             int = -1
+	flow_skip_steps            int
+	flow_skip_steps_file       int = -1
 	flow_node_bloom            []u64
 	flow_reach_bloom           []u64
 	flow_node_opaque           []u8
@@ -406,7 +411,7 @@ pub mut:
 	sig_inst_l1_mask  u64
 	res_sym_l1        &ResSymL1Slot = unsafe { nil }
 	res_sym_l1_mask   u64
-	decl_cont_cache   [128]DeclContCacheEntry
+	decl_cont_cache   [256]DeclContCacheEntry
 	err_text_cache    binder.ErrorTextCache
 	flow_alias_bloom  [4]u64
 	has_flow_alias_bl bool

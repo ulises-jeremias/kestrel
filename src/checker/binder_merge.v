@@ -23,7 +23,7 @@ fn merge_prefetch_r(addr voidptr) {
 fn merge_prefetch_w(addr voidptr) {
 	$if !tinyc {
 		unsafe {
-			C.__builtin_prefetch(addr, 1, 1)
+			C.__builtin_prefetch(addr, 1, 3)
 		}
 	}
 }
@@ -1704,7 +1704,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 	batch := if n < 512 {
 		8
 	} else if n >= 4096 {
-		32
+		64
 	} else {
 		16
 	}
