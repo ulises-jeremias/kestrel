@@ -17,16 +17,32 @@ mut:
 	depth           int
 	target          mem.NodeId
 	target_sym      GlobalSymbolId
+	entry_flow      mem.FlowId
 	initial_type    mem.TypeId
 	declared_type   mem.TypeId
 	is_prop_chain   bool
 	is_destructured bool
 	can_node_bloom  bool
 	can_bloom_skip  bool
+	can_memo        bool
 	bloom_bit       u64
 	prop_len        int
 	prop_atoms      [8]mem.AtomId
 	extra_atoms     []mem.AtomId
+}
+
+@[inline]
+fn flow_state_hash(file_idx int, flow_id mem.FlowId, target_sym GlobalSymbolId, declared_type mem.TypeId, initial_type mem.TypeId, prop_len int, a0 mem.AtomId, a1 mem.AtomId) u64 {
+	mut h := u64(14695981039346656037)
+	h = (h ^ u64(u32(file_idx))) * 1099511628211
+	h = (h ^ u64(u32(flow_id))) * 1099511628211
+	h = (h ^ u64(u32(target_sym))) * 1099511628211
+	h = (h ^ u64(u32(declared_type))) * 1099511628211
+	h = (h ^ u64(u32(initial_type))) * 1099511628211
+	h = (h ^ u64(u32(prop_len))) * 1099511628211
+	h = (h ^ u64(u32(a0))) * 1099511628211
+	h = (h ^ u64(u32(a1))) * 1099511628211
+	return h
 }
 
 @[direct_array_access; inline]
@@ -93,11 +109,13 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.depth = 0
 	state.target = reference
 	state.target_sym = nil_global_symbol_id
+	state.entry_flow = flow
 	state.initial_type = if initial_type != mem.nil_type_id { initial_type } else { declared_type }
 	state.declared_type = declared_type
 	state.is_prop_chain = false
 	state.can_node_bloom = false
 	state.can_bloom_skip = false
+	state.can_memo = false
 	state.bloom_bit = 0
 	if state.extra_atoms.len > 0 {
 		state.extra_atoms.clear()
@@ -121,6 +139,31 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	target_sym := c.get_resolved_symbol(reference)
 	state.target_sym = target_sym
 	state.is_prop_chain = state.prop_len > 1
+	can_state_cache := state.prop_len > 0 && state.prop_len <= 2
+		&& target_sym != nil_global_symbol_id
+	a1_k := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+	mut raw_hash := u64(0)
+	if can_state_cache && flow_container == mem.nil_node_id && c.flow_state_map.count() > 0 {
+		raw_hash = flow_state_hash(c.file_idx, flow, target_sym, declared_type, state.initial_type,
+			state.prop_len, state.prop_atoms[0], a1_k)
+		if idx1 := c.flow_state_map.get(raw_hash) {
+			ent := c.flow_state_entries[int(idx1 - 1)]
+			if ent.file_idx == c.file_idx && ent.flow_id == flow
+				&& ent.target_sym == target_sym && ent.declared_type == declared_type
+				&& ent.initial_type == state.initial_type && ent.prop_len == state.prop_len
+				&& ent.atom0 == state.prop_atoms[0] && ent.atom1 == a1_k {
+				c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
+					declared_type: declared_type
+					result_type:   ent.result_type
+				})
+				if _unlikely_(c.flow_depth == 0 && !c.suppress_errors && c.strict_null_checks()
+					&& (c.env.get_symbol_compact(target_sym).flags & binder.sym_needs_def_assign) != 0) {
+					c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
+				}
+				return ent.result_type
+			}
+		}
+	}
 	root_atom := state.prop_at(0)
 	state.bloom_bit = u64(1) << (u32(root_atom) & 63)
 	sym_meta := c.get_sym_flow_meta(target_sym)
@@ -201,38 +244,41 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		}
 	}
 	mut fs_hash := u64(0)
-	can_state_cache := state.prop_len > 0 && state.prop_len <= 2 && target_sym != nil_global_symbol_id
-	if can_state_cache {
-		mut h := u64(14695981039346656037)
-		a1_k := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-		h = (h ^ u64(u32(c.file_idx))) * 1099511628211
-		h = (h ^ u64(u32(eff_flow))) * 1099511628211
-		h = (h ^ u64(u32(target_sym))) * 1099511628211
-		h = (h ^ u64(u32(declared_type))) * 1099511628211
-		h = (h ^ u64(u32(state.initial_type))) * 1099511628211
-		h = (h ^ u64(u32(state.prop_len))) * 1099511628211
-		h = (h ^ u64(u32(state.prop_atoms[0]))) * 1099511628211
-		h = (h ^ u64(u32(a1_k))) * 1099511628211
-		fs_hash = h
-		if idx1 := c.flow_state_map.get(fs_hash) {
-			ent := c.flow_state_entries[int(idx1 - 1)]
-			a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-			if ent.file_idx == c.file_idx && ent.flow_id == eff_flow
-				&& ent.target_sym == target_sym && ent.declared_type == declared_type
-				&& ent.initial_type == state.initial_type && ent.prop_len == state.prop_len
-				&& ent.atom0 == state.prop_atoms[0] && ent.atom1 == a1 {
-				c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
-					declared_type: declared_type
-					result_type:   ent.result_type
-				})
-				if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
-					&& c.strict_null_checks()) {
-					c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
+	if can_state_cache && eff_flow != flow {
+		fs_hash = flow_state_hash(c.file_idx, eff_flow, target_sym, declared_type, state.initial_type,
+			state.prop_len, state.prop_atoms[0], a1_k)
+		if c.flow_state_map.count() > 0 {
+			if idx1 := c.flow_state_map.get(fs_hash) {
+				ent := c.flow_state_entries[int(idx1 - 1)]
+				if ent.file_idx == c.file_idx && ent.flow_id == eff_flow
+					&& ent.target_sym == target_sym && ent.declared_type == declared_type
+					&& ent.initial_type == state.initial_type && ent.prop_len == state.prop_len
+					&& ent.atom0 == state.prop_atoms[0] && ent.atom1 == a1_k {
+					c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
+						declared_type: declared_type
+						result_type:   ent.result_type
+					})
+					if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
+						&& c.strict_null_checks()) {
+						c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
+					}
+					return ent.result_type
 				}
-				return ent.result_type
 			}
 		}
+	} else if can_state_cache {
+		fs_hash = if raw_hash != 0 {
+			raw_hash
+		} else {
+			flow_state_hash(c.file_idx, eff_flow, target_sym, declared_type, state.initial_type,
+				state.prop_len, state.prop_atoms[0], a1_k)
+		}
 	}
+	state.entry_flow = eff_flow
+	state.can_memo = can_state_cache && c.flow_depth == 0 && !c.suppress_errors
+		&& c.infer_depth == 0 && c.instantiation_depth == 0 && c.def_cycle_seq == 0
+		&& c.resolving_members.count() == 0 && c.active_flow_assigns.count() == 0
+		&& c.active_flow_calls.count() == 0
 	if c.flow_visited_pool[state.visited_idx].count() > 0 {
 		c.flow_visited_pool[state.visited_idx].clear()
 	}
@@ -242,20 +288,42 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	c.flow_depth--
 	c.active_flow_refs.delete(rkey)
 	eff_res := if res == mem.nil_type_id { declared_type } else { res }
-	if can_state_cache && !c.flow_state_map.contains(fs_hash) {
-		a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-		c.flow_state_entries << FlowStateCacheEntry{
-			file_idx:      c.file_idx
-			flow_id:       eff_flow
-			target_sym:    target_sym
-			declared_type: declared_type
-			initial_type:  state.initial_type
-			prop_len:      state.prop_len
-			atom0:         state.prop_atoms[0]
-			atom1:         a1
-			result_type:   eff_res
+	if can_state_cache && c.flow_state_entries.len < 4096 {
+		if !c.flow_state_map.contains(fs_hash) {
+			c.flow_state_entries << FlowStateCacheEntry{
+				file_idx:      c.file_idx
+				flow_id:       eff_flow
+				target_sym:    target_sym
+				declared_type: declared_type
+				initial_type:  state.initial_type
+				prop_len:      state.prop_len
+				atom0:         state.prop_atoms[0]
+				atom1:         a1_k
+				result_type:   eff_res
+			}
+			c.flow_state_map.set(fs_hash, u32(c.flow_state_entries.len))
 		}
-		c.flow_state_map.set(fs_hash, u32(c.flow_state_entries.len))
+		if flow_container == mem.nil_node_id && eff_flow != flow
+			&& c.flow_state_entries.len < 4096 {
+			if raw_hash == 0 {
+				raw_hash = flow_state_hash(c.file_idx, flow, target_sym, declared_type,
+					state.initial_type, state.prop_len, state.prop_atoms[0], a1_k)
+			}
+			if !c.flow_state_map.contains(raw_hash) {
+				c.flow_state_entries << FlowStateCacheEntry{
+					file_idx:      c.file_idx
+					flow_id:       flow
+					target_sym:    target_sym
+					declared_type: declared_type
+					initial_type:  state.initial_type
+					prop_len:      state.prop_len
+					atom0:         state.prop_atoms[0]
+					atom1:         a1_k
+					result_type:   eff_res
+				}
+				c.flow_state_map.set(raw_hash, u32(c.flow_state_entries.len))
+			}
+		}
 	}
 	c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
 		declared_type: declared_type
@@ -384,6 +452,7 @@ fn (mut c Checker) fill_reference_chain(node_in mem.NodeId, mut state FlowAnalys
 	return true
 }
 
+@[direct_array_access]
 fn (c &Checker) is_matching_reference(expr mem.NodeId, state &FlowAnalysisState) bool {
 	if expr == mem.nil_node_id || state.prop_len == 0 {
 		return false
@@ -1398,9 +1467,50 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		return c.resolve_flow_start_closure(flow_id, fn_data.node, mut state)
 	}
 	if (fn_flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) == 0 {
+		can_sub_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
+			&& (fn_flags & (binder.flow_condition | binder.flow_switch_clause)) != 0
+			&& c.flow_visited_pool[state.visited_idx].count() == 0
+			&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+		mut sub_hash := u64(0)
+		if can_sub_memo {
+			a1_s := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+			sub_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
+				state.initial_type, state.prop_len, state.prop_atoms[0], a1_s)
+			if c.flow_state_map.count() > 0 {
+				if idx1 := c.flow_state_map.get(sub_hash) {
+					ent := c.flow_state_entries[int(idx1 - 1)]
+					if ent.file_idx == c.file_idx && ent.flow_id == flow_id
+						&& ent.target_sym == state.target_sym
+						&& ent.declared_type == state.declared_type
+						&& ent.initial_type == state.initial_type
+						&& ent.prop_len == state.prop_len && ent.atom0 == state.prop_atoms[0]
+						&& ent.atom1 == a1_s {
+						return ent.result_type
+					}
+				}
+			}
+		}
 		state.depth++
 		res_lin := c.get_type_at_flow_node_worker(flow_id, mut state)
 		state.depth--
+		if can_sub_memo && c.flow_depth == 1
+			&& c.flow_visited_pool[state.visited_idx].count() == 0
+			&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+			&& c.flow_state_entries.len < 4096 && !c.flow_state_map.contains(sub_hash) {
+			a1_s := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+			c.flow_state_entries << FlowStateCacheEntry{
+				file_idx:      c.file_idx
+				flow_id:       flow_id
+				target_sym:    state.target_sym
+				declared_type: state.declared_type
+				initial_type:  state.initial_type
+				prop_len:      state.prop_len
+				atom0:         state.prop_atoms[0]
+				atom1:         a1_s
+				result_type:   res_lin
+			}
+			c.flow_state_map.set(sub_hash, u32(c.flow_state_entries.len))
+		}
 		return res_lin
 	}
 	if (fn_flags & binder.flow_label) != 0
@@ -2331,14 +2441,14 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 	if k == .property_access_expression {
 		recv := c.sf.tree.expression_of(expr)
 		if c.is_matching_reference(recv, state) {
-			prop_name := c.sf.tree.text_of(c.sf.tree.name_of(expr))
+			prop_atom := c.node_prop_atom(c.sf.tree.name_of(expr))
 			base_ty := if assume_true
 				&& c.sf.tree.get_node_field_row(expr, &ast.slot_question_dot_token) != mem.nil_node_id {
 				c.get_non_nullable_type(ty)
 			} else {
 				ty
 			}
-			return c.narrow_type_by_discriminant_truthiness(base_ty, prop_name, assume_true)
+			return c.narrow_type_by_discriminant_truthiness_atom(base_ty, prop_atom, assume_true)
 		}
 	}
 	if assume_true
@@ -2541,7 +2651,7 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 	if c.sf.kind(left) == .property_access_expression {
 		recv := c.sf.tree.expression_of(left)
 		if c.is_matching_reference(recv, state) {
-			prop_name := c.sf.tree.text_of(c.sf.tree.name_of(left))
+			prop_atom := c.node_prop_atom(c.sf.tree.name_of(left))
 			val_ty := c.check_expression(right)
 			mut base_ty := ty
 			if c.sf.tree.get_node_field_row(left, &ast.slot_question_dot_token) != mem.nil_node_id {
@@ -2551,14 +2661,14 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 					base_ty = c.get_non_nullable_type(base_ty)
 				}
 			}
-			return c.narrow_type_by_discriminant_property(base_ty, prop_name, val_ty, assume_eq,
-				strict_eq)
+			return c.narrow_type_by_discriminant_property_atom(base_ty, prop_atom, val_ty,
+				assume_eq, strict_eq)
 		}
 	}
 	if c.sf.kind(right) == .property_access_expression {
 		recv := c.sf.tree.expression_of(right)
 		if c.is_matching_reference(recv, state) {
-			prop_name := c.sf.tree.text_of(c.sf.tree.name_of(right))
+			prop_atom := c.node_prop_atom(c.sf.tree.name_of(right))
 			val_ty := c.check_expression(left)
 			mut base_ty := ty
 			if c.sf.tree.get_node_field_row(right, &ast.slot_question_dot_token) != mem.nil_node_id {
@@ -2568,8 +2678,8 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 					base_ty = c.get_non_nullable_type(base_ty)
 				}
 			}
-			return c.narrow_type_by_discriminant_property(base_ty, prop_name, val_ty, assume_eq,
-				strict_eq)
+			return c.narrow_type_by_discriminant_property_atom(base_ty, prop_atom, val_ty,
+				assume_eq, strict_eq)
 		}
 	}
 	if assume_eq {
@@ -2899,9 +3009,6 @@ fn (mut c Checker) narrow_destructured_sibling_by_truthiness(ty mem.TypeId, disc
 		return none
 	}
 	c.active_flow_calls.set(ckey, 1)
-	defer {
-		c.active_flow_calls.delete(ckey)
-	}
 	init_ty := c.check_expression(init)
 	mut narrowed_init := init_ty
 	if !is_array {
@@ -2956,12 +3063,16 @@ fn (mut c Checker) narrow_destructured_sibling_by_truthiness(ty mem.TypeId, disc
 		}
 	}
 	if narrowed_init == init_ty {
+		c.active_flow_calls.delete(ckey)
 		return none
 	}
 	if (c.store.flags(narrowed_init) & tf_never) != 0 {
+		c.active_flow_calls.delete(ckey)
 		return c.store.never_type
 	}
-	return c.project_destructured_member(narrowed_init, is_array, target_prop, target_idx, ty)
+	proj := c.project_destructured_member(narrowed_init, is_array, target_prop, target_idx, ty)
+	c.active_flow_calls.delete(ckey)
+	return proj
 }
 
 fn (c &Checker) can_be_falsy(ty mem.TypeId) bool {
@@ -3011,9 +3122,6 @@ fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_e
 		return none
 	}
 	c.active_flow_calls.set(ckey, 1)
-	defer {
-		c.active_flow_calls.delete(ckey)
-	}
 	init_ty := c.check_expression(init)
 	val_ty := c.check_expression(val_expr)
 	mut narrowed_init := init_ty
@@ -3061,12 +3169,16 @@ fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_e
 		}
 	}
 	if narrowed_init == init_ty {
+		c.active_flow_calls.delete(ckey)
 		return none
 	}
 	if (c.store.flags(narrowed_init) & tf_never) != 0 {
+		c.active_flow_calls.delete(ckey)
 		return c.store.never_type
 	}
-	return c.project_destructured_member(narrowed_init, is_array, target_prop, target_idx, ty)
+	proj := c.project_destructured_member(narrowed_init, is_array, target_prop, target_idx, ty)
+	c.active_flow_calls.delete(ckey)
+	return proj
 }
 
 fn (mut c Checker) get_destructured_discriminant_prop(ident mem.NodeId, state &FlowAnalysisState) ?string {
@@ -3538,7 +3650,32 @@ fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
 	}
 }
 
+@[inline]
+fn (mut c Checker) node_prop_atom(name_node mem.NodeId) mem.AtomId {
+	if name_node == mem.nil_node_id {
+		return mem.empty_atom_id
+	}
+	nk := c.sf.kind(name_node)
+	if nk == .identifier || nk == .private_identifier {
+		a := c.sf.tree.identifier_atom(name_node)
+		if a != mem.empty_atom_id {
+			return a
+		}
+		return c.intern_atom(c.sf.tree.identifier_text(name_node))
+	}
+	return c.intern_atom(c.sf.tree.text_of(name_node))
+}
+
 fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_name string, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
+	return c.narrow_type_by_discriminant_property_atom(ty_in, c.intern_atom(prop_name),
+		val_ty, assume_eq, strict_eq)
+}
+
+@[direct_array_access]
+fn (mut c Checker) narrow_type_by_discriminant_property_atom(ty_in mem.TypeId, atom mem.AtomId, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
+	if atom == mem.empty_atom_id {
+		return ty_in
+	}
 	mut ty := ty_in
 	if (c.store.flags(ty) & tf_union) == 0 && c.store.kind(ty) in [.type_reference, .conditional] {
 		exp := c.resolve_flow_expandable_union(ty)
@@ -3558,7 +3695,7 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
-			nm := c.narrow_type_by_discriminant_property(m, prop_name, val_ty, assume_eq,
+			nm := c.narrow_type_by_discriminant_property_atom(m, atom, val_ty, assume_eq,
 				strict_eq)
 			if (c.store.flags(nm) & tf_never) != 0 {
 				if td.scalar1 > 16 {
@@ -3598,8 +3735,8 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 	if (c.store.flags(ty) & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty {
-			narrowed := c.narrow_type_by_discriminant_property(con, prop_name, val_ty, assume_eq,
-				strict_eq)
+			narrowed := c.narrow_type_by_discriminant_property_atom(con, atom, val_ty,
+				assume_eq, strict_eq)
 			if (c.store.flags(narrowed) & tf_never) != 0 {
 				return narrowed
 			}
@@ -3612,7 +3749,6 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 	if (c.store.flags(ty) & tf_union) == 0 {
 		return ty_in
 	}
-	atom := c.intern_atom(prop_name)
 	td := c.store.get(ty)
 	mut s_kept := [16]mem.TypeId{}
 	mut kn := 0
@@ -3672,6 +3808,15 @@ fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_n
 }
 
 fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_name string, assume_true bool) mem.TypeId {
+	return c.narrow_type_by_discriminant_truthiness_atom(ty, c.intern_atom(prop_name),
+		assume_true)
+}
+
+@[direct_array_access]
+fn (mut c Checker) narrow_type_by_discriminant_truthiness_atom(ty mem.TypeId, atom mem.AtomId, assume_true bool) mem.TypeId {
+	if atom == mem.empty_atom_id {
+		return ty
+	}
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
 		mut s_parts := [16]mem.TypeId{}
@@ -3684,7 +3829,7 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 		mut changed := false
 		for i in 0 .. td.scalar1 {
 			m := c.store.type_list_at(td.scalar0 + i)
-			nm := c.narrow_type_by_discriminant_truthiness(m, prop_name, assume_true)
+			nm := c.narrow_type_by_discriminant_truthiness_atom(m, atom, assume_true)
 			if (c.store.flags(nm) & tf_never) != 0 {
 				if td.scalar1 > 16 {
 					unsafe {
@@ -3723,7 +3868,7 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 	if (c.store.flags(ty) & tf_type_parameter) != 0 {
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty {
-			narrowed := c.narrow_type_by_discriminant_truthiness(con, prop_name, assume_true)
+			narrowed := c.narrow_type_by_discriminant_truthiness_atom(con, atom, assume_true)
 			if (c.store.flags(narrowed) & tf_never) != 0 {
 				return narrowed
 			}
@@ -3736,7 +3881,6 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 	if (c.store.flags(ty) & tf_union) == 0 {
 		return ty
 	}
-	atom := c.intern_atom(prop_name)
 	td := c.store.get(ty)
 	mut s_kept := [16]mem.TypeId{}
 	mut kn := 0
@@ -3745,12 +3889,14 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_na
 	} else {
 		empty_view[mem.TypeId]()
 	}
+	falsy_mask := tf_undefined | tf_null | tf_void | tf_never | tf_boolean_literal | tf_string_literal | tf_number_literal | tf_boolean | tf_string | tf_number | tf_big_int | tf_any | tf_unknown
 	for i in 0 .. td.scalar1 {
 		m := c.store.type_list_at(td.scalar0 + i)
 		mut keep_m := false
 		if prop := c.get_property_of_type(m, atom) {
 			if assume_true {
-				if (c.store.flags(c.remove_falsy_types(prop.prop_type)) & tf_never) == 0 {
+				pf := c.store.flags(prop.prop_type)
+				if (pf & falsy_mask) == 0 || (c.store.flags(c.remove_falsy_types(prop.prop_type)) & tf_never) == 0 {
 					keep_m = true
 				}
 			} else {
@@ -4754,6 +4900,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 	return disjoint
 }
 
+@[direct_array_access]
 fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeId, depth int) bool {
 	if a == mem.nil_type_id || b == mem.nil_type_id || a == b || depth > 2 {
 		return false
@@ -4767,7 +4914,7 @@ fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeI
 		return false
 	}
 	has_inter := ((af | bf) & tf_intersection) != 0
-	can_cache := depth == 0 && has_inter && u32(a) < u32(0x7FFF_FFFF)
+	can_cache := depth <= 1 && has_inter && u32(a) < u32(0x7FFF_FFFF)
 		&& u32(b) < u32(0x7FFF_FFFF) && c.def_cycle_seq == 0
 		&& c.resolving_declared_symbols.len == 0 && c.resolving_members.len == 0
 	mut pkey := u64(0)
