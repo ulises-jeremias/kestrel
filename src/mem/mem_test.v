@@ -1417,3 +1417,25 @@ fn test_wave36_atom_slot_table_16b_header_and_rehash() {
 		ids.free()
 	}
 }
+
+fn test_wave37_mem_eq_ptr_inline_and_long_parity() {
+	for n in 1 .. 80 {
+		mut a := []u8{len: n}
+		mut b := []u8{len: n}
+		for i in 0 .. n {
+			v := u8(`a` + (i % 26))
+			a[i] = v
+			b[i] = v
+		}
+		assert mem_eq_ptr(unsafe { &u8(a.data) }, unsafe { &u8(b.data) }, n)
+		for pos in [0, n / 2, n - 1] {
+			b[pos] ^= 1
+			assert !mem_eq_ptr(unsafe { &u8(a.data) }, unsafe { &u8(b.data) }, n)
+			b[pos] ^= 1
+		}
+		unsafe {
+			a.free()
+			b.free()
+		}
+	}
+}

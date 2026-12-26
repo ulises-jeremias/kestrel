@@ -602,11 +602,59 @@ fn make_atom_id(shard_idx int, local_idx u32) AtomId {
 	return AtomId((local_idx << atom_shard_bits) | u32(shard_idx))
 }
 
-// mem_eq_ptr compares two `len`-byte buffers via mem_eq_simd (inline word XOR <= 16 B,
-// U8x16 SIMD 17..64 B, C.memcmp > 64 B).
-@[inline]
-fn mem_eq_ptr(a &u8, b &u8, len int) bool {
+@[noinline; noescape: 'a'; nonnull: 'a']
+fn mem_eq_ptr_long(a &u8, b &u8, len int) bool {
 	return mem_eq_simd(a, b, len)
+}
+
+// mem_eq_ptr compares two `len`-byte buffers, inlining <= 16 B word XOR directly into
+// hot lock-free AtomTable lookups and keeping > 16 B SIMD out-of-line.
+@[inline; noescape: 'a'; nonnull: 'a']
+fn mem_eq_ptr(a &u8, b &u8, len int) bool {
+	if _unlikely_(len <= 0) {
+		return true
+	}
+	if _likely_(len <= 16) {
+		if len >= 8 {
+			mut a0 := u64(0)
+			mut b0 := u64(0)
+			mut a1 := u64(0)
+			mut b1 := u64(0)
+			unsafe {
+				C.memcpy(&a0, a, 8)
+				C.memcpy(&b0, b, 8)
+				C.memcpy(&a1, a + len - 8, 8)
+				C.memcpy(&b1, b + len - 8, 8)
+			}
+			return ((a0 ^ b0) | (a1 ^ b1)) == 0
+		}
+		if len >= 4 {
+			mut a0 := u32(0)
+			mut b0 := u32(0)
+			mut a1 := u32(0)
+			mut b1 := u32(0)
+			unsafe {
+				C.memcpy(&a0, a, 4)
+				C.memcpy(&b0, b, 4)
+				C.memcpy(&a1, a + len - 4, 4)
+				C.memcpy(&b1, b + len - 4, 4)
+			}
+			return ((a0 ^ b0) | (a1 ^ b1)) == 0
+		}
+		unsafe {
+			if a[0] != b[0] {
+				return false
+			}
+			if len >= 2 && a[1] != b[1] {
+				return false
+			}
+			if len >= 3 && a[2] != b[2] {
+				return false
+			}
+			return true
+		}
+	}
+	return mem_eq_ptr_long(a, b, len)
 }
 
 @[direct_array_access; inline; noescape: 'ptr'; nonnull: 'ptr']
@@ -621,18 +669,21 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, pt
 		}
 		if _likely_(u32(slot >> 32) == hash) {
 			aid := AtomId(u32(slot))
+			mut cand_ptr := unsafe { &u8(nil) }
+			mut cand_len := 0
 			if aid <= preseeded_count {
 				wk := well_known_atom_texts[aid]
-				if wk.len == len && mem_eq_ptr(unsafe { &u8(wk.str) }, ptr, len) {
-					return aid
-				}
+				cand_ptr = wk.str
+				cand_len = wk.len
 			} else {
 				local_idx := aid >> atom_shard_bits
 				seg, off := meta_seg_coords(local_idx)
 				meta := unsafe { s.meta_segs[seg][off] }
-				if _likely_(int(meta.len) == len && mem_eq_ptr(meta.ptr, ptr, len)) {
-					return aid
-				}
+				cand_ptr = meta.ptr
+				cand_len = int(meta.len)
+			}
+			if _likely_(cand_len == len && mem_eq_ptr(cand_ptr, ptr, len)) {
+				return aid
 			}
 		}
 		idx = (idx + 1) & mask

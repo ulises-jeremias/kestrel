@@ -834,6 +834,45 @@ fn res_is_clean_rel_subpath(s string) bool {
 }
 
 @[direct_array_access; inline]
+fn res_base_name_view(path string) string {
+	mut slash := -1
+	for i := path.len - 1; i >= 0; i-- {
+		c := path[i]
+		if c == `/` || c == `\\` {
+			slash = i
+			break
+		}
+	}
+	if slash < 0 {
+		return path
+	}
+	return unsafe {
+		string{
+			str:    path.str + slash + 1
+			len:    path.len - slash - 1
+			is_lit: 1
+		}
+	}
+}
+
+@[inline]
+fn res_is_declaration_file_name(file_name string) bool {
+	base := res_base_name_view(file_name)
+	for ext in fs.supported_declaration_extensions {
+		if base.ends_with(ext) {
+			return true
+		}
+	}
+	return base.ends_with(fs.ext_ts) && base.contains('.d.')
+}
+
+@[inline]
+fn res_has_impl_ts_file_extension(path string) bool {
+	return fs.file_extension_is_one_of(path, fs.supported_ts_implementation_extensions)
+		&& !res_is_declaration_file_name(path)
+}
+
+@[direct_array_access; inline]
 fn split_parent_base(path string) (string, string) {
 	if path == '' || res_has_u8(path, `\\`) || res_has_double_slash(path) {
 		return '', ''
@@ -853,6 +892,64 @@ fn split_parent_base(path string) (string, string) {
 		}
 	}
 	return parent, base
+}
+
+// split_parent_base_view returns non-owning (parent, base) string views into `path` with zero
+// heap allocation. Callers must NOT pass `parent` to C char* APIs without cloning first.
+@[direct_array_access; inline]
+fn split_parent_base_view(path string) (string, string) {
+	if path == '' || res_has_u8(path, `\\`) || res_has_double_slash(path) {
+		return '', ''
+	}
+	slash := res_last_index_u8(path, `/`)
+	if slash < 0 {
+		return '', ''
+	}
+	base := unsafe {
+		string{
+			str:    path.str + slash + 1
+			len:    path.len - slash - 1
+			is_lit: 1
+		}
+	}
+	if base == '' || base == '.' || base == '..' {
+		return '', ''
+	}
+	parent := if slash == 0 {
+		'/'
+	} else {
+		unsafe {
+			string{
+				str:    path.str
+				len:    slash
+				is_lit: 1
+			}
+		}
+	}
+	$if windows {
+		if parent.ends_with(':') {
+			return '', ''
+		}
+	}
+	return parent, base
+}
+
+@[direct_array_access; inline]
+fn trim_trailing_sep_view(path string) string {
+	if path.len > 1 && (path[path.len - 1] == `/` || path[path.len - 1] == `\\`) {
+		mut end := path.len
+		for end > 1 && (path[end - 1] == `/` || path[end - 1] == `\\`) {
+			end--
+		}
+		return unsafe {
+			string{
+				str:    path.str
+				len:    end
+				is_lit: 1
+			}
+		}
+	}
+	return path
 }
 
 @[direct_array_access; inline]
@@ -1042,6 +1139,15 @@ pub fn (mut r ModuleResolver) clear_caches() {
 		r.type_shards[i].entries = []TypeRefCacheItem{}
 		r.type_shards[i].mu.unlock()
 		r.fs_shards[i].mu.lock()
+		$if !gcboehm ? {
+			for k, _ in r.fs_shards[i].items {
+				if k.len > 0 && k.is_lit == 0 {
+					unsafe {
+						k.free()
+					}
+				}
+			}
+		}
 		unsafe {
 			r.fs_shards[i].items.free()
 		}
@@ -1078,6 +1184,15 @@ pub fn (mut r ModuleResolver) clear_caches() {
 	}
 	for i in 0 .. dir_listing_shards {
 		r.dir_listing_shards[i].mu.lock()
+		$if !gcboehm ? {
+			for k, _ in r.dir_listing_shards[i].items {
+				if k.len > 0 && k.is_lit == 0 {
+					unsafe {
+						k.free()
+					}
+				}
+			}
+		}
 		unsafe {
 			r.dir_listing_shards[i].items.free()
 		}
@@ -1096,7 +1211,7 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 	}
 	r.dir_listing_shards[psi].mu.runlock()
 
-	gp, pbase := split_parent_base(parent)
+	gp, pbase := split_parent_base_view(parent)
 	if gp != '' && pbase != '' {
 		gsi := dir_shard_for_key(gp)
 		r.dir_listing_shards[gsi].mu.rlock()
@@ -1107,11 +1222,19 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 				miss := DirListingEntry{
 					state: 1
 				}
+				owned_miss := parent.clone()
+				mut inserted := false
 				r.dir_listing_shards[psi].mu.lock()
-				if parent !in r.dir_listing_shards[psi].items {
-					r.dir_listing_shards[psi].items[parent.clone()] = miss
+				if owned_miss !in r.dir_listing_shards[psi].items {
+					r.dir_listing_shards[psi].items[owned_miss] = miss
+					inserted = true
 				}
 				r.dir_listing_shards[psi].mu.unlock()
+				if !inserted && owned_miss.len > 0 && owned_miss.is_lit == 0 {
+					unsafe {
+						owned_miss.free()
+					}
+				}
 				return miss
 			}
 		} else {
@@ -1119,21 +1242,35 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 		}
 	}
 
-	entries := r.vfs.get_accessible_entries(parent)
+	// Ensure NUL-terminated string before calling VFS (which passes char* to libc stat/opendir).
+	owned_parent := parent.clone()
+	entries := r.vfs.get_accessible_entries(owned_parent)
 	exists := entries.files.len > 0 || entries.directories.len > 0 || entries.symlinks.len > 0
-		|| r.vfs.directory_exists(parent)
+		|| r.vfs.directory_exists(owned_parent)
 	loaded := DirListingEntry{
 		state: if exists { u8(2) } else { u8(1) }
 		files: entries.files
 		dirs:  entries.directories
 	}
+	mut inserted := false
 	r.dir_listing_shards[psi].mu.lock()
-	if existing := r.dir_listing_shards[psi].items[parent] {
+	if existing := r.dir_listing_shards[psi].items[owned_parent] {
 		r.dir_listing_shards[psi].mu.unlock()
+		if owned_parent.len > 0 && owned_parent.is_lit == 0 {
+			unsafe {
+				owned_parent.free()
+			}
+		}
 		return existing
 	}
-	r.dir_listing_shards[psi].items[parent.clone()] = loaded
+	r.dir_listing_shards[psi].items[owned_parent] = loaded
+	inserted = true
 	r.dir_listing_shards[psi].mu.unlock()
+	if !inserted && owned_parent.len > 0 && owned_parent.is_lit == 0 {
+		unsafe {
+			owned_parent.free()
+		}
+	}
 	return loaded
 }
 
@@ -1143,8 +1280,8 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 		return r.vfs.directory_exists(path)
 	}
 	if r.use_case_sensitive_file_names {
-		trimmed := fs.remove_trailing_directory_separator(path)
-		parent, base := split_parent_base(trimmed)
+		trimmed := trim_trailing_sep_view(path)
+		parent, base := split_parent_base_view(trimmed)
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := r.get_or_load_dir_listing(parent)
@@ -1179,7 +1316,7 @@ fn (mut r ModuleResolver) cached_file_exists(path string) bool {
 		return r.vfs.file_exists(path)
 	}
 	if r.use_case_sensitive_file_names {
-		parent, base := split_parent_base(path)
+		parent, base := split_parent_base_view(path)
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := r.get_or_load_dir_listing(parent)
@@ -2018,8 +2155,8 @@ fn (mut s ResolutionState) dir_listing_for(parent string) DirListingEntry {
 @[inline]
 fn (mut s ResolutionState) cached_dir_exists(path string) bool {
 	if s.resolver.use_local_fs_cache && s.resolver.use_case_sensitive_file_names {
-		trimmed := fs.remove_trailing_directory_separator(path)
-		parent, base := split_parent_base(trimmed)
+		trimmed := trim_trailing_sep_view(path)
+		parent, base := split_parent_base_view(trimmed)
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := s.dir_listing_for(parent)
@@ -2032,7 +2169,7 @@ fn (mut s ResolutionState) cached_dir_exists(path string) bool {
 @[inline]
 fn (mut s ResolutionState) cached_file_exists(path string) bool {
 	if s.resolver.use_local_fs_cache && s.resolver.use_case_sensitive_file_names {
-		parent, base := split_parent_base(path)
+		parent, base := split_parent_base_view(path)
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := s.dir_listing_for(parent)
@@ -3614,7 +3751,7 @@ fn (mut s ResolutionState) try_adding_extensions_checked(extensionless string, e
 			false
 		}
 		if !has_suffixes {
-			parent, stem := split_parent_base(extensionless)
+			parent, stem := split_parent_base_view(extensionless)
 			if parent != '' && stem != '' && stem.len < 224
 				&& !parent.ends_with('/node_modules') && !parent.ends_with('/@types') {
 				ent := s.dir_listing_for(parent)
@@ -3764,7 +3901,7 @@ fn (mut s ResolutionState) try_adding_extensions_dispatch(extensionless string, 
 				}
 			}
 			if (exts & ext_flag_dts) != 0
-				&& !fs.is_declaration_file_name(extensionless + orig_ext) {
+				&& !res_is_declaration_file_name(extensionless + orig_ext) {
 				if r := s.try_extension('.d' + orig_ext + '.ts', extensionless, false) {
 					return r
 				}
@@ -3960,8 +4097,8 @@ fn (mut s ResolutionState) dir_field_loader(exts int, cand string, package_file 
 }
 
 fn (mut s ResolutionState) load_file_name_from_package_json_field(exts int, cand string, pkg_json_val string) ?InternalResolved {
-	if ((exts & ext_flag_ts) != 0 && fs.has_implementation_ts_file_extension(cand))
-		|| ((exts & ext_flag_dts) != 0 && fs.is_declaration_file_name(cand)) {
+	if ((exts & ext_flag_ts) != 0 && res_has_impl_ts_file_extension(cand))
+		|| ((exts & ext_flag_dts) != 0 && res_is_declaration_file_name(cand)) {
 		path, ok := s.try_file(cand)
 		if ok {
 			ext := try_extract_ts_extension(path)

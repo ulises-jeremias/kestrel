@@ -1474,3 +1474,27 @@ fn test_wave36_resolver_realloc_cache_growth_and_clear() {
 	assert r_after.resolved_file_name == '/w36/node_modules/pkg_w36/dist/index.d.ts'
 	resolver.clear_caches()
 }
+
+fn test_wave37_split_parent_base_view_and_dir_listing_zero_leak() {
+	p1, b1 := split_parent_base_view('/a/b/c.ts')
+	assert p1 == '/a/b' && b1 == 'c.ts'
+	p2, b2 := split_parent_base_view('/root.ts')
+	assert p2 == '/' && b2 == 'root.ts'
+	p3, b3 := split_parent_base_view('/a/b/')
+	assert p3 == '' && b3 == ''
+	assert trim_trailing_sep_view('/a/b///') == '/a/b'
+	assert trim_trailing_sep_view('/') == '/'
+
+	mut ov := make_test_vfs('/w37')
+	ov.set_overlay('/w37/src/sub/target.ts', 'export const ok = 1;', 1)
+	ov.set_overlay('/w37/src/entry.ts', '', 1)
+	mut resolver := new_module_resolver(ov, '/w37', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+	})
+	assert resolver.cached_file_exists('/w37/src/sub/target.ts')
+	assert !resolver.cached_file_exists('/w37/src/sub/nope.ts')
+	assert !resolver.cached_dir_exists('/w37/src/missing_parent/sub')
+	assert resolver.cached_dir_exists('/w37/src/sub/')
+	resolver.clear_caches()
+}
