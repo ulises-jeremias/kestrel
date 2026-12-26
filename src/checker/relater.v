@@ -1549,11 +1549,36 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 
 	// 3. Union target: source must be related to at least one member of target
 	if (tf & tf_union) != 0 {
+		t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
+		if td.scalar1 <= 4 && state.error_node == mem.nil_node_id
+			&& (sf & (tf_object | tf_type_parameter | tf_indexed_access | tf_intersection | tf_conditional)) == 0 {
+			for i in 0 .. td.scalar1 {
+				m := if !isnil(t_ptr) {
+					unsafe { t_ptr[i] }
+				} else {
+					c.store.type_list_at(td.scalar0 + i)
+				}
+				if m == source {
+					return .true_
+				}
+			}
+			for i in 0 .. td.scalar1 {
+				m := if !isnil(t_ptr) {
+					unsafe { t_ptr[i] }
+				} else {
+					c.store.type_list_at(td.scalar0 + i)
+				}
+				r := c.relate_types(source, m, mut state)
+				if r != .false_ {
+					return r
+				}
+			}
+			return .false_
+		}
 		rel_idx := int(state.kind)
 		can_skip_false := state.error_node == mem.nil_node_id || state.error_code != 0
 			|| state.in_signature || state.depth >= 3
 		src_cacheable := (sf & tf_cacheable_rel) != 0 && !state.has_override_for(source)
-		t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 		mut skip_mask := u64(0)
 		mut non_skipped := 0
 		for i in 0 .. td.scalar1 {
