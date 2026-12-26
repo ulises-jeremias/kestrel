@@ -168,22 +168,9 @@ pub fn (mut m FlatMapU32) set(key u32, val u32) {
 	}
 }
 
-// get retrieves the value mapped to `key`, or none if absent.
-@[direct_array_access; inline; noalloc]
-pub fn (m &FlatMapU32) get(key u32) ?u32 {
-	if m.len == 0 {
-		return none
-	}
-	if key == empty_key_u32 {
-		return if m.has_empty_key { m.empty_key_val } else { none }
-	}
-	if key == tombstone_key_u32 {
-		return if m.has_tomb_key { m.tomb_key_val } else { none }
-	}
-	if m.slots.len == 0 {
-		return none
-	}
-	mut idx := hash_u32(key) & m.mask
+@[direct_array_access; noinline]
+fn (m &FlatMapU32) get_probe(start_idx u32, key u32) ?u32 {
+	mut idx := start_idx
 	for {
 		k := m.slots[idx].key
 		if k == key {
@@ -197,22 +184,35 @@ pub fn (m &FlatMapU32) get(key u32) ?u32 {
 	return none
 }
 
-// get_or_default returns the mapped value for `key` or `default_val` if absent.
+// get retrieves the value mapped to `key`, or none if absent.
 @[direct_array_access; inline; noalloc]
-pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
-	if m.len == 0 {
-		return default_val
+pub fn (m &FlatMapU32) get(key u32) ?u32 {
+	if _unlikely_(m.len == 0) {
+		return none
 	}
-	if key == empty_key_u32 {
-		return if m.has_empty_key { m.empty_key_val } else { default_val }
+	if _unlikely_(key == empty_key_u32) {
+		return if m.has_empty_key { m.empty_key_val } else { none }
 	}
-	if key == tombstone_key_u32 {
-		return if m.has_tomb_key { m.tomb_key_val } else { default_val }
+	if _unlikely_(key == tombstone_key_u32) {
+		return if m.has_tomb_key { m.tomb_key_val } else { none }
 	}
-	if m.slots.len == 0 {
-		return default_val
+	if _unlikely_(m.slots.len == 0) {
+		return none
 	}
-	mut idx := hash_u32(key) & m.mask
+	idx := hash_u32(key) & m.mask
+	k := m.slots[idx].key
+	if _likely_(k == key) {
+		return m.slots[idx].val
+	}
+	if _likely_(k == empty_key_u32) {
+		return none
+	}
+	return m.get_probe((idx + 1) & m.mask, key)
+}
+
+@[direct_array_access; noinline]
+fn (m &FlatMapU32) get_or_default_probe(start_idx u32, key u32, default_val u32) u32 {
+	mut idx := start_idx
 	for {
 		k := m.slots[idx].key
 		if k == key {
@@ -224,6 +224,32 @@ pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
 		idx = (idx + 1) & m.mask
 	}
 	return default_val
+}
+
+// get_or_default returns the mapped value for `key` or `default_val` if absent.
+@[direct_array_access; inline; noalloc]
+pub fn (m &FlatMapU32) get_or_default(key u32, default_val u32) u32 {
+	if _unlikely_(m.len == 0) {
+		return default_val
+	}
+	if _unlikely_(key == empty_key_u32) {
+		return if m.has_empty_key { m.empty_key_val } else { default_val }
+	}
+	if _unlikely_(key == tombstone_key_u32) {
+		return if m.has_tomb_key { m.tomb_key_val } else { default_val }
+	}
+	if _unlikely_(m.slots.len == 0) {
+		return default_val
+	}
+	idx := hash_u32(key) & m.mask
+	k := m.slots[idx].key
+	if _likely_(k == key) {
+		return m.slots[idx].val
+	}
+	if _likely_(k == empty_key_u32) {
+		return default_val
+	}
+	return m.get_or_default_probe((idx + 1) & m.mask, key, default_val)
 }
 
 // contains returns true if `key` exists in the map.
@@ -472,13 +498,8 @@ pub fn (mut m FlatMap[V]) set(key u32, val V) {
 	}
 }
 
-// get returns the value mapped to `key`, or none if absent.
-@[direct_array_access]
-pub fn (m &FlatMap[V]) get(key u32) ?V {
-	if m.len == 0 || m.keys.len == 0 {
-		return none
-	}
-	h := hash_u32(key)
+@[direct_array_access; noinline]
+fn (m &FlatMap[V]) get_slow(h u32, key u32) ?V {
 	h2 := u8(h & 0x7f)
 	splat_h2 := splat_u8x16_fast(h2)
 	splat_empty := splat_u8x16_fast(swiss_empty)
@@ -502,6 +523,36 @@ pub fn (m &FlatMap[V]) get(key u32) ?V {
 		pos = (pos + step) & m.mask
 	}
 	return none
+}
+
+// get returns the value mapped to `key`, or none if absent.
+@[direct_array_access; inline]
+pub fn (m &FlatMap[V]) get(key u32) ?V {
+	if _unlikely_(m.len == 0 || m.keys.len == 0) {
+		return none
+	}
+	h := hash_u32(key)
+	h2 := u8(h & 0x7f)
+	splat_h2 := splat_u8x16_fast(h2)
+	splat_empty := splat_u8x16_fast(swiss_empty)
+	pos := (h >> 7) & m.mask
+	grp := load_u8x16(m.ctrl, int(pos))
+	eq_mask := grp.eq(splat_h2).bitmask()
+	if eq_mask != 0 {
+		bit := bits.trailing_zeros_16(eq_mask)
+		idx := (pos + u32(bit)) & m.mask
+		if _likely_(m.keys[idx] == key) {
+			return m.vals[idx]
+		}
+		if (eq_mask & (eq_mask - 1)) == 0 && grp.eq(splat_empty).bitmask() != 0 {
+			return none
+		}
+		return m.get_slow(h, key)
+	}
+	if _likely_(grp.eq(splat_empty).bitmask() != 0) {
+		return none
+	}
+	return m.get_slow(h, key)
 }
 
 // delete removes `key` and returns true if present.
@@ -765,14 +816,9 @@ pub fn (mut m FlatMapU64[V]) set(key u64, val V) {
 	}
 }
 
-// get returns the value mapped to `key`, or none if absent.
-@[inline]
-pub fn (m &FlatMapU64[V]) get(key u64) ?V {
-	if _unlikely_(m.len == 0 || m.cap == 0) {
-		return none
-	}
-	live := u16(m.gen << 1)
-	mut idx := hash_u64(key) & m.mask
+@[direct_array_access; noinline]
+fn (m &FlatMapU64[V]) get_probe(start_idx u64, live u16, key u64) ?V {
+	mut idx := start_idx
 	for {
 		st := unsafe { m.states[idx] }
 		if st < live {
@@ -786,14 +832,27 @@ pub fn (m &FlatMapU64[V]) get(key u64) ?V {
 	return none
 }
 
-// get_or_default returns the value mapped to `key`, or `default_val` if absent.
-@[inline]
-pub fn (m &FlatMapU64[V]) get_or_default(key u64, default_val V) V {
+// get returns the value mapped to `key`, or none if absent.
+@[direct_array_access; inline]
+pub fn (m &FlatMapU64[V]) get(key u64) ?V {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
-		return default_val
+		return none
 	}
 	live := u16(m.gen << 1)
-	mut idx := hash_u64(key) & m.mask
+	idx := hash_u64(key) & m.mask
+	st := unsafe { m.states[idx] }
+	if st < live {
+		return none
+	}
+	if _likely_(st == live && unsafe { m.keys[idx] } == key) {
+		return unsafe { m.vals[idx] }
+	}
+	return m.get_probe((idx + 1) & m.mask, live, key)
+}
+
+@[direct_array_access; noinline]
+fn (m &FlatMapU64[V]) get_or_default_probe(start_idx u64, live u16, key u64, default_val V) V {
+	mut idx := start_idx
 	for {
 		st := unsafe { m.states[idx] }
 		if st < live {
@@ -807,14 +866,27 @@ pub fn (m &FlatMapU64[V]) get_or_default(key u64, default_val V) V {
 	return default_val
 }
 
-// contains returns true if `key` exists in the map.
-@[inline]
-pub fn (m &FlatMapU64[V]) contains(key u64) bool {
+// get_or_default returns the value mapped to `key`, or `default_val` if absent.
+@[direct_array_access; inline]
+pub fn (m &FlatMapU64[V]) get_or_default(key u64, default_val V) V {
 	if _unlikely_(m.len == 0 || m.cap == 0) {
-		return false
+		return default_val
 	}
 	live := u16(m.gen << 1)
-	mut idx := hash_u64(key) & m.mask
+	idx := hash_u64(key) & m.mask
+	st := unsafe { m.states[idx] }
+	if st < live {
+		return default_val
+	}
+	if _likely_(st == live && unsafe { m.keys[idx] } == key) {
+		return unsafe { m.vals[idx] }
+	}
+	return m.get_or_default_probe((idx + 1) & m.mask, live, key, default_val)
+}
+
+@[direct_array_access; noinline]
+fn (m &FlatMapU64[V]) contains_probe(start_idx u64, live u16, key u64) bool {
+	mut idx := start_idx
 	for {
 		st := unsafe { m.states[idx] }
 		if st < live {
@@ -826,6 +898,24 @@ pub fn (m &FlatMapU64[V]) contains(key u64) bool {
 		idx = (idx + 1) & m.mask
 	}
 	return false
+}
+
+// contains returns true if `key` exists in the map.
+@[direct_array_access; inline]
+pub fn (m &FlatMapU64[V]) contains(key u64) bool {
+	if _unlikely_(m.len == 0 || m.cap == 0) {
+		return false
+	}
+	live := u16(m.gen << 1)
+	idx := hash_u64(key) & m.mask
+	st := unsafe { m.states[idx] }
+	if st < live {
+		return false
+	}
+	if _likely_(st == live && unsafe { m.keys[idx] } == key) {
+		return true
+	}
+	return m.contains_probe((idx + 1) & m.mask, live, key)
 }
 
 // delete removes `key` and returns true if it was present.
@@ -1105,13 +1195,8 @@ pub fn (mut m SwissMapU64[V]) set(key u64, val V) {
 	}
 }
 
-// get returns the value mapped to `key`, or none if absent.
-@[inline]
-pub fn (m &SwissMapU64[V]) get(key u64) ?V {
-	if _unlikely_(m.len == 0 || m.cap == 0) {
-		return none
-	}
-	h := hash_u64(key)
+@[direct_array_access; noinline]
+fn (m &SwissMapU64[V]) get_slow(h u64, key u64) ?V {
 	h2 := u8(h & 0x7f)
 	splat_h2 := splat_u8x16_fast(h2)
 	splat_empty := splat_u8x16_fast(swiss_empty)
@@ -1135,6 +1220,36 @@ pub fn (m &SwissMapU64[V]) get(key u64) ?V {
 		pos = (pos + step) & m.mask
 	}
 	return none
+}
+
+// get returns the value mapped to `key`, or none if absent.
+@[direct_array_access; inline]
+pub fn (m &SwissMapU64[V]) get(key u64) ?V {
+	if _unlikely_(m.len == 0 || m.cap == 0) {
+		return none
+	}
+	h := hash_u64(key)
+	h2 := u8(h & 0x7f)
+	splat_h2 := splat_u8x16_fast(h2)
+	splat_empty := splat_u8x16_fast(swiss_empty)
+	pos := (h >> 7) & m.mask
+	grp := load_u8x16_ptr(unsafe { m.ctrl + pos })
+	eq_mask := grp.eq(splat_h2).bitmask()
+	if eq_mask != 0 {
+		bit := bits.trailing_zeros_16(eq_mask)
+		idx := (pos + u64(bit)) & m.mask
+		if _likely_(unsafe { m.keys[idx] } == key) {
+			return unsafe { m.vals[idx] }
+		}
+		if (eq_mask & (eq_mask - 1)) == 0 && grp.eq(splat_empty).bitmask() != 0 {
+			return none
+		}
+		return m.get_slow(h, key)
+	}
+	if _likely_(grp.eq(splat_empty).bitmask() != 0) {
+		return none
+	}
+	return m.get_slow(h, key)
 }
 
 // get_or_default returns the value mapped to `key`, or `default_val` if absent.
