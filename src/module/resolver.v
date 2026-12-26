@@ -1674,6 +1674,19 @@ pub fn (mut r ModuleResolver) get_parsed_patterns_for_paths(opts &CompilerOption
 	return ParsedPatterns{}
 }
 
+const empty_trace_entries = []TraceEntry{}
+const empty_nm_chain = []NmDirPair{}
+
+@[direct_array_access; inline]
+fn str_slice_contains(arr []string, target string) bool {
+	for s in arr {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
 const conds_import_types_node = ['import', 'types', 'node']
 const conds_import_types = ['import', 'types']
 const conds_import_node = ['import', 'node']
@@ -1793,7 +1806,7 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 		if cached := r.get_cached_module(containing_dir, module_name, resolution_mode,
 			redirect_name) {
 			res_free_unowned(containing_dir, dir_borrowed)
-			return cached, []TraceEntry{}
+			return cached, empty_trace_entries
 		}
 	}
 
@@ -1803,45 +1816,32 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 	mut resolve_json := false
 	mut node_features := 0
 	mut node_conds := []string{}
-	if red := redirect {
-		eff_kind = if red.compiler_options.module_resolution == .classic
-			|| red.compiler_options.module_resolution == .node10 {
-			red.compiler_options.module_resolution
-		} else {
-			red.compiler_options.get_module_resolution_kind()
-		}
-		allow_js_opt = red.compiler_options.get_allow_js()
-		no_dts = red.compiler_options.no_dts_resolution == .ts_true
-		resolve_json = red.compiler_options.get_resolve_json_module()
-		if eff_kind == .bundler {
-			node_features = get_node_resolution_features(&red.compiler_options)
-		}
-		if eff_kind != .node10 && eff_kind != .classic {
-			node_conds = get_conditions(&red.compiler_options, resolution_mode)
-		}
+	opts_ptr := if red := redirect {
+		&red.compiler_options
 	} else {
-		eff_kind = if r.compiler_options.module_resolution == .classic
-			|| r.compiler_options.module_resolution == .node10 {
-			r.compiler_options.module_resolution
-		} else {
-			r.compiler_options.get_module_resolution_kind()
-		}
-		allow_js_opt = r.compiler_options.get_allow_js()
-		no_dts = r.compiler_options.no_dts_resolution == .ts_true
-		resolve_json = r.compiler_options.get_resolve_json_module()
-		if eff_kind == .bundler {
-			node_features = get_node_resolution_features(&r.compiler_options)
-		}
-		if eff_kind != .node10 && eff_kind != .classic {
-			node_conds = get_conditions(&r.compiler_options, resolution_mode)
-		}
+		&r.compiler_options
+	}
+	eff_kind = if opts_ptr.module_resolution == .classic
+		|| opts_ptr.module_resolution == .node10 {
+		opts_ptr.module_resolution
+	} else {
+		opts_ptr.get_module_resolution_kind()
+	}
+	allow_js_opt = opts_ptr.get_allow_js()
+	no_dts = opts_ptr.no_dts_resolution == .ts_true
+	resolve_json = opts_ptr.get_resolve_json_module()
+	if eff_kind == .bundler {
+		node_features = get_node_resolution_features(opts_ptr)
+	}
+	if eff_kind != .node10 && eff_kind != .classic {
+		node_conds = get_conditions(opts_ptr, resolution_mode)
 	}
 	effective_kind := eff_kind
 
 	can_nonrel := !trace_enabled && effective_kind != .classic
 		&& r.typings_location == '' && res_is_clean_abs_posix(containing_dir)
 		&& !fs.is_external_module_name_relative(module_name) && !module_name.starts_with('#')
-	mut nonrel_chain := []NmDirPair{}
+	mut nonrel_chain := unsafe { empty_nm_chain }
 	mut has_nonrel_chain := false
 	mut nonrel_chain_sig := u64(0)
 	mut nonrel_chain_len := 0
@@ -1861,12 +1861,13 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 			r.set_cached_module(containing_dir, module_name, resolution_mode, redirect_name,
 				cached_nr)
 			res_free_unowned(containing_dir, dir_borrowed)
-			return cached_nr, []TraceEntry{}
+			return cached_nr, empty_trace_entries
 		}
 	}
 
-	mut traces := []TraceEntry{}
+	mut traces := unsafe { empty_trace_entries }
 	if _unlikely_(trace_enabled) {
+		traces = []TraceEntry{cap: 16}
 		traces << TraceEntry{
 			code: 6086 // ======== Resolving module '{0}' from '{1}'. ========
 			args: [module_name, containing_file]
@@ -1894,11 +1895,7 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 		trace_enabled:        trace_enabled
 		name:                 module_name
 		containing_directory: containing_dir
-		compiler_options:     if red := redirect {
-			red.compiler_options
-		} else {
-			r.compiler_options
-		}
+		compiler_options:     unsafe { opts_ptr }
 		nm_chain:             nonrel_chain
 		has_nm_chain:         has_nonrel_chain
 	}
@@ -2006,7 +2003,7 @@ pub fn (mut r ModuleResolver) resolve_config(module_name string, containing_file
 		features:             feature_nodenext_default
 		esm_mode:             false
 		conditions:           get_conditions(&opts, .commonjs)
-		compiler_options:     opts
+		compiler_options:     unsafe { &opts }
 	}
 	res := state.resolve_node_like()
 	res_free_unowned(containing_dir, dir_borrowed)
@@ -2014,7 +2011,7 @@ pub fn (mut r ModuleResolver) resolve_config(module_name string, containing_file
 }
 
 pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name string, containing_file string, resolution_mode ResolutionMode, redirect ?ResolvedProjectRef) (ResolvedTypeReferenceDirective, []TraceEntry) {
-	opts := if red := redirect { red.compiler_options } else { r.compiler_options }
+	opts := if red := redirect { &red.compiler_options } else { &r.compiler_options }
 	redirect_name := if red := redirect { red.config_name } else { '' }
 	from_inferred := containing_file.ends_with('__inferred type names__.ts')
 	mut containing_dir, mut dir_borrowed := res_dir_view_checked(containing_file)
@@ -2050,7 +2047,7 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 				cached := item.val
 				r.type_shards[si].mu.runlock()
 				res_free_unowned(containing_dir, dir_borrowed)
-				return cached, []TraceEntry{}
+				return cached, empty_trace_entries
 			}
 			cur = int(item.next) + 1
 		}
@@ -2064,16 +2061,16 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 		name:                 type_ref_name
 		containing_directory: containing_dir
 		extensions:           ext_flag_dts
-		compiler_options:     opts
+		compiler_options:     unsafe { opts }
 	}
 	if mr == .node16 || mr == .nodenext || mr == .bundler {
 		state.features = match mr {
 			.node16 { feature_node16_default }
 			.nodenext { feature_nodenext_default }
-			else { get_node_resolution_features(&opts) }
+			else { get_node_resolution_features(opts) }
 		}
 		state.esm_mode = (mr == .node16 || mr == .nodenext) && effective_mode == .esnext
-		state.conditions = get_conditions(&opts, effective_mode)
+		state.conditions = get_conditions(opts, effective_mode)
 	}
 
 	res := state.resolve_type_reference_directive(type_roots, from_config, from_inferred)
@@ -2105,7 +2102,7 @@ pub fn (mut r ModuleResolver) get_package_scope_for_path(directory string) ?&Inf
 	}
 	mut state := ResolutionState{
 		resolver:         unsafe { r }
-		compiler_options: r.compiler_options
+		compiler_options: unsafe { &r.compiler_options }
 	}
 	return state.get_package_scope_for_path(directory)
 }
@@ -2158,7 +2155,7 @@ fn (mut r ModuleResolver) try_resolve_from_typings_location(module_name string, 
 		name:                 module_name
 		containing_directory: containing_dir
 		extensions:           ext_flag_dts
-		compiler_options:     r.compiler_options
+		compiler_options:     unsafe { &r.compiler_options }
 	}
 	global_res_opt := state.load_module_from_immediate_node_modules_directory(ext_flag_dts,
 		r.typings_location, false)
@@ -2253,7 +2250,7 @@ mut:
 	esm_mode                     bool
 	conditions                   []string
 	extensions                   int
-	compiler_options             CompilerOptions
+	compiler_options             &CompilerOptions = unsafe { nil }
 	resolve_package_dir_only     bool
 	candidate_ending_from_config bool
 	paths_matched                bool
@@ -2472,7 +2469,7 @@ fn (mut s ResolutionState) resolve_node_like() ResolvedModule {
 		&& !fs.is_external_module_name_relative(s.name) && result.is_resolved()
 		&& result.is_external_library_import
 		&& !extension_is_ok(ext_flag_ts | ext_flag_dts, result.extension)
-		&& 'import' in s.conditions {
+		&& str_slice_contains(s.conditions, 'import') {
 		save_features := s.features
 		save_ext := s.extensions
 		diag_count := s.diagnostics.len
@@ -4117,7 +4114,7 @@ fn (mut s ResolutionState) try_adding_extensions_dispatch(extensionless string, 
 			return none
 		}
 		else {
-			if orig_ext in s.resolver.extra_extensions {
+			if str_slice_contains(s.resolver.extra_extensions, orig_ext) {
 				if r := s.try_extension(orig_ext, extensionless, false) {
 					mut res := r
 					res.resolved_using_extra_ext = true
@@ -4779,10 +4776,10 @@ fn (mut s ResolutionState) get_original_and_resolved_file_name(file_name string)
 }
 
 fn (s &ResolutionState) condition_matches(cond string) bool {
-	if cond == 'default' || cond in s.conditions {
+	if cond == 'default' || str_slice_contains(s.conditions, cond) {
 		return true
 	}
-	if 'types' !in s.conditions {
+	if !str_slice_contains(s.conditions, 'types') {
 		return false
 	}
 	return is_applicable_versioned_types_key(cond)

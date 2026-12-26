@@ -776,10 +776,17 @@ pub fn create_program(opts ProgramOptions) &Program {
 	// 1. Validate & queue root files
 	allow_js := prog.options.get_allow_js()
 	resolve_json := prog.options.resolve_json_module.is_true()
+	trust_wildcard_roots := opts.literal_file_names_len >= 0 && !isnil(opts.sharded_fs_cache)
+		&& is_os_fs && case_sensitive
+	validate_limit := if trust_wildcard_roots {
+		opts.literal_file_names_len
+	} else {
+		opts.root_names.len
+	}
 	mut pre_root_abs := []string{}
 	mut pre_root_exists := []bool{}
-	if is_os_fs && !prog.options.single_threaded.is_true() && opts.root_names.len >= 512 {
-		rn := opts.root_names.len
+	if is_os_fs && !prog.options.single_threaded.is_true() && validate_limit >= 512 {
+		rn := validate_limit
 		pre_root_abs = []string{len: rn}
 		pre_root_exists = []bool{len: rn}
 		rw_cpus := runtime.nr_cpus()
@@ -820,9 +827,28 @@ pub fn create_program(opts ProgramOptions) &Program {
 		}
 	}
 	for idx, raw_root in opts.root_names {
+		if trust_wildcard_roots && idx >= opts.literal_file_names_len {
+			abs := if raw_root.len > 0 && raw_root[0] == `/` && !needs_path_norm(raw_root) {
+				raw_root
+			} else {
+				fs.get_normalized_absolute_path(raw_root, cur_dir)
+			}
+			p_slot := i32(initial_queue.len)
+			if seen_pool.insert_if_absent(abs, p_slot) {
+				initial_queue << PendingFileJob{
+					file_name:  abs
+					canon_path: abs
+					is_root:    true
+					pool_idx:   p_slot
+					reason:     if explain { 'Root file specified for compilation' } else { '' }
+				}
+			}
+			continue
+		}
 		from_tsconfig_files := opts.literal_file_names_len >= 0
 			&& idx < opts.literal_file_names_len
-		abs := if pre_root_abs.len == opts.root_names.len && pre_root_abs[idx] != '' {
+		abs := if pre_root_abs.len == validate_limit && idx < validate_limit
+			&& pre_root_abs[idx] != '' {
 			pre_root_abs[idx]
 		} else if raw_root.len > 0 && raw_root[0] == `/` && !needs_path_norm(raw_root) {
 			raw_root
@@ -832,12 +858,12 @@ pub fn create_program(opts ProgramOptions) &Program {
 		display_path := if from_tsconfig_files { abs } else { raw_root }
 		reason_code := if from_tsconfig_files { u32(1409) } else { u32(1427) }
 		canon := if case_sensitive { abs } else { fs.get_canonical_file_name(abs, case_sensitive) }
-		exists := if pre_root_exists.len == opts.root_names.len {
+		exists := if pre_root_exists.len == validate_limit && idx < validate_limit {
 			pre_root_exists[idx]
 		} else {
 			eff_fs.file_exists(abs)
 		}
-		if pre_root_abs.len == opts.root_names.len {
+		if pre_root_abs.len == validate_limit && idx < validate_limit {
 			pre_root_abs[idx] = ''
 		}
 		if !exists {
@@ -1049,13 +1075,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 		mut klib_scratch := []u8{cap: 65536}
 		mut dyn_remap_buf := []mem.AtomId{}
 		read_scratch := unsafe { &u8(mem.alloc_noscan_raw(65537)) }
-		for queue.head < queue.len {
+		for queue.len > 0 {
 			if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 				prog.cancelled = true
 				break
 			}
-			q_item := queue.at(queue.head)
-			queue.head++
+			queue.len--
+			q_item := queue.at(queue.len)
 			p_idx := int(q_item & q_pool_idx_mask)
 			mut r := parsed_pool.slot_ptr(p_idx)
 			process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
@@ -2381,12 +2407,48 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	precompute_imp_spans := opts.composite.is_true() && opts.no_check.is_true()
 		&& opts.no_emit.is_true()
 
+	mut last_slash := -1
+	mut has_bs := false
+	for i := sf.file_name.len - 1; i >= 0; i-- {
+		ch := sf.file_name[i]
+		if ch == `/` {
+			last_slash = i
+			break
+		}
+		if ch == `\\` || ch == `:` {
+			has_bs = true
+			break
+		}
+	}
+	mut file_dir := ''
+	mut alloc_dir := false
+	if !has_bs && last_slash >= 0 {
+		dlen := if last_slash == 0 { 1 } else { last_slash }
+		file_dir = unsafe {
+			string{
+				str:    sf.file_name.str
+				len:    dlen
+				is_lit: 1
+			}
+		}
+	} else {
+		file_dir = fs.get_directory_path(sf.file_name)
+		alloc_dir = true
+	}
+	defer {
+		if alloc_dir && file_dir.len > 0 && file_dir.is_lit == 0 {
+			unsafe {
+				file_dir.free()
+			}
+		}
+	}
+
 	mk := opts.get_emit_module_kind()
 	mr := opts.get_module_resolution_kind()
 	res_mode := if job.is_lib {
 		tsmod.ResolutionMode.commonjs
 	} else {
-		rmc.get_or_resolve(sf.file_name, eff_res, mk, mr)
+		rmc.get_or_resolve_dir(sf.file_name, file_dir, eff_res, mk, mr)
 	}
 	if trace_timings {
 		t_mode1 := time.sys_mono_now()
@@ -2417,43 +2479,8 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		}
 		return
 	}
-	mut last_slash := -1
-	mut has_bs := false
-	for i := sf.file_name.len - 1; i >= 0; i-- {
-		ch := sf.file_name[i]
-		if ch == `/` {
-			last_slash = i
-			break
-		}
-		if ch == `\\` || ch == `:` {
-			has_bs = true
-			break
-		}
-	}
-	mut file_dir := ''
-	mut alloc_dir := false
-	if !has_bs && last_slash >= 0 {
-		dlen := if last_slash == 0 { 1 } else { last_slash }
-		file_dir = unsafe {
-			string{
-				str:    sf.file_name.str
-				len:    dlen
-				is_lit: 1
-			}
-		}
-	} else {
-		file_dir = fs.get_directory_path(sf.file_name)
-		alloc_dir = true
-	}
 	if trace_res && !job.is_lib && file_dir != '' && mr != .node16 && mr != .nodenext {
 		_ = eff_res.get_package_scope_for_path(file_dir)
-	}
-	defer {
-		if alloc_dir && file_dir.len > 0 && file_dir.is_lit == 0 {
-			unsafe {
-				file_dir.free()
-			}
-		}
 	}
 	cap_refs := sf.imports.len + sf.referenced_files.len + sf.type_reference_directives.len +
 		sf.lib_directives.len + (if jsx_spec != '' { 1 } else { 0 }) +
@@ -2933,9 +2960,13 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult, drop_lines bool, bor
 	has_diags := sf.parse_diagnostics.len > 0 || sf.js_diagnostics.len > 0
 		|| sf.jsdoc_diagnostics.len > 0 || (!isnil(bf) && bf.bind_diagnostics.len > 0)
 		|| res.missing_refs.len > 0
+	res.no_check_lines = if !isnil(sf.line_map.line_starts.data) && sf.line_map.line_starts.len > 0 {
+		u32(sf.line_map.line_count())
+	} else {
+		res.no_check_lines
+	}
 	if !has_diags {
 		if drop_lines {
-			res.no_check_lines = u32(sf.line_map.line_count())
 			unsafe {
 				ls_ptr := sf.line_starts.data
 				lm_ptr := sf.line_map.line_starts.data
@@ -3335,16 +3366,17 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 			&& fs.is_declaration_file_name(job.file_name)
 		skip_lib_flows := opts.list_files_only.is_true() || opts.no_check.is_true()
 			|| opts.skip_lib_check.is_true() || opts.skip_default_lib_check.is_true()
-		want_diag_stats := opts.diagnostics.is_true() || opts.extended_diagnostics.is_true()
-		list_only := (opts.list_files_only.is_true() || (drop_no_check && !want_diag_stats))
-			&& !want_diag_stats
-		if sf_snap, bf_snap, _, chash := lc.try_instantiate_fast_ex_buf(job.lib_base,
+		list_only := opts.list_files_only.is_true() || drop_no_check
+		if sf_snap, bf_snap, _, chash, klib_lines := lc.try_instantiate_fast_ex_buf_with_lines(job.lib_base,
 			job.file_name, job.canon_path, target, atoms, 0, compute_hash, skip_lib_text,
 			skip_lib_flows, list_only, mut klib_scratch, mut dyn_remap_buf) {
 			res.ok = true
 			res.sf = sf_snap
 			res.bf = bf_snap
 			res.content_hash = chash
+			if klib_lines > 0 {
+				res.no_check_lines = klib_lines
+			}
 			if want_diag_times {
 				dt := time.sys_mono_now() - t0
 				res.parse_ns = dt
@@ -3459,8 +3491,7 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	}, text, sk, atoms, mut worker_nc, cancel, !drop_no_check || job.is_lib)
 	tp1 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 
-	want_diag_stats := opts.diagnostics.is_true() || opts.extended_diagnostics.is_true()
-	skip_bind := drop_no_check && !job.is_lib && !want_diag_stats
+	skip_bind := drop_no_check && !job.is_lib
 	mut bf_ptr := unsafe { &binder.BoundFile(nil) }
 	mut tb1 := tp1
 	if !skip_bind {
@@ -4189,7 +4220,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if d.category == .error {
 			has_global_or_syntax_error = true
 		}
-		if d.code in [u32(6263), 7042] {
+		if d.code == 6263 || d.code == 7042 {
 			bind_and_sem_diags << d
 			if d.file_id != mem.nil_file_id {
 				res_diag_locs[(u64(d.file_id) << 32) | u64(u32(d.start))] = true
