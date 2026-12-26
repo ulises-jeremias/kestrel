@@ -14,7 +14,7 @@
 | `microsoft/TypeScript` | `7.2.0-dev.20261208.1` | `37bcb0e907ba5311a7f012e9d105a3fbe6da7922` | `lib/lib*.d.ts`, `lib/loc/*.json.gz` (via `ts-rattle/lib`) |
 | `oxc-project/tsrs` | `main` | `514f4ae347549e8a59c9e21fc9120dae6ee866bd` | `crates/tsrs_*` (arena/SoA AST, adaptive checker pool, `--fast`) |
 | `oven-sh/bun` | `1.5.0` (target competitor) | Published CLI (`bun check`) | All-core checking behavior & CLI compatibility |
-| `vlang/v` | `master` (`0.5.3`+) | `d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130` | `vlib/sync/stdatomic`, `vlib/simd` (`#35911`), `vlib/arena`, C codegen |
+| `vlang/v` | `master` (`0.5.3`+) | `65b09660c11fd782c1ba6e54e014bfc0c4be1c0f` | `vlib/sync/stdatomic` (`#35844`, `#35860`), `vlib/simd` (`#35911`, `#36135`), `vlib/strings` (`#36324`), `@[noalloc]`/`@[nocopy]` (`#36290`, `#36354`, `#36372`), `vlib/arena`, C codegen (`#35910`, `#36321`, `#36384`) |
 
 ---
 

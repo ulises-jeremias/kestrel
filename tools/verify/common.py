@@ -36,7 +36,7 @@ BENCH_REPOS = MAIN / ".work/bench/repos"
 OTHERS_BIN = MAIN / ".work/others/bin"
 KESTREL_LIBS = MAIN / "lib"
 
-TS_REPO_DEFAULT = Path("/home/ulisesjcf/.ai-workspace/repos/github.com/microsoft/TypeScript")
+TS_REPO_DEFAULT = Path("/home/ulisesjcf/teamwork_projects/refs/TypeScript")
 TS_REPO = Path(os.environ.get("KESTREL_TS_REPO", str(TS_REPO_DEFAULT)))
 TS_CASES = TS_REPO / "tsc/testdata/tests/cases"
 TS_REF = TS_REPO / "tsc/testdata/baselines/reference"

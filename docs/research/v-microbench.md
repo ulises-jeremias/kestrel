@@ -1,6 +1,6 @@
 # V `0.5.3` Microbenchmark & Toolchain Knowledge Base (`v-microbench.md`)
 
-> **Host (Historical M0 Baseline):** Linux `x86_64`, AMD Ryzen 9 5900X (12C / 24T), `V 0.5.3` (`4446856`), `gcc 16.2.1`, `clang 23.1.7`, `objdump` (GNU binutils). Active toolchain upgraded to `V 0.5.3 d66e431` (`d66e431e8c`, including `#35911` `vlib/simd` `bitmask()`) on 2026-12-25.
+> **Host (Historical M0 Baseline):** Linux `x86_64`, AMD Ryzen 9 5900X (12C / 24T), `V 0.5.3` (`4446856`), `gcc 16.2.1`, `clang 23.1.7`, `objdump` (GNU binutils). Historical Wave 14 upgrade: `V 0.5.3 d66e431` (`d66e431e8c`, including `#35911` `vlib/simd` `bitmask()`) on 2026-12-25. Active Wave 33+ toolchain upgraded via `v -prod self` to `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`) on 2026-12-26 (includes all 8/8 resolved upstream issues and PRs `#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
 > **Harness:** `bench/micro/` (`v test bench/micro/`, `v -race test bench/micro/`, `bench/micro/run_micro.sh`).
 
 ---

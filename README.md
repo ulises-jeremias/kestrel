@@ -5,12 +5,12 @@
   <p>
     <a href="https://github.com/ulises-jeremias/kestrel/actions/workflows/ci.yml"><img src="https://github.com/ulises-jeremias/kestrel/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-    <a href="https://vlang.io"><img src="https://img.shields.io/badge/V-0.5.3%20d66e431+-5d87bf.svg" alt="V 0.5.3 d66e431+" /></a>
+    <a href="https://vlang.io"><img src="https://img.shields.io/badge/V-0.5.3%2065b0966+-5d87bf.svg" alt="V 0.5.3 65b0966+" /></a>
     <a href="NOTICE.md"><img src="https://img.shields.io/badge/TypeScript-7.x%20compat-3178c6.svg" alt="TypeScript 7.x compatibility target" /></a>
   </p>
 </div>
 
-Kestrel compiles to a single native binary in V (`V 0.5.3 d66e431+`) with no Node.js runtime, no Go runtime, and no delegation to `tsc` or external compiler cores.
+Kestrel compiles to a single native binary in V (`V 0.5.3 65b0966+`) with no Node.js runtime, no Go runtime, and no delegation to `tsc` or external compiler cores.
 
 ## Architecture and pipeline
 
@@ -68,7 +68,7 @@ flowchart TB
 
 ### Prerequisites
 
-- [V `0.5.3` (`d66e431`+)](https://vlang.io)
+- [V `0.5.3` (`65b0966`+)](https://vlang.io)
 - A C compiler (`gcc` or `clang`) for native codegen
 - Linux `x86_64` (current CI target in `.github/workflows/ci.yml`)
 

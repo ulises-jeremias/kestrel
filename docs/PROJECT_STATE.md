@@ -6,7 +6,7 @@
 ## Repository & Toolchain
 - **Public GitHub Repo:** `https://github.com/ulises-jeremias/kestrel` (`main` branch, direct push workflow)
 - **Local Repo Path:** `/home/ulisesjcf/.ai-workspace/repos/github.com/ulises-jeremias/kestrel`
-- **V Toolchain:** `V 0.5.3 d66e431` (`d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130`, upgraded from `4446856` on 2026-12-25)
+- **V Toolchain:** `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`, upgraded from `4446856` -> `d66e431` -> `65b0966` on 2026-12-26)
 - **Host:** Linux `x86_64`, AMD Ryzen 9 5900X (12C/24T), `gcc 16.2.1`, `clang 23.1.7`, `objdump`
 
 ## Milestone Status
