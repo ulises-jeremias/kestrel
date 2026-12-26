@@ -1439,3 +1439,38 @@ fn test_wave34_batched_ext_probe_and_lockfree_paths_cache() {
 		.commonjs, none)
 	assert r_path2.resolved_file_name == '/w34/src/shared/mapped.ts'
 }
+
+fn test_wave36_resolver_realloc_cache_growth_and_clear() {
+	mut ov := make_test_vfs('/w36')
+	ov.set_overlay('/w36/package.json', '{"name":"w36-root","exports":{"./*":"./src/*.ts"}}',
+		1)
+	ov.set_overlay('/w36/node_modules/pkg_w36/package.json', '{"name":"pkg_w36","version":"1.0.0","exports":{".":"./dist/index.d.ts","./*":"./dist/*.d.ts"}}',
+		1)
+	ov.set_overlay('/w36/node_modules/pkg_w36/dist/index.d.ts', 'export const x: number;',
+		1)
+	ov.set_overlay('/w36/node_modules/pkg_w36/dist/sub.d.ts', 'export const y: number;',
+		1)
+	ov.set_overlay('/w36/src/app.ts', '', 1)
+	mut resolver := new_module_resolver(ov, '/w36', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+	})
+
+	// Force >32 entries across shards so res_entries_push exercises C.realloc growth
+	for i in 0 .. 1200 {
+		mod_name := 'pkg_w36/missing_${i}'
+		r_miss, _ := resolver.resolve_module_name(mod_name, '/w36/src/app.ts', .esnext,
+			none)
+		assert !r_miss.is_resolved()
+	}
+	r_hit, _ := resolver.resolve_module_name('pkg_w36/sub', '/w36/src/app.ts', .esnext,
+		none)
+	assert r_hit.resolved_file_name == '/w36/node_modules/pkg_w36/dist/sub.d.ts'
+
+	// clear_caches() must release all C.realloc buffers & cloned keys cleanly under -gc none
+	resolver.clear_caches()
+	r_after, _ := resolver.resolve_module_name('pkg_w36', '/w36/src/app.ts', .esnext,
+		none)
+	assert r_after.resolved_file_name == '/w36/node_modules/pkg_w36/dist/index.d.ts'
+	resolver.clear_caches()
+}
