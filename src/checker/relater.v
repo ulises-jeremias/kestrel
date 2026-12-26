@@ -268,6 +268,19 @@ fn (s &RelationState) has_maybe_key(k u64) bool {
 
 @[inline]
 fn (mut s RelationState) push_maybe_key(k u64) {
+	if _likely_(s.maybe_set.count() == 0 && s.maybe_keys.len < s.maybe_keys.cap) {
+		n := s.maybe_keys.len
+		unsafe {
+			(&u64(s.maybe_keys.data))[n] = k
+			s.maybe_keys.len = n + 1
+		}
+		if n + 1 > 48 {
+			for i in 0 .. n + 1 {
+				s.maybe_set.set(unsafe { (&u64(s.maybe_keys.data))[i] }, 1)
+			}
+		}
+		return
+	}
 	s.maybe_keys << k
 	if s.maybe_set.count() > 0 {
 		s.maybe_set.set(k, 1)
@@ -280,12 +293,34 @@ fn (mut s RelationState) push_maybe_key(k u64) {
 
 fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId) {
 	s.kind = kind
-	s.source_stack.clear()
-	s.target_stack.clear()
-	s.source_identities.clear()
-	s.target_identities.clear()
-	if s.maybe_keys.len > 0 {
-		s.maybe_keys.clear()
+	if s.source_stack.cap < max_relation_depth + 4 {
+		unsafe {
+			s.source_stack.free()
+			s.target_stack.free()
+			s.source_identities.free()
+			s.target_identities.free()
+		}
+		s.source_stack = []mem.TypeId{cap: max_relation_depth + 4}
+		s.target_stack = []mem.TypeId{cap: max_relation_depth + 4}
+		s.source_identities = []u64{cap: max_relation_depth + 4}
+		s.target_identities = []u64{cap: max_relation_depth + 4}
+	} else {
+		unsafe {
+			s.source_stack.len = 0
+			s.target_stack.len = 0
+			s.source_identities.len = 0
+			s.target_identities.len = 0
+		}
+	}
+	if s.maybe_keys.cap < 64 {
+		unsafe {
+			s.maybe_keys.free()
+		}
+		s.maybe_keys = []u64{cap: 64}
+	} else if s.maybe_keys.len > 0 {
+		unsafe {
+			s.maybe_keys.len = 0
+		}
 	}
 	if s.maybe_set.count() > 0 {
 		big := s.maybe_set.count() > 512
@@ -895,7 +930,7 @@ fn (mut c Checker) relate_target_never_slow(source mem.TypeId, target mem.TypeId
 	return .false_
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	has_ov := state.override_count > 0
 		&& (state.has_override_for(source) || state.has_override_for(target))
@@ -946,8 +981,19 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	state.push_maybe_key(pair_k)
 	saved_expanding := state.expanding_flags
 	state.depth++
-	state.source_stack << source
-	state.target_stack << target
+	sd_len := state.source_stack.len
+	td_len := state.target_stack.len
+	if _likely_(sd_len < state.source_stack.cap && td_len < state.target_stack.cap) {
+		unsafe {
+			(&mem.TypeId(state.source_stack.data))[sd_len] = source
+			(&mem.TypeId(state.target_stack.data))[td_len] = target
+			state.source_stack.len = sd_len + 1
+			state.target_stack.len = td_len + 1
+		}
+	} else {
+		state.source_stack << source
+		state.target_stack << target
+	}
 	if (state.expanding_flags & ef_source) == 0 && state.source_stack.len >= 5
 		&& ((sd.flags & (tf_type_parameter | tf_conditional | tf_indexed_access | tf_intersection)) != 0
 			|| ((sd.flags & tf_object) != 0 && ((sd.object_flags & of_anonymous) == 0
@@ -973,38 +1019,85 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	} else {
 		c.relate_types_worker(source, target, sd, td, mut state)
 	}
-	state.source_stack.pop()
-	state.target_stack.pop()
-	if state.source_identities.len > state.source_stack.len {
-		state.source_identities.trim(state.source_stack.len)
-	}
-	if state.target_identities.len > state.target_stack.len {
-		state.target_identities.trim(state.target_stack.len)
+	if _likely_(state.source_stack.len == sd_len + 1 && state.target_stack.len == td_len + 1) {
+		unsafe {
+			state.source_stack.len = sd_len
+			state.target_stack.len = td_len
+			if state.source_identities.len > sd_len {
+				state.source_identities.len = sd_len
+			}
+			if state.target_identities.len > td_len {
+				state.target_identities.len = td_len
+			}
+		}
+	} else {
+		state.source_stack.pop()
+		state.target_stack.pop()
+		if state.source_identities.len > state.source_stack.len {
+			state.source_identities.trim(state.source_stack.len)
+		}
+		if state.target_identities.len > state.target_stack.len {
+			state.target_identities.trim(state.target_stack.len)
+		}
 	}
 	state.depth--
 	state.expanding_flags = saved_expanding
 
-	clean_rel := c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0
-	not_resolving := clean_rel && (c.resolving_members.count() == 0
-		|| (!c.resolving_members.contains(u64(source))
-			&& !c.resolving_members.contains(u64(target))
-			&& (sd.kind != .type_reference || !c.resolving_members.contains(u64(sd.type0)))
-			&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0)))))
 	if res != .false_ {
-		if (res == .true_ || state.depth == 0) && not_resolving {
-			state.reset_maybe_stack(maybe_start, true, mut c, cache_idx)
+		if (res == .true_ || state.depth == 0) && !state.hit_limit && state.depth <= 12
+			&& state.override_count == 0 && c.rel_write_count < max_relation_cache_entries
+			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+			not_resolving := c.resolving_members.count() == 0
+				|| (!c.resolving_members.contains(u64(source))
+					&& !c.resolving_members.contains(u64(target))
+					&& (sd.kind != .type_reference || !c.resolving_members.contains(u64(sd.type0)))
+					&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0))))
+			if not_resolving {
+				if _likely_(state.maybe_set.count() == 0 && state.maybe_keys.len == maybe_start + 1) {
+					if (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
+						c.relations[cache_idx].set(source, target, .true_)
+						c.rel_write_count++
+						state.relation_count--
+					}
+					unsafe {
+						state.maybe_keys.len = maybe_start
+					}
+					return res
+				}
+				state.reset_maybe_stack(maybe_start, true, mut c, cache_idx)
+				return res
+			}
+		}
+		if _likely_(state.maybe_set.count() == 0) {
+			unsafe {
+				state.maybe_keys.len = maybe_start
+			}
 		} else {
 			state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
 		}
 	} else {
-		if !state.hit_limit && !has_ov && not_resolving && c.rules.cycle_seq == cyc0
-			&& state.depth <= 12 && (sd.flags & tf_cacheable_rel) != 0
-			&& (td.flags & tf_cacheable_rel) != 0 && c.rel_write_count < max_relation_cache_entries {
-			c.relations[cache_idx].set(source, target, .false_)
-			c.rel_write_count++
+		if !state.hit_limit && !has_ov && state.depth <= 12
+			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
+			&& c.rel_write_count < max_relation_cache_entries && c.rules.cycle_seq == cyc0
+			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+			not_resolving := c.resolving_members.count() == 0
+				|| (!c.resolving_members.contains(u64(source))
+					&& !c.resolving_members.contains(u64(target))
+					&& (sd.kind != .type_reference || !c.resolving_members.contains(u64(sd.type0)))
+					&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0))))
+			if not_resolving {
+				c.relations[cache_idx].set(source, target, .false_)
+				c.rel_write_count++
+			}
 		}
 		state.relation_count--
-		state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
+		if _likely_(state.maybe_set.count() == 0) {
+			unsafe {
+				state.maybe_keys.len = maybe_start
+			}
+		} else {
+			state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
+		}
 	}
 	return res
 }
@@ -1044,6 +1137,18 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	// Fast identical check
 	if state.kind == .identical {
 		return c.relate_identical(source_in, target_in, sd, td, mut state)
+	}
+
+	// Fast cacheable structured/conditional/indexed-access check (disjoint from all primitive/any/never/null flags)
+	if (sf & tf_cacheable_rel) != 0 && (tf & tf_cacheable_rel) != 0 {
+		if _likely_(state.override_count == 0) {
+			cached := c.relations[int(state.kind)].get(source_in, target_in)
+			if cached == .true_
+				|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
+				return cached
+			}
+		}
+		return c.relate_types_slow(source_in, target_in, sd, td, mut state)
 	}
 
 	// Fast primitive/intrinsic relations (before cache lookup)
@@ -1112,15 +1217,6 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 		&& (td.object_flags & (of_alias_target | of_mapped | of_reverse_mapped)) == 0
 		&& c.strict_null_checks() {
 		return .false_
-	}
-
-	if _likely_(state.override_count == 0)
-		&& (sf & tf_cacheable_rel) != 0 && (tf & tf_cacheable_rel) != 0 {
-		cached := c.relations[int(state.kind)].get(source_in, target_in)
-		if cached == .true_
-			|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
-			return cached
-		}
 	}
 
 	return c.relate_types_slow(source_in, target_in, sd, td, mut state)
@@ -3299,7 +3395,7 @@ fn (mut c Checker) relate_global_this_structured_slow(source mem.TypeId, target 
 	return .true_
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, sm &ResolvedMembers, mut state RelationState) ?Ternary {
 	t_base_rm := c.resolve_structured_type_members(td.type0)
 	t_base_rm_id := c.store.get_members_id(td.type0)
@@ -3328,8 +3424,55 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 		&& (sm.has_string_index || sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0)
 	t_plain_start, t_plain_len, t_all_plain := c.get_or_build_plain_layout(t_base_rm_id,
 		t_base_rm)
+	mut t_lm_id := u32(0)
 	mut t_mapper := nil_mapper_id
 	mut t_mapper_init := false
+
+	// Fast lazy source pre-resolution for unmaterialized TypeReference / of_instantiated sources
+	mut s_base_rm := unsafe { &ResolvedMembers(nil) }
+	mut s_base_ptr := unsafe { &PropertyInfo(nil) }
+	mut s_plain_start := u32(0)
+	mut s_plain_len := u32(0)
+	mut s_all_plain := false
+	mut s_is_tr := false
+	mut s_lm_id := u32(0)
+	mut s_mapper := nil_mapper_id
+	mut s_mapper_init := false
+	mut s_m1 := nil_mapper_id
+	mut s_m2 := nil_mapper_id
+	if isnil(sm) {
+		if sd.kind == .type_reference && sd.scalar1 > 0 && sd.type0 != mem.nil_type_id {
+			s_bd := c.store.types.get_unchecked(u32(sd.type0))
+			if s_bd.kind in [.interface, .object] && (s_bd.object_flags & of_alias_target) == 0
+				&& !c.resolving_members.contains(u64(sd.type0)) {
+				cand_s_rm := c.resolve_structured_type_members(sd.type0)
+				cand_s_rm_id := c.store.get_members_id(sd.type0)
+				if cand_s_rm_id != 0 && cand_s_rm.indices_len == 0
+					&& cand_s_rm.call_sigs_len == 0 && cand_s_rm.ctor_sigs_len == 0 {
+					s_base_rm = cand_s_rm
+					s_base_ptr = c.store.props.view_ptr(cand_s_rm.props_start, cand_s_rm.props_len)
+					s_plain_start, s_plain_len, s_all_plain = c.get_or_build_plain_layout(cand_s_rm_id,
+						cand_s_rm)
+					s_is_tr = true
+				}
+			}
+		} else if sd.kind == .object && (sd.object_flags & of_instantiated) != 0
+			&& sd.type0 != mem.nil_type_id && sd.scalar0 != 0
+			&& !c.resolving_members.contains(u64(sd.type0)) {
+			cand_s_rm := c.resolve_structured_type_members(sd.type0)
+			cand_s_rm_id := c.store.get_members_id(sd.type0)
+			if cand_s_rm_id != 0 && cand_s_rm.indices_len == 0
+				&& cand_s_rm.call_sigs_len == 0 && cand_s_rm.ctor_sigs_len == 0 {
+				s_base_rm = cand_s_rm
+				s_base_ptr = c.store.props.view_ptr(cand_s_rm.props_start, cand_s_rm.props_len)
+				s_plain_start, s_plain_len, s_all_plain = c.get_or_build_plain_layout(cand_s_rm_id,
+					cand_s_rm)
+				s_m1 = MapperId(sd.scalar0)
+				s_m2 = MapperId(sd.scalar1)
+			}
+		}
+	}
+
 	mut s_this_mapper := nil_mapper_id
 	mut s_this_init := false
 	need_s_this := isnil(sm) && (sd.kind == .interface
@@ -3340,18 +3483,28 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 	mut lazy_tgt_ok := true
 	mut lazy_tgt_res := Ternary.true_
 	n_passes_lt := if state.error_node == mem.nil_node_id { 2 } else { 1 }
+	mut has_method_lt := false
 	for pass_lt in 0 .. n_passes_lt {
-		if !lazy_tgt_ok {
+		if !lazy_tgt_ok || (pass_lt == 1 && !has_method_lt) {
 			break
 		}
+		mut next_s_lt := u32(0)
 		for ti in 0 .. t_base_rm.props_len {
 			tp0 := if !isnil(t_base_ptr) {
 				unsafe { t_base_ptr[ti] }
 			} else {
 				c.store.prop_at(t_base_rm.props_start + ti)
 			}
-			if n_passes_lt == 2 && ((pass_lt == 0) == tp0.is_method()) {
-				continue
+			if n_passes_lt == 2 {
+				is_m := tp0.is_method()
+				if pass_lt == 0 {
+					if is_m {
+						has_method_lt = true
+						continue
+					}
+				} else if !is_m {
+					continue
+				}
 			}
 			if tp0.is_private() || tp0.is_protected() || tp0.has_write() {
 				lazy_tgt_ok = false
@@ -3361,16 +3514,28 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 			mut s_raw := LazyRawMember{}
 			if !isnil(sm) {
 				if use_s_lin_lt {
-					for si in 0 .. sm.props_len {
-						cand := unsafe { &sm_lt_ptr[si] }
-						if cand.name_atom == tp0.name_atom {
-							s_raw = LazyRawMember{
-								status:   .found
-								prop:     *cand
-								is_plain: true
+					if next_s_lt < sm.props_len
+						&& unsafe { sm_lt_ptr[next_s_lt].name_atom == tp0.name_atom } {
+						s_raw = LazyRawMember{
+							status:   .found
+							prop:     unsafe { sm_lt_ptr[next_s_lt] }
+							is_plain: true
+						}
+						next_s_lt++
+						found_sp = true
+					} else {
+						for si in 0 .. sm.props_len {
+							cand := unsafe { &sm_lt_ptr[si] }
+							if cand.name_atom == tp0.name_atom {
+								s_raw = LazyRawMember{
+									status:   .found
+									prop:     *cand
+									is_plain: true
+								}
+								next_s_lt = si + 1
+								found_sp = true
+								break
 							}
-							found_sp = true
-							break
 						}
 					}
 				} else if s_hit := c.store.find_property_in_members(sm, tp0.name_atom) {
@@ -3384,6 +3549,153 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 				if !found_sp && sm_has_fn_or_idx {
 					lazy_tgt_ok = false
 					break
+				}
+			} else if !isnil(s_base_rm) {
+				mut s_idx := -1
+				if !isnil(s_base_ptr) {
+					if next_s_lt < s_base_rm.props_len
+						&& unsafe { s_base_ptr[next_s_lt].name_atom == tp0.name_atom } {
+						s_idx = int(next_s_lt)
+						next_s_lt++
+					} else if s_base_rm.props_len < 24 {
+						for si in 0 .. s_base_rm.props_len {
+							if unsafe { s_base_ptr[si].name_atom == tp0.name_atom } {
+								s_idx = int(si)
+								next_s_lt = si + 1
+								break
+							}
+						}
+					} else {
+						s_idx = c.store.find_property_index_in_members(s_base_rm, tp0.name_atom)
+					}
+				} else {
+					s_idx = c.store.find_property_index_in_members(s_base_rm, tp0.name_atom)
+				}
+				if s_idx >= 0 {
+					found_sp = true
+					sp0 := if !isnil(s_base_ptr) {
+						unsafe { s_base_ptr[s_idx] }
+					} else {
+						c.store.prop_at(s_base_rm.props_start + u32(s_idx))
+					}
+					s_is_plain := s_all_plain || (s_plain_len > 0
+						&& (*c.store.plain_bit_words.get(s_plain_start + u32(s_idx >> 6)) & (u64(1) << (u32(s_idx) & 63))) != 0)
+					if s_is_plain {
+						s_raw = LazyRawMember{
+							status:   .found
+							prop:     sp0
+							is_plain: true
+						}
+					} else if can_unbox_sig && !sp0.has_write() && !sp0.is_private()
+						&& !sp0.is_protected()
+						&& (c.store.types.get_unchecked(u32(sp0.prop_type)).object_flags & of_single_signature_type) != 0 {
+						base_sig := mem.SignatureId(c.store.types.get_unchecked(u32(sp0.prop_type)).scalar0)
+						mut inst_sig := base_sig
+						if s_is_tr {
+							if !s_mapper_init {
+								s_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
+								s_base_rm_id := c.store.get_members_id(sd.type0)
+								s_lm_id = c.get_or_create_lazy_members_id(source, sd.type0,
+									s_base_rm_id, s_base_rm, s_args)
+								if s_args.len > 0
+									&& c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1) == unsafe { nil } {
+									unsafe {
+										s_args.free()
+									}
+								}
+								if s_lm_id != 0 {
+									s_mapper = c.store.lazy_members.get(s_lm_id).mapper
+								}
+								s_mapper_init = true
+							}
+							if s_mapper != nil_mapper_id {
+								inst_sig = c.instantiate_signature(base_sig, s_mapper)
+							}
+						} else {
+							inst_sig = c.instantiate_sig_with_mappers(base_sig, s_m1,
+								s_m2)
+						}
+						s_raw = LazyRawMember{
+							status:   .found
+							prop:     sp0
+							is_plain: true
+							sig_id:   inst_sig
+						}
+					} else if s_is_tr {
+						if !s_mapper_init {
+							s_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
+							s_base_rm_id := c.store.get_members_id(sd.type0)
+							s_lm_id = c.get_or_create_lazy_members_id(source, sd.type0,
+								s_base_rm_id, s_base_rm, s_args)
+							if s_args.len > 0
+								&& c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1) == unsafe { nil } {
+								unsafe {
+									s_args.free()
+								}
+							}
+							if s_lm_id != 0 {
+								s_mapper = c.store.lazy_members.get(s_lm_id).mapper
+							}
+							s_mapper_init = true
+						}
+						if s_lm_id == 0 || s_mapper == nil_mapper_id {
+							s_raw = LazyRawMember{
+								status:   .found
+								prop:     sp0
+								is_plain: true
+							}
+						} else {
+							s_lm := c.store.lazy_members.get(s_lm_id)
+							slot_idx := s_lm.slots_start + u32(s_idx)
+							slot_val := c.store.get_lazy_prop_slot(slot_idx)
+							if (slot_val & (u64(1) << 63)) != 0 {
+								pt := mem.TypeId(u32(slot_val))
+								wt := mem.TypeId(u32((slot_val >> 32) & u64(0x7fff_ffff)))
+								s_raw = LazyRawMember{
+									status:   .found
+									prop:     c.store.with_prop_types(sp0, pt, wt)
+									is_plain: true
+								}
+							} else {
+								pt := c.instantiate_type(sp0.prop_type, s_mapper)
+								p_wt := c.store.prop_write_type(sp0)
+								wt := if p_wt == sp0.prop_type {
+									pt
+								} else {
+									c.instantiate_type(p_wt, s_mapper)
+								}
+								c.store.cas_lazy_prop_slot(slot_idx, pt, wt)
+								s_raw = LazyRawMember{
+									status:   .found
+									prop:     c.store.with_prop_types(sp0, pt, wt)
+									is_plain: true
+								}
+							}
+						}
+					} else {
+						pt0 := c.instantiate_type(sp0.prop_type, s_m1)
+						pt := if s_m2 != nil_mapper_id {
+							c.instantiate_type(pt0, s_m2)
+						} else {
+							pt0
+						}
+						p_wt := c.store.prop_write_type(sp0)
+						wt := if p_wt == sp0.prop_type {
+							pt
+						} else {
+							wt0 := c.instantiate_type(p_wt, s_m1)
+							if s_m2 != nil_mapper_id {
+								c.instantiate_type(wt0, s_m2)
+							} else {
+								wt0
+							}
+						}
+						s_raw = LazyRawMember{
+							status:   .found
+							prop:     c.store.with_prop_types(sp0, pt, wt)
+							is_plain: true
+						}
+					}
 				}
 			} else {
 				s_raw = c.try_get_lazy_member_raw(source, tp0.name_atom, can_unbox_sig)
@@ -3462,7 +3774,7 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 					} else {
 						if !t_mapper_init {
 							t_args := c.store.type_list_slice(td.scalar0, td.scalar1)
-							t_lm_id := c.get_or_create_lazy_members_id(target, td.type0,
+							t_lm_id = c.get_or_create_lazy_members_id(target, td.type0,
 								t_base_rm_id, t_base_rm, t_args)
 							if t_args.len > 0
 								&& c.store.type_lists.view_ptr(td.scalar0, td.scalar1) == unsafe { nil } {
@@ -3507,15 +3819,41 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 					s_prop_ty = sp_ov
 				}
 			}
-			t_base_prop_ty := if t_is_plain {
-				tp0.prop_type
-			} else {
-				t_cached := c.try_get_property_of_type_lazy(target, tp0.name_atom)
-				if t_cached.status != .found {
-					lazy_tgt_ok = false
-					break
+			mut t_base_prop_ty := tp0.prop_type
+			if !t_is_plain {
+				if !t_mapper_init {
+					t_args := c.store.type_list_slice(td.scalar0, td.scalar1)
+					t_lm_id = c.get_or_create_lazy_members_id(target, td.type0, t_base_rm_id,
+						t_base_rm, t_args)
+					if t_args.len > 0
+						&& c.store.type_lists.view_ptr(td.scalar0, td.scalar1) == unsafe { nil } {
+						unsafe {
+							t_args.free()
+						}
+					}
+					if t_lm_id != 0 {
+						t_mapper = c.store.lazy_members.get(t_lm_id).mapper
+					}
+					t_mapper_init = true
 				}
-				t_cached.prop.prop_type
+				if t_lm_id != 0 && t_mapper != nil_mapper_id {
+					t_lm := c.store.lazy_members.get(t_lm_id)
+					slot_idx := t_lm.slots_start + u32(ti)
+					slot_val := c.store.get_lazy_prop_slot(slot_idx)
+					if (slot_val & (u64(1) << 63)) != 0 {
+						t_base_prop_ty = mem.TypeId(u32(slot_val))
+					} else {
+						pt := c.instantiate_type(tp0.prop_type, t_mapper)
+						p_wt := c.store.prop_write_type(tp0)
+						wt := if p_wt == tp0.prop_type {
+							pt
+						} else {
+							c.instantiate_type(p_wt, t_mapper)
+						}
+						c.store.cas_lazy_prop_slot(slot_idx, pt, wt)
+						t_base_prop_ty = pt
+					}
+				}
 			}
 			mut t_prop_ty := t_base_prop_ty
 			if s_raw.prop.is_optional() && strict_null_lt && !exact_opt_lt {
