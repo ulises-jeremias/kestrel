@@ -401,6 +401,7 @@ fn (ctx &InferenceContext) find_param_index(tp mem.TypeId) int {
 	return -1
 }
 
+@[noinline]
 fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty mem.TypeId, d0 &TypeData) bool {
 	if d0.kind == .type_reference {
 		if d0.scalar1 == 0 {
@@ -454,6 +455,7 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 	return c.ctx_has_type_param_nonprim(mut ctx, ty, d0)
 }
 
+@[noinline]
 fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 8 {
 		if depth > 8 {
@@ -510,6 +512,7 @@ fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty mem.TypeId, de
 	return res
 }
 
+@[noinline]
 fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, d &TypeData, depth int) bool {
 	match d.kind {
 		.union, .intersection, .template_literal {
@@ -713,6 +716,7 @@ fn (mut c Checker) sig_has_ctx_tp(mut ctx InferenceContext, csid mem.SignatureId
 	return false
 }
 
+@[noinline]
 fn (mut c Checker) ctx_has_tp_under_mapper(mut ctx InferenceContext, ty mem.TypeId, mapper MapperId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 8 {
 		if depth > 8 {
@@ -1231,14 +1235,7 @@ fn (mut c Checker) infer_types_tuple_to_tuple(mut ctx InferenceContext, sd &Type
 }
 
 @[noinline]
-fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
-	unrel_tag := ctx.unrelated_gen_tag(c, contravariant)
-	if ctx.is_definitely_unrelated(source, target, unrel_tag) {
-		return
-	}
-	cseq0 := c.rules.cycle_seq
-	dseq0 := c.def_cycle_seq
-	lim0 := c.rules.limit_seq
+fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	if (td.object_flags & of_single_signature_type) != 0 {
 		t_sig := mem.SignatureId(td.scalar0)
 		sm := c.resolve_structured_type_members(source)
@@ -1246,7 +1243,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			c.infer_from_signature(mut ctx, c.store.sig_list_at(sm.call_sigs_start),
 				t_sig, contravariant, depth)
 		}
-		return
+		return true
 	}
 	if (sd.object_flags & of_single_signature_type) != 0 {
 		s_sig := mem.SignatureId(sd.scalar0)
@@ -1254,254 +1251,74 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		if tm.call_sigs_len == 1 {
 			c.infer_from_signature(mut ctx, s_sig, c.store.sig_list_at(tm.call_sigs_start),
 				contravariant, depth)
-			return
+			return true
 		}
 		if tm.call_sigs_len == 0 {
 			if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 				&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
 				ctx.mark_definitely_unrelated(source, target, unrel_tag)
 			}
-			return
+			return true
 		}
 	}
-	tm := c.resolve_structured_type_members(target)
-	if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
-		&& tm.ctor_sigs_len == 0 {
-		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-			&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-			ctx.mark_definitely_unrelated(source, target, unrel_tag)
-		}
-		return
-	}
-	tm_ptr := if tm.props_len > 0 {
-		c.store.props.view_ptr(tm.props_start, tm.props_len)
+	return false
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u32, has_unit_prop bool, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+	mut need_cnt := if has_prop_tp_mask && !has_unit_prop {
+		bits.ones_count_32(prop_tp_mask)
 	} else {
-		unsafe { &PropertyInfo(nil) }
+		0
 	}
-	mut any_tp := tm.call_sigs_len > 0 || tm.ctor_sigs_len > 0
-	mut prop_tp_mask := u32(0)
-	mut has_prop_tp_mask := false
-	mut has_unit_prop := false
-	if tm.props_len > 0 {
-		if !any_tp && tm.props_len <= 32 {
-			has_prop_tp_mask = true
-			for ti in 0 .. tm.props_len {
-				pt := if !isnil(tm_ptr) {
-					unsafe { tm_ptr[ti].prop_type }
-				} else {
-					c.store.prop_at(tm.props_start + ti).prop_type
-				}
-				if (c.store.flags(pt) & tf_unit) != 0 {
-					has_unit_prop = true
-				}
-				if c.ctx_has_type_param(mut ctx, pt) {
-					any_tp = true
-					prop_tp_mask |= u32(1) << ti
-				}
+	if !(has_prop_tp_mask && !has_unit_prop) {
+		for ti in 0 .. tm.props_len {
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
 			}
-		} else {
-			for ti in 0 .. tm.props_len {
-				pt := if !isnil(tm_ptr) {
-					unsafe { tm_ptr[ti].prop_type }
+			need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
+				|| (if has_prop_tp_mask {
+					(prop_tp_mask & (u32(1) << ti)) != 0
 				} else {
-					c.store.prop_at(tm.props_start + ti).prop_type
-				}
-				if !has_unit_prop && (c.store.flags(pt) & tf_unit) != 0 {
-					has_unit_prop = true
-				}
-				if !any_tp && c.ctx_has_type_param(mut ctx, pt) {
-					any_tp = true
-					if has_unit_prop {
-						break
-					}
+					c.ctx_has_type_param(mut ctx, tp.prop_type)
+				})
+			if need_check {
+				need_cnt++
+				if need_cnt > 8 {
+					break
 				}
 			}
 		}
 	}
-	if !any_tp {
-		for t_ix_i in 0 .. tm.indices_len {
-			if c.ctx_has_type_param(mut ctx, c.store.index_at(tm.indices_start + t_ix_i).value_type) {
-				any_tp = true
+	if need_cnt > 8 {
+		return false
+	}
+	mut lazy_ok := true
+	mut s_found_cnt := 0
+	mut s_tidx := [8]u32{}
+	mut s_props := [8]PropertyInfo{}
+	if has_prop_tp_mask && !has_unit_prop {
+		mut pm := prop_tp_mask
+		for pm != 0 {
+			ti := bits.trailing_zeros_32(pm)
+			pm &= pm - 1
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			s_lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
+			if s_lres.status == .fallback {
+				lazy_ok = false
 				break
 			}
-		}
-	}
-	if !any_tp {
-		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-			&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-			ctx.mark_definitely_unrelated(source, target, unrel_tag)
-		}
-		return
-	}
-	if tm.indices_len == 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
-		&& tm.props_len > 0 && c.store.get_members(source) == none
-		&& (sd.kind == .type_reference
-			|| (sd.kind == .object && (sd.object_flags & of_instantiated) != 0
-				&& sd.type0 != mem.nil_type_id && sd.scalar0 != 0)) {
-		mut need_cnt := if has_prop_tp_mask && !has_unit_prop {
-			bits.ones_count_32(prop_tp_mask)
-		} else {
-			0
-		}
-		if !(has_prop_tp_mask && !has_unit_prop) {
-			for ti in 0 .. tm.props_len {
-				tp := if !isnil(tm_ptr) {
-					unsafe { tm_ptr[ti] }
-				} else {
-					c.store.prop_at(tm.props_start + ti)
-				}
-				need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
-					|| (if has_prop_tp_mask {
-						(prop_tp_mask & (u32(1) << ti)) != 0
-					} else {
-						c.ctx_has_type_param(mut ctx, tp.prop_type)
-					})
-				if need_check {
-					need_cnt++
-					if need_cnt > 8 {
-						break
-					}
-				}
-			}
-		}
-		if need_cnt <= 8 {
-			mut lazy_ok := true
-			mut s_found_cnt := 0
-			mut s_tidx := [8]u32{}
-			mut s_props := [8]PropertyInfo{}
-			if has_prop_tp_mask && !has_unit_prop {
-				mut pm := prop_tp_mask
-				for pm != 0 {
-					ti := bits.trailing_zeros_32(pm)
-					pm &= pm - 1
-					tp := if !isnil(tm_ptr) {
-						unsafe { tm_ptr[ti] }
-					} else {
-						c.store.prop_at(tm.props_start + ti)
-					}
-					s_lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
-					if s_lres.status == .fallback {
-						lazy_ok = false
-						break
-					}
-					if s_lres.status == .found {
-						sp := c.instantiate_this_in_prop_to(source, source, s_lres.prop)
-						s_tidx[s_found_cnt] = u32(ti)
-						s_props[s_found_cnt] = sp
-						s_found_cnt++
-					}
-				}
-			} else {
-				for ti in 0 .. tm.props_len {
-					tp := if !isnil(tm_ptr) {
-						unsafe { tm_ptr[ti] }
-					} else {
-						c.store.prop_at(tm.props_start + ti)
-					}
-					need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
-						|| (if has_prop_tp_mask {
-							(prop_tp_mask & (u32(1) << ti)) != 0
-						} else {
-							c.ctx_has_type_param(mut ctx, tp.prop_type)
-						})
-					if !need_check {
-						continue
-					}
-					s_lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
-					if s_lres.status == .fallback {
-						lazy_ok = false
-						break
-					}
-					if s_lres.status == .found {
-						sp := c.instantiate_this_in_prop_to(source, source, s_lres.prop)
-						if has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0
-							&& (c.store.flags(sp.prop_type) & tf_unit) != 0
-							&& sp.prop_type != tp.prop_type
-							&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
-							if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-								&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-								ctx.mark_definitely_unrelated(source, target, unrel_tag)
-							}
-							return
-						}
-						if !has_prop_tp_mask || (prop_tp_mask & (u32(1) << ti)) != 0 {
-							s_tidx[s_found_cnt] = ti
-							s_props[s_found_cnt] = sp
-							s_found_cnt++
-						}
-					}
-				}
-			}
-			if lazy_ok {
-				for fi in 0 .. s_found_cnt {
-					ti := s_tidx[fi]
-					tp := if !isnil(tm_ptr) {
-						unsafe { tm_ptr[ti] }
-					} else {
-						c.store.prop_at(tm.props_start + ti)
-					}
-					if !has_prop_tp_mask && !c.ctx_has_type_param(mut ctx, tp.prop_type) {
-						continue
-					}
-					c.infer_types(mut ctx, s_props[fi].prop_type, tp.prop_type, contravariant,
-						depth + 1)
-				}
-				return
-			}
-		}
-	}
-	sm := c.resolve_structured_type_members(source)
-
-	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
-	if has_unit_prop {
-		for ti in 0 .. tm.props_len {
-			tp := if !isnil(tm_ptr) {
-				unsafe { tm_ptr[ti] }
-			} else {
-				c.store.prop_at(tm.props_start + ti)
-			}
-			if (c.store.flags(tp.prop_type) & tf_unit) != 0 {
-				if sp := c.store.find_property_in_members(sm, tp.name_atom) {
-					if (c.store.flags(sp.prop_type) & tf_unit) != 0
-						&& sp.prop_type != tp.prop_type
-						&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
-						if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-							&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-							ctx.mark_definitely_unrelated(source, target, unrel_tag)
-						}
-						return
-					}
-				}
-			}
-		}
-	}
-
-	if has_prop_tp_mask {
-		sm_ptr_fast := if sm.props_len > 0 && sm.props_len < 16 {
-			c.store.props.view_ptr(sm.props_start, sm.props_len)
-		} else {
-			unsafe { &PropertyInfo(nil) }
-		}
-		mut m := prop_tp_mask
-		for m != 0 {
-			ti := bits.trailing_zeros_32(m)
-			m &= m - 1
-			tp := if !isnil(tm_ptr) {
-				unsafe { tm_ptr[ti] }
-			} else {
-				c.store.prop_at(tm.props_start + ti)
-			}
-			if !isnil(sm_ptr_fast) {
-				for si in 0 .. sm.props_len {
-					sp_fast := unsafe { sm_ptr_fast[si] }
-					if sp_fast.name_atom == tp.name_atom {
-						c.infer_types(mut ctx, sp_fast.prop_type, tp.prop_type, contravariant,
-							depth + 1)
-						break
-					}
-				}
-			} else if sp := c.store.find_property_in_members(sm, tp.name_atom) {
-				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			if s_lres.status == .found {
+				sp := c.instantiate_this_in_prop_to(source, source, s_lres.prop)
+				s_tidx[s_found_cnt] = u32(ti)
+				s_props[s_found_cnt] = sp
+				s_found_cnt++
 			}
 		}
 	} else {
@@ -1511,15 +1328,85 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			} else {
 				c.store.prop_at(tm.props_start + ti)
 			}
-			if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
+			need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
+				|| (if has_prop_tp_mask {
+					(prop_tp_mask & (u32(1) << ti)) != 0
+				} else {
+					c.ctx_has_type_param(mut ctx, tp.prop_type)
+				})
+			if !need_check {
 				continue
 			}
-			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
-				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			s_lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
+			if s_lres.status == .fallback {
+				lazy_ok = false
+				break
+			}
+			if s_lres.status == .found {
+				sp := c.instantiate_this_in_prop_to(source, source, s_lres.prop)
+				if has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0
+					&& (c.store.flags(sp.prop_type) & tf_unit) != 0
+					&& sp.prop_type != tp.prop_type
+					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
+					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+						ctx.mark_definitely_unrelated(source, target, unrel_tag)
+					}
+					return true
+				}
+				if !has_prop_tp_mask || (prop_tp_mask & (u32(1) << ti)) != 0 {
+					s_tidx[s_found_cnt] = ti
+					s_props[s_found_cnt] = sp
+					s_found_cnt++
+				}
 			}
 		}
 	}
+	if !lazy_ok {
+		return false
+	}
+	for fi in 0 .. s_found_cnt {
+		ti := s_tidx[fi]
+		tp := if !isnil(tm_ptr) {
+			unsafe { tm_ptr[ti] }
+		} else {
+			c.store.prop_at(tm.props_start + ti)
+		}
+		if !has_prop_tp_mask && !c.ctx_has_type_param(mut ctx, tp.prop_type) {
+			continue
+		}
+		c.infer_types(mut ctx, s_props[fi].prop_type, tp.prop_type, contravariant, depth + 1)
+	}
+	return true
+}
 
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_obj_unit_mismatch_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+	for ti in 0 .. tm.props_len {
+		tp := if !isnil(tm_ptr) {
+			unsafe { tm_ptr[ti] }
+		} else {
+			c.store.prop_at(tm.props_start + ti)
+		}
+		if (c.store.flags(tp.prop_type) & tf_unit) != 0 {
+			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				if (c.store.flags(sp.prop_type) & tf_unit) != 0
+					&& sp.prop_type != tp.prop_type
+					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
+					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+						ctx.mark_definitely_unrelated(source, target, unrel_tag)
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_obj_indices_and_sigs_slow(mut ctx InferenceContext, source mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, contravariant bool, depth int) {
 	// Index signature inference (e.g., Record<K, V> / { [key: string]: T })
 	if tm.indices_len > 0 {
 		sm_ptr := if sm.props_len > 0 {
@@ -1605,6 +1492,162 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 					depth)
 			}
 		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
+	unrel_tag := ctx.unrelated_gen_tag(c, contravariant)
+	if ctx.is_definitely_unrelated(source, target, unrel_tag) {
+		return
+	}
+	cseq0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
+	lim0 := c.rules.limit_seq
+	if (td.object_flags & of_single_signature_type) != 0
+		|| (sd.object_flags & of_single_signature_type) != 0 {
+		if c.infer_obj_single_sig_slow(mut ctx, source, target, sd, td, contravariant,
+			depth, unrel_tag, cseq0, dseq0, lim0) {
+			return
+		}
+	}
+	tm := c.resolve_structured_type_members(target)
+	if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
+		&& tm.ctor_sigs_len == 0 {
+		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+			&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+			ctx.mark_definitely_unrelated(source, target, unrel_tag)
+		}
+		return
+	}
+	tm_ptr := if tm.props_len > 0 {
+		c.store.props.view_ptr(tm.props_start, tm.props_len)
+	} else {
+		unsafe { &PropertyInfo(nil) }
+	}
+	mut any_tp := tm.call_sigs_len > 0 || tm.ctor_sigs_len > 0
+	mut prop_tp_mask := u32(0)
+	mut has_prop_tp_mask := false
+	mut has_unit_prop := false
+	if tm.props_len > 0 {
+		if !any_tp && tm.props_len <= 32 {
+			has_prop_tp_mask = true
+			for ti in 0 .. tm.props_len {
+				pt := if !isnil(tm_ptr) {
+					unsafe { tm_ptr[ti].prop_type }
+				} else {
+					c.store.prop_at(tm.props_start + ti).prop_type
+				}
+				if (c.store.flags(pt) & tf_unit) != 0 {
+					has_unit_prop = true
+				}
+				if c.ctx_has_type_param(mut ctx, pt) {
+					any_tp = true
+					prop_tp_mask |= u32(1) << ti
+				}
+			}
+		} else {
+			for ti in 0 .. tm.props_len {
+				pt := if !isnil(tm_ptr) {
+					unsafe { tm_ptr[ti].prop_type }
+				} else {
+					c.store.prop_at(tm.props_start + ti).prop_type
+				}
+				if !has_unit_prop && (c.store.flags(pt) & tf_unit) != 0 {
+					has_unit_prop = true
+				}
+				if !any_tp && c.ctx_has_type_param(mut ctx, pt) {
+					any_tp = true
+					if has_unit_prop {
+						break
+					}
+				}
+			}
+		}
+	}
+	if !any_tp {
+		for t_ix_i in 0 .. tm.indices_len {
+			if c.ctx_has_type_param(mut ctx, c.store.index_at(tm.indices_start + t_ix_i).value_type) {
+				any_tp = true
+				break
+			}
+		}
+	}
+	if !any_tp {
+		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+			&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+			ctx.mark_definitely_unrelated(source, target, unrel_tag)
+		}
+		return
+	}
+	if tm.indices_len == 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
+		&& tm.props_len > 0 && c.store.get_members(source) == none
+		&& (sd.kind == .type_reference
+			|| (sd.kind == .object && (sd.object_flags & of_instantiated) != 0
+				&& sd.type0 != mem.nil_type_id && sd.scalar0 != 0)) {
+		if c.infer_obj_lazy_source_slow(mut ctx, source, target, tm, tm_ptr, has_prop_tp_mask,
+			prop_tp_mask, has_unit_prop, contravariant, depth, unrel_tag, cseq0, dseq0,
+			lim0) {
+			return
+		}
+	}
+	sm := c.resolve_structured_type_members(source)
+
+	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
+	if has_unit_prop {
+		if c.infer_obj_unit_mismatch_slow(mut ctx, source, target, sm, tm, tm_ptr, unrel_tag,
+			cseq0, dseq0, lim0) {
+			return
+		}
+	}
+
+	if has_prop_tp_mask {
+		sm_ptr_fast := if sm.props_len > 0 && sm.props_len < 16 {
+			c.store.props.view_ptr(sm.props_start, sm.props_len)
+		} else {
+			unsafe { &PropertyInfo(nil) }
+		}
+		mut m := prop_tp_mask
+		for m != 0 {
+			ti := bits.trailing_zeros_32(m)
+			m &= m - 1
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			if !isnil(sm_ptr_fast) {
+				for si in 0 .. sm.props_len {
+					sp_fast := unsafe { sm_ptr_fast[si] }
+					if sp_fast.name_atom == tp.name_atom {
+						c.infer_types(mut ctx, sp_fast.prop_type, tp.prop_type, contravariant,
+							depth + 1)
+						break
+					}
+				}
+			} else if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			}
+		}
+	} else {
+		for ti in 0 .. tm.props_len {
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
+				continue
+			}
+			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			}
+		}
+	}
+
+	if tm.indices_len > 0 || (sm.call_sigs_len > 0 && tm.call_sigs_len > 0)
+		|| (sm.ctor_sigs_len > 0 && tm.ctor_sigs_len > 0) {
+		c.infer_obj_indices_and_sigs_slow(mut ctx, source, sm, tm, contravariant, depth)
 	}
 }
 
@@ -2639,6 +2682,7 @@ fn (mut c Checker) get_mapped_index_value_type(src mem.TypeId, is_num_idx bool, 
 	return none
 }
 
+@[noinline]
 fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 20 {
 		return

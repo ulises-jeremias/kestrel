@@ -527,6 +527,52 @@ fn (mut c Checker) check_yield_expression(node mem.NodeId, contextual mem.TypeId
 }
 
 @[noinline]
+fn (mut c Checker) check_postfix_unary_expression(node mem.NodeId) mem.TypeId {
+	operand := c.sf.tree.get_node_field_row(node, &ast.slot_operand)
+	op_ty := c.check_expression(operand)
+	op_f := c.store.flags(op_ty)
+	is_num_or_big := (op_f & (tf_number_like | tf_big_int_like | tf_any)) != 0
+		|| ((op_f & tf_intersection) != 0
+			&& (c.is_type_assignable_to(op_ty, c.store.number_type)
+				|| c.is_type_assignable_to(op_ty, c.store.big_int_type)))
+	if !is_num_or_big {
+		c.error_at_node(operand, 2356)
+	}
+	return if (op_f & tf_big_int_like) != 0
+		|| ((op_f & tf_intersection) != 0
+			&& c.is_type_assignable_to(op_ty, c.store.big_int_type)) {
+		c.store.big_int_type
+	} else {
+		c.store.number_type
+	}
+}
+
+@[noinline]
+fn (mut c Checker) check_jsx_or_class_expr_cold(k ast.SyntaxKind, node mem.NodeId) mem.TypeId {
+	match k {
+		.class_expression {
+			c.check_class_declaration(node)
+			sym := c.get_resolved_symbol(node)
+			if sym != nil_global_symbol_id {
+				return c.get_type_of_symbol(sym)
+			}
+			return c.store.any_type
+		}
+		.jsx_element {
+			return c.check_jsx_element(node)
+		}
+		.jsx_self_closing_element {
+			return c.check_jsx_self_closing_element(node)
+		}
+		.jsx_fragment {
+			return c.check_jsx_fragment(node)
+		}
+		else {
+			return c.store.any_type
+		}
+	}
+}
+
 fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	k := c.sf.kind(node)
 	match k {
@@ -624,23 +670,7 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 			return c.check_prefix_unary_expression(node)
 		}
 		.postfix_unary_expression {
-			operand := c.sf.tree.get_node_field_row(node, &ast.slot_operand)
-			op_ty := c.check_expression(operand)
-			op_f := c.store.flags(op_ty)
-			is_num_or_big := (op_f & (tf_number_like | tf_big_int_like | tf_any)) != 0
-				|| ((op_f & tf_intersection) != 0
-					&& (c.is_type_assignable_to(op_ty, c.store.number_type)
-						|| c.is_type_assignable_to(op_ty, c.store.big_int_type)))
-			if !is_num_or_big {
-				c.error_at_node(operand, 2356)
-			}
-			return if (op_f & tf_big_int_like) != 0
-				|| ((op_f & tf_intersection) != 0
-					&& c.is_type_assignable_to(op_ty, c.store.big_int_type)) {
-				c.store.big_int_type
-			} else {
-				c.store.number_type
-			}
+			return c.check_postfix_unary_expression(node)
 		}
 		.binary_expression {
 			return c.check_binary_expression(node, contextual)
@@ -651,22 +681,8 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 		.arrow_function, .function_expression {
 			return c.check_function_expression(node, contextual)
 		}
-		.class_expression {
-			c.check_class_declaration(node)
-			sym := c.get_resolved_symbol(node)
-			if sym != nil_global_symbol_id {
-				return c.get_type_of_symbol(sym)
-			}
-			return c.store.any_type
-		}
-		.jsx_element {
-			return c.check_jsx_element(node)
-		}
-		.jsx_self_closing_element {
-			return c.check_jsx_self_closing_element(node)
-		}
-		.jsx_fragment {
-			return c.check_jsx_fragment(node)
+		.class_expression, .jsx_element, .jsx_self_closing_element, .jsx_fragment {
+			return c.check_jsx_or_class_expr_cold(k, node)
 		}
 		.meta_property {
 			return c.store.any_type
@@ -836,6 +852,7 @@ fn known_lib_for_global_identifier(name string) string {
 	}
 }
 
+@[noinline]
 fn (mut c Checker) check_this_expression(node mem.NodeId) mem.TypeId {
 	mut cur := c.sf.tree.parent(node)
 	mut is_static_member := false
@@ -972,6 +989,7 @@ fn (mut c Checker) check_this_expression(node mem.NodeId) mem.TypeId {
 	return c.store.any_type
 }
 
+@[noinline]
 fn (mut c Checker) check_super_expression(node mem.NodeId) mem.TypeId {
 	cls := binder.get_containing_class(c.sf, node)
 	if cls != mem.nil_node_id {
@@ -1027,10 +1045,12 @@ fn (mut c Checker) check_array_literal_as_tuple(node mem.NodeId, preserve_litera
 	return c.store.create_tuple_type(out_elems, false, mem.nil_type_id)
 }
 
+@[noinline]
 fn (mut c Checker) check_array_literal(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	return c.check_array_literal_ex(node, contextual, false)
 }
 
+@[noinline]
 fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId, preserve_literals bool) mem.TypeId {
 	elems := c.sf.tree.list_slice(c.sf.tree.elements_of(node))
 	nn_ctx := if contextual != mem.nil_type_id {
@@ -1561,6 +1581,7 @@ fn (mut c Checker) unwrap_rest_param_element_type(rest_ty mem.TypeId, offset int
 	return c.get_element_type_of_array_type(rest_ty)
 }
 
+@[noinline]
 fn (mut c Checker) check_object_literal(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	return c.check_object_literal_ex(node, contextual, false)
 }
@@ -1908,6 +1929,7 @@ fn (mut c Checker) check_object_literal_small8(prop_nodes []mem.NodeId, eff_cont
 		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
 }
 
+@[noinline]
 fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeId, preserve_literals bool) mem.TypeId {
 	prop_nodes := c.sf.tree.list_slice(c.sf.tree.properties_of(node))
 	if prop_nodes.len == 0 {
@@ -2976,6 +2998,7 @@ fn (c &Checker) type_has_null_and_no_undefined(ty mem.TypeId) bool {
 	return false
 }
 
+@[noinline]
 fn (mut c Checker) check_property_access(node mem.NodeId) mem.TypeId {
 	pv := c.sf.tree.as_property_access_expr(node)
 	prop_name := c.sf.tree.text_of(pv.name)
@@ -3152,6 +3175,7 @@ fn (mut c Checker) get_type_of_property_on_type(ty_in mem.TypeId, prop_name stri
 	return c.store.error_type
 }
 
+@[noinline]
 fn (mut c Checker) check_element_access(node mem.NodeId) mem.TypeId {
 	ev := c.sf.tree.as_element_access_expr(node)
 	obj_ty := c.check_expression(ev.expression)
@@ -3209,6 +3233,7 @@ fn (mut c Checker) check_element_access(node mem.NodeId) mem.TypeId {
 	return c.get_flow_type_of_reference(node, res, res, mem.nil_node_id)
 }
 
+@[noinline]
 fn (mut c Checker) check_call_expression(node mem.NodeId) mem.TypeId {
 	ckey := node_key(c.sf.file_id, node)
 	prev_ac := c.active_call_exprs.get_or_default(ckey, 0)
@@ -3433,6 +3458,7 @@ fn (mut c Checker) get_super_constructor_type_and_heritage(node mem.NodeId) (mem
 	return c.store.any_type, mem.nil_node_id
 }
 
+@[noinline]
 fn (mut c Checker) check_new_expression(node mem.NodeId) mem.TypeId {
 	expr := c.sf.tree.expression_of(node)
 	callee_ty := c.check_expression(expr)
@@ -3463,6 +3489,7 @@ fn (mut c Checker) check_new_expression(node mem.NodeId) mem.TypeId {
 	return ret_ty
 }
 
+@[noinline]
 fn (mut c Checker) check_tagged_template_expression(node mem.NodeId) mem.TypeId {
 	tag := c.sf.tree.get_node_field_row(node, &ast.slot_tag)
 	tmpl := c.sf.tree.get_node_field_row(node, &ast.slot_template)
@@ -3536,6 +3563,7 @@ fn (mut c Checker) check_tagged_template_expression(node mem.NodeId) mem.TypeId 
 	return ret_ty
 }
 
+@[noinline]
 fn (mut c Checker) check_type_assertion(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	t_node := c.sf.tree.type_of(node)
 	expr := c.sf.tree.expression_of(node)
@@ -3762,6 +3790,7 @@ fn (mut c Checker) check_const_assertion_expr_ctx(expr_in mem.NodeId, contextual
 	}
 }
 
+@[noinline]
 fn (mut c Checker) check_satisfies_expression(node mem.NodeId) mem.TypeId {
 	t_node := c.sf.tree.type_of(node)
 	expr := c.sf.tree.expression_of(node)
@@ -3771,6 +3800,7 @@ fn (mut c Checker) check_satisfies_expression(node mem.NodeId) mem.TypeId {
 	return expr_ty
 }
 
+@[noinline]
 fn (mut c Checker) check_prefix_unary_expression(node mem.NodeId) mem.TypeId {
 	op := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(node, &ast.slot_operator))) }
 	operand := c.sf.tree.get_node_field_row(node, &ast.slot_operand)
@@ -3816,6 +3846,7 @@ fn (mut c Checker) check_prefix_unary_expression(node mem.NodeId) mem.TypeId {
 	}
 }
 
+@[noinline]
 fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	bv := c.sf.tree.as_binary_expr(node)
 	op := c.sf.kind(bv.operator_token)
@@ -4082,6 +4113,7 @@ fn (mut c Checker) is_evolving_variable_ident(lhs mem.NodeId) bool {
 	return false
 }
 
+@[noinline]
 fn (mut c Checker) check_conditional_expression(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	cond := c.sf.tree.get_node_field_row(node, &ast.slot_condition)
 	wt := c.sf.tree.get_node_field_row(node, &ast.slot_when_true)
@@ -4178,6 +4210,7 @@ fn (mut c Checker) check_truthiness_of_condition(node_in mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	// Iterative flattening for deeply nested unannotated concise arrows (`() => () => ... => expr`)
 	// avoids both O(2^D) double-evaluation and O(D) stack overflow.
@@ -8734,17 +8767,8 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	return none
 }
 
-fn (mut c Checker) get_or_build_plain_layout(rm_id u32, rm &ResolvedMembers) (u32, u32, bool) {
-	if rm_id == 0 || rm.props_len == 0 {
-		return 0, 0, true
-	}
-	packed := c.store.get_rm_plain_layout(rm_id)
-	if packed != 0 {
-		w_start := u32(packed)
-		w_len := u32((packed >> 32) & u64(0x3fff_ffff))
-		all_p := (packed & (u64(1) << 62)) != 0
-		return w_start, w_len, all_p
-	}
+@[noinline]
+fn (mut c Checker) build_plain_layout_slow(rm_id u32, rm &ResolvedMembers) (u32, u32, bool) {
 	if c.in_free_vars_check {
 		return 0, 0, false
 	}
@@ -8791,6 +8815,22 @@ fn (mut c Checker) get_or_build_plain_layout(rm_id u32, rm &ResolvedMembers) (u3
 	return u32(winner), u32((winner >> 32) & u64(0x3fff_ffff)), (winner & (u64(1) << 62)) != 0
 }
 
+@[noinline]
+fn (mut c Checker) get_or_build_plain_layout(rm_id u32, rm &ResolvedMembers) (u32, u32, bool) {
+	if rm_id == 0 || rm.props_len == 0 {
+		return 0, 0, true
+	}
+	packed := c.store.get_rm_plain_layout(rm_id)
+	if packed != 0 {
+		w_start := u32(packed)
+		w_len := u32((packed >> 32) & u64(0x3fff_ffff))
+		all_p := (packed & (u64(1) << 62)) != 0
+		return w_start, w_len, all_p
+	}
+	return c.build_plain_layout_slow(rm_id, rm)
+}
+
+@[noinline]
 fn (mut c Checker) build_type_ref_mapper(ty mem.TypeId, _target mem.TypeId, args []mem.TypeId, tp_list []mem.TypeId, target_this mem.TypeId) MapperId {
 	if target_this == mem.nil_type_id {
 		if tp_list.len == 1 && args.len >= 1 {
@@ -8859,6 +8899,7 @@ fn (mut c Checker) build_type_ref_mapper(ty mem.TypeId, _target mem.TypeId, args
 	return m
 }
 
+@[noinline]
 fn (mut c Checker) get_or_create_lazy_members_id(ty mem.TypeId, target mem.TypeId, target_rm_id u32, t_rm &ResolvedMembers, args []mem.TypeId) u32 {
 	existing := c.store.get_lazy_members_id(ty)
 	if existing != 0 {
@@ -9009,7 +9050,7 @@ fn pack_lazy_sig_cache_entry(sig_id mem.SignatureId, p PropertyInfo) u32 {
 	}) | u32(sig_id)
 }
 
-@[inline]
+@[noinline]
 fn (mut c Checker) instantiate_sig_with_mappers(sig_id mem.SignatureId, m1 MapperId, m2 MapperId) mem.SignatureId {
 	mut s := sig_id
 	if m1 != nil_mapper_id {
@@ -9045,6 +9086,7 @@ fn (mut c Checker) build_type_ref_mapper_for_ty(ty mem.TypeId, d &TypeData) Mapp
 	return m
 }
 
+@[noinline]
 fn (mut c Checker) try_get_lazy_member_raw(ty mem.TypeId, atom mem.AtomId, unbox_sig bool) LazyRawMember {
 	if ty == mem.nil_type_id || atom == mem.empty_atom_id {
 		return LazyRawMember{
@@ -9347,6 +9389,7 @@ fn (mut c Checker) try_get_property_of_type_lazy(ty mem.TypeId, atom mem.AtomId)
 	return res
 }
 
+@[noinline]
 fn (mut c Checker) try_get_property_of_type_lazy_depth(ty mem.TypeId, atom mem.AtomId, depth int, mut fb LazyPropFallbackState) LazyPropResult {
 	if ty == mem.nil_type_id || atom == mem.empty_atom_id || depth >= max_prop_lookup_depth {
 		return LazyPropResult{
