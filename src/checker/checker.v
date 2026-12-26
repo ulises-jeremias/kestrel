@@ -1189,27 +1189,27 @@ fn (mut c Checker) reset_per_file_caches() {
 		c.no_empty_single_base.shrink_to_fit()
 	}
 	if shared_mode {
-		if c.has_tp_cache.count() > 32768 {
+		if c.has_tp_cache.count() > 65536 {
 			c.has_tp_cache.clear()
 			c.has_tp_cache.shrink_to_fit()
 		}
-		if c.outer_tp_cache.count() > 32768 {
+		if c.outer_tp_cache.count() > 65536 {
 			c.outer_tp_cache.clear()
 			c.outer_tp_cache.shrink_to_fit()
 		}
-		if c.object_has_tp_cache.count() > 32768 {
+		if c.object_has_tp_cache.count() > 65536 {
 			c.object_has_tp_cache.clear()
 			c.object_has_tp_cache.shrink_to_fit()
 		}
-		if c.object_free_tp_cache.count() > 32768 {
+		if c.object_free_tp_cache.count() > 65536 {
 			c.object_free_tp_cache.clear()
 			c.object_free_tp_cache.shrink_to_fit()
 		}
-		if c.index_type_l1.count() > 8192 {
+		if c.index_type_l1.count() > 16384 {
 			c.index_type_l1.clear()
 			c.index_type_l1.shrink_to_fit()
 		}
-		if c.indexed_access_l1.count() > 8192 {
+		if c.indexed_access_l1.count() > 16384 {
 			c.indexed_access_l1.clear()
 			c.indexed_access_l1.shrink_to_fit()
 		}

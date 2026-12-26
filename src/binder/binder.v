@@ -1497,8 +1497,8 @@ fn (mut b Binder) bind_child(child mem.NodeId) {
 			if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 				b.bound.set_flow(child, b.current_flow)
 			}
-			if _likely_(b.sf.parse_diagnostics.len == 0)
-				&& (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
+			if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
+				&& _likely_(b.sf.parse_diagnostics.len == 0) {
 				b.check_contextual_identifier(child)
 			}
 		} else if _unlikely_(ck == .this_keyword || ck == .super_keyword) {
@@ -1529,8 +1529,8 @@ fn (mut b Binder) bind_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags
 		if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 			b.bound.set_flow(node, b.current_flow)
 		}
-		if _likely_(b.sf.parse_diagnostics.len == 0)
-			&& (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 {
+		if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
+			&& _likely_(b.sf.parse_diagnostics.len == 0) {
 			b.check_contextual_identifier(node)
 		}
 	} else if _unlikely_(k == .this_keyword || k == .super_keyword) {
