@@ -14,6 +14,46 @@ mut:
 	buf string
 }
 
+pub struct ErrorTextCache {
+pub mut:
+	file_id mem.FileId
+	text    string
+}
+
+@[inline]
+pub fn (mut c ErrorTextCache) free() {
+	if c.text.len > 0 {
+		unsafe {
+			c.text.free()
+		}
+		c.text = ''
+	}
+	c.file_id = mem.nil_file_id
+}
+
+@[inline]
+fn (mut c ErrorTextCache) text_for(sf &ast.SourceFileData) string {
+	if sf.text.len > 0 {
+		return sf.text
+	}
+	if c.file_id == sf.file_id && c.text.len > 0 {
+		return c.text
+	}
+	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
+		if txt := released_text_fs.read_file(sf.file_name) {
+			if c.text.len > 0 {
+				unsafe {
+					c.text.free()
+				}
+			}
+			c.file_id = sf.file_id
+			c.text = txt
+			return c.text
+		}
+	}
+	return ''
+}
+
 @[inline]
 fn (mut h ReleasedTextHolder) text_for(sf &ast.SourceFileData) string {
 	if sf.text.len > 0 {
@@ -119,19 +159,22 @@ pub fn get_range_of_token_at_position(sf &ast.SourceFileData, pos int) ast.TextR
 }
 
 pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.TextRange {
+	mut cache := ErrorTextCache{}
+	tr := get_error_range_for_node_cached(sf, node, mut cache)
+	cache.free()
+	return tr
+}
+
+pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, mut cache ErrorTextCache) ast.TextRange {
 	if node == mem.nil_node_id {
 		return ast.TextRange{
 			pos: 0
 			end: 0
 		}
 	}
-	mut h := ReleasedTextHolder{}
-	defer {
-		h.free()
-	}
 	k := sf.kind(node)
 	if k == .source_file {
-		txt := h.text_for(sf)
+		txt := cache.text_for(sf)
 		pos := skip_trivia(txt, 0)
 		if pos == txt.len {
 			return ast.TextRange{
@@ -160,7 +203,7 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 			error_node = fast_name_of(sf, node)
 		}
 		.case_clause, .default_clause {
-			txt := h.text_for(sf)
+			txt := cache.text_for(sf)
 			start := skip_trivia(txt, int(sf.pos(node)))
 			mut end := int(sf.end(node))
 			stmts := fast_stmts_of(sf, node)
@@ -173,13 +216,13 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 			}
 		}
 		.return_statement, .yield_expression {
-			txt := h.text_for(sf)
+			txt := cache.text_for(sf)
 			pos := skip_trivia(txt, int(sf.pos(node)))
 			return get_range_of_token_in_text(sf, txt, pos)
 		}
 		.constructor {
 			if (flags & ast.nf_reparsed) == 0 {
-				txt := h.text_for(sf)
+				txt := cache.text_for(sf)
 				mut sc := scanner.new_scanner(txt, sf.language_variant, .es_next, sf.tree.atoms)
 				sc.reset_state(int(sf.pos(node)))
 				mut tok := sc.scan()
@@ -197,16 +240,22 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 		else {}
 	}
 	if error_node == mem.nil_node_id {
-		txt := h.text_for(sf)
+		txt := cache.text_for(sf)
 		return get_range_of_token_in_text(sf, txt, int(sf.pos(node)))
 	}
 	mut pos := int(sf.pos(error_node))
-	ek := sf.kind(error_node)
-	if !sf.tree.node_is_missing(error_node) && ek != .jsx_text && ek != .jsx_text_all_white_spaces {
-		txt := h.text_for(sf)
-		pos = skip_trivia(txt, pos)
-	}
 	end := int(sf.end(error_node))
+	ek := sf.kind(error_node)
+	if pos < end && !sf.tree.node_is_missing(error_node) && ek != .jsx_text
+		&& ek != .jsx_text_all_white_spaces {
+		if (ek == .identifier || ek == .private_identifier)
+			&& end - pos == sf.tree.identifier_text(error_node).len {
+			// Span matches exact token bytes without leading trivia or unicode escapes.
+		} else {
+			txt := cache.text_for(sf)
+			pos = skip_trivia(txt, pos)
+		}
+	}
 	return ast.TextRange{
 		pos: i32(pos)
 		end: i32(if end < pos { pos } else { end })

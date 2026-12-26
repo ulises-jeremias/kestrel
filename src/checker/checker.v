@@ -406,6 +406,9 @@ pub mut:
 	res_sym_l1        &ResSymL1Slot = unsafe { nil }
 	res_sym_l1_mask   u64
 	decl_cont_cache   [128]DeclContCacheEntry
+	err_text_cache    binder.ErrorTextCache
+	flow_alias_bloom  [4]u64
+	has_flow_alias_bl bool
 	tag_memo_map      mem.FlatMapU64[u32]
 	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
@@ -839,6 +842,7 @@ pub fn (mut c Checker) free() {
 		c.in_progress_props.free()
 		c.in_progress_ctors.free()
 	}
+	c.err_text_cache.free()
 }
 
 // ── Strict Option Helpers ─────────────────────────────────────────────────────
@@ -1013,7 +1017,7 @@ pub fn (mut c Checker) error_at_node(node mem.NodeId, code u32, args ...string) 
 		c.ts2589_nil_count++
 	}
 	r := if node != mem.nil_node_id {
-		binder.get_error_range_for_node(c.sf, node)
+		binder.get_error_range_for_node_cached(c.sf, node, mut c.err_text_cache)
 	} else {
 		ast.TextRange{
 			pos: 0
@@ -1309,6 +1313,7 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 
 	// Apply comment directives (@ts-ignore / @ts-expect-error)
 	filtered := c.apply_comment_directives(c.sf, c.file_diagnostics)
+	c.err_text_cache.free()
 	if filtered.data != c.file_diagnostics.data {
 		unsafe {
 			c.file_diagnostics.free()
@@ -1370,6 +1375,7 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	}
 	mut mt := unsafe { tracker }
 	mt.finish_stolen_stmts(mut slot, c.file_diagnostics, c.rules.needs_recheck)
+	c.err_text_cache.free()
 	unsafe {
 		c.file_diagnostics.free()
 	}
@@ -1411,6 +1417,7 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 		c.check_source_element(stmt)
 	}
 	c.file_diagnostics.clear()
+	c.err_text_cache.free()
 	c.is_part_worker = false
 }
 

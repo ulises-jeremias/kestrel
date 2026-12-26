@@ -251,6 +251,7 @@ pub struct UnmanagedSymbolTableOverflow {
 pub mut:
 	u_entries UnmanagedMapU32
 	u_keys    []mem.AtomId
+	u_vals    []mem.SymbolId
 }
 
 pub struct LegacySymbolTableOverflow {
@@ -338,6 +339,7 @@ pub fn (mut p SymbolTablePool) alloc(initial_cap int) SymbolTableId {
 			*ov = UnmanagedSymbolTableOverflow{
 				u_entries: new_unmanaged_map_u32(initial_cap)
 				u_keys:    make_unmanaged_array_raw[mem.AtomId](initial_cap, 0)
+				u_vals:    make_unmanaged_array_raw[mem.SymbolId](initial_cap, 0)
 			}
 			p.overflow.len++
 			mut slot := &(&SymbolTableData(p.tables.data))[id]
@@ -391,11 +393,13 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 	if p.unmanaged_tables {
 		mut m := new_unmanaged_map_u32(if n < 8 { 8 } else { n * 2 })
 		mut k_arr := make_unmanaged_array_raw[mem.AtomId](if n < 8 { 8 } else { n * 2 }, n)
+		mut v_arr := make_unmanaged_array_raw[mem.SymbolId](if n < 8 { 8 } else { n * 2 }, n)
 		for i := 0; i < n; i++ {
 			k := p.arena_keys[off + i]
 			v := p.arena_vals[off + i]
 			unsafe {
 				(&mem.AtomId(k_arr.data))[i] = k
+				(&mem.SymbolId(v_arr.data))[i] = v
 			}
 			m.set(u32(k), u32(v))
 		}
@@ -416,6 +420,7 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 			*ov = UnmanagedSymbolTableOverflow{
 				u_entries: m
 				u_keys:    k_arr
+				u_vals:    v_arr
 			}
 			p.overflow.len++
 		}
@@ -531,12 +536,29 @@ pub fn (mut p SymbolTablePool) set(table_id SymbolTableId, atom mem.AtomId, sym 
 	if tbl.use_unmanaged_map {
 		mut ov := &p.overflow[tbl.small_off]
 		if ov.u_entries.set_returning_inserted(u32(atom), u32(sym)) {
+			sync_vals := ov.u_vals.len == ov.u_keys.len && ov.u_vals.cap > 0
 			if ov.u_keys.len >= ov.u_keys.cap {
 				grow_unmanaged_array_raw(mut ov.u_keys, ov.u_keys.len + 1)
+			}
+			if sync_vals && ov.u_vals.len >= ov.u_vals.cap {
+				grow_unmanaged_array_raw(mut ov.u_vals, ov.u_vals.len + 1)
 			}
 			unsafe {
 				(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
 				ov.u_keys.len++
+				if sync_vals {
+					(&mem.SymbolId(ov.u_vals.data))[ov.u_vals.len] = sym
+					ov.u_vals.len++
+				}
+			}
+		} else if ov.u_vals.len == ov.u_keys.len && ov.u_vals.len > 0 {
+			for i := 0; i < ov.u_keys.len; i++ {
+				if unsafe { (&mem.AtomId(ov.u_keys.data))[i] } == atom {
+					unsafe {
+						(&mem.SymbolId(ov.u_vals.data))[i] = sym
+					}
+					break
+				}
 			}
 		}
 		return
@@ -598,12 +620,20 @@ pub fn (mut p SymbolTablePool) add(table_id SymbolTableId, atom mem.AtomId, sym 
 	if tbl.use_unmanaged_map {
 		mut ov := &p.overflow[tbl.small_off]
 		if ov.u_entries.set_if_absent(u32(atom), u32(sym)) {
+			sync_vals := ov.u_vals.len == ov.u_keys.len && ov.u_vals.cap > 0
 			if ov.u_keys.len >= ov.u_keys.cap {
 				grow_unmanaged_array_raw(mut ov.u_keys, ov.u_keys.len + 1)
+			}
+			if sync_vals && ov.u_vals.len >= ov.u_vals.cap {
+				grow_unmanaged_array_raw(mut ov.u_vals, ov.u_vals.len + 1)
 			}
 			unsafe {
 				(&mem.AtomId(ov.u_keys.data))[ov.u_keys.len] = atom
 				ov.u_keys.len++
+				if sync_vals {
+					(&mem.SymbolId(ov.u_vals.data))[ov.u_vals.len] = sym
+					ov.u_vals.len++
+				}
 			}
 		}
 		return
@@ -676,10 +706,19 @@ pub fn (p &SymbolTablePool) values(table_id SymbolTableId) []mem.SymbolId {
 	if tbl.use_unmanaged_map {
 		ov := &p.overflow[tbl.small_off]
 		mut out := []mem.SymbolId{cap: ov.u_keys.len}
-		for k in ov.u_keys {
-			v := mem.SymbolId(ov.u_entries.get_or_zero(u32(k)))
-			if v != mem.nil_symbol_id {
-				out << v
+		if ov.u_vals.len == ov.u_keys.len && ov.u_vals.len > 0 {
+			for i in 0 .. ov.u_vals.len {
+				v := ov.u_vals[i]
+				if v != mem.nil_symbol_id {
+					out << v
+				}
+			}
+		} else {
+			for k in ov.u_keys {
+				v := mem.SymbolId(ov.u_entries.get_or_zero(u32(k)))
+				if v != mem.nil_symbol_id {
+					out << v
+				}
 			}
 		}
 		return out
@@ -725,8 +764,14 @@ pub fn (p &SymbolTablePool) each_entry(table_id SymbolTableId, cb fn (mem.AtomId
 	}
 	if tbl.use_unmanaged_map {
 		ov := &p.overflow[tbl.small_off]
-		for k in ov.u_keys {
-			cb(k, mem.SymbolId(ov.u_entries.get_or_zero(u32(k))))
+		if ov.u_vals.len == ov.u_keys.len && ov.u_vals.len > 0 {
+			for i in 0 .. ov.u_keys.len {
+				cb(ov.u_keys[i], ov.u_vals[i])
+			}
+		} else {
+			for k in ov.u_keys {
+				cb(k, mem.SymbolId(ov.u_entries.get_or_zero(u32(k))))
+			}
 		}
 		return
 	}
@@ -751,6 +796,9 @@ pub fn (mut p SymbolTablePool) freeze() {
 	shrink_unmanaged_array(mut p.overflow)
 	for i in 0 .. p.overflow.len {
 		shrink_unmanaged_array(mut p.overflow[i].u_keys)
+		if p.overflow[i].u_vals.cap > 0 {
+			shrink_unmanaged_array(mut p.overflow[i].u_vals)
+		}
 		p.overflow[i].u_entries.shrink_to_fit_readonly()
 	}
 }
@@ -762,6 +810,12 @@ pub fn (mut p SymbolTablePool) free_unmanaged() {
 			mem.free_noscan(p.overflow[i].u_keys.data)
 			unsafe {
 				p.overflow[i].u_keys = empty_atom_ids
+			}
+		}
+		if p.overflow[i].u_vals.cap > 0 {
+			mem.free_noscan(p.overflow[i].u_vals.data)
+			unsafe {
+				p.overflow[i].u_vals = empty_symbol_ids
 			}
 		}
 	}
