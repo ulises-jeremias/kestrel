@@ -900,12 +900,19 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 	}
 }
 
-fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
+fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 	$if linux && !freestanding && !syscalls {
 		if dir.ends_with('/.pnpm') || dir.len == 0 {
-			return unsafe { nil }, 0, 0
+			return unsafe { nil }, 0, 0, false
 		}
-		head_ptr := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
+		tls_ptr := fs.get_os_read_tls_scratch()
+		owns_head := isnil(tls_ptr)
+		head_cap := if owns_head { 16384 } else { 65536 }
+		head_ptr := if owns_head {
+			unsafe { &u8(mem.alloc_noscan_raw(uint(head_cap))) }
+		} else {
+			tls_ptr
+		}
 		mut fd := -1
 		unsafe {
 			if dir.str[dir.len] == 0 {
@@ -924,18 +931,20 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 		}
 		if fd < 0 {
 			err_no := C.errno
-			unsafe {
-				mem.free_noscan(head_ptr)
+			if owns_head {
+				unsafe {
+					mem.free_noscan(head_ptr)
+				}
 			}
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
-				return unsafe { nil }, 0, 2
+				return unsafe { nil }, 0, 2, false
 			}
-			return unsafe { nil }, 0, 0
+			return unsafe { nil }, 0, 0, false
 		}
 		mut n1 := 0
 		mut eof := false
-		for 8192 - n1 >= 512 {
-			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(head_ptr + n1), voidptr(i64(8192 - n1))) })
+		for head_cap - n1 >= 512 {
+			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(head_ptr + n1), voidptr(i64(head_cap - n1))) })
 			if nr == 0 {
 				eof = true
 				break
@@ -950,23 +959,27 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 				}
 				unsafe {
 					C.close(fd)
-					mem.free_noscan(head_ptr)
+					if owns_head {
+						mem.free_noscan(head_ptr)
+					}
 				}
-				return unsafe { nil }, 0, 0
+				return unsafe { nil }, 0, 0, false
 			}
 			n1 += nr
 		}
 		if n1 <= 0 && eof {
 			unsafe {
 				C.close(fd)
-				mem.free_noscan(head_ptr)
+				if owns_head {
+					mem.free_noscan(head_ptr)
+				}
 			}
-			return unsafe { nil }, 0, 1
+			return unsafe { nil }, 0, 1, false
 		}
 		if !eof {
-			tbuf := unsafe { &u8(mem.alloc_noscan_raw(4096)) }
+			tbuf := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
 			for {
-				nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(tbuf), voidptr(i64(4096))) })
+				nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(tbuf), voidptr(i64(8192))) })
 				if nr == 0 {
 					break
 				}
@@ -977,10 +990,12 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 					unsafe {
 						C.close(fd)
 						mem.free_noscan(tbuf)
-						mem.free_noscan(head_ptr)
+						if owns_head {
+							mem.free_noscan(head_ptr)
+						}
 					}
 					overflow.clear()
-					return unsafe { nil }, 0, 0
+					return unsafe { nil }, 0, 0, false
 				}
 				old_len := overflow.len
 				unsafe {
@@ -995,17 +1010,17 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8) {
 		unsafe {
 			C.close(fd)
 		}
-		return head_ptr, n1, 1
+		return head_ptr, n1, 1, owns_head
 	}
 	_ = dir
 	_ = overflow
-	return unsafe { nil }, 0, 0
+	return unsafe { nil }, 0, 0, false
 }
 
 @[noinline]
 fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, parent_h u64, full_h u64, want_dir bool) (bool, bool) {
 	mut overflow := []u8{}
-	head_ptr, n1, scan_status := read_os_dir_raw_linux(parent, mut overflow)
+	head_ptr, n1, scan_status, owns_head := read_os_dir_raw_linux(parent, mut overflow)
 	self.shards[si].mu.lock()
 	mut prev := self.shards[si].kind_.get_with_hash(norm, full_h)
 	if prev == 0 {
@@ -1023,7 +1038,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 				prev = self.shards[si].kind_.get_with_hash(norm, full_h)
 				if prev == 0 {
 					self.shards[si].mu.unlock()
-					if !isnil(head_ptr) {
+					if owns_head && !isnil(head_ptr) {
 						unsafe {
 							mem.free_noscan(head_ptr)
 						}
@@ -1038,7 +1053,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			} else if scan_status == 2 {
 				self.shards[si].dirs_scanned.set(parent, 2)
 				self.shards[si].mu.unlock()
-				if !isnil(head_ptr) {
+				if owns_head && !isnil(head_ptr) {
 					unsafe {
 						mem.free_noscan(head_ptr)
 					}
@@ -1052,7 +1067,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			}
 		} else {
 			self.shards[si].mu.unlock()
-			if !isnil(head_ptr) {
+			if owns_head && !isnil(head_ptr) {
 				unsafe {
 					mem.free_noscan(head_ptr)
 				}
@@ -1065,7 +1080,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			return true, false
 		}
 	}
-	if !isnil(head_ptr) {
+	if owns_head && !isnil(head_ptr) {
 		unsafe {
 			mem.free_noscan(head_ptr)
 		}

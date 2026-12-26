@@ -208,8 +208,15 @@ pub fn (mut w FileWatcher) poll_events() []WatchEvent {
 	mut events := []WatchEvent{}
 	if w.mode == .inotify && w.inotify_fd >= 0 {
 		$if linux {
-			mut buf := [4096]u8{}
-			bptr := unsafe { &u8(buf) }
+			bptr := unsafe { &u8(malloc_noscan(4096)) }
+			if isnil(bptr) {
+				return events
+			}
+			defer {
+				unsafe {
+					free(bptr)
+				}
+			}
 			for {
 				n := int(C.read(w.inotify_fd, bptr, 4096))
 				if n <= 0 {

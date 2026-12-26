@@ -1770,3 +1770,158 @@ fn test_wave38_sharded_get_accessible_entries_populates_kind_cache() {
 	assert sc.directory_exists(sub)
 	assert !sc.file_exists(os.join_path(tmp, 'missing.ts'))
 }
+
+fn test_wave39_elided_side_effect_js_import_no_ts2882() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w39_se_${os.getpid()}')
+	nm_pkg := os.join_path(tmp, 'node_modules', 'server-only')
+	os.mkdir_all(nm_pkg) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(os.join_path(nm_pkg, 'package.json'), '{"name":"server-only","version":"0.0.1","main":"index.js"}\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(nm_pkg, 'index.js'), 'throw new Error();\n') or { panic(err) }
+	local_js := fs.combine_paths(tmp, 'local.js')
+	os.write_file(local_js, 'export const v = 1;\n') or { panic(err) }
+
+	// 1. Elided node_modules .js with allowJs: true and maxNodeModuleJsDepth == 0
+	entry1 := fs.combine_paths(tmp, 'a.ts')
+	os.write_file(entry1, "import 'server-only';\nexport const x = 1;\n") or { panic(err) }
+	mut prog1 := create_program(ProgramOptions{
+		root_names:  [entry1]
+		options:     tsmod.CompilerOptions{
+			target:                           .es2015
+			module:                           .esnext
+			module_resolution:                .bundler
+			allow_js:                         .ts_true
+			no_unchecked_side_effect_imports: .ts_true
+			no_lib:                           .ts_true
+			no_emit:                          .ts_true
+			skip_lib_check:                   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog1.free()
+	}
+	diags1 := prog1.check_and_emit(false)
+	for d in diags1 {
+		assert d.code != 2882
+	}
+	assert diags1.len == 0
+
+	// 2. Elided local .js with allowJs: false, plus genuinely missing module still gets TS2882
+	entry2 := fs.combine_paths(tmp, 'b.ts')
+	os.write_file(entry2, "import './local.js';\nimport 'genuinely-missing-mod';\n") or {
+		panic(err)
+	}
+	mut prog2 := create_program(ProgramOptions{
+		root_names:  [entry2]
+		options:     tsmod.CompilerOptions{
+			target:                           .es2015
+			module:                           .esnext
+			module_resolution:                .bundler
+			allow_js:                         .ts_false
+			no_unchecked_side_effect_imports: .ts_true
+			no_lib:                           .ts_true
+			no_emit:                          .ts_true
+			skip_lib_check:                   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog2.free()
+	}
+	diags2 := prog2.check_and_emit(false)
+	assert diags2.len == 1
+	assert diags2[0].code == 2882
+	assert diags2[0].message.contains('genuinely-missing-mod')
+}
+
+fn test_wave39_trace_resolution_pre_order() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w39_trace_${os.getpid()}')
+	pkg_dir := os.join_path(tmp, 'node_modules', '@types', 'react')
+	os.mkdir_all(pkg_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(os.join_path(pkg_dir, 'package.json'), '{"name":"@types/react","version":"0.0.1","main":"","types":"index.d.ts"}\n') or {
+		panic(err)
+	}
+	idx_dts := fs.combine_paths(pkg_dir, 'index.d.ts')
+	jsx_rt := fs.combine_paths(pkg_dir, 'jsx-runtime.d.ts')
+	jsx_dev := fs.combine_paths(pkg_dir, 'jsx-dev-runtime.d.ts')
+	os.write_file(idx_dts, 'declare namespace JSX { interface IntrinsicElements { [x: string]: any; } }\n') or {
+		panic(err)
+	}
+	os.write_file(jsx_rt, 'import "./";\n') or { panic(err) }
+	os.write_file(jsx_dev, 'import "./";\n') or { panic(err) }
+	app_path := fs.combine_paths(tmp, 'file.tsx')
+	os.write_file(app_path, 'export const a = <div></div>;\n') or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [app_path, idx_dts, jsx_rt, jsx_dev]
+		options:     tsmod.CompilerOptions{
+			target:           .es2015
+			module:           .nodenext
+			jsx:              .react_jsx
+			trace_resolution: .ts_true
+			no_lib:           .ts_true
+			no_emit:          .ts_true
+			skip_lib_check:   .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	joined := prog.trace_lines.join('\n')
+	idx_jsx := joined.index("Resolving module 'react/jsx-runtime' from '${app_path}'") or { -1 }
+	idx_rel := joined.index("Resolving module './' from '${jsx_rt}'") or { -1 }
+	idx_dev := joined.index("Resolving module './' from '${jsx_dev}'") or { -1 }
+	assert idx_jsx >= 0
+	assert idx_rel > idx_jsx
+	assert idx_dev > idx_rel
+}
+
+fn test_wave39_composite_no_check_drop_slabs_no_crash() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w39_comp_nc_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cfg_path := fs.combine_paths(tmp, 'tsconfig.json')
+	root_ts := fs.combine_paths(tmp, 'index.ts')
+	dep_ts := fs.combine_paths(tmp, 'extra.ts')
+	os.write_file(cfg_path, '{"compilerOptions":{"composite":true},"files":["index.ts"]}\n') or {
+		panic(err)
+	}
+	os.write_file(root_ts, "import { y } from './extra';\nexport const x = y;\n") or { panic(err) }
+	os.write_file(dep_ts, 'export const y = 42;\n') or { panic(err) }
+
+	mut prog := create_program(ProgramOptions{
+		root_names:             [root_ts]
+		options:                tsmod.CompilerOptions{
+			composite:        .ts_true
+			config_file_path: cfg_path
+			no_check:         .ts_true
+			no_emit:          .ts_true
+			no_lib:           .ts_true
+			skip_lib_check:   .ts_true
+		}
+		current_dir:            tmp
+		drop_slabs_on_no_check: true
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.files.len == 2
+	assert prog.files[0].tree_freed
+	assert prog.program_diagnostics.len == 1
+	assert prog.program_diagnostics[0].code == 6307
+	assert prog.program_diagnostics[0].file_name == root_ts
+	assert prog.program_diagnostics[0].start > 0
+	diags := prog.check_and_emit(false)
+	assert diags.len == 0
+}
