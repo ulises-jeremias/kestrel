@@ -910,28 +910,6 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	seq0 := c.rules.cycle_seq
 	lim0 := c.rules.limit_seq
 	dseq0 := c.def_cycle_seq
-	mut fw_claimed := false
-	mut fw_ptr := unsafe { &FactsInWork(nil) }
-	if c.store.shared && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
-		&& c.resolving_members.count() == 0 && c.worker_id >= 0 && c.worker_id < 65535
-		&& sym_id != nil_global_symbol_id {
-		sym_c := c.env.get_symbol_compact(sym_id)
-		if !sym_c.is_builtin
-			&& (sym_c.flags & (binder.sym_enum_member | binder.sym_type_parameter)) == 0 {
-			fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
-			look_ms := if c.is_part_worker { i64(1) } else { i64(5) }
-			fw_claimed = fw_ptr.begin(u64(sym_id), u64(c.worker_id + 1) << 40, look_ms,
-				c.cancel)
-			cached2 := c.shared_sym_types.load_slot(c.shared_sym_types.resolved_types,
-				sym_id)
-			if cached2 != 0 {
-				if fw_claimed {
-					fw_ptr.end(u64(sym_id), false)
-				}
-				return mem.TypeId(cached2)
-			}
-		}
-	}
 	prev_inst_cnt := c.current_inst_count
 	prev_resets := c.inst_budget_resets
 	did_reset_budget := c.instantiation_depth > 0 && c.current_inst_count > 50000
@@ -950,21 +928,12 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	}
 
 	mut final_ty := ty
-	mut did_publish := false
 	if !isnil(c.shared_sym_types) && !c.is_part_worker && c.rules.cycle_seq == seq0
 		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 && !hit_limit
 		&& ty != c.store.resolving_type
 		&& (c.resolving_members.count() == 0 || (c.env.symbol_flags(sym_id) & binder.sym_class) != 0) {
 		final_ty = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types,
 			sym_id, u64(ty)))
-		did_publish = true
-	}
-	if fw_claimed {
-		if !did_publish && !isnil(c.shared_sym_types) {
-			did_publish = c.shared_sym_types.load_slot(c.shared_sym_types.resolved_types,
-				sym_id) != 0
-		}
-		fw_ptr.end(u64(sym_id), !c.is_part_worker && !did_publish)
 	}
 	if ty != c.store.error_type && ty != c.store.resolving_type {
 		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})

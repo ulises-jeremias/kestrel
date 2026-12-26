@@ -6,8 +6,6 @@ import src.checker
 import src.mem
 import src.module as tsmod
 import src.parser
-import sync.stdatomic
-import time
 
 struct W42TestFile {
 	name string
@@ -92,17 +90,9 @@ fn w42_check_files(files []W42TestFile, opts tsmod.CompilerOptions, mode checker
 	return res
 }
 
-fn test_wave42_file_queue_heaviest_first_and_lib_weight() {
+fn test_wave42_file_queue_heaviest_first_and_unbatched() {
 	mut opts := tsmod.CompilerOptions{}
 	opts.skip_lib_check = .ts_true
-
-	// Generate a heavy .d.ts (~300 declarations -> ~2400 AST nodes) so nodes_of/3 (~800) > mid.ts (~250 nodes).
-	mut dts_lines := []string{cap: 320}
-	dts_lines << 'export interface Big { a: number; }'
-	for i in 0 .. 260 {
-		dts_lines << 'export interface HeavyPart${i} { v${i}: string; n${i}: number; }'
-	}
-	dts_src := dts_lines.join('\n')
 
 	mut mid_lines := []string{cap: 60}
 	for i in 0 .. 50 {
@@ -110,7 +100,13 @@ fn test_wave42_file_queue_heaviest_first_and_lib_weight() {
 	}
 	mid_src := mid_lines.join('\n')
 
-	// Put tiny.ts BEFORE mid.ts and app.ts so broken append-order heap would pop tiny.ts first.
+	mut big_lines := []string{cap: 120}
+	for i in 0 .. 100 {
+		big_lines << 'export const b${i}: number = ${i};'
+	}
+	big_src := big_lines.join('\n')
+
+	// Put tiny.ts BEFORE mid.ts and big.ts so append-order heap would pop tiny.ts first.
 	files := [
 		W42TestFile{
 			name: 'tiny.ts'
@@ -121,24 +117,20 @@ fn test_wave42_file_queue_heaviest_first_and_lib_weight() {
 			src:  mid_src
 		},
 		W42TestFile{
-			name: 'heavy_lib.d.ts'
-			src:  dts_src
-		},
-		W42TestFile{
-			name: 'app.ts'
-			src:  'import { Big } from "./heavy_lib"; export const x: Big = { a: 1 };'
+			name: 'big.ts'
+			src:  big_src
 		},
 	]
 
 	mut env, sfs, bfs := w42_build_env(files, opts)
 	mut q := checker.new_file_queue(env, 4)
 	mut batch := [4]int{}
-	// First batch must pick app.ts (idx 3) alone because its weight includes heavy_lib nodes/3 (>= 200).
+	// ready_push orders heaviest-first: big.ts (idx 2) alone because weight >= 200.
 	c1 := q.next_batch(mut batch)
 	assert c1 == 1
-	assert batch[0] == 3
+	assert batch[0] == 2
 
-	// Next must pick mid.ts (idx 1) alone because its AST weight >= 200 (not batched with tiny.ts).
+	// Next is mid.ts (idx 1) alone because its AST weight >= 200 (not batched with tiny.ts).
 	c2 := q.next_batch(mut batch)
 	assert c2 == 1
 	assert batch[0] == 1
@@ -153,10 +145,12 @@ fn test_wave42_file_queue_heaviest_first_and_lib_weight() {
 	w42_free_env(mut env, sfs, bfs)
 }
 
-fn test_wave42_file_queue_heavy_tail_override() {
+fn test_wave42c_file_queue_bottom_up_ready_order() {
 	mut opts := tsmod.CompilerOptions{}
 	opts.skip_lib_check = .ts_true
 
+	// Even when an importer (tail.ts) is heavy enough that weights[tail] * threads * 3 >= left_weight,
+	// pop_one_locked must strictly wait for open_imports == 0 (never steal tail.ts ahead of dep.ts).
 	mut tail_lines := []string{cap: 120}
 	tail_lines << 'import { depVal } from "./dep";'
 	for i in 0 .. 110 {
@@ -179,91 +173,19 @@ fn test_wave42_file_queue_heavy_tail_override() {
 	]
 
 	mut env, sfs, bfs := w42_build_env(files, opts)
-	mut q := checker.new_file_queue(env, 4)
-	// tail.ts imports dep.ts (not yet ready), yet weights[tail] * 4 * 3 >= left_weight triggers heavy-tail override!
+	mut q := checker.new_file_queue(env, 8)
+	// First two ready files must ONLY be dep.ts (idx 0) and other.ts (idx 1); tail.ts (idx 2) is blocked until dep.ts finishes.
 	first := q.next() or { -1 }
-	assert first == 2
+	assert first == 0 || first == 1
 	second := q.next() or { -1 }
-	assert second >= 0 && second != 2
+	assert (second == 0 || second == 1) && second != first
+	q.done(0)
+	q.done(1)
 	third := q.next() or { -1 }
-	assert third >= 0 && third != first && third != second
+	assert third == 2
 	assert q.next() == none
 	q.free()
 	w42_free_env(mut env, sfs, bfs)
-}
-
-fn test_wave42_facts_in_work_circle_and_leave() {
-	mut facts := checker.new_facts_in_work()
-	cancel := unsafe { &mem.CancelToken(nil) }
-	t1 := u64(1) << 40
-	t2 := u64(2) << 40
-	t3 := u64(3) << 40
-
-	// Self re-entry does not deadlock and returns false.
-	assert facts.begin(101, t1, 5, cancel) == true
-	assert facts.begin(101, t1, 5, cancel) == false
-	facts.end(101, false)
-
-	// Private bit blocks waiting by other threads.
-	assert facts.begin(102, t1, 5, cancel) == true
-	facts.end(102, true)
-	assert facts.begin(102, t2, 5, cancel) == false
-
-	// 3-thread mutual wait cycle must break promptly via is_circle without hanging 5s.
-	mut stage := u64(0)
-	start_ms := time.ticks()
-
-	th1 := spawn fn (mut f checker.FactsInWork, c &mem.CancelToken, t u64, mut stg &u64) {
-		assert f.begin(201, t, 50, c) == true
-		stdatomic.add_u64(stg, 1)
-		for stdatomic.load_u64(stg) < 3 {
-			time.sleep(1 * time.millisecond)
-		}
-		_ = f.begin(202, t, 50, c)
-		f.end(201, false)
-	}(mut facts, cancel, t1, mut &stage)
-
-	th2 := spawn fn (mut f checker.FactsInWork, c &mem.CancelToken, t u64, mut stg &u64) {
-		assert f.begin(202, t, 50, c) == true
-		stdatomic.add_u64(stg, 1)
-		for stdatomic.load_u64(stg) < 3 {
-			time.sleep(1 * time.millisecond)
-		}
-		_ = f.begin(203, t, 50, c)
-		f.end(202, false)
-	}(mut facts, cancel, t2, mut &stage)
-
-	th3 := spawn fn (mut f checker.FactsInWork, c &mem.CancelToken, t u64, mut stg &u64) {
-		assert f.begin(203, t, 50, c) == true
-		stdatomic.add_u64(stg, 1)
-		for stdatomic.load_u64(stg) < 3 {
-			time.sleep(1 * time.millisecond)
-		}
-		_ = f.begin(201, t, 50, c)
-		f.end(203, false)
-	}(mut facts, cancel, t3, mut &stage)
-
-	th1.wait()
-	th2.wait()
-	th3.wait()
-	elapsed_ms := time.ticks() - start_ms
-	assert elapsed_ms < 2500
-
-	// leave() wakes a thread waiting on an unfinished fact immediately.
-	assert facts.begin(301, t1, 5, cancel) == true
-	mut got_301 := u64(0)
-	waiter := spawn fn (mut f checker.FactsInWork, c &mem.CancelToken, t u64, mut res &u64) {
-		if f.begin(301, t, 200, c) {
-			stdatomic.store_u64(res, 1)
-			f.end(301, false)
-		}
-	}(mut facts, cancel, t2, mut &got_301)
-	time.sleep(5 * time.millisecond)
-	facts.leave(t1)
-	waiter.wait()
-	assert stdatomic.load_u64(&got_301) == 1
-
-	facts.free()
 }
 
 fn test_wave42_mode_parity_unannotated_union_and_conditionals() {

@@ -8,233 +8,6 @@ import sync
 import sync.stdatomic
 import time
 
-fn C.pthread_cond_broadcast(voidptr) i32
-
-// ============================================================================
-// FactsInWork: Cross-worker deduplication for expensive unannotated symbols
-// ============================================================================
-
-const facts_places = 4096
-const facts_words = 2048
-const facts_fact_mask = (u64(1) << 40) - 1
-const facts_thread_mask = ((u64(1) << 16) - 1) << 40
-const facts_waited_bit = u64(1) << 63
-const facts_longest_wait_ms = i64(5000)
-
-struct FactWaiter {
-	thread u64
-	fact   u64
-}
-
-@[nocopy]
-pub struct FactsInWork {
-mut:
-	places     &u64 = unsafe { nil }
-	priv       &u64 = unsafe { nil }
-	waiting_mu C.pthread_mutex_t
-	changed    C.pthread_cond_t
-	waiting    []FactWaiter
-}
-
-@[inline]
-fn atomic_swap_u64(ptr &u64, val u64) u64 {
-	mut cur := stdatomic.load_u64(ptr)
-	for !stdatomic.compare_and_swap_u64(ptr, cur, val) {
-		cur = stdatomic.load_u64(ptr)
-	}
-	return cur
-}
-
-@[inline]
-fn atomic_fetch_or_u64(ptr &u64, bits u64) u64 {
-	mut cur := stdatomic.load_u64(ptr)
-	for {
-		if (cur & bits) == bits {
-			return cur
-		}
-		if stdatomic.compare_and_swap_u64(ptr, cur, cur | bits) {
-			return cur
-		}
-		cur = stdatomic.load_u64(ptr)
-	}
-	return cur
-}
-
-pub fn new_facts_in_work() &FactsInWork {
-	mut places := mem.alloc_noscan_array[u64](facts_places)
-	mut priv := mem.alloc_noscan_array[u64](facts_words)
-	unsafe {
-		for i in 0 .. facts_places {
-			places[i] = 0
-		}
-		for i in 0 .. facts_words {
-			priv[i] = 0
-		}
-	}
-	mut f := &FactsInWork{
-		places:  places
-		priv:    priv
-		waiting: []FactWaiter{cap: 16}
-	}
-	C.pthread_mutex_init(&f.waiting_mu, unsafe { nil })
-	C.pthread_cond_init(&f.changed, unsafe { nil })
-	return f
-}
-
-pub fn (mut f FactsInWork) free() {
-	if !isnil(f.places) {
-		unsafe {
-			mem.free_noscan(f.places)
-			f.places = nil
-		}
-	}
-	if !isnil(f.priv) {
-		unsafe {
-			mem.free_noscan(f.priv)
-			f.priv = nil
-		}
-	}
-	C.pthread_cond_destroy(&f.changed)
-	C.pthread_mutex_destroy(&f.waiting_mu)
-	unsafe {
-		f.waiting.free()
-	}
-}
-
-@[inline]
-fn (f &FactsInWork) place_ptr(fact u64) &u64 {
-	h := ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & u64(facts_places - 1)
-	return unsafe { f.places + h }
-}
-
-@[inline]
-fn (f &FactsInWork) is_private(fact u64) bool {
-	h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
-	widx := (h >> 6) & u64(facts_words - 1)
-	bit := u64(1) << (h & 63)
-	return (stdatomic.load_u64(unsafe { f.priv + widx }) & bit) != 0
-}
-
-@[direct_array_access]
-fn (f &FactsInWork) is_circle(fact u64, me u64) bool {
-	mut cur_fact := fact
-	limit := f.waiting.len + 1
-	for _ in 0 .. limit {
-		now := stdatomic.load_u64(f.place_ptr(cur_fact))
-		if (now & facts_fact_mask) != cur_fact {
-			return false
-		}
-		holder := now & facts_thread_mask
-		if holder == me {
-			return true
-		}
-		mut found := false
-		for w in f.waiting {
-			if w.thread == holder {
-				cur_fact = w.fact
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
-@[noinline]
-fn (mut f FactsInWork) wait(fact u64, me u64, look_ms i64, cancel &mem.CancelToken) bool {
-	place_ptr := f.place_ptr(fact)
-	start_ms := time.ticks()
-	C.pthread_mutex_lock(&f.waiting_mu)
-	for {
-		now := stdatomic.load_u64(place_ptr)
-		if (now & facts_fact_mask) != fact || (!isnil(cancel) && cancel.is_cancelled())
-			|| (time.ticks() - start_ms) > facts_longest_wait_ms || f.is_circle(fact, me) {
-			break
-		}
-		if !stdatomic.compare_and_swap_u64(place_ptr, now, now | facts_waited_bit) {
-			continue
-		}
-		f.waiting << FactWaiter{
-			thread: me
-			fact:   fact
-		}
-		mut ts := C.timespec{}
-		C.clock_gettime(C.CLOCK_REALTIME, &ts)
-		add_ns := ts.tv_nsec + look_ms * 1_000_000
-		ts.tv_sec += add_ns / 1_000_000_000
-		ts.tv_nsec = add_ns % 1_000_000_000
-		C.pthread_cond_timedwait(&f.changed, &f.waiting_mu, &ts)
-		for i := f.waiting.len - 1; i >= 0; i-- {
-			if f.waiting[i].thread == me {
-				if i != f.waiting.len - 1 {
-					f.waiting[i] = f.waiting[f.waiting.len - 1]
-				}
-				f.waiting.pop()
-			}
-		}
-	}
-	C.pthread_mutex_unlock(&f.waiting_mu)
-	return !f.is_private(fact) && stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me)
-}
-
-pub fn (mut f FactsInWork) begin(fact u64, me u64, look_ms i64, cancel &mem.CancelToken) bool {
-	if me == 0 || fact == 0 || (fact & ~facts_fact_mask) != 0 || f.is_private(fact) {
-		return false
-	}
-	place_ptr := f.place_ptr(fact)
-	if stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me) {
-		return true
-	}
-	now := stdatomic.load_u64(place_ptr)
-	if (now & facts_fact_mask) == fact && (now & facts_thread_mask) != me {
-		return f.wait(fact, me, look_ms, cancel)
-	}
-	return false
-}
-
-@[noinline]
-fn (mut f FactsInWork) tell() {
-	C.pthread_mutex_lock(&f.waiting_mu)
-	C.pthread_cond_broadcast(&f.changed)
-	C.pthread_mutex_unlock(&f.waiting_mu)
-}
-
-pub fn (mut f FactsInWork) end(fact u64, is_private bool) {
-	if is_private {
-		h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
-		widx := (h >> 6) & u64(facts_words - 1)
-		bit := u64(1) << (h & 63)
-		atomic_fetch_or_u64(unsafe { f.priv + widx }, bit)
-	}
-	prev := atomic_swap_u64(f.place_ptr(fact), 0)
-	if (prev & facts_waited_bit) != 0 {
-		f.tell()
-	}
-}
-
-pub fn (mut f FactsInWork) leave(me u64) {
-	if me == 0 || isnil(f.places) {
-		return
-	}
-	mut woke := false
-	for i in 0 .. facts_places {
-		ptr := unsafe { f.places + i }
-		now := stdatomic.load_u64(ptr)
-		if (now & facts_thread_mask) == me {
-			prev := atomic_swap_u64(ptr, 0)
-			if (prev & facts_waited_bit) != 0 {
-				woke = true
-			}
-		}
-	}
-	if woke {
-		f.tell()
-	}
-}
-
 // ============================================================================
 // UnionCallRing: Per-worker direct-mapped memo for 2..4-member get_union_type
 // ============================================================================
@@ -397,12 +170,6 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	mut active_indices := []int{cap: n}
 	mut skipped := []bool{len: n}
 	mut is_heavy := []bool{len: n}
-	mut lib_users := []int{len: n * 3, init: -1}
-	mut lib_user_cnt := []u8{len: n}
-	mut lib_seen_stamp := []int{len: n}
-	mut dts_deps := [][]int{len: n}
-	mut dts_deps_built := []bool{len: n}
-	mut bfs_stack := []int{cap: 64}
 	mut left := u64(0)
 	mut active_remaining := 0
 
@@ -425,7 +192,6 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 		tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
 		mut w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
 		mut has_heavy_imp := false
-		bfs_stack.clear()
 
 		for imp_node in sf.imports {
 			mod_spec := if sf.kind(imp_node) == .string_literal {
@@ -440,57 +206,9 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 				}
 				target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
 				t_idx := env.file_index(target_fid)
-				if t_idx >= 0 && t_idx != i {
-					if !skipped[t_idx] && !queue_has_int(imports[i], t_idx) {
-						imports[i] << t_idx
-						importers[t_idx] << i
-					}
-					if !sf.is_declaration_file && env.files[t_idx].is_declaration_file
-						&& lib_seen_stamp[t_idx] != i + 1 && lib_user_cnt[t_idx] < 4 {
-						lib_seen_stamp[t_idx] = i + 1
-						bfs_stack << t_idx
-					}
-				}
-			}
-		}
-		if !sf.is_declaration_file && bfs_stack.len > 0 {
-			mut head := 0
-			for head < bfs_stack.len {
-				cur := bfs_stack[head]
-				head++
-				cnt := lib_user_cnt[cur]
-				if cnt >= 4 {
-					continue
-				}
-				if cnt < 3 {
-					lib_users[cur * 3 + int(cnt)] = i
-				}
-				lib_user_cnt[cur] = cnt + 1
-				if !dts_deps_built[cur] {
-					dts_deps_built[cur] = true
-					cur_sf := env.files[cur]
-					for c_imp in cur_sf.imports {
-						c_spec := if cur_sf.kind(c_imp) == .string_literal {
-							cur_sf.tree.literal_text(c_imp)
-						} else {
-							ms := cur_sf.tree.get_node_field_row(c_imp, &ast.slot_module_specifier)
-							if ms != mem.nil_node_id { cur_sf.tree.literal_text(ms) } else { '' }
-						}
-						if c_spec != '' {
-							c_fid := env.resolve_import_node(cur_sf.file_id, c_imp, c_spec)
-							c_idx := env.file_index(c_fid)
-							if c_idx >= 0 && c_idx != cur && env.files[c_idx].is_declaration_file
-								&& !queue_has_int(dts_deps[cur], c_idx) {
-								dts_deps[cur] << c_idx
-							}
-						}
-					}
-				}
-				for dep_idx in dts_deps[cur] {
-					if lib_seen_stamp[dep_idx] != i + 1 && lib_user_cnt[dep_idx] < 4 {
-						lib_seen_stamp[dep_idx] = i + 1
-						bfs_stack << dep_idx
-					}
+				if t_idx >= 0 && t_idx != i && !skipped[t_idx] && !queue_has_int(imports[i], t_idx) {
+					imports[i] << t_idx
+					importers[t_idx] << i
 				}
 			}
 		}
@@ -507,28 +225,6 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 		left += w
 		open_imports[i] = imports[i].len
 	}
-	for j in 0 .. n {
-		cnt := lib_user_cnt[j]
-		if cnt > 0 && cnt <= 3 && env.files[j].is_declaration_file {
-			sf_j := env.files[j]
-			tlen_j := if sf_j.text.len > 0 { sf_j.text.len } else { int(sf_j.text_len_cached) }
-			lib_nodes := if sf_j.node_count > 0 {
-				u64(sf_j.node_count)
-			} else {
-				u64(tlen_j / 8 + 1)
-			}
-			add_w := lib_nodes / 3
-			if add_w > 0 {
-				for k in 0 .. int(cnt) {
-					u := lib_users[j * 3 + k]
-					if u >= 0 {
-						weights[u] += add_w
-						left += add_w
-					}
-				}
-			}
-		}
-	}
 	for i in 0 .. n {
 		if is_heavy[i] {
 			for imp_idx in importers[i] {
@@ -543,15 +239,8 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	unsafe {
 		for i in 0 .. n {
 			imports[i].free()
-			dts_deps[i].free()
 		}
 		imports.free()
-		dts_deps.free()
-		dts_deps_built.free()
-		lib_users.free()
-		lib_user_cnt.free()
-		lib_seen_stamp.free()
-		bfs_stack.free()
 		skipped.free()
 		is_heavy.free()
 	}
@@ -612,25 +301,14 @@ fn (mut q FileQueue) pop_one_locked() int {
 		return -1
 	}
 	mut chosen := -1
-	for q.weight_cursor < q.by_weight.len && q.taken[q.by_weight[q.weight_cursor]] {
-		q.weight_cursor++
-	}
-	if q.weight_cursor < q.by_weight.len {
-		heaviest := q.by_weight[q.weight_cursor]
-		if q.weights[heaviest] * q.threads * 3 >= q.left_weight {
-			chosen = heaviest
+	for {
+		cand := q.ready_pop()
+		if cand < 0 {
+			break
 		}
-	}
-	if chosen < 0 {
-		for {
-			cand := q.ready_pop()
-			if cand < 0 {
-				break
-			}
-			if !q.taken[cand] {
-				chosen = cand
-				break
-			}
+		if !q.taken[cand] {
+			chosen = cand
+			break
 		}
 	}
 	if chosen < 0 {
@@ -1132,9 +810,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
-	mut facts := new_facts_in_work()
 	mut union_rings := []UnionCallRing{len: eff_workers}
-	sym_cache.tags[0] = u64(voidptr(facts))
 	sym_cache.tags[1] = u64(union_rings.data)
 	sym_cache.tags[2] = u64(eff_workers)
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
@@ -1239,17 +915,10 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		rels[i].free()
 	}
 	store.free()
-	sym_cache.tags[0] = 0
 	sym_cache.tags[1] = 0
 	sym_cache.tags[2] = 0
-	facts.free()
 	unsafe {
 		union_rings.free()
-	}
-	$if !gcboehm ? {
-		unsafe {
-			free(facts)
-		}
 	}
 	sym_cache.free()
 	$if !gcboehm ? {
@@ -1347,10 +1016,6 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
 		s.cancel)
 	defer {
-		if !isnil(s.sym_cache) && s.sym_cache.tags[0] != 0 {
-			mut fptr := unsafe { &FactsInWork(voidptr(s.sym_cache.tags[0])) }
-			fptr.leave(u64(worker_id + 1) << 40)
-		}
 		if s.trace_mem {
 			stdatomic.add_u64(&s.w_sym_links, c.symbol_links.count())
 			stdatomic.add_u64(&s.w_inst_cache, c.instantiation_cache.count())
