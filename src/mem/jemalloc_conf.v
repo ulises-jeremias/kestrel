@@ -120,5 +120,23 @@ pub fn allocator_mem_stats() (u64, u64, u64) {
 fn init() {
 	// Keep dirty_decay_ms at 200 ms so short compiles avoid mid-compile
 	// madvise(MADV_DONTNEED) churn while preserving tight Peak RSS on large repos.
+	// Skip the per-arena mallctl loop when je_malloc_conf already configured 200 / 0.
+	$if linux && !freestanding && !syscalls {
+		fptr := resolve_je_mallctl()
+		if !isnil(fptr) {
+			mc := unsafe { JeMallctlFn(fptr) }
+			mut cur_d := i64(-1)
+			mut cur_m := i64(-1)
+			mut dsz := uint(sizeof(cur_d))
+			mut msz := uint(sizeof(cur_m))
+			if unsafe {
+				mc(c'arenas.dirty_decay_ms', &cur_d, &dsz, nil, 0) == 0
+					&& mc(c'arenas.muzzy_decay_ms', &cur_m, &msz, nil, 0) == 0
+					&& cur_d == 200 && cur_m == 0
+			} {
+				return
+			}
+		}
+	}
 	_ = configure_allocator_decay(200, 0)
 }

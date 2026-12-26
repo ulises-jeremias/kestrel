@@ -1223,6 +1223,30 @@ fn name_cache_index(lo u64, hi u64, bits_count u32) int {
 	return int(h >> (64 - bits_count))
 }
 
+@[direct_array_access; noinline]
+pub fn load_short_words_tail(buf []u8, pos int, len int) (u64, u64) {
+	mut lo := u64(0)
+	mut hi := u64(0)
+	if len <= 0 {
+		return 0, 0
+	}
+	if len <= 8 {
+		mut k := len - 1
+		for k >= 0 {
+			lo = (lo << 8) | u64(buf[pos + k])
+			k--
+		}
+		return lo, 0
+	}
+	lo = load_u64_le(buf, pos)
+	mut k := len - 1
+	for k >= 8 {
+		hi = (hi << 8) | u64(buf[pos + k])
+		k--
+	}
+	return lo, hi
+}
+
 // load_short_words reads up to 16 bytes from `buf[pos..pos+len]` as two u64 words.
 @[direct_array_access; inline]
 pub fn load_short_words(buf []u8, pos int, len int) (u64, u64) {
@@ -1234,27 +1258,15 @@ pub fn load_short_words(buf []u8, pos int, len int) (u64, u64) {
 	if _likely_(pos + 16 <= buf.len) {
 		lo = load_u64_le(buf, pos)
 		hi = load_u64_le(buf, pos + 8)
-		if len < 8 {
-			lo &= (u64(1) << (u64(len) * 8)) - 1
+		if len <= 8 {
+			lo &= (~u64(0)) >> u64(64 - (len << 3))
 			hi = 0
-		} else if len == 8 {
-			hi = 0
-		} else if len < 16 {
-			hi &= (u64(1) << (u64(len - 8) * 8)) - 1
+		} else {
+			hi &= (~u64(0)) >> u64(64 - ((len - 8) << 3))
 		}
 		return lo, hi
 	}
-	if len <= 8 {
-		unsafe {
-			C.memcpy(&lo, &buf[pos], len)
-		}
-	} else {
-		unsafe {
-			C.memcpy(&lo, &buf[pos], 8)
-			C.memcpy(&hi, &buf[pos + 8], len - 8)
-		}
-	}
-	return lo, hi
+	return load_short_words_tail(buf, pos, len)
 }
 
 // load_long_words reads up to 32 bytes from `buf[pos..pos+len]` as four u64 words.
@@ -1413,6 +1425,39 @@ pub fn (mut c NameCache) get_or_intern(mut table AtomTable, buf []u8, pos int, l
 		len:  0xffff
 	}
 	return atom, kind
+}
+
+// get_or_intern_very_long resolves `buf[pos..pos+len]` for identifiers > 32 bytes.
+// Callers with > 32 bytes never match TypeScript keywords (max keyword length is 11).
+@[direct_array_access; noinline]
+pub fn (mut c NameCache) get_or_intern_very_long(mut table AtomTable, buf []u8, pos int, len int) AtomId {
+	if len <= 0 {
+		return empty_atom_id
+	}
+	if c.long.len == 0 {
+		c.long = make_unmanaged_array[LongNameSlot](name_cache_long_slots, name_cache_long_slots)
+	}
+	ptr := unsafe { &u8(buf.data) + pos }
+	h := hash_ptr_32(ptr, len)
+	key := u64(h) | (u64(1) << 63)
+	idx := name_cache_index(key, u64(len), name_cache_long_bits)
+	slot := c.long[idx]
+	if slot.len == 0xffff && slot.w0 == key && slot.w1 == u64(len) && slot.atom != empty_atom_id {
+		if table.equals_ptr(slot.atom, ptr, len) {
+			return slot.atom
+		}
+	}
+	atom := table.intern_ptr_with_hash(ptr, len, h)
+	c.long[idx] = LongNameSlot{
+		w0:   key
+		w1:   u64(len)
+		w2:   0
+		w3:   0
+		atom: atom
+		kind: 0
+		len:  0xffff
+	}
+	return atom
 }
 
 // reset zeroes all cached short and long name slots.

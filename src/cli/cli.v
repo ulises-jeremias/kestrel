@@ -882,9 +882,16 @@ fn is_valid_bcp47_locale(raw string) bool {
 			return false
 		}
 		in_private := lang >= 'qaa' && lang <= 'qtz'
-		known_3 := lang in ['und', 'mul', 'fil', 'haw', 'yue', 'cmn', 'nan', 'wuu', 'prs', 'ast',
-			'ceb', 'chr', 'dsb', 'hsb', 'kab', 'kok', 'mai', 'mni', 'sah', 'sat', 'scn', 'sma',
-			'smj', 'smn', 'sms', 'syr', 'vec', 'zgh']
+		known_3 := match lang {
+			'und', 'mul', 'fil', 'haw', 'yue', 'cmn', 'nan', 'wuu', 'prs', 'ast', 'ceb', 'chr',
+			'dsb', 'hsb', 'kab', 'kok', 'mai', 'mni', 'sah', 'sat', 'scn', 'sma', 'smj', 'smn',
+			'sms', 'syr', 'vec', 'zgh' {
+				true
+			}
+			else {
+				false
+			}
+		}
 		if !in_private && !known_3 {
 			return false
 		}
@@ -921,7 +928,7 @@ fn has_fatal_config_error(errs []diag.Diagnostic) bool {
 		if d.category != .error {
 			continue
 		}
-		if d.code in [u32(5083), 5092, 18002, 18003] {
+		if d.code == 5083 || d.code == 5092 || d.code == 18002 || d.code == 18003 {
 			return true
 		}
 	}
@@ -949,7 +956,7 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 		return
 	}
 	for mut d in errs {
-		if d.start == 0 && d.length == 0 && d.code in [u32(5083), 18003] {
+		if d.start == 0 && d.length == 0 && (d.code == 5083 || d.code == 18003) {
 			d.file_name = ''
 		}
 	}
@@ -968,7 +975,7 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 		if d.start != 0 || d.length != 0 {
 			continue
 		}
-		if d.code in [u32(5083), 18003] {
+		if d.code == 5083 || d.code == 18003 {
 			d.file_name = ''
 			continue
 		}
@@ -1021,7 +1028,7 @@ fn enrich_config_diagnostic_spans(config_file string, fsys fs.VFS, mut errs []di
 				d.length = l2
 				continue
 			}
-			if d.code in [u32(5102), 5108] {
+			if d.code == 5102 || d.code == 5108 {
 				d.file_name = ''
 			}
 		}
