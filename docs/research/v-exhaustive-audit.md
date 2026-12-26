@@ -1,10 +1,10 @@
 # Exhaustive `vlang/v` & `vlib/` Capability, Verification, and Performance Audit
 
-> **Audited Checkouts (Historical Baseline + Wave 14 Toolchain Upgrade):**
-> - Historical M0–Wave 13 baseline toolchain: `/home/ulisesjcf/Projects/github.com/vlang/v` (`V 0.5.3`, commit `4446856e74ef128041009d756a0edbf8967a7130`, 2026-12-12)
+> **Audited Checkouts (Historical Baseline & Toolchain Upgrades):**
+> - Historical baseline toolchain: `/home/ulisesjcf/Projects/github.com/vlang/v` (`V 0.5.3`, commit `4446856e74ef128041009d756a0edbf8967a7130`, 2026-12-12)
 > - Historical upstream `vlang/v` `master` snapshot at initial audit: `beac04834305ccdbdc1601a8a46b300d34fa4901` (2026-12-23, shallow clone including `#35653`)
-> - Historical Wave 14–32 toolchain (upgraded 2026-12-25 via `v -prod self`): `V 0.5.3 d66e431` (`d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130`), which includes merged PR [`vlang/v#35911`](https://github.com/vlang/v/pull/35911) (`e4c91e9c22`: `Mask8x*.bitmask()` and SSE2/NEON `any`/`all`/`count`), closing Issue `#35847`.
-> - **Active Wave 33+ toolchain (upgraded 2026-12-26 via `v -prod self`):** `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`), incorporating `93c1c9df6b+` and all 8/8 closed `vlang/v` issues + PRs (`#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
+> - Intermediate toolchain (upgraded 2026-12-25 via `v -prod self`): `V 0.5.3 d66e431` (`d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130`), which includes merged PR [`vlang/v#35911`](https://github.com/vlang/v/pull/35911) (`e4c91e9c22`: `Mask8x*.bitmask()` and SSE2/NEON `any`/`all`/`count`), closing Issue `#35847`.
+> - **Active toolchain (upgraded 2026-12-26 via `v -prod self`):** `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`), incorporating `93c1c9df6b+` and all 8/8 closed `vlang/v` issues + PRs (`#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
 > - Policy: Kestrel remains 100% stock-V compatible (`vlib/` findings are adopted or cleanly worked around in `src/`, while compiler improvements are reported upstream in `docs/research/v-upstream-contributions.md`).
 
 ---
@@ -35,7 +35,7 @@ All 65+ top-level directories in `vlib/` were scanned and key performance/system
 | `sync.stdatomic` | `atomic.c.v`, `1.declarations.c.v` | `load_u64`/`store_u64`/`add_u64`/`sub_u64`/`fetch_add_u64`/`compare_and_swap_u64` (`seq_cst`), `AtomicVal[T]`, `C.atomic_*_u32` (no standalone `u32` fns until PR #35844), `C.memory_order_relaxed/acquire/release` | **ADOPT (`u64`) / CUSTOM (`u32` until PR merges)** | Use raw `[]u64` + `stdatomic.*_u64` (`7.13 -> 1.48 ms` on 12t). Avoid `@[heap] AtomicVal[T]` arrays (`v-microbench.md` §3). |
 | `sync` | `pool/`, `once_lock.v`, `taskgroup.c.v`, `channels.c.v`, `waitgroup*.v` | `WaitGroup`, `Mutex`, `RwMutex`, `Semaphore`, `OnceLock[T]`, `LazyLock[T]`, `TaskGroup[T]` | **ADOPT (`WaitGroup`, `Mutex`, `RwMutex`)** | Avoid `sync.PoolProcessor` in tight checker loops (`[]voidptr` per-item allocs); prefer atomic `fetch_add` work-stealing index over `[]u32`. |
 | `arena` | `arena.c.v`, `lifetime.c.v` | Scoped thread-local bump allocator hooking `v_malloc`; works with `-gc none` & Boehm | **SKIP (for hot AST/Type)** | `arena.push()` enables `g_arena_hooks_ready` check on every V allocation (`allocation.c.v`). Kestrel `NoscanSlab[T]` + `BumpArena` on unmanaged `C.calloc` is faster & lock-free. |
-| `builtin` (`prealloc`) | `prealloc.c.v` | `-prealloc` 16 MiB thread-local bump chunks + `prealloc_scope_begin()` / `prealloc_scope_leave()` / `prealloc_scope_free_after()` (`-gc none` only) | **EXPERIMENT (Wave 8/M9)** | Used by V itself (`vself_speed.md`) for disposable per-stage scopes under `-gc none`. Viable for Kestrel CLI once temporary checker `[]T`/`map` churn is eliminated. |
+| `builtin` (`prealloc`) | `prealloc.c.v` | `-prealloc` 16 MiB thread-local bump chunks + `prealloc_scope_begin()` / `prealloc_scope_leave()` / `prealloc_scope_free_after()` (`-gc none` only) | **EXPERIMENT** | Used by V itself (`vself_speed.md`) for disposable per-stage scopes under `-gc none`. Viable for Kestrel CLI once temporary checker `[]T`/`map` churn is eliminated. |
 | `builtin` (`gcboehm`) | `builtin_d_gcboehm.c.v` | `THREAD_LOCAL_ALLOC=1` default; `-d gc_parallel_mark` (`PARALLEL_MARK=1`, max 15 markers); `GC_FREE_SPACE_DIVISOR`, `GC_MARKERS`, `GC_MAXIMUM_HEAP_SIZE` | **ADOPT (`-d gc_parallel_mark` + `DIVISOR=1` interim)** | Cuts `excalidraw` STW peak mark `99.3 ms -> 42.2 ms` (`PERF_PROFILE.md`). Target `-gc none` for CLI batch once `PERF_PROFILE.md` #1–#5 land. |
 | `math.bits` | `bits.v`, `bits.amd64.v`, `bits.c.v` | `trailing_zeros_64`, `leading_zeros_64`, `ones_count_64`, `reverse_bytes_*`, `mul_64` | **ADOPT** | Essential for `u64` SWAR bitmask extraction (`trailing_zeros_64`) and hash mixing. |
 | `simd` | `gen.vsh`, `simd.h`, `vectors_generated.v` | Fixed vectors `U8x16`/`U8x32`/`U8x64` (`__attribute__((vector_size))`), but `Mask8x*` `.any()`/`.all()`/`.count()` are scalar V loops & `load_u8x16_at` emits 616B frame spills | **CUSTOM_FASTER (`u64` SWAR)** | `u64` SWAR + `C.memcpy` is **6.6x–19x faster** than `vlib/simd` on x86-64 (`repro_simd_mask.v`, Issue #35847). Re-evaluate if PR fixes `movemask`. |
@@ -61,9 +61,9 @@ Inspected `vlib/v/types/checker.v`, `vlib/v/types/checker_ffi_lifetime.v`, `vlib
 
 | Feature / Attribute | Behavior in V `0.5.3` | Recommended Kestrel Usage |
 |---|---|---|
-| **`@[noalloc]` & `@[noalloc: strict]`** | Statically verifies at compile/`-check` time that the function and **all transitive callees** do not allocate (`[]T`, `map`, string interp/concat, interface/sumtype boxing, escaping locals, closures). `noalloc` allows `mut out << x` buffer reuse; `noalloc: strict` forbids even buffer growth. | **HIGH PRIORITY (Wave 8):** Annotate hot leaf helpers in `src/mem`, `src/scanner`, `src/ast`, `src/checker/flow.v`, `src/checker/relater.v` (`check_type_related_to` fast-paths) so regressions fail at compile time! |
-| **`-warn-about-allocs`** | Compiler flag that warns on **every** hidden or explicit heap allocation (`&Struct{}`, implicit interface boxing, fixed-array/string slicing, escaping locals, string interpolation, array init). Suppress intentional frees via `@[freed]`. | **HIGH PRIORITY (Wave 8):** Run `v -warn-about-allocs -check src/` in diagnostic sweeps to audit and eliminate remaining `1,464` checker allocation sites (`PERF_PROFILE.md`). |
-| **`@[nocopy]`** | Compile error on accidental by-value copy of large structs (assignments, returns, captures, fields). | **ADOPT (Wave 8):** Tag `Checker`, `TypeStore`, `AstTree`, `BumpArena`, `NoscanSlab`, `FlatMapU32`, `FlatMapU64`, `Program`. |
+| **`@[noalloc]` & `@[noalloc: strict]`** | Statically verifies at compile/`-check` time that the function and **all transitive callees** do not allocate (`[]T`, `map`, string interp/concat, interface/sumtype boxing, escaping locals, closures). `noalloc` allows `mut out << x` buffer reuse; `noalloc: strict` forbids even buffer growth. | **HIGH PRIORITY:** Annotate hot leaf helpers in `src/mem`, `src/scanner`, `src/ast`, `src/checker/flow.v`, `src/checker/relater.v` (`check_type_related_to` fast-paths) so regressions fail at compile time! |
+| **`-warn-about-allocs`** | Compiler flag that warns on **every** hidden or explicit heap allocation (`&Struct{}`, implicit interface boxing, fixed-array/string slicing, escaping locals, string interpolation, array init). Suppress intentional frees via `@[freed]`. | **HIGH PRIORITY:** Run `v -warn-about-allocs -check src/` in diagnostic sweeps to audit and eliminate remaining checker allocation sites. |
+| **`@[nocopy]`** | Compile error on accidental by-value copy of large structs (assignments, returns, captures, fields). | **ADOPT:** Tag `Checker`, `TypeStore`, `AstTree`, `BumpArena`, `NoscanSlab`, `FlatMapU32`, `FlatMapU64`, `Program`, `ProgramEnv`, `AtomTable`. |
 | **`@[must_use]`** | Diagnostic if a function's return value is silently discarded. | **ADOPT:** Tag arena/allocator handle creators, `CancelToken` checks, and builder `ensure_cap` helpers. |
 | **`@[nonnull: 'p']`, `@[len_of: 'buf=n']`, `@[noescape: 'p']`, `@[returns_owned: 'fn']`, `@[returns_borrowed]`** | Validates FFI & V pointer contracts statically at call sites (`nil`/`none`/unchecked optionals rejected for `nonnull`). | **ADOPT:** Annotate `src/mem/arena.v` (`alloc_noscan_*`, `free_noscan`, `C.memcpy`, `C.calloc`, `C.free`) for static null-safety. |
 | **`@[noinit]`** | Forbids `MyStruct{}` default construction outside the owning module. | **ADOPT:** Protect `TypeStore`, `SharedHandleSet`, `SharedPairMap`, `NoscanSlab`, `AstTree`. |
@@ -71,7 +71,7 @@ Inspected `vlib/v/types/checker.v`, `vlib/v/types/checker_ffi_lifetime.v`, `vlib
 | **`@[params]`** | Keyword-optional config structs without boilerplate constructors. | **ADOPT:** Configuration structs (`ParseOptions`, `CheckerOptions`, `EmitOptions`). |
 | **`v verify` (`requires` / `ensures`)** | SMT-backed (`z3`/`cvc5`) contract checker for pure scalar/immutable-array/fixed-array bounds & overflow proofs (`doc/formal_verification.md`). | **SELECTIVE:** Suitable for pure bit-packing / `LineMap` / SWAR mask helper functions (does not affect normal build speed; requires `z3` in CI if enabled). |
 | **Strict CLI Checks** | `-W` (warnings as errors), `-N` (notices as errors), `-Wimpure-v` (`C.` only in `.c.v`), `-Wfatal-errors`, `-check`, `-strict` / `-cstrict`, `v vet -W -I -r`, `v fmt -verify`, `v missdoc --verify` (or `--diff`). | **ADOPT IN CI:** Enforce `v fmt -verify`, `v vet -W`, and `v -W -check src/` in `.github/workflows/ci.yml` (`-N` and `-Wimpure-v` after `src/mem` `.c.v` split). |
-| **Dynamic & Race Sanitizers** | `-race` (ThreadSanitizer via Clang), `-d vrace` (experimental V-native race foundation), `-d prealloc_no_recycle` (unmaps freed `-prealloc` blocks immediately to catch UAF), `-gc boehm_leak`, `-cflags -fsanitize=leak/address`. | **ADOPT:** Keep `v -race -cc clang test` in CI + run `-d prealloc_no_recycle` if `-prealloc` is enabled in Wave 8/M9. |
+| **Dynamic & Race Sanitizers** | `-race` (ThreadSanitizer via Clang), `-d vrace` (experimental V-native race foundation), `-d prealloc_no_recycle` (unmaps freed `-prealloc` blocks immediately to catch UAF), `-gc boehm_leak`, `-cflags -fsanitize=leak/address`. | **ADOPT:** Keep `v -race -cc clang test` in CI + run `-d prealloc_no_recycle` if `-prealloc` is enabled. |
 
 ---
 
@@ -98,11 +98,11 @@ Verified against `vlib/v/pref/pref.v`, `vlib/v/driver/driver.v`, `vlib/v/gen/c/c
 | **Interim Prod (Boehm)** | `v -prod -cc clang -no-prod-options -cflags "-O3 -flto=thin" -d gc_parallel_mark` (+ `GC_FREE_SPACE_DIVISOR=1`) | Parallel Boehm marking halves STW pauses (`99 ms -> 42 ms`); ThinLTO + `-O3` matches or beats GCC on Clang (`PERF_PROFILE.md` §2). |
 | **Prod + `-no-bounds-checking`** | Add `-d no_bounds_checking` (only after differential + fuzzing pass!) | Upstream `#35653` (2026-12-23) also lowers typed array element reads directly under `-d no_bounds_checking`. |
 | **Target Prod (`-gc none`)** | `v -prod -cc clang -no-prod-options -cflags "-O3 -flto=thin" -gc none` (or `-prealloc` with stage scopes) | Saves **~41% wall time** on `excalidraw` (`PERF_PROFILE.md` §1) once temporary `[]T`/`map` allocations in `src/checker` & `src/module` are eliminated and LeakSanitizer passes cleanly. |
-| **M9 Final PGO + LTO** | Clang two-step PGO (`-fprofile-generate` on held-out projects -> `llvm-profdata merge` -> `-fprofile-use`) + ThinLTO (`-flto=thin`) | Matches `ts-rust`/`ts-rattle` PGO methodology without violating stock-V compatibility. |
+| **Release PGO + LTO** | Clang two-step PGO (`-fprofile-generate` on held-out projects -> `llvm-profdata merge` -> `-fprofile-use`) + ThinLTO (`-flto=thin`) | Matches `ts-rust`/`ts-rattle` PGO methodology without violating stock-V compatibility. |
 
 ---
 
-## 5. Prioritized Wave 8 Action List (`src/` & CI)
+## 5. Prioritized Static Verification Action List (`src/` & CI)
 
 1. **Apply `@[noalloc]` / `@[noalloc: strict]` + `-warn-about-allocs` audit (`src/checker`, `src/mem`, `src/scanner`, `src/ast`):**
    - Run `v -warn-about-allocs -check src/` to list every hidden heap allocation in `src/checker/`.
@@ -119,4 +119,4 @@ Verified against `vlib/v/pref/pref.v`, `vlib/v/driver/driver.v`, `vlib/v/gen/c/c
 5. **Upgrade `.github/workflows/ci.yml`:**
    - Add `v fmt -verify src/ tests/`, `v vet -W src/`, and `v -W -check src/` gates alongside unit & `-race` tests.
 6. **Switch CLI production builds to `-gc none` (or `-gc none -prealloc`) after `PERF_PROFILE.md` #1–#5 land:**
-   - Re-verify with `clang -fsanitize=leak` on multi-file CLI runs and multi-edit `--lsp`/`--watch` sessions before locking `-gc none` as the M9 release default.
+   - Re-verify with `clang -fsanitize=leak` on multi-file CLI runs and multi-edit `--lsp`/`--watch` sessions before locking `-gc none` as the production release default.

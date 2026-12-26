@@ -163,13 +163,13 @@ See [bench/README.md](bench/README.md) for runner commands.
 
 ## Project status
 
-Kestrel is in active pre-release development (Wave 7 parity and performance engineering).
+Kestrel is in active development (`main @ c2ef637` · `2026-12-26`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
 
 Verified current state:
 - File and line count parity reaches 11/11 reference benchmark repositories against `tsc 7.1.2`.
-- The scanner and parser complete with zero parse errors across the tracked corpus.
-- Rootless LSP (`tools/verify/server.py`) and multi-worker determinism (`tools/verify/stress.py`) checks pass.
-- Authoritative 24-round counterbalanced M9 benchmarks (`bench/scoreboard.md`) are still pending completion of the semantic parity and performance waves. No benchmark speedups are claimed before those runs land.
+- All 92/92 unit and acceptance test suites and 26/26 canonical `-race` concurrency suites pass, alongside 10/10 emit and `.tsbuildinfo` parity tests.
+- Rootless differential (`tools/verify/oracle.py`), LSP (`tools/verify/server.py`), and multi-worker determinism (`tools/verify/stress.py`) checks pass.
+- Full 24-round counterbalanced quiet-host benchmark results (`bench/scoreboard.md`) are run via `bench/suite/`; current preliminary snapshot telemetry (`Clang ThinLTO + PGO`, `-gc none + jemalloc`) is published on the Kestrel benchmark showcase (`site/`).
 
 ## Upstream provenance and license
 

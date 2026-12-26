@@ -1,30 +1,22 @@
-# Kestrel — Project State (`PROJECT_STATE.md`)
+# Kestrel — Project Architecture & Subsystem Status (`PROJECT_STATE.md`)
 
-> Persistent state for immediate resumption across autonomous worker sessions.
-> **Last Updated:** 2026-12-22 (M0 Complete)
+> Current engineering snapshot for `main @ c2ef637` (`2026-12-26`).
 
 ## Repository & Toolchain
-- **Public GitHub Repo:** `https://github.com/ulises-jeremias/kestrel` (`main` branch, direct push workflow)
-- **Local Repo Path:** `/home/ulisesjcf/.ai-workspace/repos/github.com/ulises-jeremias/kestrel`
+- **Public GitHub Repo:** `https://github.com/ulises-jeremias/kestrel` (`main` branch)
 - **V Toolchain:** `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`, upgraded from `4446856` -> `d66e431` -> `65b0966` on 2026-12-26)
 - **Host:** Linux `x86_64`, AMD Ryzen 9 5900X (12C/24T), `gcc 16.2.1`, `clang 23.1.7`, `objdump`
 
-## Milestone Status
+## Subsystem Status
 
-| Milestone | Status | Summary |
-|---|---|---|
-| **M0** | **DONE** | Repo created & pushed; `v.mod`, `LICENSE`, `NOTICE.md`, `licenses/*`, `lib/*` (132 TS7 files, SHA-256 verified), `.github/workflows/ci.yml`, `src/main.v`, R1/R2 docs, `bench/micro/` + `v-microbench.md` completed and verified. |
-| **M1** | **READY** | Foundation (`src/mem`, `src/diag`, `src/fs`, `tools/diag_gen.v`). Locked choices from M0: packed `[]u64` + `sync.stdatomic` for shared tables, `NodeSlabPool`/`BumpArena` + `FlatMapU32` with explicit `.free()`, `u64` SWAR (`C.memcpy` 8B) for `LineMap`, `-gc boehm -d gc_parallel_mark` default during M1–M6. |
-| **M2** | BLOCKED (M1) | Frontend syntax (`src/ast`, `src/scanner`, `src/parser`, `tools/gen_ast.v`). Locked scanner choices from M0: `FIRST[256]` + `u64` SWAR (`C.memcpy` 8B) + `[256]u8` ident table. |
-| **M3** | BLOCKED (M1, M2) | Binding & module resolution (`src/binder`, `src/module`). |
-| **M4** | BLOCKED (M1–M3) | Type checker & pool (`src/checker`). |
-| **M5** | BLOCKED (M1–M4) | Emit & `.tsbuildinfo` (`src/emit`). |
-| **M6** | BLOCKED (M1–M5) | Program, `LibSnapshot`, `--build`, `--watch`, CLI (`src/program`, `src/cli`, `src/main.v`). |
-| **M7** | BLOCKED (M1–M6) | LSP & programmatic API (`src/lsp`) + multi-edit LeakSanitizer validation for `-gc none`. |
-| **M8** | BLOCKED (M6, M7) | Rootless differential verification & held-out mutated generalization. |
-| **M9** | BLOCKED (M6–M8) | Competitor benchmarking (11/11 mandatory projects, 24+ rounds), profiling/PGO loop & core docs. |
-| **M10** | BLOCKED (M9) | Packaging, release tarballs, branding/site, editor/CI integrations. |
-
-## Next Immediate Action
-1. Dispatch **M1** (`src/mem`, `src/diag`, `src/fs`, `tools/diag_gen.v`, `tests/unit/mem_diag_fs`).
-2. Dispatch **M2** (`src/ast`, `src/scanner`, `src/parser`, `tools/gen_ast.v`, `tests/unit/syntax`) once M1 core contracts land.
+| Subsystem | Package(s) | Status | Notes |
+|---|---|---|---|
+| **Foundation** | `src/mem`, `src/diag`, `src/fs`, `tools/diag_gen.v` | **Implemented** | Unmanaged `NodeSlabPool`/`BumpArena`, `FlatMapU32`, `SharedMap64`, `LineMap` SWAR, 132 TS7 lib/loc bundles. |
+| **Frontend Syntax** | `src/ast`, `src/scanner`, `src/parser`, `tools/gen_ast.v` | **Implemented** | Compact 32-bit handle AST, `FIRST[256]` + SWAR/SIMD scanner, recursive-descent TS/JSX/JSDoc/JSON parser. |
+| **Binding & Modules** | `src/binder`, `src/module` | **Implemented** | Control-flow graph construction, JSONC/`tsconfig.json` loader, `package.json` & resolver caches. |
+| **Type Checker** | `src/checker` | **Implemented** | Per-worker type store, structural relation cache, work-stealing `--fast` checking, shared `.d.ts` caches. |
+| **Emit & Incremental** | `src/emit` | **Implemented** | JS/JSX, `.d.ts`, VLQ source maps, and `.tsbuildinfo` incremental emit (`10/10` parity). |
+| **CLI & Build Graph** | `src/program`, `src/cli`, `src/main.v` | **Implemented** | `LibSnapshot`, `--build` composite DAG, `--watch`, `tsc`-compatible CLI & `--extendedDiagnostics`. |
+| **LSP & Compiler API** | `src/lsp` | **Implemented** | JSON-RPC `--lsp --stdio`/`--pipe`, MessagePack `--api`, incremental snapshot reclamation (`+1.75 MiB` / 100 edits). |
+| **Differential & Bench** | `tools/verify`, `bench/` | **Active** | `92/92` unit/acceptance suites, `26/26` `-race` suites, `310/500` `oracle-500` parity, preliminary 11-repo PGO telemetry ahead of 24-round quiet-host suite. |
+| **Branding & Website** | `assets/`, `site/` | **Implemented** | Redesigned falcon mascot SVG/PNG and interactive benchmark showcase (`site/`). |

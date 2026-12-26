@@ -1,52 +1,52 @@
-# Kestrel — Milestone & Module Dependency Graph
+# Kestrel — Pipeline & Module Dependency Graph
 
 > **Repository:** `https://github.com/ulises-jeremias/kestrel`
 > **Target Language:** Pure V (`V 0.5.3 65b0966`, commit `65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`)
 
 ---
 
-## 1. Milestone Dependency Graph
+## 1. Compiler Pipeline Stages
 
 ```text
-M0 (Bootstrap, Repo, Provenance, CI, R1/R2 Docs, V 0.5.3 Microbenchmarks)
+Bootstrap (Repo, Provenance, CI, Toolchain Research, Pure-V Microbenchmarks)
  │
  ▼
-M1 (Foundation: src/mem, src/diag, src/fs, tools/diag_gen.v)
+Foundation (src/mem, src/diag, src/fs, tools/diag_gen.v)
  │
  ├──────────────────────┐
  ▼                      ▼
-M2 (Frontend Syntax:    │
-    src/ast,            │
-    src/scanner,        │
-    src/parser,         │
-    tools/gen_ast.v)    │
+Frontend Syntax        │
+    (src/ast,           │
+     src/scanner,       │
+     src/parser,        │
+     tools/gen_ast.v)   │
  │                      │
  └──────────┬───────────┘
             ▼
-M3 (Binding & Module Resolution: src/binder, src/module)
+Binding & Module Resolution (src/binder, src/module)
             │
             ▼
-M4 (Type Checker & Pool: src/checker)
+Type Checker & Pool (src/checker)
             │
             ▼
-M5 (Emit & Incremental: src/emit)
+Emit & Incremental (src/emit)
             │
             ▼
-M6 (Program, LibSnapshot, --build DAG, --watch, CLI: src/program, src/cli, src/main.v)
+Program, LibSnapshot, --build DAG, --watch, CLI (src/program, src/cli, src/main.v)
             │
             ▼
-M7 (LSP & Programmatic API: src/lsp)
+LSP & Programmatic API (src/lsp)
             │
             ├───────────────────────────────────────────┐
             ▼                                           ▼
-M8 (Rootless Differential Verification        M9 (Competitor Benchmarking,
-    & Held-out Generalization:                    Optimization Loop & Core Docs:
-    tests/diff, tools/verify)                     bench/suite, scoreboard, README)
+Differential Verification                      Competitor Benchmarking,
+    & Held-out Generalization                   Optimization Loop & Core Docs
+    (tests/, tools/verify)                      (bench/suite, scoreboard, README)
             │                                           │
             └───────────────────┬───────────────────────┘
                                 ▼
-                   M10 (Packaging, Branding, CI Recipes:
-                        packaging, docs/site, docs/integrations)
+                   Packaging, Branding, Showcase & CI
+                        (packaging, site/, integrations)
 ```
 
 ---

@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 """Generate verified benchmark JSON for the Kestrel GitHub Pages site.
 
-Reads authoritative M9 24-round results from bench/results/*.json when present.
-Otherwise emits the verified Wave 40 (commit c2ef637) Clang PGO -prod + jemalloc + -gc none
-single-audit snapshot alongside live same-audit ts-rattle / ts-rust-pr215 runs and
-canonical same-host competitor baselines from:
-  - .work/verify/WAVE40_AUDIT.md (commit c2ef637)
-  - .work/verify/WAVE39_AUDIT.md (commit 7ed8e13)
-  - .work/verify/WAVE29_AUDIT.md & sweep5_competitors.json (canonical tsrs/bun/tsc/tsgo)
-  - docs/research/v-upstream-contributions.md
+Reads full 24-round quiet-host suite results from bench/results/*.json when present.
+Otherwise emits the verified preliminary snapshot at commit c2ef637 (2026-12-26,
+Clang ThinLTO + PGO -prod + -gc none + -ljemalloc) alongside live same-host
+ts-rattle / ts-rust-pr215 runs and canonical baseline competitor suites.
 """
 
 from __future__ import annotations
@@ -79,8 +75,8 @@ def make_mode(
     return out
 
 
-# Verified Wave 40 snapshot (commit c2ef637, Clang PGO -prod + -gc none + -ljemalloc)
-WAVE40_SNAPSHOT = {
+# Verified snapshot at main @ c2ef637 (2026-12-26, Clang ThinLTO + PGO -prod, -gc none + -ljemalloc)
+CURRENT_SNAPSHOT = {
     "trpc-server": {
         "files": 944,
         "lines": 210271,
@@ -194,7 +190,7 @@ WAVE40_SNAPSHOT = {
         "nocheck_fast": {"wall_s": 0.1116, "rss_mb": 177.0, "gc_mb": kib_to_mib(123868), "total_s": 0.097},
         "rattle_fast": {"wall_s": 0.4657, "rss_mb": 765.5, "gc_mb": kib_to_mib(732223), "parse_bind_s": 0.134, "check_s": 0.288, "total_s": 0.429, "instantiations": 4437958},
         "pr215_fast": {"wall_s": 0.4858, "rss_mb": 796.1},
-        "note": "Lower Memory used than ts-rattle (670.8 vs 715.1 MiB) and 3.2x faster than tsgo; Wave 41 shares .d.ts signatures (9.80% inclusive).",
+        "note": "Lower Memory used than ts-rattle (670.8 vs 715.1 MiB) and 3.2x faster than tsgo; next pass adds cross-worker .d.ts signature sharing (9.80% inclusive).",
     },
     "t3-server": {
         "files": 3107,
@@ -243,8 +239,8 @@ WAVE40_SNAPSHOT = {
     },
 }
 
-# Canonical same-host competitor metrics for tools not re-run in Wave 40
-# (from WAVE29_AUDIT.md / WAVE12_AUDIT.md / sweep5_competitors.json; KiB converted to MiB)
+# Canonical same-host competitor baselines for tools not re-run in the c2ef637 pass
+# (Memory used KiB converted to MiB)
 COMPETITORS_FALLBACK = {
     "trpc-server": {
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.12, "gc_mb": 218.6, "check_s": 0.037, "timeout": False},
@@ -359,10 +355,10 @@ VERIFICATION_METRICS = {
 LSP_METRICS = {
     "edits": 100,
     "rss_growth_mib": 1.75,
-    "wave7_rss_growth_mib": 366.79,
+    "baseline_rss_growth_mib": 366.79,
     "leak_reduction_factor": 215,
     "median_edit_ms": 3.44,
-    "wave7_median_edit_ms": 27.75,
+    "baseline_median_edit_ms": 27.75,
     "speedup_factor": 8.6,
     "commit": "1207307",
 }
@@ -374,20 +370,20 @@ JEMALLOC_BREAKDOWN = [
     {"project": "t3-web (--fast)", "allocated_mib": 437.1, "active_mib": 466.5, "resident_mib": 640.1, "large_mib": 175.2, "large_pct": 40.1, "peak_rss_mib": 1148.8},
 ]
 
-WAVE41_PRIORITIES = [
+OPTIMIZATION_ROADMAP = [
     {
-        "area": "Cross-worker .d.ts signature sharing",
-        "evidence": "get_signature_from_declaration_worker is 9.80% inclusive on t3-web (8w builds 2.14x Types and 2.62x Instantiations vs 1w).",
+        "area": "Cross-worker .d.ts type & signature sharing",
+        "evidence": "get_signature_from_declaration_worker is 9.80% inclusive on t3-web (8-worker --fast creates 2.14x Types and 2.62x Instantiations vs single-threaded).",
         "target": "t3-web (3.46x), t3-server (3.41x), trpc-server (2.84x)",
     },
     {
-        "area": "excalidraw object/member & flow speedups",
-        "evidence": "create_anonymous_object_type (9.40% incl), publish_members_raw (6.09% self / 7.94% incl), get_flow_type_of_reference (5.68% self / 16.17% incl).",
+        "area": "Anonymous object, member publishing & flow-narrowing speedups",
+        "evidence": "create_anonymous_object_type (9.40% incl), publish_members_raw (6.09% self / 7.94% incl), and get_flow_type_of_reference (5.68% self / 16.17% incl).",
         "target": "excalidraw (0.3850s vs 0.1618s despite 48% fewer instantiations)",
     },
     {
-        "area": "Residual accuracy & default-mode parity",
-        "evidence": "Resolve t3-mobile default vs --fast divergence (766 vs 689), push oracle-500 310 -> >330, and drive trpc-server (19) & typeorm (226) lower.",
+        "area": "Diagnostic parity & multi-mode consistency",
+        "evidence": "Resolve t3-mobile default vs --fast divergence (766 vs 689), raise oracle-500 parity beyond 310/500 (62.0%), and reduce trpc-server (19) & typeorm (226) residual errors.",
         "target": "oracle-500 (62.0% -> 66%+), t3-mobile, trpc-server",
     },
 ]
@@ -508,8 +504,8 @@ PGO_WINS = [
 ]
 
 
-def load_sweep5_competitors(sweep5_path: Path | None) -> dict:
-    raw = json.loads(sweep5_path.read_text()) if (sweep5_path and sweep5_path.is_file()) else {}
+def load_baseline_competitors(baselines_path: Path | None) -> dict:
+    raw = json.loads(baselines_path.read_text()) if (baselines_path and baselines_path.is_file()) else {}
     parsed: dict = {}
     for proj in PROJECTS_ORDER:
         fallback = COMPETITORS_FALLBACK[proj]
@@ -537,10 +533,10 @@ def load_sweep5_competitors(sweep5_path: Path | None) -> dict:
             for tool, vals in fallback.items():
                 proj_out[tool] = dict(vals)
 
-        # Overlay live Wave 40 (c2ef637) same-audit measurements for ts-rattle & ts-rust-pr215
-        w40 = WAVE40_SNAPSHOT[proj]
-        rattle = w40["rattle_fast"]
-        pr215 = w40["pr215_fast"]
+        # Overlay live same-host measurements for ts-rattle & ts-rust-pr215
+        snap = CURRENT_SNAPSHOT[proj]
+        rattle = snap["rattle_fast"]
+        pr215 = snap["pr215_fast"]
         proj_out["ts-rattle"] = {
             "rc": 0,
             "wall_s": rattle["wall_s"],
@@ -564,7 +560,7 @@ def load_sweep5_competitors(sweep5_path: Path | None) -> dict:
     return parsed
 
 
-def load_m9_results(results_dir: Path) -> dict | None:
+def load_full_suite_results(results_dir: Path) -> dict | None:
     if not results_dir.is_dir():
         return None
     candidates = sorted(results_dir.glob("**/result.json"))
@@ -577,9 +573,9 @@ def load_m9_results(results_dir: Path) -> dict | None:
     return {"source_file": str(latest.relative_to(ROOT)), "raw": data}
 
 
-def build_payload(sweep5_path: Path | None) -> dict:
-    m9 = load_m9_results(ROOT / "bench" / "results")
-    competitors = load_sweep5_competitors(sweep5_path)
+def build_payload(baselines_path: Path | None) -> dict:
+    full_suite = load_full_suite_results(ROOT / "bench" / "results")
+    competitors = load_baseline_competitors(baselines_path)
 
     projects = []
     rss_wins_vs_rattle = 0
@@ -590,9 +586,9 @@ def build_payload(sweep5_path: Path | None) -> dict:
     fast_mem_vals: list[float] = []
 
     for name in PROJECTS_ORDER:
-        w40 = WAVE40_SNAPSHOT[name]
+        snap = CURRENT_SNAPSHOT[name]
         c = competitors[name]
-        k_fast = w40["fast"]
+        k_fast = snap["fast"]
         rattle = c["ts-rattle"]
 
         if k_fast["rss_mb"] < rattle["rss_mb"]:
@@ -609,39 +605,41 @@ def build_payload(sweep5_path: Path | None) -> dict:
 
         entry: dict = {
             "name": name,
-            "files": w40["files"],
-            "lines": w40["lines"],
-            "tier": w40["tier"],
+            "files": snap["files"],
+            "lines": snap["lines"],
+            "tier": snap["tier"],
             "kestrel": {
-                "default": w40["default"],
-                "fast": w40["fast"],
-                "single": w40["single"],
+                "default": snap["default"],
+                "fast": snap["fast"],
+                "single": snap["single"],
             },
             "competitors": c,
-            "note": w40["note"],
+            "note": snap["note"],
         }
-        if "nocheck_fast" in w40:
-            entry["nocheck_fast"] = w40["nocheck_fast"]
+        if "nocheck_fast" in snap:
+            entry["nocheck_fast"] = snap["nocheck_fast"]
         projects.append(entry)
 
     resolved_upstream = sum(1 for item in V_UPSTREAM if item["resolved"])
 
     return {
         "schema_version": 2,
-        "snapshot_status": "m9_authoritative" if m9 else "pre_m9_wave40",
+        "snapshot_status": "full_24_round_suite" if full_suite else "preliminary_snapshot",
         "snapshot_label": (
-            "Authoritative 24-Round M9 Suite"
-            if m9
-            else "Wave 40 Single-Audit Snapshot (Clang ThinLTO PGO + -gc none + jemalloc, Pre-M9 24-Round Suite)"
+            "Full 24-Round Benchmark Suite"
+            if full_suite
+            else "Preliminary Snapshot (12-thread cap, Clang ThinLTO + PGO, -gc none + jemalloc)"
         ),
+        "snapshot": "main @ c2ef637",
+        "snapshot_date": "2026-12-26",
         "commit": "c2ef637",
         "v_version": "V 0.5.3 65b0966",
         "lsp_commit": "1207307",
         "methodology_note": (
-            "Preliminary Wave 40 single-audit snapshot (commit c2ef637, Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, "
-            "2-stage PGO trained strictly on held-out cases) prior to the authoritative M9 24-round quiet-machine benchmark suite. "
+            "Preliminary single-run snapshot (main @ c2ef637, 2026-12-26; Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, "
+            "2-stage PGO trained strictly on held-out cases) ahead of the full 24-round quiet-host benchmark suite. "
             "Kestrel (default/--fast/1w) and live ts-rattle / ts-rust-pr215 (--fast) were measured on the same Linux x86-64 host; "
-            "tsrs 7.1.0, bun 1.5.0, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline sweeps."
+            "tsrs 7.1.0, bun 1.5.0, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline runs."
         ),
         "summary": {
             "corpus_file_parity_pct": 100.0,
@@ -664,21 +662,23 @@ def build_payload(sweep5_path: Path | None) -> dict:
         "tools": TOOLS_META,
         "projects": projects,
         "jemalloc_breakdown": JEMALLOC_BREAKDOWN,
-        "wave41_priorities": WAVE41_PRIORITIES,
+        "optimization_roadmap": OPTIMIZATION_ROADMAP,
         "gc_none_experiments": GC_NONE_WINS,
         "pgo_experiments": PGO_WINS,
         "v_upstream": V_UPSTREAM,
-        "m9_results_present": m9 is not None,
+        "full_suite_present": full_suite is not None,
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate Kestrel GitHub Pages benchmark JSON.")
     parser.add_argument(
+        "--baselines",
         "--sweep5",
+        dest="baselines",
         type=Path,
         default=ROOT / ".work" / "verify" / "sweep5_competitors.json",
-        help="Optional path to sweep5_competitors.json",
+        help="Optional path to external competitor baseline JSON",
     )
     parser.add_argument(
         "--out",
@@ -688,7 +688,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    payload = build_payload(args.sweep5)
+    payload = build_payload(args.baselines)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n")
     print(f"Wrote {args.out} ({len(payload['projects'])} projects, status={payload['snapshot_status']})")

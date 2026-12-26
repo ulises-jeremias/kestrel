@@ -1,6 +1,6 @@
 # V `0.5.3` Microbenchmark & Toolchain Knowledge Base (`v-microbench.md`)
 
-> **Host (Historical M0 Baseline):** Linux `x86_64`, AMD Ryzen 9 5900X (12C / 24T), `V 0.5.3` (`4446856`), `gcc 16.2.1`, `clang 23.1.7`, `objdump` (GNU binutils). Historical Wave 14 upgrade: `V 0.5.3 d66e431` (`d66e431e8c`, including `#35911` `vlib/simd` `bitmask()`) on 2026-12-25. Active Wave 33+ toolchain upgraded via `v -prod self` to `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`) on 2026-12-26 (includes all 8/8 resolved upstream issues and PRs `#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
+> **Host (Historical Baseline):** Linux `x86_64`, AMD Ryzen 9 5900X (12C / 24T), `V 0.5.3` (`4446856`), `gcc 16.2.1`, `clang 23.1.7`, `objdump` (GNU binutils). Intermediate upgrade: `V 0.5.3 d66e431` (`d66e431e8c`, including `#35911` `vlib/simd` `bitmask()`) on 2026-12-25. Active toolchain upgraded via `v -prod self` to `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`) on 2026-12-26 (includes all 8/8 resolved upstream issues and PRs `#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
 > **Harness:** `bench/micro/` (`v test bench/micro/`, `v -race test bench/micro/`, `bench/micro/run_micro.sh`).
 
 ---
@@ -37,9 +37,9 @@ Verified against `v 0.5.3` (`v help build` & `-showcc`):
 1. `NodeSlabPool`, `FlatMapU32`, and `BumpArena` with explicit `.free()` reported **0 bytes leaked** (`leak_check_ok`).
 2. **Critical V `-gc none` Pitfall Verified:** Standard V string interpolation (`'text=${val}'`) lowers to `string_plus_many` -> `string_concat_pair` -> `malloc_string_buffer` and leaks 35 bytes per call when `-gc none` is enabled (captured directly by LeakSanitizer on `println('...=${...}')`).
 
-### Locked M1 Memory Decisions
+### Memory & Ownership Decisions
 - **Use dense `u32`-indexed `BumpArena` / `SlabPool` and `FlatMapU32` everywhere in compiler data structures:** `SlabPool` is **2.8x–5.5x faster** than V heap structs with **2.1x–2.8x lower RSS**; `FlatMapU32` is **2.9x–3.4x faster** than V `map[u32]u32`.
-- **Dual-compatible ownership + GC policy:** All `src/mem` containers implement deterministic `.free()` / `.reset()` with zero V-managed heap pointers inside AST/symbol/type structs. Keep `-gc boehm -d gc_parallel_mark` as the safe default during M1–M6 development (and for `-race`/tests) so cold-path `vlib` strings cannot leak; gate `-gc none` for production CLI batch builds in M7 only after multi-edit `--lsp`/`--watch` LeakSanitizer runs pass with zero leaks.
+- **Dual-compatible ownership + GC policy:** All `src/mem` containers implement deterministic `.free()` / `.reset()` with zero V-managed heap pointers inside AST/symbol/type structs. Keep `-gc boehm -d gc_parallel_mark` as the safe test/dev default so cold-path `vlib` strings cannot leak; enable `-gc none` (with `jemalloc`) for production CLI batch and LSP builds after multi-edit LeakSanitizer validation passes.
 
 ---
 
@@ -63,7 +63,7 @@ Verified against `v 0.5.3` (`v help build` & `-showcc`):
 | `gcc -race`, 12 threads | 50.07 | 57.62 | 327.63 | 206.84 |
 | `gcc -race`, 24 threads | **33.69** | 38.03 | 277.81 | 324.99 |
 
-### Locked M1 Concurrency Decisions
+### Concurrency Decisions
 - **Use raw `[]u64` packed slots (`hash<<32 | id`) with `sync.stdatomic` (`load_u64`, `store_u64`, `compare_and_swap_u64`)** for `SharedHandleSet`, `SharedPairMap`, and `CancelToken`.
 - **Scaling:** `raw_stdatomic` achieves **4.8x** parallel speedup at 12 threads (`7.13 ms -> 1.48 ms`) and outperforms `64-shard sync.Mutex` by **8.7x–21.9x** while remaining 100% clean under `v -race`.
 - Avoid `AtomicVal[u64]` in large arrays (`@[heap]` struct wrapper adds indirection/overhead vs packed `[]u64`).
@@ -90,7 +90,7 @@ Verified against `v 0.5.3` (`v help build` & `-showcc`):
    - Even when `-mavx2` enables `vptest` on GCC (`nl_simd=11.90 ms`, `bc_simd=6.89 ms`), `Mask8x16.count()` still emits 16 `vpextrb` instructions when a match occurs.
 3. **Why `-mavx2` slowed `nl_swar` (`16.69 -> 29.63 ms`):** Under `-mavx2`, GCC replaced the conditional `if eq != 0` bit-clear loop with an unconditional `popcnt %rax, %rdx` + `cmovne` on every 8-byte chunk, triggering `popcnt` false-dependency stalls on Zen 3 even when zero newlines were present.
 
-### Locked M2 Scanner & `LineMap` Decisions
+### Scanner & `LineMap` Decisions
 - **Use pure-V `u64` SWAR with `C.memcpy(&w, &buf[pos], 8)` (`@[direct_array_access]`)** for `LineMap` newline scanning, string scanning (`"`, `'`, `` ` ``), block-comment (`*/`) scanning, and line-comment scanning.
 - **For identifier scanning:** Short TypeScript identifiers (~10 bytes average) run identically fast (`9.5–10.1 ms`) with `FIRST[256]` dispatch + `[256]u8` continuation lookup; use `tbl[buf[i]]` for short runs and `u64` SWAR high-bit check for long runs / ASCII fast-path.
-- **Default Release Compiler Backend:** Keep `v -prod -cc gcc` as the primary CI/baseline build and track `v -prod -cc clang -no-prod-options -cflags "-O3 -flto=thin"` + PGO in M9 (since Clang wins string/comment/arena kernels while GCC wins multi-thread atomics and SWAR newline scans).
+- **Release Compiler Backends:** Keep `v -prod -cc gcc` as the CI baseline build and use `v -prod -cc clang -no-prod-options -cflags "-O3 -flto=thin"` + PGO for optimized release builds (since Clang wins string/comment/arena kernels while GCC wins multi-thread atomics and SWAR newline scans).

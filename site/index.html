@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry</title>
-  <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified Wave 40 benchmark telemetry across 11 real-world codebases.">
+  <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified benchmark telemetry across 11 real-world codebases.">
   <meta property="og:title" content="Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry">
-  <meta property="og:description" content="Wave 40 PGO -prod + jemalloc telemetry across 11 codebases up to 3.75M LOC: #1 Peak RSS on vscode (0.85x) and sentry (0.92x), 2.35s vscode --fast, 310/500 oracle parity, and +1.75 MiB 100-edit LSP stability.">
+  <meta property="og:description" content="Clang ThinLTO + PGO and -gc none + jemalloc telemetry across 11 codebases up to 3.75M LOC: #1 Peak RSS on vscode (0.85x) and sentry (0.92x), 2.35s vscode --fast, 310/500 oracle parity, and +1.75 MiB 100-edit LSP stability.">
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="assets/kestrel-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -43,8 +43,8 @@
     <section class="hero container">
       <div class="status-banner" id="snapshot-banner" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span id="snapshot-label">Wave 40 Single-Audit Snapshot (Clang ThinLTO PGO + -gc none + jemalloc, Pre-M9 24-Round Suite)</span>
-        <code class="commit-pill" id="snapshot-commit">commit c2ef637</code>
+        <span id="snapshot-label">Preliminary Snapshot (12-thread cap, Clang ThinLTO + PGO, -gc none + jemalloc)</span>
+        <code class="commit-pill" id="snapshot-commit">main @ c2ef637 · 2026-12-26</code>
         <code class="commit-pill" id="snapshot-v">V 0.5.3 65b0966</code>
       </div>
 
@@ -55,7 +55,7 @@
             Zero Node.js, zero V8 runtime, and zero external compiler delegation. Kestrel pairs SWAR/SIMD lexing, 32-bit handle arenas, <code>jemalloc</code> unmanaged slabs, and work-stealing parallel checking across 11 real-world codebases up to 3.75M lines.
           </p>
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#telemetry">Explore Wave 40 telemetry</a>
+            <a class="btn btn-primary" href="#telemetry">Explore benchmark telemetry</a>
             <a class="btn btn-ghost" href="#matrix">Inspect 11-repo matrix</a>
           </div>
           <div class="proof-strip" aria-label="Verified Correctness Highlights">
@@ -90,7 +90,7 @@
         <article class="kpi-card">
           <div class="kpi-eyebrow">LSP &amp; Upstream V</div>
           <div class="kpi-value" id="kpi-lsp">+1.75 MiB</div>
-          <div class="kpi-detail" id="kpi-lsp-detail">100 live LSP edits at 3.44 ms median latency (215x less growth vs Wave 7). 8/8 prior vlang/v issues closed &amp; landed in V 0.5.3 65b0966 + #36489 filed.</div>
+          <div class="kpi-detail" id="kpi-lsp-detail">100 live LSP edits at 3.44 ms median latency (215x less growth vs prior baseline). 8/8 prior vlang/v issues closed &amp; landed in V 0.5.3 65b0966 + #36489 filed.</div>
         </article>
       </section>
     </section>
@@ -99,9 +99,9 @@
       <div class="section-head">
         <div>
           <span class="section-kicker">Interactive Telemetry Workbench</span>
-          <h2>11-codebase Wave 40 comparator</h2>
+          <h2>11-codebase benchmark comparator</h2>
           <p class="section-sub">
-            Compare Wave 40 Kestrel (<code>c2ef637</code>, Clang PGO <code>-prod</code> + <code>-gc none</code> + <code>-ljemalloc</code>) against live same-audit <code>ts-rattle</code> / <code>ts-rust-pr215</code> and canonical <code>tsrs</code>, <code>bun</code>, <code>tsc</code>, and <code>tsgo</code> baselines.
+            Compare Kestrel (<code>main @ c2ef637</code>, Clang ThinLTO + PGO <code>-prod</code>, <code>-gc none + jemalloc</code>) against live <code>ts-rattle</code> / <code>ts-rust-pr215</code> and canonical <code>tsrs</code>, <code>bun</code>, <code>tsc</code>, and <code>tsgo</code> baselines.
           </p>
         </div>
         <div class="metric-tabs" role="tablist" aria-label="Benchmark Metric Selector">
@@ -191,7 +191,7 @@
           <span class="section-kicker">Verified Numbers</span>
           <h2>Complete 11-repository comparison matrix</h2>
           <p class="section-sub">
-            Preliminary Wave 40 single-audit table (before the 24-round M9 quiet-host suite). Click any header to sort; filter by tier or search by name.
+            Preliminary 11-repository comparison snapshot ahead of the full 24-round quiet-host benchmark suite. Click any header to sort; filter by tier or search by name.
           </p>
         </div>
         <div class="matrix-controls">
@@ -236,7 +236,7 @@
       <div class="section-head">
         <div>
           <span class="section-kicker">Correctness, Memory &amp; Roadmap</span>
-          <h2>Engineering verification &amp; Wave 41 focus</h2>
+          <h2>Engineering verification &amp; optimization focus</h2>
           <p class="section-sub">
             Transparent breakdown of correctness suites, LSP snapshot reclamation, <code>jemalloc</code> / <code>-gc none</code> / PGO telemetry, and the remaining hotspots on the path to parity.
           </p>
@@ -261,12 +261,12 @@
             <div>
               <span class="stat-label">100-edit RSS growth</span>
               <strong class="stat-big win">+1.75 MiB</strong>
-              <span class="stat-prev">Wave 7: +366.79 MiB (215x less)</span>
+              <span class="stat-prev">Prior baseline: +366.79 MiB (215x less)</span>
             </div>
             <div>
               <span class="stat-label">Median edit latency</span>
               <strong class="stat-big win">3.44 ms</strong>
-              <span class="stat-prev">Wave 7: 27.75 ms (8.6x faster)</span>
+              <span class="stat-prev">Prior baseline: 27.75 ms (8.6x faster)</span>
             </div>
           </div>
           <div class="sub-experiments">
@@ -276,7 +276,7 @@
         </article>
 
         <article class="panel fact-card">
-          <h3>Wave 40 jemalloc &amp; arena footprint</h3>
+          <h3>Current jemalloc &amp; slab arena footprint</h3>
           <p>
             Explicit <code>-gc none -ljemalloc</code> slab arenas keep <code>vscode</code> Peak RSS at <strong>2,110.2 MiB</strong> (0.85x <code>ts-rattle</code>) and cut <code>Memory used</code> by 43% to 51%.
           </p>
@@ -284,11 +284,11 @@
         </article>
 
         <article class="panel fact-card">
-          <h3>Active Wave 41 optimization targets</h3>
+          <h3>Active optimization roadmap</h3>
           <p>
-            Verified SIGPROF inclusive/self hotspots and diagnostic parity targets actively under optimization:
+            Verified profiler hotspots and diagnostic parity targets currently in progress:
           </p>
-          <ul class="roadmap-list" id="wave41-list"></ul>
+          <ul class="roadmap-list" id="roadmap-list"></ul>
         </article>
       </div>
     </section>
@@ -320,7 +320,7 @@
         <span>Kestrel TypeScript Compiler</span>
       </div>
       <p class="footer-copy">
-        Pure <code>V 0.5.3 65b0966</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> from verified Wave 40 (<code>c2ef637</code>) audits.
+        Pure <code>V 0.5.3 65b0966</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>main @ c2ef637 · 2026-12-26</code>).
       </p>
       <div class="footer-links">
         <a href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub</a>

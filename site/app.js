@@ -18,7 +18,7 @@
       unit: "s",
       title: "End-to-End Wall Time (--noEmit)",
       caveat:
-        "Preliminary Wave 40 single-audit runtime (Clang PGO -prod + -gc none + -ljemalloc). Kestrel reaches 2.3450s on vscode (1.43x vs live ts-rattle --fast, 8.7x faster than tsc 7.1.2) and beats tsgo across large monorepos where tsgo times out (>22s).",
+        "Preliminary snapshot (main @ c2ef637, Clang ThinLTO + PGO, -gc none + jemalloc). Kestrel reaches 2.3450s on vscode (1.43x vs live ts-rattle --fast, 8.7x faster than tsc 7.1.2) and beats tsgo across large monorepos where tsgo times out (>22s).",
     },
     rss_mb: {
       unit: "MiB",
@@ -42,7 +42,7 @@
       unit: "s",
       title: "Type-Check Phase (seconds)",
       caveat:
-        "Pure type-checking phase from --extendedDiagnostics. Closing the Check phase gap (via .d.ts signature sharing and excalidraw object/flow optimizations in Wave 41) is Kestrel's primary speed lever.",
+        "Pure type-checking phase from --extendedDiagnostics. Closing the remaining Check phase gap (via cross-worker .d.ts signature sharing and object/flow optimizations) is Kestrel's primary speed lever.",
     },
   };
 
@@ -684,14 +684,14 @@
       jeList.appendChild(row);
     }
 
-    const w41 = document.getElementById("wave41-list");
-    w41.replaceChildren();
-    for (const p of state.data.wave41_priorities) {
+    const roadmap = document.getElementById("roadmap-list");
+    roadmap.replaceChildren();
+    for (const p of state.data.optimization_roadmap) {
       const li = el("li");
       const title = el("strong", "", `${p.area}: `);
       li.appendChild(title);
       li.appendChild(document.createTextNode(`${p.evidence} Target: ${p.target}.`));
-      w41.appendChild(li);
+      roadmap.appendChild(li);
     }
   }
 
@@ -811,10 +811,12 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       state.data = await resp.json();
 
+      const snapTag = state.data.snapshot || `main @ ${state.data.commit}`;
+      const snapDate = state.data.snapshot_date ? ` · ${state.data.snapshot_date}` : "";
       document.getElementById("snapshot-label").textContent = state.data.snapshot_label;
-      document.getElementById("snapshot-commit").textContent = `commit ${state.data.commit}`;
+      document.getElementById("snapshot-commit").textContent = `${snapTag}${snapDate}`;
       document.getElementById("snapshot-v").textContent = state.data.v_version || "V 0.5.3 65b0966";
-      if (state.data.m9_results_present) {
+      if (state.data.full_suite_present) {
         document.getElementById("snapshot-banner").classList.add("is-authoritative");
       }
 

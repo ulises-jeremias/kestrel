@@ -1,11 +1,13 @@
 {
   "schema_version": 2,
-  "snapshot_status": "pre_m9_wave40",
-  "snapshot_label": "Wave 40 Single-Audit Snapshot (Clang ThinLTO PGO + -gc none + jemalloc, Pre-M9 24-Round Suite)",
+  "snapshot_status": "preliminary_snapshot",
+  "snapshot_label": "Preliminary Snapshot (12-thread cap, Clang ThinLTO + PGO, -gc none + jemalloc)",
+  "snapshot": "main @ c2ef637",
+  "snapshot_date": "2026-12-26",
   "commit": "c2ef637",
   "v_version": "V 0.5.3 65b0966",
   "lsp_commit": "1207307",
-  "methodology_note": "Preliminary Wave 40 single-audit snapshot (commit c2ef637, Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, 2-stage PGO trained strictly on held-out cases) prior to the authoritative M9 24-round quiet-machine benchmark suite. Kestrel (default/--fast/1w) and live ts-rattle / ts-rust-pr215 (--fast) were measured on the same Linux x86-64 host; tsrs 7.1.0, bun 1.5.0, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline sweeps.",
+  "methodology_note": "Preliminary single-run snapshot (main @ c2ef637, 2026-12-26; Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, 2-stage PGO trained strictly on held-out cases) ahead of the full 24-round quiet-host benchmark suite. Kestrel (default/--fast/1w) and live ts-rattle / ts-rust-pr215 (--fast) were measured on the same Linux x86-64 host; tsrs 7.1.0, bun 1.5.0, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline runs.",
   "summary": {
     "corpus_file_parity_pct": 100.0,
     "corpus_projects_matched": 11,
@@ -55,10 +57,10 @@
   "lsp": {
     "edits": 100,
     "rss_growth_mib": 1.75,
-    "wave7_rss_growth_mib": 366.79,
+    "baseline_rss_growth_mib": 366.79,
     "leak_reduction_factor": 215,
     "median_edit_ms": 3.44,
-    "wave7_median_edit_ms": 27.75,
+    "baseline_median_edit_ms": 27.75,
     "speedup_factor": 8.6,
     "commit": "1207307"
   },
@@ -1115,7 +1117,7 @@
           "timeout": false
         }
       },
-      "note": "Lower Memory used than ts-rattle (670.8 vs 715.1 MiB) and 3.2x faster than tsgo; Wave 41 shares .d.ts signatures (9.80% inclusive).",
+      "note": "Lower Memory used than ts-rattle (670.8 vs 715.1 MiB) and 3.2x faster than tsgo; next pass adds cross-worker .d.ts signature sharing (9.80% inclusive).",
       "nocheck_fast": {
         "wall_s": 0.1116,
         "rss_mb": 177.0,
@@ -1543,20 +1545,20 @@
       "peak_rss_mib": 1148.8
     }
   ],
-  "wave41_priorities": [
+  "optimization_roadmap": [
     {
-      "area": "Cross-worker .d.ts signature sharing",
-      "evidence": "get_signature_from_declaration_worker is 9.80% inclusive on t3-web (8w builds 2.14x Types and 2.62x Instantiations vs 1w).",
+      "area": "Cross-worker .d.ts type & signature sharing",
+      "evidence": "get_signature_from_declaration_worker is 9.80% inclusive on t3-web (8-worker --fast creates 2.14x Types and 2.62x Instantiations vs single-threaded).",
       "target": "t3-web (3.46x), t3-server (3.41x), trpc-server (2.84x)"
     },
     {
-      "area": "excalidraw object/member & flow speedups",
-      "evidence": "create_anonymous_object_type (9.40% incl), publish_members_raw (6.09% self / 7.94% incl), get_flow_type_of_reference (5.68% self / 16.17% incl).",
+      "area": "Anonymous object, member publishing & flow-narrowing speedups",
+      "evidence": "create_anonymous_object_type (9.40% incl), publish_members_raw (6.09% self / 7.94% incl), and get_flow_type_of_reference (5.68% self / 16.17% incl).",
       "target": "excalidraw (0.3850s vs 0.1618s despite 48% fewer instantiations)"
     },
     {
-      "area": "Residual accuracy & default-mode parity",
-      "evidence": "Resolve t3-mobile default vs --fast divergence (766 vs 689), push oracle-500 310 -> >330, and drive trpc-server (19) & typeorm (226) lower.",
+      "area": "Diagnostic parity & multi-mode consistency",
+      "evidence": "Resolve t3-mobile default vs --fast divergence (766 vs 689), raise oracle-500 parity beyond 310/500 (62.0%), and reduce trpc-server (19) & typeorm (226) residual errors.",
       "target": "oracle-500 (62.0% -> 66%+), t3-mobile, trpc-server"
     }
   ],
@@ -1707,5 +1709,5 @@
       "url": "https://github.com/vlang/v/issues/36489"
     }
   ],
-  "m9_results_present": false
+  "full_suite_present": false
 }
