@@ -2189,7 +2189,7 @@ pub fn is_ascii_ident_part(b u8) bool {
 }
 
 // is_unicode_identifier_start reports whether cp is a valid Unicode ID_Start code point.
-@[direct_array_access]
+@[direct_array_access; noalloc]
 pub fn is_unicode_identifier_start(cp u32) bool {
 	if cp <= 0xffff {
 		c := u16(cp)
@@ -2225,7 +2225,7 @@ pub fn is_unicode_identifier_start(cp u32) bool {
 }
 
 // is_unicode_identifier_part reports whether cp is a valid Unicode ID_Continue code point.
-@[direct_array_access]
+@[direct_array_access; noalloc]
 pub fn is_unicode_identifier_part(cp u32) bool {
 	if cp <= 0xffff {
 		c := u16(cp)
@@ -2261,7 +2261,7 @@ pub fn is_unicode_identifier_part(cp u32) bool {
 }
 
 // is_identifier_start reports whether code point cp can start an identifier.
-@[inline]
+@[inline; noalloc]
 pub fn is_identifier_start(cp u32) bool {
 	if cp < 0x80 {
 		return ident_start_ascii[cp] != 0
@@ -2270,7 +2270,7 @@ pub fn is_identifier_start(cp u32) bool {
 }
 
 // is_identifier_part reports whether code point cp can continue an identifier for variant.
-@[inline]
+@[inline; noalloc]
 pub fn is_identifier_part(cp u32, variant ast.LanguageVariant) bool {
 	if cp < 0x80 {
 		return ident_part_ascii[cp] != 0 || (variant == .jsx && cp == u32(`-`))
@@ -2280,13 +2280,13 @@ pub fn is_identifier_part(cp u32, variant ast.LanguageVariant) bool {
 }
 
 // is_line_break reports whether cp is an ECMAScript line terminator code point.
-@[inline]
+@[inline; noalloc]
 pub fn is_line_break(cp u32) bool {
 	return cp == u32(`\n`) || cp == u32(`\r`) || cp == 0x2028 || cp == 0x2029
 }
 
 // is_whitespace_single_line reports whether cp is a non-line-break ECMAScript whitespace character.
-@[inline]
+@[inline; noalloc]
 pub fn is_whitespace_single_line(cp u32) bool {
 	match cp {
 		u32(` `), u32(`\t`), u32(`\v`), u32(`\f`), 0x0085, 0x00a0, 0x1680,
@@ -2301,13 +2301,13 @@ pub fn is_whitespace_single_line(cp u32) bool {
 }
 
 // is_whitespace_like reports whether cp is any ECMAScript whitespace or line terminator character.
-@[inline]
+@[inline; noalloc]
 pub fn is_whitespace_like(cp u32) bool {
 	return is_whitespace_single_line(cp) || is_line_break(cp)
 }
 
 // lookup_keyword_bytes resolves TS7 keywords without heap allocation.
-@[direct_array_access]
+@[direct_array_access; noalloc]
 pub fn lookup_keyword_bytes(buf []u8) ast.SyntaxKind {
 	match buf.len {
 		2 {

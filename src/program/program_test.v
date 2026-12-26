@@ -1434,3 +1434,95 @@ export const bad: number = "fail";
 	atoms.free()
 	prog.free()
 }
+
+fn collect_resolved_import_pairs(p &Program) []string {
+	mut pairs := []string{cap: p.resolved_imports.len}
+	for k, dst_fid in p.resolved_imports {
+		src_fid := mem.FileId(k >> 32)
+		imp_node := mem.NodeId(u32(k))
+		src_idx := int(src_fid) - 1
+		dst_idx := int(dst_fid) - 1
+		if src_idx >= 0 && src_idx < p.files.len && dst_idx >= 0 && dst_idx < p.files.len {
+			spec, _ := extract_import_specifier_and_node(p.files[src_idx], imp_node)
+			pairs << '${p.files[src_idx].file_name}::${spec}->${p.files[dst_idx].file_name}'
+		}
+	}
+	pairs.sort()
+	return pairs
+}
+
+fn test_wave33_worker_pool_dfs_edge_integrity_vs_single_threaded() {
+	tmp := make_temp_dir('w33_dfs_edge_integrity')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	shared_leaf := fs.combine_paths(tmp, 'shared_leaf.ts')
+	os.write_file(shared_leaf, 'export interface SharedVal { id: number; label: string; }\nexport const sharedBase = 42;\n') or {
+		panic(err)
+	}
+	mut roots := []string{}
+	for g in 0 .. 4 {
+		mid_a := fs.combine_paths(tmp, 'mid_${g}_a.ts')
+		mid_b := fs.combine_paths(tmp, 'mid_${g}_b.ts')
+		os.write_file(mid_a, 'import { SharedVal, sharedBase } from "./shared_leaf";\nexport function makeA${g}(): SharedVal { return { id: sharedBase + ${g}, label: "a" }; }\n') or {
+			panic(err)
+		}
+		os.write_file(mid_b, 'import { SharedVal } from "./shared_leaf";\nimport { makeA${g} } from "./mid_${g}_a";\nexport function makeB${g}(): SharedVal { return { id: makeA${g}().id, label: "b" }; }\n') or {
+			panic(err)
+		}
+		for k in 0 .. 4 {
+			leaf := fs.combine_paths(tmp, 'entry_${g}_${k}.ts')
+			bad_line := if k == 3 { 'export const bad_${g}: number = "err";\n' } else { '' }
+			os.write_file(leaf, 'import { makeA${g} } from "./mid_${g}_a";\nimport { makeB${g} } from "./mid_${g}_b";\nimport { sharedBase } from "./shared_leaf";\nexport const val_${g}_${k} = makeA${g}().id + makeB${g}().id + sharedBase;\n${bad_line}') or {
+				panic(err)
+			}
+			roots << leaf
+		}
+	}
+
+	mut prog_mt := create_program(ProgramOptions{
+		root_names:  roots
+		options:     tsmod.CompilerOptions{
+			target:          .es2022
+			module:          .commonjs
+			no_lib:          .ts_true
+			no_emit:         .ts_true
+			skip_lib_check:  .ts_true
+			single_threaded: .ts_false
+		}
+		current_dir: tmp
+	})
+	mut prog_st := create_program(ProgramOptions{
+		root_names:  roots
+		options:     tsmod.CompilerOptions{
+			target:          .es2022
+			module:          .commonjs
+			no_lib:          .ts_true
+			no_emit:         .ts_true
+			skip_lib_check:  .ts_true
+			single_threaded: .ts_true
+		}
+		current_dir: tmp
+	})
+	assert prog_mt.files.len == 25
+	assert prog_mt.files.len == prog_st.files.len
+	for i in 0 .. prog_mt.files.len {
+		assert prog_mt.files[i].file_name == prog_st.files[i].file_name
+	}
+	mt_edges := collect_resolved_import_pairs(prog_mt)
+	st_edges := collect_resolved_import_pairs(prog_st)
+	assert mt_edges.len > 0
+	assert mt_edges == st_edges
+
+	diags_mt := prog_mt.check_and_emit(false)
+	diags_st := prog_st.check_and_emit(false)
+	assert diags_mt.len == 4
+	assert diags_mt.len == diags_st.len
+	for i in 0 .. diags_mt.len {
+		assert diags_mt[i].file_name == diags_st[i].file_name
+		assert diags_mt[i].code == diags_st[i].code
+		assert diags_mt[i].start == diags_st[i].start
+	}
+	prog_mt.free()
+	prog_st.free()
+}

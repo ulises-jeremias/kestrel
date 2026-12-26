@@ -1082,6 +1082,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	mut pool_to_file_p1 := mem.make_unmanaged_array[i32](parsed_pool.len, parsed_pool.len)
+	mut total_lines := 0
+	mut total_idents := i64(0)
+	mut total_syms := 0
 	for p_idx in ordered_pool_idxs {
 		r := parsed_pool.slot_ptr(p_idx)
 		f_idx := prog.files.len
@@ -1090,6 +1093,15 @@ pub fn create_program(opts ProgramOptions) &Program {
 		mut sf := r.sf
 		mut bf := r.bf
 		sf.file_id = fid
+		total_lines += sf.line_map.line_count()
+		total_idents += i64(sf.identifier_count)
+		total_syms += int(bf.symbol_count)
+		if sf.identifiers.cap > 0 {
+			unsafe {
+				sf.identifiers.free()
+				sf.identifiers = []mem.AtomId{}
+			}
+		}
 		for mut d in sf.parse_diagnostics {
 			d.file_id = fid
 			d.file_name = sf.file_name
@@ -1254,28 +1266,10 @@ pub fn create_program(opts ProgramOptions) &Program {
 	}
 
 	// Populate base work metrics
-	mut total_lines := 0
-	mut total_idents := i64(0)
-	mut total_syms := 0
-	for sf in prog.files {
-		total_lines += sf.line_map.line_count()
-		total_idents += i64(sf.identifier_count)
-	}
-	for bf in prog.bound_files {
-		total_syms += int(bf.symbol_count)
-	}
 	prog.stats.files = prog.files.len
 	prog.stats.lines = total_lines
 	prog.stats.identifiers = total_idents
 	prog.stats.symbols = total_syms
-	for mut sf in prog.files {
-		if sf.identifiers.cap > 0 {
-			unsafe {
-				sf.identifiers.free()
-				sf.identifiers = []mem.AtomId{}
-			}
-		}
-	}
 	if isnil(opts.file_cache) && !isnil(prog.resolver) {
 		prog.resolver.clear_caches()
 	}
@@ -1885,6 +1879,9 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				cand_idx := i32(p.parsed_pool.len)
 				if p.seen_pool.insert_if_absent(lj.canon_path, cand_idx) {
 					next_idx := p.parsed_pool.alloc_slot()
+					if next_idx != cand_idx {
+						p.seen_pool.set(lj.canon_path, next_idx)
+					}
 					slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
 					mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
 					next_slot.job = lj
@@ -1920,6 +1917,9 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			cand_idx := i32(p.parsed_pool.len)
 			if p.seen_pool.insert_if_absent(nj.canon_path, cand_idx) {
 				next_idx := p.parsed_pool.alloc_slot()
+				if next_idx != cand_idx {
+					p.seen_pool.set(nj.canon_path, next_idx)
+				}
 				slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
 				mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
 				next_slot.job = nj
@@ -3912,10 +3912,6 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 						if sf.ambient_module_names.cap > 0 {
 							sf.ambient_module_names.free()
 							sf.ambient_module_names = []string{}
-						}
-						if !p.options.fast.is_true() && sf.imports.cap > 0 {
-							sf.imports.free()
-							sf.imports = []mem.NodeId{}
 						}
 					}
 				}

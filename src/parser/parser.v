@@ -301,7 +301,7 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 // parse_source_file_into parses source_text directly into caller-owned `out` without copying SourceFileData by value.
 pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) {
 	owns := isnil(atoms)
-	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
+	eff_atoms := if owns { mem.new_atom_table() } else { atoms }
 	mut nc := if owns { mem.new_name_cache() } else { scanner.acquire_name_cache(eff_atoms) }
 	parse_source_file_into_with_cache(mut out, opts, source_text, script_kind, eff_atoms, mut
 		nc, cancel)
@@ -314,7 +314,7 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 
 // parse_source_file_into_with_cache parses source_text using a caller-owned reusable NameCache.
 pub fn parse_source_file_into_with_cache(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, mut nc mem.NameCache, cancel &mem.CancelToken) {
-	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
+	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { atoms }
 	variant := if script_kind == .js || script_kind == .jsx || script_kind == .tsx
 		|| script_kind == .json {
 		ast.LanguageVariant.jsx

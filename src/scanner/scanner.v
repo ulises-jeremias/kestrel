@@ -142,7 +142,7 @@ const g_name_cache_pool = &NameCachePool{}
 // acquire_name_cache borrows a pooled NameCache (preferring one warmed for `atoms`) or allocates one.
 pub fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
 	aptr := u64(voidptr(atoms))
-	mut pool := unsafe { g_name_cache_pool }
+	mut pool := g_name_cache_pool
 	pool.mu.@lock()
 	if pool.items.len > 0 {
 		// Prefer a cache already warmed for the same AtomTable.
@@ -194,7 +194,7 @@ pub fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
 			}
 		}
 	}
-	mut pool := unsafe { g_name_cache_pool }
+	mut pool := g_name_cache_pool
 	pool.mu.@lock()
 	if pool.items.len < max_pooled_name_caches {
 		pool.items << PooledNameCache{
@@ -221,7 +221,7 @@ pub fn new_scanner(text string, language_variant ast.LanguageVariant, script_tar
 // init_scanner_into initializes `s` in place without returning Scanner by value.
 pub fn init_scanner_into(mut s Scanner, text string, language_variant ast.LanguageVariant, script_target ast.ScriptTarget, atoms &mem.AtomTable) {
 	owns := isnil(atoms)
-	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
+	eff_atoms := if owns { mem.new_atom_table() } else { atoms }
 	nc := if owns { mem.new_name_cache() } else { acquire_name_cache(eff_atoms) }
 	buf := unsafe { text.str.vbytes(text.len) }
 	s.text = text
@@ -247,12 +247,12 @@ pub fn init_scanner_into_with_cache(mut s Scanner, text string, language_variant
 	s.language_variant = language_variant
 	s.script_target = script_target
 	s.skip_trivia = true
-	s.atoms = unsafe { atoms }
+	s.atoms = atoms
 	s.owns_atoms = false
 	s.borrowed_name_cache = true
 	s.name_cache = nc
 	s.state = ScannerState{}
-	s.is_ascii_src = mem.is_ascii_simd(buf)
+	s.is_ascii_src = false
 }
 
 // set_text replaces the active source text window and resets scanner state to start.
@@ -303,7 +303,7 @@ pub fn (mut s Scanner) free() {
 	if s.owns_atoms {
 		s.name_cache.free()
 		if !isnil(s.atoms) {
-			mut a := unsafe { s.atoms }
+			mut a := s.atoms
 			a.free()
 			s.atoms = unsafe { nil }
 		}
@@ -463,7 +463,7 @@ pub fn (s &Scanner) token_flags() ast.TokenFlags {
 }
 
 // token_text returns the raw source substring spanning the current token.
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) token_text() string {
 	if s.state.token_start >= s.state.pos || s.state.pos > s.end {
 		return ''
@@ -472,9 +472,9 @@ pub fn (s &Scanner) token_text() string {
 }
 
 // has_preceding_line_break reports whether a line terminator preceded the current token.
-@[inline]
+@[inline; noalloc]
 pub fn (s &Scanner) has_preceding_line_break() bool {
-	return (s.state.token_flags & ast.tok_preceding_line_break) != 0
+	return (u32(s.state.token_flags) & u32(ast.tok_preceding_line_break)) != 0
 }
 
 // peek_next_is_equals_greater_same_line checks without consuming whether the next non-trivia token on the same line is `=>`.
@@ -1220,7 +1220,7 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 	}
 	s.state.pos = i
 	len := i - start
-	mut a := unsafe { s.atoms }
+	mut a := s.atoms
 	if _likely_(len <= 16 && s.name_cache.short.len == mem.name_cache_short_slots) {
 		mut lo := u64(0)
 		mut hi := u64(0)
@@ -1345,7 +1345,7 @@ fn (mut s Scanner) scan_unicode_identifier(start int, next_pos int) ast.SyntaxKi
 	}
 	s.state.pos = i
 	txt := s.text[start..i]
-	mut a := unsafe { s.atoms }
+	mut a := s.atoms
 	atom := a.intern(txt)
 	s.state.token = .identifier
 	s.state.token_atom = atom
@@ -1443,7 +1443,7 @@ fn (mut s Scanner) scan_identifier_with_escape_from(start int, escape_pos int) a
 
 	s.state.pos = i
 	val := out.bytestr()
-	mut a := unsafe { s.atoms }
+	mut a := s.atoms
 	s.state.token_atom = a.intern(val)
 	s.state.token_value = val
 	kw := lookup_keyword(val)
@@ -1475,7 +1475,7 @@ fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 			// Slow path for unicode or escapes after #
 			s.scan_identifier_with_escape_from(s.state.pos, i)
 			val := '#' + s.state.token_value
-			mut a := unsafe { s.atoms }
+			mut a := s.atoms
 			s.state.token_atom = a.intern(val)
 			s.state.token_value = val
 			s.state.token = .private_identifier
@@ -1483,7 +1483,7 @@ fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 		}
 		s.state.pos = i
 		val := s.text[hash_pos..i]
-		mut a := unsafe { s.atoms }
+		mut a := s.atoms
 		s.state.token_atom = a.intern(val)
 		s.state.token_value = val
 		s.state.token = .private_identifier
@@ -1495,7 +1495,7 @@ fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 			return .unknown
 		}
 		val := '#' + s.state.token_value
-		mut a := unsafe { s.atoms }
+		mut a := s.atoms
 		s.state.token_atom = a.intern(val)
 		s.state.token_value = val
 		s.state.token = .private_identifier
@@ -1506,7 +1506,7 @@ fn (mut s Scanner) scan_private_identifier() ast.SyntaxKind {
 		if sz > 0 && is_identifier_start(cp) {
 			s.scan_unicode_identifier(s.state.pos, s.state.pos + sz)
 			val := '#' + s.state.token_value
-			mut a := unsafe { s.atoms }
+			mut a := s.atoms
 			s.state.token_atom = a.intern(val)
 			s.state.token_value = val
 			s.state.token = .private_identifier
@@ -2513,7 +2513,7 @@ pub fn (mut s Scanner) scan_jsx_identifier() ast.SyntaxKind {
 		if p > s.state.pos {
 			s.state.pos = p
 			val := s.text[s.state.token_start..p]
-			mut a := unsafe { s.atoms }
+			mut a := s.atoms
 			s.state.token_atom = a.intern(val)
 			s.state.token_value = val
 			s.state.token = .identifier
