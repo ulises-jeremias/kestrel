@@ -418,6 +418,7 @@ fn fast_mix64(x u64) u64 {
 
 // Fixed-capacity lock-free write-once 4-probe atomic pair cache.
 // Never grows, never locks, never tears reads, and is freed in O(1).
+@[nocopy]
 pub struct FastSharedPairCache {
 mut:
 	slots       &u64 = unsafe { nil }
@@ -520,6 +521,7 @@ fn (c &FastSharedPairCache) count() u64 {
 	return n
 }
 
+@[noalloc]
 fn (c &FastSharedPairCache) alloc_bytes() u64 {
 	if isnil(c.slots) {
 		return 0
@@ -539,6 +541,7 @@ mut:
 	ptr &u8 = unsafe { nil }
 }
 
+@[nocopy]
 pub struct TypeStore {
 pub:
 	shared bool
@@ -614,8 +617,10 @@ pub mut:
 	shared_sig_inst_cache     &FastSharedPairCache = unsafe { nil }
 	union_set                 mem.SwissMapU64[mem.TypeId]
 	shared_union_set          &mem.SharedHandleSet = unsafe { nil }
+	fast_pair_union_cache     &FastSharedPairCache = unsafe { nil }
 	intersection_set          mem.SwissMapU64[mem.TypeId]
 	shared_intersection_set   &mem.SharedHandleSet = unsafe { nil }
+	fast_pair_isect_cache     &FastSharedPairCache = unsafe { nil }
 	tuple_set                 mem.SwissMapU64[mem.TypeId]
 	shared_tuple_set          &mem.SharedHandleSet = unsafe { nil }
 	members_ids               PageSlab[u64]
@@ -763,25 +768,25 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			512
 		})
 		st.fast_members_cache = new_fast_shared_pair_cache(if is_small {
-			4096
+			8192
 		} else if is_med {
-			16384
+			65536
 		} else {
-			32768
+			131072
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
 		} else if is_med {
 			524288
 		} else {
-			1048576
+			2097152
 		})
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(if is_small {
 			32768
 		} else if is_med {
 			262144
 		} else {
-			524288
+			1048576
 		})
 		st.shared_union_set = mem.new_shared_handle_set(if is_small {
 			64
@@ -790,12 +795,26 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			1024
 		})
+		st.fast_pair_union_cache = new_fast_shared_pair_cache(if is_small {
+			8192
+		} else if is_med {
+			32768
+		} else {
+			65536
+		})
 		st.shared_intersection_set = mem.new_shared_handle_set(if is_small {
 			16
 		} else if is_med {
 			128
 		} else {
 			128
+		})
+		st.fast_pair_isect_cache = new_fast_shared_pair_cache(if is_small {
+			4096
+		} else if is_med {
+			16384
+		} else {
+			32768
 		})
 		st.shared_tuple_set = mem.new_shared_handle_set(if is_small { 16 } else { 64 })
 		st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(if is_small {
@@ -1766,12 +1785,29 @@ fn (st &TypeStore) cycle_members_match(rm &ResolvedMembers, props_ptr &PropertyI
 					return false
 				}
 			} else {
-				for i in 0 .. int(props_len) {
-					a := unsafe { &p_view[i] }
-					b := unsafe { &props_ptr[i] }
-					if a.name_atom != b.name_atom || a.prop_type != b.prop_type
-						|| a.decl_file_and_flags != b.decl_file_and_flags || a.symbol != b.symbol
-						|| a.aux_id != b.aux_id {
+				mut i := 0
+				n := int(props_len)
+				for i + 8 <= n {
+					mut diff := u32(0)
+					for j in 0 .. 8 {
+						a := unsafe { &p_view[i + j] }
+						b := unsafe { &props_ptr[i + j] }
+						diff |= (a.name_atom ^ b.name_atom) | (a.prop_type ^ b.prop_type) | (a.decl_file_and_flags ^ b.decl_file_and_flags) | (a.symbol ^ b.symbol) | (a.aux_id ^ b.aux_id)
+					}
+					if diff != 0 {
+						return false
+					}
+					i += 8
+				}
+				if i < n {
+					mut diff := u32(0)
+					for i < n {
+						a := unsafe { &p_view[i] }
+						b := unsafe { &props_ptr[i] }
+						diff |= (a.name_atom ^ b.name_atom) | (a.prop_type ^ b.prop_type) | (a.decl_file_and_flags ^ b.decl_file_and_flags) | (a.symbol ^ b.symbol) | (a.aux_id ^ b.aux_id)
+						i++
+					}
+					if diff != 0 {
 						return false
 					}
 				}
@@ -1847,13 +1883,34 @@ fn hash_members_raw(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.Signa
 	}
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ (u64(props_len) << 32) ^ (u64(calls_len) << 16) ^ (u64(ctors_len) << 8) ^ u64(indices_len)
 	unsafe {
-		for i in 0 .. int(props_len) {
-			p := &props_ptr[i]
+		mut pi := 0
+		n := int(props_len)
+		if n >= 8 {
+			mut h0 := h
+			mut h1 := u64(0xbf58_476d_1ce4_e5b9)
+			mut h2 := u64(0x94d0_49bb_1331_11eb)
+			mut h3 := u64(0x517c_c1b7_2722_0a95)
+			for pi + 4 <= n {
+				p0 := &props_ptr[pi]
+				p1 := &props_ptr[pi + 1]
+				p2 := &props_ptr[pi + 2]
+				p3 := &props_ptr[pi + 3]
+				h0 = ((h0 ^ ((u64(p0.name_atom) << 32) | u64(p0.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p0.decl_file_and_flags) << 32) | u64(p0.aux_id)) ^ u64(p0.symbol)
+				h1 = ((h1 ^ ((u64(p1.name_atom) << 32) | u64(p1.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p1.decl_file_and_flags) << 32) | u64(p1.aux_id)) ^ u64(p1.symbol)
+				h2 = ((h2 ^ ((u64(p2.name_atom) << 32) | u64(p2.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p2.decl_file_and_flags) << 32) | u64(p2.aux_id)) ^ u64(p2.symbol)
+				h3 = ((h3 ^ ((u64(p3.name_atom) << 32) | u64(p3.prop_type))) * u64(0xbf58_476d_1ce4_e5b9)) ^ ((u64(p3.decl_file_and_flags) << 32) | u64(p3.aux_id)) ^ u64(p3.symbol)
+				pi += 4
+			}
+			h = h0 ^ ((h1 << 13) | (h1 >> 51)) ^ ((h2 << 29) | (h2 >> 35)) ^ ((h3 << 43) | (h3 >> 21))
+		}
+		for pi < n {
+			p := &props_ptr[pi]
 			h ^= (u64(p.name_atom) << 32) | u64(p.prop_type)
 			h *= u64(0xbf58_476d_1ce4_e5b9)
 			h ^= (u64(p.decl_file_and_flags) << 32) | u64(p.aux_id)
 			h ^= u64(p.symbol)
 			h = (h << 13) | (h >> 51)
+			pi++
 		}
 		for i in 0 .. int(calls_len) {
 			h ^= u64(calls_ptr[i]) + 0x9e3779b97f4a7c15
@@ -2373,8 +2430,27 @@ pub fn (mut st TypeStore) publish_single_call_sig_member(id mem.TypeId, sig mem.
 	return st.members.get(winner)
 }
 
+@[noalloc]
 pub fn (st &TypeStore) shared_members_cache_bytes() u64 {
 	return if !isnil(st.fast_members_cache) { st.fast_members_cache.alloc_bytes() } else { u64(0) }
+}
+
+@[noalloc]
+pub fn (st &TypeStore) fast_pair_union_cache_bytes() u64 {
+	return if !isnil(st.fast_pair_union_cache) {
+		st.fast_pair_union_cache.alloc_bytes()
+	} else {
+		u64(0)
+	}
+}
+
+@[noalloc]
+pub fn (st &TypeStore) fast_pair_isect_cache_bytes() u64 {
+	return if !isnil(st.fast_pair_isect_cache) {
+		st.fast_pair_isect_cache.alloc_bytes()
+	} else {
+		u64(0)
+	}
 }
 
 @[direct_array_access]
@@ -2721,8 +2797,14 @@ pub fn (mut st TypeStore) get_widened_literal_type(id mem.TypeId) mem.TypeId {
 
 // ── Compound Type Interning ───────────────────────────────────────────────────
 
-@[inline]
+@[direct_array_access; inline; noalloc]
 fn hash_type_list(types []mem.TypeId) u64 {
+	if types.len == 2 {
+		mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(2)
+		h ^= (u64(types[0]) << 32) | u64(types[1])
+		h *= u64(0xbf58_476d_1ce4_e5b9)
+		return h ^ (h >> 31)
+	}
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(types.len)
 	for t in types {
 		h ^= u64(t) + 0x9e37_79b9_7f4a_7c15 + (h << 6) + (h >> 2)
@@ -3532,6 +3614,23 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 	if members.len == 1 {
 		return members[0]
 	}
+	if st.shared && members.len == 2 && origin == mem.nil_type_id
+		&& !isnil(st.fast_pair_union_cache) {
+		ukey := (u64(members[0]) << 32) | u64(members[1])
+		if cached := st.fast_pair_union_cache.get(ukey) {
+			return mem.TypeId(cached)
+		}
+		h := hash_type_list(members)
+		mut ctx := StoreTypeListCtx{
+			st:     unsafe { st }
+			items:  members
+			origin: origin
+		}
+		res := st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_union_cb, alloc_union_cb)
+		st.fast_pair_union_cache.insert_or_get(ukey, res)
+		return mem.TypeId(res)
+	}
 	h := hash_type_list(members) ^ (u64(origin) * u64(0x94d0_49bb_1331_11eb))
 	if st.shared {
 		mut ctx := StoreTypeListCtx{
@@ -3589,6 +3688,21 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 	}
 	if members.len == 1 {
 		return members[0]
+	}
+	if st.shared && members.len == 2 && !isnil(st.fast_pair_isect_cache) {
+		ikey := (u64(members[0]) << 32) | u64(members[1])
+		if cached := st.fast_pair_isect_cache.get(ikey) {
+			return mem.TypeId(cached)
+		}
+		h := hash_type_list(members)
+		mut ctx := StoreTypeListCtx{
+			st:    unsafe { st }
+			items: members
+		}
+		res := st.shared_intersection_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_intersection_cb, alloc_intersection_cb)
+		st.fast_pair_isect_cache.insert_or_get(ikey, res)
+		return mem.TypeId(res)
 	}
 	h := hash_type_list(members)
 	if st.shared {
@@ -3970,6 +4084,7 @@ fn eq_type_ref_cb(raw voidptr, id u32) bool {
 	return true
 }
 
+@[direct_array_access]
 fn alloc_type_ref_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
@@ -4443,10 +4558,20 @@ pub fn (mut st TypeStore) free() {
 				free(st.shared_union_set)
 				st.shared_union_set = nil
 			}
+			if !isnil(st.fast_pair_union_cache) {
+				st.fast_pair_union_cache.free()
+				free(st.fast_pair_union_cache)
+				st.fast_pair_union_cache = nil
+			}
 			if !isnil(st.shared_intersection_set) {
 				st.shared_intersection_set.free()
 				free(st.shared_intersection_set)
 				st.shared_intersection_set = nil
+			}
+			if !isnil(st.fast_pair_isect_cache) {
+				st.fast_pair_isect_cache.free()
+				free(st.fast_pair_isect_cache)
+				st.fast_pair_isect_cache = nil
 			}
 			if !isnil(st.shared_tuple_set) {
 				st.shared_tuple_set.free()

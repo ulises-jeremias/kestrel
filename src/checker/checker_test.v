@@ -1318,3 +1318,99 @@ fn test_wave32_file_queue_tail_no_hoard() {
 	}
 	atoms.free()
 }
+
+fn test_wave33_file_queue_heavy_generic_priority_and_unbatched() {
+	mut big_plain := []string{cap: 40}
+	for i in 0 .. 40 {
+		big_plain << 'export const p${i}: number = ${i};'
+	}
+	mut inputs := [
+		TestFileInput{
+			name: 'plain.ts'
+			text: big_plain.join('\n')
+		},
+		TestFileInput{
+			name: 'zod_user.ts'
+			text: 'import * as z from "zod"; export const x = 1;'
+		},
+		TestFileInput{
+			name: 'consumer.ts'
+			text: 'import { x } from "./zod_user"; export const y = x;'
+		},
+		TestFileInput{
+			name: 'app.test.ts'
+			text: 'export const t = 1;'
+		},
+	]
+	for i in 0 .. 8 {
+		inputs << TestFileInput{
+			name: 'leaf${i}.ts'
+			text: 'export const l${i} = ${i};'
+		}
+	}
+	opts := default_strict_opts()
+	atoms, sfs, bfs, mut env := build_wave29_test_env(inputs, opts)
+	mut q := new_file_queue(env, 2)
+	assert is_heavy_generic_import('zod')
+	assert is_heavy_generic_import('@trpc/server')
+	assert is_heavy_generic_import('drizzle-orm/pg-core')
+	assert !is_heavy_generic_import('./local')
+	assert q.weights[1] >= u64(16000)
+	assert q.weights[2] >= u64(4000)
+	assert q.weights[3] >= u64(1200)
+	assert q.weights[1] > q.weights[3]
+	assert q.weights[3] > q.weights[0]
+
+	mut batch := [4]int{}
+	// zod_user.ts (idx 1) has weight >= 16000 -> popped first and strictly unbatched (1)
+	n1 := q.next_batch(mut batch)
+	assert n1 == 1 && batch[0] == 1
+	q.done(batch[0])
+	// consumer.ts (idx 2, 1-hop importer of zod_user.ts) is now unlocked with +4000 weight >= 800
+	n2 := q.next_batch(mut batch)
+	assert n2 == 1 && batch[0] == 2
+	q.done(batch[0])
+
+	q.free()
+	env.free()
+	for i in 0 .. bfs.len {
+		bfs[i].free()
+		sfs[i].free()
+	}
+	atoms.free()
+}
+
+fn test_wave33_fast_pair_union_isect_cache_and_free() {
+	mut atoms := mem.new_atom_table()
+	mut st := new_type_store_sized(true, atoms, 1000)
+	assert st.fast_pair_union_cache_bytes() > 0
+	assert st.fast_pair_isect_cache_bytes() > 0
+
+	u1 := st.get_union_type_raw([st.string_type, st.number_type], mem.nil_type_id)
+	u2 := st.get_union_type_raw([st.string_type, st.number_type], mem.nil_type_id)
+	assert u1 == u2
+	assert st.fast_pair_union_cache.get((u64(st.string_type) << 32) | u64(st.number_type)) or {
+		u32(0)
+	} == u32(u1)
+
+	// Non-nil origin must not return or overwrite the nil-origin fast cache entry
+	origin_ty := st.alloc_raw_type(TypeData{
+		flags: tf_object
+		kind:  .object
+	})
+	u_orig := st.get_union_type_raw([st.string_type, st.number_type], origin_ty)
+	assert u_orig != u1
+	assert st.get(u_orig).type0 == origin_ty
+
+	i1 := st.get_intersection_type_raw([st.string_type, st.number_type])
+	i2 := st.get_intersection_type_raw([st.string_type, st.number_type])
+	assert i1 == i2
+	assert st.fast_pair_isect_cache.get((u64(st.string_type) << 32) | u64(st.number_type)) or {
+		u32(0)
+	} == u32(i1)
+
+	st.free()
+	assert st.fast_pair_union_cache_bytes() == 0
+	assert st.fast_pair_isect_cache_bytes() == 0
+	atoms.free()
+}
