@@ -878,7 +878,7 @@ pub fn (mut s SymbolSlab) alloc(flags SymbolFlags, name_atom mem.AtomId) mem.Sym
 	return id
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (s &SymbolSlab) get(id mem.SymbolId) &SymbolData {
 	if _unlikely_(id == mem.nil_symbol_id || int(id) >= s.items.len) {
 		return &s.items[0]
@@ -886,7 +886,7 @@ pub fn (s &SymbolSlab) get(id mem.SymbolId) &SymbolData {
 	return &s.items[id]
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (mut s SymbolSlab) get_mut(id mem.SymbolId) &SymbolData {
 	if _unlikely_(id == mem.nil_symbol_id || int(id) >= s.items.len) {
 		return &s.items[0]

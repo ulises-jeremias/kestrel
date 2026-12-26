@@ -163,6 +163,7 @@ pub:
 	symbol  GlobalSymbolId
 }
 
+@[nocopy]
 pub struct ProgramEnv {
 pub mut:
 	atoms                    &mem.AtomTable = unsafe { nil }
@@ -307,7 +308,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 	return env
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (env &ProgramEnv) file_index(fid mem.FileId) int {
 	if idx := env.file_idx_by_id.get(u32(fid)) {
 		return int(idx)
@@ -344,7 +345,7 @@ pub fn (env &ProgramEnv) atom_text(atom mem.AtomId) string {
 	return a.text(atom)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (env &ProgramEnv) get_symbol_compact(id GlobalSymbolId) &CompactGlobalSymbol {
 	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
 		return &env.symbols[0]
@@ -352,7 +353,7 @@ pub fn (env &ProgramEnv) get_symbol_compact(id GlobalSymbolId) &CompactGlobalSym
 	return &env.symbols[id]
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (env &ProgramEnv) symbol_flags(id GlobalSymbolId) binder.SymbolFlags {
 	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
 		return 0
@@ -419,7 +420,7 @@ pub fn (env &ProgramEnv) get_global_id(fid mem.FileId, local_sym mem.SymbolId) G
 	return GlobalSymbolId(if env.identity_local_to_global { off } else { u32(0) })
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 fn (env &ProgramEnv) get_global_by_idx(f_idx int, local_sym mem.SymbolId) GlobalSymbolId {
 	if local_sym == mem.nil_symbol_id || isnil(env.local_to_global_flat)
 		|| f_idx < 0 || f_idx >= env.file_sym_len.len || u32(local_sym) >= env.file_sym_len[f_idx] {
@@ -492,7 +493,7 @@ pub fn (env &ProgramEnv) get_export(gid GlobalSymbolId, atom mem.AtomId) ?Global
 	return env.export_map.get((u64(gid) << 32) | u64(atom))
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (env &ProgramEnv) has_exports(gid GlobalSymbolId) bool {
 	if gid == nil_global_symbol_id || int(gid) >= env.symbols.len {
 		return false
@@ -677,7 +678,7 @@ pub fn (env &ProgramEnv) lookup_global(name string) GlobalSymbolId {
 	return nil_global_symbol_id
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (env &ProgramEnv) lookup_global_atom(atom mem.AtomId) GlobalSymbolId {
 	if atom == mem.empty_atom_id {
 		return nil_global_symbol_id
@@ -1370,7 +1371,7 @@ mut:
 	pg    &SlabPage[SymbolChildEdge] = unsafe { nil }
 }
 
-@[direct_array_access]
+@[direct_array_access; inline]
 fn emit_parallel_small_edges(bf_akeys &mem.AtomId, bf_avals &mem.SymbolId, off int, n int, sym_base u32, gid GlobalSymbolId, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr, mut cur EdgePageCursor) (u32, int, u32) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
@@ -1573,7 +1574,11 @@ fn emit_parallel_large_edges(bf &binder.BoundFile, tbl &binder.SymbolTableData, 
 @[direct_array_access]
 fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, file_edge_start &u32, file_m_start &int, file_e_start &int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
-	batch := if n < 512 { 8 } else { 16 }
+	batch := if n < 512 {
+		8
+	} else {
+		16
+	}
 	child_dir := env.child_edges.dir_ptr
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 	mut edge_cur := EdgePageCursor{}
@@ -1601,6 +1606,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, 
 				unsafe { &SymbolDecl(nil) }
 			}
 			has_chunk := !isnil(chunk_ptr)
+			mut decl_dst := if has_chunk {
+				unsafe { &SymbolDecl(chunk_ptr) + d_off }
+			} else {
+				unsafe { &SymbolDecl(nil) }
+			}
 			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
 			bf_da := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
@@ -1613,26 +1623,27 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, 
 				gid := GlobalSymbolId(sym_base + u32(s_i))
 				d_len := lsym.decl_len
 				d_start := if d_len > 0 { (u32(c_idx) << 20) | u32(d_off) } else { u32(0) }
-				if d_len == 1 && has_chunk {
+				if _likely_(d_len == 1 && has_chunk) {
 					unsafe {
-						(&SymbolDecl(chunk_ptr))[d_off] = SymbolDecl{
+						*decl_dst = SymbolDecl{
 							file_id:   fid
 							node:      mem.NodeId(lsym.decl_start)
 							local_sym: lsym_id
 						}
+						decl_dst++
 					}
 					d_off++
 				} else if d_len > 1 && has_chunk {
 					unsafe {
-						mut dst_ptr := &SymbolDecl(chunk_ptr) + d_off
 						src_ptr := bf_da + lsym.decl_start
 						for i in 0 .. int(d_len) {
-							dst_ptr[i] = SymbolDecl{
+							decl_dst[i] = SymbolDecl{
 								file_id:   fid
 								node:      src_ptr[i]
 								local_sym: lsym_id
 							}
 						}
+						decl_dst += int(d_len)
 					}
 					d_off += int(d_len)
 				}
@@ -1709,27 +1720,28 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, 
 					}
 				}
 				unsafe {
-					has_vd := lsym.value_decl != mem.nil_node_id
-					env_syms[gid] = CompactGlobalSymbol{
-						flags:         lsym.flags
-						name_atom:     lsym.name_atom
-						value_file:    if has_vd { fid } else { mem.nil_file_id }
-						value_decl:    lsym.value_decl
-						decl_start:    d_start
-						decl_len:      d_len
-						first_member:  first_m
-						first_export:  first_e
-						parent:        if lsym.parent != mem.nil_symbol_id {
-							GlobalSymbolId(sym_base + u32(lsym.parent))
-						} else {
-							nil_global_symbol_id
-						}
-						export_symbol: if lsym.export_symbol != mem.nil_symbol_id {
-							GlobalSymbolId(sym_base + u32(lsym.export_symbol))
-						} else {
-							nil_global_symbol_id
-						}
-						is_builtin:    false
+					mut ep := &env_syms[gid]
+					ep.flags = lsym.flags
+					ep.name_atom = lsym.name_atom
+					if lsym.value_decl != mem.nil_node_id {
+						ep.value_file = fid
+						ep.value_decl = lsym.value_decl
+					}
+					if d_len > 0 {
+						ep.decl_start = d_start
+						ep.decl_len = d_len
+					}
+					if first_m != 0 {
+						ep.first_member = first_m
+					}
+					if first_e != 0 {
+						ep.first_export = first_e
+					}
+					if lsym.parent != mem.nil_symbol_id {
+						ep.parent = GlobalSymbolId(sym_base + u32(lsym.parent))
+					}
+					if lsym.export_symbol != mem.nil_symbol_id {
+						ep.export_symbol = GlobalSymbolId(sym_base + u32(lsym.export_symbol))
 					}
 				}
 			}

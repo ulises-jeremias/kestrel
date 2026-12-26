@@ -163,6 +163,11 @@ pub fn (mut w EmitTextWriter) text() string {
 	return w.buf.str()
 }
 
+// text_and_free returns the accumulated text and frees the underlying builder buffer.
+pub fn (mut w EmitTextWriter) text_and_free() string {
+	return unsafe { w.buf.str_and_free() }
+}
+
 // ============================================================================
 // Printer: Pure-V AST -> JS/JSX/.d.ts + SourceMap v3 emitter
 // ============================================================================

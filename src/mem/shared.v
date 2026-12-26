@@ -28,7 +28,7 @@ pub fn (mut c CancelToken) cancel() {
 }
 
 // is_cancelled returns true if cancellation has been requested.
-@[inline; must_use]
+@[inline; must_use; noalloc]
 pub fn (c &CancelToken) is_cancelled() bool {
 	return _unlikely_(stdatomic.load_u64(&c.flag) != 0)
 }
@@ -68,26 +68,26 @@ mut:
 	active u64
 }
 
-@[ignore_overflow; inline]
+@[ignore_overflow; inline; noalloc]
 fn shared_pin_index(local_addr voidptr) int {
 	a := u64(local_addr)
 	x := (a >> 12) ^ (a >> 21)
 	return int(((x ^ (x >> 13)) * u64(0x9e37_79b9_7f4a_7c15)) >> 58) & (shared_pin_slots - 1)
 }
 
-@[ignore_overflow; inline]
+@[ignore_overflow; inline; noalloc]
 fn mix_hash32(hash u32) u32 {
 	x := u64(hash ^ (hash >> 15)) * spread_mix
 	return u32(x >> 32)
 }
 
-@[ignore_overflow; inline]
+@[ignore_overflow; inline; noalloc]
 fn mix_pair64(key u64) u32 {
 	h := (key ^ (key >> 27)) * u64(0x94d0_49bb_1331_11eb)
 	return u32(h ^ (h >> 32))
 }
 
-@[inline]
+@[inline; noalloc]
 fn shared_shard_of(mixed u32) int {
 	return int(mixed >> (32 - shared_shard_bits)) & shared_shard_mask
 }
@@ -279,6 +279,7 @@ fn (mut s SharedHandleSet) grow_shard(shard_idx int, expected_gen u64) {
 }
 
 // contains checks lock-free whether `(hash, id)` is present in the set.
+@[direct_array_access]
 pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 	if id == 0 {
 		return false
@@ -797,7 +798,7 @@ fn (mut m SharedPairMap) exit_pin(e int, pin_idx int) {
 	stdatomic.sub_u64(&m.pins[e][pin_idx].active, 1)
 }
 
-@[inline]
+@[inline; noalloc]
 fn (m &SharedPairMap) special_cell_raw(key u64) ?&u64 {
 	if key == 0 {
 		return unsafe { &m.zero_cell }

@@ -70,7 +70,7 @@ pub fn (t &StatsTable) render() string {
 		sb.write_string(r.value)
 		sb.write_u8(`\n`)
 	}
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 // format_statistics formats `--diagnostics` / `--extendedDiagnostics` output matching TS7.

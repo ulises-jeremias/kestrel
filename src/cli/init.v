@@ -21,7 +21,7 @@ pub fn write_init_tsconfig(opts &tsmod.CompilerOptions, fsys fs.VFS, current_dir
 	mut out := strings.new_builder(256)
 	out.write_string('\nCreated a new tsconfig.json\n\n')
 	out.write_string('You can learn more at https://aka.ms/tsconfig\n')
-	return out.str(), none, int(diag.ExitStatus.success)
+	return unsafe { out.str_and_free() }, none, int(diag.ExitStatus.success)
 }
 
 fn rel_no_dot(p string, current_dir string) string {
@@ -323,5 +323,5 @@ fn generate_tsconfig_text(opts &tsmod.CompilerOptions, current_dir string) strin
 
 	sb.write_string('  }\n')
 	sb.write_string('}\n')
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }

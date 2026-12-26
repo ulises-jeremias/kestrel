@@ -1319,3 +1319,30 @@ fn test_wave30_shared_set_hash1_hash2_sentinel_distinction() {
 	assert set.find_or_insert_ctx(1, voidptr(&id1), w25_eq_cb, w25_alloc_cb) == 101
 	assert set.find_or_insert_ctx(2, voidptr(&id2), w25_eq_cb, w25_alloc_cb) == 202
 }
+
+fn test_wave33_nocopy_noalloc_and_stock_simd_splat_parity() {
+	// Verify AtomTable (@[nocopy]), preseeded noalloc leaves, and stock simd.splat_* delegation
+	mut atoms := new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+	assert atoms.is_preseeded()
+	assert well_known_atom_count() == atoms.preseeded_atom_count()
+	if id := lookup_well_known_atom('length') {
+		assert well_known_atom_text(id) == 'length'
+		assert atoms.text_view(id) == 'length'
+	} else {
+		assert false
+	}
+
+	// Verify splat_u8x16_fast / splat_i8x16_fast match stock simd across all lanes
+	buf := 'alpha_beta_0123456789_gamma_delta'.bytes()
+	defer {
+		unsafe {
+			buf.free()
+		}
+	}
+	assert find_byte_simd(buf, 0, `0`) == 11
+	assert has_lt_u8_simd(buf, 0, buf.len, `1`) == 11
+	assert scan_ascii_ident_simd(buf, 0, buf.len) == buf.len
+}

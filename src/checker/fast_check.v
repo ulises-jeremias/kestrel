@@ -113,6 +113,15 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	return q
 }
 
+@[inline]
+fn is_heavy_generic_import(spec string) bool {
+	return spec == 'zod' || spec.starts_with('zod/') || spec == 'effect'
+		|| spec.starts_with('effect/') || spec.starts_with('@effect/')
+		|| spec.starts_with('@trpc/') || spec.starts_with('drizzle-orm')
+		|| spec.starts_with('@prisma/') || spec == 'valibot' || spec == 'arktype'
+		|| spec.starts_with('@tanstack/') || spec == 'yup'
+}
+
 @[direct_array_access]
 fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	n := env.files.len
@@ -124,6 +133,7 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	mut in_order := []int{len: n}
 	mut active_indices := []int{cap: n}
 	mut skipped := []bool{len: n}
+	mut is_heavy := []bool{len: n}
 	mut left := u64(0)
 	mut active_remaining := 0
 
@@ -144,9 +154,8 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 		}
 		active_remaining++
 		tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
-		w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
-		weights[i] = w
-		left += w
+		mut w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
+		mut has_heavy_imp := false
 
 		for imp_node in sf.imports {
 			mod_spec := if sf.kind(imp_node) == .string_literal {
@@ -156,6 +165,9 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
 			}
 			if mod_spec != '' {
+				if !sf.is_declaration_file && !has_heavy_imp && is_heavy_generic_import(mod_spec) {
+					has_heavy_imp = true
+				}
 				target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
 				t_idx := env.file_index(target_fid)
 				if t_idx >= 0 && t_idx != i && !skipped[t_idx] && t_idx !in imports[i] {
@@ -164,7 +176,29 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 				}
 			}
 		}
+		if !sf.is_declaration_file {
+			if has_heavy_imp {
+				is_heavy[i] = true
+				w += u64(16000)
+			} else if sf.file_name.ends_with('.test.ts') || sf.file_name.ends_with('.test.tsx')
+				|| sf.file_name.ends_with('.spec.ts') || sf.file_name.ends_with('.spec.tsx') {
+				w += u64(1200)
+			}
+		}
+		weights[i] = w
+		left += w
 		open_imports[i] = imports[i].len
+	}
+	for i in 0 .. n {
+		if is_heavy[i] {
+			for imp_idx in importers[i] {
+				if !is_heavy[imp_idx] && !skipped[imp_idx] && !env.files[imp_idx].is_declaration_file {
+					is_heavy[imp_idx] = true
+					weights[imp_idx] += u64(4000)
+					left += u64(4000)
+				}
+			}
+		}
 	}
 	unsafe {
 		for i in 0 .. n {
@@ -172,6 +206,7 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 		}
 		imports.free()
 		skipped.free()
+		is_heavy.free()
 	}
 
 	active_indices.sort_with_compare(fn [weights] (a &int, b &int) int {
@@ -830,7 +865,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		eprintln('  mappers:    cnt=${store.mappers.count()} pairs=${store.mapper_pairs.count()} allocMB=${f64(store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes()) / 1048576.0:.2f}')
 		eprintln('  side_slabs: mem_ids=${f64(store.members_ids.alloc_bytes()) / 1048576.0:.2f} plain=${f64(store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes()) / 1048576.0:.2f} lazy=${f64(store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes()) / 1048576.0:.2f} fn_sig=${f64(store.fn_types_by_sig.alloc_bytes()) / 1048576.0:.2f} tp_bits=${f64(store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()) / 1048576.0:.2f}')
 		eprintln('  ALL_SLABS_MB=${f64(slabs_bytes) / 1048576.0:.2f} prop_map_bufs_cnt=${store.prop_map_bufs.count()} alias_inst=${store.alias_insts.count()}')
-		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes()
+		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_pair_union_cache_bytes() + store.fast_pair_isect_cache_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes()
 		mut rel_bytes := u64(0)
 		for ri in 0 .. 5 {
 			rel_bytes += rels[ri].shared_map.alloc_bytes()

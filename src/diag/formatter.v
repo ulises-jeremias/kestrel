@@ -366,11 +366,7 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 pub fn format_diagnostic(d Diagnostic, text string, lm &LineMap, opts FormatOptions) string {
 	mut sb := strings.new_builder(if opts.pretty { 256 } else { 96 })
 	append_formatted_diagnostic(mut sb, d, text, lm, opts)
-	res := sb.str()
-	unsafe {
-		sb.free()
-	}
-	return res
+	return unsafe { sb.str_and_free() }
 }
 
 // format_diagnostics formats a slice of diagnostics into one combined output string.
@@ -393,11 +389,7 @@ pub fn format_diagnostics(diags []Diagnostic, get_text fn (string) string, get_l
 			append_formatted_diagnostic(mut sb, d, '', &empty_line_map, opts)
 		}
 	}
-	res := sb.str()
-	unsafe {
-		sb.free()
-	}
-	return res
+	return unsafe { sb.str_and_free() }
 }
 
 @[inline]

@@ -53,7 +53,7 @@ pub fn (mut rc RelationCache) free_l1() {
 	}
 }
 
-@[inline]
+@[inline; noalloc]
 fn rel_key(source mem.TypeId, target mem.TypeId) u64 {
 	return (u64(source) << 32) | u64(target)
 }
@@ -209,7 +209,7 @@ mut:
 	override_ty_1        mem.TypeId
 }
 
-@[inline]
+@[inline; noalloc]
 fn (s &RelationState) has_override_for(ty mem.TypeId) bool {
 	if s.override_count == 0 {
 		return false
@@ -217,7 +217,7 @@ fn (s &RelationState) has_override_for(ty mem.TypeId) bool {
 	return ty == s.override_src_0 || (s.override_count > 1 && ty == s.override_src_1)
 }
 
-@[inline]
+@[inline; noalloc]
 fn (s &RelationState) get_override_for(ty mem.TypeId, atom mem.AtomId) mem.TypeId {
 	if s.override_count == 0 {
 		return mem.nil_type_id
@@ -231,7 +231,7 @@ fn (s &RelationState) get_override_for(ty mem.TypeId, atom mem.AtomId) mem.TypeI
 	return mem.nil_type_id
 }
 
-@[inline]
+@[inline; noalloc]
 fn (mut s RelationState) push_override(src mem.TypeId, atom mem.AtomId, ty mem.TypeId) bool {
 	if s.override_count == 0 {
 		s.override_src_0 = src
@@ -250,7 +250,7 @@ fn (mut s RelationState) push_override(src mem.TypeId, atom mem.AtomId, ty mem.T
 	return false
 }
 
-@[inline]
+@[inline; noalloc]
 fn (mut s RelationState) pop_override() {
 	if s.override_count > 0 {
 		s.override_count--
@@ -3030,7 +3030,9 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	// generic interface/TypeReference (e.g. Effect Schema `Struct`/`Union`/`decodeTo`) when
 	// target is a small non-weak property-only shape (e.g. `{ readonly "~type.optionality": "optional" }`).
 	if isnil(sm) && (sd.object_flags & of_fresh_literal) == 0
-		&& (sd.flags & tf_object) != 0 && sd.kind in [.interface, .type_reference]
+		&& (sd.flags & tf_object) != 0
+		&& (sd.kind in [.interface, .type_reference]
+			|| (sd.kind == .object && (sd.object_flags & of_instantiated) != 0))
 		&& tm.props_len > 0 && tm.props_len <= 64
 		&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0 {
 		tm_lazy_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
@@ -3761,20 +3763,50 @@ fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, s
 			c.infer_types(mut s_ctx, t_ret0, s_ret0, false, 0)
 		}
 	}
-	mut inferred := c.get_inferred_types(mut s_ctx)
-	for i in 0 .. s_ctx.inferences.len {
-		info := s_ctx.inferences[i]
-		if info.has_constraint && info.constraint != mem.nil_type_id {
-			inst_con := c.instantiate_type_with_inferences(info.constraint, s_ctx)
-			if inst_con != mem.nil_type_id && !c.is_type_assignable_to(inferred[i], inst_con) {
-				inferred[i] = inst_con
+	mut mapper := nil_mapper_id
+	if s_tp.len <= 8 {
+		mut s_inf := [8]mem.TypeId{}
+		mut inf_v := ptr_view(unsafe { &s_inf[0] }, s_tp.len)
+		c.fill_inferred_types_into(mut s_ctx, mut inf_v)
+		mut adj := false
+		for i in 0 .. s_ctx.inferences.len {
+			info := s_ctx.inferences[i]
+			if info.has_constraint && info.constraint != mem.nil_type_id {
+				inst_con := c.instantiate_type_with_inferences(info.constraint, s_ctx)
+				if inst_con != mem.nil_type_id && !c.is_type_assignable_to(inf_v[i], inst_con) {
+					inf_v[i] = inst_con
+					adj = true
+				}
 			}
 		}
-	}
-	c.release_inference_context(mut s_ctx)
-	mapper := c.store.create_type_mapper(s_tp, inferred)
-	unsafe {
-		inferred.free()
+		mapper = if !adj && s_ctx.mapper != nil_mapper_id {
+			s_ctx.mapper
+		} else {
+			c.store.create_type_mapper(s_tp, inf_v)
+		}
+		c.release_inference_context(mut s_ctx)
+	} else {
+		mut inferred := c.get_inferred_types(mut s_ctx)
+		mut adj := false
+		for i in 0 .. s_ctx.inferences.len {
+			info := s_ctx.inferences[i]
+			if info.has_constraint && info.constraint != mem.nil_type_id {
+				inst_con := c.instantiate_type_with_inferences(info.constraint, s_ctx)
+				if inst_con != mem.nil_type_id && !c.is_type_assignable_to(inferred[i], inst_con) {
+					inferred[i] = inst_con
+					adj = true
+				}
+			}
+		}
+		mapper = if !adj && s_ctx.mapper != nil_mapper_id {
+			s_ctx.mapper
+		} else {
+			c.store.create_type_mapper(s_tp, inferred)
+		}
+		c.release_inference_context(mut s_ctx)
+		unsafe {
+			inferred.free()
+		}
 	}
 	return c.instantiate_signature(source_id, mapper)
 }

@@ -55,7 +55,7 @@ pub fn format_show_config(parsed &tsmod.ParsedCommandLine, current_dir string) s
 	}
 
 	sb.write_string('\n}\n')
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 struct JsonEntry {

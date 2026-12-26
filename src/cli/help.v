@@ -33,7 +33,7 @@ pub fn format_help_string(all bool, is_build bool, cat ?&diag.LocaleCatalog) str
 			sb.write_string('  ${flag:-26} ${decl.description}\n')
 		}
 		sb.write_string('\n')
-		return sb.str()
+		return unsafe { sb.str_and_free() }
 	}
 
 	sb.write_string('COMMON COMMANDS\n\n')
@@ -84,5 +84,5 @@ pub fn format_help_string(all bool, is_build bool, cat ?&diag.LocaleCatalog) str
 		}
 	}
 	sb.write_string('\nYou can learn about all of the compiler options at https://aka.ms/tsc\n')
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }

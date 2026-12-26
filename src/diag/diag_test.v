@@ -429,3 +429,32 @@ fn test_line_map_simd_parity_exhaustive() {
 	sparse[4097] = 0xa8
 	assert_line_map_matches_scalar(sparse)
 }
+
+fn test_wave33_str_and_free_formatter_and_noalloc_linemap() {
+	txt := 'const x: number = "a";\nconst y: string = 1;\n'
+	mut lm := new_line_map(txt)
+	defer {
+		lm.free()
+	}
+	l1, c1 := lm.line_and_utf8_column(23)
+	assert l1 == 1 && c1 == 0
+	assert lm.position_of_line_and_utf8_column(1, 6) == 29
+	l1_16, c1_16 := lm.line_and_utf16_column(txt, 29)
+	assert l1_16 == 1 && c1_16 == 6
+
+	d1 := new_diagnostic_by_code(1, 'a.ts', 6, 1, 2322, 'string', 'number')
+	d2 := new_diagnostic_by_code(1, 'a.ts', 29, 1, 2322, 'number', 'string')
+	s1 := format_diagnostic(d1, txt, &lm, FormatOptions{ pretty: false })
+	s2 := format_diagnostics([d1, d2], fn [txt] (p string) string {
+		return txt
+	}, fn [lm] (p string) &LineMap {
+		return unsafe { &lm }
+	}, FormatOptions{ pretty: true })
+	assert s1.contains('TS2322')
+	assert s2.contains('TS2322')
+	assert format_diagnostics([]Diagnostic{}, fn (p string) string {
+		return ''
+	}, fn (p string) &LineMap {
+		return &empty_line_map
+	}, FormatOptions{}) == ''
+}

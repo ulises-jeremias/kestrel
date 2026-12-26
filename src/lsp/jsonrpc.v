@@ -228,7 +228,7 @@ pub fn json_str(s string) string {
 		}
 	}
 	sb.write_u8(`"`)
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 pub fn json_bool(b bool) string {
@@ -252,12 +252,18 @@ pub fn json_obj(fields []JsonField) string {
 		if i > 0 {
 			sb.write_u8(`,`)
 		}
-		sb.write_string(json_str(f.key))
+		kstr := json_str(f.key)
+		sb.write_string(kstr)
+		if kstr.len > 0 {
+			unsafe {
+				kstr.free()
+			}
+		}
 		sb.write_u8(`:`)
 		sb.write_string(f.val)
 	}
 	sb.write_u8(`}`)
-	return sb.str()
+	return unsafe { sb.str_and_free() }
 }
 
 pub fn json_value_to_string(v tsmod.JsonValue) string {

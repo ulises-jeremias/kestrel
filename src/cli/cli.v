@@ -290,7 +290,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 			tsb.write_string(tl)
 			tsb.write_u8(`\n`)
 		}
-		io.write_out(tsb.str())
+		io.write_out(unsafe { tsb.str_and_free() })
 	}
 
 	print_diagnostics(diags, prog, cur_dir, fsys, eff_pretty, io)
@@ -312,7 +312,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 			sb.write_string(ef.file_name)
 			sb.write_u8(`\n`)
 		}
-		io.write_out(sb.str())
+		io.write_out(unsafe { sb.str_and_free() })
 	}
 
 	if (effective_opts.list_files.is_true() || effective_opts.list_files_only.is_true())
@@ -322,7 +322,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 			sb.write_string(sf.file_name)
 			sb.write_u8(`\n`)
 		}
-		io.write_out(sb.str())
+		io.write_out(unsafe { sb.str_and_free() })
 	}
 
 	if effective_opts.explain_files.is_true() && prog.file_origins.len > 0 {
@@ -336,7 +336,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 				sb.write_u8(`\n`)
 			}
 		}
-		io.write_out(sb.str())
+		io.write_out(unsafe { sb.str_and_free() })
 	}
 
 	if effective_opts.diagnostics.is_true() || effective_opts.extended_diagnostics.is_true() {
@@ -557,16 +557,28 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					lm_cache[d.file_name] = lm
 				}
 			}
-			sb.write_string(diag.format_diagnostic(d, txt, &lm, opts))
+			fdiag := diag.format_diagnostic(d, txt, &lm, opts)
+			sb.write_string(fdiag)
+			if fdiag.len > 0 {
+				unsafe {
+					fdiag.free()
+				}
+			}
 		} else {
 			empty_lm := diag.LineMap{
 				line_starts: [i32(0)]
 				is_ascii:    true
 			}
-			sb.write_string(diag.format_diagnostic(d, '', &empty_lm, opts))
+			fdiag := diag.format_diagnostic(d, '', &empty_lm, opts)
+			sb.write_string(fdiag)
+			if fdiag.len > 0 {
+				unsafe {
+					fdiag.free()
+				}
+			}
 		}
 	}
-	io.write_out(sb.str())
+	io.write_out(unsafe { sb.str_and_free() })
 }
 
 fn format_pretty_error_summary(diags []diag.Diagnostic, current_dir string, case_sensitive bool) string {

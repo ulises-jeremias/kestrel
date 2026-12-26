@@ -189,7 +189,7 @@ pub fn (mut lm LineMap) free() {
 }
 
 // line_of_position returns the 0-based line number for byte offset pos.
-@[direct_array_access]
+@[direct_array_access; noalloc]
 pub fn (lm &LineMap) line_of_position(pos int) int {
 	if lm.line_starts.len == 0 {
 		return 0
@@ -208,7 +208,7 @@ pub fn (lm &LineMap) line_of_position(pos int) int {
 }
 
 // line_and_utf8_column returns the 0-based `(line, utf8_col)` at byte offset `pos`.
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (lm &LineMap) line_and_utf8_column(pos int) (int, int) {
 	line := lm.line_of_position(pos)
 	col := pos - int(lm.line_starts[line])
@@ -216,7 +216,7 @@ pub fn (lm &LineMap) line_and_utf8_column(pos int) (int, int) {
 }
 
 // line_and_utf16_column returns the 0-based `(line, utf16_col)` at byte offset `pos`.
-@[direct_array_access]
+@[direct_array_access; noalloc]
 pub fn (lm &LineMap) line_and_utf16_column(text string, pos int) (int, int) {
 	clamped := if pos < 0 {
 		0
@@ -237,7 +237,7 @@ pub fn (lm &LineMap) line_and_utf16_column(text string, pos int) (int, int) {
 }
 
 // position_of_line_and_utf8_column maps 0-based `(line, utf8_col)` back to a byte offset.
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 pub fn (lm &LineMap) position_of_line_and_utf8_column(line int, col int) int {
 	if lm.line_starts.len == 0 {
 		return 0
