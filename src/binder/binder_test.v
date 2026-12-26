@@ -623,3 +623,26 @@ export {};
 	bf1.free()
 	sf1.free()
 }
+
+fn test_wave32_assignments_order_and_zero_module_export_alloc() {
+	src := '
+export const a = 1;
+export const b = 2;
+export { a as aAlias, b as bAlias };
+let x = 0;
+x = 1;
+x += 2;
+x++;
+'
+	mut sf, mut bf := parse_and_bind('w32_assign.ts', src, .ts)
+	assert bf.module_export_symbols.len == 0
+	assert bf.module_export_symbols.cap == 0
+	assert bf.assignments.len >= 4
+	for i in 1 .. bf.assignments.len {
+		assert bf.assignments[i].pos >= bf.assignments[i - 1].pos
+	}
+	bf.free_post_merge_tables()
+	bf.free_flows_after_check()
+	bf.free()
+	sf.free()
+}

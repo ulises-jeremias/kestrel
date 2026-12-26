@@ -411,16 +411,19 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		b.bind_deferred_expando_assignments()
 	}
 
-	if b.bound.symbol != mem.nil_symbol_id {
-		exports_tbl := b.bound.symbols.get(b.bound.symbol).exports
-		if exports_tbl != nil_symbol_table_id {
-			b.bound.module_export_symbols = b.bound.symbol_tables.values(exports_tbl)
-		}
-	}
 	b.bound.locals = b.bound.locals_of(sf.root)
 
 	if b.bound.assignments.len > 1 {
-		b.bound.assignments.sort(a.pos < b.pos)
+		mut is_sorted := true
+		for i := 1; i < b.bound.assignments.len; i++ {
+			if b.bound.assignments[i].pos < b.bound.assignments[i - 1].pos {
+				is_sorted = false
+				break
+			}
+		}
+		if !is_sorted {
+			b.bound.assignments.sort(a.pos < b.pos)
+		}
 	}
 	b.bound.symbol_count = u32(b.bound.symbols.count())
 	b.bound.flow_count = u32(b.bound.flows.count())
