@@ -10,6 +10,8 @@ import program
 import strings
 import time
 
+fn C.fwrite(ptr voidptr, size uint, nmemb uint, stream voidptr) uint
+
 pub struct CliIo {
 pub mut:
 	out_fn    fn (string) = default_stdout_write
@@ -19,7 +21,11 @@ pub mut:
 }
 
 fn default_stdout_write(s string) {
-	print(s)
+	if s.len > 0 {
+		unsafe {
+			C.fwrite(s.str, 1, uint(s.len), C.stdout)
+		}
+	}
 }
 
 fn default_stderr_write(s string) {
@@ -513,17 +519,15 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 	}
 	mut lm_cache := map[string]diag.LineMap{}
 	mut txt_cache := map[string]string{}
-	mut sb := strings.new_builder(diags.len * 96)
+	init_cap := if diags.len <= 256 { diags.len * 96 } else { 32768 }
+	mut sb := strings.new_builder(init_cap)
 	for i, d in diags {
 		if pretty && i > 0 {
 			sb.write_u8(`\n`)
 		}
 		if d.file_name != '' {
 			mut txt := ''
-			mut lm := diag.LineMap{
-				line_starts: [i32(0)]
-				is_ascii:    true
-			}
+			mut lm := diag.empty_line_map
 			mut found_sf := false
 			if !isnil(prog) {
 				if d.file_id != 0 {
@@ -543,8 +547,10 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					}
 				}
 			}
-			if !found_sf
-				|| (txt == '' && (pretty || lm.line_starts.len == 0 || d.start > 0 || d.related.len > 0)) {
+			needs_text := !found_sf
+				|| (txt == ''
+					&& (pretty || lm.line_starts.len == 0 || (!lm.is_ascii && d.start > 0)))
+			if needs_text {
 				if cached_txt := txt_cache[d.file_name] {
 					txt = cached_txt
 					lm = lm_cache[d.file_name]
@@ -557,28 +563,22 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					lm_cache[d.file_name] = lm
 				}
 			}
-			fdiag := diag.format_diagnostic(d, txt, &lm, opts)
-			sb.write_string(fdiag)
-			if fdiag.len > 0 {
-				unsafe {
-					fdiag.free()
-				}
-			}
+			diag.append_formatted_diagnostic(mut sb, d, txt, &lm, opts)
 		} else {
-			empty_lm := diag.LineMap{
-				line_starts: [i32(0)]
-				is_ascii:    true
-			}
-			fdiag := diag.format_diagnostic(d, '', &empty_lm, opts)
-			sb.write_string(fdiag)
-			if fdiag.len > 0 {
-				unsafe {
-					fdiag.free()
-				}
-			}
+			diag.append_formatted_diagnostic(mut sb, d, '', &diag.empty_line_map, opts)
+		}
+		if sb.len >= 32768 {
+			io.write_out(unsafe { sb.str_and_free() })
+			sb = strings.new_builder(32768)
 		}
 	}
-	io.write_out(unsafe { sb.str_and_free() })
+	if sb.len > 0 {
+		io.write_out(unsafe { sb.str_and_free() })
+	} else {
+		unsafe {
+			sb.free()
+		}
+	}
 }
 
 fn format_pretty_error_summary(diags []diag.Diagnostic, current_dir string, case_sensitive bool) string {
