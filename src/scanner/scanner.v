@@ -1477,8 +1477,8 @@ fn (mut s Scanner) scan_identifier_with_escape_from(start int, escape_pos int) a
 				}
 				if !valid {
 					if first_char {
-						s.err(1127, i, next_i - i)
-						s.state.pos = next_i
+						s.err(1127, i, 1)
+						s.state.pos = i + 1
 						s.state.token = .unknown
 						return .unknown
 					}

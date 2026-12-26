@@ -248,9 +248,9 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	has_sep := dir[dir.len - 1] == `/`
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
 	if m.slots.len == 0 {
-		m.rehash(256)
-		if m.text_arena.cap < 32768 {
-			mem.grow_unmanaged_array_raw(mut m.text_arena, 32768)
+		m.rehash(64)
+		if m.text_arena.cap < 4096 {
+			mem.grow_unmanaged_array_raw(mut m.text_arena, 4096)
 		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
