@@ -1184,9 +1184,10 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				return none
 			}
 			mut sbuf := [4096]u8{}
+			sptr := unsafe { &u8(sbuf) }
 			mut total := 0
 			for total < 4096 {
-				n := unsafe { C.read(fd, &sbuf[0] + total, 4096 - total) }
+				n := unsafe { C.read(fd, sptr + total, 4096 - total) }
 				if n < 0 {
 					if C.errno == C.EINTR {
 						continue
@@ -1200,14 +1201,14 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 					unsafe {
 						C.close(fd)
 					}
-					return decode_scratch_bytes_exact(unsafe { &u8(&sbuf[0]) }, total)
+					return decode_scratch_bytes_exact(sptr, total)
 				}
 				total += int(n)
 				if total < 4096 {
 					unsafe {
 						C.close(fd)
 					}
-					return decode_scratch_bytes_exact(unsafe { &u8(&sbuf[0]) }, total)
+					return decode_scratch_bytes_exact(sptr, total)
 				}
 			}
 			mut st := C.stat{}
@@ -1235,7 +1236,7 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				unsafe {
 					C.close(fd)
 				}
-				return decode_scratch_bytes_exact(unsafe { &u8(&sbuf[0]) }, total)
+				return decode_scratch_bytes_exact(sptr, total)
 			}
 			mut buf := unsafe { malloc_noscan(sz + 1) }
 			if isnil(buf) {
@@ -1245,7 +1246,7 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				return none
 			}
 			unsafe {
-				vmemcpy(buf, &sbuf[0], total)
+				vmemcpy(buf, sptr, total)
 			}
 			for total < sz {
 				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }

@@ -138,10 +138,11 @@ pub fn (f &OsFS) read_file(path string) ?string {
 			if fd < 0 {
 				return none
 			}
-			mut sbuf := [32768]u8{}
+			mut sbuf := [16384]u8{}
+			sptr := unsafe { &u8(sbuf) }
 			mut total := 0
-			for total < 32768 {
-				n := unsafe { C.read(fd, &sbuf[0] + total, 32768 - total) }
+			for total < 16384 {
+				n := unsafe { C.read(fd, sptr + total, 16384 - total) }
 				if n < 0 {
 					if C.errno == C.EINTR {
 						continue
@@ -155,14 +156,14 @@ pub fn (f &OsFS) read_file(path string) ?string {
 					unsafe {
 						C.close(fd)
 					}
-					return decode_os_scratch_bytes(unsafe { &u8(&sbuf[0]) }, total)
+					return decode_os_scratch_bytes(sptr, total)
 				}
 				total += int(n)
-				if total < 32768 {
+				if total < 16384 {
 					unsafe {
 						C.close(fd)
 					}
-					return decode_os_scratch_bytes(unsafe { &u8(&sbuf[0]) }, total)
+					return decode_os_scratch_bytes(sptr, total)
 				}
 			}
 			mut st := C.stat{}
@@ -183,7 +184,7 @@ pub fn (f &OsFS) read_file(path string) ?string {
 				unsafe {
 					C.close(fd)
 				}
-				return decode_os_scratch_bytes(unsafe { &u8(&sbuf[0]) }, total)
+				return decode_os_scratch_bytes(sptr, total)
 			}
 			mut buf := unsafe { malloc_noscan(sz + 1) }
 			if isnil(buf) {
@@ -193,7 +194,7 @@ pub fn (f &OsFS) read_file(path string) ?string {
 				return none
 			}
 			unsafe {
-				vmemcpy(buf, &sbuf[0], total)
+				vmemcpy(buf, sptr, total)
 			}
 			for total < sz {
 				n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
@@ -327,17 +328,20 @@ pub fn (mut f OsFS) remove(path string) ! {
 }
 
 @[direct_array_access]
-fn build_cpath_buf(mut buf [4096]u8, dir string, has_slash bool, bptr &u8) bool {
+fn build_cpath_buf(buf_ptr &u8, buf_cap int, dir string, has_slash bool, bptr &u8) bool {
+	mut buf := unsafe { buf_ptr }
 	mut n := 0
-	if dir.len + 2 >= buf.len {
+	if dir.len + 2 >= buf_cap {
 		return false
 	}
 	unsafe {
-		vmemcpy(&buf[0], dir.str, dir.len)
+		vmemcpy(buf, dir.str, dir.len)
 	}
 	n = dir.len
 	if !has_slash {
-		buf[n] = `/`
+		unsafe {
+			buf[n] = `/`
+		}
 		n++
 	}
 	mut j := 0
@@ -346,15 +350,95 @@ fn build_cpath_buf(mut buf [4096]u8, dir string, has_slash bool, bptr &u8) bool 
 		if c == 0 {
 			break
 		}
-		if n + 1 >= buf.len {
+		if n + 1 >= buf_cap {
 			return false
 		}
-		buf[n] = c
+		unsafe {
+			buf[n] = c
+		}
 		n++
 		j++
 	}
-	buf[n] = 0
+	unsafe {
+		buf[n] = 0
+	}
 	return true
+}
+
+@[noinline]
+fn append_accessible_special_entry(mut res AccessibleEntries, path string, has_slash bool, name string, d_type u8, bptr &u8) {
+	mut cbuf := [4096]u8{}
+	cptr := unsafe { &u8(cbuf) }
+	mut st := C.stat{}
+	mut lst := C.stat{}
+	if d_type == 10 {
+		// DT_LNK: symlink -> 1 stat call for target type (zero heap path alloc)
+		res.symlinks << name
+		if build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
+			cpath := unsafe { &char(cptr) }
+			if unsafe { C.stat(cpath, &st) } == 0 {
+				m := st.st_mode & os.s_ifmt
+				if m == os.s_ifdir {
+					res.directories << name
+				} else if m == os.s_ifreg {
+					res.files << name
+				}
+			}
+		} else {
+			full := if has_slash { path + name } else { path + '/' + name }
+			if fst := os.stat(full) {
+				ft := fst.get_filetype()
+				if ft == .directory {
+					res.directories << name
+				} else if ft == .regular {
+					res.files << name
+				}
+			}
+		}
+		return
+	}
+	// DT_UNKNOWN or other: 1 lstat (+ 1 stat only if symlink)
+	if build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
+		cpath := unsafe { &char(cptr) }
+		if unsafe { C.lstat(cpath, &lst) } == 0 {
+			lm := lst.st_mode & os.s_ifmt
+			if lm == os.s_iflnk {
+				res.symlinks << name
+				if unsafe { C.stat(cpath, &st) } == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
+						res.directories << name
+					} else if m == os.s_ifreg {
+						res.files << name
+					}
+				}
+			} else if lm == os.s_ifdir {
+				res.directories << name
+			} else if lm == os.s_ifreg {
+				res.files << name
+			}
+		}
+	} else {
+		full := if has_slash { path + name } else { path + '/' + name }
+		if flst := os.lstat(full) {
+			lft := flst.get_filetype()
+			if lft == .symbolic_link {
+				res.symlinks << name
+				if fst := os.stat(full) {
+					ft := fst.get_filetype()
+					if ft == .directory {
+						res.directories << name
+					} else if ft == .regular {
+						res.files << name
+					}
+				}
+			} else if lft == .directory {
+				res.directories << name
+			} else if lft == .regular {
+				res.files << name
+			}
+		}
+	}
 }
 
 @[direct_array_access]
@@ -370,11 +454,9 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 		}
 		has_slash := path[path.len - 1] == `/` || path[path.len - 1] == `\\`
 		mut dbuf := [8192]u8{}
-		mut cbuf := [4096]u8{}
-		mut st := C.stat{}
-		mut lst := C.stat{}
+		dptr := unsafe { &u8(dbuf) }
 		for {
-			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(&dbuf[0]), voidptr(i64(8192))) })
+			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(dptr), voidptr(i64(8192))) })
 			if nr == 0 {
 				break
 			}
@@ -391,7 +473,7 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 					break
 				}
 				d_type := dbuf[bpos + 18]
-				bptr := unsafe { &u8(&dbuf[bpos + 19]) }
+				bptr := unsafe { dptr + bpos + 19 }
 				max_nlen := reclen - 19
 				mut nlen := 0
 				for nlen < max_nlen && unsafe { bptr[nlen] } != 0 {
@@ -423,73 +505,9 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 						res.directories = []string{cap: 4}
 					}
 					res.directories << name
-				} else if d_type == 10 {
-					// DT_LNK: symlink -> 1 stat call for target type (zero heap path alloc)
-					res.symlinks << name
-					if build_cpath_buf(mut cbuf, path, has_slash, bptr) {
-						cpath := unsafe { &char(&cbuf[0]) }
-						if unsafe { C.stat(cpath, &st) } == 0 {
-							m := st.st_mode & os.s_ifmt
-							if m == os.s_ifdir {
-								res.directories << name
-							} else if m == os.s_ifreg {
-								res.files << name
-							}
-						}
-					} else {
-						full := if has_slash { path + name } else { path + '/' + name }
-						if fst := os.stat(full) {
-							ft := fst.get_filetype()
-							if ft == .directory {
-								res.directories << name
-							} else if ft == .regular {
-								res.files << name
-							}
-						}
-					}
 				} else {
-					// DT_UNKNOWN or other: 1 lstat (+ 1 stat only if symlink)
-					if build_cpath_buf(mut cbuf, path, has_slash, bptr) {
-						cpath := unsafe { &char(&cbuf[0]) }
-						if unsafe { C.lstat(cpath, &lst) } == 0 {
-							lm := lst.st_mode & os.s_ifmt
-							if lm == os.s_iflnk {
-								res.symlinks << name
-								if unsafe { C.stat(cpath, &st) } == 0 {
-									m := st.st_mode & os.s_ifmt
-									if m == os.s_ifdir {
-										res.directories << name
-									} else if m == os.s_ifreg {
-										res.files << name
-									}
-								}
-							} else if lm == os.s_ifdir {
-								res.directories << name
-							} else if lm == os.s_ifreg {
-								res.files << name
-							}
-						}
-					} else {
-						full := if has_slash { path + name } else { path + '/' + name }
-						if flst := os.lstat(full) {
-							lft := flst.get_filetype()
-							if lft == .symbolic_link {
-								res.symlinks << name
-								if fst := os.stat(full) {
-									ft := fst.get_filetype()
-									if ft == .directory {
-										res.directories << name
-									} else if ft == .regular {
-										res.files << name
-									}
-								}
-							} else if lft == .directory {
-								res.directories << name
-							} else if lft == .regular {
-								res.files << name
-							}
-						}
-					}
+					append_accessible_special_entry(mut res, path, has_slash, name, d_type,
+						bptr)
 				}
 			}
 		}

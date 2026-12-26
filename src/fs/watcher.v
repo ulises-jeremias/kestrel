@@ -209,8 +209,9 @@ pub fn (mut w FileWatcher) poll_events() []WatchEvent {
 	if w.mode == .inotify && w.inotify_fd >= 0 {
 		$if linux {
 			mut buf := [4096]u8{}
+			bptr := unsafe { &u8(buf) }
 			for {
-				n := int(C.read(w.inotify_fd, &buf[0], 4096))
+				n := int(C.read(w.inotify_fd, bptr, 4096))
 				if n <= 0 {
 					break
 				}
@@ -219,11 +220,11 @@ pub fn (mut w FileWatcher) poll_events() []WatchEvent {
 				for off + ev_sz <= n {
 					mut ev := C.inotify_event{}
 					unsafe {
-						C.memcpy(&ev, &buf[off], ev_sz)
+						C.memcpy(&ev, bptr + off, ev_sz)
 					}
 					mut name := ''
 					if ev.len > 0 && off + ev_sz + int(ev.len) <= n {
-						name_ptr := unsafe { &char(&buf[off + ev_sz]) }
+						name_ptr := unsafe { &char(bptr + off + ev_sz) }
 						name = unsafe { cstring_to_vstring(name_ptr) }
 					}
 					base := w.wd_to_path[ev.wd] or { '' }

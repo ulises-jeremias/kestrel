@@ -1593,3 +1593,22 @@ fn test_osfs_get_accessible_entries_large_getdents64_and_symlinks() {
 	assert missing_entries.files.len == 0
 	assert missing_entries.directories.len == 0
 }
+
+fn test_sharded_dir_cache_read_file_boundaries() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_vfs_w35_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	osfs := fs.new_os_fs()
+	cache := new_sharded_dir_cache(osfs)
+	for sz in [0, 4095, 4096, 4097, 20000] {
+		payload := 'z'.repeat(sz)
+		p := os.join_path(tmp, 'v_${sz}.ts')
+		os.write_file(p, payload) or { panic(err) }
+		got := cache.read_file(p) or { panic('cache.read_file failed for ${sz}') }
+		assert got.len == sz
+		assert got == payload
+	}
+	assert cache.read_file(tmp) == none
+}

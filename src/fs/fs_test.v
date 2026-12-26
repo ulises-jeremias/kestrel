@@ -241,3 +241,28 @@ fn test_os_fs_read_file_3syscall_boundaries() {
 	assert (os_fs.read_file(pbom) or { '' }) == over4k
 	assert (os_fs.read_file(putf16) or { '' }) == 'AB'
 }
+
+fn test_os_fs_read_file_16k_boundary_and_getdents64_symlinks() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_fs_w35_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mut os_fs := new_os_fs()
+	for sz in [16383, 16384, 16385, 40000] {
+		payload := 'x'.repeat(sz)
+		p := os.join_path(tmp, 'f_${sz}.ts')
+		os.write_file(p, payload) or { panic(err) }
+		got := os_fs.read_file(p) or { panic('read_file failed for ${sz}') }
+		assert got.len == sz
+		assert got == payload
+	}
+	sub := os.join_path(tmp, 'sub_dir')
+	os.mkdir_all(sub) or { panic(err) }
+	os.symlink(os.join_path(tmp, 'f_16384.ts'), os.join_path(tmp, 'link_file.ts')) or { panic(err) }
+	os.symlink(sub, os.join_path(tmp, 'link_dir')) or { panic(err) }
+	entries := os_fs.get_accessible_entries(tmp)
+	assert 'link_file.ts' in entries.files
+	assert 'link_dir' in entries.directories
+	assert entries.symlinks.len == 2
+}
