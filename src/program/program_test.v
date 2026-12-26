@@ -1925,3 +1925,69 @@ fn test_wave39_composite_no_check_drop_slabs_no_crash() {
 	diags := prog.check_and_emit(false)
 	assert diags.len == 0
 }
+
+fn test_wave40_scanner_invalid_unicode_escape_start_no_ts1134() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w40_scan_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	ts_path := fs.combine_paths(tmp, 'test.ts')
+	// \uE59F is not an identifier part: scanner emits TS1127 on '\' (len 1), leaves 'uE59F' as ident, no TS1134.
+	os.write_file(ts_path, 'var  _\\uD4A5\\u7204\\uC316\\uE59F  = 1;\n') or { panic(err) }
+	mut prog := create_program(ProgramOptions{
+		root_names:  [ts_path]
+		options:     tsmod.CompilerOptions{
+			target:         .es2015
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	diags := prog.check_and_emit(false)
+	mut codes := []u32{}
+	for d in diags {
+		codes << d.code
+		assert d.code != 1134
+	}
+	assert u32(1127) in codes
+}
+
+fn test_wave40_many_roots_parallel_validation_no_uaf() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w40_many_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mut roots := []string{cap: 530}
+	for i in 0 .. 529 {
+		p := fs.combine_paths(tmp, 'm_${i}.ts')
+		os.write_file(p, 'export const v${i} = ${i};\n') or { panic(err) }
+		roots << p
+	}
+	err_ts := fs.combine_paths(tmp, 'err_file.ts')
+	os.write_file(err_ts, 'export const bad: number = "oops";\n') or { panic(err) }
+	roots << err_ts
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  roots
+		options:     tsmod.CompilerOptions{
+			target:         .es2015
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	defer {
+		prog.free()
+	}
+	diags := prog.check_and_emit(false)
+	assert diags.len == 1
+	assert diags[0].code == 2322
+	assert diags[0].file_name == err_ts
+}

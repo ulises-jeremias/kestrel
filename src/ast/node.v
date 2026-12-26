@@ -89,18 +89,18 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		initial_words
 	}
 	cap_metas := if is_dts_hint {
-		m := initial_lists * 2
+		m := initial_lists + (initial_lists >> 2)
 		if m < 16 { 16 } else { m }
 	} else {
-		m := initial_lists * 2 + (initial_lists >> 1)
-		if m < 24 { 24 } else { m }
+		m := initial_lists + (initial_lists >> 1)
+		if m < 20 { 20 } else { m }
 	}
 	cap_nodes := if is_dts_hint {
-		n := initial_list_nodes * 2
+		n := initial_list_nodes + (initial_list_nodes >> 2)
 		if n < 24 { 24 } else { n }
 	} else {
-		n := initial_list_nodes * 2 + (initial_list_nodes >> 1)
-		if n < 32 { 32 } else { n }
+		n := initial_list_nodes + (initial_list_nodes >> 1)
+		if n < 24 { 24 } else { n }
 	}
 	raw_t := if is_dts_hint { cap_words / 160 } else { cap_words / 128 }
 	est_t := if initial_texts > raw_t { initial_texts } else { raw_t }

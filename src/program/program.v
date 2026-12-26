@@ -765,16 +765,66 @@ pub fn create_program(opts ProgramOptions) &Program {
 	explain := opts.explain_files
 	trace_res := prog.options.trace_resolution.is_true()
 	mut seen_pool := UnmanagedStrI32Map{}
-	seen_pool.reserve(opts.root_names.len * 10 + 1536)
+	seen_cap_hint := if opts.root_names.len > 512 {
+		opts.root_names.len * 2 + 1536
+	} else {
+		opts.root_names.len * 10 + 1536
+	}
+	seen_pool.reserve(seen_cap_hint)
 	mut initial_queue := []PendingFileJob{cap: opts.root_names.len + 128}
 
 	// 1. Validate & queue root files
 	allow_js := prog.options.get_allow_js()
 	resolve_json := prog.options.resolve_json_module.is_true()
+	mut pre_root_abs := []string{}
+	mut pre_root_exists := []bool{}
+	if is_os_fs && !prog.options.single_threaded.is_true() && opts.root_names.len >= 512 {
+		rn := opts.root_names.len
+		pre_root_abs = []string{len: rn}
+		pre_root_exists = []bool{len: rn}
+		rw_cpus := runtime.nr_cpus()
+		rw := if rw_cpus > 8 {
+			8
+		} else if rw_cpus > 1 {
+			rw_cpus
+		} else {
+			1
+		}
+		if rw > 1 {
+			chunk := (rn + rw - 1) / rw
+			mut rthreads := []thread{cap: rw}
+			for wi in 0 .. rw {
+				s_i := wi * chunk
+				if s_i >= rn {
+					break
+				}
+				e_i := if s_i + chunk < rn { s_i + chunk } else { rn }
+				rthreads << spawn fn (roots []string, s_i int, e_i int, cur_dir string, eff_fs fs.VFS, mut out_abs []string, mut out_ex []bool) {
+					for i in s_i .. e_i {
+						raw_root := roots[i]
+						abs := if raw_root.len > 0 && raw_root[0] == `/`
+							&& !needs_path_norm(raw_root) {
+							raw_root
+						} else {
+							fs.get_normalized_absolute_path(raw_root, cur_dir)
+						}
+						out_abs[i] = abs
+						out_ex[i] = eff_fs.file_exists(abs)
+					}
+				}(opts.root_names, s_i, e_i, cur_dir, eff_fs, mut pre_root_abs, mut
+					pre_root_exists)
+			}
+			for th in rthreads {
+				th.wait()
+			}
+		}
+	}
 	for idx, raw_root in opts.root_names {
 		from_tsconfig_files := opts.literal_file_names_len >= 0
 			&& idx < opts.literal_file_names_len
-		abs := if raw_root.len > 0 && raw_root[0] == `/` && !needs_path_norm(raw_root) {
+		abs := if pre_root_abs.len == opts.root_names.len && pre_root_abs[idx] != '' {
+			pre_root_abs[idx]
+		} else if raw_root.len > 0 && raw_root[0] == `/` && !needs_path_norm(raw_root) {
 			raw_root
 		} else {
 			fs.get_normalized_absolute_path(raw_root, cur_dir)
@@ -782,7 +832,14 @@ pub fn create_program(opts ProgramOptions) &Program {
 		display_path := if from_tsconfig_files { abs } else { raw_root }
 		reason_code := if from_tsconfig_files { u32(1409) } else { u32(1427) }
 		canon := if case_sensitive { abs } else { fs.get_canonical_file_name(abs, case_sensitive) }
-		exists := eff_fs.file_exists(abs)
+		exists := if pre_root_exists.len == opts.root_names.len {
+			pre_root_exists[idx]
+		} else {
+			eff_fs.file_exists(abs)
+		}
+		if pre_root_abs.len == opts.root_names.len {
+			pre_root_abs[idx] = ''
+		}
 		if !exists {
 			is_dir := eff_fs.directory_exists(abs)
 			if is_dir && (fs.has_ts_file_extension(abs) || fs.has_js_file_extension(abs)) {
@@ -1342,6 +1399,36 @@ pub fn create_program(opts ProgramOptions) &Program {
 		prog.validate_composite_file_list(&incoming_by_dst)
 		unsafe {
 			incoming_by_dst.free()
+		}
+	}
+	if pre_root_abs.cap > 0 {
+		unsafe {
+			C.memset(pre_root_abs.data, 0, uint(pre_root_abs.len) * sizeof(string))
+			pre_root_abs.free()
+			pre_root_abs = []string{}
+		}
+	}
+	if pre_root_exists.cap > 0 {
+		unsafe {
+			pre_root_exists.free()
+			pre_root_exists = []bool{}
+		}
+	}
+	if prog.options.no_check.is_true() && prog.options.no_emit.is_true() && !is_inc
+		&& isnil(opts.file_cache) {
+		unsafe {
+			if prog.file_by_path.len > 0 {
+				prog.file_by_path.free()
+				prog.file_by_path = map[string]int{}
+			}
+			if prog.root_file_ids.len > 0 {
+				prog.root_file_ids.free()
+				prog.root_file_ids = map[u32]bool{}
+			}
+			if prog.file_implied_formats.len > 0 {
+				prog.file_implied_formats.free()
+				prog.file_implied_formats = map[u32]tsmod.ResolutionMode{}
+			}
 		}
 	}
 	t_end := time.sys_mono_now()
