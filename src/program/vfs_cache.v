@@ -655,6 +655,7 @@ mut:
 struct VfsCacheShard {
 mut:
 	mu           sync.RwMutex
+	scan_mu      sync.Mutex
 	kind_        UnmanagedStrU8Map
 	dirs_scanned UnmanagedStrU8Map
 	extra        &VfsExtraMaps = unsafe { nil }
@@ -917,6 +918,11 @@ fn (c &ShardedDirCache) probe_os_kind(path string) u8 {
 }
 
 fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) {
+	if nread <= 0 {
+		return
+	}
+	est := (nread / 28) + 2
+	sh.kind_.reserve_additional(est, dir.len + 24)
 	mut bpos := 0
 	for bpos + 19 <= nread {
 		reclen := unsafe { int(u16(buf[bpos + 16]) | (u16(buf[bpos + 17]) << 8)) }
@@ -1068,10 +1074,33 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 
 @[noinline]
 fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, parent_h u64, full_h u64, want_dir bool) (bool, bool) {
-	mut overflow := []u8{}
-	head_ptr, n1, scan_status, owns_head := read_os_dir_raw_linux(parent, mut overflow)
-	self.shards[si].mu.lock()
+	self.shards[si].scan_mu.lock()
+	self.shards[si].mu.rlock()
 	mut prev := self.shards[si].kind_.get_with_hash(norm, full_h)
+	if prev == 0 {
+		ds_chk := self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
+		if ds_chk == 1 || ds_chk == 2 {
+			self.shards[si].mu.runlock()
+			self.shards[si].scan_mu.unlock()
+			return true, false
+		}
+	} else if prev != vfs_kind_symlink {
+		self.shards[si].mu.runlock()
+		self.shards[si].scan_mu.unlock()
+		return true, if want_dir { prev == vfs_kind_dir } else { prev == vfs_kind_file }
+	}
+	self.shards[si].mu.runlock()
+
+	mut overflow := []u8{}
+	mut head_ptr := unsafe { &u8(nil) }
+	mut n1 := 0
+	mut scan_status := u8(0)
+	mut owns_head := false
+	if prev == 0 {
+		head_ptr, n1, scan_status, owns_head = read_os_dir_raw_linux(parent, mut overflow)
+	}
+	self.shards[si].mu.lock()
+	prev = self.shards[si].kind_.get_with_hash(norm, full_h)
 	if prev == 0 {
 		ds2 := self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
 		if ds2 == 0 {
@@ -1087,6 +1116,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 				prev = self.shards[si].kind_.get_with_hash(norm, full_h)
 				if prev == 0 {
 					self.shards[si].mu.unlock()
+					self.shards[si].scan_mu.unlock()
 					if owns_head && !isnil(head_ptr) {
 						unsafe {
 							mem.free_noscan(head_ptr)
@@ -1102,6 +1132,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			} else if scan_status == 2 {
 				self.shards[si].dirs_scanned.set(parent, 2)
 				self.shards[si].mu.unlock()
+				self.shards[si].scan_mu.unlock()
 				if owns_head && !isnil(head_ptr) {
 					unsafe {
 						mem.free_noscan(head_ptr)
@@ -1116,6 +1147,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 			}
 		} else {
 			self.shards[si].mu.unlock()
+			self.shards[si].scan_mu.unlock()
 			if owns_head && !isnil(head_ptr) {
 				unsafe {
 					mem.free_noscan(head_ptr)
@@ -1143,13 +1175,16 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 		probed := self.probe_os_kind(norm)
 		self.shards[si].kind_.set(norm, probed)
 		self.shards[si].mu.unlock()
+		self.shards[si].scan_mu.unlock()
 		return true, if want_dir { probed == vfs_kind_dir } else { probed == vfs_kind_file }
 	}
 	if prev != 0 {
 		self.shards[si].mu.unlock()
+		self.shards[si].scan_mu.unlock()
 		return true, if want_dir { prev == vfs_kind_dir } else { prev == vfs_kind_file }
 	}
 	self.shards[si].mu.unlock()
+	self.shards[si].scan_mu.unlock()
 	return false, false
 }
 
@@ -1377,6 +1412,22 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	}
 	c.shards[si].mu.runlock()
 
+	c.shards[si].scan_mu.lock()
+	c.shards[si].mu.rlock()
+	if c.shards[si].dirs_scanned.get(norm) == 2 {
+		c.shards[si].mu.runlock()
+		c.shards[si].scan_mu.unlock()
+		return fs.AccessibleEntries{}
+	}
+	if !isnil(c.shards[si].extra) {
+		if v := c.shards[si].extra.entries_[norm] {
+			c.shards[si].mu.runlock()
+			c.shards[si].scan_mu.unlock()
+			return v
+		}
+	}
+	c.shards[si].mu.runlock()
+
 	res := c.base.get_accessible_entries(path)
 	is_missing_dir := res.files.len == 0 && res.directories.len == 0 && res.symlinks.len == 0
 		&& c.is_os_fs && c.probe_os_kind(norm) != vfs_kind_dir
@@ -1408,6 +1459,7 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 		}
 	}
 	c.shards[si].mu.unlock()
+	c.shards[si].scan_mu.unlock()
 	return res
 }
 

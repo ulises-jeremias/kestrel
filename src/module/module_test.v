@@ -1758,3 +1758,38 @@ fn test_wave46_parallel_read_directory_equivalence() {
 	assert par_res.len == 80
 	assert par_res == seq_res
 }
+
+fn test_wave47_resolver_shard_slices_local_and_nonlocal_clear_cycles() {
+	mut ov := make_test_vfs('/w47sh')
+	ov.set_overlay('/w47sh/app/a.ts', 'export const a = 1;', 1)
+	ov.set_overlay('/w47sh/app/b.ts', 'export const b = 2;', 1)
+
+	// 1. Local FS path (use_local_fs_cache = true -> dir_listing_shards initialized)
+	mut r_local := new_module_resolver(ov, '/w47sh/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+	assert r_local.use_local_fs_cache
+	assert r_local.dir_listing_shards.len == dir_listing_shards
+	r1, _ := r_local.resolve_module_name('./b', '/w47sh/app/a.ts', .esnext, none)
+	assert r1.resolved_file_name == '/w47sh/app/b.ts'
+	r_local.clear_caches()
+	r2, _ := r_local.resolve_module_name('./b', '/w47sh/app/a.ts', .esnext, none)
+	assert r2.resolved_file_name == '/w47sh/app/b.ts'
+	r_local.clear_caches()
+
+	// 2. Non-local VFS wrapper (DirCache -> use_local_fs_cache = false -> skips dir_listing_shards)
+	dc := fs.new_dir_cache(ov)
+	mut r_nonlocal := new_module_resolver(dc, '/w47sh/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+	assert !r_nonlocal.use_local_fs_cache
+	assert r_nonlocal.dir_listing_shards.len == 0
+	r3, _ := r_nonlocal.resolve_module_name('./b', '/w47sh/app/a.ts', .esnext, none)
+	assert r3.resolved_file_name == '/w47sh/app/b.ts'
+	r_nonlocal.clear_caches()
+	r4, _ := r_nonlocal.resolve_module_name('./b', '/w47sh/app/a.ts', .esnext, none)
+	assert r4.resolved_file_name == '/w47sh/app/b.ts'
+	r_nonlocal.clear_caches()
+}

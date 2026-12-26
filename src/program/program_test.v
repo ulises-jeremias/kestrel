@@ -8,6 +8,7 @@ import mem
 import module as tsmod
 import os
 import parser
+import sync
 
 fn make_temp_dir(name string) string {
 	dir := os.join_path(os.temp_dir(), 'kestrel_prog_test_${name}_${os.getpid()}')
@@ -2276,4 +2277,70 @@ fn test_wave46_sharded_dir_cache_read_file_negative_cache_and_parallel_glob() {
 	seq := tsmod.read_directory(sc, tmp, tmp, ['.ts'], []string{}, ['pkg/**/*'], 100000)
 	assert par.len == 40
 	assert par == seq
+}
+
+fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w47_io_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	many_dir := os.join_path(tmp, 'many')
+	os.mkdir_all(many_dir) or { panic(err) }
+	for i in 0 .. 120 {
+		os.write_file(os.join_path(many_dir, 'f_${i:03d}.d.ts'), 'export declare const v${i}: number;\n') or {
+			panic(err)
+		}
+	}
+
+	mut sc := new_sharded_dir_cache(fs.new_os_fs_with_case(true))
+	defer {
+		sc.free()
+	}
+	mut wg := sync.new_waitgroup()
+	wg.add(8)
+	for wi in 0 .. 8 {
+		spawn fn (mut cache ShardedDirCache, dir string, seed int, mut w sync.WaitGroup) {
+			defer {
+				w.done()
+			}
+			for j in 0 .. 120 {
+				idx := (j + seed * 13) % 120
+				fp := os.join_path(dir, 'f_${idx:03d}.d.ts')
+				assert cache.file_exists(fp)
+				assert !cache.file_exists(os.join_path(dir, 'missing_${idx}.ts'))
+			}
+			ent := cache.get_accessible_entries(dir)
+			assert ent.files.len == 120
+		}(mut sc, many_dir, wi, mut wg)
+	}
+	wg.wait()
+
+	// Exercise read_os_source_fast_buf_ex across 64KB..131072 and >131072 fallback paths
+	scratch := unsafe { &u8(mem.alloc_noscan_raw(131073)) }
+	defer {
+		unsafe {
+			mem.free_noscan(scratch)
+		}
+	}
+	mid_path := os.join_path(tmp, 'mid_90kb.ts')
+	mid_body := 'export const s = "' + 'a'.repeat(90000) + '";\n'
+	os.write_file(mid_path, mid_body) or { panic(err) }
+	st_mid, txt_mid, b_mid := read_os_source_fast_buf_ex(mid_path, scratch, 131072, true)
+	assert st_mid == 1
+	assert b_mid
+	assert txt_mid == mid_body
+
+	big_path := os.join_path(tmp, 'big_140kb.ts')
+	big_body := '\xEF\xBB\xBFexport const b = "' + 'z'.repeat(145000) + '";\n'
+	os.write_file(big_path, big_body) or { panic(err) }
+	st_big, txt_big, b_big := read_os_source_fast_buf_ex(big_path, scratch, 131072, true)
+	assert st_big == 1
+	assert !b_big
+	assert txt_big == big_body[3..]
+	$if !gcboehm ? {
+		unsafe {
+			txt_big.free()
+		}
+	}
 }
