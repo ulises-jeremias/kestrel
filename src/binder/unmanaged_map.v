@@ -30,7 +30,7 @@ fn alloc_zeroed_u32_slots(cap int) &UnmanagedSlotU32 {
 				p[i] = 0
 			}
 		}
-		return unsafe { &UnmanagedSlotU32(raw) }
+		return &UnmanagedSlotU32(raw)
 	}
 	return mem.alloc_noscan_array[UnmanagedSlotU32](cap)
 }
@@ -62,7 +62,7 @@ fn um_hash_u32(x u32) u32 {
 
 fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 	old := m.slots
-	old_cap := if old != unsafe { nil } { int(m.mask) + 1 } else { 0 }
+	old_cap := if !isnil(old) { int(m.mask) + 1 } else { 0 }
 	m.slots = alloc_zeroed_u32_slots(new_cap)
 	m.mask = u32(new_cap - 1)
 	m.grow = u32((new_cap * 3) >> 2)
@@ -85,7 +85,7 @@ fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 			m.len++
 		}
 	}
-	if old != unsafe { nil } {
+	if !isnil(old) {
 		mem.free_noscan(old)
 	}
 }
@@ -95,7 +95,7 @@ pub fn (m &UnmanagedMapU32) get_or_zero(key u32) u32 {
 	if _unlikely_(key == 0) {
 		return if m.has_zero { m.zero_val } else { u32(0) }
 	}
-	if _unlikely_(m.slots == unsafe { nil }) {
+	if _unlikely_(isnil(m.slots)) {
 		return 0
 	}
 	mut idx := um_hash_u32(key) & m.mask
@@ -120,7 +120,7 @@ pub fn (m &UnmanagedMapU32) get(key u32) ?u32 {
 		}
 		return none
 	}
-	if m.slots == unsafe { nil } {
+	if isnil(m.slots) {
 		return none
 	}
 	mut idx := um_hash_u32(key) & m.mask
@@ -147,7 +147,7 @@ pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
 		m.zero_val = val
 		return
 	}
-	if m.slots == unsafe { nil } {
+	if isnil(m.slots) {
 		m.rehash(8)
 	} else if m.len >= m.grow {
 		m.rehash((int(m.mask) + 1) * 2)
@@ -184,7 +184,7 @@ pub fn (mut m UnmanagedMapU32) set_returning_inserted(key u32, val u32) bool {
 		m.zero_val = val
 		return inserted
 	}
-	if m.slots == unsafe { nil } {
+	if isnil(m.slots) {
 		m.rehash(8)
 	} else if m.len >= m.grow {
 		m.rehash((int(m.mask) + 1) * 2)
@@ -222,7 +222,7 @@ pub fn (mut m UnmanagedMapU32) set_if_absent(key u32, val u32) bool {
 		m.len++
 		return true
 	}
-	if m.slots == unsafe { nil } {
+	if isnil(m.slots) {
 		m.rehash(8)
 	} else if m.len >= m.grow {
 		m.rehash((int(m.mask) + 1) * 2)
@@ -253,7 +253,7 @@ pub fn (mut m UnmanagedMapU32) clear_val(key u32) {
 		m.zero_val = 0
 		return
 	}
-	if _unlikely_(m.slots == unsafe { nil }) {
+	if _unlikely_(isnil(m.slots)) {
 		return
 	}
 	mut idx := um_hash_u32(key) & m.mask
@@ -277,7 +277,7 @@ pub fn (m &UnmanagedMapU32) count() int {
 	return int(m.len)
 }
 
-@[inline]
+@[inline; noalloc]
 pub fn (m &UnmanagedMapU32) alloc_bytes() u64 {
 	if isnil(m.slots) {
 		return 0
@@ -286,7 +286,7 @@ pub fn (m &UnmanagedMapU32) alloc_bytes() u64 {
 }
 
 pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
-	if m.slots == unsafe { nil } {
+	if isnil(m.slots) {
 		return
 	}
 	cur_cap := int(m.mask) + 1
@@ -315,7 +315,7 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
 // shrink_to_fit_readonly compacts an open-addressing map that will no longer be mutated
 // (e.g. post-bind BoundFile tables), freeing empty tables and allowing up to ~81% load.
 pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
-	if m.slots == unsafe { nil } {
+	if isnil(m.slots) {
 		return
 	}
 	if m.len == 0 || (m.len == 1 && m.has_zero) {
@@ -343,7 +343,7 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
 
 @[inline]
 pub fn (mut m UnmanagedMapU32) free() {
-	if m.slots != unsafe { nil } {
+	if !isnil(m.slots) {
 		mem.free_noscan(m.slots)
 		m.slots = unsafe { nil }
 	}

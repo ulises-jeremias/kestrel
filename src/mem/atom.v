@@ -9,7 +9,7 @@ const atom_shard_bits = 6
 const atom_shard_count = 1 << atom_shard_bits
 const atom_shard_mask = u32(atom_shard_count - 1)
 const atom_chunk_size = 65536
-const atom_meta_segs = 26
+const atom_meta_segs = 20
 const atom_max_chunks = 28
 const atom_max_slot_gens = 30
 const atom_preseed_base_local = u32(5) // local_idx >= 5 => AtomId >= 320 (> 256)
@@ -294,24 +294,29 @@ mut:
 	grow  int
 }
 
+struct AtomShardCold {
+mut:
+	chunks           [atom_max_chunks]&u8
+	slot_tables      [atom_max_slot_gens]&AtomSlotTable
+	slot_gen         int
+	chunk_count      int
+	active_chunk_cap int
+	chunk_used       int
+	meta_len         int
+	count            int
+	base_local_idx   u32
+}
+
 @[aligned: 64]
 struct AtomShard {
 mut:
 	// Cache line 0: hottest lock-free read fields (published_meta_len, cur_slot_table, meta_segs[0..5])
 	published_meta_len u64
 	cur_slot_table     u64 // atomic pointer (&AtomSlotTable)
-	meta_segs          [26]&AtomMeta
-	chunks             [28]&u8
-	slot_tables        [30]&AtomSlotTable
-	slot_gen           int
-	mu                 sync.Mutex
-	chunk_count        int
-	active_chunk_cap   int
-	chunk_used         int
-	meta_len           int
-	count              int
+	meta_segs          [atom_meta_segs]&AtomMeta
 	published_count    u64
-	base_local_idx     u32
+	cold               &AtomShardCold = unsafe { nil }
+	mu                 sync.Mutex
 }
 
 // AtomTable is a 64-shard concurrent string interner storing flat unmanaged C-heap
@@ -350,17 +355,22 @@ pub fn (t &AtomTable) allocated_bytes() u64 {
 	mut total := u64(0)
 	for si in 0 .. atom_shard_count {
 		sh := unsafe { &t.shards[si] }
-		for ci in 0 .. sh.chunk_count {
-			if ci + 1 == sh.chunk_count {
-				total += u64(sh.active_chunk_cap)
+		if isnil(sh.cold) {
+			continue
+		}
+		c := sh.cold
+		total += u64(sizeof(AtomShardCold))
+		for ci in 0 .. c.chunk_count {
+			if ci + 1 == c.chunk_count {
+				total += u64(c.active_chunk_cap)
 			} else {
 				total += u64(atom_chunk_size)
 			}
 		}
-		seg_count := (sh.meta_len + 1023) >> 10
+		seg_count := (c.meta_len + 1023) >> 10
 		total += u64(seg_count) * u64(1024) * u64(sizeof(AtomMeta))
-		for gi in 0 .. sh.slot_gen + 1 {
-			st := sh.slot_tables[gi]
+		for gi in 0 .. c.slot_gen + 1 {
+			st := c.slot_tables[gi]
 			if !isnil(st) {
 				total += u64(sizeof(AtomSlotTable)) + u64(st.cap) * u64(sizeof(u64))
 			}
@@ -422,43 +432,58 @@ fn meta_seg_coords(local_idx u32) (int, int) {
 }
 
 fn new_atom_slot_table(cap int) &AtomSlotTable {
-	slots := alloc_noscan_array[u64](cap)
-	mut tbl := alloc_noscan_item[AtomSlotTable]()
-	tbl.slots = slots
+	hdr_bytes := uint((int(sizeof(AtomSlotTable)) + 31) & ~31)
+	total_bytes := hdr_bytes + uint(cap) * uint(sizeof(u64))
+	raw := alloc_noscan_raw(total_bytes)
+	unsafe {
+		C.memset(raw, 0, total_bytes)
+	}
+	mut tbl := unsafe { &AtomSlotTable(raw) }
+	tbl.slots = unsafe { &u64(&u8(raw) + hdr_bytes) }
 	tbl.mask = u32(cap - 1)
 	tbl.cap = cap
 	tbl.grow = (cap * 5) >> 3
 	return tbl
 }
 
+@[inline]
+fn (mut s AtomShard) ensure_cold() &AtomShardCold {
+	if _unlikely_(isnil(s.cold)) {
+		s.cold = alloc_noscan_item[AtomShardCold]()
+	}
+	return s.cold
+}
+
 fn (mut s AtomShard) ensure_slot_table(base_local u32) &AtomSlotTable {
-	if s.slot_tables[0] == unsafe { nil } {
+	mut c := s.ensure_cold()
+	if isnil(c.slot_tables[0]) {
 		tbl := new_atom_slot_table(64)
-		s.slot_tables[0] = tbl
-		s.slot_gen = 0
-		if s.base_local_idx == 0 {
-			s.base_local_idx = base_local
-			s.meta_len = int(base_local)
+		c.slot_tables[0] = tbl
+		c.slot_gen = 0
+		if c.base_local_idx == 0 {
+			c.base_local_idx = base_local
+			c.meta_len = int(base_local)
 		}
 		stdatomic.store_u64(&s.cur_slot_table, u64(voidptr(tbl)))
 		return tbl
 	}
-	return s.slot_tables[s.slot_gen]
+	return c.slot_tables[c.slot_gen]
 }
 
 fn (mut s AtomShard) ensure_meta_lazy(base_local u32) {
 	s.ensure_slot_table(base_local)
-	if s.meta_segs[0] == unsafe { nil } {
+	mut c := s.cold
+	if isnil(s.meta_segs[0]) {
 		s.meta_segs[0] = alloc_noscan_array[AtomMeta](64)
-		if s.base_local_idx == 0 {
-			s.base_local_idx = base_local
+		if c.base_local_idx == 0 {
+			c.base_local_idx = base_local
 		}
-		if s.meta_len < int(s.base_local_idx) {
-			s.meta_len = int(s.base_local_idx)
+		if c.meta_len < int(c.base_local_idx) {
+			c.meta_len = int(c.base_local_idx)
 		}
-		s.chunk_count = 0
-		s.active_chunk_cap = 0
-		stdatomic.store_u64(&s.published_meta_len, u64(s.meta_len))
+		c.chunk_count = 0
+		c.active_chunk_cap = 0
+		stdatomic.store_u64(&s.published_meta_len, u64(c.meta_len))
 	}
 }
 
@@ -502,29 +527,38 @@ pub fn hash_ptr_32(ptr &u8, n int) u32 {
 				a = (u64(ptr[0]) << 16) | (u64(ptr[n >> 1]) << 8) | u64(ptr[n - 1])
 			}
 		}
+	} else if n <= 32 {
+		mut w0 := u64(0)
+		mut w1 := u64(0)
+		unsafe {
+			C.memcpy(&w0, ptr, 8)
+			C.memcpy(&w1, ptr + 8, 8)
+			C.memcpy(&a, ptr + n - 16, 8)
+			C.memcpy(&b, ptr + n - 8, 8)
+		}
+		hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
+		h = lo0 ^ hi0
 	} else {
 		mut at := 0
-		if n > 32 {
-			mut h1 := k2 ^ u64(n)
-			for at + 32 < n {
-				mut w0 := u64(0)
-				mut w1 := u64(0)
-				mut w2 := u64(0)
-				mut w3 := u64(0)
-				unsafe {
-					C.memcpy(&w0, ptr + at, 8)
-					C.memcpy(&w1, ptr + at + 8, 8)
-					C.memcpy(&w2, ptr + at + 16, 8)
-					C.memcpy(&w3, ptr + at + 24, 8)
-				}
-				hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
-				hi1, lo1 := bits.mul_64(w2 ^ h1, w3 ^ k1)
-				h = lo0 ^ hi0
-				h1 = lo1 ^ hi1
-				at += 32
+		mut h1 := k2 ^ u64(n)
+		for at + 32 < n {
+			mut w0 := u64(0)
+			mut w1 := u64(0)
+			mut w2 := u64(0)
+			mut w3 := u64(0)
+			unsafe {
+				C.memcpy(&w0, ptr + at, 8)
+				C.memcpy(&w1, ptr + at + 8, 8)
+				C.memcpy(&w2, ptr + at + 16, 8)
+				C.memcpy(&w3, ptr + at + 24, 8)
 			}
-			h ^= h1
+			hi0, lo0 := bits.mul_64(w0 ^ h, w1 ^ k2)
+			hi1, lo1 := bits.mul_64(w2 ^ h1, w3 ^ k1)
+			h = lo0 ^ hi0
+			h1 = lo1 ^ hi1
+			at += 32
 		}
+		h ^= h1
 		for at + 16 < n {
 			mut w0 := u64(0)
 			mut w1 := u64(0)
@@ -602,9 +636,10 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, preseeded_count u32, pt
 }
 
 fn (mut s AtomShard) rehash() {
-	old_tbl := s.slot_tables[s.slot_gen]
+	mut c := s.cold
+	old_tbl := c.slot_tables[c.slot_gen]
 	new_cap := old_tbl.cap * 2
-	next_gen := s.slot_gen + 1
+	next_gen := c.slot_gen + 1
 	if next_gen >= atom_max_slot_gens {
 		panic('AtomShard exceeded maximum slot table generation count')
 	}
@@ -622,8 +657,8 @@ fn (mut s AtomShard) rehash() {
 			}
 		}
 	}
-	s.slot_tables[next_gen] = new_tbl
-	s.slot_gen = next_gen
+	c.slot_tables[next_gen] = new_tbl
+	c.slot_gen = next_gen
 	// Release-publish new slot table only after all existing entries are populated.
 	stdatomic.store_u64(&s.cur_slot_table, u64(voidptr(new_tbl)))
 }
@@ -631,48 +666,49 @@ fn (mut s AtomShard) rehash() {
 @[noescape: 'ptr'; nonnull: 'ptr']
 fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int, hash u32) AtomId {
 	s.ensure_meta_lazy(base_local)
-	mut cur_tbl := s.slot_tables[s.slot_gen]
-	if _unlikely_(s.count >= cur_tbl.grow) {
+	mut c := s.cold
+	mut cur_tbl := c.slot_tables[c.slot_gen]
+	if _unlikely_(c.count >= cur_tbl.grow) {
 		s.rehash()
-		cur_tbl = s.slot_tables[s.slot_gen]
+		cur_tbl = c.slot_tables[c.slot_gen]
 	}
 	// Allocate space in immutable chunks (+1 trailing NUL byte for safe zero-copy string view)
 	need := len + 1
-	if s.chunk_count == 0 || s.chunk_used + need > s.active_chunk_cap {
-		if s.chunk_count >= atom_max_chunks {
+	if c.chunk_count == 0 || c.chunk_used + need > c.active_chunk_cap {
+		if c.chunk_count >= atom_max_chunks {
 			panic('AtomShard exceeded maximum chunk count')
 		}
-		base_cap := if s.chunk_count == 0 {
+		base_cap := if c.chunk_count == 0 {
 			4096
-		} else if s.chunk_count == 1 {
+		} else if c.chunk_count == 1 {
 			16384
-		} else if s.chunk_count < 8 {
+		} else if c.chunk_count < 8 {
 			atom_chunk_size
 		} else {
-			sh := s.chunk_count - 8
+			sh := c.chunk_count - 8
 			atom_chunk_size << (if sh > 6 { 6 } else { sh })
 		}
 		cap := if need > base_cap { need } else { base_cap }
-		s.chunks[s.chunk_count] = unsafe { &u8(alloc_noscan_raw(uint(cap))) }
-		s.active_chunk_cap = cap
-		s.chunk_count++
-		s.chunk_used = 0
+		c.chunks[c.chunk_count] = unsafe { &u8(alloc_noscan_raw(uint(cap))) }
+		c.active_chunk_cap = cap
+		c.chunk_count++
+		c.chunk_used = 0
 	}
-	chunk_idx := u32(s.chunk_count - 1)
-	offset := u32(s.chunk_used)
-	dst := unsafe { s.chunks[chunk_idx] + offset }
+	chunk_idx := u32(c.chunk_count - 1)
+	offset := u32(c.chunk_used)
+	dst := unsafe { c.chunks[chunk_idx] + offset }
 	unsafe {
 		C.memcpy(dst, ptr, len)
 		dst[len] = 0
 	}
-	s.chunk_used += need
+	c.chunk_used += need
 
-	local_idx := u32(s.meta_len)
+	local_idx := u32(c.meta_len)
 	seg, off := meta_seg_coords(local_idx)
 	if _unlikely_(seg >= atom_meta_segs) {
 		panic('AtomShard exceeded maximum atom capacity')
 	}
-	if _unlikely_(s.meta_segs[seg] == unsafe { nil }) {
+	if _unlikely_(isnil(s.meta_segs[seg])) {
 		seg_cap := if seg == 0 { 64 } else { 1 << (seg + 5) }
 		s.meta_segs[seg] = alloc_noscan_array[AtomMeta](seg_cap)
 	}
@@ -683,9 +719,9 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 			hash: hash
 		}
 	}
-	s.meta_len++
+	c.meta_len++
 	// Publish meta_len before exposing the slot to lock-free readers.
-	stdatomic.store_u64(&s.published_meta_len, u64(s.meta_len))
+	stdatomic.store_u64(&s.published_meta_len, u64(c.meta_len))
 
 	aid := make_atom_id(shard_idx, local_idx)
 	packed := (u64(hash) << 32) | u64(aid)
@@ -694,7 +730,7 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 		idx = (idx + 1) & cur_tbl.mask
 	}
 	stdatomic.store_u64(unsafe { &cur_tbl.slots[idx] }, packed)
-	s.count++
+	c.count++
 	stdatomic.add_u64(&s.published_count, 1)
 	return aid
 }
@@ -722,22 +758,24 @@ pub fn (mut t AtomTable) preseed_well_known_atoms() bool {
 		mut sh := unsafe { &t.shards[s_idx] }
 		sh.mu.lock()
 		mut tbl := sh.ensure_slot_table(atom_preseed_base_local)
-		if sh.count >= tbl.grow {
+		mut c := sh.cold
+		if c.count >= tbl.grow {
 			sh.rehash()
-			tbl = sh.slot_tables[sh.slot_gen]
+			tbl = c.slot_tables[c.slot_gen]
 		}
 		mut idx := (h ^ (h >> 16)) & tbl.mask
 		for stdatomic.load_u64(unsafe { &tbl.slots[idx] }) != 0 {
 			idx = (idx + 1) & tbl.mask
 		}
 		stdatomic.store_u64(unsafe { &tbl.slots[idx] }, (u64(h) << 32) | u64(i))
-		sh.count++
+		c.count++
 		sh.mu.unlock()
 	}
 	return true
 }
 
 // intern interns string `s` and returns its canonical AtomId.
+@[inline]
 pub fn (mut t AtomTable) intern(s string) AtomId {
 	if s == '' {
 		return empty_atom_id
@@ -746,6 +784,7 @@ pub fn (mut t AtomTable) intern(s string) AtomId {
 }
 
 // intern_bytes interns byte slice `data` and returns its canonical AtomId.
+@[inline]
 pub fn (mut t AtomTable) intern_bytes(data []u8) AtomId {
 	if data.len == 0 {
 		return empty_atom_id
@@ -754,7 +793,7 @@ pub fn (mut t AtomTable) intern_bytes(data []u8) AtomId {
 }
 
 // intern_ptr interns `len` bytes starting at `ptr` and returns its AtomId.
-@[noescape: 'ptr'; nonnull: 'ptr']
+@[inline; noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) intern_ptr(ptr &u8, len int) AtomId {
 	if len <= 0 {
 		return empty_atom_id
@@ -775,12 +814,15 @@ pub fn (mut t AtomTable) intern_with_hash(data []u8, hash u32) AtomId {
 fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) AtomId {
 	mut msh := unsafe { &t.shards[s_idx] }
 	msh.mu.lock()
-	if msh.slot_tables[msh.slot_gen] != unsafe { nil } {
-		existing2 := msh.find_atom_lockfree(msh.slot_tables[msh.slot_gen], t.preseeded_count,
-			ptr, len, hash)
-		if existing2 != empty_atom_id {
-			msh.mu.unlock()
-			return existing2
+	if !isnil(msh.cold) {
+		c := msh.cold
+		if !isnil(c.slot_tables[c.slot_gen]) {
+			existing2 := msh.find_atom_lockfree(c.slot_tables[c.slot_gen], t.preseeded_count,
+				ptr, len, hash)
+			if existing2 != empty_atom_id {
+				msh.mu.unlock()
+				return existing2
+			}
 		}
 	}
 	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
@@ -1020,31 +1062,28 @@ pub fn (mut t AtomTable) free() {
 		stdatomic.store_u64(&t.shards[i].published_meta_len, 0)
 		stdatomic.store_u64(&t.shards[i].cur_slot_table, 0)
 		stdatomic.store_u64(&t.shards[i].published_count, 0)
-		for ci in 0 .. t.shards[i].chunk_count {
-			free_noscan(t.shards[i].chunks[ci])
-			t.shards[i].chunks[ci] = unsafe { nil }
+		if !isnil(t.shards[i].cold) {
+			mut c := t.shards[i].cold
+			for ci in 0 .. c.chunk_count {
+				free_noscan(c.chunks[ci])
+				c.chunks[ci] = unsafe { nil }
+			}
+			for gi in 0 .. atom_max_slot_gens {
+				tbl := c.slot_tables[gi]
+				if !isnil(tbl) {
+					free_noscan(tbl)
+					c.slot_tables[gi] = unsafe { nil }
+				}
+			}
+			free_noscan(c)
+			t.shards[i].cold = unsafe { nil }
 		}
 		for si in 0 .. atom_meta_segs {
-			if t.shards[i].meta_segs[si] != unsafe { nil } {
+			if !isnil(t.shards[i].meta_segs[si]) {
 				free_noscan(t.shards[i].meta_segs[si])
 				t.shards[i].meta_segs[si] = unsafe { nil }
 			}
 		}
-		for gi in 0 .. atom_max_slot_gens {
-			tbl := t.shards[i].slot_tables[gi]
-			if tbl != unsafe { nil } {
-				free_noscan(tbl.slots)
-				free_noscan(tbl)
-				t.shards[i].slot_tables[gi] = unsafe { nil }
-			}
-		}
-		t.shards[i].slot_gen = 0
-		t.shards[i].chunk_count = 0
-		t.shards[i].active_chunk_cap = 0
-		t.shards[i].chunk_used = 0
-		t.shards[i].meta_len = 0
-		t.shards[i].count = 0
-		t.shards[i].base_local_idx = 0
 		t.shards[i].mu.unlock()
 	}
 	t.preseeded_count = 0

@@ -1387,3 +1387,55 @@ fn test_wave31_resolver_mru_dir_simd_and_trace_builder() {
 
 	resolver.clear_caches()
 }
+
+fn test_wave34_batched_ext_probe_and_lockfree_paths_cache() {
+	mut ov := make_test_vfs('/w34')
+	ov.set_overlay('/w34/src/entry.ts', '', 1)
+	ov.set_overlay('/w34/src/only_dts.d.ts', 'export const d: number;', 1)
+	ov.set_overlay('/w34/src/only_tsx.tsx', 'export const x = 1;', 1)
+	ov.set_overlay('/w34/src/esm.mts', 'export const m = 1;', 1)
+	ov.set_overlay('/w34/src/sub_dir/index.ts', 'export const idx = 1;', 1)
+	ov.set_overlay('/w34/src/shared/mapped.ts', 'export const mapped = 1;', 1)
+
+	mut paths := OrderedPaths{}
+	paths.set('@shared/*', ['src/shared/*'])
+	mut resolver := new_module_resolver(ov, '/w34', CompilerOptions{
+		module:            .nodenext
+		module_resolution: .nodenext
+		paths_base_path:   '/w34'
+		paths:             paths
+	})
+	defer {
+		resolver.clear_caches()
+	}
+
+	// Lock-free paths cache & relative batched directory listing extension probes
+	r_path, _ := resolver.resolve_module_name('@shared/mapped', '/w34/src/entry.ts',
+		.commonjs, none)
+	assert r_path.resolved_file_name == '/w34/src/shared/mapped.ts'
+
+	r_dts, _ := resolver.resolve_module_name('./only_dts', '/w34/src/entry.ts', .commonjs,
+		none)
+	assert r_dts.resolved_file_name == '/w34/src/only_dts.d.ts'
+
+	r_tsx, _ := resolver.resolve_module_name('./only_tsx', '/w34/src/entry.ts', .commonjs,
+		none)
+	assert r_tsx.resolved_file_name == '/w34/src/only_tsx.tsx'
+
+	r_mts, _ := resolver.resolve_module_name('./esm.mjs', '/w34/src/entry.ts', .esnext,
+		none)
+	assert r_mts.resolved_file_name == '/w34/src/esm.mts'
+
+	r_dir, _ := resolver.resolve_module_name('./sub_dir', '/w34/src/entry.ts', .commonjs,
+		none)
+	assert r_dir.resolved_file_name == '/w34/src/sub_dir/index.ts'
+
+	r_miss_dir, _ := resolver.resolve_module_name('./missing_dir/foo', '/w34/src/entry.ts',
+		.commonjs, none)
+	assert !r_miss_dir.is_resolved()
+
+	// Fast repeat lookup warms paths_parsed_atomic & ModuleCacheShard
+	r_path2, _ := resolver.resolve_module_name('@shared/mapped', '/w34/src/entry.ts',
+		.commonjs, none)
+	assert r_path2.resolved_file_name == '/w34/src/shared/mapped.ts'
+}

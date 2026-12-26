@@ -1346,3 +1346,51 @@ fn test_wave33_nocopy_noalloc_and_stock_simd_splat_parity() {
 	assert has_lt_u8_simd(buf, 0, buf.len, `1`) == 11
 	assert scan_ascii_ident_simd(buf, 0, buf.len) == buf.len
 }
+
+fn test_wave34_atom_shard_cold_hash_unroll_and_flatmap_u32_lazy() {
+	// Lazy FlatMapU32(0) skips upfront allocation yet supports full mutations & free
+	mut fm0 := new_flat_map_u32(0)
+	assert fm0.count() == 0
+	assert fm0.get(1) == none
+	assert fm0.get_or_default(empty_key_u32, 99) == 99
+	assert !fm0.delete(1)
+	fm0.clear()
+	fm0.shrink_to_fit()
+	fm0.set(17, 42)
+	fm0.set(empty_key_u32, 77)
+	fm0.set(tombstone_key_u32, 88)
+	assert fm0.count() == 3
+	assert fm0.get_or_default(17, 0) == 42
+	assert fm0.get_or_default(empty_key_u32, 0) == 77
+	assert fm0.get_or_default(tombstone_key_u32, 0) == 88
+	fm0.free()
+
+	// Verify hash_ptr_32 across boundary lengths 16..33 & AtomTable AtomShardCold split
+	mut atoms := new_preseeded_atom_table()
+	defer {
+		atoms.free()
+	}
+	assert atoms.allocated_bytes() > 0
+	for n in 1 .. 65 {
+		mut bytes := []u8{len: n}
+		for i in 0 .. n {
+			bytes[i] = u8(`a` + (i % 26))
+		}
+		h1 := hash_ptr_32(unsafe { &u8(bytes.data) }, n)
+		id1 := atoms.intern_bytes(bytes)
+		id2 := atoms.intern_ptr_with_hash(unsafe { &u8(bytes.data) }, n, h1)
+		assert id1 == id2
+		assert atoms.text_view(id1) == bytes.bytestr()
+		assert atoms.hash_of(id1) == h1
+		unsafe {
+			bytes.free()
+		}
+	}
+	// Force chunk & slot rehash growth across shards
+	for i in 0 .. 2500 {
+		s := 'w34_long_identifier_name_${i}'
+		id := atoms.intern(s)
+		assert atoms.text_view(id) == s
+	}
+	assert atoms.count() >= 2564
+}

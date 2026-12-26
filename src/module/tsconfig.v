@@ -156,7 +156,7 @@ fn next_path_part(s string, offset_in int) (string, int, bool) {
 	return s[offset..], s.len, true
 }
 
-@[inline]
+@[inline; noalloc]
 fn (p &GlobPattern) pattern_satisfied(comp_idx int) bool {
 	for i in comp_idx .. p.components.len {
 		if p.components[i].kind != .double_asterisk {
@@ -1115,6 +1115,7 @@ pub mut:
 	errors                []diag.Diagnostic
 }
 
+@[nocopy]
 pub struct ExtendedConfigCache {
 mut:
 	mu    sync.RwMutex
@@ -1158,6 +1159,7 @@ pub mut:
 	literal_file_names_len int
 }
 
+@[noalloc]
 pub fn (p &ParsedCommandLine) has_errors() bool {
 	return p.errors.len > 0
 }

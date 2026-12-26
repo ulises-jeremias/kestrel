@@ -38,7 +38,7 @@ fn resolve_je_mallctl() voidptr {
 		}
 		return st.fn_ptr
 	}
-	return unsafe { nil }
+	return nil
 }
 
 // configure_allocator_decay updates jemalloc default and per-arena dirty/muzzy decay timers.

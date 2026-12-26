@@ -682,7 +682,7 @@ fn res_index_u8(s string, b u8) int {
 	return -1
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 fn res_last_index_u8(s string, b u8) int {
 	for i := s.len - 1; i >= 0; i-- {
 		if s[i] == b {
@@ -692,7 +692,7 @@ fn res_last_index_u8(s string, b u8) int {
 	return -1
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 fn res_has_double_slash(s string) bool {
 	for i := 0; i + 1 < s.len; i++ {
 		if s[i] == `/` && s[i + 1] == `/` {
@@ -702,7 +702,7 @@ fn res_has_double_slash(s string) bool {
 	return false
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 fn res_has_dot_segments(s string) bool {
 	if s.len < 3 {
 		return false
@@ -720,7 +720,7 @@ fn res_has_dot_segments(s string) bool {
 	return false
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 fn res_is_clean_abs_posix(s string) bool {
 	if s.len == 0 || s[0] != `/` {
 		return false
@@ -751,7 +751,7 @@ fn res_is_clean_abs_posix(s string) bool {
 	return true
 }
 
-@[direct_array_access; inline]
+@[direct_array_access; inline; noalloc]
 fn res_is_clean_rel_subpath(s string) bool {
 	if s.len == 0 {
 		return false
@@ -815,34 +815,42 @@ fn split_parent_base(path string) (string, string) {
 
 @[direct_array_access; inline]
 fn dir_shard_for_key(k string) int {
-	mut h := u32(2166136261)
-	for i in 0 .. k.len {
-		h ^= u32(k[i])
-		h *= 16777619
+	if k.len == 0 {
+		return 0
 	}
+	h := mem.hash_ptr_32(unsafe { &u8(k.str) }, k.len)
 	return int(h & u32(dir_listing_shards - 1))
 }
 
 @[direct_array_access; inline]
-fn fnv_hash64_str(h_in u64, s string) u64 {
-	mut h := h_in
-	for i in 0 .. s.len {
-		h ^= u64(s[i])
-		h *= 1099511628211
+fn hash_str64(s string) u64 {
+	if s.len == 0 {
+		return u64(14695981039346656037)
 	}
-	h ^= u64(0xff)
-	h *= 1099511628211
+	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(s.len)
+	mut i := 0
+	ptr := unsafe { &u8(s.str) }
+	for i + 8 <= s.len {
+		mut w := u64(0)
+		unsafe {
+			C.memcpy(&w, ptr + i, 8)
+		}
+		h = mem.hash_u64(h ^ w)
+		i += 8
+	}
+	if i < s.len {
+		mut tail := u64(0)
+		unsafe {
+			C.memcpy(&tail, ptr + i, s.len - i)
+		}
+		h = mem.hash_u64(h ^ tail)
+	}
 	return h
 }
 
 @[direct_array_access; inline]
-fn hash_str64(s string) u64 {
-	mut h := u64(14695981039346656037)
-	for i in 0 .. s.len {
-		h ^= u64(s[i])
-		h *= 1099511628211
-	}
-	return h
+fn fnv_hash64_str(h_in u64, s string) u64 {
+	return mem.hash_u64(h_in ^ hash_str64(s))
 }
 
 @[direct_array_access; inline]
@@ -866,11 +874,10 @@ fn hash_type_ref_key(a string, b string, mode int, redir string, from_inferred b
 
 @[direct_array_access; inline]
 fn shard_for_key(k string) int {
-	mut h := u32(2166136261)
-	for i in 0 .. k.len {
-		h ^= u32(k[i])
-		h *= 16777619
+	if k.len == 0 {
+		return 0
 	}
+	h := mem.hash_ptr_32(unsafe { &u8(k.str) }, k.len)
 	return int(h & u32(resolver_cache_shards - 1))
 }
 
@@ -893,6 +900,7 @@ const feature_node16_default = feature_imports | feature_self_name | feature_exp
 const feature_nodenext_default = feature_node16_default | feature_imports_root
 const feature_bundler_default = feature_nodenext_default
 
+@[nocopy]
 pub struct ModuleResolver {
 pub:
 	current_directory             string
@@ -905,17 +913,18 @@ pub mut:
 	vfs                fs.VFS
 	package_json_cache &PackageJsonCache
 mut:
-	use_local_fs_cache bool
-	mod_shards         [resolver_cache_shards]ModuleCacheShard
-	nonrel_shards      [resolver_cache_shards]NonRelCacheShard
-	type_shards        [resolver_cache_shards]TypeRefCacheShard
-	fs_shards          [resolver_cache_shards]FsCacheShard
-	dir_listing_shards [dir_listing_shards]DirListingShard
-	pkg_scope_shards   [resolver_cache_shards]PkgScopeShard
-	nm_chain_shards    [resolver_cache_shards]NmChainShard
-	paths_once_mu      sync.Mutex
-	paths_parsed       bool
-	parsed_patterns    ParsedPatterns
+	use_local_fs_cache  bool
+	mod_shards          [resolver_cache_shards]ModuleCacheShard
+	nonrel_shards       [resolver_cache_shards]NonRelCacheShard
+	type_shards         [resolver_cache_shards]TypeRefCacheShard
+	fs_shards           [resolver_cache_shards]FsCacheShard
+	dir_listing_shards  [dir_listing_shards]DirListingShard
+	pkg_scope_shards    [resolver_cache_shards]PkgScopeShard
+	nm_chain_shards     [resolver_cache_shards]NmChainShard
+	paths_once_mu       sync.Mutex
+	paths_parsed        bool
+	paths_parsed_atomic u64
+	parsed_patterns     ParsedPatterns
 }
 
 pub fn new_module_resolver(vfs_in fs.VFS, current_dir string, options CompilerOptions) &ModuleResolver {
@@ -1302,10 +1311,14 @@ pub fn (mut r ModuleResolver) get_parsed_patterns_for_paths(opts &CompilerOption
 	if p := opts.paths {
 		if opts.paths_base_path == r.compiler_options.paths_base_path
 			&& opts.base_url == r.compiler_options.base_url {
+			if stdatomic.load_u64(&r.paths_parsed_atomic) != 0 {
+				return r.parsed_patterns
+			}
 			r.paths_once_mu.lock()
 			if !r.paths_parsed {
 				r.parsed_patterns = try_parse_patterns(&p)
 				r.paths_parsed = true
+				stdatomic.store_u64(&r.paths_parsed_atomic, 1)
 			}
 			res := r.parsed_patterns
 			r.paths_once_mu.unlock()
@@ -1855,6 +1868,10 @@ mut:
 	dir0_ent                     DirListingEntry
 	dir1_ent                     DirListingEntry
 	next_dir_slot                u8
+	ext_probe_buf                [256]u8
+	ext_files                    []string
+	ext_stem                     string
+	ext_use_listed               bool
 }
 
 @[direct_array_access; inline]
@@ -3304,23 +3321,46 @@ fn (mut s ResolutionState) node_load_module_by_relative_name(exts int, cand stri
 	}
 	if !fs.has_trailing_directory_separator(cand) {
 		parent := fs.get_directory_path(cand)
-		if !s.cached_dir_exists(parent) {
-			if _unlikely_(s.trace_enabled) {
-				s.trace(6148, parent)
+		if !s.trace_enabled && s.resolver.use_local_fs_cache
+			&& s.resolver.use_case_sensitive_file_names && parent != ''
+			&& !parent.ends_with('/node_modules') && !parent.ends_with('/@types') {
+			ent := s.dir_listing_for(parent)
+			if ent.state != 2 {
+				return none
 			}
-			return none
-		}
-		if rf := s.load_module_from_file_checked(exts, cand, true) {
-			mut res := rf
-			if consider_pkg_json {
-				pkg_dir := parse_node_module_from_path(res.path, false)
-				if pkg_dir != '' {
-					if pi := s.get_package_json_info(pkg_dir) {
-						res.package_id = s.get_package_id(res.path, pi)
+			if ent.files.len > 0 {
+				if rf := s.load_module_from_file_checked(exts, cand, true) {
+					mut res := rf
+					if consider_pkg_json {
+						pkg_dir := parse_node_module_from_path(res.path, false)
+						if pkg_dir != '' {
+							if pi := s.get_package_json_info(pkg_dir) {
+								res.package_id = s.get_package_id(res.path, pi)
+							}
+						}
 					}
+					return res
 				}
 			}
-			return res
+		} else {
+			if !s.cached_dir_exists(parent) {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6148, parent)
+				}
+				return none
+			}
+			if rf := s.load_module_from_file_checked(exts, cand, true) {
+				mut res := rf
+				if consider_pkg_json {
+					pkg_dir := parse_node_module_from_path(res.path, false)
+					if pkg_dir != '' {
+						if pi := s.get_package_json_info(pkg_dir) {
+							res.package_id = s.get_package_id(res.path, pi)
+						}
+					}
+				}
+				return res
+			}
 		}
 	}
 	if !s.cached_dir_exists(cand) {
@@ -3354,7 +3394,7 @@ fn (mut s ResolutionState) load_module_from_file_no_implicit_extensions(exts int
 	return s.load_module_from_file_no_implicit_extensions_checked(exts, cand, false)
 }
 
-@[direct_array_access]
+@[direct_array_access; noalloc]
 fn has_dot_in_base_name(path string) bool {
 	for i := path.len - 1; i >= 0; i-- {
 		c := path[i]
@@ -3409,6 +3449,35 @@ fn (mut s ResolutionState) try_adding_extensions(extensionless string, exts int,
 }
 
 fn (mut s ResolutionState) try_adding_extensions_checked(extensionless string, exts int, orig_ext string, parent_checked bool) ?InternalResolved {
+	if !s.trace_enabled && s.resolver.use_local_fs_cache
+		&& s.resolver.use_case_sensitive_file_names {
+		has_suffixes := if suffixes := s.compiler_options.module_suffixes {
+			suffixes.len > 0
+		} else {
+			false
+		}
+		if !has_suffixes {
+			parent, stem := split_parent_base(extensionless)
+			if parent != '' && stem != '' && stem.len < 224
+				&& !parent.ends_with('/node_modules') && !parent.ends_with('/@types') {
+				ent := s.dir_listing_for(parent)
+				if ent.state != 2 || ent.files.len == 0 {
+					return none
+				}
+				prev_listed := s.ext_use_listed
+				prev_files := s.ext_files
+				prev_stem := s.ext_stem
+				s.ext_use_listed = true
+				s.ext_files = ent.files
+				s.ext_stem = stem
+				res := s.try_adding_extensions_dispatch(extensionless, exts, orig_ext)
+				s.ext_use_listed = prev_listed
+				s.ext_files = prev_files
+				s.ext_stem = prev_stem
+				return res
+			}
+		}
+	}
 	if !parent_checked {
 		dir := fs.get_directory_path(extensionless)
 		if dir != '' && !s.cached_dir_exists(dir) {
@@ -3418,6 +3487,10 @@ fn (mut s ResolutionState) try_adding_extensions_checked(extensionless string, e
 			return none
 		}
 	}
+	return s.try_adding_extensions_dispatch(extensionless, exts, orig_ext)
+}
+
+fn (mut s ResolutionState) try_adding_extensions_dispatch(extensionless string, exts int, orig_ext string) ?InternalResolved {
 	match orig_ext {
 		fs.ext_mjs, fs.ext_mts, fs.ext_dmts {
 			is_ts := orig_ext == fs.ext_mts || orig_ext == fs.ext_dmts
@@ -3545,6 +3618,20 @@ fn (mut s ResolutionState) try_adding_extensions_checked(extensionless string, e
 }
 
 fn (mut s ResolutionState) try_extension(ext string, extensionless string, resolved_using_ts bool) ?InternalResolved {
+	if s.ext_use_listed && s.ext_stem.len + ext.len < 256 {
+		probe, ok_probe := stack_join_suffix_ptr(unsafe { &s.ext_probe_buf[0] }, 256,
+			s.ext_stem, ext)
+		if ok_probe {
+			if sorted_contains_str(s.ext_files, probe) {
+				return InternalResolved{
+					path:                  extensionless + ext
+					extension:             ext
+					resolved_using_ts_ext: !s.candidate_ending_from_config && resolved_using_ts
+				}
+			}
+			return none
+		}
+	}
 	if !s.trace_enabled {
 		has_suffixes := if suffixes := s.compiler_options.module_suffixes {
 			suffixes.len > 0

@@ -31,8 +31,17 @@ mut:
 fn make_flat_slots_u32(cap int) []FlatSlotU32 {
 	bytes := uint(cap) * uint(sizeof(FlatSlotU32))
 	ptr := alloc_noscan_raw(bytes)
-	unsafe {
-		C.memset(ptr, 0xff, bytes)
+	if cap <= 32 {
+		mut wp := unsafe { &u64(ptr) }
+		for i in 0 .. cap {
+			unsafe {
+				wp[i] = u64(0xffff_ffff_ffff_ffff)
+			}
+		}
+	} else {
+		unsafe {
+			C.memset(ptr, 0xff, bytes)
+		}
 	}
 	return unsafe {
 		array{
@@ -48,6 +57,9 @@ fn make_flat_slots_u32(cap int) []FlatSlotU32 {
 // new_flat_map_u32 allocates an unmanaged u32 -> u32 open-addressing map.
 @[must_use]
 pub fn new_flat_map_u32(initial_cap int) FlatMapU32 {
+	if initial_cap <= 0 {
+		return FlatMapU32{}
+	}
 	mut cap := 16
 	target := if initial_cap < 8 { 16 } else { initial_cap * 2 }
 	for cap < target {
