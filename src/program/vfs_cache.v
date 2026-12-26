@@ -317,6 +317,31 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	}
 }
 
+fn (mut m UnmanagedStrU8Map) reserve_additional(add int, est_entry_len int) {
+	if add <= 0 {
+		return
+	}
+	want_entries := m.len + add
+	if m.slots.len == 0 || want_entries > m.grow {
+		mut cap := if m.slots.len > 64 { m.slots.len } else { 64 }
+		target := want_entries + (want_entries >> 1) + 16
+		for cap < target {
+			cap <<= 1
+		}
+		if cap > m.slots.len {
+			m.rehash(cap)
+		}
+	}
+	want_arena := m.text_arena.len + add * est_entry_len
+	if want_arena > m.text_arena.cap {
+		mut arena_cap := if m.text_arena.cap > 4096 { m.text_arena.cap } else { 4096 }
+		for arena_cap < want_arena {
+			arena_cap <<= 1
+		}
+		mem.grow_unmanaged_array_raw(mut m.text_arena, arena_cap)
+	}
+}
+
 fn (mut m UnmanagedStrU8Map) clear() {
 	mem.free_unmanaged_array(mut m.slots)
 	mem.free_unmanaged_array(mut m.text_arena)
@@ -1257,6 +1282,38 @@ pub fn (c &ShardedDirCache) directory_exists(path string) bool {
 
 // read_file reads the UTF-8 decoded contents of `path` from the underlying VFS.
 pub fn (c &ShardedDirCache) read_file(path string) ?string {
+	if c.is_os_fs && stdatomic.load_u64(&c.enabled) != 0 && path.len > 0 {
+		norm := trim_trailing_sep_fast(path)
+		parent_len, can_dir_scan, parent_h, full_h := split_parent_and_hash(norm)
+		shard_h := if can_dir_scan { parent_h } else { full_h }
+		si := int(u32(shard_h) & vfs_shard_mask)
+		mut known_absent := false
+		c.shards[si].mu.rlock()
+		prev := c.shards[si].kind_.get_with_hash(norm, full_h)
+		if prev == vfs_kind_dir || prev == vfs_kind_missing || prev == vfs_kind_not_file {
+			known_absent = true
+		} else if can_dir_scan && prev == 0 {
+			parent := if parent_len > 0 {
+				unsafe {
+					string{
+						str:    norm.str
+						len:    parent_len
+						is_lit: 1
+					}
+				}
+			} else {
+				''
+			}
+			ds := c.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
+			if ds == 1 || ds == 2 {
+				known_absent = true
+			}
+		}
+		c.shards[si].mu.runlock()
+		if known_absent {
+			return none
+		}
+	}
 	return c.base.read_file(path)
 }
 
@@ -1331,6 +1388,10 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 		ex.entries_[norm] = res
 		if c.is_os_fs && norm != '' && !needs_path_norm(norm)
 			&& c.shards[si].dirs_scanned.get(norm) == 0 {
+			add_n := res.files.len + res.directories.len
+			if add_n > 0 {
+				c.shards[si].kind_.reserve_additional(add_n, norm.len + 24)
+			}
 			for fn_name in res.files {
 				if fn_name.len > 0 {
 					c.shards[si].kind_.set_joined(norm, fn_name.str, fn_name.len,

@@ -2,7 +2,9 @@ module module
 
 import diag
 import fs
+import runtime
 import sync
+import sync.stdatomic
 
 // ============================================================================
 // Glob Matcher (TS7 vfsmatch semantics)
@@ -766,6 +768,29 @@ fn symlink_list_contains(symlinks []string, target string) bool {
 	return false
 }
 
+struct GlobDirTask {
+	path          string
+	abs_path      string
+	resolved_real string
+	masks         GlobMaskSet
+}
+
+struct GlobParallelState {
+	host               fs.VFS
+	file_matcher       SpecMatcher
+	dir_matcher        SpecMatcher
+	extensions         []string
+	fast_ext_mode      u8
+	use_case_sensitive bool
+	bucket_count       int
+	tasks              []GlobDirTask
+mut:
+	next_task   u64
+	visited_mu  sync.Mutex
+	visited     map[string]bool
+	out_buckets [][][]string
+}
+
 struct GlobVisitor {
 	host               fs.VFS
 	file_matcher       SpecMatcher
@@ -775,18 +800,36 @@ struct GlobVisitor {
 	use_case_sensitive bool
 	use_masks          bool
 mut:
-	visited map[string]bool
-	results [][]string
+	visited_mu     &sync.Mutex      = unsafe { nil }
+	shared_visited &map[string]bool = unsafe { nil }
+	visited        map[string]bool
+	results        [][]string
 }
 
 @[direct_array_access]
 fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resolved_real string, masks GlobMaskSet) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
 	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
-	if v.visited[canon] {
-		return
+	if !isnil(v.visited_mu) {
+		mut already := false
+		unsafe {
+			v.visited_mu.lock()
+			if (*v.shared_visited)[canon] {
+				already = true
+			} else {
+				(*v.shared_visited)[canon] = true
+			}
+			v.visited_mu.unlock()
+		}
+		if already {
+			return
+		}
+	} else {
+		if v.visited[canon] {
+			return
+		}
+		v.visited[canon] = true
 	}
-	v.visited[canon] = true
 
 	mut mut_host := unsafe { v.host }
 	entries := mut_host.get_accessible_entries(abs_path)
@@ -804,8 +847,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 			continue
 		}
 		mut excluded := false
-		for i, ex in v.file_matcher.excludes {
-			nm := step_glob_mask(&ex, masks.file_ex[i], file)
+		for i in 0 .. v.file_matcher.excludes.len {
+			ex := unsafe { &v.file_matcher.excludes[i] }
+			nm := step_glob_mask(ex, masks.file_ex[i], file)
 			if (nm & (u64(1) << u64(ex.components.len))) != 0 {
 				excluded = true
 				break
@@ -820,8 +864,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 				matched_idx = 0
 			}
 		} else {
-			for i, inc in v.file_matcher.includes {
-				nm := step_glob_mask(&inc, masks.inc[i], file)
+			for i in 0 .. v.file_matcher.includes.len {
+				inc := unsafe { &v.file_matcher.includes[i] }
+				nm := step_glob_mask(inc, masks.inc[i], file)
 				if (nm & (u64(1) << u64(inc.components.len))) != 0 {
 					matched_idx = i
 					break
@@ -860,8 +905,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 	for dir in entries.directories {
 		mut next_masks := GlobMaskSet{}
 		mut excluded := false
-		for i, ex in v.dir_matcher.excludes {
-			nm := step_glob_mask(&ex, masks.dir_ex[i], dir)
+		for i in 0 .. v.dir_matcher.excludes.len {
+			ex := unsafe { &v.dir_matcher.excludes[i] }
+			nm := step_glob_mask(ex, masks.dir_ex[i], dir)
 			if (nm & (u64(1) << u64(ex.components.len))) != 0 {
 				excluded = true
 				break
@@ -875,8 +921,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		if v.dir_matcher.includes.len == 0 {
 			inc_ok = !v.dir_matcher.had_includes
 		} else {
-			for i, inc in v.dir_matcher.includes {
-				nm := step_glob_mask(&inc, masks.inc[i], dir)
+			for i in 0 .. v.dir_matcher.includes.len {
+				inc := unsafe { &v.dir_matcher.includes[i] }
+				nm := step_glob_mask(inc, masks.inc[i], dir)
 				next_masks.inc[i] = nm
 				if nm != 0 {
 					inc_ok = true
@@ -886,8 +933,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		if !inc_ok {
 			continue
 		}
-		for i, ex in v.file_matcher.excludes {
-			next_masks.file_ex[i] = step_glob_mask(&ex, masks.file_ex[i], dir)
+		for i in 0 .. v.file_matcher.excludes.len {
+			ex := unsafe { &v.file_matcher.excludes[i] }
+			next_masks.file_ex[i] = step_glob_mask(ex, masks.file_ex[i], dir)
 		}
 		child_path := path_prefix + dir
 		child_abs := if same_path_abs { child_path } else { abs_prefix + dir }
@@ -900,6 +948,156 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		}
 		v.visit_fast(child_path, child_abs, next_depth, child_real, next_masks)
 	}
+}
+
+@[direct_array_access]
+fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resolved_real string, masks GlobMaskSet, mut child_tasks []GlobDirTask) {
+	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
+	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
+	if v.visited[canon] {
+		return
+	}
+	v.visited[canon] = true
+
+	mut mut_host := unsafe { v.host }
+	entries := mut_host.get_accessible_entries(abs_path)
+	if entries.files.len == 0 && entries.directories.len == 0 {
+		return
+	}
+	path_prefix := fs.ensure_trailing_directory_separator(path)
+
+	for file in entries.files {
+		if v.fast_ext_mode != 0 {
+			if !matches_supported_ext_fast(file, v.fast_ext_mode) {
+				continue
+			}
+		} else if v.extensions.len > 0 && !fs.file_extension_is_one_of(file, v.extensions) {
+			continue
+		}
+		mut excluded := false
+		for i in 0 .. v.file_matcher.excludes.len {
+			ex := unsafe { &v.file_matcher.excludes[i] }
+			nm := step_glob_mask(ex, masks.file_ex[i], file)
+			if (nm & (u64(1) << u64(ex.components.len))) != 0 {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		mut matched_idx := -1
+		if v.file_matcher.includes.len == 0 {
+			if !v.file_matcher.had_includes {
+				matched_idx = 0
+			}
+		} else {
+			for i in 0 .. v.file_matcher.includes.len {
+				inc := unsafe { &v.file_matcher.includes[i] }
+				nm := step_glob_mask(inc, masks.inc[i], file)
+				if (nm & (u64(1) << u64(inc.components.len))) != 0 {
+					matched_idx = i
+					break
+				}
+			}
+		}
+		if matched_idx >= 0 && matched_idx < v.results.len {
+			v.results[matched_idx] << path_prefix + file
+		}
+	}
+
+	if entries.directories.len == 0 {
+		return
+	}
+	same_path_abs := abs_path == path
+	same_abs_real := real_path == abs_path
+	abs_prefix := if same_path_abs {
+		path_prefix
+	} else {
+		fs.ensure_trailing_directory_separator(abs_path)
+	}
+	real_prefix := if same_abs_real {
+		abs_prefix
+	} else {
+		fs.ensure_trailing_directory_separator(real_path)
+	}
+	has_symlinks := entries.symlinks.len > 0
+	for dir in entries.directories {
+		mut next_masks := GlobMaskSet{}
+		mut excluded := false
+		for i in 0 .. v.dir_matcher.excludes.len {
+			ex := unsafe { &v.dir_matcher.excludes[i] }
+			nm := step_glob_mask(ex, masks.dir_ex[i], dir)
+			if (nm & (u64(1) << u64(ex.components.len))) != 0 {
+				excluded = true
+				break
+			}
+			next_masks.dir_ex[i] = nm
+		}
+		if excluded {
+			continue
+		}
+		mut inc_ok := false
+		if v.dir_matcher.includes.len == 0 {
+			inc_ok = !v.dir_matcher.had_includes
+		} else {
+			for i in 0 .. v.dir_matcher.includes.len {
+				inc := unsafe { &v.dir_matcher.includes[i] }
+				nm := step_glob_mask(inc, masks.inc[i], dir)
+				next_masks.inc[i] = nm
+				if nm != 0 {
+					inc_ok = true
+				}
+			}
+		}
+		if !inc_ok {
+			continue
+		}
+		for i in 0 .. v.file_matcher.excludes.len {
+			ex := unsafe { &v.file_matcher.excludes[i] }
+			next_masks.file_ex[i] = step_glob_mask(ex, masks.file_ex[i], dir)
+		}
+		child_path := path_prefix + dir
+		child_abs := if same_path_abs { child_path } else { abs_prefix + dir }
+		child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir) {
+			''
+		} else if same_abs_real {
+			child_abs
+		} else {
+			real_prefix + dir
+		}
+		child_tasks << GlobDirTask{
+			path:          child_path
+			abs_path:      child_abs
+			resolved_real: child_real
+			masks:         next_masks
+		}
+	}
+}
+
+fn run_glob_worker(mut pstate GlobParallelState, wi int) {
+	mut wv := GlobVisitor{
+		host:               pstate.host
+		file_matcher:       pstate.file_matcher
+		dir_matcher:        pstate.dir_matcher
+		extensions:         pstate.extensions
+		fast_ext_mode:      pstate.fast_ext_mode
+		use_case_sensitive: pstate.use_case_sensitive
+		use_masks:          true
+		visited_mu:         unsafe { &pstate.visited_mu }
+		shared_visited:     unsafe { &pstate.visited }
+		results:            [][]string{len: pstate.bucket_count}
+	}
+	n := u64(pstate.tasks.len)
+	for {
+		idx := stdatomic.fetch_add_u64(&pstate.next_task, 1)
+		if idx >= n {
+			break
+		}
+		t := pstate.tasks[idx]
+		wv.visit_fast(t.path, t.abs_path, unlimited_depth, t.resolved_real, t.masks)
+	}
+	pstate.out_buckets[wi] = wv.results
 }
 
 @[direct_array_access]
@@ -1049,6 +1247,10 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 	}
 
 	base_paths := get_base_paths(path, includes, case_sensitive)
+	nr_cpus := runtime.nr_cpus()
+	can_parallel := use_masks && depth == unlimited_depth && nr_cpus > 1
+		&& (host is fs.OsFS || host.type_name() == 'ShardedDirCache')
+	mut seed_tasks := []GlobDirTask{}
 	for bp in base_paths {
 		if bp != path && !host.directory_exists(bp) {
 			continue
@@ -1070,12 +1272,91 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 				for i in 0 .. inc_m.len {
 					fast_m.inc[i] = inc_m[i]
 				}
-				visitor.visit_fast(bp, abs_bp, depth, '', fast_m)
+				if can_parallel {
+					visitor.visit_fast_expand_one(bp, abs_bp, '', fast_m, mut seed_tasks)
+				} else {
+					visitor.visit_fast(bp, abs_bp, depth, '', fast_m)
+				}
 			} else {
 				visitor.visit(bp, abs_bp, depth, '', f_ex, d_ex, inc_m)
 			}
 		} else {
 			visitor.visit(bp, abs_bp, depth, '', []u64{}, []u64{}, []u64{})
+		}
+	}
+	if seed_tasks.len > 0 {
+		mut head := 0
+		for head < seed_tasks.len && (seed_tasks.len - head) < 32 {
+			t := seed_tasks[head]
+			head++
+			visitor.visit_fast_expand_one(t.path, t.abs_path, t.resolved_real, t.masks, mut
+				seed_tasks)
+		}
+		rem := seed_tasks.len - head
+		if rem >= 24 {
+			max_w := if nr_cpus > 8 { 8 } else { nr_cpus }
+			nw := if rem < max_w { rem } else { max_w }
+			mut pstate := &GlobParallelState{
+				host:               host
+				file_matcher:       file_matcher
+				dir_matcher:        dir_matcher
+				extensions:         extensions
+				fast_ext_mode:      visitor.fast_ext_mode
+				use_case_sensitive: case_sensitive
+				bucket_count:       bucket_count
+				tasks:              unsafe { seed_tasks[head..] }
+				visited:            visitor.visited.move()
+				out_buckets:        [][][]string{len: nw}
+			}
+			mut threads := []thread{cap: nw - 1}
+			for wi in 1 .. nw {
+				threads << spawn run_glob_worker(mut pstate, wi)
+			}
+			run_glob_worker(mut pstate, 0)
+			for th in threads {
+				th.wait()
+			}
+			for bi in 0 .. bucket_count {
+				mut b_add := 0
+				for wi in 0 .. nw {
+					b_add += pstate.out_buckets[wi][bi].len
+				}
+				if b_add > 0 {
+					mut merged := []string{cap: visitor.results[bi].len + b_add}
+					for item in visitor.results[bi] {
+						merged << item
+					}
+					for wi in 0 .. nw {
+						for item in pstate.out_buckets[wi][bi] {
+							merged << item
+						}
+					}
+					unsafe {
+						(&array(voidptr(&visitor.results[bi]))).free()
+					}
+					visitor.results[bi] = merged
+				}
+			}
+			for wi in 0 .. nw {
+				for bi in 0 .. bucket_count {
+					unsafe {
+						(&array(voidptr(&pstate.out_buckets[wi][bi]))).free()
+					}
+				}
+				unsafe {
+					(&array(voidptr(&pstate.out_buckets[wi]))).free()
+				}
+			}
+			unsafe {
+				(&array(voidptr(&pstate.out_buckets))).free()
+				pstate.visited.free()
+			}
+		} else {
+			for i in head .. seed_tasks.len {
+				t := seed_tasks[i]
+				visitor.visit_fast(t.path, t.abs_path, unlimited_depth, t.resolved_real,
+					t.masks)
+			}
 		}
 	}
 
