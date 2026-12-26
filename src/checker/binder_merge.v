@@ -239,16 +239,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		total_syms += n_syms
 	}
 	sym_cap := total_syms + 4096
-	sym_ptr := if files.len > 0 && flat_len > 1 {
-		p := unsafe { &CompactGlobalSymbol(mem.alloc_noscan_raw(uint(sym_cap) * uint(sizeof(CompactGlobalSymbol)))) }
-		unsafe {
-			vmemset(p, 0, int(sizeof(CompactGlobalSymbol)))
-			vmemset(&CompactGlobalSymbol(p) + flat_len, 0, (sym_cap - flat_len) * int(sizeof(CompactGlobalSymbol)))
-		}
-		p
-	} else {
-		mem.alloc_noscan_array[CompactGlobalSymbol](sym_cap)
-	}
+	sym_ptr := mem.alloc_noscan_array[CompactGlobalSymbol](sym_cap)
 	syms_arr := unsafe {
 		array{
 			data:         sym_ptr
@@ -1734,9 +1725,6 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 			fid := sf.file_id
 			sym_base := env.file_sym_base[f_idx]
 			sym_n := bf.symbols.items.len
-			unsafe {
-				vmemset(&env_syms[sym_base], 0, int(sizeof(CompactGlobalSymbol)))
-			}
 			mut d_pack := unsafe { file_decl_start[f_idx] }
 			c_idx := int(d_pack >> 20)
 			d_off := int(d_pack & 0xfffff)

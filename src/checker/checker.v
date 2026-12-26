@@ -2349,6 +2349,24 @@ fn (mut c Checker) check_type_parameters(tp_list mem.NodeListId) {
 	}
 }
 
+fn (c &Checker) class_tdz_exec_container(node mem.NodeId) mem.NodeId {
+	mut cur := c.sf.tree.parent(node)
+	for cur != mem.nil_node_id {
+		k := c.sf.kind(cur)
+		if ast.is_function_like_kind(k) || k == .class_static_block_declaration
+			|| k == .module_declaration || k == .class_declaration || k == .source_file {
+			return cur
+		}
+		cur = c.sf.tree.parent(cur)
+	}
+	return mem.nil_node_id
+}
+
+fn (c &Checker) same_class_tdz_scope(use_class mem.NodeId, decl_class mem.NodeId) bool {
+	uc := c.class_tdz_exec_container(use_class)
+	return uc != mem.nil_node_id && uc == c.class_tdz_exec_container(decl_class)
+}
+
 fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	cd := c.sf.tree.as_class_decl(node)
 	c.check_type_parameters(cd.type_parameters)
@@ -2363,6 +2381,23 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 		tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
 		types := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types))
 		for ht in types {
+			if tok == .extends_keyword && !c.sf.is_declaration_file && c.can_emit_diag() {
+				hexpr := c.sf.tree.expression_of(ht)
+				if hexpr != mem.nil_node_id && c.sf.kind(hexpr) == .identifier {
+					base_sym := c.get_resolved_symbol(hexpr)
+					if base_sym != nil_global_symbol_id && base_sym != class_sym {
+						bcs := c.env.get_symbol_compact(base_sym)
+						if (bcs.flags & binder.sym_class) != 0 && bcs.value_file == c.sf.file_id
+							&& bcs.value_decl != mem.nil_node_id
+							&& c.sf.kind(bcs.value_decl) == .class_declaration
+							&& (binder.get_combined_node_flags(c.sf, bcs.value_decl) & ast.nf_ambient) == 0
+							&& c.sf.tree.pos(bcs.value_decl) > c.sf.tree.pos(hexpr)
+							&& c.same_class_tdz_scope(node, bcs.value_decl) {
+							c.error_at_node(hexpr, 2449, c.sf.tree.text_of(hexpr))
+						}
+					}
+				}
+			}
 			hty := c.get_type_from_heritage_clause_element(ht)
 			if tok == .extends_keyword {
 				base_type = hty
