@@ -1753,9 +1753,11 @@ fn (c &Checker) subtree_has_array_push_on(node mem.NodeId, vname string, depth i
 		if c.sf.kind(callee) == .property_access_expression {
 			recv := c.sf.tree.expression_of(callee)
 			mname := c.sf.tree.name_of(callee)
-			if c.sf.kind(recv) == .identifier && c.sf.tree.identifier_text(recv) == vname
-				&& c.sf.tree.text_of(mname) in ['push', 'unshift'] {
-				return true
+			if c.sf.kind(recv) == .identifier && c.sf.tree.identifier_text(recv) == vname {
+				mt := c.sf.tree.text_of(mname)
+				if mt == 'push' || mt == 'unshift' {
+					return true
+				}
 			}
 		}
 	}
@@ -2081,7 +2083,7 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 			}
 		} else if c.no_implicit_returns() && c.has_return_with_expression(body) {
 			mut allow_implicit_ret := false
-			if fn_k in [.arrow_function, .function_expression] {
+			if fn_k == .arrow_function || fn_k == .function_expression {
 				fn_ctx := c.get_contextual_type_for_node(fn_node)
 				if fn_ctx != mem.nil_type_id {
 					mut ctx_ret := c.get_contextual_sig_ret_for_fn(fn_ctx, fn_node)
@@ -3295,10 +3297,13 @@ fn (mut c Checker) get_property_name_text(name_node mem.NodeId) string {
 									tk := dsf.kind(tn)
 									if tk == .literal_type {
 										lit := dsf.tree.get_node_field_row(tn, &ast.slot_literal)
-										if lit != mem.nil_node_id
-											&& dsf.kind(lit) in [.string_literal,
-												.no_substitution_template_literal, .numeric_literal] {
-											return dsf.tree.literal_text(lit)
+										if lit != mem.nil_node_id {
+											lk := dsf.kind(lit)
+											if lk == .string_literal
+												|| lk == .no_substitution_template_literal
+												|| lk == .numeric_literal {
+												return dsf.tree.literal_text(lit)
+											}
 										}
 									} else if tk == .type_operator {
 										op := unsafe { ast.SyntaxKind(u16(dsf.tree.get_field_row(tn, &ast.slot_operator))) }
@@ -3345,10 +3350,12 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 				mem.nil_node_id
 			}
 			mut init_sym_id := nil_global_symbol_id
-			if unw_init != mem.nil_node_id
-				&& c.sf.kind(unw_init) in [.arrow_function, .function_expression,
-					.object_literal_expression] {
-				init_sym_id = c.get_resolved_symbol(unw_init)
+			if unw_init != mem.nil_node_id {
+				uk := c.sf.kind(unw_init)
+				if uk == .arrow_function || uk == .function_expression
+					|| uk == .object_literal_expression {
+					init_sym_id = c.get_resolved_symbol(unw_init)
+				}
 			}
 			if sym.first_export != 0
 				|| (init_sym_id != nil_global_symbol_id && init_sym_id != sym_id

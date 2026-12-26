@@ -139,8 +139,8 @@ fn (mut c Checker) resolve_outer_closure_eff_flow(eff_flow_in mem.FlowId, refere
 			break
 		}
 		cfk := c.sf.kind(cur_fn)
-		is_clos := cfk in [.arrow_function, .function_expression]
-			|| (cfk in [.method_declaration, .get_accessor, .set_accessor]
+		is_clos := cfk == .arrow_function || cfk == .function_expression
+			|| ((cfk == .method_declaration || cfk == .get_accessor || cfk == .set_accessor)
 				&& c.sf.kind(c.sf.tree.parent(cur_fn)) == .object_literal_expression)
 		if !is_clos {
 			break
@@ -185,8 +185,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		} else {
 			ast.SyntaxKind.unknown
 		}
-		is_closure_start := top_flow_k in [.arrow_function, .function_expression]
-			|| (top_flow_k in [.method_declaration, .get_accessor, .set_accessor]
+		is_closure_start := top_flow_k == .arrow_function || top_flow_k == .function_expression
+			|| ((top_flow_k == .method_declaration || top_flow_k == .get_accessor
+				|| top_flow_k == .set_accessor)
 				&& c.sf.kind(c.sf.tree.parent(top_flow.node)) == .object_literal_expression)
 		if !is_closure_start {
 			if _unlikely_(c.flow_depth == 0 && !c.suppress_errors && c.strict_null_checks()
@@ -269,8 +270,16 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				c.flow_skip_steps_file = c.file_idx
 				c.flow_skip_steps = 0
 			}
-			if c.flow_skip_file != c.file_idx && (fn_count >= 128 || c.flow_skip_steps >= 48) {
-				c.ensure_flow_skip_index()
+			if c.flow_skip_file != c.file_idx {
+				mut need_skip_steps := fn_count / 3
+				if need_skip_steps < 48 {
+					need_skip_steps = 48
+				} else if need_skip_steps > 160 {
+					need_skip_steps = 160
+				}
+				if c.flow_skip_steps >= need_skip_steps {
+					c.ensure_flow_skip_index()
+				}
 			}
 		}
 		if c.flow_skip_file == c.file_idx && int(eff_flow) < c.flow_reach_bloom.len {
@@ -600,8 +609,10 @@ fn (mut c Checker) collect_simple_bloom_root(node_in mem.NodeId) (u64, bool) {
 		if k == .this_keyword {
 			return u64(1) << (u32(this_flow_atom) & 63), true
 		}
-		if k in [.property_access_expression, .non_null_expression, .as_expression,
-			.type_assertion_expression, .satisfies_expression, .type_of_expression, .void_expression] {
+		if k == .property_access_expression || k == .non_null_expression
+			|| k == .as_expression || k == .type_assertion_expression
+			|| k == .satisfies_expression || k == .type_of_expression
+			|| k == .void_expression {
 			cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
 			continue
 		}
@@ -614,13 +625,32 @@ fn (mut c Checker) collect_simple_bloom_root(node_in mem.NodeId) (u64, bool) {
 			cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
 			continue
 		}
-		if k in [.true_keyword, .false_keyword, .null_keyword, .numeric_literal, .string_literal,
-			.no_substitution_template_literal, .big_int_literal] {
+		if k == .true_keyword || k == .false_keyword || k == .null_keyword
+			|| k == .numeric_literal || k == .string_literal
+			|| k == .no_substitution_template_literal || k == .big_int_literal {
 			return 0, true
 		}
 		return 0, false
 	}
 	return 0, false
+}
+
+@[inline; noalloc]
+fn is_simple_bloom_root_kind(k ast.SyntaxKind) bool {
+	return k == .identifier || k == .property_access_expression || k == .this_keyword
+		|| k == .non_null_expression || k == .type_of_expression || k == .void_expression
+		|| k == .element_access_expression || k == .true_keyword || k == .false_keyword
+		|| k == .null_keyword || k == .numeric_literal || k == .string_literal
+		|| k == .no_substitution_template_literal || k == .big_int_literal
+}
+
+@[inline; noalloc]
+fn is_simple_bloom_bin_op(op ast.SyntaxKind) bool {
+	return op == .equals_equals_token || op == .equals_equals_equals_token
+		|| op == .exclamation_equals_token || op == .exclamation_equals_equals_token
+		|| op == .less_than_token || op == .less_than_equals_token
+		|| op == .greater_than_token || op == .greater_than_equals_token
+		|| op == .instance_of_keyword || op == .in_keyword
 }
 
 @[direct_array_access; inline]
@@ -637,10 +667,7 @@ fn (mut c Checker) collect_simple_cond_mask(node_in mem.NodeId) (u64, bool) {
 		}
 		k = c.sf.kind(cur)
 	}
-	if k == .identifier || k == .property_access_expression || k == .this_keyword
-		|| k == .non_null_expression || k == .type_of_expression || k == .void_expression
-		|| k == .element_access_expression || k in [.true_keyword, .false_keyword, .null_keyword,
-		.numeric_literal, .string_literal, .no_substitution_template_literal, .big_int_literal] {
+	if is_simple_bloom_root_kind(k) {
 		return c.collect_simple_bloom_root(cur)
 	}
 	if k == .call_expression {
@@ -665,9 +692,7 @@ fn (mut c Checker) collect_simple_cond_mask(node_in mem.NodeId) (u64, bool) {
 	if k == .binary_expression {
 		op_tok := c.sf.tree.get_node_field_row(cur, &ast.slot_operator_token)
 		op := if op_tok != mem.nil_node_id { c.sf.kind(op_tok) } else { ast.SyntaxKind.unknown }
-		if op in [.equals_equals_token, .equals_equals_equals_token, .exclamation_equals_token,
-			.exclamation_equals_equals_token, .less_than_token, .less_than_equals_token,
-			.greater_than_token, .greater_than_equals_token, .instance_of_keyword, .in_keyword] {
+		if is_simple_bloom_bin_op(op) {
 			l_bm, l_ok := c.collect_simple_bloom_root(c.sf.tree.get_node_field_row(cur, &ast.slot_left))
 			if !l_ok {
 				return 0, false
@@ -696,13 +721,43 @@ fn (mut c Checker) collect_condition_bloom(cond_node mem.NodeId) (u64, bool) {
 		op_tok := c.sf.tree.get_node_field_row(cur, &ast.slot_operator_token)
 		op := if op_tok != mem.nil_node_id { c.sf.kind(op_tok) } else { ast.SyntaxKind.unknown }
 		if op == .ampersand_ampersand_token || op == .bar_bar_token {
-			l_bm, l_ok := c.collect_simple_cond_mask(c.sf.tree.get_node_field_row(cur, &ast.slot_left))
-			if l_ok {
-				r_bm, r_ok := c.collect_simple_cond_mask(c.sf.tree.get_node_field_row(cur, &ast.slot_right))
-				if r_ok {
-					comb := l_bm | r_bm
-					return comb, false
+			// Handle shallow chains of && / || (up to 8 parts) without cold stack setup
+			mut parts := [8]mem.NodeId{}
+			parts[0] = c.sf.tree.get_node_field_row(cur, &ast.slot_left)
+			parts[1] = c.sf.tree.get_node_field_row(cur, &ast.slot_right)
+			mut sp := 2
+			mut comb := u64(0)
+			mut handled := true
+			for sp > 0 {
+				sp--
+				p := flow_skip_parens(c.sf, parts[sp])
+				if p == mem.nil_node_id {
+					continue
 				}
+				p_bm, p_ok := c.collect_simple_cond_mask(p)
+				if p_ok {
+					comb |= p_bm
+					continue
+				}
+				if c.sf.kind(p) == .binary_expression && sp + 2 <= 8 {
+					pt := c.sf.tree.get_node_field_row(p, &ast.slot_operator_token)
+					pop := if pt != mem.nil_node_id {
+						c.sf.kind(pt)
+					} else {
+						ast.SyntaxKind.unknown
+					}
+					if pop == .ampersand_ampersand_token || pop == .bar_bar_token {
+						parts[sp] = c.sf.tree.get_node_field_row(p, &ast.slot_left)
+						parts[sp + 1] = c.sf.tree.get_node_field_row(p, &ast.slot_right)
+						sp += 2
+						continue
+					}
+				}
+				handled = false
+				break
+			}
+			if handled {
+				return comb, false
 			}
 		}
 	}
@@ -1588,8 +1643,8 @@ fn (mut c Checker) resolve_flow_start_closure(flow_id mem.FlowId, start_node mem
 		return state.initial_type
 	}
 	fn_k := c.sf.kind(start_node)
-	if fn_k !in [.arrow_function, .function_expression]
-		&& !(fn_k in [.method_declaration, .get_accessor, .set_accessor]
+	if fn_k != .arrow_function && fn_k != .function_expression
+		&& !((fn_k == .method_declaration || fn_k == .get_accessor || fn_k == .set_accessor)
 			&& c.sf.kind(c.sf.tree.parent(start_node)) == .object_literal_expression) {
 		return state.initial_type
 	}
@@ -1807,8 +1862,8 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		if fn_data.node != mem.nil_node_id && !state.is_prop_chain
 			&& state.target_sym != nil_global_symbol_id {
 			fn_k := c.sf.kind(fn_data.node)
-			if (fn_k in [.arrow_function, .function_expression]
-				|| (fn_k in [.method_declaration, .get_accessor, .set_accessor]
+			if ((fn_k == .arrow_function || fn_k == .function_expression)
+				|| ((fn_k == .method_declaration || fn_k == .get_accessor || fn_k == .set_accessor)
 					&& c.sf.kind(c.sf.tree.parent(fn_data.node)) == .object_literal_expression))
 				&& c.symbol_decl_container(state.target_sym) != fn_data.node && !c.is_symbol_reassigned_for_closure(state.target_sym, fn_data.node) {
 				mut outer_flow := c.bf.flow_of(fn_data.node)
@@ -2495,8 +2550,8 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 		}
 	}
 	if assume_true
-		&& k in [.property_access_expression, .element_access_expression, .call_expression]
-		&& c.optional_chain_base_matches(expr, state) {
+		&& (k == .property_access_expression || k == .element_access_expression
+			|| k == .call_expression) && c.optional_chain_base_matches(expr, state) {
 		return c.get_non_nullable_type(ty)
 	}
 	if k == .identifier {
@@ -2517,6 +2572,7 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 	return ty
 }
 
+@[noinline]
 fn (mut c Checker) get_const_alias_condition_init(expr mem.NodeId, target_sym GlobalSymbolId) ?mem.NodeId {
 	if c.narrow_alias_depth >= 3 || expr == mem.nil_node_id || c.sf.kind(expr) != .identifier {
 		return none
@@ -2568,7 +2624,7 @@ fn (mut c Checker) get_const_alias_condition_init(expr mem.NodeId, target_sym Gl
 	}
 	init_expr := flow_skip_parens(c.sf, vd.initializer)
 	ik := c.sf.kind(init_expr)
-	if ik in [.binary_expression, .prefix_unary_expression, .call_expression] {
+	if ik == .binary_expression || ik == .prefix_unary_expression || ik == .call_expression {
 		return init_expr
 	}
 	return none
@@ -2639,6 +2695,7 @@ fn (c &Checker) optional_chain_base_matches(expr_in mem.NodeId, state &FlowAnaly
 	return false
 }
 
+@[direct_array_access; noinline]
 fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) mem.TypeId {
 	// typeof x === 'string' (including optional chains `typeof a?.b === 'string'`)
 	if c.sf.kind(left) == .type_of_expression {
@@ -3039,6 +3096,7 @@ fn (c &Checker) get_tuple_or_array_elem_at(ty mem.TypeId, idx int) ?mem.TypeId {
 	return none
 }
 
+@[noinline]
 fn (mut c Checker) narrow_destructured_sibling_by_truthiness(ty mem.TypeId, disc_expr mem.NodeId, assume_true bool, state &FlowAnalysisState) ?mem.TypeId {
 	tsym_id := if state.target_sym != nil_global_symbol_id {
 		state.target_sym
@@ -3152,6 +3210,7 @@ fn (c &Checker) can_be_falsy(ty mem.TypeId) bool {
 	return false
 }
 
+@[noinline]
 fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_expr mem.NodeId, val_expr mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) ?mem.TypeId {
 	tsym_id := if state.target_sym != nil_global_symbol_id {
 		state.target_sym
@@ -3224,6 +3283,7 @@ fn (mut c Checker) narrow_destructured_sibling_by_equality(ty mem.TypeId, disc_e
 	return proj
 }
 
+@[noinline]
 fn (mut c Checker) get_destructured_discriminant_prop(ident mem.NodeId, state &FlowAnalysisState) ?string {
 	node := flow_skip_parens(c.sf, ident)
 	if c.sf.kind(node) != .identifier {
@@ -3270,6 +3330,7 @@ fn (mut c Checker) get_destructured_discriminant_prop(ident mem.NodeId, state &F
 	return if prop_name != '' { prop_name } else { none }
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_typeof(ty mem.TypeId, typeof_str string, assume_true bool) mem.TypeId {
 	target_flags := match typeof_str {
 		'string' { tf_string_like }
@@ -3460,6 +3521,7 @@ fn (mut c Checker) matches_typeof_tag(ty mem.TypeId, typeof_str string, target_f
 	return .false_
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
 	if (c.store.flags(ty) & tf_intersection) != 0 {
 		td := c.store.get(ty)
@@ -3709,18 +3771,20 @@ fn (mut c Checker) node_prop_atom(name_node mem.NodeId) mem.AtomId {
 	return c.intern_atom(c.sf.tree.text_of(name_node))
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_discriminant_property(ty_in mem.TypeId, prop_name string, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
 	return c.narrow_type_by_discriminant_property_atom(ty_in, c.intern_atom(prop_name),
 		val_ty, assume_eq, strict_eq)
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut c Checker) narrow_type_by_discriminant_property_atom(ty_in mem.TypeId, atom mem.AtomId, val_ty mem.TypeId, assume_eq bool, strict_eq bool) mem.TypeId {
 	if atom == mem.empty_atom_id {
 		return ty_in
 	}
 	mut ty := ty_in
-	if (c.store.flags(ty) & tf_union) == 0 && c.store.kind(ty) in [.type_reference, .conditional] {
+	tk_d := c.store.kind(ty)
+	if (c.store.flags(ty) & tf_union) == 0 && (tk_d == .type_reference || tk_d == .conditional) {
 		exp := c.resolve_flow_expandable_union(ty)
 		if exp != mem.nil_type_id && exp != ty && (c.store.flags(exp) & tf_union) != 0 {
 			ty = exp
@@ -3850,12 +3914,13 @@ fn (mut c Checker) narrow_type_by_discriminant_property_atom(ty_in mem.TypeId, a
 	return res
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_discriminant_truthiness(ty mem.TypeId, prop_name string, assume_true bool) mem.TypeId {
 	return c.narrow_type_by_discriminant_truthiness_atom(ty, c.intern_atom(prop_name),
 		assume_true)
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut c Checker) narrow_type_by_discriminant_truthiness_atom(ty mem.TypeId, atom mem.AtomId, assume_true bool) mem.TypeId {
 	if atom == mem.empty_atom_id {
 		return ty
@@ -3978,6 +4043,7 @@ fn (mut c Checker) narrow_type_by_discriminant_truthiness_atom(ty mem.TypeId, at
 	return res_dt
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_instanceof(ty mem.TypeId, ctor_expr mem.NodeId, assume_true bool) mem.TypeId {
 	ctor_ty := c.check_expression(ctor_expr)
 	ctors := c.get_construct_signatures_of_type(ctor_ty)
@@ -4061,6 +4127,7 @@ fn (mut c Checker) create_in_narrow_prop_object(atom mem.AtomId) mem.TypeId {
 		of_anonymous)
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_in_operator(ty mem.TypeId, prop_expr mem.NodeId, assume_true bool) mem.TypeId {
 	prop_ty := c.check_expression(prop_expr)
 	if (c.store.flags(prop_ty) & tf_string_literal) == 0 {
@@ -4145,6 +4212,7 @@ fn (mut c Checker) narrow_type_by_in_operator_atom(ty mem.TypeId, atom mem.AtomI
 	return ty
 }
 
+@[noinline]
 fn (mut c Checker) narrow_type_by_type_guard_call(ty mem.TypeId, call_node mem.NodeId, assume_true bool, state &FlowAnalysisState) mem.TypeId {
 	callee := flow_skip_parens(c.sf, c.sf.tree.expression_of(call_node))
 	args := c.sf.tree.list_slice(c.sf.tree.arguments_of(call_node))
@@ -4392,8 +4460,9 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			c.active_flow_calls.set(ckey, 1)
 			init_ty := c.check_expression(init)
 			mut eff_init := init_ty
+			eff_init_k := c.store.kind(eff_init)
 			if (c.store.flags(eff_init) & tf_union) == 0
-				&& c.store.kind(eff_init) in [.type_reference, .conditional] {
+				&& (eff_init_k == .type_reference || eff_init_k == .conditional) {
 				exp_i := c.resolve_flow_expandable_union(eff_init)
 				if exp_i != mem.nil_type_id && exp_i != eff_init {
 					eff_init = exp_i
@@ -4508,8 +4577,9 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		return ty
 	}
 	mut eff_ty := ty
+	eff_ty_k := c.store.kind(eff_ty)
 	if (c.store.flags(eff_ty) & tf_union) == 0
-		&& c.store.kind(eff_ty) in [.type_reference, .conditional] {
+		&& (eff_ty_k == .type_reference || eff_ty_k == .conditional) {
 		exp := c.resolve_flow_expandable_union(eff_ty)
 		if exp != mem.nil_type_id && exp != eff_ty {
 			eff_ty = exp
@@ -4773,12 +4843,131 @@ fn (mut c Checker) flow_discriminant_atom(idx int) mem.AtomId {
 }
 
 @[direct_array_access]
+fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int, mut ua [6]mem.TypeId) bool {
+	if ty == mem.nil_type_id || depth > 3 {
+		return false
+	}
+	f := c.store.flags(ty)
+	if (f & (tf_any | tf_unknown | tf_never | tf_type_parameter | tf_union | tf_conditional | tf_indexed_access | tf_substitution)) != 0 {
+		return false
+	}
+	if (f & tf_intersection) != 0 {
+		td := c.store.get(ty)
+		mut any_found := false
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if c.flow_extract_all_discriminants_into(m, depth + 1, mut ua) {
+				any_found = true
+			}
+		}
+		return any_found
+	}
+	if (f & tf_object) != 0 {
+		if rm := c.store.get_members(ty) {
+			if rm.props_len == 0 {
+				return false
+			}
+			d0 := c.flow_disc_atoms[0]
+			d1 := c.flow_disc_atoms[1]
+			d2 := c.flow_disc_atoms[2]
+			d3 := c.flow_disc_atoms[3]
+			d4 := c.flow_disc_atoms[4]
+			d5 := c.flow_disc_atoms[5]
+			if rm.props_len <= 64 {
+				p_view := c.store.props.view_ptr(rm.props_start, rm.props_len)
+				if !isnil(p_view) {
+					d_mask := (u64(1) << (u32(d0) & 63)) | (u64(1) << (u32(d1) & 63)) | (u64(1) << (u32(d2) & 63)) | (u64(1) << (u32(d3) & 63)) | (u64(1) << (u32(d4) & 63)) | (u64(1) << (u32(d5) & 63))
+					mut any_found := false
+					mut seen := u8(0)
+					plen := int(rm.props_len)
+					for pi in 0 .. plen {
+						p := unsafe { &p_view[pi] }
+						pa := p.name_atom
+						if ((d_mask >> (u32(pa) & 63)) & 1) == 0 {
+							continue
+						}
+						mut di := -1
+						if pa == d0 {
+							di = 0
+						} else if pa == d1 {
+							di = 1
+						} else if pa == d2 {
+							di = 2
+						} else if pa == d3 {
+							di = 3
+						} else if pa == d4 {
+							di = 4
+						} else if pa == d5 {
+							di = 5
+						} else {
+							continue
+						}
+						bit := u8(1) << di
+						if (seen & bit) != 0 {
+							continue
+						}
+						seen |= bit
+						if ua[di] == mem.nil_type_id && !p.is_optional()
+							&& p.prop_type != mem.nil_type_id
+							&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
+							ua[di] = p.prop_type
+							any_found = true
+						}
+						if seen == 0x3f {
+							break
+						}
+					}
+					return any_found
+				}
+			}
+			mut any_found := false
+			for di in 0 .. 6 {
+				if ua[di] != mem.nil_type_id {
+					continue
+				}
+				if p := c.store.find_property_in_members(rm, c.flow_disc_atoms[di]) {
+					if !p.is_optional() && p.prop_type != mem.nil_type_id
+						&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
+						ua[di] = p.prop_type
+						any_found = true
+					}
+				}
+			}
+			return any_found
+		}
+	}
+	return false
+}
+
+@[direct_array_access]
 fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.TypeId) bool {
+	if a == b {
+		return false
+	}
 	af := c.store.flags(a)
 	bf := c.store.flags(b)
 	if (af & (tf_object | tf_intersection)) == 0 || (bf & (tf_object | tf_intersection)) == 0 {
 		return false
 	}
+	can_cache := u32(a) < u32(0x7FFF_FFFF) && u32(b) < u32(0x7FFF_FFFF)
+		&& c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
+		&& c.resolving_members.len == 0
+	mut pkey := u64(0)
+	if can_cache {
+		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
+		hi := if u32(a) < u32(b) { u32(b) } else { u32(a) }
+		pkey = (u64(1) << 62) | (u64(lo) << 31) | u64(hi)
+		if c.flow_assign_cache.count() > 0 {
+			if cached := c.flow_assign_cache.get(pkey) {
+				return cached != mem.nil_type_id
+			}
+		}
+	}
+	return c.flow_objects_disjoint_by_discriminant_slow(a, b, af, bf, can_cache, pkey)
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) flow_objects_disjoint_by_discriminant_slow(a mem.TypeId, b mem.TypeId, af TypeFlags, bf TypeFlags, can_cache bool, pkey u64) bool {
 	mut has_rm_a := false
 	mut rm_a := ResolvedMembers{}
 	if (af & tf_object) != 0 {
@@ -4799,18 +4988,6 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 			}
 			rm_b = m_b
 			has_rm_b = true
-		}
-	}
-	can_cache := u32(a) < u32(0x7FFF_FFFF) && u32(b) < u32(0x7FFF_FFFF)
-		&& c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
-		&& c.resolving_members.len == 0
-	mut pkey := u64(0)
-	if can_cache {
-		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
-		hi := if u32(a) < u32(b) { u32(b) } else { u32(a) }
-		pkey = (u64(1) << 62) | (u64(lo) << 31) | u64(hi)
-		if cached := c.flow_assign_cache.get(pkey) {
-			return cached != mem.nil_type_id
 		}
 	}
 	if !c.flow_disc_atoms_init {
@@ -4891,13 +5068,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 		}
 	}
 	if !has_rm_a {
-		for di in 0 .. 6 {
-			ua := c.flow_extract_discriminant_unit_prop(a, c.flow_disc_atoms[di], 0)
-			if ua != mem.nil_type_id {
-				ua_arr[di] = ua
-				any_a = true
-			}
-		}
+		any_a = c.flow_extract_all_discriminants_into(a, 0, mut ua_arr)
 	}
 	if !any_a {
 		if can_cache {

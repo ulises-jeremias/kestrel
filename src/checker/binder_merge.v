@@ -282,12 +282,12 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		}
 		if sf.file_name != '' && sf.file_name != sf.path {
 			env.file_by_path[sf.file_name] = sf.file_id
-		}
-		if sf.file_name != '' && (sf.file_name.contains('\\') || sf.file_name.contains('/./')
-			|| sf.file_name.contains('/../') || sf.file_name.contains('//')) {
-			norm := fs.normalize_path(sf.file_name)
-			if norm != '' && norm != sf.file_name && norm != sf.path {
-				env.file_by_path[norm] = sf.file_id
+			if sf.file_name.contains('\\') || sf.file_name.contains('/./')
+				|| sf.file_name.contains('/../') || sf.file_name.contains('//') {
+				norm := fs.normalize_path(sf.file_name)
+				if norm != '' && norm != sf.file_name && norm != sf.path {
+					env.file_by_path[norm] = sf.file_id
+				}
 			}
 		}
 		env.total_identifiers += u64(sf.identifier_count)
@@ -316,7 +316,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 			if clean != '' {
 				env.resolved_import_specs.set((u64(src_fid) << 32) | u64(env.intern_atom(clean)),
 					dst_fid)
-				if !clean.starts_with('.') && !clean.starts_with('/') && clean !in env.bare_spec_to_fid {
+				if clean[0] != `.` && clean[0] != `/` && clean !in env.bare_spec_to_fid {
 					env.bare_spec_to_fid[clean] = dst_fid
 				}
 			}
@@ -964,11 +964,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 		file_counts := unsafe { &FileMergeCounts(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(FileMergeCounts)))) }
 		use_parallel := n_files >= 256 && env.local_to_global_cap >= 24_000
 		n_workers := if use_parallel {
-			if env.local_to_global_cap >= 650_000 && n_files >= 1536 {
+			if env.local_to_global_cap >= 450_000 && n_files >= 1024 {
 				8
-			} else if env.local_to_global_cap >= 450_000 && n_files >= 1024 {
+			} else if env.local_to_global_cap >= 250_000 && n_files >= 768 {
 				6
-			} else if env.local_to_global_cap >= 220_000 && n_files >= 512 {
+			} else if env.local_to_global_cap >= 120_000 && n_files >= 512 {
 				4
 			} else {
 				2
@@ -1081,7 +1081,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 				env.merge_symbols_worker(file_decl_start, file_edge_start, file_m_start,
 					file_e_start, mem_kvs, exp_kvs)
 			}
-			if total_members >= 4096 && total_exports >= 4096 {
+			if total_members >= 1024 && total_exports >= 1024 {
 				m_th := spawn populate_edge_map(&env.member_map, mem_kvs, total_members)
 				populate_edge_map(&env.export_map, exp_kvs, total_exports)
 				m_th.wait()
@@ -1237,44 +1237,16 @@ fn (mut env ProgramEnv) merge_all_files() {
 			env.module_symbols[f_idx] = mod_gid
 		}
 
-		// Merge script-file globals into env.globals
+		// Merge script-file globals into env.globals (zero-alloc direct table scan when small/unmanaged)
 		if !bf.is_effective_external_module(&env.options) && !bf.is_external_module() {
 			if bf.locals != binder.nil_symbol_table_id {
-				keys := bf.symbol_tables.keys(bf.locals)
-				for k in keys {
-					lsym_id := bf.symbol_tables.get(bf.locals, k)
-					if lsym_id == mem.nil_symbol_id {
-						continue
-					}
-					src_gid := env.get_global_id(fid, lsym_id)
-					env.merge_into_global(f_idx, lsym_id, k, src_gid)
-				}
+				env.merge_table_to_global(f_idx, fid, bf, bf.locals, false)
 			}
 		}
 
 		// Merge UMD `export as namespace X` global exports
 		if bf.global_exports != binder.nil_symbol_table_id {
-			gkeys := bf.symbol_tables.keys(bf.global_exports)
-			for gk in gkeys {
-				glsym := bf.symbol_tables.get(bf.global_exports, gk)
-				if glsym == mem.nil_symbol_id {
-					continue
-				}
-				src_gid := env.get_global_id(fid, glsym)
-				if src_gid == nil_global_symbol_id {
-					continue
-				}
-				resolved_gid := env.follow_reexport_alias(src_gid)
-				if existing := env.globals[gk] {
-					if existing != resolved_gid && existing != src_gid
-						&& env.can_symbols_merge(resolved_gid, existing) {
-						env.merge_symbol_data(resolved_gid, existing, true)
-						env.globals[gk] = resolved_gid
-					}
-				} else {
-					env.globals[gk] = resolved_gid
-				}
-			}
+			env.merge_table_to_global_reexports(fid, bf, bf.global_exports)
 		}
 
 		// Merge `declare global` blocks and `declare module "..."` ambient modules
@@ -1761,7 +1733,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 	} else if n >= 4096 {
 		128
 	} else {
-		16
+		32
 	}
 	child_dir := env.child_edges.dir_ptr
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
@@ -1981,24 +1953,147 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 	}
 }
 
-fn (mut env ProgramEnv) merge_global_augmentation_locals(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, tbl binder.SymbolTableId) {
-	if tbl == binder.nil_symbol_table_id {
+@[direct_array_access]
+fn (mut env ProgramEnv) merge_table_to_global(f_idx int, fid mem.FileId, bf &binder.BoundFile, tbl_id binder.SymbolTableId, filter_internal bool) {
+	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
 		return
 	}
-	for bk in bf.symbol_tables.keys(tbl) {
-		if !isnil(env.atoms) {
+	tbl := unsafe { &bf.symbol_tables.tables[tbl_id] }
+	if tbl.use_small {
+		n := int(tbl.small_len)
+		off := int(tbl.small_off)
+		ak := unsafe { &mem.AtomId(bf.symbol_tables.arena_keys.data) }
+		av := unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
+		for i := off; i < off + n; i++ {
+			k := unsafe { ak[i] }
+			lsym_id := unsafe { av[i] }
+			if lsym_id == mem.nil_symbol_id || k == mem.empty_atom_id {
+				continue
+			}
+			if filter_internal && !isnil(env.atoms) {
+				mut a := unsafe { env.atoms }
+				bname := a.text_view(k)
+				if bname == '' || bname == 'export=' || bname[0] == 0xfe {
+					continue
+				}
+			}
+			src_gid := env.get_global_id(fid, lsym_id)
+			env.merge_into_global(f_idx, lsym_id, k, src_gid)
+		}
+		return
+	}
+	if tbl.use_unmanaged_map && int(tbl.small_off) < bf.symbol_tables.overflow.len {
+		ov := unsafe { &bf.symbol_tables.overflow[tbl.small_off] }
+		uk := unsafe { &mem.AtomId(ov.u_keys.data) }
+		uk_len := ov.u_keys.len
+		has_vals := ov.u_vals.len == uk_len && uk_len > 0
+		uv := if has_vals {
+			unsafe { &mem.SymbolId(ov.u_vals.data) }
+		} else {
+			unsafe { &mem.SymbolId(nil) }
+		}
+		for i := 0; i < uk_len; i++ {
+			k := unsafe { uk[i] }
+			if k == mem.empty_atom_id {
+				continue
+			}
+			if filter_internal && !isnil(env.atoms) {
+				mut a := unsafe { env.atoms }
+				bname := a.text_view(k)
+				if bname == '' || bname == 'export=' || bname[0] == 0xfe {
+					continue
+				}
+			}
+			lsym_id := if has_vals {
+				unsafe { uv[i] }
+			} else {
+				mem.SymbolId(ov.u_entries.get_or_zero(u32(k)))
+			}
+			if lsym_id == mem.nil_symbol_id {
+				continue
+			}
+			src_gid := env.get_global_id(fid, lsym_id)
+			env.merge_into_global(f_idx, lsym_id, k, src_gid)
+		}
+		return
+	}
+	for k in bf.symbol_tables.keys(tbl_id) {
+		if filter_internal && !isnil(env.atoms) {
 			mut a := unsafe { env.atoms }
-			bname := a.text_view(bk)
+			bname := a.text_view(k)
 			if bname == '' || bname == 'export=' || bname[0] == 0xfe {
 				continue
 			}
 		}
-		bsym := bf.symbol_tables.get(tbl, bk)
-		if bsym != mem.nil_symbol_id {
-			bgid := env.get_global_id(sf.file_id, bsym)
-			env.merge_into_global(f_idx, bsym, bk, bgid)
+		lsym_id := bf.symbol_tables.get(tbl_id, k)
+		if lsym_id != mem.nil_symbol_id {
+			src_gid := env.get_global_id(fid, lsym_id)
+			env.merge_into_global(f_idx, lsym_id, k, src_gid)
 		}
 	}
+}
+
+@[direct_array_access]
+fn (mut env ProgramEnv) merge_table_to_global_reexports(fid mem.FileId, bf &binder.BoundFile, tbl_id binder.SymbolTableId) {
+	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
+		return
+	}
+	tbl := unsafe { &bf.symbol_tables.tables[tbl_id] }
+	if tbl.use_small {
+		n := int(tbl.small_len)
+		off := int(tbl.small_off)
+		ak := unsafe { &mem.AtomId(bf.symbol_tables.arena_keys.data) }
+		av := unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
+		for i := off; i < off + n; i++ {
+			gk := unsafe { ak[i] }
+			glsym := unsafe { av[i] }
+			if glsym == mem.nil_symbol_id || gk == mem.empty_atom_id {
+				continue
+			}
+			src_gid := env.get_global_id(fid, glsym)
+			if src_gid == nil_global_symbol_id {
+				continue
+			}
+			resolved_gid := env.follow_reexport_alias(src_gid)
+			if existing := env.globals[gk] {
+				if existing != resolved_gid && existing != src_gid
+					&& env.can_symbols_merge(resolved_gid, existing) {
+					env.merge_symbol_data(resolved_gid, existing, true)
+					env.globals[gk] = resolved_gid
+				}
+			} else {
+				env.globals[gk] = resolved_gid
+			}
+		}
+		return
+	}
+	for gk in bf.symbol_tables.keys(tbl_id) {
+		glsym := bf.symbol_tables.get(tbl_id, gk)
+		if glsym == mem.nil_symbol_id {
+			continue
+		}
+		src_gid := env.get_global_id(fid, glsym)
+		if src_gid == nil_global_symbol_id {
+			continue
+		}
+		resolved_gid := env.follow_reexport_alias(src_gid)
+		if existing := env.globals[gk] {
+			if existing != resolved_gid && existing != src_gid
+				&& env.can_symbols_merge(resolved_gid, existing) {
+				env.merge_symbol_data(resolved_gid, existing, true)
+				env.globals[gk] = resolved_gid
+			}
+		} else {
+			env.globals[gk] = resolved_gid
+		}
+	}
+}
+
+fn (mut env ProgramEnv) merge_global_augmentation_locals(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, tbl binder.SymbolTableId) {
+	if tbl == binder.nil_symbol_table_id {
+		return
+	}
+	env.merge_table_to_global(f_idx, sf.file_id, bf, tbl, true)
 }
 
 fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId) {
@@ -2652,6 +2747,10 @@ fn (mut env ProgramEnv) register_builtin_globals() {
 	}
 }
 
+const esm_js_exts = ['.ts', '.tsx', '.d.ts', '.mts', '.d.mts', '.cts', '.d.cts']
+const esm_mjs_exts = ['.mts', '.d.mts', '.ts', '.tsx', '.d.ts']
+const esm_cjs_exts = ['.cts', '.d.cts', '.ts', '.tsx', '.d.ts']
+
 pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec string) mem.FileId {
 	clean := strip_quotes(spec)
 	if clean == '' {
@@ -2694,21 +2793,21 @@ pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec str
 			// Handle .js/.mjs/.cjs -> .ts/.mts/.d.mts/.cts/.d.cts ESM specifier mapping
 			if clean.ends_with('.js') {
 				stem := joined[..joined.len - 3]
-				for ext in ['.ts', '.tsx', '.d.ts', '.mts', '.d.mts', '.cts', '.d.cts'] {
+				for ext in esm_js_exts {
 					if fid := env.file_by_path['${stem}${ext}'] {
 						return fid
 					}
 				}
 			} else if clean.ends_with('.mjs') {
 				stem := joined[..joined.len - 4]
-				for ext in ['.mts', '.d.mts', '.ts', '.tsx', '.d.ts'] {
+				for ext in esm_mjs_exts {
 					if fid := env.file_by_path['${stem}${ext}'] {
 						return fid
 					}
 				}
 			} else if clean.ends_with('.cjs') {
 				stem := joined[..joined.len - 4]
-				for ext in ['.cts', '.d.cts', '.ts', '.tsx', '.d.ts'] {
+				for ext in esm_cjs_exts {
 					if fid := env.file_by_path['${stem}${ext}'] {
 						return fid
 					}
