@@ -3,6 +3,7 @@ module checker
 import ast
 import binder
 import diag
+import math.bits
 import mem
 
 pub struct InferenceInfo {
@@ -190,21 +191,7 @@ fn (ctx &InferenceContext) find_param_index(tp mem.TypeId) int {
 	return -1
 }
 
-fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) bool {
-	if ty == mem.nil_type_id || ctx.inferences.len == 0 {
-		return false
-	}
-	d0 := c.store.get(ty)
-	if (d0.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
-		return false
-	}
-	if d0.kind == .type_parameter {
-		return ctx.find_param_index(ty) >= 0
-	}
-	tv := c.store.get_tp_var_bits(ty)
-	if (tv & 4) != 0 && (tv & 8) == 0 {
-		return false
-	}
+fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty mem.TypeId, d0 &TypeData) bool {
 	if d0.kind == .type_reference {
 		if d0.scalar1 == 0 {
 			return false
@@ -237,6 +224,24 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 		ctx.has_tp_cache.set(u64(ty), u8(if res { 2 } else { 1 }))
 	}
 	return res
+}
+
+fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) bool {
+	if ty == mem.nil_type_id || ctx.inferences.len == 0 {
+		return false
+	}
+	d0 := c.store.get(ty)
+	if (d0.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
+	if d0.kind == .type_parameter {
+		return ctx.find_param_index(ty) >= 0
+	}
+	tv := c.store.get_tp_var_bits(ty)
+	if (tv & 4) != 0 && (tv & 8) == 0 {
+		return false
+	}
+	return c.ctx_has_type_param_nonprim(mut ctx, ty, d0)
 }
 
 fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty mem.TypeId, depth int) bool {
@@ -1043,23 +1048,47 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		&& tm.ctor_sigs_len == 0 {
 		return
 	}
+	tm_ptr := if tm.props_len > 0 {
+		c.store.props.view_ptr(tm.props_start, tm.props_len)
+	} else {
+		unsafe { &PropertyInfo(nil) }
+	}
 	mut any_tp := tm.call_sigs_len > 0 || tm.ctor_sigs_len > 0
 	mut prop_tp_mask := u32(0)
 	mut has_prop_tp_mask := false
-	if !any_tp && tm.props_len > 0 {
-		if tm.props_len <= 32 {
+	mut has_unit_prop := false
+	if tm.props_len > 0 {
+		if !any_tp && tm.props_len <= 32 {
 			has_prop_tp_mask = true
 			for ti in 0 .. tm.props_len {
-				if c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
+				pt := if !isnil(tm_ptr) {
+					unsafe { tm_ptr[ti].prop_type }
+				} else {
+					c.store.prop_at(tm.props_start + ti).prop_type
+				}
+				if (c.store.flags(pt) & tf_unit) != 0 {
+					has_unit_prop = true
+				}
+				if c.ctx_has_type_param(mut ctx, pt) {
 					any_tp = true
 					prop_tp_mask |= u32(1) << ti
 				}
 			}
 		} else {
 			for ti in 0 .. tm.props_len {
-				if c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
+				pt := if !isnil(tm_ptr) {
+					unsafe { tm_ptr[ti].prop_type }
+				} else {
+					c.store.prop_at(tm.props_start + ti).prop_type
+				}
+				if !has_unit_prop && (c.store.flags(pt) & tf_unit) != 0 {
+					has_unit_prop = true
+				}
+				if !any_tp && c.ctx_has_type_param(mut ctx, pt) {
 					any_tp = true
-					break
+					if has_unit_prop {
+						break
+					}
 				}
 			}
 		}
@@ -1082,8 +1111,12 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				&& sd.type0 != mem.nil_type_id && sd.scalar0 != 0)) {
 		mut need_cnt := 0
 		for ti in 0 .. tm.props_len {
-			tp := c.store.prop_at(tm.props_start + ti)
-			need_check := (c.store.flags(tp.prop_type) & tf_unit) != 0
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
 				|| (if has_prop_tp_mask {
 					(prop_tp_mask & (u32(1) << ti)) != 0
 				} else {
@@ -1102,8 +1135,12 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			mut s_tidx := [8]u32{}
 			mut s_props := [8]PropertyInfo{}
 			for ti in 0 .. tm.props_len {
-				tp := c.store.prop_at(tm.props_start + ti)
-				need_check := (c.store.flags(tp.prop_type) & tf_unit) != 0
+				tp := if !isnil(tm_ptr) {
+					unsafe { tm_ptr[ti] }
+				} else {
+					c.store.prop_at(tm.props_start + ti)
+				}
+				need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
 					|| (if has_prop_tp_mask {
 						(prop_tp_mask & (u32(1) << ti)) != 0
 					} else {
@@ -1119,7 +1156,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				}
 				if s_lres.status == .found {
 					sp := c.instantiate_this_in_prop_to(source, source, s_lres.prop)
-					if (c.store.flags(tp.prop_type) & tf_unit) != 0
+					if has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0
 						&& (c.store.flags(sp.prop_type) & tf_unit) != 0
 						&& sp.prop_type != tp.prop_type
 						&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
@@ -1133,14 +1170,18 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			if lazy_ok {
 				for fi in 0 .. s_found_cnt {
 					ti := s_tidx[fi]
+					tp := if !isnil(tm_ptr) {
+						unsafe { tm_ptr[ti] }
+					} else {
+						c.store.prop_at(tm.props_start + ti)
+					}
 					if has_prop_tp_mask {
 						if (prop_tp_mask & (u32(1) << ti)) == 0 {
 							continue
 						}
-					} else if !c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
+					} else if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
 						continue
 					}
-					tp := c.store.prop_at(tm.props_start + ti)
 					c.infer_types(mut ctx, s_props[fi].prop_type, tp.prop_type, contravariant,
 						depth + 1)
 				}
@@ -1151,34 +1192,62 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	sm := c.resolve_structured_type_members(source)
 
 	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
-	for ti in 0 .. tm.props_len {
-		tp := c.store.prop_at(tm.props_start + ti)
-		if (c.store.flags(tp.prop_type) & tf_unit) != 0 {
-			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
-				if (c.store.flags(sp.prop_type) & tf_unit) != 0 && sp.prop_type != tp.prop_type
-					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
-					return
+	if has_unit_prop {
+		for ti in 0 .. tm.props_len {
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			if (c.store.flags(tp.prop_type) & tf_unit) != 0 {
+				if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+					if (c.store.flags(sp.prop_type) & tf_unit) != 0
+						&& sp.prop_type != tp.prop_type
+						&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
+						return
+					}
 				}
 			}
 		}
 	}
 
-	for ti in 0 .. tm.props_len {
-		if has_prop_tp_mask {
-			if (prop_tp_mask & (u32(1) << ti)) == 0 {
+	if has_prop_tp_mask {
+		mut m := prop_tp_mask
+		for m != 0 {
+			ti := bits.trailing_zeros_32(m)
+			m &= m - 1
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			}
+		}
+	} else {
+		for ti in 0 .. tm.props_len {
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			if !c.ctx_has_type_param(mut ctx, tp.prop_type) {
 				continue
 			}
-		} else if !c.ctx_has_type_param(mut ctx, c.store.prop_at(tm.props_start + ti).prop_type) {
-			continue
-		}
-		tp := c.store.prop_at(tm.props_start + ti)
-		if sp := c.store.find_property_in_members(sm, tp.name_atom) {
-			c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
+			}
 		}
 	}
 
 	// Index signature inference (e.g., Record<K, V> / { [key: string]: T })
 	if tm.indices_len > 0 {
+		sm_ptr := if sm.props_len > 0 {
+			c.store.props.view_ptr(sm.props_start, sm.props_len)
+		} else {
+			unsafe { &PropertyInfo(nil) }
+		}
 		for t_ix_i in 0 .. tm.indices_len {
 			t_ix := c.store.index_at(tm.indices_start + t_ix_i)
 			if !c.ctx_has_type_param(mut ctx, t_ix.value_type) {
@@ -1186,7 +1255,11 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			}
 			is_num_idx := (c.store.flags(t_ix.key_type) & tf_number) != 0
 			for si in 0 .. sm.props_len {
-				sp := c.store.prop_at(sm.props_start + si)
+				sp := if !isnil(sm_ptr) {
+					unsafe { sm_ptr[si] }
+				} else {
+					c.store.prop_at(sm.props_start + si)
+				}
 				if is_num_idx && !is_numeric_prop_atom(c.atom_text(sp.name_atom)) {
 					continue
 				}
@@ -1256,9 +1329,10 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	}
 }
 
+@[direct_array_access]
 pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id
-		|| source == c.store.wildcard_type || ctx.blocked {
+		|| source == c.store.wildcard_type || ctx.blocked || ctx.inferences.len == 0 {
 		return
 	}
 	if ctx.skip_identical && source == target {
@@ -1274,11 +1348,13 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		idx := ctx.find_param_index(target)
 		if idx >= 0 && !ctx.inferences[idx].is_fixed {
 			if contravariant {
-				if source !in ctx.inferences[idx].contra_candidates {
+				if ctx.inferences[idx].contra_candidates.len == 0
+					|| source !in ctx.inferences[idx].contra_candidates {
 					ctx.inferences[idx].contra_candidates << source
 				}
 			} else {
-				if source !in ctx.inferences[idx].candidates {
+				if ctx.inferences[idx].candidates.len == 0
+					|| source !in ctx.inferences[idx].candidates {
 					ctx.inferences[idx].candidates << source
 				}
 			}
@@ -1289,7 +1365,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	if (tv & 4) != 0 && (tv & 8) == 0 {
 		return
 	}
-	if !c.ctx_has_type_param(mut ctx, target) {
+	if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
 		return
 	}
 	vkey := (u64(source) << 32) | u64(target)
@@ -1343,9 +1419,16 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	}
 
 	if (sd.flags & tf_union) != 0 {
-		for si in 0 .. sd.scalar1 {
-			sm := c.store.type_list_at(sd.scalar0 + si)
-			c.infer_types(mut ctx, sm, target, contravariant, depth + 1)
+		u_ptr := c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1)
+		if !isnil(u_ptr) {
+			for si in 0 .. int(sd.scalar1) {
+				c.infer_types(mut ctx, unsafe { u_ptr[si] }, target, contravariant, depth + 1)
+			}
+		} else {
+			for si in 0 .. sd.scalar1 {
+				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + si), target,
+					contravariant, depth + 1)
+			}
 		}
 		return
 	}
@@ -1356,9 +1439,16 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	}
 
 	if (sd.flags & tf_intersection) != 0 {
-		for si in 0 .. sd.scalar1 {
-			sm := c.store.type_list_at(sd.scalar0 + si)
-			c.infer_types(mut ctx, sm, target, contravariant, depth + 1)
+		i_ptr := c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1)
+		if !isnil(i_ptr) {
+			for si in 0 .. int(sd.scalar1) {
+				c.infer_types(mut ctx, unsafe { i_ptr[si] }, target, contravariant, depth + 1)
+			}
+		} else {
+			for si in 0 .. sd.scalar1 {
+				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + si), target,
+					contravariant, depth + 1)
+			}
 		}
 		return
 	}
@@ -1394,9 +1484,23 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	if sd.kind == .type_reference && td.kind == .type_reference {
 		if sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0) {
 			n := if sd.scalar1 < td.scalar1 { sd.scalar1 } else { td.scalar1 }
-			for i in 0 .. n {
-				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + i), c.store.type_list_at(td.scalar0 + i),
+			if n == 1 {
+				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0), c.store.type_list_at(td.scalar0),
 					contravariant, depth + 1)
+				return
+			}
+			s_ptr := c.store.type_lists.view_ptr(sd.scalar0, n)
+			t_ptr := c.store.type_lists.view_ptr(td.scalar0, n)
+			if !isnil(s_ptr) && !isnil(t_ptr) {
+				for i in 0 .. int(n) {
+					c.infer_types(mut ctx, unsafe { s_ptr[i] }, unsafe { t_ptr[i] },
+						contravariant, depth + 1)
+				}
+			} else {
+				for i in 0 .. n {
+					c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + i), c.store.type_list_at(td.scalar0 + i),
+						contravariant, depth + 1)
+				}
 			}
 			return
 		}
