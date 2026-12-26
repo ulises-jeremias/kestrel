@@ -268,3 +268,58 @@ class PlainWithCtorParamDec {
 	assert !js.contains('@p1')
 	assert !js.contains('@inject')
 }
+
+fn test_sourcemap_to_json_and_free_asan_safe() {
+	mut sm := new_source_map_generator('index.js', '', '', fs.ComparePathsOptions{
+		use_case_sensitive_file_names: true
+	})
+	src_path := '/project/src/' + 'app.ts'
+	sidx := sm.add_source(src_path)
+	assert sidx == 0
+	assert sm.add_source(src_path) == 0
+	sm.set_source_content(sidx, 'export const x = 1;'.clone()) or { panic(err) }
+	sm.set_source_content(sidx, 'export const x = 2;'.clone()) or { panic(err) }
+	nidx := sm.add_name('x'.clone())
+	assert sm.add_name('x'.clone()) == nidx
+	sm.add_named_source_mapping(0, 13, sidx, 0, 13, nidx) or { panic(err) }
+
+	json_str := sm.to_json()
+	assert json_str.contains('"version":3')
+	assert json_str.contains('"sources":["/project/src/app.ts"]')
+	assert json_str.contains('"names":["x"]')
+	assert json_str.contains('"sourcesContent":["export const x = 2;"]')
+
+	raw := sm.raw_source_map()
+	assert raw.sources == ['/project/src/app.ts']
+	assert raw.names == ['x']
+
+	url := sm.base64_data_url()
+	assert url.starts_with('data:application/json;base64,')
+
+	raw_copy := sm.clone_raw_sources()
+	sm.free()
+	assert raw_copy == ['/project/src/app.ts']
+	assert src_path == '/project/src/app.ts'
+
+	// Also verify emit_file frees JS/DTS source maps without corrupting sf or EmitResult
+	mut sf := parse_frozen('/project/src/' + 'mod.ts', 'export const answer: number = 42;\n', .ts)
+	defer {
+		sf.free()
+	}
+	opts := tsmod.CompilerOptions{
+		target:          .es2022
+		module:          .esnext
+		source_map:      .ts_true
+		declaration:     .ts_true
+		declaration_map: .ts_true
+		inline_sources:  .ts_true
+		out_dir:         '/project/dist'
+		root_dir:        '/project/src'
+	}
+	res := emit_source_file_syntax_only(&sf, &opts)
+	assert res.source_maps.len == 2
+	assert res.source_maps[0].input_source_file_names == ['/project/src/mod.ts']
+	assert res.source_maps[1].input_source_file_names == ['/project/src/mod.ts']
+	assert sf.file_name == '/project/src/mod.ts'
+	assert sf.text.contains('answer')
+}

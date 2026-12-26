@@ -88,12 +88,16 @@ pub fn (mut gen SourceMapGenerator) add_source(file_name string) int {
 		fs.normalize_slashes(file_name)
 	}
 	if idx := gen.source_to_source_index[source] {
+		if unsafe { source.str != file_name.str } {
+			unsafe { source.free() }
+		}
 		return idx
 	}
 	idx := gen.sources.len
-	gen.sources << source
-	gen.raw_sources << file_name
-	gen.source_to_source_index[source] = idx
+	owned_source := if unsafe { source.str == file_name.str } { source.clone() } else { source }
+	gen.sources << owned_source
+	gen.raw_sources << file_name.clone()
+	gen.source_to_source_index[owned_source] = idx
 	return idx
 }
 
@@ -105,7 +109,10 @@ pub fn (mut gen SourceMapGenerator) set_source_content(source_index int, content
 	for gen.sources_content.len <= source_index {
 		gen.sources_content << ?string(none)
 	}
-	gen.sources_content[source_index] = content
+	if old := gen.sources_content[source_index] {
+		unsafe { old.free() }
+	}
+	gen.sources_content[source_index] = content.clone()
 }
 
 // add_name implements the emit add name operation.
@@ -114,8 +121,9 @@ pub fn (mut gen SourceMapGenerator) add_name(name string) int {
 		return idx
 	}
 	idx := gen.names.len
-	gen.names << name
-	gen.name_to_name_index[name] = idx
+	owned_name := name.clone()
+	gen.names << owned_name
+	gen.name_to_name_index[owned_name] = idx
 	return idx
 }
 
@@ -392,17 +400,42 @@ pub fn (mut gen SourceMapGenerator) add_named_source_mapping(generated_line int,
 		name_index)
 }
 
+fn clone_string_array(arr []string) []string {
+	mut out := []string{cap: arr.len}
+	for s in arr {
+		out << s.clone()
+	}
+	return out
+}
+
+fn clone_optional_string_array(arr []?string) []?string {
+	mut out := []?string{cap: arr.len}
+	for item in arr {
+		if s := item {
+			out << ?string(s.clone())
+		} else {
+			out << ?string(none)
+		}
+	}
+	return out
+}
+
+// clone_raw_sources returns deep-cloned raw source filenames owned by the caller.
+pub fn (gen &SourceMapGenerator) clone_raw_sources() []string {
+	return clone_string_array(gen.raw_sources)
+}
+
 // raw_source_map implements the emit raw source map operation.
 pub fn (mut gen SourceMapGenerator) raw_source_map() RawSourceMap {
 	gen.commit_pending_mapping()
 	return RawSourceMap{
 		version:         3
-		file:            gen.file
-		source_root:     gen.source_root
-		sources:         gen.sources.clone()
-		names:           gen.names.clone()
+		file:            gen.file.clone()
+		source_root:     gen.source_root.clone()
+		sources:         clone_string_array(gen.sources)
+		names:           clone_string_array(gen.names)
 		mappings:        gen.mappings.str()
-		sources_content: gen.sources_content.clone()
+		sources_content: clone_optional_string_array(gen.sources_content)
 	}
 }
 
@@ -436,33 +469,34 @@ pub fn append_json_string(mut sb strings.Builder, s string) {
 
 // to_json implements the emit to json operation.
 pub fn (mut gen SourceMapGenerator) to_json() string {
-	raw := gen.raw_source_map()
-	mut sb := strings.new_builder(256 + raw.mappings.len)
+	gen.commit_pending_mapping()
+	mappings := gen.mappings.str()
+	mut sb := strings.new_builder(256 + mappings.len)
 	sb.write_string('{"version":3,"file":')
-	append_json_string(mut sb, raw.file)
-	if raw.source_root.len > 0 {
+	append_json_string(mut sb, gen.file)
+	if gen.source_root.len > 0 {
 		sb.write_string(',"sourceRoot":')
-		append_json_string(mut sb, raw.source_root)
+		append_json_string(mut sb, gen.source_root)
 	}
 	sb.write_string(',"sources":[')
-	for i, s in raw.sources {
+	for i, s in gen.sources {
 		if i > 0 {
 			sb.write_u8(`,`)
 		}
 		append_json_string(mut sb, s)
 	}
 	sb.write_string('],"names":[')
-	for i, n in raw.names {
+	for i, n in gen.names {
 		if i > 0 {
 			sb.write_u8(`,`)
 		}
 		append_json_string(mut sb, n)
 	}
 	sb.write_string('],"mappings":')
-	append_json_string(mut sb, raw.mappings)
-	if raw.sources_content.len > 0 {
+	append_json_string(mut sb, mappings)
+	if gen.sources_content.len > 0 {
 		sb.write_string(',"sourcesContent":[')
-		for i, c in raw.sources_content {
+		for i, c in gen.sources_content {
 			if i > 0 {
 				sb.write_u8(`,`)
 			}
@@ -476,10 +510,7 @@ pub fn (mut gen SourceMapGenerator) to_json() string {
 	}
 	sb.write_u8(`}`)
 	unsafe {
-		raw.mappings.free()
-		raw.sources.free()
-		raw.names.free()
-		raw.sources_content.free()
+		mappings.free()
 	}
 	return unsafe { sb.str_and_free() }
 }
@@ -504,5 +535,9 @@ pub fn (mut gen SourceMapGenerator) base64_data_url() string {
 	unsafe {
 		json_str.free()
 	}
-	return 'data:application/json;base64,' + encoded
+	out := 'data:application/json;base64,' + encoded
+	unsafe {
+		encoded.free()
+	}
+	return out
 }

@@ -179,7 +179,7 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 				text:      sm_json
 			}
 			res.source_maps << SourceMapEmitResult{
-				input_source_file_names: js_printer.sm.raw_sources.clone()
+				input_source_file_names: js_printer.sm.clone_raw_sources()
 				source_map_file:         paths.source_map_file_path
 				source_map_text:         sm_json
 			}
@@ -225,7 +225,7 @@ pub fn emit_file(sf &ast.SourceFileData, options &tsmod.CompilerOptions, resolve
 				text:      dmap_json
 			}
 			res.source_maps << SourceMapEmitResult{
-				input_source_file_names: dts_printer.sm.raw_sources.clone()
+				input_source_file_names: dts_printer.sm.clone_raw_sources()
 				source_map_file:         paths.declaration_map_file_path
 				source_map_text:         dmap_json
 			}
