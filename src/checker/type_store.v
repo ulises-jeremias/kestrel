@@ -57,15 +57,10 @@ pub fn new_page_slab[T](shared bool) PageSlab[T] {
 pub fn (s &PageSlab[T]) get(id u32) &T {
 	p_idx := int(id >> slab_page_shift)
 	l_idx := int(id & slab_page_mask)
-	if s.shared {
-		cnt := stdatomic.load_u64(&s.page_count)
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
-		eff_p := if u64(p_idx) >= cnt { 0 } else { p_idx }
-		pg := unsafe { &SlabPage[T](dir[eff_p]) }
-		return unsafe { &pg.items[l_idx] }
-	}
-	eff_p := if u64(p_idx) >= s.page_count { 0 } else { p_idx }
-	pg := unsafe { &SlabPage[T](s.dir_ptr[eff_p]) }
+	cnt := stdatomic.load_u64(&s.page_count)
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
+	eff_p := if _unlikely_(u64(p_idx) >= cnt) { 0 } else { p_idx }
+	pg := unsafe { &SlabPage[T](dir[eff_p]) }
 	return unsafe { &pg.items[l_idx] }
 }
 
@@ -73,15 +68,12 @@ pub fn (s &PageSlab[T]) get(id u32) &T {
 pub fn (s &PageSlab[T]) get_unchecked(id u32) &T {
 	p_idx := int(id >> slab_page_shift)
 	l_idx := int(id & slab_page_mask)
-	if s.shared {
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[T](dir[p_idx]) }
-		return unsafe { &pg.items[l_idx] }
-	}
-	pg := unsafe { &SlabPage[T](s.dir_ptr[p_idx]) }
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[T](dir[p_idx]) }
 	return unsafe { &pg.items[l_idx] }
 }
 
+@[noinline]
 fn (mut s PageSlab[T]) ensure_page_locked(p_idx int) {
 	mut cur_count := int(if s.shared {
 		stdatomic.load_u64(&s.page_count)
@@ -116,6 +108,7 @@ fn (mut s PageSlab[T]) ensure_page_locked(p_idx int) {
 				stdatomic.store_u64(&s.pages_dir_addr, u64(new_dir))
 				s.old_dirs << voidptr(old_dir)
 			} else {
+				s.pages_dir_addr = u64(new_dir)
 				mem.free_noscan(old_dir)
 			}
 		} else {
@@ -203,10 +196,8 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		start := u32(new_len - u64(n))
 		p0 := int(start >> slab_page_shift)
 		last_p := int((start + n - 1) >> slab_page_shift)
-		if u64(last_p) >= stdatomic.load_u64(&s.page_count) {
-			s.mu.lock()
-			s.ensure_page_locked(last_p)
-			s.mu.unlock()
+		if _unlikely_(u64(last_p) >= stdatomic.load_u64(&s.page_count)) {
+			s.ensure_page_sync(last_p)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
 		if count <= 4 && p0 == last_p {
@@ -281,7 +272,9 @@ pub fn (mut s PageSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 	start := u32(s.len)
 	p0 := int(start >> slab_page_shift)
 	last_p := int((start + n - 1) >> slab_page_shift)
-	s.ensure_page_locked(last_p)
+	if _unlikely_(u64(last_p) >= s.page_count) {
+		s.ensure_page_locked(last_p)
+	}
 	if count <= 4 && p0 == last_p {
 		l0 := int(start & slab_page_mask)
 		pg := unsafe { &SlabPage[T](s.dir_ptr[p0]) }
@@ -366,16 +359,16 @@ pub fn (mut s PageSlab[T]) alloc_zeroed(count int) u32 {
 		new_len := stdatomic.add_u64(&s.len, count)
 		start := u32(new_len - u64(n))
 		last_p := int((start + n - 1) >> slab_page_shift)
-		if u64(last_p) >= stdatomic.load_u64(&s.page_count) {
-			s.mu.lock()
-			s.ensure_page_locked(last_p)
-			s.mu.unlock()
+		if _unlikely_(u64(last_p) >= stdatomic.load_u64(&s.page_count)) {
+			s.ensure_page_sync(last_p)
 		}
 		return start
 	}
 	start := u32(s.len)
 	last_p := int((start + n - 1) >> slab_page_shift)
-	s.ensure_page_locked(last_p)
+	if _unlikely_(u64(last_p) >= s.page_count) {
+		s.ensure_page_locked(last_p)
+	}
 	s.len = u64(start + n)
 	return start
 }
@@ -397,15 +390,11 @@ pub fn (s &PageSlab[T]) view_ptr(start u32, len u32) &T {
 	if first_p != last_p {
 		return nil_ptr
 	}
-	p_cnt := int(if s.shared { stdatomic.load_u64(&s.page_count) } else { s.page_count })
-	if first_p >= p_cnt {
+	p_cnt := int(stdatomic.load_u64(&s.page_count))
+	if _unlikely_(first_p >= p_cnt) {
 		return nil_ptr
 	}
-	dir := if s.shared {
-		unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
-	} else {
-		s.dir_ptr
-	}
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&s.pages_dir_addr))) }
 	pg := unsafe { &SlabPage[T](dir[first_p]) }
 	return unsafe { &pg.items[int(start & slab_page_mask)] }
 }
@@ -1226,7 +1215,7 @@ pub fn (st &TypeStore) type_list_at(idx u32) mem.TypeId {
 @[inline]
 pub fn (st &TypeStore) type_list_slice(start u32, len u32) []mem.TypeId {
 	if len == 0 {
-		return []mem.TypeId{}
+		return empty_view[mem.TypeId]()
 	}
 	p := st.type_lists.view_ptr(start, len)
 	if !isnil(p) {
@@ -1250,7 +1239,7 @@ pub fn (st &TypeStore) type_list_slice(start u32, len u32) []mem.TypeId {
 @[inline]
 pub fn (st &TypeStore) sig_list_slice(start u32, len u32) []mem.SignatureId {
 	if len == 0 {
-		return []mem.SignatureId{}
+		return empty_view[mem.SignatureId]()
 	}
 	p := st.sig_lists.view_ptr(start, len)
 	if !isnil(p) {
@@ -1274,7 +1263,7 @@ pub fn (st &TypeStore) sig_list_slice(start u32, len u32) []mem.SignatureId {
 @[inline]
 pub fn (st &TypeStore) tuple_elem_slice(start u32, len u32) []TupleElementInfo {
 	if len == 0 {
-		return []TupleElementInfo{}
+		return empty_view[TupleElementInfo]()
 	}
 	p := st.tuple_elems.view_ptr(start, len)
 	if !isnil(p) {
@@ -1298,7 +1287,7 @@ pub fn (st &TypeStore) tuple_elem_slice(start u32, len u32) []TupleElementInfo {
 @[inline]
 pub fn (st &TypeStore) sig_param_slice(start u32, len u32) []SignatureParam {
 	if len == 0 {
-		return []SignatureParam{}
+		return empty_view[SignatureParam]()
 	}
 	p := st.sig_params.view_ptr(start, len)
 	if !isnil(p) {
@@ -1683,7 +1672,7 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 @[inline]
 pub fn (st &TypeStore) prop_slice(start u32, len u32) []PropertyInfo {
 	if len == 0 {
-		return []PropertyInfo{}
+		return empty_view[PropertyInfo]()
 	}
 	p := st.props.view_ptr(start, len)
 	if !isnil(p) {
@@ -1707,7 +1696,7 @@ pub fn (st &TypeStore) prop_slice(start u32, len u32) []PropertyInfo {
 @[inline]
 pub fn (st &TypeStore) index_slice(start u32, len u32) []IndexInfo {
 	if len == 0 {
-		return []IndexInfo{}
+		return empty_view[IndexInfo]()
 	}
 	p := st.indices.view_ptr(start, len)
 	if !isnil(p) {
@@ -1730,27 +1719,19 @@ pub fn (st &TypeStore) index_slice(start u32, len u32) []IndexInfo {
 
 @[inline]
 pub fn (st &TypeStore) get_members_id(id mem.TypeId) u32 {
-	if id == mem.nil_type_id {
+	if _unlikely_(id == mem.nil_type_id) {
 		return 0
 	}
 	word_idx := u32(id) >> 1
 	p_idx := int(word_idx >> slab_page_shift)
-	shift := (u32(id) & 1) * 32
-	if st.shared {
-		cnt := stdatomic.load_u64(&st.members_ids.page_count)
-		if u64(p_idx) >= cnt {
-			return 0
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.members_ids.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
-		return u32(w >> shift)
-	}
-	if u64(p_idx) >= st.members_ids.page_count {
+	cnt := stdatomic.load_u64(&st.members_ids.page_count)
+	if _unlikely_(u64(p_idx) >= cnt) {
 		return 0
 	}
-	pg := unsafe { &SlabPage[u64](st.members_ids.dir_ptr[p_idx]) }
-	w := unsafe { pg.items[int(word_idx & slab_page_mask)] }
+	shift := (u32(id) & 1) * 32
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.members_ids.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
 	return u32(w >> shift)
 }
 
@@ -1761,10 +1742,8 @@ fn (mut st TypeStore) set_members_id_if_empty(id mem.TypeId, mid u32) u32 {
 	shift := (u32(id) & 1) * 32
 	val_shifted := u64(mid) << shift
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.members_ids.page_count) {
-			st.members_ids.mu.lock()
-			st.members_ids.ensure_page_locked(p_idx)
-			st.members_ids.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.members_ids.page_count)) {
+			st.members_ids.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.members_ids.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -1772,7 +1751,7 @@ fn (mut st TypeStore) set_members_id_if_empty(id mem.TypeId, mid u32) u32 {
 		for {
 			cur := stdatomic.load_u64(ptr)
 			existing := u32(cur >> shift)
-			if existing != 0 {
+			if _unlikely_(existing != 0) {
 				return existing
 			}
 			if stdatomic.compare_and_swap_u64(ptr, cur, cur | val_shifted) {
@@ -1780,11 +1759,13 @@ fn (mut st TypeStore) set_members_id_if_empty(id mem.TypeId, mid u32) u32 {
 			}
 		}
 	}
-	st.members_ids.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= st.members_ids.page_count) {
+		st.members_ids.ensure_page_locked(p_idx)
+	}
 	pg := unsafe { &SlabPage[u64](st.members_ids.dir_ptr[p_idx]) }
 	cur := unsafe { pg.items[l_idx] }
 	existing := u32(cur >> shift)
-	if existing != 0 {
+	if _unlikely_(existing != 0) {
 		return existing
 	}
 	unsafe {
@@ -1811,37 +1792,28 @@ pub fn (st &TypeStore) get_members(id mem.TypeId) ?&ResolvedMembers {
 
 @[inline]
 pub fn (st &TypeStore) get_rm_plain_layout(rm_id u32) u64 {
-	if rm_id == 0 {
+	if _unlikely_(rm_id == 0) {
 		return 0
 	}
 	p_idx := int(rm_id >> slab_page_shift)
 	l_idx := int(rm_id & slab_page_mask)
-	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.rm_plain_layouts.page_count) {
-			return 0
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.rm_plain_layouts.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		return stdatomic.load_u64(unsafe { &pg.items[l_idx] })
-	}
-	if u64(p_idx) >= st.rm_plain_layouts.page_count {
+	if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.rm_plain_layouts.page_count)) {
 		return 0
 	}
-	pg := unsafe { &SlabPage[u64](st.rm_plain_layouts.dir_ptr[p_idx]) }
-	return unsafe { pg.items[l_idx] }
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.rm_plain_layouts.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	return stdatomic.load_u64(unsafe { &pg.items[l_idx] })
 }
 
 pub fn (mut st TypeStore) set_rm_plain_layout_if_empty(rm_id u32, packed u64) u64 {
-	if rm_id == 0 || packed == 0 {
+	if _unlikely_(rm_id == 0 || packed == 0) {
 		return packed
 	}
 	p_idx := int(rm_id >> slab_page_shift)
 	l_idx := int(rm_id & slab_page_mask)
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.rm_plain_layouts.page_count) {
-			st.rm_plain_layouts.mu.lock()
-			st.rm_plain_layouts.ensure_page_locked(p_idx)
-			st.rm_plain_layouts.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.rm_plain_layouts.page_count)) {
+			st.rm_plain_layouts.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.rm_plain_layouts.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -1856,7 +1828,9 @@ pub fn (mut st TypeStore) set_rm_plain_layout_if_empty(rm_id u32, packed u64) u6
 			}
 		}
 	}
-	st.rm_plain_layouts.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= st.rm_plain_layouts.page_count) {
+		st.rm_plain_layouts.ensure_page_locked(p_idx)
+	}
 	pg := unsafe { &SlabPage[u64](st.rm_plain_layouts.dir_ptr[p_idx]) }
 	cur := unsafe { pg.items[l_idx] }
 	if cur != 0 {
@@ -1870,26 +1844,18 @@ pub fn (mut st TypeStore) set_rm_plain_layout_if_empty(rm_id u32, packed u64) u6
 
 @[inline]
 pub fn (st &TypeStore) get_lazy_members_id(id mem.TypeId) u32 {
-	if id == mem.nil_type_id {
+	if _unlikely_(id == mem.nil_type_id) {
 		return 0
 	}
 	word_idx := u32(id) >> 1
 	p_idx := int(word_idx >> slab_page_shift)
-	shift := (u32(id) & 1) * 32
-	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.lazy_members_ids.page_count) {
-			return 0
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.lazy_members_ids.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
-		return u32(w >> shift)
-	}
-	if u64(p_idx) >= st.lazy_members_ids.page_count {
+	if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.lazy_members_ids.page_count)) {
 		return 0
 	}
-	pg := unsafe { &SlabPage[u64](st.lazy_members_ids.dir_ptr[p_idx]) }
-	w := unsafe { pg.items[int(word_idx & slab_page_mask)] }
+	shift := (u32(id) & 1) * 32
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.lazy_members_ids.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
 	return u32(w >> shift)
 }
 
@@ -1900,10 +1866,8 @@ pub fn (mut st TypeStore) set_lazy_members_id_if_empty(id mem.TypeId, lid u32) u
 	shift := (u32(id) & 1) * 32
 	val_shifted := u64(lid) << shift
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.lazy_members_ids.page_count) {
-			st.lazy_members_ids.mu.lock()
-			st.lazy_members_ids.ensure_page_locked(p_idx)
-			st.lazy_members_ids.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.lazy_members_ids.page_count)) {
+			st.lazy_members_ids.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.lazy_members_ids.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -1919,7 +1883,9 @@ pub fn (mut st TypeStore) set_lazy_members_id_if_empty(id mem.TypeId, lid u32) u
 			}
 		}
 	}
-	st.lazy_members_ids.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= st.lazy_members_ids.page_count) {
+		st.lazy_members_ids.ensure_page_locked(p_idx)
+	}
 	pg := unsafe { &SlabPage[u64](st.lazy_members_ids.dir_ptr[p_idx]) }
 	cur := unsafe { pg.items[l_idx] }
 	existing := u32(cur >> shift)
@@ -1936,19 +1902,12 @@ pub fn (mut st TypeStore) set_lazy_members_id_if_empty(id mem.TypeId, lid u32) u
 pub fn (st &TypeStore) get_lazy_prop_slot(slot_idx u32) u64 {
 	p_idx := int(slot_idx >> slab_page_shift)
 	l_idx := int(slot_idx & slab_page_mask)
-	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.lazy_prop_types.page_count) {
-			return 0
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.lazy_prop_types.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		return stdatomic.load_u64(unsafe { &pg.items[l_idx] })
-	}
-	if u64(p_idx) >= st.lazy_prop_types.page_count {
+	if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.lazy_prop_types.page_count)) {
 		return 0
 	}
-	pg := unsafe { &SlabPage[u64](st.lazy_prop_types.dir_ptr[p_idx]) }
-	return unsafe { pg.items[l_idx] }
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.lazy_prop_types.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	return stdatomic.load_u64(unsafe { &pg.items[l_idx] })
 }
 
 @[inline]
@@ -1977,8 +1936,8 @@ pub fn (mut st TypeStore) cas_lazy_prop_slot(slot_idx u32, pt mem.TypeId, wt mem
 }
 
 pub fn (mut st TypeStore) alloc_temp_members_for_cycle(props []PropertyInfo) &ResolvedMembers {
-	return st.alloc_temp_members_for_cycle_full(props, []mem.SignatureId{}, []mem.SignatureId{},
-		[]IndexInfo{})
+	return st.alloc_temp_members_for_cycle_full(props, empty_view[mem.SignatureId](),
+		empty_view[mem.SignatureId](), empty_view[IndexInfo]())
 }
 
 pub fn (mut st TypeStore) alloc_temp_members_for_cycle_full(props []PropertyInfo, calls []mem.SignatureId, ctors []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
@@ -2256,6 +2215,51 @@ fn alloc_members_raw_cb(raw voidptr) u32 {
 	}
 }
 
+@[direct_array_access; noinline; unsafe]
+fn (st &TypeStore) summarize_indices_for_members(indices_ptr &IndexInfo, indices_len int) (bool, mem.TypeId, bool, bool, mem.TypeId, bool) {
+	mut has_str_ix := false
+	mut str_ix_ty := mem.nil_type_id
+	mut str_ix_ro := false
+	mut has_num_ix := false
+	mut num_ix_ty := mem.nil_type_id
+	mut num_ix_ro := false
+	unsafe {
+		for i in 0 .. indices_len {
+			ix := indices_ptr[i]
+			kf := st.flags(ix.key_type)
+			if (kf & tf_union) != 0 {
+				kd := st.types.get_unchecked(u32(ix.key_type))
+				for mi in 0 .. kd.scalar1 {
+					mk := st.type_list_at(kd.scalar0 + mi)
+					mf := st.flags(mk)
+					if (mf & tf_string) != 0 {
+						has_str_ix = true
+						str_ix_ty = ix.value_type
+						str_ix_ro = ix.is_readonly
+					}
+					if (mf & tf_number) != 0 {
+						has_num_ix = true
+						num_ix_ty = ix.value_type
+						num_ix_ro = ix.is_readonly
+					}
+				}
+			} else {
+				if (kf & tf_string) != 0 {
+					has_str_ix = true
+					str_ix_ty = ix.value_type
+					str_ix_ro = ix.is_readonly
+				}
+				if (kf & tf_number) != 0 {
+					has_num_ix = true
+					num_ix_ty = ix.value_type
+					num_ix_ro = ix.is_readonly
+				}
+			}
+		}
+	}
+	return has_str_ix, str_ix_ty, str_ix_ro, has_num_ix, num_ix_ty, num_ix_ro
+}
+
 @[direct_array_access; unsafe]
 fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
 	if calls_len == 0 && ctors_len == 0 && indices_len == 0 {
@@ -2299,38 +2303,9 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 	mut has_num_ix := false
 	mut num_ix_ty := mem.nil_type_id
 	mut num_ix_ro := false
-	unsafe {
-		for i in 0 .. int(indices_len) {
-			ix := indices_ptr[i]
-			kf := st.flags(ix.key_type)
-			if (kf & tf_union) != 0 {
-				kd := st.types.get_unchecked(u32(ix.key_type))
-				for mi in 0 .. kd.scalar1 {
-					mk := st.type_list_at(kd.scalar0 + mi)
-					mf := st.flags(mk)
-					if (mf & tf_string) != 0 {
-						has_str_ix = true
-						str_ix_ty = ix.value_type
-						str_ix_ro = ix.is_readonly
-					}
-					if (mf & tf_number) != 0 {
-						has_num_ix = true
-						num_ix_ty = ix.value_type
-						num_ix_ro = ix.is_readonly
-					}
-				}
-			} else {
-				if (kf & tf_string) != 0 {
-					has_str_ix = true
-					str_ix_ty = ix.value_type
-					str_ix_ro = ix.is_readonly
-				}
-				if (kf & tf_number) != 0 {
-					has_num_ix = true
-					num_ix_ty = ix.value_type
-					num_ix_ro = ix.is_readonly
-				}
-			}
+	if _unlikely_(indices_len > 0) {
+		has_str_ix, str_ix_ty, str_ix_ro, has_num_ix, num_ix_ty, num_ix_ro = unsafe {
+			st.summarize_indices_for_members(indices_ptr, int(indices_len))
 		}
 	}
 	unsafe {
@@ -2485,31 +2460,23 @@ pub fn (mut st TypeStore) set_type_object_flags(id mem.TypeId, bits ObjectFlags)
 // Keeps TypeData immutable after publication (zero TSAN data races).
 @[inline]
 pub fn (st &TypeStore) get_tp_var_bits(id mem.TypeId) u8 {
-	if id == mem.nil_type_id {
+	if _unlikely_(id == mem.nil_type_id) {
 		return 0
 	}
 	word_idx := u32(id) >> 4
 	p_idx := int(word_idx >> slab_page_shift)
-	if st.shared {
-		cnt := stdatomic.load_u64(&st.tp_var_bits.page_count)
-		if u64(p_idx) >= cnt {
-			return 0
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.tp_var_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
-		return u8((w >> ((u32(id) & 15) * 4)) & 0xf)
-	}
-	if u64(p_idx) >= st.tp_var_bits.page_count {
+	cnt := stdatomic.load_u64(&st.tp_var_bits.page_count)
+	if _unlikely_(u64(p_idx) >= cnt) {
 		return 0
 	}
-	pg := unsafe { &SlabPage[u64](st.tp_var_bits.dir_ptr[p_idx]) }
-	w := unsafe { pg.items[int(word_idx & slab_page_mask)] }
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.tp_var_bits.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
 	return u8((w >> ((u32(id) & 15) * 4)) & 0xf)
 }
 
 pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
-	if id == mem.nil_type_id || bits == 0 {
+	if _unlikely_(id == mem.nil_type_id || bits == 0) {
 		return
 	}
 	word_idx := u32(id) >> 4
@@ -2517,10 +2484,8 @@ pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
 	l_idx := int(word_idx & slab_page_mask)
 	mask := u64(bits & 0xf) << ((u32(id) & 15) * 4)
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.tp_var_bits.page_count) {
-			st.tp_var_bits.mu.lock()
-			st.tp_var_bits.ensure_page_locked(p_idx)
-			st.tp_var_bits.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.tp_var_bits.page_count)) {
+			st.tp_var_bits.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.tp_var_bits.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -2535,7 +2500,9 @@ pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
 			}
 		}
 	}
-	st.tp_var_bits.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= st.tp_var_bits.page_count) {
+		st.tp_var_bits.ensure_page_locked(p_idx)
+	}
 	pg := unsafe { &SlabPage[u64](st.tp_var_bits.dir_ptr[p_idx]) }
 	unsafe {
 		pg.items[l_idx] |= mask
@@ -2546,31 +2513,23 @@ pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
 // Distinguishes outer free type parameters from a generic signature's own bound type parameters.
 @[inline]
 pub fn (st &TypeStore) get_sig_tp_var_bits(id mem.SignatureId) u8 {
-	if id == mem.nil_signature_id {
+	if _unlikely_(id == mem.nil_signature_id) {
 		return 0
 	}
 	word_idx := u32(id) >> 5
 	p_idx := int(word_idx >> slab_page_shift)
-	if st.shared {
-		cnt := stdatomic.load_u64(&st.sig_tp_var_bits.page_count)
-		if u64(p_idx) >= cnt {
-			return 0
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
-		return u8((w >> ((u32(id) & 31) * 2)) & 0x3)
-	}
-	if u64(p_idx) >= st.sig_tp_var_bits.page_count {
+	cnt := stdatomic.load_u64(&st.sig_tp_var_bits.page_count)
+	if _unlikely_(u64(p_idx) >= cnt) {
 		return 0
 	}
-	pg := unsafe { &SlabPage[u64](st.sig_tp_var_bits.dir_ptr[p_idx]) }
-	w := unsafe { pg.items[int(word_idx & slab_page_mask)] }
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
 	return u8((w >> ((u32(id) & 31) * 2)) & 0x3)
 }
 
 pub fn (mut st TypeStore) set_sig_tp_var_bits(id mem.SignatureId, bits u8) {
-	if id == mem.nil_signature_id || bits == 0 {
+	if _unlikely_(id == mem.nil_signature_id || bits == 0) {
 		return
 	}
 	word_idx := u32(id) >> 5
@@ -2578,10 +2537,8 @@ pub fn (mut st TypeStore) set_sig_tp_var_bits(id mem.SignatureId, bits u8) {
 	l_idx := int(word_idx & slab_page_mask)
 	mask := u64(bits & 0x3) << ((u32(id) & 31) * 2)
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.sig_tp_var_bits.page_count) {
-			st.sig_tp_var_bits.mu.lock()
-			st.sig_tp_var_bits.ensure_page_locked(p_idx)
-			st.sig_tp_var_bits.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.sig_tp_var_bits.page_count)) {
+			st.sig_tp_var_bits.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -2596,7 +2553,9 @@ pub fn (mut st TypeStore) set_sig_tp_var_bits(id mem.SignatureId, bits u8) {
 			}
 		}
 	}
-	st.sig_tp_var_bits.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= st.sig_tp_var_bits.page_count) {
+		st.sig_tp_var_bits.ensure_page_locked(p_idx)
+	}
 	pg := unsafe { &SlabPage[u64](st.sig_tp_var_bits.dir_ptr[p_idx]) }
 	unsafe {
 		pg.items[l_idx] |= mask
@@ -2604,7 +2563,7 @@ pub fn (mut st TypeStore) set_sig_tp_var_bits(id mem.SignatureId, bits u8) {
 }
 
 pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
-	if id == mem.nil_signature_id {
+	if _unlikely_(id == mem.nil_signature_id) {
 		return
 	}
 	word_idx := u32(id) >> 5
@@ -2612,7 +2571,7 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 	l_idx := int(word_idx & slab_page_mask)
 	clear_mask := u64(0x3) << ((u32(id) & 31) * 2)
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.sig_tp_var_bits.page_count) {
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.sig_tp_var_bits.page_count)) {
 			return
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.sig_tp_var_bits.pages_dir_addr))) }
@@ -2628,7 +2587,7 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 			}
 		}
 	}
-	if u64(p_idx) >= st.sig_tp_var_bits.page_count {
+	if _unlikely_(u64(p_idx) >= st.sig_tp_var_bits.page_count) {
 		return
 	}
 	pg := unsafe { &SlabPage[u64](st.sig_tp_var_bits.dir_ptr[p_idx]) }
@@ -2639,39 +2598,26 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 
 @[inline]
 pub fn (st &TypeStore) has_this_type(id mem.TypeId) bool {
-	if id == mem.nil_type_id {
+	if _unlikely_(id == mem.nil_type_id) {
 		return false
 	}
-	if st.shared {
-		if stdatomic.load_u64(&st.has_this_count) == 0 {
-			return false
-		}
-		word_idx := u32(id) >> 6
-		p_idx := int(word_idx >> slab_page_shift)
-		cnt := stdatomic.load_u64(&st.has_this_type_bits.page_count)
-		if u64(p_idx) >= cnt {
-			return false
-		}
-		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.has_this_type_bits.pages_dir_addr))) }
-		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
-		w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
-		return (w & (u64(1) << (u32(id) & 63))) != 0
-	}
-	if st.has_this_count == 0 {
+	if stdatomic.load_u64(&st.has_this_count) == 0 {
 		return false
 	}
 	word_idx := u32(id) >> 6
 	p_idx := int(word_idx >> slab_page_shift)
-	if u64(p_idx) >= st.has_this_type_bits.page_count {
+	cnt := stdatomic.load_u64(&st.has_this_type_bits.page_count)
+	if _unlikely_(u64(p_idx) >= cnt) {
 		return false
 	}
-	pg := unsafe { &SlabPage[u64](st.has_this_type_bits.dir_ptr[p_idx]) }
-	w := unsafe { pg.items[int(word_idx & slab_page_mask)] }
+	dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.has_this_type_bits.pages_dir_addr))) }
+	pg := unsafe { &SlabPage[u64](dir[p_idx]) }
+	w := stdatomic.load_u64(unsafe { &pg.items[int(word_idx & slab_page_mask)] })
 	return (w & (u64(1) << (u32(id) & 63))) != 0
 }
 
 pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
-	if id == mem.nil_type_id {
+	if _unlikely_(id == mem.nil_type_id) {
 		return
 	}
 	word_idx := u32(id) >> 6
@@ -2679,10 +2625,8 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 	l_idx := int(word_idx & slab_page_mask)
 	mask := u64(1) << (u32(id) & 63)
 	if st.shared {
-		if u64(p_idx) >= stdatomic.load_u64(&st.has_this_type_bits.page_count) {
-			st.has_this_type_bits.mu.lock()
-			st.has_this_type_bits.ensure_page_locked(p_idx)
-			st.has_this_type_bits.mu.unlock()
+		if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.has_this_type_bits.page_count)) {
+			st.has_this_type_bits.ensure_page_sync(p_idx)
 		}
 		dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.has_this_type_bits.pages_dir_addr))) }
 		pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -2698,7 +2642,9 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 			}
 		}
 	}
-	st.has_this_type_bits.ensure_page_locked(p_idx)
+	if _unlikely_(u64(p_idx) >= st.has_this_type_bits.page_count) {
+		st.has_this_type_bits.ensure_page_locked(p_idx)
+	}
 	pg := unsafe { &SlabPage[u64](st.has_this_type_bits.dir_ptr[p_idx]) }
 	unsafe {
 		if (pg.items[l_idx] & mask) == 0 {
@@ -3471,16 +3417,57 @@ pub fn (mut st TypeStore) with_prop_types(p PropertyInfo, prop_type mem.TypeId, 
 	return out
 }
 
+@[inline; noalloc]
+fn tp_mask_bit(tp mem.TypeId) u64 {
+	return u64(1) << (u32(tp) & 63)
+}
+
+@[inline]
+pub fn (st &TypeStore) mapper_sources_mask(m MapperId) u64 {
+	if _unlikely_(m == nil_mapper_id) {
+		return u64(0)
+	}
+	return st.mappers.get_unchecked(u32(m)).sources_mask
+}
+
 pub fn (mut st TypeStore) alloc_mapper(md MapperData) MapperId {
-	return MapperId(st.mappers.alloc_one(md))
+	mut eff := md
+	if eff.sources_mask == 0 {
+		match eff.kind {
+			.simple {
+				if eff.val0 != 0 {
+					eff.sources_mask = tp_mask_bit(mem.TypeId(eff.val0))
+				}
+			}
+			.array {
+				if eff.val1 > 64 {
+					eff.sources_mask = ~u64(0)
+				} else if eff.val1 > 0 {
+					mut mask := u64(0)
+					for i in 0 .. eff.val1 {
+						mask |= tp_mask_bit(st.mapper_pairs.get(eff.val0 + i).source)
+					}
+					eff.sources_mask = mask
+				}
+			}
+			.merged {
+				eff.sources_mask = st.mapper_sources_mask(MapperId(eff.val0)) | st.mapper_sources_mask(MapperId(eff.val1))
+			}
+			.function {
+				eff.sources_mask = ~u64(0)
+			}
+		}
+	}
+	return MapperId(st.mappers.alloc_one(eff))
 }
 
 fn create_simple_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	return u32(ctx.st.alloc_mapper(MapperData{
-		kind: .simple
-		val0: ctx.a
-		val1: ctx.b
+		kind:         .simple
+		val0:         ctx.a
+		val1:         ctx.b
+		sources_mask: tp_mask_bit(mem.TypeId(ctx.a))
 	}))
 }
 
@@ -3515,11 +3502,14 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreMapperCtx(raw) }
 	mut p_st := u32(0)
 	mut p_ln := u32(0)
+	mut mask := if ctx.n > 64 { ~u64(0) } else { u64(0) }
 	if ctx.n <= 16 {
 		mut buf := [16]MapperPair{}
 		for i in 0 .. ctx.n {
+			s := ctx.sources[i]
+			mask |= tp_mask_bit(s)
 			buf[i] = MapperPair{
-				source: ctx.sources[i]
+				source: s
 				target: ctx.targets[i]
 			}
 		}
@@ -3527,8 +3517,12 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 	} else {
 		mut pairs := []MapperPair{cap: ctx.n}
 		for i in 0 .. ctx.n {
+			s := ctx.sources[i]
+			if ctx.n <= 64 {
+				mask |= tp_mask_bit(s)
+			}
 			pairs << MapperPair{
-				source: ctx.sources[i]
+				source: s
 				target: ctx.targets[i]
 			}
 		}
@@ -3538,18 +3532,21 @@ fn alloc_array_mapper_cb(raw voidptr) u32 {
 		}
 	}
 	return u32(ctx.st.alloc_mapper(MapperData{
-		kind: .array
-		val0: p_st
-		val1: p_ln
+		kind:         .array
+		val0:         p_st
+		val1:         p_ln
+		sources_mask: mask
 	}))
 }
 
 fn create_merged_mapper_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
+	mask := ctx.st.mapper_sources_mask(MapperId(ctx.a)) | ctx.st.mapper_sources_mask(MapperId(ctx.b))
 	return u32(ctx.st.alloc_mapper(MapperData{
-		kind: .merged
-		val0: ctx.a
-		val1: ctx.b
+		kind:         .merged
+		val0:         ctx.a
+		val1:         ctx.b
+		sources_mask: mask
 	}))
 }
 
@@ -3588,6 +3585,15 @@ fn create_fn_type_by_sig_cb(raw voidptr) u32 {
 	return u32(tid)
 }
 
+@[noinline]
+fn (mut st TypeStore) ensure_shared_fn_type_by_sig() {
+	st.types.mu.lock()
+	if isnil(st.shared_fn_type_by_sig) {
+		st.shared_fn_type_by_sig = mem.new_shared_pair_map_with_cap(16)
+	}
+	st.types.mu.unlock()
+}
+
 pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_flags ObjectFlags) mem.TypeId {
 	if sig == mem.nil_signature_id {
 		return st.empty_object_type
@@ -3615,10 +3621,8 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				scalar0:      u32(sig)
 			})
 			st.maybe_stamp_fn_tp_bits(tid, sig)
-			if u64(p_idx) >= stdatomic.load_u64(&st.fn_types_by_sig.page_count) {
-				st.fn_types_by_sig.mu.lock()
-				st.fn_types_by_sig.ensure_page_locked(p_idx)
-				st.fn_types_by_sig.mu.unlock()
+			if _unlikely_(u64(p_idx) >= stdatomic.load_u64(&st.fn_types_by_sig.page_count)) {
+				st.fn_types_by_sig.ensure_page_sync(p_idx)
 			}
 			dir := unsafe { &voidptr(voidptr(stdatomic.load_u64(&st.fn_types_by_sig.pages_dir_addr))) }
 			pg := unsafe { &SlabPage[u64](dir[p_idx]) }
@@ -3627,7 +3631,7 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 			for {
 				cur := stdatomic.load_u64(ptr)
 				ex := u32(cur >> shift)
-				if ex != 0 {
+				if _unlikely_(ex != 0) {
 					return mem.TypeId(ex)
 				}
 				if stdatomic.compare_and_swap_u64(ptr, cur, cur | val_shifted) {
@@ -3650,7 +3654,9 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 				scalar0:      u32(sig)
 			})
 			st.maybe_stamp_fn_tp_bits(tid, sig)
-			st.fn_types_by_sig.ensure_page_locked(p_idx)
+			if _unlikely_(u64(p_idx) >= st.fn_types_by_sig.page_count) {
+				st.fn_types_by_sig.ensure_page_locked(p_idx)
+			}
 			pg := unsafe { &SlabPage[u64](st.fn_types_by_sig.dir_ptr[p_idx]) }
 			unsafe {
 				pg.items[l_idx] |= u64(tid) << shift
@@ -3660,12 +3666,8 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 	}
 	key := (u64(sig) << 32) | u64(eff_flags)
 	if st.shared {
-		if isnil(st.shared_fn_type_by_sig) {
-			st.types.mu.lock()
-			if isnil(st.shared_fn_type_by_sig) {
-				st.shared_fn_type_by_sig = mem.new_shared_pair_map_with_cap(16)
-			}
-			st.types.mu.unlock()
+		if _unlikely_(isnil(st.shared_fn_type_by_sig)) {
+			st.ensure_shared_fn_type_by_sig()
 		}
 		if existing := st.shared_fn_type_by_sig.get(key) {
 			return mem.TypeId(existing)
@@ -3729,9 +3731,10 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 		return existing
 	}
 	mid := st.alloc_mapper(MapperData{
-		kind: .simple
-		val0: u32(src)
-		val1: u32(eff_tgt)
+		kind:         .simple
+		val0:         u32(src)
+		val1:         u32(eff_tgt)
+		sources_mask: tp_mask_bit(src)
 	})
 	st.simple_mapper_map.set(key, mid)
 	return mid
@@ -3777,9 +3780,10 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 			return existing
 		}
 		mid := st.alloc_mapper(MapperData{
-			kind: .simple
-			val0: u32(s0)
-			val1: u32(tgt)
+			kind:         .simple
+			val0:         u32(s0)
+			val1:         u32(tgt)
+			sources_mask: tp_mask_bit(s0)
 		})
 		st.simple_mapper_map.set(key, mid)
 		return mid
@@ -3934,9 +3938,10 @@ pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperI
 		return existing
 	}
 	mid := st.alloc_mapper(MapperData{
-		kind: .merged
-		val0: u32(m1)
-		val1: u32(m2)
+		kind:         .merged
+		val0:         u32(m1)
+		val1:         u32(m2)
+		sources_mask: st.mapper_sources_mask(m1) | st.mapper_sources_mask(m2)
 	})
 	st.merged_mapper_map.set(key, mid)
 	return mid

@@ -723,12 +723,13 @@ pub enum MapperKind as u8 {
 	function = 3
 }
 
-// Compact MapperData (12 bytes, zero V pointers)
+// Compact MapperData (24 bytes, zero V pointers)
 pub struct MapperData {
 pub mut:
-	kind MapperKind
-	val0 u32 // simple: source; array: list_start; merged: mapper1
-	val1 u32 // simple: target; array: list_len; merged: mapper2
+	kind         MapperKind
+	val0         u32 // simple: source; array: list_start; merged: mapper1
+	val1         u32 // simple: target; array: list_len; merged: mapper2
+	sources_mask u64 // 64-bit bitset of source TypeIds (1<<(u32(tp)&63)); ~u64(0) if >64 or non-simple/function
 }
 
 @[inline]

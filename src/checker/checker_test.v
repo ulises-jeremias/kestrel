@@ -682,7 +682,7 @@ void AllErr; void t1; void outStr;
 }
 
 fn test_wave27_regressions_and_sizes() {
-	assert sizeof(MapperData) == 12
+	assert sizeof(MapperData) == 24
 
 	// 1. ExpectTypeOf self-referential generic constraint + BoundFunction/Parameters/ReturnType (no R leak)
 	res := run_check_with_options([
@@ -1948,4 +1948,97 @@ fn test_wave41_shared_dts_capacity_and_union_isect_hashing() {
 
 	st_big.free()
 	atoms.free()
+}
+
+fn test_wave42_slab_unified_dir_grow_and_mapper_mask() {
+	for is_shared in [false, true] {
+		mut atoms := mem.new_atom_table()
+		mut st := new_type_store_sized(is_shared, atoms, 65536)
+
+		// 1. Allocate > 16 pages (16 * 1024 = 16384 items) to force dir_ptr growth & pages_dir_addr update
+		mut last_tid := mem.nil_type_id
+		for i in 0 .. 17000 {
+			tid := st.alloc_raw_type(TypeData{
+				flags:   tf_object
+				kind:    .object
+				scalar0: u32(i + 1)
+			})
+			last_tid = tid
+		}
+		assert st.get(last_tid).scalar0 == 17000
+		assert st.set_members_id_if_empty(last_tid, 42) == 42
+		assert st.get_members_id(last_tid) == 42
+		assert st.set_members_id_if_empty(last_tid, 99) == 42
+		st.set_tp_var_bits(last_tid, 5)
+		assert st.get_tp_var_bits(last_tid) == 5
+		st.set_has_this_type(last_tid)
+		assert st.has_this_type(last_tid)
+		assert st.set_rm_plain_layout_if_empty(1200, 0x1234_5678_9abc) == 0x1234_5678_9abc
+		assert st.get_rm_plain_layout(1200) == 0x1234_5678_9abc
+		assert st.set_lazy_members_id_if_empty(last_tid, 77) == 77
+		assert st.get_lazy_members_id(last_tid) == 77
+
+		// 2. Signature tp_var_bits across pages + clear
+		sig := st.alloc_signature(SignatureData{
+			kind:              .call
+			resolved_ret_type: st.number_type
+		})
+		st.set_sig_tp_var_bits(sig, 1)
+		assert st.get_sig_tp_var_bits(sig) == 1
+		st.clear_sig_tp_var_bits(sig)
+		assert st.get_sig_tp_var_bits(sig) == 0
+
+		// 3. MapperData sources_mask across simple / array / merged / >64 / function
+		assert st.mapper_sources_mask(nil_mapper_id) == u64(0)
+		tp1 := st.alloc_raw_type(TypeData{
+			flags: tf_type_parameter
+			kind:  .type_parameter
+		})
+		tp2 := st.alloc_raw_type(TypeData{
+			flags: tf_type_parameter
+			kind:  .type_parameter
+		})
+		m_simple := st.create_simple_type_mapper(tp1, st.string_type)
+		assert st.mapper_sources_mask(m_simple) == (u64(1) << (u32(tp1) & 63))
+		m_arr := st.create_type_mapper([tp1, tp2], [st.string_type, st.number_type])
+		assert st.mapper_sources_mask(m_arr) == ((u64(1) << (u32(tp1) & 63)) | (u64(1) << (u32(tp2) & 63)))
+		m_simple2 := st.create_simple_type_mapper(tp2, st.boolean_type)
+		m_merged := st.combine_type_mappers(m_simple, m_simple2)
+		assert st.mapper_sources_mask(m_merged) == ((u64(1) << (u32(tp1) & 63)) | (u64(1) << (u32(tp2) & 63)))
+
+		mut big_tps := []mem.TypeId{cap: 65}
+		mut big_vals := []mem.TypeId{cap: 65}
+		for _ in 0 .. 65 {
+			big_tps << st.alloc_raw_type(TypeData{
+				flags: tf_type_parameter
+				kind:  .type_parameter
+			})
+			big_vals << st.number_type
+		}
+		m_big := st.create_type_mapper(big_tps, big_vals)
+		assert st.mapper_sources_mask(m_big) == ~u64(0)
+		unsafe {
+			big_tps.free()
+			big_vals.free()
+		}
+
+		m_fn := st.alloc_mapper(MapperData{
+			kind: .function
+			val0: 1
+		})
+		assert st.mapper_sources_mask(m_fn) == ~u64(0)
+		m_merged_fn := st.combine_type_mappers(m_simple, m_fn)
+		assert st.mapper_sources_mask(m_merged_fn) == ~u64(0)
+
+		// 4. empty_view slice returns length 0 cleanly
+		assert st.type_list_slice(0, 0).len == 0
+		assert st.sig_list_slice(0, 0).len == 0
+		assert st.tuple_elem_slice(0, 0).len == 0
+		assert st.sig_param_slice(0, 0).len == 0
+		assert st.prop_slice(0, 0).len == 0
+		assert st.index_slice(0, 0).len == 0
+
+		st.free()
+		atoms.free()
+	}
 }
