@@ -134,7 +134,13 @@ pub mut:
 fn (mut b BoundFile) ensure_local_symbol() {
 	if (b.lazy_init_mask & bf_map_local_symbol) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_local_sym = new_unmanaged_map_u32(4)
+			mut hint := if !isnil(b.sf) { b.sf.node_count / 96 } else { 4 }
+			if hint < 4 {
+				hint = 4
+			} else if hint > 512 {
+				hint = 512
+			}
+			b.u_local_sym = new_unmanaged_map_u32(hint)
 		} else {
 			b.node_to_local_symbol = mem.new_flat_map_u32(4)
 		}
@@ -149,8 +155,8 @@ fn (mut b BoundFile) ensure_locals() {
 			mut hint := if !isnil(b.sf) { b.sf.node_count / 24 } else { 4 }
 			if hint < 4 {
 				hint = 4
-			} else if hint > 128 {
-				hint = 128
+			} else if hint > 2048 {
+				hint = 2048
 			}
 			b.u_locals = new_unmanaged_map_u32(hint)
 		} else {
@@ -164,7 +170,13 @@ fn (mut b BoundFile) ensure_locals() {
 fn (mut b BoundFile) ensure_next_container() {
 	if (b.lazy_init_mask & bf_map_next_container) == 0 {
 		if b.use_unmanaged_maps {
-			b.u_next_cont = new_unmanaged_map_u32(4)
+			mut hint := if !isnil(b.sf) { b.sf.node_count / 96 } else { 4 }
+			if hint < 4 {
+				hint = 4
+			} else if hint > 512 {
+				hint = 512
+			}
+			b.u_next_cont = new_unmanaged_map_u32(hint)
 		} else {
 			b.node_to_next_container = mem.new_flat_map_u32(4)
 		}
@@ -179,8 +191,8 @@ fn (mut b BoundFile) ensure_end_flow() {
 			mut hint := if !isnil(b.sf) { b.sf.node_count / 32 } else { 4 }
 			if hint < 4 {
 				hint = 4
-			} else if hint > 128 {
-				hint = 128
+			} else if hint > 2048 {
+				hint = 2048
 			}
 			b.u_end_flow = new_unmanaged_map_u32(hint)
 		} else {
@@ -226,8 +238,8 @@ fn (mut b BoundFile) node_to_added_flags_init() {
 		mut hint := if !isnil(b.sf) { b.sf.node_count / 20 } else { 4 }
 		if hint < 4 {
 			hint = 4
-		} else if hint > 128 {
-			hint = 128
+		} else if hint > 2048 {
+			hint = 2048
 		}
 		b.u_add_flags = new_unmanaged_map_u32(hint)
 	} else {

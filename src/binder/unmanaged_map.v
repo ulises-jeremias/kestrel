@@ -60,6 +60,7 @@ fn um_hash_u32(x u32) u32 {
 	return h
 }
 
+@[noinline]
 fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 	old := m.slots
 	old_cap := if !isnil(old) { int(m.mask) + 1 } else { 0 }
@@ -313,7 +314,8 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
 }
 
 // shrink_to_fit_readonly compacts an open-addressing map that will no longer be mutated
-// (e.g. post-bind BoundFile tables), freeing empty tables and allowing up to ~81% load.
+// (e.g. post-bind BoundFile tables), freeing empty tables while keeping probe chains
+// fast (<= ~68.75% load) and skipping tiny <= 16-slot maps to avoid churn.
 pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
 	if isnil(m.slots) {
 		return
@@ -325,12 +327,15 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
 		m.grow = 0
 		return
 	}
-	active_non_zero := int(m.len) - if m.has_zero { 1 } else { 0 }
 	cur_cap := int(m.mask) + 1
+	if cur_cap <= 16 {
+		return
+	}
+	active_non_zero := int(m.len) - if m.has_zero { 1 } else { 0 }
 	mut new_cap := cur_cap
-	for new_cap > 4 {
+	for new_cap > 16 {
 		half := new_cap >> 1
-		if active_non_zero * 16 <= half * 13 {
+		if active_non_zero * 16 <= half * 11 {
 			new_cap = half
 		} else {
 			break
