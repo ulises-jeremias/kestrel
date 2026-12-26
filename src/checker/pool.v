@@ -104,12 +104,12 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 				4
 			}
 			mut cap_w := if cpus < 8 { cpus } else { 8 }
-			if non_lib_files > 0 && non_lib_files <= 250 && total_nodes <= 120_000 && cap_w > 4 {
+			if non_lib_files > 0 && non_lib_files <= 16 && total_nodes <= 15_000 && cap_w > 4 {
 				cap_w = 4
 			}
 			eff_files := if non_lib_files > 0 { non_lib_files } else { active_files }
-			by_files := (eff_files + 15) / 16
-			by_nodes := int(total_nodes / 4000)
+			by_files := (eff_files + 7) / 8
+			by_nodes := int(total_nodes / 3000)
 			filled := if by_files > by_nodes { by_files } else { by_nodes }
 			eff_w = if filled < least {
 				least

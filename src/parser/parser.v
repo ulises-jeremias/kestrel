@@ -300,6 +300,20 @@ pub fn parse_source_file_with(opts ast.SourceFileParseOptions, source_text strin
 
 // parse_source_file_into parses source_text directly into caller-owned `out` without copying SourceFileData by value.
 pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, cancel &mem.CancelToken) {
+	owns := isnil(atoms)
+	eff_atoms := if owns { mem.new_atom_table() } else { unsafe { atoms } }
+	mut nc := if owns { mem.new_name_cache() } else { scanner.acquire_name_cache(eff_atoms) }
+	parse_source_file_into_with_cache(mut out, opts, source_text, script_kind, eff_atoms, mut
+		nc, cancel)
+	if owns {
+		nc.free()
+	} else {
+		scanner.release_name_cache(mut nc, eff_atoms)
+	}
+}
+
+// parse_source_file_into_with_cache parses source_text using a caller-owned reusable NameCache.
+pub fn parse_source_file_into_with_cache(mut out ast.SourceFileData, opts ast.SourceFileParseOptions, source_text string, script_kind ast.ScriptKind, atoms &mem.AtomTable, mut nc mem.NameCache, cancel &mem.CancelToken) {
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	variant := if script_kind == .js || script_kind == .jsx || script_kind == .tsx
 		|| script_kind == .json {
@@ -310,6 +324,8 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 	is_decl_file := script_kind == .ts && is_declaration_file_name(opts.file_name)
 	est_words := if is_decl_file {
 		if source_text.len > 512 { source_text.len >> 1 } else { 256 }
+	} else if source_text.len > 512 {
+		source_text.len >> 1
 	} else if source_text.len > 256 {
 		source_text.len
 	} else {
@@ -344,7 +360,8 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		list_scratch:     mem.make_unmanaged_array_raw[mem.NodeId](est_scratch, 0)
 		cancel_token:     unsafe { cancel }
 	}
-	scanner.init_scanner_into(mut p.sc, source_text, variant, .es_next, eff_atoms)
+	scanner.init_scanner_into_with_cache(mut p.sc, source_text, variant, .es_next, eff_atoms,
+		nc)
 	p.initialize_source_flags()
 
 	// Forward scanner errors into parser diagnostics
@@ -356,6 +373,7 @@ pub fn parse_source_file_into(mut out ast.SourceFileData, opts ast.SourceFilePar
 		p.parse_source_file_worker_into(mut out)
 	}
 	p.sc.free()
+	nc = p.sc.name_cache
 	mem.free_unmanaged_array(mut p.list_scratch)
 	unsafe {
 		if p.jsdoc_ranges_scratch.cap > 0 {
@@ -1372,8 +1390,16 @@ fn (mut p Parser) parse_source_file_worker_into(mut out ast.SourceFileData) {
 				&line_map, p.sc.state.comment_directives[i].loc.end)
 		}
 	}
-	// Extract triple-slash directives & pragmas
-	refs, type_refs, lib_refs, amd_deps, pragmas, check_js := scan_directives_and_pragmas(p.source_text)
+	// Extract triple-slash directives & pragmas only when scanner observed `///...<` or `@ts-`
+	mut refs := []ast.FileReference{}
+	mut type_refs := []ast.FileReference{}
+	mut lib_refs := []ast.FileReference{}
+	mut amd_deps := []string{}
+	mut pragmas := []ast.Pragma{}
+	mut check_js := ?ast.CheckJsDirective(none)
+	if p.sc.state.maybe_has_directives {
+		refs, type_refs, lib_refs, amd_deps, pragmas, check_js = scan_directives_and_pragmas(p.source_text)
+	}
 
 	out.file_id = mem.FileId(0)
 	out.file_name = p.opts.file_name
@@ -1673,7 +1699,7 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 	mut has_any := false
 	mut cur := 0
 	for cur < n {
-		slash := mem.find_byte_swar(buf, cur, `/`)
+		slash := mem.find_byte_simd(buf, cur, `/`)
 		if slash < 0 || slash + 1 >= n {
 			break
 		}
@@ -1687,11 +1713,11 @@ fn scan_directives_and_pragmas(text string) ([]ast.FileReference, []ast.FileRefe
 			k--
 		}
 		if k >= 0 && buf[k] != `\n` && buf[k] != `\r` {
-			nl := mem.find_newline_swar(buf, slash + 2)
+			nl, _ := mem.find_newline_simd(buf, slash + 2)
 			cur = if nl < 0 { n } else { nl + 1 }
 			continue
 		}
-		nl := mem.find_newline_swar(buf, slash + 2)
+		nl, _ := mem.find_newline_simd(buf, slash + 2)
 		line_end := if nl < 0 { n } else { nl }
 		if slash + 2 < line_end && buf[slash + 2] == `/` {
 			lt := find_byte_range(buf, slash + 3, line_end, `<`)

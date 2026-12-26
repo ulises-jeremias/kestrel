@@ -770,16 +770,16 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			32768
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
-			16384
+			65536
 		} else if is_med {
-			131072
+			524288
 		} else {
 			1048576
 		})
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(if is_small {
-			8192
-		} else if is_med {
 			32768
+		} else if is_med {
+			262144
 		} else {
 			524288
 		})
@@ -2377,6 +2377,7 @@ pub fn (st &TypeStore) shared_members_cache_bytes() u64 {
 	return if !isnil(st.fast_members_cache) { st.fast_members_cache.alloc_bytes() } else { u64(0) }
 }
 
+@[direct_array_access]
 pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, call_sigs []mem.SignatureId, ctor_sigs []mem.SignatureId, indices []IndexInfo) &ResolvedMembers {
 	props_ptr := if props.len > 0 { &props[0] } else { unsafe { &PropertyInfo(nil) } }
 	calls_ptr := if call_sigs.len > 0 { &call_sigs[0] } else { unsafe { &mem.SignatureId(nil) } }
@@ -4001,6 +4002,7 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 	return tid
 }
 
+@[direct_array_access]
 pub fn (mut st TypeStore) create_type_reference(target mem.TypeId, type_args []mem.TypeId) mem.TypeId {
 	if type_args.len == 0 {
 		return target

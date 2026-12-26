@@ -1337,3 +1337,100 @@ fn test_wave31_3syscall_scratch_read_boundaries_and_sharded_read_file() {
 	}
 	prog.free()
 }
+
+fn test_wave32_simd_ident_name_cache_and_directive_gating() {
+	tmp := make_temp_dir('w32_simd_nc_dir')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	dep_ts := fs.combine_paths(tmp, 'dep.ts')
+	check_js := fs.combine_paths(tmp, 'check_me.js')
+	nocheck_js := fs.combine_paths(tmp, 'nocheck_me.js')
+	main_ts := fs.combine_paths(tmp, 'main.ts')
+
+	// Exercise 1B, 2..11B keywords, 16B, 17..32B, and >32B identifiers + single-pass JSDoc tags + directives
+	os.write_file(dep_ts, '
+/**
+ * @deprecated use somethingElse
+ * @see https://example.com
+ * @link foo
+ */
+export const a = 1;
+export const constructorName17 = 2;
+export const veryLongIdentifierExceedingThirtyTwoBytesHere = 3;
+/* @ts-ignore */
+export const okIgnore: number = "ignored";
+') or {
+		panic(err)
+	}
+	os.write_file(check_js, '// @ts-check\nexport let jsErr = 1;\njsErr = "bad";\n') or {
+		panic(err)
+	}
+	os.write_file(nocheck_js, '// @ts-nocheck\nexport let jsIgnored = 1;\njsIgnored = "ok";\n') or {
+		panic(err)
+	}
+	os.write_file(main_ts, '/// <reference path="./dep.ts" />
+import { a, constructorName17, veryLongIdentifierExceedingThirtyTwoBytesHere } from "./dep";
+export const x: number = a + constructorName17 + veryLongIdentifierExceedingThirtyTwoBytesHere;
+export const bad: number = "fail";
+') or {
+		panic(err)
+	}
+
+	mut prog := create_program(ProgramOptions{
+		root_names:  [main_ts, check_js, nocheck_js]
+		options:     tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			allow_js:       .ts_true
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+		}
+		current_dir: tmp
+	})
+	assert prog.files.len == 4
+	diags := prog.check_and_emit(false)
+	mut has_main_2322 := false
+	mut has_js_2322 := false
+	mut has_nocheck_err := false
+	for d in diags {
+		if d.file_name == main_ts && d.code == 2322 {
+			has_main_2322 = true
+		} else if d.file_name == check_js && d.code == 2322 {
+			has_js_2322 = true
+		} else if d.file_name == nocheck_js {
+			has_nocheck_err = true
+		}
+	}
+	assert has_main_2322
+	assert has_js_2322
+	assert !has_nocheck_err
+
+	// Direct parse_source_file_into_with_cache reuse across multiple inputs
+	mut atoms := mem.new_preseeded_atom_table()
+	mut nc := mem.new_name_cache()
+	mut sf1 := ast.SourceFileData{}
+	mut sf2 := ast.SourceFileData{}
+	parser.parse_source_file_into_with_cache(mut sf1, ast.SourceFileParseOptions{
+		file_name: '/tmp/a.ts'
+		path:      '/tmp/a.ts'
+	}, 'export interface InterfaceTwentyOne21 { x: number; }\nconst z = 1;\n', .ts, atoms, mut
+		nc, unsafe { nil })
+	parser.parse_source_file_into_with_cache(mut sf2, ast.SourceFileParseOptions{
+		file_name: '/tmp/b.ts'
+		path:      '/tmp/b.ts'
+	}, 'export interface InterfaceTwentyOne21 { x: string; }\nexport const long33CharsIdentName1234567890 = 2;\n',
+		.ts, atoms, mut nc, unsafe { nil })
+	a1 := atoms.get('InterfaceTwentyOne21') or { mem.empty_atom_id }
+	a2 := atoms.get('long33CharsIdentName1234567890') or { mem.empty_atom_id }
+	assert a1 != mem.empty_atom_id
+	assert a2 != mem.empty_atom_id
+	assert sf1.referenced_files.len == 0
+	assert sf2.referenced_files.len == 0
+	sf1.free()
+	sf2.free()
+	nc.free()
+	atoms.free()
+	prog.free()
+}

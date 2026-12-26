@@ -113,6 +113,7 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	return q
 }
 
+@[direct_array_access]
 fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	n := env.files.len
 	mut weights := []u64{len: n}
@@ -252,7 +253,7 @@ pub fn (mut q FileQueue) next() ?int {
 	return chosen
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (mut q FileQueue) pop_one_locked() int {
 	if q.remaining <= 0 {
 		return -1
@@ -290,6 +291,7 @@ fn (mut q FileQueue) pop_one_locked() int {
 	return chosen
 }
 
+@[direct_array_access]
 pub fn (mut q FileQueue) next_batch(mut out [4]int) int {
 	q.mu.lock()
 	defer {
@@ -302,7 +304,7 @@ pub fn (mut q FileQueue) next_batch(mut out [4]int) int {
 	out[0] = first
 	mut cnt := 1
 	mut wsum := q.weights[first]
-	if wsum < 800 && q.ready_heap.len > int(q.threads) {
+	if wsum < 800 && q.remaining > int(q.threads) * 4 && q.ready_heap.len > int(q.threads) {
 		for cnt < 4 && q.ready_heap.len > int(q.threads) {
 			top := q.ready_heap[0]
 			if q.taken[top] {
@@ -390,11 +392,25 @@ pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
 
 pub struct ActivePartJob {
 pub mut:
-	mu        sync.Mutex
-	file_idx  int = -1
-	start_pos i32
-	end_pos   i32
-	helped    bool
+	mu             sync.Mutex
+	file_idx       int = -1
+	start_pos      i32
+	end_pos        i32
+	helped         bool
+	stmts          []mem.NodeId
+	total_stmts    int
+	next_stmt      u64
+	active_helpers int
+	closing        bool
+	helper_diags   []diag.Diagnostic
+	helper_recheck bool
+}
+
+pub struct StolenStmtJob {
+pub mut:
+	slot     &ActivePartJob = unsafe { nil }
+	file_idx int            = -1
+	stmts    []mem.NodeId
 }
 
 @[nocopy]
@@ -418,6 +434,7 @@ fn (mut t FilePartTracker) set_in_flight(in_flight &u64) {
 	t.in_flight = unsafe { in_flight }
 }
 
+@[direct_array_access]
 pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len i32) {
 	if worker_id < 0 || worker_id >= t.slots.len {
 		return
@@ -428,9 +445,12 @@ pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len 
 	s.start_pos = 0
 	s.end_pos = text_len
 	s.helped = false
+	s.total_stmts = 0
+	s.closing = false
 	s.mu.unlock()
 }
 
+@[direct_array_access]
 pub fn (mut t FilePartTracker) end_file(worker_id int) i32 {
 	if worker_id < 0 || worker_id >= t.slots.len {
 		return -1
@@ -443,6 +463,112 @@ pub fn (mut t FilePartTracker) end_file(worker_id int) i32 {
 	return end_p
 }
 
+@[direct_array_access]
+pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stmts []mem.NodeId) ?&ActivePartJob {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return none
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	s.file_idx = file_idx
+	s.stmts = stmts
+	s.total_stmts = stmts.len
+	stdatomic.store_u64(&s.next_stmt, 0)
+	s.active_helpers = 0
+	s.closing = false
+	s.helped = false
+	s.helper_diags.clear()
+	s.helper_recheck = false
+	s.mu.unlock()
+	return s
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic, bool) {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return []diag.Diagnostic{}, false
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	s.closing = true
+	for s.active_helpers > 0 {
+		s.mu.unlock()
+		time.sleep(20 * time.microsecond)
+		s.mu.lock()
+	}
+	mut extra := []diag.Diagnostic{}
+	if s.helped && s.helper_diags.len > 0 {
+		extra = s.helper_diags
+		s.helper_diags = []diag.Diagnostic{}
+	}
+	recheck := s.helper_recheck
+	s.file_idx = -1
+	s.stmts = []mem.NodeId{}
+	s.total_stmts = 0
+	s.helper_recheck = false
+	s.mu.unlock()
+	return extra, recheck
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
+	mut best_idx := -1
+	mut best_rem := 1
+	for i in 0 .. t.slots.len {
+		mut s := t.slots[i]
+		s.mu.lock()
+		if s.file_idx >= 0 && !s.closing && s.total_stmts > 0 {
+			cur := int(stdatomic.load_u64(&s.next_stmt))
+			rem := s.total_stmts - cur
+			if rem > best_rem {
+				best_rem = rem
+				best_idx = i
+			}
+		}
+		s.mu.unlock()
+	}
+	if best_idx < 0 {
+		return none
+	}
+	mut best := t.slots[best_idx]
+	best.mu.lock()
+	if best.file_idx >= 0 && !best.closing && best.total_stmts > 0 {
+		cur := int(stdatomic.load_u64(&best.next_stmt))
+		if best.total_stmts - cur >= 2 {
+			fidx := best.file_idx
+			stmts := best.stmts
+			best.active_helpers++
+			best.helped = true
+			if !isnil(t.in_flight) {
+				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+			}
+			best.mu.unlock()
+			return StolenStmtJob{
+				slot:     best
+				file_idx: fidx
+				stmts:    stmts
+			}
+		}
+	}
+	best.mu.unlock()
+	return none
+}
+
+pub fn (mut t FilePartTracker) finish_stolen_stmts(mut slot ActivePartJob, diags []diag.Diagnostic, needs_recheck bool) {
+	slot.mu.lock()
+	for d in diags {
+		slot.helper_diags << d
+	}
+	if needs_recheck {
+		slot.helper_recheck = true
+	}
+	if !isnil(t.in_flight) && slot.file_idx >= 0 {
+		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
+	}
+	slot.active_helpers--
+	slot.mu.unlock()
+}
+
 pub struct StolenPart {
 pub:
 	file_idx  int
@@ -453,7 +579,7 @@ pub:
 pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
 	for mut s in t.slots {
 		s.mu.lock()
-		if s.file_idx >= 0 && !s.helped && (s.end_pos - s.start_pos) >= min_bytes {
+		if s.file_idx >= 0 && !s.helped && s.total_stmts == 0 && (s.end_pos - s.start_pos) >= min_bytes {
 			mid := s.start_pos + (s.end_pos - s.start_pos) / 2
 			orig_end := s.end_pos
 			fidx := s.file_idx
@@ -490,6 +616,11 @@ pub fn (mut q FileQueue) free() {
 }
 
 pub fn (mut t FilePartTracker) free() {
+	for mut s in t.slots {
+		unsafe {
+			s.helper_diags.free()
+		}
+	}
 	unsafe {
 		t.slots.free()
 	}
@@ -767,7 +898,14 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		}
 	}
 
-	mut all_diags := env.merge_diagnostics.clone()
+	mut total_diags := env.merge_diagnostics.len
+	for i in 0 .. n {
+		total_diags += shared_state.outcomes[i].diags.len
+	}
+	mut all_diags := []diag.Diagnostic{cap: total_diags}
+	for d in env.merge_diagnostics {
+		all_diags << d
+	}
 	for i in 0 .. n {
 		for d in shared_state.outcomes[i].diags {
 			all_diags << d
@@ -827,19 +965,10 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 					break
 				}
 				fidx := batch[bi]
-				sf := s.env.files[fidx]
 				if s.has_release {
 					stdatomic.store_u64(unsafe { s.in_flight + fidx }, 1)
 				}
-				tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
-				track_part := tlen >= 131072 && !c.should_skip_file_diagnostics(sf)
-				if track_part {
-					s.tracker.begin_file(worker_id, fidx, i32(tlen))
-				}
-				diags := c.check_source_file(fidx)
-				if track_part {
-					s.tracker.end_file(worker_id)
-				}
+				diags := c.check_source_file_with_tracker(fidx, worker_id, s.tracker)
 				s.outcomes[fidx] = FastFileOutcome{
 					diags:         diags
 					needs_recheck: c.rules.needs_recheck
@@ -860,7 +989,10 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				}
 			}
 			c.prune_caches(false)
-		} else if part := s.tracker.steal_part(131072) {
+		} else if mut job := s.tracker.try_steal_stmts() {
+			stdatomic.add_u64(&s.parts_helped, 1)
+			c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
+		} else if part := s.tracker.steal_part(65536) {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
 			if s.has_release {
@@ -915,35 +1047,35 @@ fn (mut c Checker) prune_caches(single_threaded bool) {
 	if c.node_checks.count() > 16384 {
 		c.node_checks.clear()
 	}
-	if c.base_rel_miss_cache.count() > 8192 {
+	if c.base_rel_miss_cache.count() > 16384 {
 		big := c.base_rel_miss_cache.count() > 32768
 		c.base_rel_miss_cache.clear()
 		if big {
 			c.base_rel_miss_cache.shrink_to_fit()
 		}
 	}
-	if c.sig_rel_cache.count() > 8192 {
+	if c.sig_rel_cache.count() > 16384 {
 		big := c.sig_rel_cache.count() > 32768
 		c.sig_rel_cache.clear()
 		if big {
 			c.sig_rel_cache.shrink_to_fit()
 		}
 	}
-	if c.object_prop_cache.count() > 8192 {
+	if c.object_prop_cache.count() > 16384 {
 		big := c.object_prop_cache.count() > 32768
 		c.object_prop_cache.clear()
 		if big {
 			c.object_prop_cache.shrink_to_fit()
 		}
 	}
-	if c.expanded_alias_cache.count() > 8192 {
+	if c.expanded_alias_cache.count() > 16384 {
 		big := c.expanded_alias_cache.count() > 32768
 		c.expanded_alias_cache.clear()
 		if big {
 			c.expanded_alias_cache.shrink_to_fit()
 		}
 	}
-	if c.evaluated_mapped_types.count() > 8192 {
+	if c.evaluated_mapped_types.count() > 16384 {
 		big := c.evaluated_mapped_types.count() > 32768
 		c.evaluated_mapped_types.clear()
 		if big {

@@ -29,23 +29,25 @@ pub mut:
 	comment_directives           []ast.CommentDirective
 	errors                       []ScannerError
 	skip_jsdoc_leading_asterisks int
+	maybe_has_directives         bool
 }
 
 pub struct Scanner {
 pub mut:
-	text             string
-	buf              []u8
-	end              int
-	language_variant ast.LanguageVariant
-	script_target    ast.ScriptTarget = .es_next
-	skip_trivia      bool             = true
-	atoms            &mem.AtomTable   = unsafe { nil }
-	owns_atoms       bool
-	name_cache       mem.NameCache
-	on_error         ?ErrorCallback
-	state            ScannerState
-	scratch_u8       []u8
-	is_ascii_src     bool
+	text                string
+	buf                 []u8
+	end                 int
+	language_variant    ast.LanguageVariant
+	script_target       ast.ScriptTarget = .es_next
+	skip_trivia         bool             = true
+	atoms               &mem.AtomTable   = unsafe { nil }
+	owns_atoms          bool
+	borrowed_name_cache bool
+	name_cache          mem.NameCache
+	on_error            ?ErrorCallback
+	state               ScannerState
+	scratch_u8          []u8
+	is_ascii_src        bool
 }
 
 struct PooledNameCache {
@@ -137,7 +139,8 @@ mut:
 const max_pooled_name_caches = 64
 const g_name_cache_pool = &NameCachePool{}
 
-fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
+// acquire_name_cache borrows a pooled NameCache (preferring one warmed for `atoms`) or allocates one.
+pub fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
 	aptr := u64(voidptr(atoms))
 	mut pool := unsafe { g_name_cache_pool }
 	pool.mu.@lock()
@@ -172,7 +175,8 @@ fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
 	return mem.new_name_cache()
 }
 
-fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
+// release_name_cache returns a NameCache to the pool (or frees it when the pool is full).
+pub fn release_name_cache(mut nc mem.NameCache, atoms &mem.AtomTable) {
 	if nc.short.len == 0 || isnil(atoms) {
 		nc.free()
 		return
@@ -228,6 +232,24 @@ pub fn init_scanner_into(mut s Scanner, text string, language_variant ast.Langua
 	s.skip_trivia = true
 	s.atoms = eff_atoms
 	s.owns_atoms = owns
+	s.borrowed_name_cache = false
+	s.name_cache = nc
+	s.state = ScannerState{}
+	s.is_ascii_src = mem.is_ascii_simd(buf)
+}
+
+// init_scanner_into_with_cache initializes `s` using a caller-owned reusable NameCache.
+pub fn init_scanner_into_with_cache(mut s Scanner, text string, language_variant ast.LanguageVariant, script_target ast.ScriptTarget, atoms &mem.AtomTable, nc mem.NameCache) {
+	buf := unsafe { text.str.vbytes(text.len) }
+	s.text = text
+	s.buf = buf
+	s.end = text.len
+	s.language_variant = language_variant
+	s.script_target = script_target
+	s.skip_trivia = true
+	s.atoms = unsafe { atoms }
+	s.owns_atoms = false
+	s.borrowed_name_cache = true
 	s.name_cache = nc
 	s.state = ScannerState{}
 	s.is_ascii_src = mem.is_ascii_simd(buf)
@@ -274,6 +296,9 @@ pub fn (mut s Scanner) free() {
 		unsafe {
 			s.scratch_u8.free()
 		}
+	}
+	if s.borrowed_name_cache {
+		return
 	}
 	if s.owns_atoms {
 		s.name_cache.free()
@@ -615,10 +640,18 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 				if b0 == `\n` {
 					s.state.token_flags |= ast.tok_preceding_line_break
 					s.state.pos++
-					if s.state.pos < s.end
-						&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
-						s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
+					mut sp := s.state.pos
+					for _ in 0 .. 4 {
+						if sp < s.end && s.buf[sp] == ` ` {
+							sp++
+						} else {
+							break
+						}
 					}
+					if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
+						sp = mem.skip_spaces_tabs_simd(s.buf, sp, s.end)
+					}
+					s.state.pos = sp
 					continue
 				}
 				if b0 == `\r` {
@@ -627,10 +660,18 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 					if s.state.pos < s.end && s.buf[s.state.pos] == `\n` {
 						s.state.pos++
 					}
-					if s.state.pos < s.end
-						&& (s.buf[s.state.pos] == ` ` || s.buf[s.state.pos] == `\t`) {
-						s.state.pos = mem.skip_spaces_tabs_simd(s.buf, s.state.pos, s.end)
+					mut sp := s.state.pos
+					for _ in 0 .. 4 {
+						if sp < s.end && s.buf[sp] == ` ` {
+							sp++
+						} else {
+							break
+						}
 					}
+					if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
+						sp = mem.skip_spaces_tabs_simd(s.buf, sp, s.end)
+					}
+					s.state.pos = sp
 					continue
 				}
 				break
@@ -1109,12 +1150,51 @@ fn swar_non_ident_mask(w u64) u64 {
 	return ((~(digit | alpha | us | dl)) | w) & mem.swar_highs
 }
 
-@[direct_array_access]
+@[direct_array_access; ignore_overflow]
 fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 	start := s.state.pos
 	mut i := start + 1
 	end := s.end
-	if i + 8 <= end {
+	if _likely_(i + 16 <= end) {
+		s20 := mem.splat_u8x16_fast(0x20)
+		s_a_bias := mem.splat_u8x16_fast(u8(0x80) - `a`)
+		s_d_bias := mem.splat_u8x16_fast(u8(0x80) - `0`)
+		s_a_lim := mem.splat_i8x16_fast(i8(-128 + 26))
+		s_d_lim := mem.splat_i8x16_fast(i8(-128 + 10))
+		sus := mem.splat_u8x16_fast(`_`)
+		sdol := mem.splat_u8x16_fast(`$`)
+		v0 := mem.load_u8x16(s.buf, i)
+		lv0 := v0.or(s20)
+		alpha0 := (lv0 + s_a_bias).to_i8x16().lt(s_a_lim)
+		digit0 := (v0 + s_d_bias).to_i8x16().lt(s_d_lim)
+		extra0 := v0.eq(sus).or(v0.eq(sdol))
+		m0 := alpha0.or(digit0).or(extra0).not().bitmask()
+		if _likely_(m0 != 0) {
+			i += bits.trailing_zeros_16(m0)
+		} else {
+			i += 16
+			mut found_end := false
+			for i + 16 <= end {
+				v := mem.load_u8x16(s.buf, i)
+				lv := v.or(s20)
+				alpha := (lv + s_a_bias).to_i8x16().lt(s_a_lim)
+				digit := (v + s_d_bias).to_i8x16().lt(s_d_lim)
+				extra := v.eq(sus).or(v.eq(sdol))
+				m := alpha.or(digit).or(extra).not().bitmask()
+				if m != 0 {
+					i += bits.trailing_zeros_16(m)
+					found_end = true
+					break
+				}
+				i += 16
+			}
+			if !found_end {
+				for i < end && ident_part_ascii[s.buf[i]] != 0 {
+					i++
+				}
+			}
+		}
+	} else if i + 8 <= end {
 		bad := swar_non_ident_mask(mem.load_u64_le(s.buf, i))
 		if _likely_(bad != 0) {
 			i += bits.trailing_zeros_64(bad) >> 3
@@ -1141,6 +1221,100 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 	s.state.pos = i
 	len := i - start
 	mut a := unsafe { s.atoms }
+	if _likely_(len <= 16 && s.name_cache.short.len == mem.name_cache_short_slots) {
+		mut lo := u64(0)
+		mut hi := u64(0)
+		if len <= 8 && start + 8 <= s.buf.len {
+			lo = mem.load_u64_le(s.buf, start)
+			if len < 8 {
+				lo &= (u64(1) << (u64(len) * 8)) - 1
+			}
+		} else {
+			lo, hi = mem.load_short_words(s.buf, start, len)
+		}
+		idx := int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
+		slot := s.name_cache.short[idx]
+		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
+			&& slot.atom != mem.empty_atom_id) {
+			kind := unsafe { ast.SyntaxKind(slot.kind) }
+			s.state.token = kind
+			s.state.token_atom = slot.atom
+			return kind
+		}
+		// 2-way associative probe in same/adjacent slot to eliminate collision misses
+		alt := s.name_cache.short[idx ^ 1]
+		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
+			&& alt.atom != mem.empty_atom_id {
+			s.name_cache.short[idx ^ 1] = slot
+			s.name_cache.short[idx] = alt
+			kind := unsafe { ast.SyntaxKind(alt.kind) }
+			s.state.token = kind
+			s.state.token_atom = alt.atom
+			return kind
+		}
+		ptr := unsafe { &u8(s.buf.data) + start }
+		atom := a.intern_ptr(ptr, len)
+		kind_u16 := if len == 1 || len > 11 {
+			u16(ast.SyntaxKind.identifier)
+		} else {
+			u16(lookup_keyword_bytes(s.buf[start..i]))
+		}
+		if slot.atom != mem.empty_atom_id {
+			s.name_cache.short[idx ^ 1] = slot
+		}
+		s.name_cache.short[idx] = mem.ShortNameSlot{
+			lo:   lo
+			hi:   hi
+			atom: atom
+			kind: kind_u16
+			len:  u8(len)
+		}
+		kind := unsafe { ast.SyntaxKind(kind_u16) }
+		s.state.token = kind
+		s.state.token_atom = atom
+		return kind
+	}
+	if len <= 32 && s.name_cache.long.len == mem.name_cache_long_slots {
+		w0, w1, w2, w3 := mem.load_long_words(s.buf, start, len)
+		mixed0 := w0 ^ ((w2 << 32) | (w2 >> 32))
+		mixed1 := w1 ^ ((w3 << 32) | (w3 >> 32))
+		idx := int(((mixed0 ^ (mixed1 * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_long_bits))
+		slot := s.name_cache.long[idx]
+		if _likely_(slot.len == u16(len)
+			&& ((slot.w0 ^ w0) | (slot.w1 ^ w1) | (slot.w2 ^ w2) | (slot.w3 ^ w3)) == 0
+			&& slot.atom != mem.empty_atom_id) {
+			s.state.token = .identifier
+			s.state.token_atom = slot.atom
+			return .identifier
+		}
+		alt := s.name_cache.long[idx ^ 1]
+		if alt.len == u16(len)
+			&& ((alt.w0 ^ w0) | (alt.w1 ^ w1) | (alt.w2 ^ w2) | (alt.w3 ^ w3)) == 0
+			&& alt.atom != mem.empty_atom_id {
+			s.name_cache.long[idx ^ 1] = slot
+			s.name_cache.long[idx] = alt
+			s.state.token = .identifier
+			s.state.token_atom = alt.atom
+			return .identifier
+		}
+		ptr := unsafe { &u8(s.buf.data) + start }
+		atom := a.intern_ptr(ptr, len)
+		if slot.atom != mem.empty_atom_id {
+			s.name_cache.long[idx ^ 1] = slot
+		}
+		s.name_cache.long[idx] = mem.LongNameSlot{
+			w0:   w0
+			w1:   w1
+			w2:   w2
+			w3:   w3
+			atom: atom
+			kind: u16(ast.SyntaxKind.identifier)
+			len:  u16(len)
+		}
+		s.state.token = .identifier
+		s.state.token_atom = atom
+		return .identifier
+	}
 	atom, kind_u16 := s.name_cache.get_or_intern(mut a, s.buf, start, len, kw_lookup_u16)
 	kind := unsafe { ast.SyntaxKind(kind_u16) }
 	s.state.token = kind
@@ -1362,6 +1536,10 @@ fn (mut s Scanner) scan_single_line_comment() {
 		}
 	}
 	s.state.pos = end_pos
+	if !s.state.maybe_has_directives && start + 2 < end_pos && s.buf[start + 2] == `/`
+		&& find_byte_range(s.buf, start + 3, end_pos, `<`) >= 0 {
+		s.state.maybe_has_directives = true
+	}
 	s.check_comment_directive(start, end_pos)
 }
 
@@ -1404,23 +1582,44 @@ fn (mut s Scanner) scan_multi_line_comment() {
 	}
 	if is_jsdoc {
 		s.state.token_flags |= ast.tok_preceding_jsdoc_comment
-		if buf_contains_lit(s.buf, start, s.state.pos, '@') {
-			if buf_contains_lit(s.buf, start, s.state.pos, '@deprecated') {
+	}
+	// Single-pass `@` scan for JSDoc tags (@deprecated/@see/@link) and @ts- directives
+	end_pos := s.state.pos
+	mut at_cur := start + 2
+	for at_cur < end_pos {
+		at := find_byte_range(s.buf, at_cur, end_pos, `@`)
+		if at < 0 {
+			break
+		}
+		rem := end_pos - at
+		if is_jsdoc && rem >= 4 {
+			nb := s.buf[at + 1]
+			if nb == `d` && rem >= 11 && s.buf[at + 2] == `e` && s.buf[at + 3] == `p`
+				&& s.buf[at + 4] == `r` && s.buf[at + 5] == `e` && s.buf[at + 6] == `c`
+				&& s.buf[at + 7] == `a` && s.buf[at + 8] == `t` && s.buf[at + 9] == `e`
+				&& s.buf[at + 10] == `d` {
 				s.state.token_flags |= ast.tok_preceding_jsdoc_with_deprecated
-			}
-			if buf_contains_lit(s.buf, start, s.state.pos, '@see')
-				|| buf_contains_lit(s.buf, start, s.state.pos, '@link') {
+			} else if nb == `s` && s.buf[at + 2] == `e` && s.buf[at + 3] == `e` {
+				s.state.token_flags |= ast.tok_preceding_jsdoc_with_see_or_link
+			} else if nb == `l` && rem >= 5 && s.buf[at + 2] == `i` && s.buf[at + 3] == `n`
+				&& s.buf[at + 4] == `k` {
 				s.state.token_flags |= ast.tok_preceding_jsdoc_with_see_or_link
 			}
 		}
+		if rem >= 4 && s.buf[at + 1] == `t` && s.buf[at + 2] == `s` && s.buf[at + 3] == `-` {
+			s.check_comment_directive(start, end_pos)
+			break
+		}
+		at_cur = at + 1
 	}
-	s.check_comment_directive(start, s.state.pos)
 }
 
+@[direct_array_access]
 fn (mut s Scanner) check_comment_directive(start int, end_pos int) {
 	if !buf_contains_lit(s.buf, start, end_pos, '@ts-') {
 		return
 	}
+	s.state.maybe_has_directives = true
 	text := s.text[start..end_pos]
 	// Match `// @ts-expect-error` or `/* @ts-ignore */`
 	mut trimmed := text
@@ -1479,7 +1678,7 @@ fn (s &Scanner) is_conflict_marker_trivia_at(pos int) bool {
 
 fn (mut s Scanner) scan_conflict_marker_trivia(pos int) int {
 	s.err(1185, pos, 7) // Merge conflict marker encountered.
-	nl := mem.find_newline_swar(s.buf, pos)
+	nl, _ := mem.find_newline_simd(s.buf, pos)
 	if nl < 0 {
 		return s.end
 	}

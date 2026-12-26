@@ -192,8 +192,7 @@ pub mut:
 	total_identifiers        u64
 	unmanaged_symbols        bool
 	identity_local_to_global bool
-	last_members             []u32
-	last_exports             []u32
+	last_edge_map            mem.FlatMapU32 // (u32(gid) << 1) | u32(is_export) -> tail SymbolChildEdge id
 }
 
 pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.BoundFile, options tsmod.CompilerOptions, resolved_imports map[u64]mem.FileId) &ProgramEnv {
@@ -243,7 +242,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		resolved_import_specs: mem.new_flat_map_u64[mem.FileId](if resolved_imports.len < 16 {
 			16
 		} else {
-			resolved_imports.len + 16
+			(resolved_imports.len * 2) / 3 + 16
 		})
 		unmanaged_symbols:     true
 	}
@@ -256,7 +255,8 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		if sf.file_name != '' && sf.file_name != sf.path {
 			env.file_by_path[sf.file_name] = sf.file_id
 		}
-		if sf.file_name != '' {
+		if sf.file_name != '' && (sf.file_name.contains('\\') || sf.file_name.contains('/./')
+			|| sf.file_name.contains('/../') || sf.file_name.contains('//')) {
 			norm := fs.normalize_path(sf.file_name)
 			if norm != '' && norm != sf.file_name && norm != sf.path {
 				env.file_by_path[norm] = sf.file_id
@@ -507,8 +507,11 @@ fn (mut env ProgramEnv) link_edge_tail(gid GlobalSymbolId, is_export bool, first
 		if is_export {
 			if p.first_export == 0 {
 				p.first_export = first_e
-			} else if int(gid) < env.last_exports.len && env.last_exports[gid] != 0 {
-				env.child_edges.get(env.last_exports[gid]).next = first_e
+				return
+			}
+			key := (u32(gid) << 1) | u32(1)
+			if tail_e := env.last_edge_map.get(key) {
+				env.child_edges.get(tail_e).next = first_e
 			} else {
 				mut cur := p.first_export
 				for {
@@ -520,14 +523,18 @@ fn (mut env ProgramEnv) link_edge_tail(gid GlobalSymbolId, is_export bool, first
 					cur = edge.next
 				}
 			}
-			if int(gid) < env.last_exports.len {
-				env.last_exports[gid] = last_e
+			if env.last_edge_map.count() == 0 {
+				env.last_edge_map = mem.new_flat_map_u32(64)
 			}
+			env.last_edge_map.set(key, last_e)
 		} else {
 			if p.first_member == 0 {
 				p.first_member = first_e
-			} else if int(gid) < env.last_members.len && env.last_members[gid] != 0 {
-				env.child_edges.get(env.last_members[gid]).next = first_e
+				return
+			}
+			key := u32(gid) << 1
+			if tail_e := env.last_edge_map.get(key) {
+				env.child_edges.get(tail_e).next = first_e
 			} else {
 				mut cur := p.first_member
 				for {
@@ -539,9 +546,10 @@ fn (mut env ProgramEnv) link_edge_tail(gid GlobalSymbolId, is_export bool, first
 					cur = edge.next
 				}
 			}
-			if int(gid) < env.last_members.len {
-				env.last_members[gid] = last_e
+			if env.last_edge_map.count() == 0 {
+				env.last_edge_map = mem.new_flat_map_u32(64)
 			}
+			env.last_edge_map.set(key, last_e)
 		}
 	}
 }
@@ -974,39 +982,19 @@ fn (mut env ProgramEnv) merge_all_files() {
 			mem_kvs = mem.alloc_noscan_array[EdgeKV](total_members)
 			if total_members > 8 {
 				env.member_map.free()
-				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members + 16)
+				env.member_map = mem.new_flat_map_u64[GlobalSymbolId]((total_members * 2) / 3 + 32)
 			}
 		}
 		if total_exports > 0 {
 			exp_kvs = mem.alloc_noscan_array[EdgeKV](total_exports)
 			if total_exports > 8 {
 				env.export_map.free()
-				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports + 16)
+				env.export_map = mem.new_flat_map_u64[GlobalSymbolId]((total_exports * 2) / 3 + 32)
 			}
 		}
 		unsafe {
 			if env.local_to_global_cap > env.symbols.len && env.local_to_global_cap <= env.symbols.cap {
 				env.symbols.len = env.local_to_global_cap
-			}
-		}
-		lm_ptr := mem.alloc_noscan_array[u32](env.symbols.len)
-		le_ptr := mem.alloc_noscan_array[u32](env.symbols.len)
-		env.last_members = unsafe {
-			array{
-				data:         lm_ptr
-				len:          env.symbols.len
-				cap:          env.symbols.len
-				element_size: 4
-				flags:        .noscan_data
-			}
-		}
-		env.last_exports = unsafe {
-			array{
-				data:         le_ptr
-				len:          env.symbols.len
-				cap:          env.symbols.len
-				element_size: 4
-				flags:        .noscan_data
 			}
 		}
 		if env.symbols.len >= env.local_to_global_cap {
@@ -1033,17 +1021,13 @@ fn (mut env ProgramEnv) merge_all_files() {
 				env.merge_symbols_worker(&next_f, file_decl_start, file_edge_start,
 					file_m_start, file_e_start, mem_kvs, exp_kvs)
 			}
-			for i in 0 .. total_members {
-				kv := unsafe { mem_kvs[i] }
-				if kv.target != nil_global_symbol_id {
-					env.member_map.set(kv.key, kv.target)
-				}
-			}
-			for i in 0 .. total_exports {
-				kv := unsafe { exp_kvs[i] }
-				if kv.target != nil_global_symbol_id {
-					env.export_map.set(kv.key, kv.target)
-				}
+			if total_members >= 4096 && total_exports >= 4096 {
+				m_th := spawn populate_edge_map(&env.member_map, mem_kvs, total_members)
+				populate_edge_map(&env.export_map, exp_kvs, total_exports)
+				m_th.wait()
+			} else {
+				populate_edge_map(&env.member_map, mem_kvs, total_members)
+				populate_edge_map(&env.export_map, exp_kvs, total_exports)
 			}
 		}
 		if !isnil(mem_kvs) {
@@ -1366,14 +1350,18 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 	}
 	seen_global_nodes.free()
-	if !isnil(env.last_members.data) {
-		mem.free_noscan(env.last_members.data)
+	env.last_edge_map.free()
+}
+
+@[direct_array_access]
+fn populate_edge_map(m &mem.FlatMapU64[GlobalSymbolId], kvs &EdgeKV, count int) {
+	mut mm := unsafe { m }
+	for i in 0 .. count {
+		kv := unsafe { kvs[i] }
+		if kv.target != nil_global_symbol_id {
+			mm.set(kv.key, kv.target)
+		}
 	}
-	if !isnil(env.last_exports.data) {
-		mem.free_noscan(env.last_exports.data)
-	}
-	env.last_members = []
-	env.last_exports = []
 }
 
 struct EdgePageCursor {
@@ -1383,30 +1371,20 @@ mut:
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.SymbolTableId, sym_base u32, gid GlobalSymbolId, is_export bool, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr, mut cur EdgePageCursor) (u32, int) {
+fn emit_parallel_small_edges(bf_akeys &mem.AtomId, bf_avals &mem.SymbolId, off int, n int, sym_base u32, gid GlobalSymbolId, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr, mut cur EdgePageCursor) (u32, int, u32) {
 	mut edge_cursor := edge_cursor_in
 	mut kv_cursor := kv_cursor_in
-	if _unlikely_(tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len) {
-		return edge_cursor, kv_cursor
-	}
-	tbl := unsafe { &bf.symbol_tables.tables[tbl_id] }
 	mut first_e := u32(0)
-	mut last_e := u32(0)
 	mut last_ep := unsafe { &SymbolChildEdge(nil) }
 	mut cur_p_idx := cur.p_idx
 	mut cur_pg := cur.pg
-	mut edge_idx := 0
-	if _likely_(tbl.use_small) {
-		n := int(tbl.small_len)
-		off := int(tbl.small_off)
-		akeys := unsafe { &mem.AtomId(bf.symbol_tables.arena_keys.data) }
-		avals := unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
-		if n > 0 && cur_p_idx == int(edge_cursor >> slab_page_shift)
+	if n <= 6 {
+		if cur_p_idx == int(edge_cursor >> slab_page_shift)
 			&& cur_p_idx == int((edge_cursor + u32(n) - 1) >> slab_page_shift) {
 			pg := cur_pg
 			for i := off; i < off + n; i++ {
-				k := unsafe { akeys[i] }
-				msym := unsafe { avals[i] }
+				k := unsafe { bf_akeys[i] }
+				msym := unsafe { bf_avals[i] }
 				if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
 					continue
 				}
@@ -1417,27 +1395,18 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 					mut ep := &pg.items[int(eid & slab_page_mask)]
 					ep.name_atom = k
 					ep.target = mgid
-					ep.next = 0
 					if first_e == 0 {
 						first_e = eid
 					} else {
 						last_ep.next = eid
 					}
-					last_e = eid
 					last_ep = ep
-					if _unlikely_(edge_idx >= 6) {
-						mut dst := &kvs[kv_cursor]
-						dst.key = (u64(gid) << 32) | u64(k)
-						dst.target = mgid
-						kv_cursor++
-					}
 				}
-				edge_idx++
 			}
 		} else {
 			for i := off; i < off + n; i++ {
-				k := unsafe { akeys[i] }
-				msym := unsafe { avals[i] }
+				k := unsafe { bf_akeys[i] }
+				msym := unsafe { bf_avals[i] }
 				if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
 					continue
 				}
@@ -1453,25 +1422,71 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 					mut ep := &cur_pg.items[int(eid & slab_page_mask)]
 					ep.name_atom = k
 					ep.target = mgid
-					ep.next = 0
 					if first_e == 0 {
 						first_e = eid
 					} else {
 						last_ep.next = eid
 					}
-					last_e = eid
 					last_ep = ep
-					if _unlikely_(edge_idx >= 6) {
-						mut dst := &kvs[kv_cursor]
-						dst.key = (u64(gid) << 32) | u64(k)
-						dst.target = mgid
-						kv_cursor++
-					}
 				}
-				edge_idx++
 			}
 		}
-	} else if tbl.use_unmanaged_map {
+	} else {
+		mut edge_idx := 0
+		for i := off; i < off + n; i++ {
+			k := unsafe { bf_akeys[i] }
+			msym := unsafe { bf_avals[i] }
+			if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
+				continue
+			}
+			mgid := GlobalSymbolId(sym_base + u32(msym))
+			eid := edge_cursor
+			edge_cursor++
+			p_idx := int(eid >> slab_page_shift)
+			if _unlikely_(p_idx != cur_p_idx) {
+				cur_p_idx = p_idx
+				cur_pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
+			}
+			unsafe {
+				mut ep := &cur_pg.items[int(eid & slab_page_mask)]
+				ep.name_atom = k
+				ep.target = mgid
+				if first_e == 0 {
+					first_e = eid
+				} else {
+					last_ep.next = eid
+				}
+				last_ep = ep
+				if edge_idx >= 6 {
+					mut dst := &kvs[kv_cursor]
+					dst.key = (u64(gid) << 32) | u64(k)
+					dst.target = mgid
+					kv_cursor++
+				}
+			}
+			edge_idx++
+		}
+	}
+	if !isnil(last_ep) {
+		unsafe {
+			last_ep.next = 0
+		}
+	}
+	cur.p_idx = cur_p_idx
+	cur.pg = cur_pg
+	return edge_cursor, kv_cursor, first_e
+}
+
+@[direct_array_access]
+fn emit_parallel_large_edges(bf &binder.BoundFile, tbl &binder.SymbolTableData, sym_base u32, gid GlobalSymbolId, edge_cursor_in u32, kv_cursor_in int, kvs &EdgeKV, child_dir &voidptr, mut cur EdgePageCursor) (u32, int, u32) {
+	mut edge_cursor := edge_cursor_in
+	mut kv_cursor := kv_cursor_in
+	mut first_e := u32(0)
+	mut last_ep := unsafe { &SymbolChildEdge(nil) }
+	mut cur_p_idx := cur.p_idx
+	mut cur_pg := cur.pg
+	mut edge_idx := 0
+	if tbl.use_unmanaged_map {
 		ov := unsafe { &bf.symbol_tables.overflow[tbl.small_off] }
 		uk_ptr := unsafe { &mem.AtomId(ov.u_keys.data) }
 		uk_len := ov.u_keys.len
@@ -1493,13 +1508,11 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 				mut ep := &cur_pg.items[int(eid & slab_page_mask)]
 				ep.name_atom = k
 				ep.target = mgid
-				ep.next = 0
 				if first_e == 0 {
 					first_e = eid
 				} else {
 					last_ep.next = eid
 				}
-				last_e = eid
 				last_ep = ep
 				if edge_idx >= 6 {
 					mut dst := &kvs[kv_cursor]
@@ -1530,13 +1543,11 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 					mut ep := &cur_pg.items[int(eid & slab_page_mask)]
 					ep.name_atom = k
 					ep.target = mgid
-					ep.next = 0
 					if first_e == 0 {
 						first_e = eid
 					} else {
 						last_ep.next = eid
 					}
-					last_e = eid
 					last_ep = ep
 					if edge_idx >= 6 {
 						mut dst := &kvs[kv_cursor]
@@ -1549,21 +1560,14 @@ fn (mut env ProgramEnv) emit_parallel_edges(bf &binder.BoundFile, tbl_id binder.
 			}
 		}
 	}
-	cur.p_idx = cur_p_idx
-	cur.pg = cur_pg
-	if first_e != 0 {
+	if !isnil(last_ep) {
 		unsafe {
-			mut sym := &env.symbols[gid]
-			if is_export {
-				sym.first_export = first_e
-				env.last_exports[gid] = last_e
-			} else {
-				sym.first_member = first_e
-				env.last_members[gid] = last_e
-			}
+			last_ep.next = 0
 		}
 	}
-	return edge_cursor, kv_cursor
+	cur.p_idx = cur_p_idx
+	cur.pg = cur_pg
+	return edge_cursor, kv_cursor, first_e
 }
 
 @[direct_array_access]
@@ -1572,8 +1576,6 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, 
 	batch := if n < 512 { 8 } else { 16 }
 	child_dir := env.child_edges.dir_ptr
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
-	lm_ptr := unsafe { &u32(env.last_members.data) }
-	le_ptr := unsafe { &u32(env.last_exports.data) }
 	mut edge_cur := EdgePageCursor{}
 	for {
 		old_f := stdatomic.fetch_add_u64(unsafe { next_f }, u64(batch))
@@ -1639,92 +1641,35 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, 
 					mtbl := unsafe { &bf_tables[lsym.members] }
 					if _likely_(mtbl.use_small) {
 						mn := int(mtbl.small_len)
-						if mn > 0 {
+						if mn == 1 {
 							moff := int(mtbl.small_off)
-							mut last_m := u32(0)
-							mut last_ep := unsafe { &SymbolChildEdge(nil) }
-							mut edge_idx := 0
-							if edge_cur.p_idx == int(edge_cursor >> slab_page_shift)
-								&& edge_cur.p_idx == int((edge_cursor + u32(mn) - 1) >> slab_page_shift) {
-								pg := edge_cur.pg
-								for i := moff; i < moff + mn; i++ {
-									k := unsafe { bf_akeys[i] }
-									msym := unsafe { bf_avals[i] }
-									if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
-										continue
-									}
-									mgid := GlobalSymbolId(sym_base + u32(msym))
-									eid := edge_cursor
-									edge_cursor++
-									unsafe {
-										mut ep := &pg.items[int(eid & slab_page_mask)]
-										ep.name_atom = k
-										ep.target = mgid
-										ep.next = 0
-										if first_m == 0 {
-											first_m = eid
-										} else {
-											last_ep.next = eid
-										}
-										last_m = eid
-										last_ep = ep
-										if _unlikely_(edge_idx >= 6) {
-											mut dst := &mem_kvs[m_cursor]
-											dst.key = (u64(gid) << 32) | u64(k)
-											dst.target = mgid
-											m_cursor++
-										}
-									}
-									edge_idx++
+							k := unsafe { bf_akeys[moff] }
+							msym := unsafe { bf_avals[moff] }
+							if _likely_(msym != mem.nil_symbol_id && k != mem.empty_atom_id) {
+								eid := edge_cursor
+								edge_cursor++
+								p_idx := int(eid >> slab_page_shift)
+								if _unlikely_(p_idx != edge_cur.p_idx) {
+									edge_cur.p_idx = p_idx
+									edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
 								}
-							} else {
-								for i := moff; i < moff + mn; i++ {
-									k := unsafe { bf_akeys[i] }
-									msym := unsafe { bf_avals[i] }
-									if _unlikely_(msym == mem.nil_symbol_id || k == mem.empty_atom_id) {
-										continue
-									}
-									mgid := GlobalSymbolId(sym_base + u32(msym))
-									eid := edge_cursor
-									edge_cursor++
-									p_idx := int(eid >> slab_page_shift)
-									if _unlikely_(p_idx != edge_cur.p_idx) {
-										edge_cur.p_idx = p_idx
-										edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
-									}
-									unsafe {
-										mut ep := &edge_cur.pg.items[int(eid & slab_page_mask)]
-										ep.name_atom = k
-										ep.target = mgid
-										ep.next = 0
-										if first_m == 0 {
-											first_m = eid
-										} else {
-											last_ep.next = eid
-										}
-										last_m = eid
-										last_ep = ep
-										if _unlikely_(edge_idx >= 6) {
-											mut dst := &mem_kvs[m_cursor]
-											dst.key = (u64(gid) << 32) | u64(k)
-											dst.target = mgid
-											m_cursor++
-										}
-									}
-									edge_idx++
-								}
-							}
-							if last_m != 0 {
 								unsafe {
-									lm_ptr[gid] = last_m
+									mut ep := &edge_cur.pg.items[int(eid & slab_page_mask)]
+									ep.name_atom = k
+									ep.target = GlobalSymbolId(sym_base + u32(msym))
+									ep.next = 0
 								}
+								first_m = eid
 							}
+						} else if mn > 1 {
+							edge_cursor, m_cursor, first_m = emit_parallel_small_edges(bf_akeys,
+								bf_avals, int(mtbl.small_off), mn, sym_base, gid,
+								edge_cursor, m_cursor, mem_kvs, child_dir, mut edge_cur)
 						}
-					} else if bf.symbol_tables.len(lsym.members) > 0 {
-						edge_cursor, m_cursor = env.emit_parallel_edges(bf, lsym.members,
-							sym_base, gid, false, edge_cursor, m_cursor, mem_kvs,
+					} else {
+						edge_cursor, m_cursor, first_m = emit_parallel_large_edges(bf,
+							mtbl, sym_base, gid, edge_cursor, m_cursor, mem_kvs,
 							child_dir, mut edge_cur)
-						first_m = unsafe { env_syms[gid].first_member }
 					}
 				}
 				mut first_e := u32(0)
@@ -1732,114 +1677,59 @@ fn (mut env ProgramEnv) merge_symbols_worker(next_f &u64, file_decl_start &u32, 
 					etbl := unsafe { &bf_tables[lsym.exports] }
 					if _likely_(etbl.use_small) {
 						en := int(etbl.small_len)
-						if en > 0 {
+						if en == 1 {
 							eoff := int(etbl.small_off)
-							mut last_e := u32(0)
-							mut last_ep := unsafe { &SymbolChildEdge(nil) }
-							mut edge_idx := 0
-							if edge_cur.p_idx == int(edge_cursor >> slab_page_shift)
-								&& edge_cur.p_idx == int((edge_cursor + u32(en) - 1) >> slab_page_shift) {
-								pg := edge_cur.pg
-								for i := eoff; i < eoff + en; i++ {
-									k := unsafe { bf_akeys[i] }
-									esym := unsafe { bf_avals[i] }
-									if _unlikely_(esym == mem.nil_symbol_id || k == mem.empty_atom_id) {
-										continue
-									}
-									egid := GlobalSymbolId(sym_base + u32(esym))
-									eid := edge_cursor
-									edge_cursor++
-									unsafe {
-										mut ep := &pg.items[int(eid & slab_page_mask)]
-										ep.name_atom = k
-										ep.target = egid
-										ep.next = 0
-										if first_e == 0 {
-											first_e = eid
-										} else {
-											last_ep.next = eid
-										}
-										last_e = eid
-										last_ep = ep
-										if _unlikely_(edge_idx >= 6) {
-											mut dst := &exp_kvs[e_cursor]
-											dst.key = (u64(gid) << 32) | u64(k)
-											dst.target = egid
-											e_cursor++
-										}
-									}
-									edge_idx++
+							k := unsafe { bf_akeys[eoff] }
+							esym := unsafe { bf_avals[eoff] }
+							if _likely_(esym != mem.nil_symbol_id && k != mem.empty_atom_id) {
+								eid := edge_cursor
+								edge_cursor++
+								p_idx := int(eid >> slab_page_shift)
+								if _unlikely_(p_idx != edge_cur.p_idx) {
+									edge_cur.p_idx = p_idx
+									edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
 								}
-							} else {
-								for i := eoff; i < eoff + en; i++ {
-									k := unsafe { bf_akeys[i] }
-									esym := unsafe { bf_avals[i] }
-									if _unlikely_(esym == mem.nil_symbol_id || k == mem.empty_atom_id) {
-										continue
-									}
-									egid := GlobalSymbolId(sym_base + u32(esym))
-									eid := edge_cursor
-									edge_cursor++
-									p_idx := int(eid >> slab_page_shift)
-									if _unlikely_(p_idx != edge_cur.p_idx) {
-										edge_cur.p_idx = p_idx
-										edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](child_dir[p_idx]) }
-									}
-									unsafe {
-										mut ep := &edge_cur.pg.items[int(eid & slab_page_mask)]
-										ep.name_atom = k
-										ep.target = egid
-										ep.next = 0
-										if first_e == 0 {
-											first_e = eid
-										} else {
-											last_ep.next = eid
-										}
-										last_e = eid
-										last_ep = ep
-										if _unlikely_(edge_idx >= 6) {
-											mut dst := &exp_kvs[e_cursor]
-											dst.key = (u64(gid) << 32) | u64(k)
-											dst.target = egid
-											e_cursor++
-										}
-									}
-									edge_idx++
-								}
-							}
-							if last_e != 0 {
 								unsafe {
-									le_ptr[gid] = last_e
+									mut ep := &edge_cur.pg.items[int(eid & slab_page_mask)]
+									ep.name_atom = k
+									ep.target = GlobalSymbolId(sym_base + u32(esym))
+									ep.next = 0
 								}
+								first_e = eid
 							}
+						} else if en > 1 {
+							edge_cursor, e_cursor, first_e = emit_parallel_small_edges(bf_akeys,
+								bf_avals, int(etbl.small_off), en, sym_base, gid,
+								edge_cursor, e_cursor, exp_kvs, child_dir, mut edge_cur)
 						}
-					} else if bf.symbol_tables.len(lsym.exports) > 0 {
-						edge_cursor, e_cursor = env.emit_parallel_edges(bf, lsym.exports,
-							sym_base, gid, true, edge_cursor, e_cursor, exp_kvs,
+					} else {
+						edge_cursor, e_cursor, first_e = emit_parallel_large_edges(bf,
+							etbl, sym_base, gid, edge_cursor, e_cursor, exp_kvs,
 							child_dir, mut edge_cur)
-						first_e = unsafe { env_syms[gid].first_export }
 					}
 				}
 				unsafe {
-					mut p := &env_syms[gid]
-					p.flags = lsym.flags
-					p.name_atom = lsym.name_atom
 					has_vd := lsym.value_decl != mem.nil_node_id
-					p.value_file = if has_vd { fid } else { mem.nil_file_id }
-					p.value_decl = lsym.value_decl
-					p.decl_start = d_start
-					p.decl_len = d_len
-					p.first_member = first_m
-					p.first_export = first_e
-					p.parent = if lsym.parent != mem.nil_symbol_id {
-						GlobalSymbolId(sym_base + u32(lsym.parent))
-					} else {
-						nil_global_symbol_id
-					}
-					p.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
-						GlobalSymbolId(sym_base + u32(lsym.export_symbol))
-					} else {
-						nil_global_symbol_id
+					env_syms[gid] = CompactGlobalSymbol{
+						flags:         lsym.flags
+						name_atom:     lsym.name_atom
+						value_file:    if has_vd { fid } else { mem.nil_file_id }
+						value_decl:    lsym.value_decl
+						decl_start:    d_start
+						decl_len:      d_len
+						first_member:  first_m
+						first_export:  first_e
+						parent:        if lsym.parent != mem.nil_symbol_id {
+							GlobalSymbolId(sym_base + u32(lsym.parent))
+						} else {
+							nil_global_symbol_id
+						}
+						export_symbol: if lsym.export_symbol != mem.nil_symbol_id {
+							GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+						} else {
+							nil_global_symbol_id
+						}
+						is_builtin:    false
 					}
 				}
 			}
@@ -2626,6 +2516,7 @@ pub fn (mut env ProgramEnv) free() {
 	env.member_map.free()
 	env.export_map.free()
 	env.resolved_import_specs.free()
+	env.last_edge_map.free()
 	env.child_edges.free()
 	env.decl_arena.free()
 	if !isnil(env.local_to_global_flat) {
