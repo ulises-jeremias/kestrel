@@ -572,6 +572,13 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	if source == target || c.rel_scratch_used >= 16 {
 		return true
 	}
+	cached := c.relations[int(RelationKind.assignable)].get(source, target)
+	if cached == .true_ {
+		return true
+	}
+	if cached == .false_ && error_node == mem.nil_node_id {
+		return false
+	}
 	mut fast_res := Ternary.false_
 	mut fast_hit_limit := false
 	if c.rel_scratch_used < c.rel_scratch_pool.len {
@@ -752,6 +759,13 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	}
 	if source == target || c.rel_scratch_used >= 16 {
 		return true
+	}
+	cached := c.relations[int(kind)].get(source, target)
+	if cached == .true_ {
+		return true
+	}
+	if cached == .false_ && (!report_errors || error_node == mem.nil_node_id) {
+		return false
 	}
 	mut fast_res := Ternary.false_
 	mut fast_hit_limit := false
@@ -1204,6 +1218,29 @@ fn (mut c Checker) relate_identical(source mem.TypeId, target mem.TypeId, sd &Ty
 			}
 			return .true_
 		}
+		if (sd.object_flags & of_single_signature_type) != 0
+			&& (td.object_flags & of_single_signature_type) != 0 {
+			return c.relate_signatures(mem.SignatureId(sd.scalar0), mem.SignatureId(td.scalar0),
+				mut state)
+		}
+		if (sd.object_flags & of_single_signature_type) != 0 {
+			tm := c.resolve_structured_type_members(target)
+			if tm.props_len != 0 || tm.indices_len != 0 || tm.ctor_sigs_len != 0
+				|| tm.call_sigs_len != 1 {
+				return .false_
+			}
+			return c.relate_signatures(mem.SignatureId(sd.scalar0), c.store.sig_list_at(tm.call_sigs_start),
+				mut state)
+		}
+		if (td.object_flags & of_single_signature_type) != 0 {
+			sm := c.resolve_structured_type_members(source)
+			if sm.props_len != 0 || sm.indices_len != 0 || sm.ctor_sigs_len != 0
+				|| sm.call_sigs_len != 1 {
+				return .false_
+			}
+			return c.relate_signatures(c.store.sig_list_at(sm.call_sigs_start),
+				mem.SignatureId(td.scalar0), mut state)
+		}
 		sm := c.resolve_structured_type_members(source)
 		tm := c.resolve_structured_type_members(target)
 		if sm.props_len != tm.props_len || sm.call_sigs_len != tm.call_sigs_len
@@ -1467,7 +1504,8 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 			state.error_prop_atom = saved_atom
 			state.error_args = saved_args
 		}
-		if (sf & tf_object) != 0 && state.depth < 8 && state.union_split_depth < 2
+		if (sf & tf_object) != 0 && (sd.object_flags & of_single_signature_type) == 0
+			&& state.depth < 8 && state.union_split_depth < 2
 			&& td.scalar1 >= 2 && td.scalar1 <= 128
 			&& ((sd.object_flags & (of_anonymous | of_object_literal)) != 0
 				|| sd.kind in [.object, .interface, .type_reference]) {
@@ -1670,7 +1708,8 @@ fn (mut c Checker) relate_types_worker(source mem.TypeId, target mem.TypeId, sd 
 				}
 			}
 		}
-		if !has_complex_member && (sf & tf_object) != 0 {
+		if !has_complex_member && (sf & tf_object) != 0
+			&& (sd.object_flags & of_single_signature_type) == 0 {
 			tm := c.resolve_structured_type_members(target)
 			if !state.skip_weak_and_excess {
 				sm := c.resolve_structured_type_members(source)
@@ -2948,10 +2987,44 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		return c.relate_signatures(mem.SignatureId(sd.scalar0), mem.SignatureId(td.scalar0),
 			mut state)
 	}
+	if (td.object_flags & of_single_signature_type) != 0 {
+		t_sig := mem.SignatureId(td.scalar0)
+		sm_t := if existing_sm := c.store.get_members(source) {
+			existing_sm
+		} else {
+			c.resolve_structured_type_members(source)
+		}
+		if sm_t.call_sigs_len == 0 {
+			return .false_
+		}
+		for si in 0 .. sm_t.call_sigs_len {
+			if c.relate_signatures(c.store.sig_list_at(sm_t.call_sigs_start + si), t_sig,
+				mut state) != .false_ {
+				state.skip_weak_and_excess = false
+				return .true_
+			}
+		}
+		return .false_
+	}
 	tm := c.resolve_structured_type_members(target)
 	mut sm := unsafe { &ResolvedMembers(nil) }
 	if existing_sm := c.store.get_members(source) {
 		sm = existing_sm
+	}
+	if isnil(sm) && (sd.object_flags & of_single_signature_type) != 0 {
+		if tm.props_len == 0 && tm.indices_len == 0 && tm.ctor_sigs_len == 0 {
+			if tm.call_sigs_len == 0 {
+				state.skip_weak_and_excess = false
+				return .true_
+			}
+			if tm.call_sigs_len == 1 {
+				state.skip_weak_and_excess = false
+				return c.relate_signatures(mem.SignatureId(sd.scalar0), c.store.sig_list_at(tm.call_sigs_start),
+					mut state)
+			}
+		} else if tm.ctor_sigs_len > 0 {
+			return .false_
+		}
 	}
 	// Fast lazy property path: avoid eagerly resolving all 25+ properties of an F-bounded
 	// generic interface/TypeReference (e.g. Effect Schema `Struct`/`Union`/`decodeTo`) when
@@ -3627,7 +3700,7 @@ fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem
 	if source_id == target_id {
 		return .true_
 	}
-	if c.sig_rel_depth >= 4 {
+	if c.sig_rel_depth >= 4 || (c.in_variance_probe && c.sig_rel_depth >= 2) {
 		c.sig_cycle_hit = true
 		return .maybe
 	}

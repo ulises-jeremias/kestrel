@@ -701,10 +701,14 @@ fn (mut c Checker) simplify_infer_target_type(ty mem.TypeId, depth int) mem.Type
 }
 
 pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
-	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id || ctx.blocked {
+	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id
+		|| source == c.store.wildcard_type || ctx.blocked {
 		return
 	}
 	if ctx.skip_identical && source == target {
+		return
+	}
+	if !c.ctx_has_type_param(mut ctx, target) {
 		return
 	}
 	vkey := (u64(source) << 32) | u64(target)
@@ -719,15 +723,10 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 		ctx.visited_pos.set(vkey, 1)
 	}
-	if !c.ctx_has_type_param(mut ctx, target) || source == c.store.wildcard_type {
-		return
-	}
 	// Check if target is a `NoInfer<T>` marker
 	td := c.store.get(target)
-	if td.symbol != nil_global_symbol_id {
-		if c.env.get_symbol_compact(td.symbol).name_atom == c.no_infer_atom {
-			return
-		}
+	if (td.object_flags & of_noinfer) != 0 {
+		return
 	}
 	if td.kind == .mapped {
 		c.infer_from_mapped_type(mut ctx, source, target, contravariant, depth)
@@ -828,12 +827,6 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 		}
 	}
-	if td.kind == .type_reference && td.type0 != mem.nil_type_id
-		&& c.store.get(td.type0).symbol != nil_global_symbol_id {
-		if c.env.get_symbol_compact(c.store.get(td.type0).symbol).name_atom == c.no_infer_atom {
-			return
-		}
-	}
 	if td.kind == .type_parameter {
 		idx := ctx.find_param_index(target)
 		if idx >= 0 && !ctx.inferences[idx].is_fixed {
@@ -848,6 +841,10 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 			return
 		}
+	}
+	if td.kind == .type_reference && td.type0 != mem.nil_type_id
+		&& (c.store.get(td.type0).object_flags & of_noinfer) != 0 {
+		return
 	}
 	if !c.ctx_has_type_param(mut ctx, target) || source == c.store.wildcard_type {
 		return
@@ -1657,6 +1654,33 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 
 	// Object / Function structural inference
 	if (sd.flags & tf_object) != 0 && (td.flags & tf_object) != 0 {
+		if (sd.object_flags & of_single_signature_type) != 0
+			&& (td.object_flags & of_single_signature_type) != 0 {
+			c.infer_from_signature(mut ctx, mem.SignatureId(sd.scalar0), mem.SignatureId(td.scalar0),
+				contravariant, depth)
+			return
+		}
+		if (td.object_flags & of_single_signature_type) != 0 {
+			t_sig := mem.SignatureId(td.scalar0)
+			sm := c.resolve_structured_type_members(source)
+			if sm.call_sigs_len > 0 {
+				c.infer_from_signature(mut ctx, c.store.sig_list_at(sm.call_sigs_start),
+					t_sig, contravariant, depth)
+			}
+			return
+		}
+		if (sd.object_flags & of_single_signature_type) != 0 {
+			s_sig := mem.SignatureId(sd.scalar0)
+			tm := c.resolve_structured_type_members(target)
+			if tm.call_sigs_len == 1 {
+				c.infer_from_signature(mut ctx, s_sig, c.store.sig_list_at(tm.call_sigs_start),
+					contravariant, depth)
+				return
+			}
+			if tm.call_sigs_len == 0 {
+				return
+			}
+		}
 		tm := c.resolve_structured_type_members(target)
 		if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
 			&& tm.ctor_sigs_len == 0 {
