@@ -198,3 +198,89 @@ export function sum(a: number, b = 0): number {
 	sf.free()
 	atoms.free()
 }
+
+fn check_single_tsx(file_name string, src string, opts tsmod.CompilerOptions) []u32 {
+	atoms := mem.new_atom_table()
+	mut sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: file_name
+		path:      file_name
+	}, src, .tsx, atoms, unsafe { nil })
+	sf.file_id = 1
+	mut bf := binder.bind_source_file(&sf, opts)
+	res := checker.check_program([&sf], [&bf], opts, map[u64]mem.FileId{}, unsafe { nil })
+	mut codes := []u32{cap: res.diagnostics.len}
+	for d in res.diagnostics {
+		codes << d.code
+	}
+	bf.free()
+	sf.free()
+	atoms.free()
+	return codes
+}
+
+fn test_jsx_template_literal_intrinsic_arity_and_preconditions() {
+	// 1. Template-literal intrinsic index signatures
+	tl_codes := check_single_tsx('tl.tsx', '
+declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		[k: `foo\${string}`]: { prop: string };
+		[k: `foobar\${string}`]: { prop: "literal" };
+	}
+}
+const ok1 = <foobaz prop="x" />;
+const ok2 = <foobarbaz prop="literal" />;
+const bad1 = <foobarbaz prop="wrong" />;
+const bad2 = <other />;
+', jsx_strict_opts())
+	assert tl_codes.len == 2
+	assert 2322 in tl_codes
+	assert 2339 in tl_codes
+
+	// 2. JSX children arity TS2745 / TS2746
+	arity_codes := check_single_tsx('arity.tsx', '
+declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {}
+}
+function Single(p: { children: (x: number) => string }) { return <div />; }
+function Multi(p: { children: ((x: number) => string)[] }) { return <div />; }
+const a = <Single>{x => ""}{x => ""}</Single>;
+const b = <Multi>{x => ""}</Multi>;
+', jsx_strict_opts())
+	assert 2746 in arity_codes
+	assert 2745 in arity_codes
+
+	// 3. TS7026 gated on noImplicitAny + jsxFactory custom factory
+	nonstrict_opts := tsmod.CompilerOptions{
+		strict:      .ts_false
+		target:      .es2022
+		module:      .esnext
+		jsx:         .react
+		jsx_factory: 'createElement'
+	}
+	assert check_single_tsx('factory_ok.tsx', '
+declare function createElement(tag: any, props: any, ...children: any[]): any;
+const x = <div a="1"><span /></div>;
+', nonstrict_opts).len == 0
+
+	// 4. TS2875 when react-jsx lacks react/jsx-runtime and JSX namespace
+	react_jsx_opts := tsmod.CompilerOptions{
+		strict: .ts_true
+		target: .es2022
+		module: .esnext
+		jsx:    .react_jsx
+	}
+	rj_codes := check_single_tsx('rj.tsx', '
+declare function App(): any;
+const app = <App />;
+', react_jsx_opts)
+	assert 2875 in rj_codes
+
+	// 5. TS2874 on component tag when React is not in scope and JSX.IntrinsicElements/Element missing
+	assert 2874 in check_single_tsx('no_react.tsx', '
+declare namespace JSX { enum ElementType {} }
+declare const C: () => any;
+const x = <C />;
+', jsx_strict_opts())
+}
