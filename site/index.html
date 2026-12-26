@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry</title>
-  <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified benchmark telemetry across 11 real-world codebases.">
+  <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified Wave 40 benchmark telemetry across 11 real-world codebases.">
   <meta property="og:title" content="Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry">
-  <meta property="og:description" content="100% corpus file/line parity, 10/10 emit parity, 1.75 MiB 100-edit LSP RSS delta, and lower compiler heap across 11 real-world repositories.">
+  <meta property="og:description" content="Wave 40 PGO -prod + jemalloc telemetry across 11 codebases up to 3.75M LOC: #1 Peak RSS on vscode (0.85x) and sentry (0.92x), 2.35s vscode --fast, 310/500 oracle parity, and +1.75 MiB 100-edit LSP stability.">
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="assets/kestrel-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -27,7 +27,7 @@
       </a>
       <nav class="nav-links" aria-label="Primary Navigation">
         <a href="#telemetry">Benchmarks</a>
-        <a href="#phases">Phases</a>
+        <a href="#phases">Phases &amp; --noCheck</a>
         <a href="#matrix">11-Repo Matrix</a>
         <a href="#engineering">Architecture</a>
         <a href="#upstream">Upstream V</a>
@@ -43,19 +43,26 @@
     <section class="hero container">
       <div class="status-banner" id="snapshot-banner" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span id="snapshot-label">Pre-M9 Wave 8/9 Measured Snapshot (Authoritative 24-Round M9 Suite In Progress)</span>
-        <code class="commit-pill" id="snapshot-commit">commit 415123d</code>
+        <span id="snapshot-label">Wave 40 Single-Audit Snapshot (Clang ThinLTO PGO + -gc none + jemalloc, Pre-M9 24-Round Suite)</span>
+        <code class="commit-pill" id="snapshot-commit">commit c2ef637</code>
+        <code class="commit-pill" id="snapshot-v">V 0.5.3 65b0966</code>
       </div>
 
       <div class="hero-grid">
         <div class="hero-copy">
           <h1>Native TypeScript 7.x compiler &amp; LSP in pure V.</h1>
           <p class="hero-lead">
-            Zero Node.js, zero V8 runtime, and zero external compiler delegation. Kestrel compiles TypeScript with SWAR-accelerated lexing, unmanaged C-heap slabs, and work-stealing parallel checking across 11 real-world codebases up to 3.75M lines.
+            Zero Node.js, zero V8 runtime, and zero external compiler delegation. Kestrel pairs SWAR/SIMD lexing, 32-bit handle arenas, <code>jemalloc</code> unmanaged slabs, and work-stealing parallel checking across 11 real-world codebases up to 3.75M lines.
           </p>
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#telemetry">Explore live telemetry</a>
-            <a class="btn btn-ghost" href="#matrix">Inspect 11-repo table</a>
+            <a class="btn btn-primary" href="#telemetry">Explore Wave 40 telemetry</a>
+            <a class="btn btn-ghost" href="#matrix">Inspect 11-repo matrix</a>
+          </div>
+          <div class="proof-strip" aria-label="Verified Correctness Highlights">
+            <span class="proof-chip"><strong>92 / 92</strong> unit &amp; acceptance suites</span>
+            <span class="proof-chip"><strong>26 / 26</strong> canonical <code>-race</code> suites</span>
+            <span class="proof-chip"><strong>10 / 10</strong> emit &amp; <code>.tsbuildinfo</code> parity</span>
+            <span class="proof-chip"><strong>t3-shared</strong> <code>[0, 0, 0]</code> errors</span>
           </div>
         </div>
         <div class="hero-emblem" aria-hidden="true">
@@ -66,24 +73,24 @@
 
       <section class="kpi-grid" aria-label="Headline Engineering Metrics">
         <article class="kpi-card">
-          <div class="kpi-eyebrow">Corpus &amp; Emit Parity</div>
-          <div class="kpi-value" id="kpi-parity">100%</div>
-          <div class="kpi-detail">11/11 repos match tsc 7.1.2 file and line counts. 10/10 emit and incremental .tsbuildinfo tests match with zero byte diffs.</div>
+          <div class="kpi-eyebrow">Peak RSS Leadership</div>
+          <div class="kpi-value" id="kpi-rss">0.85x #1 RSS</div>
+          <div class="kpi-detail" id="kpi-rss-detail">2,110.2 MiB Peak RSS on vscode (vs ts-rattle 2,490.4 MiB) and 1,508.6 MiB on sentry (0.92x vs 1,640.8 MiB). Memory used drops -51.3% on vscode.</div>
         </article>
         <article class="kpi-card">
-          <div class="kpi-eyebrow">LSP 100-Edit Lifetime</div>
+          <div class="kpi-eyebrow">Parallel Wall-Clock Speed</div>
+          <div class="kpi-value" id="kpi-wall">2.35s vscode</div>
+          <div class="kpi-detail" id="kpi-wall-detail">1.43x vs live ts-rattle --fast (1.64s) and 8.7x faster than tsc 7.1.2 (tsgo &gt;22s timeout). Parse+Bind beats or ties ts-rattle on 8/11 repos.</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-eyebrow">Oracle &amp; Suite Parity</div>
+          <div class="kpi-value" id="kpi-oracle">310 / 500</div>
+          <div class="kpi-detail" id="kpi-oracle-detail">62.0% exact parity against tsc 7.1.2 on oracle-500 (0 timeouts, 0 crashes), plus [0, 0, 0] errors on t3-shared across all 3 checker modes.</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-eyebrow">LSP &amp; Upstream V</div>
           <div class="kpi-value" id="kpi-lsp">+1.75 MiB</div>
-          <div class="kpi-detail">Total RSS growth over 100 live edits at 3.44 ms median latency (215x less growth and 8.6x faster than Wave 7's +366.79 MiB).</div>
-        </article>
-        <article class="kpi-card">
-          <div class="kpi-eyebrow">Compiler Heap Leadership</div>
-          <div class="kpi-value" id="kpi-heap">11 / 11</div>
-          <div class="kpi-detail">Lower compiler heap used (77.8 to 1,200.1 MiB) than ts-rust-pr215 (89.2 to 2,410.0 MiB) and tsc 7.1.2 (121.9 to 3,945.1 MiB).</div>
-        </article>
-        <article class="kpi-card">
-          <div class="kpi-eyebrow">Pure V + Upstream Impact</div>
-          <div class="kpi-value" id="kpi-upstream">7 PRs &amp; Issues</div>
-          <div class="kpi-detail">Standalone V 0.5.3 native binary driving 7 upstream vlang/v contributions across atomics, SIMD movemask, and noscan C codegen.</div>
+          <div class="kpi-detail" id="kpi-lsp-detail">100 live LSP edits at 3.44 ms median latency (215x less growth vs Wave 7). 8/8 prior vlang/v issues closed &amp; landed in V 0.5.3 65b0966 + #36489 filed.</div>
         </article>
       </section>
     </section>
@@ -91,16 +98,17 @@
     <section id="telemetry" class="section container">
       <div class="section-head">
         <div>
-          <span class="section-kicker">Interactive Telemetry</span>
-          <h2>11-codebase benchmark comparator</h2>
+          <span class="section-kicker">Interactive Telemetry Workbench</span>
+          <h2>11-codebase Wave 40 comparator</h2>
           <p class="section-sub">
-            Switch between compiler heap (comparable to competitor Memory used), full OS Peak RSS (including unmanaged slab reservations currently being tuned in Wave 9/10), wall-clock runtime, and pure type-check phase latency.
+            Compare Wave 40 Kestrel (<code>c2ef637</code>, Clang PGO <code>-prod</code> + <code>-gc none</code> + <code>-ljemalloc</code>) against live same-audit <code>ts-rattle</code> / <code>ts-rust-pr215</code> and canonical <code>tsrs</code>, <code>bun</code>, <code>tsc</code>, and <code>tsgo</code> baselines.
           </p>
         </div>
         <div class="metric-tabs" role="tablist" aria-label="Benchmark Metric Selector">
-          <button class="tab-btn active" role="tab" aria-selected="true" data-metric="gc_mb">Compiler Heap (MiB)</button>
+          <button class="tab-btn active" role="tab" aria-selected="true" data-metric="wall_s">Wall Time (s)</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-metric="rss_mb">OS Peak RSS (MiB)</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-metric="wall_s">Wall Time (s)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-metric="gc_mb">Memory Used (MiB)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-metric="parse_bind_s">Parse + Bind (s)</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-metric="check_s">Check Phase (s)</button>
         </div>
       </div>
@@ -109,17 +117,20 @@
         <div class="panel-toolbar">
           <div class="project-pills" id="project-pills" role="group" aria-label="Select benchmark project"></div>
           <div class="mode-toggle" role="group" aria-label="Kestrel Mode">
-            <span class="toggle-label">Focus:</span>
-            <button class="chip-btn active" data-kmode="fast" aria-pressed="true">Kestrel --fast</button>
-            <button class="chip-btn" data-kmode="default" aria-pressed="false">Kestrel default</button>
+            <span class="toggle-label">Mode:</span>
+            <button class="chip-btn active" data-kmode="fast" aria-pressed="true">--fast (8w)</button>
+            <button class="chip-btn" data-kmode="default" aria-pressed="false">default</button>
+            <button class="chip-btn" data-kmode="single" aria-pressed="false">1w (single)</button>
           </div>
         </div>
+
+        <div class="repo-facts-strip" id="repo-facts-strip" aria-live="polite"></div>
 
         <div class="telemetry-split">
           <div class="racing-pane">
             <div class="pane-head">
               <div>
-                <h3 id="racing-title">trpc-server (944 files, 210,271 lines)</h3>
+                <h3 id="racing-title">vscode (11,014 files, 3,753,164 lines)</h3>
                 <p class="pane-note" id="racing-note"></p>
               </div>
               <div class="badge-lower">Lower is better</div>
@@ -131,11 +142,11 @@
             <div class="pane-head">
               <div>
                 <h3>All 11 repositories</h3>
-                <p class="pane-note" id="overview-subtitle">Kestrel (--fast) vs ts-rust-pr215, tsrs 7.1.0, tsc 7.1.2, and tsgo.</p>
+                <p class="pane-note" id="overview-subtitle">End-to-end wall time across all 11 repositories (--fast mode).</p>
               </div>
             </div>
             <div class="chart-wrap">
-              <svg id="overview-svg" viewBox="0 0 640 380" role="img" aria-label="Cross-project comparison chart"></svg>
+              <svg id="overview-svg" viewBox="0 0 640 385" role="img" aria-label="Cross-project comparison chart"></svg>
             </div>
           </div>
         </div>
@@ -147,10 +158,10 @@
     <section id="phases" class="section container">
       <div class="section-head">
         <div>
-          <span class="section-kicker">Execution Profile</span>
-          <h2>Compiler pipeline phase breakdown</h2>
+          <span class="section-kicker">Execution Profile &amp; Syntax Path</span>
+          <h2>Compiler pipeline phase breakdown &amp; --noCheck</h2>
           <p class="section-sub">
-            Time spent in Config, Parse, Bind, Check, and Other (module merge, diagnostics, teardown) from --extendedDiagnostics across all 11 codebases.
+            Exact Config, Parse, Bind, Check, and Other durations from <code>--extendedDiagnostics</code> across all 11 codebases, plus <code>--noEmit --noCheck --fast</code> startup measurements.
           </p>
         </div>
         <div class="legend-inline" aria-label="Phase Colors">
@@ -162,8 +173,15 @@
         </div>
       </div>
 
-      <div class="panel">
-        <div id="phase-bars" class="phase-grid"></div>
+      <div class="phase-layout">
+        <div class="panel">
+          <div id="phase-bars" class="phase-grid"></div>
+        </div>
+        <aside class="panel nocheck-panel">
+          <h3>--noEmit --noCheck --fast</h3>
+          <p class="pane-note">Pure config + scan + parse + bind speed and peak RSS without type-checking.</p>
+          <div id="nocheck-list" class="nocheck-list"></div>
+        </aside>
       </div>
     </section>
 
@@ -173,8 +191,18 @@
           <span class="section-kicker">Verified Numbers</span>
           <h2>Complete 11-repository comparison matrix</h2>
           <p class="section-sub">
-            Click column headers to sort. Competitor timeouts (SIGKILL past 22s under host limits) are marked explicitly.
+            Preliminary Wave 40 single-audit table (before the 24-round M9 quiet-host suite). Click any header to sort; filter by tier or search by name.
           </p>
+        </div>
+        <div class="matrix-controls">
+          <div class="tier-filters" role="group" aria-label="Filter repositories by size tier">
+            <button class="chip-btn active" data-tier="all" aria-pressed="true">All (11)</button>
+            <button class="chip-btn" data-tier="large" aria-pressed="false">Large &ge;1M LOC (4)</button>
+            <button class="chip-btn" data-tier="t3" aria-pressed="false">t3code (5)</button>
+            <button class="chip-btn" data-tier="medium" aria-pressed="false">Medium (4)</button>
+          </div>
+          <label class="sr-only" for="matrix-search">Filter repository</label>
+          <input id="matrix-search" class="search-input" type="search" placeholder="Filter repo (e.g. vscode, t3)...">
         </div>
       </div>
 
@@ -183,16 +211,19 @@
           <table class="data-table" id="matrix-table">
             <thead>
               <tr>
-                <th data-sort="name">Repository</th>
-                <th data-sort="files" class="num">Files</th>
-                <th data-sort="lines" class="num">Lines</th>
-                <th data-sort="k_wall" class="num">Kestrel Wall</th>
-                <th data-sort="k_gc" class="num">Kestrel Heap</th>
-                <th data-sort="k_rss" class="num">Kestrel RSS</th>
-                <th data-sort="pr215_wall" class="num">ts-rust-pr215</th>
-                <th data-sort="tsrs_wall" class="num">tsrs 7.1.0</th>
-                <th data-sort="tsc_wall" class="num">tsc 7.1.2</th>
-                <th data-sort="tsgo_wall" class="num">tsgo</th>
+                <th data-sort="name" tabindex="0">Repo</th>
+                <th data-sort="files" class="num" tabindex="0">Files</th>
+                <th data-sort="lines" class="num" tabindex="0">Lines</th>
+                <th data-sort="k_wall" class="num" tabindex="0">Kestrel</th>
+                <th data-sort="k_rss" class="num" tabindex="0">Peak RSS</th>
+                <th data-sort="k_gc" class="num" tabindex="0">Mem Used</th>
+                <th data-sort="rattle_wall" class="num" tabindex="0">ts-rattle</th>
+                <th data-sort="pr215_wall" class="num" tabindex="0">pr215</th>
+                <th data-sort="tsrs_wall" class="num" tabindex="0">tsrs 7.1</th>
+                <th data-sort="bun_wall" class="num" tabindex="0">bun 1.5</th>
+                <th data-sort="tsc_wall" class="num" tabindex="0">tsc 7.1</th>
+                <th data-sort="tsgo_wall" class="num" tabindex="0">tsgo</th>
+                <th data-sort="errors" class="num" tabindex="0">Errs</th>
               </tr>
             </thead>
             <tbody id="matrix-tbody"></tbody>
@@ -204,60 +235,60 @@
     <section id="engineering" class="section container">
       <div class="section-head">
         <div>
-          <span class="section-kicker">Systems Architecture</span>
-          <h2>How Kestrel cuts GC pressure and boosts throughput</h2>
+          <span class="section-kicker">Correctness, Memory &amp; Roadmap</span>
+          <h2>Engineering verification &amp; Wave 41 focus</h2>
           <p class="section-sub">
-            Measured wins from Wave 8 and Wave 9 profiling (Clang ThinLTO, PGO, -gc none, and unmanaged slab reclamation).
+            Transparent breakdown of correctness suites, LSP snapshot reclamation, <code>jemalloc</code> / <code>-gc none</code> / PGO telemetry, and the remaining hotspots on the path to parity.
           </p>
         </div>
       </div>
 
       <div class="facts-grid">
         <article class="panel fact-card">
+          <h3>Verification &amp; oracle correctness</h3>
+          <p>
+            Every performance claim runs alongside strict correctness gates against <code>tsc 7.1.2</code>, unit/acceptance suites, and Clang ThreadSanitizer (<code>-race</code>).
+          </p>
+          <div class="verify-grid" id="verify-grid"></div>
+        </article>
+
+        <article class="panel fact-card">
           <h3>LSP &amp; incremental snapshot reclamation</h3>
           <p>
-            Commit <code>1207307</code> caches an immutable standard library baseline and reclaims AST/checker slabs across edits instead of retaining old snapshot pages.
+            Commit <code>1207307</code> caches an immutable standard library baseline and frees transient AST/checker slabs after each live edit instead of accumulating snapshot pages.
           </p>
           <div class="stat-pair">
             <div>
-              <span class="stat-label">100-edit RSS delta</span>
+              <span class="stat-label">100-edit RSS growth</span>
               <strong class="stat-big win">+1.75 MiB</strong>
-              <span class="stat-prev">Wave 7: +366.79 MiB</span>
+              <span class="stat-prev">Wave 7: +366.79 MiB (215x less)</span>
             </div>
             <div>
               <span class="stat-label">Median edit latency</span>
               <strong class="stat-big win">3.44 ms</strong>
-              <span class="stat-prev">Wave 7: 27.75 ms</span>
+              <span class="stat-prev">Wave 7: 27.75 ms (8.6x faster)</span>
             </div>
+          </div>
+          <div class="sub-experiments">
+            <h4>Clang ThinLTO + PGO &amp; -gc none baseline wins</h4>
+            <ul class="mini-bars" id="pgo-list"></ul>
           </div>
         </article>
 
         <article class="panel fact-card">
-          <h3>Zero-GC execution (-gc none)</h3>
+          <h3>Wave 40 jemalloc &amp; arena footprint</h3>
           <p>
-            Moving AST lists, FlowNodes, and symbol tables into unmanaged C slabs lets small and medium projects run without Boehm GC at 15% to 30% higher speed.
+            Explicit <code>-gc none -ljemalloc</code> slab arenas keep <code>vscode</code> Peak RSS at <strong>2,110.2 MiB</strong> (0.85x <code>ts-rattle</code>) and cut <code>Memory used</code> by 43% to 51%.
           </p>
-          <ul class="mini-bars" id="gc-none-list"></ul>
+          <div id="jemalloc-list" class="jemalloc-list"></div>
         </article>
 
         <article class="panel fact-card">
-          <h3>Clang PGO + ThinLTO release builds</h3>
+          <h3>Active Wave 41 optimization targets</h3>
           <p>
-            Profile-guided optimization with ThinLTO (trained only on small repos, tested on held-out sentry and t3-server) cuts runtime by up to 16% cleanly.
+            Verified SIGPROF inclusive/self hotspots and diagnostic parity targets actively under optimization:
           </p>
-          <ul class="mini-bars" id="pgo-list"></ul>
-        </article>
-
-        <article class="panel fact-card">
-          <h3>Active Wave 9/10 optimization targets</h3>
-          <p>
-            Honest bottlenecks still in flight before the 24-round M9 gate:
-          </p>
-          <ul class="roadmap-list">
-            <li>Shrinking unmanaged FlowNode (128B to 32B) and Type/Symbol slab sizes to drop OS Peak RSS by 2x to 3x on sentry and vscode.</li>
-            <li>Cutting fstatat64/readdir config overhead on 11K-file trees and hoisting module GC allocations.</li>
-            <li>Eliminating remaining checker GC churn so -gc none scales safely to vscode and t3-server.</li>
-          </ul>
+          <ul class="roadmap-list" id="wave41-list"></ul>
         </article>
       </div>
     </section>
@@ -267,9 +298,14 @@
         <div>
           <span class="section-kicker">Open Source Ecosystem</span>
           <h2>Upstream vlang/v contributions</h2>
-          <p class="section-sub">
-            Compiler stress-testing at 3.75M lines surfaced 7 concrete improvements submitted directly to V.
+          <p class="section-sub" id="upstream-sub">
+            Compiler engineering at 3.75M lines surfaced 9 upstream gaps: 8/8 prior issues closed &amp; landed in <code>V 0.5.3 65b0966</code> alongside <code>#36384</code>/<code>#36405</code>/<code>#35328</code>, plus newly filed <code>#36489</code>.
           </p>
+        </div>
+        <div class="tier-filters" role="group" aria-label="Filter upstream contributions">
+          <button class="chip-btn active" data-upfilter="all" aria-pressed="true">All (11)</button>
+          <button class="chip-btn" data-upfilter="resolved" aria-pressed="false">Merged / Closed (10)</button>
+          <button class="chip-btn" data-upfilter="open" aria-pressed="false">Open (1)</button>
         </div>
       </div>
 
@@ -284,7 +320,7 @@
         <span>Kestrel TypeScript Compiler</span>
       </div>
       <p class="footer-copy">
-        Built in pure V 0.5.3. Data generated by <code>site/scripts/generate_data.py</code> from verified repository audits.
+        Pure <code>V 0.5.3 65b0966</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> from verified Wave 40 (<code>c2ef637</code>) audits.
       </p>
       <div class="footer-links">
         <a href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub</a>

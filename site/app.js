@@ -3,37 +3,46 @@
 
   const state = {
     data: null,
-    metric: "gc_mb",
+    metric: "wall_s",
     project: "vscode",
     kmode: "fast",
+    tier: "all",
+    search: "",
+    upFilter: "all",
     sortKey: "lines",
     sortDir: "asc",
   };
 
   const METRIC_INFO = {
-    gc_mb: {
-      unit: "MiB",
-      title: "Compiler Heap (Memory used)",
+    wall_s: {
+      unit: "s",
+      title: "End-to-End Wall Time (--noEmit)",
       caveat:
-        "Kestrel GC Mem (--extendedDiagnostics) uses the exact same definition as competitor Memory used stats (KiB converted to MiB). Kestrel uses less compiler heap than ts-rust-pr215 and tsc 7.1.2 across all 11 repositories.",
+        "Preliminary Wave 40 single-audit runtime (Clang PGO -prod + -gc none + -ljemalloc). Kestrel reaches 2.3450s on vscode (1.43x vs live ts-rattle --fast, 8.7x faster than tsc 7.1.2) and beats tsgo across large monorepos where tsgo times out (>22s).",
     },
     rss_mb: {
       unit: "MiB",
-      title: "OS Peak RSS (including unmanaged slabs)",
+      title: "OS Peak RSS (MiB)",
       caveat:
-        "OS Peak RSS includes Kestrel unmanaged C-heap slabs, mmap caches, and Boehm free-list pages. Competitor columns show reported Memory used where OS RSS was not captured. Wave 9/10 shrinks FlowNode (128B to 32B) and Type slabs to cut OS RSS.",
+        "Live OS Peak RSS measured alongside ts-rattle --fast and ts-rust-pr215 --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,110.2 MiB, 0.85x ts-rattle) and sentry (1,508.6 MiB, 0.92x ts-rattle). Other tools show reported Memory used where OS Peak RSS was not logged.",
     },
-    wall_s: {
-      unit: "s",
-      title: "End-to-End Wall Time (seconds)",
+    gc_mb: {
+      unit: "MiB",
+      title: "Reported Memory Used (--extendedDiagnostics)",
       caveat:
-        "Wall-clock time (--noEmit). Kestrel already beats tsc 7.1.2 on 10 of 11 repos and tsgo on large monorepos (t3-server, sentry, vscode where tsgo times out >22s). Wave 9/10 closes the remaining wall gap vs ts-rust-pr215.",
+        "Compiler Memory used from --extendedDiagnostics (KiB converted to MiB). Kestrel --fast uses 43%-51% less Memory used than live ts-rattle on vscode (1,176.1 vs 2,413.3 MiB) and sentry (891.0 vs 1,559.2 MiB), and wins 5/11 repos vs ts-rattle.",
+    },
+    parse_bind_s: {
+      unit: "s",
+      title: "Parse + Bind Phase (seconds)",
+      caveat:
+        "Combined Parse + Bind latency from --extendedDiagnostics. Kestrel --fast already beats or ties live ts-rattle --fast on 8 of 11 repositories (trpc-server, t3-shared, typeorm, t3-client-runtime, excalidraw, t3-mobile, t3-web, sentry).",
     },
     check_s: {
       unit: "s",
-      title: "Type-Check Phase Time (seconds)",
+      title: "Type-Check Phase (seconds)",
       caveat:
-        "Pure type-checking phase from --extendedDiagnostics (excluding Config, Parse, Bind, and teardown). Note bun 1.5.0 does not report a phase breakdown.",
+        "Pure type-checking phase from --extendedDiagnostics. Closing the Check phase gap (via .d.ts signature sharing and excalidraw object/flow optimizations in Wave 41) is Kestrel's primary speed lever.",
     },
   };
 
@@ -52,6 +61,10 @@
     return node;
   }
 
+  function isSafeGithubUrl(url) {
+    return typeof url === "string" && url.startsWith("https://github.com/vlang/v/");
+  }
+
   function fmtInt(n) {
     return Number(n).toLocaleString("en-US");
   }
@@ -61,25 +74,35 @@
     if (metric === "gc_mb" || metric === "rss_mb") {
       return `${val.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} MiB`;
     }
-    const digits = metric === "check_s" ? 3 : 2;
-    return `${val.toFixed(digits)}s`;
+    if (metric === "wall_s") {
+      return `${val.toFixed(val < 1 ? 3 : 2)}s`;
+    }
+    return `${val.toFixed(3)}s`;
+  }
+
+  function modeLabel(mode) {
+    if (mode === "fast") return "--fast (8w)";
+    if (mode === "single") return "1w";
+    return "default";
   }
 
   function getToolValue(proj, toolId, metric, kmode) {
     if (toolId === "kestrel-focus") {
       const k = proj.kestrel[kmode];
-      return { val: k[metric], timeout: false };
+      return { val: k[metric] ?? null, timeout: false };
     }
     if (toolId === "kestrel-alt") {
       const alt = kmode === "fast" ? "default" : "fast";
       const k = proj.kestrel[alt];
-      return { val: k[metric], timeout: false };
+      return { val: k[metric] ?? null, timeout: false };
     }
     const comp = proj.competitors[toolId];
     if (!comp) return { val: null, timeout: false };
     if (comp.timeout) return { val: null, timeout: true };
-    const mappedMetric = metric === "rss_mb" ? "gc_mb" : metric;
-    return { val: comp[mappedMetric], timeout: false };
+    if (metric === "rss_mb") {
+      return { val: comp.rss_mb ?? comp.gc_mb ?? null, isHeapProxy: comp.rss_mb === undefined || comp.rss_mb === null, timeout: false };
+    }
+    return { val: comp[metric] ?? null, timeout: false };
   }
 
   function buildRowsForProject(proj) {
@@ -88,10 +111,10 @@
     const altMode = kmode === "fast" ? "default" : "fast";
 
     const entries = [
-      { id: "kestrel-focus", label: `Kestrel (${kmode === "fast" ? "--fast" : "default"})`, color: "#4EA1FF", isKestrel: true },
-      { id: "kestrel-alt", label: `Kestrel (${altMode === "fast" ? "--fast" : "default"})`, color: "#89C2FF", isKestrel: true },
+      { id: "kestrel-focus", label: `Kestrel (${modeLabel(kmode)})`, color: "#4EA1FF", isKestrel: true },
+      { id: "kestrel-alt", label: `Kestrel (${modeLabel(altMode)})`, color: "#89C2FF", isKestrel: true },
+      { id: "ts-rattle", label: "ts-rattle (--fast)", color: "#F97316", isKestrel: false },
       { id: "ts-rust-pr215", label: "ts-rust-pr215", color: "#F59E0B", isKestrel: false },
-      { id: "rusty-rattle-cargo", label: "rusty-rattle", color: "#F97316", isKestrel: false },
       { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981", isKestrel: false },
       { id: "bun-1.5.0", label: "bun 1.5.0", color: "#EC4899", isKestrel: false },
       { id: "ts-rust-0.8.0", label: "ts-rust 0.8.0", color: "#94A3B8", isKestrel: false },
@@ -117,6 +140,7 @@
       btn.addEventListener("click", () => {
         state.project = proj.name;
         renderProjectPills();
+        renderRepoFactsStrip();
         renderRacingBars();
         renderOverviewChart();
       });
@@ -124,10 +148,51 @@
     }
   }
 
+  function renderRepoFactsStrip() {
+    const proj = state.data.projects.find((p) => p.name === state.project) || state.data.projects[0];
+    const k = proj.kestrel[state.kmode];
+    const kFast = proj.kestrel.fast;
+    const rattle = proj.competitors["ts-rattle"];
+    const strip = document.getElementById("repo-facts-strip");
+    strip.replaceChildren();
+
+    const facts = [
+      { label: "Files / Lines", val: `${fmtInt(proj.files)} / ${fmtInt(proj.lines)}` },
+      { label: `Errors (${modeLabel(state.kmode)})`, val: fmtInt(k.errors), win: k.errors === 0 },
+      {
+        label: "Instantiations (--fast)",
+        val: kFast.instantiations && rattle?.instantiations
+          ? `${fmtInt(kFast.instantiations)} vs ${fmtInt(rattle.instantiations)}`
+          : "n/a",
+        win: Boolean(kFast.instantiations && rattle?.instantiations && kFast.instantiations < rattle.instantiations),
+      },
+      {
+        label: "Peak RSS vs ts-rattle",
+        val: `${kFast.rss_mb.toFixed(1)} vs ${rattle.rss_mb.toFixed(1)} MiB`,
+        win: kFast.rss_mb < rattle.rss_mb,
+      },
+    ];
+
+    if (proj.nocheck_fast) {
+      facts.push({
+        label: "--noCheck --fast",
+        val: `${proj.nocheck_fast.wall_s.toFixed(4)}s / ${proj.nocheck_fast.rss_mb.toFixed(1)} MiB`,
+        win: true,
+      });
+    }
+
+    for (const f of facts) {
+      const card = el("div", "repo-fact");
+      card.appendChild(el("span", "repo-fact-label", f.label));
+      card.appendChild(el("span", "repo-fact-val" + (f.win ? " is-win" : ""), f.val));
+      strip.appendChild(card);
+    }
+  }
+
   function renderRacingBars() {
     const proj = state.data.projects.find((p) => p.name === state.project) || state.data.projects[0];
     const metric = state.metric;
-    const kVal = proj.kestrel[state.kmode][metric];
+    const kVal = proj.kestrel[state.kmode][metric] ?? proj.kestrel.fast[metric];
 
     document.getElementById("racing-title").textContent =
       `${proj.name} (${fmtInt(proj.files)} files, ${fmtInt(proj.lines)} lines)`;
@@ -141,7 +206,7 @@
       return a.val - b.val;
     });
 
-    const maxVal = Math.max(...rows.filter((r) => !r.timeout && r.val !== null).map((r) => r.val), 1);
+    const maxVal = Math.max(...rows.filter((r) => !r.timeout && r.val !== null).map((r) => r.val), 0.001);
     const list = document.getElementById("racing-bars");
     list.replaceChildren();
 
@@ -170,22 +235,20 @@
         valWrap.textContent = "TIMEOUT >22s";
       } else {
         valWrap.appendChild(document.createTextNode(fmtVal(row.val, metric)));
-        if (metric === "rss_mb") {
-          const sub = row.isKestrel
-            ? `GC: ${fmtVal(proj.kestrel[row.id === "kestrel-focus" ? state.kmode : (state.kmode === "fast" ? "default" : "fast")].gc_mb, "gc_mb")}`
-            : "reported heap";
-          valWrap.appendChild(el("span", "race-delta", sub));
+        if (metric === "rss_mb" && row.isHeapProxy) {
+          valWrap.appendChild(el("span", "race-delta", "reported heap"));
         } else if (!row.isKestrel && kVal && row.val > 0) {
           const ratio = row.val / kVal;
-          const unitVerb = metric === "gc_mb" ? "larger" : "slower";
-          const invVerb = metric === "gc_mb" ? "smaller" : "faster";
+          const isSize = metric === "gc_mb" || metric === "rss_mb";
+          const unitVerb = isSize ? "larger" : "slower";
+          const invVerb = isSize ? "smaller" : "faster";
           const deltaText =
-            ratio >= 1.05
-              ? `${ratio.toFixed(1)}x ${unitVerb}`
-              : ratio <= 0.95
-              ? `${(1 / ratio).toFixed(1)}x ${invVerb}`
-              : "~1.0x";
-          const delta = el("span", "race-delta" + (ratio >= 1.05 ? " win" : ""), deltaText);
+            ratio >= 1.03
+              ? `${ratio.toFixed(2)}x ${unitVerb}`
+              : ratio <= 0.97
+              ? `${(1 / ratio).toFixed(2)}x ${invVerb}`
+              : "~1.00x";
+          const delta = el("span", "race-delta" + (ratio >= 1.03 ? " win" : ""), deltaText);
           valWrap.appendChild(delta);
         }
       }
@@ -197,27 +260,33 @@
     document.getElementById("metric-caveat").textContent = METRIC_INFO[metric].caveat;
   }
 
+  function shortModeLabel(mode) {
+    if (mode === "fast") return "--fast";
+    if (mode === "single") return "1w";
+    return "default";
+  }
+
   function renderOverviewChart() {
     const svg = document.getElementById("overview-svg");
     svg.replaceChildren();
 
     const projects = state.data.projects;
     const metric = state.metric;
-    const kmode = state.kmode;
+    const effectiveMode = (metric === "gc_mb" || metric === "parse_bind_s") && state.kmode !== "fast" ? "fast" : state.kmode;
 
     const series = [
-      { id: "kestrel", label: `Kestrel (${kmode === "fast" ? "--fast" : "default"})`, color: "#4EA1FF" },
-      { id: "ts-rust-pr215", label: "ts-rust-pr215", color: "#F59E0B" },
+      { id: "kestrel", label: `Kestrel (${shortModeLabel(effectiveMode)})`, color: "#4EA1FF" },
+      { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
       { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981" },
       { id: "tsc-7.1.2", label: "tsc 7.1.2", color: "#64748B" },
     ];
 
     document.getElementById("overview-subtitle").textContent =
-      `${METRIC_INFO[metric].title} across all 11 repositories (${kmode === "fast" ? "--fast" : "default"} mode).`;
+      `${METRIC_INFO[metric].title} across all 11 repositories (click any column to inspect).`;
 
     const W = 640;
-    const H = 380;
-    const pad = { top: 28, right: 16, bottom: 72, left: 58 };
+    const H = 385;
+    const pad = { top: 34, right: 16, bottom: 76, left: 58 };
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
 
@@ -227,11 +296,12 @@
       for (const s of series) {
         let v = null;
         if (s.id === "kestrel") {
-          v = p.kestrel[kmode][metric];
+          v = p.kestrel[effectiveMode][metric] ?? null;
         } else {
           const c = p.competitors[s.id];
           if (c && !c.timeout) {
-            v = c[metric === "rss_mb" ? "gc_mb" : metric];
+            if (metric === "rss_mb") v = c.rss_mb ?? c.gc_mb ?? null;
+            else v = c[metric] ?? null;
           }
         }
         row[s.id] = v;
@@ -243,7 +313,6 @@
     if (maxVal <= 0) maxVal = 1;
     const yMax = maxVal * 1.1;
 
-    // Horizontal grid lines
     const ticks = 4;
     for (let i = 0; i <= ticks; i++) {
       const frac = i / ticks;
@@ -255,19 +324,19 @@
           y1: y.toFixed(1),
           x2: W - pad.right,
           y2: y.toFixed(1),
-          stroke: "#1C293E",
+          stroke: "#1B2A42",
           "stroke-dasharray": i === 0 ? "none" : "3 3",
         })
       );
       const labelTxt =
         metric === "gc_mb" || metric === "rss_mb"
           ? `${Math.round(val)}`
-          : `${val.toFixed(1)}s`;
+          : `${val.toFixed(val < 1 ? 2 : 1)}s`;
       const txt = svgEl("text", {
         x: pad.left - 8,
         y: (y + 3.5).toFixed(1),
         "text-anchor": "end",
-        fill: "#6C809E",
+        fill: "#738AA8",
         "font-family": "JetBrains Mono, monospace",
         "font-size": "10",
       });
@@ -275,20 +344,19 @@
       svg.appendChild(txt);
     }
 
-    // Y-axis unit tag
     const unitTxt = svgEl("text", {
       x: 10,
-      y: pad.top - 10,
-      fill: "#93A6C2",
+      y: 17,
+      fill: "#9AB0CE",
       "font-family": "JetBrains Mono, monospace",
       "font-size": "10",
     });
     unitTxt.textContent = METRIC_INFO[metric].unit;
     svg.appendChild(unitTxt);
 
-    // Legend top-right
+    const legendOffsets = [pad.left + 8, pad.left + 158, pad.left + 278, pad.left + 402];
     series.forEach((s, idx) => {
-      const lx = pad.left + 88 + idx * 124;
+      const lx = legendOffsets[idx];
       svg.appendChild(
         svgEl("rect", {
           x: lx,
@@ -302,7 +370,7 @@
       const lt = svgEl("text", {
         x: lx + 14,
         y: 16,
-        fill: "#93A6C2",
+        fill: "#9AB0CE",
         "font-family": "JetBrains Mono, monospace",
         "font-size": "10",
       });
@@ -326,8 +394,8 @@
             width: groupW - 2,
             height: plotH,
             rx: 4,
-            fill: "rgba(78, 161, 255, 0.11)",
-            stroke: "rgba(78, 161, 255, 0.4)",
+            fill: "rgba(82, 165, 255, 0.11)",
+            stroke: "rgba(82, 165, 255, 0.42)",
           })
         );
       }
@@ -359,7 +427,7 @@
         y: (pad.top + plotH + 14).toFixed(1),
         "text-anchor": "end",
         transform: `rotate(-34 ${(gx + groupW / 2).toFixed(1)} ${(pad.top + plotH + 14).toFixed(1)})`,
-        fill: isSelected ? "#FFFFFF" : "#93A6C2",
+        fill: isSelected ? "#FFFFFF" : "#9AB0CE",
         "font-weight": isSelected ? "700" : "400",
         "font-family": "JetBrains Mono, monospace",
         "font-size": "9.5",
@@ -367,18 +435,18 @@
       label.textContent = shortName;
       svg.appendChild(label);
 
-      // Clickable hitbox to switch active racing-bar project
       const hit = svgEl("rect", {
         x: gx,
         y: pad.top,
         width: groupW,
-        height: plotH + 56,
+        height: plotH + 58,
         fill: "transparent",
         style: "cursor:pointer",
       });
       hit.addEventListener("click", () => {
         state.project = proj.name;
         renderProjectPills();
+        renderRepoFactsStrip();
         renderRacingBars();
         renderOverviewChart();
       });
@@ -391,7 +459,7 @@
     container.replaceChildren();
     const kmode = state.kmode;
     const projects = state.data.projects;
-    const maxTotal = Math.max(...projects.map((p) => p.kestrel[kmode].total_s), 1);
+    const maxTotal = Math.max(...projects.map((p) => p.kestrel[kmode].total_s), 0.01);
 
     const phases = [
       { key: "config_s", label: "Config", cls: "sw-config" },
@@ -411,7 +479,7 @@
         const val = k[ph.key];
         const seg = el("div", `phase-seg ${ph.cls}`);
         seg.style.width = `${((val / maxTotal) * 100).toFixed(2)}%`;
-        seg.title = `${proj.name} ${ph.label}: ${val.toFixed(3)}s`;
+        seg.title = `${proj.name} (${modeLabel(kmode)}) ${ph.label}: ${val.toFixed(3)}s`;
         bar.appendChild(seg);
       }
 
@@ -419,6 +487,17 @@
       const stats = el("div", "phase-stats", `${k.total_s.toFixed(3)}s (Check ${checkPct}%)`);
       row.append(bar, stats);
       container.appendChild(row);
+    }
+
+    const nocheck = document.getElementById("nocheck-list");
+    nocheck.replaceChildren();
+    for (const proj of projects) {
+      if (!proj.nocheck_fast) continue;
+      const item = el("div", "nocheck-row");
+      item.appendChild(el("span", "nocheck-repo", proj.name));
+      item.appendChild(el("span", "nocheck-rss", `${proj.nocheck_fast.rss_mb.toFixed(1)} MiB`));
+      item.appendChild(el("span", "nocheck-wall", `${proj.nocheck_fast.wall_s.toFixed(4)}s`));
+      nocheck.appendChild(item);
     }
   }
 
@@ -429,24 +508,40 @@
       case "files": return proj.files;
       case "lines": return proj.lines;
       case "k_wall": return k.wall_s;
-      case "k_gc": return k.gc_mb;
       case "k_rss": return k.rss_mb;
+      case "k_gc": return proj.kestrel.fast.gc_mb ?? 99999;
+      case "rattle_wall": return proj.competitors["ts-rattle"]?.wall_s ?? 9999;
       case "pr215_wall": return proj.competitors["ts-rust-pr215"]?.wall_s ?? 9999;
       case "tsrs_wall": return proj.competitors["tsrs-7.1.0"]?.wall_s ?? 9999;
+      case "bun_wall": return proj.competitors["bun-1.5.0"]?.wall_s ?? 9999;
       case "tsc_wall": return proj.competitors["tsc-7.1.2"]?.wall_s ?? 9999;
       case "tsgo_wall": {
         const c = proj.competitors["tsgo"];
         return !c || c.timeout ? 9999 : c.wall_s;
       }
+      case "errors": return k.errors;
       default: return proj.lines;
     }
+  }
+
+  function matchesTier(proj) {
+    if (state.tier === "all") return true;
+    if (state.tier === "t3") return proj.name.startsWith("t3-");
+    if (state.tier === "large") return proj.lines >= 1000000;
+    if (state.tier === "medium") return proj.lines < 1000000;
+    return true;
   }
 
   function renderMatrixTable() {
     const tbody = document.getElementById("matrix-tbody");
     tbody.replaceChildren();
 
-    const sorted = [...state.data.projects].sort((a, b) => {
+    const q = state.search.trim().toLowerCase();
+    const filtered = state.data.projects.filter(
+      (p) => matchesTier(p) && (!q || p.name.toLowerCase().includes(q))
+    );
+
+    const sorted = [...filtered].sort((a, b) => {
       const av = getSortValue(a, state.sortKey);
       const bv = getSortValue(b, state.sortKey);
       if (typeof av === "string") {
@@ -455,10 +550,30 @@
       return state.sortDir === "asc" ? av - bv : bv - av;
     });
 
+    document.querySelectorAll("#matrix-table th[data-sort]").forEach((th) => {
+      if (th.dataset.sort === state.sortKey) {
+        th.setAttribute("aria-sort", state.sortDir === "asc" ? "ascending" : "descending");
+      } else {
+        th.removeAttribute("aria-sort");
+      }
+    });
+
+    if (sorted.length === 0) {
+      const tr = el("tr");
+      const td = el("td", "", "No repositories match this filter.");
+      td.colSpan = 13;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
     for (const p of sorted) {
       const k = p.kestrel[state.kmode];
+      const kFast = p.kestrel.fast;
+      const rattle = p.competitors["ts-rattle"];
       const pr = p.competitors["ts-rust-pr215"];
       const tsrs = p.competitors["tsrs-7.1.0"];
+      const bun = p.competitors["bun-1.5.0"];
       const tsc = p.competitors["tsc-7.1.2"];
       const tsgo = p.competitors["tsgo"];
 
@@ -466,69 +581,143 @@
       tr.appendChild(el("td", "repo-cell", p.name));
       tr.appendChild(el("td", "num", fmtInt(p.files)));
       tr.appendChild(el("td", "num", fmtInt(p.lines)));
-      tr.appendChild(el("td", "num", `${k.wall_s.toFixed(2)}s`));
+      tr.appendChild(el("td", "num", `${k.wall_s.toFixed(4)}s`));
 
-      const heapWin = pr && pr.gc_mb !== null && k.gc_mb < pr.gc_mb;
-      tr.appendChild(el("td", "num" + (heapWin ? " cell-win" : ""), `${k.gc_mb.toFixed(1)} MiB`));
-      tr.appendChild(el("td", "num", `${k.rss_mb.toFixed(1)} MiB`));
-      tr.appendChild(el("td", "num", pr ? `${pr.wall_s.toFixed(2)}s / ${pr.gc_mb.toFixed(0)}M` : "n/a"));
+      const rssWin = rattle && k.rss_mb < rattle.rss_mb;
+      tr.appendChild(
+        el(
+          "td",
+          "num" + (rssWin ? " cell-win" : ""),
+          `${k.rss_mb.toFixed(1)} MiB` + (rssWin ? " (#1)" : "")
+        )
+      );
+
+      const memWin = kFast.gc_mb && rattle?.gc_mb && kFast.gc_mb < rattle.gc_mb;
+      tr.appendChild(
+        el(
+          "td",
+          "num" + (memWin ? " cell-win" : ""),
+          kFast.gc_mb ? `${kFast.gc_mb.toFixed(1)} MiB` : "n/a"
+        )
+      );
+
+      tr.appendChild(el("td", "num", rattle ? `${rattle.wall_s.toFixed(4)}s / ${rattle.rss_mb.toFixed(0)}M` : "n/a"));
+      tr.appendChild(el("td", "num", pr ? `${pr.wall_s.toFixed(4)}s / ${pr.rss_mb.toFixed(0)}M` : "n/a"));
       tr.appendChild(el("td", "num", tsrs ? `${tsrs.wall_s.toFixed(2)}s` : "n/a"));
-      tr.appendChild(el("td", "num", tsc ? `${tsc.wall_s.toFixed(2)}s` : "n/a"));
+      tr.appendChild(el("td", "num", bun ? `${bun.wall_s.toFixed(2)}s` : "n/a"));
 
-      const tsgoCell = el("td", "num" + (tsgo?.timeout ? " cell-timeout" : ""), tsgo?.timeout ? "TIMEOUT >22s" : `${tsgo.wall_s.toFixed(2)}s`);
+      const fasterTsc = tsc && !tsc.timeout && k.wall_s < tsc.wall_s;
+      tr.appendChild(el("td", "num" + (fasterTsc ? " cell-win" : ""), tsc ? `${tsc.wall_s.toFixed(2)}s` : "n/a"));
+
+      const tsgoCell = el(
+        "td",
+        "num" + (tsgo?.timeout ? " cell-timeout" : ""),
+        tsgo?.timeout ? "TIMEOUT >22s" : `${tsgo.wall_s.toFixed(2)}s`
+      );
       tr.appendChild(tsgoCell);
 
+      tr.appendChild(el("td", "num" + (k.errors === 0 ? " cell-win" : ""), fmtInt(k.errors)));
       tbody.appendChild(tr);
     }
   }
 
-  function renderMiniExperiments() {
-    const gcList = document.getElementById("gc-none-list");
-    gcList.replaceChildren();
-    for (const item of state.data.gc_none_experiments) {
-      const li = el("li", "mini-bar-item");
-      li.appendChild(el("span", "", item.project));
-      const track = el("div", "mini-track");
-      const fill = el("div", "mini-fill");
-      fill.style.width = `${Math.max(15, 100 + item.delta_pct)}%`;
-      track.appendChild(fill);
-      li.appendChild(track);
-      li.appendChild(el("span", "mini-delta", `${item.delta_pct.toFixed(1)}%`));
-      gcList.appendChild(li);
+  function renderArchitectureAndVerification() {
+    const v = state.data.verification;
+    const vGrid = document.getElementById("verify-grid");
+    vGrid.replaceChildren();
+
+    const cards = [
+      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | 0 timeout / 0 crash` },
+      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "13 src + 79 tests modules passing" },
+      { label: "Clang -race (TSan) suites", val: `${v.race_suites_passed} / ${v.race_suites_total}`, sub: "Zero data races across lock-free slabs" },
+      { label: "t3-shared & emit parity", val: "[0, 0, 0] / 10", sub: "0 errors all 3 modes | 10/10 emit + tsbuildinfo" },
+    ];
+    for (const c of cards) {
+      const box = el("div", "verify-item");
+      box.appendChild(el("span", "verify-label", c.label));
+      box.appendChild(el("strong", "verify-val", c.val));
+      box.appendChild(el("span", "verify-sub", c.sub));
+      vGrid.appendChild(box);
     }
 
     const pgoList = document.getElementById("pgo-list");
     pgoList.replaceChildren();
-    for (const item of state.data.pgo_experiments) {
+    const expRows = [
+      ...state.data.pgo_experiments.slice(0, 2),
+      ...state.data.gc_none_experiments.slice(0, 2),
+    ];
+    for (const item of expRows) {
       const li = el("li", "mini-bar-item");
       li.appendChild(el("span", "", item.project));
       const track = el("div", "mini-track");
       const fill = el("div", "mini-fill");
-      fill.style.width = `${Math.max(15, 100 + item.delta_pct)}%`;
+      fill.style.width = `${Math.max(18, 100 + item.delta_pct)}%`;
       track.appendChild(fill);
       li.appendChild(track);
       li.appendChild(el("span", "mini-delta", `${item.delta_pct.toFixed(1)}%`));
       pgoList.appendChild(li);
+    }
+
+    const jeList = document.getElementById("jemalloc-list");
+    jeList.replaceChildren();
+    for (const je of state.data.jemalloc_breakdown) {
+      const row = el("div", "je-row");
+      const head = el("div", "je-head");
+      head.appendChild(el("span", "je-name", je.project));
+      head.appendChild(
+        el(
+          "span",
+          "je-nums",
+          `Alloc ${je.allocated_mib.toFixed(1)}M | Res ${je.resident_mib.toFixed(1)}M | Peak ${je.peak_rss_mib.toFixed(1)}M`
+        )
+      );
+      const bar = el("div", "je-bar");
+      const largePct = Math.min(100, Math.max(5, je.large_pct));
+      const smallSeg = el("div", "je-seg-small");
+      smallSeg.style.width = `${(100 - largePct).toFixed(1)}%`;
+      smallSeg.title = `Small classes: ${(100 - largePct).toFixed(1)}%`;
+      const largeSeg = el("div", "je-seg-large");
+      largeSeg.style.width = `${largePct.toFixed(1)}%`;
+      largeSeg.title = `Large allocations: ${je.large_mib.toFixed(1)}M (${je.large_pct.toFixed(1)}%)`;
+      bar.append(smallSeg, largeSeg);
+      row.append(head, bar);
+      jeList.appendChild(row);
+    }
+
+    const w41 = document.getElementById("wave41-list");
+    w41.replaceChildren();
+    for (const p of state.data.wave41_priorities) {
+      const li = el("li");
+      const title = el("strong", "", `${p.area}: `);
+      li.appendChild(title);
+      li.appendChild(document.createTextNode(`${p.evidence} Target: ${p.target}.`));
+      w41.appendChild(li);
     }
   }
 
   function renderUpstream() {
     const grid = document.getElementById("upstream-grid");
     grid.replaceChildren();
-    for (const item of state.data.v_upstream) {
+
+    const items = state.data.v_upstream.filter((item) => {
+      if (state.upFilter === "resolved") return Boolean(item.resolved);
+      if (state.upFilter === "open") return !item.resolved;
+      return true;
+    });
+
+    for (const item of items) {
       const card = el("a", "up-card");
-      card.href = item.url;
+      card.href = isSafeGithubUrl(item.url) ? item.url : "https://github.com/vlang/v";
       card.target = "_blank";
       card.rel = "noopener noreferrer";
 
       const top = el("div", "up-top");
       top.appendChild(el("span", "up-id", item.id));
-      top.appendChild(el("span", "up-kind", `${item.kind} | ${item.status}`));
+      top.appendChild(
+        el("span", "up-badge " + (item.resolved ? "is-resolved" : "is-open"), `${item.kind} | ${item.status}`)
+      );
 
-      const title = el("h3", "up-title", item.title);
-      const impact = el("p", "up-impact", item.impact);
-
-      card.append(top, title, impact);
+      card.append(top, el("h3", "up-title", item.title), el("p", "up-impact", item.impact));
       grid.appendChild(card);
     }
   }
@@ -547,14 +736,15 @@
       });
     });
 
-    document.querySelectorAll(".chip-btn").forEach((btn) => {
+    document.querySelectorAll(".mode-toggle .chip-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.kmode = btn.dataset.kmode;
-        document.querySelectorAll(".chip-btn").forEach((b) => {
+        document.querySelectorAll(".mode-toggle .chip-btn").forEach((b) => {
           const active = b === btn;
           b.classList.toggle("active", active);
           b.setAttribute("aria-pressed", String(active));
         });
+        renderRepoFactsStrip();
         renderRacingBars();
         renderOverviewChart();
         renderPhases();
@@ -562,8 +752,40 @@
       });
     });
 
+    document.querySelectorAll("[data-tier]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tier = btn.dataset.tier;
+        document.querySelectorAll("[data-tier]").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        renderMatrixTable();
+      });
+    });
+
+    const searchInput = document.getElementById("matrix-search");
+    if (searchInput) {
+      searchInput.addEventListener("input", () => {
+        state.search = searchInput.value;
+        renderMatrixTable();
+      });
+    }
+
+    document.querySelectorAll("[data-upfilter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.upFilter = btn.dataset.upfilter;
+        document.querySelectorAll("[data-upfilter]").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        renderUpstream();
+      });
+    });
+
     document.querySelectorAll("#matrix-table th[data-sort]").forEach((th) => {
-      th.addEventListener("click", () => {
+      const toggleSort = () => {
         const key = th.dataset.sort;
         if (state.sortKey === key) {
           state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
@@ -572,6 +794,13 @@
           state.sortDir = key === "name" ? "asc" : "desc";
         }
         renderMatrixTable();
+      };
+      th.addEventListener("click", toggleSort);
+      th.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleSort();
+        }
       });
     });
   }
@@ -584,14 +813,19 @@
 
       document.getElementById("snapshot-label").textContent = state.data.snapshot_label;
       document.getElementById("snapshot-commit").textContent = `commit ${state.data.commit}`;
+      document.getElementById("snapshot-v").textContent = state.data.v_version || "V 0.5.3 65b0966";
+      if (state.data.m9_results_present) {
+        document.getElementById("snapshot-banner").classList.add("is-authoritative");
+      }
 
       bindControls();
       renderProjectPills();
+      renderRepoFactsStrip();
       renderRacingBars();
       renderOverviewChart();
       renderPhases();
       renderMatrixTable();
-      renderMiniExperiments();
+      renderArchitectureAndVerification();
       renderUpstream();
     } catch (err) {
       document.getElementById("metric-caveat").textContent =

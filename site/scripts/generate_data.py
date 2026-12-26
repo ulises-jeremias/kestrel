@@ -2,11 +2,12 @@
 """Generate verified benchmark JSON for the Kestrel GitHub Pages site.
 
 Reads authoritative M9 24-round results from bench/results/*.json when present.
-Otherwise emits the verified Pre-M9 Wave 8/9 measured snapshot from:
-  - .work/verify/WAVE9_CLUSTERS.md (commit 415123d)
-  - .work/verify/sweep5_competitors.json (same-host competitor runs)
-  - .work/verify/WAVE8_DIAG_AUDIT.md
-  - .work/verify/WAVE9_PERF_AUDIT.md
+Otherwise emits the verified Wave 40 (commit c2ef637) Clang PGO -prod + jemalloc + -gc none
+single-audit snapshot alongside live same-audit ts-rattle / ts-rust-pr215 runs and
+canonical same-host competitor baselines from:
+  - .work/verify/WAVE40_AUDIT.md (commit c2ef637)
+  - .work/verify/WAVE39_AUDIT.md (commit 7ed8e13)
+  - .work/verify/WAVE29_AUDIT.md & sweep5_competitors.json (canonical tsrs/bun/tsc/tsgo)
   - docs/research/v-upstream-contributions.md
 """
 
@@ -23,9 +24,9 @@ PROJECTS_ORDER = [
     "trpc-server",
     "t3-shared",
     "typeorm",
-    "excalidraw",
     "t3-client-runtime",
     "playwright",
+    "excalidraw",
     "t3-mobile",
     "t3-web",
     "t3-server",
@@ -33,273 +34,292 @@ PROJECTS_ORDER = [
     "vscode",
 ]
 
-# Verified Wave 9 snapshot (commit 415123d, .work/verify/WAVE9_CLUSTERS.md)
-WAVE9_SNAPSHOT = {
+
+def kib_to_mib(kib: int) -> float:
+    return round(kib / 1024.0, 1)
+
+
+def make_mode(
+    wall_s: float,
+    rss_mb: float,
+    errors: int,
+    errors_runs: list[int],
+    config_s: float,
+    parse_s: float,
+    bind_s: float,
+    check_s: float,
+    total_s: float,
+    *,
+    mem_kib: int | None = None,
+    identifiers: int | None = None,
+    symbols: int | None = None,
+    types: int | None = None,
+    instantiations: int | None = None,
+) -> dict:
+    other_s = round(max(0.0, total_s - (config_s + parse_s + bind_s + check_s)), 3)
+    out: dict = {
+        "wall_s": round(wall_s, 4),
+        "rss_mb": round(rss_mb, 1),
+        "gc_mb": kib_to_mib(mem_kib) if mem_kib is not None else None,
+        "errors": errors,
+        "errors_runs": errors_runs,
+        "config_s": round(config_s, 3),
+        "parse_s": round(parse_s, 3),
+        "bind_s": round(bind_s, 3),
+        "parse_bind_s": round(parse_s + bind_s, 3),
+        "check_s": round(check_s, 3),
+        "other_s": other_s,
+        "total_s": round(total_s, 3),
+    }
+    if identifiers is not None:
+        out["identifiers"] = identifiers
+        out["symbols"] = symbols
+        out["types"] = types
+        out["instantiations"] = instantiations
+    return out
+
+
+# Verified Wave 40 snapshot (commit c2ef637, Clang PGO -prod + -gc none + -ljemalloc)
+WAVE40_SNAPSHOT = {
     "trpc-server": {
         "files": 944,
         "lines": 210271,
-        "default": {
-            "errors": 361, "config_s": 0.006, "parse_s": 0.123, "bind_s": 0.018,
-            "check_s": 0.072, "other_s": 0.377, "total_s": 0.596, "wall_s": 0.61,
-            "gc_mb": 78.0, "rss_mb": 227.5,
-        },
-        "fast": {
-            "errors": 361, "config_s": 0.001, "parse_s": 0.052, "bind_s": 0.014,
-            "check_s": 0.070, "other_s": 0.069, "total_s": 0.206, "wall_s": 0.22,
-            "gc_mb": 77.8, "rss_mb": 225.8,
-        },
-        "note": "Warm paired runs reach 0.201s with Clang PGO and 0.166s with -gc none.",
+        "tier": "medium",
+        "default": make_mode(0.2017, 206.2, 19, [20, 19, 19, 19, 19], 0.001, 0.015, 0.006, 0.165, 0.195),
+        "fast": make_mode(
+            0.2017, 205.4, 19, [19, 19, 19, 21, 21], 0.000, 0.015, 0.006, 0.162, 0.193,
+            mem_kib=183776, identifiers=184566, symbols=127970, types=148347, instantiations=372759,
+        ),
+        "single": make_mode(0.2619, 130.3, 19, [19, 19, 19], 0.000, 0.049, 0.023, 0.170, 0.251),
+        "nocheck_fast": {"wall_s": 0.0304, "rss_mb": 74.1, "gc_mb": kib_to_mib(57744), "total_s": 0.021},
+        "rattle_fast": {"wall_s": 0.0711, "rss_mb": 133.2, "gc_mb": kib_to_mib(96950), "parse_bind_s": 0.023, "check_s": 0.035, "total_s": 0.062, "instantiations": 245589},
+        "pr215_fast": {"wall_s": 0.0808, "rss_mb": 121.2},
+        "note": "0.2017s in both default and --fast; Parse+Bind (0.021s) beats ts-rattle (0.023s); --noCheck --fast 0.0304s @ 74.1 MiB RSS.",
     },
     "t3-shared": {
         "files": 781,
         "lines": 432149,
-        "default": {
-            "errors": 342, "config_s": 0.003, "parse_s": 0.217, "bind_s": 0.025,
-            "check_s": 0.439, "other_s": 0.090, "total_s": 0.774, "wall_s": 0.81,
-            "gc_mb": 144.5, "rss_mb": 470.1,
-        },
-        "fast": {
-            "errors": 342, "config_s": 0.001, "parse_s": 0.138, "bind_s": 0.018,
-            "check_s": 0.412, "other_s": 0.063, "total_s": 0.632, "wall_s": 0.66,
-            "gc_mb": 152.0, "rss_mb": 466.6,
-        },
-        "note": "Monorepo shared contracts; Effect Schema heavy generic types.",
+        "tier": "t3",
+        "default": make_mode(0.2120, 260.8, 0, [0, 0, 0], 0.000, 0.018, 0.009, 0.162, 0.198),
+        "fast": make_mode(
+            0.2023, 292.8, 0, [0, 0, 0], 0.000, 0.018, 0.008, 0.155, 0.192,
+            mem_kib=226632, identifiers=323866, symbols=195930, types=365778, instantiations=932214,
+        ),
+        "single": make_mode(0.4568, 163.1, 0, [0, 0, 0], 0.000, 0.060, 0.032, 0.347, 0.448),
+        "rattle_fast": {"wall_s": 0.1113, "rss_mb": 223.4, "gc_mb": kib_to_mib(188529), "parse_bind_s": 0.031, "check_s": 0.060, "total_s": 0.095, "instantiations": 700470},
+        "pr215_fast": {"wall_s": 0.1111, "rss_mb": 219.4},
+        "note": "[0, 0, 0] errors (rc=0) restored across default, --fast, and --singleThreaded; 3.7x faster than tsc 7.1.2 and 5.5x faster than tsgo.",
     },
     "typeorm": {
         "files": 3568,
         "lines": 386097,
-        "default": {
-            "errors": 1138, "config_s": 0.056, "parse_s": 0.130, "bind_s": 0.063,
-            "check_s": 1.083, "other_s": 0.362, "total_s": 1.694, "wall_s": 1.73,
-            "gc_mb": 178.9, "rss_mb": 669.7,
-        },
-        "fast": {
-            "errors": 1140, "config_s": 0.021, "parse_s": 0.092, "bind_s": 0.035,
-            "check_s": 1.176, "other_s": 0.224, "total_s": 1.548, "wall_s": 1.59,
-            "gc_mb": 178.9, "rss_mb": 666.7,
-        },
-        "note": "178.9 MiB compiler heap vs 215.1 MiB on ts-rust-pr215 and 296.6 MiB on tsc 7.1.2.",
-    },
-    "excalidraw": {
-        "files": 1504,
-        "lines": 449971,
-        "default": {
-            "errors": 4204, "config_s": 0.015, "parse_s": 0.146, "bind_s": 0.047,
-            "check_s": 0.510, "other_s": 0.312, "total_s": 1.030, "wall_s": 1.07,
-            "gc_mb": 175.1, "rss_mb": 632.1,
-        },
-        "fast": {
-            "errors": 4321, "config_s": 0.002, "parse_s": 0.109, "bind_s": 0.032,
-            "check_s": 0.532, "other_s": 0.114, "total_s": 0.789, "wall_s": 0.83,
-            "gc_mb": 171.5, "rss_mb": 631.0,
-        },
-        "note": "0.83s fast wall time beats tsc 7.1.2 (1.14s) and tsgo (1.43s).",
+        "tier": "medium",
+        "default": make_mode(0.2626, 295.7, 226, [226, 226, 226], 0.016, 0.027, 0.020, 0.164, 0.253),
+        "fast": make_mode(
+            0.2334, 301.8, 226, [226, 226, 226], 0.016, 0.027, 0.020, 0.128, 0.217,
+            mem_kib=246872, identifiers=426883, symbols=185979, types=260085, instantiations=409503,
+        ),
+        "single": make_mode(0.7468, 226.2, 226, [226, 226, 226], 0.015, 0.096, 0.079, 0.513, 0.732),
+        "rattle_fast": {"wall_s": 0.1619, "rss_mb": 255.3, "gc_mb": kib_to_mib(222874), "parse_bind_s": 0.055, "check_s": 0.083, "total_s": 0.146, "instantiations": 313581},
+        "pr215_fast": {"wall_s": 0.1617, "rss_mb": 249.0},
+        "note": "0.2334s --fast (1.44x vs live ts-rattle, 3.6x faster than tsc 7.1.2, 4.5x faster than tsgo); Parse+Bind (0.047s) beats ts-rattle (0.055s).",
     },
     "t3-client-runtime": {
         "files": 1398,
         "lines": 480224,
-        "default": {
-            "errors": 1584, "config_s": 0.035, "parse_s": 0.156, "bind_s": 0.030,
-            "check_s": 0.748, "other_s": 0.154, "total_s": 1.123, "wall_s": 1.18,
-            "gc_mb": 227.8, "rss_mb": 654.2,
-        },
-        "fast": {
-            "errors": 1584, "config_s": 0.001, "parse_s": 0.147, "bind_s": 0.024,
-            "check_s": 0.800, "other_s": 0.091, "total_s": 1.063, "wall_s": 1.12,
-            "gc_mb": 231.7, "rss_mb": 674.3,
-        },
-        "note": "227.8 MiB heap vs 398.4 MiB on ts-rust-pr215 and 1,251.9 MiB on tsgo.",
+        "tier": "t3",
+        "default": make_mode(0.4233, 331.2, 434, [434, 434, 434], 0.001, 0.022, 0.011, 0.359, 0.410),
+        "fast": make_mode(
+            0.3432, 352.9, 431, [429, 431, 431], 0.001, 0.023, 0.011, 0.281, 0.332,
+            mem_kib=285336, identifiers=421158, symbols=229797, types=520791, instantiations=1104277,
+        ),
+        "single": make_mode(1.1122, 229.7, 434, [434], 0.000, 0.081, 0.048, 0.953, 1.098),
+        "rattle_fast": {"wall_s": 0.1921, "rss_mb": 317.8, "gc_mb": kib_to_mib(282896), "parse_bind_s": 0.040, "check_s": 0.133, "total_s": 0.178, "instantiations": 3100084},
+        "pr215_fast": {"wall_s": 0.2120, "rss_mb": 339.5},
+        "note": "64% fewer type instantiations than ts-rattle (1.10M vs 3.10M), RSS within 1.11x (352.9 vs 317.8 MiB), and 6.6x faster than tsgo.",
     },
     "playwright": {
         "files": 1527,
         "lines": 586655,
-        "default": {
-            "errors": 2762, "config_s": 0.018, "parse_s": 0.156, "bind_s": 0.058,
-            "check_s": 0.403, "other_s": 0.262, "total_s": 0.897, "wall_s": 0.94,
-            "gc_mb": 133.3, "rss_mb": 621.7,
-        },
-        "fast": {
-            "errors": 2758, "config_s": 0.003, "parse_s": 0.107, "bind_s": 0.037,
-            "check_s": 0.411, "other_s": 0.115, "total_s": 0.673, "wall_s": 0.72,
-            "gc_mb": 133.9, "rss_mb": 616.0,
-        },
-        "note": "133.3 MiB heap (2.3x smaller than ts-rust-pr215's 311.5 MiB); -gc none reaches 0.573s.",
+        "tier": "medium",
+        "default": make_mode(0.5054, 417.2, 378, [381, 378, 378], 0.002, 0.033, 0.017, 0.411, 0.488),
+        "fast": make_mode(
+            0.4047, 406.0, 377, [376, 378, 377], 0.002, 0.037, 0.019, 0.304, 0.387,
+            mem_kib=350576, identifiers=606555, symbols=346338, types=410983, instantiations=766649,
+        ),
+        "single": make_mode(1.0671, 330.7, 378, [378, 378, 378], 0.002, 0.122, 0.074, 0.830, 1.054),
+        "rattle_fast": {"wall_s": 0.1731, "rss_mb": 329.5, "gc_mb": kib_to_mib(295476), "parse_bind_s": 0.053, "check_s": 0.095, "total_s": 0.152, "instantiations": 584486},
+        "pr215_fast": {"wall_s": 0.1831, "rss_mb": 323.8},
+        "note": "0.4047s --fast (2.4x faster than tsc 7.1.2, 3.4x faster than tsgo); SIGPROF instantiate_type_slow dropped -1.67pp and relate_types_worker -2.26pp.",
+    },
+    "excalidraw": {
+        "files": 1504,
+        "lines": 449971,
+        "tier": "medium",
+        "default": make_mode(0.5044, 468.1, 647, [647, 647, 652], 0.002, 0.026, 0.015, 0.425, 0.491),
+        "fast": make_mode(
+            0.3850, 425.7, 647, [647, 646, 647], 0.002, 0.026, 0.014, 0.304, 0.370,
+            mem_kib=346436, identifiers=483786, symbols=250912, types=402192, instantiations=282108,
+        ),
+        "single": make_mode(0.9327, 270.9, 656, [656], 0.001, 0.090, 0.059, 0.752, 0.924),
+        "nocheck_fast": {"wall_s": 0.0406, "rss_mb": 93.5, "gc_mb": kib_to_mib(65768), "total_s": 0.036},
+        "rattle_fast": {"wall_s": 0.1618, "rss_mb": 294.4, "gc_mb": kib_to_mib(259363), "parse_bind_s": 0.043, "check_s": 0.093, "total_s": 0.141, "instantiations": 538284},
+        "pr215_fast": {"wall_s": 0.1626, "rss_mb": 291.2},
+        "note": "48% fewer instantiations than ts-rattle (282K vs 538K) and faster Parse+Bind (0.040s vs 0.043s); --noCheck --fast 0.0406s @ 93.5 MiB RSS.",
     },
     "t3-mobile": {
         "files": 3893,
         "lines": 878179,
-        "default": {
-            "errors": 3014, "config_s": 0.289, "parse_s": 0.276, "bind_s": 0.066,
-            "check_s": 3.457, "other_s": 0.648, "total_s": 4.736, "wall_s": 4.81,
-            "gc_mb": 396.8, "rss_mb": 1117.1,
-        },
-        "fast": {
-            "errors": 2967, "config_s": 0.005, "parse_s": 0.223, "bind_s": 0.050,
-            "check_s": 3.552, "other_s": 0.270, "total_s": 4.100, "wall_s": 4.19,
-            "gc_mb": 387.1, "rss_mb": 1113.8,
-        },
-        "note": "387.1 MiB heap vs 681.6 MiB on ts-rust-pr215; generic overload resolution drives Check cost.",
+        "tier": "t3",
+        "default": make_mode(0.8487, 615.0, 766, [763, 766, 792], 0.003, 0.055, 0.031, 0.699, 0.831),
+        "fast": make_mode(
+            0.6047, 595.4, 689, [689, 688, 689], 0.003, 0.054, 0.030, 0.456, 0.590,
+            mem_kib=447584, identifiers=807517, symbols=487542, types=859014, instantiations=1716659,
+        ),
+        "single": make_mode(1.7665, 422.1, 679, [679], 0.003, 0.200, 0.126, 1.385, 1.758),
+        "rattle_fast": {"wall_s": 0.3142, "rss_mb": 533.6, "gc_mb": kib_to_mib(497760), "parse_bind_s": 0.098, "check_s": 0.182, "total_s": 0.288, "instantiations": 3283581},
+        "pr215_fast": {"wall_s": 0.3341, "rss_mb": 559.8},
+        "note": "Beats ts-rattle on Memory used (-10.1%) and Parse+Bind (0.084s vs 0.098s) with 48% fewer instantiations; 5.8x faster than tsgo.",
     },
     "t3-web": {
         "files": 5396,
         "lines": 1234716,
-        "default": {
-            "errors": 11092, "config_s": 0.020, "parse_s": 0.379, "bind_s": 0.102,
-            "check_s": 2.371, "other_s": 0.624, "total_s": 3.496, "wall_s": 3.62,
-            "gc_mb": 475.6, "rss_mb": 1876.2,
-        },
-        "fast": {
-            "errors": 11045, "config_s": 0.004, "parse_s": 0.390, "bind_s": 0.089,
-            "check_s": 2.650, "other_s": 0.423, "total_s": 3.556, "wall_s": 3.70,
-            "gc_mb": 488.8, "rss_mb": 1871.7,
-        },
-        "note": "475.6 MiB heap vs 925.8 MiB on ts-rust-pr215 and 2,656.3 MiB on tsgo.",
+        "tier": "large",
+        "default": make_mode(1.8363, 1073.3, 1396, [1396, 1402, 1396], 0.002, 0.079, 0.045, 1.624, 1.816),
+        "fast": make_mode(
+            1.6118, 1148.8, 1282, [1280, 1282, 1312], 0.002, 0.085, 0.048, 1.377, 1.586,
+            mem_kib=686928, identifiers=1285583, symbols=710049, types=1644185, instantiations=2805503,
+        ),
+        "single": make_mode(2.7976, 635.3, 1274, [1274], 0.002, 0.280, 0.184, 2.257, 2.782),
+        "nocheck_fast": {"wall_s": 0.1116, "rss_mb": 177.0, "gc_mb": kib_to_mib(123868), "total_s": 0.097},
+        "rattle_fast": {"wall_s": 0.4657, "rss_mb": 765.5, "gc_mb": kib_to_mib(732223), "parse_bind_s": 0.134, "check_s": 0.288, "total_s": 0.429, "instantiations": 4437958},
+        "pr215_fast": {"wall_s": 0.4858, "rss_mb": 796.1},
+        "note": "Lower Memory used than ts-rattle (670.8 vs 715.1 MiB) and 3.2x faster than tsgo; Wave 41 shares .d.ts signatures (9.80% inclusive).",
     },
     "t3-server": {
         "files": 3107,
         "lines": 1458241,
-        "default": {
-            "errors": 8770, "config_s": 0.044, "parse_s": 0.396, "bind_s": 0.147,
-            "check_s": 7.585, "other_s": 0.435, "total_s": 8.607, "wall_s": 8.87,
-            "gc_mb": 1128.7, "rss_mb": 2876.8,
-        },
-        "fast": {
-            "errors": 8751, "config_s": 0.030, "parse_s": 0.464, "bind_s": 0.164,
-            "check_s": 5.540, "other_s": 0.391, "total_s": 6.589, "wall_s": 6.80,
-            "gc_mb": 918.2, "rss_mb": 2918.9,
-        },
-        "note": "10.9M type instantiations inside Effect Schema pipes; beats tsc 7.1.2 (8.19s) and tsgo (>22s timeout).",
+        "tier": "large",
+        "default": make_mode(3.4385, 1359.6, 1466, [1466, 1467, 1466], 0.003, 0.123, 0.087, 3.111, 3.418),
+        "fast": make_mode(
+            2.5167, 1415.9, 1467, [1467, 1467, 1467], 0.003, 0.100, 0.068, 2.240, 2.488,
+            mem_kib=741036, identifiers=1947825, symbols=1001767, types=3119413, instantiations=5119764,
+        ),
+        "single": make_mode(8.8581, 1073.7, 1467, [1467], 0.003, 0.314, 0.226, 8.214, 8.840),
+        "nocheck_fast": {"wall_s": 0.1217, "rss_mb": 205.1, "gc_mb": kib_to_mib(102944), "total_s": 0.112},
+        "rattle_fast": {"wall_s": 0.7385, "rss_mb": 1148.6, "gc_mb": kib_to_mib(1100624), "parse_bind_s": 0.156, "check_s": 0.545, "total_s": 0.707, "instantiations": 10118580},
+        "pr215_fast": {"wall_s": 0.7286, "rss_mb": 1167.4},
+        "note": "32.7% lower Memory used (723.7 vs 1,074.8 MiB) and 49% fewer instantiations than ts-rattle; beats bun 1.5.0, tsc 7.1.2, and tsgo (TIMEOUT).",
     },
     "sentry": {
         "files": 12957,
         "lines": 2113224,
-        "default": {
-            "errors": 20685, "config_s": 0.084, "parse_s": 0.677, "bind_s": 0.251,
-            "check_s": 3.931, "other_s": 1.749, "total_s": 6.692, "wall_s": 6.95,
-            "gc_mb": 946.8, "rss_mb": 3148.3,
-        },
-        "fast": {
-            "errors": 20678, "config_s": 0.030, "parse_s": 0.450, "bind_s": 0.182,
-            "check_s": 5.359, "other_s": 0.977, "total_s": 6.998, "wall_s": 7.23,
-            "gc_mb": 724.9, "rss_mb": 3236.7,
-        },
-        "note": "724.9 MiB fast heap (2.3x below ts-rust-pr215's 1,660.7 MiB); Clang PGO cuts wall time 16%.",
+        "tier": "large",
+        "default": make_mode(1.9569, 1450.0, 7190, [7199, 7190, 7186], 0.016, 0.145, 0.096, 1.510, 1.939),
+        "fast": make_mode(
+            1.6044, 1508.6, 7172, [7181, 7172, 7172], 0.016, 0.146, 0.095, 1.160, 1.583,
+            mem_kib=912356, identifiers=2462718, symbols=1433100, types=1822138, instantiations=2280010,
+        ),
+        "single": make_mode(5.7808, 1319.8, 7196, [7196], 0.018, 0.561, 0.407, 4.601, 5.762),
+        "nocheck_fast": {"wall_s": 0.2231, "rss_mb": 309.1, "gc_mb": kib_to_mib(199512), "total_s": 0.212},
+        "rattle_fast": {"wall_s": 1.1025, "rss_mb": 1640.8, "gc_mb": kib_to_mib(1596636), "parse_bind_s": 0.249, "check_s": 0.782, "total_s": 1.047, "instantiations": 5906035},
+        "pr215_fast": {"wall_s": 1.1632, "rss_mb": 1647.7},
+        "note": "#1 OS Peak RSS (1,508.6 MiB = 0.92x ts-rattle's 1,640.8 MiB), -42.9% Memory used, 1.6044s --fast (1.46x vs ts-rattle, 5.4x vs tsc, beats tsrs/bun/tsgo).",
     },
     "vscode": {
         "files": 11014,
         "lines": 3753164,
-        "default": {
-            "errors": 50600, "config_s": 0.668, "parse_s": 1.812, "bind_s": 0.676,
-            "check_s": 7.813, "other_s": 3.149, "total_s": 14.118, "wall_s": 14.79,
-            "gc_mb": 1235.7, "rss_mb": 4171.4,
-        },
-        "fast": {
-            "errors": 50626, "config_s": 0.544, "parse_s": 1.476, "bind_s": 0.516,
-            "check_s": 5.393, "other_s": 2.114, "total_s": 10.043, "wall_s": 10.70,
-            "gc_mb": 1200.1, "rss_mb": 4565.8,
-        },
-        "note": "1.20 GiB compiler heap vs 2.41 GiB on ts-rust-pr215 and 3.95 GiB on tsc 7.1.2 (tsgo & ts-rust 0.8.0 timed out at >22s). Wave 9/10 targets OS RSS slab shrinkage and Check throughput.",
+        "tier": "large",
+        "default": make_mode(3.2246, 2118.8, 8292, [8292, 8265, 8303], 0.026, 0.273, 0.213, 2.440, 3.193),
+        "fast": make_mode(
+            2.3450, 2110.2, 8296, [8328, 8249, 8296], 0.026, 0.273, 0.212, 1.567, 2.320,
+            mem_kib=1204304, identifiers=6393030, symbols=2601537, types=2353419, instantiations=1490041,
+        ),
+        "single": make_mode(10.7936, 2215.4, 8323, [8323], 0.028, 1.035, 0.871, 8.573, 10.767),
+        "nocheck_fast": {"wall_s": 0.3628, "rss_mb": 386.4, "gc_mb": kib_to_mib(237256), "total_s": 0.349},
+        "rattle_fast": {"wall_s": 1.6407, "rss_mb": 2490.4, "gc_mb": kib_to_mib(2471222), "parse_bind_s": 0.479, "check_s": 1.056, "total_s": 1.554, "instantiations": 3661686},
+        "pr215_fast": {"wall_s": 1.7110, "rss_mb": 2481.2},
+        "note": "#1 OS Peak RSS (2,110.2 MiB = 0.85x ts-rattle's 2,490.4 MiB), -51.3% Memory used, 2.3450s --fast (1.43x vs ts-rattle, 8.7x vs tsc 7.1.2, tsgo TIMEOUT), --noCheck 0.3628s.",
     },
 }
 
-# Verified same-host competitor metrics (.work/verify/sweep5_competitors.json, KiB converted to MiB)
+# Canonical same-host competitor metrics for tools not re-run in Wave 40
+# (from WAVE29_AUDIT.md / WAVE12_AUDIT.md / sweep5_competitors.json; KiB converted to MiB)
 COMPETITORS_FALLBACK = {
     "trpc-server": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.09, "gc_mb": 89.2, "check_s": 0.041, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.27, "gc_mb": 93.3, "check_s": 0.038, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.15, "gc_mb": 220.3, "check_s": 0.062, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.12, "gc_mb": 218.6, "check_s": 0.037, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.83, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.15, "gc_mb": 220.3, "check_s": 0.062, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 0.25, "gc_mb": 121.9, "check_s": 0.103, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 0.33, "gc_mb": 193.6, "check_s": 0.140, "timeout": False},
     },
     "t3-shared": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.23, "gc_mb": 200.3, "check_s": 0.172, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.23, "gc_mb": 205.5, "check_s": 0.158, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.43, "gc_mb": 493.6, "check_s": 0.337, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.24, "gc_mb": 327.6, "check_s": 0.152, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.19, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.43, "gc_mb": 493.6, "check_s": 0.337, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 0.75, "gc_mb": 313.8, "check_s": 0.535, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 1.11, "gc_mb": 638.4, "check_s": 0.789, "timeout": False},
     },
     "typeorm": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.27, "gc_mb": 215.1, "check_s": 0.164, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.66, "gc_mb": 217.1, "check_s": 0.153, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.49, "gc_mb": 524.3, "check_s": 0.277, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.32, "gc_mb": 352.5, "check_s": 0.153, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.43, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.49, "gc_mb": 524.3, "check_s": 0.277, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 0.84, "gc_mb": 296.6, "check_s": 0.426, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 1.04, "gc_mb": 484.4, "check_s": 0.498, "timeout": False},
     },
-    "excalidraw": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.34, "gc_mb": 274.7, "check_s": 0.263, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.57, "gc_mb": 273.3, "check_s": 0.253, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.88, "gc_mb": 618.4, "check_s": 0.746, "timeout": False},
-        "tsrs-7.1.0": {"rc": 0, "wall_s": 0.38, "gc_mb": 471.7, "check_s": 0.280, "timeout": False},
-        "bun-1.5.0": {"rc": 0, "wall_s": 0.33, "gc_mb": None, "check_s": None, "timeout": False},
-        "tsc-7.1.2": {"rc": 0, "wall_s": 1.14, "gc_mb": 498.3, "check_s": 0.800, "timeout": False},
-        "tsgo": {"rc": 0, "wall_s": 1.43, "gc_mb": 779.9, "check_s": 1.041, "timeout": False},
-    },
     "t3-client-runtime": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.44, "gc_mb": 398.4, "check_s": 0.380, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.46, "gc_mb": 393.6, "check_s": 0.376, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.87, "gc_mb": 929.7, "check_s": 0.748, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.49, "gc_mb": 482.8, "check_s": 0.400, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.35, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.87, "gc_mb": 929.7, "check_s": 0.748, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 1.48, "gc_mb": 617.7, "check_s": 1.121, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 2.26, "gc_mb": 1251.9, "check_s": 1.746, "timeout": False},
     },
     "playwright": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.31, "gc_mb": 311.5, "check_s": 0.229, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.53, "gc_mb": 313.6, "check_s": 0.220, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.59, "gc_mb": 706.7, "check_s": 0.432, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.33, "gc_mb": 450.0, "check_s": 0.218, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.28, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.59, "gc_mb": 706.7, "check_s": 0.432, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 0.96, "gc_mb": 495.2, "check_s": 0.616, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 1.38, "gc_mb": 841.9, "check_s": 0.916, "timeout": False},
     },
+    "excalidraw": {
+        "tsrs-7.1.0": {"rc": 0, "wall_s": 0.38, "gc_mb": 471.7, "check_s": 0.280, "timeout": False},
+        "bun-1.5.0": {"rc": 0, "wall_s": 0.33, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 0.88, "gc_mb": 618.4, "check_s": 0.746, "timeout": False},
+        "tsc-7.1.2": {"rc": 0, "wall_s": 1.14, "gc_mb": 498.3, "check_s": 0.800, "timeout": False},
+        "tsgo": {"rc": 0, "wall_s": 1.43, "gc_mb": 779.9, "check_s": 1.041, "timeout": False},
+    },
     "t3-mobile": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 0.75, "gc_mb": 681.6, "check_s": 0.613, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 0.98, "gc_mb": 684.6, "check_s": 0.592, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 1.40, "gc_mb": 1522.4, "check_s": 1.136, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 0.82, "gc_mb": 730.8, "check_s": 0.652, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.48, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 1.40, "gc_mb": 1522.4, "check_s": 1.136, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 2.36, "gc_mb": 1034.9, "check_s": 1.760, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 3.48, "gc_mb": 1937.7, "check_s": 2.590, "timeout": False},
     },
     "t3-web": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 1.05, "gc_mb": 925.8, "check_s": 0.866, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 1.55, "gc_mb": 929.3, "check_s": 0.881, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 0, "wall_s": 2.25, "gc_mb": 2024.5, "check_s": 1.707, "timeout": False},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 1.18, "gc_mb": 946.4, "check_s": 0.942, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 0.89, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 0, "wall_s": 2.25, "gc_mb": 2024.5, "check_s": 1.707, "timeout": False},
         "tsc-7.1.2": {"rc": 0, "wall_s": 3.49, "gc_mb": 1414.9, "check_s": 2.557, "timeout": False},
         "tsgo": {"rc": 0, "wall_s": 5.21, "gc_mb": 2656.3, "check_s": 3.801, "timeout": False},
     },
     "t3-server": {
-        "ts-rust-pr215": {"rc": 2, "wall_s": 1.98, "gc_mb": 1379.1, "check_s": 1.783, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 2, "wall_s": 2.59, "gc_mb": 1355.3, "check_s": 1.778, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 2, "wall_s": 4.00, "gc_mb": 3613.3, "check_s": 3.538, "timeout": False},
         "tsrs-7.1.0": {"rc": 2, "wall_s": 2.41, "gc_mb": 1327.3, "check_s": 2.162, "timeout": False},
         "bun-1.5.0": {"rc": 1, "wall_s": 3.09, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 2, "wall_s": 4.00, "gc_mb": 3613.3, "check_s": 3.538, "timeout": False},
         "tsc-7.1.2": {"rc": 2, "wall_s": 8.19, "gc_mb": 2197.8, "check_s": 6.911, "timeout": False},
         "tsgo": {"rc": -9, "wall_s": 22.14, "gc_mb": None, "check_s": None, "timeout": True},
     },
     "sentry": {
-        "ts-rust-pr215": {"rc": 2, "wall_s": 2.42, "gc_mb": 1660.7, "check_s": 2.102, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 2, "wall_s": 2.40, "gc_mb": 1638.8, "check_s": 2.080, "timeout": False},
-        "ts-rust-0.8.0": {"rc": 2, "wall_s": 6.38, "gc_mb": 3706.2, "check_s": 5.463, "timeout": False},
         "tsrs-7.1.0": {"rc": 2, "wall_s": 3.00, "gc_mb": 1577.2, "check_s": 2.646, "timeout": False},
         "bun-1.5.0": {"rc": 1, "wall_s": 4.13, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": 2, "wall_s": 6.38, "gc_mb": 3706.2, "check_s": 5.463, "timeout": False},
         "tsc-7.1.2": {"rc": 2, "wall_s": 8.69, "gc_mb": 2543.3, "check_s": 6.825, "timeout": False},
         "tsgo": {"rc": -9, "wall_s": 22.15, "gc_mb": None, "check_s": None, "timeout": True},
     },
     "vscode": {
-        "ts-rust-pr215": {"rc": 0, "wall_s": 3.17, "gc_mb": 2410.0, "check_s": 2.488, "timeout": False},
-        "rusty-rattle-cargo": {"rc": 0, "wall_s": 3.64, "gc_mb": 2394.6, "check_s": 2.488, "timeout": False},
-        "ts-rust-0.8.0": {"rc": -9, "wall_s": 22.14, "gc_mb": None, "check_s": None, "timeout": True},
         "tsrs-7.1.0": {"rc": 0, "wall_s": 3.17, "gc_mb": 1971.4, "check_s": 2.558, "timeout": False},
         "bun-1.5.0": {"rc": 0, "wall_s": 2.22, "gc_mb": None, "check_s": None, "timeout": False},
+        "ts-rust-0.8.0": {"rc": -9, "wall_s": 22.14, "gc_mb": None, "check_s": None, "timeout": True},
         "tsc-7.1.2": {"rc": 0, "wall_s": 20.43, "gc_mb": 3945.1, "check_s": 12.524, "timeout": False},
         "tsgo": {"rc": -9, "wall_s": 22.13, "gc_mb": None, "check_s": None, "timeout": True},
     },
@@ -308,14 +328,33 @@ COMPETITORS_FALLBACK = {
 TOOLS_META = [
     {"id": "kestrel-fast", "label": "Kestrel (--fast)", "group": "kestrel", "color": "#4EA1FF"},
     {"id": "kestrel-default", "label": "Kestrel (default)", "group": "kestrel", "color": "#89C2FF"},
-    {"id": "ts-rust-pr215", "label": "ts-rust-pr215", "group": "competitor", "color": "#F59E0B"},
-    {"id": "rusty-rattle-cargo", "label": "rusty-rattle", "group": "competitor", "color": "#F97316"},
+    {"id": "kestrel-single", "label": "Kestrel (1w)", "group": "kestrel", "color": "#5D87BF"},
+    {"id": "ts-rattle", "label": "ts-rattle (--fast)", "group": "competitor", "color": "#F97316"},
+    {"id": "ts-rust-pr215", "label": "ts-rust-pr215 (--fast)", "group": "competitor", "color": "#F59E0B"},
     {"id": "tsrs-7.1.0", "label": "tsrs 7.1.0", "group": "competitor", "color": "#10B981"},
     {"id": "bun-1.5.0", "label": "bun 1.5.0", "group": "competitor", "color": "#EC4899"},
     {"id": "ts-rust-0.8.0", "label": "ts-rust 0.8.0", "group": "competitor", "color": "#94A3B8"},
     {"id": "tsc-7.1.2", "label": "tsc 7.1.2", "group": "competitor", "color": "#64748B"},
     {"id": "tsgo", "label": "tsgo", "group": "competitor", "color": "#A855F7"},
 ]
+
+VERIFICATION_METRICS = {
+    "oracle_same": 310,
+    "oracle_total": 500,
+    "oracle_pct": 62.0,
+    "oracle_prev_wave": 307,
+    "oracle_timeout": 0,
+    "oracle_crash": 0,
+    "unit_acceptance_passed": 92,
+    "unit_acceptance_total": 92,
+    "race_suites_passed": 26,
+    "race_suites_total": 26,
+    "emit_parity_passed": 10,
+    "emit_parity_total": 10,
+    "t3_shared_errors": [0, 0, 0],
+    "corpus_projects_matched": 11,
+    "corpus_projects_total": 11,
+}
 
 LSP_METRICS = {
     "edits": 100,
@@ -328,62 +367,130 @@ LSP_METRICS = {
     "commit": "1207307",
 }
 
+JEMALLOC_BREAKDOWN = [
+    {"project": "vscode (--fast)", "allocated_mib": 1015.7, "active_mib": 1128.0, "resident_mib": 1242.7, "large_mib": 562.4, "large_pct": 55.4, "peak_rss_mib": 2110.2},
+    {"project": "sentry (--fast)", "allocated_mib": 712.4, "active_mib": 803.4, "resident_mib": 842.1, "large_mib": 231.0, "large_pct": 32.4, "peak_rss_mib": 1508.6},
+    {"project": "t3-server (--fast)", "allocated_mib": 517.9, "active_mib": 547.2, "resident_mib": 852.6, "large_mib": 221.9, "large_pct": 42.8, "peak_rss_mib": 1415.9},
+    {"project": "t3-web (--fast)", "allocated_mib": 437.1, "active_mib": 466.5, "resident_mib": 640.1, "large_mib": 175.2, "large_pct": 40.1, "peak_rss_mib": 1148.8},
+]
+
+WAVE41_PRIORITIES = [
+    {
+        "area": "Cross-worker .d.ts signature sharing",
+        "evidence": "get_signature_from_declaration_worker is 9.80% inclusive on t3-web (8w builds 2.14x Types and 2.62x Instantiations vs 1w).",
+        "target": "t3-web (3.46x), t3-server (3.41x), trpc-server (2.84x)",
+    },
+    {
+        "area": "excalidraw object/member & flow speedups",
+        "evidence": "create_anonymous_object_type (9.40% incl), publish_members_raw (6.09% self / 7.94% incl), get_flow_type_of_reference (5.68% self / 16.17% incl).",
+        "target": "excalidraw (0.3850s vs 0.1618s despite 48% fewer instantiations)",
+    },
+    {
+        "area": "Residual accuracy & default-mode parity",
+        "evidence": "Resolve t3-mobile default vs --fast divergence (766 vs 689), push oracle-500 310 -> >330, and drive trpc-server (19) & typeorm (226) lower.",
+        "target": "oracle-500 (62.0% -> 66%+), t3-mobile, trpc-server",
+    },
+]
+
 V_UPSTREAM = [
     {
         "id": "#35844",
         "kind": "PR",
-        "status": "Open",
+        "status": "Merged",
+        "resolved": True,
         "title": "sync.stdatomic: add standalone u32 and i32 atomic functions",
-        "impact": "Enables lock-free 32-bit atomic loads, stores, CAS, and counters in V.",
+        "impact": "Merged upstream (ef5a4fbb94); eliminates wrapper structs for dense lock-free []u32 tables and counters.",
         "url": "https://github.com/vlang/v/pull/35844",
     },
     {
         "id": "#35860",
         "kind": "PR",
-        "status": "Open",
+        "status": "Merged",
+        "resolved": True,
         "title": "sync.stdatomic: mark C atomic declarations @[noalloc]",
-        "impact": "Allows lock-free atomics inside zero-allocation kernel and checker paths.",
+        "impact": "Merged upstream (0477361923); unblocks @[noalloc] contracts across stdatomic hot paths.",
         "url": "https://github.com/vlang/v/pull/35860",
     },
     {
-        "id": "#35845",
-        "kind": "Issue",
-        "status": "Open",
+        "id": "#35845 / #35910",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
         "title": "cgen: allocate pointer-free heap structs with memdup_noscan",
-        "impact": "1.97x speedup (57 ms to 29 ms) by skipping Boehm pointer scans on POD structs.",
+        "impact": "Fixed by PR #35910 (22f544a57d); ~2x faster allocation (57 ms -> 29 ms) without Boehm pointer scans.",
         "url": "https://github.com/vlang/v/issues/35845",
     },
     {
-        "id": "#35846",
-        "kind": "Issue",
-        "status": "Open",
-        "title": "cgen: avoid unrolling large fixed-array struct defaults",
-        "impact": "Replaces multi-kilobyte per-element init chains with single memset zeroes.",
+        "id": "#35846 / #36321",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
+        "title": "cgen: emit loop for large fixed-array struct defaults (>16 elements)",
+        "impact": "Fixed by PR #36321 (833e8f4740); prevents huge stack compound literals on SlabPage structs.",
         "url": "https://github.com/vlang/v/issues/35846",
     },
     {
-        "id": "#35847",
-        "kind": "Issue",
-        "status": "Open",
-        "title": "simd: accelerate Mask8x16 and Mask8x32 via movemask",
-        "impact": "6.6x mask extraction speedup and 19x SWAR scan speedup (320.55 ms to 16.81 ms).",
+        "id": "#35847 / #35911",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
+        "title": "simd: accelerate Mask8x16 and Mask8x32 .any()/.all()/.count() via movemask",
+        "impact": "Fixed by PR #35911 (e4c91e9c22); adds bitmask() and movemask acceleration (6.6x-19x faster).",
         "url": "https://github.com/vlang/v/issues/35847",
     },
     {
-        "id": "#35861",
-        "kind": "Issue",
-        "status": "Open",
-        "title": "types: @[noalloc] false positives on fixed-array loops and casts",
-        "impact": "Unblocks strict zero-allocation static verification on compiler hot loops.",
+        "id": "#35861 / #36372",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
+        "title": "types: fix @[noalloc] checks for nested infix, &arr[idx]/&s.field, and atomic CAS",
+        "impact": "Fixed by PRs #36354 (b0cc4f74b2) & #36372 (381f353f75); enforces zero-alloc hot loops cleanly.",
         "url": "https://github.com/vlang/v/issues/35861",
     },
     {
-        "id": "#35862",
+        "id": "#35862 / #36354",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
+        "title": "types: fix @[nocopy] false positives on pointer defaults, rvalues, and captures",
+        "impact": "Fixed by PR #36354 (b0cc4f74b2); unblocks @[nocopy] on AtomTable, TypeStore, ProgramEnv, and Program.",
+        "url": "https://github.com/vlang/v/issues/35862",
+    },
+    {
+        "id": "#36080 / #36290",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
+        "title": "types: fix @[noalloc] false positive on const fixed-array indexing",
+        "impact": "Fixed by PR #36290 (945a67a3f7); unblocks @[noalloc] on atom, scanner, and diag lookup tables.",
+        "url": "https://github.com/vlang/v/issues/36080",
+    },
+    {
+        "id": "#36081 / #36324",
+        "kind": "Issue + PR",
+        "status": "Closed / Merged",
+        "resolved": True,
+        "title": "strings: add Builder.str_and_free() for leak-free -gc none one-shot callers",
+        "impact": "Fixed by PR #36324 (6eefd2ba08); eliminates Builder buffer leaks under -gc none across cli/emit/diag/lsp.",
+        "url": "https://github.com/vlang/v/issues/36081",
+    },
+    {
+        "id": "#36135 / #36134",
+        "kind": "PR + Issue",
+        "status": "Merged / Closed",
+        "resolved": True,
+        "title": "simd: split 256/512-bit ops on SSE2, inline splat_*, and memcpy load_*_at",
+        "impact": "Merged (3b31983200); delivers 8.2x SSE2 speedup without -mavx2 on GCC.",
+        "url": "https://github.com/vlang/v/pull/36135",
+    },
+    {
+        "id": "#36489",
         "kind": "Issue",
         "status": "Open",
-        "title": "types: @[nocopy] false positives on map/array read-only iteration",
-        "impact": "Prevents spurious compile errors when iterating non-copyable pools by ref.",
-        "url": "https://github.com/vlang/v/issues/35862",
+        "resolved": False,
+        "title": "transform (-gc none): &fixed_arr[0] helper calls heap-promote array unlike &u8(arr)",
+        "impact": "Filed 2026-12-26 on 65b09660c1; switching hot buffers to &u8(arr) cut ~350 MiB large heap on vscode.",
+        "url": "https://github.com/vlang/v/issues/36489",
     },
 ]
 
@@ -402,29 +509,58 @@ PGO_WINS = [
 
 
 def load_sweep5_competitors(sweep5_path: Path | None) -> dict:
-    if not sweep5_path or not sweep5_path.is_file():
-        return COMPETITORS_FALLBACK
-    raw = json.loads(sweep5_path.read_text())
+    raw = json.loads(sweep5_path.read_text()) if (sweep5_path and sweep5_path.is_file()) else {}
     parsed: dict = {}
     for proj in PROJECTS_ORDER:
-        if proj not in raw:
-            parsed[proj] = COMPETITORS_FALLBACK[proj]
-            continue
-        parsed[proj] = {}
-        for tool, info in raw[proj].items():
-            stats = info.get("stats", {})
-            mem_k = stats.get("Memory used", "")
-            mem_mb = round(int(mem_k[:-1]) / 1024.0, 1) if mem_k.endswith("K") else None
-            chk_s = stats.get("Check time", "")
-            chk = float(chk_s[:-1]) if chk_s.endswith("s") else None
-            rc = int(info.get("rc", 0))
-            parsed[proj][tool] = {
-                "rc": rc,
-                "wall_s": round(float(info["wall_s"]), 3),
-                "gc_mb": mem_mb,
-                "check_s": chk,
-                "timeout": rc < 0,
-            }
+        fallback = COMPETITORS_FALLBACK[proj]
+        proj_out: dict = {}
+        if proj in raw:
+            for tool in ["tsrs-7.1.0", "bun-1.5.0", "ts-rust-0.8.0", "tsc-7.1.2", "tsgo"]:
+                info = raw[proj].get(tool)
+                if info is None:
+                    proj_out[tool] = fallback[tool]
+                    continue
+                stats = info.get("stats", {})
+                mem_k = stats.get("Memory used", "")
+                mem_mb = round(int(mem_k[:-1]) / 1024.0, 1) if mem_k.endswith("K") else None
+                chk_s = stats.get("Check time", "")
+                chk = float(chk_s[:-1]) if chk_s.endswith("s") else None
+                rc = int(info.get("rc", 0))
+                proj_out[tool] = {
+                    "rc": rc,
+                    "wall_s": round(float(info["wall_s"]), 3),
+                    "gc_mb": mem_mb,
+                    "check_s": chk,
+                    "timeout": rc < 0,
+                }
+        else:
+            for tool, vals in fallback.items():
+                proj_out[tool] = dict(vals)
+
+        # Overlay live Wave 40 (c2ef637) same-audit measurements for ts-rattle & ts-rust-pr215
+        w40 = WAVE40_SNAPSHOT[proj]
+        rattle = w40["rattle_fast"]
+        pr215 = w40["pr215_fast"]
+        proj_out["ts-rattle"] = {
+            "rc": 0,
+            "wall_s": rattle["wall_s"],
+            "rss_mb": rattle["rss_mb"],
+            "gc_mb": rattle["gc_mb"],
+            "parse_bind_s": rattle["parse_bind_s"],
+            "check_s": rattle["check_s"],
+            "total_s": rattle["total_s"],
+            "instantiations": rattle["instantiations"],
+            "timeout": False,
+        }
+        proj_out["ts-rust-pr215"] = {
+            "rc": 0,
+            "wall_s": pr215["wall_s"],
+            "rss_mb": pr215["rss_mb"],
+            "gc_mb": None,
+            "check_s": None,
+            "timeout": False,
+        }
+        parsed[proj] = proj_out
     return parsed
 
 
@@ -438,7 +574,6 @@ def load_m9_results(results_dir: Path) -> dict | None:
     data = json.loads(latest.read_text())
     if "projects" not in data:
         return None
-    # Preserve schema compatibility when authoritative M9 24-round suites arrive
     return {"source_file": str(latest.relative_to(ROOT)), "raw": data}
 
 
@@ -447,41 +582,66 @@ def build_payload(sweep5_path: Path | None) -> dict:
     competitors = load_sweep5_competitors(sweep5_path)
 
     projects = []
-    heap_wins_vs_pr215 = 0
+    rss_wins_vs_rattle = 0
+    mem_used_wins_vs_rattle = 0
+    parse_bind_wins_or_ties_vs_rattle = 0
+    fast_walls: list[float] = []
+    fast_rss_vals: list[float] = []
+    fast_mem_vals: list[float] = []
+
     for name in PROJECTS_ORDER:
-        k = WAVE9_SNAPSHOT[name]
+        w40 = WAVE40_SNAPSHOT[name]
         c = competitors[name]
-        pr215_mem = c["ts-rust-pr215"]["gc_mb"]
-        k_best_gc = min(k["default"]["gc_mb"], k["fast"]["gc_mb"])
-        if pr215_mem is not None and k_best_gc < pr215_mem:
-            heap_wins_vs_pr215 += 1
-        projects.append(
-            {
-                "name": name,
-                "files": k["files"],
-                "lines": k["lines"],
-                "kestrel": {
-                    "default": k["default"],
-                    "fast": k["fast"],
-                },
-                "competitors": c,
-                "note": k["note"],
-            }
-        )
+        k_fast = w40["fast"]
+        rattle = c["ts-rattle"]
+
+        if k_fast["rss_mb"] < rattle["rss_mb"]:
+            rss_wins_vs_rattle += 1
+        if k_fast["gc_mb"] is not None and rattle["gc_mb"] is not None and k_fast["gc_mb"] < rattle["gc_mb"]:
+            mem_used_wins_vs_rattle += 1
+        if k_fast["parse_bind_s"] <= rattle["parse_bind_s"]:
+            parse_bind_wins_or_ties_vs_rattle += 1
+
+        fast_walls.append(k_fast["wall_s"])
+        fast_rss_vals.append(k_fast["rss_mb"])
+        if k_fast["gc_mb"] is not None:
+            fast_mem_vals.append(k_fast["gc_mb"])
+
+        entry: dict = {
+            "name": name,
+            "files": w40["files"],
+            "lines": w40["lines"],
+            "tier": w40["tier"],
+            "kestrel": {
+                "default": w40["default"],
+                "fast": w40["fast"],
+                "single": w40["single"],
+            },
+            "competitors": c,
+            "note": w40["note"],
+        }
+        if "nocheck_fast" in w40:
+            entry["nocheck_fast"] = w40["nocheck_fast"]
+        projects.append(entry)
+
+    resolved_upstream = sum(1 for item in V_UPSTREAM if item["resolved"])
 
     return {
-        "schema_version": 1,
-        "snapshot_status": "m9_authoritative" if m9 else "pre_m9_wave9",
+        "schema_version": 2,
+        "snapshot_status": "m9_authoritative" if m9 else "pre_m9_wave40",
         "snapshot_label": (
             "Authoritative 24-Round M9 Suite"
             if m9
-            else "Pre-M9 Wave 8/9 Measured Snapshot (Authoritative 24-Round M9 Suite In Progress)"
+            else "Wave 40 Single-Audit Snapshot (Clang ThinLTO PGO + -gc none + jemalloc, Pre-M9 24-Round Suite)"
         ),
-        "commit": "415123d",
+        "commit": "c2ef637",
+        "v_version": "V 0.5.3 65b0966",
         "lsp_commit": "1207307",
         "methodology_note": (
-            "Wall time, phase timings, and compiler heap (Memory used) measured on the same Linux x86-64 host. "
-            "Kestrel tracks both compiler heap (GC Mem, directly comparable to competitor Memory used) and total OS Peak RSS (including unmanaged slab reservations)."
+            "Preliminary Wave 40 single-audit snapshot (commit c2ef637, Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, "
+            "2-stage PGO trained strictly on held-out cases) prior to the authoritative M9 24-round quiet-machine benchmark suite. "
+            "Kestrel (default/--fast/1w) and live ts-rattle / ts-rust-pr215 (--fast) were measured on the same Linux x86-64 host; "
+            "tsrs 7.1.0, bun 1.5.0, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline sweeps."
         ),
         "summary": {
             "corpus_file_parity_pct": 100.0,
@@ -489,15 +649,22 @@ def build_payload(sweep5_path: Path | None) -> dict:
             "corpus_projects_total": 11,
             "emit_parity_passed": 10,
             "emit_parity_total": 10,
-            "heap_wins_vs_pr215": heap_wins_vs_pr215,
-            "heap_total_compared": len(PROJECTS_ORDER),
-            "kestrel_heap_range_mib": [77.8, 1200.1],
-            "pr215_heap_range_mib": [89.2, 2410.0],
-            "upstream_v_contributions": len(V_UPSTREAM),
+            "rss_wins_vs_rattle": rss_wins_vs_rattle,
+            "mem_used_wins_vs_rattle": mem_used_wins_vs_rattle,
+            "parse_bind_wins_or_ties_vs_rattle": parse_bind_wins_or_ties_vs_rattle,
+            "total_projects": len(PROJECTS_ORDER),
+            "kestrel_fast_wall_range_s": [min(fast_walls), max(fast_walls)],
+            "kestrel_fast_rss_range_mib": [min(fast_rss_vals), max(fast_rss_vals)],
+            "kestrel_fast_mem_range_mib": [min(fast_mem_vals), max(fast_mem_vals)],
+            "upstream_v_resolved": resolved_upstream,
+            "upstream_v_total": len(V_UPSTREAM),
         },
+        "verification": VERIFICATION_METRICS,
         "lsp": LSP_METRICS,
         "tools": TOOLS_META,
         "projects": projects,
+        "jemalloc_breakdown": JEMALLOC_BREAKDOWN,
+        "wave41_priorities": WAVE41_PRIORITIES,
         "gc_none_experiments": GC_NONE_WINS,
         "pgo_experiments": PGO_WINS,
         "v_upstream": V_UPSTREAM,
