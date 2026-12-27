@@ -624,16 +624,72 @@ fn res_entries_alloc_slot[T](mut arr []T) &T {
 	return unsafe { &arr[arr.len - 1] }
 }
 
+struct ResolvedModuleExtra {
+	package_id             PackageId
+	original_path          string
+	alternate_result       string
+	fallback_ext           string
+	resolution_diagnostics []diag.Diagnostic
+}
+
+const mod_cache_empty = u8(1)
+const mod_cache_ts_ext = u8(2)
+const mod_cache_extra_ext = u8(4)
+const mod_cache_external = u8(8)
+
+@[inline]
+fn ext_str_to_code(ext string) u8 {
+	if ext.len == 0 {
+		return 0
+	}
+	return match ext {
+		fs.ext_ts { u8(1) }
+		fs.ext_dts { u8(2) }
+		fs.ext_tsx { u8(3) }
+		fs.ext_mts { u8(4) }
+		fs.ext_dmts { u8(5) }
+		fs.ext_cts { u8(6) }
+		fs.ext_dcts { u8(7) }
+		fs.ext_js { u8(8) }
+		fs.ext_jsx { u8(9) }
+		fs.ext_mjs { u8(10) }
+		fs.ext_cjs { u8(11) }
+		fs.ext_json { u8(12) }
+		else { u8(0) }
+	}
+}
+
+@[inline]
+fn ext_code_to_str(code u8) string {
+	return match code {
+		1 { fs.ext_ts }
+		2 { fs.ext_dts }
+		3 { fs.ext_tsx }
+		4 { fs.ext_mts }
+		5 { fs.ext_dmts }
+		6 { fs.ext_cts }
+		7 { fs.ext_dcts }
+		8 { fs.ext_js }
+		9 { fs.ext_jsx }
+		10 { fs.ext_mjs }
+		11 { fs.ext_cjs }
+		12 { fs.ext_json }
+		else { '' }
+	}
+}
+
 struct ModuleCacheItem {
 mut:
-	hash           u64
-	containing_dir string
-	module_name    string
-	redirect_name  string
-	val            ResolvedModule
-	next           i32 = -1
-	mode           u8
-	is_empty       bool
+	hash               u64
+	containing_dir     string
+	module_name        string
+	redirect_name      string
+	resolved_file_name string
+	next               i32 = -1
+	extra_idx          i32 = -1
+	mode               u8
+	ext_code           u8
+	flags              u8
 }
 
 struct ModuleCacheShard {
@@ -641,6 +697,7 @@ mut:
 	mu      sync.RwMutex
 	heads   mem.SwissMapU64[int]
 	entries []ModuleCacheItem
+	extras  []ResolvedModuleExtra
 }
 
 struct TypeRefCacheItem {
@@ -702,18 +759,20 @@ mut:
 
 struct NonRelCacheItem {
 mut:
-	hash          u64
-	chain_sig     u64
-	chain_len     int
-	top_nm        string
-	scope_dir     string
-	module_name   string
-	redirect_name string
-	val           ResolvedModule
-	next          i32 = -1
-	mode          u8
-	in_nm         bool
-	is_empty      bool
+	hash               u64
+	chain_sig          u64
+	chain_len          int
+	top_nm             string
+	scope_dir          string
+	module_name        string
+	redirect_name      string
+	resolved_file_name string
+	next               i32 = -1
+	extra_idx          i32 = -1
+	mode               u8
+	in_nm              bool
+	ext_code           u8
+	flags              u8
 }
 
 struct NonRelCacheShard {
@@ -721,6 +780,7 @@ mut:
 	mu      sync.RwMutex
 	heads   mem.SwissMapU64[int]
 	entries []NonRelCacheItem
+	extras  []ResolvedModuleExtra
 }
 
 struct FsCacheEntry {
@@ -1235,10 +1295,16 @@ pub fn (mut r ModuleResolver) clear_caches() {
 				}
 			}
 		}
+		$if !gcboehm ? {
+			unsafe {
+				r.mod_shards[i].extras.free()
+			}
+		}
 		unsafe {
 			r.mod_shards[i].entries.free()
 		}
 		r.mod_shards[i].entries = []ModuleCacheItem{}
+		r.mod_shards[i].extras = []ResolvedModuleExtra{}
 		r.mod_shards[i].mu.unlock()
 		r.nonrel_shards[i].mu.lock()
 		r.nonrel_shards[i].heads.free()
@@ -1250,11 +1316,15 @@ pub fn (mut r ModuleResolver) clear_caches() {
 					}
 				}
 			}
+			unsafe {
+				r.nonrel_shards[i].extras.free()
+			}
 		}
 		unsafe {
 			r.nonrel_shards[i].entries.free()
 		}
 		r.nonrel_shards[i].entries = []NonRelCacheItem{}
+		r.nonrel_shards[i].extras = []ResolvedModuleExtra{}
 		r.nonrel_shards[i].mu.unlock()
 		r.type_shards[i].mu.lock()
 		r.type_shards[i].heads.free()
@@ -1604,6 +1674,70 @@ fn clear_resolved_module_if_dirty(mut out ResolvedModule) {
 	}
 }
 
+@[inline]
+fn clear_resolved_module_extra_if_dirty(mut out ResolvedModule) {
+	if out.package_id.name.len != 0 || out.package_id.sub_module_name.len != 0
+		|| out.package_id.version.len != 0 || out.package_id.peer_dependencies.len != 0
+		|| out.original_path.len != 0 || out.alternate_result.len != 0
+		|| out.resolution_diagnostics.len != 0 {
+		out.package_id = PackageId{}
+		out.original_path = ''
+		out.alternate_result = ''
+		out.resolution_diagnostics = []diag.Diagnostic{}
+	}
+}
+
+@[inline]
+fn pack_resolved_module_fields(val &ResolvedModule, mut extras []ResolvedModuleExtra) (string, u8, u8, i32) {
+	if isnil(val) || is_empty_unresolved_module(val) {
+		return '', 0, mod_cache_empty, -1
+	}
+	mut flags := u8(0)
+	if val.resolved_using_ts_extension {
+		flags |= mod_cache_ts_ext
+	}
+	if val.resolved_using_extra_ext {
+		flags |= mod_cache_extra_ext
+	}
+	if val.is_external_library_import {
+		flags |= mod_cache_external
+	}
+	ext_code := ext_str_to_code(val.extension)
+	needs_fallback_ext := val.extension.len > 0 && ext_code == 0
+	mut ex_idx := i32(-1)
+	if val.package_id.name.len > 0 || val.original_path.len > 0 || val.alternate_result.len > 0
+		|| val.resolution_diagnostics.len > 0 || needs_fallback_ext {
+		ex_idx = i32(extras.len)
+		extras << ResolvedModuleExtra{
+			package_id:             val.package_id
+			original_path:          val.original_path
+			alternate_result:       val.alternate_result
+			fallback_ext:           if needs_fallback_ext { val.extension } else { '' }
+			resolution_diagnostics: val.resolution_diagnostics
+		}
+	}
+	return val.resolved_file_name, ext_code, flags, ex_idx
+}
+
+@[inline]
+fn unpack_resolved_module_fields(resolved_file_name string, ext_code u8, flags u8, extra_idx i32, extras []ResolvedModuleExtra, mut out ResolvedModule) {
+	out.resolved_file_name = resolved_file_name
+	out.resolved_using_ts_extension = (flags & mod_cache_ts_ext) != 0
+	out.resolved_using_extra_ext = (flags & mod_cache_extra_ext) != 0
+	out.is_external_library_import = (flags & mod_cache_external) != 0
+	if extra_idx >= 0 {
+		ex := &extras[extra_idx]
+		out.extension = if ext_code != 0 { ext_code_to_str(ext_code) } else { ex.fallback_ext }
+		out.package_id = ex.package_id
+		out.original_path = ex.original_path
+		out.alternate_result = ex.alternate_result
+		out.resolution_diagnostics = ex.resolution_diagnostics
+	} else {
+		out.extension = ext_code_to_str(ext_code)
+		clear_resolved_module_extra_if_dirty(mut out)
+	}
+}
+
 @[direct_array_access]
 fn (mut r ModuleResolver) get_cached_module_into(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, mut out ResolvedModule) u8 {
 	m := int(mode)
@@ -1615,12 +1749,13 @@ fn (mut r ModuleResolver) get_cached_module_into(containing_dir string, module_n
 		item := &r.mod_shards[si].entries[idx_plus1 - 1]
 		if item.hash == h && int(item.mode) == m && item.module_name == module_name
 			&& item.containing_dir == containing_dir && item.redirect_name == redirect_name {
-			if item.is_empty {
+			if (item.flags & mod_cache_empty) != 0 {
 				r.mod_shards[si].mu.runlock()
 				clear_resolved_module_if_dirty(mut out)
 				return 1
 			}
-			out = item.val
+			unpack_resolved_module_fields(item.resolved_file_name, item.ext_code, item.flags,
+				item.extra_idx, r.mod_shards[si].extras, mut out)
 			r.mod_shards[si].mu.runlock()
 			return 2
 		}
@@ -1660,24 +1795,18 @@ fn (mut r ModuleResolver) set_cached_module_ptr(containing_dir string, module_na
 	}
 	new_idx := r.mod_shards[si].entries.len
 	mut sh := &r.mod_shards[si]
+	rfn, ec, fl, ex_idx := pack_resolved_module_fields(val, mut sh.extras)
 	mut slot := unsafe { res_entries_alloc_slot(mut sh.entries) }
 	slot.hash = h
 	slot.containing_dir = containing_dir.clone()
 	slot.module_name = module_name.clone()
 	slot.redirect_name = redirect_name
+	slot.resolved_file_name = rfn
 	slot.next = i32(head_plus1 - 1)
+	slot.extra_idx = ex_idx
 	slot.mode = u8(m)
-	if isnil(val) || is_empty_unresolved_module(val) {
-		unsafe {
-			C.memset(&slot.val, 0, sizeof(ResolvedModule))
-		}
-		slot.is_empty = true
-	} else {
-		unsafe {
-			slot.val = *val
-		}
-		slot.is_empty = false
-	}
+	slot.ext_code = ec
+	slot.flags = fl
 	sh.heads.set(h, new_idx + 1)
 	sh.mu.unlock()
 }
@@ -1714,12 +1843,13 @@ fn (mut r ModuleResolver) get_cached_nonrel_into(chain_sig u64, chain_len int, t
 			&& item.in_nm == in_nm && int(item.mode) == mode && item.module_name == module_name
 			&& item.top_nm == top_nm && item.scope_dir == scope_dir
 			&& item.redirect_name == redirect_name {
-			if item.is_empty {
+			if (item.flags & mod_cache_empty) != 0 {
 				r.nonrel_shards[si].mu.runlock()
 				clear_resolved_module_if_dirty(mut out)
 				return 1
 			}
-			out = item.val
+			unpack_resolved_module_fields(item.resolved_file_name, item.ext_code, item.flags,
+				item.extra_idx, r.nonrel_shards[si].extras, mut out)
 			r.nonrel_shards[si].mu.runlock()
 			return 2
 		}
@@ -1750,6 +1880,7 @@ fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, to
 	}
 	new_idx := r.nonrel_shards[si].entries.len
 	mut sh := &r.nonrel_shards[si]
+	rfn, ec, fl, ex_idx := pack_resolved_module_fields(val, mut sh.extras)
 	mut slot := unsafe { res_entries_alloc_slot(mut sh.entries) }
 	slot.hash = h
 	slot.chain_sig = chain_sig
@@ -1758,20 +1889,13 @@ fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, to
 	slot.scope_dir = scope_dir
 	slot.module_name = module_name.clone()
 	slot.redirect_name = redirect_name
+	slot.resolved_file_name = rfn
 	slot.next = i32(head_plus1 - 1)
+	slot.extra_idx = ex_idx
 	slot.mode = u8(mode)
 	slot.in_nm = in_nm
-	if isnil(val) || is_empty_unresolved_module(val) {
-		unsafe {
-			C.memset(&slot.val, 0, sizeof(ResolvedModule))
-		}
-		slot.is_empty = true
-	} else {
-		unsafe {
-			slot.val = *val
-		}
-		slot.is_empty = false
-	}
+	slot.ext_code = ec
+	slot.flags = fl
 	sh.heads.set(h, new_idx + 1)
 	sh.mu.unlock()
 }

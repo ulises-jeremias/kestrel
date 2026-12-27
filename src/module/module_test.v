@@ -1793,3 +1793,81 @@ fn test_wave47_resolver_shard_slices_local_and_nonlocal_clear_cycles() {
 	assert r4.resolved_file_name == '/w47sh/app/b.ts'
 	r_nonlocal.clear_caches()
 }
+
+fn test_wave54_compact_module_cache_extra_roundtrip_and_clear() {
+	mut ov := make_test_vfs('/w54mod')
+	ov.set_overlay('/w54mod/app/src/a.ts', 'export const a = 1;', 1)
+	ov.set_overlay('/w54mod/app/src/rel.ts', 'export const r = 2;', 1)
+	ov.set_overlay('/w54mod/app/node_modules/pkg-x/package.json', '{"name":"pkg-x","version":"2.3.4","types":"dist/index.d.ts"}',
+		1)
+	ov.set_overlay('/w54mod/app/node_modules/pkg-x/dist/index.d.ts', 'export declare const px: number;',
+		1)
+
+	mut r := new_module_resolver(ov, '/w54mod/app', CompilerOptions{
+		module:            .esnext
+		module_resolution: .bundler
+	})
+
+	// 1) Relative import hits fast compact slot (extra_idx == -1, ext_code == .ts)
+	mut out := ResolvedModule{}
+	assert r.resolve_module_name_into('./rel', '/w54mod/app/src/a.ts', .esnext, none, mut
+		out)
+	assert out.resolved_file_name == '/w54mod/app/src/rel.ts'
+	assert out.extension == fs.ext_ts
+	assert out.package_id.name == ''
+	assert !out.is_external_library_import
+
+	// 2) External package import stores PackageId in shard `extras`
+	assert r.resolve_module_name_into('pkg-x', '/w54mod/app/src/a.ts', .esnext, none, mut
+		out)
+	assert out.resolved_file_name == '/w54mod/app/node_modules/pkg-x/dist/index.d.ts'
+	assert out.extension != ''
+	assert out.package_id.name == 'pkg-x'
+	assert out.package_id.version == '2.3.4'
+	assert out.is_external_library_import
+	legacy_px, _ := r.resolve_module_name('pkg-x', '/w54mod/app/src/a.ts', .esnext, none)
+	assert out.extension == legacy_px.extension
+
+	// 3) Re-using `out` on relative cache hit must cleanly clear `package_id` & `is_external_library_import`
+	assert r.resolve_module_name_into('./rel', '/w54mod/app/src/a.ts', .esnext, none, mut
+		out)
+	assert out.resolved_file_name == '/w54mod/app/src/rel.ts'
+	assert out.package_id.name == ''
+	assert out.package_id.version == ''
+	assert !out.is_external_library_import
+
+	// 4) Unresolved entry clears reused `out`
+	assert !r.resolve_module_name_into('missing-w54', '/w54mod/app/src/a.ts', .esnext,
+		none, mut out)
+	assert !out.is_resolved()
+	assert out.extension == ''
+	assert out.package_id.name == ''
+
+	// 5) Fallback extension roundtrip via set_cached_module_ptr / get_cached_module_into
+	custom := ResolvedModule{
+		resolved_file_name:          '/w54mod/app/src/custom.xyz'
+		extension:                   '.xyz'
+		original_path:               '/w54mod/app/src/link.xyz'
+		alternate_result:            '/w54mod/app/src/alt.xyz'
+		resolved_using_ts_extension: true
+		resolved_using_extra_ext:    true
+		package_id:                  PackageId{
+			name:    'custom'
+			version: '0.1.0'
+		}
+	}
+	r.set_cached_module_ptr('/w54mod/app/src', 'custom-spec', .esnext, '', &custom)
+	assert r.get_cached_module_into('/w54mod/app/src', 'custom-spec', .esnext, '', mut
+		out) == 2
+	assert out.resolved_file_name == '/w54mod/app/src/custom.xyz'
+	assert out.extension == '.xyz'
+	assert out.original_path == '/w54mod/app/src/link.xyz'
+	assert out.alternate_result == '/w54mod/app/src/alt.xyz'
+	assert out.resolved_using_ts_extension
+	assert out.resolved_using_extra_ext
+	assert out.package_id.name == 'custom'
+
+	r.clear_caches()
+	assert r.get_cached_module_into('/w54mod/app/src', 'custom-spec', .esnext, '', mut
+		out) == 0
+}

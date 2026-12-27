@@ -2403,3 +2403,114 @@ fn test_wave49_needs_path_norm_and_dot_dir_cache_population() {
 	assert !sc.file_exists(os.join_path(dot_dir, 'missing_sub', 'nested.ts'))
 	assert !sc.directory_exists(os.join_path(dot_dir, 'node_modules'))
 }
+
+fn test_wave54_symlink_target_probe_worker_res_dedup_and_single_read_klib() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w54_io_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	nm_dir := os.join_path(tmp, 'node_modules')
+	real_pkg := os.join_path(tmp, '.pnpm', 'pkg_real')
+	os.mkdir_all(nm_dir) or { panic(err) }
+	os.mkdir_all(real_pkg) or { panic(err) }
+	real_file := os.join_path(real_pkg, 'index.d.ts')
+	os.write_file(real_file, 'export declare const ok: number;\n') or { panic(err) }
+
+	dir_link := os.join_path(nm_dir, 'pkg-dir')
+	file_link := os.join_path(nm_dir, 'pkg-file.d.ts')
+	dangling_link := os.join_path(nm_dir, 'pkg-dangling')
+	os.symlink(real_pkg, dir_link) or { panic(err) }
+	os.symlink(real_file, file_link) or { panic(err) }
+	os.symlink(os.join_path(tmp, 'does_not_exist'), dangling_link) or { panic(err) }
+
+	mut sc := new_sharded_dir_cache(fs.new_os_fs_with_case(true))
+	defer {
+		sc.free()
+	}
+	// Trigger directory scan + symlink target probing via scan_and_lookup_kind
+	assert sc.directory_exists(dir_link)
+	assert sc.file_exists(file_link)
+	assert !sc.directory_exists(file_link)
+	assert !sc.file_exists(dangling_link)
+	assert !sc.directory_exists(dangling_link)
+
+	// WorkerModResCache dir deduplication + rehash_dirs (> 64 distinct directories)
+	mut wmr := WorkerModResCache{}
+	defer {
+		wmr.free()
+	}
+	for di in 0 .. 80 {
+		dir := '/w54/packages/p_${di}/src/nested'
+		for si in 0 .. 4 {
+			spec := './mod_${si}'
+			h := hash_mod_res_key(dir, spec, u8(tsmod.ResolutionMode.esnext))
+			idx := wmr.put_hashed_fields(dir, spec, u8(tsmod.ResolutionMode.esnext),
+				h, '${dir}/mod_${si}.ts', '${dir}/mod_${si}.ts', '', -1, wmr_flag_resolved)
+			assert idx >= 0
+		}
+	}
+	assert wmr.dirs.len == 80
+	assert wmr.entries.len == 320
+	for di in 0 .. 80 {
+		dir := '/w54/packages/p_${di}/src/nested'
+		h := hash_mod_res_key(dir, './mod_2', u8(tsmod.ResolutionMode.esnext))
+		got := wmr.get_idx_hashed(dir, './mod_2', u8(tsmod.ResolutionMode.esnext), h)
+		assert got >= 0
+		assert wmr.entries[got].target_abs == '${dir}/mod_2.ts'
+	}
+
+	// `.v7.klib` single-read fast path (< 262144 bytes, non-list-only, unzeroed scratch)
+	cache_dir := os.join_path(tmp, 'klib_cache')
+	os.mkdir_all(cache_dir) or { panic(err) }
+	lib_path := os.join_path(tmp, 'lib.w54.d.ts')
+	lib_text := 'interface W54Lib { id: number; name: string; }\n'
+	os.write_file(lib_path, lib_text) or { panic(err) }
+	atoms := mem.new_preseeded_atom_table()
+	sf0 := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: lib_path
+		path:      lib_path
+	}, lib_text, .ts, atoms, mem.new_cancel_token())
+	mut store := new_lib_snapshot_store(cache_dir)
+	store.keep_in_memory = false
+	bf1 := binder.bind_source_file(&sf0, tsmod.CompilerOptions{})
+	store.save_snapshot_with_stat('lib.w54.d.ts', lib_path, lib_text, '', 11, &sf0,
+		&bf1)
+	unsafe {
+		bf1.free()
+		sf0.free()
+	}
+
+	mut store2 := new_lib_snapshot_store(cache_dir)
+	store2.keep_in_memory = false
+	atoms2 := mem.new_preseeded_atom_table()
+	mut klib_buf := []u8{}
+	defer {
+		if klib_buf.cap > 0 {
+			$if !gcboehm ? {
+				mem.free_unmanaged_array(mut klib_buf)
+			} $else {
+				unsafe {
+					klib_buf.free()
+				}
+			}
+		}
+	}
+	mut dyn_remap := []mem.AtomId{}
+	defer {
+		if dyn_remap.cap > 0 {
+			mem.free_unmanaged_array(mut dyn_remap)
+		}
+	}
+	sf2, bf2, txt2, _, lcnt2 := store2.try_instantiate_fast_ex_buf_with_lines('lib.w54.d.ts',
+		lib_path, lib_path, 11, atoms2, 1, false, true, true, false, mut klib_buf, mut
+		dyn_remap) or { panic('expected single-read klib fast hit') }
+	assert txt2 == ''
+	assert lcnt2 > 0
+	assert sf2.node_count > 0
+	assert klib_buf.cap >= 262144
+	unsafe {
+		bf2.free()
+		sf2.free()
+	}
+}
