@@ -6766,20 +6766,28 @@ pub fn (mut c Checker) get_conditional_type(check_t mem.TypeId, extends_t mem.Ty
 	if (c.store.flags(check_t) & tf_any) != 0 {
 		mut eff_true_t := true_t
 		if extends_t != mem.nil_type_id && c.object_could_contain_type_vars(extends_t) {
-			mut infer_p := []mem.TypeId{}
-			c.infer_seen_scratch.clear()
-			c.collect_infer_type_params(extends_t, mut infer_p, 0)
-			if infer_p.len > 0 {
-				mut inf_vals := []mem.TypeId{len: infer_p.len, init: c.store.any_type}
-				inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
-				eff_true_t = c.instantiate_type(true_t, inf_mapper)
-				unsafe {
-					inf_vals.free()
+			mut ip_buf := InferParamsBuf{}
+			c.collect_infer_type_params_buf(extends_t, mut ip_buf)
+			if ip_buf.len > 0 {
+				infer_p := ip_buf.view()
+				if ip_buf.len <= 16 {
+					mut s_vals := [16]mem.TypeId{}
+					for i in 0 .. ip_buf.len {
+						s_vals[i] = c.store.any_type
+					}
+					inf_mapper := c.store.create_type_mapper(infer_p, ptr_view(unsafe { &s_vals[0] },
+						ip_buf.len))
+					eff_true_t = c.instantiate_type(true_t, inf_mapper)
+				} else {
+					mut inf_vals := []mem.TypeId{len: infer_p.len, init: c.store.any_type}
+					inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
+					eff_true_t = c.instantiate_type(true_t, inf_mapper)
+					unsafe {
+						inf_vals.free()
+					}
 				}
 			}
-			unsafe {
-				infer_p.free()
-			}
+			ip_buf.free()
 		}
 		return c.get_union_type_2(eff_true_t, false_t)
 	}
@@ -7872,22 +7880,27 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64,
 		return acc, exact
 	}
 	if rm := c.store.get_members(ty) {
-		if rm.props_len <= 12 && rm.call_sigs_len <= 6 && rm.ctor_sigs_len <= 4
+		if rm.props_len <= 24 && rm.call_sigs_len <= 6 && rm.ctor_sigs_len <= 4
 			&& rm.indices_len <= 4 {
 			mut acc := u64(0)
 			mut exact := true
 			for pi in 0 .. rm.props_len {
 				p := c.store.prop_at(rm.props_start + pi)
-				pm, pe := c.compute_type_tp_mask(p.prop_type, depth + 1)
-				acc |= pm
-				if !pe {
-					exact = false
+				if (c.store.get_tp_var_bits(p.prop_type) & 3) != 1 {
+					pm, pe := c.compute_type_tp_mask(p.prop_type, depth + 1)
+					acc |= pm
+					if !pe {
+						exact = false
+					}
 				}
 				if p.has_write() {
-					wm, we := c.compute_type_tp_mask(c.store.prop_write_type(p), depth + 1)
-					acc |= wm
-					if !we {
-						exact = false
+					wt := c.store.prop_write_type(p)
+					if (c.store.get_tp_var_bits(wt) & 3) != 1 {
+						wm, we := c.compute_type_tp_mask(wt, depth + 1)
+						acc |= wm
+						if !we {
+							exact = false
+						}
 					}
 				}
 				if acc == ~u64(0) {
@@ -7954,9 +7967,27 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 	if d.kind == .type_parameter {
 		return u64(1) << (u32(ty) & 63), true
 	}
+	if d.kind == .interface {
+		if (d.object_flags & of_anonymous) == 0 && c.interface_is_top_level(d.symbol) {
+			if (tv & 1) == 0 {
+				mut st := unsafe { c.store }
+				st.set_tp_var_bits(ty, 1)
+			}
+			return u64(0), true
+		}
+		return ~u64(0), true
+	}
+	if d.kind == .object && d.symbol != nil_global_symbol_id
+		&& (c.env.symbol_flags(d.symbol) & (binder.sym_class | binder.sym_enum | binder.sym_value_module)) != 0 {
+		if (tv & 1) == 0 {
+			mut st := unsafe { c.store }
+			st.set_tp_var_bits(ty, 1)
+		}
+		return u64(0), true
+	}
 	ring := unsafe { c.worker_ring() }
 	if !isnil(ring) {
-		idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 52) & tp_mask_cache_mask
+		idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & tp_mask_cache_mask
 		slot := unsafe { &ring.tp_mask_slots[idx] }
 		if slot.flag == 1 && slot.ty == u32(ty) {
 			return slot.mask, true
@@ -7972,10 +8003,19 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 			} else {
 				mut acc := u64(0)
 				for i in 0 .. int(d.scalar1) {
-					tm, tex := c.compute_type_tp_mask(unsafe { ptr[i] }, depth + 1)
-					acc |= tm
-					if !tex {
-						exact = false
+					elem := unsafe { ptr[i] }
+					eb := c.store.get_tp_var_bits(elem)
+					if (eb & 3) == 1 {
+						continue
+					}
+					if c.store.kind(elem) == .type_parameter {
+						acc |= u64(1) << (u32(elem) & 63)
+					} else {
+						tm, tex := c.compute_type_tp_mask(elem, depth + 1)
+						acc |= tm
+						if !tex {
+							exact = false
+						}
 					}
 					if acc == ~u64(0) {
 						break
@@ -7991,11 +8031,19 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 			} else {
 				mut acc := u64(0)
 				for i in 0 .. int(d.scalar1) {
-					tm, tex := c.compute_type_tp_mask(unsafe { t_ptr[i].element_type },
-						depth + 1)
-					acc |= tm
-					if !tex {
-						exact = false
+					elem := unsafe { t_ptr[i].element_type }
+					eb := c.store.get_tp_var_bits(elem)
+					if (eb & 3) == 1 {
+						continue
+					}
+					if c.store.kind(elem) == .type_parameter {
+						acc |= u64(1) << (u32(elem) & 63)
+					} else {
+						tm, tex := c.compute_type_tp_mask(elem, depth + 1)
+						acc |= tm
+						if !tex {
+							exact = false
+						}
 					}
 					if acc == ~u64(0) {
 						break
@@ -8033,10 +8081,19 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 				} else {
 					mut acc := u64(0)
 					for i in 0 .. int(d.scalar1) {
-						tm, tex := c.compute_type_tp_mask(unsafe { ptr[i] }, depth + 1)
-						acc |= tm
-						if !tex {
-							exact = false
+						elem := unsafe { ptr[i] }
+						eb := c.store.get_tp_var_bits(elem)
+						if (eb & 3) == 1 {
+							continue
+						}
+						if c.store.kind(elem) == .type_parameter {
+							acc |= u64(1) << (u32(elem) & 63)
+						} else {
+							tm, tex := c.compute_type_tp_mask(elem, depth + 1)
+							acc |= tm
+							if !tex {
+								exact = false
+							}
 						}
 						if acc == ~u64(0) {
 							break
@@ -8098,7 +8155,7 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 			st.set_tp_var_bits(ty, 1)
 		}
 		if !isnil(ring) {
-			idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 52) & tp_mask_cache_mask
+			idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & tp_mask_cache_mask
 			mut slot := unsafe { &ring.tp_mask_slots[idx] }
 			slot.ty = u32(ty)
 			slot.flag = 1
@@ -8128,7 +8185,7 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 	}
 	ring := unsafe { c.worker_ring() }
 	if !isnil(ring) {
-		idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 53) & sig_tp_mask_cache_mask
+		idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
 		slot := unsafe { &ring.sig_tp_mask_slots[idx] }
 		if slot.flag == 1 && slot.ty == u32(sig_id) {
 			return slot.mask, true
@@ -8180,7 +8237,8 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 				exact = false
 			}
 		}
-		if sig.this_param_type != mem.nil_type_id {
+		if sig.this_param_type != mem.nil_type_id
+			&& (c.store.get_tp_var_bits(sig.this_param_type) & 3) != 1 {
 			tm, te := c.compute_type_tp_mask(sig.this_param_type, depth + 1)
 			acc |= tm
 			if !te {
@@ -8188,8 +8246,11 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 			}
 		}
 		for pi in 0 .. sig.params_len {
-			pm, pe := c.compute_type_tp_mask(c.store.sig_param_at(sig.params_start + pi).param_type,
-				depth + 1)
+			pt := c.store.sig_param_at(sig.params_start + pi).param_type
+			if (c.store.get_tp_var_bits(pt) & 3) == 1 {
+				continue
+			}
+			pm, pe := c.compute_type_tp_mask(pt, depth + 1)
 			acc |= pm
 			if !pe {
 				exact = false
@@ -8198,26 +8259,37 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 		if sig.resolved_ret_type == mem.nil_type_id {
 			return ~u64(0), false
 		}
-		rm, re := c.compute_type_tp_mask(sig.resolved_ret_type, depth + 1)
-		acc |= rm
-		if !re {
-			exact = false
-		}
-		if sig.has_type_predicate() {
-			spred := c.store.sig_predicate(sig_id)
-			pm, pe := c.compute_type_tp_mask(spred.target_type, depth + 1)
-			acc |= pm
-			if !pe {
+		if (c.store.get_tp_var_bits(sig.resolved_ret_type) & 3) != 1 {
+			rm, re := c.compute_type_tp_mask(sig.resolved_ret_type, depth + 1)
+			acc |= rm
+			if !re {
 				exact = false
 			}
 		}
+		if sig.has_type_predicate() {
+			spred := c.store.sig_predicate(sig_id)
+			if (c.store.get_tp_var_bits(spred.target_type) & 3) != 1 {
+				pm, pe := c.compute_type_tp_mask(spred.target_type, depth + 1)
+				acc |= pm
+				if !pe {
+					exact = false
+				}
+			}
+		}
 	}
-	if exact && !isnil(ring) {
-		idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 53) & sig_tp_mask_cache_mask
-		mut slot := unsafe { &ring.sig_tp_mask_slots[idx] }
-		slot.ty = u32(sig_id)
-		slot.flag = 1
-		slot.mask = acc
+	if exact {
+		if acc == 0 && !sig.is_lazy_shell() && sig.type_params_len == 0
+			&& (c.store.get_sig_tp_var_bits(sig_id) & 1) == 0 {
+			mut st := unsafe { c.store }
+			st.set_sig_tp_var_bits(sig_id, 1)
+		}
+		if !isnil(ring) {
+			idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
+			mut slot := unsafe { &ring.sig_tp_mask_slots[idx] }
+			slot.ty = u32(sig_id)
+			slot.flag = 1
+			slot.mask = acc
+		}
 	}
 	return acc, exact
 }
@@ -8660,16 +8732,14 @@ fn (c &Checker) sig_could_reference_tp_mask(sig_id mem.SignatureId, mask u64, de
 }
 
 fn (mut c Checker) try_evaluate_structural_infer_conditional(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId) ?mem.TypeId {
-	mut infer_params := []mem.TypeId{cap: 4}
-	c.infer_seen_scratch.clear()
-	c.collect_infer_type_params(extends_t, mut infer_params, 0)
-	if infer_params.len == 0 {
-		unsafe {
-			infer_params.free()
-		}
+	mut ip_buf := InferParamsBuf{}
+	c.collect_infer_type_params_buf(extends_t, mut ip_buf)
+	if ip_buf.len == 0 {
+		ip_buf.free()
 		return none
 	}
-	mut inf_ctx := c.acquire_inference_context(infer_params)
+	infer_params := ip_buf.view()
+	mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(infer_params)
 	c.infer_types(mut inf_ctx, check_t, extends_t, false, 0)
 	mut mapper := nil_mapper_id
 	mut constraints_ok := true
@@ -8678,12 +8748,10 @@ fn (mut c Checker) try_evaluate_structural_infer_conditional(check_t mem.TypeId,
 		mut inf_v := ptr_view(unsafe { &s_inf[0] }, infer_params.len)
 		c.fill_inferred_types_into(mut inf_ctx, mut inf_v)
 		mapper = inf_ctx.mapper
-		c.release_inference_context(mut inf_ctx)
+		c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
 		for iv in inf_v {
 			if iv == mem.nil_type_id {
-				unsafe {
-					infer_params.free()
-				}
+				ip_buf.free()
 				return none
 			}
 		}
@@ -8697,19 +8765,17 @@ fn (mut c Checker) try_evaluate_structural_infer_conditional(check_t mem.TypeId,
 				}
 			}
 		}
-		unsafe {
-			infer_params.free()
-		}
+		ip_buf.free()
 	} else {
 		inferred := c.get_inferred_types(mut inf_ctx)
 		mapper = inf_ctx.mapper
-		c.release_inference_context(mut inf_ctx)
+		c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
 		for iv in inferred {
 			if iv == mem.nil_type_id {
 				unsafe {
 					inferred.free()
-					infer_params.free()
 				}
+				ip_buf.free()
 				return none
 			}
 		}
@@ -8725,8 +8791,8 @@ fn (mut c Checker) try_evaluate_structural_infer_conditional(check_t mem.TypeId,
 		}
 		unsafe {
 			inferred.free()
-			infer_params.free()
 		}
+		ip_buf.free()
 	}
 	if !constraints_ok {
 		return none
@@ -8741,26 +8807,22 @@ fn (mut c Checker) try_evaluate_structural_infer_conditional(check_t mem.TypeId,
 fn (mut c Checker) evaluate_conditional_type(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId, false_t mem.TypeId) mem.TypeId {
 	// Collect any `infer R` type parameters inside `extends_t`
 	if c.object_could_contain_type_vars(extends_t) {
-		mut infer_params := []mem.TypeId{cap: 4}
-		c.infer_seen_scratch.clear()
-		c.collect_infer_type_params(extends_t, mut infer_params, 0)
-		if infer_params.len > 0 {
-			mut inf_ctx := c.acquire_inference_context(infer_params)
+		mut ip_buf := InferParamsBuf{}
+		c.collect_infer_type_params_buf(extends_t, mut ip_buf)
+		if ip_buf.len > 0 {
+			infer_params := ip_buf.view()
+			mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(infer_params)
 			c.infer_types(mut inf_ctx, check_t, extends_t, false, 0)
 			mapper := c.compute_inferred_mapper(mut inf_ctx)
-			c.release_inference_context(mut inf_ctx)
-			unsafe {
-				infer_params.free()
-			}
+			c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
+			ip_buf.free()
 			inst_extends := c.instantiate_type(extends_t, mapper)
 			if c.is_type_assignable_to(check_t, inst_extends) {
 				return c.instantiate_type(true_t, mapper)
 			}
 			return false_t
 		}
-		unsafe {
-			infer_params.free()
-		}
+		ip_buf.free()
 	}
 	if c.is_type_assignable_to(check_t, extends_t) {
 		return true_t
@@ -8819,12 +8881,89 @@ fn (mut c Checker) try_get_resolving_type_ref_prop(ty mem.TypeId, atom mem.AtomI
 	return c.store.with_prop_types(p, pt, wt)
 }
 
-fn (mut c Checker) collect_infer_type_params(ty mem.TypeId, mut out []mem.TypeId, depth int) {
-	mappers := [8]MapperId{}
-	c.collect_infer_type_params_stack(ty, unsafe { &mappers[0] }, 0, mut out, depth)
+struct InferParamsBuf {
+mut:
+	items [8]mem.TypeId
+	heap  []mem.TypeId
+	len   int
 }
 
-fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &MapperId, m_len int, mut out []mem.TypeId, depth int) {
+@[inline]
+fn (mut b InferParamsBuf) clear() {
+	b.len = 0
+	if b.heap.len > 0 {
+		b.heap.clear()
+	}
+}
+
+@[inline]
+fn (b &InferParamsBuf) view() []mem.TypeId {
+	if b.len <= 8 {
+		return if b.len == 0 {
+			empty_view[mem.TypeId]()
+		} else {
+			ptr_view(unsafe { &b.items[0] }, b.len)
+		}
+	}
+	return b.heap
+}
+
+@[inline]
+fn (mut b InferParamsBuf) free() {
+	if b.len > 8 {
+		unsafe {
+			b.heap.free()
+		}
+	}
+}
+
+@[inline]
+fn (mut b InferParamsBuf) push_unique(ty mem.TypeId) {
+	if b.len <= 8 {
+		for i in 0 .. b.len {
+			if b.items[i] == ty {
+				return
+			}
+		}
+		if b.len < 8 {
+			b.items[b.len] = ty
+			b.len++
+			return
+		}
+		b.heap = []mem.TypeId{cap: 16}
+		for i in 0 .. 8 {
+			b.heap << b.items[i]
+		}
+		b.heap << ty
+		b.len = 9
+		return
+	}
+	if !slice_has_type_id(b.heap, ty) {
+		b.heap << ty
+		b.len++
+	}
+}
+
+fn (mut c Checker) collect_infer_type_params_buf(ty mem.TypeId, mut out InferParamsBuf) {
+	c.infer_seen_scratch.clear()
+	mappers := [8]MapperId{}
+	c.collect_infer_type_params_buf_stack(ty, unsafe { &mappers[0] }, 0, mut out, 0)
+}
+
+fn (mut c Checker) collect_infer_type_params(ty mem.TypeId, mut out []mem.TypeId, _depth int) {
+	mut ip_buf := InferParamsBuf{}
+	c.infer_seen_scratch.clear()
+	mappers := [8]MapperId{}
+	c.collect_infer_type_params_buf_stack(ty, unsafe { &mappers[0] }, 0, mut ip_buf, 0)
+	for tp in ip_buf.view() {
+		if !slice_has_type_id(out, tp) {
+			out << tp
+		}
+	}
+	ip_buf.free()
+}
+
+fn (mut c Checker) collect_infer_type_params_buf_stack(ty mem.TypeId, mappers &MapperId, m_len int, mut out InferParamsBuf, depth int) {
 	if depth > 24 || ty == mem.nil_type_id {
 		return
 	}
@@ -8832,8 +8971,17 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return
 	}
-	if m_len == 0 && (c.store.get_tp_var_bits(ty) & 12) == 4 {
-		return
+	if m_len == 0 {
+		tv_bits := c.store.get_tp_var_bits(ty)
+		if (tv_bits & 3) == 1 || (tv_bits & 12) == 4 {
+			return
+		}
+		if d.kind == .type_parameter {
+			if (d.extra_u8 & 1) != 0 {
+				out.push_unique(ty)
+			}
+			return
+		}
 	}
 	mut mtag := u64(0)
 	if m_len == 1 {
@@ -8860,35 +9008,43 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 						cur_tp = mapped
 						continue
 					}
-					c.collect_infer_type_params_stack(mapped, mappers, mi, mut out, depth + 1)
+					c.collect_infer_type_params_buf_stack(mapped, mappers, mi, mut out,
+						depth + 1)
 					return
 				}
 			}
 			if cur_tp != ty {
-				c.collect_infer_type_params_stack(cur_tp, mappers, 0, mut out, depth + 1)
+				c.collect_infer_type_params_buf_stack(cur_tp, mappers, 0, mut out, depth + 1)
 				return
 			}
 		}
 		if (d.extra_u8 & 1) != 0 {
-			if !slice_has_type_id(out, ty) {
-				out << ty
-			}
+			out.push_unique(ty)
 		}
 		return
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
 		|| d.kind == .template_literal {
-		for i in 0 .. d.scalar1 {
-			m := mem.TypeId(*c.store.type_lists.get(d.scalar0 + i))
-			c.collect_infer_type_params_stack(m, mappers, m_len, mut out, depth + 1)
+		ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+		if !isnil(ptr) {
+			for i in 0 .. int(d.scalar1) {
+				m := unsafe { ptr[i] }
+				c.collect_infer_type_params_buf_stack(m, mappers, m_len, mut out, depth + 1)
+			}
+		} else {
+			for i in 0 .. d.scalar1 {
+				m := mem.TypeId(*c.store.type_lists.get(d.scalar0 + i))
+				c.collect_infer_type_params_buf_stack(m, mappers, m_len, mut out, depth + 1)
+			}
 		}
 	} else if d.kind == .tuple {
 		for i in 0 .. d.scalar1 {
 			e := c.store.tuple_elems.get(d.scalar0 + i)
-			c.collect_infer_type_params_stack(e.element_type, mappers, m_len, mut out, depth + 1)
+			c.collect_infer_type_params_buf_stack(e.element_type, mappers, m_len, mut out,
+				depth + 1)
 		}
 	} else if d.kind == .string_mapping {
-		c.collect_infer_type_params_stack(d.type0, mappers, m_len, mut out, depth + 1)
+		c.collect_infer_type_params_buf_stack(d.type0, mappers, m_len, mut out, depth + 1)
 	} else if (d.flags & tf_object) != 0
 		&& (d.kind != .interface || (d.object_flags & of_anonymous) != 0) {
 		if (d.object_flags & of_single_signature_type) != 0 {
@@ -8910,15 +9066,15 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 				}
 				for j in 0 .. sig.params_len {
 					sp := c.store.sig_params.get(sig.params_start + j)
-					c.collect_infer_type_params_stack(sp.param_type, next_ptr, next_len,
+					c.collect_infer_type_params_buf_stack(sp.param_type, next_ptr, next_len,
 						mut out, depth + 1)
 				}
-				c.collect_infer_type_params_stack(sig.resolved_ret_type, next_ptr, next_len,
+				c.collect_infer_type_params_buf_stack(sig.resolved_ret_type, next_ptr, next_len,
 					mut out, depth + 1)
 				if sig.has_type_predicate() {
 					spred := c.get_sig_predicate(sid)
 					if spred.target_type != mem.nil_type_id {
-						c.collect_infer_type_params_stack(spred.target_type, next_ptr,
+						c.collect_infer_type_params_buf_stack(spred.target_type, next_ptr,
 							next_len, mut out, depth + 1)
 					}
 				}
@@ -8928,7 +9084,8 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 		if rm := c.store.get_members(ty) {
 			for i in 0 .. rm.props_len {
 				p := c.store.props.get(rm.props_start + i)
-				c.collect_infer_type_params_stack(p.prop_type, mappers, m_len, mut out, depth + 1)
+				c.collect_infer_type_params_buf_stack(p.prop_type, mappers, m_len, mut out,
+					depth + 1)
 			}
 			mut next_mappers := [8]MapperId{}
 			for i in 0 .. rm.call_sigs_len {
@@ -8948,10 +9105,10 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 				}
 				for j in 0 .. sig.params_len {
 					sp := c.store.sig_params.get(sig.params_start + j)
-					c.collect_infer_type_params_stack(sp.param_type, next_ptr, next_len, mut out,
-						depth + 1)
+					c.collect_infer_type_params_buf_stack(sp.param_type, next_ptr, next_len,
+						mut out, depth + 1)
 				}
-				c.collect_infer_type_params_stack(sig.resolved_ret_type, next_ptr, next_len,
+				c.collect_infer_type_params_buf_stack(sig.resolved_ret_type, next_ptr, next_len,
 					mut out, depth + 1)
 			}
 			for i in 0 .. rm.ctor_sigs_len {
@@ -8971,15 +9128,15 @@ fn (mut c Checker) collect_infer_type_params_stack(ty mem.TypeId, mappers &Mappe
 				}
 				for j in 0 .. sig.params_len {
 					sp := c.store.sig_params.get(sig.params_start + j)
-					c.collect_infer_type_params_stack(sp.param_type, next_ptr, next_len, mut out,
-						depth + 1)
+					c.collect_infer_type_params_buf_stack(sp.param_type, next_ptr, next_len,
+						mut out, depth + 1)
 				}
-				c.collect_infer_type_params_stack(sig.resolved_ret_type, next_ptr, next_len,
+				c.collect_infer_type_params_buf_stack(sig.resolved_ret_type, next_ptr, next_len,
 					mut out, depth + 1)
 			}
 			for i in 0 .. rm.indices_len {
 				ix := c.store.index_at(rm.indices_start + i)
-				c.collect_infer_type_params_stack(ix.value_type, mappers, m_len, mut out,
+				c.collect_infer_type_params_buf_stack(ix.value_type, mappers, m_len, mut out,
 					depth + 1)
 			}
 		}
@@ -10395,7 +10552,7 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 	mut s_out_n := 0
 	mut h_out := []mem.TypeId{}
 	mut use_h_out := false
-	mut infer_params := []mem.TypeId{cap: 4}
+	mut ip_buf := InferParamsBuf{}
 	for m in members {
 		if (c.store.flags(m) & tf_never) != 0 {
 			continue
@@ -10519,14 +10676,13 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 		mut is_tag_memo_branch := false
 		if !c.type_contains_type_parameter(m) && !c.type_contains_outer_type_parameter(ext) {
 			if c.object_could_contain_type_vars(ext) {
-				infer_params.clear()
-				c.infer_seen_scratch.clear()
-				c.collect_infer_type_params(ext, mut infer_params, 0)
-				if infer_params.len > 0 {
-					mut inf_ctx := c.acquire_inference_context(infer_params)
+				ip_buf.clear()
+				c.collect_infer_type_params_buf(ext, mut ip_buf)
+				if ip_buf.len > 0 {
+					mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(ip_buf.view())
 					c.infer_types(mut inf_ctx, m, ext, false, 0)
 					inf_mapper := c.compute_inferred_mapper(mut inf_ctx)
-					c.release_inference_context(mut inf_ctx)
+					c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
 					inst_ext := c.instantiate_type(ext, inf_mapper)
 					if c.is_type_assignable_to(m, inst_ext) {
 						if simple_m == nil_mapper_id {
@@ -10695,9 +10851,7 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 			}
 		}
 	}
-	unsafe {
-		infer_params.free()
-	}
+	ip_buf.free()
 	out_view := if use_h_out {
 		h_out
 	} else if s_out_n == 0 {
@@ -10773,27 +10927,22 @@ fn (mut c Checker) instantiate_conditional_tuple_infer(d &TypeData, mapper Mappe
 		}
 		if ref_match && !c.type_contains_outer_type_parameter(ext)
 			&& c.object_could_contain_type_vars(ext) {
-			mut infer_params := []mem.TypeId{cap: 4}
-			c.infer_seen_scratch.clear()
-			c.collect_infer_type_params(ext, mut infer_params, 0)
-			if infer_params.len > 0 {
-				mut inf_ctx := c.acquire_inference_context(infer_params)
+			mut ip_buf := InferParamsBuf{}
+			c.collect_infer_type_params_buf(ext, mut ip_buf)
+			if ip_buf.len > 0 {
+				mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(ip_buf.view())
 				c.infer_types(mut inf_ctx, ck, ext, false, 0)
 				inf_mapper := c.compute_inferred_mapper(mut inf_ctx)
-				c.release_inference_context(mut inf_ctx)
+				c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
 				inst_ext := c.instantiate_type(ext, inf_mapper)
-				unsafe {
-					infer_params.free()
-				}
+				ip_buf.free()
 				if c.is_type_assignable_to(ck, inst_ext) {
 					comb := c.store.combine_type_mappers(inf_mapper, mapper)
 					return c.instantiate_type(d.type2, comb)
 				}
 				return c.instantiate_type(d.type3, mapper)
 			}
-			unsafe {
-				infer_params.free()
-			}
+			ip_buf.free()
 		}
 	}
 	return mem.nil_type_id
@@ -10804,26 +10953,21 @@ fn (mut c Checker) instantiate_conditional_infer_type_ref(d &TypeData, mapper Ma
 	ck_t := c.store.get(ck).type0
 	ext_t := c.store.get(ext).type0
 	if ck_t != mem.nil_type_id && (ck_t == ext_t || c.same_target_symbol(ck_t, ext_t)) {
-		mut infer_params := []mem.TypeId{cap: 4}
-		c.infer_seen_scratch.clear()
-		c.collect_infer_type_params(ext, mut infer_params, 0)
-		if infer_params.len > 0 {
-			mut inf_ctx := c.acquire_inference_context(infer_params)
+		mut ip_buf := InferParamsBuf{}
+		c.collect_infer_type_params_buf(ext, mut ip_buf)
+		if ip_buf.len > 0 {
+			mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(ip_buf.view())
 			c.infer_types(mut inf_ctx, ck, ext, false, 0)
 			inf_mapper := c.compute_inferred_mapper(mut inf_ctx)
-			c.release_inference_context(mut inf_ctx)
+			c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
 			inst_ext := c.instantiate_type(ext, inf_mapper)
-			unsafe {
-				infer_params.free()
-			}
+			ip_buf.free()
 			if c.is_type_assignable_to(ck, inst_ext) {
 				comb := c.store.combine_type_mappers(inf_mapper, mapper)
 				return c.instantiate_type(d.type2, comb)
 			}
 		} else {
-			unsafe {
-				infer_params.free()
-			}
+			ip_buf.free()
 		}
 	}
 	return mem.nil_type_id
@@ -10861,17 +11005,14 @@ fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeDat
 	if !c.type_contains_type_parameter(ck) && !c.type_contains_outer_type_parameter(ext)
 		&& (c.store.flags(ck) & tf_any) == 0 {
 		if c.object_could_contain_type_vars(ext) {
-			mut infer_params := []mem.TypeId{cap: 4}
-			c.infer_seen_scratch.clear()
-			c.collect_infer_type_params(ext, mut infer_params, 0)
-			if infer_params.len > 0 {
-				mut inf_ctx := c.acquire_inference_context(infer_params)
+			mut ip_buf := InferParamsBuf{}
+			c.collect_infer_type_params_buf(ext, mut ip_buf)
+			if ip_buf.len > 0 {
+				mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(ip_buf.view())
 				c.infer_types(mut inf_ctx, ck, ext, false, 0)
 				inf_mapper := c.compute_inferred_mapper(mut inf_ctx)
-				c.release_inference_context(mut inf_ctx)
-				unsafe {
-					infer_params.free()
-				}
+				c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
+				ip_buf.free()
 				inst_ext := c.instantiate_type(ext, inf_mapper)
 				if c.is_type_assignable_to(ck, inst_ext) {
 					comb := c.store.combine_type_mappers(inf_mapper, mapper)
@@ -10879,9 +11020,7 @@ fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeDat
 				}
 				return c.instantiate_type(d.type3, mapper)
 			}
-			unsafe {
-				infer_params.free()
-			}
+			ip_buf.free()
 		}
 		if c.is_type_assignable_to(ck, ext) {
 			return c.instantiate_type(d.type2, mapper)
@@ -12835,13 +12974,10 @@ fn (mut c Checker) instantiate_type_alias_body(asym GlobalSymbolId, tp_list []me
 	}
 	mut bd_ext_has_infer := false
 	if c.object_could_contain_type_vars(bd.type1) {
-		mut bd_infer := []mem.TypeId{}
-		c.infer_seen_scratch.clear()
-		c.collect_infer_type_params(bd.type1, mut bd_infer, 0)
-		bd_ext_has_infer = bd_infer.len > 0
-		unsafe {
-			bd_infer.free()
-		}
+		mut bd_buf := InferParamsBuf{}
+		c.collect_infer_type_params_buf(bd.type1, mut bd_buf)
+		bd_ext_has_infer = bd_buf.len > 0
+		bd_buf.free()
 	}
 	mut owned_args := empty_view[mem.TypeId]()
 	mut has_owned := false
@@ -12886,18 +13022,15 @@ fn (mut c Checker) instantiate_type_alias_body(asym GlobalSymbolId, tp_list []me
 		mut did_infer := false
 		if (bd_ext_has_infer || c.type_list_could_have_vars(eff_args))
 			&& c.object_could_contain_type_vars(ext) {
-			mut infer_params := []mem.TypeId{cap: 4}
-			c.infer_seen_scratch.clear()
-			c.collect_infer_type_params(ext, mut infer_params, 0)
-			if infer_params.len > 0 {
+			mut ip_buf := InferParamsBuf{}
+			c.collect_infer_type_params_buf(ext, mut ip_buf)
+			if ip_buf.len > 0 {
 				did_infer = true
-				mut inf_ctx := c.acquire_inference_context(infer_params)
+				mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(ip_buf.view())
 				c.infer_types(mut inf_ctx, ck, ext, false, 0)
 				inf_mapper := c.compute_inferred_mapper(mut inf_ctx)
-				c.release_inference_context(mut inf_ctx)
-				unsafe {
-					infer_params.free()
-				}
+				c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
+				ip_buf.free()
 				inst_ext := c.instantiate_type(ext, inf_mapper)
 				if c.is_type_assignable_to(ck, inst_ext) {
 					chosen = bd.type2
@@ -12906,9 +13039,7 @@ fn (mut c Checker) instantiate_type_alias_body(asym GlobalSymbolId, tp_list []me
 					chosen = bd.type3
 				}
 			} else {
-				unsafe {
-					infer_params.free()
-				}
+				ip_buf.free()
 			}
 		}
 		if !did_infer {
@@ -15266,54 +15397,62 @@ fn (mut c Checker) get_base_constraint_of_type_inner(ty mem.TypeId, depth int) m
 		return mem.nil_type_id
 	}
 	if d.kind == .conditional {
-		mut infer_p := []mem.TypeId{}
+		mut ip_buf := InferParamsBuf{}
 		if d.type1 != mem.nil_type_id && c.object_could_contain_type_vars(d.type1) {
-			c.infer_seen_scratch.clear()
-			c.collect_infer_type_params(d.type1, mut infer_p, 0)
+			c.collect_infer_type_params_buf(d.type1, mut ip_buf)
 		}
-		if d.type0 != mem.nil_type_id && d.type1 != mem.nil_type_id && infer_p.len > 0 {
+		if d.type0 != mem.nil_type_id && d.type1 != mem.nil_type_id && ip_buf.len > 0 {
 			c0 := c.get_base_constraint_of_type_depth(d.type0, depth + 1)
 			if c0 != mem.nil_type_id && c0 != d.type0 && !c.type_contains_type_parameter(c0) {
 				ev := c.evaluate_conditional_type(c0, d.type1, d.type2, d.type3)
 				if ev != c.store.any_type && ev != c.store.error_type {
-					unsafe {
-						infer_p.free()
-					}
+					ip_buf.free()
 					return ev
 				}
 			}
 		}
 		if d.type2 != mem.nil_type_id && d.type3 != mem.nil_type_id {
 			mut raw_t := d.type2
-			if infer_p.len > 0 {
-				mut rep_vals := []mem.TypeId{cap: infer_p.len}
-				for ip in infer_p {
-					icon := c.get_constraint_of_type_parameter(ip)
-					rep_vals << if icon != mem.nil_type_id && icon != ip {
-						icon
-					} else {
-						c.store.unknown_type
+			if ip_buf.len > 0 {
+				infer_p := ip_buf.view()
+				if ip_buf.len <= 16 {
+					mut rep_s := [16]mem.TypeId{}
+					for i, ip in infer_p {
+						icon := c.get_constraint_of_type_parameter(ip)
+						rep_s[i] = if icon != mem.nil_type_id && icon != ip {
+							icon
+						} else {
+							c.store.unknown_type
+						}
+					}
+					imap := c.store.create_type_mapper(infer_p, ptr_view(unsafe { &rep_s[0] },
+						infer_p.len))
+					raw_t = c.instantiate_type(d.type2, imap)
+				} else {
+					mut rep_vals := []mem.TypeId{cap: infer_p.len}
+					for ip in infer_p {
+						icon := c.get_constraint_of_type_parameter(ip)
+						rep_vals << if icon != mem.nil_type_id && icon != ip {
+							icon
+						} else {
+							c.store.unknown_type
+						}
+					}
+					imap := c.store.create_type_mapper(infer_p, rep_vals)
+					raw_t = c.instantiate_type(d.type2, imap)
+					unsafe {
+						rep_vals.free()
 					}
 				}
-				imap := c.store.create_type_mapper(infer_p, rep_vals)
-				raw_t = c.instantiate_type(d.type2, imap)
-				unsafe {
-					rep_vals.free()
-				}
 			}
-			unsafe {
-				infer_p.free()
-			}
+			ip_buf.free()
 			tc := c.get_base_constraint_of_type_depth(raw_t, depth + 1)
 			fc := c.get_base_constraint_of_type_depth(d.type3, depth + 1)
 			et := if tc != mem.nil_type_id { tc } else { raw_t }
 			ef := if fc != mem.nil_type_id { fc } else { d.type3 }
-			mut ubuf := [et, ef]!
-			return c.get_union_type(ptr_view(unsafe { &ubuf[0] }, 2))
+			return c.get_union_type_2(et, ef)
 		}
-		unsafe {
-			infer_p.free()
-		}
+		ip_buf.free()
 	}
 	if d.kind == .indexed_access {
 		obj_d := c.store.get(d.type0)
