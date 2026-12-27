@@ -751,15 +751,21 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 	}
 	mut ring := unsafe { c.worker_ring() }
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
-		c.sync_cur_nr_and_bf_flags(ring)
+		c.sync_cur_nr_fast()
 	}
-	if !isnil(ring) && ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
-		c.init_cur_bf_bloom(mut ring)
+	mut skip_local := false
+	if !isnil(ring) {
+		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf)
+			&& (c.file_idx == c.checking_file_idx || c.checking_file_idx < 0) {
+			c.init_cur_bf_bloom(mut ring)
+		}
+		if ring.cur_bf_atom_bloom_ptr == voidptr(c.bf) && ring.cur_bf_atom_bloom_ok
+			&& atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+			&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+			skip_local = true
+		}
 	}
 	mut sym_id := nil_global_symbol_id
-	skip_local := !isnil(ring) && ring.cur_bf_atom_bloom_ok && atom != c.cur_nr.const_atom
-		&& atom != c.cur_nr.default_atom
-		&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom)
 	local_sym := if skip_local {
 		mem.nil_symbol_id
 	} else {
@@ -782,7 +788,8 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 			}
 		}
 	}
-	if sym_id == nil_global_symbol_id && c.cur_bf_has_mod && node != mem.nil_node_id {
+	if sym_id == nil_global_symbol_id && node != mem.nil_node_id
+		&& c.bf_has_mod_decls_cached(ring) {
 		mut cur := node
 		for cur != mem.nil_node_id {
 			if c.sf.kind(cur) == .module_declaration {
@@ -818,7 +825,7 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 			c.res_sym_l1_put(rkey, val)
 			c.res_sym_l2_put(rkey, val)
 			if !isnil(c.store.shared_resolved_sym_cache)
-				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx || c.is_part_worker) {
+				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx) {
 				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
 			}
 		} else {
@@ -882,7 +889,7 @@ fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomI
 				return GlobalSymbolId(cached - 1)
 			}
 			if !isnil(c.store.shared_resolved_sym_cache)
-				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx || c.is_part_worker) {
+				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx) {
 				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
 					c.res_sym_l1_put(rkey, cached)
 					c.res_sym_l2_put(rkey, cached)
@@ -7454,6 +7461,7 @@ fn (mut c Checker) get_type_parameters_of_declaration_in_file(fid mem.FileId, de
 	return res
 }
 
+@[noinline]
 fn (mut c Checker) get_type_alias_type_parameters(sym_id GlobalSymbolId, fid mem.FileId, decl mem.NodeId) []mem.TypeId {
 	if sym_id != nil_global_symbol_id {
 		sym := c.env.get_symbol_compact(sym_id)
@@ -9181,11 +9189,14 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 		&& !c.is_fn_prop_atom(atom) {
 		return c.get_property_of_intersection_ex(ty, d_head, atom, this_target, depth)
 	}
-	if (ty == c.global_this_type || d_head.symbol != nil_global_symbol_id)
-		&& c.is_global_this_type(ty) {
+	if ty == c.global_this_type
+		|| (d_head.symbol != nil_global_symbol_id && d_head.kind == .object
+			&& (d_head.object_flags & of_anonymous) != 0 && c.is_global_this_type(ty)) {
 		return c.get_property_nonprim_or_global_this_slow(ty, f, atom, depth)
 	}
-	if d_head.kind == .type_reference && c.is_array_type(ty) {
+	if d_head.kind == .type_reference
+		&& (existing_rm_id == 0 || atom == c.store.atom_length)
+		&& c.is_array_type(ty) {
 		if atom == c.store.atom_length {
 			return make_simple_prop(atom, nil_global_symbol_id, c.store.number_type,
 				if c.is_readonly_array_type(ty) { prop_flag_readonly } else { u8(0) },
@@ -9208,8 +9219,15 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 		c.resolve_structured_type_members(ty)
 	}
 	if prop := c.store.find_property_in_members(rm, atom) {
-		if d_head.kind == .type_reference && d_head.scalar1 > 0 {
+		if (d_head.kind == .type_reference && d_head.scalar1 > 0)
+			|| (d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0) {
 			return prop
+		}
+		if (f & tf_intersection) == 0 && c.store.shared {
+			decl_t := if d_head.kind == .type_reference { d_head.type0 } else { ty }
+			if !c.store.has_this_type(decl_t) {
+				return prop
+			}
 		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 		return c.instantiate_this_in_prop_to(ty, eff_this, prop)
@@ -10586,7 +10604,8 @@ fn (mut c Checker) instantiate_this_in_prop_to(src_ty mem.TypeId, target_ty mem.
 		src_ty
 	}
 	if src_decl == mem.nil_type_id
-		|| (c.store.get(src_decl).object_flags & of_class_or_interface) == 0 {
+		|| (c.store.get(src_decl).object_flags & of_class_or_interface) == 0
+		|| (c.store.shared && !c.store.has_this_type(src_decl)) {
 		return prop
 	}
 	if this_tp := c.get_this_type_if_present(src_decl) {
