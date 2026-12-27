@@ -248,10 +248,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			state.initial_type, state.prop_len, state.prop_atoms[0], a1_k)
 		if hit != mem.nil_type_id {
 			c.cache_flow_ref(rkey, declared_type, hit)
-			if _unlikely_(c.flow_depth == 0 && !c.suppress_errors && c.strict_null_checks()
-				&& (c.env.get_symbol_compact(target_sym).flags & binder.sym_needs_def_assign) != 0) {
-				c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
-			}
+			c.maybe_check_ts2454(true, flow, target_sym, reference, declared_type)
 			return hit
 		}
 	}
@@ -302,10 +299,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				&& int(eff_flow) < c.flow_reach_bloom.len && c.flow_reach_opaque[eff_flow] == 0
 				&& (c.flow_reach_bloom[eff_flow] & state.bloom_bit) == 0 {
 				c.cache_flow_ref(rkey, declared_type, declared_type)
-				if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
-					&& c.strict_null_checks()) {
-					c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
-				}
+				c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
 				return declared_type
 			}
 		}
@@ -319,14 +313,11 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				state.initial_type, state.prop_len, state.prop_atoms[0], a1_k)
 			if hit != mem.nil_type_id {
 				c.cache_flow_ref(rkey, declared_type, hit)
-				if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
-					&& c.strict_null_checks()) {
-					c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
-				}
+				c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
 				return hit
 			}
 		}
-	} else if can_state_cache {
+	} else if can_state_cache && c.flow_state_entries.len < 4096 {
 		fs_hash = if raw_hash != 0 {
 			raw_hash
 		} else {
@@ -363,11 +354,17 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	}
 	c.cache_flow_ref(rkey, declared_type, eff_res)
 	// Check definite assignment (TS2454) for uninitialized non-optional variables
-	if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
-		&& c.strict_null_checks()) {
-		c.check_ts2454_at_flow(flow, target_sym, reference, declared_type)
-	}
+	c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
 	return eff_res
+}
+
+@[inline]
+fn (mut c Checker) maybe_check_ts2454(maybe_def_assign bool, flow mem.FlowId, sym_id GlobalSymbolId, reference mem.NodeId, declared_type mem.TypeId) {
+	if _unlikely_(maybe_def_assign && c.flow_depth == 0 && !c.suppress_errors
+		&& c.strict_null_checks()
+		&& (c.env.get_symbol_compact(sym_id).flags & binder.sym_needs_def_assign) != 0) {
+		c.check_ts2454_at_flow(flow, sym_id, reference, declared_type)
+	}
 }
 
 @[noinline]
@@ -1618,41 +1615,16 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			}
 		} else if !has_bloom_slot && (fl & binder.flow_assignment) != 0 && !state.is_destructured
 			&& fn_d.antecedent != mem.nil_flow_id && fn_d.node != mem.nil_node_id {
-			fk := c.sf.kind(fn_d.node)
-			lhs := if fk == .binary_expression {
-				c.sf.tree.get_node_field_row(fn_d.node, &ast.slot_left)
-			} else if fk == .variable_declaration {
-				c.sf.tree.name_of(fn_d.node)
-			} else if fk == .identifier {
-				fn_d.node
-			} else {
-				mem.nil_node_id
-			}
-			if lhs != mem.nil_node_id && c.sf.kind(lhs) == .identifier {
-				la := c.sf.tree.identifier_atom(lhs)
-				if la != mem.empty_atom_id && la != state.prop_atoms[0] {
-					flow_id = fn_d.antecedent
-					continue
-				}
+			if c.flow_assign_matches_skip(fn_d.node, state.prop_atoms[0]) {
+				flow_id = fn_d.antecedent
+				continue
 			}
 		}
 		if (fl & binder.flow_call) != 0 && (nop & 2) == 0 && fn_d.antecedent != mem.nil_flow_id
-			&& fn_d.node != mem.nil_node_id && c.sf.kind(fn_d.node) == .call_expression
-			&& c.resolved_call_sigs.count() > 0 {
-			ck0 := node_key(c.sf.file_id, fn_d.node)
-			if rsig := c.resolved_call_sigs.get(ck0) {
-				rs := c.store.get_sig(rsig)
-				if !rs.has_type_predicate()
-					&& (c.store.flags(c.get_sig_ret_type(rsig)) & tf_never) == 0 {
-					if has_bloom_slot {
-						unsafe {
-							c.flow_node_bloom[flow_id] = 0
-							c.flow_node_opaque[flow_id] = 2
-						}
-					}
-					flow_id = fn_d.antecedent
-					continue
-				}
+			&& fn_d.node != mem.nil_node_id && c.resolved_call_sigs.count() > 0 {
+			if c.should_skip_resolved_flow_call(flow_id, fn_d.node, has_bloom_slot) {
+				flow_id = fn_d.antecedent
+				continue
 			}
 		}
 		break
@@ -1669,6 +1641,16 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		return c.store.never_type
 	}
 	if (fn_flags & binder.flow_start) != 0 {
+		if fn_data.node == mem.nil_node_id || state.is_prop_chain
+			|| state.target_sym == nil_global_symbol_id {
+			return state.initial_type
+		}
+		fn_k := c.sf.kind(fn_data.node)
+		if fn_k != .arrow_function && fn_k != .function_expression
+			&& fn_k != .method_declaration && fn_k != .get_accessor
+			&& fn_k != .set_accessor {
+			return state.initial_type
+		}
 		return c.resolve_flow_start_closure(flow_id, fn_data.node, mut state)
 	}
 	if (fn_flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) == 0 {
@@ -1678,27 +1660,17 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
 		mut sub_hash := u64(0)
 		if can_sub_memo {
-			a1_s := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-			sub_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
-				state.initial_type, state.prop_len, state.prop_atoms[0], a1_s)
-			if c.flow_state_map.count() > 0 {
-				hit := c.lookup_flow_state_memo(sub_hash, flow_id, state.target_sym,
-					state.declared_type, state.initial_type, state.prop_len,
-					state.prop_atoms[0], a1_s)
-				if hit != mem.nil_type_id {
-					return hit
-				}
+			mut memo_hit := mem.nil_type_id
+			memo_hit, sub_hash = c.try_flow_state_memo(flow_id, &state)
+			if memo_hit != mem.nil_type_id {
+				return memo_hit
 			}
 		}
 		state.depth++
 		res_lin := c.get_type_at_flow_node_worker(flow_id, mut state)
 		state.depth--
-		if can_sub_memo && c.flow_depth == 1 && state.active_labels == 0
-			&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
-			&& c.flow_state_entries.len < 4096 {
-			a1_s := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-			c.store_flow_state_entry(flow_id, sub_hash, state.target_sym, state.declared_type,
-				state.initial_type, state.prop_len, state.prop_atoms[0], a1_s, res_lin)
+		if can_sub_memo {
+			c.save_flow_state_memo(flow_id, sub_hash, &state, res_lin)
 		}
 		return res_lin
 	}
@@ -1712,15 +1684,10 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
 	mut lbl_hash := u64(0)
 	if can_lbl_memo {
-		a1_l := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-		lbl_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
-			state.initial_type, state.prop_len, state.prop_atoms[0], a1_l)
-		if c.flow_state_map.count() > 0 {
-			hit := c.lookup_flow_state_memo(lbl_hash, flow_id, state.target_sym, state.declared_type,
-				state.initial_type, state.prop_len, state.prop_atoms[0], a1_l)
-			if hit != mem.nil_type_id {
-				return hit
-			}
+		mut memo_hit := mem.nil_type_id
+		memo_hit, lbl_hash = c.try_flow_state_memo(flow_id, &state)
+		if memo_hit != mem.nil_type_id {
+			return memo_hit
 		}
 	}
 	mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
@@ -1740,18 +1707,83 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	state.depth--
 	state.active_labels--
 	fvp.set(u64(flow_id), res)
-	if can_lbl_memo && c.flow_depth == 1 && state.active_labels == 0
-		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
-		&& c.flow_state_entries.len < 4096 {
-		a1_l := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-		c.store_flow_state_entry(flow_id, lbl_hash, state.target_sym, state.declared_type,
-			state.initial_type, state.prop_len, state.prop_atoms[0], a1_l, res)
+	if can_lbl_memo {
+		c.save_flow_state_memo(flow_id, lbl_hash, &state, res)
 	}
 	if hops > 2 && flow_id_in != flow_id
 		&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
 		fvp.set(u64(flow_id_in), res)
 	}
 	return res
+}
+
+@[noinline]
+fn (c &Checker) flow_assign_matches_skip(node mem.NodeId, target_atom mem.AtomId) bool {
+	fk := c.sf.kind(node)
+	lhs := if fk == .binary_expression {
+		c.sf.tree.get_node_field_row(node, &ast.slot_left)
+	} else if fk == .variable_declaration {
+		c.sf.tree.name_of(node)
+	} else if fk == .identifier {
+		node
+	} else {
+		mem.nil_node_id
+	}
+	if lhs != mem.nil_node_id && c.sf.kind(lhs) == .identifier {
+		la := c.sf.tree.identifier_atom(lhs)
+		return la != mem.empty_atom_id && la != target_atom
+	}
+	return false
+}
+
+@[noinline]
+fn (mut c Checker) should_skip_resolved_flow_call(flow_id mem.FlowId, node mem.NodeId, has_bloom_slot bool) bool {
+	if c.sf.kind(node) != .call_expression {
+		return false
+	}
+	ck0 := node_key(c.sf.file_id, node)
+	if rsig := c.resolved_call_sigs.get(ck0) {
+		rs := c.store.get_sig(rsig)
+		if !rs.has_type_predicate() && (c.store.flags(c.get_sig_ret_type(rsig)) & tf_never) == 0 {
+			if has_bloom_slot {
+				unsafe {
+					c.flow_node_bloom[flow_id] = 0
+					c.flow_node_opaque[flow_id] = 2
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+@[noinline]
+fn (mut c Checker) try_flow_state_memo(flow_id mem.FlowId, state &FlowAnalysisState) (mem.TypeId, u64) {
+	has_entries := c.flow_state_map.count() > 0
+	if !has_entries && c.flow_state_entries.len >= 4096 {
+		return mem.nil_type_id, 0
+	}
+	a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+	h := flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
+		state.initial_type, state.prop_len, state.prop_atoms[0], a1)
+	if has_entries {
+		hit := c.lookup_flow_state_memo(h, flow_id, state.target_sym, state.declared_type,
+			state.initial_type, state.prop_len, state.prop_atoms[0], a1)
+		if hit != mem.nil_type_id {
+			return hit, h
+		}
+	}
+	return mem.nil_type_id, h
+}
+
+@[noinline]
+fn (mut c Checker) save_flow_state_memo(flow_id mem.FlowId, h u64, state &FlowAnalysisState, res mem.TypeId) {
+	if c.flow_depth == 1 && state.active_labels == 0 && c.active_flow_assigns.count() == 0
+		&& c.active_flow_calls.count() == 0 && c.flow_state_entries.len < 4096 {
+		a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+		c.store_flow_state_entry(flow_id, h, state.target_sym, state.declared_type,
+			state.initial_type, state.prop_len, state.prop_atoms[0], a1, res)
+	}
 }
 
 @[noinline]
@@ -5002,10 +5034,16 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 	}
 	if (f & tf_intersection) != 0 {
 		td := c.store.get(ty)
+		tl_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 		mut any_found := false
 		for i in 0 .. td.scalar1 {
-			m := c.store.type_list_at(td.scalar0 + i)
-			if c.flow_extract_all_discriminants_into(m, depth + 1, ua_ptr) {
+			m := if !isnil(tl_ptr) {
+				mem.TypeId(unsafe { tl_ptr[i] })
+			} else {
+				c.store.type_list_at(td.scalar0 + i)
+			}
+			if (c.store.flags(m) & (tf_object | tf_intersection)) != 0
+				&& c.flow_extract_all_discriminants_into(m, depth + 1, ua_ptr) {
 				any_found = true
 			}
 		}
@@ -5092,6 +5130,30 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 	return false
 }
 
+@[inline]
+fn (c &Checker) disjoint_l1_get(key u64) u8 {
+	if isnil(c.disjoint_pair_cache) {
+		return 0
+	}
+	slot := ((key ^ (key >> 17)) * u64(11400714819323198485)) >> 53
+	ent := unsafe { &c.disjoint_pair_cache[slot] }
+	return if ent.key == key { ent.val } else { u8(0) }
+}
+
+@[noinline]
+fn (mut c Checker) disjoint_l1_put(key u64, disjoint bool) {
+	if isnil(c.disjoint_pair_cache) {
+		c.disjoint_pair_cache = mem.alloc_noscan_array[DisjointPairCacheEntry](2048)
+	}
+	slot := ((key ^ (key >> 17)) * u64(11400714819323198485)) >> 53
+	unsafe {
+		c.disjoint_pair_cache[slot] = DisjointPairCacheEntry{
+			key: key
+			val: if disjoint { u8(2) } else { u8(1) }
+		}
+	}
+}
+
 @[direct_array_access]
 fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.TypeId) bool {
 	if a == b {
@@ -5109,11 +5171,10 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 	if can_cache {
 		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
 		hi := if u32(a) < u32(b) { u32(b) } else { u32(a) }
-		pkey = (u64(1) << 62) | (u64(lo) << 31) | u64(hi)
-		if c.flow_assign_cache.count() > 0 {
-			if cached := c.flow_assign_cache.get(pkey) {
-				return cached != mem.nil_type_id
-			}
+		pkey = (u64(lo) << 31) | u64(hi)
+		cached := c.disjoint_l1_get(pkey)
+		if cached != 0 {
+			return cached == 2
 		}
 	}
 	return c.flow_objects_disjoint_by_discriminant_slow(a, b, can_cache, pkey)
@@ -5164,7 +5225,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant_slow(a mem.TypeId, b me
 	any_a := c.flow_extract_discriminants_cached(a, can_cache, unsafe { &ua_arr[0] })
 	if !any_a {
 		if can_cache {
-			c.flow_assign_cache.set(pkey, mem.nil_type_id)
+			c.disjoint_l1_put(pkey, false)
 		}
 		return false
 	}
@@ -5189,7 +5250,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant_slow(a mem.TypeId, b me
 		}
 	}
 	if can_cache {
-		c.flow_assign_cache.set(pkey, if disjoint { c.store.true_type } else { mem.nil_type_id })
+		c.disjoint_l1_put(pkey, disjoint)
 	}
 	return disjoint
 }
@@ -5221,9 +5282,10 @@ fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeI
 	if can_cache {
 		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
 		hi := if u32(a) < u32(b) { u32(b) } else { u32(a) }
-		pkey = (u64(1) << 62) | (u64(lo) << 31) | u64(hi)
-		if cached := c.flow_assign_cache.get(pkey) {
-			return cached != mem.nil_type_id
+		pkey = (u64(lo) << 31) | u64(hi)
+		cached := c.disjoint_l1_get(pkey)
+		if cached != 0 {
+			return cached == 2
 		}
 	}
 	mut res := false
@@ -5261,7 +5323,7 @@ fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeI
 		res = c.flow_objects_disjoint_by_discriminant(a, b)
 	}
 	if can_cache {
-		c.flow_assign_cache.set(pkey, if res { c.store.true_type } else { mem.nil_type_id })
+		c.disjoint_l1_put(pkey, res)
 	}
 	return res
 }
@@ -5279,8 +5341,9 @@ fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bo
 		mut pkey := u64(0)
 		if can_cache {
 			pkey = (u64(1) << 62) | (u64(u32(a)) << 31) | u64(u32(b))
-			if cached := c.flow_assign_cache.get(pkey) {
-				return cached != mem.nil_type_id
+			cached := c.disjoint_l1_get(pkey)
+			if cached != 0 {
+				return cached == 2
 			}
 		}
 		bd := c.store.get(b)
@@ -5301,7 +5364,7 @@ fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bo
 			}
 		}
 		if can_cache {
-			c.flow_assign_cache.set(pkey, if res { c.store.true_type } else { mem.nil_type_id })
+			c.disjoint_l1_put(pkey, res)
 		}
 		return res
 	}
