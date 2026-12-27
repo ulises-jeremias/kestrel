@@ -348,21 +348,8 @@ fn (s &RelationState) has_maybe_key(k u64) bool {
 	return false
 }
 
-@[inline]
-fn (mut s RelationState) push_maybe_key(k u64) {
-	if _likely_(s.maybe_set.count() == 0 && s.maybe_keys.len < s.maybe_keys.cap) {
-		n := s.maybe_keys.len
-		unsafe {
-			(&u64(s.maybe_keys.data))[n] = k
-			s.maybe_keys.len = n + 1
-		}
-		if n + 1 > 48 {
-			for i in 0 .. n + 1 {
-				s.maybe_set.set(unsafe { (&u64(s.maybe_keys.data))[i] }, 1)
-			}
-		}
-		return
-	}
+@[noinline]
+fn (mut s RelationState) push_maybe_key_slow(k u64) {
 	s.maybe_keys << k
 	if s.maybe_set.count() > 0 {
 		s.maybe_set.set(k, 1)
@@ -371,6 +358,25 @@ fn (mut s RelationState) push_maybe_key(k u64) {
 			s.maybe_set.set(mk, 1)
 		}
 	}
+}
+
+@[noinline]
+fn (mut s RelationState) push_stacks_slow(source mem.TypeId, target mem.TypeId) {
+	s.source_stack << source
+	s.target_stack << target
+}
+
+@[inline]
+fn (mut s RelationState) push_maybe_key(k u64) {
+	if _likely_(s.maybe_set.count() == 0 && s.maybe_keys.len < 48 && s.maybe_keys.len < s.maybe_keys.cap) {
+		n := s.maybe_keys.len
+		unsafe {
+			(&u64(s.maybe_keys.data))[n] = k
+			s.maybe_keys.len = n + 1
+		}
+		return
+	}
+	s.push_maybe_key_slow(k)
 }
 
 fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId) {
@@ -606,27 +612,51 @@ fn (c &Checker) recursion_identity_cached(st_ty mem.TypeId) u64 {
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut identities []u64, max_depth int) bool {
-	if stack.len < max_depth || ty == mem.nil_type_id {
+fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack &[]mem.TypeId, mut identities []u64) bool {
+	if stack.len < 5 || ty == mem.nil_type_id {
 		return false
 	}
-	target := c.recursion_identity_target(ty)
-	if target == mem.nil_type_id {
-		return false
-	}
-	d := c.store.types.get_unchecked(u32(target))
-	if (d.flags & tf_intersection) != 0 {
-		for i in 0 .. d.scalar1 {
-			if c.is_deeply_nested_type(c.store.type_list_at(d.scalar0 + i), stack, mut identities,
-				max_depth) {
-				return true
-			}
+	d0 := c.store.types.get_unchecked(u32(ty))
+	mut identity := u64(0)
+	if (d0.flags & (tf_indexed_access | tf_intersection)) == 0
+		&& (d0.object_flags & of_mapped) == 0 {
+		identity = recursion_identity_from_data(d0)
+	} else {
+		target := c.recursion_identity_target(ty)
+		if target == mem.nil_type_id {
+			return false
 		}
-		return false
+		d := c.store.types.get_unchecked(u32(target))
+		if (d.flags & tf_intersection) != 0 {
+			for i in 0 .. d.scalar1 {
+				if c.is_deeply_nested_type(c.store.type_list_at(d.scalar0 + i), stack,
+					mut identities) {
+					return true
+				}
+			}
+			return false
+		}
+		identity = recursion_identity_from_data(d)
 	}
-	identity := c.recursion_identity_from_target(target)
 	if identity == 0 {
 		return false
+	}
+	id_bloom_bit := u64(1) << (u32(fast_mix64(identity)) % 63)
+	if stack.len == 5 && identities.len == 0 {
+		st0 := stack[0]
+		sid0 := c.recursion_identity_cached(st0)
+		m0 := if sid0 == 1 {
+			false
+		} else if sid0 == 2 {
+			c.has_matching_recursion_identity(st0, identity)
+		} else if (sid0 >> 63) != 0 {
+			(sid0 & id_bloom_bit) != 0 && c.has_matching_recursion_identity(st0, identity)
+		} else {
+			sid0 == identity
+		}
+		if !m0 {
+			return false
+		}
 	}
 	if identities.len < stack.len {
 		old_len := identities.len
@@ -635,27 +665,25 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut ide
 		}
 		unsafe {
 			id_ptr := &u64(identities.data)
-			if stack.len == old_len + 1 {
-				id_ptr[old_len] = 0
-			} else {
-				for j in old_len .. stack.len {
-					id_ptr[j] = 0
-				}
+			for j in old_len .. stack.len {
+				id_ptr[j] = 0
 			}
 			identities.len = stack.len
 		}
 	}
-	id_bloom_bit := u64(1) << (u32(fast_mix64(identity)) % 63)
 	mut count := 0
 	mut last_id := u32(0)
-	for i, st_ty in stack {
-		if count + (stack.len - i) < max_depth {
+	for i in 0 .. stack.len {
+		if count + (stack.len - i) < 5 {
 			return false
 		}
-		mut sid := identities[i]
+		st_ty := unsafe { (&mem.TypeId(stack.data))[i] }
+		mut sid := unsafe { (&u64(identities.data))[i] }
 		if sid == 0 {
 			sid = c.recursion_identity_cached(st_ty)
-			identities[i] = sid
+			unsafe {
+				(&u64(identities.data))[i] = sid
+			}
 		}
 		matched := if sid == 1 {
 			false
@@ -669,7 +697,7 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut ide
 		if matched {
 			if u32(st_ty) >= last_id {
 				count++
-				if count >= max_depth {
+				if count >= 5 {
 					return true
 				}
 			}
@@ -1078,6 +1106,13 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 }
 
 @[noinline]
+fn (c &Checker) any_resolving_rel_member_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData) bool {
+	return c.resolving_members.contains(u64(source)) || c.resolving_members.contains(u64(target))
+		|| (sd.kind == .type_reference && c.resolving_members.contains(u64(sd.type0)))
+		|| (td.kind == .type_reference && c.resolving_members.contains(u64(td.type0)))
+}
+
+@[noinline]
 fn (mut c Checker) relate_target_never_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, mut state RelationState) Ternary {
 	if state.kind == .comparable {
 		return .true_
@@ -1156,23 +1191,20 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			state.target_stack.len = td_len + 1
 		}
 	} else {
-		state.source_stack << source
-		state.target_stack << target
+		state.push_stacks_slow(source, target)
 	}
 	if (state.expanding_flags & ef_source) == 0 && state.source_stack.len >= 5
 		&& ((sd.flags & (tf_type_parameter | tf_conditional | tf_indexed_access | tf_intersection)) != 0
 			|| ((sd.flags & tf_object) != 0 && ((sd.object_flags & of_anonymous) == 0
 				|| (sd.object_flags & (of_tuple | of_reference | of_mapped)) != 0)))
-		&& c.is_deeply_nested_type(source, state.source_stack, mut state.source_identities,
-			5) {
+		&& c.is_deeply_nested_type(source, &state.source_stack, mut state.source_identities) {
 		state.expanding_flags |= ef_source
 	}
 	if (state.expanding_flags & ef_target) == 0 && state.target_stack.len >= 5
 		&& ((td.flags & (tf_type_parameter | tf_conditional | tf_indexed_access | tf_intersection)) != 0
 			|| ((td.flags & tf_object) != 0 && ((td.object_flags & of_anonymous) == 0
 				|| (td.object_flags & (of_tuple | of_reference | of_mapped)) != 0)))
-		&& c.is_deeply_nested_type(target, state.target_stack, mut state.target_identities,
-			5) {
+		&& c.is_deeply_nested_type(target, &state.target_stack, mut state.target_identities) {
 		state.expanding_flags |= ef_target
 	}
 
@@ -1196,13 +1228,19 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			}
 		}
 	} else {
-		state.source_stack.pop()
-		state.target_stack.pop()
-		if state.source_identities.len > state.source_stack.len {
-			state.source_identities.trim(state.source_stack.len)
-		}
-		if state.target_identities.len > state.target_stack.len {
-			state.target_identities.trim(state.target_stack.len)
+		unsafe {
+			if state.source_stack.len > 0 {
+				state.source_stack.len--
+			}
+			if state.target_stack.len > 0 {
+				state.target_stack.len--
+			}
+			if state.source_identities.len > state.source_stack.len {
+				state.source_identities.len = state.source_stack.len
+			}
+			if state.target_identities.len > state.target_stack.len {
+				state.target_identities.len = state.target_stack.len
+			}
 		}
 	}
 	state.depth--
@@ -1213,10 +1251,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			&& state.override_count == 0 && c.rel_write_count < max_relation_cache_entries
 			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
 			not_resolving := c.resolving_members.count() == 0
-				|| (!c.resolving_members.contains(u64(source))
-					&& !c.resolving_members.contains(u64(target))
-					&& (sd.kind != .type_reference || !c.resolving_members.contains(u64(sd.type0)))
-					&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0))))
+				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
 				if _likely_(state.maybe_set.count() == 0 && state.maybe_keys.len == maybe_start + 1) {
 					if (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
@@ -1256,10 +1291,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			&& c.rel_write_count < max_relation_cache_entries && c.rules.cycle_seq == cyc0
 			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
 			not_resolving := c.resolving_members.count() == 0
-				|| (!c.resolving_members.contains(u64(source))
-					&& !c.resolving_members.contains(u64(target))
-					&& (sd.kind != .type_reference || !c.resolving_members.contains(u64(sd.type0)))
-					&& (td.kind != .type_reference || !c.resolving_members.contains(u64(td.type0))))
+				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
 				c.relations[cache_idx].set(source, target, .false_)
 				c.rel_write_count++
@@ -5310,10 +5342,12 @@ fn (mut c Checker) get_single_call_signature(ty mem.TypeId) mem.SignatureId {
 	return mem.nil_signature_id
 }
 
+@[noinline]
 fn (mut c Checker) relate_signatures(source_id mem.SignatureId, target_id mem.SignatureId, mut state RelationState) Ternary {
 	return c.relate_signatures_ex(source_id, target_id, mut state, sig_mode_none)
 }
 
+@[noinline]
 fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem.SignatureId, mut state RelationState, sig_mode u8) Ternary {
 	if source_id == target_id {
 		return .true_
