@@ -32,15 +32,15 @@ fn test_wave45_diag_ascii_empty_text_formatting_and_cli_chunked_output() {
 	assert with_txt == without_txt
 	assert without_txt.starts_with('src/a.ts(2,7): error TS2322:')
 
-	// 2. Verify cli.run_with_io chunked (>32KB) diagnostic buffering + --pretty false parity
+	// 2. Verify cli.run_with_io chunked (>64KB) diagnostic buffering + --pretty false parity
 	tmp := os.join_path(os.temp_dir(), 'kestrel_w45_cli_${os.getpid()}')
 	os.rmdir_all(tmp) or {}
 	os.mkdir_all(tmp) or { panic(err) }
 	defer {
 		os.rmdir_all(tmp) or {}
 	}
-	mut lines := []string{cap: 500}
-	for i in 0 .. 450 {
+	mut lines := []string{cap: 950}
+	for i in 0 .. 900 {
 		lines << 'const v${i}: number = "bad_${i}";'
 	}
 	ts_file := os.join_path(tmp, 'many.ts')
@@ -60,10 +60,10 @@ fn test_wave45_diag_ascii_empty_text_formatting_and_cli_chunked_output() {
 		})
 	assert rc == 2
 	joined := chunks.join('')
-	assert joined.len > 32768
+	assert joined.len > 65536
 	assert chunks.len >= 2
 	assert joined.contains('many.ts(1,7): error TS2322:')
-	assert joined.contains('many.ts(450,7): error TS2322:')
+	assert joined.contains('many.ts(900,7): error TS2322:')
 }
 
 fn test_wave45_jemalloc_decay_atom_lockfree_and_flatmap_inline_init() {
