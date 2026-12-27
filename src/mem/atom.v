@@ -739,6 +739,7 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, ptr &u8, len int, hash 
 	return empty_atom_id
 }
 
+@[noinline]
 fn (mut s AtomShard) rehash() {
 	mut c := s.cold
 	old_tbl := c.slot_tables[c.slot_gen]
@@ -767,6 +768,49 @@ fn (mut s AtomShard) rehash() {
 	c.slot_gen = next_gen
 	// Release-publish new slot table only after all existing entries are populated.
 	atomic_store_rel_u64(&s.cur_slot_table, u64(voidptr(new_tbl)))
+}
+
+@[inline; noescape: 'dst, ptr'; nonnull: 'dst, ptr']
+fn copy_atom_bytes(dst &u8, ptr &u8, len int) {
+	if _likely_(len <= 32) {
+		if len >= 16 {
+			unsafe {
+				C.memcpy(dst, ptr, 16)
+				C.memcpy(dst + len - 16, ptr + len - 16, 16)
+			}
+			return
+		}
+		if len >= 8 {
+			unsafe {
+				C.memcpy(dst, ptr, 8)
+				C.memcpy(dst + len - 8, ptr + len - 8, 8)
+			}
+			return
+		}
+		if len >= 4 {
+			unsafe {
+				C.memcpy(dst, ptr, 4)
+				C.memcpy(dst + len - 4, ptr + len - 4, 4)
+			}
+			return
+		}
+		unsafe {
+			if len == 3 {
+				dst[0] = ptr[0]
+				dst[1] = ptr[1]
+				dst[2] = ptr[2]
+			} else if len == 2 {
+				dst[0] = ptr[0]
+				dst[1] = ptr[1]
+			} else if len == 1 {
+				dst[0] = ptr[0]
+			}
+		}
+		return
+	}
+	unsafe {
+		C.memcpy(dst, ptr, len)
+	}
 }
 
 @[noescape: 'ptr'; nonnull: 'ptr']
@@ -803,8 +847,8 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 	chunk_idx := u32(c.chunk_count - 1)
 	offset := u32(c.chunk_used)
 	dst := unsafe { c.chunks[chunk_idx] + offset }
+	copy_atom_bytes(dst, ptr, len)
 	unsafe {
-		C.memcpy(dst, ptr, len)
 		dst[len] = 0
 	}
 	c.chunk_used += need

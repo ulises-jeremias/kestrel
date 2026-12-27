@@ -193,6 +193,7 @@ pub mut:
 	seen_parse_error                bool
 	has_parse_diags                 bool
 	seen_common_js_module_indicator bool
+	skip_cjs_indicator              bool
 	has_module_cache                bool
 	file_is_strict                  bool
 	in_js_file                      bool
@@ -345,10 +346,10 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		*sf_slot = sf
 	}
 	out.atoms = unsafe { eff_atoms }
-	out.symbols = new_symbol_slab(est_syms)
-	out.symbol_tables = new_symbol_table_pool_ex(est_tables, est_ak, use_small_tables)
+	init_symbol_slab_into(mut out.symbols, est_syms)
+	init_symbol_table_pool_ex_into(mut out.symbol_tables, est_tables, est_ak, use_small_tables)
 	out.use_unmanaged_maps = use_small_tables
-	out.flows = new_flow_pool(est_flows)
+	init_flow_pool_into(mut out.flows, est_flows)
 	out.bind_diagnostics = unsafe { empty_diagnostics }
 	out.ambient_modules = unsafe { empty_ambient_modules }
 	out.pattern_ambient_modules = unsafe { empty_pattern_modules }
@@ -376,6 +377,8 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		file_is_strict:              file_strict
 		in_js_file:                  sf.is_js()
 		skip_flow:                   skip_flow
+		skip_cjs_indicator:          sf.external_module_indicator != mem.nil_node_id
+			&& sf.external_module_indicator != sf.root
 		has_parse_diags:             sf.parse_diagnostics.len != 0
 		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
@@ -614,6 +617,7 @@ fn (mut b Binder) new_symbol(flags SymbolFlags, name_atom mem.AtomId) mem.Symbol
 	return b.bound.symbols.alloc(flags, name_atom)
 }
 
+@[noinline]
 fn (mut b Binder) new_symbol_str(flags SymbolFlags, name string) mem.SymbolId {
 	atom := b.intern(name)
 	return b.bound.symbols.alloc(flags, atom)
@@ -955,6 +959,7 @@ fn (mut b Binder) get_declaration_name_atom_slow(node mem.NodeId) mem.AtomId {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) get_declaration_name(node mem.NodeId) string {
 	k := b.sf.kind(node)
 	if k == .export_assignment {
@@ -1544,7 +1549,7 @@ fn (mut b Binder) bind_token_rare(child mem.NodeId, ck ast.SyntaxKind, fl ast.No
 			b.seen_this_keyword = true
 		}
 		if !b.skip_flow && b.current_flow != mem.nil_flow_id {
-			b.bound.set_flow(child, b.current_flow)
+			b.bound.set_flow_nonzero(child, b.current_flow)
 		}
 	} else if ck == .private_identifier {
 		b.check_private_identifier(child)
@@ -1564,7 +1569,7 @@ fn (mut b Binder) bind_token_with_flags(tok mem.NodeId, fl ast.NodeFlags) {
 			b.bind_jsdoc_for_node(tok)
 		}
 		if !b.skip_flow && !b.suppress_ident_flow && b.current_flow != mem.nil_flow_id {
-			b.bound.set_flow(tok, b.current_flow)
+			b.bound.set_flow_nonzero(tok, b.current_flow)
 		}
 		if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
 			&& b.sf.parse_diagnostics.len == 0 {
@@ -1654,7 +1659,7 @@ fn (mut b Binder) bind_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags
 	}
 	if k == .identifier {
 		if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
-			b.bound.set_flow(node, b.current_flow)
+			b.bound.set_flow_nonzero(node, b.current_flow)
 		}
 		if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
 			&& _likely_(b.sf.parse_diagnostics.len == 0) {
@@ -1665,7 +1670,7 @@ fn (mut b Binder) bind_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags
 			b.seen_this_keyword = true
 		}
 		if !b.skip_flow && b.current_flow != mem.nil_flow_id {
-			b.bound.set_flow(node, b.current_flow)
+			b.bound.set_flow_nonzero(node, b.current_flow)
 		}
 	} else if _unlikely_(k == .private_identifier) {
 		b.check_private_identifier(node)
@@ -1721,12 +1726,12 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 	match k {
 		.qualified_name {
 			if b.current_flow != mem.nil_flow_id && is_part_of_type_query(b.sf, node) {
-				b.bound.set_flow(node, b.current_flow)
+				b.bound.set_flow_nonzero(node, b.current_flow)
 			}
 		}
 		.meta_property {
 			if b.current_flow != mem.nil_flow_id {
-				b.bound.set_flow(node, b.current_flow)
+				b.bound.set_flow_nonzero(node, b.current_flow)
 			}
 		}
 		.private_identifier {
@@ -1734,7 +1739,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 		}
 		.property_access_expression, .element_access_expression {
 			if b.current_flow != mem.nil_flow_id && b.is_narrowable_reference(node) {
-				b.bound.set_flow(node, b.current_flow)
+				b.bound.set_flow_nonzero(node, b.current_flow)
 			}
 		}
 		.binary_expression {
@@ -1767,7 +1772,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 		}
 		.binding_element {
 			if b.current_flow != mem.nil_flow_id {
-				b.bound.set_flow(node, b.current_flow)
+				b.bound.set_flow_nonzero(node, b.current_flow)
 			}
 			b.bind_variable_declaration_or_binding_element(node)
 		}
@@ -2271,7 +2276,7 @@ fn (b &Binder) has_export_declarations(node mem.NodeId) bool {
 fn (mut b Binder) bind_function_expression(node mem.NodeId) {
 	b.note_async_function(node)
 	if b.current_flow != mem.nil_flow_id {
-		b.bound.set_flow(node, b.current_flow)
+		b.bound.set_flow_nonzero(node, b.current_flow)
 	}
 	mut binding_atom := b.cached.fn_sym
 	if b.sf.kind(node) == .function_expression {
@@ -2289,8 +2294,8 @@ fn (mut b Binder) bind_function_expression(node mem.NodeId) {
 }
 
 fn (mut b Binder) bind_call_expression(node mem.NodeId) {
-	if !b.seen_common_js_module_indicator && is_require_call_atom(b.sf, node, false,
-		b.cached.require_kw) {
+	if !b.skip_cjs_indicator && !b.seen_common_js_module_indicator
+		&& is_require_call_atom(b.sf, node, false, b.cached.require_kw) {
 		b.set_common_js_module_indicator(node)
 	}
 }
@@ -2310,6 +2315,7 @@ fn (mut b Binder) set_common_js_module_indicator(node mem.NodeId) bool {
 	return true
 }
 
+@[noinline]
 fn (mut b Binder) bind_class_like_declaration(node mem.NodeId) {
 	if (b.sf.tree.flags(node) & ast.nf_ambient) == 0 {
 		b.check_strict_mode_eval_or_arguments(node, fast_name_of(b.sf, node))
@@ -2349,7 +2355,7 @@ fn (mut b Binder) bind_property_or_method_or_accessor(node mem.NodeId, symbol_fl
 	b.note_async_function(node)
 	if b.current_flow != mem.nil_flow_id
 		&& is_object_literal_or_class_expression_method_or_accessor(b.sf, node) {
-		b.bound.set_flow(node, b.current_flow)
+		b.bound.set_flow_nonzero(node, b.current_flow)
 	}
 	if has_dynamic_name(b.sf, node) {
 		if b.cached.computed == mem.empty_atom_id {
@@ -2361,6 +2367,7 @@ fn (mut b Binder) bind_property_or_method_or_accessor(node mem.NodeId, symbol_fl
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_function_or_constructor_type(node mem.NodeId) {
 	name_atom := b.get_declaration_name_atom(node)
 	sym := b.new_symbol(sym_signature, name_atom)
@@ -2682,43 +2689,53 @@ fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) 
 	}
 }
 
+@[noinline]
+fn (mut b Binder) bind_parameter_binding_pattern(node mem.NodeId, parent mem.NodeId) {
+	params := b.sf.tree.list_slice(fast_params_of(b.sf, parent))
+	mut idx := -1
+	for i, p in params {
+		if p == node {
+			idx = i
+			break
+		}
+	}
+	pname := match idx {
+		0 { '__0' }
+		1 { '__1' }
+		2 { '__2' }
+		3 { '__3' }
+		4 { '__4' }
+		5 { '__5' }
+		6 { '__6' }
+		7 { '__7' }
+		else { '__${idx}' }
+	}
+	b.bind_anonymous_declaration(node, sym_function_scoped_variable, pname)
+}
+
+@[noinline]
+fn (mut b Binder) bind_parameter_property(node mem.NodeId, parent mem.NodeId) {
+	class_decl := b.sf.tree.parent(parent)
+	class_sym := b.bound.symbol_of(class_decl)
+	qtok := fast_q_token_of(b.sf, node)
+	flags := sym_property | if qtok != mem.nil_node_id { sym_optional } else { sym_none }
+	members := b.get_members(class_sym, 4)
+	b.declare_symbol(members, class_sym, node, flags, sym_property_excludes)
+}
+
 fn (mut b Binder) bind_parameter(node mem.NodeId) {
 	name := fast_name_of(b.sf, node)
 	parent := b.sf.tree.parent(node)
 	if (b.sf.tree.flags(node) & ast.nf_ambient) == 0 {
 		b.check_strict_mode_eval_or_arguments(node, name)
 	}
-	if name != mem.nil_node_id && is_binding_pattern(b.sf, name) {
-		params := b.sf.tree.list_slice(fast_params_of(b.sf, parent))
-		mut idx := -1
-		for i, p in params {
-			if p == node {
-				idx = i
-				break
-			}
-		}
-		pname := match idx {
-			0 { '__0' }
-			1 { '__1' }
-			2 { '__2' }
-			3 { '__3' }
-			4 { '__4' }
-			5 { '__5' }
-			6 { '__6' }
-			7 { '__7' }
-			else { '__${idx}' }
-		}
-		b.bind_anonymous_declaration(node, sym_function_scoped_variable, pname)
+	if _unlikely_(name != mem.nil_node_id && is_binding_pattern(b.sf, name)) {
+		b.bind_parameter_binding_pattern(node, parent)
 	} else {
 		b.declare_symbol_and_add_to_symbol_table(node, sym_function_scoped_variable, sym_parameter_excludes)
 	}
-	if parent != mem.nil_node_id && is_parameter_property_declaration(b.sf, node, parent) {
-		class_decl := b.sf.tree.parent(parent)
-		class_sym := b.bound.symbol_of(class_decl)
-		qtok := fast_q_token_of(b.sf, node)
-		flags := sym_property | if qtok != mem.nil_node_id { sym_optional } else { sym_none }
-		members := b.get_members(class_sym, 4)
-		b.declare_symbol(members, class_sym, node, flags, sym_property_excludes)
+	if _unlikely_(parent != mem.nil_node_id && is_parameter_property_declaration(b.sf, node, parent)) {
+		b.bind_parameter_property(node, parent)
 	}
 }
 
@@ -2741,6 +2758,7 @@ fn (mut b Binder) get_infer_type_container(node mem.NodeId) mem.NodeId {
 	return mem.nil_node_id
 }
 
+@[noinline]
 fn (mut b Binder) bind_anonymous_declaration(node mem.NodeId, symbol_flags SymbolFlags, name string) mem.SymbolId {
 	sym := b.new_symbol_str(symbol_flags, name)
 	if (symbol_flags & (sym_enum_member | sym_class_member)) != 0 {
@@ -3308,7 +3326,7 @@ fn (mut b Binder) bind_children_with_kind_cls(node mem.NodeId, k ast.SyntaxKind,
 		&& u16(k) <= u16(ast.kind_last_statement)
 		&& (bind_kind_flags[int(k)] & bkf_skip_stmt_flow) == 0 {
 		if b.current_flow != mem.nil_flow_id {
-			b.bound.set_flow(node, b.current_flow)
+			b.bound.set_flow_nonzero(node, b.current_flow)
 		}
 	}
 
