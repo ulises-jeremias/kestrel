@@ -257,14 +257,43 @@ struct IncomingImportRef {
 	imp_len  i32
 }
 
+const wmr_flag_resolved = u8(1)
+const wmr_flag_external = u8(2)
+const wmr_flag_check_diag = u8(4)
+const wmr_flag_is_js = u8(8)
+const wmr_flag_is_js_nm = u8(16)
+
 struct WorkerModResCacheEntry {
-	resolved       tsmod.ResolvedModule
 	target_abs     string
 	target_canon   string
 	package_id_key string
-	check_res_diag bool
-	is_js          bool
-	is_js_from_nm  bool
+	diag_idx       i32 = -1
+	flags          u8
+}
+
+@[inline]
+fn (e &WorkerModResCacheEntry) is_resolved() bool {
+	return (e.flags & wmr_flag_resolved) != 0
+}
+
+@[inline]
+fn (e &WorkerModResCacheEntry) is_external() bool {
+	return (e.flags & wmr_flag_external) != 0
+}
+
+@[inline]
+fn (e &WorkerModResCacheEntry) check_res_diag() bool {
+	return (e.flags & wmr_flag_check_diag) != 0
+}
+
+@[inline]
+fn (e &WorkerModResCacheEntry) is_js() bool {
+	return (e.flags & wmr_flag_is_js) != 0
+}
+
+@[inline]
+fn (e &WorkerModResCacheEntry) is_js_from_nm() bool {
+	return (e.flags & wmr_flag_is_js_nm) != 0
 }
 
 struct WorkerModResSlot {
@@ -282,12 +311,13 @@ mut:
 // without building `'${dir}\x00${spec}\x00${mode}'` V strings on cache hits.
 struct WorkerModResCache {
 mut:
-	slots     []WorkerModResSlot
-	key_arena []u8
-	entries   []WorkerModResCacheEntry
-	mask      u32
-	len       int
-	grow      int
+	slots         []WorkerModResSlot
+	key_arena     []u8
+	entries       []WorkerModResCacheEntry
+	diag_resolved []tsmod.ResolvedModule
+	mask          u32
+	len           int
+	grow          int
 }
 
 @[ignore_overflow; inline; noalloc]
@@ -516,11 +546,18 @@ fn (mut c WorkerModResCache) free() {
 	c.grow = 0
 	$if !gcboehm ? {
 		mem.free_unmanaged_array(mut c.entries)
+		if c.diag_resolved.cap > 0 {
+			unsafe {
+				c.diag_resolved.free()
+			}
+		}
 	} $else {
 		unsafe {
 			c.entries.free()
+			c.diag_resolved.free()
 		}
 	}
+	c.diag_resolved = []tsmod.ResolvedModule{}
 }
 
 struct PendingImportLink {
@@ -1010,7 +1047,7 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 	mut worker_nc := scanner.acquire_name_cache(atoms)
 	mut klib_scratch := []u8{cap: 65536}
 	mut dyn_remap_buf := []mem.AtomId{}
-	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(131073)) }
+	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(262145)) }
 	for queue.len > 0 {
 		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 			prog.cancelled = true
@@ -1022,7 +1059,7 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 		mut r := parsed_pool.slot_ptr(p_idx)
 		process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
 			opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut worker_nc,
-			mut klib_scratch, mut dyn_remap_buf, read_scratch, 131072, lib_dir, case_sensitive,
+			mut klib_scratch, mut dyn_remap_buf, read_scratch, 262144, lib_dir, case_sensitive,
 			allow_js, is_inc, explain, is_os_fs, drop_no_check_slabs, timing_mode, prog.cancel, mut r)
 		if r.ok {
 			for mut rr in r.next_refs {
@@ -1982,7 +2019,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	mut worker_nc := scanner.acquire_name_cache(p.atoms)
 	mut klib_scratch := []u8{cap: 65536}
 	mut dyn_remap_buf := mem.make_unmanaged_array_raw[mem.AtomId](512, 0)
-	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(131073)) }
+	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(262145)) }
 	defer {
 		local_seen.clear()
 		scanner.release_name_cache(mut worker_nc, p.atoms)
@@ -2127,7 +2164,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			mut r := slot_ptrs[i]
 			process_single_file_job(p.fsys, p.atoms, p.opts, p.target, p.lib_cache,
 				p.file_cache, p.resolver, p.res_mode_cache, mut local_res, mut worker_nc,
-				mut klib_scratch, mut dyn_remap_buf, read_scratch, 131072, p.lib_dir,
+				mut klib_scratch, mut dyn_remap_buf, read_scratch, 262144, p.lib_dir,
 				p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files, p.is_os_fs,
 				p.drop_no_check, p.timing_mode, p.cancel, mut r)
 			if r.ok {
@@ -2544,20 +2581,32 @@ fn resolve_and_cache_import_miss(eff_res &tsmod.ModuleResolver, mut local_res Wo
 			&& !(resolve_json && fs.has_json_file_extension(t_abs))
 		is_js_from_nm := resolved_m.is_external_library_import && is_js
 			&& t_abs.contains('/node_modules/')
+		mut flags := wmr_flag_resolved
+		mut d_idx := i32(-1)
+		if resolved_m.is_external_library_import {
+			flags |= wmr_flag_external
+		}
+		if check_diag {
+			flags |= wmr_flag_check_diag
+			d_idx = i32(local_res.diag_resolved.len)
+			local_res.diag_resolved << resolved_m
+		}
+		if is_js {
+			flags |= wmr_flag_is_js
+		}
+		if is_js_from_nm {
+			flags |= wmr_flag_is_js_nm
+		}
 		new_entry := WorkerModResCacheEntry{
-			resolved:       resolved_m
 			target_abs:     t_abs
 			target_canon:   t_canon
 			package_id_key: pkg_k
-			check_res_diag: check_diag
-			is_js:          is_js
-			is_js_from_nm:  is_js_from_nm
+			diag_idx:       d_idx
+			flags:          flags
 		}
 		return local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h, &new_entry)
 	}
-	new_entry := WorkerModResCacheEntry{
-		resolved: resolved_m
-	}
+	new_entry := WorkerModResCacheEntry{}
 	return local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h, &new_entry)
 }
 
@@ -2987,20 +3036,23 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				mod_spec, imp_mode, res_h, case_sensitive)
 		}
 		cached_entry := unsafe { &local_res.entries[e_idx] }
-		if cached_entry.resolved.is_resolved() {
-			if _unlikely_(cached_entry.check_res_diag) {
-				if emit_cached_import_res_diag(sf, spec_node, opts, &cached_entry.resolved,
-					mod_spec, cached_entry.target_abs, mut res) {
-					continue
+		if cached_entry.is_resolved() {
+			if _unlikely_(cached_entry.check_res_diag()) {
+				d_idx := int(cached_entry.diag_idx)
+				if d_idx >= 0 && d_idx < local_res.diag_resolved.len {
+					if emit_cached_import_res_diag(sf, spec_node, opts, &local_res.diag_resolved[d_idx],
+						mod_spec, cached_entry.target_abs, mut res) {
+						continue
+					}
 				}
 			}
-			next_depth := if cached_entry.resolved.is_external_library_import {
+			next_depth := if cached_entry.is_external() {
 				job.depth + 1
 			} else {
 				job.depth
 			}
-			if _unlikely_((cached_entry.is_js_from_nm && next_depth > max_depth)
-				|| (cached_entry.is_js && !allow_js)) {
+			if _unlikely_((cached_entry.is_js_from_nm() && next_depth > max_depth)
+				|| (cached_entry.is_js() && !allow_js)) {
 				if is_side_effect_import_spec(sf, imp_node) {
 					emit_side_effect_elided(sf, spec_node, mut res)
 				}
@@ -3612,6 +3664,17 @@ fn materialize_borrowed_text(mut sf ast.SourceFileData, mut bf binder.BoundFile)
 	}
 }
 
+@[inline]
+fn has_top_level_module_decl(sf &ast.SourceFileData) bool {
+	stmts := sf.statement_nodes()
+	for st in stmts {
+		if sf.kind(st) == .module_declaration {
+			return true
+		}
+	}
+	return false
+}
+
 @[noinline]
 fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool, used_fallback bool, drop_no_check bool, borrowed_text bool, compute_hash bool, has_file_cache bool, mut sf_ptr ast.SourceFileData, mut bf_ptr binder.BoundFile, mut res ParsedFileJobResult) {
 	if !has_file_cache && sf_ptr.jsdoc_cache.len > 0 {
@@ -3647,6 +3710,11 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 				&& res.missing_refs.len == 0 {
 				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
 			}
+		} else if !is_lib && !opts.pretty.is_true() && sf_ptr.comment_directives.len == 0
+			&& !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
+			&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
+			&& sf_ptr.ambient_module_names.len == 0 && !has_top_level_module_decl(sf_ptr) {
+			release_text_safely(mut sf_ptr, mut bf_ptr, false, can_free_buf)
 		}
 	}
 	if borrowed_text && sf_ptr.text.len > 0 {
@@ -3718,8 +3786,7 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	mut os_status := u8(0)
 	if is_os_fs {
 		can_borrow := !job.is_lib && !compute_hash && isnil(file_cache) && (drop_no_check
-			|| (opts.no_emit.is_true() && !opts.pretty.is_true()
-				&& fs.is_declaration_file_name(job.file_name) && opts.skip_lib_check.is_true()))
+			|| (opts.no_emit.is_true() && !opts.pretty.is_true()))
 		os_status, text, borrowed_text = read_os_source_fast_buf_ex(job.file_name, read_scratch,
 			read_scratch_cap, can_borrow)
 	}
