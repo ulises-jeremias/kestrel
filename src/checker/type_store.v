@@ -316,6 +316,49 @@ fn (mut s FlatSlab[T]) ensure_committed_sync(need_items u64) {
 }
 
 @[direct_array_access; noinline]
+fn (mut s FlatSlab[T]) alloc_slot_batched_slow(lane_id u32) u32 {
+	mut l := unsafe { &s.lanes[lane_id] }
+	batch := s.lane_batch
+	start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(batch)))
+	need := u64(start) + u64(batch)
+	if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
+		s.ensure_committed_sync(need)
+	}
+	l.cur = start + 1
+	l.end = start + batch
+	return start
+}
+
+@[direct_array_access; inline]
+pub fn (mut s FlatSlab[T]) alloc_slot_id() u32 {
+	if s.shared {
+		if !isnil(s.lanes) {
+			lane_id := checker_slab_lane_id()
+			if _likely_(lane_id < max_slab_tls_lanes) {
+				mut l := unsafe { &s.lanes[lane_id] }
+				id := l.cur
+				if _likely_(id < l.end) {
+					l.cur = id + 1
+					return id
+				}
+				return s.alloc_slot_batched_slow(lane_id)
+			}
+		}
+		id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
+		if _unlikely_(u64(id) >= mem.atomic_load_acq_u64(&s.committed_items)) {
+			s.ensure_committed_sync(u64(id) + 1)
+		}
+		return id
+	}
+	id := u32(s.len)
+	if _unlikely_(u64(id) >= s.committed_items) {
+		s.ensure_committed_sync(u64(id) + 1)
+	}
+	s.len = u64(id + 1)
+	return id
+}
+
+@[direct_array_access; noinline]
 fn (mut s FlatSlab[T]) alloc_one_batched_slow(lane_id u32, val T) u32 {
 	mut l := unsafe { &s.lanes[lane_id] }
 	batch := s.lane_batch
@@ -979,7 +1022,7 @@ fn fast_mix64(x u64) u64 {
 	return h
 }
 
-// Fixed-capacity lock-free write-once 4-probe atomic pair cache with optional 1-bucket buddy spill.
+// Fixed-capacity lock-free write-once 4-probe interleaved atomic pair cache with optional 1-bucket spill.
 // Never grows, never locks, never tears reads, and is freed in O(1).
 @[nocopy]
 pub struct FastSharedPairCache {
@@ -3349,23 +3392,24 @@ fn (mut st TypeStore) alloc_members_complex_raw(p_st u32, p_ln u32, has_req bool
 			ix_st, ix_ln = st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
 		}
 	}
-	return st.members.alloc_one(ResolvedMembers{
-		props_start:       p_st
-		props_len:         p_ln
-		call_sigs_start:   c_st
-		call_sigs_len:     c_ln
-		ctor_sigs_start:   ct_st
-		ctor_sigs_len:     ct_ln
-		indices_start:     ix_st
-		indices_len:       ix_ln
-		has_string_index:  has_str_ix
-		string_index_ty:   str_ix_ty
-		has_number_index:  has_num_ix
-		number_index_ty:   num_ix_ty
-		string_readonly:   str_ix_ro
-		number_readonly:   num_ix_ro
-		has_required_prop: has_req
-	})
+	mid := st.members.alloc_slot_id()
+	mut rm := unsafe { &st.members.base[mid] }
+	rm.props_start = p_st
+	rm.props_len = p_ln
+	rm.call_sigs_start = c_st
+	rm.call_sigs_len = c_ln
+	rm.ctor_sigs_start = ct_st
+	rm.ctor_sigs_len = ct_ln
+	rm.indices_start = ix_st
+	rm.indices_len = ix_ln
+	rm.has_string_index = has_str_ix
+	rm.string_index_ty = str_ix_ty
+	rm.has_number_index = has_num_ix
+	rm.number_index_ty = num_ix_ty
+	rm.string_readonly = str_ix_ro
+	rm.number_readonly = num_ix_ro
+	rm.has_required_prop = has_req
+	return mid
 }
 
 @[direct_array_access; noinline; unsafe]
@@ -3373,11 +3417,12 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 	if calls_len == 0 && ctors_len == 0 && indices_len == 0 && props_len == 1 {
 		p0 := unsafe { props_ptr[0] }
 		p_st := st.props.alloc_one(p0)
-		return st.members.alloc_one(ResolvedMembers{
-			props_start:       p_st
-			props_len:         1
-			has_required_prop: !p0.is_optional()
-		})
+		mid := st.members.alloc_slot_id()
+		mut rm := unsafe { &st.members.base[mid] }
+		rm.props_start = p_st
+		rm.props_len = 1
+		rm.has_required_prop = !p0.is_optional()
+		return mid
 	}
 	mut has_req := false
 	unsafe {
@@ -3399,11 +3444,12 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 				ctors_ptr, ctors_len, indices_ptr, indices_len)
 		}
 	}
-	return st.members.alloc_one(ResolvedMembers{
-		props_start:       p_st
-		props_len:         p_ln
-		has_required_prop: has_req
-	})
+	mid := st.members.alloc_slot_id()
+	mut rm := unsafe { &st.members.base[mid] }
+	rm.props_start = p_st
+	rm.props_len = p_ln
+	rm.has_required_prop = has_req
+	return mid
 }
 
 @[direct_array_access; noinline; unsafe]
@@ -3427,7 +3473,9 @@ fn (mut st TypeStore) find_or_alloc_members_local(h u64, props_ptr &PropertyInfo
 
 @[direct_array_access; noinline; unsafe]
 fn (mut st TypeStore) find_or_alloc_members_miss_slow(h u64, props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
-	if !isnil(st.fast_members_cache) {
+	cache_in_fmc := !isnil(st.fast_members_cache) && props_len <= 16 && calls_len <= 2
+		&& ctors_len <= 2 && indices_len == 0
+	if cache_in_fmc {
 		st.fast_members_cache.prefetch_write(h)
 	}
 	if !isnil(st.shared_members_set) {
@@ -3446,7 +3494,7 @@ fn (mut st TypeStore) find_or_alloc_members_miss_slow(h u64, props_ptr &Property
 		}
 		res := st.shared_members_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
 			eq_members_raw_cb, alloc_members_raw_cb)
-		if !isnil(st.fast_members_cache) {
+		if cache_in_fmc {
 			st.fast_members_cache.insert_or_get(h, res)
 		}
 		return res
@@ -3467,7 +3515,8 @@ fn (mut st TypeStore) find_or_alloc_members_raw(props_ptr &PropertyInfo, props_l
 			indices_ptr, indices_len)
 	}
 	if st.shared {
-		if !isnil(st.fast_members_cache) {
+		if !isnil(st.fast_members_cache) && props_len <= 16 && calls_len <= 2 && ctors_len <= 2
+			&& indices_len == 0 {
 			if cached_mid := st.fast_members_cache.get(h) {
 				rm := st.members.get_unchecked(cached_mid)
 				if unsafe {
