@@ -300,6 +300,7 @@ fn (t &AtomSlotTable) slots_ptr() &u64 {
 struct AtomShardCold {
 mut:
 	chunks           [atom_max_chunks]&u8
+	chunk_caps       [atom_max_chunks]int
 	slot_tables      [atom_max_slot_gens]&AtomSlotTable
 	slot_gen         int
 	chunk_count      int
@@ -357,9 +358,9 @@ pub fn well_known_atom_count() int {
 	return well_known_atom_texts.len - 1
 }
 
-// allocated_bytes returns approximate unmanaged bytes held across all AtomTable shards.
+// allocated_bytes returns exact unmanaged bytes held across all AtomTable shards.
 pub fn (t &AtomTable) allocated_bytes() u64 {
-	mut total := u64(0)
+	mut total := u64(sizeof(AtomTable))
 	for si in 0 .. atom_shard_count {
 		sh := unsafe { &t.shards[si] }
 		if isnil(sh.cold) {
@@ -368,14 +369,17 @@ pub fn (t &AtomTable) allocated_bytes() u64 {
 		c := sh.cold
 		total += u64(sizeof(AtomShardCold))
 		for ci in 0 .. c.chunk_count {
-			if ci + 1 == c.chunk_count {
-				total += u64(c.active_chunk_cap)
-			} else {
-				total += u64(atom_chunk_size)
-			}
+			total += u64(c.chunk_caps[ci])
 		}
-		seg_count := (c.meta_len + 1023) >> 10
-		total += u64(seg_count) * u64(1024) * u64(sizeof(AtomMeta))
+		if !isnil(sh.meta_segs[0]) {
+			total += u64(64) * u64(sizeof(AtomMeta))
+		}
+		for seg in 1 .. atom_meta_segs {
+			if isnil(sh.meta_segs[seg]) {
+				break
+			}
+			total += u64(1 << (seg + 5)) * u64(sizeof(AtomMeta))
+		}
 		for gi in 0 .. c.slot_gen + 1 {
 			st := c.slot_tables[gi]
 			if !isnil(st) {
@@ -462,8 +466,7 @@ fn (mut s AtomShard) ensure_cold() &AtomShardCold {
 fn (mut s AtomShard) ensure_slot_table(base_local u32) &AtomSlotTable {
 	mut c := s.ensure_cold()
 	if isnil(c.slot_tables[0]) {
-		init_cap := if s.preseeded_count > 0 { 128 } else { 64 }
-		tbl := new_atom_slot_table(init_cap)
+		tbl := new_atom_slot_table(64)
 		c.slot_tables[0] = tbl
 		c.slot_gen = 0
 		if c.base_local_idx == 0 {
@@ -911,15 +914,9 @@ fn copy_atom_bytes(dst &u8, ptr &u8, len int) {
 	}
 }
 
-@[noescape: 'ptr'; nonnull: 'ptr']
-fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int, hash u32) AtomId {
-	s.ensure_meta_lazy(base_local)
+@[inline; noescape: 'ptr'; nonnull: 'ptr']
+fn (mut s AtomShard) alloc_and_publish_atom_at(shard_idx int, cur_tbl &AtomSlotTable, slot_idx u32, ptr &u8, len int, hash u32) AtomId {
 	mut c := s.cold
-	mut cur_tbl := c.slot_tables[c.slot_gen]
-	if _unlikely_(c.count >= int(cur_tbl.grow)) {
-		s.rehash()
-		cur_tbl = c.slot_tables[c.slot_gen]
-	}
 	// Allocate space in immutable chunks (+1 trailing NUL byte for safe zero-copy string view)
 	need := len + 1
 	if c.chunk_count == 0 || c.chunk_used + need > c.active_chunk_cap {
@@ -927,8 +924,10 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 			panic('AtomShard exceeded maximum chunk count')
 		}
 		base_cap := if c.chunk_count == 0 {
-			4096
+			1024
 		} else if c.chunk_count == 1 {
+			4096
+		} else if c.chunk_count == 2 {
 			16384
 		} else if c.chunk_count < 8 {
 			atom_chunk_size
@@ -938,6 +937,7 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 		}
 		cap := if need > base_cap { need } else { base_cap }
 		c.chunks[c.chunk_count] = unsafe { &u8(alloc_noscan_raw(uint(cap))) }
+		c.chunk_caps[c.chunk_count] = cap
 		c.active_chunk_cap = cap
 		c.chunk_count++
 		c.chunk_used = 0
@@ -974,14 +974,27 @@ fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int,
 	aid := make_atom_id(shard_idx, local_idx)
 	packed := (u64(hash) << 32) | u64(aid)
 	cur_slots := cur_tbl.slots_ptr()
+	atomic_store_rel_u64(unsafe { &cur_slots[slot_idx] }, packed)
+	c.count++
+	atomic_fetch_add_rlx_u64(&s.published_count, 1)
+	return aid
+}
+
+@[noescape: 'ptr'; nonnull: 'ptr']
+fn (mut s AtomShard) insert_ptr(shard_idx int, base_local u32, ptr &u8, len int, hash u32) AtomId {
+	s.ensure_meta_lazy(base_local)
+	mut c := s.cold
+	mut cur_tbl := c.slot_tables[c.slot_gen]
+	if _unlikely_(c.count >= int(cur_tbl.grow)) {
+		s.rehash()
+		cur_tbl = c.slot_tables[c.slot_gen]
+	}
+	cur_slots := cur_tbl.slots_ptr()
 	mut idx := (hash ^ (hash >> 16)) & cur_tbl.mask
 	for atomic_load_rlx_u64(unsafe { &cur_slots[idx] }) != 0 {
 		idx = (idx + 1) & cur_tbl.mask
 	}
-	atomic_store_rel_u64(unsafe { &cur_slots[idx] }, packed)
-	c.count++
-	atomic_fetch_add_rlx_u64(&s.published_count, 1)
-	return aid
+	return s.alloc_and_publish_atom_at(shard_idx, cur_tbl, idx, ptr, len, hash)
 }
 
 // preseed_well_known_atoms reserves fixed base AtomIds 1..well_known_atom_count() on an empty
@@ -1066,18 +1079,113 @@ pub fn (mut t AtomTable) intern_with_hash(data []u8, hash u32) AtomId {
 @[noinline; noescape: 'ptr'; nonnull: 'ptr']
 fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) AtomId {
 	mut msh := unsafe { &t.shards[s_idx] }
+	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
 	C.kestrel_spin_lock(&msh.spin_lock)
-	if !isnil(msh.cold) {
-		c := msh.cold
-		if !isnil(c.slot_tables[c.slot_gen]) {
-			existing2 := msh.find_atom_lockfree(c.slot_tables[c.slot_gen], ptr, len, hash)
-			if existing2 != empty_atom_id {
-				C.kestrel_spin_unlock(&msh.spin_lock)
-				return existing2
+	msh.ensure_meta_lazy(base_local)
+	c := msh.cold
+	cur_tbl := c.slot_tables[c.slot_gen]
+	if _likely_(c.count < int(cur_tbl.grow) && u32(len - 4) <= u32(12)) {
+		slots := cur_tbl.slots_ptr()
+		mask := cur_tbl.mask
+		preseeded_count := msh.preseeded_count
+		mut idx := (hash ^ (hash >> 16)) & mask
+		if len >= 8 {
+			mut b0 := u64(0)
+			mut b1 := u64(0)
+			unsafe {
+				C.memcpy(&b0, ptr, 8)
+				C.memcpy(&b1, ptr + len - 8, 8)
+			}
+			for {
+				slot := atomic_load_rlx_u64(unsafe { &slots[idx] })
+				if slot == 0 {
+					aid := msh.alloc_and_publish_atom_at(s_idx, cur_tbl, idx, ptr, len,
+						hash)
+					C.kestrel_spin_unlock(&msh.spin_lock)
+					return aid
+				}
+				if u32(slot >> 32) == hash {
+					cand := AtomId(u32(slot))
+					mut cand_ptr := unsafe { &u8(nil) }
+					mut cand_len := 0
+					if cand <= preseeded_count {
+						wk := unsafe { &well_known_atom_texts[cand] }
+						cand_ptr = wk.str
+						cand_len = wk.len
+					} else {
+						local_idx := cand >> atom_shard_bits
+						seg, off := meta_seg_coords(local_idx)
+						meta := unsafe { &msh.meta_segs[seg][off] }
+						cand_ptr = meta.ptr
+						cand_len = int(meta.len)
+					}
+					if cand_len == len {
+						mut a0 := u64(0)
+						mut a1 := u64(0)
+						unsafe {
+							C.memcpy(&a0, cand_ptr, 8)
+							C.memcpy(&a1, cand_ptr + len - 8, 8)
+						}
+						if ((a0 ^ b0) | (a1 ^ b1)) == 0 {
+							C.kestrel_spin_unlock(&msh.spin_lock)
+							return cand
+						}
+					}
+				}
+				idx = (idx + 1) & mask
+			}
+		} else {
+			mut b0 := u32(0)
+			mut b1 := u32(0)
+			unsafe {
+				C.memcpy(&b0, ptr, 4)
+				C.memcpy(&b1, ptr + len - 4, 4)
+			}
+			for {
+				slot := atomic_load_rlx_u64(unsafe { &slots[idx] })
+				if slot == 0 {
+					aid := msh.alloc_and_publish_atom_at(s_idx, cur_tbl, idx, ptr, len,
+						hash)
+					C.kestrel_spin_unlock(&msh.spin_lock)
+					return aid
+				}
+				if u32(slot >> 32) == hash {
+					cand := AtomId(u32(slot))
+					mut cand_ptr := unsafe { &u8(nil) }
+					mut cand_len := 0
+					if cand <= preseeded_count {
+						wk := unsafe { &well_known_atom_texts[cand] }
+						cand_ptr = wk.str
+						cand_len = wk.len
+					} else {
+						local_idx := cand >> atom_shard_bits
+						seg, off := meta_seg_coords(local_idx)
+						meta := unsafe { &msh.meta_segs[seg][off] }
+						cand_ptr = meta.ptr
+						cand_len = int(meta.len)
+					}
+					if cand_len == len {
+						mut a0 := u32(0)
+						mut a1 := u32(0)
+						unsafe {
+							C.memcpy(&a0, cand_ptr, 4)
+							C.memcpy(&a1, cand_ptr + len - 4, 4)
+						}
+						if ((a0 ^ b0) | (a1 ^ b1)) == 0 {
+							C.kestrel_spin_unlock(&msh.spin_lock)
+							return cand
+						}
+					}
+				}
+				idx = (idx + 1) & mask
 			}
 		}
 	}
-	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
+	existing2 := msh.find_atom_lockfree(cur_tbl, ptr, len, hash)
+	if existing2 != empty_atom_id {
+		C.kestrel_spin_unlock(&msh.spin_lock)
+		return existing2
+	}
 	aid := msh.insert_ptr(s_idx, base_local, ptr, len, hash)
 	C.kestrel_spin_unlock(&msh.spin_lock)
 	return aid
