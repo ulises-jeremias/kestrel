@@ -275,7 +275,12 @@ pub fn (s &FlatSlab[T]) view_ptr(start u32, len u32) &T {
 	if _unlikely_(len == 0 || start == 0) {
 		return nil_ptr
 	}
-	if _unlikely_(u64(start) + u64(len) > mem.atomic_load_acq_u64(&s.committed_items)) {
+	committed := if s.shared {
+		mem.atomic_load_acq_u64(&s.committed_items)
+	} else {
+		s.committed_items
+	}
+	if _unlikely_(u64(start) + u64(len) > committed) {
 		return nil_ptr
 	}
 	return unsafe { &s.base[start] }
@@ -753,13 +758,14 @@ fn fast_mix64(x u64) u64 {
 	return h
 }
 
-// Fixed-capacity lock-free write-once 4-probe atomic pair cache with 1-bucket spill.
+// Fixed-capacity lock-free write-once 4-probe atomic pair cache with optional 1-bucket buddy spill.
 // Never grows, never locks, never tears reads, and is freed in O(1).
 @[nocopy]
 pub struct FastSharedPairCache {
 mut:
-	slots       &u64 = unsafe { nil }
-	bucket_mask u64
+	slots         &u64 = unsafe { nil }
+	bucket_mask   u64
+	spill_enabled bool = true
 }
 
 pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
@@ -769,8 +775,24 @@ pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
 	slots := mem.alloc_noscan_array[u64](eff_slots * 2)
 	return &FastSharedPairCache{
-		slots:       slots
-		bucket_mask: u64((eff_slots >> 2) - 1)
+		slots:         slots
+		bucket_mask:   u64((eff_slots >> 2) - 1)
+		spill_enabled: true
+	}
+}
+
+pub fn new_fast_shared_pair_cache_nospill(pow2_slots int) &FastSharedPairCache {
+	if pow2_slots <= 0 {
+		return &FastSharedPairCache{
+			spill_enabled: false
+		}
+	}
+	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
+	slots := mem.alloc_noscan_array[u64](eff_slots * 2)
+	return &FastSharedPairCache{
+		slots:         slots
+		bucket_mask:   u64((eff_slots >> 2) - 1)
+		spill_enabled: false
 	}
 }
 
@@ -779,6 +801,24 @@ fn fast_pair_hash(key u64) u64 {
 	mut h := (key ^ (key >> 29)) * u64(0xbf58476d1ce4e5b9)
 	h ^= h >> 27
 	return h
+}
+
+@[noinline]
+fn wait_fast_pair_slot_slow(v_ptr &u64) u32 {
+	mut v := mem.atomic_load_acq_u64(v_ptr)
+	for (v & (u64(1) << 32)) == 0 {
+		v = mem.atomic_load_acq_u64(v_ptr)
+	}
+	return u32(v)
+}
+
+@[inline]
+fn read_fast_pair_slot(v_ptr &u64) u32 {
+	v := mem.atomic_load_acq_u64(v_ptr)
+	if _likely_((v & (u64(1) << 32)) != 0) {
+		return u32(v)
+	}
+	return wait_fast_pair_slot_slow(v_ptr)
 }
 
 @[noinline]
@@ -791,11 +831,7 @@ fn (c &FastSharedPairCache) get_spill(b_idx u64, key u64) ?u32 {
 	for p in 0 .. 4 {
 		k := mem.atomic_load_acq_u64(unsafe { s_ptr + p })
 		if k == key {
-			mut v := mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
-			for (v & (u64(1) << 32)) == 0 {
-				v = mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
-			}
-			return u32(v)
+			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
 		}
 		if k == 0 {
 			return none
@@ -814,15 +850,14 @@ pub fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	for p in 0 .. 4 {
 		k := mem.atomic_load_acq_u64(unsafe { s_ptr + p })
 		if k == key {
-			mut v := mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
-			for (v & (u64(1) << 32)) == 0 {
-				v = mem.atomic_load_acq_u64(unsafe { s_ptr + 4 + p })
-			}
-			return u32(v)
+			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
 		}
 		if k == 0 {
 			return none
 		}
+	}
+	if !c.spill_enabled {
+		return none
 	}
 	return c.get_spill(b_idx, key)
 }
@@ -839,11 +874,7 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) 
 		v_ptr := unsafe { s_ptr + 4 + p }
 		k := mem.atomic_load_acq_u64(k_ptr)
 		if k == key {
-			mut v := mem.atomic_load_acq_u64(v_ptr)
-			for (v & (u64(1) << 32)) == 0 {
-				v = mem.atomic_load_acq_u64(v_ptr)
-			}
-			return u32(v)
+			return read_fast_pair_slot(v_ptr)
 		}
 		if k == 0 {
 			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
@@ -852,11 +883,7 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) 
 			}
 			k2 := mem.atomic_load_acq_u64(k_ptr)
 			if k2 == key {
-				mut v := mem.atomic_load_acq_u64(v_ptr)
-				for (v & (u64(1) << 32)) == 0 {
-					v = mem.atomic_load_acq_u64(v_ptr)
-				}
-				return u32(v)
+				return read_fast_pair_slot(v_ptr)
 			}
 		}
 	}
@@ -875,11 +902,7 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 		v_ptr := unsafe { s_ptr + 4 + p }
 		k := mem.atomic_load_acq_u64(k_ptr)
 		if k == key {
-			mut v := mem.atomic_load_acq_u64(v_ptr)
-			for (v & (u64(1) << 32)) == 0 {
-				v = mem.atomic_load_acq_u64(v_ptr)
-			}
-			return u32(v)
+			return read_fast_pair_slot(v_ptr)
 		}
 		if k == 0 {
 			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
@@ -888,13 +911,12 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 			}
 			k2 := mem.atomic_load_acq_u64(k_ptr)
 			if k2 == key {
-				mut v := mem.atomic_load_acq_u64(v_ptr)
-				for (v & (u64(1) << 32)) == 0 {
-					v = mem.atomic_load_acq_u64(v_ptr)
-				}
-				return u32(v)
+				return read_fast_pair_slot(v_ptr)
 			}
 		}
+	}
+	if !c.spill_enabled {
+		return val
 	}
 	return c.insert_or_get_spill(b_idx, key, val)
 }
@@ -1223,7 +1245,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
-		} else if is_med_lo || is_med {
+		} else if is_med_lo {
+			524288
+		} else if is_med {
 			1048576
 		} else if size_hint <= 1_200_000 {
 			4194304
