@@ -358,38 +358,22 @@ pub fn (mut s FlatSlab[T]) alloc_slot_id() u32 {
 	return id
 }
 
-@[direct_array_access; noinline]
-fn (mut s FlatSlab[T]) alloc_one_batched_slow(lane_id u32, val T) u32 {
-	mut l := unsafe { &s.lanes[lane_id] }
-	batch := s.lane_batch
-	start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(batch)))
-	need := u64(start) + u64(batch)
-	if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
-		s.ensure_committed_sync(need)
-	}
-	l.cur = start + 1
-	l.end = start + batch
-	unsafe {
-		s.base[start] = val
-	}
-	return start
-}
-
 @[direct_array_access; inline]
 pub fn (mut s FlatSlab[T]) alloc_one_shared(val T) u32 {
 	if !isnil(s.lanes) {
 		lane_id := checker_slab_lane_id()
 		if _likely_(lane_id < max_slab_tls_lanes) {
 			mut l := unsafe { &s.lanes[lane_id] }
-			id := l.cur
+			mut id := l.cur
 			if _likely_(id < l.end) {
 				l.cur = id + 1
-				unsafe {
-					s.base[id] = val
-				}
-				return id
+			} else {
+				id = s.alloc_slot_batched_slow(lane_id)
 			}
-			return s.alloc_one_batched_slow(lane_id, val)
+			unsafe {
+				s.base[id] = val
+			}
+			return id
 		}
 	}
 	id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
@@ -409,15 +393,16 @@ pub fn (mut s FlatSlab[T]) alloc_one(val T) u32 {
 			lane_id := checker_slab_lane_id()
 			if _likely_(lane_id < max_slab_tls_lanes) {
 				mut l := unsafe { &s.lanes[lane_id] }
-				id := l.cur
+				mut id := l.cur
 				if _likely_(id < l.end) {
 					l.cur = id + 1
-					unsafe {
-						s.base[id] = val
-					}
-					return id
+				} else {
+					id = s.alloc_slot_batched_slow(lane_id)
 				}
-				return s.alloc_one_batched_slow(lane_id, val)
+				unsafe {
+					s.base[id] = val
+				}
+				return id
 			}
 		}
 		id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
@@ -3415,13 +3400,16 @@ fn (mut st TypeStore) alloc_members_complex_raw(p_st u32, p_ln u32, has_req bool
 @[direct_array_access; noinline; unsafe]
 fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
 	if calls_len == 0 && ctors_len == 0 && indices_len == 0 && props_len == 1 {
-		p0 := unsafe { props_ptr[0] }
-		p_st := st.props.alloc_one(p0)
+		p_st := st.props.alloc_slot_id()
+		unsafe {
+			st.props.base[p_st] = props_ptr[0]
+		}
+		has_req := unsafe { !props_ptr[0].is_optional() }
 		mid := st.members.alloc_slot_id()
 		mut rm := unsafe { &st.members.base[mid] }
 		rm.props_start = p_st
 		rm.props_len = 1
-		rm.has_required_prop = !p0.is_optional()
+		rm.has_required_prop = has_req
 		return mid
 	}
 	mut has_req := false
@@ -3874,7 +3862,10 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 @[noinline]
 fn (mut st TypeStore) publish_single_prop_member_miss(id mem.TypeId, p0 &PropertyInfo, h u64) &ResolvedMembers {
 	st.fast_members_cache.prefetch_write(h)
-	p_st := st.props.alloc_one(*p0)
+	p_st := st.props.alloc_slot_id()
+	unsafe {
+		st.props.base[p_st] = *p0
+	}
 	mid := st.members.alloc_slot_id()
 	mut rm := unsafe { &st.members.base[mid] }
 	rm.props_start = p_st
