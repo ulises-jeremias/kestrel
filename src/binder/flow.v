@@ -61,13 +61,12 @@ pub mut:
 	unmanaged bool
 }
 
-pub fn new_flow_pool(cap int) FlowPool {
+pub fn init_flow_pool_into(mut p FlowPool, cap int) {
 	if cap <= 0 {
-		return FlowPool{
-			nodes:     unsafe { empty_flow_nodes }
-			list_buf:  unsafe { empty_flow_ids }
-			unmanaged: true
-		}
+		p.nodes = unsafe { empty_flow_nodes }
+		p.list_buf = unsafe { empty_flow_ids }
+		p.unmanaged = true
+		return
 	}
 	eff_cap := if cap < 2 { 2 } else { cap }
 	ptr := mem.alloc_noscan_raw(uint(eff_cap) * uint(sizeof(FlowNode)))
@@ -82,11 +81,15 @@ pub fn new_flow_pool(cap int) FlowPool {
 			element_size: int(sizeof(FlowNode))
 		}
 	}
-	return FlowPool{
-		nodes:     nodes
-		list_buf:  unsafe { empty_flow_ids }
-		unmanaged: true
-	}
+	p.nodes = nodes
+	p.list_buf = unsafe { empty_flow_ids }
+	p.unmanaged = true
+}
+
+pub fn new_flow_pool(cap int) FlowPool {
+	mut p := FlowPool{}
+	init_flow_pool_into(mut p, cap)
+	return p
 }
 
 @[noinline]

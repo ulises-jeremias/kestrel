@@ -192,6 +192,23 @@ pub fn (mut m UnmanagedMapU32) set_nonzero(key u32, val u32) {
 	}
 }
 
+// insert_absent_nonzero inserts `(key, val)` assuming `key != 0` and `key` is known absent.
+@[inline]
+pub fn (mut m UnmanagedMapU32) insert_absent_nonzero(key u32, val u32) {
+	if _unlikely_(isnil(m.slots) || m.len >= m.grow) {
+		m.ensure_insert_room()
+	}
+	mut idx := um_hash_u32(key) & m.mask
+	for unsafe { m.slots[idx].key != 0 } {
+		idx = (idx + 1) & m.mask
+	}
+	unsafe {
+		m.slots[idx].key = key
+		m.slots[idx].val = val
+	}
+	m.len++
+}
+
 @[inline]
 pub fn (mut m UnmanagedMapU32) set_returning_inserted(key u32, val u32) bool {
 	if _unlikely_(key == 0) {
