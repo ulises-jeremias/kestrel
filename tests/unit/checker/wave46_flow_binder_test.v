@@ -84,14 +84,14 @@ fn test_unmanaged_map_shrink_to_fit_readonly_preserves_entries_and_bounds() {
 	}
 	small.free()
 
-	// 2. Large sparse map (>= 32 slots, <= 34% full) shrinks cleanly while keeping load <= ~68.75%.
+	// 2. Large sparse map (> 32 slots, <= 34% full) shrinks cleanly down to the 32-slot floor while keeping load <= ~68.75%.
 	mut sparse := binder.new_unmanaged_map_u32(128)
 	assert sparse.alloc_bytes() >= u64(256 * 8)
 	for i in u32(1) .. u32(12) {
 		sparse.set(i * 13, i * 17)
 	}
 	sparse.shrink_to_fit_readonly()
-	assert sparse.alloc_bytes() == u64(16 * 8)
+	assert sparse.alloc_bytes() == u64(32 * 8)
 	for i in u32(1) .. u32(12) {
 		assert sparse.get_or_zero(i * 13) == i * 17
 	}
