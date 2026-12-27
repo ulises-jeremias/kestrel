@@ -40,7 +40,7 @@ pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
 	if !rc.shared || pow2_slots <= 0 {
 		return
 	}
-	eff_slots := if pow2_slots >= 2048 && pow2_slots <= 8192 {
+	eff_slots := if pow2_slots >= 1024 && pow2_slots <= 8192 {
 		pow2_slots << 1
 	} else {
 		pow2_slots
@@ -526,6 +526,7 @@ fn can_share_relation(depth int, sd &TypeData, td &TypeData) bool {
 		&& (sd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
 		&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
 		&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes)) == 0
+		&& !((sd.object_flags & of_anonymous) != 0 && (td.object_flags & of_anonymous) != 0)
 		&& (depth >= 1 || ((sd.object_flags | td.object_flags) & of_anonymous) == 0)
 }
 
@@ -615,11 +616,6 @@ fn (c &Checker) is_deeply_nested_match_slow(st_ty mem.TypeId, sid u64, identity 
 }
 
 @[noinline]
-fn append_recursion_identity(mut identities []u64, sid u64) {
-	identities << sid
-}
-
-@[noinline]
 fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId, mut identities []u64) bool {
 	target := c.recursion_identity_target(ty)
 	if target == mem.nil_type_id {
@@ -645,18 +641,55 @@ fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId,
 @[direct_array_access; noinline]
 fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId, mut identities []u64) bool {
 	n := stack.len
+	if n == 5 {
+		s := unsafe { &mem.TypeId(stack.data) }
+		if unsafe {
+			u32(s[0]) > u32(s[1]) || u32(s[1]) > u32(s[2]) || u32(s[2]) > u32(s[3])
+				|| u32(s[3]) > u32(s[4])
+		} {
+			return false
+		}
+		if identities.len == 0 {
+			st0 := unsafe { s[0] }
+			sid0 := c.recursion_identity_cached(st0)
+			m0 := if sid0 == 1 {
+				false
+			} else if sid0 == 2 || (sid0 >> 63) != 0 {
+				c.is_deeply_nested_match_slow(st0, sid0, identity)
+			} else {
+				sid0 == identity
+			}
+			if !m0 {
+				return false
+			}
+		}
+	}
+	if identities.len < n {
+		old_len := identities.len
+		if n > identities.cap {
+			unsafe { identities.ensure_cap(n) }
+		}
+		unsafe {
+			id_ptr := &u64(identities.data)
+			for j in old_len .. n {
+				id_ptr[j] = 0
+			}
+			identities.len = n
+		}
+	}
 	mut count := 0
 	mut last_id := u32(0)
 	for i in 0 .. n {
-		st_ty := unsafe { (&mem.TypeId(stack.data))[i] }
-		mut sid := if i < identities.len {
-			unsafe { (&u64(identities.data))[i] }
-		} else {
-			u64(0)
+		if count + (n - i) < 5 {
+			return false
 		}
-		need_store := sid == 0
-		if need_store {
+		st_ty := unsafe { (&mem.TypeId(stack.data))[i] }
+		mut sid := unsafe { (&u64(identities.data))[i] }
+		if sid == 0 {
 			sid = c.recursion_identity_cached(st_ty)
+			unsafe {
+				(&u64(identities.data))[i] = sid
+			}
 		}
 		matched := if sid == 1 {
 			false
@@ -669,52 +702,10 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 			if u32(st_ty) >= last_id {
 				count++
 				if count >= 5 {
-					if need_store {
-						if i < identities.len {
-							unsafe {
-								(&u64(identities.data))[i] = sid
-							}
-						} else if _likely_(identities.len < identities.cap) {
-							unsafe {
-								(&u64(identities.data))[i] = sid
-								identities.len = i + 1
-							}
-						} else {
-							append_recursion_identity(mut identities, sid)
-						}
-					}
 					return true
 				}
 			}
 			last_id = u32(st_ty)
-		} else if count + (n - 1 - i) < 5 {
-			if need_store && identities.len > 0 {
-				if i < identities.len {
-					unsafe {
-						(&u64(identities.data))[i] = sid
-					}
-				} else if _likely_(identities.len < identities.cap) {
-					unsafe {
-						(&u64(identities.data))[i] = sid
-						identities.len = i + 1
-					}
-				}
-			}
-			return false
-		}
-		if need_store {
-			if i < identities.len {
-				unsafe {
-					(&u64(identities.data))[i] = sid
-				}
-			} else if _likely_(identities.len < identities.cap) {
-				unsafe {
-					(&u64(identities.data))[i] = sid
-					identities.len = i + 1
-				}
-			} else {
-				append_recursion_identity(mut identities, sid)
-			}
 		}
 	}
 	return false
@@ -1285,13 +1276,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			if not_resolving {
 				if _likely_(state.maybe_set.count() == 0 && state.maybe_keys.len == maybe_start + 1) {
 					if (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
-						promote_shared := state.depth <= 3
-							&& (sd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-							&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-							&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes)) == 0
-							&& (state.depth >= 1
-								|| ((sd.object_flags | td.object_flags) & of_anonymous) == 0)
-						if promote_shared {
+						if can_share_relation(state.depth, sd, td) {
 							c.relations[cache_idx].set(source, target, .true_)
 						} else {
 							c.relations[cache_idx].set_l1_only(source, target, .true_)
