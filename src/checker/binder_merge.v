@@ -900,8 +900,10 @@ fn grow_edge_kvs(data_ptr &&EdgeKV, cap_ptr &int, cur_len int, extra int, min_in
 
 @[noinline]
 fn (mut env ProgramEnv) refill_worker_edges(need int, first_refill bool, mut edge_cur EdgePageCursor) (u32, u32) {
-	base_grant := if env.local_to_global_cap < 150_000 {
+	base_grant := if env.local_to_global_cap < 400_000 {
 		if first_refill { 512 } else { 1024 }
+	} else if env.local_to_global_cap < 1_000_000 {
+		if first_refill { 1024 } else { 2048 }
 	} else if first_refill {
 		1024
 	} else {
@@ -1017,7 +1019,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 		use_parallel := n_files >= 128 && env.local_to_global_cap >= 24_000
 		cpus := effective_fast_cpus()
 		n_workers := if use_parallel {
-			mut target_w := if env.local_to_global_cap >= 100_000 && n_files >= 128 {
+			mut target_w := if env.local_to_global_cap >= 400_000 && n_files >= 512 {
+				12
+			} else if env.local_to_global_cap >= 100_000 && n_files >= 128 {
 				8
 			} else if env.local_to_global_cap >= 25_000 && n_files >= 96 {
 				4
