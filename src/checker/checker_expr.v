@@ -8598,10 +8598,20 @@ fn (mut c Checker) get_property_of_union_ex(ty mem.TypeId, d_head &TypeData, ato
 			}
 			return c.lazy_prop_from_cache_entry(atom, cached)
 		}
+		if c.store.shared && d_head.scalar1 >= 3 {
+			if sp := c.store.get_union_property_cached(ty, atom, false) {
+				c.lazy_props << sp
+				c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+				return sp
+			}
+		}
 	}
 	if c.resolving_lazy_props.contains(cache_key) {
 		return none
 	}
+	seq0 := c.rules.cycle_seq
+	lim0 := c.rules.limit_seq
+	dseq0 := c.def_cycle_seq
 	c.resolving_lazy_props.set(cache_key, 1)
 	first_p := c.get_property_of_type_ex_depth(c.store.type_list_at(d_head.scalar0),
 		atom, mem.nil_type_id, depth + 1) or {
@@ -8722,8 +8732,15 @@ fn (mut c Checker) get_property_of_union_ex(ty mem.TypeId, d_head &TypeData, ato
 		pack_prop_flags(is_opt, any_ro, false, false, false, false, false),
 		mem.nil_file_id, mem.nil_node_id)
 	if can_cache && c.resolving_members.count() == 0 {
-		c.lazy_props << res_p
+		pub_p := if c.store.shared && d_head.scalar1 >= 3 && c.rules.cycle_seq == seq0
+			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+			c.store.set_union_property_cached(ty, atom, false, res_p)
+		} else {
+			res_p
+		}
+		c.lazy_props << pub_p
 		c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+		return pub_p
 	}
 	return res_p
 }
