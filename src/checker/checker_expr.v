@@ -8960,11 +8960,6 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	if (f & tf_union) != 0 {
 		return c.get_property_of_union_ex(d_head, atom, depth)
 	}
-	existing_rm := c.store.get_members(ty)
-	if (f & tf_intersection) != 0 && existing_rm == none
-		&& !c.resolving_members.contains(u64(ty)) && !c.is_fn_prop_atom(atom) {
-		return c.get_property_of_intersection_ex(ty, d_head, atom, this_target, depth)
-	}
 	if (f & tf_type_parameter) != 0 {
 		con := c.get_constraint_of_type_parameter(ty)
 		if con != mem.nil_type_id && con != ty {
@@ -8988,6 +8983,12 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	if (f & tf_structured_type) == 0 {
 		return none
 	}
+	existing_rm_id := c.store.get_members_id(ty)
+	if (f & tf_intersection) != 0 && existing_rm_id == 0
+		&& (c.resolving_members.count() == 0 || !c.resolving_members.contains(u64(ty)))
+		&& !c.is_fn_prop_atom(atom) {
+		return c.get_property_of_intersection_ex(ty, d_head, atom, this_target, depth)
+	}
 	if c.is_global_this_type(ty) {
 		return c.get_property_nonprim_or_global_this_slow(ty, f, atom, depth)
 	}
@@ -8997,18 +8998,22 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 				if c.is_readonly_array_type(ty) { prop_flag_readonly } else { u8(0) },
 				mem.nil_file_id, mem.nil_node_id)
 		}
-		if existing_rm == none {
+		if existing_rm_id == 0 {
 			return c.get_property_of_array_type_ex(ty, d_head, atom, this_target)
 		}
 	}
-	if existing_rm == none {
+	if existing_rm_id == 0 {
 		done_lazy, lazy_res := c.get_property_unmaterialized_lazy_slow(ty, d_head, f, atom,
 			this_target, depth)
 		if done_lazy {
 			return lazy_res
 		}
 	}
-	rm := if erm := existing_rm { erm } else { c.resolve_structured_type_members(ty) }
+	rm := if existing_rm_id != 0 {
+		c.store.members.get_unchecked(existing_rm_id)
+	} else {
+		c.resolve_structured_type_members(ty)
+	}
 	if prop := c.store.find_property_in_members(rm, atom) {
 		if d_head.kind == .type_reference && d_head.scalar1 > 0 {
 			return prop
