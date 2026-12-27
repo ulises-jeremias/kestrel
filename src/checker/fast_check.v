@@ -312,6 +312,7 @@ pub mut:
 	cur_bf_atom_bloom     [8]u64
 	cur_bf_atom_bloom_ptr voidptr
 	cur_bf_atom_bloom_ok  bool
+	cur_bf_bloom_lookups  u32
 	slots                 [union_ring_slots]UnionCallSlot
 	tp_mask_slots         [tp_mask_cache_slots]TpMaskSlot
 	sig_tp_mask_slots     [sig_tp_mask_cache_slots]TpMaskSlot
