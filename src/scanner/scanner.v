@@ -1348,14 +1348,14 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		m0 := alpha0.or(digit0).or(extra0).not().bitmask()
 		if _likely_(m0 != 0) {
 			i += bits.trailing_zeros_16(m0)
+			if _unlikely_(s.buf[i] == `\\` || (!s.is_ascii_src && s.buf[i] >= 0x80)) {
+				return s.scan_ascii_identifier_escape_or_utf8(start, i)
+			}
 		} else {
 			return s.scan_ascii_identifier_tail(start, i + 16)
 		}
 	} else {
 		return s.scan_ascii_identifier_tail(start, i)
-	}
-	if _unlikely_(i < end && (s.buf[i] == `\\` || (!s.is_ascii_src && s.buf[i] >= 0x80))) {
-		return s.scan_ascii_identifier_escape_or_utf8(start, i)
 	}
 	s.state.pos = i
 	len := i - start

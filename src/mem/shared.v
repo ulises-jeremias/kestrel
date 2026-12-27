@@ -1018,16 +1018,9 @@ fn (m &SharedPairMap) get_special(key u64) ?u32 {
 	return none
 }
 
-// get performs a lock-free lookup for `key`, returning none if absent.
-@[direct_array_access]
-pub fn (m &SharedPairMap) get(key u64) ?u32 {
-	if _unlikely_(key == 0 || key >= pair_frozen_key) {
-		return m.get_special(key)
-	}
-	pm := mix_pair64(key)
-	shard_idx := shared_shard_of(pm)
-	sh := unsafe { &m.shards[shard_idx] }
-	mut g := atomic_load_acq_u64(&sh.gen)
+@[noinline]
+fn (m &SharedPairMap) get_frozen_slow(sh &SharedPairShard, g_in u64, key u64, pm u64) ?u32 {
+	mut g := wait_set_gen_slow(&sh.gen, g_in)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		words := arr.words_ptr()
@@ -1052,6 +1045,42 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 			unsafe {
 				slot_ptr += 2
 			}
+		}
+	}
+	return none
+}
+
+// get performs a lock-free lookup for `key`, returning none if absent.
+@[direct_array_access]
+pub fn (m &SharedPairMap) get(key u64) ?u32 {
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		return m.get_special(key)
+	}
+	pm := mix_pair64(key)
+	shard_idx := shared_shard_of(pm)
+	sh := unsafe { &m.shards[shard_idx] }
+	g := atomic_load_acq_u64(&sh.gen)
+	arr := unsafe { *(&sh.arrs[0] + int(g)) }
+	words := arr.words_ptr()
+	mut slot_ptr := unsafe { &words[int(pm & arr.mask) * 2] }
+	for {
+		k := atomic_load_acq_u64(slot_ptr)
+		if k == 0 || k == pair_end_key {
+			return none
+		}
+		if k == key {
+			cell_ptr := unsafe { slot_ptr + 1 }
+			cell := atomic_load_acq_u64(cell_ptr)
+			if _likely_((cell & pair_present) != 0) {
+				return u32(cell)
+			}
+			return wait_pair_cell_slow(cell_ptr)
+		}
+		if _unlikely_(k == pair_frozen_key) {
+			return m.get_frozen_slow(sh, g, key, pm)
+		}
+		unsafe {
+			slot_ptr += 2
 		}
 	}
 	return none

@@ -380,6 +380,7 @@ pub mut:
 	sf                              &ast.SourceFileData = unsafe { nil }
 	bound                           &BoundFile          = unsafe { nil }
 	cached                          &BinderAtoms        = unsafe { nil }
+	max_kw_atom                     u32
 	container                       mem.NodeId
 	this_container                  mem.NodeId
 	block_scope_container           mem.NodeId
@@ -638,6 +639,7 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		sf:                          unsafe { sf }
 		bound:                       unsafe { &out }
 		cached:                      unsafe { &cached }
+		max_kw_atom:                 cached.max_kw_atom
 		file_is_strict:              file_strict
 		in_js_file:                  sf.is_js()
 		skip_flow:                   skip_flow
@@ -1862,7 +1864,7 @@ fn (mut b Binder) bind_identifier_child(child mem.NodeId, fl ast.NodeFlags, word
 	if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 && _likely_(!b.has_parse_diags) {
 		// Identifier nodes always use class 1 (slot_text[1] == 0).
 		atom := mem.AtomId(unsafe { words[int(child) + mem.node_header_words] })
-		if _unlikely_(u32(atom) - 1 < b.cached.max_kw_atom) {
+		if _unlikely_(u32(atom) - 1 < b.max_kw_atom) {
 			b.check_contextual_identifier_slow(child, atom)
 		}
 	}
@@ -2662,6 +2664,7 @@ fn (mut b Binder) bind_expando_property_assignment(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_deferred_expando_assignments() {
 	for info in b.expando_assignments {
 		b.container = info.container
@@ -3543,6 +3546,16 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 	b.bind_children_with_kind_cls(node, k, u8((w0 >> 16) & 0xff))
 }
 
+@[direct_array_access; noinline]
+fn (mut b Binder) bind_unreachable_node_cls(node mem.NodeId, cls u8, save_in_assign bool) {
+	b.bound.delete_flow(node)
+	if is_potentially_executable_node(b.sf, node) {
+		b.add_node_flags(node, ast.nf_unreachable)
+	}
+	b.bind_each_child_cls(node, cls)
+	b.in_assignment_pattern = save_in_assign
+}
+
 @[direct_array_access]
 fn (mut b Binder) bind_children_with_kind_cls(node mem.NodeId, k ast.SyntaxKind, cls u8) {
 	save_in_assign := b.in_assignment_pattern
@@ -3564,13 +3577,8 @@ fn (mut b Binder) bind_children_with_kind_cls(node mem.NodeId, k ast.SyntaxKind,
 		return
 	}
 
-	if b.current_flow == b.bound.unreachable_flow {
-		b.bound.delete_flow(node)
-		if is_potentially_executable_node(b.sf, node) {
-			b.add_node_flags(node, ast.nf_unreachable)
-		}
-		b.bind_each_child_cls(node, cls)
-		b.in_assignment_pattern = save_in_assign
+	if _unlikely_(b.current_flow == b.bound.unreachable_flow) {
+		b.bind_unreachable_node_cls(node, cls, save_in_assign)
 		return
 	}
 

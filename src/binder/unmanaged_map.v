@@ -348,8 +348,13 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit() {
 
 // shrink_to_fit_readonly compacts an open-addressing map that will no longer be mutated
 // (e.g. post-bind BoundFile tables), freeing empty tables while keeping probe chains
-// fast (<= ~68.75% load) and skipping tiny <= 16-slot maps to avoid churn.
+// fast (<= ~68.75% load) and skipping tiny <= 32-slot maps to avoid churn.
+@[inline]
 pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
+	m.shrink_to_fit_readonly_floor(32)
+}
+
+pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly_floor(min_cap int) {
 	if isnil(m.slots) {
 		return
 	}
@@ -361,12 +366,12 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
 		return
 	}
 	cur_cap := int(m.mask) + 1
-	if cur_cap <= 32 {
+	if cur_cap <= min_cap {
 		return
 	}
 	active_non_zero := int(m.len) - if m.has_zero { 1 } else { 0 }
 	mut new_cap := cur_cap
-	for new_cap > 32 {
+	for new_cap > min_cap {
 		half := new_cap >> 1
 		if active_non_zero * 16 <= half * 11 {
 			new_cap = half

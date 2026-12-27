@@ -169,7 +169,7 @@ pub fn (mut t AstTree) freeze() {
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
 		keep_bin := je_bin_size(keep * sizeof(u32))
 		cap_bin := je_bin_size(uint(a.cap) * sizeof(u32))
-		if keep_bin < cap_bin && (cap_bin - keep_bin) >= 512 {
+		if keep_bin < cap_bin && (cap_bin - keep_bin) >= 1024 && keep_bin * 4 <= cap_bin * 3 {
 			next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
 			if next != unsafe { nil } {
 				a.data = next
@@ -183,7 +183,7 @@ pub fn (mut t AstTree) freeze() {
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
 			keep_m_bin := je_bin_size(keep_m * sizeof(NodeListMeta))
 			cap_m_bin := je_bin_size(uint(am.cap) * sizeof(NodeListMeta))
-			if keep_m_bin < cap_m_bin && (cap_m_bin - keep_m_bin) >= 256 {
+			if keep_m_bin < cap_m_bin && (cap_m_bin - keep_m_bin) >= 512 {
 				next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
 				if next_m != unsafe { nil } {
 					am.data = next_m
@@ -200,7 +200,7 @@ pub fn (mut t AstTree) freeze() {
 			} else if t.list_nodes.cap > t.list_nodes.len + 32 {
 				keep_n_bin := je_bin_size(uint(an.len) * sizeof(mem.NodeId))
 				cap_n_bin := je_bin_size(uint(an.cap) * sizeof(mem.NodeId))
-				if keep_n_bin < cap_n_bin && (cap_n_bin - keep_n_bin) >= 256 {
+				if keep_n_bin < cap_n_bin && (cap_n_bin - keep_n_bin) >= 512 {
 					next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
 					if next_n != unsafe { nil } {
 						an.data = next_n
@@ -216,7 +216,7 @@ pub fn (mut t AstTree) freeze() {
 		keep_t := if at.len > 0 { uint(at.len) } else { uint(1) }
 		keep_t_bin := je_bin_size(keep_t * sizeof(string))
 		cap_t_bin := je_bin_size(uint(at.cap) * sizeof(string))
-		if keep_t_bin < cap_t_bin && (cap_t_bin - keep_t_bin) >= 256 {
+		if keep_t_bin < cap_t_bin && (cap_t_bin - keep_t_bin) >= 512 {
 			next_t := unsafe { C.realloc(at.data, keep_t * sizeof(string)) }
 			if next_t != unsafe { nil } {
 				at.data = next_t
