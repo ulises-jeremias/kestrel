@@ -665,7 +665,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		rels[0].init_l1(if is_tiny_prog {
 			512
 		} else if is_small_prog {
-			1024
+			2048
 		} else {
 			8192
 		})
@@ -719,7 +719,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	} else {
 		2048
 	}
-	eval_mapped_cap := if use_l1 && !is_small_prog && !is_tiny_prog { 64 } else { 0 }
+	eval_mapped_cap := if use_l1 && !is_tiny_prog { 64 } else { 0 }
 	mut c := unsafe { &Checker(nil) }
 	$if !gcboehm ? {
 		c = unsafe { &Checker(C.calloc(1, sizeof(Checker))) }
