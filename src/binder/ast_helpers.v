@@ -9,10 +9,10 @@ const released_text_fs = fs.OsFS{
 	case_sensitive: true
 }
 
-const err_cache_shards = 32
-const err_cache_slots_per_shard = 128
+const err_cache_shards = 64
+const err_cache_slots_per_shard = 64
 const err_cache_max_file_bytes = 2 * 1024 * 1024
-const err_cache_shard_max_bytes = 4 * 1024 * 1024
+const err_cache_shard_max_bytes = 2 * 1024 * 1024
 
 struct ErrorFileEntry {
 mut:
@@ -30,20 +30,49 @@ mut:
 	clock       u64
 	total_bytes int
 	used        int
-	slots       [128]ErrorFileEntry
+	slots       [64]ErrorFileEntry
 }
 
 struct ErrorFileCache {
 mut:
-	shards [32]ErrorFileShard
+	shards [64]ErrorFileShard
 }
 
-@[noinline]
-fn new_err_file_cache() &ErrorFileCache {
-	return &ErrorFileCache{}
+struct ErrFileCacheHolder {
+mut:
+	ptr u64
 }
 
-const g_err_file_cache = new_err_file_cache()
+const g_err_file_cache_holder = &ErrFileCacheHolder{}
+
+@[noinline; unsafe]
+fn init_err_file_cache_slow() &ErrorFileCache {
+	raw := mem.alloc_noscan_raw(uint(sizeof(ErrorFileCache)))
+	if isnil(raw) {
+		return unsafe { nil }
+	}
+	unsafe {
+		C.memset(raw, 0, uint(sizeof(ErrorFileCache)))
+	}
+	cand := u64(voidptr(raw))
+	mut holder := unsafe { g_err_file_cache_holder }
+	if mem.atomic_cas_acq_rel_u64(&holder.ptr, 0, cand) {
+		return unsafe { &ErrorFileCache(raw) }
+	}
+	unsafe {
+		mem.free_noscan(raw)
+	}
+	return unsafe { &ErrorFileCache(voidptr(mem.atomic_load_acq_u64(&holder.ptr))) }
+}
+
+@[inline; unsafe]
+fn get_err_file_cache() &ErrorFileCache {
+	p := mem.atomic_load_acq_u64(&g_err_file_cache_holder.ptr)
+	if _likely_(p != 0) {
+		return unsafe { &ErrorFileCache(voidptr(p)) }
+	}
+	return unsafe { init_err_file_cache_slow() }
+}
 
 @[inline]
 fn hash_err_path(s string) u32 {
@@ -281,11 +310,13 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 			want = rem
 		}
 		if expected_text_len <= err_cache_max_file_bytes {
-			mut gcache := unsafe { g_err_file_cache }
-			ok_hit, got_hit := gcache.copy_cached_window(file_name, expected_text_len,
-				start_pos, want, mut c)
-			if ok_hit {
-				return true, got_hit
+			mut gcache := unsafe { get_err_file_cache() }
+			if !isnil(gcache) {
+				ok_hit, got_hit := gcache.copy_cached_window(file_name, expected_text_len,
+					start_pos, want, mut c)
+				if ok_hit {
+					return true, got_hit
+				}
 			}
 		}
 		fd := int(unsafe {
@@ -353,8 +384,14 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 					C.memcpy(c.win_buf, fbuf + start_pos, want)
 					c.win_buf[want] = 0
 				}
-				mut gcache := unsafe { g_err_file_cache }
-				gcache.insert_file(file_name, fbuf, expected_text_len)
+				mut gcache := unsafe { get_err_file_cache() }
+				if !isnil(gcache) {
+					gcache.insert_file(file_name, fbuf, expected_text_len)
+				} else {
+					unsafe {
+						mem.free_noscan(fbuf)
+					}
+				}
 				return true, want
 			}
 		}
@@ -483,9 +520,11 @@ fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTex
 fn read_full_file_and_cache(file_name string, exp_len int) ?string {
 	$if linux && !freestanding && !syscalls {
 		if exp_len > 0 && exp_len <= err_cache_max_file_bytes && file_name.len > 0 {
-			mut gcache := unsafe { g_err_file_cache }
-			if cached_txt := gcache.copy_cached_full_text(file_name, exp_len) {
-				return cached_txt
+			mut gcache := unsafe { get_err_file_cache() }
+			if !isnil(gcache) {
+				if cached_txt := gcache.copy_cached_full_text(file_name, exp_len) {
+					return cached_txt
+				}
 			}
 			fd := int(unsafe {
 				C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
@@ -528,7 +567,13 @@ fn read_full_file_and_cache(file_name string, exp_len int) ?string {
 							unsafe {
 								C.memcpy(out, fbuf, exp_len + 1)
 							}
-							gcache.insert_file(file_name, fbuf, exp_len)
+							if !isnil(gcache) {
+								gcache.insert_file(file_name, fbuf, exp_len)
+							} else {
+								unsafe {
+									mem.free_noscan(fbuf)
+								}
+							}
 							return unsafe { tos(out, exp_len) }
 						}
 					}
@@ -715,9 +760,9 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 			return -1
 		}
 		kw_len := match cur_k {
+			.dot_dot_dot_token, .any_keyword { 3 }
 			.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
 			.false_keyword, .super_keyword, .never_keyword { 5 }
-			.any_keyword { 3 }
 			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
 			.big_int_keyword {
 				6
@@ -739,7 +784,8 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 		cur = match cur_k {
 			.property_access_expression, .element_access_expression, .call_expression,
 			.tagged_template_expression, .postfix_unary_expression, .as_expression,
-			.satisfies_expression, .non_null_expression, .expression_statement {
+			.satisfies_expression, .non_null_expression, .expression_statement,
+			.expression_with_type_arguments {
 				fast_expr_of(sf, cur)
 			}
 			.binary_expression, .qualified_name {
@@ -750,6 +796,34 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 			}
 			.conditional_expression {
 				sf.tree.get_node_field_row(cur, &ast.slot_condition)
+			}
+			.parameter {
+				if sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id {
+					ddd := sf.tree.get_node_field_row(cur, &ast.slot_dot_dot_dot_token)
+					if ddd != mem.nil_node_id { ddd } else { fast_name_of(sf, cur) }
+				} else {
+					mem.nil_node_id
+				}
+			}
+			.shorthand_property_assignment, .property_assignment {
+				fast_name_of(sf, cur)
+			}
+			.import_specifier, .export_specifier {
+				if !sf.tree.has_bit(cur, ast.nb_is_type_only) {
+					prop := sf.tree.get_node_field_row(cur, &ast.slot_property_name)
+					if prop != mem.nil_node_id { prop } else { fast_name_of(sf, cur) }
+				} else {
+					mem.nil_node_id
+				}
+			}
+			.array_type {
+				sf.tree.get_node_field_row(cur, &ast.slot_element_type)
+			}
+			.indexed_access_type {
+				sf.tree.get_node_field_row(cur, &ast.slot_object_type)
+			}
+			.union_type, .intersection_type {
+				sf.tree.list_at(sf.tree.get_list_field_row(cur, &ast.slot_types), 0)
 			}
 			else {
 				mem.nil_node_id

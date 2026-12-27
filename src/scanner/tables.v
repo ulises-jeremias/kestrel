@@ -2736,7 +2736,7 @@ pub const kw_len_mask_by_first = [
 ]!
 
 // lookup_keyword_words resolves 2..11-byte TS7 keywords directly from LE-packed (lo, hi) registers.
-@[inline; noalloc]
+@[noalloc; noinline]
 pub fn lookup_keyword_words(lo u64, hi u64, len int) ast.SyntaxKind {
 	match len {
 		2 {

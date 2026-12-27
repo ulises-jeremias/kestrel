@@ -3708,7 +3708,11 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		code := u8(walk & 0xf)
 		val := unsafe { words[base + slot_idx] }
 		if val != 0 {
-			if ((u32(1) << code) & walk_list_mask) != 0 {
+			// Bitmask 0x36 covers child node walks: walk_node (1), embedded_statement (2),
+			// function_body (4), iteration_body (5).
+			if _likely_(((u32(1) << code) & 0x36) != 0) {
+				b.bind_child_with_words(mem.NodeId(val), words)
+			} else if ((u32(1) << code) & walk_list_mask) != 0 {
 				b.bind_node_list(mem.NodeListId(val))
 			} else if code == ast.walk_modifier_list {
 				b.bind_modifier_list(mem.NodeListId(val))
@@ -3718,8 +3722,6 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 				if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
 					b.bind_token_with_flags(tok, tfl)
 				}
-			} else if code != ast.walk_stop {
-				b.bind_child_with_words(mem.NodeId(val), words)
 			}
 		}
 		walk >>= 4
