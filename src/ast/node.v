@@ -103,7 +103,7 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		n := initial_list_nodes + (initial_list_nodes >> 1)
 		if n < 24 { 24 } else { n }
 	}
-	raw_t := if is_dts_hint { cap_words / 160 } else { cap_words / 128 }
+	raw_t := if is_dts_hint { int((u64(cap_words) * 205) >> 15) } else { cap_words >> 7 }
 	est_t := if initial_texts > raw_t { initial_texts } else { raw_t }
 	clamped_t := if est_t < 8 {
 		u16(8)
@@ -136,7 +136,7 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		&mem.NodeId(mem.alloc_noscan_raw(uint(cap_nodes) * uint(sizeof(mem.NodeId))))
 	}
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
-	t.pool = mem.new_node_slab_pool(cap_words)
+	mem.init_node_slab_pool_into(mut t.pool, cap_words)
 	t.list_metas = wrap_noscan_metas(metas_ptr, 2, cap_metas)
 	t.list_nodes = wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
 	t.texts = []string{}

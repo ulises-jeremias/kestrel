@@ -852,6 +852,7 @@ pub fn (b &BoundFile) is_external_module_symbol(id mem.SymbolId) bool {
 
 // freeze shrinks unmanaged FlowPool, SymbolSlab, and SymbolTablePool slabs to fit
 // post-bind sizes when slack exceeds threshold. Safe on both unmanaged and snapshot BoundFiles.
+@[noinline]
 pub fn (mut b BoundFile) freeze() {
 	b.flows.freeze()
 	b.symbols.freeze()

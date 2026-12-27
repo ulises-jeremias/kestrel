@@ -379,7 +379,7 @@ pub struct Binder {
 pub mut:
 	sf                              &ast.SourceFileData = unsafe { nil }
 	bound                           &BoundFile          = unsafe { nil }
-	cached                          BinderAtoms
+	cached                          &BinderAtoms        = unsafe { nil }
 	container                       mem.NodeId
 	this_container                  mem.NodeId
 	block_scope_container           mem.NodeId
@@ -439,8 +439,12 @@ pub fn bind_source_file_into(mut out BoundFile, sf &ast.SourceFileData, opts mod
 	} else {
 		unsafe { sf.tree.atoms }
 	}
-	cached := init_binder_atoms(eff_atoms)
-	bind_source_file_with_atoms_into(mut out, sf, opts, eff_atoms, cached)
+	mut cached := init_binder_atoms(eff_atoms)
+	unsafe {
+		C.memset(voidptr(&out), 0, sizeof(BoundFile))
+	}
+	bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out, sf, &opts, eff_atoms, mut
+		cached)
 }
 
 // bind_source_file_with_atoms binds `sf` using pre-resolved atoms into a returned BoundFile.
@@ -466,13 +470,16 @@ pub fn bind_source_file_into_zeroed(mut out BoundFile, sf &ast.SourceFileData, o
 	} else {
 		unsafe { sf.tree.atoms }
 	}
-	cached := init_binder_atoms(eff_atoms)
-	bind_source_file_with_atoms_into_zeroed(mut out, sf, opts, eff_atoms, cached)
+	mut cached := init_binder_atoms(eff_atoms)
+	bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out, sf, &opts, eff_atoms, mut
+		cached)
 }
 
 // bind_source_file_with_atoms_into_zeroed binds `sf` using pre-resolved atoms directly into zeroed `out`.
 pub fn bind_source_file_with_atoms_into_zeroed(mut out BoundFile, sf &ast.SourceFileData, opts mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
-	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, &opts, eff_atoms, cached)
+	mut local_cached := cached
+	bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out, sf, &opts, eff_atoms, mut
+		local_cached)
 }
 
 // bind_source_file_into_zeroed_ref binds `sf` using `&opts` directly into caller-zeroed `out`.
@@ -482,8 +489,9 @@ pub fn bind_source_file_into_zeroed_ref(mut out BoundFile, sf &ast.SourceFileDat
 	} else {
 		unsafe { sf.tree.atoms }
 	}
-	cached := init_binder_atoms(eff_atoms)
-	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, opts, eff_atoms, cached)
+	mut cached := init_binder_atoms(eff_atoms)
+	bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out, sf, opts, eff_atoms, mut
+		cached)
 }
 
 // bind_source_file_into_uninit_ref binds `sf` using `&opts` directly into caller-allocated `out`
@@ -494,7 +502,7 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 	} else {
 		unsafe { sf.tree.atoms }
 	}
-	cached := init_binder_atoms(eff_atoms)
+	mut cached := init_binder_atoms(eff_atoms)
 	out.symbol = mem.nil_symbol_id
 	out.locals = nil_symbol_table_id
 	out.global_exports = nil_symbol_table_id
@@ -514,12 +522,54 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 	out.u_add_flags = UnmanagedMapU32{}
 	out.u_clr_flags = UnmanagedMapU32{}
 	out.node_to_jsdoc_throws = unsafe { empty_flat_map_u32 }
-	bind_source_file_with_atoms_into_zeroed_ref(mut out, sf, opts, eff_atoms, cached)
+	bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out, sf, opts, eff_atoms, mut
+		cached)
 }
 
 // bind_source_file_with_atoms_into_zeroed_ref binds `sf` using pre-resolved atoms and `&opts` into `out`.
 @[noinline]
 pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.SourceFileData, opts &mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
+	mut local_cached := cached
+	bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out, sf, opts, eff_atoms, mut
+		local_cached)
+}
+
+@[noinline]
+fn populate_js_reparsed_maps(mut b Binder, sf &ast.SourceFileData) {
+	for nid, _ in sf.jsdoc_cache {
+		n := mem.NodeId(nid)
+		k := sf.kind(n)
+		key := (i64(sf.pos(n)) << 32) | i64(u32(sf.end(n)))
+		if k == .js_type_alias_declaration {
+			b.js_reparsed_by_pos << PosNodeEntry{
+				key:  key
+				node: n
+			}
+		} else if k == .js_import_declaration {
+			b.js_imports_by_pos << PosNodeEntry{
+				key:  key
+				node: n
+			}
+		}
+	}
+}
+
+@[noinline]
+fn sort_bound_assignments(mut assignments []AssignmentInfo) {
+	mut is_sorted := true
+	for i := 1; i < assignments.len; i++ {
+		if assignments[i].pos < assignments[i - 1].pos {
+			is_sorted = false
+			break
+		}
+	}
+	if !is_sorted {
+		assignments.sort(a.pos < b.pos)
+	}
+}
+
+@[noinline]
+fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.SourceFileData, opts &mod.CompilerOptions, eff_atoms &mem.AtomTable, mut cached BinderAtoms) {
 	file_strict := opts.always_strict != .ts_false
 		|| sf.external_module_indicator != mem.nil_node_id
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
@@ -587,7 +637,7 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	mut b := Binder{
 		sf:                          unsafe { sf }
 		bound:                       unsafe { &out }
-		cached:                      cached
+		cached:                      unsafe { &cached }
 		file_is_strict:              file_strict
 		in_js_file:                  sf.is_js()
 		skip_flow:                   skip_flow
@@ -605,46 +655,22 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		js_imports_by_pos:           unsafe { empty_pos_node_entries }
 	}
 
-	if sf.is_js() && sf.jsdoc_cache.len > 0 {
-		for nid, _ in sf.jsdoc_cache {
-			n := mem.NodeId(nid)
-			k := sf.kind(n)
-			key := (i64(sf.pos(n)) << 32) | i64(u32(sf.end(n)))
-			if k == .js_type_alias_declaration {
-				b.js_reparsed_by_pos << PosNodeEntry{
-					key:  key
-					node: n
-				}
-			} else if k == .js_import_declaration {
-				b.js_imports_by_pos << PosNodeEntry{
-					key:  key
-					node: n
-				}
-			}
-		}
+	if _unlikely_(sf.is_js() && sf.jsdoc_cache.len > 0) {
+		populate_js_reparsed_maps(mut b, sf)
 	}
 
 	if !skip_flow {
 		b.bound.unreachable_flow = b.new_flow_node(flow_unreachable)
 	}
 	b.bind(sf.root)
-	if b.expando_assignments.len > 0 {
+	if _unlikely_(b.expando_assignments.len > 0) {
 		b.bind_deferred_expando_assignments()
 	}
 
 	b.bound.locals = b.bound.locals_of(sf.root)
 
-	if b.bound.assignments.len > 1 {
-		mut is_sorted := true
-		for i := 1; i < b.bound.assignments.len; i++ {
-			if b.bound.assignments[i].pos < b.bound.assignments[i - 1].pos {
-				is_sorted = false
-				break
-			}
-		}
-		if !is_sorted {
-			b.bound.assignments.sort(a.pos < b.pos)
-		}
+	if _unlikely_(b.bound.assignments.len > 1) {
+		sort_bound_assignments(mut b.bound.assignments)
 	}
 	b.bound.symbol_count = u32(b.bound.symbols.count())
 	b.bound.flow_count = u32(b.bound.flows.count())
