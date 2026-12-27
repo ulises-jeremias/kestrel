@@ -6,11 +6,15 @@ import scanner
 import sync
 
 $if (linux || macos) && !freestanding && !syscalls {
+	#include <pthread.h>
 	#include <sys/mman.h>
 
 	fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
 	fn C.mprotect(addr voidptr, len uint, prot int) int
 	fn C.munmap(addr voidptr, len uint) int
+	fn C.pthread_key_create(key &C.pthread_key_t, dtor voidptr) i32
+	fn C.pthread_getspecific(key C.pthread_key_t) voidptr
+	fn C.pthread_setspecific(key C.pthread_key_t, val voidptr) i32
 }
 
 // ============================================================================
@@ -20,6 +24,81 @@ $if (linux || macos) && !freestanding && !syscalls {
 // ============================================================================
 
 const flat_slab_page_bytes = u64(4096)
+const max_slab_tls_lanes = u32(32)
+const slab_tls_batch = u32(32)
+
+struct SlabLane {
+mut:
+	cur u32
+	end u32
+	pad [14]u32 // 64-byte cache-line isolation per thread
+}
+
+struct SlabTlsState {
+mut:
+	init_state u64
+	next_lane  u64
+	key        C.pthread_key_t
+}
+
+const g_slab_tls = &SlabTlsState{}
+
+@[noinline]
+fn checker_slab_lane_id_slow() u32 {
+	$if (linux || macos) && !freestanding && !syscalls {
+		mut st := unsafe { g_slab_tls }
+		for {
+			cur := mem.atomic_load_acq_u64(&st.init_state)
+			if cur == 2 {
+				break
+			}
+			if cur == 0 && mem.atomic_cas_acq_rel_u64(&st.init_state, 0, 1) {
+				rc := unsafe { C.pthread_key_create(&st.key, nil) }
+				mem.atomic_store_rel_u64(&st.init_state, if rc == 0 { u64(2) } else { u64(3) })
+				if rc != 0 {
+					return max_slab_tls_lanes
+				}
+				break
+			}
+			if cur == 3 {
+				return max_slab_tls_lanes
+			}
+		}
+		raw := unsafe { C.pthread_getspecific(st.key) }
+		if !isnil(raw) {
+			return u32(uint(raw)) - 1
+		}
+		lane := u32(mem.atomic_fetch_add_rlx_u64(&st.next_lane, 1))
+		if lane < max_slab_tls_lanes {
+			unsafe {
+				C.pthread_setspecific(st.key, voidptr(uint(lane + 1)))
+			}
+			return lane
+		}
+		unsafe {
+			C.pthread_setspecific(st.key, voidptr(uint(max_slab_tls_lanes + 1)))
+		}
+		return max_slab_tls_lanes
+	} $else {
+		return max_slab_tls_lanes
+	}
+}
+
+@[inline]
+fn checker_slab_lane_id() u32 {
+	$if (linux || macos) && !freestanding && !syscalls {
+		st := unsafe { g_slab_tls }
+		if _likely_(mem.atomic_load_acq_u64(&st.init_state) == 2) {
+			raw := unsafe { C.pthread_getspecific(st.key) }
+			if _likely_(!isnil(raw)) {
+				return u32(uint(raw)) - 1
+			}
+		}
+		return checker_slab_lane_id_slow()
+	} $else {
+		return max_slab_tls_lanes
+	}
+}
 
 pub struct FlatSlab[T] {
 pub:
@@ -31,10 +110,13 @@ pub mut:
 	reserve_bytes   u64
 	committed_bytes u64
 	step_bytes      u64
+	lanes           &SlabLane = unsafe { nil }
 	mu              sync.Mutex
-	// `mu` (40B on Linux) separates cache-line 0 (read-mostly base/committed_items)
-	// from hot atomic allocation cursor `len`.
-	len u64
+	// Isolate hot atomic allocation cursor `len` onto its own 64B cache line
+	// so `lock xadd` on `len` never invalidates `committed_items`, `mu`, or adjacent slabs.
+	pad_len_pre  [3]u64
+	len          u64
+	pad_len_post [7]u64
 }
 
 @[inline]
@@ -44,6 +126,17 @@ fn flat_slab_round_up(n u64, align u64) u64 {
 
 pub fn new_flat_slab[T](shared bool, reserve_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
 	return new_flat_slab_init[T](shared, reserve_bytes_in, flat_slab_page_bytes, step_bytes_in)
+}
+
+pub fn new_flat_slab_batched[T](shared bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
+	mut s := new_flat_slab_init[T](shared, reserve_bytes_in, init_bytes_in, step_bytes_in)
+	if shared {
+		s.lanes = mem.alloc_noscan_array[SlabLane](int(max_slab_tls_lanes))
+		if s.committed_items >= 48 {
+			s.len = 16 // align thread batch boundaries to 64B cache lines & 16-item tp_var_bits words
+		}
+	}
+	return s
 }
 
 pub fn new_flat_slab_init[T](shared bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
@@ -159,8 +252,39 @@ fn (mut s FlatSlab[T]) ensure_committed_sync(need_items u64) {
 	s.ensure_committed_locked(need_items)
 }
 
+@[direct_array_access; noinline]
+fn (mut s FlatSlab[T]) alloc_one_batched_slow(lane_id u32, val T) u32 {
+	mut l := unsafe { &s.lanes[lane_id] }
+	start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(slab_tls_batch)))
+	need := u64(start) + u64(slab_tls_batch)
+	if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
+		s.ensure_committed_sync(need)
+	}
+	l.cur = start + 1
+	l.end = start + slab_tls_batch
+	unsafe {
+		s.base[start] = val
+	}
+	return start
+}
+
 @[direct_array_access; inline]
 pub fn (mut s FlatSlab[T]) alloc_one_shared(val T) u32 {
+	if !isnil(s.lanes) {
+		lane_id := checker_slab_lane_id()
+		if _likely_(lane_id < max_slab_tls_lanes) {
+			mut l := unsafe { &s.lanes[lane_id] }
+			id := l.cur
+			if _likely_(id < l.end) {
+				l.cur = id + 1
+				unsafe {
+					s.base[id] = val
+				}
+				return id
+			}
+			return s.alloc_one_batched_slow(lane_id, val)
+		}
+	}
 	id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
 	if _unlikely_(u64(id) >= mem.atomic_load_acq_u64(&s.committed_items)) {
 		s.ensure_committed_sync(u64(id) + 1)
@@ -174,6 +298,21 @@ pub fn (mut s FlatSlab[T]) alloc_one_shared(val T) u32 {
 @[direct_array_access; inline]
 pub fn (mut s FlatSlab[T]) alloc_one(val T) u32 {
 	if s.shared {
+		if !isnil(s.lanes) {
+			lane_id := checker_slab_lane_id()
+			if _likely_(lane_id < max_slab_tls_lanes) {
+				mut l := unsafe { &s.lanes[lane_id] }
+				id := l.cur
+				if _likely_(id < l.end) {
+					l.cur = id + 1
+					unsafe {
+						s.base[id] = val
+					}
+					return id
+				}
+				return s.alloc_one_batched_slow(lane_id, val)
+			}
+		}
 		id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
 		if _unlikely_(u64(id) >= mem.atomic_load_acq_u64(&s.committed_items)) {
 			s.ensure_committed_sync(u64(id) + 1)
@@ -321,6 +460,10 @@ pub fn (mut s FlatSlab[T]) free() {
 			}
 		}
 		s.base = unsafe { nil }
+	}
+	if !isnil(s.lanes) {
+		mem.free_noscan(s.lanes)
+		s.lanes = unsafe { nil }
 	}
 	s.committed_items = 0
 	s.committed_bytes = 0
@@ -857,7 +1000,7 @@ fn (c &FastSharedPairCache) get_spill(b_idx u64, key u64) ?u32 {
 	b2 := (b_idx + 1) & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b2 * 8] }
 	for p in 0 .. 4 {
-		k := mem.atomic_load_acq_u64(unsafe { s_ptr + p })
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
 		if k == key {
 			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
 		}
@@ -876,7 +1019,7 @@ pub fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	b_idx := fast_pair_hash(key) & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
-		k := mem.atomic_load_acq_u64(unsafe { s_ptr + p })
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
 		if k == key {
 			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
 		}
@@ -900,13 +1043,13 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) 
 	for p in 0 .. 4 {
 		k_ptr := unsafe { s_ptr + p }
 		v_ptr := unsafe { s_ptr + 4 + p }
-		k := mem.atomic_load_acq_u64(k_ptr)
+		k := mem.atomic_load_rlx_u64(k_ptr)
 		if k == 0 {
 			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
 				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
 				return val
 			}
-			k2 := mem.atomic_load_acq_u64(k_ptr)
+			k2 := mem.atomic_load_rlx_u64(k_ptr)
 			if k2 == key {
 				return read_fast_pair_slot(v_ptr)
 			}
@@ -927,13 +1070,13 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	for p in 0 .. 4 {
 		k_ptr := unsafe { s_ptr + p }
 		v_ptr := unsafe { s_ptr + 4 + p }
-		k := mem.atomic_load_acq_u64(k_ptr)
+		k := mem.atomic_load_rlx_u64(k_ptr)
 		if k == 0 {
 			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
 				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
 				return val
 			}
-			k2 := mem.atomic_load_acq_u64(k_ptr)
+			k2 := mem.atomic_load_rlx_u64(k_ptr)
 			if k2 == key {
 				return read_fast_pair_slot(v_ptr)
 			}
@@ -1553,20 +1696,21 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	mut st := &TypeStore{
 		shared:             shared
 		atoms:              eff_atoms
-		types:              new_flat_slab_init[TypeData](shared, res_types, init_active, step_active)
-		signatures:         new_flat_slab_init[SignatureData](shared, res_big, init_active,
+		types:              new_flat_slab_batched[TypeData](shared, res_types, init_active,
+			step_active)
+		signatures:         new_flat_slab_batched[SignatureData](shared, res_big, init_active,
 			step_active)
 		type_lists:         new_flat_slab_init[u32](shared, res_big, init_active, step_active)
-		sig_lists:          new_flat_slab_init[u32](shared, res_med, init_active, step_active)
+		sig_lists:          new_flat_slab_batched[u32](shared, res_med, init_active, step_active)
 		tuple_elems:        new_flat_slab[TupleElementInfo](shared, res_med, step_big)
 		sig_params:         new_flat_slab[SignatureParam](shared, res_med, step_big)
-		props:              new_flat_slab_init[PropertyInfo](shared, res_big, init_active,
+		props:              new_flat_slab_batched[PropertyInfo](shared, res_big, init_active,
 			step_active)
 		prop_extras:        new_flat_slab[PropWriteExtra](shared, res_sm, step_sm)
 		prop_map_bufs:      new_flat_slab[PropMapBuf](shared, res_sm, step_sm)
 		sig_predicates:     new_flat_slab[TypePredicate](shared, res_sm, step_big)
 		indices:            new_flat_slab[IndexInfo](shared, res_med, step_big)
-		members:            new_flat_slab_init[ResolvedMembers](shared, res_types, init_active,
+		members:            new_flat_slab_batched[ResolvedMembers](shared, res_types, init_active,
 			step_active)
 		members_ids:        new_flat_slab[u64](shared, res_med, step_med)
 		rm_plain_layouts:   new_flat_slab[u64](shared, res_med, step_med)
@@ -1574,7 +1718,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		lazy_members:       new_flat_slab[LazyMembers](shared, res_med, step_big)
 		lazy_members_ids:   new_flat_slab[u64](shared, res_med, step_med)
 		lazy_prop_types:    new_flat_slab[u64](shared, res_med, step_med)
-		mappers:            new_flat_slab_init[MapperData](shared, res_med, init_active,
+		mappers:            new_flat_slab_batched[MapperData](shared, res_med, init_active,
 			step_active)
 		mapper_pairs:       new_flat_slab_init[MapperPair](shared, res_med, init_active,
 			step_active)
@@ -2156,8 +2300,11 @@ pub fn (st &TypeStore) tuple_elem_at(idx u32) TupleElementInfo {
 
 @[direct_array_access; inline]
 pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?PropertyInfo {
-	p_base := st.props.view_ptr(start, len)
-	if !isnil(p_base) {
+	if _unlikely_(len == 0 || atom == mem.empty_atom_id) {
+		return none
+	}
+	if _likely_(start != 0 && !isnil(st.props.base)) {
+		p_base := unsafe { &st.props.base[start] }
 		n := int(len)
 		mut i := 0
 		for i + 4 <= n {
@@ -2457,8 +2604,8 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 	if rm.props_len >= 24 {
 		return st.find_property_index_simd_in_members(rm, atom)
 	}
-	p_base := st.props.view_ptr(rm.props_start, rm.props_len)
-	if !isnil(p_base) {
+	if _likely_(rm.props_start != 0 && !isnil(st.props.base)) {
+		p_base := unsafe { &st.props.base[rm.props_start] }
 		n := int(rm.props_len)
 		mut i := 0
 		for i + 4 <= n {
@@ -4106,28 +4253,33 @@ pub fn (st &TypeStore) is_sig_concrete_type(m mem.TypeId) bool {
 	if m == st.resolving_type || m == st.error_type || m == st.wildcard_type || m == st.auto_type {
 		return false
 	}
-	f := st.flags(m)
-	if (f & (tf_string | tf_number | tf_boolean | tf_void | tf_undefined | tf_null | tf_never | tf_unknown | tf_big_int | tf_es_symbol | tf_any | tf_literal | tf_unique_es_symbol)) != 0 {
+	d := st.types.get(u32(m))
+	if (d.flags & (tf_string | tf_number | tf_boolean | tf_void | tf_undefined | tf_null | tf_never | tf_unknown | tf_big_int | tf_es_symbol | tf_any | tf_literal | tf_unique_es_symbol)) != 0 {
 		return true
 	}
-	d := st.get(m)
-	return (st.get_tp_var_bits(m) & 0xf) == 5 && d.kind != .interface
-		&& (d.object_flags & (of_class | of_alias_target)) == 0
+	if d.kind == .interface || (d.object_flags & (of_class | of_alias_target)) != 0 {
+		return false
+	}
+	ib := d.extra_u8 >> 4
+	b := if ib != 0 { ib } else { st.get_tp_var_bits_side(m) }
+	return (b & 0xf) == 5
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (st &TypeStore) stamp_sig_no_free_tv(mut sig SignatureData, has_pred bool, pred TypePredicate) {
 	sig.sig_bits &= ~sig_bit_no_free_tv
 	if sig.type_params_len == 0 && sig.resolved_ret_type != mem.nil_type_id
-		&& (sig.sig_bits & sig_bit_lazy_shell) == 0
+		&& (sig.sig_bits & sig_bit_lazy_shell) == 0 && sig.params_len <= 8
 		&& st.is_sig_concrete_type(sig.resolved_ret_type)
 		&& st.is_sig_concrete_type(sig.this_param_type)
-		&& (!has_pred || st.is_sig_concrete_type(pred.target_type))
-		&& sig.params_len <= 8 {
-		for i in 0 .. sig.params_len {
-			pt := st.sig_param_at(sig.params_start + i).param_type
-			if pt == mem.nil_type_id || !st.is_sig_concrete_type(pt) {
-				return
+		&& (!has_pred || st.is_sig_concrete_type(pred.target_type)) {
+		if sig.params_len > 0 {
+			p_ptr := unsafe { &st.sig_params.base[sig.params_start] }
+			for i in 0 .. sig.params_len {
+				pt := unsafe { p_ptr[i].param_type }
+				if pt == mem.nil_type_id || !st.is_sig_concrete_type(pt) {
+					return
+				}
 			}
 		}
 		sig.sig_bits |= sig_bit_no_free_tv
@@ -4387,13 +4539,16 @@ fn create_merged_mapper_cb(raw voidptr) u32 {
 @[direct_array_access; noinline]
 fn (st &TypeStore) compute_fn_tp_bits_slow(sig mem.SignatureId) u8 {
 	s := st.signatures.get_unchecked(u32(sig))
-	if (st.known_tp_var_mask(s.this_param_type) & 5) != 5
-		|| (st.known_tp_var_mask(s.resolved_ret_type) & 5) != 5 {
+	if (st.known_tp_var_mask(s.resolved_ret_type) & 5) != 5
+		|| (st.known_tp_var_mask(s.this_param_type) & 5) != 5 {
 		return 0
 	}
-	for i in 0 .. s.params_len {
-		if (st.known_tp_var_mask(st.sig_params.get_unchecked(s.params_start + i).param_type) & 5) != 5 {
-			return 0
+	if s.params_len > 0 {
+		p_ptr := unsafe { &st.sig_params.base[s.params_start] }
+		for i in 0 .. s.params_len {
+			if (st.known_tp_var_mask(unsafe { p_ptr[i].param_type }) & 5) != 5 {
+				return 0
+			}
 		}
 	}
 	return 5
@@ -4450,15 +4605,29 @@ fn (mut st TypeStore) create_fn_type_shared_miss(sig mem.SignatureId, eff_flags 
 		st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
 	}
 	ptr := unsafe { &st.fn_types_by_sig.base[idx] }
-	val_shifted := u64(tid) << shift
-	for {
-		cur := mem.atomic_load_acq_u64(ptr)
-		ex := u32(cur >> shift)
-		if _unlikely_(ex != 0) {
-			return mem.TypeId(ex)
+	if shift == 0 {
+		val_lo := u64(tid)
+		for {
+			cur := mem.atomic_load_acq_u64(ptr)
+			ex := u32(cur)
+			if _unlikely_(ex != 0) {
+				return mem.TypeId(ex)
+			}
+			if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | val_lo) {
+				return tid
+			}
 		}
-		if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | val_shifted) {
-			return tid
+	} else {
+		val_hi := u64(tid) << 32
+		for {
+			cur := mem.atomic_load_acq_u64(ptr)
+			ex := u32(cur >> 32)
+			if _unlikely_(ex != 0) {
+				return mem.TypeId(ex)
+			}
+			if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | val_hi) {
+				return tid
+			}
 		}
 	}
 	return tid
@@ -4589,6 +4758,7 @@ fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem
 	return MapperId(res)
 }
 
+@[inline]
 pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.TypeId) MapperId {
 	if src == mem.nil_type_id {
 		return nil_mapper_id
