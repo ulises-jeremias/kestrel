@@ -300,20 +300,31 @@ fn (e &WorkerModResCacheEntry) is_js_from_nm() bool {
 struct WorkerModResSlot {
 mut:
 	hash      u64
-	off       u32
-	dir_len   u16
+	spec_off  u32
+	dir_idx   u16
 	spec_len  u16
 	mode      u8
 	entry_idx i32
 }
 
+struct WorkerModResDir {
+	hash u64
+	off  u32
+	len  u16
+}
+
 // WorkerModResCache is a per-worker unmanaged open-addressed module resolution cache
-// that keys by `(file_dir, module_specifier, resolution_mode)` directly from byte pointers
-// without building `'${dir}\x00${spec}\x00${mode}'` V strings on cache hits.
+// that deduplicates `file_dir` strings in `key_arena` and keys by `(dir_idx, spec, mode)`
+// directly from byte pointers without allocating V strings on cache hits.
 struct WorkerModResCache {
 mut:
 	slots         []WorkerModResSlot
 	key_arena     []u8
+	dirs          []WorkerModResDir
+	dir_slots     []u32
+	dir_mask      u32
+	dir_grow      int
+	last_dir_idx  i32 = -1
 	entries       []WorkerModResCacheEntry
 	diag_resolved []tsmod.ResolvedModule
 	mask          u32
@@ -363,6 +374,132 @@ fn hash_mod_res_key(dir string, spec string, mode u8) u64 {
 	return h | u64(1)
 }
 
+@[ignore_overflow; inline; noalloc]
+fn hash_dir_bytes(dir string) u64 {
+	mut h := u64(0xcbf29ce484222325)
+	unsafe {
+		dp := dir.str
+		mut i := 0
+		for i + 8 <= dir.len {
+			w := u64(dp[i]) | (u64(dp[i + 1]) << 8) | (u64(dp[i + 2]) << 16) | (u64(dp[i + 3]) << 24) | (u64(dp[i + 4]) << 32) | (u64(dp[i + 5]) << 40) | (u64(dp[i + 6]) << 48) | (u64(dp[i + 7]) << 56)
+			h ^= w
+			h *= u64(0x9e3779b97f4a7c15)
+			h ^= h >> 29
+			i += 8
+		}
+		for i < dir.len {
+			h ^= u64(dp[i])
+			h *= u64(0x100000001b3)
+			i++
+		}
+	}
+	h ^= h >> 33
+	h *= u64(0xff51afd7ed558ccd)
+	h ^= h >> 33
+	return h | u64(1)
+}
+
+@[direct_array_access]
+fn (mut c WorkerModResCache) rehash_dirs(new_cap int) {
+	mut old := unsafe { c.dir_slots }
+	mut next := mem.make_unmanaged_array[u32](new_cap, new_cap)
+	c.dir_slots = next
+	c.dir_mask = u32(new_cap - 1)
+	c.dir_grow = (new_cap * 3) >> 2
+	for i in 0 .. old.len {
+		idx1 := old[i]
+		if idx1 != 0 {
+			d := c.dirs[idx1 - 1]
+			mut si := u32(d.hash) & c.dir_mask
+			for c.dir_slots[si] != 0 {
+				si = (si + 1) & c.dir_mask
+			}
+			c.dir_slots[si] = idx1
+		}
+	}
+	mem.free_unmanaged_array(mut old)
+}
+
+@[direct_array_access]
+fn (mut c WorkerModResCache) append_arena_bytes(s string) u32 {
+	off := u32(c.key_arena.len)
+	if s.len == 0 {
+		return off
+	}
+	need := c.key_arena.len + s.len
+	if need > c.key_arena.cap {
+		mem.grow_unmanaged_array_raw(mut c.key_arena, need)
+	}
+	unsafe {
+		if s.len <= 24 {
+			dst := &c.key_arena[off]
+			for i in 0 .. s.len {
+				dst[i] = s[i]
+			}
+		} else {
+			C.memcpy(&c.key_arena[off], s.str, s.len)
+		}
+		c.key_arena.len = need
+	}
+	return off
+}
+
+@[direct_array_access]
+fn (mut c WorkerModResCache) intern_dir_idx(dir string) i32 {
+	if c.last_dir_idx >= 0 {
+		d := unsafe { &c.dirs[c.last_dir_idx] }
+		if int(d.len) == dir.len
+			&& (dir.len == 0 || unsafe { mem.mem_eq_simd(&c.key_arena[d.off], dir.str, dir.len) }) {
+			return c.last_dir_idx
+		}
+	}
+	if c.dirs.len >= 65534 {
+		return -1
+	}
+	if c.dir_slots.len == 0 {
+		c.rehash_dirs(64)
+		if c.dirs.cap == 0 {
+			c.dirs = mem.make_unmanaged_array_raw[WorkerModResDir](64, 0)
+		}
+	} else if c.dirs.len >= c.dir_grow {
+		c.rehash_dirs(c.dir_slots.len * 2)
+	}
+	dh := hash_dir_bytes(dir)
+	mut si := u32(dh) & c.dir_mask
+	for {
+		idx1 := c.dir_slots[si]
+		if idx1 == 0 {
+			di := i32(c.dirs.len)
+			doff := c.append_arena_bytes(dir)
+			if c.dirs.len >= c.dirs.cap {
+				mem.grow_unmanaged_array_raw(mut c.dirs, c.dirs.len + 1)
+			}
+			unsafe {
+				mut dp := &WorkerModResDir(c.dirs.data)
+				dp[c.dirs.len] = WorkerModResDir{
+					hash: dh
+					off:  doff
+					len:  u16(dir.len)
+				}
+				mut a := &array(&c.dirs)
+				a.len++
+			}
+			c.dir_slots[si] = u32(di + 1)
+			c.last_dir_idx = di
+			return di
+		}
+		di := i32(idx1 - 1)
+		d := unsafe { &c.dirs[di] }
+		if d.hash == dh && int(d.len) == dir.len
+			&& (dir.len == 0 || unsafe { mem.mem_eq_simd(&c.key_arena[d.off], dir.str, dir.len) }) {
+			c.last_dir_idx = di
+			return di
+		}
+		si = (si + 1) & c.dir_mask
+	}
+	return -1
+}
+
 @[direct_array_access]
 fn (mut c WorkerModResCache) rehash(new_cap int) {
 	mut old := unsafe { c.slots }
@@ -396,13 +533,16 @@ fn (c &WorkerModResCache) get_idx_hashed(dir string, spec string, mode u8, h u64
 		if s.hash == 0 {
 			return -1
 		}
-		if s.hash == h && s.mode == mode && s.dir_len == u16(dir.len)
-			&& s.spec_len == u16(spec.len) {
-			unsafe {
-				base := &c.key_arena[s.off]
-				if (dir.len == 0 || mem.mem_eq_simd(base, dir.str, dir.len))
-					&& (spec.len == 0 || mem.mem_eq_simd(base + dir.len, spec.str, spec.len)) {
-					return s.entry_idx
+		if s.hash == h && s.mode == mode && s.spec_len == u16(spec.len)
+			&& int(s.dir_idx) < c.dirs.len {
+			d := unsafe { &c.dirs[s.dir_idx] }
+			if int(d.len) == dir.len {
+				unsafe {
+					if (dir.len == 0 || mem.mem_eq_simd(&c.key_arena[d.off], dir.str, dir.len))
+						&& (spec.len == 0
+							|| mem.mem_eq_simd(&c.key_arena[s.spec_off], spec.str, spec.len)) {
+						return s.entry_idx
+					}
 				}
 			}
 		}
@@ -412,88 +552,94 @@ fn (c &WorkerModResCache) get_idx_hashed(dir string, spec string, mode u8, h u64
 }
 
 @[direct_array_access]
-fn (mut c WorkerModResCache) push_entry(entry &WorkerModResCacheEntry) i32 {
+fn (mut c WorkerModResCache) alloc_entry_slot() i32 {
 	idx := i32(c.entries.len)
 	$if !gcboehm ? {
 		if c.entries.cap == 0 {
-			c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](512, 0)
+			c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](256, 0)
 		} else if c.entries.len >= c.entries.cap {
 			mem.grow_unmanaged_array_raw(mut c.entries, c.entries.len + 1)
 		}
 		unsafe {
-			mut entries_ptr := &WorkerModResCacheEntry(c.entries.data)
-			entries_ptr[c.entries.len] = *entry
 			mut a := &array(&c.entries)
 			a.len++
 		}
 	} $else {
 		if c.entries.cap == 0 {
-			c.entries = []WorkerModResCacheEntry{cap: 512}
+			c.entries = []WorkerModResCacheEntry{cap: 256}
 		}
-		c.entries << unsafe { *entry }
+		c.entries << WorkerModResCacheEntry{}
 	}
 	return idx
 }
 
 @[direct_array_access]
 fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64, entry &WorkerModResCacheEntry) i32 {
+	return c.put_hashed_fields(dir, spec, mode, h, entry.target_abs, entry.target_canon,
+		entry.package_id_key, entry.diag_idx, entry.flags)
+}
+
+@[direct_array_access]
+fn (mut c WorkerModResCache) put_hashed_fields(dir string, spec string, mode u8, h u64, target_abs string, target_canon string, package_id_key string, diag_idx i32, flags u8) i32 {
 	if dir.len > 65535 || spec.len > 65535 {
-		return c.push_entry(entry)
+		e_idx := c.alloc_entry_slot()
+		unsafe {
+			mut dst := &(&WorkerModResCacheEntry(c.entries.data))[e_idx]
+			dst.target_abs = target_abs
+			dst.target_canon = target_canon
+			dst.package_id_key = package_id_key
+			dst.diag_idx = diag_idx
+			dst.flags = flags
+		}
+		return e_idx
 	}
 	if c.slots.len == 0 {
-		c.rehash(512)
-		if c.key_arena.cap < 65536 {
-			mem.grow_unmanaged_array_raw(mut c.key_arena, 65536)
+		c.rehash(256)
+		if c.key_arena.cap < 16384 {
+			mem.grow_unmanaged_array_raw(mut c.key_arena, 16384)
 		}
-		if c.entries.cap < 512 {
+		if c.entries.cap < 256 {
 			$if !gcboehm ? {
-				c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](512,
+				c.entries = mem.make_unmanaged_array_raw[WorkerModResCacheEntry](256,
 					0)
 			} $else {
-				c.entries = []WorkerModResCacheEntry{cap: 512}
+				c.entries = []WorkerModResCacheEntry{cap: 256}
 			}
 		}
 	} else if c.len >= c.grow {
 		c.rehash(c.slots.len * 2)
 	}
+	dir_idx := c.intern_dir_idx(dir)
+	if dir_idx < 0 {
+		e_idx := c.alloc_entry_slot()
+		unsafe {
+			mut dst := &(&WorkerModResCacheEntry(c.entries.data))[e_idx]
+			dst.target_abs = target_abs
+			dst.target_canon = target_canon
+			dst.package_id_key = package_id_key
+			dst.diag_idx = diag_idx
+			dst.flags = flags
+		}
+		return e_idx
+	}
 	mut idx := u32(h) & c.mask
 	for {
 		s := c.slots[idx]
 		if s.hash == 0 {
-			e_idx := c.push_entry(entry)
-			off := u32(c.key_arena.len)
-			need := c.key_arena.len + dir.len + spec.len
-			if need > c.key_arena.cap {
-				mem.grow_unmanaged_array_raw(mut c.key_arena, need)
-			}
+			e_idx := c.alloc_entry_slot()
 			unsafe {
-				if dir.len > 0 {
-					if dir.len <= 24 {
-						dst := &c.key_arena[off]
-						for di in 0 .. dir.len {
-							dst[di] = dir[di]
-						}
-					} else {
-						C.memcpy(&c.key_arena[off], dir.str, dir.len)
-					}
-				}
-				if spec.len > 0 {
-					sp_off := int(off) + dir.len
-					if spec.len <= 24 {
-						sdst := &c.key_arena[sp_off]
-						for si in 0 .. spec.len {
-							sdst[si] = spec[si]
-						}
-					} else {
-						C.memcpy(&c.key_arena[sp_off], spec.str, spec.len)
-					}
-				}
-				c.key_arena.len = need
+				mut dst := &(&WorkerModResCacheEntry(c.entries.data))[e_idx]
+				dst.target_abs = target_abs
+				dst.target_canon = target_canon
+				dst.package_id_key = package_id_key
+				dst.diag_idx = diag_idx
+				dst.flags = flags
 			}
+			spec_off := c.append_arena_bytes(spec)
 			c.slots[idx] = WorkerModResSlot{
 				hash:      h
-				off:       off
-				dir_len:   u16(dir.len)
+				spec_off:  spec_off
+				dir_idx:   u16(dir_idx)
 				spec_len:  u16(spec.len)
 				mode:      mode
 				entry_idx: e_idx
@@ -501,13 +647,17 @@ fn (mut c WorkerModResCache) put_hashed(dir string, spec string, mode u8, h u64,
 			c.len++
 			return e_idx
 		}
-		if s.hash == h && s.mode == mode && s.dir_len == u16(dir.len)
+		if s.hash == h && s.mode == mode && s.dir_idx == u16(dir_idx)
 			&& s.spec_len == u16(spec.len) {
 			unsafe {
-				base := &c.key_arena[s.off]
-				if (dir.len == 0 || mem.mem_eq_simd(base, dir.str, dir.len))
-					&& (spec.len == 0 || mem.mem_eq_simd(base + dir.len, spec.str, spec.len)) {
-					c.entries[s.entry_idx] = *entry
+				if spec.len == 0
+					|| mem.mem_eq_simd(&c.key_arena[s.spec_off], spec.str, spec.len) {
+					mut dst := &(&WorkerModResCacheEntry(c.entries.data))[s.entry_idx]
+					dst.target_abs = target_abs
+					dst.target_canon = target_canon
+					dst.package_id_key = package_id_key
+					dst.diag_idx = diag_idx
+					dst.flags = flags
 					return s.entry_idx
 				}
 			}
@@ -521,13 +671,13 @@ fn (mut c WorkerModResCache) reserve_init(slots_cap int) {
 	if c.slots.len != 0 || slots_cap <= 0 {
 		return
 	}
-	mut pow2 := 512
+	mut pow2 := 256
 	for pow2 < slots_cap {
 		pow2 <<= 1
 	}
 	c.rehash(pow2)
-	if c.key_arena.cap < 65536 {
-		mem.grow_unmanaged_array_raw(mut c.key_arena, 65536)
+	if c.key_arena.cap < 16384 {
+		mem.grow_unmanaged_array_raw(mut c.key_arena, 16384)
 	}
 	ent_cap := (pow2 * 3) >> 2
 	if c.entries.cap < ent_cap {
@@ -542,9 +692,14 @@ fn (mut c WorkerModResCache) reserve_init(slots_cap int) {
 fn (mut c WorkerModResCache) free() {
 	mem.free_unmanaged_array(mut c.slots)
 	mem.free_unmanaged_array(mut c.key_arena)
+	mem.free_unmanaged_array(mut c.dirs)
+	mem.free_unmanaged_array(mut c.dir_slots)
 	c.mask = 0
 	c.len = 0
 	c.grow = 0
+	c.dir_mask = 0
+	c.dir_grow = 0
+	c.last_dir_idx = -1
 	$if !gcboehm ? {
 		mem.free_unmanaged_array(mut c.entries)
 		if c.diag_resolved.cap > 0 {
@@ -1046,7 +1201,7 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 	}
 	mut local_res := WorkerModResCache{}
 	mut worker_nc := scanner.acquire_name_cache(atoms)
-	mut klib_scratch := []u8{cap: 65536}
+	mut klib_scratch := []u8{}
 	mut dyn_remap_buf := []mem.AtomId{}
 	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(262145)) }
 	for queue.len > 0 {
@@ -1084,8 +1239,16 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 	queue.free()
 	local_res.free()
 	scanner.release_name_cache(mut worker_nc, atoms)
+	if klib_scratch.cap > 0 {
+		$if !gcboehm ? {
+			mem.free_unmanaged_array(mut klib_scratch)
+		} $else {
+			unsafe {
+				klib_scratch.free()
+			}
+		}
+	}
 	unsafe {
-		klib_scratch.free()
 		if !isnil(read_scratch) {
 			mem.free_noscan(read_scratch)
 		}
@@ -1509,14 +1672,6 @@ pub fn create_program(opts ProgramOptions) &Program {
 		parsed_pool.slot_ptr(qi).job = j
 	}
 	mut res_mode_cache := DirResModeCache{}
-	mut total_parse_ns := u64(0)
-	mut total_bind_ns := u64(0)
-	mut total_res_ns := u64(0)
-	mut total_read_ns := u64(0)
-	mut total_snap_ns := u64(0)
-	mut total_mode_ns := u64(0)
-	mut total_imp_ns := u64(0)
-	mut total_extra_ns := u64(0)
 	wave_cnt := 1
 	t_roots_done := time.sys_mono_now()
 
@@ -1559,12 +1714,31 @@ pub fn create_program(opts ProgramOptions) &Program {
 	res_mode_cache.free()
 
 	t_bfs_done := time.sys_mono_now()
+	t_dfs_done := finalize_program_graph_cold(&opts, mut prog, cur_dir, lib_dir_canon,
+		case_sensitive, is_inc, dedup_pkgs, explain, trace_res, owns_dir_cache, mut initial_queue, mut
+		seen_pool, mut parsed_pool)
+	finish_create_program_timings_cold(mut prog, &parsed_pool, t_start, t_init_done,
+		t_roots_done, t_bfs_done, t_dfs_done, wave_cnt, trace)
+	return prog
+}
+
+@[noinline]
+fn finish_create_program_timings_cold(mut prog Program, parsed_pool &ParsedResultPool, t_start i64, t_init_done i64, t_roots_done i64, t_bfs_done i64, t_dfs_done i64, wave_cnt int, trace bool) {
+	mut total_parse_ns := u64(0)
+	mut total_bind_ns := u64(0)
+	mut total_res_ns := u64(0)
+	mut total_read_ns := u64(0)
+	mut total_snap_ns := u64(0)
+	mut total_mode_ns := u64(0)
+	mut total_imp_ns := u64(0)
+	mut total_extra_ns := u64(0)
 	bfs_elapsed := u64(t_bfs_done - t_roots_done)
 	mut sum_parse := u64(0)
 	mut sum_bind := u64(0)
 	mut sum_res := u64(0)
-	for p_i in 0 .. parsed_pool.len {
-		r := parsed_pool.slot_ptr(p_i)
+	mut pool := unsafe { parsed_pool }
+	for p_i in 0 .. pool.len {
+		r := pool.slot_ptr(p_i)
 		sum_parse += r.parse_ns
 		sum_bind += r.bind_ns
 		sum_res += r.resolve_ns
@@ -1582,20 +1756,13 @@ pub fn create_program(opts ProgramOptions) &Program {
 	} else {
 		total_parse_ns = bfs_elapsed
 	}
-	_ = wave_cnt
-
-	t_dfs_done := finalize_program_graph_cold(&opts, mut prog, cur_dir, lib_dir_canon,
-		case_sensitive, is_inc, dedup_pkgs, explain, trace_res, owns_dir_cache, mut initial_queue, mut
-		seen_pool, mut parsed_pool)
-
 	prog.stats.parse_time_ns = total_parse_ns
 	prog.stats.bind_time_ns = total_bind_ns
 	t_end := time.sys_mono_now()
 	if trace {
 		eprintln('[TRACE create_program] init=${f64(t_init_done - t_start) / 1e6:.1f}ms roots=${f64(t_roots_done - t_init_done) / 1e6:.1f}ms waves(${wave_cnt})=${f64(t_bfs_done - t_roots_done) / 1e6:.1f}ms (parse=${f64(total_parse_ns) / 1e6:.1f}ms bind=${f64(total_bind_ns) / 1e6:.1f}ms res=${f64(total_res_ns) / 1e6:.1f}ms) [sum: read=${f64(total_read_ns) / 1e6:.1f}ms snap=${f64(total_snap_ns) / 1e6:.1f}ms mode=${f64(total_mode_ns) / 1e6:.1f}ms imp=${f64(total_imp_ns) / 1e6:.1f}ms extra=${f64(total_extra_ns) / 1e6:.1f}ms] dfs=${f64(t_dfs_done - t_bfs_done) / 1e6:.1f}ms post=${f64(t_end - t_dfs_done) / 1e6:.1f}ms total=${f64(t_end - t_start) / 1e6:.1f}ms files=${prog.files.len}')
 	}
-	prog.stats.total_time_ns = time.sys_mono_now() - t_start
-	return prog
+	prog.stats.total_time_ns = t_end - t_start
 }
 
 const prog_pool_chunk_shift = 8
@@ -2032,7 +2199,11 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 		scanner.release_name_cache(mut worker_nc, p.atoms)
 		unsafe {
 			if klib_scratch.cap > 0 {
-				klib_scratch.free()
+				$if !gcboehm ? {
+					mem.free_unmanaged_array(mut klib_scratch)
+				} $else {
+					klib_scratch.free()
+				}
 			}
 			if !isnil(read_scratch) {
 				mem.free_noscan(read_scratch)
@@ -2608,17 +2779,11 @@ fn resolve_and_cache_import_miss(eff_res &tsmod.ModuleResolver, mut local_res Wo
 		if is_js_from_nm {
 			flags |= wmr_flag_is_js_nm
 		}
-		new_entry := WorkerModResCacheEntry{
-			target_abs:     t_abs
-			target_canon:   t_canon
-			package_id_key: pkg_k
-			diag_idx:       d_idx
-			flags:          flags
-		}
-		return local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h, &new_entry)
+		return local_res.put_hashed_fields(file_dir, mod_spec, u8(imp_mode), res_h,
+			t_abs, t_canon, pkg_k, d_idx, flags)
 	}
-	new_entry := WorkerModResCacheEntry{}
-	return local_res.put_hashed(file_dir, mod_spec, u8(imp_mode), res_h, &new_entry)
+	return local_res.put_hashed_fields(file_dir, mod_spec, u8(imp_mode), res_h, '', '',
+		'', -1, 0)
 }
 
 @[noinline]
@@ -3474,9 +3639,6 @@ fn read_os_source_fast_buf_ex(path string, scratch &u8, scratch_cap int, borrow_
 
 @[noinline]
 fn handle_lib_fast_snapshot_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, drop_no_check bool, want_diag_times bool, trace_timings bool, mut res ParsedFileJobResult) bool {
-	if klib_scratch.cap == 0 {
-		klib_scratch = []u8{cap: 65536}
-	}
 	if dyn_remap_buf.cap == 0 {
 		dyn_remap_buf = mem.make_unmanaged_array_raw[mem.AtomId](512, 0)
 	}

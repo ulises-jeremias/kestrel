@@ -998,6 +998,51 @@ fn (c &ShardedDirCache) probe_os_kind(path string) u8 {
 	}
 }
 
+@[noinline]
+fn (c &ShardedDirCache) probe_os_kind_symlink_target(path string) u8 {
+	if path.len == 0 {
+		return vfs_kind_missing
+	}
+	$if linux && !freestanding && !syscalls {
+		mut s := C.stat{}
+		mut rc := -1
+		unsafe {
+			if path.str[path.len] == 0 {
+				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
+					voidptr(&s), voidptr(i64(0))))
+			} else if path.len < 4096 {
+				mut buf := [4096]u8{}
+				C.memcpy(&buf[0], path.str, path.len)
+				buf[path.len] = 0
+				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
+					voidptr(&s), voidptr(i64(0))))
+			} else {
+				pz := path.clone()
+				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(pz.str),
+					voidptr(&s), voidptr(i64(0))))
+				pz.free()
+			}
+		}
+		if rc != 0 {
+			return vfs_kind_missing
+		}
+		m := s.st_mode & os.s_ifmt
+		if m == os.s_ifdir {
+			return vfs_kind_sym_dir
+		}
+		if m == os.s_ifreg {
+			return vfs_kind_sym_file
+		}
+		return vfs_kind_missing
+	}
+	st := os.stat(path) or { return vfs_kind_missing }
+	return match st.get_filetype() {
+		.directory { vfs_kind_sym_dir }
+		.regular { vfs_kind_sym_file }
+		else { vfs_kind_missing }
+	}
+}
+
 fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) {
 	if nread <= 0 {
 		return
@@ -1287,14 +1332,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 		}
 	}
 	if prev == vfs_kind_symlink {
-		probed := self.probe_os_kind(norm)
-		stored := if probed == vfs_kind_dir {
-			vfs_kind_sym_dir
-		} else if probed == vfs_kind_file {
-			vfs_kind_sym_file
-		} else {
-			probed
-		}
+		stored := self.probe_os_kind_symlink_target(norm)
 		self.shards[si].kind_.set(norm, stored)
 		self.shards[si].mu.unlock()
 		self.shards[si].scan_mu.unlock()
@@ -1679,13 +1717,27 @@ fn append_vfs_special_entry(mut res fs.AccessibleEntries, dir string, has_slash 
 	if d_type == vfs_dt_lnk {
 		res.symlinks << name
 		if build_vfs_cpath_buf(cptr, 4096, dir, has_slash, bptr, nlen) {
-			cpath := unsafe { &char(cptr) }
-			if unsafe { C.stat(cpath, &st) } == 0 {
-				m := st.st_mode & os.s_ifmt
-				if m == os.s_ifdir {
-					res.directories << name
-				} else if m == os.s_ifreg {
-					res.files << name
+			$if linux && !freestanding && !syscalls {
+				if unsafe {
+					C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(cptr),
+						voidptr(&st), voidptr(i64(0)))
+				} == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
+						res.directories << name
+					} else if m == os.s_ifreg {
+						res.files << name
+					}
+				}
+			} $else {
+				cpath := unsafe { &char(cptr) }
+				if unsafe { C.stat(cpath, &st) } == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
+						res.directories << name
+					} else if m == os.s_ifreg {
+						res.files << name
+					}
 				}
 			}
 		} else {
@@ -1702,23 +1754,50 @@ fn append_vfs_special_entry(mut res fs.AccessibleEntries, dir string, has_slash 
 		return
 	}
 	if build_vfs_cpath_buf(cptr, 4096, dir, has_slash, bptr, nlen) {
-		cpath := unsafe { &char(cptr) }
-		if unsafe { C.lstat(cpath, &lst) } == 0 {
-			lm := lst.st_mode & os.s_ifmt
-			if lm == os.s_iflnk {
-				res.symlinks << name
-				if unsafe { C.stat(cpath, &st) } == 0 {
-					m := st.st_mode & os.s_ifmt
-					if m == os.s_ifdir {
-						res.directories << name
-					} else if m == os.s_ifreg {
-						res.files << name
+		$if linux && !freestanding && !syscalls {
+			if unsafe {
+				C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(cptr), voidptr(&lst),
+					voidptr(i64(0x100)))
+			} == 0 {
+				lm := lst.st_mode & os.s_ifmt
+				if lm == os.s_iflnk {
+					res.symlinks << name
+					if unsafe {
+						C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(cptr),
+							voidptr(&st), voidptr(i64(0)))
+					} == 0 {
+						m := st.st_mode & os.s_ifmt
+						if m == os.s_ifdir {
+							res.directories << name
+						} else if m == os.s_ifreg {
+							res.files << name
+						}
 					}
+				} else if lm == os.s_ifdir {
+					res.directories << name
+				} else if lm == os.s_ifreg {
+					res.files << name
 				}
-			} else if lm == os.s_ifdir {
-				res.directories << name
-			} else if lm == os.s_ifreg {
-				res.files << name
+			}
+		} $else {
+			cpath := unsafe { &char(cptr) }
+			if unsafe { C.lstat(cpath, &lst) } == 0 {
+				lm := lst.st_mode & os.s_ifmt
+				if lm == os.s_iflnk {
+					res.symlinks << name
+					if unsafe { C.stat(cpath, &st) } == 0 {
+						m := st.st_mode & os.s_ifmt
+						if m == os.s_ifdir {
+							res.directories << name
+						} else if m == os.s_ifreg {
+							res.files << name
+						}
+					}
+				} else if lm == os.s_ifdir {
+					res.directories << name
+				} else if lm == os.s_ifreg {
+					res.files << name
+				}
 			}
 		}
 	} else {

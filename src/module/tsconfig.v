@@ -1310,73 +1310,8 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		}
 		rem := seed_tasks.len - head
 		if rem >= 24 {
-			max_w := if nr_cpus > 8 { 8 } else { nr_cpus }
-			nw := if rem < max_w { rem } else { max_w }
-			mut pstate := &GlobParallelState{
-				host:               host
-				file_matcher:       file_matcher
-				dir_matcher:        dir_matcher
-				extensions:         extensions
-				fast_ext_mode:      visitor.fast_ext_mode
-				use_case_sensitive: case_sensitive
-				bucket_count:       bucket_count
-				tasks:              unsafe { seed_tasks[head..] }
-				out_buckets:        [][][]string{len: nw}
-			}
-			for k, v_flag in visitor.visited {
-				if v_flag {
-					si := glob_canon_shard_idx(k)
-					pstate.visited_shards[si][k] = true
-				}
-			}
-			unsafe {
-				visitor.visited.free()
-			}
-			mut threads := []thread{cap: nw - 1}
-			for wi in 1 .. nw {
-				threads << spawn run_glob_worker(mut pstate, wi)
-			}
-			run_glob_worker(mut pstate, 0)
-			for th in threads {
-				th.wait()
-			}
-			for bi in 0 .. bucket_count {
-				mut b_add := 0
-				for wi in 0 .. nw {
-					b_add += pstate.out_buckets[wi][bi].len
-				}
-				if b_add > 0 {
-					mut merged := []string{cap: visitor.results[bi].len + b_add}
-					for item in visitor.results[bi] {
-						merged << item
-					}
-					for wi in 0 .. nw {
-						for item in pstate.out_buckets[wi][bi] {
-							merged << item
-						}
-					}
-					unsafe {
-						(&array(voidptr(&visitor.results[bi]))).free()
-					}
-					visitor.results[bi] = merged
-				}
-			}
-			for wi in 0 .. nw {
-				for bi in 0 .. bucket_count {
-					unsafe {
-						(&array(voidptr(&pstate.out_buckets[wi][bi]))).free()
-					}
-				}
-				unsafe {
-					(&array(voidptr(&pstate.out_buckets[wi]))).free()
-				}
-			}
-			unsafe {
-				(&array(voidptr(&pstate.out_buckets))).free()
-				for si in 0 .. 16 {
-					pstate.visited_shards[si].free()
-				}
-			}
+			run_glob_parallel_and_merge(mut visitor, host, file_matcher, dir_matcher,
+				extensions, case_sensitive, bucket_count, nr_cpus, unsafe { seed_tasks[head..] })
 		} else {
 			for i in head .. seed_tasks.len {
 				t := unsafe { &seed_tasks[i] }
@@ -1412,6 +1347,77 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		(&array(voidptr(&visitor.results))).free()
 	}
 	return out
+}
+
+@[noinline]
+fn run_glob_parallel_and_merge(mut visitor GlobVisitor, host fs.VFS, file_matcher SpecMatcher, dir_matcher SpecMatcher, extensions []string, case_sensitive bool, bucket_count int, nr_cpus int, tasks []GlobDirTask) {
+	max_w := if nr_cpus > 8 { 8 } else { nr_cpus }
+	nw := if tasks.len < max_w { tasks.len } else { max_w }
+	mut pstate := &GlobParallelState{
+		host:               host
+		file_matcher:       file_matcher
+		dir_matcher:        dir_matcher
+		extensions:         extensions
+		fast_ext_mode:      visitor.fast_ext_mode
+		use_case_sensitive: case_sensitive
+		bucket_count:       bucket_count
+		tasks:              tasks
+		out_buckets:        [][][]string{len: nw}
+	}
+	for k, v_flag in visitor.visited {
+		if v_flag {
+			si := glob_canon_shard_idx(k)
+			pstate.visited_shards[si][k] = true
+		}
+	}
+	unsafe {
+		visitor.visited.free()
+	}
+	mut threads := []thread{cap: nw - 1}
+	for wi in 1 .. nw {
+		threads << spawn run_glob_worker(mut pstate, wi)
+	}
+	run_glob_worker(mut pstate, 0)
+	for th in threads {
+		th.wait()
+	}
+	for bi in 0 .. bucket_count {
+		mut b_add := 0
+		for wi in 0 .. nw {
+			b_add += pstate.out_buckets[wi][bi].len
+		}
+		if b_add > 0 {
+			mut merged := []string{cap: visitor.results[bi].len + b_add}
+			for item in visitor.results[bi] {
+				merged << item
+			}
+			for wi in 0 .. nw {
+				for item in pstate.out_buckets[wi][bi] {
+					merged << item
+				}
+			}
+			unsafe {
+				(&array(voidptr(&visitor.results[bi]))).free()
+			}
+			visitor.results[bi] = merged
+		}
+	}
+	for wi in 0 .. nw {
+		for bi in 0 .. bucket_count {
+			unsafe {
+				(&array(voidptr(&pstate.out_buckets[wi][bi]))).free()
+			}
+		}
+		unsafe {
+			(&array(voidptr(&pstate.out_buckets[wi]))).free()
+		}
+	}
+	unsafe {
+		(&array(voidptr(&pstate.out_buckets))).free()
+		for si in 0 .. 16 {
+			pstate.visited_shards[si].free()
+		}
+	}
 }
 
 // ============================================================================
