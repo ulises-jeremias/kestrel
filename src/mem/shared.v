@@ -31,6 +31,12 @@ fn C.kestrel_atomic_store_rlx_i32(p &i32, v i32)
 @[noalloc]
 fn C.kestrel_atomic_fetch_sub_rlx_i32(p &i32, delta i32) i32
 
+@[noalloc]
+fn C.kestrel_spin_lock(p &u32)
+
+@[noalloc]
+fn C.kestrel_spin_unlock(p &u32)
+
 @[inline; noalloc]
 pub fn atomic_load_acq_u64(p &u64) u64 {
 	return C.kestrel_atomic_load_acq_u64(p)

@@ -5,6 +5,33 @@
 #include <stdbool.h>
 
 #if defined(__clang__) || defined(__GNUC__)
+#if defined(__linux__)
+#include <sched.h>
+#endif
+static inline void kestrel_spin_lock(uint32_t* p) {
+	if (__builtin_expect(__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) == 0u, 1)) {
+		return;
+	}
+	unsigned spins = 0;
+	for (;;) {
+		while (__atomic_load_n(p, __ATOMIC_RELAXED) != 0u) {
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
+			if ((++spins & 63u) == 0u) {
+#if defined(__linux__)
+				sched_yield();
+#endif
+			}
+		}
+		if (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) == 0u) {
+			return;
+		}
+	}
+}
+static inline void kestrel_spin_unlock(uint32_t* p) {
+	__atomic_store_n(p, 0u, __ATOMIC_RELEASE);
+}
 static inline uint64_t kestrel_atomic_load_acq_u64(const uint64_t* p) {
 	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
@@ -72,6 +99,15 @@ static inline void kestrel_atomic_store_rlx_i32(int32_t* p, int32_t v) {
 }
 static inline int32_t kestrel_atomic_fetch_sub_rlx_i32(int32_t* p, int32_t delta) {
 	return atomic_fetch_sub_explicit((_Atomic int32_t*)p, delta, memory_order_relaxed);
+}
+static inline void kestrel_spin_lock(uint32_t* p) {
+	uint32_t zero = 0u;
+	while (!atomic_compare_exchange_weak_explicit((_Atomic uint32_t*)p, &zero, 1u, memory_order_acquire, memory_order_relaxed)) {
+		zero = 0u;
+	}
+}
+static inline void kestrel_spin_unlock(uint32_t* p) {
+	atomic_store_explicit((_Atomic uint32_t*)p, 0u, memory_order_release);
 }
 #endif
 

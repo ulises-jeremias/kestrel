@@ -3,7 +3,6 @@ module binder
 import ast
 import fs
 import mem
-import os
 import scanner
 import sync
 
@@ -12,9 +11,9 @@ const released_text_fs = fs.OsFS{
 }
 
 const err_cache_shards = 16
-const err_cache_slots_per_shard = 64
-const err_cache_max_file_bytes = 1024 * 1024
-const err_cache_shard_max_bytes = 2 * 1024 * 1024
+const err_cache_slots_per_shard = 128
+const err_cache_max_file_bytes = 2 * 1024 * 1024
+const err_cache_shard_max_bytes = 4 * 1024 * 1024
 
 struct ErrorFileEntry {
 mut:
@@ -30,7 +29,7 @@ mut:
 	mu          sync.Mutex
 	clock       u64
 	total_bytes int
-	slots       [64]ErrorFileEntry
+	slots       [128]ErrorFileEntry
 }
 
 struct ErrorFileCache {
@@ -343,13 +342,6 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 				gcache.insert_file(file_name, fbuf, expected_text_len)
 				return true, want
 			}
-		}
-		mut st := C.stat{}
-		if unsafe { C.fstat(fd, &st) } != 0 || u64(st.st_size) != u64(expected_text_len) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
-			return false, 0
 		}
 		if c.win_cap < want + 1 {
 			next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }

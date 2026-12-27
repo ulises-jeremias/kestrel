@@ -957,9 +957,11 @@ fn (mut b Binder) ensure_computed_atom() mem.AtomId {
 fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
 	k := b.sf.kind(node)
 	is_default_export := parent != mem.nil_symbol_id
-		&& (has_syntactic_modifier(b.sf, node, ast.mf_default)
+		&& (((k == .function_declaration || k == .class_declaration || k == .interface_declaration)
+			&& has_syntactic_modifier(b.sf, node, ast.mf_default))
 			|| (k == .export_specifier
-				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node), b.cached.default_kw)))
+				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node),
+					b.cached.default_kw)))
 
 	mut name_atom := mem.empty_atom_id
 	if _unlikely_(is_computed_name) {
@@ -1735,7 +1737,7 @@ fn (mut b Binder) bind(node mem.NodeId) {
 	w0 := b.sf.tree.pool.words[node]
 	k := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
 	fl := b.sf.tree.pool.words[int(node) + 1]
-	if u16(k) <= u16(ast.kind_last_token) {
+	if u16(k) <= ast.kind_last_token_u16 {
 		b.bind_token(node, k, fl)
 		return
 	}
@@ -1838,7 +1840,7 @@ fn (mut b Binder) bind_child_with_words(child mem.NodeId, words &u32) {
 	w0 := unsafe { words[child] }
 	ck := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
 	fl := unsafe { words[int(child) + 1] }
-	if u16(ck) > u16(ast.kind_last_token) {
+	if u16(ck) > ast.kind_last_token_u16 {
 		b.bind_non_token(child, ck, fl, u8((w0 >> 16) & 0xff))
 		return
 	}
@@ -1929,7 +1931,11 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 		b.suppress_ident_flow = prev_sup
 		return
 	}
+	b.bind_non_token_slow(node, k, fl, cls, prev_sup)
+}
 
+@[direct_array_access; noinline]
+fn (mut b Binder) bind_non_token_slow(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeFlags, cls u8, prev_sup bool) {
 	match k {
 		.qualified_name {
 			if b.current_flow != mem.nil_flow_id && is_part_of_type_query(b.sf, node) {

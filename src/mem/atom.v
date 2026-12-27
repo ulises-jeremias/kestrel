@@ -2,9 +2,8 @@ module mem
 
 import math.bits
 import strings
-import sync
 
-const atom_shard_bits = 6
+const atom_shard_bits = 7
 const atom_shard_count = 1 << atom_shard_bits
 const atom_shard_mask = u32(atom_shard_count - 1)
 const atom_chunk_size = 65536
@@ -322,16 +321,16 @@ mut:
 	meta_segs          [atom_meta_segs]&AtomMeta
 	published_count    u64
 	cold               &AtomShardCold = unsafe { nil }
-	mu                 sync.Mutex
+	spin_lock          u32
 }
 
-// AtomTable is a 64-shard concurrent string interner storing flat unmanaged C-heap
+// AtomTable is a 128-shard concurrent string interner storing flat unmanaged C-heap
 // byte chunks and u32 metadata (zero Boehm GC overhead). AtomId(0) is always "".
 // Lock-free on all lookups and intern hits via release/acquire slot-table & meta publication.
 @[nocopy]
 pub struct AtomTable {
 mut:
-	shards          [64]AtomShard
+	shards          [atom_shard_count]AtomShard
 	preseeded_count u32
 }
 
@@ -463,7 +462,7 @@ fn (mut s AtomShard) ensure_cold() &AtomShardCold {
 fn (mut s AtomShard) ensure_slot_table(base_local u32) &AtomSlotTable {
 	mut c := s.ensure_cold()
 	if isnil(c.slot_tables[0]) {
-		init_cap := if s.preseeded_count > 0 { 256 } else { 64 }
+		init_cap := if s.preseeded_count > 0 { 128 } else { 64 }
 		tbl := new_atom_slot_table(init_cap)
 		c.slot_tables[0] = tbl
 		c.slot_gen = 0
@@ -1009,7 +1008,7 @@ pub fn (mut t AtomTable) preseed_well_known_atoms() bool {
 		h := hash_string_32(s)
 		s_idx := atom_shard_index(h)
 		mut sh := unsafe { &t.shards[s_idx] }
-		sh.mu.lock()
+		C.kestrel_spin_lock(&sh.spin_lock)
 		mut tbl := sh.ensure_slot_table(atom_preseed_base_local)
 		mut c := sh.cold
 		if c.count >= int(tbl.grow) {
@@ -1023,7 +1022,7 @@ pub fn (mut t AtomTable) preseed_well_known_atoms() bool {
 		}
 		atomic_store_rel_u64(unsafe { &slots[idx] }, (u64(h) << 32) | u64(i))
 		c.count++
-		sh.mu.unlock()
+		C.kestrel_spin_unlock(&sh.spin_lock)
 	}
 	return true
 }
@@ -1067,20 +1066,20 @@ pub fn (mut t AtomTable) intern_with_hash(data []u8, hash u32) AtomId {
 @[noinline; noescape: 'ptr'; nonnull: 'ptr']
 fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) AtomId {
 	mut msh := unsafe { &t.shards[s_idx] }
-	msh.mu.lock()
+	C.kestrel_spin_lock(&msh.spin_lock)
 	if !isnil(msh.cold) {
 		c := msh.cold
 		if !isnil(c.slot_tables[c.slot_gen]) {
 			existing2 := msh.find_atom_lockfree(c.slot_tables[c.slot_gen], ptr, len, hash)
 			if existing2 != empty_atom_id {
-				msh.mu.unlock()
+				C.kestrel_spin_unlock(&msh.spin_lock)
 				return existing2
 			}
 		}
 	}
 	base_local := if t.preseeded_count > 0 { atom_preseed_base_local } else { u32(1) }
 	aid := msh.insert_ptr(s_idx, base_local, ptr, len, hash)
-	msh.mu.unlock()
+	C.kestrel_spin_unlock(&msh.spin_lock)
 	return aid
 }
 
@@ -1311,7 +1310,7 @@ pub fn (t &AtomTable) count() int {
 // free releases all unmanaged C-heap chunks, meta segments, and slot tables.
 pub fn (mut t AtomTable) free() {
 	for i in 0 .. atom_shard_count {
-		t.shards[i].mu.lock()
+		C.kestrel_spin_lock(&t.shards[i].spin_lock)
 		atomic_store_rel_u64(&t.shards[i].published_meta_len, 0)
 		atomic_store_rel_u64(&t.shards[i].cur_slot_table, 0)
 		atomic_store_rel_u64(&t.shards[i].published_count, 0)
@@ -1337,7 +1336,7 @@ pub fn (mut t AtomTable) free() {
 				t.shards[i].meta_segs[si] = unsafe { nil }
 			}
 		}
-		t.shards[i].mu.unlock()
+		C.kestrel_spin_unlock(&t.shards[i].spin_lock)
 	}
 	t.preseeded_count = 0
 }
