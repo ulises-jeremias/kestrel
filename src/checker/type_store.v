@@ -1215,9 +1215,11 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_single_tr_cache = new_fast_shared_pair_cache(if is_small || is_med_lo {
 			16384
 		} else if is_med {
-			32768
-		} else {
+			65536
+		} else if size_hint <= 850_000 {
 			131072
+		} else {
+			262144
 		})
 		st.shared_pair_tr_cache = new_fast_shared_pair_cache(if is_small || is_med_lo
 			|| is_med {
@@ -1236,26 +1238,34 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.fast_members_cache = new_fast_shared_pair_cache(if is_small {
 			16384
-		} else if is_med_lo || is_med {
+		} else if is_med_lo {
 			131072
-		} else {
+		} else if is_med {
+			262144
+		} else if size_hint <= 850_000 {
 			524288
+		} else {
+			1048576
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
 		} else if is_med_lo || is_med {
+			131072
+		} else if size_hint <= 850_000 {
 			524288
 		} else if size_hint <= 1_200_000 {
-			4194304
+			1048576
 		} else {
 			2097152
 		})
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(if is_small {
 			32768
-		} else if (is_med_lo || is_med) && size_hint <= 280_000 {
+		} else if is_med_lo || is_med {
+			65536
+		} else if size_hint <= 850_000 {
+			131072
+		} else if size_hint <= 1_200_000 {
 			262144
-		} else if is_med || size_hint <= 850_000 {
-			524288
 		} else {
 			1048576
 		})
@@ -1313,8 +1323,12 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			32768
 		} else if is_med {
 			65536
-		} else {
+		} else if size_hint <= 850_000 {
 			262144
+		} else if size_hint <= 1_200_000 {
+			1048576
+		} else {
+			524288
 		})
 		st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
 			16
@@ -1330,7 +1344,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			32768
 		} else {
-			65536
+			131072
 		})
 		st.shared_array_mapper = mem.new_shared_handle_set_with_cap(if is_small {
 			16
@@ -1339,7 +1353,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			256
 		} else {
-			2048
+			4096
 		})
 		st.fast_array_mapper = new_fast_shared_pair_cache(if is_small {
 			8192
@@ -1347,8 +1361,10 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			32768
 		} else if is_med {
 			65536
-		} else if size_hint <= 1_200_000 {
+		} else if size_hint <= 850_000 {
 			524288
+		} else if size_hint <= 1_200_000 {
+			1048576
 		} else {
 			262144
 		})
@@ -1381,7 +1397,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		st.shared_resolved_sym_cache = new_fast_shared_pair_cache(if is_small {
 			32768
 		} else if is_med_lo {
-			131072
+			65536
 		} else if is_med {
 			262144
 		} else {
