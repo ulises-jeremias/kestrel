@@ -1,6 +1,8 @@
 module cli
 
+import diag
 import fs
+import module as tsmod
 import os
 import program
 
@@ -120,4 +122,42 @@ fn test_cli_version_help_init_show_config_and_stubs() {
 	})
 	assert code_bad_b == 1
 	assert out_bad_b.text.contains('TS6369')
+
+	// Wave 56: verify --init extra options formatting & exit_fast diagnostic buffer reuse
+	mut init_opts := tsmod.CompilerOptions{
+		target:             .es2022
+		module:             .nodenext
+		strict:             .ts_true
+		no_emit:            .ts_true
+		no_implicit_any:    .ts_false
+		ts_build_info_file: fs.combine_paths(tmp, 'build.tsbuildinfo')
+	}
+	init_txt := generate_tsconfig_text(&init_opts, tmp)
+	assert init_txt.contains('"target": "es2022"')
+	assert init_txt.contains('"strict": true')
+	assert init_txt.contains('\n\n    "noEmit": true,')
+	assert init_txt.contains('"noImplicitAny": false,')
+	assert init_txt.contains('"tsBuildInfoFile": "./build.tsbuildinfo",')
+
+	mut fast_diags := []diag.Diagnostic{cap: 1500}
+	for i in 0 .. 1500 {
+		fast_diags << diag.Diagnostic{
+			code:     2322
+			category: .error
+			message:  'Diagnostic message ${i} padded to exceed diagnostic flush threshold reliably across chunks.'
+		}
+	}
+	mut chunks := []string{}
+	mut capture := &chunks
+	print_diagnostics(fast_diags, unsafe { nil }, tmp, fsys, false, CliIo{
+		exit_fast: true
+		out_fn:    fn [mut capture] (s string) {
+			capture << s.clone()
+		}
+		err_fn:    fn (s string) {}
+	})
+	assert chunks.len >= 2
+	joined := chunks.join('')
+	assert joined.contains('Diagnostic message 0 ')
+	assert joined.contains('Diagnostic message 1499 ')
 }

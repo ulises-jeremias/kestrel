@@ -67,136 +67,126 @@ fn init_json_str_arr(arr []string) string {
 	return '[' + parts.join(', ') + ']'
 }
 
+fn init_tristate_or(val tsmod.Tristate, def bool) bool {
+	return if !val.is_unknown() { val.is_true() } else { def }
+}
+
+@[noinline]
+fn init_write_kv_raw(mut sb strings.Builder, key string, raw_val string) {
+	sb.write_string('    "')
+	sb.write_string(key)
+	sb.write_string('": ')
+	sb.write_string(raw_val)
+	sb.write_string(',\n')
+}
+
+@[noinline]
+fn init_write_bool_kv(mut sb strings.Builder, key string, b bool) {
+	init_write_kv_raw(mut sb, key, if b { 'true' } else { 'false' })
+}
+
+@[noinline]
+fn init_write_str_kv(mut sb strings.Builder, key string, val string) {
+	sb.write_string('    "')
+	sb.write_string(key)
+	sb.write_string('": "')
+	sb.write_string(val)
+	sb.write_string('",\n')
+}
+
+@[noinline]
+fn init_write_extra_raw(mut sb strings.Builder, hdr_anchor int, key string, raw_val string) {
+	if sb.len == hdr_anchor {
+		sb.write_byte(`\n`)
+	}
+	init_write_kv_raw(mut sb, key, raw_val)
+}
+
+@[noinline]
+fn init_write_extra_tristate(mut sb strings.Builder, hdr_anchor int, key string, val tsmod.Tristate) {
+	if !val.is_unknown() {
+		init_write_extra_raw(mut sb, hdr_anchor, key, if val.is_true() {
+			'true'
+		} else {
+			'false'
+		})
+	}
+}
+
 fn generate_tsconfig_text(opts &tsmod.CompilerOptions, current_dir string) string {
 	target_str := if opts.target != .none_ { opts.target.str().to_lower() } else { 'esnext' }
 	module_str := if opts.module != .none_ { opts.module.str().to_lower() } else { 'nodenext' }
-	strict_val := if !opts.strict.is_unknown() { opts.strict.is_true() } else { true }
-	no_unchecked_idx := if !opts.no_unchecked_indexed_access.is_unknown() {
-		opts.no_unchecked_indexed_access.is_true()
-	} else {
-		true
-	}
-	exact_opt := if !opts.exact_optional_property_types.is_unknown() {
-		opts.exact_optional_property_types.is_true()
-	} else {
-		true
-	}
 	jsx_str := if opts.jsx != .none_ { opts.jsx.str().to_lower() } else { 'react-jsx' }
-	verbatim_val := if !opts.verbatim_module_syntax.is_unknown() {
-		opts.verbatim_module_syntax.is_true()
-	} else {
-		true
-	}
-	isolated_val := if !opts.isolated_modules.is_unknown() {
-		opts.isolated_modules.is_true()
-	} else {
-		true
-	}
-	no_unchecked_side := if !opts.no_unchecked_side_effect_imports.is_unknown() {
-		opts.no_unchecked_side_effect_imports.is_true()
-	} else {
-		true
-	}
 	mod_det_str := if opts.module_detection != .none_ {
 		opts.module_detection.str().to_lower()
 	} else {
 		'force'
 	}
-	skip_lib_val := if !opts.skip_lib_check.is_unknown() {
-		opts.skip_lib_check.is_true()
-	} else {
-		true
-	}
 
-	mut sb := strings.new_builder(1024)
-	sb.write_string('{\n')
-	sb.write_string('  // Visit https://aka.ms/tsconfig to read more about this file\n')
-	sb.write_string('  "compilerOptions": {\n')
-	sb.write_string('    // File Layout\n')
+	mut sb := strings.new_builder(1536)
+	sb.write_string('{\n  // Visit https://aka.ms/tsconfig to read more about this file\n  "compilerOptions": {\n    // File Layout\n')
 	if opts.root_dir != '' {
-		sb.write_string('    "rootDir": ${init_json_str(rel_or_keep(opts.root_dir, current_dir))},\n')
+		init_write_kv_raw(mut sb, 'rootDir', init_json_str(rel_or_keep(opts.root_dir,
+			current_dir)))
 	} else {
 		sb.write_string('    // "rootDir": "./src",\n')
 	}
 	if opts.out_dir != '' {
-		sb.write_string('    "outDir": ${init_json_str(rel_or_keep(opts.out_dir, current_dir))},\n')
+		init_write_kv_raw(mut sb, 'outDir', init_json_str(rel_or_keep(opts.out_dir,
+			current_dir)))
 	} else {
 		sb.write_string('    // "outDir": "./dist",\n')
 	}
-	sb.write_string('\n')
-	sb.write_string('    // Environment Settings\n')
-	sb.write_string('    // See also https://aka.ms/tsconfig/module\n')
-	sb.write_string('    "module": "${module_str}",\n')
-	sb.write_string('    "target": "${target_str}",\n')
+	sb.write_string('\n    // Environment Settings\n    // See also https://aka.ms/tsconfig/module\n')
+	init_write_str_kv(mut sb, 'module', module_str)
+	init_write_str_kv(mut sb, 'target', target_str)
 	if types := opts.types {
-		sb.write_string('    "types": ${init_json_str_arr(types)},\n')
+		init_write_kv_raw(mut sb, 'types', init_json_str_arr(types))
 	} else {
-		sb.write_string('    "types": [],\n')
+		init_write_kv_raw(mut sb, 'types', '[]')
 	}
 	if libs := opts.lib {
-		sb.write_string('    "lib": ${init_json_str_arr(init_lib_short_names(libs))},\n')
+		init_write_kv_raw(mut sb, 'lib', init_json_str_arr(init_lib_short_names(libs)))
 	}
-	sb.write_string('    // For nodejs:\n')
-	sb.write_string('    // "lib": ["esnext"],\n')
-	sb.write_string('    // "types": ["node"],\n')
-	sb.write_string('    // and npm install -D @types/node\n')
-	sb.write_string('\n')
-	sm_val := if !opts.source_map.is_unknown() { opts.source_map.is_true() } else { true }
-	decl_val := if !opts.declaration.is_unknown() { opts.declaration.is_true() } else { true }
-	dmap_val := if !opts.declaration_map.is_unknown() {
-		opts.declaration_map.is_true()
-	} else {
-		true
-	}
-	sb.write_string('    // Other Outputs\n')
-	sb.write_string('    "sourceMap": ${sm_val},\n')
-	sb.write_string('    "declaration": ${decl_val},\n')
-	sb.write_string('    "declarationMap": ${dmap_val},\n')
-	sb.write_string('\n')
-	sb.write_string('    // Stricter Typechecking Options\n')
-	sb.write_string('    "noUncheckedIndexedAccess": ${no_unchecked_idx},\n')
-	sb.write_string('    "exactOptionalPropertyTypes": ${exact_opt},\n')
-	sb.write_string('\n')
-	sb.write_string('    // Style Options\n')
+	sb.write_string('    // For nodejs:\n    // "lib": ["esnext"],\n    // "types": ["node"],\n    // and npm install -D @types/node\n\n    // Other Outputs\n')
+	init_write_bool_kv(mut sb, 'sourceMap', init_tristate_or(opts.source_map, true))
+	init_write_bool_kv(mut sb, 'declaration', init_tristate_or(opts.declaration, true))
+	init_write_bool_kv(mut sb, 'declarationMap', init_tristate_or(opts.declaration_map,
+		true))
+	sb.write_string('\n    // Stricter Typechecking Options\n')
+	init_write_bool_kv(mut sb, 'noUncheckedIndexedAccess', init_tristate_or(opts.no_unchecked_indexed_access,
+		true))
+	init_write_bool_kv(mut sb, 'exactOptionalPropertyTypes', init_tristate_or(opts.exact_optional_property_types,
+		true))
+	sb.write_string('\n    // Style Options\n')
 	init_write_commentable_tristate(mut sb, 'noImplicitReturns', opts.no_implicit_returns)
 	init_write_commentable_tristate(mut sb, 'noImplicitOverride', opts.no_implicit_override)
 	init_write_commentable_tristate(mut sb, 'noUnusedLocals', opts.no_unused_locals)
 	init_write_commentable_tristate(mut sb, 'noUnusedParameters', opts.no_unused_parameters)
 	init_write_commentable_tristate(mut sb, 'noFallthroughCasesInSwitch', opts.no_fallthrough_cases_in_switch)
 	init_write_commentable_tristate(mut sb, 'noPropertyAccessFromIndexSignature', opts.no_property_access_from_index_signature)
-	sb.write_string('\n')
-	sb.write_string('    // Recommended Options\n')
-	sb.write_string('    "strict": ${strict_val},\n')
-	sb.write_string('    "jsx": "${jsx_str}",\n')
-	sb.write_string('    "verbatimModuleSyntax": ${verbatim_val},\n')
-	sb.write_string('    "isolatedModules": ${isolated_val},\n')
-	sb.write_string('    "noUncheckedSideEffectImports": ${no_unchecked_side},\n')
-	sb.write_string('    "moduleDetection": "${mod_det_str}",\n')
-	sb.write_string('    "skipLibCheck": ${skip_lib_val},\n')
+	sb.write_string('\n    // Recommended Options\n')
+	init_write_bool_kv(mut sb, 'strict', init_tristate_or(opts.strict, true))
+	init_write_str_kv(mut sb, 'jsx', jsx_str)
+	init_write_bool_kv(mut sb, 'verbatimModuleSyntax', init_tristate_or(opts.verbatim_module_syntax,
+		true))
+	init_write_bool_kv(mut sb, 'isolatedModules', init_tristate_or(opts.isolated_modules,
+		true))
+	init_write_bool_kv(mut sb, 'noUncheckedSideEffectImports', init_tristate_or(opts.no_unchecked_side_effect_imports,
+		true))
+	init_write_str_kv(mut sb, 'moduleDetection', mod_det_str)
+	init_write_bool_kv(mut sb, 'skipLibCheck', init_tristate_or(opts.skip_lib_check, true))
 
-	mut extra := []string{}
-	append_init_extra_options(mut extra, opts, current_dir)
-	if extra.len > 0 {
-		sb.write_string('\n')
-		for line in extra {
-			sb.write_string(line)
-			sb.write_string('\n')
-		}
-	}
+	append_init_extra_options(mut sb, opts, current_dir)
 
-	sb.write_string('  }\n')
-	sb.write_string('}\n')
+	sb.write_string('  }\n}\n')
 	return unsafe { sb.str_and_free() }
 }
 
 @[noinline]
 fn init_write_commentable_tristate(mut sb strings.Builder, name string, val tsmod.Tristate) {
 	if !val.is_unknown() {
-		sb.write_string('    "')
-		sb.write_string(name)
-		sb.write_string('": ')
-		sb.write_string(if val.is_true() { 'true' } else { 'false' })
-		sb.write_string(',\n')
+		init_write_bool_kv(mut sb, name, val.is_true())
 	} else {
 		sb.write_string('    // "')
 		sb.write_string(name)
@@ -205,65 +195,62 @@ fn init_write_commentable_tristate(mut sb strings.Builder, name string, val tsmo
 }
 
 @[noinline]
-fn init_append_tristate_opt(mut extra []string, name string, val tsmod.Tristate) {
-	if !val.is_unknown() {
-		extra << if val.is_true() { '    "${name}": true,' } else { '    "${name}": false,' }
-	}
-}
-
-@[noinline]
-fn append_init_extra_options(mut extra []string, opts &tsmod.CompilerOptions, current_dir string) {
-	init_append_tristate_opt(mut extra, 'allowJs', opts.allow_js)
-	init_append_tristate_opt(mut extra, 'checkJs', opts.check_js)
-	init_append_tristate_opt(mut extra, 'composite', opts.composite)
+fn append_init_extra_options(mut sb strings.Builder, opts &tsmod.CompilerOptions, current_dir string) {
+	hdr_anchor := sb.len
+	init_write_extra_tristate(mut sb, hdr_anchor, 'allowJs', opts.allow_js)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'checkJs', opts.check_js)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'composite', opts.composite)
 	if opts.declaration_dir != '' {
-		extra << '    "declarationDir": ${init_json_str(rel_no_dot(opts.declaration_dir, current_dir))},'
+		init_write_extra_raw(mut sb, hdr_anchor, 'declarationDir', init_json_str(rel_no_dot(opts.declaration_dir,
+			current_dir)))
 	}
-	init_append_tristate_opt(mut extra, 'emitDeclarationOnly', opts.emit_declaration_only)
-	init_append_tristate_opt(mut extra, 'emitBOM', opts.emit_bom)
-	init_append_tristate_opt(mut extra, 'emitDecoratorMetadata', opts.emit_decorator_metadata)
-	init_append_tristate_opt(mut extra, 'experimentalDecorators', opts.experimental_decorators)
-	init_append_tristate_opt(mut extra, 'forceConsistentCasingInFileNames', opts.force_consistent_casing_in_file_names)
-	init_append_tristate_opt(mut extra, 'incremental', opts.incremental)
-	init_append_tristate_opt(mut extra, 'inlineSourceMap', opts.inline_source_map)
-	init_append_tristate_opt(mut extra, 'inlineSources', opts.inline_sources)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'emitDeclarationOnly', opts.emit_declaration_only)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'emitBOM', opts.emit_bom)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'emitDecoratorMetadata', opts.emit_decorator_metadata)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'experimentalDecorators', opts.experimental_decorators)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'forceConsistentCasingInFileNames',
+		opts.force_consistent_casing_in_file_names)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'incremental', opts.incremental)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'inlineSourceMap', opts.inline_source_map)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'inlineSources', opts.inline_sources)
 	if opts.jsx_factory != '' {
-		extra << '    "jsxFactory": ${init_json_str(opts.jsx_factory)},'
+		init_write_extra_raw(mut sb, hdr_anchor, 'jsxFactory', init_json_str(opts.jsx_factory))
 	}
 	if opts.jsx_fragment_factory != '' {
-		extra << '    "jsxFragmentFactory": ${init_json_str(opts.jsx_fragment_factory)},'
+		init_write_extra_raw(mut sb, hdr_anchor, 'jsxFragmentFactory', init_json_str(opts.jsx_fragment_factory))
 	}
 	if opts.jsx_import_source != '' {
-		extra << '    "jsxImportSource": ${init_json_str(opts.jsx_import_source)},'
+		init_write_extra_raw(mut sb, hdr_anchor, 'jsxImportSource', init_json_str(opts.jsx_import_source))
 	}
 	if opts.module_resolution != .unknown {
-		extra << '    "moduleResolution": "${opts.module_resolution.str().to_lower()}",'
+		init_write_extra_raw(mut sb, hdr_anchor, 'moduleResolution', '"${opts.module_resolution.str().to_lower()}"')
 	}
 	if opts.new_line != .none_ {
 		nl := if opts.new_line == .crlf { 'crlf' } else { 'lf' }
-		extra << '    "newLine": "${nl}",'
+		init_write_extra_raw(mut sb, hdr_anchor, 'newLine', '"${nl}"')
 	}
-	init_append_tristate_opt(mut extra, 'noEmit', opts.no_emit)
-	init_append_tristate_opt(mut extra, 'noEmitHelpers', opts.no_emit_helpers)
-	init_append_tristate_opt(mut extra, 'noEmitOnError', opts.no_emit_on_error)
-	init_append_tristate_opt(mut extra, 'noErrorTruncation', opts.no_error_truncation)
-	init_append_tristate_opt(mut extra, 'noImplicitAny', opts.no_implicit_any)
-	init_append_tristate_opt(mut extra, 'noImplicitThis', opts.no_implicit_this)
-	init_append_tristate_opt(mut extra, 'noLib', opts.no_lib)
-	init_append_tristate_opt(mut extra, 'noResolve', opts.no_resolve)
-	init_append_tristate_opt(mut extra, 'preserveConstEnums', opts.preserve_const_enums)
-	init_append_tristate_opt(mut extra, 'preserveSymlinks', opts.preserve_symlinks)
-	init_append_tristate_opt(mut extra, 'pretty', opts.pretty)
-	init_append_tristate_opt(mut extra, 'removeComments', opts.remove_comments)
-	init_append_tristate_opt(mut extra, 'resolveJsonModule', opts.resolve_json_module)
-	init_append_tristate_opt(mut extra, 'skipDefaultLibCheck', opts.skip_default_lib_check)
-	init_append_tristate_opt(mut extra, 'strictBindCallApply', opts.strict_bind_call_apply)
-	init_append_tristate_opt(mut extra, 'strictFunctionTypes', opts.strict_function_types)
-	init_append_tristate_opt(mut extra, 'strictNullChecks', opts.strict_null_checks)
-	init_append_tristate_opt(mut extra, 'strictPropertyInitialization', opts.strict_property_initialization)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noEmit', opts.no_emit)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noEmitHelpers', opts.no_emit_helpers)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noEmitOnError', opts.no_emit_on_error)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noErrorTruncation', opts.no_error_truncation)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noImplicitAny', opts.no_implicit_any)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noImplicitThis', opts.no_implicit_this)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noLib', opts.no_lib)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'noResolve', opts.no_resolve)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'preserveConstEnums', opts.preserve_const_enums)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'preserveSymlinks', opts.preserve_symlinks)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'pretty', opts.pretty)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'removeComments', opts.remove_comments)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'resolveJsonModule', opts.resolve_json_module)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'skipDefaultLibCheck', opts.skip_default_lib_check)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'strictBindCallApply', opts.strict_bind_call_apply)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'strictFunctionTypes', opts.strict_function_types)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'strictNullChecks', opts.strict_null_checks)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'strictPropertyInitialization', opts.strict_property_initialization)
 	if opts.ts_build_info_file != '' {
-		extra << '    "tsBuildInfoFile": ${init_json_str(rel_or_keep(opts.ts_build_info_file, current_dir))},'
+		init_write_extra_raw(mut sb, hdr_anchor, 'tsBuildInfoFile', init_json_str(rel_or_keep(opts.ts_build_info_file,
+			current_dir)))
 	}
-	init_append_tristate_opt(mut extra, 'useDefineForClassFields', opts.use_define_for_class_fields)
-	init_append_tristate_opt(mut extra, 'useUnknownInCatchVariables', opts.use_unknown_in_catch_variables)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'useDefineForClassFields', opts.use_define_for_class_fields)
+	init_write_extra_tristate(mut sb, hdr_anchor, 'useUnknownInCatchVariables', opts.use_unknown_in_catch_variables)
 }

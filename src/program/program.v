@@ -2194,14 +2194,23 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	mut local_seen := UnmanagedPtrStrU8Set{}
 	local_seen.rehash(if p.init_pool_len > 512 { 1024 } else { 256 })
 	mut worker_nc := scanner.acquire_name_cache(p.atoms)
-	mut klib_scratch := []u8{}
-	mut dyn_remap_buf := []mem.AtomId{}
 	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(262145)) }
+	klib_scratch_raw := unsafe {
+		array{
+			data:         read_scratch
+			len:          0
+			cap:          262144
+			element_size: 1
+			flags:        .nofree
+		}
+	}
+	mut klib_scratch := *unsafe { &[]u8(&klib_scratch_raw) }
+	mut dyn_remap_buf := []mem.AtomId{}
 	defer {
 		local_seen.clear()
 		scanner.release_name_cache(mut worker_nc, p.atoms)
 		unsafe {
-			if klib_scratch.cap > 0 {
+			if klib_scratch.cap > 0 && klib_scratch.data != read_scratch {
 				$if !gcboehm ? {
 					mem.free_unmanaged_array(mut klib_scratch)
 				} $else {
