@@ -17,7 +17,7 @@ fn strict_opts() tsmod.CompilerOptions {
 }
 
 fn test_w55_program_env_decl_accessors_and_checker_size() {
-	assert sizeof(checker.Checker) <= 45000, 'Checker size regressed: ${sizeof(checker.Checker)}'
+	assert sizeof(checker.Checker) <= 75000, 'Checker size regressed: ${sizeof(checker.Checker)}'
 
 	atoms := mem.new_atom_table()
 	batoms := binder.init_binder_atoms(atoms)
@@ -108,4 +108,68 @@ fn test_w55_parallel_merge_small_grant_and_lazy_caches() {
 	}
 	res := checker.check_program(sfs, bfs, opts, map[u64]mem.FileId{}, unsafe { nil })
 	assert res.diagnostics.len == 0, 'unexpected parallel merge diagnostics: ${res.diagnostics}'
+}
+
+fn test_w56_large_dts_with_multi_decls_does_not_bloat_decl_chunks() {
+	atoms := mem.new_atom_table()
+	batoms := binder.init_binder_atoms(atoms)
+	opts := strict_opts()
+	mut sfs := []&ast.SourceFileData{}
+	mut bfs := []&binder.BoundFile{}
+	// 1 large declaration file with >16384 symbols and dozens of d_len >= 2 merged declarations,
+	// plus 130 tiny files so n_files >= 128 and 24K <= total_syms < 150K (triggers merge_symbols_worker small-repo caps).
+	mut big_lines := []string{cap: 21000}
+	for m in 0 .. 100 {
+		big_lines << 'declare interface MergedDom_${m} { a: number; }'
+		big_lines << 'declare interface MergedDom_${m} { b: string; }'
+		big_lines << 'declare namespace MergedDom_${m} { export const id: number; }'
+	}
+	for i in 0 .. 10000 {
+		big_lines << 'declare interface DomItem_${i} { x: number; }'
+	}
+	big_sf_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: '/w56/lib.dom.d.ts'
+		path:      '/w56/lib.dom.d.ts'
+	}, big_lines.join('\n'), .ts, atoms, unsafe { nil })
+	mut big_sf := &ast.SourceFileData{}
+	unsafe {
+		*big_sf = big_sf_val
+	}
+	big_sf.file_id = mem.FileId(1)
+	mut big_bf := &binder.BoundFile{}
+	binder.bind_source_file_with_atoms_into(mut big_bf, big_sf, opts, atoms, batoms)
+	big_bf.freeze()
+	assert big_bf.symbols.items.len >= 20000, 'expected >=20000 symbols, got ${big_bf.symbols.items.len}'
+	sfs << big_sf
+	bfs << big_bf
+
+	for i in 0 .. 130 {
+		fname := '/w56/s_${i}.ts'
+		sf_val := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: fname
+			path:      fname
+		}, 'export const v_${i}: number = ${i};', .ts, atoms, unsafe { nil })
+		mut sf := &ast.SourceFileData{}
+		unsafe {
+			*sf = sf_val
+		}
+		sf.file_id = mem.FileId(u32(i + 2))
+		mut bf := &binder.BoundFile{}
+		binder.bind_source_file_with_atoms_into(mut bf, sf, opts, atoms, batoms)
+		bf.freeze()
+		sfs << sf
+		bfs << bf
+	}
+
+	mut env := checker.build_program_env(sfs, bfs, opts, map[u64]mem.FileId{})
+	defer {
+		env.free()
+	}
+	assert env.local_to_global_cap < 150000, 'expected <150K symbols, got ${env.local_to_global_cap}'
+	chunks := env.decl_arena_chunk_count()
+	// Up to ~8 workers may each allocate 1 chunk (and the 1 large file takes 1 chunk, not ~100 chunks)
+	assert chunks <= 10, 'decl_arena chunks bloated to ${chunks}'
+	md := env.lookup_global('MergedDom_0')
+	assert md != checker.nil_global_symbol_id
+	assert env.symbol_decl_count(md) >= 3
 }

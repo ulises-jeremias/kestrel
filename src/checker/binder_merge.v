@@ -383,6 +383,11 @@ pub fn (env &ProgramEnv) symbol_decl_count(id GlobalSymbolId) int {
 	return int(unsafe { &env.symbols[id] }.decl_len)
 }
 
+@[inline]
+pub fn (env &ProgramEnv) decl_arena_chunk_count() int {
+	return env.decl_arena.chunks.len
+}
+
 @[direct_array_access; inline]
 pub fn (env &ProgramEnv) symbol_decl_at(id GlobalSymbolId, idx int) ?SymbolDecl {
 	if id == nil_global_symbol_id || int(id) >= env.symbols.len || idx < 0 {
@@ -923,7 +928,14 @@ fn (mut env ProgramEnv) refill_worker_decls(need int, prev_c_idx u32, prev_data 
 	} else {
 		65536
 	}
-	new_cap := if need > base_cap { need } else { base_cap }
+	mut new_cap := if need > base_cap {
+		need + (need >> 2)
+	} else {
+		base_cap
+	}
+	if new_cap > (1 << 20) {
+		new_cap = if need > (1 << 20) { need } else { 1 << 20 }
+	}
 	new_data := unsafe { &SymbolDecl(mem.alloc_noscan_raw(uint(new_cap) * uint(sizeof(SymbolDecl)))) }
 	env.decl_arena_mu.lock()
 	if !isnil(prev_data) && int(prev_c_idx) < env.decl_arena.chunks.len {
@@ -1828,8 +1840,10 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 			if sym_n < 2 {
 				continue
 			}
-			if _unlikely_(isnil(decl_data) || decl_len + sym_n > decl_cap) {
-				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(sym_n,
+			file_max_decls := sym_n + bf.decl_arena.len
+			want_decls := if file_max_decls > (1 << 20) { 1 << 20 } else { file_max_decls }
+			if _unlikely_(isnil(decl_data) || decl_len + want_decls > decl_cap) {
+				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(want_decls,
 					decl_c_idx, decl_data, decl_len)
 				decl_len = 0
 				decl_base = decl_c_idx << 20
