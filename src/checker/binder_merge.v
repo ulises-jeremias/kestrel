@@ -1737,12 +1737,10 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 			bf_decl_nodes := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			mut sym_ep := unsafe { &env_syms[sym_base + 1] }
 			for s_i in 1 .. sym_n {
-				$if !tinyc {
-					if (s_i & 3) == 0 && s_i + 8 < sym_n {
-						unsafe {
-							C.__builtin_prefetch(&bf_syms[s_i + 8], 0, 1)
-							C.__builtin_prefetch(sym_ep + 8, 1, 1)
-						}
+				if (s_i & 3) == 0 && s_i + 8 < sym_n {
+					unsafe {
+						mem.prefetch_read(&bf_syms[s_i + 8])
+						mem.prefetch_write(sym_ep + 8)
 					}
 				}
 				lsym_id := mem.SymbolId(s_i)
