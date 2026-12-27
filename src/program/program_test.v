@@ -2514,3 +2514,74 @@ fn test_wave54_symlink_target_probe_worker_res_dedup_and_single_read_klib() {
 		sf2.free()
 	}
 }
+
+fn test_wave55_chunked_unmanaged_str_map_and_drain_bfs_worker_cache() {
+	// 1) Multi-chunk UnmanagedStrU8Map (> 65536 bytes total arena) via set, set_joined, and reserve_additional
+	mut umap := UnmanagedStrU8Map{}
+	defer {
+		umap.clear()
+	}
+	long_dir := '/w55/packages/very/long/directory/prefix/nested/deeply/inside/monorepo/src'
+	umap.reserve_additional(1200, long_dir.len + 24)
+	for i in 0 .. 900 {
+		name := 'module_file_name_${i:04d}.ts'
+		umap.set_joined(long_dir, name.str, name.len, u8((i % 7) + 1))
+	}
+	umap.set('/w55/standalone/custom.ts', vfs_kind_file)
+	assert umap.arena_chunks.len >= 2
+	assert umap.get('${long_dir}/module_file_name_0000.ts') == 1
+	assert umap.get('${long_dir}/module_file_name_0899.ts') == u8((899 % 7) + 1)
+	assert umap.get('/w55/standalone/custom.ts') == vfs_kind_file
+	assert umap.get('/w55/standalone/missing.ts') == 0
+
+	// 2) Multi-file Program exercising drain_bfs_queue pointer refs, WorkerModResCache.scratch_resolved, and check_diag
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w55_bfs_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.mkdir_all(os.join_path(tmp, 'src')) or { panic(err) }
+	os.write_file(os.join_path(tmp, 'src', 'data.json'), '{"a": 1}\n') or { panic(err) }
+	mut root_imports := ''
+	mut roots := []string{}
+	for i in 0 .. 16 {
+		p := os.join_path(tmp, 'src', 'f_${i}.ts')
+		if i == 0 {
+			os.write_file(p, 'import data from "./data.json";\nimport { miss } from "./missing_${i}";\nexport const v0 = data;\n') or {
+				panic(err)
+			}
+		} else {
+			os.write_file(p, 'import { v0 } from "./f_0";\nimport { m${i} } from "./missing_${i}";\nexport const v${i} = v0;\n') or {
+				panic(err)
+			}
+		}
+		roots << p
+		root_imports = root_imports
+	}
+
+	osfs := fs.new_os_fs_with_case(true)
+	mut sc := new_sharded_dir_cache(osfs)
+	defer {
+		sc.free()
+	}
+	mut prog := create_program(ProgramOptions{
+		root_names:       roots
+		options:          tsmod.CompilerOptions{
+			target:              .es2022
+			module:              .commonjs
+			no_lib:              .ts_true
+			no_emit:             .ts_true
+			resolve_json_module: .ts_true
+			skip_lib_check:      .ts_true
+		}
+		fsys:             fs.VFS(sc)
+		sharded_fs_cache: sc
+		current_dir:      tmp
+	})
+	defer {
+		prog.free()
+	}
+	assert prog.files.len == 17
+	diags := prog.check_and_emit(true)
+	assert diags.len >= 16
+}

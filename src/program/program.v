@@ -318,18 +318,19 @@ struct WorkerModResDir {
 // directly from byte pointers without allocating V strings on cache hits.
 struct WorkerModResCache {
 mut:
-	slots         []WorkerModResSlot
-	key_arena     []u8
-	dirs          []WorkerModResDir
-	dir_slots     []u32
-	dir_mask      u32
-	dir_grow      int
-	last_dir_idx  i32 = -1
-	entries       []WorkerModResCacheEntry
-	diag_resolved []tsmod.ResolvedModule
-	mask          u32
-	len           int
-	grow          int
+	slots            []WorkerModResSlot
+	key_arena        []u8
+	dirs             []WorkerModResDir
+	dir_slots        []u32
+	dir_mask         u32
+	dir_grow         int
+	last_dir_idx     i32 = -1
+	entries          []WorkerModResCacheEntry
+	diag_resolved    []tsmod.ResolvedModule
+	scratch_resolved tsmod.ResolvedModule
+	mask             u32
+	len              int
+	grow             int
 }
 
 @[ignore_overflow; inline; noalloc]
@@ -714,6 +715,7 @@ fn (mut c WorkerModResCache) free() {
 		}
 	}
 	c.diag_resolved = []tsmod.ResolvedModule{}
+	c.scratch_resolved = tsmod.ResolvedModule{}
 }
 
 struct PendingImportLink {
@@ -2180,11 +2182,12 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 	return pool
 }
 
+@[direct_array_access]
 fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	if p.init_pool_len > 512 {
 		local_res.reserve_init(2048)
 	}
-	mut slot_ptrs := []&ParsedFileJobResult{len: 32, init: unsafe { &ParsedFileJobResult(nil) }}
+	mut slot_ptrs := unsafe { [32]&ParsedFileJobResult{} }
 	mut push_refs := []u32{cap: 512}
 	mut lib_push_refs := []u32{cap: 128}
 	mut overflow_jobs := []PendingFileJob{}
@@ -2213,7 +2216,6 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			if overflow_jobs.cap > 0 {
 				overflow_jobs.free()
 			}
-			slot_ptrs.free()
 		}
 		if dyn_remap_buf.cap > 0 {
 			mem.free_unmanaged_array(mut dyn_remap_buf)
@@ -2351,14 +2353,17 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				p.drop_no_check, p.release_ts_text, p.timing_mode, p.cancel, mut r)
 			if r.ok {
 				has_init_seen := p.initial_seen.slots.len > 0
-				if r.next_refs.len < 65536 {
+				nrefs := r.next_refs.len
+				if nrefs < 65536 {
 					hi := u32(i) << 16
 					if r.job.is_lib {
-						for j, rr in r.next_refs {
+						for j in 0 .. nrefs {
+							mut rr := unsafe { &(&ResolvedRefJob(r.next_refs.data))[j] }
 							if has_init_seen {
-								init_idx := p.initial_seen.get_or(rr.job.canon_path, -1)
+								init_idx := p.initial_seen.get_or(rr.job.canon_path,
+									-1)
 								if init_idx >= 0 {
-									r.next_refs[j].dst_pool_idx = init_idx
+									rr.dst_pool_idx = init_idx
 									continue
 								}
 							}
@@ -2367,11 +2372,13 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 							}
 						}
 					} else {
-						for j, rr in r.next_refs {
+						for j in 0 .. nrefs {
+							mut rr := unsafe { &(&ResolvedRefJob(r.next_refs.data))[j] }
 							if has_init_seen {
-								init_idx := p.initial_seen.get_or(rr.job.canon_path, -1)
+								init_idx := p.initial_seen.get_or(rr.job.canon_path,
+									-1)
 								if init_idx >= 0 {
-									r.next_refs[j].dst_pool_idx = init_idx
+									rr.dst_pool_idx = init_idx
 									continue
 								}
 							}
@@ -2381,11 +2388,12 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 						}
 					}
 				} else {
-					for j, rr in r.next_refs {
+					for j in 0 .. nrefs {
+						mut rr := unsafe { &(&ResolvedRefJob(r.next_refs.data))[j] }
 						if has_init_seen {
 							init_idx := p.initial_seen.get_or(rr.job.canon_path, -1)
 							if init_idx >= 0 {
-								r.next_refs[j].dst_pool_idx = init_idx
+								rr.dst_pool_idx = init_idx
 								continue
 							}
 						}
@@ -2403,14 +2411,15 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			for pk in lib_push_refs {
 				bi := int(pk >> 16)
 				rj := int(pk & 0xffff)
-				lj := &slot_ptrs[bi].next_refs[rj].job
+				mut rref := unsafe { &(&ResolvedRefJob(slot_ptrs[bi].next_refs.data))[rj] }
+				lj := &rref.job
 				cand_idx := i32(p.parsed_pool.len)
 				if p.seen_pool.insert_if_absent(lj.canon_path, cand_idx) {
 					next_idx := p.parsed_pool.alloc_slot()
 					if next_idx != cand_idx {
 						p.seen_pool.set(lj.canon_path, next_idx)
 					}
-					slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
+					rref.dst_pool_idx = next_idx
 					mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
 					next_slot.job = *lj
 					next_slot.job.pool_idx = next_idx
@@ -2418,8 +2427,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 						|| lj.lib_base.starts_with('lib.webworker')
 					p.queue.push_idx(next_idx, lj.is_lib, is_heavy)
 				} else {
-					slot_ptrs[bi].next_refs[rj].dst_pool_idx = p.seen_pool.get_or(lj.canon_path,
-						-1)
+					rref.dst_pool_idx = p.seen_pool.get_or(lj.canon_path, -1)
 				}
 			}
 			// Schedule lib.dom*.d.ts immediately at front of unclaimed queue so it never stalls the tail
@@ -2441,14 +2449,15 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 		for pk in push_refs {
 			bi := int(pk >> 16)
 			rj := int(pk & 0xffff)
-			nj := &slot_ptrs[bi].next_refs[rj].job
+			mut rref := unsafe { &(&ResolvedRefJob(slot_ptrs[bi].next_refs.data))[rj] }
+			nj := &rref.job
 			cand_idx := i32(p.parsed_pool.len)
 			if p.seen_pool.insert_if_absent(nj.canon_path, cand_idx) {
 				next_idx := p.parsed_pool.alloc_slot()
 				if next_idx != cand_idx {
 					p.seen_pool.set(nj.canon_path, next_idx)
 				}
-				slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
+				rref.dst_pool_idx = next_idx
 				mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
 				next_slot.job = *nj
 				next_slot.job.pool_idx = next_idx
@@ -2456,8 +2465,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 					&& (nj.lib_base.starts_with('lib.dom') || nj.lib_base.starts_with('lib.webworker'))
 				p.queue.push_idx(next_idx, nj.is_lib, is_heavy)
 			} else {
-				slot_ptrs[bi].next_refs[rj].dst_pool_idx = p.seen_pool.get_or(nj.canon_path,
-					-1)
+				rref.dst_pool_idx = p.seen_pool.get_or(nj.canon_path, -1)
 			}
 		}
 		for oj in overflow_jobs {
@@ -2738,8 +2746,8 @@ fn emit_cached_import_res_diag(sf &ast.SourceFileData, spec_node mem.NodeId, opt
 @[noinline]
 fn resolve_and_cache_import_miss(eff_res &tsmod.ModuleResolver, mut local_res WorkerModResCache, opts &tsmod.CompilerOptions, sf &ast.SourceFileData, file_dir string, mod_spec string, imp_mode tsmod.ResolutionMode, res_h u64, case_sensitive bool) int {
 	mut mres := unsafe { eff_res }
-	mut resolved_m := tsmod.ResolvedModule{}
-	if mres.resolve_module_name_into(mod_spec, sf.file_name, imp_mode, none, mut resolved_m) {
+	if mres.resolve_module_name_into(mod_spec, sf.file_name, imp_mode, none, mut local_res.scratch_resolved) {
+		resolved_m := &local_res.scratch_resolved
 		t_abs := if needs_path_norm(resolved_m.resolved_file_name) {
 			fs.normalize_path(resolved_m.resolved_file_name)
 		} else {
@@ -2771,7 +2779,8 @@ fn resolve_and_cache_import_miss(eff_res &tsmod.ModuleResolver, mut local_res Wo
 		if check_diag {
 			flags |= wmr_flag_check_diag
 			d_idx = i32(local_res.diag_resolved.len)
-			local_res.diag_resolved << resolved_m
+			local_res.diag_resolved << *resolved_m
+			local_res.scratch_resolved = tsmod.ResolvedModule{}
 		}
 		if is_js {
 			flags |= wmr_flag_is_js
@@ -4478,6 +4487,7 @@ fn release_dts_text_safely(mut sf ast.SourceFileData, mut bf binder.BoundFile) {
 	release_text_safely(mut sf, mut bf, true, true)
 }
 
+@[direct_array_access]
 fn release_text_safely(mut sf ast.SourceFileData, mut bf binder.BoundFile, free_directives bool, can_free_text bool) {
 	if sf.text.len == 0 || (sf.is_declaration_file && sf.file_name.contains('__kestrel_builtin_lib__')) {
 		return
@@ -4490,29 +4500,24 @@ fn release_text_safely(mut sf ast.SourceFileData, mut bf binder.BoundFile, free_
 		end := base + u64(sf.text.len)
 		if !isnil(bf) {
 			for i in 0 .. bf.ambient_modules.len {
-				am := bf.ambient_modules[i]
-				bf.ambient_modules[i] = binder.AmbientModuleInfo{
-					name:   clone_if_sliced_into(am.name, base, end)
-					node:   am.node
-					symbol: am.symbol
-				}
+				am := &(&binder.AmbientModuleInfo(bf.ambient_modules.data))[i]
+				(&binder.AmbientModuleInfo(bf.ambient_modules.data))[i].name = clone_if_sliced_into(am.name,
+					base, end)
 			}
 			for i in 0 .. bf.pattern_ambient_modules.len {
-				pam := bf.pattern_ambient_modules[i]
-				bf.pattern_ambient_modules[i] = binder.PatternAmbientModule{
-					pattern: tsmod.Pattern{
-						text:       clone_if_sliced_into(pam.pattern.text, base, end)
-						star_index: pam.pattern.star_index
-					}
-					symbol:  pam.symbol
+				pam := &(&binder.PatternAmbientModule(bf.pattern_ambient_modules.data))[i]
+				(&binder.PatternAmbientModule(bf.pattern_ambient_modules.data))[i].pattern = tsmod.Pattern{
+					text:       clone_if_sliced_into(pam.pattern.text, base, end)
+					star_index: pam.pattern.star_index
 				}
 			}
 		}
 		for i in 0 .. sf.tree.texts.len {
-			sf.tree.texts[i] = clone_if_sliced_into(sf.tree.texts[i], base, end)
+			(&string(sf.tree.texts.data))[i] = clone_if_sliced_into((&string(sf.tree.texts.data))[i],
+				base, end)
 		}
 		for i in 0 .. sf.ambient_module_names.len {
-			sf.ambient_module_names[i] = clone_if_sliced_into(sf.ambient_module_names[i],
+			(&string(sf.ambient_module_names.data))[i] = clone_if_sliced_into((&string(sf.ambient_module_names.data))[i],
 				base, end)
 		}
 		if sf.amd_dependencies.cap > 0 {
