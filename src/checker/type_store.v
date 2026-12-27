@@ -25,7 +25,7 @@ $if (linux || macos) && !freestanding && !syscalls {
 
 const flat_slab_page_bytes = u64(4096)
 const max_slab_tls_lanes = u32(32)
-const slab_tls_batch = u32(32)
+const slab_tls_batch = u32(16)
 
 struct SlabLane {
 mut:
@@ -112,9 +112,10 @@ pub mut:
 	step_bytes      u64
 	lanes           &SlabLane = unsafe { nil }
 	mu              sync.Mutex
+	lane_batch      u32 = slab_tls_batch
 	// Isolate hot atomic allocation cursor `len` onto its own 64B cache line
 	// so `lock xadd` on `len` never invalidates `committed_items`, `mu`, or adjacent slabs.
-	pad_len_pre  [3]u64
+	pad_len_pre  [5]u32
 	len          u64
 	pad_len_post [7]u64
 }
@@ -128,11 +129,12 @@ pub fn new_flat_slab[T](shared bool, reserve_bytes_in u64, step_bytes_in u64) Fl
 	return new_flat_slab_init[T](shared, reserve_bytes_in, flat_slab_page_bytes, step_bytes_in)
 }
 
-pub fn new_flat_slab_batched[T](shared bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
+pub fn new_flat_slab_batched[T](shared bool, batch u32, align_len bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
 	mut s := new_flat_slab_init[T](shared, reserve_bytes_in, init_bytes_in, step_bytes_in)
-	if shared {
+	if s.shared {
+		s.lane_batch = if batch > 0 { batch } else { slab_tls_batch }
 		s.lanes = mem.alloc_noscan_array[SlabLane](int(max_slab_tls_lanes))
-		if s.committed_items >= 48 {
+		if align_len && s.committed_items >= 128 {
 			s.len = 16 // align thread batch boundaries to 64B cache lines & 16-item tp_var_bits words
 		}
 	}
@@ -255,13 +257,14 @@ fn (mut s FlatSlab[T]) ensure_committed_sync(need_items u64) {
 @[direct_array_access; noinline]
 fn (mut s FlatSlab[T]) alloc_one_batched_slow(lane_id u32, val T) u32 {
 	mut l := unsafe { &s.lanes[lane_id] }
-	start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(slab_tls_batch)))
-	need := u64(start) + u64(slab_tls_batch)
+	batch := s.lane_batch
+	start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(batch)))
+	need := u64(start) + u64(batch)
 	if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
 		s.ensure_committed_sync(need)
 	}
 	l.cur = start + 1
-	l.end = start + slab_tls_batch
+	l.end = start + batch
 	unsafe {
 		s.base[start] = val
 	}
@@ -1693,33 +1696,35 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	step_big := u64(65536)
 	step_med := if !is_small && is_shared { u64(65536) } else { u64(16384) }
 	step_sm := u64(16384)
+	types_batch := if !is_small { u32(64) } else { u32(16) }
 	mut st := &TypeStore{
 		shared:             shared
 		atoms:              eff_atoms
-		types:              new_flat_slab_batched[TypeData](shared, res_types, init_active,
-			step_active)
-		signatures:         new_flat_slab_batched[SignatureData](shared, res_big, init_active,
-			step_active)
+		types:              new_flat_slab_batched[TypeData](shared, types_batch, true,
+			res_types, init_active, step_active)
+		signatures:         new_flat_slab_batched[SignatureData](shared, 16, true, res_big,
+			init_active, step_active)
 		type_lists:         new_flat_slab_init[u32](shared, res_big, init_active, step_active)
-		sig_lists:          new_flat_slab_batched[u32](shared, res_med, init_active, step_active)
+		sig_lists:          new_flat_slab_batched[u32](shared, 16, false, res_med, init_active,
+			step_active)
 		tuple_elems:        new_flat_slab[TupleElementInfo](shared, res_med, step_big)
 		sig_params:         new_flat_slab[SignatureParam](shared, res_med, step_big)
-		props:              new_flat_slab_batched[PropertyInfo](shared, res_big, init_active,
-			step_active)
+		props:              new_flat_slab_batched[PropertyInfo](shared, 16, false, res_big,
+			init_active, step_active)
 		prop_extras:        new_flat_slab[PropWriteExtra](shared, res_sm, step_sm)
 		prop_map_bufs:      new_flat_slab[PropMapBuf](shared, res_sm, step_sm)
 		sig_predicates:     new_flat_slab[TypePredicate](shared, res_sm, step_big)
 		indices:            new_flat_slab[IndexInfo](shared, res_med, step_big)
-		members:            new_flat_slab_batched[ResolvedMembers](shared, res_types, init_active,
-			step_active)
+		members:            new_flat_slab_batched[ResolvedMembers](shared, 16, true, res_types,
+			init_active, step_active)
 		members_ids:        new_flat_slab[u64](shared, res_med, step_med)
 		rm_plain_layouts:   new_flat_slab[u64](shared, res_med, step_med)
 		plain_bit_words:    new_flat_slab[u64](shared, res_sm, step_sm)
 		lazy_members:       new_flat_slab[LazyMembers](shared, res_med, step_big)
 		lazy_members_ids:   new_flat_slab[u64](shared, res_med, step_med)
 		lazy_prop_types:    new_flat_slab[u64](shared, res_med, step_med)
-		mappers:            new_flat_slab_batched[MapperData](shared, res_med, init_active,
-			step_active)
+		mappers:            new_flat_slab_batched[MapperData](shared, 16, true, res_med,
+			init_active, step_active)
 		mapper_pairs:       new_flat_slab_init[MapperPair](shared, res_med, init_active,
 			step_active)
 		alias_insts:        new_flat_slab[AliasInstData](shared, res_sm, step_big)
@@ -1787,26 +1792,18 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			1048576
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
-			65536
+			16384
 		} else if is_med_lo || is_med {
-			131072
-		} else if size_hint <= 850_000 {
-			524288
-		} else if size_hint <= 1_200_000 {
-			1048576
+			32768
 		} else {
-			2097152
+			65536
 		})
 		st.shared_sig_inst_cache = new_fast_shared_pair_cache(if is_small {
-			32768
+			8192
 		} else if is_med_lo || is_med {
-			65536
-		} else if size_hint <= 850_000 {
-			131072
-		} else if size_hint <= 1_200_000 {
-			262144
+			16384
 		} else {
-			1048576
+			32768
 		})
 		st.shared_union_set = mem.new_shared_handle_set(if is_small {
 			64
@@ -3204,6 +3201,55 @@ fn (st &TypeStore) summarize_indices_for_members(indices_ptr &IndexInfo, indices
 }
 
 @[direct_array_access; noinline; unsafe]
+fn (mut st TypeStore) alloc_members_complex_raw(p_st u32, p_ln u32, has_req bool, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
+	mut c_st := u32(0)
+	mut c_ln := u32(0)
+	mut ct_st := u32(0)
+	mut ct_ln := u32(0)
+	mut ix_st := u32(0)
+	mut ix_ln := u32(0)
+	mut has_str_ix := false
+	mut str_ix_ty := mem.nil_type_id
+	mut str_ix_ro := false
+	mut has_num_ix := false
+	mut num_ix_ty := mem.nil_type_id
+	mut num_ix_ro := false
+	if indices_len > 0 {
+		has_str_ix, str_ix_ty, str_ix_ro, has_num_ix, num_ix_ty, num_ix_ro = unsafe {
+			st.summarize_indices_for_members(indices_ptr, int(indices_len))
+		}
+	}
+	unsafe {
+		if calls_len > 0 {
+			c_st, c_ln = st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
+		}
+		if ctors_len > 0 {
+			ct_st, ct_ln = st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
+		}
+		if indices_len > 0 {
+			ix_st, ix_ln = st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
+		}
+	}
+	return st.members.alloc_one(ResolvedMembers{
+		props_start:       p_st
+		props_len:         p_ln
+		call_sigs_start:   c_st
+		call_sigs_len:     c_ln
+		ctor_sigs_start:   ct_st
+		ctor_sigs_len:     ct_ln
+		indices_start:     ix_st
+		indices_len:       ix_ln
+		has_string_index:  has_str_ix
+		string_index_ty:   str_ix_ty
+		has_number_index:  has_num_ix
+		number_index_ty:   num_ix_ty
+		string_readonly:   str_ix_ro
+		number_readonly:   num_ix_ro
+		has_required_prop: has_req
+	})
+}
+
+@[direct_array_access; noinline; unsafe]
 fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
 	if calls_len == 0 && ctors_len == 0 && indices_len == 0 && props_len == 1 {
 		p0 := unsafe { props_ptr[0] }
@@ -3228,51 +3274,15 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 	if props_len > 0 {
 		p_st, p_ln = unsafe { st.props.alloc_slice_raw(props_ptr, int(props_len)) }
 	}
-	mut c_st := u32(0)
-	mut c_ln := u32(0)
-	mut ct_st := u32(0)
-	mut ct_ln := u32(0)
-	mut ix_st := u32(0)
-	mut ix_ln := u32(0)
-	mut has_str_ix := false
-	mut str_ix_ty := mem.nil_type_id
-	mut str_ix_ro := false
-	mut has_num_ix := false
-	mut num_ix_ty := mem.nil_type_id
-	mut num_ix_ro := false
 	if _unlikely_(calls_len > 0 || ctors_len > 0 || indices_len > 0) {
-		if _unlikely_(indices_len > 0) {
-			has_str_ix, str_ix_ty, str_ix_ro, has_num_ix, num_ix_ty, num_ix_ro = unsafe {
-				st.summarize_indices_for_members(indices_ptr, int(indices_len))
-			}
-		}
-		unsafe {
-			if calls_len > 0 {
-				c_st, c_ln = st.sig_lists.alloc_slice_raw(&u32(calls_ptr), int(calls_len))
-			}
-			if ctors_len > 0 {
-				ct_st, ct_ln = st.sig_lists.alloc_slice_raw(&u32(ctors_ptr), int(ctors_len))
-			}
-			if indices_len > 0 {
-				ix_st, ix_ln = st.indices.alloc_slice_raw(indices_ptr, int(indices_len))
-			}
+		return unsafe {
+			st.alloc_members_complex_raw(p_st, p_ln, has_req, calls_ptr, calls_len,
+				ctors_ptr, ctors_len, indices_ptr, indices_len)
 		}
 	}
 	return st.members.alloc_one(ResolvedMembers{
 		props_start:       p_st
 		props_len:         p_ln
-		call_sigs_start:   c_st
-		call_sigs_len:     c_ln
-		ctor_sigs_start:   ct_st
-		ctor_sigs_len:     ct_ln
-		indices_start:     ix_st
-		indices_len:       ix_ln
-		has_string_index:  has_str_ix
-		string_index_ty:   str_ix_ty
-		has_number_index:  has_num_ix
-		number_index_ty:   num_ix_ty
-		string_readonly:   str_ix_ro
-		number_readonly:   num_ix_ro
 		has_required_prop: has_req
 	})
 }

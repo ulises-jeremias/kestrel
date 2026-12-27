@@ -552,3 +552,76 @@ fn test_w56_find_property_and_sig_concrete_params() {
 	assert fp.name_atom == patoms[3]
 	assert st.find_property_in_members(rm, patoms[9]) == none
 }
+
+fn test_w57_alloc_members_complex_and_rightsized_inst_caches() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	p_a := atoms.intern('w57_a')
+	p_b := atoms.intern('w57_b')
+
+	// Small store vs large store right-sized inst caches
+	mut st_small := checker.new_type_store_sized(true, atoms, 10_000)
+	assert st_small.shared_inst_cache.alloc_bytes() == u64(16384) * 16
+	assert st_small.shared_sig_inst_cache.alloc_bytes() == u64(8192) * 16
+	st_small.free()
+	unsafe {
+		free(st_small)
+	}
+
+	mut st := checker.new_type_store_sized(true, atoms, 700_000)
+	defer {
+		st.free()
+		unsafe {
+			free(st)
+		}
+	}
+	assert st.shared_inst_cache.alloc_bytes() == u64(65536) * 16
+	assert st.shared_sig_inst_cache.alloc_bytes() == u64(32768) * 16
+
+	sig_call := st.alloc_signature(checker.SignatureData{
+		kind:              .call
+		resolved_ret_type: st.string_type
+	})
+	sig_ctor := st.alloc_signature(checker.SignatureData{
+		kind:              .construct
+		resolved_ret_type: st.number_type
+	})
+	mut props := [2]checker.PropertyInfo{}
+	props[0] = checker.make_simple_prop(p_a, checker.GlobalSymbolId(5001), st.string_type,
+		0, 1, 1)
+	props[1] = checker.make_simple_prop(p_b, checker.GlobalSymbolId(5002), st.number_type,
+		0, 1, 2)
+	mut calls := [1]mem.SignatureId{init: sig_call}
+	mut ctors := [1]mem.SignatureId{init: sig_ctor}
+	mut idxs := [2]checker.IndexInfo{}
+	idxs[0] = checker.IndexInfo{
+		key_type:   st.string_type
+		value_type: st.any_type
+	}
+	idxs[1] = checker.IndexInfo{
+		key_type:    st.number_type
+		value_type:  st.string_type
+		is_readonly: true
+	}
+
+	obj := st.alloc_raw_type(checker.TypeData{
+		flags: checker.tf_object
+		kind:  .object
+	})
+	rm := unsafe {
+		st.publish_members_raw(obj, &props[0], 2, &calls[0], 1, &ctors[0], 1, &idxs[0],
+			2)
+	}
+	assert rm.props_len == 2
+	assert rm.call_sigs_len == 1
+	assert rm.ctor_sigs_len == 1
+	assert rm.indices_len == 2
+	assert rm.has_string_index && rm.string_index_ty == st.any_type && !rm.string_readonly
+	assert rm.has_number_index && rm.number_index_ty == st.string_type && rm.number_readonly
+	assert rm.has_required_prop
+}
