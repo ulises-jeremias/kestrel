@@ -518,6 +518,27 @@ pub fn scan_ascii_ident_simd(buf []u8, pos int, end int) int {
 		s_d_lim := splat_i8x16_fast(i8(-128 + 10))
 		sus := splat_u8x16_fast(`_`)
 		sdol := splat_u8x16_fast(`$`)
+		for i + 32 <= n {
+			v0 := load_u8x16(buf, i)
+			v1 := load_u8x16(buf, i + 16)
+			lv0 := v0.or(s20)
+			lv1 := v1.or(s20)
+			a0 := (lv0 + s_a_bias).to_i8x16().lt(s_a_lim)
+			d0 := (v0 + s_d_bias).to_i8x16().lt(s_d_lim)
+			e0 := v0.eq(sus).or(v0.eq(sdol))
+			m0 := a0.or(d0).or(e0).not().bitmask()
+			if m0 != 0 {
+				return i + bits.trailing_zeros_16(m0)
+			}
+			a1 := (lv1 + s_a_bias).to_i8x16().lt(s_a_lim)
+			d1 := (v1 + s_d_bias).to_i8x16().lt(s_d_lim)
+			e1 := v1.eq(sus).or(v1.eq(sdol))
+			m1 := a1.or(d1).or(e1).not().bitmask()
+			if m1 != 0 {
+				return i + 16 + bits.trailing_zeros_16(m1)
+			}
+			i += 32
+		}
 		for i + 16 <= n {
 			v := load_u8x16(buf, i)
 			lv := v.or(s20)

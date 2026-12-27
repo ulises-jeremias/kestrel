@@ -523,28 +523,29 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	file_strict := opts.always_strict != .ts_false
 		|| sf.external_module_indicator != mem.nil_node_id
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
-	raw_nodes := sf.node_count
+	raw_nodes := if sf.node_count > 0 { sf.node_count } else { 0 }
 	est_syms := if sf.is_declaration_file {
-		c := raw_nodes / 3 + 4
+		c := int((u64(raw_nodes) * 43691) >> 17) + 4
 		if c > 8 { c } else { 8 }
 	} else {
-		c := raw_nodes / 4 + 4
+		c := (raw_nodes >> 2) + 4
 		if c > 8 { c } else { 8 }
 	}
 	est_flows := if sf.is_declaration_file {
 		0
-	} else if raw_nodes / 4 + 8 > 8 {
-		raw_nodes / 4 + 8
+	} else if (raw_nodes >> 2) + 8 > 8 {
+		(raw_nodes >> 2) + 8
 	} else {
 		8
 	}
 	est_flow_map := if sf.is_declaration_file {
 		0
 	} else {
-		c := (int(sf.identifier_count) >> 1) + (int(sf.identifier_count) >> 2) + raw_nodes / 12
+		c := (int(sf.identifier_count) >> 1) + (int(sf.identifier_count) >> 2) +
+			int((u64(raw_nodes) * 21846) >> 18)
 		if c > 8 { c } else { 8 }
 	}
-	est_tables := if est_syms / 2 + 2 > 4 { est_syms / 2 + 2 } else { 4 }
+	est_tables := if (est_syms >> 1) + 2 > 4 { (est_syms >> 1) + 2 } else { 4 }
 	est_ak := if raw_nodes <= 12 {
 		8
 	} else {
@@ -1820,13 +1821,17 @@ fn (mut b Binder) bind_ident_rare_flags(child mem.NodeId, fl ast.NodeFlags) {
 }
 
 @[direct_array_access; inline]
-fn (mut b Binder) bind_identifier_child(child mem.NodeId, fl ast.NodeFlags) {
+fn (mut b Binder) bind_identifier_child(child mem.NodeId, fl ast.NodeFlags, words &u32) {
 	if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
-		b.bound.set_flow_nonzero(child, b.current_flow)
+		if _likely_(b.bound.use_unmanaged_maps) {
+			b.bound.u_flow.set_nonzero(u32(child), u32(b.current_flow))
+		} else {
+			b.bound.set_flow_managed(child, b.current_flow)
+		}
 	}
 	if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 && _likely_(!b.has_parse_diags) {
 		// Identifier nodes always use class 1 (slot_text[1] == 0).
-		atom := mem.AtomId(b.sf.tree.pool.words[int(child) + mem.node_header_words])
+		atom := mem.AtomId(unsafe { words[int(child) + mem.node_header_words] })
 		if _unlikely_(u32(atom) - 1 < b.cached.max_kw_atom) {
 			b.check_contextual_identifier_slow(child, atom)
 		}
@@ -1849,7 +1854,7 @@ fn (mut b Binder) bind_child_with_words(child mem.NodeId, words &u32) {
 		return
 	}
 	if ck == .identifier {
-		b.bind_identifier_child(child, fl)
+		b.bind_identifier_child(child, fl, words)
 		return
 	}
 	// Bitmask on SyntaxKind - 80 covering private_identifier (0), super_keyword (27), this_keyword (29).

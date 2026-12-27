@@ -3,7 +3,8 @@ module mem
 import math.bits
 import simd
 
-fn C.__builtin_prefetch(addr voidptr, rw int, locality int)
+@[noalloc]
+fn C.kestrel_prefetch_read(p voidptr)
 
 const empty_key_u32 = u32(0xffff_ffff)
 const tombstone_key_u32 = u32(0xffff_fffe)
@@ -1233,11 +1234,7 @@ pub fn (m &SwissMapU64[V]) get(key u64) ?V {
 	h := hash_u64(key)
 	h2 := u8(h & 0x7f)
 	pos := (h >> 7) & m.mask
-	$if !tinyc {
-		unsafe {
-			C.__builtin_prefetch(m.keys + pos, 0, 1)
-		}
-	}
+	C.kestrel_prefetch_read(unsafe { m.keys + pos })
 	splat_h2 := splat_u8x16_fast(h2)
 	grp := load_u8x16_ptr(unsafe { m.ctrl + pos })
 	eq_mask := grp.eq(splat_h2).bitmask()

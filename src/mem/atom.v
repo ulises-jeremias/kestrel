@@ -314,12 +314,12 @@ mut:
 @[aligned: 64]
 struct AtomShard {
 mut:
-	// Cache line 0 (64 B): cur_slot_table + preseeded_count + meta_segs[0..5]
+	// Cache line 0 (64 B): cur_slot_table + published_meta_len + preseeded_count + meta_segs[0..4]
 	cur_slot_table     u64 // atomic pointer (&AtomSlotTable)
+	published_meta_len u64
 	preseeded_count    u32
 	pad0               u32
 	meta_segs          [atom_meta_segs]&AtomMeta
-	published_meta_len u64
 	published_count    u64
 	cold               &AtomShardCold = unsafe { nil }
 	mu                 sync.Mutex
@@ -721,7 +721,7 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, ptr &u8, len int, hash 
 			aid := AtomId(u32(slot))
 			mut cand_ptr := unsafe { &u8(nil) }
 			mut cand_len := 0
-			if aid <= preseeded_count {
+			if _unlikely_(aid <= preseeded_count) {
 				wk := unsafe { &well_known_atom_texts[aid] }
 				cand_ptr = wk.str
 				cand_len = wk.len
@@ -737,6 +737,9 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, ptr &u8, len int, hash 
 			}
 		}
 		idx = (idx + 1) & mask
+		if (idx & 7) == 0 {
+			C.kestrel_prefetch_read(unsafe { &slots[(idx + 4) & mask] })
+		}
 	}
 	return empty_atom_id
 }
