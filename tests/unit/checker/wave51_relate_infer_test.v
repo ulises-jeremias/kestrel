@@ -89,6 +89,15 @@ fn test_wave51_shared_resolved_sym_filter_and_l2_identifiers() {
 		res := w51_check_files(files, mode, workers)
 		assert res.diagnostics.len == 0
 	}
+	// Small program (n < 1500) where fast_check allocates 4096 L2 slots per worker via tags[4]
+	small_files := {
+		's1.ts': 'export const a = 1; export const b = a + 2;'
+		's2.ts': 'export const c = 3; export const d = c + 4;'
+		's3.ts': 'export const e = 5; export const f = e + 6;'
+		's4.ts': 'export const g = 7; export const h = g + 8;'
+	}
+	res_small := w51_check_files(small_files, .fast, 4)
+	assert res_small.diagnostics.len == 0
 }
 
 fn test_wave51_tp_bloom_mask_disjoint_and_wide_param_pool_reuse() {

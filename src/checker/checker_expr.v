@@ -798,14 +798,7 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 		val := u32(sym_id) + 1
 		if c.store.shared {
 			c.res_sym_l1_put(rkey, val)
-			if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
-				&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
-				l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * res_sym_l2_slots) }
-				l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & res_sym_l2_mask
-				mut slot := unsafe { &l2_base[l2_idx] }
-				slot.key = rkey
-				slot.val = val
-			}
+			c.res_sym_l2_put(rkey, val)
 			if !isnil(c.store.shared_resolved_sym_cache)
 				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx || c.is_part_worker) {
 				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
@@ -817,32 +810,55 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 	return sym_id
 }
 
+@[inline]
+fn (c &Checker) res_sym_l2_get(rkey u64) ?u32 {
+	if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
+		&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
+		l2_slots := if c.shared_sym_types.tags[4] != 0 {
+			int(c.shared_sym_types.tags[4])
+		} else {
+			res_sym_l2_slots
+		}
+		l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
+		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 1)
+		slot := unsafe { &l2_base[l2_idx] }
+		if slot.key == rkey {
+			return slot.val
+		}
+	}
+	return none
+}
+
+@[inline]
+fn (mut c Checker) res_sym_l2_put(rkey u64, val u32) {
+	if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
+		&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
+		l2_slots := if c.shared_sym_types.tags[4] != 0 {
+			int(c.shared_sym_types.tags[4])
+		} else {
+			res_sym_l2_slots
+		}
+		l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
+		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 1)
+		mut slot := unsafe { &l2_base[l2_idx] }
+		slot.key = rkey
+		slot.val = val
+	}
+}
+
 @[noinline]
 fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomId, rkey u64) GlobalSymbolId {
 	if rkey != 0 {
 		if c.store.shared {
-			if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
-				&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
-				l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * res_sym_l2_slots) }
-				l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & res_sym_l2_mask
-				slot := unsafe { &l2_base[l2_idx] }
-				if slot.key == rkey && slot.val != 0 {
-					c.res_sym_l1_put(rkey, slot.val)
-					return GlobalSymbolId(slot.val - 1)
-				}
+			if cached := c.res_sym_l2_get(rkey) {
+				c.res_sym_l1_put(rkey, cached)
+				return GlobalSymbolId(cached - 1)
 			}
 			if !isnil(c.store.shared_resolved_sym_cache)
 				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx || c.is_part_worker) {
 				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
 					c.res_sym_l1_put(rkey, cached)
-					if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
-						&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
-						l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * res_sym_l2_slots) }
-						l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & res_sym_l2_mask
-						mut slot := unsafe { &l2_base[l2_idx] }
-						slot.key = rkey
-						slot.val = cached
-					}
+					c.res_sym_l2_put(rkey, cached)
 					return GlobalSymbolId(cached - 1)
 				}
 			}
