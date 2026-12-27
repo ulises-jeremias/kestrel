@@ -1,5 +1,6 @@
 module ast
 
+import math.bits as mbits
 import mem
 
 pub struct NodeListMeta {
@@ -155,27 +156,7 @@ fn je_bin_size(b uint) uint {
 		return (b + 15) & ~uint(15)
 	}
 	v := u64(b - 1)
-	mut msb := u32(0)
-	mut t := v
-	if (t >> 16) != 0 {
-		msb += 16
-		t >>= 16
-	}
-	if (t >> 8) != 0 {
-		msb += 8
-		t >>= 8
-	}
-	if (t >> 4) != 0 {
-		msb += 4
-		t >>= 4
-	}
-	if (t >> 2) != 0 {
-		msb += 2
-		t >>= 2
-	}
-	if (t >> 1) != 0 {
-		msb++
-	}
+	msb := mbits.len_64(v) - 1
 	step := uint(1) << (msb - 2)
 	return uint((v + u64(step)) & ~u64(step - 1))
 }
@@ -186,7 +167,9 @@ pub fn (mut t AstTree) freeze() {
 		&& t.pool.words.cap > t.pool.words.len + 16 {
 		mut a := unsafe { &array(&t.pool.words) }
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
-		if je_bin_size(keep * sizeof(u32)) < je_bin_size(uint(a.cap) * sizeof(u32)) {
+		keep_bin := je_bin_size(keep * sizeof(u32))
+		cap_bin := je_bin_size(uint(a.cap) * sizeof(u32))
+		if keep_bin < cap_bin && (cap_bin - keep_bin) >= 256 {
 			next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
 			if next != unsafe { nil } {
 				a.data = next
@@ -198,7 +181,9 @@ pub fn (mut t AstTree) freeze() {
 		if t.list_metas.cap > t.list_metas.len + 1 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
-			if je_bin_size(keep_m * sizeof(NodeListMeta)) < je_bin_size(uint(am.cap) * sizeof(NodeListMeta)) {
+			keep_m_bin := je_bin_size(keep_m * sizeof(NodeListMeta))
+			cap_m_bin := je_bin_size(uint(am.cap) * sizeof(NodeListMeta))
+			if keep_m_bin * 5 <= cap_m_bin * 4 {
 				next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
 				if next_m != unsafe { nil } {
 					am.data = next_m
@@ -212,12 +197,15 @@ pub fn (mut t AstTree) freeze() {
 				mem.free_noscan(an.data)
 				an.data = unsafe { nil }
 				an.cap = 0
-			} else if t.list_nodes.cap > t.list_nodes.len + 4
-				&& je_bin_size(uint(an.len) * sizeof(mem.NodeId)) < je_bin_size(uint(an.cap) * sizeof(mem.NodeId)) {
-				next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
-				if next_n != unsafe { nil } {
-					an.data = next_n
-					an.cap = an.len
+			} else if t.list_nodes.cap > t.list_nodes.len + 4 {
+				keep_n_bin := je_bin_size(uint(an.len) * sizeof(mem.NodeId))
+				cap_n_bin := je_bin_size(uint(an.cap) * sizeof(mem.NodeId))
+				if keep_n_bin * 5 <= cap_n_bin * 4 {
+					next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
+					if next_n != unsafe { nil } {
+						an.data = next_n
+						an.cap = an.len
+					}
 				}
 			}
 		}
@@ -377,8 +365,9 @@ pub fn (mut t AstTree) alloc_node(kind SyntaxKind, bits u8, flags NodeFlags, pos
 	scount := int(class_slots[cls])
 	nid := t.next_id
 	t.next_id++
-	return t.pool.alloc_node_fields(u16(kind), cls, bits, flags, mem.nil_node_id, pos, end,
-		nid, scount)
+	w0 := u32(kind) | (u32(cls) << 16) | (u32(bits) << 24)
+	pos_end := u64(u32(pos)) | (u64(u32(end)) << 32)
+	return t.pool.alloc_node_packed(w0, flags, pos_end, nid, scount)
 }
 
 @[direct_array_access; inline]
@@ -387,8 +376,9 @@ pub fn (mut t AstTree) alloc_node_with_class(kind SyntaxKind, cls u8, bits u8, f
 	scount := int(class_slots[cls])
 	nid := t.next_id
 	t.next_id++
-	return t.pool.alloc_node_fields(u16(kind), cls, bits, flags, mem.nil_node_id, pos, end,
-		nid, scount)
+	w0 := u32(kind) | (u32(cls) << 16) | (u32(bits) << 24)
+	pos_end := u64(u32(pos)) | (u64(u32(end)) << 32)
+	return t.pool.alloc_node_packed(w0, flags, pos_end, nid, scount)
 }
 
 // alloc_identifier allocates an Identifier or PrivateIdentifier (class 1, slot 0 = atom) directly.

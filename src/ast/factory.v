@@ -105,7 +105,6 @@ pub fn (mut f NodeFactory) new_token(kind SyntaxKind, pos i32, end i32, flags No
 
 @[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_identifier(atom mem.AtomId, pos i32, end i32, flags NodeFlags) mem.NodeId {
-	f.text_count++
 	f.node_count++
 	return f.tree.alloc_identifier(.identifier, flags, pos, end, atom)
 }
@@ -118,14 +117,12 @@ pub fn (mut f NodeFactory) new_identifier_str(name string, pos i32, end i32, fla
 
 @[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_private_identifier(atom mem.AtomId, pos i32, end i32, flags NodeFlags) mem.NodeId {
-	f.text_count++
 	f.node_count++
 	return f.tree.alloc_identifier(.private_identifier, flags, pos, end, atom)
 }
 
 @[direct_array_access; inline]
 pub fn (mut f NodeFactory) new_literal(kind SyntaxKind, text string, tok_flags TokenFlags, pos i32, end i32, flags NodeFlags) mem.NodeId {
-	f.text_count++
 	id := f.alloc(kind, nb_none, flags, pos, end)
 	tidx := f.tree.add_text(text)
 	f.tree.set_field_row(id, &slot_text, tidx)
@@ -134,7 +131,6 @@ pub fn (mut f NodeFactory) new_literal(kind SyntaxKind, text string, tok_flags T
 }
 
 pub fn (mut f NodeFactory) new_jsx_text(text string, contains_only_ws bool, pos i32, end i32, flags NodeFlags) mem.NodeId {
-	f.text_count++
 	bits := if contains_only_ws { nb_contains_only_trivia_white_spaces } else { nb_none }
 	kind := if contains_only_ws {
 		SyntaxKind.jsx_text_all_white_spaces
@@ -148,7 +144,6 @@ pub fn (mut f NodeFactory) new_jsx_text(text string, contains_only_ws bool, pos 
 }
 
 pub fn (mut f NodeFactory) new_template_literal_like(kind SyntaxKind, text string, raw_text string, tok_flags TokenFlags, tmpl_flags TokenFlags, pos i32, end i32, flags NodeFlags) mem.NodeId {
-	f.text_count++
 	id := f.alloc(kind, nb_none, flags, pos, end)
 	f.tree.set_field_row(id, &slot_text, f.tree.add_text(text))
 	f.tree.set_field_row(id, &slot_raw_text, f.tree.add_text(raw_text))

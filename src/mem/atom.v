@@ -350,6 +350,8 @@ pub fn new_preseeded_atom_table() &AtomTable {
 	return t
 }
 
+pub const well_known_arguments_atom_id = AtomId(115)
+
 // well_known_atom_count returns the number of fixed well-known atoms (excluding empty_atom_id=0).
 @[inline; noalloc]
 pub fn well_known_atom_count() int {
@@ -1248,6 +1250,10 @@ pub fn (mut t AtomTable) free() {
 // Backed by unmanaged C.calloc (alloc_noscan_array) with C.memcpy 8-byte loads.
 // ============================================================================
 
+pub const name_cache_l0_bits = 7
+pub const name_cache_l0_slots = 1 << name_cache_l0_bits // 128 (3 KiB, L1D-resident)
+pub const name_cache_l0_mask = name_cache_l0_slots - 1
+
 pub const name_cache_short_bits = 12
 pub const name_cache_short_slots = 1 << name_cache_short_bits // 4096
 pub const name_cache_short_mask = name_cache_short_slots - 1
@@ -1278,14 +1284,16 @@ pub mut:
 
 pub struct NameCache {
 pub mut:
+	l0    []ShortNameSlot
 	short []ShortNameSlot
 	long  []LongNameSlot
 }
 
-// new_name_cache allocates a per-thread 4096-short / 2048-long NameCache on C heap.
+// new_name_cache allocates a per-thread 128-L0 / 4096-short / 2048-long NameCache on C heap.
 @[must_use]
 pub fn new_name_cache() NameCache {
 	return NameCache{
+		l0:    make_unmanaged_array[ShortNameSlot](name_cache_l0_slots, name_cache_l0_slots)
 		short: make_unmanaged_array[ShortNameSlot](name_cache_short_slots, name_cache_short_slots)
 		long:  make_unmanaged_array[LongNameSlot](name_cache_long_slots, name_cache_long_slots)
 	}
@@ -1335,10 +1343,10 @@ pub fn load_short_words(buf []u8, pos int, len int) (u64, u64) {
 		lo = load_u64_le(buf, pos)
 		hi = load_u64_le(buf, pos + 8)
 		if len <= 8 {
-			lo &= (~u64(0)) >> u64(64 - (len << 3))
+			lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
 			hi = 0
 		} else {
-			hi &= (~u64(0)) >> u64(64 - ((len - 8) << 3))
+			hi &= (~u64(0)) >> u64(((16 - len) << 3) & 63)
 		}
 		return lo, hi
 	}
@@ -1426,6 +1434,9 @@ pub fn (mut c NameCache) insert_short(lo u64, hi u64, len u8, atom AtomId, kind 
 pub fn (mut c NameCache) get_or_intern(mut table AtomTable, buf []u8, pos int, len int, kind_fn fn ([]u8) u16) (AtomId, u16) {
 	if len <= 0 {
 		return empty_atom_id, 0
+	}
+	if c.l0.len == 0 {
+		c.l0 = make_unmanaged_array[ShortNameSlot](name_cache_l0_slots, name_cache_l0_slots)
 	}
 	if c.short.len == 0 {
 		c.short = make_unmanaged_array[ShortNameSlot](name_cache_short_slots, name_cache_short_slots)
@@ -1536,9 +1547,12 @@ pub fn (mut c NameCache) get_or_intern_very_long(mut table AtomTable, buf []u8, 
 	return atom
 }
 
-// reset zeroes all cached short and long name slots.
+// reset zeroes all cached L0, short, and long name slots.
 pub fn (mut c NameCache) reset() {
 	unsafe {
+		if c.l0.len > 0 && c.l0.data != nil {
+			C.memset(c.l0.data, 0, uint(c.l0.len) * uint(sizeof(ShortNameSlot)))
+		}
 		if c.short.len > 0 && c.short.data != nil {
 			C.memset(c.short.data, 0, uint(c.short.len) * uint(sizeof(ShortNameSlot)))
 		}
@@ -1548,8 +1562,9 @@ pub fn (mut c NameCache) reset() {
 	}
 }
 
-// free releases the C-heap short and long slot tables.
+// free releases the C-heap L0, short, and long slot tables.
 pub fn (mut c NameCache) free() {
+	free_unmanaged_array(mut c.l0)
 	free_unmanaged_array(mut c.short)
 	free_unmanaged_array(mut c.long)
 }

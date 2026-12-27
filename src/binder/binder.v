@@ -78,7 +78,41 @@ fn max_atom_id(a mem.AtomId, b mem.AtomId) u32 {
 	return if u32(a) > u32(b) { u32(a) } else { u32(b) }
 }
 
-pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
+struct BinderAtomsCacheSlot {
+mut:
+	atoms_ptr   u64
+	min_count   int
+	has_missing bool
+	val         BinderAtoms
+}
+
+struct BinderAtomsCache {
+mut:
+	mu    sync.Mutex
+	slots [8]BinderAtomsCacheSlot
+	next  int
+}
+
+const g_binder_atoms_cache = &BinderAtomsCache{}
+
+@[inline]
+fn binder_atoms_has_missing(b &BinderAtoms) bool {
+	return b.kw_implements == mem.empty_atom_id || b.kw_interface == mem.empty_atom_id
+		|| b.kw_let == mem.empty_atom_id || b.kw_package == mem.empty_atom_id
+		|| b.kw_private == mem.empty_atom_id || b.kw_protected == mem.empty_atom_id
+		|| b.kw_public == mem.empty_atom_id || b.kw_static == mem.empty_atom_id
+		|| b.kw_yield == mem.empty_atom_id || b.kw_await == mem.empty_atom_id
+		|| b.eval_kw == mem.empty_atom_id || b.arguments_kw == mem.empty_atom_id
+		|| b.push_kw == mem.empty_atom_id || b.unshift_kw == mem.empty_atom_id
+		|| b.require_kw == mem.empty_atom_id || b.object_kw == mem.empty_atom_id
+		|| b.define_prop_kw == mem.empty_atom_id || b.default_kw == mem.empty_atom_id
+		|| b.global_kw == mem.empty_atom_id || b.const_kw == mem.empty_atom_id
+		|| b.module_kw == mem.empty_atom_id || b.exports_kw == mem.empty_atom_id
+		|| b.hash_constructor == mem.empty_atom_id
+}
+
+@[noinline]
+fn init_binder_atoms_slow(atoms_in &mem.AtomTable) BinderAtoms {
 	mut a := unsafe { atoms_in }
 	kw_implements := a.get('implements') or { mem.empty_atom_id }
 	kw_interface := a.get('interface') or { mem.empty_atom_id }
@@ -133,6 +167,184 @@ pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
 		hash_constructor: a.get('#constructor') or { mem.empty_atom_id }
 		max_kw_atom:      max_kw
 	}
+}
+
+@[noinline]
+fn refresh_binder_atoms_missing(atoms_in &mem.AtomTable, mut res BinderAtoms, aptr u64, cur_count int) BinderAtoms {
+	mut a := unsafe { atoms_in }
+	if res.kw_implements == mem.empty_atom_id {
+		res.kw_implements = a.get('implements') or { mem.empty_atom_id }
+		if u32(res.kw_implements) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_implements)
+		}
+	}
+	if res.kw_interface == mem.empty_atom_id {
+		res.kw_interface = a.get('interface') or { mem.empty_atom_id }
+		if u32(res.kw_interface) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_interface)
+		}
+	}
+	if res.kw_let == mem.empty_atom_id {
+		res.kw_let = a.get('let') or { mem.empty_atom_id }
+		if u32(res.kw_let) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_let)
+		}
+	}
+	if res.kw_package == mem.empty_atom_id {
+		res.kw_package = a.get('package') or { mem.empty_atom_id }
+		if u32(res.kw_package) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_package)
+		}
+	}
+	if res.kw_private == mem.empty_atom_id {
+		res.kw_private = a.get('private') or { mem.empty_atom_id }
+		if u32(res.kw_private) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_private)
+		}
+	}
+	if res.kw_protected == mem.empty_atom_id {
+		res.kw_protected = a.get('protected') or { mem.empty_atom_id }
+		if u32(res.kw_protected) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_protected)
+		}
+	}
+	if res.kw_public == mem.empty_atom_id {
+		res.kw_public = a.get('public') or { mem.empty_atom_id }
+		if u32(res.kw_public) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_public)
+		}
+	}
+	if res.kw_static == mem.empty_atom_id {
+		res.kw_static = a.get('static') or { mem.empty_atom_id }
+		if u32(res.kw_static) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_static)
+		}
+	}
+	if res.kw_yield == mem.empty_atom_id {
+		res.kw_yield = a.get('yield') or { mem.empty_atom_id }
+		if u32(res.kw_yield) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_yield)
+		}
+	}
+	if res.kw_await == mem.empty_atom_id {
+		res.kw_await = a.get('await') or { mem.empty_atom_id }
+		if u32(res.kw_await) > res.max_kw_atom {
+			res.max_kw_atom = u32(res.kw_await)
+		}
+	}
+	if res.eval_kw == mem.empty_atom_id {
+		res.eval_kw = a.get('eval') or { mem.empty_atom_id }
+	}
+	if res.arguments_kw == mem.empty_atom_id {
+		res.arguments_kw = a.get('arguments') or { mem.empty_atom_id }
+	}
+	if res.push_kw == mem.empty_atom_id {
+		res.push_kw = a.get('push') or { mem.empty_atom_id }
+	}
+	if res.unshift_kw == mem.empty_atom_id {
+		res.unshift_kw = a.get('unshift') or { mem.empty_atom_id }
+	}
+	if res.require_kw == mem.empty_atom_id {
+		res.require_kw = a.get('require') or { mem.empty_atom_id }
+	}
+	if res.object_kw == mem.empty_atom_id {
+		res.object_kw = a.get('Object') or { mem.empty_atom_id }
+	}
+	if res.define_prop_kw == mem.empty_atom_id {
+		res.define_prop_kw = a.get('defineProperty') or { mem.empty_atom_id }
+	}
+	if res.default_kw == mem.empty_atom_id {
+		res.default_kw = a.get('default') or { mem.empty_atom_id }
+	}
+	if res.global_kw == mem.empty_atom_id {
+		res.global_kw = a.get('global') or { mem.empty_atom_id }
+	}
+	if res.const_kw == mem.empty_atom_id {
+		res.const_kw = a.get('const') or { mem.empty_atom_id }
+	}
+	if res.module_kw == mem.empty_atom_id {
+		res.module_kw = a.get('module') or { mem.empty_atom_id }
+	}
+	if res.exports_kw == mem.empty_atom_id {
+		res.exports_kw = a.get('exports') or { mem.empty_atom_id }
+	}
+	if res.hash_constructor == mem.empty_atom_id {
+		res.hash_constructor = a.get('#constructor') or { mem.empty_atom_id }
+	}
+	still_missing := binder_atoms_has_missing(&res)
+	mut cache := g_binder_atoms_cache
+	cache.mu.@lock()
+	for j in 0 .. 8 {
+		mut s2 := &cache.slots[j]
+		if s2.atoms_ptr == aptr {
+			s2.val = res
+			s2.min_count = cur_count
+			s2.has_missing = still_missing
+			break
+		}
+	}
+	cache.mu.unlock()
+	return res
+}
+
+@[noinline]
+fn insert_binder_atoms_cache(atoms_in &mem.AtomTable, aptr u64) BinderAtoms {
+	fresh := init_binder_atoms_slow(atoms_in)
+	fresh_missing := binder_atoms_has_missing(&fresh)
+	fresh_count := if fresh_missing { atoms_in.count() } else { 0 }
+	mut cache := g_binder_atoms_cache
+	cache.mu.@lock()
+	mut target := -1
+	for i in 0 .. 8 {
+		if cache.slots[i].atoms_ptr == aptr || cache.slots[i].atoms_ptr == 0 {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		target = cache.next
+		cache.next = (cache.next + 1) & 7
+	}
+	cache.slots[target] = BinderAtomsCacheSlot{
+		atoms_ptr:   aptr
+		min_count:   fresh_count
+		has_missing: fresh_missing
+		val:         fresh
+	}
+	cache.mu.unlock()
+	return fresh
+}
+
+pub fn init_binder_atoms(atoms_in &mem.AtomTable) BinderAtoms {
+	if isnil(atoms_in) {
+		return BinderAtoms{}
+	}
+	aptr := u64(voidptr(atoms_in))
+	mut cache := g_binder_atoms_cache
+	cache.mu.@lock()
+	for i in 0 .. 8 {
+		slot := &cache.slots[i]
+		if slot.atoms_ptr == aptr
+			&& atoms_in.equals_str(slot.val.default_sym, internal_symbol_name_default)
+			&& atoms_in.equals_str(slot.val.prototype, 'prototype') {
+			if !slot.has_missing {
+				res := slot.val
+				cache.mu.unlock()
+				return res
+			}
+			cur_count := atoms_in.count()
+			if cur_count == slot.min_count {
+				res := slot.val
+				cache.mu.unlock()
+				return res
+			}
+			mut res := slot.val
+			cache.mu.unlock()
+			return refresh_binder_atoms_missing(atoms_in, mut res, aptr, cur_count)
+		}
+	}
+	cache.mu.unlock()
+	return insert_binder_atoms_cache(atoms_in, aptr)
 }
 
 struct ExpandoAssignmentInfo {
@@ -306,6 +518,7 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 }
 
 // bind_source_file_with_atoms_into_zeroed_ref binds `sf` using pre-resolved atoms and `&opts` into `out`.
+@[noinline]
 pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.SourceFileData, opts &mod.CompilerOptions, eff_atoms &mem.AtomTable, cached BinderAtoms) {
 	file_strict := opts.always_strict != .ts_false
 		|| sf.external_module_indicator != mem.nil_node_id
@@ -328,7 +541,7 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	est_flow_map := if sf.is_declaration_file {
 		0
 	} else {
-		c := int(sf.identifier_count) + (int(sf.identifier_count) >> 2) + raw_nodes / 10
+		c := (int(sf.identifier_count) >> 1) + (int(sf.identifier_count) >> 2) + raw_nodes / 12
 		if c > 8 { c } else { 8 }
 	}
 	est_tables := if est_syms / 2 + 2 > 4 { est_syms / 2 + 2 } else { 4 }
@@ -2824,7 +3037,11 @@ fn (mut b Binder) lookup_entity(node mem.NodeId, container mem.NodeId) mem.Symbo
 	if tbl != nil_symbol_table_id {
 		name_node := get_element_or_property_access_name(b.sf, node)
 		if name_node != mem.nil_node_id {
-			atom := b.intern(b.sf.tree.text_of(name_node))
+			atom := if b.sf.kind(name_node) == .identifier {
+				fast_ident_atom(b.sf, name_node)
+			} else {
+				b.intern(b.sf.tree.text_of(name_node))
+			}
 			return b.bound.symbol_tables.get(tbl, atom)
 		}
 	}
