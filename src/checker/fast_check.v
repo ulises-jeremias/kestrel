@@ -298,13 +298,16 @@ pub mut:
 
 pub struct UnionCallRing {
 pub mut:
-	slots              [union_ring_slots]UnionCallSlot
-	tp_mask_slots      [tp_mask_cache_slots]TpMaskSlot
-	sig_tp_mask_slots  [sig_tp_mask_cache_slots]TpMaskSlot
-	anon_obj_slots     [anon_obj_cache_slots]AnonObjSlot
-	promoted_inst_bits [promoted_inst_words]u64
-	promoted_sig_bits  [promoted_sig_words]u64
-	bf_has_mod_bits    [bf_has_mod_words]u64
+	slots                 [union_ring_slots]UnionCallSlot
+	tp_mask_slots         [tp_mask_cache_slots]TpMaskSlot
+	sig_tp_mask_slots     [sig_tp_mask_cache_slots]TpMaskSlot
+	anon_obj_slots        [anon_obj_cache_slots]AnonObjSlot
+	promoted_inst_bits    [promoted_inst_words]u64
+	promoted_sig_bits     [promoted_sig_words]u64
+	bf_has_mod_bits       [bf_has_mod_words]u64
+	cur_bf_atom_bloom     [8]u64
+	cur_bf_atom_bloom_ptr voidptr
+	cur_bf_atom_bloom_ok  bool
 }
 
 // ============================================================================
@@ -1150,11 +1153,11 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 	size_hint := env.symbols.len
 	mut store := new_type_store_sized(true, env.atoms, size_hint)
 	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
-		16384
-	} else if size_hint > 0 && size_hint <= 600_000 {
 		32768
+	} else if size_hint > 0 && size_hint <= 600_000 {
+		131072
 	} else {
-		65536
+		262144
 	}
 	rel_other_cap := 512
 	mut rels := [5]RelationCache{}
