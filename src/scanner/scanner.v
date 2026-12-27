@@ -1570,7 +1570,7 @@ fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKin
 	return s.finish_ascii_identifier_long(start, len)
 }
 
-@[direct_array_access; ignore_overflow; noinline]
+@[direct_array_access; ignore_overflow; inline]
 fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKind {
 	mut a := s.atoms
 	if len <= 32 && s.name_cache.long.len == mem.name_cache_long_slots {
@@ -1578,7 +1578,7 @@ fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKi
 		mixed0 := w0 ^ ((w2 << 32) | (w2 >> 32))
 		mixed1 := w1 ^ ((w3 << 32) | (w3 >> 32))
 		idx := int(((mixed0 ^ (mixed1 * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_long_bits))
-		slot := s.name_cache.long[idx]
+		slot := unsafe { &s.name_cache.long[idx] }
 		if _likely_(slot.len == u16(len)
 			&& ((slot.w0 ^ w0) | (slot.w1 ^ w1) | (slot.w2 ^ w2) | (slot.w3 ^ w3)) == 0
 			&& slot.atom != mem.empty_atom_id) {
@@ -1586,20 +1586,25 @@ fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKi
 			s.state.token_atom = slot.atom
 			return .identifier
 		}
-		alt := s.name_cache.long[idx ^ 1]
+		alt := unsafe { &s.name_cache.long[idx ^ 1] }
 		if alt.len == u16(len)
 			&& ((alt.w0 ^ w0) | (alt.w1 ^ w1) | (alt.w2 ^ w2) | (alt.w3 ^ w3)) == 0
 			&& alt.atom != mem.empty_atom_id {
-			s.name_cache.long[idx ^ 1] = slot
-			s.name_cache.long[idx] = alt
 			s.state.token = .identifier
 			s.state.token_atom = alt.atom
+			tmp := *slot
+			unsafe {
+				*slot = *alt
+				*alt = tmp
+			}
 			return .identifier
 		}
 		ptr := unsafe { &u8(s.buf.data) + start }
 		atom := a.intern_ptr(ptr, len)
 		if slot.atom != mem.empty_atom_id {
-			s.name_cache.long[idx ^ 1] = slot
+			unsafe {
+				s.name_cache.long[idx ^ 1] = *slot
+			}
 		}
 		s.name_cache.long[idx] = mem.LongNameSlot{
 			w0:   w0

@@ -74,7 +74,7 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 	// files (e.g. effect/matcher.ts, schedule.ts) reach ~2.55x; freeze() trims
 	// any unused tail immediately post-parse so pre-parse headroom costs 0 final RSS.
 	is_dts_hint := initial_words > 768 && initial_lists > 0
-		&& (initial_words / initial_lists) >= 44
+		&& initial_words >= initial_lists * 44
 	cap_words := if is_dts_hint {
 		if initial_words <= 4096 {
 			initial_words * 3 + (initial_words >> 1)
@@ -181,9 +181,7 @@ pub fn (mut t AstTree) freeze() {
 		if t.list_metas.cap > t.list_metas.len + 1 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
-			keep_m_bin := je_bin_size(keep_m * sizeof(NodeListMeta))
-			cap_m_bin := je_bin_size(uint(am.cap) * sizeof(NodeListMeta))
-			if keep_m_bin * 5 <= cap_m_bin * 4 {
+			if je_bin_size(keep_m * sizeof(NodeListMeta)) < je_bin_size(uint(am.cap) * sizeof(NodeListMeta)) {
 				next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
 				if next_m != unsafe { nil } {
 					am.data = next_m
@@ -197,15 +195,12 @@ pub fn (mut t AstTree) freeze() {
 				mem.free_noscan(an.data)
 				an.data = unsafe { nil }
 				an.cap = 0
-			} else if t.list_nodes.cap > t.list_nodes.len + 4 {
-				keep_n_bin := je_bin_size(uint(an.len) * sizeof(mem.NodeId))
-				cap_n_bin := je_bin_size(uint(an.cap) * sizeof(mem.NodeId))
-				if keep_n_bin * 5 <= cap_n_bin * 4 {
-					next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
-					if next_n != unsafe { nil } {
-						an.data = next_n
-						an.cap = an.len
-					}
+			} else if t.list_nodes.cap > t.list_nodes.len + 4
+				&& je_bin_size(uint(an.len) * sizeof(mem.NodeId)) < je_bin_size(uint(an.cap) * sizeof(mem.NodeId)) {
+				next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
+				if next_n != unsafe { nil } {
+					an.data = next_n
+					an.cap = an.len
 				}
 			}
 		}
@@ -458,6 +453,13 @@ pub fn (mut t AstTree) alloc_list_ptr(nodes &mem.NodeId, count int, pos i32, end
 	})
 }
 
+@[noinline]
+fn (mut t AstTree) add_text_managed_cold(s string) u32 {
+	idx := u32(t.texts.len)
+	t.texts << s
+	return idx
+}
+
 @[direct_array_access]
 pub fn (mut t AstTree) add_text(s string) u32 {
 	t.ensure_mutable()
@@ -488,7 +490,7 @@ pub fn (mut t AstTree) add_text(s string) u32 {
 	idx := u32(t.texts.len)
 	if unsafe { (&array(&t.texts)).flags.has(.nofree) } {
 		mut a := unsafe { &array(&t.texts) }
-		if a.len >= a.cap {
+		if _unlikely_(a.len >= a.cap) {
 			new_cap := a.cap * 2
 			next := unsafe { C.realloc(a.data, uint(new_cap) * sizeof(string)) }
 			if _unlikely_(next == unsafe { nil }) {
@@ -504,8 +506,7 @@ pub fn (mut t AstTree) add_text(s string) u32 {
 		a.len++
 		return idx
 	}
-	t.texts << s
-	return idx
+	return t.add_text_managed_cold(s)
 }
 
 @[direct_array_access; inline]
