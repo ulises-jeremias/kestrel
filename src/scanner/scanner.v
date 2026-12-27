@@ -1354,11 +1354,13 @@ fn (mut s Scanner) scan_ascii_identifier_tail(start int, i_in int) ast.SyntaxKin
 fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64, hi u64, idx int) ast.SyntaxKind {
 	mut a := s.atoms
 	ptr := unsafe { &u8(s.buf.data) + start }
-	atom := a.intern_ptr(ptr, len)
-	kind_u16 := if len == 1 || len > 11 {
+	h := mem.hash_short_words_32(lo, hi, len)
+	atom := a.intern_ptr_with_hash(ptr, len, h)
+	first_ch := u8(lo)
+	kind_u16 := if len == 1 || len > 11 || first_ch < `a` || first_ch > `y` {
 		u16(ast.SyntaxKind.identifier)
 	} else {
-		u16(lookup_keyword_bytes(s.buf[start..start + len]))
+		u16(lookup_keyword_words(lo, hi, len))
 	}
 	slot := s.name_cache.short[idx]
 	if slot.atom != mem.empty_atom_id {

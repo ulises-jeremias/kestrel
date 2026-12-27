@@ -292,6 +292,15 @@ pub fn (mut b BoundFile) set_symbol(node mem.NodeId, sym mem.SymbolId) {
 }
 
 @[inline]
+pub fn (mut b BoundFile) set_symbol_nonzero(node mem.NodeId, sym mem.SymbolId) {
+	if _likely_(b.use_unmanaged_maps) {
+		b.u_sym.set_nonzero(u32(node), u32(sym))
+		return
+	}
+	b.set_symbol_managed(node, sym)
+}
+
+@[inline]
 pub fn (mut b BoundFile) set_local_symbol(node mem.NodeId, sym mem.SymbolId) {
 	b.ensure_local_symbol()
 	if _likely_(b.use_unmanaged_maps) {
@@ -325,6 +334,15 @@ pub fn (mut b BoundFile) set_next_container(node mem.NodeId, next mem.NodeId) {
 pub fn (mut b BoundFile) set_flow(node mem.NodeId, flow mem.FlowId) {
 	if _likely_(b.use_unmanaged_maps) {
 		b.u_flow.set(u32(node), u32(flow))
+		return
+	}
+	b.set_flow_managed(node, flow)
+}
+
+@[inline]
+pub fn (mut b BoundFile) set_flow_nonzero(node mem.NodeId, flow mem.FlowId) {
+	if _likely_(b.use_unmanaged_maps) {
+		b.u_flow.set_nonzero(u32(node), u32(flow))
 		return
 	}
 	b.set_flow_managed(node, flow)

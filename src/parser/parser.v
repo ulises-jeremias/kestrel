@@ -355,7 +355,6 @@ pub fn parse_source_file_into_with_cache_ex(mut out ast.SourceFileData, opts ast
 		32
 	}
 	est_texts := if source_text.len > 2048 { 16 } else { 4 }
-	est_scratch := if source_text.len > 4096 { 64 } else { 32 }
 	ast.init_ast_tree_sized_into(mut out.tree, est_words, est_lists, est_list_nodes,
 		est_texts, eff_atoms)
 	mut eff_atoms_mut := unsafe { eff_atoms }
@@ -369,7 +368,7 @@ pub fn parse_source_file_into_with_cache_ex(mut out ast.SourceFileData, opts ast
 		language_variant: variant
 		jsdoc_cache:      ast.empty_jsdoc_cache
 		arguments_atom:   arg_atom
-		list_scratch:     mem.make_unmanaged_array_raw[mem.NodeId](est_scratch, 0)
+		list_scratch:     []mem.NodeId{}
 		cancel_token:     unsafe { cancel }
 	}
 	scanner.init_scanner_into_with_cache(mut p.sc, source_text, variant, .es_next, eff_atoms,
@@ -386,7 +385,9 @@ pub fn parse_source_file_into_with_cache_ex(mut out ast.SourceFileData, opts ast
 	}
 	p.sc.free()
 	nc = p.sc.name_cache
-	mem.free_unmanaged_array(mut p.list_scratch)
+	if p.list_scratch.cap > 0 {
+		mem.free_unmanaged_array(mut p.list_scratch)
+	}
 	unsafe {
 		if p.jsdoc_ranges_scratch.cap > 0 {
 			p.jsdoc_ranges_scratch.free()

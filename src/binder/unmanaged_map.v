@@ -74,11 +74,6 @@ fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 	m.slots = alloc_zeroed_u32_slots(new_cap)
 	m.mask = u32(new_cap - 1)
 	m.grow = u32((new_cap * 3) >> 2)
-	mut active := u32(0)
-	if m.has_zero {
-		active = 1
-	}
-	m.len = active
 	for i := 0; i < old_cap; i++ {
 		s := unsafe { old[i] }
 		if s.key != 0 {
@@ -90,7 +85,6 @@ fn (mut m UnmanagedMapU32) rehash(new_cap int) {
 				m.slots[idx].key = s.key
 				m.slots[idx].val = s.val
 			}
-			m.len++
 		}
 	}
 	if !isnil(old) {
@@ -169,6 +163,11 @@ pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
 		m.set_zero_key(val)
 		return
 	}
+	m.set_nonzero(key, val)
+}
+
+@[inline]
+pub fn (mut m UnmanagedMapU32) set_nonzero(key u32, val u32) {
 	if _unlikely_(isnil(m.slots) || m.len >= m.grow) {
 		m.ensure_insert_room()
 	}
@@ -267,8 +266,11 @@ pub fn (mut m UnmanagedMapU32) set_if_absent(key u32, val u32) bool {
 @[inline]
 pub fn (mut m UnmanagedMapU32) clear_val(key u32) {
 	if _unlikely_(key == 0) {
-		m.has_zero = false
-		m.zero_val = 0
+		if m.has_zero {
+			m.has_zero = false
+			m.zero_val = 0
+			m.len--
+		}
 		return
 	}
 	if _unlikely_(isnil(m.slots)) {

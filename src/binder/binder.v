@@ -710,14 +710,15 @@ fn (mut b Binder) ensure_computed_atom() mem.AtomId {
 @[noinline]
 fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
 	k := b.sf.kind(node)
-	is_default_export := has_syntactic_modifier(b.sf, node, ast.mf_default)
-		|| (k == .export_specifier
-			&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node), b.cached.default_kw))
+	is_default_export := parent != mem.nil_symbol_id
+		&& (has_syntactic_modifier(b.sf, node, ast.mf_default)
+			|| (k == .export_specifier
+				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node), b.cached.default_kw)))
 
 	mut name_atom := mem.empty_atom_id
 	if _unlikely_(is_computed_name) {
 		name_atom = b.ensure_computed_atom()
-	} else if _unlikely_(is_default_export && parent != mem.nil_symbol_id) {
+	} else if _unlikely_(is_default_export) {
 		name_atom = b.cached.default_sym
 		b.bound.lazy_init_mask |= bf_has_default_export
 	} else {
@@ -728,7 +729,7 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 	missing_atom := b.cached.missing
 	if _unlikely_(name_atom == missing_atom || name_atom == mem.empty_atom_id) {
 		symbol := b.bound.symbols.alloc_decl(includes, missing_atom, node, parent, val_decl)
-		b.bound.set_symbol(node, symbol)
+		b.bound.set_symbol_nonzero(node, symbol)
 		return symbol
 	}
 
@@ -740,15 +741,15 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 	symbol, is_new := b.bound.symbol_tables.get_or_insert_new_decl(table, name_atom, mut b.bound.symbols,
 		init_flags, node, parent, val_decl)
 	if _likely_(is_new) {
-		b.bound.set_symbol(node, symbol)
+		b.bound.set_symbol_nonzero(node, symbol)
 		return symbol
 	}
 	return b.declare_existing_symbol_ex(table, parent, node, k, name_atom, symbol, includes,
-		excludes, is_replaceable_by_method, is_default_export)
+		excludes, is_replaceable_by_method)
 }
 
 @[noinline]
-fn (mut b Binder) declare_existing_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, k ast.SyntaxKind, name_atom mem.AtomId, existing mem.SymbolId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_default_export bool) mem.SymbolId {
+fn (mut b Binder) declare_existing_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, k ast.SyntaxKind, name_atom mem.AtomId, existing mem.SymbolId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool) mem.SymbolId {
 	mut symbol := existing
 	sym_flags := b.bound.symbols.get(symbol).flags
 	if is_replaceable_by_method && (sym_flags & sym_replaceable_by_method) == 0 {
@@ -760,6 +761,9 @@ fn (mut b Binder) declare_existing_symbol_ex(table SymbolTableId, parent mem.Sym
 			b.bound.symbol_tables.set(table, name_atom, symbol)
 		} else if !(((includes & sym_variable) != 0 && (sym_flags & sym_assignment) != 0)
 			|| ((includes & sym_assignment) != 0 && (sym_flags & sym_variable) != 0)) {
+			is_default_export := has_syntactic_modifier(b.sf, node, ast.mf_default)
+				|| (k == .export_specifier
+					&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node), b.cached.default_kw))
 			b.report_redeclaration_conflict(symbol, sym_flags, node, k, includes,
 				is_default_export)
 			symbol = b.new_symbol(sym_none, name_atom)
@@ -1387,8 +1391,8 @@ const bkf_suppress_flow = u8(1) << 2
 const bkf_unsuppress_flow = u8(1) << 3
 const bkf_skip_stmt_flow = u8(1) << 4
 
-fn build_passthrough_kinds_table() []u8 {
-	mut tbl := []u8{len: ast.syntax_kind_count, init: u8(0)}
+fn build_passthrough_kinds_table() [ast.syntax_kind_count]u8 {
+	mut tbl := [ast.syntax_kind_count]u8{}
 	passthrough := [
 		ast.SyntaxKind.type_reference,
 		.union_type,
@@ -1598,40 +1602,49 @@ fn (mut b Binder) bind_ident_rare_flags(child mem.NodeId, fl ast.NodeFlags) {
 }
 
 @[direct_array_access; inline]
-fn (mut b Binder) bind_child(child mem.NodeId) {
+fn (mut b Binder) bind_identifier_child(child mem.NodeId, fl ast.NodeFlags) {
+	if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
+		b.bound.set_flow_nonzero(child, b.current_flow)
+	}
+	if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 && _likely_(!b.has_parse_diags) {
+		// Identifier nodes always use class 1 (slot_text[1] == 0).
+		atom := mem.AtomId(b.sf.tree.pool.words[int(child) + mem.node_header_words])
+		if _unlikely_(u32(atom) - 1 < b.cached.max_kw_atom) {
+			b.check_contextual_identifier_slow(child, atom)
+		}
+	}
+	if _unlikely_((fl & (ast.nf_has_jsdoc | ast.nf_this_node_has_error)) != 0) {
+		b.bind_ident_rare_flags(child, fl)
+	}
+}
+
+@[direct_array_access; inline]
+fn (mut b Binder) bind_child_with_words(child mem.NodeId, words &u32) {
 	if _unlikely_(child == mem.nil_node_id) {
 		return
 	}
-	w0 := b.sf.tree.pool.words[child]
+	w0 := unsafe { words[child] }
 	ck := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
-	fl := b.sf.tree.pool.words[int(child) + 1]
-	if u16(ck) <= u16(ast.kind_last_token) {
-		if ck == .identifier {
-			if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
-				b.bound.set_flow(child, b.current_flow)
-			}
-			if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 && _likely_(!b.has_parse_diags) {
-				txt_idx := int(ast.slot_text[u8((w0 >> 16) & 0xff)])
-				if _likely_(txt_idx >= 0) {
-					atom := mem.AtomId(b.sf.tree.pool.words[int(child) + mem.node_header_words +
-						txt_idx])
-					if _unlikely_(u32(atom) - 1 < b.cached.max_kw_atom) {
-						b.check_contextual_identifier_slow(child, atom)
-					}
-				}
-			}
-			if _unlikely_((fl & (ast.nf_has_jsdoc | ast.nf_this_node_has_error)) != 0) {
-				b.bind_ident_rare_flags(child, fl)
-			}
-			return
-		}
-		if _unlikely_(ck == .this_keyword || ck == .super_keyword || ck == .private_identifier
-			|| (fl & (ast.nf_has_jsdoc | ast.nf_this_node_has_error)) != 0) {
-			b.bind_token_rare(child, ck, fl)
-		}
+	fl := unsafe { words[int(child) + 1] }
+	if u16(ck) > u16(ast.kind_last_token) {
+		b.bind_non_token(child, ck, fl, u8((w0 >> 16) & 0xff))
 		return
 	}
-	b.bind_non_token(child, ck, fl, u8((w0 >> 16) & 0xff))
+	if ck == .identifier {
+		b.bind_identifier_child(child, fl)
+		return
+	}
+	// Bitmask on SyntaxKind - 80 covering private_identifier (0), super_keyword (27), this_keyword (29).
+	diff := u32(ck) - u32(ast.SyntaxKind.private_identifier)
+	if _unlikely_((fl & (ast.nf_has_jsdoc | ast.nf_this_node_has_error)) != 0
+		|| (diff < 32 && ((u32(0x2800_0001) >> diff) & 1) != 0)) {
+		b.bind_token_rare(child, ck, fl)
+	}
+}
+
+@[direct_array_access; inline]
+fn (mut b Binder) bind_child(child mem.NodeId) {
+	b.bind_child_with_words(child, unsafe { &u32(b.sf.tree.pool.words.data) })
 }
 
 @[noinline]
@@ -1671,7 +1684,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 	}
 
 	kidx := int(k)
-	kflags := if _likely_(kidx >= 0 && kidx < bind_kind_flags.len) {
+	kflags := if _likely_(kidx >= 0 && kidx < ast.syntax_kind_count) {
 		bind_kind_flags[kidx]
 	} else {
 		u8(0)
@@ -1819,7 +1832,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 	b.seen_parse_error = false
 	cflags := get_container_flags_with_kind(b.sf, node, k)
 	if cflags == container_none {
-		b.bind_children_with_kind(node, k)
+		b.bind_children_with_kind_cls(node, k, cls)
 	} else {
 		b.bind_container_with_kind(node, k, cflags)
 	}
@@ -2081,6 +2094,7 @@ fn (mut b Binder) bind_source_file_as_external_module() {
 	b.bound.symbol = sym
 }
 
+@[noinline]
 fn (mut b Binder) bind_module_declaration(node mem.NodeId) {
 	b.set_export_context_flag(node)
 	if is_ambient_module_atom(b.sf, node, b.cached.global_kw) {
@@ -2151,6 +2165,7 @@ fn (mut b Binder) declare_module_symbol(node mem.NodeId) ModuleInstanceState {
 	return state
 }
 
+@[noinline]
 fn (mut b Binder) bind_namespace_export_declaration(node mem.NodeId) {
 	if b.sf.tree.list_len(fast_mods_of(b.sf, node)) > 0 {
 		b.error_on_node(node, 1184)
@@ -2171,12 +2186,14 @@ fn (mut b Binder) bind_namespace_export_declaration(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_import_clause(node mem.NodeId) {
 	if fast_name_of(b.sf, node) != mem.nil_node_id {
 		b.declare_symbol_and_add_to_symbol_table(node, sym_alias, sym_alias_excludes)
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_export_declaration(node mem.NodeId) {
 	export_clause := fast_export_clause_of(b.sf, node)
 	container_sym := b.bound.symbol_of(b.container)
@@ -2192,6 +2209,7 @@ fn (mut b Binder) bind_export_declaration(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_export_assignment(node mem.NodeId) {
 	container_sym := b.bound.symbol_of(b.container)
 	if container_sym == mem.nil_symbol_id {
@@ -2368,6 +2386,7 @@ fn (mut b Binder) add_late_bound_assignment_declaration_to_symbol(node mem.NodeI
 	b.bound.add_symbol_decl(assign_sym, node)
 }
 
+@[noinline]
 fn (mut b Binder) bind_module_exports_assignment(node mem.NodeId) {
 	if b.set_common_js_module_indicator(node) {
 		file_sym := b.bound.symbol_of(b.sf.root)
@@ -2379,6 +2398,7 @@ fn (mut b Binder) bind_module_exports_assignment(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_expando_property_assignment(node mem.NodeId) {
 	b.expando_assignments << ExpandoAssignmentInfo{
 		node:                  node
@@ -3247,8 +3267,14 @@ fn (mut b Binder) bind_children(node mem.NodeId) {
 	b.bind_children_with_kind(node, b.sf.kind(node))
 }
 
-@[noinline]
+@[direct_array_access; inline; noinline]
 fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
+	w0 := b.sf.tree.pool.words[node]
+	b.bind_children_with_kind_cls(node, k, u8((w0 >> 16) & 0xff))
+}
+
+@[direct_array_access]
+fn (mut b Binder) bind_children_with_kind_cls(node mem.NodeId, k ast.SyntaxKind, cls u8) {
 	save_in_assign := b.in_assignment_pattern
 	b.in_assignment_pattern = false
 
@@ -3262,7 +3288,7 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 			stmts := fast_stmts_of(b.sf, node)
 			b.bind_each_statement_functions_first(stmts)
 		} else {
-			b.bind_each_child(node)
+			b.bind_each_child_cls(node, cls)
 		}
 		b.in_assignment_pattern = save_in_assign
 		return
@@ -3273,7 +3299,7 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 		if is_potentially_executable_node(b.sf, node) {
 			b.add_node_flags(node, ast.nf_unreachable)
 		}
-		b.bind_each_child(node)
+		b.bind_each_child_cls(node, cls)
 		b.in_assignment_pattern = save_in_assign
 		return
 	}
@@ -3383,10 +3409,11 @@ fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 		.object_literal_expression, .array_literal_expression, .property_assignment,
 		.spread_element {
 			b.in_assignment_pattern = save_in_assign
-			b.bind_each_child(node)
+			b.bind_each_child_cls(node, cls)
+			return
 		}
 		else {
-			b.bind_each_child(node)
+			b.bind_each_child_cls(node, cls)
 		}
 	}
 	b.in_assignment_pattern = save_in_assign
@@ -3400,13 +3427,36 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 	b.bind_each_child_cls(node, b.sf.tree.class(node))
 }
 
+@[direct_array_access]
+fn (mut b Binder) bind_modifier_list(list_id mem.NodeListId) {
+	if list_id <= mem.empty_node_list_id || int(list_id) >= b.sf.tree.list_metas.len {
+		return
+	}
+	words := unsafe { &u32(b.sf.tree.pool.words.data) }
+	meta := b.sf.tree.list_metas[list_id]
+	start := int(meta.start)
+	end := start + int(meta.len)
+	list_nodes_ptr := unsafe { &mem.NodeId(b.sf.tree.list_nodes.data) }
+	for i := start; i < end; i++ {
+		child := unsafe { list_nodes_ptr[i] }
+		if child != mem.nil_node_id {
+			cw0 := unsafe { words[child] }
+			ck := unsafe { ast.SyntaxKind(u16(cw0 & 0xffff)) }
+			cfl := unsafe { words[int(child) + 1] }
+			if ck == .decorator || (cfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0 {
+				b.bind_child_cold(child)
+			}
+		}
+	}
+}
+
 @[direct_array_access; noinline]
 fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	mut walk := ast.class_walk[cls]
+	if walk == 0 {
+		return
+	}
 	words := unsafe { &u32(b.sf.tree.pool.words.data) }
-	list_metas_ptr := unsafe { &ast.NodeListMeta(b.sf.tree.list_metas.data) }
-	list_metas_len := b.sf.tree.list_metas.len
-	list_nodes_ptr := unsafe { &mem.NodeId(b.sf.tree.list_nodes.data) }
 	base := int(node) + mem.node_header_words
 	mut slot_idx := 0
 	for walk != 0 {
@@ -3414,37 +3464,9 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		val := unsafe { words[base + slot_idx] }
 		if val != 0 {
 			if ((u32(1) << code) & walk_list_mask) != 0 {
-				list_id := int(val)
-				if list_id > int(mem.empty_node_list_id) && list_id < list_metas_len {
-					meta := unsafe { list_metas_ptr[list_id] }
-					start := int(meta.start)
-					end := start + int(meta.len)
-					for i := start; i < end; i++ {
-						child := unsafe { list_nodes_ptr[i] }
-						if child != mem.nil_node_id {
-							b.bind_child(child)
-						}
-					}
-				}
+				b.bind_node_list(mem.NodeListId(val))
 			} else if code == ast.walk_modifier_list {
-				list_id := int(val)
-				if list_id > int(mem.empty_node_list_id) && list_id < list_metas_len {
-					meta := unsafe { list_metas_ptr[list_id] }
-					start := int(meta.start)
-					end := start + int(meta.len)
-					for i := start; i < end; i++ {
-						child := unsafe { list_nodes_ptr[i] }
-						if child != mem.nil_node_id {
-							cw0 := unsafe { words[child] }
-							ck := unsafe { ast.SyntaxKind(u16(cw0 & 0xffff)) }
-							cfl := unsafe { words[int(child) + 1] }
-							if ck == .decorator
-								|| (cfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0 {
-								b.bind_child_cold(child)
-							}
-						}
-					}
-				}
+				b.bind_modifier_list(mem.NodeListId(val))
 			} else if code == ast.walk_token {
 				tok := mem.NodeId(val)
 				tfl := unsafe { words[int(tok) + 1] }
@@ -3452,7 +3474,7 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 					b.bind_token_with_flags(tok, tfl)
 				}
 			} else if code != ast.walk_stop {
-				b.bind_child(mem.NodeId(val))
+				b.bind_child_with_words(mem.NodeId(val), words)
 			}
 		}
 		walk >>= 4
@@ -3465,12 +3487,15 @@ fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
 	if list_id <= mem.empty_node_list_id || int(list_id) >= b.sf.tree.list_metas.len {
 		return
 	}
-	start := int(b.sf.tree.list_metas[list_id].start)
-	end := start + int(b.sf.tree.list_metas[list_id].len)
-	for i in start .. end {
-		child := b.sf.tree.list_nodes[i]
+	words := unsafe { &u32(b.sf.tree.pool.words.data) }
+	meta := b.sf.tree.list_metas[list_id]
+	start := int(meta.start)
+	end := start + int(meta.len)
+	list_nodes_ptr := unsafe { &mem.NodeId(b.sf.tree.list_nodes.data) }
+	for i := start; i < end; i++ {
+		child := unsafe { list_nodes_ptr[i] }
 		if child != mem.nil_node_id {
-			b.bind_child(child)
+			b.bind_child_with_words(child, words)
 		}
 	}
 }
@@ -3480,13 +3505,50 @@ fn (mut b Binder) bind_each_statement_functions_first(statements mem.NodeListId)
 	if statements <= mem.empty_node_list_id || int(statements) >= b.sf.tree.list_metas.len {
 		return
 	}
-	start := int(b.sf.tree.list_metas[statements].start)
-	end := start + int(b.sf.tree.list_metas[statements].len)
-	for i in start .. end {
-		n := b.sf.tree.list_nodes[i]
-		if n != mem.nil_node_id && b.sf.kind(n) == .function_declaration {
+	meta := b.sf.tree.list_metas[statements]
+	n_len := int(meta.len)
+	if n_len == 0 {
+		return
+	}
+	start := int(meta.start)
+	if n_len == 1 {
+		n := b.sf.tree.list_nodes[start]
+		if n != mem.nil_node_id {
 			b.bind_child(n)
 		}
+		return
+	}
+	end := start + n_len
+	mut has_fn := false
+	mut non_fn_count := 0
+	mut only_non_fn := mem.nil_node_id
+	for i in start .. end {
+		n := b.sf.tree.list_nodes[i]
+		if n != mem.nil_node_id {
+			if b.sf.kind(n) == .function_declaration {
+				has_fn = true
+				b.bind_child(n)
+			} else {
+				non_fn_count++
+				only_non_fn = n
+			}
+		}
+	}
+	if non_fn_count == 0 {
+		return
+	}
+	if non_fn_count == 1 {
+		b.bind_child(only_non_fn)
+		return
+	}
+	if !has_fn {
+		for i in start .. end {
+			n := b.sf.tree.list_nodes[i]
+			if n != mem.nil_node_id {
+				b.bind_child(n)
+			}
+		}
+		return
 	}
 	for i in start .. end {
 		n := b.sf.tree.list_nodes[i]
