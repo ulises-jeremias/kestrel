@@ -1208,9 +1208,9 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 			return unsafe { nil }, 0, 1, false
 		}
 		if !eof {
-			tbuf := unsafe { &u8(mem.alloc_noscan_raw(8192)) }
+			tbuf := unsafe { &u8(mem.alloc_noscan_raw(65536)) }
 			for {
-				nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(tbuf), voidptr(i64(8192))) })
+				nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(tbuf), voidptr(i64(65536))) })
 				if nr == 0 {
 					break
 				}
@@ -1296,6 +1296,38 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 				self.shards[si].mu.unlock()
 				self.shards[si].scan_mu.unlock()
 				return true, false
+			}
+			if gkind == 0 && gds == 0 {
+				ggp_len, ggp_can, ggp_h, ggp_full_h := split_parent_and_hash(gp)
+				if ggp_can {
+					ggp := unsafe {
+						string{
+							str:    gp.str
+							len:    ggp_len
+							is_lit: 1
+						}
+					}
+					ggsi := int(u32(ggp_h) & vfs_shard_mask)
+					self.shards[ggsi].mu.rlock()
+					ggkind := self.shards[ggsi].kind_.get_with_hash(gp, ggp_full_h)
+					ggds := if ggkind == 0 {
+						self.shards[ggsi].dirs_scanned.get_with_hash(ggp, ggp_h)
+					} else {
+						u8(0)
+					}
+					self.shards[ggsi].mu.runlock()
+					if ggkind == vfs_kind_missing || vfs_kind_is_file(ggkind)
+						|| ggkind == vfs_kind_not_dir || (ggkind == 0 && (ggds == 1 || ggds == 2)) {
+						self.shards[si].mu.lock()
+						if self.shards[si].kind_.get_with_hash(norm, full_h) == 0
+							&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
+							self.shards[si].dirs_scanned.set(parent, 2)
+						}
+						self.shards[si].mu.unlock()
+						self.shards[si].scan_mu.unlock()
+						return true, false
+					}
+				}
 			}
 		}
 	}

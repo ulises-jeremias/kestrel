@@ -2663,69 +2663,139 @@ fn levenshtein_distance(a string, b string, limit int) int {
 // ============================================================================
 
 pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val JsonValue) {
+	tri := json_to_tristate_ptr(&val)
+	sval := val.as_string()
 	match key {
-		'allowJs' { opts.allow_js = json_to_tristate(val) }
-		'allowArbitraryExtensions' { opts.allow_arbitrary_extensions = json_to_tristate(val) }
-		'allowImportingTsExtensions' { opts.allow_importing_ts_extensions = json_to_tristate(val) }
-		'allowNonTsExtensions' { opts.allow_non_ts_extensions = json_to_tristate(val) }
-		'allowSyntheticDefaultImports' {
-			opts.allow_synthetic_default_imports = json_to_tristate(val)
-		}
-		'allowUmdGlobalAccess' { opts.allow_umd_global_access = json_to_tristate(val) }
-		'allowUnreachableCode' { opts.allow_unreachable_code = json_to_tristate(val) }
-		'allowUnusedLabels' { opts.allow_unused_labels = json_to_tristate(val) }
-		'alwaysStrict' { opts.always_strict = json_to_tristate(val) }
+		'allowJs' { opts.allow_js = tri }
+		'allowArbitraryExtensions' { opts.allow_arbitrary_extensions = tri }
+		'allowImportingTsExtensions' { opts.allow_importing_ts_extensions = tri }
+		'allowNonTsExtensions' { opts.allow_non_ts_extensions = tri }
+		'allowSyntheticDefaultImports' { opts.allow_synthetic_default_imports = tri }
+		'allowUmdGlobalAccess' { opts.allow_umd_global_access = tri }
+		'allowUnreachableCode' { opts.allow_unreachable_code = tri }
+		'allowUnusedLabels' { opts.allow_unused_labels = tri }
+		'alwaysStrict' { opts.always_strict = tri }
 		'assumeChangesOnlyAffectDirectDependencies' {
-			opts.assume_changes_only_affect_direct_dependencies = json_to_tristate(val)
+			opts.assume_changes_only_affect_direct_dependencies = tri
 		}
-		'baseUrl' { opts.base_url = val.as_string() }
-		'build' { opts.build = json_to_tristate(val) }
-		'checkJs' { opts.check_js = json_to_tristate(val) }
-		'customConditions' { opts.custom_conditions = json_to_string_array(val) }
-		'composite' { opts.composite = json_to_tristate(val) }
-		'declaration' { opts.declaration = json_to_tristate(val) }
-		'declarationDir' { opts.declaration_dir = val.as_string() }
-		'declarationMap' { opts.declaration_map = json_to_tristate(val) }
-		'deduplicatePackages' { opts.deduplicate_packages = json_to_tristate(val) }
-		'diagnostics' { opts.diagnostics = json_to_tristate(val) }
+		'baseUrl' { opts.base_url = sval }
+		'build' { opts.build = tri }
+		'checkJs' { opts.check_js = tri }
+		'composite' { opts.composite = tri }
+		'declaration' { opts.declaration = tri }
+		'declarationDir' { opts.declaration_dir = sval }
+		'declarationMap' { opts.declaration_map = tri }
+		'deduplicatePackages' { opts.deduplicate_packages = tri }
+		'diagnostics' { opts.diagnostics = tri }
 		'disableDynamicImportExtensionRewriting' {
-			opts.disable_dynamic_import_extension_rewriting = json_to_tristate(val)
+			opts.disable_dynamic_import_extension_rewriting = tri
 		}
-		'disableReferencedProjectLoad' {
-			opts.disable_referenced_project_load = json_to_tristate(val)
-		}
-		'disableSizeLimit' { opts.disable_size_limit = json_to_tristate(val) }
-		'disableSolutionSearching' { opts.disable_solution_searching = json_to_tristate(val) }
+		'disableReferencedProjectLoad' { opts.disable_referenced_project_load = tri }
+		'disableSizeLimit' { opts.disable_size_limit = tri }
+		'disableSolutionSearching' { opts.disable_solution_searching = tri }
 		'disableSourceOfProjectReferenceRedirect' {
-			opts.disable_source_of_project_reference_redirect = json_to_tristate(val)
+			opts.disable_source_of_project_reference_redirect = tri
 		}
-		'downlevelIteration' { opts.downlevel_iteration = json_to_tristate(val) }
-		'emitBOM' { opts.emit_bom = json_to_tristate(val) }
-		'emitDeclarationOnly' { opts.emit_declaration_only = json_to_tristate(val) }
-		'emitDecoratorMetadata' { opts.emit_decorator_metadata = json_to_tristate(val) }
-		'erasableSyntaxOnly' { opts.erasable_syntax_only = json_to_tristate(val) }
-		'esModuleInterop' { opts.es_module_interop = json_to_tristate(val) }
-		'exactOptionalPropertyTypes' { opts.exact_optional_property_types = json_to_tristate(val) }
-		'experimentalDecorators' { opts.experimental_decorators = json_to_tristate(val) }
-		'explainFiles' { opts.explain_files = json_to_tristate(val) }
-		'extendedDiagnostics' { opts.extended_diagnostics = json_to_tristate(val) }
-		'fast' { opts.fast = json_to_tristate(val) }
-		'forceConsistentCasingInFileNames' {
-			opts.force_consistent_casing_in_file_names = json_to_tristate(val)
-		}
-		'generateCpuProfile' { opts.generate_cpu_profile = val.as_string() }
-		'generateTrace' { opts.generate_trace = val.as_string() }
-		'help' { opts.help = json_to_tristate(val) }
-		'all' { opts.all = json_to_tristate(val) }
-		'ignoreConfig' { opts.ignore_config = json_to_tristate(val) }
-		'ignoreDeprecations' { opts.ignore_deprecations = val.as_string() }
-		'importHelpers' { opts.import_helpers = json_to_tristate(val) }
-		'incremental' { opts.incremental = json_to_tristate(val) }
-		'init' { opts.init = json_to_tristate(val) }
-		'inlineSourceMap' { opts.inline_source_map = json_to_tristate(val) }
-		'inlineSources' { opts.inline_sources = json_to_tristate(val) }
-		'isolatedDeclarations' { opts.isolated_declarations = json_to_tristate(val) }
-		'isolatedModules' { opts.isolated_modules = json_to_tristate(val) }
+		'downlevelIteration' { opts.downlevel_iteration = tri }
+		'emitBOM' { opts.emit_bom = tri }
+		'emitDeclarationOnly' { opts.emit_declaration_only = tri }
+		'emitDecoratorMetadata' { opts.emit_decorator_metadata = tri }
+		'erasableSyntaxOnly' { opts.erasable_syntax_only = tri }
+		'esModuleInterop' { opts.es_module_interop = tri }
+		'exactOptionalPropertyTypes' { opts.exact_optional_property_types = tri }
+		'experimentalDecorators' { opts.experimental_decorators = tri }
+		'explainFiles' { opts.explain_files = tri }
+		'extendedDiagnostics' { opts.extended_diagnostics = tri }
+		'fast' { opts.fast = tri }
+		'forceConsistentCasingInFileNames' { opts.force_consistent_casing_in_file_names = tri }
+		'generateCpuProfile' { opts.generate_cpu_profile = sval }
+		'generateTrace' { opts.generate_trace = sval }
+		'help' { opts.help = tri }
+		'all' { opts.all = tri }
+		'ignoreConfig' { opts.ignore_config = tri }
+		'ignoreDeprecations' { opts.ignore_deprecations = sval }
+		'importHelpers' { opts.import_helpers = tri }
+		'incremental' { opts.incremental = tri }
+		'init' { opts.init = tri }
+		'inlineSourceMap' { opts.inline_source_map = tri }
+		'inlineSources' { opts.inline_sources = tri }
+		'isolatedDeclarations' { opts.isolated_declarations = tri }
+		'isolatedModules' { opts.isolated_modules = tri }
+		'jsxFactory' { opts.jsx_factory = sval }
+		'jsxFragmentFactory' { opts.jsx_fragment_factory = sval }
+		'jsxImportSource' { opts.jsx_import_source = sval }
+		'libReplacement' { opts.lib_replacement = tri }
+		'listEmittedFiles' { opts.list_emitted_files = tri }
+		'listFiles' { opts.list_files = tri }
+		'listFilesOnly' { opts.list_files_only = tri }
+		'locale' { opts.locale = sval }
+		'mapRoot' { opts.map_root = sval }
+		'noCheck' { opts.no_check = tri }
+		'noDtsResolution' { opts.no_dts_resolution = tri }
+		'noEmit' { opts.no_emit = tri }
+		'noEmitForJsFiles' { opts.no_emit_for_js_files = tri }
+		'noEmitHelpers' { opts.no_emit_helpers = tri }
+		'noEmitOnError' { opts.no_emit_on_error = tri }
+		'noErrorTruncation' { opts.no_error_truncation = tri }
+		'noFallthroughCasesInSwitch' { opts.no_fallthrough_cases_in_switch = tri }
+		'noImplicitAny' { opts.no_implicit_any = tri }
+		'noImplicitOverride' { opts.no_implicit_override = tri }
+		'noImplicitReturns' { opts.no_implicit_returns = tri }
+		'noImplicitThis' { opts.no_implicit_this = tri }
+		'noLib' { opts.no_lib = tri }
+		'noPropertyAccessFromIndexSignature' { opts.no_property_access_from_index_signature = tri }
+		'noResolve' { opts.no_resolve = tri }
+		'noUncheckedIndexedAccess' { opts.no_unchecked_indexed_access = tri }
+		'noUncheckedSideEffectImports' { opts.no_unchecked_side_effect_imports = tri }
+		'noUnusedLocals' { opts.no_unused_locals = tri }
+		'noUnusedParameters' { opts.no_unused_parameters = tri }
+		'outDir' { opts.out_dir = sval }
+		'outFile' { opts.out_file = sval }
+		'pprofDir' { opts.pprof_dir = sval }
+		'preserveConstEnums' { opts.preserve_const_enums = tri }
+		'preserveSymlinks' { opts.preserve_symlinks = tri }
+		'preserveWatchOutput' { opts.preserve_watch_output = tri }
+		'pretty' { opts.pretty = tri }
+		'project' { opts.project = sval }
+		'quiet' { opts.quiet = tri }
+		'reactNamespace' { opts.react_namespace = sval }
+		'removeComments' { opts.remove_comments = tri }
+		'resolveJsonModule' { opts.resolve_json_module = tri }
+		'resolvePackageJsonExports' { opts.resolve_package_json_exports = tri }
+		'resolvePackageJsonImports' { opts.resolve_package_json_imports = tri }
+		'rewriteRelativeImportExtensions' { opts.rewrite_relative_import_extensions = tri }
+		'rootDir' { opts.root_dir = sval }
+		'runExternalCode' { opts.run_external_code = tri }
+		'showConfig' { opts.show_config = tri }
+		'singleThreaded' { opts.single_threaded = tri }
+		'skipDefaultLibCheck' { opts.skip_default_lib_check = tri }
+		'skipLibCheck' { opts.skip_lib_check = tri }
+		'sourceMap' { opts.source_map = tri }
+		'sourceRoot' { opts.source_root = sval }
+		'stableTypeOrdering' { opts.stable_type_ordering = tri }
+		'strict' { opts.strict = tri }
+		'strictBindCallApply' { opts.strict_bind_call_apply = tri }
+		'strictBuiltinIteratorReturn' { opts.strict_builtin_iterator_return = tri }
+		'strictFunctionTypes' { opts.strict_function_types = tri }
+		'strictNullChecks' { opts.strict_null_checks = tri }
+		'strictPropertyInitialization' { opts.strict_property_initialization = tri }
+		'stripInternal' { opts.strip_internal = tri }
+		'suppressOutputPathCheck' { opts.suppress_output_path_check = tri }
+		'traceResolution' { opts.trace_resolution = tri }
+		'tsBuildInfoFile' { opts.ts_build_info_file = sval }
+		'useDefineForClassFields' { opts.use_define_for_class_fields = tri }
+		'useUnknownInCatchVariables' { opts.use_unknown_in_catch_variables = tri }
+		'verbatimModuleSyntax' { opts.verbatim_module_syntax = tri }
+		'version' { opts.version = tri }
+		'watch' { opts.watch = tri }
+		else { apply_complex_compiler_option_value(mut opts, key, &val) }
+	}
+}
+
+@[noinline]
+fn apply_complex_compiler_option_value(mut opts CompilerOptions, key string, val &JsonValue) {
+	match key {
+		'customConditions' { opts.custom_conditions = json_to_string_array_ptr(val) }
 		'jsx' {
 			if val.kind == .number_kind {
 				opts.jsx = unsafe { JsxEmit(int(val.num_val)) }
@@ -2735,16 +2805,7 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 				}
 			}
 		}
-		'jsxFactory' { opts.jsx_factory = val.as_string() }
-		'jsxFragmentFactory' { opts.jsx_fragment_factory = val.as_string() }
-		'jsxImportSource' { opts.jsx_import_source = val.as_string() }
-		'lib' { opts.lib = json_to_string_array(val) }
-		'libReplacement' { opts.lib_replacement = json_to_tristate(val) }
-		'listEmittedFiles' { opts.list_emitted_files = json_to_tristate(val) }
-		'listFiles' { opts.list_files = json_to_tristate(val) }
-		'listFilesOnly' { opts.list_files_only = json_to_tristate(val) }
-		'locale' { opts.locale = val.as_string() }
-		'mapRoot' { opts.map_root = val.as_string() }
+		'lib' { opts.lib = json_to_string_array_ptr(val) }
 		'maxNodeModuleJsDepth' {
 			if val.kind == .number_kind {
 				opts.max_node_module_js_depth = int(val.num_val)
@@ -2777,7 +2838,7 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 				}
 			}
 		}
-		'moduleSuffixes' { opts.module_suffixes = json_to_string_array(val) }
+		'moduleSuffixes' { opts.module_suffixes = json_to_string_array_ptr(val) }
 		'newLine' {
 			if val.kind == .number_kind {
 				opts.new_line = unsafe { NewLineKind(int(val.num_val)) }
@@ -2787,36 +2848,11 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 				}
 			}
 		}
-		'noCheck' { opts.no_check = json_to_tristate(val) }
-		'noDtsResolution' { opts.no_dts_resolution = json_to_tristate(val) }
-		'noEmit' { opts.no_emit = json_to_tristate(val) }
-		'noEmitForJsFiles' { opts.no_emit_for_js_files = json_to_tristate(val) }
-		'noEmitHelpers' { opts.no_emit_helpers = json_to_tristate(val) }
-		'noEmitOnError' { opts.no_emit_on_error = json_to_tristate(val) }
-		'noErrorTruncation' { opts.no_error_truncation = json_to_tristate(val) }
-		'noFallthroughCasesInSwitch' { opts.no_fallthrough_cases_in_switch = json_to_tristate(val) }
-		'noImplicitAny' { opts.no_implicit_any = json_to_tristate(val) }
-		'noImplicitOverride' { opts.no_implicit_override = json_to_tristate(val) }
-		'noImplicitReturns' { opts.no_implicit_returns = json_to_tristate(val) }
-		'noImplicitThis' { opts.no_implicit_this = json_to_tristate(val) }
-		'noLib' { opts.no_lib = json_to_tristate(val) }
-		'noPropertyAccessFromIndexSignature' {
-			opts.no_property_access_from_index_signature = json_to_tristate(val)
-		}
-		'noResolve' { opts.no_resolve = json_to_tristate(val) }
-		'noUncheckedIndexedAccess' { opts.no_unchecked_indexed_access = json_to_tristate(val) }
-		'noUncheckedSideEffectImports' {
-			opts.no_unchecked_side_effect_imports = json_to_tristate(val)
-		}
-		'noUnusedLocals' { opts.no_unused_locals = json_to_tristate(val) }
-		'noUnusedParameters' { opts.no_unused_parameters = json_to_tristate(val) }
-		'outDir' { opts.out_dir = val.as_string() }
-		'outFile' { opts.out_file = val.as_string() }
 		'paths' {
 			if val.kind == .object_kind {
 				mut op := OrderedPaths{}
 				for prop in val.properties {
-					op.set(prop.key, json_to_string_array(prop.value))
+					op.set(prop.key, json_to_string_array_ptr(&prop.value))
 				}
 				opts.paths = op
 			}
@@ -2838,43 +2874,7 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 				opts.plugins = plugins
 			}
 		}
-		'pprofDir' { opts.pprof_dir = val.as_string() }
-		'preserveConstEnums' { opts.preserve_const_enums = json_to_tristate(val) }
-		'preserveSymlinks' { opts.preserve_symlinks = json_to_tristate(val) }
-		'preserveWatchOutput' { opts.preserve_watch_output = json_to_tristate(val) }
-		'pretty' { opts.pretty = json_to_tristate(val) }
-		'project' { opts.project = val.as_string() }
-		'quiet' { opts.quiet = json_to_tristate(val) }
-		'reactNamespace' { opts.react_namespace = val.as_string() }
-		'removeComments' { opts.remove_comments = json_to_tristate(val) }
-		'resolveJsonModule' { opts.resolve_json_module = json_to_tristate(val) }
-		'resolvePackageJsonExports' { opts.resolve_package_json_exports = json_to_tristate(val) }
-		'resolvePackageJsonImports' { opts.resolve_package_json_imports = json_to_tristate(val) }
-		'rewriteRelativeImportExtensions' {
-			opts.rewrite_relative_import_extensions = json_to_tristate(val)
-		}
-		'rootDir' { opts.root_dir = val.as_string() }
-		'rootDirs' { opts.root_dirs = json_to_string_array(val) }
-		'runExternalCode' { opts.run_external_code = json_to_tristate(val) }
-		'showConfig' { opts.show_config = json_to_tristate(val) }
-		'singleThreaded' { opts.single_threaded = json_to_tristate(val) }
-		'skipDefaultLibCheck' { opts.skip_default_lib_check = json_to_tristate(val) }
-		'skipLibCheck' { opts.skip_lib_check = json_to_tristate(val) }
-		'sourceMap' { opts.source_map = json_to_tristate(val) }
-		'sourceRoot' { opts.source_root = val.as_string() }
-		'stableTypeOrdering' { opts.stable_type_ordering = json_to_tristate(val) }
-		'strict' { opts.strict = json_to_tristate(val) }
-		'strictBindCallApply' { opts.strict_bind_call_apply = json_to_tristate(val) }
-		'strictBuiltinIteratorReturn' {
-			opts.strict_builtin_iterator_return = json_to_tristate(val)
-		}
-		'strictFunctionTypes' { opts.strict_function_types = json_to_tristate(val) }
-		'strictNullChecks' { opts.strict_null_checks = json_to_tristate(val) }
-		'strictPropertyInitialization' {
-			opts.strict_property_initialization = json_to_tristate(val)
-		}
-		'stripInternal' { opts.strip_internal = json_to_tristate(val) }
-		'suppressOutputPathCheck' { opts.suppress_output_path_check = json_to_tristate(val) }
+		'rootDirs' { opts.root_dirs = json_to_string_array_ptr(val) }
 		'target' {
 			if val.kind == .number_kind {
 				opts.target = unsafe { ScriptTarget(int(val.num_val)) }
@@ -2884,15 +2884,8 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 				}
 			}
 		}
-		'traceResolution' { opts.trace_resolution = json_to_tristate(val) }
-		'tsBuildInfoFile' { opts.ts_build_info_file = val.as_string() }
-		'typeRoots' { opts.type_roots = json_to_string_array(val) }
-		'types' { opts.types = json_to_string_array(val) }
-		'useDefineForClassFields' { opts.use_define_for_class_fields = json_to_tristate(val) }
-		'useUnknownInCatchVariables' { opts.use_unknown_in_catch_variables = json_to_tristate(val) }
-		'verbatimModuleSyntax' { opts.verbatim_module_syntax = json_to_tristate(val) }
-		'version' { opts.version = json_to_tristate(val) }
-		'watch' { opts.watch = json_to_tristate(val) }
+		'typeRoots' { opts.type_roots = json_to_string_array_ptr(val) }
+		'types' { opts.types = json_to_string_array_ptr(val) }
 		'checkers' {
 			if val.kind == .number_kind {
 				opts.checkers = int(val.num_val)
@@ -2902,7 +2895,7 @@ pub fn apply_compiler_option_value(mut opts CompilerOptions, key string, val Jso
 	}
 }
 
-fn json_to_tristate(val JsonValue) Tristate {
+fn json_to_tristate_ptr(val &JsonValue) Tristate {
 	return match val.kind {
 		.bool_kind {
 			if val.bool_val { Tristate.ts_true } else { Tristate.ts_false }
@@ -2911,7 +2904,11 @@ fn json_to_tristate(val JsonValue) Tristate {
 	}
 }
 
-fn json_to_string_array(val JsonValue) ?[]string {
+fn json_to_tristate(val JsonValue) Tristate {
+	return json_to_tristate_ptr(&val)
+}
+
+fn json_to_string_array_ptr(val &JsonValue) ?[]string {
 	if val.kind != .array_kind {
 		return none
 	}
@@ -2922,6 +2919,10 @@ fn json_to_string_array(val JsonValue) ?[]string {
 		}
 	}
 	return arr
+}
+
+fn json_to_string_array(val JsonValue) ?[]string {
+	return json_to_string_array_ptr(&val)
 }
 
 // merge_compiler_options merges source into target, respecting explicit nulls in raw_compiler_options.

@@ -563,7 +563,7 @@ const resolver_dir_buf_cap = 256
 fn res_entries_push[T](mut arr []T, item T) {
 	$if !gcboehm ? {
 		if arr.len >= arr.cap {
-			new_cap := if arr.cap < 16 { 16 } else { arr.cap * 2 }
+			new_cap := if arr.cap < 32 { 32 } else { arr.cap * 2 }
 			elem_sz := uint(sizeof(T))
 			next := if arr.data == unsafe { nil } {
 				mem.alloc_noscan_raw(uint(new_cap) * elem_sz)
@@ -596,7 +596,7 @@ fn res_entries_push[T](mut arr []T, item T) {
 fn res_entries_alloc_slot[T](mut arr []T) &T {
 	$if !gcboehm ? {
 		if arr.len >= arr.cap {
-			new_cap := if arr.cap < 16 { 16 } else { arr.cap * 2 }
+			new_cap := if arr.cap < 32 { 32 } else { arr.cap * 2 }
 			elem_sz := uint(sizeof(T))
 			next := if arr.data == unsafe { nil } {
 				mem.alloc_noscan_raw(uint(new_cap) * elem_sz)

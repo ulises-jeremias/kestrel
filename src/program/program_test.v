@@ -2585,3 +2585,25 @@ fn test_wave55_chunked_unmanaged_str_map_and_drain_bfs_worker_cache() {
 	diags := prog.check_and_emit(true)
 	assert diags.len >= 16
 }
+
+fn test_wave56_vfs_ggp_miss_and_large_dir_getdents() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w56_vfs_${os.getpid()}')
+	os.mkdir_all(os.join_path(tmp, 'big')) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	// >64 KiB of dirent64 entries forces read_os_dir_raw_linux overflow chunk path
+	for i in 0 .. 1800 {
+		os.write_file(os.join_path(tmp, 'big', 'file_with_long_name_for_getdents_${i:04d}.ts'),
+			'export const x${i} = ${i};\n') or { panic(err) }
+	}
+	mut sc := new_sharded_dir_cache(fs.new_os_fs())
+	entries := sc.get_accessible_entries(os.join_path(tmp, 'big'))
+	assert entries.files.len == 1800
+	assert sc.file_exists(os.join_path(tmp, 'big', 'file_with_long_name_for_getdents_1799.ts'))
+	assert !sc.file_exists(os.join_path(tmp, 'big', 'does_not_exist.ts'))
+
+	// Probe parent dir so missing node_modules is cached, then verify deep ggp lookup returns false
+	assert !sc.directory_exists(os.join_path(tmp, 'node_modules'))
+	assert !sc.file_exists(os.join_path(tmp, 'node_modules', '@scope', 'pkg', 'index.ts'))
+}

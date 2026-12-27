@@ -567,6 +567,10 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					break
 				}
 				got += nr
+				// Regular local .klib cache files < 262144 complete in one read
+				if got < 262144 {
+					break
+				}
 			}
 			if got < 0 {
 				unsafe {

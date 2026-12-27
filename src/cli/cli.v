@@ -521,8 +521,14 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 	mut last_lm := diag.empty_line_map
 	mut last_txt_owned := false
 	mut last_lm_owned := false
-	flush_limit := if diags.len > 256 { 65536 } else { 32768 }
-	init_cap := if diags.len <= 256 { diags.len * 96 } else { 65536 }
+	flush_limit := if diags.len > 1024 {
+		131072
+	} else if diags.len > 256 {
+		65536
+	} else {
+		32768
+	}
+	init_cap := if diags.len <= 256 { diags.len * 96 } else { flush_limit }
 	mut sb := strings.new_builder(init_cap)
 	for i, d in diags {
 		if pretty && i > 0 {
@@ -616,8 +622,19 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 			diag.append_formatted_diagnostic(mut sb, d, '', &diag.empty_line_map, opts)
 		}
 		if sb.len >= flush_limit {
-			io.write_out(unsafe { sb.str_and_free() })
-			sb = strings.new_builder(flush_limit)
+			if io.exit_fast {
+				io.write_out(unsafe {
+					string{
+						str:    sb.data
+						len:    sb.len
+						is_lit: 1
+					}
+				})
+				sb.go_back_to(0)
+			} else {
+				io.write_out(unsafe { sb.str_and_free() })
+				sb = strings.new_builder(flush_limit)
+			}
 		}
 	}
 	$if !gcboehm ? {
