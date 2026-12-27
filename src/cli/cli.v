@@ -10,7 +10,10 @@ import program
 import strings
 import time
 
+#include "@VMODROOT/src/cli/san_detect.h"
+
 fn C.fwrite(ptr voidptr, size uint, nmemb uint, stream voidptr) uint
+fn C.kestrel_is_sanitizer_build() int
 
 pub struct CliIo {
 pub mut:
@@ -264,6 +267,9 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 
 	// 6. Standard single compilation
 	t_cp0 := time.sys_mono_now()
+	can_skip_teardown := io.exit_fast && effective_opts.no_emit.is_true()
+		&& !effective_opts.watch.is_true() && C.kestrel_is_sanitizer_build() == 0
+		&& os.getenv('KESTREL_TRACE_MEM') != '1' && os.getenv('KESTREL_STRICT_FREE') != '1'
 	mut lib_cache := new_cli_lib_cache()
 	lib_cache.keep_in_memory = false
 	mut prog := program.create_program(program.ProgramOptions{
@@ -285,6 +291,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		release_non_pretty_no_emit_text: !effective_opts.pretty.is_true()
 			&& effective_opts.no_emit.is_true()
 		release_no_emit_text_for_cli:    effective_opts.no_emit.is_true() && fsys is fs.OsFS
+		skip_teardown:                   can_skip_teardown
 	})
 	t_lc0 := time.sys_mono_now()
 	if !effective_opts.list_files_only.is_true() {

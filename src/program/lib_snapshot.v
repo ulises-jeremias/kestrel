@@ -1531,15 +1531,6 @@ fn view_of_slice[T](arr []T) UnalignedBytesView {
 	}
 }
 
-@[inline]
-fn pod_at[T](v UnalignedBytesView, i int) T {
-	mut out := T{}
-	unsafe {
-		C.memcpy(&out, v.ptr + i * int(sizeof(T)), sizeof(T))
-	}
-	return out
-}
-
 @[direct_array_access]
 fn populate_unmanaged_node_pairs_slice(pairs UnalignedBytesView, off int, cnt int) binder.UnmanagedMapU32 {
 	mut m := binder.new_unmanaged_map_u32(cnt)
@@ -1840,35 +1831,47 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		}
 		mut lb_cursor := 0
 		for i in 0 .. snap_flows.len {
-			fl := pod_at[SnapFlowNode](snap_flows, i)
+			base := i * 12
+			fl_flags := binder.FlowFlags(snap_flows.u32_at(base))
+			fl_node := mem.NodeId(snap_flows.u32_at(base + 1))
+			fl_cont := mem.NodeId(snap_flows.u32_at(base + 2))
+			fl_ant := mem.FlowId(snap_flows.u32_at(base + 3))
+			fl_ant_off := snap_flows.u32_at(base + 4)
+			fl_ant_len := snap_flows.u32_at(base + 5)
+			fl_sw := mem.NodeId(snap_flows.u32_at(base + 6))
+			fl_cs := i32(snap_flows.u32_at(base + 7))
+			fl_ce := i32(snap_flows.u32_at(base + 8))
+			fl_red_tgt := mem.FlowId(snap_flows.u32_at(base + 9))
+			fl_red_off := snap_flows.u32_at(base + 10)
+			fl_red_len := snap_flows.u32_at(base + 11)
 			mut l_start := u32(0)
 			mut l_len := u16(0)
-			if fl.red_len > 0 {
+			if fl_red_len > 0 {
 				l_start = u32(lb_cursor)
-				l_len = u16(fl.red_len)
+				l_len = u16(fl_red_len)
 				unsafe {
-					C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], flat_reds.ptr + int(fl.red_off) * 4,
-						uint(fl.red_len) * sizeof(mem.FlowId))
+					C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], flat_reds.ptr + int(fl_red_off) * 4,
+						uint(fl_red_len) * sizeof(mem.FlowId))
 				}
-				lb_cursor += int(fl.red_len)
-			} else if fl.ant_len > 0 {
+				lb_cursor += int(fl_red_len)
+			} else if fl_ant_len > 0 {
 				l_start = u32(lb_cursor)
-				l_len = u16(fl.ant_len)
+				l_len = u16(fl_ant_len)
 				unsafe {
-					C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], flat_ants.ptr + int(fl.ant_off) * 4,
-						uint(fl.ant_len) * sizeof(mem.FlowId))
+					C.memcpy(&(&mem.FlowId(list_buf.data))[lb_cursor], flat_ants.ptr + int(fl_ant_off) * 4,
+						uint(fl_ant_len) * sizeof(mem.FlowId))
 				}
-				lb_cursor += int(fl.ant_len)
+				lb_cursor += int(fl_ant_len)
 			}
 			flows[i] = binder.FlowNode{
-				flags:            fl.flags
-				node:             fl.node
-				flow_container:   fl.flow_container
-				antecedent:       fl.antecedent
-				switch_statement: fl.switch_statement
-				clause_start:     fl.clause_start
-				clause_end:       fl.clause_end
-				reduce_target:    fl.reduce_target
+				flags:            fl_flags
+				node:             fl_node
+				flow_container:   fl_cont
+				antecedent:       fl_ant
+				switch_statement: fl_sw
+				clause_start:     fl_cs
+				clause_end:       fl_ce
+				reduce_target:    fl_red_tgt
 				list_start:       l_start
 				list_len:         l_len
 				list_cap:         l_len

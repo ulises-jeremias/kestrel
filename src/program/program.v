@@ -122,6 +122,7 @@ pub mut:
 	drop_slabs_on_no_check          bool
 	release_non_pretty_no_emit_text bool
 	release_no_emit_text_for_cli    bool
+	skip_teardown                   bool
 }
 
 // default_lib_cache_dir returns the default XDG or `~/.cache/kestrel/libs` snapshot directory.
@@ -772,6 +773,7 @@ pub mut:
 	leaf_release_allowed     []bool
 	elided_side_effect_locs  []u64
 	release_cli_no_emit_text bool
+	skip_teardown            bool
 }
 
 @[inline]
@@ -1611,6 +1613,8 @@ pub fn create_program(opts ProgramOptions) &Program {
 		is_os_fs:                 is_os_fs
 		release_cli_no_emit_text: opts.release_no_emit_text_for_cli && is_os_fs
 			&& !opts.options.is_incremental() && isnil(opts.file_cache)
+		skip_teardown:            opts.skip_teardown && !opts.options.is_incremental()
+			&& isnil(opts.file_cache)
 		atoms:                    atoms
 		owns_atoms:               owns_atoms
 		file_cache:               unsafe { opts.file_cache }
@@ -4924,6 +4928,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			pool_opts.release_flows_after_check = true
 			pool_opts.clear_leaf_text = p.is_os_fs
 				&& (!p.options.pretty.is_true() || p.release_cli_no_emit_text)
+			pool_opts.skip_teardown = p.skip_teardown
 		}
 		t_chk0 := time.sys_mono_now()
 		check_res = checker.check_program_with_env(env, pool_opts)
@@ -5006,7 +5011,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	}
 
 	t_ef0 := time.sys_mono_now()
-	if !isnil(env) {
+	if !isnil(env) && !p.skip_teardown {
 		env.free()
 		if p.files.len >= 8000 && (should_emit || bi_path != '') {
 			purge_allocator_pages()

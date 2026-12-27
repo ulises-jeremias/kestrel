@@ -386,7 +386,6 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 }
 
 fn (mut m UnmanagedStrU8Map) reserve_additional(add int, est_entry_len int) {
-	_ = est_entry_len
 	if add <= 0 {
 		return
 	}
@@ -399,6 +398,31 @@ fn (mut m UnmanagedStrU8Map) reserve_additional(add int, est_entry_len int) {
 		}
 		if cap > m.slots.len {
 			m.rehash(cap)
+		}
+	}
+	if est_entry_len > 0 {
+		need_bytes := add * est_entry_len
+		if m.arena_chunks.len == 0 || m.chunk_pos + need_bytes > m.arena_chunks[m.arena_chunks.len - 1].len {
+			base_sz := if m.arena_chunks.len == 0 {
+				2048
+			} else {
+				prev := m.arena_chunks[m.arena_chunks.len - 1].len
+				if prev < 32768 {
+					prev * 2
+				} else {
+					65536
+				}
+			}
+			capped_need := if need_bytes > 65536 { 65536 } else { need_bytes }
+			cap_sz := if capped_need > base_sz { capped_need } else { base_sz }
+			mut chunk := []u8{}
+			$if !gcboehm ? {
+				chunk = mem.make_unmanaged_array_raw[u8](cap_sz, cap_sz)
+			} $else {
+				chunk = []u8{len: cap_sz}
+			}
+			m.arena_chunks << chunk
+			m.chunk_pos = 0
 		}
 	}
 }
