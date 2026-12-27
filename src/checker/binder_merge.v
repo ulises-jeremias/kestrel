@@ -1423,10 +1423,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 
 struct EdgePageCursor {
 mut:
-	child_dir &voidptr                   = unsafe { nil }
-	p_idx     int                        = -1
-	pg        &SlabPage[SymbolChildEdge] = unsafe { nil }
-	sym_base  u32
+	child_dir   &voidptr                   = unsafe { nil }
+	p_idx       int                        = -1
+	pg          &SlabPage[SymbolChildEdge] = unsafe { nil }
+	sym_base    u32
+	edge_cursor u32
+	edge_end    u32
 }
 
 @[direct_array_access; inline]
@@ -1821,91 +1823,118 @@ fn (mut env ProgramEnv) emit_worker_table_edges(bf &binder.BoundFile, tbl_id bin
 }
 
 @[direct_array_access; noinline]
-fn (mut env ProgramEnv) merge_worker_symbol_slow(bf &binder.BoundFile, fid mem.FileId, sym_base u32, s_i int, lsym &binder.SymbolData, bf_tables &binder.SymbolTableData, bf_tlen int, bf_akeys &mem.AtomId, bf_avals &mem.SymbolId, bf_decl_nodes &mem.NodeId, file_guaranteed bool, decl_c_idx_ptr &u32, decl_base_ptr &u32, decl_data_ptr &&SymbolDecl, decl_len_ptr &int, decl_cap_ptr &int, edge_cursor_ptr &u32, edge_end_ptr &u32, kv_init int, mut w_out MergeWorkerOutput, mut edge_cur EdgePageCursor, mut sym_ep &CompactGlobalSymbol) {
-	lsym_id := mem.SymbolId(s_i)
-	d_len := lsym.decl_len
-	mut d_start := u32(0)
-	if d_len > 0 {
-		mut decl_len := unsafe { *decl_len_ptr }
-		mut decl_cap := unsafe { *decl_cap_ptr }
-		mut decl_data := unsafe { *decl_data_ptr }
-		mut decl_c_idx := unsafe { *decl_c_idx_ptr }
-		mut decl_base := unsafe { *decl_base_ptr }
-		if !file_guaranteed && _unlikely_(isnil(decl_data) || decl_len + int(d_len) > decl_cap) {
-			need_decls := int(d_len)
-			decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(need_decls,
-				decl_c_idx, decl_data, decl_len)
-			decl_len = 0
-			decl_base = decl_c_idx << 20
-			unsafe {
-				*decl_c_idx_ptr = decl_c_idx
-				*decl_base_ptr = decl_base
-				*decl_data_ptr = decl_data
-				*decl_cap_ptr = decl_cap
+fn (mut env ProgramEnv) emit_worker_symbol_edges(bf &binder.BoundFile, sym_base u32, s_i int, lsym &binder.SymbolData, bf_tables &binder.SymbolTableData, bf_tlen int, bf_akeys &mem.AtomId, bf_avals &mem.SymbolId, kv_init int, mut w_out MergeWorkerOutput, mut edge_cur EdgePageCursor) (u32, u32) {
+	mut ec := edge_cur.edge_cursor
+	mut ee := edge_cur.edge_end
+	mut first_m := u32(0)
+	if lsym.members != binder.nil_symbol_table_id {
+		ec, ee, first_m = env.emit_worker_table_edges(bf, lsym.members, bf_tables, bf_tlen,
+			bf_akeys, bf_avals, sym_base, s_i, ec, ee, kv_init, &w_out.mem_kvs,
+			&w_out.mem_cap, &w_out.mem_len, mut edge_cur)
+	}
+	mut first_e := u32(0)
+	if lsym.exports != binder.nil_symbol_table_id {
+		ec, ee, first_e = env.emit_worker_table_edges(bf, lsym.exports, bf_tables, bf_tlen,
+			bf_akeys, bf_avals, sym_base, s_i, ec, ee, kv_init, &w_out.exp_kvs,
+			&w_out.exp_cap, &w_out.exp_len, mut edge_cur)
+	}
+	edge_cur.edge_cursor = ec
+	edge_cur.edge_end = ee
+	return first_m, first_e
+}
+
+@[direct_array_access; noinline]
+fn (mut env ProgramEnv) merge_huge_file_worker(bf &binder.BoundFile, fid mem.FileId, sym_base u32, sym_n int, decl_c_idx_ptr &u32, decl_base_ptr &u32, decl_data_ptr &&SymbolDecl, decl_len_ptr &int, decl_cap_ptr &int, kv_init int, mut w_out MergeWorkerOutput, mut edge_cur EdgePageCursor, env_syms &CompactGlobalSymbol) {
+	bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
+	bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
+	bf_tlen := bf.symbol_tables.tables.len
+	bf_akeys := unsafe { &mem.AtomId(bf.symbol_tables.arena_keys.data) }
+	bf_avals := unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
+	bf_decl_nodes := unsafe { &mem.NodeId(bf.decl_arena.data) }
+	mut decl_c_idx := unsafe { *decl_c_idx_ptr }
+	mut decl_base := unsafe { *decl_base_ptr }
+	mut decl_data := unsafe { *decl_data_ptr }
+	mut decl_len := unsafe { *decl_len_ptr }
+	mut decl_cap := unsafe { *decl_cap_ptr }
+	mut sym_ep := unsafe { &env_syms[sym_base + 1] }
+	for s_i in 1 .. sym_n {
+		lsym_id := mem.SymbolId(s_i)
+		lsym := unsafe { &bf_syms[s_i] }
+		d_len := lsym.decl_len
+		mut d_start := u32(0)
+		if d_len > 0 {
+			if _unlikely_(isnil(decl_data) || decl_len + int(d_len) > decl_cap) {
+				rem := sym_n - s_i + int(d_len)
+				want := if rem > (1 << 20) { 1 << 20 } else { rem }
+				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(want, decl_c_idx,
+					decl_data, decl_len)
+				decl_len = 0
+				decl_base = decl_c_idx << 20
 			}
-		}
-		d_start = decl_base | u32(decl_len)
-		mut decl_dst := unsafe { decl_data + decl_len }
-		unsafe {
-			*decl_len_ptr = decl_len + int(d_len)
-		}
-		if _likely_(d_len == 1) {
-			unsafe {
-				*decl_dst = SymbolDecl{
-					file_id:   fid
-					node:      mem.NodeId(lsym.decl_start)
-					local_sym: lsym_id
-				}
-			}
-		} else {
-			unsafe {
-				src_ptr := bf_decl_nodes + lsym.decl_start
-				for i in 0 .. int(d_len) {
-					decl_dst[i] = SymbolDecl{
+			d_start = decl_base | u32(decl_len)
+			mut decl_dst := unsafe { decl_data + decl_len }
+			decl_len += int(d_len)
+			if _likely_(d_len == 1) {
+				unsafe {
+					*decl_dst = SymbolDecl{
 						file_id:   fid
-						node:      src_ptr[i]
+						node:      mem.NodeId(lsym.decl_start)
 						local_sym: lsym_id
+					}
+				}
+			} else {
+				unsafe {
+					src_ptr := bf_decl_nodes + lsym.decl_start
+					for i in 0 .. int(d_len) {
+						decl_dst[i] = SymbolDecl{
+							file_id:   fid
+							node:      src_ptr[i]
+							local_sym: lsym_id
+						}
 					}
 				}
 			}
 		}
-	}
-	mut edge_cursor := unsafe { *edge_cursor_ptr }
-	mut edge_end := unsafe { *edge_end_ptr }
-	mut first_m := u32(0)
-	if lsym.members != binder.nil_symbol_table_id {
-		edge_cursor, edge_end, first_m = env.emit_worker_table_edges(bf, lsym.members,
-			bf_tables, bf_tlen, bf_akeys, bf_avals, sym_base, s_i, edge_cursor, edge_end,
-			kv_init, &w_out.mem_kvs, &w_out.mem_cap, &w_out.mem_len, mut edge_cur)
-	}
-	mut first_e := u32(0)
-	if lsym.exports != binder.nil_symbol_table_id {
-		edge_cursor, edge_end, first_e = env.emit_worker_table_edges(bf, lsym.exports,
-			bf_tables, bf_tlen, bf_akeys, bf_avals, sym_base, s_i, edge_cursor, edge_end,
-			kv_init, &w_out.exp_kvs, &w_out.exp_cap, &w_out.exp_len, mut edge_cur)
+		mut first_m := u32(0)
+		mut first_e := u32(0)
+		if lsym.members != binder.nil_symbol_table_id
+			|| lsym.exports != binder.nil_symbol_table_id {
+			first_m, first_e = env.emit_worker_symbol_edges(bf, sym_base, s_i, lsym,
+				bf_tables, bf_tlen, bf_akeys, bf_avals, kv_init, mut w_out, mut edge_cur)
+		}
+		unsafe {
+			sym_ep.flags = lsym.flags
+			sym_ep.name_atom = lsym.name_atom
+			sym_ep.value_file = if lsym.value_decl != mem.nil_node_id {
+				fid
+			} else {
+				mem.nil_file_id
+			}
+			sym_ep.value_decl = lsym.value_decl
+			sym_ep.decl_start = d_start
+			sym_ep.decl_len = d_len
+			sym_ep.first_member = first_m
+			sym_ep.first_export = first_e
+			sym_ep.parent = if lsym.parent != mem.nil_symbol_id {
+				GlobalSymbolId(sym_base + u32(lsym.parent))
+			} else {
+				nil_global_symbol_id
+			}
+			sym_ep.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
+				GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+			} else {
+				nil_global_symbol_id
+			}
+			sym_ep.is_builtin = false
+			sym_ep++
+		}
 	}
 	unsafe {
-		*edge_cursor_ptr = edge_cursor
-		*edge_end_ptr = edge_end
-		sym_ep.flags = lsym.flags
-		sym_ep.name_atom = lsym.name_atom
-		sym_ep.value_file = if lsym.value_decl != mem.nil_node_id { fid } else { mem.nil_file_id }
-		sym_ep.value_decl = lsym.value_decl
-		sym_ep.decl_start = d_start
-		sym_ep.decl_len = d_len
-		sym_ep.first_member = first_m
-		sym_ep.first_export = first_e
-		sym_ep.parent = if lsym.parent != mem.nil_symbol_id {
-			GlobalSymbolId(sym_base + u32(lsym.parent))
-		} else {
-			nil_global_symbol_id
-		}
-		sym_ep.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
-			GlobalSymbolId(sym_base + u32(lsym.export_symbol))
-		} else {
-			nil_global_symbol_id
-		}
-		sym_ep.is_builtin = false
+		*decl_c_idx_ptr = decl_c_idx
+		*decl_base_ptr = decl_base
+		*decl_data_ptr = decl_data
+		*decl_len_ptr = decl_len
+		*decl_cap_ptr = decl_cap
 	}
 }
 
@@ -1920,11 +1949,12 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 	} else if kv_init > 8192 {
 		kv_init = 8192
 	}
-	mut edge_cur := EdgePageCursor{}
-	mut edge_cursor := w_out.edge_init_start
-	mut edge_end := w_out.edge_init_end
-	if edge_end > edge_cursor && !isnil(w_out.edge_init_dir) {
-		p_idx0 := int(edge_cursor >> slab_page_shift)
+	mut edge_cur := EdgePageCursor{
+		edge_cursor: w_out.edge_init_start
+		edge_end:    w_out.edge_init_end
+	}
+	if edge_cur.edge_end > edge_cur.edge_cursor && !isnil(w_out.edge_init_dir) {
+		p_idx0 := int(edge_cur.edge_cursor >> slab_page_shift)
 		edge_cur.child_dir = w_out.edge_init_dir
 		edge_cur.p_idx = p_idx0
 		edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](edge_cur.child_dir[p_idx0]) }
@@ -1970,10 +2000,14 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 				continue
 			}
 			file_max_decls := sym_n + bf.decl_arena.len
-			file_guaranteed := file_max_decls <= (1 << 20)
-			want_decls := if file_guaranteed { file_max_decls } else { 1 << 20 }
-			if _unlikely_(isnil(decl_data) || decl_len + want_decls > decl_cap) {
-				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(want_decls,
+			if _unlikely_(file_max_decls > (1 << 20)) {
+				env.merge_huge_file_worker(bf, fid, sym_base, sym_n, &decl_c_idx, &decl_base,
+					&decl_data, &decl_len, &decl_cap, kv_init, mut w_out, mut edge_cur,
+					env_syms)
+				continue
+			}
+			if _unlikely_(isnil(decl_data) || decl_len + file_max_decls > decl_cap) {
+				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(file_max_decls,
 					decl_c_idx, decl_data, decl_len)
 				decl_len = 0
 				decl_base = decl_c_idx << 20
@@ -1995,61 +2029,64 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
 				d_len := lsym.decl_len
-				if _likely_(lsym.members == binder.nil_symbol_table_id
-					&& lsym.exports == binder.nil_symbol_table_id && d_len <= 1) {
-					mut d_start := u32(0)
-					if _likely_(d_len == 1) {
-						if !file_guaranteed && _unlikely_(decl_len >= decl_cap) {
-							rem := sym_n - s_i + 1
-							want := if rem > (1 << 20) { 1 << 20 } else { rem }
-							decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(want,
-								decl_c_idx, decl_data, decl_len)
-							decl_len = 0
-							decl_base = decl_c_idx << 20
+				mut d_start := u32(0)
+				if _likely_(d_len == 1) {
+					d_start = decl_base | u32(decl_len)
+					unsafe {
+						decl_data[decl_len] = SymbolDecl{
+							file_id:   fid
+							node:      mem.NodeId(lsym.decl_start)
+							local_sym: lsym_id
 						}
-						d_start = decl_base | u32(decl_len)
-						unsafe {
-							decl_data[decl_len] = SymbolDecl{
+					}
+					decl_len++
+				} else if d_len > 1 {
+					d_start = decl_base | u32(decl_len)
+					mut decl_dst := unsafe { decl_data + decl_len }
+					decl_len += int(d_len)
+					unsafe {
+						src_ptr := bf_decl_nodes + lsym.decl_start
+						for i in 0 .. int(d_len) {
+							decl_dst[i] = SymbolDecl{
 								file_id:   fid
-								node:      mem.NodeId(lsym.decl_start)
+								node:      src_ptr[i]
 								local_sym: lsym_id
 							}
 						}
-						decl_len++
 					}
-					unsafe {
-						sym_ep.flags = lsym.flags
-						sym_ep.name_atom = lsym.name_atom
-						sym_ep.value_file = if lsym.value_decl != mem.nil_node_id {
-							fid
-						} else {
-							mem.nil_file_id
-						}
-						sym_ep.value_decl = lsym.value_decl
-						sym_ep.decl_start = d_start
-						sym_ep.decl_len = d_len
-						sym_ep.first_member = 0
-						sym_ep.first_export = 0
-						sym_ep.parent = if lsym.parent != mem.nil_symbol_id {
-							GlobalSymbolId(sym_base + u32(lsym.parent))
-						} else {
-							nil_global_symbol_id
-						}
-						sym_ep.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
-							GlobalSymbolId(sym_base + u32(lsym.export_symbol))
-						} else {
-							nil_global_symbol_id
-						}
-						sym_ep.is_builtin = false
-						sym_ep++
-					}
-					continue
 				}
-				env.merge_worker_symbol_slow(bf, fid, sym_base, s_i, lsym, bf_tables, bf_tlen,
-					bf_akeys, bf_avals, bf_decl_nodes, file_guaranteed, &decl_c_idx, &decl_base,
-					&decl_data, &decl_len, &decl_cap, &edge_cursor, &edge_end, kv_init, mut w_out,
-					mut edge_cur, mut sym_ep)
+				mut first_m := u32(0)
+				mut first_e := u32(0)
+				if _unlikely_(lsym.members != binder.nil_symbol_table_id
+					|| lsym.exports != binder.nil_symbol_table_id) {
+					first_m, first_e = env.emit_worker_symbol_edges(bf, sym_base, s_i,
+						lsym, bf_tables, bf_tlen, bf_akeys, bf_avals, kv_init, mut w_out,
+						mut edge_cur)
+				}
 				unsafe {
+					sym_ep.flags = lsym.flags
+					sym_ep.name_atom = lsym.name_atom
+					sym_ep.value_file = if lsym.value_decl != mem.nil_node_id {
+						fid
+					} else {
+						mem.nil_file_id
+					}
+					sym_ep.value_decl = lsym.value_decl
+					sym_ep.decl_start = d_start
+					sym_ep.decl_len = d_len
+					sym_ep.first_member = first_m
+					sym_ep.first_export = first_e
+					sym_ep.parent = if lsym.parent != mem.nil_symbol_id {
+						GlobalSymbolId(sym_base + u32(lsym.parent))
+					} else {
+						nil_global_symbol_id
+					}
+					sym_ep.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
+						GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+					} else {
+						nil_global_symbol_id
+					}
+					sym_ep.is_builtin = false
 					sym_ep++
 				}
 			}
