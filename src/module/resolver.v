@@ -2498,11 +2498,9 @@ pub fn get_automatic_type_directive_names(options &CompilerOptions, host fs.VFS,
 				norm := fs.normalize_path(dir)
 				pkg_json_path := fs.combine_paths(root, norm, 'package.json')
 				mut is_not_needed := false
-				if host.file_exists(pkg_json_path) {
-					if contents := host.read_file(pkg_json_path) {
-						fields, _ := parse_package_json(contents)
-						is_not_needed = fields.typings.is_null
-					}
+				if contents := host.read_file(pkg_json_path) {
+					fields, _ := parse_package_json(contents)
+					is_not_needed = fields.typings.is_null
 				}
 				if !is_not_needed {
 					base := fs.get_base_file_name(norm)
@@ -4950,7 +4948,12 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 		}
 		mut found_pj := false
 		mut contents := ''
-		if s.cached_file_exists(probe_pj) {
+		if !s.trace_enabled && !s.resolver.use_local_fs_cache {
+			if read_txt := s.resolver.vfs.read_file(probe_pj) {
+				contents = read_txt
+				found_pj = true
+			}
+		} else if s.cached_file_exists(probe_pj) {
 			if _unlikely_(s.trace_enabled) {
 				s.trace(6099, probe_pj)
 			}
