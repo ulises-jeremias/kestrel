@@ -137,6 +137,7 @@ fn (mut c Checker) count_semantic_jsx_children(children_list mem.NodeListId) int
 	return count
 }
 
+@[noinline]
 fn (mut c Checker) get_jsx_children_prop_name() (string, bool) {
 	if c.env.options.jsx in [.react_jsx, .react_jsxdev] {
 		return 'children', true
@@ -145,23 +146,44 @@ fn (mut c Checker) get_jsx_children_prop_name() (string, bool) {
 	if jsx_sym == nil_global_symbol_id {
 		return '', false
 	}
-	elem_children_atom := c.intern_atom('ElementChildrenAttribute')
+	res_key := u64(0x1_0000_0000) | u64(u32(jsx_sym))
+	if cached := c.jsx_attr_prop_cache.get(res_key) {
+		if cached == 0xffff_fffe {
+			return '', false
+		}
+		if cached == 0xffff_ffff {
+			return 'children', true
+		}
+		return c.atom_text(mem.AtomId(cached)), true
+	}
+	eca_key := u64(0xffff_ffff_0000_0003)
+	elem_children_atom := if cached := c.jsx_attr_prop_cache.get(eca_key) {
+		mem.AtomId(cached)
+	} else {
+		a := c.intern_atom('ElementChildrenAttribute')
+		c.jsx_attr_prop_cache.set(eca_key, u32(a))
+		a
+	}
 	if cid := c.env.get_export(jsx_sym, elem_children_atom) {
 		cty := c.get_declared_type_of_symbol(cid)
 		if cty != mem.nil_type_id {
 			rm := c.resolve_structured_type_members(cty)
 			if rm.props_len == 0 {
+				c.jsx_attr_prop_cache.set(res_key, 0xffff_fffe)
 				return '', false
 			}
 			if rm.props_len == 1 {
 				p := c.store.prop_at(rm.props_start)
+				c.jsx_attr_prop_cache.set(res_key, u32(p.name_atom))
 				return c.atom_text(p.name_atom), true
 			}
 		}
 	}
+	c.jsx_attr_prop_cache.set(res_key, 0xffff_ffff)
 	return 'children', true
 }
 
+@[noinline]
 fn (mut c Checker) is_jsx_children_array_like(ty mem.TypeId) bool {
 	if ty == mem.nil_type_id {
 		return false
@@ -176,7 +198,14 @@ fn (mut c Checker) is_jsx_children_array_like(ty mem.TypeId) bool {
 	if c.get_index_type_of_type_by_kind(ty, .number) != none {
 		return true
 	}
-	sym_iter := c.intern_atom('[Symbol.iterator]')
+	iter_key := u64(0xffff_ffff_0000_0002)
+	sym_iter := if cached := c.jsx_attr_prop_cache.get(iter_key) {
+		mem.AtomId(cached)
+	} else {
+		a := c.intern_atom('[Symbol.iterator]')
+		c.jsx_attr_prop_cache.set(iter_key, u32(a))
+		a
+	}
 	return c.get_property_of_type(ty, sym_iter) != none
 }
 
@@ -598,11 +627,17 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			}
 		}
 		tag_ty := c.check_expression(tag_name)
+		mut got_cached_props := false
 		if (c.store.flags(tag_ty) & tf_any) != 0 {
 			props_type = c.store.any_type
-		} else if explicit_targs.len == 0 && c.jsx_comp_props_cache.contains(u64(tag_ty)) {
-			props_type = c.jsx_comp_props_cache.get(u64(tag_ty)) or { c.store.any_type }
-		} else {
+			got_cached_props = true
+		} else if explicit_targs.len == 0 {
+			if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
+				props_type = cached_p
+				got_cached_props = true
+			}
+		}
+		if !got_cached_props {
 			tag_f := c.store.flags(tag_ty)
 			if (tag_f & tf_string_literal) != 0 {
 				intrinsic_elems := c.get_jsx_intrinsic_elements_type()
@@ -1239,7 +1274,8 @@ fn (mut c Checker) check_jsx_children(children_list mem.NodeListId, ctx_children
 		if s_n == 1 {
 			return s_ch[0], mem.nil_node_id
 		}
-		return c.create_array_type(c.get_union_type(s_ch[..s_n]), false), mem.nil_node_id
+		return c.create_array_type(c.get_union_type(ptr_view(unsafe { &s_ch[0] }, s_n)),
+			false), mem.nil_node_id
 	}
 	if h_ch.len == 0 {
 		unsafe {
@@ -1275,7 +1311,7 @@ fn (mut c Checker) get_jsx_namespace_symbol() GlobalSymbolId {
 }
 
 fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
-	jsx_atom := c.intern_atom('JSX')
+	jsx_atom := c.jsx_atom
 	if c.env.options.jsx_factory != '' && !isnil(c.sf) {
 		stmts := c.sf.statement_nodes()
 		if stmts.len > 0 {
@@ -1303,8 +1339,7 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 					if jid := c.env.get_export(cur_sym, jsx_atom) {
 						return c.resolve_alias(jid)
 					}
-					exp_eq_atom := c.intern_atom('export=')
-					if eq := c.env.get_export(cur_sym, exp_eq_atom) {
+					if eq := c.env.get_export(cur_sym, c.export_eq_atom) {
 						req := c.resolve_alias(eq)
 						if jid := c.env.get_export(req, jsx_atom) {
 							return c.resolve_alias(jid)
@@ -1346,8 +1381,7 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 					if jid := c.env.get_export(resolved_r, jsx_atom) {
 						return c.resolve_alias(jid)
 					}
-					exp_eq_atom := c.intern_atom('export=')
-					if eq := c.env.get_export(resolved_r, exp_eq_atom) {
+					if eq := c.env.get_export(resolved_r, c.export_eq_atom) {
 						req := c.resolve_alias(eq)
 						if jid := c.env.get_export(req, jsx_atom) {
 							return c.resolve_alias(jid)
@@ -1361,8 +1395,7 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 			if jid := c.env.get_export(resolved_r, jsx_atom) {
 				return c.resolve_alias(jid)
 			}
-			exp_eq_atom := c.intern_atom('export=')
-			if eq := c.env.get_export(resolved_r, exp_eq_atom) {
+			if eq := c.env.get_export(resolved_r, c.export_eq_atom) {
 				req := c.resolve_alias(eq)
 				if jid := c.env.get_export(req, jsx_atom) {
 					return c.resolve_alias(jid)
