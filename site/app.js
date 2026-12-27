@@ -4,8 +4,7 @@
   const state = {
     data: null,
     metric: "wall_s",
-    project: "vscode",
-    kmode: "fast",
+    project: "trpc-server",
     tier: "all",
     search: "",
     upFilter: "all",
@@ -16,33 +15,33 @@
   const METRIC_INFO = {
     wall_s: {
       unit: "s",
-      title: "End-to-End Wall Time (--noEmit)",
+      title: "End-to-End --fast Wall Time (seconds)",
       caveat:
-        "Preliminary snapshot (main @ c2ef637, Clang ThinLTO + PGO, -gc none + jemalloc). Kestrel reaches 2.3450s on vscode (1.43x vs live ts-rattle --fast, 8.7x faster than tsc 7.1.2) and beats tsgo across large monorepos where tsgo times out (>22s).",
+        "3-way counterbalanced ABBA benchmark snapshot at main @ 2114e5d (Clang ThinLTO + held-out PGO -prod, -gc none + -ljemalloc). Kestrel wins trpc-server --fast (0.067s vs 0.070s, 0.96x) and default mode on 3/5 spot-checked repos (0.91x-0.96x), while closing playwright to 1.24x (-51.5%).",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle --fast and ts-rust-pr215 --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,110.2 MiB, 0.85x ts-rattle) and sentry (1,508.6 MiB, 0.92x ts-rattle). Other tools show reported Memory used where OS Peak RSS was not logged.",
-    },
-    gc_mb: {
-      unit: "MiB",
-      title: "Reported Memory Used (--extendedDiagnostics)",
-      caveat:
-        "Compiler Memory used from --extendedDiagnostics (KiB converted to MiB). Kestrel --fast uses 43%-51% less Memory used than live ts-rattle on vscode (1,176.1 vs 2,413.3 MiB) and sentry (891.0 vs 1,559.2 MiB), and wins 5/11 repos vs ts-rattle.",
-    },
-    parse_bind_s: {
-      unit: "s",
-      title: "Parse + Bind Phase (seconds)",
-      caveat:
-        "Combined Parse + Bind latency from --extendedDiagnostics. Kestrel --fast already beats or ties live ts-rattle --fast on 8 of 11 repositories (trpc-server, t3-shared, typeorm, t3-client-runtime, excalidraw, t3-mobile, t3-web, sentry).",
+        "Live OS Peak RSS from ABBA runs alongside ts-rattle --fast. Kestrel holds #1 Peak RSS on vscode (2,143.0 MiB, 0.86x ts-rattle) and sentry (1,477.7 MiB, 0.90x ts-rattle). Other tools show reported Memory used where OS Peak RSS was not logged.",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (seconds)",
       caveat:
-        "Pure type-checking phase from --extendedDiagnostics. Closing the remaining Check phase gap (via cross-worker .d.ts signature sharing and object/flow optimizations) is Kestrel's primary speed lever.",
+        "Type-check duration from ABBA runs. Kestrel beats ts-rattle on trpc-server Check (0.033s vs 0.036s) and cuts playwright Check to 0.137s. t3-web (1.007s vs 0.279s) and t3-server (1.676s vs 0.547s) remain top optimization targets.",
+    },
+    types: {
+      unit: "Types",
+      title: "Types Allocated (--extendedDiagnostics)",
+      caveat:
+        "Unique type allocations reported by --extendedDiagnostics (--fast). Kestrel creates fewer Types than ts-rattle on trpc-server (-26.9%), playwright (-28.6%), vscode (-20.0%), and sentry (-10.0%), and ties excalidraw at 1.00x.",
+    },
+    gc_mb: {
+      unit: "MiB",
+      title: "Compiler Memory Used (--extendedDiagnostics)",
+      caveat:
+        "Compiler Memory used from --extendedDiagnostics for the 8 instrumented Kestrel repositories alongside canonical competitor baselines.",
     },
   };
 
@@ -69,50 +68,45 @@
     return Number(n).toLocaleString("en-US");
   }
 
+  function fmtCompactTypes(n) {
+    if (n === null || n === undefined) return "n/a";
+    if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+    return String(n);
+  }
+
   function fmtVal(val, metric) {
     if (val === null || val === undefined) return "n/a";
     if (metric === "gc_mb" || metric === "rss_mb") {
       return `${val.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} MiB`;
     }
-    if (metric === "wall_s") {
-      return `${val.toFixed(val < 1 ? 3 : 2)}s`;
+    if (metric === "types") {
+      return fmtInt(val);
     }
     return `${val.toFixed(3)}s`;
   }
 
-  function modeLabel(mode) {
-    if (mode === "fast") return "--fast (8w)";
-    if (mode === "single") return "1w";
-    return "default";
-  }
-
-  function getToolValue(proj, toolId, metric, kmode) {
-    if (toolId === "kestrel-focus") {
-      const k = proj.kestrel[kmode];
-      return { val: k[metric] ?? null, timeout: false };
-    }
-    if (toolId === "kestrel-alt") {
-      const alt = kmode === "fast" ? "default" : "fast";
-      const k = proj.kestrel[alt];
-      return { val: k[metric] ?? null, timeout: false };
+  function getToolValue(proj, toolId, metric) {
+    if (toolId === "kestrel-fast") {
+      return { val: proj.kestrel.fast[metric] ?? null, timeout: false };
     }
     const comp = proj.competitors[toolId];
     if (!comp) return { val: null, timeout: false };
     if (comp.timeout) return { val: null, timeout: true };
     if (metric === "rss_mb") {
-      return { val: comp.rss_mb ?? comp.gc_mb ?? null, isHeapProxy: comp.rss_mb === undefined || comp.rss_mb === null, timeout: false };
+      return {
+        val: comp.rss_mb ?? comp.gc_mb ?? null,
+        isHeapProxy: comp.rss_mb === undefined || comp.rss_mb === null,
+        timeout: false,
+      };
     }
     return { val: comp[metric] ?? null, timeout: false };
   }
 
   function buildRowsForProject(proj) {
     const metric = state.metric;
-    const kmode = state.kmode;
-    const altMode = kmode === "fast" ? "default" : "fast";
-
     const entries = [
-      { id: "kestrel-focus", label: `Kestrel (${modeLabel(kmode)})`, color: "#4EA1FF", isKestrel: true },
-      { id: "kestrel-alt", label: `Kestrel (${modeLabel(altMode)})`, color: "#89C2FF", isKestrel: true },
+      { id: "kestrel-fast", label: "Kestrel (--fast)", color: "#4EA1FF", isKestrel: true },
       { id: "ts-rattle", label: "ts-rattle (--fast)", color: "#F97316", isKestrel: false },
       { id: "ts-rust-pr215", label: "ts-rust-pr215", color: "#F59E0B", isKestrel: false },
       { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981", isKestrel: false },
@@ -124,7 +118,7 @@
 
     return entries
       .map((entry) => {
-        const res = getToolValue(proj, entry.id, metric, kmode);
+        const res = getToolValue(proj, entry.id, metric);
         return { ...entry, ...res };
       })
       .filter((row) => row.timeout || row.val !== null);
@@ -150,34 +144,41 @@
 
   function renderRepoFactsStrip() {
     const proj = state.data.projects.find((p) => p.name === state.project) || state.data.projects[0];
-    const k = proj.kestrel[state.kmode];
-    const kFast = proj.kestrel.fast;
+    const k = proj.kestrel.fast;
     const rattle = proj.competitors["ts-rattle"];
     const strip = document.getElementById("repo-facts-strip");
     strip.replaceChildren();
 
+    const krRatio = k.wall_s / rattle.wall_s;
     const facts = [
       { label: "Files / Lines", val: `${fmtInt(proj.files)} / ${fmtInt(proj.lines)}` },
-      { label: `Errors (${modeLabel(state.kmode)})`, val: fmtInt(k.errors), win: k.errors === 0 },
       {
-        label: "Instantiations (--fast)",
-        val: kFast.instantiations && rattle?.instantiations
-          ? `${fmtInt(kFast.instantiations)} vs ${fmtInt(rattle.instantiations)}`
-          : "n/a",
-        win: Boolean(kFast.instantiations && rattle?.instantiations && kFast.instantiations < rattle.instantiations),
+        label: "--fast vs ts-rattle",
+        val: `${k.wall_s.toFixed(3)}s vs ${rattle.wall_s.toFixed(3)}s (${krRatio.toFixed(2)}x)`,
+        win: krRatio <= 1.0,
+      },
+      {
+        label: "Recent Speedup",
+        val: `${k.speedup_pct > 0 ? "+" : ""}${k.speedup_pct.toFixed(1)}% (${k.prev_wall_s.toFixed(3)}s -> ${k.wall_s.toFixed(3)}s)`,
+        win: k.speedup_pct < 0,
       },
       {
         label: "Peak RSS vs ts-rattle",
-        val: `${kFast.rss_mb.toFixed(1)} vs ${rattle.rss_mb.toFixed(1)} MiB`,
-        win: kFast.rss_mb < rattle.rss_mb,
+        val: `${k.rss_mb.toFixed(1)} vs ${rattle.rss_mb.toFixed(1)} MiB (${(k.rss_mb / rattle.rss_mb).toFixed(2)}x)`,
+        win: k.rss_mb < rattle.rss_mb,
+      },
+      {
+        label: "Errors (--fast)",
+        val: fmtInt(k.errors),
+        win: k.errors === 0,
       },
     ];
 
-    if (proj.nocheck_fast) {
+    if (proj.nocheck_cmp) {
       facts.push({
         label: "--noCheck --fast",
-        val: `${proj.nocheck_fast.wall_s.toFixed(4)}s / ${proj.nocheck_fast.rss_mb.toFixed(1)} MiB`,
-        win: true,
+        val: `${proj.nocheck_cmp.k_wall_s.toFixed(3)}s (${proj.nocheck_cmp.ratio.toFixed(2)}x) / ${proj.nocheck_cmp.k_rss_mb.toFixed(1)}M`,
+        win: proj.nocheck_cmp.win,
       });
     }
 
@@ -192,7 +193,7 @@
   function renderRacingBars() {
     const proj = state.data.projects.find((p) => p.name === state.project) || state.data.projects[0];
     const metric = state.metric;
-    const kVal = proj.kestrel[state.kmode][metric] ?? proj.kestrel.fast[metric];
+    const kVal = proj.kestrel.fast[metric];
 
     document.getElementById("racing-title").textContent =
       `${proj.name} (${fmtInt(proj.files)} files, ${fmtInt(proj.lines)} lines)`;
@@ -239,16 +240,16 @@
           valWrap.appendChild(el("span", "race-delta", "reported heap"));
         } else if (!row.isKestrel && kVal && row.val > 0) {
           const ratio = row.val / kVal;
-          const isSize = metric === "gc_mb" || metric === "rss_mb";
-          const unitVerb = isSize ? "larger" : "slower";
-          const invVerb = isSize ? "smaller" : "faster";
+          const isSize = metric === "gc_mb" || metric === "rss_mb" || metric === "types";
+          const unitVerb = metric === "types" ? "more types" : isSize ? "larger" : "slower";
+          const invVerb = metric === "types" ? "fewer types" : isSize ? "smaller" : "faster";
           const deltaText =
-            ratio >= 1.03
+            ratio >= 1.02
               ? `${ratio.toFixed(2)}x ${unitVerb}`
-              : ratio <= 0.97
+              : ratio <= 0.98
               ? `${(1 / ratio).toFixed(2)}x ${invVerb}`
               : "~1.00x";
-          const delta = el("span", "race-delta" + (ratio >= 1.03 ? " win" : ""), deltaText);
+          const delta = el("span", "race-delta" + (ratio >= 1.02 ? " win" : ""), deltaText);
           valWrap.appendChild(delta);
         }
       }
@@ -260,26 +261,25 @@
     document.getElementById("metric-caveat").textContent = METRIC_INFO[metric].caveat;
   }
 
-  function shortModeLabel(mode) {
-    if (mode === "fast") return "--fast";
-    if (mode === "single") return "1w";
-    return "default";
-  }
-
   function renderOverviewChart() {
     const svg = document.getElementById("overview-svg");
     svg.replaceChildren();
 
     const projects = state.data.projects;
     const metric = state.metric;
-    const effectiveMode = (metric === "gc_mb" || metric === "parse_bind_s") && state.kmode !== "fast" ? "fast" : state.kmode;
 
-    const series = [
-      { id: "kestrel", label: `Kestrel (${shortModeLabel(effectiveMode)})`, color: "#4EA1FF" },
-      { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
-      { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981" },
-      { id: "tsc-7.1.2", label: "tsc 7.1.2", color: "#64748B" },
-    ];
+    const series =
+      metric === "types"
+        ? [
+            { id: "kestrel", label: "Kestrel (--fast)", color: "#4EA1FF" },
+            { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
+          ]
+        : [
+            { id: "kestrel", label: "Kestrel (--fast)", color: "#4EA1FF" },
+            { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
+            { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981" },
+            { id: "tsc-7.1.2", label: "tsc 7.1.2", color: "#64748B" },
+          ];
 
     document.getElementById("overview-subtitle").textContent =
       `${METRIC_INFO[metric].title} across all 11 repositories (click any column to inspect).`;
@@ -296,7 +296,7 @@
       for (const s of series) {
         let v = null;
         if (s.id === "kestrel") {
-          v = p.kestrel[effectiveMode][metric] ?? null;
+          v = p.kestrel.fast[metric] ?? null;
         } else {
           const c = p.competitors[s.id];
           if (c && !c.timeout) {
@@ -328,10 +328,10 @@
           "stroke-dasharray": i === 0 ? "none" : "3 3",
         })
       );
-      const labelTxt =
-        metric === "gc_mb" || metric === "rss_mb"
-          ? `${Math.round(val)}`
-          : `${val.toFixed(val < 1 ? 2 : 1)}s`;
+      let labelTxt = "";
+      if (metric === "gc_mb" || metric === "rss_mb") labelTxt = `${Math.round(val)}`;
+      else if (metric === "types") labelTxt = fmtCompactTypes(Math.round(val));
+      else labelTxt = `${val.toFixed(val < 1 ? 2 : 1)}s`;
       const txt = svgEl("text", {
         x: pad.left - 8,
         y: (y + 3.5).toFixed(1),
@@ -454,66 +454,76 @@
     });
   }
 
-  function renderPhases() {
+  function renderPhasesAndSpotChecks() {
     const container = document.getElementById("phase-bars");
     container.replaceChildren();
-    const kmode = state.kmode;
     const projects = state.data.projects;
-    const maxTotal = Math.max(...projects.map((p) => p.kestrel[kmode].total_s), 0.01);
-
-    const phases = [
-      { key: "config_s", label: "Config", cls: "sw-config" },
-      { key: "parse_s", label: "Parse", cls: "sw-parse" },
-      { key: "bind_s", label: "Bind", cls: "sw-bind" },
-      { key: "check_s", label: "Check", cls: "sw-check" },
-      { key: "other_s", label: "Other", cls: "sw-other" },
-    ];
+    const maxTotal = Math.max(...projects.map((p) => p.kestrel.fast.wall_s), 0.01);
 
     for (const proj of projects) {
-      const k = proj.kestrel[kmode];
+      const k = proj.kestrel.fast;
       const row = el("div", "phase-row");
       row.appendChild(el("div", "phase-name", proj.name));
 
       const bar = el("div", "phase-bar");
-      for (const ph of phases) {
-        const val = k[ph.key];
-        const seg = el("div", `phase-seg ${ph.cls}`);
-        seg.style.width = `${((val / maxTotal) * 100).toFixed(2)}%`;
-        seg.title = `${proj.name} (${modeLabel(kmode)}) ${ph.label}: ${val.toFixed(3)}s`;
-        bar.appendChild(seg);
-      }
+      const feSeg = el("div", "phase-seg sw-parse");
+      feSeg.style.width = `${((k.non_check_s / maxTotal) * 100).toFixed(2)}%`;
+      feSeg.title = `${proj.name} Parse+Bind+Env: ${k.non_check_s.toFixed(3)}s`;
 
-      const checkPct = k.total_s > 0 ? Math.round((k.check_s / k.total_s) * 100) : 0;
-      const stats = el("div", "phase-stats", `${k.total_s.toFixed(3)}s (Check ${checkPct}%)`);
+      const chkSeg = el("div", "phase-seg sw-check");
+      chkSeg.style.width = `${((k.check_s / maxTotal) * 100).toFixed(2)}%`;
+      chkSeg.title = `${proj.name} Check: ${k.check_s.toFixed(3)}s`;
+
+      bar.append(feSeg, chkSeg);
+
+      const checkPct = k.wall_s > 0 ? Math.round((k.check_s / k.wall_s) * 100) : 0;
+      const stats = el("div", "phase-stats", `${k.wall_s.toFixed(3)}s (Check ${checkPct}%)`);
       row.append(bar, stats);
       container.appendChild(row);
     }
 
+    const defList = document.getElementById("default-spot-list");
+    defList.replaceChildren();
+    for (const item of state.data.default_spot_checks) {
+      const row = el("div", "nocheck-row");
+      row.appendChild(el("span", "nocheck-repo", item.name));
+      row.appendChild(el("span", "nocheck-rss", `${item.k_wall_s.toFixed(3)}s vs ${item.r_wall_s.toFixed(3)}s`));
+      row.appendChild(
+        el(
+          "span",
+          item.win ? "nocheck-wall" : "nocheck-rss",
+          `${item.ratio.toFixed(2)}x` + (item.win ? " WIN" : "")
+        )
+      );
+      defList.appendChild(row);
+    }
+
     const nocheck = document.getElementById("nocheck-list");
     nocheck.replaceChildren();
-    for (const proj of projects) {
-      if (!proj.nocheck_fast) continue;
-      const item = el("div", "nocheck-row");
-      item.appendChild(el("span", "nocheck-repo", proj.name));
-      item.appendChild(el("span", "nocheck-rss", `${proj.nocheck_fast.rss_mb.toFixed(1)} MiB`));
-      item.appendChild(el("span", "nocheck-wall", `${proj.nocheck_fast.wall_s.toFixed(4)}s`));
-      nocheck.appendChild(item);
+    for (const item of state.data.nocheck_spot_checks) {
+      const row = el("div", "nocheck-row");
+      row.appendChild(el("span", "nocheck-repo", item.name));
+      row.appendChild(el("span", "nocheck-rss", `${item.k_wall_s.toFixed(3)}s / ${item.k_rss_mb.toFixed(1)}M`));
+      row.appendChild(el("span", "nocheck-wall", `${item.ratio.toFixed(2)}x (${item.rss_ratio.toFixed(2)}x RSS)`));
+      nocheck.appendChild(row);
     }
   }
 
   function getSortValue(proj, key) {
-    const k = proj.kestrel[state.kmode];
+    const k = proj.kestrel.fast;
+    const rattle = proj.competitors["ts-rattle"];
     switch (key) {
       case "name": return proj.name;
       case "files": return proj.files;
       case "lines": return proj.lines;
       case "k_wall": return k.wall_s;
+      case "kr_ratio": return rattle ? k.wall_s / rattle.wall_s : 9999;
+      case "speedup": return k.speedup_pct;
       case "k_rss": return k.rss_mb;
-      case "k_gc": return proj.kestrel.fast.gc_mb ?? 99999;
-      case "rattle_wall": return proj.competitors["ts-rattle"]?.wall_s ?? 9999;
-      case "pr215_wall": return proj.competitors["ts-rust-pr215"]?.wall_s ?? 9999;
+      case "k_check": return k.check_s;
+      case "k_types": return k.types;
+      case "rattle_wall": return rattle?.wall_s ?? 9999;
       case "tsrs_wall": return proj.competitors["tsrs-7.1.0"]?.wall_s ?? 9999;
-      case "bun_wall": return proj.competitors["bun-1.5.0"]?.wall_s ?? 9999;
       case "tsc_wall": return proj.competitors["tsc-7.1.2"]?.wall_s ?? 9999;
       case "tsgo_wall": {
         const c = proj.competitors["tsgo"];
@@ -561,50 +571,47 @@
     if (sorted.length === 0) {
       const tr = el("tr");
       const td = el("td", "", "No repositories match this filter.");
-      td.colSpan = 13;
+      td.colSpan = 14;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
     }
 
     for (const p of sorted) {
-      const k = p.kestrel[state.kmode];
-      const kFast = p.kestrel.fast;
+      const k = p.kestrel.fast;
       const rattle = p.competitors["ts-rattle"];
-      const pr = p.competitors["ts-rust-pr215"];
       const tsrs = p.competitors["tsrs-7.1.0"];
-      const bun = p.competitors["bun-1.5.0"];
       const tsc = p.competitors["tsc-7.1.2"];
       const tsgo = p.competitors["tsgo"];
+      const kr = k.wall_s / rattle.wall_s;
 
       const tr = el("tr");
       tr.appendChild(el("td", "repo-cell", p.name));
       tr.appendChild(el("td", "num", fmtInt(p.files)));
       tr.appendChild(el("td", "num", fmtInt(p.lines)));
-      tr.appendChild(el("td", "num", `${k.wall_s.toFixed(4)}s`));
+      tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${k.wall_s.toFixed(3)}s`));
+      tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${kr.toFixed(2)}x` + (kr <= 1.0 ? " WIN" : "")));
 
-      const rssWin = rattle && k.rss_mb < rattle.rss_mb;
+      const deltaStr = `${k.speedup_pct > 0 ? "+" : ""}${k.speedup_pct.toFixed(1)}%`;
+      tr.appendChild(el("td", "num" + (k.speedup_pct <= -5.0 ? " cell-win" : ""), deltaStr));
+
+      const rssWin = k.rss_mb < rattle.rss_mb;
       tr.appendChild(
         el(
           "td",
           "num" + (rssWin ? " cell-win" : ""),
-          `${k.rss_mb.toFixed(1)} MiB` + (rssWin ? " (#1)" : "")
+          `${k.rss_mb.toFixed(1)}M` + (rssWin ? " (#1)" : "")
         )
       );
 
-      const memWin = kFast.gc_mb && rattle?.gc_mb && kFast.gc_mb < rattle.gc_mb;
-      tr.appendChild(
-        el(
-          "td",
-          "num" + (memWin ? " cell-win" : ""),
-          kFast.gc_mb ? `${kFast.gc_mb.toFixed(1)} MiB` : "n/a"
-        )
-      );
+      const chkWin = rattle.check_s && k.check_s <= rattle.check_s;
+      tr.appendChild(el("td", "num" + (chkWin ? " cell-win" : ""), `${k.check_s.toFixed(3)}s`));
 
-      tr.appendChild(el("td", "num", rattle ? `${rattle.wall_s.toFixed(4)}s / ${rattle.rss_mb.toFixed(0)}M` : "n/a"));
-      tr.appendChild(el("td", "num", pr ? `${pr.wall_s.toFixed(4)}s / ${pr.rss_mb.toFixed(0)}M` : "n/a"));
+      const typesWin = rattle.types && k.types <= rattle.types;
+      tr.appendChild(el("td", "num" + (typesWin ? " cell-win" : ""), fmtCompactTypes(k.types)));
+
+      tr.appendChild(el("td", "num", `${rattle.wall_s.toFixed(3)}s`));
       tr.appendChild(el("td", "num", tsrs ? `${tsrs.wall_s.toFixed(2)}s` : "n/a"));
-      tr.appendChild(el("td", "num", bun ? `${bun.wall_s.toFixed(2)}s` : "n/a"));
 
       const fasterTsc = tsc && !tsc.timeout && k.wall_s < tsc.wall_s;
       tr.appendChild(el("td", "num" + (fasterTsc ? " cell-win" : ""), tsc ? `${tsc.wall_s.toFixed(2)}s` : "n/a"));
@@ -612,7 +619,7 @@
       const tsgoCell = el(
         "td",
         "num" + (tsgo?.timeout ? " cell-timeout" : ""),
-        tsgo?.timeout ? "TIMEOUT >22s" : `${tsgo.wall_s.toFixed(2)}s`
+        tsgo?.timeout ? "TIMEOUT" : `${tsgo.wall_s.toFixed(2)}s`
       );
       tr.appendChild(tsgoCell);
 
@@ -627,10 +634,10 @@
     vGrid.replaceChildren();
 
     const cards = [
-      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | 0 timeout / 0 crash` },
-      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "13 src + 79 tests modules passing" },
-      { label: "Clang -race (TSan) suites", val: `${v.race_suites_passed} / ${v.race_suites_total}`, sub: "Zero data races across lock-free slabs" },
-      { label: "t3-shared & emit parity", val: "[0, 0, 0] / 10", sub: "0 errors all 3 modes | 10/10 emit + tsbuildinfo" },
+      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ pass + -race clean" },
+      { label: "t3-shared determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "default 5/5 = 0 | single 5/5 = 0" },
+      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_runs}/${v.asan_lsan_runs} = ${v.asan_lsan_errors} leaks`, sub: "Zero OOB/UAF/leak hits (--gc none)" },
+      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {
       const box = el("div", "verify-item");
@@ -640,13 +647,9 @@
       vGrid.appendChild(box);
     }
 
-    const pgoList = document.getElementById("pgo-list");
-    pgoList.replaceChildren();
-    const expRows = [
-      ...state.data.pgo_experiments.slice(0, 2),
-      ...state.data.gc_none_experiments.slice(0, 2),
-    ];
-    for (const item of expRows) {
+    const spList = document.getElementById("speedup-list");
+    spList.replaceChildren();
+    for (const item of state.data.speedup_highlights) {
       const li = el("li", "mini-bar-item");
       li.appendChild(el("span", "", item.project));
       const track = el("div", "mini-track");
@@ -654,34 +657,8 @@
       fill.style.width = `${Math.max(18, 100 + item.delta_pct)}%`;
       track.appendChild(fill);
       li.appendChild(track);
-      li.appendChild(el("span", "mini-delta", `${item.delta_pct.toFixed(1)}%`));
-      pgoList.appendChild(li);
-    }
-
-    const jeList = document.getElementById("jemalloc-list");
-    jeList.replaceChildren();
-    for (const je of state.data.jemalloc_breakdown) {
-      const row = el("div", "je-row");
-      const head = el("div", "je-head");
-      head.appendChild(el("span", "je-name", je.project));
-      head.appendChild(
-        el(
-          "span",
-          "je-nums",
-          `Alloc ${je.allocated_mib.toFixed(1)}M | Res ${je.resident_mib.toFixed(1)}M | Peak ${je.peak_rss_mib.toFixed(1)}M`
-        )
-      );
-      const bar = el("div", "je-bar");
-      const largePct = Math.min(100, Math.max(5, je.large_pct));
-      const smallSeg = el("div", "je-seg-small");
-      smallSeg.style.width = `${(100 - largePct).toFixed(1)}%`;
-      smallSeg.title = `Small classes: ${(100 - largePct).toFixed(1)}%`;
-      const largeSeg = el("div", "je-seg-large");
-      largeSeg.style.width = `${largePct.toFixed(1)}%`;
-      largeSeg.title = `Large allocations: ${je.large_mib.toFixed(1)}M (${je.large_pct.toFixed(1)}%)`;
-      bar.append(smallSeg, largeSeg);
-      row.append(head, bar);
-      jeList.appendChild(row);
+      li.appendChild(el("span", "mini-delta", `${item.delta_pct.toFixed(1)}% (${item.factor})`));
+      spList.appendChild(li);
     }
 
     const roadmap = document.getElementById("roadmap-list");
@@ -690,7 +667,7 @@
       const li = el("li");
       const title = el("strong", "", `${p.area}: `);
       li.appendChild(title);
-      li.appendChild(document.createTextNode(`${p.evidence} Target: ${p.target}.`));
+      li.appendChild(document.createTextNode(`${p.evidence} Targets: ${p.target}.`));
       roadmap.appendChild(li);
     }
   }
@@ -733,22 +710,6 @@
         });
         renderRacingBars();
         renderOverviewChart();
-      });
-    });
-
-    document.querySelectorAll(".mode-toggle .chip-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.kmode = btn.dataset.kmode;
-        document.querySelectorAll(".mode-toggle .chip-btn").forEach((b) => {
-          const active = b === btn;
-          b.classList.toggle("active", active);
-          b.setAttribute("aria-pressed", String(active));
-        });
-        renderRepoFactsStrip();
-        renderRacingBars();
-        renderOverviewChart();
-        renderPhases();
-        renderMatrixTable();
       });
     });
 
@@ -825,7 +786,7 @@
       renderRepoFactsStrip();
       renderRacingBars();
       renderOverviewChart();
-      renderPhases();
+      renderPhasesAndSpotChecks();
       renderMatrixTable();
       renderArchitectureAndVerification();
       renderUpstream();
