@@ -1707,6 +1707,22 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		&& c.bf.flows.antecedent_len(flow_id) == 0 {
 		return state.declared_type
 	}
+	can_lbl_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
+		&& state.active_labels == 0 && (fn_flags & binder.flow_loop_label) == 0
+		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+	mut lbl_hash := u64(0)
+	if can_lbl_memo {
+		a1_l := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+		lbl_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
+			state.initial_type, state.prop_len, state.prop_atoms[0], a1_l)
+		if c.flow_state_map.count() > 0 {
+			hit := c.lookup_flow_state_memo(lbl_hash, flow_id, state.target_sym, state.declared_type,
+				state.initial_type, state.prop_len, state.prop_atoms[0], a1_l)
+			if hit != mem.nil_type_id {
+				return hit
+			}
+		}
+	}
 	mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
 	if cached := fvp.get(u64(flow_id)) {
 		return cached
@@ -1724,6 +1740,13 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	state.depth--
 	state.active_labels--
 	fvp.set(u64(flow_id), res)
+	if can_lbl_memo && c.flow_depth == 1 && state.active_labels == 0
+		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+		&& c.flow_state_entries.len < 4096 {
+		a1_l := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+		c.store_flow_state_entry(flow_id, lbl_hash, state.target_sym, state.declared_type,
+			state.initial_type, state.prop_len, state.prop_atoms[0], a1_l, res)
+	}
 	if hops > 2 && flow_id_in != flow_id
 		&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
 		fvp.set(u64(flow_id_in), res)
@@ -5098,7 +5121,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 
 @[direct_array_access; noinline]
 fn (mut c Checker) flow_extract_discriminants_cached(ty mem.TypeId, can_cache bool, ua_ptr &mem.TypeId) bool {
-	slot := (u32(ty) * u32(2654435761)) & 255
+	slot := (u32(ty) * u32(2654435761)) & 1023
 	if can_cache && !isnil(c.disc_type_cache) {
 		ent := unsafe { &c.disc_type_cache[slot] }
 		if ent.type_id == u32(ty) {
@@ -5117,7 +5140,7 @@ fn (mut c Checker) flow_extract_discriminants_cached(ty mem.TypeId, can_cache bo
 	any_found := c.flow_extract_all_discriminants_into(ty, 0, ua_ptr)
 	if can_cache {
 		if isnil(c.disc_type_cache) {
-			c.disc_type_cache = mem.alloc_noscan_array[DiscTypeCacheEntry](256)
+			c.disc_type_cache = mem.alloc_noscan_array[DiscTypeCacheEntry](1024)
 		}
 		unsafe {
 			src := &mem.TypeId(ua_ptr)

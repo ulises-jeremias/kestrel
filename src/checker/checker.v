@@ -358,9 +358,9 @@ pub mut:
 	flow_node_opaque           []u8
 	flow_reach_opaque          []u8
 	flow_start_jump            []u32
-	rel_scratch_pool           [16]RelationState
+	rel_scratch_pool           [8]RelationState
 	rel_scratch_used           int
-	inf_ctx_pool               [16]InferenceContext
+	inf_ctx_pool               [12]InferenceContext
 	inf_ctx_used               int
 	rel_write_count            u64
 	ts2589_nil_count           int
@@ -651,11 +651,18 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	} else {
 		unsafe { store }
 	}
-	is_small_prog := env.files.len < 1500
+	is_small_prog := env.files.len < 2500 && env.local_to_global_cap < 500_000
+	is_tiny_prog := env.files.len < 500 && env.local_to_global_cap < 100_000
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
-		rels[0].init_l1(if is_small_prog { 2048 } else { 8192 })
+		rels[0].init_l1(if is_tiny_prog {
+			1024
+		} else if is_small_prog {
+			2048
+		} else {
+			8192
+		})
 		small_rel_l1 := if is_small_prog { 256 } else { 512 }
 		rels[1].init_l1(small_rel_l1)
 		rels[2].init_l1(small_rel_l1)
@@ -667,8 +674,20 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		}
 	}
 	use_l1 := mode == .fast && !alone && eff_store.shared
-	inst_cap := if is_small_prog { 2048 } else { 8192 }
-	sig_cap := if is_small_prog { 1024 } else { 4096 }
+	inst_cap := if is_tiny_prog {
+		1024
+	} else if is_small_prog {
+		2048
+	} else {
+		8192
+	}
+	sig_cap := if is_tiny_prog {
+		512
+	} else if is_small_prog {
+		1024
+	} else {
+		4096
+	}
 	inst_l1_ptr := if use_l1 {
 		mem.alloc_noscan_array[InstL1Slot](inst_cap)
 	} else {

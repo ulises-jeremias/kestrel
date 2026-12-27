@@ -840,14 +840,18 @@ fn table_entry_count_fast(bf &binder.BoundFile, tbl &binder.SymbolTableData) int
 }
 
 @[noinline]
-fn grow_edge_kvs(data_ptr &&EdgeKV, cap_ptr &int, cur_len int, extra int) {
+fn grow_edge_kvs(data_ptr &&EdgeKV, cap_ptr &int, cur_len int, extra int, min_init int) {
 	need := cur_len + extra
 	mut new_cap := unsafe { *cap_ptr }
-	if new_cap < 256 {
-		new_cap = 256
+	if new_cap < min_init {
+		new_cap = min_init
 	}
 	for new_cap < need {
-		new_cap *= 2
+		if new_cap < 8192 {
+			new_cap *= 4
+		} else {
+			new_cap *= 2
+		}
 	}
 	next := unsafe { &EdgeKV(mem.alloc_noscan_raw(uint(new_cap) * uint(sizeof(EdgeKV)))) }
 	old := unsafe { *data_ptr }
@@ -866,8 +870,9 @@ fn grow_edge_kvs(data_ptr &&EdgeKV, cap_ptr &int, cur_len int, extra int) {
 }
 
 @[noinline]
-fn (mut env ProgramEnv) refill_worker_edges(need int, mut edge_cur EdgePageCursor, edge_cursor &u32, edge_end &u32) {
-	grant := if need > 4096 { need } else { 4096 }
+fn (mut env ProgramEnv) refill_worker_edges(need int, first_refill bool, mut edge_cur EdgePageCursor) (u32, u32) {
+	base_grant := if first_refill { 1024 } else { 4096 }
+	grant := if need > base_grant { need } else { base_grant }
 	env.child_edges_mu.lock()
 	start := env.child_edges.reserve_range(grant)
 	dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&env.child_edges.pages_dir_addr))) }
@@ -876,22 +881,17 @@ fn (mut env ProgramEnv) refill_worker_edges(need int, mut edge_cur EdgePageCurso
 	edge_cur.child_dir = dir
 	edge_cur.p_idx = p_idx
 	edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](dir[p_idx]) }
-	unsafe {
-		*(&u32(edge_cursor)) = start
-		*(&u32(edge_end)) = start + u32(grant)
-	}
+	return start, start + u32(grant)
 }
 
 @[noinline]
-fn (mut env ProgramEnv) refill_worker_decls(need int, decl_c_idx &u32, decl_data &&SymbolDecl, decl_len &int, decl_cap &int) {
-	new_cap := if need > 65536 { need } else { 65536 }
+fn (mut env ProgramEnv) refill_worker_decls(need int, prev_c_idx u32, prev_data &SymbolDecl, prev_len int) (u32, &SymbolDecl, int) {
+	base_cap := if isnil(prev_data) { 16384 } else { 65536 }
+	new_cap := if need > base_cap { need } else { base_cap }
 	new_data := unsafe { &SymbolDecl(mem.alloc_noscan_raw(uint(new_cap) * uint(sizeof(SymbolDecl)))) }
 	env.decl_arena_mu.lock()
-	unsafe {
-		old_data := *decl_data
-		if !isnil(old_data) && int(*decl_c_idx) < env.decl_arena.chunks.len {
-			env.decl_arena.chunks[*decl_c_idx].len = *decl_len
-		}
+	if !isnil(prev_data) && int(prev_c_idx) < env.decl_arena.chunks.len {
+		env.decl_arena.chunks[prev_c_idx].len = prev_len
 	}
 	env.decl_arena.chunks << SymbolDeclChunk{
 		data: new_data
@@ -900,12 +900,7 @@ fn (mut env ProgramEnv) refill_worker_decls(need int, decl_c_idx &u32, decl_data
 	}
 	new_idx := u32(env.decl_arena.chunks.len - 1)
 	env.decl_arena_mu.unlock()
-	unsafe {
-		*(&u32(decl_c_idx)) = new_idx
-		*(&&SymbolDecl(decl_data)) = new_data
-		*(&int(decl_len)) = 0
-		*(&int(decl_cap)) = new_cap
-	}
+	return new_idx, new_data, new_cap
 }
 
 @[direct_array_access]
@@ -925,7 +920,7 @@ fn populate_edge_map_workers(m &mem.FlatMapU64[GlobalSymbolId], w_outs &MergeWor
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
 	glob_kw_atom := env.intern_atom('global')
@@ -1001,9 +996,10 @@ fn (mut env ProgramEnv) merge_all_files() {
 			if use_parallel && n_workers > 1 {
 				mut ths := []thread{cap: n_workers - 1}
 				for wi in 0 .. n_workers - 1 {
-					ths << spawn env.merge_symbols_worker(merge_order, heavy_len, unsafe { &w_outs[wi] })
+					ths << spawn env.merge_symbols_worker(merge_order, heavy_len, n_workers,
+						unsafe { &w_outs[wi] })
 				}
-				env.merge_symbols_worker(merge_order, heavy_len, unsafe { &w_outs[n_workers - 1] })
+				env.merge_symbols_worker(merge_order, heavy_len, n_workers, unsafe { &w_outs[n_workers - 1] })
 				for th in ths {
 					th.wait()
 				}
@@ -1011,7 +1007,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 					ths.free()
 				}
 			} else {
-				env.merge_symbols_worker(merge_order, heavy_len, unsafe { &w_outs[0] })
+				env.merge_symbols_worker(merge_order, heavy_len, 1, unsafe { &w_outs[0] })
 			}
 			for wi in 0 .. n_workers {
 				wo := unsafe { &w_outs[wi] }
@@ -1680,10 +1676,16 @@ fn emit_parallel_table_edges(bf &binder.BoundFile, tbl &binder.SymbolTableData, 
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_out_ptr &MergeWorkerOutput) {
+fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_workers int, w_out_ptr &MergeWorkerOutput) {
 	mut w_out := unsafe { w_out_ptr }
 	n := env.bound_files.len
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
+	mut kv_init := (env.local_to_global_cap / (if n_workers > 0 { n_workers } else { 1 })) / 16
+	if kv_init < 1024 {
+		kv_init = 1024
+	} else if kv_init > 8192 {
+		kv_init = 8192
+	}
 	mut edge_cur := EdgePageCursor{}
 	mut edge_cursor := u32(0)
 	mut edge_end := u32(0)
@@ -1732,8 +1734,9 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_
 					mut d_start := u32(0)
 					if _likely_(d_len == 1) {
 						if _unlikely_(isnil(decl_data) || decl_len >= decl_cap) {
-							env.refill_worker_decls(1, &decl_c_idx, &decl_data, &decl_len,
-								&decl_cap)
+							decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(1,
+								decl_c_idx, decl_data, decl_len)
+							decl_len = 0
 						}
 						d_start = (decl_c_idx << 20) | u32(decl_len)
 						unsafe {
@@ -1776,8 +1779,9 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_
 				mut d_start := u32(0)
 				if d_len > 0 {
 					if _unlikely_(isnil(decl_data) || decl_len + int(d_len) > decl_cap) {
-						env.refill_worker_decls(int(d_len), &decl_c_idx, &decl_data,
-							&decl_len, &decl_cap)
+						decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(int(d_len),
+							decl_c_idx, decl_data, decl_len)
+						decl_len = 0
 					}
 					d_start = (decl_c_idx << 20) | u32(decl_len)
 					mut decl_dst := unsafe { decl_data + decl_len }
@@ -1813,8 +1817,8 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_
 							msym := unsafe { bf_avals[moff] }
 							if _likely_(msym != mem.nil_symbol_id && k != mem.empty_atom_id) {
 								if _unlikely_(edge_cursor >= edge_end) {
-									env.refill_worker_edges(1, mut edge_cur, &edge_cursor,
-										&edge_end)
+									edge_cursor, edge_end = env.refill_worker_edges(1,
+										edge_end == 0, mut edge_cur)
 								}
 								eid := edge_cursor
 								edge_cursor++
@@ -1835,13 +1839,13 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_
 							ml := table_entry_count_fast(bf, mtbl)
 							if ml > 0 {
 								if _unlikely_(edge_cursor + u32(ml) > edge_end) {
-									env.refill_worker_edges(ml, mut edge_cur, &edge_cursor,
-										&edge_end)
+									edge_cursor, edge_end = env.refill_worker_edges(ml,
+										edge_end == 0, mut edge_cur)
 								}
 								if _unlikely_(ml > 6
 									&& w_out.mem_len + (ml - 6) > w_out.mem_cap) {
 									grow_edge_kvs(&w_out.mem_kvs, &w_out.mem_cap, w_out.mem_len,
-										ml - 6)
+										ml - 6, kv_init)
 								}
 								gid := GlobalSymbolId(sym_base + u32(s_i))
 								edge_cursor, w_out.mem_len, first_m = emit_parallel_table_edges(bf,
@@ -1861,8 +1865,8 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_
 							esym := unsafe { bf_avals[eoff] }
 							if _likely_(esym != mem.nil_symbol_id && k != mem.empty_atom_id) {
 								if _unlikely_(edge_cursor >= edge_end) {
-									env.refill_worker_edges(1, mut edge_cur, &edge_cursor,
-										&edge_end)
+									edge_cursor, edge_end = env.refill_worker_edges(1,
+										edge_end == 0, mut edge_cur)
 								}
 								eid := edge_cursor
 								edge_cursor++
@@ -1883,13 +1887,13 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, w_
 							el := table_entry_count_fast(bf, etbl)
 							if el > 0 {
 								if _unlikely_(edge_cursor + u32(el) > edge_end) {
-									env.refill_worker_edges(el, mut edge_cur, &edge_cursor,
-										&edge_end)
+									edge_cursor, edge_end = env.refill_worker_edges(el,
+										edge_end == 0, mut edge_cur)
 								}
 								if _unlikely_(el > 6
 									&& w_out.exp_len + (el - 6) > w_out.exp_cap) {
 									grow_edge_kvs(&w_out.exp_kvs, &w_out.exp_cap, w_out.exp_len,
-										el - 6)
+										el - 6, kv_init)
 								}
 								gid := GlobalSymbolId(sym_base + u32(s_i))
 								edge_cursor, w_out.exp_len, first_e = emit_parallel_table_edges(bf,
@@ -2858,7 +2862,8 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid() {
 			last_src_sf = env.source_file(src_fid)
 			last_src_sf
 		}
-		if !isnil(sf) && nid != mem.nil_node_id {
+		if !isnil(sf) && !sf.tree_freed && !isnil(sf.tree.pool.words.data) && nid != mem.nil_node_id
+			&& int(nid) < sf.tree.pool.words.len {
 			raw_spec := if sf.kind(nid) == .string_literal {
 				sf.tree.literal_text(nid)
 			} else {
@@ -2897,9 +2902,9 @@ fn (env &ProgramEnv) ensure_resolved_import_specs() {
 			})
 			mut last_src_fid := mem.nil_file_id
 			mut last_src_sf := unsafe { &ast.SourceFileData(nil) }
-			mut spec_cache_h := [256]u64{}
-			mut spec_cache_str := [256]string{}
-			mut spec_cache_atom := [256]mem.AtomId{}
+			mut spec_cache_h := [64]u64{}
+			mut spec_cache_str := [64]string{}
+			mut spec_cache_atom := [64]mem.AtomId{}
 			for pi in 0 .. n {
 				pair := unsafe { mut_env.resolved_import_pairs[pi] }
 				k := pair.key
@@ -2913,7 +2918,8 @@ fn (env &ProgramEnv) ensure_resolved_import_specs() {
 					last_src_sf = mut_env.source_file(src_fid)
 					last_src_sf
 				}
-				if !isnil(sf) && nid != mem.nil_node_id {
+				if !isnil(sf) && !sf.tree_freed && !isnil(sf.tree.pool.words.data)
+					&& nid != mem.nil_node_id && int(nid) < sf.tree.pool.words.len {
 					raw_spec := if sf.kind(nid) == .string_literal {
 						sf.tree.literal_text(nid)
 					} else {
@@ -2927,7 +2933,7 @@ fn (env &ProgramEnv) ensure_resolved_import_specs() {
 							h ^= u64(unsafe { clean.str[ci] })
 							h *= u64(1099511628211)
 						}
-						slot := int(h & 255)
+						slot := int(h & 63)
 						mut satom := mem.empty_atom_id
 						if spec_cache_atom[slot] != mem.empty_atom_id && spec_cache_h[slot] == h
 							&& spec_cache_str[slot] == clean {
@@ -2963,7 +2969,7 @@ pub fn (env &ProgramEnv) resolve_import_node(from_file mem.FileId, node mem.Node
 			return fid
 		}
 		sf := env.source_file(from_file)
-		if !isnil(sf) {
+		if !isnil(sf) && !sf.tree_freed && !isnil(sf.tree.pool.words.data) {
 			if sf.kind(node) != .string_literal {
 				mut ms := sf.tree.get_node_field_row(node, &ast.slot_module_specifier)
 				if ms == mem.nil_node_id {
