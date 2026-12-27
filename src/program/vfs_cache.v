@@ -47,20 +47,22 @@ const vfs_dt_lnk = u8(10)
 struct UnmanagedStrSlot {
 mut:
 	hash u64
-	off  u32
+	ptr  &u8 = unsafe { nil }
 	len  u32
 	val  u8
 }
 
 // UnmanagedStrU8Map is an open-addressed string -> u8 hash table backed by C.calloc
-// so VFS path caches incur zero Boehm GC allocations and zero GC pointer scanning.
+// and non-moving 64 KiB string arena chunks so VFS path caches incur zero text realloc/memcpy
+// and zero GC pointer scanning.
 struct UnmanagedStrU8Map {
 mut:
-	slots      []UnmanagedStrSlot
-	text_arena []u8
-	mask       u32
-	len        int
-	grow       int
+	slots        []UnmanagedStrSlot
+	arena_chunks [][]u8
+	chunk_pos    int
+	mask         u32
+	len          int
+	grow         int
 }
 
 @[ignore_overflow; inline; noalloc]
@@ -88,9 +90,7 @@ fn hash_bytes_64(ptr &u8, n int) u64 {
 }
 
 @[ignore_overflow; inline; noalloc]
-fn hash_joined_bytes_64(dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, name_len int) u64 {
-	name_start := dir_len + (if has_sep { 0 } else { 1 })
-	full_len := name_start + name_len
+fn hash_dir_prefix_64(dir_ptr &u8, dir_len int) (u64, int) {
 	mut h := u64(0xcbf29ce484222325)
 	mut i := 0
 	unsafe {
@@ -101,6 +101,17 @@ fn hash_joined_bytes_64(dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, na
 			h ^= h >> 29
 			i += 8
 		}
+	}
+	return h, i
+}
+
+@[ignore_overflow; inline; noalloc]
+fn hash_joined_bytes_with_prefix_64(prefix_h u64, prefix_i int, dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, name_len int) u64 {
+	name_start := dir_len + (if has_sep { 0 } else { 1 })
+	full_len := name_start + name_len
+	mut h := prefix_h
+	mut i := prefix_i
+	unsafe {
 		if i + 8 <= full_len && i < name_start {
 			mut w := u64(0)
 			for k in 0 .. 8 {
@@ -149,6 +160,13 @@ fn hash_joined_bytes_64(dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, na
 	return h | u64(1)
 }
 
+@[ignore_overflow; inline; noalloc]
+fn hash_joined_bytes_64(dir_ptr &u8, dir_len int, has_sep bool, name_ptr &u8, name_len int) u64 {
+	prefix_h, prefix_i := hash_dir_prefix_64(dir_ptr, dir_len)
+	return hash_joined_bytes_with_prefix_64(prefix_h, prefix_i, dir_ptr, dir_len, has_sep,
+		name_ptr, name_len)
+}
+
 @[direct_array_access]
 fn (mut m UnmanagedStrU8Map) rehash(new_cap int) {
 	mut old := unsafe { m.slots }
@@ -172,6 +190,35 @@ fn (mut m UnmanagedStrU8Map) rehash(new_cap int) {
 }
 
 @[direct_array_access; inline]
+fn (mut m UnmanagedStrU8Map) arena_alloc_bytes(need int) &u8 {
+	if m.arena_chunks.len == 0 || m.chunk_pos + need > m.arena_chunks[m.arena_chunks.len - 1].len {
+		base_sz := if m.arena_chunks.len == 0 {
+			2048
+		} else {
+			prev := m.arena_chunks[m.arena_chunks.len - 1].len
+			if prev < 32768 {
+				prev * 2
+			} else {
+				65536
+			}
+		}
+		cap_sz := if need > base_sz { need } else { base_sz }
+		mut chunk := []u8{}
+		$if !gcboehm ? {
+			chunk = mem.make_unmanaged_array_raw[u8](cap_sz, cap_sz)
+		} $else {
+			chunk = []u8{len: cap_sz}
+		}
+		m.arena_chunks << chunk
+		m.chunk_pos = need
+		return unsafe { &u8(chunk.data) }
+	}
+	off := m.chunk_pos
+	m.chunk_pos = off + need
+	return unsafe { &u8(m.arena_chunks[m.arena_chunks.len - 1].data) + off }
+}
+
+@[direct_array_access; inline]
 fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
 	if m.slots.len == 0 || key.len == 0 {
 		return 0
@@ -184,7 +231,7 @@ fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
 		}
 		if s.hash == h && s.len == u32(key.len) {
 			unsafe {
-				if mem.mem_eq_simd(&m.text_arena[s.off], key.str, key.len) {
+				if mem.mem_eq_simd(s.ptr, key.str, key.len) {
 					return s.val
 				}
 			}
@@ -209,9 +256,6 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 	}
 	if m.slots.len == 0 {
 		m.rehash(64)
-		if m.text_arena.cap < 1024 {
-			mem.grow_unmanaged_array_raw(mut m.text_arena, 1024)
-		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
 	}
@@ -220,25 +264,19 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 	for {
 		s := m.slots[idx]
 		if s.hash == 0 {
-			off := u32(m.text_arena.len)
-			need := m.text_arena.len + key.len
-			if need > m.text_arena.cap {
-				mem.grow_unmanaged_array_raw(mut m.text_arena, need)
-			}
+			dst := m.arena_alloc_bytes(key.len)
 			unsafe {
 				if key.len <= 24 {
-					dst := &m.text_arena[off]
 					for ki in 0 .. key.len {
 						dst[ki] = key[ki]
 					}
 				} else {
-					C.memcpy(&m.text_arena[off], key.str, key.len)
+					C.memcpy(dst, key.str, key.len)
 				}
-				m.text_arena.len = need
 			}
 			m.slots[idx] = UnmanagedStrSlot{
 				hash: h
-				off:  off
+				ptr:  dst
 				len:  u32(key.len)
 				val:  val
 			}
@@ -247,7 +285,7 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 		}
 		if s.hash == h && s.len == u32(key.len) {
 			unsafe {
-				if mem.mem_eq_simd(&m.text_arena[s.off], key.str, key.len) {
+				if mem.mem_eq_simd(s.ptr, key.str, key.len) {
 					m.slots[idx].val = val
 					return
 				}
@@ -257,58 +295,44 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 	}
 }
 
-@[direct_array_access]
-fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, val u8) {
-	if dir == '' || name_len == 0 {
-		return
-	}
-	has_sep := dir[dir.len - 1] == `/`
+@[direct_array_access; inline]
+fn (mut m UnmanagedStrU8Map) set_joined_hashed(dir string, has_sep bool, h u64, name_ptr &u8, name_len int, val u8) {
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
 	if m.slots.len == 0 {
 		m.rehash(64)
-		if m.text_arena.cap < 4096 {
-			mem.grow_unmanaged_array_raw(mut m.text_arena, 4096)
-		}
 	} else if m.len >= m.grow {
 		m.rehash(m.slots.len * 2)
 	}
-	h := hash_joined_bytes_64(dir.str, dir.len, has_sep, name_ptr, name_len)
 	mut idx := u32(h) & m.mask
 	for {
 		s := m.slots[idx]
 		if s.hash == 0 {
-			off := u32(m.text_arena.len)
-			need := m.text_arena.len + full_len
-			if need > m.text_arena.cap {
-				mem.grow_unmanaged_array_raw(mut m.text_arena, need)
-			}
+			dst := m.arena_alloc_bytes(full_len)
 			unsafe {
 				if dir.len <= 24 {
-					dst := &m.text_arena[off]
 					for di in 0 .. dir.len {
 						dst[di] = dir[di]
 					}
 				} else {
-					C.memcpy(&m.text_arena[off], dir.str, dir.len)
+					C.memcpy(dst, dir.str, dir.len)
 				}
-				mut p := int(off) + dir.len
+				mut p := dir.len
 				if !has_sep {
-					m.text_arena[p] = `/`
+					dst[p] = `/`
 					p++
 				}
 				if name_len <= 24 {
-					ndst := &m.text_arena[p]
+					ndst := dst + p
 					for ni in 0 .. name_len {
 						ndst[ni] = name_ptr[ni]
 					}
 				} else {
-					C.memcpy(&m.text_arena[p], name_ptr, name_len)
+					C.memcpy(dst + p, name_ptr, name_len)
 				}
-				m.text_arena.len = need
 			}
 			m.slots[idx] = UnmanagedStrSlot{
 				hash: h
-				off:  off
+				ptr:  dst
 				len:  u32(full_len)
 				val:  val
 			}
@@ -317,12 +341,12 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 		}
 		if s.hash == h && s.len == u32(full_len) {
 			unsafe {
-				base := &m.text_arena[s.off]
-				if C.memcmp(base, dir.str, dir.len) == 0 {
+				base := s.ptr
+				if mem.mem_eq_simd(base, dir.str, dir.len) {
 					sep_ok := if has_sep { true } else { base[dir.len] == `/` }
 					if sep_ok {
 						n_off := dir.len + (if has_sep { 0 } else { 1 })
-						if C.memcmp(base + n_off, name_ptr, name_len) == 0 {
+						if mem.mem_eq_simd(base + n_off, name_ptr, name_len) {
 							m.slots[idx].val = val
 							return
 						}
@@ -334,7 +358,28 @@ fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, 
 	}
 }
 
+@[direct_array_access; inline]
+fn (mut m UnmanagedStrU8Map) set_joined_with_prefix(dir string, has_sep bool, prefix_h u64, prefix_i int, name_ptr &u8, name_len int, val u8) {
+	if dir == '' || name_len == 0 {
+		return
+	}
+	h := hash_joined_bytes_with_prefix_64(prefix_h, prefix_i, dir.str, dir.len, has_sep,
+		name_ptr, name_len)
+	m.set_joined_hashed(dir, has_sep, h, name_ptr, name_len, val)
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedStrU8Map) set_joined(dir string, name_ptr &u8, name_len int, val u8) {
+	if dir == '' || name_len == 0 {
+		return
+	}
+	has_sep := dir[dir.len - 1] == `/`
+	h := hash_joined_bytes_64(dir.str, dir.len, has_sep, name_ptr, name_len)
+	m.set_joined_hashed(dir, has_sep, h, name_ptr, name_len, val)
+}
+
 fn (mut m UnmanagedStrU8Map) reserve_additional(add int, est_entry_len int) {
+	_ = est_entry_len
 	if add <= 0 {
 		return
 	}
@@ -349,19 +394,20 @@ fn (mut m UnmanagedStrU8Map) reserve_additional(add int, est_entry_len int) {
 			m.rehash(cap)
 		}
 	}
-	want_arena := m.text_arena.len + add * est_entry_len
-	if want_arena > m.text_arena.cap {
-		mut arena_cap := if m.text_arena.cap > 4096 { m.text_arena.cap } else { 4096 }
-		for arena_cap < want_arena {
-			arena_cap <<= 1
-		}
-		mem.grow_unmanaged_array_raw(mut m.text_arena, arena_cap)
-	}
 }
 
 fn (mut m UnmanagedStrU8Map) clear() {
 	mem.free_unmanaged_array(mut m.slots)
-	mem.free_unmanaged_array(mut m.text_arena)
+	$if !gcboehm ? {
+		for i in 0 .. m.arena_chunks.len {
+			mem.free_unmanaged_array(mut m.arena_chunks[i])
+		}
+		unsafe {
+			(&array(voidptr(&m.arena_chunks))).free()
+		}
+	}
+	m.arena_chunks = [][]u8{}
+	m.chunk_pos = 0
 	m.mask = 0
 	m.len = 0
 	m.grow = 0
@@ -1044,11 +1090,13 @@ fn (c &ShardedDirCache) probe_os_kind_symlink_target(path string) u8 {
 }
 
 fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) {
-	if nread <= 0 {
+	if nread <= 0 || dir.len == 0 {
 		return
 	}
 	est := (nread / 28) + 2
 	sh.kind_.reserve_additional(est, dir.len + 24)
+	has_sep := dir[dir.len - 1] == `/`
+	prefix_h, prefix_i := hash_dir_prefix_64(dir.str, dir.len)
 	mut bpos := 0
 	for bpos + 19 <= nread {
 		reclen := unsafe { int(u16(buf[bpos + 16]) | (u16(buf[bpos + 17]) << 8)) }
@@ -1074,7 +1122,8 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 				} else {
 					vfs_kind_missing
 				}
-				sh.kind_.set_joined(dir, np, nlen, k)
+				sh.kind_.set_joined_with_prefix(dir, has_sep, prefix_h, prefix_i, np, nlen,
+					k)
 			}
 		}
 		bpos += reclen
@@ -1854,7 +1903,8 @@ fn append_getdents64_accessible_chunk(mut res fs.AccessibleEntries, dir string, 
 		name := unsafe { tos(sptr, nlen) }
 		if dt == vfs_dt_reg {
 			if res.files.len == 0 {
-				res.files = []string{cap: 8}
+				est := if nread > 256 { (nread >> 5) + 4 } else { 8 }
+				res.files = []string{cap: est}
 			}
 			res.files << name
 		} else if dt == vfs_dt_dir {
@@ -2029,22 +2079,24 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 			if add_n > 0 {
 				c.shards[si].kind_.reserve_additional(add_n, norm.len + 24)
 			}
+			has_sep := norm[norm.len - 1] == `/`
+			prefix_h, prefix_i := hash_dir_prefix_64(norm.str, norm.len)
 			for fn_name in res.files {
 				if fn_name.len > 0 {
-					c.shards[si].kind_.set_joined(norm, fn_name.str, fn_name.len,
-						vfs_kind_file)
+					c.shards[si].kind_.set_joined_with_prefix(norm, has_sep, prefix_h,
+						prefix_i, fn_name.str, fn_name.len, vfs_kind_file)
 				}
 			}
 			for dn_name in res.directories {
 				if dn_name.len > 0 {
-					c.shards[si].kind_.set_joined(norm, dn_name.str, dn_name.len,
-						vfs_kind_dir)
+					c.shards[si].kind_.set_joined_with_prefix(norm, has_sep, prefix_h,
+						prefix_i, dn_name.str, dn_name.len, vfs_kind_dir)
 				}
 			}
 			for sn_name in res.symlinks {
 				if sn_name.len > 0 {
-					c.shards[si].kind_.set_joined(norm, sn_name.str, sn_name.len,
-						vfs_kind_symlink)
+					c.shards[si].kind_.set_joined_with_prefix(norm, has_sep, prefix_h,
+						prefix_i, sn_name.str, sn_name.len, vfs_kind_symlink)
 				}
 			}
 			c.shards[si].dirs_scanned.set(norm, 1)

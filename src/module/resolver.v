@@ -2113,9 +2113,6 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 	if eff_kind == .bundler {
 		node_features = get_node_resolution_features(opts_ptr)
 	}
-	if eff_kind != .node10 && eff_kind != .classic {
-		node_conds = get_conditions(opts_ptr, resolution_mode)
-	}
 	effective_kind := eff_kind
 
 	can_nonrel := !trace_enabled && effective_kind != .classic
@@ -2145,6 +2142,9 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 			res_free_unowned(containing_dir, dir_borrowed)
 			return empty_trace_entries
 		}
+	}
+	if eff_kind != .node10 && eff_kind != .classic {
+		node_conds = get_conditions(opts_ptr, resolution_mode)
 	}
 
 	mut traces := unsafe { empty_trace_entries }
@@ -2258,6 +2258,25 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 				args: [module_name]
 			}
 		}
+	}
+
+	if r.typings_location == '' || fs.is_external_module_name_relative(module_name)
+		|| (result.resolved_file_name != '' && (fs.has_ts_file_extension(result.resolved_file_name)
+			|| fs.has_json_file_extension(result.resolved_file_name))) {
+		if can_nonrel {
+			r.set_cached_nonrel_ptr(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+				nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name,
+				&result)
+		}
+		r.set_cached_module_ptr(containing_dir, module_name, resolution_mode, redirect_name,
+			&result)
+		res_free_unowned(containing_dir, dir_borrowed)
+		if is_empty_unresolved_module(&result) {
+			clear_resolved_module_if_dirty(mut out)
+		} else {
+			out = result
+		}
+		return traces
 	}
 
 	final_result := r.try_resolve_from_typings_location(module_name, containing_dir, result,
