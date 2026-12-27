@@ -550,25 +550,28 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 	if atom == mem.empty_atom_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
-	mut ring := unsafe { c.worker_ring() }
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
 		c.sync_cur_nr_fast()
 	}
 	mut skip_local := c.bf.symbols.items.len <= 1 && atom != c.cur_nr.const_atom
-	if !skip_local && !isnil(ring) {
-		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
-			if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
-				ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
-				ring.cur_bf_atom_bloom_ok = false
-				ring.cur_bf_bloom_lookups = 1
+	mut ring := unsafe { &UnionCallRing(nil) }
+	if !skip_local {
+		ring = unsafe { c.worker_ring() }
+		if !isnil(ring) {
+			if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
+				if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
+					ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
+					ring.cur_bf_atom_bloom_ok = false
+					ring.cur_bf_bloom_lookups = 1
+				}
+			} else if ring.cur_bf_atom_bloom_ok {
+				if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+					&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+					skip_local = true
+				}
+			} else if ring.cur_bf_bloom_lookups == 1 {
+				c.init_cur_bf_bloom(mut ring)
 			}
-		} else if ring.cur_bf_atom_bloom_ok {
-			if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
-				&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
-				skip_local = true
-			}
-		} else if ring.cur_bf_bloom_lookups == 1 {
-			c.init_cur_bf_bloom(mut ring)
 		}
 	}
 	local_sym := if skip_local {
@@ -594,7 +597,8 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 			}
 		}
 	}
-	if location != mem.nil_node_id && c.bf_has_mod_decls_cached(ring) {
+	if location != mem.nil_node_id && c.bf.symbols.items.len > 1
+		&& c.bf_has_mod_decls_cached(ring) {
 		mod_res := c.resolve_in_enclosing_modules(location, atom, meaning)
 		if mod_res != nil_global_symbol_id {
 			return mod_res
@@ -10561,14 +10565,27 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 				}
 			}
 			if is_non_alias_iface {
-				a0 := c.store.type_list_at(d0.scalar0)
+				args_ptr := c.store.type_lists.view_ptr(d0.scalar0, d0.scalar1)
+				a0 := if !isnil(args_ptr) {
+					unsafe { args_ptr[0] }
+				} else {
+					c.store.type_list_at(d0.scalar0)
+				}
 				a1 := if d0.scalar1 >= 2 {
-					c.store.type_list_at(d0.scalar0 + 1)
+					if !isnil(args_ptr) {
+						unsafe { args_ptr[1] }
+					} else {
+						c.store.type_list_at(d0.scalar0 + 1)
+					}
 				} else {
 					mem.nil_type_id
 				}
 				a2 := if d0.scalar1 == 3 {
-					c.store.type_list_at(d0.scalar0 + 2)
+					if !isnil(args_ptr) {
+						unsafe { args_ptr[2] }
+					} else {
+						c.store.type_list_at(d0.scalar0 + 2)
+					}
 				} else {
 					mem.nil_type_id
 				}
