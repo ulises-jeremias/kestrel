@@ -969,9 +969,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 		use_parallel := n_files >= 256 && env.local_to_global_cap >= 24_000
 		cpus := effective_fast_cpus()
 		n_workers := if use_parallel {
-			mut target_w := if env.local_to_global_cap >= 200_000 && n_files >= 512 {
+			mut target_w := if env.local_to_global_cap >= 100_000 && n_files >= 384 {
 				8
-			} else if env.local_to_global_cap >= 60_000 && n_files >= 256 {
+			} else if env.local_to_global_cap >= 30_000 && n_files >= 192 {
 				4
 			} else {
 				2
@@ -1690,6 +1690,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 	mut edge_cursor := u32(0)
 	mut edge_end := u32(0)
 	mut decl_c_idx := u32(0)
+	mut decl_base := u32(0)
 	mut decl_data := unsafe { &SymbolDecl(nil) }
 	mut decl_len := 0
 	mut decl_cap := 0
@@ -1711,12 +1712,18 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 			fid := sf.file_id
 			sym_base := env.file_sym_base[f_idx]
 			unsafe {
-				vmemset(&env_syms[sym_base], 0, int(sizeof(CompactGlobalSymbol)))
+				env_syms[sym_base] = CompactGlobalSymbol{}
 			}
 			edge_cur.sym_base = sym_base
 			sym_n := bf.symbols.items.len
 			if sym_n < 2 {
 				continue
+			}
+			if _unlikely_(isnil(decl_data) || decl_len + sym_n > decl_cap) {
+				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(sym_n,
+					decl_c_idx, decl_data, decl_len)
+				decl_len = 0
+				decl_base = decl_c_idx << 20
 			}
 			bf_syms := unsafe { &binder.SymbolData(bf.symbols.items.data) }
 			bf_tables := unsafe { &binder.SymbolTableData(bf.symbol_tables.tables.data) }
@@ -1733,12 +1740,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 					&& lsym.exports == binder.nil_symbol_table_id && d_len <= 1) {
 					mut d_start := u32(0)
 					if _likely_(d_len == 1) {
-						if _unlikely_(isnil(decl_data) || decl_len >= decl_cap) {
-							decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(1,
-								decl_c_idx, decl_data, decl_len)
-							decl_len = 0
-						}
-						d_start = (decl_c_idx << 20) | u32(decl_len)
+						d_start = decl_base | u32(decl_len)
 						unsafe {
 							decl_data[decl_len] = SymbolDecl{
 								file_id:   fid
@@ -1778,12 +1780,14 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 				}
 				mut d_start := u32(0)
 				if d_len > 0 {
-					if _unlikely_(isnil(decl_data) || decl_len + int(d_len) > decl_cap) {
-						decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(int(d_len),
+					need_decls := int(d_len) + (sym_n - s_i)
+					if _unlikely_(isnil(decl_data) || decl_len + need_decls > decl_cap) {
+						decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(need_decls,
 							decl_c_idx, decl_data, decl_len)
 						decl_len = 0
+						decl_base = decl_c_idx << 20
 					}
-					d_start = (decl_c_idx << 20) | u32(decl_len)
+					d_start = decl_base | u32(decl_len)
 					mut decl_dst := unsafe { decl_data + decl_len }
 					decl_len += int(d_len)
 					if _likely_(d_len == 1) {

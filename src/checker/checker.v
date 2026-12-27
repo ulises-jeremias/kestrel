@@ -209,6 +209,12 @@ mut:
 	ua      [6]mem.TypeId
 }
 
+struct DisjointPairCacheEntry {
+mut:
+	key u64
+	val u8
+}
+
 struct ConstAliasCacheEntry {
 mut:
 	file_idx  int
@@ -358,9 +364,9 @@ pub mut:
 	flow_node_opaque           []u8
 	flow_reach_opaque          []u8
 	flow_start_jump            []u32
-	rel_scratch_pool           [8]RelationState
+	rel_scratch_pool           [4]RelationState
 	rel_scratch_used           int
-	inf_ctx_pool               [12]InferenceContext
+	inf_ctx_pool               [6]InferenceContext
 	inf_ctx_used               int
 	rel_write_count            u64
 	ts2589_nil_count           int
@@ -382,8 +388,9 @@ pub mut:
 	fn_prop_atoms              [7]mem.AtomId
 	flow_disc_atoms_init       bool
 	flow_disc_atoms            [6]mem.AtomId
-	disc_type_cache            &DiscTypeCacheEntry   = unsafe { nil }
-	const_alias_cache          &ConstAliasCacheEntry = unsafe { nil }
+	disc_type_cache            &DiscTypeCacheEntry     = unsafe { nil }
+	disjoint_pair_cache        &DisjointPairCacheEntry = unsafe { nil }
+	const_alias_cache          &ConstAliasCacheEntry   = unsafe { nil }
 	object_prop_cache          mem.SwissMapU64[u32]
 	expanded_alias_cache       mem.FlatMapU64[mem.TypeId]
 	base_rel_miss_cache        mem.FlatMapU64[u8]
@@ -830,6 +837,10 @@ pub fn (mut c Checker) free() {
 		if !isnil(c.disc_type_cache) {
 			mem.free_noscan(c.disc_type_cache)
 			c.disc_type_cache = unsafe { nil }
+		}
+		if !isnil(c.disjoint_pair_cache) {
+			mem.free_noscan(c.disjoint_pair_cache)
+			c.disjoint_pair_cache = unsafe { nil }
 		}
 		if !isnil(c.const_alias_cache) {
 			mem.free_noscan(c.const_alias_cache)
