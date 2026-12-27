@@ -576,7 +576,7 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
 	raw_nodes := if sf.node_count > 0 { sf.node_count } else { 0 }
 	est_syms := if sf.is_declaration_file {
-		c := (raw_nodes >> 2) + 4
+		c := (raw_nodes >> 3) + (raw_nodes >> 5) + 4
 		if c > 8 { c } else { 8 }
 	} else {
 		c := (raw_nodes >> 3) + (raw_nodes >> 4) + 4
@@ -954,6 +954,13 @@ fn (mut b Binder) ensure_computed_atom() mem.AtomId {
 }
 
 @[noinline]
+fn (mut b Binder) declare_missing_symbol_ex(parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, val_decl mem.NodeId) mem.SymbolId {
+	symbol := b.bound.symbols.alloc_decl(includes, b.cached.missing, node, parent, val_decl)
+	b.bound.set_symbol_nonzero(node, symbol)
+	return symbol
+}
+
+@[noinline]
 fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
 	k := b.sf.kind(node)
 	is_default_export := parent != mem.nil_symbol_id
@@ -974,11 +981,8 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 	}
 
 	val_decl := if (includes & sym_value) != 0 { node } else { mem.nil_node_id }
-	missing_atom := b.cached.missing
-	if _unlikely_(name_atom == missing_atom || name_atom == mem.empty_atom_id) {
-		symbol := b.bound.symbols.alloc_decl(includes, missing_atom, node, parent, val_decl)
-		b.bound.set_symbol_nonzero(node, symbol)
-		return symbol
+	if _unlikely_(name_atom == b.cached.missing || name_atom == mem.empty_atom_id) {
+		return b.declare_missing_symbol_ex(parent, node, includes, val_decl)
 	}
 
 	init_flags := includes | (if is_replaceable_by_method {

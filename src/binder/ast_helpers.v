@@ -4,7 +4,6 @@ import ast
 import fs
 import mem
 import scanner
-import sync
 
 const released_text_fs = fs.OsFS{
 	case_sensitive: true
@@ -27,7 +26,7 @@ mut:
 
 struct ErrorFileShard {
 mut:
-	mu          sync.Mutex
+	spin_lock   u32
 	clock       u64
 	total_bytes int
 	used        int
@@ -65,10 +64,24 @@ fn err_path_eq(p &u8, s string) bool {
 }
 
 fn (mut cache ErrorFileCache) copy_cached_window(file_name string, expected_len int, start_pos int, want int, mut tc ErrorTextCache) (bool, int) {
+	if tc.win_cap < want + 1 {
+		next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
+		if !isnil(tc.win_buf) {
+			unsafe {
+				mem.free_noscan(tc.win_buf)
+			}
+		}
+		tc.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
+		if isnil(tc.win_buf) {
+			tc.win_cap = 0
+			return false, 0
+		}
+		tc.win_cap = next_cap
+	}
 	h := hash_err_path(file_name)
 	sh_idx := int(h & u32(err_cache_shards - 1))
 	mut sh := unsafe { &cache.shards[sh_idx] }
-	sh.mu.@lock()
+	mem.spin_lock(&sh.spin_lock)
 	limit := sh.used
 	for i in 0 .. limit {
 		mut e := unsafe { &sh.slots[i] }
@@ -76,38 +89,27 @@ fn (mut cache ErrorFileCache) copy_cached_window(file_name string, expected_len 
 			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
 			sh.clock++
 			e.stamp = sh.clock
-			if tc.win_cap < want + 1 {
-				next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
-				if !isnil(tc.win_buf) {
-					unsafe {
-						mem.free_noscan(tc.win_buf)
-					}
-				}
-				tc.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
-				if isnil(tc.win_buf) {
-					tc.win_cap = 0
-					sh.mu.unlock()
-					return false, 0
-				}
-				tc.win_cap = next_cap
-			}
 			unsafe {
 				C.memcpy(tc.win_buf, e.data_ptr + start_pos, want)
 				tc.win_buf[want] = 0
 			}
-			sh.mu.unlock()
+			mem.spin_unlock(&sh.spin_lock)
 			return true, want
 		}
 	}
-	sh.mu.unlock()
+	mem.spin_unlock(&sh.spin_lock)
 	return false, 0
 }
 
 fn (mut cache ErrorFileCache) copy_cached_full_text(file_name string, expected_len int) ?string {
+	buf := unsafe { &u8(mem.alloc_noscan_raw(uint(expected_len + 1))) }
+	if isnil(buf) {
+		return none
+	}
 	h := hash_err_path(file_name)
 	sh_idx := int(h & u32(err_cache_shards - 1))
 	mut sh := unsafe { &cache.shards[sh_idx] }
-	sh.mu.@lock()
+	mem.spin_lock(&sh.spin_lock)
 	limit := sh.used
 	for i in 0 .. limit {
 		mut e := unsafe { &sh.slots[i] }
@@ -115,20 +117,18 @@ fn (mut cache ErrorFileCache) copy_cached_full_text(file_name string, expected_l
 			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
 			sh.clock++
 			e.stamp = sh.clock
-			buf := unsafe { &u8(mem.alloc_noscan_raw(uint(expected_len + 1))) }
-			if isnil(buf) {
-				sh.mu.unlock()
-				return none
-			}
 			unsafe {
 				C.memcpy(buf, e.data_ptr, expected_len)
 				buf[expected_len] = 0
 			}
-			sh.mu.unlock()
+			mem.spin_unlock(&sh.spin_lock)
 			return unsafe { tos(buf, expected_len) }
 		}
 	}
-	sh.mu.unlock()
+	mem.spin_unlock(&sh.spin_lock)
+	unsafe {
+		mem.free_noscan(buf)
+	}
 	return none
 }
 
@@ -155,14 +155,14 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 		pbuf[file_name.len] = 0
 	}
 	mut sh := unsafe { &cache.shards[sh_idx] }
-	sh.mu.@lock()
+	mem.spin_lock(&sh.spin_lock)
 	limit := sh.used
 	// Check if another worker populated the same entry while we read from disk.
 	for i in 0 .. limit {
 		e := unsafe { &sh.slots[i] }
 		if e.path_hash == h && e.data_len == data_len && e.path_len == file_name.len
 			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
-			sh.mu.unlock()
+			mem.spin_unlock(&sh.spin_lock)
 			unsafe {
 				mem.free_noscan(pbuf)
 				mem.free_noscan(data_ptr)
@@ -231,7 +231,7 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 		}
 	}
 	sh.total_bytes += data_len
-	sh.mu.unlock()
+	mem.spin_unlock(&sh.spin_lock)
 }
 
 struct ReleasedTextHolder {
@@ -681,37 +681,62 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 }
 
 @[inline]
-fn node_exact_start_token_len(sf &ast.SourceFileData, n mem.NodeId) int {
-	k := sf.kind(n)
-	if k == .identifier || k == .private_identifier {
-		return sf.tree.identifier_text(n).len
-	}
-	if k == .string_literal || k == .no_substitution_template_literal {
-		return sf.tree.literal_text(n).len + 2
-	}
-	return match k {
-		.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
-		.false_keyword, .super_keyword, .never_keyword { 5 }
-		.any_keyword { 3 }
-		.string_keyword, .number_keyword, .object_keyword, .symbol_keyword, .big_int_keyword { 6 }
-		.boolean_keyword, .unknown_keyword { 7 }
-		.undefined_keyword { 9 }
-		else { 0 }
-	}
-}
-
-@[inline]
-fn node_has_exact_zero_leading_trivia(sf &ast.SourceFileData, start_node mem.NodeId, pos int) bool {
+fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos int) int {
 	mut cur := start_node
 	for _ in 0 .. 8 {
 		if cur == mem.nil_node_id || sf.tree.node_is_missing(cur) || int(sf.pos(cur)) != pos {
-			return false
+			return -1
 		}
-		tok_len := node_exact_start_token_len(sf, cur)
-		if tok_len > 0 {
-			return int(sf.end(cur)) - pos == tok_len
+		cur_k := sf.kind(cur)
+		cur_end := int(sf.end(cur))
+		cur_flags := sf.tree.flags(cur)
+		if cur_k == .identifier || cur_k == .private_identifier {
+			ilen := sf.tree.identifier_text(cur).len
+			if ilen > 0
+				&& (cur_flags & (ast.nf_identifier_has_unicode_escape | ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0
+				&& cur_end - pos >= ilen {
+				return cur_end - ilen
+			}
+			if cur_end - pos == ilen {
+				return pos
+			}
+			return -1
 		}
-		cur = match sf.kind(cur) {
+		if cur_k == .numeric_literal {
+			if cur_end - pos == sf.tree.literal_text(cur).len {
+				return pos
+			}
+			return -1
+		}
+		if cur_k == .string_literal || cur_k == .no_substitution_template_literal {
+			if cur_end - pos == sf.tree.literal_text(cur).len + 2 {
+				return pos
+			}
+			return -1
+		}
+		kw_len := match cur_k {
+			.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
+			.false_keyword, .super_keyword, .never_keyword { 5 }
+			.any_keyword { 3 }
+			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
+			.big_int_keyword {
+				6
+			}
+			.boolean_keyword, .unknown_keyword { 7 }
+			.undefined_keyword { 9 }
+			else { 0 }
+		}
+		if kw_len > 0 {
+			if (cur_flags & (ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0
+				&& cur_end - pos >= kw_len {
+				return cur_end - kw_len
+			}
+			if cur_end - pos == kw_len {
+				return pos
+			}
+			return -1
+		}
+		cur = match cur_k {
 			.property_access_expression, .element_access_expression, .call_expression,
 			.tagged_template_expression, .postfix_unary_expression, .as_expression,
 			.satisfies_expression, .non_null_expression, .expression_statement {
@@ -731,7 +756,7 @@ fn node_has_exact_zero_leading_trivia(sf &ast.SourceFileData, start_node mem.Nod
 			}
 		}
 	}
-	return false
+	return -1
 }
 
 pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, mut cache ErrorTextCache) ast.TextRange {
@@ -834,30 +859,9 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 	ek := sf.kind(error_node)
 	if pos < end && !sf.tree.node_is_missing(error_node) && ek != .jsx_text
 		&& ek != .jsx_text_all_white_spaces {
-		kw_len := match ek {
-			.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
-			.false_keyword, .super_keyword, .never_keyword { 5 }
-			.any_keyword { 3 }
-			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
-			.big_int_keyword {
-				6
-			}
-			.boolean_keyword, .unknown_keyword { 7 }
-			.undefined_keyword { 9 }
-			else { 0 }
-		}
-		if kw_len > 0 && end - pos >= kw_len {
-			pos = end - kw_len
-		} else if (ek == .identifier || ek == .private_identifier)
-			&& end - pos == sf.tree.identifier_text(error_node).len {
-			// Span matches exact token bytes without leading trivia or unicode escapes.
-		} else if ek == .numeric_literal && end - pos == sf.tree.literal_text(error_node).len {
-			// Exact un-padded numeric literal span.
-		} else if (ek == .string_literal || ek == .no_substitution_template_literal)
-			&& end - pos == sf.tree.literal_text(error_node).len + 2 {
-			// Exact un-padded unescaped quoted literal span.
-		} else if node_has_exact_zero_leading_trivia(sf, error_node, pos) {
-			// Leftmost leaf token starts exactly at `pos` with 0 leading trivia or escapes.
+		fast_pos := node_fast_non_trivia_pos(sf, error_node, pos)
+		if fast_pos >= 0 {
+			pos = fast_pos
 		} else {
 			pos = skip_trivia_cached(sf, pos, mut cache)
 		}

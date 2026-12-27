@@ -82,6 +82,16 @@ pub fn atomic_fetch_sub_rlx_i32(p &i32, delta i32) i32 {
 	return C.kestrel_atomic_fetch_sub_rlx_i32(p, delta)
 }
 
+@[inline; noalloc]
+pub fn spin_lock(p &u32) {
+	C.kestrel_spin_lock(p)
+}
+
+@[inline; noalloc]
+pub fn spin_unlock(p &u32) {
+	C.kestrel_spin_unlock(p)
+}
+
 // ============================================================================
 // CancelToken: Lock-free cooperative cancellation token
 // ============================================================================

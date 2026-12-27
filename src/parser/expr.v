@@ -1305,8 +1305,14 @@ fn parse_parameter_cb(mut p Parser) mem.NodeId {
 		p.parse_error_at_current_token(18009) // Private identifiers cannot be used as parameters.
 		atom := p.sc.token_atom()
 		p.identifier_count++
+		has_uni := p.sc.has_unicode_escape()
 		p.next_token()
-		p.finish_node(p.factory.new_identifier(atom, npos, npos, ast.nf_none), npos)
+		init_flags := if _unlikely_(has_uni) {
+			ast.nf_identifier_has_unicode_escape
+		} else {
+			ast.nf_none
+		}
+		p.finish_node(p.factory.new_identifier(atom, npos, npos, init_flags), npos)
 	} else {
 		p.parse_binding_name()
 	}

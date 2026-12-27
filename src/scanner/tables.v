@@ -2706,6 +2706,35 @@ pub fn lookup_keyword_bytes(buf []u8) ast.SyntaxKind {
 	return .identifier
 }
 
+// Bitmask per starting ASCII letter ('a'..'y') of valid keyword lengths (bit len set => possible keyword).
+pub const kw_len_mask_by_first = [
+	u16((1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8)), // a
+	u16((1 << 5) | (1 << 6) | (1 << 7)), // b
+	u16((1 << 4) | (1 << 5) | (1 << 8) | (1 << 11)), // c
+	u16((1 << 2) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8)), // d
+	u16((1 << 4) | (1 << 6) | (1 << 7)), // e
+	u16((1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8)), // f
+	u16((1 << 3) | (1 << 6)), // g
+	u16(0), // h
+	u16((1 << 2) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 10)), // i
+	u16(0), // j
+	u16(1 << 5), // k
+	u16(1 << 3), // l
+	u16(1 << 6), // m
+	u16((1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9)), // n
+	u16((1 << 2) | (1 << 3) | (1 << 6) | (1 << 8)), // o
+	u16((1 << 6) | (1 << 7) | (1 << 9)), // p
+	u16(0), // q
+	u16((1 << 6) | (1 << 7) | (1 << 8)), // r
+	u16((1 << 3) | (1 << 5) | (1 << 6) | (1 << 9)), // s
+	u16((1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)), // t
+	u16((1 << 5) | (1 << 6) | (1 << 7) | (1 << 9)), // u
+	u16((1 << 3) | (1 << 4)), // v
+	u16((1 << 4) | (1 << 5)), // w
+	u16(0), // x
+	u16(1 << 5), // y
+]!
+
 // lookup_keyword_words resolves 2..11-byte TS7 keywords directly from LE-packed (lo, hi) registers.
 @[inline; noalloc]
 pub fn lookup_keyword_words(lo u64, hi u64, len int) ast.SyntaxKind {
