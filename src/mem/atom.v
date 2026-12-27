@@ -463,7 +463,8 @@ fn (mut s AtomShard) ensure_cold() &AtomShardCold {
 fn (mut s AtomShard) ensure_slot_table(base_local u32) &AtomSlotTable {
 	mut c := s.ensure_cold()
 	if isnil(c.slot_tables[0]) {
-		tbl := new_atom_slot_table(64)
+		init_cap := if s.preseeded_count > 0 { 256 } else { 64 }
+		tbl := new_atom_slot_table(init_cap)
 		c.slot_tables[0] = tbl
 		c.slot_gen = 0
 		if c.base_local_idx == 0 {

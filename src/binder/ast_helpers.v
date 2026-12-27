@@ -14,7 +14,7 @@ const released_text_fs = fs.OsFS{
 const err_cache_shards = 16
 const err_cache_slots_per_shard = 64
 const err_cache_max_file_bytes = 1024 * 1024
-const err_cache_shard_max_bytes = 1024 * 1024
+const err_cache_shard_max_bytes = 2 * 1024 * 1024
 
 struct ErrorFileEntry {
 mut:
@@ -38,7 +38,12 @@ mut:
 	shards [16]ErrorFileShard
 }
 
-const g_err_file_cache = &ErrorFileCache{}
+@[noinline]
+fn new_err_file_cache() &ErrorFileCache {
+	return &ErrorFileCache{}
+}
+
+const g_err_file_cache = new_err_file_cache()
 
 @[inline]
 fn hash_err_path(s string) int {
@@ -276,21 +281,15 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 		if fd < 0 {
 			return false, 0
 		}
-		mut st := C.stat{}
-		if unsafe { C.fstat(fd, &st) } != 0 || u64(st.st_size) != u64(expected_text_len) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
-			return false, 0
-		}
 		if expected_text_len <= err_cache_max_file_bytes {
-			fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(expected_text_len + 1))) }
+			want_read := expected_text_len + 1
+			fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
 			if !isnil(fbuf) {
 				mut total := 0
-				for total < expected_text_len {
+				for total <= expected_text_len {
 					nr := int(unsafe {
 						C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
-							voidptr(i64(expected_text_len - total)))
+							voidptr(i64(want_read - total)))
 					})
 					if nr < 0 {
 						if C.errno == C.EINTR {
@@ -303,6 +302,9 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 						break
 					}
 					total += nr
+					if total == expected_text_len && nr == expected_text_len {
+						break
+					}
 				}
 				unsafe {
 					C.syscall(C.SYS_close, voidptr(i64(fd)))
@@ -341,6 +343,13 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 				gcache.insert_file(file_name, fbuf, expected_text_len)
 				return true, want
 			}
+		}
+		mut st := C.stat{}
+		if unsafe { C.fstat(fd, &st) } != 0 || u64(st.st_size) != u64(expected_text_len) {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			return false, 0
 		}
 		if c.win_cap < want + 1 {
 			next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
@@ -476,55 +485,52 @@ fn read_full_file_and_cache(file_name string, exp_len int) ?string {
 					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
 			})
 			if fd >= 0 {
-				mut st := C.stat{}
-				if unsafe { C.fstat(fd, &st) } != 0 || u64(st.st_size) != u64(exp_len) {
+				want_read := exp_len + 1
+				fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
+				if !isnil(fbuf) {
+					mut total := 0
+					for total <= exp_len {
+						nr := int(unsafe {
+							C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
+								voidptr(i64(want_read - total)))
+						})
+						if nr < 0 {
+							if C.errno == C.EINTR {
+								continue
+							}
+							total = -1
+							break
+						}
+						if nr == 0 {
+							break
+						}
+						total += nr
+						if total == exp_len && nr == exp_len {
+							break
+						}
+					}
 					unsafe {
 						C.syscall(C.SYS_close, voidptr(i64(fd)))
 					}
-				} else {
-					fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
-					if !isnil(fbuf) {
-						mut total := 0
-						for total < exp_len {
-							nr := int(unsafe {
-								C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
-									voidptr(i64(exp_len - total)))
-							})
-							if nr < 0 {
-								if C.errno == C.EINTR {
-									continue
-								}
-								total = -1
-								break
-							}
-							if nr == 0 {
-								break
-							}
-							total += nr
-						}
+					if total == exp_len {
 						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
+							fbuf[exp_len] = 0
 						}
-						if total == exp_len {
+						out := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
+						if !isnil(out) {
 							unsafe {
-								fbuf[exp_len] = 0
+								C.memcpy(out, fbuf, exp_len + 1)
 							}
-							out := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
-							if !isnil(out) {
-								unsafe {
-									C.memcpy(out, fbuf, exp_len + 1)
-								}
-								gcache.insert_file(file_name, fbuf, exp_len)
-								return unsafe { tos(out, exp_len) }
-							}
+							gcache.insert_file(file_name, fbuf, exp_len)
+							return unsafe { tos(out, exp_len) }
 						}
-						unsafe {
-							mem.free_noscan(fbuf)
-						}
-					} else {
-						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
-						}
+					}
+					unsafe {
+						mem.free_noscan(fbuf)
+					}
+				} else {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
 					}
 				}
 			}

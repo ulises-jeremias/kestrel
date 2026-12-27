@@ -1606,6 +1606,7 @@ fn (mut p Parser) parse_delimited_list(ctx ParsingContext, parse_elem fn (mut Pa
 	return res
 }
 
+@[noinline]
 fn (mut p Parser) parsing_context_errors(ctx ParsingContext) {
 	match ctx {
 		.source_elements {
@@ -1699,6 +1700,7 @@ fn (mut p Parser) parsing_context_errors(ctx ParsingContext) {
 	}
 }
 
+@[noinline]
 fn (mut p Parser) abort_parsing_list_or_move_to_next_token(ctx ParsingContext) bool {
 	p.parsing_context_errors(ctx)
 	if p.is_in_some_parsing_context() && !p.is_list_element(ctx, true) {
