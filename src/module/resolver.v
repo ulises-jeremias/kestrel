@@ -1707,6 +1707,9 @@ fn pack_resolved_module_fields(val &ResolvedModule, mut extras []ResolvedModuleE
 	mut ex_idx := i32(-1)
 	if val.package_id.name.len > 0 || val.original_path.len > 0 || val.alternate_result.len > 0
 		|| val.resolution_diagnostics.len > 0 || needs_fallback_ext {
+		if extras.cap == 0 {
+			extras = []ResolvedModuleExtra{cap: 16}
+		}
 		ex_idx = i32(extras.len)
 		extras << ResolvedModuleExtra{
 			package_id:             val.package_id
