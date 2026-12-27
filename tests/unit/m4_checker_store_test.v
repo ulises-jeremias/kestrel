@@ -2,6 +2,7 @@ module checker_store_test
 
 import src.checker
 import src.mem
+import src.scanner
 import sync
 
 fn test_w54_inline_tp_var_bits_parity() {
@@ -287,6 +288,94 @@ fn test_w54_concurrent_shared_store() {
 		spawn worker_w54_store_race(mut st, base_atom, u, w, mut wg)
 	}
 	wg.wait()
+
+	st.reclaim_retired()
+	st.free()
+	unsafe {
+		free(st)
+	}
+}
+
+fn worker_w55_lazy_maps_race(mut st checker.TypeStore, base_atom mem.AtomId, wid int, mut wg sync.WaitGroup) {
+	defer {
+		wg.done()
+	}
+	for i in 0 .. 40 {
+		atom := mem.AtomId(u32(base_atom) + u32(i % 8))
+		fs := st.get_string_literal_type_atom(atom, true)
+		assert st.known_tp_var_mask_with_flags(fs, st.flags(fs)) == 5
+		fn_num := st.get_number_literal_type(f64(i % 8), true)
+		assert st.known_tp_var_mask_with_flags(fn_num, st.flags(fn_num)) == 5
+		bi := st.get_big_int_literal_type(scanner.PseudoBigInt{
+			base10_value: '${i % 8}'
+		}, false)
+		assert bi != mem.nil_type_id
+		ix := st.get_index_type_raw(st.string_type, checker.IndexFlags(i % 3))
+		assert ix != mem.nil_type_id
+		ia := st.get_indexed_access_type_raw(st.string_type, st.number_type, checker.acc_expression_position)
+		assert ia != mem.nil_type_id
+		sm := st.get_string_mapping_type_raw(.uppercase, st.string_type)
+		assert sm != mem.nil_type_id
+		sub := st.get_substitution_type_raw(st.string_type, st.any_type)
+		assert sub != mem.nil_type_id
+
+		// Generic signature skips compute_fn_tp_bits_slow cleanly
+		sig_gen := st.alloc_signature_with_pred(checker.SignatureData{
+			kind:              .call
+			type_params_len:   1
+			resolved_ret_type: st.boolean_type
+		}, (i & 1) == 0, checker.TypePredicate{
+			kind:        .this
+			target_type: st.string_type
+		})
+		ft := st.get_or_create_function_type(sig_gen, checker.of_anonymous)
+		assert st.get_tp_var_bits(ft) == 0
+		if (i & 1) == 0 {
+			p := st.sig_predicate(sig_gen)
+			assert p.target_type == st.string_type
+		} else {
+			assert st.sig_predicate(sig_gen).target_type == mem.nil_type_id
+		}
+		_ = wid
+	}
+}
+
+fn test_w55_lazy_cold_maps_generic_fn_and_fspc_spill() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	base_atom := atoms.intern('w55_lit_0')
+	for i in 1 .. 8 {
+		atoms.intern('w55_lit_${i}')
+	}
+	mut st := checker.new_type_store_sized(true, atoms, 100_000)
+
+	// Reclaim & free while lazy maps are still nil (zero crash / zero leak)
+	st.reclaim_retired()
+
+	mut wg := sync.new_waitgroup()
+	wg.add(4)
+	for w in 0 .. 4 {
+		spawn worker_w55_lazy_maps_race(mut st, base_atom, w, mut wg)
+	}
+	wg.wait()
+
+	// Test FastSharedPairCache insert_or_get + spill with k==0-first order
+	mut fc := checker.new_fast_shared_pair_cache(8)
+	for k in u64(2) .. u64(30) {
+		got := fc.insert_or_get(k, u32(k + 500))
+		if v := fc.get(k) {
+			assert v == got
+		}
+	}
+	fc.free()
+	unsafe {
+		free(fc)
+	}
 
 	st.reclaim_retired()
 	st.free()

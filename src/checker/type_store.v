@@ -870,7 +870,7 @@ fn (c &FastSharedPairCache) get_spill(b_idx u64, key u64) ?u32 {
 
 @[inline]
 pub fn (c &FastSharedPairCache) get(key u64) ?u32 {
-	if isnil(c.slots) || key == 0 {
+	if _unlikely_(isnil(c.slots) || key == 0) {
 		return none
 	}
 	b_idx := fast_pair_hash(key) & c.bucket_mask
@@ -901,11 +901,8 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) 
 		k_ptr := unsafe { s_ptr + p }
 		v_ptr := unsafe { s_ptr + 4 + p }
 		k := mem.atomic_load_acq_u64(k_ptr)
-		if k == key {
-			return read_fast_pair_slot(v_ptr)
-		}
 		if k == 0 {
-			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
+			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
 				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
 				return val
 			}
@@ -913,6 +910,8 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) 
 			if k2 == key {
 				return read_fast_pair_slot(v_ptr)
 			}
+		} else if k == key {
+			return read_fast_pair_slot(v_ptr)
 		}
 	}
 	return val
@@ -920,7 +919,7 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(b_idx u64, key u64, val u32) 
 
 @[noinline]
 pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
-	if isnil(c.slots) || key == 0 {
+	if _unlikely_(isnil(c.slots) || key == 0) {
 		return val
 	}
 	b_idx := fast_pair_hash(key) & c.bucket_mask
@@ -929,11 +928,8 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 		k_ptr := unsafe { s_ptr + p }
 		v_ptr := unsafe { s_ptr + 4 + p }
 		k := mem.atomic_load_acq_u64(k_ptr)
-		if k == key {
-			return read_fast_pair_slot(v_ptr)
-		}
 		if k == 0 {
-			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
+			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
 				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
 				return val
 			}
@@ -941,6 +937,8 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 			if k2 == key {
 				return read_fast_pair_slot(v_ptr)
 			}
+		} else if k == key {
+			return read_fast_pair_slot(v_ptr)
 		}
 	}
 	if !c.spill_enabled {
@@ -1589,12 +1587,10 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	if shared {
 		// Note: new_shared_pair_map_with_cap / new_shared_handle_set size EACH of 64 shards,
 		// so pass (target_total >> 6), clamped at minimum shard size.
+		// Cold specialized maps (fresh literals, bigint, index, indexed_access_ex, string_map, substitution, sig_pred)
+		// are lazily initialized on first use so small/medium runs skip ~512 unused shard allocs/memsets.
 		st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(16)
-		st.shared_fresh_str_lit_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(16)
-		st.shared_fresh_num_lit_map = mem.new_shared_pair_map_with_cap(16)
-		st.shared_bigint_lit_map = mem.new_shared_pair_map_with_cap(16)
-		st.shared_index_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_indexed_access = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
 			16
 		} else if is_med {
@@ -1602,9 +1598,6 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			64
 		})
-		st.shared_indexed_access_ex = mem.new_shared_handle_set_with_cap(16)
-		st.shared_string_map = mem.new_shared_pair_map_with_cap(16)
-		st.shared_substitution_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
 			64
 		} else if is_med_lo {
@@ -1625,7 +1618,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.shared_pair_tr_cache = new_fast_shared_pair_cache(if is_small || is_med_lo
 			|| is_med {
-			8192
+			16384
 		} else {
 			65536
 		})
@@ -1768,7 +1761,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if size_hint <= 1_200_000 {
 			1048576
 		} else {
-			262144
+			524288
 		})
 		st.shared_alias_inst_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
 			16
@@ -1794,7 +1787,6 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			32
 		})
-		st.shared_sig_pred_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_sig_mat_map = mem.new_shared_pair_map_with_cap(16)
 		st.shared_resolved_sym_cache = new_fast_shared_pair_cache(if is_small {
 			32768
@@ -3748,11 +3740,39 @@ fn create_str_lit_cb(raw voidptr) u32 {
 	})
 }
 
+@[noinline]
+fn (mut st TypeStore) ensure_shared_pair_map_slot(slot &&mem.SharedPairMap) &mem.SharedPairMap {
+	st.types.mu.lock()
+	mut m := unsafe { *slot }
+	if isnil(m) {
+		m = mem.new_shared_pair_map_with_cap(16)
+		mem.atomic_store_rel_u64(unsafe { &u64(slot) }, u64(m))
+	}
+	st.types.mu.unlock()
+	return m
+}
+
+@[noinline]
+fn (mut st TypeStore) ensure_shared_handle_set_slot(slot &&mem.SharedHandleSet) &mem.SharedHandleSet {
+	st.types.mu.lock()
+	mut m := unsafe { *slot }
+	if isnil(m) {
+		m = mem.new_shared_handle_set_with_cap(16)
+		mem.atomic_store_rel_u64(unsafe { &u64(slot) }, u64(m))
+	}
+	st.types.mu.unlock()
+	return m
+}
+
 pub fn (mut st TypeStore) get_string_literal_type_atom(atom mem.AtomId, fresh bool) mem.TypeId {
 	if st.shared {
 		key := u64(atom)
 		if fresh {
-			if existing := st.shared_fresh_str_lit_map.get(key) {
+			mut f_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_fresh_str_lit_map)))) }
+			if _unlikely_(isnil(f_map)) {
+				f_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_fresh_str_lit_map) })
+			}
+			if existing := f_map.get(key) {
 				return mem.TypeId(existing)
 			}
 			reg := st.get_string_literal_type_atom(atom, false)
@@ -3762,8 +3782,7 @@ pub fn (mut st TypeStore) get_string_literal_type_atom(atom mem.AtomId, fresh bo
 				reg:   reg
 				fresh: true
 			}
-			return mem.TypeId(st.shared_fresh_str_lit_map.reserve_or_get(key, voidptr(&ctx),
-				create_str_lit_cb))
+			return mem.TypeId(f_map.reserve_or_get(key, voidptr(&ctx), create_str_lit_cb))
 		} else {
 			if existing := st.shared_str_lit_map.get(key) {
 				return mem.TypeId(existing)
@@ -3845,7 +3864,11 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 	key := f64_key(nv)
 	if st.shared {
 		if fresh {
-			if existing := st.shared_fresh_num_lit_map.get(key) {
+			mut fn_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_fresh_num_lit_map)))) }
+			if _unlikely_(isnil(fn_map)) {
+				fn_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_fresh_num_lit_map) })
+			}
+			if existing := fn_map.get(key) {
 				return mem.TypeId(existing)
 			}
 			reg := st.get_number_literal_type(nv, false)
@@ -3855,8 +3878,7 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 				reg:   reg
 				fresh: true
 			}
-			return mem.TypeId(st.shared_fresh_num_lit_map.reserve_or_get(key, voidptr(&ctx),
-				create_num_lit_cb))
+			return mem.TypeId(fn_map.reserve_or_get(key, voidptr(&ctx), create_num_lit_cb))
 		}
 		if existing := st.shared_num_lit_map.get(key) {
 			return mem.TypeId(existing)
@@ -3918,7 +3940,11 @@ pub fn (mut st TypeStore) get_big_int_literal_type(val scanner.PseudoBigInt, fre
 	atom := a.intern(s)
 	key := (u64(atom) << 1) | u64(if fresh { 1 } else { 0 })
 	if st.shared {
-		if existing := st.shared_bigint_lit_map.get(key) {
+		mut bi_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_bigint_lit_map)))) }
+		if _unlikely_(isnil(bi_map)) {
+			bi_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_bigint_lit_map) })
+		}
+		if existing := bi_map.get(key) {
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreAtomLitCtx{
@@ -3926,8 +3952,7 @@ pub fn (mut st TypeStore) get_big_int_literal_type(val scanner.PseudoBigInt, fre
 			atom:  atom
 			fresh: fresh
 		}
-		return mem.TypeId(st.shared_bigint_lit_map.reserve_or_get(key, voidptr(&ctx),
-			create_bigint_lit_cb))
+		return mem.TypeId(bi_map.reserve_or_get(key, voidptr(&ctx), create_bigint_lit_cb))
 	}
 	if existing := st.bigint_lit_map.get(key) {
 		return existing
@@ -4125,7 +4150,11 @@ pub fn (mut st TypeStore) alloc_signature_with_pred(sig_in SignatureData, has_pr
 	if has_pred {
 		pid := st.sig_predicates.alloc_one(pred)
 		if st.shared {
-			st.shared_sig_pred_map.insert_or_get(u64(sid), pid)
+			mut sp_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_sig_pred_map)))) }
+			if _unlikely_(isnil(sp_map)) {
+				sp_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_sig_pred_map) })
+			}
+			sp_map.insert_or_get(u64(sid), pid)
 		} else {
 			st.sig_pred_map.set(u64(sid), pid)
 		}
@@ -4143,8 +4172,11 @@ pub fn (st &TypeStore) sig_predicate(id mem.SignatureId) TypePredicate {
 		return TypePredicate{}
 	}
 	if st.shared {
-		if pid := st.shared_sig_pred_map.get(u64(id)) {
-			return *st.sig_predicates.get(pid)
+		sp_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_sig_pred_map)))) }
+		if !isnil(sp_map) {
+			if pid := sp_map.get(u64(id)) {
+				return *st.sig_predicates.get(pid)
+			}
 		}
 	} else {
 		if pid := st.sig_pred_map.get(u64(id)) {
@@ -4355,9 +4387,6 @@ fn create_merged_mapper_cb(raw voidptr) u32 {
 @[direct_array_access; noinline]
 fn (st &TypeStore) compute_fn_tp_bits_slow(sig mem.SignatureId) u8 {
 	s := st.signatures.get_unchecked(u32(sig))
-	if s.type_params_len != 0 || s.is_lazy_shell() || s.has_type_predicate() {
-		return 0
-	}
 	if (st.known_tp_var_mask(s.this_param_type) & 5) != 5
 		|| (st.known_tp_var_mask(s.resolved_ret_type) & 5) != 5 {
 		return 0
@@ -4375,6 +4404,9 @@ fn (st &TypeStore) compute_fn_tp_bits(sig mem.SignatureId) u8 {
 	s := st.signatures.get_unchecked(u32(sig))
 	if (s.sig_bits & sig_bit_no_free_tv) != 0 {
 		return 5
+	}
+	if s.type_params_len != 0 || (s.sig_bits & (sig_bit_lazy_shell | sig_bit_has_predicate)) != 0 {
+		return 0
 	}
 	return st.compute_fn_tp_bits_slow(sig)
 }
@@ -4492,6 +4524,7 @@ fn (mut st TypeStore) get_or_create_fn_type_ex(sig mem.SignatureId, eff_flags Ob
 	return tid
 }
 
+@[inline]
 pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_flags ObjectFlags) mem.TypeId {
 	if _unlikely_(sig == mem.nil_signature_id) {
 		return st.empty_object_type
@@ -4974,7 +5007,7 @@ fn alloc_union_cb(raw voidptr) u32 {
 		}
 	}
 	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
-	tid := ctx.st.types.alloc_one(TypeData{
+	tid := ctx.st.types.alloc_one_shared(TypeData{
 		flags:        tf_union
 		object_flags: obj_flags
 		kind:         .union
@@ -5023,7 +5056,7 @@ fn alloc_intersection_cb(raw voidptr) u32 {
 		}
 	}
 	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
-	tid := ctx.st.types.alloc_one(TypeData{
+	tid := ctx.st.types.alloc_one_shared(TypeData{
 		flags:    tf_intersection
 		kind:     .intersection
 		extra_u8: inline_u8
@@ -5175,7 +5208,7 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 		tp_bits &= ctx.st.known_tp_var_mask_from_data(ctx.m1, d1)
 	}
 	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
-	tid := ctx.st.types.alloc_one(TypeData{
+	tid := ctx.st.types.alloc_one_shared(TypeData{
 		flags:    tf_intersection
 		kind:     .intersection
 		extra_u8: inline_u8
@@ -5408,7 +5441,11 @@ fn create_index_type_cb(raw voidptr) u32 {
 pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFlags) mem.TypeId {
 	key := (u64(ty) << 32) | u64(index_flags)
 	if st.shared {
-		if existing := st.shared_index_map.get(key) {
+		mut ix_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_index_map)))) }
+		if _unlikely_(isnil(ix_map)) {
+			ix_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_index_map) })
+		}
+		if existing := ix_map.get(key) {
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreU32PairCtx{
@@ -5416,8 +5453,7 @@ pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFla
 			a:  u32(ty)
 			b:  u32(index_flags)
 		}
-		return mem.TypeId(st.shared_index_map.reserve_or_get(key, voidptr(&ctx),
-			create_index_type_cb))
+		return mem.TypeId(ix_map.reserve_or_get(key, voidptr(&ctx), create_index_type_cb))
 	}
 	if existing := st.index_map.get(key) {
 		return existing
@@ -5477,14 +5513,18 @@ fn (mut st TypeStore) get_indexed_access_type_ex_raw(obj mem.TypeId, idx mem.Typ
 	h *= u64(0xbf58_476d_1ce4_e5b9)
 	h ^= h >> 31
 	if st.shared {
+		mut ex_set := unsafe { &mem.SharedHandleSet(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_indexed_access_ex)))) }
+		if _unlikely_(isnil(ex_set)) {
+			ex_set = st.ensure_shared_handle_set_slot(unsafe { &&mem.SharedHandleSet(&st.shared_indexed_access_ex) })
+		}
 		mut ctx := StoreIndexedAccessCtx{
 			st:           unsafe { st }
 			obj:          obj
 			idx:          idx
 			access_flags: access_flags
 		}
-		return mem.TypeId(st.shared_indexed_access_ex.find_or_insert_ctx(u32(h ^ (h >> 32)),
-			voidptr(&ctx), eq_indexed_access_ex_cb, create_indexed_access_cb))
+		return mem.TypeId(ex_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_indexed_access_ex_cb, create_indexed_access_cb))
 	}
 	if existing := st.indexed_access_ex_map.get(h) {
 		td := st.types.get_unchecked(u32(existing))
@@ -5583,7 +5623,11 @@ fn create_string_map_cb(raw voidptr) u32 {
 pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, arg mem.TypeId) mem.TypeId {
 	key := (u64(kind) << 32) | u64(arg)
 	if st.shared {
-		if existing := st.shared_string_map.get(key) {
+		mut sm_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_string_map)))) }
+		if _unlikely_(isnil(sm_map)) {
+			sm_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_string_map) })
+		}
+		if existing := sm_map.get(key) {
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreU32PairCtx{
@@ -5591,8 +5635,7 @@ pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, ar
 			a:  u32(kind)
 			b:  u32(arg)
 		}
-		return mem.TypeId(st.shared_string_map.reserve_or_get(key, voidptr(&ctx),
-			create_string_map_cb))
+		return mem.TypeId(sm_map.reserve_or_get(key, voidptr(&ctx), create_string_map_cb))
 	}
 	if existing := st.string_map_cache.get(key) {
 		return existing
@@ -5635,7 +5678,11 @@ fn create_substitution_cb(raw voidptr) u32 {
 pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint mem.TypeId) mem.TypeId {
 	key := (u64(base) << 32) | u64(constraint)
 	if st.shared {
-		if existing := st.shared_substitution_map.get(key) {
+		mut sub_map := unsafe { &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_substitution_map)))) }
+		if _unlikely_(isnil(sub_map)) {
+			sub_map = st.ensure_shared_pair_map_slot(unsafe { &&mem.SharedPairMap(&st.shared_substitution_map) })
+		}
+		if existing := sub_map.get(key) {
 			return mem.TypeId(existing)
 		}
 		mut ctx := StoreU32PairCtx{
@@ -5643,8 +5690,7 @@ pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint 
 			a:  u32(base)
 			b:  u32(constraint)
 		}
-		return mem.TypeId(st.shared_substitution_map.reserve_or_get(key, voidptr(&ctx),
-			create_substitution_cb))
+		return mem.TypeId(sub_map.reserve_or_get(key, voidptr(&ctx), create_substitution_cb))
 	}
 	if existing := st.substitution_map.get(key) {
 		return existing
