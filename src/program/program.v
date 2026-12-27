@@ -1610,7 +1610,7 @@ mut:
 
 fn new_parsed_result_pool(init_len int) ParsedResultPool {
 	req_chunks := (init_len + prog_pool_chunk_mask) >> prog_pool_chunk_shift
-	alloc_chunks := if init_len > 16 && req_chunks < 4 { 4 } else { req_chunks }
+	alloc_chunks := req_chunks
 	cap_chunks := if alloc_chunks < 16 { 16 } else { alloc_chunks * 2 }
 	mut p := ParsedResultPool{
 		chunks: [][]ParsedFileJobResult{cap: cap_chunks}
@@ -2020,24 +2020,28 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	mut slot_ptrs := []&ParsedFileJobResult{len: 32, init: unsafe { &ParsedFileJobResult(nil) }}
 	mut push_refs := []u32{cap: 512}
 	mut lib_push_refs := []u32{cap: 128}
-	mut overflow_jobs := []PendingFileJob{cap: 64}
+	mut overflow_jobs := []PendingFileJob{}
 	mut local_seen := UnmanagedPtrStrU8Set{}
 	local_seen.rehash(if p.init_pool_len > 512 { 1024 } else { 256 })
 	mut worker_nc := scanner.acquire_name_cache(p.atoms)
-	mut klib_scratch := []u8{cap: 65536}
-	mut dyn_remap_buf := mem.make_unmanaged_array_raw[mem.AtomId](512, 0)
+	mut klib_scratch := []u8{}
+	mut dyn_remap_buf := []mem.AtomId{}
 	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(262145)) }
 	defer {
 		local_seen.clear()
 		scanner.release_name_cache(mut worker_nc, p.atoms)
 		unsafe {
-			klib_scratch.free()
+			if klib_scratch.cap > 0 {
+				klib_scratch.free()
+			}
 			if !isnil(read_scratch) {
 				mem.free_noscan(read_scratch)
 			}
 			push_refs.free()
 			lib_push_refs.free()
-			overflow_jobs.free()
+			if overflow_jobs.cap > 0 {
+				overflow_jobs.free()
+			}
 			slot_ptrs.free()
 		}
 		if dyn_remap_buf.cap > 0 {
@@ -2228,7 +2232,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 			for pk in lib_push_refs {
 				bi := int(pk >> 16)
 				rj := int(pk & 0xffff)
-				lj := slot_ptrs[bi].next_refs[rj].job
+				lj := &slot_ptrs[bi].next_refs[rj].job
 				cand_idx := i32(p.parsed_pool.len)
 				if p.seen_pool.insert_if_absent(lj.canon_path, cand_idx) {
 					next_idx := p.parsed_pool.alloc_slot()
@@ -2237,7 +2241,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 					}
 					slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
 					mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
-					next_slot.job = lj
+					next_slot.job = *lj
 					next_slot.job.pool_idx = next_idx
 					is_heavy := lj.lib_base.starts_with('lib.dom')
 						|| lj.lib_base.starts_with('lib.webworker')
@@ -2266,7 +2270,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 		for pk in push_refs {
 			bi := int(pk >> 16)
 			rj := int(pk & 0xffff)
-			nj := slot_ptrs[bi].next_refs[rj].job
+			nj := &slot_ptrs[bi].next_refs[rj].job
 			cand_idx := i32(p.parsed_pool.len)
 			if p.seen_pool.insert_if_absent(nj.canon_path, cand_idx) {
 				next_idx := p.parsed_pool.alloc_slot()
@@ -2275,7 +2279,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				}
 				slot_ptrs[bi].next_refs[rj].dst_pool_idx = next_idx
 				mut next_slot := p.parsed_pool.slot_ptr(int(next_idx))
-				next_slot.job = nj
+				next_slot.job = *nj
 				next_slot.job.pool_idx = next_idx
 				is_heavy := nj.is_lib
 					&& (nj.lib_base.starts_with('lib.dom') || nj.lib_base.starts_with('lib.webworker'))
@@ -2563,8 +2567,8 @@ fn emit_cached_import_res_diag(sf &ast.SourceFileData, spec_node mem.NodeId, opt
 @[noinline]
 fn resolve_and_cache_import_miss(eff_res &tsmod.ModuleResolver, mut local_res WorkerModResCache, opts &tsmod.CompilerOptions, sf &ast.SourceFileData, file_dir string, mod_spec string, imp_mode tsmod.ResolutionMode, res_h u64, case_sensitive bool) int {
 	mut mres := unsafe { eff_res }
-	resolved_m, _ := mres.resolve_module_name(mod_spec, sf.file_name, imp_mode, none)
-	if resolved_m.is_resolved() {
+	mut resolved_m := tsmod.ResolvedModule{}
+	if mres.resolve_module_name_into(mod_spec, sf.file_name, imp_mode, none, mut resolved_m) {
 		t_abs := if needs_path_norm(resolved_m.resolved_file_name) {
 			fs.normalize_path(resolved_m.resolved_file_name)
 		} else {
@@ -3470,6 +3474,12 @@ fn read_os_source_fast_buf_ex(path string, scratch &u8, scratch_cap int, borrow_
 
 @[noinline]
 fn handle_lib_fast_snapshot_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, drop_no_check bool, want_diag_times bool, trace_timings bool, mut res ParsedFileJobResult) bool {
+	if klib_scratch.cap == 0 {
+		klib_scratch = []u8{cap: 65536}
+	}
+	if dyn_remap_buf.cap == 0 {
+		dyn_remap_buf = mem.make_unmanaged_array_raw[mem.AtomId](512, 0)
+	}
 	job := &res.job
 	t0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 	mut lc := unsafe { lib_cache }

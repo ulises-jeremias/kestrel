@@ -592,7 +592,40 @@ fn res_entries_push[T](mut arr []T, item T) {
 	arr << item
 }
 
+@[inline; unsafe]
+fn res_entries_alloc_slot[T](mut arr []T) &T {
+	$if !gcboehm ? {
+		if arr.len >= arr.cap {
+			new_cap := if arr.cap < 16 { 16 } else { arr.cap * 2 }
+			elem_sz := uint(sizeof(T))
+			next := if arr.data == unsafe { nil } {
+				mem.alloc_noscan_raw(uint(new_cap) * elem_sz)
+			} else {
+				unsafe { C.realloc(arr.data, uint(new_cap) * elem_sz) }
+			}
+			if _unlikely_(next == unsafe { nil }) {
+				panic('res_entries_alloc_slot: out of memory')
+			}
+			arr = unsafe {
+				array{
+					data:         next
+					len:          arr.len
+					cap:          new_cap
+					element_size: int(sizeof(T))
+					flags:        .noscan_data
+				}
+			}
+		}
+		idx := arr.len
+		arr.len++
+		return unsafe { &(&T(arr.data))[idx] }
+	}
+	arr << T{}
+	return unsafe { &arr[arr.len - 1] }
+}
+
 struct ModuleCacheItem {
+mut:
 	hash           u64
 	containing_dir string
 	module_name    string
@@ -600,6 +633,7 @@ struct ModuleCacheItem {
 	val            ResolvedModule
 	next           i32 = -1
 	mode           u8
+	is_empty       bool
 }
 
 struct ModuleCacheShard {
@@ -667,6 +701,7 @@ mut:
 }
 
 struct NonRelCacheItem {
+mut:
 	hash          u64
 	chain_sig     u64
 	chain_len     int
@@ -678,6 +713,7 @@ struct NonRelCacheItem {
 	next          i32 = -1
 	mode          u8
 	in_nm         bool
+	is_empty      bool
 }
 
 struct NonRelCacheShard {
@@ -1553,8 +1589,23 @@ fn (mut r ModuleResolver) cached_realpath(path string) string {
 	return v
 }
 
+@[inline]
+fn is_empty_unresolved_module(val &ResolvedModule) bool {
+	return val.resolved_file_name.len == 0 && val.resolution_diagnostics.len == 0
+		&& val.alternate_result.len == 0 && val.original_path.len == 0 && val.extension.len == 0
+		&& !val.resolved_using_ts_extension && !val.resolved_using_extra_ext
+		&& !val.is_external_library_import && val.package_id.name.len == 0
+}
+
+@[inline]
+fn clear_resolved_module_if_dirty(mut out ResolvedModule) {
+	if !is_empty_unresolved_module(&out) {
+		out = ResolvedModule{}
+	}
+}
+
 @[direct_array_access]
-pub fn (mut r ModuleResolver) get_cached_module(containing_dir string, module_name string, mode ResolutionMode, redirect_name string) ?ResolvedModule {
+fn (mut r ModuleResolver) get_cached_module_into(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, mut out ResolvedModule) u8 {
 	m := int(mode)
 	h := hash_module_cache_key(containing_dir, module_name, m, redirect_name)
 	si := int(h & u64(resolver_cache_shards - 1))
@@ -1564,18 +1615,34 @@ pub fn (mut r ModuleResolver) get_cached_module(containing_dir string, module_na
 		item := &r.mod_shards[si].entries[idx_plus1 - 1]
 		if item.hash == h && int(item.mode) == m && item.module_name == module_name
 			&& item.containing_dir == containing_dir && item.redirect_name == redirect_name {
-			res := item.val
+			if item.is_empty {
+				r.mod_shards[si].mu.runlock()
+				clear_resolved_module_if_dirty(mut out)
+				return 1
+			}
+			out = item.val
 			r.mod_shards[si].mu.runlock()
-			return res
+			return 2
 		}
 		idx_plus1 = int(item.next) + 1
 	}
 	r.mod_shards[si].mu.runlock()
+	return 0
+}
+
+@[direct_array_access]
+pub fn (mut r ModuleResolver) get_cached_module(containing_dir string, module_name string, mode ResolutionMode, redirect_name string) ?ResolvedModule {
+	mut out := ResolvedModule{}
+	hit := r.get_cached_module_into(containing_dir, module_name, mode, redirect_name, mut
+		out)
+	if hit != 0 {
+		return out
+	}
 	return none
 }
 
 @[direct_array_access]
-fn (mut r ModuleResolver) set_cached_module(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, val ResolvedModule) {
+fn (mut r ModuleResolver) set_cached_module_ptr(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, val &ResolvedModule) {
 	m := int(mode)
 	h := hash_module_cache_key(containing_dir, module_name, m, redirect_name)
 	si := int(h & u64(resolver_cache_shards - 1))
@@ -1592,17 +1659,32 @@ fn (mut r ModuleResolver) set_cached_module(containing_dir string, module_name s
 		cur = int(item.next) + 1
 	}
 	new_idx := r.mod_shards[si].entries.len
-	res_entries_push(mut r.mod_shards[si].entries, ModuleCacheItem{
-		hash:           h
-		containing_dir: containing_dir.clone()
-		module_name:    module_name.clone()
-		redirect_name:  redirect_name
-		val:            val
-		next:           i32(head_plus1 - 1)
-		mode:           u8(m)
-	})
-	r.mod_shards[si].heads.set(h, new_idx + 1)
-	r.mod_shards[si].mu.unlock()
+	mut sh := &r.mod_shards[si]
+	mut slot := unsafe { res_entries_alloc_slot(mut sh.entries) }
+	slot.hash = h
+	slot.containing_dir = containing_dir.clone()
+	slot.module_name = module_name.clone()
+	slot.redirect_name = redirect_name
+	slot.next = i32(head_plus1 - 1)
+	slot.mode = u8(m)
+	if isnil(val) || is_empty_unresolved_module(val) {
+		unsafe {
+			C.memset(&slot.val, 0, sizeof(ResolvedModule))
+		}
+		slot.is_empty = true
+	} else {
+		unsafe {
+			slot.val = *val
+		}
+		slot.is_empty = false
+	}
+	sh.heads.set(h, new_idx + 1)
+	sh.mu.unlock()
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) set_cached_module(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, val ResolvedModule) {
+	r.set_cached_module_ptr(containing_dir, module_name, mode, redirect_name, &val)
 }
 
 @[direct_array_access; inline]
@@ -1620,7 +1702,7 @@ fn hash_nonrel_cache_key(chain_sig u64, chain_len int, scope_dir string, in_nm b
 }
 
 @[direct_array_access]
-fn (mut r ModuleResolver) get_cached_nonrel(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string) ?ResolvedModule {
+fn (mut r ModuleResolver) get_cached_nonrel_into(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, mut out ResolvedModule) u8 {
 	h := hash_nonrel_cache_key(chain_sig, chain_len, scope_dir, in_nm, module_name, mode,
 		redirect_name)
 	si := int(h & u64(resolver_cache_shards - 1))
@@ -1632,18 +1714,23 @@ fn (mut r ModuleResolver) get_cached_nonrel(chain_sig u64, chain_len int, top_nm
 			&& item.in_nm == in_nm && int(item.mode) == mode && item.module_name == module_name
 			&& item.top_nm == top_nm && item.scope_dir == scope_dir
 			&& item.redirect_name == redirect_name {
-			res := item.val
+			if item.is_empty {
+				r.nonrel_shards[si].mu.runlock()
+				clear_resolved_module_if_dirty(mut out)
+				return 1
+			}
+			out = item.val
 			r.nonrel_shards[si].mu.runlock()
-			return res
+			return 2
 		}
 		cur = int(item.next) + 1
 	}
 	r.nonrel_shards[si].mu.runlock()
-	return none
+	return 0
 }
 
 @[direct_array_access]
-fn (mut r ModuleResolver) set_cached_nonrel(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, val ResolvedModule) {
+fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, val &ResolvedModule) {
 	h := hash_nonrel_cache_key(chain_sig, chain_len, scope_dir, in_nm, module_name, mode,
 		redirect_name)
 	si := int(h & u64(resolver_cache_shards - 1))
@@ -1662,21 +1749,48 @@ fn (mut r ModuleResolver) set_cached_nonrel(chain_sig u64, chain_len int, top_nm
 		cur = int(item.next) + 1
 	}
 	new_idx := r.nonrel_shards[si].entries.len
-	res_entries_push(mut r.nonrel_shards[si].entries, NonRelCacheItem{
-		hash:          h
-		chain_sig:     chain_sig
-		chain_len:     chain_len
-		top_nm:        top_nm
-		scope_dir:     scope_dir
-		module_name:   module_name.clone()
-		redirect_name: redirect_name
-		val:           val
-		next:          i32(head_plus1 - 1)
-		mode:          u8(mode)
-		in_nm:         in_nm
-	})
-	r.nonrel_shards[si].heads.set(h, new_idx + 1)
-	r.nonrel_shards[si].mu.unlock()
+	mut sh := &r.nonrel_shards[si]
+	mut slot := unsafe { res_entries_alloc_slot(mut sh.entries) }
+	slot.hash = h
+	slot.chain_sig = chain_sig
+	slot.chain_len = chain_len
+	slot.top_nm = top_nm
+	slot.scope_dir = scope_dir
+	slot.module_name = module_name.clone()
+	slot.redirect_name = redirect_name
+	slot.next = i32(head_plus1 - 1)
+	slot.mode = u8(mode)
+	slot.in_nm = in_nm
+	if isnil(val) || is_empty_unresolved_module(val) {
+		unsafe {
+			C.memset(&slot.val, 0, sizeof(ResolvedModule))
+		}
+		slot.is_empty = true
+	} else {
+		unsafe {
+			slot.val = *val
+		}
+		slot.is_empty = false
+	}
+	sh.heads.set(h, new_idx + 1)
+	sh.mu.unlock()
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) get_cached_nonrel(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string) ?ResolvedModule {
+	mut out := ResolvedModule{}
+	hit := r.get_cached_nonrel_into(chain_sig, chain_len, top_nm, scope_dir, in_nm, module_name,
+		mode, redirect_name, mut out)
+	if hit != 0 {
+		return out
+	}
+	return none
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) set_cached_nonrel(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, val ResolvedModule) {
+	r.set_cached_nonrel_ptr(chain_sig, chain_len, top_nm, scope_dir, in_nm, module_name,
+		mode, redirect_name, &val)
 }
 
 pub fn (mut r ModuleResolver) get_parsed_patterns_for_paths(opts &CompilerOptions) ParsedPatterns {
@@ -1825,15 +1939,30 @@ fn get_node_resolution_features(options &CompilerOptions) int {
 }
 
 pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing_file string, resolution_mode ResolutionMode, redirect ?ResolvedProjectRef) (ResolvedModule, []TraceEntry) {
+	mut out := ResolvedModule{}
+	traces := r.resolve_module_name_with_traces_into(module_name, containing_file, resolution_mode,
+		redirect, mut out)
+	return out, traces
+}
+
+// resolve_module_name_into resolves a module specifier directly into `out` without returning a value tuple,
+// returning true when resolved (or false when unresolved).
+pub fn (mut r ModuleResolver) resolve_module_name_into(module_name string, containing_file string, resolution_mode ResolutionMode, redirect ?ResolvedProjectRef, mut out ResolvedModule) bool {
+	_ = r.resolve_module_name_with_traces_into(module_name, containing_file, resolution_mode,
+		redirect, mut out)
+	return out.is_resolved()
+}
+
+fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name string, containing_file string, resolution_mode ResolutionMode, redirect ?ResolvedProjectRef, mut out ResolvedModule) []TraceEntry {
 	containing_dir, dir_borrowed := res_dir_view_checked(containing_file)
 	redirect_name := if red := redirect { red.config_name } else { '' }
 	trace_enabled := r.compiler_options.trace_resolution.is_true()
 
 	if !trace_enabled {
-		if cached := r.get_cached_module(containing_dir, module_name, resolution_mode,
-			redirect_name) {
+		if r.get_cached_module_into(containing_dir, module_name, resolution_mode, redirect_name, mut
+			out) != 0 {
 			res_free_unowned(containing_dir, dir_borrowed)
-			return cached, empty_trace_entries
+			return empty_trace_entries
 		}
 	}
 
@@ -1883,12 +2012,14 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 		if nonrel_scope_dir != '' {
 			nonrel_in_nm = allow_js_opt && has_nm_seg
 		}
-		if cached_nr := r.get_cached_nonrel(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
-			nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name) {
-			r.set_cached_module(containing_dir, module_name, resolution_mode, redirect_name,
-				cached_nr)
+		nr_hit := r.get_cached_nonrel_into(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+			nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name, mut
+			out)
+		if nr_hit != 0 {
+			r.set_cached_module_ptr(containing_dir, module_name, resolution_mode, redirect_name,
+				if nr_hit == 1 { unsafe { &ResolvedModule(nil) } } else { &out })
 			res_free_unowned(containing_dir, dir_borrowed)
-			return cached_nr, empty_trace_entries
+			return empty_trace_entries
 		}
 	}
 
@@ -2008,12 +2139,18 @@ pub fn (mut r ModuleResolver) resolve_module_name(module_name string, containing
 	final_result := r.try_resolve_from_typings_location(module_name, containing_dir, result,
 		trace_enabled)
 	if can_nonrel {
-		r.set_cached_nonrel(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm, nonrel_scope_dir,
-			nonrel_in_nm, module_name, int(resolution_mode), redirect_name, final_result)
+		r.set_cached_nonrel_ptr(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm, nonrel_scope_dir,
+			nonrel_in_nm, module_name, int(resolution_mode), redirect_name, &final_result)
 	}
-	r.set_cached_module(containing_dir, module_name, resolution_mode, redirect_name, final_result)
+	r.set_cached_module_ptr(containing_dir, module_name, resolution_mode, redirect_name,
+		&final_result)
 	res_free_unowned(containing_dir, dir_borrowed)
-	return final_result, traces
+	if is_empty_unresolved_module(&final_result) {
+		clear_resolved_module_if_dirty(mut out)
+	} else {
+		out = final_result
+	}
+	return traces
 }
 
 pub fn (mut r ModuleResolver) resolve_config(module_name string, containing_file string) ResolvedModule {
