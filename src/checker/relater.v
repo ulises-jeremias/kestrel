@@ -64,11 +64,14 @@ fn rel_key(source mem.TypeId, target mem.TypeId) u64 {
 
 @[inline]
 pub fn (rc &RelationCache) get_l1_only(source mem.TypeId, target mem.TypeId) Ternary {
-	if !rc.shared || isnil(rc.l1_slots) {
+	k := rel_key(source, target)
+	if !rc.shared {
+		if v := rc.local_map.get(k) {
+			return unsafe { Ternary(v) }
+		}
 		return .unknown
 	}
-	k := rel_key(source, target)
-	if (k >> 62) != 0 || k == 0 {
+	if isnil(rc.l1_slots) || (k >> 62) != 0 || k == 0 {
 		return .unknown
 	}
 	l1_idx := fast_mix64(k) & rc.l1_mask
@@ -632,8 +635,12 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack []mem.TypeId, mut ide
 		}
 		unsafe {
 			id_ptr := &u64(identities.data)
-			for j in old_len .. stack.len {
-				id_ptr[j] = 0
+			if stack.len == old_len + 1 {
+				id_ptr[old_len] = 0
+			} else {
+				for j in old_len .. stack.len {
+					id_ptr[j] = 0
+				}
 			}
 			identities.len = stack.len
 		}
@@ -4847,6 +4854,79 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(sd &TypeData, sm &Res
 	return .true_
 }
 
+@[noinline]
+fn (mut c Checker) relate_structured_fn_apparent_prop_slow(source mem.TypeId, name_atom mem.AtomId, mut fn_rm_loaded &bool, mut fn_rm &&ResolvedMembers) ?PropertyInfo {
+	if !unsafe { *fn_rm_loaded } {
+		unsafe {
+			*fn_rm_loaded = true
+		}
+		fn_ty := c.get_declared_type_of_symbol(c.function_sym_gid)
+		if fn_ty != source && fn_ty != mem.nil_type_id {
+			unsafe {
+				*fn_rm = c.resolve_structured_type_members(fn_ty)
+			}
+		}
+	}
+	cur_fn_rm := unsafe { *fn_rm }
+	if !isnil(cur_fn_rm) {
+		return c.store.find_property_in_members(cur_fn_rm, name_atom)
+	}
+	return none
+}
+
+@[noinline]
+fn (mut c Checker) relate_structured_prop_complex_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, sp PropertyInfo, tp PropertyInfo, s_this_mapper MapperId, t_this_mapper MapperId, exact_opt bool, strict_null bool, is_comp bool, mut state RelationState) Ternary {
+	if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
+		&& !c.check_private_protected_property_compatible(sd, td, sp, tp) {
+		return .false_
+	}
+	if sp.is_optional() && !tp.is_optional() && !is_comp {
+		if state.error_node != mem.nil_node_id && state.error_code == 0 {
+			state.error_code = 2322
+			state.error_src_ty = source
+			state.error_tgt_ty = target
+		}
+		return .false_
+	}
+	mut s_prop_ty := sp.prop_type
+	mut sp_ov := mem.nil_type_id
+	if _unlikely_(state.override_count > 0) {
+		sp_ov = state.get_override_for(source, sp.name_atom)
+		if sp_ov != mem.nil_type_id {
+			s_prop_ty = sp_ov
+		}
+	}
+	if s_this_mapper != nil_mapper_id && (c.store.get_tp_var_bits(s_prop_ty) & 3) != 1 {
+		s_prop_ty = c.instantiate_type(s_prop_ty, s_this_mapper)
+	}
+	mut t_prop_ty := tp.prop_type
+	if t_this_mapper != nil_mapper_id && (c.store.get_tp_var_bits(t_prop_ty) & 3) != 1 {
+		t_prop_ty = c.instantiate_type(t_prop_ty, t_this_mapper)
+	}
+	if sp.is_optional() && strict_null && !exact_opt {
+		s_prop_ty = c.relate_get_optional_type_noinline(s_prop_ty)
+	}
+	if tp.is_optional() && strict_null && !exact_opt
+		&& (sp.is_optional()
+			|| (c.store.flags(s_prop_ty) & (tf_undefined | tf_any | tf_unknown | tf_void | tf_type_variable | tf_union)) != 0
+			|| c.store.kind(s_prop_ty) in [.conditional, .indexed_access]) {
+		t_prop_ty = c.relate_get_optional_type_noinline(t_prop_ty)
+	}
+	r := c.relate_types(s_prop_ty, t_prop_ty, mut state)
+	if r == .false_ {
+		c.report_prop_incompat_err_slow(sd, sp, s_prop_ty, t_prop_ty, mut state)
+		return .false_
+	}
+	if exact_opt && tp.is_optional() && !sp.is_optional() {
+		sp_raw_ty := if sp_ov != mem.nil_type_id { sp_ov } else { sp.prop_type }
+		if (c.store.flags(sp_raw_ty) & tf_undefined) != 0
+			&& !c.type_includes_undefined(tp.prop_type) {
+			return .false_
+		}
+	}
+	return r
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	if _unlikely_(c.is_global_this_type(source)) {
@@ -5049,77 +5129,30 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				}
 			}
 			if !found_sp && has_fn_apparent {
-				if !fn_rm_loaded {
-					fn_rm_loaded = true
-					fn_ty := c.get_declared_type_of_symbol(c.function_sym_gid)
-					if fn_ty != source && fn_ty != mem.nil_type_id {
-						fn_rm = c.resolve_structured_type_members(fn_ty)
-					}
-				}
-				if !isnil(fn_rm) {
-					if fn_hit := c.store.find_property_in_members(fn_rm, tp.name_atom) {
-						sp_buf = fn_hit
-						sp = &sp_buf
-						found_sp = true
-					}
+				if fn_hit := c.relate_structured_fn_apparent_prop_slow(source, tp.name_atom,
+					mut &fn_rm_loaded, mut &fn_rm) {
+					sp_buf = fn_hit
+					sp = &sp_buf
+					found_sp = true
 				}
 			}
 			if found_sp {
 				matched_props++
-				if fast_same_prop_ok && sp.prop_type == tp.prop_type
-					&& (!sp.is_optional() || tp.is_optional() || is_comp)
-					&& !sp.is_private() && !sp.is_protected() && !tp.is_private()
-					&& !tp.is_protected() {
-					continue
-				}
-				if (tp.is_private() || tp.is_protected() || sp.is_private() || sp.is_protected())
-					&& !c.check_private_protected_property_compatible(sd, td, *sp, *tp) {
-					return .false_
-				}
-				if sp.is_optional() && !tp.is_optional() && !is_comp {
-					if state.error_node != mem.nil_node_id && state.error_code == 0 {
-						state.error_code = 2322
-						state.error_src_ty = source
-						state.error_tgt_ty = target
+				if fast_same_prop_ok && !sp.is_optional() && !tp.is_optional() && !sp.is_private()
+					&& !sp.is_protected() && !tp.is_private() && !tp.is_protected() && !exact_opt {
+					if sp.prop_type == tp.prop_type {
+						continue
 					}
-					return .false_
-				}
-				mut s_prop_ty := sp.prop_type
-				mut sp_ov := mem.nil_type_id
-				if _unlikely_(state.override_count > 0) {
-					sp_ov = state.get_override_for(source, sp.name_atom)
-					if sp_ov != mem.nil_type_id {
-						s_prop_ty = sp_ov
-					}
-				}
-				if s_this_mapper != nil_mapper_id
-					&& (c.store.get_tp_var_bits(s_prop_ty) & 3) != 1 {
-					s_prop_ty = c.instantiate_type(s_prop_ty, s_this_mapper)
-				}
-				mut t_prop_ty := tp.prop_type
-				if t_this_mapper != nil_mapper_id
-					&& (c.store.get_tp_var_bits(t_prop_ty) & 3) != 1 {
-					t_prop_ty = c.instantiate_type(t_prop_ty, t_this_mapper)
-				}
-				if sp.is_optional() && strict_null && !exact_opt {
-					s_prop_ty = c.get_optional_type(s_prop_ty, true)
-				}
-				if tp.is_optional() && strict_null && !exact_opt
-					&& (sp.is_optional()
-						|| (c.store.flags(s_prop_ty) & (tf_undefined | tf_any | tf_unknown | tf_void | tf_type_variable | tf_union)) != 0
-						|| c.store.kind(s_prop_ty) in [.conditional, .indexed_access]) {
-					t_prop_ty = c.get_optional_type(t_prop_ty, true)
-				}
-				if c.relate_types(s_prop_ty, t_prop_ty, mut state) == .false_ {
-					c.report_prop_incompat_err_slow(sd, *sp, s_prop_ty, t_prop_ty, mut state)
-					return .false_
-				}
-				if exact_opt && tp.is_optional() && !sp.is_optional() {
-					sp_raw_ty := if sp_ov != mem.nil_type_id { sp_ov } else { sp.prop_type }
-					if (c.store.flags(sp_raw_ty) & tf_undefined) != 0
-						&& !c.type_includes_undefined(tp.prop_type) {
+					if c.relate_types(sp.prop_type, tp.prop_type, mut state) == .false_ {
+						c.report_prop_incompat_err_slow(sd, *sp, sp.prop_type, tp.prop_type,
+							mut state)
 						return .false_
 					}
+					continue
+				}
+				if c.relate_structured_prop_complex_slow(source, target, sd, td, *sp, *tp,
+					s_this_mapper, t_this_mapper, exact_opt, strict_null, is_comp, mut state) == .false_ {
+					return .false_
 				}
 			} else if !tp.is_optional() && !is_comp {
 				if sm.has_string_index {
