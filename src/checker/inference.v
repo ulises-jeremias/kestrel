@@ -51,7 +51,6 @@ pub mut:
 	tp_seen_cycle     bool
 	tp_seen_any_tp    bool
 	unrelated_keys    []u64
-	unrelated_gens    []u32
 	unrelated_gen     u32
 	memo_entries      []InferMemoEntry
 	memo_deltas       []InferMemoDelta
@@ -75,8 +74,8 @@ fn compute_tp_bloom_mask(type_params []mem.TypeId) u64 {
 	return m
 }
 
-const inf_unrelated_cache_size = 256
-const inf_unrelated_cache_mask = u32(255)
+const inf_unrelated_cache_size = 64
+const inf_unrelated_cache_mask = u32(63)
 const inf_memo_cache_size = 256
 const inf_memo_cache_mask = u32(255)
 const inf_memo_min_steps = u32(8)
@@ -245,20 +244,19 @@ fn (ctx &InferenceContext) is_definitely_unrelated(source mem.TypeId, target mem
 	if ctx.unrelated_keys.len == 0 {
 		return false
 	}
-	slot := int(inf_unrelated_slot(source, target))
+	slot2 := int(inf_unrelated_slot(source, target)) << 1
 	key := (u64(source) << 32) | u64(target)
-	return ctx.unrelated_gens[slot] == tag && ctx.unrelated_keys[slot] == key
+	return ctx.unrelated_keys[slot2] == key && u32(ctx.unrelated_keys[slot2 + 1]) == tag
 }
 
 @[direct_array_access]
 fn (mut ctx InferenceContext) mark_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u32) {
 	if ctx.unrelated_keys.len == 0 {
-		ctx.unrelated_keys = []u64{len: inf_unrelated_cache_size}
-		ctx.unrelated_gens = []u32{len: inf_unrelated_cache_size}
+		ctx.unrelated_keys = []u64{len: inf_unrelated_cache_size * 2}
 	}
-	slot := int(inf_unrelated_slot(source, target))
-	ctx.unrelated_keys[slot] = (u64(source) << 32) | u64(target)
-	ctx.unrelated_gens[slot] = tag
+	slot2 := int(inf_unrelated_slot(source, target)) << 1
+	ctx.unrelated_keys[slot2] = (u64(source) << 32) | u64(target)
+	ctx.unrelated_keys[slot2 + 1] = u64(tag)
 }
 
 pub fn (mut ctx InferenceContext) free() {
@@ -268,7 +266,6 @@ pub fn (mut ctx InferenceContext) free() {
 	ctx.tp_seen.free()
 	unsafe {
 		ctx.unrelated_keys.free()
-		ctx.unrelated_gens.free()
 		ctx.memo_entries.free()
 		ctx.memo_deltas.free()
 		for mut inf in ctx.inferences {
@@ -291,20 +288,17 @@ fn (mut cc CallArgCache) free() {
 	}
 }
 
+@[direct_array_access]
 pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &InferenceContext {
-	mut infos := []InferenceInfo{cap: type_params.len}
-	for tp in type_params {
+	mut infos := []InferenceInfo{len: type_params.len}
+	for i, tp in type_params {
 		td := c.store.get(tp)
 		con := c.get_constraint_of_type_parameter(tp)
-		def_ty := td.type1
-		is_const := (td.extra_u8 & 2) != 0
-		infos << InferenceInfo{
-			type_parameter: tp
-			has_constraint: con != mem.nil_type_id
-			constraint:     con
-			default_type:   def_ty
-			is_const:       is_const
-		}
+		infos[i].type_parameter = tp
+		infos[i].has_constraint = con != mem.nil_type_id
+		infos[i].constraint = con
+		infos[i].default_type = td.type1
+		infos[i].is_const = (td.extra_u8 & 2) != 0
 	}
 	return &InferenceContext{
 		inferences:     infos
@@ -486,20 +480,17 @@ fn (mut c Checker) release_inference_context_ptr(mut ctx InferenceContext, poole
 	c.release_inference_context_ptr_slow(mut ctx, pooled)
 }
 
+@[direct_array_access]
 pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) InferenceContext {
-	mut infos := []InferenceInfo{cap: type_params.len}
-	for tp in type_params {
+	mut infos := []InferenceInfo{len: type_params.len}
+	for i, tp in type_params {
 		td := c.store.get(tp)
 		con := c.get_constraint_of_type_parameter(tp)
-		def_ty := td.type1
-		is_const := (td.extra_u8 & 2) != 0
-		infos << InferenceInfo{
-			type_parameter: tp
-			has_constraint: con != mem.nil_type_id
-			constraint:     con
-			default_type:   def_ty
-			is_const:       is_const
-		}
+		infos[i].type_parameter = tp
+		infos[i].has_constraint = con != mem.nil_type_id
+		infos[i].constraint = con
+		infos[i].default_type = td.type1
+		infos[i].is_const = (td.extra_u8 & 2) != 0
 	}
 	return InferenceContext{
 		inferences:     infos
@@ -2289,14 +2280,20 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 		return
 	}
-	if td.kind == .type_reference && td.scalar1 >= 1 && td.scalar1 <= 4 {
+	sd := c.store.get(source)
+	if (sd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		&& (td.flags & tf_object) != 0 && td.kind != .mapped
+		&& (td.kind != .type_reference || td.type0 == mem.nil_type_id
+			|| (c.store.get(td.type0).object_flags & of_alias_target) == 0) {
+		return
+	}
+	if td.kind == .type_reference && td.scalar1 >= 1 && td.scalar1 <= 4
+		&& (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
+		&& sd.kind == .type_reference && sd.scalar1 == td.scalar1 {
 		if td.scalar1 == 1 {
 			targ0 := c.store.type_list_at(td.scalar0)
 			if c.store.kind(targ0) == .type_parameter {
-				sd := c.store.get(source)
-				if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
-					&& sd.kind == .type_reference && sd.scalar1 == 1
-					&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
+				if (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
 					&& (td.type0 == mem.nil_type_id
 						|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
 					idx := ctx.find_param_index(targ0)
@@ -2310,10 +2307,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				}
 			}
 		} else {
-			sd := c.store.get(source)
-			if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
-				&& sd.kind == .type_reference && sd.scalar1 == td.scalar1
-				&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
+			if (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
 				&& (td.type0 == mem.nil_type_id
 					|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
 				mut all_simple := true
@@ -2365,7 +2359,6 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	if !c.infer_types_check_and_mark_visited(mut ctx, vkey, contravariant, write_tag) {
 		return
 	}
-	sd := c.store.get(source)
 	// Hot non-branching fast paths (order-preserving with infer_types_slow):
 	if (td.flags & (tf_union | tf_intersection)) == 0 && (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0 {
 		if td.kind == .type_reference && sd.kind == .type_reference
@@ -3675,6 +3668,31 @@ fn (mut c Checker) record_infer_base_miss_slow(miss_key u64) {
 }
 
 @[noinline]
+fn (mut c Checker) build_heritage_src_mapper_slow(sd &TypeData) MapperId {
+	src_tps := c.get_type_parameters_of_type(sd.type0)
+	if src_tps.len == 0 {
+		return nil_mapper_id
+	}
+	src_raw_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
+	raw_clipped := if src_raw_args.len > src_tps.len {
+		src_raw_args[..src_tps.len]
+	} else {
+		src_raw_args
+	}
+	src_args := c.pad_type_arguments_with_defaults(src_tps, raw_clipped)
+	mut mapper := nil_mapper_id
+	if src_args.len == src_tps.len {
+		mapper = c.store.create_type_mapper(src_tps, src_args)
+	}
+	if src_args.data != raw_clipped.data {
+		unsafe {
+			src_args.free()
+		}
+	}
+	return mapper
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) bool {
 	if depth >= 6 {
 		return false
@@ -3714,6 +3732,7 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	mut mapper_built := false
 	mut src_mapper := nil_mapper_id
 	mut found := false
+	mut hit_depth_limit := false
 	for d in decls {
 		sf := c.env.source_file(d.file_id)
 		if isnil(sf) {
@@ -3746,24 +3765,7 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 				if (c.store.known_tp_var_mask(bty) & 1) == 0 {
 					if !mapper_built {
 						mapper_built = true
-						src_tps := c.get_type_parameters_of_type(sd.type0)
-						if src_tps.len > 0 {
-							src_raw_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-							raw_clipped := if src_raw_args.len > src_tps.len {
-								src_raw_args[..src_tps.len]
-							} else {
-								src_raw_args
-							}
-							src_args := c.pad_type_arguments_with_defaults(src_tps, raw_clipped)
-							if src_args.len == src_tps.len {
-								src_mapper = c.store.create_type_mapper(src_tps, src_args)
-							}
-							if src_args.data != raw_clipped.data {
-								unsafe {
-									src_args.free()
-								}
-							}
-						}
+						src_mapper = c.build_heritage_src_mapper_slow(sd)
 					}
 					if src_mapper != nil_mapper_id {
 						bty = c.instantiate_type(bty, src_mapper)
@@ -3776,12 +3778,17 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 					return true
 				}
 				if bd.kind == .type_reference {
-					c.restore_file(prev_sf, prev_bf, prev_idx)
-					if c.infer_from_base_types(mut ctx, bty, target, contravariant, depth + 1) {
-						found = true
-						break
+					if depth + 1 >= 6 {
+						hit_depth_limit = true
+					} else {
+						c.restore_file(prev_sf, prev_bf, prev_idx)
+						if c.infer_from_base_types(mut ctx, bty, target, contravariant,
+							depth + 1) {
+							found = true
+							break
+						}
+						c.enter_file(d.file_id)
 					}
-					c.enter_file(d.file_id)
 				}
 			}
 			if found {
@@ -3793,7 +3800,7 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 			return true
 		}
 	}
-	if can_cache {
+	if can_cache && !hit_depth_limit {
 		c.record_infer_base_miss_slow(miss_key)
 	}
 	return false
