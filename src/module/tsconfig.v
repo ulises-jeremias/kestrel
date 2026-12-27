@@ -1230,6 +1230,7 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 	}
 }
 
+@[noinline]
 pub fn read_directory(host fs.VFS, current_dir string, path_in string, extensions []string, excludes []string, includes []string, depth int) []string {
 	path := fs.normalize_path(path_in)
 	cur_dir := fs.normalize_path(current_dir)

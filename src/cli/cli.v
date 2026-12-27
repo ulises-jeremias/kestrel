@@ -518,6 +518,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 	mut last_txt := ''
 	mut last_lm := diag.empty_line_map
 	mut last_txt_owned := false
+	mut last_lm_owned := false
 	flush_limit := if diags.len > 256 { 65536 } else { 32768 }
 	init_cap := if diags.len <= 256 { diags.len * 96 } else { 65536 }
 	mut sb := strings.new_builder(init_cap)
@@ -574,7 +575,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 								last_txt.free()
 							}
 						}
-						if last_file.len > 0 && last_lm.line_starts.cap > 0 {
+						if last_lm_owned && last_lm.line_starts.cap > 0 {
 							unsafe {
 								last_lm.line_starts.free()
 							}
@@ -584,6 +585,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					last_txt = ''
 					last_txt_owned = false
 					last_lm = diag.empty_line_map
+					last_lm_owned = false
 					read_opt := if is_os {
 						program.read_os_file_direct(d.file_name)
 					} else {
@@ -592,10 +594,17 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					if read_txt := read_opt {
 						txt = read_txt
 						last_txt = read_txt
-						last_txt_owned = true
+						last_txt_owned = is_os && read_txt.len > 0
 						if !found_sf || lm.line_starts.len == 0 {
-							lm = diag.new_line_map(txt)
-							last_lm = lm
+							if txt.len > 0 {
+								lm = diag.new_line_map(txt)
+								last_lm = lm
+								last_lm_owned = true
+							} else {
+								lm = diag.empty_line_map
+								last_lm = diag.empty_line_map
+								last_lm_owned = false
+							}
 						}
 					}
 				}
@@ -615,7 +624,7 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 				last_txt.free()
 			}
 		}
-		if last_file.len > 0 && last_lm.line_starts.cap > 0 {
+		if last_lm_owned && last_lm.line_starts.cap > 0 {
 			unsafe {
 				last_lm.line_starts.free()
 			}

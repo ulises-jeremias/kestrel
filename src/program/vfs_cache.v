@@ -1223,6 +1223,19 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 }
 
 @[direct_array_access; inline]
+fn is_package_json_probe(norm string) bool {
+	if norm.len == 12 {
+		return norm == 'package.json'
+	}
+	if norm.len > 13 && norm[norm.len - 13] == `/` {
+		unsafe {
+			return C.memcmp(norm.str + norm.len - 12, c'package.json', 12) == 0
+		}
+	}
+	return false
+}
+
+@[direct_array_access; inline]
 fn is_node_modules_probe(norm string) bool {
 	if norm.len == 12 {
 		return norm == 'node_modules'
@@ -1302,7 +1315,8 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	}
 	self.shards[si].mu.runlock()
 
-	if can_dir_scan && prev == 0 && !(want_dir && is_node_modules_probe(norm)) {
+	if can_dir_scan && prev == 0 && !(want_dir && is_node_modules_probe(norm))
+		&& !(!want_dir && is_package_json_probe(norm)) {
 		handled, res := self.scan_and_lookup_kind(parent, norm, si, parent_h, full_h, want_dir)
 		if handled {
 			return res
