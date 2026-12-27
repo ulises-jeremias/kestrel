@@ -102,24 +102,25 @@ pub fn (mut c ProgramFileCache) free() {
 
 pub struct ProgramOptions {
 pub mut:
-	root_names              []string
-	literal_file_names_len  int = -1
-	options                 tsmod.CompilerOptions
-	fsys                    fs.VFS           = fs.new_os_fs()
-	sharded_fs_cache        &ShardedDirCache = unsafe { nil }
-	current_dir             string
-	lib_dir                 string
-	lib_cache               &LibSnapshotStore = unsafe { nil }
-	file_cache              &ProgramFileCache = unsafe { nil }
-	cancel                  &mem.CancelToken  = unsafe { nil }
-	config_diagnostics      []diag.Diagnostic
-	project_references      []tsmod.ProjectReference
-	config_time_ns          u64
-	build_info_read_time_ns u64
-	changes_compute_time_ns u64
-	ignore_incremental_skip bool
-	explain_files           bool = true
-	drop_slabs_on_no_check  bool
+	root_names                      []string
+	literal_file_names_len          int = -1
+	options                         tsmod.CompilerOptions
+	fsys                            fs.VFS           = fs.new_os_fs()
+	sharded_fs_cache                &ShardedDirCache = unsafe { nil }
+	current_dir                     string
+	lib_dir                         string
+	lib_cache                       &LibSnapshotStore = unsafe { nil }
+	file_cache                      &ProgramFileCache = unsafe { nil }
+	cancel                          &mem.CancelToken  = unsafe { nil }
+	config_diagnostics              []diag.Diagnostic
+	project_references              []tsmod.ProjectReference
+	config_time_ns                  u64
+	build_info_read_time_ns         u64
+	changes_compute_time_ns         u64
+	ignore_incremental_skip         bool
+	explain_files                   bool = true
+	drop_slabs_on_no_check          bool
+	release_non_pretty_no_emit_text bool
 }
 
 // default_lib_cache_dir returns the default XDG or `~/.cache/kestrel/libs` snapshot directory.
@@ -1036,7 +1037,7 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 }
 
 @[noinline]
-fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs fs.VFS, atoms &mem.AtomTable, target_int int, eff_lib_cache &LibSnapshotStore, mut res_mode_cache DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, is_inc bool, explain bool, is_os_fs bool, drop_no_check_slabs bool, timing_mode u8, initial_queue []PendingFileJob, mut seen_pool UnmanagedStrI32Map, mut parsed_pool ParsedResultPool) {
+fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs fs.VFS, atoms &mem.AtomTable, target_int int, eff_lib_cache &LibSnapshotStore, mut res_mode_cache DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, is_inc bool, explain bool, is_os_fs bool, drop_no_check_slabs bool, release_ts_text bool, timing_mode u8, initial_queue []PendingFileJob, mut seen_pool UnmanagedStrI32Map, mut parsed_pool ParsedResultPool) {
 	mut queue := new_pending_job_queue(initial_queue.len + 256)
 	for qi, j in initial_queue {
 		is_heavy := j.is_lib
@@ -1060,7 +1061,8 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 		process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
 			opts.file_cache, prog.resolver, &res_mode_cache, mut local_res, mut worker_nc,
 			mut klib_scratch, mut dyn_remap_buf, read_scratch, 262144, lib_dir, case_sensitive,
-			allow_js, is_inc, explain, is_os_fs, drop_no_check_slabs, timing_mode, prog.cancel, mut r)
+			allow_js, is_inc, explain, is_os_fs, drop_no_check_slabs, release_ts_text,
+			timing_mode, prog.cancel, mut r)
 		if r.ok {
 			for mut rr in r.next_refs {
 				cand_idx := i32(parsed_pool.len)
@@ -1534,15 +1536,18 @@ pub fn create_program(opts ProgramOptions) &Program {
 	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
 		&& prog.options.no_check.is_true()
 		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
+	release_ts_text := opts.release_non_pretty_no_emit_text && !is_inc && isnil(opts.file_cache)
+		&& prog.options.no_emit.is_true() && !prog.options.pretty.is_true()
 	if workers <= 1 || initial_queue.len == 0 {
 		run_single_threaded_bfs_cold(&opts, mut prog, eff_fs, atoms, target_int, eff_lib_cache, mut
 			res_mode_cache, lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs,
-			drop_no_check_slabs, timing_mode, initial_queue, mut seen_pool, mut parsed_pool)
+			drop_no_check_slabs, release_ts_text, timing_mode, initial_queue, mut seen_pool, mut
+			parsed_pool)
 	} else {
 		mut worker_pool := new_program_worker_pool(workers, eff_fs, atoms, &prog.options,
 			target_int, eff_lib_cache, opts.file_cache, prog.resolver, &res_mode_cache,
 			lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs, drop_no_check_slabs,
-			timing_mode, prog.cancel, initial_queue, seen_pool, parsed_pool)
+			release_ts_text, timing_mode, prog.cancel, initial_queue, seen_pool, parsed_pool)
 		worker_pool.run()
 		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 			prog.cancelled = true
@@ -1908,25 +1913,26 @@ fn is_js_require_call_arg(sf &ast.SourceFileData, arg_node mem.NodeId) bool {
 }
 
 struct ProgramWorkerPool {
-	workers        int
-	fsys           fs.VFS
-	atoms          &mem.AtomTable         = unsafe { nil }
-	opts           &tsmod.CompilerOptions = unsafe { nil }
-	target         int
-	lib_cache      &LibSnapshotStore     = unsafe { nil }
-	file_cache     &ProgramFileCache     = unsafe { nil }
-	resolver       &tsmod.ModuleResolver = unsafe { nil }
-	res_mode_cache &DirResModeCache      = unsafe { nil }
-	lib_dir        string
-	case_sensitive bool
-	allow_js       bool
-	compute_hash   bool
-	explain_files  bool
-	is_os_fs       bool
-	drop_no_check  bool
-	timing_mode    u8
-	init_pool_len  int
-	cancel         &mem.CancelToken = unsafe { nil }
+	workers         int
+	fsys            fs.VFS
+	atoms           &mem.AtomTable         = unsafe { nil }
+	opts            &tsmod.CompilerOptions = unsafe { nil }
+	target          int
+	lib_cache       &LibSnapshotStore     = unsafe { nil }
+	file_cache      &ProgramFileCache     = unsafe { nil }
+	resolver        &tsmod.ModuleResolver = unsafe { nil }
+	res_mode_cache  &DirResModeCache      = unsafe { nil }
+	lib_dir         string
+	case_sensitive  bool
+	allow_js        bool
+	compute_hash    bool
+	explain_files   bool
+	is_os_fs        bool
+	drop_no_check   bool
+	release_ts_text bool
+	timing_mode     u8
+	init_pool_len   int
+	cancel          &mem.CancelToken = unsafe { nil }
 mut:
 	work_state       u64
 	queue_mu         sync.Mutex
@@ -1953,7 +1959,7 @@ fn (mut p ProgramWorkerPool) publish_work_state() {
 	stdatomic.store_u64(&p.work_state, val)
 }
 
-fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, timing_mode u8, cancel &mem.CancelToken, initial_queue []PendingFileJob, seen_pool UnmanagedStrI32Map, parsed_pool ParsedResultPool) &ProgramWorkerPool {
+fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, release_ts_text bool, timing_mode u8, cancel &mem.CancelToken, initial_queue []PendingFileJob, seen_pool UnmanagedStrI32Map, parsed_pool ParsedResultPool) &ProgramWorkerPool {
 	mut queue := new_pending_job_queue(initial_queue.len + 1024)
 	// Start heavy lib.dom*/lib.webworker* jobs first in the worker queue so they overlap
 	// with root files cleanly without changing deterministic `initial_queue` DFS order.
@@ -1973,35 +1979,36 @@ fn new_program_worker_pool(workers int, fsys fs.VFS, atoms &mem.AtomTable, opts 
 		}
 	}
 	mut pool := &ProgramWorkerPool{
-		workers:        workers
-		fsys:           fsys
-		atoms:          unsafe { atoms }
-		opts:           unsafe { opts }
-		target:         target
-		lib_cache:      unsafe { lib_cache }
-		file_cache:     unsafe { file_cache }
-		resolver:       unsafe { resolver }
-		res_mode_cache: unsafe { res_mode_cache }
-		lib_dir:        lib_dir
-		case_sensitive: case_sensitive
-		allow_js:       allow_js
-		compute_hash:   compute_hash
-		explain_files:  explain_files
-		is_os_fs:       is_os_fs
-		drop_no_check:  drop_no_check
-		timing_mode:    timing_mode
-		init_pool_len:  parsed_pool.len
-		cancel:         unsafe { cancel }
-		work_state:     u64(queue.len)
-		wake_sem:       sync.new_semaphore()
-		queue:          queue
-		seen_pool:      seen_pool
-		initial_seen:   if workers > 1 && initial_queue.len >= 64 {
+		workers:         workers
+		fsys:            fsys
+		atoms:           unsafe { atoms }
+		opts:            unsafe { opts }
+		target:          target
+		lib_cache:       unsafe { lib_cache }
+		file_cache:      unsafe { file_cache }
+		resolver:        unsafe { resolver }
+		res_mode_cache:  unsafe { res_mode_cache }
+		lib_dir:         lib_dir
+		case_sensitive:  case_sensitive
+		allow_js:        allow_js
+		compute_hash:    compute_hash
+		explain_files:   explain_files
+		is_os_fs:        is_os_fs
+		drop_no_check:   drop_no_check
+		release_ts_text: release_ts_text
+		timing_mode:     timing_mode
+		init_pool_len:   parsed_pool.len
+		cancel:          unsafe { cancel }
+		work_state:      u64(queue.len)
+		wake_sem:        sync.new_semaphore()
+		queue:           queue
+		seen_pool:       seen_pool
+		initial_seen:    if workers > 1 && initial_queue.len >= 64 {
 			seen_pool.clone_unmanaged()
 		} else {
 			UnmanagedStrI32Map{}
 		}
-		parsed_pool:    parsed_pool
+		parsed_pool:     parsed_pool
 	}
 	return pool
 }
@@ -2166,7 +2173,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				p.file_cache, p.resolver, p.res_mode_cache, mut local_res, mut worker_nc,
 				mut klib_scratch, mut dyn_remap_buf, read_scratch, 262144, p.lib_dir,
 				p.case_sensitive, p.allow_js, p.compute_hash, p.explain_files, p.is_os_fs,
-				p.drop_no_check, p.timing_mode, p.cancel, mut r)
+				p.drop_no_check, p.release_ts_text, p.timing_mode, p.cancel, mut r)
 			if r.ok {
 				has_init_seen := p.initial_seen.slots.len > 0
 				if r.next_refs.len < 65536 {
@@ -3676,7 +3683,7 @@ fn has_top_level_module_decl(sf &ast.SourceFileData) bool {
 }
 
 @[noinline]
-fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool, used_fallback bool, drop_no_check bool, borrowed_text bool, compute_hash bool, has_file_cache bool, mut sf_ptr ast.SourceFileData, mut bf_ptr binder.BoundFile, mut res ParsedFileJobResult) {
+fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool, used_fallback bool, drop_no_check bool, release_ts_text bool, borrowed_text bool, compute_hash bool, has_file_cache bool, mut sf_ptr ast.SourceFileData, mut bf_ptr binder.BoundFile, mut res ParsedFileJobResult) {
 	if !has_file_cache && sf_ptr.jsdoc_cache.len > 0 {
 		unsafe {
 			for _, v in sf_ptr.jsdoc_cache {
@@ -3710,10 +3717,11 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 				&& res.missing_refs.len == 0 {
 				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
 			}
-		} else if !is_lib && !opts.pretty.is_true() && sf_ptr.comment_directives.len == 0
-			&& !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
-			&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
-			&& sf_ptr.ambient_module_names.len == 0 && !has_top_level_module_decl(sf_ptr) {
+		} else if release_ts_text && !is_lib && !opts.pretty.is_true()
+			&& sf_ptr.comment_directives.len == 0 && !bf_ptr.has_global_aug
+			&& bf_ptr.module_augmentations.len == 0 && bf_ptr.ambient_modules.len == 0
+			&& sf_ptr.module_augmentations.len == 0 && sf_ptr.ambient_module_names.len == 0
+			&& !has_top_level_module_decl(sf_ptr) {
 			release_text_safely(mut sf_ptr, mut bf_ptr, false, can_free_buf)
 		}
 	}
@@ -3764,7 +3772,7 @@ fn parse_and_bind_source_file_job(job &PendingFileJob, text string, atoms &mem.A
 	}
 }
 
-fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut worker_nc mem.NameCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, read_scratch &u8, read_scratch_cap int, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, timing_mode u8, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
+fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, file_cache &ProgramFileCache, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut worker_nc mem.NameCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, read_scratch &u8, read_scratch_cap int, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, is_os_fs bool, drop_no_check bool, release_ts_text bool, timing_mode u8, cancel &mem.CancelToken, mut res ParsedFileJobResult) {
 	res.implied_format = .commonjs
 	job := &res.job
 	want_diag_times := timing_mode >= 1
@@ -3786,7 +3794,8 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	mut os_status := u8(0)
 	if is_os_fs {
 		can_borrow := !job.is_lib && !compute_hash && isnil(file_cache) && (drop_no_check
-			|| (opts.no_emit.is_true() && !opts.pretty.is_true()))
+			|| release_ts_text || (opts.no_emit.is_true() && !opts.pretty.is_true()
+			&& fs.is_declaration_file_name(job.file_name) && opts.skip_lib_check.is_true()))
 		os_status, text, borrowed_text = read_os_source_fast_buf_ex(job.file_name, read_scratch,
 			read_scratch_cap, can_borrow)
 	}
@@ -3852,8 +3861,8 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	if drop_no_check || _unlikely_((!has_file_cache && sf_ptr.jsdoc_cache.len > 0)
 		|| (!compute_hash && !has_file_cache && opts.no_emit.is_true())) {
 		cleanup_post_job_cold(opts, job.is_lib, is_os_fs, used_fallback, drop_no_check,
-			borrowed_text, compute_hash, has_file_cache, mut sf_ptr, mut bf_ptr, mut
-			res)
+			release_ts_text, borrowed_text, compute_hash, has_file_cache, mut sf_ptr, mut
+			bf_ptr, mut res)
 	}
 }
 

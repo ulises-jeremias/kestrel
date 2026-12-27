@@ -46,8 +46,8 @@ fn test_wave52_borrowed_ts_text_and_module_decl_materialization() {
 	}
 	mut vfs := fs.VFS(sc)
 	mut prog := program.create_program(program.ProgramOptions{
-		root_names:       [plain_p, big_p, ns_p, dir_p]
-		options:          tsmod.CompilerOptions{
+		root_names:                      [plain_p, big_p, ns_p, dir_p]
+		options:                         tsmod.CompilerOptions{
 			target:         .es2022
 			module:         .commonjs
 			no_lib:         .ts_true
@@ -55,9 +55,10 @@ fn test_wave52_borrowed_ts_text_and_module_decl_materialization() {
 			skip_lib_check: .ts_true
 			strict:         .ts_true
 		}
-		fsys:             vfs
-		sharded_fs_cache: sc
-		current_dir:      tmp
+		fsys:                            vfs
+		sharded_fs_cache:                sc
+		current_dir:                     tmp
+		release_non_pretty_no_emit_text: true
 	})
 	defer {
 		prog.free()
@@ -90,6 +91,28 @@ fn test_wave52_borrowed_ts_text_and_module_decl_materialization() {
 	assert diags.len == 1
 	assert diags[0].file_name == plain_p
 	assert diags[0].code == 2322
+
+	// Without release_non_pretty_no_emit_text (default false, e.g. LSP SnapshotManager),
+	// non-lib .ts files keep sf.text intact under no_emit: .ts_true.
+	mut prog_keep := program.create_program(program.ProgramOptions{
+		root_names:       [plain_p]
+		options:          tsmod.CompilerOptions{
+			target:         .es2022
+			module:         .commonjs
+			no_lib:         .ts_true
+			no_emit:        .ts_true
+			skip_lib_check: .ts_true
+			strict:         .ts_true
+		}
+		fsys:             vfs
+		sharded_fs_cache: sc
+		current_dir:      tmp
+	})
+	defer {
+		prog_keep.free()
+	}
+	assert prog_keep.files.len == 1
+	assert prog_keep.files[0].text == plain_src
 }
 
 fn test_wave52_sharded_cache_realpath_stat_and_compact_mod_res_cache() {

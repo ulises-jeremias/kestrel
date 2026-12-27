@@ -262,21 +262,23 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	mut lib_cache := new_cli_lib_cache()
 	lib_cache.keep_in_memory = false
 	mut prog := program.create_program(program.ProgramOptions{
-		root_names:             root_files
-		literal_file_names_len: if config_file_name != '' {
+		root_names:                      root_files
+		literal_file_names_len:          if config_file_name != '' {
 			parsed_cfg.literal_file_names_len
 		} else {
 			-1
 		}
-		options:                effective_opts
-		fsys:                   cached_fs
-		sharded_fs_cache:       sharded_fs
-		current_dir:            cur_dir
-		lib_cache:              lib_cache
-		config_diagnostics:     config_errors
-		config_time_ns:         config_time_ns
-		explain_files:          effective_opts.explain_files.is_true()
-		project_references:     parsed_cfg.project_references
+		options:                         effective_opts
+		fsys:                            cached_fs
+		sharded_fs_cache:                sharded_fs
+		current_dir:                     cur_dir
+		lib_cache:                       lib_cache
+		config_diagnostics:              config_errors
+		config_time_ns:                  config_time_ns
+		explain_files:                   effective_opts.explain_files.is_true()
+		project_references:              parsed_cfg.project_references
+		release_non_pretty_no_emit_text: !effective_opts.pretty.is_true()
+			&& effective_opts.no_emit.is_true()
 	})
 	t_lc0 := time.sys_mono_now()
 	if !effective_opts.list_files_only.is_true() {
