@@ -1228,13 +1228,17 @@ fn (mut p Parser) parse_identifier_with_error(code u32) mem.NodeId {
 		} else if _unlikely_(p.arguments_atom == mem.empty_atom_id) {
 			p.check_arguments_token_slow()
 		}
+		has_uni := p.sc.has_unicode_escape()
 		has_ext := p.sc.has_extended_unicode_escape()
 		p.next_token()
 		end := i32(p.sc.token_full_start())
 		eff_end := if end < pos { pos } else { end }
 		mut flags := p.context_flags & ast.nf_context_flags
-		if _unlikely_(has_ext) {
-			flags |= ast.nf_identifier_has_extended_unicode_escape
+		if _unlikely_(has_uni) {
+			flags |= ast.nf_identifier_has_unicode_escape
+			if has_ext {
+				flags |= ast.nf_identifier_has_extended_unicode_escape
+			}
 		}
 		if _unlikely_(p.has_parse_error) {
 			flags |= ast.nf_this_node_has_error
@@ -1259,10 +1263,14 @@ fn (mut p Parser) parse_identifier_name() mem.NodeId {
 			atom = p.intern_keyword_token_atom()
 		}
 		p.identifier_count++
+		has_uni := p.sc.has_unicode_escape()
 		p.next_token()
 		end := i32(p.sc.token_full_start())
 		eff_end := if end < pos { pos } else { end }
 		mut flags := p.context_flags & ast.nf_context_flags
+		if _unlikely_(has_uni) {
+			flags |= ast.nf_identifier_has_unicode_escape
+		}
 		if _unlikely_(p.has_parse_error) {
 			flags |= ast.nf_this_node_has_error
 			p.has_parse_error = false
@@ -1277,8 +1285,14 @@ fn (mut p Parser) parse_private_identifier() mem.NodeId {
 	if p.token == .private_identifier {
 		atom := p.sc.token_atom()
 		p.identifier_count++
+		has_uni := p.sc.has_unicode_escape()
 		p.next_token()
-		id := p.factory.new_private_identifier(atom, pos, pos, ast.nf_none)
+		init_flags := if _unlikely_(has_uni) {
+			ast.nf_identifier_has_unicode_escape
+		} else {
+			ast.nf_none
+		}
+		id := p.factory.new_private_identifier(atom, pos, pos, init_flags)
 		return p.finish_node(id, pos)
 	}
 	p.parse_error_at_current_token(1003)

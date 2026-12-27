@@ -37,6 +37,7 @@ pub const nf_possibly_contains_deprecated_tag = u32(1) << 26
 pub const nf_unreachable = u32(1) << 27
 pub const nf_reparser_transformed_literal = u32(1) << 28
 pub const nf_optional_question = u32(1) << 29
+pub const nf_identifier_has_unicode_escape = u32(1) << 30
 
 pub const nf_block_scoped = nf_let | nf_const | nf_using
 pub const nf_constant = nf_const | nf_using

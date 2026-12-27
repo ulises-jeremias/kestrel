@@ -1529,11 +1529,12 @@ fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64
 	ptr := unsafe { &u8(s.buf.data) + start }
 	h := mem.hash_short_words_32(lo, hi, len)
 	atom := a.intern_ptr_with_hash(ptr, len, h)
-	first_ch := u8(lo)
-	kind_u16 := if len == 1 || len > 11 || first_ch < `a` || first_ch > `y` {
-		u16(ast.SyntaxKind.identifier)
-	} else {
+	cidx := u32(u8(lo)) - u32(`a`)
+	kind_u16 := if cidx < 25 && len <= 11
+		&& (kw_len_mask_by_first[cidx] & (u16(1) << u32(len))) != 0 {
 		u16(lookup_keyword_words(lo, hi, len))
+	} else {
+		u16(ast.SyntaxKind.identifier)
 	}
 	slot := s.name_cache.short[idx]
 	if slot.atom != mem.empty_atom_id {

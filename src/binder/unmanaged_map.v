@@ -22,23 +22,6 @@ mut:
 
 @[inline]
 fn alloc_zeroed_u32_slots(cap int) &UnmanagedSlotU32 {
-	if cap <= 32 {
-		raw := mem.alloc_noscan_raw(uint(cap) * uint(sizeof(UnmanagedSlotU32)))
-		p := unsafe { &u64(raw) }
-		for i := 0; i < cap; i++ {
-			unsafe {
-				p[i] = 0
-			}
-		}
-		return &UnmanagedSlotU32(raw)
-	}
-	if cap <= 2048 {
-		raw := mem.alloc_noscan_raw(uint(cap) * uint(sizeof(UnmanagedSlotU32)))
-		unsafe {
-			C.memset(raw, 0, uint(cap) * uint(sizeof(UnmanagedSlotU32)))
-		}
-		return &UnmanagedSlotU32(raw)
-	}
 	return mem.alloc_noscan_array[UnmanagedSlotU32](cap)
 }
 
