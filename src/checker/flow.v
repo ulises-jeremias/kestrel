@@ -1525,16 +1525,20 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	if flow_id == mem.nil_flow_id || int(flow_id) >= flow_len || state.depth > 128 {
 		return state.declared_type
 	}
-	mut hops := 0
-	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
-	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
-	list_buf_len := c.bf.flows.list_buf.len
 	can_node_bloom := state.can_node_bloom
 	rlen := c.flow_reach_bloom.len
 	can_bloom_skip := state.can_bloom_skip
 	bbit := state.bloom_bit
 	ro_ptr := unsafe { &u8(c.flow_reach_opaque.data) }
 	rb_ptr := unsafe { &u64(c.flow_reach_bloom.data) }
+	if can_node_bloom && can_bloom_skip && int(flow_id) < rlen
+		&& unsafe { ro_ptr[flow_id] } == 0 && (unsafe { rb_ptr[flow_id] } & bbit) == 0 {
+		return state.initial_type
+	}
+	mut hops := 0
+	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
+	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
+	list_buf_len := c.bf.flows.list_buf.len
 	no_ptr := unsafe { &u8(c.flow_node_opaque.data) }
 	nb_ptr := unsafe { &u64(c.flow_node_bloom.data) }
 	sj_ptr := unsafe { &u32(c.flow_start_jump.data) }
@@ -1598,20 +1602,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			}
 		} else if !has_bloom_slot && (fl & binder.flow_condition) != 0 && !state.is_destructured
 			&& fn_d.antecedent != mem.nil_flow_id && fn_d.node != mem.nil_node_id {
-			if c.sf.kind(fn_d.node) == .identifier {
-				ca := c.sf.tree.identifier_atom(fn_d.node)
-				if ca != mem.empty_atom_id && ca != state.prop_atoms[0]
-					&& (!c.has_flow_alias_bl
-						|| (c.flow_alias_bloom[(u32(ca) >> 6) & 3] & (u64(1) << (u32(ca) & 63))) == 0) {
-					flow_id = fn_d.antecedent
-					continue
-				}
-			} else {
-				cm, c_ok := c.collect_simple_cond_mask(fn_d.node)
-				if c_ok && (cm & state.bloom_bit) == 0 {
-					flow_id = fn_d.antecedent
-					continue
-				}
+			if c.flow_cond_matches_skip(fn_d.node, state.prop_atoms[0], bbit) {
+				flow_id = fn_d.antecedent
+				continue
 			}
 		} else if !has_bloom_slot && (fl & binder.flow_assignment) != 0 && !state.is_destructured
 			&& fn_d.antecedent != mem.nil_flow_id && fn_d.node != mem.nil_node_id {
@@ -1715,6 +1708,18 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		fvp.set(u64(flow_id_in), res)
 	}
 	return res
+}
+
+@[noinline]
+fn (mut c Checker) flow_cond_matches_skip(node mem.NodeId, target_atom mem.AtomId, bbit u64) bool {
+	if c.sf.kind(node) == .identifier {
+		ca := c.sf.tree.identifier_atom(node)
+		return ca != mem.empty_atom_id && ca != target_atom
+			&& (!c.has_flow_alias_bl
+				|| (c.flow_alias_bloom[(u32(ca) >> 6) & 3] & (u64(1) << (u32(ca) & 63))) == 0)
+	}
+	cm, c_ok := c.collect_simple_cond_mask(node)
+	return c_ok && (cm & bbit) == 0
 }
 
 @[noinline]
