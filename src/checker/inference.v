@@ -113,10 +113,8 @@ fn (mut ctx InferenceContext) memo_tag_for(c &Checker, contravariant bool) u32 {
 	return if mix == 0 { u32(1) } else { mix }
 }
 
-@[direct_array_access; inline]
-fn (mut ctx InferenceContext) add_candidate(idx int, cand mem.TypeId, contra bool) {
-	ctx.memo_param_hit = true
-	ctx.has_any_candidate = true
+@[direct_array_access; noinline]
+fn (mut ctx InferenceContext) add_candidate_slow(idx int, cand mem.TypeId, contra bool) {
 	if contra {
 		if ctx.inferences[idx].contra_candidates.len == 0
 			|| !arr_contains_type_id(ctx.inferences[idx].contra_candidates, cand) {
@@ -135,16 +133,60 @@ fn (mut ctx InferenceContext) add_candidate(idx int, cand mem.TypeId, contra boo
 }
 
 @[direct_array_access; inline]
+fn (mut ctx InferenceContext) add_candidate(idx int, cand mem.TypeId, contra bool) {
+	ctx.memo_param_hit = true
+	ctx.has_any_candidate = true
+	if !contra {
+		inf := &ctx.inferences[idx]
+		if inf.candidates.len == 0 && inf.candidates.cap > 0 && inf.candidates.offset == 0 {
+			unsafe {
+				(&mem.TypeId(inf.candidates.data))[0] = cand
+				ctx.inferences[idx].candidates.len = 1
+			}
+			return
+		}
+		if inf.candidates.len == 1 && unsafe { (&mem.TypeId(inf.candidates.data))[0] } == cand {
+			if _unlikely_(ctx.memo_recording) {
+				ctx.memo_ext_hit = true
+			}
+			return
+		}
+	}
+	ctx.add_candidate_slow(idx, cand, contra)
+}
+
+@[direct_array_access; noinline]
+fn (mut ctx InferenceContext) add_fallback_candidate_slow(idx int, cand mem.TypeId) {
+	if ctx.inferences[idx].fallback_candidates.len == 0
+		|| !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, cand) {
+		ctx.inferences[idx].fallback_candidates << cand
+	} else if _unlikely_(ctx.memo_recording) {
+		ctx.memo_ext_hit = true
+	}
+}
+
+@[direct_array_access; inline]
 fn (mut ctx InferenceContext) add_fallback_candidate(idx int, cand mem.TypeId) {
 	ctx.memo_param_hit = true
 	ctx.has_any_candidate = true
 	if idx >= 0 && !ctx.inferences[idx].is_fixed {
-		if ctx.inferences[idx].fallback_candidates.len == 0
-			|| !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, cand) {
-			ctx.inferences[idx].fallback_candidates << cand
-		} else if _unlikely_(ctx.memo_recording) {
-			ctx.memo_ext_hit = true
+		inf := &ctx.inferences[idx]
+		if inf.fallback_candidates.len == 0 && inf.fallback_candidates.cap > 0
+			&& inf.fallback_candidates.offset == 0 {
+			unsafe {
+				(&mem.TypeId(inf.fallback_candidates.data))[0] = cand
+				ctx.inferences[idx].fallback_candidates.len = 1
+			}
+			return
 		}
+		if inf.fallback_candidates.len == 1
+			&& unsafe { (&mem.TypeId(inf.fallback_candidates.data))[0] } == cand {
+			if _unlikely_(ctx.memo_recording) {
+				ctx.memo_ext_hit = true
+			}
+			return
+		}
+		ctx.add_fallback_candidate_slow(idx, cand)
 	}
 }
 
@@ -643,8 +685,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 					return true
 				}
 			} else if (ad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-				atv := c.store.get_tp_var_bits(arg)
-				if (atv & 4) == 0 || (atv & 8) != 0 {
+				if (c.store.known_tp_var_mask_from_data(arg, ad) & 4) == 0 {
 					all_const = false
 				}
 			}
@@ -674,9 +715,19 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			return false
 		}
 	}
+	return c.ctx_has_tp_slow_walk(mut ctx, ty_in, d_in, ty, d0)
+}
+
+@[noinline]
+fn (mut ctx InferenceContext) clear_tp_seen_slow() {
+	ctx.tp_seen.clear()
+}
+
+@[inline]
+fn (mut c Checker) ctx_has_tp_slow_walk(mut ctx InferenceContext, ty_in mem.TypeId, d_in &TypeData, ty mem.TypeId, d0 &TypeData) bool {
 	ctx.tp_seen_small_len = 0
-	if ctx.tp_seen.count() > 0 {
-		ctx.tp_seen.clear()
+	if _unlikely_(ctx.tp_seen.count() > 0) {
+		ctx.clear_tp_seen_slow()
 	}
 	ctx.tp_seen_cycle = false
 	ctx.tp_seen_any_tp = false

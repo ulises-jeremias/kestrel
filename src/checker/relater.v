@@ -606,11 +606,17 @@ fn (c &Checker) recursion_identity_cached(st_ty mem.TypeId) u64 {
 }
 
 @[noinline]
-fn (c &Checker) is_deeply_nested_match_slow(st_ty mem.TypeId, sid u64, identity u64, id_bloom_bit u64) bool {
+fn (c &Checker) is_deeply_nested_match_slow(st_ty mem.TypeId, sid u64, identity u64) bool {
 	if sid == 2 {
 		return c.has_matching_recursion_identity(st_ty, identity)
 	}
+	id_bloom_bit := u64(1) << (u32(fast_mix64(identity)) % 63)
 	return (sid & id_bloom_bit) != 0 && c.has_matching_recursion_identity(st_ty, identity)
+}
+
+@[noinline]
+fn append_recursion_identity(mut identities []u64, sid u64) {
+	identities << sid
 }
 
 @[noinline]
@@ -638,52 +644,24 @@ fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId,
 
 @[direct_array_access; noinline]
 fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId, mut identities []u64) bool {
-	id_bloom_bit := u64(1) << (u32(fast_mix64(identity)) % 63)
-	if stack.len == 5 && identities.len == 0 {
-		st0 := unsafe { (&mem.TypeId(stack.data))[0] }
-		sid0 := c.recursion_identity_cached(st0)
-		m0 := if sid0 == 1 {
-			false
-		} else if sid0 == 2 || (sid0 >> 63) != 0 {
-			c.is_deeply_nested_match_slow(st0, sid0, identity, id_bloom_bit)
-		} else {
-			sid0 == identity
-		}
-		if !m0 {
-			return false
-		}
-	}
-	if identities.len < stack.len {
-		old_len := identities.len
-		if stack.len > identities.cap {
-			unsafe { identities.ensure_cap(stack.len) }
-		}
-		unsafe {
-			id_ptr := &u64(identities.data)
-			for j in old_len .. stack.len {
-				id_ptr[j] = 0
-			}
-			identities.len = stack.len
-		}
-	}
+	n := stack.len
 	mut count := 0
 	mut last_id := u32(0)
-	for i in 0 .. stack.len {
-		if count + (stack.len - i) < 5 {
-			return false
-		}
+	for i in 0 .. n {
 		st_ty := unsafe { (&mem.TypeId(stack.data))[i] }
-		mut sid := unsafe { (&u64(identities.data))[i] }
-		if sid == 0 {
+		mut sid := if i < identities.len {
+			unsafe { (&u64(identities.data))[i] }
+		} else {
+			u64(0)
+		}
+		need_store := sid == 0
+		if need_store {
 			sid = c.recursion_identity_cached(st_ty)
-			unsafe {
-				(&u64(identities.data))[i] = sid
-			}
 		}
 		matched := if sid == 1 {
 			false
 		} else if sid == 2 || (sid >> 63) != 0 {
-			c.is_deeply_nested_match_slow(st_ty, sid, identity, id_bloom_bit)
+			c.is_deeply_nested_match_slow(st_ty, sid, identity)
 		} else {
 			sid == identity
 		}
@@ -691,10 +669,52 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 			if u32(st_ty) >= last_id {
 				count++
 				if count >= 5 {
+					if need_store {
+						if i < identities.len {
+							unsafe {
+								(&u64(identities.data))[i] = sid
+							}
+						} else if _likely_(identities.len < identities.cap) {
+							unsafe {
+								(&u64(identities.data))[i] = sid
+								identities.len = i + 1
+							}
+						} else {
+							append_recursion_identity(mut identities, sid)
+						}
+					}
 					return true
 				}
 			}
 			last_id = u32(st_ty)
+		} else if count + (n - 1 - i) < 5 {
+			if need_store && identities.len > 0 {
+				if i < identities.len {
+					unsafe {
+						(&u64(identities.data))[i] = sid
+					}
+				} else if _likely_(identities.len < identities.cap) {
+					unsafe {
+						(&u64(identities.data))[i] = sid
+						identities.len = i + 1
+					}
+				}
+			}
+			return false
+		}
+		if need_store {
+			if i < identities.len {
+				unsafe {
+					(&u64(identities.data))[i] = sid
+				}
+			} else if _likely_(identities.len < identities.cap) {
+				unsafe {
+					(&u64(identities.data))[i] = sid
+					identities.len = i + 1
+				}
+			} else {
+				append_recursion_identity(mut identities, sid)
+			}
 		}
 	}
 	return false
@@ -1303,7 +1323,11 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			not_resolving := c.resolving_members.count() == 0
 				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
-				c.relations[cache_idx].set(source, target, .false_)
+				if can_share_relation(if state.depth == 0 { 0 } else { 1 }, sd, td) {
+					c.relations[cache_idx].set(source, target, .false_)
+				} else {
+					c.relations[cache_idx].set_l1_only(source, target, .false_)
+				}
 				c.rel_write_count++
 			}
 		}
@@ -2153,12 +2177,17 @@ fn (mut c Checker) relate_intersection_target_slow(source mem.TypeId, target mem
 		&& (sd.object_flags & of_single_signature_type) == 0 {
 		tm := c.resolve_structured_type_members(target)
 		if !state.skip_weak_and_excess {
-			sm := c.resolve_structured_type_members(source)
-			sm_ptr := c.store.props.view_ptr(sm.props_start, sm.props_len)
-			tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
-			if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, sm_ptr,
-				tm_ptr, mut state) {
-				return .false_
+			need_weak := tm.props_len > 0 && !tm.has_required_prop && tm.call_sigs_len == 0
+				&& tm.ctor_sigs_len == 0 && tm.indices_len == 0
+			need_excess := (sd.object_flags & of_fresh_literal) != 0 && tm.indices_len == 0
+			if need_weak || need_excess {
+				sm := c.resolve_structured_type_members(source)
+				sm_ptr := c.store.props.view_ptr(sm.props_start, sm.props_len)
+				tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
+				if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, sm_ptr,
+					tm_ptr, mut state) {
+					return .false_
+				}
 			}
 		}
 		if tm.indices_len > 0 && tm.props_len > 0 && tm.call_sigs_len == 0
@@ -2710,6 +2739,57 @@ fn (mut c Checker) relate_union_target_disc_match_slow(source mem.TypeId, sd &Ty
 	return none
 }
 
+@[noinline]
+fn (mut s RelationState) take_error_args_slow() []string {
+	cloned := s.error_args.clone()
+	s.error_args.clear()
+	return cloned
+}
+
+@[noinline]
+fn (mut s RelationState) restore_error_args_slow(args []string) {
+	if args.len > 0 {
+		s.error_args = args
+	} else if s.error_args.len > 0 {
+		s.error_args.clear()
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) relate_union_scan_cache_slow(source mem.TypeId, rel_idx int, src_has_complex bool, can_skip_false bool, td &TypeData, t_ptr &mem.TypeId) (bool, u64, int) {
+	is_shared_cache := c.relations[rel_idx].shared
+	mut skip_mask := u64(0)
+	mut non_skipped := 0
+	for i in 0 .. td.scalar1 {
+		m := if !isnil(t_ptr) {
+			unsafe { t_ptr[i] }
+		} else {
+			c.store.type_list_at(td.scalar0 + i)
+		}
+		if m == source {
+			return true, skip_mask, non_skipped
+		}
+		mf := c.store.flags(m)
+		if (mf & tf_cacheable_rel) != 0
+			&& (src_has_complex || (mf & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0) {
+			cached_m := if is_shared_cache {
+				c.relations[rel_idx].get_l1_only(source, m)
+			} else {
+				c.relations[rel_idx].get(source, m)
+			}
+			if cached_m == .true_ {
+				return true, skip_mask, non_skipped
+			}
+			if cached_m == .false_ && can_skip_false && i < 64 {
+				skip_mask |= u64(1) << u32(i)
+				continue
+			}
+		}
+		non_skipped++
+	}
+	return false, skip_mask, non_skipped
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	sf := sd.flags
@@ -2726,48 +2806,25 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 	src_cacheable := (sf & tf_cacheable_rel) != 0 && !is_fresh_lit
 		&& !state.has_override_for(source)
 	src_has_complex := (sf & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-	is_shared_cache := c.relations[rel_idx].shared
 	mut skip_mask := u64(0)
-	mut non_skipped := 0
-	for i in 0 .. td.scalar1 {
-		m := if !isnil(t_ptr) {
-			unsafe { t_ptr[i] }
-		} else {
-			c.store.type_list_at(td.scalar0 + i)
-		}
-		if m == source {
+	if src_cacheable {
+		hit_true, scanned_skip, non_skipped := c.relate_union_scan_cache_slow(source,
+			rel_idx, src_has_complex, can_skip_false, td, t_ptr)
+		if hit_true {
 			return .true_
 		}
-		if src_cacheable {
-			mf := c.store.flags(m)
-			if (mf & tf_cacheable_rel) != 0
-				&& (src_has_complex || (mf & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0) {
-				cached_m := if is_shared_cache {
-					c.relations[rel_idx].get_l1_only(source, m)
-				} else {
-					c.relations[rel_idx].get(source, m)
-				}
-				if cached_m == .true_ {
-					return .true_
-				}
-				if cached_m == .false_ && can_skip_false && i < 64 {
-					skip_mask |= u64(1) << u32(i)
-					continue
-				}
-			}
+		if non_skipped == 0 {
+			return .false_
 		}
-		non_skipped++
-	}
-	if non_skipped == 0 {
-		return .false_
+		skip_mask = scanned_skip
 	}
 	track_err := state.error_node != mem.nil_node_id
 	saved_code := if track_err { state.error_code } else { u32(0) }
 	saved_src := if track_err { state.error_src_ty } else { mem.nil_type_id }
 	saved_tgt := if track_err { state.error_tgt_ty } else { mem.nil_type_id }
 	saved_atom := if track_err { state.error_prop_atom } else { mem.empty_atom_id }
-	saved_args := if track_err && state.error_args.len > 0 {
-		state.error_args.clone()
+	saved_args := if _unlikely_(track_err && state.error_args.len > 0) {
+		state.take_error_args_slow()
 	} else {
 		empty_view[string]()
 	}
@@ -2777,7 +2834,7 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 			state.error_src_ty = mem.nil_type_id
 			state.error_tgt_ty = mem.nil_type_id
 			state.error_prop_atom = mem.empty_atom_id
-			if state.error_args.len > 0 {
+			if _unlikely_(state.error_args.len > 0) {
 				state.error_args.clear()
 			}
 		}
@@ -2788,10 +2845,8 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 				state.error_src_ty = saved_src
 				state.error_tgt_ty = saved_tgt
 				state.error_prop_atom = saved_atom
-				if saved_args.len > 0 {
-					state.error_args = saved_args
-				} else if state.error_args.len > 0 {
-					state.error_args.clear()
+				if _unlikely_(saved_args.len > 0 || state.error_args.len > 0) {
+					state.restore_error_args_slow(saved_args)
 				}
 			}
 			return r_dm
@@ -2811,7 +2866,7 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 			state.error_src_ty = mem.nil_type_id
 			state.error_tgt_ty = mem.nil_type_id
 			state.error_prop_atom = mem.empty_atom_id
-			if state.error_args.len > 0 {
+			if _unlikely_(state.error_args.len > 0) {
 				state.error_args.clear()
 			}
 		}
@@ -2822,10 +2877,8 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 				state.error_src_ty = saved_src
 				state.error_tgt_ty = saved_tgt
 				state.error_prop_atom = saved_atom
-				if saved_args.len > 0 {
-					state.error_args = saved_args
-				} else if state.error_args.len > 0 {
-					state.error_args.clear()
+				if _unlikely_(saved_args.len > 0 || state.error_args.len > 0) {
+					state.restore_error_args_slow(saved_args)
 				}
 			}
 			return r
@@ -2836,10 +2889,8 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 		state.error_src_ty = saved_src
 		state.error_tgt_ty = saved_tgt
 		state.error_prop_atom = saved_atom
-		if saved_args.len > 0 {
-			state.error_args = saved_args
-		} else if state.error_args.len > 0 {
-			state.error_args.clear()
+		if _unlikely_(saved_args.len > 0 || state.error_args.len > 0) {
+			state.restore_error_args_slow(saved_args)
 		}
 	}
 	if (sf & tf_object) != 0 && (sd.object_flags & of_single_signature_type) == 0
