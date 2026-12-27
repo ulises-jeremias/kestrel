@@ -370,7 +370,8 @@ pub mut:
 	// - Literal (number): f64 bitcast across (scalar1=low32, scalar2=high32); (string): text_atom in scalar0
 	// - UniqueESSymbol: text_atom in scalar0
 	// - Object / TypeReference / Interface / Tuple / Mapped: target in type0, mapper in scalar0
-	// - TypeParameter: constraint in type0, default in type1, target in type2, is_this_type/const in extra_u8
+	// - TypeParameter: constraint in type0, default in type1, target in type2, bits 0..2 = is_infer/is_const/is_this_type in extra_u8
+	// - extra_u8 bits 4..7: optional immutable inline tp_var_bits ((bits & 0xf) << 4 when (bits & 5) == 5) to avoid side-table CAS/lookup
 	// - Union / Intersection / TemplateLiteral: list_start in scalar0, list_len in scalar1, origin/target in type0
 	// - Index: type0 = keyof target
 	// - IndexedAccess: type0 = object_type, type1 = index_type, scalar0 = access_flags, type2 = constraint
@@ -714,6 +715,12 @@ pub mut:
 	mapper       MapperId
 	slots_start  u32
 	props_len    u32
+}
+
+pub struct UnionRunSpan {
+pub mut:
+	start u32
+	len   u32
 }
 
 pub enum MapperKind as u8 {
