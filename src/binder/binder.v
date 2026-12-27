@@ -576,10 +576,10 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		|| find_use_strict_prologue(sf, fast_stmts_of(sf, sf.root))
 	raw_nodes := if sf.node_count > 0 { sf.node_count } else { 0 }
 	est_syms := if sf.is_declaration_file {
-		c := int((u64(raw_nodes) * 43691) >> 17) + 4
+		c := (raw_nodes >> 2) + 4
 		if c > 8 { c } else { 8 }
 	} else {
-		c := (raw_nodes >> 2) + 4
+		c := (raw_nodes >> 3) + (raw_nodes >> 4) + 4
 		if c > 8 { c } else { 8 }
 	}
 	est_flows := if sf.is_declaration_file {
@@ -3503,7 +3503,7 @@ fn (mut b Binder) bind_children(node mem.NodeId) {
 	b.bind_children_with_kind(node, b.sf.kind(node))
 }
 
-@[direct_array_access; inline; noinline]
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
 	w0 := b.sf.tree.pool.words[node]
 	b.bind_children_with_kind_cls(node, k, u8((w0 >> 16) & 0xff))
@@ -3519,7 +3519,7 @@ fn (mut b Binder) bind_unreachable_node_cls(node mem.NodeId, cls u8, save_in_ass
 	b.in_assignment_pattern = save_in_assign
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_children_with_kind_cls(node mem.NodeId, k ast.SyntaxKind, cls u8) {
 	save_in_assign := b.in_assignment_pattern
 	b.in_assignment_pattern = false
@@ -3545,8 +3545,8 @@ fn (mut b Binder) bind_children_with_kind_cls(node mem.NodeId, k ast.SyntaxKind,
 		return
 	}
 
-	if !b.suppress_ident_flow && u16(k) >= u16(ast.kind_first_statement)
-		&& u16(k) <= u16(ast.kind_last_statement)
+	if !b.suppress_ident_flow && u16(k) >= ast.kind_first_statement_u16
+		&& u16(k) <= ast.kind_last_statement_u16
 		&& (bind_kind_flags[int(k)] & bkf_skip_stmt_flow) == 0 {
 		if b.current_flow != mem.nil_flow_id {
 			b.bound.set_flow_nonzero(node, b.current_flow)
@@ -3668,7 +3668,7 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 	b.bind_each_child_cls(node, b.sf.tree.class(node))
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_modifier_list(list_id mem.NodeListId) {
 	if list_id <= mem.empty_node_list_id || int(list_id) >= b.sf.tree.list_metas.len {
 		return

@@ -10,18 +10,19 @@ const released_text_fs = fs.OsFS{
 	case_sensitive: true
 }
 
-const err_cache_shards = 16
+const err_cache_shards = 32
 const err_cache_slots_per_shard = 128
 const err_cache_max_file_bytes = 2 * 1024 * 1024
 const err_cache_shard_max_bytes = 4 * 1024 * 1024
 
 struct ErrorFileEntry {
 mut:
-	path_ptr &u8 = unsafe { nil }
-	path_len int
-	data_ptr &u8 = unsafe { nil }
-	data_len int
-	stamp    u64
+	path_ptr  &u8 = unsafe { nil }
+	path_len  int
+	path_hash u32
+	data_ptr  &u8 = unsafe { nil }
+	data_len  int
+	stamp     u64
 }
 
 struct ErrorFileShard {
@@ -29,12 +30,13 @@ mut:
 	mu          sync.Mutex
 	clock       u64
 	total_bytes int
+	used        int
 	slots       [128]ErrorFileEntry
 }
 
 struct ErrorFileCache {
 mut:
-	shards [16]ErrorFileShard
+	shards [32]ErrorFileShard
 }
 
 @[noinline]
@@ -45,13 +47,13 @@ fn new_err_file_cache() &ErrorFileCache {
 const g_err_file_cache = new_err_file_cache()
 
 @[inline]
-fn hash_err_path(s string) int {
+fn hash_err_path(s string) u32 {
 	mut h := u32(2166136261)
 	for i in 0 .. s.len {
 		h ^= u32(s[i])
 		h *= u32(16777619)
 	}
-	return int(h & u32(err_cache_shards - 1))
+	return h
 }
 
 @[inline]
@@ -63,13 +65,15 @@ fn err_path_eq(p &u8, s string) bool {
 }
 
 fn (mut cache ErrorFileCache) copy_cached_window(file_name string, expected_len int, start_pos int, want int, mut tc ErrorTextCache) (bool, int) {
-	sh_idx := hash_err_path(file_name)
+	h := hash_err_path(file_name)
+	sh_idx := int(h & u32(err_cache_shards - 1))
 	mut sh := unsafe { &cache.shards[sh_idx] }
 	sh.mu.@lock()
-	for i in 0 .. err_cache_slots_per_shard {
+	limit := sh.used
+	for i in 0 .. limit {
 		mut e := unsafe { &sh.slots[i] }
-		if e.data_len == expected_len && e.path_len == file_name.len && !isnil(e.data_ptr)
-			&& err_path_eq(e.path_ptr, file_name) {
+		if e.path_hash == h && e.data_len == expected_len && e.path_len == file_name.len
+			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
 			sh.clock++
 			e.stamp = sh.clock
 			if tc.win_cap < want + 1 {
@@ -100,13 +104,15 @@ fn (mut cache ErrorFileCache) copy_cached_window(file_name string, expected_len 
 }
 
 fn (mut cache ErrorFileCache) copy_cached_full_text(file_name string, expected_len int) ?string {
-	sh_idx := hash_err_path(file_name)
+	h := hash_err_path(file_name)
+	sh_idx := int(h & u32(err_cache_shards - 1))
 	mut sh := unsafe { &cache.shards[sh_idx] }
 	sh.mu.@lock()
-	for i in 0 .. err_cache_slots_per_shard {
+	limit := sh.used
+	for i in 0 .. limit {
 		mut e := unsafe { &sh.slots[i] }
-		if e.data_len == expected_len && e.path_len == file_name.len && !isnil(e.data_ptr)
-			&& err_path_eq(e.path_ptr, file_name) {
+		if e.path_hash == h && e.data_len == expected_len && e.path_len == file_name.len
+			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
 			sh.clock++
 			e.stamp = sh.clock
 			buf := unsafe { &u8(mem.alloc_noscan_raw(uint(expected_len + 1))) }
@@ -135,16 +141,30 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 		}
 		return
 	}
-	sh_idx := hash_err_path(file_name)
+	h := hash_err_path(file_name)
+	sh_idx := int(h & u32(err_cache_shards - 1))
+	pbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(file_name.len + 1))) }
+	if isnil(pbuf) {
+		unsafe {
+			mem.free_noscan(data_ptr)
+		}
+		return
+	}
+	unsafe {
+		C.memcpy(pbuf, file_name.str, file_name.len)
+		pbuf[file_name.len] = 0
+	}
 	mut sh := unsafe { &cache.shards[sh_idx] }
 	sh.mu.@lock()
+	limit := sh.used
 	// Check if another worker populated the same entry while we read from disk.
-	for i in 0 .. err_cache_slots_per_shard {
+	for i in 0 .. limit {
 		e := unsafe { &sh.slots[i] }
-		if e.data_len == data_len && e.path_len == file_name.len && !isnil(e.data_ptr)
-			&& err_path_eq(e.path_ptr, file_name) {
+		if e.path_hash == h && e.data_len == data_len && e.path_len == file_name.len
+			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
 			sh.mu.unlock()
 			unsafe {
+				mem.free_noscan(pbuf)
 				mem.free_noscan(data_ptr)
 			}
 			return
@@ -154,7 +174,7 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 	for sh.total_bytes + data_len > err_cache_shard_max_bytes {
 		mut oldest_i := -1
 		mut oldest_stamp := u64(0xffffffffffffffff)
-		for i in 0 .. err_cache_slots_per_shard {
+		for i in 0 .. limit {
 			e := unsafe { &sh.slots[i] }
 			if !isnil(e.data_ptr) && e.stamp < oldest_stamp {
 				oldest_stamp = e.stamp
@@ -174,7 +194,7 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 	}
 	mut target_i := -1
 	mut oldest_stamp := u64(0xffffffffffffffff)
-	for i in 0 .. err_cache_slots_per_shard {
+	for i in 0 .. limit {
 		e := unsafe { &sh.slots[i] }
 		if isnil(e.data_ptr) {
 			target_i = i
@@ -185,17 +205,11 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 			target_i = i
 		}
 	}
-	pbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(file_name.len + 1))) }
-	if isnil(pbuf) {
-		sh.mu.unlock()
-		unsafe {
-			mem.free_noscan(data_ptr)
+	if target_i < 0 || (!isnil(sh.slots[target_i].data_ptr) && limit < err_cache_slots_per_shard) {
+		if limit < err_cache_slots_per_shard {
+			target_i = limit
+			sh.used = limit + 1
 		}
-		return
-	}
-	unsafe {
-		C.memcpy(pbuf, file_name.str, file_name.len)
-		pbuf[file_name.len] = 0
 	}
 	mut slot := unsafe { &sh.slots[target_i] }
 	if !isnil(slot.data_ptr) {
@@ -208,11 +222,12 @@ fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_l
 	sh.clock++
 	unsafe {
 		*slot = ErrorFileEntry{
-			path_ptr: pbuf
-			path_len: file_name.len
-			data_ptr: data_ptr
-			data_len: data_len
-			stamp:    sh.clock
+			path_ptr:  pbuf
+			path_len:  file_name.len
+			path_hash: h
+			data_ptr:  data_ptr
+			data_len:  data_len
+			stamp:     sh.clock
 		}
 	}
 	sh.total_bytes += data_len

@@ -409,6 +409,8 @@ pub const kind_first_binary_operator = SyntaxKind.less_than_token
 pub const kind_last_binary_operator = SyntaxKind.caret_equals_token
 pub const kind_first_statement = SyntaxKind.variable_statement
 pub const kind_last_statement = SyntaxKind.debugger_statement
+pub const kind_first_statement_u16 = u16(244)
+pub const kind_last_statement_u16 = u16(260)
 pub const kind_first_node = SyntaxKind.qualified_name
 pub const kind_first_jsdoc_node = SyntaxKind.jsdoc_type_expression
 pub const kind_last_jsdoc_node = SyntaxKind.jsdoc_import_tag
@@ -574,31 +576,22 @@ pub fn is_postfix_unary_operator_kind(kind SyntaxKind) bool {
 
 @[inline]
 pub fn is_function_like_declaration_kind(kind SyntaxKind) bool {
-	return match kind {
-		.function_declaration, .method_declaration, .constructor, .get_accessor, .set_accessor,
-		.function_expression, .arrow_function {
-			true
-		}
-		else {
-			false
-		}
+	k := u32(kind)
+	d := k - u32(174)
+	if d <= u32(5) && ((u32(0x3a) >> d) & u32(1)) != 0 {
+		return true
 	}
+	return k == u32(219) || k == u32(220) || k == u32(263)
 }
 
 @[inline]
 pub fn is_function_like_kind(kind SyntaxKind) bool {
-	if is_function_like_declaration_kind(kind) {
+	k := u32(kind)
+	d := k - u32(174)
+	if d <= u32(12) && ((u32(0x19fb) >> d) & u32(1)) != 0 {
 		return true
 	}
-	return match kind {
-		.method_signature, .call_signature, .construct_signature, .index_signature,
-		.function_type, .constructor_type {
-			true
-		}
-		else {
-			false
-		}
-	}
+	return k == u32(219) || k == u32(220) || k == u32(263)
 }
 
 @[inline]
