@@ -1790,7 +1790,7 @@ fn (mut c Checker) prune_caches(single_threaded bool) {
 }
 
 fn (mut c Checker) prune_caches_many_workers() {
-	if c.fast_node_types.count() > 65536 {
+	if c.fast_node_types.count() > 24576 {
 		c.fast_node_types.clear()
 	}
 	if c.symbol_links.count() > 65536 {

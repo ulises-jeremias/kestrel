@@ -466,10 +466,9 @@ fn (mut c Checker) resolve_in_enclosing_modules(location mem.NodeId, atom mem.At
 
 @[inline]
 fn bf_atom_bloom_test(bloom &u64, atom mem.AtomId) bool {
-	h1 := u32(atom) * u32(2654435761)
-	b1 := (h1 >> 23) & 511
-	h2 := u32(atom) * u32(2246822519)
-	b2 := (h2 >> 23) & 511
+	h := u64(u32(atom)) * u64(0x9e37_79b9_7f4a_7c15)
+	b1 := (h >> 55) & 511
+	b2 := (h >> 46) & 511
 	unsafe {
 		return ((bloom[b1 >> 6] >> (b1 & 63)) & 1) != 0
 			&& ((bloom[b2 >> 6] >> (b2 & 63)) & 1) != 0
@@ -479,29 +478,28 @@ fn bf_atom_bloom_test(bloom &u64, atom mem.AtomId) bool {
 @[direct_array_access; noinline]
 fn (mut c Checker) init_cur_bf_bloom(mut ring UnionCallRing) {
 	ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
-	if isnil(c.bf) || c.bf.has_expando_assignments || c.bf.symbols.items.len < 48
+	if isnil(c.bf) || c.bf.has_expando_assignments || c.bf.symbols.items.len < 24
 		|| c.bf.symbols.items.len > 384 {
 		ring.cur_bf_atom_bloom_ok = false
 		ring.cur_bf_bloom_lookups = 0
 		return
 	}
-	for wi in 0 .. 8 {
-		ring.cur_bf_atom_bloom[wi] = 0
+	unsafe {
+		C.memset(&ring.cur_bf_atom_bloom[0], 0, 64)
 	}
 	for si in 1 .. c.bf.symbols.items.len {
 		a := c.bf.symbols.items[si].name_atom
 		if a == mem.empty_atom_id {
 			continue
 		}
-		h1 := u32(a) * u32(2654435761)
-		b1 := (h1 >> 23) & 511
+		h := u64(u32(a)) * u64(0x9e37_79b9_7f4a_7c15)
+		b1 := (h >> 55) & 511
+		b2 := (h >> 46) & 511
 		ring.cur_bf_atom_bloom[b1 >> 6] |= u64(1) << (b1 & 63)
-		h2 := u32(a) * u32(2246822519)
-		b2 := (h2 >> 23) & 511
 		ring.cur_bf_atom_bloom[b2 >> 6] |= u64(1) << (b2 & 63)
 	}
 	ring.cur_bf_atom_bloom_ok = true
-	ring.cur_bf_bloom_lookups = 4
+	ring.cur_bf_bloom_lookups = 2
 }
 
 @[noinline]
@@ -569,11 +567,8 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 				&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
 				skip_local = true
 			}
-		} else if ring.cur_bf_bloom_lookups > 0 && ring.cur_bf_bloom_lookups < 4 {
-			ring.cur_bf_bloom_lookups++
-			if ring.cur_bf_bloom_lookups == 4 {
-				c.init_cur_bf_bloom(mut ring)
-			}
+		} else if ring.cur_bf_bloom_lookups == 1 {
+			c.init_cur_bf_bloom(mut ring)
 		}
 	}
 	local_sym := if skip_local {
@@ -6372,7 +6367,7 @@ pub fn (mut c Checker) get_intersection_type(types []mem.TypeId) mem.TypeId {
 			}
 		}
 		s_view := ptr_view(unsafe { &s_flat[0] }, s_len)
-		if !c.intersection_preserves_order(s_view) {
+		if (all_flags & tf_object) == 0 || !c.intersection_preserves_order(s_view) {
 			for i := 1; i < s_len; i++ {
 				key := s_flat[i]
 				mut j := i - 1
@@ -6639,8 +6634,8 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 		if (f & tf_intersection) != 0 {
 			d := c.store.get(t)
 			prev_len := s_len
+			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 			if prev_len == 0 && int(d.scalar1) <= 64 {
-				ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 				for i in 0 .. int(d.scalar1) {
 					m := if !isnil(ptr) {
 						unsafe { ptr[i] }
@@ -6662,8 +6657,12 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 				}
 				continue
 			}
-			for i in 0 .. d.scalar1 {
-				m := c.store.type_list_at(d.scalar0 + i)
+			for i in 0 .. int(d.scalar1) {
+				m := if !isnil(ptr) {
+					unsafe { ptr[i] }
+				} else {
+					c.store.type_list_at(d.scalar0 + u32(i))
+				}
 				mut dup := false
 				for k in 0 .. prev_len {
 					if s_flat[k] == m {
@@ -6735,11 +6734,13 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 		mut big_lit := mem.nil_type_id
 		mut uniq_sym := mem.nil_type_id
 		mut has_obj_or_sym := false
+		has_any_lit := (all_flags & (tf_string_literal | tf_number_literal | tf_boolean_literal | tf_big_int_literal | tf_unique_es_symbol)) != 0
 		for idx_f in 0 .. s_len {
 			m := s_flat[idx_f]
 			md_m := c.store.get(m)
 			mf := md_m.flags
-			if (mf & (tf_object | tf_non_primitive | tf_es_symbol | tf_unique_es_symbol)) != 0
+			if !has_obj_or_sym
+				&& (mf & (tf_object | tf_non_primitive | tf_es_symbol | tf_unique_es_symbol)) != 0
 				&& (mf & (tf_undefined | tf_null | tf_any | tf_unknown | tf_instantiable_non_primitive)) == 0 {
 				if (mf & tf_object) != 0 {
 					if md_m.kind !in [.mapped, .conditional, .indexed_access, .substitution,
@@ -6752,31 +6753,33 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 					has_obj_or_sym = true
 				}
 			}
-			if (mf & tf_string_literal) != 0 {
-				if str_lit != mem.nil_type_id && str_lit != m {
-					return c.store.never_type
+			if has_any_lit {
+				if (mf & tf_string_literal) != 0 {
+					if str_lit != mem.nil_type_id && str_lit != m {
+						return c.store.never_type
+					}
+					str_lit = m
+				} else if (mf & tf_number_literal) != 0 {
+					if num_lit != mem.nil_type_id && num_lit != m {
+						return c.store.never_type
+					}
+					num_lit = m
+				} else if (mf & tf_boolean_literal) != 0 {
+					if bool_lit != mem.nil_type_id && bool_lit != m {
+						return c.store.never_type
+					}
+					bool_lit = m
+				} else if (mf & tf_big_int_literal) != 0 {
+					if big_lit != mem.nil_type_id && big_lit != m {
+						return c.store.never_type
+					}
+					big_lit = m
+				} else if (mf & tf_unique_es_symbol) != 0 {
+					if uniq_sym != mem.nil_type_id && uniq_sym != m {
+						return c.store.never_type
+					}
+					uniq_sym = m
 				}
-				str_lit = m
-			} else if (mf & tf_number_literal) != 0 {
-				if num_lit != mem.nil_type_id && num_lit != m {
-					return c.store.never_type
-				}
-				num_lit = m
-			} else if (mf & tf_boolean_literal) != 0 {
-				if bool_lit != mem.nil_type_id && bool_lit != m {
-					return c.store.never_type
-				}
-				bool_lit = m
-			} else if (mf & tf_big_int_literal) != 0 {
-				if big_lit != mem.nil_type_id && big_lit != m {
-					return c.store.never_type
-				}
-				big_lit = m
-			} else if (mf & tf_unique_es_symbol) != 0 {
-				if uniq_sym != mem.nil_type_id && uniq_sym != m {
-					return c.store.never_type
-				}
-				uniq_sym = m
 			}
 			mut dom := u32(0)
 			if (mf & tf_string_like) != 0 {
@@ -6832,7 +6835,7 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 		}
 	}
 	flat_v := ptr_view(unsafe { &s_flat[0] }, s_len)
-	if s_len > 8 || !c.intersection_preserves_order(flat_v) {
+	if s_len > 8 || (all_flags & tf_object) == 0 || !c.intersection_preserves_order(flat_v) {
 		for i := 1; i < s_len; i++ {
 			key := s_flat[i]
 			mut j := i - 1
@@ -6919,7 +6922,11 @@ fn (c &Checker) intersection_preserves_order(members []mem.TypeId) bool {
 		return false
 	}
 	mut ctor_or_call := 0
+	has_in_prog := c.in_progress_ctors.len > 0
 	for m in members {
+		if (c.store.flags(m) & tf_object) == 0 {
+			continue
+		}
 		if rm := c.store.get_members(m) {
 			if rm.ctor_sigs_len > 0 {
 				ctor_or_call++
@@ -6927,7 +6934,7 @@ fn (c &Checker) intersection_preserves_order(members []mem.TypeId) bool {
 					return true
 				}
 			}
-		} else if m in c.in_progress_ctors {
+		} else if has_in_prog && m in c.in_progress_ctors {
 			ctor_or_call++
 			if ctor_or_call >= 2 {
 				return true
