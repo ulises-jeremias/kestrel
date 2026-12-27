@@ -858,11 +858,11 @@ pub fn (mut b BoundFile) freeze() {
 	b.symbols.freeze()
 	b.symbol_tables.freeze()
 	if b.unmanaged_decl_arena {
-		shrink_unmanaged_array_slack(mut b.decl_arena, 512)
+		shrink_unmanaged_array_slack(mut b.decl_arena, 1024)
 	}
 	if b.use_unmanaged_maps {
 		b.u_sym.shrink_to_fit_readonly()
-		b.u_flow.shrink_to_fit_readonly()
+		b.u_flow.shrink_to_fit_readonly_floor(64)
 		if (b.lazy_init_mask & bf_map_locals) != 0 {
 			b.u_locals.shrink_to_fit_readonly()
 		}
