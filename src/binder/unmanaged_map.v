@@ -22,13 +22,20 @@ mut:
 
 @[inline]
 fn alloc_zeroed_u32_slots(cap int) &UnmanagedSlotU32 {
-	if cap <= 2048 {
+	if cap <= 32 {
 		raw := mem.alloc_noscan_raw(uint(cap) * uint(sizeof(UnmanagedSlotU32)))
 		p := unsafe { &u64(raw) }
 		for i := 0; i < cap; i++ {
 			unsafe {
 				p[i] = 0
 			}
+		}
+		return &UnmanagedSlotU32(raw)
+	}
+	if cap <= 2048 {
+		raw := mem.alloc_noscan_raw(uint(cap) * uint(sizeof(UnmanagedSlotU32)))
+		unsafe {
+			C.memset(raw, 0, uint(cap) * uint(sizeof(UnmanagedSlotU32)))
 		}
 		return &UnmanagedSlotU32(raw)
 	}
@@ -138,20 +145,32 @@ pub fn (m &UnmanagedMapU32) get(key u32) ?u32 {
 	return none
 }
 
-@[inline]
-pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
-	if key == 0 {
-		if !m.has_zero {
-			m.has_zero = true
-			m.len++
-		}
-		m.zero_val = val
-		return
+@[noinline]
+fn (mut m UnmanagedMapU32) set_zero_key(val u32) {
+	if !m.has_zero {
+		m.has_zero = true
+		m.len++
 	}
+	m.zero_val = val
+}
+
+@[noinline]
+fn (mut m UnmanagedMapU32) ensure_insert_room() {
 	if isnil(m.slots) {
 		m.rehash(8)
-	} else if m.len >= m.grow {
+	} else {
 		m.rehash((int(m.mask) + 1) * 2)
+	}
+}
+
+@[inline]
+pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
+	if _unlikely_(key == 0) {
+		m.set_zero_key(val)
+		return
+	}
+	if _unlikely_(isnil(m.slots) || m.len >= m.grow) {
+		m.ensure_insert_room()
 	}
 	mut idx := um_hash_u32(key) & m.mask
 	for {
@@ -176,7 +195,7 @@ pub fn (mut m UnmanagedMapU32) set(key u32, val u32) {
 
 @[inline]
 pub fn (mut m UnmanagedMapU32) set_returning_inserted(key u32, val u32) bool {
-	if key == 0 {
+	if _unlikely_(key == 0) {
 		inserted := !m.has_zero
 		if inserted {
 			m.has_zero = true
@@ -185,10 +204,8 @@ pub fn (mut m UnmanagedMapU32) set_returning_inserted(key u32, val u32) bool {
 		m.zero_val = val
 		return inserted
 	}
-	if isnil(m.slots) {
-		m.rehash(8)
-	} else if m.len >= m.grow {
-		m.rehash((int(m.mask) + 1) * 2)
+	if _unlikely_(isnil(m.slots) || m.len >= m.grow) {
+		m.ensure_insert_room()
 	}
 	mut idx := um_hash_u32(key) & m.mask
 	for {

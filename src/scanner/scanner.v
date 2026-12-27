@@ -740,6 +740,47 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 		}
 	}
 
+	s.state.token_start = s.state.pos
+	if _unlikely_(s.state.pos >= s.end) {
+		s.state.token = .end_of_file
+		return .end_of_file
+	}
+
+	b := s.buf[s.state.pos]
+	// FIRST[256] fast dispatch
+	if _likely_(b < 0x80) {
+		f := first_table[b]
+		if f >= 18 {
+			s.state.pos++
+			tok := unsafe { ast.SyntaxKind(u16(f)) }
+			s.state.token = tok
+			return tok
+		}
+		if f == first_name {
+			return s.scan_ascii_identifier()
+		}
+		if f == first_dot {
+			if s.state.pos + 1 < s.end {
+				n1 := s.buf[s.state.pos + 1]
+				if n1 >= `0` && n1 <= `9` {
+					return s.scan_number()
+				}
+				if n1 == `.` && s.state.pos + 2 < s.end && s.buf[s.state.pos + 2] == `.` {
+					s.state.pos += 3
+					s.state.token = .dot_dot_dot_token
+					return .dot_dot_dot_token
+				}
+			}
+			s.state.pos++
+			s.state.token = .dot_token
+			return .dot_token
+		}
+	}
+	return s.scan_other()
+}
+
+@[direct_array_access; noinline]
+fn (mut s Scanner) scan_other() ast.SyntaxKind {
 	for {
 		s.state.token_start = s.state.pos
 		if s.state.pos >= s.end {
@@ -748,7 +789,7 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 		}
 
 		b := s.buf[s.state.pos]
-		// FIRST[256] fast dispatch
+		// FIRST[256] dispatch for loop iterations after comment/trivia continue
 		if b < 0x80 {
 			f := first_table[b]
 			if f >= 18 {
