@@ -37,7 +37,7 @@ fn test_w45_side_tables_and_mappers_noinline() {
 		mut st := checker.new_type_store_sized(is_shared, atoms, 750_000)
 		if is_shared {
 			assert st.types.committed_bytes >= 65536
-			assert st.types.step_bytes == 262144
+			assert st.types.step_bytes == 524288
 		} else {
 			assert st.types.committed_bytes >= 4096
 			assert st.types.step_bytes == 65536
