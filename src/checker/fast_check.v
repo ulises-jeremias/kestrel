@@ -1097,7 +1097,7 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 		unsafe { &FactsInWork(nil) }
 	}
 	union_rings_ptr := mem.alloc_noscan_array[UnionCallRing](eff_workers)
-	l2_slots := if n < 1500 { 4096 } else { res_sym_l2_slots }
+	l2_slots := if n < 300 { 4096 } else { res_sym_l2_slots }
 	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * l2_slots)
 	sym_cache.tags[0] = u64(voidptr(facts))
 	sym_cache.tags[1] = u64(union_rings_ptr)
