@@ -4,7 +4,7 @@
   const state = {
     data: null,
     metric: "wall_s",
-    project: "trpc-server",
+    project: "sentry",
     tier: "all",
     search: "",
     upFilter: "all",
@@ -17,31 +17,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (seconds)",
       caveat:
-        "3-way counterbalanced ABBA benchmark snapshot at main @ 2114e5d (Clang ThinLTO + held-out PGO -prod, -gc none + -ljemalloc). Kestrel wins trpc-server --fast (0.067s vs 0.070s, 0.96x) and default mode on 3/5 spot-checked repos (0.91x-0.96x), while closing playwright to 1.24x (-51.5%).",
-    },
-    rss_mb: {
-      unit: "MiB",
-      title: "OS Peak RSS (MiB)",
-      caveat:
-        "Live OS Peak RSS from ABBA runs alongside ts-rattle --fast. Kestrel holds #1 Peak RSS on vscode (2,143.0 MiB, 0.86x ts-rattle) and sentry (1,477.7 MiB, 0.90x ts-rattle). Other tools show reported Memory used where OS Peak RSS was not logged.",
-    },
-    check_s: {
-      unit: "s",
-      title: "Type-Check Phase (seconds)",
-      caveat:
-        "Type-check duration from ABBA runs. Kestrel beats ts-rattle on trpc-server Check (0.033s vs 0.036s) and cuts playwright Check to 0.137s. t3-web (1.007s vs 0.279s) and t3-server (1.676s vs 0.547s) remain top optimization targets.",
-    },
-    types: {
-      unit: "Types",
-      title: "Types Allocated (--extendedDiagnostics)",
-      caveat:
-        "Unique type allocations reported by --extendedDiagnostics (--fast). Kestrel creates fewer Types than ts-rattle on trpc-server (-26.9%), playwright (-28.6%), vscode (-20.0%), and sentry (-10.0%), and ties excalidraw at 1.00x.",
+        "Preliminary 12-Thread Snapshot at main @ e5851ac (Clang ThinLTO + held-out PGO -prod, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins trpc-server --fast (0.97x), closes sentry (1.03x), playwright (1.13x), vscode (1.13x), typeorm (1.16x), and t3-client-rt (1.17x), and wins 5/6 spot-checked repos in default mode (including vscode 0.95x and sentry 0.70x).",
     },
     gc_mb: {
       unit: "MiB",
       title: "Compiler Memory Used (--extendedDiagnostics)",
       caveat:
-        "Compiler Memory used from --extendedDiagnostics for the 8 instrumented Kestrel repositories alongside canonical competitor baselines.",
+        "Compiler Memory used from --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on 8 of 11 repositories: 0.55x on vscode (1,322.9 vs 2,414.1 MiB), 0.60x on sentry (936.6 vs 1,561.4 MiB), 0.75x on t3-web and t3-server, 0.82x on t3-mobile, 0.88x on t3-client-rt, 0.94x on playwright, and 0.97x on excalidraw.",
+    },
+    rss_mb: {
+      unit: "MiB",
+      title: "OS Peak RSS (MiB)",
+      caveat:
+        "Live OS Peak RSS measured alongside ts-rattle --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,162.5 MiB = 0.87x ts-rattle) and sentry (1,479.8 MiB = 0.92x ts-rattle). Other baseline tools show reported Memory used where OS Peak RSS was not logged.",
+    },
+    check_s: {
+      unit: "s",
+      title: "Type-Check Phase (seconds)",
+      caveat:
+        "Type-check phase duration. Kestrel beats ts-rattle Check outright on sentry (0.756s vs 0.787s = 0.96x WIN) and trpc-server (0.033s vs 0.035s = 0.94x WIN), and wins vscode Check in default mode (2.218s vs 2.479s).",
+    },
+    types: {
+      unit: "Types",
+      title: "Types Allocated (--extendedDiagnostics)",
+      caveat:
+        "Unique Type entries created during --fast checking. Reducing duplicate cross-worker allocations on t3-web (841K) and t3-server (2,148K) is a core focus of the next optimization pass.",
     },
   };
 
@@ -83,7 +83,7 @@
     if (metric === "types") {
       return fmtInt(val);
     }
-    return `${val.toFixed(3)}s`;
+    return `${val.toFixed(metric === "wall_s" ? 4 : 3)}s`;
   }
 
   function getToolValue(proj, toolId, metric) {
@@ -150,34 +150,41 @@
     strip.replaceChildren();
 
     const krRatio = k.wall_s / rattle.wall_s;
+    const memRatio = k.gc_mb / rattle.gc_mb;
     const facts = [
       { label: "Files / Lines", val: `${fmtInt(proj.files)} / ${fmtInt(proj.lines)}` },
       {
         label: "--fast vs ts-rattle",
-        val: `${k.wall_s.toFixed(3)}s vs ${rattle.wall_s.toFixed(3)}s (${krRatio.toFixed(2)}x)`,
+        val: `${k.wall_s.toFixed(4)}s vs ${rattle.wall_s.toFixed(4)}s (${krRatio.toFixed(2)}x)`,
         win: krRatio <= 1.0,
       },
       {
-        label: "Recent Speedup",
-        val: `${k.speedup_pct > 0 ? "+" : ""}${k.speedup_pct.toFixed(1)}% (${k.prev_wall_s.toFixed(3)}s -> ${k.wall_s.toFixed(3)}s)`,
-        win: k.speedup_pct < 0,
+        label: "Memory Used",
+        val: `${k.gc_mb.toFixed(1)} vs ${rattle.gc_mb.toFixed(1)} MiB (${memRatio.toFixed(2)}x)`,
+        win: memRatio < 1.0,
       },
       {
-        label: "Peak RSS vs ts-rattle",
+        label: "Peak RSS",
         val: `${k.rss_mb.toFixed(1)} vs ${rattle.rss_mb.toFixed(1)} MiB (${(k.rss_mb / rattle.rss_mb).toFixed(2)}x)`,
         win: k.rss_mb < rattle.rss_mb,
       },
       {
-        label: "Errors (--fast)",
-        val: fmtInt(k.errors),
-        win: k.errors === 0,
+        label: "Check Phase",
+        val: `${k.check_s.toFixed(3)}s vs ${rattle.check_s.toFixed(3)}s`,
+        win: k.check_s <= rattle.check_s,
       },
     ];
 
-    if (proj.nocheck_cmp) {
+    if (proj.default_cmp) {
+      facts.push({
+        label: "default Mode",
+        val: `${proj.default_cmp.k_wall_s.toFixed(3)}s vs ${proj.default_cmp.r_wall_s.toFixed(3)}s (${proj.default_cmp.ratio.toFixed(2)}x)`,
+        win: proj.default_cmp.win,
+      });
+    } else if (proj.nocheck_cmp) {
       facts.push({
         label: "--noCheck --fast",
-        val: `${proj.nocheck_cmp.k_wall_s.toFixed(3)}s (${proj.nocheck_cmp.ratio.toFixed(2)}x) / ${proj.nocheck_cmp.k_rss_mb.toFixed(1)}M`,
+        val: `${proj.nocheck_cmp.k_wall_s.toFixed(4)}s (${proj.nocheck_cmp.ratio.toFixed(2)}x)`,
         win: proj.nocheck_cmp.win,
       });
     }
@@ -241,8 +248,8 @@
         } else if (!row.isKestrel && kVal && row.val > 0) {
           const ratio = row.val / kVal;
           const isSize = metric === "gc_mb" || metric === "rss_mb" || metric === "types";
-          const unitVerb = metric === "types" ? "more types" : isSize ? "larger" : "slower";
-          const invVerb = metric === "types" ? "fewer types" : isSize ? "smaller" : "faster";
+          const unitVerb = isSize ? "larger" : "slower";
+          const invVerb = isSize ? "smaller" : "faster";
           const deltaText =
             ratio >= 1.02
               ? `${ratio.toFixed(2)}x ${unitVerb}`
@@ -270,10 +277,7 @@
 
     const series =
       metric === "types"
-        ? [
-            { id: "kestrel", label: "Kestrel (--fast)", color: "#4EA1FF" },
-            { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
-          ]
+        ? [{ id: "kestrel", label: "Kestrel (--fast)", color: "#4EA1FF" }]
         : [
             { id: "kestrel", label: "Kestrel (--fast)", color: "#4EA1FF" },
             { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
@@ -380,7 +384,7 @@
 
     const groupW = plotW / projects.length;
     const innerPad = 5;
-    const barW = Math.max(4, (groupW - innerPad * 2 - 6) / series.length);
+    const barW = Math.max(4, (groupW - innerPad * 2 - 6) / Math.max(series.length, 2));
 
     projects.forEach((proj, pIdx) => {
       const gx = pad.left + pIdx * groupW;
@@ -503,7 +507,7 @@
     for (const item of state.data.nocheck_spot_checks) {
       const row = el("div", "nocheck-row");
       row.appendChild(el("span", "nocheck-repo", item.name));
-      row.appendChild(el("span", "nocheck-rss", `${item.k_wall_s.toFixed(3)}s / ${item.k_rss_mb.toFixed(1)}M`));
+      row.appendChild(el("span", "nocheck-rss", `${item.k_wall_s.toFixed(4)}s / ${item.k_rss_mb.toFixed(1)}M`));
       row.appendChild(el("span", "nocheck-wall", `${item.ratio.toFixed(2)}x (${item.rss_ratio.toFixed(2)}x RSS)`));
       nocheck.appendChild(row);
     }
@@ -519,9 +523,9 @@
       case "k_wall": return k.wall_s;
       case "kr_ratio": return rattle ? k.wall_s / rattle.wall_s : 9999;
       case "speedup": return k.speedup_pct;
+      case "k_gc": return k.gc_mb;
       case "k_rss": return k.rss_mb;
       case "k_check": return k.check_s;
-      case "k_types": return k.types;
       case "rattle_wall": return rattle?.wall_s ?? 9999;
       case "tsrs_wall": return proj.competitors["tsrs-7.1.0"]?.wall_s ?? 9999;
       case "tsc_wall": return proj.competitors["tsc-7.1.2"]?.wall_s ?? 9999;
@@ -589,11 +593,20 @@
       tr.appendChild(el("td", "repo-cell", p.name));
       tr.appendChild(el("td", "num", fmtInt(p.files)));
       tr.appendChild(el("td", "num", fmtInt(p.lines)));
-      tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${k.wall_s.toFixed(3)}s`));
+      tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${k.wall_s.toFixed(4)}s`));
       tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${kr.toFixed(2)}x` + (kr <= 1.0 ? " WIN" : "")));
 
       const deltaStr = `${k.speedup_pct > 0 ? "+" : ""}${k.speedup_pct.toFixed(1)}%`;
-      tr.appendChild(el("td", "num" + (k.speedup_pct <= -5.0 ? " cell-win" : ""), deltaStr));
+      tr.appendChild(el("td", "num" + (k.speedup_pct <= -4.0 ? " cell-win" : ""), deltaStr));
+
+      const memRatio = k.gc_mb / rattle.gc_mb;
+      tr.appendChild(
+        el(
+          "td",
+          "num" + (memRatio < 1.0 ? " cell-win" : ""),
+          `${k.gc_mb.toFixed(1)}M (${memRatio.toFixed(2)}x)`
+        )
+      );
 
       const rssWin = k.rss_mb < rattle.rss_mb;
       tr.appendChild(
@@ -607,10 +620,7 @@
       const chkWin = rattle.check_s && k.check_s <= rattle.check_s;
       tr.appendChild(el("td", "num" + (chkWin ? " cell-win" : ""), `${k.check_s.toFixed(3)}s`));
 
-      const typesWin = rattle.types && k.types <= rattle.types;
-      tr.appendChild(el("td", "num" + (typesWin ? " cell-win" : ""), fmtCompactTypes(k.types)));
-
-      tr.appendChild(el("td", "num", `${rattle.wall_s.toFixed(3)}s`));
+      tr.appendChild(el("td", "num", `${rattle.wall_s.toFixed(4)}s`));
       tr.appendChild(el("td", "num", tsrs ? `${tsrs.wall_s.toFixed(2)}s` : "n/a"));
 
       const fasterTsc = tsc && !tsc.timeout && k.wall_s < tsc.wall_s;
@@ -634,9 +644,9 @@
     vGrid.replaceChildren();
 
     const cards = [
-      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ pass + -race clean" },
+      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ pass" },
       { label: "t3-shared determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "default 5/5 = 0 | single 5/5 = 0" },
-      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_runs}/${v.asan_lsan_runs} = ${v.asan_lsan_errors} leaks`, sub: "Zero OOB/UAF/leak hits (--gc none)" },
+      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "detect_leaks=0/1 clean (--gc none)" },
       { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {
@@ -654,7 +664,7 @@
       li.appendChild(el("span", "", item.project));
       const track = el("div", "mini-track");
       const fill = el("div", "mini-fill");
-      fill.style.width = `${Math.max(18, 100 + item.delta_pct)}%`;
+      fill.style.width = `${Math.max(24, 100 + item.delta_pct)}%`;
       track.appendChild(fill);
       li.appendChild(track);
       li.appendChild(el("span", "mini-delta", `${item.delta_pct.toFixed(1)}% (${item.factor})`));
