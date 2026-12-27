@@ -3039,9 +3039,9 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 	}
 }
 
-@[inline]
+@[direct_array_access; inline; noalloc]
 fn needs_path_norm(p string) bool {
-	if p == '' {
+	if p.len == 0 {
 		return false
 	}
 	for i in 0 .. p.len {
@@ -3051,8 +3051,16 @@ fn needs_path_norm(p string) bool {
 		}
 		if c == `/` && i + 1 < p.len {
 			nx := p[i + 1]
-			if nx == `/` || nx == `.` {
+			if nx == `/` {
 				return true
+			}
+			if nx == `.` {
+				if i + 2 == p.len || p[i + 2] == `/` {
+					return true
+				}
+				if p[i + 2] == `.` && (i + 3 == p.len || p[i + 3] == `/`) {
+					return true
+				}
 			}
 		}
 	}
@@ -3590,22 +3598,35 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 }
 
 @[noinline]
-fn parse_and_bind_source_file_job(job &PendingFileJob, text string, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, mut worker_nc mem.NameCache, cancel &mem.CancelToken, drop_no_check bool, want_diag_times bool) (&ast.SourceFileData, &binder.BoundFile, u64, u64) {
-	tp0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
+fn parse_source_file_job_into(job &PendingFileJob, text string, atoms &mem.AtomTable, mut worker_nc mem.NameCache, cancel &mem.CancelToken, store_comments bool) &ast.SourceFileData {
 	sk := fast_script_kind_from_file_name(job.file_name)
 	mut sf_ptr := unsafe { &ast.SourceFileData(malloc(int(sizeof(ast.SourceFileData)))) }
 	parser.parse_source_file_into_with_cache_ex(mut sf_ptr, ast.SourceFileParseOptions{
 		file_name: job.file_name
 		path:      job.canon_path
-	}, text, sk, atoms, mut worker_nc, cancel, !drop_no_check || job.is_lib)
+	}, text, sk, atoms, mut worker_nc, cancel, store_comments)
+	return sf_ptr
+}
+
+@[noinline]
+fn bind_source_file_job_into(sf_ptr &ast.SourceFileData, opts &tsmod.CompilerOptions) &binder.BoundFile {
+	mut bf_ptr := unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }
+	binder.bind_source_file_into_uninit_ref(mut bf_ptr, sf_ptr, opts)
+	return bf_ptr
+}
+
+@[noinline]
+fn parse_and_bind_source_file_job(job &PendingFileJob, text string, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, mut worker_nc mem.NameCache, cancel &mem.CancelToken, drop_no_check bool, want_diag_times bool) (&ast.SourceFileData, &binder.BoundFile, u64, u64) {
+	tp0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
+	sf_ptr := parse_source_file_job_into(job, text, atoms, mut worker_nc, cancel,
+		!drop_no_check || job.is_lib)
 	tp1 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 
 	skip_bind := drop_no_check && !job.is_lib
 	mut bf_ptr := unsafe { &binder.BoundFile(nil) }
 	mut tb1 := tp1
 	if !skip_bind {
-		bf_ptr = unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }
-		binder.bind_source_file_into_uninit_ref(mut bf_ptr, sf_ptr, opts)
+		bf_ptr = bind_source_file_job_into(sf_ptr, opts)
 		tb1 = if want_diag_times { time.sys_mono_now() } else { i64(0) }
 	}
 	return sf_ptr, bf_ptr, if want_diag_times { u64(tp1 - tp0) } else { u64(0) }, if want_diag_times {

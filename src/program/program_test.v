@@ -2362,3 +2362,44 @@ fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
 	assert st_dir == 2
 	assert txt_dir.len == 0
 }
+
+fn test_wave49_needs_path_norm_and_dot_dir_cache_population() {
+	assert !needs_path_norm('/home/user/.work/bench/repos/typeorm/src/index.ts')
+	assert !needs_path_norm('/repo/node_modules/.pnpm/pkg@1.0/node_modules/pkg')
+	assert !needs_path_norm('/repo/.github/workflows')
+	assert !needs_path_norm('/repo/..hidden')
+	assert needs_path_norm('/repo/./src')
+	assert needs_path_norm('/repo/.')
+	assert needs_path_norm('/repo/../src')
+	assert needs_path_norm('/repo/..')
+	assert needs_path_norm('/repo//src')
+	assert needs_path_norm('C:\\repo\\src')
+	assert needs_path_norm('/repo/src/')
+
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w49_dot_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	dot_dir := os.join_path(tmp, '.work', 'proj', 'src')
+	os.mkdir_all(dot_dir) or { panic(err) }
+	os.write_file(os.join_path(dot_dir, 'mod.ts'), 'export const x = 1;\n') or { panic(err) }
+
+	mut sc := new_sharded_dir_cache(fs.new_os_fs_with_case(true))
+	defer {
+		sc.free()
+	}
+	ent := sc.get_accessible_entries(dot_dir)
+	assert ent.files == ['mod.ts']
+	si := vfs_shard_idx(dot_dir)
+	sc.shards[si].mu.rlock()
+	ds := sc.shards[si].dirs_scanned.get(dot_dir)
+	k_mod := sc.shards[si].kind_.get(os.join_path(dot_dir, 'mod.ts'))
+	sc.shards[si].mu.runlock()
+	assert ds == 1
+	assert k_mod == vfs_kind_file
+
+	// Grandparent scan already missing `missing_sub` -> scanning `missing_sub/nested.ts` skips OS open
+	assert !sc.file_exists(os.join_path(dot_dir, 'missing_sub', 'nested.ts'))
+	assert !sc.directory_exists(os.join_path(dot_dir, 'node_modules'))
+}

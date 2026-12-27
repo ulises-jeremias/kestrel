@@ -1092,6 +1092,39 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 	}
 	self.shards[si].mu.runlock()
 
+	if prev == 0 {
+		gp_len, gp_can, gp_h, gp_full_h := split_parent_and_hash(parent)
+		if gp_can {
+			gp := unsafe {
+				string{
+					str:    parent.str
+					len:    gp_len
+					is_lit: 1
+				}
+			}
+			gsi := int(u32(gp_h) & vfs_shard_mask)
+			self.shards[gsi].mu.rlock()
+			gkind := self.shards[gsi].kind_.get_with_hash(parent, gp_full_h)
+			gds := if gkind == 0 {
+				self.shards[gsi].dirs_scanned.get_with_hash(gp, gp_h)
+			} else {
+				u8(0)
+			}
+			self.shards[gsi].mu.runlock()
+			if gkind == vfs_kind_missing || gkind == vfs_kind_file || gkind == vfs_kind_not_dir
+				|| (gkind == 0 && (gds == 1 || gds == 2)) {
+				self.shards[si].mu.lock()
+				if self.shards[si].kind_.get_with_hash(norm, full_h) == 0
+					&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
+					self.shards[si].dirs_scanned.set(parent, 2)
+				}
+				self.shards[si].mu.unlock()
+				self.shards[si].scan_mu.unlock()
+				return true, false
+			}
+		}
+	}
+
 	mut overflow := []u8{}
 	mut head_ptr := unsafe { &u8(nil) }
 	mut n1 := 0
@@ -1316,6 +1349,130 @@ pub fn (c &ShardedDirCache) directory_exists(path string) bool {
 	return c.lookup_kind(path, true)
 }
 
+@[noinline]
+fn read_os_file_raw_linux(path string) (string, u8) {
+	$if linux && !freestanding && !syscalls {
+		if path.len == 0 || path.starts_with('/proc/') || path.starts_with('/sys/') {
+			return '', 0
+		}
+		tls_ptr := fs.get_os_read_tls_scratch()
+		if isnil(tls_ptr) {
+			return '', 0
+		}
+		mut fd := -1
+		unsafe {
+			if path.str[path.len] == 0 {
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path.str),
+					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))))
+			} else if path.len < 4096 {
+				C.memcpy(tls_ptr, path.str, path.len)
+				tls_ptr[path.len] = 0
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(tls_ptr),
+					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))))
+			} else {
+				pz := path.clone()
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(pz.str),
+					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))))
+				pz.free()
+			}
+		}
+		if fd < 0 {
+			return '', 2
+		}
+		mut total := 0
+		for total < 65536 {
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(tls_ptr + total), voidptr(i64(65536 - total))) })
+			if n < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+				}
+				return '', 2
+			}
+			if n == 0 {
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+				}
+				return decode_scratch_bytes_exact(tls_ptr, total), 1
+			}
+			total += n
+			if total < 65536 {
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+				}
+				return decode_scratch_bytes_exact(tls_ptr, total), 1
+			}
+		}
+		mut st := C.stat{}
+		if unsafe { C.fstat(fd, &st) } != 0 || (st.st_mode & os.s_ifmt) != os.s_ifreg {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			return '', 2
+		}
+		sz := int(st.st_size)
+		if sz <= total {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			return decode_scratch_bytes_exact(tls_ptr, total), 1
+		}
+		mut buf := unsafe { malloc_noscan(sz + 1) }
+		if isnil(buf) {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			return '', 0
+		}
+		unsafe {
+			vmemcpy(buf, tls_ptr, total)
+		}
+		for total < sz {
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(buf) + total), voidptr(i64(sz - total))) })
+			if n < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+					free(buf)
+				}
+				return '', 2
+			}
+			if n == 0 {
+				break
+			}
+			total += n
+		}
+		unsafe {
+			C.syscall(C.SYS_close, voidptr(i64(fd)))
+		}
+		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
+			unsafe {
+				vmemmove(buf, buf + 3, total - 3)
+				buf[total - 3] = 0
+				return tos(buf, total - 3), 1
+			}
+		}
+		if _unlikely_(total >= 2 && unsafe {
+			(buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)
+		}) {
+			decoded := decode_utf16_bytes(unsafe { &u8(buf) }, total)
+			unsafe {
+				free(buf)
+			}
+			return decoded, 1
+		}
+		unsafe {
+			buf[total] = 0
+			return tos(buf, total), 1
+		}
+	}
+	return '', 0
+}
+
 // read_file reads the UTF-8 decoded contents of `path` from the underlying VFS.
 pub fn (c &ShardedDirCache) read_file(path string) ?string {
 	if c.is_os_fs && stdatomic.load_u64(&c.enabled) != 0 && path.len > 0 {
@@ -1350,6 +1507,17 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 			return none
 		}
 	}
+	$if linux && !freestanding && !syscalls {
+		if c.is_os_fs && path.len > 0 && !path.starts_with('/proc/') && !path.starts_with('/sys/') {
+			txt, st := read_os_file_raw_linux(path)
+			if st == 1 {
+				return txt
+			}
+			if st == 2 {
+				return none
+			}
+		}
+	}
 	return c.base.read_file(path)
 }
 
@@ -1363,6 +1531,211 @@ pub fn (mut c ShardedDirCache) write_file(path string, data string) ! {
 pub fn (mut c ShardedDirCache) remove(path string) ! {
 	c.base.remove(path)!
 	c.invalidate(path)
+}
+
+@[direct_array_access]
+fn build_vfs_cpath_buf(buf_ptr &u8, buf_cap int, dir string, has_slash bool, bptr &u8, nlen int) bool {
+	need_slash := if has_slash { 0 } else { 1 }
+	if dir.len + need_slash + nlen + 1 > buf_cap {
+		return false
+	}
+	unsafe {
+		vmemcpy(buf_ptr, dir.str, dir.len)
+		mut pos := dir.len
+		if !has_slash {
+			buf_ptr[pos] = `/`
+			pos++
+		}
+		vmemcpy(buf_ptr + pos, bptr, nlen)
+		buf_ptr[pos + nlen] = 0
+	}
+	return true
+}
+
+@[noinline]
+fn append_vfs_special_entry(mut res fs.AccessibleEntries, dir string, has_slash bool, name string, d_type u8, bptr &u8, nlen int) {
+	mut cbuf := [4096]u8{}
+	cptr := unsafe { &cbuf[0] }
+	mut st := C.stat{}
+	mut lst := C.stat{}
+	if d_type == vfs_dt_lnk {
+		res.symlinks << name
+		if build_vfs_cpath_buf(cptr, 4096, dir, has_slash, bptr, nlen) {
+			cpath := unsafe { &char(cptr) }
+			if unsafe { C.stat(cpath, &st) } == 0 {
+				m := st.st_mode & os.s_ifmt
+				if m == os.s_ifdir {
+					res.directories << name
+				} else if m == os.s_ifreg {
+					res.files << name
+				}
+			}
+		} else {
+			full := if has_slash { dir + name } else { dir + '/' + name }
+			if fst := os.stat(full) {
+				ft := fst.get_filetype()
+				if ft == .directory {
+					res.directories << name
+				} else if ft == .regular {
+					res.files << name
+				}
+			}
+		}
+		return
+	}
+	if build_vfs_cpath_buf(cptr, 4096, dir, has_slash, bptr, nlen) {
+		cpath := unsafe { &char(cptr) }
+		if unsafe { C.lstat(cpath, &lst) } == 0 {
+			lm := lst.st_mode & os.s_ifmt
+			if lm == os.s_iflnk {
+				res.symlinks << name
+				if unsafe { C.stat(cpath, &st) } == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
+						res.directories << name
+					} else if m == os.s_ifreg {
+						res.files << name
+					}
+				}
+			} else if lm == os.s_ifdir {
+				res.directories << name
+			} else if lm == os.s_ifreg {
+				res.files << name
+			}
+		}
+	} else {
+		full := if has_slash { dir + name } else { dir + '/' + name }
+		if flst := os.lstat(full) {
+			lft := flst.get_filetype()
+			if lft == .symbolic_link {
+				res.symlinks << name
+				if fst := os.stat(full) {
+					ft := fst.get_filetype()
+					if ft == .directory {
+						res.directories << name
+					} else if ft == .regular {
+						res.files << name
+					}
+				}
+			} else if lft == .directory {
+				res.directories << name
+			} else if lft == .regular {
+				res.files << name
+			}
+		}
+	}
+}
+
+@[direct_array_access]
+fn append_getdents64_accessible_chunk(mut res fs.AccessibleEntries, dir string, has_slash bool, buf &u8, nread int) {
+	mut bpos := 0
+	for bpos + 19 <= nread {
+		reclen := unsafe { int(u16(buf[bpos + 16]) | (u16(buf[bpos + 17]) << 8)) }
+		if reclen < 20 || bpos + reclen > nread {
+			break
+		}
+		dt := unsafe { buf[bpos + 18] }
+		bptr := unsafe { buf + bpos + 19 }
+		max_nlen := reclen - 19
+		mut nlen := 0
+		for nlen < max_nlen && unsafe { bptr[nlen] } != 0 {
+			nlen++
+		}
+		bpos += reclen
+		if nlen == 0 || (nlen == 1 && unsafe { bptr[0] } == `.`)
+			|| (nlen == 2 && unsafe { bptr[0] == `.` && bptr[1] == `.` }) {
+			continue
+		}
+		sptr := unsafe { malloc_noscan(nlen + 1) }
+		if isnil(sptr) {
+			continue
+		}
+		unsafe {
+			vmemcpy(sptr, bptr, nlen)
+			sptr[nlen] = 0
+		}
+		name := unsafe { tos(sptr, nlen) }
+		if dt == vfs_dt_reg {
+			if res.files.len == 0 {
+				res.files = []string{cap: 8}
+			}
+			res.files << name
+		} else if dt == vfs_dt_dir {
+			if res.directories.len == 0 {
+				res.directories = []string{cap: 4}
+			}
+			res.directories << name
+		} else {
+			append_vfs_special_entry(mut res, dir, has_slash, name, dt, bptr, nlen)
+		}
+	}
+}
+
+@[noinline]
+fn get_accessible_entries_raw_linux(dir string) (fs.AccessibleEntries, u8) {
+	$if linux && !freestanding && !syscalls {
+		if dir == '' || dir.ends_with('/.pnpm') {
+			return fs.AccessibleEntries{}, 0
+		}
+		mut overflow := []u8{}
+		head_ptr, n1, scan_status, owns_head := read_os_dir_raw_linux(dir, mut overflow)
+		if scan_status == 2 {
+			if owns_head && !isnil(head_ptr) {
+				unsafe {
+					mem.free_noscan(head_ptr)
+				}
+			}
+			if overflow.cap > 0 {
+				unsafe {
+					overflow.free()
+				}
+			}
+			return fs.AccessibleEntries{}, 2
+		}
+		if scan_status != 1 {
+			if owns_head && !isnil(head_ptr) {
+				unsafe {
+					mem.free_noscan(head_ptr)
+				}
+			}
+			if overflow.cap > 0 {
+				unsafe {
+					overflow.free()
+				}
+			}
+			return fs.AccessibleEntries{}, 0
+		}
+		mut res := fs.AccessibleEntries{}
+		has_slash := dir[dir.len - 1] == `/` || dir[dir.len - 1] == `\\`
+		if n1 > 0 && !isnil(head_ptr) {
+			append_getdents64_accessible_chunk(mut res, dir, has_slash, head_ptr, n1)
+		}
+		if overflow.len > 0 {
+			append_getdents64_accessible_chunk(mut res, dir, has_slash, &u8(overflow.data),
+				overflow.len)
+		}
+		if owns_head && !isnil(head_ptr) {
+			unsafe {
+				mem.free_noscan(head_ptr)
+			}
+		}
+		if overflow.cap > 0 {
+			unsafe {
+				overflow.free()
+			}
+		}
+		if res.files.len > 1 {
+			res.files.sort()
+		}
+		if res.directories.len > 1 {
+			res.directories.sort()
+		}
+		if res.symlinks.len > 1 {
+			res.symlinks.sort()
+		}
+		return res, 1
+	}
+	return fs.AccessibleEntries{}, 0
 }
 
 // get_accessible_entries returns cached directory listings for `path`.
@@ -1432,9 +1805,21 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	}
 	c.shards[si].mu.runlock()
 
-	res := c.base.get_accessible_entries(path)
-	is_missing_dir := !known_dir && res.files.len == 0 && res.directories.len == 0
-		&& res.symlinks.len == 0 && c.is_os_fs && c.probe_os_kind(norm) != vfs_kind_dir
+	mut res := fs.AccessibleEntries{}
+	mut raw_status := u8(0)
+	$if linux && !freestanding && !syscalls {
+		if c.is_os_fs && norm != '' && !needs_path_norm(norm) {
+			res, raw_status = get_accessible_entries_raw_linux(norm)
+		}
+	}
+	mut is_missing_dir := false
+	if raw_status == 2 {
+		is_missing_dir = true
+	} else if raw_status == 0 {
+		res = c.base.get_accessible_entries(path)
+		is_missing_dir = !known_dir && res.files.len == 0 && res.directories.len == 0
+			&& res.symlinks.len == 0 && c.is_os_fs && c.probe_os_kind(norm) != vfs_kind_dir
+	}
 	c.shards[si].mu.lock()
 	if is_missing_dir {
 		c.shards[si].dirs_scanned.set(norm, 2)
