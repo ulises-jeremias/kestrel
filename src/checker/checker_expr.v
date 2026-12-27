@@ -696,6 +696,11 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 	}
 }
 
+@[noinline]
+fn (mut c Checker) check_identifier_flow_slow(node mem.NodeId, decl_ty mem.TypeId) mem.TypeId {
+	return c.get_flow_type_of_reference(node, decl_ty, decl_ty, mem.nil_node_id)
+}
+
 fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 	atom := c.sf.tree.identifier_atom(node)
 	if atom != mem.empty_atom_id {
@@ -722,7 +727,10 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 			return c.check_identifier_unresolved(node, atom)
 		}
 		decl_ty := c.get_type_of_symbol(sym_id)
-		return c.get_flow_type_of_reference(node, decl_ty, decl_ty, mem.nil_node_id)
+		if isnil(c.bf) || c.bf.flows.nodes.len <= 1 || c.bf.flow_of(node) == mem.nil_flow_id {
+			return decl_ty
+		}
+		return c.check_identifier_flow_slow(node, decl_ty)
 	}
 	return c.check_identifier_text_fallback(node)
 }

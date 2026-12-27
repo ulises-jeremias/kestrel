@@ -557,6 +557,11 @@ fn (mut c Checker) ctx_has_tp_cache_store(mut ctx InferenceContext, ty mem.TypeI
 
 @[noinline]
 fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in mem.TypeId, d_in &TypeData) bool {
+	if ctx.has_tp_cache.count() > 0 {
+		if cached := ctx.has_tp_cache.get(u64(ty_in)) {
+			return cached == 2
+		}
+	}
 	mut ty := ty_in
 	if d_in.kind == .type_reference || d_in.kind == .evolving_array {
 		for _ in 0 .. 6 {
@@ -592,21 +597,6 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		}
 	}
 	d0 := if ty == ty_in { d_in } else { c.store.get(ty) }
-	if ctx.tp_bloom_mask != 0
-		&& (d0.kind in [.union, .intersection, .template_literal, .tuple, .type_reference, .index,
-			.string_mapping, .indexed_access, .substitution, .conditional, .mapped]
-			|| (d0.object_flags & (of_single_signature_type | of_instantiated)) != 0
-			|| (d0.kind == .object && d0.symbol == nil_global_symbol_id)) {
-		tmask, texact := c.compute_type_tp_mask(ty, 0)
-		if texact && (tmask & ctx.tp_bloom_mask) == 0 {
-			if tmask == 0 && (d0.kind in [.union, .intersection, .tuple, .type_reference]
-				|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
-					&& c.store.get_members_id(ty) != 0)) {
-				c.store.set_tp_var_bits(ty, 4)
-			}
-			return false
-		}
-	}
 	if d0.kind == .type_reference && d0.scalar1 >= 2 && d0.scalar1 <= 4 {
 		mut all_const := true
 		mut has_any_tp := false
@@ -633,9 +623,50 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			return false
 		}
 	}
-	if ctx.has_tp_cache.count() > 0 {
+	if d0.kind == .union && d0.scalar1 <= 4 {
+		mut all_const := true
+		mut has_any_tp := false
+		for i in 0 .. d0.scalar1 {
+			arg := c.store.type_list_at(d0.scalar0 + i)
+			if arg == mem.nil_type_id {
+				continue
+			}
+			ad := c.store.get(arg)
+			if ad.kind == .type_parameter {
+				has_any_tp = true
+				if ctx.find_param_index(arg) >= 0 {
+					return true
+				}
+			} else if (ad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
+				atv := c.store.get_tp_var_bits(arg)
+				if (atv & 4) == 0 || (atv & 8) != 0 {
+					all_const = false
+				}
+			}
+		}
+		if all_const && !has_any_tp {
+			c.store.set_tp_var_bits(ty, 4)
+			return false
+		}
+	}
+	if ty != ty_in && ctx.has_tp_cache.count() > 0 {
 		if cached := ctx.has_tp_cache.get(u64(ty)) {
 			return cached == 2
+		}
+	}
+	if ctx.tp_bloom_mask != 0
+		&& (d0.kind in [.union, .intersection, .template_literal, .tuple, .type_reference, .index,
+			.string_mapping, .indexed_access, .substitution, .conditional, .mapped]
+			|| (d0.object_flags & (of_single_signature_type | of_instantiated)) != 0
+			|| (d0.kind == .object && d0.symbol == nil_global_symbol_id)) {
+		tmask, texact := c.compute_type_tp_mask(ty, 0)
+		if texact && (tmask & ctx.tp_bloom_mask) == 0 {
+			if tmask == 0 && (d0.kind in [.union, .intersection, .tuple, .type_reference]
+				|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
+					&& c.store.get_members_id(ty) != 0)) {
+				c.store.set_tp_var_bits(ty, 4)
+			}
+			return false
 		}
 	}
 	ctx.tp_seen_small_len = 0
@@ -2209,14 +2240,16 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				}
 			}
 		} else {
-			mut all_tp := true
+			mut all_simple := true
 			for ti in 0 .. td.scalar1 {
-				if c.store.kind(c.store.type_list_at(td.scalar0 + ti)) != .type_parameter {
-					all_tp = false
+				tad := c.store.get(c.store.type_list_at(td.scalar0 + ti))
+				if tad.kind != .type_parameter
+					&& (tad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
+					all_simple = false
 					break
 				}
 			}
-			if all_tp {
+			if all_simple {
 				sd := c.store.get(source)
 				if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
 					&& sd.kind == .type_reference && sd.scalar1 == td.scalar1
@@ -2225,6 +2258,9 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 						|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
 					for ti in 0 .. td.scalar1 {
 						targ_i := c.store.type_list_at(td.scalar0 + ti)
+						if c.store.kind(targ_i) != .type_parameter {
+							continue
+						}
 						idx := ctx.find_param_index(targ_i)
 						if idx >= 0 && !ctx.inferences[idx].is_fixed {
 							sarg_i := c.store.type_list_at(sd.scalar0 + ti)
