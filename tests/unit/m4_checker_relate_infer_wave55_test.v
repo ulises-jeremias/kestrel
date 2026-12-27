@@ -232,3 +232,35 @@ export function nestedTrigger() {
 		assert r2.diagnostics.len == 0, 'expected 0 errors in fast, got ${r2.diagnostics.len}: ${r2.diagnostics}'
 	}
 }
+
+fn test_w56_nested_variance_probe_preserves_sig_rel_depth() {
+	src := '
+interface ChainA<T> {
+	step(cb: (b: ChainB<T>) => void): ChainB<ChainA<T>>;
+}
+interface ChainB<T> {
+	next(cb: (a: ChainA<T>) => void): ChainA<ChainB<T>>;
+}
+interface Outer<T> {
+	run(a: ChainA<T>): ChainB<T>;
+}
+
+export function checkNestedVariance(
+	o1: Outer<string>,
+	o2: Outer<string | number>,
+	c1: ChainA<string>
+): Outer<string | number> {
+	const x: ChainA<string | number> = c1;
+	void x;
+	return o1 as Outer<string | number> | typeof o2;
+}
+'
+	r_st := w55_check_files({
+		'w56_nested_var.ts': src
+	}, .single_threaded, 1)
+	assert r_st.diagnostics.len == 0, 'expected 0 errors in single_threaded, got ${r_st.diagnostics.len}: ${r_st.diagnostics}'
+	r_fast := w55_check_files({
+		'w56_nested_var.ts': src
+	}, .fast, 2)
+	assert r_fast.diagnostics.len == 0, 'expected 0 errors in fast, got ${r_fast.diagnostics.len}: ${r_fast.diagnostics}'
+}

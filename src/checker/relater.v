@@ -3474,6 +3474,8 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	prev_probe := c.in_variance_probe
 	prev_unm := c.variance_unmeasurable
 	prev_sig_depth := c.sig_rel_depth
+	prev_sig_cycle := c.sig_cycle_hit
+	c.sig_cycle_hit = false
 	for i in 0 .. n {
 		if ((packed >> u32(i * 4)) & u64(0xf)) != 0 {
 			continue
@@ -3509,10 +3511,10 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 
 		c.in_variance_probe = true
 		c.variance_unmeasurable = false
-		c.sig_rel_depth = 0
+		c.sig_rel_depth = prev_sig_depth
 		cov := c.is_type_assignable_to(t_sub, t_super)
 		contra := if !c.variance_unmeasurable {
-			c.sig_rel_depth = 0
+			c.sig_rel_depth = prev_sig_depth
 			c.is_type_assignable_to(t_super, t_sub)
 		} else {
 			false
@@ -3521,7 +3523,7 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		if c.variance_unmeasurable {
 			v = 6
 		} else if cov && contra {
-			c.sig_rel_depth = 0
+			c.sig_rel_depth = prev_sig_depth
 			v = if c.is_type_assignable_to(t_other, t_super) { u64(5) } else { u64(4) }
 		} else if cov {
 			v = 1
@@ -3532,9 +3534,15 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		}
 		packed |= v << u32(i * 4)
 	}
+	probe_sig_cycle := c.sig_cycle_hit
 	c.in_variance_probe = prev_probe
 	c.variance_unmeasurable = prev_unm
 	c.sig_rel_depth = prev_sig_depth
+	c.sig_cycle_hit = prev_sig_cycle || probe_sig_cycle
+	if !prev_probe && prev_sig_depth > 0 && probe_sig_cycle {
+		c.type_variances.delete(u64(target_type))
+		return 0
+	}
 	c.type_variances.set(u64(target_type), packed)
 	return packed
 }
