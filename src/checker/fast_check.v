@@ -21,7 +21,7 @@ const facts_max_workers = 64
 const facts_fact_mask = (u64(1) << 40) - 1
 const facts_thread_mask = ((u64(1) << 16) - 1) << 40
 const facts_waited_bit = u64(1) << 63
-const facts_wait_step_ns = i64(200_000)
+const facts_wait_step_ns = i64(2_000_000)
 const facts_longest_wait_ms = i64(50)
 
 struct FactShard {
@@ -283,6 +283,12 @@ pub const sig_tp_mask_cache_mask = u64(2047)
 pub const anon_obj_cache_slots = 4096
 pub const anon_obj_cache_mask = u64(4095)
 
+pub const promoted_inst_words = 2048
+pub const promoted_inst_mask = u64((2048 * 64) - 1)
+pub const promoted_sig_words = 1024
+pub const promoted_sig_mask = u64((1024 * 64) - 1)
+pub const bf_has_mod_words = 512
+
 pub struct AnonObjSlot {
 pub mut:
 	hash      u64
@@ -292,10 +298,13 @@ pub mut:
 
 pub struct UnionCallRing {
 pub mut:
-	slots             [union_ring_slots]UnionCallSlot
-	tp_mask_slots     [tp_mask_cache_slots]TpMaskSlot
-	sig_tp_mask_slots [sig_tp_mask_cache_slots]TpMaskSlot
-	anon_obj_slots    [anon_obj_cache_slots]AnonObjSlot
+	slots              [union_ring_slots]UnionCallSlot
+	tp_mask_slots      [tp_mask_cache_slots]TpMaskSlot
+	sig_tp_mask_slots  [sig_tp_mask_cache_slots]TpMaskSlot
+	anon_obj_slots     [anon_obj_cache_slots]AnonObjSlot
+	promoted_inst_bits [promoted_inst_words]u64
+	promoted_sig_bits  [promoted_sig_words]u64
+	bf_has_mod_bits    [bf_has_mod_words]u64
 }
 
 // ============================================================================
@@ -1063,19 +1072,9 @@ pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken
 	})
 }
 
-pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts CheckerPoolOptions) CheckResult {
-	cancel := pool_opts.cancel
-	t0 := time.ticks()
+@[noinline]
+fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPoolOptions, trace_mem bool) (&FastWorkerShared, &FactsInWork, &UnionCallRing, &ResSymL2Slot, &u64, bool) {
 	n := env.files.len
-	if n == 0 {
-		return CheckResult{
-			diagnostics: env.merge_diagnostics.clone()
-		}
-	}
-	trace_mem := os.getenv('KESTREL_TRACE_MEM') == '1'
-	rss_pre := if trace_mem { trace_proc_rss_mb() } else { 0.0 }
-
-	eff_workers := if worker_count < 1 { 1 } else { worker_count }
 	size_hint := env.symbols.len
 	mut store := new_type_store_sized(true, env.atoms, size_hint)
 	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
@@ -1110,7 +1109,6 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	sym_cache.tags[2] = u64(eff_workers)
 	sym_cache.tags[3] = u64(res_sym_l2_ptr)
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
-	has_flow_release := pool_opts.release_flows_after_check
 	has_release := has_leaf_release
 	queue := new_file_queue_internal(env, eff_workers)
 	mut tracker := new_file_part_tracker(eff_workers)
@@ -1118,15 +1116,14 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	if has_release {
 		tracker.set_in_flight(in_flight)
 	}
-
-	mut shared_state := &FastWorkerShared{
+	shared_state := &FastWorkerShared{
 		env:                  unsafe { env }
 		store:                store
 		rels:                 rels
 		sym_cache:            sym_cache
 		queue:                queue
 		tracker:              tracker
-		cancel:               unsafe { cancel }
+		cancel:               unsafe { pool_opts.cancel }
 		outcomes:             []FastFileOutcome{len: n}
 		trace_mem:            trace_mem
 		leaf_release_allowed: pool_opts.leaf_release_allowed
@@ -1134,6 +1131,60 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		has_release:          has_release
 		in_flight:            in_flight
 	}
+	return shared_state, facts, union_rings_ptr, res_sym_l2_ptr, in_flight, has_release
+}
+
+@[noinline]
+fn teardown_fast_store_and_caches(mut shared_state FastWorkerShared, mut facts &FactsInWork, union_rings_ptr &UnionCallRing, res_sym_l2_ptr &ResSymL2Slot, trace_mem bool) {
+	for i in 0 .. 5 {
+		shared_state.rels[i].free()
+	}
+	shared_state.store.free()
+	shared_state.sym_cache.tags[0] = 0
+	shared_state.sym_cache.tags[1] = 0
+	shared_state.sym_cache.tags[2] = 0
+	shared_state.sym_cache.tags[3] = 0
+	if !isnil(facts) {
+		facts.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(facts)
+			}
+		}
+	}
+	unsafe {
+		mem.free_noscan(union_rings_ptr)
+		mem.free_noscan(res_sym_l2_ptr)
+	}
+	shared_state.sym_cache.free()
+	$if !gcboehm ? {
+		unsafe {
+			free(shared_state.store)
+			free(shared_state.sym_cache)
+		}
+	}
+	if trace_mem {
+		eprintln('  rss_post_free=${trace_proc_rss_mb():.1f}MB')
+	}
+}
+
+pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts CheckerPoolOptions) CheckResult {
+	cancel := pool_opts.cancel
+	t0 := time.ticks()
+	n := env.files.len
+	if n == 0 {
+		return CheckResult{
+			diagnostics: env.merge_diagnostics.clone()
+		}
+	}
+	trace_mem := os.getenv('KESTREL_TRACE_MEM') == '1'
+	rss_pre := if trace_mem { trace_proc_rss_mb() } else { 0.0 }
+
+	eff_workers := if worker_count < 1 { 1 } else { worker_count }
+	has_leaf_release := pool_opts.leaf_release_allowed.len == n
+	has_flow_release := pool_opts.release_flows_after_check
+	mut shared_state, mut facts, union_rings_ptr, res_sym_l2_ptr, in_flight, has_release := setup_fast_check_shared(env,
+		eff_workers, pool_opts, trace_mem)
 
 	if eff_workers == 1 {
 		fast_worker_loop(0, mut shared_state)
@@ -1160,44 +1211,16 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
 	recheck_count := u64(recheck_indices.len)
 	elapsed_shared := u64(time.ticks() - t0)
-	store.reclaim_retired()
-	sym_cache.reclaim_retired()
+	shared_state.store.reclaim_retired()
+	shared_state.sym_cache.reclaim_retired()
 	if trace_mem {
-		emit_fast_check_mem_trace(env, store, rels, sym_cache, shared_state, eff_workers,
-			rss_pre)
+		emit_fast_check_mem_trace(env, shared_state.store, shared_state.rels, shared_state.sym_cache,
+			shared_state, eff_workers, rss_pre)
 	}
-	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
-		parts_helped_val)
-	for i in 0 .. 5 {
-		rels[i].free()
-	}
-	store.free()
-	sym_cache.tags[0] = 0
-	sym_cache.tags[1] = 0
-	sym_cache.tags[2] = 0
-	sym_cache.tags[3] = 0
-	if !isnil(facts) {
-		facts.free()
-		$if !gcboehm ? {
-			unsafe {
-				free(facts)
-			}
-		}
-	}
-	unsafe {
-		mem.free_noscan(union_rings_ptr)
-		mem.free_noscan(res_sym_l2_ptr)
-	}
-	sym_cache.free()
-	$if !gcboehm ? {
-		unsafe {
-			free(store)
-			free(sym_cache)
-		}
-	}
-	if trace_mem {
-		eprintln('  rss_post_free=${trace_proc_rss_mb():.1f}MB')
-	}
+	mut stats := collect_checker_stats(env, shared_state.store, shared_state.rels, elapsed_shared,
+		u64(n), recheck_count, parts_helped_val)
+	teardown_fast_store_and_caches(mut shared_state, mut facts, union_rings_ptr, res_sym_l2_ptr,
+		trace_mem)
 
 	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
 		rechecked = run_fast_recheck_pass(env, cancel, recheck_indices, mut shared_state,
@@ -1215,12 +1238,12 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 			mem.free_noscan(in_flight)
 		}
 	}
-	queue.free()
-	tracker.free()
+	shared_state.queue.free()
+	shared_state.tracker.free()
 	$if !gcboehm ? {
 		unsafe {
-			free(queue)
-			free(tracker)
+			free(shared_state.queue)
+			free(shared_state.tracker)
 			free(shared_state)
 		}
 	}
