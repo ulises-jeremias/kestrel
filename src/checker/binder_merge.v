@@ -208,6 +208,7 @@ pub mut:
 	identity_local_to_global    bool
 	owned_atoms                 &mem.AtomTable = unsafe { nil }
 	last_edge_map               mem.FlatMapU32 // (u32(gid) << 1) | u32(is_export) -> tail SymbolChildEdge id
+	next_merge_pad              [7]u64
 	next_merge_sym              u64
 }
 
@@ -966,12 +967,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 				p2++
 			}
 		}
-		use_parallel := n_files >= 256 && env.local_to_global_cap >= 24_000
+		use_parallel := n_files >= 128 && env.local_to_global_cap >= 24_000
 		cpus := effective_fast_cpus()
 		n_workers := if use_parallel {
-			mut target_w := if env.local_to_global_cap >= 100_000 && n_files >= 384 {
+			mut target_w := if env.local_to_global_cap >= 100_000 && n_files >= 128 {
 				8
-			} else if env.local_to_global_cap >= 30_000 && n_files >= 192 {
+			} else if env.local_to_global_cap >= 25_000 && n_files >= 96 {
 				4
 			} else {
 				2
@@ -1696,7 +1697,8 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 	mut decl_data := unsafe { &SymbolDecl(nil) }
 	mut decl_len := 0
 	mut decl_cap := 0
-	mut batch := if heavy_len > 0 { 1 } else { 16 }
+	small_batch := if n - heavy_len > 1024 { 64 } else { 16 }
+	mut batch := if heavy_len > 0 { 1 } else { small_batch }
 	for {
 		cur_batch := batch
 		old_f := stdatomic.fetch_add_u64(&env.next_merge_sym, u64(cur_batch))
@@ -1704,7 +1706,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 			break
 		}
 		if cur_batch == 1 && int(old_f) >= heavy_len {
-			batch = 16
+			batch = small_batch
 		}
 		end_f := if int(old_f) + cur_batch > n { n } else { int(old_f) + cur_batch }
 		for ord_idx in int(old_f) .. end_f {
@@ -1735,6 +1737,14 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 			bf_decl_nodes := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			mut sym_ep := unsafe { &env_syms[sym_base + 1] }
 			for s_i in 1 .. sym_n {
+				$if !tinyc {
+					if (s_i & 3) == 0 && s_i + 8 < sym_n {
+						unsafe {
+							C.__builtin_prefetch(&bf_syms[s_i + 8], 0, 1)
+							C.__builtin_prefetch(sym_ep + 8, 1, 1)
+						}
+					}
+				}
 				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
 				d_len := lsym.decl_len

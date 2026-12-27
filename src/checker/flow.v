@@ -27,6 +27,7 @@ mut:
 	can_bloom_skip  bool
 	can_memo        bool
 	active_labels   int
+	shared_bloom    u64
 	bloom_bit       u64
 	prop_len        int
 	prop_atoms      [8]mem.AtomId
@@ -218,6 +219,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.can_bloom_skip = false
 	state.can_memo = false
 	state.active_labels = 0
+	state.shared_bloom = 0
 	state.bloom_bit = 0
 	if state.extra_atoms.len > 0 {
 		state.extra_atoms.clear()
@@ -486,6 +488,22 @@ fn (mut c Checker) fill_reference_chain(node_in mem.NodeId, mut state FlowAnalys
 fn (c &Checker) is_matching_reference(expr mem.NodeId, state &FlowAnalysisState) bool {
 	if expr == mem.nil_node_id || state.prop_len == 0 {
 		return false
+	}
+	if state.prop_len == 1 {
+		k0 := c.sf.kind(expr)
+		if k0 == .identifier {
+			a := c.sf.tree.identifier_atom(expr)
+			if a != mem.empty_atom_id {
+				return a == state.prop_atoms[0]
+			}
+			return c.sf.tree.identifier_text(expr) == c.atom_text(state.prop_atoms[0])
+		}
+		if k0 == .this_keyword {
+			return state.prop_atoms[0] == this_flow_atom
+		}
+		if k0 != .parenthesized_expression {
+			return false
+		}
 	}
 	mut idx := state.prop_len - 1
 	mut cur := flow_skip_parens(c.sf, expr)
@@ -1662,7 +1680,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		state.depth++
 		res_lin := c.get_type_at_flow_node_worker(flow_id, mut state)
 		state.depth--
-		if can_sub_memo {
+		if can_sub_memo && c.flow_state_entries.len < 4096 {
 			c.save_flow_state_memo(flow_id, sub_hash, &state, res_lin)
 		}
 		return res_lin
@@ -1683,16 +1701,22 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			return memo_hit
 		}
 	}
+	sbit := u64(1) << (u32(flow_id) & 63)
 	mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-	if cached := fvp.get(u64(flow_id)) {
-		return cached
+	if (state.shared_bloom & sbit) != 0 {
+		if cached := fvp.get(u64(flow_id)) {
+			return cached
+		}
 	}
-	ant_len := c.bf.flows.antecedent_len(flow_id)
-	if (fn_flags & binder.flow_loop_label) != 0 && ant_len > 0 {
-		return c.resolve_flow_loop_label(flow_id_in, flow_id, hops, ant_len, mut state)
+	if (fn_flags & binder.flow_loop_label) != 0 {
+		ant_len := c.bf.flows.antecedent_len(flow_id)
+		if ant_len > 0 {
+			return c.resolve_flow_loop_label(flow_id_in, flow_id, hops, ant_len, mut state)
+		}
 	}
-	// Break cycles at non-loop labels with never_type (lattice bottom) so back-edges do not widen
+	// Break cycles at labels with never_type (lattice bottom) so back-edges do not widen
 	// narrowed references back to declared_type.
+	state.shared_bloom |= sbit
 	fvp.set(u64(flow_id), c.store.never_type)
 	state.active_labels++
 	state.depth++
@@ -1700,11 +1724,13 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	state.depth--
 	state.active_labels--
 	fvp.set(u64(flow_id), res)
-	if can_lbl_memo {
+	if can_lbl_memo && c.flow_state_entries.len < 4096 {
 		c.save_flow_state_memo(flow_id, lbl_hash, &state, res)
 	}
 	if hops > 2 && flow_id_in != flow_id
-		&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
+		&& (unsafe { flow_nodes[flow_id_in].flags } & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
+		sbit_in := u64(1) << (u32(flow_id_in) & 63)
+		state.shared_bloom |= sbit_in
 		fvp.set(u64(flow_id_in), res)
 	}
 	return res
@@ -1829,6 +1855,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
 	// Evaluate pre-loop antecedent first so narrowed variables do not widen back to declared_type
 	// when never reassigned inside the loop body.
+	state.shared_bloom |= u64(1) << (u32(flow_id) & 63)
 	fvp.set(u64(flow_id), c.store.never_type)
 	state.active_labels++
 	state.depth++
@@ -1883,6 +1910,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	fvp.set(u64(flow_id), res)
 	if hops > 2 && flow_id_in != flow_id
 		&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
+		state.shared_bloom |= u64(1) << (u32(flow_id_in) & 63)
 		fvp.set(u64(flow_id_in), res)
 	}
 	return res
