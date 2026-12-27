@@ -6,27 +6,8 @@ import diag
 import fs
 import mem
 import module as tsmod
+import sync
 import sync.stdatomic
-
-fn C.__builtin_prefetch(addr voidptr, rw int, locality int)
-
-@[inline]
-fn merge_prefetch_r(addr voidptr) {
-	$if !tinyc {
-		unsafe {
-			C.__builtin_prefetch(addr, 0, 1)
-		}
-	}
-}
-
-@[inline]
-fn merge_prefetch_w(addr voidptr) {
-	$if !tinyc {
-		unsafe {
-			C.__builtin_prefetch(addr, 1, 3)
-		}
-	}
-}
 
 pub struct SymbolDecl {
 pub:
@@ -192,6 +173,8 @@ pub mut:
 	bound_files              []&binder.BoundFile
 	file_idx_by_id           mem.FlatMapU32 // FileId -> 0-based index in files
 	file_by_path             map[string]mem.FileId
+	file_by_path_mu          sync.Mutex
+	file_by_path_ready       u64
 	symbols                  []CompactGlobalSymbol // indexed by GlobalSymbolId (0 = nil)
 	local_to_global_flat     &u32 = unsafe { nil } // flat unmanaged array (fallback when !identity_local_to_global)
 	local_to_global_cap      int
@@ -231,6 +214,8 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 	mut total_syms := 64
 	mut file_sym_base := []u32{len: files.len}
 	mut file_sym_len := []u32{len: files.len}
+	mut file_idx_by_id := mem.new_flat_map_u32(if files.len < 8 { 8 } else { files.len })
+	mut total_identifiers := u64(0)
 	mut flat_len := 1
 	for i in 0 .. files.len {
 		n_syms := if i < bound_files.len { bound_files[i].symbols.items.len } else { 1 }
@@ -238,6 +223,9 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		file_sym_len[i] = u32(n_syms)
 		flat_len += n_syms
 		total_syms += n_syms
+		sf := files[i]
+		file_idx_by_id.set(u32(sf.file_id), u32(i))
+		total_identifiers += u64(sf.identifier_count)
 	}
 	sym_cap := total_syms + 4096
 	sym_ptr := mem.alloc_noscan_array[CompactGlobalSymbol](sym_cap)
@@ -255,7 +243,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		options:               options
 		files:                 files
 		bound_files:           bound_files
-		file_idx_by_id:        mem.new_flat_map_u32(if files.len < 8 { 8 } else { files.len })
+		file_idx_by_id:        file_idx_by_id
 		symbols:               syms_arr
 		local_to_global_cap:   flat_len
 		file_sym_base:         file_sym_base
@@ -271,30 +259,16 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		} else {
 			(resolved_imports.len * 2) / 3 + 16
 		})
+		total_identifiers:     total_identifiers
 		unmanaged_symbols:     true
 		owned_atoms:           owned_atoms_ptr
 	}
 
-	for i, sf in files {
-		env.file_idx_by_id.set(u32(sf.file_id), u32(i))
-		if sf.path != '' {
-			env.file_by_path[sf.path] = sf.file_id
-		}
-		if sf.file_name != '' && sf.file_name != sf.path {
-			env.file_by_path[sf.file_name] = sf.file_id
-			if sf.file_name.contains('\\') || sf.file_name.contains('/./')
-				|| sf.file_name.contains('/../') || sf.file_name.contains('//') {
-				norm := fs.normalize_path(sf.file_name)
-				if norm != '' && norm != sf.file_name && norm != sf.path {
-					env.file_by_path[norm] = sf.file_id
-				}
-			}
-		}
-		env.total_identifiers += u64(sf.identifier_count)
-	}
-
 	mut last_src_fid := mem.nil_file_id
 	mut last_src_sf := unsafe { &ast.SourceFileData(nil) }
+	mut spec_cache_h := [256]u64{}
+	mut spec_cache_str := [256]string{}
+	mut spec_cache_atom := [256]mem.AtomId{}
 	for k, dst_fid in resolved_imports {
 		src_fid := mem.FileId(k >> 32)
 		nid := mem.NodeId(u32(k))
@@ -314,8 +288,23 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 			}
 			clean := strip_quotes(raw_spec)
 			if clean != '' {
-				env.resolved_import_specs.set((u64(src_fid) << 32) | u64(env.intern_atom(clean)),
-					dst_fid)
+				mut h := u64(14695981039346656037)
+				for ci in 0 .. clean.len {
+					h ^= u64(unsafe { clean.str[ci] })
+					h *= u64(1099511628211)
+				}
+				slot := int(h & 255)
+				mut satom := mem.empty_atom_id
+				if spec_cache_atom[slot] != mem.empty_atom_id && spec_cache_h[slot] == h
+					&& spec_cache_str[slot] == clean {
+					satom = spec_cache_atom[slot]
+				} else {
+					satom = env.intern_atom(clean)
+					spec_cache_h[slot] = h
+					spec_cache_str[slot] = clean
+					spec_cache_atom[slot] = satom
+				}
+				env.resolved_import_specs.set((u64(src_fid) << 32) | u64(satom), dst_fid)
 				if clean[0] != `.` && clean[0] != `/` && clean !in env.bare_spec_to_fid {
 					env.bare_spec_to_fid[clean] = dst_fid
 				}
@@ -882,9 +871,6 @@ fn count_single_file_merge(bf &binder.BoundFile) FileMergeCounts {
 	bf_overflow := unsafe { &binder.UnmanagedSymbolTableOverflow(bf.symbol_tables.overflow.data) }
 	bf_olen := bf.symbol_tables.overflow.len
 	for s_i in 1 .. sym_n {
-		if _likely_(s_i + 8 < sym_n) {
-			merge_prefetch_r(unsafe { &bf_syms[s_i + 8] })
-		}
 		ls := unsafe { &bf_syms[s_i] }
 		f_decls += int(ls.decl_len)
 		if ls.members != binder.nil_symbol_table_id && int(ls.members) < bf_tlen {
@@ -961,22 +947,26 @@ fn (mut env ProgramEnv) merge_all_files() {
 		file_m_start := unsafe { &int(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(int)))) }
 		file_e_start := unsafe { &int(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(int)))) }
 		file_edge_start := unsafe { &u32(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(u32)))) }
+		merge_order := unsafe { &int(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(int)))) }
 		file_counts := unsafe { &FileMergeCounts(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(FileMergeCounts)))) }
 		use_parallel := n_files >= 256 && env.local_to_global_cap >= 24_000
+		cpus := effective_fast_cpus()
 		n_workers := if use_parallel {
-			if env.local_to_global_cap >= 450_000 && n_files >= 1024 {
+			mut target_w := if env.local_to_global_cap >= 200_000 && n_files >= 512 {
 				8
-			} else if env.local_to_global_cap >= 250_000 && n_files >= 768 {
-				6
-			} else if env.local_to_global_cap >= 120_000 && n_files >= 512 {
+			} else if env.local_to_global_cap >= 60_000 && n_files >= 256 {
 				4
 			} else {
 				2
 			}
+			if target_w > cpus {
+				target_w = cpus
+			}
+			if target_w < 1 { 1 } else { target_w }
 		} else {
 			1
 		}
-		if use_parallel {
+		if use_parallel && n_workers > 1 && n_files >= 512 {
 			env.next_merge_cnt = 0
 			mut cnt_ths := []thread{cap: n_workers - 1}
 			for _ in 0 .. n_workers - 1 {
@@ -1000,8 +990,21 @@ fn (mut env ProgramEnv) merge_all_files() {
 		mut cur_chunk_len := 0
 		mut chunk_caps := []int{}
 		mut total_edges := 0
+		mut heavy_pos := 0
+		mut light_pos := n_files - 1
 		for f_idx in 0 .. n_files {
 			fc := unsafe { file_counts[f_idx] }
+			if env.bound_files[f_idx].symbols.items.len >= 1024 {
+				unsafe {
+					merge_order[heavy_pos] = f_idx
+				}
+				heavy_pos++
+			} else {
+				unsafe {
+					merge_order[light_pos] = f_idx
+				}
+				light_pos--
+			}
 			unsafe {
 				file_m_start[f_idx] = total_members
 				file_e_start[f_idx] = total_exports
@@ -1020,6 +1023,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 			}
 			cur_chunk_len += fc.decls
 		}
+		heavy_len := heavy_pos
 		mem.free_noscan(file_counts)
 		if cur_chunk_len > 0 {
 			chunk_caps << cur_chunk_len
@@ -1063,14 +1067,14 @@ fn (mut env ProgramEnv) merge_all_files() {
 			env.identity_local_to_global = true
 			// Parallel Phase 1A: populate env.symbols, decl_arena, parent, export_symbol, child_edges
 			env.next_merge_sym = 0
-			if use_parallel {
+			if use_parallel && n_workers > 1 {
 				mut ths := []thread{cap: n_workers - 1}
 				for _ in 0 .. n_workers - 1 {
-					ths << spawn env.merge_symbols_worker(file_decl_start, file_edge_start,
-						file_m_start, file_e_start, mem_kvs, exp_kvs)
+					ths << spawn env.merge_symbols_worker(merge_order, heavy_len, file_decl_start,
+						file_edge_start, file_m_start, file_e_start, mem_kvs, exp_kvs)
 				}
-				env.merge_symbols_worker(file_decl_start, file_edge_start, file_m_start,
-					file_e_start, mem_kvs, exp_kvs)
+				env.merge_symbols_worker(merge_order, heavy_len, file_decl_start, file_edge_start,
+					file_m_start, file_e_start, mem_kvs, exp_kvs)
 				for th in ths {
 					th.wait()
 				}
@@ -1078,8 +1082,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 					ths.free()
 				}
 			} else {
-				env.merge_symbols_worker(file_decl_start, file_edge_start, file_m_start,
-					file_e_start, mem_kvs, exp_kvs)
+				env.merge_symbols_worker(merge_order, heavy_len, file_decl_start, file_edge_start,
+					file_m_start, file_e_start, mem_kvs, exp_kvs)
 			}
 			if total_members >= 1024 && total_exports >= 1024 {
 				m_th := spawn populate_edge_map(&env.member_map, mem_kvs, total_members)
@@ -1096,6 +1100,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 		if !isnil(exp_kvs) {
 			mem.free_noscan(exp_kvs)
 		}
+		mem.free_noscan(merge_order)
 		mem.free_noscan(file_decl_start)
 		mem.free_noscan(file_m_start)
 		mem.free_noscan(file_e_start)
@@ -1237,32 +1242,33 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		if bf.symbol != mem.nil_symbol_id {
-			mod_gid := env.get_global_id(fid, bf.symbol)
+			mod_gid := env.get_global_by_idx(f_idx, bf.symbol)
 			env.module_symbols[f_idx] = mod_gid
 		}
 
 		// Merge script-file globals into env.globals (zero-alloc direct table scan when small/unmanaged)
-		if !bf.is_effective_external_module(&env.options) && !bf.is_external_module() {
+		is_script := !bf.is_effective_external_module(&env.options)
+		if is_script {
 			if bf.locals != binder.nil_symbol_table_id {
-				env.merge_table_to_global(f_idx, fid, bf, bf.locals, false)
+				env.merge_table_to_global(f_idx, bf, bf.locals, false)
 			}
 		}
 
 		// Merge UMD `export as namespace X` global exports
 		if bf.global_exports != binder.nil_symbol_table_id {
-			env.merge_table_to_global_reexports(fid, bf, bf.global_exports)
+			env.merge_table_to_global_reexports(f_idx, bf, bf.global_exports)
 		}
 
 		// Merge `declare global` blocks and `declare module "..."` ambient modules
 		for am in bf.ambient_modules {
 			if binder.is_global_scope_augmentation(sf, am.node) {
 				if am.symbol != mem.nil_symbol_id {
-					agid := env.get_global_id(fid, am.symbol)
+					agid := env.get_global_by_idx(f_idx, am.symbol)
 					env.merge_global_augmentation_block(f_idx, sf, bf, am.node, agid)
 				}
 			} else {
 				clean := strip_quotes(am.name)
-				agid := env.get_global_id(fid, am.symbol)
+				agid := env.get_global_by_idx(f_idx, am.symbol)
 				if agid != nil_global_symbol_id {
 					if existing := env.ambient_modules[clean] {
 						env.merge_symbol_data(existing, agid, false)
@@ -1318,13 +1324,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		// Also merge top-level `declare global` blocks in script files (not listed in bf.ambient_modules)
-		if !bf.is_effective_external_module(&env.options) && !bf.is_external_module()
-			&& (bf.has_global_aug || sf.module_augmentations.len > 0) {
+		if is_script && (bf.has_global_aug || sf.module_augmentations.len > 0) {
 			for st in sf.statement_nodes() {
 				if sf.kind(st) == .module_declaration && is_global_aug_node(sf, st) {
 					st_lsym := bf.symbol_of(st)
 					if st_lsym != mem.nil_symbol_id {
-						st_gid := env.get_global_id(fid, st_lsym)
+						st_gid := env.get_global_by_idx(f_idx, st_lsym)
 						if st_gid != nil_global_symbol_id {
 							env.merge_global_augmentation_block(f_idx, sf, bf, st, st_gid)
 						}
@@ -1334,7 +1339,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		for pam in bf.pattern_ambient_modules {
-			pgid := env.get_global_id(fid, pam.symbol)
+			pgid := env.get_global_by_idx(f_idx, pam.symbol)
 			if pgid != nil_global_symbol_id {
 				env.pattern_ambient_modules << PatternAmbientEntry{
 					pattern: pam.pattern
@@ -1733,21 +1738,26 @@ fn emit_parallel_table_edges(bf &binder.BoundFile, tbl &binder.SymbolTableData, 
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_start &u32, file_m_start &int, file_e_start &int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
+fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, file_decl_start &u32, file_edge_start &u32, file_m_start &int, file_e_start &int, mem_kvs &EdgeKV, exp_kvs &EdgeKV) {
 	n := env.bound_files.len
-	batch := if n < 2048 { 4 } else { 8 }
 	child_dir := env.child_edges.dir_ptr
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
 	mut edge_cur := EdgePageCursor{
 		child_dir: child_dir
 	}
+	mut batch := if heavy_len > 0 { 1 } else { 16 }
 	for {
-		old_f := stdatomic.fetch_add_u64(&env.next_merge_sym, u64(batch))
+		cur_batch := batch
+		old_f := stdatomic.fetch_add_u64(&env.next_merge_sym, u64(cur_batch))
 		if int(old_f) >= n {
 			break
 		}
-		end_f := if int(old_f) + batch > n { n } else { int(old_f) + batch }
-		for f_idx in int(old_f) .. end_f {
+		if cur_batch == 1 && int(old_f) >= heavy_len {
+			batch = 16
+		}
+		end_f := if int(old_f) + cur_batch > n { n } else { int(old_f) + cur_batch }
+		for ord_idx in int(old_f) .. end_f {
+			f_idx := unsafe { merge_order[ord_idx] }
 			bf := env.bound_files[f_idx]
 			sf := env.files[f_idx]
 			fid := sf.file_id
@@ -1778,13 +1788,6 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 			bf_decl_nodes := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			mut sym_ep := unsafe { &env_syms[sym_base + 1] }
 			for s_i in 1 .. sym_n {
-				if _likely_(s_i + 8 < sym_n) {
-					merge_prefetch_r(unsafe { &bf_syms[s_i + 8] })
-					merge_prefetch_w(unsafe { &sym_ep[8] })
-					if !isnil(decl_dst) {
-						merge_prefetch_w(unsafe { &decl_dst[8] })
-					}
-				}
 				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
 				d_len := lsym.decl_len
@@ -1955,7 +1958,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(file_decl_start &u32, file_edge_sta
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_table_to_global(f_idx int, fid mem.FileId, bf &binder.BoundFile, tbl_id binder.SymbolTableId, filter_internal bool) {
+fn (mut env ProgramEnv) merge_table_to_global(f_idx int, bf &binder.BoundFile, tbl_id binder.SymbolTableId, filter_internal bool) {
 	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
 		return
 	}
@@ -1978,7 +1981,7 @@ fn (mut env ProgramEnv) merge_table_to_global(f_idx int, fid mem.FileId, bf &bin
 					continue
 				}
 			}
-			src_gid := env.get_global_id(fid, lsym_id)
+			src_gid := env.get_global_by_idx(f_idx, lsym_id)
 			env.merge_into_global(f_idx, lsym_id, k, src_gid)
 		}
 		return
@@ -2013,7 +2016,7 @@ fn (mut env ProgramEnv) merge_table_to_global(f_idx int, fid mem.FileId, bf &bin
 			if lsym_id == mem.nil_symbol_id {
 				continue
 			}
-			src_gid := env.get_global_id(fid, lsym_id)
+			src_gid := env.get_global_by_idx(f_idx, lsym_id)
 			env.merge_into_global(f_idx, lsym_id, k, src_gid)
 		}
 		return
@@ -2028,14 +2031,14 @@ fn (mut env ProgramEnv) merge_table_to_global(f_idx int, fid mem.FileId, bf &bin
 		}
 		lsym_id := bf.symbol_tables.get(tbl_id, k)
 		if lsym_id != mem.nil_symbol_id {
-			src_gid := env.get_global_id(fid, lsym_id)
+			src_gid := env.get_global_by_idx(f_idx, lsym_id)
 			env.merge_into_global(f_idx, lsym_id, k, src_gid)
 		}
 	}
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_table_to_global_reexports(fid mem.FileId, bf &binder.BoundFile, tbl_id binder.SymbolTableId) {
+fn (mut env ProgramEnv) merge_table_to_global_reexports(f_idx int, bf &binder.BoundFile, tbl_id binder.SymbolTableId) {
 	if tbl_id == binder.nil_symbol_table_id || int(tbl_id) >= bf.symbol_tables.tables.len {
 		return
 	}
@@ -2051,7 +2054,7 @@ fn (mut env ProgramEnv) merge_table_to_global_reexports(fid mem.FileId, bf &bind
 			if glsym == mem.nil_symbol_id || gk == mem.empty_atom_id {
 				continue
 			}
-			src_gid := env.get_global_id(fid, glsym)
+			src_gid := env.get_global_by_idx(f_idx, glsym)
 			if src_gid == nil_global_symbol_id {
 				continue
 			}
@@ -2073,7 +2076,7 @@ fn (mut env ProgramEnv) merge_table_to_global_reexports(fid mem.FileId, bf &bind
 		if glsym == mem.nil_symbol_id {
 			continue
 		}
-		src_gid := env.get_global_id(fid, glsym)
+		src_gid := env.get_global_by_idx(f_idx, glsym)
 		if src_gid == nil_global_symbol_id {
 			continue
 		}
@@ -2094,7 +2097,8 @@ fn (mut env ProgramEnv) merge_global_augmentation_locals(f_idx int, sf &ast.Sour
 	if tbl == binder.nil_symbol_table_id {
 		return
 	}
-	env.merge_table_to_global(f_idx, sf.file_id, bf, tbl, true)
+	_ = sf
+	env.merge_table_to_global(f_idx, bf, tbl, true)
 }
 
 fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId) {
@@ -2752,11 +2756,39 @@ const esm_js_exts = ['.ts', '.tsx', '.d.ts', '.mts', '.d.mts', '.cts', '.d.cts']
 const esm_mjs_exts = ['.mts', '.d.mts', '.ts', '.tsx', '.d.ts']
 const esm_cjs_exts = ['.cts', '.d.cts', '.ts', '.tsx', '.d.ts']
 
+fn (env_in &ProgramEnv) ensure_file_by_path() {
+	if stdatomic.load_u64(unsafe { &env_in.file_by_path_ready }) != 0 {
+		return
+	}
+	mut env := unsafe { env_in }
+	env.file_by_path_mu.@lock()
+	if stdatomic.load_u64(&env.file_by_path_ready) == 0 {
+		for sf in env.files {
+			if sf.path != '' {
+				env.file_by_path[sf.path] = sf.file_id
+			}
+			if sf.file_name != '' && sf.file_name != sf.path {
+				env.file_by_path[sf.file_name] = sf.file_id
+				if sf.file_name.contains('\\') || sf.file_name.contains('/./')
+					|| sf.file_name.contains('/../') || sf.file_name.contains('//') {
+					norm := fs.normalize_path(sf.file_name)
+					if norm != '' && norm != sf.file_name && norm != sf.path {
+						env.file_by_path[norm] = sf.file_id
+					}
+				}
+			}
+		}
+		stdatomic.store_u64(&env.file_by_path_ready, 1)
+	}
+	env.file_by_path_mu.unlock()
+}
+
 pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec string) mem.FileId {
 	clean := strip_quotes(spec)
 	if clean == '' {
 		return mem.nil_file_id
 	}
+	env.ensure_file_by_path()
 	// Check explicit resolved_imports key (if keyed by import node elsewhere, caller can query resolve_import_node)
 	from_sf := env.source_file(from_file)
 	if !isnil(from_sf) {
