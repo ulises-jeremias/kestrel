@@ -189,50 +189,49 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	}
 	mut l2_base := unsafe { &ResSymL2Slot(nil) }
 	mut l2_idx := u64(0)
-	mut use_shared_sym := false
-	if rkey != 0 {
-		use_shared_sym = !isnil(c.store.shared_resolved_sym_cache)
-			&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx)
-		if use_shared_sym {
-			c.store.shared_resolved_sym_cache.prefetch_read(rkey)
+	if rkey != 0 && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
+		&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
+		l2_slots := if c.shared_sym_types.tags[4] != 0 {
+			int(c.shared_sym_types.tags[4])
+		} else {
+			res_sym_l2_slots
 		}
-		if !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
-			&& c.worker_id >= 0 && u64(c.worker_id) < c.shared_sym_types.tags[2] {
-			l2_slots := if c.shared_sym_types.tags[4] != 0 {
-				int(c.shared_sym_types.tags[4])
-			} else {
-				res_sym_l2_slots
-			}
-			l2_base = unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
-			l2_idx = (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 2)
-			l2_s0 := unsafe { &l2_base[l2_idx] }
-			if l2_s0.key == rkey {
-				cached := l2_s0.val
-				c.res_sym_l1_put(rkey, cached)
-				return GlobalSymbolId(cached - 1)
-			}
-			l2_s1 := unsafe { &l2_base[l2_idx + 1] }
-			if l2_s1.key == rkey {
-				cached := l2_s1.val
-				c.res_sym_l1_put(rkey, cached)
-				return GlobalSymbolId(cached - 1)
-			}
+		l2_base = unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
+		l2_idx = (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 2)
+		l2_s0 := unsafe { &l2_base[l2_idx] }
+		if l2_s0.key == rkey {
+			cached := l2_s0.val
+			c.res_sym_l1_put(rkey, cached)
+			return GlobalSymbolId(cached - 1)
 		}
-		if use_shared_sym {
-			if cached := c.store.shared_resolved_sym_cache.get(rkey) {
-				c.res_sym_l1_put(rkey, cached)
-				if !isnil(l2_base) {
-					mut l2_s0 := unsafe { &l2_base[l2_idx] }
-					mut l2_dst := if l2_s0.key == 0 || ((rkey >> 4) & 1) == 0 {
-						l2_s0
-					} else {
-						unsafe { &l2_base[l2_idx + 1] }
-					}
-					l2_dst.key = rkey
-					l2_dst.val = cached
+		l2_s1 := unsafe { &l2_base[l2_idx + 1] }
+		if l2_s1.key == rkey {
+			cached := l2_s1.val
+			c.res_sym_l1_put(rkey, cached)
+			return GlobalSymbolId(cached - 1)
+		}
+	}
+	share_cross_file := rkey != 0
+		&& (c.file_idx != c.checking_file_idx || c.sf.is_declaration_file)
+	if share_cross_file {
+		if sc := c.store.shared_resolved_sym_cache.get(rkey) {
+			c.res_sym_l1_put(rkey, sc)
+			if !isnil(l2_base) {
+				mut l2_s0 := unsafe { &l2_base[l2_idx] }
+				mut l2_s1 := unsafe { &l2_base[l2_idx + 1] }
+				mut l2_dst := if l2_s0.key == 0 {
+					l2_s0
+				} else if l2_s1.key == 0 {
+					l2_s1
+				} else if ((rkey >> 4) & 1) == 0 {
+					l2_s0
+				} else {
+					l2_s1
 				}
-				return GlobalSymbolId(cached - 1)
+				l2_dst.key = rkey
+				l2_dst.val = sc
 			}
+			return GlobalSymbolId(sc - 1)
 		}
 	}
 	k := c.sf.kind(node)
@@ -248,21 +247,27 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 		c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
 	}
 	if rkey != 0 {
-		val := u32(res_gid) + 1
+		mut val := u32(res_gid) + 1
+		if share_cross_file {
+			val = c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
+		}
 		c.res_sym_l1_put(rkey, val)
 		if !isnil(l2_base) {
 			mut l2_s0 := unsafe { &l2_base[l2_idx] }
-			mut l2_dst := if l2_s0.key == 0 || ((rkey >> 4) & 1) == 0 {
+			mut l2_s1 := unsafe { &l2_base[l2_idx + 1] }
+			mut l2_dst := if l2_s0.key == 0 {
+				l2_s0
+			} else if l2_s1.key == 0 {
+				l2_s1
+			} else if ((rkey >> 4) & 1) == 0 {
 				l2_s0
 			} else {
-				unsafe { &l2_base[l2_idx + 1] }
+				l2_s1
 			}
 			l2_dst.key = rkey
 			l2_dst.val = val
 		}
-		if use_shared_sym {
-			c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
-		}
+		return GlobalSymbolId(val - 1)
 	}
 	return res_gid
 }
@@ -312,10 +317,15 @@ fn (mut c Checker) resolve_member_symbol_cached(resolved_l GlobalSymbolId, atom 
 		c.res_sym_l1_put(mkey, val)
 		if !isnil(l2_base) {
 			mut l2_s0 := unsafe { &l2_base[l2_idx] }
-			mut l2_dst := if l2_s0.key == 0 || ((mkey >> 4) & 1) == 0 {
+			mut l2_s1 := unsafe { &l2_base[l2_idx + 1] }
+			mut l2_dst := if l2_s0.key == 0 {
+				l2_s0
+			} else if l2_s1.key == 0 {
+				l2_s1
+			} else if ((mkey >> 4) & 1) == 0 {
 				l2_s0
 			} else {
-				unsafe { &l2_base[l2_idx + 1] }
+				l2_s1
 			}
 			l2_dst.key = mkey
 			l2_dst.val = val
@@ -469,9 +479,10 @@ fn bf_atom_bloom_test(bloom &u64, atom mem.AtomId) bool {
 @[direct_array_access; noinline]
 fn (mut c Checker) init_cur_bf_bloom(mut ring UnionCallRing) {
 	ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
-	if isnil(c.bf) || c.bf.has_expando_assignments || c.bf.symbols.items.len < 24
+	if isnil(c.bf) || c.bf.has_expando_assignments || c.bf.symbols.items.len < 48
 		|| c.bf.symbols.items.len > 384 {
 		ring.cur_bf_atom_bloom_ok = false
+		ring.cur_bf_bloom_lookups = 0
 		return
 	}
 	for wi in 0 .. 8 {
@@ -490,6 +501,7 @@ fn (mut c Checker) init_cur_bf_bloom(mut ring UnionCallRing) {
 		ring.cur_bf_atom_bloom[b2 >> 6] |= u64(1) << (b2 & 63)
 	}
 	ring.cur_bf_atom_bloom_ok = true
+	ring.cur_bf_bloom_lookups = 4
 }
 
 @[noinline]
@@ -544,16 +556,24 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
 		c.sync_cur_nr_fast()
 	}
-	mut skip_local := false
-	if !isnil(ring) {
-		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf)
-			&& (c.file_idx == c.checking_file_idx || c.checking_file_idx < 0) {
-			c.init_cur_bf_bloom(mut ring)
-		}
-		if ring.cur_bf_atom_bloom_ptr == voidptr(c.bf) && ring.cur_bf_atom_bloom_ok
-			&& atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
-			&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
-			skip_local = true
+	mut skip_local := c.bf.symbols.items.len <= 1 && atom != c.cur_nr.const_atom
+	if !skip_local && !isnil(ring) {
+		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
+			if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
+				ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
+				ring.cur_bf_atom_bloom_ok = false
+				ring.cur_bf_bloom_lookups = 1
+			}
+		} else if ring.cur_bf_atom_bloom_ok {
+			if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+				&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+				skip_local = true
+			}
+		} else if ring.cur_bf_bloom_lookups > 0 && ring.cur_bf_bloom_lookups < 4 {
+			ring.cur_bf_bloom_lookups++
+			if ring.cur_bf_bloom_lookups == 4 {
+				c.init_cur_bf_bloom(mut ring)
+			}
 		}
 	}
 	local_sym := if skip_local {
@@ -5435,7 +5455,6 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 		mut has_str_lit_f := false
 		mut has_num_lit_f := false
 		mut has_bool_lit_f := false
-		mut runs := [32]UnionRunSpan{}
 		mut runs_cnt := 0
 		for t in types {
 			if t == mem.nil_type_id {
@@ -5473,10 +5492,6 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 				all_unions_ok = false
 				break
 			}
-			runs[runs_cnt] = UnionRunSpan{
-				start: 0
-				len:   u32(mv.len)
-			}
 			runs_cnt++
 		}
 		if has_any_fast {
@@ -5486,6 +5501,7 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 			return c.store.unknown_type
 		}
 		if all_unions_ok && runs_cnt >= 2 && total_len >= 12 {
+			mut runs := [32]UnionRunSpan{}
 			mut items := []mem.TypeId{cap: total_len}
 			mut r_i := 0
 			for t in types {
@@ -5500,22 +5516,27 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 				if mv.len == 0 {
 					continue
 				}
-				runs[r_i].start = u32(items.len)
+				runs[r_i] = UnionRunSpan{
+					start: u32(items.len)
+					len:   u32(mv.len)
+				}
 				r_i++
 				for m in mv {
 					mf := c.store.flags(m)
-					if (mf & tf_string) != 0 {
-						has_str_f = true
-					} else if (mf & (tf_string_literal | tf_template_literal | tf_string_mapping)) != 0 {
-						has_str_lit_f = true
-					} else if (mf & tf_number) != 0 {
-						has_num_f = true
-					} else if (mf & tf_number_literal) != 0 {
-						has_num_lit_f = true
-					} else if (mf & tf_boolean) != 0 {
-						has_bool_f = true
-					} else if (mf & tf_boolean_literal) != 0 {
-						has_bool_lit_f = true
+					if (mf & (tf_string | tf_string_literal | tf_template_literal | tf_string_mapping | tf_number | tf_number_literal | tf_boolean | tf_boolean_literal)) != 0 {
+						if (mf & tf_string) != 0 {
+							has_str_f = true
+						} else if (mf & (tf_string_literal | tf_template_literal | tf_string_mapping)) != 0 {
+							has_str_lit_f = true
+						} else if (mf & tf_number) != 0 {
+							has_num_f = true
+						} else if (mf & tf_number_literal) != 0 {
+							has_num_lit_f = true
+						} else if (mf & tf_boolean) != 0 {
+							has_bool_f = true
+						} else if (mf & tf_boolean_literal) != 0 {
+							has_bool_lit_f = true
+						}
 					}
 					items << m
 				}
@@ -5779,7 +5800,7 @@ fn (c &Checker) union_sort_key(a mem.TypeId) u64 {
 				}
 			}
 		}
-		.type_parameter, .interface {
+		.type_parameter, .interface, .type_reference, .object {
 			return hi | u64(u32(ta.symbol))
 		}
 		else {

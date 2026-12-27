@@ -753,16 +753,24 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
 		c.sync_cur_nr_fast()
 	}
-	mut skip_local := false
-	if !isnil(ring) {
-		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf)
-			&& (c.file_idx == c.checking_file_idx || c.checking_file_idx < 0) {
-			c.init_cur_bf_bloom(mut ring)
-		}
-		if ring.cur_bf_atom_bloom_ptr == voidptr(c.bf) && ring.cur_bf_atom_bloom_ok
-			&& atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
-			&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
-			skip_local = true
+	mut skip_local := c.bf.symbols.items.len <= 1 && atom != c.cur_nr.const_atom
+	if !skip_local && !isnil(ring) {
+		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
+			if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
+				ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
+				ring.cur_bf_atom_bloom_ok = false
+				ring.cur_bf_bloom_lookups = 1
+			}
+		} else if ring.cur_bf_atom_bloom_ok {
+			if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+				&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+				skip_local = true
+			}
+		} else if ring.cur_bf_bloom_lookups > 0 && ring.cur_bf_bloom_lookups < 4 {
+			ring.cur_bf_bloom_lookups++
+			if ring.cur_bf_bloom_lookups == 4 {
+				c.init_cur_bf_bloom(mut ring)
+			}
 		}
 	}
 	mut sym_id := nil_global_symbol_id
@@ -824,10 +832,6 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 		if c.store.shared {
 			c.res_sym_l1_put(rkey, val)
 			c.res_sym_l2_put(rkey, val)
-			if !isnil(c.store.shared_resolved_sym_cache)
-				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx) {
-				c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
-			}
 		} else {
 			c.store.resolved_sym_cache.set(rkey, val)
 		}
@@ -870,10 +874,15 @@ fn (mut c Checker) res_sym_l2_put(rkey u64, val u32) {
 		l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
 		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 2)
 		s0 := unsafe { &l2_base[l2_idx] }
-		mut dst := if s0.key == 0 || ((rkey >> 4) & 1) == 0 {
+		s1 := unsafe { &l2_base[l2_idx + 1] }
+		mut dst := if s0.key == 0 {
+			s0
+		} else if s1.key == 0 {
+			s1
+		} else if ((rkey >> 4) & 1) == 0 {
 			s0
 		} else {
-			unsafe { &l2_base[l2_idx + 1] }
+			s1
 		}
 		dst.key = rkey
 		dst.val = val
@@ -887,14 +896,6 @@ fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomI
 			if cached := c.res_sym_l2_get(rkey) {
 				c.res_sym_l1_put(rkey, cached)
 				return GlobalSymbolId(cached - 1)
-			}
-			if !isnil(c.store.shared_resolved_sym_cache)
-				&& (c.sf.is_declaration_file || c.file_idx != c.checking_file_idx) {
-				if cached := c.store.shared_resolved_sym_cache.get(rkey) {
-					c.res_sym_l1_put(rkey, cached)
-					c.res_sym_l2_put(rkey, cached)
-					return GlobalSymbolId(cached - 1)
-				}
 			}
 		} else if cached := c.store.resolved_sym_cache.get(rkey) {
 			return GlobalSymbolId(cached - 1)
@@ -9147,37 +9148,38 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 			return alias_res
 		}
 	}
-	if (f & tf_primitive) != 0 {
-		app := c.get_apparent_type(ty)
-		if app != ty {
-			return c.get_property_of_type_ex_depth(app, atom, mem.nil_type_id, depth + 1)
-		}
-		return none
-	}
-	if (f & tf_non_primitive) != 0 {
-		return c.get_property_nonprim_or_global_this_slow(ty, f, atom, depth)
-	}
-	if (f & tf_union) != 0 {
-		return c.get_property_of_union_ex(ty, d_head, atom, depth)
-	}
-	if (f & tf_type_parameter) != 0 {
-		con := c.get_constraint_of_type_parameter(ty)
-		if con != mem.nil_type_id && con != ty {
-			if (d_head.extra_u8 & 4) != 0 {
-				con_rm := c.resolve_structured_type_members(con)
-				if prop := c.store.find_property_in_members(con_rm, atom) {
-					return prop
-				}
-				if obj_prop := c.get_global_object_property(atom) {
-					return obj_prop
-				}
-			} else {
-				return c.get_property_of_type_ex_depth(con, atom, mem.nil_type_id, depth + 1)
+	if (f & (tf_primitive | tf_non_primitive | tf_union | tf_type_parameter | tf_conditional)) != 0 {
+		if (f & tf_primitive) != 0 {
+			app := c.get_apparent_type(ty)
+			if app != ty {
+				return c.get_property_of_type_ex_depth(app, atom, mem.nil_type_id, depth + 1)
 			}
+			return none
 		}
-		return none
-	}
-	if (f & tf_conditional) != 0 {
+		if (f & tf_non_primitive) != 0 {
+			return c.get_property_nonprim_or_global_this_slow(ty, f, atom, depth)
+		}
+		if (f & tf_union) != 0 {
+			return c.get_property_of_union_ex(ty, d_head, atom, depth)
+		}
+		if (f & tf_type_parameter) != 0 {
+			con := c.get_constraint_of_type_parameter(ty)
+			if con != mem.nil_type_id && con != ty {
+				if (d_head.extra_u8 & 4) != 0 {
+					con_rm := c.resolve_structured_type_members(con)
+					if prop := c.store.find_property_in_members(con_rm, atom) {
+						return prop
+					}
+					if obj_prop := c.get_global_object_property(atom) {
+						return obj_prop
+					}
+				} else {
+					return c.get_property_of_type_ex_depth(con, atom, mem.nil_type_id,
+						depth + 1)
+				}
+			}
+			return none
+		}
 		return c.get_property_of_conditional_ex(ty, d_head, atom, depth)
 	}
 	if (f & tf_structured_type) == 0 {
