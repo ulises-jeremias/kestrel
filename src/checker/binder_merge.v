@@ -151,12 +151,15 @@ struct ImportPair {
 
 struct MergeWorkerOutput {
 mut:
-	mem_kvs &EdgeKV = unsafe { nil }
-	mem_len int
-	mem_cap int
-	exp_kvs &EdgeKV = unsafe { nil }
-	exp_len int
-	exp_cap int
+	mem_kvs         &EdgeKV = unsafe { nil }
+	mem_len         int
+	mem_cap         int
+	exp_kvs         &EdgeKV = unsafe { nil }
+	exp_len         int
+	exp_cap         int
+	edge_init_start u32
+	edge_init_end   u32
+	edge_init_dir   &voidptr = unsafe { nil }
 }
 
 @[nocopy]
@@ -902,12 +905,12 @@ fn grow_edge_kvs(data_ptr &&EdgeKV, cap_ptr &int, cur_len int, extra int, min_in
 fn (mut env ProgramEnv) refill_worker_edges(need int, first_refill bool, mut edge_cur EdgePageCursor) (u32, u32) {
 	base_grant := if env.local_to_global_cap < 400_000 {
 		if first_refill { 512 } else { 1024 }
-	} else if env.local_to_global_cap < 1_000_000 {
+	} else if env.local_to_global_cap < 800_000 {
 		if first_refill { 1024 } else { 2048 }
 	} else if first_refill {
-		1024
+		2048
 	} else {
-		4096
+		8192
 	}
 	grant := if need > base_grant { need } else { base_grant }
 	env.child_edges_mu.lock()
@@ -987,7 +990,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 		mut t1_cnt := 0
 		for f_idx in 0 .. n_files {
 			sn := env.bound_files[f_idx].symbols.items.len
-			if sn >= 4096 {
+			if sn >= 2048 {
 				t0_cnt++
 			} else if sn >= 512 {
 				t1_cnt++
@@ -999,7 +1002,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 		heavy_len := p2
 		for f_idx in 0 .. n_files {
 			sn := env.bound_files[f_idx].symbols.items.len
-			if sn >= 4096 {
+			if sn >= 2048 {
 				unsafe {
 					merge_order[p0] = f_idx
 				}
@@ -1019,11 +1022,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 		use_parallel := n_files >= 128 && env.local_to_global_cap >= 24_000
 		cpus := effective_fast_cpus()
 		n_workers := if use_parallel {
-			mut target_w := if env.local_to_global_cap >= 400_000 && n_files >= 512 {
-				12
-			} else if env.local_to_global_cap >= 100_000 && n_files >= 128 {
+			mut target_w := if env.local_to_global_cap >= 800_000 && n_files >= 512 {
 				8
-			} else if env.local_to_global_cap >= 25_000 && n_files >= 96 {
+			} else if env.local_to_global_cap >= 250_000 && n_files >= 128 {
+				6
+			} else if env.local_to_global_cap >= 80_000 && n_files >= 128 {
 				4
 			} else {
 				2
@@ -1045,13 +1048,31 @@ fn (mut env ProgramEnv) merge_all_files() {
 			did_parallel_sym_merge = true
 			env.identity_local_to_global = true
 			env.next_merge_sym = 0
+			init_edge_grant := if env.local_to_global_cap >= 800_000 {
+				4096
+			} else if env.local_to_global_cap >= 250_000 {
+				2048
+			} else {
+				1024
+			}
+			edge_pre_start := env.child_edges.reserve_range(n_workers * init_edge_grant)
+			edge_pre_dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&env.child_edges.pages_dir_addr))) }
+			for wi in 0 .. n_workers {
+				mut wo := unsafe { &w_outs[wi] }
+				s_e := edge_pre_start + u32(wi * init_edge_grant)
+				wo.edge_init_start = s_e
+				wo.edge_init_end = s_e + u32(init_edge_grant)
+				wo.edge_init_dir = edge_pre_dir
+			}
+			huge_len := t0_cnt
 			if use_parallel && n_workers > 1 {
 				mut ths := []thread{cap: n_workers - 1}
 				for wi in 0 .. n_workers - 1 {
-					ths << spawn env.merge_symbols_worker(merge_order, heavy_len, n_workers,
-						unsafe { &w_outs[wi] })
+					ths << spawn env.merge_symbols_worker(merge_order, huge_len, heavy_len,
+						n_workers, unsafe { &w_outs[wi] })
 				}
-				env.merge_symbols_worker(merge_order, heavy_len, n_workers, unsafe { &w_outs[n_workers - 1] })
+				env.merge_symbols_worker(merge_order, huge_len, heavy_len, n_workers,
+					unsafe { &w_outs[n_workers - 1] })
 				for th in ths {
 					th.wait()
 				}
@@ -1059,7 +1080,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 					ths.free()
 				}
 			} else {
-				env.merge_symbols_worker(merge_order, heavy_len, 1, unsafe { &w_outs[0] })
+				env.merge_symbols_worker(merge_order, huge_len, heavy_len, 1, unsafe { &w_outs[0] })
 			}
 			for wi in 0 .. n_workers {
 				wo := unsafe { &w_outs[wi] }
@@ -1800,7 +1821,7 @@ fn (mut env ProgramEnv) emit_worker_table_edges(bf &binder.BoundFile, tbl_id bin
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_workers int, w_out_ptr &MergeWorkerOutput) {
+fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, heavy_len int, n_workers int, w_out_ptr &MergeWorkerOutput) {
 	mut w_out := unsafe { w_out_ptr }
 	n := env.bound_files.len
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
@@ -1811,22 +1832,37 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 		kv_init = 8192
 	}
 	mut edge_cur := EdgePageCursor{}
-	mut edge_cursor := u32(0)
-	mut edge_end := u32(0)
+	mut edge_cursor := w_out.edge_init_start
+	mut edge_end := w_out.edge_init_end
+	if edge_end > edge_cursor && !isnil(w_out.edge_init_dir) {
+		p_idx0 := int(edge_cursor >> slab_page_shift)
+		edge_cur.child_dir = w_out.edge_init_dir
+		edge_cur.p_idx = p_idx0
+		edge_cur.pg = unsafe { &SlabPage[SymbolChildEdge](edge_cur.child_dir[p_idx0]) }
+	}
 	mut decl_c_idx := u32(0)
 	mut decl_base := u32(0)
 	mut decl_data := unsafe { &SymbolDecl(nil) }
 	mut decl_len := 0
 	mut decl_cap := 0
 	small_batch := if n - heavy_len > 1024 { 64 } else { 16 }
-	mut batch := if heavy_len > 0 { 1 } else { small_batch }
+	med_batch := 2
+	mut batch := if huge_len > 0 {
+		1
+	} else if heavy_len > 0 {
+		med_batch
+	} else {
+		small_batch
+	}
 	for {
 		cur_batch := batch
 		old_f := stdatomic.fetch_add_u64(&env.next_merge_sym, u64(cur_batch))
 		if int(old_f) >= n {
 			break
 		}
-		if cur_batch == 1 && int(old_f) >= heavy_len {
+		if cur_batch == 1 && int(old_f) >= huge_len {
+			batch = if int(old_f) < heavy_len { med_batch } else { small_batch }
+		} else if cur_batch == med_batch && int(old_f) >= heavy_len {
 			batch = small_batch
 		}
 		end_f := if int(old_f) + cur_batch > n { n } else { int(old_f) + cur_batch }

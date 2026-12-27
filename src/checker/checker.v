@@ -663,17 +663,24 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
 		rels[0].init_l1(if is_tiny_prog {
-			1024
+			512
 		} else if is_small_prog {
-			2048
+			1024
 		} else {
 			8192
 		})
-		small_rel_l1 := if is_small_prog { 256 } else { 512 }
-		rels[1].init_l1(small_rel_l1)
-		rels[2].init_l1(small_rel_l1)
-		rels[3].init_l1(small_rel_l1)
-		rels[4].init_l1(small_rel_l1)
+		rels[1].init_l1(if is_tiny_prog {
+			128
+		} else if is_small_prog {
+			256
+		} else {
+			512
+		})
+		if !is_tiny_prog {
+			rels[2].init_l1(if is_small_prog { 128 } else { 512 })
+			rels[3].init_l1(if is_small_prog { 64 } else { 512 })
+			rels[4].init_l1(if is_small_prog { 64 } else { 512 })
+		}
 	} else {
 		for i in 0 .. 5 {
 			rels[i] = new_relation_cache(false)
@@ -706,12 +713,13 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		unsafe { nil }
 	}
 	fast_nt_cap := if is_tiny_prog {
-		512
+		256
 	} else if is_small_prog {
 		1024
 	} else {
 		2048
 	}
+	eval_mapped_cap := if use_l1 && !is_small_prog && !is_tiny_prog { 64 } else { 0 }
 	mut c := unsafe { &Checker(nil) }
 	$if !gcboehm ? {
 		c = unsafe { &Checker(C.calloc(1, sizeof(Checker))) }
@@ -737,7 +745,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		c.file_diagnostics = []diag.Diagnostic{}
 		c.node_types = map[u64]mem.TypeId{}
 		c.fast_node_types = mem.new_swiss_map_u64[mem.TypeId](fast_nt_cap)
-		c.evaluated_mapped_types = mem.new_swiss_map_u64[mem.TypeId](if use_l1 { 64 } else { 0 })
+		c.evaluated_mapped_types = mem.new_swiss_map_u64[mem.TypeId](eval_mapped_cap)
 		c.collected_rets = []mem.TypeId{}
 		c.collected_yields = []mem.TypeId{}
 		c.active_alias_frames = []ActiveAliasFrame{}
@@ -779,7 +787,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			rules:                  new_shared_rules(mode, alone)
 			shared_sym_types:       unsafe { shared_syms }
 			fast_node_types:        mem.new_swiss_map_u64[mem.TypeId](fast_nt_cap)
-			evaluated_mapped_types: mem.new_swiss_map_u64[mem.TypeId](if use_l1 { 64 } else { 0 })
+			evaluated_mapped_types: mem.new_swiss_map_u64[mem.TypeId](eval_mapped_cap)
 			inst_l1:                inst_l1_ptr
 			inst_l1_mask:           if use_l1 { u64(inst_cap - 1) } else { 0 }
 			sig_inst_l1:            sig_l1_ptr
