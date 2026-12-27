@@ -267,8 +267,8 @@ pub mut:
 	result mem.TypeId
 }
 
-pub const tp_mask_cache_slots = 4096
-pub const tp_mask_cache_mask = u64(4095)
+pub const tp_mask_cache_slots = 16384
+pub const tp_mask_cache_mask = u64(16383)
 
 pub struct TpMaskSlot {
 pub mut:
@@ -277,8 +277,8 @@ pub mut:
 	mask u64
 }
 
-pub const sig_tp_mask_cache_slots = 2048
-pub const sig_tp_mask_cache_mask = u64(2047)
+pub const sig_tp_mask_cache_slots = 8192
+pub const sig_tp_mask_cache_mask = u64(8191)
 
 pub const anon_obj_cache_slots = 4096
 pub const anon_obj_cache_mask = u64(4095)
@@ -1462,25 +1462,9 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 }
 
 fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
-	if !isnil(s.sym_cache) && worker_id >= 0 && u64(worker_id) < s.sym_cache.tags[2] {
-		if s.sym_cache.tags[1] != 0 {
-			unsafe {
-				C.memset(&UnionCallRing(voidptr(s.sym_cache.tags[1])) + worker_id, 0,
-					sizeof(UnionCallRing))
-			}
-		}
-		if s.sym_cache.tags[3] != 0 {
-			l2_slots := if s.sym_cache.tags[4] != 0 {
-				int(s.sym_cache.tags[4])
-			} else {
-				res_sym_l2_slots
-			}
-			unsafe {
-				C.memset(&ResSymL2Slot(voidptr(s.sym_cache.tags[3])) + (worker_id * l2_slots),
-					0, u64(l2_slots) * sizeof(ResSymL2Slot))
-			}
-		}
-	}
+	// `union_rings_ptr` and `res_sym_l2_ptr` are freshly allocated via `C.calloc`
+	// (`mem.alloc_noscan_array`) per run, so OS demand-zeroing already guarantees
+	// zeroed pages without touching every cache page upfront.
 	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
 		s.cancel)
 	many_workers := !isnil(s.sym_cache) && s.sym_cache.tags[2] > 8
