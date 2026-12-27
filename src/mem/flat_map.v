@@ -6,6 +6,19 @@ import simd
 @[noalloc]
 fn C.kestrel_prefetch_read(p voidptr)
 
+@[noalloc]
+fn C.kestrel_prefetch_write(p voidptr)
+
+@[inline; noalloc]
+pub fn prefetch_read(p voidptr) {
+	C.kestrel_prefetch_read(p)
+}
+
+@[inline; noalloc]
+pub fn prefetch_write(p voidptr) {
+	C.kestrel_prefetch_write(p)
+}
+
 const empty_key_u32 = u32(0xffff_ffff)
 const tombstone_key_u32 = u32(0xffff_fffe)
 
