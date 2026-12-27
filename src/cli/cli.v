@@ -281,10 +281,6 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	t_lc0 := time.sys_mono_now()
 	if !effective_opts.list_files_only.is_true() {
 		sharded_fs.clear()
-		if prog.files.len >= 1500
-			&& (!effective_opts.no_check.is_true() || prog.cached_no_check_allocs > 0) {
-			program.purge_allocator_pages()
-		}
 	}
 	t_ce0 := time.sys_mono_now()
 	diags := prog.check_and_emit(true)
@@ -517,9 +513,13 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 		current_directory:             current_dir
 		use_case_sensitive_file_names: fsys.use_case_sensitive_file_names()
 	}
-	mut lm_cache := map[string]diag.LineMap{}
-	mut txt_cache := map[string]string{}
-	init_cap := if diags.len <= 256 { diags.len * 96 } else { 32768 }
+	is_os := fsys is fs.OsFS
+	mut last_file := ''
+	mut last_txt := ''
+	mut last_lm := diag.empty_line_map
+	mut last_txt_owned := false
+	flush_limit := if diags.len > 256 { 65536 } else { 32768 }
+	init_cap := if diags.len <= 256 { diags.len * 96 } else { 65536 }
 	mut sb := strings.new_builder(init_cap)
 	for i, d in diags {
 		if pretty && i > 0 {
@@ -547,29 +547,78 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 					}
 				}
 			}
-			needs_text := !found_sf
-				|| (txt == ''
-					&& (pretty || lm.line_starts.len == 0 || (!lm.is_ascii && d.start > 0)))
+			needs_text := if !found_sf || lm.line_starts.len == 0 {
+				true
+			} else if txt == '' {
+				if pretty {
+					true
+				} else if d.start > 0 {
+					d_line := lm.line_of_position(int(d.start))
+					!lm.is_line_known_ascii(d_line)
+				} else {
+					false
+				}
+			} else {
+				false
+			}
 			if needs_text {
-				if cached_txt := txt_cache[d.file_name] {
-					txt = cached_txt
-					lm = lm_cache[d.file_name]
-				} else if read_txt := fsys.read_file(d.file_name) {
-					txt = read_txt
+				if d.file_name == last_file {
+					txt = last_txt
 					if !found_sf || lm.line_starts.len == 0 {
-						lm = diag.new_line_map(txt)
+						lm = last_lm
 					}
-					txt_cache[d.file_name] = txt
-					lm_cache[d.file_name] = lm
+				} else {
+					$if !gcboehm ? {
+						if last_txt_owned && last_txt.len > 0 {
+							unsafe {
+								last_txt.free()
+							}
+						}
+						if last_file.len > 0 && last_lm.line_starts.cap > 0 {
+							unsafe {
+								last_lm.line_starts.free()
+							}
+						}
+					}
+					last_file = d.file_name
+					last_txt = ''
+					last_txt_owned = false
+					last_lm = diag.empty_line_map
+					read_opt := if is_os {
+						program.read_os_file_direct(d.file_name)
+					} else {
+						fsys.read_file(d.file_name)
+					}
+					if read_txt := read_opt {
+						txt = read_txt
+						last_txt = read_txt
+						last_txt_owned = true
+						if !found_sf || lm.line_starts.len == 0 {
+							lm = diag.new_line_map(txt)
+							last_lm = lm
+						}
+					}
 				}
 			}
 			diag.append_formatted_diagnostic(mut sb, d, txt, &lm, opts)
 		} else {
 			diag.append_formatted_diagnostic(mut sb, d, '', &diag.empty_line_map, opts)
 		}
-		if sb.len >= 32768 {
+		if sb.len >= flush_limit {
 			io.write_out(unsafe { sb.str_and_free() })
-			sb = strings.new_builder(32768)
+			sb = strings.new_builder(flush_limit)
+		}
+	}
+	$if !gcboehm ? {
+		if last_txt_owned && last_txt.len > 0 {
+			unsafe {
+				last_txt.free()
+			}
+		}
+		if last_file.len > 0 && last_lm.line_starts.cap > 0 {
+			unsafe {
+				last_lm.line_starts.free()
+			}
 		}
 	}
 	if sb.len > 0 {

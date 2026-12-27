@@ -1473,6 +1473,22 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 	return '', 0
 }
 
+// read_os_file_direct reads a UTF-8/UTF-16 source file on Linux using raw syscalls.
+pub fn read_os_file_direct(path string) ?string {
+	$if linux && !freestanding && !syscalls {
+		if path.len > 0 && !path.starts_with('/proc/') && !path.starts_with('/sys/') {
+			txt, st := read_os_file_raw_linux(path)
+			if st == 1 {
+				return txt
+			}
+			if st == 2 {
+				return none
+			}
+		}
+	}
+	return os.read_file(path) or { return none }
+}
+
 // read_file reads the UTF-8 decoded contents of `path` from the underlying VFS.
 pub fn (c &ShardedDirCache) read_file(path string) ?string {
 	if c.is_os_fs && stdatomic.load_u64(&c.enabled) != 0 && path.len > 0 {

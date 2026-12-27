@@ -3274,14 +3274,14 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 		mut st := C.stat{}
 		if unsafe { C.fstat(fd, &st) } != 0 {
 			unsafe {
-				C.close(fd)
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
 			return 0, '', false
 		}
 		ft := st.st_mode & os.s_ifmt
 		if ft != os.s_ifreg {
 			unsafe {
-				C.close(fd)
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
 			if ft == os.s_ifdir {
 				return 2, '', false
@@ -3291,20 +3291,20 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 		sz := int(st.st_size)
 		if initial_total > 0 && sz <= initial_total {
 			unsafe {
-				C.close(fd)
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
 			return 1, decode_scratch_bytes_exact(scratch, initial_total), false
 		}
 		if sz <= 0 {
 			unsafe {
-				C.close(fd)
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
 			return 1, '', false
 		}
 		mut buf := unsafe { malloc_noscan(sz + 1) }
 		if isnil(buf) {
 			unsafe {
-				C.close(fd)
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
 			return 0, '', false
 		}
@@ -3315,13 +3315,13 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 			}
 		}
 		for total < sz {
-			n := unsafe { C.read(fd, &u8(buf) + total, sz - total) }
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(buf) + total), voidptr(i64(sz - total))) })
 			if n < 0 {
 				if C.errno == C.EINTR {
 					continue
 				}
 				unsafe {
-					C.close(fd)
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
 					free(buf)
 				}
 				return 0, '', false
@@ -3329,10 +3329,10 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 			if n == 0 {
 				break
 			}
-			total += int(n)
+			total += n
 		}
 		unsafe {
-			C.close(fd)
+			C.syscall(C.SYS_close, voidptr(i64(fd)))
 		}
 		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
 			unsafe {
@@ -3605,6 +3605,9 @@ fn parse_source_file_job_into(job &PendingFileJob, text string, atoms &mem.AtomT
 		file_name: job.file_name
 		path:      job.canon_path
 	}, text, sk, atoms, mut worker_nc, cancel, store_comments)
+	if !sf_ptr.line_map.is_ascii && !sf_ptr.line_map.has_non_ascii_bounds {
+		sf_ptr.line_map.ensure_non_ascii_bounds(text)
+	}
 	return sf_ptr
 }
 
@@ -4575,7 +4578,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if no_emit_only && !p.options.pretty.is_true() && p.is_os_fs {
 			p.release_non_pretty_source_texts(false)
 		}
-		if p.files.len >= 1500 && isnil(p.file_cache) {
+		if p.files.len >= 8000 && isnil(p.file_cache) {
 			purge_allocator_pages()
 		}
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
@@ -4647,17 +4650,59 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 				}
 			}
 		}
-		purge_allocator_pages()
+		if p.files.len >= 8000 {
+			purge_allocator_pages()
+		}
 	}
 
 	// Emit phase
+	mut should_emit := false
+	if emit_enabled && !p.options.no_emit.is_true() && !p.cancelled {
+		should_emit = p.emit_outputs_and_build_info_cold(mut all_diags, &bind_and_sem_diags,
+			env, bi_path, prev_build_info, has_global_or_syntax_error, emit_enabled)
+	} else {
+		emit_blocked := !emit_enabled || p.cancelled
+		p.emit_skipped = emit_blocked
+		p.outputs_emitted = !emit_blocked
+		if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled {
+			_ = p.emit_outputs_and_build_info_cold(mut all_diags, &bind_and_sem_diags,
+				env, bi_path, prev_build_info, has_global_or_syntax_error, emit_enabled)
+		}
+	}
+
+	t_ef0 := time.sys_mono_now()
+	if !isnil(env) {
+		env.free()
+		if p.files.len >= 8000 && (should_emit || bi_path != '') {
+			purge_allocator_pages()
+		}
+	}
+	t_fin0 := time.sys_mono_now()
+	p.finalize_diagnostics(mut all_diags)
+	t_mem0 := time.sys_mono_now()
+	p.stats.memory_used_bytes = read_process_memory_bytes()
+	p.stats.memory_allocs = if p.cached_no_check_allocs > 0 {
+		p.cached_no_check_allocs + u64(p.stats.types)
+	} else {
+		read_memory_allocs_estimate(p.files, p.bound_files, p.stats.types)
+	}
+	t_ce_end := time.sys_mono_now()
+	if os.getenv('KESTREL_TRACE_TIMINGS') == '1' {
+		eprintln('[TRACE check_and_emit] env=${f64(t_env_ns) / 1e6:.1f}ms check=${f64(t_chk_ns) / 1e6:.1f}ms env_free=${f64(t_fin0 - t_ef0) / 1e6:.1f}ms finalize=${f64(t_mem0 - t_fin0) / 1e6:.1f}ms mem_stat=${f64(t_ce_end - t_mem0) / 1e6:.1f}ms total=${f64(t_ce_end - t_total_start) / 1e6:.1f}ms')
+	}
+	p.stats.total_time_ns += t_ce_end - t_total_start
+	return p.all_diagnostics
+}
+
+@[noinline]
+fn (mut p Program) emit_outputs_and_build_info_cold(mut all_diags []diag.Diagnostic, bind_and_sem_diags &[]diag.Diagnostic, env &checker.ProgramEnv, bi_path string, prev_build_info ?emit.BuildInfo, has_global_or_syntax_error bool, emit_enabled bool) bool {
 	has_error := has_error_diag_in_list(all_diags)
 
 	mut incremental_up_to_date := false
 	if bi_path != '' && emit_enabled && !p.options.no_emit.is_true() && !p.cancelled
 		&& !p.ignore_incremental_skip && !(p.options.no_emit_on_error.is_true() && has_error) {
 		if prev := prev_build_info {
-			incremental_up_to_date = p.can_skip_incremental_emit(bi_path, &prev, &bind_and_sem_diags,
+			incremental_up_to_date = p.can_skip_incremental_emit(bi_path, &prev, bind_and_sem_diags,
 				has_global_or_syntax_error)
 		}
 	}
@@ -4665,7 +4710,6 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	should_emit := emit_enabled && !p.options.no_emit.is_true() && !p.cancelled
 		&& !(p.options.no_emit_on_error.is_true() && has_error) && !incremental_up_to_date
 
-	// Build previous file version map when incremental + !get_emit_declarations() so changed files compute .d.ts shape signature
 	mut prev_file_versions := map[string]string{}
 	mut need_changed_dts_sig := false
 	if bi_path != '' && !p.options.get_emit_declarations() {
@@ -4793,15 +4837,13 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		p.stats.emit_time_ns = time.sys_mono_now() - t_emit0
 	}
 
-	// TS7 HandleNoEmitOptions parity: EmitSkipped is true only when --noEmitOnError blocks emit (or listFilesOnly/cancelled/!emit_enabled)
 	emit_blocked := !emit_enabled || p.cancelled || (!p.options.no_emit.is_true()
 		&& p.options.no_emit_on_error.is_true() && has_error_diag_in_list(all_diags))
 	p.emit_skipped = emit_blocked
 	p.outputs_emitted = !emit_blocked
 
-	// Write .tsbuildinfo when incremental (skip rewrite if incremental state is already up to date)
 	if bi_path != '' && !p.options.no_emit.is_true() && !p.cancelled && !incremental_up_to_date {
-		bi := p.build_incremental_info(bi_path, prev_build_info, &bind_and_sem_diags,
+		bi := p.build_incremental_info(bi_path, prev_build_info, bind_and_sem_diags,
 			has_global_or_syntax_error)
 		bi_json := bi.to_json()
 		mut write_ok := true
@@ -4813,29 +4855,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			}
 		}
 	}
-
-	t_ef0 := time.sys_mono_now()
-	if !isnil(env) {
-		env.free()
-		if p.files.len >= 1500 && (should_emit || bi_path != '') {
-			purge_allocator_pages()
-		}
-	}
-	t_fin0 := time.sys_mono_now()
-	p.finalize_diagnostics(mut all_diags)
-	t_mem0 := time.sys_mono_now()
-	p.stats.memory_used_bytes = read_process_memory_bytes()
-	p.stats.memory_allocs = if p.cached_no_check_allocs > 0 {
-		p.cached_no_check_allocs + u64(p.stats.types)
-	} else {
-		read_memory_allocs_estimate(p.files, p.bound_files, p.stats.types)
-	}
-	t_ce_end := time.sys_mono_now()
-	if os.getenv('KESTREL_TRACE_TIMINGS') == '1' {
-		eprintln('[TRACE check_and_emit] env=${f64(t_env_ns) / 1e6:.1f}ms check=${f64(t_chk_ns) / 1e6:.1f}ms env_free=${f64(t_fin0 - t_ef0) / 1e6:.1f}ms finalize=${f64(t_mem0 - t_fin0) / 1e6:.1f}ms mem_stat=${f64(t_ce_end - t_mem0) / 1e6:.1f}ms total=${f64(t_ce_end - t_total_start) / 1e6:.1f}ms')
-	}
-	p.stats.total_time_ns += t_ce_end - t_total_start
-	return p.all_diagnostics
+	return should_emit
 }
 
 fn trace_prog_memory(tag string, files []&ast.SourceFileData, bound_files []&binder.BoundFile, atoms &mem.AtomTable, leaves []bool) {
