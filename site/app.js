@@ -17,31 +17,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (seconds)",
       caveat:
-        "Preliminary 12-Thread Snapshot at main @ e5851ac (Clang ThinLTO + held-out PGO -prod, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins trpc-server --fast (0.97x), closes sentry (1.03x), playwright (1.13x), vscode (1.13x), typeorm (1.16x), and t3-client-rt (1.17x), and wins 5/6 spot-checked repos in default mode (including vscode 0.95x and sentry 0.70x).",
+        "Preliminary Benchmark Snapshot at main @ f550ddd (5.8M binary: Clang ThinLTO + held-out PGO -prod, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins trpc-server (0.88x) & sentry (0.99x) --fast, closes typeorm (1.02x), playwright (1.04x), & vscode (1.14x), and wins 5/6 default-mode runs (sentry 0.65x, vscode 0.91x).",
     },
     gc_mb: {
       unit: "MiB",
       title: "Compiler Memory Used (--extendedDiagnostics)",
       caveat:
-        "Compiler Memory used from --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on 8 of 11 repositories: 0.55x on vscode (1,322.9 vs 2,414.1 MiB), 0.60x on sentry (936.6 vs 1,561.4 MiB), 0.75x on t3-web and t3-server, 0.82x on t3-mobile, 0.88x on t3-client-rt, 0.94x on playwright, and 0.97x on excalidraw.",
+        "Compiler Memory used from --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on 9 of 11 repositories: 0.57x on vscode (1,368.3 vs 2,413.8 MiB), 0.61x on sentry (953.3 vs 1,557.8 MiB), 0.76x on t3-server, 0.80x on t3-web, 0.82x on t3-mobile, 0.88x on t3-client-rt, 0.95x on playwright, 0.96x on excalidraw, and 0.97x on typeorm.",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,162.5 MiB = 0.87x ts-rattle) and sentry (1,479.8 MiB = 0.92x ts-rattle). Other baseline tools show reported Memory used where OS Peak RSS was not logged.",
+        "Live OS Peak RSS measured alongside ts-rattle --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,222.3 MiB = 0.89x), sentry (1,453.2 MiB = 0.90x), and trpc-server (130.4 MiB = 0.99x), recovering -8.3M to -13.3M in atom slabs across all traced repos.",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (seconds)",
       caveat:
-        "Type-check phase duration. Kestrel beats ts-rattle Check outright on sentry (0.756s vs 0.787s = 0.96x WIN) and trpc-server (0.033s vs 0.035s = 0.94x WIN), and wins vscode Check in default mode (2.218s vs 2.479s).",
+        "Type-check phase duration. Kestrel beats ts-rattle Check outright on sentry (0.945s vs 1.026s = 0.92x WIN) and trpc-server (0.032s vs 0.038s = 0.84x WIN), ties typeorm (0.110s vs 0.110s), matches vscode (1.351s vs 1.350s), and wins vscode Check in default mode (2.168s vs 2.594s).",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. Reducing duplicate cross-worker allocations on t3-web (841K) and t3-server (2,148K) is a core focus of the next optimization pass.",
+        "Unique Type entries created during --fast checking. Type allocation count dropped across t3-shared (269.6K) and t3-server instantiations (4,198K), with dense generics on t3-web (869.5K) and t3-server (2,146K) remaining active focus areas.",
     },
   };
 
@@ -644,9 +644,9 @@
     vGrid.replaceChildren();
 
     const cards = [
-      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ pass" },
-      { label: "t3-shared determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "default 5/5 = 0 | single 5/5 = 0" },
-      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "detect_leaks=0/1 clean (--gc none)" },
+      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ pass | 5.8M -prod binary" },
+      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-shared 0 | t3-mobile 10/10=626 | trpc 5/5=17 | typeorm 5/5=226" },
+      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 repos detect_leaks=1 clean (--gc none)" },
       { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {

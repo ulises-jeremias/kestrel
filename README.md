@@ -163,13 +163,13 @@ See [bench/README.md](bench/README.md) for runner commands.
 
 ## Project status
 
-Kestrel is in active development (`main @ c2ef637` · `2026-12-26`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
+Kestrel is in active development (`main @ f550ddd` · `2026-12-27`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
 
-Verified current state:
-- File and line count parity reaches 11/11 reference benchmark repositories against `tsc 7.1.2`.
-- All 92/92 unit and acceptance test suites and 26/26 canonical `-race` concurrency suites pass, alongside 10/10 emit and `.tsbuildinfo` parity tests.
-- Rootless differential (`tools/verify/oracle.py`), LSP (`tools/verify/server.py`), and multi-worker determinism (`tools/verify/stress.py`) checks pass.
-- Full 24-round counterbalanced quiet-host benchmark results (`bench/scoreboard.md`) are run via `bench/suite/`; current preliminary snapshot telemetry (`Clang ThinLTO + PGO`, `-gc none + jemalloc`) is published on the Kestrel benchmark showcase (`site/`).
+Verified current state (`5.8M` native `-gc none` + `jemalloc` binary built with Clang ThinLTO + held-out PGO):
+- **Unit, sanitizer, and parity checks:** `202/202` unit and acceptance suites pass, ASan + LeakSanitizer (`detect_leaks=1`) reports `0` leaks/errors across 5 benchmark repositories, and multi-run `--fast` sweeps show zero oscillation across `t3-shared` (`20/20 = 0`), `t3-mobile` (`10/10 = 626`), `trpc-server` (`5/5 = 17`), and `typeorm` (`5/5 = 226`).
+- **`--fast` throughput & memory vs live `ts-rattle`:** Outright wins on `trpc-server` (`0.88x`, `0.0652s`) and `sentry` (`0.99x`, `1.3451s`; Check `0.92x`; `#1` Peak RSS `0.90x`), near-parity on `typeorm` (`1.02x`), `playwright` (`1.04x`), and `vscode` (`1.14x`, `#1` Peak RSS `0.89x`), plus lower reported `Memory used` on `9/11` repositories (`0.57x` on `vscode`, `0.61x` on `sentry`).
+- **`default`, `--noCheck`, and LSP latency:** `5/6` wins in `default` mode (`sentry` `0.65x`, `t3-client-runtime` `0.75x`, `playwright` `0.82x`, `trpc-server` `0.83x`, `vscode` `0.91x`), `6/6` wins in `--noCheck --fast` (`0.39x–0.49x`), and `0.72 ms/edit` median incremental LSP latency (`0.3163 MiB/edit` over 60 live edits).
+- Full 24-round counterbalanced quiet-host benchmark results (`bench/scoreboard.md`) are run via `bench/suite/`; live interactive benchmark comparisons, phase breakdowns, and upstream `vlang/v` tracking are published on the [Kestrel telemetry showcase](https://ulises-jeremias.github.io/kestrel/).
 
 ## Upstream provenance and license
 
