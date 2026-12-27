@@ -326,7 +326,7 @@ fn (mut cc CallArgCache) free() {
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &InferenceContext {
 	mut infos := []InferenceInfo{len: type_params.len}
 	for i, tp in type_params {
@@ -344,7 +344,7 @@ pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &I
 		unrelated_gen:  1
 		memo_gen:       1
 		memo_delta_gen: 1
-		memo_walk_seq:  1
+		memo_walk_seq:  255
 		tp_bloom_mask:  compute_tp_bloom_mask(type_params)
 		tp_sig:         compute_tp_sig(type_params)
 	}
@@ -456,6 +456,13 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	}
 }
 
+@[noinline]
+fn (mut c Checker) swap_inf_ctx_pool_slots_slow(a int, b int) {
+	tmp := c.inf_ctx_pool[a]
+	c.inf_ctx_pool[a] = c.inf_ctx_pool[b]
+	c.inf_ctx_pool[b] = tmp
+}
+
 fn (mut c Checker) acquire_inference_context_ptr(type_params []mem.TypeId) (&InferenceContext, bool) {
 	if c.inf_ctx_used < c.inf_ctx_pool.len {
 		// Check up to 4 pooled slots for an identical type-parameter list to reuse `has_tp_cache`.
@@ -482,9 +489,7 @@ fn (mut c Checker) acquire_inference_context_ptr(type_params []mem.TypeId) (&Inf
 			}
 		}
 		if match_idx > c.inf_ctx_used {
-			tmp := c.inf_ctx_pool[c.inf_ctx_used]
-			c.inf_ctx_pool[c.inf_ctx_used] = c.inf_ctx_pool[match_idx]
-			c.inf_ctx_pool[match_idx] = tmp
+			c.swap_inf_ctx_pool_slots_slow(c.inf_ctx_used, match_idx)
 		}
 		slot_idx := c.inf_ctx_used
 		c.inf_ctx_used++
@@ -508,9 +513,7 @@ fn (mut c Checker) release_inference_context_ptr_slow(mut ctx InferenceContext, 
 			if unsafe { &ctx != &c.inf_ctx_pool[top_idx] } {
 				for k := top_idx - 1; k >= 0; k-- {
 					if unsafe { &ctx == base_ptr + k } {
-						tmp := c.inf_ctx_pool[k]
-						c.inf_ctx_pool[k] = c.inf_ctx_pool[top_idx]
-						c.inf_ctx_pool[top_idx] = tmp
+						c.swap_inf_ctx_pool_slots_slow(k, top_idx)
 						break
 					}
 				}
@@ -2377,6 +2380,9 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 		return
 	}
+	if (c.store.known_tp_var_mask_from_data(target, td) & 4) != 0 {
+		return
+	}
 	sd := c.store.get(source)
 	if (sd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
 		&& (td.flags & tf_object) != 0 && td.kind != .mapped
@@ -2436,9 +2442,6 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 	}
 	if !(depth == 0 && ctx.memo_recording) {
-		if (c.store.known_tp_var_mask_from_data(target, td) & 4) != 0 {
-			return
-		}
 		if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
 			return
 		}
@@ -2462,11 +2465,6 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			&& (td.type0 == mem.nil_type_id || (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0)
 			&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0)) {
 			n := if sd.scalar1 < td.scalar1 { sd.scalar1 } else { td.scalar1 }
-			if n == 1 {
-				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0), c.store.type_list_at(td.scalar0),
-					contravariant, depth + 1)
-				return
-			}
 			for i in 0 .. n {
 				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + i), c.store.type_list_at(td.scalar0 + i),
 					contravariant, depth + 1)
@@ -5403,6 +5401,7 @@ fn (mut c Checker) compute_sig_ret_ctx_mapper_ptr(mut ctx InferenceContext, type
 	mut ret_ctx, ret_pooled := c.acquire_inference_context_ptr(type_params)
 	c.infer_ret_ctx_with_defaults(mut ret_ctx, ctx_ret, raw_sig_ret, type_params)
 	mut ret_mapper := nil_mapper_id
+	mut has_fb := false
 	if type_params.len <= 8 {
 		mut s_rtps := [8]mem.TypeId{}
 		mut s_rargs := [8]mem.TypeId{}
@@ -5422,7 +5421,13 @@ fn (mut c Checker) compute_sig_ret_ctx_mapper_ptr(mut ctx InferenceContext, type
 						break
 					}
 				}
+			} else if ret_ctx.inferences[idx].fallback_candidates.len > 0 {
+				has_fb = true
 			}
+		}
+		if r_n == 0 && !has_fb {
+			c.release_inference_context_ptr(mut ret_ctx, ret_pooled)
+			return unsafe { &ctx }, false, false, nil_mapper_id
 		}
 		if r_n > 0 {
 			ret_mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_rtps[0] }, r_n),
@@ -5443,7 +5448,18 @@ fn (mut c Checker) compute_sig_ret_ctx_mapper_ptr(mut ctx InferenceContext, type
 						break
 					}
 				}
+			} else if ret_ctx.inferences[idx].fallback_candidates.len > 0 {
+				has_fb = true
 			}
+		}
+		if r_tps.len == 0 && !has_fb {
+			unsafe {
+				ret_inferred.free()
+				r_tps.free()
+				r_args.free()
+			}
+			c.release_inference_context_ptr(mut ret_ctx, ret_pooled)
+			return unsafe { &ctx }, false, false, nil_mapper_id
 		}
 		if r_tps.len > 0 {
 			ret_mapper = c.store.create_type_mapper(r_tps, r_args)

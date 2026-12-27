@@ -403,8 +403,8 @@ fn (mut s RelationState) push_maybe_key(k u64) {
 	s.push_maybe_key_slow(k)
 }
 
-fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId) {
-	s.kind = kind
+@[noinline]
+fn (mut s RelationState) reset_for_call_alloc_slow() {
 	if s.source_stack.cap < max_relation_depth + 4 {
 		unsafe {
 			s.source_stack.free()
@@ -441,6 +441,26 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 			s.maybe_set.shrink_to_fit()
 		}
 	}
+	if s.error_args.len > 0 {
+		s.error_args.clear()
+	}
+}
+
+@[inline]
+fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId) {
+	s.kind = kind
+	if _likely_(s.source_stack.cap >= max_relation_depth + 4 && s.maybe_keys.cap >= 64
+		&& s.maybe_set.count() == 0 && s.error_args.len == 0) {
+		unsafe {
+			s.source_stack.len = 0
+			s.target_stack.len = 0
+			s.source_identities.len = 0
+			s.target_identities.len = 0
+			s.maybe_keys.len = 0
+		}
+	} else {
+		s.reset_for_call_alloc_slow()
+	}
 	s.depth = 0
 	s.expand_depth = 0
 	s.expanding_flags = ef_none
@@ -451,9 +471,6 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.error_src_ty = mem.nil_type_id
 	s.error_tgt_ty = mem.nil_type_id
 	s.error_prop_atom = mem.empty_atom_id
-	if s.error_args.len > 0 {
-		s.error_args.clear()
-	}
 	s.error_node = error_node
 	s.error_node_override = mem.nil_node_id
 	s.in_signature = false
@@ -684,11 +701,11 @@ fn ensure_and_zero_identities_slow(mut identities []u64, n int) {
 @[direct_array_access; noinline]
 fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId, mut identities []u64) bool {
 	n := stack.len
+	s_ptr := unsafe { &mem.TypeId(stack.data) }
 	if n == 5 {
-		s := unsafe { &mem.TypeId(stack.data) }
 		if unsafe {
-			u32(s[0]) > u32(s[1]) || u32(s[1]) > u32(s[2]) || u32(s[2]) > u32(s[3])
-				|| u32(s[3]) > u32(s[4])
+			u32(s_ptr[0]) > u32(s_ptr[1]) || u32(s_ptr[1]) > u32(s_ptr[2])
+				|| u32(s_ptr[2]) > u32(s_ptr[3]) || u32(s_ptr[3]) > u32(s_ptr[4])
 		} {
 			return false
 		}
@@ -703,33 +720,31 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 			ensure_and_zero_identities_slow(mut identities, n)
 		}
 	}
+	id_ptr := unsafe { &u64(identities.data) }
 	unsafe {
-		(&u64(identities.data))[n - 1] = identity
+		id_ptr[n - 1] = identity
 	}
 	mut count := 0
 	mut last_id := u32(0)
-	for i in 0 .. n {
+	limit := n - 1
+	for i in 0 .. limit {
 		if count + (n - i) < 5 {
 			return false
 		}
-		st_ty := unsafe { (&mem.TypeId(stack.data))[i] }
-		matched := if i == n - 1 {
-			true
+		st_ty := unsafe { s_ptr[i] }
+		mut sid := unsafe { id_ptr[i] }
+		if sid == 0 {
+			sid = c.recursion_identity_cached(st_ty)
+			unsafe {
+				id_ptr[i] = sid
+			}
+		}
+		matched := if sid == 1 {
+			false
+		} else if sid == 2 || (sid >> 63) != 0 {
+			c.is_deeply_nested_match_slow(st_ty, sid, identity)
 		} else {
-			mut sid := unsafe { (&u64(identities.data))[i] }
-			if sid == 0 {
-				sid = c.recursion_identity_cached(st_ty)
-				unsafe {
-					(&u64(identities.data))[i] = sid
-				}
-			}
-			if sid == 1 {
-				false
-			} else if sid == 2 || (sid >> 63) != 0 {
-				c.is_deeply_nested_match_slow(st_ty, sid, identity)
-			} else {
-				sid == identity
-			}
+			sid == identity
 		}
 		if matched {
 			if u32(st_ty) >= last_id {
@@ -741,7 +756,7 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 			last_id = u32(st_ty)
 		}
 	}
-	return false
+	return count >= 4 && u32(unsafe { s_ptr[limit] }) >= last_id
 }
 
 @[direct_array_access; noinline]
