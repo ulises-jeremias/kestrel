@@ -238,6 +238,190 @@ fn (mut cc CallArgCache) free() {
 	}
 }
 
+pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &InferenceContext {
+	mut infos := []InferenceInfo{cap: type_params.len}
+	for tp in type_params {
+		td := c.store.get(tp)
+		con := c.get_constraint_of_type_parameter(tp)
+		def_ty := td.type1
+		is_const := (td.extra_u8 & 2) != 0
+		infos << InferenceInfo{
+			type_parameter: tp
+			has_constraint: con != mem.nil_type_id
+			constraint:     con
+			default_type:   def_ty
+			is_const:       is_const
+		}
+	}
+	return &InferenceContext{
+		inferences:     infos
+		skip_identical: true
+		unrelated_gen:  1
+		memo_gen:       1
+		memo_walk_seq:  1
+	}
+}
+
+fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_params []mem.TypeId, cache_hit bool) {
+	ctx.mapper = nil_mapper_id
+	ctx.erased_mapper = nil_mapper_id
+	ctx.blocked = false
+	ctx.skip_identical = true
+	ctx.visited_pos.clear()
+	ctx.visited_neg.clear()
+	ctx.memo_steps = 0
+	ctx.memo_walk_seq = 1
+	ctx.memo_cur_tag = 0
+	ctx.memo_recording = false
+	ctx.memo_ext_hit = false
+	ctx.memo_param_hit = false
+	ctx.has_any_candidate = false
+	if !cache_hit {
+		ctx.has_tp_cache.clear()
+		ctx.unrelated_gen++
+		if ctx.unrelated_gen == 0 {
+			ctx.unrelated_gen = 1
+		}
+		ctx.memo_gen++
+		if ctx.memo_gen == 0 {
+			ctx.memo_gen = 1
+		}
+		if ctx.memo_deltas.len > inf_memo_max_deltas_total / 2 {
+			ctx.memo_deltas.clear()
+		}
+	} else {
+		if ctx.unrelated_gen == 0 {
+			ctx.unrelated_gen = 1
+		}
+		if ctx.memo_gen == 0 {
+			ctx.memo_gen = 1
+		}
+	}
+	ctx.tp_seen_small_len = 0
+	ctx.tp_seen_cycle = false
+	ctx.tp_seen_any_tp = false
+	if ctx.tp_seen.count() > 0 {
+		ctx.tp_seen.clear()
+	}
+	for i, tp in type_params {
+		td := c.store.get(tp)
+		con := c.get_constraint_of_type_parameter(tp)
+		def_ty := td.type1
+		is_const := (td.extra_u8 & 2) != 0
+		if i < ctx.inferences.len {
+			unsafe {
+				ctx.inferences[i].candidates.len = 0
+				ctx.inferences[i].contra_candidates.len = 0
+				ctx.inferences[i].fallback_candidates.len = 0
+			}
+			ctx.inferences[i].type_parameter = tp
+			ctx.inferences[i].inferred_type = mem.nil_type_id
+			ctx.inferences[i].is_fixed = false
+			ctx.inferences[i].is_const = is_const
+			ctx.inferences[i].keep_literals = false
+			ctx.inferences[i].has_constraint = con != mem.nil_type_id
+			ctx.inferences[i].constraint = con
+			ctx.inferences[i].default_type = def_ty
+		} else {
+			ctx.inferences << InferenceInfo{
+				type_parameter: tp
+				has_constraint: con != mem.nil_type_id
+				constraint:     con
+				default_type:   def_ty
+				is_const:       is_const
+			}
+		}
+	}
+	for j in type_params.len .. ctx.inferences.len {
+		unsafe {
+			ctx.inferences[j].candidates.free()
+			ctx.inferences[j].contra_candidates.free()
+			ctx.inferences[j].fallback_candidates.free()
+		}
+	}
+	unsafe {
+		ctx.inferences.len = type_params.len
+	}
+}
+
+fn (mut c Checker) acquire_inference_context_ptr(type_params []mem.TypeId) (&InferenceContext, bool) {
+	if c.inf_ctx_used < c.inf_ctx_pool.len {
+		// Check up to 4 pooled slots for an identical type-parameter list to reuse `has_tp_cache`.
+		mut match_idx := -1
+		limit := if c.inf_ctx_used + 4 < c.inf_ctx_pool.len {
+			c.inf_ctx_used + 4
+		} else {
+			c.inf_ctx_pool.len
+		}
+		for k in c.inf_ctx_used .. limit {
+			cand := &c.inf_ctx_pool[k]
+			if cand.inferences.len == type_params.len && type_params.len > 0 {
+				mut all_eq := true
+				for i, tp in type_params {
+					if cand.inferences[i].type_parameter != tp {
+						all_eq = false
+						break
+					}
+				}
+				if all_eq {
+					match_idx = k
+					break
+				}
+			}
+		}
+		if match_idx > c.inf_ctx_used {
+			tmp := c.inf_ctx_pool[c.inf_ctx_used]
+			c.inf_ctx_pool[c.inf_ctx_used] = c.inf_ctx_pool[match_idx]
+			c.inf_ctx_pool[match_idx] = tmp
+		}
+		slot_idx := c.inf_ctx_used
+		c.inf_ctx_used++
+		mut ctx_ptr := unsafe { &c.inf_ctx_pool[slot_idx] }
+		c.init_pooled_inference_context(mut ctx_ptr, type_params, match_idx >= 0)
+		return ctx_ptr, true
+	}
+	c.inf_ctx_used++
+	return c.create_inference_context_ptr(type_params), false
+}
+
+@[noinline]
+fn (mut c Checker) release_inference_context_ptr_slow(mut ctx InferenceContext, pooled bool) {
+	if c.inf_ctx_used > 0 {
+		c.inf_ctx_used--
+	}
+	if pooled {
+		if c.inf_ctx_used < c.inf_ctx_pool.len {
+			base_ptr := unsafe { &c.inf_ctx_pool[0] }
+			top_idx := c.inf_ctx_used
+			if unsafe { &ctx != &c.inf_ctx_pool[top_idx] } {
+				for k := top_idx - 1; k >= 0; k-- {
+					if unsafe { &ctx == base_ptr + k } {
+						tmp := c.inf_ctx_pool[k]
+						c.inf_ctx_pool[k] = c.inf_ctx_pool[top_idx]
+						c.inf_ctx_pool[top_idx] = tmp
+						break
+					}
+				}
+			}
+		}
+		return
+	}
+	ctx.free()
+	unsafe {
+		free(&ctx)
+	}
+}
+
+@[inline]
+fn (mut c Checker) release_inference_context_ptr(mut ctx InferenceContext, pooled bool) {
+	if _likely_(pooled && c.inf_ctx_used > 0 && c.inf_ctx_used <= c.inf_ctx_pool.len
+		&& unsafe { &ctx == &c.inf_ctx_pool[c.inf_ctx_used - 1] }) {
+		c.inf_ctx_used--
+		return
+	}
+	c.release_inference_context_ptr_slow(mut ctx, pooled)
+}
+
 pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) InferenceContext {
 	mut infos := []InferenceInfo{cap: type_params.len}
 	for tp in type_params {
@@ -264,9 +448,7 @@ pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) Infere
 
 fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) InferenceContext {
 	if c.inf_ctx_used < c.inf_ctx_pool.len {
-		// Check up to 4 pooled slots for an identical type-parameter list to reuse `has_tp_cache`.
 		mut match_idx := -1
-		mut empty_idx := -1
 		limit := if c.inf_ctx_used + 4 < c.inf_ctx_pool.len {
 			c.inf_ctx_used + 4
 		} else {
@@ -274,13 +456,7 @@ fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) Inference
 		}
 		for k in c.inf_ctx_used .. limit {
 			cand := &c.inf_ctx_pool[k]
-			if cand.inferences.len == 0 {
-				if empty_idx < 0 {
-					empty_idx = k
-				}
-				continue
-			}
-			if cand.inferences.len == type_params.len {
+			if cand.inferences.len == type_params.len && type_params.len > 0 {
 				mut all_eq := true
 				for i, tp in type_params {
 					if cand.inferences[i].type_parameter != tp {
@@ -294,103 +470,27 @@ fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) Inference
 				}
 			}
 		}
-		swap_idx := if match_idx >= 0 { match_idx } else { empty_idx }
-		if swap_idx > c.inf_ctx_used {
+		if match_idx > c.inf_ctx_used {
 			tmp := c.inf_ctx_pool[c.inf_ctx_used]
-			c.inf_ctx_pool[c.inf_ctx_used] = c.inf_ctx_pool[swap_idx]
-			c.inf_ctx_pool[swap_idx] = tmp
+			c.inf_ctx_pool[c.inf_ctx_used] = c.inf_ctx_pool[match_idx]
+			c.inf_ctx_pool[match_idx] = tmp
 		}
 		mut ctx := c.inf_ctx_pool[c.inf_ctx_used]
 		c.inf_ctx_used++
-		ctx.mapper = nil_mapper_id
-		ctx.erased_mapper = nil_mapper_id
-		ctx.blocked = false
-		ctx.skip_identical = true
-		ctx.visited_pos.clear()
-		ctx.visited_neg.clear()
-		ctx.memo_steps = 0
-		ctx.memo_walk_seq = 1
-		ctx.memo_cur_tag = 0
-		ctx.memo_recording = false
-		ctx.memo_ext_hit = false
-		ctx.memo_param_hit = false
-		ctx.has_any_candidate = false
-		if match_idx < 0 {
-			ctx.has_tp_cache.clear()
-			ctx.unrelated_gen++
-			if ctx.unrelated_gen == 0 {
-				ctx.unrelated_gen = 1
-			}
-			ctx.memo_gen++
-			if ctx.memo_gen == 0 {
-				ctx.memo_gen = 1
-			}
-			if ctx.memo_deltas.len > inf_memo_max_deltas_total / 2 {
-				ctx.memo_deltas.clear()
-			}
-		} else {
-			if ctx.unrelated_gen == 0 {
-				ctx.unrelated_gen = 1
-			}
-			if ctx.memo_gen == 0 {
-				ctx.memo_gen = 1
-			}
-		}
-		ctx.tp_seen_small_len = 0
-		ctx.tp_seen_cycle = false
-		ctx.tp_seen_any_tp = false
-		if ctx.tp_seen.count() > 0 {
-			ctx.tp_seen.clear()
-		}
-		for i, tp in type_params {
-			td := c.store.get(tp)
-			con := c.get_constraint_of_type_parameter(tp)
-			def_ty := td.type1
-			is_const := (td.extra_u8 & 2) != 0
-			if i < ctx.inferences.len {
-				unsafe {
-					ctx.inferences[i].candidates.len = 0
-					ctx.inferences[i].contra_candidates.len = 0
-					ctx.inferences[i].fallback_candidates.len = 0
-				}
-				ctx.inferences[i].type_parameter = tp
-				ctx.inferences[i].inferred_type = mem.nil_type_id
-				ctx.inferences[i].is_fixed = false
-				ctx.inferences[i].is_const = is_const
-				ctx.inferences[i].keep_literals = false
-				ctx.inferences[i].has_constraint = con != mem.nil_type_id
-				ctx.inferences[i].constraint = con
-				ctx.inferences[i].default_type = def_ty
-			} else {
-				ctx.inferences << InferenceInfo{
-					type_parameter: tp
-					has_constraint: con != mem.nil_type_id
-					constraint:     con
-					default_type:   def_ty
-					is_const:       is_const
-				}
-			}
-		}
-		for j in type_params.len .. ctx.inferences.len {
-			unsafe {
-				ctx.inferences[j].candidates.free()
-				ctx.inferences[j].contra_candidates.free()
-				ctx.inferences[j].fallback_candidates.free()
-			}
-		}
-		unsafe {
-			ctx.inferences.len = type_params.len
-		}
+		c.init_pooled_inference_context(mut ctx, type_params, match_idx >= 0)
 		return ctx
 	}
+	c.inf_ctx_used++
 	return c.create_inference_context(type_params)
 }
 
 fn (mut c Checker) release_inference_context(mut ctx InferenceContext) {
-	if c.inf_ctx_used > 0 && c.inf_ctx_used <= c.inf_ctx_pool.len {
+	if c.inf_ctx_used > 0 {
 		c.inf_ctx_used--
-		c.inf_ctx_pool[c.inf_ctx_used] = ctx
-		return
+		if c.inf_ctx_used < c.inf_ctx_pool.len {
+			c.inf_ctx_pool[c.inf_ctx_used] = ctx
+			return
+		}
 	}
 	ctx.free()
 }
@@ -476,6 +576,32 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		}
 	}
 	d0 := if ty == ty_in { d_in } else { c.store.get(ty) }
+	if d0.kind == .type_reference && d0.scalar1 >= 2 && d0.scalar1 <= 4 {
+		mut all_const := true
+		mut has_any_tp := false
+		for i in 0 .. d0.scalar1 {
+			arg := c.store.type_list_at(d0.scalar0 + i)
+			if arg == mem.nil_type_id {
+				continue
+			}
+			ad := c.store.get(arg)
+			if ad.kind == .type_parameter {
+				has_any_tp = true
+				if ctx.find_param_index(arg) >= 0 {
+					return true
+				}
+			} else if (ad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
+				atv := c.store.get_tp_var_bits(arg)
+				if (atv & 4) == 0 || (atv & 8) != 0 {
+					all_const = false
+				}
+			}
+		}
+		if all_const && !has_any_tp {
+			c.store.set_tp_var_bits(ty, 4)
+			return false
+		}
+	}
 	if ctx.has_tp_cache.count() > 0 {
 		if cached := ctx.has_tp_cache.get(u64(ty)) {
 			return cached == 2
@@ -2009,23 +2135,53 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 		return
 	}
-	if td.kind == .type_reference && td.scalar1 == 1 {
-		targ0 := c.store.type_list_at(td.scalar0)
-		if c.store.kind(targ0) == .type_parameter {
-			sd := c.store.get(source)
-			if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
-				&& sd.kind == .type_reference && sd.scalar1 == 1
-				&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
-				&& (td.type0 == mem.nil_type_id
-					|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
-				idx := ctx.find_param_index(targ0)
-				if idx >= 0 && !ctx.inferences[idx].is_fixed {
-					sarg0 := c.store.type_list_at(sd.scalar0)
-					if !(ctx.skip_identical && sarg0 == targ0) {
-						ctx.add_candidate(idx, sarg0, contravariant)
+	if td.kind == .type_reference && td.scalar1 >= 1 && td.scalar1 <= 4 {
+		if td.scalar1 == 1 {
+			targ0 := c.store.type_list_at(td.scalar0)
+			if c.store.kind(targ0) == .type_parameter {
+				sd := c.store.get(source)
+				if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
+					&& sd.kind == .type_reference && sd.scalar1 == 1
+					&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
+					&& (td.type0 == mem.nil_type_id
+						|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
+					idx := ctx.find_param_index(targ0)
+					if idx >= 0 && !ctx.inferences[idx].is_fixed {
+						sarg0 := c.store.type_list_at(sd.scalar0)
+						if !(ctx.skip_identical && sarg0 == targ0) {
+							ctx.add_candidate(idx, sarg0, contravariant)
+						}
 					}
+					return
 				}
-				return
+			}
+		} else {
+			mut all_tp := true
+			for ti in 0 .. td.scalar1 {
+				if c.store.kind(c.store.type_list_at(td.scalar0 + ti)) != .type_parameter {
+					all_tp = false
+					break
+				}
+			}
+			if all_tp {
+				sd := c.store.get(source)
+				if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
+					&& sd.kind == .type_reference && sd.scalar1 == td.scalar1
+					&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
+					&& (td.type0 == mem.nil_type_id
+						|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
+					for ti in 0 .. td.scalar1 {
+						targ_i := c.store.type_list_at(td.scalar0 + ti)
+						idx := ctx.find_param_index(targ_i)
+						if idx >= 0 && !ctx.inferences[idx].is_fixed {
+							sarg_i := c.store.type_list_at(sd.scalar0 + ti)
+							if !(ctx.skip_identical && sarg_i == targ_i) {
+								ctx.add_candidate(idx, sarg_i, contravariant)
+							}
+						}
+					}
+					return
+				}
 			}
 		}
 	}
@@ -3146,7 +3302,7 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 			p_vals.free()
 		}
 	}
-	mut s_ctx := c.acquire_inference_context(s_tp)
+	mut s_ctx, s_pooled := c.acquire_inference_context_ptr(s_tp)
 	for i in 0 .. np {
 		sp0_ty := c.get_sig_param_type_raw(s_call0, i)
 		tp0_ty := c.get_sig_param_type_raw(eff_tsig_id, i)
@@ -3167,7 +3323,7 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 		} else {
 			c.store.create_type_mapper(s_tp, s_inf_view)
 		}
-		c.release_inference_context(mut s_ctx)
+		c.release_inference_context_ptr(mut s_ctx, s_pooled)
 		eff_ssig_id = c.instantiate_sig_inf_noinline(s_call0, s_mapper)
 	} else {
 		s_inferred := c.get_inferred_types(mut s_ctx)
@@ -3176,7 +3332,7 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 		} else {
 			c.store.create_type_mapper(s_tp, s_inferred)
 		}
-		c.release_inference_context(mut s_ctx)
+		c.release_inference_context_ptr(mut s_ctx, s_pooled)
 		unsafe {
 			s_inferred.free()
 		}
@@ -4714,8 +4870,8 @@ fn (mut c Checker) report_sig_diag_2_types(node mem.NodeId, code u32, t1 mem.Typ
 }
 
 @[noinline]
-fn (mut c Checker) compute_sig_ret_ctx_mapper(mut ctx InferenceContext, type_params []mem.TypeId, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId) (InferenceContext, bool, MapperId) {
-	mut ret_ctx := c.acquire_inference_context(type_params)
+fn (mut c Checker) compute_sig_ret_ctx_mapper_ptr(mut ctx InferenceContext, type_params []mem.TypeId, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId) (&InferenceContext, bool, bool, MapperId) {
+	mut ret_ctx, ret_pooled := c.acquire_inference_context_ptr(type_params)
 	c.infer_ret_ctx_with_defaults(mut ret_ctx, ctx_ret, raw_sig_ret, type_params)
 	mut ret_mapper := nil_mapper_id
 	if type_params.len <= 8 {
@@ -4731,8 +4887,11 @@ fn (mut c Checker) compute_sig_ret_ctx_mapper(mut ctx InferenceContext, type_par
 				s_rtps[r_n] = type_params[idx]
 				s_rargs[r_n] = ret_inf[idx]
 				r_n++
-				if ret_ctx.inferences[idx].candidates.any(c.return_context_preserves_literals(it)) {
-					ctx.inferences[idx].keep_literals = true
+				for cc in ret_ctx.inferences[idx].candidates {
+					if c.return_context_preserves_literals(cc) {
+						ctx.inferences[idx].keep_literals = true
+						break
+					}
 				}
 			}
 		}
@@ -4749,8 +4908,11 @@ fn (mut c Checker) compute_sig_ret_ctx_mapper(mut ctx InferenceContext, type_par
 				|| ret_ctx.inferences[idx].contra_candidates.len > 0 {
 				r_tps << type_params[idx]
 				r_args << ret_inferred[idx]
-				if ret_ctx.inferences[idx].candidates.any(c.return_context_preserves_literals(it)) {
-					ctx.inferences[idx].keep_literals = true
+				for cc in ret_ctx.inferences[idx].candidates {
+					if c.return_context_preserves_literals(cc) {
+						ctx.inferences[idx].keep_literals = true
+						break
+					}
 				}
 			}
 		}
@@ -4763,7 +4925,7 @@ fn (mut c Checker) compute_sig_ret_ctx_mapper(mut ctx InferenceContext, type_par
 			r_args.free()
 		}
 	}
-	return ret_ctx, true, ret_mapper
+	return ret_ctx, ret_pooled, true, ret_mapper
 }
 
 @[noinline]
@@ -5286,7 +5448,7 @@ fn (mut c Checker) resolve_sig_this_infer_slow(call_expr mem.NodeId, raw_sig_thi
 }
 
 @[noinline]
-fn (mut c Checker) resolve_sig_ctx_ret_setup_slow(sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, has_rest bool, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (InferenceContext, bool, MapperId) {
+fn (mut c Checker) resolve_sig_ctx_ret_setup_slow(sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, has_rest bool, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (&InferenceContext, bool, bool, MapperId) {
 	mut has_ret_sensitive_arg := false
 	for i, arg in args {
 		ak := c.sf.kind(binder.skip_parentheses(c.sf, arg))
@@ -5301,26 +5463,26 @@ fn (mut c Checker) resolve_sig_ctx_ret_setup_slow(sig_id mem.SignatureId, type_p
 		}
 	}
 	if has_ret_sensitive_arg {
-		return c.compute_sig_ret_ctx_mapper(mut ctx, type_params, ctx_ret, raw_sig_ret)
+		return c.compute_sig_ret_ctx_mapper_ptr(mut ctx, type_params, ctx_ret, raw_sig_ret)
 	}
-	return InferenceContext{}, false, nil_mapper_id
+	return unsafe { &ctx }, false, false, nil_mapper_id
 }
 
 @[noinline]
-fn (mut c Checker) resolve_sig_missing_ret_ctx_slow(type_params []mem.TypeId, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (InferenceContext, bool) {
+fn (mut c Checker) resolve_sig_missing_ret_ctx_slow(type_params []mem.TypeId, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (&InferenceContext, bool, bool) {
 	for info in ctx.inferences {
 		if info.candidates.len == 0 && info.contra_candidates.len == 0
 			&& info.fallback_candidates.len == 0 {
-			mut ret_ctx := c.acquire_inference_context(type_params)
+			mut ret_ctx, ret_pooled := c.acquire_inference_context_ptr(type_params)
 			c.infer_ret_ctx_with_defaults(mut ret_ctx, ctx_ret, raw_sig_ret, type_params)
-			return ret_ctx, true
+			return ret_ctx, ret_pooled, true
 		}
 	}
-	return InferenceContext{}, false
+	return unsafe { &ctx }, false, false
 }
 
 @[noinline]
-fn (mut c Checker) resolve_sig_merge_ret_ctx_slow(mut ctx InferenceContext, mut ret_ctx InferenceContext) {
+fn (mut c Checker) resolve_sig_merge_ret_ctx_slow(mut ctx InferenceContext, mut ret_ctx InferenceContext, ret_pooled bool) {
 	for idx in 0 .. ctx.inferences.len {
 		if ctx.inferences[idx].candidates.len == 0 && ctx.inferences[idx].contra_candidates.len == 0 {
 			if ret_ctx.inferences[idx].candidates.len > 0
@@ -5337,38 +5499,116 @@ fn (mut c Checker) resolve_sig_merge_ret_ctx_slow(mut ctx InferenceContext, mut 
 			}
 		}
 	}
-	c.release_inference_context(mut ret_ctx)
+	c.release_inference_context_ptr(mut ret_ctx, ret_pooled)
 }
 
 @[noinline]
-fn (mut c Checker) resolve_sig_run_pass2_slow(sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, has_rest bool, report_errors bool, has_ret_ctx bool, mut ret_ctx InferenceContext, mut ctx InferenceContext, mut rs SigResolveBuffers) bool {
+fn (mut c Checker) resolve_sig_with_pass2_and_finish_slow(call_expr mem.NodeId, sig_id mem.SignatureId, raw_sig_ret mem.TypeId, type_params []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, has_rest bool, report_errors bool, has_ret_ctx bool, mut ret_ctx InferenceContext, ret_pooled bool, mut ctx InferenceContext, ctx_pooled bool, pass1_args []mem.TypeId, deferred_generic []bool) (mem.SignatureId, mem.TypeId, bool) {
 	mut pass2_buf := [16]mem.TypeId{}
 	mut pass2_pty_buf := [16]mem.TypeId{}
 	mut pass2_sup_buf := [16]bool{}
-	rs.pass2_args = if args.len <= 16 {
-		ptr_view(unsafe { &pass2_buf[0] }, args.len)
-	} else {
-		[]mem.TypeId{len: args.len}
-	}
-	rs.pass2_ptys = if args.len <= 16 {
-		ptr_view(unsafe { &pass2_pty_buf[0] }, args.len)
-	} else {
-		[]mem.TypeId{len: args.len}
-	}
-	rs.pass2_sup_hit = if args.len <= 16 {
-		ptr_view(unsafe { &pass2_sup_buf[0] }, args.len)
-	} else {
-		[]bool{len: args.len}
+	mut rs2 := SigResolveBuffers{
+		pass1_args:        pass1_args
+		deferred_generic:  deferred_generic
+		had_ctx_sensitive: true
+		pass2_args:        if args.len <= 16 {
+			ptr_view(unsafe { &pass2_buf[0] }, args.len)
+		} else {
+			[]mem.TypeId{len: args.len}
+		}
+		pass2_ptys:        if args.len <= 16 {
+			ptr_view(unsafe { &pass2_pty_buf[0] }, args.len)
+		} else {
+			[]mem.TypeId{len: args.len}
+		}
+		pass2_sup_hit:     if args.len <= 16 {
+			ptr_view(unsafe { &pass2_sup_buf[0] }, args.len)
+		} else {
+			[]bool{len: args.len}
+		}
 	}
 	p2_ok, had_ctx_sensitive := c.run_sig_pass2(sig_id, type_params, args, has_rest,
-		report_errors, has_ret_ctx, mut ret_ctx, mut ctx, mut rs)
+		report_errors, has_ret_ctx, mut ret_ctx, mut ctx, mut rs2)
 	if !p2_ok {
-		return false
+		if has_ret_ctx {
+			c.release_inference_context_ptr(mut ret_ctx, ret_pooled)
+		}
+		c.release_inference_context_ptr(mut ctx, ctx_pooled)
+		if args.len > 16 {
+			unsafe {
+				rs2.pass2_args.free()
+				rs2.pass2_ptys.free()
+				rs2.pass2_sup_hit.free()
+			}
+		}
+		return sig_id, raw_sig_ret, false
 	}
 	if had_ctx_sensitive {
-		c.infer_rest_tuple_arg(mut ctx, sig_id, type_params, args, rs.pass1_args, rs.pass2_args)
+		c.infer_rest_tuple_arg(mut ctx, sig_id, type_params, args, rs2.pass1_args,
+			rs2.pass2_args)
 	}
-	return true
+	if has_ret_ctx {
+		c.resolve_sig_merge_ret_ctx_slow(mut ctx, mut ret_ctx, ret_pooled)
+	}
+	mut inf_buf := [8]mem.TypeId{}
+	mut inferred := if type_params.len <= 8 {
+		ptr_view(unsafe { &inf_buf[0] }, type_params.len)
+	} else {
+		[]mem.TypeId{len: type_params.len}
+	}
+	c.fill_inferred_types_into(mut ctx, mut inferred)
+	mut has_any_con := false
+	for inf in ctx.inferences {
+		if inf.has_constraint {
+			has_any_con = true
+			break
+		}
+	}
+	c.release_inference_context_ptr(mut ctx, ctx_pooled)
+	mapper := c.store.create_type_mapper(type_params, inferred)
+	if has_any_con
+		&& !c.resolve_sig_check_constraints_slow(call_expr, type_params, inferred, mapper,
+			args, report_errors) {
+		if type_params.len > 8 {
+			unsafe {
+				inferred.free()
+			}
+		}
+		if args.len > 16 {
+			unsafe {
+				rs2.pass2_args.free()
+				rs2.pass2_ptys.free()
+				rs2.pass2_sup_hit.free()
+			}
+		}
+		return sig_id, if report_errors {
+			c.get_sig_ret_type(sig_id)
+		} else {
+			mem.nil_type_id
+		}, false
+	}
+	if type_params.len > 8 {
+		unsafe {
+			inferred.free()
+		}
+	}
+	mut inst_sig_id := sig_id
+	mut defer_sig_inst := false
+	if mapper != nil_mapper_id && !c.has_tuple_rest_inst(sig_id, mapper) {
+		defer_sig_inst = true
+	} else {
+		inst_sig_id = c.instantiate_signature(sig_id, mapper)
+	}
+	r_sig, r_ty, r_ok := c.check_sig_this_and_args_final(call_expr, sig_id, inst_sig_id,
+		defer_sig_inst, mapper, args, pre_arg_types, has_rest, report_errors, &rs2, true)
+	if args.len > 16 {
+		unsafe {
+			rs2.pass2_args.free()
+			rs2.pass2_ptys.free()
+			rs2.pass2_sup_hit.free()
+		}
+	}
+	return r_sig, r_ty, r_ok
 }
 
 @[noinline]
@@ -5395,13 +5635,14 @@ fn (mut c Checker) resolve_sig_check_constraints_slow(call_expr mem.NodeId, type
 
 @[noinline]
 fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.SignatureId, sig_params_len u32, type_params []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, has_rest bool, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {
-	mut ctx := c.acquire_inference_context(type_params)
+	mut ctx, ctx_pooled := c.acquire_inference_context_ptr(type_params)
 	raw_sig_this := c.get_sig_this_type(sig_id)
 	if raw_sig_this != mem.nil_type_id {
 		c.resolve_sig_this_infer_slow(call_expr, raw_sig_this, mut ctx)
 	}
 	ctx_ret := c.get_contextual_type_for_node(call_expr)
-	mut ret_ctx := InferenceContext{}
+	mut ret_ctx := ctx
+	mut ret_pooled := false
 	mut has_ret_ctx := false
 	mut ret_mapper := nil_mapper_id
 	raw_sig_ret := if ctx_ret != mem.nil_type_id {
@@ -5410,7 +5651,7 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 		mem.nil_type_id
 	}
 	if ctx_ret != mem.nil_type_id && raw_sig_ret != mem.nil_type_id {
-		ret_ctx, has_ret_ctx, ret_mapper = c.resolve_sig_ctx_ret_setup_slow(sig_id,
+		ret_ctx, ret_pooled, has_ret_ctx, ret_mapper = c.resolve_sig_ctx_ret_setup_slow(sig_id,
 			type_params, args, has_rest, ctx_ret, raw_sig_ret, mut ctx)
 	}
 	mut pass1_buf := [16]mem.TypeId{}
@@ -5430,29 +5671,26 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 	if !c.run_sig_pass1(call_expr, sig_id, sig_params_len, type_params, args, pre_arg_types,
 		has_rest, report_errors, ret_mapper, mut ctx, mut rs) {
 		if has_ret_ctx {
-			c.release_inference_context(mut ret_ctx)
+			c.release_inference_context_ptr(mut ret_ctx, ret_pooled)
 		}
-		c.release_inference_context(mut ctx)
+		c.release_inference_context_ptr(mut ctx, ctx_pooled)
 		rs.free_heap(args.len)
 		return sig_id, raw_sig_ret, false
 	}
 	if ctx_ret != mem.nil_type_id && raw_sig_ret != mem.nil_type_id && !has_ret_ctx {
-		ret_ctx, has_ret_ctx = c.resolve_sig_missing_ret_ctx_slow(type_params, ctx_ret,
-			raw_sig_ret, mut ctx)
+		ret_ctx, ret_pooled, has_ret_ctx = c.resolve_sig_missing_ret_ctx_slow(type_params,
+			ctx_ret, raw_sig_ret, mut ctx)
 	}
 	if rs.had_ctx_sensitive {
-		if !c.resolve_sig_run_pass2_slow(sig_id, type_params, args, has_rest, report_errors,
-			has_ret_ctx, mut ret_ctx, mut ctx, mut rs) {
-			if has_ret_ctx {
-				c.release_inference_context(mut ret_ctx)
-			}
-			c.release_inference_context(mut ctx)
-			rs.free_heap(args.len)
-			return sig_id, raw_sig_ret, false
-		}
+		mut eff_ret_ctx := if has_ret_ctx { ret_ctx } else { ctx }
+		r_sig, r_ty, r_ok := c.resolve_sig_with_pass2_and_finish_slow(call_expr, sig_id,
+			raw_sig_ret, type_params, args, pre_arg_types, has_rest, report_errors, has_ret_ctx,
+			mut eff_ret_ctx, ret_pooled, mut ctx, ctx_pooled, rs.pass1_args, rs.deferred_generic)
+		rs.free_heap(args.len)
+		return r_sig, r_ty, r_ok
 	}
 	if has_ret_ctx {
-		c.resolve_sig_merge_ret_ctx_slow(mut ctx, mut ret_ctx)
+		c.resolve_sig_merge_ret_ctx_slow(mut ctx, mut ret_ctx, ret_pooled)
 	}
 	mut inf_buf := [8]mem.TypeId{}
 	mut inferred := if type_params.len <= 8 {
@@ -5468,7 +5706,7 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 			break
 		}
 	}
-	c.release_inference_context(mut ctx)
+	c.release_inference_context_ptr(mut ctx, ctx_pooled)
 	mapper := c.store.create_type_mapper(type_params, inferred)
 	if has_any_con
 		&& !c.resolve_sig_check_constraints_slow(call_expr, type_params, inferred, mapper,
@@ -6281,7 +6519,7 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 			continue
 		}
 		tps := c.store.type_list_slice(asig.type_params_start, asig.type_params_len)
-		mut ictx := c.acquire_inference_context(tps)
+		mut ictx, ictx_pooled := c.acquire_inference_context_ptr(tps)
 		min_p := if asig.params_len < csig.params_len { asig.params_len } else { csig.params_len }
 		for pi in 0 .. min_p {
 			gp_ty := c.get_sig_param_type_raw(asig_id, pi)
@@ -6298,7 +6536,7 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 			}
 		}
 		if !has_any_cand {
-			c.release_inference_context(mut ictx)
+			c.release_inference_context_ptr(mut ictx, ictx_pooled)
 			continue
 		}
 		csig_ret := c.get_sig_ret_type(ctx_sigs[0])
@@ -6313,9 +6551,8 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 				}
 			}
 			if missing {
-				mut rctx := c.acquire_inference_context(tps)
-				c.infer_types(mut rctx, csig_ret, asig_ret,
-					false, 0)
+				mut rctx, rctx_pooled := c.acquire_inference_context_ptr(tps)
+				c.infer_types(mut rctx, csig_ret, asig_ret, false, 0)
 				for idx in 0 .. ictx.inferences.len {
 					if ictx.inferences[idx].candidates.len == 0
 						&& ictx.inferences[idx].contra_candidates.len == 0 {
@@ -6323,7 +6560,7 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 						ictx.inferences[idx].contra_candidates = rctx.inferences[idx].contra_candidates.clone()
 					}
 				}
-				c.release_inference_context(mut rctx)
+				c.release_inference_context_ptr(mut rctx, rctx_pooled)
 			}
 		}
 		mut imapper := nil_mapper_id
@@ -6332,11 +6569,11 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 			mut inf_v := ptr_view(unsafe { &s_inf[0] }, tps.len)
 			c.fill_inferred_types_into(mut ictx, mut inf_v)
 			imapper = ictx.mapper
-			c.release_inference_context(mut ictx)
+			c.release_inference_context_ptr(mut ictx, ictx_pooled)
 		} else {
 			inferred := c.get_inferred_types(mut ictx)
 			imapper = ictx.mapper
-			c.release_inference_context(mut ictx)
+			c.release_inference_context_ptr(mut ictx, ictx_pooled)
 			unsafe {
 				inferred.free()
 			}
