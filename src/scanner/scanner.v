@@ -1548,12 +1548,7 @@ fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64
 	}
 	s.name_cache.short[idx] = new_slot
 	if s.name_cache.l0.len == mem.name_cache_l0_slots {
-		h64 := if len <= 8 {
-			lo * u64(0x9e37_79b9_7f4a_7c15)
-		} else {
-			(lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)
-		}
-		l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+		l0_idx := idx >> (mem.name_cache_short_bits - mem.name_cache_l0_bits)
 		s.name_cache.l0[l0_idx] = new_slot
 	}
 	kind := unsafe { ast.SyntaxKind(kind_u16) }
