@@ -3910,8 +3910,9 @@ fn create_merged_mapper_cb(raw voidptr) u32 {
 	})
 }
 
+@[direct_array_access]
 fn (mut st TypeStore) maybe_stamp_fn_tp_bits(tid mem.TypeId, sig mem.SignatureId) {
-	s := st.signatures.get(u32(sig))
+	s := st.signatures.get_unchecked(u32(sig))
 	if (s.sig_bits & sig_bit_no_free_tv) != 0 {
 		st.set_tp_var_bits(tid, 5)
 		return
@@ -3924,7 +3925,7 @@ fn (mut st TypeStore) maybe_stamp_fn_tp_bits(tid mem.TypeId, sig mem.SignatureId
 		return
 	}
 	for i in 0 .. s.params_len {
-		if (st.known_tp_var_mask(st.sig_param_at(s.params_start + i).param_type) & 5) != 5 {
+		if (st.known_tp_var_mask(st.sig_params.get_unchecked(s.params_start + i).param_type) & 5) != 5 {
 			return
 		}
 	}
@@ -3954,68 +3955,62 @@ fn (mut st TypeStore) ensure_shared_fn_type_by_sig() {
 	st.types.mu.unlock()
 }
 
-pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_flags ObjectFlags) mem.TypeId {
-	if sig == mem.nil_signature_id {
-		return st.empty_object_type
+@[noinline]
+fn (mut st TypeStore) create_fn_type_shared_miss(sig mem.SignatureId, eff_flags ObjectFlags, shift int) mem.TypeId {
+	idx := u32(sig)
+	tid := st.alloc_raw_type(TypeData{
+		flags:        tf_object
+		object_flags: eff_flags | of_members_resolved | of_single_signature_type
+		kind:         .object
+		scalar0:      u32(sig)
+	})
+	st.maybe_stamp_fn_tp_bits(tid, sig)
+	if _unlikely_(u64(idx) >= mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items)) {
+		st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
 	}
-	eff_flags := obj_flags & (of_anonymous | of_instantiated)
-	if eff_flags == of_anonymous || eff_flags == (of_anonymous | of_instantiated) {
-		shift := if eff_flags == of_anonymous { 0 } else { 32 }
-		idx := u32(sig)
-		if st.shared {
-			if u64(idx) < mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items) {
-				w := mem.atomic_load_acq_u64(unsafe { &st.fn_types_by_sig.base[idx] })
-				existing := u32(w >> shift)
-				if existing != 0 {
-					return mem.TypeId(existing)
-				}
-			}
-			tid := st.alloc_raw_type(TypeData{
-				flags:        tf_object
-				object_flags: eff_flags | of_members_resolved | of_single_signature_type
-				kind:         .object
-				scalar0:      u32(sig)
-			})
-			st.maybe_stamp_fn_tp_bits(tid, sig)
-			if _unlikely_(u64(idx) >= mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items)) {
-				st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
-			}
-			ptr := unsafe { &st.fn_types_by_sig.base[idx] }
-			val_shifted := u64(tid) << shift
-			for {
-				cur := mem.atomic_load_acq_u64(ptr)
-				ex := u32(cur >> shift)
-				if _unlikely_(ex != 0) {
-					return mem.TypeId(ex)
-				}
-				if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | val_shifted) {
-					return tid
-				}
-			}
-		} else {
-			if u64(idx) < st.fn_types_by_sig.committed_items {
-				word := unsafe { st.fn_types_by_sig.base[idx] }
-				existing := u32(word >> shift)
-				if existing != 0 {
-					return mem.TypeId(existing)
-				}
-			}
-			tid := st.alloc_raw_type(TypeData{
-				flags:        tf_object
-				object_flags: eff_flags | of_members_resolved | of_single_signature_type
-				kind:         .object
-				scalar0:      u32(sig)
-			})
-			st.maybe_stamp_fn_tp_bits(tid, sig)
-			if _unlikely_(u64(idx) >= st.fn_types_by_sig.committed_items) {
-				st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
-			}
-			unsafe {
-				st.fn_types_by_sig.base[idx] |= u64(tid) << shift
-			}
+	ptr := unsafe { &st.fn_types_by_sig.base[idx] }
+	val_shifted := u64(tid) << shift
+	for {
+		cur := mem.atomic_load_acq_u64(ptr)
+		ex := u32(cur >> shift)
+		if _unlikely_(ex != 0) {
+			return mem.TypeId(ex)
+		}
+		if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | val_shifted) {
 			return tid
 		}
 	}
+	return tid
+}
+
+@[noinline]
+fn (mut st TypeStore) get_or_create_fn_type_local(sig mem.SignatureId, eff_flags ObjectFlags, shift int) mem.TypeId {
+	idx := u32(sig)
+	if u64(idx) < st.fn_types_by_sig.committed_items {
+		word := unsafe { st.fn_types_by_sig.base[idx] }
+		existing := u32(word >> shift)
+		if existing != 0 {
+			return mem.TypeId(existing)
+		}
+	}
+	tid := st.alloc_raw_type(TypeData{
+		flags:        tf_object
+		object_flags: eff_flags | of_members_resolved | of_single_signature_type
+		kind:         .object
+		scalar0:      u32(sig)
+	})
+	st.maybe_stamp_fn_tp_bits(tid, sig)
+	if _unlikely_(u64(idx) >= st.fn_types_by_sig.committed_items) {
+		st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
+	}
+	unsafe {
+		st.fn_types_by_sig.base[idx] |= u64(tid) << shift
+	}
+	return tid
+}
+
+@[noinline]
+fn (mut st TypeStore) get_or_create_fn_type_ex(sig mem.SignatureId, eff_flags ObjectFlags) mem.TypeId {
 	key := (u64(sig) << 32) | u64(eff_flags)
 	if st.shared {
 		if _unlikely_(isnil(st.shared_fn_type_by_sig)) {
@@ -4044,6 +4039,29 @@ pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_f
 	st.maybe_stamp_fn_tp_bits(tid, sig)
 	st.fn_type_by_sig.set(key, tid)
 	return tid
+}
+
+pub fn (mut st TypeStore) get_or_create_function_type(sig mem.SignatureId, obj_flags ObjectFlags) mem.TypeId {
+	if _unlikely_(sig == mem.nil_signature_id) {
+		return st.empty_object_type
+	}
+	eff_flags := obj_flags & (of_anonymous | of_instantiated)
+	if _likely_(eff_flags == of_anonymous || eff_flags == (of_anonymous | of_instantiated)) {
+		shift := if eff_flags == of_anonymous { 0 } else { 32 }
+		if st.shared {
+			idx := u32(sig)
+			if u64(idx) < mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items) {
+				w := mem.atomic_load_acq_u64(unsafe { &st.fn_types_by_sig.base[idx] })
+				existing := u32(w >> shift)
+				if existing != 0 {
+					return mem.TypeId(existing)
+				}
+			}
+			return st.create_fn_type_shared_miss(sig, eff_flags, shift)
+		}
+		return st.get_or_create_fn_type_local(sig, eff_flags, shift)
+	}
+	return st.get_or_create_fn_type_ex(sig, eff_flags)
 }
 
 @[noinline]

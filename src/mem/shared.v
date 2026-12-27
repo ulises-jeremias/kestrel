@@ -128,7 +128,7 @@ const shared_shard_bits = 6
 const shared_shards = 1 << shared_shard_bits // 64
 const shared_shard_mask = shared_shards - 1
 const shared_tail_slots = 32
-const shared_max_gens = 30
+const shared_max_gens = 20
 
 const set_slot_frozen = u64(1) << 32
 const set_slot_end = u64(2) << 32
@@ -176,14 +176,32 @@ fn new_shared_set_array(homes u32) &SharedSetArray {
 	return arr
 }
 
+@[noinline]
+fn wait_set_gen_slow(gen_ptr &u64, old_gen u64) u64 {
+	mut g2 := atomic_load_acq_u64(gen_ptr)
+	for g2 == old_gen {
+		g2 = atomic_load_acq_u64(gen_ptr)
+	}
+	return g2
+}
+
+@[noinline]
+fn wait_pair_cell_slow(cell_ptr &u64) u32 {
+	mut cell := atomic_load_acq_u64(cell_ptr)
+	for (cell & pair_present) == 0 {
+		cell = atomic_load_acq_u64(cell_ptr)
+	}
+	return u32(cell)
+}
+
 @[aligned: 64]
 struct SharedSetShard {
 mut:
 	gen            u64
-	arrs           [30]&SharedSetArray // arrs[0..6] share cache line 0 with gen (read-only between grows)
+	arrs           [20]&SharedSetArray // arrs[0..6] share cache line 0 with gen (read-only between grows)
 	grow_mu        sync.Mutex
 	retired_count  int
-	retired_arrays [30]&SharedSetArray
+	retired_arrays [20]&SharedSetArray
 	retired_extra  []&SharedSetArray
 	room           i32
 }
@@ -339,16 +357,13 @@ pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 	mut g := atomic_load_acq_u64(&sh.gen)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		slots := arr.slots
 		mut idx := int(m & arr.mask)
 		for {
-			cur := atomic_load_acq_u64(unsafe { &arr.slots[idx] })
+			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			if _unlikely_(u32(cur) == 0) {
 				if cur == set_slot_frozen {
-					mut g2 := atomic_load_acq_u64(&sh.gen)
-					for g2 == g {
-						g2 = atomic_load_acq_u64(&sh.gen)
-					}
-					g = g2
+					g = wait_set_gen_slow(&sh.gen, g)
 					break
 				}
 				return false
@@ -371,17 +386,14 @@ pub fn (s &SharedHandleSet) find(hash u32, eq fn (u32) bool) u32 {
 	mut g := atomic_load_acq_u64(&sh.gen)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		slots := arr.slots
 		mut idx := int(m & arr.mask)
 		for {
-			cur := atomic_load_acq_u64(unsafe { &arr.slots[idx] })
+			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			existing := u32(cur)
 			if _unlikely_(existing == 0) {
 				if cur == set_slot_frozen {
-					mut g2 := atomic_load_acq_u64(&sh.gen)
-					for g2 == g {
-						g2 = atomic_load_acq_u64(&sh.gen)
-					}
-					g = g2
+					g = wait_set_gen_slow(&sh.gen, g)
 					break
 				}
 				return 0
@@ -404,17 +416,14 @@ pub fn (s &SharedHandleSet) find_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32)
 	mut g := atomic_load_acq_u64(&sh.gen)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		slots := arr.slots
 		mut idx := int(m & arr.mask)
 		for {
-			cur := atomic_load_acq_u64(unsafe { &arr.slots[idx] })
+			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			existing := u32(cur)
 			if _unlikely_(existing == 0) {
 				if cur == set_slot_frozen {
-					mut g2 := atomic_load_acq_u64(&sh.gen)
-					for g2 == g {
-						g2 = atomic_load_acq_u64(&sh.gen)
-					}
-					g = g2
+					g = wait_set_gen_slow(&sh.gen, g)
 					break
 				}
 				return 0
@@ -441,9 +450,10 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 	for {
 		g := atomic_load_acq_u64(&sh.gen)
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		slots := arr.slots
 		mut idx := int(m & arr.mask)
 		for {
-			cur := atomic_load_acq_u64(unsafe { &arr.slots[idx] })
+			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			if cur == packed {
 				return false
 			}
@@ -452,7 +462,7 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 					s.grow_shard(shard_idx, g)
 					break
 				}
-				if atomic_cas_acq_rel_u64(unsafe { &arr.slots[idx] }, 0, packed) {
+				if atomic_cas_acq_rel_u64(unsafe { &slots[idx] }, 0, packed) {
 					if arr.homes < 256 {
 						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							s.grow_shard(shard_idx, g)
@@ -481,9 +491,10 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 	for {
 		g := atomic_load_acq_u64(&sh.gen)
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		slots := arr.slots
 		mut idx := int(m & arr.mask)
 		for {
-			cur := atomic_load_acq_u64(unsafe { &arr.slots[idx] })
+			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			existing := u32(cur)
 			if _unlikely_(existing == 0) {
 				if cur != 0 || atomic_load_rlx_i32(&sh.room) <= 0 {
@@ -494,7 +505,7 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 					candidate = alloc_id()
 				}
 				packed := (u64(hash) << 32) | u64(candidate)
-				if atomic_cas_acq_rel_u64(unsafe { &arr.slots[idx] }, 0, packed) {
+				if atomic_cas_acq_rel_u64(unsafe { &slots[idx] }, 0, packed) {
 					if arr.homes < 256 {
 						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							s.grow_shard(shard_idx, g)
@@ -525,9 +536,10 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 	for {
 		g := atomic_load_acq_u64(&sh.gen)
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		slots := arr.slots
 		mut idx := int(m & arr.mask)
 		for {
-			cur := atomic_load_acq_u64(unsafe { &arr.slots[idx] })
+			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			existing := u32(cur)
 			if _unlikely_(existing == 0) {
 				if cur != 0 || atomic_load_rlx_i32(&sh.room) <= 0 {
@@ -538,7 +550,7 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 					candidate = alloc_fn(ctx)
 				}
 				packed := (u64(hash) << 32) | u64(candidate)
-				if atomic_cas_acq_rel_u64(unsafe { &arr.slots[idx] }, 0, packed) {
+				if atomic_cas_acq_rel_u64(unsafe { &slots[idx] }, 0, packed) {
 					if arr.homes < 256 {
 						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							s.grow_shard(shard_idx, g)
@@ -720,10 +732,10 @@ fn new_shared_pair_array(homes u32) &SharedPairArray {
 struct SharedPairShard {
 mut:
 	gen            u64
-	arrs           [30]&SharedPairArray // arrs[0..6] share cache line 0 with gen (read-only between grows)
+	arrs           [20]&SharedPairArray // arrs[0..6] share cache line 0 with gen (read-only between grows)
 	grow_mu        sync.Mutex
 	retired_count  int
-	retired_arrays [30]&SharedPairArray
+	retired_arrays [20]&SharedPairArray
 	retired_extra  []&SharedPairArray
 	room           i32
 }
@@ -916,25 +928,23 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	mut g := atomic_load_acq_u64(&sh.gen)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		words := arr.words
 		mut idx := int(pm & arr.mask)
 		for {
-			k := atomic_load_acq_u64(unsafe { &arr.words[idx * 2] })
+			k := atomic_load_acq_u64(unsafe { &words[idx * 2] })
 			if k == 0 || k == pair_end_key {
 				return none
 			}
 			if k == key {
-				mut cell := atomic_load_acq_u64(unsafe { &arr.words[idx * 2 + 1] })
-				for (cell & pair_present) == 0 {
-					cell = atomic_load_acq_u64(unsafe { &arr.words[idx * 2 + 1] })
+				cell_ptr := unsafe { &words[idx * 2 + 1] }
+				cell := atomic_load_acq_u64(cell_ptr)
+				if _likely_((cell & pair_present) != 0) {
+					return u32(cell)
 				}
-				return u32(cell)
+				return wait_pair_cell_slow(cell_ptr)
 			}
 			if _unlikely_(k == pair_frozen_key) {
-				mut g2 := atomic_load_acq_u64(&sh.gen)
-				for g2 == g {
-					g2 = atomic_load_acq_u64(&sh.gen)
-				}
-				g = g2
+				g = wait_set_gen_slow(&sh.gen, g)
 				break
 			}
 			idx++
@@ -971,16 +981,17 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	for {
 		g := atomic_load_acq_u64(&sh.gen)
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		words := arr.words
 		mut idx := int(pm & arr.mask)
 		for {
-			k := atomic_load_acq_u64(unsafe { &arr.words[idx * 2] })
+			k := atomic_load_acq_u64(unsafe { &words[idx * 2] })
 			if k == 0 {
 				if atomic_load_rlx_i32(&sh.room) <= 0 {
 					m.grow_shard(shard_idx, g)
 					break
 				}
-				if atomic_cas_acq_rel_u64(unsafe { &arr.words[idx * 2] }, 0, key) {
-					atomic_store_rel_u64(unsafe { &arr.words[idx * 2 + 1] }, pair_present | u64(val))
+				if atomic_cas_acq_rel_u64(unsafe { &words[idx * 2] }, 0, key) {
+					atomic_store_rel_u64(unsafe { &words[idx * 2 + 1] }, pair_present | u64(val))
 					if arr.homes < 256 {
 						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							m.grow_shard(shard_idx, g)
@@ -993,11 +1004,12 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 				continue
 			}
 			if k == key {
-				mut cell := atomic_load_acq_u64(unsafe { &arr.words[idx * 2 + 1] })
-				for (cell & pair_present) == 0 {
-					cell = atomic_load_acq_u64(unsafe { &arr.words[idx * 2 + 1] })
+				cell_ptr := unsafe { &words[idx * 2 + 1] }
+				cell := atomic_load_acq_u64(cell_ptr)
+				if _likely_((cell & pair_present) != 0) {
+					return u32(cell)
 				}
-				return u32(cell)
+				return wait_pair_cell_slow(cell_ptr)
 			}
 			if _unlikely_(k >= pair_frozen_key) {
 				m.grow_shard(shard_idx, g)
@@ -1060,17 +1072,18 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 	for {
 		g := atomic_load_acq_u64(&sh.gen)
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		words := arr.words
 		mut idx := int(pm & arr.mask)
 		for {
-			k := atomic_load_acq_u64(unsafe { &arr.words[idx * 2] })
+			k := atomic_load_acq_u64(unsafe { &words[idx * 2] })
 			if k == 0 {
 				if atomic_load_rlx_i32(&sh.room) <= 0 {
 					m.grow_shard(shard_idx, g)
 					break
 				}
-				if atomic_cas_acq_rel_u64(unsafe { &arr.words[idx * 2] }, 0, key) {
+				if atomic_cas_acq_rel_u64(unsafe { &words[idx * 2] }, 0, key) {
 					val := create(ctx)
-					atomic_store_rel_u64(unsafe { &arr.words[idx * 2 + 1] }, pair_present | u64(val))
+					atomic_store_rel_u64(unsafe { &words[idx * 2 + 1] }, pair_present | u64(val))
 					if arr.homes < 256 {
 						if (idx & 3) == 0 && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
 							m.grow_shard(shard_idx, g)
@@ -1083,11 +1096,12 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 				continue
 			}
 			if k == key {
-				mut cell := atomic_load_acq_u64(unsafe { &arr.words[idx * 2 + 1] })
-				for (cell & pair_present) == 0 {
-					cell = atomic_load_acq_u64(unsafe { &arr.words[idx * 2 + 1] })
+				cell_ptr := unsafe { &words[idx * 2 + 1] }
+				cell := atomic_load_acq_u64(cell_ptr)
+				if _likely_((cell & pair_present) != 0) {
+					return u32(cell)
 				}
-				return u32(cell)
+				return wait_pair_cell_slow(cell_ptr)
 			}
 			if _unlikely_(k >= pair_frozen_key) {
 				m.grow_shard(shard_idx, g)
