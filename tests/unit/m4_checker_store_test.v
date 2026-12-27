@@ -1,0 +1,296 @@
+module checker_store_test
+
+import src.checker
+import src.mem
+import sync
+
+fn test_w54_inline_tp_var_bits_parity() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	for is_shared in [false, true] {
+		mut st := checker.new_type_store_sized(is_shared, atoms, 10_000)
+		// Concrete signature -> extra_u8 fast-path sets tp_var_bits == 5
+		sig_conc := st.alloc_signature(checker.SignatureData{
+			kind:              .call
+			resolved_ret_type: st.string_type
+		})
+		fn_conc := st.get_or_create_function_type(sig_conc, checker.of_anonymous)
+		assert st.get_tp_var_bits(fn_conc) == 5
+		st.set_tp_var_bits(fn_conc, 5)
+		assert st.get_tp_var_bits(fn_conc) == 5
+
+		// Type parameter -> side-table remains 0 until resolved
+		tp := st.alloc_raw_type(checker.TypeData{
+			flags:    checker.tf_type_parameter
+			kind:     .type_parameter
+			extra_u8: 2 // is_const bit must stay untouched in low bits 0..2
+		})
+		assert (st.get(tp).extra_u8 & 0x07) == 2
+		assert st.get_tp_var_bits(tp) == 0
+
+		sig_gen := st.alloc_signature(checker.SignatureData{
+			kind:              .call
+			resolved_ret_type: tp
+		})
+		fn_gen := st.get_or_create_function_type(sig_gen, checker.of_anonymous)
+		assert st.get_tp_var_bits(fn_gen) == 0
+
+		// Derived concrete types get inline tp_var_bits == 5
+		u2 := st.get_union_type_pair(st.string_type, st.number_type)
+		assert st.get_tp_var_bits(u2) == 5
+
+		i2 := st.get_intersection_type_pair(fn_conc, st.boolean_type)
+		assert st.get_tp_var_bits(i2) == 5
+
+		ix := st.get_index_type_raw(st.string_type, checker.idx_none)
+		assert st.get_tp_var_bits(ix) == 5
+
+		ia0 := st.get_indexed_access_type_raw(st.string_type, st.number_type, checker.acc_none)
+		ia_ex := st.get_indexed_access_type_raw(st.string_type, st.number_type, checker.acc_expression_position)
+		assert ia0 != ia_ex
+		assert st.get_tp_var_bits(ia0) == 5
+		assert st.get_tp_var_bits(ia_ex) == 5
+
+		sm := st.get_string_mapping_type_raw(.uppercase, st.string_type)
+		assert st.get_tp_var_bits(sm) == 5
+
+		sub := st.get_substitution_type_raw(st.string_type, st.any_type)
+		assert st.get_tp_var_bits(sub) == 5
+
+		tup := st.create_tuple_type([
+			checker.TupleElementInfo{
+				flags:        checker.elem_required
+				element_type: st.string_type
+			},
+			checker.TupleElementInfo{
+				flags:        checker.elem_optional
+				element_type: st.number_type
+			},
+		], false, mem.nil_type_id)
+		assert st.get_tp_var_bits(tup) == 5
+
+		// Union with type param stays 0
+		u_tp := st.get_union_type_pair(st.string_type, tp)
+		assert st.get_tp_var_bits(u_tp) == 0
+		st.set_tp_var_bits(u_tp, 7)
+		assert st.get_tp_var_bits(u_tp) == 7
+
+		st.free()
+		unsafe {
+			free(st)
+		}
+	}
+}
+
+fn test_w54_union_prop_cache_local_and_shared() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	name_a := atoms.intern('alpha')
+	name_b := atoms.intern('beta')
+
+	for is_shared in [false, true] {
+		mut st := checker.new_type_store_sized(is_shared, atoms, 10_000)
+		u := st.get_union_type_pair(st.string_type, st.number_type)
+
+		// Initially unpopulated -> returns none with zero side allocation
+		assert st.get_union_property_cached(u, name_a, false) == none
+
+		p1 := checker.make_simple_prop(name_a, 101, st.string_type, 0, 1, 10)
+		p2 := checker.make_simple_prop(name_a, 102, st.number_type, checker.prop_flag_optional,
+			1, 20)
+		p3 := checker.make_simple_prop(name_b, 103, st.boolean_type, checker.prop_flag_readonly,
+			1, 30)
+
+		w1 := st.set_union_property_cached(u, name_a, false, p1)
+		assert w1.symbol == 101 && w1.prop_type == st.string_type
+
+		// Different without_augment flag is a distinct key
+		assert st.get_union_property_cached(u, name_a, true) == none
+		w2 := st.set_union_property_cached(u, name_a, true, p2)
+		assert w2.symbol == 102 && w2.is_optional()
+
+		// Winner stays first-writer on duplicate set
+		w1_dup := st.set_union_property_cached(u, name_a, false, p3)
+		assert w1_dup.symbol == 101
+
+		w3 := st.set_union_property_cached(u, name_b, false, p3)
+		assert w3.symbol == 103 && w3.is_readonly()
+
+		got1 := st.get_union_property_cached(u, name_a, false) or {
+			assert false
+			checker.PropertyInfo{}
+		}
+		assert got1.symbol == 101
+		got2 := st.get_union_property_cached(u, name_a, true) or {
+			assert false
+			checker.PropertyInfo{}
+		}
+		assert got2.symbol == 102
+
+		st.reclaim_retired()
+		st.free()
+		unsafe {
+			free(st)
+		}
+	}
+}
+
+fn cmp_u32_type_id(a mem.TypeId, b mem.TypeId, _ voidptr) int {
+	if u32(a) < u32(b) {
+		return -1
+	}
+	if u32(a) > u32(b) {
+		return 1
+	}
+	return 0
+}
+
+fn test_w54_union_runs_view_and_merge() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	mut st := checker.new_type_store_sized(false, atoms, 10_000)
+	defer {
+		st.free()
+		unsafe {
+			free(st)
+		}
+	}
+
+	assert st.union_members_view(st.string_type).len == 0
+	u := st.get_union_type_raw([st.string_type, st.number_type, st.boolean_type], mem.nil_type_id)
+	uv := st.union_members_view(u)
+	assert uv.len == 3
+	assert uv[0] == st.string_type
+	assert uv[1] == st.number_type
+	assert uv[2] == st.boolean_type
+
+	// 1-run merge with duplicates
+	items := [mem.TypeId(1), 2, 2, 5, 2, 3, 5, 8, 3, 9]
+	mut out := []mem.TypeId{}
+	checker.merge_sorted_union_runs([checker.UnionRunSpan{
+		start: 0
+		len:   4
+	}], items, cmp_u32_type_id, unsafe { nil }, mut out)
+	assert out == [mem.TypeId(1), 2, 5]
+
+	// 2-run merge
+	checker.merge_sorted_union_runs([
+		checker.UnionRunSpan{
+			start: 0
+			len:   4
+		},
+		checker.UnionRunSpan{
+			start: 4
+			len:   4
+		},
+	], items, cmp_u32_type_id, unsafe { nil }, mut out)
+	assert out == [mem.TypeId(1), 2, 3, 5, 8]
+
+	// 3-run merge (<= 32 stack cursor path)
+	checker.merge_sorted_union_runs([
+		checker.UnionRunSpan{
+			start: 0
+			len:   4
+		},
+		checker.UnionRunSpan{
+			start: 4
+			len:   4
+		},
+		checker.UnionRunSpan{
+			start: 8
+			len:   2
+		},
+	], items, cmp_u32_type_id, unsafe { nil }, mut out)
+	assert out == [mem.TypeId(1), 2, 3, 5, 8, 9]
+
+	// >32-run merge (heap cursor path, no leaks under -gc none)
+	mut big_items := []mem.TypeId{}
+	mut big_runs := []checker.UnionRunSpan{}
+	for r in 0 .. 36 {
+		s := u32(big_items.len)
+		big_items << mem.TypeId(r + 1)
+		big_items << mem.TypeId(r + 2)
+		big_runs << checker.UnionRunSpan{
+			start: s
+			len:   2
+		}
+	}
+	checker.merge_sorted_union_runs(big_runs, big_items, cmp_u32_type_id, unsafe { nil }, mut
+		out)
+	assert out.len == 37
+	assert out[0] == mem.TypeId(1) && out[36] == mem.TypeId(37)
+}
+
+fn worker_w54_store_race(mut st checker.TypeStore, base_atom mem.AtomId, u mem.TypeId, wid int, mut wg sync.WaitGroup) {
+	defer {
+		wg.done()
+	}
+	for i in 0 .. 200 {
+		sig := st.alloc_signature(checker.SignatureData{
+			kind:              .call
+			resolved_ret_type: st.string_type
+		})
+		ft := st.get_or_create_function_type(sig, checker.of_anonymous)
+		assert st.get_tp_var_bits(ft) == 5
+
+		p := checker.make_simple_prop(mem.AtomId(u32(base_atom) + u32(i % 16)), checker.GlobalSymbolId(1000 + wid),
+			st.number_type, 0, 1, u32(i + 1))
+		got := st.set_union_property_cached(u, mem.AtomId(u32(base_atom) + u32(i % 16)),
+			(i & 1) == 1, p)
+		assert got.prop_type == st.number_type
+	}
+}
+
+fn test_w54_concurrent_shared_store() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	base_atom := atoms.intern('w54_prop_0')
+	for i in 1 .. 16 {
+		atoms.intern('w54_prop_${i}')
+	}
+	mut st := checker.new_type_store_sized(true, atoms, 100_000)
+	u := st.get_union_type_pair(st.string_type, st.number_type)
+
+	mut fc := checker.new_fast_shared_pair_cache(256)
+	fc.prefetch_read(12345)
+	fc.prefetch_write(12345)
+	assert fc.insert_or_get(12345, 77) == 77
+	assert fc.get(12345) or { u32(0) } == 77
+	fc.free()
+	unsafe {
+		free(fc)
+	}
+
+	mut wg := sync.new_waitgroup()
+	wg.add(4)
+	for w in 0 .. 4 {
+		spawn worker_w54_store_race(mut st, base_atom, u, w, mut wg)
+	}
+	wg.wait()
+
+	st.reclaim_retired()
+	st.free()
+	unsafe {
+		free(st)
+	}
+}

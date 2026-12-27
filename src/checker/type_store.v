@@ -160,6 +160,18 @@ fn (mut s FlatSlab[T]) ensure_committed_sync(need_items u64) {
 }
 
 @[direct_array_access; inline]
+pub fn (mut s FlatSlab[T]) alloc_one_shared(val T) u32 {
+	id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
+	if _unlikely_(u64(id) >= mem.atomic_load_acq_u64(&s.committed_items)) {
+		s.ensure_committed_sync(u64(id) + 1)
+	}
+	unsafe {
+		s.base[id] = val
+	}
+	return id
+}
+
+@[direct_array_access; inline]
 pub fn (mut s FlatSlab[T]) alloc_one(val T) u32 {
 	if s.shared {
 		id := u32(mem.atomic_fetch_add_rlx_u64(&s.len, 1))
@@ -803,6 +815,30 @@ fn fast_pair_hash(key u64) u64 {
 	return h
 }
 
+@[inline]
+pub fn (c &FastSharedPairCache) prefetch_read(key u64) {
+	if !isnil(c.slots) && key != 0 {
+		$if !tinyc {
+			b_idx := fast_pair_hash(key) & c.bucket_mask
+			unsafe {
+				C.__builtin_prefetch(&c.slots[b_idx * 8], 0, 1)
+			}
+		}
+	}
+}
+
+@[inline]
+pub fn (c &FastSharedPairCache) prefetch_write(key u64) {
+	if !isnil(c.slots) && key != 0 {
+		$if !tinyc {
+			b_idx := fast_pair_hash(key) & c.bucket_mask
+			unsafe {
+				C.__builtin_prefetch(&c.slots[b_idx * 8], 0, 1)
+			}
+		}
+	}
+}
+
 @[noinline]
 fn wait_fast_pair_slot_slow(v_ptr &u64) u32 {
 	mut v := mem.atomic_load_acq_u64(v_ptr)
@@ -959,6 +995,373 @@ mut:
 	ptr &u8 = unsafe { nil }
 }
 
+pub struct UnionPropEntry {
+pub:
+	union_ty        mem.TypeId
+	name_atom       mem.AtomId
+	without_augment bool
+	prop            PropertyInfo
+}
+
+struct StoreUnionPropCtx {
+mut:
+	ups             &UnionPropStore = unsafe { nil }
+	union_ty        mem.TypeId
+	name_atom       mem.AtomId
+	without_augment bool
+	prop            PropertyInfo
+}
+
+struct UnionPropStore {
+mut:
+	entries    FlatSlab[UnionPropEntry]
+	shared_set &mem.SharedHandleSet = unsafe { nil }
+	fast_cache &FastSharedPairCache = unsafe { nil }
+	local_map  mem.SwissMapU64[u32]
+}
+
+fn new_union_prop_store(shared bool) &UnionPropStore {
+	mb := u64(1024 * 1024)
+	res := if shared { 16 * mb } else { 4 * mb }
+	mut ups := &UnionPropStore{
+		entries: new_flat_slab[UnionPropEntry](shared, res, 16384)
+	}
+	if shared {
+		ups.shared_set = mem.new_shared_handle_set_with_cap(16)
+		ups.fast_cache = new_fast_shared_pair_cache(4096)
+	} else {
+		ups.local_map = mem.new_swiss_map_u64[u32](64)
+	}
+	return ups
+}
+
+fn (mut ups UnionPropStore) reclaim_retired() {
+	if !isnil(ups.shared_set) {
+		ups.shared_set.reclaim_retired()
+	}
+}
+
+fn (mut ups UnionPropStore) free() {
+	ups.entries.free()
+	unsafe {
+		if !isnil(ups.shared_set) {
+			ups.shared_set.free()
+			free(ups.shared_set)
+			ups.shared_set = nil
+		}
+		if !isnil(ups.fast_cache) {
+			ups.fast_cache.free()
+			free(ups.fast_cache)
+			ups.fast_cache = nil
+		}
+	}
+	ups.local_map.free()
+}
+
+@[inline]
+fn hash_union_prop_key(union_ty mem.TypeId, name_atom mem.AtomId, without_augment bool) u64 {
+	mut k := (u64(union_ty) << 32) | u64(name_atom)
+	if without_augment {
+		k ^= u64(0x9e37_79b9_7f4a_7c15)
+	}
+	mut h := fast_mix64(k)
+	if _unlikely_(h <= 1) {
+		h ^= u64(0x9e37_79b9_7f4a_7c15)
+	}
+	return h
+}
+
+fn eq_union_prop_cb(raw voidptr, id u32) bool {
+	ctx := unsafe { &StoreUnionPropCtx(raw) }
+	e := ctx.ups.entries.get_unchecked(id)
+	return e.union_ty == ctx.union_ty && e.name_atom == ctx.name_atom
+		&& e.without_augment == ctx.without_augment
+}
+
+fn alloc_union_prop_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreUnionPropCtx(raw) }
+	return ctx.ups.entries.alloc_one(UnionPropEntry{
+		union_ty:        ctx.union_ty
+		name_atom:       ctx.name_atom
+		without_augment: ctx.without_augment
+		prop:            ctx.prop
+	})
+}
+
+@[noinline]
+fn (mut st TypeStore) ensure_union_prop_store() &UnionPropStore {
+	if st.shared {
+		st.types.mu.lock()
+		mut ups := st.union_prop_store
+		if isnil(ups) {
+			ups = new_union_prop_store(true)
+			mem.atomic_store_rel_u64(unsafe { &u64(&st.union_prop_store) }, u64(ups))
+		}
+		st.types.mu.unlock()
+		return ups
+	}
+	if isnil(st.union_prop_store) {
+		st.union_prop_store = new_union_prop_store(false)
+	}
+	return st.union_prop_store
+}
+
+@[inline]
+pub fn (st &TypeStore) get_union_property_cached(union_ty mem.TypeId, name_atom mem.AtomId, without_augment bool) ?PropertyInfo {
+	ups := if st.shared {
+		unsafe { &UnionPropStore(voidptr(mem.atomic_load_acq_u64(&u64(&st.union_prop_store)))) }
+	} else {
+		st.union_prop_store
+	}
+	if isnil(ups) {
+		return none
+	}
+	h := hash_union_prop_key(union_ty, name_atom, without_augment)
+	if st.shared {
+		if id := ups.fast_cache.get(h) {
+			e := ups.entries.get_unchecked(id)
+			if e.union_ty == union_ty && e.name_atom == name_atom
+				&& e.without_augment == without_augment {
+				return e.prop
+			}
+		}
+		mut ctx := StoreUnionPropCtx{
+			ups:             unsafe { ups }
+			union_ty:        union_ty
+			name_atom:       name_atom
+			without_augment: without_augment
+		}
+		id := ups.shared_set.find_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_prop_cb)
+		if id != 0 {
+			mut fc := unsafe { ups.fast_cache }
+			fc.insert_or_get(h, id)
+			return ups.entries.get_unchecked(id).prop
+		}
+		return none
+	}
+	if id := ups.local_map.get(h) {
+		e := ups.entries.get_unchecked(id)
+		if e.union_ty == union_ty && e.name_atom == name_atom
+			&& e.without_augment == without_augment {
+			return e.prop
+		}
+	}
+	return none
+}
+
+pub fn (mut st TypeStore) set_union_property_cached(union_ty mem.TypeId, name_atom mem.AtomId, without_augment bool, prop PropertyInfo) PropertyInfo {
+	mut ups := if st.shared {
+		unsafe { &UnionPropStore(voidptr(mem.atomic_load_acq_u64(&u64(&st.union_prop_store)))) }
+	} else {
+		st.union_prop_store
+	}
+	if isnil(ups) {
+		ups = st.ensure_union_prop_store()
+	}
+	h := hash_union_prop_key(union_ty, name_atom, without_augment)
+	if st.shared {
+		mut ctx := StoreUnionPropCtx{
+			ups:             ups
+			union_ty:        union_ty
+			name_atom:       name_atom
+			without_augment: without_augment
+			prop:            prop
+		}
+		id := ups.shared_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_prop_cb,
+			alloc_union_prop_cb)
+		ups.fast_cache.insert_or_get(h, id)
+		return ups.entries.get_unchecked(id).prop
+	}
+	if existing := ups.local_map.get(h) {
+		e := ups.entries.get_unchecked(existing)
+		if e.union_ty == union_ty && e.name_atom == name_atom
+			&& e.without_augment == without_augment {
+			return e.prop
+		}
+	}
+	id := ups.entries.alloc_one(UnionPropEntry{
+		union_ty:        union_ty
+		name_atom:       name_atom
+		without_augment: without_augment
+		prop:            prop
+	})
+	ups.local_map.set(h, id)
+	return prop
+}
+
+@[inline]
+pub fn (st &TypeStore) union_members_view(ty mem.TypeId) []mem.TypeId {
+	if _unlikely_(ty == mem.nil_type_id) {
+		return empty_view[mem.TypeId]()
+	}
+	d := st.types.get(u32(ty))
+	if d.kind != .union || d.scalar1 == 0 {
+		return empty_view[mem.TypeId]()
+	}
+	p := st.type_lists.view_ptr(d.scalar0, d.scalar1)
+	return ptr_view(unsafe { &mem.TypeId(p) }, int(d.scalar1))
+}
+
+@[direct_array_access]
+pub fn merge_sorted_union_runs(runs []UnionRunSpan, items []mem.TypeId, cmp fn (mem.TypeId, mem.TypeId, voidptr) int, ctx voidptr, mut out []mem.TypeId) {
+	out.clear()
+	if runs.len == 0 {
+		return
+	}
+	if runs.len == 1 {
+		r0 := runs[0]
+		end0 := int(r0.start + r0.len)
+		mut prev := mem.nil_type_id
+		mut has_prev := false
+		for i := int(r0.start); i < end0; i++ {
+			t := items[i]
+			if !has_prev || t != prev {
+				out << t
+				prev = t
+				has_prev = true
+			}
+		}
+		return
+	}
+	if runs.len == 2 {
+		r0 := runs[0]
+		r1 := runs[1]
+		mut i0 := int(r0.start)
+		end0 := i0 + int(r0.len)
+		mut i1 := int(r1.start)
+		end1 := i1 + int(r1.len)
+		mut prev := mem.nil_type_id
+		mut has_prev := false
+		for i0 < end0 && i1 < end1 {
+			a := items[i0]
+			b := items[i1]
+			c := if a == b { 0 } else { cmp(a, b, ctx) }
+			mut pick := a
+			if c <= 0 {
+				i0++
+				if c == 0 {
+					i1++
+				}
+			} else {
+				pick = b
+				i1++
+			}
+			if !has_prev || pick != prev {
+				out << pick
+				prev = pick
+				has_prev = true
+			}
+		}
+		for i0 < end0 {
+			pick := items[i0]
+			i0++
+			if !has_prev || pick != prev {
+				out << pick
+				prev = pick
+				has_prev = true
+			}
+		}
+		for i1 < end1 {
+			pick := items[i1]
+			i1++
+			if !has_prev || pick != prev {
+				out << pick
+				prev = pick
+				has_prev = true
+			}
+		}
+		return
+	}
+	k := runs.len
+	if k <= 32 {
+		mut pos := [32]int{}
+		mut ends := [32]int{}
+		for r in 0 .. k {
+			pos[r] = int(runs[r].start)
+			ends[r] = int(runs[r].start + runs[r].len)
+		}
+		mut prev := mem.nil_type_id
+		mut has_prev := false
+		for {
+			mut best_r := -1
+			mut best_t := mem.nil_type_id
+			for r in 0 .. k {
+				p := pos[r]
+				if p >= ends[r] {
+					continue
+				}
+				t := items[p]
+				if best_r < 0 {
+					best_r = r
+					best_t = t
+				} else if t != best_t && cmp(t, best_t, ctx) < 0 {
+					best_r = r
+					best_t = t
+				}
+			}
+			if best_r < 0 {
+				break
+			}
+			for r in best_r .. k {
+				p := pos[r]
+				if p < ends[r] && items[p] == best_t {
+					pos[r] = p + 1
+				}
+			}
+			if !has_prev || best_t != prev {
+				out << best_t
+				prev = best_t
+				has_prev = true
+			}
+		}
+		return
+	}
+	mut h_pos := []int{len: k}
+	mut h_ends := []int{len: k}
+	for r in 0 .. k {
+		h_pos[r] = int(runs[r].start)
+		h_ends[r] = int(runs[r].start + runs[r].len)
+	}
+	mut prev := mem.nil_type_id
+	mut has_prev := false
+	for {
+		mut best_r := -1
+		mut best_t := mem.nil_type_id
+		for r in 0 .. k {
+			p := h_pos[r]
+			if p >= h_ends[r] {
+				continue
+			}
+			t := items[p]
+			if best_r < 0 {
+				best_r = r
+				best_t = t
+			} else if t != best_t && cmp(t, best_t, ctx) < 0 {
+				best_r = r
+				best_t = t
+			}
+		}
+		if best_r < 0 {
+			break
+		}
+		for r in best_r .. k {
+			p := h_pos[r]
+			if p < h_ends[r] && items[p] == best_t {
+				h_pos[r] = p + 1
+			}
+		}
+		if !has_prev || best_t != prev {
+			out << best_t
+			prev = best_t
+			has_prev = true
+		}
+	}
+	unsafe {
+		h_pos.free()
+		h_ends.free()
+	}
+}
+
 @[nocopy]
 pub struct TypeStore {
 pub:
@@ -1073,6 +1476,7 @@ pub mut:
 	resolved_sym_cache        mem.FlatMapU64[u32]
 	shared_resolved_sym_cache &FastSharedPairCache = unsafe { nil }
 	shared_dts_node_types     &FastSharedPairCache = unsafe { nil }
+	union_prop_store          &UnionPropStore      = unsafe { nil }
 	fn_types_by_sig           FlatSlab[u64]
 	tp_var_bits               FlatSlab[u64]
 	sig_tp_var_bits           FlatSlab[u64]
@@ -1146,7 +1550,13 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	}
 	is_shared := shared
 	init_active := if !is_small && is_shared { u64(65536) } else { u64(4096) }
-	step_active := if !is_small && is_shared { u64(262144) } else { u64(65536) }
+	step_active := if !is_small && !is_med_lo && is_shared {
+		u64(524288)
+	} else if !is_small && is_shared {
+		u64(262144)
+	} else {
+		u64(65536)
+	}
 	step_big := u64(65536)
 	step_med := if !is_small && is_shared { u64(65536) } else { u64(16384) }
 	step_sm := u64(16384)
@@ -1532,6 +1942,7 @@ fn (mut st TypeStore) init_intrinsic_types() {
 		flags:        tf_object
 		object_flags: of_anonymous | of_members_resolved
 		kind:         .object
+		extra_u8:     u8(5 << 4)
 	})
 	st.alias_members(st.empty_object_type, st.empty_members_id)
 }
@@ -2756,6 +3167,9 @@ fn (mut st TypeStore) find_or_alloc_members_local(h u64, props_ptr &PropertyInfo
 
 @[direct_array_access; noinline; unsafe]
 fn (mut st TypeStore) find_or_alloc_members_miss_slow(h u64, props_ptr &PropertyInfo, props_len u32, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
+	if !isnil(st.fast_members_cache) {
+		st.fast_members_cache.prefetch_write(h)
+	}
 	if !isnil(st.shared_members_set) {
 		mut ctx := unsafe {
 			StoreMembersRawCtx{
@@ -2860,11 +3274,9 @@ pub fn (mut st TypeStore) set_type_object_flags(id mem.TypeId, bits ObjectFlags)
 
 // 4-bit per-TypeId atomic side-table (0=free_computed, 1=free_val, 2=any_computed, 3=any_val)
 // Keeps TypeData immutable after publication (zero TSAN data races).
+// Immutable derived types with (bits & 5) == 5 store (bits << 4) inline in TypeData.extra_u8 at allocation time.
 @[inline]
-pub fn (st &TypeStore) get_tp_var_bits(id mem.TypeId) u8 {
-	if _unlikely_(id == mem.nil_type_id) {
-		return 0
-	}
+pub fn (st &TypeStore) get_tp_var_bits_side(id mem.TypeId) u8 {
 	word_idx := u32(id) >> 4
 	if _unlikely_(u64(word_idx) >= mem.atomic_load_acq_u64(&st.tp_var_bits.committed_items)) {
 		return 0
@@ -2873,10 +3285,30 @@ pub fn (st &TypeStore) get_tp_var_bits(id mem.TypeId) u8 {
 	return u8((w >> ((u32(id) & 15) * 4)) & 0xf)
 }
 
+@[inline]
+pub fn (st &TypeStore) get_tp_var_bits(id mem.TypeId) u8 {
+	if _unlikely_(id == mem.nil_type_id) {
+		return 0
+	}
+	if _likely_(u64(id) < mem.atomic_load_acq_u64(&st.types.committed_items)) {
+		ib := st.types.get_unchecked(u32(id)).extra_u8 >> 4
+		if ib != 0 {
+			return ib
+		}
+	}
+	return st.get_tp_var_bits_side(id)
+}
+
 @[noinline]
 pub fn (mut st TypeStore) set_tp_var_bits(id mem.TypeId, bits u8) {
 	if _unlikely_(id == mem.nil_type_id || bits == 0) {
 		return
+	}
+	if _likely_(u64(id) < mem.atomic_load_acq_u64(&st.types.committed_items)) {
+		ib := st.types.get_unchecked(u32(id)).extra_u8 >> 4
+		if (ib & bits) == bits {
+			return
+		}
 	}
 	word_idx := u32(id) >> 4
 	mask := u64(bits & 0xf) << ((u32(id) & 15) * 4)
@@ -3100,6 +3532,7 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 
 @[noinline]
 fn (mut st TypeStore) publish_single_prop_member_miss(id mem.TypeId, p0 &PropertyInfo, h u64) &ResolvedMembers {
+	st.fast_members_cache.prefetch_write(h)
 	p_st := st.props.alloc_one(*p0)
 	mid := st.members.alloc_one(ResolvedMembers{
 		props_start:       p_st
@@ -3156,6 +3589,7 @@ pub fn (mut st TypeStore) publish_single_prop_member(id mem.TypeId, p0 PropertyI
 
 @[direct_array_access; noinline; unsafe]
 fn (mut st TypeStore) publish_small_props_member_miss(id mem.TypeId, props_ptr &PropertyInfo, props_len u32, h u64) &ResolvedMembers {
+	st.fast_members_cache.prefetch_write(h)
 	mut has_req := false
 	for i in 0 .. int(props_len) {
 		if !unsafe { props_ptr[i].is_optional() } {
@@ -3926,39 +4360,45 @@ fn create_merged_mapper_cb(raw voidptr) u32 {
 	})
 }
 
-@[direct_array_access]
-fn (mut st TypeStore) maybe_stamp_fn_tp_bits(tid mem.TypeId, sig mem.SignatureId) {
+@[direct_array_access; noinline]
+fn (st &TypeStore) compute_fn_tp_bits_slow(sig mem.SignatureId) u8 {
 	s := st.signatures.get_unchecked(u32(sig))
-	if (s.sig_bits & sig_bit_no_free_tv) != 0 {
-		st.set_tp_var_bits(tid, 5)
-		return
-	}
 	if s.type_params_len != 0 || s.is_lazy_shell() || s.has_type_predicate() {
-		return
+		return 0
 	}
 	if (st.known_tp_var_mask(s.this_param_type) & 5) != 5
 		|| (st.known_tp_var_mask(s.resolved_ret_type) & 5) != 5 {
-		return
+		return 0
 	}
 	for i in 0 .. s.params_len {
 		if (st.known_tp_var_mask(st.sig_params.get_unchecked(s.params_start + i).param_type) & 5) != 5 {
-			return
+			return 0
 		}
 	}
-	st.set_tp_var_bits(tid, 5)
+	return 5
+}
+
+@[direct_array_access; inline]
+fn (st &TypeStore) compute_fn_tp_bits(sig mem.SignatureId) u8 {
+	s := st.signatures.get_unchecked(u32(sig))
+	if (s.sig_bits & sig_bit_no_free_tv) != 0 {
+		return 5
+	}
+	return st.compute_fn_tp_bits_slow(sig)
 }
 
 fn create_fn_type_by_sig_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	sig := mem.SignatureId(ctx.a)
 	obj_flags := unsafe { ObjectFlags(ctx.b) }
+	tp_bits := ctx.st.compute_fn_tp_bits(sig)
 	tid := ctx.st.alloc_raw_type(TypeData{
 		flags:        tf_object
 		object_flags: obj_flags | of_members_resolved | of_single_signature_type
 		kind:         .object
+		extra_u8:     u8(tp_bits << 4)
 		scalar0:      u32(sig)
 	})
-	ctx.st.maybe_stamp_fn_tp_bits(tid, sig)
 	return u32(tid)
 }
 
@@ -3974,13 +4414,14 @@ fn (mut st TypeStore) ensure_shared_fn_type_by_sig() {
 @[noinline]
 fn (mut st TypeStore) create_fn_type_shared_miss(sig mem.SignatureId, eff_flags ObjectFlags, shift int) mem.TypeId {
 	idx := u32(sig)
-	tid := st.alloc_raw_type(TypeData{
+	tp_bits := st.compute_fn_tp_bits(sig)
+	tid := mem.TypeId(st.types.alloc_one_shared(TypeData{
 		flags:        tf_object
 		object_flags: eff_flags | of_members_resolved | of_single_signature_type
 		kind:         .object
+		extra_u8:     u8(tp_bits << 4)
 		scalar0:      u32(sig)
-	})
-	st.maybe_stamp_fn_tp_bits(tid, sig)
+	}))
 	if _unlikely_(u64(idx) >= mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items)) {
 		st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
 	}
@@ -4009,13 +4450,14 @@ fn (mut st TypeStore) get_or_create_fn_type_local(sig mem.SignatureId, eff_flags
 			return mem.TypeId(existing)
 		}
 	}
-	tid := st.alloc_raw_type(TypeData{
+	tp_bits := st.compute_fn_tp_bits(sig)
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
 		flags:        tf_object
 		object_flags: eff_flags | of_members_resolved | of_single_signature_type
 		kind:         .object
+		extra_u8:     u8(tp_bits << 4)
 		scalar0:      u32(sig)
-	})
-	st.maybe_stamp_fn_tp_bits(tid, sig)
+	}))
 	if _unlikely_(u64(idx) >= st.fn_types_by_sig.committed_items) {
 		st.fn_types_by_sig.ensure_committed_sync(u64(idx) + 1)
 	}
@@ -4046,13 +4488,14 @@ fn (mut st TypeStore) get_or_create_fn_type_ex(sig mem.SignatureId, eff_flags Ob
 	if existing := st.fn_type_by_sig.get(key) {
 		return existing
 	}
+	tp_bits := st.compute_fn_tp_bits(sig)
 	tid := st.alloc_raw_type(TypeData{
 		flags:        tf_object
 		object_flags: eff_flags | of_members_resolved
 		kind:         .object
+		extra_u8:     u8(tp_bits << 4)
 	})
 	st.publish_single_call_sig_member(tid, sig)
-	st.maybe_stamp_fn_tp_bits(tid, sig)
 	st.fn_type_by_sig.set(key, tid)
 	return tid
 }
@@ -4099,6 +4542,9 @@ fn (mut st TypeStore) create_simple_type_mapper_local(src mem.TypeId, eff_tgt me
 fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem.TypeId, key u64) MapperId {
 	if !st.shared {
 		return st.create_simple_type_mapper_local(src, eff_tgt, key)
+	}
+	if !isnil(st.fast_simple_mapper) {
+		st.fast_simple_mapper.prefetch_write(key)
 	}
 	if existing := st.shared_simple_mapper.get(key) {
 		if !isnil(st.fast_simple_mapper) {
@@ -4157,6 +4603,9 @@ fn (mut st TypeStore) create_array_mapper_local(h u64, sources []mem.TypeId, tar
 fn (mut st TypeStore) create_array_mapper_slow(h u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
 	if !st.shared {
 		return st.create_array_mapper_local(h, sources, targets, n)
+	}
+	if !isnil(st.fast_array_mapper) {
+		st.fast_array_mapper.prefetch_write(h)
 	}
 	mut ctx := StoreMapperCtx{
 		st:      unsafe { st }
@@ -4338,6 +4787,9 @@ fn (mut st TypeStore) combine_type_mappers_slow(m1 MapperId, m2 MapperId, key u6
 	if !st.shared {
 		return st.combine_type_mappers_local(m1, m2, key)
 	}
+	if !isnil(st.fast_merged_mapper) {
+		st.fast_merged_mapper.prefetch_write(key)
+	}
 	if existing := st.shared_merged_mapper.get(key) {
 		if !isnil(st.fast_merged_mapper) {
 			st.fast_merged_mapper.insert_or_get(key, existing)
@@ -4474,7 +4926,7 @@ fn (st &TypeStore) is_known_no_free_tv(m mem.TypeId) bool {
 }
 
 @[inline]
-fn (st &TypeStore) known_tp_var_mask_with_flags(m mem.TypeId, f TypeFlags) u8 {
+pub fn (st &TypeStore) known_tp_var_mask_with_flags(m mem.TypeId, f TypeFlags) u8 {
 	if m == mem.nil_type_id || (f & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return 5
 	}
@@ -4483,14 +4935,26 @@ fn (st &TypeStore) known_tp_var_mask_with_flags(m mem.TypeId, f TypeFlags) u8 {
 }
 
 @[inline]
+fn (st &TypeStore) known_tp_var_mask_from_data(m mem.TypeId, d &TypeData) u8 {
+	if m == mem.nil_type_id || (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return 5
+	}
+	ib := d.extra_u8 >> 4
+	b := if ib != 0 { ib } else { st.get_tp_var_bits_side(m) }
+	return (if (b & 3) == 1 { u8(1) } else { u8(0) }) | (if (b & 12) == 4 { u8(4) } else { u8(0) })
+}
+
+@[inline]
 fn (st &TypeStore) known_tp_var_mask(m mem.TypeId) u8 {
 	if m == mem.nil_type_id {
 		return 5
 	}
-	if (st.flags(m) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+	d := st.types.get_unchecked(u32(m))
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return 5
 	}
-	b := st.get_tp_var_bits(m)
+	ib := d.extra_u8 >> 4
+	b := if ib != 0 { ib } else { st.get_tp_var_bits_side(m) }
 	return (if (b & 3) == 1 { u8(1) } else { u8(0) }) | (if (b & 12) == 4 { u8(4) } else { u8(0) })
 }
 
@@ -4506,26 +4970,28 @@ fn alloc_union_cb(raw voidptr) u32 {
 		d0 := ctx.st.types.get_unchecked(u32(m0))
 		d1 := ctx.st.types.get_unchecked(u32(m1))
 		obj_flags = (d0.object_flags | d1.object_flags) & of_propagating_flags
-		tp_bits = ctx.st.known_tp_var_mask_with_flags(m0, d0.flags) & ctx.st.known_tp_var_mask_with_flags(m1,
-			d1.flags)
+		tp_bits = ctx.st.known_tp_var_mask_from_data(m0, d0) & ctx.st.known_tp_var_mask_from_data(m1,
+			d1)
 	} else {
 		for m in ctx.items {
 			md := ctx.st.types.get_unchecked(u32(m))
 			obj_flags |= md.object_flags & of_propagating_flags
 			if tp_bits != 0 {
-				tp_bits &= ctx.st.known_tp_var_mask_with_flags(m, md.flags)
+				tp_bits &= ctx.st.known_tp_var_mask_from_data(m, md)
 			}
 		}
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_union
 		object_flags: obj_flags
 		kind:         .union
+		extra_u8:     inline_u8
 		type0:        ctx.origin
 		scalar0:      ls
 		scalar1:      ln
 	})
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -4550,27 +5016,29 @@ fn alloc_intersection_cb(raw voidptr) u32 {
 		m0 := ctx.items[0]
 		m1 := ctx.items[1]
 		d0 := ctx.st.types.get_unchecked(u32(m0))
-		tp_bits = ctx.st.known_tp_var_mask_with_flags(m0, d0.flags)
+		tp_bits = ctx.st.known_tp_var_mask_from_data(m0, d0)
 		if tp_bits != 0 {
 			d1 := ctx.st.types.get_unchecked(u32(m1))
-			tp_bits &= ctx.st.known_tp_var_mask_with_flags(m1, d1.flags)
+			tp_bits &= ctx.st.known_tp_var_mask_from_data(m1, d1)
 		}
 	} else {
 		for m in ctx.items {
 			md := ctx.st.types.get_unchecked(u32(m))
-			tp_bits &= ctx.st.known_tp_var_mask_with_flags(m, md.flags)
+			tp_bits &= ctx.st.known_tp_var_mask_from_data(m, md)
 			if tp_bits == 0 {
 				break
 			}
 		}
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := ctx.st.types.alloc_one(TypeData{
-		flags:   tf_intersection
-		kind:    .intersection
-		scalar0: ls
-		scalar1: ln
+		flags:    tf_intersection
+		kind:     .intersection
+		extra_u8: inline_u8
+		scalar0:  ls
+		scalar1:  ln
 	})
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -4592,18 +5060,20 @@ fn (mut st TypeStore) get_union_type_raw_local(members []mem.TypeId, origin mem.
 		md := st.types.get_unchecked(u32(m))
 		obj_flags |= md.object_flags & of_propagating_flags
 		if tp_bits != 0 {
-			tp_bits &= st.known_tp_var_mask_with_flags(m, md.flags)
+			tp_bits &= st.known_tp_var_mask_from_data(m, md)
 		}
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
 		flags:        tf_union
 		object_flags: obj_flags
 		kind:         .union
+		extra_u8:     inline_u8
 		type0:        origin
 		scalar0:      ls
 		scalar1:      ln
 	}))
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.union_set.set(h, tid)
@@ -4622,6 +5092,7 @@ fn (mut st TypeStore) get_union_type_raw_slow(members []mem.TypeId, origin mem.T
 				return mem.TypeId(cached)
 			}
 		}
+		st.fast_pair_union_cache.prefetch_write(ukey)
 		mut ctx := StoreTypeListCtx{
 			st:     unsafe { st }
 			items:  members
@@ -4671,17 +5142,19 @@ fn alloc_union_pair_cb(raw voidptr) u32 {
 	d0 := ctx.st.types.get_unchecked(u32(ctx.m0))
 	d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
 	obj_flags := (d0.object_flags | d1.object_flags) & of_propagating_flags
-	tp_bits := ctx.st.known_tp_var_mask_with_flags(ctx.m0, d0.flags) & ctx.st.known_tp_var_mask_with_flags(ctx.m1,
-		d1.flags)
+	tp_bits := ctx.st.known_tp_var_mask_from_data(ctx.m0, d0) & ctx.st.known_tp_var_mask_from_data(ctx.m1,
+		d1)
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_union
 		object_flags: obj_flags
 		kind:         .union
+		extra_u8:     inline_u8
 		type0:        mem.nil_type_id
 		scalar0:      ls
 		scalar1:      ln
 	})
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -4704,18 +5177,20 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 	pair_buf := [ctx.m0, ctx.m1]!
 	ls, ln := ctx.st.alloc_type_list_raw(&pair_buf[0], 2)
 	d0 := ctx.st.types.get_unchecked(u32(ctx.m0))
-	mut tp_bits := ctx.st.known_tp_var_mask_with_flags(ctx.m0, d0.flags)
+	mut tp_bits := ctx.st.known_tp_var_mask_from_data(ctx.m0, d0)
 	if tp_bits != 0 {
 		d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
-		tp_bits &= ctx.st.known_tp_var_mask_with_flags(ctx.m1, d1.flags)
+		tp_bits &= ctx.st.known_tp_var_mask_from_data(ctx.m1, d1)
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := ctx.st.types.alloc_one(TypeData{
-		flags:   tf_intersection
-		kind:    .intersection
-		scalar0: ls
-		scalar1: ln
+		flags:    tf_intersection
+		kind:     .intersection
+		extra_u8: inline_u8
+		scalar0:  ls
+		scalar1:  ln
 	})
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -4723,6 +5198,7 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 
 @[noinline]
 fn (mut st TypeStore) get_union_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ukey u64) mem.TypeId {
+	st.fast_pair_union_cache.prefetch_write(ukey)
 	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ukey) * u64(0xbf58_476d_1ce4_e5b9)
 	h ^= h >> 31
 	mut ctx := StoreTypePairCtx{
@@ -4799,18 +5275,20 @@ fn (mut st TypeStore) get_intersection_type_raw_local(members []mem.TypeId, h u6
 	mut tp_bits := u8(5)
 	for m in members {
 		md := st.types.get_unchecked(u32(m))
-		tp_bits &= st.known_tp_var_mask_with_flags(m, md.flags)
+		tp_bits &= st.known_tp_var_mask_from_data(m, md)
 		if tp_bits == 0 {
 			break
 		}
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags:   tf_intersection
-		kind:    .intersection
-		scalar0: ls
-		scalar1: ln
+		flags:    tf_intersection
+		kind:     .intersection
+		extra_u8: inline_u8
+		scalar0:  ls
+		scalar1:  ln
 	}))
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.intersection_set.set(h, tid)
@@ -4832,6 +5310,7 @@ fn (mut st TypeStore) get_intersection_type_raw_slow(members []mem.TypeId) mem.T
 				return mem.TypeId(cached)
 			}
 		}
+		st.fast_pair_isect_cache.prefetch_write(ikey)
 		mut ctx := StoreTypeListCtx{
 			st:    unsafe { st }
 			items: members
@@ -4851,6 +5330,7 @@ fn (mut st TypeStore) get_intersection_type_raw_slow(members []mem.TypeId) mem.T
 
 @[noinline]
 fn (mut st TypeStore) get_intersection_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ikey u64) mem.TypeId {
+	st.fast_pair_isect_cache.prefetch_write(ikey)
 	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ikey) * u64(0xbf58_476d_1ce4_e5b9)
 	h ^= h >> 31
 	mut ctx := StoreTypePairCtx{
@@ -4918,14 +5398,16 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 fn create_index_type_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	ty := mem.TypeId(ctx.a)
-	tid := ctx.st.types.alloc_one(TypeData{
-		flags:   tf_index
-		kind:    .index
-		type0:   ty
-		scalar0: IndexFlags(ctx.b)
-	})
 	tp_bits := ctx.st.known_tp_var_mask(ty) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := ctx.st.types.alloc_one(TypeData{
+		flags:    tf_index
+		kind:     .index
+		extra_u8: inline_u8
+		type0:    ty
+		scalar0:  IndexFlags(ctx.b)
+	})
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -4948,14 +5430,16 @@ pub fn (mut st TypeStore) get_index_type_raw(ty mem.TypeId, index_flags IndexFla
 	if existing := st.index_map.get(key) {
 		return existing
 	}
-	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags:   tf_index
-		kind:    .index
-		type0:   ty
-		scalar0: index_flags
-	}))
 	tp_bits := st.known_tp_var_mask(ty) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
+		flags:    tf_index
+		kind:     .index
+		extra_u8: inline_u8
+		type0:    ty
+		scalar0:  index_flags
+	}))
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.index_map.set(key, tid)
@@ -4972,15 +5456,17 @@ mut:
 
 fn create_indexed_access_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreIndexedAccessCtx(raw) }
-	tid := ctx.st.types.alloc_one(TypeData{
-		flags:   tf_indexed_access
-		kind:    .indexed_access
-		type0:   ctx.obj
-		type1:   ctx.idx
-		scalar0: ctx.access_flags
-	})
 	tp_bits := ctx.st.known_tp_var_mask(ctx.obj) & ctx.st.known_tp_var_mask(ctx.idx) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := ctx.st.types.alloc_one(TypeData{
+		flags:    tf_indexed_access
+		kind:     .indexed_access
+		extra_u8: inline_u8
+		type0:    ctx.obj
+		type1:    ctx.idx
+		scalar0:  ctx.access_flags
+	})
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -5014,28 +5500,32 @@ fn (mut st TypeStore) get_indexed_access_type_ex_raw(obj mem.TypeId, idx mem.Typ
 			return existing
 		}
 		// Rare 64-bit hash collision: keep sound distinct TypeData
-		tid_col := mem.TypeId(st.types.alloc_one(TypeData{
-			flags:   tf_indexed_access
-			kind:    .indexed_access
-			type0:   obj
-			type1:   idx
-			scalar0: access_flags
-		}))
 		tp_bits_col := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
-		if tp_bits_col != 0 {
+		inline_u8_col := if (tp_bits_col & 5) == 5 { tp_bits_col << 4 } else { u8(0) }
+		tid_col := mem.TypeId(st.types.alloc_one(TypeData{
+			flags:    tf_indexed_access
+			kind:     .indexed_access
+			extra_u8: inline_u8_col
+			type0:    obj
+			type1:    idx
+			scalar0:  access_flags
+		}))
+		if tp_bits_col != 0 && inline_u8_col == 0 {
 			st.set_tp_var_bits(tid_col, tp_bits_col)
 		}
 		return tid_col
 	}
-	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags:   tf_indexed_access
-		kind:    .indexed_access
-		type0:   obj
-		type1:   idx
-		scalar0: access_flags
-	}))
 	tp_bits := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
+		flags:    tf_indexed_access
+		kind:     .indexed_access
+		extra_u8: inline_u8
+		type0:    obj
+		type1:    idx
+		scalar0:  access_flags
+	}))
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.indexed_access_ex_map.set(h, tid)
@@ -5063,15 +5553,17 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 	if existing := st.indexed_access_map.get(key) {
 		return existing
 	}
-	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags:   tf_indexed_access
-		kind:    .indexed_access
-		type0:   obj
-		type1:   idx
-		scalar0: 0
-	}))
 	tp_bits := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
+		flags:    tf_indexed_access
+		kind:     .indexed_access
+		extra_u8: inline_u8
+		type0:    obj
+		type1:    idx
+		scalar0:  0
+	}))
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.indexed_access_map.set(key, tid)
@@ -5081,14 +5573,16 @@ pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.Ty
 fn create_string_map_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	arg := mem.TypeId(ctx.b)
-	tid := ctx.st.types.alloc_one(TypeData{
-		flags:   tf_string_mapping
-		kind:    .string_mapping
-		type0:   arg
-		scalar0: ctx.a
-	})
 	tp_bits := ctx.st.known_tp_var_mask(arg) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := ctx.st.types.alloc_one(TypeData{
+		flags:    tf_string_mapping
+		kind:     .string_mapping
+		extra_u8: inline_u8
+		type0:    arg
+		scalar0:  ctx.a
+	})
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -5111,14 +5605,16 @@ pub fn (mut st TypeStore) get_string_mapping_type_raw(kind StringMappingKind, ar
 	if existing := st.string_map_cache.get(key) {
 		return existing
 	}
-	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags:   tf_string_mapping
-		kind:    .string_mapping
-		type0:   arg
-		scalar0: u32(kind)
-	}))
 	tp_bits := st.known_tp_var_mask(arg) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
+		flags:    tf_string_mapping
+		kind:     .string_mapping
+		extra_u8: inline_u8
+		type0:    arg
+		scalar0:  u32(kind)
+	}))
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.string_map_cache.set(key, tid)
@@ -5129,14 +5625,16 @@ fn create_substitution_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreU32PairCtx(raw) }
 	base := mem.TypeId(ctx.a)
 	con := mem.TypeId(ctx.b)
-	tid := ctx.st.types.alloc_one(TypeData{
-		flags: tf_substitution
-		kind:  .substitution
-		type0: base
-		type1: con
-	})
 	tp_bits := ctx.st.known_tp_var_mask(base) & ctx.st.known_tp_var_mask(con) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := ctx.st.types.alloc_one(TypeData{
+		flags:    tf_substitution
+		kind:     .substitution
+		extra_u8: inline_u8
+		type0:    base
+		type1:    con
+	})
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -5159,14 +5657,16 @@ pub fn (mut st TypeStore) get_substitution_type_raw(base mem.TypeId, constraint 
 	if existing := st.substitution_map.get(key) {
 		return existing
 	}
-	tid := mem.TypeId(st.types.alloc_one(TypeData{
-		flags: tf_substitution
-		kind:  .substitution
-		type0: base
-		type1: constraint
-	}))
 	tp_bits := st.known_tp_var_mask(base) & st.known_tp_var_mask(constraint) & 5
-	if tp_bits != 0 {
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := mem.TypeId(st.types.alloc_one(TypeData{
+		flags:    tf_substitution
+		kind:     .substitution
+		extra_u8: inline_u8
+		type0:    base
+		type1:    constraint
+	}))
+	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.substitution_map.set(key, tid)
@@ -5204,16 +5704,18 @@ fn alloc_tuple_cb(raw voidptr) u32 {
 			break
 		}
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_object
 		object_flags: obj_flags
 		kind:         .tuple
+		extra_u8:     inline_u8
 		type0:        ctx.target
 		scalar0:      es
 		scalar1:      tl
 		scalar2:      (ctx.fixed_len << 16) | (ctx.min_len & 0xffff)
 	})
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -5327,16 +5829,18 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 			break
 		}
 	}
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
 	tid := ctx.st.types.alloc_one(TypeData{
 		flags:        tf_object
 		object_flags: of_reference | (target_data.object_flags & of_tuple)
 		kind:         .type_reference
+		extra_u8:     inline_u8
 		symbol:       target_data.symbol
 		type0:        ctx.origin
 		scalar0:      ls
 		scalar1:      ln
 	})
-	if tp_bits != 0 {
+	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
 	}
 	return tid
@@ -5344,6 +5848,7 @@ fn alloc_type_ref_cb(raw voidptr) u32 {
 
 @[noinline]
 fn (mut st TypeStore) create_type_ref_single_miss_slow(target mem.TypeId, type_args []mem.TypeId, sk u64) mem.TypeId {
+	st.shared_single_tr_cache.prefetch_write(sk)
 	h := hash_type_list(type_args) ^ (u64(target) * u64(0x9e37_79b9_7f4a_7c15))
 	mut ctx := StoreTypeListCtx{
 		st:     unsafe { st }
@@ -5358,6 +5863,7 @@ fn (mut st TypeStore) create_type_ref_single_miss_slow(target mem.TypeId, type_a
 
 @[noinline]
 fn (mut st TypeStore) create_type_ref_pair_miss_slow(target mem.TypeId, type_args []mem.TypeId, h u64, pk u64) mem.TypeId {
+	st.shared_pair_tr_cache.prefetch_write(pk)
 	mut ctx := StoreTypeListCtx{
 		st:     unsafe { st }
 		items:  type_args
@@ -5647,6 +6153,9 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_fn_type_by_sig) {
 			st.shared_fn_type_by_sig.reclaim_retired()
 		}
+		if !isnil(st.union_prop_store) {
+			st.union_prop_store.reclaim_retired()
+		}
 	}
 }
 
@@ -5687,6 +6196,13 @@ pub fn (mut st TypeStore) free() {
 	st.tp_var_bits.free()
 	st.sig_tp_var_bits.free()
 	st.has_this_type_bits.free()
+	if !isnil(st.union_prop_store) {
+		st.union_prop_store.free()
+		unsafe {
+			free(st.union_prop_store)
+			st.union_prop_store = nil
+		}
+	}
 	if st.shared {
 		unsafe {
 			if !isnil(st.shared_str_lit_map) {
