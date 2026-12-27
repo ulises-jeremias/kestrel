@@ -1217,13 +1217,13 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			32768
 		} else {
-			65536
+			131072
 		})
 		st.shared_pair_tr_cache = new_fast_shared_pair_cache(if is_small || is_med_lo
 			|| is_med {
 			8192
 		} else {
-			32768
+			65536
 		})
 		st.shared_members_set = mem.new_shared_handle_set(if is_small {
 			64
@@ -1245,10 +1245,8 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.shared_inst_cache = new_fast_shared_pair_cache(if is_small {
 			65536
-		} else if is_med_lo {
+		} else if is_med_lo || is_med {
 			524288
-		} else if is_med {
-			1048576
 		} else if size_hint <= 1_200_000 {
 			4194304
 		} else {
@@ -1295,7 +1293,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med_lo {
 			8192
 		} else if is_med {
-			16384
+			65536
 		} else {
 			131072
 		})
@@ -1329,10 +1327,12 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.fast_merged_mapper = new_fast_shared_pair_cache(if is_small {
 			4096
-		} else if is_med_lo || is_med {
+		} else if is_med_lo {
 			8192
-		} else {
+		} else if is_med {
 			32768
+		} else {
+			65536
 		})
 		st.shared_array_mapper = mem.new_shared_handle_set_with_cap(if is_small {
 			16
@@ -1385,7 +1385,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med_lo {
 			131072
 		} else if is_med {
-			262144
+			524288
 		} else {
 			1048576
 		})
@@ -4606,19 +4606,124 @@ fn (mut st TypeStore) get_union_type_raw_slow(members []mem.TypeId, origin mem.T
 	return st.get_union_type_raw_local(members, origin, h)
 }
 
+struct StoreTypePairCtx {
+mut:
+	st &TypeStore = unsafe { nil }
+	m0 mem.TypeId
+	m1 mem.TypeId
+}
+
+@[direct_array_access]
+fn eq_union_pair_cb(raw voidptr, id u32) bool {
+	ctx := unsafe { &StoreTypePairCtx(raw) }
+	et := ctx.st.types.get_unchecked(id)
+	if et.kind != .union || et.scalar1 != 2 || et.type0 != mem.nil_type_id {
+		return false
+	}
+	v := ctx.st.type_lists.view_ptr(et.scalar0, 2)
+	return !isnil(v) && unsafe { v[0] == u32(ctx.m0) && v[1] == u32(ctx.m1) }
+}
+
+@[direct_array_access]
+fn alloc_union_pair_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreTypePairCtx(raw) }
+	pair_buf := [ctx.m0, ctx.m1]!
+	ls, ln := ctx.st.alloc_type_list_raw(&pair_buf[0], 2)
+	d0 := ctx.st.types.get_unchecked(u32(ctx.m0))
+	d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
+	obj_flags := (d0.object_flags | d1.object_flags) & of_propagating_flags
+	tp_bits := ctx.st.known_tp_var_mask_with_flags(ctx.m0, d0.flags) & ctx.st.known_tp_var_mask_with_flags(ctx.m1,
+		d1.flags)
+	tid := ctx.st.types.alloc_one(TypeData{
+		flags:        tf_union
+		object_flags: obj_flags
+		kind:         .union
+		type0:        mem.nil_type_id
+		scalar0:      ls
+		scalar1:      ln
+	})
+	if tp_bits != 0 {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return tid
+}
+
+@[direct_array_access]
+fn eq_intersection_pair_cb(raw voidptr, id u32) bool {
+	ctx := unsafe { &StoreTypePairCtx(raw) }
+	et := ctx.st.types.get_unchecked(id)
+	if et.kind != .intersection || et.scalar1 != 2 {
+		return false
+	}
+	v := ctx.st.type_lists.view_ptr(et.scalar0, 2)
+	return !isnil(v) && unsafe { v[0] == u32(ctx.m0) && v[1] == u32(ctx.m1) }
+}
+
+@[direct_array_access]
+fn alloc_intersection_pair_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreTypePairCtx(raw) }
+	pair_buf := [ctx.m0, ctx.m1]!
+	ls, ln := ctx.st.alloc_type_list_raw(&pair_buf[0], 2)
+	d0 := ctx.st.types.get_unchecked(u32(ctx.m0))
+	mut tp_bits := ctx.st.known_tp_var_mask_with_flags(ctx.m0, d0.flags)
+	if tp_bits != 0 {
+		d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
+		tp_bits &= ctx.st.known_tp_var_mask_with_flags(ctx.m1, d1.flags)
+	}
+	tid := ctx.st.types.alloc_one(TypeData{
+		flags:   tf_intersection
+		kind:    .intersection
+		scalar0: ls
+		scalar1: ln
+	})
+	if tp_bits != 0 {
+		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return tid
+}
+
 @[noinline]
-fn (mut st TypeStore) get_union_pair_miss_slow(members []mem.TypeId, ukey u64) mem.TypeId {
+fn (mut st TypeStore) get_union_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ukey u64) mem.TypeId {
 	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ukey) * u64(0xbf58_476d_1ce4_e5b9)
 	h ^= h >> 31
-	mut ctx := StoreTypeListCtx{
-		st:     unsafe { st }
-		items:  members
-		origin: mem.nil_type_id
+	mut ctx := StoreTypePairCtx{
+		st: unsafe { st }
+		m0: m0
+		m1: m1
 	}
-	res := st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_cb,
-		alloc_union_cb)
+	res := st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_pair_cb,
+		alloc_union_pair_cb)
 	st.fast_pair_union_cache.insert_or_get(ukey, res)
 	return mem.TypeId(res)
+}
+
+// get_union_type_pair interns a 2-member union (origin == nil) without constructing a []TypeId slice.
+@[inline]
+pub fn (mut st TypeStore) get_union_type_pair(m0 mem.TypeId, m1 mem.TypeId) mem.TypeId {
+	if m0 == m1 {
+		return m0
+	}
+	if st.shared && !isnil(st.fast_pair_union_cache) && u32(m0) < u32(0x8000_0000) {
+		ukey := (u64(m0) << 32) | u64(m1)
+		if cached := st.fast_pair_union_cache.get(ukey) {
+			return mem.TypeId(cached)
+		}
+		return st.get_union_pair_miss_slow(m0, m1, ukey)
+	}
+	pair_buf := [m0, m1]!
+	h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ((u64(m0) << 32) | u64(m1))
+	mut mixed := h * u64(0xbf58_476d_1ce4_e5b9)
+	mixed ^= mixed >> 31
+	if st.shared {
+		mut ctx := StoreTypePairCtx{
+			st: unsafe { st }
+			m0: m0
+			m1: m1
+		}
+		return mem.TypeId(st.shared_union_set.find_or_insert_ctx(u32(mixed ^ (mixed >> 32)),
+			voidptr(&ctx), eq_union_pair_cb, alloc_union_pair_cb))
+	}
+	return st.get_union_type_raw_local(pair_buf[..], mem.nil_type_id, mixed)
 }
 
 // get_union_type_raw interns an already flattened/sorted/deduplicated union member list.
@@ -4632,11 +4737,13 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 	}
 	if _likely_(members.len == 2 && origin == mem.nil_type_id && st.shared
 		&& !isnil(st.fast_pair_union_cache) && u32(members[0]) < u32(0x8000_0000)) {
-		ukey := (u64(members[0]) << 32) | u64(members[1])
+		m0 := members[0]
+		m1 := members[1]
+		ukey := (u64(m0) << 32) | u64(m1)
 		if cached := st.fast_pair_union_cache.get(ukey) {
 			return mem.TypeId(cached)
 		}
-		return st.get_union_pair_miss_slow(members, ukey)
+		return st.get_union_pair_miss_slow(m0, m1, ukey)
 	}
 	return st.get_union_type_raw_slow(members, origin)
 }
@@ -4704,17 +4811,47 @@ fn (mut st TypeStore) get_intersection_type_raw_slow(members []mem.TypeId) mem.T
 }
 
 @[noinline]
-fn (mut st TypeStore) get_intersection_pair_miss_slow(members []mem.TypeId, ikey u64) mem.TypeId {
+fn (mut st TypeStore) get_intersection_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ikey u64) mem.TypeId {
 	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ikey) * u64(0xbf58_476d_1ce4_e5b9)
 	h ^= h >> 31
-	mut ctx := StoreTypeListCtx{
-		st:    unsafe { st }
-		items: members
+	mut ctx := StoreTypePairCtx{
+		st: unsafe { st }
+		m0: m0
+		m1: m1
 	}
 	res := st.shared_intersection_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
-		eq_intersection_cb, alloc_intersection_cb)
+		eq_intersection_pair_cb, alloc_intersection_pair_cb)
 	st.fast_pair_isect_cache.insert_or_get(ikey, res)
 	return mem.TypeId(res)
+}
+
+// get_intersection_type_pair interns a 2-member intersection without constructing a []TypeId slice.
+@[inline]
+pub fn (mut st TypeStore) get_intersection_type_pair(m0 mem.TypeId, m1 mem.TypeId) mem.TypeId {
+	if m0 == m1 {
+		return m0
+	}
+	if st.shared && !isnil(st.fast_pair_isect_cache) && u32(m0) < u32(0x8000_0000) {
+		ikey := (u64(m0) << 32) | u64(m1)
+		if cached := st.fast_pair_isect_cache.get(ikey) {
+			return mem.TypeId(cached)
+		}
+		return st.get_intersection_pair_miss_slow(m0, m1, ikey)
+	}
+	pair_buf := [m0, m1]!
+	h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ((u64(m0) << 32) | u64(m1))
+	mut mixed := h * u64(0xbf58_476d_1ce4_e5b9)
+	mixed ^= mixed >> 31
+	if st.shared {
+		mut ctx := StoreTypePairCtx{
+			st: unsafe { st }
+			m0: m0
+			m1: m1
+		}
+		return mem.TypeId(st.shared_intersection_set.find_or_insert_ctx(u32(mixed ^ (mixed >> 32)),
+			voidptr(&ctx), eq_intersection_pair_cb, alloc_intersection_pair_cb))
+	}
+	return st.get_intersection_type_raw_local(pair_buf[..], mixed)
 }
 
 // get_intersection_type_raw interns an already flattened/deduplicated intersection member list.
@@ -4728,11 +4865,13 @@ pub fn (mut st TypeStore) get_intersection_type_raw(members []mem.TypeId) mem.Ty
 	}
 	if _likely_(members.len == 2 && st.shared && !isnil(st.fast_pair_isect_cache)
 		&& u32(members[0]) < u32(0x8000_0000)) {
-		ikey := (u64(members[0]) << 32) | u64(members[1])
+		m0 := members[0]
+		m1 := members[1]
+		ikey := (u64(m0) << 32) | u64(m1)
 		if cached := st.fast_pair_isect_cache.get(ikey) {
 			return mem.TypeId(cached)
 		}
-		return st.get_intersection_pair_miss_slow(members, ikey)
+		return st.get_intersection_pair_miss_slow(m0, m1, ikey)
 	}
 	return st.get_intersection_type_raw_slow(members)
 }
@@ -5226,17 +5365,9 @@ pub fn (mut st TypeStore) create_type_reference(target mem.TypeId, type_args []m
 	}
 	if existing := st.instantiated_map.get(h) {
 		et := st.get(existing)
-		if et.type0 == target && et.scalar1 == u32(type_args.len) {
-			mut match_all := true
-			for i in 0 .. type_args.len {
-				if st.type_list_at(et.scalar0 + u32(i)) != type_args[i] {
-					match_all = false
-					break
-				}
-			}
-			if match_all {
-				return existing
-			}
+		if et.type0 == target && et.scalar1 == u32(type_args.len)
+			&& st.type_list_matches(et.scalar0, type_args) {
+			return existing
 		}
 	}
 	tid := mem.TypeId(alloc_type_ref_cb(voidptr(&ctx)))
@@ -5258,12 +5389,7 @@ fn eq_alias_inst_cb(raw voidptr, id u32) bool {
 	if ad.sym_id != ctx.sym_id || ad.args_len != u32(ctx.args.len) {
 		return false
 	}
-	for i in 0 .. ctx.args.len {
-		if ctx.st.type_list_at(ad.args_start + u32(i)) != ctx.args[i] {
-			return false
-		}
-	}
-	return true
+	return ctx.st.type_list_matches(ad.args_start, ctx.args)
 }
 
 fn alloc_alias_inst_cb(raw voidptr) u32 {
@@ -5294,17 +5420,9 @@ pub fn (st &TypeStore) lookup_alias_inst(key u64, sym_id GlobalSymbolId, args []
 	mut cur := st.alias_inst_map.get_or_default(key, 0)
 	for cur != 0 {
 		ad := st.alias_insts.get(cur)
-		if ad.sym_id == sym_id && ad.args_len == u32(args.len) {
-			mut eq := true
-			for i in 0 .. args.len {
-				if st.type_list_at(ad.args_start + u32(i)) != args[i] {
-					eq = false
-					break
-				}
-			}
-			if eq {
-				return ad.result
-			}
+		if ad.sym_id == sym_id && ad.args_len == u32(args.len)
+			&& st.type_list_matches(ad.args_start, args) {
+			return ad.result
 		}
 		cur = ad.next
 	}
