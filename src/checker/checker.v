@@ -712,23 +712,81 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	} else {
 		2048
 	}
-	mut c := &Checker{
-		worker_id:              worker_id
-		env:                    unsafe { env }
-		cancel:                 unsafe { cancel }
-		store:                  eff_store
-		owns_store:             isnil(store)
-		relations:              rels
-		rules:                  new_shared_rules(mode, alone)
-		shared_sym_types:       unsafe { shared_syms }
-		fast_node_types:        mem.new_swiss_map_u64[mem.TypeId](fast_nt_cap)
-		evaluated_mapped_types: mem.new_swiss_map_u64[mem.TypeId](if use_l1 { 64 } else { 0 })
-		inst_l1:                inst_l1_ptr
-		inst_l1_mask:           if use_l1 { u64(inst_cap - 1) } else { 0 }
-		sig_inst_l1:            sig_l1_ptr
-		sig_inst_l1_mask:       if use_l1 { u64(sig_cap - 1) } else { 0 }
-		res_sym_l1:             res_sym_l1_ptr
-		res_sym_l1_mask:        if use_l1 { u64(2047) } else { 0 }
+	mut c := unsafe { &Checker(nil) }
+	$if !gcboehm ? {
+		c = unsafe { &Checker(C.calloc(1, sizeof(Checker))) }
+		if isnil(c) {
+			panic('out of memory allocating Checker')
+		}
+		unsafe {
+			*(&int(&c.worker_id)) = worker_id
+			*(&&ProgramEnv(&c.env)) = env
+			*(&&mem.CancelToken(&c.cancel)) = cancel
+		}
+		c.store = eff_store
+		c.owns_store = isnil(store)
+		c.relations = rels
+		c.rules = new_shared_rules(mode, alone)
+		c.shared_sym_types = unsafe { shared_syms }
+		c.checking_file_idx = -1
+		c.reassigned_flow_file = -1
+		c.flow_skip_file = -1
+		c.flow_skip_steps_file = -1
+		c.part_end_pos = -1
+		c.diagnostics = []diag.Diagnostic{}
+		c.file_diagnostics = []diag.Diagnostic{}
+		c.node_types = map[u64]mem.TypeId{}
+		c.fast_node_types = mem.new_swiss_map_u64[mem.TypeId](fast_nt_cap)
+		c.evaluated_mapped_types = mem.new_swiss_map_u64[mem.TypeId](if use_l1 { 64 } else { 0 })
+		c.collected_rets = []mem.TypeId{}
+		c.collected_yields = []mem.TypeId{}
+		c.active_alias_frames = []ActiveAliasFrame{}
+		c.active_alias_args = []mem.TypeId{}
+		c.lazy_props = []PropertyInfo{}
+		c.in_progress_props = map[mem.TypeId][]PropertyInfo{}
+		c.in_progress_ctors = map[mem.TypeId][]mem.SignatureId{}
+		c.flow_state_entries = []FlowStateCacheEntry{}
+		c.active_fn_expr_nodes = []u64{}
+		c.flow_node_bloom = []u64{}
+		c.flow_reach_bloom = []u64{}
+		c.flow_node_opaque = []u8{}
+		c.flow_reach_opaque = []u8{}
+		c.flow_start_jump = []u32{}
+		c.tag_memo_entries = []TagMemoEntry{}
+		for fi in 0 .. 8 {
+			c.flow_state_pool[fi].extra_atoms = []mem.AtomId{}
+		}
+		for ri in 0 .. 4 {
+			c.rel_scratch_pool[ri] = RelationState{}
+		}
+		for ii in 0 .. 6 {
+			c.inf_ctx_pool[ii] = InferenceContext{}
+		}
+		c.inst_l1 = inst_l1_ptr
+		c.inst_l1_mask = if use_l1 { u64(inst_cap - 1) } else { 0 }
+		c.sig_inst_l1 = sig_l1_ptr
+		c.sig_inst_l1_mask = if use_l1 { u64(sig_cap - 1) } else { 0 }
+		c.res_sym_l1 = res_sym_l1_ptr
+		c.res_sym_l1_mask = if use_l1 { u64(2047) } else { 0 }
+	} $else {
+		c = &Checker{
+			worker_id:              worker_id
+			env:                    unsafe { env }
+			cancel:                 unsafe { cancel }
+			store:                  eff_store
+			owns_store:             isnil(store)
+			relations:              rels
+			rules:                  new_shared_rules(mode, alone)
+			shared_sym_types:       unsafe { shared_syms }
+			fast_node_types:        mem.new_swiss_map_u64[mem.TypeId](fast_nt_cap)
+			evaluated_mapped_types: mem.new_swiss_map_u64[mem.TypeId](if use_l1 { 64 } else { 0 })
+			inst_l1:                inst_l1_ptr
+			inst_l1_mask:           if use_l1 { u64(inst_cap - 1) } else { 0 }
+			sig_inst_l1:            sig_l1_ptr
+			sig_inst_l1_mask:       if use_l1 { u64(sig_cap - 1) } else { 0 }
+			res_sym_l1:             res_sym_l1_ptr
+			res_sym_l1_mask:        if use_l1 { u64(2047) } else { 0 }
+		}
 	}
 	c.init_builtin_atoms(env)
 	return c
