@@ -2,6 +2,7 @@ module module
 
 import diag
 import fs
+import mem
 import runtime
 import sync
 import sync.stdatomic
@@ -818,7 +819,11 @@ mut:
 @[direct_array_access]
 fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resolved_real string, masks &GlobMaskSet) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
-	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
+	canon := if v.use_case_sensitive {
+		real_path
+	} else {
+		fs.get_canonical_file_name(real_path, false)
+	}
 	if !isnil(v.parallel_state) {
 		si := glob_canon_shard_idx(canon)
 		mut already := false
@@ -884,8 +889,9 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 			}
 		}
 		if matched_idx >= 0 && matched_idx < v.results.len {
-			if v.results[matched_idx].cap == 0 && entries.files.len > 4 {
-				v.results[matched_idx] = []string{cap: entries.files.len}
+			if v.results[matched_idx].cap == 0 {
+				init_cap := if entries.files.len > 64 { entries.files.len } else { 64 }
+				v.results[matched_idx] = []string{cap: init_cap}
 			}
 			v.results[matched_idx] << path_prefix + file
 		}
@@ -966,7 +972,11 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 @[direct_array_access]
 fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resolved_real string, masks &GlobMaskSet, mut child_tasks []GlobDirTask) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
-	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
+	canon := if v.use_case_sensitive {
+		real_path
+	} else {
+		fs.get_canonical_file_name(real_path, false)
+	}
 	if v.visited[canon] {
 		return
 	}
@@ -1015,8 +1025,9 @@ fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resol
 			}
 		}
 		if matched_idx >= 0 && matched_idx < v.results.len {
-			if v.results[matched_idx].cap == 0 && entries.files.len > 4 {
-				v.results[matched_idx] = []string{cap: entries.files.len}
+			if v.results[matched_idx].cap == 0 {
+				init_cap := if entries.files.len > 64 { entries.files.len } else { 64 }
+				v.results[matched_idx] = []string{cap: init_cap}
 			}
 			v.results[matched_idx] << path_prefix + file
 		}
@@ -1118,7 +1129,11 @@ fn run_glob_worker(mut pstate GlobParallelState, wi int) {
 @[direct_array_access]
 fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_real string, file_ex_masks []u64, dir_ex_masks []u64, inc_masks []u64) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
-	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
+	canon := if v.use_case_sensitive {
+		real_path
+	} else {
+		fs.get_canonical_file_name(real_path, false)
+	}
 	if v.visited[canon] {
 		return
 	}
@@ -2865,31 +2880,6 @@ fn build_wildcard_json_matcher(specs &ConfigFileSpecs, base_path string, case_se
 }
 
 @[noinline]
-fn resolve_wildcard_stem_collision(file string, stem_src string, prev u64, groups [][]string, case_sensitive bool, literal_map &map[string]string, mut seen_stems map[string]u64, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut wildcard_files []string, mut had_tombstone &bool, gbit u64) {
-	if (prev & 0x40) == 0 {
-		old_idx := int(prev >> 8) - 1
-		old_file := wildcard_files[old_idx]
-		old_key := fs.get_canonical_file_name(old_file, case_sensitive)
-		wildcard_map[old_key] = old_file
-		wildcard_idx[old_key] = old_idx
-		seen_stems[stem_src] = prev | 0x40
-	}
-	key := fs.get_canonical_file_name(file, case_sensitive)
-	if has_file_with_higher_priority_extension(file, groups, literal_map, &wildcard_map,
-		case_sensitive) {
-		return
-	}
-	remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx, mut
-		wildcard_files, mut had_tombstone, groups, case_sensitive)
-	if key !in wildcard_map {
-		wildcard_map[key] = file
-		wildcard_idx[key] = wildcard_files.len
-		wildcard_files << file
-		seen_stems[stem_src] |= gbit
-	}
-}
-
-@[noinline]
 fn collect_wildcard_with_literals(matched []string, json_matcher ?SpecMatcher, groups [][]string, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut wildcard_files []string, mut had_tombstone &bool, mut json_map map[string]string, mut json_order []string) {
 	for file in matched {
 		key := fs.get_canonical_file_name(file, case_sensitive)
@@ -2916,6 +2906,116 @@ fn collect_wildcard_with_literals(matched []string, json_matcher ?SpecMatcher, g
 	}
 }
 
+struct WildcardStemSlot {
+mut:
+	hash u64
+	key  string
+	val  u64
+}
+
+struct WildcardStemTable {
+mut:
+	slots []WildcardStemSlot
+	mask  u32
+	len   int
+	grow  int
+}
+
+fn new_wildcard_stem_table(expected int) WildcardStemTable {
+	mut cap := 64
+	target := expected * 2 + 16
+	for cap < target {
+		cap <<= 1
+	}
+	return WildcardStemTable{
+		slots: mem.make_unmanaged_array[WildcardStemSlot](cap, cap)
+		mask:  u32(cap - 1)
+		grow:  (cap * 3) >> 2
+	}
+}
+
+@[direct_array_access]
+fn (mut t WildcardStemTable) rehash(new_cap int) {
+	mut old := unsafe { t.slots }
+	t.slots = mem.make_unmanaged_array[WildcardStemSlot](new_cap, new_cap)
+	t.mask = u32(new_cap - 1)
+	t.grow = (new_cap * 3) >> 2
+	t.len = 0
+	for i in 0 .. old.len {
+		s := old[i]
+		if s.hash != 0 {
+			mut idx := u32(s.hash) & t.mask
+			for t.slots[idx].hash != 0 {
+				idx = (idx + 1) & t.mask
+			}
+			t.slots[idx] = s
+			t.len++
+		}
+	}
+	mem.free_unmanaged_array(mut old)
+}
+
+@[direct_array_access; inline]
+fn hash_stem_str64(s string) u64 {
+	return hash_str64(s) | u64(1)
+}
+
+@[direct_array_access; inline]
+fn (mut t WildcardStemTable) find_or_insert(key string, new_val u64) (u64, int) {
+	if t.len >= t.grow {
+		t.rehash(t.slots.len * 2)
+	}
+	h := hash_stem_str64(key)
+	mut idx := u32(h) & t.mask
+	for {
+		s := t.slots[idx]
+		if s.hash == 0 {
+			t.slots[idx] = WildcardStemSlot{
+				hash: h
+				key:  key
+				val:  new_val
+			}
+			t.len++
+			return 0, int(idx)
+		}
+		if s.hash == h && s.key.len == key.len
+			&& unsafe { mem.mem_eq_simd(s.key.str, key.str, key.len) } {
+			return s.val, int(idx)
+		}
+		idx = (idx + 1) & t.mask
+	}
+	return 0, 0
+}
+
+@[noinline]
+fn resolve_wildcard_stem_collision_tbl(file string, slot_idx int, prev u64, groups [][]string, case_sensitive bool, literal_map &map[string]string, mut stem_tbl WildcardStemTable, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut wildcard_files []string, mut had_tombstone &bool, gbit u64) {
+	if (prev & 0x40) == 0 {
+		old_idx := int(prev >> 8) - 1
+		old_file := wildcard_files[old_idx]
+		old_key := if case_sensitive {
+			old_file
+		} else {
+			fs.get_canonical_file_name(old_file, false)
+		}
+		wildcard_map[old_key] = old_file
+		wildcard_idx[old_key] = old_idx
+		stem_tbl.slots[slot_idx].val = prev | 0x40
+	}
+	key := if case_sensitive { file } else { fs.get_canonical_file_name(file, false) }
+	if has_file_with_higher_priority_extension(file, groups, literal_map, &wildcard_map,
+		case_sensitive) {
+		return
+	}
+	remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx, mut
+		wildcard_files, mut had_tombstone, groups, case_sensitive)
+	if key !in wildcard_map {
+		wildcard_map[key] = file
+		wildcard_idx[key] = wildcard_files.len
+		wildcard_files << file
+		stem_tbl.slots[slot_idx].val |= gbit
+	}
+}
+
 @[noinline]
 fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &CompilerOptions, host fs.VFS, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut json_map map[string]string, mut json_order []string) ([]string, bool) {
 	allow_js := opts.get_allow_js()
@@ -2927,34 +3027,40 @@ fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &C
 	mut had_tombstone := false
 	json_matcher := build_wildcard_json_matcher(specs, base_path, case_sensitive)
 
-	mut seen_stems := map[string]u64{}
 	has_literals := literal_map.len > 0
 	if has_literals {
 		collect_wildcard_with_literals(matched, json_matcher, groups, case_sensitive, literal_map, mut
 			wildcard_map, mut wildcard_idx, mut wildcard_files, mut &had_tombstone, mut
 			json_map, mut json_order)
 	} else {
+		mut stem_tbl := new_wildcard_stem_table(matched.len)
+		defer {
+			mem.free_unmanaged_array(mut stem_tbl.slots)
+		}
 		for file in matched {
 			ext_group, ext_len := classify_ts_js_ext(file)
 			if ext_group >= 0 {
 				stem_src := if case_sensitive {
 					file[..file.len - ext_len]
 				} else {
-					fs.get_canonical_file_name(file, case_sensitive)[..file.len - ext_len]
+					fs.get_canonical_file_name(file, false)[..file.len - ext_len]
 				}
 				gbit := u64(1) << u64(ext_group)
-				prev := seen_stems[stem_src]
+				prev, slot_idx := stem_tbl.find_or_insert(stem_src, (u64(wildcard_files.len + 1) << 8) | gbit)
 				if prev == 0 {
-					seen_stems[stem_src] = (u64(wildcard_files.len + 1) << 8) | gbit
 					wildcard_files << file
 					continue
 				}
-				resolve_wildcard_stem_collision(file, stem_src, prev, groups, case_sensitive,
-					literal_map, mut seen_stems, mut wildcard_map, mut wildcard_idx, mut
+				resolve_wildcard_stem_collision_tbl(file, slot_idx, prev, groups, case_sensitive,
+					literal_map, mut stem_tbl, mut wildcard_map, mut wildcard_idx, mut
 					wildcard_files, mut &had_tombstone, gbit)
 				continue
 			}
-			key := fs.get_canonical_file_name(file, case_sensitive)
+			key := if case_sensitive {
+				file
+			} else {
+				fs.get_canonical_file_name(file, false)
+			}
 			if fs.file_extension_is(file, fs.ext_json) {
 				if jm := json_matcher {
 					if jm.match_string(file) && key !in literal_map && key !in json_map {

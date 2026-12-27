@@ -635,7 +635,16 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 		if path == '' {
 			return res
 		}
-		fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0) }
+		mut fd := -1
+		unsafe {
+			if path.str[path.len] == 0 {
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path.str),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+			} else {
+				fd = C.open(&char(path.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC,
+					0)
+			}
+		}
 		if fd < 0 {
 			return res
 		}
@@ -645,7 +654,9 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 		dbuf_cap := if owns_dptr { 16384 } else { 65536 }
 		dptr := if owns_dptr { unsafe { &u8(malloc_noscan(dbuf_cap)) } } else { tls_ptr }
 		if isnil(dptr) {
-			unsafe { C.close(fd) }
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
 			return res
 		}
 		defer {
@@ -689,7 +700,13 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 					continue
 				}
 				unsafe {
-					vmemcpy(sptr, bptr, nlen)
+					if nlen <= 24 {
+						for ni in 0 .. nlen {
+							sptr[ni] = bptr[ni]
+						}
+					} else {
+						vmemcpy(sptr, bptr, nlen)
+					}
 					sptr[nlen] = 0
 				}
 				name := unsafe { tos(sptr, nlen) }
@@ -711,7 +728,9 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 				}
 			}
 		}
-		unsafe { C.close(fd) }
+		unsafe {
+			C.syscall(C.SYS_close, voidptr(i64(fd)))
+		}
 	} $else {
 		names := os.ls(path) or { return res }
 		for name in names {
