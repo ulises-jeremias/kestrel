@@ -40,7 +40,7 @@ pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
 	if !rc.shared || pow2_slots <= 0 {
 		return
 	}
-	eff_slots := if pow2_slots >= 1024 && pow2_slots <= 8192 {
+	eff_slots := if pow2_slots >= 256 && pow2_slots <= 8192 {
 		pow2_slots << 1
 	} else {
 		pow2_slots
@@ -535,9 +535,7 @@ fn can_share_relation(depth int, sd &TypeData, td &TypeData) bool {
 	return depth <= 3
 		&& (sd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
 		&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-		&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes)) == 0
-		&& !((sd.object_flags & of_anonymous) != 0 && (td.object_flags & of_anonymous) != 0)
-		&& (depth >= 1 || ((sd.object_flags | td.object_flags) & of_anonymous) == 0)
+		&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes | of_anonymous)) == 0
 }
 
 @[noinline]

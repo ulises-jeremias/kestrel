@@ -33,6 +33,7 @@ struct InferMemoEntry {
 	tag         u32
 	delta_start u32
 	delta_len   u16
+	tp_sig      u64
 }
 
 pub struct InferenceContext {
@@ -57,6 +58,7 @@ pub mut:
 	memo_entries      []InferMemoEntry
 	memo_deltas       []InferMemoDelta
 	memo_gen          u32
+	memo_delta_gen    u32
 	memo_steps        u32
 	memo_walk_seq     u8
 	memo_cur_tag      u8
@@ -65,6 +67,7 @@ pub mut:
 	memo_param_hit    bool
 	has_any_candidate bool
 	tp_bloom_mask     u64
+	tp_sig            u64
 }
 
 @[inline]
@@ -76,12 +79,26 @@ fn compute_tp_bloom_mask(type_params []mem.TypeId) u64 {
 	return m
 }
 
-const inf_unrelated_cache_size = 64
-const inf_unrelated_cache_mask = u32(63)
+@[inline]
+fn compute_tp_sig(type_params []mem.TypeId) u64 {
+	n := type_params.len
+	if n == 1 {
+		return (u64(1) << 56) | u64(u32(type_params[0]))
+	}
+	mut h := u64(n) * u64(0x9e37_79b9_7f4a_7c15)
+	for tp in type_params {
+		h = (h ^ u64(u32(tp))) * u64(0xbf58_476d_1ce4_e5b9)
+		h ^= h >> 27
+	}
+	return (u64(u8(n)) << 56) | (h & u64(0x00ff_ffff_ffff_ffff))
+}
+
+const inf_unrelated_cache_size = 256
+const inf_unrelated_cache_mask = u32(255)
 const inf_memo_cache_size = 256
 const inf_memo_cache_mask = u32(255)
-const inf_memo_min_steps = u32(8)
-const inf_memo_overflow_min_steps = u32(16)
+const inf_memo_min_steps = u32(6)
+const inf_memo_overflow_min_steps = u32(12)
 const inf_memo_max_deltas_per_walk = 32
 const inf_memo_max_deltas_total = 8192
 
@@ -93,9 +110,12 @@ fn inf_memo_slot(source mem.TypeId, target mem.TypeId) u32 {
 }
 
 @[direct_array_access; inline]
-fn (mut ctx InferenceContext) memo_tag_for(c &Checker, contravariant bool) u32 {
+fn (mut ctx InferenceContext) memo_tag_for(c &Checker, contravariant bool, has_prior bool) u32 {
 	if ctx.memo_gen == 0 {
 		ctx.memo_gen = 1
+	}
+	if ctx.memo_delta_gen == 0 {
+		ctx.memo_delta_gen = 1
 	}
 	mut fixed_mask := u32(0)
 	limit := if ctx.inferences.len < 16 { ctx.inferences.len } else { 16 }
@@ -104,7 +124,12 @@ fn (mut ctx InferenceContext) memo_tag_for(c &Checker, contravariant bool) u32 {
 			fixed_mask |= u32(1) << i
 		}
 	}
-	mut mix := (ctx.memo_gen * u32(0x9e37_79b1)) ^ (u32(c.rules.cycle_seq) << 16) ^ (u32(c.def_cycle_seq) << 8) ^ u32(c.rules.limit_seq) ^ (fixed_mask << 4)
+	gen_part := if has_prior {
+		(ctx.memo_gen * u32(0x9e37_79b1)) ^ (ctx.memo_delta_gen * u32(0x85eb_ca6b)) ^ u32(0x2000_0000)
+	} else {
+		ctx.memo_delta_gen * u32(0x85eb_ca6b)
+	}
+	mut mix := gen_part ^ (u32(c.rules.cycle_seq) << 16) ^ (u32(c.def_cycle_seq) << 8) ^ u32(c.rules.limit_seq) ^ (fixed_mask << 4)
 	if contravariant {
 		mix ^= u32(0x8000_0000)
 	}
@@ -307,8 +332,10 @@ pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &I
 		skip_identical: true
 		unrelated_gen:  1
 		memo_gen:       1
+		memo_delta_gen: 1
 		memo_walk_seq:  1
 		tp_bloom_mask:  compute_tp_bloom_mask(type_params)
+		tp_sig:         compute_tp_sig(type_params)
 	}
 }
 
@@ -318,6 +345,7 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.blocked = false
 	ctx.skip_identical = true
 	ctx.tp_bloom_mask = compute_tp_bloom_mask(type_params)
+	ctx.tp_sig = compute_tp_sig(type_params)
 	if type_params.len > ctx.inferences.cap {
 		unsafe { ctx.inferences.ensure_cap(type_params.len) }
 	}
@@ -336,6 +364,9 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.memo_ext_hit = false
 	ctx.memo_param_hit = false
 	ctx.has_any_candidate = false
+	if ctx.memo_delta_gen == 0 {
+		ctx.memo_delta_gen = 1
+	}
 	if !cache_hit {
 		if ctx.has_tp_cache.count() > 0 {
 			ctx.has_tp_cache.clear()
@@ -350,6 +381,10 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 		}
 		if ctx.memo_deltas.len > inf_memo_max_deltas_total / 2 {
 			ctx.memo_deltas.clear()
+			ctx.memo_delta_gen++
+			if ctx.memo_delta_gen == 0 {
+				ctx.memo_delta_gen = 1
+			}
 		}
 	} else {
 		if ctx.unrelated_gen == 0 {
@@ -501,8 +536,10 @@ pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) Infere
 		skip_identical: true
 		unrelated_gen:  1
 		memo_gen:       1
+		memo_delta_gen: 1
 		memo_walk_seq:  1
 		tp_bloom_mask:  compute_tp_bloom_mask(type_params)
+		tp_sig:         compute_tp_sig(type_params)
 	}
 }
 
@@ -1992,6 +2029,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		}
 	}
 
+	mut matched_any := false
 	if has_prop_tp_mask {
 		sm_ptr_fast := if sm.props_len > 0 && sm.props_len < 16 {
 			c.store.props.view_ptr(sm.props_start, sm.props_len)
@@ -2011,12 +2049,14 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				for si in 0 .. sm.props_len {
 					sp_fast := unsafe { sm_ptr_fast[si] }
 					if sp_fast.name_atom == tp.name_atom {
+						matched_any = true
 						c.infer_types(mut ctx, sp_fast.prop_type, tp.prop_type, contravariant,
 							depth + 1)
 						break
 					}
 				}
 			} else if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				matched_any = true
 				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
 			}
 		}
@@ -2031,6 +2071,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				continue
 			}
 			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				matched_any = true
 				c.infer_types(mut ctx, sp.prop_type, tp.prop_type, contravariant, depth + 1)
 			}
 		}
@@ -2039,6 +2080,9 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	if tm.indices_len > 0 || (sm.call_sigs_len > 0 && tm.call_sigs_len > 0)
 		|| (sm.ctor_sigs_len > 0 && tm.ctor_sigs_len > 0) {
 		c.infer_obj_indices_and_sigs_slow(mut ctx, source, sm, tm, contravariant, depth)
+	} else if !matched_any && c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+		&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+		ctx.mark_definitely_unrelated(source, target, unrel_tag)
 	}
 }
 
@@ -2057,9 +2101,10 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 		ctx.memo_entries[slot] = InferMemoEntry{
 			source:      source
 			target:      target
-			tag:         ctx.memo_tag_for(c, contravariant)
+			tag:         ctx.memo_tag_for(c, contravariant, false)
 			delta_start: 0
 			delta_len:   0
+			tp_sig:      ctx.tp_sig
 		}
 		return
 	}
@@ -2078,6 +2123,10 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 			ctx.memo_gen++
 			if ctx.memo_gen == 0 {
 				ctx.memo_gen = 1
+			}
+			ctx.memo_delta_gen++
+			if ctx.memo_delta_gen == 0 {
+				ctx.memo_delta_gen = 1
 			}
 		}
 		d_start := u32(ctx.memo_deltas.len)
@@ -2109,9 +2158,10 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 		ctx.memo_entries[slot] = InferMemoEntry{
 			source:      source
 			target:      target
-			tag:         ctx.memo_tag_for(c, contravariant)
+			tag:         ctx.memo_tag_for(c, contravariant, false)
 			delta_start: d_start
 			delta_len:   u16(total_added)
+			tp_sig:      ctx.tp_sig
 		}
 	}
 }
@@ -2131,9 +2181,10 @@ fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, sourc
 		ctx.memo_entries[slot] = InferMemoEntry{
 			source:      source
 			target:      target
-			tag:         ctx.memo_tag_for(c, contravariant)
+			tag:         ctx.memo_tag_for(c, contravariant, true)
 			delta_start: 0
 			delta_len:   0
+			tp_sig:      ctx.tp_sig
 		}
 		return
 	}
@@ -2156,6 +2207,10 @@ fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, sourc
 			ctx.memo_gen++
 			if ctx.memo_gen == 0 {
 				ctx.memo_gen = 1
+			}
+			ctx.memo_delta_gen++
+			if ctx.memo_delta_gen == 0 {
+				ctx.memo_delta_gen = 1
 			}
 		}
 		d_start := u32(ctx.memo_deltas.len)
@@ -2191,9 +2246,10 @@ fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, sourc
 		ctx.memo_entries[slot] = InferMemoEntry{
 			source:      source
 			target:      target
-			tag:         ctx.memo_tag_for(c, contravariant)
+			tag:         ctx.memo_tag_for(c, contravariant, true)
 			delta_start: d_start
 			delta_len:   u16(total_added)
+			tp_sig:      ctx.tp_sig
 		}
 	}
 }
@@ -2234,10 +2290,11 @@ fn (mut c Checker) infer_types_memo_root_with_prior(mut ctx InferenceContext, so
 @[noinline]
 fn (mut c Checker) infer_types_memo_root(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool) bool {
 	if ctx.memo_entries.len > 0 {
-		tag := ctx.memo_tag_for(c, contravariant)
+		tag := ctx.memo_tag_for(c, contravariant, ctx.has_any_candidate)
 		slot := int(inf_memo_slot(source, target))
 		entry := ctx.memo_entries[slot]
-		if entry.tag == tag && entry.source == source && entry.target == target {
+		if entry.tp_sig == ctx.tp_sig && entry.tag == tag && entry.source == source
+			&& entry.target == target {
 			if entry.delta_len == 0 {
 				return true
 			}
@@ -2371,7 +2428,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			return
 		}
 		if _unlikely_(depth == 0 && ctx.inferences.len <= 16
-			&& ctx.memo_walk_seq < 254 && (td.object_flags & of_single_signature_type) == 0
+			&& ctx.memo_walk_seq < 254
 			&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0) {
 			if c.infer_types_memo_root(mut ctx, source, target, contravariant) {
 				return
