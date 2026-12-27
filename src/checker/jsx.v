@@ -777,17 +777,39 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			tpf := c.store.flags(target_props)
 			if (tpf & (tf_object | tf_intersection)) != 0 {
 				tm := c.resolve_structured_type_members(target_props)
-				if !tm.has_required_prop && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
-					&& tm.indices_len == 0 && tm.props_len > 0 {
-					if c.check_jsx_children_arity_mismatch(target_props, children_prop_name,
-						children_len, children_ty, has_children_in_provided, tag_name) {
+				if tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0
+					&& tm.props_len > 0 {
+					mut all_req_present := !tm.has_required_prop
+					if tm.has_required_prop && !attr_res.has_spread && attr_res.props.len > 0 {
+						all_req_present = true
+						for tpi in 0 .. tm.props_len {
+							tp := c.store.prop_at(tm.props_start + tpi)
+							if !tp.is_optional() {
+								mut found_req := false
+								for sp in attr_res.props {
+									if sp.name_atom == tp.name_atom {
+										found_req = true
+										break
+									}
+								}
+								if !found_req {
+									all_req_present = false
+									break
+								}
+							}
+						}
+					}
+					if all_req_present {
+						if c.check_jsx_children_arity_mismatch(target_props, children_prop_name,
+							children_len, children_ty, has_children_in_provided, tag_name) {
+							return result_type
+						}
+						if c.check_jsx_attrs_direct(attr_res.props, attr_res.has_spread, target_props,
+							tm, tag_name) {
+							return result_type
+						}
 						return result_type
 					}
-					if c.check_jsx_attrs_direct(attr_res.props, attr_res.has_spread, target_props,
-						tm, tag_name) {
-						return result_type
-					}
-					return result_type
 				}
 			}
 		}

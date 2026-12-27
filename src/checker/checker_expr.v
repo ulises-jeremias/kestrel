@@ -749,12 +749,22 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 	if atom == mem.empty_atom_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
+	mut ring := unsafe { c.worker_ring() }
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
-		c.cur_nr = binder.new_name_resolver(c.bf, c.env.options, binder.nil_symbol_table_id)
-		c.cur_bf_has_mod = c.compute_bf_has_mod_decls()
+		c.sync_cur_nr_and_bf_flags(ring)
+	}
+	if !isnil(ring) && ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
+		c.init_cur_bf_bloom(mut ring)
 	}
 	mut sym_id := nil_global_symbol_id
-	local_sym := c.cur_nr.resolve_atom(node, atom, binder.sym_value | binder.sym_alias)
+	skip_local := !isnil(ring) && ring.cur_bf_atom_bloom_ok && atom != c.cur_nr.const_atom
+		&& atom != c.cur_nr.default_atom
+		&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom)
+	local_sym := if skip_local {
+		mem.nil_symbol_id
+	} else {
+		c.cur_nr.resolve_atom(node, atom, binder.sym_value | binder.sym_alias)
+	}
 	if local_sym != mem.nil_symbol_id {
 		gid := c.current_global_id_expr_fast(local_sym)
 		if gid != nil_global_symbol_id {
@@ -828,10 +838,14 @@ fn (c &Checker) res_sym_l2_get(rkey u64) ?u32 {
 			res_sym_l2_slots
 		}
 		l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
-		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 1)
-		slot := unsafe { &l2_base[l2_idx] }
-		if slot.key == rkey {
-			return slot.val
+		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 2)
+		s0 := unsafe { &l2_base[l2_idx] }
+		if s0.key == rkey {
+			return s0.val
+		}
+		s1 := unsafe { &l2_base[l2_idx + 1] }
+		if s1.key == rkey {
+			return s1.val
 		}
 	}
 	return none
@@ -847,10 +861,15 @@ fn (mut c Checker) res_sym_l2_put(rkey u64, val u32) {
 			res_sym_l2_slots
 		}
 		l2_base := unsafe { &ResSymL2Slot(voidptr(c.shared_sym_types.tags[3])) + (c.worker_id * l2_slots) }
-		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 1)
-		mut slot := unsafe { &l2_base[l2_idx] }
-		slot.key = rkey
-		slot.val = val
+		l2_idx := (((rkey ^ (rkey >> 29)) * u64(0x9e37_79b9_7f4a_7c15)) >> 32) & u64(l2_slots - 2)
+		s0 := unsafe { &l2_base[l2_idx] }
+		mut dst := if s0.key == 0 || ((rkey >> 4) & 1) == 0 {
+			s0
+		} else {
+			unsafe { &l2_base[l2_idx + 1] }
+		}
+		dst.key = rkey
+		dst.val = val
 	}
 }
 
