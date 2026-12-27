@@ -331,12 +331,8 @@ pub fn parse_source_file_into_with_cache_ex(mut out ast.SourceFileData, opts ast
 		ast.LanguageVariant.standard
 	}
 	is_decl_file := script_kind == .ts && is_declaration_file_name(opts.file_name)
-	est_words := if is_decl_file {
-		if source_text.len > 512 { source_text.len >> 1 } else { 256 }
-	} else if source_text.len > 512 {
+	est_words := if source_text.len > 256 {
 		source_text.len >> 1
-	} else if source_text.len > 256 {
-		source_text.len
 	} else {
 		256
 	}
@@ -358,7 +354,11 @@ pub fn parse_source_file_into_with_cache_ex(mut out ast.SourceFileData, opts ast
 	ast.init_ast_tree_sized_into(mut out.tree, est_words, est_lists, est_list_nodes,
 		est_texts, eff_atoms)
 	mut eff_atoms_mut := unsafe { eff_atoms }
-	arg_atom := eff_atoms_mut.get('arguments') or { mem.empty_atom_id }
+	arg_atom := if eff_atoms.is_preseeded() {
+		mem.well_known_arguments_atom_id
+	} else {
+		eff_atoms_mut.get('arguments') or { mem.empty_atom_id }
+	}
 	mut p := Parser{
 		tree:             unsafe { &out.tree }
 		factory:          ast.new_node_factory(unsafe { &out.tree }, true)
@@ -1813,6 +1813,7 @@ fn (mut p Parser) parse_source_file_worker_into(mut out ast.SourceFileData) {
 	out.tree_freed = false
 }
 
+@[noinline]
 fn (mut p Parser) parse_json_text_into(mut out ast.SourceFileData) {
 	pos := p.node_pos()
 	mut stmts := mem.empty_node_list_id

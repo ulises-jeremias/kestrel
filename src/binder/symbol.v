@@ -1,5 +1,6 @@
 module binder
 
+import math.bits
 import mem
 
 // ============================================================================
@@ -229,27 +230,7 @@ fn binder_je_bin_size(b uint) uint {
 		return (b + 15) & ~uint(15)
 	}
 	v := u64(b - 1)
-	mut msb := u32(0)
-	mut t := v
-	if (t >> 16) != 0 {
-		msb += 16
-		t >>= 16
-	}
-	if (t >> 8) != 0 {
-		msb += 8
-		t >>= 8
-	}
-	if (t >> 4) != 0 {
-		msb += 4
-		t >>= 4
-	}
-	if (t >> 2) != 0 {
-		msb += 2
-		t >>= 2
-	}
-	if (t >> 1) != 0 {
-		msb++
-	}
+	msb := bits.len_64(v) - 1
 	step := uint(1) << (msb - 2)
 	return uint((v + u64(step)) & ~u64(step - 1))
 }

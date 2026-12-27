@@ -130,20 +130,109 @@ fn buf_contains_lit(buf []u8, start int, end_pos int, lit string) bool {
 	return false
 }
 
+struct WarmNameCacheTemplate {
+mut:
+	ready bool
+	l0    [128]mem.ShortNameSlot
+	short [4096]mem.ShortNameSlot
+	long  [2048]mem.LongNameSlot
+}
+
 struct NameCachePool {
 mut:
-	mu    sync.Mutex
-	items []PooledNameCache
+	mu       sync.Mutex
+	items    []PooledNameCache
+	template WarmNameCacheTemplate
 }
 
 const max_pooled_name_caches = 64
 const g_name_cache_pool = &NameCachePool{}
 
+fn build_warm_name_cache_template(mut t WarmNameCacheTemplate) {
+	if t.ready {
+		return
+	}
+	n := mem.well_known_atom_count()
+	for i := 1; i <= n; i++ {
+		txt := mem.well_known_atom_text(mem.AtomId(i))
+		if txt.len == 0 {
+			continue
+		}
+		buf := unsafe { txt.str.vbytes(txt.len) }
+		if txt.len <= 16 {
+			lo, hi := mem.load_short_words(buf, 0, txt.len)
+			h64 := if txt.len <= 8 {
+				lo * u64(0x9e37_79b9_7f4a_7c15)
+			} else {
+				(lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)
+			}
+			idx := int(h64 >> (64 - mem.name_cache_short_bits))
+			l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits)) & mem.name_cache_l0_mask
+			first_ch := u8(lo)
+			kind_u16 := if txt.len == 1 || txt.len > 11 || first_ch < `a` || first_ch > `y` {
+				u16(ast.SyntaxKind.identifier)
+			} else {
+				u16(lookup_keyword_words(lo, hi, txt.len))
+			}
+			entry := mem.ShortNameSlot{
+				lo:   lo
+				hi:   hi
+				atom: mem.AtomId(i)
+				kind: kind_u16
+				len:  u8(txt.len)
+			}
+			if t.short[idx].atom != mem.empty_atom_id {
+				t.short[idx ^ 1] = t.short[idx]
+			}
+			t.short[idx] = entry
+			t.l0[l0_idx] = entry
+		} else if txt.len <= 32 {
+			w0, w1, w2, w3 := mem.load_long_words(buf, 0, txt.len)
+			mixed0 := w0 ^ ((w2 << 32) | (w2 >> 32))
+			mixed1 := w1 ^ ((w3 << 32) | (w3 >> 32))
+			idx := int(((mixed0 ^ (mixed1 * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_long_bits))
+			if t.long[idx].atom != mem.empty_atom_id {
+				t.long[idx ^ 1] = t.long[idx]
+			}
+			t.long[idx] = mem.LongNameSlot{
+				w0:   w0
+				w1:   w1
+				w2:   w2
+				w3:   w3
+				atom: mem.AtomId(i)
+				kind: u16(ast.SyntaxKind.identifier)
+				len:  u16(txt.len)
+			}
+		}
+	}
+	t.ready = true
+}
+
+@[inline]
+fn apply_warm_template(mut nc mem.NameCache, t &WarmNameCacheTemplate) {
+	unsafe {
+		if nc.l0.len == mem.name_cache_l0_slots {
+			C.memcpy(nc.l0.data, &t.l0[0], u64(nc.l0.len) * sizeof(mem.ShortNameSlot))
+		}
+		if nc.short.len == mem.name_cache_short_slots {
+			C.memcpy(nc.short.data, &t.short[0], u64(nc.short.len) * sizeof(mem.ShortNameSlot))
+		}
+		if nc.long.len == mem.name_cache_long_slots {
+			C.memcpy(nc.long.data, &t.long[0], u64(nc.long.len) * sizeof(mem.LongNameSlot))
+		}
+	}
+}
+
 // acquire_name_cache borrows a pooled NameCache (preferring one warmed for `atoms`) or allocates one.
 pub fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
 	aptr := u64(voidptr(atoms))
+	preseeded := !isnil(atoms) && atoms.is_preseeded()
+		&& atoms.preseeded_atom_count() == mem.well_known_atom_count()
 	mut pool := g_name_cache_pool
 	pool.mu.@lock()
+	if preseeded && !pool.template.ready {
+		build_warm_name_cache_template(mut pool.template)
+	}
 	if pool.items.len > 0 {
 		// Prefer a cache already warmed for the same AtomTable.
 		mut match_idx := pool.items.len - 1
@@ -164,15 +253,26 @@ pub fn acquire_name_cache(atoms &mem.AtomTable) mem.NameCache {
 			&& acount > 64 && acount >= entry.min_count
 			&& hash_atom_str(atoms.text_view(entry.sample_atom)) == entry.sample_hash
 		if !is_warm {
-			unsafe {
-				C.memset(entry.cache.short.data, 0, u64(entry.cache.short.len) * sizeof(mem.ShortNameSlot))
-				C.memset(entry.cache.long.data, 0, u64(entry.cache.long.len) * sizeof(mem.LongNameSlot))
+			if preseeded {
+				apply_warm_template(mut entry.cache, &pool.template)
+			} else {
+				unsafe {
+					if entry.cache.l0.len == mem.name_cache_l0_slots {
+						C.memset(entry.cache.l0.data, 0, u64(entry.cache.l0.len) * sizeof(mem.ShortNameSlot))
+					}
+					C.memset(entry.cache.short.data, 0, u64(entry.cache.short.len) * sizeof(mem.ShortNameSlot))
+					C.memset(entry.cache.long.data, 0, u64(entry.cache.long.len) * sizeof(mem.LongNameSlot))
+				}
 			}
 		}
 		return entry.cache
 	}
 	pool.mu.unlock()
-	return mem.new_name_cache()
+	mut nc := mem.new_name_cache()
+	if preseeded {
+		apply_warm_template(mut nc, &pool.template)
+	}
+	return nc
 }
 
 // release_name_cache returns a NameCache to the pool (or frees it when the pool is full).
@@ -1249,35 +1349,66 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		if start + 16 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
 			if len <= 8 {
-				lo &= (~u64(0)) >> u64(64 - (len << 3))
+				lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
 			} else {
 				hi = mem.load_u64_le(s.buf, start + 8)
-				hi &= (~u64(0)) >> u64(64 - ((len - 8) << 3))
+				hi &= (~u64(0)) >> u64(((16 - len) << 3) & 63)
 			}
 		} else if len <= 8 && start + 8 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
-			lo &= (~u64(0)) >> u64(64 - (len << 3))
+			lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
 		} else {
 			lo, hi = mem.load_short_words_tail(s.buf, start, len)
 		}
-		idx := int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
-		slot := s.name_cache.short[idx]
+		h64 := if len <= 8 {
+			lo * u64(0x9e37_79b9_7f4a_7c15)
+		} else {
+			(lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)
+		}
+		if _likely_(s.name_cache.l0.len == mem.name_cache_l0_slots) {
+			l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+			s0 := unsafe { &s.name_cache.l0[l0_idx] }
+			if _likely_(s0.len == u8(len) && ((s0.lo ^ lo) | (s0.hi ^ hi)) == 0
+				&& s0.atom != mem.empty_atom_id) {
+				kind := unsafe { ast.SyntaxKind(s0.kind) }
+				s.state.token = kind
+				s.state.token_atom = s0.atom
+				return kind
+			}
+		}
+		idx := int(h64 >> (64 - mem.name_cache_short_bits))
+		slot := unsafe { &s.name_cache.short[idx] }
 		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
 			&& slot.atom != mem.empty_atom_id) {
 			kind := unsafe { ast.SyntaxKind(slot.kind) }
 			s.state.token = kind
 			s.state.token_atom = slot.atom
+			if _likely_(s.name_cache.l0.len == mem.name_cache_l0_slots) {
+				l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+				unsafe {
+					s.name_cache.l0[l0_idx] = *slot
+				}
+			}
 			return kind
 		}
 		// 2-way associative probe in same/adjacent slot to eliminate collision misses
-		alt := s.name_cache.short[idx ^ 1]
+		alt := unsafe { &s.name_cache.short[idx ^ 1] }
 		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
 			&& alt.atom != mem.empty_atom_id {
-			s.name_cache.short[idx ^ 1] = slot
-			s.name_cache.short[idx] = alt
 			kind := unsafe { ast.SyntaxKind(alt.kind) }
 			s.state.token = kind
 			s.state.token_atom = alt.atom
+			tmp := *slot
+			unsafe {
+				*slot = *alt
+				*alt = tmp
+			}
+			if _likely_(s.name_cache.l0.len == mem.name_cache_l0_slots) {
+				l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+				unsafe {
+					s.name_cache.l0[l0_idx] = *slot
+				}
+			}
 			return kind
 		}
 		return s.finish_ascii_identifier_short_miss(start, len, lo, hi, idx)
@@ -1366,12 +1497,22 @@ fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64
 	if slot.atom != mem.empty_atom_id {
 		s.name_cache.short[idx ^ 1] = slot
 	}
-	s.name_cache.short[idx] = mem.ShortNameSlot{
+	new_slot := mem.ShortNameSlot{
 		lo:   lo
 		hi:   hi
 		atom: atom
 		kind: kind_u16
 		len:  u8(len)
+	}
+	s.name_cache.short[idx] = new_slot
+	if s.name_cache.l0.len == mem.name_cache_l0_slots {
+		h64 := if len <= 8 {
+			lo * u64(0x9e37_79b9_7f4a_7c15)
+		} else {
+			(lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)
+		}
+		l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+		s.name_cache.l0[l0_idx] = new_slot
 	}
 	kind := unsafe { ast.SyntaxKind(kind_u16) }
 	s.state.token = kind
@@ -1387,19 +1528,23 @@ fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKin
 		if start + 16 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
 			if len <= 8 {
-				lo &= (~u64(0)) >> u64(64 - (len << 3))
+				lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
 			} else {
 				hi = mem.load_u64_le(s.buf, start + 8)
-				hi &= (~u64(0)) >> u64(64 - ((len - 8) << 3))
+				hi &= (~u64(0)) >> u64(((16 - len) << 3) & 63)
 			}
 		} else if len <= 8 && start + 8 <= s.buf.len {
 			lo = mem.load_u64_le(s.buf, start)
-			lo &= (~u64(0)) >> u64(64 - (len << 3))
+			lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
 		} else {
 			lo, hi = mem.load_short_words_tail(s.buf, start, len)
 		}
-		idx := int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
-		slot := s.name_cache.short[idx]
+		idx := if len <= 8 {
+			int((lo * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
+		} else {
+			int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
+		}
+		slot := unsafe { &s.name_cache.short[idx] }
 		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
 			&& slot.atom != mem.empty_atom_id) {
 			kind := unsafe { ast.SyntaxKind(slot.kind) }
@@ -1407,14 +1552,17 @@ fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKin
 			s.state.token_atom = slot.atom
 			return kind
 		}
-		alt := s.name_cache.short[idx ^ 1]
+		alt := unsafe { &s.name_cache.short[idx ^ 1] }
 		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
 			&& alt.atom != mem.empty_atom_id {
-			s.name_cache.short[idx ^ 1] = slot
-			s.name_cache.short[idx] = alt
 			kind := unsafe { ast.SyntaxKind(alt.kind) }
 			s.state.token = kind
 			s.state.token_atom = alt.atom
+			tmp := *slot
+			unsafe {
+				*slot = *alt
+				*alt = tmp
+			}
 			return kind
 		}
 		return s.finish_ascii_identifier_short_miss(start, len, lo, hi, idx)
