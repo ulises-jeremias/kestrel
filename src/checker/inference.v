@@ -63,6 +63,16 @@ pub mut:
 	memo_ext_hit      bool
 	memo_param_hit    bool
 	has_any_candidate bool
+	tp_bloom_mask     u64
+}
+
+@[inline]
+fn compute_tp_bloom_mask(type_params []mem.TypeId) u64 {
+	mut m := u64(0)
+	for tp in type_params {
+		m |= u64(1) << (u32(tp) & 63)
+	}
+	return m
 }
 
 const inf_unrelated_cache_size = 1024
@@ -259,6 +269,7 @@ pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &I
 		unrelated_gen:  1
 		memo_gen:       1
 		memo_walk_seq:  1
+		tp_bloom_mask:  compute_tp_bloom_mask(type_params)
 	}
 }
 
@@ -267,6 +278,10 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.erased_mapper = nil_mapper_id
 	ctx.blocked = false
 	ctx.skip_identical = true
+	ctx.tp_bloom_mask = compute_tp_bloom_mask(type_params)
+	if type_params.len > ctx.inferences.cap {
+		unsafe { ctx.inferences.ensure_cap(type_params.len) }
+	}
 	ctx.visited_pos.clear()
 	ctx.visited_neg.clear()
 	ctx.memo_steps = 0
@@ -443,6 +458,7 @@ pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) Infere
 		unrelated_gen:  1
 		memo_gen:       1
 		memo_walk_seq:  1
+		tp_bloom_mask:  compute_tp_bloom_mask(type_params)
 	}
 }
 
@@ -576,6 +592,21 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		}
 	}
 	d0 := if ty == ty_in { d_in } else { c.store.get(ty) }
+	if ctx.tp_bloom_mask != 0
+		&& (d0.kind in [.union, .intersection, .template_literal, .tuple, .type_reference, .index,
+			.string_mapping, .indexed_access, .substitution, .conditional, .mapped]
+			|| (d0.object_flags & (of_single_signature_type | of_instantiated)) != 0
+			|| (d0.kind == .object && d0.symbol == nil_global_symbol_id)) {
+		tmask, texact := c.compute_type_tp_mask(ty, 0)
+		if texact && (tmask & ctx.tp_bloom_mask) == 0 {
+			if tmask == 0 && (d0.kind in [.union, .intersection, .tuple, .type_reference]
+				|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
+					&& c.store.get_members_id(ty) != 0)) {
+				c.store.set_tp_var_bits(ty, 4)
+			}
+			return false
+		}
+	}
 	if d0.kind == .type_reference && d0.scalar1 >= 2 && d0.scalar1 <= 4 {
 		mut all_const := true
 		mut has_any_tp := false
@@ -693,6 +724,19 @@ fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty_in mem.TypeId,
 					ctx.tp_seen_any_tp = true
 				}
 				return cached == 2
+			}
+		}
+		if ctx.tp_bloom_mask != 0
+			&& (d.kind in [.union, .intersection, .template_literal, .tuple, .type_reference, .index,
+				.string_mapping, .indexed_access, .substitution, .conditional, .mapped]
+				|| (d.object_flags & (of_single_signature_type | of_instantiated)) != 0
+				|| (d.kind == .object && d.symbol == nil_global_symbol_id)) {
+			tmask, texact := c.compute_type_tp_mask(ty, 0)
+			if texact && (tmask & ctx.tp_bloom_mask) == 0 {
+				if tmask != 0 {
+					ctx.tp_seen_any_tp = true
+				}
+				return false
 			}
 		}
 		for i in 0 .. ctx.tp_seen_small_len {
@@ -870,11 +914,20 @@ fn (mut c Checker) sig_has_ctx_tp(mut ctx InferenceContext, csid mem.SignatureId
 		return false
 	}
 	sig := c.store.get_sig(csid)
-	if sig.is_no_free_tv() {
+	if sig.is_no_free_tv() || ((c.store.get_sig_tp_var_bits(csid) & 3) == 1 && sig.type_params_len == 0) {
 		return false
 	}
 	if sig.type_params_len > 0 || sig.is_lazy_shell() {
 		ctx.tp_seen_any_tp = true
+	}
+	if ctx.tp_bloom_mask != 0 {
+		smask, sexact := c.compute_sig_tp_mask(csid, 0)
+		if sexact && (smask & ctx.tp_bloom_mask) == 0 {
+			if smask != 0 {
+				ctx.tp_seen_any_tp = true
+			}
+			return false
+		}
 	}
 	if !sig.is_lazy_shell() {
 		for ti in 0 .. sig.type_params_len {
@@ -4438,6 +4491,10 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 	if !has_const_tp {
 		for i, arg in args {
 			if arg == mem.nil_node_id {
+				continue
+			}
+			if i < init_pre.len && init_pre[i] != mem.nil_type_id {
+				pre_arg_types[i] = init_pre[i]
 				continue
 			}
 			mut skip_pre := c.is_context_sensitive_for_call_cache(arg)

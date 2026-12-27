@@ -2550,7 +2550,7 @@ fn (mut c Checker) relate_union_target_disc_match_slow(source mem.TypeId, sd &Ty
 			mut disc_atom := mem.empty_atom_id
 			mut disc_ty := mem.nil_type_id
 			mut disc_reg := mem.nil_type_id
-			p_lim := if sm.props_len < 4 { sm.props_len } else { u32(4) }
+			p_lim := if sm.props_len < 12 { sm.props_len } else { u32(12) }
 			for pi in 0 .. p_lim {
 				sp := c.store.prop_at(sm.props_start + pi)
 				pf := c.store.flags(sp.prop_type)
@@ -2562,7 +2562,9 @@ fn (mut c Checker) relate_union_target_disc_match_slow(source mem.TypeId, sd &Ty
 					} else {
 						sp.prop_type
 					}
-					break
+					if (pf & tf_boolean_literal) == 0 {
+						break
+					}
 				}
 			}
 			if disc_atom != mem.empty_atom_id {
@@ -2698,26 +2700,6 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 			unsafe { t_ptr[i] }
 		} else {
 			c.store.type_list_at(td.scalar0 + i)
-		}
-		if is_shared_cache && src_cacheable {
-			mf := c.store.flags(m)
-			if (mf & tf_cacheable_rel) != 0
-				&& (src_has_complex || (mf & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0) {
-				if c.relations[rel_idx].get_shared_only(source, m) == .true_ {
-					if track_err {
-						state.error_code = saved_code
-						state.error_src_ty = saved_src
-						state.error_tgt_ty = saved_tgt
-						state.error_prop_atom = saved_atom
-						if saved_args.len > 0 {
-							state.error_args = saved_args
-						} else if state.error_args.len > 0 {
-							state.error_args.clear()
-						}
-					}
-					return .true_
-				}
-			}
 		}
 		if track_err {
 			state.error_code = 0
