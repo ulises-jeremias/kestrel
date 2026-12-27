@@ -200,6 +200,23 @@ pub mut:
 	val u32
 }
 
+struct DiscTypeCacheEntry {
+mut:
+	type_id u32
+	any_a   u8
+	pad0    u8
+	pad1    u16
+	ua      [6]mem.TypeId
+}
+
+struct ConstAliasCacheEntry {
+mut:
+	file_idx  int
+	expr      u32
+	init_node u32
+	sym       u32
+}
+
 struct DeclContCacheEntry {
 mut:
 	sym              GlobalSymbolId
@@ -365,6 +382,8 @@ pub mut:
 	fn_prop_atoms              [7]mem.AtomId
 	flow_disc_atoms_init       bool
 	flow_disc_atoms            [6]mem.AtomId
+	disc_type_cache            &DiscTypeCacheEntry   = unsafe { nil }
+	const_alias_cache          &ConstAliasCacheEntry = unsafe { nil }
 	object_prop_cache          mem.SwissMapU64[u32]
 	expanded_alias_cache       mem.FlatMapU64[mem.TypeId]
 	base_rel_miss_cache        mem.FlatMapU64[u8]
@@ -788,6 +807,14 @@ pub fn (mut c Checker) free() {
 		if !isnil(c.res_sym_l1) {
 			mem.free_noscan(c.res_sym_l1)
 			c.res_sym_l1 = unsafe { nil }
+		}
+		if !isnil(c.disc_type_cache) {
+			mem.free_noscan(c.disc_type_cache)
+			c.disc_type_cache = unsafe { nil }
+		}
+		if !isnil(c.const_alias_cache) {
+			mem.free_noscan(c.const_alias_cache)
+			c.const_alias_cache = unsafe { nil }
 		}
 		c.tag_memo_entries.free()
 	}
