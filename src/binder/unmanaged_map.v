@@ -58,12 +58,9 @@ pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 
 @[inline; noalloc]
 fn um_hash_u32(x u32) u32 {
-	mut h := x
-	h ^= h >> 16
-	h *= u32(0x7feb352d)
-	h ^= h >> 15
-	h *= u32(0x846ca68b)
-	h ^= h >> 16
+	mut h := x ^ (x >> 15)
+	h *= u32(0x85ebca6b)
+	h ^= h >> 13
 	return h
 }
 
@@ -364,12 +361,12 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly() {
 		return
 	}
 	cur_cap := int(m.mask) + 1
-	if cur_cap <= 16 {
+	if cur_cap <= 32 {
 		return
 	}
 	active_non_zero := int(m.len) - if m.has_zero { 1 } else { 0 }
 	mut new_cap := cur_cap
-	for new_cap > 16 {
+	for new_cap > 32 {
 		half := new_cap >> 1
 		if active_non_zero * 16 <= half * 11 {
 			new_cap = half

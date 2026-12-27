@@ -81,8 +81,8 @@ const nr_kind_has_locals = u8(1) << 0
 const nr_kind_has_match = u8(1) << 1
 const nr_kind_is_func_like = u8(1) << 2
 
-fn build_nr_scope_kind_table() []u8 {
-	mut tbl := []u8{len: ast.syntax_kind_count, init: u8(0)}
+fn build_nr_scope_kind_table() [ast.syntax_kind_count]u8 {
+	mut tbl := [ast.syntax_kind_count]u8{}
 	locals_kinds := [
 		ast.SyntaxKind.source_file,
 		.module_declaration,
@@ -136,6 +136,109 @@ fn build_nr_scope_kind_table() []u8 {
 
 const nr_scope_flags_by_kind = build_nr_scope_kind_table()
 
+@[direct_array_access; noinline]
+fn resolve_atom_match_scope(r &NameResolver, sf &ast.SourceFileData, location mem.NodeId, last_location mem.NodeId, lk ast.SyntaxKind, name_atom mem.AtomId, meaning SymbolFlags, default_atom mem.AtomId, check_default bool) (mem.SymbolId, bool) {
+	match lk {
+		.source_file, .module_declaration {
+			is_sf := lk == .source_file
+			if is_sf && !r.bound.is_external_or_commonjs_module() {
+				return mem.nil_symbol_id, true
+			}
+			mod_sym := if is_sf { r.bound.symbol } else { r.bound.symbol_of(location) }
+			if mod_sym != mem.nil_symbol_id {
+				mod_exports := r.bound.symbols.get(mod_sym).exports
+				if mod_exports != nil_symbol_table_id {
+					if (meaning & sym_module_member) != 0 && name_atom != default_atom {
+						res := r.bound.symbol_tables.get(mod_exports, name_atom)
+						if res != mem.nil_symbol_id {
+							sym_flags := r.bound.symbols.get(res).flags
+							if (sym_flags & meaning & sym_module_member) != 0 {
+								if !(is_sf
+									&& r.bound.common_js_module_indicator != mem.nil_node_id
+									&& (sym_flags & sym_type) == 0) {
+									return res, true
+								}
+							}
+						}
+					}
+					if check_default && default_atom != mem.empty_atom_id {
+						def_sym := r.bound.symbol_tables.get(mod_exports, default_atom)
+						if def_sym != mem.nil_symbol_id
+							&& (r.bound.symbols.get(def_sym).flags & meaning) != 0
+							&& (is_sf
+								|| (sf.kind(fast_name_of(sf, location)) == .string_literal
+									&& fast_keyword_kind(sf, location) != .global_keyword)) {
+							local_sym := get_local_symbol_for_export_default(r.bound, def_sym)
+							if local_sym != mem.nil_symbol_id
+								&& r.bound.symbols.get(local_sym).name_atom == name_atom {
+								return def_sym, true
+							}
+						}
+					}
+				}
+			}
+			if is_sf {
+				return mem.nil_symbol_id, true
+			}
+		}
+		.enum_declaration {
+			if (meaning & sym_enum_member) != 0 {
+				esym := r.bound.symbol_of(location)
+				if esym != mem.nil_symbol_id {
+					res := r.lookup_in_table_atom(r.bound.symbols.get(esym).exports, name_atom,
+						meaning & sym_enum_member)
+					if res != mem.nil_symbol_id {
+						return res, true
+					}
+				}
+			}
+		}
+		.class_declaration, .class_expression, .interface_declaration {
+			if (meaning & sym_type) != 0 {
+				csym := r.bound.symbol_of(location)
+				if csym != mem.nil_symbol_id {
+					res := r.lookup_in_table_atom(r.bound.symbols.get(csym).members, name_atom,
+						meaning & sym_type)
+					if res != mem.nil_symbol_id && is_type_param_declared_in(r.bound, res, location) {
+						if last_location != mem.nil_node_id && is_static(sf, last_location) {
+							return mem.nil_symbol_id, true
+						}
+						return res, true
+					}
+				}
+			}
+			if lk == .class_expression && (meaning & sym_class) != 0 {
+				cname := fast_name_of(sf, location)
+				if cname != mem.nil_node_id && sf.kind(cname) == .identifier
+					&& fast_ident_atom(sf, cname) == name_atom {
+					return r.bound.symbol_of(location), true
+				}
+			}
+		}
+		.function_expression {
+			if (meaning & sym_function) != 0 {
+				fname := fast_name_of(sf, location)
+				if fname != mem.nil_node_id && sf.kind(fname) == .identifier
+					&& fast_ident_atom(sf, fname) == name_atom {
+					return r.bound.symbol_of(location), true
+				}
+			}
+		}
+		.infer_type {
+			if (meaning & sym_type_parameter) != 0 {
+				tp := fast_type_param_of(sf, location)
+				tp_name := fast_name_of(sf, tp)
+				if tp_name != mem.nil_node_id && sf.kind(tp_name) == .identifier
+					&& fast_ident_atom(sf, tp_name) == name_atom {
+					return r.bound.symbol_of(tp), true
+				}
+			}
+		}
+		else {}
+	}
+	return mem.nil_symbol_id, false
+}
+
 @[direct_array_access]
 pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.AtomId, meaning SymbolFlags) mem.SymbolId {
 	if _unlikely_(isnil(r.bound) || isnil(r.bound.sf) || location_in == mem.nil_node_id
@@ -154,7 +257,7 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 	for location != mem.nil_node_id {
 		lk := unsafe { ast.SyntaxKind(u16(words[location] & 0xffff)) }
 		kidx := int(lk)
-		kflags := if _likely_(kidx >= 0 && kidx < nr_scope_flags_by_kind.len) {
+		kflags := if _likely_(kidx >= 0 && kidx < ast.syntax_kind_count) {
 			nr_scope_flags_by_kind[kidx]
 		} else {
 			u8(0)
@@ -226,105 +329,13 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		}
 
 		if (kflags & nr_kind_has_match) != 0 {
-			match lk {
-				.source_file, .module_declaration {
-					is_sf := lk == .source_file
-					if is_sf && !r.bound.is_external_or_commonjs_module() {
-						break
-					}
-					mod_sym := if is_sf { r.bound.symbol } else { r.bound.symbol_of(location) }
-					if mod_sym != mem.nil_symbol_id {
-						mod_exports := r.bound.symbols.get(mod_sym).exports
-						if mod_exports != nil_symbol_table_id {
-							if (meaning & sym_module_member) != 0 && name_atom != default_atom {
-								res := r.bound.symbol_tables.get(mod_exports, name_atom)
-								if res != mem.nil_symbol_id {
-									sym_flags := r.bound.symbols.get(res).flags
-									if (sym_flags & meaning & sym_module_member) != 0 {
-										if !(is_sf
-											&& r.bound.common_js_module_indicator != mem.nil_node_id
-											&& (sym_flags & sym_type) == 0) {
-											return res
-										}
-									}
-								}
-							}
-							if check_default && default_atom != mem.empty_atom_id {
-								def_sym := r.bound.symbol_tables.get(mod_exports, default_atom)
-								if def_sym != mem.nil_symbol_id
-									&& (r.bound.symbols.get(def_sym).flags & meaning) != 0
-									&& (is_sf
-										|| (sf.kind(fast_name_of(sf, location)) == .string_literal
-											&& fast_keyword_kind(sf, location) != .global_keyword)) {
-									local_sym := get_local_symbol_for_export_default(r.bound,
-										def_sym)
-									if local_sym != mem.nil_symbol_id
-										&& r.bound.symbols.get(local_sym).name_atom == name_atom {
-										return def_sym
-									}
-								}
-							}
-						}
-					}
-					if is_sf {
-						break
-					}
+			m_res, stop := resolve_atom_match_scope(r, sf, location, last_location, lk,
+				name_atom, meaning, default_atom, check_default)
+			if stop {
+				if m_res != mem.nil_symbol_id {
+					return m_res
 				}
-				.enum_declaration {
-					if (meaning & sym_enum_member) != 0 {
-						esym := r.bound.symbol_of(location)
-						if esym != mem.nil_symbol_id {
-							res := r.lookup_in_table_atom(r.bound.symbols.get(esym).exports,
-								name_atom, meaning & sym_enum_member)
-							if res != mem.nil_symbol_id {
-								return res
-							}
-						}
-					}
-				}
-				.class_declaration, .class_expression, .interface_declaration {
-					if (meaning & sym_type) != 0 {
-						csym := r.bound.symbol_of(location)
-						if csym != mem.nil_symbol_id {
-							res := r.lookup_in_table_atom(r.bound.symbols.get(csym).members,
-								name_atom, meaning & sym_type)
-							if res != mem.nil_symbol_id
-								&& is_type_param_declared_in(r.bound, res, location) {
-								if last_location != mem.nil_node_id && is_static(sf, last_location) {
-									return mem.nil_symbol_id
-								}
-								return res
-							}
-						}
-					}
-					if lk == .class_expression && (meaning & sym_class) != 0 {
-						cname := fast_name_of(sf, location)
-						if cname != mem.nil_node_id && sf.kind(cname) == .identifier
-							&& fast_ident_atom(sf, cname) == name_atom {
-							return r.bound.symbol_of(location)
-						}
-					}
-				}
-				.function_expression {
-					if (meaning & sym_function) != 0 {
-						fname := fast_name_of(sf, location)
-						if fname != mem.nil_node_id && sf.kind(fname) == .identifier
-							&& fast_ident_atom(sf, fname) == name_atom {
-							return r.bound.symbol_of(location)
-						}
-					}
-				}
-				.infer_type {
-					if (meaning & sym_type_parameter) != 0 {
-						tp := fast_type_param_of(sf, location)
-						tp_name := fast_name_of(sf, tp)
-						if tp_name != mem.nil_node_id && sf.kind(tp_name) == .identifier
-							&& fast_ident_atom(sf, tp_name) == name_atom {
-							return r.bound.symbol_of(tp)
-						}
-					}
-				}
-				else {}
+				break
 			}
 		}
 

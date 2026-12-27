@@ -874,6 +874,15 @@ pub fn new_node_slab_pool(initial_words int) NodeSlabPool {
 	}
 }
 
+// init_node_slab_pool_into initializes an unmanaged C-heap NodeSlabPool directly into `p`.
+@[inline]
+pub fn init_node_slab_pool_into(mut p NodeSlabPool, initial_words int) {
+	cap := if initial_words < 64 { 64 } else { initial_words }
+	p.words = make_raw_node_words(cap)
+	p.count = 0
+	p.unmanaged = true
+}
+
 @[direct_array_access; noinline]
 fn (mut p NodeSlabPool) alloc_node_slow(kind u16, class u8, bits u8, flags u32, parent NodeId, pos i32, end i32, node_id u32, slot_count int) NodeId {
 	total := node_header_words + slot_count

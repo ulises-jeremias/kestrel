@@ -1356,29 +1356,22 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 	s.state.pos = i
 	len := i - start
 	if _likely_(len <= 16 && s.name_cache.short.len == mem.name_cache_short_slots) {
-		mut lo := u64(0)
+		mut lo := mem.load_u64_le(s.buf, start)
 		mut hi := u64(0)
-		if start + 16 <= s.buf.len {
-			lo = mem.load_u64_le(s.buf, start)
-			if len <= 8 {
-				lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
-			} else {
-				hi = mem.load_u64_le(s.buf, start + 8)
-				hi &= (~u64(0)) >> u64(((16 - len) << 3) & 63)
-			}
-		} else if len <= 8 && start + 8 <= s.buf.len {
-			lo = mem.load_u64_le(s.buf, start)
+		if len <= 8 {
 			lo &= (~u64(0)) >> u64(((8 - len) << 3) & 63)
 		} else {
-			lo, hi = mem.load_short_words_tail(s.buf, start, len)
+			hi = mem.load_u64_le(s.buf, start + 8)
+			hi &= (~u64(0)) >> u64(((16 - len) << 3) & 63)
 		}
 		h64 := if len <= 8 {
 			lo * u64(0x9e37_79b9_7f4a_7c15)
 		} else {
 			(lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)
 		}
-		if _likely_(s.name_cache.l0.len == mem.name_cache_l0_slots) {
-			l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+		has_l0 := s.name_cache.l0.len == mem.name_cache_l0_slots
+		l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
+		if _likely_(has_l0) {
 			s0 := unsafe { &s.name_cache.l0[l0_idx] }
 			if _likely_(s0.len == u8(len) && ((s0.lo ^ lo) | (s0.hi ^ hi)) == 0
 				&& s0.atom != mem.empty_atom_id) {
@@ -1395,11 +1388,13 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 			kind := unsafe { ast.SyntaxKind(slot.kind) }
 			s.state.token = kind
 			s.state.token_atom = slot.atom
-			if _likely_(s.name_cache.l0.len == mem.name_cache_l0_slots) {
-				l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
-				unsafe {
-					s.name_cache.l0[l0_idx] = *slot
-				}
+			if _likely_(has_l0) {
+				mut s0 := unsafe { &s.name_cache.l0[l0_idx] }
+				s0.lo = slot.lo
+				s0.hi = slot.hi
+				s0.atom = slot.atom
+				s0.kind = slot.kind
+				s0.len = slot.len
 			}
 			return kind
 		}
@@ -1407,25 +1402,31 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		alt := unsafe { &s.name_cache.short[idx ^ 1] }
 		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
 			&& alt.atom != mem.empty_atom_id {
-			kind := unsafe { ast.SyntaxKind(alt.kind) }
-			s.state.token = kind
-			s.state.token_atom = alt.atom
-			tmp := *slot
-			unsafe {
-				*slot = *alt
-				*alt = tmp
-			}
-			if _likely_(s.name_cache.l0.len == mem.name_cache_l0_slots) {
-				l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
-				unsafe {
-					s.name_cache.l0[l0_idx] = *slot
-				}
-			}
-			return kind
+			return s.hit_ascii_identifier_alt(idx, l0_idx, has_l0)
 		}
 		return s.finish_ascii_identifier_short_miss(start, len, lo, hi, idx)
 	}
 	return s.finish_ascii_identifier_long(start, len)
+}
+
+@[direct_array_access; noinline]
+fn (mut s Scanner) hit_ascii_identifier_alt(idx int, l0_idx int, has_l0 bool) ast.SyntaxKind {
+	mut slot := unsafe { &s.name_cache.short[idx] }
+	mut alt := unsafe { &s.name_cache.short[idx ^ 1] }
+	kind := unsafe { ast.SyntaxKind(alt.kind) }
+	s.state.token = kind
+	s.state.token_atom = alt.atom
+	tmp := *slot
+	unsafe {
+		*slot = *alt
+		*alt = tmp
+	}
+	if has_l0 {
+		unsafe {
+			s.name_cache.l0[l0_idx] = *slot
+		}
+	}
+	return kind
 }
 
 @[direct_array_access; noinline]
