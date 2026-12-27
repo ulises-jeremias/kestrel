@@ -158,6 +158,16 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 		return false
 	}
 	place_ptr := f.place_ptr_slot(slot_idx)
+	for _ in 0 .. 32 {
+		now := stdatomic.load_u64(place_ptr)
+		if (now & facts_fact_mask) != fact {
+			return !f.is_private(fact)
+				&& stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me)
+		}
+		if !isnil(cancel) && cancel.is_cancelled() {
+			return false
+		}
+	}
 	shard := unsafe { &f.shards[slot_idx & u64(facts_shards - 1)] }
 	ww_ptr := unsafe { &f.worker_wait[0] + w }
 	start_ms := time.ticks()
@@ -298,16 +308,16 @@ pub mut:
 
 pub struct UnionCallRing {
 pub mut:
+	bf_has_mod_bits       [bf_has_mod_words]u64
+	cur_bf_atom_bloom     [8]u64
+	cur_bf_atom_bloom_ptr voidptr
+	cur_bf_atom_bloom_ok  bool
 	slots                 [union_ring_slots]UnionCallSlot
 	tp_mask_slots         [tp_mask_cache_slots]TpMaskSlot
 	sig_tp_mask_slots     [sig_tp_mask_cache_slots]TpMaskSlot
 	anon_obj_slots        [anon_obj_cache_slots]AnonObjSlot
 	promoted_inst_bits    [promoted_inst_words]u64
 	promoted_sig_bits     [promoted_sig_words]u64
-	bf_has_mod_bits       [bf_has_mod_words]u64
-	cur_bf_atom_bloom     [8]u64
-	cur_bf_atom_bloom_ptr voidptr
-	cur_bf_atom_bloom_ok  bool
 }
 
 // ============================================================================
@@ -1155,7 +1165,7 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
 		32768
 	} else if size_hint > 0 && size_hint <= 600_000 {
-		131072
+		65536
 	} else {
 		262144
 	}
