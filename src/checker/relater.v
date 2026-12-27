@@ -150,6 +150,11 @@ fn (mut rc RelationCache) shared_set_noinline(k u64, res Ternary) {
 	rc.shared_map.insert_or_get(k, u32(res))
 }
 
+@[noinline]
+fn (mut rc RelationCache) local_set_noinline(k u64, res Ternary) {
+	rc.local_map.set(k, u8(res))
+}
+
 @[inline]
 pub fn (mut rc RelationCache) set_l1_only(source mem.TypeId, target mem.TypeId, res Ternary) {
 	if res == .unknown {
@@ -175,7 +180,7 @@ pub fn (mut rc RelationCache) set_l1_only(source mem.TypeId, target mem.TypeId, 
 		}
 		return
 	}
-	rc.local_map.set(k, u8(res))
+	rc.local_set_noinline(k, res)
 }
 
 @[inline]
@@ -209,7 +214,7 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 		}
 		return
 	}
-	rc.local_map.set(k, u8(res))
+	rc.local_set_noinline(k, res)
 }
 
 @[inline]
@@ -326,13 +331,18 @@ fn (mut s RelationState) pop_override() {
 	}
 }
 
+@[noinline]
+fn (s &RelationState) has_maybe_key_set_slow(k u64) bool {
+	return s.maybe_set.contains(k)
+}
+
 @[direct_array_access; inline]
 fn (s &RelationState) has_maybe_key(k u64) bool {
 	if s.maybe_keys.len == 0 {
 		return false
 	}
-	if s.maybe_set.count() > 0 {
-		return s.maybe_set.contains(k)
+	if _unlikely_(s.maybe_set.count() > 0) {
+		return s.has_maybe_key_set_slow(k)
 	}
 	for i in 0 .. s.maybe_keys.len {
 		if s.maybe_keys[i] == k {
@@ -638,9 +648,25 @@ fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId,
 	return c.is_deeply_nested_with_identity(identity, stack, mut identities)
 }
 
+@[noinline]
+fn ensure_and_zero_identities_slow(mut identities []u64, n int) {
+	old_len := identities.len
+	if n > identities.cap {
+		unsafe { identities.ensure_cap(n) }
+	}
+	unsafe {
+		id_ptr := &u64(identities.data)
+		for j in old_len .. n {
+			id_ptr[j] = 0
+		}
+		identities.len = n
+	}
+}
+
 @[direct_array_access; noinline]
 fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId, mut identities []u64) bool {
 	n := stack.len
+	mut pre_sid0 := u64(0)
 	if n == 5 {
 		s := unsafe { &mem.TypeId(stack.data) }
 		if unsafe {
@@ -662,19 +688,22 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 			if !m0 {
 				return false
 			}
+			pre_sid0 = sid0
 		}
 	}
 	if identities.len < n {
-		old_len := identities.len
-		if n > identities.cap {
-			unsafe { identities.ensure_cap(n) }
-		}
-		unsafe {
-			id_ptr := &u64(identities.data)
-			for j in old_len .. n {
-				id_ptr[j] = 0
+		if n == identities.len + 1 && n <= identities.cap {
+			unsafe {
+				(&u64(identities.data))[identities.len] = 0
+				identities.len = n
 			}
-			identities.len = n
+		} else {
+			ensure_and_zero_identities_slow(mut identities, n)
+			if pre_sid0 != 0 {
+				unsafe {
+					(&u64(identities.data))[0] = pre_sid0
+				}
+			}
 		}
 	}
 	mut count := 0
@@ -1151,6 +1180,11 @@ fn (mut c Checker) relate_target_never_slow(source mem.TypeId, target mem.TypeId
 	return .false_
 }
 
+@[noinline]
+fn (c &Checker) get_rel_with_override_slow(cache_idx int, source mem.TypeId, target mem.TypeId) Ternary {
+	return c.relations[cache_idx].get(source, target)
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	has_ov := state.override_count > 0
@@ -1161,7 +1195,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	cache_idx := int(state.kind)
 	if _unlikely_(!has_ov && state.override_count > 0)
 		&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
-		cached := c.relations[cache_idx].get(source, target)
+		cached := c.get_rel_with_override_slow(cache_idx, source, target)
 		if cached == .true_
 			|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
 			return cached
@@ -1308,11 +1342,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			not_resolving := c.resolving_members.count() == 0
 				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
-				if can_share_relation(if state.depth == 0 { 0 } else { 1 }, sd, td) {
-					c.relations[cache_idx].set(source, target, .false_)
-				} else {
-					c.relations[cache_idx].set_l1_only(source, target, .false_)
-				}
+				c.relations[cache_idx].set_l1_only(source, target, .false_)
 				c.rel_write_count++
 			}
 		}
