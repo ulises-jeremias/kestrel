@@ -1543,9 +1543,10 @@ fn pod_at[T](v UnalignedBytesView, i int) T {
 @[direct_array_access]
 fn populate_unmanaged_node_pairs_slice(pairs UnalignedBytesView, off int, cnt int) binder.UnmanagedMapU32 {
 	mut m := binder.new_unmanaged_map_u32(cnt)
-	for i := off; i < off + cnt; i++ {
-		p := pod_at[SnapshotPair](pairs, i)
-		m.set(p.key, p.val)
+	end := off + cnt
+	for i := off; i < end; i++ {
+		base := i * 2
+		m.set(pairs.u32_at(base), pairs.u32_at(base + 1))
 	}
 	return m
 }
@@ -1553,9 +1554,10 @@ fn populate_unmanaged_node_pairs_slice(pairs UnalignedBytesView, off int, cnt in
 @[direct_array_access]
 fn populate_flat_node_pairs_slice(pairs UnalignedBytesView, off int, cnt int) mem.FlatMapU32 {
 	mut m := mem.new_flat_map_u32(cnt)
-	for i in off .. off + cnt {
-		p := pod_at[SnapshotPair](pairs, i)
-		m.set(p.key, p.val)
+	end := off + cnt
+	for i in off .. end {
+		base := i * 2
+		m.set(pairs.u32_at(base), pairs.u32_at(base + 1))
 	}
 	return m
 }
@@ -1751,9 +1753,9 @@ fn make_unmanaged_array_raw[T](cap int, init_len int) []T {
 fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable, snap_preseeded u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId, fast_preseed bool, snap_syms UnalignedBytesView, flat_decls UnalignedBytesView, sym_tables &binder.SymbolTablePool, pair_counts &[11]u32, pairs_flat UnalignedBytesView, snap_flows UnalignedBytesView, flat_ants UnalignedBytesView, flat_reds UnalignedBytesView, bind_diagnostics []diag.Diagnostic, bf_symbol mem.SymbolId, bf_locals binder.SymbolTableId, bf_global_exports binder.SymbolTableId, ambient_modules []binder.AmbientModuleInfo, pattern_ambient_modules []binder.PatternAmbientModule, bf_module_augmentations []mem.NodeId, module_export_symbols []mem.SymbolId, js_doc_throws []binder.JSDocThrowsInfo, bf_ext_mod_indicator mem.NodeId, bf_cjs_mod_indicator mem.NodeId, has_expando_assignments bool, assignments []binder.AssignmentInfo, private_name_classes []mem.NodeId, symbol_count u32, flow_count u32, unreachable_flow mem.FlowId, skip_flows bool) &binder.BoundFile {
 	mut multi_total := 0
 	for i in 0 .. snap_syms.len {
-		sym := pod_at[SnapSymbolData](snap_syms, i)
-		if sym.decl_len > 1 {
-			multi_total += int(sym.decl_len)
+		dl := snap_syms.u32_at(i * 10 + 5)
+		if dl > 1 {
+			multi_total += int(dl)
 		}
 	}
 	has_unmanaged_da := multi_total > 0 && flat_decls.len > 0
@@ -1767,30 +1769,38 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 	da_ptr := unsafe { &mem.NodeId(decl_arena.data) }
 	mut da_cursor := u32(0)
 	for i in 0 .. snap_syms.len {
-		sym := pod_at[SnapSymbolData](snap_syms, i)
+		base := i * 10
+		s_flags := snap_syms.u32_at(base)
+		s_check := snap_syms.u32_at(base + 1)
+		s_atom := snap_syms.u32_at(base + 2)
+		s_vdecl := snap_syms.u32_at(base + 3)
+		s_doff := snap_syms.u32_at(base + 4)
+		d_len := snap_syms.u32_at(base + 5)
+		s_members := snap_syms.u32_at(base + 6)
+		s_exports := snap_syms.u32_at(base + 7)
+		s_parent := snap_syms.u32_at(base + 8)
+		s_exp_sym := snap_syms.u32_at(base + 9)
 		mapped_atom := if fast_preseed {
-			sid := sym.name_atom
-			if sid > snap_preseeded {
-				d_idx := sid - snap_preseeded - 1
+			if s_atom > snap_preseeded {
+				d_idx := s_atom - snap_preseeded - 1
 				if d_idx < u32(dyn_remap.len) {
 					dyn_remap[d_idx]
 				} else {
 					mem.empty_atom_id
 				}
 			} else {
-				mem.AtomId(sid)
+				mem.AtomId(s_atom)
 			}
 		} else {
-			remap_snap_atom(sym.name_atom, snap_preseeded, dyn_remap, pre_remap, false)
+			remap_snap_atom(s_atom, snap_preseeded, dyn_remap, pre_remap, false)
 		}
 		mut d_start := u32(0)
-		d_len := sym.decl_len
-		if d_len == 1 && int(sym.decl_off) < flat_decls.len {
-			d_start = flat_decls.u32_at(int(sym.decl_off))
+		if d_len == 1 && int(s_doff) < flat_decls.len {
+			d_start = flat_decls.u32_at(int(s_doff))
 		} else if d_len > 1 && has_unmanaged_da {
 			d_start = da_cursor
 			if d_len <= 4 {
-				src_off := int(sym.decl_off)
+				src_off := int(s_doff)
 				for dk in 0 .. int(d_len) {
 					unsafe {
 						da_ptr[da_cursor + u32(dk)] = mem.NodeId(flat_decls.u32_at(src_off + dk))
@@ -1798,23 +1808,23 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 				}
 			} else {
 				unsafe {
-					C.memcpy(da_ptr + da_cursor, flat_decls.ptr + int(sym.decl_off) * 4,
+					C.memcpy(da_ptr + da_cursor, flat_decls.ptr + int(s_doff) * 4,
 						uint(d_len) * sizeof(mem.NodeId))
 				}
 			}
 			da_cursor += d_len
 		}
 		syms[i] = binder.SymbolData{
-			flags:         sym.flags
-			check_flags:   sym.check_flags
+			flags:         binder.SymbolFlags(s_flags)
+			check_flags:   binder.CheckFlags(s_check)
 			name_atom:     mapped_atom
-			value_decl:    sym.value_declaration
+			value_decl:    mem.NodeId(s_vdecl)
 			decl_start:    d_start
 			decl_len:      d_len
-			members:       sym.members
-			exports:       sym.exports
-			parent:        sym.parent
-			export_symbol: sym.export_symbol
+			members:       binder.SymbolTableId(s_members)
+			exports:       binder.SymbolTableId(s_exports)
+			parent:        mem.SymbolId(s_parent)
+			export_symbol: mem.SymbolId(s_exp_sym)
 		}
 	}
 

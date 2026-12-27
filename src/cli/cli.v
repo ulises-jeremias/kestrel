@@ -69,10 +69,9 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	mut is_lsp := false
 	mut is_api := false
 	for a in raw_args {
-		lower := a.to_lower()
-		if lower == '--lsp' {
+		if a == '--lsp' || (a.len == 5 && a.to_lower() == '--lsp') {
 			is_lsp = true
-		} else if lower == '--api' {
+		} else if a == '--api' || (a.len == 5 && a.to_lower() == '--api') {
 			is_api = true
 		}
 	}
@@ -135,6 +134,15 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		return int(diag.ExitStatus.diagnostics_outputs_skipped)
 	}
 
+	mut sharded_fs := program.new_sharded_dir_cache(fsys)
+	cached_fs := fs.VFS(sharded_fs)
+	mut sharded_fs_owned := true
+	defer {
+		if sharded_fs_owned && !io.exit_fast {
+			sharded_fs.free()
+		}
+	}
+
 	// 4. Resolve config file (tsconfig.json) or positional files
 	mut config_file_name := ''
 	if opts.project != '' {
@@ -144,23 +152,23 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 			return int(diag.ExitStatus.diagnostics_outputs_skipped)
 		}
 		proj_path := fs.normalize_path(fs.get_normalized_absolute_path(opts.project, cur_dir))
-		if fsys.directory_exists(proj_path) {
+		if cached_fs.directory_exists(proj_path) {
 			config_file_name = fs.combine_paths(proj_path, 'tsconfig.json')
-			if fsys.directory_exists(config_file_name) || !fsys.file_exists(config_file_name) {
+			if cached_fs.directory_exists(config_file_name) || !cached_fs.file_exists(config_file_name) {
 				d := diag.new_diagnostic_by_code(0, '', 0, 0, 5081, config_file_name)
 				print_diagnostics([d], unsafe { nil }, cur_dir, fsys, pretty, io)
 				return int(diag.ExitStatus.diagnostics_outputs_skipped)
 			}
 		} else {
 			config_file_name = proj_path
-			if !fsys.file_exists(config_file_name) {
+			if !cached_fs.file_exists(config_file_name) {
 				d := diag.new_diagnostic_by_code(0, '', 0, 0, 5058, proj_path)
 				print_diagnostics([d], unsafe { nil }, cur_dir, fsys, pretty, io)
 				return int(diag.ExitStatus.diagnostics_outputs_skipped)
 			}
 		}
 	} else if !opts.ignore_config.is_true() || parsed_cli.file_names.len == 0 {
-		found_cfg := find_config_file(cur_dir, fsys, 'tsconfig.json')
+		found_cfg := find_config_file(cur_dir, cached_fs, 'tsconfig.json')
 		if parsed_cli.file_names.len > 0 {
 			if found_cfg != '' {
 				d := diag.new_diagnostic_by_code(0, '', 0, 0, 5112)
@@ -186,9 +194,6 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	mut root_files := []string{}
 	mut config_errors := []diag.Diagnostic{}
 	mut parsed_cfg := tsmod.ParsedCommandLine{}
-
-	mut sharded_fs := program.new_sharded_dir_cache(fsys)
-	cached_fs := fs.VFS(sharded_fs)
 
 	if config_file_name != '' {
 		t_cfg0 := time.sys_mono_now()
@@ -279,6 +284,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 		project_references:              parsed_cfg.project_references
 		release_non_pretty_no_emit_text: !effective_opts.pretty.is_true()
 			&& effective_opts.no_emit.is_true()
+		release_no_emit_text_for_cli:    effective_opts.no_emit.is_true() && fsys is fs.OsFS
 	})
 	t_lc0 := time.sys_mono_now()
 	if !effective_opts.list_files_only.is_true() {
@@ -357,6 +363,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	if !io.exit_fast {
 		prog.free()
 		sharded_fs.free()
+		sharded_fs_owned = false
 	}
 	return int(status)
 }

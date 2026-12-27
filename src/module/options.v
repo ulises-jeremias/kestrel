@@ -2318,7 +2318,7 @@ fn build_compiler_options_declarations(common []OptionDeclaration) []OptionDecla
 }
 
 pub fn build_options_declarations() []OptionDeclaration {
-	return get_option_tables().build_decls.clone()
+	return ensure_build_option_tables().build_decls.clone()
 }
 
 pub fn options_for_build() []OptionDeclaration {
@@ -2477,20 +2477,22 @@ struct OptionTablesCache {
 	common_decls          []OptionDeclaration
 	compiler_decls        []OptionDeclaration
 	build_only_decls      []OptionDeclaration
-	build_decls           []OptionDeclaration
 	watch_decls           []OptionDeclaration
 	ta_decls              []OptionDeclaration
 	compiler_map          OptionNameMap
-	build_map             OptionNameMap
 	options_for_build_map OptionNameMap
 	watch_map             OptionNameMap
-	ta_map                OptionNameMap
 }
 
 struct OptionTablesHolder {
 mut:
-	state u32
-	cache &OptionTablesCache = unsafe { nil }
+	state       u32
+	cache       &OptionTablesCache = unsafe { nil }
+	build_state u32
+	build_decls []OptionDeclaration
+	build_map   &OptionNameMap = unsafe { nil }
+	ta_state    u32
+	ta_map      &OptionNameMap = unsafe { nil }
 }
 
 const g_option_tables = &OptionTablesHolder{}
@@ -2500,8 +2502,6 @@ fn init_option_tables() OptionTablesCache {
 	common := build_common_options_with_build()
 	compiler := build_compiler_options_declarations(common)
 	build_only := build_options_for_build()
-	mut build_all := common.clone()
-	build_all << build_only
 	watch := build_watch_options_declarations()
 	ta := build_type_acquisition_declarations()
 
@@ -2509,14 +2509,11 @@ fn init_option_tables() OptionTablesCache {
 		common_decls:          common
 		compiler_decls:        compiler
 		build_only_decls:      build_only
-		build_decls:           build_all
 		watch_decls:           watch
 		ta_decls:              ta
 		compiler_map:          new_option_name_map(compiler)
-		build_map:             new_option_name_map(build_all)
 		options_for_build_map: new_option_name_map(build_only)
 		watch_map:             new_option_name_map(watch)
-		ta_map:                new_option_name_map(ta)
 	}
 }
 
@@ -2559,7 +2556,48 @@ fn get_watch_option_name_map() &OptionNameMap {
 }
 
 fn get_ta_option_name_map() &OptionNameMap {
-	return &get_option_tables().ta_map
+	mut h := unsafe { g_option_tables }
+	for {
+		st := stdatomic.load_u32(&h.ta_state)
+		if st == 2 {
+			return h.ta_map
+		}
+		if st == 0 && stdatomic.compare_and_swap_u32(&h.ta_state, 0, 1) {
+			tables := get_option_tables()
+			mut m := unsafe { &OptionNameMap(malloc(int(sizeof(OptionNameMap)))) }
+			unsafe {
+				*m = new_option_name_map(tables.ta_decls)
+			}
+			h.ta_map = m
+			stdatomic.store_u32(&h.ta_state, 2)
+			return m
+		}
+	}
+	return h.ta_map
+}
+
+fn ensure_build_option_tables() &OptionTablesHolder {
+	mut h := unsafe { g_option_tables }
+	for {
+		st := stdatomic.load_u32(&h.build_state)
+		if st == 2 {
+			return h
+		}
+		if st == 0 && stdatomic.compare_and_swap_u32(&h.build_state, 0, 1) {
+			tables := get_option_tables()
+			mut build_all := tables.common_decls.clone()
+			build_all << tables.build_only_decls
+			mut m := unsafe { &OptionNameMap(malloc(int(sizeof(OptionNameMap)))) }
+			unsafe {
+				*m = new_option_name_map(build_all)
+			}
+			h.build_decls = build_all
+			h.build_map = m
+			stdatomic.store_u32(&h.build_state, 2)
+			return h
+		}
+	}
+	return h
 }
 
 // ============================================================================
@@ -3651,8 +3689,9 @@ pub fn parse_command_line(args []string, host fs.VFS, current_dir string) Parsed
 
 pub fn parse_build_command_line(args []string, host fs.VFS, current_dir string) ParsedBuildCommandLine {
 	tables := get_option_tables()
+	build_holder := ensure_build_option_tables()
 	mut state := CliParseState{
-		compiler_map:  tables.build_map
+		compiler_map:  unsafe { *build_holder.build_map }
 		watch_map:     tables.watch_map
 		build_map:     tables.compiler_map
 		is_build_mode: true

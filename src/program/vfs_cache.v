@@ -1258,7 +1258,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 @[noinline]
 fn (self &ShardedDirCache) is_parent_known_absent(parent string) bool {
 	mut cur := parent
-	for _ in 0 .. 2 {
+	for _ in 0 .. 4 {
 		anc_len, anc_can, anc_h, cur_full_h := split_parent_and_hash(cur)
 		if !anc_can {
 			return false
@@ -1346,7 +1346,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 					apply_getdents64_chunk(parent, &u8(overflow.data), overflow.len, mut
 						self.shards[si])
 				}
-				self.shards[si].dirs_scanned.set(parent, 1)
+				self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 1)
 				prev = self.shards[si].kind_.get_with_hash(norm, full_h)
 				if prev == 0 {
 					self.shards[si].mu.unlock()
@@ -1364,7 +1364,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 					return true, false
 				}
 			} else if scan_status == 2 {
-				self.shards[si].dirs_scanned.set(parent, 2)
+				self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 2)
 				self.shards[si].mu.unlock()
 				self.shards[si].scan_mu.unlock()
 				if owns_head && !isnil(head_ptr) {
@@ -1407,7 +1407,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 	}
 	if prev == vfs_kind_symlink {
 		stored := self.probe_os_kind_symlink_target(norm)
-		self.shards[si].kind_.set(norm, stored)
+		self.shards[si].kind_.set_with_hash(norm, full_h, stored)
 		self.shards[si].mu.unlock()
 		self.shards[si].scan_mu.unlock()
 		return true, vfs_kind_matches(stored, want_dir)
@@ -1515,11 +1515,21 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	}
 	self.shards[si].mu.runlock()
 
-	if can_dir_scan && prev == 0 && !(want_dir && is_node_modules_probe(norm))
-		&& !(!want_dir && is_package_json_probe(norm)) {
-		handled, res := self.scan_and_lookup_kind(parent, norm, si, parent_h, full_h, want_dir)
-		if handled {
-			return res
+	if can_dir_scan && prev == 0 {
+		if !(want_dir && is_node_modules_probe(norm)) && !(!want_dir && is_package_json_probe(norm)) {
+			handled, res := self.scan_and_lookup_kind(parent, norm, si, parent_h, full_h,
+				want_dir)
+			if handled {
+				return res
+			}
+		} else if self.is_parent_known_absent(parent) {
+			self.shards[si].mu.lock()
+			if self.shards[si].kind_.get_with_hash(norm, full_h) == 0
+				&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
+				self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 2)
+			}
+			self.shards[si].mu.unlock()
+			return false
 		}
 	}
 
@@ -1548,7 +1558,7 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 		}
 	}
 	self.shards[si].mu.lock()
-	self.shards[si].kind_.set(norm, kind)
+	self.shards[si].kind_.set_with_hash(norm, full_h, kind)
 	self.shards[si].mu.unlock()
 	return res
 }
@@ -1970,7 +1980,13 @@ fn append_getdents64_accessible_chunk(mut res fs.AccessibleEntries, dir string, 
 			continue
 		}
 		unsafe {
-			vmemcpy(sptr, bptr, nlen)
+			if nlen <= 24 {
+				for ni in 0 .. nlen {
+					sptr[ni] = bptr[ni]
+				}
+			} else {
+				vmemcpy(sptr, bptr, nlen)
+			}
 			sptr[nlen] = 0
 		}
 		name := unsafe { tos(sptr, nlen) }
@@ -2067,36 +2083,19 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	}
 	norm := trim_trailing_sep_fast(path)
 	mut known_dir := false
+	mut parent_len := 0
+	mut can_dir := false
+	mut parent_h := u64(0)
+	mut norm_h := u64(0)
 	$if linux && !freestanding && !syscalls {
 		if c.is_os_fs && norm != '' {
-			parent_len, can_dir, parent_h, full_h := split_parent_and_hash(norm)
-			if can_dir {
-				parent := unsafe {
-					string{
-						str:    norm.str
-						len:    parent_len
-						is_lit: 1
-					}
-				}
-				psi := int(u32(parent_h) & vfs_shard_mask)
-				c.shards[psi].mu.rlock()
-				pkind := c.shards[psi].kind_.get_with_hash(norm, full_h)
-				pds := if pkind == 0 {
-					c.shards[psi].dirs_scanned.get_with_hash(parent, parent_h)
-				} else {
-					u8(0)
-				}
-				c.shards[psi].mu.runlock()
-				if vfs_kind_is_dir(pkind) {
-					known_dir = true
-				} else if pkind == vfs_kind_missing || vfs_kind_is_file(pkind)
-					|| (pkind == 0 && (pds == 1 || pds == 2)) {
-					return fs.AccessibleEntries{}
-				}
-			}
+			parent_len, can_dir, parent_h, norm_h = split_parent_and_hash(norm)
+		} else {
+			norm_h = hash_bytes_64(norm.str, norm.len)
 		}
+	} $else {
+		norm_h = hash_bytes_64(norm.str, norm.len)
 	}
-	norm_h := hash_bytes_64(norm.str, norm.len)
 	si := int(u32(norm_h) & vfs_shard_mask)
 	c.shards[si].mu.rlock()
 	if c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 2 {
@@ -2110,6 +2109,33 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 		}
 	}
 	c.shards[si].mu.runlock()
+
+	$if linux && !freestanding && !syscalls {
+		if can_dir {
+			parent := unsafe {
+				string{
+					str:    norm.str
+					len:    parent_len
+					is_lit: 1
+				}
+			}
+			psi := int(u32(parent_h) & vfs_shard_mask)
+			c.shards[psi].mu.rlock()
+			pkind := c.shards[psi].kind_.get_with_hash(norm, norm_h)
+			pds := if pkind == 0 {
+				c.shards[psi].dirs_scanned.get_with_hash(parent, parent_h)
+			} else {
+				u8(0)
+			}
+			c.shards[psi].mu.runlock()
+			if vfs_kind_is_dir(pkind) {
+				known_dir = true
+			} else if pkind == vfs_kind_missing || vfs_kind_is_file(pkind)
+				|| (pkind == 0 && (pds == 1 || pds == 2)) {
+				return fs.AccessibleEntries{}
+			}
+		}
+	}
 
 	c.shards[si].scan_mu.lock()
 	c.shards[si].mu.rlock()
@@ -2174,7 +2200,7 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 						prefix_i, sn_name.str, sn_name.len, vfs_kind_symlink)
 				}
 			}
-			c.shards[si].dirs_scanned.set(norm, 1)
+			c.shards[si].dirs_scanned.set_with_hash(norm, norm_h, 1)
 		}
 	}
 	c.shards[si].mu.unlock()
