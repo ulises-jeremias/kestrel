@@ -11,10 +11,10 @@ const released_text_fs = fs.OsFS{
 	case_sensitive: true
 }
 
-const err_cache_shards = 8
-const err_cache_slots_per_shard = 8
-const err_cache_max_file_bytes = 2 * 1024 * 1024
-const err_cache_shard_max_bytes = 2 * 1024 * 1024
+const err_cache_shards = 16
+const err_cache_slots_per_shard = 64
+const err_cache_max_file_bytes = 1024 * 1024
+const err_cache_shard_max_bytes = 1024 * 1024
 
 struct ErrorFileEntry {
 mut:
@@ -30,12 +30,12 @@ mut:
 	mu          sync.Mutex
 	clock       u64
 	total_bytes int
-	slots       [8]ErrorFileEntry
+	slots       [64]ErrorFileEntry
 }
 
 struct ErrorFileCache {
 mut:
-	shards [8]ErrorFileShard
+	shards [16]ErrorFileShard
 }
 
 const g_err_file_cache = &ErrorFileCache{}
@@ -296,6 +296,7 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 						if C.errno == C.EINTR {
 							continue
 						}
+						total = -1
 						break
 					}
 					if nr == 0 {
@@ -409,12 +410,20 @@ fn (mut c ErrorTextCache) window_at(sf &ast.SourceFileData, pos int, min_len int
 				|| c.win_start + c.win_len >= int(sf.text_len_cached)) {
 			return unsafe { tos(c.win_buf, c.win_len) }, c.win_start
 		}
-		ok, got := c.read_window(sf.file_name, int(sf.text_len_cached), eff_pos, min_len)
+		win_start := if int(sf.text_len_cached) <= 4096 {
+			0
+		} else if min_len <= 3072 {
+			if eff_pos > 1024 { eff_pos - 1024 } else { 0 }
+		} else {
+			eff_pos
+		}
+		req_len := eff_pos - win_start + min_len
+		ok, got := c.read_window(sf.file_name, int(sf.text_len_cached), win_start, req_len)
 		if ok {
 			c.file_id = sf.file_id
-			c.win_start = eff_pos
+			c.win_start = win_start
 			c.win_len = got
-			return unsafe { tos(c.win_buf, got) }, eff_pos
+			return unsafe { tos(c.win_buf, got) }, win_start
 		}
 	}
 	return c.text_for(sf), 0
@@ -455,6 +464,76 @@ fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTex
 }
 
 @[inline]
+fn read_full_file_and_cache(file_name string, exp_len int) ?string {
+	$if linux && !freestanding && !syscalls {
+		if exp_len > 0 && exp_len <= err_cache_max_file_bytes && file_name.len > 0 {
+			mut gcache := unsafe { g_err_file_cache }
+			if cached_txt := gcache.copy_cached_full_text(file_name, exp_len) {
+				return cached_txt
+			}
+			fd := int(unsafe {
+				C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
+					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
+			})
+			if fd >= 0 {
+				mut st := C.stat{}
+				if unsafe { C.fstat(fd, &st) } != 0 || u64(st.st_size) != u64(exp_len) {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+					}
+				} else {
+					fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
+					if !isnil(fbuf) {
+						mut total := 0
+						for total < exp_len {
+							nr := int(unsafe {
+								C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
+									voidptr(i64(exp_len - total)))
+							})
+							if nr < 0 {
+								if C.errno == C.EINTR {
+									continue
+								}
+								total = -1
+								break
+							}
+							if nr == 0 {
+								break
+							}
+							total += nr
+						}
+						unsafe {
+							C.syscall(C.SYS_close, voidptr(i64(fd)))
+						}
+						if total == exp_len {
+							unsafe {
+								fbuf[exp_len] = 0
+							}
+							out := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
+							if !isnil(out) {
+								unsafe {
+									C.memcpy(out, fbuf, exp_len + 1)
+								}
+								gcache.insert_file(file_name, fbuf, exp_len)
+								return unsafe { tos(out, exp_len) }
+							}
+						}
+						unsafe {
+							mem.free_noscan(fbuf)
+						}
+					} else {
+						unsafe {
+							C.syscall(C.SYS_close, voidptr(i64(fd)))
+						}
+					}
+				}
+			}
+		}
+	}
+	return released_text_fs.read_file(file_name)
+}
+
+@[inline]
 fn (mut c ErrorTextCache) text_for(sf &ast.SourceFileData) string {
 	if sf.text.len > 0 {
 		return sf.text
@@ -463,23 +542,7 @@ fn (mut c ErrorTextCache) text_for(sf &ast.SourceFileData) string {
 		return c.text
 	}
 	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
-		$if linux && !freestanding && !syscalls {
-			exp_len := int(sf.text_len_cached)
-			if exp_len <= err_cache_max_file_bytes {
-				mut gcache := unsafe { g_err_file_cache }
-				if cached_txt := gcache.copy_cached_full_text(sf.file_name, exp_len) {
-					if c.text.len > 0 {
-						unsafe {
-							c.text.free()
-						}
-					}
-					c.file_id = sf.file_id
-					c.text = cached_txt
-					return c.text
-				}
-			}
-		}
-		if txt := released_text_fs.read_file(sf.file_name) {
+		if txt := read_full_file_and_cache(sf.file_name, int(sf.text_len_cached)) {
 			if c.text.len > 0 {
 				unsafe {
 					c.text.free()
@@ -502,7 +565,7 @@ fn (mut h ReleasedTextHolder) text_for(sf &ast.SourceFileData) string {
 		return h.buf
 	}
 	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
-		if txt := released_text_fs.read_file(sf.file_name) {
+		if txt := read_full_file_and_cache(sf.file_name, int(sf.text_len_cached)) {
 			h.buf = txt
 			return h.buf
 		}
@@ -602,6 +665,60 @@ pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.Tex
 	tr := get_error_range_for_node_cached(sf, node, mut cache)
 	cache.free()
 	return tr
+}
+
+@[inline]
+fn node_exact_start_token_len(sf &ast.SourceFileData, n mem.NodeId) int {
+	k := sf.kind(n)
+	if k == .identifier || k == .private_identifier {
+		return sf.tree.identifier_text(n).len
+	}
+	if k == .string_literal || k == .no_substitution_template_literal {
+		return sf.tree.literal_text(n).len + 2
+	}
+	return match k {
+		.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
+		.false_keyword, .super_keyword, .never_keyword { 5 }
+		.any_keyword { 3 }
+		.string_keyword, .number_keyword, .object_keyword, .symbol_keyword, .big_int_keyword { 6 }
+		.boolean_keyword, .unknown_keyword { 7 }
+		.undefined_keyword { 9 }
+		else { 0 }
+	}
+}
+
+@[inline]
+fn node_has_exact_zero_leading_trivia(sf &ast.SourceFileData, start_node mem.NodeId, pos int) bool {
+	mut cur := start_node
+	for _ in 0 .. 8 {
+		if cur == mem.nil_node_id || sf.tree.node_is_missing(cur) || int(sf.pos(cur)) != pos {
+			return false
+		}
+		tok_len := node_exact_start_token_len(sf, cur)
+		if tok_len > 0 {
+			return int(sf.end(cur)) - pos == tok_len
+		}
+		cur = match sf.kind(cur) {
+			.property_access_expression, .element_access_expression, .call_expression,
+			.tagged_template_expression, .postfix_unary_expression, .as_expression,
+			.satisfies_expression, .non_null_expression, .expression_statement {
+				fast_expr_of(sf, cur)
+			}
+			.binary_expression, .qualified_name {
+				fast_left_of(sf, cur)
+			}
+			.type_reference {
+				fast_type_name_of(sf, cur)
+			}
+			.conditional_expression {
+				sf.tree.get_node_field_row(cur, &ast.slot_condition)
+			}
+			else {
+				mem.nil_node_id
+			}
+		}
+	}
+	return false
 }
 
 pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, mut cache ErrorTextCache) ast.TextRange {
@@ -726,6 +843,8 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 		} else if (ek == .string_literal || ek == .no_substitution_template_literal)
 			&& end - pos == sf.tree.literal_text(error_node).len + 2 {
 			// Exact un-padded unescaped quoted literal span.
+		} else if node_has_exact_zero_leading_trivia(sf, error_node, pos) {
+			// Leftmost leaf token starts exactly at `pos` with 0 leading trivia or escapes.
 		} else {
 			pos = skip_trivia_cached(sf, pos, mut cache)
 		}
