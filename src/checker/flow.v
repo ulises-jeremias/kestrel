@@ -35,15 +35,15 @@ mut:
 	dag_gen         u32
 	dag_count       u16
 	dag_overflowed  bool
-	dag_keys        [64]u64
-	dag_vals        [64]mem.TypeId
+	dag_keys        [32]u64
+	dag_vals        [32]mem.TypeId
 }
 
 @[direct_array_access; inline]
 fn (s &FlowAnalysisState) dag_get(flow_id mem.FlowId) ?mem.TypeId {
 	tag_key := (u64(s.dag_gen) << 32) | u64(u32(flow_id))
-	mut idx := (u32(flow_id) * u32(2654435761)) & 63
-	for _ in 0 .. 16 {
+	mut idx := (u32(flow_id) * u32(2654435761)) & 31
+	for _ in 0 .. 8 {
 		k := s.dag_keys[idx]
 		if k == tag_key {
 			return s.dag_vals[idx]
@@ -51,7 +51,7 @@ fn (s &FlowAnalysisState) dag_get(flow_id mem.FlowId) ?mem.TypeId {
 		if (k >> 32) != u64(s.dag_gen) {
 			return none
 		}
-		idx = (idx + 1) & 63
+		idx = (idx + 1) & 31
 	}
 	return none
 }
@@ -59,15 +59,15 @@ fn (s &FlowAnalysisState) dag_get(flow_id mem.FlowId) ?mem.TypeId {
 @[direct_array_access; inline]
 fn (mut s FlowAnalysisState) dag_set(flow_id mem.FlowId, val mem.TypeId) bool {
 	tag_key := (u64(s.dag_gen) << 32) | u64(u32(flow_id))
-	mut idx := (u32(flow_id) * u32(2654435761)) & 63
-	for _ in 0 .. 16 {
+	mut idx := (u32(flow_id) * u32(2654435761)) & 31
+	for _ in 0 .. 8 {
 		k := s.dag_keys[idx]
 		if k == tag_key {
 			s.dag_vals[idx] = val
 			return true
 		}
 		if (k >> 32) != u64(s.dag_gen) {
-			if s.dag_count >= 40 {
+			if s.dag_count >= 24 {
 				s.dag_overflowed = true
 				return false
 			}
@@ -76,7 +76,7 @@ fn (mut s FlowAnalysisState) dag_set(flow_id mem.FlowId, val mem.TypeId) bool {
 			s.dag_count++
 			return true
 		}
-		idx = (idx + 1) & 63
+		idx = (idx + 1) & 31
 	}
 	s.dag_overflowed = true
 	return false
@@ -274,7 +274,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.dag_gen++
 	if _unlikely_(state.dag_gen == 0) {
 		state.dag_gen = 1
-		for di in 0 .. 64 {
+		for di in 0 .. 32 {
 			state.dag_keys[di] = 0
 		}
 	}
@@ -330,13 +330,13 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			c.has_flow_alias_bl = c.bf.has_flow_alias_bloom
 		}
 		fn_count := c.bf.flows.nodes.len
-		if fn_count >= 48 {
+		if fn_count >= 32 {
 			if c.flow_skip_file != c.file_idx {
 				mut need_skip_steps := fn_count / 4
-				if need_skip_steps < 40 {
-					need_skip_steps = 40
-				} else if need_skip_steps > 96 {
-					need_skip_steps = 96
+				if need_skip_steps < 20 {
+					need_skip_steps = 20
+				} else if need_skip_steps > 80 {
+					need_skip_steps = 80
 				}
 				if c.flow_skip_steps >= need_skip_steps {
 					c.ensure_flow_skip_index()
@@ -541,7 +541,7 @@ fn (mut c Checker) fill_reference_chain(node_in mem.NodeId, mut state FlowAnalys
 	return true
 }
 
-@[direct_array_access]
+@[direct_array_access; inline]
 fn (c &Checker) is_matching_reference(expr mem.NodeId, state &FlowAnalysisState) bool {
 	if expr == mem.nil_node_id || state.prop_len == 0 {
 		return false
@@ -588,6 +588,11 @@ fn (c &Checker) is_matching_reference(expr mem.NodeId, state &FlowAnalysisState)
 			}
 		}
 	}
+	return c.is_matching_reference_slow(expr, state)
+}
+
+@[direct_array_access; noinline]
+fn (c &Checker) is_matching_reference_slow(expr mem.NodeId, state &FlowAnalysisState) bool {
 	mut idx := state.prop_len - 1
 	mut cur := flow_skip_parens(c.sf, expr)
 	for cur != mem.nil_node_id && idx >= 0 {
@@ -5221,55 +5226,57 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 			d4 := c.flow_disc_atoms[4]
 			d5 := c.flow_disc_atoms[5]
 			d_mask := (u64(1) << (u32(d0) & 63)) | (u64(1) << (u32(d1) & 63)) | (u64(1) << (u32(d2) & 63)) | (u64(1) << (u32(d3) & 63)) | (u64(1) << (u32(d4) & 63)) | (u64(1) << (u32(d5) & 63))
-			if rm.props_len <= 128 {
+			if rm.props_len <= 48 {
 				p_view := c.store.props.view_ptr(rm.props_start, rm.props_len)
-				mut any_found := false
-				mut seen := u8(0)
-				plen := int(rm.props_len)
-				for pi in 0 .. plen {
-					p := if !isnil(p_view) {
-						unsafe { &p_view[pi] }
-					} else {
-						c.store.props.get_unchecked(rm.props_start + u32(pi))
-					}
-					pa := p.name_atom
-					if ((d_mask >> (u32(pa) & 63)) & 1) == 0 {
-						continue
-					}
-					mut di := -1
-					if pa == d0 {
-						di = 0
-					} else if pa == d1 {
-						di = 1
-					} else if pa == d2 {
-						di = 2
-					} else if pa == d3 {
-						di = 3
-					} else if pa == d4 {
-						di = 4
-					} else if pa == d5 {
-						di = 5
-					} else {
-						continue
-					}
-					bit := u8(1) << di
-					if (seen & bit) != 0 {
-						continue
-					}
-					seen |= bit
-					if unsafe { ua_ptr[di] } == mem.nil_type_id && !p.is_optional()
-						&& p.prop_type != mem.nil_type_id
-						&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
-						unsafe {
-							(&mem.TypeId(ua_ptr))[di] = p.prop_type
+				if !isnil(p_view) || rm.props_len < 24 {
+					mut any_found := false
+					mut seen := u8(0)
+					plen := int(rm.props_len)
+					for pi in 0 .. plen {
+						p := if !isnil(p_view) {
+							unsafe { &p_view[pi] }
+						} else {
+							c.store.props.get_unchecked(rm.props_start + u32(pi))
 						}
-						any_found = true
+						pa := p.name_atom
+						if ((d_mask >> (u32(pa) & 63)) & 1) == 0 {
+							continue
+						}
+						mut di := -1
+						if pa == d0 {
+							di = 0
+						} else if pa == d1 {
+							di = 1
+						} else if pa == d2 {
+							di = 2
+						} else if pa == d3 {
+							di = 3
+						} else if pa == d4 {
+							di = 4
+						} else if pa == d5 {
+							di = 5
+						} else {
+							continue
+						}
+						bit := u8(1) << di
+						if (seen & bit) != 0 {
+							continue
+						}
+						seen |= bit
+						if unsafe { ua_ptr[di] } == mem.nil_type_id && !p.is_optional()
+							&& p.prop_type != mem.nil_type_id
+							&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
+							unsafe {
+								(&mem.TypeId(ua_ptr))[di] = p.prop_type
+							}
+							any_found = true
+						}
+						if seen == 0x3f {
+							break
+						}
 					}
-					if seen == 0x3f {
-						break
-					}
+					return any_found
 				}
-				return any_found
 			}
 			mut any_found := false
 			for di in 0 .. 6 {
