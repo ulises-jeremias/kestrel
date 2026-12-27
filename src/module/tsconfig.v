@@ -775,6 +775,16 @@ struct GlobDirTask {
 	masks         GlobMaskSet
 }
 
+@[inline]
+fn glob_canon_shard_idx(canon string) int {
+	mut h := u64(0xcbf29ce484222325)
+	for i in 0 .. canon.len {
+		h ^= u64(unsafe { canon.str[i] })
+		h *= u64(0x100000001b3)
+	}
+	return int((h ^ (h >> 16)) & u64(15))
+}
+
 struct GlobParallelState {
 	host               fs.VFS
 	file_matcher       SpecMatcher
@@ -785,10 +795,10 @@ struct GlobParallelState {
 	bucket_count       int
 	tasks              []GlobDirTask
 mut:
-	next_task   u64
-	visited_mu  sync.Mutex
-	visited     map[string]bool
-	out_buckets [][][]string
+	next_task      u64
+	visited_mus    [16]sync.Mutex
+	visited_shards [16]map[string]bool
+	out_buckets    [][][]string
 }
 
 struct GlobVisitor {
@@ -800,26 +810,26 @@ struct GlobVisitor {
 	use_case_sensitive bool
 	use_masks          bool
 mut:
-	visited_mu     &sync.Mutex      = unsafe { nil }
-	shared_visited &map[string]bool = unsafe { nil }
+	parallel_state &GlobParallelState = unsafe { nil }
 	visited        map[string]bool
 	results        [][]string
 }
 
 @[direct_array_access]
-fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resolved_real string, masks GlobMaskSet) {
+fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resolved_real string, masks &GlobMaskSet) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
 	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
-	if !isnil(v.visited_mu) {
+	if !isnil(v.parallel_state) {
+		si := glob_canon_shard_idx(canon)
 		mut already := false
 		unsafe {
-			v.visited_mu.lock()
-			if (*v.shared_visited)[canon] {
+			v.parallel_state.visited_mus[si].lock()
+			if v.parallel_state.visited_shards[si][canon] {
 				already = true
 			} else {
-				(*v.shared_visited)[canon] = true
+				v.parallel_state.visited_shards[si][canon] = true
 			}
-			v.visited_mu.unlock()
+			v.parallel_state.visited_mus[si].unlock()
 		}
 		if already {
 			return
@@ -949,12 +959,12 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		} else {
 			real_prefix + dir
 		}
-		v.visit_fast(child_path, child_abs, next_depth, child_real, next_masks)
+		v.visit_fast(child_path, child_abs, next_depth, child_real, &next_masks)
 	}
 }
 
 @[direct_array_access]
-fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resolved_real string, masks GlobMaskSet, mut child_tasks []GlobDirTask) {
+fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resolved_real string, masks &GlobMaskSet, mut child_tasks []GlobDirTask) {
 	real_path := if resolved_real != '' { resolved_real } else { v.host.realpath(abs_path) }
 	canon := fs.get_canonical_file_name(real_path, v.use_case_sensitive)
 	if v.visited[canon] {
@@ -1090,9 +1100,8 @@ fn run_glob_worker(mut pstate GlobParallelState, wi int) {
 		fast_ext_mode:      pstate.fast_ext_mode
 		use_case_sensitive: pstate.use_case_sensitive
 		use_masks:          true
-		visited_mu:         unsafe { &pstate.visited_mu }
-		shared_visited:     unsafe { &pstate.visited }
-		results:            [][]string{len: pstate.bucket_count}
+		parallel_state:     unsafe { &pstate }
+		results:            [][]string{len: pstate.bucket_count, init: []string{cap: 64}}
 	}
 	n := u64(pstate.tasks.len)
 	for {
@@ -1100,8 +1109,8 @@ fn run_glob_worker(mut pstate GlobParallelState, wi int) {
 		if idx >= n {
 			break
 		}
-		t := pstate.tasks[idx]
-		wv.visit_fast(t.path, t.abs_path, unlimited_depth, t.resolved_real, t.masks)
+		t := &pstate.tasks[idx]
+		wv.visit_fast(t.path, t.abs_path, unlimited_depth, t.resolved_real, &t.masks)
 	}
 	pstate.out_buckets[wi] = wv.results
 }
@@ -1280,9 +1289,9 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 					fast_m.inc[i] = inc_m[i]
 				}
 				if can_parallel {
-					visitor.visit_fast_expand_one(bp, abs_bp, '', fast_m, mut seed_tasks)
+					visitor.visit_fast_expand_one(bp, abs_bp, '', &fast_m, mut seed_tasks)
 				} else {
-					visitor.visit_fast(bp, abs_bp, depth, '', fast_m)
+					visitor.visit_fast(bp, abs_bp, depth, '', &fast_m)
 				}
 			} else {
 				visitor.visit(bp, abs_bp, depth, '', f_ex, d_ex, inc_m)
@@ -1296,7 +1305,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		for head < seed_tasks.len && (seed_tasks.len - head) < 32 {
 			t := seed_tasks[head]
 			head++
-			visitor.visit_fast_expand_one(t.path, t.abs_path, t.resolved_real, t.masks, mut
+			visitor.visit_fast_expand_one(t.path, t.abs_path, t.resolved_real, &t.masks, mut
 				seed_tasks)
 		}
 		rem := seed_tasks.len - head
@@ -1312,8 +1321,16 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 				use_case_sensitive: case_sensitive
 				bucket_count:       bucket_count
 				tasks:              unsafe { seed_tasks[head..] }
-				visited:            visitor.visited.move()
 				out_buckets:        [][][]string{len: nw}
+			}
+			for k, v_flag in visitor.visited {
+				if v_flag {
+					si := glob_canon_shard_idx(k)
+					pstate.visited_shards[si][k] = true
+				}
+			}
+			unsafe {
+				visitor.visited.free()
 			}
 			mut threads := []thread{cap: nw - 1}
 			for wi in 1 .. nw {
@@ -1356,13 +1373,15 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 			}
 			unsafe {
 				(&array(voidptr(&pstate.out_buckets))).free()
-				pstate.visited.free()
+				for si in 0 .. 16 {
+					pstate.visited_shards[si].free()
+				}
 			}
 		} else {
 			for i in head .. seed_tasks.len {
-				t := seed_tasks[i]
+				t := unsafe { &seed_tasks[i] }
 				visitor.visit_fast(t.path, t.abs_path, unlimited_depth, t.resolved_real,
-					t.masks)
+					&t.masks)
 			}
 		}
 	}
