@@ -2022,7 +2022,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			65536
 		} else if size_hint <= 850_000 {
-			262144
+			524288
 		} else if size_hint <= 1_200_000 {
 			1048576
 		} else {
@@ -2060,7 +2060,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med {
 			65536
 		} else if size_hint <= 850_000 {
-			524288
+			262144
 		} else if size_hint <= 1_200_000 {
 			1048576
 		} else {
@@ -3770,30 +3770,62 @@ pub fn (mut st TypeStore) set_has_this_type(id mem.TypeId) {
 
 @[noinline]
 fn (mut st TypeStore) publish_single_call_sig_member_fresh(id mem.TypeId, sig mem.SignatureId) &ResolvedMembers {
-	if st.shared && !isnil(st.fast_members_cache) {
-		skey := (u64(sig) * u64(0x94d0_49bb_1331_11eb)) ^ u64(0x51a1_0001)
-		if cached_mid := st.fast_members_cache.get(skey) {
-			rm := st.members.get_unchecked(cached_mid)
-			if rm.props_len == 0 && rm.call_sigs_len == 1 && rm.ctor_sigs_len == 0
-				&& rm.indices_len == 0 && st.sig_list_at(rm.call_sigs_start) == sig {
-				winner := st.set_members_id_if_empty(id, cached_mid)
-				return st.members.get_unchecked(winner)
+	if st.shared {
+		d := st.types.get_unchecked(u32(id))
+		if (d.object_flags & of_single_signature_type) != 0 {
+			idx := u32(sig)
+			if u64(idx) < mem.atomic_load_acq_u64(&st.fn_types_by_sig.committed_items) {
+				w := mem.atomic_load_acq_u64(unsafe { &st.fn_types_by_sig.base[idx] })
+				t0 := u32(w)
+				t1 := u32(w >> 32)
+				other := if t0 != 0 && t0 != u32(id) {
+					t0
+				} else if t1 != 0 && t1 != u32(id) {
+					t1
+				} else {
+					u32(0)
+				}
+				if other != 0 {
+					other_mid := st.get_members_id(mem.TypeId(other))
+					if other_mid != 0 {
+						winner := st.set_members_id_if_empty(id, other_mid)
+						return st.members.get_unchecked(winner)
+					}
+				}
 			}
+			cs_st := st.sig_lists.alloc_one(u32(sig))
+			mid := st.members.alloc_slot_id()
+			mut rm := unsafe { &st.members.base[mid] }
+			rm.call_sigs_start = cs_st
+			rm.call_sigs_len = 1
+			winner := st.set_members_id_if_empty(id, mid)
+			return st.members.get_unchecked(winner)
 		}
-		cs_st := st.sig_lists.alloc_one(u32(sig))
-		mid := st.members.alloc_one(ResolvedMembers{
-			call_sigs_start: cs_st
-			call_sigs_len:   1
-		})
-		st.fast_members_cache.insert_or_get(skey, mid)
-		winner := st.set_members_id_if_empty(id, mid)
-		return st.members.get_unchecked(winner)
+		if !isnil(st.fast_members_cache) {
+			skey := (u64(sig) * u64(0x94d0_49bb_1331_11eb)) ^ u64(0x51a1_0001)
+			if cached_mid := st.fast_members_cache.get(skey) {
+				rm := st.members.get_unchecked(cached_mid)
+				if rm.props_len == 0 && rm.call_sigs_len == 1 && rm.ctor_sigs_len == 0
+					&& rm.indices_len == 0 && st.sig_list_at(rm.call_sigs_start) == sig {
+					winner := st.set_members_id_if_empty(id, cached_mid)
+					return st.members.get_unchecked(winner)
+				}
+			}
+			cs_st := st.sig_lists.alloc_one(u32(sig))
+			mid := st.members.alloc_slot_id()
+			mut rm := unsafe { &st.members.base[mid] }
+			rm.call_sigs_start = cs_st
+			rm.call_sigs_len = 1
+			st.fast_members_cache.insert_or_get(skey, mid)
+			winner := st.set_members_id_if_empty(id, mid)
+			return st.members.get_unchecked(winner)
+		}
 	}
 	cs_st := st.sig_lists.alloc_one(u32(sig))
-	mid := st.members.alloc_one(ResolvedMembers{
-		call_sigs_start: cs_st
-		call_sigs_len:   1
-	})
+	mid := st.members.alloc_slot_id()
+	mut rm := unsafe { &st.members.base[mid] }
+	rm.call_sigs_start = cs_st
+	rm.call_sigs_len = 1
 	winner := st.set_members_id_if_empty(id, mid)
 	return st.members.get_unchecked(winner)
 }
@@ -3843,11 +3875,11 @@ pub fn (mut st TypeStore) publish_members(id mem.TypeId, props []PropertyInfo, c
 fn (mut st TypeStore) publish_single_prop_member_miss(id mem.TypeId, p0 &PropertyInfo, h u64) &ResolvedMembers {
 	st.fast_members_cache.prefetch_write(h)
 	p_st := st.props.alloc_one(*p0)
-	mid := st.members.alloc_one(ResolvedMembers{
-		props_start:       p_st
-		props_len:         1
-		has_required_prop: !p0.is_optional()
-	})
+	mid := st.members.alloc_slot_id()
+	mut rm := unsafe { &st.members.base[mid] }
+	rm.props_start = p_st
+	rm.props_len = 1
+	rm.has_required_prop = !p0.is_optional()
 	st.fast_members_cache.insert_or_get(h, mid)
 	winner := st.set_members_id_if_empty(id, mid)
 	return st.members.get_unchecked(winner)
@@ -3907,11 +3939,11 @@ fn (mut st TypeStore) publish_small_props_member_miss(id mem.TypeId, props_ptr &
 		}
 	}
 	p_st, p_ln := unsafe { st.props.alloc_slice_raw(props_ptr, int(props_len)) }
-	mid := st.members.alloc_one(ResolvedMembers{
-		props_start:       p_st
-		props_len:         p_ln
-		has_required_prop: has_req
-	})
+	mid := st.members.alloc_slot_id()
+	mut rm := unsafe { &st.members.base[mid] }
+	rm.props_start = p_st
+	rm.props_len = p_ln
+	rm.has_required_prop = has_req
 	st.fast_members_cache.insert_or_get(h, mid)
 	winner := st.set_members_id_if_empty(id, mid)
 	return st.members.get_unchecked(winner)
