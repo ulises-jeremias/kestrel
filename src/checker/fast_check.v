@@ -1097,17 +1097,13 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 		unsafe { &FactsInWork(nil) }
 	}
 	union_rings_ptr := mem.alloc_noscan_array[UnionCallRing](eff_workers)
-	unsafe {
-		C.memset(union_rings_ptr, 0, u64(eff_workers) * sizeof(UnionCallRing))
-	}
-	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * res_sym_l2_slots)
-	unsafe {
-		C.memset(res_sym_l2_ptr, 0, u64(eff_workers * res_sym_l2_slots) * sizeof(ResSymL2Slot))
-	}
+	l2_slots := if n < 1500 { 4096 } else { res_sym_l2_slots }
+	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * l2_slots)
 	sym_cache.tags[0] = u64(voidptr(facts))
 	sym_cache.tags[1] = u64(union_rings_ptr)
 	sym_cache.tags[2] = u64(eff_workers)
 	sym_cache.tags[3] = u64(res_sym_l2_ptr)
+	sym_cache.tags[4] = u64(l2_slots)
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
 	has_release := has_leaf_release
 	queue := new_file_queue_internal(env, eff_workers)
@@ -1144,6 +1140,7 @@ fn teardown_fast_store_and_caches(mut shared_state FastWorkerShared, mut facts &
 	shared_state.sym_cache.tags[1] = 0
 	shared_state.sym_cache.tags[2] = 0
 	shared_state.sym_cache.tags[3] = 0
+	shared_state.sym_cache.tags[4] = 0
 	if !isnil(facts) {
 		facts.free()
 		$if !gcboehm ? {
@@ -1465,6 +1462,25 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 }
 
 fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
+	if !isnil(s.sym_cache) && worker_id >= 0 && u64(worker_id) < s.sym_cache.tags[2] {
+		if s.sym_cache.tags[1] != 0 {
+			unsafe {
+				C.memset(&UnionCallRing(voidptr(s.sym_cache.tags[1])) + worker_id, 0,
+					sizeof(UnionCallRing))
+			}
+		}
+		if s.sym_cache.tags[3] != 0 {
+			l2_slots := if s.sym_cache.tags[4] != 0 {
+				int(s.sym_cache.tags[4])
+			} else {
+				res_sym_l2_slots
+			}
+			unsafe {
+				C.memset(&ResSymL2Slot(voidptr(s.sym_cache.tags[3])) + (worker_id * l2_slots),
+					0, u64(l2_slots) * sizeof(ResSymL2Slot))
+			}
+		}
+	}
 	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
 		s.cancel)
 	many_workers := !isnil(s.sym_cache) && s.sym_cache.tags[2] > 8
