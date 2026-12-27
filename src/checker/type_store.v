@@ -1236,10 +1236,8 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		})
 		st.fast_members_cache = new_fast_shared_pair_cache(if is_small {
 			16384
-		} else if is_med_lo {
+		} else if is_med_lo || is_med {
 			131072
-		} else if is_med {
-			262144
 		} else {
 			524288
 		})
@@ -1385,7 +1383,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else if is_med_lo {
 			131072
 		} else if is_med {
-			524288
+			262144
 		} else {
 			1048576
 		})
@@ -4344,13 +4342,18 @@ pub fn (mut st TypeStore) combine_type_mappers(m1 MapperId, m2 MapperId) MapperI
 	return st.combine_type_mappers_slow(m1, m2, key)
 }
 
+@[direct_array_access]
 pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId {
 	if mapper == nil_mapper_id {
 		return tp
 	}
+	tp_bit := tp_mask_bit(tp)
 	mut cur := mapper
 	for depth := 0; depth < 64 && cur != nil_mapper_id; depth++ {
 		md := st.mappers.get_unchecked(u32(cur))
+		if (md.sources_mask & tp_bit) == 0 {
+			return tp
+		}
 		match md.kind {
 			.simple {
 				if md.source() == tp {
@@ -4361,10 +4364,9 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 			.array {
 				ln := md.list_len()
 				st_idx := md.list_start()
-				p_ptr := st.mapper_pairs.view_ptr(st_idx, ln)
-				if !isnil(p_ptr) {
+				if st_idx != 0 && ln != 0 {
 					for i in 0 .. ln {
-						pair := unsafe { p_ptr[i] }
+						pair := unsafe { st.mapper_pairs.base[st_idx + i] }
 						if pair.source == tp {
 							return pair.target
 						}
@@ -4373,9 +4375,12 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 				return tp
 			}
 			.merged {
-				res1 := st.map_type_param(md.mapper1(), tp)
-				if res1 != tp {
-					return res1
+				m1 := md.mapper1()
+				if (st.mapper_sources_mask(m1) & tp_bit) != 0 {
+					res1 := st.map_type_param(m1, tp)
+					if res1 != tp {
+						return res1
+					}
 				}
 				cur = md.mapper2()
 			}
