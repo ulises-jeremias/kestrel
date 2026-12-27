@@ -597,8 +597,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			if nd.kind == .type_parameter {
 				return ctx.find_param_index(ty) >= 0
 			}
-			tv := c.store.get_tp_var_bits(ty)
-			if (tv & 4) != 0 && (tv & 8) == 0 {
+			if (c.store.known_tp_var_mask_from_data(ty, nd) & 4) != 0 {
 				return false
 			}
 		}
@@ -619,8 +618,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 					return true
 				}
 			} else if (ad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-				atv := c.store.get_tp_var_bits(arg)
-				if (atv & 4) == 0 || (atv & 8) != 0 {
+				if (c.store.known_tp_var_mask_from_data(arg, ad) & 4) == 0 {
 					all_const = false
 				}
 			}
@@ -704,8 +702,7 @@ fn (mut c Checker) ctx_has_type_param(mut ctx InferenceContext, ty mem.TypeId) b
 	if d0.kind == .type_parameter {
 		return ctx.find_param_index(ty) >= 0
 	}
-	tv := c.store.get_tp_var_bits(ty)
-	if (tv & 4) != 0 && (tv & 8) == 0 {
+	if (c.store.known_tp_var_mask_from_data(ty, d0) & 4) != 0 {
 		return false
 	}
 	return c.ctx_has_type_param_nonprim(mut ctx, ty, d0)
@@ -729,8 +726,7 @@ fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty_in mem.TypeId,
 		if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 			return false
 		}
-		tv := c.store.get_tp_var_bits(ty)
-		if (tv & 4) != 0 && (tv & 8) == 0 {
+		if (c.store.known_tp_var_mask_from_data(ty, d) & 4) != 0 {
 			return false
 		}
 		if d.kind == .type_reference {
@@ -1857,7 +1853,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 					has_unit_prop = true
 				}
 				if (ptd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
-					&& (c.store.get_tp_var_bits(pt) & 12) != 4
+					&& (c.store.known_tp_var_mask_from_data(pt, ptd) & 4) == 0
 					&& (if ptd.kind == .type_parameter {
 						ctx.find_param_index(pt) >= 0
 					} else {
@@ -1879,7 +1875,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 					has_unit_prop = true
 				}
 				if !any_tp && (ptd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
-					&& (c.store.get_tp_var_bits(pt) & 12) != 4
+					&& (c.store.known_tp_var_mask_from_data(pt, ptd) & 4) == 0
 					&& (if ptd.kind == .type_parameter {
 						ctx.find_param_index(pt) >= 0
 					} else {
@@ -2263,22 +2259,22 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 				}
 			}
 		} else {
-			mut all_simple := true
-			for ti in 0 .. td.scalar1 {
-				tad := c.store.get(c.store.type_list_at(td.scalar0 + ti))
-				if tad.kind != .type_parameter
-					&& (tad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-					all_simple = false
-					break
+			sd := c.store.get(source)
+			if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
+				&& sd.kind == .type_reference && sd.scalar1 == td.scalar1
+				&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
+				&& (td.type0 == mem.nil_type_id
+					|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
+				mut all_simple := true
+				for ti in 0 .. td.scalar1 {
+					tad := c.store.get(c.store.type_list_at(td.scalar0 + ti))
+					if tad.kind != .type_parameter
+						&& (tad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
+						all_simple = false
+						break
+					}
 				}
-			}
-			if all_simple {
-				sd := c.store.get(source)
-				if (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
-					&& sd.kind == .type_reference && sd.scalar1 == td.scalar1
-					&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
-					&& (td.type0 == mem.nil_type_id
-						|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
+				if all_simple {
 					for ti in 0 .. td.scalar1 {
 						targ_i := c.store.type_list_at(td.scalar0 + ti)
 						if c.store.kind(targ_i) != .type_parameter {
@@ -2298,8 +2294,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 		}
 	}
 	if !(depth == 0 && ctx.memo_recording) {
-		tv := c.store.get_tp_var_bits(target)
-		if (tv & 12) == 4 {
+		if (c.store.known_tp_var_mask_from_data(target, td) & 4) != 0 {
 			return
 		}
 		if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
@@ -3555,20 +3550,39 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 		c.infer_from_sig_rest_param(mut ctx, eff_ssig_id, &eff_ssig, eff_tsig_id, &eff_tsig,
 			contravariant, depth)
 	} else {
-		n := if eff_ssig.params_len < eff_tsig.params_len {
-			eff_ssig.params_len
-		} else {
-			eff_tsig.params_len
-		}
-		if n == 1 {
-			c.infer_types(mut ctx, c.get_sig_param_type_raw(eff_ssig_id, 0), c.get_sig_param_type_raw(eff_tsig_id,
-				0), !contravariant, depth + 1)
-		} else {
-			for i in 0 .. n {
-				sp_ty := c.get_sig_param_type_raw(eff_ssig_id, i)
+		s_has_rest := eff_ssig.params_len > 0
+			&& c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
+		if s_has_rest {
+			s_rest_i := eff_ssig.params_len - 1
+			for i in 0 .. eff_tsig.params_len {
+				sp_ty := if i < s_rest_i {
+					c.get_sig_param_type_raw(eff_ssig_id, i)
+				} else {
+					c.get_sig_param_type_at(eff_ssig_id, i, true)
+				}
+				if sp_ty == mem.nil_type_id {
+					break
+				}
 				tp_ty := c.get_sig_param_type_raw(eff_tsig_id, i)
 				// Parameter position flips variance!
 				c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
+			}
+		} else {
+			n := if eff_ssig.params_len < eff_tsig.params_len {
+				eff_ssig.params_len
+			} else {
+				eff_tsig.params_len
+			}
+			if n == 1 {
+				c.infer_types(mut ctx, c.get_sig_param_type_raw(eff_ssig_id, 0), c.get_sig_param_type_raw(eff_tsig_id,
+					0), !contravariant, depth + 1)
+			} else {
+				for i in 0 .. n {
+					sp_ty := c.get_sig_param_type_raw(eff_ssig_id, i)
+					tp_ty := c.get_sig_param_type_raw(eff_tsig_id, i)
+					// Parameter position flips variance!
+					c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
+				}
 			}
 		}
 	}
@@ -3605,6 +3619,11 @@ fn (c &Checker) same_target_symbol(a mem.TypeId, b mem.TypeId) bool {
 }
 
 @[noinline]
+fn (mut c Checker) record_infer_base_miss_slow(miss_key u64) {
+	c.base_rel_miss_cache.set(miss_key, 1)
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) bool {
 	if depth >= 6 {
 		return false
@@ -3614,22 +3633,35 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	if sd.type0 == mem.nil_type_id || td.type0 == mem.nil_type_id {
 		return false
 	}
-	base_sym_id := c.store.get(sd.type0).symbol
-	if base_sym_id == nil_global_symbol_id {
+	can_cache := depth == 0 && c.resolving_members.count() == 0
+	miss_key := (u64(1) << 63) | (u64(u32(sd.type0)) << 32) | u64(u32(td.type0))
+	if can_cache && c.base_rel_miss_cache.contains(miss_key) {
 		return false
 	}
-	decls := c.env.symbol_decls(base_sym_id)
-	if decls.len == 0 {
+	base_sym_id := c.store.get(sd.type0).symbol
+	if base_sym_id == nil_global_symbol_id {
+		if can_cache {
+			c.record_infer_base_miss_slow(miss_key)
+		}
+		return false
+	}
+	sym := c.env.get_symbol_compact(base_sym_id)
+	if sym.decl_len == 0 {
+		if can_cache {
+			c.record_infer_base_miss_slow(miss_key)
+		}
 		return false
 	}
 	t_sym := c.store.get(td.type0).symbol
 	if t_sym == nil_global_symbol_id {
+		if can_cache {
+			c.record_infer_base_miss_slow(miss_key)
+		}
 		return false
 	}
+	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
 	mut mapper_built := false
 	mut src_mapper := nil_mapper_id
-	saved_sf := c.sf
-	saved_bf := c.bf
 	mut found := false
 	for d in decls {
 		sf := c.env.source_file(d.file_id)
@@ -3641,34 +3673,44 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 			continue
 		}
 		clauses := sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)
-		if sf.tree.list_len(clauses) == 0 {
+		n_cl := sf.tree.list_len(clauses)
+		if n_cl == 0 {
 			continue
 		}
-		c.sf = sf
-		c.bf = c.env.bound_file(d.file_id)
-		for cl in sf.tree.list_slice(clauses) {
+		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
+		for ci in 0 .. n_cl {
+			cl := sf.tree.list_at(clauses, ci)
 			tok := unsafe { ast.SyntaxKind(u16(sf.tree.get_field_row(cl, &ast.slot_token))) }
 			if tok != .extends_keyword {
 				continue
 			}
-			for ht in sf.tree.list_slice(sf.tree.get_list_field_row(cl, &ast.slot_types)) {
+			ht_list := sf.tree.get_list_field_row(cl, &ast.slot_types)
+			n_ht := sf.tree.list_len(ht_list)
+			for hi in 0 .. n_ht {
+				ht := sf.tree.list_at(ht_list, hi)
 				mut bty := c.get_type_from_heritage_clause_element(ht)
 				if bty == mem.nil_type_id {
 					continue
 				}
-				if (c.store.get_tp_var_bits(bty) & 3) != 1 {
+				if (c.store.known_tp_var_mask(bty) & 1) == 0 {
 					if !mapper_built {
 						mapper_built = true
 						src_tps := c.get_type_parameters_of_type(sd.type0)
 						if src_tps.len > 0 {
 							src_raw_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-							src_args := c.pad_type_arguments_with_defaults(src_tps, if src_raw_args.len > src_tps.len {
+							raw_clipped := if src_raw_args.len > src_tps.len {
 								src_raw_args[..src_tps.len]
 							} else {
 								src_raw_args
-							})
+							}
+							src_args := c.pad_type_arguments_with_defaults(src_tps, raw_clipped)
 							if src_args.len == src_tps.len {
 								src_mapper = c.store.create_type_mapper(src_tps, src_args)
+							}
+							if src_args.data != raw_clipped.data {
+								unsafe {
+									src_args.free()
+								}
 							}
 						}
 					}
@@ -3678,31 +3720,30 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 				}
 				bd := c.store.get(bty)
 				if bd.kind == .type_reference && c.same_target_symbol(bd.type0, td.type0) {
-					c.sf = saved_sf
-					c.bf = saved_bf
+					c.restore_file(prev_sf, prev_bf, prev_idx)
 					c.infer_types(mut ctx, bty, target, contravariant, depth + 1)
 					return true
 				}
 				if bd.kind == .type_reference {
-					c.sf = saved_sf
-					c.bf = saved_bf
+					c.restore_file(prev_sf, prev_bf, prev_idx)
 					if c.infer_from_base_types(mut ctx, bty, target, contravariant, depth + 1) {
 						found = true
 						break
 					}
-					c.sf = sf
-					c.bf = c.env.bound_file(d.file_id)
+					c.enter_file(d.file_id)
 				}
 			}
 			if found {
 				break
 			}
 		}
-		c.sf = saved_sf
-		c.bf = saved_bf
+		c.restore_file(prev_sf, prev_bf, prev_idx)
 		if found {
 			return true
 		}
+	}
+	if can_cache {
+		c.record_infer_base_miss_slow(miss_key)
 	}
 	return false
 }
