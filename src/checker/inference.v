@@ -44,6 +44,8 @@ pub mut:
 	skip_identical    bool
 	visited_pos       mem.FlatMapU64[u8]
 	visited_neg       mem.FlatMapU64[u8]
+	visited_pos_few   u64
+	visited_neg_few   u64
 	has_tp_cache      mem.FlatMapU64[u8]
 	tp_seen           mem.FlatMapU64[u8]
 	tp_seen_small     [16]mem.TypeId
@@ -319,6 +321,8 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	if type_params.len > ctx.inferences.cap {
 		unsafe { ctx.inferences.ensure_cap(type_params.len) }
 	}
+	ctx.visited_pos_few = 0
+	ctx.visited_neg_few = 0
 	if ctx.visited_pos.count() > 0 {
 		ctx.visited_pos.clear()
 	}
@@ -1590,7 +1594,11 @@ fn (mut c Checker) infer_types_tuple_to_tuple(mut ctx InferenceContext, sd &Type
 fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	if (td.object_flags & of_single_signature_type) != 0 {
 		t_sig := mem.SignatureId(td.scalar0)
-		sm := c.resolve_structured_type_members(source)
+		sm := if sm_hit := c.store.get_members(source) {
+			sm_hit
+		} else {
+			c.resolve_members_for_infer_slow(source)
+		}
 		if sm.call_sigs_len > 0 {
 			c.infer_from_signature(mut ctx, c.store.sig_list_at(sm.call_sigs_start),
 				t_sig, contravariant, depth)
@@ -1599,7 +1607,11 @@ fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source me
 	}
 	if (sd.object_flags & of_single_signature_type) != 0 {
 		s_sig := mem.SignatureId(sd.scalar0)
-		tm := c.resolve_structured_type_members(target)
+		tm := if tm_hit := c.store.get_members(target) {
+			tm_hit
+		} else {
+			c.resolve_members_for_infer_slow(target)
+		}
 		if tm.call_sigs_len == 1 {
 			c.infer_from_signature(mut ctx, s_sig, c.store.sig_list_at(tm.call_sigs_start),
 				contravariant, depth)
@@ -1847,6 +1859,11 @@ fn (mut c Checker) infer_obj_indices_and_sigs_slow(mut ctx InferenceContext, sou
 	}
 }
 
+@[noinline]
+fn (mut c Checker) resolve_members_for_infer_slow(ty mem.TypeId) &ResolvedMembers {
+	return c.resolve_structured_type_members(ty)
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
 	unrel_tag := ctx.unrelated_gen_tag(c, contravariant)
@@ -1863,7 +1880,11 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			return
 		}
 	}
-	tm := c.resolve_structured_type_members(target)
+	tm := if tm_hit := c.store.get_members(target) {
+		tm_hit
+	} else {
+		c.resolve_members_for_infer_slow(target)
+	}
 	if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
 		&& tm.ctor_sigs_len == 0 {
 		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
@@ -1957,7 +1978,11 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			return
 		}
 	}
-	sm := c.resolve_structured_type_members(source)
+	sm := if sm_hit := c.store.get_members(source) {
+		sm_hit
+	} else {
+		c.resolve_members_for_infer_slow(source)
+	}
 
 	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
 	if has_unit_prop {
@@ -2389,8 +2414,9 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, vkey u64, contravariant bool, write_tag u8) bool {
+	bit := u64(1) << (u32(fast_mix64(vkey)) & 63)
 	if contravariant {
-		if ctx.visited_neg.count() > 0 {
+		if (ctx.visited_neg_few & bit) != 0 {
 			prev_v := ctx.visited_neg.get_or_default(vkey, 0)
 			if prev_v != 0 {
 				if _unlikely_(ctx.memo_recording) && prev_v != ctx.memo_cur_tag {
@@ -2398,11 +2424,13 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 				}
 				return false
 			}
+		} else {
+			ctx.visited_neg_few |= bit
 		}
 		ctx.visited_neg.set(vkey, write_tag)
 		return true
 	}
-	if ctx.visited_pos.count() > 0 {
+	if (ctx.visited_pos_few & bit) != 0 {
 		prev_v := ctx.visited_pos.get_or_default(vkey, 0)
 		if prev_v != 0 {
 			if _unlikely_(ctx.memo_recording) && prev_v != ctx.memo_cur_tag {
@@ -2410,6 +2438,8 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 			}
 			return false
 		}
+	} else {
+		ctx.visited_pos_few |= bit
 	}
 	ctx.visited_pos.set(vkey, write_tag)
 	return true
@@ -3183,7 +3213,11 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 	if (sd.flags & (tf_structured_type | tf_object)) == 0 {
 		return
 	}
-	sm := c.resolve_structured_type_members(source)
+	sm := if sm_hit := c.store.get_members(source) {
+		sm_hit
+	} else {
+		c.resolve_members_for_infer_slow(source)
+	}
 	map_tp := td.type0
 	tpl_ty := td.type1
 	con_ty := td.type2
@@ -3560,30 +3594,69 @@ fn (mut c Checker) infer_from_sig_predicate_slow(mut ctx InferenceContext, eff_s
 }
 
 @[noinline]
+fn (mut c Checker) infer_instantiate_lazy_sig_type_slow(raw mem.TypeId, mapper MapperId) mem.TypeId {
+	return c.instantiate_type(raw, mapper)
+}
+
+@[inline]
+fn (mut c Checker) infer_sig_param_type(sig &SignatureData, idx u32) mem.TypeId {
+	raw := c.store.sig_param_at(sig.params_start + idx).param_type
+	if !sig.is_lazy_shell() || raw == mem.nil_type_id {
+		return raw
+	}
+	return c.infer_instantiate_lazy_sig_type_slow(raw, sig.mapper)
+}
+
+@[inline]
+fn (mut c Checker) infer_sig_ret_type(sig_id mem.SignatureId, sig &SignatureData) mem.TypeId {
+	if sig_id == mem.nil_signature_id || sig.resolved_ret_type == mem.nil_type_id {
+		return mem.nil_type_id
+	}
+	if !sig.is_lazy_shell() {
+		return sig.resolved_ret_type
+	}
+	return c.infer_instantiate_lazy_sig_type_slow(sig.resolved_ret_type, sig.mapper)
+}
+
+@[noinline]
+fn (mut c Checker) infer_from_sig_prepare_generic_slow(mut ctx InferenceContext, s_call0 mem.SignatureId, t_call0 mem.SignatureId, ssig &SignatureData, tsig &SignatureData, depth int) (mem.SignatureId, mem.SignatureId, bool, bool) {
+	mut eff_ssig_id := s_call0
+	mut eff_tsig_id := t_call0
+	used_s_ctx := ssig.type_params_len > 0 && tsig.type_params_len == 0
+	if tsig.type_params_len > 0 && ssig.type_params_len == 0 {
+		eff_tsig_id = c.infer_from_sig_erase_target_tps(t_call0, tsig)
+	}
+	if ssig.type_params_len > 0 && tsig.type_params_len > 0 {
+		if ssig.type_params_len != tsig.type_params_len {
+			return eff_ssig_id, eff_tsig_id, false, false
+		}
+		eff_ssig_id = c.infer_from_sig_unify_tps_slow(s_call0, ssig, tsig)
+	}
+	if used_s_ctx {
+		eff_tsig := if eff_tsig_id == t_call0 { tsig } else { c.store.get_sig(eff_tsig_id) }
+		eff_ssig_id = c.infer_from_sig_with_s_ctx(mut ctx, s_call0, ssig, eff_tsig_id,
+			eff_tsig, depth)
+	}
+	return eff_ssig_id, eff_tsig_id, used_s_ctx, true
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.SignatureId, t_call0 mem.SignatureId, contravariant bool, depth int) {
 	ssig := c.store.get_sig(s_call0)
 	tsig := c.store.get_sig(t_call0)
 	mut eff_ssig_id := s_call0
-	mut eff_ssig := *ssig
 	mut eff_tsig_id := t_call0
-	mut eff_tsig := *tsig
-	used_s_ctx := ssig.type_params_len > 0 && tsig.type_params_len == 0
-	if tsig.type_params_len > 0 && ssig.type_params_len == 0 {
-		eff_tsig_id = c.infer_from_sig_erase_target_tps(t_call0, tsig)
-		eff_tsig = *c.store.get_sig(eff_tsig_id)
-	}
-	if ssig.type_params_len > 0 && tsig.type_params_len > 0 {
-		if ssig.type_params_len != tsig.type_params_len {
+	mut used_s_ctx := false
+	if _unlikely_(ssig.type_params_len > 0 || tsig.type_params_len > 0) {
+		mut ok := true
+		eff_ssig_id, eff_tsig_id, used_s_ctx, ok = c.infer_from_sig_prepare_generic_slow(mut ctx,
+			s_call0, t_call0, ssig, tsig, depth)
+		if !ok {
 			return
 		}
-		eff_ssig_id = c.infer_from_sig_unify_tps_slow(s_call0, ssig, tsig)
-		eff_ssig = *c.store.get_sig(eff_ssig_id)
 	}
-	if used_s_ctx {
-		eff_ssig_id = c.infer_from_sig_with_s_ctx(mut ctx, s_call0, ssig, eff_tsig_id,
-			&eff_tsig, depth)
-		eff_ssig = *c.store.get_sig(eff_ssig_id)
-	}
+	eff_ssig := if eff_ssig_id == s_call0 { ssig } else { c.store.get_sig(eff_ssig_id) }
+	eff_tsig := if eff_tsig_id == t_call0 { tsig } else { c.store.get_sig(eff_tsig_id) }
 	prev_skip_eq := ctx.skip_identical
 	if used_s_ctx {
 		ctx.skip_identical = true
@@ -3591,7 +3664,7 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	t_has_rest := eff_tsig.params_len > 0
 		&& c.store.sig_param_at(eff_tsig.params_start + eff_tsig.params_len - 1).is_rest
 	if t_has_rest {
-		c.infer_from_sig_rest_param(mut ctx, eff_ssig_id, &eff_ssig, eff_tsig_id, &eff_tsig,
+		c.infer_from_sig_rest_param(mut ctx, eff_ssig_id, eff_ssig, eff_tsig_id, eff_tsig,
 			contravariant, depth)
 	} else {
 		s_has_rest := eff_ssig.params_len > 0
@@ -3600,14 +3673,14 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 			s_rest_i := eff_ssig.params_len - 1
 			for i in 0 .. eff_tsig.params_len {
 				sp_ty := if i < s_rest_i {
-					c.get_sig_param_type_raw(eff_ssig_id, i)
+					c.infer_sig_param_type(eff_ssig, i)
 				} else {
 					c.get_sig_param_type_at(eff_ssig_id, i, true)
 				}
 				if sp_ty == mem.nil_type_id {
 					break
 				}
-				tp_ty := c.get_sig_param_type_raw(eff_tsig_id, i)
+				tp_ty := c.infer_sig_param_type(eff_tsig, i)
 				// Parameter position flips variance!
 				c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
 			}
@@ -3618,20 +3691,20 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 				eff_tsig.params_len
 			}
 			if n == 1 {
-				c.infer_types(mut ctx, c.get_sig_param_type_raw(eff_ssig_id, 0), c.get_sig_param_type_raw(eff_tsig_id,
+				c.infer_types(mut ctx, c.infer_sig_param_type(eff_ssig, 0), c.infer_sig_param_type(eff_tsig,
 					0), !contravariant, depth + 1)
 			} else {
 				for i in 0 .. n {
-					sp_ty := c.get_sig_param_type_raw(eff_ssig_id, i)
-					tp_ty := c.get_sig_param_type_raw(eff_tsig_id, i)
+					sp_ty := c.infer_sig_param_type(eff_ssig, i)
+					tp_ty := c.infer_sig_param_type(eff_tsig, i)
 					// Parameter position flips variance!
 					c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
 				}
 			}
 		}
 	}
-	eff_s_ret := c.get_sig_ret_type(eff_ssig_id)
-	t_ret := c.get_sig_ret_type(eff_tsig_id)
+	eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+	t_ret := c.infer_sig_ret_type(eff_tsig_id, eff_tsig)
 	if eff_s_ret != mem.nil_type_id && t_ret != mem.nil_type_id {
 		c.infer_types(mut ctx, eff_s_ret, t_ret, contravariant, depth + 1)
 	}
@@ -4978,6 +5051,8 @@ fn (mut c Checker) infer_ret_ctx_with_defaults(mut ret_ctx InferenceContext, ctx
 					ptr_view(unsafe { &p_vals[0] }, p_n))
 				inst_ret := c.instantiate_type(raw_sig_ret, p_m)
 				if inst_ret != mem.nil_type_id && inst_ret != raw_sig_ret {
+					ret_ctx.visited_pos_few = 0
+					ret_ctx.visited_neg_few = 0
 					if ret_ctx.visited_pos.count() > 0 {
 						ret_ctx.visited_pos.clear()
 					}
