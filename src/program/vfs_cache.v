@@ -2096,9 +2096,10 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 			}
 		}
 	}
-	si := vfs_shard_idx(norm)
+	norm_h := hash_bytes_64(norm.str, norm.len)
+	si := int(u32(norm_h) & vfs_shard_mask)
 	c.shards[si].mu.rlock()
-	if c.shards[si].dirs_scanned.get(norm) == 2 {
+	if c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 2 {
 		c.shards[si].mu.runlock()
 		return fs.AccessibleEntries{}
 	}
@@ -2112,7 +2113,7 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 
 	c.shards[si].scan_mu.lock()
 	c.shards[si].mu.rlock()
-	if c.shards[si].dirs_scanned.get(norm) == 2 {
+	if c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 2 {
 		c.shards[si].mu.runlock()
 		c.shards[si].scan_mu.unlock()
 		return fs.AccessibleEntries{}
@@ -2143,12 +2144,12 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	}
 	c.shards[si].mu.lock()
 	if is_missing_dir {
-		c.shards[si].dirs_scanned.set(norm, 2)
+		c.shards[si].dirs_scanned.set_with_hash(norm, norm_h, 2)
 	} else {
 		mut ex := c.shards[si].ensure_extra()
 		ex.entries_[norm] = res
 		if c.is_os_fs && norm != '' && !needs_path_norm(norm)
-			&& c.shards[si].dirs_scanned.get(norm) == 0 {
+			&& c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 0 {
 			add_n := res.files.len + res.directories.len
 			if add_n > 0 {
 				c.shards[si].kind_.reserve_additional(add_n, norm.len + 24)

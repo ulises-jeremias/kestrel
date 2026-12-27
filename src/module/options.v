@@ -3,6 +3,7 @@ module module
 import diag
 import fs
 import strconv
+import sync.stdatomic
 
 // ============================================================================
 // Tristate & Core Compiler Enums (1:1 TS7 values)
@@ -853,123 +854,123 @@ pub:
 }
 
 pub const lib_map_entries = [
-	['es5', 'lib.es5.d.ts'],
-	['es6', 'lib.es2015.d.ts'],
-	['es2015', 'lib.es2015.d.ts'],
-	['es7', 'lib.es2016.d.ts'],
-	['es2016', 'lib.es2016.d.ts'],
-	['es2017', 'lib.es2017.d.ts'],
-	['es2018', 'lib.es2018.d.ts'],
-	['es2019', 'lib.es2019.d.ts'],
-	['es2020', 'lib.es2020.d.ts'],
-	['es2021', 'lib.es2021.d.ts'],
-	['es2022', 'lib.es2022.d.ts'],
-	['es2023', 'lib.es2023.d.ts'],
-	['es2024', 'lib.es2024.d.ts'],
-	['es2025', 'lib.es2025.d.ts'],
-	['es2026', 'lib.es2026.d.ts'],
-	['esnext', 'lib.esnext.d.ts'],
-	['dom', 'lib.dom.d.ts'],
-	['dom.iterable', 'lib.dom.iterable.d.ts'],
-	['dom.asynciterable', 'lib.dom.asynciterable.d.ts'],
-	['webworker', 'lib.webworker.d.ts'],
-	['webworker.importscripts', 'lib.webworker.importscripts.d.ts'],
-	['webworker.iterable', 'lib.webworker.iterable.d.ts'],
-	['webworker.asynciterable', 'lib.webworker.asynciterable.d.ts'],
-	['scripthost', 'lib.scripthost.d.ts'],
-	['es2015.core', 'lib.es2015.core.d.ts'],
-	['es2015.collection', 'lib.es2015.collection.d.ts'],
-	['es2015.generator', 'lib.es2015.generator.d.ts'],
-	['es2015.iterable', 'lib.es2015.iterable.d.ts'],
-	['es2015.promise', 'lib.es2015.promise.d.ts'],
-	['es2015.proxy', 'lib.es2015.proxy.d.ts'],
-	['es2015.reflect', 'lib.es2015.reflect.d.ts'],
-	['es2015.symbol', 'lib.es2015.symbol.d.ts'],
-	['es2015.symbol.wellknown', 'lib.es2015.symbol.wellknown.d.ts'],
-	['es2016.array.include', 'lib.es2016.array.include.d.ts'],
-	['es2016.intl', 'lib.es2016.intl.d.ts'],
-	['es2017.arraybuffer', 'lib.es2017.arraybuffer.d.ts'],
-	['es2017.date', 'lib.es2017.date.d.ts'],
-	['es2017.object', 'lib.es2017.object.d.ts'],
-	['es2017.sharedmemory', 'lib.es2017.sharedmemory.d.ts'],
-	['es2017.string', 'lib.es2017.string.d.ts'],
-	['es2017.intl', 'lib.es2017.intl.d.ts'],
-	['es2017.typedarrays', 'lib.es2017.typedarrays.d.ts'],
-	['es2018.asyncgenerator', 'lib.es2018.asyncgenerator.d.ts'],
-	['es2018.asynciterable', 'lib.es2018.asynciterable.d.ts'],
-	['es2018.intl', 'lib.es2018.intl.d.ts'],
-	['es2018.promise', 'lib.es2018.promise.d.ts'],
-	['es2018.regexp', 'lib.es2018.regexp.d.ts'],
-	['es2019.array', 'lib.es2019.array.d.ts'],
-	['es2019.object', 'lib.es2019.object.d.ts'],
-	['es2019.string', 'lib.es2019.string.d.ts'],
-	['es2019.symbol', 'lib.es2019.symbol.d.ts'],
-	['es2019.intl', 'lib.es2019.intl.d.ts'],
-	['es2020.bigint', 'lib.es2020.bigint.d.ts'],
-	['es2020.date', 'lib.es2020.date.d.ts'],
-	['es2020.promise', 'lib.es2020.promise.d.ts'],
-	['es2020.sharedmemory', 'lib.es2020.sharedmemory.d.ts'],
-	['es2020.string', 'lib.es2020.string.d.ts'],
-	['es2020.symbol.wellknown', 'lib.es2020.symbol.wellknown.d.ts'],
-	['es2020.intl', 'lib.es2020.intl.d.ts'],
-	['es2020.number', 'lib.es2020.number.d.ts'],
-	['es2021.promise', 'lib.es2021.promise.d.ts'],
-	['es2021.string', 'lib.es2021.string.d.ts'],
-	['es2021.weakref', 'lib.es2021.weakref.d.ts'],
-	['es2021.intl', 'lib.es2021.intl.d.ts'],
-	['es2022.array', 'lib.es2022.array.d.ts'],
-	['es2022.error', 'lib.es2022.error.d.ts'],
-	['es2022.intl', 'lib.es2022.intl.d.ts'],
-	['es2022.object', 'lib.es2022.object.d.ts'],
-	['es2022.string', 'lib.es2022.string.d.ts'],
-	['es2022.regexp', 'lib.es2022.regexp.d.ts'],
-	['es2023.array', 'lib.es2023.array.d.ts'],
-	['es2023.collection', 'lib.es2023.collection.d.ts'],
-	['es2023.intl', 'lib.es2023.intl.d.ts'],
-	['es2024.arraybuffer', 'lib.es2024.arraybuffer.d.ts'],
-	['es2024.collection', 'lib.es2024.collection.d.ts'],
-	['es2024.object', 'lib.es2024.object.d.ts'],
-	['es2024.promise', 'lib.es2024.promise.d.ts'],
-	['es2024.regexp', 'lib.es2024.regexp.d.ts'],
-	['es2024.sharedmemory', 'lib.es2024.sharedmemory.d.ts'],
-	['es2024.string', 'lib.es2024.string.d.ts'],
-	['es2025.collection', 'lib.es2025.collection.d.ts'],
-	['es2025.float16', 'lib.es2025.float16.d.ts'],
-	['es2025.intl', 'lib.es2025.intl.d.ts'],
-	['es2025.iterator', 'lib.es2025.iterator.d.ts'],
-	['es2025.promise', 'lib.es2025.promise.d.ts'],
-	['es2025.regexp', 'lib.es2025.regexp.d.ts'],
-	['es2026.array', 'lib.es2026.array.d.ts'],
-	['es2026.collection', 'lib.es2026.collection.d.ts'],
-	['es2026.error', 'lib.es2026.error.d.ts'],
-	['es2026.iterator', 'lib.es2026.iterator.d.ts'],
-	['es2026.json', 'lib.es2026.json.d.ts'],
-	['es2026.math', 'lib.es2026.math.d.ts'],
-	['es2026.typedarrays', 'lib.es2026.typedarrays.d.ts'],
-	['esnext.asynciterable', 'lib.es2018.asynciterable.d.ts'],
-	['esnext.symbol', 'lib.es2019.symbol.d.ts'],
-	['esnext.bigint', 'lib.es2020.bigint.d.ts'],
-	['esnext.weakref', 'lib.es2021.weakref.d.ts'],
-	['esnext.object', 'lib.es2024.object.d.ts'],
-	['esnext.regexp', 'lib.es2024.regexp.d.ts'],
-	['esnext.string', 'lib.es2024.string.d.ts'],
-	['esnext.float16', 'lib.es2025.float16.d.ts'],
-	['esnext.array', 'lib.es2026.array.d.ts'],
-	['esnext.collection', 'lib.es2026.collection.d.ts'],
-	['esnext.error', 'lib.es2026.error.d.ts'],
-	['esnext.typedarrays', 'lib.es2026.typedarrays.d.ts'],
-	['esnext.iterator', 'lib.esnext.iterator.d.ts'],
-	['esnext.promise', 'lib.esnext.promise.d.ts'],
-	['esnext.date', 'lib.esnext.date.d.ts'],
-	['esnext.decorators', 'lib.esnext.decorators.d.ts'],
-	['esnext.disposable', 'lib.esnext.disposable.d.ts'],
-	['esnext.intl', 'lib.esnext.intl.d.ts'],
-	['esnext.modulesource', 'lib.esnext.modulesource.d.ts'],
-	['esnext.sharedmemory', 'lib.esnext.sharedmemory.d.ts'],
-	['esnext.temporal', 'lib.esnext.temporal.d.ts'],
-	['decorators', 'lib.decorators.d.ts'],
-	['decorators.legacy', 'lib.decorators.legacy.d.ts'],
-]
+	['es5', 'lib.es5.d.ts']!,
+	['es6', 'lib.es2015.d.ts']!,
+	['es2015', 'lib.es2015.d.ts']!,
+	['es7', 'lib.es2016.d.ts']!,
+	['es2016', 'lib.es2016.d.ts']!,
+	['es2017', 'lib.es2017.d.ts']!,
+	['es2018', 'lib.es2018.d.ts']!,
+	['es2019', 'lib.es2019.d.ts']!,
+	['es2020', 'lib.es2020.d.ts']!,
+	['es2021', 'lib.es2021.d.ts']!,
+	['es2022', 'lib.es2022.d.ts']!,
+	['es2023', 'lib.es2023.d.ts']!,
+	['es2024', 'lib.es2024.d.ts']!,
+	['es2025', 'lib.es2025.d.ts']!,
+	['es2026', 'lib.es2026.d.ts']!,
+	['esnext', 'lib.esnext.d.ts']!,
+	['dom', 'lib.dom.d.ts']!,
+	['dom.iterable', 'lib.dom.iterable.d.ts']!,
+	['dom.asynciterable', 'lib.dom.asynciterable.d.ts']!,
+	['webworker', 'lib.webworker.d.ts']!,
+	['webworker.importscripts', 'lib.webworker.importscripts.d.ts']!,
+	['webworker.iterable', 'lib.webworker.iterable.d.ts']!,
+	['webworker.asynciterable', 'lib.webworker.asynciterable.d.ts']!,
+	['scripthost', 'lib.scripthost.d.ts']!,
+	['es2015.core', 'lib.es2015.core.d.ts']!,
+	['es2015.collection', 'lib.es2015.collection.d.ts']!,
+	['es2015.generator', 'lib.es2015.generator.d.ts']!,
+	['es2015.iterable', 'lib.es2015.iterable.d.ts']!,
+	['es2015.promise', 'lib.es2015.promise.d.ts']!,
+	['es2015.proxy', 'lib.es2015.proxy.d.ts']!,
+	['es2015.reflect', 'lib.es2015.reflect.d.ts']!,
+	['es2015.symbol', 'lib.es2015.symbol.d.ts']!,
+	['es2015.symbol.wellknown', 'lib.es2015.symbol.wellknown.d.ts']!,
+	['es2016.array.include', 'lib.es2016.array.include.d.ts']!,
+	['es2016.intl', 'lib.es2016.intl.d.ts']!,
+	['es2017.arraybuffer', 'lib.es2017.arraybuffer.d.ts']!,
+	['es2017.date', 'lib.es2017.date.d.ts']!,
+	['es2017.object', 'lib.es2017.object.d.ts']!,
+	['es2017.sharedmemory', 'lib.es2017.sharedmemory.d.ts']!,
+	['es2017.string', 'lib.es2017.string.d.ts']!,
+	['es2017.intl', 'lib.es2017.intl.d.ts']!,
+	['es2017.typedarrays', 'lib.es2017.typedarrays.d.ts']!,
+	['es2018.asyncgenerator', 'lib.es2018.asyncgenerator.d.ts']!,
+	['es2018.asynciterable', 'lib.es2018.asynciterable.d.ts']!,
+	['es2018.intl', 'lib.es2018.intl.d.ts']!,
+	['es2018.promise', 'lib.es2018.promise.d.ts']!,
+	['es2018.regexp', 'lib.es2018.regexp.d.ts']!,
+	['es2019.array', 'lib.es2019.array.d.ts']!,
+	['es2019.object', 'lib.es2019.object.d.ts']!,
+	['es2019.string', 'lib.es2019.string.d.ts']!,
+	['es2019.symbol', 'lib.es2019.symbol.d.ts']!,
+	['es2019.intl', 'lib.es2019.intl.d.ts']!,
+	['es2020.bigint', 'lib.es2020.bigint.d.ts']!,
+	['es2020.date', 'lib.es2020.date.d.ts']!,
+	['es2020.promise', 'lib.es2020.promise.d.ts']!,
+	['es2020.sharedmemory', 'lib.es2020.sharedmemory.d.ts']!,
+	['es2020.string', 'lib.es2020.string.d.ts']!,
+	['es2020.symbol.wellknown', 'lib.es2020.symbol.wellknown.d.ts']!,
+	['es2020.intl', 'lib.es2020.intl.d.ts']!,
+	['es2020.number', 'lib.es2020.number.d.ts']!,
+	['es2021.promise', 'lib.es2021.promise.d.ts']!,
+	['es2021.string', 'lib.es2021.string.d.ts']!,
+	['es2021.weakref', 'lib.es2021.weakref.d.ts']!,
+	['es2021.intl', 'lib.es2021.intl.d.ts']!,
+	['es2022.array', 'lib.es2022.array.d.ts']!,
+	['es2022.error', 'lib.es2022.error.d.ts']!,
+	['es2022.intl', 'lib.es2022.intl.d.ts']!,
+	['es2022.object', 'lib.es2022.object.d.ts']!,
+	['es2022.string', 'lib.es2022.string.d.ts']!,
+	['es2022.regexp', 'lib.es2022.regexp.d.ts']!,
+	['es2023.array', 'lib.es2023.array.d.ts']!,
+	['es2023.collection', 'lib.es2023.collection.d.ts']!,
+	['es2023.intl', 'lib.es2023.intl.d.ts']!,
+	['es2024.arraybuffer', 'lib.es2024.arraybuffer.d.ts']!,
+	['es2024.collection', 'lib.es2024.collection.d.ts']!,
+	['es2024.object', 'lib.es2024.object.d.ts']!,
+	['es2024.promise', 'lib.es2024.promise.d.ts']!,
+	['es2024.regexp', 'lib.es2024.regexp.d.ts']!,
+	['es2024.sharedmemory', 'lib.es2024.sharedmemory.d.ts']!,
+	['es2024.string', 'lib.es2024.string.d.ts']!,
+	['es2025.collection', 'lib.es2025.collection.d.ts']!,
+	['es2025.float16', 'lib.es2025.float16.d.ts']!,
+	['es2025.intl', 'lib.es2025.intl.d.ts']!,
+	['es2025.iterator', 'lib.es2025.iterator.d.ts']!,
+	['es2025.promise', 'lib.es2025.promise.d.ts']!,
+	['es2025.regexp', 'lib.es2025.regexp.d.ts']!,
+	['es2026.array', 'lib.es2026.array.d.ts']!,
+	['es2026.collection', 'lib.es2026.collection.d.ts']!,
+	['es2026.error', 'lib.es2026.error.d.ts']!,
+	['es2026.iterator', 'lib.es2026.iterator.d.ts']!,
+	['es2026.json', 'lib.es2026.json.d.ts']!,
+	['es2026.math', 'lib.es2026.math.d.ts']!,
+	['es2026.typedarrays', 'lib.es2026.typedarrays.d.ts']!,
+	['esnext.asynciterable', 'lib.es2018.asynciterable.d.ts']!,
+	['esnext.symbol', 'lib.es2019.symbol.d.ts']!,
+	['esnext.bigint', 'lib.es2020.bigint.d.ts']!,
+	['esnext.weakref', 'lib.es2021.weakref.d.ts']!,
+	['esnext.object', 'lib.es2024.object.d.ts']!,
+	['esnext.regexp', 'lib.es2024.regexp.d.ts']!,
+	['esnext.string', 'lib.es2024.string.d.ts']!,
+	['esnext.float16', 'lib.es2025.float16.d.ts']!,
+	['esnext.array', 'lib.es2026.array.d.ts']!,
+	['esnext.collection', 'lib.es2026.collection.d.ts']!,
+	['esnext.error', 'lib.es2026.error.d.ts']!,
+	['esnext.typedarrays', 'lib.es2026.typedarrays.d.ts']!,
+	['esnext.iterator', 'lib.esnext.iterator.d.ts']!,
+	['esnext.promise', 'lib.esnext.promise.d.ts']!,
+	['esnext.date', 'lib.esnext.date.d.ts']!,
+	['esnext.decorators', 'lib.esnext.decorators.d.ts']!,
+	['esnext.disposable', 'lib.esnext.disposable.d.ts']!,
+	['esnext.intl', 'lib.esnext.intl.d.ts']!,
+	['esnext.modulesource', 'lib.esnext.modulesource.d.ts']!,
+	['esnext.sharedmemory', 'lib.esnext.sharedmemory.d.ts']!,
+	['esnext.temporal', 'lib.esnext.temporal.d.ts']!,
+	['decorators', 'lib.decorators.d.ts']!,
+	['decorators.legacy', 'lib.decorators.legacy.d.ts']!,
+]!
 
 pub fn get_lib_file_name(lib_name string) ?string {
 	lower := fs.to_file_name_lower_case(lib_name)
@@ -1007,104 +1008,107 @@ pub:
 	deprecated bool
 }
 
-const enum_entries_target = [
-	EnumEntry{'es5', int(ScriptTarget.es5), true},
-	EnumEntry{'es6', int(ScriptTarget.es2015), false},
-	EnumEntry{'es2015', int(ScriptTarget.es2015), false},
-	EnumEntry{'es2016', int(ScriptTarget.es2016), false},
-	EnumEntry{'es2017', int(ScriptTarget.es2017), false},
-	EnumEntry{'es2018', int(ScriptTarget.es2018), false},
-	EnumEntry{'es2019', int(ScriptTarget.es2019), false},
-	EnumEntry{'es2020', int(ScriptTarget.es2020), false},
-	EnumEntry{'es2021', int(ScriptTarget.es2021), false},
-	EnumEntry{'es2022', int(ScriptTarget.es2022), false},
-	EnumEntry{'es2023', int(ScriptTarget.es2023), false},
-	EnumEntry{'es2024', int(ScriptTarget.es2024), false},
-	EnumEntry{'es2025', int(ScriptTarget.es2025), false},
-	EnumEntry{'es2026', int(ScriptTarget.es2026), false},
-	EnumEntry{'esnext', int(ScriptTarget.esnext), false},
-]
-
-const enum_entries_module = [
-	EnumEntry{'commonjs', int(ModuleKind.commonjs), false},
-	EnumEntry{'amd', int(ModuleKind.amd), true},
-	EnumEntry{'system', int(ModuleKind.system), true},
-	EnumEntry{'umd', int(ModuleKind.umd), true},
-	EnumEntry{'es6', int(ModuleKind.es2015), false},
-	EnumEntry{'es2015', int(ModuleKind.es2015), false},
-	EnumEntry{'es2020', int(ModuleKind.es2020), false},
-	EnumEntry{'es2022', int(ModuleKind.es2022), false},
-	EnumEntry{'esnext', int(ModuleKind.esnext), false},
-	EnumEntry{'node16', int(ModuleKind.node16), false},
-	EnumEntry{'node18', int(ModuleKind.node18), false},
-	EnumEntry{'node20', int(ModuleKind.node20), false},
-	EnumEntry{'nodenext', int(ModuleKind.nodenext), false},
-	EnumEntry{'preserve', int(ModuleKind.preserve), false},
-]
-
-const enum_entries_module_resolution = [
-	EnumEntry{'node16', int(ModuleResolutionKind.node16), false},
-	EnumEntry{'nodenext', int(ModuleResolutionKind.nodenext), false},
-	EnumEntry{'bundler', int(ModuleResolutionKind.bundler), false},
-	EnumEntry{'classic', int(ModuleResolutionKind.classic), true},
-	EnumEntry{'node', int(ModuleResolutionKind.node10), true},
-	EnumEntry{'node10', int(ModuleResolutionKind.node10), true},
-]
-
-const enum_entries_module_detection = [
-	EnumEntry{'auto', int(ModuleDetectionKind.auto), false},
-	EnumEntry{'legacy', int(ModuleDetectionKind.legacy), false},
-	EnumEntry{'force', int(ModuleDetectionKind.force), false},
-]
-
-const enum_entries_jsx = [
-	EnumEntry{'preserve', int(JsxEmit.preserve), false},
-	EnumEntry{'react-native', int(JsxEmit.react_native), false},
-	EnumEntry{'react-jsx', int(JsxEmit.react_jsx), false},
-	EnumEntry{'react-jsxdev', int(JsxEmit.react_jsxdev), false},
-	EnumEntry{'react', int(JsxEmit.react), false},
-]
-
-const enum_entries_new_line = [
-	EnumEntry{'crlf', int(NewLineKind.crlf), false},
-	EnumEntry{'lf', int(NewLineKind.lf), false},
-]
-
-const enum_entries_watch_file = [
-	EnumEntry{'fixedpollinginterval', int(WatchFileKind.fixed_polling_interval), false},
-	EnumEntry{'prioritypollinginterval', int(WatchFileKind.priority_polling_interval), false},
-	EnumEntry{'dynamicprioritypolling', int(WatchFileKind.dynamic_priority_polling), false},
-	EnumEntry{'fixedchunksizepolling', int(WatchFileKind.fixed_chunk_size_polling), false},
-	EnumEntry{'usefsevents', int(WatchFileKind.use_fs_events), false},
-	EnumEntry{'usefseventsonparentdirectory', int(WatchFileKind.use_fs_events_on_parent_dir), false},
-]
-
-const enum_entries_watch_directory = [
-	EnumEntry{'usefsevents', int(WatchDirectoryKind.use_fs_events), false},
-	EnumEntry{'fixedpollinginterval', int(WatchDirectoryKind.fixed_polling_interval), false},
-	EnumEntry{'dynamicprioritypolling', int(WatchDirectoryKind.dynamic_priority_polling), false},
-	EnumEntry{'fixedchunksizepolling', int(WatchDirectoryKind.fixed_chunk_size_polling), false},
-]
-
-const enum_entries_fallback_polling = [
-	EnumEntry{'fixedinterval', int(PollingKind.fixed_interval), false},
-	EnumEntry{'priorityinterval', int(PollingKind.priority_interval), false},
-	EnumEntry{'dynamicpriority', int(PollingKind.dynamic_priority), false},
-	EnumEntry{'fixedchunksize', int(PollingKind.fixed_chunk_size), false},
-]
-
+@[noinline]
 pub fn option_enum_entries(option_name string) []EnumEntry {
 	return match option_name {
-		'target' { enum_entries_target }
-		'module' { enum_entries_module }
-		'moduleResolution' { enum_entries_module_resolution }
-		'moduleDetection' { enum_entries_module_detection }
-		'jsx' { enum_entries_jsx }
-		'newLine' { enum_entries_new_line }
-		'watchFile' { enum_entries_watch_file }
-		'watchDirectory' { enum_entries_watch_directory }
-		'fallbackPolling' { enum_entries_fallback_polling }
-		else { []EnumEntry{} }
+		'target' {
+			[
+				EnumEntry{'es5', int(ScriptTarget.es5), true},
+				EnumEntry{'es6', int(ScriptTarget.es2015), false},
+				EnumEntry{'es2015', int(ScriptTarget.es2015), false},
+				EnumEntry{'es2016', int(ScriptTarget.es2016), false},
+				EnumEntry{'es2017', int(ScriptTarget.es2017), false},
+				EnumEntry{'es2018', int(ScriptTarget.es2018), false},
+				EnumEntry{'es2019', int(ScriptTarget.es2019), false},
+				EnumEntry{'es2020', int(ScriptTarget.es2020), false},
+				EnumEntry{'es2021', int(ScriptTarget.es2021), false},
+				EnumEntry{'es2022', int(ScriptTarget.es2022), false},
+				EnumEntry{'es2023', int(ScriptTarget.es2023), false},
+				EnumEntry{'es2024', int(ScriptTarget.es2024), false},
+				EnumEntry{'es2025', int(ScriptTarget.es2025), false},
+				EnumEntry{'es2026', int(ScriptTarget.es2026), false},
+				EnumEntry{'esnext', int(ScriptTarget.esnext), false},
+			]
+		}
+		'module' {
+			[
+				EnumEntry{'commonjs', int(ModuleKind.commonjs), false},
+				EnumEntry{'amd', int(ModuleKind.amd), true},
+				EnumEntry{'system', int(ModuleKind.system), true},
+				EnumEntry{'umd', int(ModuleKind.umd), true},
+				EnumEntry{'es6', int(ModuleKind.es2015), false},
+				EnumEntry{'es2015', int(ModuleKind.es2015), false},
+				EnumEntry{'es2020', int(ModuleKind.es2020), false},
+				EnumEntry{'es2022', int(ModuleKind.es2022), false},
+				EnumEntry{'esnext', int(ModuleKind.esnext), false},
+				EnumEntry{'node16', int(ModuleKind.node16), false},
+				EnumEntry{'node18', int(ModuleKind.node18), false},
+				EnumEntry{'node20', int(ModuleKind.node20), false},
+				EnumEntry{'nodenext', int(ModuleKind.nodenext), false},
+				EnumEntry{'preserve', int(ModuleKind.preserve), false},
+			]
+		}
+		'moduleResolution' {
+			[
+				EnumEntry{'node16', int(ModuleResolutionKind.node16), false},
+				EnumEntry{'nodenext', int(ModuleResolutionKind.nodenext), false},
+				EnumEntry{'bundler', int(ModuleResolutionKind.bundler), false},
+				EnumEntry{'classic', int(ModuleResolutionKind.classic), true},
+				EnumEntry{'node', int(ModuleResolutionKind.node10), true},
+				EnumEntry{'node10', int(ModuleResolutionKind.node10), true},
+			]
+		}
+		'moduleDetection' {
+			[
+				EnumEntry{'auto', int(ModuleDetectionKind.auto), false},
+				EnumEntry{'legacy', int(ModuleDetectionKind.legacy), false},
+				EnumEntry{'force', int(ModuleDetectionKind.force), false},
+			]
+		}
+		'jsx' {
+			[
+				EnumEntry{'preserve', int(JsxEmit.preserve), false},
+				EnumEntry{'react-native', int(JsxEmit.react_native), false},
+				EnumEntry{'react-jsx', int(JsxEmit.react_jsx), false},
+				EnumEntry{'react-jsxdev', int(JsxEmit.react_jsxdev), false},
+				EnumEntry{'react', int(JsxEmit.react), false},
+			]
+		}
+		'newLine' {
+			[
+				EnumEntry{'crlf', int(NewLineKind.crlf), false},
+				EnumEntry{'lf', int(NewLineKind.lf), false},
+			]
+		}
+		'watchFile' {
+			[
+				EnumEntry{'fixedpollinginterval', int(WatchFileKind.fixed_polling_interval), false},
+				EnumEntry{'prioritypollinginterval', int(WatchFileKind.priority_polling_interval), false},
+				EnumEntry{'dynamicprioritypolling', int(WatchFileKind.dynamic_priority_polling), false},
+				EnumEntry{'fixedchunksizepolling', int(WatchFileKind.fixed_chunk_size_polling), false},
+				EnumEntry{'usefsevents', int(WatchFileKind.use_fs_events), false},
+				EnumEntry{'usefseventsonparentdirectory', int(WatchFileKind.use_fs_events_on_parent_dir), false},
+			]
+		}
+		'watchDirectory' {
+			[
+				EnumEntry{'usefsevents', int(WatchDirectoryKind.use_fs_events), false},
+				EnumEntry{'fixedpollinginterval', int(WatchDirectoryKind.fixed_polling_interval), false},
+				EnumEntry{'dynamicprioritypolling', int(WatchDirectoryKind.dynamic_priority_polling), false},
+				EnumEntry{'fixedchunksizepolling', int(WatchDirectoryKind.fixed_chunk_size_polling), false},
+			]
+		}
+		'fallbackPolling' {
+			[
+				EnumEntry{'fixedinterval', int(PollingKind.fixed_interval), false},
+				EnumEntry{'priorityinterval', int(PollingKind.priority_interval), false},
+				EnumEntry{'dynamicpriority', int(PollingKind.dynamic_priority), false},
+				EnumEntry{'fixedchunksize', int(PollingKind.fixed_chunk_size), false},
+			]
+		}
+		else {
+			[]EnumEntry{}
+		}
 	}
 }
 
@@ -1136,17 +1140,20 @@ fn build_enum_valid_keys_uncached(option_name string) string {
 	return keys.join(', ')
 }
 
+@[noinline]
 pub fn format_enum_valid_keys(option_name string) string {
-	if s := cached_option_tables.enum_valid_keys[option_name] {
-		return s
+	if option_name in ['lib', 'target', 'module', 'moduleResolution', 'moduleDetection', 'jsx',
+		'newLine', 'watchFile', 'watchDirectory', 'fallbackPolling'] {
+		return build_enum_valid_keys_uncached(option_name)
 	}
 	return ''
 }
 
 pub fn common_options_with_build() []OptionDeclaration {
-	return cached_option_tables.common_decls.clone()
+	return get_option_tables().common_decls.clone()
 }
 
+@[noinline]
 fn build_common_options_with_build() []OptionDeclaration {
 	return [
 		OptionDeclaration{
@@ -1393,9 +1400,10 @@ fn build_common_options_with_build() []OptionDeclaration {
 }
 
 pub fn options_declarations() []OptionDeclaration {
-	return cached_option_tables.compiler_decls.clone()
+	return get_option_tables().compiler_decls.clone()
 }
 
+@[noinline]
 fn build_compiler_options_declarations(common []OptionDeclaration) []OptionDeclaration {
 	mut res := []OptionDeclaration{cap: common.len + 115}
 	for c in common {
@@ -2310,13 +2318,14 @@ fn build_compiler_options_declarations(common []OptionDeclaration) []OptionDecla
 }
 
 pub fn build_options_declarations() []OptionDeclaration {
-	return cached_option_tables.build_decls.clone()
+	return get_option_tables().build_decls.clone()
 }
 
 pub fn options_for_build() []OptionDeclaration {
-	return cached_option_tables.build_only_decls.clone()
+	return get_option_tables().build_only_decls.clone()
 }
 
+@[noinline]
 fn build_options_for_build() []OptionDeclaration {
 	return [
 		OptionDeclaration{
@@ -2378,9 +2387,10 @@ fn build_options_for_build() []OptionDeclaration {
 }
 
 pub fn watch_options_declarations() []OptionDeclaration {
-	return cached_option_tables.watch_decls.clone()
+	return get_option_tables().watch_decls.clone()
 }
 
+@[noinline]
 fn build_watch_options_declarations() []OptionDeclaration {
 	return [
 		OptionDeclaration{
@@ -2434,9 +2444,10 @@ fn build_watch_options_declarations() []OptionDeclaration {
 }
 
 pub fn type_acquisition_declarations() []OptionDeclaration {
-	return cached_option_tables.ta_decls.clone()
+	return get_option_tables().ta_decls.clone()
 }
 
+@[noinline]
 fn build_type_acquisition_declarations() []OptionDeclaration {
 	return [
 		OptionDeclaration{
@@ -2462,10 +2473,6 @@ fn build_type_acquisition_declarations() []OptionDeclaration {
 	]
 }
 
-struct ExplicitNullSet {
-	items map[string]bool
-}
-
 struct OptionTablesCache {
 	common_decls          []OptionDeclaration
 	compiler_decls        []OptionDeclaration
@@ -2478,10 +2485,17 @@ struct OptionTablesCache {
 	options_for_build_map OptionNameMap
 	watch_map             OptionNameMap
 	ta_map                OptionNameMap
-	enum_valid_keys       map[string]string
-	empty_nulls           ExplicitNullSet
 }
 
+struct OptionTablesHolder {
+mut:
+	state u32
+	cache &OptionTablesCache = unsafe { nil }
+}
+
+const g_option_tables = &OptionTablesHolder{}
+
+@[noinline]
 fn init_option_tables() OptionTablesCache {
 	common := build_common_options_with_build()
 	compiler := build_compiler_options_declarations(common)
@@ -2490,12 +2504,6 @@ fn init_option_tables() OptionTablesCache {
 	build_all << build_only
 	watch := build_watch_options_declarations()
 	ta := build_type_acquisition_declarations()
-
-	mut valid_keys := map[string]string{}
-	for k in ['lib', 'target', 'module', 'moduleResolution', 'moduleDetection', 'jsx', 'newLine',
-		'watchFile', 'watchDirectory', 'fallbackPolling'] {
-		valid_keys[k] = build_enum_valid_keys_uncached(k)
-	}
 
 	return OptionTablesCache{
 		common_decls:          common
@@ -2509,25 +2517,49 @@ fn init_option_tables() OptionTablesCache {
 		options_for_build_map: new_option_name_map(build_only)
 		watch_map:             new_option_name_map(watch)
 		ta_map:                new_option_name_map(ta)
-		enum_valid_keys:       valid_keys
-		empty_nulls:           ExplicitNullSet{
-			items: map[string]bool{}
-		}
 	}
 }
 
-const cached_option_tables = init_option_tables()
+@[noinline]
+fn init_option_tables_slow() &OptionTablesCache {
+	mut h := unsafe { g_option_tables }
+	for {
+		st := stdatomic.load_u32(&h.state)
+		if st == 2 {
+			return h.cache
+		}
+		if st == 0 && stdatomic.compare_and_swap_u32(&h.state, 0, 1) {
+			mut c := unsafe { &OptionTablesCache(malloc(int(sizeof(OptionTablesCache)))) }
+			unsafe {
+				*c = init_option_tables()
+			}
+			h.cache = c
+			stdatomic.store_u32(&h.state, 2)
+			return c
+		}
+	}
+	return h.cache
+}
+
+@[inline]
+fn get_option_tables() &OptionTablesCache {
+	h := unsafe { g_option_tables }
+	if stdatomic.load_u32(&h.state) == 2 {
+		return h.cache
+	}
+	return init_option_tables_slow()
+}
 
 fn get_compiler_option_name_map() &OptionNameMap {
-	return &cached_option_tables.compiler_map
+	return &get_option_tables().compiler_map
 }
 
 fn get_watch_option_name_map() &OptionNameMap {
-	return &cached_option_tables.watch_map
+	return &get_option_tables().watch_map
 }
 
 fn get_ta_option_name_map() &OptionNameMap {
-	return &cached_option_tables.ta_map
+	return &get_option_tables().ta_map
 }
 
 // ============================================================================
@@ -2925,10 +2957,14 @@ fn json_to_string_array(val JsonValue) ?[]string {
 	return json_to_string_array_ptr(&val)
 }
 
+struct ExplicitNullSet {
+	items map[string]bool
+}
+
 // merge_compiler_options merges source into target, respecting explicit nulls in raw_compiler_options.
 pub fn merge_compiler_options(mut target CompilerOptions, source &CompilerOptions, raw_compiler_options JsonValue) {
 	mut has_nulls := false
-	mut explicit_nulls := &cached_option_tables.empty_nulls
+	mut explicit_nulls := ExplicitNullSet{}
 	if raw_compiler_options.kind == .object_kind {
 		for prop in raw_compiler_options.properties {
 			if prop.value.kind == .null_kind {
@@ -2943,7 +2979,7 @@ pub fn merge_compiler_options(mut target CompilerOptions, source &CompilerOption
 					local_nulls[prop.key] = true
 				}
 			}
-			explicit_nulls = &ExplicitNullSet{
+			explicit_nulls = ExplicitNullSet{
 				items: local_nulls
 			}
 		}
@@ -3595,10 +3631,11 @@ pub mut:
 }
 
 pub fn parse_command_line(args []string, host fs.VFS, current_dir string) ParsedCliResult {
+	tables := get_option_tables()
 	mut state := CliParseState{
-		compiler_map:  cached_option_tables.compiler_map
-		watch_map:     cached_option_tables.watch_map
-		build_map:     cached_option_tables.options_for_build_map
+		compiler_map:  tables.compiler_map
+		watch_map:     tables.watch_map
+		build_map:     tables.options_for_build_map
 		is_build_mode: false
 		host:          host
 		current_dir:   current_dir
@@ -3613,10 +3650,11 @@ pub fn parse_command_line(args []string, host fs.VFS, current_dir string) Parsed
 }
 
 pub fn parse_build_command_line(args []string, host fs.VFS, current_dir string) ParsedBuildCommandLine {
+	tables := get_option_tables()
 	mut state := CliParseState{
-		compiler_map:  cached_option_tables.build_map
-		watch_map:     cached_option_tables.watch_map
-		build_map:     cached_option_tables.compiler_map
+		compiler_map:  tables.build_map
+		watch_map:     tables.watch_map
+		build_map:     tables.compiler_map
 		is_build_mode: true
 		host:          host
 		current_dir:   current_dir
