@@ -75,11 +75,12 @@ fn compute_tp_bloom_mask(type_params []mem.TypeId) u64 {
 	return m
 }
 
-const inf_unrelated_cache_size = 1024
-const inf_unrelated_cache_mask = u32(1023)
-const inf_memo_cache_size = 1024
-const inf_memo_cache_mask = u32(1023)
+const inf_unrelated_cache_size = 256
+const inf_unrelated_cache_mask = u32(255)
+const inf_memo_cache_size = 256
+const inf_memo_cache_mask = u32(255)
 const inf_memo_min_steps = u32(8)
+const inf_memo_overflow_min_steps = u32(16)
 const inf_memo_max_deltas_per_walk = 32
 const inf_memo_max_deltas_total = 8192
 
@@ -2190,7 +2191,12 @@ fn (mut c Checker) infer_types_memo_root(mut ctx InferenceContext, source mem.Ty
 	ctx.memo_cur_tag = 0
 	param_hit := ctx.memo_param_hit
 	ctx.memo_param_hit = prev_param_hit || param_hit
-	if ctx.memo_steps - steps0 >= inf_memo_min_steps {
+	min_steps := if ctx.memo_entries.len == 0 && c.inf_ctx_used > c.inf_ctx_pool.len {
+		inf_memo_overflow_min_steps
+	} else {
+		inf_memo_min_steps
+	}
+	if ctx.memo_steps - steps0 >= min_steps {
 		c.infer_types_memo_commit_empty_prior(mut ctx, source, target, contravariant, param_hit,
 			cseq0, dseq0, lim0, diag0, sup0)
 	}
@@ -3586,6 +3592,9 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	}
 	sd := c.store.get(source)
 	td := c.store.get(target)
+	if sd.type0 == mem.nil_type_id || td.type0 == mem.nil_type_id {
+		return false
+	}
 	base_sym_id := c.store.get(sd.type0).symbol
 	if base_sym_id == nil_global_symbol_id {
 		return false
@@ -3596,25 +3605,6 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	}
 	t_sym := c.store.get(td.type0).symbol
 	if t_sym == nil_global_symbol_id {
-		return false
-	}
-	mut has_any_heritage := false
-	for d in decls {
-		sf := c.env.source_file(d.file_id)
-		if isnil(sf) {
-			continue
-		}
-		dk := sf.kind(d.node)
-		if dk !in [.interface_declaration, .class_declaration, .class_expression] {
-			continue
-		}
-		clauses := sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)
-		if sf.tree.list_len(clauses) > 0 {
-			has_any_heritage = true
-			break
-		}
-	}
-	if !has_any_heritage {
 		return false
 	}
 	mut mapper_built := false
@@ -3647,23 +3637,25 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 				if bty == mem.nil_type_id {
 					continue
 				}
-				if !mapper_built {
-					mapper_built = true
-					src_tps := c.get_type_parameters_of_type(sd.type0)
-					if src_tps.len > 0 {
-						src_raw_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
-						src_args := c.pad_type_arguments_with_defaults(src_tps, if src_raw_args.len > src_tps.len {
-							src_raw_args[..src_tps.len]
-						} else {
-							src_raw_args
-						})
-						if src_args.len == src_tps.len {
-							src_mapper = c.store.create_type_mapper(src_tps, src_args)
+				if (c.store.get_tp_var_bits(bty) & 3) != 1 {
+					if !mapper_built {
+						mapper_built = true
+						src_tps := c.get_type_parameters_of_type(sd.type0)
+						if src_tps.len > 0 {
+							src_raw_args := c.store.type_list_slice(sd.scalar0, sd.scalar1)
+							src_args := c.pad_type_arguments_with_defaults(src_tps, if src_raw_args.len > src_tps.len {
+								src_raw_args[..src_tps.len]
+							} else {
+								src_raw_args
+							})
+							if src_args.len == src_tps.len {
+								src_mapper = c.store.create_type_mapper(src_tps, src_args)
+							}
 						}
 					}
-				}
-				if src_mapper != nil_mapper_id {
-					bty = c.instantiate_type(bty, src_mapper)
+					if src_mapper != nil_mapper_id {
+						bty = c.instantiate_type(bty, src_mapper)
+					}
 				}
 				bd := c.store.get(bty)
 				if bd.kind == .type_reference && c.same_target_symbol(bd.type0, td.type0) {
@@ -4701,6 +4693,51 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 		mem.nil_type_id)
 }
 
+@[noinline]
+fn (mut c Checker) build_sig_default_mapper_slow(sig &SignatureData, explicit_type_args []mem.TypeId) MapperId {
+	tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+	n_tps := tps.len
+	mut s_tps := [8]mem.TypeId{}
+	mut s_vals := [8]mem.TypeId{}
+	mut h_tps := if n_tps > 8 { []mem.TypeId{cap: n_tps} } else { empty_view[mem.TypeId]() }
+	mut h_vals := if n_tps > 8 { []mem.TypeId{cap: n_tps} } else { empty_view[mem.TypeId]() }
+	mut n_sub := 0
+	for ti, tp in tps {
+		mut val := if ti < explicit_type_args.len {
+			explicit_type_args[ti]
+		} else {
+			c.store.get(tp).type1
+		}
+		if val == mem.nil_type_id {
+			val = c.get_constraint_of_type_parameter(tp)
+		}
+		if val != mem.nil_type_id && val != tp {
+			if n_tps <= 8 {
+				s_tps[n_sub] = tp
+				s_vals[n_sub] = val
+				n_sub++
+			} else {
+				h_tps << tp
+				h_vals << val
+			}
+		}
+	}
+	mut mapper := nil_mapper_id
+	if n_tps <= 8 && n_sub > 0 {
+		mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_tps[0] }, n_sub),
+			ptr_view(unsafe { &s_vals[0] }, n_sub))
+	} else if h_tps.len > 0 {
+		mapper = c.store.create_type_mapper(h_tps, h_vals)
+	}
+	if n_tps > 8 {
+		unsafe {
+			h_tps.free()
+			h_vals.free()
+		}
+	}
+	return mapper
+}
+
 fn (mut c Checker) effective_sig_min_arg_count(sig_id mem.SignatureId, explicit_type_args []mem.TypeId, arg_count int) int {
 	raw_min := int(c.get_sig_min_arg_count(sig_id))
 	if arg_count >= raw_min || raw_min <= 0 {
@@ -4711,47 +4748,7 @@ fn (mut c Checker) effective_sig_min_arg_count(sig_id mem.SignatureId, explicit_
 		return raw_min
 	}
 	mut mapper := nil_mapper_id
-	if sig.type_params_len > 0 {
-		tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-		n_tps := tps.len
-		mut s_tps := [8]mem.TypeId{}
-		mut s_vals := [8]mem.TypeId{}
-		mut h_tps := if n_tps > 8 { []mem.TypeId{cap: n_tps} } else { empty_view[mem.TypeId]() }
-		mut h_vals := if n_tps > 8 { []mem.TypeId{cap: n_tps} } else { empty_view[mem.TypeId]() }
-		mut n_sub := 0
-		for ti, tp in tps {
-			mut val := if ti < explicit_type_args.len {
-				explicit_type_args[ti]
-			} else {
-				c.store.get(tp).type1
-			}
-			if val == mem.nil_type_id {
-				val = c.get_constraint_of_type_parameter(tp)
-			}
-			if val != mem.nil_type_id && val != tp {
-				if n_tps <= 8 {
-					s_tps[n_sub] = tp
-					s_vals[n_sub] = val
-					n_sub++
-				} else {
-					h_tps << tp
-					h_vals << val
-				}
-			}
-		}
-		if n_tps <= 8 && n_sub > 0 {
-			mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_tps[0] }, n_sub),
-				ptr_view(unsafe { &s_vals[0] }, n_sub))
-		} else if h_tps.len > 0 {
-			mapper = c.store.create_type_mapper(h_tps, h_vals)
-		}
-		if n_tps > 8 {
-			unsafe {
-				h_tps.free()
-				h_vals.free()
-			}
-		}
-	}
+	mut mapper_init := sig.type_params_len == 0
 	mut eff_min := raw_min
 	for eff_min > arg_count {
 		raw_pt := c.get_sig_param_type_raw(sig_id, u32(eff_min - 1))
@@ -4761,7 +4758,11 @@ fn (mut c Checker) effective_sig_min_arg_count(sig_id mem.SignatureId, explicit_
 			&& raw_k !in [.type_reference, .union, .intersection, .mapped] {
 			break
 		}
-		mut eff_pt := if mapper != nil_mapper_id {
+		if !mapper_init && (c.store.get_tp_var_bits(raw_pt) & 3) != 1 {
+			mapper_init = true
+			mapper = c.build_sig_default_mapper_slow(sig, explicit_type_args)
+		}
+		mut eff_pt := if mapper != nil_mapper_id && (c.store.get_tp_var_bits(raw_pt) & 3) != 1 {
 			c.instantiate_type(raw_pt, mapper)
 		} else {
 			raw_pt
