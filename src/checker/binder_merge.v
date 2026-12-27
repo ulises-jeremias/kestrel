@@ -1016,11 +1016,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 			}
 			if total_members > 8 {
 				env.member_map.free()
-				env.member_map = mem.new_flat_map_u64[GlobalSymbolId]((total_members * 2) / 3 + 32)
+				env.member_map = mem.new_flat_map_u64[GlobalSymbolId](total_members + 32)
 			}
 			if total_exports > 8 {
 				env.export_map.free()
-				env.export_map = mem.new_flat_map_u64[GlobalSymbolId]((total_exports * 2) / 3 + 32)
+				env.export_map = mem.new_flat_map_u64[GlobalSymbolId](total_exports + 32)
 			}
 			if total_members >= 1024 && total_exports >= 1024 {
 				m_th := spawn populate_edge_map_workers(&env.member_map, w_outs, n_workers, false)
@@ -1320,7 +1320,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 				if mod_name.starts_with('.') || mod_name.starts_with('/') {
 					target_fid = env.resolve_module_specifier(sf.file_id, mod_name)
 				} else {
-					env.ensure_bare_spec_to_fid()
+					if !env.bare_spec_ready {
+						env.ensure_bare_spec_to_fid_for_augs(aug_file_indices)
+					}
 					if bf_fid := env.bare_spec_to_fid[mod_name] {
 						target_fid = bf_fid
 					}
@@ -1840,7 +1842,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 								first_m = eid
 							}
 						} else if !mtbl.use_small || mtbl.small_len > 1 {
-							ml := table_entry_count_fast(bf, mtbl)
+							ml := if mtbl.use_small {
+								int(mtbl.small_len)
+							} else {
+								table_entry_count_fast(bf, mtbl)
+							}
 							if ml > 0 {
 								if _unlikely_(edge_cursor + u32(ml) > edge_end) {
 									edge_cursor, edge_end = env.refill_worker_edges(ml,
@@ -1888,7 +1894,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, heavy_len int, n_
 								first_e = eid
 							}
 						} else if !etbl.use_small || etbl.small_len > 1 {
-							el := table_entry_count_fast(bf, etbl)
+							el := if etbl.use_small {
+								int(etbl.small_len)
+							} else {
+								table_entry_count_fast(bf, etbl)
+							}
 							if el > 0 {
 								if _unlikely_(edge_cursor + u32(el) > edge_end) {
 									edge_cursor, edge_end = env.refill_worker_edges(el,
@@ -2843,14 +2853,72 @@ pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec str
 }
 
 @[noinline]
-fn (mut env ProgramEnv) ensure_bare_spec_to_fid() {
-	if env.bare_spec_ready || env.resolved_import_pairs_len == 0
-		|| isnil(env.resolved_import_pairs) {
-		env.bare_spec_ready = true
+fn (mut env ProgramEnv) ensure_bare_spec_to_fid_for_augs(aug_file_indices []int) {
+	if env.bare_spec_ready {
 		return
 	}
 	env.bare_spec_ready = true
+	if env.resolved_import_pairs_len == 0 || isnil(env.resolved_import_pairs) {
+		return
+	}
+	if isnil(env.atoms) {
+		return
+	}
+	mut need_atoms := []mem.AtomId{}
+	mut len_mask := u64(0)
+	mut has_long := false
+	mut c0_mask := [4]u64{}
+	for f_idx in aug_file_indices {
+		bf := env.bound_files[f_idx]
+		sf := env.files[f_idx]
+		for aug_node in bf.module_augmentations {
+			name_node := sf.tree.name_of(aug_node)
+			if name_node == mem.nil_node_id {
+				continue
+			}
+			mod_name := strip_quotes(sf.tree.text_of(name_node))
+			if mod_name.len == 0 || mod_name[0] == `.` || mod_name[0] == `/` {
+				continue
+			}
+			if is_global_aug_node(sf, aug_node) {
+				continue
+			}
+			if env.resolved_import_nodes.contains((u64(sf.file_id) << 32) | u64(name_node))
+				|| env.resolved_import_nodes.contains((u64(sf.file_id) << 32) | u64(aug_node)) {
+				continue
+			}
+			atom := env.intern_atom(mod_name)
+			if atom == mem.empty_atom_id {
+				continue
+			}
+			mut seen := false
+			for na in need_atoms {
+				if na == atom {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				need_atoms << atom
+				if mod_name.len < 64 {
+					len_mask |= u64(1) << u64(mod_name.len)
+				} else {
+					has_long = true
+				}
+				c0 := u8(mod_name[0])
+				c0_mask[c0 >> 6] |= u64(1) << (c0 & 63)
+			}
+		}
+	}
+	need_cnt := need_atoms.len
+	if need_cnt == 0 {
+		unsafe {
+			need_atoms.free()
+		}
+		return
+	}
 	n := env.resolved_import_pairs_len
+	mut found_cnt := 0
 	mut last_src_fid := mem.nil_file_id
 	mut last_src_sf := unsafe { &ast.SourceFileData(nil) }
 	for pi in 0 .. n {
@@ -2874,18 +2942,42 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid() {
 				ms := sf.tree.get_node_field_row(nid, &ast.slot_module_specifier)
 				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
 			}
-			if raw_spec.len >= 3 && (raw_spec[0] == `"` || raw_spec[0] == `'`) {
-				c0 := raw_spec[1]
-				if c0 == `.` || c0 == `/` {
+			clean := strip_quotes(raw_spec)
+			if clean.len == 0 {
+				continue
+			}
+			c0 := u8(clean[0])
+			if (c0_mask[c0 >> 6] & (u64(1) << (c0 & 63))) == 0 {
+				continue
+			}
+			if clean.len < 64 {
+				if ((len_mask >> u64(clean.len)) & 1) == 0 {
 					continue
 				}
+			} else if !has_long {
+				continue
 			}
-			clean := strip_quotes(raw_spec)
-			if clean.len > 0 && clean[0] != `.` && clean[0] != `/`
-				&& clean !in env.bare_spec_to_fid {
-				env.bare_spec_to_fid[clean] = dst_fid
+			mut a := unsafe { env.atoms }
+			if catom := a.get(clean) {
+				mut matched := false
+				for na in need_atoms {
+					if na == catom {
+						matched = true
+						break
+					}
+				}
+				if matched && clean !in env.bare_spec_to_fid {
+					env.bare_spec_to_fid[clean] = dst_fid
+					found_cnt++
+					if found_cnt >= need_cnt {
+						break
+					}
+				}
 			}
 		}
+	}
+	unsafe {
+		need_atoms.free()
 	}
 }
 
@@ -2950,10 +3042,6 @@ fn (env &ProgramEnv) ensure_resolved_import_specs() {
 						}
 						mut_env.resolved_import_specs.set((u64(src_fid) << 32) | u64(satom),
 							dst_fid)
-						if !mut_env.bare_spec_ready && clean[0] != `.` && clean[0] != `/`
-							&& clean !in mut_env.bare_spec_to_fid {
-							mut_env.bare_spec_to_fid[clean] = dst_fid
-						}
 					}
 				}
 			}

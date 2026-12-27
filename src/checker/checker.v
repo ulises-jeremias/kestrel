@@ -706,21 +706,30 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	} else {
 		unsafe { nil }
 	}
+	fast_nt_cap := if is_tiny_prog {
+		512
+	} else if is_small_prog {
+		1024
+	} else {
+		2048
+	}
 	mut c := &Checker{
-		worker_id:        worker_id
-		env:              unsafe { env }
-		cancel:           unsafe { cancel }
-		store:            eff_store
-		owns_store:       isnil(store)
-		relations:        rels
-		rules:            new_shared_rules(mode, alone)
-		shared_sym_types: unsafe { shared_syms }
-		inst_l1:          inst_l1_ptr
-		inst_l1_mask:     if use_l1 { u64(inst_cap - 1) } else { 0 }
-		sig_inst_l1:      sig_l1_ptr
-		sig_inst_l1_mask: if use_l1 { u64(sig_cap - 1) } else { 0 }
-		res_sym_l1:       res_sym_l1_ptr
-		res_sym_l1_mask:  if use_l1 { u64(2047) } else { 0 }
+		worker_id:              worker_id
+		env:                    unsafe { env }
+		cancel:                 unsafe { cancel }
+		store:                  eff_store
+		owns_store:             isnil(store)
+		relations:              rels
+		rules:                  new_shared_rules(mode, alone)
+		shared_sym_types:       unsafe { shared_syms }
+		fast_node_types:        mem.new_swiss_map_u64[mem.TypeId](fast_nt_cap)
+		evaluated_mapped_types: mem.new_swiss_map_u64[mem.TypeId](if use_l1 { 64 } else { 0 })
+		inst_l1:                inst_l1_ptr
+		inst_l1_mask:           if use_l1 { u64(inst_cap - 1) } else { 0 }
+		sig_inst_l1:            sig_l1_ptr
+		sig_inst_l1_mask:       if use_l1 { u64(sig_cap - 1) } else { 0 }
+		res_sym_l1:             res_sym_l1_ptr
+		res_sym_l1_mask:        if use_l1 { u64(2047) } else { 0 }
 	}
 	c.init_builtin_atoms(env)
 	return c
