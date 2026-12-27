@@ -550,6 +550,17 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 						}
 						return sf0, bf0, '', '', lcnt0
 					}
+					if got0 < 4096 {
+						unsafe {
+							C.syscall(C.SYS_close, voidptr(i64(fd)))
+						}
+						if sf1, bf1, _, lcnt1 := instantiate_klib_v6_direct_ex_buf(scratch,
+							file_name, path, '', atoms, file_id, false, skip_flows, false,
+							mut dyn_remap_buf) {
+							return sf1, bf1, '', '', lcnt1
+						}
+						return none
+					}
 				}
 			}
 			ensure_klib_scratch(mut scratch, 262144, 262144)
@@ -2076,12 +2087,16 @@ fn instantiate_snapshot_ex(snap &LibSnapshot, file_name string, path string, tex
 		imports:                    clone_u32_if_nonempty(snap.imports)
 		module_augmentations:       clone_u32_if_nonempty(snap.module_augmentations)
 		ambient_module_names:       clone_string_array(snap.ambient_module_names)
-		comment_directives:         if snap.comment_directives.len > 0 {
+		comment_directives:         if !skip_flows && snap.comment_directives.len > 0 {
 			snap.comment_directives.clone()
 		} else {
 			[]ast.CommentDirective{}
 		}
-		pragmas:                    clone_pragmas(snap.pragmas)
+		pragmas:                    if !skip_flows {
+			clone_pragmas(snap.pragmas)
+		} else {
+			[]ast.Pragma{}
+		}
 		check_js_directive:         if snap.has_check_js_directive {
 			snap.check_js_directive
 		} else {
@@ -2405,43 +2420,71 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 		ambient_module_names << r.read_str()!
 	}
 	cdn := int(r.u32()!)
-	mut comment_directives := []ast.CommentDirective{cap: cdn}
-	for _ in 0 .. cdn {
-		comment_directives << ast.CommentDirective{
-			loc:  ast.TextRange{
-				pos: r.i32()!
-				end: r.i32()!
-			}
-			kind: unsafe { ast.CommentDirectiveKind(r.u8()!) }
-		}
+	mut comment_directives := if !skip_flows && cdn > 0 {
+		[]ast.CommentDirective{cap: cdn}
+	} else {
+		[]ast.CommentDirective{}
 	}
-	prn := int(r.u32()!)
-	mut pragmas := []ast.Pragma{cap: prn}
-	for _ in 0 .. prn {
-		pname := r.read_str()!
-		ppos := r.i32()!
-		pend := r.i32()!
-		pkind := unsafe { ast.SyntaxKind(r.u16()!) }
-		pan := int(r.u32()!)
-		mut pargs := []ast.PragmaArgument{cap: pan}
-		for _ in 0 .. pan {
-			pargs << ast.PragmaArgument{
-				name:  r.read_str()!
-				value: r.read_str()!
-				range: ast.TextRange{
+	if skip_flows {
+		r.need(cdn * 9)!
+		r.pos += cdn * 9
+	} else {
+		for _ in 0 .. cdn {
+			comment_directives << ast.CommentDirective{
+				loc:  ast.TextRange{
 					pos: r.i32()!
 					end: r.i32()!
 				}
+				kind: unsafe { ast.CommentDirectiveKind(r.u8()!) }
 			}
 		}
-		pragmas << ast.Pragma{
-			name:  pname
-			args:  pargs
-			range: ast.TextRange{
-				pos: ppos
-				end: pend
+	}
+	prn := int(r.u32()!)
+	mut pragmas := if !skip_flows && prn > 0 {
+		[]ast.Pragma{cap: prn}
+	} else {
+		[]ast.Pragma{}
+	}
+	if skip_flows {
+		for _ in 0 .. prn {
+			r.skip_str()!
+			r.need(10)!
+			r.pos += 10
+			pan := int(r.u32()!)
+			for _ in 0 .. pan {
+				r.skip_str()!
+				r.skip_str()!
+				r.need(8)!
+				r.pos += 8
 			}
-			kind:  pkind
+		}
+	} else {
+		for _ in 0 .. prn {
+			pname := r.read_str()!
+			ppos := r.i32()!
+			pend := r.i32()!
+			pkind := unsafe { ast.SyntaxKind(r.u16()!) }
+			pan := int(r.u32()!)
+			mut pargs := []ast.PragmaArgument{cap: pan}
+			for _ in 0 .. pan {
+				pargs << ast.PragmaArgument{
+					name:  r.read_str()!
+					value: r.read_str()!
+					range: ast.TextRange{
+						pos: r.i32()!
+						end: r.i32()!
+					}
+				}
+			}
+			pragmas << ast.Pragma{
+				name:  pname
+				args:  pargs
+				range: ast.TextRange{
+					pos: ppos
+					end: pend
+				}
+				kind:  pkind
+			}
 		}
 	}
 	has_check_js := r.bool()!
