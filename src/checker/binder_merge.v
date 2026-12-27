@@ -160,6 +160,7 @@ mut:
 	edge_init_start u32
 	edge_init_end   u32
 	edge_init_dir   &voidptr = unsafe { nil }
+	pad             [10]u64
 }
 
 @[nocopy]

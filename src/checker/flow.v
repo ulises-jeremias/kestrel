@@ -1477,17 +1477,177 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		} else {
 			ptr_view(unsafe { &back_dsts_buf[0] }, back_dsts_len)
 		}
-		mut min_dirty := n
-		mut any_loop_pass := false
-		mut any_changed := false
+		propagate_flow_skip_back_edges(n, max_back_ant, back_dsts, flow_nodes, list_buf,
+			list_buf_len, reach_bloom, reach_opaque)
+		if back_dsts_heap.len > 0 {
+			unsafe {
+				back_dsts_heap.free()
+			}
+		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow_nodes &binder.FlowNode, list_buf &mem.FlowId, list_buf_len int, reach_bloom &u64, reach_opaque &u8) {
+	mut min_dirty := n
+	mut any_loop_pass := false
+	mut any_changed := false
+	for bi in back_dsts {
+		fn_data := unsafe { &flow_nodes[bi] }
+		fl := fn_data.flags
+		mut ro_i := unsafe { reach_opaque[bi] }
+		if (ro_i & 1) != 0 {
+			continue
+		}
+		mut rb_i := unsafe { reach_bloom[bi] }
+		mut need := false
+		if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
+			ls := int(fn_data.list_start)
+			al := int(fn_data.list_len)
+			if ls + al <= list_buf_len {
+				for ai in 0 .. al {
+					ant := int(unsafe { list_buf[ls + ai] })
+					if ant >= bi && ant < n {
+						ant_ro := unsafe { reach_opaque[ant] }
+						if ant_ro == 2 {
+							continue
+						}
+						if (ant_ro & 1) != 0 || ro_i == 2 {
+							ro_i = if (ant_ro & 1) != 0 { u8(1) } else { u8(0) }
+							need = true
+							if ro_i == 1 {
+								break
+							}
+						}
+						ant_rb := unsafe { reach_bloom[ant] }
+						if (ant_rb & ~rb_i) != 0 {
+							rb_i |= ant_rb
+							need = true
+						}
+					}
+				}
+			}
+		} else {
+			ant := int(fn_data.antecedent)
+			if ant >= bi && ant < n {
+				ant_ro := unsafe { reach_opaque[ant] }
+				if ant_ro != 2 {
+					if (ant_ro & 1) != 0 || ro_i == 2 {
+						ro_i = if (ant_ro & 1) != 0 { u8(1) } else { u8(0) }
+						need = true
+					}
+					if (ro_i & 1) == 0 {
+						ant_rb := unsafe { reach_bloom[ant] }
+						if (ant_rb & ~rb_i) != 0 {
+							rb_i |= ant_rb
+							need = true
+						}
+					}
+				}
+			}
+		}
+		if need {
+			unsafe {
+				reach_opaque[bi] = ro_i
+				if (ro_i & 1) == 0 {
+					reach_bloom[bi] = rb_i
+				}
+			}
+			any_changed = true
+			any_loop_pass = true
+			if bi < min_dirty {
+				min_dirty = bi
+			}
+		}
+	}
+	loop_limit := if max_back_ant + 1 < n { max_back_ant + 1 } else { n }
+	mut pass := 1
+	for pass < 4 && min_dirty < n {
+		start_i := if pass == 1 && min_dirty + 1 < loop_limit {
+			min_dirty + 1
+		} else {
+			min_dirty
+		}
+		pass++
+		any_loop_pass = true
+		mut pass_changed := false
+		for i in start_i .. loop_limit {
+			fn_data := unsafe { &flow_nodes[i] }
+			fl := fn_data.flags
+			if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
+				continue
+			}
+			mut ro := unsafe { reach_opaque[i] }
+			if (ro & 1) != 0 {
+				continue
+			}
+			mut rb := unsafe { reach_bloom[i] }
+			if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
+				ls := int(fn_data.list_start)
+				al := int(fn_data.list_len)
+				if ls + al <= list_buf_len {
+					mut any_live := false
+					for ai in 0 .. al {
+						ant := int(unsafe { list_buf[ls + ai] })
+						if ant > 0 && ant < n {
+							ant_ro := unsafe { reach_opaque[ant] }
+							if ant_ro == 2 {
+								continue
+							}
+							any_live = true
+							if (ant_ro & 1) != 0 {
+								ro = 1
+								break
+							}
+							rb |= unsafe { reach_bloom[ant] }
+						}
+					}
+					if any_live && (ro & 1) == 0 {
+						ro = 0
+					}
+				}
+			} else {
+				ant := int(fn_data.antecedent)
+				if ant > 0 && ant < n {
+					ant_ro := unsafe { reach_opaque[ant] }
+					if ant_ro != 2 {
+						ro = ant_ro & 1
+						if ro == 0 {
+							rb |= unsafe { reach_bloom[ant] }
+						}
+					}
+				}
+			}
+			if ro != unsafe { reach_opaque[i] } {
+				unsafe {
+					reach_opaque[i] = ro
+					if (ro & 1) == 0 {
+						reach_bloom[i] = rb
+					}
+				}
+				pass_changed = true
+				any_changed = true
+			} else if (ro & 1) == 0 && rb != unsafe { reach_bloom[i] } {
+				unsafe {
+					reach_bloom[i] = rb
+				}
+				pass_changed = true
+				any_changed = true
+			}
+		}
+		if !pass_changed {
+			min_dirty = n
+			break
+		}
+		min_dirty = n
 		for bi in back_dsts {
 			fn_data := unsafe { &flow_nodes[bi] }
 			fl := fn_data.flags
 			mut ro_i := unsafe { reach_opaque[bi] }
+			mut rb_i := unsafe { reach_bloom[bi] }
 			if (ro_i & 1) != 0 {
 				continue
 			}
-			mut rb_i := unsafe { reach_bloom[bi] }
 			mut need := false
 			if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
 				ls := int(fn_data.list_start)
@@ -1541,231 +1701,77 @@ fn (mut c Checker) ensure_flow_skip_index() {
 						reach_bloom[bi] = rb_i
 					}
 				}
-				any_changed = true
-				any_loop_pass = true
 				if bi < min_dirty {
 					min_dirty = bi
 				}
 			}
 		}
-		loop_limit := if max_back_ant + 1 < n { max_back_ant + 1 } else { n }
-		mut pass := 1
-		for pass < 4 && min_dirty < n {
-			start_i := if pass == 1 && min_dirty + 1 < loop_limit {
-				min_dirty + 1
-			} else {
-				min_dirty
-			}
-			pass++
-			any_loop_pass = true
-			mut pass_changed := false
-			for i in start_i .. loop_limit {
-				fn_data := unsafe { &flow_nodes[i] }
-				fl := fn_data.flags
-				if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
-					continue
-				}
-				mut ro := unsafe { reach_opaque[i] }
-				if (ro & 1) != 0 {
-					continue
-				}
-				mut rb := unsafe { reach_bloom[i] }
-				if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
-					ls := int(fn_data.list_start)
-					al := int(fn_data.list_len)
-					if ls + al <= list_buf_len {
-						mut any_live := false
-						for ai in 0 .. al {
-							ant := int(unsafe { list_buf[ls + ai] })
-							if ant > 0 && ant < n {
-								ant_ro := unsafe { reach_opaque[ant] }
-								if ant_ro == 2 {
-									continue
-								}
-								any_live = true
-								if (ant_ro & 1) != 0 {
-									ro = 1
-									break
-								}
-								rb |= unsafe { reach_bloom[ant] }
-							}
-						}
-						if any_live && (ro & 1) == 0 {
-							ro = 0
-						}
-					}
-				} else {
-					ant := int(fn_data.antecedent)
-					if ant > 0 && ant < n {
-						ant_ro := unsafe { reach_opaque[ant] }
-						if ant_ro != 2 {
-							ro = ant_ro & 1
-							if ro == 0 {
-								rb |= unsafe { reach_bloom[ant] }
-							}
-						}
-					}
-				}
-				if ro != unsafe { reach_opaque[i] } {
-					unsafe {
-						reach_opaque[i] = ro
-						if (ro & 1) == 0 {
-							reach_bloom[i] = rb
-						}
-					}
-					pass_changed = true
-					any_changed = true
-				} else if (ro & 1) == 0 && rb != unsafe { reach_bloom[i] } {
-					unsafe {
-						reach_bloom[i] = rb
-					}
-					pass_changed = true
-					any_changed = true
-				}
-			}
-			if !pass_changed {
-				min_dirty = n
-				break
-			}
-			min_dirty = n
-			for bi in back_dsts {
-				fn_data := unsafe { &flow_nodes[bi] }
-				fl := fn_data.flags
-				mut ro_i := unsafe { reach_opaque[bi] }
-				mut rb_i := unsafe { reach_bloom[bi] }
-				if (ro_i & 1) != 0 {
-					continue
-				}
-				mut need := false
-				if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
-					ls := int(fn_data.list_start)
-					al := int(fn_data.list_len)
-					if ls + al <= list_buf_len {
-						for ai in 0 .. al {
-							ant := int(unsafe { list_buf[ls + ai] })
-							if ant >= bi && ant < n {
-								ant_ro := unsafe { reach_opaque[ant] }
-								if ant_ro == 2 {
-									continue
-								}
-								if (ant_ro & 1) != 0 || ro_i == 2 {
-									ro_i = if (ant_ro & 1) != 0 { u8(1) } else { u8(0) }
-									need = true
-									if ro_i == 1 {
-										break
-									}
-								}
-								ant_rb := unsafe { reach_bloom[ant] }
-								if (ant_rb & ~rb_i) != 0 {
-									rb_i |= ant_rb
-									need = true
-								}
-							}
-						}
-					}
-				} else {
-					ant := int(fn_data.antecedent)
-					if ant >= bi && ant < n {
-						ant_ro := unsafe { reach_opaque[ant] }
-						if ant_ro != 2 {
-							if (ant_ro & 1) != 0 || ro_i == 2 {
-								ro_i = if (ant_ro & 1) != 0 { u8(1) } else { u8(0) }
-								need = true
-							}
-							if (ro_i & 1) == 0 {
-								ant_rb := unsafe { reach_bloom[ant] }
-								if (ant_rb & ~rb_i) != 0 {
-									rb_i |= ant_rb
-									need = true
-								}
-							}
-						}
-					}
-				}
-				if need {
-					unsafe {
-						reach_opaque[bi] = ro_i
-						if (ro_i & 1) == 0 {
-							reach_bloom[bi] = rb_i
-						}
-					}
-					if bi < min_dirty {
-						min_dirty = bi
-					}
-				}
-			}
-		}
-		if min_dirty < n {
-			for i in min_dirty .. n {
-				unsafe {
-					reach_opaque[i] = 1
-				}
-			}
-		} else if any_loop_pass && any_changed && loop_limit < n {
-			for i in loop_limit .. n {
-				fn_data := unsafe { &flow_nodes[i] }
-				fl := fn_data.flags
-				if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
-					continue
-				}
-				mut ro := unsafe { reach_opaque[i] }
-				if (ro & 1) != 0 {
-					continue
-				}
-				mut rb := unsafe { reach_bloom[i] }
-				if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
-					ls := int(fn_data.list_start)
-					al := int(fn_data.list_len)
-					if ls + al <= list_buf_len {
-						mut any_live := false
-						for ai in 0 .. al {
-							ant := int(unsafe { list_buf[ls + ai] })
-							if ant > 0 && ant < n {
-								ant_ro := unsafe { reach_opaque[ant] }
-								if ant_ro == 2 {
-									continue
-								}
-								any_live = true
-								if (ant_ro & 1) != 0 {
-									ro = 1
-									break
-								}
-								rb |= unsafe { reach_bloom[ant] }
-							}
-						}
-						if any_live && (ro & 1) == 0 {
-							ro = 0
-						}
-					}
-				} else {
-					ant := int(fn_data.antecedent)
-					if ant > 0 && ant < n {
-						ant_ro := unsafe { reach_opaque[ant] }
-						if ant_ro != 2 {
-							ro = ant_ro & 1
-							if ro == 0 {
-								rb |= unsafe { reach_bloom[ant] }
-							}
-						}
-					}
-				}
-				if ro != unsafe { reach_opaque[i] } {
-					unsafe {
-						reach_opaque[i] = ro
-						if (ro & 1) == 0 {
-							reach_bloom[i] = rb
-						}
-					}
-				} else if (ro & 1) == 0 && rb != unsafe { reach_bloom[i] } {
-					unsafe {
-						reach_bloom[i] = rb
-					}
-				}
-			}
-		}
-		if back_dsts_heap.len > 0 {
+	}
+	if min_dirty < n {
+		for i in min_dirty .. n {
 			unsafe {
-				back_dsts_heap.free()
+				reach_opaque[i] = 1
+			}
+		}
+	} else if any_loop_pass && any_changed && loop_limit < n {
+		for i in loop_limit .. n {
+			fn_data := unsafe { &flow_nodes[i] }
+			fl := fn_data.flags
+			if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
+				continue
+			}
+			mut ro := unsafe { reach_opaque[i] }
+			if (ro & 1) != 0 {
+				continue
+			}
+			mut rb := unsafe { reach_bloom[i] }
+			if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
+				ls := int(fn_data.list_start)
+				al := int(fn_data.list_len)
+				if ls + al <= list_buf_len {
+					mut any_live := false
+					for ai in 0 .. al {
+						ant := int(unsafe { list_buf[ls + ai] })
+						if ant > 0 && ant < n {
+							ant_ro := unsafe { reach_opaque[ant] }
+							if ant_ro == 2 {
+								continue
+							}
+							any_live = true
+							if (ant_ro & 1) != 0 {
+								ro = 1
+								break
+							}
+							rb |= unsafe { reach_bloom[ant] }
+						}
+					}
+					if any_live && (ro & 1) == 0 {
+						ro = 0
+					}
+				}
+			} else {
+				ant := int(fn_data.antecedent)
+				if ant > 0 && ant < n {
+					ant_ro := unsafe { reach_opaque[ant] }
+					if ant_ro != 2 {
+						ro = ant_ro & 1
+						if ro == 0 {
+							rb |= unsafe { reach_bloom[ant] }
+						}
+					}
+				}
+			}
+			if ro != unsafe { reach_opaque[i] } {
+				unsafe {
+					reach_opaque[i] = ro
+					if (ro & 1) == 0 {
+						reach_bloom[i] = rb
+					}
+				}
+			} else if (ro & 1) == 0 && rb != unsafe { reach_bloom[i] } {
+				unsafe {
+					reach_bloom[i] = rb
+				}
 			}
 		}
 	}
@@ -5700,6 +5706,8 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 	if (f & tf_intersection) != 0 {
 		td := c.store.get(ty)
 		tl_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
+		can_mem_cache := depth == 0 && c.def_cycle_seq == 0
+			&& c.resolving_declared_symbols.len == 0 && c.resolving_members.len == 0
 		mut any_found := false
 		for i in 0 .. td.scalar1 {
 			m := if !isnil(tl_ptr) {
@@ -5707,7 +5715,27 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 			} else {
 				c.store.type_list_at(td.scalar0 + i)
 			}
-			if (c.store.flags(m) & (tf_object | tf_intersection)) != 0
+			mf := c.store.flags(m)
+			if can_mem_cache && (mf & tf_object) != 0 && u32(m) < u32(0x7FFF_FFFF) {
+				if mrm := c.store.get_members(m) {
+					if mrm.props_len >= 8 {
+						mut sub_ua := [6]mem.TypeId{}
+						if c.flow_extract_discriminants_cached(m, true, unsafe { &sub_ua[0] }) {
+							unsafe {
+								mut dst := &mem.TypeId(ua_ptr)
+								for di in 0 .. 6 {
+									if sub_ua[di] != mem.nil_type_id && dst[di] == mem.nil_type_id {
+										dst[di] = sub_ua[di]
+										any_found = true
+									}
+								}
+							}
+						}
+						continue
+					}
+				}
+			}
+			if (mf & (tf_object | tf_intersection)) != 0
 				&& c.flow_extract_all_discriminants_into(m, depth + 1, ua_ptr) {
 				any_found = true
 			}
@@ -5728,16 +5756,12 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 			d_mask := (u64(1) << (u32(d0) & 63)) | (u64(1) << (u32(d1) & 63)) | (u64(1) << (u32(d2) & 63)) | (u64(1) << (u32(d3) & 63)) | (u64(1) << (u32(d4) & 63)) | (u64(1) << (u32(d5) & 63))
 			if rm.props_len <= 48 {
 				p_view := c.store.props.view_ptr(rm.props_start, rm.props_len)
-				if !isnil(p_view) || rm.props_len <= 48 {
-					mut any_found := false
-					mut seen := u8(0)
-					plen := int(rm.props_len)
+				mut any_found := false
+				mut seen := u8(0)
+				plen := int(rm.props_len)
+				if !isnil(p_view) {
 					for pi in 0 .. plen {
-						p := if !isnil(p_view) {
-							unsafe { &p_view[pi] }
-						} else {
-							c.store.props.get_unchecked(rm.props_start + u32(pi))
-						}
+						p := unsafe { &p_view[pi] }
 						pa := p.name_atom
 						if ((d_mask >> (u32(pa) & 63)) & 1) == 0 {
 							continue
@@ -5777,6 +5801,46 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 					}
 					return any_found
 				}
+				for pi in 0 .. plen {
+					p := c.store.props.get_unchecked(rm.props_start + u32(pi))
+					pa := p.name_atom
+					if ((d_mask >> (u32(pa) & 63)) & 1) == 0 {
+						continue
+					}
+					mut di := -1
+					if pa == d0 {
+						di = 0
+					} else if pa == d1 {
+						di = 1
+					} else if pa == d2 {
+						di = 2
+					} else if pa == d3 {
+						di = 3
+					} else if pa == d4 {
+						di = 4
+					} else if pa == d5 {
+						di = 5
+					} else {
+						continue
+					}
+					bit := u8(1) << di
+					if (seen & bit) != 0 {
+						continue
+					}
+					seen |= bit
+					if unsafe { ua_ptr[di] } == mem.nil_type_id && !p.is_optional()
+						&& p.prop_type != mem.nil_type_id
+						&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
+						unsafe {
+							(&mem.TypeId(ua_ptr))[di] = p.prop_type
+						}
+						any_found = true
+					}
+					if seen == 0x3f {
+						break
+					}
+				}
+				return any_found
 			}
 			mut any_found := false
 			for di in 0 .. 6 {
