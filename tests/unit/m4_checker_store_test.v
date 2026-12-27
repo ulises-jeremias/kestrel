@@ -383,3 +383,172 @@ fn test_w55_lazy_cold_maps_generic_fn_and_fspc_spill() {
 		free(st)
 	}
 }
+
+fn worker_w56_batched_overflow_race(mut st checker.TypeStore, atoms []mem.AtomId, wid int, mut wg sync.WaitGroup) {
+	defer {
+		wg.done()
+	}
+	for i in 0 .. 40 {
+		mut sparams := [2]checker.SignatureParam{}
+		sparams[0] = checker.SignatureParam{
+			name_atom:  atoms[0]
+			param_type: st.string_type
+		}
+		sparams[1] = checker.SignatureParam{
+			name_atom:  atoms[1]
+			param_type: st.number_type
+		}
+		p_start, _ := st.sig_params.alloc_slice_raw(&sparams[0], 2)
+		sig := st.alloc_signature(checker.SignatureData{
+			kind:              .call
+			params_start:      p_start
+			params_len:        2
+			resolved_ret_type: st.boolean_type
+		})
+		ft0 := st.get_or_create_function_type(sig, checker.of_anonymous)
+		ft1 := st.get_or_create_function_type(sig, checker.of_anonymous | checker.of_instantiated)
+		assert ft0 != mem.nil_type_id && ft1 != mem.nil_type_id && ft0 != ft1
+		assert st.get_tp_var_bits(ft0) == 5
+		assert st.get_tp_var_bits(ft1) == 5
+
+		m := st.create_simple_type_mapper(st.string_type, st.number_type)
+		assert m != checker.nil_mapper_id
+
+		obj := st.alloc_raw_type(checker.TypeData{
+			flags: checker.tf_object
+			kind:  .object
+		})
+		mut p_arr := [2]checker.PropertyInfo{}
+		p_arr[0] = checker.make_simple_prop(atoms[wid % atoms.len], checker.GlobalSymbolId(2000 + i),
+			st.string_type, 0, 1, u32(i + 1))
+		p_arr[1] = checker.make_simple_prop(atoms[(wid + 1) % atoms.len], checker.GlobalSymbolId(3000 + i),
+			st.number_type, 0, 1, u32(i + 2))
+		rm := unsafe {
+			st.publish_members_raw(obj, &p_arr[0], 2, &mem.SignatureId(nil), 0, &mem.SignatureId(nil),
+				0, &checker.IndexInfo(nil), 0)
+		}
+		found := st.find_property_in_members(rm, atoms[wid % atoms.len]) or {
+			checker.PropertyInfo{}
+		}
+		assert found.prop_type == st.string_type
+		assert st.find_property_index_in_members(rm, atoms[(wid + 1) % atoms.len]) == 1
+	}
+}
+
+fn test_w56_batched_slabs_more_than_32_threads_and_fn_shift_race() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	mut prop_atoms := []mem.AtomId{cap: 8}
+	for i in 0 .. 8 {
+		prop_atoms << atoms.intern('w56_p_${i}')
+	}
+	defer {
+		unsafe {
+			prop_atoms.free()
+		}
+	}
+	mut st := checker.new_type_store_sized(true, atoms, 100_000)
+
+	// Spawn 40 concurrent workers (>32 max_slab_tls_lanes) to test both TLS lanes and fallback path
+	mut wg := sync.new_waitgroup()
+	wg.add(40)
+	for w in 0 .. 40 {
+		spawn worker_w56_batched_overflow_race(mut st, prop_atoms, w, mut wg)
+	}
+	wg.wait()
+
+	st.reclaim_retired()
+	st.free()
+	unsafe {
+		free(st)
+	}
+}
+
+fn test_w56_find_property_and_sig_concrete_params() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+		unsafe {
+			free(atoms)
+		}
+	}
+	mut patoms := []mem.AtomId{cap: 12}
+	for i in 0 .. 12 {
+		patoms << atoms.intern('w56_f_${i}')
+	}
+	defer {
+		unsafe {
+			patoms.free()
+		}
+	}
+	mut st := checker.new_type_store_sized(false, atoms, 8192)
+	defer {
+		st.free()
+		unsafe {
+			free(st)
+		}
+	}
+
+	assert st.is_sig_concrete_type(mem.nil_type_id)
+	assert st.is_sig_concrete_type(st.string_type)
+	assert !st.is_sig_concrete_type(st.error_type)
+	assert !st.is_sig_concrete_type(st.resolving_type)
+	iface := st.alloc_raw_type(checker.TypeData{
+		flags: checker.tf_object
+		kind:  .interface
+	})
+	assert !st.is_sig_concrete_type(iface)
+
+	// <= 8 concrete params sets sig_bit_no_free_tv, > 8 leaves it clear
+	mut p_arr := [9]checker.SignatureParam{}
+	for i in 0 .. 9 {
+		p_arr[i] = checker.SignatureParam{
+			name_atom:  patoms[0]
+			param_type: st.number_type
+		}
+	}
+	p8, _ := st.sig_params.alloc_slice_raw(&p_arr[0], 8)
+	sig8 := st.alloc_signature(checker.SignatureData{
+		kind:              .call
+		params_start:      p8
+		params_len:        8
+		resolved_ret_type: st.string_type
+	})
+	assert (st.get_sig(sig8).sig_bits & checker.sig_bit_no_free_tv) != 0
+
+	p9, _ := st.sig_params.alloc_slice_raw(&p_arr[0], 9)
+	sig9 := st.alloc_signature(checker.SignatureData{
+		kind:              .call
+		params_start:      p9
+		params_len:        9
+		resolved_ret_type: st.string_type
+	})
+	assert (st.get_sig(sig9).sig_bits & checker.sig_bit_no_free_tv) == 0
+
+	// Direct property lookup across 0..5 properties and start==0 boundary
+	assert st.find_property(0, 0, patoms[0]) == none
+	assert st.find_property(0, 2, patoms[0]) == none
+	obj := st.alloc_raw_type(checker.TypeData{
+		flags: checker.tf_object
+		kind:  .object
+	})
+	mut props := [5]checker.PropertyInfo{}
+	for i in 0 .. 5 {
+		props[i] = checker.make_simple_prop(patoms[i], checker.GlobalSymbolId(4000 + i),
+			st.string_type, 0, 1, u32(i + 1))
+	}
+	rm := unsafe {
+		st.publish_members_raw(obj, &props[0], 5, &mem.SignatureId(nil), 0, &mem.SignatureId(nil),
+			0, &checker.IndexInfo(nil), 0)
+	}
+	assert st.find_property_index_in_members(rm, patoms[4]) == 4
+	assert st.find_property_index_in_members(rm, patoms[9]) == -1
+	fp := st.find_property_in_members(rm, patoms[3]) or { checker.PropertyInfo{} }
+	assert fp.name_atom == patoms[3]
+	assert st.find_property_in_members(rm, patoms[9]) == none
+}
