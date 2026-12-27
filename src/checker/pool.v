@@ -17,6 +17,7 @@ pub mut:
 	leaf_release_allowed      []bool
 	release_flows_after_check bool
 	clear_leaf_text           bool
+	skip_teardown             bool
 }
 
 fn unescape_mountinfo_path(s string) ?string {
@@ -261,11 +262,11 @@ pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_node
 		eff_cpus
 	}
 	if non_lib_files > 0 {
-		if non_lib_files <= 64 && cap_w > 4 {
+		if non_lib_files <= 64 && total_nodes <= 120_000 && cap_w > 4 {
 			cap_w = 4
 		} else if non_lib_files <= 128 && total_nodes <= 80_000 && cap_w > 4 {
 			cap_w = 4
-		} else if non_lib_files <= 128 && total_nodes <= 160_000 && cap_w > 6
+		} else if non_lib_files <= 128 && total_nodes <= 120_000 && cap_w > 6
 			&& (total_nodes > 100_000 || non_lib_files != 100) {
 			cap_w = 6
 		}

@@ -1141,7 +1141,11 @@ fn (mut c Checker) check_cached_sym_expando(sym_id GlobalSymbolId, links SymbolL
 			if sym.first_export != 0
 				|| (init_sym_id != nil_global_symbol_id && init_sym_id != sym_id
 					&& c.env.get_symbol_compact(init_sym_id).first_export != 0) {
-				c.resolving_symbols.set(u64(sym_id), 1)
+				c.resolving_symbols.set(u64(sym_id), u8(if c.active_fn_expr_nodes.len > 255 {
+					255
+				} else {
+					c.active_fn_expr_nodes.len
+				}))
 				merged := c.merge_expando_props_into_type(rty, sym_id, init_sym_id)
 				c.resolving_symbols.delete(u64(sym_id))
 				if merged != rty {
@@ -1175,7 +1179,13 @@ fn (mut c Checker) handle_cyclic_symbol_resolution(sym_id GlobalSymbolId) mem.Ty
 				}
 			}
 		}
-		for fn_entry in c.active_fn_expr_nodes {
+		start_fn_len := int(c.resolving_symbols.get_or_default(u64(sym_id), u8(if c.active_fn_expr_nodes.len > 255 {
+			255
+		} else {
+			c.active_fn_expr_nodes.len
+		})))
+		for fn_idx in start_fn_len .. c.active_fn_expr_nodes.len {
+			fn_entry := c.active_fn_expr_nodes[fn_idx]
 			if !c.cyclic_fn_expr_hit.contains(fn_entry) {
 				c.cyclic_fn_expr_hit.set(fn_entry, 1)
 				fn_fid := mem.FileId(fn_entry >> 32)
@@ -1251,7 +1261,11 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 		c.inst_budget_resets++
 		c.current_inst_count = 0
 	}
-	c.resolving_symbols.set(u64(sym_id), 1)
+	c.resolving_symbols.set(u64(sym_id), u8(if c.active_fn_expr_nodes.len > 255 {
+		255
+	} else {
+		c.active_fn_expr_nodes.len
+	}))
 	ty := c.compute_type_of_symbol(sym_id)
 	c.resolving_symbols.delete(u64(sym_id))
 	hit_limit := c.current_inst_count > max_instantiation_count || ty == c.store.error_type
@@ -1267,7 +1281,7 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 			|| c.active_class_ctors.count() > 0)
 	if !isnil(c.shared_sym_types) && allow_shared_val && c.rules.cycle_seq == seq0
 		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 && !hit_limit
-		&& ty != c.store.resolving_type
+		&& ty != c.store.resolving_type && ty != c.store.any_type
 		&& ((!in_rm_unsafe && !in_rm_end) || (c.env.symbol_flags(sym_id) & binder.sym_class) != 0) {
 		final_ty = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types,
 			sym_id, u64(ty)))
@@ -1280,7 +1294,9 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 		}
 		fw_ptr.end(u64(sym_id), !did_publish)
 	}
-	if ty != c.store.error_type && ty != c.store.resolving_type {
+	poisoned_type_node_any := ty == c.store.any_type && c.def_cycle_seq != dseq0
+		&& c.resolving_type_nodes.count() > 0
+	if ty != c.store.error_type && ty != c.store.resolving_type && !poisoned_type_node_any {
 		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
 		links.resolved_type = final_ty
 		c.symbol_links.set(u64(sym_id), links)
@@ -1518,7 +1534,7 @@ fn (mut c Checker) compute_type_of_value_decl(decl mem.NodeId) mem.TypeId {
 					break
 				}
 				cur = c.sf.tree.parent(pat)
-			} else if ck == .variable_declaration
+			} else if (ck == .variable_declaration || ck == .parameter)
 				&& (c.sf.tree.type_of(cur) != mem.nil_node_id
 					|| c.sf.tree.initializer_of(cur) != mem.nil_node_id) {
 				enc = cur
@@ -2984,7 +3000,7 @@ fn (mut c Checker) sig_safe_for_shared_dts_depth(sig_id mem.SignatureId, depth i
 	if sig_id == mem.nil_signature_id || depth > 16 {
 		return false
 	}
-	if (c.store.get_sig_tp_var_bits(sig_id) & 1) != 0 {
+	if (c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 {
 		return true
 	}
 	sig := c.store.get_sig(sig_id)
@@ -3136,7 +3152,7 @@ fn (mut c Checker) sig_matches_worker_for_shared_dts_depth(sig_id mem.SignatureI
 	if sig_id == mem.nil_signature_id || depth > 16 {
 		return false
 	}
-	if (c.store.get_sig_tp_var_bits(sig_id) & 1) != 0 {
+	if (c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 {
 		return true
 	}
 	sig := c.store.get_sig(sig_id)

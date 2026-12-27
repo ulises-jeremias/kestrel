@@ -447,7 +447,8 @@ pub mut:
 	tag_memo_map      mem.FlatMapU64[u32]
 	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
-	part_end_pos   i32 = -1
+	part_end_pos   i32              = -1
+	part_tracker   &FilePartTracker = unsafe { nil }
 	is_part_worker bool
 	cur_nr         binder.NameResolver
 	cur_bf_has_mod bool
@@ -741,6 +742,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		c.flow_skip_file = -1
 		c.flow_skip_steps_file = -1
 		c.part_end_pos = -1
+		c.part_tracker = unsafe { nil }
 		c.diagnostics = []diag.Diagnostic{}
 		c.file_diagnostics = []diag.Diagnostic{}
 		c.node_types = map[u64]mem.TypeId{}
@@ -1369,6 +1371,8 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 	}
 
 	// Check each top-level statement (splitting large/medium files dynamically across idle workers)
+	prev_tracker := c.part_tracker
+	c.part_tracker = unsafe { tracker }
 	stmts := c.sf.statement_nodes()
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
 	if !isnil(tracker) && worker_id >= 0 && tlen >= 65536 && stmts.len >= 12 {
@@ -1413,6 +1417,7 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 			c.check_source_element(stmt)
 		}
 	}
+	c.part_tracker = prev_tracker
 	unsafe {
 		stmts.free()
 	}
@@ -1489,8 +1494,10 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	c.checking_file_idx = prev_checking
 }
 
+@[direct_array_access]
 pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_pos i32) {
-	if file_idx < 0 || file_idx >= c.env.files.len || c.is_cancelled() {
+	if file_idx < 0 || file_idx >= c.env.files.len || (end_pos >= 0 && end_pos <= start_pos)
+		|| c.is_cancelled() {
 		return
 	}
 	prev_file := c.file_idx
@@ -1502,7 +1509,12 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 		return
 	}
 	c.file_idx = file_idx
+	prev_checking := c.checking_file_idx
+	c.checking_file_idx = file_idx
+	prev_part := c.is_part_worker
+	prev_sup := c.suppress_errors
 	c.is_part_worker = true
+	c.suppress_errors = true
 	c.rules.reset_for_file()
 	if c.flow_depth == 0 && (prev_file != file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
@@ -1513,18 +1525,22 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 		if c.is_cancelled() {
 			break
 		}
-		sp := c.sf.pos(stmt)
-		if sp < start_pos {
+		if c.sf.end(stmt) <= start_pos {
 			continue
 		}
-		if end_pos >= 0 && sp >= end_pos {
+		if end_pos >= 0 && c.sf.pos(stmt) >= end_pos {
 			break
 		}
 		c.check_source_element(stmt)
 	}
+	unsafe {
+		stmts.free()
+	}
 	c.file_diagnostics.clear()
 	c.err_text_cache.free()
-	c.is_part_worker = false
+	c.is_part_worker = prev_part
+	c.suppress_errors = prev_sup
+	c.checking_file_idx = prev_checking
 }
 
 fn (c &Checker) should_check_js_file(sf &ast.SourceFileData) bool {
@@ -2542,126 +2558,189 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	members := c.sf.tree.list_slice(cd.members)
 	mut ctor_node := mem.nil_node_id
 	mut uninitialized_props := []mem.NodeId{}
-
-	for m in members {
-		mk := c.sf.kind(m)
-		m_mods := c.sf.tree.modifier_flags_of(m)
-		is_m_static := (m_mods & ast.mf_static) != 0
-		is_m_override := (m_mods & ast.mf_override) != 0
-		is_m_abstract := (m_mods & ast.mf_abstract) != 0
-
-		if is_m_abstract && !is_abstract {
-			cname := c.sf.tree.text_of(cd.name)
-			c.error_at_node(m, 2515, cname, c.get_property_name_text(c.sf.tree.name_of(m)),
-				cname)
-		}
-
-		if (is_m_override
-			|| (c.no_implicit_override() && base_type != mem.nil_type_id && !is_m_static
-				&& mk != .constructor && mk != .class_static_block_declaration
-				&& mk != .index_signature && mk != .semicolon_class_element))
-			&& (m_mods & ast.mf_ambient) == 0 {
-			mname := c.sf.tree.name_of(m)
-			if mname != mem.nil_node_id {
-				m_txt := c.get_property_name_text(mname)
-				if m_txt != '' {
-					mut has_in_base := false
-					mut base_is_abstract := false
-					if base_type != mem.nil_type_id {
-						if bp := c.get_property_of_type(base_type, c.intern_atom(m_txt)) {
-							has_in_base = true
-							base_is_abstract = bp.is_abstract()
+	mut did_steal_cls := false
+	if !isnil(c.part_tracker) && c.worker_id >= 0 && !c.is_part_worker
+		&& !c.sf.is_declaration_file && members.len >= 8
+		&& (c.sf.end(node) - c.sf.pos(node)) >= 24576 {
+		mut mt := unsafe { c.part_tracker }
+		if mut cslot := mt.begin_class_members(c.worker_id, c.file_idx, node, base_type,
+			instance_ty, is_abstract, members) {
+			did_steal_cls = true
+			for m in members {
+				if c.sf.kind(m) == .constructor {
+					ctor_node = m
+					break
+				}
+			}
+			for {
+				if c.is_cancelled() {
+					break
+				}
+				mi := int(stdatomic.add_u64(&cslot.next_member, 1) - 1)
+				if mi >= members.len {
+					break
+				}
+				m := members[mi]
+				c.check_class_member_item(node, m, members, base_type, is_abstract)
+			}
+			extra, helper_recheck := mt.end_class_members(c.worker_id)
+			for d in extra {
+				c.file_diagnostics << d
+			}
+			unsafe {
+				extra.free()
+			}
+			if helper_recheck {
+				c.rules.needs_recheck = true
+			}
+			if c.strict_property_initialization()
+				&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient) {
+				for m in members {
+					if c.sf.kind(m) != .property_declaration {
+						continue
+					}
+					m_mods := c.sf.tree.modifier_flags_of(m)
+					if (m_mods & (ast.mf_static | ast.mf_abstract | ast.mf_ambient)) != 0 {
+						continue
+					}
+					pv := c.sf.tree.as_property_decl(m)
+					if pv.initializer == mem.nil_node_id && pv.postfix_token == mem.nil_node_id {
+						mut p_ty := mem.nil_type_id
+						if pv.type_node != mem.nil_node_id {
+							p_ty = c.get_type_from_type_node(pv.type_node)
+						}
+						q := c.sf.tree.get_node_field_row(m, &ast.slot_question_token)
+						if q == mem.nil_node_id && p_ty != mem.nil_type_id
+							&& !c.type_includes_undefined_or_void(p_ty)
+							&& (c.store.flags(p_ty) & (tf_any | tf_unknown)) == 0 {
+							uninitialized_props << m
 						}
 					}
-					if is_m_override && !has_in_base {
-						c.error_at_node(mname, 4113, c.type_to_string(base_type))
-					} else if !is_m_override && has_in_base && !base_is_abstract
-						&& !is_m_abstract && c.no_implicit_override() {
-						c.error_at_node(mname, 4114, m_txt)
-					}
 				}
 			}
 		}
+	}
+	if !did_steal_cls {
+		for m in members {
+			mk := c.sf.kind(m)
+			m_mods := c.sf.tree.modifier_flags_of(m)
+			is_m_static := (m_mods & ast.mf_static) != 0
+			is_m_override := (m_mods & ast.mf_override) != 0
+			is_m_abstract := (m_mods & ast.mf_abstract) != 0
 
-		match mk {
-			.property_declaration {
-				pv := c.sf.tree.as_property_decl(m)
-				if pv.postfix_token != mem.nil_node_id && pv.type_node == mem.nil_node_id
-					&& !c.sf.is_declaration_file && (m_mods & ast.mf_ambient) == 0
-					&& c.sf.kind(pv.postfix_token) == .exclamation_token && c.can_emit_diag() {
-					c.error_at_node(pv.postfix_token, 1264)
-				}
-				mut p_ty := mem.nil_type_id
-				if pv.type_node != mem.nil_node_id {
-					p_ty = c.get_type_from_type_node(pv.type_node)
-				}
-				if pv.initializer != mem.nil_node_id {
-					init_ty := if p_ty != mem.nil_type_id {
-						c.check_expression_with_contextual_type(pv.initializer, p_ty)
-					} else {
-						c.check_expression(pv.initializer)
-					}
-					if p_ty != mem.nil_type_id {
-						c.check_type_assignable_to(init_ty, p_ty, pv.name)
-					}
-				} else if !is_m_static && !is_m_abstract && !c.sf.is_declaration_file
-					&& (m_mods & ast.mf_ambient) == 0 && pv.postfix_token == mem.nil_node_id {
-					q := c.sf.tree.get_node_field_row(m, &ast.slot_question_token)
-					if q == mem.nil_node_id && p_ty != mem.nil_type_id
-						&& !c.type_includes_undefined_or_void(p_ty)
-						&& (c.store.flags(p_ty) & (tf_any | tf_unknown)) == 0 {
-						uninitialized_props << m
-					}
-				}
+			if is_m_abstract && !is_abstract {
+				cname := c.sf.tree.text_of(cd.name)
+				c.error_at_node(m, 2515, cname, c.get_property_name_text(c.sf.tree.name_of(m)),
+					cname)
 			}
-			.constructor {
-				ctor_node = m
-				c.check_parameters(c.sf.tree.parameters_of(m))
-				body := c.sf.tree.body_of(m)
-				if body != mem.nil_node_id {
-					c.check_function_body(m, body, mem.nil_node_id)
-				}
-			}
-			.method_declaration, .get_accessor, .set_accessor {
-				c.check_type_parameters(c.sf.tree.type_parameters_of(m))
-				c.check_parameters(c.sf.tree.parameters_of(m))
-				body := c.sf.tree.body_of(m)
-				if body != mem.nil_node_id {
-					c.check_function_body(m, body, c.sf.tree.type_of(m))
-				} else if mk == .method_declaration && !is_abstract && !is_m_abstract
-					&& !c.sf.is_declaration_file
-					&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient)
-					&& (m_mods & ast.mf_ambient) == 0 {
-					m_name := c.get_property_name_text(c.sf.tree.name_of(m))
-					mut has_impl := false
-					for m2 in members {
-						if m2 != m && c.sf.kind(m2) == .method_declaration
-							&& c.sf.tree.body_of(m2) != mem.nil_node_id {
-							m2_static := (c.sf.tree.modifier_flags_of(m2) & ast.mf_static) != 0
-							if m2_static == is_m_static
-								&& c.get_property_name_text(c.sf.tree.name_of(m2)) == m_name {
-								has_impl = true
-								break
+
+			if (is_m_override
+				|| (c.no_implicit_override() && base_type != mem.nil_type_id && !is_m_static
+					&& mk != .constructor && mk != .class_static_block_declaration
+					&& mk != .index_signature && mk != .semicolon_class_element))
+				&& (m_mods & ast.mf_ambient) == 0 {
+				mname := c.sf.tree.name_of(m)
+				if mname != mem.nil_node_id {
+					m_txt := c.get_property_name_text(mname)
+					if m_txt != '' {
+						mut has_in_base := false
+						mut base_is_abstract := false
+						if base_type != mem.nil_type_id {
+							if bp := c.get_property_of_type(base_type, c.intern_atom(m_txt)) {
+								has_in_base = true
+								base_is_abstract = bp.is_abstract()
 							}
 						}
-					}
-					if !has_impl {
-						err_node := if c.sf.tree.name_of(m) != mem.nil_node_id {
-							c.sf.tree.name_of(m)
-						} else {
-							m
+						if is_m_override && !has_in_base {
+							c.error_at_node(mname, 4113, c.type_to_string(base_type))
+						} else if !is_m_override && has_in_base && !base_is_abstract
+							&& !is_m_abstract && c.no_implicit_override() {
+							c.error_at_node(mname, 4114, m_txt)
 						}
-						c.error_at_node(err_node, 2391)
 					}
 				}
 			}
-			.class_static_block_declaration {
-				body := c.sf.tree.body_of(m)
-				if body != mem.nil_node_id {
-					c.check_source_element(body)
+
+			match mk {
+				.property_declaration {
+					pv := c.sf.tree.as_property_decl(m)
+					if pv.postfix_token != mem.nil_node_id && pv.type_node == mem.nil_node_id
+						&& !c.sf.is_declaration_file && (m_mods & ast.mf_ambient) == 0
+						&& c.sf.kind(pv.postfix_token) == .exclamation_token && c.can_emit_diag() {
+						c.error_at_node(pv.postfix_token, 1264)
+					}
+					mut p_ty := mem.nil_type_id
+					if pv.type_node != mem.nil_node_id {
+						p_ty = c.get_type_from_type_node(pv.type_node)
+					}
+					if pv.initializer != mem.nil_node_id {
+						init_ty := if p_ty != mem.nil_type_id {
+							c.check_expression_with_contextual_type(pv.initializer, p_ty)
+						} else {
+							c.check_expression(pv.initializer)
+						}
+						if p_ty != mem.nil_type_id {
+							c.check_type_assignable_to(init_ty, p_ty, pv.name)
+						}
+					} else if !is_m_static && !is_m_abstract && !c.sf.is_declaration_file
+						&& (m_mods & ast.mf_ambient) == 0 && pv.postfix_token == mem.nil_node_id {
+						q := c.sf.tree.get_node_field_row(m, &ast.slot_question_token)
+						if q == mem.nil_node_id && p_ty != mem.nil_type_id
+							&& !c.type_includes_undefined_or_void(p_ty)
+							&& (c.store.flags(p_ty) & (tf_any | tf_unknown)) == 0 {
+							uninitialized_props << m
+						}
+					}
 				}
+				.constructor {
+					ctor_node = m
+					c.check_parameters(c.sf.tree.parameters_of(m))
+					body := c.sf.tree.body_of(m)
+					if body != mem.nil_node_id {
+						c.check_function_body(m, body, mem.nil_node_id)
+					}
+				}
+				.method_declaration, .get_accessor, .set_accessor {
+					c.check_type_parameters(c.sf.tree.type_parameters_of(m))
+					c.check_parameters(c.sf.tree.parameters_of(m))
+					body := c.sf.tree.body_of(m)
+					if body != mem.nil_node_id {
+						c.check_function_body(m, body, c.sf.tree.type_of(m))
+					} else if mk == .method_declaration && !is_abstract && !is_m_abstract
+						&& !c.sf.is_declaration_file
+						&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient)
+						&& (m_mods & ast.mf_ambient) == 0 {
+						m_name := c.get_property_name_text(c.sf.tree.name_of(m))
+						mut has_impl := false
+						for m2 in members {
+							if m2 != m && c.sf.kind(m2) == .method_declaration
+								&& c.sf.tree.body_of(m2) != mem.nil_node_id {
+								m2_static := (c.sf.tree.modifier_flags_of(m2) & ast.mf_static) != 0
+								if m2_static == is_m_static
+									&& c.get_property_name_text(c.sf.tree.name_of(m2)) == m_name {
+									has_impl = true
+									break
+								}
+							}
+						}
+						if !has_impl {
+							err_node := if c.sf.tree.name_of(m) != mem.nil_node_id {
+								c.sf.tree.name_of(m)
+							} else {
+								m
+							}
+							c.error_at_node(err_node, 2391)
+						}
+					}
+				}
+				.class_static_block_declaration {
+					body := c.sf.tree.body_of(m)
+					if body != mem.nil_node_id {
+						c.check_source_element(body)
+					}
+				}
+				else {}
 			}
-			else {}
 		}
 	}
 
@@ -2752,6 +2831,166 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	unsafe {
 		uninitialized_props.free()
 	}
+}
+
+@[direct_array_access]
+fn (mut c Checker) check_class_member_item(node mem.NodeId, m mem.NodeId, members []mem.NodeId, base_type mem.TypeId, is_abstract bool) {
+	mk := c.sf.kind(m)
+	m_mods := c.sf.tree.modifier_flags_of(m)
+	is_m_static := (m_mods & ast.mf_static) != 0
+	is_m_override := (m_mods & ast.mf_override) != 0
+	is_m_abstract := (m_mods & ast.mf_abstract) != 0
+
+	if is_m_abstract && !is_abstract {
+		cname := c.sf.tree.text_of(c.sf.tree.name_of(node))
+		c.error_at_node(m, 2515, cname, c.get_property_name_text(c.sf.tree.name_of(m)),
+			cname)
+	}
+
+	if (is_m_override
+		|| (c.no_implicit_override() && base_type != mem.nil_type_id && !is_m_static
+			&& mk != .constructor && mk != .class_static_block_declaration
+			&& mk != .index_signature && mk != .semicolon_class_element))
+		&& (m_mods & ast.mf_ambient) == 0 {
+		mname := c.sf.tree.name_of(m)
+		if mname != mem.nil_node_id {
+			m_txt := c.get_property_name_text(mname)
+			if m_txt != '' {
+				mut has_in_base := false
+				mut base_is_abstract := false
+				if base_type != mem.nil_type_id {
+					if bp := c.get_property_of_type(base_type, c.intern_atom(m_txt)) {
+						has_in_base = true
+						base_is_abstract = bp.is_abstract()
+					}
+				}
+				if is_m_override && !has_in_base {
+					c.error_at_node(mname, 4113, c.type_to_string(base_type))
+				} else if !is_m_override && has_in_base && !base_is_abstract
+					&& !is_m_abstract && c.no_implicit_override() {
+					c.error_at_node(mname, 4114, m_txt)
+				}
+			}
+		}
+	}
+
+	match mk {
+		.property_declaration {
+			pv := c.sf.tree.as_property_decl(m)
+			if pv.postfix_token != mem.nil_node_id && pv.type_node == mem.nil_node_id
+				&& !c.sf.is_declaration_file && (m_mods & ast.mf_ambient) == 0
+				&& c.sf.kind(pv.postfix_token) == .exclamation_token && c.can_emit_diag() {
+				c.error_at_node(pv.postfix_token, 1264)
+			}
+			mut p_ty := mem.nil_type_id
+			if pv.type_node != mem.nil_node_id {
+				p_ty = c.get_type_from_type_node(pv.type_node)
+			}
+			if pv.initializer != mem.nil_node_id {
+				init_ty := if p_ty != mem.nil_type_id {
+					c.check_expression_with_contextual_type(pv.initializer, p_ty)
+				} else {
+					c.check_expression(pv.initializer)
+				}
+				if p_ty != mem.nil_type_id {
+					c.check_type_assignable_to(init_ty, p_ty, pv.name)
+				}
+			}
+		}
+		.constructor {
+			c.check_parameters(c.sf.tree.parameters_of(m))
+			body := c.sf.tree.body_of(m)
+			if body != mem.nil_node_id {
+				c.check_function_body(m, body, mem.nil_node_id)
+			}
+		}
+		.method_declaration, .get_accessor, .set_accessor {
+			c.check_type_parameters(c.sf.tree.type_parameters_of(m))
+			c.check_parameters(c.sf.tree.parameters_of(m))
+			body := c.sf.tree.body_of(m)
+			if body != mem.nil_node_id {
+				c.check_function_body(m, body, c.sf.tree.type_of(m))
+			} else if mk == .method_declaration && !is_abstract && !is_m_abstract
+				&& !c.sf.is_declaration_file
+				&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient)
+				&& (m_mods & ast.mf_ambient) == 0 {
+				m_name := c.get_property_name_text(c.sf.tree.name_of(m))
+				mut has_impl := false
+				for m2 in members {
+					if m2 != m && c.sf.kind(m2) == .method_declaration
+						&& c.sf.tree.body_of(m2) != mem.nil_node_id {
+						m2_static := (c.sf.tree.modifier_flags_of(m2) & ast.mf_static) != 0
+						if m2_static == is_m_static
+							&& c.get_property_name_text(c.sf.tree.name_of(m2)) == m_name {
+							has_impl = true
+							break
+						}
+					}
+				}
+				if !has_impl {
+					err_node := if c.sf.tree.name_of(m) != mem.nil_node_id {
+						c.sf.tree.name_of(m)
+					} else {
+						m
+					}
+					c.error_at_node(err_node, 2391)
+				}
+			}
+		}
+		.class_static_block_declaration {
+			body := c.sf.tree.body_of(m)
+			if body != mem.nil_node_id {
+				c.check_source_element(body)
+			}
+		}
+		else {}
+	}
+}
+
+@[direct_array_access]
+pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, tracker &FilePartTracker) {
+	if cjob.file_idx < 0 || cjob.file_idx >= c.env.files.len || isnil(cjob.slot) {
+		return
+	}
+	prev_file := c.file_idx
+	prev_sf := c.sf
+	prev_bf := c.bf
+	prev_checking := c.checking_file_idx
+	prev_tracker := c.part_tracker
+	c.file_idx = cjob.file_idx
+	c.checking_file_idx = cjob.file_idx
+	c.sf = c.env.files[cjob.file_idx]
+	c.bf = c.env.bound_files[cjob.file_idx]
+	c.part_tracker = unsafe { tracker }
+	if c.flow_depth == 0 && (prev_file != cjob.file_idx || c.flow_ref_cache.count() > 8192) {
+		c.reset_per_file_caches()
+	}
+	prev_diags := c.file_diagnostics
+	c.file_diagnostics = []diag.Diagnostic{}
+	c.rules.reset_for_file()
+	for {
+		if c.is_cancelled() {
+			break
+		}
+		mi := int(stdatomic.add_u64(&cjob.slot.next_member, 1) - 1)
+		if mi >= cjob.members.len {
+			break
+		}
+		m := cjob.members[mi]
+		c.check_class_member_item(cjob.class_node, m, cjob.members, cjob.base_type, cjob.is_abstract)
+	}
+	mut mt := unsafe { tracker }
+	mt.finish_stolen_class_members(mut cjob.slot, c.file_diagnostics, c.rules.needs_recheck)
+	unsafe {
+		c.file_diagnostics.free()
+	}
+	c.file_diagnostics = prev_diags
+	c.err_text_cache.free()
+	c.part_tracker = prev_tracker
+	c.sf = prev_sf
+	c.bf = prev_bf
+	c.file_idx = prev_file
+	c.checking_file_idx = prev_checking
 }
 
 fn (c &Checker) is_property_initialized_in_constructor(ctor_node mem.NodeId, prop_name string) bool {
@@ -3491,7 +3730,11 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 			if sym.first_export != 0
 				|| (init_sym_id != nil_global_symbol_id && init_sym_id != sym_id
 					&& c.env.get_symbol_compact(init_sym_id).first_export != 0) {
-				c.resolving_symbols.set(u64(sym_id), 1)
+				c.resolving_symbols.set(u64(sym_id), u8(if c.active_fn_expr_nodes.len > 255 {
+					255
+				} else {
+					c.active_fn_expr_nodes.len
+				}))
 				eff_ty = c.merge_expando_props_into_type(eff_ty, sym_id, init_sym_id)
 				c.resolving_symbols.delete(u64(sym_id))
 			}
