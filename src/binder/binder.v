@@ -191,6 +191,7 @@ pub mut:
 	has_flow_effects                bool
 	in_assignment_pattern           bool
 	seen_parse_error                bool
+	has_parse_diags                 bool
 	seen_common_js_module_indicator bool
 	has_module_cache                bool
 	file_is_strict                  bool
@@ -326,7 +327,7 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	est_flow_map := if sf.is_declaration_file {
 		0
 	} else {
-		c := int(sf.identifier_count) / 2 + raw_nodes / 8
+		c := int(sf.identifier_count) + (int(sf.identifier_count) >> 2) + raw_nodes / 10
 		if c > 8 { c } else { 8 }
 	}
 	est_tables := if est_syms / 2 + 2 > 4 { est_syms / 2 + 2 } else { 4 }
@@ -375,6 +376,7 @@ pub fn bind_source_file_with_atoms_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		file_is_strict:              file_strict
 		in_js_file:                  sf.is_js()
 		skip_flow:                   skip_flow
+		has_parse_diags:             sf.parse_diagnostics.len != 0
 		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
 		module_instance_cache:       UnmanagedMapU32{}
@@ -1549,6 +1551,52 @@ fn (mut b Binder) bind_token_rare(child mem.NodeId, ck ast.SyntaxKind, fl ast.No
 	}
 }
 
+@[direct_array_access; noinline]
+fn (mut b Binder) bind_token_with_flags(tok mem.NodeId, fl ast.NodeFlags) {
+	w0 := b.sf.tree.pool.words[tok]
+	ck := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
+	if ck == .identifier {
+		if (fl & ast.nf_has_jsdoc) != 0 {
+			b.bind_jsdoc_for_node(tok)
+		}
+		if !b.skip_flow && !b.suppress_ident_flow && b.current_flow != mem.nil_flow_id {
+			b.bound.set_flow(tok, b.current_flow)
+		}
+		if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
+			&& b.sf.parse_diagnostics.len == 0 {
+			txt_idx := int(ast.slot_text[u8((w0 >> 16) & 0xff)])
+			if txt_idx >= 0 {
+				atom := mem.AtomId(b.sf.tree.pool.words[int(tok) + mem.node_header_words + txt_idx])
+				if u32(atom) - 1 < b.cached.max_kw_atom {
+					b.check_contextual_identifier_slow(tok, atom)
+				}
+			}
+		}
+		if (fl & ast.nf_this_node_has_error) != 0 {
+			b.add_node_flags(tok, ast.nf_this_node_or_any_sub_nodes_has_error)
+			b.seen_parse_error = true
+		}
+		return
+	}
+	b.bind_token_rare(tok, ck, fl)
+}
+
+@[direct_array_access; noinline]
+fn (mut b Binder) bind_child_cold(child mem.NodeId) {
+	b.bind_child(child)
+}
+
+@[noinline]
+fn (mut b Binder) bind_ident_rare_flags(child mem.NodeId, fl ast.NodeFlags) {
+	if (fl & ast.nf_has_jsdoc) != 0 {
+		b.bind_jsdoc_for_node(child)
+	}
+	if (fl & ast.nf_this_node_has_error) != 0 {
+		b.add_node_flags(child, ast.nf_this_node_or_any_sub_nodes_has_error)
+		b.seen_parse_error = true
+	}
+}
+
 @[direct_array_access; inline]
 fn (mut b Binder) bind_child(child mem.NodeId) {
 	if _unlikely_(child == mem.nil_node_id) {
@@ -1559,14 +1607,10 @@ fn (mut b Binder) bind_child(child mem.NodeId) {
 	fl := b.sf.tree.pool.words[int(child) + 1]
 	if u16(ck) <= u16(ast.kind_last_token) {
 		if ck == .identifier {
-			if _unlikely_((fl & ast.nf_has_jsdoc) != 0) {
-				b.bind_jsdoc_for_node(child)
-			}
 			if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 				b.bound.set_flow(child, b.current_flow)
 			}
-			if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0
-				&& _likely_(b.sf.parse_diagnostics.len == 0) {
+			if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 && _likely_(!b.has_parse_diags) {
 				txt_idx := int(ast.slot_text[u8((w0 >> 16) & 0xff)])
 				if _likely_(txt_idx >= 0) {
 					atom := mem.AtomId(b.sf.tree.pool.words[int(child) + mem.node_header_words +
@@ -1576,9 +1620,8 @@ fn (mut b Binder) bind_child(child mem.NodeId) {
 					}
 				}
 			}
-			if _unlikely_((fl & ast.nf_this_node_has_error) != 0) {
-				b.add_node_flags(child, ast.nf_this_node_or_any_sub_nodes_has_error)
-				b.seen_parse_error = true
+			if _unlikely_((fl & (ast.nf_has_jsdoc | ast.nf_this_node_has_error)) != 0) {
+				b.bind_ident_rare_flags(child, fl)
 			}
 			return
 		}
@@ -2352,6 +2395,7 @@ fn (mut b Binder) bind_deferred_expando_assignments() {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_common_js_type_exports(module_sym mem.SymbolId) {
 	if module_sym == mem.nil_symbol_id {
 		return
@@ -3138,30 +3182,12 @@ fn (mut b Binder) bind_container_with_kind(node mem.NodeId, k ast.SyntaxKind, co
 		b.bind_children(node)
 	}
 
-	if k == .source_file && b.sf.is_js() {
-		// Deferred top-level JS @typedef/@callback tags run after CommonJS indicators are detected
-		if b.deferred_js_typedefs.len > 0 {
-			mut deferred := unsafe { b.deferred_js_typedefs }
-			b.deferred_js_typedefs = unsafe { empty_deferred_js_typedefs }
-			for info in deferred {
-				b.container = info.container
-				b.block_scope_container = info.block_scope_container
-				b.bind_js_typedef_or_callback_tag(info.tag)
-			}
-			unsafe {
-				if deferred.cap > 0 {
-					deferred.free()
-				}
-			}
-		}
-		if b.seen_common_js_module_indicator {
-			b.declare_common_js_variable('module')
-			b.declare_common_js_variable('exports')
-		}
+	if _unlikely_(k == .source_file && b.sf.is_js()) {
+		b.bind_container_js_source_post()
 	}
 
-	if (k == .source_file && b.is_external_or_common_js_module())
-		|| is_ambient_module_atom(b.sf, node, b.cached.global_kw) {
+	if _unlikely_((k == .source_file && b.is_external_or_common_js_module())
+		|| is_ambient_module_atom(b.sf, node, b.cached.global_kw)) {
 		b.bind_common_js_type_exports(b.bound.symbol_of(node))
 	}
 
@@ -3170,6 +3196,30 @@ fn (mut b Binder) bind_container_with_kind(node mem.NodeId, k ast.SyntaxKind, co
 	b.block_scope_container = save_block_scope_container
 }
 
+@[noinline]
+fn (mut b Binder) bind_container_js_source_post() {
+	// Deferred top-level JS @typedef/@callback tags run after CommonJS indicators are detected
+	if b.deferred_js_typedefs.len > 0 {
+		mut deferred := unsafe { b.deferred_js_typedefs }
+		b.deferred_js_typedefs = unsafe { empty_deferred_js_typedefs }
+		for info in deferred {
+			b.container = info.container
+			b.block_scope_container = info.block_scope_container
+			b.bind_js_typedef_or_callback_tag(info.tag)
+		}
+		unsafe {
+			if deferred.cap > 0 {
+				deferred.free()
+			}
+		}
+	}
+	if b.seen_common_js_module_indicator {
+		b.declare_common_js_variable('module')
+		b.declare_common_js_variable('exports')
+	}
+}
+
+@[noinline]
 fn (mut b Binder) declare_common_js_variable(name string) {
 	locals := b.get_locals(b.sf.root)
 	atom := b.intern(name)
@@ -3354,8 +3404,9 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	mut walk := ast.class_walk[cls]
 	words := unsafe { &u32(b.sf.tree.pool.words.data) }
-	list_metas := b.sf.tree.list_metas
-	list_nodes := b.sf.tree.list_nodes
+	list_metas_ptr := unsafe { &ast.NodeListMeta(b.sf.tree.list_metas.data) }
+	list_metas_len := b.sf.tree.list_metas.len
+	list_nodes_ptr := unsafe { &mem.NodeId(b.sf.tree.list_nodes.data) }
 	base := int(node) + mem.node_header_words
 	mut slot_idx := 0
 	for walk != 0 {
@@ -3364,11 +3415,12 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		if val != 0 {
 			if ((u32(1) << code) & walk_list_mask) != 0 {
 				list_id := int(val)
-				if list_id > int(mem.empty_node_list_id) && list_id < list_metas.len {
-					start := int(list_metas[list_id].start)
-					end := start + int(list_metas[list_id].len)
-					for i in start .. end {
-						child := list_nodes[i]
+				if list_id > int(mem.empty_node_list_id) && list_id < list_metas_len {
+					meta := unsafe { list_metas_ptr[list_id] }
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for i := start; i < end; i++ {
+						child := unsafe { list_nodes_ptr[i] }
 						if child != mem.nil_node_id {
 							b.bind_child(child)
 						}
@@ -3376,18 +3428,19 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 				}
 			} else if code == ast.walk_modifier_list {
 				list_id := int(val)
-				if list_id > int(mem.empty_node_list_id) && list_id < list_metas.len {
-					start := int(list_metas[list_id].start)
-					end := start + int(list_metas[list_id].len)
-					for i in start .. end {
-						child := list_nodes[i]
+				if list_id > int(mem.empty_node_list_id) && list_id < list_metas_len {
+					meta := unsafe { list_metas_ptr[list_id] }
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for i := start; i < end; i++ {
+						child := unsafe { list_nodes_ptr[i] }
 						if child != mem.nil_node_id {
 							cw0 := unsafe { words[child] }
 							ck := unsafe { ast.SyntaxKind(u16(cw0 & 0xffff)) }
 							cfl := unsafe { words[int(child) + 1] }
 							if ck == .decorator
 								|| (cfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0 {
-								b.bind_child(child)
+								b.bind_child_cold(child)
 							}
 						}
 					}
@@ -3396,7 +3449,7 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 				tok := mem.NodeId(val)
 				tfl := unsafe { words[int(tok) + 1] }
 				if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
-					b.bind_child(tok)
+					b.bind_token_with_flags(tok, tfl)
 				}
 			} else if code != ast.walk_stop {
 				b.bind_child(mem.NodeId(val))

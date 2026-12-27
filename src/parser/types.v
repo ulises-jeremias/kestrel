@@ -434,6 +434,7 @@ fn (mut p Parser) parse_entity_name(allow_reserved_words bool) mem.NodeId {
 	return name
 }
 
+@[noinline]
 fn (mut p Parser) parse_type_query() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.type_of_keyword)
@@ -459,6 +460,7 @@ fn (mut p Parser) parse_import_type(is_type_of bool) mem.NodeId {
 	return p.parse_import_type_at(p.node_pos(), is_type_of)
 }
 
+@[noinline]
 fn (mut p Parser) parse_import_type_at(pos i32, is_type_of bool) mem.NodeId {
 	p.parse_expected(.import_keyword)
 	open_pos := p.token_pos()
@@ -525,6 +527,7 @@ fn (mut p Parser) parse_import_type_options() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 	pos := p.node_pos()
 	if (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
@@ -588,6 +591,7 @@ fn (mut p Parser) parse_template_literal_type() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_tuple_type() mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()
@@ -679,6 +683,7 @@ fn (mut p Parser) is_mapped_type() bool {
 	return is_id && t_in == .in_keyword
 }
 
+@[noinline]
 fn (mut p Parser) parse_mapped_type() mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()
@@ -728,6 +733,7 @@ fn (mut p Parser) parse_mapped_type() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_type_literal() mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()

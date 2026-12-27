@@ -1127,6 +1127,7 @@ fn (mut p Parser) parse_token_node() mem.NodeId {
 	return p.factory.new_token(k, pos, eff_end, flags)
 }
 
+@[noinline]
 fn (mut p Parser) create_missing_node(kind ast.SyntaxKind, report_at_current bool, code u32, args ...string) mem.NodeId {
 	if report_at_current {
 		p.parse_error_at_current_token(code, ...args)
