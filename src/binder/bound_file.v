@@ -861,31 +861,31 @@ pub fn (mut b BoundFile) freeze() {
 		shrink_unmanaged_array_slack(mut b.decl_arena, 1024)
 	}
 	if b.use_unmanaged_maps {
-		b.u_sym.shrink_to_fit_readonly()
-		b.u_flow.shrink_to_fit_readonly_floor(64)
+		b.u_sym.shrink_to_fit_readonly_floor(128)
+		b.u_flow.shrink_to_fit_readonly_floor(128)
 		if (b.lazy_init_mask & bf_map_locals) != 0 {
-			b.u_locals.shrink_to_fit_readonly()
+			b.u_locals.shrink_to_fit_readonly_floor(128)
 		}
 		if (b.lazy_init_mask & bf_map_local_symbol) != 0 {
-			b.u_local_sym.shrink_to_fit_readonly()
+			b.u_local_sym.shrink_to_fit_readonly_floor(128)
 		}
 		if (b.lazy_init_mask & bf_map_next_container) != 0 {
-			b.u_next_cont.shrink_to_fit_readonly()
+			b.u_next_cont.shrink_to_fit_readonly_floor(512)
 		}
 		if (b.lazy_init_mask & bf_map_end_flow) != 0 {
-			b.u_end_flow.shrink_to_fit_readonly()
+			b.u_end_flow.shrink_to_fit_readonly_floor(128)
 		}
 		if (b.lazy_init_mask & bf_map_return_flow) != 0 {
-			b.u_ret_flow.shrink_to_fit_readonly()
+			b.u_ret_flow.shrink_to_fit_readonly_floor(128)
 		}
 		if (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
-			b.u_fall_flow.shrink_to_fit_readonly()
+			b.u_fall_flow.shrink_to_fit_readonly_floor(128)
 		}
 		if (b.lazy_init_mask & bf_map_added_flags) != 0 {
-			b.u_add_flags.shrink_to_fit_readonly()
+			b.u_add_flags.shrink_to_fit_readonly_floor(128)
 		}
 		if (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
-			b.u_clr_flags.shrink_to_fit_readonly()
+			b.u_clr_flags.shrink_to_fit_readonly_floor(128)
 		}
 	}
 }

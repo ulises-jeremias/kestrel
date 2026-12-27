@@ -1564,8 +1564,9 @@ const walk_list_mask = (u32(1) << ast.walk_parameters) | (u32(1) << ast.walk_top
 
 const cf_needs_check = ContainerFlags(1) << 31
 
-fn build_container_flags_table() []ContainerFlags {
-	mut tbl := []ContainerFlags{len: ast.syntax_kind_count, init: container_none}
+@[noinline]
+fn build_container_flags_table() [ast.syntax_kind_count]ContainerFlags {
+	mut tbl := [ast.syntax_kind_count]ContainerFlags{}
 	tbl[int(ast.SyntaxKind.class_expression)] = container_is_container
 	tbl[int(ast.SyntaxKind.class_declaration)] = container_is_container
 	tbl[int(ast.SyntaxKind.enum_declaration)] = container_is_container
@@ -1608,7 +1609,7 @@ const container_flags_by_kind = build_container_flags_table()
 @[direct_array_access; inline]
 fn get_container_flags_with_kind(sf &ast.SourceFileData, node mem.NodeId, k ast.SyntaxKind) ContainerFlags {
 	idx := int(k)
-	if idx < 0 || idx >= container_flags_by_kind.len {
+	if idx < 0 || idx >= ast.syntax_kind_count {
 		return container_none
 	}
 	base := container_flags_by_kind[idx]
@@ -1642,129 +1643,85 @@ const bkf_suppress_flow = u8(1) << 2
 const bkf_unsuppress_flow = u8(1) << 3
 const bkf_skip_stmt_flow = u8(1) << 4
 
+@[noinline]
 fn build_passthrough_kinds_table() [ast.syntax_kind_count]u8 {
 	mut tbl := [ast.syntax_kind_count]u8{}
-	passthrough := [
-		ast.SyntaxKind.type_reference,
-		.union_type,
-		.intersection_type,
-		.array_type,
-		.tuple_type,
-		.parenthesized_type,
-		.literal_type,
-		.named_tuple_member,
-		.indexed_access_type,
-		.conditional_type,
-		.infer_type,
-		.import_type,
-		.type_operator,
-		.rest_type,
-		.optional_type,
-		.type_predicate,
-		.type_query,
-		.template_literal_type,
-		.template_literal_type_span,
-		.heritage_clause,
-		.expression_with_type_arguments,
-		.import_declaration,
-		.named_imports,
-		.named_exports,
-		.variable_declaration_list,
-		.object_binding_pattern,
-		.array_binding_pattern,
-		.template_span,
-		.jsx_element,
-		.jsx_closing_element,
-		.jsx_expression,
-		.jsx_spread_attribute,
-		.as_expression,
-		.satisfies_expression,
-		.parenthesized_expression,
-		.type_assertion_expression,
-		.type_of_expression,
-		.void_expression,
-		.spread_assignment,
-		.computed_property_name,
-	]
-	for k in passthrough {
-		tbl[int(k)] |= bkf_passthrough_always
-	}
-	skip_flow_passthrough := [
-		ast.SyntaxKind.variable_statement,
-		.expression_statement,
-		.empty_statement,
-		.missing_declaration,
-		.semicolon_class_element,
-		.qualified_name,
-		.meta_property,
-		.property_access_expression,
-		.element_access_expression,
-		.non_null_expression,
-		.conditional_expression,
-		.new_expression,
-		.array_literal_expression,
-		.spread_element,
-		.template_expression,
-		.tagged_template_expression,
-		.decorator,
-	]
-	for k in skip_flow_passthrough {
-		tbl[int(k)] |= bkf_passthrough_skip_flow
-	}
-	suppress_flow_kinds := [
-		ast.SyntaxKind.import_declaration,
-		.export_declaration,
-		.import_equals_declaration,
-		.namespace_export_declaration,
-		.interface_declaration,
-		.type_alias_declaration,
-		.type_literal,
-		.mapped_type,
-		.type_reference,
-		.union_type,
-		.intersection_type,
-		.array_type,
-		.tuple_type,
-		.parenthesized_type,
-		.literal_type,
-		.named_tuple_member,
-		.indexed_access_type,
-		.conditional_type,
-		.infer_type,
-		.type_operator,
-		.rest_type,
-		.optional_type,
-		.template_literal_type,
-		.template_literal_type_span,
-		.property_signature,
-		.method_signature,
-		.call_signature,
-		.construct_signature,
-		.index_signature,
-		.type_parameter,
-		.function_type,
-		.constructor_type,
-	]
-	for k in suppress_flow_kinds {
-		tbl[int(k)] |= bkf_suppress_flow
-	}
-	tbl[int(ast.SyntaxKind.type_query)] |= bkf_unsuppress_flow
-	tbl[int(ast.SyntaxKind.computed_property_name)] |= bkf_unsuppress_flow
-	skip_stmt_flow_kinds := [
-		ast.SyntaxKind.class_declaration,
-		.function_declaration,
-		.interface_declaration,
-		.type_alias_declaration,
-		.enum_declaration,
-		.module_declaration,
-		.import_declaration,
-		.import_equals_declaration,
-		.export_declaration,
-		.namespace_export_declaration,
-	]
-	for k in skip_stmt_flow_kinds {
-		tbl[int(k)] |= bkf_skip_stmt_flow
-	}
+	tbl[int(ast.SyntaxKind.type_reference)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.union_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.intersection_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.array_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.tuple_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.parenthesized_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.literal_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.named_tuple_member)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.indexed_access_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.conditional_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.infer_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.import_type)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.type_operator)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.rest_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.optional_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.type_predicate)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.type_query)] |= bkf_passthrough_always | bkf_unsuppress_flow
+	tbl[int(ast.SyntaxKind.template_literal_type)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.template_literal_type_span)] |= bkf_passthrough_always | bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.heritage_clause)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.expression_with_type_arguments)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.import_declaration)] |= bkf_passthrough_always | bkf_suppress_flow | bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.named_imports)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.named_exports)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.variable_declaration_list)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.object_binding_pattern)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.array_binding_pattern)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.template_span)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.jsx_element)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.jsx_closing_element)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.jsx_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.jsx_spread_attribute)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.as_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.satisfies_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.parenthesized_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.type_assertion_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.type_of_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.void_expression)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.spread_assignment)] |= bkf_passthrough_always
+	tbl[int(ast.SyntaxKind.computed_property_name)] |= bkf_passthrough_always | bkf_unsuppress_flow
+	tbl[int(ast.SyntaxKind.variable_statement)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.expression_statement)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.empty_statement)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.missing_declaration)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.semicolon_class_element)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.qualified_name)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.meta_property)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.property_access_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.element_access_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.non_null_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.conditional_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.new_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.array_literal_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.spread_element)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.template_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.tagged_template_expression)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.decorator)] |= bkf_passthrough_skip_flow
+	tbl[int(ast.SyntaxKind.export_declaration)] |= bkf_suppress_flow | bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.import_equals_declaration)] |= bkf_suppress_flow | bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.namespace_export_declaration)] |= bkf_suppress_flow | bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.interface_declaration)] |= bkf_suppress_flow | bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.type_alias_declaration)] |= bkf_suppress_flow | bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.type_literal)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.mapped_type)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.property_signature)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.method_signature)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.call_signature)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.construct_signature)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.index_signature)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.type_parameter)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.function_type)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.constructor_type)] |= bkf_suppress_flow
+	tbl[int(ast.SyntaxKind.class_declaration)] |= bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.function_declaration)] |= bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.enum_declaration)] |= bkf_skip_stmt_flow
+	tbl[int(ast.SyntaxKind.module_declaration)] |= bkf_skip_stmt_flow
 	return tbl
 }
 

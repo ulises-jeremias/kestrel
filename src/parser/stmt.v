@@ -34,6 +34,7 @@ fn (mut p Parser) is_start_of_statement() bool {
 	}
 }
 
+@[noinline]
 fn (mut p Parser) parse_statement() mem.NodeId {
 	if !p.enter_depth() {
 		return p.parse_empty_statement()
@@ -245,6 +246,7 @@ fn (mut p Parser) is_await_using_declaration() bool {
 	return !lb2 && (t2 == .identifier || ast.is_contextual_keyword_kind(t2))
 }
 
+@[noinline]
 fn (mut p Parser) is_start_of_declaration() bool {
 	return p.look_ahead_bool(fn (mut p Parser) bool {
 		mut has_modifiers := false
@@ -310,6 +312,7 @@ fn (mut p Parser) parse_modifiers(allow_decorators bool, stop_on_async_without_f
 	return p.parse_modifiers_ex(allow_decorators, stop_on_async_without_fn, false)
 }
 
+@[noinline]
 fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_without_fn bool, permit_const_as_modifier bool) mem.NodeListId {
 	if p.token != .at_token && !ast.is_modifier_kind(p.token) {
 		return mem.nil_node_list_id
@@ -397,6 +400,7 @@ fn (mut p Parser) parse_modifiers_ex(allow_decorators bool, stop_on_async_withou
 	return res
 }
 
+@[noinline]
 fn (mut p Parser) parse_declaration() mem.NodeId {
 	pos := p.node_pos()
 	mods := p.parse_modifiers(true, true)
@@ -474,6 +478,7 @@ fn (mut p Parser) parse_empty_statement() mem.NodeId {
 	return p.finish_node(p.factory.alloc(.empty_statement, ast.nb_none, ast.nf_none, pos, pos), pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_block(is_fn_body bool) mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()
@@ -497,6 +502,7 @@ fn (mut p Parser) parse_variable_statement(mods mem.NodeListId) mem.NodeId {
 	return p.parse_variable_statement_at(p.node_pos(), mods)
 }
 
+@[noinline]
 fn (mut p Parser) parse_variable_statement_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	decl_list := p.parse_variable_declaration_list(false)
 	p.parse_semicolon()
@@ -571,6 +577,7 @@ fn (mut p Parser) parse_variable_declaration() mem.NodeId {
 		type_node, init, pos, pos, ast.nf_none), pos))
 }
 
+@[noinline]
 fn (mut p Parser) parse_if_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.if_keyword)
@@ -711,6 +718,7 @@ fn (mut p Parser) parse_for_or_for_in_or_for_of_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_break_or_continue_statement(kind ast.SyntaxKind) mem.NodeId {
 	pos := p.node_pos()
 	p.next_token()
@@ -726,6 +734,7 @@ fn (mut p Parser) parse_break_or_continue_statement(kind ast.SyntaxKind) mem.Nod
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_return_statement() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.return_keyword)
@@ -782,6 +791,7 @@ fn (mut p Parser) parse_switch_statement() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn parse_case_or_default_clause_cb(mut p Parser) mem.NodeId {
 	pos := p.node_pos()
 	if p.token == .case_keyword {
@@ -874,6 +884,7 @@ fn (mut p Parser) parse_debugger_statement() mem.NodeId {
 		pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_expression_or_labeled_statement() mem.NodeId {
 	pos := p.node_pos()
 	expr := p.parse_expression()
@@ -951,6 +962,7 @@ fn (mut p Parser) parse_function_declaration(mods mem.NodeListId) mem.NodeId {
 	return p.parse_function_declaration_at(p.node_pos(), mods)
 }
 
+@[noinline]
 fn (mut p Parser) parse_function_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.parse_expected(.function_keyword)
 	asterisk := p.parse_optional_token(.asterisk_token)
@@ -994,6 +1006,7 @@ fn (mut p Parser) parse_class_declaration_at(pos i32, mods mem.NodeListId) mem.N
 	return p.parse_class_like(.class_declaration, pos, mods)
 }
 
+@[noinline]
 fn (mut p Parser) parse_class_like(kind ast.SyntaxKind, pos i32, mods mem.NodeListId) mem.NodeId {
 	p.parse_expected(.class_keyword)
 	name := if p.is_identifier() && p.token != .extends_keyword && p.token != .implements_keyword {
@@ -1131,6 +1144,7 @@ fn (mut p Parser) parse_class_member_with_jsdoc() mem.NodeId {
 	return res
 }
 
+@[noinline]
 fn (mut p Parser) parse_class_member_inner() mem.NodeId {
 	pos := p.node_pos()
 	if p.token == .semicolon_token {
@@ -1272,6 +1286,7 @@ fn (mut p Parser) is_class_property_named_constructor() bool {
 		|| nt == .equals_token || nt == .semicolon_token || nt == .close_brace_token
 }
 
+@[noinline]
 fn (mut p Parser) parse_constructor_declaration(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.parse_expected(.constructor_keyword)
 	tparams := p.parse_type_parameters()
@@ -1292,6 +1307,7 @@ fn (mut p Parser) parse_constructor_declaration(pos i32, mods mem.NodeListId) me
 	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
+@[noinline]
 fn (mut p Parser) parse_accessor_declaration(pos i32, mods mem.NodeListId, kind ast.SyntaxKind) mem.NodeId {
 	name := p.parse_property_name()
 	tparams := p.parse_type_parameters()
@@ -1317,6 +1333,7 @@ fn (mut p Parser) parse_accessor_declaration(pos i32, mods mem.NodeListId, kind 
 	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
+@[noinline]
 fn (mut p Parser) parse_interface_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.parse_expected(.interface_keyword)
 	name := p.parse_identifier()
@@ -1342,6 +1359,7 @@ fn (mut p Parser) parse_interface_declaration_at(pos i32, mods mem.NodeListId) m
 	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
+@[noinline]
 fn (mut p Parser) parse_type_alias_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.parse_expected(.type_keyword)
 	name := p.parse_identifier()
@@ -1361,6 +1379,7 @@ fn (mut p Parser) parse_type_alias_declaration_at(pos i32, mods mem.NodeListId) 
 	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
+@[noinline]
 fn (mut p Parser) parse_enum_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.has_enum_declaration = true
 	p.parse_expected(.enum_keyword)
@@ -1397,6 +1416,7 @@ fn parse_enum_member_cb(mut p Parser) mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_module_declaration_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	kw := if p.token == .global_keyword {
 		ast.SyntaxKind.namespace_keyword
@@ -1471,6 +1491,7 @@ fn (mut p Parser) parse_import_declaration_or_import_equals(mods mem.NodeListId)
 	return p.parse_import_declaration_or_import_equals_at(p.node_pos(), mods)
 }
 
+@[noinline]
 fn (mut p Parser) parse_import_declaration_or_import_equals_at(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.parse_expected(.import_keyword)
 	// Check `import [type] id = ...`
@@ -1702,6 +1723,7 @@ fn parse_import_attribute_cb(mut p Parser) mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_export_declaration_rest(pos i32, mods mem.NodeListId) mem.NodeId {
 	p.export_statements++
 	mflags := p.tree.list_modifier_flags(mods)
