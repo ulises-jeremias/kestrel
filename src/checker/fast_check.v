@@ -862,24 +862,56 @@ pub mut:
 	members     []mem.NodeId
 }
 
+struct ActiveBlockJob {
+mut:
+	mu             sync.Mutex
+	has_work       u64
+	file_idx       int = -1
+	ctx_fn_node    mem.NodeId
+	ctx_fn_ty      mem.TypeId
+	stmts          []mem.NodeId
+	total_stmts    int
+	next_stmt      u64
+	active_helpers int
+	closing        bool
+	helped         bool
+	helper_diags   []diag.Diagnostic
+	helper_recheck bool
+}
+
+pub struct StolenBlockJob {
+pub mut:
+	slot        &ActiveBlockJob = unsafe { nil }
+	file_idx    int             = -1
+	ctx_fn_node mem.NodeId
+	ctx_fn_ty   mem.TypeId
+	stmts       []mem.NodeId
+}
+
 @[nocopy]
 pub struct FilePartTracker {
 pub mut:
-	slots     []&ActivePartJob
-	sub_slots []&ActiveClassJob
-	in_flight &u64 = unsafe { nil }
+	slots             []&ActivePartJob
+	sub_slots         []&ActiveClassJob
+	active_class_jobs u64
+	block_slots       []&ActiveBlockJob
+	active_block_jobs u64
+	in_flight         &u64 = unsafe { nil }
 }
 
 pub fn new_file_part_tracker(worker_count int) &FilePartTracker {
 	mut slots := []&ActivePartJob{cap: worker_count}
 	mut sub_slots := []&ActiveClassJob{cap: worker_count}
+	mut block_slots := []&ActiveBlockJob{cap: worker_count}
 	for _ in 0 .. worker_count {
 		slots << &ActivePartJob{}
 		sub_slots << &ActiveClassJob{}
+		block_slots << &ActiveBlockJob{}
 	}
 	return &FilePartTracker{
-		slots:     slots
-		sub_slots: sub_slots
+		slots:       slots
+		sub_slots:   sub_slots
+		block_slots: block_slots
 	}
 }
 
@@ -892,8 +924,17 @@ pub fn (mut t FilePartTracker) free_extra_part_slots() {
 			}
 		}
 	}
+	for s in t.block_slots {
+		$if !gcboehm ? {
+			unsafe {
+				s.helper_diags.free()
+				free(s)
+			}
+		}
+	}
 	unsafe {
 		t.sub_slots.free()
+		t.block_slots.free()
 	}
 }
 
@@ -925,6 +966,7 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 	s.helper_diags.clear()
 	s.helper_recheck = false
 	stdatomic.store_u64(&s.has_work, u64(members.len))
+	stdatomic.add_u64(&t.active_class_jobs, 1)
 	s.mu.unlock()
 	return s
 }
@@ -935,6 +977,7 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 		return []diag.Diagnostic{}, false
 	}
 	mut s := t.sub_slots[worker_id]
+	stdatomic.sub_u64(&t.active_class_jobs, 1)
 	s.mu.lock()
 	stdatomic.store_u64(&s.has_work, 0)
 	s.closing = true
@@ -954,6 +997,9 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
+	if stdatomic.load_u64(&t.active_class_jobs) == 0 {
+		return none
+	}
 	for i in 0 .. t.sub_slots.len {
 		mut s := t.sub_slots[i]
 		hw := stdatomic.load_u64(&s.has_work)
@@ -988,6 +1034,109 @@ pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
 }
 
 pub fn (mut t FilePartTracker) finish_stolen_class_members(mut slot ActiveClassJob, diags []diag.Diagnostic, needs_recheck bool) {
+	slot.mu.lock()
+	for d in diags {
+		slot.helper_diags << d
+	}
+	if needs_recheck {
+		slot.helper_recheck = true
+	}
+	if slot.active_helpers > 0 {
+		slot.active_helpers--
+	}
+	slot.mu.unlock()
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) begin_block_stmts(worker_id int, file_idx int, ctx_fn_node mem.NodeId, ctx_fn_ty mem.TypeId, stmts []mem.NodeId) ?&ActiveBlockJob {
+	if worker_id < 0 || worker_id >= t.block_slots.len {
+		return none
+	}
+	mut s := t.block_slots[worker_id]
+	if stdatomic.load_u64(&s.has_work) != 0 {
+		return none
+	}
+	s.mu.lock()
+	if s.file_idx >= 0 {
+		s.mu.unlock()
+		return none
+	}
+	s.file_idx = file_idx
+	s.ctx_fn_node = ctx_fn_node
+	s.ctx_fn_ty = ctx_fn_ty
+	s.stmts = stmts
+	s.total_stmts = stmts.len
+	stdatomic.store_u64(&s.next_stmt, 0)
+	s.active_helpers = 0
+	s.closing = false
+	s.helped = false
+	s.helper_diags.clear()
+	s.helper_recheck = false
+	stdatomic.store_u64(&s.has_work, u64(stmts.len))
+	stdatomic.add_u64(&t.active_block_jobs, 1)
+	s.mu.unlock()
+	return s
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic, bool) {
+	if worker_id < 0 || worker_id >= t.block_slots.len {
+		return []diag.Diagnostic{}, false
+	}
+	mut s := t.block_slots[worker_id]
+	stdatomic.sub_u64(&t.active_block_jobs, 1)
+	s.mu.lock()
+	stdatomic.store_u64(&s.has_work, 0)
+	s.closing = true
+	for s.active_helpers > 0 {
+		s.mu.unlock()
+		time.sleep(20 * time.microsecond)
+		s.mu.lock()
+	}
+	s.file_idx = -1
+	out := s.helper_diags.clone()
+	s.helper_diags.clear()
+	recheck := s.helper_recheck
+	s.helper_recheck = false
+	s.mu.unlock()
+	return out, recheck
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) try_steal_block_stmts() ?StolenBlockJob {
+	if stdatomic.load_u64(&t.active_block_jobs) == 0 {
+		return none
+	}
+	for i in 0 .. t.block_slots.len {
+		mut s := t.block_slots[i]
+		hw := stdatomic.load_u64(&s.has_work)
+		if hw == 0 || stdatomic.load_u64(&s.next_stmt) >= hw {
+			continue
+		}
+		s.mu.lock()
+		if s.file_idx < 0 || s.closing || int(stdatomic.load_u64(&s.next_stmt)) >= s.total_stmts {
+			s.mu.unlock()
+			continue
+		}
+		s.active_helpers++
+		s.helped = true
+		fidx := s.file_idx
+		cfn := s.ctx_fn_node
+		cty := s.ctx_fn_ty
+		stmts := s.stmts
+		s.mu.unlock()
+		return StolenBlockJob{
+			slot:        s
+			file_idx:    fidx
+			ctx_fn_node: cfn
+			ctx_fn_ty:   cty
+			stmts:       stmts
+		}
+	}
+	return none
+}
+
+pub fn (mut t FilePartTracker) finish_stolen_block_stmts(mut slot ActiveBlockJob, diags []diag.Diagnostic, needs_recheck bool) {
 	slot.mu.lock()
 	for d in diags {
 		slot.helper_diags << d
@@ -1808,6 +1957,9 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		} else if mut cjob := s.tracker.try_steal_class_members() {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_class_members_stolen(mut cjob, s.tracker)
+		} else if mut bjob := s.tracker.try_steal_block_stmts() {
+			stdatomic.add_u64(&s.parts_helped, 1)
+			c.check_block_stmts_stolen(mut bjob, s.tracker)
 		} else if part := s.tracker.steal_part(4096) {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)

@@ -1678,7 +1678,16 @@ fn (mut c Checker) check_source_element(node mem.NodeId) {
 			c.check_expression(c.sf.tree.expression_of(node))
 		}
 		.block, .module_block {
-			for st in c.sf.tree.list_slice(c.sf.tree.statements_of(node)) {
+			stmts := c.sf.tree.list_slice(c.sf.tree.statements_of(node))
+			if _unlikely_(stmts.len >= 12 && !isnil(c.part_tracker) && c.worker_id >= 0
+				&& !c.is_part_worker && !c.suppress_errors && !c.sf.is_declaration_file
+				&& c.flow_depth == 0 && c.active_collect_fn == mem.nil_node_id
+				&& (c.sf.end(node) - c.sf.pos(node)) >= 49152) {
+				if c.check_block_statements_parallel(node, mem.nil_node_id, stmts) {
+					return
+				}
+			}
+			for st in stmts {
 				c.check_source_element(st)
 			}
 		}
@@ -2162,7 +2171,16 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 	is_async := binder.is_async_function(c.sf, fn_node)
 	is_gen := c.sf.tree.get_node_field_row(fn_node, &ast.slot_asterisk_token) != mem.nil_node_id
 	if c.sf.kind(body) == .block {
-		for st in c.sf.tree.list_slice(c.sf.tree.statements_of(body)) {
+		stmts := c.sf.tree.list_slice(c.sf.tree.statements_of(body))
+		if _unlikely_(stmts.len >= 12 && !isnil(c.part_tracker) && c.worker_id >= 0
+			&& !c.is_part_worker && !c.suppress_errors && !c.sf.is_declaration_file
+			&& c.flow_depth == 0 && c.active_collect_fn == mem.nil_node_id
+			&& (c.sf.end(body) - c.sf.pos(body)) >= 49152) {
+			if c.check_block_statements_parallel(body, fn_node, stmts) {
+				return
+			}
+		}
+		for st in stmts {
 			c.check_source_element(st)
 		}
 	} else {
@@ -2986,6 +3004,127 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 	}
 	c.file_diagnostics = prev_diags
 	c.err_text_cache.free()
+	c.part_tracker = prev_tracker
+	c.sf = prev_sf
+	c.bf = prev_bf
+	c.file_idx = prev_file
+	c.checking_file_idx = prev_checking
+}
+
+@[noinline]
+fn (mut c Checker) check_block_statements_parallel(block_node mem.NodeId, fn_hint mem.NodeId, stmts []mem.NodeId) bool {
+	if c.active_collect_fn != mem.nil_node_id {
+		return false
+	}
+	ctx_fn := if fn_hint != mem.nil_node_id {
+		fn_hint
+	} else {
+		c.get_containing_function(block_node)
+	}
+	ctx_ty := if ctx_fn != mem.nil_node_id {
+		c.contextual_type_stack.get_or_default(u64(ctx_fn), mem.nil_type_id)
+	} else {
+		mem.nil_type_id
+	}
+	mut mt := unsafe { c.part_tracker }
+	if mut bslot := mt.begin_block_stmts(c.worker_id, c.file_idx, ctx_fn, ctx_ty, stmts) {
+		for {
+			if c.is_cancelled() {
+				break
+			}
+			si := int(stdatomic.add_u64(&bslot.next_stmt, 1) - 1)
+			if si >= stmts.len {
+				break
+			}
+			c.check_source_element(stmts[si])
+		}
+		extra, helper_recheck := mt.end_block_stmts(c.worker_id)
+		for d in extra {
+			c.file_diagnostics << d
+		}
+		unsafe {
+			extra.free()
+		}
+		if helper_recheck {
+			c.rules.needs_recheck = true
+		}
+		return true
+	}
+	return false
+}
+
+@[direct_array_access; noinline]
+pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker &FilePartTracker) {
+	if isnil(bjob.slot) {
+		return
+	}
+	if bjob.file_idx < 0 || bjob.file_idx >= c.env.files.len || c.is_cancelled() {
+		mut mt := unsafe { tracker }
+		mt.finish_stolen_block_stmts(mut bjob.slot, empty_checker_diags, false)
+		return
+	}
+	prev_file := c.file_idx
+	prev_sf := c.sf
+	prev_bf := c.bf
+	prev_checking := c.checking_file_idx
+	prev_tracker := c.part_tracker
+	prev_in_ret_expr := c.in_return_expr
+	c.file_idx = bjob.file_idx
+	c.checking_file_idx = bjob.file_idx
+	c.sf = c.env.files[bjob.file_idx]
+	c.bf = c.env.bound_files[bjob.file_idx]
+	c.part_tracker = unsafe { tracker }
+	c.in_return_expr = false
+	if c.flow_depth == 0 && (prev_file != bjob.file_idx || c.flow_ref_cache.count() > 8192) {
+		c.reset_per_file_caches()
+	}
+	mut pushed_ctx := false
+	mut had_prev_ctx := false
+	mut prev_ctx_ty := mem.nil_type_id
+	if bjob.ctx_fn_node != mem.nil_node_id && bjob.ctx_fn_ty != mem.nil_type_id {
+		if old_ty := c.contextual_type_stack.get(u64(bjob.ctx_fn_node)) {
+			had_prev_ctx = true
+			prev_ctx_ty = old_ty
+		}
+		c.contextual_type_stack.set(u64(bjob.ctx_fn_node), bjob.ctx_fn_ty)
+		pushed_ctx = true
+	}
+	prev_diags := c.file_diagnostics
+	c.file_diagnostics = []diag.Diagnostic{}
+	c.rules.reset_for_file()
+	for {
+		if c.is_cancelled() {
+			break
+		}
+		si := int(stdatomic.add_u64(&bjob.slot.next_stmt, 1) - 1)
+		if si >= bjob.stmts.len {
+			break
+		}
+		c.check_source_element(bjob.stmts[si])
+	}
+	if c.local_inst_count > 0 {
+		if c.store.shared {
+			stdatomic.add_u64(&c.store.instantiation_count, int(c.local_inst_count))
+		} else {
+			c.store.instantiation_count += c.local_inst_count
+		}
+		c.local_inst_count = 0
+	}
+	mut mt := unsafe { tracker }
+	mt.finish_stolen_block_stmts(mut bjob.slot, c.file_diagnostics, c.rules.needs_recheck)
+	unsafe {
+		c.file_diagnostics.free()
+	}
+	if pushed_ctx {
+		if had_prev_ctx {
+			c.contextual_type_stack.set(u64(bjob.ctx_fn_node), prev_ctx_ty)
+		} else {
+			c.contextual_type_stack.delete(u64(bjob.ctx_fn_node))
+		}
+	}
+	c.file_diagnostics = prev_diags
+	c.err_text_cache.free()
+	c.in_return_expr = prev_in_ret_expr
 	c.part_tracker = prev_tracker
 	c.sf = prev_sf
 	c.bf = prev_bf

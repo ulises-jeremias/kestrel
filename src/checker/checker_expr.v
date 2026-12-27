@@ -744,30 +744,38 @@ fn (c &Checker) current_global_id_expr_fast(local_sym mem.SymbolId) GlobalSymbol
 	return c.env.get_global_id(c.sf.file_id, local_sym)
 }
 
+@[noinline]
+fn (mut c Checker) store_resolved_sym_nonshared(rkey u64, val u32) {
+	c.store.resolved_sym_cache.set(rkey, val)
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.AtomId, rkey u64) GlobalSymbolId {
 	if atom == mem.empty_atom_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
-	mut ring := unsafe { c.worker_ring() }
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
 		c.sync_cur_nr_fast()
 	}
 	mut skip_local := c.bf.symbols.items.len <= 1 && atom != c.cur_nr.const_atom
-	if !skip_local && !isnil(ring) {
-		if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
-			if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
-				ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
-				ring.cur_bf_atom_bloom_ok = false
-				ring.cur_bf_bloom_lookups = 1
+	mut ring := unsafe { &UnionCallRing(nil) }
+	if !skip_local {
+		ring = unsafe { c.worker_ring() }
+		if !isnil(ring) {
+			if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
+				if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
+					ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
+					ring.cur_bf_atom_bloom_ok = false
+					ring.cur_bf_bloom_lookups = 1
+				}
+			} else if ring.cur_bf_atom_bloom_ok {
+				if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+					&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+					skip_local = true
+				}
+			} else if ring.cur_bf_bloom_lookups == 1 {
+				c.init_cur_bf_bloom(mut ring)
 			}
-		} else if ring.cur_bf_atom_bloom_ok {
-			if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
-				&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
-				skip_local = true
-			}
-		} else if ring.cur_bf_bloom_lookups == 1 {
-			c.init_cur_bf_bloom(mut ring)
 		}
 	}
 	mut sym_id := nil_global_symbol_id
@@ -793,29 +801,9 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 			}
 		}
 	}
-	if sym_id == nil_global_symbol_id && node != mem.nil_node_id
+	if sym_id == nil_global_symbol_id && node != mem.nil_node_id && c.bf.symbols.items.len > 1
 		&& c.bf_has_mod_decls_cached(ring) {
-		mut cur := node
-		for cur != mem.nil_node_id {
-			if c.sf.kind(cur) == .module_declaration {
-				mod_gid := c.get_resolved_module_symbol(cur)
-				if mod_gid != nil_global_symbol_id {
-					if exp_gid := c.env.get_export(mod_gid, atom) {
-						if (c.env.symbol_flags(exp_gid) & (binder.sym_value | binder.sym_alias)) != 0 {
-							sym_id = exp_gid
-							break
-						}
-					}
-					if mem_gid := c.env.get_member(mod_gid, atom) {
-						if (c.env.symbol_flags(mem_gid) & (binder.sym_value | binder.sym_alias)) != 0 {
-							sym_id = mem_gid
-							break
-						}
-					}
-				}
-			}
-			cur = c.sf.tree.parent(cur)
-		}
+		sym_id = c.resolve_in_enclosing_modules(node, atom, binder.sym_value | binder.sym_alias)
 	}
 	if sym_id == nil_global_symbol_id {
 		ggid := c.env.lookup_global_atom(atom)
@@ -830,7 +818,7 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 			c.res_sym_l1_put(rkey, val)
 			c.res_sym_l2_put(rkey, val)
 		} else {
-			c.store.resolved_sym_cache.set(rkey, val)
+			c.store_resolved_sym_nonshared(rkey, val)
 		}
 	}
 	return sym_id
@@ -9275,11 +9263,14 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 			|| (d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0) {
 			return prop
 		}
-		if (f & tf_intersection) == 0 && c.store.shared {
-			decl_t := if d_head.kind == .type_reference { d_head.type0 } else { ty }
-			if !c.store.has_this_type(decl_t) {
-				return prop
-			}
+		if (f & tf_intersection) == 0
+			&& ((d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0)
+				|| (c.store.shared && !c.store.has_this_type(if d_head.kind == .type_reference {
+					d_head.type0
+				} else {
+					ty
+				})) || (!c.store.shared && c.this_types.count() == 0)) {
+			return prop
 		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 		return c.instantiate_this_in_prop_to(ty, eff_this, prop)
@@ -10435,7 +10426,8 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 	if d.kind == .type_reference && c.is_array_type(ty) {
 		return []mem.SignatureId{}
 	}
-	if c.store.get_members(ty) == none {
+	existing_rm_id := c.store.get_members_id(ty)
+	if existing_rm_id == 0 {
 		if (d.flags & tf_intersection) != 0 {
 			mut any_callable := false
 			for mi in 0 .. d.scalar1 {
@@ -10452,8 +10444,9 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 			&& (c.store.get(d.type0).object_flags & of_alias_target) == 0)
 			|| (d.kind == .object && (d.object_flags & of_instantiated) != 0
 				&& d.type0 != mem.nil_type_id && d.scalar0 != 0))
-			&& !c.resolving_members.contains(u64(ty))
-			&& !c.resolving_members.contains(u64(d.type0)) {
+			&& (c.resolving_members.count() == 0
+				|| (!c.resolving_members.contains(u64(ty))
+					&& !c.resolving_members.contains(u64(d.type0)))) {
 			base_rm := c.resolve_structured_type_members(d.type0)
 			if base_rm.call_sigs_len == 0 {
 				if c.function_sym_gid != nil_global_symbol_id
@@ -10481,6 +10474,9 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 						raw_out << c.materialize_if_rest_shell(c.instantiate_sig_with_mappers(sid,
 							m1, m2))
 					}
+					if (d.object_flags & of_class_or_interface) == 0 {
+						return raw_out
+					}
 					res := c.instantiate_this_in_sigs(ty, raw_out)
 					if res.data != raw_out.data {
 						unsafe {
@@ -10492,7 +10488,11 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 			}
 		}
 	}
-	rm := c.resolve_structured_type_members(ty)
+	rm := if existing_rm_id != 0 {
+		c.store.members.get_unchecked(existing_rm_id)
+	} else {
+		c.resolve_structured_type_members(ty)
+	}
 	if rm.call_sigs_len == 0 {
 		if c.function_sym_gid != nil_global_symbol_id
 			&& (ty == c.global_function_ty || c.store.get(ty).symbol == c.function_sym_gid) {
@@ -10515,7 +10515,8 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 		return []mem.SignatureId{}
 	}
 	sigs := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
-	if c.store.kind(ty) == .type_reference && c.store.get(ty).scalar1 > 0 {
+	if (d.kind == .type_reference && d.scalar1 > 0)
+		|| (d.kind == .object && (d.object_flags & of_class_or_interface) == 0) {
 		return sigs
 	}
 	return c.instantiate_this_in_sigs(ty, sigs)
@@ -10526,21 +10527,22 @@ pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.
 	if ty == mem.nil_type_id {
 		return []mem.SignatureId{}
 	}
-	if (c.store.flags(ty) & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
+	dc := c.store.get(ty)
+	if (dc.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty {
 			return c.get_construct_signatures_of_type(con)
 		}
 		return []mem.SignatureId{}
 	}
-	if (c.store.flags(ty) & (tf_object | tf_intersection)) == 0 {
+	if (dc.flags & (tf_object | tf_intersection)) == 0 {
 		return []mem.SignatureId{}
 	}
-	if c.store.kind(ty) == .type_reference && c.is_array_type(ty) {
+	if dc.kind == .type_reference && c.is_array_type(ty) {
 		return []mem.SignatureId{}
 	}
-	if c.store.get_members(ty) == none {
-		dc := c.store.get(ty)
+	existing_rm_id := c.store.get_members_id(ty)
+	if existing_rm_id == 0 {
 		if (dc.flags & tf_intersection) != 0 {
 			mut any_ctor := false
 			for mi in 0 .. dc.scalar1 {
@@ -10558,8 +10560,9 @@ pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.
 			&& (c.store.get(dc.type0).object_flags & of_alias_target) == 0)
 			|| (dc.kind == .object && (dc.object_flags & of_instantiated) != 0
 				&& dc.type0 != mem.nil_type_id && dc.scalar0 != 0))
-			&& !c.resolving_members.contains(u64(ty))
-			&& !c.resolving_members.contains(u64(dc.type0)) {
+			&& (c.resolving_members.count() == 0
+				|| (!c.resolving_members.contains(u64(ty))
+					&& !c.resolving_members.contains(u64(dc.type0)))) {
 			base_rm := c.resolve_structured_type_members(dc.type0)
 			if base_rm.ctor_sigs_len == 0 {
 				return []mem.SignatureId{}
@@ -10570,6 +10573,9 @@ pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.
 					for ci in 0 .. base_rm.ctor_sigs_len {
 						sid := c.store.sig_list_at(base_rm.ctor_sigs_start + ci)
 						out << c.instantiate_signature(sid, m)
+					}
+					if (dc.object_flags & of_class_or_interface) == 0 {
+						return out
 					}
 					res := c.instantiate_this_in_sigs(ty, out)
 					if res.data != out.data {
@@ -10587,6 +10593,9 @@ pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.
 						out << c.materialize_if_rest_shell(c.instantiate_sig_with_mappers(sid,
 							m1, m2))
 					}
+					if (dc.object_flags & of_class_or_interface) == 0 {
+						return out
+					}
 					res := c.instantiate_this_in_sigs(ty, out)
 					if res.data != out.data {
 						unsafe {
@@ -10598,11 +10607,18 @@ pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.
 			}
 		}
 	}
-	rm := c.resolve_structured_type_members(ty)
+	rm := if existing_rm_id != 0 {
+		c.store.members.get_unchecked(existing_rm_id)
+	} else {
+		c.resolve_structured_type_members(ty)
+	}
 	if rm.ctor_sigs_len == 0 {
 		return []mem.SignatureId{}
 	}
 	sigs := c.store.sig_list_slice(rm.ctor_sigs_start, rm.ctor_sigs_len)
+	if dc.kind == .object && (dc.object_flags & of_class_or_interface) == 0 {
+		return sigs
+	}
 	return c.instantiate_this_in_sigs(ty, sigs)
 }
 
