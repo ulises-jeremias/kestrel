@@ -1778,9 +1778,18 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 			d_start = flat_decls.u32_at(int(sym.decl_off))
 		} else if d_len > 1 && has_unmanaged_da {
 			d_start = da_cursor
-			unsafe {
-				C.memcpy(da_ptr + da_cursor, flat_decls.ptr + int(sym.decl_off) * 4,
-					uint(d_len) * sizeof(mem.NodeId))
+			if d_len <= 4 {
+				src_off := int(sym.decl_off)
+				for dk in 0 .. int(d_len) {
+					unsafe {
+						da_ptr[da_cursor + u32(dk)] = mem.NodeId(flat_decls.u32_at(src_off + dk))
+					}
+				}
+			} else {
+				unsafe {
+					C.memcpy(da_ptr + da_cursor, flat_decls.ptr + int(sym.decl_off) * 4,
+						uint(d_len) * sizeof(mem.NodeId))
+				}
 			}
 			da_cursor += d_len
 		}
@@ -2181,7 +2190,7 @@ fn instantiate_klib_v6_list_only_sf(file_name string, path string, text string, 
 	}
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string, u32) {
 	mut r := BinReader{
 		data: data

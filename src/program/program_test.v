@@ -2607,3 +2607,29 @@ fn test_wave56_vfs_ggp_miss_and_large_dir_getdents() {
 	assert !sc.directory_exists(os.join_path(tmp, 'node_modules'))
 	assert !sc.file_exists(os.join_path(tmp, 'node_modules', '@scope', 'pkg', 'index.ts'))
 }
+
+fn test_wave57_realpath_readlink_and_pnpm_symlinks() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_w57_rp_${os.getpid()}')
+	real_pkg := os.join_path(tmp, 'node_modules', '.pnpm', 'pkg@1.0.0', 'node_modules', 'pkg')
+	nm_dir := os.join_path(tmp, 'packages', 'app', 'node_modules')
+	os.mkdir_all(real_pkg) or { panic(err) }
+	os.mkdir_all(nm_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(os.join_path(real_pkg, 'index.d.ts'), 'export const ok: number;\n') or {
+		panic(err)
+	}
+	sym_pkg := os.join_path(nm_dir, 'pkg')
+	os.symlink('../../../node_modules/.pnpm/pkg@1.0.0/node_modules/pkg', sym_pkg) or { panic(err) }
+	sym_broken := os.join_path(nm_dir, 'broken')
+	os.symlink('../../../does/not/exist', sym_broken) or { panic(err) }
+
+	mut sc := new_sharded_dir_cache(fs.new_os_fs())
+	expected_pkg := os.real_path(real_pkg)
+	assert sc.realpath(sym_pkg) == expected_pkg
+	assert sc.realpath(os.join_path(sym_pkg, 'index.d.ts')) == os.join_path(expected_pkg,
+		'index.d.ts')
+	// Broken symlink matches OsFS fallback semantics (returns normalized symlink path)
+	assert sc.realpath(sym_broken) == fs.normalize_slashes(sym_broken)
+}

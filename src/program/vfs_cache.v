@@ -2139,6 +2139,224 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	return res
 }
 
+@[direct_array_access; inline]
+fn realpath_target_has_inner_dotdot(buf &u8, n int) bool {
+	mut seen_normal := false
+	mut i := 0
+	for i < n {
+		for i < n && unsafe { buf[i] } == `/` {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && unsafe { buf[i] } != `/` {
+			i++
+		}
+		seg_len := i - start
+		if seg_len == 1 && unsafe { buf[start] } == `.` {
+			continue
+		}
+		if seg_len == 2 && unsafe { buf[start] == `.` && buf[start + 1] == `.` } {
+			if seen_normal {
+				return true
+			}
+			continue
+		}
+		seen_normal = true
+	}
+	return false
+}
+
+fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?string {
+	$if linux && !freestanding && !syscalls {
+		if depth > 32 || !c.is_os_fs || path.len <= 1 || path[0] != `/` || needs_path_norm(path) {
+			return none
+		}
+		mut self := unsafe { c }
+		si := vfs_shard_idx(path)
+		self.shards[si].mu.rlock()
+		if !isnil(self.shards[si].extra) {
+			if v := self.shards[si].extra.realpath_[path] {
+				self.shards[si].mu.runlock()
+				return v
+			}
+		}
+		self.shards[si].mu.runlock()
+
+		parent_len, can_dir, parent_h, full_h := split_parent_and_hash(path)
+		if !can_dir || parent_len <= 0 {
+			return none
+		}
+		psi := int(u32(parent_h) & vfs_shard_mask)
+		self.shards[psi].mu.rlock()
+		mut kind := self.shards[psi].kind_.get_with_hash(path, full_h)
+		self.shards[psi].mu.runlock()
+		mut probed_kind := u8(0)
+		if kind == 0 {
+			mut lst := C.stat{}
+			mut rc := -1
+			unsafe {
+				if path.str[path.len] == 0 {
+					rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
+						voidptr(&lst), voidptr(i64(0x100))))
+				} else if path.len < 4096 {
+					mut buf := [4096]u8{}
+					C.memcpy(&buf[0], path.str, path.len)
+					buf[path.len] = 0
+					rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
+						voidptr(&lst), voidptr(i64(0x100))))
+				}
+			}
+			if rc != 0 {
+				return none
+			}
+			lm := lst.st_mode & os.s_ifmt
+			if lm == os.s_ifdir {
+				kind = vfs_kind_dir
+				probed_kind = vfs_kind_dir
+			} else if lm == os.s_ifreg {
+				kind = vfs_kind_file
+				probed_kind = vfs_kind_file
+			} else if lm == os.s_iflnk {
+				kind = vfs_kind_symlink
+				probed_kind = vfs_kind_symlink
+			} else {
+				return none
+			}
+		}
+
+		key_owned := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
+		if probed_kind != 0 {
+			self.shards[psi].mu.lock()
+			if self.shards[psi].kind_.get_with_hash(key_owned, full_h) == 0 {
+				self.shards[psi].kind_.set(key_owned, probed_kind)
+			}
+			self.shards[psi].mu.unlock()
+		}
+
+		if kind == vfs_kind_file || kind == vfs_kind_dir {
+			mut real_parent := ''
+			if parent_len == 1 {
+				real_parent = '/'
+			} else {
+				parent_view := unsafe {
+					string{
+						str:    path.str
+						len:    parent_len
+						is_lit: 1
+					}
+				}
+				p_si := vfs_shard_idx(parent_view)
+				self.shards[p_si].mu.rlock()
+				if !isnil(self.shards[p_si].extra) {
+					if pv := self.shards[p_si].extra.realpath_[parent_view] {
+						real_parent = pv
+					}
+				}
+				self.shards[p_si].mu.runlock()
+				if real_parent == '' {
+					parent_owned := path[..parent_len].clone()
+					real_parent = self.resolve_realpath_fast_linux(parent_owned, depth) or {
+						return none
+					}
+				}
+			}
+			res := if parent_len == 1 || (real_parent.len == parent_len
+				&& unsafe { C.memcmp(real_parent.str, path.str, parent_len) == 0 }) {
+				key_owned
+			} else if real_parent.len == 1 && real_parent[0] == `/` {
+				unsafe { path[parent_len..] }.clone()
+			} else {
+				base_part := unsafe {
+					string{
+						str:    path.str + parent_len
+						len:    path.len - parent_len
+						is_lit: 1
+					}
+				}
+				real_parent + base_part
+			}
+			if kind != vfs_kind_file {
+				self.shards[si].mu.lock()
+				mut ex := self.shards[si].ensure_extra()
+				ex.realpath_[key_owned] = res
+				self.shards[si].mu.unlock()
+			}
+			return res
+		}
+
+		if kind == vfs_kind_symlink || kind == vfs_kind_sym_dir || kind == vfs_kind_sym_file {
+			mut link_buf := [4096]u8{}
+			mut nlink := -1
+			unsafe {
+				if path.str[path.len] == 0 {
+					nlink = int(C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(path.str),
+						voidptr(&link_buf[0]), voidptr(i64(4095))))
+				} else if path.len < 4096 {
+					mut pbuf := [4096]u8{}
+					C.memcpy(&pbuf[0], path.str, path.len)
+					pbuf[path.len] = 0
+					nlink = int(C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(&pbuf[0]),
+						voidptr(&link_buf[0]), voidptr(i64(4095))))
+				}
+			}
+			if nlink <= 0 || nlink >= 4095 || realpath_target_has_inner_dotdot(&link_buf[0], nlink) {
+				return none
+			}
+			unsafe {
+				link_buf[nlink] = 0
+			}
+			norm_target := if link_buf[0] == `/` {
+				fs.normalize_path(unsafe { tos(&link_buf[0], nlink).clone() })
+			} else {
+				target_s := unsafe { tos(&link_buf[0], nlink) }
+				mut real_parent := ''
+				if parent_len == 1 {
+					real_parent = '/'
+				} else {
+					parent_view := unsafe {
+						string{
+							str:    path.str
+							len:    parent_len
+							is_lit: 1
+						}
+					}
+					p_si := vfs_shard_idx(parent_view)
+					self.shards[p_si].mu.rlock()
+					if !isnil(self.shards[p_si].extra) {
+						if pv := self.shards[p_si].extra.realpath_[parent_view] {
+							real_parent = pv
+						}
+					}
+					self.shards[p_si].mu.runlock()
+					if real_parent == '' {
+						parent_owned := path[..parent_len].clone()
+						real_parent = self.resolve_realpath_fast_linux(parent_owned,
+							depth + 1) or { return none }
+					}
+				}
+				joined := if real_parent == '/' {
+					'/' + target_s
+				} else {
+					real_parent + '/' + target_s
+				}
+				fs.normalize_path(joined)
+			}
+			res := self.resolve_realpath_fast_linux(norm_target, depth + 1) or { return none }
+			self.shards[si].mu.lock()
+			mut ex := self.shards[si].ensure_extra()
+			ex.realpath_[key_owned] = res
+			self.shards[si].mu.unlock()
+			return res
+		}
+	}
+	_ = path
+	_ = depth
+	return none
+}
+
 // realpath returns the cached canonical real path for `path`.
 pub fn (c &ShardedDirCache) realpath(path string) string {
 	mut self := unsafe { c }
@@ -2154,110 +2372,8 @@ pub fn (c &ShardedDirCache) realpath(path string) string {
 			}
 		}
 		self.shards[si].mu.runlock()
-	}
-	$if linux && !freestanding && !syscalls {
-		if en && self.is_os_fs && path.len > 1 && path[0] == `/` && !needs_path_norm(path) {
-			parent_len, can_dir, parent_h, full_h := split_parent_and_hash(path)
-			if can_dir && parent_len > 0 {
-				psi := int(u32(parent_h) & vfs_shard_mask)
-				self.shards[psi].mu.rlock()
-				mut kind := self.shards[psi].kind_.get_with_hash(path, full_h)
-				self.shards[psi].mu.runlock()
-				mut probed_kind := u8(0)
-				if kind == 0 {
-					mut lst := C.stat{}
-					mut rc := -1
-					unsafe {
-						if path.str[path.len] == 0 {
-							rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-								voidptr(&lst), voidptr(i64(0x100))))
-						} else if path.len < 4096 {
-							mut buf := [4096]u8{}
-							C.memcpy(&buf[0], path.str, path.len)
-							buf[path.len] = 0
-							rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-								voidptr(&lst), voidptr(i64(0x100))))
-						}
-					}
-					if rc == 0 {
-						lm := lst.st_mode & os.s_ifmt
-						if lm == os.s_ifdir {
-							kind = vfs_kind_dir
-							probed_kind = vfs_kind_dir
-						} else if lm == os.s_ifreg {
-							kind = vfs_kind_file
-							probed_kind = vfs_kind_file
-						} else if lm == os.s_iflnk {
-							kind = vfs_kind_symlink
-							probed_kind = vfs_kind_symlink
-						}
-					}
-				}
-				if kind == vfs_kind_file || kind == vfs_kind_dir {
-					mut real_parent := ''
-					if parent_len == 1 {
-						real_parent = '/'
-					} else {
-						parent_view := unsafe {
-							string{
-								str:    path.str
-								len:    parent_len
-								is_lit: 1
-							}
-						}
-						p_si := vfs_shard_idx(parent_view)
-						self.shards[p_si].mu.rlock()
-						if !isnil(self.shards[p_si].extra) {
-							if pv := self.shards[p_si].extra.realpath_[parent_view] {
-								real_parent = pv
-							}
-						}
-						self.shards[p_si].mu.runlock()
-						if real_parent == '' {
-							parent_owned := path[..parent_len].clone()
-							real_parent = self.realpath(parent_owned)
-						}
-					}
-					res := if parent_len == 1 || (real_parent.len == parent_len
-						&& unsafe { C.memcmp(real_parent.str, path.str, parent_len) == 0 }) {
-						if unsafe { path.str[path.len] != 0 } {
-							path.clone()
-						} else {
-							path
-						}
-					} else if real_parent.len == 1 && real_parent[0] == `/` {
-						unsafe { path[parent_len..] }.clone()
-					} else {
-						base_part := unsafe {
-							string{
-								str:    path.str + parent_len
-								len:    path.len - parent_len
-								is_lit: 1
-							}
-						}
-						real_parent + base_part
-					}
-					key_owned := if unsafe { path.str[path.len] != 0 } {
-						path.clone()
-					} else {
-						path
-					}
-					if probed_kind != 0 {
-						self.shards[psi].mu.lock()
-						if self.shards[psi].kind_.get_with_hash(key_owned, full_h) == 0 {
-							self.shards[psi].kind_.set(key_owned, probed_kind)
-						}
-						self.shards[psi].mu.unlock()
-					}
-					if kind != vfs_kind_file {
-						self.shards[si].mu.lock()
-						mut ex := self.shards[si].ensure_extra()
-						ex.realpath_[key_owned] = res
-						self.shards[si].mu.unlock()
-					}
-					return res
-				}
-			}
+		if fast_res := self.resolve_realpath_fast_linux(path, 0) {
+			return fast_res
 		}
 	}
 	base_path := if path.len > 0 && unsafe { path.str[path.len] != 0 } {
@@ -2265,14 +2381,26 @@ pub fn (c &ShardedDirCache) realpath(path string) string {
 	} else {
 		path
 	}
-	res := self.base.realpath(base_path)
 	if en {
+		self.shards[si].scan_mu.lock()
+		self.shards[si].mu.rlock()
+		if !isnil(self.shards[si].extra) {
+			if v := self.shards[si].extra.realpath_[base_path] {
+				self.shards[si].mu.runlock()
+				self.shards[si].scan_mu.unlock()
+				return v
+			}
+		}
+		self.shards[si].mu.runlock()
+		res := self.base.realpath(base_path)
 		self.shards[si].mu.lock()
 		mut ex := self.shards[si].ensure_extra()
 		ex.realpath_[base_path] = res
 		self.shards[si].mu.unlock()
+		self.shards[si].scan_mu.unlock()
+		return res
 	}
-	return res
+	return self.base.realpath(base_path)
 }
 
 // stat returns cached file metadata for `path`.
