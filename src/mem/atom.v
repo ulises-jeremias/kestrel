@@ -547,6 +547,38 @@ fn hash_ptr_32_long(ptr &u8, n int) u32 {
 	return u32(mixed ^ (mixed >> 32))
 }
 
+// hash_short_words_32 computes the exact same 32-bit hash as hash_ptr_32 over 1..16 bytes
+// already packed in little-endian u64 registers (unused high bytes zero-masked).
+@[ignore_overflow; inline]
+pub fn hash_short_words_32(lo u64, hi u64, n int) u32 {
+	if n <= 0 {
+		return 0
+	}
+	k1 := u64(0x2d35_8dcc_aa6c_78a5)
+	k2 := u64(0x8bb8_4b93_962e_acc9)
+	h := k1 ^ u64(n)
+	mut a := u64(0)
+	mut b := u64(0)
+	if n >= 8 {
+		a = lo
+		if n == 8 {
+			b = lo
+		} else if n >= 16 {
+			b = hi
+		} else {
+			b = (lo >> u64((n - 8) << 3)) | (hi << u64((16 - n) << 3))
+		}
+	} else if n >= 4 {
+		a = u64(u32(lo))
+		b = u64(u32(lo >> u64((n - 4) << 3)))
+	} else {
+		a = ((lo & 0xff) << 16) | (((lo >> u64((n >> 1) << 3)) & 0xff) << 8) | ((lo >> u64((n - 1) << 3)) & 0xff)
+	}
+	hi2, lo2 := bits.mul_64(a ^ h, b ^ k2)
+	mixed := lo2 ^ hi2
+	return u32(mixed ^ (mixed >> 32))
+}
+
 // hash_ptr_32 computes a fast 32-bit hash over `n` bytes starting at `ptr`.
 @[inline; noescape: 'ptr'; nonnull: 'ptr'; ignore_overflow]
 pub fn hash_ptr_32(ptr &u8, n int) u32 {

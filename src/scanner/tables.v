@@ -2706,6 +2706,164 @@ pub fn lookup_keyword_bytes(buf []u8) ast.SyntaxKind {
 	return .identifier
 }
 
+// lookup_keyword_words resolves 2..11-byte TS7 keywords directly from LE-packed (lo, hi) registers.
+@[inline; noalloc]
+pub fn lookup_keyword_words(lo u64, hi u64, len int) ast.SyntaxKind {
+	match len {
+		2 {
+			match lo {
+				0x0000000000007361 { return .as_keyword }
+				0x0000000000006f64 { return .do_keyword }
+				0x0000000000006669 { return .if_keyword }
+				0x0000000000006e69 { return .in_keyword }
+				0x0000000000007369 { return .is_keyword }
+				0x000000000000666f { return .of_keyword }
+				else {}
+			}
+		}
+		3 {
+			match lo {
+				0x0000000000796e61 { return .any_keyword }
+				0x0000000000726f66 { return .for_keyword }
+				0x0000000000746567 { return .get_keyword }
+				0x000000000074656c { return .let_keyword }
+				0x000000000077656e { return .new_keyword }
+				0x000000000074756f { return .out_keyword }
+				0x0000000000746573 { return .set_keyword }
+				0x0000000000797274 { return .try_keyword }
+				0x0000000000726176 { return .var_keyword }
+				else {}
+			}
+		}
+		4 {
+			match lo {
+				0x0000000065736163 { return .case_keyword }
+				0x0000000065736c65 { return .else_keyword }
+				0x000000006d756e65 { return .enum_keyword }
+				0x000000006d6f7266 { return .from_keyword }
+				0x000000006c6c756e { return .null_keyword }
+				0x0000000073696874 { return .this_keyword }
+				0x0000000065757274 { return .true_keyword }
+				0x0000000065707974 { return .type_keyword }
+				0x0000000064696f76 { return .void_keyword }
+				0x0000000068746977 { return .with_keyword }
+				else {}
+			}
+		}
+		5 {
+			match lo {
+				0x000000636e797361 { return .async_keyword }
+				0x0000007469617761 { return .await_keyword }
+				0x0000006b61657262 { return .break_keyword }
+				0x0000006863746163 { return .catch_keyword }
+				0x0000007373616c63 { return .class_keyword }
+				0x00000074736e6f63 { return .const_keyword }
+				0x0000007265666564 { return .defer_keyword }
+				0x00000065736c6166 { return .false_keyword }
+				0x0000007265666e69 { return .infer_keyword }
+				0x000000666f79656b { return .key_of_keyword }
+				0x000000726576656e { return .never_keyword }
+				0x0000007265707573 { return .super_keyword }
+				0x000000776f726874 { return .throw_keyword }
+				0x000000676e697375 { return .using_keyword }
+				0x000000656c696877 { return .while_keyword }
+				0x000000646c656979 { return .yield_keyword }
+				else {}
+			}
+		}
+		6 {
+			match lo {
+				0x0000747265737361 { return .assert_keyword }
+				0x0000746e69676962 { return .big_int_keyword }
+				0x00006574656c6564 { return .delete_keyword }
+				0x000074726f707865 { return .export_keyword }
+				0x00006c61626f6c67 { return .global_keyword }
+				0x000074726f706d69 { return .import_keyword }
+				0x0000656c75646f6d { return .module_keyword }
+				0x00007265626d756e { return .number_keyword }
+				0x00007463656a626f { return .object_keyword }
+				0x000063696c627570 { return .public_keyword }
+				0x00006e7275746572 { return .return_keyword }
+				0x0000636974617473 { return .static_keyword }
+				0x0000676e69727473 { return .string_keyword }
+				0x0000686374697773 { return .switch_keyword }
+				0x00006c6f626d7973 { return .symbol_keyword }
+				0x0000666f65707974 { return .type_of_keyword }
+				0x0000657571696e75 { return .unique_keyword }
+				else {}
+			}
+		}
+		7 {
+			match lo {
+				0x0073747265737361 { return .asserts_keyword }
+				0x006e61656c6f6f62 { return .boolean_keyword }
+				0x006572616c636564 { return .declare_keyword }
+				0x00746c7561666564 { return .default_keyword }
+				0x0073646e65747865 { return .extends_keyword }
+				0x00796c6c616e6966 { return .finally_keyword }
+				0x006567616b636170 { return .package_keyword }
+				0x0065746176697270 { return .private_keyword }
+				0x0065726975716572 { return .require_keyword }
+				0x006e776f6e6b6e75 { return .unknown_keyword }
+				else {}
+			}
+		}
+		8 {
+			match lo {
+				0x7463617274736261 { return .abstract_keyword }
+				0x726f737365636361 { return .accessor_keyword }
+				0x65756e69746e6f63 { return .continue_keyword }
+				0x7265676775626564 { return .debugger_keyword }
+				0x6e6f6974636e7566 { return .function_keyword }
+				0x656469727265766f { return .override_keyword }
+				0x796c6e6f64616572 { return .readonly_keyword }
+				else {}
+			}
+		}
+		9 {
+			match lo {
+				0x74616964656d6d69 {
+					if hi == 0x65 { return .immediate_keyword }
+				}
+				0x6361667265746e69 {
+					if hi == 0x65 { return .interface_keyword }
+				}
+				0x69736e6972746e69 {
+					if hi == 0x63 { return .intrinsic_keyword }
+				}
+				0x63617073656d616e {
+					if hi == 0x65 { return .namespace_keyword }
+				}
+				0x65746365746f7270 {
+					if hi == 0x64 { return .protected_keyword }
+				}
+				0x6569667369746173 {
+					if hi == 0x73 { return .satisfies_keyword }
+				}
+				0x656e696665646e75 {
+					if hi == 0x64 { return .undefined_keyword }
+				}
+				else {}
+			}
+		}
+		10 {
+			if lo == 0x6e656d656c706d69 && hi == 0x7374 {
+				return .implements_keyword
+			}
+			if lo == 0x65636e6174736e69 && hi == 0x666f {
+				return .instance_of_keyword
+			}
+		}
+		11 {
+			if lo == 0x63757274736e6f63 && hi == 0x726f74 {
+				return .constructor_keyword
+			}
+		}
+		else {}
+	}
+	return .identifier
+}
+
 // lookup_keyword resolves s to its TS7 keyword SyntaxKind or `.identifier`.
 @[inline]
 pub fn lookup_keyword(s string) ast.SyntaxKind {
