@@ -141,7 +141,10 @@ const empty_checker_diags = []diag.Diagnostic{}
 
 struct FlowRefCacheEntry {
 	declared_type mem.TypeId
+	initial_type  mem.TypeId
 	result_type   mem.TypeId
+	flow_cont     mem.NodeId
+	checked_2454  bool
 }
 
 struct FlowStateCacheEntry {
@@ -433,25 +436,25 @@ pub mut:
 	// Shared symbol declared/resolved type cache for --fast mode (indexed by GlobalSymbolId)
 	shared_sym_types  &SharedSymbolCache = unsafe { nil }
 	stats             CheckerStats
-	atom_text_cache   [1024]AtomTextCacheEntry
-	atom_intern_cache [1024]AtomInternCacheEntry
-	inst_l1           &InstL1Slot = unsafe { nil }
+	atom_intern_cache &AtomInternCacheEntry = unsafe { nil }
+	inst_l1           &InstL1Slot           = unsafe { nil }
 	inst_l1_mask      u64
 	sig_inst_l1       &InstL1Slot = unsafe { nil }
 	sig_inst_l1_mask  u64
 	res_sym_l1        &ResSymL1Slot = unsafe { nil }
 	res_sym_l1_mask   u64
-	decl_cont_cache   [256]DeclContCacheEntry
+	decl_cont_cache   &DeclContCacheEntry = unsafe { nil }
 	err_text_cache    binder.ErrorTextCache
 	flow_alias_bloom  [4]u64
 	has_flow_alias_bl bool
 	tag_memo_map      mem.FlatMapU64[u32]
 	tag_memo_entries  []TagMemoEntry
 	// Per-file statement limit for FileParts
-	part_end_pos   i32 = -1
-	is_part_worker bool
-	cur_nr         binder.NameResolver
-	cur_bf_has_mod bool
+	part_end_pos          i32 = -1
+	is_part_worker        bool
+	cur_nr                binder.NameResolver
+	cur_bf_has_mod        bool
+	flow_unfinished_reads int
 }
 
 struct BuiltinTpShard {
@@ -664,13 +667,19 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
 		rels[0].init_l1(if is_tiny_prog {
-			1024
+			512
 		} else if is_small_prog {
 			2048
 		} else {
 			8192
 		})
-		small_rel_l1 := if is_small_prog { 256 } else { 512 }
+		small_rel_l1 := if is_tiny_prog {
+			128
+		} else if is_small_prog {
+			256
+		} else {
+			512
+		}
 		rels[1].init_l1(small_rel_l1)
 		rels[2].init_l1(small_rel_l1)
 		rels[3].init_l1(small_rel_l1)
@@ -682,14 +691,14 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	}
 	use_l1 := mode == .fast && !alone && eff_store.shared
 	inst_cap := if is_tiny_prog {
-		1024
+		512
 	} else if is_small_prog {
 		2048
 	} else {
 		8192
 	}
 	sig_cap := if is_tiny_prog {
-		512
+		256
 	} else if is_small_prog {
 		1024
 	} else {
@@ -707,7 +716,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		unsafe { nil }
 	}
 	fast_nt_cap := if is_tiny_prog {
-		512
+		256
 	} else if is_small_prog {
 		1024
 	} else {
@@ -855,6 +864,14 @@ pub fn (mut c Checker) free() {
 			mem.free_noscan(c.const_alias_cache)
 			c.const_alias_cache = unsafe { nil }
 		}
+		if !isnil(c.atom_intern_cache) {
+			mem.free_noscan(c.atom_intern_cache)
+			c.atom_intern_cache = unsafe { nil }
+		}
+		if !isnil(c.decl_cont_cache) {
+			mem.free_noscan(c.decl_cont_cache)
+			c.decl_cont_cache = unsafe { nil }
+		}
 		c.tag_memo_entries.free()
 	}
 	c.tag_memo_map.free()
@@ -963,6 +980,11 @@ fn (c &Checker) is_cancelled() bool {
 	return !isnil(c.cancel) && c.cancel.is_cancelled()
 }
 
+@[noinline]
+fn (mut c Checker) init_atom_intern_cache() {
+	c.atom_intern_cache = mem.alloc_noscan_array[AtomInternCacheEntry](256)
+}
+
 @[inline]
 fn (mut c Checker) intern_atom(s string) mem.AtomId {
 	if s == '' {
@@ -973,18 +995,22 @@ fn (mut c Checker) intern_atom(s string) mem.AtomId {
 		h ^= u64(unsafe { s.str[i] })
 		h *= u64(1099511628211)
 	}
-	idx := int(h & 1023)
-	if c.atom_intern_cache[idx].atom != mem.empty_atom_id
-		&& c.atom_intern_cache[idx].hash == h
-		&& c.atom_intern_cache[idx].text == s {
-		return c.atom_intern_cache[idx].atom
+	if isnil(c.atom_intern_cache) {
+		c.init_atom_intern_cache()
+	}
+	idx := int(h & 255)
+	slot := unsafe { &c.atom_intern_cache[idx] }
+	if slot.atom != mem.empty_atom_id && slot.hash == h && slot.text == s {
+		return slot.atom
 	}
 	mut a := unsafe { c.store.atoms }
 	id := a.intern(s)
-	c.atom_intern_cache[idx] = AtomInternCacheEntry{
-		hash: h
-		atom: id
-		text: a.text_view(id)
+	unsafe {
+		*slot = AtomInternCacheEntry{
+			hash: h
+			atom: id
+			text: a.text_view(id)
+		}
 	}
 	return id
 }
