@@ -180,12 +180,26 @@ fn (mut c Checker) is_jsx_children_array_like(ty mem.TypeId) bool {
 	return c.get_property_of_type(ty, sym_iter) != none
 }
 
+fn (mut c Checker) get_jsx_children_atom(children_prop_name string) mem.AtomId {
+	cname := if children_prop_name != '' { children_prop_name } else { 'children' }
+	if cname == 'children' {
+		ckey := u64(0xffff_ffff_0000_0001)
+		if cached := c.jsx_attr_prop_cache.get(ckey) {
+			return cached
+		}
+		a := c.intern_atom('children')
+		c.jsx_attr_prop_cache.set(ckey, a)
+		return a
+	}
+	return c.intern_atom(cname)
+}
+
 fn (mut c Checker) check_jsx_children_arity_mismatch(target_props mem.TypeId, children_prop_name string, children_len int, provided_children_ty mem.TypeId, has_children_in_provided bool, tag_name mem.NodeId) bool {
 	if children_len == 0 || target_props == mem.nil_type_id {
 		return false
 	}
 	cname := if children_prop_name != '' { children_prop_name } else { 'children' }
-	catom := c.intern_atom(cname)
+	catom := c.get_jsx_children_atom(children_prop_name)
 	prop := c.get_property_of_type(target_props, catom) or { return false }
 	children_target_ty := prop.prop_type
 	if children_target_ty == mem.nil_type_id || (c.store.flags(children_target_ty) & tf_any) != 0 {
@@ -230,6 +244,267 @@ fn (mut c Checker) check_jsx_children_arity_mismatch(target_props mem.TypeId, ch
 		}
 	}
 	return false
+}
+
+@[noinline]
+fn (mut c Checker) resolve_jsx_union_tag_props(tag_ty mem.TypeId, eff_tag_ty mem.TypeId, explicit_targs_len int) (bool, mem.TypeId) {
+	raw_members := c.get_union_members(eff_tag_ty)
+	mut members := []mem.TypeId{cap: raw_members.len}
+	for rm_m in raw_members {
+		if (c.store.flags(rm_m) & tf_type_parameter) != 0 {
+			mcon := c.get_base_constraint_of_type(rm_m)
+			if mcon != mem.nil_type_id && mcon != rm_m {
+				if (c.store.flags(mcon) & tf_union) != 0 {
+					for sm in c.get_union_members(mcon) {
+						members << sm
+					}
+				} else {
+					members << mcon
+				}
+				continue
+			}
+		}
+		members << rm_m
+	}
+	intrinsic_elems := c.get_jsx_intrinsic_elements_type()
+	mut all_valid := members.len > 0
+	mut collected_props := []mem.TypeId{cap: members.len}
+	mut str_count := 0
+	for m in members {
+		mf := c.store.flags(m)
+		if (mf & tf_string_literal) != 0 {
+			str_count++
+			if intrinsic_elems != mem.nil_type_id && str_count <= 16 {
+				atom := mem.AtomId(c.store.get(m).scalar0)
+				if prop := c.get_property_of_type(intrinsic_elems, atom) {
+					collected_props << prop.prop_type
+				}
+			}
+		} else if (mf & tf_any) != 0 {
+			collected_props << c.store.any_type
+		} else {
+			mc := c.get_call_signatures_of_type(m)
+			mk := c.get_construct_signatures_of_type(m)
+			if mc.len > 0 {
+				ms := c.store.get_sig(mc[0])
+				if ms.params_len > 0 {
+					collected_props << c.get_sig_param_type_raw(mc[0], 0)
+				}
+			} else if mk.len > 0 {
+				ms := c.store.get_sig(mk[0])
+				if ms.params_len > 0 {
+					collected_props << c.get_sig_param_type_raw(mk[0], 0)
+				}
+			} else if (mf & tf_string) == 0 {
+				all_valid = false
+				break
+			}
+		}
+	}
+	mut out_props := mem.nil_type_id
+	mut ok := false
+	if all_valid && (str_count > 0 || collected_props.len > 0) {
+		ok = true
+		if str_count > 16 || collected_props.len == 0 {
+			out_props = c.store.any_type
+		} else if collected_props.len == 1 {
+			out_props = collected_props[0]
+		} else {
+			out_props = c.get_intersection_type(collected_props)
+		}
+		if explicit_targs_len == 0 && out_props != mem.nil_type_id {
+			c.jsx_comp_props_cache.set(u64(tag_ty), out_props)
+		}
+	}
+	unsafe {
+		members.free()
+		collected_props.free()
+	}
+	return ok, out_props
+}
+
+@[noinline]
+fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id mem.SignatureId, sfc_is_ctor bool, raw_props_type mem.TypeId, obj_flags ObjectFlags, children_atom mem.AtomId, deferred_child_expr mem.NodeId, mut attr_res JsxAttrCheckResult, mut provided_obj_out &mem.TypeId) (mem.TypeId, mem.SignatureId) {
+	mut provided_obj := unsafe { *provided_obj_out }
+	sig := c.store.get_sig(sfc_sig_id)
+	tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+	mut inf_ctx := c.acquire_inference_context(tp_list)
+	c.infer_types(mut inf_ctx, provided_obj, raw_props_type, false, 0)
+	mut inf1_buf := [8]mem.TypeId{}
+	mut inferred1 := if tp_list.len <= 8 {
+		ptr_view(unsafe { &inf1_buf[0] }, tp_list.len)
+	} else {
+		[]mem.TypeId{len: tp_list.len}
+	}
+	c.fill_inferred_types_into(mut inf_ctx, mut inferred1)
+	mut spec_props_type := raw_props_type
+	mut has_uninferred := false
+	if attr_res.skipped_attrs.len > 0 && tp_list.len > 0 && tp_list.len <= 64 {
+		in_param_mask, in_non_param_mask := c.jsx_classify_skipped_attrs(attrs_node,
+			attr_res.skipped_attrs, raw_props_type, tp_list)
+		if in_non_param_mask != 0 {
+			mut spec_buf := [8]mem.TypeId{}
+			mut spec_vals := if tp_list.len <= 8 {
+				ptr_view(unsafe { &spec_buf[0] }, tp_list.len)
+			} else {
+				[]mem.TypeId{len: tp_list.len}
+			}
+			for ti in 0 .. tp_list.len {
+				inf_e := inf_ctx.inferences[ti]
+				bit := u64(1) << ti
+				if inf_e.candidates.len == 0 && inf_e.contra_candidates.len == 0
+					&& inf_e.fallback_candidates.len == 0 && (in_param_mask & bit) == 0
+					&& (in_non_param_mask & bit) != 0 {
+					spec_vals[ti] = tp_list[ti]
+					has_uninferred = true
+				} else {
+					spec_vals[ti] = inferred1[ti]
+				}
+			}
+			if has_uninferred {
+				spec_mapper := c.store.create_type_mapper(tp_list, spec_vals)
+				spec_sig := c.instantiate_signature(sfc_sig_id, spec_mapper)
+				spec_isig := c.store.get_sig(spec_sig)
+				spec_props_type = if sfc_is_ctor {
+					c.instantiate_type(raw_props_type, spec_mapper)
+				} else if spec_isig.params_len > 0 {
+					c.get_sig_param_type_raw(spec_sig, 0)
+				} else {
+					c.instantiate_type(raw_props_type, spec_mapper)
+				}
+			}
+			if tp_list.len > 8 {
+				unsafe {
+					spec_vals.free()
+				}
+			}
+		}
+	}
+	c.release_inference_context(mut inf_ctx)
+	mut mapper := c.store.create_type_mapper(tp_list, inferred1)
+	mut inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
+	mut isig := c.store.get_sig(inst_sig)
+	mut props_type := if sfc_is_ctor {
+		c.instantiate_type(raw_props_type, mapper)
+	} else if isig.params_len > 0 {
+		c.get_sig_param_type_raw(inst_sig, 0)
+	} else {
+		c.instantiate_type(raw_props_type, mapper)
+	}
+	if attr_res.skipped_attrs.len > 0 || deferred_child_expr != mem.nil_node_id {
+		mut did_recheck_skipped := false
+		if attr_res.skipped_attrs.len > 0 {
+			if has_uninferred {
+				prev_sup := c.suppress_errors
+				prev_hit := c.suppressed_diag_hit
+				c.suppress_errors = true
+				c.suppressed_diag_hit = false
+				c.check_jsx_skipped_attributes(attrs_node, spec_props_type, mut attr_res)
+				c.suppress_errors = prev_sup
+				c.suppressed_diag_hit = prev_hit || c.suppressed_diag_hit
+			} else {
+				c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
+			}
+			if has_uninferred || deferred_child_expr != mem.nil_node_id {
+				provided_obj = c.create_anonymous_object_type(attr_res.props,
+					empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+					empty_view[IndexInfo](), obj_flags)
+				mut inf_ctx_mid := c.acquire_inference_context(tp_list)
+				c.infer_types(mut inf_ctx_mid, provided_obj, raw_props_type, false, 0)
+				mut mid_buf := [8]mem.TypeId{}
+				mut inferred_mid := if tp_list.len <= 8 {
+					ptr_view(unsafe { &mid_buf[0] }, tp_list.len)
+				} else {
+					[]mem.TypeId{len: tp_list.len}
+				}
+				c.fill_inferred_types_into(mut inf_ctx_mid, mut inferred_mid)
+				c.release_inference_context(mut inf_ctx_mid)
+				mapper = c.store.create_type_mapper(tp_list, inferred_mid)
+				inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
+				isig = c.store.get_sig(inst_sig)
+				props_type = if sfc_is_ctor {
+					c.instantiate_type(raw_props_type, mapper)
+				} else if isig.params_len > 0 {
+					c.get_sig_param_type_raw(inst_sig, 0)
+				} else {
+					c.instantiate_type(raw_props_type, mapper)
+				}
+				if tp_list.len > 8 {
+					unsafe {
+						inferred_mid.free()
+					}
+				}
+				if has_uninferred {
+					c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
+					did_recheck_skipped = true
+				}
+			}
+		}
+		if deferred_child_expr != mem.nil_node_id {
+			ch_ctx := if props_type != mem.nil_type_id
+				&& (c.store.flags(props_type) & tf_any) == 0 {
+				c.get_type_of_property_of_contextual_type_atom(props_type, children_atom)
+			} else {
+				mem.nil_type_id
+			}
+			ch_ty := if ch_ctx != mem.nil_type_id {
+				c.check_expression_with_contextual_type(deferred_child_expr, ch_ctx)
+			} else {
+				c.check_expression(deferred_child_expr)
+			}
+			c.upsert_jsx_prop(mut attr_res.props, new_property_info(children_atom, ch_ty))
+		}
+		if !did_recheck_skipped || deferred_child_expr != mem.nil_node_id {
+			provided_obj = c.create_anonymous_object_type(attr_res.props,
+				empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
+				empty_view[IndexInfo](), obj_flags)
+			mut inf_ctx2 := c.acquire_inference_context(tp_list)
+			c.infer_types(mut inf_ctx2, provided_obj, raw_props_type, false, 0)
+			mut inf2_buf := [8]mem.TypeId{}
+			mut inferred2 := if tp_list.len <= 8 {
+				ptr_view(unsafe { &inf2_buf[0] }, tp_list.len)
+			} else {
+				[]mem.TypeId{len: tp_list.len}
+			}
+			c.fill_inferred_types_into(mut inf_ctx2, mut inferred2)
+			c.release_inference_context(mut inf_ctx2)
+			mut changed := inferred2.len != inferred1.len
+			if !changed {
+				for ii in 0 .. inferred2.len {
+					if inferred2[ii] != inferred1[ii] {
+						changed = true
+						break
+					}
+				}
+			}
+			if changed {
+				mapper = c.store.create_type_mapper(tp_list, inferred2)
+				inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
+				isig = c.store.get_sig(inst_sig)
+				props_type = if sfc_is_ctor {
+					c.instantiate_type(raw_props_type, mapper)
+				} else if isig.params_len > 0 {
+					c.get_sig_param_type_raw(inst_sig, 0)
+				} else {
+					c.instantiate_type(raw_props_type, mapper)
+				}
+			}
+			if tp_list.len > 8 {
+				unsafe {
+					inferred2.free()
+				}
+			}
+		}
+	}
+	if tp_list.len > 8 {
+		unsafe {
+			inferred1.free()
+		}
+	}
+	unsafe {
+		*provided_obj_out = provided_obj
+	}
+	return props_type, inst_sig
 }
 
 fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing mem.NodeId, children_list mem.NodeListId) mem.TypeId {
@@ -354,75 +629,11 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 					}
 				}
 				if (eff_tag_f & tf_union) != 0 {
-					raw_members := c.get_union_members(eff_tag_ty)
-					mut members := []mem.TypeId{cap: raw_members.len}
-					for rm_m in raw_members {
-						if (c.store.flags(rm_m) & tf_type_parameter) != 0 {
-							mcon := c.get_base_constraint_of_type(rm_m)
-							if mcon != mem.nil_type_id && mcon != rm_m {
-								if (c.store.flags(mcon) & tf_union) != 0 {
-									for sm in c.get_union_members(mcon) {
-										members << sm
-									}
-								} else {
-									members << mcon
-								}
-								continue
-							}
-						}
-						members << rm_m
-					}
-					intrinsic_elems := c.get_jsx_intrinsic_elements_type()
-					mut all_valid := members.len > 0
-					mut collected_props := []mem.TypeId{cap: members.len}
-					mut str_count := 0
-					for m in members {
-						mf := c.store.flags(m)
-						if (mf & tf_string_literal) != 0 {
-							str_count++
-							if intrinsic_elems != mem.nil_type_id && str_count <= 16 {
-								atom := mem.AtomId(c.store.get(m).scalar0)
-								if prop := c.get_property_of_type(intrinsic_elems, atom) {
-									collected_props << prop.prop_type
-								}
-							}
-						} else if (mf & tf_any) != 0 {
-							collected_props << c.store.any_type
-						} else {
-							mc := c.get_call_signatures_of_type(m)
-							mk := c.get_construct_signatures_of_type(m)
-							if mc.len > 0 {
-								ms := c.store.get_sig(mc[0])
-								if ms.params_len > 0 {
-									collected_props << c.get_sig_param_type_raw(mc[0], 0)
-								}
-							} else if mk.len > 0 {
-								ms := c.store.get_sig(mk[0])
-								if ms.params_len > 0 {
-									collected_props << c.get_sig_param_type_raw(mk[0], 0)
-								}
-							} else if (mf & tf_string) == 0 {
-								all_valid = false
-								break
-							}
-						}
-					}
-					if all_valid && (str_count > 0 || collected_props.len > 0) {
+					ok_u, u_props := c.resolve_jsx_union_tag_props(tag_ty, eff_tag_ty,
+						explicit_targs.len)
+					if ok_u {
 						handled_union_tag = true
-						if str_count > 16 || collected_props.len == 0 {
-							props_type = c.store.any_type
-						} else if collected_props.len == 1 {
-							props_type = collected_props[0]
-						} else {
-							props_type = c.get_intersection_type(collected_props)
-						}
-						if explicit_targs.len == 0 && props_type != mem.nil_type_id {
-							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
-						}
-					}
-					unsafe {
-						members.free()
-						collected_props.free()
+						props_type = u_props
 					}
 				}
 				if !handled_union_tag {
@@ -503,7 +714,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	}
 	children_prop_name, has_children_prop_name := c.get_jsx_children_prop_name()
 	children_atom := if has_children_prop_name {
-		c.intern_atom(children_prop_name)
+		c.get_jsx_children_atom(children_prop_name)
 	} else {
 		mem.empty_atom_id
 	}
@@ -554,183 +765,10 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			empty_view[mem.SignatureId](), empty_view[mem.SignatureId](), empty_view[IndexInfo](),
 			obj_flags)
 		if sfc_has_tp && sfc_sig_id != mem.nil_signature_id {
-			raw_props_type := props_type
-			sig := c.store.get_sig(sfc_sig_id)
-			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-			mut inf_ctx := c.acquire_inference_context(tp_list)
-			c.infer_types(mut inf_ctx, provided_obj, raw_props_type, false, 0)
-			mut inf1_buf := [8]mem.TypeId{}
-			mut inferred1 := if tp_list.len <= 8 {
-				ptr_view(unsafe { &inf1_buf[0] }, tp_list.len)
-			} else {
-				[]mem.TypeId{len: tp_list.len}
-			}
-			c.fill_inferred_types_into(mut inf_ctx, mut inferred1)
-			mut spec_props_type := props_type
-			mut has_uninferred := false
-			if attr_res.skipped_attrs.len > 0 && tp_list.len > 0 && tp_list.len <= 64 {
-				in_param_mask, in_non_param_mask := c.jsx_classify_skipped_attrs(attrs_node,
-					attr_res.skipped_attrs, raw_props_type, tp_list)
-				if in_non_param_mask != 0 {
-					mut spec_buf := [8]mem.TypeId{}
-					mut spec_vals := if tp_list.len <= 8 {
-						ptr_view(unsafe { &spec_buf[0] }, tp_list.len)
-					} else {
-						[]mem.TypeId{len: tp_list.len}
-					}
-					for ti in 0 .. tp_list.len {
-						inf_e := inf_ctx.inferences[ti]
-						bit := u64(1) << ti
-						if inf_e.candidates.len == 0 && inf_e.contra_candidates.len == 0
-							&& inf_e.fallback_candidates.len == 0
-							&& (in_param_mask & bit) == 0 && (in_non_param_mask & bit) != 0 {
-							spec_vals[ti] = tp_list[ti]
-							has_uninferred = true
-						} else {
-							spec_vals[ti] = inferred1[ti]
-						}
-					}
-					if has_uninferred {
-						spec_mapper := c.store.create_type_mapper(tp_list, spec_vals)
-						spec_sig := c.instantiate_signature(sfc_sig_id, spec_mapper)
-						spec_isig := c.store.get_sig(spec_sig)
-						spec_props_type = if sfc_is_ctor {
-							c.instantiate_type(raw_props_type, spec_mapper)
-						} else if spec_isig.params_len > 0 {
-							c.get_sig_param_type_raw(spec_sig, 0)
-						} else {
-							c.instantiate_type(raw_props_type, spec_mapper)
-						}
-					}
-					if tp_list.len > 8 {
-						unsafe {
-							spec_vals.free()
-						}
-					}
-				}
-			}
-			c.release_inference_context(mut inf_ctx)
-			mut mapper := c.store.create_type_mapper(tp_list, inferred1)
-			mut inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
-			mut isig := c.store.get_sig(inst_sig)
-			props_type = if sfc_is_ctor {
-				c.instantiate_type(raw_props_type, mapper)
-			} else if isig.params_len > 0 {
-				c.get_sig_param_type_raw(inst_sig, 0)
-			} else {
-				c.instantiate_type(raw_props_type, mapper)
-			}
-			if attr_res.skipped_attrs.len > 0 || deferred_child_expr != mem.nil_node_id {
-				mut did_recheck_skipped := false
-				if attr_res.skipped_attrs.len > 0 {
-					if has_uninferred {
-						prev_sup := c.suppress_errors
-						prev_hit := c.suppressed_diag_hit
-						c.suppress_errors = true
-						c.suppressed_diag_hit = false
-						c.check_jsx_skipped_attributes(attrs_node, spec_props_type, mut attr_res)
-						c.suppress_errors = prev_sup
-						c.suppressed_diag_hit = prev_hit || c.suppressed_diag_hit
-					} else {
-						c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
-					}
-					if has_uninferred || deferred_child_expr != mem.nil_node_id {
-						provided_obj = c.create_anonymous_object_type(attr_res.props,
-							empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
-							empty_view[IndexInfo](), obj_flags)
-						mut inf_ctx_mid := c.acquire_inference_context(tp_list)
-						c.infer_types(mut inf_ctx_mid, provided_obj, raw_props_type, false,
-							0)
-						mut mid_buf := [8]mem.TypeId{}
-						mut inferred_mid := if tp_list.len <= 8 {
-							ptr_view(unsafe { &mid_buf[0] }, tp_list.len)
-						} else {
-							[]mem.TypeId{len: tp_list.len}
-						}
-						c.fill_inferred_types_into(mut inf_ctx_mid, mut inferred_mid)
-						c.release_inference_context(mut inf_ctx_mid)
-						mapper = c.store.create_type_mapper(tp_list, inferred_mid)
-						inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
-						isig = c.store.get_sig(inst_sig)
-						props_type = if sfc_is_ctor {
-							c.instantiate_type(raw_props_type, mapper)
-						} else if isig.params_len > 0 {
-							c.get_sig_param_type_raw(inst_sig, 0)
-						} else {
-							c.instantiate_type(raw_props_type, mapper)
-						}
-						if tp_list.len > 8 {
-							unsafe {
-								inferred_mid.free()
-							}
-						}
-						if has_uninferred {
-							c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
-							did_recheck_skipped = true
-						}
-					}
-				}
-				if deferred_child_expr != mem.nil_node_id {
-					ch_ctx := if props_type != mem.nil_type_id
-						&& (c.store.flags(props_type) & tf_any) == 0 {
-						c.get_type_of_property_of_contextual_type_atom(props_type, children_atom)
-					} else {
-						mem.nil_type_id
-					}
-					ch_ty := if ch_ctx != mem.nil_type_id {
-						c.check_expression_with_contextual_type(deferred_child_expr, ch_ctx)
-					} else {
-						c.check_expression(deferred_child_expr)
-					}
-					c.upsert_jsx_prop(mut attr_res.props, new_property_info(children_atom, ch_ty))
-				}
-				if !did_recheck_skipped || deferred_child_expr != mem.nil_node_id {
-					provided_obj = c.create_anonymous_object_type(attr_res.props,
-						empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
-						empty_view[IndexInfo](), obj_flags)
-					mut inf_ctx2 := c.acquire_inference_context(tp_list)
-					c.infer_types(mut inf_ctx2, provided_obj, raw_props_type, false, 0)
-					mut inf2_buf := [8]mem.TypeId{}
-					mut inferred2 := if tp_list.len <= 8 {
-						ptr_view(unsafe { &inf2_buf[0] }, tp_list.len)
-					} else {
-						[]mem.TypeId{len: tp_list.len}
-					}
-					c.fill_inferred_types_into(mut inf_ctx2, mut inferred2)
-					c.release_inference_context(mut inf_ctx2)
-					mut changed := inferred2.len != inferred1.len
-					if !changed {
-						for ii in 0 .. inferred2.len {
-							if inferred2[ii] != inferred1[ii] {
-								changed = true
-								break
-							}
-						}
-					}
-					if changed {
-						mapper = c.store.create_type_mapper(tp_list, inferred2)
-						inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
-						isig = c.store.get_sig(inst_sig)
-						props_type = if sfc_is_ctor {
-							c.instantiate_type(raw_props_type, mapper)
-						} else if isig.params_len > 0 {
-							c.get_sig_param_type_raw(inst_sig, 0)
-						} else {
-							c.instantiate_type(raw_props_type, mapper)
-						}
-					}
-					if tp_list.len > 8 {
-						unsafe {
-							inferred2.free()
-						}
-					}
-				}
-			}
-			if tp_list.len > 8 {
-				unsafe {
-					inferred1.free()
-				}
-			}
+			new_pt, inst_sig := c.infer_generic_jsx_component(attrs_node, sfc_sig_id,
+				sfc_is_ctor, props_type, obj_flags, children_atom, deferred_child_expr,
+				mut attr_res, mut &provided_obj)
+			props_type = new_pt
 			isig_ret := c.get_sig_ret_type(inst_sig)
 			if !sfc_is_ctor && isig_ret != mem.nil_type_id && result_type == c.store.any_type {
 				result_type = isig_ret
@@ -1373,8 +1411,7 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 					if jid := c.env.get_export(msym, jsx_atom) {
 						return c.resolve_alias(jid)
 					}
-					exp_eq_atom := c.intern_atom('export=')
-					if eq := c.env.get_export(msym, exp_eq_atom) {
+					if eq := c.env.get_export(msym, c.export_eq_atom) {
 						req := c.resolve_alias(eq)
 						if jid := c.env.get_export(req, jsx_atom) {
 							return c.resolve_alias(jid)

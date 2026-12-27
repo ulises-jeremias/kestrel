@@ -6287,66 +6287,8 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 }
 
 @[noinline]
-fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id GlobalSymbolId) &ResolvedMembers {
-	if sym_id == nil_global_symbol_id {
-		return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
-			empty_view[mem.SignatureId](), empty_view[IndexInfo]())
-	}
-	sym := c.env.get_symbol_compact(sym_id)
-	if sym.is_builtin {
-		return c.resolve_builtin_interface_members(ty, c.atom_text(sym.name_atom))
-	}
-	if c.resolving_members.contains(u64(ty)) {
-		c.def_cycle_seq++
-		c.rules.note_cycle()
-		partial := if c.in_progress_props.len > 0 {
-			c.in_progress_props[ty] or { empty_view[PropertyInfo]() }
-		} else {
-			empty_view[PropertyInfo]()
-		}
-		return c.store.alloc_temp_members_for_cycle(partial)
-	}
-	limit0 := c.rules.limit_seq
-	c.resolving_members.set(u64(ty), 1)
-
-	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
-	mut own_props_cap := 0
-	for d in sym_decls {
-		dsf := c.env.source_file(d.file_id)
-		if !isnil(dsf) {
-			ml := dsf.tree.members_of(d.node)
-			if ml != mem.nil_node_list_id {
-				own_props_cap += dsf.tree.list_len(ml)
-			}
-		}
-	}
-	mut base_props := []PropertyInfo{}
-	mut base_calls := []mem.SignatureId{}
-	mut base_ctors := []mem.SignatureId{}
-	mut props := if own_props_cap > 0 {
-		[]PropertyInfo{cap: own_props_cap}
-	} else {
-		[]PropertyInfo{}
-	}
-	mut prop_idx := mem.FlatMapU32{}
-	mut prop_idx_active := false
-	mut calls := []mem.SignatureId{}
-	mut ctors := []mem.SignatureId{}
-	mut base_indices := []IndexInfo{}
-	mut indices := []IndexInfo{}
-	mut deferred_props := []SymbolDecl{}
-	mut deferred_methods := []SymbolDecl{}
-
-	// First inherit from base classes / extended interfaces
-	canonical_tps := c.get_type_parameters_of_type(ty)
-	incomplete_base := c.resolve_iface_heritage_slow(ty, sym_decls, canonical_tps, mut base_props,
-		mut base_calls, mut base_ctors, mut base_indices)
-	// Phase 1: Own annotated fields, accessors, parameter properties, signatures, and explicitly typed methods
-	if base_props.len > 0 {
-		c.in_progress_props[ty] = base_props.clone()
-	}
-	rev_iface_sigs := (sym.flags & binder.sym_interface) != 0
-		&& (sym.flags & binder.sym_class) == 0 && sym_decls.len > 1
+fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonical_tps []mem.TypeId, rev_iface_sigs bool, mut props []PropertyInfo, mut prop_idx mem.FlatMapU32, prop_idx_active_in bool, mut calls []mem.SignatureId, mut ctors []mem.SignatureId, mut indices []IndexInfo, mut deferred_props []SymbolDecl, mut deferred_methods []SymbolDecl) bool {
+	mut prop_idx_active := prop_idx_active_in
 	for di, d in sym_decls {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		mut decl_tp_mapper := nil_mapper_id
@@ -6528,7 +6470,6 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 					indices << ix
 				}
 				.constructor {
-					// Parameter properties become instance properties
 					for p in c.sf.tree.list_slice(c.sf.tree.parameters_of(m)) {
 						if binder.has_syntactic_modifier(c.sf, p, ast.mf_parameter_property_modifier) {
 							p_mods := c.sf.tree.modifier_flags_of(p)
@@ -6555,6 +6496,73 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 			bodyless_inst_methods.free()
 		}
 	}
+	return prop_idx_active
+}
+
+@[noinline]
+fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id GlobalSymbolId) &ResolvedMembers {
+	if sym_id == nil_global_symbol_id {
+		return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
+			empty_view[mem.SignatureId](), empty_view[IndexInfo]())
+	}
+	sym := c.env.get_symbol_compact(sym_id)
+	if sym.is_builtin {
+		return c.resolve_builtin_interface_members(ty, c.atom_text(sym.name_atom))
+	}
+	if c.resolving_members.contains(u64(ty)) {
+		c.def_cycle_seq++
+		c.rules.note_cycle()
+		partial := if c.in_progress_props.len > 0 {
+			c.in_progress_props[ty] or { empty_view[PropertyInfo]() }
+		} else {
+			empty_view[PropertyInfo]()
+		}
+		return c.store.alloc_temp_members_for_cycle(partial)
+	}
+	limit0 := c.rules.limit_seq
+	c.resolving_members.set(u64(ty), 1)
+
+	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	mut own_props_cap := 0
+	for d in sym_decls {
+		dsf := c.env.source_file(d.file_id)
+		if !isnil(dsf) {
+			ml := dsf.tree.members_of(d.node)
+			if ml != mem.nil_node_list_id {
+				own_props_cap += dsf.tree.list_len(ml)
+			}
+		}
+	}
+	mut base_props := []PropertyInfo{}
+	mut base_calls := []mem.SignatureId{}
+	mut base_ctors := []mem.SignatureId{}
+	mut props := if own_props_cap > 0 {
+		[]PropertyInfo{cap: own_props_cap}
+	} else {
+		[]PropertyInfo{}
+	}
+	mut prop_idx := mem.FlatMapU32{}
+	mut prop_idx_active := false
+	mut calls := []mem.SignatureId{}
+	mut ctors := []mem.SignatureId{}
+	mut base_indices := []IndexInfo{}
+	mut indices := []IndexInfo{}
+	mut deferred_props := []SymbolDecl{}
+	mut deferred_methods := []SymbolDecl{}
+
+	// First inherit from base classes / extended interfaces
+	canonical_tps := c.get_type_parameters_of_type(ty)
+	incomplete_base := c.resolve_iface_heritage_slow(ty, sym_decls, canonical_tps, mut base_props,
+		mut base_calls, mut base_ctors, mut base_indices)
+	// Phase 1: Own annotated fields, accessors, parameter properties, signatures, and explicitly typed methods
+	if base_props.len > 0 {
+		c.in_progress_props[ty] = base_props.clone()
+	}
+	rev_iface_sigs := (sym.flags & binder.sym_interface) != 0
+		&& (sym.flags & binder.sym_class) == 0 && sym_decls.len > 1
+	prop_idx_active = c.resolve_iface_phase1_members(sym_decls, canonical_tps, rev_iface_sigs,
+		mut props, mut prop_idx, prop_idx_active, mut calls, mut ctors, mut indices,
+		mut deferred_props, mut deferred_methods)
 	if rev_iface_sigs {
 		prop_idx_active = c.resolve_iface_rev_sigs_slow(sym_decls, canonical_tps, mut props,
 			mut prop_idx, prop_idx_active, mut calls, mut ctors)
@@ -8577,18 +8585,41 @@ fn (mut c Checker) get_property_of_type_ex(ty mem.TypeId, atom mem.AtomId, this_
 }
 
 @[noinline]
-fn (mut c Checker) get_property_of_union_ex(d_head &TypeData, atom mem.AtomId, depth int) ?PropertyInfo {
+fn (mut c Checker) get_property_of_union_ex(ty mem.TypeId, d_head &TypeData, atom mem.AtomId, depth int) ?PropertyInfo {
 	if d_head.scalar1 == 0 {
 		return none
 	}
+	can_cache := c.in_progress_props.len == 0 && c.resolving_tr_props_len == 0
+	cache_key := (u64(u32(ty)) << 32) | u64(atom)
+	if can_cache {
+		if cached := c.lazy_prop_map.get(cache_key) {
+			if cached == 0xffff_ffff {
+				return none
+			}
+			return c.lazy_prop_from_cache_entry(atom, cached)
+		}
+	}
+	if c.resolving_lazy_props.contains(cache_key) {
+		return none
+	}
+	c.resolving_lazy_props.set(cache_key, 1)
 	first_p := c.get_property_of_type_ex_depth(c.store.type_list_at(d_head.scalar0),
-		atom, mem.nil_type_id, depth + 1) or { return none }
+		atom, mem.nil_type_id, depth + 1) or {
+		c.resolving_lazy_props.delete(cache_key)
+		if can_cache && c.resolving_members.count() == 0 {
+			c.lazy_prop_map.set(cache_key, 0xffff_ffff)
+		}
+		return none
+	}
 	if d_head.scalar1 == 1 {
+		c.resolving_lazy_props.delete(cache_key)
 		return first_p
 	}
 	n_u := int(d_head.scalar1)
 	mut s_pt := [8]mem.TypeId{}
 	mut s_wt := [8]mem.TypeId{}
+	mut pt_cnt := 1
+	mut wt_cnt := 1
 	mut h_pt := if n_u > 8 { []mem.TypeId{cap: n_u} } else { empty_view[mem.TypeId]() }
 	mut h_wt := if n_u > 8 { []mem.TypeId{cap: n_u} } else { empty_view[mem.TypeId]() }
 	if n_u <= 8 {
@@ -8609,14 +8640,43 @@ fn (mut c Checker) get_property_of_union_ex(d_head &TypeData, atom mem.AtomId, d
 					h_wt.free()
 				}
 			}
+			c.resolving_lazy_props.delete(cache_key)
+			if can_cache && c.resolving_members.count() == 0 {
+				c.lazy_prop_map.set(cache_key, 0xffff_ffff)
+			}
 			return none
 		}
+		op_wt := c.store.prop_write_type(op)
 		if n_u <= 8 {
-			s_pt[int(i)] = op.prop_type
-			s_wt[int(i)] = c.store.prop_write_type(op)
+			mut seen_p := false
+			for pi in 0 .. pt_cnt {
+				if s_pt[pi] == op.prop_type {
+					seen_p = true
+					break
+				}
+			}
+			if !seen_p {
+				s_pt[pt_cnt] = op.prop_type
+				pt_cnt++
+			}
+			mut seen_w := false
+			for wi in 0 .. wt_cnt {
+				if s_wt[wi] == op_wt {
+					seen_w = true
+					break
+				}
+			}
+			if !seen_w {
+				s_wt[wt_cnt] = op_wt
+				wt_cnt++
+			}
 		} else {
-			h_pt << op.prop_type
-			h_wt << c.store.prop_write_type(op)
+			if !arr_contains_type_id(h_pt, op.prop_type) {
+				h_pt << op.prop_type
+			}
+			if !arr_contains_type_id(h_wt, op_wt) {
+				h_wt << op_wt
+			}
 		}
 		if op.is_optional() {
 			is_opt = true
@@ -8625,13 +8685,30 @@ fn (mut c Checker) get_property_of_union_ex(d_head &TypeData, atom mem.AtomId, d
 			any_ro = true
 		}
 	}
+	c.resolving_lazy_props.delete(cache_key)
 	pt_res := if n_u <= 8 {
-		c.get_union_type(ptr_view(unsafe { &s_pt[0] }, n_u))
+		if pt_cnt == 1 {
+			s_pt[0]
+		} else if pt_cnt == 2 {
+			c.get_union_type_2(s_pt[0], s_pt[1])
+		} else {
+			c.get_union_type(ptr_view(unsafe { &s_pt[0] }, pt_cnt))
+		}
+	} else if h_pt.len == 1 {
+		h_pt[0]
 	} else {
 		c.get_union_type(h_pt)
 	}
 	wt_res := if n_u <= 8 {
-		c.get_union_type(ptr_view(unsafe { &s_wt[0] }, n_u))
+		if wt_cnt == 1 {
+			s_wt[0]
+		} else if wt_cnt == 2 {
+			c.get_union_type_2(s_wt[0], s_wt[1])
+		} else {
+			c.get_union_type(ptr_view(unsafe { &s_wt[0] }, wt_cnt))
+		}
+	} else if h_wt.len == 1 {
+		h_wt[0]
 	} else {
 		c.get_union_type(h_wt)
 	}
@@ -8641,9 +8718,14 @@ fn (mut c Checker) get_property_of_union_ex(d_head &TypeData, atom mem.AtomId, d
 			h_wt.free()
 		}
 	}
-	return c.store.make_prop(atom, nil_global_symbol_id, pt_res, wt_res,
+	res_p := c.store.make_prop(atom, nil_global_symbol_id, pt_res, wt_res,
 		pack_prop_flags(is_opt, any_ro, false, false, false, false, false),
 		mem.nil_file_id, mem.nil_node_id)
+	if can_cache && c.resolving_members.count() == 0 {
+		c.lazy_props << res_p
+		c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+	}
+	return res_p
 }
 
 @[noinline]
@@ -8895,6 +8977,27 @@ fn (mut c Checker) get_property_nonprim_or_global_this_slow(ty mem.TypeId, f Typ
 
 @[noinline]
 fn (mut c Checker) get_property_unmaterialized_lazy_slow(ty mem.TypeId, d_head &TypeData, f TypeFlags, atom mem.AtomId, this_target mem.TypeId, depth int) (bool, ?PropertyInfo) {
+	if c.resolving_members.count() == 0 || !c.resolving_members.contains(u64(ty)) {
+		cache_key := (u64(u32(ty)) << 32) | u64(atom)
+		if cached := c.lazy_prop_map.get(cache_key) {
+			if cached == 0xffff_ffff {
+				if !c.is_fn_prop_atom(atom) {
+					if (f & (tf_null | tf_undefined | tf_void | tf_never)) == 0 {
+						if obj_prop := c.get_global_object_property(atom) {
+							if c.global_object_ty != ty {
+								return true, obj_prop
+							}
+						}
+					}
+					return true, none
+				}
+			} else {
+				p := c.lazy_prop_from_cache_entry(atom, cached)
+				eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
+				return true, c.instantiate_this_in_prop_to(ty, eff_this, p)
+			}
+		}
+	}
 	mut fb := LazyPropFallbackState{}
 	lres := c.try_get_property_of_type_lazy_depth(ty, atom, depth + 1, mut fb)
 	fb.free()
@@ -9011,7 +9114,7 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 		return c.get_property_nonprim_or_global_this_slow(ty, f, atom, depth)
 	}
 	if (f & tf_union) != 0 {
-		return c.get_property_of_union_ex(d_head, atom, depth)
+		return c.get_property_of_union_ex(ty, d_head, atom, depth)
 	}
 	if (f & tf_type_parameter) != 0 {
 		con := c.get_constraint_of_type_parameter(ty)
@@ -9165,10 +9268,7 @@ fn (mut c Checker) build_type_ref_mapper(ty mem.TypeId, _target mem.TypeId, args
 	}
 	if tp_list.len == 0 {
 		this_val := if args.len == 1 { args[0] } else { ty }
-		tps_buf := [target_this]
-		args_buf := [this_val]
-		return c.store.create_type_mapper(ptr_view(unsafe { &tps_buf[0] }, 1), ptr_view(unsafe { &args_buf[0] },
-			1))
+		return c.store.create_simple_type_mapper(target_this, this_val)
 	}
 	if tp_list.len <= 7 {
 		base_args := if args.len > tp_list.len { args[..tp_list.len] } else { args }
@@ -9836,14 +9936,19 @@ fn (mut c Checker) try_get_lazy_tr_prop_slow(ty mem.TypeId, target_ty mem.TypeId
 
 @[noinline]
 fn (mut c Checker) try_get_lazy_iface_decl_or_heritage_slow(ty mem.TypeId, target_ty mem.TypeId, sym_id GlobalSymbolId, args []mem.TypeId, atom mem.AtomId, cache_key u64, depth int, mut fb LazyPropFallbackState) LazyPropResult {
-	atom_s := c.atom_text(atom)
-	if atom_s.starts_with('__@') || atom_s.starts_with('[') || sym_id == nil_global_symbol_id {
+	if sym_id == nil_global_symbol_id {
 		return LazyPropResult{
 			status: .fallback
 		}
 	}
 	sym := c.env.get_symbol_compact(sym_id)
 	if sym.is_builtin || (sym.flags & binder.sym_interface) == 0 || (sym.flags & binder.sym_class) != 0 {
+		return LazyPropResult{
+			status: .fallback
+		}
+	}
+	atom_s := c.atom_text(atom)
+	if atom_s.starts_with('__@') || atom_s.starts_with('[') {
 		return LazyPropResult{
 			status: .fallback
 		}
@@ -9861,13 +9966,6 @@ fn (mut c Checker) try_get_lazy_iface_decl_or_heritage_slow(ty mem.TypeId, targe
 			status: .fallback
 		}
 	}
-	tp_list := if args.len > 0 { c.get_type_parameters_of_type(target_ty) } else { []mem.TypeId{} }
-	mut mapper := nil_mapper_id
-	if tp_list.len > 0 && args.len > 0 {
-		eff_args := c.pad_type_arguments_with_defaults(tp_list, args)
-		mapper = c.store.create_type_mapper(tp_list, eff_args)
-	}
-
 	c.resolving_lazy_props.set(cache_key, 1)
 	if msym_id := c.env.get_member(sym_id, atom) {
 		m_decls := c.env.symbol_decls(msym_id)
@@ -9885,8 +9983,15 @@ fn (mut c Checker) try_get_lazy_iface_decl_or_heritage_slow(ty mem.TypeId, targe
 					c.create_function_type_from_sig(c.get_signature_from_declaration(md.node))
 				}
 				c.restore_file(prev_sf, prev_bf, prev_idx)
-				if mapper != nil_mapper_id {
-					pty = c.instantiate_type(pty, mapper)
+				if args.len > 0 {
+					tp_list := c.get_type_parameters_of_type(target_ty)
+					if tp_list.len > 0 {
+						eff_args := c.pad_type_arguments_with_defaults(tp_list, args)
+						mapper := c.store.create_type_mapper(tp_list, eff_args)
+						if mapper != nil_mapper_id {
+							pty = c.instantiate_type(pty, mapper)
+						}
+					}
 				}
 				res_p := make_simple_prop(atom, nil_global_symbol_id, pty,
 					pack_prop_flags(is_opt, is_ro, mk == .method_signature, false, false,
@@ -9905,6 +10010,12 @@ fn (mut c Checker) try_get_lazy_iface_decl_or_heritage_slow(ty mem.TypeId, targe
 		return LazyPropResult{
 			status: .fallback
 		}
+	}
+	tp_list := if args.len > 0 { c.get_type_parameters_of_type(target_ty) } else { []mem.TypeId{} }
+	mut mapper := nil_mapper_id
+	if tp_list.len > 0 && args.len > 0 {
+		eff_args := c.pad_type_arguments_with_defaults(tp_list, args)
+		mapper = c.store.create_type_mapper(tp_list, eff_args)
 	}
 
 	mut saw_fallback := false
