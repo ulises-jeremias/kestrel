@@ -3153,20 +3153,7 @@ fn drop_no_check_slabs_for_job(mut res ParsedFileJobResult, drop_lines bool, bor
 		}
 	} else {
 		if borrowed_text && sf.text.len > 0 {
-			base := u64(sf.text.str)
-			end := base + u64(sf.text.len)
-			for i in 0 .. sf.tree.texts.len {
-				sf.tree.texts[i] = clone_if_sliced_into(sf.tree.texts[i], base, end)
-			}
-			for i in 0 .. sf.ambient_module_names.len {
-				sf.ambient_module_names[i] = clone_if_sliced_into(sf.ambient_module_names[i],
-					base, end)
-			}
-			for i in 0 .. sf.amd_dependencies.len {
-				sf.amd_dependencies[i] = clone_if_sliced_into(sf.amd_dependencies[i], base,
-					end)
-			}
-			sf.text = sf.text.clone()
+			materialize_borrowed_text(mut sf, mut bf)
 		}
 		if !sf.frozen {
 			sf.freeze()
@@ -3559,6 +3546,73 @@ fn save_job_caches_cold(fsys fs.VFS, target int, lib_cache &LibSnapshotStore, fi
 }
 
 @[noinline]
+fn materialize_borrowed_text(mut sf ast.SourceFileData, mut bf binder.BoundFile) {
+	if sf.text.len == 0 {
+		return
+	}
+	unsafe {
+		base := u64(sf.text.str)
+		end := base + u64(sf.text.len)
+		if !isnil(bf) {
+			for i in 0 .. bf.ambient_modules.len {
+				am := bf.ambient_modules[i]
+				bf.ambient_modules[i] = binder.AmbientModuleInfo{
+					name:   clone_if_sliced_into(am.name, base, end)
+					node:   am.node
+					symbol: am.symbol
+				}
+			}
+			for i in 0 .. bf.pattern_ambient_modules.len {
+				pam := bf.pattern_ambient_modules[i]
+				bf.pattern_ambient_modules[i] = binder.PatternAmbientModule{
+					pattern: tsmod.Pattern{
+						text:       clone_if_sliced_into(pam.pattern.text, base, end)
+						star_index: pam.pattern.star_index
+					}
+					symbol:  pam.symbol
+				}
+			}
+		}
+		for i in 0 .. sf.tree.texts.len {
+			sf.tree.texts[i] = clone_if_sliced_into(sf.tree.texts[i], base, end)
+		}
+		for i in 0 .. sf.ambient_module_names.len {
+			sf.ambient_module_names[i] = clone_if_sliced_into(sf.ambient_module_names[i],
+				base, end)
+		}
+		for i in 0 .. sf.amd_dependencies.len {
+			sf.amd_dependencies[i] = clone_if_sliced_into(sf.amd_dependencies[i], base,
+				end)
+		}
+		for i in 0 .. sf.referenced_files.len {
+			rf := sf.referenced_files[i]
+			sf.referenced_files[i] = ast.FileReference{
+				range:           rf.range
+				file_name:       clone_if_sliced_into(rf.file_name, base, end)
+				resolution_mode: rf.resolution_mode
+			}
+		}
+		for i in 0 .. sf.type_reference_directives.len {
+			tf := sf.type_reference_directives[i]
+			sf.type_reference_directives[i] = ast.FileReference{
+				range:           tf.range
+				file_name:       clone_if_sliced_into(tf.file_name, base, end)
+				resolution_mode: tf.resolution_mode
+			}
+		}
+		for i in 0 .. sf.lib_directives.len {
+			lf := sf.lib_directives[i]
+			sf.lib_directives[i] = ast.FileReference{
+				range:           lf.range
+				file_name:       clone_if_sliced_into(lf.file_name, base, end)
+				resolution_mode: lf.resolution_mode
+			}
+		}
+		sf.text = decode_scratch_bytes_exact(sf.text.str, sf.text.len)
+	}
+}
+
+@[noinline]
 fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool, used_fallback bool, drop_no_check bool, borrowed_text bool, compute_hash bool, has_file_cache bool, mut sf_ptr ast.SourceFileData, mut bf_ptr binder.BoundFile, mut res ParsedFileJobResult) {
 	if !has_file_cache && sf_ptr.jsdoc_cache.len > 0 {
 		unsafe {
@@ -3574,7 +3628,7 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 	if drop_no_check {
 		drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true(), borrowed_text)
 	} else if !compute_hash && !has_file_cache && opts.no_emit.is_true() {
-		can_free_buf := is_os_fs && !used_fallback
+		can_free_buf := is_os_fs && !used_fallback && !borrowed_text
 		if opts.no_check.is_true() {
 			drop_unused_flow_data(mut bf_ptr)
 			if sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
@@ -3594,6 +3648,9 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
 			}
 		}
+	}
+	if borrowed_text && sf_ptr.text.len > 0 {
+		materialize_borrowed_text(mut sf_ptr, mut bf_ptr)
 	}
 }
 
@@ -3660,7 +3717,9 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	mut used_fallback := false
 	mut os_status := u8(0)
 	if is_os_fs {
-		can_borrow := drop_no_check && !job.is_lib && !compute_hash && isnil(file_cache)
+		can_borrow := !job.is_lib && !compute_hash && isnil(file_cache) && (drop_no_check
+			|| (opts.no_emit.is_true() && !opts.pretty.is_true()
+				&& fs.is_declaration_file_name(job.file_name) && opts.skip_lib_check.is_true()))
 		os_status, text, borrowed_text = read_os_source_fast_buf_ex(job.file_name, read_scratch,
 			read_scratch_cap, can_borrow)
 	}
@@ -3793,6 +3852,7 @@ fn to_lower_ascii(c u8) u8 {
 	return if c >= `A` && c <= `Z` { c + 32 } else { c }
 }
 
+@[noinline]
 fn compute_common_source_dir(files []&ast.SourceFileData, opts &tsmod.CompilerOptions, current_dir string, case_sensitive bool) string {
 	if opts.root_dir != '' {
 		return fs.ensure_trailing_directory_separator(fs.normalize_slashes(opts.root_dir))
@@ -3950,6 +4010,7 @@ fn is_non_node_esm_module_kind(mk tsmod.ModuleKind) bool {
 	return int(mk) >= int(tsmod.ModuleKind.es2015) && int(mk) <= int(tsmod.ModuleKind.esnext)
 }
 
+@[noinline]
 fn (mut p Program) validate_program_options() {
 	opts := &p.options
 	case_sensitive := p.fsys.use_case_sensitive_file_names()
