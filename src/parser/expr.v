@@ -43,6 +43,24 @@ fn (mut p Parser) parse_expression() mem.NodeId {
 	return expr
 }
 
+@[noinline]
+fn (mut p Parser) parse_assignment_operator_rest(pos i32, expr mem.NodeId) mem.NodeId {
+	op := p.parse_token_node()
+	right := p.parse_assignment_expression_or_higher()
+	return p.finish_node(p.factory.new_binary_expression(expr, op, right, pos, pos, ast.nf_none),
+		pos)
+}
+
+@[noinline]
+fn (mut p Parser) parse_conditional_expression_rest(pos i32, expr mem.NodeId) mem.NodeId {
+	qtok := p.parse_token_node()
+	when_true := p.parse_assignment_expression_or_higher()
+	ctok := p.parse_expected_token(.colon_token)
+	when_false := p.parse_assignment_expression_or_higher()
+	return p.finish_node(p.factory.new_conditional_expression(expr, qtok, when_true, ctok,
+		when_false, pos, pos, ast.nf_none), pos)
+}
+
 fn (mut p Parser) parse_assignment_expression_or_higher() mem.NodeId {
 	if !p.enter_depth() {
 		return p.parse_identifier()
@@ -52,8 +70,9 @@ fn (mut p Parser) parse_assignment_expression_or_higher() mem.NodeId {
 	return res
 }
 
+@[inline]
 fn (mut p Parser) parse_assignment_expression_or_higher_inner() mem.NodeId {
-	if p.token == .yield_keyword && p.is_yield_expression() {
+	if _unlikely_(p.token == .yield_keyword) && p.is_yield_expression() {
 		return p.parse_yield_expression()
 	}
 	if p.is_arrow_function() {
@@ -68,18 +87,10 @@ fn (mut p Parser) parse_assignment_expression_or_higher_inner() mem.NodeId {
 		expr = p.parse_binary_expression_rest(pos, expr, int(ast.OperatorPrecedence.lowest))
 	}
 	if is_lhs_expression_kind(p.tree.kind(expr)) && ast.is_assignment_operator_kind(p.token) {
-		op := p.parse_token_node()
-		right := p.parse_assignment_expression_or_higher()
-		return p.finish_node(p.factory.new_binary_expression(expr, op, right, pos, pos, ast.nf_none),
-			pos)
+		return p.parse_assignment_operator_rest(pos, expr)
 	}
-	if p.token == .question_token {
-		qtok := p.parse_token_node()
-		when_true := p.parse_assignment_expression_or_higher()
-		ctok := p.parse_expected_token(.colon_token)
-		when_false := p.parse_assignment_expression_or_higher()
-		return p.finish_node(p.factory.new_conditional_expression(expr, qtok, when_true, ctok,
-			when_false, pos, pos, ast.nf_none), pos)
+	if _unlikely_(p.token == .question_token) {
+		return p.parse_conditional_expression_rest(pos, expr)
 	}
 	return expr
 }
@@ -164,6 +175,11 @@ fn (mut p Parser) parse_unary_expression_worker(must_be_unary bool) mem.NodeId {
 		}
 		return expr
 	}
+	return p.parse_unary_non_ident_worker(must_be_unary)
+}
+
+@[noinline]
+fn (mut p Parser) parse_unary_non_ident_worker(must_be_unary bool) mem.NodeId {
 	match p.token {
 		.plus_plus_token, .minus_minus_token {
 			return p.parse_prefix_unary_expression()
@@ -1069,6 +1085,7 @@ fn (mut p Parser) parse_class_expression(mods mem.NodeListId) mem.NodeId {
 	return p.parse_class_like(.class_expression, p.node_pos(), mods)
 }
 
+@[noinline]
 fn (mut p Parser) is_yield_expression() bool {
 	if p.in_context(ast.nf_yield_context) {
 		return true
@@ -1103,17 +1120,30 @@ fn (mut p Parser) parse_yield_expression() mem.NodeId {
 
 // ── Arrow Functions, Parameters, Decorators, Property/Binding Names ───────────
 
+@[inline]
 fn (mut p Parser) is_arrow_function() bool {
-	if p.token == .identifier || p.token == .async_keyword || ast.is_contextual_keyword_kind(p.token) {
-		if p.token == .async_keyword {
-			return p.look_ahead_bool(fn (mut p Parser) bool {
-				p.next_token()
-				if p.sc.has_preceding_line_break() {
-					return false
-				}
-				return p.is_arrow_function_after_async()
-			})
-		}
+	if p.token == .identifier {
+		return p.sc.peek_next_is_equals_greater_same_line()
+	}
+	if p.token != .open_paren_token && p.token != .less_than_token && p.token != .async_keyword
+		&& !ast.is_contextual_keyword_kind(p.token) {
+		return false
+	}
+	return p.is_arrow_function_slow()
+}
+
+@[noinline]
+fn (mut p Parser) is_arrow_function_slow() bool {
+	if p.token == .async_keyword {
+		return p.look_ahead_bool(fn (mut p Parser) bool {
+			p.next_token()
+			if p.sc.has_preceding_line_break() {
+				return false
+			}
+			return p.is_arrow_function_after_async()
+		})
+	}
+	if ast.is_contextual_keyword_kind(p.token) {
 		return p.sc.peek_next_is_equals_greater_same_line()
 	}
 	if p.token == .open_paren_token || p.token == .less_than_token {
@@ -1233,6 +1263,7 @@ fn (mut p Parser) is_arrow_function_after_async() bool {
 	return p.token == .equals_greater_than_token && !p.sc.has_preceding_line_break()
 }
 
+@[noinline]
 fn (mut p Parser) parse_arrow_function() mem.NodeId {
 	pos := p.node_pos()
 	mods := if p.token == .async_keyword {

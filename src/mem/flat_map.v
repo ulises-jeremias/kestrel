@@ -1100,19 +1100,24 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 	old_keys := m.keys
 	old_vals := m.vals
 	old_cap := m.cap
-	ctrl, keys, vals := alloc_swiss_u64_buf[V](new_cap)
-	m.ctrl = ctrl
-	m.keys = keys
-	m.vals = vals
+	new_ctrl, new_keys, new_vals := alloc_swiss_u64_buf[V](new_cap)
+	new_mask := u64(new_cap - 1)
+	new_cap_u64 := u64(new_cap)
+	m.ctrl = new_ctrl
+	m.keys = new_keys
+	m.vals = new_vals
 	m.cap = new_cap
-	m.mask = u64(new_cap - 1)
-	m.len = 0
+	m.mask = new_mask
 	m.tombstones = 0
 	m.grow = (new_cap * 7) >> 3
+	mut new_len := 0
 	splat_zero := simd.I8x16{}
 	if old_ctrl != unsafe { nil } {
 		mut base := 0
 		for base + 16 <= old_cap {
+			if base + 32 <= old_cap {
+				C.kestrel_prefetch_read(unsafe { old_keys + base + 16 })
+			}
 			old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
 			mut live := old_grp.to_i8x16().lt(splat_zero).not().bitmask()
 			for live != 0 {
@@ -1121,29 +1126,48 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 				k := unsafe { old_keys[i] }
 				h := hash_u64(k)
 				h2 := u8(h & 0x7f)
-				mut pos := (h >> 7) & m.mask
+				mut pos := (h >> 7) & new_mask
 				mut step := u64(0)
 				for {
-					grp := load_u8x16_ptr(unsafe { m.ctrl + pos })
+					grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
 					avail := grp.to_i8x16().lt(splat_zero).bitmask()
 					if avail != 0 {
-						target := (pos + u64(bits.trailing_zeros_16(avail))) & m.mask
-						m.set_ctrl(target, h2)
+						target := (pos + u64(bits.trailing_zeros_16(avail))) & new_mask
 						unsafe {
-							m.keys[target] = k
-							m.vals[target] = old_vals[i]
+							new_ctrl[target] = h2
+							if _unlikely_(target < 16) {
+								new_ctrl[new_cap_u64 + target] = h2
+							}
+							new_keys[target] = k
+							new_vals[target] = old_vals[i]
 						}
-						m.len++
+						new_len++
 						break
 					}
 					step += 16
-					pos = (pos + step) & m.mask
+					pos = (pos + step) & new_mask
 				}
 				live &= live - 1
 			}
 			base += 16
 		}
 		free_noscan(old_ctrl)
+	}
+	m.len = new_len
+}
+
+// reserve ensures the SwissMapU64 can hold at least `min_entries` entries without rehashing.
+pub fn (mut m SwissMapU64[V]) reserve(min_entries int) {
+	if min_entries <= m.grow {
+		return
+	}
+	mut cap := if m.cap > 16 { m.cap } else { 16 }
+	target := (min_entries * 8) / 7 + 1
+	for cap < target {
+		cap <<= 1
+	}
+	if cap > m.cap {
+		m.rehash(cap)
 	}
 }
 
