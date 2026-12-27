@@ -32,8 +32,14 @@ static inline void kestrel_atomic_store_rlx_i32(int32_t* p, int32_t v) {
 static inline int32_t kestrel_atomic_fetch_sub_rlx_i32(int32_t* p, int32_t delta) {
 	return __atomic_fetch_sub(p, delta, __ATOMIC_RELAXED);
 }
+static inline void kestrel_prefetch_read(const void* p) {
+	__builtin_prefetch(p, 0, 1);
+}
 #else
 #include <stdatomic.h>
+static inline void kestrel_prefetch_read(const void* p) {
+	(void)p;
+}
 static inline uint64_t kestrel_atomic_load_acq_u64(const uint64_t* p) {
 	return atomic_load_explicit((const _Atomic uint64_t*)p, memory_order_acquire);
 }

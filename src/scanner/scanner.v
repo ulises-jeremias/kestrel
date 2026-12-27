@@ -512,12 +512,24 @@ pub fn (s &Scanner) token_value() string {
 			|| ast.is_keyword_kind(s.state.token) {
 			return s.text[s.state.token_start..s.state.pos]
 		}
-		if s.state.token == .string_literal
-			&& (s.state.token_flags & (ast.tok_unterminated | ast.tok_has_escape)) == 0 {
-			if s.state.pos - s.state.token_start > 2 {
-				return s.text[s.state.token_start + 1..s.state.pos - 1]
+		if (s.state.token_flags & (ast.tok_unterminated | ast.tok_has_escape)) == 0 {
+			if s.state.token == .string_literal || s.state.token == .no_substitution_template_literal
+				|| s.state.token == .template_tail {
+				if s.state.pos - s.state.token_start > 2 {
+					return s.text[s.state.token_start + 1..s.state.pos - 1]
+				}
+				return ''
 			}
-			return ''
+			if s.state.token == .template_head || s.state.token == .template_middle {
+				if s.state.pos - s.state.token_start > 3 {
+					return s.text[s.state.token_start + 1..s.state.pos - 2]
+				}
+				return ''
+			}
+		}
+		if s.state.token == .regular_expression_literal
+			&& (s.state.token_flags & ast.tok_unterminated) == 0 {
+			return s.text[s.state.token_start..s.state.pos]
 		}
 	}
 	return s.state.token_value
@@ -1443,7 +1455,32 @@ fn (mut s Scanner) scan_ascii_identifier_tail(start int, i_in int) ast.SyntaxKin
 		sus := mem.splat_u8x16_fast(`_`)
 		sdol := mem.splat_u8x16_fast(`$`)
 		mut found_end := false
-		for i + 16 <= end {
+		for i + 32 <= end {
+			v0 := mem.load_u8x16(s.buf, i)
+			v1 := mem.load_u8x16(s.buf, i + 16)
+			lv0 := v0.or(s20)
+			lv1 := v1.or(s20)
+			a0 := (lv0 + s_a_bias).to_i8x16().lt(s_a_lim)
+			d0 := (v0 + s_d_bias).to_i8x16().lt(s_d_lim)
+			e0 := v0.eq(sus).or(v0.eq(sdol))
+			m0 := a0.or(d0).or(e0).not().bitmask()
+			if m0 != 0 {
+				i += bits.trailing_zeros_16(m0)
+				found_end = true
+				break
+			}
+			a1 := (lv1 + s_a_bias).to_i8x16().lt(s_a_lim)
+			d1 := (v1 + s_d_bias).to_i8x16().lt(s_d_lim)
+			e1 := v1.eq(sus).or(v1.eq(sdol))
+			m1 := a1.or(d1).or(e1).not().bitmask()
+			if m1 != 0 {
+				i += 16 + bits.trailing_zeros_16(m1)
+				found_end = true
+				break
+			}
+			i += 32
+		}
+		for !found_end && i + 16 <= end {
 			v := mem.load_u8x16(s.buf, i)
 			lv := v.or(s20)
 			alpha := (lv + s_a_bias).to_i8x16().lt(s_a_lim)
@@ -1570,7 +1607,7 @@ fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKin
 	return s.finish_ascii_identifier_long(start, len)
 }
 
-@[direct_array_access; ignore_overflow; inline]
+@[direct_array_access; ignore_overflow; noinline]
 fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKind {
 	mut a := s.atoms
 	if len <= 32 && s.name_cache.long.len == mem.name_cache_long_slots {
@@ -2029,6 +2066,24 @@ fn (mut s Scanner) scan_string(jsx_attribute bool) {
 	s.scan_string_escaped(quote, start, hit, jsx_attribute)
 }
 
+@[inline]
+fn append_buf_slice(mut dst []u8, src []u8, start int, end_pos int) {
+	n := end_pos - start
+	if n <= 0 {
+		return
+	}
+	old_len := dst.len
+	need := old_len + n
+	if dst.cap < need {
+		dst.ensure_cap(need)
+	}
+	unsafe {
+		C.memcpy(&u8(dst.data) + old_len, &u8(src.data) + start, n)
+		mut a := &array(&dst)
+		a.len = need
+	}
+}
+
 @[direct_array_access; noinline]
 fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, jsx_attribute bool) {
 	s.state.token_flags |= ast.tok_has_escape
@@ -2038,9 +2093,7 @@ fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, j
 	if s.scratch_u8.cap < need {
 		s.scratch_u8.ensure_cap(need)
 	}
-	for k in start .. first_hit {
-		s.scratch_u8 << s.buf[k]
-	}
+	append_buf_slice(mut s.scratch_u8, s.buf, start, first_hit)
 	s.state.pos = first_hit
 	s.scan_escape_sequence(mut s.scratch_u8, false)
 	start = s.state.pos
@@ -2052,9 +2105,7 @@ fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, j
 			mem.find_any_byte4_simd(s.buf, s.state.pos, quote, `\\`, `\n`, `\r`)
 		}
 		if hit < 0 || hit >= s.end {
-			for k in start .. s.end {
-				s.scratch_u8 << s.buf[k]
-			}
+			append_buf_slice(mut s.scratch_u8, s.buf, start, s.end)
 			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = s.end
 			s.state.token_flags |= ast.tok_unterminated
@@ -2063,26 +2114,20 @@ fn (mut s Scanner) scan_string_escaped(quote u8, start_pos int, first_hit int, j
 		}
 		c := s.buf[hit]
 		if c == quote {
-			for k in start .. hit {
-				s.scratch_u8 << s.buf[k]
-			}
+			append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = hit + 1
 			return
 		}
 		if c == `\n` || c == `\r` {
-			for k in start .. hit {
-				s.scratch_u8 << s.buf[k]
-			}
+			append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = hit
 			s.state.token_flags |= ast.tok_unterminated
 			s.err_at_cur(1002)
 			return
 		}
-		for k in start .. hit {
-			s.scratch_u8 << s.buf[k]
-		}
+		append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 		s.state.pos = hit
 		s.scan_escape_sequence(mut s.scratch_u8, false)
 		start = s.state.pos
@@ -2314,7 +2359,6 @@ fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxK
 		}
 		c := s.buf[hit]
 		if c == `\`` {
-			s.state.token_value = s.text[start..hit]
 			s.state.pos = hit + 1
 			s.state.token = if started_with_backtick {
 				ast.SyntaxKind.no_substitution_template_literal
@@ -2325,7 +2369,6 @@ fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxK
 		}
 		if c == `$` {
 			if hit + 1 < s.end && s.buf[hit + 1] == `{` {
-				s.state.token_value = s.text[start..hit]
 				s.state.pos = hit + 2
 				s.state.token = if started_with_backtick {
 					ast.SyntaxKind.template_head
@@ -2344,15 +2387,14 @@ fn (mut s Scanner) scan_template_and_set_token_value(is_tagged bool) ast.SyntaxK
 
 @[direct_array_access; noinline]
 fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged bool, start_pos int, first_hit int) ast.SyntaxKind {
+	s.state.token_flags |= ast.tok_has_escape
 	mut start := start_pos
 	s.scratch_u8.clear()
 	need := (first_hit - start) + 32
 	if s.scratch_u8.cap < need {
 		s.scratch_u8.ensure_cap(need)
 	}
-	for k in start .. first_hit {
-		s.scratch_u8 << s.buf[k]
-	}
+	append_buf_slice(mut s.scratch_u8, s.buf, start, first_hit)
 	if s.buf[first_hit] == `\r` {
 		s.scratch_u8 << `\n`
 		if first_hit + 1 < s.end && s.buf[first_hit + 1] == `\n` {
@@ -2369,9 +2411,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 	for {
 		hit := mem.find_any_byte4_simd(s.buf, s.state.pos, `\``, `$`, `\\`, `\r`)
 		if hit < 0 || hit >= s.end {
-			for k in start .. s.end {
-				s.scratch_u8 << s.buf[k]
-			}
+			append_buf_slice(mut s.scratch_u8, s.buf, start, s.end)
 			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = s.end
 			s.state.token_flags |= ast.tok_unterminated
@@ -2385,9 +2425,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		}
 		c := s.buf[hit]
 		if c == `\`` {
-			for k in start .. hit {
-				s.scratch_u8 << s.buf[k]
-			}
+			append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 			s.state.token_value = s.scratch_u8.bytestr()
 			s.state.pos = hit + 1
 			s.state.token = if started_with_backtick {
@@ -2399,9 +2437,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 		}
 		if c == `$` {
 			if hit + 1 < s.end && s.buf[hit + 1] == `{` {
-				for k in start .. hit {
-					s.scratch_u8 << s.buf[k]
-				}
+				append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 				s.state.token_value = s.scratch_u8.bytestr()
 				s.state.pos = hit + 2
 				s.state.token = if started_with_backtick {
@@ -2415,9 +2451,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 			continue
 		}
 		if c == `\r` {
-			for k in start .. hit {
-				s.scratch_u8 << s.buf[k]
-			}
+			append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 			s.scratch_u8 << `\n`
 			if hit + 1 < s.end && s.buf[hit + 1] == `\n` {
 				s.state.pos = hit + 2
@@ -2428,9 +2462,7 @@ fn (mut s Scanner) scan_template_escaped(started_with_backtick bool, is_tagged b
 			continue
 		}
 		// Backslash escape
-		for k in start .. hit {
-			s.scratch_u8 << s.buf[k]
-		}
+		append_buf_slice(mut s.scratch_u8, s.buf, start, hit)
 		s.state.pos = hit
 		s.scan_escape_sequence(mut s.scratch_u8, is_template_tagged(is_tagged))
 		start = s.state.pos
@@ -2745,7 +2777,7 @@ pub fn (mut s Scanner) re_scan_question_token() ast.SyntaxKind {
 @[direct_array_access]
 pub fn (mut s Scanner) re_scan_template_token(is_tagged bool) ast.SyntaxKind {
 	s.state.pos = s.state.token_start
-	s.state.token_flags &= ~(ast.tok_contains_invalid_escape | ast.tok_hex_escape | ast.tok_unicode_escape | ast.tok_extended_unicode_escape | ast.tok_unterminated)
+	s.state.token_flags &= ~(ast.tok_has_escape | ast.tok_contains_invalid_escape | ast.tok_hex_escape | ast.tok_unicode_escape | ast.tok_extended_unicode_escape | ast.tok_unterminated)
 	return s.scan_template_and_set_token_value(is_tagged)
 }
 
@@ -2817,7 +2849,6 @@ pub fn (mut s Scanner) re_scan_slash_token(report_errors bool) ast.SyntaxKind {
 		}
 	}
 	s.state.pos = p
-	s.state.token_value = s.text[start..p]
 	s.state.token = .regular_expression_literal
 	return .regular_expression_literal
 }
@@ -2845,11 +2876,14 @@ pub fn (mut s Scanner) scan_jsx_identifier() ast.SyntaxKind {
 			}
 		}
 		if p > s.state.pos {
+			old_pos := s.state.pos
 			s.state.pos = p
-			val := s.text[s.state.token_start..p]
 			mut a := s.atoms
-			s.state.token_atom = a.intern(val)
-			s.state.token_value = val
+			s.state.token_atom = a.intern_ptr(unsafe { &u8(s.buf.data) + s.state.token_start },
+				p - s.state.token_start)
+			if _unlikely_(s.state.token_value.len != 0) {
+				s.state.token_value += s.text[old_pos..p]
+			}
 			s.state.token = .identifier
 		}
 	}
