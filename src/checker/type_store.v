@@ -818,24 +818,16 @@ fn fast_pair_hash(key u64) u64 {
 @[inline]
 pub fn (c &FastSharedPairCache) prefetch_read(key u64) {
 	if !isnil(c.slots) && key != 0 {
-		$if !tinyc {
-			b_idx := fast_pair_hash(key) & c.bucket_mask
-			unsafe {
-				C.__builtin_prefetch(&c.slots[b_idx * 8], 0, 1)
-			}
-		}
+		b_idx := fast_pair_hash(key) & c.bucket_mask
+		mem.prefetch_read(unsafe { voidptr(&c.slots[b_idx * 8]) })
 	}
 }
 
 @[inline]
 pub fn (c &FastSharedPairCache) prefetch_write(key u64) {
 	if !isnil(c.slots) && key != 0 {
-		$if !tinyc {
-			b_idx := fast_pair_hash(key) & c.bucket_mask
-			unsafe {
-				C.__builtin_prefetch(&c.slots[b_idx * 8], 0, 1)
-			}
-		}
+		b_idx := fast_pair_hash(key) & c.bucket_mask
+		mem.prefetch_write(unsafe { voidptr(&c.slots[b_idx * 8]) })
 	}
 }
 
