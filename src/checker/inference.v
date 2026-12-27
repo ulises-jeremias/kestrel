@@ -283,8 +283,12 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	if type_params.len > ctx.inferences.cap {
 		unsafe { ctx.inferences.ensure_cap(type_params.len) }
 	}
-	ctx.visited_pos.clear()
-	ctx.visited_neg.clear()
+	if ctx.visited_pos.count() > 0 {
+		ctx.visited_pos.clear()
+	}
+	if ctx.visited_neg.count() > 0 {
+		ctx.visited_neg.clear()
+	}
 	ctx.memo_steps = 0
 	ctx.memo_walk_seq = 1
 	ctx.memo_cur_tag = 0
@@ -293,7 +297,9 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.memo_param_hit = false
 	ctx.has_any_candidate = false
 	if !cache_hit {
-		ctx.has_tp_cache.clear()
+		if ctx.has_tp_cache.count() > 0 {
+			ctx.has_tp_cache.clear()
+		}
 		ctx.unrelated_gen++
 		if ctx.unrelated_gen == 0 {
 			ctx.unrelated_gen = 1
@@ -1846,11 +1852,17 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				} else {
 					c.store.prop_at(tm.props_start + ti).prop_type
 				}
-				if (c.store.flags(pt) & tf_unit) != 0 {
+				ptd := c.store.get(pt)
+				if (ptd.flags & tf_unit) != 0 {
 					has_unit_prop = true
 				}
-				if (c.store.flags(pt) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
-					&& (c.store.get_tp_var_bits(pt) & 12) != 4 && c.ctx_has_type_param(mut ctx, pt) {
+				if (ptd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
+					&& (c.store.get_tp_var_bits(pt) & 12) != 4
+					&& (if ptd.kind == .type_parameter {
+						ctx.find_param_index(pt) >= 0
+					} else {
+						c.ctx_has_type_param_nonprim(mut ctx, pt, ptd)
+					}) {
 					any_tp = true
 					prop_tp_mask |= u32(1) << ti
 				}
@@ -1862,12 +1874,17 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				} else {
 					c.store.prop_at(tm.props_start + ti).prop_type
 				}
-				if !has_unit_prop && (c.store.flags(pt) & tf_unit) != 0 {
+				ptd := c.store.get(pt)
+				if !has_unit_prop && (ptd.flags & tf_unit) != 0 {
 					has_unit_prop = true
 				}
-				if !any_tp && (c.store.flags(pt) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
+				if !any_tp && (ptd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
 					&& (c.store.get_tp_var_bits(pt) & 12) != 4
-					&& c.ctx_has_type_param(mut ctx, pt) {
+					&& (if ptd.kind == .type_parameter {
+						ctx.find_param_index(pt) >= 0
+					} else {
+						c.ctx_has_type_param_nonprim(mut ctx, pt, ptd)
+					}) {
 					any_tp = true
 					if has_unit_prop {
 						break
@@ -2280,18 +2297,20 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 			}
 		}
 	}
-	tv := c.store.get_tp_var_bits(target)
-	if (tv & 4) != 0 && (tv & 8) == 0 {
-		return
-	}
-	if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
-		return
-	}
-	if _unlikely_(depth == 0 && !ctx.memo_recording && ctx.inferences.len <= 16
-		&& ctx.memo_walk_seq < 254 && (td.object_flags & of_single_signature_type) == 0
-		&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0) {
-		if c.infer_types_memo_root(mut ctx, source, target, contravariant) {
+	if !(depth == 0 && ctx.memo_recording) {
+		tv := c.store.get_tp_var_bits(target)
+		if (tv & 12) == 4 {
 			return
+		}
+		if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
+			return
+		}
+		if _unlikely_(depth == 0 && ctx.inferences.len <= 16
+			&& ctx.memo_walk_seq < 254 && (td.object_flags & of_single_signature_type) == 0
+			&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0) {
+			if c.infer_types_memo_root(mut ctx, source, target, contravariant) {
+				return
+			}
 		}
 	}
 	ctx.memo_steps++
@@ -2329,7 +2348,7 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	c.infer_types_slow(mut ctx, source, target, sd, td, contravariant, depth)
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, vkey u64, contravariant bool, write_tag u8) bool {
 	if contravariant {
 		if ctx.visited_neg.count() > 0 {
@@ -4860,8 +4879,12 @@ fn (mut c Checker) infer_ret_ctx_with_defaults(mut ret_ctx InferenceContext, ctx
 					ptr_view(unsafe { &p_vals[0] }, p_n))
 				inst_ret := c.instantiate_type(raw_sig_ret, p_m)
 				if inst_ret != mem.nil_type_id && inst_ret != raw_sig_ret {
-					ret_ctx.visited_pos.clear()
-					ret_ctx.visited_neg.clear()
+					if ret_ctx.visited_pos.count() > 0 {
+						ret_ctx.visited_pos.clear()
+					}
+					if ret_ctx.visited_neg.count() > 0 {
+						ret_ctx.visited_neg.clear()
+					}
 					c.infer_types(mut ret_ctx, ctx_ret, inst_ret, false, 0)
 					mut unlocked_new := false
 					for idx in 0 .. type_params.len {
