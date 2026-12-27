@@ -13,26 +13,25 @@ const this_flow_atom = mem.AtomId(0xffff_fffe)
 
 struct FlowAnalysisState {
 mut:
-	visited_idx        int
-	depth              int
-	target             mem.NodeId
-	target_sym         GlobalSymbolId
-	decl_container     mem.NodeId
-	entry_flow         mem.FlowId
-	initial_type       mem.TypeId
-	declared_type      mem.TypeId
-	is_prop_chain      bool
-	is_destructured    bool
-	can_node_bloom     bool
-	can_bloom_skip     bool
-	can_memo           bool
-	active_labels      int
-	active_loop_labels int
-	shared_bloom       u64
-	bloom_bit          u64
-	prop_len           int
-	prop_atoms         [8]mem.AtomId
-	extra_atoms        []mem.AtomId
+	visited_idx     int
+	depth           int
+	target          mem.NodeId
+	target_sym      GlobalSymbolId
+	decl_container  mem.NodeId
+	entry_flow      mem.FlowId
+	initial_type    mem.TypeId
+	declared_type   mem.TypeId
+	is_prop_chain   bool
+	is_destructured bool
+	can_node_bloom  bool
+	can_bloom_skip  bool
+	can_memo        bool
+	active_labels   int
+	shared_bloom    u64
+	bloom_bit       u64
+	prop_len        int
+	prop_atoms      [8]mem.AtomId
+	extra_atoms     []mem.AtomId
 }
 
 @[inline]
@@ -67,17 +66,14 @@ fn (s &FlowAnalysisState) prop_at(i int) mem.AtomId {
 }
 
 @[noinline]
-fn (mut c Checker) cache_flow_ref(rkey u64, declared_type mem.TypeId, initial_type mem.TypeId, flow_cont mem.NodeId, result_type mem.TypeId, checked_2454 bool) {
+fn (mut c Checker) cache_flow_ref(rkey u64, declared_type mem.TypeId, result_type mem.TypeId) {
 	if !c.flow_ref_init {
 		c.flow_ref_init = true
 		c.flow_ref_cache = mem.new_flat_map_u64[FlowRefCacheEntry](256)
 	}
 	c.flow_ref_cache.set(rkey, FlowRefCacheEntry{
 		declared_type: declared_type
-		initial_type:  initial_type
 		result_type:   result_type
-		flow_cont:     flow_cont
-		checked_2454:  checked_2454
 	})
 }
 
@@ -173,20 +169,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	rkey := node_key(c.sf.file_id, reference)
 	if c.flow_ref_cache.count() > 0 {
 		if cached := c.flow_ref_cache.get(rkey) {
-			if cached.declared_type == declared_type && cached.initial_type == initial_type
-				&& cached.flow_cont == flow_container {
-				if _unlikely_(!cached.checked_2454 && !c.suppress_errors && c.flow_depth == 0
-					&& c.strict_null_checks() && !c.sf.is_declaration_file
-					&& c.sf.kind(reference) == .identifier) {
-					tsym := c.get_resolved_symbol(reference)
-					if tsym != nil_global_symbol_id
-						&& (c.env.get_symbol_compact(tsym).flags & binder.sym_needs_def_assign) != 0 {
-						flow_hit := c.bf.flow_of(reference)
-						c.check_ts2454_at_flow(flow_hit, tsym, reference, declared_type)
-						c.cache_flow_ref(rkey, declared_type, initial_type, flow_container,
-							cached.result_type, true)
-					}
-				}
+			if cached.declared_type == declared_type {
 				return cached.result_type
 			}
 		}
@@ -220,7 +203,6 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		}
 	}
 	if c.flow_depth > 0 && c.active_flow_refs.contains(rkey) {
-		c.flow_unfinished_reads++
 		return declared_type
 	}
 	mut state := unsafe { &c.flow_state_pool[c.flow_depth] }
@@ -237,7 +219,6 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.can_bloom_skip = false
 	state.can_memo = false
 	state.active_labels = 0
-	state.active_loop_labels = 0
 	state.shared_bloom = 0
 	state.bloom_bit = 0
 	if state.extra_atoms.len > 0 {
@@ -268,8 +249,8 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		hit := c.lookup_flow_state_memo(raw_hash, flow, target_sym, declared_type,
 			state.initial_type, state.prop_len, state.prop_atoms[0], a1_k)
 		if hit != mem.nil_type_id {
+			c.cache_flow_ref(rkey, declared_type, hit)
 			c.maybe_check_ts2454(true, flow, target_sym, reference, declared_type)
-			c.cache_flow_ref(rkey, declared_type, initial_type, flow_container, hit, !c.suppress_errors)
 			return hit
 		}
 	}
@@ -311,8 +292,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				reference, flow_container, target_sym, sym_meta.container, state.bloom_bit,
 				state.is_prop_chain)
 			if reassigned_stop {
-				c.cache_flow_ref(rkey, declared_type, initial_type, flow_container,
-					state.initial_type, !c.suppress_errors)
+				c.cache_flow_ref(rkey, declared_type, state.initial_type)
 				return state.initial_type
 			}
 			eff_flow = new_eff
@@ -320,9 +300,8 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			if state.can_bloom_skip && state.initial_type == declared_type
 				&& int(eff_flow) < c.flow_reach_bloom.len && c.flow_reach_opaque[eff_flow] == 0
 				&& (c.flow_reach_bloom[eff_flow] & state.bloom_bit) == 0 {
+				c.cache_flow_ref(rkey, declared_type, declared_type)
 				c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
-				c.cache_flow_ref(rkey, declared_type, initial_type, flow_container,
-					declared_type, !c.suppress_errors)
 				return declared_type
 			}
 		}
@@ -335,9 +314,8 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			hit := c.lookup_flow_state_memo(fs_hash, eff_flow, target_sym, declared_type,
 				state.initial_type, state.prop_len, state.prop_atoms[0], a1_k)
 			if hit != mem.nil_type_id {
+				c.cache_flow_ref(rkey, declared_type, hit)
 				c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
-				c.cache_flow_ref(rkey, declared_type, initial_type, flow_container, hit,
-					!c.suppress_errors)
 				return hit
 			}
 		}
@@ -350,21 +328,20 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		}
 	}
 	state.entry_flow = eff_flow
-	state.can_memo = can_state_cache && !c.suppress_errors && c.infer_depth == 0
-		&& c.instantiation_depth == 0 && c.def_cycle_seq == 0 && c.resolving_members.count() == 0
-		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+	state.can_memo = can_state_cache && c.flow_depth == 0 && !c.suppress_errors
+		&& c.infer_depth == 0 && c.instantiation_depth == 0 && c.def_cycle_seq == 0
+		&& c.resolving_members.count() == 0 && c.active_flow_assigns.count() == 0
+		&& c.active_flow_calls.count() == 0
 	if c.flow_visited_pool[state.visited_idx].count() > 0 {
 		c.flow_visited_pool[state.visited_idx].clear()
 	}
-	unfin_before := c.flow_unfinished_reads
 	c.active_flow_refs.set(rkey, 1)
 	c.flow_depth++
 	res := c.get_type_at_flow_node(eff_flow, mut state)
 	c.flow_depth--
 	c.active_flow_refs.delete(rkey)
 	eff_res := if res == mem.nil_type_id { declared_type } else { res }
-	is_pure_walk := c.flow_unfinished_reads == unfin_before
-	if state.can_memo && is_pure_walk && c.flow_state_entries.len < 4096 {
+	if can_state_cache && c.flow_state_entries.len < 4096 {
 		c.store_flow_state_entry(eff_flow, fs_hash, target_sym, declared_type, state.initial_type,
 			state.prop_len, state.prop_atoms[0], a1_k, eff_res)
 		if flow_container == mem.nil_node_id && eff_flow != flow
@@ -377,12 +354,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				state.prop_len, state.prop_atoms[0], a1_k, eff_res)
 		}
 	}
+	c.cache_flow_ref(rkey, declared_type, eff_res)
 	// Check definite assignment (TS2454) for uninitialized non-optional variables
 	c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
-	if is_pure_walk {
-		c.cache_flow_ref(rkey, declared_type, initial_type, flow_container, eff_res,
-			!c.suppress_errors)
-	}
 	return eff_res
 }
 
@@ -1717,9 +1691,9 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		return c.resolve_flow_start_closure(flow_id, fn_data.node, mut state)
 	}
 	if (fn_flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) == 0 {
-		can_sub_memo := state.can_memo && flow_id != state.entry_flow
+		can_sub_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
 			&& (fn_flags & (binder.flow_condition | binder.flow_switch_clause)) != 0
-			&& state.active_loop_labels == 0
+			&& state.active_labels == 0
 			&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
 		mut sub_hash := u64(0)
 		if can_sub_memo {
@@ -1729,12 +1703,10 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 				return memo_hit
 			}
 		}
-		sub_unfin := c.flow_unfinished_reads
 		state.depth++
 		res_lin := c.get_type_at_flow_node_worker(flow_id, mut state)
 		state.depth--
-		if can_sub_memo && c.flow_unfinished_reads == sub_unfin
-			&& c.flow_state_entries.len < 4096 {
+		if can_sub_memo && c.flow_state_entries.len < 4096 {
 			c.save_flow_state_memo(flow_id, sub_hash, &state, res_lin)
 		}
 		return res_lin
@@ -1744,8 +1716,8 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		&& c.bf.flows.antecedent_len(flow_id) == 0 {
 		return state.declared_type
 	}
-	can_lbl_memo := state.can_memo && flow_id != state.entry_flow
-		&& state.active_loop_labels == 0 && (fn_flags & binder.flow_loop_label) == 0
+	can_lbl_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
+		&& state.active_labels == 0 && (fn_flags & binder.flow_loop_label) == 0
 		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
 	mut lbl_hash := u64(0)
 	if can_lbl_memo {
@@ -1770,7 +1742,6 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	}
 	// Break cycles at labels with never_type (lattice bottom) so back-edges do not widen
 	// narrowed references back to declared_type.
-	lbl_unfin := c.flow_unfinished_reads
 	state.shared_bloom |= sbit
 	fvp.set(u64(flow_id), c.store.never_type)
 	state.active_labels++
@@ -1779,7 +1750,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	state.depth--
 	state.active_labels--
 	fvp.set(u64(flow_id), res)
-	if can_lbl_memo && c.flow_unfinished_reads == lbl_unfin && c.flow_state_entries.len < 4096 {
+	if can_lbl_memo && c.flow_state_entries.len < 4096 {
 		c.save_flow_state_memo(flow_id, lbl_hash, &state, res)
 	}
 	if hops > 2 && flow_id_in != flow_id
@@ -1864,7 +1835,7 @@ fn (mut c Checker) try_flow_state_memo(flow_id mem.FlowId, state &FlowAnalysisSt
 
 @[noinline]
 fn (mut c Checker) save_flow_state_memo(flow_id mem.FlowId, h u64, state &FlowAnalysisState, res mem.TypeId) {
-	if state.can_memo && state.active_loop_labels == 0 && c.active_flow_assigns.count() == 0
+	if c.flow_depth == 1 && state.active_labels == 0 && c.active_flow_assigns.count() == 0
 		&& c.active_flow_calls.count() == 0 && c.flow_state_entries.len < 4096 {
 		a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
 		c.store_flow_state_entry(flow_id, h, state.target_sym, state.declared_type,
@@ -1913,7 +1884,6 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	state.shared_bloom |= u64(1) << (u32(flow_id) & 63)
 	fvp.set(u64(flow_id), c.store.never_type)
 	state.active_labels++
-	state.active_loop_labels++
 	state.depth++
 	entry_ty := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
 	fvp.set(u64(flow_id), entry_ty)
@@ -1948,7 +1918,6 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 		}
 	}
 	state.depth--
-	state.active_loop_labels--
 	state.active_labels--
 	res := if first_ty == mem.nil_type_id {
 		c.store.never_type
@@ -6365,31 +6334,21 @@ fn (c &Checker) classify_assignment_context(assign_node mem.NodeId, decl_contain
 	return bits
 }
 
-@[noinline]
-fn (mut c Checker) init_decl_cont_cache() {
-	c.decl_cont_cache = mem.alloc_noscan_array[DeclContCacheEntry](256)
-}
-
 @[inline]
 fn (mut c Checker) get_sym_flow_meta(sym_id GlobalSymbolId) DeclContCacheEntry {
 	if sym_id == nil_global_symbol_id {
 		return DeclContCacheEntry{}
 	}
 	cidx := ((u32(sym_id) * u32(0x9e37_79b1)) >> 24) & 255
-	if !isnil(c.decl_cont_cache) {
-		slot := unsafe { &c.decl_cont_cache[cidx] }
-		if slot.sym == sym_id && slot.file_idx == c.file_idx && slot.meta_valid {
-			return *slot
-		}
+	slot := unsafe { &c.decl_cont_cache[cidx] }
+	if slot.sym == sym_id && slot.file_idx == c.file_idx && slot.meta_valid {
+		return *slot
 	}
 	return c.get_sym_flow_meta_slow(sym_id, cidx)
 }
 
 @[direct_array_access; noinline]
 fn (mut c Checker) get_sym_flow_meta_slow(sym_id GlobalSymbolId, cidx u32) DeclContCacheEntry {
-	if isnil(c.decl_cont_cache) {
-		c.init_decl_cont_cache()
-	}
 	slot := unsafe { &c.decl_cont_cache[cidx] }
 	mut res_container := mem.nil_node_id
 	mut has_container := slot.sym == sym_id && slot.file_idx == c.file_idx
@@ -6473,9 +6432,6 @@ fn (mut c Checker) symbol_decl_container(sym_id GlobalSymbolId) mem.NodeId {
 		return mem.nil_node_id
 	}
 	cidx := ((u32(sym_id) * u32(0x9e37_79b1)) >> 24) & 255
-	if isnil(c.decl_cont_cache) {
-		c.init_decl_cont_cache()
-	}
 	slot := unsafe { &c.decl_cont_cache[cidx] }
 	if slot.sym == sym_id && slot.file_idx == c.file_idx {
 		return slot.container
