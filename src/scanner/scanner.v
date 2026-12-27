@@ -833,7 +833,6 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 	if _unlikely_(s.state.token_value.len != 0) {
 		s.state.token_value = ''
 	}
-	s.state.token_atom = mem.empty_atom_id
 
 	if s.skip_trivia && s.state.pos < s.end {
 		b_fast := s.buf[s.state.pos]
@@ -854,6 +853,7 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 
 	s.state.token_start = s.state.pos
 	if _unlikely_(s.state.pos >= s.end) {
+		s.state.token_atom = mem.empty_atom_id
 		s.state.token = .end_of_file
 		return .end_of_file
 	}
@@ -865,12 +865,14 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 		if f >= 18 {
 			s.state.pos++
 			tok := unsafe { ast.SyntaxKind(u16(f)) }
+			s.state.token_atom = mem.empty_atom_id
 			s.state.token = tok
 			return tok
 		}
 		if f == first_name {
 			return s.scan_ascii_identifier()
 		}
+		s.state.token_atom = mem.empty_atom_id
 		if f == first_dot {
 			if s.state.pos + 1 < s.end {
 				n1 := s.buf[s.state.pos + 1]
@@ -887,6 +889,8 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 			s.state.token = .dot_token
 			return .dot_token
 		}
+	} else {
+		s.state.token_atom = mem.empty_atom_id
 	}
 	return s.scan_other()
 }

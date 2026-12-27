@@ -559,8 +559,8 @@ pub fn (mut p FlowPool) freeze() {
 	if !p.unmanaged {
 		return
 	}
-	shrink_unmanaged_array(mut p.nodes)
-	shrink_unmanaged_array(mut p.list_buf)
+	shrink_unmanaged_array_slack(mut p.nodes, 512)
+	shrink_unmanaged_array_slack(mut p.list_buf, 512)
 }
 
 pub fn (mut p FlowPool) free_unmanaged() {

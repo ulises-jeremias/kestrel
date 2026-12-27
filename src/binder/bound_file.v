@@ -858,7 +858,7 @@ pub fn (mut b BoundFile) freeze() {
 	b.symbols.freeze()
 	b.symbol_tables.freeze()
 	if b.unmanaged_decl_arena {
-		shrink_unmanaged_array(mut b.decl_arena)
+		shrink_unmanaged_array_slack(mut b.decl_arena, 512)
 	}
 	if b.use_unmanaged_maps {
 		b.u_sym.shrink_to_fit_readonly()
