@@ -121,6 +121,7 @@ pub mut:
 	explain_files                   bool = true
 	drop_slabs_on_no_check          bool
 	release_non_pretty_no_emit_text bool
+	release_no_emit_text_for_cli    bool
 }
 
 // default_lib_cache_dir returns the default XDG or `~/.cache/kestrel/libs` snapshot directory.
@@ -731,45 +732,46 @@ pub:
 	lib_dir     string
 	options     tsmod.CompilerOptions
 pub mut:
-	fsys                    fs.VFS
-	dir_cache               &ShardedDirCache = unsafe { nil }
-	owns_dir_cache          bool
-	is_os_fs                bool
-	atoms                   &mem.AtomTable        = unsafe { nil }
-	owns_atoms              bool                  = true
-	file_cache              &ProgramFileCache     = unsafe { nil }
-	resolver                &tsmod.ModuleResolver = unsafe { nil }
-	lib_cache               &LibSnapshotStore     = unsafe { nil }
-	cancel                  &mem.CancelToken      = unsafe { nil }
-	files                   []&ast.SourceFileData
-	bound_files             []&binder.BoundFile
-	file_by_path            map[string]int // canonical path -> index in files
-	resolved_imports        map[u64]mem.FileId
-	file_origins            []FileOrigin
-	trace_lines             []string
-	config_diagnostics      []diag.Diagnostic
-	project_references      []tsmod.ProjectReference
-	program_diagnostics     []diag.Diagnostic
-	semantic_diagnostics    []diag.Diagnostic
-	emit_diagnostics        []diag.Diagnostic
-	all_diagnostics         []diag.Diagnostic
-	emitted_files           []emit.EmittedFile
-	stats                   ProgramStatistics
-	common_source_dir       string
-	default_lib_files       map[u32]bool
-	root_file_ids           map[u32]bool
-	file_implied_formats    map[u32]tsmod.ResolutionMode
-	file_deps               map[u32][]u32
-	has_option_errors       bool
-	emit_skipped            bool = true
-	outputs_emitted         bool
-	cancelled               bool
-	ignore_incremental_skip bool
-	cached_no_check_allocs  u64
-	file_hashes             map[string]string
-	dts_signatures          map[u32]string
-	leaf_release_allowed    []bool
-	elided_side_effect_locs []u64
+	fsys                     fs.VFS
+	dir_cache                &ShardedDirCache = unsafe { nil }
+	owns_dir_cache           bool
+	is_os_fs                 bool
+	atoms                    &mem.AtomTable        = unsafe { nil }
+	owns_atoms               bool                  = true
+	file_cache               &ProgramFileCache     = unsafe { nil }
+	resolver                 &tsmod.ModuleResolver = unsafe { nil }
+	lib_cache                &LibSnapshotStore     = unsafe { nil }
+	cancel                   &mem.CancelToken      = unsafe { nil }
+	files                    []&ast.SourceFileData
+	bound_files              []&binder.BoundFile
+	file_by_path             map[string]int // canonical path -> index in files
+	resolved_imports         map[u64]mem.FileId
+	file_origins             []FileOrigin
+	trace_lines              []string
+	config_diagnostics       []diag.Diagnostic
+	project_references       []tsmod.ProjectReference
+	program_diagnostics      []diag.Diagnostic
+	semantic_diagnostics     []diag.Diagnostic
+	emit_diagnostics         []diag.Diagnostic
+	all_diagnostics          []diag.Diagnostic
+	emitted_files            []emit.EmittedFile
+	stats                    ProgramStatistics
+	common_source_dir        string
+	default_lib_files        map[u32]bool
+	root_file_ids            map[u32]bool
+	file_implied_formats     map[u32]tsmod.ResolutionMode
+	file_deps                map[u32][]u32
+	has_option_errors        bool
+	emit_skipped             bool = true
+	outputs_emitted          bool
+	cancelled                bool
+	ignore_incremental_skip  bool
+	cached_no_check_allocs   u64
+	file_hashes              map[string]string
+	dts_signatures           map[u32]string
+	leaf_release_allowed     []bool
+	elided_side_effect_locs  []u64
+	release_cli_no_emit_text bool
 }
 
 @[inline]
@@ -1600,30 +1602,32 @@ pub fn create_program(opts ProgramOptions) &Program {
 
 	is_os_fs := (dir_cache != unsafe { nil } && dir_cache.is_os_fs) || eff_fs is fs.OsFS
 	mut prog := &Program{
-		current_dir:             cur_dir
-		lib_dir:                 lib_dir
-		options:                 opts.options.clone()
-		fsys:                    eff_fs
-		dir_cache:               dir_cache
-		owns_dir_cache:          owns_dir_cache
-		is_os_fs:                is_os_fs
-		atoms:                   atoms
-		owns_atoms:              owns_atoms
-		file_cache:              unsafe { opts.file_cache }
-		resolver:                resolver
-		lib_cache:               eff_lib_cache
-		cancel:                  unsafe { opts.cancel }
-		config_diagnostics:      if opts.config_diagnostics.len > 0 {
+		current_dir:              cur_dir
+		lib_dir:                  lib_dir
+		options:                  opts.options.clone()
+		fsys:                     eff_fs
+		dir_cache:                dir_cache
+		owns_dir_cache:           owns_dir_cache
+		is_os_fs:                 is_os_fs
+		release_cli_no_emit_text: opts.release_no_emit_text_for_cli && is_os_fs
+			&& !opts.options.is_incremental() && isnil(opts.file_cache)
+		atoms:                    atoms
+		owns_atoms:               owns_atoms
+		file_cache:               unsafe { opts.file_cache }
+		resolver:                 resolver
+		lib_cache:                eff_lib_cache
+		cancel:                   unsafe { opts.cancel }
+		config_diagnostics:       if opts.config_diagnostics.len > 0 {
 			opts.config_diagnostics.clone()
 		} else {
 			[]diag.Diagnostic{}
 		}
-		project_references:      if opts.project_references.len > 0 {
+		project_references:       if opts.project_references.len > 0 {
 			opts.project_references.clone()
 		} else {
 			[]tsmod.ProjectReference{}
 		}
-		ignore_incremental_skip: opts.ignore_incremental_skip
+		ignore_incremental_skip:  opts.ignore_incremental_skip
 	}
 	prog.stats.config_time_ns = opts.config_time_ns
 	prog.stats.build_info_read_time_ns = opts.build_info_read_time_ns
@@ -1693,8 +1697,10 @@ pub fn create_program(opts ProgramOptions) &Program {
 	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
 		&& prog.options.no_check.is_true()
 		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
-	release_ts_text := opts.release_non_pretty_no_emit_text && !is_inc && isnil(opts.file_cache)
-		&& prog.options.no_emit.is_true() && !prog.options.pretty.is_true()
+	allow_pretty_release := opts.release_no_emit_text_for_cli && is_os_fs
+	release_ts_text := (opts.release_non_pretty_no_emit_text || allow_pretty_release) && !is_inc
+		&& isnil(opts.file_cache) && prog.options.no_emit.is_true()
+		&& (!prog.options.pretty.is_true() || allow_pretty_release)
 	if workers <= 1 || initial_queue.len == 0 {
 		run_single_threaded_bfs_cold(&opts, mut prog, eff_fs, atoms, target_int, eff_lib_cache, mut
 			res_mode_cache, lib_dir, case_sensitive, allow_js, is_inc, explain, is_os_fs,
@@ -3886,7 +3892,8 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 		}
 	}
 	if drop_no_check {
-		drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true(), borrowed_text)
+		drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true() || release_ts_text,
+			borrowed_text)
 	} else if !compute_hash && !has_file_cache && opts.no_emit.is_true() {
 		can_free_buf := is_os_fs && !used_fallback && !borrowed_text
 		if opts.no_check.is_true() {
@@ -3907,7 +3914,10 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 				&& res.missing_refs.len == 0 {
 				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
 			}
-		} else if release_ts_text && !is_lib && !opts.pretty.is_true()
+		} else if release_ts_text && !is_lib
+			&& !(opts.pretty.is_true() && (sf_ptr.parse_diagnostics.len > 0
+				|| sf_ptr.js_diagnostics.len > 0 || sf_ptr.jsdoc_diagnostics.len > 0
+				|| bf_ptr.bind_diagnostics.len > 0 || res.missing_refs.len > 0))
 			&& sf_ptr.comment_directives.len == 0 && !bf_ptr.has_global_aug
 			&& bf_ptr.module_augmentations.len == 0 && bf_ptr.ambient_modules.len == 0
 			&& sf_ptr.module_augmentations.len == 0 && sf_ptr.ambient_module_names.len == 0
@@ -4898,8 +4908,9 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 				}
 			}
 		}
-		if no_emit_only && !p.options.pretty.is_true() && p.is_os_fs {
-			p.release_non_pretty_source_texts(false)
+		if no_emit_only && p.is_os_fs
+			&& (!p.options.pretty.is_true() || p.release_cli_no_emit_text) {
+			p.release_non_pretty_source_texts_ex(false, p.release_cli_no_emit_text)
 		}
 		if p.files.len >= 8000 && isnil(p.file_cache) {
 			purge_allocator_pages()
@@ -4911,7 +4922,8 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if no_emit_only {
 			pool_opts.leaf_release_allowed = p.leaf_release_allowed
 			pool_opts.release_flows_after_check = true
-			pool_opts.clear_leaf_text = p.is_os_fs && !p.options.pretty.is_true()
+			pool_opts.clear_leaf_text = p.is_os_fs
+				&& (!p.options.pretty.is_true() || p.release_cli_no_emit_text)
 		}
 		t_chk0 := time.sys_mono_now()
 		check_res = checker.check_program_with_env(env, pool_opts)
@@ -5761,9 +5773,15 @@ pub fn (p &Program) get_source_file(file_name string) ?&ast.SourceFileData {
 // release_non_pretty_source_texts frees sf.text (preserving line_map and text_len_cached)
 // across all source files eligible for text release under non-pretty --noEmit mode.
 pub fn (mut p Program) release_non_pretty_source_texts(include_comment_directives bool) {
-	if !isnil(p.file_cache) || !p.options.no_emit.is_true() || p.options.pretty.is_true() {
+	p.release_non_pretty_source_texts_ex(include_comment_directives, false)
+}
+
+fn (mut p Program) release_non_pretty_source_texts_ex(include_comment_directives bool, allow_pretty bool) {
+	if !isnil(p.file_cache) || !p.options.no_emit.is_true()
+		|| (p.options.pretty.is_true() && !allow_pretty) {
 		return
 	}
+	pretty_mode := p.options.pretty.is_true()
 	for i, mut sf in p.files {
 		if sf.text.len == 0 {
 			continue
@@ -5775,6 +5793,11 @@ pub fn (mut p Program) release_non_pretty_source_texts(include_comment_directive
 			p.bound_files[i]
 		} else {
 			unsafe { &binder.BoundFile(nil) }
+		}
+		if pretty_mode && (sf.parse_diagnostics.len > 0 || sf.js_diagnostics.len > 0
+			|| sf.jsdoc_diagnostics.len > 0
+			|| (!isnil(bf) && bf.bind_diagnostics.len > 0)) {
+			continue
 		}
 		release_text_safely(mut sf, mut bf, false, p.is_os_fs)
 	}
