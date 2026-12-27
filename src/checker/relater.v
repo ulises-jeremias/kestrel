@@ -40,8 +40,13 @@ pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
 	if !rc.shared || pow2_slots <= 0 {
 		return
 	}
-	rc.l1_slots = mem.alloc_noscan_array[RelL1Slot](pow2_slots)
-	rc.l1_mask = u64(pow2_slots - 1)
+	eff_slots := if pow2_slots >= 2048 && pow2_slots <= 8192 {
+		pow2_slots << 1
+	} else {
+		pow2_slots
+	}
+	rc.l1_slots = mem.alloc_noscan_array[RelL1Slot](eff_slots)
+	rc.l1_mask = u64(eff_slots - 1)
 }
 
 pub fn (mut rc RelationCache) free_l1() {
@@ -456,9 +461,12 @@ fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool,
 			msd := c.store.types.get_unchecked(u32(ms))
 			mtd := c.store.types.get_unchecked(u32(mt))
 			if (msd.flags & tf_cacheable_rel) != 0 && (mtd.flags & tf_cacheable_rel) != 0 {
-				promote := (i - maybe_start) <= 4
-					&& ((msd.flags | mtd.flags) & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-					&& ((msd.object_flags | mtd.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal)) == 0
+				promote := (i - maybe_start) <= 3
+					&& (msd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
+					&& (mtd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
+					&& ((msd.object_flags | mtd.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes)) == 0
+					&& ((i - maybe_start) >= 1
+						|| ((msd.object_flags | mtd.object_flags) & of_anonymous) == 0)
 				if promote {
 					c.relations[cache_idx].set(ms, mt, .true_)
 				} else {
@@ -1150,9 +1158,12 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			if not_resolving {
 				if _likely_(state.maybe_set.count() == 0 && state.maybe_keys.len == maybe_start + 1) {
 					if (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
-						promote_shared := state.depth <= 4
-							&& ((sd.flags | td.flags) & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-							&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal)) == 0
+						promote_shared := state.depth <= 3
+							&& (sd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
+							&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
+							&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes)) == 0
+							&& (state.depth >= 1
+								|| ((sd.object_flags | td.object_flags) & of_anonymous) == 0)
 						if promote_shared {
 							c.relations[cache_idx].set(source, target, .true_)
 						} else {
@@ -5137,7 +5148,7 @@ fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem
 
 @[noinline]
 fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, ssig SignatureData, target_id mem.SignatureId, tsig SignatureData, s_tp []mem.TypeId) mem.SignatureId {
-	mut s_ctx := c.acquire_inference_context(s_tp)
+	mut s_ctx, s_pooled := c.acquire_inference_context_ptr(s_tp)
 	np := if ssig.params_len < tsig.params_len {
 		ssig.params_len
 	} else {
@@ -5183,7 +5194,7 @@ fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, s
 		} else {
 			c.store.create_type_mapper(s_tp, inf_v)
 		}
-		c.release_inference_context(mut s_ctx)
+		c.release_inference_context_ptr(mut s_ctx, s_pooled)
 	} else {
 		mut inferred := c.get_inferred_types(mut s_ctx)
 		mut adj := false
@@ -5202,7 +5213,7 @@ fn (mut c Checker) instantiate_signature_for_target(source_id mem.SignatureId, s
 		} else {
 			c.store.create_type_mapper(s_tp, inferred)
 		}
-		c.release_inference_context(mut s_ctx)
+		c.release_inference_context_ptr(mut s_ctx, s_pooled)
 		unsafe {
 			inferred.free()
 		}

@@ -8940,7 +8940,8 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	}
 	d_head := c.store.get(ty)
 	f := d_head.flags
-	if d_head.kind == .type_reference && d_head.type0 != mem.nil_type_id {
+	if d_head.kind == .type_reference && d_head.type0 != mem.nil_type_id
+		&& (c.store.types.get_unchecked(u32(d_head.type0)).object_flags & of_alias_target) != 0 {
 		done_alias, alias_res := c.get_property_deferred_alias_tr_slow(ty, d_head, atom,
 			this_target, depth)
 		if done_alias {
@@ -8989,7 +8990,8 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 		&& !c.is_fn_prop_atom(atom) {
 		return c.get_property_of_intersection_ex(ty, d_head, atom, this_target, depth)
 	}
-	if c.is_global_this_type(ty) {
+	if (ty == c.global_this_type || d_head.symbol != nil_global_symbol_id)
+		&& c.is_global_this_type(ty) {
 		return c.get_property_nonprim_or_global_this_slow(ty, f, atom, depth)
 	}
 	if d_head.kind == .type_reference && c.is_array_type(ty) {
@@ -10353,6 +10355,10 @@ fn (mut c Checker) instantiate_this_in_prop(recv_ty mem.TypeId, prop PropertyInf
 
 @[noinline]
 fn (mut c Checker) instantiate_this_in_prop_to(src_ty mem.TypeId, target_ty mem.TypeId, prop PropertyInfo) PropertyInfo {
+	if (c.store.get_tp_var_bits(prop.prop_type) & 3) == 1
+		&& c.store.prop_write_type(prop) == prop.prop_type {
+		return prop
+	}
 	if (c.store.flags(src_ty) & tf_intersection) != 0 {
 		id := c.store.get(src_ty)
 		mut cur := prop
@@ -10379,6 +10385,10 @@ fn (mut c Checker) instantiate_this_in_prop_to(src_ty mem.TypeId, target_ty mem.
 		c.store.get(src_ty).type0
 	} else {
 		src_ty
+	}
+	if src_decl == mem.nil_type_id
+		|| (c.store.get(src_decl).object_flags & of_class_or_interface) == 0 {
+		return prop
 	}
 	if this_tp := c.get_this_type_if_present(src_decl) {
 		if target_ty != this_tp {
