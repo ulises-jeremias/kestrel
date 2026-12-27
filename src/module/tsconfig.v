@@ -2818,14 +2818,7 @@ fn collect_literal_root_files(validated_files_spec []string, base_path string, c
 }
 
 @[noinline]
-fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &CompilerOptions, host fs.VFS, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut json_map map[string]string, mut json_order []string) ([]string, bool) {
-	allow_js := opts.get_allow_js()
-	groups := if allow_js { ts_js_ext_groups } else { ts_ext_groups }
-	all_exts := get_flat_supported_extensions(allow_js, opts.get_resolve_json_module())
-	matched := read_directory(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
-		specs.validated_include_specs, unlimited_depth)
-	mut wildcard_files := []string{cap: matched.len}
-	mut had_tombstone := false
+fn build_wildcard_json_matcher(specs &ConfigFileSpecs, base_path string, case_sensitive bool) ?SpecMatcher {
 	mut has_json_inc := false
 	for inc in specs.validated_include_specs {
 		if inc.ends_with(fs.ext_json) {
@@ -2833,57 +2826,46 @@ fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &C
 			break
 		}
 	}
-	mut json_matcher := ?SpecMatcher(none)
-	if has_json_inc {
-		mut json_includes := []string{cap: specs.validated_include_specs.len}
-		for inc in specs.validated_include_specs {
-			if inc.ends_with(fs.ext_json) {
-				json_includes << inc
-			}
-		}
-		json_matcher = new_spec_matcher(json_includes, base_path, .files, case_sensitive)
+	if !has_json_inc {
+		return none
 	}
-
-	mut seen_stems := map[string]u64{}
-	has_literals := literal_map.len > 0
-	for file in matched {
-		ext_group, ext_len := classify_ts_js_ext(file)
-		if !has_literals && ext_group >= 0 {
-			stem_src := if case_sensitive {
-				file[..file.len - ext_len]
-			} else {
-				fs.get_canonical_file_name(file, case_sensitive)[..file.len - ext_len]
-			}
-			gbit := u64(1) << u64(ext_group)
-			prev := seen_stems[stem_src]
-			if prev == 0 {
-				seen_stems[stem_src] = (u64(wildcard_files.len + 1) << 8) | gbit
-				wildcard_files << file
-				continue
-			}
-			if (prev & 0x40) == 0 {
-				old_idx := int(prev >> 8) - 1
-				old_file := wildcard_files[old_idx]
-				old_key := fs.get_canonical_file_name(old_file, case_sensitive)
-				wildcard_map[old_key] = old_file
-				wildcard_idx[old_key] = old_idx
-				seen_stems[stem_src] = prev | 0x40
-			}
-			key := fs.get_canonical_file_name(file, case_sensitive)
-			if has_file_with_higher_priority_extension(file, groups, literal_map,
-				&wildcard_map, case_sensitive) {
-				continue
-			}
-			remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx,
-				mut wildcard_files, mut &had_tombstone, groups, case_sensitive)
-			if key !in wildcard_map {
-				wildcard_map[key] = file
-				wildcard_idx[key] = wildcard_files.len
-				wildcard_files << file
-				seen_stems[stem_src] |= gbit
-			}
-			continue
+	mut json_includes := []string{cap: specs.validated_include_specs.len}
+	for inc in specs.validated_include_specs {
+		if inc.ends_with(fs.ext_json) {
+			json_includes << inc
 		}
+	}
+	return new_spec_matcher(json_includes, base_path, .files, case_sensitive)
+}
+
+@[noinline]
+fn resolve_wildcard_stem_collision(file string, stem_src string, prev u64, groups [][]string, case_sensitive bool, literal_map &map[string]string, mut seen_stems map[string]u64, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut wildcard_files []string, mut had_tombstone &bool, gbit u64) {
+	if (prev & 0x40) == 0 {
+		old_idx := int(prev >> 8) - 1
+		old_file := wildcard_files[old_idx]
+		old_key := fs.get_canonical_file_name(old_file, case_sensitive)
+		wildcard_map[old_key] = old_file
+		wildcard_idx[old_key] = old_idx
+		seen_stems[stem_src] = prev | 0x40
+	}
+	key := fs.get_canonical_file_name(file, case_sensitive)
+	if has_file_with_higher_priority_extension(file, groups, literal_map, &wildcard_map,
+		case_sensitive) {
+		return
+	}
+	remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx, mut
+		wildcard_files, mut had_tombstone, groups, case_sensitive)
+	if key !in wildcard_map {
+		wildcard_map[key] = file
+		wildcard_idx[key] = wildcard_files.len
+		wildcard_files << file
+		seen_stems[stem_src] |= gbit
+	}
+}
+
+@[noinline]
+fn collect_wildcard_with_literals(matched []string, json_matcher ?SpecMatcher, groups [][]string, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut wildcard_files []string, mut had_tombstone &bool, mut json_map map[string]string, mut json_order []string) {
+	for file in matched {
 		key := fs.get_canonical_file_name(file, case_sensitive)
 		if fs.file_extension_is(file, fs.ext_json) {
 			if jm := json_matcher {
@@ -2894,16 +2876,67 @@ fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &C
 			}
 			continue
 		}
-		if has_file_with_higher_priority_extension(file, groups, literal_map,
-			&wildcard_map, case_sensitive) {
+		if has_file_with_higher_priority_extension(file, groups, literal_map, &wildcard_map,
+			case_sensitive) {
 			continue
 		}
-		remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx,
-			mut wildcard_files, mut &had_tombstone, groups, case_sensitive)
+		remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx, mut
+			wildcard_files, mut had_tombstone, groups, case_sensitive)
 		if key !in literal_map && key !in wildcard_map {
 			wildcard_map[key] = file
 			wildcard_idx[key] = wildcard_files.len
 			wildcard_files << file
+		}
+	}
+}
+
+@[noinline]
+fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &CompilerOptions, host fs.VFS, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut json_map map[string]string, mut json_order []string) ([]string, bool) {
+	allow_js := opts.get_allow_js()
+	groups := if allow_js { ts_js_ext_groups } else { ts_ext_groups }
+	all_exts := get_flat_supported_extensions(allow_js, opts.get_resolve_json_module())
+	matched := read_directory(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
+		specs.validated_include_specs, unlimited_depth)
+	mut wildcard_files := []string{cap: matched.len}
+	mut had_tombstone := false
+	json_matcher := build_wildcard_json_matcher(specs, base_path, case_sensitive)
+
+	mut seen_stems := map[string]u64{}
+	has_literals := literal_map.len > 0
+	if has_literals {
+		collect_wildcard_with_literals(matched, json_matcher, groups, case_sensitive, literal_map, mut
+			wildcard_map, mut wildcard_idx, mut wildcard_files, mut &had_tombstone, mut
+			json_map, mut json_order)
+	} else {
+		for file in matched {
+			ext_group, ext_len := classify_ts_js_ext(file)
+			if ext_group >= 0 {
+				stem_src := if case_sensitive {
+					file[..file.len - ext_len]
+				} else {
+					fs.get_canonical_file_name(file, case_sensitive)[..file.len - ext_len]
+				}
+				gbit := u64(1) << u64(ext_group)
+				prev := seen_stems[stem_src]
+				if prev == 0 {
+					seen_stems[stem_src] = (u64(wildcard_files.len + 1) << 8) | gbit
+					wildcard_files << file
+					continue
+				}
+				resolve_wildcard_stem_collision(file, stem_src, prev, groups, case_sensitive,
+					literal_map, mut seen_stems, mut wildcard_map, mut wildcard_idx, mut
+					wildcard_files, mut &had_tombstone, gbit)
+				continue
+			}
+			key := fs.get_canonical_file_name(file, case_sensitive)
+			if fs.file_extension_is(file, fs.ext_json) {
+				if jm := json_matcher {
+					if jm.match_string(file) && key !in literal_map && key !in json_map {
+						json_map[key] = file
+						json_order << key
+					}
+				}
+			}
 		}
 	}
 	unsafe {

@@ -282,8 +282,14 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 
 	if !opts.pretty {
 		if d.file_name.len > 0 {
-			line, col := if text == '' && lm.is_ascii {
-				lm.line_and_utf8_column(int(d.start))
+			line, col := if text == '' {
+				l := lm.line_of_position(int(d.start))
+				if lm.is_line_known_ascii(l) {
+					c := int(d.start) - int(lm.line_starts[l])
+					l, if c < 0 { 0 } else { c }
+				} else {
+					lm.line_and_utf16_column(text, int(d.start))
+				}
 			} else {
 				lm.line_and_utf16_column(text, int(d.start))
 			}
@@ -305,8 +311,14 @@ pub fn append_formatted_diagnostic(mut sb strings.Builder, d Diagnostic, text st
 	}
 
 	if d.file_name.len > 0 {
-		line, col := if text == '' && lm.is_ascii {
-			lm.line_and_utf8_column(int(d.start))
+		line, col := if text == '' {
+			l := lm.line_of_position(int(d.start))
+			if lm.is_line_known_ascii(l) {
+				c := int(d.start) - int(lm.line_starts[l])
+				l, if c < 0 { 0 } else { c }
+			} else {
+				lm.line_and_utf16_column(text, int(d.start))
+			}
 		} else {
 			lm.line_and_utf16_column(text, int(d.start))
 		}

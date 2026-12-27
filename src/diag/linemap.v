@@ -6,8 +6,11 @@ import simd
 
 pub struct LineMap {
 pub:
-	line_starts []i32
-	is_ascii    bool
+	line_starts          []i32
+	is_ascii             bool
+	has_non_ascii_bounds bool
+	first_non_ascii_line i32
+	last_non_ascii_line  i32
 }
 
 // new_line_map builds an ECMAScript LineMap using single-pass fused SIMD newline scanning.
@@ -174,9 +177,125 @@ pub fn new_line_map_bytes(buf []u8) LineMap {
 			pos++
 		}
 	}
+	mut first_na := i32(0)
+	mut last_na := i32(0)
+	if _unlikely_(!ascii) {
+		first_na, last_na = compute_non_ascii_line_bounds(buf, starts)
+	}
 	return LineMap{
-		line_starts: starts
-		is_ascii:    ascii
+		line_starts:          starts
+		is_ascii:             ascii
+		has_non_ascii_bounds: !ascii
+		first_non_ascii_line: first_na
+		last_non_ascii_line:  last_na
+	}
+}
+
+@[direct_array_access]
+fn line_of_pos_in_starts(starts []i32, pos int) int {
+	if starts.len == 0 {
+		return 0
+	}
+	mut lo := 0
+	mut hi := starts.len
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		if int(starts[mid]) <= pos {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return if lo > 0 { lo - 1 } else { 0 }
+}
+
+@[direct_array_access; noinline]
+fn compute_non_ascii_line_bounds(buf []u8, starts []i32) (i32, i32) {
+	n := buf.len
+	s_zero := simd.I8x32{}
+	mut first_pos := -1
+	mut p := 0
+	for p + 32 <= n {
+		v := mem.load_u8x32(buf, p)
+		m := v.to_i8x32().lt(s_zero).bitmask()
+		if m != 0 {
+			first_pos = p + bits.trailing_zeros_32(m)
+			break
+		}
+		p += 32
+	}
+	if first_pos < 0 {
+		for p < n {
+			if buf[p] >= 0x80 {
+				first_pos = p
+				break
+			}
+			p++
+		}
+	}
+	if first_pos < 0 {
+		return i32(0), i32(-1)
+	}
+	mut last_pos := -1
+	mut q := n
+	for q - 32 >= first_pos {
+		q -= 32
+		v := mem.load_u8x32(buf, q)
+		m := v.to_i8x32().lt(s_zero).bitmask()
+		if m != 0 {
+			last_pos = q + 31 - bits.leading_zeros_32(m)
+			break
+		}
+	}
+	if last_pos < 0 {
+		for q > first_pos {
+			q--
+			if buf[q] >= 0x80 {
+				last_pos = q
+				break
+			}
+		}
+	}
+	if last_pos < first_pos {
+		last_pos = first_pos
+	}
+	return i32(line_of_pos_in_starts(starts, first_pos)), i32(line_of_pos_in_starts(starts,
+		last_pos))
+}
+
+// is_line_known_ascii reports whether 0-based `line` is guaranteed pure ASCII.
+@[inline; noalloc]
+pub fn (lm &LineMap) is_line_known_ascii(line int) bool {
+	if lm.is_ascii {
+		return true
+	}
+	if !lm.has_non_ascii_bounds {
+		return false
+	}
+	return line < int(lm.first_non_ascii_line) || line > int(lm.last_non_ascii_line)
+}
+
+// ensure_non_ascii_bounds populates first/last non-ASCII line bounds if cleared by an upstream copy.
+pub fn (mut lm LineMap) ensure_non_ascii_bounds(text string) {
+	if lm.is_ascii || lm.has_non_ascii_bounds || text.len == 0 || lm.line_starts.len == 0 {
+		return
+	}
+	view := unsafe {
+		array{
+			data:         text.str
+			len:          text.len
+			cap:          text.len
+			element_size: 1
+			flags:        .is_slice | .noscan_data
+		}
+	}
+	first_na, last_na := compute_non_ascii_line_bounds(view, lm.line_starts)
+	lm = LineMap{
+		line_starts:          lm.line_starts
+		is_ascii:             lm.is_ascii
+		has_non_ascii_bounds: true
+		first_non_ascii_line: first_na
+		last_non_ascii_line:  last_na
 	}
 }
 
