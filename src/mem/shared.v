@@ -511,21 +511,20 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 
 // find_or_insert looks up an entry matching hash and eq(existing_id).
 // Only calls alloc_id() when hitting an empty slot (speculative-avoidance).
-@[direct_array_access]
-pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
-	m := mix_hash32(hash)
-	shard_idx := shared_shard_of(m)
+@[direct_array_access; noinline]
+fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash u32, start_idx int, eq fn (u32) bool, alloc_id fn () u32) u32 {
 	mut sh := unsafe { &s.shards[shard_idx] }
+	mut g := start_g
+	mut idx := start_idx
 	mut candidate := u32(0)
+	m := mix_hash32(hash)
 	for {
-		g := atomic_load_acq_u64(&sh.gen)
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
-		mut idx := int(m & arr.mask)
 		for {
 			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			existing := u32(cur)
-			if _unlikely_(existing == 0) {
+			if existing == 0 {
 				if cur != 0 || atomic_load_rlx_i32(&sh.room) <= 0 {
 					s.grow_shard(shard_idx, g)
 					break
@@ -550,30 +549,53 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 				return existing
 			}
 			idx++
-			if (idx & 7) == 0 {
-				C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
-			}
 		}
+		g = atomic_load_acq_u64(&sh.gen)
+		new_arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		idx = int(m & new_arr.mask)
 	}
 	return candidate
 }
 
-// find_or_insert_ctx is the zero-closure-allocation variant of find_or_insert.
+// find_or_insert looks up an entry matching hash and eq(existing_id).
+// Only calls alloc_id() when hitting an empty slot (speculative-avoidance).
 @[direct_array_access]
-pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
+pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
-	mut sh := unsafe { &s.shards[shard_idx] }
-	mut candidate := u32(0)
+	sh := unsafe { &s.shards[shard_idx] }
+	g := atomic_load_acq_u64(&sh.gen)
+	arr := unsafe { *(&sh.arrs[0] + int(g)) }
+	slots := arr.slots_ptr()
+	mut idx := int(m & arr.mask)
 	for {
-		g := atomic_load_acq_u64(&sh.gen)
+		cur := atomic_load_acq_u64(unsafe { &slots[idx] })
+		existing := u32(cur)
+		if _unlikely_(existing == 0) {
+			return s.find_or_insert_slow(shard_idx, g, hash, idx, eq, alloc_id)
+		}
+		if u32(cur >> 32) == hash && eq(existing) {
+			return existing
+		}
+		idx++
+	}
+	return 0
+}
+
+@[noinline]
+fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, hash u32, start_idx int, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
+	mut sh := unsafe { &s.shards[shard_idx] }
+	mut g := start_g
+	mut idx := start_idx
+	mut candidate := u32(0)
+	m := mix_hash32(hash)
+	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
-		mut idx := int(m & arr.mask)
 		for {
 			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 			existing := u32(cur)
-			if _unlikely_(existing == 0) {
+			if existing == 0 {
 				if cur != 0 || atomic_load_rlx_i32(&sh.room) <= 0 {
 					s.grow_shard(shard_idx, g)
 					break
@@ -598,12 +620,36 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 				return existing
 			}
 			idx++
-			if (idx & 7) == 0 {
-				C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
-			}
 		}
+		g = atomic_load_acq_u64(&sh.gen)
+		new_arr := unsafe { *(&sh.arrs[0] + int(g)) }
+		idx = int(m & new_arr.mask)
 	}
 	return candidate
+}
+
+// find_or_insert_ctx is the zero-closure-allocation variant of find_or_insert.
+@[direct_array_access]
+pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
+	m := mix_hash32(hash)
+	shard_idx := shared_shard_of(m)
+	sh := unsafe { &s.shards[shard_idx] }
+	g := atomic_load_acq_u64(&sh.gen)
+	arr := unsafe { *(&sh.arrs[0] + int(g)) }
+	slots := arr.slots_ptr()
+	mut idx := int(m & arr.mask)
+	for {
+		cur := atomic_load_acq_u64(unsafe { &slots[idx] })
+		existing := u32(cur)
+		if _unlikely_(existing == 0) {
+			return s.find_or_insert_ctx_slow(shard_idx, g, hash, idx, ctx, eq, alloc_fn)
+		}
+		if u32(cur >> 32) == hash && eq(ctx, existing) {
+			return existing
+		}
+		idx++
+	}
+	return 0
 }
 
 // count returns total active entries across all 64 shards.
@@ -985,14 +1031,14 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		words := arr.words_ptr()
-		mut idx := int(pm & arr.mask)
+		mut slot_ptr := unsafe { &words[int(pm & arr.mask) * 2] }
 		for {
-			k := atomic_load_acq_u64(unsafe { &words[idx * 2] })
+			k := atomic_load_acq_u64(slot_ptr)
 			if k == 0 || k == pair_end_key {
 				return none
 			}
 			if k == key {
-				cell_ptr := unsafe { &words[idx * 2 + 1] }
+				cell_ptr := unsafe { slot_ptr + 1 }
 				cell := atomic_load_acq_u64(cell_ptr)
 				if _likely_((cell & pair_present) != 0) {
 					return u32(cell)
@@ -1003,9 +1049,8 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 				g = wait_set_gen_slow(&sh.gen, g)
 				break
 			}
-			idx++
-			if (idx & 3) == 0 {
-				C.kestrel_prefetch_read(unsafe { &words[(idx + 4) * 2] })
+			unsafe {
+				slot_ptr += 2
 			}
 		}
 	}

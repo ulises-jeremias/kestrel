@@ -966,7 +966,7 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 		name_atom = b.cached.default_sym
 		b.bound.lazy_init_mask |= bf_has_default_export
 	} else {
-		name_atom = b.get_declaration_name_atom(node)
+		name_atom = b.get_declaration_name_atom_k(node, k)
 	}
 
 	val_decl := if (includes & sym_value) != 0 { node } else { mem.nil_node_id }
@@ -1092,7 +1092,11 @@ fn (mut b Binder) report_redeclaration_conflict(symbol mem.SymbolId, sym_flags S
 
 @[inline]
 fn (mut b Binder) get_declaration_name_atom(node mem.NodeId) mem.AtomId {
-	k := b.sf.kind(node)
+	return b.get_declaration_name_atom_k(node, b.sf.kind(node))
+}
+
+@[inline]
+fn (mut b Binder) get_declaration_name_atom_k(node mem.NodeId, k ast.SyntaxKind) mem.AtomId {
 	if _likely_(k != .module_declaration && k != .binary_expression && k != .call_expression
 		&& k != .export_assignment) {
 		name := fast_name_of(b.sf, node)

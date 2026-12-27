@@ -164,12 +164,12 @@ fn je_bin_size(b uint) uint {
 pub fn (mut t AstTree) freeze() {
 	t.frozen = true
 	if t.pool.unmanaged && t.pool.words.data != unsafe { nil }
-		&& t.pool.words.cap > t.pool.words.len + 16 {
+		&& t.pool.words.cap > t.pool.words.len + 64 {
 		mut a := unsafe { &array(&t.pool.words) }
 		keep := if a.len > 0 { uint(a.len) } else { uint(1) }
 		keep_bin := je_bin_size(keep * sizeof(u32))
 		cap_bin := je_bin_size(uint(a.cap) * sizeof(u32))
-		if keep_bin < cap_bin && (cap_bin - keep_bin) >= 256 {
+		if keep_bin < cap_bin && (cap_bin - keep_bin) >= 512 {
 			next := unsafe { C.realloc(a.data, keep * sizeof(u32)) }
 			if next != unsafe { nil } {
 				a.data = next
@@ -178,12 +178,12 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.unmanaged_lists {
-		if t.list_metas.cap > t.list_metas.len + 1 && t.list_metas.data != unsafe { nil } {
+		if t.list_metas.cap > t.list_metas.len + 8 && t.list_metas.data != unsafe { nil } {
 			mut am := unsafe { &array(&t.list_metas) }
 			keep_m := if am.len > 0 { uint(am.len) } else { uint(1) }
 			keep_m_bin := je_bin_size(keep_m * sizeof(NodeListMeta))
 			cap_m_bin := je_bin_size(uint(am.cap) * sizeof(NodeListMeta))
-			if keep_m_bin < cap_m_bin && (cap_m_bin - keep_m_bin) >= 64 {
+			if keep_m_bin < cap_m_bin && (cap_m_bin - keep_m_bin) >= 256 {
 				next_m := unsafe { C.realloc(am.data, keep_m * sizeof(NodeListMeta)) }
 				if next_m != unsafe { nil } {
 					am.data = next_m
@@ -197,10 +197,10 @@ pub fn (mut t AstTree) freeze() {
 				mem.free_noscan(an.data)
 				an.data = unsafe { nil }
 				an.cap = 0
-			} else if t.list_nodes.cap > t.list_nodes.len + 4 {
+			} else if t.list_nodes.cap > t.list_nodes.len + 32 {
 				keep_n_bin := je_bin_size(uint(an.len) * sizeof(mem.NodeId))
 				cap_n_bin := je_bin_size(uint(an.cap) * sizeof(mem.NodeId))
-				if keep_n_bin < cap_n_bin && (cap_n_bin - keep_n_bin) >= 64 {
+				if keep_n_bin < cap_n_bin && (cap_n_bin - keep_n_bin) >= 256 {
 					next_n := unsafe { C.realloc(an.data, uint(an.len) * sizeof(mem.NodeId)) }
 					if next_n != unsafe { nil } {
 						an.data = next_n
@@ -211,12 +211,12 @@ pub fn (mut t AstTree) freeze() {
 		}
 	}
 	if t.texts.data != unsafe { nil } && unsafe { (&array(&t.texts)).flags.has(.nofree) }
-		&& t.texts.cap > t.texts.len + 1 {
+		&& t.texts.cap > t.texts.len + 8 {
 		mut at := unsafe { &array(&t.texts) }
 		keep_t := if at.len > 0 { uint(at.len) } else { uint(1) }
 		keep_t_bin := je_bin_size(keep_t * sizeof(string))
 		cap_t_bin := je_bin_size(uint(at.cap) * sizeof(string))
-		if keep_t_bin < cap_t_bin && (cap_t_bin - keep_t_bin) >= 64 {
+		if keep_t_bin < cap_t_bin && (cap_t_bin - keep_t_bin) >= 256 {
 			next_t := unsafe { C.realloc(at.data, keep_t * sizeof(string)) }
 			if next_t != unsafe { nil } {
 				at.data = next_t
@@ -467,44 +467,55 @@ fn (mut t AstTree) add_text_managed_cold(s string) u32 {
 	return idx
 }
 
+@[noinline]
+fn (mut t AstTree) add_text_init_noscan() {
+	tcap := if t.init_text_cap > 0 { int(t.init_text_cap) } else { 16 }
+	$if !gcboehm ? {
+		ptr := mem.alloc_noscan_raw(uint(tcap) * uint(sizeof(string)))
+		unsafe {
+			mut p := &string(ptr)
+			p[0] = ''
+			t.texts = array{
+				data:         ptr
+				offset:       0
+				len:          1
+				cap:          tcap
+				flags:        .nofree
+				element_size: int(sizeof(string))
+			}
+		}
+	} $else {
+		t.texts = []string{cap: tcap}
+		t.texts << ''
+	}
+}
+
+@[noinline]
+fn (mut t AstTree) add_text_grow_noscan() {
+	mut a := unsafe { &array(&t.texts) }
+	new_cap := a.cap * 2
+	next := unsafe { C.realloc(a.data, uint(new_cap) * sizeof(string)) }
+	if _unlikely_(next == unsafe { nil }) {
+		panic('AstTree.add_text: out of memory')
+	}
+	a.data = next
+	a.cap = new_cap
+}
+
 @[direct_array_access]
 pub fn (mut t AstTree) add_text(s string) u32 {
 	t.ensure_mutable()
 	if s.len == 0 {
 		return 0
 	}
-	if t.texts.len == 0 {
-		tcap := if t.init_text_cap > 0 { int(t.init_text_cap) } else { 16 }
-		$if !gcboehm ? {
-			ptr := mem.alloc_noscan_raw(uint(tcap) * uint(sizeof(string)))
-			unsafe {
-				mut p := &string(ptr)
-				p[0] = ''
-				t.texts = array{
-					data:         ptr
-					offset:       0
-					len:          1
-					cap:          tcap
-					flags:        .nofree
-					element_size: int(sizeof(string))
-				}
-			}
-		} $else {
-			t.texts = []string{cap: tcap}
-			t.texts << ''
-		}
+	if _unlikely_(t.texts.len == 0) {
+		t.add_text_init_noscan()
 	}
 	idx := u32(t.texts.len)
-	if unsafe { (&array(&t.texts)).flags.has(.nofree) } {
+	if _likely_(unsafe { (&array(&t.texts)).flags.has(.nofree) }) {
 		mut a := unsafe { &array(&t.texts) }
 		if _unlikely_(a.len >= a.cap) {
-			new_cap := a.cap * 2
-			next := unsafe { C.realloc(a.data, uint(new_cap) * sizeof(string)) }
-			if _unlikely_(next == unsafe { nil }) {
-				panic('AstTree.add_text: out of memory')
-			}
-			a.data = next
-			a.cap = new_cap
+			t.add_text_grow_noscan()
 		}
 		unsafe {
 			mut p := &string(a.data)
