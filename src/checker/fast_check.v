@@ -267,9 +267,35 @@ pub mut:
 	result mem.TypeId
 }
 
+pub const tp_mask_cache_slots = 4096
+pub const tp_mask_cache_mask = u64(4095)
+
+pub struct TpMaskSlot {
+pub mut:
+	ty   u32
+	flag u32
+	mask u64
+}
+
+pub const sig_tp_mask_cache_slots = 2048
+pub const sig_tp_mask_cache_mask = u64(2047)
+
+pub const anon_obj_cache_slots = 4096
+pub const anon_obj_cache_mask = u64(4095)
+
+pub struct AnonObjSlot {
+pub mut:
+	hash      u64
+	tid       u32
+	obj_flags u32
+}
+
 pub struct UnionCallRing {
 pub mut:
-	slots [union_ring_slots]UnionCallSlot
+	slots             [union_ring_slots]UnionCallSlot
+	tp_mask_slots     [tp_mask_cache_slots]TpMaskSlot
+	sig_tp_mask_slots [sig_tp_mask_cache_slots]TpMaskSlot
+	anon_obj_slots    [anon_obj_cache_slots]AnonObjSlot
 }
 
 // ============================================================================
@@ -1071,13 +1097,16 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	} else {
 		unsafe { &FactsInWork(nil) }
 	}
-	mut union_rings := []UnionCallRing{len: eff_workers}
+	union_rings_ptr := mem.alloc_noscan_array[UnionCallRing](eff_workers)
+	unsafe {
+		C.memset(union_rings_ptr, 0, u64(eff_workers) * sizeof(UnionCallRing))
+	}
 	res_sym_l2_ptr := mem.alloc_noscan_array[ResSymL2Slot](eff_workers * res_sym_l2_slots)
 	unsafe {
 		C.memset(res_sym_l2_ptr, 0, u64(eff_workers * res_sym_l2_slots) * sizeof(ResSymL2Slot))
 	}
 	sym_cache.tags[0] = u64(voidptr(facts))
-	sym_cache.tags[1] = u64(union_rings.data)
+	sym_cache.tags[1] = u64(union_rings_ptr)
 	sym_cache.tags[2] = u64(eff_workers)
 	sym_cache.tags[3] = u64(res_sym_l2_ptr)
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
@@ -1134,47 +1163,8 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	store.reclaim_retired()
 	sym_cache.reclaim_retired()
 	if trace_mem {
-		rss_peak := trace_proc_rss_mb()
-		eprintln('[MEM_TRACE] files=${env.files.len} syms=${env.symbols.len} workers=${eff_workers} rss_pre=${rss_pre:.1f}MB rss_peak=${rss_peak:.1f}MB delta_check=${rss_peak - rss_pre:.1f}MB')
-		slabs_bytes := store.types.alloc_bytes() + store.signatures.alloc_bytes() + store.members.alloc_bytes() + store.props.alloc_bytes() + store.sig_params.alloc_bytes() + store.type_lists.alloc_bytes() + store.sig_lists.alloc_bytes() + store.tuple_elems.alloc_bytes() + store.indices.alloc_bytes() + store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes() + store.alias_insts.alloc_bytes() + store.prop_extras.alloc_bytes() + store.prop_map_bufs.alloc_bytes() + store.sig_predicates.alloc_bytes() + store.members_ids.alloc_bytes() + store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes() + store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes() + store.fn_types_by_sig.alloc_bytes() + store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()
-		eprintln('  types:      cnt=${store.types.count()} allocMB=${f64(store.types.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(TypeData)}B)')
-		eprintln('  signatures: cnt=${store.signatures.count()} allocMB=${f64(store.signatures.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(SignatureData)}B)')
-		eprintln('  members:    cnt=${store.members.count()} allocMB=${f64(store.members.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(ResolvedMembers)}B)')
-		eprintln('  props:      cnt=${store.props.count()} allocMB=${f64(store.props.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(PropertyInfo)}B)')
-		eprintln('  sig_params: cnt=${store.sig_params.count()} allocMB=${f64(store.sig_params.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(SignatureParam)}B)')
-		eprintln('  type_lists: cnt=${store.type_lists.count()} allocMB=${f64(store.type_lists.alloc_bytes()) / 1048576.0:.2f} sig_lists=${f64(store.sig_lists.alloc_bytes()) / 1048576.0:.2f}')
-		eprintln('  tuple_elem: cnt=${store.tuple_elems.count()} allocMB=${f64(store.tuple_elems.alloc_bytes()) / 1048576.0:.2f} indices=${f64(store.indices.alloc_bytes()) / 1048576.0:.2f}')
-		eprintln('  mappers:    cnt=${store.mappers.count()} pairs=${store.mapper_pairs.count()} allocMB=${f64(store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes()) / 1048576.0:.2f}')
-		eprintln('  side_slabs: mem_ids=${f64(store.members_ids.alloc_bytes()) / 1048576.0:.2f} plain=${f64(store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes()) / 1048576.0:.2f} lazy=${f64(store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes()) / 1048576.0:.2f} fn_sig=${f64(store.fn_types_by_sig.alloc_bytes()) / 1048576.0:.2f} tp_bits=${f64(store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()) / 1048576.0:.2f}')
-		eprintln('  ALL_SLABS_MB=${f64(slabs_bytes) / 1048576.0:.2f} prop_map_bufs_cnt=${store.prop_map_bufs.count()} alias_inst=${store.alias_insts.count()}')
-		mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_pair_union_cache_bytes() + store.fast_pair_isect_cache_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes() + store.shared_dts_node_types_bytes()
-		mut rel_bytes := u64(0)
-		for ri in 0 .. 5 {
-			rel_bytes += rels[ri].shared_map.alloc_bytes()
-		}
-		eprintln('  fast_pair_caches_MB=${f64(fast_caches_bytes) / 1048576.0:.2f} (inst=${store.shared_inst_cache.count()} sig_inst=${store.shared_sig_inst_cache.count()} rsym=${store.shared_resolved_sym_cache.count()} dts=${store.shared_dts_node_types_count()}) rel_caches_MB=${f64(rel_bytes) / 1048576.0:.2f}')
-		eprintln('  shared_sets: type_ref=${store.shared_type_ref_set.count()} members=${store.shared_members_set.count()} union=${store.shared_union_set.count()} isect=${store.shared_intersection_set.count()} tuple=${store.shared_tuple_set.count()} alias=${store.shared_alias_inst_set.count()} mapped=${store.shared_mapped_set.count()}')
-		fn_cnt := if !isnil(store.shared_fn_type_by_sig) {
-			store.shared_fn_type_by_sig.count()
-		} else {
-			0
-		}
-		eprintln('  shared_maps: ix=${store.shared_indexed_access.count()} smap=${store.shared_simple_mapper.count()} mmap=${store.shared_merged_mapper.count()} evmap=${store.shared_evaluated_mapped.count()} fn=${fn_cnt}')
-		eprintln('  worker_entries: sym_links=${shared_state.w_sym_links} inst=${shared_state.w_inst_cache} sig_inst=${shared_state.w_sig_cache} prop=${shared_state.w_prop_cache} node_types=${shared_state.w_node_types} node_checks=${shared_state.w_node_checks} flow=${shared_state.w_flow_caches} other=${shared_state.w_other_caches}')
-		mut decl_arena_bytes := u64(0)
-		for dc in env.decl_arena.chunks {
-			decl_arena_bytes += u64(dc.cap) * u64(sizeof(SymbolDecl))
-		}
-		mut text_bytes := u64(0)
-		for fi in 0 .. env.files.len {
-			text_bytes += u64(env.files[fi].text.len)
-		}
-		env_syms_bytes := u64(env.symbols.cap) * u64(sizeof(CompactGlobalSymbol))
-		l2g_bytes := u64(env.local_to_global_cap) * 4
-		ce_bytes := env.child_edges.alloc_bytes()
-		sc_bytes := u64(sym_cache.len) * 8
-		eprintln('  ProgramEnv: syms_MB=${f64(env_syms_bytes) / 1048576.0:.2f} l2g_MB=${f64(l2g_bytes) / 1048576.0:.2f} decls_MB=${f64(decl_arena_bytes) / 1048576.0:.2f} edges_MB=${f64(ce_bytes) / 1048576.0:.2f} mem_map=${env.member_map.count()} exp_map=${env.export_map.count()} sym_cache_MB=${f64(sc_bytes) / 1048576.0:.2f} text_MB=${f64(text_bytes) / 1048576.0:.2f}')
-		eprintln('  inst_cnt=${store.instantiation_count}')
+		emit_fast_check_mem_trace(env, store, rels, sym_cache, shared_state, eff_workers,
+			rss_pre)
 	}
 	mut stats := collect_checker_stats(env, store, rels, elapsed_shared, u64(n), recheck_count,
 		parts_helped_val)
@@ -1195,7 +1185,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		}
 	}
 	unsafe {
-		union_rings.free()
+		mem.free_noscan(union_rings_ptr)
 		mem.free_noscan(res_sym_l2_ptr)
 	}
 	sym_cache.free()
@@ -1210,57 +1200,14 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	}
 
 	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
-		mut iso_rels := [5]RelationCache{}
-		mut iso := new_checker(env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
-			true, 0, cancel)
-		for fidx in recheck_indices {
-			if !isnil(cancel) && cancel.is_cancelled() {
-				break
-			}
-			shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
-			if has_release {
-				shared_state.release_file_resources(fidx)
-			}
-			rechecked++
-		}
-		iso_st := iso.store
-		iso.free()
-		$if !gcboehm ? {
-			unsafe {
-				if !isnil(iso_st) {
-					free(iso_st)
-				}
-				free(iso)
-			}
-		}
+		rechecked = run_fast_recheck_pass(env, cancel, recheck_indices, mut shared_state,
+			has_release)
 	}
 	if has_flow_release {
-		for i in 0 .. n {
-			if has_leaf_release && pool_opts.leaf_release_allowed[i] {
-				continue
-			}
-			if is_flow_release_eligible(env, i) {
-				release_file_flows_in_env(env, i)
-			}
-		}
+		release_all_eligible_flows(env, n, has_leaf_release, pool_opts.leaf_release_allowed)
 	}
 
-	mut total_diags := env.merge_diagnostics.len
-	for i in 0 .. n {
-		total_diags += shared_state.outcomes[i].diags.len
-	}
-	mut all_diags := []diag.Diagnostic{cap: total_diags}
-	for d in env.merge_diagnostics {
-		all_diags << d
-	}
-	for i in 0 .. n {
-		for d in shared_state.outcomes[i].diags {
-			all_diags << d
-		}
-		unsafe {
-			shared_state.outcomes[i].diags.free()
-		}
-	}
+	all_diags := collect_fast_check_diags(env, n, mut shared_state)
 	unsafe {
 		shared_state.outcomes.free()
 		recheck_indices.free()
@@ -1277,8 +1224,6 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 			free(shared_state)
 		}
 	}
-	sort_diagnostics_deterministically(mut all_diags, env)
-	all_diags = deduplicate_sorted_diagnostics(all_diags)
 
 	stats.check_time_ns = u64(time.ticks() - t0)
 	stats.rechecked_alone_files = rechecked
@@ -1288,6 +1233,212 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 		stats:       stats
 		cancelled:   !isnil(cancel) && cancel.is_cancelled()
 	}
+}
+
+@[noinline]
+fn release_all_eligible_flows(env &ProgramEnv, n int, has_leaf_release bool, leaf_release_allowed []bool) {
+	for i in 0 .. n {
+		if has_leaf_release && leaf_release_allowed[i] {
+			continue
+		}
+		if is_flow_release_eligible(env, i) {
+			release_file_flows_in_env(env, i)
+		}
+	}
+}
+
+@[noinline]
+fn run_fast_recheck_pass(env &ProgramEnv, cancel &mem.CancelToken, recheck_indices []int, mut shared_state FastWorkerShared, has_release bool) u64 {
+	mut rechecked := u64(0)
+	mut iso_rels := [5]RelationCache{}
+	mut iso := new_checker(env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
+		true, 0, cancel)
+	for fidx in recheck_indices {
+		if !isnil(cancel) && cancel.is_cancelled() {
+			break
+		}
+		shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
+		if has_release {
+			shared_state.release_file_resources(fidx)
+		}
+		rechecked++
+	}
+	iso_st := iso.store
+	iso.free()
+	$if !gcboehm ? {
+		unsafe {
+			if !isnil(iso_st) {
+				free(iso_st)
+			}
+			free(iso)
+		}
+	}
+	return rechecked
+}
+
+@[noinline]
+fn collect_fast_check_diags(env &ProgramEnv, n int, mut shared_state FastWorkerShared) []diag.Diagnostic {
+	mut total_diags := env.merge_diagnostics.len
+	for i in 0 .. n {
+		total_diags += shared_state.outcomes[i].diags.len
+	}
+	mut all_diags := []diag.Diagnostic{cap: total_diags}
+	for d in env.merge_diagnostics {
+		all_diags << d
+	}
+	for i in 0 .. n {
+		for d in shared_state.outcomes[i].diags {
+			all_diags << d
+		}
+		unsafe {
+			shared_state.outcomes[i].diags.free()
+		}
+	}
+	sort_diagnostics_deterministically(mut all_diags, env)
+	return deduplicate_sorted_diagnostics(all_diags)
+}
+
+@[noinline]
+fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]RelationCache, sym_cache &SharedSymbolCache, shared_state &FastWorkerShared, eff_workers int, rss_pre f64) {
+	rss_peak := trace_proc_rss_mb()
+	eprintln('[MEM_TRACE] files=${env.files.len} syms=${env.symbols.len} workers=${eff_workers} rss_pre=${rss_pre:.1f}MB rss_peak=${rss_peak:.1f}MB delta_check=${rss_peak - rss_pre:.1f}MB')
+	slabs_bytes := store.types.alloc_bytes() + store.signatures.alloc_bytes() + store.members.alloc_bytes() + store.props.alloc_bytes() + store.sig_params.alloc_bytes() + store.type_lists.alloc_bytes() + store.sig_lists.alloc_bytes() + store.tuple_elems.alloc_bytes() + store.indices.alloc_bytes() + store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes() + store.alias_insts.alloc_bytes() + store.prop_extras.alloc_bytes() + store.prop_map_bufs.alloc_bytes() + store.sig_predicates.alloc_bytes() + store.members_ids.alloc_bytes() + store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes() + store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes() + store.fn_types_by_sig.alloc_bytes() + store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()
+	eprintln('  types:      cnt=${store.types.count()} allocMB=${f64(store.types.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(TypeData)}B)')
+	mut kind_cnts := [24]int{}
+	mut obj_inst_lazy := 0
+	mut obj_inst_mat := 0
+	mut obj_single_sig := 0
+	mut obj_anon_other := 0
+	mut obj_named := 0
+	n_t := store.types.count()
+	for ti := u32(1); ti < n_t; ti++ {
+		td := store.types.get(ti)
+		ki := int(td.kind)
+		if ki >= 0 && ki < 24 {
+			kind_cnts[ki]++
+		}
+		if td.kind == .object {
+			if (td.object_flags & of_single_signature_type) != 0 {
+				obj_single_sig++
+			} else if (td.object_flags & of_instantiated) != 0 {
+				if store.get_members_id(mem.TypeId(ti)) == 0 {
+					obj_inst_lazy++
+				} else {
+					obj_inst_mat++
+				}
+			} else if td.symbol != nil_global_symbol_id {
+				obj_named++
+			} else {
+				obj_anon_other++
+			}
+		}
+	}
+	eprintln('  type_kinds: obj=${kind_cnts[3]}(single=${obj_single_sig},ilazy=${obj_inst_lazy},imat=${obj_inst_mat},anon=${obj_anon_other},named=${obj_named}) ref=${kind_cnts[4]} iface=${kind_cnts[5]} tup=${kind_cnts[6]} map=${kind_cnts[7]} tp=${kind_cnts[10]} uni=${kind_cnts[11]} isect=${kind_cnts[12]} idx=${kind_cnts[13]} ixacc=${kind_cnts[14]} cond=${kind_cnts[15]} subst=${kind_cnts[16]} tpl=${kind_cnts[17]} lit=${kind_cnts[1]}')
+	mut anon_fresh := 0
+	mut anon_node := 0
+	mut anon_p0 := 0
+	mut anon_p1 := 0
+	mut anon_p2_4 := 0
+	mut anon_p5p := 0
+	mut anon_c1p := 0
+	mut anon_ix := 0
+	mut single_inst := 0
+	mut anon_mids := map[u32]bool{}
+	for ti := u32(1); ti < n_t; ti++ {
+		td := store.types.get(ti)
+		if td.kind == .object {
+			if (td.object_flags & of_single_signature_type) != 0 {
+				if (td.object_flags & of_instantiated) != 0 {
+					single_inst++
+				}
+			} else if (td.object_flags & of_instantiated) == 0
+				&& td.symbol == nil_global_symbol_id {
+				if (td.object_flags & of_fresh_literal) != 0 {
+					anon_fresh++
+				}
+				if (td.object_flags & of_from_type_node) != 0 {
+					anon_node++
+				}
+				mid := store.get_members_id(mem.TypeId(ti))
+				if mid != 0 {
+					anon_mids[mid] = true
+					rm := store.members.get(mid)
+					if rm.indices_len > 0 {
+						anon_ix++
+					} else if rm.call_sigs_len > 0 || rm.ctor_sigs_len > 0 {
+						anon_c1p++
+					} else if rm.props_len == 0 {
+						anon_p0++
+					} else if rm.props_len == 1 {
+						anon_p1++
+					} else if rm.props_len <= 4 {
+						anon_p2_4++
+					} else {
+						anon_p5p++
+					}
+				}
+			}
+		}
+	}
+	mut sig_lazy := 0
+	mut sig_inst := 0
+	n_s := store.signatures.count()
+	for si := u32(1); si < n_s; si++ {
+		sd := store.signatures.get(mem.SignatureId(si))
+		if sd.is_lazy_shell() {
+			sig_lazy++
+		}
+		if sd.target != mem.nil_signature_id {
+			sig_inst++
+		}
+	}
+	mut map_kinds := [6]int{}
+	n_m := store.mappers.count()
+	for mi := u32(1); mi < n_m; mi++ {
+		mk := int(store.mappers.get(mi).kind)
+		if mk >= 0 && mk < 6 {
+			map_kinds[mk]++
+		}
+	}
+	eprintln('  anon_detail: uniq_mids=${anon_mids.len} fresh=${anon_fresh} node=${anon_node} p0=${anon_p0} p1=${anon_p1} p2_4=${anon_p2_4} p5+=${anon_p5p} calls=${anon_c1p} ix=${anon_ix} | single_inst=${single_inst} | sig_lazy=${sig_lazy} sig_with_tgt=${sig_inst} | mappers: smp=${map_kinds[0]} arr=${map_kinds[1]} mrg=${map_kinds[2]} fn=${map_kinds[3]}')
+	anon_mids.clear()
+	eprintln('  signatures: cnt=${store.signatures.count()} allocMB=${f64(store.signatures.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(SignatureData)}B)')
+	eprintln('  members:    cnt=${store.members.count()} allocMB=${f64(store.members.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(ResolvedMembers)}B)')
+	eprintln('  props:      cnt=${store.props.count()} allocMB=${f64(store.props.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(PropertyInfo)}B)')
+	eprintln('  sig_params: cnt=${store.sig_params.count()} allocMB=${f64(store.sig_params.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(SignatureParam)}B)')
+	eprintln('  type_lists: cnt=${store.type_lists.count()} allocMB=${f64(store.type_lists.alloc_bytes()) / 1048576.0:.2f} sig_lists=${f64(store.sig_lists.alloc_bytes()) / 1048576.0:.2f}')
+	eprintln('  tuple_elem: cnt=${store.tuple_elems.count()} allocMB=${f64(store.tuple_elems.alloc_bytes()) / 1048576.0:.2f} indices=${f64(store.indices.alloc_bytes()) / 1048576.0:.2f}')
+	eprintln('  mappers:    cnt=${store.mappers.count()} pairs=${store.mapper_pairs.count()} allocMB=${f64(store.mappers.alloc_bytes() + store.mapper_pairs.alloc_bytes()) / 1048576.0:.2f}')
+	eprintln('  side_slabs: mem_ids=${f64(store.members_ids.alloc_bytes()) / 1048576.0:.2f} plain=${f64(store.rm_plain_layouts.alloc_bytes() + store.plain_bit_words.alloc_bytes()) / 1048576.0:.2f} lazy=${f64(store.lazy_members.alloc_bytes() + store.lazy_members_ids.alloc_bytes() + store.lazy_prop_types.alloc_bytes()) / 1048576.0:.2f} fn_sig=${f64(store.fn_types_by_sig.alloc_bytes()) / 1048576.0:.2f} tp_bits=${f64(store.tp_var_bits.alloc_bytes() + store.sig_tp_var_bits.alloc_bytes() + store.has_this_type_bits.alloc_bytes()) / 1048576.0:.2f}')
+	eprintln('  ALL_SLABS_MB=${f64(slabs_bytes) / 1048576.0:.2f} prop_map_bufs_cnt=${store.prop_map_bufs.count()} alias_inst=${store.alias_insts.count()}')
+	mut fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_pair_union_cache_bytes() + store.fast_pair_isect_cache_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes() + store.shared_dts_node_types_bytes()
+	mut rel_bytes := u64(0)
+	for ri in 0 .. 5 {
+		rel_bytes += rels[ri].shared_map.alloc_bytes()
+	}
+	eprintln('  fast_pair_caches_MB=${f64(fast_caches_bytes) / 1048576.0:.2f} (inst=${store.shared_inst_cache.count()} sig_inst=${store.shared_sig_inst_cache.count()} rsym=${store.shared_resolved_sym_cache.count()} dts=${store.shared_dts_node_types_count()}) rel_caches_MB=${f64(rel_bytes) / 1048576.0:.2f}')
+	eprintln('  shared_sets: type_ref=${store.shared_type_ref_set.count()} members=${store.shared_members_set.count()} union=${store.shared_union_set.count()} isect=${store.shared_intersection_set.count()} tuple=${store.shared_tuple_set.count()} alias=${store.shared_alias_inst_set.count()} mapped=${store.shared_mapped_set.count()}')
+	fn_cnt := if !isnil(store.shared_fn_type_by_sig) {
+		store.shared_fn_type_by_sig.count()
+	} else {
+		0
+	}
+	eprintln('  shared_maps: ix=${store.shared_indexed_access.count()} smap=${store.shared_simple_mapper.count()} mmap=${store.shared_merged_mapper.count()} evmap=${store.shared_evaluated_mapped.count()} fn=${fn_cnt}')
+	eprintln('  worker_entries: sym_links=${shared_state.w_sym_links} inst=${shared_state.w_inst_cache} sig_inst=${shared_state.w_sig_cache} prop=${shared_state.w_prop_cache} node_types=${shared_state.w_node_types} node_checks=${shared_state.w_node_checks} flow=${shared_state.w_flow_caches} other=${shared_state.w_other_caches}')
+	mut decl_arena_bytes := u64(0)
+	for dc in env.decl_arena.chunks {
+		decl_arena_bytes += u64(dc.cap) * u64(sizeof(SymbolDecl))
+	}
+	mut text_bytes := u64(0)
+	for fi in 0 .. env.files.len {
+		text_bytes += u64(env.files[fi].text.len)
+	}
+	env_syms_bytes := u64(env.symbols.cap) * u64(sizeof(CompactGlobalSymbol))
+	l2g_bytes := u64(env.local_to_global_cap) * 4
+	ce_bytes := env.child_edges.alloc_bytes()
+	sc_bytes := u64(sym_cache.len) * 8
+	eprintln('  ProgramEnv: syms_MB=${f64(env_syms_bytes) / 1048576.0:.2f} l2g_MB=${f64(l2g_bytes) / 1048576.0:.2f} decls_MB=${f64(decl_arena_bytes) / 1048576.0:.2f} edges_MB=${f64(ce_bytes) / 1048576.0:.2f} mem_map=${env.member_map.count()} exp_map=${env.export_map.count()} sym_cache_MB=${f64(sc_bytes) / 1048576.0:.2f} text_MB=${f64(text_bytes) / 1048576.0:.2f}')
+	eprintln('  inst_cnt=${store.instantiation_count}')
 }
 
 fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
