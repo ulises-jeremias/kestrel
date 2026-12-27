@@ -38,36 +38,42 @@ struct InferMemoEntry {
 
 pub struct InferenceContext {
 pub mut:
-	inferences        []InferenceInfo
-	mapper            MapperId
-	erased_mapper     MapperId
-	blocked           bool
-	skip_identical    bool
-	visited_pos       mem.FlatMapU64[u8]
-	visited_neg       mem.FlatMapU64[u8]
-	visited_pos_few   u64
-	visited_neg_few   u64
-	has_tp_cache      mem.FlatMapU64[u8]
-	tp_seen           mem.FlatMapU64[u8]
-	tp_seen_small     [16]mem.TypeId
-	tp_seen_small_len int
-	tp_seen_cycle     bool
-	tp_seen_any_tp    bool
-	unrelated_keys    []u64
-	unrelated_gen     u32
-	memo_entries      []InferMemoEntry
-	memo_deltas       []InferMemoDelta
-	memo_gen          u32
-	memo_delta_gen    u32
-	memo_steps        u32
-	memo_walk_seq     u8
-	memo_cur_tag      u8
-	memo_recording    bool
-	memo_ext_hit      bool
-	memo_param_hit    bool
-	has_any_candidate bool
-	tp_bloom_mask     u64
-	tp_sig            u64
+	inferences            []InferenceInfo
+	mapper                MapperId
+	erased_mapper         MapperId
+	blocked               bool
+	skip_identical        bool
+	visited_pos           mem.FlatMapU64[u8]
+	visited_neg           mem.FlatMapU64[u8]
+	visited_pos_few       u64
+	visited_neg_few       u64
+	visited_pos_keys      [6]u64
+	visited_neg_keys      [6]u64
+	visited_pos_tags      [6]u8
+	visited_neg_tags      [6]u8
+	visited_pos_small_len u8
+	visited_neg_small_len u8
+	has_tp_cache          mem.FlatMapU64[u8]
+	tp_seen               mem.FlatMapU64[u8]
+	tp_seen_small         [16]mem.TypeId
+	tp_seen_small_len     int
+	tp_seen_cycle         bool
+	tp_seen_any_tp        bool
+	unrelated_keys        []u64
+	unrelated_gen         u32
+	memo_entries          []InferMemoEntry
+	memo_deltas           []InferMemoDelta
+	memo_gen              u32
+	memo_delta_gen        u32
+	memo_steps            u32
+	memo_walk_seq         u8
+	memo_cur_tag          u8
+	memo_recording        bool
+	memo_ext_hit          bool
+	memo_param_hit        bool
+	has_any_candidate     bool
+	tp_bloom_mask         u64
+	tp_sig                u64
 }
 
 @[inline]
@@ -276,10 +282,15 @@ fn (ctx &InferenceContext) is_definitely_unrelated(source mem.TypeId, target mem
 	return ctx.unrelated_keys[slot2] == key && u32(ctx.unrelated_keys[slot2 + 1]) == tag
 }
 
-@[direct_array_access]
+@[noinline]
+fn (mut ctx InferenceContext) init_unrelated_keys_slow() {
+	ctx.unrelated_keys = []u64{len: inf_unrelated_cache_size * 2}
+}
+
+@[direct_array_access; noinline]
 fn (mut ctx InferenceContext) mark_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u32) {
 	if ctx.unrelated_keys.len == 0 {
-		ctx.unrelated_keys = []u64{len: inf_unrelated_cache_size * 2}
+		ctx.init_unrelated_keys_slow()
 	}
 	slot2 := int(inf_unrelated_slot(source, target)) << 1
 	ctx.unrelated_keys[slot2] = (u64(source) << 32) | u64(target)
@@ -341,7 +352,9 @@ pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &I
 
 fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_params []mem.TypeId, cache_hit bool) {
 	ctx.mapper = nil_mapper_id
-	ctx.erased_mapper = nil_mapper_id
+	if !cache_hit {
+		ctx.erased_mapper = nil_mapper_id
+	}
 	ctx.blocked = false
 	ctx.skip_identical = true
 	ctx.tp_bloom_mask = compute_tp_bloom_mask(type_params)
@@ -351,6 +364,8 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	}
 	ctx.visited_pos_few = 0
 	ctx.visited_neg_few = 0
+	ctx.visited_pos_small_len = 0
+	ctx.visited_neg_small_len = 0
 	if ctx.visited_pos.count() > 0 {
 		ctx.visited_pos.clear()
 	}
@@ -2470,9 +2485,14 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, vkey u64, contravariant bool, write_tag u8) bool {
-	bit := u64(1) << (u32(fast_mix64(vkey)) & 63)
+fn (mut ctx InferenceContext) spill_visited_and_insert_slow(contravariant bool, vkey u64, write_tag u8, bit u64) bool {
 	if contravariant {
+		if ctx.visited_neg_small_len != 255 {
+			for i in 0 .. int(ctx.visited_neg_small_len) {
+				ctx.visited_neg.set(ctx.visited_neg_keys[i], ctx.visited_neg_tags[i])
+			}
+			ctx.visited_neg_small_len = 255
+		}
 		if (ctx.visited_neg_few & bit) != 0 {
 			prev_v := ctx.visited_neg.get_or_default(vkey, 0)
 			if prev_v != 0 {
@@ -2487,6 +2507,12 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 		ctx.visited_neg.set(vkey, write_tag)
 		return true
 	}
+	if ctx.visited_pos_small_len != 255 {
+		for i in 0 .. int(ctx.visited_pos_small_len) {
+			ctx.visited_pos.set(ctx.visited_pos_keys[i], ctx.visited_pos_tags[i])
+		}
+		ctx.visited_pos_small_len = 255
+	}
 	if (ctx.visited_pos_few & bit) != 0 {
 		prev_v := ctx.visited_pos.get_or_default(vkey, 0)
 		if prev_v != 0 {
@@ -2500,6 +2526,76 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 	}
 	ctx.visited_pos.set(vkey, write_tag)
 	return true
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, vkey u64, contravariant bool, write_tag u8) bool {
+	bit := u64(1) << (u32(fast_mix64(vkey)) & 63)
+	if contravariant {
+		n := ctx.visited_neg_small_len
+		if _likely_(n < 6) {
+			if (ctx.visited_neg_few & bit) != 0 {
+				for i in 0 .. int(n) {
+					if ctx.visited_neg_keys[i] == vkey {
+						if _unlikely_(ctx.memo_recording)
+							&& ctx.visited_neg_tags[i] != ctx.memo_cur_tag {
+							ctx.memo_ext_hit = true
+						}
+						return false
+					}
+				}
+			} else {
+				ctx.visited_neg_few |= bit
+			}
+			ctx.visited_neg_keys[n] = vkey
+			ctx.visited_neg_tags[n] = write_tag
+			ctx.visited_neg_small_len = n + 1
+			return true
+		}
+		if n == 6 && (ctx.visited_neg_few & bit) != 0 {
+			for i in 0 .. 6 {
+				if ctx.visited_neg_keys[i] == vkey {
+					if _unlikely_(ctx.memo_recording)
+						&& ctx.visited_neg_tags[i] != ctx.memo_cur_tag {
+						ctx.memo_ext_hit = true
+					}
+					return false
+				}
+			}
+		}
+		return ctx.spill_visited_and_insert_slow(true, vkey, write_tag, bit)
+	}
+	n := ctx.visited_pos_small_len
+	if _likely_(n < 6) {
+		if (ctx.visited_pos_few & bit) != 0 {
+			for i in 0 .. int(n) {
+				if ctx.visited_pos_keys[i] == vkey {
+					if _unlikely_(ctx.memo_recording)
+						&& ctx.visited_pos_tags[i] != ctx.memo_cur_tag {
+						ctx.memo_ext_hit = true
+					}
+					return false
+				}
+			}
+		} else {
+			ctx.visited_pos_few |= bit
+		}
+		ctx.visited_pos_keys[n] = vkey
+		ctx.visited_pos_tags[n] = write_tag
+		ctx.visited_pos_small_len = n + 1
+		return true
+	}
+	if n == 6 && (ctx.visited_pos_few & bit) != 0 {
+		for i in 0 .. 6 {
+			if ctx.visited_pos_keys[i] == vkey {
+				if _unlikely_(ctx.memo_recording) && ctx.visited_pos_tags[i] != ctx.memo_cur_tag {
+					ctx.memo_ext_hit = true
+				}
+				return false
+			}
+		}
+	}
+	return ctx.spill_visited_and_insert_slow(false, vkey, write_tag, bit)
 }
 
 @[direct_array_access; noinline]
@@ -3250,6 +3346,62 @@ fn (mut c Checker) get_mapped_index_value_type(src mem.TypeId, is_num_idx bool, 
 	return none
 }
 
+fn (c &Checker) type_references_tp_fast(ty mem.TypeId, target_tp mem.TypeId, depth int) bool {
+	if ty == mem.nil_type_id || target_tp == mem.nil_type_id {
+		return false
+	}
+	if ty == target_tp {
+		return true
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (c.store.known_tp_var_mask_from_data(ty, d) & 4) != 0 {
+		return false
+	}
+	if d.kind == .type_parameter {
+		return false
+	}
+	if depth >= 6 {
+		return true
+	}
+	match d.kind {
+		.type_reference {
+			for i in 0 .. d.scalar1 {
+				if c.type_references_tp_fast(c.store.type_list_at(d.scalar0 + i), target_tp,
+					depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.union, .intersection {
+			for i in 0 .. d.scalar1 {
+				if c.type_references_tp_fast(c.store.type_list_at(d.scalar0 + i), target_tp,
+					depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.tuple {
+			for i in 0 .. d.scalar1 {
+				if c.type_references_tp_fast(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+					target_tp, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		.indexed_access {
+			return c.type_references_tp_fast(d.type0, target_tp, depth + 1)
+				|| c.type_references_tp_fast(d.type1, target_tp, depth + 1)
+		}
+		else {
+			return true
+		}
+	}
+}
+
 @[noinline]
 fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 20 {
@@ -3325,15 +3477,19 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 	}
 	// Non-homomorphic template inference (e.g. Record<K, V>): infer V from property values or index signatures
 	if tpl_ty != mem.nil_type_id && c.ctx_has_type_param(mut ctx, tpl_ty) {
+		tpl_refs_map_tp := map_tp != mem.nil_type_id
+			&& c.type_references_tp_fast(tpl_ty, map_tp, 0)
 		if sm.props_len > 0 {
 			for i in 0 .. sm.props_len {
 				sp := c.store.prop_at(sm.props_start + i)
 				if sp.name_atom == mem.empty_atom_id {
 					continue
 				}
-				k_lit := c.store.get_string_literal_type(c.atom_text(sp.name_atom), false)
-				inst_tpl := if map_tp != mem.nil_type_id {
-					c.instantiate_type(tpl_ty, c.store.create_simple_type_mapper(map_tp, k_lit))
+				inst_tpl := if tpl_refs_map_tp {
+					k_lit := c.store.get_string_literal_type(c.atom_text(sp.name_atom),
+						false)
+					c.instantiate_type(tpl_ty, c.store.create_simple_type_mapper(map_tp,
+						k_lit))
 				} else {
 					tpl_ty
 				}
@@ -3341,7 +3497,7 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 			}
 		}
 		if sm.has_string_index && sm.string_index_ty != mem.nil_type_id {
-			mut inst_tpl := if map_tp != mem.nil_type_id {
+			mut inst_tpl := if tpl_refs_map_tp {
 				c.instantiate_type(tpl_ty, c.store.create_simple_type_mapper(map_tp,
 					c.store.string_type))
 			} else {
@@ -3377,7 +3533,7 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 			c.infer_types(mut ctx, sm.string_index_ty, inst_tpl, contravariant, depth + 1)
 		}
 		if sm.has_number_index && sm.number_index_ty != mem.nil_type_id {
-			mut inst_tpl := if map_tp != mem.nil_type_id {
+			mut inst_tpl := if tpl_refs_map_tp {
 				c.instantiate_type(tpl_ty, c.store.create_simple_type_mapper(map_tp,
 					c.store.number_type))
 			} else {
@@ -3823,6 +3979,25 @@ fn (mut c Checker) build_heritage_src_mapper_slow(sd &TypeData) MapperId {
 }
 
 @[noinline]
+fn (mut c Checker) infer_base_get_heritage_elem_slow(ht mem.NodeId) mem.TypeId {
+	return c.get_type_from_heritage_clause_element(ht)
+}
+
+@[noinline]
+fn (mut c Checker) infer_base_instantiate_slow(bty mem.TypeId, sd &TypeData, mut src_mapper &MapperId, mut mapper_built &bool) mem.TypeId {
+	if !unsafe { *mapper_built } {
+		unsafe {
+			*mapper_built = true
+			*src_mapper = c.build_heritage_src_mapper_slow(sd)
+		}
+	}
+	if unsafe { *src_mapper } != nil_mapper_id {
+		return c.instantiate_type(bty, unsafe { *src_mapper })
+	}
+	return bty
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) bool {
 	if depth >= 6 {
 		return false
@@ -3888,18 +4063,22 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 			n_ht := sf.tree.list_len(ht_list)
 			for hi in 0 .. n_ht {
 				ht := sf.tree.list_at(ht_list, hi)
-				mut bty := c.get_type_from_heritage_clause_element(ht)
+				mut bty := c.infer_base_get_heritage_elem_slow(ht)
 				if bty == mem.nil_type_id {
 					continue
 				}
+				ubd := c.store.get(bty)
+				if can_cache && ubd.kind == .type_reference && ubd.type0 != mem.nil_type_id
+					&& ubd.type0 != td.type0 && !c.same_target_symbol(ubd.type0, td.type0)
+					&& (c.store.get(ubd.type0).object_flags & of_alias_target) == 0 {
+					sub_miss_key := (u64(1) << 63) | (u64(u32(ubd.type0)) << 32) | u64(u32(td.type0))
+					if c.base_rel_miss_cache.contains(sub_miss_key) {
+						continue
+					}
+				}
 				if (c.store.known_tp_var_mask(bty) & 1) == 0 {
-					if !mapper_built {
-						mapper_built = true
-						src_mapper = c.build_heritage_src_mapper_slow(sd)
-					}
-					if src_mapper != nil_mapper_id {
-						bty = c.instantiate_type(bty, src_mapper)
-					}
+					bty = c.infer_base_instantiate_slow(bty, sd, mut &src_mapper,
+						mut &mapper_built)
 				}
 				bd := c.store.get(bty)
 				if bd.kind == .type_reference && c.same_target_symbol(bd.type0, td.type0) {
@@ -5110,6 +5289,8 @@ fn (mut c Checker) infer_ret_ctx_with_defaults(mut ret_ctx InferenceContext, ctx
 				if inst_ret != mem.nil_type_id && inst_ret != raw_sig_ret {
 					ret_ctx.visited_pos_few = 0
 					ret_ctx.visited_neg_few = 0
+					ret_ctx.visited_pos_small_len = 0
+					ret_ctx.visited_neg_small_len = 0
 					if ret_ctx.visited_pos.count() > 0 {
 						ret_ctx.visited_pos.clear()
 					}
@@ -5797,6 +5978,9 @@ fn (mut c Checker) resolve_sig_this_infer_slow(call_expr mem.NodeId, raw_sig_thi
 
 @[noinline]
 fn (mut c Checker) resolve_sig_ctx_ret_setup_slow(sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, has_rest bool, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (&InferenceContext, bool, bool, MapperId) {
+	if !c.ctx_has_type_param(mut ctx, raw_sig_ret) {
+		return unsafe { &ctx }, false, false, nil_mapper_id
+	}
 	mut has_ret_sensitive_arg := false
 	for i, arg in args {
 		ak := c.sf.kind(binder.skip_parentheses(c.sf, arg))
@@ -5988,17 +6172,18 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 	if raw_sig_this != mem.nil_type_id {
 		c.resolve_sig_this_infer_slow(call_expr, raw_sig_this, mut ctx)
 	}
-	ctx_ret := c.get_contextual_type_for_node(call_expr)
+	raw_sig_ret := c.get_sig_ret_type(sig_id)
+	ctx_ret := if raw_sig_ret != mem.nil_type_id
+		&& (c.store.known_tp_var_mask(raw_sig_ret) & 4) == 0 {
+		c.get_contextual_type_for_node(call_expr)
+	} else {
+		mem.nil_type_id
+	}
 	mut ret_ctx := ctx
 	mut ret_pooled := false
 	mut has_ret_ctx := false
 	mut ret_mapper := nil_mapper_id
-	raw_sig_ret := if ctx_ret != mem.nil_type_id {
-		c.get_sig_ret_type(sig_id)
-	} else {
-		mem.nil_type_id
-	}
-	if ctx_ret != mem.nil_type_id && raw_sig_ret != mem.nil_type_id {
+	if ctx_ret != mem.nil_type_id {
 		ret_ctx, ret_pooled, has_ret_ctx, ret_mapper = c.resolve_sig_ctx_ret_setup_slow(sig_id,
 			type_params, args, has_rest, ctx_ret, raw_sig_ret, mut ctx)
 	}
