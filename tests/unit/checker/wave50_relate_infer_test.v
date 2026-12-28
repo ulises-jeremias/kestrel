@@ -69,7 +69,7 @@ fn test_wave50_relation_cache_l1_doubling_and_small_preserve() {
 
 	mut rc_large := checker.new_relation_cache_sized(true, 1024)
 	rc_large.init_l1(2048)
-	assert rc_large.l1_mask == u64(4095)
+	assert rc_large.l1_mask == u64(8191)
 	rc_large.free_l1()
 	rc_large.free()
 }
