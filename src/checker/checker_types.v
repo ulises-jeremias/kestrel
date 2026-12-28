@@ -211,8 +211,11 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 			return GlobalSymbolId(cached - 1)
 		}
 	}
+	k := c.sf.kind(node)
+	no_local_syms := c.bf.symbols.items.len <= 1
 	share_cross_file := rkey != 0
 		&& (c.file_idx != c.checking_file_idx || c.sf.is_declaration_file)
+		&& !(k == .identifier && no_local_syms)
 	if share_cross_file {
 		if sc := c.store.shared_resolved_sym_cache.get(rkey) {
 			c.res_sym_l1_put(rkey, sc)
@@ -234,10 +237,13 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 			return GlobalSymbolId(sc - 1)
 		}
 	}
-	k := c.sf.kind(node)
 	res_gid := if k == .identifier {
 		atom := c.sf.tree.identifier_atom(node)
-		r := c.resolve_name_atom(node, atom, leaf_meaning)
+		r := if no_local_syms {
+			c.resolve_global_name_atom(atom, leaf_meaning)
+		} else {
+			c.resolve_name_atom(node, atom, leaf_meaning)
+		}
 		if r == nil_global_symbol_id && atom != mem.empty_atom_id && atom == c.jsx_atom {
 			c.get_jsx_namespace_symbol()
 		} else {
@@ -248,7 +254,7 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	}
 	if rkey != 0 {
 		mut val := u32(res_gid) + 1
-		if share_cross_file {
+		if share_cross_file && (res_gid != nil_global_symbol_id || k != .identifier) {
 			val = c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
 		}
 		c.res_sym_l1_put(rkey, val)
@@ -545,15 +551,30 @@ fn (mut c Checker) bf_has_mod_decls_cached(ring &UnionCallRing) bool {
 	return c.compute_bf_has_mod_decls()
 }
 
+@[inline]
+fn (c &Checker) resolve_global_name_atom(atom mem.AtomId, meaning binder.SymbolFlags) GlobalSymbolId {
+	if atom == mem.empty_atom_id {
+		return nil_global_symbol_id
+	}
+	ggid := c.env.lookup_global_atom(atom)
+	if ggid != nil_global_symbol_id && (c.env.symbol_flags(ggid) & meaning) != 0 {
+		return ggid
+	}
+	return nil_global_symbol_id
+}
+
 @[noinline]
 pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, meaning binder.SymbolFlags) GlobalSymbolId {
 	if atom == mem.empty_atom_id || isnil(c.bf) {
 		return nil_global_symbol_id
 	}
+	if c.bf.symbols.items.len <= 1 {
+		return c.resolve_global_name_atom(atom, meaning)
+	}
 	if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
 		c.sync_cur_nr_fast()
 	}
-	mut skip_local := c.bf.symbols.items.len <= 1 && atom != c.cur_nr.const_atom
+	mut skip_local := false
 	mut ring := unsafe { &UnionCallRing(nil) }
 	if !skip_local {
 		ring = unsafe { c.worker_ring() }
@@ -5895,6 +5916,197 @@ fn (c &Checker) sort_union_members_qsort_keys(mut arr []mem.TypeId, keys &u64, l
 	}
 }
 
+@[noinline]
+fn (c &Checker) union_cmp_struct_slow(a mem.TypeId, b mem.TypeId, depth int) int {
+	if a == b || depth >= 3 {
+		return 0
+	}
+	ta := c.store.get(a)
+	tb := c.store.get(b)
+	if int(ta.kind) != int(tb.kind) {
+		return if int(ta.kind) < int(tb.kind) { -1 } else { 1 }
+	}
+	match ta.kind {
+		.intrinsic {
+			if int(ta.intrinsic) != int(tb.intrinsic) {
+				return if int(ta.intrinsic) < int(tb.intrinsic) { -1 } else { 1 }
+			}
+			return 0
+		}
+		.literal {
+			if ta.literal_kind != tb.literal_kind {
+				return if int(ta.literal_kind) < int(tb.literal_kind) { -1 } else { 1 }
+			}
+			match ta.literal_kind {
+				.string, .big_int {
+					if ta.scalar0 != tb.scalar0 {
+						sa := c.atom_text(mem.AtomId(ta.scalar0))
+						sb := c.atom_text(mem.AtomId(tb.scalar0))
+						if sa != sb {
+							return if inline_str_less(sa, sb) { -1 } else { 1 }
+						}
+					}
+				}
+				.number {
+					va := ta.f64_val()
+					vb := tb.f64_val()
+					if va != vb {
+						return if va < vb { -1 } else { 1 }
+					}
+				}
+				.boolean {
+					if ta.scalar0 != tb.scalar0 {
+						return if ta.scalar0 < tb.scalar0 { -1 } else { 1 }
+					}
+				}
+				else {}
+			}
+			if ta.symbol != tb.symbol {
+				return if ta.symbol < tb.symbol { -1 } else { 1 }
+			}
+			return 0
+		}
+		.type_parameter {
+			if ta.symbol != tb.symbol {
+				return if ta.symbol < tb.symbol { -1 } else { 1 }
+			}
+			c0 := c.union_cmp_struct_slow(ta.type0, tb.type0, depth + 1)
+			if c0 != 0 {
+				return c0
+			}
+			return c.union_cmp_struct_slow(ta.type1, tb.type1, depth + 1)
+		}
+		.interface {
+			if ta.symbol != tb.symbol {
+				return if ta.symbol < tb.symbol { -1 } else { 1 }
+			}
+			if ta.object_flags != tb.object_flags {
+				return if ta.object_flags < tb.object_flags { -1 } else { 1 }
+			}
+			return 0
+		}
+		.type_reference {
+			if ta.type0 != tb.type0 {
+				sa := if ta.symbol != nil_global_symbol_id {
+					ta.symbol
+				} else if ta.type0 != mem.nil_type_id {
+					c.store.get(ta.type0).symbol
+				} else {
+					nil_global_symbol_id
+				}
+				sb := if tb.symbol != nil_global_symbol_id {
+					tb.symbol
+				} else if tb.type0 != mem.nil_type_id {
+					c.store.get(tb.type0).symbol
+				} else {
+					nil_global_symbol_id
+				}
+				if sa != sb {
+					return if sa < sb { -1 } else { 1 }
+				}
+			}
+			if ta.scalar1 != tb.scalar1 {
+				return if ta.scalar1 < tb.scalar1 { -1 } else { 1 }
+			}
+			for i in 0 .. ta.scalar1 {
+				ci := c.union_cmp_struct_slow(c.store.type_list_at(ta.scalar0 + i),
+					c.store.type_list_at(tb.scalar0 + i), depth + 1)
+				if ci != 0 {
+					return ci
+				}
+			}
+			return 0
+		}
+		else {
+			if ta.flags != tb.flags {
+				return if ta.flags < tb.flags { -1 } else { 1 }
+			}
+			if ta.symbol != tb.symbol {
+				return if ta.symbol < tb.symbol { -1 } else { 1 }
+			}
+			if ta.scalar1 != tb.scalar1 {
+				return if ta.scalar1 < tb.scalar1 { -1 } else { 1 }
+			}
+			if ta.kind in [.union, .intersection, .template_literal] {
+				for i in 0 .. ta.scalar1 {
+					ci := c.union_cmp_struct_slow(c.store.type_list_at(ta.scalar0 + i),
+						c.store.type_list_at(tb.scalar0 + i), depth + 1)
+					if ci != 0 {
+						return ci
+					}
+				}
+				return 0
+			}
+			if ta.kind == .tuple {
+				for i in 0 .. ta.scalar1 {
+					ea := c.store.tuple_elem_at(ta.scalar0 + i)
+					eb := c.store.tuple_elem_at(tb.scalar0 + i)
+					if ea.flags != eb.flags {
+						return if ea.flags < eb.flags { -1 } else { 1 }
+					}
+					ci := c.union_cmp_struct_slow(ea.element_type, eb.element_type,
+						depth + 1)
+					if ci != 0 {
+						return ci
+					}
+				}
+				return 0
+			}
+			if ta.kind == .conditional {
+				for k_c in 0 .. 4 {
+					ca := match k_c {
+						0 { ta.type0 }
+						1 { ta.type1 }
+						2 { ta.type2 }
+						else { ta.type3 }
+					}
+					cb := match k_c {
+						0 { tb.type0 }
+						1 { tb.type1 }
+						2 { tb.type2 }
+						else { tb.type3 }
+					}
+					ci := c.union_cmp_struct_slow(ca, cb, depth + 1)
+					if ci != 0 {
+						return ci
+					}
+				}
+				return 0
+			}
+			if ta.kind in [.indexed_access, .substitution] {
+				c0 := c.union_cmp_struct_slow(ta.type0, tb.type0, depth + 1)
+				if c0 != 0 {
+					return c0
+				}
+				return c.union_cmp_struct_slow(ta.type1, tb.type1, depth + 1)
+			}
+			if ta.kind in [.index, .string_mapping] {
+				return c.union_cmp_struct_slow(ta.type0, tb.type0, depth + 1)
+			}
+			if ta.kind == .object {
+				if ta.object_flags != tb.object_flags {
+					return if ta.object_flags < tb.object_flags { -1 } else { 1 }
+				}
+				if (ta.object_flags & of_single_signature_type) != 0 {
+					sa := c.store.get_sig(mem.SignatureId(ta.scalar0))
+					sb := c.store.get_sig(mem.SignatureId(tb.scalar0))
+					if sa.file_id != sb.file_id {
+						return if sa.file_id < sb.file_id { -1 } else { 1 }
+					}
+					if sa.decl_node != sb.decl_node {
+						return if sa.decl_node < sb.decl_node { -1 } else { 1 }
+					}
+					if sa.params_len != sb.params_len {
+						return if sa.params_len < sb.params_len { -1 } else { 1 }
+					}
+				}
+				return c.union_cmp_struct_slow(ta.type0, tb.type0, depth + 1)
+			}
+			return 0
+		}
+	}
+}
+
 fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 	if a == b {
 		return false
@@ -5966,6 +6178,10 @@ fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 			if ta.scalar1 != tb.scalar1 {
 				return ta.scalar1 < tb.scalar1
 			}
+			cmp := c.union_cmp_struct_slow(a, b, 0)
+			if cmp != 0 {
+				return cmp < 0
+			}
 		}
 		else {
 			if ta.flags != tb.flags {
@@ -5976,6 +6192,10 @@ fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 			}
 			if ta.scalar1 != tb.scalar1 {
 				return ta.scalar1 < tb.scalar1
+			}
+			cmp := c.union_cmp_struct_slow(a, b, 0)
+			if cmp != 0 {
+				return cmp < 0
 			}
 		}
 	}
