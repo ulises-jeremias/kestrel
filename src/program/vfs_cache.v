@@ -1168,31 +1168,186 @@ pub fn (c &ShardedDirCache) use_case_sensitive_file_names() bool {
 	return c.base.use_case_sensitive_file_names()
 }
 
+struct SingleDentsState {
+mut:
+	val i64
+}
+
+const g_single_dents_state = &SingleDentsState{}
+
+fn mount_is_pseudo_or_sys(mp string) bool {
+	return mp == '/proc' || mp.starts_with('/proc/') || mp == '/sys' || mp.starts_with('/sys/')
+		|| mp == '/dev' || mp.starts_with('/dev/') || mp == '/run' || mp.starts_with('/run/')
+		|| mp == '/boot' || mp.starts_with('/boot/')
+}
+
+fn fstype_is_local_single_dents(ft string) bool {
+	return ft == 'ext4' || ft == 'ext3' || ft == 'ext2' || ft == 'xfs' || ft == 'btrfs'
+		|| ft == 'tmpfs'
+}
+
+@[noinline]
+fn init_single_dents_state() i64 {
+	$if linux && !freestanding && !syscalls {
+		fd := int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), c'/proc/self/mounts', voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+		if fd < 0 {
+			stdatomic.store_i64(&unsafe { g_single_dents_state }.val, 2)
+			return 2
+		}
+		buf := unsafe { &u8(mem.alloc_noscan_raw(32768)) }
+		if isnil(buf) {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			stdatomic.store_i64(&unsafe { g_single_dents_state }.val, 2)
+			return 2
+		}
+		mut total := 0
+		for total < 32767 {
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(buf + total), voidptr(i64(32767 - total))) })
+			if n < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				break
+			}
+			if n == 0 {
+				break
+			}
+			total += n
+		}
+		unsafe {
+			C.syscall(C.SYS_close, voidptr(i64(fd)))
+		}
+		mut res_v := i64(2)
+		if total > 0 && total < 32767 {
+			unsafe {
+				buf[total] = 0
+			}
+			content := unsafe { tos(buf, total) }
+			mut saw_valid_root := false
+			mut all_ok := true
+			for line in content.split_into_lines() {
+				parts := line.fields()
+				if parts.len < 3 {
+					continue
+				}
+				mp := parts[1]
+				ft := parts[2]
+				if mount_is_pseudo_or_sys(mp) {
+					continue
+				}
+				if !fstype_is_local_single_dents(ft) {
+					all_ok = false
+					break
+				}
+				if mp == '/' || mp == '/home' || mp == '/tmp' {
+					saw_valid_root = true
+				}
+			}
+			if all_ok && saw_valid_root {
+				res_v = 1
+			}
+		}
+		unsafe {
+			mem.free_noscan(buf)
+		}
+		stdatomic.store_i64(&unsafe { g_single_dents_state }.val, res_v)
+		return res_v
+	}
+	return 2
+}
+
+@[inline]
+fn can_use_single_getdents_for_dir(dir string) bool {
+	if dir.len < 2 || dir[0] != `/` {
+		return false
+	}
+	if dir.starts_with('/run') || dir.starts_with('/proc') || dir.starts_with('/sys')
+		|| dir.starts_with('/dev') || dir.starts_with('/boot') {
+		return false
+	}
+	mut v := stdatomic.load_i64(&unsafe { g_single_dents_state }.val)
+	if v == 0 {
+		v = init_single_dents_state()
+	}
+	return v == 1
+}
+
+@[noinline]
+fn linux_newfstatat_nonnul(path string, st &C.stat, flags int) int {
+	$if linux && !freestanding && !syscalls {
+		tls_ptr := fs.get_os_read_tls_scratch()
+		if !isnil(tls_ptr) && path.len < 65536 {
+			unsafe {
+				C.memcpy(tls_ptr, path.str, path.len)
+				tls_ptr[path.len] = 0
+				return int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(tls_ptr),
+					voidptr(st), voidptr(i64(flags))))
+			}
+		}
+		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(path.len + 1))) }
+		if isnil(buf) {
+			return -1
+		}
+		unsafe {
+			C.memcpy(buf, path.str, path.len)
+			buf[path.len] = 0
+		}
+		rc := int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(buf), voidptr(st), voidptr(i64(flags))) })
+		unsafe {
+			mem.free_noscan(buf)
+		}
+		return rc
+	}
+	_ = path
+	_ = st
+	_ = flags
+	return -1
+}
+
+@[noinline]
+fn linux_readlinkat_nonnul(path string, link_buf &u8, cap int) int {
+	$if linux && !freestanding && !syscalls {
+		tls_ptr := fs.get_os_read_tls_scratch()
+		if !isnil(tls_ptr) && path.len < 65536 {
+			unsafe {
+				C.memcpy(tls_ptr, path.str, path.len)
+				tls_ptr[path.len] = 0
+				return int(C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(tls_ptr),
+					voidptr(link_buf), voidptr(i64(cap))))
+			}
+		}
+		buf := unsafe { &u8(mem.alloc_noscan_raw(uint(path.len + 1))) }
+		if isnil(buf) {
+			return -1
+		}
+		unsafe {
+			C.memcpy(buf, path.str, path.len)
+			buf[path.len] = 0
+		}
+		rc := int(unsafe { C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(buf), voidptr(link_buf), voidptr(i64(cap))) })
+		unsafe {
+			mem.free_noscan(buf)
+		}
+		return rc
+	}
+	_ = path
+	_ = link_buf
+	_ = cap
+	return -1
+}
+
 fn (c &ShardedDirCache) probe_os_kind(path string) u8 {
 	if path.len == 0 {
 		return vfs_kind_missing
 	}
 	$if linux && !freestanding && !syscalls {
 		mut s := C.stat{}
-		mut rc := -1
-		mut buf := [4096]u8{}
-		mut use_buf := false
-		unsafe {
-			if path.str[path.len] == 0 {
-				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-					voidptr(&s), voidptr(i64(0x100))))
-			} else if path.len < 4096 {
-				C.memcpy(&buf[0], path.str, path.len)
-				buf[path.len] = 0
-				use_buf = true
-				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-					voidptr(&s), voidptr(i64(0x100))))
-			} else {
-				pz := path.clone()
-				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(pz.str),
-					voidptr(&s), voidptr(i64(0x100))))
-				pz.free()
-			}
+		rc := if unsafe { path.str[path.len] == 0 } {
+			int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&s), voidptr(i64(0x100))) })
+		} else {
+			linux_newfstatat_nonnul(path, &s, 0x100)
 		}
 		if rc != 0 {
 			return vfs_kind_missing
@@ -1205,20 +1360,10 @@ fn (c &ShardedDirCache) probe_os_kind(path string) u8 {
 			return vfs_kind_file
 		}
 		if m == os.s_iflnk {
-			mut rc2 := -1
-			unsafe {
-				if use_buf {
-					rc2 = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-						voidptr(&s), voidptr(i64(0))))
-				} else if path.str[path.len] == 0 {
-					rc2 = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-						voidptr(&s), voidptr(i64(0))))
-				} else {
-					pz := path.clone()
-					rc2 = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(pz.str),
-						voidptr(&s), voidptr(i64(0))))
-					pz.free()
-				}
+			rc2 := if unsafe { path.str[path.len] == 0 } {
+				int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&s), voidptr(i64(0))) })
+			} else {
+				linux_newfstatat_nonnul(path, &s, 0)
 			}
 			if rc2 != 0 {
 				return vfs_kind_missing
@@ -1264,23 +1409,10 @@ fn (c &ShardedDirCache) probe_os_kind_symlink_target(path string) u8 {
 	}
 	$if linux && !freestanding && !syscalls {
 		mut s := C.stat{}
-		mut rc := -1
-		unsafe {
-			if path.str[path.len] == 0 {
-				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-					voidptr(&s), voidptr(i64(0))))
-			} else if path.len < 4096 {
-				mut buf := [4096]u8{}
-				C.memcpy(&buf[0], path.str, path.len)
-				buf[path.len] = 0
-				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-					voidptr(&s), voidptr(i64(0))))
-			} else {
-				pz := path.clone()
-				rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(pz.str),
-					voidptr(&s), voidptr(i64(0))))
-				pz.free()
-			}
+		rc := if unsafe { path.str[path.len] == 0 } {
+			int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&s), voidptr(i64(0))) })
+		} else {
+			linux_newfstatat_nonnul(path, &s, 0)
 		}
 		if rc != 0 {
 			return vfs_kind_missing
@@ -1411,6 +1543,10 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 				return unsafe { nil }, 0, 0, false
 			}
 			n1 += nr
+			if head_cap >= 65536 && head_cap - n1 >= 1024 && can_use_single_getdents_for_dir(dir) {
+				eof = true
+				break
+			}
 		}
 		if n1 <= 0 && eof {
 			unsafe {
@@ -2500,6 +2636,104 @@ fn realpath_target_has_inner_dotdot(buf &u8, n int) bool {
 	return false
 }
 
+@[noinline]
+fn (c &ShardedDirCache) resolve_realpath_symlink_linux(path string, key_owned string, si int, psi int, parent_len int, full_h u64, orig_kind u8, depth int) ?string {
+	$if linux && !freestanding && !syscalls {
+		mut link_buf := [4096]u8{}
+		nlink := if unsafe { path.str[path.len] == 0 } {
+			int(unsafe { C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(path.str), voidptr(&link_buf[0]), voidptr(i64(4095))) })
+		} else {
+			linux_readlinkat_nonnul(path, &link_buf[0], 4095)
+		}
+		if nlink <= 0 || nlink >= 4095 || realpath_target_has_inner_dotdot(&link_buf[0], nlink) {
+			return none
+		}
+		unsafe {
+			link_buf[nlink] = 0
+		}
+		mut self := unsafe { c }
+		norm_target := if link_buf[0] == `/` {
+			fs.normalize_path(unsafe { tos(&link_buf[0], nlink).clone() })
+		} else {
+			target_s := unsafe { tos(&link_buf[0], nlink) }
+			mut real_parent := ''
+			if parent_len == 1 {
+				real_parent = '/'
+			} else {
+				parent_view := unsafe {
+					string{
+						str:    path.str
+						len:    parent_len
+						is_lit: 1
+					}
+				}
+				p_si := vfs_shard_idx(parent_view)
+				self.shards[p_si].mu.rlock()
+				if !isnil(self.shards[p_si].extra) {
+					if pv := self.shards[p_si].extra.realpath_[parent_view] {
+						real_parent = pv
+					}
+				}
+				self.shards[p_si].mu.runlock()
+				if real_parent == '' {
+					parent_owned := path[..parent_len].clone()
+					real_parent = self.resolve_realpath_fast_linux(parent_owned, depth + 1) or {
+						return none
+					}
+				}
+			}
+			joined := if real_parent == '/' {
+				'/' + target_s
+			} else {
+				real_parent + '/' + target_s
+			}
+			fs.normalize_path(joined)
+		}
+		res := self.resolve_realpath_fast_linux(norm_target, depth + 1) or { return none }
+		if orig_kind == vfs_kind_symlink {
+			t_plen, t_can, t_ph, t_fh := split_parent_and_hash(norm_target)
+			if t_can {
+				t_psi := int(u32(t_ph) & vfs_shard_mask)
+				self.shards[t_psi].mu.rlock()
+				tk := self.shards[t_psi].kind_.get_with_split_hash(norm_target, t_plen,
+					t_fh)
+				self.shards[t_psi].mu.runlock()
+				if tk != 0 {
+					upgraded := if vfs_kind_is_dir(tk) {
+						vfs_kind_sym_dir
+					} else if vfs_kind_is_file(tk) {
+						vfs_kind_sym_file
+					} else {
+						u8(0)
+					}
+					if upgraded != 0 {
+						self.shards[psi].mu.lock()
+						if self.shards[psi].kind_.get_with_split_hash(key_owned, parent_len,
+							full_h) == vfs_kind_symlink {
+							self.shards[psi].kind_.set_with_hash(key_owned, full_h, upgraded)
+						}
+						self.shards[psi].mu.unlock()
+					}
+				}
+			}
+		}
+		self.shards[si].mu.lock()
+		mut ex := self.shards[si].ensure_extra()
+		ex.realpath_[key_owned] = res
+		self.shards[si].mu.unlock()
+		return res
+	}
+	_ = path
+	_ = key_owned
+	_ = si
+	_ = psi
+	_ = parent_len
+	_ = full_h
+	_ = orig_kind
+	_ = depth
+	return none
+}
+
 fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?string {
 	$if linux && !freestanding && !syscalls {
 		if depth > 32 || !c.is_os_fs || path.len <= 1 || path[0] != `/` || needs_path_norm(path) {
@@ -2525,20 +2759,13 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 		mut kind := self.shards[psi].kind_.get_with_split_hash(path, parent_len, full_h)
 		self.shards[psi].mu.runlock()
 		mut probed_kind := u8(0)
+		mut probed_stat := fs.FileStat{}
 		if kind == 0 {
 			mut lst := C.stat{}
-			mut rc := -1
-			unsafe {
-				if path.str[path.len] == 0 {
-					rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-						voidptr(&lst), voidptr(i64(0x100))))
-				} else if path.len < 4096 {
-					mut buf := [4096]u8{}
-					C.memcpy(&buf[0], path.str, path.len)
-					buf[path.len] = 0
-					rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-						voidptr(&lst), voidptr(i64(0x100))))
-				}
+			rc := if unsafe { path.str[path.len] == 0 } {
+				int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&lst), voidptr(i64(0x100))) })
+			} else {
+				linux_newfstatat_nonnul(path, &lst, 0x100)
 			}
 			if rc != 0 {
 				err_no := C.errno
@@ -2556,9 +2783,27 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 			if lm == os.s_ifdir {
 				kind = vfs_kind_dir
 				probed_kind = vfs_kind_dir
+				probed_stat = fs.FileStat{
+					exists:     true
+					is_dir:     true
+					is_file:    false
+					is_symlink: false
+					size:       u64(lst.st_size)
+					mtime_sec:  i64(lst.st_mtime)
+					mtime_ns:   0
+				}
 			} else if lm == os.s_ifreg {
 				kind = vfs_kind_file
 				probed_kind = vfs_kind_file
+				probed_stat = fs.FileStat{
+					exists:     true
+					is_dir:     false
+					is_file:    true
+					is_symlink: false
+					size:       u64(lst.st_size)
+					mtime_sec:  i64(lst.st_mtime)
+					mtime_ns:   0
+				}
 			} else if lm == os.s_iflnk {
 				kind = vfs_kind_symlink
 				probed_kind = vfs_kind_symlink
@@ -2622,74 +2867,24 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 				self.shards[si].mu.lock()
 				mut ex := self.shards[si].ensure_extra()
 				ex.realpath_[key_owned] = res
+				if probed_stat.exists && key_owned !in ex.stat_ {
+					ex.stat_[key_owned] = probed_stat
+				}
+				self.shards[si].mu.unlock()
+			} else if probed_stat.exists {
+				self.shards[si].mu.lock()
+				mut ex := self.shards[si].ensure_extra()
+				if key_owned !in ex.stat_ {
+					ex.stat_[key_owned] = probed_stat
+				}
 				self.shards[si].mu.unlock()
 			}
 			return res
 		}
 
 		if kind == vfs_kind_symlink || kind == vfs_kind_sym_dir || kind == vfs_kind_sym_file {
-			mut link_buf := [4096]u8{}
-			mut nlink := -1
-			unsafe {
-				if path.str[path.len] == 0 {
-					nlink = int(C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(path.str),
-						voidptr(&link_buf[0]), voidptr(i64(4095))))
-				} else if path.len < 4096 {
-					mut pbuf := [4096]u8{}
-					C.memcpy(&pbuf[0], path.str, path.len)
-					pbuf[path.len] = 0
-					nlink = int(C.syscall(C.SYS_readlinkat, voidptr(i64(-100)), voidptr(&pbuf[0]),
-						voidptr(&link_buf[0]), voidptr(i64(4095))))
-				}
-			}
-			if nlink <= 0 || nlink >= 4095 || realpath_target_has_inner_dotdot(&link_buf[0], nlink) {
-				return none
-			}
-			unsafe {
-				link_buf[nlink] = 0
-			}
-			norm_target := if link_buf[0] == `/` {
-				fs.normalize_path(unsafe { tos(&link_buf[0], nlink).clone() })
-			} else {
-				target_s := unsafe { tos(&link_buf[0], nlink) }
-				mut real_parent := ''
-				if parent_len == 1 {
-					real_parent = '/'
-				} else {
-					parent_view := unsafe {
-						string{
-							str:    path.str
-							len:    parent_len
-							is_lit: 1
-						}
-					}
-					p_si := vfs_shard_idx(parent_view)
-					self.shards[p_si].mu.rlock()
-					if !isnil(self.shards[p_si].extra) {
-						if pv := self.shards[p_si].extra.realpath_[parent_view] {
-							real_parent = pv
-						}
-					}
-					self.shards[p_si].mu.runlock()
-					if real_parent == '' {
-						parent_owned := path[..parent_len].clone()
-						real_parent = self.resolve_realpath_fast_linux(parent_owned,
-							depth + 1) or { return none }
-					}
-				}
-				joined := if real_parent == '/' {
-					'/' + target_s
-				} else {
-					real_parent + '/' + target_s
-				}
-				fs.normalize_path(joined)
-			}
-			res := self.resolve_realpath_fast_linux(norm_target, depth + 1) or { return none }
-			self.shards[si].mu.lock()
-			mut ex := self.shards[si].ensure_extra()
-			ex.realpath_[key_owned] = res
-			self.shards[si].mu.unlock()
-			return res
+			return self.resolve_realpath_symlink_linux(path, key_owned, si, psi, parent_len,
+				full_h, kind, depth)
 		}
 	}
 	_ = path
@@ -2762,39 +2957,54 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 	mut res := fs.FileStat{}
 	$if linux && !freestanding && !syscalls {
 		if self.is_os_fs && path.len > 0 {
-			mut lst := C.stat{}
-			mut lrc := -1
-			unsafe {
-				if path.str[path.len] == 0 {
-					lrc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-						voidptr(&lst), voidptr(i64(0x100))))
-				} else if path.len < 4096 {
-					mut buf := [4096]u8{}
-					C.memcpy(&buf[0], path.str, path.len)
-					buf[path.len] = 0
-					lrc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-						voidptr(&lst), voidptr(i64(0x100))))
+			mut norm := ''
+			mut parent_len := 0
+			mut can_dir := false
+			mut parent_h := u64(0)
+			mut full_h := u64(0)
+			mut psi := 0
+			if en {
+				norm = trim_trailing_sep_fast(path)
+				if !needs_path_norm(norm) {
+					parent_len, can_dir, parent_h, full_h = split_parent_and_hash(norm)
+					if can_dir {
+						psi = int(u32(parent_h) & vfs_shard_mask)
+						self.shards[psi].mu.rlock()
+						k_known := self.shards[psi].kind_.get_with_split_hash(norm, parent_len,
+							full_h)
+						self.shards[psi].mu.runlock()
+						if k_known == vfs_kind_missing {
+							return fs.FileStat{}
+						}
+					}
 				}
 			}
+			mut lst := C.stat{}
+			lrc := if unsafe { path.str[path.len] == 0 } {
+				int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&lst), voidptr(i64(0x100))) })
+			} else {
+				linux_newfstatat_nonnul(path, &lst, 0x100)
+			}
+			mut kind_val := u8(0)
+			mut miss_errno := 0
 			if lrc == 0 {
 				lm := lst.st_mode & os.s_ifmt
 				if lm == os.s_iflnk {
 					mut st := C.stat{}
-					mut rc := -1
-					unsafe {
-						if path.str[path.len] == 0 {
-							rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str),
-								voidptr(&st), voidptr(i64(0))))
-						} else if path.len < 4096 {
-							mut buf := [4096]u8{}
-							C.memcpy(&buf[0], path.str, path.len)
-							buf[path.len] = 0
-							rc = int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(&buf[0]),
-								voidptr(&st), voidptr(i64(0))))
-						}
+					rc := if unsafe { path.str[path.len] == 0 } {
+						int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&st), voidptr(i64(0))) })
+					} else {
+						linux_newfstatat_nonnul(path, &st, 0)
 					}
 					if rc == 0 {
 						m := st.st_mode & os.s_ifmt
+						kind_val = if m == os.s_ifdir {
+							vfs_kind_sym_dir
+						} else if m == os.s_ifreg {
+							vfs_kind_sym_file
+						} else {
+							vfs_kind_symlink
+						}
 						res = fs.FileStat{
 							exists:     true
 							is_dir:     m == os.s_ifdir
@@ -2805,6 +3015,7 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 							mtime_ns:   0
 						}
 					} else {
+						kind_val = vfs_kind_symlink
 						res = fs.FileStat{
 							exists:     true
 							is_symlink: true
@@ -2814,6 +3025,13 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 						}
 					}
 				} else {
+					kind_val = if lm == os.s_ifdir {
+						vfs_kind_dir
+					} else if lm == os.s_ifreg {
+						vfs_kind_file
+					} else {
+						u8(0)
+					}
 					res = fs.FileStat{
 						exists:     true
 						is_dir:     lm == os.s_ifdir
@@ -2824,12 +3042,32 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 						mtime_ns:   0
 					}
 				}
+			} else {
+				miss_errno = C.errno
 			}
 			if en {
 				self.shards[si].mu.lock()
 				mut ex := self.shards[si].ensure_extra()
 				ex.stat_[path] = res
 				self.shards[si].mu.unlock()
+				if can_dir {
+					final_k := if lrc == 0 {
+						kind_val
+					} else if miss_errno == C.ENOENT || miss_errno == C.ENOTDIR {
+						vfs_kind_missing
+					} else {
+						u8(0)
+					}
+					if final_k != 0 {
+						self.shards[psi].mu.lock()
+						cur_k := self.shards[psi].kind_.get_with_split_hash(norm, parent_len,
+							full_h)
+						if cur_k == 0 || (cur_k == vfs_kind_symlink && final_k != vfs_kind_symlink) {
+							self.shards[psi].kind_.set_with_hash(norm, full_h, final_k)
+						}
+						self.shards[psi].mu.unlock()
+					}
+				}
 			}
 			return res
 		}
