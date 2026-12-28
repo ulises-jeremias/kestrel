@@ -235,12 +235,43 @@ fn cgroup_whole_cpus() ?int {
 	return none
 }
 
-pub fn effective_fast_cpus() int {
+fn detect_physical_cores() int {
 	nr := runtime.nr_cpus()
-	mut cpus := if nr > 16 {
-		16
-	} else if nr > 0 {
-		nr
+	$if linux {
+		if nr > 1 {
+			mut phys := 0
+			for i in 0 .. nr {
+				sib := os.read_file('/sys/devices/system/cpu/cpu${i}/topology/thread_siblings_list') or {
+					''
+				}
+				if sib.len > 0 {
+					trimmed := sib.trim_space()
+					mut end := 0
+					for end < trimmed.len && trimmed[end] >= `0` && trimmed[end] <= `9` {
+						end++
+					}
+					if end > 0 && trimmed[..end].int() == i {
+						phys++
+					}
+				}
+			}
+			if phys > 0 {
+				return phys
+			}
+		}
+	}
+	if nr > 8 {
+		return (nr + 1) / 2
+	}
+	return if nr > 0 { nr } else { 1 }
+}
+
+pub fn effective_fast_cpus() int {
+	phys := detect_physical_cores()
+	mut cpus := if phys > 12 {
+		12
+	} else if phys > 0 {
+		phys
 	} else {
 		1
 	}

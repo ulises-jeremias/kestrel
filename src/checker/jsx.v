@@ -236,20 +236,40 @@ fn (mut c Checker) check_jsx_children_arity_mismatch(target_props mem.TypeId, ch
 	}
 	mut has_array_part := false
 	mut has_non_array_part := false
-	if (c.store.flags(children_target_ty) & tf_union) != 0 {
-		members := c.get_union_members(children_target_ty)
-		for m in members {
-			if c.is_jsx_children_array_like(m) {
+	arity_key := u64(0x2_0000_0000) | u64(u32(children_target_ty))
+	if cached_mask := c.jsx_attr_prop_cache.get(arity_key) {
+		m_u32 := u32(cached_mask)
+		if (m_u32 & 3) == 3 {
+			return false
+		}
+		has_non_array_part = (m_u32 & 1) != 0
+		has_array_part = (m_u32 & 2) != 0
+	} else {
+		if (c.store.flags(children_target_ty) & tf_union) != 0 {
+			members := c.get_union_members(children_target_ty)
+			for m in members {
+				if c.is_jsx_children_array_like(m) {
+					has_array_part = true
+				} else {
+					has_non_array_part = true
+				}
+			}
+		} else {
+			if c.is_jsx_children_array_like(children_target_ty) {
 				has_array_part = true
 			} else {
 				has_non_array_part = true
 			}
 		}
-	} else {
-		if c.is_jsx_children_array_like(children_target_ty) {
-			has_array_part = true
-		} else {
-			has_non_array_part = true
+		mut mask := u32(0)
+		if has_non_array_part {
+			mask |= 1
+		}
+		if has_array_part {
+			mask |= 2
+		}
+		if mask != 0 {
+			c.jsx_attr_prop_cache.set(arity_key, mem.AtomId(mask))
 		}
 	}
 	src_children_ty := if has_children_in_provided && provided_children_ty != mem.nil_type_id {
@@ -481,7 +501,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 			} else {
 				c.check_expression(deferred_child_expr)
 			}
-			c.upsert_jsx_prop(mut attr_res.props, new_property_info(children_atom, ch_ty))
+			c.upsert_jsx_attr_prop(mut attr_res, new_property_info(children_atom, ch_ty))
 		}
 		if !did_recheck_skipped || deferred_child_expr != mem.nil_node_id {
 			provided_obj = c.create_anonymous_object_type(attr_res.props,
@@ -539,7 +559,9 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 @[inline]
 fn free_jsx_attr_res(mut attr_res JsxAttrCheckResult) {
 	unsafe {
-		attr_res.props.free()
+		if !attr_res.props_on_stack {
+			attr_res.props.free()
+		}
 		attr_res.skipped_attrs.free()
 	}
 }
@@ -784,7 +806,9 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 
 	// Build attribute object type and check against props_type (two-pass when generic tag needs inference)
 	defer_ctx_sensitive := sfc_has_tp && sfc_sig_id != mem.nil_signature_id
-	mut attr_res := c.check_jsx_attributes(attrs_node, props_type, defer_ctx_sensitive)
+	mut attr_props_buf := [8]PropertyInfo{}
+	mut attr_res := c.check_jsx_attributes_into(attrs_node, props_type, defer_ctx_sensitive,
+		unsafe { &attr_props_buf[0] }, 8)
 	children_prop_name, has_children_prop_name := c.get_jsx_children_prop_name()
 	children_atom := if has_children_prop_name {
 		c.get_jsx_children_atom(children_prop_name)
@@ -803,7 +827,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	mut has_children_in_provided := false
 	if has_children_prop_name && children_len > 0 && children_ty != mem.nil_type_id {
 		if !attr_res.props.any(it.name_atom == children_atom) {
-			attr_res.props << new_property_info(children_atom, children_ty)
+			append_jsx_prop(mut attr_res, new_property_info(children_atom, children_ty))
 		}
 		has_children_in_provided = true
 	} else if children_atom != mem.empty_atom_id {
@@ -811,12 +835,25 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	}
 	if props_type != mem.nil_type_id && (c.store.flags(props_type) & tf_any) == 0 && !attr_res.has_any_spread {
 		if !sfc_has_tp {
+			if attr_res.props.len == 0 && children_len == 0 {
+				m_key := u64(0x3_0000_0000) | u64(u32(props_type))
+				if cached_m := c.jsx_attr_prop_cache.get(m_key) {
+					if u32(cached_m) == 1 {
+						free_jsx_attr_res(mut attr_res)
+						return result_type
+					}
+				}
+			}
 			target_props := c.merge_jsx_intrinsic_attributes(props_type)
 			tpf := c.store.flags(target_props)
 			if (tpf & (tf_object | tf_intersection)) != 0 {
 				tm := c.resolve_structured_type_members(target_props)
 				if tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0
 					&& tm.props_len > 0 {
+					if !tm.has_required_prop {
+						c.jsx_attr_prop_cache.set(u64(0x3_0000_0000) | u64(u32(props_type)),
+							mem.AtomId(1))
+					}
 					mut all_req_present := !tm.has_required_prop
 					if tm.has_required_prop && !attr_res.has_spread && attr_res.props.len > 0 {
 						all_req_present = true
@@ -987,24 +1024,54 @@ fn (c &Checker) get_jsx_tag_name_text(tag_name mem.NodeId) string {
 struct JsxAttrCheckResult {
 mut:
 	props          []PropertyInfo
+	props_on_stack bool
 	has_spread     bool
 	has_any_spread bool
 	skipped_attrs  []int
 }
 
-fn (mut c Checker) upsert_jsx_prop(mut props []PropertyInfo, p PropertyInfo) {
+@[noinline]
+fn spill_jsx_props_to_heap(mut attr_res JsxAttrCheckResult, p PropertyInfo) {
+	new_cap := if attr_res.props.len < 8 { 16 } else { attr_res.props.len * 2 }
+	mut heap_props := []PropertyInfo{cap: new_cap}
+	for ep in attr_res.props {
+		heap_props << ep
+	}
+	heap_props << p
+	attr_res.props = heap_props
+	attr_res.props_on_stack = false
+}
+
+@[inline]
+fn append_jsx_prop(mut attr_res JsxAttrCheckResult, p PropertyInfo) {
+	if attr_res.props_on_stack {
+		if attr_res.props.len < attr_res.props.cap {
+			n := attr_res.props.len
+			unsafe {
+				(&PropertyInfo(attr_res.props.data))[n] = p
+				attr_res.props.len = n + 1
+			}
+			return
+		}
+		spill_jsx_props_to_heap(mut attr_res, p)
+		return
+	}
+	attr_res.props << p
+}
+
+fn (mut c Checker) upsert_jsx_attr_prop(mut attr_res JsxAttrCheckResult, p PropertyInfo) {
 	if p.name_atom != mem.empty_atom_id {
-		for i in 0 .. props.len {
-			if props[i].name_atom == p.name_atom {
-				props[i] = p
+		for i in 0 .. attr_res.props.len {
+			if attr_res.props[i].name_atom == p.name_atom {
+				attr_res.props[i] = p
 				return
 			}
 		}
 	}
-	props << p
+	append_jsx_prop(mut attr_res, p)
 }
 
-fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props mem.TypeId, defer_ctx_sensitive bool) JsxAttrCheckResult {
+fn (mut c Checker) check_jsx_attributes_into(attrs_node mem.NodeId, expected_props mem.TypeId, defer_ctx_sensitive bool, stack_buf &PropertyInfo, stack_cap int) JsxAttrCheckResult {
 	if attrs_node == mem.nil_node_id {
 		return JsxAttrCheckResult{}
 	}
@@ -1014,10 +1081,21 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 	} else {
 		0
 	}
-	mut out := if props_len > 0 { []PropertyInfo{cap: props_len} } else { []PropertyInfo{} }
-	mut skipped_attrs := []int{}
-	mut has_spread := false
-	mut has_any_spread := false
+	mut res := JsxAttrCheckResult{}
+	if props_len + 1 <= stack_cap && !isnil(stack_buf) {
+		res.props = unsafe {
+			array{
+				data:         voidptr(stack_buf)
+				len:          0
+				cap:          stack_cap
+				element_size: int(sizeof(PropertyInfo))
+				flags:        .noscan_data | .is_slice
+			}
+		}
+		res.props_on_stack = true
+	} else if props_len > 0 {
+		res.props = []PropertyInfo{cap: props_len}
+	}
 	for pi in 0 .. props_len {
 		attr := c.sf.tree.list_at(props_list_id, pi)
 		ak := c.sf.kind(attr)
@@ -1028,7 +1106,7 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 				&& c.sf.kind(init) == .jsx_expression {
 				expr := c.sf.tree.expression_of(init)
 				if expr != mem.nil_node_id && c.is_context_sensitive_expr(expr) {
-					skipped_attrs << pi
+					res.skipped_attrs << pi
 					continue
 				}
 			}
@@ -1062,31 +1140,26 @@ fn (mut c Checker) check_jsx_attributes(attrs_node mem.NodeId, expected_props me
 					val_ty = c.check_expression(init)
 				}
 			}
-			out << make_simple_prop(atom, nil_global_symbol_id, val_ty, 0, c.sf.file_id,
-				attr)
+			append_jsx_prop(mut res, make_simple_prop(atom, nil_global_symbol_id, val_ty,
+				0, c.sf.file_id, attr))
 		} else if ak == .jsx_spread_attribute {
-			has_spread = true
+			res.has_spread = true
 			expr := c.sf.tree.expression_of(attr)
 			sp_ty := c.check_expression(expr)
 			spf := c.store.flags(sp_ty)
 			if (spf & tf_any) != 0 {
-				has_any_spread = true
+				res.has_any_spread = true
 			} else if (spf & (tf_object | tf_intersection)) != 0 {
 				rm := c.resolve_structured_type_members(sp_ty)
 				for spi in 0 .. rm.props_len {
-					out << *c.store.props.get(rm.props_start + spi)
+					append_jsx_prop(mut res, *c.store.props.get(rm.props_start + spi))
 				}
 			} else if (spf & (tf_type_parameter | tf_indexed_access | tf_conditional)) != 0 {
-				has_any_spread = true
+				res.has_any_spread = true
 			}
 		}
 	}
-	return JsxAttrCheckResult{
-		props:          out
-		has_spread:     has_spread
-		has_any_spread: has_any_spread
-		skipped_attrs:  skipped_attrs
-	}
+	return res
 }
 
 fn (c &Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth int) bool {
@@ -1254,7 +1327,7 @@ fn (mut c Checker) check_jsx_skipped_attributes(attrs_node mem.NodeId, expected_
 				}
 			}
 		}
-		c.upsert_jsx_prop(mut res.props, make_simple_prop(atom, nil_global_symbol_id, val_ty,
+		c.upsert_jsx_attr_prop(mut res, make_simple_prop(atom, nil_global_symbol_id, val_ty,
 			0, c.sf.file_id, attr))
 	}
 }

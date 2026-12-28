@@ -46,6 +46,7 @@ mut:
 pub struct InferenceContext {
 pub mut:
 	inferences            []InferenceInfo
+	inferences_hi         int
 	mapper                MapperId
 	erased_mapper         MapperId
 	blocked               bool
@@ -324,6 +325,14 @@ pub fn (mut ctx InferenceContext) free() {
 		ctx.unrelated_keys.free()
 		ctx.memo_entries.free()
 		ctx.memo_deltas.free()
+		hi := if ctx.inferences_hi > ctx.inferences.len {
+			ctx.inferences_hi
+		} else {
+			ctx.inferences.len
+		}
+		if hi > ctx.inferences.len && hi <= ctx.inferences.cap {
+			ctx.inferences.len = hi
+		}
 		for mut inf in ctx.inferences {
 			inf.candidates.free()
 			inf.contra_candidates.free()
@@ -377,6 +386,11 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.skip_identical = true
 	ctx.tp_bloom_mask = compute_tp_bloom_mask(type_params)
 	ctx.tp_sig = compute_tp_sig(type_params)
+	if ctx.inferences_hi > ctx.inferences.len && ctx.inferences_hi <= ctx.inferences.cap {
+		unsafe {
+			ctx.inferences.len = ctx.inferences_hi
+		}
+	}
 	if type_params.len > ctx.inferences.cap {
 		unsafe { ctx.inferences.ensure_cap(type_params.len) }
 	}
@@ -491,12 +505,8 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 			}
 		}
 	}
-	for j in type_params.len .. ctx.inferences.len {
-		unsafe {
-			ctx.inferences[j].candidates.free()
-			ctx.inferences[j].contra_candidates.free()
-			ctx.inferences[j].fallback_candidates.free()
-		}
+	if ctx.inferences.len > ctx.inferences_hi {
+		ctx.inferences_hi = ctx.inferences.len
 	}
 	unsafe {
 		ctx.inferences.len = type_params.len
@@ -1415,9 +1425,9 @@ fn (mut c Checker) get_erased_ctx_mapper(mut ctx InferenceContext) MapperId {
 		return ctx.erased_mapper
 	}
 	n := ctx.inferences.len
-	if n <= 8 {
-		mut s_tps := [8]mem.TypeId{}
-		mut s_vals := [8]mem.TypeId{}
+	if n <= 16 {
+		mut s_tps := [16]mem.TypeId{}
+		mut s_vals := [16]mem.TypeId{}
 		for i, info in ctx.inferences {
 			s_tps[i] = info.type_parameter
 			s_vals[i] = if info.has_constraint && info.constraint != mem.nil_type_id
@@ -1618,6 +1628,38 @@ fn (mut c Checker) infer_types_target_intersection(mut ctx InferenceContext, sou
 			}
 		}
 		if matched_any {
+			if s_list.len <= 16 && t_list.len <= 16 {
+				mut rem_s_buf := [16]mem.TypeId{}
+				mut rem_s_n := 0
+				for si_idx, sm in s_list {
+					if !s_m[si_idx] {
+						rem_s_buf[rem_s_n] = sm
+						rem_s_n++
+					}
+				}
+				mut rem_t_buf := [16]mem.TypeId{}
+				mut rem_t_n := 0
+				for ti_idx, tm in t_list {
+					if !t_m[ti_idx] {
+						rem_t_buf[rem_t_n] = tm
+						rem_t_n++
+					}
+				}
+				if rem_s_n > 0 && rem_t_n > 0 {
+					eff_source := if rem_s_n == 1 {
+						rem_s_buf[0]
+					} else {
+						c.get_intersection_type(ptr_view(unsafe { &rem_s_buf[0] }, rem_s_n))
+					}
+					for ri in 0 .. rem_t_n {
+						tm := rem_t_buf[ri]
+						if c.ctx_has_type_param(mut ctx, tm) {
+							c.infer_types(mut ctx, eff_source, tm, contravariant, depth + 1)
+						}
+					}
+				}
+				return
+			}
 			mut rem_s := []mem.TypeId{cap: s_list.len}
 			for si_idx, sm in s_list {
 				if !s_m[si_idx] {
@@ -5070,7 +5112,42 @@ fn (mut c Checker) resolve_call_suppressed_diag_rerun_slow(expr mem.NodeId, sig_
 	return res_sig2, ret_ty2
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
+fn (mut c Checker) resolve_call_multi_precheck_args(sigs []mem.SignatureId, elig_mask u64, args []mem.NodeId, init_pre []mem.TypeId, mut pre_arg_types []mem.TypeId) {
+	for i, arg in args {
+		if arg == mem.nil_node_id {
+			continue
+		}
+		if i < init_pre.len && init_pre[i] != mem.nil_type_id {
+			pre_arg_types[i] = init_pre[i]
+			continue
+		}
+		mut skip_pre := c.is_context_sensitive_for_call_cache(arg)
+			|| c.sf.kind(arg) in [.object_literal_expression, .array_literal_expression]
+		if !skip_pre && c.sf.kind(arg) == .call_expression {
+			for s_idx, sid in sigs {
+				if s_idx < 64 && (elig_mask & (u64(1) << u32(s_idx))) == 0 {
+					continue
+				}
+				sd := c.store.get_sig(sid)
+				has_r := (sd.flags & sig_has_rest_parameter) != 0
+				if i < int(sd.params_len) || has_r {
+					pi := if i < int(sd.params_len) { i } else { int(sd.params_len) - 1 }
+					if pi >= 0
+						&& c.is_callable_param_type(c.get_sig_param_type_raw(sid, u32(pi))) {
+						skip_pre = true
+						break
+					}
+				}
+			}
+		}
+		if !skip_pre {
+			pre_arg_types[i] = c.check_expression(arg)
+		}
+	}
+}
+
+@[direct_array_access; noinline]
 fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.SignatureId, is_new bool, type_args []mem.TypeId, args []mem.NodeId, init_pre []mem.TypeId, synthetic_arg0 mem.TypeId) (mem.SignatureId, mem.TypeId) {
 	// Pre-check non-context-sensitive arguments ONCE across all overload candidates
 	// so nested overloaded calls (e.g. Effect `pipe`/`dual`) remain O(N) instead of O(M^D).
@@ -5118,37 +5195,7 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 		pre_arg_types[0] = synthetic_arg0
 	}
 	if !has_const_tp {
-		for i, arg in args {
-			if arg == mem.nil_node_id {
-				continue
-			}
-			if i < init_pre.len && init_pre[i] != mem.nil_type_id {
-				pre_arg_types[i] = init_pre[i]
-				continue
-			}
-			mut skip_pre := c.is_context_sensitive_for_call_cache(arg)
-				|| c.sf.kind(arg) in [.object_literal_expression, .array_literal_expression]
-			if !skip_pre && c.sf.kind(arg) == .call_expression {
-				for s_idx, sid in sigs {
-					if s_idx < 64 && (elig_mask & (u64(1) << u32(s_idx))) == 0 {
-						continue
-					}
-					sd := c.store.get_sig(sid)
-					has_r := (sd.flags & sig_has_rest_parameter) != 0
-					if i < int(sd.params_len) || has_r {
-						pi := if i < int(sd.params_len) { i } else { int(sd.params_len) - 1 }
-						if pi >= 0
-							&& c.is_callable_param_type(c.get_sig_param_type_raw(sid, u32(pi))) {
-							skip_pre = true
-							break
-						}
-					}
-				}
-			}
-			if !skip_pre {
-				pre_arg_types[i] = c.check_expression(arg)
-			}
-		}
+		c.resolve_call_multi_precheck_args(sigs, elig_mask, args, init_pre, mut pre_arg_types)
 	}
 
 	mut call_cache := CallArgCache{
@@ -5245,22 +5292,23 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 		prev_cc, mut call_cache)
 }
 
+@[noinline]
+fn (mut c Checker) resolve_call_any_or_never_slow(args []mem.NodeId, ret mem.TypeId) (mem.SignatureId, mem.TypeId) {
+	for arg in args {
+		if arg != mem.nil_node_id {
+			c.check_expression(arg)
+		}
+	}
+	return mem.nil_signature_id, ret
+}
+
+@[noinline]
 pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, is_new bool, type_args []mem.TypeId, args []mem.NodeId, synthetic_arg0 mem.TypeId) (mem.SignatureId, mem.TypeId) {
 	if callee_type == mem.nil_type_id || (c.store.flags(callee_type) & tf_any) != 0 {
-		for arg in args {
-			if arg != mem.nil_node_id {
-				c.check_expression(arg)
-			}
-		}
-		return mem.nil_signature_id, c.store.any_type
+		return c.resolve_call_any_or_never_slow(args, c.store.any_type)
 	}
 	if (c.store.flags(callee_type) & tf_never) != 0 {
-		for arg in args {
-			if arg != mem.nil_node_id {
-				c.check_expression(arg)
-			}
-		}
-		return mem.nil_signature_id, c.store.never_type
+		return c.resolve_call_any_or_never_slow(args, c.store.never_type)
 	}
 
 	if !is_new && (c.store.flags(callee_type) & tf_union) != 0 {
@@ -6466,6 +6514,7 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 	return r_sig, r_ty, r_ok
 }
 
+@[noinline]
 fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, report_errors bool) (mem.SignatureId, mem.TypeId, bool) {
 	sig := c.store.get_sig(sig_id)
 

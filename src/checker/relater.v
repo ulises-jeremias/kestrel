@@ -2,11 +2,160 @@ module checker
 
 import ast
 import mem
+import sync.stdatomic
+import time
 
 pub const max_structural_depth = 50
 pub const max_relation_depth = 100
 
 const rel_l1_key_mask = u64(0x3fff_ffff_ffff_ffff)
+const var_coord_slots = 512
+const var_coord_shards = 4
+const var_coord_key_mask = u64(0x0000_00ff_ffff_ffff)
+const var_coord_waited_bit = u64(1) << 63
+const var_coord_wait_ns = i64(5_000_000)
+const var_coord_max_wait_ms = i64(50)
+
+struct VarShard {
+mut:
+	mu   C.pthread_mutex_t
+	cond C.pthread_cond_t
+}
+
+pub struct SharedVarianceCoord {
+mut:
+	var_cache &FastSharedPairCache = unsafe { nil }
+	places    &u64                 = unsafe { nil }
+	shards    &VarShard            = unsafe { nil }
+}
+
+fn new_shared_variance_coord(cache_slots int) &SharedVarianceCoord {
+	mut places := mem.alloc_noscan_array[u64](var_coord_slots)
+	mut shards := mem.alloc_noscan_array[VarShard](var_coord_shards)
+	unsafe {
+		C.memset(places, 0, u64(var_coord_slots) * sizeof(u64))
+		C.memset(shards, 0, u64(var_coord_shards) * sizeof(VarShard))
+		for i in 0 .. var_coord_shards {
+			C.pthread_mutex_init(&shards[i].mu, nil)
+			C.pthread_cond_init(&shards[i].cond, nil)
+		}
+	}
+	return &SharedVarianceCoord{
+		var_cache: new_fast_shared_pair_cache(cache_slots)
+		places:    places
+		shards:    shards
+	}
+}
+
+fn (mut vc SharedVarianceCoord) free() {
+	if !isnil(vc.shards) {
+		unsafe {
+			for i in 0 .. var_coord_shards {
+				C.pthread_cond_destroy(&vc.shards[i].cond)
+				C.pthread_mutex_destroy(&vc.shards[i].mu)
+			}
+			mem.free_noscan(vc.shards)
+			vc.shards = nil
+		}
+	}
+	if !isnil(vc.places) {
+		unsafe {
+			mem.free_noscan(vc.places)
+			vc.places = nil
+		}
+	}
+	if !isnil(vc.var_cache) {
+		unsafe {
+			vc.var_cache.free()
+			free(vc.var_cache)
+		}
+		vc.var_cache = unsafe { nil }
+	}
+}
+
+@[inline]
+fn (vc &SharedVarianceCoord) get_cached(target_type mem.TypeId) ?u64 {
+	if isnil(vc.var_cache) {
+		return none
+	}
+	if v32 := vc.var_cache.get(u64(target_type)) {
+		if (v32 & u32(0x80000000)) != 0 {
+			return u64(0x8000000000000000) | u64(v32 & u32(0x0fffffff))
+		}
+	}
+	return none
+}
+
+@[noinline]
+fn (mut vc SharedVarianceCoord) publish(target_type mem.TypeId, packed u64) {
+	if isnil(vc.var_cache) || target_type == mem.nil_type_id {
+		return
+	}
+	v32 := u32(packed & u64(0x0fffffff)) | u32(0x80000000)
+	vc.var_cache.insert_or_get(u64(target_type), v32)
+}
+
+@[noinline]
+fn (mut vc SharedVarianceCoord) try_begin(target_type mem.TypeId, worker_id int, cancel &mem.CancelToken) bool {
+	if isnil(vc.places) || target_type == mem.nil_type_id {
+		return false
+	}
+	tk := u64(u32(target_type))
+	me := u64(u32(worker_id + 1)) << 40
+	slot_idx := fast_mix64(tk) & u64(var_coord_slots - 1)
+	place_ptr := unsafe { vc.places + slot_idx }
+	if stdatomic.compare_and_swap_u64(place_ptr, 0, tk | me) {
+		return true
+	}
+	now := stdatomic.load_u64(place_ptr)
+	if (now & var_coord_key_mask) != tk {
+		return false
+	}
+	shard := unsafe { &vc.shards[slot_idx & u64(var_coord_shards - 1)] }
+	start_ms := time.ticks()
+	C.pthread_mutex_lock(&shard.mu)
+	for {
+		cur := stdatomic.load_u64(place_ptr)
+		if (cur & var_coord_key_mask) != tk || (!isnil(cancel) && cancel.is_cancelled())
+			|| (time.ticks() - start_ms) >= var_coord_max_wait_ms {
+			break
+		}
+		if (cur & var_coord_waited_bit) == 0 {
+			if !stdatomic.compare_and_swap_u64(place_ptr, cur, cur | var_coord_waited_bit) {
+				continue
+			}
+		}
+		mut ts := C.timespec{}
+		C.clock_gettime(C.CLOCK_REALTIME, &ts)
+		add_ns := ts.tv_nsec + var_coord_wait_ns
+		if add_ns >= 1_000_000_000 {
+			ts.tv_sec += add_ns / 1_000_000_000
+			ts.tv_nsec = add_ns % 1_000_000_000
+		} else {
+			ts.tv_nsec = add_ns
+		}
+		C.pthread_cond_timedwait(&shard.cond, &shard.mu, &ts)
+	}
+	C.pthread_mutex_unlock(&shard.mu)
+	return false
+}
+
+@[noinline]
+fn (mut vc SharedVarianceCoord) end(target_type mem.TypeId) {
+	if isnil(vc.places) || target_type == mem.nil_type_id {
+		return
+	}
+	tk := u64(u32(target_type))
+	slot_idx := fast_mix64(tk) & u64(var_coord_slots - 1)
+	place_ptr := unsafe { vc.places + slot_idx }
+	prev := atomic_swap_u64(place_ptr, 0)
+	if (prev & var_coord_waited_bit) != 0 {
+		shard := unsafe { &vc.shards[slot_idx & u64(var_coord_shards - 1)] }
+		C.pthread_mutex_lock(&shard.mu)
+		C.pthread_cond_broadcast(&shard.cond)
+		C.pthread_mutex_unlock(&shard.mu)
+	}
+}
 
 pub struct RelL1Slot {
 mut:
@@ -18,17 +167,19 @@ pub struct RelationCache {
 pub:
 	shared bool
 pub mut:
-	local_map  mem.SwissMapU64[u8]
-	shared_map &FastSharedPairCache = unsafe { nil }
-	l1_slots   &RelL1Slot           = unsafe { nil }
-	l1_mask    u64
+	local_map    mem.SwissMapU64[u8]
+	shared_map   &FastSharedPairCache = unsafe { nil }
+	overflow_map &FastSharedPairCache = unsafe { nil }
+	var_coord    &SharedVarianceCoord = unsafe { nil }
+	l1_slots     &RelL1Slot           = unsafe { nil }
+	l1_mask      u64
 }
 
 pub fn new_relation_cache(shared bool) RelationCache {
 	return new_relation_cache_sized(shared, 262144)
 }
 
-pub fn new_relation_cache_sized(shared bool, cap_pow2 int) RelationCache {
+pub fn new_relation_cache_sized(is_shared bool, cap_pow2 int) RelationCache {
 	eff_cap := if cap_pow2 < 512 {
 		512
 	} else if cap_pow2 == 512 {
@@ -37,12 +188,26 @@ pub fn new_relation_cache_sized(shared bool, cap_pow2 int) RelationCache {
 		65536
 	} else if cap_pow2 == 65536 {
 		131072
+	} else if cap_pow2 == 262144 {
+		524288
 	} else {
 		cap_pow2
 	}
+	ov_map := if is_shared && cap_pow2 == 512 {
+		new_fast_shared_pair_cache(65536)
+	} else {
+		unsafe { nil }
+	}
+	vc := if is_shared && cap_pow2 >= 32768 {
+		new_shared_variance_coord(if cap_pow2 >= 65536 { 16384 } else { 4096 })
+	} else {
+		unsafe { nil }
+	}
 	return RelationCache{
-		shared:     shared
-		shared_map: if shared { new_fast_shared_pair_cache(eff_cap) } else { unsafe { nil } }
+		shared:       is_shared
+		shared_map:   if is_shared { new_fast_shared_pair_cache(eff_cap) } else { unsafe { nil } }
+		overflow_map: ov_map
+		var_coord:    vc
 	}
 }
 
@@ -180,7 +345,8 @@ pub fn (rc &RelationCache) get_l1_only(source mem.TypeId, target mem.TypeId) Ter
 
 @[noinline]
 fn (rc &RelationCache) shared_get_and_promote_slow(k u64, l1_idx u64) Ternary {
-	if v := rc.shared_map.get(k) {
+	target_map := if !isnil(rc.overflow_map) { rc.overflow_map } else { rc.shared_map }
+	if v := target_map.get(k) {
 		if !isnil(rc.l1_slots) && (k >> 62) == 0 {
 			enc := u64(if u8(v) == 0 { 1 } else { u8(v) }) << 62
 			insert_rel_l1_slot(rc.l1_slots, l1_idx, rc.l1_mask, k, enc | k)
@@ -210,6 +376,10 @@ pub fn (rc &RelationCache) get(source mem.TypeId, target mem.TypeId) Ternary {
 
 @[noinline]
 fn (mut rc RelationCache) shared_set_noinline(k u64, res Ternary) {
+	if !isnil(rc.overflow_map) {
+		rc.overflow_map.insert_or_get(k, u32(res))
+		return
+	}
 	rc.shared_map.insert_or_get(k, u32(res))
 }
 
@@ -252,21 +422,41 @@ pub fn (mut rc RelationCache) set(source mem.TypeId, target mem.TypeId, res Tern
 @[inline]
 pub fn (rc &RelationCache) count() u64 {
 	if rc.shared {
-		if isnil(rc.shared_map) {
-			return 0
+		mut n := u64(0)
+		if !isnil(rc.shared_map) {
+			n += rc.shared_map.count()
 		}
-		return rc.shared_map.count()
+		if !isnil(rc.overflow_map) {
+			n += rc.overflow_map.count()
+		}
+		return n
 	}
 	return u64(rc.local_map.count())
 }
 
 pub fn (mut rc RelationCache) free() {
-	if rc.shared && !isnil(rc.shared_map) {
-		unsafe {
-			rc.shared_map.free()
-			free(rc.shared_map)
+	if rc.shared {
+		if !isnil(rc.shared_map) {
+			unsafe {
+				rc.shared_map.free()
+				free(rc.shared_map)
+			}
+			rc.shared_map = unsafe { nil }
 		}
-		rc.shared_map = unsafe { nil }
+		if !isnil(rc.overflow_map) {
+			unsafe {
+				rc.overflow_map.free()
+				free(rc.overflow_map)
+			}
+			rc.overflow_map = unsafe { nil }
+		}
+		if !isnil(rc.var_coord) {
+			unsafe {
+				rc.var_coord.free()
+				free(rc.var_coord)
+			}
+			rc.var_coord = unsafe { nil }
+		}
 	} else {
 		rc.local_map.free()
 	}
@@ -3553,6 +3743,17 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		}
 		return cached
 	}
+	vc := if c.relations[0].shared {
+		c.relations[0].var_coord
+	} else {
+		unsafe { &SharedVarianceCoord(nil) }
+	}
+	if arg_len <= 7 && !isnil(vc) {
+		if sc := vc.get_cached(target_type) {
+			c.type_variances.set(u64(target_type), sc)
+			return sc
+		}
+	}
 	td := c.store.types.get_unchecked(u32(target_type))
 	if (td.flags & tf_object) == 0 || (td.object_flags & of_alias_target) != 0 {
 		return 0
@@ -3610,6 +3811,17 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	if type_params.len != n {
 		c.type_variances.set(u64(target_type), u64(0x8000000000000000))
 		return 0
+	}
+	mut claimed_var := false
+	if !c.in_variance_probe && !isnil(vc) {
+		mut mvc := unsafe { vc }
+		claimed_var = mvc.try_begin(target_type, c.worker_id, c.cancel)
+		if !claimed_var && n <= 7 {
+			if sc := vc.get_cached(target_type) {
+				c.type_variances.set(u64(target_type), sc)
+				return sc
+			}
+		}
 	}
 	c.type_variances.set(u64(target_type), u64(0x4000000000000000))
 	c.ensure_variance_markers()
@@ -3691,8 +3903,20 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	c.sig_rel_depth = prev_sig_depth
 	c.sig_cycle_hit = prev_sig_cycle || probe_sig_cycle
 	if !prev_probe && prev_sig_depth > 0 && probe_sig_cycle {
+		if claimed_var && !isnil(vc) {
+			mut mvc := unsafe { vc }
+			mvc.end(target_type)
+		}
 		c.type_variances.delete(u64(target_type))
 		return 0
+	}
+	if !isnil(vc) && n <= 7 && !probe_sig_cycle && prev_sig_depth == 0 {
+		mut mvc := unsafe { vc }
+		mvc.publish(target_type, packed)
+	}
+	if claimed_var && !isnil(vc) {
+		mut mvc := unsafe { vc }
+		mvc.end(target_type)
 	}
 	c.type_variances.set(u64(target_type), packed)
 	return packed
@@ -5294,6 +5518,35 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		mut fn_rm := unsafe { &ResolvedMembers(nil) }
 		fast_same_prop_ok := s_this_mapper == nil_mapper_id && t_this_mapper == nil_mapper_id
 			&& state.override_count == 0
+		if state.error_node == mem.nil_node_id && tm.props_len >= 4 && !isnil(sm_ptr)
+			&& !isnil(tm_ptr) && tm.has_required_prop && !is_comp && !sm.has_string_index
+			&& !has_fn_apparent && sm.props_len < tm.props_len {
+			mut p_next := u32(0)
+			for pti in 0 .. tm.props_len {
+				ptp := unsafe { &tm_ptr[pti] }
+				if ptp.is_optional() {
+					continue
+				}
+				mut p_found := false
+				if p_next < sm.props_len && unsafe { sm_ptr[p_next].name_atom == ptp.name_atom } {
+					p_next++
+					p_found = true
+				} else if use_s_lin {
+					for psi in 0 .. sm.props_len {
+						if unsafe { sm_ptr[psi].name_atom == ptp.name_atom } {
+							p_next = psi + 1
+							p_found = true
+							break
+						}
+					}
+				} else if _ := c.store.find_property_in_members(sm, ptp.name_atom) {
+					p_found = true
+				}
+				if !p_found {
+					return .false_
+				}
+			}
+		}
 		mut tp_buf := PropertyInfo{}
 		mut sp_buf := PropertyInfo{}
 		mut next_si := u32(0)
@@ -5408,8 +5661,8 @@ fn (mut c Checker) erase_sig_type_params(sig_id mem.SignatureId) mem.SignatureId
 	}
 	n := int(sig.type_params_len)
 	tps := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-	if n <= 8 {
-		mut anys := [8]mem.TypeId{}
+	if n <= 16 {
+		mut anys := [16]mem.TypeId{}
 		for i in 0 .. n {
 			anys[i] = c.store.any_type
 		}
@@ -5999,7 +6252,13 @@ fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_re
 		ud := c.store.types.get_unchecked(u32(last_pt))
 		ei := idx - last_idx
 		mut all_tuples := ud.scalar1 > 0
-		mut elem_tys := []mem.TypeId{}
+		mut elem_buf := [8]mem.TypeId{}
+		mut elem_tys := if ud.scalar1 <= 8 {
+			empty_view[mem.TypeId]()
+		} else {
+			[]mem.TypeId{cap: int(ud.scalar1)}
+		}
+		mut elem_n := 0
 		for i in 0 .. ud.scalar1 {
 			m := c.store.type_list_at(ud.scalar0 + i)
 			if c.store.kind(m) != .tuple {
@@ -6007,9 +6266,10 @@ fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_re
 				break
 			}
 			md := c.store.types.get_unchecked(u32(m))
+			mut resolved_et := mem.nil_type_id
 			if ei < md.scalar1 {
 				te := c.store.tuple_elem_at(md.scalar0 + ei)
-				elem_tys << if (te.is_rest || te.flags == elem_variadic)
+				resolved_et = if (te.is_rest || te.flags == elem_variadic)
 					&& c.is_array_type(te.element_type) {
 					c.get_element_type_of_array_type(te.element_type)
 				} else {
@@ -6018,15 +6278,33 @@ fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_re
 			} else if md.scalar1 > 0 {
 				lte := c.store.tuple_elem_at(md.scalar0 + md.scalar1 - 1)
 				if lte.is_rest || lte.flags == elem_variadic {
-					elem_tys << if c.is_array_type(lte.element_type) {
+					resolved_et = if c.is_array_type(lte.element_type) {
 						c.get_element_type_of_array_type(lte.element_type)
 					} else {
 						lte.element_type
 					}
 				}
 			}
+			if resolved_et != mem.nil_type_id {
+				if ud.scalar1 <= 8 {
+					elem_buf[elem_n] = resolved_et
+					elem_n++
+				} else {
+					elem_tys << resolved_et
+				}
+			}
 		}
 		if all_tuples {
+			if ud.scalar1 <= 8 {
+				if elem_n == 0 {
+					return mem.nil_type_id
+				}
+				return if elem_n == 1 {
+					elem_buf[0]
+				} else {
+					c.get_union_type(ptr_view(unsafe { &elem_buf[0] }, elem_n))
+				}
+			}
 			if elem_tys.len == 0 {
 				unsafe {
 					elem_tys.free()
@@ -6043,8 +6321,10 @@ fn (mut c Checker) get_sig_param_type_at(sig_id mem.SignatureId, idx u32, has_re
 			}
 			return res_ut
 		}
-		unsafe {
-			elem_tys.free()
+		if ud.scalar1 > 8 {
+			unsafe {
+				elem_tys.free()
+			}
 		}
 	}
 	return c.get_element_type_of_array_type(last_pt)
