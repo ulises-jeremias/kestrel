@@ -2945,9 +2945,26 @@ pub fn (mut s Scanner) scan_jsx_token(allow_multiline_jsx_text bool) ast.SyntaxK
 	}
 
 	// Scan JSX text until '<', '{', '>', or '}' (or line break if !allow_multiline)
-	mut all_ws := true
+	mut all_ws := b == ` ` || b == `\t` || b == `\r` || b == `\n`
 	start := s.state.pos
 	for s.state.pos < s.end {
+		if s.end - s.state.pos >= 16 {
+			v := mem.load_u8x16(s.buf, s.state.pos)
+			open := v.eq(mem.splat_u8x16_fast(`<`)).or(v.eq(mem.splat_u8x16_fast(`{`)))
+			close := v.eq(mem.splat_u8x16_fast(`>`)).or(v.eq(mem.splat_u8x16_fast(`}`)))
+			lines := v.eq(mem.splat_u8x16_fast(`\n`)).or(v.eq(mem.splat_u8x16_fast(`\r`)))
+			special := open.or(close).or(lines).bitmask()
+			run := bits.trailing_zeros_16(special)
+			if all_ws {
+				ws := v.eq(mem.splat_u8x16_fast(` `)).or(v.eq(mem.splat_u8x16_fast(`\t`)))
+				// Bytes after a delimiter belong to the next token.
+				all_ws = bits.trailing_zeros_16(ws.not().bitmask()) >= run
+			}
+			s.state.pos += run
+			if special == 0 {
+				continue
+			}
+		}
 		c := s.buf[s.state.pos]
 		if c == `<` || c == `{` {
 			break

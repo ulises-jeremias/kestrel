@@ -1871,3 +1871,14 @@ fn test_wave54_compact_module_cache_extra_roundtrip_and_clear() {
 	assert r.get_cached_module_into('/w54mod/app/src', 'custom-spec', .esnext, '', mut
 		out) == 0
 }
+
+fn test_selective_json_skipped_string_after_escape() {
+	prefix := '{"ignored":"' + 'a'.repeat(31) + r'\"\u0041' + 'b'.repeat(32)
+	fields, ok := parse_package_json_selective(prefix + r'\\","name":"after"}')
+	assert ok
+	assert fields.name.value == 'after'
+	for suffix in ['\t"}', r'\q"}', r'\u00xz"}', r'\u00', '\\', ''] {
+		_, valid := parse_package_json_selective(prefix + suffix)
+		assert !valid
+	}
+}

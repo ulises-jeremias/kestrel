@@ -1,5 +1,6 @@
 module fs
 
+import math.bits
 import mem
 
 pub const directory_separator = `/`
@@ -385,32 +386,45 @@ fn has_relative_path_segment(p string) bool {
 			return true
 		}
 	}
-	mut prev_slash := false
-	mut seg_len := 0
-	mut dot_count := 0
-	for i in 0 .. n {
-		c := p[i]
-		if c == `/` {
-			if prev_slash || (seg_len == 1 && dot_count == 1)
-				|| (seg_len == 2 && dot_count == 2) {
-				return true
+	// Only //, /./ and /../ remain. Compare adjacent bytes, including
+	// the pair straddling each vector boundary. Dotfiles are ordinary names.
+	mut i := 0
+	if n >= 17 {
+		slash := mem.splat_u8x16_fast(`/`)
+		dot := mem.splat_u8x16_fast(`.`)
+		for {
+			left := mem.load_u8x16_ptr(unsafe { p.str + i })
+			right := mem.load_u8x16_ptr(unsafe { p.str + i + 1 })
+			mut mask := left.eq(slash).and(right.eq(slash).or(right.eq(dot))).bitmask()
+			for mask != 0 {
+				if relative_segment_after_slash(p, i + bits.trailing_zeros_16(mask)) {
+					return true
+				}
+				mask &= mask - 1
 			}
-			prev_slash = true
-			seg_len = 0
-			dot_count = 0
-			continue
-		}
-		if c == `.` {
-			if dot_count >= 0 {
-				dot_count++
+			if i == n - 17 {
+				return false
 			}
-		} else {
-			dot_count = -1
+			// Overlap the final block to keep both loads inside the string.
+			i = if i + 16 < n - 17 { i + 16 } else { n - 17 }
 		}
-		seg_len++
-		prev_slash = false
 	}
-	return (seg_len == 1 && dot_count == 1) || (seg_len == 2 && dot_count == 2)
+	for i + 1 < n {
+		if p[i] == `/` && relative_segment_after_slash(p, i) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+@[direct_array_access; inline]
+fn relative_segment_after_slash(p string, i int) bool {
+	if p[i + 1] != `.` {
+		return p[i + 1] == `/`
+	}
+	return (p.len - i >= 3 && p[i + 2] == `/`)
+		|| (p.len - i >= 4 && p[i + 2] == `.` && p[i + 3] == `/`)
 }
 
 @[direct_array_access]

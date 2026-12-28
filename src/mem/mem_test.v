@@ -1696,3 +1696,19 @@ fn test_wave42_maps_inline_fast_and_probe_paths() {
 		assert fms.get(u32(i * 16 + 7)) == none
 	}
 }
+
+fn test_find_json_special_simd_all_bytes_and_tails() {
+	mut buf := []u8{len: 68, init: `a`}
+	assert find_json_special_simd(buf, -1) == -1
+	assert find_json_special_simd(buf, buf.len) == -1
+	buf[2] = `"`
+	for b in 0 .. 256 {
+		special := b < 32 || b == `"` || b == `\\`
+		for pos in 3 .. buf.len {
+			buf[pos] = u8(b)
+			expected := if special { pos } else { -1 }
+			assert find_json_special_simd(buf, 3) == expected
+			buf[pos] = `a`
+		}
+	}
+}

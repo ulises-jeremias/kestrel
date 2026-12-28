@@ -266,3 +266,19 @@ fn test_os_fs_read_file_16k_boundary_and_getdents64_symlinks() {
 	assert 'link_dir' in entries.directories
 	assert entries.symlinks.len == 2
 }
+
+fn test_relative_segments_at_vector_boundaries() {
+	for i in 0 .. 66 {
+		base := 'a'.repeat(i)
+		for part in ['//', '/./', '/../'] {
+			assert has_relative_path_segment(base + part + 'file.ts')
+		}
+		for part in ['/.', '/..'] {
+			assert has_relative_path_segment(base + part)
+		}
+		for part in ['/.cache/', '/..hidden/', '/.../', '/x.y/', '/'] {
+			assert !has_relative_path_segment(base + part + 'file.ts')
+		}
+		assert has_relative_path_segment(base + '/.cache/../file.ts')
+	}
+}

@@ -322,3 +322,39 @@ fn test_wave14_simd_edge_boundaries() {
 	assert sj.scan() == .end_of_file
 	sj.free()
 }
+
+fn test_jsx_text_vector_boundaries() {
+	mut atoms := mem.new_atom_table()
+	mut s := new_scanner('', .jsx, .es_next, atoms)
+	defer {
+		s.free()
+		atoms.free()
+	}
+	for i in 1 .. 49 {
+		ws := ' '.repeat(i)
+		tail := 'x'.repeat(32)
+		s.set_text(ws + '{' + tail, 0, -1)
+		assert s.scan_jsx_token(false) == .jsx_text_all_white_spaces
+		assert s.state.pos == i
+		assert !s.has_preceding_line_break()
+
+		s.set_text(ws + 'é\r\n' + tail + '<', 0, -1)
+		assert s.scan_jsx_token(false) == .jsx_text
+		assert s.state.pos == i + 2
+		assert !s.has_preceding_line_break()
+		assert s.re_scan_jsx_token(true) == .jsx_text
+		assert s.has_preceding_line_break()
+		assert s.state.pos == i + 4 + tail.len
+
+		s.set_text(ws + '>}' + tail, 0, -1)
+		assert s.scan_jsx_token(true) == .jsx_text
+		assert s.state.errors.len == 2
+		assert s.state.errors[0].code == 1382 && s.state.errors[0].start == i
+		assert s.state.errors[1].code == 1381 && s.state.errors[1].start == i + 1
+
+		s.set_text('x' + ws + '>' + tail, 1, i)
+		assert s.scan_jsx_token(true) == .jsx_text_all_white_spaces
+		assert s.state.pos == i + 1
+		assert s.state.errors.len == 0
+	}
+}

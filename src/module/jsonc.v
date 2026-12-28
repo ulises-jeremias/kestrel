@@ -1043,48 +1043,36 @@ fn (p &JsoncParser) raw_slice_eq(s int, e int, lit string) bool {
 @[direct_array_access]
 fn (mut p JsoncParser) skip_strict_string() bool {
 	p.pos++ // skip opening '"'
-	first_special := mem.find_any_byte4_simd(p.buf, p.pos, `"`, `\\`, `\n`, `\r`)
-	if first_special >= 0 && p.buf[first_special] == `"` {
-		if mem.has_lt_u8_simd(p.buf, p.pos, first_special, 0x20) >= 0 {
+	for p.pos < p.n {
+		hit := mem.find_json_special_simd(p.buf, p.pos)
+		if hit < 0 || p.buf[hit] < 0x20 {
 			return false
 		}
-		p.pos = first_special + 1
-		return true
-	}
-	for p.pos < p.n {
-		c := p.buf[p.pos]
-		if c == `"` {
-			p.pos++
+		p.pos = hit + 1
+		if p.buf[hit] == `"` {
 			return true
 		}
-		if c < 0x20 {
+		// The only remaining special byte is a backslash.
+		if p.pos >= p.n {
 			return false
 		}
-		if c == `\\` {
-			p.pos++
-			if p.pos >= p.n {
-				return false
-			}
-			esc := p.buf[p.pos]
-			p.pos++
-			match esc {
-				`"`, `\\`, `/`, `b`, `f`, `n`, `r`, `t` {}
-				`u` {
-					if p.pos + 4 > p.n {
-						return false
-					}
-					_, ok := parse_hex4(p.buf, p.pos)
-					if !ok {
-						return false
-					}
-					p.pos += 4
-				}
-				else {
+		esc := p.buf[p.pos]
+		p.pos++
+		match esc {
+			`"`, `\\`, `/`, `b`, `f`, `n`, `r`, `t` {}
+			`u` {
+				if p.pos + 4 > p.n {
 					return false
 				}
+				_, ok := parse_hex4(p.buf, p.pos)
+				if !ok {
+					return false
+				}
+				p.pos += 4
 			}
-		} else {
-			p.pos++
+			else {
+				return false
+			}
 		}
 	}
 	return false
@@ -1290,18 +1278,16 @@ fn (mut p JsoncParser) parse_expected_string_fast() (ExpectedString, bool) {
 		return ExpectedString{}, false
 	}
 	if p.buf[p.pos] == `"` {
-		first_special := mem.find_any_byte4_simd(p.buf, p.pos + 1, `"`, `\\`, `\n`, `\r`)
+		first_special := mem.find_json_special_simd(p.buf, p.pos + 1)
 		if first_special >= 0 && p.buf[first_special] == `"` {
-			if mem.has_lt_u8_simd(p.buf, p.pos + 1, first_special, 0x20) < 0 {
-				val := unsafe { tos(&p.buf[p.pos + 1], first_special - (p.pos + 1)).clone() }
-				p.pos = first_special + 1
-				return ExpectedString{
-					present:     true
-					valid:       true
-					actual_type: 'string'
-					value:       val
-				}, true
-			}
+			val := unsafe { tos(&p.buf[p.pos + 1], first_special - (p.pos + 1)).clone() }
+			p.pos = first_special + 1
+			return ExpectedString{
+				present:     true
+				valid:       true
+				actual_type: 'string'
+				value:       val
+			}, true
 		}
 	}
 	mut v := p.parse_value()
@@ -1364,14 +1350,13 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 		}
 		mut key_kind := 0
 		mut key_str := ''
-		first_special := mem.find_any_byte4_simd(p.buf, p.pos + 1, `"`, `\\`, `\n`, `\r`)
-		if first_special >= 0 && p.buf[first_special] == `"` {
-			ks := p.pos + 1
-			ke := first_special
-			if mem.has_lt_u8_simd(p.buf, ks, ke, 0x20) >= 0 {
-				return PackageJsonFields{}, false
-			}
-			p.pos = first_special + 1
+		ks := p.pos + 1
+		ke := mem.find_json_special_simd(p.buf, ks)
+		if ke < 0 || p.buf[ke] < 0x20 {
+			return PackageJsonFields{}, false
+		}
+		if p.buf[ke] == `"` {
+			p.pos = ke + 1
 			klen := ke - ks
 			if klen == 4 && p.raw_slice_eq(ks, ke, 'name') {
 				key_kind = 1
