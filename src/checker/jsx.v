@@ -536,6 +536,198 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	return props_type, inst_sig
 }
 
+@[inline]
+fn free_jsx_attr_res(mut attr_res JsxAttrCheckResult) {
+	unsafe {
+		attr_res.props.free()
+		attr_res.skipped_attrs.free()
+	}
+}
+
+@[noinline]
+fn (mut c Checker) resolve_jsx_intrinsic_props_slow(opening mem.NodeId, closing mem.NodeId, tag_name mem.NodeId) mem.TypeId {
+	if c.env.options.jsx == .react && c.env.options.jsx_factory != '' {
+		c.check_jsx_factory_in_scope(tag_name)
+	}
+	intrinsic_elems := c.get_jsx_intrinsic_elements_type()
+	if intrinsic_elems != mem.nil_type_id {
+		atom := if c.sf.kind(tag_name) == .identifier {
+			ta := c.sf.tree.identifier_atom(tag_name)
+			if ta != mem.empty_atom_id {
+				ta
+			} else {
+				c.intern_atom(c.get_jsx_tag_name_text(tag_name))
+			}
+		} else {
+			c.intern_atom(c.get_jsx_tag_name_text(tag_name))
+		}
+		ikey := (u64(u32(intrinsic_elems)) << 32) | u64(u32(atom))
+		if cached := c.jsx_intrinsic_cache.get(ikey) {
+			return cached
+		}
+		if prop := c.get_property_of_type(intrinsic_elems, atom) {
+			c.jsx_intrinsic_cache.set(ikey, prop.prop_type)
+			return prop.prop_type
+		}
+		if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
+			c.jsx_intrinsic_cache.set(ikey, idx_ty)
+			return idx_ty
+		}
+		if c.can_emit_diag() {
+			c.error_at_node(tag_name, 2339, c.get_jsx_tag_name_text(tag_name), 'JSX.IntrinsicElements')
+		}
+		return c.store.any_type
+	}
+	if c.env.options.jsx == .none_ {
+		c.error_at_node(opening, 17004)
+		return c.store.any_type
+	}
+	if c.no_implicit_any() && c.can_emit_diag() {
+		c.error_at_node(opening, 7026, 'IntrinsicElements')
+		if closing != mem.nil_node_id {
+			c.error_at_node(closing, 7026, 'IntrinsicElements')
+		}
+	}
+	c.check_jsx_factory_in_scope(tag_name)
+	return c.store.any_type
+}
+
+@[noinline]
+fn (mut c Checker) resolve_jsx_component_props_slow(tag_name mem.NodeId, tag_ty mem.TypeId, explicit_targs []mem.TypeId) (mem.TypeId, mem.SignatureId, bool, bool) {
+	tag_f := c.store.flags(tag_ty)
+	if (tag_f & tf_string_literal) != 0 {
+		mut props_type := mem.nil_type_id
+		intrinsic_elems := c.get_jsx_intrinsic_elements_type()
+		if intrinsic_elems != mem.nil_type_id {
+			atom := mem.AtomId(c.store.get(tag_ty).scalar0)
+			if prop := c.get_property_of_type(intrinsic_elems, atom) {
+				props_type = prop.prop_type
+			} else if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
+				props_type = idx_ty
+			}
+		}
+		if props_type == mem.nil_type_id {
+			props_type = c.store.any_type
+		}
+		return props_type, mem.nil_signature_id, false, false
+	}
+	mut eff_tag_ty := tag_ty
+	mut eff_tag_f := tag_f
+	if (tag_f & tf_type_parameter) != 0 {
+		con := c.get_base_constraint_of_type(tag_ty)
+		if con != mem.nil_type_id && con != tag_ty {
+			eff_tag_ty = con
+			eff_tag_f = c.store.flags(con)
+		}
+	}
+	if (eff_tag_f & tf_union) != 0 {
+		ok_u, u_props := c.resolve_jsx_union_tag_props(tag_ty, eff_tag_ty, explicit_targs.len)
+		if ok_u {
+			return u_props, mem.nil_signature_id, false, false
+		}
+	}
+	mut sfc_sig_id := mem.nil_signature_id
+	mut sfc_has_tp := false
+	mut sfc_is_ctor := false
+	mut props_type := mem.nil_type_id
+	call_sigs := c.get_call_signatures_of_type(tag_ty)
+	ctor_sigs := c.get_construct_signatures_of_type(tag_ty)
+	if call_sigs.len > 0 {
+		mut eff_sig_id := call_sigs[0]
+		sig := c.store.get_sig(call_sigs[0])
+		mut eff_sig := *sig
+		if sig.type_params_len > 0 && explicit_targs.len > 0 {
+			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+			mapper := c.store.create_type_mapper(tp_list, explicit_targs)
+			eff_sig_id = c.instantiate_signature(call_sigs[0], mapper)
+			eff_sig = *c.store.get_sig(eff_sig_id)
+		} else if sig.type_params_len > 0 {
+			sfc_sig_id = call_sigs[0]
+			sfc_has_tp = true
+		}
+		if eff_sig.params_len > 0 {
+			props_type = c.get_sig_param_type_raw(eff_sig_id, 0)
+		} else {
+			props_type = c.create_empty_object_type()
+		}
+		if !sfc_has_tp && explicit_targs.len == 0 && props_type != mem.nil_type_id {
+			c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
+		}
+		return props_type, sfc_sig_id, sfc_has_tp, false
+	}
+	if ctor_sigs.len > 0 {
+		mut eff_sig_id := ctor_sigs[0]
+		sig := c.store.get_sig(ctor_sigs[0])
+		if sig.type_params_len > 0 && explicit_targs.len > 0 {
+			tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
+			mapper := c.store.create_type_mapper(tp_list, explicit_targs)
+			eff_sig_id = c.instantiate_signature(ctor_sigs[0], mapper)
+		} else if sig.type_params_len > 0 {
+			sfc_sig_id = ctor_sigs[0]
+			sfc_has_tp = true
+			sfc_is_ctor = true
+		}
+		instance_ty := c.get_sig_ret_type(eff_sig_id)
+		attr_prop_atom := c.get_jsx_element_attributes_property_atom()
+		if attr_prop_atom != mem.empty_atom_id && instance_ty != mem.nil_type_id {
+			if prop := c.get_property_of_type(instance_ty, attr_prop_atom) {
+				props_type = prop.prop_type
+			}
+		}
+		if props_type == mem.nil_type_id {
+			esig := c.store.get_sig(eff_sig_id)
+			if esig.params_len > 0 {
+				props_type = c.get_sig_param_type_raw(eff_sig_id, 0)
+			} else {
+				props_type = c.create_empty_object_type()
+			}
+		}
+		if !sfc_has_tp && explicit_targs.len == 0 && props_type != mem.nil_type_id {
+			c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
+		}
+		return props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor
+	}
+	if c.can_emit_diag() {
+		c.error_at_node(tag_name, 2604, c.type_to_string(tag_ty))
+	}
+	return c.store.any_type, mem.nil_signature_id, false, false
+}
+
+@[noinline]
+fn (mut c Checker) check_jsx_explicit_targs_slow(type_args_list mem.NodeListId, ta_len int, tag_name mem.NodeId, opening mem.NodeId, closing mem.NodeId, is_intrinsic bool, result_type mem.TypeId) (mem.TypeId, mem.SignatureId, bool, bool) {
+	mut explicit_targs := []mem.TypeId{cap: ta_len}
+	for tai in 0 .. ta_len {
+		explicit_targs << c.get_type_from_type_node(c.sf.tree.list_at(type_args_list, tai))
+	}
+	mut props_type := mem.nil_type_id
+	mut sfc_sig_id := mem.nil_signature_id
+	mut sfc_has_tp := false
+	mut sfc_is_ctor := false
+	if is_intrinsic {
+		props_type = c.resolve_jsx_intrinsic_props_slow(opening, closing, tag_name)
+	} else {
+		if c.env.options.jsx == .react {
+			if c.env.options.jsx_factory != '' {
+				c.check_jsx_factory_in_scope(tag_name)
+			} else if c.get_jsx_intrinsic_elements_type() == mem.nil_type_id
+				&& result_type == c.store.any_type {
+				c.check_jsx_factory_in_scope(tag_name)
+			}
+		}
+		tag_ty := c.check_expression(tag_name)
+		if (c.store.flags(tag_ty) & tf_any) != 0 {
+			props_type = c.store.any_type
+		} else {
+			props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor = c.resolve_jsx_component_props_slow(tag_name,
+				tag_ty, explicit_targs)
+		}
+	}
+	unsafe {
+		explicit_targs.free()
+	}
+	return props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor
+}
+
 fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing mem.NodeId, children_list mem.NodeListId) mem.TypeId {
 	if opening == mem.nil_node_id {
 		return c.store.any_type
@@ -549,17 +741,6 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	} else {
 		0
 	}
-	mut explicit_targs := if ta_len > 0 { []mem.TypeId{cap: ta_len} } else { []mem.TypeId{} }
-	defer {
-		if ta_len > 0 {
-			unsafe {
-				explicit_targs.free()
-			}
-		}
-	}
-	for tai in 0 .. ta_len {
-		explicit_targs << c.get_type_from_type_node(c.sf.tree.list_at(type_args_list, tai))
-	}
 
 	is_intrinsic := c.is_intrinsic_jsx_name(tag_name)
 	mut props_type := mem.nil_type_id
@@ -571,51 +752,11 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		result_type = c.store.any_type
 	}
 
-	if is_intrinsic {
-		if c.env.options.jsx == .react && c.env.options.jsx_factory != '' {
-			c.check_jsx_factory_in_scope(tag_name)
-		}
-		intrinsic_elems := c.get_jsx_intrinsic_elements_type()
-		if intrinsic_elems != mem.nil_type_id {
-			atom := if c.sf.kind(tag_name) == .identifier {
-				ta := c.sf.tree.identifier_atom(tag_name)
-				if ta != mem.empty_atom_id {
-					ta
-				} else {
-					c.intern_atom(c.get_jsx_tag_name_text(tag_name))
-				}
-			} else {
-				c.intern_atom(c.get_jsx_tag_name_text(tag_name))
-			}
-			ikey := (u64(u32(intrinsic_elems)) << 32) | u64(u32(atom))
-			if cached := c.jsx_intrinsic_cache.get(ikey) {
-				props_type = cached
-			} else if prop := c.get_property_of_type(intrinsic_elems, atom) {
-				props_type = prop.prop_type
-				c.jsx_intrinsic_cache.set(ikey, props_type)
-			} else if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
-				props_type = idx_ty
-				c.jsx_intrinsic_cache.set(ikey, props_type)
-			} else if c.can_emit_diag() {
-				c.error_at_node(tag_name, 2339, c.get_jsx_tag_name_text(tag_name), 'JSX.IntrinsicElements')
-				props_type = c.store.any_type
-			} else {
-				props_type = c.store.any_type
-			}
-		} else if c.env.options.jsx == .none_ {
-			c.error_at_node(opening, 17004)
-			props_type = c.store.any_type
-		} else {
-			// No JSX.IntrinsicElements declared in scope
-			if c.no_implicit_any() && c.can_emit_diag() {
-				c.error_at_node(opening, 7026, 'IntrinsicElements')
-				if closing != mem.nil_node_id {
-					c.error_at_node(closing, 7026, 'IntrinsicElements')
-				}
-			}
-			c.check_jsx_factory_in_scope(tag_name)
-			props_type = c.store.any_type
-		}
+	if ta_len > 0 {
+		props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor = c.check_jsx_explicit_targs_slow(type_args_list,
+			ta_len, tag_name, opening, closing, is_intrinsic, result_type)
+	} else if is_intrinsic {
+		props_type = c.resolve_jsx_intrinsic_props_slow(opening, closing, tag_name)
 	} else {
 		// Component (Function or Class)
 		if c.env.options.jsx == .react {
@@ -631,122 +772,19 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		if (c.store.flags(tag_ty) & tf_any) != 0 {
 			props_type = c.store.any_type
 			got_cached_props = true
-		} else if explicit_targs.len == 0 {
-			if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
-				props_type = cached_p
-				got_cached_props = true
-			}
+		} else if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
+			props_type = cached_p
+			got_cached_props = true
 		}
 		if !got_cached_props {
-			tag_f := c.store.flags(tag_ty)
-			if (tag_f & tf_string_literal) != 0 {
-				intrinsic_elems := c.get_jsx_intrinsic_elements_type()
-				if intrinsic_elems != mem.nil_type_id {
-					atom := mem.AtomId(c.store.get(tag_ty).scalar0)
-					if prop := c.get_property_of_type(intrinsic_elems, atom) {
-						props_type = prop.prop_type
-					} else if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
-						props_type = idx_ty
-					}
-				}
-				if props_type == mem.nil_type_id {
-					props_type = c.store.any_type
-				}
-			} else {
-				mut handled_union_tag := false
-				mut eff_tag_ty := tag_ty
-				mut eff_tag_f := tag_f
-				if (tag_f & tf_type_parameter) != 0 {
-					con := c.get_base_constraint_of_type(tag_ty)
-					if con != mem.nil_type_id && con != tag_ty {
-						eff_tag_ty = con
-						eff_tag_f = c.store.flags(con)
-					}
-				}
-				if (eff_tag_f & tf_union) != 0 {
-					ok_u, u_props := c.resolve_jsx_union_tag_props(tag_ty, eff_tag_ty,
-						explicit_targs.len)
-					if ok_u {
-						handled_union_tag = true
-						props_type = u_props
-					}
-				}
-				if !handled_union_tag {
-					call_sigs := c.get_call_signatures_of_type(tag_ty)
-					ctor_sigs := c.get_construct_signatures_of_type(tag_ty)
-					if call_sigs.len > 0 {
-						mut eff_sig_id := call_sigs[0]
-						sig := c.store.get_sig(call_sigs[0])
-						mut eff_sig := *sig
-						if sig.type_params_len > 0 && explicit_targs.len > 0 {
-							tp_list := c.store.type_list_slice(sig.type_params_start,
-								sig.type_params_len)
-							mapper := c.store.create_type_mapper(tp_list, explicit_targs)
-							eff_sig_id = c.instantiate_signature(call_sigs[0], mapper)
-							eff_sig = *c.store.get_sig(eff_sig_id)
-						} else if sig.type_params_len > 0 {
-							sfc_sig_id = call_sigs[0]
-							sfc_has_tp = true
-						}
-						if eff_sig.params_len > 0 {
-							props_type = c.get_sig_param_type_raw(eff_sig_id, 0)
-						} else {
-							props_type = c.create_empty_object_type()
-						}
-						if !sfc_has_tp && explicit_targs.len == 0 && props_type != mem.nil_type_id {
-							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
-						}
-					} else if ctor_sigs.len > 0 {
-						mut eff_sig_id := ctor_sigs[0]
-						sig := c.store.get_sig(ctor_sigs[0])
-						if sig.type_params_len > 0 && explicit_targs.len > 0 {
-							tp_list := c.store.type_list_slice(sig.type_params_start,
-								sig.type_params_len)
-							mapper := c.store.create_type_mapper(tp_list, explicit_targs)
-							eff_sig_id = c.instantiate_signature(ctor_sigs[0], mapper)
-						} else if sig.type_params_len > 0 {
-							sfc_sig_id = ctor_sigs[0]
-							sfc_has_tp = true
-							sfc_is_ctor = true
-						}
-						instance_ty := c.get_sig_ret_type(eff_sig_id)
-						attr_prop_atom := c.get_jsx_element_attributes_property_atom()
-						if attr_prop_atom != mem.empty_atom_id && instance_ty != mem.nil_type_id {
-							if prop := c.get_property_of_type(instance_ty, attr_prop_atom) {
-								props_type = prop.prop_type
-							}
-						}
-						if props_type == mem.nil_type_id {
-							esig := c.store.get_sig(eff_sig_id)
-							if esig.params_len > 0 {
-								props_type = c.get_sig_param_type_raw(eff_sig_id, 0)
-							} else {
-								props_type = c.create_empty_object_type()
-							}
-						}
-						if !sfc_has_tp && explicit_targs.len == 0 && props_type != mem.nil_type_id {
-							c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
-						}
-					} else {
-						if c.can_emit_diag() {
-							c.error_at_node(tag_name, 2604, c.type_to_string(tag_ty))
-						}
-						props_type = c.store.any_type
-					}
-				}
-			}
+			props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor = c.resolve_jsx_component_props_slow(tag_name,
+				tag_ty, empty_view[mem.TypeId]())
 		}
 	}
 
 	// Build attribute object type and check against props_type (two-pass when generic tag needs inference)
 	defer_ctx_sensitive := sfc_has_tp && sfc_sig_id != mem.nil_signature_id
 	mut attr_res := c.check_jsx_attributes(attrs_node, props_type, defer_ctx_sensitive)
-	defer {
-		unsafe {
-			attr_res.props.free()
-			attr_res.skipped_attrs.free()
-		}
-	}
 	children_prop_name, has_children_prop_name := c.get_jsx_children_prop_name()
 	children_atom := if has_children_prop_name {
 		c.get_jsx_children_atom(children_prop_name)
@@ -800,14 +838,12 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 						}
 					}
 					if all_req_present {
-						if c.check_jsx_children_arity_mismatch(target_props, children_prop_name,
+						if !c.check_jsx_children_arity_mismatch(target_props, children_prop_name,
 							children_len, children_ty, has_children_in_provided, tag_name) {
-							return result_type
+							c.check_jsx_attrs_direct(attr_res.props, attr_res.has_spread, target_props,
+								tm, tag_name)
 						}
-						if c.check_jsx_attrs_direct(attr_res.props, attr_res.has_spread, target_props,
-							tm, tag_name) {
-							return result_type
-						}
+						free_jsx_attr_res(mut attr_res)
 						return result_type
 					}
 				}
@@ -840,6 +876,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 	} else if deferred_child_expr != mem.nil_node_id {
 		c.check_expression(deferred_child_expr)
 	}
+	free_jsx_attr_res(mut attr_res)
 	return result_type
 }
 

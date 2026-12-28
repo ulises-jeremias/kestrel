@@ -29,7 +29,17 @@ pub fn new_relation_cache(shared bool) RelationCache {
 }
 
 pub fn new_relation_cache_sized(shared bool, cap_pow2 int) RelationCache {
-	eff_cap := if cap_pow2 < 512 { 512 } else { cap_pow2 }
+	eff_cap := if cap_pow2 < 512 {
+		512
+	} else if cap_pow2 == 512 {
+		16384
+	} else if cap_pow2 == 32768 {
+		65536
+	} else if cap_pow2 == 65536 {
+		131072
+	} else {
+		cap_pow2
+	}
 	return RelationCache{
 		shared:     shared
 		shared_map: if shared { new_fast_shared_pair_cache(eff_cap) } else { unsafe { nil } }
@@ -40,7 +50,9 @@ pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
 	if !rc.shared || pow2_slots <= 0 {
 		return
 	}
-	eff_slots := if pow2_slots >= 256 && pow2_slots <= 8192 {
+	eff_slots := if pow2_slots >= 256 && pow2_slots <= 2048 {
+		pow2_slots << 2
+	} else if pow2_slots > 2048 && pow2_slots <= 8192 {
 		pow2_slots << 1
 	} else {
 		pow2_slots
@@ -388,6 +400,24 @@ fn (mut s RelationState) push_maybe_key_slow(k u64) {
 fn (mut s RelationState) push_stacks_slow(source mem.TypeId, target mem.TypeId) {
 	s.source_stack << source
 	s.target_stack << target
+}
+
+@[noinline]
+fn (mut s RelationState) pop_stacks_slow() {
+	unsafe {
+		if s.source_stack.len > 0 {
+			s.source_stack.len--
+		}
+		if s.target_stack.len > 0 {
+			s.target_stack.len--
+		}
+		if s.source_identities.len > s.source_stack.len {
+			s.source_identities.len = s.source_stack.len
+		}
+		if s.target_identities.len > s.target_stack.len {
+			s.target_identities.len = s.target_stack.len
+		}
+	}
 }
 
 @[inline]
@@ -1240,20 +1270,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			}
 		}
 	} else {
-		unsafe {
-			if state.source_stack.len > 0 {
-				state.source_stack.len--
-			}
-			if state.target_stack.len > 0 {
-				state.target_stack.len--
-			}
-			if state.source_identities.len > state.source_stack.len {
-				state.source_identities.len = state.source_stack.len
-			}
-			if state.target_identities.len > state.target_stack.len {
-				state.target_identities.len = state.target_stack.len
-			}
-		}
+		state.pop_stacks_slow()
 	}
 	state.depth--
 	state.expanding_flags = saved_expanding
@@ -2579,8 +2596,55 @@ fn (mut c Checker) relate_alias_expansion_slow(source mem.TypeId, target mem.Typ
 	return none
 }
 
+const plain_prim_union_sentinel = mem.TypeId(0x3fff_fffe)
+
 @[direct_array_access; noinline]
-fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, sf TypeFlags, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
+fn (mut c Checker) relate_union_all_plain_prim_slow(target mem.TypeId, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
+	has_l1 := td.scalar1 >= 8 && c.relations[0].shared && !isnil(c.relations[0].l1_slots)
+	if has_l1 {
+		cached := c.relations[0].get_l1_only(plain_prim_union_sentinel, target)
+		if cached == .true_ {
+			return .false_
+		}
+		if cached == .false_ {
+			return none
+		}
+	}
+	mut all_plain_prim := true
+	if !isnil(t_ptr) {
+		for i in 0 .. int(td.scalar1) {
+			md := c.store.types.get_unchecked(u32(unsafe { t_ptr[i] }))
+			if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
+				|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
+				all_plain_prim = false
+				break
+			}
+		}
+	} else {
+		for i in 0 .. td.scalar1 {
+			md := c.store.types.get_unchecked(u32(c.store.type_list_at(td.scalar0 + i)))
+			if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
+				|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
+				all_plain_prim = false
+				break
+			}
+		}
+	}
+	if has_l1 {
+		c.relations[0].set_l1_only(plain_prim_union_sentinel, target, if all_plain_prim {
+			Ternary.true_
+		} else {
+			Ternary.false_
+		})
+	}
+	if all_plain_prim {
+		return .false_
+	}
+	return none
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.TypeId, sf TypeFlags, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
 	alt_lit := c.store.get_regular_type_of_literal_type(source)
 	base_prim := if (sf & tf_string_literal) != 0 {
 		c.store.string_type
@@ -2593,29 +2657,24 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, sf TypeFlags,
 	} else {
 		mem.nil_type_id
 	}
-	mut all_plain_prim := true
-	for i in 0 .. td.scalar1 {
-		m := if !isnil(t_ptr) {
-			unsafe { t_ptr[i] }
-		} else {
-			c.store.type_list_at(td.scalar0 + i)
+	if !isnil(t_ptr) {
+		n := int(td.scalar1)
+		for i in 0 .. n {
+			m := unsafe { t_ptr[i] }
+			if m == source || m == alt_lit || m == base_prim {
+				return .true_
+			}
 		}
-		if m == source || (alt_lit != mem.nil_type_id && m == alt_lit)
-			|| (base_prim != mem.nil_type_id && m == base_prim) {
-			return .true_
-		}
-		if all_plain_prim {
-			md := c.store.types.get_unchecked(u32(m))
-			if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
-				|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
-				all_plain_prim = false
+	} else {
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if m == source || (alt_lit != mem.nil_type_id && m == alt_lit)
+				|| (base_prim != mem.nil_type_id && m == base_prim) {
+				return .true_
 			}
 		}
 	}
-	if all_plain_prim {
-		return .false_
-	}
-	return none
+	return c.relate_union_all_plain_prim_slow(target, td, t_ptr)
 }
 
 @[direct_array_access; noinline]
@@ -2764,7 +2823,7 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 	sf := sd.flags
 	t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 	if (sf & tf_literal) != 0 && (sf & tf_enum_literal) == 0 && state.kind != .comparable {
-		if r_lit := c.relate_union_target_lit_fast(source, sf, td, t_ptr) {
+		if r_lit := c.relate_union_target_lit_fast(source, target, sf, td, t_ptr) {
 			return r_lit
 		}
 	}
