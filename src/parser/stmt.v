@@ -546,10 +546,12 @@ fn (mut p Parser) parse_variable_declaration_list(in_for_header bool) mem.NodeId
 	return p.finish_node(p.factory.new_variable_declaration_list(decls, pos, pos, list_flags), pos)
 }
 
+@[noinline]
 fn parse_variable_declaration_cb(mut p Parser) mem.NodeId {
 	return p.parse_variable_declaration()
 }
 
+@[noinline]
 fn (mut p Parser) parse_variable_declaration() mem.NodeId {
 	pos := p.node_pos()
 	name := if p.token == .private_identifier {

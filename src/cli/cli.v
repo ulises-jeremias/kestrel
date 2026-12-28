@@ -246,6 +246,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 
 	// 5. Watch mode
 	if effective_opts.watch.is_true() {
+		_ = mem.configure_allocator_decay(200, 0)
 		mut cancel := unsafe { cli_watch_cancel }
 		cancel.reset()
 		mut ws := program.new_watch_session(program.WatchSessionConfig{
@@ -402,6 +403,7 @@ fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 	}
 
 	if bcmd.compiler_options.watch.is_true() {
+		_ = mem.configure_allocator_decay(200, 0)
 		mut cancel := unsafe { cli_watch_cancel }
 		cancel.reset()
 		mut ws := program.new_watch_session(program.WatchSessionConfig{
@@ -723,192 +725,15 @@ fn new_cli_lib_cache() &program.LibSnapshotStore {
 	return program.new_lib_snapshot_store(program.default_lib_cache_dir())
 }
 
-const iso639_1_codes = [
-	'aa',
-	'ab',
-	'ae',
-	'af',
-	'ak',
-	'am',
-	'an',
-	'ar',
-	'as',
-	'av',
-	'ay',
-	'az',
-	'ba',
-	'be',
-	'bg',
-	'bh',
-	'bi',
-	'bm',
-	'bn',
-	'bo',
-	'br',
-	'bs',
-	'ca',
-	'ce',
-	'ch',
-	'co',
-	'cr',
-	'cs',
-	'cu',
-	'cv',
-	'cy',
-	'da',
-	'de',
-	'dv',
-	'dz',
-	'ee',
-	'el',
-	'en',
-	'eo',
-	'es',
-	'et',
-	'eu',
-	'fa',
-	'ff',
-	'fi',
-	'fj',
-	'fo',
-	'fr',
-	'fy',
-	'ga',
-	'gd',
-	'gl',
-	'gn',
-	'gu',
-	'gv',
-	'ha',
-	'he',
-	'hi',
-	'ho',
-	'hr',
-	'ht',
-	'hu',
-	'hy',
-	'hz',
-	'ia',
-	'id',
-	'ie',
-	'ig',
-	'ii',
-	'ik',
-	'io',
-	'is',
-	'it',
-	'iu',
-	'ja',
-	'jv',
-	'ka',
-	'kg',
-	'ki',
-	'kj',
-	'kk',
-	'kl',
-	'km',
-	'kn',
-	'ko',
-	'kr',
-	'ks',
-	'ku',
-	'kv',
-	'kw',
-	'ky',
-	'la',
-	'lb',
-	'lg',
-	'li',
-	'ln',
-	'lo',
-	'lt',
-	'lu',
-	'lv',
-	'mg',
-	'mh',
-	'mi',
-	'mk',
-	'ml',
-	'mn',
-	'mr',
-	'ms',
-	'mt',
-	'my',
-	'na',
-	'nb',
-	'nd',
-	'ne',
-	'ng',
-	'nl',
-	'nn',
-	'no',
-	'nr',
-	'nv',
-	'ny',
-	'oc',
-	'oj',
-	'om',
-	'or',
-	'os',
-	'pa',
-	'pi',
-	'pl',
-	'ps',
-	'pt',
-	'qu',
-	'rm',
-	'rn',
-	'ro',
-	'ru',
-	'rw',
-	'sa',
-	'sc',
-	'sd',
-	'se',
-	'sg',
-	'si',
-	'sk',
-	'sl',
-	'sm',
-	'sn',
-	'so',
-	'sq',
-	'sr',
-	'ss',
-	'st',
-	'su',
-	'sv',
-	'sw',
-	'ta',
-	'te',
-	'tg',
-	'th',
-	'ti',
-	'tk',
-	'tl',
-	'tn',
-	'to',
-	'tr',
-	'ts',
-	'tt',
-	'tw',
-	'ty',
-	'ug',
-	'uk',
-	'ur',
-	'uz',
-	've',
-	'vi',
-	'vo',
-	'wa',
-	'wo',
-	'xh',
-	'yi',
-	'yo',
-	'za',
-	'zh',
-	'zu',
-]!
+const iso639_1_csv = ',aa,ab,ae,af,ak,am,an,ar,as,av,ay,az,ba,be,bg,bh,bi,bm,bn,bo,br,bs,ca,ce,ch,co,cr,cs,cu,cv,cy,da,de,dv,dz,ee,el,en,eo,es,et,eu,fa,ff,fi,fj,fo,fr,fy,ga,gd,gl,gn,gu,gv,ha,he,hi,ho,hr,ht,hu,hy,hz,ia,id,ie,ig,ii,ik,io,is,it,iu,ja,jv,ka,kg,ki,kj,kk,kl,km,kn,ko,kr,ks,ku,kv,kw,ky,la,lb,lg,li,ln,lo,lt,lu,lv,mg,mh,mi,mk,ml,mn,mr,ms,mt,my,na,nb,nd,ne,ng,nl,nn,no,nr,nv,ny,oc,oj,om,or,os,pa,pi,pl,ps,pt,qu,rm,rn,ro,ru,rw,sa,sc,sd,se,sg,si,sk,sl,sm,sn,so,sq,sr,ss,st,su,sv,sw,ta,te,tg,th,ti,tk,tl,tn,to,tr,ts,tt,tw,ty,ug,uk,ur,uz,ve,vi,vo,wa,wo,xh,yi,yo,za,zh,zu,'
+
+@[noinline]
+fn is_iso639_1_code(lang string) bool {
+	if lang.len != 2 || !is_ascii_alpha(lang) {
+		return false
+	}
+	return iso639_1_csv.contains(',${lang},')
+}
 
 fn is_ascii_alpha(s string) bool {
 	if s == '' {
@@ -965,7 +790,7 @@ fn is_valid_bcp47_locale(raw string) bool {
 		return true
 	}
 	if lang.len == 2 {
-		if lang !in iso639_1_codes {
+		if !is_iso639_1_code(lang) {
 			return false
 		}
 	} else if lang.len == 3 {
@@ -1216,6 +1041,7 @@ fn parse_server_cli_flags(raw_args []string, default_cwd string) ServerCliFlags 
 }
 
 fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
+	_ = mem.configure_allocator_decay(200, 0)
 	flags := parse_server_cli_flags(raw_args, cur_dir)
 	if flags.err_msg != '' {
 		io.write_err(flags.err_msg)
@@ -1239,6 +1065,7 @@ fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
 }
 
 fn run_api_cli(raw_args []string, cur_dir string, io CliIo) int {
+	_ = mem.configure_allocator_decay(200, 0)
 	flags := parse_server_cli_flags(raw_args, cur_dir)
 	if flags.err_msg != '' {
 		io.write_err(flags.err_msg)

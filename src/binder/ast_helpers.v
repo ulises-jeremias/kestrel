@@ -821,6 +821,64 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 				}
 				return -1
 			}
+			.await_expression {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) >= pos + 5 {
+						return int(sf.pos(expr)) - 5
+					}
+				}
+				return -1
+			}
+			.delete_expression, .type_of_expression {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) >= pos + 6 {
+						return int(sf.pos(expr)) - 6
+					}
+				}
+				return -1
+			}
+			.void_expression {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) >= pos + 4 {
+						return int(sf.pos(expr)) - 4
+					}
+				}
+				return -1
+			}
+			.block {
+				if clean_no_err {
+					stmts := fast_stmts_of(sf, cur)
+					if sf.tree.list_len(stmts) > 0 {
+						s0 := sf.tree.list_at(stmts, 0)
+						if s0 != mem.nil_node_id && int(sf.pos(s0)) > pos {
+							return int(sf.pos(s0)) - 1
+						}
+					} else if cur_end - pos == 2 {
+						return pos
+					}
+				}
+				return -1
+			}
+			.jsx_element {
+				opening := sf.tree.get_node_field_row(cur, &ast.slot_opening_element)
+				if opening != mem.nil_node_id {
+					cur = opening
+					continue
+				}
+				return -1
+			}
+			.jsx_opening_element, .jsx_self_closing_element {
+				if clean_no_err {
+					tag := sf.tree.get_node_field_row(cur, &ast.slot_tag_name)
+					if tag != mem.nil_node_id && int(sf.pos(tag)) > pos {
+						return int(sf.pos(tag)) - 1
+					}
+				}
+				return -1
+			}
 			.parenthesized_expression {
 				if clean_no_err {
 					expr := fast_expr_of(sf, cur)
@@ -1018,7 +1076,29 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 				end: i32(end)
 			}
 		}
-		.return_statement, .yield_expression {
+		.return_statement {
+			if sf.parse_diagnostics.len == 0
+				&& (flags & (ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0 {
+				expr := fast_expr_of(sf, node)
+				if expr != mem.nil_node_id && int(sf.pos(expr)) >= int(sf.pos(node)) + 6 {
+					ep := sf.pos(expr)
+					return ast.TextRange{
+						pos: i32(int(ep) - 6)
+						end: ep
+					}
+				}
+				if expr == mem.nil_node_id && int(sf.end(node)) - int(sf.pos(node)) == 7 {
+					np := sf.pos(node)
+					return ast.TextRange{
+						pos: np
+						end: i32(int(np) + 6)
+					}
+				}
+			}
+			pos := skip_trivia_cached(sf, int(sf.pos(node)), mut cache)
+			return get_range_of_token_cached(sf, pos, mut cache)
+		}
+		.yield_expression {
 			pos := skip_trivia_cached(sf, int(sf.pos(node)), mut cache)
 			return get_range_of_token_cached(sf, pos, mut cache)
 		}

@@ -10,6 +10,44 @@ fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment(in_child
 		-1, false)
 }
 
+@[noinline]
+fn (mut p Parser) report_unclosed_jsx_tag(tag_name mem.NodeId) {
+	tpos := int(p.tree.pos(tag_name))
+	tend := int(p.tree.end(tag_name))
+	mut tstart := tpos
+	for tstart < tend && (p.source_text[tstart] == ` `
+		|| p.source_text[tstart] == `\t` || p.source_text[tstart] == `\n`
+		|| p.source_text[tstart] == `\r`) {
+		tstart++
+	}
+	tag_text := if tend > tstart { p.source_text[tstart..tend] } else { '' }
+	p.parse_error_at_position(tstart, if tend > tstart {
+		tend - tstart
+	} else {
+		0
+	}, 17008, tag_text)
+}
+
+@[noinline]
+fn (mut p Parser) parse_adjacent_jsx_error(result mem.NodeId, pos i32, top_invalid_pos i32) mem.NodeId {
+	top_bad_pos := if top_invalid_pos < 0 { pos } else { top_invalid_pos }
+	invalid_elem := p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
+		true, top_bad_pos, false)
+	inv_pos := p.tree.pos(invalid_elem)
+	op_tok := p.finish_node_with_end(p.factory.new_token(.comma_token, inv_pos, inv_pos,
+		ast.nf_none), inv_pos, inv_pos)
+	err_start := p.skip_trivia_pos(int(top_bad_pos))
+	err_end := int(p.tree.end(invalid_elem))
+	p.parse_error_at_position(err_start, if err_end > err_start {
+		err_end - err_start
+	} else {
+		0
+	}, 2657)
+	return p.finish_node(p.factory.new_binary_expression(result, op_tok, invalid_elem,
+		pos, pos, ast.nf_none), pos)
+}
+
+@[noinline]
 fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment_ctx(in_children bool, in_expr_ctx bool, top_invalid_pos i32, must_be_unary bool) mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.less_than_token)
@@ -63,20 +101,7 @@ fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment_ctx(in_c
 
 			children := p.parse_jsx_children()
 			if p.token == .end_of_file {
-				tpos := int(p.tree.pos(tag_name))
-				tend := int(p.tree.end(tag_name))
-				mut tstart := tpos
-				for tstart < tend && (p.source_text[tstart] == ` `
-					|| p.source_text[tstart] == `\t` || p.source_text[tstart] == `\n`
-					|| p.source_text[tstart] == `\r`) {
-					tstart++
-				}
-				tag_text := if tend > tstart { p.source_text[tstart..tend] } else { '' }
-				p.parse_error_at_position(tstart, if tend > tstart {
-					tend - tstart
-				} else {
-					0
-				}, 17008, tag_text)
+				p.report_unclosed_jsx_tag(tag_name)
 			}
 			closing, closing_end := p.parse_jsx_closing_element(in_children)
 			elem := p.factory.alloc(.jsx_element, ast.nb_none, ast.nf_none, pos, closing_end)
@@ -94,21 +119,7 @@ fn (mut p Parser) parse_jsx_element_or_self_closing_element_or_fragment_ctx(in_c
 		}
 	}
 	if !must_be_unary && in_expr_ctx && p.token == .less_than_token {
-		top_bad_pos := if top_invalid_pos < 0 { pos } else { top_invalid_pos }
-		invalid_elem := p.parse_jsx_element_or_self_closing_element_or_fragment_ctx(false,
-			true, top_bad_pos, false)
-		inv_pos := p.tree.pos(invalid_elem)
-		op_tok := p.finish_node_with_end(p.factory.new_token(.comma_token, inv_pos, inv_pos,
-			ast.nf_none), inv_pos, inv_pos)
-		err_start := p.skip_trivia_pos(int(top_bad_pos))
-		err_end := int(p.tree.end(invalid_elem))
-		p.parse_error_at_position(err_start, if err_end > err_start {
-			err_end - err_start
-		} else {
-			0
-		}, 2657)
-		result = p.finish_node(p.factory.new_binary_expression(result, op_tok, invalid_elem,
-			pos, pos, ast.nf_none), pos)
+		result = p.parse_adjacent_jsx_error(result, pos, top_invalid_pos)
 	}
 	return result
 }
