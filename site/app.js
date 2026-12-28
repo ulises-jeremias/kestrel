@@ -4,7 +4,7 @@
   const state = {
     data: null,
     metric: "wall_s",
-    project: "sentry",
+    project: "vscode",
     tier: "all",
     search: "",
     upFilter: "all",
@@ -17,31 +17,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (seconds)",
       caveat:
-        "Latest Snapshot at main @ 79e5fa8 (V 0.5.3 f6e6698, 5.9M binary: Clang ThinLTO + held-out PGO -prod, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 11/11 Parse, 6/6 Default CLI Mode (0.70x-0.99x), 7/7 Parse & Bind (--noCheck, 0.38x-0.48x), and --fast on trpc-server (0.88x) & sentry (0.99x) while surging vscode +8.4% to 1.03x parity.",
+        "Held-Out PGO Build at main @ e1dce3e (V 0.5.3 f6e6698, 6.3 MB stripped binary: Clang ThinLTO + -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel surges vscode +7.0% to 0.83x WIN (1.8506s vs ts-rattle 2.2408s; beats TSRS 1.9860s & bun 2.3718s), wins trpc-server (0.87x) & sentry pass 2 (0.95x; 1.10x primary), takes 6/6 Default CLI wins (0.72x-0.96x), and takes 7/7 --noCheck wins (0.39x-0.53x).",
     },
     gc_mb: {
       unit: "MiB",
       title: "Compiler Memory Used (--extendedDiagnostics)",
       caveat:
-        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.85x on vscode (2,047.2 vs 2,411.3 MiB, traced mem_used down -39.5M to 1,309.0M) and 0.92x on sentry (1,425.1 vs 1,555.4 MiB), with clean 0-leak ASan+LSan across 5 repos.",
+        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.87x on vscode (2,094.0 vs 2,411.2 MiB) and 0.91x on sentry (1,415.3 vs 1,556.2 MiB), with clean 0-leak ASan+LSan across 5 repos.",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,146.4 MiB = 0.87x) and sentry (1,437.4 MiB = 0.89x). Other baseline tools show reported heap where OS Peak RSS was not logged.",
+        "Live OS Peak RSS measured alongside ts-rattle, TSRS, and bun on the same Linux x86-64 host. Kestrel beats ts-rattle on vscode (2,177.1 vs 2,485.5 MiB = 0.88x) & sentry (1,439.3 vs 1,617.3 MiB = 0.89x), and beats TSRS Peak RSS on 10/11 repos.",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (seconds)",
       caveat:
-        "Type-check phase duration. Kestrel --fast beats live ts-rattle Check on trpc-server (0.029s vs 0.037s), sentry (0.818s vs 0.908s = 0.90x WIN), and vscode (1.255s vs 1.296s = 0.97x WIN), and wins Check across all 6 Default CLI Mode repos.",
+        "Type-check phase duration. Kestrel --fast beats live ts-rattle Check outright on vscode (1.103s vs 1.471s = 0.75x WIN) and trpc-server (0.033s vs 0.037s), and beats ts-rattle Check across all 6 Default CLI Mode repos.",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. Type allocations dropped on t3-shared (247.2K), t3-client-rt (382.7K), and sentry (1,420K), while tracing a residual 1/11 concurrent t3-mobile type-expansion spike.",
+        "Unique Type entries created during --fast checking. t3-mobile is 20/20 deterministic at 656 errors and 538K-639K Types (0 explosions), while t3-web (839.5K) and t3-server (2.12M) remain active optimization targets.",
     },
   };
 
@@ -109,8 +109,8 @@
       { id: "kestrel-fast", label: "Kestrel (--fast)", color: "#4EA1FF", isKestrel: true },
       { id: "ts-rattle", label: "ts-rattle (--fast)", color: "#F97316", isKestrel: false },
       { id: "ts-rust-pr215", label: "ts-rust-pr215", color: "#F59E0B", isKestrel: false },
-      { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981", isKestrel: false },
-      { id: "bun-1.5.0", label: "bun 1.5.0", color: "#EC4899", isKestrel: false },
+      { id: "tsrs-7.1.0", label: "TSRS (--fast)", color: "#10B981", isKestrel: false },
+      { id: "bun-1.5.0", label: "bun", color: "#EC4899", isKestrel: false },
       { id: "ts-rust-0.8.0", label: "ts-rust 0.8.0", color: "#94A3B8", isKestrel: false },
       { id: "tsc-7.1.2", label: "tsc 7.1.2", color: "#64748B", isKestrel: false },
       { id: "tsgo", label: "tsgo", color: "#A855F7", isKestrel: false },
@@ -281,7 +281,7 @@
         : [
             { id: "kestrel", label: "Kestrel (--fast)", color: "#4EA1FF" },
             { id: "ts-rattle", label: "ts-rattle", color: "#F97316" },
-            { id: "tsrs-7.1.0", label: "tsrs 7.1.0", color: "#10B981" },
+            { id: "tsrs-7.1.0", label: "TSRS", color: "#10B981" },
             { id: "tsc-7.1.2", label: "tsc 7.1.2", color: "#64748B" },
           ];
 
@@ -645,9 +645,9 @@
 
     const cards = [
       { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ on V 0.5.3 f6e6698" },
-      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-shared 0 | t3-client-rt 10/10=387 | typeorm 10/10=226" },
-      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (detect_leaks=1, typeorm 0.73s)" },
-      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
+      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-mobile 20/20=656 (0 spikes) | typeorm=226 | t3-client-rt=387" },
+      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (detect_leaks=1)" },
+      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact (+1) | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {
       const box = el("div", "verify-item");
