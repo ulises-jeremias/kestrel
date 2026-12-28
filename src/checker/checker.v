@@ -429,6 +429,7 @@ pub mut:
 	inst_budget_resets         int
 	def_cycle_seq              u32
 	local_inst_count           u64
+	top_inst_start             u64
 	rules                      SharedRules
 	// Shared symbol declared/resolved type cache for --fast mode (indexed by GlobalSymbolId)
 	shared_sym_types  &SharedSymbolCache = unsafe { nil }
@@ -1347,6 +1348,7 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
+	c.top_inst_start = c.local_inst_count
 	c.bf = c.env.bound_files[file_idx]
 	c.file_idx = file_idx
 	prev_checking := c.checking_file_idx
@@ -1457,6 +1459,7 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
+	c.top_inst_start = c.local_inst_count
 	c.bf = c.env.bound_files[file_idx]
 	c.file_idx = file_idx
 	prev_checking := c.checking_file_idx
@@ -1505,6 +1508,7 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
+	c.top_inst_start = c.local_inst_count
 	c.bf = c.env.bound_files[file_idx]
 	if c.should_skip_file_diagnostics(c.sf) {
 		return

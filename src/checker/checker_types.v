@@ -1073,9 +1073,6 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 	if sym_c.is_builtin {
 		return false
 	}
-	if in_rm && (sym_c.flags & binder.sym_class) == 0 {
-		return false
-	}
 	if (sym_c.flags & (binder.sym_enum_member | binder.sym_type_parameter)) != 0 {
 		return false
 	}
@@ -1096,6 +1093,9 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 		return false
 	}
 	if dsf.node_count < 120 {
+		return false
+	}
+	if in_rm && (sym_c.flags & binder.sym_class) == 0 && dsf.node_count < 2500 {
 		return false
 	}
 	vdk := dsf.kind(sym_c.value_decl)
@@ -1283,7 +1283,7 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	prev_inst_cnt := c.current_inst_count
 	prev_resets := c.inst_budget_resets
 	did_reset_budget := c.instantiation_depth > 0 && c.current_inst_count > 50000
-		&& c.inst_budget_resets < 16
+		&& c.inst_budget_resets < 16 && (c.local_inst_count - c.top_inst_start) < 800000
 	if did_reset_budget {
 		c.inst_budget_resets++
 		c.current_inst_count = 0
@@ -1765,7 +1765,7 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 		prev_inst_cnt := c.current_inst_count
 		prev_resets := c.inst_budget_resets
 		did_reset_budget := c.instantiation_depth > 0 && c.current_inst_count > 50000
-			&& c.inst_budget_resets < 16
+			&& c.inst_budget_resets < 16 && (c.local_inst_count - c.top_inst_start) < 800000
 		if did_reset_budget {
 			c.inst_budget_resets++
 			c.current_inst_count = 0
@@ -7408,42 +7408,79 @@ fn (mut c Checker) get_index_type_or_resolved(ty mem.TypeId) mem.TypeId {
 }
 
 pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, acc AccessFlags) mem.TypeId {
-	if (c.store.flags(obj) & tf_any) != 0 {
+	od := c.store.get(obj)
+	if (od.flags & tf_any) != 0 {
 		return c.store.any_type
 	}
-	if (c.store.flags(obj) & tf_never) != 0 || (c.store.flags(idx) & tf_never) != 0 {
+	id := c.store.get(idx)
+	if (od.flags & tf_never) != 0 || (id.flags & tf_never) != 0 {
 		return c.store.never_type
 	}
-	if c.type_contains_type_parameter(obj) || c.type_contains_type_parameter(idx) {
-		if !c.type_contains_type_parameter(idx) {
+	idx_has_tp := if (id.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		false
+	} else {
+		c.type_contains_type_parameter(idx)
+	}
+	if idx_has_tp || c.type_contains_type_parameter(obj) {
+		if !idx_has_tp {
 			if c.is_array_type(obj)
-				&& ((c.store.flags(idx) & (tf_number | tf_number_literal)) != 0
-					|| ((c.store.flags(idx) & tf_string_literal) != 0
-						&& mem.AtomId(c.store.get(idx).scalar0) == c.store.atom_length)) {
+				&& ((id.flags & (tf_number | tf_number_literal)) != 0
+					|| ((id.flags & tf_string_literal) != 0
+						&& mem.AtomId(id.scalar0) == c.store.atom_length)) {
 				return c.resolve_concrete_indexed_access(obj, idx, acc)
 			}
 			// Still simplify tuple when index is `number` or literal index without rest elements
-			if c.store.kind(obj) == .tuple {
-				od := c.store.get(obj)
-				if (c.store.flags(idx) & tf_number) != 0 {
+			if od.kind == .tuple {
+				if (id.flags & tf_number) != 0 {
 					return c.resolve_concrete_indexed_access(obj, idx, acc)
 				}
-				elems := c.store.tuple_elem_slice(od.scalar0, od.scalar1)
-				if !elems.any(it.is_rest) {
+				t_ptr := c.store.tuple_elems.view_ptr(od.scalar0, od.scalar1)
+				mut has_rest := false
+				if !isnil(t_ptr) {
+					for ti in 0 .. int(od.scalar1) {
+						if unsafe { t_ptr[ti].is_rest } {
+							has_rest = true
+							break
+						}
+					}
+				} else {
+					for ti in 0 .. od.scalar1 {
+						if c.store.tuple_elem_at(od.scalar0 + ti).is_rest {
+							has_rest = true
+							break
+						}
+					}
+				}
+				if !has_rest {
 					return c.resolve_concrete_indexed_access(obj, idx, acc)
 				}
 			}
 		}
-		if !c.type_contains_type_parameter(idx) && (c.store.flags(obj) & tf_intersection) != 0
-			&& (c.store.flags(idx) & (tf_number | tf_number_literal)) != 0 {
-			od := c.store.get(obj)
+		if !idx_has_tp && (od.flags & tf_intersection) != 0
+			&& (id.flags & (tf_number | tf_number_literal)) != 0 {
 			mut parts := []mem.TypeId{}
 			for mi in 0 .. od.scalar1 {
 				m := c.store.type_list_at(od.scalar0 + mi)
 				md := c.store.get(m)
 				if md.kind == .tuple {
-					elems := c.store.tuple_elem_slice(md.scalar0, md.scalar1)
-					if !elems.any(it.is_rest) {
+					t_ptr := c.store.tuple_elems.view_ptr(md.scalar0, md.scalar1)
+					mut has_rest := false
+					if !isnil(t_ptr) {
+						for ti in 0 .. int(md.scalar1) {
+							if unsafe { t_ptr[ti].is_rest } {
+								has_rest = true
+								break
+							}
+						}
+					} else {
+						for ti in 0 .. md.scalar1 {
+							if c.store.tuple_elem_at(md.scalar0 + ti).is_rest {
+								has_rest = true
+								break
+							}
+						}
+					}
+					if !has_rest {
 						parts << c.resolve_concrete_indexed_access(m, idx, acc)
 					}
 				} else if c.is_array_type(m) {
@@ -7461,14 +7498,17 @@ pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, a
 				parts.free()
 			}
 		}
-		if !c.type_contains_type_parameter(idx) && (c.store.flags(idx) & tf_string_literal) != 0
-			&& (c.store.flags(obj) & tf_union) != 0 {
-			ud := c.store.get(obj)
-			if ud.scalar1 > 0 && ud.scalar1 <= 16 {
+		if !idx_has_tp && (id.flags & tf_string_literal) != 0 && (od.flags & tf_union) != 0 {
+			if od.scalar1 > 0 && od.scalar1 <= 16 {
 				mut parts := [16]mem.TypeId{}
 				mut any_resolved := false
-				for ui in 0 .. int(ud.scalar1) {
-					m := c.store.type_list_at(ud.scalar0 + u32(ui))
+				u_ptr := c.store.type_lists.view_ptr(od.scalar0, od.scalar1)
+				for ui in 0 .. int(od.scalar1) {
+					m := if !isnil(u_ptr) {
+						unsafe { u_ptr[ui] }
+					} else {
+						c.store.type_list_at(od.scalar0 + u32(ui))
+					}
 					ev_m := c.get_indexed_access_type(m, idx, acc)
 					parts[ui] = ev_m
 					ev_d := c.store.get(ev_m)
@@ -7477,14 +7517,13 @@ pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, a
 					}
 				}
 				if any_resolved {
-					return c.get_union_type(ptr_view(unsafe { &parts[0] }, int(ud.scalar1)))
+					return c.get_union_type(ptr_view(unsafe { &parts[0] }, int(od.scalar1)))
 				}
 			}
 		}
-		if !c.type_contains_type_parameter(idx) && (c.store.flags(idx) & tf_string_literal) != 0
-			&& (c.store.flags(obj) & (tf_object | tf_intersection)) != 0
-			&& (c.store.flags(obj) & tf_type_parameter) == 0 {
-			od := c.store.get(obj)
+		if !idx_has_tp && (id.flags & tf_string_literal) != 0
+			&& (od.flags & (tf_object | tf_intersection)) != 0
+			&& (od.flags & tf_type_parameter) == 0 {
 			mut is_deferred_alias_ref := false
 			if od.kind == .type_reference && od.type0 != mem.nil_type_id
 				&& c.type_has_actual_type_parameter(obj) {
@@ -7503,7 +7542,7 @@ pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, a
 				is_resolving := (c.resolving_members.contains(u64(obj)) && !c.has_resolving_tr_props(obj))
 					|| (od.kind == .type_reference && c.resolving_members.contains(u64(od.type0)))
 				if !is_resolving {
-					if prop := c.get_property_of_type(obj, mem.AtomId(c.store.get(idx).scalar0)) {
+					if prop := c.get_property_of_type(obj, mem.AtomId(id.scalar0)) {
 						mut ty := prop.prop_type
 						if prop.is_optional() && c.strict_null_checks() {
 							ty = c.get_optional_type(ty, true)
@@ -7511,7 +7550,7 @@ pub fn (mut c Checker) get_indexed_access_type(obj mem.TypeId, idx mem.TypeId, a
 						return ty
 					}
 				} else if c.resolving_members.contains(u64(obj)) {
-					if prop := c.try_get_resolving_type_ref_prop(obj, mem.AtomId(c.store.get(idx).scalar0)) {
+					if prop := c.try_get_resolving_type_ref_prop(obj, mem.AtomId(id.scalar0)) {
 						mut ty := prop.prop_type
 						if prop.is_optional() && c.strict_null_checks() {
 							ty = c.get_optional_type(ty, true)
@@ -10713,6 +10752,7 @@ fn (mut c Checker) instantiate_tr_1to3_slow(ty mem.TypeId, d0 &TypeData, mapper 
 	if c.instantiation_depth == 0 {
 		c.current_inst_count = 0
 		c.inst_budget_resets = 0
+		c.top_inst_start = c.local_inst_count
 	}
 	if c.current_inst_count > max_instantiation_count {
 		return c.instantiate_limit_error(false)
@@ -10945,7 +10985,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 			(d0.object_flags & of_single_signature_type) != 0
 				|| ((d0.object_flags & of_instantiated) != 0 && d0.type0 != mem.nil_type_id
 					&& d0.scalar0 != 0)
-				|| ((d0.object_flags & of_anonymous) != 0 && c.store.get_members(ty) != none)
+				|| ((d0.object_flags & of_anonymous) != 0 && c.store.get_members_id(ty) != 0)
 		}
 		.index, .indexed_access, .template_literal, .string_mapping, .substitution, .tuple,
 		.conditional, .mapped {
@@ -10988,6 +11028,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	if c.instantiation_depth == 0 {
 		c.current_inst_count = 0
 		c.inst_budget_resets = 0
+		c.top_inst_start = c.local_inst_count
 	}
 	c.current_inst_count++
 	if c.current_inst_count > max_instantiation_count {
@@ -11139,8 +11180,10 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 		c.rules.note_cycle()
 		return active
 	}
-	if !force_eval_alias && c.resolving_members.count() > 0
-		&& c.active_alias_sym_count(asym) >= 4 {
+	if !force_eval_alias && ((c.resolving_members.count() > 0 && c.active_alias_sym_count(asym) >= 4)
+		|| c.active_alias_sym_count(asym) >= 5
+		|| (c.instantiation_depth >= 28 && c.active_alias_sym_count(asym) >= 3)
+		|| (c.instantiation_depth >= 34 && c.active_alias_sym_count(asym) >= 2)) {
 		c.rules.note_cycle()
 		return c.store.create_type_reference(c.get_or_alloc_alias_target(asym), eff_args)
 	}
@@ -13609,6 +13652,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 	if c.instantiation_depth == 0 {
 		c.current_inst_count = 0
 		c.inst_budget_resets = 0
+		c.top_inst_start = c.local_inst_count
 	}
 	c.current_inst_count++
 	if c.instantiation_depth >= max_instantiation_depth || c.current_inst_count > max_instantiation_count {
@@ -16417,15 +16461,17 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 16 {
 		return false
 	}
-	if (c.store.get_tp_var_bits(ty) & 3) == 1 {
-		return false
-	}
 	d := c.store.get(ty)
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return false
 	}
 	if d.kind == .type_parameter {
 		return (d.extra_u8 & 1) == 0
+	}
+	ib := d.extra_u8 >> 4
+	tv := if ib != 0 { ib } else { c.store.get_tp_var_bits(ty) }
+	if (tv & 3) == 1 {
+		return false
 	}
 	if d.kind == .indexed_access || d.kind == .substitution {
 		return c.type_has_actual_tp_depth(d.type0, depth + 1)
@@ -16442,6 +16488,15 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
 		|| d.kind == .template_literal {
+		ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+		if !isnil(ptr) {
+			for i in 0 .. int(d.scalar1) {
+				if c.type_has_actual_tp_depth(unsafe { ptr[i] }, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
 		for i in 0 .. d.scalar1 {
 			if c.type_has_actual_tp_depth(c.store.type_list_at(d.scalar0 + i), depth + 1) {
 				return true
@@ -16450,6 +16505,15 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 		return false
 	}
 	if d.kind == .tuple {
+		t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
+		if !isnil(t_ptr) {
+			for i in 0 .. int(d.scalar1) {
+				if c.type_has_actual_tp_depth(unsafe { t_ptr[i].element_type }, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
 		for i in 0 .. d.scalar1 {
 			if c.type_has_actual_tp_depth(c.store.tuple_elem_at(d.scalar0 + i).element_type,
 				depth + 1) {
@@ -16461,10 +16525,13 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 	if d.kind == .mapped {
 		return c.type_has_actual_tp_depth(d.type1, depth + 1)
 	}
-	if d.kind == .object && (d.object_flags & of_single_signature_type) != 0 {
-		return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth)
-	}
-	if d.kind == .object && (d.object_flags & of_anonymous) != 0 {
+	if d.kind == .object {
+		if (d.object_flags & of_single_signature_type) != 0 {
+			return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth)
+		}
+		if (d.object_flags & of_anonymous) == 0 {
+			return false
+		}
 		mut rm := &ResolvedMembers(unsafe { nil })
 		if existing := c.store.get_members(ty) {
 			rm = existing
