@@ -2006,6 +2006,10 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 		end_f := if int(old_f) + cur_batch > n { n } else { int(old_f) + cur_batch }
 		for ord_idx in int(old_f) .. end_f {
 			f_idx := unsafe { merge_order[ord_idx] }
+			if ord_idx + 1 < end_f {
+				next_f := unsafe { merge_order[ord_idx + 1] }
+				mem.prefetch_read(env.bound_files[next_f])
+			}
 			bf := env.bound_files[f_idx]
 			sf := env.files[f_idx]
 			fid := sf.file_id
@@ -2075,8 +2079,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 				}
 				mut first_m := u32(0)
 				mut first_e := u32(0)
-				if _unlikely_(lsym.members != binder.nil_symbol_table_id
-					|| lsym.exports != binder.nil_symbol_table_id) {
+				if _unlikely_((u32(lsym.members) | u32(lsym.exports)) != 0) {
 					first_m, first_e = env.emit_worker_symbol_edges(bf, s_i, lsym, mut w_out,
 						mut edge_cur)
 				}
