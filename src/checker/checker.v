@@ -708,8 +708,9 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		unsafe { nil }
 	}
 	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](sig_cap) } else { unsafe { nil } }
+	res_sym_l1_cap := if is_tiny_prog { 2048 } else { 4096 }
 	res_sym_l1_ptr := if use_l1 {
-		mem.alloc_noscan_array[ResSymL1Slot](2048)
+		mem.alloc_noscan_array[ResSymL1Slot](res_sym_l1_cap)
 	} else {
 		unsafe { nil }
 	}
@@ -777,7 +778,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		c.sig_inst_l1 = sig_l1_ptr
 		c.sig_inst_l1_mask = if use_l1 { u64(sig_cap - 1) } else { 0 }
 		c.res_sym_l1 = res_sym_l1_ptr
-		c.res_sym_l1_mask = if use_l1 { u64(2047) } else { 0 }
+		c.res_sym_l1_mask = if use_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
 	} $else {
 		c = &Checker{
 			worker_id:              worker_id
@@ -795,7 +796,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			sig_inst_l1:            sig_l1_ptr
 			sig_inst_l1_mask:       if use_l1 { u64(sig_cap - 1) } else { 0 }
 			res_sym_l1:             res_sym_l1_ptr
-			res_sym_l1_mask:        if use_l1 { u64(2047) } else { 0 }
+			res_sym_l1_mask:        if use_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
 		}
 	}
 	c.init_builtin_atoms(env)
