@@ -4,7 +4,8 @@
 > - Historical baseline toolchain: `/home/ulisesjcf/Projects/github.com/vlang/v` (`V 0.5.3`, commit `4446856e74ef128041009d756a0edbf8967a7130`, 2026-12-12)
 > - Historical upstream `vlang/v` `master` snapshot at initial audit: `beac04834305ccdbdc1601a8a46b300d34fa4901` (2026-12-23, shallow clone including `#35653`)
 > - Intermediate toolchain (upgraded 2026-12-25 via `v -prod self`): `V 0.5.3 d66e431` (`d66e431e8cfb3037ab2d6b23dd2712a0fb7ca130`), which includes merged PR [`vlang/v#35911`](https://github.com/vlang/v/pull/35911) (`e4c91e9c22`: `Mask8x*.bitmask()` and SSE2/NEON `any`/`all`/`count`), closing Issue `#35847`.
-> - **Active toolchain (upgraded 2026-12-26 via `v -prod self`):** `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`), incorporating `93c1c9df6b+` and all 8/8 closed `vlang/v` issues + PRs (`#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
+> - Intermediate toolchain (upgraded 2026-12-26 via `v -prod self`): `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`), incorporating `93c1c9df6b+` and the initial 8/8 closed `vlang/v` issues + PRs (`#35844`, `#35860`, `#35910`, `#35911`, `#36135`, `#36290`, `#36321`, `#36324`, `#36354`, `#36372`, `#36384`, `#36405`, `#35328`).
+> - **Active toolchain (upgraded 2026-12-28 via `v -prod self`):** `V 0.5.3 f6e6698` (`f6e66989b943d1865bd68d0e5db27c5a57758348`), incorporating all **11/11** landed `vlang/v` contributions including `#37714` (`#36881`), `#37715` (`#36882`), and `#37716` (`#36489`).
 > - Policy: Kestrel remains 100% stock-V compatible (`vlib/` findings are adopted or cleanly worked around in `src/`, while compiler improvements are reported upstream in `docs/research/v-upstream-contributions.md`).
 
 ---

@@ -4,7 +4,7 @@
 
 ## Repository & Toolchain
 - **Public GitHub Repo:** `https://github.com/ulises-jeremias/kestrel` (`main` branch)
-- **V Toolchain:** `V 0.5.3 65b0966` (`65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`, upgraded from `4446856` -> `d66e431` -> `65b0966` on 2026-12-26)
+- **V Toolchain:** `V 0.5.3 f6e6698` (`f6e66989b943d1865bd68d0e5db27c5a57758348`, upgraded from `4446856` -> `d66e431` -> `65b0966` -> `f6e6698` on 2026-12-28)
 - **Host:** Linux `x86_64`, AMD Ryzen 9 5900X (12C/24T), `gcc 16.2.1`, `clang 23.1.7`, `objdump`
 
 ## Subsystem Status

@@ -1,7 +1,7 @@
 # Kestrel — Pipeline & Module Dependency Graph
 
 > **Repository:** `https://github.com/ulises-jeremias/kestrel`
-> **Target Language:** Pure V (`V 0.5.3 65b0966`, commit `65b09660c11fd782c1ba6e54e014bfc0c4be1c0f`)
+> **Target Language:** Pure V (`V 0.5.3 f6e6698`, commit `f6e66989b943d1865bd68d0e5db27c5a57758348`)
 
 ---
 
