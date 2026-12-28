@@ -724,16 +724,21 @@ fn matches_supported_ext_fast(file string, mode u8) bool {
 
 @[inline]
 fn classify_supported_ext_mode(exts []string) u8 {
-	if exts.len == ts_flat_exts.len && exts == ts_flat_exts {
+	mt := get_module_static_tables()
+	if exts.data == mt.ts_flat_exts.data
+		|| (exts.len == mt.ts_flat_exts.len && exts == mt.ts_flat_exts) {
 		return 1
 	}
-	if exts.len == ts_flat_exts_json.len && exts == ts_flat_exts_json {
+	if exts.data == mt.ts_flat_exts_json.data
+		|| (exts.len == mt.ts_flat_exts_json.len && exts == mt.ts_flat_exts_json) {
 		return 2
 	}
-	if exts.len == ts_js_flat_exts.len && exts == ts_js_flat_exts {
+	if exts.data == mt.ts_js_flat_exts.data
+		|| (exts.len == mt.ts_js_flat_exts.len && exts == mt.ts_js_flat_exts) {
 		return 3
 	}
-	if exts.len == ts_js_flat_exts_json.len && exts == ts_js_flat_exts_json {
+	if exts.data == mt.ts_js_flat_exts_json.data
+		|| (exts.len == mt.ts_js_flat_exts_json.len && exts == mt.ts_js_flat_exts_json) {
 		return 4
 	}
 	return 0
@@ -2707,36 +2712,96 @@ fn invalid_dot_dot_after_recursive_wildcard(s string) bool {
 // Config File Enumeration & Extension Priority
 // ============================================================================
 
-const ts_ext_groups = [
-	[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
-	[fs.ext_cts, fs.ext_dcts],
-	[fs.ext_mts, fs.ext_dmts],
-]
+struct ModuleStaticTables {
+	ts_ext_groups            [][]string
+	ts_js_ext_groups         [][]string
+	ts_flat_exts             []string
+	ts_flat_exts_json        []string
+	ts_js_flat_exts          []string
+	ts_js_flat_exts_json     []string
+	conds_import_types_node  []string
+	conds_import_types       []string
+	conds_import_node        []string
+	conds_import             []string
+	conds_require_types_node []string
+	conds_require_types      []string
+	conds_require_node       []string
+	conds_require            []string
+}
 
-const ts_js_ext_groups = [
-	[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
-	[fs.ext_cts, fs.ext_dcts],
-	[fs.ext_mts, fs.ext_dmts],
-	[fs.ext_js, fs.ext_jsx],
-	[fs.ext_cjs],
-	[fs.ext_mjs],
-]
+struct ModuleStaticTablesHolder {
+mut:
+	state u32
+	tbl   &ModuleStaticTables = unsafe { nil }
+}
 
-const ts_flat_exts = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
-	fs.ext_dmts]
-const ts_flat_exts_json = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
-	fs.ext_dmts, fs.ext_json]
-const ts_js_flat_exts = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
-	fs.ext_dmts, fs.ext_js, fs.ext_jsx, fs.ext_cjs, fs.ext_mjs]
-const ts_js_flat_exts_json = [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts, fs.ext_mts,
-	fs.ext_dmts, fs.ext_js, fs.ext_jsx, fs.ext_cjs, fs.ext_mjs, fs.ext_json]
+const g_module_static_tables = &ModuleStaticTablesHolder{}
+
+@[noinline]
+fn init_module_static_tables_slow() &ModuleStaticTables {
+	mut h := unsafe { g_module_static_tables }
+	for {
+		st := stdatomic.load_u32(&h.state)
+		if st == 2 {
+			return h.tbl
+		}
+		if st == 0 && stdatomic.compare_and_swap_u32(&h.state, 0, 1) {
+			t := &ModuleStaticTables{
+				ts_ext_groups:            [
+					[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
+					[fs.ext_cts, fs.ext_dcts],
+					[fs.ext_mts, fs.ext_dmts],
+				]
+				ts_js_ext_groups:         [
+					[fs.ext_ts, fs.ext_tsx, fs.ext_dts],
+					[fs.ext_cts, fs.ext_dcts],
+					[fs.ext_mts, fs.ext_dmts],
+					[fs.ext_js, fs.ext_jsx],
+					[fs.ext_cjs],
+					[fs.ext_mjs],
+				]
+				ts_flat_exts:             [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts,
+					fs.ext_mts, fs.ext_dmts]
+				ts_flat_exts_json:        [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts,
+					fs.ext_mts, fs.ext_dmts, fs.ext_json]
+				ts_js_flat_exts:          [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts,
+					fs.ext_mts, fs.ext_dmts, fs.ext_js, fs.ext_jsx, fs.ext_cjs, fs.ext_mjs]
+				ts_js_flat_exts_json:     [fs.ext_ts, fs.ext_tsx, fs.ext_dts, fs.ext_cts, fs.ext_dcts,
+					fs.ext_mts, fs.ext_dmts, fs.ext_js, fs.ext_jsx, fs.ext_cjs, fs.ext_mjs,
+					fs.ext_json]
+				conds_import_types_node:  ['import', 'types', 'node']
+				conds_import_types:       ['import', 'types']
+				conds_import_node:        ['import', 'node']
+				conds_import:             ['import']
+				conds_require_types_node: ['require', 'types', 'node']
+				conds_require_types:      ['require', 'types']
+				conds_require_node:       ['require', 'node']
+				conds_require:            ['require']
+			}
+			h.tbl = t
+			stdatomic.store_u32(&h.state, 2)
+			return t
+		}
+	}
+	return h.tbl
+}
+
+@[inline]
+fn get_module_static_tables() &ModuleStaticTables {
+	h := unsafe { g_module_static_tables }
+	if _likely_(stdatomic.load_u32(&h.state) == 2) {
+		return h.tbl
+	}
+	return init_module_static_tables_slow()
+}
 
 @[inline]
 fn get_flat_supported_extensions(allow_js bool, include_json bool) []string {
+	mt := get_module_static_tables()
 	if allow_js {
-		return if include_json { ts_js_flat_exts_json } else { ts_js_flat_exts }
+		return if include_json { mt.ts_js_flat_exts_json } else { mt.ts_js_flat_exts }
 	}
-	return if include_json { ts_flat_exts_json } else { ts_flat_exts }
+	return if include_json { mt.ts_flat_exts_json } else { mt.ts_flat_exts }
 }
 
 @[noinline]
@@ -3019,7 +3084,8 @@ fn resolve_wildcard_stem_collision_tbl(file string, slot_idx int, prev u64, grou
 @[noinline]
 fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &CompilerOptions, host fs.VFS, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut json_map map[string]string, mut json_order []string) ([]string, bool) {
 	allow_js := opts.get_allow_js()
-	groups := if allow_js { ts_js_ext_groups } else { ts_ext_groups }
+	mt := get_module_static_tables()
+	groups := if allow_js { mt.ts_js_ext_groups } else { mt.ts_ext_groups }
 	all_exts := get_flat_supported_extensions(allow_js, opts.get_resolve_json_module())
 	matched := read_directory(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
 		specs.validated_include_specs, unlimited_depth)

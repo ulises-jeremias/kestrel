@@ -761,13 +761,13 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 		}
 		kw_len := match cur_k {
 			.dot_dot_dot_token, .any_keyword { 3 }
-			.true_keyword, .null_keyword, .this_keyword, .void_keyword { 4 }
+			.true_keyword, .null_keyword, .this_keyword, .this_type, .void_keyword { 4 }
 			.false_keyword, .super_keyword, .never_keyword { 5 }
 			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
 			.big_int_keyword {
 				6
 			}
-			.boolean_keyword, .unknown_keyword { 7 }
+			.boolean_keyword, .unknown_keyword, .asserts_keyword { 7 }
 			.undefined_keyword { 9 }
 			else { 0 }
 		}
@@ -797,10 +797,35 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 			.conditional_expression {
 				sf.tree.get_node_field_row(cur, &ast.slot_condition)
 			}
-			.parameter {
-				if sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id {
+			.conditional_type {
+				sf.tree.get_node_field_row(cur, &ast.slot_check_type)
+			}
+			.type_predicate {
+				asserts_mod := sf.tree.get_node_field_row(cur, &ast.slot_asserts_modifier)
+				if asserts_mod != mem.nil_node_id {
+					asserts_mod
+				} else {
+					sf.tree.get_node_field_row(cur, &ast.slot_parameter_name)
+				}
+			}
+			.parameter, .named_tuple_member {
+				if cur_k == .named_tuple_member
+					|| sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id {
 					ddd := sf.tree.get_node_field_row(cur, &ast.slot_dot_dot_dot_token)
 					if ddd != mem.nil_node_id { ddd } else { fast_name_of(sf, cur) }
+				} else {
+					mem.nil_node_id
+				}
+			}
+			.arrow_function {
+				if sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id
+					&& sf.tree.get_list_field_row(cur, &ast.slot_type_parameters) <= mem.empty_node_list_id {
+					params := sf.tree.get_list_field_row(cur, &ast.slot_parameters)
+					if sf.tree.list_len(params) == 1 {
+						sf.tree.list_at(params, 0)
+					} else {
+						mem.nil_node_id
+					}
 				} else {
 					mem.nil_node_id
 				}
