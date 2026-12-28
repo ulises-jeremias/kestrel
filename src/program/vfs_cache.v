@@ -44,12 +44,18 @@ const vfs_dt_dir = u8(4)
 const vfs_dt_reg = u8(8)
 const vfs_dt_lnk = u8(10)
 
+struct UnmanagedDirView {
+	ptr &u8 = unsafe { nil }
+	len u32
+}
+
 struct UnmanagedStrSlot {
 mut:
-	hash u64
-	ptr  &u8 = unsafe { nil }
-	len  u32
-	val  u8
+	hash    u64
+	ptr     &u8 = unsafe { nil }
+	dir_idx u32
+	len     u16
+	val     u8
 }
 
 // UnmanagedStrU8Map is an open-addressed string -> u8 hash table backed by C.calloc
@@ -59,6 +65,7 @@ struct UnmanagedStrU8Map {
 mut:
 	slots        []UnmanagedStrSlot
 	arena_chunks [][]u8
+	dir_views    []UnmanagedDirView
 	chunk_pos    int
 	mask         u32
 	len          int
@@ -219,8 +226,28 @@ fn (mut m UnmanagedStrU8Map) arena_alloc_bytes(need int) &u8 {
 }
 
 @[direct_array_access; inline]
+fn slot_matches_key(dir_views []UnmanagedDirView, s UnmanagedStrSlot, key string) bool {
+	if s.dir_idx == 0 {
+		return int(s.len) == key.len && unsafe { mem.mem_eq_simd(s.ptr, key.str, key.len) }
+	}
+	dv := dir_views[s.dir_idx - 1]
+	dv_is_root := dv.len == 1 && unsafe { dv.ptr[0] == `/` }
+	n_off := int(dv.len) + (if dv_is_root { 0 } else { 1 })
+	if key.len != n_off + int(s.len) {
+		return false
+	}
+	if !dv_is_root && unsafe { key.str[int(dv.len)] != `/` } {
+		return false
+	}
+	return unsafe {
+		mem.mem_eq_simd(key.str + n_off, s.ptr, int(s.len))
+			&& mem.mem_eq_simd(key.str, dv.ptr, int(dv.len))
+	}
+}
+
+@[direct_array_access; inline]
 fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
-	if m.slots.len == 0 || key.len == 0 {
+	if m.slots.len == 0 || key.len == 0 || key.len > 65535 {
 		return 0
 	}
 	mut idx := u32(h) & m.mask
@@ -229,10 +256,45 @@ fn (m &UnmanagedStrU8Map) get_with_hash(key string, h u64) u8 {
 		if s.hash == 0 {
 			return 0
 		}
-		if s.hash == h && s.len == u32(key.len) {
-			unsafe {
-				if mem.mem_eq_simd(s.ptr, key.str, key.len) {
+		if s.hash == h && slot_matches_key(m.dir_views, s, key) {
+			return s.val
+		}
+		idx = (idx + 1) & m.mask
+	}
+	return 0
+}
+
+@[direct_array_access; inline]
+fn (m &UnmanagedStrU8Map) get_with_split_hash(norm string, parent_len int, h u64) u8 {
+	if m.slots.len == 0 || norm.len == 0 || norm.len > 65535 {
+		return 0
+	}
+	base_off := if parent_len == 1 && norm[0] == `/` { 1 } else { parent_len + 1 }
+	if base_off >= norm.len {
+		return m.get_with_hash(norm, h)
+	}
+	base_len := norm.len - base_off
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			return 0
+		}
+		if s.hash == h {
+			if s.dir_idx == 0 {
+				if int(s.len) == norm.len
+					&& unsafe { mem.mem_eq_simd(s.ptr, norm.str, norm.len) } {
 					return s.val
+				}
+			} else if int(s.len) == base_len {
+				unsafe {
+					if mem.mem_eq_simd(s.ptr, norm.str + base_off, base_len) {
+						dv := m.dir_views[s.dir_idx - 1]
+						if dv.len == u32(parent_len)
+							&& mem.mem_eq_simd(dv.ptr, norm.str, parent_len) {
+							return s.val
+						}
+					}
 				}
 			}
 		}
@@ -259,7 +321,7 @@ fn (mut m UnmanagedStrU8Map) set(key string, val u8) {
 
 @[direct_array_access]
 fn (mut m UnmanagedStrU8Map) set_with_hash(key string, h u64, val u8) {
-	if key.len == 0 {
+	if key.len == 0 || key.len > 65535 {
 		return
 	}
 	if m.slots.len == 0 {
@@ -282,17 +344,129 @@ fn (mut m UnmanagedStrU8Map) set_with_hash(key string, h u64, val u8) {
 				}
 			}
 			m.slots[idx] = UnmanagedStrSlot{
-				hash: h
-				ptr:  dst
-				len:  u32(key.len)
-				val:  val
+				hash:    h
+				ptr:     dst
+				dir_idx: 0
+				len:     u16(key.len)
+				val:     val
 			}
 			m.len++
 			return
 		}
-		if s.hash == h && s.len == u32(key.len) {
+		if s.hash == h && slot_matches_key(m.dir_views, s, key) {
+			m.slots[idx].val = val
+			return
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
+@[direct_array_access]
+fn (mut m UnmanagedStrU8Map) intern_dir_view(dir string) u32 {
+	eff_len := if dir.len > 1 && dir[dir.len - 1] == `/` { dir.len - 1 } else { dir.len }
+	if eff_len <= 0 || eff_len > 65535 {
+		return 0
+	}
+	dst := m.arena_alloc_bytes(eff_len)
+	unsafe {
+		if eff_len <= 24 {
+			for i in 0 .. eff_len {
+				dst[i] = dir[i]
+			}
+		} else {
+			C.memcpy(dst, dir.str, eff_len)
+		}
+	}
+	if m.dir_views.len >= m.dir_views.cap {
+		new_cap := if m.dir_views.cap == 0 { 16 } else { m.dir_views.cap * 2 }
+		mut next := mem.make_unmanaged_array_raw[UnmanagedDirView](new_cap, m.dir_views.len)
+		if m.dir_views.len > 0 {
 			unsafe {
-				if mem.mem_eq_simd(s.ptr, key.str, key.len) {
+				C.memcpy(next.data, m.dir_views.data, uint(m.dir_views.len) * uint(sizeof(UnmanagedDirView)))
+			}
+		}
+		if m.dir_views.cap > 0 {
+			mem.free_unmanaged_array(mut m.dir_views)
+		}
+		m.dir_views = next
+	}
+	unsafe {
+		idx := m.dir_views.len
+		m.dir_views.len = idx + 1
+		m.dir_views[idx] = UnmanagedDirView{
+			ptr: dst
+			len: u32(eff_len)
+		}
+		return u32(idx + 1)
+	}
+}
+
+@[direct_array_access; inline]
+fn (mut m UnmanagedStrU8Map) set_joined_with_dir_idx(dir string, dir_idx u32, has_sep bool, prefix_h u64, prefix_i int, name_ptr &u8, name_len int, val u8) {
+	if dir == '' || name_len == 0 || name_len > 65535 || dir_idx == 0 {
+		return
+	}
+	h := hash_joined_bytes_with_prefix_64(prefix_h, prefix_i, dir.str, dir.len, has_sep,
+		name_ptr, name_len)
+	if m.slots.len == 0 {
+		m.rehash(64)
+	} else if m.len >= m.grow {
+		m.rehash(m.slots.len * 2)
+	}
+	eff_dir_len := if has_sep && dir.len > 1 { dir.len - 1 } else { dir.len }
+	full_len := eff_dir_len + (if eff_dir_len == 1 && dir[0] == `/` { 0 } else { 1 }) + name_len
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			dst := m.arena_alloc_bytes(name_len)
+			unsafe {
+				if name_len <= 24 {
+					for ni in 0 .. name_len {
+						dst[ni] = name_ptr[ni]
+					}
+				} else {
+					C.memcpy(dst, name_ptr, name_len)
+				}
+			}
+			m.slots[idx] = UnmanagedStrSlot{
+				hash:    h
+				ptr:     dst
+				dir_idx: dir_idx
+				len:     u16(name_len)
+				val:     val
+			}
+			m.len++
+			return
+		}
+		if s.hash == h {
+			if s.dir_idx == dir_idx {
+				if int(s.len) == name_len && unsafe { mem.mem_eq_simd(s.ptr, name_ptr, name_len) } {
+					m.slots[idx].val = val
+					return
+				}
+			} else if s.dir_idx == 0 {
+				if int(s.len) == full_len {
+					unsafe {
+						base := s.ptr
+						if mem.mem_eq_simd(base, dir.str, dir.len) {
+							sep_ok := if has_sep { true } else { base[dir.len] == `/` }
+							if sep_ok {
+								n_off := dir.len + (if has_sep { 0 } else { 1 })
+								if mem.mem_eq_simd(base + n_off, name_ptr, name_len) {
+									m.slots[idx].val = val
+									return
+								}
+							}
+						}
+					}
+				}
+			} else if int(s.len) == name_len {
+				dv := m.dir_views[s.dir_idx - 1]
+				if int(dv.len) == eff_dir_len && unsafe {
+					mem.mem_eq_simd(s.ptr, name_ptr, name_len)
+						&& mem.mem_eq_simd(dv.ptr, dir.str, eff_dir_len)
+				} {
 					m.slots[idx].val = val
 					return
 				}
@@ -305,6 +479,9 @@ fn (mut m UnmanagedStrU8Map) set_with_hash(key string, h u64, val u8) {
 @[direct_array_access; inline]
 fn (mut m UnmanagedStrU8Map) set_joined_hashed(dir string, has_sep bool, h u64, name_ptr &u8, name_len int, val u8) {
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
+	if full_len > 65535 {
+		return
+	}
 	if m.slots.len == 0 {
 		m.rehash(64)
 	} else if m.len >= m.grow {
@@ -338,15 +515,16 @@ fn (mut m UnmanagedStrU8Map) set_joined_hashed(dir string, has_sep bool, h u64, 
 				}
 			}
 			m.slots[idx] = UnmanagedStrSlot{
-				hash: h
-				ptr:  dst
-				len:  u32(full_len)
-				val:  val
+				hash:    h
+				ptr:     dst
+				dir_idx: 0
+				len:     u16(full_len)
+				val:     val
 			}
 			m.len++
 			return
 		}
-		if s.hash == h && s.len == u32(full_len) {
+		if s.hash == h && s.dir_idx == 0 && int(s.len) == full_len {
 			unsafe {
 				base := s.ptr
 				if mem.mem_eq_simd(base, dir.str, dir.len) {
@@ -429,6 +607,9 @@ fn (mut m UnmanagedStrU8Map) reserve_additional(add int, est_entry_len int) {
 
 fn (mut m UnmanagedStrU8Map) clear() {
 	mem.free_unmanaged_array(mut m.slots)
+	if m.dir_views.cap > 0 {
+		mem.free_unmanaged_array(mut m.dir_views)
+	}
 	$if !gcboehm ? {
 		for i in 0 .. m.arena_chunks.len {
 			mem.free_unmanaged_array(mut m.arena_chunks[i])
@@ -438,6 +619,7 @@ fn (mut m UnmanagedStrU8Map) clear() {
 		}
 	}
 	m.arena_chunks = [][]u8{}
+	m.dir_views = []UnmanagedDirView{}
 	m.chunk_pos = 0
 	m.mask = 0
 	m.len = 0
@@ -1125,7 +1307,8 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 		return
 	}
 	est := (nread / 28) + 2
-	sh.kind_.reserve_additional(est, dir.len + 24)
+	sh.kind_.reserve_additional(est, 24)
+	dir_idx := sh.kind_.intern_dir_view(dir)
 	has_sep := dir[dir.len - 1] == `/`
 	prefix_h, prefix_i := hash_dir_prefix_64(dir.str, dir.len)
 	mut bpos := 0
@@ -1153,8 +1336,8 @@ fn apply_getdents64_chunk(dir string, buf &u8, nread int, mut sh VfsCacheShard) 
 				} else {
 					vfs_kind_missing
 				}
-				sh.kind_.set_joined_with_prefix(dir, has_sep, prefix_h, prefix_i, np, nlen,
-					k)
+				sh.kind_.set_joined_with_dir_idx(dir, dir_idx, has_sep, prefix_h, prefix_i,
+					np, nlen, k)
 			}
 		}
 		bpos += reclen
@@ -1282,7 +1465,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 @[noinline]
 fn (self &ShardedDirCache) is_parent_known_absent(parent string) bool {
 	mut cur := parent
-	for _ in 0 .. 4 {
+	for _ in 0 .. 6 {
 		anc_len, anc_can, anc_h, cur_full_h := split_parent_and_hash(cur)
 		if !anc_can {
 			return false
@@ -1300,7 +1483,7 @@ fn (self &ShardedDirCache) is_parent_known_absent(parent string) bool {
 		}
 		asi := int(u32(anc_h) & vfs_shard_mask)
 		self.shards[asi].mu.rlock()
-		akind := self.shards[asi].kind_.get_with_hash(cur, cur_full_h)
+		akind := self.shards[asi].kind_.get_with_split_hash(cur, anc_len, cur_full_h)
 		ads := if akind == 0 {
 			self.shards[asi].dirs_scanned.get_with_hash(anc, anc_h)
 		} else {
@@ -1323,7 +1506,7 @@ fn (self &ShardedDirCache) is_parent_known_absent(parent string) bool {
 fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, si int, parent_h u64, full_h u64, want_dir bool) (bool, bool) {
 	self.shards[si].scan_mu.lock()
 	self.shards[si].mu.rlock()
-	mut prev := self.shards[si].kind_.get_with_hash(norm, full_h)
+	mut prev := self.shards[si].kind_.get_with_split_hash(norm, parent.len, full_h)
 	if prev == 0 {
 		ds_chk := self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
 		if ds_chk == 1 || ds_chk == 2 {
@@ -1340,7 +1523,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 
 	if prev == 0 && self.is_parent_known_absent(parent) {
 		self.shards[si].mu.lock()
-		if self.shards[si].kind_.get_with_hash(norm, full_h) == 0
+		if self.shards[si].kind_.get_with_split_hash(norm, parent.len, full_h) == 0
 			&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
 			self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 2)
 		}
@@ -1358,7 +1541,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 		head_ptr, n1, scan_status, owns_head = read_os_dir_raw_linux(parent, mut overflow)
 	}
 	self.shards[si].mu.lock()
-	prev = self.shards[si].kind_.get_with_hash(norm, full_h)
+	prev = self.shards[si].kind_.get_with_split_hash(norm, parent.len, full_h)
 	if prev == 0 {
 		ds2 := self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
 		if ds2 == 0 {
@@ -1371,7 +1554,7 @@ fn (mut self ShardedDirCache) scan_and_lookup_kind(parent string, norm string, s
 						self.shards[si])
 				}
 				self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 1)
-				prev = self.shards[si].kind_.get_with_hash(norm, full_h)
+				prev = self.shards[si].kind_.get_with_split_hash(norm, parent.len, full_h)
 				if prev == 0 {
 					self.shards[si].mu.unlock()
 					self.shards[si].scan_mu.unlock()
@@ -1512,7 +1695,7 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	si := int(u32(shard_h) & vfs_shard_mask)
 
 	self.shards[si].mu.rlock()
-	mut prev := self.shards[si].kind_.get_with_hash(norm, full_h)
+	mut prev := self.shards[si].kind_.get_with_split_hash(norm, parent.len, full_h)
 	if vfs_kind_is_file(prev) {
 		self.shards[si].mu.runlock()
 		return !want_dir
@@ -1548,7 +1731,7 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 			}
 		} else if self.is_parent_known_absent(parent) {
 			self.shards[si].mu.lock()
-			if self.shards[si].kind_.get_with_hash(norm, full_h) == 0
+			if self.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h) == 0
 				&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
 				self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 2)
 			}
@@ -1783,7 +1966,11 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 			''
 		}
 		c.shards[si].mu.rlock()
-		prev = c.shards[si].kind_.get_with_hash(norm, full_h)
+		prev = if can_dir_scan {
+			c.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h)
+		} else {
+			c.shards[si].kind_.get_with_hash(norm, full_h)
+		}
 		if vfs_kind_is_dir(prev) || prev == vfs_kind_missing || prev == vfs_kind_not_file {
 			known_absent = true
 		} else if can_dir_scan && prev == 0 {
@@ -1796,11 +1983,29 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 		if known_absent {
 			return none
 		}
+		if can_dir_scan && prev == 0 && c.is_parent_known_absent(parent) {
+			mut self := unsafe { c }
+			self.shards[si].mu.lock()
+			if self.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h) == 0
+				&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
+				self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 2)
+			}
+			self.shards[si].mu.unlock()
+			return none
+		}
 	}
 	$if linux && !freestanding && !syscalls {
 		if c.is_os_fs && path.len > 0 && !path.starts_with('/proc/') && !path.starts_with('/sys/') {
 			txt, st := read_os_file_raw_linux(path)
 			if st == 1 {
+				if cache_on && prev == 0 {
+					mut self := unsafe { c }
+					self.shards[si].mu.lock()
+					if self.shards[si].kind_.get_with_hash(norm, full_h) == 0 {
+						self.shards[si].kind_.set_with_hash(norm, full_h, vfs_kind_file)
+					}
+					self.shards[si].mu.unlock()
+				}
 				return txt
 			}
 			if st == 2 {
@@ -2145,7 +2350,7 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 			}
 			psi := int(u32(parent_h) & vfs_shard_mask)
 			c.shards[psi].mu.rlock()
-			pkind := c.shards[psi].kind_.get_with_hash(norm, norm_h)
+			pkind := c.shards[psi].kind_.get_with_split_hash(norm, parent_len, norm_h)
 			pds := if pkind == 0 {
 				c.shards[psi].dirs_scanned.get_with_hash(parent, parent_h)
 			} else {
@@ -2200,28 +2405,29 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 		ex.entries_[norm] = res
 		if c.is_os_fs && norm != '' && !needs_path_norm(norm)
 			&& c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 0 {
-			add_n := res.files.len + res.directories.len
+			add_n := res.files.len + res.directories.len + res.symlinks.len
 			if add_n > 0 {
-				c.shards[si].kind_.reserve_additional(add_n, norm.len + 24)
+				c.shards[si].kind_.reserve_additional(add_n, 24)
 			}
+			dir_idx := c.shards[si].kind_.intern_dir_view(norm)
 			has_sep := norm[norm.len - 1] == `/`
 			prefix_h, prefix_i := hash_dir_prefix_64(norm.str, norm.len)
 			for fn_name in res.files {
 				if fn_name.len > 0 {
-					c.shards[si].kind_.set_joined_with_prefix(norm, has_sep, prefix_h,
-						prefix_i, fn_name.str, fn_name.len, vfs_kind_file)
+					c.shards[si].kind_.set_joined_with_dir_idx(norm, dir_idx, has_sep,
+						prefix_h, prefix_i, fn_name.str, fn_name.len, vfs_kind_file)
 				}
 			}
 			for dn_name in res.directories {
 				if dn_name.len > 0 {
-					c.shards[si].kind_.set_joined_with_prefix(norm, has_sep, prefix_h,
-						prefix_i, dn_name.str, dn_name.len, vfs_kind_dir)
+					c.shards[si].kind_.set_joined_with_dir_idx(norm, dir_idx, has_sep,
+						prefix_h, prefix_i, dn_name.str, dn_name.len, vfs_kind_dir)
 				}
 			}
 			for sn_name in res.symlinks {
 				if sn_name.len > 0 {
-					c.shards[si].kind_.set_joined_with_prefix(norm, has_sep, prefix_h,
-						prefix_i, sn_name.str, sn_name.len, vfs_kind_symlink)
+					c.shards[si].kind_.set_joined_with_dir_idx(norm, dir_idx, has_sep,
+						prefix_h, prefix_i, sn_name.str, sn_name.len, vfs_kind_symlink)
 				}
 			}
 			c.shards[si].dirs_scanned.set_with_hash(norm, norm_h, 1)
@@ -2324,7 +2530,7 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 		if probed_kind != 0 {
 			self.shards[psi].mu.lock()
 			if self.shards[psi].kind_.get_with_hash(key_owned, full_h) == 0 {
-				self.shards[psi].kind_.set(key_owned, probed_kind)
+				self.shards[psi].kind_.set_with_hash(key_owned, full_h, probed_kind)
 			}
 			self.shards[psi].mu.unlock()
 		}

@@ -2277,15 +2277,11 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 				} else {
 					1
 				}
-			} else if avail > 512 {
-				32
-			} else if avail > 128 {
-				16
-			} else if avail > 32 {
+			} else if avail > 256 {
 				8
-			} else if avail > 8 {
+			} else if avail > 64 {
 				4
-			} else if avail > 2 {
+			} else if avail > 16 {
 				2
 			} else {
 				1
