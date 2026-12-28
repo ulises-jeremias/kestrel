@@ -5,12 +5,12 @@
   <p>
     <a href="https://github.com/ulises-jeremias/kestrel/actions/workflows/ci.yml"><img src="https://github.com/ulises-jeremias/kestrel/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-    <a href="https://vlang.io"><img src="https://img.shields.io/badge/V-0.5.3%2065b0966+-5d87bf.svg" alt="V 0.5.3 65b0966+" /></a>
+    <a href="https://vlang.io"><img src="https://img.shields.io/badge/V-0.5.3%20f6e6698+-5d87bf.svg" alt="V 0.5.3 f6e6698+" /></a>
     <a href="NOTICE.md"><img src="https://img.shields.io/badge/TypeScript-7.x%20compat-3178c6.svg" alt="TypeScript 7.x compatibility target" /></a>
   </p>
 </div>
 
-Kestrel compiles to a single native binary in V (`V 0.5.3 65b0966+`) with no Node.js runtime, no Go runtime, and no delegation to `tsc` or external compiler cores.
+Kestrel compiles to a single native binary in V (`V 0.5.3 f6e6698+`) with no Node.js runtime, no Go runtime, and no delegation to `tsc` or external compiler cores.
 
 ## Architecture and pipeline
 
@@ -68,7 +68,7 @@ flowchart TB
 
 ### Prerequisites
 
-- [V `0.5.3` (`65b0966`+)](https://vlang.io)
+- [V `0.5.3` (`f6e6698`+)](https://vlang.io)
 - A C compiler (`gcc` or `clang`) for native codegen
 - Linux `x86_64` (current CI target in `.github/workflows/ci.yml`)
 
@@ -163,13 +163,13 @@ See [bench/README.md](bench/README.md) for runner commands.
 
 ## Project status
 
-Kestrel is in active development (`main @ b28260b` · `2026-12-28`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
+Kestrel is in active development (`main @ 79e5fa8` · `2026-12-28`, `V 0.5.3 f6e6698`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
 
-Verified current state (`5.8M` native `-gc none` + `jemalloc` binary built with Clang ThinLTO + held-out PGO):
-- **Unit, sanitizer, and parity checks:** `214/214` unit and acceptance suites pass, ASan + LeakSanitizer (`detect_leaks=1`) reports `0` leaks/errors across 5 real repositories (`t3-shared`, `trpc-server`, `typeorm`, `playwright`, `excalidraw`), `oracle-500` reaches `311/500` (`62.2%`, `0` crashes), and multi-run `--fast` stability checks show zero variance on `t3-shared` (`20/20 = 0`), `t3-client-runtime` (`10/10 = 432`), and `trpc-server` (`10/10 = 17`).
-- **Default CLI Mode (`6/6` wins vs live `ts-rattle`):** `t3-client-runtime` (`0.71x`, `0.3316s`, `0.70x` RSS), `playwright` (`0.81x`, `0.2599s`), `trpc-server` (`0.82x`, `0.0650s`), `vscode` (`0.89x`, `2.9749s`, `0.89x` RSS), `sentry` (`0.92x`, `2.3856s`, `0.81x` RSS), and `typeorm` (`0.98x`, `0.2399s`).
-- **`--fast` & Parse & Bind (`--noCheck --fast`) vs live `ts-rattle`:** `7/7` wins in `--noCheck --fast` (`0.39x–0.51x`, including `vscode` `0.40x` at `0.19x` RSS and `t3-server` `0.48x` at `0.31x` RSS); outright `--fast` wins on `trpc-server` (`0.84x`, `0.0676s`) and `sentry` (`0.99x`, `1.3226s`, `#1` RSS `0.90x`), near-parity on `playwright` (`1.01x`, `0.2022s`), `typeorm` (`1.10x`), and `vscode` (`1.10x`, Check `1.336s < 1.370s`, `#1` RSS `0.88x`), and `Parse` cut to `0.147s` on `t3-web` (PR `#1` SIMD scans).
-- **LSP & ecosystem:** `0.74 ms/edit` median incremental LSP latency (`+19.03 MiB` over 60 live edits, `0` failures), `8/8` original upstream `vlang/v` contributions landed in `V 0.5.3 65b0966`, and PR `#1` (`@diiviocity` SIMD scans) merged.
+Verified current state (`5.9M` native `-gc none` + `jemalloc` binary built with Clang ThinLTO + held-out PGO):
+- **Unit, sanitizer, and parity checks:** `220/220` unit and acceptance suites pass on `V 0.5.3 f6e6698`, ASan + LeakSanitizer (`detect_leaks=1`) reports `0` leaks/errors across 5 real repositories (`t3-shared`, `trpc-server`, `typeorm`, `playwright`, `excalidraw`), `oracle-500` reaches `311/500` (`62.2%`, `0` crashes), and multi-run `--fast` checks show exact determinism on `t3-shared` (`20/20 = 0`), `t3-client-runtime` (`10/10 = 387`), `typeorm` (`10/10 = 226`), and `trpc-server` (`10/10 = 17`).
+- **Parse (`11/11` wins) & Default CLI Mode (`6/6` wins vs live `ts-rattle`):** `Parse` beats `ts-rattle` on all `11/11` repos (`0.022s–0.481s` vs `0.023s–0.508s`), and Default Mode wins `6/6` (`sentry 0.70x`, `t3-client-runtime 0.75x`, `trpc-server 0.80x`, `playwright 0.82x`, `vscode 0.93x`, `typeorm 0.99x`).
+- **`--fast` & Parse & Bind (`--noCheck --fast`) vs live `ts-rattle`:** `7/7` wins in `--noCheck --fast` (`0.38x–0.48x`, including `vscode 0.41x` at `0.19x` RSS, `t3-server 0.44x` at `0.33x` RSS, `sentry 0.48x` at `0.34x` RSS); outright `--fast` wins on `trpc-server` (`0.88x`, `0.0620s`) and `sentry` (`0.99x`, `1.2250s`, `#1` RSS `0.89x`, `0.92x MemUsed`), with `vscode` surging `+8.4%` to `1.03x` (`2.0606s`, Check `1.255s < 1.296s`, `#1` RSS `0.87x`, `0.85x MemUsed`).
+- **LSP, footprint & ecosystem:** `0.69 ms/edit` median incremental LSP latency (`+21.02 MiB` over 60 live edits, `0` failures), `_vinit` trimmed `-24.4%` (`25,841 B -> 19,538 B`), PR `#1` (`@diiviocity` SIMD scans) merged, and `11/11` upstream `vlang/v` fixes landed (`#37714`, `#37715`, `#37716`).
 - Full 24-round counterbalanced quiet-host benchmark results (`bench/scoreboard.md`) are run via `bench/suite/`; live interactive benchmark comparisons, phase breakdowns, and upstream `vlang/v` tracking are published on the [Kestrel telemetry showcase](https://ulises-jeremias.github.io/kestrel/).
 
 ## Upstream provenance and license
