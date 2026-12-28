@@ -9176,7 +9176,7 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	if ty == mem.nil_type_id || atom == mem.empty_atom_id || depth >= max_prop_lookup_depth {
 		return none
 	}
-	if c.resolving_members.count() > 0 && c.resolving_members.contains(u64(ty)) {
+	if c.resolving_tr_props_len > 0 {
 		if p := c.find_resolving_tr_prop(ty, atom) {
 			return p
 		}
@@ -9279,12 +9279,11 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 			return prop
 		}
 		if (f & tf_intersection) == 0
-			&& ((d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0)
-				|| (c.store.shared && !c.store.has_this_type(if d_head.kind == .type_reference {
-					d_head.type0
-				} else {
-					ty
-				})) || (!c.store.shared && c.this_types.count() == 0)) {
+			&& ((c.store.shared && !c.store.has_this_type(if d_head.kind == .type_reference {
+				d_head.type0
+			} else {
+				ty
+			})) || (!c.store.shared && c.this_types.count() == 0)) {
 			return prop
 		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
