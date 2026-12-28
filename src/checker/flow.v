@@ -208,7 +208,18 @@ fn (mut c Checker) resolve_outer_closure_eff_flow(eff_flow_in mem.FlowId, refere
 	return eff_flow, !is_outer_captured, false
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
+fn (mut c Checker) check_ts2454_at_flow_start(flow mem.FlowId, reference mem.NodeId, declared_type mem.TypeId) {
+	if c.sf.kind(reference) != .identifier {
+		return
+	}
+	tsym := c.get_resolved_symbol(reference)
+	if tsym != nil_global_symbol_id
+		&& (c.env.get_symbol_compact(tsym).flags & binder.sym_needs_def_assign) != 0 {
+		c.check_ts2454_at_flow(flow, tsym, reference, declared_type)
+	}
+}
+
 pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared_type mem.TypeId, initial_type mem.TypeId, flow_container mem.NodeId) mem.TypeId {
 	if reference == mem.nil_node_id || isnil(c.bf) || c.flow_depth >= 8
 		|| c.bf.flows.nodes.len <= 1 {
@@ -240,12 +251,8 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				&& c.sf.kind(c.sf.tree.parent(top_flow.node)) == .object_literal_expression)
 		if !is_closure_start {
 			if _unlikely_(c.flow_depth == 0 && !c.suppress_errors && c.strict_null_checks()
-				&& !c.sf.is_declaration_file && c.sf.kind(reference) == .identifier) {
-				tsym := c.get_resolved_symbol(reference)
-				if tsym != nil_global_symbol_id
-					&& (c.env.get_symbol_compact(tsym).flags & binder.sym_needs_def_assign) != 0 {
-					c.check_ts2454_at_flow(flow, tsym, reference, declared_type)
-				}
+				&& !c.sf.is_declaration_file) {
+				c.check_ts2454_at_flow_start(flow, reference, declared_type)
 			}
 			return declared_type
 		}
@@ -1777,6 +1784,18 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 	}
 }
 
+@[noinline]
+fn (c &Checker) dag_overflow_get(visited_idx int, flow_id mem.FlowId) ?mem.TypeId {
+	fvp := unsafe { &c.flow_visited_pool[visited_idx] }
+	return fvp.get(u64(flow_id))
+}
+
+@[noinline]
+fn (mut c Checker) dag_overflow_set(visited_idx int, flow_id mem.FlowId, val mem.TypeId) {
+	mut fvp := unsafe { &c.flow_visited_pool[visited_idx] }
+	fvp.set(u64(flow_id), val)
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAnalysisState) mem.TypeId {
 	mut flow_id := flow_id_in
@@ -1955,8 +1974,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 			return cached
 		}
 		if _unlikely_(state.dag_overflowed) {
-			fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-			if cached := fvp.get(u64(flow_id)) {
+			if cached := c.dag_overflow_get(state.visited_idx, flow_id) {
 				return cached
 			}
 		}
@@ -1971,8 +1989,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	// narrowed references back to declared_type.
 	state.shared_bloom |= sbit
 	if !state.dag_set(flow_id, c.store.never_type) {
-		mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-		fvp.set(u64(flow_id), c.store.never_type)
+		c.dag_overflow_set(state.visited_idx, flow_id, c.store.never_type)
 	}
 	state.active_labels++
 	state.depth++
@@ -1980,8 +1997,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	state.depth--
 	state.active_labels--
 	if !state.dag_set(flow_id, res) {
-		mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-		fvp.set(u64(flow_id), res)
+		c.dag_overflow_set(state.visited_idx, flow_id, res)
 	}
 	if can_lbl_memo && c.flow_state_entries.len < 4096 {
 		c.save_flow_state_memo(flow_id, lbl_hash, &state, res)
@@ -1991,8 +2007,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		sbit_in := u64(1) << (u32(flow_id_in) & 63)
 		state.shared_bloom |= sbit_in
 		if !state.dag_set(flow_id_in, res) {
-			mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-			fvp.set(u64(flow_id_in), res)
+			c.dag_overflow_set(state.visited_idx, flow_id_in, res)
 		}
 	}
 	return res
@@ -2148,15 +2163,13 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	// when never reassigned inside the loop body.
 	state.shared_bloom |= u64(1) << (u32(flow_id) & 63)
 	if !state.dag_set(flow_id, c.store.never_type) {
-		mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-		fvp.set(u64(flow_id), c.store.never_type)
+		c.dag_overflow_set(state.visited_idx, flow_id, c.store.never_type)
 	}
 	state.active_labels++
 	state.depth++
 	entry_ty := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
 	if !state.dag_set(flow_id, entry_ty) {
-		mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-		fvp.set(u64(flow_id), entry_ty)
+		c.dag_overflow_set(state.visited_idx, flow_id, entry_ty)
 	}
 	mut s_parts := [8]mem.TypeId{}
 	mut s_n := 0
@@ -2205,15 +2218,13 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 		}
 	}
 	if !state.dag_set(flow_id, res) {
-		mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-		fvp.set(u64(flow_id), res)
+		c.dag_overflow_set(state.visited_idx, flow_id, res)
 	}
 	if hops > 2 && flow_id_in != flow_id
 		&& (c.bf.flows.nodes[flow_id_in].flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
 		state.shared_bloom |= u64(1) << (u32(flow_id_in) & 63)
 		if !state.dag_set(flow_id_in, res) {
-			mut fvp := unsafe { &c.flow_visited_pool[state.visited_idx] }
-			fvp.set(u64(flow_id_in), res)
+			c.dag_overflow_set(state.visited_idx, flow_id_in, res)
 		}
 	}
 	return res
@@ -5753,6 +5764,33 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 			d3 := c.flow_disc_atoms[3]
 			d4 := c.flow_disc_atoms[4]
 			d5 := c.flow_disc_atoms[5]
+			if rm.props_len == 1 {
+				p := c.store.props.get_unchecked(rm.props_start)
+				pa := p.name_atom
+				mut di := -1
+				if pa == d0 {
+					di = 0
+				} else if pa == d1 {
+					di = 1
+				} else if pa == d2 {
+					di = 2
+				} else if pa == d3 {
+					di = 3
+				} else if pa == d4 {
+					di = 4
+				} else if pa == d5 {
+					di = 5
+				}
+				if di >= 0 && unsafe { ua_ptr[di] } == mem.nil_type_id && !p.is_optional()
+					&& p.prop_type != mem.nil_type_id
+					&& (c.store.flags(p.prop_type) & tf_unit) != 0 {
+					unsafe {
+						(&mem.TypeId(ua_ptr))[di] = p.prop_type
+					}
+					return true
+				}
+				return false
+			}
 			d_mask := (u64(1) << (u32(d0) & 63)) | (u64(1) << (u32(d1) & 63)) | (u64(1) << (u32(d2) & 63)) | (u64(1) << (u32(d3) & 63)) | (u64(1) << (u32(d4) & 63)) | (u64(1) << (u32(d5) & 63))
 			if rm.props_len <= 48 {
 				p_view := c.store.props.view_ptr(rm.props_start, rm.props_len)
