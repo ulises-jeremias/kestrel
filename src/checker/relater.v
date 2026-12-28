@@ -2648,8 +2648,69 @@ fn (mut c Checker) relate_union_all_plain_prim_slow(target mem.TypeId, td &TypeD
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.TypeId, sf TypeFlags, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
-	alt_lit := c.store.get_regular_type_of_literal_type(source)
+fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
+	sf := sd.flags
+	is_fresh := (sd.object_flags & of_fresh_literal) != 0
+	alt_lit := if is_fresh && sd.type0 != mem.nil_type_id {
+		sd.type0
+	} else {
+		mem.nil_type_id
+	}
+	eff_cache_src := if alt_lit != mem.nil_type_id { alt_lit } else { source }
+	cached := c.relations[0].get_l1_only(eff_cache_src, target)
+	if cached != .unknown {
+		return cached
+	}
+	base_prim := if (sf & tf_string_literal) != 0 {
+		c.store.string_type
+	} else if (sf & tf_number_literal) != 0 {
+		c.store.number_type
+	} else if (sf & tf_big_int_literal) != 0 {
+		c.store.big_int_type
+	} else if (sf & tf_boolean_literal) != 0 {
+		c.store.boolean_type
+	} else {
+		mem.nil_type_id
+	}
+	if !isnil(t_ptr) {
+		n := int(td.scalar1)
+		for i in 0 .. n {
+			m := unsafe { t_ptr[i] }
+			if m == source || m == alt_lit || m == base_prim {
+				c.relations[0].set_l1_only(eff_cache_src, target, .true_)
+				return .true_
+			}
+		}
+	} else {
+		for i in 0 .. td.scalar1 {
+			m := c.store.type_list_at(td.scalar0 + i)
+			if m == source || (alt_lit != mem.nil_type_id && m == alt_lit)
+				|| (base_prim != mem.nil_type_id && m == base_prim) {
+				c.relations[0].set_l1_only(eff_cache_src, target, .true_)
+				return .true_
+			}
+		}
+	}
+	res := c.relate_union_all_plain_prim_slow(target, td, t_ptr) or { return none }
+	if res == .false_ {
+		c.relations[0].set_l1_only(eff_cache_src, target, .false_)
+	}
+	return res
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, t_ptr &mem.TypeId, rel_kind RelationKind) ?Ternary {
+	if td.scalar1 >= 16 && rel_kind == .assignable && c.relations[0].shared
+		&& !isnil(c.relations[0].l1_slots) {
+		return c.relate_union_target_lit_large_l1_slow(source, target, sd, td, t_ptr)
+	}
+	sf := sd.flags
+	is_fresh := (sd.object_flags & of_fresh_literal) != 0
+	alt_lit := if is_fresh && sd.type0 != mem.nil_type_id {
+		sd.type0
+	} else {
+		mem.nil_type_id
+	}
 	base_prim := if (sf & tf_string_literal) != 0 {
 		c.store.string_type
 	} else if (sf & tf_number_literal) != 0 {
@@ -2827,7 +2888,8 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 	sf := sd.flags
 	t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 	if (sf & tf_literal) != 0 && (sf & tf_enum_literal) == 0 && state.kind != .comparable {
-		if r_lit := c.relate_union_target_lit_fast(source, target, sf, td, t_ptr) {
+		if r_lit := c.relate_union_target_lit_fast(source, target, sd, td, t_ptr,
+			state.kind) {
 			return r_lit
 		}
 	}

@@ -67,6 +67,8 @@ pub mut:
 	visited_pos_small_len u8
 	visited_neg_small_len u8
 	has_tp_cache          mem.FlatMapU64[u8]
+	has_tp_fast           []u64
+	has_tp_gen            u32 = 1
 	tp_seen               mem.FlatMapU64[u8]
 	tp_seen_small         [16]mem.TypeId
 	tp_seen_small_len     int
@@ -318,6 +320,7 @@ pub fn (mut ctx InferenceContext) free() {
 	unsafe {
 		ctx.visited_pos_open.free()
 		ctx.visited_neg_open.free()
+		ctx.has_tp_fast.free()
 		ctx.unrelated_keys.free()
 		ctx.memo_entries.free()
 		ctx.memo_deltas.free()
@@ -418,7 +421,16 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 		ctx.memo_delta_gen = 1
 	}
 	if !cache_hit {
-		if ctx.has_tp_cache.count() > 0 {
+		if ctx.has_tp_fast.len > 0 {
+			ctx.has_tp_gen++
+			if ctx.has_tp_gen == 0 || ctx.has_tp_gen > u32(0x0fff_fff0) {
+				ctx.has_tp_gen = 1
+				unsafe {
+					vmemset(ctx.has_tp_fast.data, 0, ctx.has_tp_fast.len * int(sizeof(u64)))
+				}
+			}
+		}
+		if _unlikely_(ctx.has_tp_cache.count() > 0) {
 			ctx.has_tp_cache.clear()
 		}
 		ctx.unrelated_gen++
@@ -665,19 +677,62 @@ fn (mut c Checker) ctx_has_tp_record_seen(mut ctx InferenceContext, ty mem.TypeI
 	return true
 }
 
+@[inline]
+fn (ctx &InferenceContext) has_tp_fast_get(ty mem.TypeId) u8 {
+	if ctx.has_tp_fast.len == 0 {
+		return 0
+	}
+	want := (u64(u32(ty)) << 30) | (u64(ctx.has_tp_gen) << 2)
+	set_idx := int((u32(fast_mix64(u64(u32(ty)))) & 63) << 1)
+	unsafe {
+		p := &u64(ctx.has_tp_fast.data)
+		s0 := p[set_idx]
+		if (s0 & ~u64(3)) == want {
+			return u8(s0 & 3)
+		}
+		s1 := p[set_idx + 1]
+		if (s1 & ~u64(3)) == want {
+			return u8(s1 & 3)
+		}
+	}
+	return 0
+}
+
+@[noinline]
+fn (mut ctx InferenceContext) has_tp_fast_set(ty mem.TypeId, val u8) {
+	if ctx.has_tp_fast.len == 0 {
+		ctx.has_tp_fast = []u64{len: 128}
+		if ctx.has_tp_gen == 0 {
+			ctx.has_tp_gen = 1
+		}
+	}
+	want := (u64(u32(ty)) << 30) | (u64(ctx.has_tp_gen) << 2)
+	set_idx := int((u32(fast_mix64(u64(u32(ty)))) & 63) << 1)
+	unsafe {
+		p := &u64(ctx.has_tp_fast.data)
+		s0 := p[set_idx]
+		if (s0 & ~u64(3)) == want {
+			p[set_idx] = want | u64(val)
+			return
+		}
+		p[set_idx + 1] = s0
+		p[set_idx] = want | u64(val)
+	}
+}
+
 @[noinline]
 fn (mut c Checker) ctx_has_tp_cache_store(mut ctx InferenceContext, ty mem.TypeId, d &TypeData, res bool, depth int) {
 	if res {
 		if d.kind !in [.object, .interface] || (d.object_flags & of_single_signature_type) != 0
 			|| c.store.get_members_id(ty) != 0 {
-			ctx.has_tp_cache.set(u64(ty), 2)
+			ctx.has_tp_fast_set(ty, 2)
 		}
 		return
 	}
 	if !ctx.tp_seen_cycle {
 		val := if ctx.tp_seen_any_tp { u8(3) } else { u8(1) }
 		if depth <= 4 {
-			ctx.has_tp_cache.set(u64(ty), val)
+			ctx.has_tp_fast_set(ty, val)
 		}
 		if !ctx.tp_seen_any_tp {
 			if d.kind in [.union, .intersection, .tuple, .type_reference]
@@ -690,11 +745,31 @@ fn (mut c Checker) ctx_has_tp_cache_store(mut ctx InferenceContext, ty mem.TypeI
 }
 
 @[noinline]
-fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in mem.TypeId, d_in &TypeData) bool {
-	if ctx.has_tp_cache.count() > 0 {
-		if cached := ctx.has_tp_cache.get(u64(ty_in)) {
-			return cached == 2
+fn (mut c Checker) ctx_has_tp_bloom_miss_slow(mut ctx InferenceContext, ty_in mem.TypeId, d_in &TypeData, ty mem.TypeId, d0 &TypeData, tmask u64) {
+	if tmask == 0 {
+		if d0.kind in [.union, .intersection, .tuple, .type_reference]
+			|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
+				&& c.store.get_members_id(ty) != 0) {
+			c.store.set_tp_var_bits(ty, 4)
+			if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
+				c.store.set_tp_var_bits(ty_in, 4)
+			}
 		}
+	} else if d0.kind !in [.object, .interface]
+		|| (d0.object_flags & of_single_signature_type) != 0
+		|| c.store.get_members_id(ty) != 0 {
+		ctx.has_tp_fast_set(ty, 3)
+		if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
+			ctx.has_tp_fast_set(ty_in, 3)
+		}
+	}
+}
+
+@[noinline]
+fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in mem.TypeId, d_in &TypeData) bool {
+	c0 := ctx.has_tp_fast_get(ty_in)
+	if c0 != 0 {
+		return c0 == 2
 	}
 	mut ty := ty_in
 	if d_in.kind == .type_reference || d_in.kind == .evolving_array {
@@ -756,9 +831,10 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			return false
 		}
 	}
-	if ty != ty_in && ctx.has_tp_cache.count() > 0 {
-		if cached := ctx.has_tp_cache.get(u64(ty)) {
-			return cached == 2
+	if ty != ty_in {
+		c1 := ctx.has_tp_fast_get(ty)
+		if c1 != 0 {
+			return c1 == 2
 		}
 	}
 	if ctx.tp_bloom_mask != 0
@@ -768,23 +844,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			|| (d0.kind == .object && d0.symbol == nil_global_symbol_id)) {
 		tmask, texact := c.compute_type_tp_mask(ty, 0)
 		if texact && (tmask & ctx.tp_bloom_mask) == 0 {
-			if tmask == 0 {
-				if d0.kind in [.union, .intersection, .tuple, .type_reference]
-					|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
-						&& c.store.get_members_id(ty) != 0) {
-					c.store.set_tp_var_bits(ty, 4)
-					if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
-						c.store.set_tp_var_bits(ty_in, 4)
-					}
-				}
-			} else if d0.kind !in [.object, .interface]
-				|| (d0.object_flags & of_single_signature_type) != 0
-				|| c.store.get_members_id(ty) != 0 {
-				ctx.has_tp_cache.set(u64(ty), 3)
-				if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
-					ctx.has_tp_cache.set(u64(ty_in), 3)
-				}
-			}
+			c.ctx_has_tp_bloom_miss_slow(mut ctx, ty_in, d_in, ty, d0, tmask)
 			return false
 		}
 	}
@@ -796,7 +856,7 @@ fn (mut ctx InferenceContext) clear_tp_seen_slow() {
 	ctx.tp_seen.clear()
 }
 
-@[inline]
+@[noinline]
 fn (mut c Checker) ctx_has_tp_slow_walk(mut ctx InferenceContext, ty_in mem.TypeId, d_in &TypeData, ty mem.TypeId, d0 &TypeData) bool {
 	ctx.tp_seen_small_len = 0
 	if _unlikely_(ctx.tp_seen.count() > 0) {
@@ -810,8 +870,8 @@ fn (mut c Checker) ctx_has_tp_slow_walk(mut ctx InferenceContext, ty_in mem.Type
 		if ty != ty_in && !res && !ctx.tp_seen_any_tp && d_in.kind == .type_reference
 			&& d_in.scalar1 == 1 {
 			c.store.set_tp_var_bits(ty_in, 4)
-		} else if ty != ty_in && (d_in.kind == .type_reference && d_in.scalar1 == 1) {
-			ctx.has_tp_cache.set(u64(ty_in), if res {
+		} else if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
+			ctx.has_tp_fast_set(ty_in, if res {
 				u8(2)
 			} else if ctx.tp_seen_any_tp {
 				u8(3)
@@ -884,13 +944,12 @@ fn (mut c Checker) ctx_has_tp_worker(mut ctx InferenceContext, ty_in mem.TypeId,
 		break
 	}
 	if depth >= 1 {
-		if ctx.has_tp_cache.count() > 0 {
-			if cached := ctx.has_tp_cache.get(u64(ty)) {
-				if cached == 3 {
-					ctx.tp_seen_any_tp = true
-				}
-				return cached == 2
+		c_w := ctx.has_tp_fast_get(ty)
+		if c_w != 0 {
+			if c_w == 3 {
+				ctx.tp_seen_any_tp = true
 			}
+			return c_w == 2
 		}
 		if ctx.tp_bloom_mask != 0
 			&& (d.kind in [.union, .intersection, .template_literal, .tuple, .type_reference, .index,
