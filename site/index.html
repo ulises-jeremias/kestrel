@@ -6,7 +6,7 @@
   <title>Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry</title>
   <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified benchmark telemetry across 11 real-world codebases.">
   <meta property="og:title" content="Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry">
-  <meta property="og:description" content="main @ b28260b telemetry: 6/6 Default CLI wins vs ts-rattle (0.71x-0.98x), 7/7 Parse &amp; Bind (--noCheck) wins, --fast wins on trpc-server (0.84x) &amp; sentry (0.99x) with playwright 1.01x &amp; vscode 1.10x (#1 RSS 0.88x), and 214/214 test suites passing.">
+  <meta property="og:description" content="main @ 79e5fa8 (V 0.5.3 f6e6698) telemetry: 11/11 Parse wins, 6/6 Default CLI wins (sentry 0.70x, vscode 0.93x), 7/7 --noCheck wins (0.38x-0.48x), --fast trpc 0.88x &amp; sentry 0.99x with vscode 1.03x (#1 RSS 0.87x), and 220/220 suites passing.">
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="assets/kestrel-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -44,8 +44,8 @@
       <div class="status-banner" id="snapshot-banner" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
         <span id="snapshot-label">Latest Snapshot (Clang ThinLTO + Held-Out PGO, -gc none + jemalloc)</span>
-        <code class="commit-pill" id="snapshot-commit">main @ b28260b · 2026-12-28</code>
-        <code class="commit-pill" id="snapshot-v">V 0.5.3 65b0966</code>
+        <code class="commit-pill" id="snapshot-commit">main @ 79e5fa8 · 2026-12-28</code>
+        <code class="commit-pill" id="snapshot-v">V 0.5.3 f6e6698</code>
       </div>
 
       <div class="hero-grid">
@@ -59,10 +59,10 @@
             <a class="btn btn-ghost" href="#matrix">Inspect 11-repo matrix</a>
           </div>
           <div class="proof-strip" aria-label="Verified Correctness Highlights">
-            <span class="proof-chip"><strong>214 / 214</strong> unit &amp; acceptance suites</span>
-            <span class="proof-chip"><strong>6 / 6</strong> Default CLI wins</span>
+            <span class="proof-chip"><strong>220 / 220</strong> unit &amp; acceptance suites</span>
+            <span class="proof-chip"><strong>11 / 11</strong> Parse wins vs ts-rattle</span>
             <span class="proof-chip"><strong>ASan + LSan</strong> <code>0</code> hits (5 repos)</span>
-            <span class="proof-chip"><strong>PR #1</strong> SIMD scans merged</span>
+            <span class="proof-chip"><strong>11 / 11</strong> upstream V fixes landed</span>
           </div>
         </div>
         <div class="hero-emblem" aria-hidden="true">
@@ -74,23 +74,23 @@
       <section class="kpi-grid" aria-label="Headline Engineering Metrics">
         <article class="kpi-card">
           <div class="kpi-eyebrow">Default CLI Mode (6/6 Wins)</div>
-          <div class="kpi-value" id="kpi-default">0.71x - 0.98x</div>
-          <div class="kpi-detail">Outright Default CLI wins on all 6 tested repos vs ts-rattle: t3-client-rt 0.71x (0.70x RSS), playwright 0.81x, trpc 0.82x, vscode 0.89x, sentry 0.92x, typeorm 0.98x.</div>
+          <div class="kpi-value" id="kpi-default">0.70x - 0.99x</div>
+          <div class="kpi-detail">Outright Default CLI wins on all 6 tested repos vs ts-rattle: sentry 0.70x (1.716s), t3-client-rt 0.75x (0.71x RSS), trpc 0.80x, playwright 0.82x, vscode 0.93x (0.88x RSS), typeorm 0.99x.</div>
         </article>
         <article class="kpi-card">
           <div class="kpi-eyebrow">--fast &amp; Parse &amp; Bind (7/7)</div>
-          <div class="kpi-value" id="kpi-fast">0.84x &amp; 0.99x WIN</div>
-          <div class="kpi-detail">--fast wins on trpc-server (0.84x) &amp; sentry (0.99x), playwright 1.01x, vscode 1.10x (Check WIN), plus 7/7 Parse &amp; Bind (--noCheck) wins (0.39x-0.51x).</div>
+          <div class="kpi-value" id="kpi-fast">0.88x &amp; 0.99x WIN</div>
+          <div class="kpi-detail">--fast wins trpc-server (0.88x) &amp; sentry (0.99x), surges vscode +8.4% to 1.03x (Check WIN), wins 11/11 Parse, and wins 7/7 --noCheck (0.38x-0.48x).</div>
         </article>
         <article class="kpi-card">
-          <div class="kpi-eyebrow">RSS, Memory &amp; SIMD Parse</div>
-          <div class="kpi-value" id="kpi-mem">0.88x #1 RSS</div>
-          <div class="kpi-detail">#1 OS Peak RSS on vscode (0.88x, 0.85x MemUsed), sentry (0.90x, 0.93x MemUsed), and trpc (0.99x); PR #1 SIMD scans cut t3-web Parse 0.410s -&gt; 0.147s.</div>
+          <div class="kpi-eyebrow">RSS, Memory &amp; Code Size</div>
+          <div class="kpi-value" id="kpi-mem">0.87x #1 RSS</div>
+          <div class="kpi-detail">#1 OS Peak RSS on vscode (0.87x, 0.85x MemUsed, -39.5M traced mem_used) &amp; sentry (0.89x, 0.92x MemUsed); _vinit trimmed -24.4% (25,841 B -&gt; 19,538 B).</div>
         </article>
         <article class="kpi-card">
           <div class="kpi-eyebrow">Verification &amp; LSP Smoke</div>
-          <div class="kpi-value" id="kpi-lsp">0.74 ms/edit</div>
-          <div class="kpi-detail">60-edit LSP run averages 0.74 ms median (0.3172 MiB/edit, 0 failures). 214/214 test suites PASS, ASan+LSan 0 hits on 5 repos, oracle 311/500 (62.2%).</div>
+          <div class="kpi-value" id="kpi-lsp">0.69 ms/edit</div>
+          <div class="kpi-detail">60-edit LSP run averages 0.69 ms median (+21.02 MiB, 0 failures). 220/220 test suites PASS on V 0.5.3 f6e6698, ASan+LSan 0 hits on 5 repos, oracle 311/500.</div>
         </article>
       </section>
     </section>
@@ -101,7 +101,7 @@
           <span class="section-kicker">Interactive Telemetry Workbench</span>
           <h2>11-codebase benchmark comparator</h2>
           <p class="section-sub">
-            Compare Kestrel (<code>main @ b28260b</code>, Latest Snapshot ahead of the 24-Round Suite) against live same-host <code>ts-rattle</code> runs and canonical <code>ts-rust-pr215</code>, <code>tsrs</code>, <code>bun</code>, <code>tsc</code>, and <code>tsgo</code> baselines.
+            Compare Kestrel (<code>main @ 79e5fa8</code>, <code>V 0.5.3 f6e6698</code>, Latest Snapshot ahead of the 24-Round Suite) against live same-host <code>ts-rattle</code> runs and canonical <code>ts-rust-pr215</code>, <code>tsrs</code>, <code>bun</code>, <code>tsc</code>, and <code>tsgo</code> baselines.
           </p>
         </div>
         <div class="metric-tabs" role="tablist" aria-label="Benchmark Metric Selector">
@@ -155,7 +155,7 @@
           <span class="section-kicker">Mode Breakdown &amp; Syntax Path</span>
           <h2>Check vs front-end split, default mode, and --noCheck</h2>
           <p class="section-sub">
-            Exact Check vs Front-End/Env split across all 11 repos in <code>--fast</code>, paired with Default CLI Mode (6/6 wins: <code>0.71x–0.98x</code>) and Parse &amp; Bind (<code>--noCheck --fast</code>, 7/7 wins: <code>0.39x–0.51x</code>) against live <code>ts-rattle</code>.
+            Exact Check vs Front-End/Env split across all 11 repos in <code>--fast</code> (where Kestrel Parse wins <strong>11/11</strong> at <code>0.022s–0.481s</code>), paired with Default CLI Mode (6/6 wins: <code>0.70x–0.99x</code>) and Parse &amp; Bind (<code>--noCheck --fast</code>, 7/7 wins: <code>0.38x–0.48x</code>) against live <code>ts-rattle</code>.
           </p>
         </div>
         <div class="legend-inline" aria-label="Phase Colors">
@@ -171,12 +171,12 @@
         <div class="spot-stack">
           <aside class="panel nocheck-panel">
             <h3>Default CLI Mode vs ts-rattle (6/6 Wins)</h3>
-            <p class="pane-note">Outright wins across all 6 tested repos: t3-client-rt (0.71x), playwright (0.81x), trpc (0.82x), vscode (0.89x), sentry (0.92x), typeorm (0.98x).</p>
+            <p class="pane-note">Outright wins across all 6 tested repos: sentry (0.70x), t3-client-rt (0.75x), trpc (0.80x), playwright (0.82x), vscode (0.93x), typeorm (0.99x).</p>
             <div id="default-spot-list" class="nocheck-list"></div>
           </aside>
           <aside class="panel nocheck-panel">
             <h3>Parse &amp; Bind (--noCheck --fast, 7/7 Wins)</h3>
-            <p class="pane-note">Syntax &amp; bind startup latency and RSS (0.39x-0.51x speed; 0.19x RSS on vscode, 0.31x RSS on t3-server).</p>
+            <p class="pane-note">Syntax &amp; bind startup latency and RSS (0.38x-0.48x speed; 0.19x RSS on vscode, 0.33x RSS on t3-server, 0.34x RSS on sentry).</p>
             <div id="nocheck-list" class="nocheck-list"></div>
           </aside>
         </div>
@@ -189,7 +189,7 @@
           <span class="section-kicker">Verified Numbers</span>
           <h2>Complete 11-repository comparison matrix</h2>
           <p class="section-sub">
-            Latest Snapshot at <code>main @ b28260b</code> (ahead of the 24-Round Suite). Shows every win and honest gap (such as <code>t3-server 1.98x</code>, <code>excalidraw 1.67x</code>, <code>t3-web 1.66x</code>).
+            Latest Snapshot at <code>main @ 79e5fa8</code> (ahead of the 24-Round Suite). Shows every win and honest gap (such as <code>t3-server 1.97x</code>, <code>t3-web 1.80x</code>, <code>excalidraw 1.62x</code>).
           </p>
         </div>
         <div class="matrix-controls">
@@ -237,7 +237,7 @@
           <span class="section-kicker">Verification, LSP &amp; Engineering Roadmap</span>
           <h2>Verification, recent wins &amp; active hotspots</h2>
           <p class="section-sub">
-            214/214 unit &amp; acceptance suites, clean ASan + LeakSanitizer checks across 5 repos, sub-millisecond LSP edit latency, recent speedups, and exact profiler targets.
+            220/220 unit &amp; acceptance suites on <code>V 0.5.3 f6e6698</code>, clean ASan + LeakSanitizer checks across 5 repos, sub-millisecond LSP edit latency, recent speedups, and exact profiler targets.
           </p>
         </div>
       </div>
@@ -254,18 +254,18 @@
         <article class="panel fact-card">
           <h3>LSP editor smoke &amp; recent speed gains</h3>
           <p>
-            Incremental snapshot reclamation keeps median editor latency at <strong>0.74 ms</strong> over 60 live edits (0 failures), alongside SIMD parsing &amp; throughput gains.
+            Incremental snapshot reclamation drops median editor latency to <strong>0.69 ms</strong> over 60 live edits (0 failures), alongside <code>_vinit</code> &amp; <code>--fast</code> gains.
           </p>
           <div class="stat-pair">
             <div>
               <span class="stat-label">Median edit latency</span>
-              <strong class="stat-big win">0.74 ms</strong>
+              <strong class="stat-big win">0.69 ms</strong>
               <span class="stat-prev">60 live edits, 0 failures</span>
             </div>
             <div>
               <span class="stat-label">Total RSS added</span>
-              <strong class="stat-big win">+19.03 MiB</strong>
-              <span class="stat-prev">0.3172 MiB/edit rate</span>
+              <strong class="stat-big win">+21.02 MiB</strong>
+              <span class="stat-prev">0.3503 MiB/edit rate</span>
             </div>
           </div>
           <div class="sub-experiments">
@@ -277,7 +277,7 @@
         <article class="panel fact-card fact-wide">
           <h3>Active optimization targets (honest profiler bottlenecks)</h3>
           <p>
-            Where the profiler shows remaining CPU time across the 5.8M binary and the gaps targeted next (including <code>t3-server 1.98x</code>, <code>excalidraw 1.67x</code>, and <code>t3-web 1.66x</code>):
+            Where the profiler shows remaining CPU time across the 5.9M binary and the gaps targeted next (including <code>t3-server 1.97x</code>, <code>t3-web 1.80x</code>, and <code>excalidraw 1.62x</code>):
           </p>
           <ul class="roadmap-list" id="roadmap-list"></ul>
         </article>
@@ -290,13 +290,13 @@
           <span class="section-kicker">Open Source Ecosystem</span>
           <h2>Upstream vlang/v contributions</h2>
           <p class="section-sub" id="upstream-sub">
-            Compiler engineering at 3.75M lines surfaced 9 upstream gaps: 8/8 prior issues closed &amp; landed in <code>V 0.5.3 65b0966</code> alongside <code>#36384</code>/<code>#36405</code>/<code>#35328</code>, plus newly filed <code>#36489</code>.
+            Compiler engineering at 3.75M lines surfaced 11 upstream compiler findings: <strong>11/11 issues &amp; 2 direct PRs landed</strong> in <code>V 0.5.3 f6e6698</code> (including <code>#37714</code>, <code>#37715</code>, and <code>#37716</code>), 0 remaining open.
           </p>
         </div>
         <div class="tier-filters" role="group" aria-label="Filter upstream contributions">
-          <button class="chip-btn active" data-upfilter="all" aria-pressed="true">All (11)</button>
-          <button class="chip-btn" data-upfilter="resolved" aria-pressed="false">Merged / Closed (10)</button>
-          <button class="chip-btn" data-upfilter="open" aria-pressed="false">Open (1)</button>
+          <button class="chip-btn active" data-upfilter="all" aria-pressed="true">All (13)</button>
+          <button class="chip-btn" data-upfilter="resolved" aria-pressed="false">Merged / Closed (13)</button>
+          <button class="chip-btn" data-upfilter="open" aria-pressed="false">Open (0)</button>
         </div>
       </div>
 
@@ -311,7 +311,7 @@
         <span>Kestrel TypeScript Compiler</span>
       </div>
       <p class="footer-copy">
-        Pure <code>V 0.5.3 65b0966</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>main @ b28260b · 2026-12-28</code>).
+        Pure <code>V 0.5.3 f6e6698</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>main @ 79e5fa8 · 2026-12-28</code>).
       </p>
       <div class="footer-links">
         <a href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub</a>

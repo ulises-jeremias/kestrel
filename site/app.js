@@ -17,31 +17,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (seconds)",
       caveat:
-        "Latest Snapshot at main @ b28260b (5.8M binary: Clang ThinLTO + held-out PGO -prod, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel takes 6/6 Default CLI Mode wins (0.71x-0.98x) and 7/7 Parse & Bind (--noCheck) wins (0.39x-0.51x), wins --fast on trpc-server (0.84x) & sentry (0.99x), and achieves near-parity on playwright (1.01x), typeorm (1.10x), & vscode (1.10x).",
+        "Latest Snapshot at main @ 79e5fa8 (V 0.5.3 f6e6698, 5.9M binary: Clang ThinLTO + held-out PGO -prod, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 11/11 Parse, 6/6 Default CLI Mode (0.70x-0.99x), 7/7 Parse & Bind (--noCheck, 0.38x-0.48x), and --fast on trpc-server (0.88x) & sentry (0.99x) while surging vscode +8.4% to 1.03x parity.",
     },
     gc_mb: {
       unit: "MiB",
       title: "Compiler Memory Used (--extendedDiagnostics)",
       caveat:
-        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.85x on vscode (2,046.6 vs 2,413.8 MiB) and 0.93x on sentry (1,446.1 vs 1,559.8 MiB), with clean 0-leak ASan+LSan across 5 tested repos.",
+        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.85x on vscode (2,047.2 vs 2,411.3 MiB, traced mem_used down -39.5M to 1,309.0M) and 0.92x on sentry (1,425.1 vs 1,555.4 MiB), with clean 0-leak ASan+LSan across 5 repos.",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,178.7 MiB = 0.88x), sentry (1,451.2 MiB = 0.90x), and trpc-server (132.1 MiB = 0.99x). Other baseline tools show reported heap where OS Peak RSS was not logged.",
+        "Live OS Peak RSS measured alongside ts-rattle --fast on the same Linux x86-64 host. Kestrel holds #1 Peak RSS on vscode (2,146.4 MiB = 0.87x) and sentry (1,437.4 MiB = 0.89x). Other baseline tools show reported heap where OS Peak RSS was not logged.",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (seconds)",
       caveat:
-        "Type-check phase duration. Kestrel --fast beats live ts-rattle Check on trpc-server (0.034s vs 0.038s), sentry (0.910s vs 0.984s = 0.92x WIN), playwright (0.126s vs 0.127s), and vscode (1.336s vs 1.370s = 0.98x WIN), and wins Check across all 6 Default CLI Mode repos.",
+        "Type-check phase duration. Kestrel --fast beats live ts-rattle Check on trpc-server (0.029s vs 0.037s), sentry (0.818s vs 0.908s = 0.90x WIN), and vscode (1.255s vs 1.296s = 0.97x WIN), and wins Check across all 6 Default CLI Mode repos.",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. Type allocation sits at 51.4K on trpc-server, 260.2K on typeorm, and 1.45M on sentry, with dense generics on t3-web (860.1K) and t3-server (2.15M) remaining active optimization targets.",
+        "Unique Type entries created during --fast checking. Type allocations dropped on t3-shared (247.2K), t3-client-rt (382.7K), and sentry (1,420K), while tracing a residual 1/11 concurrent t3-mobile type-expansion spike.",
     },
   };
 
@@ -644,9 +644,9 @@
     vGrid.replaceChildren();
 
     const cards = [
-      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ pass | PR #1 SIMD merged" },
-      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-shared 0 | t3-client-rt 10/10=432 | t3-mobile 19/20=673" },
-      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (detect_leaks=1, typeorm 2.34s)" },
+      { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ on V 0.5.3 f6e6698" },
+      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-shared 0 | t3-client-rt 10/10=387 | typeorm 10/10=226" },
+      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (detect_leaks=1, typeorm 0.73s)" },
       { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {
@@ -691,6 +691,11 @@
       if (state.upFilter === "open") return !item.resolved;
       return true;
     });
+
+    if (items.length === 0) {
+      grid.appendChild(el("p", "pane-note", "All 11/11 reported upstream vlang/v issues and 2 direct PRs have landed in V 0.5.3 f6e6698."));
+      return;
+    }
 
     for (const item of items) {
       const card = el("a", "up-card");
@@ -786,7 +791,7 @@
       const snapDate = state.data.snapshot_date ? ` · ${state.data.snapshot_date}` : "";
       document.getElementById("snapshot-label").textContent = state.data.snapshot_label;
       document.getElementById("snapshot-commit").textContent = `${snapTag}${snapDate}`;
-      document.getElementById("snapshot-v").textContent = state.data.v_version || "V 0.5.3 65b0966";
+      document.getElementById("snapshot-v").textContent = state.data.v_version || "V 0.5.3 f6e6698";
       if (state.data.full_suite_present) {
         document.getElementById("snapshot-banner").classList.add("is-authoritative");
       }
