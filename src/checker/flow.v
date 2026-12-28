@@ -5714,23 +5714,27 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 				c.store.type_list_at(td.scalar0 + i)
 			}
 			mf := c.store.flags(m)
-			if can_mem_cache && (mf & tf_object) != 0 && u32(m) < u32(0x7FFF_FFFF) {
-				if mrm := c.store.get_members(m) {
-					if mrm.props_len >= 8 {
-						mut sub_ua := [6]mem.TypeId{}
-						if c.flow_extract_discriminants_cached(m, true, unsafe { &sub_ua[0] }) {
-							unsafe {
-								mut dst := &mem.TypeId(ua_ptr)
-								for di in 0 .. 6 {
-									if sub_ua[di] != mem.nil_type_id && dst[di] == mem.nil_type_id {
-										dst[di] = sub_ua[di]
-										any_found = true
-									}
+			if can_mem_cache && (mf & (tf_object | tf_intersection)) != 0 && u32(m) < u32(0x7FFF_FFFF) {
+				mut try_cache := (mf & tf_intersection) != 0
+				if !try_cache {
+					if mrm := c.store.get_members(m) {
+						try_cache = mrm.props_len >= 8
+					}
+				}
+				if try_cache {
+					mut sub_ua := [6]mem.TypeId{}
+					if c.flow_extract_discriminants_cached(m, true, unsafe { &sub_ua[0] }) {
+						unsafe {
+							mut dst := &mem.TypeId(ua_ptr)
+							for di in 0 .. 6 {
+								if sub_ua[di] != mem.nil_type_id && dst[di] == mem.nil_type_id {
+									dst[di] = sub_ua[di]
+									any_found = true
 								}
 							}
 						}
-						continue
 					}
+					continue
 				}
 			}
 			if (mf & (tf_object | tf_intersection)) != 0
