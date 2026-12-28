@@ -12,6 +12,7 @@ $if (linux || macos) && !freestanding && !syscalls {
 	fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
 	fn C.mprotect(addr voidptr, len uint, prot int) int
 	fn C.munmap(addr voidptr, len uint) int
+	fn C.posix_memalign(memptr &voidptr, alignment uint, size uint) i32
 	fn C.pthread_key_create(key &C.pthread_key_t, dtor voidptr) i32
 	fn C.pthread_getspecific(key C.pthread_key_t) voidptr
 	fn C.pthread_setspecific(key C.pthread_key_t, val voidptr) i32
@@ -1017,12 +1018,27 @@ mut:
 	spill_enabled bool = true
 }
 
+fn alloc_aligned64_u64(count int) &u64 {
+	n := if count <= 0 { 1 } else { count }
+	$if (linux || macos) && !freestanding && !syscalls {
+		bytes := uint(n) * uint(sizeof(u64))
+		mut raw := voidptr(nil)
+		if unsafe { C.posix_memalign(&raw, uint(64), bytes) } == 0 && !isnil(raw) {
+			unsafe {
+				C.memset(raw, 0, bytes)
+			}
+			return unsafe { &u64(raw) }
+		}
+	}
+	return mem.alloc_noscan_array[u64](n)
+}
+
 pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
 	if pow2_slots <= 0 {
 		return &FastSharedPairCache{}
 	}
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
-	slots := mem.alloc_noscan_array[u64](eff_slots * 2)
+	slots := alloc_aligned64_u64(eff_slots * 2)
 	return &FastSharedPairCache{
 		slots:         slots
 		bucket_mask:   u64((eff_slots >> 2) - 1)
@@ -1037,7 +1053,7 @@ pub fn new_fast_shared_pair_cache_nospill(pow2_slots int) &FastSharedPairCache {
 		}
 	}
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
-	slots := mem.alloc_noscan_array[u64](eff_slots * 2)
+	slots := alloc_aligned64_u64(eff_slots * 2)
 	return &FastSharedPairCache{
 		slots:         slots
 		bucket_mask:   u64((eff_slots >> 2) - 1)
@@ -1539,11 +1555,59 @@ pub fn (st &TypeStore) union_members_view(ty mem.TypeId) []mem.TypeId {
 		return empty_view[mem.TypeId]()
 	}
 	d := st.types.get(u32(ty))
-	if d.kind != .union || d.scalar1 == 0 {
+	if d.kind != .union || d.scalar1 == 0 || d.scalar0 == 0 || _unlikely_(isnil(st.type_lists.base)) {
 		return empty_view[mem.TypeId]()
 	}
-	p := st.type_lists.view_ptr(d.scalar0, d.scalar1)
-	return ptr_view(unsafe { &mem.TypeId(p) }, int(d.scalar1))
+	return ptr_view(unsafe { &mem.TypeId(&st.type_lists.base[d.scalar0]) }, int(d.scalar1))
+}
+
+@[direct_array_access; noinline]
+fn merge_sorted_union_runs_heap(runs []UnionRunSpan, items []mem.TypeId, cmp fn (mem.TypeId, mem.TypeId, voidptr) int, ctx voidptr, mut out []mem.TypeId) {
+	k := runs.len
+	mut h_pos := []int{len: k}
+	mut h_ends := []int{len: k}
+	for r in 0 .. k {
+		h_pos[r] = int(runs[r].start)
+		h_ends[r] = int(runs[r].start + runs[r].len)
+	}
+	mut prev := mem.nil_type_id
+	mut has_prev := false
+	for {
+		mut best_r := -1
+		mut best_t := mem.nil_type_id
+		for r in 0 .. k {
+			p := h_pos[r]
+			if p >= h_ends[r] {
+				continue
+			}
+			t := items[p]
+			if best_r < 0 {
+				best_r = r
+				best_t = t
+			} else if t != best_t && cmp(t, best_t, ctx) < 0 {
+				best_r = r
+				best_t = t
+			}
+		}
+		if best_r < 0 {
+			break
+		}
+		for r in best_r .. k {
+			p := h_pos[r]
+			if p < h_ends[r] && items[p] == best_t {
+				h_pos[r] = p + 1
+			}
+		}
+		if !has_prev || best_t != prev {
+			out << best_t
+			prev = best_t
+			has_prev = true
+		}
+	}
+	unsafe {
+		h_pos.free()
+		h_ends.free()
+	}
 }
 
 @[direct_array_access]
@@ -1617,54 +1681,15 @@ pub fn merge_sorted_union_runs(runs []UnionRunSpan, items []mem.TypeId, cmp fn (
 		return
 	}
 	k := runs.len
-	if k <= 32 {
-		mut pos := [32]int{}
-		mut ends := [32]int{}
-		for r in 0 .. k {
-			pos[r] = int(runs[r].start)
-			ends[r] = int(runs[r].start + runs[r].len)
-		}
-		mut prev := mem.nil_type_id
-		mut has_prev := false
-		for {
-			mut best_r := -1
-			mut best_t := mem.nil_type_id
-			for r in 0 .. k {
-				p := pos[r]
-				if p >= ends[r] {
-					continue
-				}
-				t := items[p]
-				if best_r < 0 {
-					best_r = r
-					best_t = t
-				} else if t != best_t && cmp(t, best_t, ctx) < 0 {
-					best_r = r
-					best_t = t
-				}
-			}
-			if best_r < 0 {
-				break
-			}
-			for r in best_r .. k {
-				p := pos[r]
-				if p < ends[r] && items[p] == best_t {
-					pos[r] = p + 1
-				}
-			}
-			if !has_prev || best_t != prev {
-				out << best_t
-				prev = best_t
-				has_prev = true
-			}
-		}
+	if k > 32 {
+		merge_sorted_union_runs_heap(runs, items, cmp, ctx, mut out)
 		return
 	}
-	mut h_pos := []int{len: k}
-	mut h_ends := []int{len: k}
+	mut pos := [32]int{}
+	mut ends := [32]int{}
 	for r in 0 .. k {
-		h_pos[r] = int(runs[r].start)
-		h_ends[r] = int(runs[r].start + runs[r].len)
+		pos[r] = int(runs[r].start)
+		ends[r] = int(runs[r].start + runs[r].len)
 	}
 	mut prev := mem.nil_type_id
 	mut has_prev := false
@@ -1672,8 +1697,8 @@ pub fn merge_sorted_union_runs(runs []UnionRunSpan, items []mem.TypeId, cmp fn (
 		mut best_r := -1
 		mut best_t := mem.nil_type_id
 		for r in 0 .. k {
-			p := h_pos[r]
-			if p >= h_ends[r] {
+			p := pos[r]
+			if p >= ends[r] {
 				continue
 			}
 			t := items[p]
@@ -1689,9 +1714,9 @@ pub fn merge_sorted_union_runs(runs []UnionRunSpan, items []mem.TypeId, cmp fn (
 			break
 		}
 		for r in best_r .. k {
-			p := h_pos[r]
-			if p < h_ends[r] && items[p] == best_t {
-				h_pos[r] = p + 1
+			p := pos[r]
+			if p < ends[r] && items[p] == best_t {
+				pos[r] = p + 1
 			}
 		}
 		if !has_prev || best_t != prev {
@@ -1699,10 +1724,6 @@ pub fn merge_sorted_union_runs(runs []UnionRunSpan, items []mem.TypeId, cmp fn (
 			prev = best_t
 			has_prev = true
 		}
-	}
-	unsafe {
-		h_pos.free()
-		h_ends.free()
 	}
 }
 
@@ -2010,7 +2031,13 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		} else {
 			262144
 		}
-		n_tr2 := if is_small || is_med_lo || is_med { 16384 } else { 65536 }
+		n_tr2 := if is_small || is_med_lo || is_med {
+			16384
+		} else if size_hint <= 1_200_000 {
+			65536
+		} else {
+			131072
+		}
 		n_fmc := if is_small {
 			16384
 		} else if is_med_lo {
@@ -2619,6 +2646,29 @@ pub fn (st &TypeStore) find_property(start u32, len u32, atom mem.AtomId) ?Prope
 	return none
 }
 
+@[inline]
+fn hash_prop_atom(atom mem.AtomId) u64 {
+	x := u64(atom)
+	mut h := (x ^ (x >> 16)) * u64(0xbf58_476d_1ce4_e5b9)
+	h ^= h >> 31
+	return h
+}
+
+@[noinline]
+fn (st &TypeStore) find_property_cold(start u32, len u32, atom mem.AtomId) ?PropertyInfo {
+	return st.find_property(start, len, atom)
+}
+
+@[noinline]
+fn (st &TypeStore) find_property_index_cold(start u32, len u32, atom mem.AtomId) int {
+	for i in 0 .. len {
+		if st.props.get_unchecked(start + i).name_atom == atom {
+			return int(i)
+		}
+	}
+	return -1
+}
+
 @[direct_array_access]
 fn (st &TypeStore) build_prop_map_packed(rm &ResolvedMembers) u64 {
 	mut st_mut := unsafe { st }
@@ -2633,15 +2683,15 @@ fn (st &TypeStore) build_prop_map_packed(rm &ResolvedMembers) u64 {
 		cap <<= 1
 		log2_cap++
 	}
-	pm_mask := cap - 1
-	alloc_sz := (int(cap + 16) + int(cap) * 4 + 15) & ~15
+	grp_mask := (cap >> 4) - 1
+	alloc_sz := (int(cap) + int(cap) * 4 + 15) & ~15
 	pm_off := st_mut.prop_map_bytes.alloc_zeroed(alloc_sz)
 	buf := unsafe { &st_mut.prop_map_bytes.base[pm_off] }
 	if (u64(buf) >> 58) != 0 {
 		return 0
 	}
 	if cap <= 256 {
-		n_u64 := int((cap + 16) >> 3)
+		n_u64 := int(cap >> 3)
 		wptr := unsafe { &u64(buf) }
 		for wi in 0 .. n_u64 {
 			unsafe {
@@ -2650,10 +2700,10 @@ fn (st &TypeStore) build_prop_map_packed(rm &ResolvedMembers) u64 {
 		}
 	} else {
 		unsafe {
-			C.memset(buf, 0xff, uint(cap + 16))
+			C.memset(buf, 0xff, uint(cap))
 		}
 	}
-	entries := unsafe { &u32(buf + int(cap + 16)) }
+	entries := unsafe { &u32(buf + int(cap)) }
 	splat_empty := mem.splat_u8x16_fast(0xff)
 	for i in 0 .. props_len {
 		pa := if !isnil(props_ptr) {
@@ -2664,18 +2714,19 @@ fn (st &TypeStore) build_prop_map_packed(rm &ResolvedMembers) u64 {
 		if pa == mem.empty_atom_id {
 			continue
 		}
-		h := mem.hash_u64(u64(pa))
+		h := hash_prop_atom(pa)
 		h2 := u8(h & 0x7f)
 		splat_h2 := mem.splat_u8x16_fast(h2)
-		mut pos := u32(h >> 7) & pm_mask
+		mut grp_idx := u32(h >> 7) & grp_mask
 		mut step := u32(0)
 		mut dup := false
 		for {
+			pos := grp_idx << 4
 			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
 			mut eq_mask := grp.eq(splat_h2).bitmask()
 			for eq_mask != 0 {
 				bit := mbits.trailing_zeros_16(eq_mask)
-				idx := (pos + u32(bit)) & pm_mask
+				idx := pos + u32(bit)
 				entry := unsafe { entries[idx] }
 				ea := if !isnil(props_ptr) {
 					unsafe { props_ptr[entry - p_st] }.name_atom
@@ -2694,18 +2745,15 @@ fn (st &TypeStore) build_prop_map_packed(rm &ResolvedMembers) u64 {
 			emp := grp.eq(splat_empty).bitmask()
 			if emp != 0 {
 				bit := mbits.trailing_zeros_16(emp)
-				target_idx := (pos + u32(bit)) & pm_mask
+				target_idx := pos + u32(bit)
 				unsafe {
 					buf[target_idx] = h2
-					if target_idx < 16 {
-						buf[cap + target_idx] = h2
-					}
 					entries[target_idx] = p_st + u32(i)
 				}
 				break
 			}
-			step += 16
-			pos = (pos + step) & pm_mask
+			step++
+			grp_idx = (grp_idx + step) & grp_mask
 		}
 	}
 	pm_start := st_mut.prop_map_bufs.alloc_one(PropMapBuf{
@@ -2743,54 +2791,42 @@ fn (st &TypeStore) find_property_simd_in_members(rm &ResolvedMembers, atom mem.A
 	} else {
 		rm.prop_map_packed
 	}
-	if packed == 0 {
+	if _unlikely_(packed == 0) {
 		packed = st.build_prop_map_packed(rm)
 	}
-	if packed != 0 {
+	if _likely_(packed != 0 && !isnil(st.props.base)) {
 		cap := u32(1) << u32(packed >> 58)
-		pm_mask := cap - 1
+		grp_mask := (cap >> 4) - 1
 		buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
-		h := mem.hash_u64(u64(atom))
+		entries := unsafe { &u32(buf + int(cap)) }
+		p_base := st.props.base
+		h := hash_prop_atom(atom)
 		h2 := u8(h & 0x7f)
 		splat_h2 := mem.splat_u8x16_fast(h2)
 		splat_empty := mem.splat_u8x16_fast(0xff)
-		mut p_view_loaded := false
-		mut p_view := unsafe { &PropertyInfo(nil) }
-		p_st := rm.props_start
-		mut pos := u32(h >> 7) & pm_mask
+		mut grp_idx := u32(h >> 7) & grp_mask
 		mut step := u32(0)
 		for {
+			pos := grp_idx << 4
 			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
 			mut eq_mask := grp.eq(splat_h2).bitmask()
-			if eq_mask != 0 {
-				entries := unsafe { &u32(buf + int(cap + 16)) }
-				if !p_view_loaded {
-					p_view_loaded = true
-					p_view = st.props.view_ptr(p_st, rm.props_len)
+			for eq_mask != 0 {
+				bit := mbits.trailing_zeros_16(eq_mask)
+				entry := unsafe { entries[pos + u32(bit)] }
+				p := unsafe { &p_base[entry] }
+				if p.name_atom == atom {
+					return *p
 				}
-				for eq_mask != 0 {
-					bit := mbits.trailing_zeros_16(eq_mask)
-					idx := (pos + u32(bit)) & pm_mask
-					entry := unsafe { entries[idx] }
-					p := if !isnil(p_view) {
-						unsafe { &p_view[entry - p_st] }
-					} else {
-						st.props.get_unchecked(entry)
-					}
-					if p.name_atom == atom {
-						return *p
-					}
-					eq_mask &= eq_mask - 1
-				}
+				eq_mask &= eq_mask - 1
 			}
 			if grp.eq(splat_empty).bitmask() != 0 {
 				return none
 			}
-			step += 16
-			pos = (pos + step) & pm_mask
+			step++
+			grp_idx = (grp_idx + step) & grp_mask
 		}
 	}
-	return st.find_property(rm.props_start, rm.props_len, atom)
+	return st.find_property_cold(rm.props_start, rm.props_len, atom)
 }
 
 @[direct_array_access; inline]
@@ -2815,59 +2851,42 @@ fn (st &TypeStore) find_property_index_simd_in_members(rm &ResolvedMembers, atom
 	} else {
 		rm.prop_map_packed
 	}
-	if packed == 0 {
+	if _unlikely_(packed == 0) {
 		packed = st.build_prop_map_packed(rm)
 	}
-	if packed != 0 {
+	if _likely_(packed != 0 && !isnil(st.props.base)) {
 		cap := u32(1) << u32(packed >> 58)
-		pm_mask := cap - 1
+		grp_mask := (cap >> 4) - 1
 		buf := unsafe { &u8(voidptr(packed & u64(0x03ff_ffff_ffff_ffff))) }
-		h := mem.hash_u64(u64(atom))
+		entries := unsafe { &u32(buf + int(cap)) }
+		p_base := st.props.base
+		p_st := rm.props_start
+		h := hash_prop_atom(atom)
 		h2 := u8(h & 0x7f)
 		splat_h2 := mem.splat_u8x16_fast(h2)
 		splat_empty := mem.splat_u8x16_fast(0xff)
-		mut p_view_loaded := false
-		mut p_view := unsafe { &PropertyInfo(nil) }
-		p_st := rm.props_start
-		mut pos := u32(h >> 7) & pm_mask
+		mut grp_idx := u32(h >> 7) & grp_mask
 		mut step := u32(0)
 		for {
+			pos := grp_idx << 4
 			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
 			mut eq_mask := grp.eq(splat_h2).bitmask()
-			if eq_mask != 0 {
-				entries := unsafe { &u32(buf + int(cap + 16)) }
-				if !p_view_loaded {
-					p_view_loaded = true
-					p_view = st.props.view_ptr(p_st, rm.props_len)
+			for eq_mask != 0 {
+				bit := mbits.trailing_zeros_16(eq_mask)
+				entry := unsafe { entries[pos + u32(bit)] }
+				if unsafe { p_base[entry].name_atom == atom } {
+					return int(entry - p_st)
 				}
-				for eq_mask != 0 {
-					bit := mbits.trailing_zeros_16(eq_mask)
-					idx := (pos + u32(bit)) & pm_mask
-					entry := unsafe { entries[idx] }
-					p := if !isnil(p_view) {
-						unsafe { &p_view[entry - p_st] }
-					} else {
-						st.props.get_unchecked(entry)
-					}
-					if p.name_atom == atom {
-						return int(entry - p_st)
-					}
-					eq_mask &= eq_mask - 1
-				}
+				eq_mask &= eq_mask - 1
 			}
 			if grp.eq(splat_empty).bitmask() != 0 {
 				return -1
 			}
-			step += 16
-			pos = (pos + step) & pm_mask
+			step++
+			grp_idx = (grp_idx + step) & grp_mask
 		}
 	}
-	for i in 0 .. rm.props_len {
-		if st.props.get_unchecked(rm.props_start + i).name_atom == atom {
-			return int(i)
-		}
-	}
-	return -1
+	return st.find_property_index_cold(rm.props_start, rm.props_len, atom)
 }
 
 @[direct_array_access; inline]
@@ -5397,10 +5416,10 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 
 @[direct_array_access; inline]
 fn (st &TypeStore) type_list_matches(start u32, items []mem.TypeId) bool {
-	v := st.type_lists.view_ptr(start, u32(items.len))
-	if isnil(v) {
+	if _unlikely_(start == 0 || isnil(st.type_lists.base)) {
 		return false
 	}
+	v := unsafe { &st.type_lists.base[start] }
 	unsafe {
 		if items.len == 2 {
 			return v[0] == u32(items[0]) && v[1] == u32(items[1])
@@ -5645,11 +5664,12 @@ mut:
 fn eq_union_pair_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTypePairCtx(raw) }
 	et := ctx.st.types.get_unchecked(id)
-	if et.kind != .union || et.scalar1 != 2 || et.type0 != mem.nil_type_id {
+	if et.kind != .union || et.scalar1 != 2 || et.type0 != mem.nil_type_id || et.scalar0 == 0
+		|| _unlikely_(isnil(ctx.st.type_lists.base)) {
 		return false
 	}
-	v := ctx.st.type_lists.view_ptr(et.scalar0, 2)
-	return !isnil(v) && unsafe { v[0] == u32(ctx.m0) && v[1] == u32(ctx.m1) }
+	v := unsafe { &ctx.st.type_lists.base[et.scalar0] }
+	return unsafe { v[0] == u32(ctx.m0) && v[1] == u32(ctx.m1) }
 }
 
 @[direct_array_access]
@@ -5682,11 +5702,12 @@ fn alloc_union_pair_cb(raw voidptr) u32 {
 fn eq_intersection_pair_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTypePairCtx(raw) }
 	et := ctx.st.types.get_unchecked(id)
-	if et.kind != .intersection || et.scalar1 != 2 {
+	if et.kind != .intersection || et.scalar1 != 2 || et.scalar0 == 0
+		|| _unlikely_(isnil(ctx.st.type_lists.base)) {
 		return false
 	}
-	v := ctx.st.type_lists.view_ptr(et.scalar0, 2)
-	return !isnil(v) && unsafe { v[0] == u32(ctx.m0) && v[1] == u32(ctx.m1) }
+	v := unsafe { &ctx.st.type_lists.base[et.scalar0] }
+	return unsafe { v[0] == u32(ctx.m0) && v[1] == u32(ctx.m1) }
 }
 
 @[direct_array_access]
@@ -6310,23 +6331,16 @@ fn of_object_flags_mask_tuple() ObjectFlags {
 fn eq_type_ref_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreTypeListCtx(raw) }
 	et := ctx.st.types.get_unchecked(id)
-	if et.kind != .type_reference || et.type0 != ctx.origin || et.scalar1 != u32(ctx.items.len) {
+	if et.kind != .type_reference || et.type0 != ctx.origin || et.scalar1 != u32(ctx.items.len)
+		|| et.scalar0 == 0 || _unlikely_(isnil(ctx.st.type_lists.base)) {
 		return false
 	}
+	v := unsafe { &ctx.st.type_lists.base[et.scalar0] }
 	if et.scalar1 == 1 {
-		return ctx.st.type_list_at(et.scalar0) == ctx.items[0]
-	}
-	v := ctx.st.type_lists.view_ptr(et.scalar0, et.scalar1)
-	if !isnil(v) {
-		for i in 0 .. ctx.items.len {
-			if unsafe { v[i] } != u32(ctx.items[i]) {
-				return false
-			}
-		}
-		return true
+		return unsafe { v[0] == u32(ctx.items[0]) }
 	}
 	for i in 0 .. ctx.items.len {
-		if ctx.st.type_list_at(et.scalar0 + u32(i)) != ctx.items[i] {
+		if unsafe { v[i] != u32(ctx.items[i]) } {
 			return false
 		}
 	}
