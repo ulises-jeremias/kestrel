@@ -1066,7 +1066,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 			did_parallel_sym_merge = true
 			env.identity_local_to_global = true
 			env.next_merge_sym = 0
-			init_edge_grant := if env.local_to_global_cap >= 250_000 {
+			init_edge_grant := if env.local_to_global_cap >= 800_000 {
+				8192
+			} else if env.local_to_global_cap >= 250_000 {
 				4096
 			} else {
 				2048
@@ -1144,9 +1146,9 @@ fn (mut env ProgramEnv) merge_all_files() {
 		if bf.module_augmentations.len > 0 {
 			aug_file_indices << f_idx
 		}
-		sf := env.files[f_idx]
-		fid := sf.file_id
 		if !did_parallel_sym_merge {
+			sf := env.files[f_idx]
+			fid := sf.file_id
 			// Register every local symbol in this file if not yet mapped
 			for s_i in 1 .. bf.symbols.items.len {
 				lsym_id := mem.SymbolId(s_i)
@@ -1270,7 +1272,11 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		if bf.symbol != mem.nil_symbol_id {
-			mod_gid := env.get_global_by_idx(f_idx, bf.symbol)
+			mod_gid := if env.identity_local_to_global && env.global_overrides.count() == 0 {
+				GlobalSymbolId(env.file_sym_base[f_idx] + u32(bf.symbol))
+			} else {
+				env.get_global_by_idx(f_idx, bf.symbol)
+			}
 			env.module_symbols[f_idx] = mod_gid
 		}
 
@@ -1288,63 +1294,67 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		// Merge `declare global` blocks and `declare module "..."` ambient modules
-		for am in bf.ambient_modules {
-			if binder.is_global_scope_augmentation(sf, am.node) {
-				if am.symbol != mem.nil_symbol_id {
+		if bf.ambient_modules.len > 0 {
+			sf := env.files[f_idx]
+			fid := sf.file_id
+			for am in bf.ambient_modules {
+				if binder.is_global_scope_augmentation(sf, am.node) {
+					if am.symbol != mem.nil_symbol_id {
+						agid := env.get_global_by_idx(f_idx, am.symbol)
+						env.merge_global_augmentation_block(f_idx, sf, bf, am.node, agid)
+					}
+				} else {
+					clean := strip_quotes(am.name)
 					agid := env.get_global_by_idx(f_idx, am.symbol)
-					env.merge_global_augmentation_block(f_idx, sf, bf, am.node, agid)
-				}
-			} else {
-				clean := strip_quotes(am.name)
-				agid := env.get_global_by_idx(f_idx, am.symbol)
-				if agid != nil_global_symbol_id {
-					if existing := env.ambient_modules[clean] {
-						env.merge_symbol_data(existing, agid, false)
-						env.set_global_by_idx(f_idx, am.symbol, existing)
-					} else {
-						env.ambient_modules[clean] = agid
-					}
-					// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`, `buffer.d.ts`, `module.d.ts`)
-					if seen_global_nodes.count() > 0 {
-						seen_global_nodes.clear()
-					}
-					if g_sym := env.get_export(agid, glob_kw_atom) {
-						g_decls := env.symbol_decls(g_sym)
-						g_node := if g_decls.len > 0 {
-							g_decls[0].node
+					if agid != nil_global_symbol_id {
+						if existing := env.ambient_modules[clean] {
+							env.merge_symbol_data(existing, agid, false)
+							env.set_global_by_idx(f_idx, am.symbol, existing)
 						} else {
-							mem.nil_node_id
+							env.ambient_modules[clean] = agid
 						}
-						if g_node != mem.nil_node_id {
-							seen_global_nodes.set(u64(u32(g_node)), 1)
+						// Also lift `declare global { ... }` blocks nested inside ambient modules (e.g. `@types/node/process.d.ts`, `buffer.d.ts`, `module.d.ts`)
+						if seen_global_nodes.count() > 0 {
+							seen_global_nodes.clear()
 						}
-						env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
-					}
-					if g_sym2 := env.get_export(agid, glob_internal_atom) {
-						g_decls2 := env.symbol_decls(g_sym2)
-						g_node2 := if g_decls2.len > 0 {
-							g_decls2[0].node
-						} else {
-							mem.nil_node_id
+						if g_sym := env.get_export(agid, glob_kw_atom) {
+							g_decls := env.symbol_decls(g_sym)
+							g_node := if g_decls.len > 0 {
+								g_decls[0].node
+							} else {
+								mem.nil_node_id
+							}
+							if g_node != mem.nil_node_id {
+								seen_global_nodes.set(u64(u32(g_node)), 1)
+							}
+							env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
 						}
-						if g_node2 != mem.nil_node_id {
-							seen_global_nodes.set(u64(u32(g_node2)), 1)
+						if g_sym2 := env.get_export(agid, glob_internal_atom) {
+							g_decls2 := env.symbol_decls(g_sym2)
+							g_node2 := if g_decls2.len > 0 {
+								g_decls2[0].node
+							} else {
+								mem.nil_node_id
+							}
+							if g_node2 != mem.nil_node_id {
+								seen_global_nodes.set(u64(u32(g_node2)), 1)
+							}
+							env.merge_global_augmentation_block(f_idx, sf, bf, g_node2, g_sym2)
 						}
-						env.merge_global_augmentation_block(f_idx, sf, bf, g_node2, g_sym2)
-					}
-					am_body := sf.tree.body_of(am.node)
-					if am_body != mem.nil_node_id {
-						for st in sf.tree.list_slice(sf.tree.statements_of(am_body)) {
-							if !seen_global_nodes.contains(u64(u32(st)))
-								&& sf.kind(st) == .module_declaration
-								&& is_global_aug_node(sf, st) {
-								st_lsym := bf.symbol_of(st)
-								if st_lsym != mem.nil_symbol_id {
-									st_gid := env.get_global_id(fid, st_lsym)
-									if st_gid != nil_global_symbol_id {
-										seen_global_nodes.set(u64(u32(st)), 1)
-										env.merge_global_augmentation_block(f_idx, sf, bf,
-											st, st_gid)
+						am_body := sf.tree.body_of(am.node)
+						if am_body != mem.nil_node_id {
+							for st in sf.tree.list_slice(sf.tree.statements_of(am_body)) {
+								if !seen_global_nodes.contains(u64(u32(st)))
+									&& sf.kind(st) == .module_declaration
+									&& is_global_aug_node(sf, st) {
+									st_lsym := bf.symbol_of(st)
+									if st_lsym != mem.nil_symbol_id {
+										st_gid := env.get_global_id(fid, st_lsym)
+										if st_gid != nil_global_symbol_id {
+											seen_global_nodes.set(u64(u32(st)), 1)
+											env.merge_global_augmentation_block(f_idx, sf, bf,
+												st, st_gid)
+										}
 									}
 								}
 							}
@@ -1355,7 +1365,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		// Also merge top-level `declare global` blocks in script files (not listed in bf.ambient_modules)
-		if is_script && (bf.has_global_aug || sf.module_augmentations.len > 0) {
+		if is_script && (bf.has_global_aug || env.files[f_idx].module_augmentations.len > 0) {
+			sf := env.files[f_idx]
 			for st in sf.statement_nodes() {
 				if sf.kind(st) == .module_declaration && is_global_aug_node(sf, st) {
 					st_lsym := bf.symbol_of(st)
@@ -1846,7 +1857,7 @@ fn (mut env ProgramEnv) emit_worker_table_edges(bf &binder.BoundFile, tbl_id bin
 	return 0
 }
 
-@[direct_array_access; noinline]
+@[direct_array_access; inline]
 fn (mut env ProgramEnv) emit_worker_symbol_edges(bf &binder.BoundFile, s_i int, lsym &binder.SymbolData, mut w_out MergeWorkerOutput, mut edge_cur EdgePageCursor) (u32, u32) {
 	mut first_m := u32(0)
 	if lsym.members != binder.nil_symbol_table_id {
@@ -3172,7 +3183,9 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid_for_augs(aug_file_indices []int)
 	}
 	n := env.resolved_import_pairs_len
 	cpus := effective_fast_cpus()
-	mut nw := if n >= 4096 && cpus > 1 {
+	mut nw := if n >= 16384 && cpus > 1 {
+		if cpus > 8 { 8 } else { cpus }
+	} else if n >= 4096 && cpus > 1 {
 		if cpus > 4 { 4 } else { cpus }
 	} else {
 		1
