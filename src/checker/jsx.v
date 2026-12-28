@@ -357,7 +357,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	mut provided_obj := unsafe { *provided_obj_out }
 	sig := c.store.get_sig(sfc_sig_id)
 	tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
-	mut inf_ctx := c.acquire_inference_context(tp_list)
+	mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(tp_list)
 	c.infer_types(mut inf_ctx, provided_obj, raw_props_type, false, 0)
 	mut inf1_buf := [8]mem.TypeId{}
 	mut inferred1 := if tp_list.len <= 8 {
@@ -409,7 +409,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 			}
 		}
 	}
-	c.release_inference_context(mut inf_ctx)
+	c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
 	mut mapper := c.store.create_type_mapper(tp_list, inferred1)
 	mut inst_sig := c.instantiate_signature(sfc_sig_id, mapper)
 	mut isig := c.store.get_sig(inst_sig)
@@ -438,7 +438,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 				provided_obj = c.create_anonymous_object_type(attr_res.props,
 					empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
 					empty_view[IndexInfo](), obj_flags)
-				mut inf_ctx_mid := c.acquire_inference_context(tp_list)
+				mut inf_ctx_mid, inf_mid_pooled := c.acquire_inference_context_ptr(tp_list)
 				c.infer_types(mut inf_ctx_mid, provided_obj, raw_props_type, false, 0)
 				mut mid_buf := [8]mem.TypeId{}
 				mut inferred_mid := if tp_list.len <= 8 {
@@ -447,7 +447,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 					[]mem.TypeId{len: tp_list.len}
 				}
 				c.fill_inferred_types_into(mut inf_ctx_mid, mut inferred_mid)
-				c.release_inference_context(mut inf_ctx_mid)
+				c.release_inference_context_ptr(mut inf_ctx_mid, inf_mid_pooled)
 				mapper = c.store.create_type_mapper(tp_list, inferred_mid)
 				inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
 				isig = c.store.get_sig(inst_sig)
@@ -487,7 +487,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 			provided_obj = c.create_anonymous_object_type(attr_res.props,
 				empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
 				empty_view[IndexInfo](), obj_flags)
-			mut inf_ctx2 := c.acquire_inference_context(tp_list)
+			mut inf_ctx2, inf2_pooled := c.acquire_inference_context_ptr(tp_list)
 			c.infer_types(mut inf_ctx2, provided_obj, raw_props_type, false, 0)
 			mut inf2_buf := [8]mem.TypeId{}
 			mut inferred2 := if tp_list.len <= 8 {
@@ -496,7 +496,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 				[]mem.TypeId{len: tp_list.len}
 			}
 			c.fill_inferred_types_into(mut inf_ctx2, mut inferred2)
-			c.release_inference_context(mut inf_ctx2)
+			c.release_inference_context_ptr(mut inf_ctx2, inf2_pooled)
 			mut changed := inferred2.len != inferred1.len
 			if !changed {
 				for ii in 0 .. inferred2.len {
