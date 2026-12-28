@@ -11180,10 +11180,8 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 		c.rules.note_cycle()
 		return active
 	}
-	if !force_eval_alias && ((c.resolving_members.count() > 0 && c.active_alias_sym_count(asym) >= 4)
-		|| c.active_alias_sym_count(asym) >= 5
-		|| (c.instantiation_depth >= 28 && c.active_alias_sym_count(asym) >= 3)
-		|| (c.instantiation_depth >= 34 && c.active_alias_sym_count(asym) >= 2)) {
+	alias_cnt := c.active_alias_sym_count(asym)
+	if !force_eval_alias && c.resolving_members.count() > 0 && alias_cnt >= 4 {
 		c.rules.note_cycle()
 		return c.store.create_type_reference(c.get_or_alloc_alias_target(asym), eff_args)
 	}
@@ -11196,6 +11194,16 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 		c.get_declared_type_of_symbol(asym)
 	}
 	if body != c.store.resolving_type && body != mem.nil_type_id {
+		bd_kind := c.store.kind(body)
+		is_structural_alias := bd_kind != .type_reference && bd_kind != .conditional
+		in_mutual_or_heavy := c.active_alias_frames.len > alias_cnt || c.current_inst_count >= 2048
+		if !force_eval_alias && (is_structural_alias || in_mutual_or_heavy)
+			&& (alias_cnt >= 5
+				|| (c.instantiation_depth >= 28 && alias_cnt >= 3)
+				|| (c.instantiation_depth >= 34 && alias_cnt >= 2)) {
+			c.rules.note_cycle()
+			return c.store.create_type_reference(c.get_or_alloc_alias_target(asym), eff_args)
+		}
 		c.push_alias_frame(akey, asym, eff_args, mem.nil_type_id)
 		c.alias_expand_depth++
 		res_alias := c.instantiate_type_alias_body(asym, tp_list, eff_args, body)
