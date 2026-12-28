@@ -254,7 +254,9 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	}
 	if rkey != 0 {
 		mut val := u32(res_gid) + 1
-		if share_cross_file && (res_gid != nil_global_symbol_id || k != .identifier) {
+		if share_cross_file && (res_gid != nil_global_symbol_id || k != .identifier)
+			&& !(k == .identifier && res_gid != nil_global_symbol_id
+				&& (c.env.symbol_flags(res_gid) & binder.sym_type_parameter) != 0) {
 			val = c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
 		}
 		c.res_sym_l1_put(rkey, val)
@@ -3377,7 +3379,10 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	if cached := c.fast_node_types.get(kkey) {
 		return cached
 	}
-	if c.store.shared && c.sf.is_declaration_file && !isnil(c.store.shared_dts_node_types) {
+	can_share_dts := c.store.shared && c.sf.is_declaration_file
+		&& !isnil(c.store.shared_dts_node_types)
+		&& k !in [.literal_type, .infer_type, .this_type, .type_predicate]
+	if can_share_dts {
 		if dts_cached := c.store.get_dts_node_type(c.sf.file_id, node) {
 			if (c.store.get_tp_var_bits(dts_cached) & 3) == 1
 				|| c.type_matches_worker_for_shared_dts_depth(dts_cached, 0) {
@@ -3399,12 +3404,12 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	c.resolving_type_nodes.delete(kkey)
 	n_cycle_tainted := c.def_cycle_seq != n_dseq0
 		&& (c.resolving_declared_symbols.count() > 0 || c.resolving_members.count() > 0
-			|| ty == c.store.any_type)
+			|| c.resolving_type_nodes.count() > 0 || ty == c.store.any_type)
 	mut final_ty := ty
 	if c.rules.limit_seq == n_lim0 && !n_cycle_tainted && ty != c.store.resolving_type
 		&& ty != mem.nil_type_id {
-		if c.store.shared && c.sf.is_declaration_file && !isnil(c.store.shared_dts_node_types)
-			&& c.def_cycle_seq == n_dseq0 && c.rules.cycle_seq == n_cseq0
+		if can_share_dts && c.def_cycle_seq == n_dseq0 && c.rules.cycle_seq == n_cseq0
+			&& c.store.kind(ty) !in [.intrinsic, .literal, .unique_es_symbol, .type_parameter]
 			&& c.type_safe_for_shared_dts_depth(ty, 0) {
 			final_ty = c.store.insert_dts_node_type(c.sf.file_id, node, ty)
 		}
@@ -6081,6 +6086,9 @@ fn (c &Checker) union_cmp_struct_slow(a mem.TypeId, b mem.TypeId, depth int) int
 				return c.union_cmp_struct_slow(ta.type1, tb.type1, depth + 1)
 			}
 			if ta.kind in [.index, .string_mapping] {
+				if ta.type0 == tb.type0 {
+					return 0
+				}
 				return c.union_cmp_struct_slow(ta.type0, tb.type0, depth + 1)
 			}
 			if ta.kind == .object {
@@ -6099,6 +6107,9 @@ fn (c &Checker) union_cmp_struct_slow(a mem.TypeId, b mem.TypeId, depth int) int
 					if sa.params_len != sb.params_len {
 						return if sa.params_len < sb.params_len { -1 } else { 1 }
 					}
+				}
+				if ta.type0 == tb.type0 {
+					return 0
 				}
 				return c.union_cmp_struct_slow(ta.type0, tb.type0, depth + 1)
 			}
@@ -6192,6 +6203,13 @@ fn (c &Checker) union_member_less(a mem.TypeId, b mem.TypeId) bool {
 			}
 			if ta.scalar1 != tb.scalar1 {
 				return ta.scalar1 < tb.scalar1
+			}
+			if ta.kind == .object && (ta.object_flags & of_single_signature_type) == 0
+				&& ta.type0 == mem.nil_type_id && tb.type0 == mem.nil_type_id {
+				if ta.object_flags != tb.object_flags {
+					return ta.object_flags < tb.object_flags
+				}
+				return a < b
 			}
 			cmp := c.union_cmp_struct_slow(a, b, 0)
 			if cmp != 0 {
@@ -8819,11 +8837,12 @@ fn (c &Checker) mapper_targets_tp_mask(m MapperId, depth int) (u64, bool) {
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) type_list_tp_mask_slow(start u32, len u32, depth int) (u64, bool) {
+fn (c &Checker) type_list_tp_mask_slow(start u32, len u32, depth int, ring &UnionCallRing) (u64, bool) {
 	mut acc := u64(0)
 	mut exact := true
 	for i in 0 .. len {
-		tm, tex := c.compute_type_tp_mask(c.store.type_list_at(start + i), depth)
+		tm, tex := c.compute_type_tp_mask_ring(c.store.type_list_at(start + i), depth,
+			ring)
 		acc |= tm
 		if !tex {
 			exact = false
@@ -8836,12 +8855,12 @@ fn (c &Checker) type_list_tp_mask_slow(start u32, len u32, depth int) (u64, bool
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) tuple_tp_mask_slow(start u32, len u32, depth int) (u64, bool) {
+fn (c &Checker) tuple_tp_mask_slow(start u32, len u32, depth int, ring &UnionCallRing) (u64, bool) {
 	mut acc := u64(0)
 	mut exact := true
 	for i in 0 .. len {
-		tm, tex := c.compute_type_tp_mask(c.store.tuple_elem_at(start + i).element_type,
-			depth)
+		tm, tex := c.compute_type_tp_mask_ring(c.store.tuple_elem_at(start + i).element_type,
+			depth, ring)
 		acc |= tm
 		if !tex {
 			exact = false
@@ -8854,7 +8873,7 @@ fn (c &Checker) tuple_tp_mask_slow(start u32, len u32, depth int) (u64, bool) {
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64, bool) {
+fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int, ring &UnionCallRing) (u64, bool) {
 	if (d.object_flags & of_single_signature_type) != 0 {
 		return c.compute_sig_tp_mask(mem.SignatureId(d.scalar0), depth + 1)
 	}
@@ -8875,7 +8894,7 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64,
 		mut acc := mt1 | mt2
 		mut exact := e1 && e2
 		if (c.store.get_tp_var_bits(d.type0) & 3) != 1 {
-			t0m, e0 := c.compute_type_tp_mask(d.type0, depth + 1)
+			t0m, e0 := c.compute_type_tp_mask_ring(d.type0, depth + 1, ring)
 			acc |= t0m
 			if !e0 {
 				exact = false
@@ -8891,7 +8910,7 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64,
 			for pi in 0 .. rm.props_len {
 				p := c.store.prop_at(rm.props_start + pi)
 				if (c.store.get_tp_var_bits(p.prop_type) & 3) != 1 {
-					pm, pe := c.compute_type_tp_mask(p.prop_type, depth + 1)
+					pm, pe := c.compute_type_tp_mask_ring(p.prop_type, depth + 1, ring)
 					acc |= pm
 					if !pe {
 						exact = false
@@ -8900,7 +8919,7 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64,
 				if p.has_write() {
 					wt := c.store.prop_write_type(p)
 					if (c.store.get_tp_var_bits(wt) & 3) != 1 {
-						wm, we := c.compute_type_tp_mask(wt, depth + 1)
+						wm, we := c.compute_type_tp_mask_ring(wt, depth + 1, ring)
 						acc |= wm
 						if !we {
 							exact = false
@@ -8935,8 +8954,8 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64,
 			}
 			for ii in 0 .. rm.indices_len {
 				ix := c.store.index_at(rm.indices_start + ii)
-				km, ke := c.compute_type_tp_mask(ix.key_type, depth + 1)
-				vm, ve := c.compute_type_tp_mask(ix.value_type, depth + 1)
+				km, ke := c.compute_type_tp_mask_ring(ix.key_type, depth + 1, ring)
+				vm, ve := c.compute_type_tp_mask_ring(ix.value_type, depth + 1, ring)
 				acc |= km | vm
 				if !ke || !ve {
 					exact = false
@@ -8952,8 +8971,13 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int) (u64,
 	return ~u64(0), false
 }
 
-@[direct_array_access]
+@[inline]
 fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
+	return c.compute_type_tp_mask_ring(ty, depth, unsafe { c.worker_ring() })
+}
+
+@[direct_array_access]
+fn (c &Checker) compute_type_tp_mask_ring(ty mem.TypeId, depth int, ring &UnionCallRing) (u64, bool) {
 	if ty == mem.nil_type_id {
 		return u64(0), true
 	}
@@ -8972,7 +8996,6 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 	if (tv & 3) == 1 {
 		return u64(0), true
 	}
-	ring := unsafe { c.worker_ring() }
 	if !isnil(ring) {
 		idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & tp_mask_cache_mask
 		slot := unsafe { &ring.tp_mask_slots[idx] }
@@ -9004,7 +9027,8 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 		.union, .intersection, .template_literal {
 			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 			if isnil(ptr) {
-				res_mask, exact = c.type_list_tp_mask_slow(d.scalar0, d.scalar1, depth + 1)
+				res_mask, exact = c.type_list_tp_mask_slow(d.scalar0, d.scalar1, depth + 1,
+					ring)
 			} else {
 				mut acc := u64(0)
 				for i in 0 .. int(d.scalar1) {
@@ -9021,7 +9045,7 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 						if (eb & 3) == 1 {
 							continue
 						}
-						tm, tex := c.compute_type_tp_mask(elem, depth + 1)
+						tm, tex := c.compute_type_tp_mask_ring(elem, depth + 1, ring)
 						acc |= tm
 						if !tex {
 							exact = false
@@ -9037,7 +9061,8 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 		.tuple {
 			t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
 			if isnil(t_ptr) {
-				res_mask, exact = c.tuple_tp_mask_slow(d.scalar0, d.scalar1, depth + 1)
+				res_mask, exact = c.tuple_tp_mask_slow(d.scalar0, d.scalar1, depth + 1,
+					ring)
 			} else {
 				mut acc := u64(0)
 				for i in 0 .. int(d.scalar1) {
@@ -9054,7 +9079,7 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 						if (eb & 3) == 1 {
 							continue
 						}
-						tm, tex := c.compute_type_tp_mask(elem, depth + 1)
+						tm, tex := c.compute_type_tp_mask_ring(elem, depth + 1, ring)
 						acc |= tm
 						if !tex {
 							exact = false
@@ -9094,7 +9119,7 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 				ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 				if isnil(ptr) {
 					res_mask, exact = c.type_list_tp_mask_slow(d.scalar0, d.scalar1,
-						depth + 1)
+						depth + 1, ring)
 				} else {
 					mut acc := u64(0)
 					for i in 0 .. int(d.scalar1) {
@@ -9111,7 +9136,8 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 							if (eb & 3) == 1 {
 								continue
 							}
-							tm, tex := c.compute_type_tp_mask(elem, depth + 1)
+							tm, tex := c.compute_type_tp_mask_ring(elem, depth + 1,
+								ring)
 							acc |= tm
 							if !tex {
 								exact = false
@@ -9126,34 +9152,35 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 			}
 		}
 		.index, .string_mapping {
-			res_mask, exact = c.compute_type_tp_mask(d.type0, depth + 1)
+			res_mask, exact = c.compute_type_tp_mask_ring(d.type0, depth + 1, ring)
 		}
 		.indexed_access, .substitution {
-			m0, e0 := c.compute_type_tp_mask(d.type0, depth + 1)
-			m1, e1 := c.compute_type_tp_mask(d.type1, depth + 1)
+			m0, e0 := c.compute_type_tp_mask_ring(d.type0, depth + 1, ring)
+			m1, e1 := c.compute_type_tp_mask_ring(d.type1, depth + 1, ring)
 			res_mask = m0 | m1
 			exact = e0 && e1
 		}
 		.conditional {
-			m0, e0 := c.compute_type_tp_mask(d.type0, depth + 1)
-			m1, e1 := c.compute_type_tp_mask(d.type1, depth + 1)
-			m2, e2 := c.compute_type_tp_mask(d.type2, depth + 1)
-			m3, e3 := c.compute_type_tp_mask(d.type3, depth + 1)
+			m0, e0 := c.compute_type_tp_mask_ring(d.type0, depth + 1, ring)
+			m1, e1 := c.compute_type_tp_mask_ring(d.type1, depth + 1, ring)
+			m2, e2 := c.compute_type_tp_mask_ring(d.type2, depth + 1, ring)
+			m3, e3 := c.compute_type_tp_mask_ring(d.type3, depth + 1, ring)
 			res_mask = m0 | m1 | m2 | m3
 			exact = e0 && e1 && e2 && e3
 		}
 		.mapped {
 			mut acc := u64(1) << (u32(d.type0) & 63)
 			if d.alias_sym != 0 {
-				am, ae := c.compute_type_tp_mask(mem.TypeId(d.alias_sym), depth + 1)
+				am, ae := c.compute_type_tp_mask_ring(mem.TypeId(d.alias_sym), depth + 1,
+					ring)
 				acc |= am
 				if !ae {
 					exact = false
 				}
 			}
-			m2, e2 := c.compute_type_tp_mask(d.type2, depth + 1)
-			m1, e1 := c.compute_type_tp_mask(d.type1, depth + 1)
-			m3, e3 := c.compute_type_tp_mask(d.type3, depth + 1)
+			m2, e2 := c.compute_type_tp_mask_ring(d.type2, depth + 1, ring)
+			m1, e1 := c.compute_type_tp_mask_ring(d.type1, depth + 1, ring)
+			m3, e3 := c.compute_type_tp_mask_ring(d.type3, depth + 1, ring)
 			res_mask = acc | m2 | m1 | m3
 			exact = exact && e2 && e1 && e3
 		}
@@ -9165,7 +9192,7 @@ fn (c &Checker) compute_type_tp_mask(ty mem.TypeId, depth int) (u64, bool) {
 			}
 		}
 		.object {
-			res_mask, exact = c.object_tp_mask_slow(ty, d, depth)
+			res_mask, exact = c.object_tp_mask_slow(ty, d, depth, ring)
 		}
 		else {
 			res_mask = ~u64(0)
@@ -10583,7 +10610,7 @@ fn (c &Checker) is_elem_trivially_disjoint(el mem.TypeId, sources_mask u64) bool
 	return (tv & 3) == 1
 }
 
-@[noinline]
+@[inline]
 fn (mut c Checker) cache_instantiation_local(ikey u64, ty mem.TypeId) mem.TypeId {
 	c.instantiation_cache.set(ikey, ty)
 	if !isnil(c.inst_l1) {
@@ -10686,6 +10713,12 @@ fn (mut c Checker) instantiate_tr_1to3_slow(ty mem.TypeId, d0 &TypeData, mapper 
 	if c.instantiation_depth == 0 {
 		c.current_inst_count = 0
 		c.inst_budget_resets = 0
+	}
+	if c.current_inst_count > max_instantiation_count {
+		return c.instantiate_limit_error(false)
+	}
+	if c.instantiation_depth >= max_instantiation_depth {
+		return c.instantiate_limit_error(true)
 	}
 	c.current_inst_count++
 	c.instantiation_depth++
