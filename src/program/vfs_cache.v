@@ -2001,7 +2001,12 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				if cache_on && prev == 0 {
 					mut self := unsafe { c }
 					self.shards[si].mu.lock()
-					if self.shards[si].kind_.get_with_hash(norm, full_h) == 0 {
+					cur_k := if can_dir_scan {
+						self.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h)
+					} else {
+						self.shards[si].kind_.get_with_hash(norm, full_h)
+					}
+					if cur_k == 0 {
 						self.shards[si].kind_.set_with_hash(norm, full_h, vfs_kind_file)
 					}
 					self.shards[si].mu.unlock()
@@ -2012,7 +2017,12 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				if cache_on && prev == 0 {
 					mut self := unsafe { c }
 					self.shards[si].mu.lock()
-					if self.shards[si].kind_.get_with_hash(norm, full_h) == 0 {
+					cur_k := if can_dir_scan {
+						self.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h)
+					} else {
+						self.shards[si].kind_.get_with_hash(norm, full_h)
+					}
+					if cur_k == 0 {
 						self.shards[si].kind_.set_with_hash(norm, full_h, vfs_kind_missing)
 					}
 					self.shards[si].mu.unlock()
@@ -2023,7 +2033,12 @@ pub fn (c &ShardedDirCache) read_file(path string) ?string {
 				if cache_on && prev == 0 {
 					mut self := unsafe { c }
 					self.shards[si].mu.lock()
-					if self.shards[si].kind_.get_with_hash(norm, full_h) == 0 {
+					cur_k := if can_dir_scan {
+						self.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h)
+					} else {
+						self.shards[si].kind_.get_with_hash(norm, full_h)
+					}
+					if cur_k == 0 {
 						self.shards[si].kind_.set_with_hash(norm, full_h, vfs_kind_not_file)
 					}
 					self.shards[si].mu.unlock()
@@ -2362,6 +2377,13 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 			} else if pkind == vfs_kind_missing || vfs_kind_is_file(pkind)
 				|| (pkind == 0 && (pds == 1 || pds == 2)) {
 				return fs.AccessibleEntries{}
+			} else if pkind == 0 && c.is_parent_known_absent(parent) {
+				c.shards[si].mu.lock()
+				if c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 0 {
+					c.shards[si].dirs_scanned.set_with_hash(norm, norm_h, 2)
+				}
+				c.shards[si].mu.unlock()
+				return fs.AccessibleEntries{}
 			}
 		}
 	}
@@ -2435,6 +2457,16 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 	}
 	c.shards[si].mu.unlock()
 	c.shards[si].scan_mu.unlock()
+	$if linux && !freestanding && !syscalls {
+		if is_missing_dir && c.is_os_fs && can_dir && !needs_path_norm(norm) {
+			psi := int(u32(parent_h) & vfs_shard_mask)
+			c.shards[psi].mu.lock()
+			if c.shards[psi].kind_.get_with_split_hash(norm, parent_len, norm_h) == 0 {
+				c.shards[psi].kind_.set_with_hash(norm, norm_h, vfs_kind_missing)
+			}
+			c.shards[psi].mu.unlock()
+		}
+	}
 	return res
 }
 
@@ -2490,7 +2522,7 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 		}
 		psi := int(u32(parent_h) & vfs_shard_mask)
 		self.shards[psi].mu.rlock()
-		mut kind := self.shards[psi].kind_.get_with_hash(path, full_h)
+		mut kind := self.shards[psi].kind_.get_with_split_hash(path, parent_len, full_h)
 		self.shards[psi].mu.runlock()
 		mut probed_kind := u8(0)
 		if kind == 0 {
@@ -2509,6 +2541,15 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 				}
 			}
 			if rc != 0 {
+				err_no := C.errno
+				if err_no == C.ENOENT || err_no == C.ENOTDIR {
+					miss_key := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
+					self.shards[psi].mu.lock()
+					if self.shards[psi].kind_.get_with_split_hash(miss_key, parent_len, full_h) == 0 {
+						self.shards[psi].kind_.set_with_hash(miss_key, full_h, vfs_kind_missing)
+					}
+					self.shards[psi].mu.unlock()
+				}
 				return none
 			}
 			lm := lst.st_mode & os.s_ifmt
@@ -2529,7 +2570,7 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 		key_owned := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
 		if probed_kind != 0 {
 			self.shards[psi].mu.lock()
-			if self.shards[psi].kind_.get_with_hash(key_owned, full_h) == 0 {
+			if self.shards[psi].kind_.get_with_split_hash(key_owned, parent_len, full_h) == 0 {
 				self.shards[psi].kind_.set_with_hash(key_owned, full_h, probed_kind)
 			}
 			self.shards[psi].mu.unlock()

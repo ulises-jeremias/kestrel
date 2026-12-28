@@ -225,6 +225,73 @@ fn snapshot_mem_key(lib_name string, target int) string {
 	return '${lib_name}:${target}'
 }
 
+fn format_klib_disk_path_buf(cache_dir string, lib_name string, target int, buf &u8, buf_cap int) bool {
+	if cache_dir == '' || lib_name == '' || lib_name.contains('/') || lib_name.contains('\\') {
+		return false
+	}
+	need_slash := if cache_dir[cache_dir.len - 1] == `/` { 0 } else { 1 }
+	// reserve up to 32 bytes for ".<target>.v<ver>.klib\0"
+	if cache_dir.len + need_slash + lib_name.len + 32 > buf_cap {
+		return false
+	}
+	unsafe {
+		mut pos := 0
+		C.memcpy(buf, cache_dir.str, cache_dir.len)
+		pos += cache_dir.len
+		if need_slash != 0 {
+			buf[pos] = `/`
+			pos++
+		}
+		C.memcpy(buf + pos, lib_name.str, lib_name.len)
+		pos += lib_name.len
+		buf[pos] = `.`
+		pos++
+		mut t := target
+		if t < 0 {
+			buf[pos] = `-`
+			pos++
+			t = -t
+		}
+		mut tmp := [16]u8{}
+		mut tl := 0
+		if t == 0 {
+			tmp[0] = `0`
+			tl = 1
+		} else {
+			for t > 0 {
+				tmp[tl] = u8(`0` + (t % 10))
+				tl++
+				t /= 10
+			}
+		}
+		for i := tl - 1; i >= 0; i-- {
+			buf[pos] = tmp[i]
+			pos++
+		}
+		buf[pos] = `.`
+		buf[pos + 1] = `v`
+		pos += 2
+		mut v := int(klib_version)
+		mut vl := 0
+		if v == 0 {
+			tmp[0] = `0`
+			vl = 1
+		} else {
+			for v > 0 {
+				tmp[vl] = u8(`0` + (v % 10))
+				vl++
+				v /= 10
+			}
+		}
+		for i := vl - 1; i >= 0; i-- {
+			buf[pos] = tmp[i]
+			pos++
+		}
+		C.memcpy(buf + pos, c'.klib', 6) // includes NUL
+	}
+	return true
+}
+
 fn snapshot_disk_path_v6(cache_dir string, lib_name string, target int) string {
 	safe_name := if lib_name.contains('/') || lib_name.contains('\\') {
 		lib_name.replace('/', '_').replace('\\', '_')
@@ -455,7 +522,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf(lib_name string, file_na
 fn ensure_klib_scratch(mut scratch []u8, need_cap int, need_len int) {
 	if scratch.cap < need_cap {
 		$if !gcboehm ? {
-			if scratch.cap > 0 {
+			if scratch.cap > 0 && !scratch.flags.has(.nofree) {
 				unsafe {
 					scratch.free()
 				}
@@ -509,10 +576,17 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 	if s.cache_dir == '' {
 		return none
 	}
-	disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 	$if linux && !freestanding && !syscalls {
 		if !s.keep_in_memory {
-			fd := int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(disk_path.str), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+			mut fd := -1
+			mut path_buf := [4096]u8{}
+			if format_klib_disk_path_buf(s.cache_dir, lib_name, target, unsafe { &path_buf[0] },
+				4096) {
+				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(&path_buf[0]), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+			} else {
+				disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
+				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(disk_path.str), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+			}
 			if fd < 0 {
 				return none
 			}
@@ -563,8 +637,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					}
 				}
 			}
-			if !list_only && (lib_name.starts_with('lib.dom') || lib_name.starts_with('lib.webworker')
-				|| lib_name.starts_with('lib.es5')) {
+			if !list_only && (lib_name.starts_with('lib.dom') || lib_name.starts_with('lib.webworker')) {
 				mut kst := C.stat{}
 				if unsafe { C.fstat(fd, &kst) } == 0 && (kst.st_mode & os.s_ifmt) == os.s_ifreg
 					&& kst.st_size > 256 * 1024 {
@@ -621,10 +694,11 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					return sf, bf, text, chash, lcnt
 				}
 			}
-			ensure_klib_scratch(mut scratch, 262144, 262144)
+			read_cap := if lib_name.starts_with('lib.es5') { 786432 } else { 262144 }
+			ensure_klib_scratch(mut scratch, read_cap, read_cap)
 			mut got := 0
-			for got < 262144 {
-				nr := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(scratch.data) + got), voidptr(i64(262144 - got))) })
+			for got < read_cap {
+				nr := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(scratch.data) + got), voidptr(i64(read_cap - got))) })
 				if nr < 0 {
 					if C.errno == C.EINTR {
 						continue
@@ -636,8 +710,8 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					break
 				}
 				got += nr
-				// Regular local .klib cache files < 262144 complete in one read
-				if got < 262144 {
+				// Regular local .klib cache files < read_cap complete in one read
+				if got < read_cap {
 					break
 				}
 			}
@@ -647,7 +721,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 				}
 				return none
 			}
-			if got < 262144 {
+			if got < read_cap {
 				unsafe {
 					C.syscall(C.SYS_close, voidptr(i64(fd)))
 				}
@@ -683,9 +757,38 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 				return none
 			}
 			ksz := int(kst.st_size)
-			if ksz <= 262144 {
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
+			if ksz <= 1048576 {
+				if ksz > got {
+					ensure_klib_scratch(mut scratch, ksz, ksz)
+					mut cur_got := got
+					for cur_got < ksz {
+						nr2 := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(scratch.data) + cur_got), voidptr(i64(ksz - cur_got))) })
+						if nr2 < 0 {
+							if C.errno == C.EINTR {
+								continue
+							}
+							cur_got = -1
+							break
+						}
+						if nr2 == 0 {
+							break
+						}
+						cur_got += nr2
+					}
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+					}
+					if cur_got <= 40 {
+						return none
+					}
+					unsafe {
+						scratch.len = cur_got
+					}
+				} else {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+						scratch.len = ksz
+					}
 				}
 				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_mnsec) {
 					return none
@@ -763,6 +866,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 			return none
 		}
 	}
+	disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 	if mut mp := os.mmap_open(disk_path, .read_only) {
 		view := unsafe { mp.bytes() }
 		if !check_klib_v6_stat(view, target, st_size, st_msec, st_mnsec) {
@@ -2463,7 +2567,7 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	}
 
 	tn := int(r.u32()!)
-	mut texts := []string{cap: tn}
+	mut texts := if tn > 0 { []string{cap: tn} } else { []string{} }
 	for _ in 0 .. tn {
 		texts << r.read_str()!
 	}
@@ -2480,13 +2584,13 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	r.pos += idents_n * 4
 
 	adn := int(r.u32()!)
-	mut amd_deps := []string{cap: adn}
+	mut amd_deps := if adn > 0 { []string{cap: adn} } else { []string{} }
 	for _ in 0 .. adn {
 		amd_deps << r.read_str()!
 	}
 	module_augmentations := r.u32_arr()!
 	amn := int(r.u32()!)
-	mut ambient_module_names := []string{cap: amn}
+	mut ambient_module_names := if amn > 0 { []string{cap: amn} } else { []string{} }
 	for _ in 0 .. amn {
 		ambient_module_names << r.read_str()!
 	}
@@ -2669,7 +2773,11 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	bf_global_exports := binder.SymbolTableId(r.u32()!)
 
 	am_info_n := int(r.u32()!)
-	mut ambient_modules := []binder.AmbientModuleInfo{cap: am_info_n}
+	mut ambient_modules := if am_info_n > 0 {
+		[]binder.AmbientModuleInfo{cap: am_info_n}
+	} else {
+		[]binder.AmbientModuleInfo{}
+	}
 	for _ in 0 .. am_info_n {
 		ambient_modules << binder.AmbientModuleInfo{
 			name:   r.read_str()!
@@ -2678,7 +2786,11 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 		}
 	}
 	pam_n := int(r.u32()!)
-	mut pattern_ambient_modules := []binder.PatternAmbientModule{cap: pam_n}
+	mut pattern_ambient_modules := if pam_n > 0 {
+		[]binder.PatternAmbientModule{cap: pam_n}
+	} else {
+		[]binder.PatternAmbientModule{}
+	}
 	for _ in 0 .. pam_n {
 		pattern_ambient_modules << binder.PatternAmbientModule{
 			pattern: tsmod.Pattern{
@@ -3456,7 +3568,11 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 	bf_global_exports := binder.SymbolTableId(r.u32()!)
 
 	am_info_n := int(r.u32()!)
-	mut ambient_modules := []binder.AmbientModuleInfo{cap: am_info_n}
+	mut ambient_modules := if am_info_n > 0 {
+		[]binder.AmbientModuleInfo{cap: am_info_n}
+	} else {
+		[]binder.AmbientModuleInfo{}
+	}
 	for _ in 0 .. am_info_n {
 		ambient_modules << binder.AmbientModuleInfo{
 			name:   r.read_str()!
@@ -3465,7 +3581,11 @@ pub fn decode_lib_snapshot(data []u8) !&LibSnapshot {
 		}
 	}
 	pam_n := int(r.u32()!)
-	mut pattern_ambient_modules := []binder.PatternAmbientModule{cap: pam_n}
+	mut pattern_ambient_modules := if pam_n > 0 {
+		[]binder.PatternAmbientModule{cap: pam_n}
+	} else {
+		[]binder.PatternAmbientModule{}
+	}
 	for _ in 0 .. pam_n {
 		pattern_ambient_modules << binder.PatternAmbientModule{
 			pattern: tsmod.Pattern{

@@ -2197,7 +2197,7 @@ fn (mut p ProgramWorkerPool) drain_bfs_queue(mut local_res WorkerModResCache) {
 	if p.init_pool_len > 512 {
 		local_res.reserve_init(2048)
 	}
-	mut slot_ptrs := unsafe { [32]&ParsedFileJobResult{} }
+	mut slot_ptrs := unsafe { [8]&ParsedFileJobResult{} }
 	mut push_refs := []u32{cap: 512}
 	mut lib_push_refs := []u32{cap: 128}
 	mut overflow_jobs := []PendingFileJob{}
