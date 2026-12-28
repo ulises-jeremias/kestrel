@@ -1712,3 +1712,57 @@ fn test_find_json_special_simd_all_bytes_and_tails() {
 		}
 	}
 }
+
+fn test_wave65_thp_aligned_mmap_and_scratch_arena() {
+	// 1. 2 MiB-aligned reservation & THP advice filtering
+	base, reserved := mmap_reserve_aligned2m(3 * 1024 * 1024)
+	$if (linux || macos) && !freestanding && !syscalls {
+		assert !isnil(base)
+		assert reserved == 4 * 1024 * 1024
+		assert (u64(base) & (thp_page_bytes - 1)) == 0
+		assert !madvise_hugepage_aligned2m(base, 65536)
+		assert !madvise_hugepage_aligned2m(unsafe { voidptr(&u8(base) + 4096) }, 2 * 1024 * 1024 - 4096)
+		$if linux {
+			assert madvise_hugepage_aligned2m(base, reserved)
+			// Unaligned range >= 3 MiB trims edges to aligned 2 MiB subrange cleanly.
+			assert madvise_hugepage_aligned2m(unsafe { voidptr(&u8(base) + 4096) }, reserved - 4096)
+		}
+		unsafe {
+			assert C.munmap(base, uint(reserved)) == 0
+		}
+	}
+
+	// 2. ScratchArena linked-chunk growth, alignment, and zero-malloc reset
+	mut sa := new_scratch_arena(4096)
+	defer {
+		sa.free()
+	}
+	assert sa.capacity_bytes() >= 4096
+	assert sa.used_bytes() == 0
+	p0 := sa.alloc_raw(17, 8)
+	p1 := sa.alloc_raw(24, 16)
+	assert (u64(p0) & 7) == 0
+	assert (u64(p1) & 15) == 0
+	assert sa.used_bytes() == 41
+	// Force multiple chunks including oversized alloc
+	p2 := sa.alloc_zeroed(8192, 16)
+	assert (u64(p2) & 15) == 0
+	unsafe {
+		assert &u8(p2)[0] == 0
+		assert &u8(p2)[8191] == 0
+		mut b := &u8(p2)
+		b[0] = 0x5a
+	}
+	cap_after_grow := sa.capacity_bytes()
+	assert cap_after_grow > 8192
+	sa.reset()
+	assert sa.used_bytes() == 0
+	assert sa.capacity_bytes() == cap_after_grow
+	_ = sa.alloc_raw(32, 8)
+	_ = sa.alloc_raw(8192, 16)
+	assert sa.capacity_bytes() == cap_after_grow
+
+	// 3. jemalloc (-1, -1) default decay API remains safe
+	_ = configure_allocator_decay(-1, -1)
+	_ = purge_allocator_pages()
+}

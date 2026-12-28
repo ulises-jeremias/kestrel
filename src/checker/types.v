@@ -372,7 +372,8 @@ pub mut:
 	// - Object / TypeReference / Interface / Tuple / Mapped: target in type0, mapper in scalar0
 	// - TypeParameter: constraint in type0, default in type1, target in type2, bits 0..2 = is_infer/is_const/is_this_type in extra_u8
 	// - extra_u8 bits 4..7: optional immutable inline tp_var_bits ((bits & 0xf) << 4 when (bits & 5) == 5) to avoid side-table CAS/lookup
-	// - Union / Intersection / TemplateLiteral: list_start in scalar0, list_len in scalar1, origin/target in type0
+	// - Union / Intersection: list_start in scalar0, list_len in scalar1, origin in type0, precomputed member_mask in scalar2
+	// - TemplateLiteral: list_start in scalar0, list_len in scalar1, origin/target in type0
 	// - Index: type0 = keyof target
 	// - IndexedAccess: type0 = object_type, type1 = index_type, scalar0 = access_flags, type2 = constraint
 	// - Conditional: type0 = check_type, type1 = extends_type, type2 = true_type, type3 = false_type, scalar0 = root_id
@@ -434,6 +435,15 @@ pub fn (d &TypeData) tuple_min_length() int {
 @[inline]
 pub fn (d &TypeData) tuple_fixed_length() int {
 	return int(d.scalar2 >> 16)
+}
+
+@[inline]
+pub fn (d &TypeData) member_mask() TypeFlags {
+	return if d.kind == .union || d.kind == .intersection {
+		TypeFlags(d.scalar2)
+	} else {
+		d.flags
+	}
 }
 
 pub enum StringMappingKind as u8 {
@@ -706,7 +716,14 @@ pub mut:
 	number_index_ty   mem.TypeId
 	string_readonly   bool
 	number_readonly   bool
+	prop_bloom        u16 // 16-bit bloom filter over property AtomIds (fits existing 2B pad -> 56 B total)
 	prop_map_packed   u64 // [63..32]: prop_map_mask, [31..0]: prop_map_start
+}
+
+@[inline]
+pub fn prop_bloom_mask(atom mem.AtomId) u16 {
+	h := u32(atom) * u32(0x9e37_79b1)
+	return u16(1) << ((h >> 28) & 15)
 }
 
 pub struct LazyMembers {

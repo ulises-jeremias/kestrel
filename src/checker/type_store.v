@@ -12,6 +12,7 @@ $if (linux || macos) && !freestanding && !syscalls {
 	fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
 	fn C.mprotect(addr voidptr, len uint, prot int) int
 	fn C.munmap(addr voidptr, len uint) int
+	fn C.madvise(addr voidptr, len uint, advice int) int
 	fn C.posix_memalign(memptr &voidptr, alignment uint, size uint) i32
 	fn C.pthread_key_create(key &C.pthread_key_t, dtor voidptr) i32
 	fn C.pthread_getspecific(key C.pthread_key_t) voidptr
@@ -111,6 +112,7 @@ pub mut:
 	reserve_bytes   u64
 	committed_bytes u64
 	step_bytes      u64
+	thp_chunk_bytes u64
 	lanes           &SlabLane = unsafe { nil }
 	mu              sync.Mutex
 	lane_batch      u32  = slab_tls_batch
@@ -144,8 +146,13 @@ pub fn new_flat_slab_batched[T](shared bool, batch u32, align_len bool, reserve_
 }
 
 fn new_flat_slab_arena_batched[T](shared bool, arena_ptr voidptr, batch u32, align_len bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
-	mut s := new_flat_slab_arena_init[T](shared, arena_ptr, reserve_bytes_in, init_bytes_in,
-		step_bytes_in)
+	return new_flat_slab_arena_thp_batched[T](shared, arena_ptr, batch, align_len, reserve_bytes_in,
+		init_bytes_in, step_bytes_in, 0)
+}
+
+fn new_flat_slab_arena_thp_batched[T](shared bool, arena_ptr voidptr, batch u32, align_len bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, thp_chunk_in u64) FlatSlab[T] {
+	mut s := new_flat_slab_arena_thp_init[T](shared, arena_ptr, reserve_bytes_in, init_bytes_in,
+		step_bytes_in, thp_chunk_in)
 	if s.shared {
 		s.lane_batch = if batch > 0 { batch } else { slab_tls_batch }
 		s.lanes = mem.alloc_noscan_array[SlabLane](int(max_slab_tls_lanes))
@@ -157,6 +164,11 @@ fn new_flat_slab_arena_batched[T](shared bool, arena_ptr voidptr, batch u32, ali
 }
 
 fn new_flat_slab_arena_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64) FlatSlab[T] {
+	return new_flat_slab_arena_thp_init[T](shared, arena_ptr, reserve_bytes_in, init_bytes_in,
+		step_bytes_in, 0)
+}
+
+fn new_flat_slab_arena_thp_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, thp_chunk_in u64) FlatSlab[T] {
 	if isnil(arena_ptr) {
 		return new_flat_slab_init[T](shared, reserve_bytes_in, init_bytes_in, step_bytes_in)
 	}
@@ -166,18 +178,25 @@ fn new_flat_slab_arena_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in 
 		} else {
 			step_bytes_in
 		}, flat_slab_page_bytes)
-		reserve_bytes := flat_slab_round_up(if reserve_bytes_in < step_bytes {
-			step_bytes
+		thp_chunk := if thp_chunk_in >= mem.thp_page_bytes
+			&& (u64(arena_ptr) & (mem.thp_page_bytes - 1)) == 0 {
+			flat_slab_round_up(thp_chunk_in, mem.thp_page_bytes)
+		} else {
+			u64(0)
+		}
+		eff_step := if thp_chunk > step_bytes { thp_chunk } else { step_bytes }
+		reserve_bytes := flat_slab_round_up(if reserve_bytes_in < eff_step {
+			eff_step
 		} else {
 			reserve_bytes_in
-		}, step_bytes)
+		}, eff_step)
 		elem_sz := u64(sizeof(T))
 		min_init := if elem_sz > init_bytes_in { elem_sz } else { init_bytes_in }
 		mut init_bytes := flat_slab_round_up(if min_init < flat_slab_page_bytes {
 			flat_slab_page_bytes
 		} else {
 			min_init
-		}, flat_slab_page_bytes)
+		}, if thp_chunk > 0 { thp_chunk } else { flat_slab_page_bytes })
 		if init_bytes > reserve_bytes {
 			init_bytes = reserve_bytes
 		}
@@ -193,6 +212,7 @@ fn new_flat_slab_arena_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in 
 			reserve_bytes:   reserve_bytes
 			committed_bytes: init_bytes
 			step_bytes:      step_bytes
+			thp_chunk_bytes: thp_chunk
 			owns_mmap:       false
 			len:             1
 		}
@@ -225,19 +245,26 @@ pub fn new_flat_slab_init[T](shared bool, reserve_bytes_in u64, init_bytes_in u6
 		init_bytes = reserve_bytes
 	}
 	mut raw := voidptr(nil)
+	mut actual_reserve_bytes := reserve_bytes
 	$if (linux || macos) && !freestanding && !syscalls {
-		mmap_flags := $if linux {
-			C.MAP_PRIVATE | C.MAP_ANONYMOUS | C.MAP_NORESERVE
-		} $else {
-			C.MAP_PRIVATE | C.MAP_ANONYMOUS
+		if reserve_bytes >= mem.thp_page_bytes {
+			raw, actual_reserve_bytes = mem.mmap_reserve_aligned2m(reserve_bytes)
 		}
-		raw = unsafe { C.mmap(nil, uint(reserve_bytes), C.PROT_NONE, mmap_flags, -1, 0) }
+		if isnil(raw) {
+			mmap_flags := $if linux {
+				C.MAP_PRIVATE | C.MAP_ANONYMOUS | C.MAP_NORESERVE
+			} $else {
+				C.MAP_PRIVATE | C.MAP_ANONYMOUS
+			}
+			raw = unsafe { C.mmap(nil, uint(reserve_bytes), C.PROT_NONE, mmap_flags, -1, 0) }
+			actual_reserve_bytes = reserve_bytes
+		}
 		if isnil(raw) || raw == voidptr(C.MAP_FAILED) {
 			panic('FlatSlab mmap reserve failed (${reserve_bytes} bytes)')
 		}
 		if unsafe { C.mprotect(raw, uint(init_bytes), C.PROT_READ | C.PROT_WRITE) } != 0 {
 			unsafe {
-				C.munmap(raw, uint(reserve_bytes))
+				C.munmap(raw, uint(actual_reserve_bytes))
 			}
 			panic('FlatSlab initial mprotect failed')
 		}
@@ -248,12 +275,12 @@ pub fn new_flat_slab_init[T](shared bool, reserve_bytes_in u64, init_bytes_in u6
 		}
 	}
 	init_items := init_bytes / elem_sz
-	reserve_items := reserve_bytes / elem_sz
+	reserve_items := actual_reserve_bytes / elem_sz
 	mut s := FlatSlab[T]{
 		shared:          shared
 		base:            unsafe { &T(raw) }
 		reserve_items:   reserve_items
-		reserve_bytes:   reserve_bytes
+		reserve_bytes:   actual_reserve_bytes
 		committed_bytes: init_bytes
 		step_bytes:      step_bytes
 		len:             1 // index 0 reserved as nil
@@ -284,7 +311,8 @@ fn (mut s FlatSlab[T]) ensure_committed_locked(need_items u64) {
 	}
 	elem_sz := u64(sizeof(T))
 	need_bytes := need_items * elem_sz
-	mut new_bytes := flat_slab_round_up(need_bytes, s.step_bytes)
+	eff_step := if s.thp_chunk_bytes > s.step_bytes { s.thp_chunk_bytes } else { s.step_bytes }
+	mut new_bytes := flat_slab_round_up(need_bytes, eff_step)
 	if new_bytes > s.reserve_bytes {
 		new_bytes = s.reserve_bytes
 	}
@@ -1016,9 +1044,11 @@ mut:
 	slots         &u64 = unsafe { nil }
 	bucket_mask   u64
 	spill_enabled bool = true
+	owns_slots    bool = true
+	mmap_backed   bool
 }
 
-fn alloc_aligned64_u64(count int) &u64 {
+fn alloc_aligned64_u64(count int) (&u64, bool) {
 	n := if count <= 0 { 1 } else { count }
 	$if (linux || macos) && !freestanding && !syscalls {
 		bytes := uint(n) * uint(sizeof(u64))
@@ -1027,10 +1057,10 @@ fn alloc_aligned64_u64(count int) &u64 {
 			unsafe {
 				C.memset(raw, 0, bytes)
 			}
-			return unsafe { &u64(raw) }
+			return unsafe { &u64(raw) }, false
 		}
 	}
-	return mem.alloc_noscan_array[u64](n)
+	return mem.alloc_noscan_array[u64](n), false
 }
 
 pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
@@ -1038,11 +1068,13 @@ pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
 		return &FastSharedPairCache{}
 	}
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
-	slots := alloc_aligned64_u64(eff_slots * 2)
+	slots, mmap_backed := alloc_aligned64_u64(eff_slots * 2)
 	return &FastSharedPairCache{
 		slots:         slots
 		bucket_mask:   u64((eff_slots >> 2) - 1)
 		spill_enabled: true
+		owns_slots:    true
+		mmap_backed:   mmap_backed
 	}
 }
 
@@ -1053,11 +1085,13 @@ pub fn new_fast_shared_pair_cache_nospill(pow2_slots int) &FastSharedPairCache {
 		}
 	}
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
-	slots := alloc_aligned64_u64(eff_slots * 2)
+	slots, mmap_backed := alloc_aligned64_u64(eff_slots * 2)
 	return &FastSharedPairCache{
 		slots:         slots
 		bucket_mask:   u64((eff_slots >> 2) - 1)
 		spill_enabled: false
+		owns_slots:    true
+		mmap_backed:   mmap_backed
 	}
 }
 
@@ -1345,7 +1379,19 @@ pub fn (c &FastSharedPairCache) alloc_bytes() u64 {
 
 pub fn (mut c FastSharedPairCache) free() {
 	if !isnil(c.slots) {
-		mem.free_noscan(c.slots)
+		if c.owns_slots {
+			if c.mmap_backed {
+				$if (linux || macos) && !freestanding && !syscalls {
+					unsafe {
+						_ = C.munmap(voidptr(c.slots), uint(c.alloc_bytes()))
+					}
+				} $else {
+					mem.free_noscan(c.slots)
+				}
+			} else {
+				mem.free_noscan(c.slots)
+			}
+		}
 		c.slots = unsafe { nil }
 	}
 }
@@ -1388,9 +1434,9 @@ fn new_union_prop_store(shared bool) &UnionPropStore {
 	}
 	if shared {
 		ups.shared_set = mem.new_shared_handle_set_with_cap(16)
-		ups.fast_cache = new_fast_shared_pair_cache(4096)
+		ups.fast_cache = new_fast_shared_pair_cache(16384)
 	} else {
-		ups.local_map = mem.new_swiss_map_u64[u32](64)
+		ups.local_map = mem.new_swiss_map_u64[u32](128)
 	}
 	return ups
 }
@@ -1941,19 +1987,15 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	step_med := if !is_small && is_shared { u64(65536) } else { u64(16384) }
 	step_sm := u64(16384)
 	types_batch := if !is_small { u32(64) } else { u32(16) }
+	thp_active := u64(0)
 	mut arena_base := voidptr(nil)
 	mut total_arena_bytes := u64(0)
 	$if (linux || macos) && !freestanding && !syscalls {
-		total_arena_bytes = u64(2) * res_types + u64(3) * res_big + u64(14) * res_med +
+		total_req_bytes := u64(2) * res_types + u64(3) * res_big + u64(14) * res_med +
 			u64(7) * res_sm
-		mmap_flags := $if linux {
-			C.MAP_PRIVATE | C.MAP_ANONYMOUS | C.MAP_NORESERVE
-		} $else {
-			C.MAP_PRIVATE | C.MAP_ANONYMOUS
-		}
-		arena_base = unsafe { C.mmap(nil, uint(total_arena_bytes), C.PROT_NONE, mmap_flags, -1, 0) }
-		if isnil(arena_base) || arena_base == voidptr(C.MAP_FAILED) {
-			panic('TypeStore arena mmap reserve failed (${total_arena_bytes} bytes)')
+		arena_base, total_arena_bytes = mem.mmap_reserve_aligned2m(total_req_bytes)
+		if isnil(arena_base) {
+			panic('TypeStore arena mmap reserve failed (${total_req_bytes} bytes)')
 		}
 	}
 	mut arena_off := u64(0)
@@ -1962,20 +2004,21 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		atoms:               eff_atoms
 		arena_base:          arena_base
 		arena_reserve_bytes: total_arena_bytes
-		types:               new_flat_slab_arena_batched[TypeData](shared, arena_slab_slice(arena_base,
-			mut &arena_off, res_types), types_batch, true, res_types, init_active, step_active)
-		signatures:          new_flat_slab_arena_batched[SignatureData](shared, arena_slab_slice(arena_base,
-			mut &arena_off, res_big), 16, true, res_big, init_active, step_active)
-		type_lists:          new_flat_slab_arena_init[u32](shared, arena_slab_slice(arena_base,
-			mut &arena_off, res_big), res_big, init_active, step_active)
+		types:               new_flat_slab_arena_thp_batched[TypeData](shared, arena_slab_slice(arena_base,
+			mut &arena_off, res_types), types_batch, true, res_types, init_active, step_active,
+			thp_active)
+		signatures:          new_flat_slab_arena_thp_batched[SignatureData](shared, arena_slab_slice(arena_base,
+			mut &arena_off, res_big), 16, true, res_big, init_active, step_active, thp_active)
+		type_lists:          new_flat_slab_arena_thp_init[u32](shared, arena_slab_slice(arena_base,
+			mut &arena_off, res_big), res_big, init_active, step_active, thp_active)
 		sig_lists:           new_flat_slab_arena_batched[u32](shared, arena_slab_slice(arena_base,
 			mut &arena_off, res_med), 16, false, res_med, init_active, step_active)
 		tuple_elems:         new_flat_slab_arena_init[TupleElementInfo](shared, arena_slab_slice(arena_base,
 			mut &arena_off, res_med), res_med, flat_slab_page_bytes, step_big)
 		sig_params:          new_flat_slab_arena_init[SignatureParam](shared, arena_slab_slice(arena_base,
 			mut &arena_off, res_med), res_med, flat_slab_page_bytes, step_big)
-		props:               new_flat_slab_arena_batched[PropertyInfo](shared, arena_slab_slice(arena_base,
-			mut &arena_off, res_big), 16, false, res_big, init_active, step_active)
+		props:               new_flat_slab_arena_thp_batched[PropertyInfo](shared, arena_slab_slice(arena_base,
+			mut &arena_off, res_big), 16, false, res_big, init_active, step_active, thp_active)
 		prop_extras:         new_flat_slab_arena_init[PropWriteExtra](shared, arena_slab_slice(arena_base,
 			mut &arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm)
 		prop_map_bufs:       new_flat_slab_arena_init[PropMapBuf](shared, arena_slab_slice(arena_base,
@@ -1986,8 +2029,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			mut &arena_off, res_sm), res_sm, flat_slab_page_bytes, step_big)
 		indices:             new_flat_slab_arena_init[IndexInfo](shared, arena_slab_slice(arena_base,
 			mut &arena_off, res_med), res_med, flat_slab_page_bytes, step_big)
-		members:             new_flat_slab_arena_batched[ResolvedMembers](shared, arena_slab_slice(arena_base,
-			mut &arena_off, res_types), 16, true, res_types, init_active, step_active)
+		members:             new_flat_slab_arena_thp_batched[ResolvedMembers](shared,
+			arena_slab_slice(arena_base, mut &arena_off, res_types), 16, true, res_types,
+			init_active, step_active, thp_active)
 		members_ids:         new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 			mut &arena_off, res_med), res_med, flat_slab_page_bytes, step_med)
 		rm_plain_layouts:    new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
@@ -2053,15 +2097,19 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			16384
 		} else if is_med_lo || is_med {
 			32768
-		} else {
+		} else if size_hint <= 850_000 {
 			65536
+		} else {
+			131072
 		}
 		n_sig_inst := if is_small {
 			8192
 		} else if is_med_lo || is_med {
 			16384
-		} else {
+		} else if size_hint <= 850_000 {
 			32768
+		} else {
+			65536
 		}
 		n_fpu := if is_small {
 			8192
@@ -2829,6 +2877,18 @@ fn (st &TypeStore) find_property_simd_in_members(rm &ResolvedMembers, atom mem.A
 	return st.find_property_cold(rm.props_start, rm.props_len, atom)
 }
 
+@[direct_array_access; noinline]
+fn (st &TypeStore) find_property_med_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
+	bloom := rm.prop_bloom
+	if bloom != 0 {
+		bm := prop_bloom_mask(atom)
+		if (bloom & bm) != bm {
+			return none
+		}
+	}
+	return st.find_property(rm.props_start, rm.props_len, atom)
+}
+
 @[direct_array_access; inline]
 pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
@@ -2840,6 +2900,9 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 	}
 	if rm.props_len >= 24 {
 		return st.find_property_simd_in_members(rm, atom)
+	}
+	if rm.props_len >= 6 {
+		return st.find_property_med_in_members(rm, atom)
 	}
 	return st.find_property(rm.props_start, rm.props_len, atom)
 }
@@ -2889,13 +2952,60 @@ fn (st &TypeStore) find_property_index_simd_in_members(rm &ResolvedMembers, atom
 	return st.find_property_index_cold(rm.props_start, rm.props_len, atom)
 }
 
+@[direct_array_access; noinline]
+fn (st &TypeStore) find_property_index_med_in_members(rm &ResolvedMembers, atom mem.AtomId) int {
+	bloom := rm.prop_bloom
+	if bloom != 0 {
+		bm := prop_bloom_mask(atom)
+		if (bloom & bm) != bm {
+			return -1
+		}
+	}
+	if _likely_(rm.props_start != 0 && !isnil(st.props.base)) {
+		p_base := unsafe { &st.props.base[rm.props_start] }
+		n := int(rm.props_len)
+		mut i := 0
+		for i + 4 <= n {
+			unsafe {
+				if p_base[i].name_atom == atom {
+					return i
+				}
+				if p_base[i + 1].name_atom == atom {
+					return i + 1
+				}
+				if p_base[i + 2].name_atom == atom {
+					return i + 2
+				}
+				if p_base[i + 3].name_atom == atom {
+					return i + 3
+				}
+			}
+			i += 4
+		}
+		for i < n {
+			if unsafe { p_base[i].name_atom == atom } {
+				return i
+			}
+			i++
+		}
+		return -1
+	}
+	return st.find_property_index_cold(rm.props_start, rm.props_len, atom)
+}
+
 @[direct_array_access; inline]
 pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom mem.AtomId) int {
 	if rm.props_len == 0 || atom == mem.empty_atom_id {
 		return -1
 	}
+	if rm.props_len == 1 {
+		return if st.props.get_unchecked(rm.props_start).name_atom == atom { 0 } else { -1 }
+	}
 	if rm.props_len >= 24 {
 		return st.find_property_index_simd_in_members(rm, atom)
+	}
+	if rm.props_len >= 6 {
+		return st.find_property_index_med_in_members(rm, atom)
 	}
 	if _likely_(rm.props_start != 0 && !isnil(st.props.base)) {
 		p_base := unsafe { &st.props.base[rm.props_start] }
@@ -3497,7 +3607,7 @@ fn (st &TypeStore) summarize_indices_for_members(indices_ptr &IndexInfo, indices
 }
 
 @[direct_array_access; noinline; unsafe]
-fn (mut st TypeStore) alloc_members_complex_raw(p_st u32, p_ln u32, has_req bool, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
+fn (mut st TypeStore) alloc_members_complex_raw(p_st u32, p_ln u32, has_req bool, bloom u16, calls_ptr &mem.SignatureId, calls_len u32, ctors_ptr &mem.SignatureId, ctors_len u32, indices_ptr &IndexInfo, indices_len u32) u32 {
 	mut c_st := u32(0)
 	mut c_ln := u32(0)
 	mut ct_st := u32(0)
@@ -3543,6 +3653,7 @@ fn (mut st TypeStore) alloc_members_complex_raw(p_st u32, p_ln u32, has_req bool
 	rm.string_readonly = str_ix_ro
 	rm.number_readonly = num_ix_ro
 	rm.has_required_prop = has_req
+	rm.prop_bloom = bloom
 	return mid
 }
 
@@ -3562,11 +3673,26 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 		return mid
 	}
 	mut has_req := false
-	unsafe {
-		for i in 0 .. int(props_len) {
-			if !props_ptr[i].is_optional() {
-				has_req = true
-				break
+	mut bloom := u16(0)
+	if props_len >= 6 && props_len < 24 {
+		unsafe {
+			for i in 0 .. int(props_len) {
+				p := &props_ptr[i]
+				if !p.is_optional() {
+					has_req = true
+				}
+				if p.name_atom != mem.empty_atom_id {
+					bloom |= prop_bloom_mask(p.name_atom)
+				}
+			}
+		}
+	} else {
+		unsafe {
+			for i in 0 .. int(props_len) {
+				if !props_ptr[i].is_optional() {
+					has_req = true
+					break
+				}
 			}
 		}
 	}
@@ -3577,7 +3703,7 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 	}
 	if _unlikely_(calls_len > 0 || ctors_len > 0 || indices_len > 0) {
 		return unsafe {
-			st.alloc_members_complex_raw(p_st, p_ln, has_req, calls_ptr, calls_len,
+			st.alloc_members_complex_raw(p_st, p_ln, has_req, bloom, calls_ptr, calls_len,
 				ctors_ptr, ctors_len, indices_ptr, indices_len)
 		}
 	}
@@ -3586,6 +3712,7 @@ fn (mut st TypeStore) alloc_members_raw_unconditional(props_ptr &PropertyInfo, p
 	rm.props_start = p_st
 	rm.props_len = p_ln
 	rm.has_required_prop = has_req
+	rm.prop_bloom = bloom
 	return mid
 }
 
@@ -5499,6 +5626,7 @@ fn alloc_union_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
 	mut obj_flags := of_none
+	mut mm := tf_none
 	mut tp_bits := u8(5)
 	if ctx.items.len == 2 {
 		m0 := ctx.items[0]
@@ -5506,12 +5634,14 @@ fn alloc_union_cb(raw voidptr) u32 {
 		d0 := ctx.st.types.get_unchecked(u32(m0))
 		d1 := ctx.st.types.get_unchecked(u32(m1))
 		obj_flags = (d0.object_flags | d1.object_flags) & of_propagating_flags
+		mm = d0.member_mask() | d1.member_mask()
 		tp_bits = ctx.st.known_tp_var_mask_from_data(m0, d0) & ctx.st.known_tp_var_mask_from_data(m1,
 			d1)
 	} else {
 		for m in ctx.items {
 			md := ctx.st.types.get_unchecked(u32(m))
 			obj_flags |= md.object_flags & of_propagating_flags
+			mm |= md.member_mask()
 			if tp_bits != 0 {
 				tp_bits &= ctx.st.known_tp_var_mask_from_data(m, md)
 			}
@@ -5526,6 +5656,7 @@ fn alloc_union_cb(raw voidptr) u32 {
 		type0:        ctx.origin
 		scalar0:      ls
 		scalar1:      ln
+		scalar2:      u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -5547,22 +5678,24 @@ fn eq_intersection_cb(raw voidptr, id u32) bool {
 fn alloc_intersection_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreTypeListCtx(raw) }
 	ls, ln := ctx.st.alloc_type_list(ctx.items)
+	mut mm := tf_none
 	mut tp_bits := u8(5)
 	if ctx.items.len == 2 {
 		m0 := ctx.items[0]
 		m1 := ctx.items[1]
 		d0 := ctx.st.types.get_unchecked(u32(m0))
+		d1 := ctx.st.types.get_unchecked(u32(m1))
+		mm = d0.member_mask() | d1.member_mask()
 		tp_bits = ctx.st.known_tp_var_mask_from_data(m0, d0)
 		if tp_bits != 0 {
-			d1 := ctx.st.types.get_unchecked(u32(m1))
 			tp_bits &= ctx.st.known_tp_var_mask_from_data(m1, d1)
 		}
 	} else {
 		for m in ctx.items {
 			md := ctx.st.types.get_unchecked(u32(m))
-			tp_bits &= ctx.st.known_tp_var_mask_from_data(m, md)
-			if tp_bits == 0 {
-				break
+			mm |= md.member_mask()
+			if tp_bits != 0 {
+				tp_bits &= ctx.st.known_tp_var_mask_from_data(m, md)
 			}
 		}
 	}
@@ -5573,6 +5706,7 @@ fn alloc_intersection_cb(raw voidptr) u32 {
 		extra_u8: inline_u8
 		scalar0:  ls
 		scalar1:  ln
+		scalar2:  u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -5591,10 +5725,12 @@ fn (mut st TypeStore) get_union_type_raw_local(members []mem.TypeId, origin mem.
 	}
 	ls, ln := st.alloc_type_list(members)
 	mut obj_flags := of_none
+	mut mm := tf_none
 	mut tp_bits := u8(5)
 	for m in members {
 		md := st.types.get_unchecked(u32(m))
 		obj_flags |= md.object_flags & of_propagating_flags
+		mm |= md.member_mask()
 		if tp_bits != 0 {
 			tp_bits &= st.known_tp_var_mask_from_data(m, md)
 		}
@@ -5608,6 +5744,7 @@ fn (mut st TypeStore) get_union_type_raw_local(members []mem.TypeId, origin mem.
 		type0:        origin
 		scalar0:      ls
 		scalar1:      ln
+		scalar2:      u32(mm)
 	}))
 	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
@@ -5680,6 +5817,7 @@ fn alloc_union_pair_cb(raw voidptr) u32 {
 	d0 := ctx.st.types.get_unchecked(u32(ctx.m0))
 	d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
 	obj_flags := (d0.object_flags | d1.object_flags) & of_propagating_flags
+	mm := d0.member_mask() | d1.member_mask()
 	tp_bits := ctx.st.known_tp_var_mask_from_data(ctx.m0, d0) & ctx.st.known_tp_var_mask_from_data(ctx.m1,
 		d1)
 	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
@@ -5691,6 +5829,7 @@ fn alloc_union_pair_cb(raw voidptr) u32 {
 		type0:        mem.nil_type_id
 		scalar0:      ls
 		scalar1:      ln
+		scalar2:      u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -5716,9 +5855,10 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 	pair_buf := [ctx.m0, ctx.m1]!
 	ls, ln := ctx.st.alloc_type_list_raw(&pair_buf[0], 2)
 	d0 := ctx.st.types.get_unchecked(u32(ctx.m0))
+	d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
+	mm := d0.member_mask() | d1.member_mask()
 	mut tp_bits := ctx.st.known_tp_var_mask_from_data(ctx.m0, d0)
 	if tp_bits != 0 {
-		d1 := ctx.st.types.get_unchecked(u32(ctx.m1))
 		tp_bits &= ctx.st.known_tp_var_mask_from_data(ctx.m1, d1)
 	}
 	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
@@ -5728,6 +5868,7 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 		extra_u8: inline_u8
 		scalar0:  ls
 		scalar1:  ln
+		scalar2:  u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -5812,12 +5953,13 @@ fn (mut st TypeStore) get_intersection_type_raw_local(members []mem.TypeId, h u6
 		}
 	}
 	ls, ln := st.alloc_type_list(members)
+	mut mm := tf_none
 	mut tp_bits := u8(5)
 	for m in members {
 		md := st.types.get_unchecked(u32(m))
-		tp_bits &= st.known_tp_var_mask_from_data(m, md)
-		if tp_bits == 0 {
-			break
+		mm |= md.member_mask()
+		if tp_bits != 0 {
+			tp_bits &= st.known_tp_var_mask_from_data(m, md)
 		}
 	}
 	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
@@ -5827,12 +5969,21 @@ fn (mut st TypeStore) get_intersection_type_raw_local(members []mem.TypeId, h u6
 		extra_u8: inline_u8
 		scalar0:  ls
 		scalar1:  ln
+		scalar2:  u32(mm)
 	}))
 	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
 	}
 	st.intersection_set.set(h, tid)
 	return tid
+}
+
+@[inline]
+pub fn (st &TypeStore) member_mask(id mem.TypeId) TypeFlags {
+	if _unlikely_(id == mem.nil_type_id) {
+		return tf_none
+	}
+	return st.types.get(u32(id)).member_mask()
 }
 
 @[noinline]
