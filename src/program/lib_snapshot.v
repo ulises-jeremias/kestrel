@@ -563,6 +563,64 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					}
 				}
 			}
+			if !list_only && (lib_name.starts_with('lib.dom') || lib_name.starts_with('lib.webworker')
+				|| lib_name.starts_with('lib.es5')) {
+				mut kst := C.stat{}
+				if unsafe { C.fstat(fd, &kst) } == 0 && (kst.st_mode & os.s_ifmt) == os.s_ifreg
+					&& kst.st_size > 256 * 1024 {
+					ksz := int(kst.st_size)
+					mptr := unsafe { C.mmap(nil, uint(ksz), C.PROT_READ, C.MAP_PRIVATE, fd, 0) }
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+					}
+					if mptr == unsafe { voidptr(-1) } || isnil(mptr) {
+						return none
+					}
+					view := unsafe {
+						array{
+							data:         mptr
+							len:          ksz
+							cap:          ksz
+							element_size: 1
+							flags:        .nofree
+						}
+					}
+					view_bytes := *unsafe { &[]u8(&view) }
+					if !check_klib_v6_stat(view_bytes, target, st_size, st_msec, st_mnsec) {
+						unsafe {
+							C.munmap(mptr, uint(ksz))
+						}
+						return none
+					}
+					text := if skip_text && !want_hash {
+						''
+					} else {
+						read_file_exact_fast(file_name, st_size) or {
+							unsafe {
+								C.munmap(mptr, uint(ksz))
+							}
+							return none
+						}
+					}
+					sf, bf, chash_hdr, lcnt := instantiate_klib_v6_direct_ex_buf(view_bytes,
+						file_name, path, text, atoms, file_id, want_hash, skip_flows,
+						list_only, mut dyn_remap_buf) or {
+						unsafe {
+							C.munmap(mptr, uint(ksz))
+						}
+						return none
+					}
+					unsafe {
+						C.munmap(mptr, uint(ksz))
+					}
+					chash := if want_hash {
+						if chash_hdr != '' { chash_hdr } else { emit.compute_content_hash(text) }
+					} else {
+						''
+					}
+					return sf, bf, text, chash, lcnt
+				}
+			}
 			ensure_klib_scratch(mut scratch, 262144, 262144)
 			mut got := 0
 			for got < 262144 {
