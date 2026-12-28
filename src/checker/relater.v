@@ -306,6 +306,7 @@ mut:
 	in_signature         bool
 	skip_weak_and_excess bool
 	union_split_depth    u8
+	skip_shared_depth    int = -1
 	override_count       u8
 	override_src_0       mem.TypeId
 	override_atom_0      mem.AtomId
@@ -506,6 +507,7 @@ fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId
 	s.in_signature = false
 	s.skip_weak_and_excess = false
 	s.union_split_depth = 0
+	s.skip_shared_depth = -1
 	s.override_count = 0
 }
 
@@ -1369,8 +1371,10 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 	// Fast cacheable structured/conditional/indexed-access check (disjoint from all primitive/any/never/null flags)
 	if (sf & tf_cacheable_rel) != 0 && (tf & tf_cacheable_rel) != 0 {
 		if _likely_(state.override_count == 0) {
+			check_shared := state.depth != state.skip_shared_depth
+				&& can_share_relation(state.depth, sd, td)
 			cached := c.relations[int(state.kind)].get_with_shared(source_in, target_in,
-				can_share_relation(state.depth, sd, td))
+				check_shared)
 			if cached == .true_
 				|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.in_signature || state.depth >= 3)) {
 				return cached
@@ -2880,6 +2884,10 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 			return r_dm
 		}
 	}
+	prev_ssd := state.skip_shared_depth
+	if td.scalar1 > 4 {
+		state.skip_shared_depth = state.depth
+	}
 	for i in 0 .. td.scalar1 {
 		if i < 64 && (skip_mask & (u64(1) << u32(i))) != 0 {
 			continue
@@ -2900,6 +2908,7 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 		}
 		r := c.relate_types(source, m, mut state)
 		if r != .false_ {
+			state.skip_shared_depth = prev_ssd
 			if track_err {
 				state.error_code = saved_code
 				state.error_src_ty = saved_src
@@ -2912,6 +2921,7 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 			return r
 		}
 	}
+	state.skip_shared_depth = prev_ssd
 	if track_err {
 		state.error_code = saved_code
 		state.error_src_ty = saved_src

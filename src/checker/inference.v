@@ -36,6 +36,13 @@ struct InferMemoEntry {
 	tp_sig      u64
 }
 
+struct InferVisitedSlot {
+mut:
+	key u64
+	gen u32
+	tag u8
+}
+
 pub struct InferenceContext {
 pub mut:
 	inferences            []InferenceInfo
@@ -45,6 +52,12 @@ pub mut:
 	skip_identical        bool
 	visited_pos           mem.FlatMapU64[u8]
 	visited_neg           mem.FlatMapU64[u8]
+	visited_pos_open      []InferVisitedSlot
+	visited_neg_open      []InferVisitedSlot
+	visited_pos_open_gen  u32
+	visited_neg_open_gen  u32
+	visited_pos_open_cnt  u16
+	visited_neg_open_cnt  u16
 	visited_pos_few       u64
 	visited_neg_few       u64
 	visited_pos_keys      [6]u64
@@ -303,6 +316,8 @@ pub fn (mut ctx InferenceContext) free() {
 	ctx.has_tp_cache.free()
 	ctx.tp_seen.free()
 	unsafe {
+		ctx.visited_pos_open.free()
+		ctx.visited_neg_open.free()
 		ctx.unrelated_keys.free()
 		ctx.memo_entries.free()
 		ctx.memo_deltas.free()
@@ -366,10 +381,30 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.visited_neg_few = 0
 	ctx.visited_pos_small_len = 0
 	ctx.visited_neg_small_len = 0
-	if ctx.visited_pos.count() > 0 {
+	ctx.visited_pos_open_cnt = 0
+	ctx.visited_neg_open_cnt = 0
+	if ctx.visited_pos_open.len > 0 {
+		ctx.visited_pos_open_gen++
+		if ctx.visited_pos_open_gen == 0 {
+			ctx.visited_pos_open_gen = 1
+			unsafe {
+				vmemset(ctx.visited_pos_open.data, 0, ctx.visited_pos_open.len * int(sizeof(InferVisitedSlot)))
+			}
+		}
+	}
+	if ctx.visited_neg_open.len > 0 {
+		ctx.visited_neg_open_gen++
+		if ctx.visited_neg_open_gen == 0 {
+			ctx.visited_neg_open_gen = 1
+			unsafe {
+				vmemset(ctx.visited_neg_open.data, 0, ctx.visited_neg_open.len * int(sizeof(InferVisitedSlot)))
+			}
+		}
+	}
+	if _unlikely_(ctx.visited_pos.count() > 0) {
 		ctx.visited_pos.clear()
 	}
-	if ctx.visited_neg.count() > 0 {
+	if _unlikely_(ctx.visited_neg.count() > 0) {
 		ctx.visited_neg.clear()
 	}
 	ctx.memo_steps = 0
@@ -2493,36 +2528,20 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 }
 
 @[direct_array_access; noinline]
-fn (mut ctx InferenceContext) spill_visited_and_insert_slow(contravariant bool, vkey u64, write_tag u8, bit u64) bool {
-	if contravariant {
-		if ctx.visited_neg_small_len != 255 {
-			for i in 0 .. int(ctx.visited_neg_small_len) {
-				ctx.visited_neg.set(ctx.visited_neg_keys[i], ctx.visited_neg_tags[i])
+fn (mut ctx InferenceContext) flat_visited_spill_insert_slow(mut open []InferVisitedSlot, gen u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
+	if unsafe { *open_cnt } != u16(0xffff) {
+		for i in 0 .. open.len {
+			e := open[i]
+			if e.gen == gen {
+				flat.set(e.key, e.tag)
 			}
-			ctx.visited_neg_small_len = 255
 		}
-		if (ctx.visited_neg_few & bit) != 0 {
-			prev_v := ctx.visited_neg.get_or_default(vkey, 0)
-			if prev_v != 0 {
-				if _unlikely_(ctx.memo_recording) && prev_v != ctx.memo_cur_tag {
-					ctx.memo_ext_hit = true
-				}
-				return false
-			}
-		} else {
-			ctx.visited_neg_few |= bit
+		unsafe {
+			*open_cnt = u16(0xffff)
 		}
-		ctx.visited_neg.set(vkey, write_tag)
-		return true
 	}
-	if ctx.visited_pos_small_len != 255 {
-		for i in 0 .. int(ctx.visited_pos_small_len) {
-			ctx.visited_pos.set(ctx.visited_pos_keys[i], ctx.visited_pos_tags[i])
-		}
-		ctx.visited_pos_small_len = 255
-	}
-	if (ctx.visited_pos_few & bit) != 0 {
-		prev_v := ctx.visited_pos.get_or_default(vkey, 0)
+	if (unsafe { *bloom } & bit) != 0 {
+		prev_v := flat.get_or_default(vkey, 0)
 		if prev_v != 0 {
 			if _unlikely_(ctx.memo_recording) && prev_v != ctx.memo_cur_tag {
 				ctx.memo_ext_hit = true
@@ -2530,10 +2549,88 @@ fn (mut ctx InferenceContext) spill_visited_and_insert_slow(contravariant bool, 
 			return false
 		}
 	} else {
-		ctx.visited_pos_few |= bit
+		unsafe {
+			*bloom |= bit
+		}
 	}
-	ctx.visited_pos.set(vkey, write_tag)
+	flat.set(vkey, write_tag)
 	return true
+}
+
+@[direct_array_access; noinline]
+fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], small_keys &u64, small_tags &u8, mut small_len &u8, vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
+	if unsafe { *small_len } != 255 {
+		if open.len == 0 {
+			open = []InferVisitedSlot{len: 256}
+			unsafe {
+				*open_gen = 1
+			}
+		} else if unsafe { *open_gen } == 0 {
+			unsafe {
+				*open_gen = 1
+			}
+		}
+		gen := unsafe { *open_gen }
+		n_small := int(unsafe { *small_len })
+		for i in 0 .. n_small {
+			sk := unsafe { small_keys[i] }
+			st := unsafe { small_tags[i] }
+			mut idx := int(fast_mix64(sk) & 255)
+			for open[idx].gen == gen && open[idx].key != sk {
+				idx = (idx + 1) & 255
+			}
+			open[idx] = InferVisitedSlot{
+				key: sk
+				gen: gen
+				tag: st
+			}
+		}
+		unsafe {
+			*open_cnt = u16(n_small)
+			*small_len = 255
+		}
+	}
+	gen := unsafe { *open_gen }
+	if unsafe { *open_cnt } < 160 {
+		mut idx := int(fast_mix64(vkey) & 255)
+		for _ in 0 .. 24 {
+			e := unsafe { &open[idx] }
+			if e.gen != gen {
+				open[idx] = InferVisitedSlot{
+					key: vkey
+					gen: gen
+					tag: write_tag
+				}
+				unsafe {
+					*open_cnt = *open_cnt + 1
+				}
+				return true
+			}
+			if e.key == vkey {
+				if _unlikely_(ctx.memo_recording) && e.tag != ctx.memo_cur_tag {
+					ctx.memo_ext_hit = true
+				}
+				return false
+			}
+			idx = (idx + 1) & 255
+		}
+	}
+	return ctx.flat_visited_spill_insert_slow(mut open, gen, mut open_cnt, mut flat, vkey,
+		write_tag, bit, mut bloom)
+}
+
+@[direct_array_access; noinline]
+fn (mut ctx InferenceContext) spill_visited_and_insert_slow(contravariant bool, vkey u64, write_tag u8, bit u64) bool {
+	if contravariant {
+		return ctx.open_visited_insert_slow(mut ctx.visited_neg_open, mut &ctx.visited_neg_open_gen,
+			mut &ctx.visited_neg_open_cnt, mut &ctx.visited_neg, &ctx.visited_neg_keys[0],
+			&ctx.visited_neg_tags[0], mut &ctx.visited_neg_small_len, vkey, write_tag,
+			bit, mut &ctx.visited_neg_few)
+	}
+	return ctx.open_visited_insert_slow(mut ctx.visited_pos_open, mut &ctx.visited_pos_open_gen,
+		mut &ctx.visited_pos_open_cnt, mut &ctx.visited_pos, &ctx.visited_pos_keys[0],
+		&ctx.visited_pos_tags[0], mut &ctx.visited_pos_small_len, vkey, write_tag, bit,
+		mut &ctx.visited_pos_few)
 }
 
 @[direct_array_access; noinline]
@@ -3711,13 +3808,23 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 		}
 	}
 	mut s_ctx, s_pooled := c.acquire_inference_context_ptr(s_tp)
-	for i in 0 .. np {
+	t_has_rest := eff_tsig.params_len > 0
+		&& c.store.sig_param_at(eff_tsig.params_start + eff_tsig.params_len - 1).is_rest
+	mapped_tsig_id := if partial_mapper != nil_mapper_id {
+		c.instantiate_sig_inf_noinline(eff_tsig_id, partial_mapper)
+	} else {
+		eff_tsig_id
+	}
+	eff_np := if t_has_rest { ssig.params_len } else { np }
+	for i in 0 .. eff_np {
 		sp0_ty := c.get_sig_param_type_raw(s_call0, i)
-		tp0_ty := c.get_sig_param_type_raw(eff_tsig_id, i)
-		eff_tp0 := if partial_mapper != nil_mapper_id {
-			c.instantiate_type(tp0_ty, partial_mapper)
+		eff_tp0 := if t_has_rest {
+			c.get_sig_param_type_at(mapped_tsig_id, i, true)
 		} else {
-			tp0_ty
+			c.get_sig_param_type_raw(mapped_tsig_id, i)
+		}
+		if eff_tp0 == mem.nil_type_id {
+			break
 		}
 		c.infer_types(mut s_ctx, eff_tp0, sp0_ty, false, depth + 1)
 	}
@@ -7079,10 +7186,22 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 		}
 		tps := c.store.type_list_slice(asig.type_params_start, asig.type_params_len)
 		mut ictx, ictx_pooled := c.acquire_inference_context_ptr(tps)
-		min_p := if asig.params_len < csig.params_len { asig.params_len } else { csig.params_len }
+		csig_has_rest := (csig.flags & sig_has_rest_parameter) != 0
+			|| c.store.sig_param_at(csig.params_start + csig.params_len - 1).is_rest
+		min_p := if csig_has_rest {
+			asig.params_len
+		} else if asig.params_len < csig.params_len {
+			asig.params_len
+		} else {
+			csig.params_len
+		}
 		for pi in 0 .. min_p {
 			gp_ty := c.get_sig_param_type_raw(asig_id, pi)
-			cp_ty := c.get_sig_param_type_raw(ctx_sigs[0], pi)
+			cp_ty := if csig_has_rest {
+				c.get_sig_param_type_at(ctx_sigs[0], pi, true)
+			} else {
+				c.get_sig_param_type_raw(ctx_sigs[0], pi)
+			}
 			if cp_ty != mem.nil_type_id && (c.store.flags(cp_ty) & (tf_unknown | tf_any)) == 0 {
 				c.infer_types(mut ictx, cp_ty, gp_ty, false, 0)
 			}
