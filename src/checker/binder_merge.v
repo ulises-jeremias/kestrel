@@ -1044,7 +1044,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 				8
 			} else if env.local_to_global_cap >= 250_000 && n_files >= 128 {
 				6
-			} else if env.local_to_global_cap >= 80_000 && n_files >= 128 {
+			} else if env.local_to_global_cap >= 40_000 && n_files >= 256 {
 				4
 			} else {
 				2
@@ -1069,7 +1069,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 			init_edge_grant := if env.local_to_global_cap >= 250_000 {
 				4096
 			} else {
-				1024
+				2048
 			}
 			edge_pre_start := env.child_edges.reserve_range(n_workers * init_edge_grant)
 			edge_pre_dir := unsafe { &voidptr(voidptr(mem.atomic_load_acq_u64(&env.child_edges.pages_dir_addr))) }

@@ -391,9 +391,10 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				state.prop_len, state.prop_atoms[0], a1_k)
 		}
 	}
+	dseq0 := c.def_cycle_seq
 	state.entry_flow = eff_flow
 	state.can_memo = can_state_cache && c.flow_depth == 0 && !c.suppress_errors
-		&& c.infer_depth == 0 && c.instantiation_depth == 0 && c.def_cycle_seq == 0
+		&& c.infer_depth == 0 && c.instantiation_depth == 0
 		&& c.resolving_members.count() == 0 && c.active_flow_assigns.count() == 0
 		&& c.active_flow_calls.count() == 0
 	if c.flow_visited_pool[state.visited_idx].count() > 0 {
@@ -405,7 +406,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	c.flow_depth--
 	c.active_flow_refs.delete(rkey)
 	eff_res := if res == mem.nil_type_id { declared_type } else { res }
-	if can_state_cache && c.flow_state_entries.len < 4096 {
+	if can_state_cache && c.def_cycle_seq == dseq0 && c.flow_state_entries.len < 4096 {
 		c.store_flow_state_entry(eff_flow, fs_hash, target_sym, declared_type, state.initial_type,
 			state.prop_len, state.prop_atoms[0], a1_k, eff_res)
 		if flow_container == mem.nil_node_id && eff_flow != flow
@@ -1944,10 +1945,11 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 				return memo_hit
 			}
 		}
+		sub_dseq0 := c.def_cycle_seq
 		state.depth++
 		res_lin := c.get_type_at_flow_node_worker(flow_id, mut state)
 		state.depth--
-		if can_sub_memo && c.flow_state_entries.len < 4096 {
+		if can_sub_memo && c.def_cycle_seq == sub_dseq0 && c.flow_state_entries.len < 4096 {
 			c.save_flow_state_memo(flow_id, sub_hash, &state, res_lin)
 		}
 		return res_lin
@@ -1991,6 +1993,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	if !state.dag_set(flow_id, c.store.never_type) {
 		c.dag_overflow_set(state.visited_idx, flow_id, c.store.never_type)
 	}
+	lbl_dseq0 := c.def_cycle_seq
 	state.active_labels++
 	state.depth++
 	res := c.get_type_at_flow_node_worker(flow_id, mut state)
@@ -1999,7 +2002,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	if !state.dag_set(flow_id, res) {
 		c.dag_overflow_set(state.visited_idx, flow_id, res)
 	}
-	if can_lbl_memo && c.flow_state_entries.len < 4096 {
+	if can_lbl_memo && c.def_cycle_seq == lbl_dseq0 && c.flow_state_entries.len < 4096 {
 		c.save_flow_state_memo(flow_id, lbl_hash, &state, res)
 	}
 	if hops > 2 && flow_id_in != flow_id
@@ -5717,8 +5720,8 @@ fn (mut c Checker) flow_extract_all_discriminants_into(ty mem.TypeId, depth int,
 	if (f & tf_intersection) != 0 {
 		td := c.store.get(ty)
 		tl_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
-		can_mem_cache := depth == 0 && c.def_cycle_seq == 0
-			&& c.resolving_declared_symbols.len == 0 && c.resolving_members.len == 0
+		can_mem_cache := depth == 0 && c.resolving_declared_symbols.len == 0
+			&& c.resolving_members.len == 0
 		mut any_found := false
 		for i in 0 .. td.scalar1 {
 			m := if !isnil(tl_ptr) {
@@ -5936,8 +5939,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant(a mem.TypeId, b mem.Typ
 		return false
 	}
 	can_cache := u32(a) < u32(0x7FFF_FFFF) && u32(b) < u32(0x7FFF_FFFF)
-		&& c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
-		&& c.resolving_members.len == 0
+		&& c.resolving_declared_symbols.len == 0 && c.resolving_members.len == 0
 	mut pkey := u64(0)
 	if can_cache {
 		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
@@ -5969,8 +5971,9 @@ fn (mut c Checker) flow_extract_discriminants_cached(ty mem.TypeId, can_cache bo
 			return true
 		}
 	}
+	dseq0 := c.def_cycle_seq
 	any_found := c.flow_extract_all_discriminants_into(ty, 0, ua_ptr)
-	if can_cache {
+	if can_cache && c.def_cycle_seq == dseq0 {
 		if isnil(c.disc_type_cache) {
 			c.disc_type_cache = mem.alloc_noscan_array[DiscTypeCacheEntry](4096)
 		}
@@ -5992,10 +5995,11 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant_slow(a mem.TypeId, b me
 	if !c.flow_disc_atoms_init {
 		c.flow_discriminant_atom(0)
 	}
+	dseq0 := c.def_cycle_seq
 	mut ua_arr := [6]mem.TypeId{}
 	any_a := c.flow_extract_discriminants_cached(a, can_cache, unsafe { &ua_arr[0] })
 	if !any_a {
-		if can_cache {
+		if can_cache && c.def_cycle_seq == dseq0 {
 			c.disjoint_l1_put(pkey, false)
 		}
 		return false
@@ -6020,7 +6024,7 @@ fn (mut c Checker) flow_objects_disjoint_by_discriminant_slow(a mem.TypeId, b me
 			}
 		}
 	}
-	if can_cache {
+	if can_cache && c.def_cycle_seq == dseq0 {
 		c.disjoint_l1_put(pkey, disjoint)
 	}
 	return disjoint
@@ -6047,8 +6051,8 @@ fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeI
 		return false
 	}
 	can_cache := depth <= 1 && has_inter && u32(a) < u32(0x7FFF_FFFF)
-		&& u32(b) < u32(0x7FFF_FFFF) && c.def_cycle_seq == 0
-		&& c.resolving_declared_symbols.len == 0 && c.resolving_members.len == 0
+		&& u32(b) < u32(0x7FFF_FFFF) && c.resolving_declared_symbols.len == 0
+		&& c.resolving_members.len == 0
 	mut pkey := u64(0)
 	if can_cache {
 		lo := if u32(a) < u32(b) { u32(a) } else { u32(b) }
@@ -6059,6 +6063,7 @@ fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeI
 			return cached == 2
 		}
 	}
+	dseq0 := c.def_cycle_seq
 	mut res := false
 	if (af & tf_intersection) != 0 {
 		td := c.store.get(a)
@@ -6093,7 +6098,7 @@ fn (mut c Checker) flow_types_definitely_disjoint_flat(a mem.TypeId, b mem.TypeI
 	if !res && (af & tf_object) != 0 && (bf & tf_object) != 0 {
 		res = c.flow_objects_disjoint_by_discriminant(a, b)
 	}
-	if can_cache {
+	if can_cache && c.def_cycle_seq == dseq0 {
 		c.disjoint_l1_put(pkey, res)
 	}
 	return res
@@ -6107,8 +6112,7 @@ fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bo
 	bf := c.store.flags(b)
 	if (af & tf_union) == 0 && (bf & tf_union) != 0 {
 		can_cache := u32(a) < u32(0x7FFF_FFFF) && u32(b) < u32(0x7FFF_FFFF)
-			&& c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
-			&& c.resolving_members.len == 0
+			&& c.resolving_declared_symbols.len == 0 && c.resolving_members.len == 0
 		mut pkey := u64(0)
 		if can_cache {
 			pkey = (u64(1) << 62) | (u64(u32(a)) << 31) | u64(u32(b))
@@ -6117,6 +6121,7 @@ fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bo
 				return cached == 2
 			}
 		}
+		dseq0 := c.def_cycle_seq
 		bd := c.store.get(b)
 		mut res := false
 		if bd.scalar1 > 0 && bd.scalar1 <= 24 {
@@ -6134,7 +6139,7 @@ fn (mut c Checker) flow_types_definitely_disjoint(a mem.TypeId, b mem.TypeId) bo
 				}
 			}
 		}
-		if can_cache {
+		if can_cache && c.def_cycle_seq == dseq0 {
 			c.disjoint_l1_put(pkey, res)
 		}
 		return res
@@ -6179,7 +6184,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 			}
 		}
 	}
-	can_cache := depth <= 2 && c.def_cycle_seq == 0 && c.resolving_declared_symbols.len == 0
+	can_cache := depth <= 2 && c.resolving_declared_symbols.len == 0
 		&& c.resolving_members.len == 0 && u32(ty) < u32(0x3FFF_FFFF)
 		&& u32(target) < u32(0x7FFF_FFFF)
 	cache_key := if can_cache {
@@ -6192,6 +6197,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 			return cached
 		}
 	}
+	dseq0 := c.def_cycle_seq
 	mut res := ty
 	if (tf0 & tf_intersection) != 0 {
 		td := c.store.get(ty)
@@ -6269,7 +6275,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 				res = ty
 			}
 		}
-		if can_cache {
+		if can_cache && c.def_cycle_seq == dseq0 {
 			c.flow_assign_cache.set(cache_key, res)
 		}
 		return res
@@ -6289,7 +6295,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 		} else {
 			res = if assume_true { c.flow_inter_pair(ty, target) } else { ty }
 		}
-		if can_cache {
+		if can_cache && c.def_cycle_seq == dseq0 {
 			c.flow_assign_cache.set(cache_key, res)
 		}
 		return res
@@ -6417,7 +6423,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 			res = c.finish_flow_union(unsafe { &stack_k[0] }, kn, mut heap_k,
 				td.scalar1 > 16)
 		}
-		if can_cache {
+		if can_cache && c.def_cycle_seq == dseq0 {
 			c.flow_assign_cache.set(cache_key, res)
 		}
 		return res
@@ -6441,7 +6447,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 			res = ty
 		}
 	}
-	if can_cache {
+	if can_cache && c.def_cycle_seq == dseq0 {
 		c.flow_assign_cache.set(cache_key, res)
 	}
 	return res
