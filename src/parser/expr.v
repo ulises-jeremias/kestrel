@@ -101,6 +101,7 @@ fn (mut p Parser) parse_binary_expression_or_higher(min_prec int) mem.NodeId {
 	return p.parse_binary_expression_rest(pos, left, min_prec)
 }
 
+@[noinline]
 fn (mut p Parser) parse_binary_expression_rest(pos i32, left_init mem.NodeId, min_prec int) mem.NodeId {
 	mut left := left_init
 	for {
