@@ -1,5 +1,15 @@
 module mem
 
+pub const thp_page_bytes = u64(2 * 1024 * 1024)
+
+$if (linux || macos) && !freestanding && !syscalls {
+	#include <sys/mman.h>
+
+	fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
+	fn C.munmap(addr voidptr, len uint) int
+	fn C.madvise(addr voidptr, len uint, advice int) int
+}
+
 // ============================================================================
 // Unmanaged C-Heap Noscan Allocators (zero Boehm GC scanning & zero lock)
 // ============================================================================
@@ -1156,4 +1166,232 @@ pub fn (mut p NodeSlabPool) free() {
 		}
 	}
 	p.count = 0
+}
+
+// ============================================================================
+// 2 MiB-Aligned Virtual Reservations & THP Helpers
+// ============================================================================
+
+// mmap_reserve_aligned2m reserves `reserve_bytes` (rounded up to 2 MiB) of
+// PROT_NONE virtual address space guaranteed to start on a 2 MiB boundary,
+// trimming any unaligned head/tail guard pages immediately.
+pub fn mmap_reserve_aligned2m(reserve_bytes_in u64) (voidptr, u64) {
+	if reserve_bytes_in == 0 {
+		return unsafe { nil }, u64(0)
+	}
+	reserve_bytes := ((reserve_bytes_in + thp_page_bytes - 1) / thp_page_bytes) * thp_page_bytes
+	$if (linux || macos) && !freestanding && !syscalls {
+		mmap_flags := $if linux {
+			C.MAP_PRIVATE | C.MAP_ANONYMOUS | C.MAP_NORESERVE
+		} $else {
+			C.MAP_PRIVATE | C.MAP_ANONYMOUS
+		}
+		raw_len := reserve_bytes + thp_page_bytes
+		raw := unsafe { C.mmap(nil, uint(raw_len), C.PROT_NONE, mmap_flags, -1, 0) }
+		if isnil(raw) || raw == voidptr(C.MAP_FAILED) {
+			return unsafe { nil }, u64(0)
+		}
+		raw_addr := u64(raw)
+		aligned_addr := (raw_addr + thp_page_bytes - 1) & ~(thp_page_bytes - 1)
+		prefix := aligned_addr - raw_addr
+		suffix := thp_page_bytes - prefix
+		if prefix > 0 {
+			unsafe {
+				_ = C.munmap(raw, uint(prefix))
+			}
+		}
+		if suffix > 0 {
+			unsafe {
+				_ = C.munmap(voidptr(aligned_addr + reserve_bytes), uint(suffix))
+			}
+		}
+		return voidptr(aligned_addr), reserve_bytes
+	} $else {
+		return unsafe { nil }, u64(0)
+	}
+}
+
+// madvise_hugepage_aligned2m issues MADV_HUGEPAGE strictly on the largest
+// 2 MiB-aligned subrange inside `[addr, addr + len)` when at least 2 MiB wide.
+// Sub-2 MiB ranges are ignored so small commits never trigger kernel compaction stalls.
+pub fn madvise_hugepage_aligned2m(addr voidptr, len u64) bool {
+	if isnil(addr) || len < thp_page_bytes {
+		return false
+	}
+	$if linux && !freestanding && !syscalls {
+		a := u64(addr)
+		start := (a + thp_page_bytes - 1) & ~(thp_page_bytes - 1)
+		end := (a + len) & ~(thp_page_bytes - 1)
+		if end <= start || (end - start) < thp_page_bytes {
+			return false
+		}
+		return unsafe { C.madvise(voidptr(start), uint(end - start), C.MADV_HUGEPAGE) == 0 }
+	} $else {
+		return false
+	}
+}
+
+// ============================================================================
+// ScratchArena: Fast Non-GC Linked-Chunk Bump Arena With O(chunks) Reset
+// ============================================================================
+
+struct ScratchChunk {
+mut:
+	next &ScratchChunk = unsafe { nil }
+	cap  u64
+	used u64
+}
+
+const scratch_chunk_hdr_bytes = u64((sizeof(ScratchChunk) + 15) & ~u64(15))
+
+pub struct ScratchArena {
+mut:
+	head        &ScratchChunk = unsafe { nil }
+	cur         &ScratchChunk = unsafe { nil }
+	chunk_bytes u64
+	total_used  u64
+}
+
+pub fn new_scratch_arena(initial_bytes u64) ScratchArena {
+	chunk_bytes := if initial_bytes < 4096 { u64(4096) } else { initial_bytes }
+	mut a := ScratchArena{
+		chunk_bytes: chunk_bytes
+	}
+	if initial_bytes > 0 {
+		ch := alloc_scratch_chunk(chunk_bytes)
+		a.head = ch
+		a.cur = ch
+	}
+	return a
+}
+
+fn alloc_scratch_chunk(payload_cap u64) &ScratchChunk {
+	eff_cap := if payload_cap < 4096 { u64(4096) } else { payload_cap }
+	total := scratch_chunk_hdr_bytes + eff_cap
+	raw := alloc_noscan_raw(uint(total))
+	mut ch := unsafe { &ScratchChunk(raw) }
+	ch.next = unsafe { nil }
+	ch.cap = eff_cap
+	ch.used = 0
+	return ch
+}
+
+@[inline]
+fn scratch_chunk_data(ch &ScratchChunk) &u8 {
+	return unsafe { &u8(ch) + int(scratch_chunk_hdr_bytes) }
+}
+
+@[noinline]
+fn (mut a ScratchArena) alloc_raw_slow(bytes u64, eff_align u64) voidptr {
+	mask := eff_align - 1
+	// Advance across pre-retained chunks after reset() before allocating a new chunk.
+	mut ch := a.cur
+	for !isnil(ch) && !isnil(ch.next) {
+		ch = ch.next
+		aligned := (ch.used + mask) & ~mask
+		if aligned + bytes <= ch.cap {
+			a.cur = ch
+			ch.used = aligned + bytes
+			a.total_used += bytes
+			return unsafe { voidptr(scratch_chunk_data(ch) + int(aligned)) }
+		}
+	}
+	mut next_cap := if a.chunk_bytes > 0 { a.chunk_bytes } else { u64(4096) }
+	if !isnil(a.cur) && a.cur.cap * 2 > next_cap {
+		next_cap = a.cur.cap * 2
+		if next_cap > u64(4 * 1024 * 1024) {
+			next_cap = u64(4 * 1024 * 1024)
+		}
+	}
+	need := bytes + eff_align
+	if need > next_cap {
+		next_cap = need
+	}
+	mut new_ch := alloc_scratch_chunk(next_cap)
+	if isnil(a.head) {
+		a.head = new_ch
+		a.cur = new_ch
+	} else {
+		mut tail := if !isnil(ch) { ch } else { a.cur }
+		for !isnil(tail.next) {
+			tail = tail.next
+		}
+		tail.next = new_ch
+		a.cur = new_ch
+	}
+	new_ch.used = bytes
+	a.total_used += bytes
+	return voidptr(scratch_chunk_data(new_ch))
+}
+
+@[inline]
+pub fn (mut a ScratchArena) alloc_raw(bytes u64, align u64) voidptr {
+	eff_bytes := if bytes == 0 { u64(1) } else { bytes }
+	mut eff_align := if align == 0 { u64(8) } else { align }
+	if (eff_align & (eff_align - 1)) != 0 {
+		eff_align = 8
+	}
+	if eff_align > 16 {
+		eff_align = 16
+	}
+	mut ch := a.cur
+	if _likely_(!isnil(ch)) {
+		mask := eff_align - 1
+		aligned := (ch.used + mask) & ~mask
+		if _likely_(aligned + eff_bytes <= ch.cap) {
+			ch.used = aligned + eff_bytes
+			a.total_used += eff_bytes
+			return unsafe { voidptr(scratch_chunk_data(ch) + int(aligned)) }
+		}
+	}
+	return a.alloc_raw_slow(eff_bytes, eff_align)
+}
+
+@[inline]
+pub fn (mut a ScratchArena) alloc_zeroed(bytes u64, align u64) voidptr {
+	ptr := a.alloc_raw(bytes, align)
+	if bytes > 0 {
+		unsafe {
+			C.memset(ptr, 0, uint(bytes))
+		}
+	}
+	return ptr
+}
+
+pub fn (mut a ScratchArena) reset() {
+	mut ch := a.head
+	for !isnil(ch) {
+		ch.used = 0
+		ch = ch.next
+	}
+	a.cur = a.head
+	a.total_used = 0
+}
+
+@[noalloc]
+pub fn (a &ScratchArena) used_bytes() u64 {
+	return a.total_used
+}
+
+@[noalloc]
+pub fn (a &ScratchArena) capacity_bytes() u64 {
+	mut total := u64(0)
+	mut ch := a.head
+	for !isnil(ch) {
+		total += ch.cap
+		ch = ch.next
+	}
+	return total
+}
+
+pub fn (mut a ScratchArena) free() {
+	mut ch := a.head
+	for !isnil(ch) {
+		nxt := ch.next
+		free_noscan(voidptr(ch))
+		ch = nxt
+	}
+	a.head = unsafe { nil }
+	a.cur = unsafe { nil }
+	a.total_used = 0
 }
