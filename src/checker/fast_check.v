@@ -811,18 +811,20 @@ pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
 
 pub struct ActivePartJob {
 pub mut:
-	mu             sync.Mutex
-	file_idx       int = -1
-	start_pos      i32
-	end_pos        i32
-	helped         bool
-	stmts          []mem.NodeId
-	total_stmts    int
-	next_stmt      u64
-	active_helpers int
-	closing        bool
-	helper_diags   []diag.Diagnostic
-	helper_recheck bool
+	mu                    sync.Mutex
+	has_work              u64
+	file_idx              int = -1
+	start_pos             i32
+	end_pos               i32
+	helped                bool
+	stmts                 []mem.NodeId
+	total_stmts           int
+	next_stmt             u64
+	active_helpers        int
+	active_helpers_atomic u64
+	closing               bool
+	helper_diags          []diag.Diagnostic
+	helper_recheck        bool
 }
 
 pub struct StolenStmtJob {
@@ -984,7 +986,7 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	s.closing = true
 	for s.active_helpers > 0 {
 		s.mu.unlock()
-		time.sleep(20 * time.microsecond)
+		time.sleep(10 * time.microsecond)
 		s.mu.lock()
 	}
 	s.file_idx = -1
@@ -1091,7 +1093,7 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	s.closing = true
 	for s.active_helpers > 0 {
 		s.mu.unlock()
-		time.sleep(20 * time.microsecond)
+		time.sleep(10 * time.microsecond)
 		s.mu.lock()
 	}
 	s.file_idx = -1
@@ -1196,10 +1198,12 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 	s.total_stmts = stmts.len
 	stdatomic.store_u64(&s.next_stmt, 0)
 	s.active_helpers = 0
+	stdatomic.store_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
 	s.helper_recheck = false
+	stdatomic.store_u64(&s.has_work, u64(stmts.len))
 	stdatomic.add_u64(&t.active_stmt_jobs, 1)
 	s.mu.unlock()
 	return s
@@ -1212,11 +1216,25 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	}
 	mut s := t.slots[worker_id]
 	stdatomic.sub_u64(&t.active_stmt_jobs, 1)
+	stdatomic.store_u64(&s.has_work, 0)
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 && !s.helped {
+		s.mu.lock()
+		if s.active_helpers == 0 {
+			s.closing = true
+			s.file_idx = -1
+			s.stmts = []mem.NodeId{}
+			s.total_stmts = 0
+			s.helper_recheck = false
+			s.mu.unlock()
+			return empty_checker_diags, false
+		}
+		s.mu.unlock()
+	}
 	s.mu.lock()
 	s.closing = true
-	for s.active_helpers > 0 {
+	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
 		s.mu.unlock()
-		time.sleep(20 * time.microsecond)
+		time.sleep(10 * time.microsecond)
 		s.mu.lock()
 	}
 	mut extra := []diag.Diagnostic{}
@@ -1241,17 +1259,17 @@ pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
 	mut best_idx := -1
 	mut best_rem := 1
 	for i in 0 .. t.slots.len {
-		mut s := t.slots[i]
-		s.mu.lock()
-		if s.file_idx >= 0 && !s.closing && s.total_stmts > 0 {
-			cur := int(stdatomic.load_u64(&s.next_stmt))
-			rem := s.total_stmts - cur
-			if rem > best_rem {
-				best_rem = rem
-				best_idx = i
-			}
+		s := t.slots[i]
+		hw := int(stdatomic.load_u64(&s.has_work))
+		if hw <= 1 {
+			continue
 		}
-		s.mu.unlock()
+		cur := int(stdatomic.load_u64(&s.next_stmt))
+		rem := hw - cur
+		if rem > best_rem {
+			best_rem = rem
+			best_idx = i
+		}
 	}
 	if best_idx < 0 {
 		return none
@@ -1264,6 +1282,7 @@ pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
 			fidx := best.file_idx
 			stmts := best.stmts
 			best.active_helpers++
+			stdatomic.add_u64(&best.active_helpers_atomic, 1)
 			best.helped = true
 			if !isnil(t.in_flight) {
 				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
@@ -1292,6 +1311,7 @@ pub fn (mut t FilePartTracker) finish_stolen_stmts(mut slot ActivePartJob, diags
 		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	slot.active_helpers--
+	stdatomic.sub_u64(&slot.active_helpers_atomic, 1)
 	slot.mu.unlock()
 }
 
@@ -1603,8 +1623,10 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
 	recheck_count := u64(recheck_indices.len)
 	elapsed_shared := u64(time.ticks() - t0)
-	shared_state.store.reclaim_retired()
-	shared_state.sym_cache.reclaim_retired()
+	if !pool_opts.skip_teardown || trace_mem {
+		shared_state.store.reclaim_retired()
+		shared_state.sym_cache.reclaim_retired()
+	}
 	if trace_mem {
 		emit_fast_check_mem_trace(env, shared_state.store, shared_state.rels, shared_state.sym_cache,
 			shared_state, eff_workers, rss_pre)
@@ -1618,7 +1640,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 
 	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
 		rechecked = run_fast_recheck_pass(env, cancel, recheck_indices, mut shared_state,
-			has_release)
+			has_release, eff_workers)
 	}
 	if has_flow_release {
 		release_all_eligible_flows(env, n, has_leaf_release, pool_opts.leaf_release_allowed)
@@ -1667,33 +1689,109 @@ fn release_all_eligible_flows(env &ProgramEnv, n int, has_leaf_release bool, lea
 	}
 }
 
-@[noinline]
-fn run_fast_recheck_pass(env &ProgramEnv, cancel &mem.CancelToken, recheck_indices []int, mut shared_state FastWorkerShared, has_release bool) u64 {
+struct RecheckShared {
+	env           &ProgramEnv
+	cancel        &mem.CancelToken
+	indices       []int
+	has_release   bool
+	skip_teardown bool
+mut:
+	next_idx u64
+	shared_s &FastWorkerShared
+}
+
+fn run_fast_recheck_worker(rs &RecheckShared) u64 {
+	mut mrs := unsafe { rs }
 	mut rechecked := u64(0)
 	mut iso_rels := [5]RelationCache{}
-	mut iso := new_checker(env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
-		true, 0, cancel)
-	for fidx in recheck_indices {
-		if !isnil(cancel) && cancel.is_cancelled() {
+	mut iso := new_checker(mrs.env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
+		true, 0, mrs.cancel)
+	for {
+		if !isnil(mrs.cancel) && mrs.cancel.is_cancelled() {
 			break
 		}
-		shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
-		if has_release {
-			shared_state.release_file_resources(fidx)
+		idx := int(stdatomic.add_u64(&mrs.next_idx, 1) - 1)
+		if idx >= mrs.indices.len {
+			break
+		}
+		fidx := mrs.indices[idx]
+		mrs.shared_s.outcomes[fidx].diags = iso.check_source_file(fidx)
+		if mrs.has_release {
+			mrs.shared_s.release_file_resources(fidx)
 		}
 		rechecked++
 	}
-	iso_st := iso.store
-	iso.free()
-	$if !gcboehm ? {
-		unsafe {
-			if !isnil(iso_st) {
-				free(iso_st)
+	if !mrs.skip_teardown {
+		iso_st := iso.store
+		iso.free()
+		$if !gcboehm ? {
+			unsafe {
+				if !isnil(iso_st) {
+					free(iso_st)
+				}
+				free(iso)
 			}
-			free(iso)
 		}
 	}
 	return rechecked
+}
+
+@[noinline]
+fn run_fast_recheck_pass(env &ProgramEnv, cancel &mem.CancelToken, recheck_indices []int, mut shared_state FastWorkerShared, has_release bool, eff_workers int) u64 {
+	if eff_workers <= 1 || recheck_indices.len <= 1 {
+		mut rechecked := u64(0)
+		mut iso_rels := [5]RelationCache{}
+		mut iso := new_checker(env, unsafe { nil }, iso_rels, unsafe { nil }, .single_threaded,
+			true, 0, cancel)
+		for fidx in recheck_indices {
+			if !isnil(cancel) && cancel.is_cancelled() {
+				break
+			}
+			shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
+			if has_release {
+				shared_state.release_file_resources(fidx)
+			}
+			rechecked++
+		}
+		if !shared_state.skip_teardown {
+			iso_st := iso.store
+			iso.free()
+			$if !gcboehm ? {
+				unsafe {
+					if !isnil(iso_st) {
+						free(iso_st)
+					}
+					free(iso)
+				}
+			}
+		}
+		return rechecked
+	}
+	n_w := if recheck_indices.len < eff_workers { recheck_indices.len } else { eff_workers }
+	mut rs := &RecheckShared{
+		env:           unsafe { env }
+		cancel:        unsafe { cancel }
+		indices:       recheck_indices
+		has_release:   has_release
+		skip_teardown: shared_state.skip_teardown
+		shared_s:      unsafe { &shared_state }
+	}
+	mut threads := []thread u64{cap: n_w - 1}
+	for _ in 1 .. n_w {
+		threads << spawn run_fast_recheck_worker(rs)
+	}
+	mut total := run_fast_recheck_worker(rs)
+	for th in threads {
+		total += th.wait()
+	}
+	if !shared_state.skip_teardown {
+		$if !gcboehm ? {
+			unsafe {
+				free(rs)
+			}
+		}
+	}
+	return total
 }
 
 @[noinline]

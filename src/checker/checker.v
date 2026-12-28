@@ -1205,21 +1205,21 @@ pub fn (mut c Checker) res_sym_l1_put(key u64, val u32) {
 fn (mut c Checker) reset_per_file_caches() {
 	c.ts2589_nil_count = 0
 	if c.flow_ref_cache.count() > 0 {
-		big_fr := c.flow_ref_cache.count() > 16384
+		big_fr := c.flow_ref_cache.count() > 65536
 		c.flow_ref_cache.clear()
 		if big_fr {
 			c.flow_ref_cache.shrink_to_fit()
 		}
 	}
 	if c.flow_assign_cache.count() > 0 {
-		big_fa := c.flow_assign_cache.count() > 8192
+		big_fa := c.flow_assign_cache.count() > 32768
 		c.flow_assign_cache.clear()
 		if big_fa {
 			c.flow_assign_cache.shrink_to_fit()
 		}
 	}
 	if c.flow_state_map.count() > 0 {
-		big_fs := c.flow_state_map.count() > 4096
+		big_fs := c.flow_state_map.count() > 32768
 		c.flow_state_map.clear()
 		if big_fs {
 			c.flow_state_map.shrink_to_fit()
@@ -1229,7 +1229,7 @@ fn (mut c Checker) reset_per_file_caches() {
 		c.flow_state_entries.clear()
 	}
 	if c.resolved_call_sigs.count() > 0 {
-		big_rc := c.resolved_call_sigs.count() > 8192
+		big_rc := c.resolved_call_sigs.count() > 32768
 		c.resolved_call_sigs.clear()
 		if big_rc {
 			c.resolved_call_sigs.shrink_to_fit()
@@ -1239,21 +1239,17 @@ fn (mut c Checker) reset_per_file_caches() {
 		c.active_call_exprs.clear()
 	}
 	for k in c.inf_ctx_used .. c.inf_ctx_pool.len {
-		if c.inf_ctx_pool[k].has_tp_cache.count() > 2048 {
+		if c.inf_ctx_pool[k].has_tp_cache.count() > 8192 {
 			c.inf_ctx_pool[k].has_tp_cache.clear()
-			c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
 		}
-		if c.inf_ctx_pool[k].visited_pos.count() > 2048 {
+		if c.inf_ctx_pool[k].visited_pos.count() > 8192 {
 			c.inf_ctx_pool[k].visited_pos.clear()
-			c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
 		}
-		if c.inf_ctx_pool[k].visited_neg.count() > 2048 {
+		if c.inf_ctx_pool[k].visited_neg.count() > 8192 {
 			c.inf_ctx_pool[k].visited_neg.clear()
-			c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
 		}
-		if c.inf_ctx_pool[k].tp_seen.count() > 256 {
+		if c.inf_ctx_pool[k].tp_seen.count() > 1024 {
 			c.inf_ctx_pool[k].tp_seen.clear()
-			c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
 		}
 	}
 	shared_mode := c.store.shared
@@ -1299,38 +1295,30 @@ fn (mut c Checker) reset_per_file_caches() {
 	if shared_mode {
 		if c.has_tp_cache.count() > 65536 {
 			c.has_tp_cache.clear()
-			c.has_tp_cache.shrink_to_fit()
 		}
 		if c.outer_tp_cache.count() > 65536 {
 			c.outer_tp_cache.clear()
-			c.outer_tp_cache.shrink_to_fit()
 		}
 		if c.object_has_tp_cache.count() > 65536 {
 			c.object_has_tp_cache.clear()
-			c.object_has_tp_cache.shrink_to_fit()
 		}
 		if c.object_free_tp_cache.count() > 65536 {
 			c.object_free_tp_cache.clear()
-			c.object_free_tp_cache.shrink_to_fit()
 		}
 		if c.index_type_l1.count() > 16384 {
 			c.index_type_l1.clear()
-			c.index_type_l1.shrink_to_fit()
 		}
 		if c.indexed_access_l1.count() > 16384 {
 			c.indexed_access_l1.clear()
-			c.indexed_access_l1.shrink_to_fit()
 		}
 		if c.lazy_props.len > 32768 {
 			c.lazy_props.clear()
 			c.lazy_prop_map.clear()
-			c.lazy_prop_map.shrink_to_fit()
 		}
 	} else {
 		if c.lazy_props.len > 65536 {
 			c.lazy_props.clear()
 			c.lazy_prop_map.clear()
-			c.lazy_prop_map.shrink_to_fit()
 		}
 	}
 }
