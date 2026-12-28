@@ -156,19 +156,20 @@ Benchmark harnesses and statistical rules live under `bench/`:
 - `bench/micro/` holds pure-V microbenchmarks (`atomics`, `simd_swar`, `gc_arena`).
 - `bench/suite/run.py` runs 24+ counterbalanced timed rounds against a baseline with paired ratios and exact sign-test confidence intervals.
 - `bench/suite/others.py` compares multiple TypeScript implementations (`tsc 7.1.2`, `bun 1.5.0`, `tsrs 7.1.0`, `ts-rust`, `tsgo`).
-- `bench/methodology.md` documents quiet-host rules, diagnostic equivalence gates, and A/A noise calibration (`python3 bench/suite/run.py --aa --runs 12`).
+- `bench/methodology.md` documents quiet-host rules, diagnostic equivalence checks, and A/A noise calibration (`python3 bench/suite/run.py --aa --runs 12`).
 - `bench/scoreboard.md` tracks the 11-project benchmark corpus (`vscode`, `sentry`, `playwright`, `typeorm`, `excalidraw`, `trpc-server`, `t3-server`, `t3-web`, `t3-mobile`, `t3-client-runtime`, `t3-shared`).
 
 See [bench/README.md](bench/README.md) for runner commands.
 
 ## Project status
 
-Kestrel is in active development (`main @ f550ddd` · `2026-12-27`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
+Kestrel is in active development (`main @ b28260b` · `2026-12-28`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
 
 Verified current state (`5.8M` native `-gc none` + `jemalloc` binary built with Clang ThinLTO + held-out PGO):
-- **Unit, sanitizer, and parity checks:** `202/202` unit and acceptance suites pass, ASan + LeakSanitizer (`detect_leaks=1`) reports `0` leaks/errors across 5 benchmark repositories, and multi-run `--fast` sweeps show zero oscillation across `t3-shared` (`20/20 = 0`), `t3-mobile` (`10/10 = 626`), `trpc-server` (`5/5 = 17`), and `typeorm` (`5/5 = 226`).
-- **`--fast` throughput & memory vs live `ts-rattle`:** Outright wins on `trpc-server` (`0.88x`, `0.0652s`) and `sentry` (`0.99x`, `1.3451s`; Check `0.92x`; `#1` Peak RSS `0.90x`), near-parity on `typeorm` (`1.02x`), `playwright` (`1.04x`), and `vscode` (`1.14x`, `#1` Peak RSS `0.89x`), plus lower reported `Memory used` on `9/11` repositories (`0.57x` on `vscode`, `0.61x` on `sentry`).
-- **`default`, `--noCheck`, and LSP latency:** `5/6` wins in `default` mode (`sentry` `0.65x`, `t3-client-runtime` `0.75x`, `playwright` `0.82x`, `trpc-server` `0.83x`, `vscode` `0.91x`), `6/6` wins in `--noCheck --fast` (`0.39x–0.49x`), and `0.72 ms/edit` median incremental LSP latency (`0.3163 MiB/edit` over 60 live edits).
+- **Unit, sanitizer, and parity checks:** `214/214` unit and acceptance suites pass, ASan + LeakSanitizer (`detect_leaks=1`) reports `0` leaks/errors across 5 real repositories (`t3-shared`, `trpc-server`, `typeorm`, `playwright`, `excalidraw`), `oracle-500` reaches `311/500` (`62.2%`, `0` crashes), and multi-run `--fast` stability checks show zero variance on `t3-shared` (`20/20 = 0`), `t3-client-runtime` (`10/10 = 432`), and `trpc-server` (`10/10 = 17`).
+- **Default CLI Mode (`6/6` wins vs live `ts-rattle`):** `t3-client-runtime` (`0.71x`, `0.3316s`, `0.70x` RSS), `playwright` (`0.81x`, `0.2599s`), `trpc-server` (`0.82x`, `0.0650s`), `vscode` (`0.89x`, `2.9749s`, `0.89x` RSS), `sentry` (`0.92x`, `2.3856s`, `0.81x` RSS), and `typeorm` (`0.98x`, `0.2399s`).
+- **`--fast` & Parse & Bind (`--noCheck --fast`) vs live `ts-rattle`:** `7/7` wins in `--noCheck --fast` (`0.39x–0.51x`, including `vscode` `0.40x` at `0.19x` RSS and `t3-server` `0.48x` at `0.31x` RSS); outright `--fast` wins on `trpc-server` (`0.84x`, `0.0676s`) and `sentry` (`0.99x`, `1.3226s`, `#1` RSS `0.90x`), near-parity on `playwright` (`1.01x`, `0.2022s`), `typeorm` (`1.10x`), and `vscode` (`1.10x`, Check `1.336s < 1.370s`, `#1` RSS `0.88x`), and `Parse` cut to `0.147s` on `t3-web` (PR `#1` SIMD scans).
+- **LSP & ecosystem:** `0.74 ms/edit` median incremental LSP latency (`+19.03 MiB` over 60 live edits, `0` failures), `8/8` original upstream `vlang/v` contributions landed in `V 0.5.3 65b0966`, and PR `#1` (`@diiviocity` SIMD scans) merged.
 - Full 24-round counterbalanced quiet-host benchmark results (`bench/scoreboard.md`) are run via `bench/suite/`; live interactive benchmark comparisons, phase breakdowns, and upstream `vlang/v` tracking are published on the [Kestrel telemetry showcase](https://ulises-jeremias.github.io/kestrel/).
 
 ## Upstream provenance and license
