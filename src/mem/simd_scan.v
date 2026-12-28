@@ -208,6 +208,40 @@ pub fn find_any_byte3_simd(buf []u8, start int, b0 u8, b1 u8, b2 u8) int {
 	return -1
 }
 
+// find_json_special_simd returns the first double quote, backslash or raw
+// control byte in a strict JSON string, or -1 if the string is unterminated.
+@[direct_array_access]
+pub fn find_json_special_simd(buf []u8, start int) int {
+	if start < 0 || start >= buf.len {
+		return -1
+	}
+	mut i := start
+	if buf.len - i >= 16 {
+		quote := splat_u8x16_fast(`"`)
+		escape := splat_u8x16_fast(`\\`)
+		// Bias unsigned bytes to signed order so UTF-8 bytes compare above 0x1f.
+		bias := splat_u8x16_fast(0x80)
+		limit := splat_i8x16_fast(-128 + 0x20)
+		for buf.len - i >= 16 {
+			v := load_u8x16(buf, i)
+			control := v.xor(bias).to_i8x16().lt(limit)
+			mask := v.eq(quote).or(v.eq(escape)).or(control).bitmask()
+			if mask != 0 {
+				return i + bits.trailing_zeros_16(mask)
+			}
+			i += 16
+		}
+	}
+	for i < buf.len {
+		c := buf[i]
+		if c == `"` || c == `\\` || c < 0x20 {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
 // find_any_byte4_simd returns the first index >= start where buf[i] is b0, b1, b2, or b3, or -1.
 @[direct_array_access]
 pub fn find_any_byte4_simd(buf []u8, start int, b0 u8, b1 u8, b2 u8, b3 u8) int {
