@@ -579,10 +579,10 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 	$if linux && !freestanding && !syscalls {
 		if !s.keep_in_memory {
 			mut fd := -1
-			mut path_buf := [4096]u8{}
-			if format_klib_disk_path_buf(s.cache_dir, lib_name, target, unsafe { &path_buf[0] },
-				4096) {
-				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(&path_buf[0]), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+			ensure_klib_scratch(mut scratch, 4096, 4096)
+			if format_klib_disk_path_buf(s.cache_dir, lib_name, target, unsafe { &u8(scratch.data) },
+				scratch.cap) {
+				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), scratch.data, voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
 			} else {
 				disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(disk_path.str), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
@@ -591,7 +591,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 				return none
 			}
 			if list_only && !want_hash {
-				ensure_klib_scratch(mut scratch, 65536, 4096)
+				ensure_klib_scratch(mut scratch, 4096, 4096)
 				mut got0 := 0
 				for got0 < 4096 {
 					nr := unsafe { C.pread(fd, &u8(scratch.data) + got0, u64(4096 - got0), i64(got0)) }
