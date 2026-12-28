@@ -950,6 +950,86 @@ pub fn read_memory_allocs_estimate(files []&ast.SourceFileData, bound []&binder.
 	return allocs
 }
 
+struct PhysicalCpuCache {
+mut:
+	val i64
+}
+
+const g_phys_cpus = &PhysicalCpuCache{}
+
+fn parse_cpu_siblings_count(buf &u8, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	mut total := 0
+	mut cur := -1
+	mut range_start := -1
+	for i := 0; i <= n; i++ {
+		c := if i < n { unsafe { buf[i] } } else { u8(`,`) }
+		if c >= `0` && c <= `9` {
+			if cur < 0 {
+				cur = int(c - `0`)
+			} else {
+				cur = cur * 10 + int(c - `0`)
+			}
+		} else if c == `-` {
+			range_start = cur
+			cur = -1
+		} else if c == `,` || c == `\n` || c == `\r` || i == n {
+			if cur >= 0 {
+				if range_start >= 0 && cur >= range_start {
+					total += (cur - range_start + 1)
+				} else {
+					total++
+				}
+			}
+			cur = -1
+			range_start = -1
+		}
+	}
+	return total
+}
+
+// detect_physical_cpu_count returns cached physical core count so worker pools
+// align to physical cores without oversubscribing SMT threads.
+fn detect_physical_cpu_count() int {
+	cached := stdatomic.load_i64(&unsafe { g_phys_cpus }.val)
+	if cached > 0 {
+		return int(cached)
+	}
+	logical := runtime.nr_cpus()
+	mut phys := if logical > 12 {
+		logical / 2
+	} else if logical > 1 {
+		logical
+	} else {
+		1
+	}
+	$if linux && !freestanding && !syscalls {
+		fd := int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), c'/sys/devices/system/cpu/cpu0/topology/thread_siblings_list', voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+		if fd >= 0 {
+			mut buf := [64]u8{}
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&buf[0]), voidptr(i64(63))) })
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			if n > 0 {
+				sibs := parse_cpu_siblings_count(&buf[0], n)
+				if sibs >= 1 && sibs <= logical && logical % sibs == 0 {
+					phys = logical / sibs
+				}
+			}
+		}
+	}
+	if phys < 1 {
+		phys = 1
+	} else if phys > 16 {
+		phys = 16
+	}
+	stdatomic.store_i64(&unsafe { g_phys_cpus }.val, i64(phys))
+	return phys
+}
+
 @[noinline]
 fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_fs fs.VFS, cur_dir string, lib_dir string, is_os_fs bool, case_sensitive bool, allow_js bool, explain bool, trace_res bool, mut seen_pool UnmanagedStrI32Map) []PendingFileJob {
 	mut initial_queue := []PendingFileJob{cap: opts.root_names.len + 128}
@@ -967,14 +1047,7 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 		rn := validate_limit
 		pre_root_abs = []string{len: rn}
 		pre_root_exists = []bool{len: rn}
-		rw_cpus := runtime.nr_cpus()
-		rw := if rw_cpus > 8 {
-			8
-		} else if rw_cpus > 1 {
-			rw_cpus
-		} else {
-			1
-		}
+		rw := detect_physical_cpu_count()
 		if rw > 1 {
 			chunk := (rn + rw - 1) / rw
 			mut rthreads := []thread{cap: rw}
@@ -1658,16 +1731,32 @@ pub fn create_program(opts ProgramOptions) &Program {
 	} else {
 		''
 	}
+	is_inc := prog.options.is_incremental() && !prog.options.no_emit.is_true()
+	timing_mode := if trace {
+		u8(2)
+	} else if prog.options.diagnostics.is_true() || prog.options.extended_diagnostics.is_true() {
+		u8(1)
+	} else {
+		u8(0)
+	}
+	dedup_pkgs := !prog.options.deduplicate_packages.is_false()
+	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
+		&& prog.options.no_check.is_true()
+		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
 	mut workers := if prog.options.single_threaded.is_true() {
 		1
 	} else {
-		cpus := runtime.nr_cpus()
-		if cpus > 8 {
+		phys := detect_physical_cpu_count()
+		if drop_no_check_slabs || prog.options.list_files_only.is_true() {
+			if initial_queue.len > 0 && initial_queue.len < 32 && phys > 4 {
+				4
+			} else {
+				phys
+			}
+		} else if phys > 8 {
 			8
-		} else if cpus > 1 {
-			cpus
 		} else {
-			1
+			phys
 		}
 	}
 	if w_env := os.getenv_opt('KESTREL_PARSE_WORKERS') {
@@ -1688,19 +1777,6 @@ pub fn create_program(opts ProgramOptions) &Program {
 	if trace {
 		eprintln('[TRACE create_program] roots=${initial_queue.len} in ${f64(t_roots_done - t_init_done) / 1e6:.1f}ms')
 	}
-
-	is_inc := prog.options.is_incremental() && !prog.options.no_emit.is_true()
-	timing_mode := if trace {
-		u8(2)
-	} else if prog.options.diagnostics.is_true() || prog.options.extended_diagnostics.is_true() {
-		u8(1)
-	} else {
-		u8(0)
-	}
-	dedup_pkgs := !prog.options.deduplicate_packages.is_false()
-	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
-		&& prog.options.no_check.is_true()
-		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
 	allow_pretty_release := opts.release_no_emit_text_for_cli && is_os_fs
 	release_ts_text := (opts.release_non_pretty_no_emit_text || allow_pretty_release) && !is_inc
 		&& isnil(opts.file_cache) && prog.options.no_emit.is_true()

@@ -128,26 +128,59 @@ pub fn (f &OsFS) use_case_sensitive_file_names() bool {
 	return f.case_sensitive
 }
 
+@[inline]
+fn os_linux_newfstatat(path string, st &C.stat, flags int) int {
+	$if linux && !freestanding && !syscalls {
+		if path.len == 0 {
+			return -1
+		}
+		if unsafe { path.str[path.len] == 0 } {
+			return int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(st), voidptr(i64(flags))) })
+		}
+		tls_ptr := get_os_read_tls_scratch()
+		if !isnil(tls_ptr) && path.len < 65536 {
+			unsafe {
+				C.memcpy(tls_ptr, path.str, path.len)
+				tls_ptr[path.len] = 0
+				return int(C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(tls_ptr),
+					voidptr(st), voidptr(i64(flags))))
+			}
+		}
+		buf := unsafe { malloc_noscan(path.len + 1) }
+		if isnil(buf) {
+			return -1
+		}
+		unsafe {
+			C.memcpy(buf, path.str, path.len)
+			buf[path.len] = 0
+		}
+		rc := int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(buf), voidptr(st), voidptr(i64(flags))) })
+		unsafe {
+			free(buf)
+		}
+		return rc
+	}
+	return -1
+}
+
 pub fn (f &OsFS) file_exists(path string) bool {
-	$if linux {
+	$if linux && !freestanding && !syscalls {
 		if path == '' {
 			return false
 		}
 		mut st := C.stat{}
-		return unsafe { C.stat(&char(path.str), &st) } == 0
-			&& (st.st_mode & os.s_ifmt) == os.s_ifreg
+		return os_linux_newfstatat(path, &st, 0) == 0 && (st.st_mode & os.s_ifmt) == os.s_ifreg
 	}
 	return os.is_file(path)
 }
 
 pub fn (f &OsFS) directory_exists(path string) bool {
-	$if linux {
+	$if linux && !freestanding && !syscalls {
 		if path == '' {
 			return false
 		}
 		mut st := C.stat{}
-		return unsafe { C.stat(&char(path.str), &st) } == 0
-			&& (st.st_mode & os.s_ifmt) == os.s_ifdir
+		return os_linux_newfstatat(path, &st, 0) == 0 && (st.st_mode & os.s_ifmt) == os.s_ifdir
 	}
 	return os.is_dir(path)
 }
@@ -547,28 +580,40 @@ fn build_cpath_buf(buf_ptr &u8, buf_cap int, dir string, has_slash bool, bptr &u
 }
 
 @[noinline]
-fn append_accessible_special_entry(mut res AccessibleEntries, path string, has_slash bool, name string, d_type u8, bptr &u8) {
-	cptr := unsafe { &u8(malloc_noscan(4096)) }
-	defer {
-		if !isnil(cptr) {
-			unsafe {
-				free(cptr)
-			}
+fn append_accessible_special_entry(mut res AccessibleEntries, path string, has_slash bool, name string, d_type u8, bptr &u8, mut cbuf_ptr &u8) {
+	if isnil(cbuf_ptr) {
+		unsafe {
+			cbuf_ptr = &u8(malloc_noscan(4096))
 		}
 	}
+	cptr := cbuf_ptr
 	mut st := C.stat{}
 	mut lst := C.stat{}
 	if d_type == 10 {
 		// DT_LNK: symlink -> 1 stat call for target type (zero heap path alloc)
 		res.symlinks << name
 		if !isnil(cptr) && build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
-			cpath := unsafe { &char(cptr) }
-			if unsafe { C.stat(cpath, &st) } == 0 {
-				m := st.st_mode & os.s_ifmt
-				if m == os.s_ifdir {
-					res.directories << name
-				} else if m == os.s_ifreg {
-					res.files << name
+			$if linux && !freestanding && !syscalls {
+				if unsafe {
+					C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(cptr),
+						voidptr(&st), voidptr(i64(0)))
+				} == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
+						res.directories << name
+					} else if m == os.s_ifreg {
+						res.files << name
+					}
+				}
+			} $else {
+				cpath := unsafe { &char(cptr) }
+				if unsafe { C.stat(cpath, &st) } == 0 {
+					m := st.st_mode & os.s_ifmt
+					if m == os.s_ifdir {
+						res.directories << name
+					} else if m == os.s_ifreg {
+						res.files << name
+					}
 				}
 			}
 		} else {
@@ -586,23 +631,50 @@ fn append_accessible_special_entry(mut res AccessibleEntries, path string, has_s
 	}
 	// DT_UNKNOWN or other: 1 lstat (+ 1 stat only if symlink)
 	if !isnil(cptr) && build_cpath_buf(cptr, 4096, path, has_slash, bptr) {
-		cpath := unsafe { &char(cptr) }
-		if unsafe { C.lstat(cpath, &lst) } == 0 {
-			lm := lst.st_mode & os.s_ifmt
-			if lm == os.s_iflnk {
-				res.symlinks << name
-				if unsafe { C.stat(cpath, &st) } == 0 {
-					m := st.st_mode & os.s_ifmt
-					if m == os.s_ifdir {
-						res.directories << name
-					} else if m == os.s_ifreg {
-						res.files << name
+		$if linux && !freestanding && !syscalls {
+			if unsafe {
+				C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(cptr), voidptr(&lst),
+					voidptr(i64(0x100)))
+			} == 0 {
+				lm := lst.st_mode & os.s_ifmt
+				if lm == os.s_iflnk {
+					res.symlinks << name
+					if unsafe {
+						C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(cptr),
+							voidptr(&st), voidptr(i64(0)))
+					} == 0 {
+						m := st.st_mode & os.s_ifmt
+						if m == os.s_ifdir {
+							res.directories << name
+						} else if m == os.s_ifreg {
+							res.files << name
+						}
 					}
+				} else if lm == os.s_ifdir {
+					res.directories << name
+				} else if lm == os.s_ifreg {
+					res.files << name
 				}
-			} else if lm == os.s_ifdir {
-				res.directories << name
-			} else if lm == os.s_ifreg {
-				res.files << name
+			}
+		} $else {
+			cpath := unsafe { &char(cptr) }
+			if unsafe { C.lstat(cpath, &lst) } == 0 {
+				lm := lst.st_mode & os.s_ifmt
+				if lm == os.s_iflnk {
+					res.symlinks << name
+					if unsafe { C.stat(cpath, &st) } == 0 {
+						m := st.st_mode & os.s_ifmt
+						if m == os.s_ifdir {
+							res.directories << name
+						} else if m == os.s_ifreg {
+							res.files << name
+						}
+					}
+				} else if lm == os.s_ifdir {
+					res.directories << name
+				} else if lm == os.s_ifreg {
+					res.files << name
+				}
 			}
 		}
 	} else {
@@ -635,36 +707,46 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 		if path == '' {
 			return res
 		}
-		mut fd := -1
-		unsafe {
-			if path.str[path.len] == 0 {
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path.str),
-					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
-			} else {
-				fd = C.open(&char(path.str), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC,
-					0)
-			}
-		}
-		if fd < 0 {
-			return res
-		}
 		has_slash := path[path.len - 1] == `/` || path[path.len - 1] == `\\`
 		tls_ptr := get_os_read_tls_scratch()
 		owns_dptr := isnil(tls_ptr)
 		dbuf_cap := if owns_dptr { 16384 } else { 65536 }
 		dptr := if owns_dptr { unsafe { &u8(malloc_noscan(dbuf_cap)) } } else { tls_ptr }
 		if isnil(dptr) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
 			return res
 		}
+		mut special_cbuf := unsafe { &u8(nil) }
 		defer {
+			if !isnil(special_cbuf) {
+				unsafe {
+					free(special_cbuf)
+				}
+			}
 			if owns_dptr {
 				unsafe {
 					free(dptr)
 				}
 			}
+		}
+		mut fd := -1
+		unsafe {
+			if path.str[path.len] == 0 {
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path.str),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+			} else if path.len < dbuf_cap {
+				C.memcpy(dptr, path.str, path.len)
+				dptr[path.len] = 0
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(dptr),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+			} else {
+				pz := path.clone()
+				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(pz.str),
+					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+				pz.free()
+			}
+		}
+		if fd < 0 {
+			return res
 		}
 		for {
 			nr := int(unsafe { C.syscall(C.SYS_getdents64, voidptr(i64(fd)), voidptr(dptr), voidptr(i64(dbuf_cap))) })
@@ -713,18 +795,20 @@ pub fn (mut f OsFS) get_accessible_entries(path string) AccessibleEntries {
 				if d_type == 8 {
 					// DT_REG: regular file, not a symlink (0 stat calls)
 					if res.files.len == 0 {
-						res.files = []string{cap: 8}
+						est := if nr > 256 { (nr >> 5) + 4 } else { 8 }
+						res.files = []string{cap: est}
 					}
 					res.files << name
 				} else if d_type == 4 {
 					// DT_DIR: directory, not a symlink (0 stat calls)
 					if res.directories.len == 0 {
-						res.directories = []string{cap: 4}
+						d_est := if nr > 1024 { 16 } else { 4 }
+						res.directories = []string{cap: d_est}
 					}
 					res.directories << name
 				} else {
 					append_accessible_special_entry(mut res, path, has_slash, name, d_type,
-						bptr)
+						bptr, mut special_cbuf)
 				}
 			}
 		}
@@ -776,18 +860,18 @@ pub fn (f &OsFS) realpath(path string) string {
 }
 
 pub fn (f &OsFS) stat(path string) FileStat {
-	$if linux {
+	$if linux && !freestanding && !syscalls {
 		if path == '' {
 			return FileStat{}
 		}
 		mut lst := C.stat{}
-		if unsafe { C.lstat(&char(path.str), &lst) } != 0 {
+		if os_linux_newfstatat(path, &lst, 0x100) != 0 {
 			return FileStat{}
 		}
 		lm := lst.st_mode & os.s_ifmt
 		if lm == os.s_iflnk {
 			mut st := C.stat{}
-			if unsafe { C.stat(&char(path.str), &st) } != 0 {
+			if os_linux_newfstatat(path, &st, 0) != 0 {
 				return FileStat{
 					exists:     true
 					is_symlink: true
