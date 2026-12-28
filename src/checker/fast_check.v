@@ -892,6 +892,7 @@ pub mut:
 pub struct FilePartTracker {
 pub mut:
 	slots             []&ActivePartJob
+	active_stmt_jobs  u64
 	sub_slots         []&ActiveClassJob
 	active_class_jobs u64
 	block_slots       []&ActiveBlockJob
@@ -1199,6 +1200,7 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 	s.helped = false
 	s.helper_diags.clear()
 	s.helper_recheck = false
+	stdatomic.add_u64(&t.active_stmt_jobs, 1)
 	s.mu.unlock()
 	return s
 }
@@ -1209,6 +1211,7 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 		return []diag.Diagnostic{}, false
 	}
 	mut s := t.slots[worker_id]
+	stdatomic.sub_u64(&t.active_stmt_jobs, 1)
 	s.mu.lock()
 	s.closing = true
 	for s.active_helpers > 0 {
@@ -1232,6 +1235,9 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
+	if stdatomic.load_u64(&t.active_stmt_jobs) == 0 {
+		return none
+	}
 	mut best_idx := -1
 	mut best_rem := 1
 	for i in 0 .. t.slots.len {

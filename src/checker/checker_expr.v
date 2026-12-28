@@ -5170,6 +5170,15 @@ fn (mut c Checker) resolve_tr_members_slow(ty mem.TypeId, d &TypeData) &Resolved
 		}
 	}
 	c.resolving_members.delete(u64(ty))
+	if c.rules.limit_seq != limit0 {
+		mut res_mid := u32(0)
+		unsafe {
+			p_ptr := if p_len == 0 { &PropertyInfo(nil) } else { &s_props[0] }
+			res_mid = c.store.find_or_alloc_members_raw(p_ptr, u32(p_len), &mem.SignatureId(nil),
+				0, &mem.SignatureId(nil), 0, &IndexInfo(nil), 0)
+		}
+		return c.store.members.get(res_mid)
+	}
 	unsafe {
 		p_ptr := if p_len == 0 { &PropertyInfo(nil) } else { &s_props[0] }
 		c.store.publish_members_raw(ty, p_ptr, p_len, &mem.SignatureId(nil), 0,
@@ -5488,8 +5497,8 @@ fn (mut c Checker) resolve_intersection_members_slow(ty mem.TypeId, d &TypeData)
 		prop_idx.free()
 	}
 	mut res_rm := unsafe { &ResolvedMembers(nil) }
-	if has_outer_resolving
-		&& (incomplete_member || c.rules.limit_seq != limit0 || c.def_cycle_seq != dseq0) {
+	if c.rules.limit_seq != limit0
+		|| (has_outer_resolving && (incomplete_member || c.def_cycle_seq != dseq0)) {
 		res_rm = c.store.alloc_temp_members_for_cycle_full(props, calls, ctors,
 			indices)
 	} else {
@@ -5631,8 +5640,8 @@ fn (mut c Checker) resolve_union_members_slow(ty mem.TypeId, d &TypeData) &Resol
 		}
 	}
 	mut res_rm := unsafe { &ResolvedMembers(nil) }
-	if has_outer_resolving
-		&& (incomplete_member || c.rules.limit_seq != limit0 || c.def_cycle_seq != dseq0) {
+	if c.rules.limit_seq != limit0
+		|| (has_outer_resolving && (incomplete_member || c.def_cycle_seq != dseq0)) {
 		res_rm = c.store.alloc_temp_members_for_cycle(props)
 	} else {
 		res_rm = c.store.publish_members(ty, props, empty_view[mem.SignatureId](),
@@ -6132,6 +6141,9 @@ fn (mut c Checker) resolve_iface_heritage_slow(ty mem.TypeId, sym_decls []Symbol
 			tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
 			if tok == .extends_keyword {
 				for ht in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types)) {
+					h_c0 := c.rules.cycle_seq
+					h_d0 := c.def_cycle_seq
+					h_l0 := c.rules.limit_seq
 					mut base_ty := c.get_type_from_heritage_clause_element(ht)
 					if decl_tp_mapper != nil_mapper_id && base_ty != mem.nil_type_id {
 						base_ty = c.instantiate_type(base_ty, decl_tp_mapper)
@@ -6162,6 +6174,9 @@ fn (mut c Checker) resolve_iface_heritage_slow(ty mem.TypeId, sym_decls []Symbol
 								incomplete_base = true
 							}
 						}
+					} else if c.rules.cycle_seq != h_c0 || c.def_cycle_seq != h_d0
+						|| c.rules.limit_seq != h_l0 {
+						incomplete_base = true
 					}
 				}
 			}
