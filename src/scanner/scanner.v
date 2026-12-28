@@ -2949,20 +2949,33 @@ pub fn (mut s Scanner) scan_jsx_token(allow_multiline_jsx_text bool) ast.SyntaxK
 	start := s.state.pos
 	for s.state.pos < s.end {
 		if s.end - s.state.pos >= 16 {
-			v := mem.load_u8x16(s.buf, s.state.pos)
-			open := v.eq(mem.splat_u8x16_fast(`<`)).or(v.eq(mem.splat_u8x16_fast(`{`)))
-			close := v.eq(mem.splat_u8x16_fast(`>`)).or(v.eq(mem.splat_u8x16_fast(`}`)))
-			lines := v.eq(mem.splat_u8x16_fast(`\n`)).or(v.eq(mem.splat_u8x16_fast(`\r`)))
-			special := open.or(close).or(lines).bitmask()
-			run := bits.trailing_zeros_16(special)
-			if all_ws {
-				ws := v.eq(mem.splat_u8x16_fast(` `)).or(v.eq(mem.splat_u8x16_fast(`\t`)))
-				// Bytes after a delimiter belong to the next token.
-				all_ws = bits.trailing_zeros_16(ws.not().bitmask()) >= run
+			s_lt_gt_mask := mem.splat_u8x16_fast(0x02)
+			s_gt := mem.splat_u8x16_fast(`>`)
+			s_lb := mem.splat_u8x16_fast(`{`)
+			s_rb := mem.splat_u8x16_fast(`}`)
+			s_lf := mem.splat_u8x16_fast(`\n`)
+			s_cr := mem.splat_u8x16_fast(`\r`)
+			s_sp := mem.splat_u8x16_fast(` `)
+			s_tb := mem.splat_u8x16_fast(`\t`)
+			for s.end - s.state.pos >= 16 {
+				v := mem.load_u8x16(s.buf, s.state.pos)
+				angles := v.or(s_lt_gt_mask).eq(s_gt)
+				braces := v.eq(s_lb).or(v.eq(s_rb))
+				lines := v.eq(s_lf).or(v.eq(s_cr))
+				special := angles.or(braces).or(lines).bitmask()
+				run := bits.trailing_zeros_16(special)
+				if all_ws {
+					ws := v.eq(s_sp).or(v.eq(s_tb))
+					// Bytes after a delimiter belong to the next token.
+					all_ws = bits.trailing_zeros_16(ws.not().bitmask()) >= run
+				}
+				s.state.pos += run
+				if special != 0 {
+					break
+				}
 			}
-			s.state.pos += run
-			if special == 0 {
-				continue
+			if s.state.pos >= s.end {
+				break
 			}
 		}
 		c := s.buf[s.state.pos]

@@ -754,88 +754,69 @@ fn (s &AtomShard) find_atom_lockfree(tbl &AtomSlotTable, ptr &u8, len int, hash 
 	mask := tbl.mask
 	preseeded_count := s.preseeded_count
 	mut idx := (hash ^ (hash >> 16)) & mask
-	if len >= 8 {
-		mut b0 := u64(0)
-		mut b1 := u64(0)
+	is_ge8 := len >= 8
+	mut b0 := u64(0)
+	mut b1 := u64(0)
+	if is_ge8 {
 		unsafe {
 			C.memcpy(&b0, ptr, 8)
 			C.memcpy(&b1, ptr + len - 8, 8)
 		}
-		for {
-			slot := atomic_load_acq_u64(unsafe { &slots[idx] })
-			if slot == 0 {
-				return empty_atom_id
+	} else {
+		mut lo0 := u32(0)
+		mut lo1 := u32(0)
+		unsafe {
+			C.memcpy(&lo0, ptr, 4)
+			C.memcpy(&lo1, ptr + len - 4, 4)
+		}
+		b0 = u64(lo0)
+		b1 = u64(lo1)
+	}
+	for {
+		slot := atomic_load_acq_u64(unsafe { &slots[idx] })
+		if slot == 0 {
+			return empty_atom_id
+		}
+		if _likely_(u32(slot >> 32) == hash) {
+			aid := AtomId(u32(slot))
+			mut cand_ptr := unsafe { &u8(nil) }
+			mut cand_len := 0
+			if _unlikely_(aid <= preseeded_count) {
+				wk := unsafe { &well_known_atom_texts[aid] }
+				cand_ptr = wk.str
+				cand_len = wk.len
+			} else {
+				local_idx := aid >> atom_shard_bits
+				seg, off := meta_seg_coords(local_idx)
+				meta := unsafe { &s.meta_segs[seg][off] }
+				cand_ptr = meta.ptr
+				cand_len = int(meta.len)
 			}
-			if _likely_(u32(slot >> 32) == hash) {
-				aid := AtomId(u32(slot))
-				mut cand_ptr := unsafe { &u8(nil) }
-				mut cand_len := 0
-				if _unlikely_(aid <= preseeded_count) {
-					wk := unsafe { &well_known_atom_texts[aid] }
-					cand_ptr = wk.str
-					cand_len = wk.len
-				} else {
-					local_idx := aid >> atom_shard_bits
-					seg, off := meta_seg_coords(local_idx)
-					meta := unsafe { &s.meta_segs[seg][off] }
-					cand_ptr = meta.ptr
-					cand_len = int(meta.len)
-				}
-				if _likely_(cand_len == len) {
+			if _likely_(cand_len == len) {
+				mut eq := false
+				if is_ge8 {
 					mut a0 := u64(0)
 					mut a1 := u64(0)
 					unsafe {
 						C.memcpy(&a0, cand_ptr, 8)
 						C.memcpy(&a1, cand_ptr + len - 8, 8)
 					}
-					if ((a0 ^ b0) | (a1 ^ b1)) == 0 {
-						return aid
-					}
-				}
-			}
-			idx = (idx + 1) & mask
-		}
-	} else {
-		mut b0 := u32(0)
-		mut b1 := u32(0)
-		unsafe {
-			C.memcpy(&b0, ptr, 4)
-			C.memcpy(&b1, ptr + len - 4, 4)
-		}
-		for {
-			slot := atomic_load_acq_u64(unsafe { &slots[idx] })
-			if slot == 0 {
-				return empty_atom_id
-			}
-			if _likely_(u32(slot >> 32) == hash) {
-				aid := AtomId(u32(slot))
-				mut cand_ptr := unsafe { &u8(nil) }
-				mut cand_len := 0
-				if _unlikely_(aid <= preseeded_count) {
-					wk := unsafe { &well_known_atom_texts[aid] }
-					cand_ptr = wk.str
-					cand_len = wk.len
+					eq = ((a0 ^ b0) | (a1 ^ b1)) == 0
 				} else {
-					local_idx := aid >> atom_shard_bits
-					seg, off := meta_seg_coords(local_idx)
-					meta := unsafe { &s.meta_segs[seg][off] }
-					cand_ptr = meta.ptr
-					cand_len = int(meta.len)
-				}
-				if _likely_(cand_len == len) {
 					mut a0 := u32(0)
 					mut a1 := u32(0)
 					unsafe {
 						C.memcpy(&a0, cand_ptr, 4)
 						C.memcpy(&a1, cand_ptr + len - 4, 4)
 					}
-					if ((a0 ^ b0) | (a1 ^ b1)) == 0 {
-						return aid
-					}
+					eq = ((u64(a0) ^ b0) | (u64(a1) ^ b1)) == 0
+				}
+				if eq {
+					return aid
 				}
 			}
-			idx = (idx + 1) & mask
 		}
+		idx = (idx + 1) & mask
 	}
 	return empty_atom_id
 }
@@ -914,7 +895,7 @@ fn copy_atom_bytes(dst &u8, ptr &u8, len int) {
 	}
 }
 
-@[inline; noescape: 'ptr'; nonnull: 'ptr']
+@[noinline; noescape: 'ptr'; nonnull: 'ptr']
 fn (mut s AtomShard) alloc_and_publish_atom_at(shard_idx int, cur_tbl &AtomSlotTable, slot_idx u32, ptr &u8, len int, hash u32) AtomId {
 	mut c := s.cold
 	// Allocate space in immutable chunks (+1 trailing NUL byte for safe zero-copy string view)
@@ -1089,96 +1070,72 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 		mask := cur_tbl.mask
 		preseeded_count := msh.preseeded_count
 		mut idx := (hash ^ (hash >> 16)) & mask
-		if len >= 8 {
-			mut b0 := u64(0)
-			mut b1 := u64(0)
+		is_ge8 := len >= 8
+		mut b0 := u64(0)
+		mut b1 := u64(0)
+		if is_ge8 {
 			unsafe {
 				C.memcpy(&b0, ptr, 8)
 				C.memcpy(&b1, ptr + len - 8, 8)
 			}
-			for {
-				slot := atomic_load_rlx_u64(unsafe { &slots[idx] })
-				if slot == 0 {
-					aid := msh.alloc_and_publish_atom_at(s_idx, cur_tbl, idx, ptr, len,
-						hash)
-					C.kestrel_spin_unlock(&msh.spin_lock)
-					return aid
+		} else {
+			mut lo0 := u32(0)
+			mut lo1 := u32(0)
+			unsafe {
+				C.memcpy(&lo0, ptr, 4)
+				C.memcpy(&lo1, ptr + len - 4, 4)
+			}
+			b0 = u64(lo0)
+			b1 = u64(lo1)
+		}
+		for {
+			slot := atomic_load_rlx_u64(unsafe { &slots[idx] })
+			if slot == 0 {
+				aid := msh.alloc_and_publish_atom_at(s_idx, cur_tbl, idx, ptr, len, hash)
+				C.kestrel_spin_unlock(&msh.spin_lock)
+				return aid
+			}
+			if u32(slot >> 32) == hash {
+				cand := AtomId(u32(slot))
+				mut cand_ptr := unsafe { &u8(nil) }
+				mut cand_len := 0
+				if cand <= preseeded_count {
+					wk := unsafe { &well_known_atom_texts[cand] }
+					cand_ptr = wk.str
+					cand_len = wk.len
+				} else {
+					local_idx := cand >> atom_shard_bits
+					seg, off := meta_seg_coords(local_idx)
+					meta := unsafe { &msh.meta_segs[seg][off] }
+					cand_ptr = meta.ptr
+					cand_len = int(meta.len)
 				}
-				if u32(slot >> 32) == hash {
-					cand := AtomId(u32(slot))
-					mut cand_ptr := unsafe { &u8(nil) }
-					mut cand_len := 0
-					if cand <= preseeded_count {
-						wk := unsafe { &well_known_atom_texts[cand] }
-						cand_ptr = wk.str
-						cand_len = wk.len
-					} else {
-						local_idx := cand >> atom_shard_bits
-						seg, off := meta_seg_coords(local_idx)
-						meta := unsafe { &msh.meta_segs[seg][off] }
-						cand_ptr = meta.ptr
-						cand_len = int(meta.len)
-					}
-					if cand_len == len {
+				if cand_len == len {
+					mut eq := false
+					if is_ge8 {
 						mut a0 := u64(0)
 						mut a1 := u64(0)
 						unsafe {
 							C.memcpy(&a0, cand_ptr, 8)
 							C.memcpy(&a1, cand_ptr + len - 8, 8)
 						}
-						if ((a0 ^ b0) | (a1 ^ b1)) == 0 {
-							C.kestrel_spin_unlock(&msh.spin_lock)
-							return cand
-						}
-					}
-				}
-				idx = (idx + 1) & mask
-			}
-		} else {
-			mut b0 := u32(0)
-			mut b1 := u32(0)
-			unsafe {
-				C.memcpy(&b0, ptr, 4)
-				C.memcpy(&b1, ptr + len - 4, 4)
-			}
-			for {
-				slot := atomic_load_rlx_u64(unsafe { &slots[idx] })
-				if slot == 0 {
-					aid := msh.alloc_and_publish_atom_at(s_idx, cur_tbl, idx, ptr, len,
-						hash)
-					C.kestrel_spin_unlock(&msh.spin_lock)
-					return aid
-				}
-				if u32(slot >> 32) == hash {
-					cand := AtomId(u32(slot))
-					mut cand_ptr := unsafe { &u8(nil) }
-					mut cand_len := 0
-					if cand <= preseeded_count {
-						wk := unsafe { &well_known_atom_texts[cand] }
-						cand_ptr = wk.str
-						cand_len = wk.len
+						eq = ((a0 ^ b0) | (a1 ^ b1)) == 0
 					} else {
-						local_idx := cand >> atom_shard_bits
-						seg, off := meta_seg_coords(local_idx)
-						meta := unsafe { &msh.meta_segs[seg][off] }
-						cand_ptr = meta.ptr
-						cand_len = int(meta.len)
-					}
-					if cand_len == len {
 						mut a0 := u32(0)
 						mut a1 := u32(0)
 						unsafe {
 							C.memcpy(&a0, cand_ptr, 4)
 							C.memcpy(&a1, cand_ptr + len - 4, 4)
 						}
-						if ((a0 ^ b0) | (a1 ^ b1)) == 0 {
-							C.kestrel_spin_unlock(&msh.spin_lock)
-							return cand
-						}
+						eq = ((u64(a0) ^ b0) | (u64(a1) ^ b1)) == 0
+					}
+					if eq {
+						C.kestrel_spin_unlock(&msh.spin_lock)
+						return cand
 					}
 				}
-				idx = (idx + 1) & mask
 			}
+			idx = (idx + 1) & mask
 		}
 	}
 	existing2 := msh.find_atom_lockfree(cur_tbl, ptr, len, hash)

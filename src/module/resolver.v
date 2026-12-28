@@ -1955,15 +1955,6 @@ fn str_slice_contains(arr []string, target string) bool {
 	return false
 }
 
-const conds_import_types_node = ['import', 'types', 'node']
-const conds_import_types = ['import', 'types']
-const conds_import_node = ['import', 'node']
-const conds_import = ['import']
-const conds_require_types_node = ['require', 'types', 'node']
-const conds_require_types = ['require', 'types']
-const conds_require_node = ['require', 'node']
-const conds_require = ['require']
-
 pub fn get_conditions(options &CompilerOptions, resolution_mode ResolutionMode) []string {
 	mr := options.get_module_resolution_kind()
 	mut mode := resolution_mode
@@ -1989,16 +1980,17 @@ pub fn get_conditions(options &CompilerOptions, resolution_mode ResolutionMode) 
 			return conds
 		}
 	}
+	mt := get_module_static_tables()
 	if is_esm {
 		if has_types {
-			return if has_node { conds_import_types_node } else { conds_import_types }
+			return if has_node { mt.conds_import_types_node } else { mt.conds_import_types }
 		}
-		return if has_node { conds_import_node } else { conds_import }
+		return if has_node { mt.conds_import_node } else { mt.conds_import }
 	}
 	if has_types {
-		return if has_node { conds_require_types_node } else { conds_require_types }
+		return if has_node { mt.conds_require_types_node } else { mt.conds_require_types }
 	}
-	return if has_node { conds_require_node } else { conds_require }
+	return if has_node { mt.conds_require_node } else { mt.conds_require }
 }
 
 fn resolution_kind_trace_name(k ModuleResolutionKind) string {
