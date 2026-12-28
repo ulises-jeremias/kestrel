@@ -16,15 +16,7 @@ mut:
 }
 
 const empty_diagnostics = []diag.Diagnostic{}
-const empty_ambient_modules = []AmbientModuleInfo{}
-const empty_pattern_modules = []PatternAmbientModule{}
-const empty_js_doc_throws = []JSDocThrowsInfo{}
-const empty_assignments = []AssignmentInfo{}
-const empty_active_labels = []ActiveLabel{}
 const empty_symbol_ids = []mem.SymbolId{}
-const empty_expando_assignments = []ExpandoAssignmentInfo{}
-const empty_deferred_js_typedefs = []DeferredJSTypedefInfo{}
-const empty_pos_node_entries = []PosNodeEntry{}
 
 pub struct BinderAtoms {
 pub mut:
@@ -380,6 +372,10 @@ pub mut:
 	sf                              &ast.SourceFileData = unsafe { nil }
 	bound                           &BoundFile          = unsafe { nil }
 	cached                          &BinderAtoms        = unsafe { nil }
+	words                           &u32                = unsafe { nil }
+	list_metas_ptr                  &ast.NodeListMeta   = unsafe { nil }
+	list_nodes_ptr                  &mem.NodeId         = unsafe { nil }
+	list_metas_len                  int
 	max_kw_atom                     u32
 	container                       mem.NodeId
 	this_container                  mem.NodeId
@@ -616,14 +612,14 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	out.use_unmanaged_maps = use_small_tables
 	init_flow_pool_into(mut out.flows, est_flows)
 	out.bind_diagnostics = unsafe { empty_diagnostics }
-	out.ambient_modules = unsafe { empty_ambient_modules }
-	out.pattern_ambient_modules = unsafe { empty_pattern_modules }
+	out.ambient_modules = []AmbientModuleInfo{}
+	out.pattern_ambient_modules = []PatternAmbientModule{}
 	out.module_augmentations = unsafe { empty_node_ids }
 	out.module_export_symbols = unsafe { empty_symbol_ids }
-	out.js_doc_throws = unsafe { empty_js_doc_throws }
+	out.js_doc_throws = []JSDocThrowsInfo{}
 	out.external_module_indicator = sf.external_module_indicator
 	out.common_js_module_indicator = sf.common_js_module_indicator
-	out.assignments = unsafe { empty_assignments }
+	out.assignments = []AssignmentInfo{}
 	out.private_name_classes = unsafe { empty_node_ids }
 	out.decl_arena = unsafe { empty_node_ids }
 	out.lazy_init_mask = bf_lazy_sentinel | bf_atoms_cached
@@ -639,6 +635,10 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		sf:                          unsafe { sf }
 		bound:                       unsafe { &out }
 		cached:                      unsafe { &cached }
+		words:                       unsafe { &u32(sf.tree.pool.words.data) }
+		list_metas_ptr:              unsafe { &ast.NodeListMeta(sf.tree.list_metas.data) }
+		list_nodes_ptr:              unsafe { &mem.NodeId(sf.tree.list_nodes.data) }
+		list_metas_len:              sf.tree.list_metas.len
 		max_kw_atom:                 cached.max_kw_atom
 		file_is_strict:              file_strict
 		in_js_file:                  sf.is_js()
@@ -646,15 +646,10 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		skip_cjs_indicator:          sf.external_module_indicator != mem.nil_node_id
 			&& sf.external_module_indicator != sf.root
 		has_parse_diags:             sf.parse_diagnostics.len != 0
-		active_labels:               unsafe { empty_active_labels }
 		not_const_enum_only_modules: unsafe { empty_symbol_ids }
 		module_instance_cache:       UnmanagedMapU32{}
 		module_ancestors:            unsafe { empty_node_ids }
 		free_labels:                 unsafe { empty_flow_ids }
-		expando_assignments:         unsafe { empty_expando_assignments }
-		deferred_js_typedefs:        unsafe { empty_deferred_js_typedefs }
-		js_reparsed_by_pos:          unsafe { empty_pos_node_entries }
-		js_imports_by_pos:           unsafe { empty_pos_node_entries }
 	}
 
 	if _unlikely_(sf.is_js() && sf.jsdoc_cache.len > 0) {
@@ -1862,7 +1857,7 @@ fn (mut b Binder) bind_child_with_words(child mem.NodeId, words &u32) {
 
 @[direct_array_access; inline]
 fn (mut b Binder) bind_child(child mem.NodeId) {
-	b.bind_child_with_words(child, unsafe { &u32(b.sf.tree.pool.words.data) })
+	b.bind_child_with_words(child, b.words)
 }
 
 @[noinline]
@@ -3461,7 +3456,7 @@ fn (mut b Binder) bind_container_js_source_post() {
 	// Deferred top-level JS @typedef/@callback tags run after CommonJS indicators are detected
 	if b.deferred_js_typedefs.len > 0 {
 		mut deferred := unsafe { b.deferred_js_typedefs }
-		b.deferred_js_typedefs = unsafe { empty_deferred_js_typedefs }
+		b.deferred_js_typedefs = []DeferredJSTypedefInfo{}
 		for info in deferred {
 			b.container = info.container
 			b.block_scope_container = info.block_scope_container
@@ -3509,7 +3504,7 @@ fn (mut b Binder) bind_children(node mem.NodeId) {
 
 @[direct_array_access; noinline]
 fn (mut b Binder) bind_children_with_kind(node mem.NodeId, k ast.SyntaxKind) {
-	w0 := b.sf.tree.pool.words[node]
+	w0 := unsafe { b.words[node] }
 	b.bind_children_with_kind_cls(node, k, u8((w0 >> 16) & 0xff))
 }
 
@@ -3674,14 +3669,14 @@ fn (mut b Binder) bind_each_child(node mem.NodeId) {
 
 @[direct_array_access; noinline]
 fn (mut b Binder) bind_modifier_list(list_id mem.NodeListId) {
-	if list_id <= mem.empty_node_list_id || int(list_id) >= b.sf.tree.list_metas.len {
+	if list_id <= mem.empty_node_list_id || int(list_id) >= b.list_metas_len {
 		return
 	}
-	words := unsafe { &u32(b.sf.tree.pool.words.data) }
-	meta := b.sf.tree.list_metas[list_id]
+	words := b.words
+	meta := unsafe { b.list_metas_ptr[list_id] }
 	start := int(meta.start)
 	end := start + int(meta.len)
-	list_nodes_ptr := unsafe { &mem.NodeId(b.sf.tree.list_nodes.data) }
+	list_nodes_ptr := b.list_nodes_ptr
 	for i := start; i < end; i++ {
 		child := unsafe { list_nodes_ptr[i] }
 		if child != mem.nil_node_id {
@@ -3701,7 +3696,7 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	if walk == 0 {
 		return
 	}
-	words := unsafe { &u32(b.sf.tree.pool.words.data) }
+	words := b.words
 	base := int(node) + mem.node_header_words
 	mut slot_idx := 0
 	for walk != 0 {
@@ -3731,14 +3726,14 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 
 @[direct_array_access]
 fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
-	if list_id <= mem.empty_node_list_id || int(list_id) >= b.sf.tree.list_metas.len {
+	if list_id <= mem.empty_node_list_id || int(list_id) >= b.list_metas_len {
 		return
 	}
-	words := unsafe { &u32(b.sf.tree.pool.words.data) }
-	meta := b.sf.tree.list_metas[list_id]
+	words := b.words
+	meta := unsafe { b.list_metas_ptr[list_id] }
 	start := int(meta.start)
 	end := start + int(meta.len)
-	list_nodes_ptr := unsafe { &mem.NodeId(b.sf.tree.list_nodes.data) }
+	list_nodes_ptr := b.list_nodes_ptr
 	for i := start; i < end; i++ {
 		child := unsafe { list_nodes_ptr[i] }
 		if child != mem.nil_node_id {

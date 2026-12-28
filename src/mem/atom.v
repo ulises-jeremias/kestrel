@@ -716,6 +716,8 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 	mask := tbl.mask
 	preseeded_count := s.preseeded_count
 	mut idx := (hash ^ (hash >> 16)) & mask
+	b0 := if len > 0 { unsafe { ptr[0] } } else { u8(0) }
+	is_short := len <= 16
 	for {
 		slot := atomic_load_acq_u64(unsafe { &slots[idx] })
 		if slot == 0 {
@@ -736,8 +738,18 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 				cand_ptr = meta.ptr
 				cand_len = int(meta.len)
 			}
-			if _likely_(cand_len == len && mem_eq_ptr_rare(cand_ptr, ptr, len)) {
-				return aid
+			if _likely_(cand_len == len) {
+				if is_short {
+					if _unlikely_(len <= 0) {
+						return aid
+					}
+					if unsafe { cand_ptr[0] } == b0 && (len < 2 || unsafe { cand_ptr[1] == ptr[1] })
+						&& (len < 3 || unsafe { cand_ptr[2] == ptr[2] }) {
+						return aid
+					}
+				} else if mem_eq_simd(cand_ptr, ptr, len) {
+					return aid
+				}
 			}
 		}
 		idx = (idx + 1) & mask

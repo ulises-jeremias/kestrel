@@ -762,7 +762,7 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 		kw_len := match cur_k {
 			.dot_dot_dot_token, .any_keyword { 3 }
 			.true_keyword, .null_keyword, .this_keyword, .this_type, .void_keyword { 4 }
-			.false_keyword, .super_keyword, .never_keyword { 5 }
+			.false_keyword, .super_keyword, .never_keyword, .async_keyword { 5 }
 			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
 			.big_int_keyword {
 				6
@@ -780,6 +780,130 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 				return pos
 			}
 			return -1
+		}
+		clean_no_err := (cur_flags & (ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0
+			&& sf.parse_diagnostics.len == 0
+		match cur_k {
+			.object_literal_expression {
+				if clean_no_err {
+					props := sf.tree.get_list_field_row(cur, &ast.slot_properties)
+					if sf.tree.list_len(props) > 0 {
+						p0 := sf.tree.list_at(props, 0)
+						if p0 != mem.nil_node_id && int(sf.pos(p0)) > pos {
+							return int(sf.pos(p0)) - 1
+						}
+					} else if cur_end - pos == 2 {
+						return pos
+					}
+				}
+				return -1
+			}
+			.array_literal_expression {
+				if clean_no_err {
+					elems := sf.tree.get_list_field_row(cur, &ast.slot_elements)
+					if sf.tree.list_len(elems) > 0 {
+						e0 := sf.tree.list_at(elems, 0)
+						if e0 != mem.nil_node_id && int(sf.pos(e0)) > pos {
+							return int(sf.pos(e0)) - 1
+						}
+					} else if cur_end - pos == 2 {
+						return pos
+					}
+				}
+				return -1
+			}
+			.new_expression {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) >= pos + 3 {
+						return int(sf.pos(expr)) - 3
+					}
+				}
+				return -1
+			}
+			.parenthesized_expression {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) > pos {
+						return int(sf.pos(expr)) - 1
+					}
+				}
+				return -1
+			}
+			.parenthesized_type, .type_assertion_expression {
+				if clean_no_err {
+					tnode := sf.tree.get_node_field_row(cur, &ast.slot_type)
+					if tnode != mem.nil_node_id && int(sf.pos(tnode)) > pos {
+						return int(sf.pos(tnode)) - 1
+					}
+				}
+				return -1
+			}
+			.spread_element, .spread_assignment {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) >= pos + 3 {
+						return int(sf.pos(expr)) - 3
+					}
+				}
+				return -1
+			}
+			.tuple_type {
+				if clean_no_err {
+					elems := sf.tree.get_list_field_row(cur, &ast.slot_elements)
+					if sf.tree.list_len(elems) > 0 {
+						e0 := sf.tree.list_at(elems, 0)
+						if e0 != mem.nil_node_id && int(sf.pos(e0)) > pos {
+							return int(sf.pos(e0)) - 1
+						}
+					}
+				}
+				return -1
+			}
+			.type_literal {
+				if clean_no_err {
+					members := sf.tree.get_list_field_row(cur, &ast.slot_members)
+					if sf.tree.list_len(members) > 0 {
+						m0 := sf.tree.list_at(members, 0)
+						if m0 != mem.nil_node_id && int(sf.pos(m0)) > pos {
+							return int(sf.pos(m0)) - 1
+						}
+					}
+				}
+				return -1
+			}
+			.arrow_function {
+				mods := sf.tree.get_list_field_row(cur, &ast.slot_modifiers)
+				if sf.tree.list_len(mods) > 0 {
+					cur = sf.tree.list_at(mods, 0)
+					continue
+				}
+				tparams := sf.tree.get_list_field_row(cur, &ast.slot_type_parameters)
+				if sf.tree.list_len(tparams) > 0 {
+					if clean_no_err {
+						tp0 := sf.tree.list_at(tparams, 0)
+						if tp0 != mem.nil_node_id && int(sf.pos(tp0)) > pos {
+							return int(sf.pos(tp0)) - 1
+						}
+					}
+					return -1
+				}
+				params := sf.tree.get_list_field_row(cur, &ast.slot_parameters)
+				if sf.tree.list_len(params) > 0 {
+					p0 := sf.tree.list_at(params, 0)
+					if p0 != mem.nil_node_id {
+						if int(sf.pos(p0)) == pos {
+							cur = p0
+							continue
+						}
+						if clean_no_err && int(sf.pos(p0)) > pos {
+							return int(sf.pos(p0)) - 1
+						}
+					}
+				}
+				return -1
+			}
+			else {}
 		}
 		cur = match cur_k {
 			.property_access_expression, .element_access_expression, .call_expression,
@@ -813,19 +937,6 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 					|| sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id {
 					ddd := sf.tree.get_node_field_row(cur, &ast.slot_dot_dot_dot_token)
 					if ddd != mem.nil_node_id { ddd } else { fast_name_of(sf, cur) }
-				} else {
-					mem.nil_node_id
-				}
-			}
-			.arrow_function {
-				if sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id
-					&& sf.tree.get_list_field_row(cur, &ast.slot_type_parameters) <= mem.empty_node_list_id {
-					params := sf.tree.get_list_field_row(cur, &ast.slot_parameters)
-					if sf.tree.list_len(params) == 1 {
-						sf.tree.list_at(params, 0)
-					} else {
-						mem.nil_node_id
-					}
 				} else {
 					mem.nil_node_id
 				}
