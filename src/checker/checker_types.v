@@ -3887,17 +3887,40 @@ fn (mut c Checker) fill_merged_decl_tp_defaults(resolved_sym GlobalSymbolId, tp_
 }
 
 @[noinline]
+fn (mut c Checker) report_unresolved_type_name_error(tname mem.NodeId) mem.TypeId {
+	name_txt := binder.declaration_name_to_string(c.sf, tname)
+	req_lib := known_lib_for_global_identifier(name_txt)
+	if req_lib != '' {
+		c.error_at_node(tname, 2583, name_txt, req_lib)
+	} else {
+		c.error_at_node(tname, 2304, name_txt)
+	}
+	return c.store.error_type
+}
+
+@[noinline]
+fn (mut c Checker) fill_type_ref_default_args_slow(resolved_sym GlobalSymbolId, sym &CompactGlobalSymbol, target mem.TypeId, tp_list []mem.TypeId, targs []mem.TypeId) mem.TypeId {
+	// Ensure merged declarations (e.g. lib.es5.d.ts Uint8Array<T = ArrayBufferLike>) populate defaults
+	if sym.decl_len > 1 && tp_list.any(c.store.get(it).type1 == mem.nil_type_id) {
+		c.fill_merged_decl_tp_defaults(resolved_sym, tp_list)
+	}
+	if targs.len > 0 || tp_list.all(c.store.get(it).type1 != mem.nil_type_id) {
+		eff_args := c.fill_default_type_arguments(tp_list, targs)
+		res_tr := c.store.create_type_reference(target, eff_args)
+		if eff_args.data != targs.data {
+			unsafe {
+				eff_args.free()
+			}
+		}
+		return res_tr
+	}
+	return mem.nil_type_id
+}
+
 fn (mut c Checker) get_type_from_type_reference_with_args(node mem.NodeId, tname mem.NodeId, targs []mem.TypeId) mem.TypeId {
 	sym_id := c.get_resolved_type_symbol(tname, binder.sym_type | binder.sym_alias)
 	if sym_id == nil_global_symbol_id {
-		name_txt := binder.declaration_name_to_string(c.sf, tname)
-		req_lib := known_lib_for_global_identifier(name_txt)
-		if req_lib != '' {
-			c.error_at_node(tname, 2583, name_txt, req_lib)
-		} else {
-			c.error_at_node(tname, 2304, name_txt)
-		}
-		return c.store.error_type
+		return c.report_unresolved_type_name_error(tname)
 	}
 	resolved_sym := c.resolve_alias(sym_id)
 	sym := c.env.get_symbol_compact(resolved_sym)
@@ -3929,29 +3952,10 @@ fn (mut c Checker) get_type_from_type_reference_with_args(node mem.NodeId, tname
 	target := c.get_declared_type_of_symbol(resolved_sym)
 	tp_list := c.get_type_parameters_of_type(target)
 	if tp_list.len > 0 && targs.len < tp_list.len {
-		// Ensure merged declarations (e.g. lib.es5.d.ts Uint8Array<T = ArrayBufferLike>) populate defaults
-		if sym.decl_len > 1 && tp_list.any(c.store.get(it).type1 == mem.nil_type_id) {
-			c.fill_merged_decl_tp_defaults(resolved_sym, tp_list)
-		}
-		if targs.len > 0 {
-			eff_args := c.fill_default_type_arguments(tp_list, targs)
-			res_tr := c.store.create_type_reference(target, eff_args)
-			if eff_args.data != targs.data {
-				unsafe {
-					eff_args.free()
-				}
-			}
-			return res_tr
-		}
-		if tp_list.all(c.store.get(it).type1 != mem.nil_type_id) {
-			eff_args := c.fill_default_type_arguments(tp_list, targs)
-			res_tr := c.store.create_type_reference(target, eff_args)
-			if eff_args.data != targs.data {
-				unsafe {
-					eff_args.free()
-				}
-			}
-			return res_tr
+		filled := c.fill_type_ref_default_args_slow(resolved_sym, sym, target, tp_list,
+			targs)
+		if filled != mem.nil_type_id {
+			return filled
 		}
 	}
 	if targs.len == 0 {
@@ -3980,6 +3984,7 @@ fn (c &Checker) is_nested_structural_type_ref(node mem.NodeId) bool {
 	return false
 }
 
+@[noinline]
 fn (mut c Checker) instantiate_generic_type_alias(resolved_sym GlobalSymbolId, targs []mem.TypeId) mem.TypeId {
 	sym := c.env.get_symbol_compact(resolved_sym)
 	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)

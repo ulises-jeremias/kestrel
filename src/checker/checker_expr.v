@@ -3157,6 +3157,62 @@ fn (c &Checker) type_has_null_and_no_undefined(ty mem.TypeId) bool {
 }
 
 @[noinline]
+fn (mut c Checker) report_nullable_property_access(expr mem.NodeId, obj_ty mem.TypeId) {
+	ename := c.format_expr_name_for_diag(expr)
+	is_only_null := c.type_has_null_and_no_undefined(obj_ty)
+	if ename != '' {
+		code := if is_only_null { u32(18047) } else { u32(18048) }
+		c.error_at_node(expr, code, ename)
+	} else {
+		code := if is_only_null { u32(2531) } else { u32(2532) }
+		c.error_at_node(expr, code)
+	}
+}
+
+@[noinline]
+fn (mut c Checker) check_property_access_module_fast(node mem.NodeId, expr mem.NodeId, atom mem.AtomId, prop_name_in string) mem.TypeId {
+	mut prop_name := prop_name_in
+	expr_sym := c.get_resolved_symbol(expr)
+	if expr_sym != nil_global_symbol_id {
+		rsym_id := c.resolve_alias(expr_sym)
+		rsym_flags := c.env.symbol_flags(rsym_id)
+		if (rsym_flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+			mut exp_gid := if e := c.env.get_export(rsym_id, atom) {
+				e
+			} else {
+				nil_global_symbol_id
+			}
+			if exp_gid == nil_global_symbol_id {
+				if prop_name == '' {
+					prop_name = c.atom_text(atom)
+				}
+				exp_gid = c.lookup_symbol_module_export(rsym_id, prop_name, 0)
+			}
+			if exp_gid == nil_global_symbol_id {
+				if eq := c.env.get_export(rsym_id, c.export_eq_atom) {
+					eq_res := c.resolve_alias(eq)
+					if e := c.env.get_export(eq_res, atom) {
+						exp_gid = e
+					}
+				}
+			}
+			if exp_gid != nil_global_symbol_id {
+				exp_resolved := c.resolve_alias(exp_gid)
+				ef := c.env.symbol_flags(exp_resolved)
+				if (ef & (binder.sym_value | binder.sym_value_module | binder.sym_namespace_module | binder.sym_alias)) != 0 {
+					res_ty := c.get_type_of_symbol(exp_gid)
+					if isnil(c.bf) || c.bf.flows.nodes.len <= 1
+						|| c.bf.flow_of(node) == mem.nil_flow_id {
+						return res_ty
+					}
+					return c.get_flow_type_of_reference(node, res_ty, res_ty, mem.nil_node_id)
+				}
+			}
+		}
+	}
+	return mem.nil_type_id
+}
+
 fn (mut c Checker) check_property_access(node mem.NodeId) mem.TypeId {
 	pv := c.sf.tree.as_property_access_expr(node)
 	mut atom := c.sf.tree.identifier_atom(pv.name)
@@ -3172,44 +3228,10 @@ fn (mut c Checker) check_property_access(node mem.NodeId) mem.TypeId {
 	if pv.question_dot_token == mem.nil_node_id && atom != mem.empty_atom_id {
 		ek := c.sf.kind(pv.expression)
 		if ek == .identifier || ek == .property_access_expression {
-			expr_sym := c.get_resolved_symbol(pv.expression)
-			if expr_sym != nil_global_symbol_id {
-				rsym_id := c.resolve_alias(expr_sym)
-				rsym_flags := c.env.symbol_flags(rsym_id)
-				if (rsym_flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
-					mut exp_gid := if e := c.env.get_export(rsym_id, atom) {
-						e
-					} else {
-						nil_global_symbol_id
-					}
-					if exp_gid == nil_global_symbol_id {
-						if prop_name == '' {
-							prop_name = c.atom_text(atom)
-						}
-						exp_gid = c.lookup_symbol_module_export(rsym_id, prop_name, 0)
-					}
-					if exp_gid == nil_global_symbol_id {
-						if eq := c.env.get_export(rsym_id, c.export_eq_atom) {
-							eq_res := c.resolve_alias(eq)
-							if e := c.env.get_export(eq_res, atom) {
-								exp_gid = e
-							}
-						}
-					}
-					if exp_gid != nil_global_symbol_id {
-						exp_resolved := c.resolve_alias(exp_gid)
-						ef := c.env.symbol_flags(exp_resolved)
-						if (ef & (binder.sym_value | binder.sym_value_module | binder.sym_namespace_module | binder.sym_alias)) != 0 {
-							res_ty := c.get_type_of_symbol(exp_gid)
-							if isnil(c.bf) || c.bf.flows.nodes.len <= 1
-								|| c.bf.flow_of(node) == mem.nil_flow_id {
-								return res_ty
-							}
-							return c.get_flow_type_of_reference(node, res_ty, res_ty,
-								mem.nil_node_id)
-						}
-					}
-				}
+			mod_ty := c.check_property_access_module_fast(node, pv.expression, atom,
+				prop_name)
+			if mod_ty != mem.nil_type_id {
+				return mod_ty
 			}
 		}
 	}
@@ -3232,27 +3254,10 @@ fn (mut c Checker) check_property_access(node mem.NodeId) mem.TypeId {
 				base_ty = non_null
 				base_flags = c.store.flags(base_ty)
 			} else if (c.store.flags(non_null) & tf_never) != 0 {
-				// `x` is null or undefined
-				ename := c.format_expr_name_for_diag(pv.expression)
-				is_only_null := c.type_has_null_and_no_undefined(obj_ty)
-				if ename != '' {
-					code := if is_only_null { u32(18047) } else { u32(18048) }
-					c.error_at_node(pv.expression, code, ename)
-				} else {
-					code := if is_only_null { u32(2531) } else { u32(2532) }
-					c.error_at_node(pv.expression, code)
-				}
+				c.report_nullable_property_access(pv.expression, obj_ty)
 				return c.store.error_type
 			} else {
-				ename := c.format_expr_name_for_diag(pv.expression)
-				is_only_null := c.type_has_null_and_no_undefined(obj_ty)
-				if ename != '' {
-					code := if is_only_null { u32(18047) } else { u32(18048) }
-					c.error_at_node(pv.expression, code, ename)
-				} else {
-					code := if is_only_null { u32(2531) } else { u32(2532) }
-					c.error_at_node(pv.expression, code)
-				}
+				c.report_nullable_property_access(pv.expression, obj_ty)
 				base_ty = non_null
 				base_flags = c.store.flags(base_ty)
 			}
@@ -3320,6 +3325,18 @@ fn (mut c Checker) get_property_on_union_atom(ty mem.TypeId, atom mem.AtomId, pr
 	return res_u
 }
 
+@[noinline]
+fn (mut c Checker) report_private_or_missing_prop_error(err_node mem.NodeId, code u32, atom mem.AtomId, prop_name_in string, ty mem.TypeId) {
+	pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+	if code == 4111 {
+		c.error_at_node(err_node, 4111, pname)
+	} else if code == 18046 {
+		c.error_at_node(err_node, 18046, pname)
+	} else {
+		c.error_at_node(err_node, code, pname, c.type_to_string(ty))
+	}
+}
+
 fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.AtomId, prop_name_in string, err_node mem.NodeId, check_index bool) mem.TypeId {
 	ty := c.unwrap_noinfer_type(ty_in)
 	f := c.store.flags(ty)
@@ -3328,8 +3345,8 @@ fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.
 	}
 	if (f & tf_unknown) != 0 {
 		if err_node != mem.nil_node_id {
-			pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
-			c.error_at_node(err_node, 18046, pname)
+			c.report_private_or_missing_prop_error(err_node, 18046, atom, prop_name_in,
+				ty)
 		}
 		return c.store.error_type
 	}
@@ -3353,8 +3370,8 @@ fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.
 				&& prop_dn != mem.nil_node_id
 				&& (enclosing == prop_dn || c.sf.tree.parent(prop_dn) == enclosing)
 			if !same_class {
-				pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
-				c.error_at_node(err_node, 2341, pname, c.type_to_string(ty))
+				c.report_private_or_missing_prop_error(err_node, 2341, atom, prop_name_in,
+					ty)
 			}
 		}
 		mut pt := prop.prop_type
@@ -3368,8 +3385,8 @@ fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.
 		if idx_ty := c.get_index_type_of_type_by_kind(ty, .string) {
 			if c.env.options.no_property_access_from_index_signature == .ts_true
 				&& err_node != mem.nil_node_id {
-				pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
-				c.error_at_node(err_node, 4111, pname)
+				c.report_private_or_missing_prop_error(err_node, 4111, atom, prop_name_in,
+					ty)
 			}
 			return if c.no_unchecked_indexed_access() {
 				c.get_optional_type(idx_ty, true)
@@ -3380,8 +3397,7 @@ fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.
 	}
 
 	if err_node != mem.nil_node_id && c.can_emit_diag() {
-		pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
-		c.error_at_node(err_node, 2339, pname, c.type_to_string(ty))
+		c.report_private_or_missing_prop_error(err_node, 2339, atom, prop_name_in, ty)
 	}
 	return c.store.error_type
 }
