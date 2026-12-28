@@ -695,32 +695,8 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		}
 	}
 	d0 := if ty == ty_in { d_in } else { c.store.get(ty) }
-	if d0.kind == .type_reference && d0.scalar1 >= 2 && d0.scalar1 <= 4 {
-		mut all_const := true
-		mut has_any_tp := false
-		for i in 0 .. d0.scalar1 {
-			arg := c.store.type_list_at(d0.scalar0 + i)
-			if arg == mem.nil_type_id {
-				continue
-			}
-			ad := c.store.get(arg)
-			if ad.kind == .type_parameter {
-				has_any_tp = true
-				if ctx.find_param_index(arg) >= 0 {
-					return true
-				}
-			} else if (ad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-				if (c.store.known_tp_var_mask_from_data(arg, ad) & 4) == 0 {
-					all_const = false
-				}
-			}
-		}
-		if all_const && !has_any_tp {
-			c.store.set_tp_var_bits(ty, 4)
-			return false
-		}
-	}
-	if d0.kind == .union && d0.scalar1 <= 4 {
+	if (d0.kind == .type_reference && d0.scalar1 >= 2 && d0.scalar1 <= 4)
+		|| (d0.kind == .union && d0.scalar1 <= 4) {
 		mut all_const := true
 		mut has_any_tp := false
 		for i in 0 .. d0.scalar1 {
@@ -757,10 +733,22 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			|| (d0.kind == .object && d0.symbol == nil_global_symbol_id)) {
 		tmask, texact := c.compute_type_tp_mask(ty, 0)
 		if texact && (tmask & ctx.tp_bloom_mask) == 0 {
-			if tmask == 0 && (d0.kind in [.union, .intersection, .tuple, .type_reference]
-				|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
-					&& c.store.get_members_id(ty) != 0)) {
-				c.store.set_tp_var_bits(ty, 4)
+			if tmask == 0 {
+				if d0.kind in [.union, .intersection, .tuple, .type_reference]
+					|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
+						&& c.store.get_members_id(ty) != 0) {
+					c.store.set_tp_var_bits(ty, 4)
+					if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
+						c.store.set_tp_var_bits(ty_in, 4)
+					}
+				}
+			} else if d0.kind !in [.object, .interface]
+				|| (d0.object_flags & of_single_signature_type) != 0
+				|| c.store.get_members_id(ty) != 0 {
+				ctx.has_tp_cache.set(u64(ty), 3)
+				if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
+					ctx.has_tp_cache.set(u64(ty_in), 3)
+				}
 			}
 			return false
 		}
@@ -787,6 +775,14 @@ fn (mut c Checker) ctx_has_tp_slow_walk(mut ctx InferenceContext, ty_in mem.Type
 		if ty != ty_in && !res && !ctx.tp_seen_any_tp && d_in.kind == .type_reference
 			&& d_in.scalar1 == 1 {
 			c.store.set_tp_var_bits(ty_in, 4)
+		} else if ty != ty_in && (d_in.kind == .type_reference && d_in.scalar1 == 1) {
+			ctx.has_tp_cache.set(u64(ty_in), if res {
+				u8(2)
+			} else if ctx.tp_seen_any_tp {
+				u8(3)
+			} else {
+				u8(1)
+			})
 		}
 	}
 	return res
@@ -1915,6 +1911,14 @@ fn (mut c Checker) infer_obj_indices_and_sigs_slow(mut ctx InferenceContext, sou
 }
 
 @[noinline]
+fn (mut c Checker) mark_infer_obj_unrelated_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) {
+	if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+		&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+		ctx.mark_definitely_unrelated(source, target, unrel_tag)
+	}
+}
+
+@[noinline]
 fn (mut c Checker) resolve_members_for_infer_slow(ty mem.TypeId) &ResolvedMembers {
 	return c.resolve_structured_type_members(ty)
 }
@@ -1942,11 +1946,19 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	}
 	if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
 		&& tm.ctor_sigs_len == 0 {
-		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-			&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-			ctx.mark_definitely_unrelated(source, target, unrel_tag)
-		}
+		c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag, cseq0, dseq0,
+			lim0)
 		return
+	}
+	if tm.props_len > 4 {
+		if sm_empty := c.store.get_members(source) {
+			if sm_empty.props_len == 0 && sm_empty.indices_len == 0
+				&& sm_empty.call_sigs_len == 0 && sm_empty.ctor_sigs_len == 0 {
+				c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag,
+					cseq0, dseq0, lim0)
+				return
+			}
+		}
 	}
 	tm_ptr := if tm.props_len > 0 {
 		c.store.props.view_ptr(tm.props_start, tm.props_len)
@@ -2016,10 +2028,8 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		}
 	}
 	if !any_tp {
-		if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-			&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-			ctx.mark_definitely_unrelated(source, target, unrel_tag)
-		}
+		c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag, cseq0, dseq0,
+			lim0)
 		return
 	}
 	if tm.indices_len == 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
@@ -2098,9 +2108,9 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	if tm.indices_len > 0 || (sm.call_sigs_len > 0 && tm.call_sigs_len > 0)
 		|| (sm.ctor_sigs_len > 0 && tm.ctor_sigs_len > 0) {
 		c.infer_obj_indices_and_sigs_slow(mut ctx, source, sm, tm, contravariant, depth)
-	} else if !matched_any && c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
-		&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-		ctx.mark_definitely_unrelated(source, target, unrel_tag)
+	} else if !matched_any {
+		c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag, cseq0, dseq0,
+			lim0)
 	}
 }
 
