@@ -591,10 +591,9 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 				return none
 			}
 			if list_only && !want_hash {
-				ensure_klib_scratch(mut scratch, 4096, 4096)
 				mut got0 := 0
 				for got0 < 4096 {
-					nr := unsafe { C.pread(fd, &u8(scratch.data) + got0, u64(4096 - got0), i64(got0)) }
+					nr := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(scratch.data) + got0), voidptr(i64(4096 - got0))) })
 					if nr < 0 {
 						if C.errno == C.EINTR {
 							continue
@@ -604,7 +603,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					if nr == 0 {
 						break
 					}
-					got0 += int(nr)
+					got0 += nr
 				}
 				if got0 > 40 {
 					unsafe {
@@ -637,7 +636,8 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					}
 				}
 			}
-			if !list_only && (lib_name.starts_with('lib.dom') || lib_name.starts_with('lib.webworker')) {
+			if !list_only && (lib_name.starts_with('lib.dom') || lib_name.starts_with('lib.webworker')
+				|| lib_name.starts_with('lib.es5')) {
 				mut kst := C.stat{}
 				if unsafe { C.fstat(fd, &kst) } == 0 && (kst.st_mode & os.s_ifmt) == os.s_ifreg
 					&& kst.st_size > 256 * 1024 {
@@ -694,7 +694,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					return sf, bf, text, chash, lcnt
 				}
 			}
-			read_cap := if lib_name.starts_with('lib.es5') { 786432 } else { 262144 }
+			read_cap := 262144
 			ensure_klib_scratch(mut scratch, read_cap, read_cap)
 			mut got := 0
 			for got < read_cap {
@@ -1699,7 +1699,13 @@ fn populate_unmanaged_node_pairs_slice(pairs UnalignedBytesView, off int, cnt in
 	end := off + cnt
 	for i := off; i < end; i++ {
 		base := i * 2
-		m.set(pairs.u32_at(base), pairs.u32_at(base + 1))
+		k := pairs.u32_at(base)
+		v := pairs.u32_at(base + 1)
+		if _likely_(k != 0) {
+			m.insert_absent_nonzero(k, v)
+		} else {
+			m.set(0, v)
+		}
 	}
 	return m
 }
@@ -1747,6 +1753,9 @@ fn build_preseed_fallback_remap(snap_preseeded u32, eff_atoms &mem.AtomTable) []
 @[direct_array_access]
 fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys UnalignedBytesView, tbl_vals UnalignedBytesView, snap_preseeded u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId, fast_preseed bool) binder.SymbolTablePool {
 	tbl_n := tbl_lens.len
+	if tbl_n <= 1 {
+		return binder.new_symbol_table_pool_ex(tbl_n, 0, true)
+	}
 	mut small_arena_need := 0
 	mut overflow_n := 0
 	for i in 1 .. tbl_n {
@@ -1758,9 +1767,6 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 		}
 	}
 	mut pool := binder.new_symbol_table_pool_ex(tbl_n, small_arena_need, true)
-	if tbl_n <= 1 {
-		return pool
-	}
 	if small_arena_need > 0 {
 		unsafe {
 			pool.arena_keys.len = small_arena_need
@@ -1844,7 +1850,11 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 						(&mem.AtomId(u_keys.data))[j] = mapped
 						(&mem.SymbolId(u_vals.data))[j] = mem.SymbolId(sv)
 					}
-					u_entries.set(u32(mapped), sv)
+					if _likely_(u32(mapped) != 0) {
+						u_entries.insert_absent_nonzero(u32(mapped), sv)
+					} else {
+						u_entries.set(0, sv)
+					}
 				}
 			} else {
 				for j in 0 .. tlen {
@@ -1856,7 +1866,11 @@ fn populate_symbol_tables_unmanaged(tbl_lens UnalignedBytesView, tbl_keys Unalig
 						(&mem.AtomId(u_keys.data))[j] = mapped
 						(&mem.SymbolId(u_vals.data))[j] = mem.SymbolId(sv)
 					}
-					u_entries.set(u32(mapped), sv)
+					if _likely_(u32(mapped) != 0) {
+						u_entries.insert_absent_nonzero(u32(mapped), sv)
+					} else {
+						u_entries.set(0, sv)
+					}
 				}
 			}
 			ov_idx := u32(pool.overflow.len)
@@ -2046,10 +2060,11 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		}
 	}
 
-	mut bf := unsafe { &binder.BoundFile(malloc(int(sizeof(binder.BoundFile)))) }
-	$if !gcboehm ? {
-		unsafe {
-			C.memset(bf, 0, sizeof(binder.BoundFile))
+	mut bf := unsafe {
+		$if !gcboehm ? {
+			&binder.BoundFile(C.calloc(1, sizeof(binder.BoundFile)))
+		} $else {
+			&binder.BoundFile(malloc(int(sizeof(binder.BoundFile))))
 		}
 	}
 	unsafe {
