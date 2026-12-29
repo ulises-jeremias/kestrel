@@ -260,3 +260,132 @@ const bad: Out1["z"] = { tag: "z", fallback: "wrong" };
 	assert pr1_diag_codes(res_st) == pr1_diag_codes(res_fast)
 	assert pr1_diag_codes(res_fast) == [2322, 2322, 2322, 2322, 2322, 2322, 2322, 2322]
 }
+
+fn test_pr1b_distributive_tag_memo_infer_and_index_guard() {
+	src := '
+interface Rpc<Tag extends string, Payload, Success> {
+	readonly _tag: Tag;
+	readonly payload: Payload;
+	readonly success: Success;
+	mapSuccess<U>(fn: (s: Success) => U): Rpc<Tag, Payload, U>;
+}
+type R1 = Rpc<"a1", { x: 1 }, number>;
+type R2 = Rpc<"a2", { x: 2 }, string>;
+type R3 = Rpc<"a3", { x: 3 }, boolean>;
+type R4 = Rpc<"a4", { x: 4 }, number>;
+type R5 = Rpc<"a5", { x: 5 }, string>;
+type R6 = Rpc<"a6", { x: 6 }, boolean>;
+type R7 = Rpc<"a7", { x: 7 }, number>;
+type R8 = Rpc<"a8", { x: 8 }, string>;
+type R9 = Rpc<"a9", { x: 9 }, boolean>;
+type R10 = Rpc<"a10", { x: 10 }, number>;
+type AllRpcs = R1 | R2 | R3 | R4 | R5 | R6 | R7 | R8 | R9 | R10;
+
+type ExtractTag<R, Tag extends string> =
+	R extends Rpc<infer _Tag extends Tag, infer _P, infer _S> ? R : never;
+type ExtractPayload<R, Tag extends string> =
+	R extends Rpc<Tag, infer P, infer _S> ? P : never;
+
+type P3 = ExtractPayload<AllRpcs, "a3">;
+type P8 = ExtractPayload<AllRpcs, "a8">;
+type T5 = ExtractTag<AllRpcs, "a5">;
+
+const okP3: P3 = { x: 3 };
+const badP3: P3 = { x: 4 };
+const okP8: P8 = { x: 8 };
+const okT5tag: T5["_tag"] = "a5";
+const badT5tag: T5["_tag"] = "a6";
+
+// Index-signature member must never be incorrectly memoized as tag-disjoint never
+interface WildRpc<Tag extends string> {
+	readonly _tag: Tag;
+	[k: string]: unknown;
+}
+type Mixed = AllRpcs | WildRpc<"other">;
+type PickA1 = ExtractTag<Mixed, "a1">;
+const okWild: PickA1 = { _tag: "other", extra: 1 } as any as WildRpc<"other">;
+const badWildCheck: PickA1 = 123;
+'
+	files := [Pr1File{
+		name: '/pr1b_tag_memo.ts'
+		src:  src
+	}]
+	res_st := pr1_check_files(files, pr1_default_opts(), .single_threaded, 1)
+	res_fast := pr1_check_files(files, pr1_default_opts(), .fast, 4)
+	assert pr1_diag_codes(res_st) == pr1_diag_codes(res_fast)
+	// badP3, badT5tag, badWildCheck => 3x TS2322
+	assert pr1_diag_codes(res_st) == [2322, 2322, 2322]
+}
+
+fn test_pr1b_rel_cycle_gate_and_tp_identity_paths() {
+	src := '
+export {};
+interface Box<T> {
+	value: T;
+	next?: Box<T>;
+}
+type IsBoxOf<T, U> = T extends Box<U> ? "yes" : "no";
+type Check1 = IsBoxOf<Box<number>, number>;
+type Check2 = IsBoxOf<Box<string>, number>;
+const ok1: Check1 = "yes";
+const ok2: Check2 = "no";
+const bad1: Check1 = "no";
+
+type KeysWrap<T> = { [K in keyof T]: Uppercase<K & string> };
+type KW = KeysWrap<{ foo: number; bar: string }>;
+const okKw: KW = { foo: "FOO", bar: "BAR" };
+const badKw: KW = { foo: "bar", bar: "BAR" };
+
+type RecAlias<T> = T extends { inner: infer U } ? RecAlias<U> : T;
+type Leaf = RecAlias<{ inner: { inner: boolean } }>;
+const okLeaf: Leaf = true;
+const badLeaf: Leaf = 42;
+'
+	mut files := []Pr1File{}
+	for i in 0 .. 4 {
+		files << Pr1File{
+			name: '/pr1b_rel_${i}.ts'
+			src:  src.replace('Check1', 'Check1_${i}').replace('Check2', 'Check2_${i}').replace('KW',
+				'KW_${i}').replace('Leaf', 'Leaf_${i}')
+		}
+	}
+	res_st := pr1_check_files(files, pr1_default_opts(), .single_threaded, 1)
+	res_fast := pr1_check_files(files, pr1_default_opts(), .fast, 4)
+	assert pr1_diag_codes(res_st) == pr1_diag_codes(res_fast)
+	assert pr1_diag_codes(res_st) == [2322, 2322, 2322, 2322, 2322, 2322, 2322, 2322, 2322, 2322,
+		2322, 2322]
+}
+
+fn test_pr1b_unannotated_fn_cond_work_parity() {
+	router_src := '
+export function makeConfig<T extends Record<string, { path: string }>>(routes: T) {
+	return { routes, count: 1 as const, tag: "router" as const };
+}
+export function getRouter(prefix: string) {
+	const r1 = { path: prefix + "/home" };
+	const r2 = { path: prefix + "/settings" };
+	const r3 = { path: prefix + "/about" };
+	return makeConfig({ r1, r2, r3 });
+}
+export type AppRouter = ReturnType<typeof getRouter>;
+'
+	mut files := [Pr1File{
+		name: '/router.ts'
+		src:  router_src
+	}]
+	for i in 0 .. 6 {
+		files << Pr1File{
+			name: '/consumer_${i}.ts'
+			src:  '
+import type { AppRouter } from "./router";
+type HasHome<R> = R extends { routes: { r1: infer X } } ? X : never;
+const ok_${i}: HasHome<AppRouter> = { path: "/x" };
+const bad_${i}: HasHome<AppRouter> = { path: 123 };
+'
+		}
+	}
+	res_st := pr1_check_files(files, pr1_default_opts(), .single_threaded, 1)
+	res_fast := pr1_check_files(files, pr1_default_opts(), .fast, 6)
+	assert pr1_diag_codes(res_st) == pr1_diag_codes(res_fast)
+	assert pr1_diag_codes(res_fast) == [2322, 2322, 2322, 2322, 2322, 2322]
+}
