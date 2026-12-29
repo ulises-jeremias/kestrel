@@ -96,7 +96,7 @@ fn (mut g GuardMapU64[V]) delete(key u64) bool {
 	}
 	if g.over.count() > 0 && g.over.delete(key) {
 		if g.over.count() == 0 {
-			g.over.clear()
+			g.over.free()
 		}
 		return true
 	}
@@ -112,7 +112,9 @@ fn (g &GuardMapU64[V]) count() int {
 fn (mut g GuardMapU64[V]) clear() {
 	g.len = 0
 	if g.over.count() > 0 {
-		g.over.clear()
+		g.over.free()
+	} else {
+		g.over.free()
 	}
 }
 
@@ -761,7 +763,13 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		unsafe { nil }
 	}
 	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](sig_cap) } else { unsafe { nil } }
-	res_sym_l1_cap := if is_tiny_prog { 2048 } else { 8192 }
+	res_sym_l1_cap := if is_tiny_prog {
+		2048
+	} else if is_small_prog {
+		4096
+	} else {
+		8192
+	}
 	res_sym_l1_ptr := if use_l1 {
 		mem.alloc_noscan_array[ResSymL1Slot](res_sym_l1_cap)
 	} else {
@@ -770,9 +778,9 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	fast_nt_cap := if is_tiny_prog {
 		256
 	} else if is_small_prog {
-		1024
+		512
 	} else {
-		2048
+		1024
 	}
 	eval_mapped_cap := if use_l1 && !is_tiny_prog { 64 } else { 0 }
 	mut c := unsafe { &Checker(nil) }
@@ -1359,27 +1367,19 @@ fn (mut c Checker) reset_per_file_caches() {
 	for k in c.inf_ctx_used .. c.inf_ctx_pool.len {
 		if c.inf_ctx_pool[k].has_tp_cache.count() > ht_cap {
 			c.inf_ctx_pool[k].has_tp_cache.clear()
-			if !shared_mode {
-				c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
-			}
+			c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
 		}
 		if c.inf_ctx_pool[k].visited_pos.count() > ht_cap {
 			c.inf_ctx_pool[k].visited_pos.clear()
-			if !shared_mode {
-				c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
-			}
+			c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
 		}
 		if c.inf_ctx_pool[k].visited_neg.count() > ht_cap {
 			c.inf_ctx_pool[k].visited_neg.clear()
-			if !shared_mode {
-				c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
-			}
+			c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
 		}
 		if c.inf_ctx_pool[k].tp_seen.count() > ts_cap {
 			c.inf_ctx_pool[k].tp_seen.clear()
-			if !shared_mode {
-				c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
-			}
+			c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
 		}
 	}
 	inst_cap := if shared_mode { u64(131072) } else { u64(65536) }
@@ -1401,9 +1401,11 @@ fn (mut c Checker) reset_per_file_caches() {
 		c.object_prop_cache.shrink_to_fit()
 	}
 	if c.tag_memo_map.count() > memo_cap {
-		c.tag_memo_map.clear()
-		c.tag_memo_map.shrink_to_fit()
-		c.tag_memo_entries.clear()
+		c.tag_memo_map.free()
+		unsafe {
+			c.tag_memo_entries.free()
+		}
+		c.tag_memo_entries = []TagMemoEntry{}
 	}
 	if c.evaluated_mapped_types.count() > memo_cap {
 		c.evaluated_mapped_types.clear()
@@ -1424,32 +1426,244 @@ fn (mut c Checker) reset_per_file_caches() {
 	if shared_mode {
 		if c.has_tp_cache.count() > 65536 {
 			c.has_tp_cache.clear()
+			c.has_tp_cache.shrink_to_fit()
 		}
 		if c.outer_tp_cache.count() > 65536 {
 			c.outer_tp_cache.clear()
+			c.outer_tp_cache.shrink_to_fit()
 		}
 		if c.object_has_tp_cache.count() > 65536 {
 			c.object_has_tp_cache.clear()
+			c.object_has_tp_cache.shrink_to_fit()
 		}
 		if c.object_free_tp_cache.count() > 65536 {
 			c.object_free_tp_cache.clear()
+			c.object_free_tp_cache.shrink_to_fit()
 		}
 		if c.index_type_l1.count() > 16384 {
 			c.index_type_l1.clear()
+			c.index_type_l1.shrink_to_fit()
 		}
 		if c.indexed_access_l1.count() > 16384 {
 			c.indexed_access_l1.clear()
+			c.indexed_access_l1.shrink_to_fit()
 		}
 		if c.lazy_props.len > 32768 {
-			c.lazy_props.clear()
-			c.lazy_prop_map.clear()
+			unsafe {
+				c.lazy_props.free()
+			}
+			c.lazy_props = []PropertyInfo{}
+			c.lazy_prop_map.free()
 		}
 	} else {
 		if c.lazy_props.len > 8192 {
-			c.lazy_props.clear()
-			c.lazy_prop_map.clear()
-			c.lazy_prop_map.shrink_to_fit()
+			unsafe {
+				c.lazy_props.free()
+			}
+			c.lazy_props = []PropertyInfo{}
+			c.lazy_prop_map.free()
 		}
+	}
+	if c.flow_state_entries.len == 0 && c.flow_state_entries.cap > 4096 {
+		unsafe {
+			c.flow_state_entries.free()
+		}
+		c.flow_state_entries = []FlowStateCacheEntry{}
+		c.flow_state_map.free()
+	}
+}
+
+fn (mut c Checker) shrink_scratch_pools() {
+	if c.flow_depth == 0 {
+		if c.flow_node_bloom.cap > 1024 {
+			unsafe {
+				c.flow_node_bloom.free()
+			}
+			c.flow_node_bloom = []u64{}
+		}
+		if c.flow_reach_bloom.cap > 1024 {
+			unsafe {
+				c.flow_reach_bloom.free()
+			}
+			c.flow_reach_bloom = []u64{}
+		}
+		if c.flow_node_opaque.cap > 4096 {
+			unsafe {
+				c.flow_node_opaque.free()
+			}
+			c.flow_node_opaque = []u8{}
+		}
+		if c.flow_reach_opaque.cap > 4096 {
+			unsafe {
+				c.flow_reach_opaque.free()
+			}
+			c.flow_reach_opaque = []u8{}
+		}
+		if c.flow_start_jump.cap > 1024 {
+			unsafe {
+				c.flow_start_jump.free()
+			}
+			c.flow_start_jump = []u32{}
+		}
+		if c.flow_skip_file >= 0 {
+			c.flow_skip_file = -1
+			c.flow_skip_steps_file = -1
+		}
+		for i in 2 .. c.flow_visited_pool.len {
+			c.flow_visited_pool[i].free()
+			unsafe {
+				c.flow_state_pool[i].extra_atoms.free()
+			}
+			c.flow_state_pool[i].extra_atoms = []mem.AtomId{}
+			c.flow_state_pool[i].flow_arena.free()
+		}
+		for i in 0 .. 2 {
+			if c.flow_visited_pool[i].count() == 0 {
+				c.flow_visited_pool[i].shrink_to_fit()
+			}
+			if c.flow_state_pool[i].extra_atoms.cap > 128 {
+				unsafe {
+					c.flow_state_pool[i].extra_atoms.free()
+				}
+				c.flow_state_pool[i].extra_atoms = []mem.AtomId{}
+			}
+			if c.flow_state_pool[i].flow_arena.capacity_bytes() > 65536 {
+				c.flow_state_pool[i].flow_arena.free()
+			}
+		}
+	}
+	if c.deferred_buf_pool_len > 0 {
+		mut kept := 0
+		for i in 0 .. c.deferred_buf_pool_len {
+			if kept < 2 && c.deferred_buf_pool[i].cap <= 256 {
+				if kept != i {
+					c.deferred_buf_pool[kept] = c.deferred_buf_pool[i]
+					c.deferred_buf_pool[i] = []DeferredCheckItem{}
+				}
+				kept++
+			} else {
+				unsafe {
+					c.deferred_buf_pool[i].free()
+				}
+				c.deferred_buf_pool[i] = []DeferredCheckItem{}
+			}
+		}
+		c.deferred_buf_pool_len = kept
+	}
+	if c.rel_scratch_used == 0 {
+		for i in 1 .. c.rel_scratch_pool.len {
+			unsafe {
+				c.rel_scratch_pool[i].source_stack.free()
+				c.rel_scratch_pool[i].target_stack.free()
+				c.rel_scratch_pool[i].source_identities.free()
+				c.rel_scratch_pool[i].target_identities.free()
+				c.rel_scratch_pool[i].maybe_keys.free()
+				c.rel_scratch_pool[i].error_args.free()
+			}
+			c.rel_scratch_pool[i].source_stack = []mem.TypeId{}
+			c.rel_scratch_pool[i].target_stack = []mem.TypeId{}
+			c.rel_scratch_pool[i].source_identities = []u64{}
+			c.rel_scratch_pool[i].target_identities = []u64{}
+			c.rel_scratch_pool[i].maybe_keys = []u64{}
+			c.rel_scratch_pool[i].error_args = []string{}
+			c.rel_scratch_pool[i].maybe_set.free()
+		}
+		if c.rel_scratch_pool[0].source_stack.cap > 512 {
+			unsafe {
+				c.rel_scratch_pool[0].source_stack.free()
+			}
+			c.rel_scratch_pool[0].source_stack = []mem.TypeId{}
+		}
+		if c.rel_scratch_pool[0].target_stack.cap > 512 {
+			unsafe {
+				c.rel_scratch_pool[0].target_stack.free()
+			}
+			c.rel_scratch_pool[0].target_stack = []mem.TypeId{}
+		}
+		if c.rel_scratch_pool[0].maybe_keys.cap > 512 {
+			unsafe {
+				c.rel_scratch_pool[0].maybe_keys.free()
+			}
+			c.rel_scratch_pool[0].maybe_keys = []u64{}
+		}
+		if c.rel_scratch_pool[0].maybe_set.count() == 0 {
+			c.rel_scratch_pool[0].maybe_set.shrink_to_fit()
+		}
+	}
+	if c.inf_ctx_used == 0 {
+		for k in 2 .. c.inf_ctx_pool.len {
+			c.inf_ctx_pool[k].free()
+			c.inf_ctx_pool[k] = InferenceContext{}
+		}
+		for k in 0 .. 2 {
+			if c.inf_ctx_pool[k].has_tp_cache.count() > 2048 {
+				c.inf_ctx_pool[k].has_tp_cache.clear()
+				c.inf_ctx_pool[k].has_tp_cache.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].visited_pos.count() > 2048 {
+				c.inf_ctx_pool[k].visited_pos.clear()
+				c.inf_ctx_pool[k].visited_pos.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].visited_neg.count() > 2048 {
+				c.inf_ctx_pool[k].visited_neg.clear()
+				c.inf_ctx_pool[k].visited_neg.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].tp_seen.count() > 256 {
+				c.inf_ctx_pool[k].tp_seen.clear()
+				c.inf_ctx_pool[k].tp_seen.shrink_to_fit()
+			}
+			if c.inf_ctx_pool[k].arena.capacity_bytes() > 65536 {
+				c.inf_ctx_pool[k].arena.free()
+			}
+			if c.inf_ctx_pool[k].scratch_arena.capacity_bytes() > 65536 {
+				c.inf_ctx_pool[k].scratch_arena.free()
+			}
+		}
+	}
+	if c.tp_seen_scratch.count() == 0 {
+		c.tp_seen_scratch.shrink_to_fit()
+	}
+	if c.union_seen_scratch.count() == 0 {
+		c.union_seen_scratch.shrink_to_fit()
+	}
+	if c.infer_seen_scratch.count() == 0 {
+		c.infer_seen_scratch.shrink_to_fit()
+	}
+	if c.flow_seen_scratch.count() == 0 {
+		c.flow_seen_scratch.shrink_to_fit()
+	}
+	if c.reassigned_flow_syms.count() == 0 {
+		c.reassigned_flow_syms.shrink_to_fit()
+	}
+	if c.active_fn_expr_nodes.len == 0 && c.active_fn_expr_nodes.cap > 256 {
+		unsafe {
+			c.active_fn_expr_nodes.free()
+		}
+		c.active_fn_expr_nodes = []u64{}
+	}
+	if c.collected_rets.len == 0 && c.collected_rets.cap > 256 {
+		unsafe {
+			c.collected_rets.free()
+		}
+		c.collected_rets = []mem.TypeId{}
+	}
+	if c.collected_yields.len == 0 && c.collected_yields.cap > 256 {
+		unsafe {
+			c.collected_yields.free()
+		}
+		c.collected_yields = []mem.TypeId{}
+	}
+	if c.active_alias_frames.len == 0 && c.active_alias_frames.cap > 128 {
+		unsafe {
+			c.active_alias_frames.free()
+		}
+		c.active_alias_frames = []ActiveAliasFrame{}
+	}
+	if c.active_alias_args.len == 0 && c.active_alias_args.cap > 256 {
+		unsafe {
+			c.active_alias_args.free()
+		}
+		c.active_alias_args = []mem.TypeId{}
 	}
 }
 
