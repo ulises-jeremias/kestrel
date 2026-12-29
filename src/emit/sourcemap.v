@@ -80,6 +80,19 @@ pub fn new_source_map_generator(file string, source_root string, sources_directo
 	}
 }
 
+@[inline]
+fn new_empty_source_map_generator() SourceMapGenerator {
+	return SourceMapGenerator{
+		source_to_source_index:   map[string]int{}
+		name_to_name_index:       map[string]int{}
+		mappings:                 strings.new_builder(0)
+		pending_source_index:     source_index_not_set
+		pending_source_line:      -1
+		pending_source_character: -1
+		pending_name_index:       name_index_not_set
+	}
+}
+
 // add_source implements the emit add source operation.
 pub fn (mut gen SourceMapGenerator) add_source(file_name string) int {
 	source := if gen.sources_directory_path.len > 0 {

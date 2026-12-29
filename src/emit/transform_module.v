@@ -289,9 +289,45 @@ fn (mut t ModuleTransformer) visit_esm_node(node mem.NodeId) mem.NodeId {
 			}
 		}
 	}
-	return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-		return t.visit_esm_node(id)
-	})
+	return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_esm_node_cb)
+}
+
+fn visit_esm_node_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &ModuleTransformer(state) }
+	return t.visit_esm_node(id)
+}
+
+fn rewrite_cjs_expr_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &ModuleTransformer(state) }
+	return t.rewrite_cjs_expr(id)
+}
+
+fn rewrite_cjs_class_member_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &ModuleTransformer(state) }
+	mk := t.ctx.kind(id)
+	if mk == .property_declaration {
+		pname := t.ctx.name_of(id)
+		new_pname := if t.ctx.kind(pname) == .computed_property_name {
+			t.rewrite_cjs_expr(pname)
+		} else {
+			pname
+		}
+		init := t.ctx.initializer_of(id)
+		new_init := t.rewrite_cjs_expr(init)
+		if new_pname == pname && new_init == init {
+			return id
+		}
+		mut mres := id
+		if new_pname != pname {
+			mres = clone_node_setting_slot_row(mut t.ctx, mres, &ast.slot_name, u32(new_pname))
+		}
+		if new_init != init {
+			mres = clone_node_setting_slot_row(mut t.ctx, mres, &ast.slot_initializer,
+				u32(new_init))
+		}
+		return mres
+	}
+	return t.rewrite_cjs_expr(id)
 }
 
 fn (mut t ModuleTransformer) maybe_rewrite_specifier(spec_node mem.NodeId) mem.NodeId {
@@ -347,18 +383,226 @@ pub fn rewrite_relative_ts_extension(specifier string) string {
 
 // ── CommonJS Transformation ───────────────────────────────────────────────────
 
+@[noinline]
+fn (mut t ModuleTransformer) collect_cjs_hoisted_exports(items []mem.NodeId) []string {
+	mut hoisted_void_names := []string{}
+	if t.has_export_equals {
+		return hoisted_void_names
+	}
+	mut seen_void_names := map[string]bool{}
+	for item in items {
+		ik := t.ctx.kind(item)
+		if ik == .variable_statement && t.ctx.has_modifier(item, ast.mf_export) {
+			vlist := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
+			for d in t.ctx.list_slice(t.ctx.get_list_field_row(vlist, &ast.slot_declarations)) {
+				d_name := t.ctx.name_of(d)
+				init := t.ctx.initializer_of(d)
+				if t.ctx.kind(d_name) == .identifier {
+					nstr := t.ctx.text_of(d_name)
+					if nstr !in seen_void_names {
+						seen_void_names[nstr] = true
+						hoisted_void_names << nstr
+					}
+					t.cjs_exported_names[nstr] = true
+					init_k := if init != mem.nil_node_id {
+						t.ctx.kind(init)
+					} else {
+						ast.SyntaxKind.unknown
+					}
+					if init == mem.nil_node_id || (init_k != .arrow_function
+						&& init_k != .function_expression && init_k != .class_expression) {
+						t.cjs_exported_vars[nstr] = true
+					}
+				} else {
+					t.collect_binding_names(d_name, mut hoisted_void_names, mut seen_void_names)
+				}
+			}
+		} else if ik == .class_declaration && t.ctx.has_modifier(item, ast.mf_export)
+			&& !t.ctx.has_modifier(item, ast.mf_default) {
+			name := t.ctx.name_of(item)
+			if name != mem.nil_node_id {
+				nstr := t.ctx.text_of(name)
+				if nstr !in seen_void_names {
+					seen_void_names[nstr] = true
+					hoisted_void_names << nstr
+				}
+				t.cjs_exported_names[nstr] = true
+			}
+		}
+	}
+	return hoisted_void_names
+}
+
+@[noinline]
+fn (mut t ModuleTransformer) flush_cjs_kept_decls(mut out []mem.NodeId, vflags ast.NodeFlags, mut k_decls []mem.NodeId, mut k_exps []mem.NodeId) {
+	if k_decls.len > 0 {
+		new_vlist := t.f.new_variable_declaration_list(t.f.new_node_list(k_decls), vflags)
+		out << t.f.new_variable_statement(mem.nil_node_list_id, new_vlist)
+		k_decls.clear()
+	}
+	for es in k_exps {
+		out << es
+	}
+	k_exps.clear()
+}
+
+@[noinline]
+fn (mut t ModuleTransformer) transform_cjs_variable_statement(item mem.NodeId, mut out []mem.NodeId) {
+	if !t.ctx.has_modifier(item, ast.mf_export) {
+		out << t.rewrite_cjs_expr(item)
+		return
+	}
+	vlist := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
+	vflags := t.ctx.flags(vlist)
+	decls := t.ctx.list_slice(t.ctx.get_list_field_row(vlist, &ast.slot_declarations))
+	mut kept_decls := []mem.NodeId{}
+	mut kept_export_stmts := []mem.NodeId{}
+	for d in decls {
+		d_name := t.ctx.name_of(d)
+		init := t.ctx.initializer_of(d)
+		if t.ctx.kind(d_name) == .identifier {
+			nstr := t.ctx.text_of(d_name)
+			if nstr in t.cjs_exported_vars {
+				t.flush_cjs_kept_decls(mut out, vflags, mut kept_decls, mut kept_export_stmts)
+				if init != mem.nil_node_id {
+					prop_id := t.f.new_identifier(nstr)
+					t.ctx.set_original(prop_id, d_name)
+					lhs := t.f.new_property_access_expression(t.f.new_identifier('exports'),
+						prop_id)
+					assign := t.f.new_assignment(lhs, t.rewrite_cjs_expr(init))
+					t.ctx.set_original(assign, d)
+					stmt_out := t.f.new_expression_statement(assign)
+					t.ctx.set_original(stmt_out, item)
+					t.ctx.add_emit_flags(stmt_out, ef_no_leading_source_map)
+					out << stmt_out
+				}
+				continue
+			}
+		}
+		kept_decls << t.rewrite_cjs_expr(d)
+		t.append_binding_exports(d_name, mut kept_export_stmts)
+	}
+	t.flush_cjs_kept_decls(mut out, vflags, mut kept_decls, mut kept_export_stmts)
+}
+
+@[noinline]
+fn (mut t ModuleTransformer) transform_cjs_import_equals(item mem.NodeId, mut out []mem.NodeId) {
+	mref := t.ctx.get_node_field_row(item, &ast.slot_module_reference)
+	if t.ctx.kind(mref) != .external_module_reference {
+		out << item
+		return
+	}
+	name := t.ctx.name_of(item)
+	spec_node := t.cjs_require_specifier(t.ctx.expression_of(mref))
+	req_call := t.f.new_call_expression(t.f.new_identifier('require'), mem.nil_node_id,
+		mem.nil_node_list_id, t.f.new_node_list([spec_node]))
+	vdecl := t.f.new_variable_declaration(name, mem.nil_node_id, mem.nil_node_id, req_call)
+	vlist := t.f.new_variable_declaration_list(t.f.new_node_list([vdecl]), ast.nf_none)
+	out << t.f.new_variable_statement(mem.nil_node_list_id, vlist)
+	if t.ctx.has_modifier(item, ast.mf_export) {
+		exp_prop := t.f.new_property_access_expression(t.f.new_identifier('exports'),
+			name)
+		out << t.f.new_expression_statement(t.f.new_assignment(exp_prop, name))
+	}
+}
+
+@[noinline]
+fn (mut t ModuleTransformer) transform_cjs_function_decl(item mem.NodeId, mut out []mem.NodeId, mut deferred_hoisted_exports []mem.NodeId) {
+	if !t.ctx.has_modifier(item, ast.mf_export) {
+		out << t.rewrite_cjs_expr(item)
+		return
+	}
+	is_def := t.ctx.has_modifier(item, ast.mf_default)
+	name := t.ctx.name_of(item)
+	mut stripped := clone_node_with_new_modifiers(mut t.ctx, item, strip_modifiers(mut t.ctx,
+		t.ctx.modifiers_of(item), ast.mf_export | ast.mf_default))
+	if name != mem.nil_node_id {
+		stripped = clone_node_setting_slot_row(mut t.ctx, stripped, &ast.slot_name, u32(t.f.new_identifier(t.ctx.text_of(name))))
+		t.ctx.set_original(stripped, item)
+	}
+	out << t.rewrite_cjs_expr(stripped)
+	if is_def {
+		if name != mem.nil_node_id {
+			lhs := t.f.new_property_access_str(t.f.new_identifier('exports'), 'default')
+			out << t.f.new_expression_statement(t.f.new_assignment(lhs, name))
+		}
+	} else if name != mem.nil_node_id {
+		nstr := t.ctx.text_of(name)
+		t.cjs_exported_names[nstr] = true
+		lhs := t.f.new_property_access_str(t.f.new_identifier('exports'), nstr)
+		deferred_hoisted_exports << t.f.new_expression_statement(t.f.new_assignment(lhs,
+			t.f.new_identifier(nstr)))
+	}
+}
+
+@[noinline]
+fn (mut t ModuleTransformer) transform_cjs_class_decl(item mem.NodeId, mut out []mem.NodeId) {
+	if !t.ctx.has_modifier(item, ast.mf_export) {
+		out << t.rewrite_cjs_expr(item)
+		return
+	}
+	is_def := t.ctx.has_modifier(item, ast.mf_default)
+	stripped := clone_node_with_new_modifiers(mut t.ctx, item, strip_modifiers(mut t.ctx,
+		t.ctx.modifiers_of(item), ast.mf_export | ast.mf_default))
+	out << t.rewrite_cjs_expr(stripped)
+	name := t.ctx.name_of(item)
+	if name != mem.nil_node_id {
+		nstr := t.ctx.text_of(name)
+		exp_name := if is_def { 'default' } else { nstr }
+		if !is_def {
+			t.cjs_exported_names[nstr] = true
+		}
+		lhs := t.f.new_property_access_str(t.f.new_identifier('exports'), exp_name)
+		out << t.f.new_expression_statement(t.f.new_assignment(lhs, t.f.new_identifier(nstr)))
+	}
+}
+
+@[noinline]
+fn (mut t ModuleTransformer) prepend_cjs_hoisted_exports(out []mem.NodeId, hoisted_void_names []string, deferred_hoisted_exports []mem.NodeId) []mem.NodeId {
+	mut hoisted_void_stmts := []mem.NodeId{}
+	if hoisted_void_names.len > 0 {
+		chunk_size := 50
+		for i := 0; i < hoisted_void_names.len; i += chunk_size {
+			end_idx := if i + chunk_size < hoisted_void_names.len {
+				i + chunk_size
+			} else {
+				hoisted_void_names.len
+			}
+			mut rhs := t.f.new_void_expression(t.f.new_numeric_literal('0'))
+			for j := end_idx - 1; j >= i; j-- {
+				lhs := t.f.new_property_access_str(t.f.new_identifier('exports'), hoisted_void_names[j])
+				rhs = t.f.new_assignment(lhs, rhs)
+			}
+			hoisted_void_stmts << t.f.new_expression_statement(rhs)
+		}
+	}
+	insert_at := if t.need_es_module_marker && !t.has_export_equals { 1 } else { 0 }
+	mut merged := []mem.NodeId{cap: out.len + hoisted_void_stmts.len + deferred_hoisted_exports.len}
+	for i := 0; i < insert_at && i < out.len; i++ {
+		merged << out[i]
+	}
+	for hs in hoisted_void_stmts {
+		merged << hs
+	}
+	for de in deferred_hoisted_exports {
+		merged << de
+	}
+	for i := insert_at; i < out.len; i++ {
+		merged << out[i]
+	}
+	return merged
+}
+
 fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, items []mem.NodeId) mem.NodeId {
 	if !t.has_module_syntax {
 		return sf_node
 	}
-
 	if t.opts.compiler_options.always_strict.is_true_or_unknown() {
 		t.ctx.need_use_strict = true
 	}
 
 	mut out := []mem.NodeId{cap: items.len + 4}
 	if t.need_es_module_marker && !t.has_export_equals {
-		// Object.defineProperty(exports, "__esModule", { value: true });
 		odp := t.f.new_property_access_str(t.f.new_identifier('Object'), 'defineProperty')
 		desc := t.f.new_object_literal_expression(t.f.new_node_list([
 			t.f.new_property_assignment(t.f.new_identifier('value'), t.f.new_token(.true_keyword)),
@@ -372,51 +616,7 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 		out << t.f.new_expression_statement(call)
 	}
 
-	mut hoisted_void_names := []string{}
-	mut seen_void_names := map[string]bool{}
-	if !t.has_export_equals {
-		for item in items {
-			ik := t.ctx.kind(item)
-			if ik == .variable_statement && t.ctx.has_modifier(item, ast.mf_export) {
-				vlist := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
-				for d in t.ctx.list_slice(t.ctx.get_list_field_row(vlist, &ast.slot_declarations)) {
-					d_name := t.ctx.name_of(d)
-					init := t.ctx.initializer_of(d)
-					if t.ctx.kind(d_name) == .identifier {
-						nstr := t.ctx.text_of(d_name)
-						if nstr !in seen_void_names {
-							seen_void_names[nstr] = true
-							hoisted_void_names << nstr
-						}
-						t.cjs_exported_names[nstr] = true
-						init_k := if init != mem.nil_node_id {
-							t.ctx.kind(init)
-						} else {
-							ast.SyntaxKind.unknown
-						}
-						if init == mem.nil_node_id || (init_k != .arrow_function
-							&& init_k != .function_expression && init_k != .class_expression) {
-							t.cjs_exported_vars[nstr] = true
-						}
-					} else {
-						t.collect_binding_names(d_name, mut hoisted_void_names, mut seen_void_names)
-					}
-				}
-			} else if ik == .class_declaration && t.ctx.has_modifier(item, ast.mf_export)
-				&& !t.ctx.has_modifier(item, ast.mf_default) {
-				name := t.ctx.name_of(item)
-				if name != mem.nil_node_id {
-					nstr := t.ctx.text_of(name)
-					if nstr !in seen_void_names {
-						seen_void_names[nstr] = true
-						hoisted_void_names << nstr
-					}
-					t.cjs_exported_names[nstr] = true
-				}
-			}
-		}
-	}
-
+	hoisted_void_names := t.collect_cjs_hoisted_exports(items)
 	mut deferred_hoisted_exports := []mem.NodeId{}
 
 	for item in items {
@@ -426,154 +626,40 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 				out << item
 			}
 			.import_declaration {
-				expanded := t.lower_cjs_import(item)
-				for s in expanded {
+				for s in t.lower_cjs_import(item) {
 					out << s
 				}
 			}
 			.import_equals_declaration {
-				mref := t.ctx.get_node_field_row(item, &ast.slot_module_reference)
-				if t.ctx.kind(mref) == .external_module_reference {
-					name := t.ctx.name_of(item)
-					spec_node := t.cjs_require_specifier(t.ctx.expression_of(mref))
-					req_call := t.f.new_call_expression(t.f.new_identifier('require'),
-						mem.nil_node_id, mem.nil_node_list_id, t.f.new_node_list([spec_node]))
-					vdecl := t.f.new_variable_declaration(name, mem.nil_node_id, mem.nil_node_id,
-						req_call)
-					vlist := t.f.new_variable_declaration_list(t.f.new_node_list([vdecl]),
-						ast.nf_none)
-					out << t.f.new_variable_statement(mem.nil_node_list_id, vlist)
-					if t.ctx.has_modifier(item, ast.mf_export) {
-						exp_prop := t.f.new_property_access_expression(t.f.new_identifier('exports'),
-							name)
-						out << t.f.new_expression_statement(t.f.new_assignment(exp_prop,
-							name))
-					}
-				} else {
-					out << item
-				}
+				t.transform_cjs_import_equals(item, mut out)
 			}
 			.export_assignment {
 				expr := t.rewrite_cjs_expr(t.ctx.expression_of(item))
-				if t.ctx.has_bit(item, ast.nb_is_export_equals) {
-					lhs := t.f.new_property_access_str(t.f.new_identifier('module'), 'exports')
-					out << t.f.new_expression_statement(t.f.new_assignment(lhs, expr))
+				lhs := t.f.new_property_access_str(t.f.new_identifier(if t.ctx.has_bit(item,
+					ast.nb_is_export_equals) {
+					'module'
 				} else {
-					lhs := t.f.new_property_access_str(t.f.new_identifier('exports'), 'default')
-					out << t.f.new_expression_statement(t.f.new_assignment(lhs, expr))
-				}
+					'exports'
+				}), if t.ctx.has_bit(item, ast.nb_is_export_equals) {
+					'exports'
+				} else {
+					'default'
+				})
+				out << t.f.new_expression_statement(t.f.new_assignment(lhs, expr))
 			}
 			.export_declaration {
-				expanded := t.lower_cjs_export(item)
-				for s in expanded {
+				for s in t.lower_cjs_export(item) {
 					out << s
 				}
 			}
 			.variable_statement {
-				is_exp := t.ctx.has_modifier(item, ast.mf_export)
-				if is_exp {
-					vlist := t.ctx.get_node_field_row(item, &ast.slot_declaration_list)
-					vflags := t.ctx.flags(vlist)
-					decls := t.ctx.list_slice(t.ctx.get_list_field_row(vlist, &ast.slot_declarations))
-					mut kept_decls := []mem.NodeId{}
-					mut kept_export_stmts := []mem.NodeId{}
-					flush_kept := fn [mut t, mut out, vflags] (mut k_decls []mem.NodeId, mut k_exps []mem.NodeId) {
-						if k_decls.len > 0 {
-							new_vlist := t.f.new_variable_declaration_list(t.f.new_node_list(k_decls),
-								vflags)
-							out << t.f.new_variable_statement(mem.nil_node_list_id, new_vlist)
-							k_decls.clear()
-						}
-						for es in k_exps {
-							out << es
-						}
-						k_exps.clear()
-					}
-					for d in decls {
-						d_name := t.ctx.name_of(d)
-						init := t.ctx.initializer_of(d)
-						if t.ctx.kind(d_name) == .identifier {
-							nstr := t.ctx.text_of(d_name)
-							if nstr in t.cjs_exported_vars {
-								flush_kept(mut kept_decls, mut kept_export_stmts)
-								if init != mem.nil_node_id {
-									prop_id := t.f.new_identifier(nstr)
-									t.ctx.set_original(prop_id, d_name)
-									lhs := t.f.new_property_access_expression(t.f.new_identifier('exports'),
-										prop_id)
-									assign := t.f.new_assignment(lhs, t.rewrite_cjs_expr(init))
-									t.ctx.set_original(assign, d)
-									stmt_out := t.f.new_expression_statement(assign)
-									t.ctx.set_original(stmt_out, item)
-									t.ctx.add_emit_flags(stmt_out, ef_no_leading_source_map)
-									out << stmt_out
-								}
-								continue
-							}
-						}
-						rewritten_d := t.rewrite_cjs_expr(d)
-						kept_decls << rewritten_d
-						t.append_binding_exports(d_name, mut kept_export_stmts)
-					}
-					flush_kept(mut kept_decls, mut kept_export_stmts)
-				} else {
-					out << t.rewrite_cjs_expr(item)
-				}
+				t.transform_cjs_variable_statement(item, mut out)
 			}
 			.function_declaration {
-				is_exp := t.ctx.has_modifier(item, ast.mf_export)
-				is_def := t.ctx.has_modifier(item, ast.mf_default)
-				if is_exp {
-					name := t.ctx.name_of(item)
-					mut stripped := clone_node_with_new_modifiers(mut t.ctx, item, strip_modifiers(mut t.ctx,
-						t.ctx.modifiers_of(item), ast.mf_export | ast.mf_default))
-					if name != mem.nil_node_id {
-						stripped = clone_node_setting_slot_row(mut t.ctx, stripped, &ast.slot_name,
-							u32(t.f.new_identifier(t.ctx.text_of(name))))
-						t.ctx.set_original(stripped, item)
-					}
-					out << t.rewrite_cjs_expr(stripped)
-					if is_def {
-						lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
-							'default')
-						val := if name != mem.nil_node_id { name } else { stripped }
-						if name != mem.nil_node_id {
-							out << t.f.new_expression_statement(t.f.new_assignment(lhs,
-								val))
-						}
-					} else if name != mem.nil_node_id {
-						nstr := t.ctx.text_of(name)
-						t.cjs_exported_names[nstr] = true
-						lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
-							nstr)
-						deferred_hoisted_exports << t.f.new_expression_statement(t.f.new_assignment(lhs,
-							t.f.new_identifier(nstr)))
-					}
-				} else {
-					out << t.rewrite_cjs_expr(item)
-				}
+				t.transform_cjs_function_decl(item, mut out, mut deferred_hoisted_exports)
 			}
 			.class_declaration {
-				is_exp := t.ctx.has_modifier(item, ast.mf_export)
-				is_def := t.ctx.has_modifier(item, ast.mf_default)
-				if is_exp {
-					stripped := clone_node_with_new_modifiers(mut t.ctx, item, strip_modifiers(mut t.ctx,
-						t.ctx.modifiers_of(item), ast.mf_export | ast.mf_default))
-					out << t.rewrite_cjs_expr(stripped)
-					name := t.ctx.name_of(item)
-					if name != mem.nil_node_id {
-						nstr := t.ctx.text_of(name)
-						exp_name := if is_def { 'default' } else { nstr }
-						if !is_def {
-							t.cjs_exported_names[nstr] = true
-						}
-						lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
-							exp_name)
-						out << t.f.new_expression_statement(t.f.new_assignment(lhs, t.f.new_identifier(nstr)))
-					}
-				} else {
-					out << t.rewrite_cjs_expr(item)
-				}
+				t.transform_cjs_class_decl(item, mut out)
 			}
 			else {
 				out << t.rewrite_cjs_expr(item)
@@ -581,45 +667,14 @@ fn (mut t ModuleTransformer) transform_commonjs_source_file(sf_node mem.NodeId, 
 		}
 	}
 
-	if hoisted_void_names.len > 0 || deferred_hoisted_exports.len > 0 {
-		// Prepend hoisted `exports.x = void 0;` and hoisted function exports right after Object.defineProperty (TS7 convention)
-		mut hoisted_void_stmts := []mem.NodeId{}
-		if hoisted_void_names.len > 0 {
-			chunk_size := 50
-			for i := 0; i < hoisted_void_names.len; i += chunk_size {
-				end_idx := if i + chunk_size < hoisted_void_names.len {
-					i + chunk_size
-				} else {
-					hoisted_void_names.len
-				}
-				mut rhs := t.f.new_void_expression(t.f.new_numeric_literal('0'))
-				for j := end_idx - 1; j >= i; j-- {
-					lhs := t.f.new_property_access_str(t.f.new_identifier('exports'),
-						hoisted_void_names[j])
-					rhs = t.f.new_assignment(lhs, rhs)
-				}
-				hoisted_void_stmts << t.f.new_expression_statement(rhs)
-			}
-		}
-		mut insert_at := if t.need_es_module_marker && !t.has_export_equals { 1 } else { 0 }
-		mut merged := []mem.NodeId{cap: out.len + hoisted_void_stmts.len + deferred_hoisted_exports.len}
-		for i := 0; i < insert_at && i < out.len; i++ {
-			merged << out[i]
-		}
-		for hs in hoisted_void_stmts {
-			merged << hs
-		}
-		for de in deferred_hoisted_exports {
-			merged << de
-		}
-		for i := insert_at; i < out.len; i++ {
-			merged << out[i]
-		}
-		out = merged.clone()
+	final_out := if hoisted_void_names.len > 0 || deferred_hoisted_exports.len > 0 {
+		t.prepend_cjs_hoisted_exports(out, hoisted_void_names, deferred_hoisted_exports)
+	} else {
+		out
 	}
 
 	eof := t.ctx.get_node_field_row(sf_node, &ast.slot_end_of_file_token)
-	res := t.f.new_source_file(t.f.new_node_list(out), eof)
+	res := t.f.new_source_file(t.f.new_node_list(final_out), eof)
 	t.ctx.set_original(res, sf_node)
 	return res
 }
@@ -665,20 +720,20 @@ fn (mut t ModuleTransformer) append_binding_exports(name_node mem.NodeId, mut ou
 fn (mut t ModuleTransformer) make_module_var_name(specifier string) string {
 	t.import_counter++
 	base := fs.remove_any_file_extension(fs.get_base_file_name(specifier))
-	mut clean := ''
+	mut clean := []u8{cap: base.len}
 	for i := 0; i < base.len; i++ {
 		b := base[i]
 		if (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || b == `_` || b == `$`
-			|| (clean != '' && b >= `0` && b <= `9`) {
-			clean += [b].bytestr()
+			|| (clean.len > 0 && b >= `0` && b <= `9`) {
+			clean << b
 		} else {
-			clean += '_'
+			clean << `_`
 		}
 	}
-	if clean == '' {
-		clean = 'mod'
+	if clean.len == 0 {
+		return 'mod_${t.import_counter}'
 	}
-	return '${clean}_${t.import_counter}'
+	return '${clean.bytestr()}_${t.import_counter}'
 }
 
 fn (mut t ModuleTransformer) cjs_require_specifier(spec_node mem.NodeId) mem.NodeId {
@@ -1001,9 +1056,8 @@ fn (mut t ModuleTransformer) rewrite_cjs_expr(node mem.NodeId) mem.NodeId {
 				}
 			}
 			t.push_shadows(shadows)
-			new_stmts := visit_node_list(mut t.ctx, stmts, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.rewrite_cjs_expr(id)
-			})
+			new_stmts := visit_node_list_ctx(mut t.ctx, stmts, unsafe { voidptr(&t) },
+				rewrite_cjs_expr_cb)
 			t.pop_shadows(shadows)
 			if new_stmts == stmts {
 				return node
@@ -1040,9 +1094,8 @@ fn (mut t ModuleTransformer) rewrite_cjs_expr(node mem.NodeId) mem.NodeId {
 				t.collect_shadow_binding_names(t.ctx.name_of(p), mut shadows)
 			}
 			t.push_shadows(shadows)
-			new_params := visit_node_list(mut t.ctx, params, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.rewrite_cjs_expr(id)
-			})
+			new_params := visit_node_list_ctx(mut t.ctx, params, unsafe { voidptr(&t) },
+				rewrite_cjs_expr_cb)
 			body := t.ctx.body_of(node)
 			new_body := t.rewrite_cjs_expr(body)
 			t.pop_shadows(shadows)
@@ -1067,37 +1120,11 @@ fn (mut t ModuleTransformer) rewrite_cjs_expr(node mem.NodeId) mem.NodeId {
 			}
 			t.push_shadows(shadows)
 			heritage := t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses)
-			new_heritage := visit_node_list(mut t.ctx, heritage, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.rewrite_cjs_expr(id)
-			})
+			new_heritage := visit_node_list_ctx(mut t.ctx, heritage, unsafe { voidptr(&t) },
+				rewrite_cjs_expr_cb)
 			members := t.ctx.members_of(node)
-			new_members := visit_node_list(mut t.ctx, members, fn [mut t] (id mem.NodeId) mem.NodeId {
-				mk := t.ctx.kind(id)
-				if mk == .property_declaration {
-					pname := t.ctx.name_of(id)
-					new_pname := if t.ctx.kind(pname) == .computed_property_name {
-						t.rewrite_cjs_expr(pname)
-					} else {
-						pname
-					}
-					init := t.ctx.initializer_of(id)
-					new_init := t.rewrite_cjs_expr(init)
-					if new_pname == pname && new_init == init {
-						return id
-					}
-					mut mres := id
-					if new_pname != pname {
-						mres = clone_node_setting_slot_row(mut t.ctx, mres, &ast.slot_name,
-							u32(new_pname))
-					}
-					if new_init != init {
-						mres = clone_node_setting_slot_row(mut t.ctx, mres, &ast.slot_initializer,
-							u32(new_init))
-					}
-					return mres
-				}
-				return t.rewrite_cjs_expr(id)
-			})
+			new_members := visit_node_list_ctx(mut t.ctx, members, unsafe { voidptr(&t) },
+				rewrite_cjs_class_member_cb)
 			t.pop_shadows(shadows)
 			if new_heritage == heritage && new_members == members {
 				return node
@@ -1118,9 +1145,8 @@ fn (mut t ModuleTransformer) rewrite_cjs_expr(node mem.NodeId) mem.NodeId {
 			expr := t.ctx.expression_of(node)
 			new_expr := t.rewrite_cjs_expr(expr)
 			args := t.ctx.arguments_of(node)
-			new_args := visit_node_list(mut t.ctx, args, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.rewrite_cjs_expr(id)
-			})
+			new_args := visit_node_list_ctx(mut t.ctx, args, unsafe { voidptr(&t) },
+				rewrite_cjs_expr_cb)
 			if new_expr == expr && new_args == args {
 				return node
 			}
@@ -1133,9 +1159,7 @@ fn (mut t ModuleTransformer) rewrite_cjs_expr(node mem.NodeId) mem.NodeId {
 			return res
 		}
 		else {
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.rewrite_cjs_expr(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, rewrite_cjs_expr_cb)
 		}
 	}
 }

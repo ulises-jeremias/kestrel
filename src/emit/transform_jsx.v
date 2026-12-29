@@ -57,11 +57,14 @@ pub fn transform_jsx(mut ctx EmitContext, root mem.NodeId, resolver EmitResolver
 	return t.visit_source_file(root)
 }
 
+fn visit_jsx_node_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &JsxTransformer(state) }
+	return t.visit(id)
+}
+
 fn (mut t JsxTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	stmts := t.ctx.statements_of(sf_node)
-	new_stmts := visit_node_list(mut t.ctx, stmts, fn [mut t] (id mem.NodeId) mem.NodeId {
-		return t.visit(id)
-	})
+	new_stmts := visit_node_list_ctx(mut t.ctx, stmts, unsafe { voidptr(&t) }, visit_jsx_node_cb)
 	mut final_stmts := new_stmts
 	// Inject automatic JSX runtime imports for react-jsx / react-jsxdev
 	if (t.mode == .react_jsx || t.mode == .react_jsxdev)
@@ -144,9 +147,7 @@ fn (mut t JsxTransformer) visit(node mem.NodeId) mem.NodeId {
 				return res
 			}
 			else {
-				return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-					return t.visit(id)
-				})
+				return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_jsx_node_cb)
 			}
 		}
 	}
@@ -175,9 +176,7 @@ fn (mut t JsxTransformer) visit(node mem.NodeId) mem.NodeId {
 			return res
 		}
 		else {
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_jsx_node_cb)
 		}
 	}
 }

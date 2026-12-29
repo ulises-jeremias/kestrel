@@ -233,9 +233,7 @@ fn (mut t EsTransformer) visit(node mem.NodeId) mem.NodeId {
 			if k == .call_expression && t.target == .es5 {
 				return t.visit_call_es5(node)
 			}
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		}
 		.function_declaration {
 			return t.visit_function_like(node, true)
@@ -261,34 +259,26 @@ fn (mut t EsTransformer) visit(node mem.NodeId) mem.NodeId {
 			if t.target == .es5 {
 				return t.lower_for_of_es5(node)
 			}
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		}
 		.array_literal_expression {
 			if t.target == .es5 && t.list_has_spread(t.ctx.elements_of(node)) {
 				return t.lower_array_spread_es5(node)
 			}
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		}
 		.object_literal_expression {
 			if int(t.target) < int(tsmod.ScriptTarget.es2018)
 				&& t.list_has_spread_assignment(t.ctx.properties_of(node)) {
 				return t.lower_object_spread(node)
 			}
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		}
 		.template_expression {
 			if t.target == .es5 {
 				return t.lower_template_es5(node)
 			}
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		}
 		.no_substitution_template_literal {
 			if t.target == .es5 {
@@ -299,19 +289,25 @@ fn (mut t EsTransformer) visit(node mem.NodeId) mem.NodeId {
 			return node
 		}
 		else {
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		}
 	}
 }
 
+fn visit_es_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &EsTransformer(state) }
+	return t.visit(id)
+}
+
+fn replace_await_es_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &EsTransformer(state) }
+	return t.replace_await_with_yield(id)
+}
+
 fn (mut t EsTransformer) visit_variable_declaration_list(node mem.NodeId) mem.NodeId {
 	flags := t.ctx.flags(node)
-	new_decls := visit_node_list(mut t.ctx, t.ctx.get_list_field_row(node, &ast.slot_declarations),
-		fn [mut t] (id mem.NodeId) mem.NodeId {
-			return t.visit(id)
-		})
+	new_decls := visit_node_list_ctx(mut t.ctx, t.ctx.get_list_field_row(node, &ast.slot_declarations),
+		unsafe { voidptr(&t) }, visit_es_cb)
 	mut new_flags := flags
 	if t.target == .es5 && (flags & (ast.nf_let | ast.nf_const)) != 0 {
 		new_flags = flags & ~(ast.nf_let | ast.nf_const)
@@ -425,9 +421,8 @@ fn (mut t EsTransformer) lower_optional_chain(node mem.NodeId) mem.NodeId {
 				&ast.slot_argument_expression)))
 		}
 		.call_expression {
-			args := visit_node_list(mut t.ctx, t.ctx.arguments_of(node), fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit(id)
-			})
+			args := visit_node_list_ctx(mut t.ctx, t.ctx.arguments_of(node), unsafe { voidptr(&t) },
+				visit_es_cb)
 			t.f.new_call_expression(base, mem.nil_node_id, mem.nil_node_list_id, args)
 		}
 		else {
@@ -459,9 +454,8 @@ fn (mut t EsTransformer) extract_optional_base(node mem.NodeId) mem.NodeId {
 	}
 	if k == .call_expression {
 		inner := t.extract_optional_base(t.ctx.expression_of(node))
-		args := visit_node_list(mut t.ctx, t.ctx.arguments_of(node), fn [mut t] (id mem.NodeId) mem.NodeId {
-			return t.visit(id)
-		})
+		args := visit_node_list_ctx(mut t.ctx, t.ctx.arguments_of(node), unsafe { voidptr(&t) },
+			visit_es_cb)
 		return t.f.new_call_expression(inner, mem.nil_node_id, mem.nil_node_list_id, args)
 	}
 	return t.visit(node)
@@ -535,9 +529,7 @@ fn (mut t EsTransformer) replace_await_with_yield(node mem.NodeId) mem.NodeId {
 		t.ctx.set_original(res, node)
 		return res
 	}
-	return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-		return t.replace_await_with_yield(id)
-	})
+	return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, replace_await_es_cb)
 }
 
 fn (mut t EsTransformer) visit_arrow_function(node mem.NodeId) mem.NodeId {
@@ -579,23 +571,21 @@ fn (mut t EsTransformer) visit_arrow_function(node mem.NodeId) mem.NodeId {
 
 // ── Class Fields, Static Blocks, Decorators & ES5 Class Lowering ──────────────
 
-fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem.NodeId {
-	class_decs, stripped_class_mods := filter_decorators(mut t.ctx, t.ctx.modifiers_of(node))
-	members := t.ctx.list_slice(t.ctx.members_of(node))
-	name_node := t.ctx.name_of(node)
-	class_name := if name_node != mem.nil_node_id { t.ctx.text_of(name_node) } else { '_class' }
-
+@[noinline]
+fn (t &EsTransformer) scan_class_lowering_needs(members []mem.NodeId, need_lower_fields bool, need_lower_static_blocks bool) (bool, bool, bool) {
 	mut has_member_decs := false
 	mut has_static_blocks := false
 	mut has_fields_to_lower := false
-	need_lower_fields := !t.use_define_class_fields || int(t.target) < int(tsmod.ScriptTarget.es2022)
-	need_lower_static_blocks := int(t.target) < int(tsmod.ScriptTarget.es2022)
-
 	for m in members {
 		mk := t.ctx.kind(m)
-		m_decs, _ := filter_decorators(mut t.ctx, t.ctx.modifiers_of(m))
-		if m_decs.len > 0 {
-			has_member_decs = true
+		m_mods := t.ctx.modifiers_of(m)
+		if m_mods > mem.empty_node_list_id && t.ctx.list_len(m_mods) > 0 {
+			for mod_id in t.ctx.list_slice(m_mods) {
+				if t.ctx.kind(mod_id) == .decorator {
+					has_member_decs = true
+					break
+				}
+			}
 		}
 		if (mk == .method_declaration || mk == .constructor || mk == .set_accessor
 			|| mk == .get_accessor) && t.has_param_decorators(t.ctx.parameters_of(m)) {
@@ -612,12 +602,113 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			}
 		}
 	}
+	return has_member_decs, has_static_blocks, has_fields_to_lower
+}
+
+@[noinline]
+fn (mut t EsTransformer) emit_legacy_member_metadata_and_decorate(node mem.NodeId, m mem.NodeId, mk ast.SyntaxKind, class_name string, m_decs []mem.NodeId, param_dec_exprs []mem.NodeId, is_static bool) mem.NodeId {
+	mut extra_p := if t.experimental_decorators {
+		param_dec_exprs.clone()
+	} else {
+		[]mem.NodeId{}
+	}
+	if t.experimental_decorators && t.emit_decorator_metadata {
+		orig_m := t.ctx.most_original(m)
+		meta_m := if orig_m != mem.nil_node_id { orig_m } else { m }
+		if mk == .method_declaration {
+			extra_p << t.make_metadata_call('design:type', t.f.new_identifier('Function'))
+			extra_p << t.make_metadata_call('design:paramtypes', t.serialize_params_for_metadata(t.ctx.parameters_of(meta_m),
+				node))
+			extra_p << t.make_metadata_call('design:returntype', t.serialize_type_for_metadata(t.ctx.type_of(meta_m),
+				node, true))
+		} else {
+			mut acc_type := t.ctx.type_of(meta_m)
+			if acc_type == mem.nil_node_id && mk == .set_accessor {
+				ps := t.ctx.list_slice(t.ctx.parameters_of(meta_m))
+				if ps.len > 0 {
+					acc_type = t.ctx.type_of(ps[0])
+				}
+			}
+			extra_p << t.make_metadata_call('design:type', t.serialize_type_for_metadata(acc_type,
+				node, false))
+		}
+	}
+	return t.build_legacy_member_decorate(class_name, t.ctx.name_of(m), m_decs, extra_p,
+		is_static, false)
+}
+
+@[noinline]
+fn (mut t EsTransformer) emit_class_decorations_tail(node mem.NodeId, stripped_class_mods mem.NodeListId, name_node mem.NodeId, class_name string, kept_members []mem.NodeId, class_decs []mem.NodeId, ctor_param_dec_exprs []mem.NodeId, ctor_node mem.NodeId, static_stmts []mem.NodeId, decorate_stmts []mem.NodeId) []mem.NodeId {
+	has_decorations := class_decs.len > 0
+		|| (t.experimental_decorators && ctor_param_dec_exprs.len > 0)
+	is_named_export := has_decorations && t.ctx.has_modifier(node, ast.mf_export)
+		&& !t.ctx.has_modifier(node, ast.mf_default) && class_name.len > 0
+
+	mut out := []mem.NodeId{cap: 1 + static_stmts.len + decorate_stmts.len + 2}
+	if is_named_export {
+		expr_mods := strip_modifiers(mut t.ctx, stripped_class_mods, ast.mf_export)
+		cls_expr := t.f.new_class_expression(expr_mods, name_node, mem.nil_node_list_id,
+			t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
+		t.ctx.set_original(cls_expr, node)
+		vdecl := t.f.new_variable_declaration(t.f.new_identifier(class_name), mem.nil_node_id,
+			mem.nil_node_id, cls_expr)
+		vlist := t.f.new_variable_declaration_list(t.f.new_node_list([vdecl]), ast.nf_let)
+		out << t.f.new_variable_statement(mem.nil_node_list_id, vlist)
+	} else {
+		new_class := t.f.new_class_declaration(stripped_class_mods, name_node, mem.nil_node_list_id,
+			t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
+		t.ctx.set_original(new_class, node)
+		out << new_class
+	}
+	for ss in static_stmts {
+		out << ss
+	}
+	for ds in decorate_stmts {
+		out << ds
+	}
+	if has_decorations {
+		if t.experimental_decorators || class_decs.len == 0 {
+			mut extra_cp := if t.experimental_decorators {
+				ctor_param_dec_exprs.clone()
+			} else {
+				[]mem.NodeId{}
+			}
+			if t.experimental_decorators && t.emit_decorator_metadata
+				&& ctor_node != mem.nil_node_id {
+				orig_ctor := t.ctx.most_original(ctor_node)
+				meta_ctor := if orig_ctor != mem.nil_node_id { orig_ctor } else { ctor_node }
+				extra_cp << t.make_metadata_call('design:paramtypes', t.serialize_params_for_metadata(t.ctx.parameters_of(meta_ctor),
+					node))
+			}
+			out << t.build_legacy_class_decorate(class_name, class_decs, extra_cp)
+		} else {
+			out << t.build_es_class_decorate(class_name, class_decs)
+		}
+	}
+	if is_named_export {
+		spec := t.f.new_export_specifier(false, mem.nil_node_id, t.f.new_identifier(class_name))
+		clause := t.f.new_named_exports(t.f.new_node_list([spec]))
+		out << t.f.new_export_declaration(mem.nil_node_list_id, false, clause, mem.nil_node_id,
+			mem.nil_node_id)
+	}
+	return out
+}
+
+fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem.NodeId {
+	class_decs, stripped_class_mods := filter_decorators(mut t.ctx, t.ctx.modifiers_of(node))
+	members := t.ctx.list_slice(t.ctx.members_of(node))
+	name_node := t.ctx.name_of(node)
+	class_name := if name_node != mem.nil_node_id { t.ctx.text_of(name_node) } else { '_class' }
+
+	need_lower_fields := !t.use_define_class_fields
+		|| int(t.target) < int(tsmod.ScriptTarget.es2022)
+	need_lower_static_blocks := int(t.target) < int(tsmod.ScriptTarget.es2022)
+	has_member_decs, has_static_blocks, has_fields_to_lower := t.scan_class_lowering_needs(members,
+		need_lower_fields, need_lower_static_blocks)
 
 	if class_decs.len == 0 && !has_member_decs && !has_static_blocks && !has_fields_to_lower
 		&& t.target != .es5 {
-		visited := visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-			return t.visit(id)
-		})
+		visited := visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 		return [visited]
 	}
 
@@ -626,7 +717,7 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 	mut decorate_stmts := []mem.NodeId{}
 	mut ctor_param_dec_exprs := []mem.NodeId{}
 	mut ctor_node := mem.nil_node_id
-	mut kept_members := []mem.NodeId{}
+	mut kept_members := []mem.NodeId{cap: members.len}
 
 	for m in members {
 		mk := t.ctx.kind(m)
@@ -672,7 +763,6 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 				}
 				continue
 			}
-			// Keep ES2022 class field without decorators
 			nm := if m_decs.len > 0 {
 				clone_node_with_new_modifiers(mut t.ctx, m, m_rest_mods)
 			} else {
@@ -682,7 +772,6 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			continue
 		}
 
-		// Methods, accessors, constructor
 		mut cleaned := if m_decs.len > 0 {
 			clone_node_with_new_modifiers(mut t.ctx, m, m_rest_mods)
 		} else {
@@ -708,114 +797,32 @@ fn (mut t EsTransformer) visit_class_declaration_to_stmts(node mem.NodeId) []mem
 			}
 		} else if mk == .method_declaration || mk == .get_accessor || mk == .set_accessor {
 			if m_decs.len > 0 || (t.experimental_decorators && param_dec_exprs.len > 0) {
-				mut extra_p := if t.experimental_decorators {
-					param_dec_exprs.clone()
-				} else {
-					[]mem.NodeId{}
-				}
-				if t.experimental_decorators && t.emit_decorator_metadata {
-					orig_m := t.ctx.most_original(m)
-					meta_m := if orig_m != mem.nil_node_id { orig_m } else { m }
-					if mk == .method_declaration {
-						extra_p << t.make_metadata_call('design:type', t.f.new_identifier('Function'))
-						extra_p << t.make_metadata_call('design:paramtypes', t.serialize_params_for_metadata(t.ctx.parameters_of(meta_m),
-							node))
-						extra_p << t.make_metadata_call('design:returntype', t.serialize_type_for_metadata(t.ctx.type_of(meta_m),
-							node, true))
-					} else {
-						mut acc_type := t.ctx.type_of(meta_m)
-						if acc_type == mem.nil_node_id && mk == .set_accessor {
-							ps := t.ctx.list_slice(t.ctx.parameters_of(meta_m))
-							if ps.len > 0 {
-								acc_type = t.ctx.type_of(ps[0])
-							}
-						}
-						extra_p << t.make_metadata_call('design:type', t.serialize_type_for_metadata(acc_type,
-							node, false))
-					}
-				}
-				decorate_stmts << t.build_legacy_member_decorate(class_name, t.ctx.name_of(m),
-					m_decs, extra_p, is_static, false)
+				decorate_stmts << t.emit_legacy_member_metadata_and_decorate(node, m,
+					mk, class_name, m_decs, param_dec_exprs, is_static)
 			}
 		}
 		cleaned = t.visit(cleaned)
 		kept_members << cleaned
 	}
 
-	// Inject instance field initializers into constructor if any
 	if instance_inits.len > 0 {
 		kept_members = t.inject_instance_inits_into_ctor(kept_members, instance_inits)
 	}
-
-	// Check ES5 class downleveling
 	if t.target == .es5 {
 		return t.lower_class_es5(node, stripped_class_mods, class_name, kept_members,
 			class_decs, ctor_param_dec_exprs, static_stmts, decorate_stmts)
 	}
-
-	has_decorations := class_decs.len > 0 || (t.experimental_decorators && ctor_param_dec_exprs.len > 0)
-	is_named_export := has_decorations && t.ctx.has_modifier(node, ast.mf_export)
-		&& !t.ctx.has_modifier(node, ast.mf_default) && class_name.len > 0
-
-	mut out := []mem.NodeId{}
-	if is_named_export {
-		expr_mods := strip_modifiers(mut t.ctx, stripped_class_mods, ast.mf_export)
-		cls_expr := t.f.new_class_expression(expr_mods, name_node, mem.nil_node_list_id,
-			t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
-		t.ctx.set_original(cls_expr, node)
-		vdecl := t.f.new_variable_declaration(t.f.new_identifier(class_name), mem.nil_node_id,
-			mem.nil_node_id, cls_expr)
-		vlist := t.f.new_variable_declaration_list(t.f.new_node_list([vdecl]), ast.nf_let)
-		out << t.f.new_variable_statement(mem.nil_node_list_id, vlist)
-	} else {
-		new_class := t.f.new_class_declaration(stripped_class_mods, name_node, mem.nil_node_list_id,
-			t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), t.f.new_node_list(kept_members))
-		t.ctx.set_original(new_class, node)
-		out << new_class
-	}
-	for ss in static_stmts {
-		out << ss
-	}
-	for ds in decorate_stmts {
-		out << ds
-	}
-	if has_decorations {
-		if t.experimental_decorators || class_decs.len == 0 {
-			mut extra_cp := if t.experimental_decorators {
-				ctor_param_dec_exprs.clone()
-			} else {
-				[]mem.NodeId{}
-			}
-			if t.experimental_decorators && t.emit_decorator_metadata && ctor_node != mem.nil_node_id {
-				orig_ctor := t.ctx.most_original(ctor_node)
-				meta_ctor := if orig_ctor != mem.nil_node_id { orig_ctor } else { ctor_node }
-				extra_cp << t.make_metadata_call('design:paramtypes', t.serialize_params_for_metadata(t.ctx.parameters_of(meta_ctor),
-					node))
-			}
-			out << t.build_legacy_class_decorate(class_name, class_decs, extra_cp)
-		} else {
-			out << t.build_es_class_decorate(class_name, class_decs)
-		}
-	}
-	if is_named_export {
-		spec := t.f.new_export_specifier(false, mem.nil_node_id, t.f.new_identifier(class_name))
-		clause := t.f.new_named_exports(t.f.new_node_list([spec]))
-		out << t.f.new_export_declaration(mem.nil_node_list_id, false, clause, mem.nil_node_id,
-			mem.nil_node_id)
-	}
-	return out
+	return t.emit_class_decorations_tail(node, stripped_class_mods, name_node, class_name,
+		kept_members, class_decs, ctor_param_dec_exprs, ctor_node, static_stmts, decorate_stmts)
 }
 
 fn (mut t EsTransformer) visit_class_expression(node mem.NodeId) mem.NodeId {
 	class_decs, stripped_mods := filter_decorators(mut t.ctx, t.ctx.modifiers_of(node))
 	if class_decs.len == 0 && t.target != .es5 {
-		return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-			return t.visit(id)
-		})
+		return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 	}
-	members := visit_node_list(mut t.ctx, t.ctx.members_of(node), fn [mut t] (id mem.NodeId) mem.NodeId {
-		return t.visit(id)
-	})
+	members := visit_node_list_ctx(mut t.ctx, t.ctx.members_of(node), unsafe { voidptr(&t) },
+		visit_es_cb)
 	res := t.f.new_class_expression(stripped_mods, t.ctx.name_of(node), mem.nil_node_list_id,
 		t.ctx.get_list_field_row(node, &ast.slot_heritage_clauses), members)
 	t.ctx.set_original(res, node)
@@ -1288,9 +1295,7 @@ fn (mut t EsTransformer) lower_object_spread(node mem.NodeId) mem.NodeId {
 fn (mut t EsTransformer) visit_call_es5(node mem.NodeId) mem.NodeId {
 	args := t.ctx.arguments_of(node)
 	if !t.list_has_spread(args) {
-		return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-			return t.visit(id)
-		})
+		return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_es_cb)
 	}
 	expr := t.visit(t.ctx.expression_of(node))
 	spread_arr := t.lower_array_spread_es5(t.f.new_array_literal_expression(args, false))

@@ -81,7 +81,11 @@ pub fn (mut w EmitTextWriter) write_raw_byte(b u8) {
 
 // write implements the emit write operation.
 pub fn (mut w EmitTextWriter) write(s string) {
-	if s == '' {
+	if s.len == 0 {
+		return
+	}
+	if s.len == 1 {
+		w.write_raw_byte(s[0])
 		return
 	}
 	w.flush_indent()
@@ -115,16 +119,27 @@ pub fn (mut w EmitTextWriter) write(s string) {
 	}
 }
 
+// write_ascii_single_line writes a non-empty single-line ASCII string without scanning for newlines or UTF-8.
+@[inline]
+pub fn (mut w EmitTextWriter) write_ascii_single_line(s string) {
+	if s.len == 0 {
+		return
+	}
+	w.flush_indent()
+	w.buf.write_string(s)
+	w.utf16_col += s.len
+}
+
 // write_punct implements the emit write punct operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_punct(s string) {
-	w.write(s)
+	w.write_ascii_single_line(s)
 }
 
 // write_keyword implements the emit write keyword operation.
 @[inline]
 pub fn (mut w EmitTextWriter) write_keyword(s string) {
-	w.write(s)
+	w.write_ascii_single_line(s)
 }
 
 // write_space implements the emit write space operation.
@@ -205,9 +220,13 @@ pub fn new_printer(ctx &EmitContext, opts PrinterOptions, sm_file string, sm_sou
 	} else {
 		opts.source_map || opts.inline_source_map
 	}
-	mut sm := new_source_map_generator(sm_file, opts.source_root, sm_source_dir, fs.ComparePathsOptions{
-		use_case_sensitive_file_names: true
-	})
+	mut sm := if enable_sm {
+		new_source_map_generator(sm_file, opts.source_root, sm_source_dir, fs.ComparePathsOptions{
+			use_case_sensitive_file_names: true
+		})
+	} else {
+		new_empty_source_map_generator()
+	}
 	mut sm_idx := source_index_not_set
 	if enable_sm && has_src && !isnil(ctx.source_file) {
 		sm_idx = sm.add_source(ctx.source_file.file_name)
@@ -239,7 +258,8 @@ pub fn (mut p Printer) print_file(root mem.NodeId) string {
 		p.writer.write_line_if_needed()
 		p.writer.write('//# sourceMappingURL=${p.source_map_url}')
 	}
-	return p.writer.text()
+	p.sm.free()
+	return p.writer.text_and_free()
 }
 
 // ── SourceMap Recording ───────────────────────────────────────────────────────
@@ -336,7 +356,7 @@ fn (mut p Printer) record_node_end(node mem.NodeId) {
 // ── Comment Emission ──────────────────────────────────────────────────────────
 
 fn (mut p Printer) emit_leading_comments(node mem.NodeId) {
-	if node == mem.nil_node_id {
+	if node == mem.nil_node_id || p.options.remove_comments {
 		return
 	}
 	ef := p.ctx.emit_flags(node)
@@ -345,12 +365,10 @@ fn (mut p Printer) emit_leading_comments(node mem.NodeId) {
 	}
 	// Synthetic leading comments always emit unless remove_comments is set
 	syn := p.ctx.synthetic_leading_comments(node)
-	if !p.options.remove_comments {
-		for c in syn {
-			p.emit_synthesized_comment(c)
-		}
+	for c in syn {
+		p.emit_synthesized_comment(c)
 	}
-	if p.options.remove_comments || p.src_text.len == 0 {
+	if p.src_text.len == 0 {
 		return
 	}
 	rng := p.ctx.comment_range(node)
@@ -1039,41 +1057,67 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		.binding_element {
 			p.emit_binding_element(node)
 		}
-		// JSX nodes (preserve / react-native)
+		.jsx_element, .jsx_self_closing_element, .jsx_opening_element, .jsx_closing_element,
+		.jsx_fragment, .jsx_opening_fragment, .jsx_closing_fragment, .jsx_attributes,
+		.jsx_attribute, .jsx_spread_attribute, .jsx_expression, .jsx_text,
+		.jsx_text_all_white_spaces, .jsx_namespaced_name {
+			p.emit_jsx_node_core(node, k)
+		}
+		.type_reference, .function_type, .constructor_type, .type_literal,
+		.property_signature, .method_signature, .call_signature, .construct_signature,
+		.index_signature, .array_type, .tuple_type, .named_tuple_member, .optional_type,
+		.rest_type, .union_type, .intersection_type, .parenthesized_type,
+		.conditional_type, .infer_type, .type_operator, .indexed_access_type,
+		.mapped_type, .literal_type, .type_predicate, .type_query, .import_type,
+		.template_literal_type, .template_literal_type_span {
+			p.emit_type_node_core(node, k)
+		}
+		else {
+			txt := p.ctx.text_of(node)
+			if txt.len > 0 {
+				p.writer.write(txt)
+			}
+		}
+	}
+}
+
+@[noinline]
+fn (mut p Printer) emit_jsx_node_core(node mem.NodeId, k ast.SyntaxKind) {
+	match k {
 		.jsx_element {
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_opening_element))
 			p.emit_jsx_children(p.ctx.get_list_field_row(node, &ast.slot_children))
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_closing_element))
 		}
 		.jsx_self_closing_element {
-			p.writer.write('<')
+			p.writer.write_punct('<')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_attributes))
-			p.writer.write(' />')
+			p.writer.write_punct(' />')
 		}
 		.jsx_opening_element {
-			p.writer.write('<')
+			p.writer.write_punct('<')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_attributes))
-			p.writer.write('>')
+			p.writer.write_punct('>')
 		}
 		.jsx_closing_element {
-			p.writer.write('</')
+			p.writer.write_punct('</')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_tag_name))
-			p.writer.write('>')
+			p.writer.write_punct('>')
 		}
 		.jsx_fragment {
-			p.writer.write('<>')
+			p.writer.write_punct('<>')
 			p.emit_jsx_children(p.ctx.get_list_field_row(node, &ast.slot_children))
-			p.writer.write('</>')
+			p.writer.write_punct('</>')
 		}
 		.jsx_opening_fragment {
-			p.writer.write('<>')
+			p.writer.write_punct('<>')
 		}
 		.jsx_closing_fragment {
-			p.writer.write('</>')
+			p.writer.write_punct('</>')
 		}
 		.jsx_attributes {
 			props := p.ctx.list_slice(p.ctx.properties_of(node))
@@ -1086,46 +1130,52 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.name_of(node))
 			init := p.ctx.initializer_of(node)
 			if init != mem.nil_node_id {
-				p.writer.write('=')
+				p.writer.write_punct('=')
 				p.emit_node(init)
 			}
 		}
 		.jsx_spread_attribute {
-			p.writer.write('{...')
+			p.writer.write_punct('{...')
 			p.emit_node(p.ctx.expression_of(node))
-			p.writer.write('}')
+			p.writer.write_punct('}')
 		}
 		.jsx_expression {
-			p.writer.write('{')
+			p.writer.write_punct('{')
 			if p.ctx.get_node_field_row(node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
-				p.writer.write('...')
+				p.writer.write_punct('...')
 			}
 			expr := p.ctx.expression_of(node)
 			if expr != mem.nil_node_id {
 				p.emit_node(expr)
 			}
-			p.writer.write('}')
+			p.writer.write_punct('}')
 		}
 		.jsx_text, .jsx_text_all_white_spaces {
 			p.writer.write(p.ctx.literal_text(node))
 		}
 		.jsx_namespaced_name {
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_namespace))
-			p.writer.write(':')
+			p.writer.write_punct(':')
 			p.emit_node(p.ctx.name_of(node))
 		}
-		// Type nodes (primarily for .d.ts emission)
+		else {}
+	}
+}
+
+@[noinline]
+fn (mut p Printer) emit_type_node_core(node mem.NodeId, k ast.SyntaxKind) {
+	match k {
 		.type_reference {
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_type_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
 		}
 		.function_type, .constructor_type {
 			if k == .constructor_type {
-				p.writer.write('new ')
+				p.writer.write_keyword('new ')
 			}
 			p.emit_type_parameters(p.ctx.type_parameters_of(node))
 			p.emit_parameter_list(p.ctx.parameters_of(node))
-			p.writer.write(' => ')
+			p.writer.write_punct(' => ')
 			p.emit_node(p.ctx.type_of(node))
 		}
 		.type_literal {
@@ -1135,62 +1185,62 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_modifiers(p.ctx.modifiers_of(node))
 			p.emit_node(p.ctx.name_of(node))
 			if p.ctx.get_node_field_row(node, &ast.slot_postfix_token) != mem.nil_node_id {
-				p.writer.write('?')
+				p.writer.write_punct('?')
 			}
 			t := p.ctx.type_of(node)
 			if t != mem.nil_node_id {
-				p.writer.write(': ')
+				p.writer.write_punct(': ')
 				p.emit_node(t)
 			}
-			p.writer.write(';')
+			p.writer.write_punct(';')
 		}
 		.method_signature {
 			p.emit_modifiers(p.ctx.modifiers_of(node))
 			p.emit_node(p.ctx.name_of(node))
 			if p.ctx.get_node_field_row(node, &ast.slot_question_token) != mem.nil_node_id {
-				p.writer.write('?')
+				p.writer.write_punct('?')
 			}
 			p.emit_type_parameters(p.ctx.type_parameters_of(node))
 			p.emit_parameter_list(p.ctx.parameters_of(node))
 			ret := p.ctx.type_of(node)
 			if ret != mem.nil_node_id {
-				p.writer.write(': ')
+				p.writer.write_punct(': ')
 				p.emit_node(ret)
 			}
-			p.writer.write(';')
+			p.writer.write_punct(';')
 		}
 		.call_signature {
 			p.emit_type_parameters(p.ctx.type_parameters_of(node))
 			p.emit_parameter_list(p.ctx.parameters_of(node))
 			ret := p.ctx.type_of(node)
 			if ret != mem.nil_node_id {
-				p.writer.write(': ')
+				p.writer.write_punct(': ')
 				p.emit_node(ret)
 			}
-			p.writer.write(';')
+			p.writer.write_punct(';')
 		}
 		.construct_signature {
-			p.writer.write('new ')
+			p.writer.write_keyword('new ')
 			p.emit_type_parameters(p.ctx.type_parameters_of(node))
 			p.emit_parameter_list(p.ctx.parameters_of(node))
 			ret := p.ctx.type_of(node)
 			if ret != mem.nil_node_id {
-				p.writer.write(': ')
+				p.writer.write_punct(': ')
 				p.emit_node(ret)
 			}
-			p.writer.write(';')
+			p.writer.write_punct(';')
 		}
 		.index_signature {
 			p.emit_modifiers(p.ctx.modifiers_of(node))
-			p.writer.write('[')
+			p.writer.write_punct('[')
 			p.emit_comma_separated_list(p.ctx.parameters_of(node))
-			p.writer.write(']')
+			p.writer.write_punct(']')
 			t := p.ctx.type_of(node)
 			if t != mem.nil_node_id {
-				p.writer.write(': ')
+				p.writer.write_punct(': ')
 				p.emit_node(t)
 			}
-			p.writer.write(';')
+			p.writer.write_punct(';')
 		}
 		.array_type {
 			elem := p.ctx.get_node_field_row(node, &ast.slot_element_type)
@@ -1198,36 +1248,36 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			need_parens := ek == .union_type || ek == .intersection_type || ek == .function_type
 				|| ek == .constructor_type || ek == .conditional_type || ek == .type_operator
 			if need_parens {
-				p.writer.write('(')
+				p.writer.write_punct('(')
 			}
 			p.emit_node(elem)
 			if need_parens {
-				p.writer.write(')')
+				p.writer.write_punct(')')
 			}
-			p.writer.write('[]')
+			p.writer.write_punct('[]')
 		}
 		.tuple_type {
-			p.writer.write('[')
+			p.writer.write_punct('[')
 			p.emit_comma_separated_list(p.ctx.elements_of(node))
-			p.writer.write(']')
+			p.writer.write_punct(']')
 		}
 		.named_tuple_member {
 			if p.ctx.get_node_field_row(node, &ast.slot_dot_dot_dot_token) != mem.nil_node_id {
-				p.writer.write('...')
+				p.writer.write_punct('...')
 			}
 			p.emit_node(p.ctx.name_of(node))
 			if p.ctx.get_node_field_row(node, &ast.slot_question_token) != mem.nil_node_id {
-				p.writer.write('?')
+				p.writer.write_punct('?')
 			}
-			p.writer.write(': ')
+			p.writer.write_punct(': ')
 			p.emit_node(p.ctx.type_of(node))
 		}
 		.optional_type {
 			p.emit_node(p.ctx.type_of(node))
-			p.writer.write('?')
+			p.writer.write_punct('?')
 		}
 		.rest_type {
-			p.writer.write('...')
+			p.writer.write_punct('...')
 			p.emit_node(p.ctx.type_of(node))
 		}
 		.union_type {
@@ -1237,34 +1287,34 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_delimited_list(p.ctx.get_list_field_row(node, &ast.slot_types), ' & ')
 		}
 		.parenthesized_type {
-			p.writer.write('(')
+			p.writer.write_punct('(')
 			p.emit_node(p.ctx.type_of(node))
-			p.writer.write(')')
+			p.writer.write_punct(')')
 		}
 		.conditional_type {
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_check_type))
-			p.writer.write(' extends ')
+			p.writer.write_keyword(' extends ')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_extends_type))
-			p.writer.write(' ? ')
+			p.writer.write_punct(' ? ')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_true_type))
-			p.writer.write(' : ')
+			p.writer.write_punct(' : ')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_false_type))
 		}
 		.infer_type {
-			p.writer.write('infer ')
+			p.writer.write_keyword('infer ')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_type_parameter))
 		}
 		.type_operator {
 			op := unsafe { ast.SyntaxKind(u16(p.ctx.get_field_row(node, &ast.slot_operator))) }
-			p.writer.write(ast.token_to_string(op))
+			p.writer.write_keyword(ast.token_to_string(op))
 			p.writer.write_space()
 			p.emit_node(p.ctx.type_of(node))
 		}
 		.indexed_access_type {
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_object_type))
-			p.writer.write('[')
+			p.writer.write_punct('[')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_index_type))
-			p.writer.write(']')
+			p.writer.write_punct(']')
 		}
 		.mapped_type {
 			p.emit_mapped_type(node)
@@ -1274,35 +1324,35 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 		}
 		.type_predicate {
 			if p.ctx.get_node_field_row(node, &ast.slot_asserts_modifier) != mem.nil_node_id {
-				p.writer.write('asserts ')
+				p.writer.write_keyword('asserts ')
 			}
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_parameter_name))
 			t := p.ctx.type_of(node)
 			if t != mem.nil_node_id {
-				p.writer.write(' is ')
+				p.writer.write_keyword(' is ')
 				p.emit_node(t)
 			}
 		}
 		.type_query {
-			p.writer.write('typeof ')
+			p.writer.write_keyword('typeof ')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_expr_name))
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
 		}
 		.import_type {
 			if p.ctx.has_bit(node, ast.nb_is_type_of) {
-				p.writer.write('typeof ')
+				p.writer.write_keyword('typeof ')
 			}
-			p.writer.write('import(')
+			p.writer.write_keyword('import(')
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_argument))
 			attrs := p.ctx.get_node_field_row(node, &ast.slot_attributes)
 			if attrs != mem.nil_node_id {
-				p.writer.write(', ')
+				p.writer.write_punct(', ')
 				p.emit_node(attrs)
 			}
-			p.writer.write(')')
+			p.writer.write_punct(')')
 			qual := p.ctx.get_node_field_row(node, &ast.slot_qualifier)
 			if qual != mem.nil_node_id {
-				p.writer.write('.')
+				p.writer.write_punct('.')
 				p.emit_node(qual)
 			}
 			p.emit_type_arguments(p.ctx.type_arguments_of(node))
@@ -1314,12 +1364,7 @@ fn (mut p Printer) emit_node_core(node mem.NodeId, k ast.SyntaxKind) {
 			p.emit_node(p.ctx.type_of(node))
 			p.emit_node(p.ctx.get_node_field_row(node, &ast.slot_literal))
 		}
-		else {
-			txt := p.ctx.text_of(node)
-			if txt.len > 0 {
-				p.writer.write(txt)
-			}
-		}
+		else {}
 	}
 }
 
@@ -1330,24 +1375,31 @@ fn (mut p Printer) emit_string_literal(node mem.NodeId) {
 	tflags := p.ctx.token_flags_of(node)
 	quote := if (tflags & ast.tok_single_quote) != 0 { `'` } else { `"` }
 	p.writer.write_raw_byte(quote)
+	mut run_start := 0
 	for i := 0; i < val.len; i++ {
 		b := val[i]
-		match b {
-			`\\` { p.writer.write('\\\\') }
-			`\n` { p.writer.write('\\n') }
-			`\r` { p.writer.write('\\r') }
-			`\t` { p.writer.write('\\t') }
-			`\b` { p.writer.write('\\b') }
-			`\f` { p.writer.write('\\f') }
-			else {
-				if b == quote {
+		if b == `\\` || b == `\n` || b == `\r` || b == `\t` || b == `\b` || b == `\f`
+			|| b == quote {
+			if i > run_start {
+				p.writer.write(val[run_start..i])
+			}
+			match b {
+				`\\` { p.writer.write_punct('\\\\') }
+				`\n` { p.writer.write_punct('\\n') }
+				`\r` { p.writer.write_punct('\\r') }
+				`\t` { p.writer.write_punct('\\t') }
+				`\b` { p.writer.write_punct('\\b') }
+				`\f` { p.writer.write_punct('\\f') }
+				else {
 					p.writer.write_raw_byte(`\\`)
 					p.writer.write_raw_byte(quote)
-				} else {
-					p.writer.write_raw_byte(b)
 				}
 			}
+			run_start = i + 1
 		}
+	}
+	if val.len > run_start {
+		p.writer.write(val[run_start..])
 	}
 	p.writer.write_raw_byte(quote)
 }
@@ -1365,13 +1417,19 @@ fn (mut p Printer) emit_template_part(node mem.NodeId, k ast.SyntaxKind) {
 	txt := if raw.len > 0 { raw } else { p.ctx.literal_text(node) }
 	match k {
 		.template_head {
-			p.writer.write('`')
+			p.writer.write_punct('`')
 			p.writer.write(txt)
-			p.writer.write(')\n\t\t}\n\t\t.template_middle {\n\t\t\tp.writer.write(')
+			p.writer.write_punct(r'${')
+		}
+		.template_middle {
+			p.writer.write_punct('}')
 			p.writer.write(txt)
-			p.writer.write(')\n\t\t}\n\t\t.template_tail {\n\t\t\tp.writer.write(')
+			p.writer.write_punct(r'${')
+		}
+		.template_tail {
+			p.writer.write_punct('}')
 			p.writer.write(txt)
-			p.writer.write('`')
+			p.writer.write_punct('`')
 		}
 		else {}
 	}

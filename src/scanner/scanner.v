@@ -1525,7 +1525,10 @@ fn (mut s Scanner) scan_ascii_identifier_tail(start int, i_in int) ast.SyntaxKin
 		if _likely_(bad != 0) {
 			i += bits.trailing_zeros_64(bad) >> 3
 		} else {
-			i = mem.scan_ascii_ident_simd(s.buf, i + 8, end)
+			i += 8
+			for i < end && ident_part_ascii[s.buf[i]] != 0 {
+				i++
+			}
 		}
 	} else {
 		for i < end && ident_part_ascii[s.buf[i]] != 0 {
@@ -1536,7 +1539,11 @@ fn (mut s Scanner) scan_ascii_identifier_tail(start int, i_in int) ast.SyntaxKin
 		return s.scan_ascii_identifier_escape_or_utf8(start, i)
 	}
 	s.state.pos = i
-	return s.finish_ascii_identifier_any(start, i - start)
+	len := i - start
+	if _likely_(len > 16) {
+		return s.finish_ascii_identifier_long(start, len)
+	}
+	return s.finish_ascii_identifier_any(start, len)
 }
 
 @[direct_array_access; ignore_overflow; noinline]

@@ -39,18 +39,34 @@ fn (mut t TsTransformer) visit_source_file(sf_node mem.NodeId) mem.NodeId {
 	return res
 }
 
+fn visit_ts_expr_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &TsTransformer(state) }
+	return t.visit_expr(id)
+}
+
+fn visit_ts_generic_cb(state voidptr, id mem.NodeId) mem.NodeId {
+	mut t := unsafe { &TsTransformer(state) }
+	return t.visit_node_generic(id)
+}
+
 fn (mut t TsTransformer) transform_statement_list(list_id mem.NodeListId, ns_name string) mem.NodeListId {
 	if list_id <= mem.empty_node_list_id {
 		return list_id
 	}
 	items := t.ctx.list_slice(list_id)
-	mut out := []mem.NodeId{cap: items.len}
+	mut out := []mem.NodeId{}
 	mut changed := false
-	for item in items {
+	for idx, item in items {
 		k := t.ctx.kind(item)
 		// Statements that expand into multiple statements (var E; (function(E){...})(E||(E={}));)
 		if k == .enum_declaration {
-			changed = true
+			if !changed {
+				changed = true
+				out = []mem.NodeId{cap: items.len}
+				for j in 0 .. idx {
+					out << items[j]
+				}
+			}
 			expanded := t.lower_enum_declaration(item, ns_name)
 			for s in expanded {
 				out << s
@@ -58,7 +74,13 @@ fn (mut t TsTransformer) transform_statement_list(list_id mem.NodeListId, ns_nam
 			continue
 		}
 		if k == .module_declaration {
-			changed = true
+			if !changed {
+				changed = true
+				out = []mem.NodeId{cap: items.len}
+				for j in 0 .. idx {
+					out << items[j]
+				}
+			}
 			expanded := t.lower_module_declaration(item, ns_name)
 			for s in expanded {
 				out << s
@@ -66,16 +88,22 @@ fn (mut t TsTransformer) transform_statement_list(list_id mem.NodeListId, ns_nam
 			continue
 		}
 		next := t.visit_statement(item, ns_name)
-		if next != item {
+		if !changed && next != item {
 			changed = true
+			out = []mem.NodeId{cap: items.len}
+			for j in 0 .. idx {
+				out << items[j]
+			}
 		}
-		if next != mem.nil_node_id && t.ctx.kind(next) != .not_emitted_statement {
-			out << next
-		} else if next != item {
-			// Preserves attached leading comments via not_emitted_statement if needed,
-			// or omits purely erased statements
-			if t.ctx.kind(next) == .not_emitted_statement {
+		if changed {
+			if next != mem.nil_node_id && t.ctx.kind(next) != .not_emitted_statement {
 				out << next
+			} else if next != item {
+				// Preserves attached leading comments via not_emitted_statement if needed,
+				// or omits purely erased statements
+				if t.ctx.kind(next) == .not_emitted_statement {
+					out << next
+				}
 			}
 		}
 	}
@@ -686,18 +714,14 @@ fn (mut t TsTransformer) visit_expr(node mem.NodeId) mem.NodeId {
 				t.ctx.set_original(lit, node)
 				return lit
 			}
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit_node_generic(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_ts_generic_cb)
 		}
 		.call_expression {
 			expr := t.ctx.expression_of(node)
 			new_expr := t.visit_expr(expr)
 			targs := t.ctx.type_arguments_of(node)
 			args := t.ctx.arguments_of(node)
-			new_args := visit_node_list(mut t.ctx, args, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit_expr(id)
-			})
+			new_args := visit_node_list_ctx(mut t.ctx, args, unsafe { voidptr(&t) }, visit_ts_expr_cb)
 			if new_expr == expr && targs <= mem.empty_node_list_id && new_args == args {
 				return node
 			}
@@ -711,9 +735,7 @@ fn (mut t TsTransformer) visit_expr(node mem.NodeId) mem.NodeId {
 			new_expr := t.visit_expr(expr)
 			targs := t.ctx.type_arguments_of(node)
 			args := t.ctx.arguments_of(node)
-			new_args := visit_node_list(mut t.ctx, args, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit_expr(id)
-			})
+			new_args := visit_node_list_ctx(mut t.ctx, args, unsafe { voidptr(&t) }, visit_ts_expr_cb)
 			if new_expr == expr && targs <= mem.empty_node_list_id && new_args == args {
 				return node
 			}
@@ -763,9 +785,7 @@ fn (mut t TsTransformer) visit_expr(node mem.NodeId) mem.NodeId {
 			return t.visit_class(node, false)
 		}
 		else {
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit_node_generic(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_ts_generic_cb)
 		}
 	}
 }
@@ -809,9 +829,7 @@ fn (mut t TsTransformer) visit_node_generic(node mem.NodeId) mem.NodeId {
 			return t.visit_accessor(node, k)
 		}
 		else {
-			return visit_each_child(mut t.ctx, node, fn [mut t] (id mem.NodeId) mem.NodeId {
-				return t.visit_node_generic(id)
-			})
+			return visit_each_child_ctx(mut t.ctx, node, unsafe { voidptr(&t) }, visit_ts_generic_cb)
 		}
 	}
 }
