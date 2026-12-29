@@ -165,7 +165,8 @@ mut:
 
 struct RelWorkerArenas {
 mut:
-	arenas [4]mem.ScratchArena
+	arenas      [4]mem.ScratchArena
+	temp_arenas [4]mem.ScratchArena
 }
 
 pub struct RelationCache {
@@ -237,6 +238,7 @@ fn (mut rc RelationCache) free_worker_rel_arenas() {
 	if !isnil(rc.worker_rel_arenas) {
 		for i in 0 .. 4 {
 			rc.worker_rel_arenas.arenas[i].free()
+			rc.worker_rel_arenas.temp_arenas[i].free()
 		}
 		mem.free_noscan(rc.worker_rel_arenas)
 		rc.worker_rel_arenas = unsafe { nil }
@@ -244,22 +246,22 @@ fn (mut rc RelationCache) free_worker_rel_arenas() {
 }
 
 @[noinline]
-fn (mut rc RelationCache) init_worker_rel_arena_slow(sidx int) &mem.ScratchArena {
+fn (mut rc RelationCache) init_worker_rel_arena_slow(sidx int) (&mem.ScratchArena, &mem.ScratchArena) {
 	if isnil(rc.worker_rel_arenas) {
 		rc.worker_rel_arenas = mem.alloc_noscan_item[RelWorkerArenas]()
 	}
 	if rc.worker_rel_arenas.arenas[sidx].capacity_bytes() == 0 {
 		rc.worker_rel_arenas.arenas[sidx] = mem.new_scratch_arena(8192)
 	}
-	return unsafe { &rc.worker_rel_arenas.arenas[sidx] }
+	return unsafe { &rc.worker_rel_arenas.arenas[sidx] }, unsafe { &rc.worker_rel_arenas.temp_arenas[sidx] }
 }
 
 @[inline]
-fn (mut rc RelationCache) acquire_rel_arena(sidx int) &mem.ScratchArena {
+fn (mut rc RelationCache) acquire_rel_arenas(sidx int) (&mem.ScratchArena, &mem.ScratchArena) {
 	if _likely_(!isnil(rc.worker_rel_arenas)) {
 		a := unsafe { &rc.worker_rel_arenas.arenas[sidx] }
 		if _likely_(a.capacity_bytes() > 0) {
-			return a
+			return a, unsafe { &rc.worker_rel_arenas.temp_arenas[sidx] }
 		}
 	}
 	return rc.init_worker_rel_arena_slow(sidx)
@@ -528,6 +530,7 @@ struct RelationState {
 mut:
 	kind                 RelationKind
 	arena                &mem.ScratchArena = unsafe { nil }
+	temp_arena           &mem.ScratchArena = unsafe { nil }
 	source_stack         []mem.TypeId
 	target_stack         []mem.TypeId
 	source_identities    []u64
@@ -638,6 +641,63 @@ fn arena_alloc_rel_slice[T](mut a mem.ScratchArena, cap int, init_len int) []T {
 			data:         ptr
 			len:          init_len
 			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
+@[inline]
+fn (mut s RelationState) ensure_temp_arena_ptr() ?&mem.ScratchArena {
+	if _likely_(!isnil(s.temp_arena)) {
+		mut ta := unsafe { s.temp_arena }
+		if _unlikely_(ta.capacity_bytes() == 0) {
+			unsafe {
+				*ta = mem.new_scratch_arena(4096)
+			}
+		}
+		return ta
+	}
+	return none
+}
+
+@[inline]
+fn rel_temp_alloc_empty[T](mut a mem.ScratchArena, cap int) []T {
+	c := if cap < 8 { 8 } else { cap }
+	ptr := a.alloc_raw(u64(c) * u64(sizeof(T)), 8)
+	return unsafe {
+		array{
+			data:         ptr
+			len:          0
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
+@[inline]
+fn rel_temp_push[T](mut arr []T, mut a mem.ScratchArena, v T) {
+	if _likely_(arr.len < arr.cap) {
+		unsafe {
+			(&T(arr.data))[arr.len] = v
+			arr.len++
+		}
+		return
+	}
+	mut new_cap := if arr.cap > 0 { arr.cap * 2 } else { 8 }
+	ptr := a.alloc_raw(u64(new_cap) * u64(sizeof(T)), 8)
+	if arr.len > 0 && !isnil(arr.data) {
+		unsafe {
+			C.memcpy(ptr, arr.data, u64(arr.len) * u64(sizeof(T)))
+		}
+	}
+	unsafe {
+		(&T(ptr))[arr.len] = v
+		arr = array{
+			data:         ptr
+			len:          arr.len + 1
+			cap:          new_cap
 			element_size: int(sizeof(T))
 			flags:        .noscan_data | .nofree | .nogrow
 		}
@@ -787,20 +847,36 @@ fn (mut s RelationState) reset_for_call_alloc_slow() {
 }
 
 @[inline]
-fn (mut s RelationState) reset_for_call_with_arena(kind RelationKind, error_node mem.NodeId, arena_ptr &mem.ScratchArena) {
+fn (mut s RelationState) reset_for_call_with_arenas(kind RelationKind, error_node mem.NodeId, arena_ptr &mem.ScratchArena, temp_ptr &mem.ScratchArena) {
 	s.kind = kind
+	s.temp_arena = unsafe { temp_ptr }
+	if _unlikely_(!isnil(s.temp_arena) && s.temp_arena.used_bytes() > 32768) {
+		mut ta := unsafe { s.temp_arena }
+		ta.reset()
+	}
 	if _likely_(!isnil(arena_ptr)) {
-		s.arena = unsafe { arena_ptr }
-		s.arena.reset()
-		s.source_stack = arena_alloc_rel_slice[mem.TypeId](mut s.arena, max_relation_depth + 4,
-			0)
-		s.target_stack = arena_alloc_rel_slice[mem.TypeId](mut s.arena, max_relation_depth + 4,
-			0)
-		s.source_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
-			0)
-		s.target_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
-			0)
-		s.maybe_keys = arena_alloc_rel_slice[u64](mut s.arena, 64, 0)
+		if _likely_(s.arena == arena_ptr && s.source_stack.cap >= max_relation_depth + 4
+			&& s.maybe_keys.cap >= 64 && s.arena.used_bytes() <= 8192) {
+			unsafe {
+				s.source_stack.len = 0
+				s.target_stack.len = 0
+				s.source_identities.len = 0
+				s.target_identities.len = 0
+				s.maybe_keys.len = 0
+			}
+		} else {
+			s.arena = unsafe { arena_ptr }
+			s.arena.reset()
+			s.source_stack = arena_alloc_rel_slice[mem.TypeId](mut s.arena, max_relation_depth + 4,
+				0)
+			s.target_stack = arena_alloc_rel_slice[mem.TypeId](mut s.arena, max_relation_depth + 4,
+				0)
+			s.source_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
+				0)
+			s.target_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
+				0)
+			s.maybe_keys = arena_alloc_rel_slice[u64](mut s.arena, 64, 0)
+		}
 		if _unlikely_(s.maybe_set.count() > 0) {
 			big := s.maybe_set.count() > 512
 			s.maybe_set.clear()
@@ -1233,7 +1309,8 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 	if c.rel_scratch_used < c.rel_scratch_pool.len {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call_with_arena(kind, error_node, c.relations[0].acquire_rel_arena(sidx))
+		ra, ta := c.relations[0].acquire_rel_arenas(sidx)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arenas(kind, error_node, ra, ta)
 		res = c.relate_types(source, target, mut c.rel_scratch_pool[sidx])
 		state_hit_limit = c.rel_scratch_pool[sidx].hit_limit
 		err_code = c.rel_scratch_pool[sidx].error_code
@@ -1325,8 +1402,9 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	if _likely_(c.rel_scratch_used < c.rel_scratch_pool.len) {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call_with_arena(.assignable, mem.nil_node_id,
-			c.relations[0].acquire_rel_arena(sidx))
+		ra, ta := c.relations[0].acquire_rel_arenas(sidx)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arenas(.assignable, mem.nil_node_id,
+			ra, ta)
 		fast_res = if use_direct_slow {
 			c.relate_types_slow(source, target, sd, td, mut c.rel_scratch_pool[sidx])
 		} else {
@@ -1443,6 +1521,29 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		if cached == .false_ && (!report_errors || error_node == mem.nil_node_id) {
 			return false
 		}
+	} else if kind != .identical {
+		if (td.flags & tf_any_or_unknown) != 0 || (sd.flags & tf_never) != 0 {
+			return true
+		}
+		if (sd.flags & tf_any) != 0 && (td.flags & tf_never) == 0 && kind != .strict_subtype {
+			return true
+		}
+		if (sd.flags & tf_unknown) != 0 && kind != .comparable && td.kind != .indexed_access {
+			if report_errors && error_node != mem.nil_node_id {
+				return c.report_relation_error_slow(source, target, kind, error_node,
+					2322, false)
+			}
+			return false
+		}
+		if kind != .comparable && (sd.flags & tf_intrinsic) != 0
+			&& (td.flags & tf_intrinsic) != 0 && (sd.flags & td.flags) == 0
+			&& (sd.flags & (tf_nullable | tf_undefined | tf_null)) == 0 {
+			if report_errors && error_node != mem.nil_node_id {
+				return c.report_relation_error_slow(source, target, kind, error_node,
+					2322, false)
+			}
+			return false
+		}
 	}
 	use_direct_slow := is_cacheable && !c.store.has_noinfer_types()
 		&& ((sd.object_flags & of_single_signature_type) == 0
@@ -1452,7 +1553,9 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	if _likely_(c.rel_scratch_used < c.rel_scratch_pool.len) {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call_with_arena(kind, mem.nil_node_id, c.relations[0].acquire_rel_arena(sidx))
+		ra, ta := c.relations[0].acquire_rel_arenas(sidx)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arenas(kind, mem.nil_node_id,
+			ra, ta)
 		fast_res = if use_direct_slow {
 			c.relate_types_slow(source, target, sd, td, mut c.rel_scratch_pool[sidx])
 		} else {
@@ -2049,8 +2152,9 @@ fn (mut c Checker) check_reverse_comparable_slow(source mem.TypeId, target mem.T
 	if c.rel_scratch_used < c.rel_scratch_pool.len {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call_with_arena(.assignable, mem.nil_node_id,
-			c.relations[0].acquire_rel_arena(sidx))
+		ra, ta := c.relations[0].acquire_rel_arenas(sidx)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arenas(.assignable, mem.nil_node_id,
+			ra, ta)
 		c.rel_scratch_pool[sidx].depth = depth
 		rev_res := c.relate_types(target, source, mut c.rel_scratch_pool[sidx])
 		c.rel_scratch_used--
@@ -2104,9 +2208,9 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 			}
 			if sd.type1 != mem.nil_type_id
 				&& (c.store.flags(sd.type1) & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-				mut infer_p := []mem.TypeId{}
-				c.infer_seen_scratch.clear()
-				c.collect_infer_type_params(sd.type1, mut infer_p, 0)
+				mut ip_buf := InferParamsBuf{}
+				c.collect_infer_type_params_buf(sd.type1, mut ip_buf)
+				infer_p := ip_buf.view()
 				if infer_p.len > 0 {
 					if infer_p.len <= 8 {
 						mut inf_vals_buf := [8]mem.TypeId{}
@@ -2120,32 +2224,41 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 						}
 						inf_mapper := c.store.create_type_mapper(infer_p, ptr_view(unsafe { &inf_vals_buf[0] },
 							infer_p.len))
-						unsafe {
-							infer_p.free()
+						t_branch = c.instantiate_type(t_branch, inf_mapper)
+					} else if mut ta := state.ensure_temp_arena_ptr() {
+						t_mark := ta.mark()
+						mut inf_vals := rel_temp_alloc_empty[mem.TypeId](mut ta, infer_p.len)
+						for ip in infer_p {
+							con := c.get_constraint_of_type_parameter(ip)
+							v := if con != mem.nil_type_id && con != ip {
+								con
+							} else {
+								c.store.any_type
+							}
+							rel_temp_push(mut inf_vals, mut ta, v)
 						}
+						inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
+						ta.rewind(t_mark)
 						t_branch = c.instantiate_type(t_branch, inf_mapper)
 					} else {
 						mut inf_vals := []mem.TypeId{cap: infer_p.len}
 						for ip in infer_p {
 							con := c.get_constraint_of_type_parameter(ip)
-							if con != mem.nil_type_id && con != ip {
-								inf_vals << con
+							v := if con != mem.nil_type_id && con != ip {
+								con
 							} else {
-								inf_vals << c.store.any_type
+								c.store.any_type
 							}
+							inf_vals << v
 						}
 						inf_mapper := c.store.create_type_mapper(infer_p, inf_vals)
 						unsafe {
 							inf_vals.free()
-							infer_p.free()
 						}
 						t_branch = c.instantiate_type(t_branch, inf_mapper)
 					}
-				} else {
-					unsafe {
-						infer_p.free()
-					}
 				}
+				ip_buf.free()
 			}
 			mut f_branch := sd.type3
 			if (c.store.flags(t_branch) & tf_any) != 0 && (c.store.flags(f_branch) & tf_any) == 0 {
@@ -3700,7 +3813,9 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 	mut s_bases := [8]mem.TypeId{}
 	mut s_bn := 0
 	mut h_bases := empty_view[mem.TypeId]()
-	for d in c.env.symbol_decls(decl_d.symbol) {
+	decl_count := c.env.symbol_decl_count(decl_d.symbol)
+	for di in 0 .. decl_count {
+		d := c.env.symbol_decl_at(decl_d.symbol, di) or { continue }
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
 			tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
@@ -3778,12 +3893,14 @@ fn (mut c Checker) unwrap_empty_single_base_interface(ty mem.TypeId) ?mem.TypeId
 		c.no_empty_single_base.set(u64(d.type0), 1)
 		return none
 	}
-	decls := c.env.symbol_decls(bd.symbol)
-	if decls.len != 1 {
+	if c.env.symbol_decl_count(bd.symbol) != 1 {
 		c.no_empty_single_base.set(u64(d.type0), 1)
 		return none
 	}
-	decl := decls[0]
+	decl := c.env.symbol_decl_first(bd.symbol) or {
+		c.no_empty_single_base.set(u64(d.type0), 1)
+		return none
+	}
 	prev_sf, prev_bf, prev_idx := c.enter_file(decl.file_id)
 	if c.sf.kind(decl.node) != .interface_declaration
 		|| c.sf.tree.list_len(c.sf.tree.members_of(decl.node)) != 0 {
@@ -3909,15 +4026,16 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	if td.symbol == nil_global_symbol_id {
 		return 0
 	}
-	decls := c.env.symbol_decls(td.symbol)
-	if decls.len == 0 {
+	decl_count := c.env.symbol_decl_count(td.symbol)
+	if decl_count == 0 {
 		return 0
 	}
 	n := int(arg_len)
 	mut explicit := u64(0x8000000000000000)
 	mut all_explicit := true
 	mut found_tp_decl := false
-	for d0 in decls {
+	for di in 0 .. decl_count {
+		d0 := c.env.symbol_decl_at(td.symbol, di) or { continue }
 		sf := c.env.source_file(d0.file_id)
 		if isnil(sf) {
 			continue
