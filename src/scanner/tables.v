@@ -7,9 +7,11 @@ import mem
 pub const first_other = u8(0)
 pub const first_name = u8(1)
 pub const first_dot = u8(2)
+pub const first_quote = u8(3)
+pub const first_digit = u8(4)
 
 // FIRST[256] single-byte dispatch table:
-// 0 = scan_any, 1 = ASCII identifier/keyword start, 2 = dot, >= 18 = direct single-char SyntaxKind.
+// 0 = scan_any, 1 = ASCII identifier/keyword start, 2 = dot, 3 = quote, 4 = digit, >= 18 = direct single-char SyntaxKind.
 pub const first_table = [
 	u8(0),
 	u8(0),
@@ -45,12 +47,12 @@ pub const first_table = [
 	u8(0),
 	u8(0),
 	u8(0),
-	u8(0),
+	u8(3),
 	u8(0),
 	u8(1),
 	u8(0),
 	u8(0),
-	u8(0),
+	u8(3),
 	u8(20),
 	u8(21),
 	u8(0),
@@ -59,16 +61,16 @@ pub const first_table = [
 	u8(0),
 	u8(2),
 	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
-	u8(0),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
+	u8(4),
 	u8(58),
 	u8(26),
 	u8(0),

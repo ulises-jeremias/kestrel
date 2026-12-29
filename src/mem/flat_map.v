@@ -1111,9 +1111,9 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 	m.tombstones = 0
 	m.grow = (new_cap * 7) >> 3
 	mut new_len := 0
-	splat_zero := simd.I8x16{}
 	if old_ctrl != unsafe { nil } {
-		if new_cap >= 256 {
+		splat_zero := simd.I8x16{}
+		if new_cap >= 4096 {
 			mut base := 0
 			for base + 16 <= old_cap {
 				if base + 32 <= old_cap {
@@ -1139,6 +1139,19 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 					h := hash_u64(k)
 					h2 := u8(h & 0x7f)
 					mut pos := (h >> 7) & new_mask
+					if _likely_(unsafe { new_ctrl[pos] } == swiss_empty) {
+						unsafe {
+							new_ctrl[pos] = h2
+							if _unlikely_(pos < 16) {
+								new_ctrl[new_cap_u64 + pos] = h2
+							}
+							new_keys[pos] = k
+							new_vals[pos] = old_vals[i]
+						}
+						new_len++
+						live &= live - 1
+						continue
+					}
 					mut step := u64(0)
 					for {
 						grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
@@ -1175,6 +1188,19 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 					h := hash_u64(k)
 					h2 := u8(h & 0x7f)
 					mut pos := (h >> 7) & new_mask
+					if _likely_(unsafe { new_ctrl[pos] } == swiss_empty) {
+						unsafe {
+							new_ctrl[pos] = h2
+							if _unlikely_(pos < 16) {
+								new_ctrl[new_cap_u64 + pos] = h2
+							}
+							new_keys[pos] = k
+							new_vals[pos] = old_vals[i]
+						}
+						new_len++
+						live &= live - 1
+						continue
+					}
 					mut step := u64(0)
 					for {
 						grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
