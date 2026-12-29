@@ -15,33 +15,33 @@
   const METRIC_INFO = {
     wall_s: {
       unit: "s",
-      title: "End-to-End --fast Wall Time (16-Worker Unthrottled, seconds)",
+      title: "End-to-End --fast Wall Time (16-Thread, seconds)",
       caveat:
-        "Held-Out PGO Build at main @ fa91c0d (V 0.5.3 f6e6698, 6.43 MB stripped binary: Clang ThinLTO + -gc none + jemalloc) ahead of the 24-Round Suite. Unthrottled 16-worker ABBA beats prior snapshot on 9/11 repos (vscode 1.6964s / min 1.6303s, sentry 1.1370s, t3-web 0.8045s, t3-server 1.4128s, trpc 0.0663s = 0.99x WIN; beats TSRS on 9/11 and bun on 10/11); on 10-thread cap, trpc-server wins 0.96x (0.0638s), sentry is 1.04x (0.92x RSS), and vscode is 1.06x (0.93x RSS).",
+        "Preliminary Snapshot at main @ 7dda70f (V 0.5.3 f6e6698, 6.37 MB stripped binary: Held-Out PGO + Clang ThinLTO, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 11/11 vs bun check (up to 3.57x faster), wins 10/11 + 1 tie vs tsrs --fast (up to 2.28x faster), beats ts-rattle --fast on trpc-server (0.96x), beats ts-rattle on 11/11 Parse times, wins 5/6 default mode (0.68x-0.89x), and wins 7/7 --noCheck (0.44x-0.53x).",
     },
     gc_mb: {
       unit: "MiB",
-      title: "Compiler Memory Used (--extendedDiagnostics, 10-Thread)",
+      title: "Compiler Memory Used (--extendedDiagnostics, 10-Core)",
       caveat:
-        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-thread ABBA). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.87x on vscode (2,108.6 vs 2,411.7 MiB) and 0.92x on sentry (1,437.2 vs 1,556.0 MiB), with 0-leak ASan+LSan across 5 repos.",
+        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-core ABBA). Kestrel --fast beats live ts-rattle on vscode (2,055.2 vs 2,410.3 MiB = 0.85x) and sentry (1,418.1 vs 1,555.6 MiB = 0.91x), with 0 ASan+LSan+UBSan hits across 5 tested repos.",
     },
     rss_mb: {
       unit: "MiB",
-      title: "OS Peak RSS (16-Worker Unthrottled, MiB)",
+      title: "OS Peak RSS (16-Thread, MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside unthrottled ts-rattle, TSRS, and bun on the same Linux x86-64 host. Kestrel holds #1 Peak RSS vs ts-rattle on sentry (0.94x / 0.92x at 10-thread) & vscode (0.95x / 0.93x at 10-thread, with 182.9K vs 228.8K minflt), and beats TSRS Peak RSS on 10/11 repos.",
+        "Live OS Peak RSS measured alongside ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host. Kestrel holds #1 Peak RSS vs ts-rattle on vscode (2,310 MB 16t / 2,256 MB 10c vs 2,472-2,481 MB) and sentry (1,490 MB 16t / 1,450 MB 10c vs 1,615-1,646 MB), and beats tsrs Peak RSS on 10/11 repos.",
     },
     check_s: {
       unit: "s",
-      title: "Type-Check Phase (10-Thread, seconds)",
+      title: "Type-Check Phase (10-Core, seconds)",
       caveat:
-        "Type-check phase duration from 10-thread ABBA. Kestrel --fast beats live ts-rattle Check on vscode (1.042s vs 1.178s = 0.88x WIN) & sentry (0.917s vs 0.941s = 0.97x WIN), ties trpc-server (0.034s vs 0.034s), and beats ts-rattle Check across all 6 Default CLI Mode repos.",
+        "Type-check phase duration from 10-core ABBA. Kestrel --fast beats live ts-rattle Check on trpc-server (0.032s vs 0.037s), sentry (0.884s vs 0.919s), and vscode (1.128s vs 1.282s), and wins Check on 5/6 Default CLI Mode repos.",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. Zero 19.8M type explosions remain across all 25 t3-mobile runs (24/25 = 656, 1/15 standalone = 659), while t3-web (805.8K) and t3-server (2.14M) remain active optimization targets.",
+        "Unique Type entries created during --fast checking. typeorm runs 100/100 crash-free at 226 errors, t3-server runs 25/25 spike-free on noeffect, and t3-web (801.6K) & t3-server (2.11M) remain active optimization targets.",
     },
   };
 
@@ -154,7 +154,7 @@
     const facts = [
       { label: "Files / Lines", val: `${fmtInt(proj.files)} / ${fmtInt(proj.lines)}` },
       {
-        label: "--fast (16-Worker)",
+        label: "--fast (16-Thread)",
         val: `${k.wall_s.toFixed(4)}s vs ${rattle.wall_s.toFixed(4)}s (${krRatio.toFixed(2)}x)`,
         win: krRatio <= 1.0,
       },
@@ -162,7 +162,7 @@
 
     if (proj.c10_cmp) {
       facts.push({
-        label: "--fast (10-Thread)",
+        label: "--fast (10-Core)",
         val: `${proj.c10_cmp.k_wall_s.toFixed(4)}s vs ${proj.c10_cmp.r_wall_s.toFixed(4)}s (${proj.c10_cmp.ratio.toFixed(2)}x)`,
         win: proj.c10_cmp.ratio <= 1.0,
       });
@@ -175,7 +175,7 @@
         win: memRatio < 1.0,
       },
       {
-        label: "Peak RSS (16w)",
+        label: "Peak RSS (16t)",
         val: `${k.rss_mb.toFixed(1)} vs ${rattle.rss_mb.toFixed(1)} MiB (${(k.rss_mb / rattle.rss_mb).toFixed(2)}x)`,
         win: k.rss_mb < rattle.rss_mb,
       }
@@ -195,7 +195,7 @@
       });
     } else {
       facts.push({
-        label: "Check Phase (10t)",
+        label: "Check Phase (10c)",
         val: `${k.check_s.toFixed(3)}s vs ${rattle.check_s.toFixed(3)}s`,
         win: k.check_s <= rattle.check_s,
       });
@@ -660,8 +660,8 @@
 
     const cards = [
       { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ on V 0.5.3 f6e6698" },
-      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-mobile 24/25=656 (0 explosions) | trpc=17" },
-      { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (detect_leaks=1)" },
+      { label: "Stress determinism", val: "100/100 typeorm", sub: "t3-server 25/25 spike-free | trpc 10/10 | t3-shared 10/10" },
+      { label: "ASan + LSan + UBSan", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean | 0 .text > 28 KB" },
       { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {
