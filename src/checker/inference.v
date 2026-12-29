@@ -48,6 +48,7 @@ pub mut:
 	inferences            []InferenceInfo
 	inferences_hi         int
 	arena                 mem.ScratchArena
+	scratch_arena         mem.ScratchArena
 	mapper                MapperId
 	erased_mapper         MapperId
 	blocked               bool
@@ -168,6 +169,72 @@ fn (mut ctx InferenceContext) ensure_arena_ptr() &mem.ScratchArena {
 		ctx.arena = mem.new_scratch_arena(8192)
 	}
 	return unsafe { &ctx.arena }
+}
+
+@[inline]
+fn (mut ctx InferenceContext) ensure_scratch_arena_ptr() &mem.ScratchArena {
+	if _unlikely_(ctx.scratch_arena.capacity_bytes() == 0) {
+		ctx.scratch_arena = mem.new_scratch_arena(4096)
+	}
+	return unsafe { &ctx.scratch_arena }
+}
+
+@[inline]
+fn inf_scratch_alloc_zeroed[T](mut a mem.ScratchArena, n int) []T {
+	c := if n <= 0 { 1 } else { n }
+	ptr := a.alloc_zeroed(u64(c) * u64(sizeof(T)), 8)
+	return unsafe {
+		array{
+			data:         ptr
+			len:          n
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
+@[inline]
+fn inf_scratch_alloc_empty[T](mut a mem.ScratchArena, cap int) []T {
+	c := if cap < 8 { 8 } else { cap }
+	ptr := a.alloc_raw(u64(c) * u64(sizeof(T)), 8)
+	return unsafe {
+		array{
+			data:         ptr
+			len:          0
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
+@[inline]
+fn inf_scratch_push[T](mut arr []T, mut a mem.ScratchArena, v T) {
+	if _likely_(arr.len < arr.cap) {
+		unsafe {
+			(&T(arr.data))[arr.len] = v
+			arr.len++
+		}
+		return
+	}
+	mut new_cap := if arr.cap > 0 { arr.cap * 2 } else { 8 }
+	ptr := a.alloc_raw(u64(new_cap) * u64(sizeof(T)), 8)
+	if arr.len > 0 && !isnil(arr.data) {
+		unsafe {
+			C.memcpy(ptr, arr.data, u64(arr.len) * u64(sizeof(T)))
+		}
+	}
+	unsafe {
+		(&T(ptr))[arr.len] = v
+		arr = array{
+			data:         ptr
+			len:          arr.len + 1
+			cap:          new_cap
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
 }
 
 @[inline]
@@ -444,6 +511,7 @@ pub fn (mut ctx InferenceContext) free() {
 		ctx.inferences.free()
 	}
 	ctx.arena.free()
+	ctx.scratch_arena.free()
 }
 
 @[noinline]
@@ -518,6 +586,10 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 			ctx.inferences[i].contra_candidates = empty_view[mem.TypeId]()
 			ctx.inferences[i].fallback_candidates = empty_view[mem.TypeId]()
 		}
+	}
+	if ctx.scratch_arena.capacity_bytes() > 0
+		&& (!cache_hit || ctx.scratch_arena.used_bytes() > 32768) {
+		ctx.scratch_arena.reset()
 	}
 	if ctx.visited_pos_open.len > 0 {
 		ctx.visited_pos_open_gen++
@@ -957,8 +1029,12 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 				}
 			}
 		}
-		if all_const && !has_any_tp {
-			c.store.set_tp_var_bits(ty, 4)
+		if all_const {
+			if !has_any_tp {
+				c.store.set_tp_var_bits(ty, 4)
+			} else {
+				ctx.has_tp_fast_set(ty_in, 3)
+			}
 			return false
 		}
 	}
@@ -1723,15 +1799,19 @@ fn (mut c Checker) infer_types_target_intersection(mut ctx InferenceContext, sou
 		t_list := c.store.type_list_slice(td.scalar0, td.scalar1)
 		mut s_matched := [16]bool{}
 		mut t_matched := [16]bool{}
-		mut s_m_heap := if s_list.len > 16 { []bool{len: s_list.len} } else { empty_view[bool]() }
-		mut t_m_heap := if t_list.len > 16 { []bool{len: t_list.len} } else { empty_view[bool]() }
+		mut sa := unsafe { &mem.ScratchArena(nil) }
+		mut s_mark := mem.ScratchMark{}
+		if s_list.len > 16 || t_list.len > 16 {
+			sa = ctx.ensure_scratch_arena_ptr()
+			s_mark = sa.mark()
+		}
 		mut s_m := if s_list.len > 16 {
-			s_m_heap
+			inf_scratch_alloc_zeroed[bool](mut sa, s_list.len)
 		} else {
 			ptr_view(unsafe { &s_matched[0] }, s_list.len)
 		}
 		mut t_m := if t_list.len > 16 {
-			t_m_heap
+			inf_scratch_alloc_zeroed[bool](mut sa, t_list.len)
 		} else {
 			ptr_view(unsafe { &t_matched[0] }, t_list.len)
 		}
@@ -1781,16 +1861,16 @@ fn (mut c Checker) infer_types_target_intersection(mut ctx InferenceContext, sou
 				}
 				return
 			}
-			mut rem_s := []mem.TypeId{cap: s_list.len}
+			mut rem_s := inf_scratch_alloc_empty[mem.TypeId](mut sa, s_list.len)
 			for si_idx, sm in s_list {
 				if !s_m[si_idx] {
-					rem_s << sm
+					inf_scratch_push(mut rem_s, mut sa, sm)
 				}
 			}
-			mut rem_t := []mem.TypeId{cap: t_list.len}
+			mut rem_t := inf_scratch_alloc_empty[mem.TypeId](mut sa, t_list.len)
 			for ti_idx, tm in t_list {
 				if !t_m[ti_idx] {
-					rem_t << tm
+					inf_scratch_push(mut rem_t, mut sa, tm)
 				}
 			}
 			if rem_s.len > 0 && rem_t.len > 0 {
@@ -1805,27 +1885,11 @@ fn (mut c Checker) infer_types_target_intersection(mut ctx InferenceContext, sou
 					}
 				}
 			}
-			unsafe {
-				rem_s.free()
-				rem_t.free()
-				if s_list.len > 16 {
-					s_m_heap.free()
-				}
-				if t_list.len > 16 {
-					t_m_heap.free()
-				}
-			}
+			sa.rewind(s_mark)
 			return
 		}
-		if s_list.len > 16 {
-			unsafe {
-				s_m_heap.free()
-			}
-		}
-		if t_list.len > 16 {
-			unsafe {
-				t_m_heap.free()
-			}
+		if !isnil(sa) {
+			sa.rewind(s_mark)
 		}
 	}
 	for ti in 0 .. td.scalar1 {
@@ -3175,26 +3239,28 @@ fn (mut c Checker) infer_types_union_to_union(mut ctx InferenceContext, source m
 
 @[noinline]
 fn (mut c Checker) infer_types_union_to_union_large_slow(mut ctx InferenceContext, source mem.TypeId, td &TypeData, sd &TypeData, contravariant bool, depth int) {
-	mut non_tp_targets := []mem.TypeId{}
-	mut struct_targets := []mem.TypeId{}
-	mut erased_struct_targets := []mem.TypeId{}
-	mut tp_targets := []mem.TypeId{}
+	mut sa := ctx.ensure_scratch_arena_ptr()
+	s_mark := sa.mark()
+	mut non_tp_targets := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(td.scalar1))
+	mut struct_targets := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(td.scalar1))
+	mut erased_struct_targets := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(td.scalar1))
+	mut tp_targets := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(td.scalar1))
 	mut em := nil_mapper_id
 	for ti in 0 .. td.scalar1 {
 		tm := c.store.type_list_at(td.scalar0 + ti)
 		if !c.ctx_has_type_param(mut ctx, tm) {
-			non_tp_targets << tm
+			inf_scratch_push(mut non_tp_targets, mut sa, tm)
 		} else if c.store.kind(tm) == .type_parameter && ctx.find_param_index(tm) >= 0 {
-			tp_targets << tm
+			inf_scratch_push(mut tp_targets, mut sa, tm)
 		} else {
 			if em == nil_mapper_id {
 				em = c.get_erased_ctx_mapper(mut ctx)
 			}
-			struct_targets << tm
-			erased_struct_targets << c.instantiate_type(tm, em)
+			inf_scratch_push(mut struct_targets, mut sa, tm)
+			inf_scratch_push(mut erased_struct_targets, mut sa, c.instantiate_type(tm, em))
 		}
 	}
-	mut unmatched_sources := []mem.TypeId{}
+	mut unmatched_sources := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(sd.scalar1))
 	for si in 0 .. sd.scalar1 {
 		sm := c.store.type_list_at(sd.scalar0 + si)
 		if (c.store.flags(sm) & tf_never) != 0 {
@@ -3221,7 +3287,7 @@ fn (mut c Checker) infer_types_union_to_union_large_slow(mut ctx InferenceContex
 			}
 		}
 		if !matched_struct {
-			unmatched_sources << sm
+			inf_scratch_push(mut unmatched_sources, mut sa, sm)
 		}
 	}
 	if unmatched_sources.len > 0 {
@@ -3244,13 +3310,7 @@ fn (mut c Checker) infer_types_union_to_union_large_slow(mut ctx InferenceContex
 			ctx.add_fallback_candidate(ctx.find_param_index(tp), source)
 		}
 	}
-	unsafe {
-		non_tp_targets.free()
-		struct_targets.free()
-		erased_struct_targets.free()
-		tp_targets.free()
-		unmatched_sources.free()
-	}
+	sa.rewind(s_mark)
 }
 
 @[noinline]
@@ -3451,27 +3511,30 @@ fn (mut c Checker) infer_types_target_union(mut ctx InferenceContext, source mem
 
 @[noinline]
 fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext, source mem.TypeId, td &TypeData, sd &TypeData, contravariant bool, depth int) {
-	mut tp_targets := []mem.TypeId{}
-	mut other_targets := []mem.TypeId{}
+	mut sa := ctx.ensure_scratch_arena_ptr()
+	s_mark := sa.mark()
+	mut tp_targets := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(td.scalar1))
+	mut other_targets := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(td.scalar1))
 	for ti in 0 .. td.scalar1 {
 		tm := c.store.type_list_at(td.scalar0 + ti)
 		if c.store.kind(tm) == .type_parameter && ctx.find_param_index(tm) >= 0 {
-			tp_targets << tm
+			inf_scratch_push(mut tp_targets, mut sa, tm)
 		} else {
-			other_targets << tm
+			inf_scratch_push(mut other_targets, mut sa, tm)
 		}
 	}
 	if tp_targets.len > 0 && (sd.flags & tf_union) != 0 {
 		em := c.get_erased_ctx_mapper(mut ctx)
-		mut erased_other := []mem.TypeId{cap: other_targets.len}
+		mut erased_other := inf_scratch_alloc_empty[mem.TypeId](mut sa, other_targets.len)
 		for om in other_targets {
-			erased_other << if c.ctx_has_type_param(mut ctx, om) {
+			eom := if c.ctx_has_type_param(mut ctx, om) {
 				c.instantiate_type(om, em)
 			} else {
 				om
 			}
+			inf_scratch_push(mut erased_other, mut sa, eom)
 		}
-		mut remaining := []mem.TypeId{cap: int(sd.scalar1)}
+		mut remaining := inf_scratch_alloc_empty[mem.TypeId](mut sa, int(sd.scalar1))
 		for si in 0 .. sd.scalar1 {
 			sm := c.store.type_list_at(sd.scalar0 + si)
 			mut matched_other := false
@@ -3490,7 +3553,7 @@ fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext,
 				}
 			}
 			if !matched_other {
-				remaining << sm
+				inf_scratch_push(mut remaining, mut sa, sm)
 			}
 		}
 		if remaining.len > 0 {
@@ -3505,17 +3568,12 @@ fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext,
 				}
 			}
 		}
-		unsafe {
-			tp_targets.free()
-			other_targets.free()
-			erased_other.free()
-			remaining.free()
-		}
+		sa.rewind(s_mark)
 		return
 	}
 	if (sd.flags & tf_union) == 0 && td.scalar1 > 1 {
 		em := c.get_erased_ctx_mapper(mut ctx)
-		mut matched_struct := []mem.TypeId{cap: other_targets.len}
+		mut matched_struct := inf_scratch_alloc_empty[mem.TypeId](mut sa, other_targets.len)
 		mut matched_non_tp := false
 		for om in other_targets {
 			if !c.ctx_has_type_param(mut ctx, om) {
@@ -3530,18 +3588,14 @@ fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext,
 			erased_om := c.instantiate_type(om, em)
 			if (c.store.flags(erased_om) & (tf_any | tf_unknown)) == 0
 				&& c.is_type_assignable_to(source, erased_om) {
-				matched_struct << om
+				inf_scratch_push(mut matched_struct, mut sa, om)
 			}
 		}
 		if matched_struct.len > 0 {
 			for tm in matched_struct {
 				c.infer_types(mut ctx, source, tm, contravariant, depth + 1)
 			}
-			unsafe {
-				tp_targets.free()
-				other_targets.free()
-				matched_struct.free()
-			}
+			sa.rewind(s_mark)
 			return
 		}
 		if matched_non_tp && tp_targets.len > 0 {
@@ -3550,11 +3604,7 @@ fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext,
 					ctx.add_fallback_candidate(ctx.find_param_index(tp), source)
 				}
 			}
-			unsafe {
-				tp_targets.free()
-				other_targets.free()
-				matched_struct.free()
-			}
+			sa.rewind(s_mark)
 			return
 		}
 		if tp_targets.len > 0 && other_targets.len > 0 && !contravariant {
@@ -3580,26 +3630,16 @@ fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext,
 					for tp in tp_targets {
 						c.infer_types(mut ctx, source, tp, contravariant, depth + 1)
 					}
-					unsafe {
-						tp_targets.free()
-						other_targets.free()
-						matched_struct.free()
-					}
+					sa.rewind(s_mark)
 					return
 				}
 			}
-		}
-		unsafe {
-			matched_struct.free()
 		}
 	}
 	multi_tp := tp_targets.len > 1 && !contravariant
 	has_multi_tp_cond := (tp_targets.len > 1
 		|| (tp_targets.len >= 1 && other_targets.len > 0)) && !contravariant
-	unsafe {
-		tp_targets.free()
-		other_targets.free()
-	}
+	sa.rewind(s_mark)
 	for ti in 0 .. td.scalar1 {
 		tm := c.store.type_list_at(td.scalar0 + ti)
 		if multi_tp && c.store.kind(tm) == .type_parameter {
@@ -4015,25 +4055,24 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 				pn), ptr_view(unsafe { &s_pvals[0] }, pn))
 		}
 	} else {
-		mut p_tps := []mem.TypeId{cap: ctx.inferences.len}
-		mut p_vals := []mem.TypeId{cap: ctx.inferences.len}
+		mut sa := ctx.ensure_scratch_arena_ptr()
+		s_mark := sa.mark()
+		mut p_tps := inf_scratch_alloc_empty[mem.TypeId](mut sa, ctx.inferences.len)
+		mut p_vals := inf_scratch_alloc_empty[mem.TypeId](mut sa, ctx.inferences.len)
 		for ci in 0 .. ctx.inferences.len {
 			cinfo := ctx.inferences[ci]
 			if cinfo.is_fixed && cinfo.inferred_type != mem.nil_type_id {
-				p_tps << cinfo.type_parameter
-				p_vals << cinfo.inferred_type
+				inf_scratch_push(mut p_tps, mut sa, cinfo.type_parameter)
+				inf_scratch_push(mut p_vals, mut sa, cinfo.inferred_type)
 			} else if cinfo.candidates.len > 0 || cinfo.contra_candidates.len > 0 {
-				p_tps << cinfo.type_parameter
-				p_vals << c.get_inferred_type_at(mut ctx, ci)
+				inf_scratch_push(mut p_tps, mut sa, cinfo.type_parameter)
+				inf_scratch_push(mut p_vals, mut sa, c.get_inferred_type_at(mut ctx, ci))
 			}
 		}
 		if p_tps.len > 0 {
 			partial_mapper = c.store.create_type_mapper(p_tps, p_vals)
 		}
-		unsafe {
-			p_tps.free()
-			p_vals.free()
-		}
+		sa.rewind(s_mark)
 	}
 	mut s_ctx, s_pooled := c.acquire_inference_context_ptr(s_tp)
 	t_has_rest := eff_tsig.params_len > 0
@@ -4160,6 +4199,11 @@ fn (mut c Checker) infer_sig_param_type(sig &SignatureData, idx u32) mem.TypeId 
 	if !sig.is_lazy_shell() || raw == mem.nil_type_id {
 		return raw
 	}
+	rd := c.store.get(raw)
+	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (c.store.known_tp_var_mask_from_data(raw, rd) & 4) != 0 {
+		return raw
+	}
 	return c.infer_instantiate_lazy_sig_type_slow(raw, sig.mapper)
 }
 
@@ -4168,10 +4212,16 @@ fn (mut c Checker) infer_sig_ret_type(sig_id mem.SignatureId, sig &SignatureData
 	if sig_id == mem.nil_signature_id || sig.resolved_ret_type == mem.nil_type_id {
 		return mem.nil_type_id
 	}
+	raw := sig.resolved_ret_type
 	if !sig.is_lazy_shell() {
-		return sig.resolved_ret_type
+		return raw
 	}
-	return c.infer_instantiate_lazy_sig_type_slow(sig.resolved_ret_type, sig.mapper)
+	rd := c.store.get(raw)
+	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (c.store.known_tp_var_mask_from_data(raw, rd) & 4) != 0 {
+		return raw
+	}
+	return c.infer_instantiate_lazy_sig_type_slow(raw, sig.mapper)
 }
 
 @[noinline]
@@ -4376,8 +4426,8 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 		}
 		return false
 	}
-	decls := c.env.symbol_decls(base_sym_id)
-	if decls.len == 0 {
+	decl_count := c.env.symbol_decl_count(base_sym_id)
+	if decl_count == 0 {
 		if can_cache {
 			c.record_infer_base_miss_slow(miss_key)
 		}
@@ -4387,7 +4437,8 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	mut src_mapper := nil_mapper_id
 	mut found := false
 	mut hit_depth_limit := false
-	for d in decls {
+	for di in 0 .. decl_count {
+		d := c.env.symbol_decl_at(base_sym_id, di) or { continue }
 		sf := c.env.source_file(d.file_id)
 		if isnil(sf) {
 			continue
@@ -4542,11 +4593,11 @@ fn (mut c Checker) compute_inferred_mapper(mut ctx InferenceContext) MapperId {
 		c.fill_inferred_types_into(mut ctx, mut v)
 		return ctx.mapper
 	}
-	mut h_inf := []mem.TypeId{len: n_inf}
+	mut sa := ctx.ensure_scratch_arena_ptr()
+	s_mark := sa.mark()
+	mut h_inf := inf_scratch_alloc_zeroed[mem.TypeId](mut sa, n_inf)
 	c.fill_inferred_types_into(mut ctx, mut h_inf)
-	unsafe {
-		h_inf.free()
-	}
+	sa.rewind(s_mark)
 	return ctx.mapper
 }
 
@@ -4566,14 +4617,14 @@ fn (mut c Checker) fill_inferred_types_into(mut ctx InferenceContext, mut result
 		ctx.mapper = c.store.create_type_mapper(ptr_view(unsafe { &s_tps[0] }, n_inf),
 			result)
 	} else {
-		mut tps := []mem.TypeId{cap: n_inf}
+		mut sa := ctx.ensure_scratch_arena_ptr()
+		s_mark := sa.mark()
+		mut tps := inf_scratch_alloc_empty[mem.TypeId](mut sa, n_inf)
 		for info in ctx.inferences {
-			tps << info.type_parameter
+			inf_scratch_push(mut tps, mut sa, info.type_parameter)
 		}
 		ctx.mapper = c.store.create_type_mapper(tps, result)
-		unsafe {
-			tps.free()
-		}
+		sa.rewind(s_mark)
 	}
 	c.infer_depth--
 }
