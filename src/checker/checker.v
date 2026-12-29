@@ -454,6 +454,8 @@ pub mut:
 	is_part_worker        bool
 	deferred_check_active bool
 	deferred_check_items  []DeferredCheckItem
+	active_deferred_node  mem.NodeId
+	jsx_managed_memo      &JsxManagedMemo = unsafe { nil }
 	cur_nr                binder.NameResolver
 	cur_bf_has_mod        bool
 }
@@ -723,7 +725,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		unsafe { nil }
 	}
 	sig_l1_ptr := if use_l1 { mem.alloc_noscan_array[InstL1Slot](sig_cap) } else { unsafe { nil } }
-	res_sym_l1_cap := if is_tiny_prog { 2048 } else { 4096 }
+	res_sym_l1_cap := if is_tiny_prog { 2048 } else { 8192 }
 	res_sym_l1_ptr := if use_l1 {
 		mem.alloc_noscan_array[ResSymL1Slot](res_sym_l1_cap)
 	} else {
@@ -949,6 +951,10 @@ pub fn (mut c Checker) free() {
 		if !isnil(c.const_alias_cache) {
 			mem.free_noscan(c.const_alias_cache)
 			c.const_alias_cache = unsafe { nil }
+		}
+		if !isnil(c.jsx_managed_memo) {
+			mem.free_noscan(c.jsx_managed_memo)
+			c.jsx_managed_memo = unsafe { nil }
 		}
 		c.tag_memo_entries.free()
 	}
@@ -1411,7 +1417,7 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 	prev_def_active := c.deferred_check_active
 	prev_def_start := c.deferred_check_items.len
 	c.deferred_check_active = !isnil(tracker) && worker_id >= 0 && !c.is_part_worker
-		&& !c.suppress_errors && !c.sf.is_declaration_file && tlen >= 4096
+		&& !c.suppress_errors && !c.sf.is_declaration_file && tlen >= 2048
 	if !isnil(tracker) && worker_id >= 0 && tlen >= 4096 && stmts.len >= 2 {
 		mut mt := unsafe { tracker }
 		if mut slot := mt.begin_file_stmts(worker_id, file_idx, stmts) {
@@ -2133,8 +2139,14 @@ fn (mut c Checker) check_function_declaration(node mem.NodeId) {
 	if fd.body != mem.nil_node_id {
 		if c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
 			&& !c.suppress_errors && c.file_idx == c.checking_file_idx
-			&& c.active_collect_fn == mem.nil_node_id
-			&& (c.sf.end(fd.body) - c.sf.pos(fd.body)) >= 1024 {
+			&& c.active_collect_fn != node && c.part_end_pos < 0
+			&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+			&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
+			&& (c.sf.end(fd.body) - c.sf.pos(fd.body)) >= if fd.return_type != mem.nil_node_id {
+				512
+			} else {
+				1024
+			} {
 			c.deferred_check_items << DeferredCheckItem{
 				node:     node
 				body:     fd.body
@@ -2988,8 +3000,11 @@ fn (mut c Checker) check_class_member_item(node mem.NodeId, m mem.NodeId, member
 				m_ret := c.sf.tree.type_of(m)
 				if c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
 					&& !c.suppress_errors && c.file_idx == c.checking_file_idx
-					&& c.active_collect_fn == mem.nil_node_id && m_ret != mem.nil_node_id
-					&& (c.sf.end(body) - c.sf.pos(body)) >= 1024 && !c.has_unannotated_param(m) {
+					&& c.active_collect_fn != m && c.part_end_pos < 0
+					&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+					&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
+					&& (m_ret != mem.nil_node_id || mk == .method_declaration)
+					&& (c.sf.end(body) - c.sf.pos(body)) >= 512 && !c.has_unannotated_param(m) {
 					c.deferred_check_items << DeferredCheckItem{
 						node:     m
 						body:     body
@@ -3046,11 +3061,13 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 	prev_bf := c.bf
 	prev_checking := c.checking_file_idx
 	prev_tracker := c.part_tracker
+	prev_def_active := c.deferred_check_active
 	c.file_idx = cjob.file_idx
 	c.checking_file_idx = cjob.file_idx
 	c.sf = c.env.files[cjob.file_idx]
 	c.bf = c.env.bound_files[cjob.file_idx]
 	c.part_tracker = unsafe { tracker }
+	c.deferred_check_active = false
 	if c.flow_depth == 0 && (prev_file != cjob.file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
 	}
@@ -3075,6 +3092,7 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 	}
 	c.file_diagnostics = prev_diags
 	c.err_text_cache.free()
+	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
 	c.sf = prev_sf
 	c.bf = prev_bf
@@ -3109,11 +3127,14 @@ fn (mut c Checker) run_deferred_check_item(item DeferredCheckItem) {
 			c.contextual_type_stack.delete(u64(item.node))
 		}
 	} else {
+		prev_def_node := c.active_deferred_node
+		c.active_deferred_node = item.node
 		if item.ctx_ty != mem.nil_type_id {
 			c.check_expression_with_contextual_type(item.node, item.ctx_ty)
 		} else {
 			c.check_expression(item.node)
 		}
+		c.active_deferred_node = prev_def_node
 	}
 }
 
