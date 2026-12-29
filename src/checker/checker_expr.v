@@ -602,6 +602,10 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 				true)
 		}
 		.big_int_literal {
+			if (c.sf.tree.flags(node) & ast.nf_ambient) == 0
+				&& int(c.env.options.get_emit_script_target()) < 7 && c.can_emit_diag() {
+				c.error_at_node(node, 2737)
+			}
 			return c.store.get_big_int_literal_type(scanner.parse_valid_big_int(c.sf.tree.literal_text(node)),
 				true)
 		}
@@ -911,6 +915,18 @@ fn (mut c Checker) check_identifier_unresolved(node mem.NodeId, atom mem.AtomId)
 		}
 		return c.create_arguments_fallback_type()
 	}
+	ns_sym := c.resolve_name_atom(node, atom, binder.sym_namespace_module | binder.sym_alias)
+	if ns_sym != nil_global_symbol_id {
+		rsym := c.resolve_alias(ns_sym)
+		rf := c.env.symbol_flags(rsym)
+		if (rf & binder.sym_namespace_module) != 0 && (rf & binder.sym_value) == 0 {
+			p := c.sf.tree.parent(node)
+			if p == mem.nil_node_id || c.sf.kind(p) != .export_assignment {
+				c.error_at_node(node, 2708, name)
+			}
+			return c.store.error_type
+		}
+	}
 	type_sym := c.resolve_name_atom(node, atom, binder.sym_type)
 	if type_sym != nil_global_symbol_id {
 		c.error_at_node(node, 2693, name)
@@ -938,6 +954,18 @@ fn (mut c Checker) check_identifier_text_fallback(node mem.NodeId) mem.TypeId {
 				return c.get_declared_type_of_symbol(gid)
 			}
 			return c.create_arguments_fallback_type()
+		}
+		ns_sym := c.resolve_name(node, name, binder.sym_namespace_module | binder.sym_alias)
+		if ns_sym != nil_global_symbol_id {
+			rsym := c.resolve_alias(ns_sym)
+			rf := c.env.symbol_flags(rsym)
+			if (rf & binder.sym_namespace_module) != 0 && (rf & binder.sym_value) == 0 {
+				p := c.sf.tree.parent(node)
+				if p == mem.nil_node_id || c.sf.kind(p) != .export_assignment {
+					c.error_at_node(node, 2708, name)
+				}
+				return c.store.error_type
+			}
 		}
 		// Check if it's a type-only symbol used as value (TS2693)
 		type_sym := c.resolve_name(node, name, binder.sym_type)
@@ -1157,7 +1185,8 @@ fn (mut c Checker) check_array_literal_as_tuple(node mem.NodeId, preserve_litera
 	mut out_elems := []TupleElementInfo{cap: elems.len}
 	for el in elems {
 		if c.sf.kind(el) == .spread_element {
-			sp := c.check_expression(c.sf.tree.expression_of(el))
+			sp_expr := c.sf.tree.expression_of(el)
+			sp := c.check_expression(sp_expr)
 			if c.store.kind(sp) == .tuple {
 				for se in c.store.tuple_elem_slice(c.store.get(sp).scalar0, c.store.get(sp).scalar1) {
 					out_elems << se
@@ -1169,6 +1198,7 @@ fn (mut c Checker) check_array_literal_as_tuple(node mem.NodeId, preserve_litera
 					is_rest:      true
 				}
 			} else {
+				_ = c.check_spread_iterated_type_in_array(sp_expr, sp)
 				out_elems << TupleElementInfo{
 					flags:        elem_variadic
 					element_type: sp
@@ -1189,6 +1219,121 @@ fn (mut c Checker) check_array_literal_as_tuple(node mem.NodeId, preserve_litera
 		}
 	}
 	return c.store.create_tuple_type(out_elems, false, mem.nil_type_id)
+}
+
+@[noinline]
+fn (mut c Checker) try_get_iterated_type_in_array(sp mem.TypeId, depth int) (mem.TypeId, bool) {
+	if depth > 8 || sp == mem.nil_type_id {
+		return c.store.any_type, true
+	}
+	sf := c.store.flags(sp)
+	if (sf & tf_any) != 0 {
+		return c.store.any_type, true
+	}
+	if c.is_array_type(sp) {
+		return c.get_element_type_of_array_type(sp), true
+	}
+	d := c.store.get(sp)
+	if d.kind == .tuple {
+		return c.get_iterated_type(sp), true
+	}
+	if (sf & tf_string_like) != 0 {
+		return c.store.string_type, true
+	}
+	if (sf & tf_union) != 0 {
+		mut parts := []mem.TypeId{cap: int(d.scalar1)}
+		mut all_ok := true
+		for i in 0 .. d.scalar1 {
+			pt, ok := c.try_get_iterated_type_in_array(c.store.type_list_at(d.scalar0 + i),
+				depth + 1)
+			if !ok {
+				all_ok = false
+			}
+			parts << pt
+		}
+		res := c.get_union_type(parts)
+		unsafe {
+			parts.free()
+		}
+		return res, all_ok
+	}
+	if (sf & tf_type_parameter) != 0 {
+		con := c.get_base_constraint_of_type(sp)
+		if con != mem.nil_type_id && con != sp {
+			return c.try_get_iterated_type_in_array(con, depth + 1)
+		}
+		return c.store.any_type, false
+	}
+	if d.kind == .type_reference && d.type0 != mem.nil_type_id {
+		sym_id := c.store.get(d.type0).symbol
+		if sym_id != nil_global_symbol_id {
+			sname := c.atom_text(c.env.get_symbol_compact(sym_id).name_atom)
+			if sname in ['Set', 'SetIterator', 'MapIterator', 'ArrayIterator', 'Iterable',
+				'IterableIterator', 'Generator', 'Map'] {
+				return c.get_iterated_type(sp), true
+			}
+		}
+	}
+	if prop := c.get_property_of_type(sp, c.iter_atom) {
+		csigs := c.get_call_signatures_of_type(prop.prop_type)
+		if csigs.len > 0 {
+			iter_obj := c.get_sig_ret_type(csigs[0])
+			if iter_obj == mem.nil_type_id || (c.store.flags(iter_obj) & tf_any) != 0 {
+				return c.store.any_type, true
+			}
+			if next_prop := c.get_property_of_type(iter_obj, c.intern_atom('next')) {
+				nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
+				if nsigs.len > 0 {
+					next_ret := c.get_sig_ret_type(nsigs[0])
+					if next_ret == mem.nil_type_id || (c.store.flags(next_ret) & tf_any) != 0 {
+						return c.store.any_type, true
+					}
+					done_atom := c.intern_atom('done')
+					val_atom := c.intern_atom('value')
+					if (c.store.flags(next_ret) & tf_union) != 0 {
+						umems := c.get_union_members(next_ret)
+						mut vtypes := []mem.TypeId{cap: umems.len}
+						for um in umems {
+							if dp := c.get_property_of_type(um, done_atom) {
+								if dp.prop_type == c.store.true_type
+									|| dp.prop_type == c.store.regular_true_type {
+									continue
+								}
+							}
+							if vp := c.get_property_of_type(um, val_atom) {
+								vtypes << vp.prop_type
+							}
+						}
+						if vtypes.len > 0 {
+							vres := c.get_union_type(vtypes)
+							unsafe {
+								vtypes.free()
+							}
+							return vres, true
+						}
+						unsafe {
+							vtypes.free()
+						}
+					} else if vp := c.get_property_of_type(next_ret, val_atom) {
+						return vp.prop_type, true
+					}
+					return c.store.any_type, true
+				}
+			}
+			return c.store.any_type, false
+		}
+	}
+	return c.get_iterated_type(sp), false
+}
+
+@[noinline]
+fn (mut c Checker) check_spread_iterated_type_in_array(spread_expr mem.NodeId, sp mem.TypeId) mem.TypeId {
+	ty, ok := c.try_get_iterated_type_in_array(sp, 0)
+	if !ok && (int(c.env.options.get_emit_script_target()) >= 2
+		|| c.env.options.downlevel_iteration.is_true()) && c.can_emit_diag() {
+		c.error_at_node(spread_expr, 2488, c.type_to_string(sp))
+	}
+	return ty
 }
 
 @[noinline]
@@ -1236,7 +1381,8 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 		mut out_elems := []TupleElementInfo{cap: elems.len}
 		for i, el in elems {
 			if c.sf.kind(el) == .spread_element {
-				sp := c.check_expression(c.sf.tree.expression_of(el))
+				sp_expr := c.sf.tree.expression_of(el)
+				sp := c.check_expression(sp_expr)
 				if c.store.kind(sp) == .tuple {
 					for se in c.store.tuple_elem_slice(c.store.get(sp).scalar0, c.store.get(sp).scalar1) {
 						out_elems << se
@@ -1248,6 +1394,7 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 						is_rest:      true
 					}
 				} else {
+					_ = c.check_spread_iterated_type_in_array(sp_expr, sp)
 					out_elems << TupleElementInfo{
 						flags:        elem_variadic
 						element_type: sp
@@ -1396,8 +1543,9 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 		mut s_elems := [8]mem.TypeId{}
 		for i, el in elems {
 			if c.sf.kind(el) == .spread_element {
-				sp := c.check_expression(c.sf.tree.expression_of(el))
-				s_elems[i] = c.get_iterated_type(sp)
+				sp_expr := c.sf.tree.expression_of(el)
+				sp := c.check_expression(sp_expr)
+				s_elems[i] = c.check_spread_iterated_type_in_array(sp_expr, sp)
 			} else {
 				ctx_elem := if nn_ctx != mem.nil_type_id {
 					c.get_contextual_element_type(nn_ctx, i)
@@ -1420,8 +1568,9 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 	mut elem_types := []mem.TypeId{cap: elems.len}
 	for i, el in elems {
 		if c.sf.kind(el) == .spread_element {
-			sp := c.check_expression(c.sf.tree.expression_of(el))
-			elem_types << c.get_iterated_type(sp)
+			sp_expr := c.sf.tree.expression_of(el)
+			sp := c.check_expression(sp_expr)
+			elem_types << c.check_spread_iterated_type_in_array(sp_expr, sp)
 		} else {
 			ctx_elem := if nn_ctx != mem.nil_type_id {
 				c.get_contextual_element_type(nn_ctx, i)
@@ -3331,12 +3480,265 @@ fn (mut c Checker) get_property_on_union_atom(ty mem.TypeId, atom mem.AtomId, pr
 }
 
 @[noinline]
+fn (mut c Checker) suggested_lib_for_missing_prop(ty mem.TypeId, prop_name string) string {
+	mut app := c.get_apparent_type(ty)
+	mut d_app := c.store.get(app)
+	if d_app.kind == .type_reference && d_app.type0 != mem.nil_type_id {
+		app = d_app.type0
+		d_app = c.store.get(app)
+	}
+	sym_id := d_app.symbol
+	if sym_id == nil_global_symbol_id {
+		return ''
+	}
+	tname := c.atom_text(c.env.get_symbol_compact(sym_id).name_atom)
+	return match tname {
+		'Array' {
+			match prop_name {
+				'find', 'findIndex', 'fill', 'copyWithin', 'entries', 'keys', 'values' { 'es2015' }
+				'includes' { 'es2016' }
+				'flat', 'flatMap' { 'es2019' }
+				'at' { 'es2022' }
+				'findLastIndex', 'findLast', 'toReversed', 'toSorted', 'toSpliced', 'with' {
+					'es2023'
+				}
+				else { '' }
+			}
+		}
+		'IteratorConstructor' {
+			if prop_name == 'concat' { 'es2026' } else { '' }
+		}
+		'JSON' {
+			if prop_name in ['isRawJSON', 'rawJSON'] { 'es2026' } else { '' }
+		}
+		'ArrayBuffer' {
+			if prop_name in ['maxByteLength', 'resizable', 'resize', 'detached', 'transfer',
+				'transferToFixedLength'] {
+				'es2024'
+			} else {
+				''
+			}
+		}
+		'Atomics' {
+			match prop_name {
+				'add', 'and', 'compareExchange', 'exchange', 'isLockFree', 'load', 'or', 'store',
+				'sub', 'wait', 'notify', 'xor' {
+					'es2017'
+				}
+				'waitAsync' { 'es2024' }
+				else { '' }
+			}
+		}
+		'SharedArrayBuffer' {
+			match prop_name {
+				'byteLength', 'slice' { 'es2017' }
+				'growable', 'maxByteLength', 'grow' { 'es2024' }
+				else { '' }
+			}
+		}
+		'RegExp' {
+			match prop_name {
+				'flags', 'sticky', 'unicode' { 'es2015' }
+				'dotAll' { 'es2018' }
+				'unicodeSets' { 'es2024' }
+				else { '' }
+			}
+		}
+		'RegExpConstructor' {
+			if prop_name == 'escape' { 'es2025' } else { '' }
+		}
+		'Reflect' {
+			if prop_name in ['apply', 'construct', 'defineProperty', 'deleteProperty', 'get',
+				'getOwnPropertyDescriptor', 'getPrototypeOf', 'has', 'isExtensible', 'ownKeys',
+				'preventExtensions', 'set', 'setPrototypeOf'] {
+				'es2015'
+			} else {
+				''
+			}
+		}
+		'ArrayConstructor' {
+			match prop_name {
+				'from', 'of' { 'es2015' }
+				'fromAsync' { 'es2026' }
+				else { '' }
+			}
+		}
+		'ObjectConstructor' {
+			match prop_name {
+				'assign', 'getOwnPropertySymbols', 'keys', 'is', 'setPrototypeOf' { 'es2015' }
+				'values', 'entries', 'getOwnPropertyDescriptors' { 'es2017' }
+				'fromEntries' { 'es2019' }
+				'hasOwn' { 'es2022' }
+				'groupBy' { 'es2024' }
+				else { '' }
+			}
+		}
+		'NumberConstructor' {
+			if prop_name in ['isFinite', 'isInteger', 'isNaN', 'isSafeInteger', 'parseFloat', 'parseInt'] {
+				'es2015'
+			} else {
+				''
+			}
+		}
+		'Math' {
+			match prop_name {
+				'clz32', 'imul', 'sign', 'log10', 'log2', 'log1p', 'expm1', 'cosh', 'sinh', 'tanh',
+				'acosh', 'asinh', 'atanh', 'hypot', 'trunc', 'fround', 'cbrt' {
+					'es2015'
+				}
+				'f16round' { 'es2025' }
+				'sumPrecise' { 'es2026' }
+				else { '' }
+			}
+		}
+		'Map' {
+			match prop_name {
+				'entries', 'keys', 'values' { 'es2015' }
+				'getOrInsert', 'getOrInsertComputed' { 'es2026' }
+				else { '' }
+			}
+		}
+		'MapConstructor' {
+			if prop_name == 'groupBy' { 'es2024' } else { '' }
+		}
+		'Set' {
+			match prop_name {
+				'entries', 'keys', 'values' { 'es2015' }
+				'union', 'intersection', 'difference', 'symmetricDifference', 'isSubsetOf',
+				'isSupersetOf', 'isDisjointFrom' {
+					'es2025'
+				}
+				else { '' }
+			}
+		}
+		'PromiseConstructor' {
+			match prop_name {
+				'all', 'race', 'reject', 'resolve' { 'es2015' }
+				'allSettled' { 'es2020' }
+				'any' { 'es2021' }
+				'withResolvers' { 'es2024' }
+				'try' { 'es2025' }
+				else { '' }
+			}
+		}
+		'Symbol' {
+			match prop_name {
+				'for', 'keyFor' { 'es2015' }
+				'description' { 'es2019' }
+				else { '' }
+			}
+		}
+		'WeakMap' {
+			if prop_name in ['getOrInsert', 'getOrInsertComputed'] { 'es2026' } else { '' }
+		}
+		'String' {
+			match prop_name {
+				'codePointAt', 'includes', 'endsWith', 'normalize', 'repeat', 'startsWith',
+				'anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsize', 'italics',
+				'link', 'small', 'strike', 'sub', 'sup' {
+					'es2015'
+				}
+				'padStart', 'padEnd' { 'es2017' }
+				'trimStart', 'trimEnd', 'trimLeft', 'trimRight' { 'es2019' }
+				'matchAll' { 'es2020' }
+				'replaceAll' { 'es2021' }
+				'at' { 'es2022' }
+				'isWellFormed', 'toWellFormed' { 'es2024' }
+				else { '' }
+			}
+		}
+		'StringConstructor' {
+			if prop_name in ['fromCodePoint', 'raw'] { 'es2015' } else { '' }
+		}
+		'DateTimeFormat' {
+			if prop_name == 'formatToParts' { 'es2017' } else { '' }
+		}
+		'Promise' {
+			if prop_name == 'finally' { 'es2018' } else { '' }
+		}
+		'RegExpMatchArray', 'RegExpExecArray' {
+			if prop_name == 'groups' { 'es2018' } else { '' }
+		}
+		'Intl' {
+			match prop_name {
+				'PluralRules' { 'es2018' }
+				'RelativeTimeFormat', 'Locale', 'DisplayNames' { 'es2020' }
+				'ListFormat', 'DateTimeFormat' { 'es2021' }
+				'Segmenter' { 'es2022' }
+				'DurationFormat' { 'es2025' }
+				else { '' }
+			}
+		}
+		'NumberFormat' {
+			if prop_name == 'formatToParts' { 'es2018' } else { '' }
+		}
+		'SymbolConstructor' {
+			match prop_name {
+				'matchAll' { 'es2020' }
+				'metadata', 'dispose', 'asyncDispose' { 'esnext' }
+				else { '' }
+			}
+		}
+		'DataView' {
+			match prop_name {
+				'setBigInt64', 'setBigUint64', 'getBigInt64', 'getBigUint64' { 'es2020' }
+				'setFloat16', 'getFloat16' { 'es2025' }
+				else { '' }
+			}
+		}
+		'RelativeTimeFormat' {
+			if prop_name in ['format', 'formatToParts', 'resolvedOptions'] { 'es2020' } else { '' }
+		}
+		'Int8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+		'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array' {
+			match prop_name {
+				'at' { 'es2022' }
+				'findLastIndex', 'findLast', 'toReversed', 'toSorted', 'toSpliced', 'with' {
+					'es2023'
+				}
+				else { '' }
+			}
+		}
+		'Uint8Array' {
+			match prop_name {
+				'at' { 'es2022' }
+				'findLastIndex', 'findLast', 'toReversed', 'toSorted', 'toSpliced', 'with' {
+					'es2023'
+				}
+				'toBase64', 'setFromBase64', 'toHex', 'setFromHex' { 'es2026' }
+				else { '' }
+			}
+		}
+		'Error' {
+			if prop_name == 'cause' { 'es2022' } else { '' }
+		}
+		'ErrorConstructor' {
+			if prop_name == 'isError' { 'es2026' } else { '' }
+		}
+		'Uint8ArrayConstructor' {
+			if prop_name in ['fromBase64', 'fromHex'] { 'es2026' } else { '' }
+		}
+		'Date' {
+			if prop_name == 'toTemporalInstant' { 'esnext' } else { '' }
+		}
+		else { '' }
+	}
+}
+
+@[noinline]
 fn (mut c Checker) report_private_or_missing_prop_error(err_node mem.NodeId, code u32, atom mem.AtomId, prop_name_in string, ty mem.TypeId) {
 	pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
 	if code == 4111 {
 		c.error_at_node(err_node, 4111, pname)
 	} else if code == 18046 {
 		c.error_at_node(err_node, 18046, pname)
+	} else if code == 2339 {
+		lib_sug := c.suggested_lib_for_missing_prop(ty, pname)
+		if lib_sug != '' {
+			c.error_at_node(err_node, 2550, pname, c.type_to_string(ty), lib_sug)
+		} else {
+			c.error_at_node(err_node, 2339, pname, c.type_to_string(ty))
+		}
 	} else {
 		c.error_at_node(err_node, code, pname, c.type_to_string(ty))
 	}
@@ -3517,6 +3919,24 @@ fn (mut c Checker) check_call_dynamic_import_slow(args []mem.NodeId) mem.TypeId 
 @[noinline]
 fn (mut c Checker) check_call_super_slow(node mem.NodeId, unwrapped_callee mem.NodeId, targs []mem.TypeId, args []mem.NodeId) mem.TypeId {
 	ctor_ty, super_ht := c.get_super_constructor_type_and_heritage(unwrapped_callee)
+	if super_ht != mem.nil_node_id && (c.store.flags(ctor_ty) & tf_null) != 0
+		&& (c.store.flags(ctor_ty) & tf_any) == 0 {
+		mut cur_fn := c.sf.tree.parent(node)
+		for cur_fn != mem.nil_node_id {
+			ck := c.sf.kind(cur_fn)
+			if ck == .constructor {
+				if c.can_emit_diag() {
+					c.error_at_node(node, 17005)
+				}
+				return c.store.any_type
+			}
+			if ck in [.function_declaration, .function_expression, .method_declaration, .get_accessor,
+				.set_accessor, .class_declaration, .class_expression] {
+				break
+			}
+			cur_fn = c.sf.tree.parent(cur_fn)
+		}
+	}
 	if targs.len == 0 && super_ht != mem.nil_node_id {
 		super_ta_nodes := c.sf.tree.list_slice(c.sf.tree.type_arguments_of(super_ht))
 		super_ta_len := super_ta_nodes.len
@@ -3899,6 +4319,10 @@ fn (mut c Checker) check_const_assertion_expr_ctx(expr_in mem.NodeId, contextual
 				false)
 		}
 		.big_int_literal {
+			if (c.sf.tree.flags(expr) & ast.nf_ambient) == 0
+				&& int(c.env.options.get_emit_script_target()) < 7 && c.can_emit_diag() {
+				c.error_at_node(expr, 2737)
+			}
 			return c.store.get_big_int_literal_type(scanner.parse_valid_big_int(c.sf.tree.literal_text(expr)),
 				false)
 		}
@@ -5416,6 +5840,15 @@ fn (mut c Checker) resolve_mapped_members_slow(ty mem.TypeId, d &TypeData) &Reso
 		}
 		return res_m
 	}
+	if d.symbol != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(d.symbol)) {
+			if active_ctor == ty {
+				c.def_cycle_seq++
+				c.rules.note_cycle()
+				return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
+			}
+		}
+	}
 	return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
 		empty_view[mem.SignatureId](), empty_view[IndexInfo]())
 }
@@ -5722,6 +6155,15 @@ fn (mut c Checker) resolve_conditional_members_slow(ty mem.TypeId, d &TypeData) 
 		}
 		return rm
 	}
+	if d.symbol != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(d.symbol)) {
+			if active_ctor == ty {
+				c.def_cycle_seq++
+				c.rules.note_cycle()
+				return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
+			}
+		}
+	}
 	return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
 		empty_view[mem.SignatureId](), empty_view[IndexInfo]())
 }
@@ -5909,6 +6351,15 @@ fn (mut c Checker) resolve_object_members_slow(ty mem.TypeId, d &TypeData) &Reso
 			}
 		}
 		return c.store.members.get(res_mid)
+	}
+	if d.symbol != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(d.symbol)) {
+			if active_ctor == ty {
+				c.def_cycle_seq++
+				c.rules.note_cycle()
+				return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
+			}
+		}
 	}
 	return c.store.publish_members(ty, empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
 		empty_view[mem.SignatureId](), empty_view[IndexInfo]())
@@ -7273,8 +7724,81 @@ fn (mut c Checker) check_heritage_element_cycle(ht_in mem.NodeId, base_ty mem.Ty
 		c.heritage_expr_types.set(decl_rep_key, mem.TypeId(1))
 		name_node := c.sf.tree.name_of(decl_node)
 		err_node := if name_node != mem.nil_node_id { name_node } else { decl_node }
-		c.error_at_node(err_node, 2310, c.type_to_string(decl_ty))
+		if c.sf.kind(decl_node) in [.class_declaration, .class_expression] {
+			sym_name := c.atom_text(c.env.get_symbol_compact(sym_id).name_atom)
+			c.error_at_node(err_node, 2506, if sym_name != '' {
+				sym_name
+			} else {
+				c.type_to_string(decl_ty)
+			})
+		} else {
+			c.error_at_node(err_node, 2310, c.type_to_string(decl_ty))
+		}
 	}
+}
+
+fn (mut c Checker) check_heritage_extends_constructor(ht_in mem.NodeId) {
+	p := c.sf.tree.parent(ht_in)
+	if p == mem.nil_node_id || c.sf.kind(p) != .heritage_clause {
+		return
+	}
+	tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(p, &ast.slot_token))) }
+	if tok != .extends_keyword {
+		return
+	}
+	decl_node := c.sf.tree.parent(p)
+	if decl_node == mem.nil_node_id
+		|| c.sf.kind(decl_node) !in [.class_declaration, .class_expression] {
+		return
+	}
+	decl_rep_key := (u64(3) << 62) | (u64(c.sf.file_id) << 32) | u64(decl_node)
+	if c.heritage_expr_types.get(decl_rep_key) != none {
+		return
+	}
+	_, expr := c.unwrap_heritage_expr_node(ht_in)
+	if expr == mem.nil_node_id {
+		return
+	}
+	if c.sf.kind(binder.skip_parentheses(c.sf, expr)) == .null_keyword {
+		return
+	}
+	sym_id := c.get_resolved_symbol(expr)
+	mut val_ty := mem.nil_type_id
+	if sym_id != nil_global_symbol_id {
+		rsym := c.resolve_alias(sym_id)
+		sflags := c.env.symbol_flags(rsym)
+		if (sflags & binder.sym_value) == 0 || (sflags & binder.sym_class) != 0 {
+			return
+		}
+		if _ := c.active_class_ctors.get(u64(rsym)) {
+			return
+		}
+		val_ty = c.get_type_of_symbol(sym_id)
+	} else {
+		hkey := (u64(c.sf.file_id) << 32) | u64(expr)
+		if cached_h := c.heritage_expr_types.get(hkey) {
+			val_ty = cached_h
+		} else {
+			val_ty = c.check_expression(expr)
+		}
+	}
+	if val_ty == mem.nil_type_id {
+		return
+	}
+	vf := c.store.flags(val_ty)
+	if (vf & (tf_any | tf_null | tf_never)) != 0 {
+		return
+	}
+	if c.get_construct_signatures_of_type(val_ty).len > 0 {
+		return
+	}
+	if (vf & tf_type_parameter) != 0 {
+		con := c.get_base_constraint_of_type(val_ty)
+		if con != mem.nil_type_id && c.get_construct_signatures_of_type(con).len > 0 {
+			return
+		}
+	}
+	c.error_at_node(expr, 2507, c.type_to_string(val_ty))
 }
 
 fn (mut c Checker) get_type_from_heritage_clause_element(ht_in mem.NodeId) mem.TypeId {
@@ -7287,6 +7811,7 @@ fn (mut c Checker) get_type_from_heritage_clause_element(ht_in mem.NodeId) mem.T
 		if c.heritage_expr_types.get(chk_key) == none {
 			c.heritage_expr_types.set(chk_key, mem.TypeId(1))
 			c.check_heritage_element_cycle(ht_in, res)
+			c.check_heritage_extends_constructor(ht_in)
 		}
 	}
 	return res
@@ -9488,6 +10013,9 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 			app := c.get_apparent_type(ty)
 			if app != ty {
 				return c.get_property_of_type_ex_depth(app, atom, mem.nil_type_id, depth + 1)
+			}
+			if (f & (tf_undefined | tf_null | tf_void | tf_never)) == 0 {
+				return c.get_global_object_property(atom)
 			}
 			return none
 		}
