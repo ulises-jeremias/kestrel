@@ -1204,6 +1204,33 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 	} else {
 		mem.nil_type_id
 	}
+	if elems.len >= 32 && !preserve_literals && c.deferred_check_active && c.flow_depth == 0
+		&& !c.suppress_errors && c.file_idx == c.checking_file_idx
+		&& c.active_collect_fn == mem.nil_node_id && c.part_end_pos < 0
+		&& node != c.active_deferred_node && c.resolving_members.count() == 0
+		&& c.resolving_symbols.count() == 0 && c.resolving_type_nodes.count() == 0
+		&& c.in_progress_props.len == 0 && c.active_call_exprs.count() == 0
+		&& (c.sf.end(node) - c.sf.pos(node)) >= 1024 {
+		if contextual == mem.nil_type_id {
+			p := c.sf.tree.parent(node)
+			if p != mem.nil_node_id && c.sf.kind(p) in [.expression_statement, .void_expression] {
+				c.deferred_check_items << DeferredCheckItem{
+					node: node
+					kind: 1
+				}
+				return c.store.any_type
+			}
+		} else if c.sf.kind(c.sf.tree.parent(node)) == .variable_declaration
+			&& (c.store.flags(contextual) & tf_union) == 0 && c.is_array_type(nn_ctx)
+			&& !c.type_has_actual_tp_depth(nn_ctx, 0) {
+			c.deferred_check_items << DeferredCheckItem{
+				node:   node
+				ctx_ty: contextual
+				kind:   2
+			}
+			return contextual
+		}
+	}
 	if nn_ctx != mem.nil_type_id && c.store.kind(nn_ctx) == .tuple {
 		t_elems := c.store.tuple_elem_slice(c.store.get(nn_ctx).scalar0, c.store.get(nn_ctx).scalar1)
 		mut out_elems := []TupleElementInfo{cap: elems.len}
@@ -2081,6 +2108,34 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 	if prop_nodes.len == 0 {
 		return c.create_anonymous_object_type(empty_view[PropertyInfo](), empty_view[mem.SignatureId](),
 			empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_object_literal | of_fresh_literal)
+	}
+	if prop_nodes.len >= 16 && !preserve_literals && c.deferred_check_active && c.flow_depth == 0
+		&& !c.suppress_errors && c.file_idx == c.checking_file_idx
+		&& c.active_collect_fn == mem.nil_node_id && c.part_end_pos < 0
+		&& node != c.active_deferred_node && c.resolving_members.count() == 0
+		&& c.resolving_symbols.count() == 0 && c.resolving_type_nodes.count() == 0
+		&& c.in_progress_props.len == 0 && c.active_call_exprs.count() == 0
+		&& (c.sf.end(node) - c.sf.pos(node)) >= 1024 {
+		if contextual == mem.nil_type_id {
+			p := c.sf.tree.parent(node)
+			if p != mem.nil_node_id && c.sf.kind(p) in [.expression_statement, .void_expression] {
+				c.deferred_check_items << DeferredCheckItem{
+					node: node
+					kind: 1
+				}
+				return c.store.any_type
+			}
+		} else if c.sf.kind(c.sf.tree.parent(node)) == .variable_declaration
+			&& (c.store.flags(contextual) & tf_union) == 0
+			&& (c.store.flags(contextual) & (tf_object | tf_intersection)) != 0
+			&& !c.type_has_actual_tp_depth(contextual, 0) {
+			c.deferred_check_items << DeferredCheckItem{
+				node:   node
+				ctx_ty: contextual
+				kind:   2
+			}
+			return contextual
+		}
 	}
 	eff_contextual := if contextual != mem.nil_type_id
 		&& ((c.store.flags(contextual) & tf_union) != 0 || c.store.kind(contextual) == .type_reference) {
@@ -4668,7 +4723,7 @@ fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.Typ
 				}
 				c.check_type_assignable_to(expr_ty, eff_ctx, body)
 			}
-		} else if c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
+		} else if c.deferred_check_active && c.flow_depth == 0
 			&& !c.suppress_errors && c.file_idx == c.checking_file_idx
 			&& c.active_collect_fn != node && c.part_end_pos < 0
 			&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
@@ -7460,7 +7515,7 @@ fn (mut c Checker) resolve_heritage_element_type(expr mem.NodeId, is_type_only_h
 		} else {
 			targs
 		}
-		res_tr := c.store.create_type_reference(target, eff_args)
+		res_tr := c.create_type_reference_fast(target, eff_args)
 		if eff_args.data != targs.data {
 			unsafe {
 				eff_args.free()
@@ -7471,7 +7526,7 @@ fn (mut c Checker) resolve_heritage_element_type(expr mem.NodeId, is_type_only_h
 	tp_list0 := c.get_type_parameters_of_type(base_ty)
 	if tp_list0.len > 0 && tp_list0.all(c.store.get(it).type1 != mem.nil_type_id) {
 		eff_args0 := c.fill_default_type_arguments(tp_list0, empty_view[mem.TypeId]())
-		res_tr0 := c.store.create_type_reference(base_ty, eff_args0)
+		res_tr0 := c.create_type_reference_fast(base_ty, eff_args0)
 		unsafe {
 			eff_args0.free()
 		}
@@ -8909,7 +8964,7 @@ fn (mut c Checker) collect_return_types(node mem.NodeId, mut out []mem.TypeId) {
 fn (mut c Checker) wrap_in_promise_type(inner mem.TypeId) mem.TypeId {
 	if gid := c.env.globals[c.promise_atom] {
 		ptarget := c.get_declared_type_of_symbol(gid)
-		return c.store.create_type_reference(ptarget, ptr_view(unsafe { &inner }, 1))
+		return c.create_type_reference_fast(ptarget, ptr_view(unsafe { &inner }, 1))
 	}
 	return inner
 }

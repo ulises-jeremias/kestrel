@@ -45,7 +45,7 @@ fn (mut c Checker) ensure_jsx_managed_memo() &JsxManagedMemo {
 
 @[inline]
 fn (c &Checker) can_defer_jsx_subtree(node mem.NodeId) bool {
-	return c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
+	return c.deferred_check_active && c.flow_depth == 0
 		&& !c.suppress_errors && c.file_idx == c.checking_file_idx
 		&& c.active_collect_fn == mem.nil_node_id && c.part_end_pos < 0
 		&& node != c.active_deferred_node
@@ -1534,10 +1534,10 @@ fn (mut c Checker) check_jsx_children(children_list mem.NodeListId, ctx_children
 	mut s_n := 0
 	mut h_ch := if clen > 8 { []mem.TypeId{cap: clen} } else { []mem.TypeId{} }
 	can_defer_jsx := clen >= 6 && c.deferred_check_active && c.flow_depth == 0
-		&& !c.is_part_worker && !c.suppress_errors && c.file_idx == c.checking_file_idx
-		&& c.part_end_pos < 0 && c.resolving_members.count() == 0
-		&& c.resolving_symbols.count() == 0 && c.resolving_type_nodes.count() == 0
-		&& c.in_progress_props.len == 0
+		&& !c.suppress_errors && c.file_idx == c.checking_file_idx
+		&& c.active_collect_fn == mem.nil_node_id && c.part_end_pos < 0
+		&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+		&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
 	defer_jsx_elem := if can_defer_jsx { c.get_jsx_element_type() } else { mem.nil_type_id }
 	for ci in 0 .. clen {
 		ch := c.sf.tree.list_at(children_list, ci)
