@@ -7757,6 +7757,27 @@ fn (c &Checker) is_context_free_sig_decl(decl mem.NodeId) bool {
 					}
 				}
 			}
+		} else if pk == .property_assignment {
+			pp := c.sf.tree.parent(p)
+			if pp != mem.nil_node_id && c.sf.kind(pp) == .object_literal_expression {
+				ppp := c.sf.tree.parent(pp)
+				if ppp != mem.nil_node_id && c.sf.kind(ppp) == .variable_declaration
+					&& c.sf.tree.type_of(ppp) == mem.nil_node_id {
+					p4 := c.sf.tree.parent(ppp)
+					if p4 != mem.nil_node_id && c.sf.kind(p4) == .variable_declaration_list {
+						p5 := c.sf.tree.parent(p4)
+						if p5 != mem.nil_node_id && c.sf.kind(p5) == .variable_statement {
+							p6 := c.sf.tree.parent(p5)
+							if p6 != mem.nil_node_id && c.sf.kind(p6) in [
+								.source_file,
+								.module_block,
+							] {
+								return !c.is_context_sensitive_expr(decl)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -8827,6 +8848,20 @@ fn (mut c Checker) collect_return_types(node mem.NodeId, mut out []mem.TypeId) {
 	if k == .return_statement {
 		expr := c.sf.tree.expression_of(node)
 		if expr != mem.nil_node_id {
+			mut ret_e := expr
+			for ret_e != mem.nil_node_id && c.sf.kind(ret_e) == .parenthesized_expression {
+				ret_e = c.sf.tree.expression_of(ret_e)
+			}
+			if ret_e != mem.nil_node_id && !c.suppress_errors
+				&& c.resolving_type_nodes.count() == 0 && c.resolving_members.count() == 0
+				&& c.instantiation_depth == 0
+				&& c.sf.kind(ret_e) in [.jsx_element, .jsx_self_closing_element, .jsx_fragment] {
+				jsx_elem := c.get_jsx_element_type()
+				if jsx_elem != mem.nil_type_id && (c.store.flags(jsx_elem) & tf_any) == 0 {
+					out << jsx_elem
+					return
+				}
+			}
 			out << c.get_widened_type(c.check_expression(expr))
 		} else {
 			out << c.store.undefined_type

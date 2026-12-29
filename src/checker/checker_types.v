@@ -252,20 +252,19 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 			return GlobalSymbolId(sc - 1)
 		}
 	}
-	res_gid := if k == .identifier {
-		r := if is_global_only_id
+	mut res_gid := nil_global_symbol_id
+	if k == .identifier {
+		if is_global_only_id
 			&& (no_local_syms || !c.bf_has_mod_decls_cached(unsafe { c.worker_ring() })) {
-			c.resolve_global_name_atom(id_atom, leaf_meaning)
+			res_gid = c.resolve_global_name_atom(id_atom, leaf_meaning)
 		} else {
-			c.resolve_name_atom(node, id_atom, leaf_meaning)
+			res_gid = c.resolve_name_atom(node, id_atom, leaf_meaning)
 		}
-		if r == nil_global_symbol_id && id_atom != mem.empty_atom_id && id_atom == c.jsx_atom {
-			c.get_jsx_namespace_symbol()
-		} else {
-			r
+		if res_gid == nil_global_symbol_id && id_atom != mem.empty_atom_id && id_atom == c.jsx_atom {
+			res_gid = c.get_jsx_namespace_symbol()
 		}
 	} else {
-		c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
+		res_gid = c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
 	}
 	if rkey != 0 {
 		mut val := u32(res_gid) + 1
@@ -7930,6 +7929,27 @@ pub fn (mut c Checker) get_conditional_type(check_t mem.TypeId, extends_t mem.Ty
 	})
 }
 
+struct TpVisitSet {
+mut:
+	ids [32]u32
+	len int
+}
+
+@[direct_array_access; inline]
+fn (mut v TpVisitSet) seen(id u32) bool {
+	n := v.len
+	for i in 0 .. n {
+		if v.ids[i] == id {
+			return true
+		}
+	}
+	if n < 32 {
+		v.ids[n] = id
+		v.len = n + 1
+	}
+	return false
+}
+
 fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 14 {
 		return false
@@ -7944,14 +7964,11 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 		return false
 	}
 	if d.kind == .type_parameter {
+		if (d.extra_u8 & 1) != 0 {
+			return false
+		}
 		for bt in bound_tps {
 			if bt == ty {
-				return false
-			}
-		}
-		if d0 := c.env.symbol_decl_first(d.symbol) {
-			sf := c.env.source_file(d0.file_id)
-			if !isnil(sf) && sf.kind(sf.tree.parent(d0.node)) == .infer_type {
 				return false
 			}
 		}
@@ -7961,29 +7978,99 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 		return c.type_has_unbound_tp_depth(d.type0, bound_tps, depth + 1)
 			|| c.type_has_unbound_tp_depth(d.type1, bound_tps, depth + 1)
 	}
+	if d.kind == .index || d.kind == .string_mapping || d.kind == .mapped {
+		next_ty := if d.kind == .mapped { d.type1 } else { d.type0 }
+		return c.type_has_unbound_tp_depth(next_ty, bound_tps, depth + 1)
+	}
+	if d.kind == .object && (d.object_flags & of_single_signature_type) != 0 {
+		if (c.store.get_sig(mem.SignatureId(d.scalar0)).sig_bits & sig_bit_no_free_tv) != 0 {
+			return false
+		}
+		return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth)
+	}
+	if d.kind == .object && (d.object_flags & of_anonymous) == 0 {
+		return false
+	}
+	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
+		|| d.kind == .template_literal {
+		if d.scalar1 == 0 {
+			return false
+		}
+		if d.scalar1 == 1 {
+			return c.type_has_unbound_tp_depth(c.store.type_list_at(d.scalar0), bound_tps,
+				depth + 1)
+		}
+	}
+	return c.type_has_unbound_tp_dag_enter(ty, bound_tps, depth)
+}
+
+@[noinline]
+fn (mut c Checker) type_has_unbound_tp_dag_enter(ty mem.TypeId, bound_tps []mem.TypeId, depth int) bool {
+	mut bound_mask := u64(0)
+	for bt in bound_tps {
+		bound_mask |= u64(1) << (u32(bt) & 63)
+	}
+	mut vis := TpVisitSet{}
+	return c.type_has_unbound_tp_vis(ty, bound_tps, bound_mask, depth, mut vis)
+}
+
+fn (mut c Checker) type_has_unbound_tp_vis(ty mem.TypeId, bound_tps []mem.TypeId, bound_mask u64, depth int, mut vis TpVisitSet) bool {
+	if ty == mem.nil_type_id || depth > 14 {
+		return false
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
+	ib := d.extra_u8 >> 4
+	tv := if ib != 0 { ib } else { c.store.get_tp_var_bits(ty) }
+	if (tv & 3) == 1 {
+		return false
+	}
+	if d.kind == .type_parameter {
+		if (d.extra_u8 & 1) != 0 {
+			return false
+		}
+		if (bound_mask & (u64(1) << (u32(ty) & 63))) != 0 {
+			for bt in bound_tps {
+				if bt == ty {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if depth > 0 && vis.seen(u32(ty)) {
+		return false
+	}
+	if d.kind == .indexed_access || d.kind == .substitution {
+		return c.type_has_unbound_tp_vis(d.type0, bound_tps, bound_mask, depth + 1, mut vis)
+			|| c.type_has_unbound_tp_vis(d.type1, bound_tps, bound_mask, depth + 1, mut vis)
+	}
 	if d.kind == .index || d.kind == .string_mapping {
-		return c.type_has_unbound_tp_depth(d.type0, bound_tps, depth + 1)
+		return c.type_has_unbound_tp_vis(d.type0, bound_tps, bound_mask, depth + 1, mut vis)
 	}
 	if d.kind == .conditional {
-		return c.type_has_unbound_tp_depth(d.type0, bound_tps, depth + 1)
-			|| c.type_has_unbound_tp_depth(d.type1, bound_tps, depth + 1)
-			|| c.type_has_unbound_tp_depth(d.type2, bound_tps, depth + 1)
-			|| c.type_has_unbound_tp_depth(d.type3, bound_tps, depth + 1)
+		return c.type_has_unbound_tp_vis(d.type0, bound_tps, bound_mask, depth + 1, mut vis)
+			|| c.type_has_unbound_tp_vis(d.type1, bound_tps, bound_mask, depth + 1, mut vis)
+			|| c.type_has_unbound_tp_vis(d.type2, bound_tps, bound_mask, depth + 1, mut vis)
+			|| c.type_has_unbound_tp_vis(d.type3, bound_tps, bound_mask, depth + 1, mut vis)
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
 		|| d.kind == .template_literal {
 		ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 		if !isnil(ptr) {
 			for i in 0 .. int(d.scalar1) {
-				if c.type_has_unbound_tp_depth(unsafe { ptr[i] }, bound_tps, depth + 1) {
+				if c.type_has_unbound_tp_vis(unsafe { ptr[i] }, bound_tps, bound_mask,
+					depth + 1, mut vis) {
 					return true
 				}
 			}
 			return false
 		}
 		for i in 0 .. d.scalar1 {
-			if c.type_has_unbound_tp_depth(c.store.type_list_at(d.scalar0 + i), bound_tps,
-				depth + 1) {
+			if c.type_has_unbound_tp_vis(c.store.type_list_at(d.scalar0 + i), bound_tps,
+				bound_mask, depth + 1, mut vis) {
 				return true
 			}
 		}
@@ -7993,23 +8080,23 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 		t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
 		if !isnil(t_ptr) {
 			for i in 0 .. int(d.scalar1) {
-				if c.type_has_unbound_tp_depth(unsafe { t_ptr[i].element_type }, bound_tps,
-					depth + 1) {
+				if c.type_has_unbound_tp_vis(unsafe { t_ptr[i].element_type }, bound_tps,
+					bound_mask, depth + 1, mut vis) {
 					return true
 				}
 			}
 			return false
 		}
 		for i in 0 .. d.scalar1 {
-			if c.type_has_unbound_tp_depth(c.store.tuple_elem_at(d.scalar0 + i).element_type,
-				bound_tps, depth + 1) {
+			if c.type_has_unbound_tp_vis(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+				bound_tps, bound_mask, depth + 1, mut vis) {
 				return true
 			}
 		}
 		return false
 	}
 	if d.kind == .mapped {
-		return c.type_has_unbound_tp_depth(d.type1, bound_tps, depth + 1)
+		return c.type_has_unbound_tp_vis(d.type1, bound_tps, bound_mask, depth + 1, mut vis)
 	}
 	if d.kind == .object && (d.object_flags & of_single_signature_type) != 0 {
 		if (c.store.get_sig(mem.SignatureId(d.scalar0)).sig_bits & sig_bit_no_free_tv) != 0 {
@@ -8022,8 +8109,8 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 			if rm.props_len > 0 && rm.props_len <= 16 && rm.call_sigs_len == 0
 				&& rm.ctor_sigs_len == 0 && rm.indices_len == 0 {
 				for pi in 0 .. rm.props_len {
-					if c.type_has_unbound_tp_depth(c.store.prop_at(rm.props_start + pi).prop_type,
-						bound_tps, depth + 1) {
+					if c.type_has_unbound_tp_vis(c.store.prop_at(rm.props_start + pi).prop_type,
+						bound_tps, bound_mask, depth + 1, mut vis) {
 						return true
 					}
 				}
@@ -16547,32 +16634,91 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 	if (tv & 3) == 1 {
 		return false
 	}
+	if d.kind == .type_parameter {
+		return true
+	}
 	if d.kind == .indexed_access || d.kind == .substitution {
 		return c.type_has_actual_tp_depth(d.type0, depth + 1)
 			|| c.type_has_actual_tp_depth(d.type1, depth + 1)
 	}
+	if d.kind == .index || d.kind == .string_mapping || d.kind == .mapped {
+		next_ty := if d.kind == .mapped { d.type1 } else { d.type0 }
+		return c.type_has_actual_tp_depth(next_ty, depth + 1)
+	}
+	if d.kind == .object {
+		if (d.object_flags & of_single_signature_type) != 0 {
+			if (c.store.get_sig(mem.SignatureId(d.scalar0)).sig_bits & sig_bit_no_free_tv) != 0 {
+				return false
+			}
+			return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth)
+		}
+		if (d.object_flags & of_anonymous) == 0 {
+			return false
+		}
+	}
+	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
+		|| d.kind == .template_literal {
+		if d.scalar1 == 0 {
+			return false
+		}
+		if d.scalar1 == 1 {
+			return c.type_has_actual_tp_depth(c.store.type_list_at(d.scalar0), depth + 1)
+		}
+	}
+	return c.type_has_actual_tp_dag_enter(ty, depth)
+}
+
+@[noinline]
+fn (mut c Checker) type_has_actual_tp_dag_enter(ty mem.TypeId, depth int) bool {
+	mut vis := TpVisitSet{}
+	return c.type_has_actual_tp_vis(ty, depth, mut vis)
+}
+
+fn (mut c Checker) type_has_actual_tp_vis(ty mem.TypeId, depth int, mut vis TpVisitSet) bool {
+	if ty == mem.nil_type_id || depth > 16 {
+		return false
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
+	if d.kind == .type_parameter {
+		return (d.extra_u8 & 1) == 0
+	}
+	ib := d.extra_u8 >> 4
+	tv := if ib != 0 { ib } else { c.store.get_tp_var_bits(ty) }
+	if (tv & 3) == 1 {
+		return false
+	}
+	if depth > 0 && vis.seen(u32(ty)) {
+		return false
+	}
+	if d.kind == .indexed_access || d.kind == .substitution {
+		return c.type_has_actual_tp_vis(d.type0, depth + 1, mut vis)
+			|| c.type_has_actual_tp_vis(d.type1, depth + 1, mut vis)
+	}
 	if d.kind == .index || d.kind == .string_mapping {
-		return c.type_has_actual_tp_depth(d.type0, depth + 1)
+		return c.type_has_actual_tp_vis(d.type0, depth + 1, mut vis)
 	}
 	if d.kind == .conditional {
-		return c.type_has_actual_tp_depth(d.type0, depth + 1)
-			|| c.type_has_actual_tp_depth(d.type1, depth + 1)
-			|| c.type_has_actual_tp_depth(d.type2, depth + 1)
-			|| c.type_has_actual_tp_depth(d.type3, depth + 1)
+		return c.type_has_actual_tp_vis(d.type0, depth + 1, mut vis)
+			|| c.type_has_actual_tp_vis(d.type1, depth + 1, mut vis)
+			|| c.type_has_actual_tp_vis(d.type2, depth + 1, mut vis)
+			|| c.type_has_actual_tp_vis(d.type3, depth + 1, mut vis)
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
 		|| d.kind == .template_literal {
 		ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
 		if !isnil(ptr) {
 			for i in 0 .. int(d.scalar1) {
-				if c.type_has_actual_tp_depth(unsafe { ptr[i] }, depth + 1) {
+				if c.type_has_actual_tp_vis(unsafe { ptr[i] }, depth + 1, mut vis) {
 					return true
 				}
 			}
 			return false
 		}
 		for i in 0 .. d.scalar1 {
-			if c.type_has_actual_tp_depth(c.store.type_list_at(d.scalar0 + i), depth + 1) {
+			if c.type_has_actual_tp_vis(c.store.type_list_at(d.scalar0 + i), depth + 1, mut vis) {
 				return true
 			}
 		}
@@ -16582,22 +16728,22 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 		t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
 		if !isnil(t_ptr) {
 			for i in 0 .. int(d.scalar1) {
-				if c.type_has_actual_tp_depth(unsafe { t_ptr[i].element_type }, depth + 1) {
+				if c.type_has_actual_tp_vis(unsafe { t_ptr[i].element_type }, depth + 1, mut vis) {
 					return true
 				}
 			}
 			return false
 		}
 		for i in 0 .. d.scalar1 {
-			if c.type_has_actual_tp_depth(c.store.tuple_elem_at(d.scalar0 + i).element_type,
-				depth + 1) {
+			if c.type_has_actual_tp_vis(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+				depth + 1, mut vis) {
 				return true
 			}
 		}
 		return false
 	}
 	if d.kind == .mapped {
-		return c.type_has_actual_tp_depth(d.type1, depth + 1)
+		return c.type_has_actual_tp_vis(d.type1, depth + 1, mut vis)
 	}
 	if d.kind == .object {
 		if (d.object_flags & of_single_signature_type) != 0 {
@@ -16619,8 +16765,8 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 			if rm.props_len > 0 && rm.props_len <= 16 && rm.call_sigs_len == 0
 				&& rm.ctor_sigs_len == 0 && rm.indices_len == 0 {
 				for pi in 0 .. rm.props_len {
-					if c.type_has_actual_tp_depth(c.store.prop_at(rm.props_start + pi).prop_type,
-						depth + 1) {
+					if c.type_has_actual_tp_vis(c.store.prop_at(rm.props_start + pi).prop_type,
+						depth + 1, mut vis) {
 						return true
 					}
 				}

@@ -1507,7 +1507,14 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	c.bf = c.env.bound_files[file_idx]
 	c.file_idx = file_idx
 	prev_checking := c.checking_file_idx
+	prev_tracker := c.part_tracker
+	prev_def_active := c.deferred_check_active
+	prev_def_start := c.deferred_check_items.len
 	c.checking_file_idx = file_idx
+	c.part_tracker = unsafe { tracker }
+	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	c.deferred_check_active = !isnil(tracker) && c.worker_id >= 0 && !c.is_part_worker
+		&& !c.suppress_errors && !c.sf.is_declaration_file && tlen >= 2048
 	c.rules.reset_for_file()
 	if prev_checking < 0 && c.flow_depth == 0 {
 		c.reset_per_file_caches()
@@ -1524,6 +1531,9 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 		}
 		c.check_source_element(stmts[si])
 	}
+	if c.deferred_check_items.len > prev_def_start {
+		c.drain_deferred_check_items(file_idx, c.worker_id, tracker, prev_def_start)
+	}
 	if c.local_inst_count > 0 {
 		if c.store.shared {
 			stdatomic.add_u64(&c.store.instantiation_count, int(c.local_inst_count))
@@ -1539,6 +1549,8 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 		c.file_diagnostics.free()
 	}
 	c.file_diagnostics = []diag.Diagnostic{}
+	c.deferred_check_active = prev_def_active
+	c.part_tracker = prev_tracker
 	c.checking_file_idx = prev_checking
 }
 
@@ -3205,6 +3217,7 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 	prev_checking := c.checking_file_idx
 	prev_tracker := c.part_tracker
 	prev_def_active := c.deferred_check_active
+	prev_def_start := c.deferred_check_items.len
 	prev_is_part := c.is_part_worker
 	c.file_idx = djob.file_idx
 	c.checking_file_idx = djob.file_idx
@@ -3212,7 +3225,9 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 	c.bf = c.env.bound_files[djob.file_idx]
 	c.sync_cur_nr_fast()
 	c.part_tracker = unsafe { tracker }
-	c.deferred_check_active = false
+	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	c.deferred_check_active = !isnil(tracker) && c.worker_id >= 0 && !c.suppress_errors
+		&& !c.sf.is_declaration_file && tlen >= 2048
 	c.is_part_worker = false
 	if c.flow_depth == 0 && (prev_file != djob.file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
@@ -3229,6 +3244,9 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 			break
 		}
 		c.run_deferred_check_item(djob.items[di])
+	}
+	if c.deferred_check_items.len > prev_def_start {
+		c.drain_deferred_check_items(djob.file_idx, c.worker_id, tracker, prev_def_start)
 	}
 	mut mt := unsafe { tracker }
 	mt.finish_stolen_deferred_nodes(mut djob.slot, c.file_diagnostics, c.rules.needs_recheck)
