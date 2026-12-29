@@ -6182,13 +6182,13 @@ fn (mut c Checker) resolve_single_sig_with_call_cache_ex(expr mem.NodeId, sig_id
 @[noinline]
 fn (mut c Checker) resolve_call_overload_failure_ex(expr mem.NodeId, sigs []mem.SignatureId, type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, prev_cc &CallArgCache, mut call_cache CallArgCache) (mem.SignatureId, mem.TypeId) {
 	err_node := if args.len > 0 && args[0] != mem.nil_node_id { args[0] } else { expr }
-	eff_count := c.count_expanded_args(args)
+	eff_min_cnt, eff_max_cnt := c.count_expanded_args_bounds(args)
 	mut last_sig := sigs[sigs.len - 1]
 	for s_i := sigs.len - 1; s_i >= 0; s_i-- {
 		cand := c.store.get_sig(sigs[s_i])
 		cand_rest := (cand.flags & sig_has_rest_parameter) != 0
-		if eff_count >= c.effective_sig_min_arg_count(sigs[s_i], type_args, eff_count)
-			&& (cand_rest || eff_count <= int(cand.params_len)) {
+		if eff_max_cnt >= c.effective_sig_min_arg_count(sigs[s_i], type_args, eff_max_cnt)
+			&& (cand_rest || eff_min_cnt <= int(cand.params_len)) {
 			last_sig = sigs[s_i]
 			break
 		}
@@ -6376,12 +6376,12 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 	mut cand_count := 0
 	mut only_sig := mem.nil_signature_id
 	mut elig_mask := u64(0)
-	eff_arg_count_pre := c.count_expanded_args(args)
+	eff_arg_min, eff_arg_max := c.count_expanded_args_bounds(args)
 	for s_idx, sid in sigs {
 		sd := c.store.get_sig(sid)
 		has_rest_sd := (sd.flags & sig_has_rest_parameter) != 0
-		if eff_arg_count_pre >= c.effective_sig_min_arg_count(sid, type_args, eff_arg_count_pre)
-			&& (has_rest_sd || eff_arg_count_pre <= int(sd.params_len)) {
+		if eff_arg_max >= c.effective_sig_min_arg_count(sid, type_args, eff_arg_max)
+			&& (has_rest_sd || eff_arg_min <= int(sd.params_len)) {
 			cand_count++
 			only_sig = sid
 			if s_idx < 64 {
@@ -6451,9 +6451,8 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 			} else {
 				sd0 := c.store.get_sig(sig_id)
 				has_rest0 := (sd0.flags & sig_has_rest_parameter) != 0
-				if eff_arg_count_pre < c.effective_sig_min_arg_count(sig_id, type_args,
-					eff_arg_count_pre)
-					|| (!has_rest0 && eff_arg_count_pre > int(sd0.params_len)) {
+				if eff_arg_max < c.effective_sig_min_arg_count(sig_id, type_args, eff_arg_max)
+					|| (!has_rest0 && eff_arg_min > int(sd0.params_len)) {
 					continue
 				}
 			}
@@ -6540,14 +6539,31 @@ pub fn (mut c Checker) resolve_call_ex(expr mem.NodeId, callee_type mem.TypeId, 
 		}
 	}
 
-	sigs := if is_new {
+	mut sigs := if is_new {
 		c.get_construct_signatures_of_type(callee_type)
 	} else {
 		c.get_call_signatures_of_type(callee_type)
 	}
 
 	if sigs.len == 0 {
-		return c.report_not_callable_call_ex(expr, callee_type, is_new, args)
+		eff_callee := c.resolve_deferred_callee_type_for_call(callee_type, 0)
+		if eff_callee != callee_type && eff_callee != mem.nil_type_id {
+			if !is_new && (c.store.flags(eff_callee) & tf_union) != 0 {
+				u_sig2, u_ret2, u_ok2 := c.resolve_union_callee_call_ex(expr, eff_callee,
+					is_new, type_args, args, synthetic_arg0)
+				if u_ok2 {
+					return u_sig2, u_ret2
+				}
+			}
+			sigs = if is_new {
+				c.get_construct_signatures_of_type(eff_callee)
+			} else {
+				c.get_call_signatures_of_type(eff_callee)
+			}
+		}
+		if sigs.len == 0 {
+			return c.report_not_callable_call_ex(expr, callee_type, is_new, args)
+		}
 	}
 
 	if _unlikely_(synthetic_arg0 != mem.nil_type_id && args.len > 0) {
@@ -6803,12 +6819,20 @@ fn (mut rs SigResolveBuffers) free_heap(args_len int) {
 
 @[noinline]
 fn (mut c Checker) report_sig_too_few_args_error(call_expr mem.NodeId, sig_id mem.SignatureId, sig_min int, effective_arg_count int) (mem.SignatureId, mem.TypeId, bool) {
-	c.error_at_node(call_expr, 2554, sig_min.str(), effective_arg_count.str())
+	sig := c.store.get_sig(sig_id)
+	has_rest := (sig.flags & sig_has_rest_parameter) != 0
+	sig_max := int(sig.params_len)
+	exp_str := if !has_rest && sig_max > sig_min {
+		'${sig_min}-${sig_max}'
+	} else {
+		sig_min.str()
+	}
+	c.error_at_node(call_expr, 2554, exp_str, effective_arg_count.str())
 	return sig_id, c.get_sig_ret_type(sig_id), false
 }
 
 @[noinline]
-fn (mut c Checker) report_sig_too_many_args_error(call_expr mem.NodeId, sig_id mem.SignatureId, params_len int, args []mem.NodeId, effective_arg_count int) (mem.SignatureId, mem.TypeId, bool) {
+fn (mut c Checker) report_sig_too_many_args_error(call_expr mem.NodeId, sig_id mem.SignatureId, explicit_type_args []mem.TypeId, params_len int, args []mem.NodeId, effective_arg_count int) (mem.SignatureId, mem.TypeId, bool) {
 	mut has_spread := false
 	for arg in args {
 		if c.sf.kind(arg) == .spread_element {
@@ -6821,7 +6845,13 @@ fn (mut c Checker) report_sig_too_many_args_error(call_expr mem.NodeId, sig_id m
 	} else {
 		call_expr
 	}
-	c.error_at_node(err_node, 2554, params_len.str(), effective_arg_count.str())
+	sig_min := c.effective_sig_min_arg_count(sig_id, explicit_type_args, effective_arg_count)
+	exp_str := if sig_min >= 0 && sig_min < params_len {
+		'${sig_min}-${params_len}'
+	} else {
+		params_len.str()
+	}
+	c.error_at_node(err_node, 2554, exp_str, effective_arg_count.str())
 	return sig_id, c.get_sig_ret_type(sig_id), false
 }
 
@@ -7307,6 +7337,8 @@ fn (mut c Checker) check_sig_this_and_args_final(call_expr mem.NodeId, sig_id me
 	}
 
 	mut all_ok := true
+	mut arg_pos := 0
+	mut spread_unbounded := false
 	for i, arg in args {
 		if c.sf.kind(arg) == .spread_element {
 			sp_expr := c.sf.tree.expression_of(arg)
@@ -7316,18 +7348,92 @@ fn (mut c Checker) check_sig_this_and_args_final(call_expr mem.NodeId, sig_id me
 					c.error_at_node(arg, 2556)
 				}
 				all_ok = false
+				arg_pos++
+				if !report_errors {
+					break
+				}
+				continue
+			}
+			sp_tup := c.find_tuple_in_spread_type(sp_ty)
+			if sp_tup != mem.nil_type_id {
+				sp_d := c.store.get(sp_tup)
+				mut tup_has_rest := false
+				for ei in u32(0) .. sp_d.scalar1 {
+					te := c.store.tuple_elem_at(sp_d.scalar0 + ei)
+					if te.is_rest {
+						tup_has_rest = true
+						spread_unbounded = true
+						break
+					}
+					ep := if spread_unbounded && has_rest {
+						int(c.store.get_sig(sig_id).params_len) - 1
+					} else {
+						arg_pos + int(ei)
+					}
+					p_ty := if defer_sig_inst {
+						raw_p := c.get_param_type_for_sig_id_arg(sig_id, ep, has_rest)
+						if raw_p == mem.nil_type_id {
+							mem.nil_type_id
+						} else {
+							c.instantiate_type(raw_p, mapper)
+						}
+					} else {
+						c.get_param_type_for_sig_id_arg(inst_sig_id, ep, has_rest)
+					}
+					if p_ty != mem.nil_type_id {
+						mut elem_ty := te.element_type
+						if te.is_optional && c.strict_null_checks() {
+							elem_ty = c.get_optional_type(elem_ty, true)
+						}
+						if report_errors {
+							if !c.check_type_assignable_to_with_code(elem_ty, p_ty, arg,
+								2345) {
+								all_ok = false
+							}
+						} else if !c.is_type_assignable_to(elem_ty, p_ty) {
+							all_ok = false
+							break
+						}
+					}
+				}
+				if tup_has_rest && !has_rest && (sp_d.flags & tf_any) == 0 {
+					if report_errors {
+						c.error_at_node(arg, 2556)
+					}
+					all_ok = false
+				}
+				if !tup_has_rest {
+					arg_pos += int(sp_d.scalar1)
+				}
+			} else {
+				if !has_rest && (c.store.flags(sp_ty) & (tf_any | tf_never)) == 0 {
+					if report_errors {
+						c.error_at_node(arg, 2556)
+					}
+					all_ok = false
+				}
+				spread_unbounded = true
+			}
+			if !all_ok && !report_errors {
+				break
 			}
 			continue
 		}
+		eff_pos := if spread_unbounded && has_rest {
+			int(c.store.get_sig(sig_id).params_len) - 1
+		} else {
+			arg_pos
+		}
+		arg_pos++
 		p_ty := if defer_sig_inst {
-			raw_p := c.get_param_type_for_sig_id_arg(sig_id, i, has_rest)
+			raw_p := c.get_param_type_for_sig_id_arg(sig_id, eff_pos, has_rest)
 			if raw_p == mem.nil_type_id {
 				mem.nil_type_id
 			} else {
 				c.instantiate_type(raw_p, mapper)
 			}
 		} else {
-			c.get_param_type_for_sig_id_arg(inst_sig_id, i, has_rest)
+			c.get_param_type_for_sig_id_arg(inst_sig_id, eff_pos, has_rest)
 		}
 		if p_ty == mem.nil_type_id {
 			continue
@@ -7766,18 +7872,18 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 
 	// Arity check (before slicing params or type_params)
 	has_rest := (sig.flags & sig_has_rest_parameter) != 0
-	effective_arg_count := c.count_expanded_args(args)
-	sig_min := c.effective_sig_min_arg_count(sig_id, explicit_type_args, effective_arg_count)
-	if effective_arg_count < sig_min {
+	arg_min_cnt, arg_max_cnt := c.count_expanded_args_bounds(args)
+	sig_min := c.effective_sig_min_arg_count(sig_id, explicit_type_args, arg_max_cnt)
+	if arg_max_cnt < sig_min {
 		if report_errors {
-			return c.report_sig_too_few_args_error(call_expr, sig_id, sig_min, effective_arg_count)
+			return c.report_sig_too_few_args_error(call_expr, sig_id, sig_min, arg_max_cnt)
 		}
 		return sig_id, mem.nil_type_id, false
 	}
-	if !has_rest && effective_arg_count > int(sig.params_len) {
+	if !has_rest && arg_min_cnt > int(sig.params_len) {
 		if report_errors {
-			return c.report_sig_too_many_args_error(call_expr, sig_id, int(sig.params_len),
-				args, effective_arg_count)
+			return c.report_sig_too_many_args_error(call_expr, sig_id, explicit_type_args,
+				int(sig.params_len), args, arg_min_cnt)
 		}
 		return sig_id, mem.nil_type_id, false
 	}
@@ -8314,12 +8420,313 @@ fn (c &Checker) count_expanded_args(args []mem.NodeId) int {
 	return n
 }
 
+fn (c &Checker) find_tuple_in_spread_type(ty mem.TypeId) mem.TypeId {
+	if ty == mem.nil_type_id {
+		return mem.nil_type_id
+	}
+	d := c.store.get(ty)
+	if d.kind == .tuple {
+		return ty
+	}
+	if (d.flags & tf_intersection) != 0 {
+		for i in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + i)
+			if c.store.kind(m) == .tuple {
+				return m
+			}
+		}
+	}
+	return mem.nil_type_id
+}
+
+fn (mut c Checker) count_expanded_args_bounds(args []mem.NodeId) (int, int) {
+	mut has_spread := false
+	for arg in args {
+		if arg != mem.nil_node_id && c.sf.kind(arg) == .spread_element {
+			has_spread = true
+			break
+		}
+	}
+	if !has_spread {
+		return args.len, args.len
+	}
+	mut min_n := 0
+	mut max_n := 0
+	mut has_unbounded := false
+	for arg in args {
+		if arg == mem.nil_node_id || c.sf.kind(arg) != .spread_element {
+			min_n++
+			if !has_unbounded {
+				max_n++
+			}
+			continue
+		}
+		sp_expr := c.sf.tree.expression_of(arg)
+		sp_ty := c.check_expression(sp_expr)
+		sp_tup := c.find_tuple_in_spread_type(sp_ty)
+		if sp_tup != mem.nil_type_id {
+			td := c.store.get(sp_tup)
+			mut t_min := 0
+			mut t_max := 0
+			mut t_unbounded := false
+			for ei in u32(0) .. td.scalar1 {
+				te := c.store.tuple_elem_at(td.scalar0 + ei)
+				if te.is_rest {
+					t_unbounded = true
+				} else if te.is_optional {
+					if !t_unbounded {
+						t_max++
+					}
+				} else {
+					t_min++
+					if !t_unbounded {
+						t_max++
+					}
+				}
+			}
+			min_n += t_min
+			if t_unbounded {
+				has_unbounded = true
+			} else if !has_unbounded {
+				max_n += t_max
+			}
+		} else {
+			has_unbounded = true
+		}
+	}
+	if has_unbounded {
+		return min_n, 1000000
+	}
+	return min_n, max_n
+}
+
+fn (c &Checker) type_contains_never_simple(ty mem.TypeId, depth int) bool {
+	if ty == mem.nil_type_id || depth > 5 {
+		return false
+	}
+	d := c.store.get(ty)
+	if (d.flags & tf_never) != 0 {
+		return true
+	}
+	match d.kind {
+		.union, .intersection {
+			for i in 0 .. d.scalar1 {
+				if c.type_contains_never_simple(c.store.type_list_at(d.scalar0 + i),
+					depth + 1) {
+					return true
+				}
+			}
+		}
+		.tuple {
+			for i in 0 .. d.scalar1 {
+				te := c.store.tuple_elem_at(d.scalar0 + i)
+				if c.type_contains_never_simple(te.element_type, depth + 1) {
+					return true
+				}
+			}
+		}
+		else {}
+	}
+	return false
+}
+
+fn (mut c Checker) collect_free_tps_in_type(ty mem.TypeId, mut out []mem.TypeId, mut seen []mem.TypeId, depth int) {
+	if ty == mem.nil_type_id || depth > 8 || seen.len >= 64 || !c.type_contains_type_parameter(ty) {
+		return
+	}
+	for s in seen {
+		if s == ty {
+			return
+		}
+	}
+	seen << ty
+	d := c.store.get(ty)
+	if d.kind == .type_parameter {
+		for o in out {
+			if o == ty {
+				return
+			}
+		}
+		out << ty
+		return
+	}
+	match d.kind {
+		.union, .intersection, .template_literal {
+			for i in 0 .. d.scalar1 {
+				c.collect_free_tps_in_type(c.store.type_list_at(d.scalar0 + i), mut out,
+					mut seen, depth + 1)
+			}
+		}
+		.tuple {
+			for i in 0 .. d.scalar1 {
+				c.collect_free_tps_in_type(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+					mut out, mut seen, depth + 1)
+			}
+		}
+		.type_reference {
+			if d.type0 != mem.nil_type_id {
+				c.collect_free_tps_in_type(d.type0, mut out, mut seen, depth + 1)
+			}
+			for i in 0 .. d.scalar1 {
+				c.collect_free_tps_in_type(c.store.type_list_at(d.scalar0 + i), mut out,
+					mut seen, depth + 1)
+			}
+		}
+		.indexed_access, .conditional, .mapped, .substitution {
+			if d.type0 != mem.nil_type_id {
+				c.collect_free_tps_in_type(d.type0, mut out, mut seen, depth + 1)
+			}
+			if d.type1 != mem.nil_type_id {
+				c.collect_free_tps_in_type(d.type1, mut out, mut seen, depth + 1)
+			}
+			if d.kind == .conditional {
+				if d.type2 != mem.nil_type_id {
+					c.collect_free_tps_in_type(d.type2, mut out, mut seen, depth + 1)
+				}
+				if d.type3 != mem.nil_type_id {
+					c.collect_free_tps_in_type(d.type3, mut out, mut seen, depth + 1)
+				}
+			}
+		}
+		.object {
+			if !c.resolving_members.contains(u64(ty)) {
+				rm := c.resolve_structured_type_members(ty)
+				for pi in 0 .. rm.props_len {
+					p := c.store.prop_at(rm.props_start + pi)
+					c.collect_free_tps_in_type(p.prop_type, mut out, mut seen, depth + 1)
+				}
+				for ci in 0 .. rm.call_sigs_len {
+					cs_id := c.store.sig_list_at(rm.call_sigs_start + ci)
+					cs := c.store.get_sig(cs_id)
+					for pj in 0 .. cs.params_len {
+						c.collect_free_tps_in_type(c.store.sig_param_at(cs.params_start + pj).param_type,
+							mut out, mut seen, depth + 1)
+					}
+					c.collect_free_tps_in_type(c.get_sig_ret_type(cs_id), mut out, mut seen,
+						depth + 1)
+				}
+				for ci in 0 .. rm.ctor_sigs_len {
+					cs_id := c.store.sig_list_at(rm.ctor_sigs_start + ci)
+					cs := c.store.get_sig(cs_id)
+					for pj in 0 .. cs.params_len {
+						c.collect_free_tps_in_type(c.store.sig_param_at(cs.params_start + pj).param_type,
+							mut out, mut seen, depth + 1)
+					}
+					c.collect_free_tps_in_type(c.get_sig_ret_type(cs_id), mut out, mut seen,
+						depth + 1)
+				}
+			}
+		}
+		else {}
+	}
+}
+
+@[noinline]
+fn (mut c Checker) resolve_deferred_conditional_for_sig(ty mem.TypeId, depth int) mem.TypeId {
+	if depth > 6 || ty == mem.nil_type_id {
+		return ty
+	}
+	mut cur := ty
+	for _ in 0 .. 6 {
+		d := c.store.get(cur)
+		if d.kind == .type_reference && d.type0 != mem.nil_type_id
+			&& (c.store.get(d.type0).object_flags & of_alias_target) != 0 {
+			next := c.expand_deferred_alias_type_ref(cur)
+			if next != cur && next != mem.nil_type_id {
+				cur = next
+				continue
+			}
+			break
+		}
+		if d.kind != .conditional {
+			break
+		}
+		simp := c.get_simplified_conditional_type(cur)
+		if simp != cur && simp != mem.nil_type_id {
+			cur = simp
+			continue
+		}
+		if !c.object_could_contain_type_vars(d.type1) {
+			ck_k := c.store.kind(d.type0)
+			if ck_k !in [.type_parameter, .indexed_access, .conditional, .substitution]
+				&& c.is_type_assignable_to(d.type0, d.type1) {
+				cur = d.type2
+				continue
+			}
+			if !c.type_contains_never_simple(d.type1, 0) {
+				mut ftps := []mem.TypeId{cap: 4}
+				mut seen := []mem.TypeId{cap: 16}
+				c.collect_free_tps_in_type(d.type0, mut ftps, mut seen, 0)
+				if ftps.len > 0 {
+					mut anys := []mem.TypeId{len: ftps.len, init: c.store.any_type}
+					pm := c.store.create_type_mapper(ftps, anys)
+					perm_ck := c.instantiate_type(d.type0, pm)
+					unsafe {
+						anys.free()
+					}
+					if perm_ck != mem.nil_type_id && !c.is_type_assignable_to(perm_ck, d.type1) {
+						unsafe {
+							ftps.free()
+							seen.free()
+						}
+						cur = d.type3
+						continue
+					}
+				}
+				unsafe {
+					ftps.free()
+					seen.free()
+				}
+			}
+		}
+		break
+	}
+	return cur
+}
+
+@[noinline]
+fn (mut c Checker) resolve_deferred_callee_type_for_call(ty mem.TypeId, depth int) mem.TypeId {
+	if depth > 4 || ty == mem.nil_type_id {
+		return ty
+	}
+	mut cur := ty
+	d0 := c.store.get(cur)
+	if d0.kind == .conditional
+		|| (d0.kind == .type_reference && d0.type0 != mem.nil_type_id
+			&& (c.store.get(d0.type0).object_flags & of_alias_target) != 0)
+		|| (d0.kind == .interface && (d0.object_flags & of_alias_target) != 0) {
+		resolved := c.resolve_deferred_conditional_for_sig(cur, depth)
+		if resolved != cur && resolved != mem.nil_type_id {
+			cur = resolved
+		}
+	}
+	d := c.store.get(cur)
+	if (d.flags & tf_intersection) != 0 && d.scalar1 > 0 && d.scalar1 <= 16 {
+		mut out_m := [16]mem.TypeId{}
+		mut changed := false
+		for mi in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + mi)
+			rm := c.resolve_deferred_callee_type_for_call(m, depth + 1)
+			if rm != m && rm != mem.nil_type_id {
+				out_m[mi] = rm
+				changed = true
+			} else {
+				out_m[mi] = m
+			}
+		}
+		if changed {
+			return c.get_intersection_type(ptr_view(unsafe { &out_m[0] }, int(d.scalar1)))
+		}
+	}
+	return cur
+}
+
 fn (mut c Checker) unwrap_rest_param_type_for_arg(rest_ty mem.TypeId, offset int) mem.TypeId {
 	mut cur := c.unwrap_noinfer_type(rest_ty)
 	for _ in 0 .. 4 {
 		d := c.store.get(cur)
 		if d.kind == .conditional {
-			next := c.get_simplified_conditional_type(cur)
+			next := c.resolve_deferred_conditional_for_sig(cur, 0)
 			if next != cur && next != mem.nil_type_id {
 				cur = next
 				continue
@@ -8620,10 +9027,18 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 }
 
 fn (mut c Checker) is_callable_param_type(ty mem.TypeId) bool {
-	if ty == mem.nil_type_id || (c.store.flags(ty) & (tf_object | tf_intersection | tf_union)) == 0 {
+	if ty == mem.nil_type_id
+		|| (c.store.flags(ty) & (tf_object | tf_intersection | tf_union | tf_conditional)) == 0 {
 		return false
 	}
 	d := c.store.get(ty)
+	if d.kind == .conditional {
+		eff := c.resolve_deferred_conditional_for_sig(ty, 0)
+		if eff != ty && eff != mem.nil_type_id {
+			return c.is_callable_param_type(eff)
+		}
+		return false
+	}
 	if (d.object_flags & of_single_signature_type) != 0 {
 		return true
 	}
