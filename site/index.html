@@ -6,7 +6,7 @@
   <title>Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry</title>
   <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified benchmark telemetry across 11 real-world codebases.">
   <meta property="og:title" content="Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry">
-  <meta property="og:description" content="main @ 4d66774 telemetry: 6/6 default CLI wins vs ts-rattle (sentry 0.61x, vscode 0.85x), 7/7 --noCheck wins (0.38x-0.53x), 11/11 vs bun (up to 3.85x), 9/11 vs tsrs --fast, --fast wins on sentry (0.9667s = 0.94x / 0.90x 10-core) & trpc-server (0.0645s = 0.99x / 0.98x), 262/262 unit suites passing.">
+  <meta property="og:description" content="main @ a9751d7 telemetry: 33-cell matrix (8/11 default CLI wins, 7/7 --noCheck wins 0.42x-0.62x, trpc-server 0.95x & vscode 0.66x 10-core --fast wins), 268/268 unit suites, LSP 0.59 ms/edit, 0 ASan/LSan/UBSan hits.">
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="assets/kestrel-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -43,8 +43,8 @@
     <section class="hero container">
       <div class="status-banner" id="snapshot-banner" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span id="snapshot-label">Preliminary Snapshot (Held-Out PGO + ThinLTO, -gc none + jemalloc)</span>
-        <code class="commit-pill" id="snapshot-commit">main @ 4d66774 · 2026-12-29</code>
+        <span id="snapshot-label">Preliminary 33-Cell Snapshot (Held-Out PGO + ThinLTO, -gc none + jemalloc)</span>
+        <code class="commit-pill" id="snapshot-commit">main @ a9751d7 · 2026-12-29</code>
         <code class="commit-pill" id="snapshot-v">V 0.5.3 f6e6698</code>
       </div>
 
@@ -59,10 +59,10 @@
             <a class="btn btn-ghost" href="#matrix">Inspect 11-repo matrix</a>
           </div>
           <div class="proof-strip" aria-label="Verified Correctness Highlights">
-            <span class="proof-chip"><strong>262 / 262</strong> unit &amp; acceptance suites</span>
-            <span class="proof-chip"><strong>6 / 6</strong> default &amp; <strong>7 / 7</strong> --noCheck</span>
+            <span class="proof-chip"><strong>268 / 268</strong> unit &amp; acceptance suites</span>
+            <span class="proof-chip"><strong>8 / 11</strong> default &amp; <strong>7 / 7</strong> --noCheck</span>
             <span class="proof-chip"><strong>ASan+LSan+UBSan</strong> <code>0</code> hits (5 repos)</span>
-            <span class="proof-chip"><strong>50/50</strong> typeorm &amp; <strong>25/25</strong> t3-mobile</span>
+            <span class="proof-chip"><strong>25/25</strong> t3-mobile &amp; <strong>10/10</strong> trpc/t3-shared</span>
           </div>
         </div>
         <div class="hero-emblem" aria-hidden="true">
@@ -73,24 +73,24 @@
 
       <section class="kpi-grid" aria-label="Headline Engineering Metrics">
         <article class="kpi-card">
-          <div class="kpi-eyebrow">Dual --fast Wins &amp; vs bun / tsrs</div>
-          <div class="kpi-value" id="kpi-fast">sentry 0.967s</div>
-          <div class="kpi-detail">Beats ts-rattle --fast in 10-core &amp; 16-thread on sentry (0.90x / 0.94x, -210 MB RSS) &amp; trpc-server (0.99x / 0.98x, 0.0645s); wins 11/11 vs bun (up to 3.85x) &amp; 9/11 vs tsrs --fast.</div>
+          <div class="kpi-eyebrow">Default Mode (8/11) &amp; --noCheck (7/7)</div>
+          <div class="kpi-value" id="kpi-default">8 / 11 WIN (0.64x-0.98x)</div>
+          <div class="kpi-detail">Beats ts-rattle on 8/11 default mode (sentry 0.64x, t3-client-rt 0.70x, t3-shared 0.78x, playwright 0.79x, trpc 0.84x, t3-mobile 0.89x, vscode 0.95x, typeorm 0.98x) &amp; 7/7 --noCheck (0.42x-0.62x).</div>
         </article>
         <article class="kpi-card">
-          <div class="kpi-eyebrow">Default (6/6) &amp; --noCheck (7/7)</div>
-          <div class="kpi-value" id="kpi-default">6/6 WIN (0.61x-0.96x)</div>
-          <div class="kpi-detail">Clean 6/6 Default wins vs ts-rattle: sentry 0.61x (20% lower RSS), t3-client-rt 0.73x, playwright 0.80x, vscode 0.85x, trpc 0.86x, typeorm 0.96x. 7/7 --noCheck wins (0.38x-0.53x, vscode 0.184s / 0.20x RSS).</div>
+          <div class="kpi-eyebrow">--fast (10-Core &amp; 16-Thread)</div>
+          <div class="kpi-value" id="kpi-fast">0.66x / 0.95x WIN</div>
+          <div class="kpi-detail">trpc-server wins both 10-core (0.95x, 0.0635s) &amp; 16-thread (0.98x, 0.0755s); vscode wins 10-core (0.66x, 2.478s vs 3.752s); sentry +8.1% (1.129s 16t); single-threaded wins 3/11 (sentry 0.76x).</div>
         </article>
         <article class="kpi-card">
-          <div class="kpi-eyebrow">Code Size &amp; #1 Peak RSS</div>
-          <div class="kpi-value" id="kpi-mem">1,396M / 2,295M</div>
-          <div class="kpi-detail">#1 Peak RSS on sentry (1,396M vs 1,628M) &amp; vscode (2,295M vs 2,479M, 1.01x 10-core). 6.15 MB stripped, merge_all_files -70.3%, 0 symbols &gt; 28 KB, 0 __v_struct_eq helpers.</div>
+          <div class="kpi-eyebrow">L1i Size &amp; #1 Peak RSS</div>
+          <div class="kpi-value" id="kpi-mem">1,368M / 2,226M</div>
+          <div class="kpi-detail">#1 Peak RSS vs ts-rattle on sentry (1,368M vs 1,600M) &amp; vscode (2,226M vs 2,469M). write_fields_json -96.3% (554 B), merge_symbols_worker out of Top 15 CPU, 0 .text &gt; 28 KB.</div>
         </article>
         <article class="kpi-card">
           <div class="kpi-eyebrow">Quality, Oracle &amp; LSP Smoke</div>
-          <div class="kpi-value" id="kpi-lsp">0.64 ms/edit</div>
-          <div class="kpi-detail">60-edit LSP averages 0.64 ms median &amp; +19.03 MiB (0 failures). 262/262 unit suites, 312/500 oracle (62.4%), 0 ASan+LSan+alignment-UBSan hits, 50/50 typeorm &amp; 25/25 t3-mobile.</div>
+          <div class="kpi-value" id="kpi-lsp">0.59 ms/edit</div>
+          <div class="kpi-detail">Fastest 60-edit LSP yet (0.59 ms median, +19.02 MiB = 0.3171 MiB/edit, 0 failures). 268/268 unit suites, 312/500 oracle (62.4%), 0 ASan+LSan+alignment-UBSan hits (5 repos).</div>
         </article>
       </section>
     </section>
@@ -101,7 +101,7 @@
           <span class="section-kicker">Interactive Telemetry Workbench</span>
           <h2>11-codebase benchmark comparator</h2>
           <p class="section-sub">
-            Compare Kestrel (<code>main @ 4d66774</code>, <code>V 0.5.3 f6e6698</code>, Preliminary Snapshot with Held-Out PGO + ThinLTO ahead of the 24-Round Suite) across 16-thread &amp; 10-core runs against live same-host <code>ts-rattle</code>, <code>tsrs --fast</code>, and <code>bun check</code> plus canonical <code>tsc</code> and <code>tsgo</code> baselines.
+            Compare Kestrel (<code>main @ a9751d7</code>, <code>V 0.5.3 f6e6698</code>, Preliminary 33-Cell Snapshot with Held-Out PGO + ThinLTO ahead of the 24-Round Suite) across 16-thread, 10-core, default, and single-threaded runs against live same-host <code>ts-rattle</code>, <code>tsrs --fast</code>, and <code>bun check</code> plus canonical <code>tsc</code> and <code>tsgo</code> baselines.
           </p>
         </div>
         <div class="metric-tabs" role="tablist" aria-label="Benchmark Metric Selector">
@@ -155,7 +155,7 @@
           <span class="section-kicker">Mode Breakdown &amp; Syntax Path</span>
           <h2>Check vs front-end split, default mode, and --noCheck</h2>
           <p class="section-sub">
-            Exact Check vs Front-End/Env split across all 11 repos in <code>--fast</code> (including dual <code>sentry</code> &amp; <code>trpc-server</code> wins and <code>t3-web 0.758s</code> beating both Bun &amp; TSRS), paired with Default CLI Mode (<strong>6/6 wins</strong>: <code>0.61x–0.96x</code>) and Parse &amp; Bind (<code>--noCheck --fast</code>, <strong>7/7 wins</strong>: <code>0.38x–0.53x</code>).
+            Full 33-cell breakdown across all 11 repos: Check vs Front-End/Env split in <code>--fast</code>, Default CLI Mode (<strong>8/11 wins</strong>: <code>0.64x–0.98x</code>), <code>--singleThreaded</code> (<strong>3/11 wins</strong>, proving single-threaded parity on <code>excalidraw 1.11x</code> &amp; <code>t3-web 1.09x</code>), and Parse &amp; Bind (<code>--noCheck --fast</code>, <strong>7/7 wins</strong>: <code>0.42x–0.62x</code>).
           </p>
         </div>
         <div class="legend-inline" aria-label="Phase Colors">
@@ -167,16 +167,25 @@
       <div class="phase-layout">
         <div class="panel">
           <div id="phase-bars" class="phase-grid"></div>
+          <div class="bun-stretch-note">
+            <strong>Memory Stretch Target &amp; Diagnostic Completeness Note:</strong> Measured <code>smaps_rollup</code> shows Kestrel's peak RSS is <code>99.2%–99.6%</code> anonymous private pages (<code>0.0M</code> swap). <code>bun check</code> uses <code>1.21x–1.88x</code> less RSS (<code>1,284M vs 2,226M</code> on <code>vscode</code>, <code>813M vs 1,297M</code> on <code>t3-server</code>), while omitting full type-error diagnostics (reporting <code>0</code> errors on <code>9/11</code> error-bearing repos and failing <code>rc=1</code> with <code>1</code> error on <code>sentry</code> and <code>t3-server</code>).
+          </div>
         </div>
         <div class="spot-stack">
           <aside class="panel nocheck-panel">
-            <h3>Default CLI Mode vs ts-rattle (6/6 Wins)</h3>
-            <p class="pane-note">6/6 clean wins: sentry (0.61x, 20% lower RSS), t3-client-rt (0.73x), playwright (0.80x), vscode (0.85x), trpc (0.86x), and typeorm (0.96x).</p>
+            <div class="spot-head-row">
+              <h3 id="spot-mode-title">Default CLI Mode vs ts-rattle (8/11 Wins)</h3>
+              <div class="tier-filters" role="group" aria-label="Toggle 11-repo mode list">
+                <button class="chip-btn active" data-spotmode="default" aria-pressed="true">default (8/11)</button>
+                <button class="chip-btn" data-spotmode="single" aria-pressed="false">--singleThreaded</button>
+              </div>
+            </div>
+            <p class="pane-note" id="spot-mode-note">8/11 wins: sentry (0.64x), t3-client-rt (0.70x), t3-shared (0.78x), playwright (0.79x), trpc-server (0.84x), t3-mobile (0.89x), vscode (0.95x), typeorm (0.98x).</p>
             <div id="default-spot-list" class="nocheck-list"></div>
           </aside>
           <aside class="panel nocheck-panel">
             <h3>Parse &amp; Bind (--noCheck --fast, 7/7 Wins)</h3>
-            <p class="pane-note">2x+ faster syntax &amp; bind startup latency (0.38x-0.53x speed; up to 5x lower RSS: 0.20x on vscode 0.1839s, 0.34x on sentry, 0.40x on t3-server).</p>
+            <p class="pane-note">0.42x-0.62x startup latency with 0.20x-0.65x Peak RSS across all 7 tested repos (t3-client-rt 0.42x, trpc-server &amp; typeorm 0.46x, vscode 0.51x at 0.20x RSS).</p>
             <div id="nocheck-list" class="nocheck-list"></div>
           </aside>
         </div>
@@ -188,11 +197,15 @@
         <div>
           <span class="section-kicker">Verified Numbers</span>
           <h2>Complete 11-repository comparison matrix</h2>
-          <p class="section-sub">
-            16-thread Preliminary Snapshot at <code>main @ 4d66774</code> (ahead of the 24-Round Suite; <code>Check</code> &amp; <code>MemUsed</code> from 10-core diagnostics). 10/11 repos faster/tied vs previous release, winning <code>default</code> 6/6, <code>--noCheck</code> 7/7, <code>bun</code> 11/11, <code>tsrs</code> 9/11, plus <code>sentry</code> &amp; <code>trpc-server</code> <code>--fast</code>, while showing remaining <code>ts-rattle</code> gaps honestly (<code>t3-server 2.04x</code>, <code>t3-web 1.76x</code>, <code>excalidraw 1.71x</code>).
+          <p class="section-sub" id="matrix-subtitle">
+            Preliminary 33-Cell Snapshot at <code>main @ a9751d7</code> (ahead of the 24-Round Suite; toggle <code>16-thread</code> vs <code>10-core</code> <code>--fast</code>, <code>Check</code> &amp; <code>MemUsed</code> from 10-core diagnostics). Honestly displays every win and remaining gap (<code>t3-server 2.04x–2.12x</code>, <code>t3-web 1.79x–1.81x</code>, <code>excalidraw 1.63x–1.90x</code>).
           </p>
         </div>
         <div class="matrix-controls">
+          <div class="tier-filters" role="group" aria-label="Select --fast concurrency view">
+            <button class="chip-btn active" data-matrixmode="fast16" aria-pressed="true">16-thread --fast</button>
+            <button class="chip-btn" data-matrixmode="fast10" aria-pressed="false">10-core --fast</button>
+          </div>
           <div class="tier-filters" role="group" aria-label="Filter repositories by size tier">
             <button class="chip-btn active" data-tier="all" aria-pressed="true">All (11)</button>
             <button class="chip-btn" data-tier="large" aria-pressed="false">Large &ge;1M LOC (4)</button>
@@ -237,7 +250,7 @@
           <span class="section-kicker">Verification, LSP &amp; Engineering Roadmap</span>
           <h2>Verification, recent wins &amp; active hotspots</h2>
           <p class="section-sub">
-            262/262 unit &amp; acceptance suites on <code>V 0.5.3 f6e6698</code>, 50/50 <code>typeorm</code> &amp; 25/25 <code>t3-server</code>/<code>t3-mobile</code> determinism, 0 ASan + LSan + alignment-UBSan hits, 0 <code>.text</code> symbols &gt; 28 KB, and exact profiler targets.
+            268/268 unit &amp; acceptance suites on <code>V 0.5.3 f6e6698</code>, <code>15/15</code> <code>t3-mobile</code> (<code>25/25</code> incl. ABBA) &amp; <code>50/50 rc=2</code> <code>typeorm</code>, 0 ASan + LSan + alignment-UBSan hits, 0 <code>.text</code> symbols &gt; 28 KB, and exact profiler targets.
           </p>
         </div>
       </div>
@@ -252,24 +265,24 @@
         </article>
 
         <article class="panel fact-card">
-          <h3>LSP editor smoke &amp; recent speed gains</h3>
+          <h3>LSP editor smoke &amp; recent gains</h3>
           <p>
-            Incremental snapshot reclamation keeps median editor latency at <strong>0.64 ms</strong> and <strong>+19.03 MiB</strong> RSS added over 60 live edits (0 failures), while 10/11 repos speed up across both 10-core and 16-thread runs.
+            Incremental snapshot reclamation reaches our fastest median editor latency at <strong>0.59 ms</strong> and <strong>+19.02 MiB</strong> RSS added over 60 live edits (0 failures), while <code>merge_symbols_worker</code> drops out of Top 15 CPU.
           </p>
           <div class="stat-pair">
             <div>
               <span class="stat-label">Median edit latency</span>
-              <strong class="stat-big win">0.64 ms</strong>
+              <strong class="stat-big win">0.59 ms</strong>
               <span class="stat-prev">60 live edits, 0 failures</span>
             </div>
             <div>
               <span class="stat-label">Total RSS added</span>
-              <strong class="stat-big win">+19.03 MiB</strong>
+              <strong class="stat-big win">+19.02 MiB</strong>
               <span class="stat-prev">0.3171 MiB/edit rate</span>
             </div>
           </div>
           <div class="sub-experiments">
-            <h4>Recent wall-clock improvements (--fast)</h4>
+            <h4>Recent improvements (--fast &amp; code size)</h4>
             <ul class="mini-bars" id="speedup-list"></ul>
           </div>
         </article>
@@ -277,7 +290,7 @@
         <article class="panel fact-card fact-wide">
           <h3>Active optimization targets (honest profiler bottlenecks)</h3>
           <p>
-            Where the profiler shows remaining CPU time across the 6.15 MB stripped binary and the gaps targeted next (including <code>t3-server 2.02x–2.04x</code>, <code>t3-web 1.76x–1.88x</code>, and <code>excalidraw 1.58x–1.71x</code>):
+            Where 2000 Hz <code>SIGPROF</code> and <code>smaps_rollup</code> show remaining CPU and memory headroom across the 6.20 MB stripped binary:
           </p>
           <ul class="roadmap-list" id="roadmap-list"></ul>
         </article>
@@ -311,7 +324,7 @@
         <span>Kestrel TypeScript Compiler</span>
       </div>
       <p class="footer-copy">
-        Pure <code>V 0.5.3 f6e6698</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>main @ 4d66774 · 2026-12-29</code>).
+        Pure <code>V 0.5.3 f6e6698</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>main @ a9751d7 · 2026-12-29</code>).
       </p>
       <div class="footer-links">
         <a href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub</a>

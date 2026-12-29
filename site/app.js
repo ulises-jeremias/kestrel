@@ -6,6 +6,8 @@
     metric: "wall_s",
     project: "sentry",
     tier: "all",
+    spotMode: "default",
+    matrixMode: "fast16",
     search: "",
     upFilter: "all",
     sortKey: "lines",
@@ -17,31 +19,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (16-Thread, seconds)",
       caveat:
-        "Preliminary Snapshot at main @ 4d66774 (V 0.5.3 f6e6698, 6.15 MB stripped binary: Held-Out PGO + Clang ThinLTO, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 6/6 default CLI mode (0.61x-0.96x vs ts-rattle), 7/7 --noCheck (0.38x-0.53x), 11/11 vs bun check (up to 3.85x faster), 9/11 vs tsrs --fast (up to 2.03x faster), beats ts-rattle --fast in BOTH 10-core and 16-thread on sentry (0.90x / 0.94x = 0.9667s) and trpc-server (0.99x / 0.98x = 0.0645s), and hits 1.01x on vscode 10-core with 184 MB lower RSS.",
+        "Preliminary 33-Cell Snapshot at main @ a9751d7 (V 0.5.3 f6e6698, 6.20 MB stripped binary: Held-Out PGO + Clang ThinLTO, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 8/11 default CLI mode (0.64x-0.98x), 7/7 --noCheck (0.42x-0.62x), 3/11 --singleThreaded (sentry 0.76x, typeorm 0.91x, trpc 0.95x), beats ts-rattle --fast on trpc-server (0.95x 10-core / 0.98x 16-thread) & vscode 10-core (0.66x under host page pressure), and reaches 0.59 ms/edit LSP median.",
     },
     gc_mb: {
       unit: "MiB",
       title: "Compiler Memory Used (--extendedDiagnostics, 10-Core)",
       caveat:
-        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-core ABBA). Kestrel --fast beats live ts-rattle on sentry (1,330.3 vs 1,556.6 MiB = 0.85x) and vscode (2,056.7 vs 2,410.6 MiB = 0.85x), with 0 ASan+LSan+alignment-UBSan hits across 5 tested repos.",
+        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-core ABBA). Kestrel --fast beats live ts-rattle on sentry (1,313.2 vs 1,555.1 MiB = 0.84x) and vscode (2,016.8 vs 2,410.4 MiB = 0.84x), with 0 ASan+LSan+alignment-UBSan hits across 5 tested repos.",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (16-Thread, MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host. Kestrel holds #1 Peak RSS vs ts-rattle on sentry (1,441.3 MB 16-thread / 1,396.0 MB 10-core vs 1,628-1,651 MB) and vscode (2,314.5 MB 16-thread / 2,294.6 MB 10-core vs 2,479-2,482 MB), and beats tsrs Peak RSS on 10/11 repos.",
+        "Live OS Peak RSS measured alongside ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host (smaps_rollup shows Kestrel peak is 99.2%-99.6% anonymous private pages, 0.0M swap). Kestrel holds #1 Peak RSS vs ts-rattle on sentry & vscode; bun RSS sits 1.21x-1.88x lower while skipping full error checks (0 errors on 9/11 repos).",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (10-Core, seconds)",
       caveat:
-        "Type-check phase duration from 10-core ABBA. Kestrel --fast beats live ts-rattle Check on sentry (0.612s vs 0.861s), vscode (1.019s vs 1.199s), and ties trpc-server (0.034s vs 0.034s), while winning Check across all 6 Default CLI Mode repos (sentry 0.61x, vscode 0.85x).",
+        "Type-check phase duration from 10-core ABBA. Kestrel --fast beats live ts-rattle Check on trpc-server (0.031s vs 0.035s), sentry (1.069s vs 1.089s), and vscode (1.238s vs 1.551s), while Checker::ProgramEnv::merge_symbols_worker vanished from Top 15 CPU across all 4 profiled repos.",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. typeorm runs 50/50 deterministic at 226 errors, t3-server runs 25/25 spike-free on noeffect, t3-mobile runs 25/25 deterministic at 644 errors (0 TS2589), and t3-web (0.758s, beating both bun & tsrs) continues closing the remaining gap.",
+        "Unique Type entries created during --fast checking. t3-mobile is 25/25 deterministic at 644 errors (0 TS2589), trpc 10/10 at 17, t3-shared 10/10 at 0, typeorm 50/50 rc=2 (1/25 226 vs 228 variance on 10-core), and t3-server runs 25/25 rc=2 without explosions.",
     },
   };
 
@@ -187,7 +189,15 @@
         val: `${proj.default_cmp.k_wall_s.toFixed(3)}s vs ${proj.default_cmp.r_wall_s.toFixed(3)}s (${proj.default_cmp.ratio.toFixed(2)}x)`,
         win: proj.default_cmp.win,
       });
-    } else if (proj.nocheck_cmp) {
+    }
+    if (proj.single_cmp) {
+      facts.push({
+        label: "--singleThreaded",
+        val: `${proj.single_cmp.k_wall_s.toFixed(3)}s vs ${proj.single_cmp.r_wall_s.toFixed(3)}s (${proj.single_cmp.ratio.toFixed(2)}x)`,
+        win: proj.single_cmp.win,
+      });
+    }
+    if (proj.nocheck_cmp) {
       facts.push({
         label: "--noCheck --fast",
         val: `${proj.nocheck_cmp.k_wall_s.toFixed(4)}s (${proj.nocheck_cmp.ratio.toFixed(2)}x)`,
@@ -262,12 +272,17 @@
           const isSize = metric === "gc_mb" || metric === "rss_mb" || metric === "types";
           const unitVerb = isSize ? "larger" : "slower";
           const invVerb = isSize ? "smaller" : "faster";
-          const deltaText =
+          let deltaText =
             ratio >= 1.02
               ? `${ratio.toFixed(2)}x ${unitVerb}`
               : ratio <= 0.98
               ? `${(1 / ratio).toFixed(2)}x ${invVerb}`
               : "~1.00x";
+          if (row.id === "bun-1.5.0") {
+            const comp = proj.competitors["bun-1.5.0"];
+            if (comp && comp.rc !== 0) deltaText += " (rc=1)";
+            else if (comp && comp.errs === 0 && k.errors > 0) deltaText += " (0 errs)";
+          }
           const delta = el("span", "race-delta" + (ratio >= 1.02 ? " win" : ""), deltaText);
           valWrap.appendChild(delta);
         }
@@ -498,9 +513,22 @@
       container.appendChild(row);
     }
 
+    const defTitle = document.getElementById("spot-mode-title");
+    const defNote = document.getElementById("spot-mode-note");
     const defList = document.getElementById("default-spot-list");
     defList.replaceChildren();
-    for (const item of state.data.default_spot_checks) {
+    const isSingle = state.spotMode === "single";
+    if (defTitle && defNote) {
+      if (isSingle) {
+        defTitle.textContent = "--singleThreaded Mode vs ts-rattle (11/11)";
+        defNote.textContent = "3/11 wins (sentry 0.76x, typeorm 0.91x, trpc 0.95x) plus near-parity on t3-shared (1.02x), t3-mobile (1.04x), t3-web (1.09x), and excalidraw (1.11x).";
+      } else {
+        defTitle.textContent = "Default CLI Mode vs ts-rattle (8/11 Wins)";
+        defNote.textContent = "8/11 wins: sentry (0.64x), t3-client-rt (0.70x), t3-shared (0.78x), playwright (0.79x), trpc-server (0.84x), t3-mobile (0.89x), vscode (0.95x), typeorm (0.98x).";
+      }
+    }
+    const spotRows = isSingle ? (state.data.single_spot_checks || []) : state.data.default_spot_checks;
+    for (const item of spotRows) {
       const row = el("div", "nocheck-row");
       row.appendChild(el("span", "nocheck-repo", item.name));
       row.appendChild(el("span", "nocheck-rss", `${item.k_wall_s.toFixed(3)}s vs ${item.r_wall_s.toFixed(3)}s`));
@@ -528,20 +556,40 @@
     }
   }
 
+  function getMatrixWalls(p) {
+    const k = p.kestrel.fast;
+    const rattle = p.competitors["ts-rattle"];
+    if (state.matrixMode === "fast10" && p.c10_cmp) {
+      return {
+        kWall: p.c10_cmp.k_wall_s,
+        rWall: p.c10_cmp.r_wall_s,
+        kRss: p.c10_cmp.k_rss_mb,
+        rRss: p.c10_cmp.r_rss_mb,
+      };
+    }
+    return {
+      kWall: k.wall_s,
+      rWall: rattle.wall_s,
+      kRss: k.rss_mb,
+      rRss: rattle.rss_mb,
+    };
+  }
+
   function getSortValue(proj, key) {
     const k = proj.kestrel.fast;
     const rattle = proj.competitors["ts-rattle"];
+    const mw = getMatrixWalls(proj);
     switch (key) {
       case "name": return proj.name;
       case "files": return proj.files;
       case "lines": return proj.lines;
-      case "k_wall": return k.wall_s;
-      case "kr_ratio": return rattle ? k.wall_s / rattle.wall_s : 9999;
+      case "k_wall": return mw.kWall;
+      case "kr_ratio": return mw.rWall ? mw.kWall / mw.rWall : 9999;
       case "speedup": return k.speedup_pct;
       case "k_gc": return k.gc_mb;
-      case "k_rss": return k.rss_mb;
+      case "k_rss": return mw.kRss;
       case "k_check": return k.check_s;
-      case "rattle_wall": return rattle?.wall_s ?? 9999;
+      case "rattle_wall": return mw.rWall ?? 9999;
       case "tsrs_wall": return proj.competitors["tsrs-7.1.0"]?.wall_s ?? 9999;
       case "tsc_wall": return proj.competitors["tsc-7.1.2"]?.wall_s ?? 9999;
       case "tsgo_wall": {
@@ -602,13 +650,14 @@
       const tsrs = p.competitors["tsrs-7.1.0"];
       const tsc = p.competitors["tsc-7.1.2"];
       const tsgo = p.competitors["tsgo"];
-      const kr = k.wall_s / rattle.wall_s;
+      const mw = getMatrixWalls(p);
+      const kr = mw.kWall / mw.rWall;
 
       const tr = el("tr");
       tr.appendChild(el("td", "repo-cell", p.name));
       tr.appendChild(el("td", "num", fmtInt(p.files)));
       tr.appendChild(el("td", "num", fmtInt(p.lines)));
-      tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${k.wall_s.toFixed(4)}s`));
+      tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${mw.kWall.toFixed(4)}s`));
       tr.appendChild(el("td", "num" + (kr <= 1.0 ? " cell-win" : ""), `${kr.toFixed(2)}x` + (kr <= 1.0 ? " WIN" : "")));
 
       const deltaStr = `${k.speedup_pct > 0 ? "+" : ""}${k.speedup_pct.toFixed(1)}%`;
@@ -623,19 +672,19 @@
         )
       );
 
-      const rssWin = k.rss_mb < rattle.rss_mb;
+      const rssWin = mw.kRss < mw.rRss;
       tr.appendChild(
         el(
           "td",
           "num" + (rssWin ? " cell-win" : ""),
-          `${k.rss_mb.toFixed(1)}M` + (rssWin ? " (#1)" : "")
+          `${mw.kRss.toFixed(1)}M` + (rssWin ? " (#1)" : "")
         )
       );
 
       const chkWin = rattle.check_s && k.check_s <= rattle.check_s;
       tr.appendChild(el("td", "num" + (chkWin ? " cell-win" : ""), `${k.check_s.toFixed(3)}s`));
 
-      tr.appendChild(el("td", "num", `${rattle.wall_s.toFixed(4)}s`));
+      tr.appendChild(el("td", "num", `${mw.rWall.toFixed(4)}s`));
       tr.appendChild(el("td", "num", tsrs ? `${tsrs.wall_s.toFixed(2)}s` : "n/a"));
 
       const fasterTsc = tsc && !tsc.timeout && k.wall_s < tsc.wall_s;
@@ -660,7 +709,7 @@
 
     const cards = [
       { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ on V 0.5.3 f6e6698" },
-      { label: "Stress determinism", val: "50/50 typeorm", sub: "t3-server 25/25 | t3-mobile 25/25 (644) | trpc & t3-shared 10/10" },
+      { label: "Stress determinism", val: "25/25 t3-mobile", sub: "15/15 == 644 | trpc 10/10 | t3-shared 10/10 | typeorm 50/50 rc=2" },
       { label: "ASan + LSan + UBSan", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (align) | 0 .text > 28 KB" },
       { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
@@ -740,6 +789,30 @@
         });
         renderRacingBars();
         renderOverviewChart();
+      });
+    });
+
+    document.querySelectorAll("[data-spotmode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.spotMode = btn.dataset.spotmode;
+        document.querySelectorAll("[data-spotmode]").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        renderPhasesAndSpotChecks();
+      });
+    });
+
+    document.querySelectorAll("[data-matrixmode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.matrixMode = btn.dataset.matrixmode;
+        document.querySelectorAll("[data-matrixmode]").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        renderMatrixTable();
       });
     });
 

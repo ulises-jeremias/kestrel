@@ -556,7 +556,7 @@ body {
 /* Selected Repo Strip */
 .repo-facts-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 18px;
 }
@@ -826,7 +826,7 @@ body {
 
 .nocheck-row {
   display: grid;
-  grid-template-columns: 112px 1fr auto;
+  grid-template-columns: 132px 1fr auto;
   align-items: center;
   gap: 10px;
   padding: 7px 10px;
@@ -1248,6 +1248,30 @@ body {
   color: #FFFFFF;
 }
 
+.spot-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.bun-stretch-note {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: rgba(236, 72, 153, 0.06);
+  border: 1px solid rgba(236, 72, 153, 0.25);
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.bun-stretch-note strong {
+  color: var(--text);
+}
+
 /* Responsive */
 @media (max-width: 1080px) {
   .kpi-grid {
@@ -1257,6 +1281,9 @@ body {
   .phase-layout,
   .facts-grid {
     grid-template-columns: 1fr;
+  }
+  .repo-facts-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

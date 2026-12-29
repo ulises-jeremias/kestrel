@@ -1,7 +1,7 @@
 # Kestrel TypeScript 7.x Compatibility & Verification
 
 > Target baseline: **TypeScript 7.x** (`tsc 7.1.2` / `typescript-go`).
-> Latest verified quality and differential snapshot: `main @ 4d66774` (`2026-12-29`, `V 0.5.3 f6e6698`).
+> Latest verified quality and differential snapshot: `main @ a9751d7` (`2026-12-29`, `V 0.5.3 f6e6698`).
 
 Kestrel implements TypeScript 7.x parsing, module resolution, type checking, emit, project builds, CLI behavior, and LSP/API tooling natively in V, bundling unmodified `lib/lib*.d.ts` declarations and `lib/loc/*.json.gz` localized diagnostic tables (see [NOTICE.md](NOTICE.md)).
 
@@ -35,19 +35,19 @@ Kestrel implements TypeScript 7.x parsing, module resolution, type checking, emi
 
 - **`--lsp --stdio` / `--lsp --pipe`:** `Content-Length`-framed JSON-RPC 2.0 server supporting incremental overlay edits, semantic/syntactic diagnostics, hover, go-to-definition, references, completions, signature help, document symbols, formatting, rename, and code actions.
 - **`--api --stdio` (and `--async --stdio`):** Length-framed MessagePack RPC (`--api`) or async JSON-RPC (`--api --async`) with `CallbackFS` virtual filesystem hooks for embedded tooling.
-- **Bounded memory lifetime (`main @ 4d66774`):** 60 consecutive live edits on `vscode` complete with **`0` failures**, **`0.64 ms` median edit latency**, and **`+19.03 MiB`** total RSS added (`0.3171 MiB/edit`).
+- **Bounded memory lifetime (`main @ a9751d7`):** 60 consecutive live edits on `vscode` complete with **`0` failures**, **`0.59 ms` median edit latency**, and **`+19.02 MiB`** total RSS added (`0.3171 MiB/edit`).
 
 ---
 
-## 4. Verified Quality, Sanitizer & Conformance Status (`main @ 4d66774`)
+## 4. Verified Quality, Sanitizer & Conformance Status (`main @ a9751d7`)
 
 | Check | Result | Scope & Details |
 |---|---|---|
-| **Unit & acceptance suites** | **262 / 262 PASS** | Full `src/` and `tests/` test suites on `V 0.5.3 f6e6698` (`v -gc none -cc clang -W -check src/` clean) |
+| **Unit & acceptance suites** | **268 / 268 PASS** | Full `src/` and `tests/` test suites on `V 0.5.3 f6e6698` (`v -gc none -cc clang -W -check src/` clean) |
 | **Emit parity matrix (`oracle.py --suite emit`)** | **10 / 10 exact** | Byte-for-byte parity across `.js`, `.js.map`, `.d.ts`, `.d.ts.map`, and `.tsbuildinfo` options against `tsc 7.1.2` |
 | **Differential conformance (`oracle-500` vs `tsc 7.1.2`)** | **312 / 500 `same` (`62.4%`)** | `0` crashes, `0` timeouts across 500 sampled TypeScript suites; `188` cases still differ (active triage) |
 | **ASan + LSan + Full UBSan (with alignment)** | **0 hits (5 / 5 repos)** | Verified with `-fsanitize=address,undefined -fno-omit-frame-pointer -O1` on `trpc-server`, `t3-shared`, `t3-mobile`, `typeorm`, `excalidraw` |
-| **Multi-run determinism stress** | **100% pass / crash-free** | `typeorm` `50/50` (`[226]*50`), `t3-mobile` `25/25` (`644`, `0` `TS2589`), `trpc-server` `10/10` (`17`), `t3-shared` `10/10` (`0`), `t3-server` `noeffect` `25/25` (`0` spikes; `1/25` hit `1` `TS2589`) |
+| **Multi-run determinism stress** | **0 crashes / 50-run clean** | `t3-mobile` `25/25` (`644`, `0` `TS2589`), `trpc-server` `10/10` (`17`), `t3-shared` `10/10` (`0`), `t3-server` `noeffect` `25/25` (`0` explosions; `2/25` hit `1` `TS2589`), `typeorm` `50/50 rc=2` (`1/25` `226 vs 228` variance under 10-core throttling) |
 | **Upstream V toolchain alignment** | **11 / 11 issues + 2 PRs landed** | All 11 compiler/stdlib issues reported while building Kestrel have landed in `V 0.5.3 f6e6698` (`0` open) |
 
 ---

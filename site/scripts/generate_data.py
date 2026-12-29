@@ -2,7 +2,7 @@
 """Generate verified benchmark JSON for the Kestrel GitHub Pages site.
 
 Reads full 24-round quiet-host suite results from bench/results/*.json when present.
-Otherwise emits the verified 3-way ABBA benchmark snapshot at main @ 4d66774
+Otherwise emits the verified 33-cell + 3-way ABBA benchmark snapshot at main @ a9751d7
 (2026-12-29, V 0.5.3 f6e6698, Clang ThinLTO + held-out PGO -prod + -gc none + jemalloc)
 alongside live same-host ts-rattle (16-thread & 10-core), tsrs --fast, and bun check runs.
 """
@@ -68,175 +68,191 @@ def make_fast(
     }
 
 
-# Verified 3-way ABBA snapshot at main @ 4d66774 (2026-12-29)
-# Primary wall_s/min_wall_s/rss_mb reflect 16-thread unthrottled ABBA; Check/MemUsed/Types/Inst/c10_cmp reflect 10-core capped ABBA & warm Parse traces.
+# Verified 33-cell (11 repos x 3 modes) + 3-way ABBA snapshot at main @ a9751d7 (2026-12-29)
+# Primary wall_s/min_wall_s/rss_mb reflect 16-thread unthrottled ABBA; Check/MemUsed/Types/Inst/c10_cmp/default_cmp/single_cmp reflect 10-core capped ABBA & warm Parse traces.
 CURRENT_SNAPSHOT = {
     "trpc-server": {
         "files": 944,
         "lines": 210271,
         "tier": "medium",
         "fast": make_fast(
-            0.0650, 0.0620, 0.0677, 150.9, 151.9, 0.034, 56900, 108000, 17, [17, 17, 17, 17, 17],
-            parse_s=0.019,
+            0.0755, 0.0709, 0.0776, 153.2, 153.4, 0.031, 57000, 108100, 17, [17, 17, 17, 17, 17],
+            parse_s=0.020,
         ),
-        "rattle_fast": {"wall_s": 0.0663, "min_wall_s": 0.0663, "rss_mb": 130.9, "gc_mb": 94.6, "check_s": 0.034},
-        "c10_cmp": {"k_wall_s": 0.0645, "r_wall_s": 0.0649, "ratio": 0.99, "k_rss_mb": 148.4, "r_rss_mb": 126.9},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.0773, "rss_mb": 194.3, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.1297, "rss_mb": 114.4, "gc_mb": None, "check_s": None, "timeout": False},
-        "default_cmp": {"k_wall_s": 0.0638, "r_wall_s": 0.0744, "k_rss_mb": 139.2, "r_rss_mb": 133.2, "k_check_s": 0.033, "r_check_s": 0.037, "k_err": 17, "r_err": 0},
-        "nocheck_cmp": {"k_wall_s": 0.0181, "r_wall_s": 0.0364, "rss_ratio": 0.63},
-        "note": "0.98x 16-thread & 0.99x 10-core --fast WIN (0.0650s / 0.0645s), 0.86x default WIN, 0.50x --noCheck WIN, 2.00x vs bun, 1.19x vs tsrs, 10/10 exact 17 errors.",
+        "rattle_fast": {"wall_s": 0.0769, "min_wall_s": 0.0769, "rss_mb": 129.0, "gc_mb": 94.2, "check_s": 0.035},
+        "c10_cmp": {"k_wall_s": 0.0635, "r_wall_s": 0.0669, "ratio": 0.95, "k_rss_mb": 152.0, "r_rss_mb": 127.4},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.0749, "rss_mb": 190.2, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.1255, "rss_mb": 115.5, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 108 files (misses 17 errors)"},
+        "default_cmp": {"k_wall_s": 0.0670, "r_wall_s": 0.0794, "k_rss_mb": 139.0, "r_rss_mb": 130.0},
+        "single_cmp": {"k_wall_s": 0.1737, "r_wall_s": 0.1835, "k_rss_mb": 108.0, "r_rss_mb": 104.0},
+        "nocheck_cmp": {"k_wall_s": 0.0196, "r_wall_s": 0.0427, "k_rss_mb": 67.8, "r_rss_mb": 104.0, "rss_ratio": 0.65},
+        "note": "WINS all 4 modes: 0.95x 10-core & 0.98x 16-thread --fast, 0.84x default, 0.95x --singleThreaded, 0.46x --noCheck; 10/10 exact 17 errors.",
     },
     "t3-shared": {
         "files": 781,
         "lines": 432149,
         "tier": "t3",
         "fast": make_fast(
-            0.1359, 0.1291, 0.1377, 305.3, 268.8, 0.088, 245100, 724000, 0, [0, 0, 0, 0, 0],
-            parse_s=0.024,
+            0.1603, 0.1566, 0.1634, 300.8, 262.9, 0.100, 264800, 805600, 0, [0, 0, 0, 0, 0],
+            parse_s=0.027,
         ),
-        "rattle_fast": {"wall_s": 0.0930, "min_wall_s": 0.0930, "rss_mb": 223.5, "gc_mb": 182.2, "check_s": 0.060},
-        "c10_cmp": {"k_wall_s": 0.1378, "r_wall_s": 0.0974, "ratio": 1.41, "k_rss_mb": 273.9, "r_rss_mb": 215.0},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.1737, "rss_mb": 329.0, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.1812, "rss_mb": 177.9, "gc_mb": None, "check_s": None, "timeout": False},
-        "note": "0.1359s 16-thread (1.28x faster than tsrs 0.1737s & 1.33x faster than bun 0.1812s; Parse 0.024s vs 0.030s), 10/10 deterministic 0 errors + full-UBSan clean.",
+        "rattle_fast": {"wall_s": 0.1120, "min_wall_s": 0.1120, "rss_mb": 225.4, "gc_mb": 181.4, "check_s": 0.068},
+        "c10_cmp": {"k_wall_s": 0.1390, "r_wall_s": 0.0992, "ratio": 1.40, "k_rss_mb": 275.4, "r_rss_mb": 215.0},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.1713, "rss_mb": 328.5, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.1863, "rss_mb": 177.2, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 244 files"},
+        "default_cmp": {"k_wall_s": 0.1683, "r_wall_s": 0.2161, "k_rss_mb": 247.0, "r_rss_mb": 250.0},
+        "single_cmp": {"k_wall_s": 0.4616, "r_wall_s": 0.4511, "k_rss_mb": 176.0, "r_rss_mb": 186.0},
+        "note": "0.78x default WIN (0.1683s vs 0.2161s), 1.02x --singleThreaded parity, beats tsrs (0.1713s) & bun (0.1863s), 10/10 exact 0 errors.",
     },
     "typeorm": {
         "files": 3568,
         "lines": 386097,
         "tier": "medium",
         "fast": make_fast(
-            0.1669, 0.1638, 0.1746, 327.6, 291.0, 0.094, 248600, 387400, 226, [226, 226, 226, 226, 226],
-            parse_s=0.041,
+            0.2172, 0.2021, 0.2316, 335.4, 297.7, 0.107, 248300, 387100, 228, [228, 228, 228, 228, 228],
+            parse_s=0.050,
         ),
-        "rattle_fast": {"wall_s": 0.1408, "min_wall_s": 0.1408, "rss_mb": 264.0, "gc_mb": 216.0, "check_s": 0.092},
-        "c10_cmp": {"k_wall_s": 0.1732, "r_wall_s": 0.1565, "ratio": 1.11, "k_rss_mb": 312.3, "r_rss_mb": 251.3},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.1903, "rss_mb": 344.1, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.1991, "rss_mb": 169.9, "gc_mb": None, "check_s": None, "timeout": False},
-        "default_cmp": {"k_wall_s": 0.2244, "r_wall_s": 0.2347, "k_rss_mb": 298.6, "r_rss_mb": 259.4, "k_check_s": 0.146, "r_check_s": 0.157, "k_err": 226, "r_err": 0},
-        "nocheck_cmp": {"k_wall_s": 0.0409, "r_wall_s": 0.0888, "rss_ratio": 0.51},
-        "note": "+4.4% faster --fast (0.1669s; beats tsrs 0.1903s & bun 0.1991s), 0.96x default WIN, 0.46x --noCheck WIN, 50/50 deterministic 226 errors.",
+        "rattle_fast": {"wall_s": 0.1714, "min_wall_s": 0.1714, "rss_mb": 255.7, "gc_mb": 216.4, "check_s": 0.098},
+        "c10_cmp": {"k_wall_s": 0.1823, "r_wall_s": 0.1640, "ratio": 1.11, "k_rss_mb": 317.6, "r_rss_mb": 253.5},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.1968, "rss_mb": 347.6, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.2125, "rss_mb": 169.4, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 3,276 files (misses 228 errors)"},
+        "default_cmp": {"k_wall_s": 0.2358, "r_wall_s": 0.2395, "k_rss_mb": 303.0, "r_rss_mb": 257.0},
+        "single_cmp": {"k_wall_s": 0.7503, "r_wall_s": 0.8259, "k_rss_mb": 260.0, "r_rss_mb": 215.0},
+        "nocheck_cmp": {"k_wall_s": 0.0437, "r_wall_s": 0.0945, "k_rss_mb": 90.7, "r_rss_mb": 180.0, "rss_ratio": 0.50},
+        "note": "0.98x default WIN, 0.91x --singleThreaded WIN, 0.46x --noCheck WIN, +6.2% 16-thread --fast (50/50 rc=2; 226 vs 228 1/25 variance on 10-core).",
     },
     "t3-client-runtime": {
         "files": 1398,
         "lines": 480224,
         "tier": "t3",
         "fast": make_fast(
-            0.2252, 0.2153, 0.2300, 367.4, 343.8, 0.160, 380500, 899200, 387, [387, 387, 387, 387, 387],
-            parse_s=0.032,
+            0.2587, 0.2581, 0.2677, 359.3, 338.0, 0.188, 392700, 958800, 387, [387, 387, 387, 387, 387],
+            parse_s=0.034,
         ),
-        "rattle_fast": {"wall_s": 0.1851, "min_wall_s": 0.1851, "rss_mb": 326.0, "gc_mb": 272.2, "check_s": 0.138},
-        "c10_cmp": {"k_wall_s": 0.2216, "r_wall_s": 0.1854, "ratio": 1.19, "k_rss_mb": 342.9, "r_rss_mb": 309.0},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.4341, "rss_mb": 649.6, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.4605, "rss_mb": 239.8, "gc_mb": None, "check_s": None, "timeout": False},
-        "default_cmp": {"k_wall_s": 0.3145, "r_wall_s": 0.4307, "k_rss_mb": 312.7, "r_rss_mb": 440.9, "k_check_s": 0.260, "r_check_s": 0.375, "k_err": 387, "r_err": 0},
-        "nocheck_cmp": {"k_wall_s": 0.0224, "r_wall_s": 0.0465, "rss_ratio": 0.50},
-        "note": "0.73x default WIN (0.3145s vs 0.4307s; 0.71x RSS), 1.93x faster than tsrs (0.4341s) & 2.04x faster than bun (0.4605s), 0.48x --noCheck WIN.",
+        "rattle_fast": {"wall_s": 0.2094, "min_wall_s": 0.2094, "rss_mb": 306.1, "gc_mb": 273.4, "check_s": 0.143},
+        "c10_cmp": {"k_wall_s": 0.2256, "r_wall_s": 0.1886, "ratio": 1.20, "k_rss_mb": 340.3, "r_rss_mb": 311.1},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.4374, "rss_mb": 651.4, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.4705, "rss_mb": 240.7, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 421 files (misses 387 errors)"},
+        "default_cmp": {"k_wall_s": 0.3158, "r_wall_s": 0.4505, "k_rss_mb": 306.0, "r_rss_mb": 440.0},
+        "single_cmp": {"k_wall_s": 0.9875, "r_wall_s": 0.7652, "k_rss_mb": 246.0, "r_rss_mb": 260.0},
+        "nocheck_cmp": {"k_wall_s": 0.0269, "r_wall_s": 0.0644, "k_rss_mb": 74.2, "r_rss_mb": 149.2, "rss_ratio": 0.50},
+        "note": "0.70x default WIN (0.3158s vs 0.4505s; 0.70x RSS), 0.42x --noCheck WIN (#1 relative speedup), 1.69x vs tsrs & 1.82x vs bun.",
     },
     "excalidraw": {
         "files": 1504,
         "lines": 449971,
         "tier": "medium",
         "fast": make_fast(
-            0.2430, 0.2368, 0.2435, 333.0, 302.1, 0.183, 183800, 180100, 644, [644, 646, 644, 645, 641],
-            parse_s=0.039,
+            0.3099, 0.3053, 0.3180, 333.6, 304.7, 0.195, 186100, 181900, 645, [645, 643, 648, 641, 644],
+            parse_s=0.040,
         ),
-        "rattle_fast": {"wall_s": 0.1422, "min_wall_s": 0.1422, "rss_mb": 297.3, "gc_mb": 251.0, "check_s": 0.103},
-        "c10_cmp": {"k_wall_s": 0.2482, "r_wall_s": 0.1566, "ratio": 1.58, "k_rss_mb": 313.7, "r_rss_mb": 287.6},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.2167, "rss_mb": 463.9, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.2763, "rss_mb": 232.5, "gc_mb": None, "check_s": None, "timeout": False},
-        "note": "0.2430s 16-thread (beats bun 0.2763s; 1.58x on 10-core vs ts-rattle) + ASan+LSan+alignment-UBSan clean.",
+        "rattle_fast": {"wall_s": 0.1629, "min_wall_s": 0.1629, "rss_mb": 280.9, "gc_mb": 251.1, "check_s": 0.105},
+        "c10_cmp": {"k_wall_s": 0.2554, "r_wall_s": 0.1572, "ratio": 1.63, "k_rss_mb": 315.1, "r_rss_mb": 287.5},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.2259, "rss_mb": 465.3, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.2804, "rss_mb": 231.6, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 653 files (misses 645 errors)"},
+        "default_cmp": {"k_wall_s": 0.4018, "r_wall_s": 0.3351, "k_rss_mb": 334.0, "r_rss_mb": 318.0},
+        "single_cmp": {"k_wall_s": 0.8631, "r_wall_s": 0.7750, "k_rss_mb": 294.0, "r_rss_mb": 240.0},
+        "note": "1.11x --singleThreaded near-parity vs 1.63x 10-core parallel (pinpoints work-stealing scaling gap); ASan+LSan+alignment-UBSan clean.",
     },
     "playwright": {
         "files": 1527,
         "lines": 586655,
         "tier": "medium",
         "fast": make_fast(
-            0.1801, 0.1771, 0.1798, 364.8, 346.5, 0.117, 233300, 284600, 372, [369, 372, 373, 372, 373],
-            parse_s=0.048,
+            0.2446, 0.2233, 0.2322, 347.9, 347.8, 0.120, 234000, 284200, 371, [371, 373, 371, 369, 372],
+            parse_s=0.046,
         ),
-        "rattle_fast": {"wall_s": 0.1654, "min_wall_s": 0.1654, "rss_mb": 333.4, "gc_mb": 285.4, "check_s": 0.101},
-        "c10_cmp": {"k_wall_s": 0.1912, "r_wall_s": 0.1610, "ratio": 1.19, "k_rss_mb": 347.8, "r_rss_mb": 323.4},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.2277, "rss_mb": 489.3, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.2805, "rss_mb": 255.9, "gc_mb": None, "check_s": None, "timeout": False},
-        "default_cmp": {"k_wall_s": 0.2350, "r_wall_s": 0.2941, "k_rss_mb": 340.7, "r_rss_mb": 359.8, "k_check_s": 0.163, "r_check_s": 0.221, "k_err": 372, "r_err": 0},
-        "nocheck_cmp": {"k_wall_s": 0.0310, "r_wall_s": 0.0591, "rss_ratio": 0.55},
-        "note": "0.80x default WIN (0.2350s vs 0.2941s; 0.95x RSS), 0.1801s --fast (1.26x vs tsrs & 1.56x vs bun), 0.53x --noCheck WIN.",
+        "rattle_fast": {"wall_s": 0.1753, "min_wall_s": 0.1753, "rss_mb": 313.0, "gc_mb": 285.5, "check_s": 0.101},
+        "c10_cmp": {"k_wall_s": 0.1892, "r_wall_s": 0.1602, "ratio": 1.18, "k_rss_mb": 351.9, "r_rss_mb": 321.5},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.2267, "rss_mb": 487.0, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.2839, "rss_mb": 255.7, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 719 files (misses 371 errors)"},
+        "default_cmp": {"k_wall_s": 0.2532, "r_wall_s": 0.3215, "k_rss_mb": 340.0, "r_rss_mb": 359.0},
+        "single_cmp": {"k_wall_s": 0.8780, "r_wall_s": 0.7182, "k_rss_mb": 362.0, "r_rss_mb": 267.0},
+        "nocheck_cmp": {"k_wall_s": 0.0451, "r_wall_s": 0.0740, "k_rss_mb": 105.2, "r_rss_mb": 191.1, "rss_ratio": 0.55},
+        "note": "0.79x default WIN (0.2532s vs 0.3215s; 0.95x RSS), 0.1892s 10-core --fast (1.20x vs tsrs & 1.50x vs bun), 0.61x --noCheck WIN.",
     },
     "t3-mobile": {
         "files": 3893,
         "lines": 878179,
         "tier": "t3",
         "fast": make_fast(
-            0.3530, 0.3428, 0.3576, 566.2, 538.8, 0.249, 516000, 1264900, 644, [644, 644, 644, 644, 644],
-            parse_s=0.076,
+            0.4817, 0.3651, 0.4555, 532.1, 559.9, 0.277, 762100, 1591300, 644, [644, 644, 644, 644, 644],
+            parse_s=0.078,
         ),
-        "rattle_fast": {"wall_s": 0.2914, "min_wall_s": 0.2914, "rss_mb": 543.0, "gc_mb": 482.4, "check_s": 0.198},
-        "c10_cmp": {"k_wall_s": 0.3625, "r_wall_s": 0.3012, "ratio": 1.20, "k_rss_mb": 537.5, "r_rss_mb": 523.8},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.7159, "rss_mb": 1074.7, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.4976, "rss_mb": 404.3, "gc_mb": None, "check_s": None, "timeout": False},
-        "note": "2.03x faster than tsrs (0.3530s vs 0.7159s) & 1.41x faster than bun (0.4976s), 25/25 exact 644 errors (0 TS2589), full-UBSan clean.",
+        "rattle_fast": {"wall_s": 0.3341, "min_wall_s": 0.3341, "rss_mb": 520.2, "gc_mb": 482.8, "check_s": 0.200},
+        "c10_cmp": {"k_wall_s": 0.3730, "r_wall_s": 0.3042, "ratio": 1.23, "k_rss_mb": 530.4, "r_rss_mb": 525.1},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.7256, "rss_mb": 1064.2, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.4960, "rss_mb": 403.5, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 1,263 files (misses 644 errors)"},
+        "default_cmp": {"k_wall_s": 0.6821, "r_wall_s": 0.7685, "k_rss_mb": 525.0, "r_rss_mb": 739.0},
+        "single_cmp": {"k_wall_s": 1.4508, "r_wall_s": 1.3994, "k_rss_mb": 452.0, "r_rss_mb": 450.0},
+        "note": "0.89x default WIN (0.6821s vs 0.7685s; 0.71x RSS), 1.04x --singleThreaded, 1.51x vs tsrs, 25/25 exact 644 errors (0 TS2589).",
     },
     "t3-web": {
         "files": 5396,
         "lines": 1234716,
         "tier": "large",
         "fast": make_fast(
-            0.7580, 0.7401, 0.8225, 855.6, 801.3, 0.658, 802800, 1415600, 1165, [1165, 1173, 1164],
-            parse_s=0.114,
+            0.7727, 0.7714, 0.7875, 858.8, 802.2, 0.661, 794600, 1403200, 1165, [1165, 1173, 1168],
+            parse_s=0.113,
         ),
-        "rattle_fast": {"wall_s": 0.4319, "min_wall_s": 0.4319, "rss_mb": 780.0, "gc_mb": 711.3, "check_s": 0.322},
-        "c10_cmp": {"k_wall_s": 0.8468, "r_wall_s": 0.4497, "ratio": 1.88, "k_rss_mb": 801.2, "r_rss_mb": 761.2},
-        "tsrs_fast": {"rc": 0, "wall_s": 0.9540, "rss_mb": 1250.3, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 0.8365, "rss_mb": 591.8, "gc_mb": None, "check_s": None, "timeout": False},
-        "note": "+7.8% faster --fast (0.7580s, min 0.7401s; beats tsrs 0.9540s & bun 0.8365s; Parse 0.114s vs ts-rattle 0.134s).",
+        "rattle_fast": {"wall_s": 0.4327, "min_wall_s": 0.4327, "rss_mb": 752.1, "gc_mb": 710.0, "check_s": 0.328},
+        "c10_cmp": {"k_wall_s": 0.8518, "r_wall_s": 0.4699, "ratio": 1.81, "k_rss_mb": 802.6, "r_rss_mb": 741.7},
+        "tsrs_fast": {"rc": 0, "wall_s": 0.9879, "rss_mb": 1244.5, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 0.8382, "rss_mb": 590.8, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 1,712 files (misses 1,168 errors)"},
+        "default_cmp": {"k_wall_s": 1.3460, "r_wall_s": 1.1317, "k_rss_mb": 796.0, "r_rss_mb": 983.0},
+        "single_cmp": {"k_wall_s": 2.5746, "r_wall_s": 2.3552, "k_rss_mb": 694.0, "r_rss_mb": 652.0},
+        "note": "0.7727s 16-thread --fast (beats tsrs 0.9879s & bun 0.8382s; Parse 0.113s < 0.137s), 1.09x --singleThreaded vs 1.81x parallel.",
     },
     "t3-server": {
         "files": 3107,
         "lines": 1458241,
         "tier": "large",
         "fast": make_fast(
-            1.3309, 1.3243, 1.3695, 1416.2, 1326.2, 1.240, 2107900, 4182800, 1479, [1479, 1480, 1479],
+            1.5202, 1.4212, 1.4244, 1357.9, 1289.4, 1.277, 2113000, 4089100, 1480, [1480, 1524, 1479],
             parse_s=0.143,
         ),
-        "rattle_fast": {"wall_s": 0.6538, "min_wall_s": 0.6538, "rss_mb": 1147.2, "gc_mb": 1067.6, "check_s": 0.594},
-        "c10_cmp": {"k_wall_s": 1.5079, "r_wall_s": 0.7463, "ratio": 2.02, "k_rss_mb": 1340.3, "r_rss_mb": 1136.4},
-        "tsrs_fast": {"rc": 0, "wall_s": 1.0404, "rss_mb": 1388.1, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 1, "wall_s": 1.2880, "rss_mb": 812.6, "gc_mb": None, "check_s": None, "timeout": False},
-        "nocheck_cmp": {"k_wall_s": 0.0798, "r_wall_s": 0.1513, "rss_ratio": 0.40},
-        "note": "+2.8% faster 16-thread (1.3309s, 25/25 spike-free on noeffect), 0.53x --noCheck WIN (0.40x RSS), beats tsc & tsgo (bun fails rc=1).",
+        "rattle_fast": {"wall_s": 0.7165, "min_wall_s": 0.7165, "rss_mb": 1130.8, "gc_mb": 1069.0, "check_s": 0.617},
+        "c10_cmp": {"k_wall_s": 1.5410, "r_wall_s": 0.7567, "ratio": 2.04, "k_rss_mb": 1297.3, "r_rss_mb": 1114.0},
+        "tsrs_fast": {"rc": 2, "wall_s": 1.1448, "rss_mb": 1348.9, "gc_mb": None, "check_s": None, "timeout": False, "errs": 1},
+        "bun_cmp": {"rc": 1, "wall_s": 1.3007, "rss_mb": 812.8, "gc_mb": None, "check_s": None, "timeout": False, "errs": 1, "note": "Found 1 error in 1 file, checked 1,558 files (rc=1)"},
+        "default_cmp": {"k_wall_s": 2.5114, "r_wall_s": 2.2325, "k_rss_mb": 1264.0, "r_rss_mb": 1412.0},
+        "single_cmp": {"k_wall_s": 7.6267, "r_wall_s": 3.8022, "k_rss_mb": 1182.0, "r_rss_mb": 950.0},
+        "nocheck_cmp": {"k_wall_s": 0.0811, "r_wall_s": 0.1706, "k_rss_mb": 182.8, "r_rss_mb": 471.2, "rss_ratio": 0.39},
+        "note": "0.48x --noCheck WIN (0.39x RSS), 1.12x default (1,264M vs 1,412M RSS), 25/25 rc=2 on noeffect (0 explosions); 2.01x-2.12x single/fast gap.",
     },
     "sentry": {
         "files": 12957,
         "lines": 2113224,
         "tier": "large",
         "fast": make_fast(
-            0.9667, 0.9657, 1.0172, 1441.3, 1330.3, 0.612, 1239400, 1313500, 6864, [6864, 6826, 6873],
-            parse_s=0.227,
+            1.1289, 1.1035, 1.2284, 1426.4, 1313.2, 1.069, 1275700, 1431000, 6864, [6802, 6866, 6864],
+            parse_s=0.310,
         ),
-        "rattle_fast": {"wall_s": 1.0331, "min_wall_s": 1.0331, "rss_mb": 1651.1, "gc_mb": 1556.6, "check_s": 0.861},
-        "c10_cmp": {"k_wall_s": 1.0208, "r_wall_s": 1.1386, "ratio": 0.90, "k_rss_mb": 1396.0, "r_rss_mb": 1628.3},
-        "tsrs_fast": {"rc": 0, "wall_s": 1.4795, "rss_mb": 1758.5, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 1, "wall_s": 3.7212, "rss_mb": 1125.5, "gc_mb": None, "check_s": None, "timeout": False},
-        "default_cmp": {"k_wall_s": 1.4462, "r_wall_s": 2.3635, "k_rss_mb": 1368.9, "r_rss_mb": 1703.9, "k_check_s": 1.021, "r_check_s": 2.043, "k_err": 6864, "r_err": 1},
-        "nocheck_cmp": {"k_wall_s": 0.1336, "r_wall_s": 0.2646, "rss_ratio": 0.34},
-        "note": "SUB-1s --fast WIN: 0.9667s vs 1.0331s (0.94x 16-thread / 0.90x 10-core WIN, -210 MB RSS), 0.61x default WIN, 1.53x vs tsrs, 3.85x vs bun.",
+        "rattle_fast": {"wall_s": 1.0646, "min_wall_s": 1.0646, "rss_mb": 1617.6, "gc_mb": 1555.1, "check_s": 1.089},
+        "c10_cmp": {"k_wall_s": 1.5473, "r_wall_s": 1.5100, "ratio": 1.02, "k_rss_mb": 1368.2, "r_rss_mb": 1600.0},
+        "tsrs_fast": {"rc": 2, "wall_s": 1.7308, "rss_mb": 1718.9, "gc_mb": None, "check_s": None, "timeout": False, "errs": 1},
+        "bun_cmp": {"rc": 1, "wall_s": 3.7905, "rss_mb": 1127.6, "gc_mb": None, "check_s": None, "timeout": False, "errs": 1, "note": "Found 1 error in 1 file, checked 9,652 files (rc=1)"},
+        "default_cmp": {"k_wall_s": 1.6052, "r_wall_s": 2.5212, "k_rss_mb": 1351.3, "r_rss_mb": 1690.9},
+        "single_cmp": {"k_wall_s": 4.8928, "r_wall_s": 6.3968, "k_rss_mb": 1338.0, "r_rss_mb": 1367.0},
+        "nocheck_cmp": {"k_wall_s": 0.1868, "r_wall_s": 0.3022, "k_rss_mb": 250.0, "r_rss_mb": 723.6, "rss_ratio": 0.35},
+        "note": "0.64x default WIN (0.80x RSS), 0.76x --singleThreaded WIN, +8.1% 16-thread --fast (1.1289s; #1 RSS 1,426M vs 1,618M), 3.36x vs bun.",
     },
     "vscode": {
         "files": 11014,
         "lines": 3753164,
         "tier": "large",
         "fast": make_fast(
-            1.7136, 1.6081, 1.9289, 2314.5, 2056.7, 1.019, 2142700, 1405600, 8180, [8210, 8174, 8180],
-            parse_s=0.457,
+            1.8975, 1.8758, 1.9353, 2282.5, 2016.8, 1.238, 2145300, 1406200, 8225, [8225, 8235, 8194],
+            parse_s=0.546,
         ),
-        "rattle_fast": {"wall_s": 1.6167, "min_wall_s": 1.6167, "rss_mb": 2481.6, "gc_mb": 2410.6, "check_s": 1.199},
-        "c10_cmp": {"k_wall_s": 1.6949, "r_wall_s": 1.6800, "ratio": 1.01, "k_rss_mb": 2294.6, "r_rss_mb": 2478.8},
-        "tsrs_fast": {"rc": 0, "wall_s": 1.7370, "rss_mb": 2027.8, "gc_mb": None, "check_s": None, "timeout": False},
-        "bun_cmp": {"rc": 0, "wall_s": 2.3855, "rss_mb": 1292.5, "gc_mb": None, "check_s": None, "timeout": False},
-        "default_cmp": {"k_wall_s": 2.5232, "r_wall_s": 2.9563, "k_rss_mb": 2277.1, "r_rss_mb": 2462.4, "k_check_s": 1.872, "r_check_s": 2.370, "k_err": 8180, "r_err": 0},
-        "nocheck_cmp": {"k_wall_s": 0.1839, "r_wall_s": 0.4836, "k_rss_mb": 285.9, "r_rss_mb": 1439.5, "rss_ratio": 0.20},
-        "note": "+11.2% faster 16-thread (1.7136s; 1.01x 10-core w/ -184 MB RSS; Check 1.019s < 1.199s WIN), 0.85x default WIN, 0.38x --noCheck (5x lower RSS), beats tsrs & bun.",
+        "rattle_fast": {"wall_s": 1.6502, "min_wall_s": 1.6502, "rss_mb": 2478.5, "gc_mb": 2410.4, "check_s": 1.551},
+        "c10_cmp": {"k_wall_s": 2.4776, "r_wall_s": 3.7523, "ratio": 0.66, "k_rss_mb": 2226.4, "r_rss_mb": 2469.3},
+        "tsrs_fast": {"rc": 0, "wall_s": 2.2168, "rss_mb": 1956.2, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0},
+        "bun_cmp": {"rc": 0, "wall_s": 2.3838, "rss_mb": 1284.3, "gc_mb": None, "check_s": None, "timeout": False, "errs": 0, "note": "No type errors in 9,928 files (misses 8,210 errors)"},
+        "default_cmp": {"k_wall_s": 2.9860, "r_wall_s": 3.1454, "k_rss_mb": 2234.3, "r_rss_mb": 2453.0},
+        "single_cmp": {"k_wall_s": 12.7138, "r_wall_s": 11.8009, "k_rss_mb": 2498.0, "r_rss_mb": 2206.0},
+        "nocheck_cmp": {"k_wall_s": 0.2977, "r_wall_s": 0.5807, "k_rss_mb": 289.3, "r_rss_mb": 1437.0, "rss_ratio": 0.20},
+        "note": "0.66x 10-core --fast WIN (2.4776s vs 3.7523s under page pressure), 0.95x default WIN, 0.51x --noCheck (0.20x RSS), #1 RSS vs ts-rattle.",
     },
 }
 
@@ -348,8 +364,8 @@ VERIFICATION_METRICS = {
     "oracle_total": 500,
     "oracle_pct": 62.4,
     "oracle_crash": 0,
-    "unit_acceptance_passed": 262,
-    "unit_acceptance_total": 262,
+    "unit_acceptance_passed": 268,
+    "unit_acceptance_total": 268,
     "t3_shared_fast_runs": 10,
     "t3_shared_errors": 0,
     "asan_lsan_hits": 0,
@@ -360,39 +376,39 @@ VERIFICATION_METRICS = {
 
 LSP_METRICS = {
     "edits": 60,
-    "rss_added_mib": 19.03,
+    "rss_added_mib": 19.02,
     "growth_per_edit_mib": 0.3171,
-    "median_edit_ms": 0.64,
+    "median_edit_ms": 0.59,
     "failures": 0,
 }
 
 SPEEDUP_HIGHLIGHTS = [
-    {"project": "vscode (--fast 16-thread)", "prev_s": 1.9289, "curr_s": 1.7136, "delta_pct": -11.2, "factor": "1.13x"},
-    {"project": "t3-web (--fast 16-thread)", "prev_s": 0.8225, "curr_s": 0.7580, "delta_pct": -7.8, "factor": "1.09x"},
-    {"project": "sentry (--fast 16-thread)", "prev_s": 1.0172, "curr_s": 0.9667, "delta_pct": -5.0, "factor": "1.05x"},
-    {"project": "typeorm (--fast 16-thread)", "prev_s": 0.1746, "curr_s": 0.1669, "delta_pct": -4.4, "factor": "1.05x"},
-    {"project": "trpc-server (--fast 10-core)", "prev_s": 0.0674, "curr_s": 0.0645, "delta_pct": -4.3, "factor": "1.04x"},
+    {"project": "emit::write_fields_json (.text B)", "prev_s": 14984, "curr_s": 554, "delta_pct": -96.3, "factor": "27.0x"},
+    {"project": "vscode (--fast 10-core)", "prev_s": 2.7108, "curr_s": 2.4776, "delta_pct": -8.6, "factor": "1.09x"},
+    {"project": "trpc-server (--fast 10-core)", "prev_s": 0.0692, "curr_s": 0.0635, "delta_pct": -8.2, "factor": "1.09x"},
+    {"project": "sentry (--fast 16-thread)", "prev_s": 1.2284, "curr_s": 1.1289, "delta_pct": -8.1, "factor": "1.09x"},
+    {"project": "typeorm (--fast 16-thread)", "prev_s": 0.2316, "curr_s": 0.2172, "delta_pct": -6.2, "factor": "1.07x"},
 ]
 
 OPTIMIZATION_ROADMAP = [
     {
-        "area": "Close t3-server (2.02x-2.04x) & t3-web (1.76x-1.88x) Check phase gap",
-        "evidence": "t3-web jumped +7.8% (0.823s -> 0.758s, beating both tsrs and bun) and get_type_at_flow_node dropped from 5.15% to 3.97%; next targets are instantiate_type_slow (2.74%) and infer_types (2.41%).",
-        "target": "t3-server, t3-web",
+        "area": "Close parallel work-stealing scaling on excalidraw (1.63x) & t3-web (1.81x)",
+        "evidence": "33-cell matrix proves single-threaded parity (excalidraw 1.11x, t3-web 1.09x) vs multi-threaded spread (4.94x / 5.26x scaling vs 9.34x / 9.24x); Checker__get_type_at_flow_node sits at 4.31% on t3-web.",
+        "target": "excalidraw, t3-web, playwright, t3-mobile",
     },
     {
-        "area": "Close excalidraw (1.58x-1.71x) & t3-shared (1.41x-1.46x)",
-        "evidence": "FastSharedPairCache::put_hashed vanished from Top 15 CPU across all 11 repos; remaining gap is FastSharedPairCache::insert_or_get (3.06%-3.60%), merge_symbols_worker (2.36%-3.26%), and resolve_symbol_with_meaning_miss.",
-        "target": "excalidraw, t3-shared",
+        "area": "Close t3-server single-threaded & parallel Check gap (2.01x-2.12x)",
+        "evidence": "merge_symbols_worker completely vanished from Top 15 CPU across all 4 profiled repos; remaining t3-server hotspots are instantiate_type_slow (2.97%), infer_types (2.29%+0.93%), and open_visited_slots (6.3% of memcpy).",
+        "target": "t3-server, t3-shared",
     },
     {
-        "area": "Reduce OS file/dir syscalls & page faults (minflt 12x-78x higher)",
-        "evidence": "libc:syscall (42%-76% process_single_file_job, 8%-35% scan_and_lookup_kind, 38.1% get_accessible_entries_raw_linux on typeorm) and per-worker madvise/allocs remain visible across medium and large repos.",
-        "target": "typeorm (1.11x-1.19x), playwright (1.09x-1.19x), trpc-server, vscode",
+        "area": "Fix typeorm 1/25 10-core error variance (226 vs 228) & OS syscall/Anon RSS",
+        "evidence": "smaps_rollup shows 99.2%-99.6% Anon/PrivDirty RSS and Bun RSS sits 1.21x-1.88x lower (while checking incomplete diagnostics: 0 errors on 9/11 repos); libc:syscall takes 2.25%-7.46%.",
+        "target": "typeorm determinism, Anon RSS stretch vs Bun, syscall reduction",
     },
     {
         "area": "Maintain 0 .text > 28 KB & full-UBSan alignment cleanliness",
-        "evidence": "ProgramEnv::merge_all_files shrunk -70.3% (13,990 B -> 4,159 B), get_type_from_type_reference shrunk -14.9% (14,551 B), 0 .text > 28 KB (6.15 MB stripped), 0 ASan+LSan+alignment-UBSan hits across 5 repos, and 25/25 exact 644 on t3-mobile.",
+        "evidence": "write_fields_json shrunk -96.3% (14,984 B -> 554 B), 0 .text > 28 KB (6.20 MB stripped), 0 ASan+LSan+alignment-UBSan hits across 5 repos, and 25/25 exact 644 on t3-mobile (0 TS2589).",
         "target": "L1i cache density & cross-platform reliability",
     },
 ]
@@ -543,7 +559,7 @@ def load_baseline_competitors(baselines_path: Path | None) -> dict:
                 "timeout": rc < 0,
             }
 
-        # Overlay live 3-way ABBA ts-rattle (--fast), tsrs, and bun measurements from main @ 4d66774
+        # Overlay live 3-way ABBA ts-rattle (--fast), tsrs, and bun measurements from main @ a9751d7
         snap = CURRENT_SNAPSHOT[proj]
         rattle = snap["rattle_fast"]
         proj_out["ts-rattle"] = {
@@ -582,10 +598,12 @@ def build_payload(baselines_path: Path | None) -> dict:
 
     projects = []
     default_spot_checks = []
+    single_spot_checks = []
     nocheck_spot_checks = []
     rss_wins_vs_rattle = 0
     mem_used_wins_vs_rattle = 0
     fast_wins_vs_rattle = 0
+    c10_fast_wins_vs_rattle = 0
     fast_walls: list[float] = []
     fast_rss_vals: list[float] = []
     fast_mem_vals: list[float] = []
@@ -602,6 +620,8 @@ def build_payload(baselines_path: Path | None) -> dict:
             mem_used_wins_vs_rattle += 1
         if k_fast["wall_s"] <= rattle["wall_s"]:
             fast_wins_vs_rattle += 1
+        if snap["c10_cmp"]["ratio"] <= 1.0:
+            c10_fast_wins_vs_rattle += 1
 
         fast_walls.append(k_fast["wall_s"])
         fast_rss_vals.append(k_fast["rss_mb"])
@@ -629,6 +649,15 @@ def build_payload(baselines_path: Path | None) -> dict:
                 "win": dc["k_wall_s"] < dc["r_wall_s"],
             }
             default_spot_checks.append({"name": name, **entry["default_cmp"]})
+        if "single_cmp" in snap:
+            sc = snap["single_cmp"]
+            entry["single_cmp"] = {
+                **sc,
+                "ratio": round(sc["k_wall_s"] / sc["r_wall_s"], 2),
+                "rss_ratio": round(sc["k_rss_mb"] / sc["r_rss_mb"], 2),
+                "win": sc["k_wall_s"] < sc["r_wall_s"],
+            }
+            single_spot_checks.append({"name": name, **entry["single_cmp"]})
         if "nocheck_cmp" in snap:
             nc = snap["nocheck_cmp"]
             rss_ratio = nc.get("rss_ratio")
@@ -645,31 +674,35 @@ def build_payload(baselines_path: Path | None) -> dict:
 
     resolved_upstream = sum(1 for item in V_UPSTREAM if item["resolved"])
     default_wins = sum(1 for item in default_spot_checks if item["win"])
+    single_wins = sum(1 for item in single_spot_checks if item["win"])
     nocheck_wins = sum(1 for item in nocheck_spot_checks if item["win"])
 
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "snapshot_status": "full_24_round_suite" if full_suite else "preliminary_12t_snapshot",
         "snapshot_label": (
             "24-Round Suite"
             if full_suite
-            else "Preliminary Snapshot (Held-Out PGO + ThinLTO, -gc none + jemalloc)"
+            else "Preliminary 33-Cell Snapshot (Held-Out PGO + ThinLTO, -gc none + jemalloc)"
         ),
-        "snapshot": "main @ 4d66774",
+        "snapshot": "main @ a9751d7",
         "snapshot_date": "2026-12-29",
-        "commit": "4d66774",
+        "commit": "a9751d7",
         "v_version": "V 0.5.3 f6e6698",
         "methodology_note": (
-            "Preliminary counterbalanced 3-way ABBA snapshot at main @ 4d66774 (2026-12-29, V 0.5.3 f6e6698; 6.15 MB stripped binary with Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, "
-            "2-stage PGO trained strictly on held-out cases) comparing 16-thread unthrottled and 10-core capped runs alongside live ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host, "
-            "ahead of the 24-Round Suite. ts-rust-pr215, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline runs."
+            "Preliminary 33-cell (11 repos x 3 modes) + 3-way ABBA snapshot at main @ a9751d7 (2026-12-29, V 0.5.3 f6e6698; 6.20 MB stripped binary with Clang ThinLTO + -no-bounds-checking -gc none -ljemalloc, "
+            "2-stage PGO trained strictly on held-out cases) comparing 16-thread unthrottled, 10-core capped, default, --singleThreaded, and --noCheck runs alongside live ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host "
+            "(under 315-746 MiB free swap / page-reclaim pressure on sentry & vscode for all tools), ahead of the 24-Round Suite. ts-rust-pr215, ts-rust 0.8.0, tsc 7.1.2, and tsgo reflect canonical same-host baseline runs."
         ),
         "summary": {
             "fast_wins_vs_rattle": fast_wins_vs_rattle,
+            "c10_fast_wins_vs_rattle": c10_fast_wins_vs_rattle,
             "rss_wins_vs_rattle": rss_wins_vs_rattle,
             "mem_used_wins_vs_rattle": mem_used_wins_vs_rattle,
             "default_wins_spot": default_wins,
             "default_total_spot": len(default_spot_checks),
+            "single_wins_spot": single_wins,
+            "single_total_spot": len(single_spot_checks),
             "nocheck_wins_spot": nocheck_wins,
             "nocheck_total_spot": len(nocheck_spot_checks),
             "total_projects": len(PROJECTS_ORDER),
@@ -684,6 +717,7 @@ def build_payload(baselines_path: Path | None) -> dict:
         "tools": TOOLS_META,
         "projects": projects,
         "default_spot_checks": default_spot_checks,
+        "single_spot_checks": single_spot_checks,
         "nocheck_spot_checks": nocheck_spot_checks,
         "speedup_highlights": SPEEDUP_HIGHLIGHTS,
         "optimization_roadmap": OPTIMIZATION_ROADMAP,
