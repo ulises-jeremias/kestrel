@@ -188,12 +188,23 @@ mut:
 	raw_bases  [8]mem.TypeId
 }
 
+const rel_pure_l1_slots = 4096
+const rel_pure_l1_bucket_mask = u64((rel_pure_l1_slots >> 1) - 1)
+
+struct RelPureL1Slot {
+mut:
+	key0 u64 // (u64(source) << 32) | u64(target)
+	meta u64 // bit 63: valid, bit 62: result (1=true, 0=false), bits 0..2: RelationKind
+}
+
 struct RelWorkerArenas {
 mut:
 	arenas         [4]mem.ScratchArena
 	temp_arenas    [4]mem.ScratchArena
 	large_unions   &LargeUnionLitEntry     = unsafe { nil }
 	base_heritages &InferBaseHeritageEntry = unsafe { nil }
+	pure_l1        &RelPureL1Slot          = unsafe { nil }
+	infer_memo     &WorkerInferMemo        = unsafe { nil }
 }
 
 pub struct RelationCache {
@@ -282,9 +293,101 @@ fn (mut rc RelationCache) free_worker_rel_arenas() {
 			mem.free_noscan(rc.worker_rel_arenas.base_heritages)
 			rc.worker_rel_arenas.base_heritages = unsafe { nil }
 		}
+		if !isnil(rc.worker_rel_arenas.pure_l1) {
+			mem.free_noscan(rc.worker_rel_arenas.pure_l1)
+			rc.worker_rel_arenas.pure_l1 = unsafe { nil }
+		}
+		if !isnil(rc.worker_rel_arenas.infer_memo) {
+			free_worker_infer_memo(rc.worker_rel_arenas.infer_memo)
+			rc.worker_rel_arenas.infer_memo = unsafe { nil }
+		}
 		mem.free_noscan(rc.worker_rel_arenas)
 		rc.worker_rel_arenas = unsafe { nil }
 	}
+}
+
+@[direct_array_access; inline]
+fn (c &Checker) rel_pure_l1_get(source mem.TypeId, target mem.TypeId, kind RelationKind) Ternary {
+	wa := c.relations[0].worker_rel_arenas
+	if isnil(wa) || isnil(wa.pure_l1) {
+		return .unknown
+	}
+	k0 := (u64(u32(source)) << 32) | u64(u32(target))
+	k_kind := u64(kind)
+	h := fast_mix64(k0 ^ (k_kind * u64(0x9e37_79b9_7f4a_7c15)))
+	b := int(h & rel_pure_l1_bucket_mask) << 1
+	unsafe {
+		s0 := &wa.pure_l1[b]
+		if s0.key0 == k0 && (s0.meta >> 63) != 0 && (s0.meta & 7) == k_kind {
+			return if ((s0.meta >> 62) & 1) != 0 { Ternary.true_ } else { Ternary.false_ }
+		}
+		s1 := &wa.pure_l1[b + 1]
+		if s1.key0 == k0 && (s1.meta >> 63) != 0 && (s1.meta & 7) == k_kind {
+			return if ((s1.meta >> 62) & 1) != 0 { Ternary.true_ } else { Ternary.false_ }
+		}
+	}
+	return .unknown
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) rel_pure_l1_set_slow(source mem.TypeId, target mem.TypeId, kind RelationKind, ok bool) {
+	mut wa := c.relations[0].ensure_worker_rel_arenas_ptr()
+	if isnil(wa.pure_l1) {
+		wa.pure_l1 = mem.alloc_noscan_array[RelPureL1Slot](rel_pure_l1_slots)
+	}
+	k0 := (u64(u32(source)) << 32) | u64(u32(target))
+	k_kind := u64(kind)
+	meta := (u64(1) << 63) | (if ok { u64(1) << 62 } else { u64(0) }) | k_kind
+	h := fast_mix64(k0 ^ (k_kind * u64(0x9e37_79b9_7f4a_7c15)))
+	b := int(h & rel_pure_l1_bucket_mask) << 1
+	unsafe {
+		mut s0 := &wa.pure_l1[b]
+		if (s0.meta >> 63) == 0 || (s0.key0 == k0 && (s0.meta & 7) == k_kind) {
+			s0.key0 = k0
+			s0.meta = meta
+			return
+		}
+		mut s1 := &wa.pure_l1[b + 1]
+		if (s1.meta >> 63) == 0 || (s1.key0 == k0 && (s1.meta & 7) == k_kind) {
+			s1.key0 = k0
+			s1.meta = meta
+			return
+		}
+		*s1 = *s0
+		s0.key0 = k0
+		s0.meta = meta
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) rel_pure_l1_set(source mem.TypeId, target mem.TypeId, kind RelationKind, ok bool) {
+	wa := c.relations[0].worker_rel_arenas
+	if !isnil(wa) && !isnil(wa.pure_l1) {
+		k0 := (u64(u32(source)) << 32) | u64(u32(target))
+		k_kind := u64(kind)
+		meta := (u64(1) << 63) | (if ok { u64(1) << 62 } else { u64(0) }) | k_kind
+		h := fast_mix64(k0 ^ (k_kind * u64(0x9e37_79b9_7f4a_7c15)))
+		b := int(h & rel_pure_l1_bucket_mask) << 1
+		unsafe {
+			mut s0 := &wa.pure_l1[b]
+			if (s0.meta >> 63) == 0 || (s0.key0 == k0 && (s0.meta & 7) == k_kind) {
+				s0.key0 = k0
+				s0.meta = meta
+				return
+			}
+			mut s1 := &wa.pure_l1[b + 1]
+			if (s1.meta >> 63) == 0 || (s1.key0 == k0 && (s1.meta & 7) == k_kind) {
+				s1.key0 = k0
+				s1.meta = meta
+				return
+			}
+			*s1 = *s0
+			s0.key0 = k0
+			s0.meta = meta
+		}
+		return
+	}
+	c.rel_pure_l1_set_slow(source, target, kind, ok)
 }
 
 @[noinline]
@@ -1467,8 +1570,9 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	sd := c.store.types.get_unchecked(u32(source))
 	td := c.store.types.get_unchecked(u32(target))
 	is_cacheable := (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
+	can_share := is_cacheable && can_share_relation(0, sd, td)
 	if is_cacheable {
-		cached := if can_share_relation(0, sd, td) {
+		cached := if can_share {
 			c.relations[int(RelationKind.assignable)].get(source, target)
 		} else {
 			c.relations[int(RelationKind.assignable)].get_l1_only(source, target)
@@ -1476,8 +1580,12 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 		if cached == .true_ {
 			return true
 		}
-		if cached == .false_ && error_node == mem.nil_node_id {
-			return false
+		if cached == .false_ {
+			if error_node == mem.nil_node_id {
+				return false
+			}
+			return c.report_relation_error_slow(source, target, .assignable, error_node,
+				code, true)
 		}
 	} else {
 		if (td.flags & tf_any_or_unknown) != 0 || (sd.flags & tf_never) != 0 {
@@ -1503,6 +1611,24 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 			return false
 		}
 	}
+	can_pure_l1 := !is_cacheable && c.resolving_members.count() == 0
+	if can_pure_l1 {
+		pure_cached := c.rel_pure_l1_get(source, target, .assignable)
+		if pure_cached == .true_ {
+			return true
+		}
+		if pure_cached == .false_ {
+			if error_node == mem.nil_node_id {
+				return false
+			}
+			return c.report_relation_error_slow(source, target, .assignable, error_node,
+				code, true)
+		}
+	}
+	can_write_pure := can_pure_l1 && c.rel_scratch_used == 0
+	lim0 := c.rules.limit_seq
+	cyc0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
 	use_direct_slow := is_cacheable && !c.store.has_noinfer_types()
 		&& ((sd.object_flags & of_single_signature_type) == 0
 			|| (td.object_flags & of_single_signature_type) == 0)
@@ -1531,6 +1657,14 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 			c.error_at_node(error_node, 2589)
 		}
 		return false
+	}
+	if can_write_pure && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
+		&& c.def_cycle_seq == dseq0 {
+		if fast_res != .false_ {
+			c.rel_pure_l1_set(source, target, .assignable, true)
+		} else if c.rules.cycle_seq == cyc0 {
+			c.rel_pure_l1_set(source, target, .assignable, false)
+		}
 	}
 	if fast_res != .false_ {
 		return true
@@ -1632,8 +1766,9 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	td := c.store.types.get_unchecked(u32(target))
 	is_cacheable := kind != .identical && (sd.flags & tf_cacheable_rel) != 0
 		&& (td.flags & tf_cacheable_rel) != 0
+	can_share := is_cacheable && can_share_relation(0, sd, td)
 	if is_cacheable {
-		cached := if can_share_relation(0, sd, td) {
+		cached := if can_share {
 			c.relations[int(kind)].get(source, target)
 		} else {
 			c.relations[int(kind)].get_l1_only(source, target)
@@ -1647,14 +1782,30 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			}
 			return true
 		}
-		if cached == .false_ && (!report_errors || error_node == mem.nil_node_id) {
+		if cached == .false_ {
+			if !report_errors || error_node == mem.nil_node_id {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.rel_cache_false_hits++
+						pw.rel_ns += prof_now_ns() - prof_rel_t0
+					}
+				}
+				return false
+			}
 			$if kestrel_prof ? {
 				if mut pw := prof_worker(c.worker_id) {
-					pw.rel_cache_false_hits++
+					pw.rel_error_elabs++
+				}
+			}
+			err_res := c.report_relation_error_slow(source, target, kind, error_node,
+				2322, false)
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
 					pw.rel_ns += prof_now_ns() - prof_rel_t0
 				}
 			}
-			return false
+			_ = prof_rel_t0
+			return err_res
 		}
 	} else if kind != .identical {
 		if (td.flags & tf_any_or_unknown) != 0 || (sd.flags & tf_never) != 0 {
@@ -1700,6 +1851,44 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			return false
 		}
 	}
+	can_pure_l1 := !is_cacheable && c.resolving_members.count() == 0
+	if can_pure_l1 {
+		pure_cached := c.rel_pure_l1_get(source, target, kind)
+		if pure_cached == .true_ {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_cache_true_hits++
+					pw.rel_ns += prof_now_ns() - prof_rel_t0
+				}
+			}
+			return true
+		}
+		if pure_cached == .false_ {
+			if !report_errors || error_node == mem.nil_node_id {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.rel_cache_false_hits++
+						pw.rel_ns += prof_now_ns() - prof_rel_t0
+					}
+				}
+				return false
+			}
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_error_elabs++
+				}
+			}
+			err_res := c.report_relation_error_slow(source, target, kind, error_node,
+				2322, false)
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_ns += prof_now_ns() - prof_rel_t0
+				}
+			}
+			_ = prof_rel_t0
+			return err_res
+		}
+	}
 	$if kestrel_prof ? {
 		if mut pw := prof_worker(c.worker_id) {
 			pw.rel_uncached_misses++
@@ -1714,6 +1903,10 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			}
 		}
 	}
+	can_write_pure := can_pure_l1 && c.rel_scratch_used == 0
+	lim0 := c.rules.limit_seq
+	cyc0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
 	use_direct_slow := is_cacheable && !c.store.has_noinfer_types()
 		&& ((sd.object_flags & of_single_signature_type) == 0
 			|| (td.object_flags & of_single_signature_type) == 0)
@@ -1748,6 +1941,14 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		}
 		_ = prof_rel_t0
 		return false
+	}
+	if can_write_pure && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
+		&& c.def_cycle_seq == dseq0 {
+		if fast_res != .false_ {
+			c.rel_pure_l1_set(source, target, kind, true)
+		} else if c.rules.cycle_seq == cyc0 {
+			c.rel_pure_l1_set(source, target, kind, false)
+		}
 	}
 	if fast_res != .false_ {
 		$if kestrel_prof ? {
