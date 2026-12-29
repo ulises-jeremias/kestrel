@@ -720,6 +720,13 @@ fn (mut s Scanner) skip_long_spaces(start int) int {
 @[direct_array_access; inline]
 fn (mut s Scanner) skip_indent_from(start int) int {
 	mut sp := start
+	if sp + 8 <= s.end && mem.load_u64_le(s.buf, sp) == u64(0x2020_2020_2020_2020) {
+		sp += 8
+		if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
+			return s.skip_long_spaces(sp)
+		}
+		return sp
+	}
 	for _ in 0 .. 8 {
 		if sp < s.end && (s.buf[sp] == ` ` || s.buf[sp] == `\t`) {
 			sp++
@@ -1548,7 +1555,7 @@ fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64
 	atom := a.intern_short_words_with_hash(ptr, len, h, b0, b1)
 	unsafe {
 		mut dst := &s.name_cache.short[idx]
-		if dst.atom != mem.empty_atom_id {
+		if dst.len != 0 {
 			s.name_cache.short[idx ^ 1] = *dst
 		}
 		dst.lo = lo
