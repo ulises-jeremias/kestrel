@@ -99,7 +99,7 @@ fn (mut a SymbolDeclArena) free() {
 	}
 }
 
-pub const use_inline_dlen1 = false
+pub const use_inline_dlen1 = true
 
 pub struct CompactGlobalSymbol {
 pub mut:

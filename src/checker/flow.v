@@ -4,7 +4,7 @@ import ast
 import binder
 import mem
 
-pub const keep_flow_arena_warm = false
+pub const keep_flow_arena_warm = true
 
 pub struct FlowCacheKey {
 	flow_id mem.FlowId
