@@ -1423,7 +1423,7 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	return c.insert_or_get_spill(h, b_idx, key, val)
 }
 
-@[noinline]
+@[inline]
 pub fn (mut c FastSharedPairCache) insert_or_get_hashed(key u64, h u64, val u32) u32 {
 	if _unlikely_(isnil(c.slots) || key == 0) {
 		return val
@@ -1482,7 +1482,7 @@ fn (mut c FastSharedPairCache) put_spill(h u64, b_idx u64, key u64, val u32) {
 	}
 }
 
-@[noinline]
+@[inline]
 pub fn (mut c FastSharedPairCache) put_hashed(key u64, h u64, val u32) {
 	if _unlikely_(isnil(c.slots) || key == 0) {
 		return
@@ -2291,9 +2291,7 @@ fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voi
 
 @[noinline]
 fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool, is_med_lo bool, is_med bool) {
-	n_tr1 := if is_small || is_med_lo {
-		16384
-	} else if is_med {
+	n_tr1 := if is_small || is_med_lo || is_med {
 		65536
 	} else if size_hint <= 850_000 {
 		131072
@@ -2301,7 +2299,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		262144
 	}
 	n_tr2 := if is_small || is_med_lo || is_med {
-		16384
+		65536
 	} else if size_hint <= 1_200_000 {
 		65536
 	} else {
@@ -2339,7 +2337,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	n_fpu := if is_small {
 		8192
 	} else if is_med_lo {
-		32768
+		65536
 	} else if is_med {
 		131072
 	} else if size_hint <= 850_000 {
@@ -2348,17 +2346,13 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		524288
 	}
 	n_fpi := if is_small {
-		8192
-	} else if is_med_lo {
-		16384
-	} else if is_med {
+		32768
+	} else if is_med_lo || is_med {
 		65536
 	} else {
 		131072
 	}
-	n_fsmp := if is_small {
-		16384
-	} else if is_med_lo {
+	n_fsmp := if is_small || is_med_lo {
 		65536
 	} else if is_med {
 		131072
@@ -2370,9 +2364,9 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		524288
 	}
 	n_fmrg := if is_small {
-		4096
-	} else if is_med_lo {
 		16384
+	} else if is_med_lo {
+		32768
 	} else if is_med {
 		65536
 	} else if size_hint <= 850_000 {
@@ -2381,9 +2375,9 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		262144
 	}
 	n_farr := if is_small {
-		8192
-	} else if is_med_lo {
 		32768
+	} else if is_med_lo {
+		65536
 	} else if is_med {
 		131072
 	} else if size_hint <= 850_000 {
@@ -2394,7 +2388,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		524288
 	}
 	n_rsym := if is_small {
-		32768
+		131072
 	} else if is_med_lo {
 		262144
 	} else if is_med {
@@ -2403,9 +2397,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		1048576
 	}
 	n_dts := if size_hint == 0 || size_hint > 32768 {
-		if is_small {
-			32768
-		} else if is_med_lo {
+		if is_small || is_med_lo {
 			131072
 		} else if is_med {
 			262144
@@ -2418,16 +2410,14 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(16)
 	st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(16)
 	st.shared_indexed_access = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
-		16
+		64
 	} else if is_med {
 		64
 	} else {
 		128
 	})
-	st.shared_type_ref_set = mem.new_shared_handle_set(if is_small {
-		64
-	} else if is_med_lo {
-		128
+	st.shared_type_ref_set = mem.new_shared_handle_set(if is_small || is_med_lo {
+		256
 	} else if is_med {
 		512
 	} else {
@@ -2456,7 +2446,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	st.shared_pair_tr_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_tr2) * 16), n_tr2, false)
 	st.shared_members_set = mem.new_shared_handle_set(if is_small {
-		64
+		256
 	} else if is_med_lo {
 		512
 	} else {
@@ -2468,9 +2458,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		mut &cache_off, u64(n_inst) * 16), n_inst, true)
 	st.shared_sig_inst_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_sig_inst) * 16), n_sig_inst, true)
-	st.shared_union_set = mem.new_shared_handle_set(if is_small {
-		64
-	} else if is_med_lo {
+	st.shared_union_set = mem.new_shared_handle_set(if is_small || is_med_lo {
 		256
 	} else if is_med {
 		1024
@@ -2479,10 +2467,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	st.fast_pair_union_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fpu) * 16), n_fpu, true)
-	st.shared_intersection_set = mem.new_shared_handle_set_with_cap(if is_small {
-		16
-	} else if is_med_lo {
-		64
+	st.shared_intersection_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
+		128
 	} else if is_med {
 		256
 	} else {
@@ -2490,21 +2476,15 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	st.fast_pair_isect_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fpi) * 16), n_fpi, false)
-	st.shared_tuple_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
-		16
-	} else {
-		64
-	})
+	st.shared_tuple_set = mem.new_shared_handle_set_with_cap(64)
 	st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(16)
 	st.fast_simple_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fsmp) * 16), n_fsmp, true)
 	st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(16)
 	st.fast_merged_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fmrg) * 16), n_fmrg, true)
-	st.shared_array_mapper = mem.new_shared_handle_set_with_cap(if is_small {
-		16
-	} else if is_med_lo {
-		64
+	st.shared_array_mapper = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
+		128
 	} else if is_med {
 		256
 	} else {
@@ -2512,29 +2492,19 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	st.fast_array_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_farr) * 16), n_farr, false)
-	st.shared_alias_inst_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
-		16
-	} else if is_med {
+	st.shared_alias_inst_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo || is_med {
 		128
 	} else {
 		512
 	})
-	st.shared_mapped_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
-		16
-	} else if is_med {
-		64
-	} else {
+	st.shared_mapped_set = mem.new_shared_handle_set_with_cap(128)
+	st.shared_evaluated_mapped = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo || is_med {
 		128
-	})
-	st.shared_evaluated_mapped = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
-		16
-	} else if is_med {
-		64
 	} else {
 		256
 	})
 	st.shared_this_types = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
-		16
+		64
 	} else {
 		32
 	})
