@@ -578,7 +578,12 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 	}
 	mut skip_local := false
 	mut ring := unsafe { &UnionCallRing(nil) }
-	if !skip_local {
+	if !isnil(c.bf.atom_bloom_ptr) {
+		if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+			&& !c.bf.may_contain_atom(atom) {
+			skip_local = true
+		}
+	} else {
 		ring = unsafe { c.worker_ring() }
 		if !isnil(ring) {
 			if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
@@ -597,34 +602,36 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 			}
 		}
 	}
-	local_sym := if skip_local {
-		mem.nil_symbol_id
-	} else {
-		c.cur_nr.resolve_atom(location, atom, meaning)
-	}
-	if local_sym != mem.nil_symbol_id {
-		gid := c.current_global_id(local_sym)
-		if gid != nil_global_symbol_id {
-			if (c.env.symbol_flags(gid) & binder.sym_alias) != 0
-				&& (meaning & ~binder.sym_alias) != 0 {
-				target := c.resolve_alias(gid)
-				if target != nil_global_symbol_id && target != gid
-					&& (c.env.symbol_flags(target) & binder.sym_alias) == 0
-					&& (c.env.symbol_flags(target) & (meaning & ~binder.sym_alias)) == 0 {
-					// Value-only / non-type alias does not shadow outer/global type meaning.
+	if !skip_local {
+		local_sym := c.cur_nr.resolve_atom(location, atom, meaning)
+		if local_sym != mem.nil_symbol_id {
+			gid := c.current_global_id(local_sym)
+			if gid != nil_global_symbol_id {
+				if (c.env.symbol_flags(gid) & binder.sym_alias) != 0
+					&& (meaning & ~binder.sym_alias) != 0 {
+					target := c.resolve_alias(gid)
+					if target != nil_global_symbol_id && target != gid
+						&& (c.env.symbol_flags(target) & binder.sym_alias) == 0
+						&& (c.env.symbol_flags(target) & (meaning & ~binder.sym_alias)) == 0 {
+						// Value-only / non-type alias does not shadow outer/global type meaning.
+					} else {
+						return gid
+					}
 				} else {
 					return gid
 				}
-			} else {
-				return gid
 			}
 		}
 	}
-	if location != mem.nil_node_id && c.bf.symbols.items.len > 1
-		&& c.bf_has_mod_decls_cached(ring) {
-		mod_res := c.resolve_in_enclosing_modules(location, atom, meaning)
-		if mod_res != nil_global_symbol_id {
-			return mod_res
+	if location != mem.nil_node_id && c.bf.symbols.items.len > 1 {
+		if isnil(ring) {
+			ring = unsafe { c.worker_ring() }
+		}
+		if c.bf_has_mod_decls_cached(ring) {
+			mod_res := c.resolve_in_enclosing_modules(location, atom, meaning)
+			if mod_res != nil_global_symbol_id {
+				return mod_res
+			}
 		}
 	}
 	ggid := c.env.lookup_global_atom(atom)
@@ -1086,9 +1093,10 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 		return false
 	}
 	if dsf.is_declaration_file {
-		return false
+		return !in_rm && dsf.node_count >= 512
+			&& (sym_c.flags & (binder.sym_class | binder.sym_variable | binder.sym_function)) != 0
 	}
-	if dsf.node_count < 96 {
+	if dsf.node_count < 48 {
 		return false
 	}
 	if in_rm && (sym_c.flags & binder.sym_class) == 0 && dsf.node_count < 2500 {
@@ -1277,8 +1285,13 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	prev_inst_cnt := c.current_inst_count
 	prev_inst_depth := c.instantiation_depth
 	prev_resets := c.inst_budget_resets
+	sym_b := c.env.get_symbol_compact(sym_id)
+	is_exported_val := sym_b.first_export != 0
+		|| (sym_b.flags & binder.sym_export_value) != 0
+		|| c.file_idx != c.checking_file_idx
 	did_reset_budget := (c.instantiation_depth > 0 || c.current_inst_count > 50000)
-		&& c.inst_budget_resets < 16 && (c.local_inst_count - c.top_inst_start) < 800000
+		&& c.inst_budget_resets < 64
+		&& (is_exported_val || (c.local_inst_count - c.top_inst_start) < 800000)
 	if did_reset_budget {
 		c.inst_budget_resets++
 		c.current_inst_count = 0
@@ -1304,8 +1317,7 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	in_rm_end := c.resolving_members.count() > 0
 		&& (c.in_progress_props.len > 0 || c.resolving_tr_props_len > 0
 			|| c.active_class_ctors.count() > 0)
-	mut can_publish_in_rm := (!in_rm_unsafe && !in_rm_end)
-		|| (c.env.symbol_flags(sym_id) & binder.sym_class) != 0
+	mut can_publish_in_rm := !in_rm_unsafe && !in_rm_end
 	if !can_publish_in_rm && !c.resolving_members.contains(u64(ty)) {
 		if c.in_progress_props.len == 0
 			|| (ty !in c.in_progress_props && c.store.get(ty).symbol != sym_id) {
@@ -1769,8 +1781,10 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 		prev_inst_cnt := c.current_inst_count
 		prev_inst_depth := c.instantiation_depth
 		prev_resets := c.inst_budget_resets
+		is_exp_alias := sym.first_export != 0 || c.file_idx != c.checking_file_idx
 		did_reset_budget := (c.instantiation_depth > 0 || c.current_inst_count > 50000)
-			&& c.inst_budget_resets < 16 && (c.local_inst_count - c.top_inst_start) < 800000
+			&& c.inst_budget_resets < 64
+			&& (is_exp_alias || (c.local_inst_count - c.top_inst_start) < 800000)
 		if did_reset_budget {
 			c.inst_budget_resets++
 			c.current_inst_count = 0
@@ -4529,14 +4543,16 @@ fn (mut c Checker) get_this_type_if_present(decl_ty mem.TypeId) ?mem.TypeId {
 	if t := c.this_types.get(u64(decl_ty)) {
 		return t
 	}
-	if !c.store.shared || !c.store.has_this_type(decl_ty) {
+	if !c.store.shared {
 		return none
 	}
-	if !isnil(c.store.shared_this_types) {
-		if existing := c.store.shared_this_types.get(u64(decl_ty)) {
-			res := mem.TypeId(existing)
-			c.this_types.set(u64(decl_ty), res)
-			return res
+	if c.store.has_this_type(decl_ty) {
+		if !isnil(c.store.shared_this_types) {
+			if existing := c.store.shared_this_types.get(u64(decl_ty)) {
+				res := mem.TypeId(existing)
+				c.this_types.set(u64(decl_ty), res)
+				return res
+			}
 		}
 	}
 	sym := c.store.get(decl_ty).symbol

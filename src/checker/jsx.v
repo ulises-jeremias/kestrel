@@ -1370,6 +1370,9 @@ fn (mut c Checker) check_jsx_children(children_list mem.NodeListId, ctx_children
 	mut s_ch := [8]mem.TypeId{}
 	mut s_n := 0
 	mut h_ch := if clen > 8 { []mem.TypeId{cap: clen} } else { []mem.TypeId{} }
+	can_defer_jsx := clen >= 6 && c.deferred_check_active && c.flow_depth == 0
+		&& !c.is_part_worker && !c.suppress_errors && c.file_idx == c.checking_file_idx
+	defer_jsx_elem := if can_defer_jsx { c.get_jsx_element_type() } else { mem.nil_type_id }
 	for ci in 0 .. clen {
 		ch := c.sf.tree.list_at(children_list, ci)
 		ck := c.sf.kind(ch)
@@ -1386,7 +1389,30 @@ fn (mut c Checker) check_jsx_children(children_list mem.NodeListId, ctx_children
 				}
 			}
 			.jsx_element, .jsx_self_closing_element, .jsx_fragment {
-				cty = c.check_expression(ch)
+				if defer_jsx_elem != mem.nil_type_id
+					&& (c.sf.end(ch) - c.sf.pos(ch)) >= 512 {
+					is_intrinsic_or_frag := if ck == .jsx_fragment {
+						true
+					} else if ck == .jsx_self_closing_element {
+						c.is_intrinsic_jsx_name(c.sf.tree.get_node_field_row(ch, &ast.slot_tag_name))
+					} else {
+						op := c.sf.tree.get_node_field_row(ch, &ast.slot_opening_element)
+						op != mem.nil_node_id
+							&& c.is_intrinsic_jsx_name(c.sf.tree.get_node_field_row(op,
+								&ast.slot_tag_name))
+					}
+					if is_intrinsic_or_frag {
+						c.deferred_check_items << DeferredCheckItem{
+							node: ch
+							kind: 1
+						}
+						cty = defer_jsx_elem
+					} else {
+						cty = c.check_expression(ch)
+					}
+				} else {
+					cty = c.check_expression(ch)
+				}
 			}
 			else {}
 		}
