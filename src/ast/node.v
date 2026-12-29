@@ -54,6 +54,11 @@ fn ast_alloc_noscan_raw(bytes uint) voidptr {
 	return ptr
 }
 
+@[noinline]
+fn ast_default_atom_table() &mem.AtomTable {
+	return mem.new_atom_table()
+}
+
 pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists int, initial_list_nodes int, initial_texts int, atoms &mem.AtomTable) {
 	// Parser passes est_words = len/2, est_lists = len/96 for .d.ts (ratio ~48)
 	// vs est_words = len, est_lists = len/40 for .ts/.tsx (ratio ~40).
@@ -119,7 +124,11 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 	}
 	words_cap := if cap_words < 64 { 64 } else { cap_words }
 	words_ptr := unsafe { &u32(ast_alloc_noscan_raw(uint(words_cap + 8) * 4)) }
-	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
+	eff_atoms := if _likely_(!isnil(atoms)) {
+		unsafe { atoms }
+	} else {
+		ast_default_atom_table()
+	}
 	unsafe {
 		qw := &u64(words_ptr)
 		qw[0] = 0
@@ -148,8 +157,14 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		an.cap = cap_nodes
 		an.element_size = int(sizeof(mem.NodeId))
 		an.flags = .nofree | .noscan_data
+		mut at := &array(&t.texts)
+		at.data = nil
+		at.offset = 0
+		at.len = 0
+		at.cap = 0
+		at.element_size = int(sizeof(string))
+		at.flags = ArrayFlags(0)
 	}
-	t.texts = []string{}
 	t.atoms = eff_atoms
 	t.next_id = 1
 	t.frozen = false

@@ -288,6 +288,22 @@ fn append_path_segment(dir string, seg string) string {
 	return dir + '/' + seg
 }
 
+@[inline]
+fn res_heap_clone(s string) string {
+	if s.len == 0 {
+		return ''
+	}
+	unsafe {
+		buf := malloc_noscan(s.len + 1)
+		if isnil(buf) {
+			return s
+		}
+		vmemcpy(buf, s.str, s.len)
+		buf[s.len] = 0
+		return tos(buf, s.len)
+	}
+}
+
 @[direct_array_access; inline]
 fn stack_join_segment_ptr(buf &u8, buf_cap int, dir string, seg string) (string, bool) {
 	if dir.len == 0 {
@@ -1448,7 +1464,7 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 				miss := DirListingEntry{
 					state: 1
 				}
-				owned_miss := parent.clone()
+				owned_miss := res_heap_clone(parent)
 				mut inserted := false
 				r.dir_listing_shards[psi].mu.lock()
 				if owned_miss !in r.dir_listing_shards[psi].items {
@@ -1469,7 +1485,7 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 	}
 
 	// Ensure NUL-terminated string before calling VFS (which passes char* to libc stat/opendir).
-	owned_parent := parent.clone()
+	owned_parent := res_heap_clone(parent)
 	entries := r.vfs.get_accessible_entries(owned_parent)
 	exists := entries.files.len > 0 || entries.directories.len > 0 || entries.symlinks.len > 0
 		|| r.vfs.directory_exists(owned_parent)
@@ -1535,7 +1551,7 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 	}
 	r.fs_shards[si].mu.runlock()
 	owned_path := if path.is_lit != 0 && path.len > 0 && unsafe { path.str[path.len] != 0 } {
-		path.clone()
+		res_heap_clone(path)
 	} else {
 		path
 	}
@@ -1551,7 +1567,7 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
 	entry.dir_state = if v { u8(2) } else { u8(1) }
 	if path !in r.fs_shards[si].items {
-		r.fs_shards[si].items[path.clone()] = entry
+		r.fs_shards[si].items[res_heap_clone(path)] = entry
 	} else {
 		r.fs_shards[si].items[path] = entry
 	}
@@ -1582,7 +1598,7 @@ fn (mut r ModuleResolver) cached_file_exists(path string) bool {
 	}
 	r.fs_shards[si].mu.runlock()
 	owned_path := if path.is_lit != 0 && path.len > 0 && unsafe { path.str[path.len] != 0 } {
-		path.clone()
+		res_heap_clone(path)
 	} else {
 		path
 	}
@@ -1598,7 +1614,7 @@ fn (mut r ModuleResolver) cached_file_exists(path string) bool {
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
 	entry.file_state = if v { u8(2) } else { u8(1) }
 	if path !in r.fs_shards[si].items {
-		r.fs_shards[si].items[path.clone()] = entry
+		r.fs_shards[si].items[res_heap_clone(path)] = entry
 	} else {
 		r.fs_shards[si].items[path] = entry
 	}
@@ -1618,17 +1634,22 @@ fn (mut r ModuleResolver) cached_realpath(path string) string {
 	}
 	r.fs_shards[si].mu.runlock()
 	raw_real := r.vfs.realpath(path)
-	v := if res_is_clean_abs_posix(raw_real) {
+	norm_real := if res_is_clean_abs_posix(raw_real) {
 		raw_real
 	} else {
 		fs.normalize_path(raw_real)
+	}
+	v := if norm_real.str == path.str || norm_real.is_lit != 0 {
+		res_heap_clone(norm_real)
+	} else {
+		norm_real
 	}
 	r.fs_shards[si].mu.lock()
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
 	entry.realpath_set = true
 	entry.realpath = v
 	if path !in r.fs_shards[si].items {
-		r.fs_shards[si].items[path.clone()] = entry
+		r.fs_shards[si].items[res_heap_clone(path)] = entry
 	} else {
 		r.fs_shards[si].items[path] = entry
 	}
@@ -2499,11 +2520,33 @@ fn get_automatic_type_directive_names_cached(options &CompilerOptions, host fs.V
 						continue
 					}
 				}
+				mut real_pkg_dir := ''
+				if can_dir_cache && !isnil(pcache) && pkg_dir.len > 1 && res_is_clean_abs_posix(pkg_dir) {
+					raw_rdir := mut_host.realpath(pkg_dir)
+					if raw_rdir != '' && raw_rdir != pkg_dir && res_is_clean_abs_posix(raw_rdir) {
+						real_pkg_dir = raw_rdir
+						if existing_real := pcache.get_by_dir(real_pkg_dir) {
+							heap_pkg_dir := res_heap_clone(pkg_dir)
+							aliased := existing_real.with_package_directory(heap_pkg_dir)
+							pcache.set_by_dir(heap_pkg_dir, aliased)
+							if pkg_c := existing_real.contents {
+								is_not_needed = pkg_c.fields.typings.is_null
+							}
+							if !is_not_needed {
+								base := fs.get_base_file_name(norm)
+								if !base.starts_with('.') {
+									wildcard_matches << base
+								}
+							}
+							continue
+						}
+					}
+				}
 				if contents := host.read_file(pkg_json_path) {
 					fields, parseable := parse_package_json_selective(contents)
 					is_not_needed = fields.typings.is_null
 					if !isnil(pcache) {
-						heap_pkg_dir := pkg_dir.clone()
+						heap_pkg_dir := res_heap_clone(pkg_dir)
 						entry := &InfoCacheEntry{
 							package_directory: heap_pkg_dir
 							directory_exists:  true
@@ -2514,7 +2557,11 @@ fn get_automatic_type_directive_names_cached(options &CompilerOptions, host fs.V
 							}
 						}
 						if can_dir_cache && pkg_dir.len > 1 && res_is_clean_abs_posix(pkg_dir) {
-							pcache.set_by_dir(heap_pkg_dir, entry)
+							stored := pcache.set_by_dir(heap_pkg_dir, entry)
+							if real_pkg_dir != '' {
+								heap_rdir := res_heap_clone(real_pkg_dir)
+								pcache.set_by_dir(heap_rdir, stored.with_package_directory(heap_rdir))
+							}
 						} else {
 							stored := pcache.set(pkg_json_path, entry)
 							if can_dir_cache {
@@ -2523,7 +2570,7 @@ fn get_automatic_type_directive_names_cached(options &CompilerOptions, host fs.V
 						}
 					}
 				} else if !isnil(pcache) {
-					heap_pkg_dir := pkg_dir.clone()
+					heap_pkg_dir := res_heap_clone(pkg_dir)
 					miss := &InfoCacheEntry{
 						package_directory: heap_pkg_dir
 						directory_exists:  true
@@ -3134,7 +3181,7 @@ fn (mut s ResolutionState) get_package_scope_for_path(directory string) ?&InfoCa
 		has_res := if _ := res { true } else { false }
 		res_entries_push(mut s.resolver.pkg_scope_shards[si].entries, PkgScopeCacheItem{
 			hash:  h
-			dir:   directory.clone()
+			dir:   res_heap_clone(directory)
 			info:  res
 			next:  i32(head_plus1 - 1)
 			found: has_res
@@ -3405,7 +3452,7 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 				is_imports) {
 				mut il := input_link
 				if used_stack && il.path.str == final_path.str {
-					il.path = il.path.clone()
+					il.path = res_heap_clone(il.path)
 				}
 				if !il.is_explicit_null_block {
 					il.package_id = s.get_package_id(il.path, scope)
@@ -3415,7 +3462,7 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 			if res := s.load_file_name_from_package_json_field(exts, final_path, tstr) {
 				mut r := res
 				if used_stack && r.path.str == final_path.str {
-					r.path = r.path.clone()
+					r.path = res_heap_clone(r.path)
 				}
 				r.package_id = s.get_package_id(r.path, scope)
 				return r
@@ -3613,7 +3660,7 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]N
 		}
 		if nm_exists {
 			nm_folder := if ok_nm {
-				nm_probe.clone()
+				res_heap_clone(nm_probe)
 			} else {
 				append_path_segment(containing_dir, 'node_modules')
 			}
@@ -3702,7 +3749,7 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]N
 	new_idx := r.nm_chain_shards[si].entries.len
 	res_entries_push(mut r.nm_chain_shards[si].entries, NmChainCacheItem{
 		hash:       h
-		dir:        containing_dir.clone()
+		dir:        res_heap_clone(containing_dir)
 		chain:      chain
 		chain_sig:  csig
 		top_nm:     top_nm
@@ -3824,7 +3871,7 @@ fn rpi_dir_or_clone(pi &InfoCacheEntry, fallback string) string {
 	if pi.package_directory != '' {
 		return pi.package_directory
 	}
-	return fallback.clone()
+	return res_heap_clone(fallback)
 }
 
 fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts int, module_name string, nm_dir string) ?InternalResolved {
@@ -3879,7 +3926,7 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 							if pi := pkg_info {
 								mut res := rf
 								if res.path.str == cand_probe.str {
-									res.path = res.path.clone()
+									res.path = res_heap_clone(res.path)
 								}
 								res.package_id = s.get_package_id(res.path, pi)
 								return res
@@ -3891,7 +3938,7 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 								cand_probe, pkg_info, true) {
 								mut res := rd
 								if res.path.str == cand_probe.str {
-									res.path = res.path.clone()
+									res.path = res_heap_clone(res.path)
 								}
 								if pi := pkg_info {
 									res.package_id = s.get_package_id(res.path, pi)
@@ -3936,7 +3983,7 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 						cand_dir_missing) {
 						mut out := res
 						if out.path.str == cand_probe.str {
-							out.path = out.path.clone()
+							out.path = res_heap_clone(out.path)
 						}
 						return out
 					}
@@ -4143,7 +4190,7 @@ fn (mut s ResolutionState) load_nm_loader_checked(exts int, cand string, pkg_inf
 						if res := idx_res {
 							mut res2 := res
 							if ok_idx && res2.path.str == idx_cand.str {
-								res2.path = res2.path.clone()
+								res2.path = res_heap_clone(res2.path)
 							}
 							res2.package_id = s.get_package_id(res2.path, pi)
 							return res2
@@ -4772,7 +4819,32 @@ struct PkgJsonLookup {
 	dir_missing bool
 }
 
+@[direct_array_access; inline]
+fn is_node_modules_pkg_root(pkg_dir string) bool {
+	idx := pkg_dir.last_index('/node_modules/') or { return false }
+	tail_start := idx + 14
+	if tail_start >= pkg_dir.len {
+		return false
+	}
+	tail := pkg_dir[tail_start..]
+	if tail == '.pnpm' || tail == '@types' || tail == '.bin' || tail == 'node_modules' {
+		return false
+	}
+	slash := tail.index_u8(`/`)
+	if slash < 0 {
+		return true
+	}
+	if tail[0] != `@` || slash == 0 || slash + 1 >= tail.len {
+		return false
+	}
+	return tail[slash + 1..].index_u8(`/`) < 0
+}
+
 fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, check_dir_exists bool) PkgJsonLookup {
+	return s.get_package_json_info_with_dir_state_ex(pkg_dir, check_dir_exists, true)
+}
+
+fn (mut s ResolutionState) get_package_json_info_with_dir_state_ex(pkg_dir string, check_dir_exists bool, allow_realpath_dedup bool) PkgJsonLookup {
 	can_dir_cache := s.resolver.use_case_sensitive_file_names
 	is_clean_dir := can_dir_cache && pkg_dir.len > 1 && pkg_dir[pkg_dir.len - 1] != `/`
 		&& res_is_clean_abs_posix(pkg_dir)
@@ -4789,7 +4861,7 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 				out_entry := if existing.package_directory == pkg_dir {
 					existing
 				} else {
-					existing.with_package_directory(pkg_dir.clone())
+					existing.with_package_directory(res_heap_clone(pkg_dir))
 				}
 				return PkgJsonLookup{
 					entry: out_entry
@@ -4838,7 +4910,7 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 		}
 		if existing := s.resolver.package_json_cache.get(lookup_pj) {
 			if can_dir_cache {
-				s.resolver.package_json_cache.set_by_dir(pkg_dir.clone(), existing)
+				s.resolver.package_json_cache.set_by_dir(res_heap_clone(pkg_dir), existing)
 			}
 			if existing.exists() {
 				if _unlikely_(s.trace_enabled) {
@@ -4847,7 +4919,7 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 				out_entry := if existing.package_directory == pkg_dir {
 					existing
 				} else {
-					existing.with_package_directory(pkg_dir.clone())
+					existing.with_package_directory(res_heap_clone(pkg_dir))
 				}
 				return PkgJsonLookup{
 					entry: out_entry
@@ -4867,6 +4939,49 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state(pkg_dir string, 
 			}
 			return PkgJsonLookup{
 				dir_missing: !dir_ok
+			}
+		}
+	}
+	if allow_realpath_dedup && check_dir_exists && !s.trace_enabled && is_clean_dir
+		&& is_node_modules_pkg_root(pkg_dir) {
+		if !check_dir_exists || s.cached_dir_exists(pkg_dir) {
+			real_pkg_dir := s.resolver.cached_realpath(pkg_dir)
+			if real_pkg_dir != '' && real_pkg_dir != pkg_dir
+				&& res_is_clean_abs_posix(real_pkg_dir) {
+				real_res := s.get_package_json_info_with_dir_state_ex(real_pkg_dir,
+					check_dir_exists, false)
+				heap_pkg_dir := res_heap_clone(pkg_dir)
+				if !isnil(real_res.entry) {
+					aliased := real_res.entry.with_package_directory(heap_pkg_dir)
+					stored := s.resolver.package_json_cache.set_by_dir(heap_pkg_dir, aliased)
+					return PkgJsonLookup{
+						entry: stored.with_package_directory(heap_pkg_dir)
+					}
+				}
+				miss := &InfoCacheEntry{
+					package_directory: heap_pkg_dir
+					directory_exists:  !real_res.dir_missing && check_dir_exists
+					dir_state:         if check_dir_exists {
+						if real_res.dir_missing { u8(1) } else { u8(2) }
+					} else {
+						u8(0)
+					}
+				}
+				s.resolver.package_json_cache.set_by_dir(heap_pkg_dir, miss)
+				return PkgJsonLookup{
+					dir_missing: real_res.dir_missing
+				}
+			}
+		} else {
+			heap_pkg_dir := res_heap_clone(pkg_dir)
+			miss := &InfoCacheEntry{
+				package_directory: heap_pkg_dir
+				directory_exists:  false
+				dir_state:         1
+			}
+			s.resolver.package_json_cache.set_by_dir(heap_pkg_dir, miss)
+			return PkgJsonLookup{
+				dir_missing: true
 			}
 		}
 	}
@@ -4893,7 +5008,7 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 				out_entry := if existing.package_directory == pkg_dir {
 					existing
 				} else {
-					existing.with_package_directory(pkg_dir.clone())
+					existing.with_package_directory(res_heap_clone(pkg_dir))
 				}
 				return PkgJsonLookup{
 					entry: out_entry
@@ -4936,7 +5051,7 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 		}
 		if existing := s.resolver.package_json_cache.get(lookup_pj) {
 			if can_dir_cache {
-				s.resolver.package_json_cache.set_by_dir(pkg_dir.clone(), existing)
+				s.resolver.package_json_cache.set_by_dir(res_heap_clone(pkg_dir), existing)
 			}
 			if existing.exists() {
 				if _unlikely_(s.trace_enabled) {
@@ -4945,7 +5060,7 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 				out_entry := if existing.package_directory == pkg_dir {
 					existing
 				} else {
-					existing.with_package_directory(pkg_dir.clone())
+					existing.with_package_directory(res_heap_clone(pkg_dir))
 				}
 				return PkgJsonLookup{
 					entry: out_entry
@@ -5001,7 +5116,7 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 			unsafe {
 				contents.free()
 			}
-			heap_pkg_dir := pkg_dir.clone()
+			heap_pkg_dir := res_heap_clone(pkg_dir)
 			entry := &InfoCacheEntry{
 				package_directory: heap_pkg_dir
 				directory_exists:  true
@@ -5040,7 +5155,7 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 	} else {
 		u8(0)
 	}
-	heap_pkg_dir := pkg_dir.clone()
+	heap_pkg_dir := res_heap_clone(pkg_dir)
 	miss := &InfoCacheEntry{
 		package_directory: heap_pkg_dir
 		directory_exists:  if check_dir_exists || s.trace_enabled { dir_exists } else { false }

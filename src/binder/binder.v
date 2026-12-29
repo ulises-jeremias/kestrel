@@ -2098,7 +2098,12 @@ fn (mut b Binder) bind_non_token_slow(node mem.NodeId, k ast.SyntaxKind, fl ast.
 	mut this_node_or_sub_has_err := (fl & ast.nf_this_node_has_error) != 0
 	saved_err := b.seen_parse_error
 	b.seen_parse_error = false
-	cflags := get_container_flags_with_kind(b.sf, node, k)
+	kidx := int(k)
+	cflags := if kidx >= 0 && kidx < ast.syntax_kind_count && container_flags_by_kind[kidx] != 0 {
+		get_container_flags_with_kind(b.sf, node, k)
+	} else {
+		container_none
+	}
 	if cflags == container_none {
 		b.bind_children_with_kind_cls(node, k, cls)
 	} else {
@@ -3845,6 +3850,69 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		v2 := unsafe { words[base + 2] }
 		if v2 != 0 {
 			b.bind_child_with_words(mem.NodeId(v2), words)
+		}
+		return
+	}
+	if walk == 0x111 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_child_with_words(mem.NodeId(v0), words)
+		}
+		v1 := unsafe { words[base + 1] }
+		if v1 != 0 {
+			b.bind_child_with_words(mem.NodeId(v1), words)
+		}
+		v2 := unsafe { words[base + 2] }
+		if v2 != 0 {
+			b.bind_child_with_words(mem.NodeId(v2), words)
+		}
+		return
+	}
+	if walk == 0x19 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_modifier_list(mem.NodeListId(v0))
+		}
+		v1 := unsafe { words[base + 1] }
+		if v1 != 0 {
+			b.bind_child_with_words(mem.NodeId(v1), words)
+		}
+		return
+	}
+	if walk == 0x119 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_modifier_list(mem.NodeListId(v0))
+		}
+		v1 := unsafe { words[base + 1] }
+		if v1 != 0 {
+			b.bind_child_with_words(mem.NodeId(v1), words)
+		}
+		v2 := unsafe { words[base + 2] }
+		if v2 != 0 {
+			b.bind_child_with_words(mem.NodeId(v2), words)
+		}
+		return
+	}
+	if walk == 0x88a1 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_child_with_words(mem.NodeId(v0), words)
+		}
+		tok := unsafe { mem.NodeId(words[base + 1]) }
+		if tok != 0 {
+			tfl := unsafe { words[int(tok) + 1] }
+			if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
+				b.bind_token_with_flags(tok, tfl)
+			}
+		}
+		v2 := unsafe { words[base + 2] }
+		if v2 != 0 {
+			b.bind_node_list(mem.NodeListId(v2))
+		}
+		v3 := unsafe { words[base + 3] }
+		if v3 != 0 {
+			b.bind_node_list(mem.NodeListId(v3))
 		}
 		return
 	}

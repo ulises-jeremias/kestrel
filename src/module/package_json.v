@@ -1062,6 +1062,22 @@ pub fn (mut c PackageJsonCache) get(package_json_path string) ?&InfoCacheEntry {
 	return none
 }
 
+@[inline]
+fn pkg_heap_clone(s string) string {
+	if s.len == 0 {
+		return ''
+	}
+	unsafe {
+		buf := malloc_noscan(s.len + 1)
+		if isnil(buf) {
+			return s
+		}
+		vmemcpy(buf, s.str, s.len)
+		buf[s.len] = 0
+		return tos(buf, s.len)
+	}
+}
+
 pub fn (mut c PackageJsonCache) set(package_json_path string, info &InfoCacheEntry) &InfoCacheEntry {
 	stdatomic.store_u64(&c.has_path_entries, 1)
 	key := c.normalize_key(package_json_path)
@@ -1071,7 +1087,7 @@ pub fn (mut c PackageJsonCache) set(package_json_path string, info &InfoCacheEnt
 		c.shards[si].mu.unlock()
 		return existing
 	}
-	c.shards[si].cache[key.clone()] = info
+	c.shards[si].cache[pkg_heap_clone(key)] = info
 	c.shards[si].mu.unlock()
 	return info
 }

@@ -3108,6 +3108,22 @@ fn readlink_target_linux(path string) ?string {
 	return none
 }
 
+@[inline]
+fn vfs_heap_clone(s string) string {
+	if s.len == 0 {
+		return ''
+	}
+	unsafe {
+		buf := malloc_noscan(s.len + 1)
+		if isnil(buf) {
+			return s
+		}
+		vmemcpy(buf, s.str, s.len)
+		buf[s.len] = 0
+		return tos(buf, s.len)
+	}
+}
+
 @[noinline]
 fn (c &ShardedDirCache) resolve_realpath_symlink_linux(path string, key_owned string, si int, psi int, parent_len int, full_h u64, orig_kind u8, depth int) ?string {
 	$if linux && !freestanding && !syscalls {
@@ -3136,7 +3152,7 @@ fn (c &ShardedDirCache) resolve_realpath_symlink_linux(path string, key_owned st
 				}
 				self.shards[p_si].mu.runlock()
 				if real_parent == '' {
-					parent_owned := path[..parent_len].clone()
+					parent_owned := vfs_heap_clone(path[..parent_len])
 					real_parent = self.resolve_realpath_fast_linux(parent_owned, depth + 1) or {
 						return none
 					}
@@ -3177,11 +3193,13 @@ fn (c &ShardedDirCache) resolve_realpath_symlink_linux(path string, key_owned st
 				}
 			}
 		}
+		ex_key := vfs_heap_clone(key_owned)
+		ex_res := if res.str == key_owned.str { ex_key } else { vfs_heap_clone(res) }
 		self.shards[si].mu.lock()
 		mut ex := self.shards[si].ensure_extra()
-		ex.realpath_[key_owned] = res
+		ex.realpath_[ex_key] = ex_res
 		self.shards[si].mu.unlock()
-		return res
+		return ex_res
 	}
 	_ = path
 	_ = key_owned
@@ -3315,7 +3333,11 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 			return none
 		}
 
-		key_owned := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
+		key_owned := if path.is_lit != 0 || unsafe { path.str[path.len] != 0 } {
+			vfs_heap_clone(path)
+		} else {
+			path
+		}
 
 		if kind == vfs_kind_file || kind == vfs_kind_dir {
 			mut real_parent := ''
@@ -3338,7 +3360,7 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 				}
 				self.shards[p_si].mu.runlock()
 				if real_parent == '' {
-					parent_owned := path[..parent_len].clone()
+					parent_owned := vfs_heap_clone(path[..parent_len])
 					real_parent = self.resolve_realpath_fast_linux(parent_owned, depth) or {
 						return none
 					}
@@ -3348,7 +3370,7 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 				&& unsafe { C.memcmp(real_parent.str, path.str, parent_len) == 0 }) {
 				key_owned
 			} else if real_parent.len == 1 && real_parent[0] == `/` {
-				unsafe { path[parent_len..] }.clone()
+				vfs_heap_clone(unsafe { path[parent_len..] })
 			} else {
 				base_part := unsafe {
 					string{
@@ -3365,13 +3387,15 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 				ex_key := if key_owned in ex.realpath_ {
 					key_owned
 				} else {
-					key_owned.clone()
+					vfs_heap_clone(key_owned)
 				}
-				ex.realpath_[ex_key] = res
+				ex_res := if res.str == key_owned.str { ex_key } else { res }
+				ex.realpath_[ex_key] = ex_res
 				if probed_stat.exists && ex_key !in ex.stat_ {
 					ex.stat_[ex_key] = probed_stat
 				}
 				self.shards[si].mu.unlock()
+				return ex_res
 			}
 			return res
 		}
@@ -3405,8 +3429,8 @@ pub fn (c &ShardedDirCache) realpath(path string) string {
 			return fast_res
 		}
 	}
-	base_path := if path.len > 0 && unsafe { path.str[path.len] != 0 } {
-		path.clone()
+	base_path := if path.is_lit != 0 || (path.len > 0 && unsafe { path.str[path.len] != 0 }) {
+		vfs_heap_clone(path)
 	} else {
 		path
 	}
@@ -3422,12 +3446,14 @@ pub fn (c &ShardedDirCache) realpath(path string) string {
 		}
 		self.shards[si].mu.runlock()
 		res := self.base.realpath(base_path)
+		ex_key := vfs_heap_clone(base_path)
+		ex_res := if res.str == base_path.str { ex_key } else { vfs_heap_clone(res) }
 		self.shards[si].mu.lock()
 		mut ex := self.shards[si].ensure_extra()
-		ex.realpath_[base_path] = res
+		ex.realpath_[ex_key] = ex_res
 		self.shards[si].mu.unlock()
 		self.shards[si].scan_mu.unlock()
-		return res
+		return ex_res
 	}
 	return self.base.realpath(base_path)
 }
