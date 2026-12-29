@@ -2931,8 +2931,7 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 			state.features = node_features
 			state.conditions = node_conds
 			if _unlikely_(trace_enabled) {
-				state.trace(6402, if resolution_mode == .esnext { 'ESM' } else { 'CJS' },
-					format_conditions_trace(state.conditions))
+				state.trace(6402, if state.esm_mode { 'ESM' } else { 'CJS' }, format_conditions_trace(state.conditions))
 			}
 			result = state.resolve_node_like()
 		}
@@ -2948,8 +2947,7 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 			state.features = feature_bundler_default
 			state.conditions = node_conds
 			if _unlikely_(trace_enabled) {
-				state.trace(6402, if resolution_mode == .esnext { 'ESM' } else { 'CJS' },
-					format_conditions_trace(state.conditions))
+				state.trace(6402, if state.esm_mode { 'ESM' } else { 'CJS' }, format_conditions_trace(state.conditions))
 			}
 			result = state.resolve_node_like()
 		}
@@ -3122,6 +3120,9 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 		extensions:           ext_flag_dts
 		compiler_options:     unsafe { opts }
 	}
+	if _unlikely_(trace_enabled) {
+		state.trace(6116, type_ref_name, containing_file, type_roots.join(','))
+	}
 	if mr == .node16 || mr == .nodenext || mr == .bundler {
 		state.features = match mr {
 			.node16 { feature_node16_default }
@@ -3133,6 +3134,20 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 	}
 
 	res := state.resolve_type_reference_directive(type_roots, from_config, from_inferred)
+	if _unlikely_(trace_enabled) {
+		if !res.is_resolved() {
+			state.trace(6120, type_ref_name)
+		} else if res.package_id.name != '' {
+			state.trace(6219, type_ref_name, res.resolved_file_name, res.package_id.str(),
+				if res.primary { 'true' } else { 'false' })
+		} else {
+			state.trace(6119, type_ref_name, res.resolved_file_name, if res.primary {
+				'true'
+			} else {
+				'false'
+			})
+		}
+	}
 	if !r.single_threaded {
 		r.type_shards[si].mu.lock()
 	}
@@ -3508,9 +3523,15 @@ fn (mut s ResolutionState) trace(code u32, args ...string) {
 
 fn (mut s ResolutionState) resolve_type_reference_directive(type_roots []string, from_config bool, from_inferred bool) ResolvedTypeReferenceDirective {
 	if type_roots.len > 0 {
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6121, type_roots.join(', '))
+		}
 		for type_root in type_roots {
 			candidate := s.get_candidate_from_type_root(type_root)
 			if !s.cached_dir_exists(type_root) {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6148, type_root)
+				}
 				continue
 			}
 			if from_config {
@@ -3533,8 +3554,13 @@ fn (mut s ResolutionState) resolve_type_reference_directive(type_roots []string,
 				}
 			}
 		}
+	} else if _unlikely_(s.trace_enabled) {
+		s.trace(6122)
 	}
 	if !from_config || !from_inferred {
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6125, s.containing_directory)
+		}
 		if !fs.is_external_module_name_relative(s.name) {
 			if r := s.load_module_from_nearest_node_modules_directory(false) {
 				if !r.is_explicit_null_block && r.path != '' {
@@ -3549,6 +3575,8 @@ fn (mut s ResolutionState) resolve_type_reference_directive(type_roots []string,
 				}
 			}
 		}
+	} else if _unlikely_(s.trace_enabled) {
+		s.trace(6265)
 	}
 	return ResolvedTypeReferenceDirective{
 		resolution_diagnostics: s.diagnostics
@@ -3629,6 +3657,9 @@ fn (mut s ResolutionState) resolve_node_like() ResolvedModule {
 		save_features := s.features
 		save_ext := s.extensions
 		diag_count := s.diagnostics.len
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6277)
+		}
 		s.features &= ~feature_exports
 		s.extensions &= (ext_flag_ts | ext_flag_dts)
 		alt := s.resolve_node_like_worker()
@@ -3669,6 +3700,9 @@ fn (mut s ResolutionState) resolve_node_like_worker() ResolvedModule {
 			}
 		}
 		if s.name.len > 0 && res_has_u8(s.name, `:`) {
+			if _unlikely_(s.trace_enabled) {
+				s.trace(6164, s.name, format_extensions_trace(s.extensions))
+			}
 			return s.create_resolved_module(none, false)
 		}
 		if r := s.load_module_from_nearest_node_modules_directory(false) {
@@ -4042,16 +4076,38 @@ fn (mut s ResolutionState) load_module_from_self_name_reference() ?InternalResol
 fn (mut s ResolutionState) load_module_from_imports() ?InternalResolved {
 	if s.name == '#'
 		|| (s.name.starts_with('#/') && (s.features & feature_imports_root) == 0) {
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6272, s.name)
+		}
 		return none
 	}
 	dir_path := fs.get_normalized_absolute_path(s.containing_directory, s.resolver.current_directory)
-	scope := s.get_package_scope_for_path(dir_path) or { return none }
-	pkg := scope.contents or { return none }
-	if pkg.fields.imports.kind != .object_kind {
+	scope := s.get_package_scope_for_path(dir_path) or {
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6270, dir_path)
+		}
 		return none
 	}
-	return s.load_module_from_exports_or_imports(s.extensions, s.name, &pkg.fields.imports,
-		scope, true)
+	pkg := scope.contents or {
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6270, dir_path)
+		}
+		return none
+	}
+	if pkg.fields.imports.kind != .object_kind {
+		if _unlikely_(s.trace_enabled) {
+			s.trace(6273, scope.package_directory)
+		}
+		return none
+	}
+	if res := s.load_module_from_exports_or_imports(s.extensions, s.name, &pkg.fields.imports,
+		scope, true) {
+		return res
+	}
+	if _unlikely_(s.trace_enabled) {
+		s.trace(6271, s.name, scope.package_directory)
+	}
+	return none
 }
 
 fn (mut s ResolutionState) load_module_from_exports(scope &InfoCacheEntry, exts int, subpath string) ?InternalResolved {
@@ -4085,6 +4141,9 @@ fn (mut s ResolutionState) load_module_from_exports(scope &InfoCacheEntry, exts 
 			scope, false) {
 			return r
 		}
+	}
+	if _unlikely_(s.trace_enabled) {
+		s.trace(6276, subpath, scope.package_directory)
 	}
 	return none
 }
@@ -4163,6 +4222,9 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 		.string_kind {
 			tstr := target.str_val
 			if !is_pattern && subpath.len > 0 && !tstr.ends_with('/') {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6275, scope.package_directory, module_name)
+				}
 				return none
 			}
 			if !tstr.starts_with('./') {
@@ -4196,10 +4258,16 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 					}
 					return none
 				}
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6275, scope.package_directory, module_name)
+				}
 				return none
 			}
 			tstr_rel := res_str_view(tstr, 2, tstr.len)
 			if has_disallowed_export_segment(tstr_rel) || has_disallowed_export_segment(subpath) {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6275, scope.package_directory, module_name)
+				}
 				return none
 			}
 			mut used_stack := false
@@ -4265,19 +4333,42 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 			return none
 		}
 		.object_kind {
+			if _unlikely_(s.trace_enabled) {
+				s.trace(6413)
+			}
 			for prop in target.properties {
 				cond := prop.key
 				if s.condition_matches(cond) {
+					if _unlikely_(s.trace_enabled) {
+						s.trace(6403, if is_imports { 'imports' } else { 'exports' }, cond)
+					}
 					if res := s.load_module_from_target_export_or_import(exts, module_name,
 						scope, is_imports, prop.value, subpath, is_pattern, key) {
+						if _unlikely_(s.trace_enabled) && !res.is_explicit_null_block {
+							s.trace(6414, cond)
+						}
+						if _unlikely_(s.trace_enabled) {
+							s.trace(6416)
+						}
 						return res
 					}
+					if _unlikely_(s.trace_enabled) {
+						s.trace(6415, cond)
+					}
+				} else if _unlikely_(s.trace_enabled) {
+					s.trace(6405, cond)
 				}
+			}
+			if _unlikely_(s.trace_enabled) {
+				s.trace(6416)
 			}
 			return none
 		}
 		.array_kind {
 			if target.elements.len == 0 {
+				if _unlikely_(s.trace_enabled) {
+					s.trace(6275, scope.package_directory, module_name)
+				}
 				return none
 			}
 			for elem in target.elements {
@@ -4289,11 +4380,17 @@ fn (mut s ResolutionState) load_module_from_target_export_or_import(exts int, mo
 			return none
 		}
 		.null_kind {
+			if _unlikely_(s.trace_enabled) {
+				s.trace(6274, scope.package_directory, module_name)
+			}
 			return InternalResolved{
 				is_explicit_null_block: true
 			}
 		}
 		else {
+			if _unlikely_(s.trace_enabled) {
+				s.trace(6275, scope.package_directory, module_name)
+			}
 			return none
 		}
 	}
@@ -4320,7 +4417,7 @@ fn (mut s ResolutionState) try_load_input_file_for_path(final_path string, entry
 	} else if s.compiler_options.config_file_path != '' {
 		root_dir = fs.get_directory_path(s.compiler_options.config_file_path)
 	} else {
-		code := if is_imports { u32(2830) } else { u32(2829) }
+		code := if is_imports { u32(2210) } else { u32(2209) }
 		package_path := append_path_segment(package_dir, 'package.json')
 		s.diagnostics << diag.new_diagnostic_by_code(0, '', 0, 0, code, if entry == '' {
 			'.'
@@ -4756,7 +4853,7 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 						}
 						if !cand_dir_missing {
 							if rd := s.load_node_module_from_directory_worker_checked(exts,
-								cand_probe, pkg_info, true) {
+								cand_probe, pkg_info, true, false) {
 								mut res := rd
 								if res.path.str == cand_probe.str {
 									res.path = res_heap_clone(res.path)
@@ -4801,7 +4898,11 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 						}
 					}
 					if res := s.load_nm_loader_checked(exts, cand_probe, pkg_info, rest,
-						cand_dir_missing) {
+						if cand_dir_missing {
+							DirCheckState.confirmed_missing
+						} else {
+							DirCheckState.confirmed_exists
+						}) {
 						mut out := res
 						if out.path.str == cand_probe.str {
 							out.path = res_heap_clone(out.path)
@@ -4834,7 +4935,11 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 					}
 				}
 			}
-			return s.load_nm_loader_checked(exts, cand_probe, pkg_info, '', cand_dir_missing)
+			return s.load_nm_loader_checked(exts, cand_probe, pkg_info, '', if cand_dir_missing {
+				DirCheckState.confirmed_missing
+			} else {
+				DirCheckState.confirmed_exists
+			})
 		}
 	}
 
@@ -4908,7 +5013,7 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 			}
 			if !cand_dir_missing {
 				if rd := s.load_node_module_from_directory_worker_checked(exts, cand, pkg_info,
-					true) {
+					true, false) {
 					mut res := rd
 					if pi := pkg_info {
 						res.package_id = s.get_package_id(res.path, pi)
@@ -4947,7 +5052,11 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 				}
 			}
 		}
-		return s.load_nm_loader_checked(exts, cand, pkg_info, rest, cand_dir_missing)
+		return s.load_nm_loader_checked(exts, cand, pkg_info, rest, if cand_dir_missing {
+			DirCheckState.confirmed_missing
+		} else {
+			DirCheckState.confirmed_exists
+		})
 	}
 
 	cl0 := s.get_package_json_info_with_dir_state(cand, true)
@@ -4964,14 +5073,24 @@ fn (mut s ResolutionState) load_module_from_specific_node_modules_directory(exts
 		}
 	}
 
-	return s.load_nm_loader_checked(exts, cand, pkg_info, '', cand_dir_missing)
+	return s.load_nm_loader_checked(exts, cand, pkg_info, '', if cand_dir_missing {
+		DirCheckState.confirmed_missing
+	} else {
+		DirCheckState.confirmed_exists
+	})
+}
+
+enum DirCheckState as u8 {
+	unknown
+	confirmed_exists
+	confirmed_missing
 }
 
 fn (mut s ResolutionState) load_nm_loader(exts int, cand string, pkg_info ?&InfoCacheEntry, rest string) ?InternalResolved {
-	return s.load_nm_loader_checked(exts, cand, pkg_info, rest, false)
+	return s.load_nm_loader_checked(exts, cand, pkg_info, rest, .unknown)
 }
 
-fn (mut s ResolutionState) load_nm_loader_checked(exts int, cand string, pkg_info ?&InfoCacheEntry, rest string, dir_confirmed_missing bool) ?InternalResolved {
+fn (mut s ResolutionState) load_nm_loader_checked(exts int, cand string, pkg_info ?&InfoCacheEntry, rest string, dir_state DirCheckState) ?InternalResolved {
 	if rest != '' || !s.esm_mode {
 		if rf := s.load_module_from_file(exts, cand) {
 			mut res := rf
@@ -4981,9 +5100,24 @@ fn (mut s ResolutionState) load_nm_loader_checked(exts int, cand string, pkg_inf
 			return res
 		}
 	}
-	if !dir_confirmed_missing {
+	should_try_dir := if dir_state != .confirmed_missing {
+		true
+	} else if pi := pkg_info {
+		if pi.exists() {
+			if pkg := pi.contents {
+				pkg.fields.types_versions.kind == .object_kind
+			} else {
+				false
+			}
+		} else {
+			false
+		}
+	} else {
+		false
+	}
+	if should_try_dir {
 		if rd := s.load_node_module_from_directory_worker_checked(exts, cand, pkg_info,
-			rest == '') {
+			dir_state == .confirmed_exists, dir_state == .confirmed_missing) {
 			mut res := rd
 			if pi := pkg_info {
 				res.package_id = s.get_package_id(res.path, pi)
@@ -5439,14 +5573,16 @@ fn (mut s ResolutionState) load_node_module_from_directory_checked(exts int, can
 	} else {
 		?&InfoCacheEntry(none)
 	}
-	return s.load_node_module_from_directory_worker_checked(exts, cand, pkg_info, dir_exists_checked)
+	return s.load_node_module_from_directory_worker_checked(exts, cand, pkg_info, dir_exists_checked,
+		false)
 }
 
 fn (mut s ResolutionState) load_node_module_from_directory_worker(exts int, cand string, pkg_info ?&InfoCacheEntry) ?InternalResolved {
-	return s.load_node_module_from_directory_worker_checked(exts, cand, pkg_info, false)
+	return s.load_node_module_from_directory_worker_checked(exts, cand, pkg_info, false,
+		false)
 }
 
-fn (mut s ResolutionState) load_node_module_from_directory_worker_checked(exts int, cand string, pkg_info ?&InfoCacheEntry, dir_exists_checked bool) ?InternalResolved {
+fn (mut s ResolutionState) load_node_module_from_directory_worker_checked(exts int, cand string, pkg_info ?&InfoCacheEntry, dir_exists_checked bool, skip_index_lookup bool) ?InternalResolved {
 	mut package_file := ''
 	mut vp := VersionPaths{}
 	mut is_cjs_pkg := true
@@ -5500,7 +5636,7 @@ fn (mut s ResolutionState) load_node_module_from_directory_worker_checked(exts i
 		}
 	}
 
-	if !s.esm_mode {
+	if !s.esm_mode && !skip_index_lookup {
 		if !dir_exists_checked && !s.cached_dir_exists(cand) {
 			return none
 		}
