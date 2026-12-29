@@ -47,7 +47,8 @@ fn (mut c Checker) ensure_jsx_managed_memo() &JsxManagedMemo {
 fn (c &Checker) can_defer_jsx_subtree(node mem.NodeId) bool {
 	return c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
 		&& !c.suppress_errors && c.file_idx == c.checking_file_idx
-		&& !c.in_return_expr && c.part_end_pos < 0 && node != c.active_deferred_node
+		&& c.active_collect_fn == mem.nil_node_id && c.part_end_pos < 0
+		&& node != c.active_deferred_node
 		&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
 		&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
 		&& (c.sf.end(node) - c.sf.pos(node)) >= 256
@@ -884,9 +885,6 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		if (c.store.flags(tag_ty) & tf_any) != 0 {
 			props_type = c.store.any_type
 			got_cached_props = true
-		} else if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
-			props_type = cached_p
-			got_cached_props = true
 		} else {
 			mut jm := c.ensure_jsx_managed_memo()
 			comp_idx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 55) & 511)
@@ -897,20 +895,31 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 				sfc_has_tp = (cs.flags & 2) != 0
 				sfc_is_ctor = (cs.flags & 4) != 0
 				got_cached_props = true
+			} else if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
+				props_type = cached_p
+				got_cached_props = true
+				cs.tag_ty = u32(tag_ty)
+				cs.props_type = u32(cached_p)
+				cs.sfc_sig_id = u32(mem.nil_signature_id)
+				cs.flags = u32(1)
 			}
 		}
 		if !got_cached_props {
 			props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor = c.resolve_jsx_component_props_slow(tag_name,
 				tag_ty, empty_view[mem.TypeId]())
-			if sfc_has_tp && props_type != mem.nil_type_id
-				&& (c.store.flags(tag_ty) & tf_any) == 0 {
+			if props_type != mem.nil_type_id && (c.store.flags(tag_ty) & tf_any) == 0
+				&& (c.store.flags(props_type) & tf_any) == 0 {
 				mut jm := c.ensure_jsx_managed_memo()
 				comp_idx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 55) & 511)
 				mut cs := unsafe { &jm.comp_props[comp_idx] }
 				cs.tag_ty = u32(tag_ty)
 				cs.props_type = u32(props_type)
 				cs.sfc_sig_id = u32(sfc_sig_id)
-				cs.flags = u32(1) | u32(2) | (if sfc_is_ctor { u32(4) } else { u32(0) })
+				cs.flags = u32(1) | (if sfc_has_tp { u32(2) } else { u32(0) }) | (if sfc_is_ctor {
+					u32(4)
+				} else {
+					u32(0)
+				})
 			}
 		}
 	}
