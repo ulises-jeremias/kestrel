@@ -4,7 +4,73 @@ import ast
 import binder
 import mem
 
+struct JsxCtxPropSlot {
+mut:
+	props_ty u32
+	atom     u32
+	ctx_ty   u32
+	hit      u32
+}
+
+struct JsxAttrPassSlot {
+mut:
+	target_props u32
+	atom         u32
+	s_ty         u32
+	ok           u32
+}
+
+struct JsxCompPropsSlot {
+mut:
+	tag_ty     u32
+	props_type u32
+	sfc_sig_id u32
+	flags      u32
+}
+
+pub struct JsxManagedMemo {
+mut:
+	ctx_props  [1024]JsxCtxPropSlot
+	attr_pass  [1024]JsxAttrPassSlot
+	comp_props [512]JsxCompPropsSlot
+}
+
+@[inline]
+fn (mut c Checker) ensure_jsx_managed_memo() &JsxManagedMemo {
+	if isnil(c.jsx_managed_memo) {
+		c.jsx_managed_memo = mem.alloc_noscan_array[JsxManagedMemo](1)
+	}
+	return c.jsx_managed_memo
+}
+
+@[inline]
+fn (c &Checker) can_defer_jsx_subtree(node mem.NodeId) bool {
+	return c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
+		&& !c.suppress_errors && c.file_idx == c.checking_file_idx
+		&& !c.in_return_expr && c.part_end_pos < 0 && node != c.active_deferred_node
+		&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+		&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
+		&& (c.sf.end(node) - c.sf.pos(node)) >= 256
+}
+
 pub fn (mut c Checker) check_jsx_element(node mem.NodeId) mem.TypeId {
+	if c.is_part_worker
+		|| (c.file_idx != c.checking_file_idx && c.resolving_type_nodes.count() == 0) {
+		jsx_elem := c.get_jsx_element_type()
+		if jsx_elem != mem.nil_type_id && jsx_elem != c.store.any_type {
+			return jsx_elem
+		}
+	}
+	if c.can_defer_jsx_subtree(node) {
+		jsx_elem := c.get_jsx_element_type()
+		if jsx_elem != mem.nil_type_id {
+			c.deferred_check_items << DeferredCheckItem{
+				node: node
+				kind: 1
+			}
+			return jsx_elem
+		}
+	}
 	opening := c.sf.tree.get_node_field_row(node, &ast.slot_opening_element)
 	closing := c.sf.tree.get_node_field_row(node, &ast.slot_closing_element)
 	children_list := c.sf.tree.get_list_field_row(node, &ast.slot_children)
@@ -12,10 +78,34 @@ pub fn (mut c Checker) check_jsx_element(node mem.NodeId) mem.TypeId {
 }
 
 pub fn (mut c Checker) check_jsx_self_closing_element(node mem.NodeId) mem.TypeId {
+	if c.is_part_worker
+		|| (c.file_idx != c.checking_file_idx && c.resolving_type_nodes.count() == 0) {
+		jsx_elem := c.get_jsx_element_type()
+		if jsx_elem != mem.nil_type_id && jsx_elem != c.store.any_type {
+			return jsx_elem
+		}
+	}
+	if c.can_defer_jsx_subtree(node) {
+		jsx_elem := c.get_jsx_element_type()
+		if jsx_elem != mem.nil_type_id {
+			c.deferred_check_items << DeferredCheckItem{
+				node: node
+				kind: 1
+			}
+			return jsx_elem
+		}
+	}
 	return c.check_jsx_opening_like_element(node, mem.nil_node_id, mem.nil_node_list_id)
 }
 
 pub fn (mut c Checker) check_jsx_fragment(node mem.NodeId) mem.TypeId {
+	if c.is_part_worker
+		|| (c.file_idx != c.checking_file_idx && c.resolving_type_nodes.count() == 0) {
+		jsx_elem := c.get_jsx_element_type()
+		if jsx_elem != mem.nil_type_id && jsx_elem != c.store.any_type {
+			return jsx_elem
+		}
+	}
 	children_list := c.sf.tree.get_list_field_row(node, &ast.slot_children)
 	c.check_jsx_children(children_list, mem.nil_type_id, false)
 	jsx_elem := c.get_jsx_element_type()
@@ -797,10 +887,31 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		} else if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
 			props_type = cached_p
 			got_cached_props = true
+		} else {
+			mut jm := c.ensure_jsx_managed_memo()
+			comp_idx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 55) & 511)
+			mut cs := unsafe { &jm.comp_props[comp_idx] }
+			if (cs.flags & 1) != 0 && cs.tag_ty == u32(tag_ty) {
+				props_type = mem.TypeId(cs.props_type)
+				sfc_sig_id = mem.SignatureId(cs.sfc_sig_id)
+				sfc_has_tp = (cs.flags & 2) != 0
+				sfc_is_ctor = (cs.flags & 4) != 0
+				got_cached_props = true
+			}
 		}
 		if !got_cached_props {
 			props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor = c.resolve_jsx_component_props_slow(tag_name,
 				tag_ty, empty_view[mem.TypeId]())
+			if sfc_has_tp && props_type != mem.nil_type_id
+				&& (c.store.flags(tag_ty) & tf_any) == 0 {
+				mut jm := c.ensure_jsx_managed_memo()
+				comp_idx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 55) & 511)
+				mut cs := unsafe { &jm.comp_props[comp_idx] }
+				cs.tag_ty = u32(tag_ty)
+				cs.props_type = u32(props_type)
+				cs.sfc_sig_id = u32(sfc_sig_id)
+				cs.flags = u32(1) | u32(2) | (if sfc_is_ctor { u32(4) } else { u32(0) })
+			}
 		}
 	}
 
@@ -925,8 +1036,24 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 	exact_opt := c.exact_optional_property_types()
 	is_fresh := !has_spread
 	check_excess := is_fresh && !c.is_empty_object_type(target_props)
+	can_memo_attr := c.resolving_members.count() == 0 && !c.suppress_errors
+	mut jm := if can_memo_attr {
+		c.ensure_jsx_managed_memo()
+	} else {
+		unsafe { &JsxManagedMemo(nil) }
+	}
 	mut has_common := false
 	for sp in props {
+		if can_memo_attr && !sp.is_optional() && sp.name_atom != mem.empty_atom_id {
+			ah := ((u64(u32(target_props)) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(sp.name_atom)) * u64(0xbf58_476d_1ce4_e5b9)) ^ (u64(u32(sp.prop_type)) * u64(0x94d0_49bb_1331_11eb)))
+			aidx := (ah >> 54) & 1023
+			mslot := unsafe { &jm.attr_pass[aidx] }
+			if mslot.ok == 1 && mslot.target_props == u32(target_props)
+				&& mslot.atom == u32(sp.name_atom) && mslot.s_ty == u32(sp.prop_type) {
+				has_common = true
+				continue
+			}
+		}
 		if tp := c.store.find_property_in_members(tm, sp.name_atom) {
 			has_common = true
 			if sp.is_optional() && !tp.is_optional() {
@@ -961,6 +1088,15 @@ fn (mut c Checker) check_jsx_attrs_direct(props []PropertyInfo, has_spread bool,
 				}
 				c.check_type_assignable_to(s_prop_ty, t_prop_ty, err_node)
 				return false
+			}
+			if can_memo_attr && !sp.is_optional() && sp.name_atom != mem.empty_atom_id {
+				ah := ((u64(u32(target_props)) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(sp.name_atom)) * u64(0xbf58_476d_1ce4_e5b9)) ^ (u64(u32(s_prop_ty)) * u64(0x94d0_49bb_1331_11eb)))
+				aidx := (ah >> 54) & 1023
+				mut mslot := unsafe { &jm.attr_pass[aidx] }
+				mslot.target_props = u32(target_props)
+				mslot.atom = u32(sp.name_atom)
+				mslot.s_ty = u32(s_prop_ty)
+				mslot.ok = 1
 			}
 		} else if check_excess && !c.atom_text(sp.name_atom).contains('-') {
 			if c.can_emit_diag() {
@@ -1124,8 +1260,26 @@ fn (mut c Checker) check_jsx_attributes_into(attrs_node mem.NodeId, expected_pro
 			if init != mem.nil_node_id {
 				mut ctx_ty := mem.nil_type_id
 				if expected_props != mem.nil_type_id && (c.store.flags(expected_props) & tf_any) == 0 {
-					ctx_ty = c.get_type_of_property_of_contextual_type_atom(expected_props,
-						atom)
+					if c.resolving_members.count() == 0 && atom != mem.empty_atom_id {
+						mut jm := c.ensure_jsx_managed_memo()
+						ch := ((u64(u32(expected_props)) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(atom)) * u64(0xbf58_476d_1ce4_e5b9)))
+						cidx := (ch >> 54) & 1023
+						mut cslot := unsafe { &jm.ctx_props[cidx] }
+						if cslot.hit == 1 && cslot.props_ty == u32(expected_props)
+							&& cslot.atom == u32(atom) {
+							ctx_ty = mem.TypeId(cslot.ctx_ty)
+						} else {
+							ctx_ty = c.get_type_of_property_of_contextual_type_atom(expected_props,
+								atom)
+							cslot.props_ty = u32(expected_props)
+							cslot.atom = u32(atom)
+							cslot.ctx_ty = u32(ctx_ty)
+							cslot.hit = 1
+						}
+					} else {
+						ctx_ty = c.get_type_of_property_of_contextual_type_atom(expected_props,
+							atom)
+					}
 				}
 				if c.sf.kind(init) == .jsx_expression {
 					expr := c.sf.tree.expression_of(init)
@@ -1372,6 +1526,9 @@ fn (mut c Checker) check_jsx_children(children_list mem.NodeListId, ctx_children
 	mut h_ch := if clen > 8 { []mem.TypeId{cap: clen} } else { []mem.TypeId{} }
 	can_defer_jsx := clen >= 6 && c.deferred_check_active && c.flow_depth == 0
 		&& !c.is_part_worker && !c.suppress_errors && c.file_idx == c.checking_file_idx
+		&& c.part_end_pos < 0 && c.resolving_members.count() == 0
+		&& c.resolving_symbols.count() == 0 && c.resolving_type_nodes.count() == 0
+		&& c.in_progress_props.len == 0
 	defer_jsx_elem := if can_defer_jsx { c.get_jsx_element_type() } else { mem.nil_type_id }
 	for ci in 0 .. clen {
 		ch := c.sf.tree.list_at(children_list, ci)

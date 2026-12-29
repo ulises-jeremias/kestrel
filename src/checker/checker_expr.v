@@ -4670,7 +4670,10 @@ fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.Typ
 			}
 		} else if c.deferred_check_active && c.flow_depth == 0 && !c.is_part_worker
 			&& !c.suppress_errors && c.file_idx == c.checking_file_idx
-			&& c.active_collect_fn == mem.nil_node_id && (c.sf.end(body) - c.sf.pos(body)) >= 1024
+			&& c.active_collect_fn != node && c.part_end_pos < 0
+			&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+			&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
+			&& (c.sf.end(body) - c.sf.pos(body)) >= 512
 			&& !c.has_unannotated_param(node) {
 			c.deferred_check_items << DeferredCheckItem{
 				node:     node
@@ -6691,7 +6694,7 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	rm_fact := u64(ty) | (u64(1) << 38)
 	if c.store.shared && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
 		&& c.worker_id >= 0 && c.worker_id < 64 && c.resolving_members.count() == 0
-		&& !c.is_part_worker && (own_props_cap >= 12 || sym_decls.len >= 3 || has_heritage_rm) {
+		&& !c.is_part_worker && (own_props_cap >= 8 || sym_decls.len >= 2 || has_heritage_rm) {
 		rm_fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
 		rm_fw_claimed = rm_fw_ptr.begin(rm_fact, u64(c.worker_id + 1) << 40, c.cancel)
 		mid2 := c.store.get_members_id(ty)
@@ -7764,10 +7767,15 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 		&& u32(decl) > 0 && u32(decl) < 0x4000_0000
 	can_share_dts := can_cache_local && c.store.shared && c.sf.is_declaration_file
 		&& !isnil(c.store.shared_dts_node_types) && c.sf.tree.body_of(decl) == mem.nil_node_id
-	can_share_sig_decl := can_cache_local && c.store.shared && !c.sf.is_declaration_file
-		&& !isnil(c.shared_sig_decl_cache) && !c.suppress_errors && !c.is_part_worker
+	is_probe_suppress := c.suppress_errors && !c.is_part_worker
+	can_read_sig_decl := can_cache_local && c.store.shared && !c.sf.is_declaration_file
+		&& !isnil(c.shared_sig_decl_cache) && !is_probe_suppress
 		&& c.contextual_type_stack.count() == 0 && c.active_fn_expr_nodes.len == 0
 		&& c.is_context_free_sig_decl(decl)
+	has_explicit_ret_or_nobody := c.sf.tree.type_of(decl) != mem.nil_node_id
+		|| c.sf.tree.body_of(decl) == mem.nil_node_id
+	can_share_sig_decl := can_read_sig_decl
+		&& (!c.is_part_worker || has_explicit_ret_or_nobody)
 	sig_cache_node := mem.NodeId(u32(decl) | u32(0x4000_0000))
 	sig_kkey := if can_cache_local { node_key(c.sf.file_id, sig_cache_node) } else { u64(0) }
 	if can_cache_local {
@@ -7782,7 +7790,7 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 					return dts_sig
 				}
 			}
-		} else if can_share_sig_decl {
+		} else if can_read_sig_decl {
 			if sc_u32 := c.shared_sig_decl_cache.get(sig_kkey) {
 				sc_sig := mem.SignatureId(sc_u32)
 				if c.sig_matches_worker_for_shared_dts_depth(sc_sig, 0) {
@@ -8026,7 +8034,49 @@ fn (mut c Checker) build_signature_from_declaration_worker(decl mem.NodeId, ctx_
 		// Infer return type from body if function has a body
 		body := c.sf.tree.body_of(decl)
 		if body != mem.nil_node_id && !skip_body_ret {
-			ret_ty = c.infer_return_type_from_body(decl, body, ctx_ret)
+			is_concise_own_file := c.sf.kind(body) != .block && c.file_idx == c.checking_file_idx
+			can_share_sig_ret := c.store.shared && !c.sf.is_declaration_file
+				&& !isnil(c.shared_sig_decl_cache)
+				&& !(c.suppress_errors && !c.is_part_worker)
+				&& ctx_ret == mem.nil_type_id
+				&& c.contextual_type_stack.count() == 0
+				&& c.active_fn_expr_nodes.len == 0
+				&& !is_concise_own_file
+				&& u32(decl) > 0 && u32(decl) < 0x4000_0000
+				&& c.is_context_free_sig_decl(decl)
+			sig_ret_kkey := if can_share_sig_ret {
+				node_key(c.sf.file_id, mem.NodeId(u32(decl) | u32(0x8000_0000)))
+			} else {
+				u64(0)
+			}
+			mut got_cached_ret := false
+			if can_share_sig_ret {
+				if cached_rt := c.fast_node_types.get(sig_ret_kkey) {
+					ret_ty = cached_rt
+					got_cached_ret = true
+				} else if sc_rt_u32 := c.shared_sig_decl_cache.get(sig_ret_kkey) {
+					sc_rt := mem.TypeId(sc_rt_u32)
+					if c.type_matches_worker_for_shared_dts_depth(sc_rt, 0) {
+						c.fast_node_types.set(sig_ret_kkey, sc_rt)
+						ret_ty = sc_rt
+						got_cached_ret = true
+					}
+				}
+			}
+			if !got_cached_ret {
+				ret_dseq0 := c.def_cycle_seq
+				ret_cseq0 := c.rules.cycle_seq
+				ret_lim0 := c.rules.limit_seq
+				ret_ty = c.infer_return_type_from_body(decl, body, ctx_ret)
+				if can_share_sig_ret && (!c.is_part_worker || c.sf.kind(body) == .block)
+					&& c.rules.limit_seq == ret_lim0 && c.def_cycle_seq == ret_dseq0
+					&& c.rules.cycle_seq == ret_cseq0
+					&& c.type_safe_for_shared_dts_depth(ret_ty, 0) {
+					ret_ty = mem.TypeId(c.shared_sig_decl_cache.insert_or_get(sig_ret_kkey,
+						u32(ret_ty)))
+					c.fast_node_types.set(sig_ret_kkey, ret_ty)
+				}
+			}
 			if (c.store.flags(ret_ty) & tf_boolean_like) != 0 && sig_params.len >= 1
 				&& c.sf.kind(decl) in [.arrow_function, .function_expression, .function_declaration]
 				&& !binder.is_async_function(c.sf, decl)

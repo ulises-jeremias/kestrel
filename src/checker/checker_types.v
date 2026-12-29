@@ -213,9 +213,24 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	}
 	k := c.sf.kind(node)
 	no_local_syms := c.bf.symbols.items.len <= 1
+	id_atom := if k == .identifier { c.sf.tree.identifier_atom(node) } else { mem.empty_atom_id }
+	mut is_global_only_id := false
+	if k == .identifier && id_atom != mem.empty_atom_id {
+		if no_local_syms {
+			is_global_only_id = true
+		} else if !isnil(c.bf.atom_bloom_ptr) {
+			if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
+				c.sync_cur_nr_fast()
+			}
+			if id_atom != c.cur_nr.const_atom && id_atom != c.cur_nr.default_atom
+				&& !c.bf.may_contain_atom(id_atom) {
+				is_global_only_id = true
+			}
+		}
+	}
 	share_cross_file := rkey != 0
 		&& (c.file_idx != c.checking_file_idx || c.sf.is_declaration_file)
-		&& !(k == .identifier && no_local_syms)
+		&& !is_global_only_id
 	if share_cross_file {
 		if sc := c.store.shared_resolved_sym_cache.get(rkey) {
 			c.res_sym_l1_put(rkey, sc)
@@ -238,13 +253,13 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 		}
 	}
 	res_gid := if k == .identifier {
-		atom := c.sf.tree.identifier_atom(node)
-		r := if no_local_syms {
-			c.resolve_global_name_atom(atom, leaf_meaning)
+		r := if is_global_only_id
+			&& (no_local_syms || !c.bf_has_mod_decls_cached(unsafe { c.worker_ring() })) {
+			c.resolve_global_name_atom(id_atom, leaf_meaning)
 		} else {
-			c.resolve_name_atom(node, atom, leaf_meaning)
+			c.resolve_name_atom(node, id_atom, leaf_meaning)
 		}
-		if r == nil_global_symbol_id && atom != mem.empty_atom_id && atom == c.jsx_atom {
+		if r == nil_global_symbol_id && id_atom != mem.empty_atom_id && id_atom == c.jsx_atom {
 			c.get_jsx_namespace_symbol()
 		} else {
 			r
@@ -1093,8 +1108,7 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 		return false
 	}
 	if dsf.is_declaration_file {
-		return !in_rm && dsf.node_count >= 512
-			&& (sym_c.flags & (binder.sym_class | binder.sym_variable | binder.sym_function)) != 0
+		return false
 	}
 	if dsf.node_count < 48 {
 		return false
@@ -1105,7 +1119,7 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 	vdk := dsf.kind(sym_c.value_decl)
 	if vdk == .variable_declaration {
 		if dsf.tree.type_of(sym_c.value_decl) != mem.nil_node_id {
-			return dsf.node_count >= 120
+			return false
 		}
 		init_n := dsf.tree.initializer_of(sym_c.value_decl)
 		if init_n == mem.nil_node_id {
@@ -1120,8 +1134,8 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 			.as_expression, .satisfies_expression]
 	}
 	if vdk == .function_declaration {
-		return (dsf.tree.type_of(sym_c.value_decl) == mem.nil_node_id
-			&& dsf.tree.body_of(sym_c.value_decl) != mem.nil_node_id) || dsf.node_count >= 250
+		return dsf.tree.type_of(sym_c.value_decl) == mem.nil_node_id
+			&& dsf.tree.body_of(sym_c.value_decl) != mem.nil_node_id
 	}
 	if vdk == .class_declaration {
 		return dsf.node_count >= 96
@@ -7920,11 +7934,13 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 	if ty == mem.nil_type_id || depth > 14 {
 		return false
 	}
-	if (c.store.get_tp_var_bits(ty) & 3) == 1 {
-		return false
-	}
 	d := c.store.get(ty)
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return false
+	}
+	ib := d.extra_u8 >> 4
+	tv := if ib != 0 { ib } else { c.store.get_tp_var_bits(ty) }
+	if (tv & 3) == 1 {
 		return false
 	}
 	if d.kind == .type_parameter {
@@ -7956,6 +7972,15 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
 		|| d.kind == .template_literal {
+		ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+		if !isnil(ptr) {
+			for i in 0 .. int(d.scalar1) {
+				if c.type_has_unbound_tp_depth(unsafe { ptr[i] }, bound_tps, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
 		for i in 0 .. d.scalar1 {
 			if c.type_has_unbound_tp_depth(c.store.type_list_at(d.scalar0 + i), bound_tps,
 				depth + 1) {
@@ -7965,6 +7990,16 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 		return false
 	}
 	if d.kind == .tuple {
+		t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
+		if !isnil(t_ptr) {
+			for i in 0 .. int(d.scalar1) {
+				if c.type_has_unbound_tp_depth(unsafe { t_ptr[i].element_type }, bound_tps,
+					depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
 		for i in 0 .. d.scalar1 {
 			if c.type_has_unbound_tp_depth(c.store.tuple_elem_at(d.scalar0 + i).element_type,
 				bound_tps, depth + 1) {
@@ -16566,6 +16601,9 @@ fn (mut c Checker) type_has_actual_tp_depth(ty mem.TypeId, depth int) bool {
 	}
 	if d.kind == .object {
 		if (d.object_flags & of_single_signature_type) != 0 {
+			if (c.store.get_sig(mem.SignatureId(d.scalar0)).sig_bits & sig_bit_no_free_tv) != 0 {
+				return false
+			}
 			return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth)
 		}
 		if (d.object_flags & of_anonymous) == 0 {
