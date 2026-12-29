@@ -6616,9 +6616,7 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 		return c.store.alloc_temp_members_for_cycle(partial)
 	}
 	limit0 := c.rules.limit_seq
-	c.resolving_members.set(u64(ty), 1)
-
-	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	sym_decls := c.env.symbol_decls(sym_id)
 	mut own_props_cap := 0
 	for d in sym_decls {
 		dsf := c.env.source_file(d.file_id)
@@ -6629,6 +6627,23 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 			}
 		}
 	}
+	mut rm_fw_claimed := false
+	mut rm_fw_ptr := unsafe { &FactsInWork(nil) }
+	rm_fact := u64(ty) | (u64(1) << 38)
+	if c.store.shared && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
+		&& c.worker_id >= 0 && c.worker_id < 64 && c.resolving_members.count() == 0
+		&& !c.is_part_worker && (own_props_cap >= 24 || sym_decls.len >= 3) {
+		rm_fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
+		rm_fw_claimed = rm_fw_ptr.begin(rm_fact, u64(c.worker_id + 1) << 40, c.cancel)
+		mid2 := c.store.get_members_id(ty)
+		if mid2 != 0 {
+			if rm_fw_claimed {
+				rm_fw_ptr.end(rm_fact, false)
+			}
+			return c.store.members.get(mid2)
+		}
+	}
+	c.resolving_members.set(u64(ty), 1)
 	mut base_props := []PropertyInfo{}
 	mut base_calls := []mem.SignatureId{}
 	mut base_ctors := []mem.SignatureId{}
@@ -6758,8 +6773,14 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	if has_unshared_tp || c.rules.limit_seq != limit0
 		|| (incomplete_base && c.resolving_members.count() > 0) {
 		res_rm = c.store.alloc_temp_members_for_cycle_full(props, calls, ctors, indices)
+		if rm_fw_claimed {
+			rm_fw_ptr.end(rm_fact, true)
+		}
 	} else {
 		res_rm = c.store.publish_members(ty, props, calls, ctors, indices)
+		if rm_fw_claimed {
+			rm_fw_ptr.end(rm_fact, false)
+		}
 	}
 	unsafe {
 		base_props.free()
@@ -7130,8 +7151,7 @@ fn (mut c Checker) base_type_reaches_target(start_base mem.TypeId, target_ty mem
 		if td.kind !in [.interface, .object] || td.symbol == nil_global_symbol_id {
 			continue
 		}
-		sym := c.env.get_symbol_compact(td.symbol)
-		decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+		decls := c.env.symbol_decls(td.symbol)
 		for d in decls {
 			dsf := c.env.source_file(d.file_id)
 			if isnil(dsf)
@@ -7455,7 +7475,7 @@ fn (mut c Checker) get_type_parameters_of_type(ty mem.TypeId) []mem.TypeId {
 			return c.store.type_list_slice(links.type_params_start, links.type_params_len)
 		}
 	}
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(d.symbol)
 	want_class := (d.object_flags & of_class) != 0
 	mut d0 := SymbolDecl{}
 	mut found_d0 := false
@@ -10080,7 +10100,7 @@ fn (mut c Checker) try_get_lazy_iface_decl_or_heritage_slow(ty mem.TypeId, targe
 			status: .fallback
 		}
 	}
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(sym_id)
 	mut iface_decl_count := 0
 	for decl in decls {
 		dsf := c.env.source_file(decl.file_id)

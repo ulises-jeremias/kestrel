@@ -836,21 +836,22 @@ pub mut:
 
 struct ActiveClassJob {
 mut:
-	mu             sync.Mutex
-	has_work       u64
-	file_idx       int = -1
-	class_node     mem.NodeId
-	base_type      mem.TypeId
-	instance_ty    mem.TypeId
-	is_abstract    bool
-	members        []mem.NodeId
-	total_members  int
-	next_member    u64
-	active_helpers int
-	closing        bool
-	helped         bool
-	helper_diags   []diag.Diagnostic
-	helper_recheck bool
+	mu                    sync.Mutex
+	has_work              u64
+	file_idx              int = -1
+	class_node            mem.NodeId
+	base_type             mem.TypeId
+	instance_ty           mem.TypeId
+	is_abstract           bool
+	members               []mem.NodeId
+	total_members         int
+	next_member           u64
+	active_helpers        int
+	active_helpers_atomic u64
+	closing               bool
+	helped                bool
+	helper_diags          []diag.Diagnostic
+	helper_recheck        bool
 }
 
 pub struct StolenClassJob {
@@ -866,19 +867,20 @@ pub mut:
 
 struct ActiveBlockJob {
 mut:
-	mu             sync.Mutex
-	has_work       u64
-	file_idx       int = -1
-	ctx_fn_node    mem.NodeId
-	ctx_fn_ty      mem.TypeId
-	stmts          []mem.NodeId
-	total_stmts    int
-	next_stmt      u64
-	active_helpers int
-	closing        bool
-	helped         bool
-	helper_diags   []diag.Diagnostic
-	helper_recheck bool
+	mu                    sync.Mutex
+	has_work              u64
+	file_idx              int = -1
+	ctx_fn_node           mem.NodeId
+	ctx_fn_ty             mem.TypeId
+	stmts                 []mem.NodeId
+	total_stmts           int
+	next_stmt             u64
+	active_helpers        int
+	active_helpers_atomic u64
+	closing               bool
+	helped                bool
+	helper_diags          []diag.Diagnostic
+	helper_recheck        bool
 }
 
 pub struct StolenBlockJob {
@@ -964,6 +966,7 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 	s.total_members = members.len
 	stdatomic.store_u64(&s.next_member, 0)
 	s.active_helpers = 0
+	stdatomic.store_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
@@ -981,12 +984,29 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	}
 	mut s := t.sub_slots[worker_id]
 	stdatomic.sub_u64(&t.active_class_jobs, 1)
-	s.mu.lock()
 	stdatomic.store_u64(&s.has_work, 0)
-	s.closing = true
-	for s.active_helpers > 0 {
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 && !s.helped {
+		s.mu.lock()
+		if s.active_helpers == 0 {
+			s.closing = true
+			s.file_idx = -1
+			s.members = []mem.NodeId{}
+			s.total_members = 0
+			s.helper_recheck = false
+			s.mu.unlock()
+			return empty_checker_diags, false
+		}
 		s.mu.unlock()
-		time.sleep(10 * time.microsecond)
+	}
+	s.mu.lock()
+	s.closing = true
+	mut wait_us := i64(1)
+	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
+		s.mu.unlock()
+		time.sleep(wait_us * time.microsecond)
+		if wait_us < 10 {
+			wait_us *= 2
+		}
 		s.mu.lock()
 	}
 	s.file_idx = -1
@@ -1015,6 +1035,7 @@ pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
 			continue
 		}
 		s.active_helpers++
+		stdatomic.add_u64(&s.active_helpers_atomic, 1)
 		s.helped = true
 		fidx := s.file_idx
 		cnode := s.class_node
@@ -1047,6 +1068,7 @@ pub fn (mut t FilePartTracker) finish_stolen_class_members(mut slot ActiveClassJ
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
 	}
+	stdatomic.sub_u64(&slot.active_helpers_atomic, 1)
 	slot.mu.unlock()
 }
 
@@ -1071,6 +1093,7 @@ pub fn (mut t FilePartTracker) begin_block_stmts(worker_id int, file_idx int, ct
 	s.total_stmts = stmts.len
 	stdatomic.store_u64(&s.next_stmt, 0)
 	s.active_helpers = 0
+	stdatomic.store_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
@@ -1088,12 +1111,29 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	}
 	mut s := t.block_slots[worker_id]
 	stdatomic.sub_u64(&t.active_block_jobs, 1)
-	s.mu.lock()
 	stdatomic.store_u64(&s.has_work, 0)
-	s.closing = true
-	for s.active_helpers > 0 {
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 && !s.helped {
+		s.mu.lock()
+		if s.active_helpers == 0 {
+			s.closing = true
+			s.file_idx = -1
+			s.stmts = []mem.NodeId{}
+			s.total_stmts = 0
+			s.helper_recheck = false
+			s.mu.unlock()
+			return empty_checker_diags, false
+		}
 		s.mu.unlock()
-		time.sleep(10 * time.microsecond)
+	}
+	s.mu.lock()
+	s.closing = true
+	mut wait_us := i64(1)
+	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
+		s.mu.unlock()
+		time.sleep(wait_us * time.microsecond)
+		if wait_us < 10 {
+			wait_us *= 2
+		}
 		s.mu.lock()
 	}
 	s.file_idx = -1
@@ -1122,6 +1162,7 @@ pub fn (mut t FilePartTracker) try_steal_block_stmts() ?StolenBlockJob {
 			continue
 		}
 		s.active_helpers++
+		stdatomic.add_u64(&s.active_helpers_atomic, 1)
 		s.helped = true
 		fidx := s.file_idx
 		cfn := s.ctx_fn_node
@@ -1150,6 +1191,7 @@ pub fn (mut t FilePartTracker) finish_stolen_block_stmts(mut slot ActiveBlockJob
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
 	}
+	stdatomic.sub_u64(&slot.active_helpers_atomic, 1)
 	slot.mu.unlock()
 }
 
@@ -1209,6 +1251,26 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 	return s
 }
 
+@[inline]
+pub fn (t &FilePartTracker) slot_has_active_stmt_helpers(worker_id int) bool {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return false
+	}
+	return stdatomic.load_u64(&t.slots[worker_id].active_helpers_atomic) > 0
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) begin_close_file_stmts(worker_id int) {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return
+	}
+	mut s := t.slots[worker_id]
+	stdatomic.store_u64(&s.has_work, 0)
+	s.mu.lock()
+	s.closing = true
+	s.mu.unlock()
+}
+
 @[direct_array_access]
 pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic, bool) {
 	if worker_id < 0 || worker_id >= t.slots.len {
@@ -1232,9 +1294,13 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	}
 	s.mu.lock()
 	s.closing = true
+	mut wait_us := i64(1)
 	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
 		s.mu.unlock()
-		time.sleep(10 * time.microsecond)
+		time.sleep(wait_us * time.microsecond)
+		if wait_us < 10 {
+			wait_us *= 2
+		}
 		s.mu.lock()
 	}
 	mut extra := []diag.Diagnostic{}
