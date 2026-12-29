@@ -3309,9 +3309,35 @@ fn (mut c Checker) get_or_build_large_union_lit_entry_slow(target mem.TypeId, td
 	return entry
 }
 
+@[inline]
+fn is_plain_prim_lit_union(td &TypeData) bool {
+	return (td.flags & tf_enum_literal) == 0 && td.scalar2 != 0
+		&& (TypeFlags(td.scalar2) & (tf_any_or_unknown | tf_enum | tf_enum_literal | tf_object | tf_union | tf_intersection | tf_instantiable | tf_non_primitive)) == 0
+}
+
+@[inline]
+fn plain_lit_union_disjoint(td &TypeData, sf TypeFlags) bool {
+	if (sf & tf_literal) == 0 || !is_plain_prim_lit_union(td) {
+		return false
+	}
+	need := if (sf & tf_string_literal) != 0 {
+		tf_string_or_literal
+	} else if (sf & tf_number_literal) != 0 {
+		tf_number_or_literal
+	} else if (sf & tf_big_int_literal) != 0 {
+		tf_big_int_or_literal
+	} else {
+		tf_boolean_or_literal
+	}
+	return (TypeFlags(td.scalar2) & need) == 0
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, t_ptr &mem.TypeId, mut state RelationState) ?Ternary {
 	sf := sd.flags
+	if plain_lit_union_disjoint(td, sf) {
+		return .false_
+	}
 	is_fresh := (sd.object_flags & of_fresh_literal) != 0
 	alt_lit := if is_fresh && sd.type0 != mem.nil_type_id {
 		sd.type0
@@ -3431,6 +3457,9 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.Ty
 			mut state)
 	}
 	sf := sd.flags
+	if plain_lit_union_disjoint(td, sf) {
+		return .false_
+	}
 	is_fresh := (sd.object_flags & of_fresh_literal) != 0
 	alt_lit := if is_fresh && sd.type0 != mem.nil_type_id {
 		sd.type0
@@ -3464,6 +3493,9 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.Ty
 				return .true_
 			}
 		}
+	}
+	if (sf & tf_literal) != 0 && is_plain_prim_lit_union(td) {
+		return .false_
 	}
 	return c.relate_union_all_plain_prim_slow(target, td, t_ptr)
 }
@@ -4353,10 +4385,10 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		return 0
 	}
 	mut claimed_var := false
-	if !c.in_variance_probe && !isnil(vc) {
+	if !c.in_variance_probe && !isnil(vc) && n <= 7 && c.sig_rel_depth == 0 {
 		mut mvc := unsafe { vc }
 		claimed_var = mvc.try_begin(target_type, c.worker_id, c.cancel)
-		if !claimed_var && n <= 7 {
+		if !claimed_var {
 			if sc := vc.get_cached(target_type) {
 				c.type_variances.set(u64(target_type), sc)
 				return sc
@@ -6003,6 +6035,11 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 {
 		return .true_
 	}
+	if state.error_node == mem.nil_node_id
+		&& ((tm.call_sigs_len > 0 && sm.call_sigs_len == 0)
+			|| (tm.ctor_sigs_len > 0 && sm.ctor_sigs_len == 0)) {
+		return .false_
+	}
 
 	sm_ptr := c.store.props.view_ptr(sm.props_start, sm.props_len)
 	tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
@@ -6060,7 +6097,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			&& state.override_count == 0
 		if state.error_node == mem.nil_node_id && tm.props_len >= 4 && !isnil(sm_ptr)
 			&& !isnil(tm_ptr) && tm.has_required_prop && !is_comp && !sm.has_string_index
-			&& !has_fn_apparent && sm.props_len < tm.props_len {
+			&& !has_fn_apparent && (sm.props_len < tm.props_len || use_s_lin) {
 			mut p_next := u32(0)
 			for pti in 0 .. tm.props_len {
 				ptp := unsafe { &tm_ptr[pti] }
