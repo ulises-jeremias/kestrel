@@ -1306,8 +1306,15 @@ fn (mut p Parser) is_arrow_function_slow() bool {
 						p.not_parenthesized_arrow.insert(start_pos)
 						return false
 					}
-				} else if t2 != .colon_token && t2 != .comma_token && t2 != .question_token
-					&& t2 != .equals_token {
+				} else if t2 == .question_token {
+					t3 := p.sc.scan()
+					p.sc.rewind(m)
+					if t3 != .colon_token && t3 != .comma_token && t3 != .equals_token
+						&& t3 != .close_paren_token {
+						p.not_parenthesized_arrow.insert(start_pos)
+						return false
+					}
+				} else if t2 != .colon_token && t2 != .comma_token && t2 != .equals_token {
 					p.sc.rewind(m)
 					p.not_parenthesized_arrow.insert(start_pos)
 					return false
@@ -1319,6 +1326,8 @@ fn (mut p Parser) is_arrow_function_slow() bool {
 			}
 		}
 		is_arrow := p.look_ahead_bool(fn (mut p Parser) bool {
+			prev_diags := p.diagnostics.len
+			allow_ambig := p.token == .open_paren_token && p.is_unambiguous_paren_arrow_head()
 			if p.token == .less_than_token {
 				if p.language_variant == .jsx {
 					// In TSX, `<T,>(` or `<T extends U>(` is generic arrow; `<Tag>` is JSX
@@ -1335,7 +1344,6 @@ fn (mut p Parser) is_arrow_function_slow() bool {
 						return false
 					}
 				}
-				prev_diags := p.diagnostics.len
 				p.try_parse_type_parameters()
 				if p.diagnostics.len > prev_diags {
 					return false
@@ -1344,9 +1352,16 @@ fn (mut p Parser) is_arrow_function_slow() bool {
 			if p.token != .open_paren_token {
 				return false
 			}
-			p.parse_parameter_list()
+			_, close_ok := p.parse_parameter_list_checked()
+			if !allow_ambig && !close_ok {
+				return false
+			}
 			if p.token == .colon_token {
+				diags_before_ret := p.diagnostics.len
 				p.parse_return_type(.colon_token)
+				if !allow_ambig && p.diagnostics.len > diags_before_ret {
+					return false
+				}
 			}
 			return p.token == .equals_greater_than_token && !p.sc.has_preceding_line_break()
 		})
@@ -1358,12 +1373,42 @@ fn (mut p Parser) is_arrow_function_slow() bool {
 	return false
 }
 
+@[noinline]
+fn (mut p Parser) is_unambiguous_paren_arrow_head() bool {
+	m := p.sc.mark()
+	t1 := p.sc.scan()
+	mut res := false
+	if t1 == .close_paren_token {
+		t2 := p.sc.scan()
+		res = t2 == .colon_token || t2 == .open_brace_token || t2 == .equals_greater_than_token
+	} else if t1 == .dot_dot_dot_token {
+		res = true
+	} else if ast.is_modifier_kind(t1) && t1 != .async_keyword {
+		t2 := p.sc.scan()
+		if t2 == .identifier || ast.is_contextual_keyword_kind(t2) {
+			res = t2 != .as_keyword
+		}
+	} else if t1 == .identifier || ast.is_contextual_keyword_kind(t1) {
+		t2 := p.sc.scan()
+		if t2 == .colon_token {
+			res = true
+		} else if t2 == .question_token {
+			t3 := p.sc.scan()
+			res = t3 == .colon_token || t3 == .comma_token || t3 == .equals_token
+				|| t3 == .close_paren_token
+		}
+	}
+	p.sc.rewind(m)
+	return res
+}
+
 fn (mut p Parser) is_arrow_function_after_async() bool {
 	if p.is_identifier() {
 		return p.next_token() == .equals_greater_than_token && !p.sc.has_preceding_line_break()
 	}
+	prev_diags := p.diagnostics.len
+	allow_ambig := p.token == .open_paren_token && p.is_unambiguous_paren_arrow_head()
 	if p.token == .less_than_token {
-		prev_diags := p.diagnostics.len
 		p.try_parse_type_parameters()
 		if p.diagnostics.len > prev_diags {
 			return false
@@ -1375,10 +1420,17 @@ fn (mut p Parser) is_arrow_function_after_async() bool {
 	saved := p.context_flags
 	p.context_flags |= ast.nf_await_context
 	p.context_flags &= ~ast.nf_yield_context
-	p.parse_parameter_list()
+	_, close_ok := p.parse_parameter_list_checked()
 	p.context_flags = saved
+	if !allow_ambig && !close_ok {
+		return false
+	}
 	if p.token == .colon_token {
+		diags_before_ret := p.diagnostics.len
 		p.parse_return_type(.colon_token)
+		if !allow_ambig && p.diagnostics.len > diags_before_ret {
+			return false
+		}
 	}
 	return p.token == .equals_greater_than_token && !p.sc.has_preceding_line_break()
 }
@@ -1440,13 +1492,19 @@ fn (mut p Parser) parse_decorator() mem.NodeId {
 }
 
 fn (mut p Parser) parse_parameter_list() mem.NodeListId {
+	params, _ := p.parse_parameter_list_checked()
+	return params
+}
+
+fn (mut p Parser) parse_parameter_list_checked() (mem.NodeListId, bool) {
 	open_pos := p.token_pos()
 	if !p.parse_expected(.open_paren_token) {
-		return p.factory.new_empty_node_list(open_pos, open_pos)
+		return p.factory.new_empty_node_list(open_pos, open_pos), false
 	}
 	params := p.parse_delimited_list(.parameters, parse_parameter_cb, false)
+	close_ok := p.token == .close_paren_token
 	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
-	return params
+	return params, close_ok
 }
 
 fn parse_parameter_cb(mut p Parser) mem.NodeId {

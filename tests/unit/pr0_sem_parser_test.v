@@ -134,3 +134,24 @@ type T = [string?, number];
 	}
 	assert sf.parse_diagnostics.len == 0
 }
+
+fn test_pr0_ambiguous_arrow_lookahead_in_const_initializers() {
+	src := '
+const actionViewItemProvider = <IActionViewItemProvider>(action => {});
+const byokProxyService: IByokLmProxyService = {
+	_serviceBrand: undefined,
+	start: async () => ({ baseUrl: "http://127.0.0.1:1", providerBaseUrl: vendor => vendor, dispose: () => {} }),
+} as IByokLmProxyService;
+const sources = ["first", "second"].map((id): IProvider => ({
+	id,
+	query: async options => ({ items: [options], total: 1 }),
+}));
+const condExpr = (cond ? a : b);
+const asyncCallWithObj = async({ k: 1, cb: v => v });
+'
+	mut sf := parse_with_kind(src, 'vscode_arrow_lookahead.ts', .ts)
+	defer {
+		sf.free()
+	}
+	assert sf.parse_diagnostics.len == 0, 'unexpected parse diagnostics: ${diag_line_col_codes(sf)}'
+}
