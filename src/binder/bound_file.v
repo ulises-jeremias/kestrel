@@ -139,8 +139,8 @@ fn (mut b BoundFile) ensure_local_symbol() {
 			mut hint := if !isnil(b.sf) { b.sf.node_count / 96 } else { 4 }
 			if hint < 4 {
 				hint = 4
-			} else if hint > 512 {
-				hint = 512
+			} else if hint > 256 {
+				hint = 256
 			}
 			b.u_local_sym = new_unmanaged_map_u32(hint)
 		} else {
@@ -157,8 +157,8 @@ fn (mut b BoundFile) ensure_locals() {
 			mut hint := if !isnil(b.sf) { b.sf.node_count / 24 } else { 4 }
 			if hint < 4 {
 				hint = 4
-			} else if hint > 2048 {
-				hint = 2048
+			} else if hint > 512 {
+				hint = 512
 			}
 			b.u_locals = new_unmanaged_map_u32(hint)
 		} else {
@@ -175,8 +175,8 @@ fn (mut b BoundFile) ensure_next_container() {
 			mut hint := if !isnil(b.sf) { b.sf.node_count / 96 } else { 4 }
 			if hint < 4 {
 				hint = 4
-			} else if hint > 512 {
-				hint = 512
+			} else if hint > 128 {
+				hint = 128
 			}
 			b.u_next_cont = new_unmanaged_map_u32(hint)
 		} else {
@@ -193,8 +193,8 @@ fn (mut b BoundFile) ensure_end_flow() {
 			mut hint := if !isnil(b.sf) { b.sf.node_count / 32 } else { 4 }
 			if hint < 4 {
 				hint = 4
-			} else if hint > 2048 {
-				hint = 2048
+			} else if hint > 256 {
+				hint = 256
 			}
 			b.u_end_flow = new_unmanaged_map_u32(hint)
 		} else {
@@ -237,11 +237,11 @@ fn (mut b BoundFile) ensure_added_flags() {
 
 fn (mut b BoundFile) node_to_added_flags_init() {
 	if b.use_unmanaged_maps {
-		mut hint := if !isnil(b.sf) { b.sf.node_count / 20 } else { 4 }
+		mut hint := if !isnil(b.sf) { b.sf.node_count / 32 } else { 4 }
 		if hint < 4 {
 			hint = 4
-		} else if hint > 2048 {
-			hint = 2048
+		} else if hint > 256 {
+			hint = 256
 		}
 		b.u_add_flags = new_unmanaged_map_u32(hint)
 	} else {
@@ -335,6 +335,17 @@ pub fn (mut b BoundFile) set_next_container(node mem.NodeId, next mem.NodeId) {
 @[inline]
 pub fn (mut b BoundFile) set_flow(node mem.NodeId, flow mem.FlowId) {
 	if _likely_(b.use_unmanaged_maps) {
+		if !isnil(b.flows.dense_ptr) {
+			if !isnil(b.sf) && !b.sf.tree_freed && int(node) + 5 < b.sf.tree.pool.words.len {
+				uid := b.sf.tree.node_uid(node)
+				if int(uid) < b.flows.dense_cap {
+					unsafe {
+						b.flows.dense_ptr[uid] = flow
+					}
+				}
+			}
+			return
+		}
 		b.u_flow.set(u32(node), u32(flow))
 		return
 	}
@@ -344,6 +355,17 @@ pub fn (mut b BoundFile) set_flow(node mem.NodeId, flow mem.FlowId) {
 @[inline]
 pub fn (mut b BoundFile) set_flow_nonzero(node mem.NodeId, flow mem.FlowId) {
 	if _likely_(b.use_unmanaged_maps) {
+		if !isnil(b.flows.dense_ptr) {
+			if !isnil(b.sf) && !b.sf.tree_freed && int(node) + 5 < b.sf.tree.pool.words.len {
+				uid := b.sf.tree.node_uid(node)
+				if int(uid) < b.flows.dense_cap {
+					unsafe {
+						b.flows.dense_ptr[uid] = flow
+					}
+				}
+			}
+			return
+		}
 		b.u_flow.set_nonzero(u32(node), u32(flow))
 		return
 	}
@@ -353,6 +375,17 @@ pub fn (mut b BoundFile) set_flow_nonzero(node mem.NodeId, flow mem.FlowId) {
 @[inline]
 pub fn (mut b BoundFile) delete_flow(node mem.NodeId) {
 	if b.use_unmanaged_maps {
+		if !isnil(b.flows.dense_ptr) {
+			if !isnil(b.sf) && !b.sf.tree_freed && int(node) + 5 < b.sf.tree.pool.words.len {
+				uid := b.sf.tree.node_uid(node)
+				if int(uid) < b.flows.dense_cap {
+					unsafe {
+						b.flows.dense_ptr[uid] = mem.nil_flow_id
+					}
+				}
+			}
+			return
+		}
 		b.u_flow.clear_val(u32(node))
 	} else {
 		b.node_to_flow.delete(u32(node))
@@ -553,6 +586,15 @@ pub fn (b &BoundFile) flow_of(node mem.NodeId) mem.FlowId {
 		return mem.nil_flow_id
 	}
 	if _likely_(b.use_unmanaged_maps) {
+		if !isnil(b.flows.dense_ptr) {
+			if !isnil(b.sf) && !b.sf.tree_freed && int(node) + 5 < b.sf.tree.pool.words.len {
+				uid := b.sf.tree.node_uid(node)
+				if int(uid) < b.flows.dense_cap {
+					return unsafe { b.flows.dense_ptr[uid] }
+				}
+			}
+			return mem.nil_flow_id
+		}
 		return mem.FlowId(b.u_flow.get_or_zero(u32(node)))
 	}
 	return b.flow_of_managed(node)
@@ -933,34 +975,34 @@ pub fn (mut b BoundFile) freeze() {
 	b.symbols.freeze()
 	b.symbol_tables.freeze()
 	if b.unmanaged_decl_arena {
-		shrink_unmanaged_array_slack(mut b.decl_arena, 1024)
+		shrink_unmanaged_array_slack(mut b.decl_arena, 64)
 	}
 	if b.use_unmanaged_maps {
-		b.u_sym.shrink_to_fit_readonly_floor(128)
-		b.u_flow.shrink_to_fit_readonly_floor(128)
+		b.u_sym.shrink_to_fit_readonly_floor(16)
+		b.u_flow.shrink_to_fit_readonly_floor(16)
 		if (b.lazy_init_mask & bf_map_locals) != 0 {
-			b.u_locals.shrink_to_fit_readonly_floor(128)
+			b.u_locals.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_local_symbol) != 0 {
-			b.u_local_sym.shrink_to_fit_readonly_floor(128)
+			b.u_local_sym.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_next_container) != 0 {
-			b.u_next_cont.shrink_to_fit_readonly_floor(512)
+			b.u_next_cont.shrink_to_fit_readonly_floor(16)
 		}
 		if (b.lazy_init_mask & bf_map_end_flow) != 0 {
-			b.u_end_flow.shrink_to_fit_readonly_floor(128)
+			b.u_end_flow.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_return_flow) != 0 {
-			b.u_ret_flow.shrink_to_fit_readonly_floor(128)
+			b.u_ret_flow.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_fallthrough_flow) != 0 {
-			b.u_fall_flow.shrink_to_fit_readonly_floor(128)
+			b.u_fall_flow.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_added_flags) != 0 {
-			b.u_add_flags.shrink_to_fit_readonly_floor(128)
+			b.u_add_flags.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
-			b.u_clr_flags.shrink_to_fit_readonly_floor(128)
+			b.u_clr_flags.shrink_to_fit_readonly_floor(8)
 		}
 	}
 }

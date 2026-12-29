@@ -639,9 +639,19 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	out.has_flow_alias_bloom = false
 	out.atom_bloom_ptr = unsafe { nil }
 	out.atom_bloom_mask = 0
+	mem.pin_compact_arena()
 	out.u_sym = new_unmanaged_map_u32(est_syms)
 	if est_flow_map > 0 {
-		out.u_flow = new_unmanaged_map_u32(est_flow_map)
+		max_uid := if !isnil(sf) && sf.tree.next_id > 1 {
+			int(sf.tree.next_id - 1)
+		} else {
+			sf.node_count
+		}
+		if max_uid > 0 && est_flow_map * 3 >= max_uid {
+			init_flow_dense_by_node(mut out.flows, max_uid)
+		} else {
+			out.u_flow = new_unmanaged_map_u32(est_flow_map)
+		}
 	}
 
 	mut b := Binder{
@@ -1870,7 +1880,7 @@ fn (mut b Binder) bind_identifier_flow_managed(child mem.NodeId) {
 fn (mut b Binder) bind_identifier_child(child mem.NodeId, fl ast.NodeFlags, words &u32) {
 	if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 		if _likely_(b.bound.use_unmanaged_maps) {
-			b.bound.u_flow.set_nonzero(u32(child), u32(b.current_flow))
+			b.bound.set_flow_nonzero(child, b.current_flow)
 		} else {
 			b.bind_identifier_flow_managed(child)
 		}

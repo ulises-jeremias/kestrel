@@ -909,9 +909,6 @@ pub fn init_node_slab_pool_into(mut p NodeSlabPool, initial_words int) {
 	cap := if initial_words < 64 { 64 } else { initial_words }
 	alloc_bytes := uint(cap + 8) * 4
 	ptr := unsafe { &u32(alloc_noscan_raw(alloc_bytes)) }
-	if _unlikely_(u64(alloc_bytes) >= populate_write_min_bytes) {
-		madvise_populate_write(voidptr(ptr), u64(alloc_bytes))
-	}
 	unsafe {
 		q := &u64(ptr)
 		q[0] = 0

@@ -42,8 +42,10 @@ pub fn purge_allocator_pages() bool {
 			return false
 		}
 		mc := unsafe { MallctlFn(fptr) }
-		rc := unsafe { mc(c'arena.4096.purge', nil, nil, nil, 0) }
-		return rc == 0
+		unsafe {
+			_ = mc(c'thread.tcache.flush', nil, nil, nil, 0)
+			return mc(c'arena.4096.purge', nil, nil, nil, 0) == 0
+		}
 	}
 	return false
 }

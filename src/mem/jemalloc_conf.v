@@ -14,11 +14,16 @@ $if linux && !freestanding && !syscalls {
 
 type JeMallctlFn = fn (&char, voidptr, &uint, voidptr, uint) int
 
+@[noalloc]
+fn C.kestrel_claim_thread_arena_pin() bool
+
 struct JemallocCtlState {
 mut:
-	init_state i64 // 0 = uninit, 2 = resolved
-	mu         sync.Mutex
-	fn_ptr     voidptr
+	init_state  i64 // 0 = uninit, 2 = resolved
+	mu          sync.Mutex
+	fn_ptr      voidptr
+	compact_cap u32
+	arena_rr    u64
 }
 
 const je_ctl_state = &JemallocCtlState{}
@@ -91,6 +96,48 @@ pub fn purge_allocator_pages() bool {
 	return false
 }
 
+// flush_caller_tcache flushes the calling thread's jemalloc tcache bins.
+@[inline]
+pub fn flush_caller_tcache() bool {
+	$if linux && !freestanding && !syscalls {
+		fptr := resolve_je_mallctl()
+		if isnil(fptr) {
+			return false
+		}
+		mc := unsafe { JeMallctlFn(fptr) }
+		return unsafe { mc(c'thread.tcache.flush', nil, nil, nil, 0) == 0 }
+	}
+	return false
+}
+
+// pin_compact_arena binds each worker thread once to one of the first 4 jemalloc
+// arenas (0..3) when narenas > 4 and MALLOC_CONF is unset, cutting per-arena slab
+// and dirty-page fragmentation without hurting multi-thread throughput.
+@[noinline]
+pub fn pin_compact_arena() {
+	$if linux && !freestanding && !syscalls {
+		if !C.kestrel_claim_thread_arena_pin() {
+			return
+		}
+		mut st := unsafe { je_ctl_state }
+		if st.compact_cap == 0 {
+			return
+		}
+		fptr := resolve_je_mallctl()
+		if isnil(fptr) {
+			return
+		}
+		mc := unsafe { JeMallctlFn(fptr) }
+		idx := atomic_fetch_add_rlx_u64(&st.arena_rr, 1)
+		mut next_arena := u32(idx & u64(st.compact_cap - 1))
+		mut old_arena := u32(0)
+		mut sz := uint(sizeof(old_arena))
+		unsafe {
+			_ = mc(c'thread.arena', &old_arena, &sz, &next_arena, sizeof(next_arena))
+		}
+	}
+}
+
 // allocator_mem_stats returns (allocated, active, resident) bytes from jemalloc, or (0,0,0).
 pub fn allocator_mem_stats() (u64, u64, u64) {
 	$if linux && !freestanding && !syscalls {
@@ -119,11 +166,9 @@ pub fn allocator_mem_stats() (u64, u64, u64) {
 }
 
 fn init() {
-	// Default one-shot compilation disables mid-run dirty/muzzy madvise(MADV_DONTNEED)
-	// purges (-1, -1) to eliminate kernel TLB/page-fault stalls; long-lived LSP/--watch
-	// callers still adjust decay explicitly via configure_allocator_decay().
-	// Respect explicit MALLOC_CONF overrides and skip per-arena mallctl loops when
-	// je_malloc_conf already configured (-1, -1).
+	// Respect explicit MALLOC_CONF overrides; otherwise enable bounded dirty decay (10ms)
+	// and disable muzzy retention (0ms) so freed phase buffers (leaf ASTs, retired shards,
+	// temporary parse/bind slabs) return to the OS before peak RSS without mid-burst churn.
 	$if linux && !freestanding && !syscalls {
 		if !isnil(unsafe { C.getenv(c'MALLOC_CONF') }) {
 			return
@@ -131,18 +176,14 @@ fn init() {
 		fptr := resolve_je_mallctl()
 		if !isnil(fptr) {
 			mc := unsafe { JeMallctlFn(fptr) }
-			mut cur_d := i64(0)
-			mut cur_m := i64(0)
-			mut dsz := uint(sizeof(cur_d))
-			mut msz := uint(sizeof(cur_m))
-			if unsafe {
-				mc(c'arenas.dirty_decay_ms', &cur_d, &dsz, nil, 0) == 0
-					&& mc(c'arenas.muzzy_decay_ms', &cur_m, &msz, nil, 0) == 0
-					&& cur_d == -1 && cur_m == -1
-			} {
-				return
+			mut narenas := u32(0)
+			mut nsz := uint(sizeof(narenas))
+			if unsafe { mc(c'arenas.narenas', &narenas, &nsz, nil, 0) } == 0 && narenas > 4 {
+				mut st := unsafe { je_ctl_state }
+				st.compact_cap = 4
 			}
 		}
 	}
-	_ = configure_allocator_decay(-1, -1)
+	_ = configure_allocator_decay(10, 0)
+	pin_compact_arena()
 }

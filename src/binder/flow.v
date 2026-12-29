@@ -58,6 +58,8 @@ pub struct FlowPool {
 pub mut:
 	nodes     []FlowNode
 	list_buf  []mem.FlowId
+	dense_ptr &mem.FlowId = unsafe { nil }
+	dense_cap int
 	unmanaged bool
 }
 
@@ -65,6 +67,8 @@ pub fn init_flow_pool_into(mut p FlowPool, cap int) {
 	if cap <= 0 {
 		p.nodes = unsafe { empty_flow_nodes }
 		p.list_buf = unsafe { empty_flow_ids }
+		p.dense_ptr = unsafe { nil }
+		p.dense_cap = 0
 		p.unmanaged = true
 		return
 	}
@@ -83,7 +87,18 @@ pub fn init_flow_pool_into(mut p FlowPool, cap int) {
 	}
 	p.nodes = nodes
 	p.list_buf = unsafe { empty_flow_ids }
+	p.dense_ptr = unsafe { nil }
+	p.dense_cap = 0
 	p.unmanaged = true
+}
+
+pub fn init_flow_dense_by_node(mut p FlowPool, max_uid int) {
+	if max_uid <= 0 {
+		return
+	}
+	cap := max_uid + 1
+	p.dense_ptr = mem.alloc_noscan_array[mem.FlowId](cap)
+	p.dense_cap = cap
 }
 
 pub fn new_flow_pool(cap int) FlowPool {
@@ -559,11 +574,16 @@ pub fn (mut p FlowPool) freeze() {
 	if !p.unmanaged {
 		return
 	}
-	shrink_unmanaged_array_slack(mut p.nodes, 1024)
-	shrink_unmanaged_array_slack(mut p.list_buf, 1024)
+	shrink_unmanaged_array_slack(mut p.nodes, 128)
+	shrink_unmanaged_array_slack(mut p.list_buf, 128)
 }
 
 pub fn (mut p FlowPool) free_unmanaged() {
+	if !isnil(p.dense_ptr) {
+		mem.free_noscan(p.dense_ptr)
+		p.dense_ptr = unsafe { nil }
+		p.dense_cap = 0
+	}
 	if !p.unmanaged {
 		return
 	}
@@ -583,6 +603,11 @@ pub fn (mut p FlowPool) free_unmanaged() {
 }
 
 pub fn (mut p FlowPool) free() {
+	if !isnil(p.dense_ptr) {
+		mem.free_noscan(p.dense_ptr)
+		p.dense_ptr = unsafe { nil }
+		p.dense_cap = 0
+	}
 	if p.unmanaged {
 		p.free_unmanaged()
 		return

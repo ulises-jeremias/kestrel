@@ -427,9 +427,11 @@ fn (mut p SymbolTablePool) promote_small(table_id SymbolTableId) {
 	off := int(tbl.small_off)
 	cap_was := int(tbl.small_cap)
 	if p.unmanaged_tables {
-		mut m := new_unmanaged_map_u32(if n < 8 { 8 } else { n * 2 })
-		mut k_arr := make_unmanaged_array_raw[mem.AtomId](if n < 8 { 8 } else { n * 2 }, n)
-		mut v_arr := make_unmanaged_array_raw[mem.SymbolId](if n < 8 { 8 } else { n * 2 }, n)
+		init_m := if n < 8 { 8 } else { n + 4 }
+		init_kv := if n < 8 { 8 } else { n * 2 }
+		mut m := new_unmanaged_map_u32(init_m)
+		mut k_arr := make_unmanaged_array_raw[mem.AtomId](init_kv, n)
+		mut v_arr := make_unmanaged_array_raw[mem.SymbolId](init_kv, n)
 		for i := 0; i < n; i++ {
 			k := p.arena_keys[off + i]
 			v := p.arena_vals[off + i]
@@ -959,7 +961,7 @@ pub fn (mut p SymbolTablePool) freeze() {
 		if p.overflow[i].u_vals.cap > 0 {
 			shrink_unmanaged_array(mut p.overflow[i].u_vals)
 		}
-		p.overflow[i].u_entries.shrink_to_fit_readonly()
+		p.overflow[i].u_entries.shrink_to_fit_readonly_floor(16)
 	}
 }
 
