@@ -1625,7 +1625,6 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 				code, true)
 		}
 	}
-	can_write_pure := can_pure_l1 && c.rel_scratch_used == 0
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
 	dseq0 := c.def_cycle_seq
@@ -1658,11 +1657,11 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 		}
 		return false
 	}
-	if can_write_pure && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
-		&& c.def_cycle_seq == dseq0 {
-		if fast_res != .false_ {
+	if can_pure_l1 && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
+		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0 {
+		if fast_res == .true_ {
 			c.rel_pure_l1_set(source, target, .assignable, true)
-		} else if c.rules.cycle_seq == cyc0 {
+		} else if fast_res == .false_ {
 			c.rel_pure_l1_set(source, target, .assignable, false)
 		}
 	}
@@ -1903,7 +1902,6 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			}
 		}
 	}
-	can_write_pure := can_pure_l1 && c.rel_scratch_used == 0
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
 	dseq0 := c.def_cycle_seq
@@ -1942,11 +1940,11 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		_ = prof_rel_t0
 		return false
 	}
-	if can_write_pure && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
-		&& c.def_cycle_seq == dseq0 {
-		if fast_res != .false_ {
+	if can_pure_l1 && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
+		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0 {
+		if fast_res == .true_ {
 			c.rel_pure_l1_set(source, target, kind, true)
-		} else if c.rules.cycle_seq == cyc0 {
+		} else if fast_res == .false_ {
 			c.rel_pure_l1_set(source, target, kind, false)
 		}
 	}
