@@ -1396,37 +1396,325 @@ fn (mut env ProgramEnv) copy_reexport_aug_edges_to_target(target GlobalSymbolId,
 }
 
 @[direct_array_access; noinline]
+fn (mut env ProgramEnv) follow_single_alias_decl(d SymbolDecl, cur_in GlobalSymbolId) (GlobalSymbolId, GlobalSymbolId) {
+	sf := env.source_file(d.file_id)
+	if isnil(sf) {
+		return nil_global_symbol_id, nil_global_symbol_id
+	}
+	dk := sf.kind(d.node)
+	mut first_target := nil_global_symbol_id
+	if dk == .namespace_import {
+		ic := sf.tree.parent(d.node)
+		imp_decl := sf.tree.parent(ic)
+		mod_spec := sf.tree.get_node_field_row(imp_decl, &ast.slot_module_specifier)
+		if mod_spec == mem.nil_node_id {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		spec_txt := sf.tree.literal_text(mod_spec)
+		target_fid := env.resolve_import_node(d.file_id, mod_spec, spec_txt)
+		if target_fid != mem.nil_file_id {
+			t_idx := env.file_index(target_fid)
+			if t_idx >= 0 {
+				first_target = env.module_symbols[t_idx]
+			}
+		} else if spec_txt != '' {
+			first_target = env.lookup_ambient_module(strip_quotes(spec_txt))
+		}
+		return first_target, first_target
+	}
+	if dk == .import_clause {
+		imp_decl := sf.tree.parent(d.node)
+		mod_spec := sf.tree.get_node_field_row(imp_decl, &ast.slot_module_specifier)
+		if mod_spec == mem.nil_node_id {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		spec_txt := sf.tree.literal_text(mod_spec)
+		target_fid := env.resolve_import_node(d.file_id, mod_spec, spec_txt)
+		mut t_mod := nil_global_symbol_id
+		if target_fid != mem.nil_file_id {
+			t_idx := env.file_index(target_fid)
+			if t_idx >= 0 {
+				t_mod = env.module_symbols[t_idx]
+			}
+		} else if spec_txt != '' {
+			t_mod = env.lookup_ambient_module(strip_quotes(spec_txt))
+		}
+		if t_mod == nil_global_symbol_id {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		if exp_d := env.get_export(t_mod, env.intern_atom('default')) {
+			first_target = exp_d
+		} else if exp_eq := env.get_export(t_mod, env.intern_atom(binder.internal_symbol_name_export_equals)) {
+			first_target = exp_eq
+		} else {
+			first_target = env.lookup_module_export_for_merge(t_mod, 'default', 0)
+			if first_target == nil_global_symbol_id {
+				first_target = env.lookup_module_export_for_merge(t_mod,
+					binder.internal_symbol_name_export_equals, 0)
+			}
+		}
+		if first_target == nil_global_symbol_id || first_target == cur_in {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		return first_target, env.follow_reexport_alias(first_target)
+	}
+	if dk == .import_specifier {
+		named_imps := sf.tree.parent(d.node)
+		ic := sf.tree.parent(named_imps)
+		imp_decl := sf.tree.parent(ic)
+		mod_spec := sf.tree.get_node_field_row(imp_decl, &ast.slot_module_specifier)
+		if mod_spec == mem.nil_node_id {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		spec_txt := sf.tree.literal_text(mod_spec)
+		target_fid := env.resolve_import_node(d.file_id, mod_spec, spec_txt)
+		mut t_mod := nil_global_symbol_id
+		if target_fid != mem.nil_file_id {
+			t_idx := env.file_index(target_fid)
+			if t_idx >= 0 {
+				t_mod = env.module_symbols[t_idx]
+			}
+		} else if spec_txt != '' {
+			t_mod = env.lookup_ambient_module(strip_quotes(spec_txt))
+		}
+		if t_mod == nil_global_symbol_id {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		prop_name := sf.tree.get_node_field_row(d.node, &ast.slot_property_name)
+		orig_name := sf.tree.text_of(if prop_name != mem.nil_node_id {
+			prop_name
+		} else {
+			sf.tree.name_of(d.node)
+		})
+		if exp_s := env.get_export(t_mod, env.intern_atom(orig_name)) {
+			first_target = exp_s
+		} else {
+			first_target = env.lookup_module_export_for_merge(t_mod, orig_name, 0)
+		}
+		if first_target == nil_global_symbol_id || first_target == cur_in {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		return first_target, env.follow_reexport_alias(first_target)
+	}
+	if dk != .export_specifier {
+		return nil_global_symbol_id, nil_global_symbol_id
+	}
+	named_exps := sf.tree.parent(d.node)
+	exp_decl := sf.tree.parent(named_exps)
+	mod_spec := sf.tree.get_node_field_row(exp_decl, &ast.slot_module_specifier)
+	prop_name := sf.tree.get_node_field_row(d.node, &ast.slot_property_name)
+	exp_name := sf.tree.text_of(if prop_name != mem.nil_node_id {
+		prop_name
+	} else {
+		sf.tree.name_of(d.node)
+	})
+	if mod_spec == mem.nil_node_id {
+		bf := env.bound_file(d.file_id)
+		if isnil(bf) || exp_name == '' {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		nr := binder.new_name_resolver(bf, env.options, binder.nil_symbol_table_id)
+		mut lsym := nr.resolve(d.node, exp_name, binder.sym_value | binder.sym_type | binder.sym_namespace)
+		if lsym == mem.nil_symbol_id {
+			lsym = nr.resolve(exp_decl, exp_name, binder.sym_alias)
+		}
+		mut next := if lsym != mem.nil_symbol_id {
+			env.get_global_id(d.file_id, lsym)
+		} else {
+			nil_global_symbol_id
+		}
+		if next == cur_in || next == nil_global_symbol_id {
+			mut climb := sf.tree.parent(exp_decl)
+			for climb != mem.nil_node_id {
+				ck := sf.kind(climb)
+				if ck == .module_block || ck == .module_declaration {
+					climb = sf.tree.parent(climb)
+					continue
+				}
+				c_lsym := nr.resolve(climb, exp_name,
+					binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
+				if c_lsym != mem.nil_symbol_id {
+					c_next := env.get_global_id(d.file_id, c_lsym)
+					if c_next != nil_global_symbol_id && c_next != cur_in {
+						next = c_next
+						break
+					}
+				}
+				climb = sf.tree.parent(climb)
+			}
+		}
+		if next == nil_global_symbol_id || next == cur_in {
+			return nil_global_symbol_id, nil_global_symbol_id
+		}
+		return next, env.follow_reexport_alias(next)
+	}
+	spec_txt := sf.tree.literal_text(mod_spec)
+	target_fid := env.resolve_import_node(d.file_id, mod_spec, spec_txt)
+	mut t_mod := nil_global_symbol_id
+	if target_fid != mem.nil_file_id {
+		t_idx := env.file_index(target_fid)
+		if t_idx >= 0 {
+			t_mod = env.module_symbols[t_idx]
+		}
+	} else if spec_txt != '' {
+		t_mod = env.lookup_ambient_module(strip_quotes(spec_txt))
+	}
+	if t_mod == nil_global_symbol_id {
+		return nil_global_symbol_id, nil_global_symbol_id
+	}
+	if exp_e := env.get_export(t_mod, env.intern_atom(exp_name)) {
+		first_target = exp_e
+	} else {
+		first_target = env.lookup_module_export_for_merge(t_mod, exp_name, 0)
+	}
+	if first_target == nil_global_symbol_id || first_target == cur_in {
+		return nil_global_symbol_id, nil_global_symbol_id
+	}
+	return first_target, env.follow_reexport_alias(first_target)
+}
+
+const alias_meaning_value = u8(1)
+const alias_meaning_type = u8(2)
+const alias_meaning_namespace = u8(4)
+
+fn (env &ProgramEnv) compute_non_alias_excluded_meanings(gid GlobalSymbolId, decls []SymbolDecl) u8 {
+	gflags := env.symbols[gid].flags
+	mut excluded := u8(0)
+	for d in decls {
+		sf := env.source_file(d.file_id)
+		if isnil(sf) {
+			continue
+		}
+		dk := sf.kind(d.node)
+		match dk {
+			.export_specifier, .import_specifier, .import_clause, .namespace_import,
+			.import_equals_declaration {
+			}
+			.interface_declaration, .type_alias_declaration {
+				excluded |= alias_meaning_type
+			}
+			.class_declaration, .enum_declaration {
+				excluded |= alias_meaning_value | alias_meaning_type
+				if dk == .enum_declaration {
+					excluded |= alias_meaning_namespace
+				}
+			}
+			.module_declaration {
+				excluded |= alias_meaning_namespace
+				if (gflags & binder.sym_value_module) != 0 {
+					excluded |= alias_meaning_value
+				}
+			}
+			else {
+				if (gflags & binder.sym_value) != 0 {
+					excluded |= alias_meaning_value
+				}
+				if (gflags & binder.sym_type) != 0 {
+					excluded |= alias_meaning_type
+				}
+				if (gflags & binder.sym_namespace) != 0 {
+					excluded |= alias_meaning_namespace
+				}
+			}
+		}
+	}
+	return excluded
+}
+
+@[direct_array_access; noinline]
 fn (mut env ProgramEnv) resolve_merged_alias_exports_pass2(file_indices []int) {
+	mut gids := []GlobalSymbolId{}
 	for f_idx in file_indices {
 		bf := env.bound_files[f_idx]
 		for s_i in 1 .. bf.symbols.items.len {
 			lsym := unsafe { &bf.symbols.items[s_i] }
 			if lsym.decl_len <= 1 || (lsym.flags & binder.sym_alias) == 0
-				|| (lsym.flags & (binder.sym_value_module | binder.sym_namespace_module | binder.sym_interface)) == 0 {
+				|| (lsym.flags & ~binder.sym_alias) == 0 {
 				continue
 			}
 			gid := env.get_global_by_idx(f_idx, mem.SymbolId(s_i))
 			if gid == nil_global_symbol_id {
 				continue
 			}
-			d0 := env.symbol_decl_first(gid) or { continue }
-			sf0 := env.source_file(d0.file_id)
-			if isnil(sf0) {
-				continue
-			}
-			dk0 := sf0.kind(d0.node)
-			if dk0 == .namespace_import
-				&& (env.symbols[gid].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
-				env.symbols[gid].flags &= ~binder.sym_alias
-			} else if dk0 == .export_specifier
-				&& (env.symbols[gid].first_export != 0 || env.symbols[gid].first_member != 0) {
-				target := env.follow_reexport_alias(gid)
-				if target != nil_global_symbol_id && target != gid
-					&& (env.symbols[target].flags & binder.sym_alias) == 0 {
-					env.copy_reexport_aug_edges_to_target(target, gid)
+			gids << gid
+		}
+	}
+	// Pass 2a: check alias-vs-local declaration conflicts (TS2484 / TS2440) before mutating target flags,
+	// checking both the direct alias target and resolved target so file order doesn't hide intermediate augmentations.
+	mut decls := []SymbolDecl{cap: 4}
+	for gid in gids {
+		decls.clear()
+		env.symbol_decls_into(gid, mut decls)
+		excluded := env.compute_non_alias_excluded_meanings(gid, decls)
+		if excluded != 0 {
+			for d in decls {
+				sf := env.source_file(d.file_id)
+				if isnil(sf) {
+					continue
+				}
+				dk := sf.kind(d.node)
+				if dk !in [.export_specifier, .import_specifier, .import_clause, .namespace_import] {
+					continue
+				}
+				direct_t, resolved_t := env.follow_single_alias_decl(d, gid)
+				if resolved_t == nil_global_symbol_id || resolved_t == gid {
+					continue
+				}
+				mut tf := env.symbols[resolved_t].flags
+				if direct_t != nil_global_symbol_id && direct_t != gid {
+					tf |= env.symbols[direct_t].flags
+				}
+				t_meanings := (if (tf & (binder.sym_value | binder.sym_export_value)) != 0 {
+					alias_meaning_value
+				} else {
+					u8(0)
+				}) | (if (tf & binder.sym_type) != 0 {
+					alias_meaning_type
+				} else {
+					u8(0)
+				}) | (if (tf & binder.sym_namespace) != 0 {
+					alias_meaning_namespace
+				} else {
+					u8(0)
+				})
+				if (t_meanings & excluded) != 0 {
+					r := binder.get_error_range_for_node(sf, d.node)
+					code := if dk == .export_specifier { u32(2484) } else { u32(2440) }
+					env.merge_diagnostics << diag.new_diagnostic_by_code(sf.file_id,
+						sf.file_name, r.pos, r.end - r.pos, code,
+						env.atom_text(env.symbols[gid].name_atom))
 				}
 			}
 		}
+	}
+	unsafe {
+		decls.free()
+	}
+	// Pass 2b: propagate re-export augmentation edges and clear alias flag on merged namespace imports
+	for gid in gids {
+		if (env.symbols[gid].flags & (binder.sym_value_module | binder.sym_namespace_module | binder.sym_interface)) == 0 {
+			continue
+		}
+		d0 := env.symbol_decl_first(gid) or { continue }
+		sf0 := env.source_file(d0.file_id)
+		if isnil(sf0) {
+			continue
+		}
+		dk0 := sf0.kind(d0.node)
+		if dk0 == .namespace_import
+			&& (env.symbols[gid].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+			env.symbols[gid].flags &= ~binder.sym_alias
+		} else if dk0 == .export_specifier
+			&& (env.symbols[gid].first_export != 0 || env.symbols[gid].first_member != 0) {
+			target := env.follow_reexport_alias(gid)
+			if target != nil_global_symbol_id && target != gid
+				&& (env.symbols[target].flags & binder.sym_alias) == 0 {
+				env.copy_reexport_aug_edges_to_target(target, gid)
+			}
+		}
+	}
+	unsafe {
+		gids.free()
 	}
 }
 
@@ -2435,7 +2723,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 				}
 				lsym := unsafe { &bf_syms[s_i] }
 				if _unlikely_(lsym.decl_len > 1 && (lsym.flags & binder.sym_alias) != 0
-					&& (lsym.flags & (binder.sym_value_module | binder.sym_namespace_module | binder.sym_interface)) != 0) {
+					&& (lsym.flags & ~binder.sym_alias) != 0) {
 					has_merged_alias = true
 				}
 				if _likely_(use_inline_dlen1 && lsym.decl_len == 1
