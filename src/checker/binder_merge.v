@@ -1304,12 +1304,18 @@ fn (mut env ProgramEnv) merge_all_files() {
 	// Pass 1: allocate any remaining symbols if needed, populate members/exports if fallback,
 	// and merge top-level script globals + ambient modules.
 	mut aug_file_indices := []int{}
+	mut merged_alias_files := []int{}
 	for f_idx in 0 .. n_files {
 		if did_parallel_sym_merge {
 			p1_tag := unsafe { needs_pass1[f_idx] }
-			if p1_tag == 0 {
+			if (p1_tag & 4) != 0 {
+				merged_alias_files << f_idx
+			}
+			if (p1_tag & 3) == 0 {
 				continue
 			}
+		} else {
+			merged_alias_files << f_idx
 		}
 		bf := env.bound_files[f_idx]
 		if bf.module_augmentations.len > 0 {
@@ -1341,10 +1347,86 @@ fn (mut env ProgramEnv) merge_all_files() {
 	if aug_file_indices.len > 0 {
 		env.merge_module_augmentations_pass2(aug_file_indices)
 	}
+	if merged_alias_files.len > 0 {
+		env.resolve_merged_alias_exports_pass2(merged_alias_files)
+	}
 	seen_global_nodes.free()
 	env.last_edge_map.free()
 	unsafe {
 		aug_file_indices.free()
+		merged_alias_files.free()
+	}
+}
+
+@[noinline]
+fn (mut env ProgramEnv) copy_reexport_aug_edges_to_target(target GlobalSymbolId, src GlobalSymbolId) {
+	src_flags := env.symbols[src].flags
+	add_flags := src_flags & (binder.sym_namespace_module | binder.sym_interface)
+	if add_flags != 0 {
+		env.symbols[target].flags |= add_flags
+	}
+	mut meid := env.symbols[src].first_member
+	for meid != 0 {
+		edge := env.child_edges.get(meid)
+		mk := edge.name_atom
+		mv := edge.target
+		meid = edge.next
+		if existing_m := env.get_member(target, mk) {
+			if existing_m != mv {
+				env.merge_symbol_data_ex(existing_m, mv, false, false)
+			}
+		} else {
+			env.set_member(target, mk, mv)
+		}
+	}
+	mut eeid := env.symbols[src].first_export
+	for eeid != 0 {
+		edge := env.child_edges.get(eeid)
+		ek := edge.name_atom
+		ev := edge.target
+		eeid = edge.next
+		if existing_e := env.get_export(target, ek) {
+			if existing_e != ev {
+				env.merge_symbol_data_ex(existing_e, ev, false, false)
+			}
+		} else {
+			env.set_export(target, ek, ev)
+		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut env ProgramEnv) resolve_merged_alias_exports_pass2(file_indices []int) {
+	for f_idx in file_indices {
+		bf := env.bound_files[f_idx]
+		for s_i in 1 .. bf.symbols.items.len {
+			lsym := unsafe { &bf.symbols.items[s_i] }
+			if lsym.decl_len <= 1 || (lsym.flags & binder.sym_alias) == 0
+				|| (lsym.flags & (binder.sym_value_module | binder.sym_namespace_module | binder.sym_interface)) == 0 {
+				continue
+			}
+			gid := env.get_global_by_idx(f_idx, mem.SymbolId(s_i))
+			if gid == nil_global_symbol_id {
+				continue
+			}
+			d0 := env.symbol_decl_first(gid) or { continue }
+			sf0 := env.source_file(d0.file_id)
+			if isnil(sf0) {
+				continue
+			}
+			dk0 := sf0.kind(d0.node)
+			if dk0 == .namespace_import
+				&& (env.symbols[gid].flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+				env.symbols[gid].flags &= ~binder.sym_alias
+			} else if dk0 == .export_specifier
+				&& (env.symbols[gid].first_export != 0 || env.symbols[gid].first_member != 0) {
+				target := env.follow_reexport_alias(gid)
+				if target != nil_global_symbol_id && target != gid
+					&& (env.symbols[target].flags & binder.sym_alias) == 0 {
+					env.copy_reexport_aug_edges_to_target(target, gid)
+				}
+			}
+		}
 	}
 }
 
@@ -2343,6 +2425,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 			edge_cur.bf_avals = unsafe { &mem.SymbolId(bf.symbol_tables.arena_vals.data) }
 			bf_decl_nodes := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			mut sym_ep := unsafe { &env_syms[sym_base + 1] }
+			mut has_merged_alias := false
 			for s_i in 1 .. sym_n {
 				if (s_i & 1) == 0 && s_i + 6 < sym_n {
 					unsafe {
@@ -2351,6 +2434,10 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 					}
 				}
 				lsym := unsafe { &bf_syms[s_i] }
+				if _unlikely_(lsym.decl_len > 1 && (lsym.flags & binder.sym_alias) != 0
+					&& (lsym.flags & (binder.sym_value_module | binder.sym_namespace_module | binder.sym_interface)) != 0) {
+					has_merged_alias = true
+				}
 				if _likely_(use_inline_dlen1 && lsym.decl_len == 1
 					&& (u32(lsym.members) | u32(lsym.exports)) == 0) {
 					unsafe {
@@ -2386,6 +2473,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 					decl_base, decl_data, &decl_len, mut w_out, mut edge_cur, mut sym_ep)
 				unsafe {
 					sym_ep++
+				}
+			}
+			if _unlikely_(has_merged_alias) {
+				unsafe {
+					needs_pass1[f_idx] |= 4
 				}
 			}
 		}
