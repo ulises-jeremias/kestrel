@@ -118,6 +118,8 @@ pub mut:
 	cached_const_atom          mem.AtomId
 	flow_alias_bloom           [4]u64
 	has_flow_alias_bloom       bool
+	atom_bloom_ptr             &u64 = unsafe { nil }
+	atom_bloom_mask            u32
 	u_sym                      UnmanagedMapU32
 	u_local_sym                UnmanagedMapU32
 	u_locals                   UnmanagedMapU32
@@ -598,6 +600,73 @@ pub fn (b &BoundFile) fallthrough_flow_of(node mem.NodeId) mem.FlowId {
 }
 
 @[inline]
+pub fn (b &BoundFile) may_contain_atom(atom mem.AtomId) bool {
+	if isnil(b.atom_bloom_ptr) {
+		return true
+	}
+	mask := b.atom_bloom_mask
+	h := u64(u32(atom)) * u64(0x9e37_79b9_7f4a_7c15)
+	b1 := u32(h >> 52) & mask
+	b2 := u32(h >> 40) & mask
+	unsafe {
+		p := b.atom_bloom_ptr
+		return ((p[b1 >> 6] >> (b1 & 63)) & 1) != 0 && ((p[b2 >> 6] >> (b2 & 63)) & 1) != 0
+	}
+}
+
+@[direct_array_access; noinline]
+pub fn (mut b BoundFile) build_atom_bloom() {
+	n := b.symbols.items.len
+	if b.has_expando_assignments || n < 24 || n > 4096 {
+		if !isnil(b.atom_bloom_ptr) {
+			unsafe {
+				mem.free_noscan(b.atom_bloom_ptr)
+			}
+			b.atom_bloom_ptr = unsafe { nil }
+			b.atom_bloom_mask = 0
+		}
+		return
+	}
+	// 256B (2048 bits) for <=512 symbols, 512B (4096 bits) for 513..4096 symbols.
+	n_words := if n <= 512 { 32 } else { 64 }
+	n_bytes := n_words * 8
+	mask := u32((n_words << 6) - 1)
+	mut ptr := b.atom_bloom_ptr
+	if !isnil(ptr) && b.atom_bloom_mask != mask {
+		unsafe {
+			mem.free_noscan(ptr)
+		}
+		ptr = unsafe { nil }
+	}
+	if isnil(ptr) {
+		ptr = unsafe { &u64(mem.alloc_noscan_raw(uint(n_bytes))) }
+		if isnil(ptr) {
+			b.atom_bloom_ptr = unsafe { nil }
+			b.atom_bloom_mask = 0
+			return
+		}
+	}
+	unsafe {
+		C.memset(ptr, 0, uint(n_bytes))
+	}
+	for si in 1 .. n {
+		a := b.symbols.items[si].name_atom
+		if a == mem.empty_atom_id {
+			continue
+		}
+		h := u64(u32(a)) * u64(0x9e37_79b9_7f4a_7c15)
+		b1 := u32(h >> 52) & mask
+		b2 := u32(h >> 40) & mask
+		unsafe {
+			ptr[b1 >> 6] |= u64(1) << (b1 & 63)
+			ptr[b2 >> 6] |= u64(1) << (b2 & 63)
+		}
+	}
+	b.atom_bloom_ptr = ptr
+	b.atom_bloom_mask = mask
+}
+
+@[inline]
 pub fn (b &BoundFile) node_flags_of(node mem.NodeId) ast.NodeFlags {
 	if _unlikely_(node == mem.nil_node_id || isnil(b.sf)) {
 		return ast.nf_none
@@ -992,6 +1061,13 @@ pub fn (mut b BoundFile) free_flows_after_check() {
 // free_unmanaged releases 100% of C-heap unmanaged slabs and UnmanagedMapU32 tables
 // allocated for this BoundFile. Safe to call multiple times or prior to free().
 pub fn (mut b BoundFile) free_unmanaged() {
+	if !isnil(b.atom_bloom_ptr) {
+		unsafe {
+			mem.free_noscan(b.atom_bloom_ptr)
+		}
+		b.atom_bloom_ptr = unsafe { nil }
+		b.atom_bloom_mask = 0
+	}
 	arena_start := if b.unmanaged_decl_arena { u64(b.decl_arena.data) } else { u64(0) }
 	arena_end := if b.unmanaged_decl_arena {
 		unsafe { arena_start + u64(b.decl_arena.cap) * u64(sizeof(mem.NodeId)) }
@@ -1023,6 +1099,13 @@ pub fn (mut b BoundFile) free_unmanaged() {
 }
 
 pub fn (mut b BoundFile) free() {
+	if !isnil(b.atom_bloom_ptr) {
+		unsafe {
+			mem.free_noscan(b.atom_bloom_ptr)
+		}
+		b.atom_bloom_ptr = unsafe { nil }
+		b.atom_bloom_mask = 0
+	}
 	arena_start := u64(b.decl_arena.data)
 	arena_end := unsafe { arena_start + u64(b.decl_arena.cap) * u64(sizeof(mem.NodeId)) }
 	b.symbols.free_with_arena(arena_start, arena_end)

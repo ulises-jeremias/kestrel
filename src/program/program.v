@@ -1223,7 +1223,8 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 
 	// 3. Automatic @types directives (after root files + libs, matching TS7 fileloader.go)
 	if !prog.options.no_resolve.is_true() && opts.root_names.len > 0 {
-		type_names := tsmod.get_automatic_type_directive_names(&prog.options, eff_fs, cur_dir)
+		type_names := prog.resolver.get_automatic_type_directive_names(&prog.options,
+			cur_dir)
 		dummy_containing := join_clean_child(cur_dir, '__inferred type names__.ts')
 		mut has_explicit_types := false
 		if _ := prog.options.types {
@@ -3991,13 +3992,12 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
 			}
 		} else if release_ts_text && !is_lib
-			&& !(opts.pretty.is_true() && (sf_ptr.parse_diagnostics.len > 0
-				|| sf_ptr.js_diagnostics.len > 0 || sf_ptr.jsdoc_diagnostics.len > 0
-				|| bf_ptr.bind_diagnostics.len > 0 || res.missing_refs.len > 0))
-			&& sf_ptr.comment_directives.len == 0 && !bf_ptr.has_global_aug
-			&& bf_ptr.module_augmentations.len == 0 && bf_ptr.ambient_modules.len == 0
-			&& sf_ptr.module_augmentations.len == 0 && sf_ptr.ambient_module_names.len == 0
-			&& !has_top_level_module_decl(sf_ptr) {
+			&& sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
+			&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
+			&& res.missing_refs.len == 0 && sf_ptr.comment_directives.len == 0
+			&& !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
+			&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
+			&& sf_ptr.ambient_module_names.len == 0 && !has_top_level_module_decl(sf_ptr) {
 			release_text_safely(mut sf_ptr, mut bf_ptr, false, can_free_buf)
 		}
 	}
@@ -5858,7 +5858,6 @@ fn (mut p Program) release_non_pretty_source_texts_ex(include_comment_directives
 		|| (p.options.pretty.is_true() && !allow_pretty) {
 		return
 	}
-	pretty_mode := p.options.pretty.is_true()
 	for i, mut sf in p.files {
 		if sf.text.len == 0 {
 			continue
@@ -5871,9 +5870,9 @@ fn (mut p Program) release_non_pretty_source_texts_ex(include_comment_directives
 		} else {
 			unsafe { &binder.BoundFile(nil) }
 		}
-		if pretty_mode && (sf.parse_diagnostics.len > 0 || sf.js_diagnostics.len > 0
+		if sf.parse_diagnostics.len > 0 || sf.js_diagnostics.len > 0
 			|| sf.jsdoc_diagnostics.len > 0
-			|| (!isnil(bf) && bf.bind_diagnostics.len > 0)) {
+			|| (!isnil(bf) && bf.bind_diagnostics.len > 0) {
 			continue
 		}
 		release_text_safely(mut sf, mut bf, false, p.is_os_fs)

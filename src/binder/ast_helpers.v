@@ -26,6 +26,7 @@ mut:
 
 struct ErrorFileShard {
 mut:
+	load_lock   u32
 	spin_lock   u32
 	clock       u64
 	total_bytes int
@@ -339,6 +340,91 @@ fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, s
 				if ok_hit {
 					return true, got_hit
 				}
+				sh_idx := int(hash_err_path(file_name) & u32(err_cache_shards - 1))
+				mut sh := unsafe { &gcache.shards[sh_idx] }
+				mem.spin_lock(&sh.load_lock)
+				ok_hit2, got_hit2 := gcache.copy_cached_window(file_name, expected_text_len,
+					start_pos, want, mut c)
+				if ok_hit2 {
+					mem.spin_unlock(&sh.load_lock)
+					return true, got_hit2
+				}
+				fd2 := int(unsafe {
+					C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
+						voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
+				})
+				if fd2 < 0 {
+					mem.spin_unlock(&sh.load_lock)
+					return false, 0
+				}
+				want_read := expected_text_len + 1
+				fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
+				if !isnil(fbuf) {
+					mut total := 0
+					for total <= expected_text_len {
+						nr := int(unsafe {
+							C.syscall(C.SYS_read, voidptr(i64(fd2)), voidptr(fbuf + total),
+								voidptr(i64(want_read - total)))
+						})
+						if nr < 0 {
+							if C.errno == C.EINTR {
+								continue
+							}
+							total = -1
+							break
+						}
+						if nr == 0 {
+							break
+						}
+						total += nr
+						if total == expected_text_len && nr == expected_text_len {
+							break
+						}
+					}
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd2)))
+					}
+					if total != expected_text_len {
+						unsafe {
+							mem.free_noscan(fbuf)
+						}
+						mem.spin_unlock(&sh.load_lock)
+						return false, 0
+					}
+					unsafe {
+						fbuf[expected_text_len] = 0
+					}
+					if c.win_cap < want + 1 {
+						next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
+						if !isnil(c.win_buf) {
+							unsafe {
+								mem.free_noscan(c.win_buf)
+							}
+						}
+						c.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
+						if isnil(c.win_buf) {
+							c.win_cap = 0
+							unsafe {
+								mem.free_noscan(fbuf)
+							}
+							mem.spin_unlock(&sh.load_lock)
+							return false, 0
+						}
+						c.win_cap = next_cap
+					}
+					unsafe {
+						C.memcpy(c.win_buf, fbuf + start_pos, want)
+						c.win_buf[want] = 0
+					}
+					gcache.insert_file(file_name, fbuf, expected_text_len)
+					mem.spin_unlock(&sh.load_lock)
+					return true, want
+				}
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd2)))
+				}
+				mem.spin_unlock(&sh.load_lock)
+				return false, 0
 			}
 		}
 		fd := int(unsafe {
@@ -506,6 +592,33 @@ fn (mut c ErrorTextCache) window_at(sf &ast.SourceFileData, pos int, min_len int
 
 @[inline]
 fn skip_trivia_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) int {
+	if sf.text.len > 0 {
+		return skip_trivia(sf.text, pos)
+	}
+	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && cache.text.len > 0 {
+		return skip_trivia(cache.text, pos)
+	}
+	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && !isnil(cache.win_buf)
+		&& pos >= cache.win_start
+		&& (pos + 256 <= cache.win_start + cache.win_len
+			|| cache.win_start + cache.win_len >= int(sf.text_len_cached)) {
+		win := unsafe { tos(cache.win_buf, cache.win_len) }
+		rel := skip_trivia(win, pos - cache.win_start)
+		if rel < win.len || cache.win_start + win.len >= int(sf.text_len_cached) {
+			return cache.win_start + rel
+		}
+	}
+	if sf.text_len_cached > 0 && int(sf.text_len_cached) <= err_cache_max_file_bytes
+		&& sf.file_name.len > 0 {
+		mut gcache := unsafe { get_err_file_cache() }
+		if !isnil(gcache) {
+			ok_hit, res_pos := gcache.skip_trivia_cached_hit(sf.file_name, int(sf.text_len_cached),
+				pos)
+			if ok_hit {
+				return res_pos
+			}
+		}
+	}
 	win, base := cache.window_at(sf, pos, 256)
 	if win.len == 0 {
 		return pos
@@ -570,7 +683,7 @@ fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTex
 	}
 }
 
-@[inline]
+@[noinline]
 fn read_full_file_and_cache(file_name string, exp_len int) ?string {
 	$if linux && !freestanding && !syscalls {
 		if exp_len > 0 && exp_len <= err_cache_max_file_bytes && file_name.len > 0 {
@@ -579,66 +692,70 @@ fn read_full_file_and_cache(file_name string, exp_len int) ?string {
 				if cached_txt := gcache.copy_cached_full_text(file_name, exp_len) {
 					return cached_txt
 				}
-			}
-			fd := int(unsafe {
-				C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
-					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
-			})
-			if fd >= 0 {
-				want_read := exp_len + 1
-				fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
-				if !isnil(fbuf) {
-					mut total := 0
-					for total <= exp_len {
-						nr := int(unsafe {
-							C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
-								voidptr(i64(want_read - total)))
-						})
-						if nr < 0 {
-							if C.errno == C.EINTR {
-								continue
-							}
-							total = -1
-							break
-						}
-						if nr == 0 {
-							break
-						}
-						total += nr
-						if total == exp_len && nr == exp_len {
-							break
-						}
-					}
-					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd)))
-					}
-					if total == exp_len {
-						unsafe {
-							fbuf[exp_len] = 0
-						}
-						out := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
-						if !isnil(out) {
-							unsafe {
-								C.memcpy(out, fbuf, exp_len + 1)
-							}
-							if !isnil(gcache) {
-								gcache.insert_file(file_name, fbuf, exp_len)
-							} else {
-								unsafe {
-									mem.free_noscan(fbuf)
+				sh_idx := int(hash_err_path(file_name) & u32(err_cache_shards - 1))
+				mut sh := unsafe { &gcache.shards[sh_idx] }
+				mem.spin_lock(&sh.load_lock)
+				if cached_txt2 := gcache.copy_cached_full_text(file_name, exp_len) {
+					mem.spin_unlock(&sh.load_lock)
+					return cached_txt2
+				}
+				fd := int(unsafe {
+					C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
+						voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
+				})
+				if fd >= 0 {
+					want_read := exp_len + 1
+					fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
+					if !isnil(fbuf) {
+						mut total := 0
+						for total <= exp_len {
+							nr := int(unsafe {
+								C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
+									voidptr(i64(want_read - total)))
+							})
+							if nr < 0 {
+								if C.errno == C.EINTR {
+									continue
 								}
+								total = -1
+								break
 							}
-							return unsafe { tos(out, exp_len) }
+							if nr == 0 {
+								break
+							}
+							total += nr
+							if total == exp_len && nr == exp_len {
+								break
+							}
 						}
-					}
-					unsafe {
-						mem.free_noscan(fbuf)
-					}
-				} else {
-					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd)))
+						unsafe {
+							C.syscall(C.SYS_close, voidptr(i64(fd)))
+						}
+						if total == exp_len {
+							unsafe {
+								fbuf[exp_len] = 0
+							}
+							out := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
+							if !isnil(out) {
+								unsafe {
+									C.memcpy(out, fbuf, exp_len + 1)
+								}
+								gcache.insert_file(file_name, fbuf, exp_len)
+								mem.spin_unlock(&sh.load_lock)
+								return unsafe { tos(out, exp_len) }
+							}
+						}
+						unsafe {
+							mem.free_noscan(fbuf)
+						}
+					} else {
+						unsafe {
+							C.syscall(C.SYS_close, voidptr(i64(fd)))
+						}
 					}
 				}
+				mem.spin_unlock(&sh.load_lock)
+				return released_text_fs.read_file(file_name)
 			}
 		}
 	}
@@ -1062,7 +1179,68 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 					fast_name_of(sf, cur)
 				}
 			}
-			.shorthand_property_assignment, .property_assignment {
+			.shorthand_property_assignment, .property_assignment, .jsx_attribute {
+				fast_name_of(sf, cur)
+			}
+			.jsx_closing_element {
+				if clean_no_err {
+					tag := sf.tree.get_node_field_row(cur, &ast.slot_tag_name)
+					if tag != mem.nil_node_id && int(sf.pos(tag)) >= pos + 2 {
+						return int(sf.pos(tag)) - 2
+					}
+				}
+				return -1
+			}
+			.jsx_closing_fragment {
+				if clean_no_err && cur_end - pos == 3 {
+					return pos
+				}
+				return -1
+			}
+			.call_signature, .construct_signature {
+				if clean_no_err {
+					if cur_k == .call_signature {
+						tparams := sf.tree.get_list_field_row(cur, &ast.slot_type_parameters)
+						if sf.tree.list_len(tparams) > 0 {
+							tp0 := sf.tree.list_at(tparams, 0)
+							if tp0 != mem.nil_node_id && int(sf.pos(tp0)) > pos {
+								return int(sf.pos(tp0)) - 1
+							}
+						}
+						params := sf.tree.get_list_field_row(cur, &ast.slot_parameters)
+						if sf.tree.list_len(params) > 0 {
+							p0 := sf.tree.list_at(params, 0)
+							if p0 != mem.nil_node_id && int(sf.pos(p0)) > pos {
+								return int(sf.pos(p0)) - 1
+							}
+						}
+					}
+				}
+				return -1
+			}
+			.named_imports, .named_exports {
+				if clean_no_err {
+					elems := sf.tree.get_list_field_row(cur, &ast.slot_elements)
+					if sf.tree.list_len(elems) > 0 {
+						e0 := sf.tree.list_at(elems, 0)
+						if e0 != mem.nil_node_id && int(sf.pos(e0)) > pos {
+							return int(sf.pos(e0)) - 1
+						}
+					} else if cur_end - pos == 2 {
+						return pos
+					}
+				}
+				return -1
+			}
+			.type_parameter {
+				mods := sf.tree.get_list_field_row(cur, &ast.slot_modifiers)
+				if sf.tree.list_len(mods) > 0 {
+					m0 := sf.tree.list_at(mods, 0)
+					if m0 != mem.nil_node_id {
+						cur = m0
+						continue
+					}
+				}
 				fast_name_of(sf, cur)
 			}
 			.import_specifier, .export_specifier {

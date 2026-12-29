@@ -509,6 +509,8 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 	out.symbol_count = 0
 	out.flow_count = 0
 	out.unreachable_flow = mem.nil_flow_id
+	out.atom_bloom_ptr = unsafe { nil }
+	out.atom_bloom_mask = 0
 	out.u_local_sym = UnmanagedMapU32{}
 	out.u_locals = UnmanagedMapU32{}
 	out.u_next_cont = UnmanagedMapU32{}
@@ -626,6 +628,8 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	out.cached_default_atom = cached.default_sym
 	out.cached_global_atom = cached.global_kw
 	out.cached_const_atom = cached.const_kw
+	out.atom_bloom_ptr = unsafe { nil }
+	out.atom_bloom_mask = 0
 	out.u_sym = new_unmanaged_map_u32(est_syms)
 	if est_flow_map > 0 {
 		out.u_flow = new_unmanaged_map_u32(est_flow_map)
@@ -671,6 +675,10 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	}
 	b.bound.symbol_count = u32(b.bound.symbols.count())
 	b.bound.flow_count = u32(b.bound.flows.count())
+	if !opts.no_check.is_true() && !b.bound.has_expando_assignments
+		&& b.bound.symbols.items.len >= 24 && b.bound.symbols.items.len <= 4096 {
+		b.bound.build_atom_bloom()
+	}
 	b.bound.freeze()
 
 	unsafe {
@@ -2283,6 +2291,7 @@ fn (mut b Binder) note_async_function(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_property_worker(node mem.NodeId) {
 	is_auto := is_auto_accessor_property_declaration(b.sf, node)
 	includes := if is_auto { sym_accessor } else { sym_property }
@@ -2485,6 +2494,7 @@ fn (b &Binder) has_export_declarations(node mem.NodeId) bool {
 	return false
 }
 
+@[noinline]
 fn (mut b Binder) bind_function_expression(node mem.NodeId) {
 	b.note_async_function(node)
 	if b.current_flow != mem.nil_flow_id {
@@ -2505,6 +2515,7 @@ fn (mut b Binder) bind_function_expression(node mem.NodeId) {
 	b.bind_anonymous_declaration_atom(node, sym_function, binding_atom)
 }
 
+@[noinline]
 fn (mut b Binder) bind_call_expression(node mem.NodeId) {
 	if !b.skip_cjs_indicator && !b.seen_common_js_module_indicator
 		&& is_require_call_atom(b.sf, node, false, b.cached.require_kw) {
@@ -2563,6 +2574,7 @@ fn (mut b Binder) bind_class_like_declaration(node mem.NodeId) {
 	b.bound.symbols.get_mut(proto_sym).parent = sym_id
 }
 
+@[noinline]
 fn (mut b Binder) bind_property_or_method_or_accessor(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) {
 	b.note_async_function(node)
 	if b.current_flow != mem.nil_flow_id
@@ -2827,6 +2839,7 @@ fn (mut b Binder) bind_enum_declaration(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) {
 	name := fast_name_of(b.sf, node)
 	b.check_strict_mode_eval_or_arguments(node, name)
@@ -2936,6 +2949,7 @@ fn (mut b Binder) bind_parameter_property(node mem.NodeId, parent mem.NodeId) {
 	b.declare_symbol(members, class_sym, node, flags, sym_property_excludes)
 }
 
+@[noinline]
 fn (mut b Binder) bind_parameter(node mem.NodeId) {
 	name := fast_name_of(b.sf, node)
 	parent := b.sf.tree.parent(node)
@@ -2952,6 +2966,7 @@ fn (mut b Binder) bind_parameter(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) bind_function_declaration(node mem.NodeId) {
 	b.note_async_function(node)
 	b.check_strict_mode_function_name(node)
@@ -2981,6 +2996,7 @@ fn (mut b Binder) bind_anonymous_declaration(node mem.NodeId, symbol_flags Symbo
 	return sym
 }
 
+@[noinline]
 fn (mut b Binder) bind_anonymous_declaration_atom(node mem.NodeId, symbol_flags SymbolFlags, name_atom mem.AtomId) mem.SymbolId {
 	sym := b.new_symbol(symbol_flags, name_atom)
 	if (symbol_flags & (sym_enum_member | sym_class_member)) != 0 {
@@ -2990,6 +3006,7 @@ fn (mut b Binder) bind_anonymous_declaration_atom(node mem.NodeId, symbol_flags 
 	return sym
 }
 
+@[noinline]
 fn (mut b Binder) bind_block_scoped_declaration(node mem.NodeId, symbol_flags SymbolFlags, symbol_excludes SymbolFlags) mem.SymbolId {
 	bsc := b.block_scope_container
 	bsk := b.sf.kind(bsc)
@@ -3001,6 +3018,7 @@ fn (mut b Binder) bind_block_scoped_declaration(node mem.NodeId, symbol_flags Sy
 	return b.declare_symbol(locals, mem.nil_symbol_id, node, symbol_flags, symbol_excludes)
 }
 
+@[noinline]
 fn (mut b Binder) bind_type_parameter(node mem.NodeId) {
 	parent := b.sf.tree.parent(node)
 	if parent != mem.nil_node_id && b.sf.kind(parent) == .infer_type {
@@ -3224,6 +3242,7 @@ fn (mut b Binder) check_strict_mode_delete_expression(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) check_strict_mode_postfix_unary_expression(node mem.NodeId) {
 	op := fast_op_kind(b.sf, node)
 	if op == .plus_plus_token || op == .minus_minus_token {
@@ -3231,6 +3250,7 @@ fn (mut b Binder) check_strict_mode_postfix_unary_expression(node mem.NodeId) {
 	}
 }
 
+@[noinline]
 fn (mut b Binder) check_strict_mode_prefix_unary_expression(node mem.NodeId) {
 	op := fast_op_kind(b.sf, node)
 	if op == .plus_plus_token || op == .minus_minus_token {
@@ -3697,14 +3717,62 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		return
 	}
 	words := b.words
-	if _likely_(walk == 1) {
-		val := unsafe { words[int(node) + mem.node_header_words] }
+	base := int(node) + mem.node_header_words
+	if walk == 1 {
+		val := unsafe { words[base] }
 		if val != 0 {
 			b.bind_child_with_words(mem.NodeId(val), words)
 		}
 		return
 	}
-	mut wp := unsafe { words + int(node) + mem.node_header_words }
+	if walk == 8 {
+		val := unsafe { words[base] }
+		if val != 0 {
+			b.bind_node_list(mem.NodeListId(val))
+		}
+		return
+	}
+	if walk == 0x11 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_child_with_words(mem.NodeId(v0), words)
+		}
+		v1 := unsafe { words[base + 1] }
+		if v1 != 0 {
+			b.bind_child_with_words(mem.NodeId(v1), words)
+		}
+		return
+	}
+	if walk == 0x81 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_child_with_words(mem.NodeId(v0), words)
+		}
+		v1 := unsafe { words[base + 1] }
+		if v1 != 0 {
+			b.bind_node_list(mem.NodeListId(v1))
+		}
+		return
+	}
+	if walk == 0x1a1 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_child_with_words(mem.NodeId(v0), words)
+		}
+		tok := unsafe { mem.NodeId(words[base + 1]) }
+		if tok != 0 {
+			tfl := unsafe { words[int(tok) + 1] }
+			if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
+				b.bind_token_with_flags(tok, tfl)
+			}
+		}
+		v2 := unsafe { words[base + 2] }
+		if v2 != 0 {
+			b.bind_child_with_words(mem.NodeId(v2), words)
+		}
+		return
+	}
+	mut wp := unsafe { words + base }
 	for {
 		code := u8(walk & 0xf)
 		val := unsafe { *wp }
@@ -3733,7 +3801,7 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_node_list(list_id mem.NodeListId) {
 	if list_id <= mem.empty_node_list_id || int(list_id) >= b.list_metas_len {
 		return
