@@ -892,31 +892,68 @@ pub mut:
 	stmts       []mem.NodeId
 }
 
+pub struct DeferredCheckItem {
+pub:
+	node     mem.NodeId
+	body     mem.NodeId
+	ret_node mem.NodeId
+	ctx_ty   mem.TypeId
+	kind     u8
+}
+
+struct ActiveDeferredJob {
+mut:
+	mu                    sync.Mutex
+	has_work              u64
+	file_idx              int = -1
+	items                 []DeferredCheckItem
+	total_items           int
+	next_idx              u64
+	active_helpers        int
+	active_helpers_atomic u64
+	closing               bool
+	helped                bool
+	helper_diags          []diag.Diagnostic
+	helper_recheck        bool
+}
+
+pub struct StolenDeferredJob {
+pub mut:
+	slot     &ActiveDeferredJob = unsafe { nil }
+	file_idx int                = -1
+	items    []DeferredCheckItem
+}
+
 @[nocopy]
 pub struct FilePartTracker {
 pub mut:
-	slots             []&ActivePartJob
-	active_stmt_jobs  u64
-	sub_slots         []&ActiveClassJob
-	active_class_jobs u64
-	block_slots       []&ActiveBlockJob
-	active_block_jobs u64
-	in_flight         &u64 = unsafe { nil }
+	slots                []&ActivePartJob
+	active_stmt_jobs     u64
+	sub_slots            []&ActiveClassJob
+	active_class_jobs    u64
+	block_slots          []&ActiveBlockJob
+	active_block_jobs    u64
+	deferred_slots       []&ActiveDeferredJob
+	active_deferred_jobs u64
+	in_flight            &u64 = unsafe { nil }
 }
 
 pub fn new_file_part_tracker(worker_count int) &FilePartTracker {
 	mut slots := []&ActivePartJob{cap: worker_count}
 	mut sub_slots := []&ActiveClassJob{cap: worker_count}
 	mut block_slots := []&ActiveBlockJob{cap: worker_count}
+	mut deferred_slots := []&ActiveDeferredJob{cap: worker_count}
 	for _ in 0 .. worker_count {
 		slots << &ActivePartJob{}
 		sub_slots << &ActiveClassJob{}
 		block_slots << &ActiveBlockJob{}
+		deferred_slots << &ActiveDeferredJob{}
 	}
 	return &FilePartTracker{
-		slots:       slots
-		sub_slots:   sub_slots
-		block_slots: block_slots
+		slots:          slots
+		sub_slots:      sub_slots
+		block_slots:    block_slots
+		deferred_slots: deferred_slots
 	}
 }
 
@@ -937,9 +974,18 @@ pub fn (mut t FilePartTracker) free_extra_part_slots() {
 			}
 		}
 	}
+	for s in t.deferred_slots {
+		$if !gcboehm ? {
+			unsafe {
+				s.helper_diags.free()
+				free(s)
+			}
+		}
+	}
 	unsafe {
 		t.sub_slots.free()
 		t.block_slots.free()
+		t.deferred_slots.free()
 	}
 }
 
@@ -985,9 +1031,9 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	mut s := t.sub_slots[worker_id]
 	stdatomic.sub_u64(&t.active_class_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 && !s.helped {
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
-		if s.active_helpers == 0 {
+		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
 			s.file_idx = -1
 			s.members = []mem.NodeId{}
@@ -1038,6 +1084,9 @@ pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
 		stdatomic.add_u64(&s.active_helpers_atomic, 1)
 		s.helped = true
 		fidx := s.file_idx
+		if !isnil(t.in_flight) && fidx >= 0 {
+			stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+		}
 		cnode := s.class_node
 		bty := s.base_type
 		ity := s.instance_ty
@@ -1064,6 +1113,9 @@ pub fn (mut t FilePartTracker) finish_stolen_class_members(mut slot ActiveClassJ
 	}
 	if needs_recheck {
 		slot.helper_recheck = true
+	}
+	if !isnil(t.in_flight) && slot.file_idx >= 0 {
+		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
@@ -1112,9 +1164,9 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	mut s := t.block_slots[worker_id]
 	stdatomic.sub_u64(&t.active_block_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 && !s.helped {
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
-		if s.active_helpers == 0 {
+		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
 			s.file_idx = -1
 			s.stmts = []mem.NodeId{}
@@ -1165,6 +1217,9 @@ pub fn (mut t FilePartTracker) try_steal_block_stmts() ?StolenBlockJob {
 		stdatomic.add_u64(&s.active_helpers_atomic, 1)
 		s.helped = true
 		fidx := s.file_idx
+		if !isnil(t.in_flight) && fidx >= 0 {
+			stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+		}
 		cfn := s.ctx_fn_node
 		cty := s.ctx_fn_ty
 		stmts := s.stmts
@@ -1187,6 +1242,9 @@ pub fn (mut t FilePartTracker) finish_stolen_block_stmts(mut slot ActiveBlockJob
 	}
 	if needs_recheck {
 		slot.helper_recheck = true
+	}
+	if !isnil(t.in_flight) && slot.file_idx >= 0 {
+		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
@@ -1226,6 +1284,139 @@ pub fn (mut t FilePartTracker) end_file(worker_id int) i32 {
 	end_p := s.end_pos
 	s.mu.unlock()
 	return end_p
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) begin_deferred_nodes(worker_id int, file_idx int, items []DeferredCheckItem) ?&ActiveDeferredJob {
+	if worker_id < 0 || worker_id >= t.deferred_slots.len || items.len < 2 {
+		return none
+	}
+	mut s := t.deferred_slots[worker_id]
+	s.mu.lock()
+	s.file_idx = file_idx
+	s.items = items
+	s.total_items = items.len
+	stdatomic.store_u64(&s.next_idx, 0)
+	s.active_helpers = 0
+	stdatomic.store_u64(&s.active_helpers_atomic, 0)
+	s.closing = false
+	s.helped = false
+	s.helper_diags.clear()
+	s.helper_recheck = false
+	stdatomic.store_u64(&s.has_work, u64(items.len))
+	stdatomic.add_u64(&t.active_deferred_jobs, 1)
+	s.mu.unlock()
+	return s
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnostic, bool) {
+	if worker_id < 0 || worker_id >= t.deferred_slots.len {
+		return []diag.Diagnostic{}, false
+	}
+	mut s := t.deferred_slots[worker_id]
+	stdatomic.sub_u64(&t.active_deferred_jobs, 1)
+	stdatomic.store_u64(&s.has_work, 0)
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+		s.mu.lock()
+		if s.active_helpers == 0 && !s.helped {
+			s.closing = true
+			s.file_idx = -1
+			s.items = []DeferredCheckItem{}
+			s.total_items = 0
+			s.helper_recheck = false
+			s.mu.unlock()
+			return empty_checker_diags, false
+		}
+		s.mu.unlock()
+	}
+	s.mu.lock()
+	s.closing = true
+	mut wait_us := i64(1)
+	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
+		s.mu.unlock()
+		time.sleep(wait_us * time.microsecond)
+		if wait_us < 10 {
+			wait_us *= 2
+		}
+		s.mu.lock()
+	}
+	mut extra := []diag.Diagnostic{}
+	if s.helped && s.helper_diags.len > 0 {
+		extra = s.helper_diags
+		s.helper_diags = []diag.Diagnostic{}
+	}
+	recheck := s.helper_recheck
+	s.file_idx = -1
+	s.items = []DeferredCheckItem{}
+	s.total_items = 0
+	s.helper_recheck = false
+	s.mu.unlock()
+	return extra, recheck
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) try_steal_deferred_nodes() ?StolenDeferredJob {
+	if stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
+		return none
+	}
+	mut best_idx := -1
+	mut best_rem := 1
+	for i in 0 .. t.deferred_slots.len {
+		s := t.deferred_slots[i]
+		hw := int(stdatomic.load_u64(&s.has_work))
+		if hw <= 1 {
+			continue
+		}
+		cur := int(stdatomic.load_u64(&s.next_idx))
+		rem := hw - cur
+		if rem > best_rem {
+			best_rem = rem
+			best_idx = i
+		}
+	}
+	if best_idx < 0 {
+		return none
+	}
+	mut best := t.deferred_slots[best_idx]
+	best.mu.lock()
+	if best.file_idx >= 0 && !best.closing && best.total_items > 0 {
+		cur := int(stdatomic.load_u64(&best.next_idx))
+		if best.total_items - cur >= 2 {
+			fidx := best.file_idx
+			items := best.items
+			best.active_helpers++
+			stdatomic.add_u64(&best.active_helpers_atomic, 1)
+			best.helped = true
+			if !isnil(t.in_flight) {
+				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+			}
+			best.mu.unlock()
+			return StolenDeferredJob{
+				slot:     best
+				file_idx: fidx
+				items:    items
+			}
+		}
+	}
+	best.mu.unlock()
+	return none
+}
+
+pub fn (mut t FilePartTracker) finish_stolen_deferred_nodes(mut slot ActiveDeferredJob, diags []diag.Diagnostic, needs_recheck bool) {
+	slot.mu.lock()
+	for d in diags {
+		slot.helper_diags << d
+	}
+	if needs_recheck {
+		slot.helper_recheck = true
+	}
+	if !isnil(t.in_flight) && slot.file_idx >= 0 {
+		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
+	}
+	slot.active_helpers--
+	stdatomic.sub_u64(&slot.active_helpers_atomic, 1)
+	slot.mu.unlock()
 }
 
 @[direct_array_access]
@@ -1279,9 +1470,9 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	mut s := t.slots[worker_id]
 	stdatomic.sub_u64(&t.active_stmt_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 && !s.helped {
+	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
-		if s.active_helpers == 0 {
+		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
 			s.file_idx = -1
 			s.stmts = []mem.NodeId{}
@@ -1571,6 +1762,16 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 		rels[i] = new_relation_cache_sized(true, rel_other_cap)
 	}
 	mut sym_cache := new_shared_symbol_cache(env.symbols.len)
+	sig_slots := if n < 300 {
+		4096
+	} else if n < 1500 {
+		16384
+	} else {
+		32768
+	}
+	if eff_workers > 1 {
+		sym_cache.sig_decl_cache = new_fast_shared_pair_cache(sig_slots)
+	}
 	mut facts := if eff_workers > 1 && n >= 200 {
 		new_facts_in_work()
 	} else {
@@ -2092,7 +2293,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				}
 				fidx := batch[bi]
 				if s.has_release {
-					stdatomic.store_u64(unsafe { s.in_flight + fidx }, 1)
+					stdatomic.add_u64(unsafe { s.in_flight + fidx }, 1)
 				}
 				tr := if s.queue.threads > 1 { s.tracker } else { unsafe { &FilePartTracker(nil) } }
 				diags := c.check_source_file_with_tracker(fidx, worker_id, tr)
@@ -2130,14 +2331,9 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		} else if mut bjob := s.tracker.try_steal_block_stmts() {
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_block_stmts_stolen(mut bjob, s.tracker)
-		} else if part := s.tracker.steal_part(4096) {
+		} else if mut djob := s.tracker.try_steal_deferred_nodes() {
 			stdatomic.add_u64(&s.parts_helped, 1)
-			c.check_source_file_range(part.file_idx, part.start_pos, part.end_pos)
-			if s.has_release {
-				if stdatomic.sub_u64(unsafe { s.in_flight + part.file_idx }, 1) == 0 {
-					s.release_after_file_settled(part.file_idx)
-				}
-			}
+			c.check_deferred_nodes_stolen(mut djob, s.tracker)
 		} else {
 			break
 		}
