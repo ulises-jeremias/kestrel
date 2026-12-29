@@ -1,8 +1,12 @@
 module main
 
+import os
 import src.ast
 import src.binder
+import src.checker
 import src.mem
+import src.module as tsmod
+import src.parser
 import src.program
 import sync.stdatomic
 
@@ -165,4 +169,107 @@ fn test_pr4_bound_file_dense_flow_and_compact_tables() {
 	// Verify flow_of degrades safely to nil after free_flows_after_check() and tree free.
 	bf.free_flows_after_check()
 	assert bf.flow_of(ids[1]) == mem.nil_flow_id
+}
+
+fn pr4b_run_check_files(n_files int, mode checker.CheckExecutionMode, workers int) []string {
+	atoms := mem.new_preseeded_atom_table()
+	mut opts := tsmod.CompilerOptions{
+		strict: .ts_true
+	}
+	mut sfs := []&ast.SourceFileData{cap: n_files}
+	mut bfs := []&binder.BoundFile{cap: n_files}
+	for idx in 0 .. n_files {
+		fname := '/pr4b/file_${idx}.ts'
+		src := 'export interface Box${idx}<T> { val: T; next?: Box${idx}<T>; }\n' +
+			'export type Pair${idx}<A, B> = A extends B ? { ok: true; a: A } : { ok: false; b: B };\n' +
+			'export function use${idx}(x: string | number | null): number {\n' +
+			'  if (typeof x === "string") return x.length;\n' +
+			'  if (typeof x === "number") return x + ${idx};\n' +
+			'  const p: Pair${idx}<"a", "a" | "b"> = { ok: true, a: "a" };\n' +
+			'  const bad: Box${idx}<number> = { val: "wrong_${idx}" };\n' +
+			'  return p.ok ? 1 : bad.val;\n' +
+			'}\n'
+		mut sf_ptr := &ast.SourceFileData{}
+		sf := parser.parse_source_file_with(ast.SourceFileParseOptions{
+			file_name: fname
+			path:      fname
+		}, src, .ts, atoms, unsafe { nil })
+		unsafe {
+			*sf_ptr = sf
+		}
+		sf_ptr.file_id = mem.FileId(idx + 1)
+		bf := binder.bind_source_file(sf_ptr, opts)
+		mut bf_ptr := &binder.BoundFile{}
+		unsafe {
+			*bf_ptr = bf
+		}
+		sfs << sf_ptr
+		bfs << bf_ptr
+	}
+	mut env := checker.build_program_env(sfs, bfs, opts, map[u64]mem.FileId{})
+	res := checker.check_program_with_env(env, checker.CheckerPoolOptions{
+		mode:                      mode
+		checker_count:             workers
+		has_explicit_checkers:     true
+		release_flows_after_check: true
+	})
+	mut keys := []string{cap: res.diagnostics.len}
+	for d in res.diagnostics {
+		keys << '${d.file_name}:${d.start}:${d.code}'
+	}
+	env.free()
+	for bf_ptr in bfs {
+		bf_ptr.free()
+		unsafe {
+			free(bf_ptr)
+		}
+	}
+	for sf_ptr in sfs {
+		sf_ptr.free()
+		unsafe {
+			free(sf_ptr)
+		}
+	}
+	atoms.free()
+	return keys
+}
+
+fn test_pr4b_je_conf_and_worker_cache_shrink_parity() {
+	je_hdr := os.read_file('src/cli/je_conf.h') or { panic(err) }
+	assert je_hdr.contains('narenas:4')
+	assert je_hdr.contains('dirty_decay_ms:10')
+	assert je_hdr.contains('muzzy_decay_ms:0')
+	assert je_hdr.contains('lg_tcache_max:15')
+
+	// Exercise FlatMapU64 / SwissMapU64 clear+shrink_to_fit and free->reuse paths used by prune_caches
+	mut fm := mem.new_flat_map_u64[u32](128)
+	mut sm := mem.new_swiss_map_u64[u32](128)
+	defer {
+		fm.free()
+		sm.free()
+	}
+	for i in u64(1) .. u64(2500) {
+		fm.set(i, u32(i * 3))
+		sm.set(i, u32(i * 5))
+	}
+	fm.clear()
+	fm.shrink_to_fit()
+	sm.clear()
+	sm.shrink_to_fit()
+	assert fm.count() == 0
+	assert sm.count() == 0
+	fm.free()
+	sm.free()
+	fm.set(42, 777)
+	sm.set(42, 888)
+	assert (fm.get(42) or { u32(0) }) == 777
+	assert (sm.get(42) or { u32(0) }) == 888
+
+	// Multi-batch check across 10 workers (.fast) and 4 workers (.parallel) must match single-threaded
+	d_single := pr4b_run_check_files(48, .single_threaded, 1)
+	d_par := pr4b_run_check_files(48, .parallel, 4)
+	d_fast := pr4b_run_check_files(48, .fast, 10)
+	assert d_single.len == 48
+	assert d_par == d_single
+	assert d_fast == d_single
 }

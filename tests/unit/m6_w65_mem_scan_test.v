@@ -41,11 +41,12 @@ fn collect_all_nodes_w65(sf &ast.SourceFileData) []mem.NodeId {
 
 fn test_w65_je_conf_header_and_cli_locale_and_decay_api() {
 	je_hdr := os.read_file('src/cli/je_conf.h') or { panic(err) }
-	assert je_hdr.contains('dirty_decay_ms:-1')
-	assert je_hdr.contains('muzzy_decay_ms:-1')
+	assert je_hdr.contains('narenas:4')
+	assert je_hdr.contains('dirty_decay_ms:10')
+	assert je_hdr.contains('muzzy_decay_ms:0')
 	assert je_hdr.contains('thp:always')
 	assert je_hdr.contains('metadata_thp:always')
-	assert je_hdr.contains('lg_tcache_max:16')
+	assert je_hdr.contains('lg_tcache_max:15')
 
 	// Exercise locale validation (iso639_1_csv) via CLI build path and decay helper
 	_ = mem.configure_allocator_decay(-1, -1)
