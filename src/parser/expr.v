@@ -480,15 +480,8 @@ fn (mut p Parser) parse_call_expression_rest(pos i32, expr_init mem.NodeId) mem.
 }
 
 @[noinline]
-fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.NodeId, targs mem.NodeListId, is_opt bool) mem.NodeId {
-	open_pos := p.token_pos()
-	p.next_token()
-	saved_dec := p.set_context_flag(false, ast.nf_decorator_context)
-	args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
-	p.context_flags = saved_dec
-	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
-	if !is_opt && qdot == mem.nil_node_id && targs == mem.nil_node_list_id && p.is_js()
-		&& expr != mem.nil_node_id && p.tree.kind(expr) == .identifier
+fn (mut p Parser) record_cjs_require_call(expr mem.NodeId, args mem.NodeListId) {
+	if expr != mem.nil_node_id && p.tree.kind(expr) == .identifier
 		&& p.tree.list_len(args) == 1 && p.tree.identifier_text(expr) == 'require' {
 		arg0 := p.tree.list_at(args, 0)
 		if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
@@ -496,6 +489,19 @@ fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.N
 			&& p.tree.literal_text(arg0).len > 0 {
 			p.push_import(arg0)
 		}
+	}
+}
+
+@[noinline]
+fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.NodeId, targs mem.NodeListId, is_opt bool) mem.NodeId {
+	open_pos := p.token_pos()
+	p.next_token()
+	saved_dec := p.set_context_flag(false, ast.nf_decorator_context)
+	args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
+	p.context_flags = saved_dec
+	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+	if _unlikely_(!is_opt && qdot == mem.nil_node_id && targs == mem.nil_node_list_id && p.is_js()) {
+		p.record_cjs_require_call(expr, args)
 	}
 	flags := if is_opt { ast.nf_optional_chain } else { ast.nf_none }
 	return p.check_js_syntax(p.finish_node(p.factory.new_call_expression(expr, qdot, targs, args,
@@ -625,6 +631,7 @@ fn (p &Parser) can_follow_type_arguments_in_expression() bool {
 	}
 }
 
+@[noinline]
 fn (mut p Parser) parse_new_expression_or_meta_property() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.new_keyword)
@@ -696,6 +703,7 @@ fn (mut p Parser) parse_left_hand_side_expression_or_higher_no_call(pos i32) mem
 	return expr
 }
 
+@[noinline]
 fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 	pos := p.node_pos()
 	imp_tok := p.parse_token_node()
@@ -775,6 +783,7 @@ fn parse_argument_cb(mut p Parser) mem.NodeId {
 	return p.parse_assignment_expression_or_higher()
 }
 
+@[noinline]
 fn (mut p Parser) parse_primary_expression() mem.NodeId {
 	match p.token {
 		.numeric_literal, .big_int_literal, .string_literal {
@@ -897,6 +906,46 @@ fn (mut p Parser) parse_object_literal_expression() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
+fn (mut p Parser) parse_object_async_modifier_cold() mem.NodeListId {
+	nt, lb := p.peek_token_lb()
+	if !lb && (nt == .asterisk_token || is_start_of_property_name_kind(nt))
+		&& nt != .colon_token && nt != .open_paren_token && nt != .comma_token
+		&& nt != .close_brace_token && nt != .equals_token && nt != .semicolon_token {
+		mpos := p.node_pos()
+		mtok := p.parse_token_node()
+		return p.factory.new_modifier_list_1(mtok, mpos, i32(p.sc.token_full_start()))
+	}
+	return mem.nil_node_list_id
+}
+
+@[noinline]
+fn (mut p Parser) parse_object_method_property(pos i32, mods mem.NodeListId, asterisk mem.NodeId, name mem.NodeId) mem.NodeId {
+	is_async := (p.tree.list_modifier_flags(mods) & ast.mf_async) != 0
+	is_gen := asterisk != mem.nil_node_id
+	tparams := p.parse_type_parameters()
+	params := p.parse_parameter_list()
+	ret_type := p.parse_return_type(.colon_token)
+	body := p.parse_function_body(is_async, is_gen, false)
+	id := p.factory.alloc(.method_declaration, ast.nb_none, ast.nf_none, pos, pos)
+	p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
+	p.tree.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
+	p.tree.set_field_row(id, &ast.slot_name, u32(name))
+	p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
+	p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
+	p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
+	p.tree.set_field_row(id, &ast.slot_body, u32(body))
+	p.factory.set_list_parents(mods, id)
+	p.factory.set_parent_if_needed(asterisk, id)
+	p.factory.set_parent_if_needed(name, id)
+	p.factory.set_list_parents(tparams, id)
+	p.factory.set_list_parents(params, id)
+	p.factory.set_parent_if_needed(ret_type, id)
+	p.factory.set_parent_if_needed(body, id)
+	return p.finish_node(id, pos)
+}
+
+@[noinline]
 fn parse_object_property_cb(mut p Parser) mem.NodeId {
 	pos := p.node_pos()
 	if p.token == .dot_dot_dot_token {
@@ -908,19 +957,13 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 		return p.finish_node(id, pos)
 	}
 	mut mods := mem.nil_node_list_id
-	if p.token == .async_keyword {
-		nt, lb := p.peek_token_lb()
-		if !lb && (nt == .asterisk_token || is_start_of_property_name_kind(nt))
-			&& nt != .colon_token && nt != .open_paren_token && nt != .comma_token
-			&& nt != .close_brace_token && nt != .equals_token && nt != .semicolon_token {
-			mpos := p.node_pos()
-			mtok := p.parse_token_node()
-			mods = p.factory.new_modifier_list_1(mtok, mpos, i32(p.sc.token_full_start()))
-		}
+	if _unlikely_(p.token == .async_keyword) {
+		mods = p.parse_object_async_modifier_cold()
 	}
 	asterisk := p.parse_optional_token(.asterisk_token)
-	if asterisk == mem.nil_node_id && (p.token == .get_keyword || p.token == .set_keyword)
-		&& is_start_of_property_name_kind(p.peek_token()) {
+	if _unlikely_(asterisk == mem.nil_node_id
+		&& (p.token == .get_keyword || p.token == .set_keyword)
+		&& is_start_of_property_name_kind(p.peek_token())) {
 		is_get := p.token == .get_keyword
 		p.next_token()
 		return p.parse_accessor_declaration(pos, mods, if is_get {
@@ -932,28 +975,7 @@ fn parse_object_property_cb(mut p Parser) mem.NodeId {
 	token_is_identifier := p.is_identifier()
 	name := p.parse_property_name()
 	if asterisk != mem.nil_node_id || p.token == .open_paren_token || p.token == .less_than_token {
-		is_async := (p.tree.list_modifier_flags(mods) & ast.mf_async) != 0
-		is_gen := asterisk != mem.nil_node_id
-		tparams := p.parse_type_parameters()
-		params := p.parse_parameter_list()
-		ret_type := p.parse_return_type(.colon_token)
-		body := p.parse_function_body(is_async, is_gen, false)
-		id := p.factory.alloc(.method_declaration, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field_row(id, &ast.slot_modifiers, u32(mods))
-		p.tree.set_field_row(id, &ast.slot_asterisk_token, u32(asterisk))
-		p.tree.set_field_row(id, &ast.slot_name, u32(name))
-		p.tree.set_field_row(id, &ast.slot_type_parameters, u32(tparams))
-		p.tree.set_field_row(id, &ast.slot_parameters, u32(params))
-		p.tree.set_field_row(id, &ast.slot_type, u32(ret_type))
-		p.tree.set_field_row(id, &ast.slot_body, u32(body))
-		p.factory.set_list_parents(mods, id)
-		p.factory.set_parent_if_needed(asterisk, id)
-		p.factory.set_parent_if_needed(name, id)
-		p.factory.set_list_parents(tparams, id)
-		p.factory.set_list_parents(params, id)
-		p.factory.set_parent_if_needed(ret_type, id)
-		p.factory.set_parent_if_needed(body, id)
-		return p.finish_node(id, pos)
+		return p.parse_object_method_property(pos, mods, asterisk, name)
 	}
 	if !token_is_identifier || p.token == .colon_token {
 		p.parse_expected(.colon_token)
