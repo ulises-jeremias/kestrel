@@ -2266,6 +2266,12 @@ fn (mut c Checker) resolve_flow_reduce_label_many(flow_id mem.FlowId, red_len in
 	fn_d := unsafe { &c.bf.flows.nodes[flow_id] }
 	list_start := int(fn_d.list_start)
 	list_ptr := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
+	if red_len <= 0 {
+		return c.store.never_type
+	}
+	if red_len == 1 {
+		return c.get_type_at_flow_node(unsafe { list_ptr[list_start] }, mut state)
+	}
 	mut s_parts := [64]mem.TypeId{}
 	mut s_n := 0
 	red_mark := state.flow_arena.mark()
@@ -2373,7 +2379,6 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 	mut first_ty := mem.nil_type_id
 	mut prev_ant := mem.nil_flow_id
 	mut prev_ty := mem.nil_type_id
-	lbl_mark := state.flow_arena.mark()
 	for i := 0; i < ant_len; i++ {
 		mut ant := unsafe { list_ptr[list_start + i] }
 		mut t := mem.nil_type_id
@@ -2455,9 +2460,6 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 		}
 		if t == state.declared_type && state.declared_type == state.initial_type
 			&& c.can_short_flow_declared(&state) {
-			if _unlikely_(state.flow_arena.used_bytes() > lbl_mark.used_bytes()) {
-				state.flow_arena.rewind(lbl_mark)
-			}
 			return t
 		}
 		if (c.store.flags(t) & tf_never) == 0 {
@@ -2470,17 +2472,13 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 			s_n++
 		}
 	}
-	res_lbl := if first_ty == mem.nil_type_id {
+	return if first_ty == mem.nil_type_id {
 		c.store.never_type
 	} else if all_same {
 		first_ty
 	} else {
 		c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 	}
-	if _unlikely_(state.flow_arena.used_bytes() > lbl_mark.used_bytes()) {
-		state.flow_arena.rewind(lbl_mark)
-	}
-	return res_lbl
 }
 
 @[direct_array_access; noinline]
@@ -2488,6 +2486,12 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 	fn_d := unsafe { &c.bf.flows.nodes[flow_id] }
 	list_start := int(fn_d.list_start)
 	list_ptr := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
+	if ant_len <= 0 {
+		return state.declared_type
+	}
+	if ant_len == 1 {
+		return c.get_type_at_flow_node(unsafe { list_ptr[list_start] }, mut state)
+	}
 	if !state.can_node_bloom && ant_len >= 4 {
 		c.flow_skip_steps += ant_len
 	}
@@ -2513,7 +2517,6 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 	mut first_ty := mem.nil_type_id
 	mut prev_ant := mem.nil_flow_id
 	mut prev_ty := mem.nil_type_id
-	lbl_mark := state.flow_arena.mark()
 	for i := 0; i < ant_len; i++ {
 		mut ant := unsafe { list_ptr[list_start + i] }
 		mut t := mem.nil_type_id
@@ -2595,9 +2598,6 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 		}
 		if t == state.declared_type && state.declared_type == state.initial_type
 			&& c.can_short_flow_declared(&state) {
-			if _unlikely_(state.flow_arena.used_bytes() > lbl_mark.used_bytes()) {
-				state.flow_arena.rewind(lbl_mark)
-			}
 			return t
 		}
 		if (c.store.flags(t) & tf_never) == 0 {
@@ -2610,17 +2610,13 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 			s_n++
 		}
 	}
-	res_lbl := if first_ty == mem.nil_type_id {
+	return if first_ty == mem.nil_type_id {
 		c.store.never_type
 	} else if all_same {
 		first_ty
 	} else {
 		c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 	}
-	if _unlikely_(state.flow_arena.used_bytes() > lbl_mark.used_bytes()) {
-		state.flow_arena.rewind(lbl_mark)
-	}
-	return res_lbl
 }
 
 @[noinline]
@@ -2696,6 +2692,12 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 	}
 	if (flags & binder.flow_reduce_label) != 0 {
 		red_len := c.bf.flows.reduce_antecedent_len(flow_id)
+		if red_len == 0 {
+			return c.store.never_type
+		}
+		if red_len == 1 {
+			return c.get_type_at_flow_node(c.bf.flows.reduce_antecedent_at(flow_id, 0), mut state)
+		}
 		if red_len == 2 {
 			t0 := c.get_type_at_flow_node(c.bf.flows.reduce_antecedent_at(flow_id, 0), mut state)
 			if t0 == state.declared_type && state.declared_type == state.initial_type
@@ -2711,6 +2713,9 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, mut state Fl
 		ant_len := c.bf.flows.antecedent_len(flow_id)
 		if ant_len == 0 {
 			return state.declared_type
+		}
+		if ant_len == 1 {
+			return c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
 		}
 		if ant_len == 2 {
 			t0 := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
