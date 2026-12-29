@@ -977,6 +977,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 	if ty != ty_in {
 		c1 := ctx.has_tp_fast_get(ty)
 		if c1 != 0 {
+			ctx.has_tp_fast_set(ty_in, c1)
 			return c1 == 2
 		}
 	}
@@ -994,11 +995,19 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			if ad.kind == .type_parameter {
 				has_any_tp = true
 				if ctx.find_param_index(arg) >= 0 {
+					ctx.has_tp_fast_set(ty_in, 2)
+					if ty != ty_in {
+						ctx.has_tp_fast_set(ty, 2)
+					}
 					return true
 				}
 			} else if (ad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
 				if (c.store.known_tp_var_mask_from_data(arg, ad) & 4) == 0 {
-					all_const = false
+					if ctx.has_tp_fast_get(arg) == 3 {
+						has_any_tp = true
+					} else {
+						all_const = false
+					}
 				}
 			}
 		}
@@ -1010,6 +1019,9 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 				}
 			} else {
 				ctx.has_tp_fast_set(ty_in, 3)
+				if ty != ty_in {
+					ctx.has_tp_fast_set(ty, 3)
+				}
 			}
 			return false
 		}
@@ -2261,7 +2273,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	mut has_prop_tp_mask := false
 	mut has_unit_prop := false
 	if tm.props_len > 0 {
-		if !any_tp && tm.props_len <= 64 {
+		if tm.props_len <= 64 {
 			has_prop_tp_mask = true
 			for ti in 0 .. tm.props_len {
 				pt := if !isnil(tm_ptr) {
@@ -4057,6 +4069,9 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 	eff_np := if t_has_rest { ssig.params_len } else { np }
 	for i in 0 .. eff_np {
 		sp0_ty := c.get_sig_param_type_raw(s_call0, i)
+		if !c.infer_target_slot_has_tp_fast(sp0_ty) {
+			continue
+		}
 		eff_tp0 := if t_has_rest {
 			c.get_sig_param_type_at(mapped_tsig_id, i, true)
 		} else {
@@ -4111,6 +4126,44 @@ fn (mut c Checker) infer_target_slot_has_tp_fast(tp_ty mem.TypeId) bool {
 	return true
 }
 
+@[inline]
+fn (mut c Checker) infer_target_slot_kind_fast(ctx &InferenceContext, tp_ty mem.TypeId) (bool, int) {
+	if tp_ty == mem.nil_type_id {
+		return false, -1
+	}
+	td := c.store.get(tp_ty)
+	if (td.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (td.object_flags & of_noinfer) != 0 {
+		return false, -1
+	}
+	if td.kind == .type_parameter {
+		idx := ctx.find_param_index(tp_ty)
+		if idx < 0 || ctx.inferences[idx].is_fixed {
+			return false, -1
+		}
+		return true, idx
+	}
+	if (c.store.known_tp_var_mask_from_data(tp_ty, td) & 4) != 0 {
+		return false, -1
+	}
+	return true, -1
+}
+
+@[inline]
+fn (mut c Checker) infer_sig_slot_to_target(mut ctx InferenceContext, sp_ty mem.TypeId, tp_ty mem.TypeId, tp_idx int, contravariant bool, depth int) {
+	if sp_ty == mem.nil_type_id {
+		return
+	}
+	if tp_idx >= 0 {
+		if depth < 10 && c.infer_depth < 16 && !ctx.blocked && sp_ty != c.store.wildcard_type
+			&& !(ctx.skip_identical && sp_ty == tp_ty) {
+			ctx.add_candidate(tp_idx, sp_ty, contravariant)
+		}
+		return
+	}
+	c.infer_types(mut ctx, sp_ty, tp_ty, contravariant, depth + 1)
+}
+
 @[noinline]
 fn (mut c Checker) infer_from_sig_rest_param(mut ctx InferenceContext, eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, eff_tsig_id mem.SignatureId, eff_tsig &SignatureData, contravariant bool, depth int) {
 	rest_i := int(eff_tsig.params_len) - 1
@@ -4118,11 +4171,12 @@ fn (mut c Checker) infer_from_sig_rest_param(mut ctx InferenceContext, eff_ssig_
 	fixed_n := if s_len < rest_i { s_len } else { rest_i }
 	for i in 0 .. fixed_n {
 		tp_ty := c.get_sig_param_type_raw(eff_tsig_id, u32(i))
-		if !c.infer_target_slot_has_tp_fast(tp_ty) {
+		need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+		if !need_inf {
 			continue
 		}
 		sp_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(i))
-		c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
+		c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant, depth)
 	}
 	tp_rest_ty := c.get_sig_param_type_raw(eff_tsig_id, u32(rest_i))
 	if !c.infer_target_slot_has_tp_fast(tp_rest_ty) {
@@ -4137,30 +4191,30 @@ fn (mut c Checker) infer_from_sig_rest_param(mut ctx InferenceContext, eff_ssig_
 			mem.nil_type_id)
 		c.infer_types(mut ctx, rest_tup, tp_rest_ty, !contravariant, depth + 1)
 	} else {
-		mut rest_elems := []TupleElementInfo{cap: s_len - rest_i}
+		mut sa := ctx.ensure_scratch_arena_ptr()
+		s_mark := sa.mark()
+		mut rest_elems := inf_scratch_alloc_empty[TupleElementInfo](mut sa, s_len - rest_i)
 		for i in rest_i .. s_len {
 			sp := c.store.sig_param_at(eff_ssig.params_start + u32(i))
 			mut elem_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(i))
 			if sp.is_rest && c.store.kind(elem_ty) == .tuple {
 				td_sub := c.store.get(elem_ty)
 				for si in 0 .. td_sub.scalar1 {
-					rest_elems << c.store.tuple_elem_at(td_sub.scalar0 + si)
+					inf_scratch_push(mut rest_elems, mut sa, c.store.tuple_elem_at(td_sub.scalar0 + si))
 				}
 				continue
 			}
 			if sp.is_rest {
 				elem_ty = c.get_element_type_of_array_type(elem_ty)
 			}
-			rest_elems << TupleElementInfo{
+			inf_scratch_push(mut rest_elems, mut sa, TupleElementInfo{
 				element_type: elem_ty
 				is_optional:  sp.is_optional
 				is_rest:      sp.is_rest
-			}
+			})
 		}
 		rest_tup := c.store.create_tuple_type(rest_elems, false, mem.nil_type_id)
-		unsafe {
-			rest_elems.free()
-		}
+		sa.rewind(s_mark)
 		c.infer_types(mut ctx, rest_tup, tp_rest_ty, !contravariant, depth + 1)
 	}
 }
@@ -4276,7 +4330,8 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 			s_rest_i := eff_ssig.params_len - 1
 			for i in 0 .. eff_tsig.params_len {
 				tp_ty := c.infer_sig_param_type(eff_tsig, i)
-				if !c.infer_target_slot_has_tp_fast(tp_ty) {
+				need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+				if !need_inf {
 					continue
 				}
 				sp_ty := if i < s_rest_i {
@@ -4288,7 +4343,8 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 					break
 				}
 				// Parameter position flips variance!
-				c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
+				c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
+					depth)
 			}
 		} else {
 			n := if eff_ssig.params_len < eff_tsig.params_len {
@@ -4298,29 +4354,33 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 			}
 			if n == 1 {
 				tp_ty := c.infer_sig_param_type(eff_tsig, 0)
-				if c.infer_target_slot_has_tp_fast(tp_ty) {
-					c.infer_types(mut ctx, c.infer_sig_param_type(eff_ssig, 0), tp_ty,
-						!contravariant, depth + 1)
+				need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+				if need_inf {
+					sp_ty := c.infer_sig_param_type(eff_ssig, 0)
+					c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
+						depth)
 				}
 			} else {
 				for i in 0 .. n {
 					tp_ty := c.infer_sig_param_type(eff_tsig, i)
-					if !c.infer_target_slot_has_tp_fast(tp_ty) {
+					need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+					if !need_inf {
 						continue
 					}
 					sp_ty := c.infer_sig_param_type(eff_ssig, i)
 					// Parameter position flips variance!
-					c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
+					c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
+						depth)
 				}
 			}
 		}
 	}
 	t_ret := c.infer_sig_ret_type(eff_tsig_id, eff_tsig)
-	if c.infer_target_slot_has_tp_fast(t_ret) {
+	need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
+	if need_ret {
 		eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
-		if eff_s_ret != mem.nil_type_id {
-			c.infer_types(mut ctx, eff_s_ret, t_ret, contravariant, depth + 1)
-		}
+		c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
+			depth)
 	}
 	if eff_tsig.has_type_predicate() && eff_ssig.has_type_predicate() {
 		c.infer_from_sig_predicate_slow(mut ctx, eff_ssig_id, eff_tsig_id, contravariant,
@@ -4399,6 +4459,63 @@ fn (mut c Checker) infer_base_instantiate_slow(bty mem.TypeId, sd &TypeData, mut
 }
 
 @[noinline]
+fn (mut c Checker) infer_base_commit_heritage_slow(decl_ty mem.TypeId, bases [8]mem.TypeId, count u8) {
+	mut wa := c.relations[0].ensure_worker_rel_arenas_ptr()
+	if isnil(wa.base_heritages) {
+		wa.base_heritages = mem.alloc_noscan_array[InferBaseHeritageEntry](inf_base_heritage_slots)
+	}
+	slot := int((u64(u32(decl_ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 58)
+	mut entry := unsafe { &wa.base_heritages[slot] }
+	entry.decl_ty = decl_ty
+	entry.raw_count = count
+	entry.incomplete = false
+	for i in 0 .. int(count) {
+		entry.raw_bases[i] = bases[i]
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_from_base_types_cached_slow(mut ctx InferenceContext, target mem.TypeId, sd &TypeData, td &TypeData, entry InferBaseHeritageEntry, can_read_cache bool, can_write_miss bool, miss_key u64, contravariant bool, depth int) bool {
+	mut mapper_built := false
+	mut src_mapper := nil_mapper_id
+	mut hit_depth_limit := false
+	for hi in 0 .. int(entry.raw_count) {
+		mut bty := entry.raw_bases[hi]
+		if bty == mem.nil_type_id {
+			continue
+		}
+		ubd := c.store.get(bty)
+		if can_read_cache && ubd.kind == .type_reference && ubd.type0 != mem.nil_type_id
+			&& ubd.type0 != td.type0 && !c.same_target_symbol(ubd.type0, td.type0)
+			&& (c.store.get(ubd.type0).object_flags & of_alias_target) == 0 {
+			sub_miss_key := (u64(1) << 63) | (u64(u32(ubd.type0)) << 32) | u64(u32(td.type0))
+			if c.base_rel_miss_cache.contains(sub_miss_key) {
+				continue
+			}
+		}
+		if (c.store.known_tp_var_mask_from_data(bty, ubd) & 1) == 0 {
+			bty = c.infer_base_instantiate_slow(bty, sd, mut &src_mapper, mut &mapper_built)
+		}
+		bd := c.store.get(bty)
+		if bd.kind == .type_reference && c.same_target_symbol(bd.type0, td.type0) {
+			c.infer_types(mut ctx, bty, target, contravariant, depth + 1)
+			return true
+		}
+		if bd.kind == .type_reference {
+			if depth + 1 >= 6 {
+				hit_depth_limit = true
+			} else if c.infer_from_base_types(mut ctx, bty, target, contravariant, depth + 1) {
+				return true
+			}
+		}
+	}
+	if can_write_miss && !hit_depth_limit {
+		c.record_infer_base_miss_slow(miss_key)
+	}
+	return false
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) bool {
 	if depth >= 6 {
 		return false
@@ -4408,35 +4525,47 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	if sd.type0 == mem.nil_type_id || td.type0 == mem.nil_type_id {
 		return false
 	}
-	can_cache := depth == 0 && c.resolving_members.count() == 0
+	can_read_cache := c.resolving_members.count() == 0
+	can_write_miss := depth == 0 && can_read_cache
 	miss_key := (u64(1) << 63) | (u64(u32(sd.type0)) << 32) | u64(u32(td.type0))
-	if can_cache && c.base_rel_miss_cache.contains(miss_key) {
-		return false
+	if can_read_cache {
+		if c.base_rel_miss_cache.contains(miss_key) {
+			return false
+		}
+		wa := c.relations[0].worker_rel_arenas
+		if !isnil(wa) && !isnil(wa.base_heritages) {
+			slot := int((u64(u32(sd.type0)) * u64(0x9e37_79b9_7f4a_7c15)) >> 58)
+			entry := unsafe { wa.base_heritages[slot] }
+			if entry.decl_ty == sd.type0 && !entry.incomplete {
+				return c.infer_from_base_types_cached_slow(mut ctx, target, sd, td,
+					entry, can_read_cache, can_write_miss, miss_key, contravariant, depth)
+			}
+		}
 	}
 	base_sym_id := c.store.get(sd.type0).symbol
 	if base_sym_id == nil_global_symbol_id {
-		if can_cache {
+		if can_write_miss {
 			c.record_infer_base_miss_slow(miss_key)
 		}
 		return false
 	}
 	sym := c.env.get_symbol_compact(base_sym_id)
 	if sym.decl_len == 0 {
-		if can_cache {
+		if can_write_miss {
 			c.record_infer_base_miss_slow(miss_key)
 		}
 		return false
 	}
 	t_sym := c.store.get(td.type0).symbol
 	if t_sym == nil_global_symbol_id {
-		if can_cache {
+		if can_write_miss {
 			c.record_infer_base_miss_slow(miss_key)
 		}
 		return false
 	}
 	decl_count := c.env.symbol_decl_count(base_sym_id)
 	if decl_count == 0 {
-		if can_cache {
+		if can_write_miss {
 			c.record_infer_base_miss_slow(miss_key)
 		}
 		return false
@@ -4445,6 +4574,9 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 	mut src_mapper := nil_mapper_id
 	mut found := false
 	mut hit_depth_limit := false
+	mut collected_bases := [8]mem.TypeId{}
+	mut collected_n := u8(0)
+	mut can_commit_heritage := can_read_cache
 	for di in 0 .. decl_count {
 		d := c.env.symbol_decl_at(base_sym_id, di) or { continue }
 		sf := c.env.source_file(d.file_id)
@@ -4471,12 +4603,21 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 			n_ht := sf.tree.list_len(ht_list)
 			for hi in 0 .. n_ht {
 				ht := sf.tree.list_at(ht_list, hi)
-				mut bty := c.infer_base_get_heritage_elem_slow(ht)
-				if bty == mem.nil_type_id {
+				raw_bty := c.infer_base_get_heritage_elem_slow(ht)
+				if raw_bty == mem.nil_type_id {
 					continue
 				}
+				if can_commit_heritage {
+					if int(collected_n) < 8 {
+						collected_bases[int(collected_n)] = raw_bty
+						collected_n++
+					} else {
+						can_commit_heritage = false
+					}
+				}
+				mut bty := raw_bty
 				ubd := c.store.get(bty)
-				if can_cache && ubd.kind == .type_reference && ubd.type0 != mem.nil_type_id
+				if can_read_cache && ubd.kind == .type_reference && ubd.type0 != mem.nil_type_id
 					&& ubd.type0 != td.type0 && !c.same_target_symbol(ubd.type0, td.type0)
 					&& (c.store.get(ubd.type0).object_flags & of_alias_target) == 0 {
 					sub_miss_key := (u64(1) << 63) | (u64(u32(ubd.type0)) << 32) | u64(u32(td.type0))
@@ -4484,13 +4625,18 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 						continue
 					}
 				}
-				if (c.store.known_tp_var_mask(bty) & 1) == 0 {
+				if (c.store.known_tp_var_mask_from_data(bty, ubd) & 1) == 0 {
 					bty = c.infer_base_instantiate_slow(bty, sd, mut &src_mapper,
 						mut &mapper_built)
 				}
 				bd := c.store.get(bty)
 				if bd.kind == .type_reference && c.same_target_symbol(bd.type0, td.type0) {
 					c.restore_file(prev_sf, prev_bf, prev_idx)
+					if can_commit_heritage && di == decl_count - 1 && ci == n_cl - 1
+						&& hi == n_ht - 1 {
+						c.infer_base_commit_heritage_slow(sd.type0, collected_bases,
+							collected_n)
+					}
 					c.infer_types(mut ctx, bty, target, contravariant, depth + 1)
 					return true
 				}
@@ -4517,7 +4663,10 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 			return true
 		}
 	}
-	if can_cache && !hit_depth_limit {
+	if can_commit_heritage {
+		c.infer_base_commit_heritage_slow(sd.type0, collected_bases, collected_n)
+	}
+	if can_write_miss && !hit_depth_limit {
 		c.record_infer_base_miss_slow(miss_key)
 	}
 	return false
