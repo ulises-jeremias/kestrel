@@ -194,7 +194,12 @@ fn (mut p Parser) parse_statement_inner() mem.NodeId {
 				res = p.parse_expression_or_labeled_statement()
 			}
 		}
-		.at_token, .module_keyword, .namespace_keyword, .global_keyword, .abstract_keyword {
+		.at_token {
+			res = p.parse_declaration()
+		}
+		.module_keyword, .namespace_keyword, .global_keyword, .abstract_keyword, .public_keyword,
+		.private_keyword, .protected_keyword, .static_keyword, .readonly_keyword,
+		.accessor_keyword {
 			if p.is_start_of_declaration() {
 				res = p.parse_declaration()
 			} else {
@@ -465,7 +470,11 @@ fn (mut p Parser) parse_declaration() mem.NodeId {
 			return p.parse_import_declaration_or_import_equals_at(pos, mods)
 		}
 		else {
-			p.parse_error_at_current_token(1128) // Declaration or statement expected.
+			if mods != mem.nil_node_list_id {
+				p.parse_error_at_position(p.node_pos(), 0, 1146) // Declaration expected.
+			} else {
+				p.parse_error_at_current_token(1128) // Declaration or statement expected.
+			}
 			return p.finish_node(p.factory.alloc(.missing_declaration, ast.nb_none, ast.nf_none, pos,
 				pos), pos)
 		}
