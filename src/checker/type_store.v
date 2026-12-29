@@ -1282,6 +1282,7 @@ fn read_fast_pair_slot(v_ptr &u64) u32 {
 fn (c &FastSharedPairCache) get_spill(h u64, b_idx u64, key u64) ?u32 {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
+		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		mut check_b2 := true
 		if !isnil(c.chunk_states) {
 			chunk2 := b2 >> 10
@@ -1382,6 +1383,7 @@ pub fn (c &FastSharedPairCache) get_with_hash(key u64, h u64) ?u32 {
 fn (mut c FastSharedPairCache) insert_or_get_spill(h u64, b_idx u64, key u64, val u32) u32 {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
+		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		c.ensure_chunk_ready(b2)
 		s_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. 4 {
@@ -1476,6 +1478,7 @@ pub fn (mut c FastSharedPairCache) insert_or_get_hashed(key u64, h u64, val u32)
 fn (mut c FastSharedPairCache) put_spill(h u64, b_idx u64, key u64, val u32) {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
+		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		c.ensure_chunk_ready(b2)
 		s2_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. 4 {
@@ -1831,52 +1834,119 @@ pub fn (st &TypeStore) union_members_view(ty mem.TypeId) []mem.TypeId {
 	return ptr_view(unsafe { &mem.TypeId(&st.type_lists.base[d.scalar0]) }, int(d.scalar1))
 }
 
+struct UnionMergeNode {
+mut:
+	val mem.TypeId
+	pos int
+	end int
+}
+
+@[direct_array_access; inline]
+fn union_heap_sift_down(heap &UnionMergeNode, heap_sz int, start_idx int, cmp fn (mem.TypeId, mem.TypeId, voidptr) int, ctx voidptr) {
+	mut idx := start_idx
+	mut h := unsafe { heap }
+	cur := unsafe { h[idx] }
+	for {
+		left := idx * 2 + 1
+		if left >= heap_sz {
+			break
+		}
+		mut best_child := left
+		right := left + 1
+		if right < heap_sz {
+			rv := unsafe { h[right].val }
+			lv := unsafe { h[left].val }
+			if rv != lv && cmp(rv, lv, ctx) < 0 {
+				best_child = right
+			}
+		}
+		bv := unsafe { h[best_child].val }
+		if bv != cur.val && cmp(bv, cur.val, ctx) < 0 {
+			unsafe {
+				h[idx] = h[best_child]
+			}
+			idx = best_child
+		} else {
+			break
+		}
+	}
+	unsafe {
+		h[idx] = cur
+	}
+}
+
 @[direct_array_access; noinline]
-fn merge_sorted_union_runs_heap(runs []UnionRunSpan, items []mem.TypeId, cmp fn (mem.TypeId, mem.TypeId, voidptr) int, ctx voidptr, mut out []mem.TypeId) {
-	k := runs.len
-	mut h_pos := []int{len: k}
-	mut h_ends := []int{len: k}
-	for r in 0 .. k {
-		h_pos[r] = int(runs[r].start)
-		h_ends[r] = int(runs[r].start + runs[r].len)
+fn merge_sorted_union_runs_heap_buf(heap &UnionMergeNode, init_sz int, items []mem.TypeId, cmp fn (mem.TypeId, mem.TypeId, voidptr) int, ctx voidptr, mut out []mem.TypeId) {
+	mut heap_sz := init_sz
+	if heap_sz <= 0 {
+		return
+	}
+	mut h := unsafe { heap }
+	for i := (heap_sz >> 1) - 1; i >= 0; i-- {
+		union_heap_sift_down(h, heap_sz, i, cmp, ctx)
 	}
 	mut prev := mem.nil_type_id
 	mut has_prev := false
-	for {
-		mut best_r := -1
-		mut best_t := mem.nil_type_id
-		for r in 0 .. k {
-			p := h_pos[r]
-			if p >= h_ends[r] {
-				continue
-			}
-			t := items[p]
-			if best_r < 0 {
-				best_r = r
-				best_t = t
-			} else if t != best_t && cmp(t, best_t, ctx) < 0 {
-				best_r = r
-				best_t = t
-			}
-		}
-		if best_r < 0 {
-			break
-		}
-		for r in best_r .. k {
-			p := h_pos[r]
-			if p < h_ends[r] && items[p] == best_t {
-				h_pos[r] = p + 1
-			}
-		}
+	for heap_sz > 1 {
+		best_t := unsafe { h[0].val }
 		if !has_prev || best_t != prev {
 			out << best_t
 			prev = best_t
 			has_prev = true
 		}
+		for heap_sz > 0 && unsafe { h[0].val } == best_t {
+			p := unsafe { h[0].pos } + 1
+			if p < unsafe { h[0].end } {
+				unsafe {
+					h[0].pos = p
+					h[0].val = items[p]
+				}
+				union_heap_sift_down(h, heap_sz, 0, cmp, ctx)
+			} else {
+				heap_sz--
+				if heap_sz > 0 {
+					unsafe {
+						h[0] = h[heap_sz]
+					}
+					union_heap_sift_down(h, heap_sz, 0, cmp, ctx)
+				}
+			}
+		}
+	}
+	if heap_sz == 1 {
+		mut p := unsafe { h[0].pos }
+		end := unsafe { h[0].end }
+		for p < end {
+			t := items[p]
+			p++
+			if !has_prev || t != prev {
+				out << t
+				prev = t
+				has_prev = true
+			}
+		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn merge_sorted_union_runs_heap(runs []UnionRunSpan, items []mem.TypeId, cmp fn (mem.TypeId, mem.TypeId, voidptr) int, ctx voidptr, mut out []mem.TypeId) {
+	mut h_nodes := []UnionMergeNode{cap: runs.len}
+	for r in runs {
+		if r.len > 0 {
+			st := int(r.start)
+			h_nodes << UnionMergeNode{
+				val: items[st]
+				pos: st
+				end: st + int(r.len)
+			}
+		}
+	}
+	if h_nodes.len > 0 {
+		merge_sorted_union_runs_heap_buf(unsafe { &h_nodes[0] }, h_nodes.len, items, cmp,
+			ctx, mut out)
 	}
 	unsafe {
-		h_pos.free()
-		h_ends.free()
+		h_nodes.free()
 	}
 }
 
@@ -1955,44 +2025,80 @@ pub fn merge_sorted_union_runs(runs []UnionRunSpan, items []mem.TypeId, cmp fn (
 		merge_sorted_union_runs_heap(runs, items, cmp, ctx, mut out)
 		return
 	}
-	mut pos := [32]int{}
-	mut ends := [32]int{}
+	if k > 6 {
+		mut sh := [32]UnionMergeNode{}
+		mut active := 0
+		for r in 0 .. k {
+			if runs[r].len > 0 {
+				st := int(runs[r].start)
+				sh[active] = UnionMergeNode{
+					val: items[st]
+					pos: st
+					end: st + int(runs[r].len)
+				}
+				active++
+			}
+		}
+		if active > 0 {
+			merge_sorted_union_runs_heap_buf(unsafe { &sh[0] }, active, items, cmp, ctx, mut
+				out)
+		}
+		return
+	}
+	mut pos := [6]int{}
+	mut ends := [6]int{}
+	mut active := 0
 	for r in 0 .. k {
-		pos[r] = int(runs[r].start)
-		ends[r] = int(runs[r].start + runs[r].len)
+		if runs[r].len > 0 {
+			st := int(runs[r].start)
+			pos[active] = st
+			ends[active] = st + int(runs[r].len)
+			active++
+		}
 	}
 	mut prev := mem.nil_type_id
 	mut has_prev := false
-	for {
-		mut best_r := -1
-		mut best_t := mem.nil_type_id
-		for r in 0 .. k {
-			p := pos[r]
-			if p >= ends[r] {
-				continue
-			}
-			t := items[p]
-			if best_r < 0 {
+	for active > 1 {
+		mut best_r := 0
+		mut best_t := items[pos[0]]
+		for r in 1 .. active {
+			t := items[pos[r]]
+			if t != best_t && cmp(t, best_t, ctx) < 0 {
 				best_r = r
 				best_t = t
-			} else if t != best_t && cmp(t, best_t, ctx) < 0 {
-				best_r = r
-				best_t = t
-			}
-		}
-		if best_r < 0 {
-			break
-		}
-		for r in best_r .. k {
-			p := pos[r]
-			if p < ends[r] && items[p] == best_t {
-				pos[r] = p + 1
 			}
 		}
 		if !has_prev || best_t != prev {
 			out << best_t
 			prev = best_t
 			has_prev = true
+		}
+		mut r := active - 1
+		for r >= best_r {
+			if items[pos[r]] == best_t {
+				pos[r]++
+				if pos[r] >= ends[r] {
+					active--
+					if r < active {
+						pos[r] = pos[active]
+						ends[r] = ends[active]
+					}
+				}
+			}
+			r--
+		}
+	}
+	if active == 1 {
+		mut p := pos[0]
+		end := ends[0]
+		for p < end {
+			t := items[p]
+			p++
+			if !has_prev || t != prev {
+				out << t
+				prev = t
+				has_prev = true
+			}
 		}
 	}
 }
@@ -2653,7 +2759,7 @@ fn (mut st TypeStore) init_intrinsic_types() {
 	st.atom_length = a.intern('length')
 	util_names := ['Partial', 'Required', 'Readonly', 'Record', 'Pick', 'Omit', 'Exclude', 'Extract',
 		'NonNullable', 'ReturnType', 'InstanceType', 'Parameters', 'ConstructorParameters', 'Awaited',
-		'NoInfer', 'Uppercase', 'Lowercase', 'Capitalize', 'Uncapitalize']
+		'NoInfer', 'Uppercase', 'Lowercase', 'Capitalize', 'Uncapitalize']!
 	mut util_bloom := u64(0)
 	for ui, uname in util_names {
 		ua := a.intern(uname)
@@ -3107,6 +3213,7 @@ fn (st &TypeStore) find_property_simd_in_members(rm &ResolvedMembers, atom mem.A
 		mut step := u32(0)
 		for {
 			pos := grp_idx << 4
+			mem.prefetch_read(unsafe { voidptr(entries + pos) })
 			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
 			mut eq_mask := grp.eq(splat_h2).bitmask()
 			for eq_mask != 0 {
@@ -3130,13 +3237,6 @@ fn (st &TypeStore) find_property_simd_in_members(rm &ResolvedMembers, atom mem.A
 
 @[direct_array_access; noinline]
 fn (st &TypeStore) find_property_med_in_members(rm &ResolvedMembers, atom mem.AtomId) ?PropertyInfo {
-	bloom := rm.prop_bloom
-	if bloom != 0 {
-		bm := prop_bloom_mask(atom)
-		if (bloom & bm) != bm {
-			return none
-		}
-	}
 	return st.find_property(rm.props_start, rm.props_len, atom)
 }
 
@@ -3153,6 +3253,13 @@ pub fn (st &TypeStore) find_property_in_members(rm &ResolvedMembers, atom mem.At
 		return st.find_property_simd_in_members(rm, atom)
 	}
 	if rm.props_len >= 6 {
+		bloom := rm.prop_bloom
+		if bloom != 0 {
+			bm := prop_bloom_mask(atom)
+			if (bloom & bm) != bm {
+				return none
+			}
+		}
 		return st.find_property_med_in_members(rm, atom)
 	}
 	return st.find_property(rm.props_start, rm.props_len, atom)
@@ -3183,6 +3290,7 @@ fn (st &TypeStore) find_property_index_simd_in_members(rm &ResolvedMembers, atom
 		mut step := u32(0)
 		for {
 			pos := grp_idx << 4
+			mem.prefetch_read(unsafe { voidptr(entries + pos) })
 			grp := mem.load_u8x16_ptr(unsafe { buf + pos })
 			mut eq_mask := grp.eq(splat_h2).bitmask()
 			for eq_mask != 0 {
@@ -3205,13 +3313,6 @@ fn (st &TypeStore) find_property_index_simd_in_members(rm &ResolvedMembers, atom
 
 @[direct_array_access; noinline]
 fn (st &TypeStore) find_property_index_med_in_members(rm &ResolvedMembers, atom mem.AtomId) int {
-	bloom := rm.prop_bloom
-	if bloom != 0 {
-		bm := prop_bloom_mask(atom)
-		if (bloom & bm) != bm {
-			return -1
-		}
-	}
 	if _likely_(rm.props_start != 0 && !isnil(st.props.base)) {
 		p_base := unsafe { &st.props.base[rm.props_start] }
 		n := int(rm.props_len)
@@ -3256,6 +3357,13 @@ pub fn (st &TypeStore) find_property_index_in_members(rm &ResolvedMembers, atom 
 		return st.find_property_index_simd_in_members(rm, atom)
 	}
 	if rm.props_len >= 6 {
+		bloom := rm.prop_bloom
+		if bloom != 0 {
+			bm := prop_bloom_mask(atom)
+			if (bloom & bm) != bm {
+				return -1
+			}
+		}
 		return st.find_property_index_med_in_members(rm, atom)
 	}
 	if _likely_(rm.props_start != 0 && !isnil(st.props.base)) {
