@@ -1184,12 +1184,13 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 	msh.ensure_meta_lazy(base_local)
 	c := msh.cold
 	cur_tbl := c.slot_tables[c.slot_gen]
-	if _likely_(c.count < int(cur_tbl.grow) && u32(len - 4) <= u32(12)) {
+	if _likely_(c.count < int(cur_tbl.grow) && len <= 16) {
 		slots := cur_tbl.slots_ptr()
 		mask := cur_tbl.mask
 		preseeded_count := msh.preseeded_count
 		mut idx := (hash ^ (hash >> 16)) & mask
 		is_ge8 := len >= 8
+		is_ge4 := len >= 4
 		mut b0 := u64(0)
 		mut b1 := u64(0)
 		if is_ge8 {
@@ -1197,7 +1198,7 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 				C.memcpy(&b0, ptr, 8)
 				C.memcpy(&b1, ptr + len - 8, 8)
 			}
-		} else {
+		} else if is_ge4 {
 			mut lo0 := u32(0)
 			mut lo1 := u32(0)
 			unsafe {
@@ -1206,6 +1207,10 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 			}
 			b0 = u64(lo0)
 			b1 = u64(lo1)
+		} else if len > 0 {
+			unsafe {
+				b0 = (u64(ptr[0]) << 16) | (u64(ptr[len >> 1]) << 8) | u64(ptr[len - 1])
+			}
 		}
 		for {
 			slot := atomic_load_rlx_u64(unsafe { &slots[idx] })
@@ -1239,7 +1244,7 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 							C.memcpy(&a1, cand_ptr + len - 8, 8)
 						}
 						eq = ((a0 ^ b0) | (a1 ^ b1)) == 0
-					} else {
+					} else if is_ge4 {
 						mut a0 := u32(0)
 						mut a1 := u32(0)
 						unsafe {
@@ -1247,6 +1252,10 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 							C.memcpy(&a1, cand_ptr + len - 4, 4)
 						}
 						eq = ((u64(a0) ^ b0) | (u64(a1) ^ b1)) == 0
+					} else {
+						eq = unsafe {
+							((u64(cand_ptr[0]) << 16) | (u64(cand_ptr[len >> 1]) << 8) | u64(cand_ptr[len - 1])) == b0
+						}
 					}
 					if eq {
 						C.kestrel_spin_unlock(&msh.spin_lock)

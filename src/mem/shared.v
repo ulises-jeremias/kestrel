@@ -547,13 +547,13 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 // find_or_insert looks up an entry matching hash and eq(existing_id).
 // Only calls alloc_id() when hitting an empty slot (speculative-avoidance).
 @[direct_array_access; noinline]
-fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash u32, start_idx int, start_cur u64, eq fn (u32) bool, alloc_id fn () u32) u32 {
+fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash u32, start_idx int, start_cur u64, start_candidate u32, start_have_cur bool, eq fn (u32) bool, alloc_id fn () u32) u32 {
 	mut sh := unsafe { &s.shards[shard_idx] }
 	mut g := start_g
 	mut idx := start_idx
-	mut candidate := u32(0)
+	mut candidate := start_candidate
 	mut cur := start_cur
-	mut have_cur := true
+	mut have_cur := start_have_cur
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
@@ -605,7 +605,7 @@ fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash 
 pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
-	sh := unsafe { &s.shards[shard_idx] }
+	mut sh := unsafe { &s.shards[shard_idx] }
 	g := atomic_load_acq_u64(&sh.gen)
 	arr := unsafe { *(&sh.arrs[0] + int(g)) }
 	slots := arr.slots_ptr()
@@ -614,7 +614,24 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 		cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 		existing := u32(cur)
 		if _unlikely_(existing == 0) {
-			return s.find_or_insert_slow(shard_idx, g, hash, idx, cur, eq, alloc_id)
+			if _likely_(cur == 0 && atomic_load_rlx_i32(&sh.room) > 0) {
+				candidate := alloc_id()
+				packed := (u64(hash) << 32) | u64(candidate)
+				if _likely_(atomic_cas_acq_rel_u64(unsafe { &slots[idx] }, 0, packed)) {
+					if arr.homes < 256 {
+						if _unlikely_((idx & 3) == 0) && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
+							s.grow_shard(shard_idx, g)
+						}
+					} else if _unlikely_((idx & 15) == 0)
+						&& atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						s.grow_shard(shard_idx, g)
+					}
+					return candidate
+				}
+				return s.find_or_insert_slow(shard_idx, g, hash, idx, 0, candidate, false,
+					eq, alloc_id)
+			}
+			return s.find_or_insert_slow(shard_idx, g, hash, idx, cur, 0, true, eq, alloc_id)
 		}
 		if u32(cur >> 32) == hash && eq(existing) {
 			return existing
@@ -628,13 +645,13 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 }
 
 @[direct_array_access; noinline]
-fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, hash u32, start_idx int, start_cur u64, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
+fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, hash u32, start_idx int, start_cur u64, start_candidate u32, start_have_cur bool, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
 	mut sh := unsafe { &s.shards[shard_idx] }
 	mut g := start_g
 	mut idx := start_idx
-	mut candidate := u32(0)
+	mut candidate := start_candidate
 	mut cur := start_cur
-	mut have_cur := true
+	mut have_cur := start_have_cur
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
@@ -685,7 +702,7 @@ fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, h
 pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
-	sh := unsafe { &s.shards[shard_idx] }
+	mut sh := unsafe { &s.shards[shard_idx] }
 	g := atomic_load_acq_u64(&sh.gen)
 	arr := unsafe { *(&sh.arrs[0] + int(g)) }
 	slots := arr.slots_ptr()
@@ -694,7 +711,25 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 		cur := atomic_load_acq_u64(unsafe { &slots[idx] })
 		existing := u32(cur)
 		if _unlikely_(existing == 0) {
-			return s.find_or_insert_ctx_slow(shard_idx, g, hash, idx, cur, ctx, eq, alloc_fn)
+			if _likely_(cur == 0 && atomic_load_rlx_i32(&sh.room) > 0) {
+				candidate := alloc_fn(ctx)
+				packed := (u64(hash) << 32) | u64(candidate)
+				if _likely_(atomic_cas_acq_rel_u64(unsafe { &slots[idx] }, 0, packed)) {
+					if arr.homes < 256 {
+						if _unlikely_((idx & 3) == 0) && atomic_fetch_sub_rlx_i32(&sh.room, 4) <= 4 {
+							s.grow_shard(shard_idx, g)
+						}
+					} else if _unlikely_((idx & 15) == 0)
+						&& atomic_fetch_sub_rlx_i32(&sh.room, 16) <= 16 {
+						s.grow_shard(shard_idx, g)
+					}
+					return candidate
+				}
+				return s.find_or_insert_ctx_slow(shard_idx, g, hash, idx, 0, candidate,
+					false, ctx, eq, alloc_fn)
+			}
+			return s.find_or_insert_ctx_slow(shard_idx, g, hash, idx, cur, 0, true, ctx,
+				eq, alloc_fn)
 		}
 		if u32(cur >> 32) == hash && eq(ctx, existing) {
 			return existing

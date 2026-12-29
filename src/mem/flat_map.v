@@ -1211,6 +1211,7 @@ pub fn (mut m SwissMapU64[V]) set(key u64, val V) {
 	h2 := u8(h & 0x7f)
 	splat_h2 := splat_u8x16_fast(h2)
 	mut pos := (h >> 7) & m.mask
+	C.kestrel_prefetch_read(unsafe { m.keys + pos })
 	mut step := u64(0)
 	mut first_avail := i64(-1)
 	splat_zero := simd.I8x16{}
