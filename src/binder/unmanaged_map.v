@@ -28,7 +28,7 @@ fn alloc_zeroed_u32_slots(cap int) &UnmanagedSlotU32 {
 @[inline]
 pub fn new_unmanaged_map_u32(initial_cap int) UnmanagedMapU32 {
 	mut cap := 8
-	target := if initial_cap <= 4 { 8 } else { initial_cap + (initial_cap >> 1) }
+	target := if initial_cap <= 6 { 8 } else { ((initial_cap * 4) + 2) / 3 }
 	for cap < target {
 		cap <<= 1
 	}
@@ -356,7 +356,7 @@ pub fn (mut m UnmanagedMapU32) shrink_to_fit_readonly_floor(min_cap int) {
 	mut new_cap := cur_cap
 	for new_cap > min_cap {
 		half := new_cap >> 1
-		if active_non_zero * 16 <= half * 11 {
+		if active_non_zero * 4 <= half * 3 {
 			new_cap = half
 		} else {
 			break
