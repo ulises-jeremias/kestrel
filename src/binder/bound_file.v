@@ -606,8 +606,8 @@ pub fn (b &BoundFile) may_contain_atom(atom mem.AtomId) bool {
 	}
 	mask := b.atom_bloom_mask
 	h := u64(u32(atom)) * u64(0x9e37_79b9_7f4a_7c15)
-	b1 := u32(h >> 52) & mask
-	b2 := u32(h >> 40) & mask
+	b1 := u32(h >> 51) & mask
+	b2 := u32(h >> 38) & mask
 	unsafe {
 		p := b.atom_bloom_ptr
 		return ((p[b1 >> 6] >> (b1 & 63)) & 1) != 0 && ((p[b2 >> 6] >> (b2 & 63)) & 1) != 0
@@ -617,7 +617,7 @@ pub fn (b &BoundFile) may_contain_atom(atom mem.AtomId) bool {
 @[direct_array_access; noinline]
 pub fn (mut b BoundFile) build_atom_bloom() {
 	n := b.symbols.items.len
-	if b.has_expando_assignments || n < 24 || n > 4096 {
+	if b.has_expando_assignments || n < 24 || n > 8192 {
 		if !isnil(b.atom_bloom_ptr) {
 			unsafe {
 				mem.free_noscan(b.atom_bloom_ptr)
@@ -627,8 +627,14 @@ pub fn (mut b BoundFile) build_atom_bloom() {
 		}
 		return
 	}
-	// 256B (2048 bits) for <=512 symbols, 512B (4096 bits) for 513..4096 symbols.
-	n_words := if n <= 512 { 32 } else { 64 }
+	// 256B (2048 bits) <=512 symbols, 512B (4096 bits) <=4096, 1024B (8192 bits) <=8192.
+	n_words := if n <= 512 {
+		32
+	} else if n <= 4096 {
+		64
+	} else {
+		128
+	}
 	n_bytes := n_words * 8
 	mask := u32((n_words << 6) - 1)
 	mut ptr := b.atom_bloom_ptr
@@ -655,8 +661,8 @@ pub fn (mut b BoundFile) build_atom_bloom() {
 			continue
 		}
 		h := u64(u32(a)) * u64(0x9e37_79b9_7f4a_7c15)
-		b1 := u32(h >> 52) & mask
-		b2 := u32(h >> 40) & mask
+		b1 := u32(h >> 51) & mask
+		b2 := u32(h >> 38) & mask
 		unsafe {
 			ptr[b1 >> 6] |= u64(1) << (b1 & 63)
 			ptr[b2 >> 6] |= u64(1) << (b2 & 63)

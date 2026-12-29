@@ -1224,6 +1224,7 @@ pub fn (mut c ShardedDirCache) invalidate(path string) {
 	nsi := vfs_shard_idx(norm)
 	if nsi != si {
 		c.shards[nsi].mu.lock()
+		c.shards[nsi].dirs_scanned.set(norm, 0)
 		if !isnil(c.shards[nsi].extra) {
 			c.shards[nsi].extra.entries_.delete(norm)
 			c.shards[nsi].extra.entries_.delete(path)
@@ -1233,6 +1234,7 @@ pub fn (mut c ShardedDirCache) invalidate(path string) {
 		c.shards[nsi].mu.unlock()
 	} else {
 		c.shards[nsi].mu.lock()
+		c.shards[nsi].dirs_scanned.set(norm, 0)
 		if !isnil(c.shards[nsi].extra) {
 			c.shards[nsi].extra.entries_.delete(norm)
 			c.shards[nsi].extra.entries_.delete(path)
@@ -2001,8 +2003,20 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 				self.shards[si].scan_mu.unlock()
 				return false
 			}
+			self.shards[si].mu.runlock()
+			if self.is_parent_known_absent(parent) {
+				self.shards[si].mu.lock()
+				if self.shards[si].kind_.get_with_split_hash(norm, parent_len, full_h) == 0
+					&& self.shards[si].dirs_scanned.get_with_hash(parent, parent_h) == 0 {
+					self.shards[si].dirs_scanned.set_with_hash(parent, parent_h, 2)
+				}
+				self.shards[si].mu.unlock()
+				self.shards[si].scan_mu.unlock()
+				return false
+			}
+		} else {
+			self.shards[si].mu.runlock()
 		}
-		self.shards[si].mu.runlock()
 		kind = self.probe_os_kind(norm)
 		res = vfs_kind_matches(kind, want_dir)
 		self.shards[si].mu.lock()
@@ -2940,15 +2954,39 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 			return none
 		}
 		psi := int(u32(parent_h) & vfs_shard_mask)
+		pview := unsafe {
+			string{
+				str:    path.str
+				len:    parent_len
+				is_lit: 1
+			}
+		}
 		self.shards[psi].mu.rlock()
 		mut kind := self.shards[psi].kind_.get_with_split_hash(path, parent_len, full_h)
+		mut ds := if kind == 0 {
+			self.shards[psi].dirs_scanned.get_with_hash(pview, parent_h)
+		} else {
+			u8(0)
+		}
 		self.shards[psi].mu.runlock()
+		if kind == vfs_kind_missing || (kind == 0 && (ds == 1 || ds == 2)) {
+			return none
+		}
 		mut probed_stat := fs.FileStat{}
 		if kind == 0 {
 			self.shards[psi].scan_mu.lock()
 			self.shards[psi].mu.rlock()
 			kind = self.shards[psi].kind_.get_with_split_hash(path, parent_len, full_h)
+			ds = if kind == 0 {
+				self.shards[psi].dirs_scanned.get_with_hash(pview, parent_h)
+			} else {
+				u8(0)
+			}
 			self.shards[psi].mu.runlock()
+			if kind == 0 && (ds == 1 || ds == 2) {
+				self.shards[psi].scan_mu.unlock()
+				return none
+			}
 			if kind == 0 {
 				mut lst := C.stat{}
 				rc := if unsafe { path.str[path.len] == 0 } {
@@ -3063,9 +3101,14 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 			if kind != vfs_kind_file {
 				self.shards[si].mu.lock()
 				mut ex := self.shards[si].ensure_extra()
-				ex.realpath_[key_owned] = res
-				if probed_stat.exists && key_owned !in ex.stat_ {
-					ex.stat_[key_owned] = probed_stat
+				ex_key := if key_owned in ex.realpath_ {
+					key_owned
+				} else {
+					key_owned.clone()
+				}
+				ex.realpath_[ex_key] = res
+				if probed_stat.exists && ex_key !in ex.stat_ {
+					ex.stat_[ex_key] = probed_stat
 				}
 				self.shards[si].mu.unlock()
 			}
@@ -3306,7 +3349,8 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 			if en {
 				self.shards[si].mu.lock()
 				mut ex := self.shards[si].ensure_extra()
-				ex.stat_[path] = res
+				stat_key := if path in ex.stat_ { path } else { path.clone() }
+				ex.stat_[stat_key] = res
 				self.shards[si].mu.unlock()
 				if can_dir {
 					final_k := if ok_stat || is_broken_sym {
