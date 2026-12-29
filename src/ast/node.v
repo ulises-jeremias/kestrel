@@ -39,6 +39,21 @@ pub fn new_ast_tree_sized(initial_words int, initial_lists int, initial_list_nod
 	return t
 }
 
+@[noinline]
+fn ast_tree_oom() {
+	panic('AstTree: out of memory')
+}
+
+@[inline]
+fn ast_alloc_noscan_raw(bytes uint) voidptr {
+	sz := if bytes == 0 { uint(1) } else { bytes }
+	ptr := unsafe { C.malloc(sz) }
+	if _unlikely_(ptr == unsafe { nil }) {
+		ast_tree_oom()
+	}
+	return ptr
+}
+
 pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists int, initial_list_nodes int, initial_texts int, atoms &mem.AtomTable) {
 	// Parser passes est_words = len/2, est_lists = len/96 for .d.ts (ratio ~48)
 	// vs est_words = len, est_lists = len/40 for .ts/.tsx (ratio ~40).
@@ -87,7 +102,7 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		u16(est_t)
 	}
 	metas_ptr := unsafe {
-		&NodeListMeta(mem.alloc_noscan_raw(uint(cap_metas) * uint(sizeof(NodeListMeta))))
+		&NodeListMeta(ast_alloc_noscan_raw(uint(cap_metas) * uint(sizeof(NodeListMeta))))
 	}
 	// Index 0 = nil list, Index 1 = empty list (zero start/len/flags, -1 pos/end)
 	unsafe {
@@ -100,11 +115,25 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		q[5] = 0
 	}
 	nodes_ptr := unsafe {
-		&mem.NodeId(mem.alloc_noscan_raw(uint(cap_nodes) * uint(sizeof(mem.NodeId))))
+		&mem.NodeId(ast_alloc_noscan_raw(uint(cap_nodes) * uint(sizeof(mem.NodeId))))
 	}
+	words_cap := if cap_words < 64 { 64 } else { cap_words }
+	words_ptr := unsafe { &u32(ast_alloc_noscan_raw(uint(words_cap + 8) * 4)) }
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
-	mem.init_node_slab_pool_into(mut t.pool, cap_words)
 	unsafe {
+		qw := &u64(words_ptr)
+		qw[0] = 0
+		qw[1] = 0
+		qw[2] = 0
+		mut ap := &array(&t.pool.words)
+		ap.data = words_ptr
+		ap.offset = 0
+		ap.len = mem.node_header_words
+		ap.cap = words_cap
+		ap.element_size = 4
+		ap.flags = .noscan_data
+		t.pool.count = 0
+		t.pool.unmanaged = true
 		mut am := &array(&t.list_metas)
 		am.data = metas_ptr
 		am.offset = 0
@@ -120,9 +149,7 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 		an.element_size = int(sizeof(mem.NodeId))
 		an.flags = .nofree | .noscan_data
 	}
-	if t.texts.data != unsafe { nil } || t.texts.len != 0 || t.texts.cap != 0 {
-		t.texts = []string{}
-	}
+	t.texts = []string{}
 	t.atoms = eff_atoms
 	t.next_id = 1
 	t.frozen = false
@@ -1405,20 +1432,32 @@ pub fn (mut t AstTree) free() {
 			C.memset(&t.list_metas, 0, sizeof([]NodeListMeta))
 			C.memset(&t.list_nodes, 0, sizeof([]mem.NodeId))
 		}
+		t.unmanaged_lists = false
 	} else {
 		unsafe {
-			t.list_metas.free()
-			t.list_nodes.free()
+			if t.list_metas.data != nil {
+				t.list_metas.free()
+			}
+			if t.list_nodes.data != nil {
+				t.list_nodes.free()
+			}
+			C.memset(&t.list_metas, 0, sizeof([]NodeListMeta))
+			C.memset(&t.list_nodes, 0, sizeof([]mem.NodeId))
 		}
 	}
-	if t.texts.data != unsafe { nil } && unsafe { (&array(&t.texts)).flags.has(.nofree) } {
-		mem.free_noscan(t.texts.data)
-		unsafe {
-			C.memset(&t.texts, 0, sizeof([]string))
-		}
-	} else {
-		unsafe {
-			t.texts.free()
+	if t.texts.data != unsafe { nil } {
+		if unsafe { (&array(&t.texts)).flags.has(.nofree) } {
+			mem.free_noscan(t.texts.data)
+		} else {
+			unsafe {
+				t.texts.free()
+			}
 		}
 	}
+	unsafe {
+		C.memset(&t.texts, 0, sizeof([]string))
+	}
+	t.atoms = unsafe { nil }
+	t.next_id = 0
+	t.frozen = false
 }

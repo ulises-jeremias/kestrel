@@ -3,6 +3,10 @@ module ast
 import diag
 import mem
 
+#include "@VMODROOT/src/ast/ast_atomics.h"
+
+fn C.kestrel_ast_claim_tree_freed(p &bool) bool
+
 pub struct TextRange {
 pub:
 	pos i32
@@ -168,19 +172,27 @@ pub fn (sf &SourceFileData) as_source_file() SourceFileNodeView {
 	return sf.tree.as_source_file(sf.root)
 }
 
+@[inline]
+fn (mut sf SourceFileData) claim_and_free_tree() bool {
+	if unsafe { C.kestrel_ast_claim_tree_freed(&sf.tree_freed) } {
+		sf.tree.free()
+		return true
+	}
+	return false
+}
+
 // free_tree_only releases the AstTree slabs while leaving SourceFileData metadata intact.
 pub fn (mut sf SourceFileData) free_tree_only() {
-	if !sf.tree_freed {
-		sf.tree.free()
-		sf.tree_freed = true
-	}
+	sf.claim_and_free_tree()
 }
 
 // free_post_check_leaf releases the AstTree slabs, optional heap source text, and parse/directive arrays
 // for a checked leaf external module, while preserving line_starts/line_map/file_name for diagnostics.
 // Safe to call prior to SourceFileData.free().
 pub fn (mut sf SourceFileData) free_post_check_leaf(clear_text bool) {
-	sf.free_tree_only()
+	if !sf.claim_and_free_tree() {
+		return
+	}
 	unsafe {
 		if sf.identifiers.cap > 0 {
 			sf.identifiers.free()

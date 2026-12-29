@@ -2159,6 +2159,9 @@ fn build_bound_file_from_parts(sf &ast.SourceFileData, eff_atoms &mem.AtomTable,
 		bf.node_to_jsdoc_throws = populate_flat_node_pairs_slice(pairs_flat, p_off, int(pair_counts[10]))
 		bf.lazy_init_mask |= binder.bf_map_jsdoc_throws
 	}
+	if !bf.has_expando_assignments && bf.symbols.items.len >= 24 && bf.symbols.items.len <= 8192 {
+		bf.build_atom_bloom()
+	}
 	return bf
 }
 

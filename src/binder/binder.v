@@ -676,7 +676,7 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	b.bound.symbol_count = u32(b.bound.symbols.count())
 	b.bound.flow_count = u32(b.bound.flows.count())
 	if !opts.no_check.is_true() && !b.bound.has_expando_assignments
-		&& b.bound.symbols.items.len >= 24 && b.bound.symbols.items.len <= 4096 {
+		&& b.bound.symbols.items.len >= 24 && b.bound.symbols.items.len <= 8192 {
 		b.bound.build_atom_bloom()
 	}
 	b.bound.freeze()
@@ -3711,8 +3711,41 @@ fn (mut b Binder) bind_modifier_list(list_id mem.NodeListId) {
 }
 
 @[direct_array_access; noinline]
+fn (mut b Binder) bind_each_child_walk_slow(node mem.NodeId, walk_in u64) {
+	mut walk := walk_in
+	words := b.words
+	mut wp := unsafe { words + int(node) + mem.node_header_words }
+	for {
+		code := u8(walk & 0xf)
+		val := unsafe { *wp }
+		if val != 0 {
+			// Bitmask 0x36 covers child node walks: walk_node (1), embedded_statement (2),
+			// function_body (4), iteration_body (5).
+			if _likely_(((u32(1) << code) & 0x36) != 0) {
+				b.bind_child_with_words(mem.NodeId(val), words)
+			} else if ((u32(1) << code) & walk_list_mask) != 0 {
+				b.bind_node_list(mem.NodeListId(val))
+			} else if code == ast.walk_modifier_list {
+				b.bind_modifier_list(mem.NodeListId(val))
+			} else if code == ast.walk_token {
+				tok := mem.NodeId(val)
+				tfl := unsafe { words[int(tok) + 1] }
+				if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
+					b.bind_token_with_flags(tok, tfl)
+				}
+			}
+		}
+		walk >>= 4
+		if walk == 0 {
+			break
+		}
+		wp = unsafe { wp + 1 }
+	}
+}
+
+@[direct_array_access; noinline]
 fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
-	mut walk := ast.class_walk[cls]
+	walk := ast.class_walk[cls]
 	if walk == 0 {
 		return
 	}
@@ -3772,33 +3805,22 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		}
 		return
 	}
-	mut wp := unsafe { words + base }
-	for {
-		code := u8(walk & 0xf)
-		val := unsafe { *wp }
-		if val != 0 {
-			// Bitmask 0x36 covers child node walks: walk_node (1), embedded_statement (2),
-			// function_body (4), iteration_body (5).
-			if _likely_(((u32(1) << code) & 0x36) != 0) {
-				b.bind_child_with_words(mem.NodeId(val), words)
-			} else if ((u32(1) << code) & walk_list_mask) != 0 {
-				b.bind_node_list(mem.NodeListId(val))
-			} else if code == ast.walk_modifier_list {
-				b.bind_modifier_list(mem.NodeListId(val))
-			} else if code == ast.walk_token {
-				tok := mem.NodeId(val)
-				tfl := unsafe { words[int(tok) + 1] }
-				if _unlikely_((tfl & (ast.nf_this_node_has_error | ast.nf_has_jsdoc)) != 0) {
-					b.bind_token_with_flags(tok, tfl)
-				}
-			}
+	if walk == 0x881 {
+		v0 := unsafe { words[base] }
+		if v0 != 0 {
+			b.bind_child_with_words(mem.NodeId(v0), words)
 		}
-		walk >>= 4
-		if walk == 0 {
-			break
+		v1 := unsafe { words[base + 1] }
+		if v1 != 0 {
+			b.bind_node_list(mem.NodeListId(v1))
 		}
-		wp = unsafe { wp + 1 }
+		v2 := unsafe { words[base + 2] }
+		if v2 != 0 {
+			b.bind_node_list(mem.NodeListId(v2))
+		}
+		return
 	}
+	b.bind_each_child_walk_slow(node, walk)
 }
 
 @[direct_array_access; noinline]
