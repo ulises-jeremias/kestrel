@@ -163,26 +163,37 @@ mut:
 	e1 u64
 }
 
-const large_union_lit_slots = 16
-const large_union_lit_min_members = 24
+const large_union_lit_slots = 32
+const large_union_lit_min_members = 16
 const large_union_lit_max_members = 8192
 const large_union_lit_max_complex = 16
+const inf_base_heritage_slots = 64
 
 struct LargeUnionLitEntry {
 mut:
 	union_ty     mem.TypeId
 	table        &mem.TypeId = unsafe { nil }
+	table_cap    u32
 	mask         u32
 	complex_over bool
 	complex_len  u8
 	complex      [16]mem.TypeId
 }
 
+struct InferBaseHeritageEntry {
+mut:
+	decl_ty    mem.TypeId
+	raw_count  u8
+	incomplete bool
+	raw_bases  [8]mem.TypeId
+}
+
 struct RelWorkerArenas {
 mut:
-	arenas       [4]mem.ScratchArena
-	temp_arenas  [4]mem.ScratchArena
-	large_unions &LargeUnionLitEntry = unsafe { nil }
+	arenas         [4]mem.ScratchArena
+	temp_arenas    [4]mem.ScratchArena
+	large_unions   &LargeUnionLitEntry     = unsafe { nil }
+	base_heritages &InferBaseHeritageEntry = unsafe { nil }
 }
 
 pub struct RelationCache {
@@ -258,16 +269,18 @@ fn (mut rc RelationCache) free_worker_rel_arenas() {
 		}
 		if !isnil(rc.worker_rel_arenas.large_unions) {
 			for i in 0 .. large_union_lit_slots {
-				u_entry := unsafe { &rc.worker_rel_arenas.large_unions[i] }
+				mut u_entry := unsafe { &rc.worker_rel_arenas.large_unions[i] }
 				if !isnil(u_entry.table) {
 					mem.free_noscan(u_entry.table)
-					unsafe {
-						u_entry.table = nil
-					}
+					u_entry.table = unsafe { nil }
 				}
 			}
 			mem.free_noscan(rc.worker_rel_arenas.large_unions)
 			rc.worker_rel_arenas.large_unions = unsafe { nil }
+		}
+		if !isnil(rc.worker_rel_arenas.base_heritages) {
+			mem.free_noscan(rc.worker_rel_arenas.base_heritages)
+			rc.worker_rel_arenas.base_heritages = unsafe { nil }
 		}
 		mem.free_noscan(rc.worker_rel_arenas)
 		rc.worker_rel_arenas = unsafe { nil }
@@ -1230,27 +1243,26 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 			unsafe {
 				id_ptr[i] = csid
 			}
-			matched = if (csid >> 63) != 0 || csid == 2 {
-				c.is_deeply_nested_match_slow(st_ty, csid, identity)
-			} else {
-				csid == identity
+			if csid == identity {
+				matched = true
+			} else if (csid >> 63) != 0 || csid == 2 {
+				matched = c.is_deeply_nested_match_slow(st_ty, csid, identity)
 			}
-		} else {
-			matched = if (sid >> 63) != 0 || sid == 2 {
-				c.is_deeply_nested_match_slow(st_ty, sid, identity)
-			} else {
-				sid == identity
+		} else if sid == identity {
+			matched = true
+		} else if (sid >> 63) != 0 || sid == 2 {
+			matched = c.is_deeply_nested_match_slow(st_ty, sid, identity)
+		}
+		if !matched {
+			continue
+		}
+		if u32(st_ty) >= last_id {
+			count++
+			if count >= 5 {
+				return true
 			}
 		}
-		if matched {
-			if u32(st_ty) >= last_id {
-				count++
-				if count >= 5 {
-					return true
-				}
-			}
-			last_id = u32(st_ty)
-		}
+		last_id = u32(st_ty)
 	}
 	return count >= 4 && u32(unsafe { s_ptr[limit] }) >= last_id
 }
@@ -3232,14 +3244,10 @@ fn (mut c Checker) get_or_build_large_union_lit_entry_slow(target mem.TypeId, td
 	if isnil(wa.large_unions) {
 		wa.large_unions = mem.alloc_noscan_array[LargeUnionLitEntry](large_union_lit_slots)
 	}
-	slot := int((u64(u32(target)) * u64(0x9e37_79b9_7f4a_7c15)) >> 60)
+	slot := int((u64(u32(target)) * u64(0x9e37_79b9_7f4a_7c15)) >> 59)
 	mut entry := unsafe { &wa.large_unions[slot] }
 	if entry.union_ty == target && !isnil(entry.table) {
 		return entry
-	}
-	if !isnil(entry.table) {
-		mem.free_noscan(entry.table)
-		entry.table = unsafe { nil }
 	}
 	n := int(td.scalar1)
 	mut cap := 64
@@ -3247,10 +3255,21 @@ fn (mut c Checker) get_or_build_large_union_lit_entry_slow(target mem.TypeId, td
 	for cap < need {
 		cap <<= 1
 	}
-	table := mem.alloc_noscan_array[mem.TypeId](cap)
+	mut table := entry.table
+	if isnil(table) || u32(cap) > entry.table_cap {
+		if !isnil(table) {
+			mem.free_noscan(table)
+		}
+		table = mem.alloc_noscan_array[mem.TypeId](cap)
+		entry.table = table
+		entry.table_cap = u32(cap)
+	} else {
+		unsafe {
+			vmemset(table, 0, cap * int(sizeof(mem.TypeId)))
+		}
+	}
 	mask := u32(cap - 1)
 	entry.union_ty = target
-	entry.table = table
 	entry.mask = mask
 	entry.complex_over = false
 	entry.complex_len = 0
@@ -3313,21 +3332,29 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 			return cached
 		}
 	}
-	base_prim := if (sf & tf_string_literal) != 0 {
-		c.store.string_type
-	} else if (sf & tf_number_literal) != 0 {
-		c.store.number_type
-	} else if (sf & tf_big_int_literal) != 0 {
-		c.store.big_int_type
-	} else if (sf & tf_boolean_literal) != 0 {
-		c.store.boolean_type
+	has_prim_mask := (td.flags & tf_enum_literal) != 0 || td.scalar2 == 0
+		|| (TypeFlags(td.scalar2) & (tf_string | tf_number | tf_big_int | tf_boolean)) != 0
+	base_prim := if has_prim_mask {
+		if (sf & tf_string_literal) != 0 {
+			c.store.string_type
+		} else if (sf & tf_number_literal) != 0 {
+			c.store.number_type
+		} else if (sf & tf_big_int_literal) != 0 {
+			c.store.big_int_type
+		} else if (sf & tf_boolean_literal) != 0 {
+			c.store.boolean_type
+		} else {
+			mem.nil_type_id
+		}
 	} else {
 		mem.nil_type_id
 	}
 	entry := c.get_or_build_large_union_lit_entry_slow(target, td, t_ptr)
 	if large_union_table_contains(entry.table, entry.mask, source)
-		|| large_union_table_contains(entry.table, entry.mask, alt_lit)
-		|| large_union_table_contains(entry.table, entry.mask, base_prim) {
+		|| (alt_lit != mem.nil_type_id
+			&& large_union_table_contains(entry.table, entry.mask, alt_lit))
+		|| (base_prim != mem.nil_type_id
+			&& large_union_table_contains(entry.table, entry.mask, base_prim)) {
 		if use_cache {
 			c.relations[0].set_cond(eff_cache_src, target, .true_, can_share_src)
 		}
@@ -3398,100 +3425,10 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) relate_union_target_lit_16_l1_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
-	sf := sd.flags
-	is_fresh := (sd.object_flags & of_fresh_literal) != 0
-	alt_lit := if is_fresh && sd.type0 != mem.nil_type_id {
-		sd.type0
-	} else {
-		mem.nil_type_id
-	}
-	eff_cache_src := if alt_lit != mem.nil_type_id { alt_lit } else { source }
-	can_share_src := !is_fresh || alt_lit != mem.nil_type_id
-	cached := if can_share_src {
-		c.relations[0].get(eff_cache_src, target)
-	} else {
-		c.relations[0].get_l1_only(eff_cache_src, target)
-	}
-	if cached != .unknown {
-		return cached
-	}
-	base_prim := if (sf & tf_string_literal) != 0 {
-		c.store.string_type
-	} else if (sf & tf_number_literal) != 0 {
-		c.store.number_type
-	} else if (sf & tf_big_int_literal) != 0 {
-		c.store.big_int_type
-	} else if (sf & tf_boolean_literal) != 0 {
-		c.store.boolean_type
-	} else {
-		mem.nil_type_id
-	}
-	plain_from_mask := (td.flags & tf_enum_literal) == 0 && td.scalar2 != 0
-		&& (TypeFlags(td.scalar2) & (tf_any_or_unknown | tf_enum | tf_enum_literal | tf_object | tf_union | tf_intersection | tf_instantiable | tf_non_primitive)) == 0
-	plain_cached := if plain_from_mask {
-		Ternary.true_
-	} else {
-		c.relations[0].get_l1_only(plain_prim_union_sentinel, target)
-	}
-	mut all_plain_prim := plain_cached != .false_
-	need_plain_check := !plain_from_mask && plain_cached == .unknown
-	if !isnil(t_ptr) {
-		n := int(td.scalar1)
-		for i in 0 .. n {
-			m := unsafe { t_ptr[i] }
-			if m == source || m == alt_lit || m == base_prim {
-				c.relations[0].set_cond(eff_cache_src, target, .true_, can_share_src)
-				return .true_
-			}
-			if need_plain_check && all_plain_prim {
-				md := c.store.types.get_unchecked(u32(m))
-				if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
-					|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
-					all_plain_prim = false
-				}
-			}
-		}
-	} else {
-		for i in 0 .. td.scalar1 {
-			m := c.store.type_list_at(td.scalar0 + i)
-			if m == source || (alt_lit != mem.nil_type_id && m == alt_lit)
-				|| (base_prim != mem.nil_type_id && m == base_prim) {
-				c.relations[0].set_cond(eff_cache_src, target, .true_, can_share_src)
-				return .true_
-			}
-			if need_plain_check && all_plain_prim {
-				md := c.store.types.get_unchecked(u32(m))
-				if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
-					|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
-					all_plain_prim = false
-				}
-			}
-		}
-	}
-	if need_plain_check {
-		c.relations[0].set_l1_only(plain_prim_union_sentinel, target, if all_plain_prim {
-			Ternary.true_
-		} else {
-			Ternary.false_
-		})
-	}
-	if !all_plain_prim {
-		return none
-	}
-	c.relations[0].set_l1_only(eff_cache_src, target, .false_)
-	return .false_
-}
-
-@[direct_array_access; noinline]
 fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, t_ptr &mem.TypeId, mut state RelationState) ?Ternary {
 	if td.scalar1 >= large_union_lit_min_members && td.scalar1 <= large_union_lit_max_members {
 		return c.relate_union_target_lit_large_l1_slow(source, target, sd, td, t_ptr,
 			mut state)
-	}
-	if td.scalar1 >= 16 && state.kind == .assignable && c.relations[0].shared
-		&& !isnil(c.relations[0].l1_slots) {
-		return c.relate_union_target_lit_16_l1_slow(source, target, sd, td, t_ptr)
 	}
 	sf := sd.flags
 	is_fresh := (sd.object_flags & of_fresh_literal) != 0
