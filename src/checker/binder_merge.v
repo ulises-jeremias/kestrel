@@ -2254,8 +2254,39 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 						mem.prefetch_write(sym_ep + 6)
 					}
 				}
-				lsym_id := mem.SymbolId(s_i)
 				lsym := unsafe { &bf_syms[s_i] }
+				if _likely_(use_inline_dlen1 && lsym.decl_len == 1
+					&& (u32(lsym.members) | u32(lsym.exports)) == 0) {
+					unsafe {
+						sym_ep.flags = lsym.flags
+						sym_ep.name_atom = lsym.name_atom
+						sym_ep.value_file = if lsym.value_decl != mem.nil_node_id {
+							fid
+						} else {
+							mem.nil_file_id
+						}
+						sym_ep.value_decl = lsym.value_decl
+						sym_ep.decl_start = lsym.decl_start
+						sym_ep.decl_len = 1
+						sym_ep.first_member = 0
+						sym_ep.first_export = 0
+						sym_ep.parent = if lsym.parent != mem.nil_symbol_id {
+							GlobalSymbolId(sym_base + u32(lsym.parent))
+						} else {
+							nil_global_symbol_id
+						}
+						sym_ep.export_symbol = if lsym.export_symbol != mem.nil_symbol_id {
+							GlobalSymbolId(sym_base + u32(lsym.export_symbol))
+						} else {
+							nil_global_symbol_id
+						}
+						sym_ep.is_builtin = false
+						sym_ep.decl_inline = true
+						sym_ep++
+					}
+					continue
+				}
+				lsym_id := mem.SymbolId(s_i)
 				d_len := lsym.decl_len
 				mut d_start := u32(0)
 				mut d_inl := false
