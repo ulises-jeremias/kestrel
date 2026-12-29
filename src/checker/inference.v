@@ -2461,12 +2461,27 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, param_hit bool, cseq0 u32, dseq0 u32, lim0 u32, diag0 int, sup0 bool) {
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.infer_memo_commit_empty_calls++
+		}
+	}
 	if ctx.memo_ext_hit || ctx.tp_seen_cycle || ctx.blocked || c.resolving_members.count() > 0
 		|| c.rules.cycle_seq != cseq0 || c.def_cycle_seq != dseq0 || c.rules.limit_seq != lim0
 		|| c.file_diagnostics.len != diag0 || c.suppressed_diag_hit != sup0 {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.infer_memo_commit_skips++
+			}
+		}
 		return
 	}
 	if !param_hit {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.infer_memo_commit_empty_ok++
+			}
+		}
 		if ctx.memo_entries.len == 0 {
 			ctx.memo_entries = []InferMemoEntry{len: inf_memo_cache_size}
 		}
@@ -2488,6 +2503,11 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 		total_added += inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len
 	}
 	if total_added > 0 && total_added <= inf_memo_max_deltas_per_walk {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.infer_memo_commit_empty_ok++
+			}
+		}
 		mut a := ctx.ensure_arena_ptr()
 		if ctx.memo_entries.len == 0 {
 			ctx.memo_entries = []InferMemoEntry{len: inf_memo_cache_size}
@@ -2544,12 +2564,27 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, param_hit bool, base_packed &u64, cseq0 u32, dseq0 u32, lim0 u32, diag0 int, sup0 bool) {
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.infer_memo_commit_prior_calls++
+		}
+	}
 	if ctx.memo_ext_hit || ctx.tp_seen_cycle || ctx.blocked || c.resolving_members.count() > 0
 		|| c.rules.cycle_seq != cseq0 || c.def_cycle_seq != dseq0 || c.rules.limit_seq != lim0
 		|| c.file_diagnostics.len != diag0 || c.suppressed_diag_hit != sup0 {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.infer_memo_commit_skips++
+			}
+		}
 		return
 	}
 	if !param_hit {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.infer_memo_commit_prior_ok++
+			}
+		}
 		if ctx.memo_entries.len == 0 {
 			ctx.memo_entries = []InferMemoEntry{len: inf_memo_cache_size}
 		}
@@ -2575,6 +2610,11 @@ fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, sourc
 		total_added += (inf.candidates.len - bc) + (inf.contra_candidates.len - bcc) + (inf.fallback_candidates.len - bfc)
 	}
 	if total_added > 0 && total_added <= inf_memo_max_deltas_per_walk {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.infer_memo_commit_prior_ok++
+			}
+		}
 		mut a := ctx.ensure_arena_ptr()
 		if ctx.memo_entries.len == 0 {
 			ctx.memo_entries = []InferMemoEntry{len: inf_memo_cache_size}
@@ -2674,11 +2714,21 @@ fn (mut c Checker) infer_types_memo_root(mut ctx InferenceContext, source mem.Ty
 		entry := ctx.memo_entries[slot]
 		if entry.tp_sig == ctx.tp_sig && entry.tag == tag && entry.source == source
 			&& entry.target == target {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.infer_memo_hits++
+				}
+			}
 			if entry.delta_len == 0 {
 				return true
 			}
 			ctx.replay_memo_entry(entry)
 			return true
+		}
+	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.infer_memo_misses++
 		}
 	}
 	if c.resolving_members.count() > 0 {
@@ -2721,6 +2771,37 @@ fn (mut c Checker) infer_types_memo_root(mut ctx InferenceContext, source mem.Ty
 
 @[direct_array_access]
 pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.infer_calls++
+			if depth == 0 && !ctx.memo_recording {
+				ik := (u64(source) << 32) | (u64(target) << 1) | u64(if contravariant {
+					1
+				} else {
+					0
+				})
+				iidx := int(prof_mix64(ik) & u64(prof_infer_ring_mask))
+				if pw.infer_ring[iidx] == ik {
+					pw.infer_repeat_pairs++
+				} else {
+					pw.infer_ring[iidx] = ik
+				}
+			}
+		}
+		if depth == 0 && !ctx.memo_recording {
+			t0 := prof_now_ns()
+			c.infer_types_body(mut ctx, source, target, contravariant, depth)
+			if mut pw2 := prof_worker(c.worker_id) {
+				pw2.infer_ns += prof_now_ns() - t0
+			}
+			return
+		}
+	}
+	c.infer_types_body(mut ctx, source, target, contravariant, depth)
+}
+
+@[direct_array_access]
+fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id
 		|| source == c.store.wildcard_type || ctx.blocked || ctx.inferences.len == 0 {
 		return

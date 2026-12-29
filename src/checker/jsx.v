@@ -465,6 +465,13 @@ fn (mut c Checker) resolve_jsx_union_tag_props(tag_ty mem.TypeId, eff_tag_ty mem
 
 @[noinline]
 fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id mem.SignatureId, sfc_is_ctor bool, raw_props_type mem.TypeId, obj_flags ObjectFlags, children_atom mem.AtomId, deferred_child_expr mem.NodeId, mut attr_res JsxAttrCheckResult, mut provided_obj_out &mem.TypeId) (mem.TypeId, mem.SignatureId) {
+	mut prof_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_t0 = prof_now_ns()
+		if mut pw := prof_worker(c.worker_id) {
+			pw.jsx_infer_calls++
+		}
+	}
 	mut provided_obj := unsafe { *provided_obj_out }
 	sig := c.store.get_sig(sfc_sig_id)
 	tp_list := c.store.type_list_slice(sig.type_params_start, sig.type_params_len)
@@ -575,12 +582,22 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 					}
 				}
 				if has_uninferred {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.jsx_infer_recheck_skipped++
+						}
+					}
 					c.check_jsx_skipped_attributes(attrs_node, props_type, mut attr_res)
 					did_recheck_skipped = true
 				}
 			}
 		}
 		if deferred_child_expr != mem.nil_node_id {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.jsx_infer_deferred_child++
+				}
+			}
 			ch_ctx := if props_type != mem.nil_type_id
 				&& (c.store.flags(props_type) & tf_any) == 0 {
 				c.get_type_of_property_of_contextual_type_atom(props_type, children_atom)
@@ -618,6 +635,11 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 				}
 			}
 			if changed {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.jsx_infer_second_pass_changed++
+					}
+				}
 				mapper = c.store.create_type_mapper(tp_list, inferred2)
 				inst_sig = c.instantiate_signature(sfc_sig_id, mapper)
 				isig = c.store.get_sig(inst_sig)
@@ -644,6 +666,12 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	unsafe {
 		*provided_obj_out = provided_obj
 	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.jsx_infer_ns += prof_now_ns() - prof_t0
+		}
+	}
+	_ = prof_t0
 	return props_type, inst_sig
 }
 
@@ -707,6 +735,21 @@ fn (mut c Checker) resolve_jsx_intrinsic_props_slow(opening mem.NodeId, closing 
 
 @[noinline]
 fn (mut c Checker) resolve_jsx_component_props_slow(tag_name mem.NodeId, tag_ty mem.TypeId, explicit_targs []mem.TypeId) (mem.TypeId, mem.SignatureId, bool, bool) {
+	$if kestrel_prof ? {
+		t0 := prof_now_ns()
+		p_ty, s_id, has_tp, is_ctor := c.resolve_jsx_component_props_slow_body(tag_name,
+			tag_ty, explicit_targs)
+		if mut pw := prof_worker(c.worker_id) {
+			pw.jsx_comp_props_slow_calls++
+			pw.jsx_comp_props_slow_ns += prof_now_ns() - t0
+		}
+		return p_ty, s_id, has_tp, is_ctor
+	}
+	return c.resolve_jsx_component_props_slow_body(tag_name, tag_ty, explicit_targs)
+}
+
+@[inline]
+fn (mut c Checker) resolve_jsx_component_props_slow_body(tag_name mem.NodeId, tag_ty mem.TypeId, explicit_targs []mem.TypeId) (mem.TypeId, mem.SignatureId, bool, bool) {
 	tag_f := c.store.flags(tag_ty)
 	if (tag_f & tf_string_literal) != 0 {
 		mut props_type := mem.nil_type_id
@@ -890,12 +933,22 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			comp_idx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 55) & 511)
 			mut cs := unsafe { &jm.comp_props[comp_idx] }
 			if (cs.flags & 1) != 0 && cs.tag_ty == u32(tag_ty) {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.jsx_comp_props_cache_hits++
+					}
+				}
 				props_type = mem.TypeId(cs.props_type)
 				sfc_sig_id = mem.SignatureId(cs.sfc_sig_id)
 				sfc_has_tp = (cs.flags & 2) != 0
 				sfc_is_ctor = (cs.flags & 4) != 0
 				got_cached_props = true
 			} else if cached_p := c.jsx_comp_props_cache.get(u64(tag_ty)) {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.jsx_comp_props_cache_hits++
+					}
+				}
 				props_type = cached_p
 				got_cached_props = true
 				cs.tag_ty = u32(tag_ty)
@@ -1220,6 +1273,11 @@ fn (mut c Checker) check_jsx_attributes_into(attrs_node mem.NodeId, expected_pro
 	if attrs_node == mem.nil_node_id {
 		return JsxAttrCheckResult{}
 	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.jsx_attr_calls++
+		}
+	}
 	props_list_id := c.sf.tree.properties_of(attrs_node)
 	props_len := if props_list_id != mem.nil_node_list_id {
 		c.sf.tree.list_len(props_list_id)
@@ -1251,6 +1309,11 @@ fn (mut c Checker) check_jsx_attributes_into(attrs_node mem.NodeId, expected_pro
 				&& c.sf.kind(init) == .jsx_expression {
 				expr := c.sf.tree.expression_of(init)
 				if expr != mem.nil_node_id && c.is_context_sensitive_expr(expr) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.jsx_attr_skipped_queued++
+						}
+					}
 					res.skipped_attrs << pi
 					continue
 				}
@@ -1276,8 +1339,18 @@ fn (mut c Checker) check_jsx_attributes_into(attrs_node mem.NodeId, expected_pro
 						mut cslot := unsafe { &jm.ctx_props[cidx] }
 						if cslot.hit == 1 && cslot.props_ty == u32(expected_props)
 							&& cslot.atom == u32(atom) {
+							$if kestrel_prof ? {
+								if mut pw := prof_worker(c.worker_id) {
+									pw.jsx_attr_ctx_hits++
+								}
+							}
 							ctx_ty = mem.TypeId(cslot.ctx_ty)
 						} else {
+							$if kestrel_prof ? {
+								if mut pw := prof_worker(c.worker_id) {
+									pw.jsx_attr_ctx_misses++
+								}
+							}
 							ctx_ty = c.get_type_of_property_of_contextual_type_atom(expected_props,
 								atom)
 							cslot.props_ty = u32(expected_props)
@@ -1458,6 +1531,12 @@ fn (mut c Checker) jsx_classify_skipped_attrs(attrs_node mem.NodeId, skipped_att
 fn (mut c Checker) check_jsx_skipped_attributes(attrs_node mem.NodeId, expected_props mem.TypeId, mut res JsxAttrCheckResult) {
 	if attrs_node == mem.nil_node_id || res.skipped_attrs.len == 0 {
 		return
+	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.jsx_skipped_attr_calls++
+			pw.jsx_skipped_attr_items += u64(res.skipped_attrs.len)
+		}
 	}
 	props_list_id := c.sf.tree.properties_of(attrs_node)
 	for pi in res.skipped_attrs {

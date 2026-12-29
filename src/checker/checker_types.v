@@ -10831,6 +10831,11 @@ pub fn (mut c Checker) instantiate_type(ty mem.TypeId, mapper MapperId) mem.Type
 	if !isnil(c.inst_l1) {
 		hit := inst_l1_get(c.inst_l1, c.inst_l1_mask, ikey)
 		if hit != 0 {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.inst_l1_hits++
+				}
+			}
 			return mem.TypeId(hit)
 		}
 	}
@@ -10868,6 +10873,11 @@ fn (mut c Checker) instantiate_elem_with_mask(ty mem.TypeId, mapper MapperId, so
 	if !isnil(c.inst_l1) {
 		hit := inst_l1_get(c.inst_l1, c.inst_l1_mask, ikey)
 		if hit != 0 {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.inst_l1_hits++
+				}
+			}
 			return mem.TypeId(hit)
 		}
 	}
@@ -10988,18 +10998,40 @@ fn test_and_set_ring_bit(bits &u64, bit_mask u64, key u64) bool {
 
 @[noinline]
 fn (mut c Checker) cache_instantiation_result(ikey u64, res mem.TypeId, publish_shared bool) mem.TypeId {
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.cache_inst_calls++
+		}
+	}
 	if publish_shared && c.store.shared && !isnil(c.inst_l1) {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.cache_inst_early_l1_blocked++
+			}
+		}
 		c.instantiation_cache.set(ikey, res)
 		inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(res))
 		return res
 	}
 	mut final_res := res
+	mut did_pub := false
 	if publish_shared && c.store.shared {
 		m_id := u32(ikey)
 		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
 			final_res = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res)))
+			did_pub = true
 		}
 	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			if did_pub {
+				pw.cache_inst_shared_publishes++
+			} else {
+				pw.cache_inst_local_only++
+			}
+		}
+	}
+	_ = did_pub
 	c.instantiation_cache.set(ikey, final_res)
 	if !isnil(c.inst_l1) {
 		inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(final_res))
@@ -11129,6 +11161,11 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 		}
 	}
 	if cached := c.instantiation_cache.get(ikey) {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.inst_local_hits++
+			}
+		}
 		mut final_cached := cached
 		if c.store.shared && cached != ty {
 			m_id := u32(ikey)
@@ -11282,6 +11319,11 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 				}
 				if c.store.shared {
 					if shared_cached := c.store.shared_inst_cache.get(ikey) {
+						$if kestrel_prof ? {
+							if mut pw := prof_worker(c.worker_id) {
+								pw.inst_shared_hits++
+							}
+						}
 						res_s := mem.TypeId(shared_cached)
 						c.instantiation_cache.set(ikey, res_s)
 						if !isnil(c.inst_l1) {
@@ -11334,6 +11376,11 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	}
 	if c.store.shared {
 		if shared_cached := c.store.shared_inst_cache.get(ikey) {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.inst_shared_hits++
+				}
+			}
 			res_s := mem.TypeId(shared_cached)
 			c.instantiation_cache.set(ikey, res_s)
 			if !isnil(c.inst_l1) {
@@ -11364,7 +11411,19 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	lim0 := c.rules.limit_seq
 	dseq0 := c.def_cycle_seq
 	c.push_active_inst(ikey, ty)
+	mut prof_inst_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_inst_t0 = prof_now_ns()
+	}
 	res := c.instantiate_type_worker(ty, mapper, ikey, sources_mask)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			dt := prof_now_ns() - prof_inst_t0
+			pw.inst_expensive_calls++
+			pw.inst_expensive_ns += dt
+		}
+	}
+	_ = prof_inst_t0
 	c.pop_active_inst(ikey)
 	c.instantiation_depth--
 	if res != c.store.error_type && res != c.store.resolving_type
@@ -11804,6 +11863,18 @@ fn (mut c Checker) instantiate_type_worker(ty mem.TypeId, mapper MapperId, ikey 
 			return c.instantiate_conditional_type_worker(ty, d, mapper)
 		}
 		.mapped {
+			$if kestrel_prof ? {
+				t0 := prof_now_ns()
+				res_m := c.instantiate_mapped_type_worker(d, mapper)
+				root_id := if d.alias_sym != 0 {
+					(u64(d.alias_sym) << 32) | u64(d.type1)
+				} else {
+					(u64(d.type1) << 32) | u64(d.type2)
+				}
+				sh := c.prof_shadow_mapper_key(root_id, mapper)
+				prof_record_mapped(c, u32(ty), d, mapper, sh, prof_now_ns() - t0)
+				return res_m
+			}
 			return c.instantiate_mapped_type_worker(d, mapper)
 		}
 		.template_literal {
@@ -12035,7 +12106,16 @@ fn (mut c Checker) instantiate_tuple_type_worker(d &TypeData, mapper MapperId) m
 
 @[noinline]
 fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &TypeData, mapper MapperId, ck_orig mem.TypeId, mapped_ck mem.TypeId) mem.TypeId {
+	mut prof_dist_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_dist_t0 = prof_now_ns()
+	}
 	members := c.get_union_members(mapped_ck)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.cond_dist_members += u64(members.len)
+		}
+	}
 	mut tag_arg_idx := -1
 	mut loop_tag := mem.nil_type_id
 	mut ext_target_sym := nil_global_symbol_id
@@ -12123,6 +12203,11 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 						ent := c.tag_memo_entries[int(tm_idx1 - 1)]
 						if ent.ok && ent.tag_arg_idx == u16(tag_arg_idx)
 							&& ent.m_tag == m_tag && ent.target_sym == ext_target_sym {
+							$if kestrel_prof ? {
+								if mut pw := prof_worker(c.worker_id) {
+									pw.cond_dist_tag_memo_hits++
+								}
+							}
 							c.current_inst_count += int(ent.inst_delta)
 							if c.current_inst_count > max_instantiation_count {
 								c.rules.note_limit()
@@ -12419,6 +12504,12 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 			h_out.free()
 		}
 	}
+	$if kestrel_prof ? {
+		root_id := if d.scalar0 != 0 { (u64(d.scalar0) << 32) | u64(ty) } else { u64(ty) }
+		sh := c.prof_shadow_mapper_key(root_id, mapper)
+		prof_record_cond(c, u32(ty), d, mapper, sh, true, prof_now_ns() - prof_dist_t0)
+	}
+	_ = prof_dist_t0
 	return res_dist
 }
 
@@ -12538,6 +12629,19 @@ fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeDat
 				mapped_ck)
 		}
 	}
+	$if kestrel_prof ? {
+		t0 := prof_now_ns()
+		res_c := c.instantiate_conditional_type_worker_body(ty, d, mapper)
+		root_id := if d.scalar0 != 0 { (u64(d.scalar0) << 32) | u64(ty) } else { u64(ty) }
+		sh := c.prof_shadow_mapper_key(root_id, mapper)
+		prof_record_cond(c, u32(ty), d, mapper, sh, false, prof_now_ns() - t0)
+		return res_c
+	}
+	return c.instantiate_conditional_type_worker_body(ty, d, mapper)
+}
+
+@[inline]
+fn (mut c Checker) instantiate_conditional_type_worker_body(ty mem.TypeId, d &TypeData, mapper MapperId) mem.TypeId {
 	ck := c.instantiate_type(d.type0, mapper)
 	ext := c.instantiate_type(d.type1, mapper)
 	if c.store.kind(d.type0) == .type_parameter && (c.store.flags(ck) & tf_never) != 0 {
@@ -18572,4 +18676,25 @@ fn (mut c Checker) write_template_literal_to_builder(mut sb strings.Builder, d &
 		}
 	}
 	sb.write_u8(u8(96))
+}
+
+$if kestrel_prof ? {
+	@[inline]
+	fn (c &Checker) prof_shadow_mapper_key(root_id u64, mapper MapperId) u64 {
+		mut h := prof_mix64(root_id)
+		mut m_tps := [16]mem.TypeId{}
+		mut m_n := 0
+		ok := extract_mapper_sources(c.store, mapper, unsafe { &m_tps[0] }, mut &m_n,
+			0)
+		if !ok {
+			return h ^ prof_mix64(u64(mapper)) ^ u64(0x55aa_55aa_55aa_55aa)
+		}
+		h ^= prof_mix64(u64(m_n))
+		for i in 0 .. m_n {
+			tp := m_tps[i]
+			mapped := c.store.map_type_param(mapper, tp)
+			h = prof_mix64(h ^ (u64(tp) << 32) ^ u64(mapped))
+		}
+		return if h == 0 { u64(1) } else { h }
+	}
 }

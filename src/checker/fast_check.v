@@ -1049,7 +1049,18 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	mut wait_us := i64(1)
 	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
 		s.mu.unlock()
+		mut prof_pk_t0 := u64(0)
+		$if kestrel_prof ? {
+			prof_pk_t0 = prof_now_ns()
+		}
 		time.sleep(wait_us * time.microsecond)
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(worker_id) {
+				pw.park_sleep_calls++
+				pw.park_wait_ns += prof_now_ns() - prof_pk_t0
+			}
+		}
+		_ = prof_pk_t0
 		if wait_us < 10 {
 			wait_us *= 2
 		}
@@ -1182,7 +1193,18 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	mut wait_us := i64(1)
 	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
 		s.mu.unlock()
+		mut prof_pk_t0 := u64(0)
+		$if kestrel_prof ? {
+			prof_pk_t0 = prof_now_ns()
+		}
 		time.sleep(wait_us * time.microsecond)
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(worker_id) {
+				pw.park_sleep_calls++
+				pw.park_wait_ns += prof_now_ns() - prof_pk_t0
+			}
+		}
+		_ = prof_pk_t0
 		if wait_us < 10 {
 			wait_us *= 2
 		}
@@ -1335,7 +1357,18 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 	mut wait_us := i64(1)
 	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
 		s.mu.unlock()
+		mut prof_pk_t0 := u64(0)
+		$if kestrel_prof ? {
+			prof_pk_t0 = prof_now_ns()
+		}
 		time.sleep(wait_us * time.microsecond)
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(worker_id) {
+				pw.park_sleep_calls++
+				pw.park_wait_ns += prof_now_ns() - prof_pk_t0
+			}
+		}
+		_ = prof_pk_t0
 		if wait_us < 10 {
 			wait_us *= 2
 		}
@@ -1488,7 +1521,18 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	mut wait_us := i64(1)
 	for stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0 {
 		s.mu.unlock()
+		mut prof_pk_t0 := u64(0)
+		$if kestrel_prof ? {
+			prof_pk_t0 = prof_now_ns()
+		}
 		time.sleep(wait_us * time.microsecond)
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(worker_id) {
+				pw.park_sleep_calls++
+				pw.park_wait_ns += prof_now_ns() - prof_pk_t0
+			}
+		}
+		_ = prof_pk_t0
 		if wait_us < 10 {
 			wait_us *= 2
 		}
@@ -1860,6 +1904,10 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	rss_pre := if trace_mem { trace_proc_rss_mb() } else { 0.0 }
 
 	eff_workers := if worker_count < 1 { 1 } else { worker_count }
+	$if kestrel_prof ? {
+		prof_begin_session(if pool_opts.mode == .fast { 'fast' } else { 'parallel' },
+			eff_workers, n)
+	}
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
 	has_flow_release := pool_opts.release_flows_after_check
 	mut shared_state, mut facts, union_rings_ptr, res_sym_l2_ptr, in_flight, has_release := setup_fast_check_shared(env,
@@ -1900,15 +1948,37 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	}
 	mut stats := collect_checker_stats(env, shared_state.store, shared_state.rels, elapsed_shared,
 		u64(n), recheck_count, parts_helped_val)
+	mut prof_types_cnt := u32(0)
+	mut prof_inst_cnt := u64(0)
+	$if kestrel_prof ? {
+		prof_types_cnt = shared_state.store.types.count()
+		prof_inst_cnt = shared_state.store.instantiation_count
+	}
 	if !pool_opts.skip_teardown {
 		teardown_fast_store_and_caches(mut shared_state, mut facts, union_rings_ptr, res_sym_l2_ptr,
 			trace_mem)
 	}
 
 	if recheck_indices.len > 0 && (isnil(cancel) || !cancel.is_cancelled()) {
+		mut prof_rc_t0 := u64(0)
+		$if kestrel_prof ? {
+			prof_rc_t0 = prof_now_ns()
+		}
 		rechecked = run_fast_recheck_pass(env, cancel, recheck_indices, mut shared_state,
 			has_release, eff_workers)
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(0) {
+				pw.recheck_files_cnt += rechecked
+				pw.recheck_ns += prof_now_ns() - prof_rc_t0
+			}
+		}
+		_ = prof_rc_t0
 	}
+	$if kestrel_prof ? {
+		prof_end_session(env, prof_types_cnt, prof_inst_cnt)
+	}
+	_ = prof_types_cnt
+	_ = prof_inst_cnt
 	if has_flow_release {
 		release_all_eligible_flows(env, n, has_leaf_release, pool_opts.leaf_release_allowed)
 	}
@@ -2279,6 +2349,11 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			}
 		}
 	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(worker_id) {
+			pw.worker_start_ns = prof_now_ns()
+		}
+	}
 	mut batch := [4]int{}
 	for {
 		if !isnil(s.cancel) && s.cancel.is_cancelled() {
@@ -2296,7 +2371,18 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 					stdatomic.add_u64(unsafe { s.in_flight + fidx }, 1)
 				}
 				tr := if s.queue.threads > 1 { s.tracker } else { unsafe { &FilePartTracker(nil) } }
+				mut prof_f_t0 := u64(0)
+				$if kestrel_prof ? {
+					prof_f_t0 = prof_now_ns()
+				}
 				diags := c.check_source_file_with_tracker(fidx, worker_id, tr)
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(worker_id) {
+						pw.worker_files_checked++
+						pw.worker_files_ns += prof_now_ns() - prof_f_t0
+					}
+				}
+				_ = prof_f_t0
 				s.outcomes[fidx] = FastFileOutcome{
 					diags:         diags
 					needs_recheck: c.rules.needs_recheck
@@ -2323,19 +2409,49 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.prune_caches(false)
 			}
 		} else if mut job := s.tracker.try_steal_stmts() {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(worker_id) {
+					pw.steal_stmts_ok++
+				}
+			}
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
 		} else if mut cjob := s.tracker.try_steal_class_members() {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(worker_id) {
+					pw.steal_class_ok++
+				}
+			}
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_class_members_stolen(mut cjob, s.tracker)
 		} else if mut bjob := s.tracker.try_steal_block_stmts() {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(worker_id) {
+					pw.steal_block_ok++
+				}
+			}
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_block_stmts_stolen(mut bjob, s.tracker)
 		} else if mut djob := s.tracker.try_steal_deferred_nodes() {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(worker_id) {
+					pw.steal_deferred_ok++
+				}
+			}
 			stdatomic.add_u64(&s.parts_helped, 1)
 			c.check_deferred_nodes_stolen(mut djob, s.tracker)
 		} else {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(worker_id) {
+					pw.steal_misses++
+				}
+			}
 			break
+		}
+	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(worker_id) {
+			pw.worker_end_ns = prof_now_ns()
 		}
 	}
 }

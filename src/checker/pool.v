@@ -407,6 +407,14 @@ pub fn run_single_threaded_check(env &ProgramEnv, cancel &mem.CancelToken) Check
 
 fn run_single_threaded_check_with_options(env &ProgramEnv, pool_opts CheckerPoolOptions) CheckResult {
 	t0 := time.ticks()
+	$if kestrel_prof ? {
+		prof_begin_session('single', 1, env.files.len)
+	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(0) {
+			pw.worker_start_ns = prof_now_ns()
+		}
+	}
 	cancel := pool_opts.cancel
 	mut empty_rels := [5]RelationCache{}
 	mut c := new_checker(env, unsafe { nil }, empty_rels, unsafe { nil }, .single_threaded,
@@ -418,6 +426,11 @@ fn run_single_threaded_check_with_options(env &ProgramEnv, pool_opts CheckerPool
 			break
 		}
 		diags := c.check_source_file(i)
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(0) {
+				pw.worker_files_checked++
+			}
+		}
 		for d in diags {
 			all_diags << d
 		}
@@ -446,6 +459,12 @@ fn run_single_threaded_check_with_options(env &ProgramEnv, pool_opts CheckerPool
 	elapsed := u64(time.ticks() - t0)
 	stats := collect_checker_stats(env, c.store, c.relations, elapsed, u64(env.files.len),
 		0, 0)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(0) {
+			pw.worker_end_ns = prof_now_ns()
+		}
+		prof_end_session(env, c.store.types.count(), c.store.instantiation_count)
+	}
 
 	st_ptr := c.store
 	c.free()

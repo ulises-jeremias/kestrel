@@ -1608,11 +1608,25 @@ fn (c &Checker) type_contains_literal_like(ty mem.TypeId) bool {
 }
 
 fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, kind RelationKind, error_node mem.NodeId, report_errors bool) bool {
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.rel_calls++
+		}
+	}
 	if source == target || source == mem.nil_type_id || target == mem.nil_type_id
 		|| source == c.store.error_type || target == c.store.error_type
 		|| source == c.store.wildcard_type || target == c.store.wildcard_type
 		|| c.rel_scratch_used >= 16 {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.rel_trivial_hits++
+			}
+		}
 		return true
+	}
+	mut prof_rel_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_rel_t0 = prof_now_ns()
 	}
 	sd := c.store.types.get_unchecked(u32(source))
 	td := c.store.types.get_unchecked(u32(target))
@@ -1625,20 +1639,47 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			c.relations[int(kind)].get_l1_only(source, target)
 		}
 		if cached == .true_ {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_cache_true_hits++
+					pw.rel_ns += prof_now_ns() - prof_rel_t0
+				}
+			}
 			return true
 		}
 		if cached == .false_ && (!report_errors || error_node == mem.nil_node_id) {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_cache_false_hits++
+					pw.rel_ns += prof_now_ns() - prof_rel_t0
+				}
+			}
 			return false
 		}
 	} else if kind != .identical {
 		if (td.flags & tf_any_or_unknown) != 0 || (sd.flags & tf_never) != 0 {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_trivial_hits++
+				}
+			}
 			return true
 		}
 		if (sd.flags & tf_any) != 0 && (td.flags & tf_never) == 0 && kind != .strict_subtype {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.rel_trivial_hits++
+				}
+			}
 			return true
 		}
 		if (sd.flags & tf_unknown) != 0 && kind != .comparable && td.kind != .indexed_access {
 			if report_errors && error_node != mem.nil_node_id {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.rel_error_elabs++
+					}
+				}
 				return c.report_relation_error_slow(source, target, kind, error_node,
 					2322, false)
 			}
@@ -1648,10 +1689,29 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			&& (td.flags & tf_intrinsic) != 0 && (sd.flags & td.flags) == 0
 			&& (sd.flags & (tf_nullable | tf_undefined | tf_null)) == 0 {
 			if report_errors && error_node != mem.nil_node_id {
+				$if kestrel_prof ? {
+					if mut pw := prof_worker(c.worker_id) {
+						pw.rel_error_elabs++
+					}
+				}
 				return c.report_relation_error_slow(source, target, kind, error_node,
 					2322, false)
 			}
 			return false
+		}
+	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.rel_uncached_misses++
+			if !report_errors || error_node == mem.nil_node_id {
+				rk := (u64(source) << 32) | (u64(target) << 3) | u64(kind)
+				ridx := int(prof_mix64(rk) & u64(prof_rel_ring_mask))
+				if pw.rel_ring[ridx] == rk {
+					pw.rel_pure_repeat_misses++
+				} else {
+					pw.rel_ring[ridx] = rk
+				}
+			}
 		}
 	}
 	use_direct_slow := is_cacheable && !c.store.has_noinfer_types()
@@ -1681,15 +1741,45 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		if report_errors && error_node != mem.nil_node_id {
 			c.error_at_node(error_node, 2589)
 		}
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.rel_ns += prof_now_ns() - prof_rel_t0
+			}
+		}
+		_ = prof_rel_t0
 		return false
 	}
 	if fast_res != .false_ {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.rel_ns += prof_now_ns() - prof_rel_t0
+			}
+		}
+		_ = prof_rel_t0
 		return true
 	}
 	if !report_errors || error_node == mem.nil_node_id {
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.rel_ns += prof_now_ns() - prof_rel_t0
+			}
+		}
+		_ = prof_rel_t0
 		return false
 	}
-	return c.report_relation_error_slow(source, target, kind, error_node, 2322, false)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.rel_error_elabs++
+		}
+	}
+	err_res := c.report_relation_error_slow(source, target, kind, error_node, 2322, false)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.rel_ns += prof_now_ns() - prof_rel_t0
+		}
+	}
+	_ = prof_rel_t0
+	return err_res
 }
 
 @[noinline]
