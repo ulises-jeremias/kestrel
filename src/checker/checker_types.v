@@ -729,7 +729,7 @@ fn (mut c Checker) resolve_alias_worker(sym_id GlobalSymbolId) GlobalSymbolId {
 		if (sym.flags & binder.sym_alias) == 0 {
 			return cur
 		}
-		decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+		decls := c.env.symbol_decls(cur)
 		if decls.len == 0 {
 			return cur
 		}
@@ -1009,8 +1009,7 @@ fn (mut c Checker) lookup_symbol_module_export(mod_gid GlobalSymbolId, export_na
 		}
 	}
 	// Check `export * from '...'` re-exports in both file declarations and ambient `declare module "..."` blocks
-	sym := c.env.get_symbol_compact(mod_gid)
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(mod_gid)
 	for d in decls {
 		sf := c.env.source_file(d.file_id)
 		if isnil(sf) {
@@ -1092,7 +1091,7 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 	if dsf.is_declaration_file {
 		return false
 	}
-	if dsf.node_count < 120 {
+	if dsf.node_count < 96 {
 		return false
 	}
 	if in_rm && (sym_c.flags & binder.sym_class) == 0 && dsf.node_count < 2500 {
@@ -1101,7 +1100,7 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 	vdk := dsf.kind(sym_c.value_decl)
 	if vdk == .variable_declaration {
 		if dsf.tree.type_of(sym_c.value_decl) != mem.nil_node_id {
-			return dsf.node_count >= 160
+			return dsf.node_count >= 120
 		}
 		init_n := dsf.tree.initializer_of(sym_c.value_decl)
 		if init_n == mem.nil_node_id {
@@ -1120,13 +1119,13 @@ fn (c &Checker) is_expensive_exported_value_symbol(sym_id GlobalSymbolId, in_rm 
 			&& dsf.tree.body_of(sym_c.value_decl) != mem.nil_node_id) || dsf.node_count >= 250
 	}
 	if vdk == .class_declaration {
-		return dsf.node_count >= 120
+		return dsf.node_count >= 96
 	}
 	return false
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) is_expensive_exported_type_alias(sym &CompactGlobalSymbol) bool {
+fn (c &Checker) is_expensive_exported_type_alias(sym_id GlobalSymbolId, sym &CompactGlobalSymbol) bool {
 	if sym.decl_len == 0 {
 		return false
 	}
@@ -1136,12 +1135,12 @@ fn (c &Checker) is_expensive_exported_type_alias(sym &CompactGlobalSymbol) bool 
 	if !is_mod_export {
 		return false
 	}
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(sym_id)
 	if decls.len == 0 {
 		return false
 	}
 	dsf := c.env.source_file(decls[0].file_id)
-	return !isnil(dsf) && !dsf.is_declaration_file && dsf.node_count >= 250
+	return !isnil(dsf) && !dsf.is_declaration_file && dsf.node_count >= 200
 }
 
 @[noinline]
@@ -1198,7 +1197,7 @@ fn (mut c Checker) handle_cyclic_symbol_resolution(sym_id GlobalSymbolId) mem.Ty
 			if !c.cyclic_return_hit.contains(u64(sym_id)) {
 				c.cyclic_return_hit.set(u64(sym_id), 1)
 				sym := c.env.get_symbol_compact(sym_id)
-				decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+				decls := c.env.symbol_decls(sym_id)
 				if err_node != mem.nil_node_id && decls.len > 0 {
 					prev_sf, prev_bf, prev_idx := c.enter_file(decls[0].file_id)
 					c.error_at_node(err_node, 7023, c.atom_text(sym.name_atom))
@@ -1266,10 +1265,10 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	in_rm_unsafe := c.resolving_members.count() > 0
 		&& (c.in_progress_props.len > 0 || c.resolving_tr_props_len > 0
 			|| c.active_class_ctors.count() > 0)
-	if c.store.shared && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
-		&& allow_shared_val && c.worker_id >= 0 && c.worker_id < 64
-		&& sym_id != nil_global_symbol_id
-		&& c.is_expensive_exported_value_symbol(sym_id, in_rm_unsafe) {
+	if !in_rm_unsafe && c.store.shared && !isnil(c.shared_sym_types)
+		&& c.shared_sym_types.tags[0] != 0 && allow_shared_val && c.worker_id >= 0
+		&& c.worker_id < 64 && sym_id != nil_global_symbol_id
+		&& c.is_expensive_exported_value_symbol(sym_id, false) {
 		fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
 		fw_claimed = fw_ptr.begin(u64(sym_id), u64(c.worker_id + 1) << 40, c.cancel)
 		cached2 := c.shared_sym_types.load_slot(c.shared_sym_types.resolved_types, sym_id)
@@ -1306,10 +1305,17 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	in_rm_end := c.resolving_members.count() > 0
 		&& (c.in_progress_props.len > 0 || c.resolving_tr_props_len > 0
 			|| c.active_class_ctors.count() > 0)
+	mut can_publish_in_rm := (!in_rm_unsafe && !in_rm_end)
+		|| (c.env.symbol_flags(sym_id) & binder.sym_class) != 0
+	if !can_publish_in_rm && !c.resolving_members.contains(u64(ty)) {
+		if c.in_progress_props.len == 0
+			|| (ty !in c.in_progress_props && c.store.get(ty).symbol != sym_id) {
+			can_publish_in_rm = true
+		}
+	}
 	if !isnil(c.shared_sym_types) && allow_shared_val && c.rules.cycle_seq == seq0
 		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 && !hit_limit
-		&& ty != c.store.resolving_type && ty != c.store.any_type
-		&& ((!in_rm_unsafe && !in_rm_end) || (c.env.symbol_flags(sym_id) & binder.sym_class) != 0) {
+		&& ty != c.store.resolving_type && ty != c.store.any_type && can_publish_in_rm {
 		final_ty = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types,
 			sym_id, u64(ty)))
 		did_publish = true
@@ -1406,7 +1412,7 @@ fn (mut c Checker) compute_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId {
 			return computed
 		}
 	}
-	decls_sym := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls_sym := c.env.symbol_decls(sym_id)
 	if decls_sym.len > 0 {
 		d0 := decls_sym[0]
 		prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
@@ -1750,7 +1756,7 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 		ta_fact := u64(sym_id) | (u64(1) << 39)
 		if c.store.shared && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
 			&& c.worker_id >= 0 && c.worker_id < 64 && sym_id != nil_global_symbol_id
-			&& c.is_expensive_exported_type_alias(sym) {
+			&& c.is_expensive_exported_type_alias(sym_id, sym) {
 			ta_fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
 			ta_fw_claimed = ta_fw_ptr.begin(ta_fact, u64(c.worker_id + 1) << 40, c.cancel)
 			cached2 := c.shared_sym_types.load_slot(c.shared_sym_types.declared_types,
@@ -1787,7 +1793,7 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 			// with the exact same TypeId; otherwise another worker allocating fresh TypeParameter
 			// TypeIds will fail to substitute them in instantiate_generic_type_alias.
 			mut all_tps_shared := true
-			decls_ta := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+			decls_ta := c.env.symbol_decls(sym_id)
 			for dm in decls_ta {
 				dsf := c.env.source_file(dm.file_id)
 				if !isnil(dsf) && dsf.kind(dm.node) == .type_alias_declaration {
@@ -1878,9 +1884,8 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 			return links.declared_type
 		}
 	}
-	sym := c.env.get_symbol_compact(sym_id)
 	mut is_const := u8(0)
-	decls_sym := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls_sym := c.env.symbol_decls(sym_id)
 	if decls_sym.len > 0 {
 		d0 := decls_sym[0]
 		prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
@@ -2038,8 +2043,8 @@ fn (c &Checker) find_type_alias_declaration(sym GlobalSymbolData) ?SymbolDecl {
 	return none
 }
 
-fn (c &Checker) find_type_alias_declaration_compact(sym CompactGlobalSymbol) ?SymbolDecl {
-	for dm in c.env.decl_arena.get_span(sym.decl_start, sym.decl_len) {
+fn (c &Checker) find_type_alias_declaration_compact(sym_id GlobalSymbolId) ?SymbolDecl {
+	for dm in c.env.symbol_decls(sym_id) {
 		dsf := c.env.source_file(dm.file_id)
 		if isnil(dsf) {
 			continue
@@ -2052,8 +2057,7 @@ fn (c &Checker) find_type_alias_declaration_compact(sym CompactGlobalSymbol) ?Sy
 }
 
 fn (mut c Checker) get_declared_type_of_type_alias(sym_id GlobalSymbolId) mem.TypeId {
-	sym := c.env.get_symbol_compact(sym_id)
-	d0 := c.find_type_alias_declaration_compact(sym) or { return c.store.any_type }
+	d0 := c.find_type_alias_declaration_compact(sym_id) or { return c.store.any_type }
 	prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
 	defer {
 		c.restore_file(prev_sf, prev_bf, prev_idx)
@@ -2064,15 +2068,14 @@ fn (mut c Checker) get_declared_type_of_type_alias(sym_id GlobalSymbolId) mem.Ty
 	}
 	ty := c.get_type_from_type_node(t_node)
 	if ty == c.store.resolving_type {
-		c.error_at_node(d0.node, 2456, c.atom_text(sym.name_atom))
+		c.error_at_node(d0.node, 2456, c.atom_text(c.env.get_symbol_compact(sym_id).name_atom))
 		return c.store.error_type
 	}
 	return ty
 }
 
 fn (mut c Checker) get_declared_type_of_enum(sym_id GlobalSymbolId) mem.TypeId {
-	sym := c.env.get_symbol_compact(sym_id)
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(sym_id)
 	mut member_types := []mem.TypeId{}
 	for d in decls {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
@@ -2209,7 +2212,7 @@ fn (mut c Checker) get_enum_value_object_type(sym_id GlobalSymbolId) mem.TypeId 
 			decl_file, decl_node)
 	}
 	mut is_const := false
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(sym_id)
 	for d in decls {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		if (c.sf.tree.modifier_flags_of(d.node) & ast.mf_const) != 0 {
@@ -2315,7 +2318,7 @@ fn (mut c Checker) get_declared_type_of_enum_member(sym_id GlobalSymbolId) mem.T
 			}
 		}
 	}
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(sym_id)
 	if decls.len == 0 {
 		return c.store.number_type
 	}
@@ -2837,7 +2840,7 @@ fn is_default_lib_source_file(sf &ast.SourceFileData) bool {
 @[noinline]
 fn (mut c Checker) get_function_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId {
 	sym := c.env.get_symbol_compact(sym_id)
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(sym_id)
 	mut sigs := []mem.SignatureId{}
 	mut tracked_unannotated := false
 	mut has_non_lib := false
@@ -2971,7 +2974,7 @@ fn (mut c Checker) collect_module_export_props(sym_id GlobalSymbolId, mut props 
 			c.upsert_property_info(mut props, new_property_info(atom, ty))
 		}
 	}
-	for d in c.env.decl_arena.get_span(sym.decl_start, sym.decl_len) {
+	for d in c.env.symbol_decls(sym_id) {
 		sf := c.env.source_file(d.file_id)
 		if isnil(sf) {
 			continue
@@ -3864,8 +3867,7 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 
 @[noinline]
 fn (mut c Checker) fill_merged_decl_tp_defaults(resolved_sym GlobalSymbolId, tp_list []mem.TypeId) {
-	sym := c.env.get_symbol_compact(resolved_sym)
-	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	sym_decls := c.env.symbol_decls(resolved_sym)
 	for dm in sym_decls {
 		dsf := c.env.source_file(dm.file_id)
 		if !isnil(dsf)
@@ -3986,8 +3988,7 @@ fn (c &Checker) is_nested_structural_type_ref(node mem.NodeId) bool {
 
 @[noinline]
 fn (mut c Checker) instantiate_generic_type_alias(resolved_sym GlobalSymbolId, targs []mem.TypeId) mem.TypeId {
-	sym := c.env.get_symbol_compact(resolved_sym)
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(resolved_sym)
 	mut d0 := SymbolDecl{}
 	mut has_d0 := false
 	for dm in decls {
@@ -4311,7 +4312,7 @@ fn (mut c Checker) expand_deferred_alias_type_ref(ty mem.TypeId) mem.TypeId {
 	if sym.decl_len == 0 {
 		return ty
 	}
-	d0 := c.find_type_alias_declaration_compact(sym) or { return ty }
+	d0 := c.find_type_alias_declaration_compact(asym) or { return ty }
 	tp_list := c.get_type_alias_type_parameters(asym, d0.file_id, d0.node)
 	body := c.get_declared_type_of_symbol(asym)
 	if body == mem.nil_type_id || body == c.store.resolving_type {
@@ -4405,8 +4406,7 @@ fn (mut c Checker) expand_mapped_alias_type_ref(ty mem.TypeId) mem.TypeId {
 		|| c.alias_expand_depth >= max_instantiation_depth {
 		return ty
 	}
-	sym := c.env.get_symbol_compact(td.symbol)
-	d0 := c.find_type_alias_declaration_compact(sym) or { return ty }
+	d0 := c.find_type_alias_declaration_compact(td.symbol) or { return ty }
 	prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
 	t_node := c.sf.tree.type_of(d0.node)
 	is_mapped := t_node != mem.nil_node_id && c.sf.kind(t_node) == .mapped_type
@@ -4442,8 +4442,7 @@ fn (mut c Checker) is_deferred_cond_or_indexed_alias(target_ty mem.TypeId) bool 
 	if c.resolving_declared_symbols.contains(u64(td.symbol)) {
 		return false
 	}
-	sym := c.env.get_symbol_compact(td.symbol)
-	if d0 := c.find_type_alias_declaration_compact(sym) {
+	if d0 := c.find_type_alias_declaration_compact(td.symbol) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
 		t_node := c.sf.tree.type_of(d0.node)
 		res := t_node != mem.nil_node_id
@@ -7908,8 +7907,7 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 				return false
 			}
 		}
-		sym := c.env.get_symbol_compact(d.symbol)
-		decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+		decls := c.env.symbol_decls(d.symbol)
 		if decls.len > 0 {
 			d0 := decls[0]
 			sf := c.env.source_file(d0.file_id)
@@ -11201,7 +11199,10 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 	if body != c.store.resolving_type && body != mem.nil_type_id {
 		bd_kind := c.store.kind(body)
 		is_structural_alias := bd_kind != .type_reference && bd_kind != .conditional
-		in_mutual_or_heavy := c.active_alias_frames.len > alias_cnt || c.current_inst_count >= 2048
+		in_mutual_or_heavy := c.active_alias_frames.len > alias_cnt
+			|| c.current_inst_count >= 2048
+			|| (c.local_inst_count - c.top_inst_start) >= 2048
+			|| (c.instantiation_depth >= 30 && c.instantiation_depth >= alias_cnt * 3)
 		if !force_eval_alias && (is_structural_alias || in_mutual_or_heavy)
 			&& (alias_cnt >= 5
 				|| (c.instantiation_depth >= 28 && alias_cnt >= 3)
@@ -11227,7 +11228,7 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 
 @[direct_array_access; noinline]
 fn (mut c Checker) instantiate_type_reference_alias(asym GlobalSymbolId, sym &CompactGlobalSymbol, inst_args []mem.TypeId) mem.TypeId {
-	sym_decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	sym_decls := c.env.symbol_decls(asym)
 	mut d0 := sym_decls[0]
 	if sym.decl_len > 1 {
 		for dm in sym_decls {
@@ -15856,7 +15857,7 @@ fn (mut c Checker) type_has_free_vars_worker(ty mem.TypeId, bound_tps []mem.Type
 		if d.type0 != mem.nil_type_id {
 			t0d := c.store.get(d.type0)
 			if t0d.symbol != nil_global_symbol_id {
-				sym := unsafe { &c.env.symbols[t0d.symbol] }
+				sym := c.env.get_symbol_compact(t0d.symbol)
 				if !sym.is_builtin {
 					psym := sym.parent
 					if psym != nil_global_symbol_id && psym != t0d.symbol
@@ -16142,7 +16143,7 @@ fn (mut c Checker) type_has_free_vars_with_mapper(ty mem.TypeId, m1 MapperId, m2
 		if d.type0 != mem.nil_type_id {
 			t0d := c.store.get(d.type0)
 			if t0d.symbol != nil_global_symbol_id {
-				sym := unsafe { &c.env.symbols[t0d.symbol] }
+				sym := c.env.get_symbol_compact(t0d.symbol)
 				if !sym.is_builtin {
 					psym := sym.parent
 					if psym != nil_global_symbol_id && psym != t0d.symbol
