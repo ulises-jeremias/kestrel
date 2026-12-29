@@ -2233,21 +2233,43 @@ fn (mut c Checker) check_object_literal_ex(node mem.NodeId, contextual mem.TypeI
 			return c.check_object_literal_small8(prop_nodes, eff_contextual, preserve_literals)
 		}
 	}
-	return c.check_object_literal_complex(prop_nodes, contextual, eff_contextual, preserve_literals)
+	return c.check_object_literal_complex(node, prop_nodes, contextual, eff_contextual,
+		preserve_literals)
+}
+
+enum ObjLitSegmentKind as u8 {
+	props_group
+	union_spread
+}
+
+struct ObjLitSegment {
+	kind      ObjLitSegmentKind
+	start     int
+	len       int
+	has_empty bool
+}
+
+struct ObjLitPropUndo {
+	idx     int
+	prev    PropertyInfo
+	was_new bool
 }
 
 @[noinline]
 struct ObjLitComplexState {
 mut:
-	props           []PropertyInfo
-	prop_idx        mem.FlatMapU32
-	prop_idx_active bool
-	has_spread      bool
-	has_any_spread  bool
-	has_variants    bool
-	variants        [][]PropertyInfo
-	spread_indexes  []IndexInfo
-	generic_spreads []mem.TypeId
+	props             []PropertyInfo
+	prop_idx          mem.FlatMapU32
+	prop_idx_active   bool
+	has_spread        bool
+	has_any_spread    bool
+	has_error_spread  bool
+	segments          []ObjLitSegment
+	seg_props         []PropertyInfo
+	seg_union_members []mem.TypeId
+	variant_product   i64 = 1
+	spread_indexes    []IndexInfo
+	generic_spreads   []mem.TypeId
 }
 
 @[noinline]
@@ -2385,14 +2407,8 @@ fn (mut c Checker) check_obj_lit_method_slow(mut st ObjLitComplexState, p mem.No
 		mty := c.create_function_type_from_sig(sig)
 		mpi := make_simple_prop(natom, nil_global_symbol_id, mty, prop_flag_method,
 			c.sf.file_id, p)
-		if st.variants.len > 0 {
-			for mut vprops in st.variants {
-				c.upsert_property_info_obj(mut vprops, mpi)
-			}
-		} else {
-			st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
-				mut st.prop_idx, st.prop_idx_active, mpi)
-		}
+		st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props, mut st.prop_idx,
+			st.prop_idx_active, mpi)
 	}
 }
 
@@ -2413,8 +2429,148 @@ fn (mut c Checker) check_obj_lit_accessor_slow(mut st ObjLitComplexState, p mem.
 	}
 }
 
+@[inline]
+fn (mut c Checker) merge_spread_prop_value(prev PropertyInfo, sp_prop PropertyInfo) PropertyInfo {
+	if !sp_prop.is_optional() {
+		return sp_prop
+	}
+	non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
+	prev_no_undef := c.remove_undefined_from_type(prev.prop_type)
+	merged_ty := if non_undef == mem.nil_type_id || (c.store.flags(non_undef) & tf_never) != 0
+		|| non_undef == prev.prop_type || non_undef == prev_no_undef {
+		prev.prop_type
+	} else {
+		c.get_union_type_2(prev.prop_type, non_undef)
+	}
+	mut merged := c.store.with_prop_types(sp_prop, merged_ty, merged_ty)
+	merged.set_optional(prev.is_optional())
+	return merged
+}
+
+fn (mut c Checker) merge_spread_prop_obj(mut props []PropertyInfo, p PropertyInfo) {
+	for i in 0 .. props.len {
+		if props[i].name_atom == p.name_atom {
+			props[i] = c.merge_spread_prop_value(props[i], p)
+			return
+		}
+	}
+	props << p
+}
+
+fn (mut c Checker) merge_spread_prop_indexed(mut props []PropertyInfo, mut prop_idx mem.FlatMapU32, prop_idx_active_in bool, p PropertyInfo) bool {
+	if !prop_idx_active_in && props.len < 16 {
+		c.merge_spread_prop_obj(mut props, p)
+		return false
+	}
+	mut prop_idx_active := prop_idx_active_in
+	if !prop_idx_active {
+		prop_idx = mem.new_flat_map_u32(64)
+		prop_idx_active = true
+		for i, ep in props {
+			if ep.name_atom != mem.empty_atom_id && !prop_idx.contains(u32(ep.name_atom)) {
+				prop_idx.set(u32(ep.name_atom), u32(i))
+			}
+		}
+	}
+	if p.name_atom != mem.empty_atom_id {
+		if existing_i := prop_idx.get(u32(p.name_atom)) {
+			ei := int(existing_i)
+			props[ei] = c.merge_spread_prop_value(props[ei], p)
+			return prop_idx_active
+		}
+		prop_idx.set(u32(p.name_atom), u32(props.len))
+	}
+	props << p
+	return prop_idx_active
+}
+
+fn (mut st ObjLitComplexState) flush_props_segment() {
+	if st.props.len == 0 {
+		return
+	}
+	start := st.seg_props.len
+	for p in st.props {
+		st.seg_props << p
+	}
+	st.segments << ObjLitSegment{
+		kind:  .props_group
+		start: start
+		len:   st.props.len
+	}
+	unsafe {
+		st.props.len = 0
+	}
+	if st.prop_idx_active {
+		st.prop_idx.clear()
+	}
+}
+
+fn (mut c Checker) is_spread_empty_object_or_falsy(m mem.TypeId) bool {
+	mf := c.store.flags(m)
+	if (mf & (tf_null | tf_undefined | tf_void | tf_boolean_like | tf_number_like | tf_big_int_like | tf_string_like | tf_enum_like | tf_non_primitive | tf_index)) != 0 {
+		return true
+	}
+	if (mf & (tf_object | tf_intersection)) == 0 {
+		return false
+	}
+	if (mf & tf_intersection) != 0 {
+		md := c.store.get(m)
+		for im_i in 0 .. md.scalar1 {
+			im := c.store.type_list_at(md.scalar0 + im_i)
+			im_d := c.store.get(im)
+			if (im_d.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
+				|| im_d.kind == .mapped
+				|| (im_d.kind == .type_reference && im_d.type0 != mem.nil_type_id
+					&& (c.store.get(im_d.type0).object_flags & of_alias_target) != 0) {
+				return false
+			}
+		}
+	}
+	rm := c.resolve_structured_type_members(m)
+	return rm.props_len == 0 && rm.call_sigs_len == 0 && rm.ctor_sigs_len == 0
+		&& rm.indices_len == 0
+}
+
+fn (mut c Checker) merge_single_obj_spread(mut st ObjLitComplexState, sp_ty mem.TypeId, make_optional bool, prop_nodes_len int) {
+	if (c.store.flags(sp_ty) & tf_intersection) != 0 {
+		sp_id := c.store.get(sp_ty)
+		for im_i in 0 .. sp_id.scalar1 {
+			im := c.store.type_list_at(sp_id.scalar0 + im_i)
+			im_d := c.store.get(im)
+			if (im_d.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
+				|| im_d.kind == .mapped
+				|| (im_d.kind == .type_reference && im_d.type0 != mem.nil_type_id
+					&& (c.store.get(im_d.type0).object_flags & of_alias_target) != 0) {
+				st.generic_spreads << im
+			}
+		}
+	}
+	rm := c.resolve_structured_type_members(sp_ty)
+	for si in 0 .. rm.indices_len {
+		st.spread_indexes << c.store.index_at(rm.indices_start + si)
+	}
+	if st.props.len == 0 && rm.props_len > 0 && !make_optional {
+		st.props.ensure_cap(int(rm.props_len) + prop_nodes_len)
+		for spi in 0 .. rm.props_len {
+			st.props << *c.store.props.get(rm.props_start + spi)
+		}
+		return
+	}
+	if rm.props_len > 0 {
+		st.props.ensure_cap(st.props.len + int(rm.props_len))
+	}
+	for spi in 0 .. rm.props_len {
+		mut sp_prop := *c.store.props.get(rm.props_start + spi)
+		if make_optional {
+			sp_prop.set_optional(true)
+		}
+		st.prop_idx_active = c.merge_spread_prop_indexed(mut st.props, mut st.prop_idx,
+			st.prop_idx_active, sp_prop)
+	}
+}
+
 @[noinline]
-fn (mut c Checker) check_obj_lit_spread_slow(mut st ObjLitComplexState, p mem.NodeId, contextual mem.TypeId, prop_nodes_len int) {
+fn (mut c Checker) check_obj_lit_spread_slow(mut st ObjLitComplexState, obj_node mem.NodeId, p mem.NodeId, contextual mem.TypeId, prop_nodes_len int) {
 	st.has_spread = true
 	sp_expr := c.sf.tree.expression_of(p)
 	sp_sk := c.sf.kind(binder.skip_parentheses(c.sf, sp_expr))
@@ -2423,6 +2579,9 @@ fn (mut c Checker) check_obj_lit_spread_slow(mut st ObjLitComplexState, p mem.No
 		c.check_expression_with_contextual_type(sp_expr, contextual)
 	} else {
 		c.check_expression(sp_expr)
+	}
+	if st.has_error_spread || st.has_any_spread {
+		return
 	}
 	sp_ty := c.unwrap_noinfer_type(raw_sp_ty)
 	spf := c.store.flags(sp_ty)
@@ -2436,7 +2595,11 @@ fn (mut c Checker) check_obj_lit_spread_slow(mut st ObjLitComplexState, p mem.No
 		return
 	}
 	if (spf & tf_any) != 0 {
-		st.has_any_spread = true
+		if sp_ty == c.store.error_type {
+			st.has_error_spread = true
+		} else {
+			st.has_any_spread = true
+		}
 		return
 	}
 	if (spf & tf_union) != 0 {
@@ -2446,215 +2609,56 @@ fn (mut c Checker) check_obj_lit_spread_slow(mut st ObjLitComplexState, p mem.No
 		for m in members {
 			mf := c.store.flags(m)
 			if (mf & tf_any) != 0 {
-				st.has_any_spread = true
+				if m == c.store.error_type {
+					st.has_error_spread = true
+				} else {
+					st.has_any_spread = true
+				}
 				break
 			}
-			if (mf & (tf_object | tf_intersection)) != 0 {
-				obj_members << m
-			} else if (mf & (tf_null | tf_undefined | tf_void | tf_boolean_literal | tf_boolean | tf_string_literal | tf_number_literal | tf_big_int_literal)) != 0 {
+			if (mf & tf_never) != 0 {
+				continue
+			}
+			if c.is_spread_empty_object_or_falsy(m) {
 				has_empty_or_falsy = true
+			} else if (mf & (tf_object | tf_intersection)) != 0 {
+				obj_members << m
+			} else if (mf & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
+				con := c.get_base_constraint_of_type(m)
+				if con != mem.nil_type_id {
+					if (c.store.flags(con) & tf_any) != 0 {
+						st.has_any_spread = true
+						break
+					} else if (c.store.flags(con) & (tf_object | tf_intersection)) != 0 {
+						obj_members << m
+					}
+				}
 			}
 		}
-		if !st.has_any_spread && obj_members.len > 0 {
-			extra_empty := if has_empty_or_falsy { 1 } else { 0 }
-			base_cnt := if st.variants.len > 0 { st.variants.len } else { 1 }
-			can_expand := obj_members.len <= 8
-				&& base_cnt * (obj_members.len + extra_empty) <= 16
-			mut all_small := can_expand
-			if all_small {
-				for om in obj_members {
-					rm := c.resolve_structured_type_members(om)
-					if rm.props_len > 48 {
-						all_small = false
-						break
-					}
-				}
-			}
-			if all_small {
-				if st.variants.len == 0 {
-					if !st.has_variants {
-						st.variants = [][]PropertyInfo{cap: obj_members.len + extra_empty}
-						st.has_variants = true
-					}
-					if has_empty_or_falsy {
-						st.variants << st.props.clone()
-					}
-					for om in obj_members {
-						mut vp := st.props.clone()
-						rm := c.resolve_structured_type_members(om)
-						for spi in 0 .. rm.props_len {
-							mut sp_prop := *c.store.props.get(rm.props_start + spi)
-							if sp_prop.is_optional() {
-								for pi_k in 0 .. vp.len {
-									if vp[pi_k].name_atom == sp_prop.name_atom
-										&& !vp[pi_k].is_optional() {
-										non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
-										merged_ty := if non_undef != mem.nil_type_id
-											&& (c.store.flags(non_undef) & tf_never) == 0 {
-											c.get_union_type_2(vp[pi_k].prop_type, non_undef)
-										} else {
-											vp[pi_k].prop_type
-										}
-										sp_prop = c.store.with_prop_types(sp_prop, merged_ty,
-											merged_ty)
-										sp_prop.set_optional(false)
-										break
-									}
-								}
-							}
-							c.upsert_property_info_obj(mut vp, sp_prop)
-						}
-						for si in 0 .. rm.indices_len {
-							st.spread_indexes << c.store.index_at(rm.indices_start + si)
-						}
-						st.variants << vp
-					}
+		if !st.has_any_spread && !st.has_error_spread {
+			if obj_members.len == 1 {
+				c.merge_single_obj_spread(mut st, obj_members[0], has_empty_or_falsy,
+					prop_nodes_len)
+			} else if obj_members.len >= 2 {
+				n_mem := members.len
+				if n_mem >= max_union_size
+					|| st.variant_product >= i64((max_union_size + n_mem - 1) / n_mem) {
+					c.error_at_node(obj_node, 2590)
+					st.has_error_spread = true
 				} else {
-					mut next_variants := [][]PropertyInfo{cap: st.variants.len * (obj_members.len + extra_empty)}
-					if has_empty_or_falsy {
-						for vp_orig in st.variants {
-							next_variants << vp_orig.clone()
-						}
-					}
+					st.flush_props_segment()
+					u_start := st.seg_union_members.len
 					for om in obj_members {
-						rm := c.resolve_structured_type_members(om)
-						for vp_orig in st.variants {
-							mut vp := vp_orig.clone()
-							for spi in 0 .. rm.props_len {
-								mut sp_prop := *c.store.props.get(rm.props_start + spi)
-								if sp_prop.is_optional() {
-									for pi_k in 0 .. vp.len {
-										if vp[pi_k].name_atom == sp_prop.name_atom
-											&& !vp[pi_k].is_optional() {
-											non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
-											merged_ty := if non_undef != mem.nil_type_id
-												&& (c.store.flags(non_undef) & tf_never) == 0 {
-												c.get_union_type_2(vp[pi_k].prop_type, non_undef)
-											} else {
-												vp[pi_k].prop_type
-											}
-											sp_prop = c.store.with_prop_types(sp_prop,
-												merged_ty, merged_ty)
-											sp_prop.set_optional(false)
-											break
-										}
-									}
-								}
-								c.upsert_property_info_obj(mut vp, sp_prop)
-							}
-							next_variants << vp
-						}
-						for si in 0 .. rm.indices_len {
-							st.spread_indexes << c.store.index_at(rm.indices_start + si)
-						}
+						st.seg_union_members << om
 					}
-					for mut ov in st.variants {
-						unsafe {
-							ov.free()
-						}
+					st.segments << ObjLitSegment{
+						kind:      .union_spread
+						start:     u_start
+						len:       obj_members.len
+						has_empty: has_empty_or_falsy
 					}
-					unsafe {
-						if st.has_variants {
-							st.variants.free()
-						}
-						st.variants = next_variants
-					}
-					st.has_variants = true
-				}
-			} else {
-				// Union too large for Cartesian variants: fold all member properties conservatively
-				mut merged_map := mem.new_flat_map_u32(16)
-				mut merged_props := []PropertyInfo{}
-				mut merged_counts := []int{}
-				for om in obj_members {
-					rm := c.resolve_structured_type_members(om)
-					for spi in 0 .. rm.props_len {
-						mut sp_prop := *c.store.props.get(rm.props_start + spi)
-						if idx1 := merged_map.get(u32(sp_prop.name_atom)) {
-							mi := int(idx1 - 1)
-							merged_counts[mi]++
-							if sp_prop.prop_type != merged_props[mi].prop_type {
-								ut := c.get_union_type_2(merged_props[mi].prop_type,
-									sp_prop.prop_type)
-								merged_props[mi] = c.store.with_prop_types(merged_props[mi],
-									ut, ut)
-							}
-							if sp_prop.is_optional() {
-								merged_props[mi].set_optional(true)
-							}
-						} else {
-							merged_props << sp_prop
-							merged_counts << 1
-							merged_map.set(u32(sp_prop.name_atom), u32(merged_props.len))
-						}
-					}
-					for si in 0 .. rm.indices_len {
-						st.spread_indexes << c.store.index_at(rm.indices_start + si)
-					}
-				}
-				merged_map.free()
-				for mi in 0 .. merged_props.len {
-					mut mp := merged_props[mi]
-					if has_empty_or_falsy || merged_counts[mi] < obj_members.len {
-						mp.set_optional(true)
-					}
-					if st.variants.len > 0 {
-						for mut vp in st.variants {
-							mut eff_mp := mp
-							if eff_mp.is_optional() {
-								for pi_k in 0 .. vp.len {
-									if vp[pi_k].name_atom == eff_mp.name_atom
-										&& !vp[pi_k].is_optional() {
-										non_undef := c.remove_undefined_from_type(eff_mp.prop_type)
-										merged_ty := if non_undef != mem.nil_type_id
-											&& (c.store.flags(non_undef) & tf_never) == 0 {
-											c.get_union_type_2(vp[pi_k].prop_type, non_undef)
-										} else {
-											vp[pi_k].prop_type
-										}
-										eff_mp = c.store.with_prop_types(eff_mp, merged_ty,
-											merged_ty)
-										eff_mp.set_optional(false)
-										break
-									}
-								}
-							}
-							c.upsert_property_info_obj(mut vp, eff_mp)
-						}
-					} else {
-						if mp.is_optional() {
-							mut prev_i := -1
-							if st.prop_idx_active {
-								if ei := st.prop_idx.get(u32(mp.name_atom)) {
-									prev_i = int(ei)
-								}
-							} else {
-								for pi_k in 0 .. st.props.len {
-									if st.props[pi_k].name_atom == mp.name_atom {
-										prev_i = pi_k
-										break
-									}
-								}
-							}
-							if prev_i >= 0 && !st.props[prev_i].is_optional() {
-								non_undef := c.remove_undefined_from_type(mp.prop_type)
-								merged_ty := if non_undef != mem.nil_type_id
-									&& (c.store.flags(non_undef) & tf_never) == 0 {
-									c.get_union_type_2(st.props[prev_i].prop_type, non_undef)
-								} else {
-									st.props[prev_i].prop_type
-								}
-								mp = c.store.with_prop_types(mp, merged_ty, merged_ty)
-								mp.set_optional(false)
-							}
-						}
-						st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
-							mut st.prop_idx, st.prop_idx_active, mp)
-					}
-				}
-				unsafe {
-					merged_props.free()
-					merged_counts.free()
+					branch_cnt := obj_members.len + if has_empty_or_falsy { 1 } else { 0 }
+					st.variant_product *= i64(branch_cnt)
 				}
 			}
 		}
@@ -2664,237 +2668,195 @@ fn (mut c Checker) check_obj_lit_spread_slow(mut st ObjLitComplexState, p mem.No
 		return
 	}
 	if (spf & (tf_object | tf_intersection)) != 0 {
-		if (spf & tf_intersection) != 0 {
-			sp_id := c.store.get(sp_ty)
-			for im_i in 0 .. sp_id.scalar1 {
-				im := c.store.type_list_at(sp_id.scalar0 + im_i)
-				im_d := c.store.get(im)
-				if (im_d.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
-					|| im_d.kind == .mapped
-					|| (im_d.kind == .type_reference && im_d.type0 != mem.nil_type_id
-						&& (c.store.get(im_d.type0).object_flags & of_alias_target) != 0) {
-					st.generic_spreads << im
-				}
+		c.merge_single_obj_spread(mut st, sp_ty, false, prop_nodes_len)
+	}
+}
+
+fn (mut c Checker) apply_spread_prop_with_undo(mut cur_props []PropertyInfo, mut cur_idx mem.FlatMapU32, cur_idx_active_in bool, mut undo []ObjLitPropUndo, p PropertyInfo) bool {
+	if p.name_atom == mem.empty_atom_id {
+		return cur_idx_active_in
+	}
+	mut cur_idx_active := cur_idx_active_in
+	if !cur_idx_active && cur_props.len >= 16 {
+		cur_idx = mem.new_flat_map_u32(64)
+		cur_idx_active = true
+		for i, ep in cur_props {
+			if ep.name_atom != mem.empty_atom_id && !cur_idx.contains(u32(ep.name_atom)) {
+				cur_idx.set(u32(ep.name_atom), u32(i))
 			}
 		}
-		rm := c.resolve_structured_type_members(sp_ty)
-		for si in 0 .. rm.indices_len {
-			st.spread_indexes << c.store.index_at(rm.indices_start + si)
+	}
+	mut found_i := -1
+	if cur_idx_active {
+		if ei := cur_idx.get(u32(p.name_atom)) {
+			found_i = int(ei)
 		}
-		if st.variants.len > 0 {
-			for mut vp in st.variants {
-				for spi in 0 .. rm.props_len {
-					mut sp_prop := *c.store.props.get(rm.props_start + spi)
-					if sp_prop.is_optional() {
-						for pi_k in 0 .. vp.len {
-							if vp[pi_k].name_atom == sp_prop.name_atom && !vp[pi_k].is_optional() {
-								non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
-								merged_ty := if non_undef != mem.nil_type_id
-									&& (c.store.flags(non_undef) & tf_never) == 0 {
-									c.get_union_type_2(vp[pi_k].prop_type, non_undef)
-								} else {
-									vp[pi_k].prop_type
-								}
-								sp_prop = c.store.with_prop_types(sp_prop, merged_ty,
-									merged_ty)
-								sp_prop.set_optional(false)
-								break
-							}
-						}
-					}
-					c.upsert_property_info_obj(mut vp, sp_prop)
-				}
+	} else {
+		for i in 0 .. cur_props.len {
+			if cur_props[i].name_atom == p.name_atom {
+				found_i = i
+				break
 			}
-		} else if st.props.len == 0 && rm.props_len > 0 {
-			st.props.ensure_cap(int(rm.props_len) + prop_nodes_len)
-			for spi in 0 .. rm.props_len {
-				st.props << *c.store.props.get(rm.props_start + spi)
+		}
+	}
+	if found_i >= 0 {
+		prev := cur_props[found_i]
+		undo << ObjLitPropUndo{
+			idx:     found_i
+			prev:    prev
+			was_new: false
+		}
+		cur_props[found_i] = c.merge_spread_prop_value(prev, p)
+		return cur_idx_active
+	}
+	new_idx := cur_props.len
+	undo << ObjLitPropUndo{
+		idx:     new_idx
+		was_new: true
+	}
+	cur_props << p
+	if cur_idx_active {
+		cur_idx.set(u32(p.name_atom), u32(new_idx))
+	}
+	return cur_idx_active
+}
+
+fn rollback_spread_props(mut cur_props []PropertyInfo, mut cur_idx mem.FlatMapU32, cur_idx_active bool, mut undo []ObjLitPropUndo, mark int) {
+	for i := undo.len - 1; i >= mark; i-- {
+		u := undo[i]
+		if u.was_new {
+			popped := cur_props[cur_props.len - 1]
+			unsafe {
+				cur_props.len--
+			}
+			if cur_idx_active && popped.name_atom != mem.empty_atom_id {
+				cur_idx.delete(u32(popped.name_atom))
 			}
 		} else {
-			if rm.props_len > 0 {
-				st.props.ensure_cap(st.props.len + int(rm.props_len))
-			}
-			for spi in 0 .. rm.props_len {
-				mut sp_prop := *c.store.props.get(rm.props_start + spi)
-				if sp_prop.is_optional() {
-					mut prev_i := -1
-					if st.prop_idx_active {
-						if ei := st.prop_idx.get(u32(sp_prop.name_atom)) {
-							prev_i = int(ei)
-						}
-					} else {
-						for pi_k in 0 .. st.props.len {
-							if st.props[pi_k].name_atom == sp_prop.name_atom {
-								prev_i = pi_k
-								break
-							}
-						}
-					}
-					if prev_i >= 0 && !st.props[prev_i].is_optional() {
-						non_undef := c.remove_undefined_from_type(sp_prop.prop_type)
-						merged_ty := if non_undef != mem.nil_type_id
-							&& (c.store.flags(non_undef) & tf_never) == 0 {
-							c.get_union_type_2(st.props[prev_i].prop_type, non_undef)
-						} else {
-							st.props[prev_i].prop_type
-						}
-						sp_prop = c.store.with_prop_types(sp_prop, merged_ty, merged_ty)
-						sp_prop.set_optional(false)
-					}
-				}
-				st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
-					mut st.prop_idx, st.prop_idx_active, sp_prop)
-			}
+			cur_props[u.idx] = u.prev
 		}
+	}
+	unsafe {
+		undo.len = mark
+	}
+}
+
+fn (mut c Checker) expand_obj_lit_segments_dfs(seg_idx int, segments []ObjLitSegment, seg_props []PropertyInfo, branch_rms []&ResolvedMembers, mut cur_props []PropertyInfo, mut cur_idx mem.FlatMapU32, cur_idx_active_in bool, mut undo []ObjLitPropUndo, mut cur_indices []IndexInfo, mut vtypes []mem.TypeId, obj_flags ObjectFlags) bool {
+	mut cur_idx_active := cur_idx_active_in
+	if seg_idx >= segments.len {
+		vtypes << c.create_anonymous_object_type(cur_props, empty_view[mem.SignatureId](),
+			empty_view[mem.SignatureId](), cur_indices, obj_flags)
+		return cur_idx_active
+	}
+	seg := segments[seg_idx]
+	if seg.kind == .props_group {
+		mark := undo.len
+		for pi in seg.start .. seg.start + seg.len {
+			cur_idx_active = c.apply_spread_prop_with_undo(mut cur_props, mut cur_idx,
+				cur_idx_active, mut undo, seg_props[pi])
+		}
+		cur_idx_active = c.expand_obj_lit_segments_dfs(seg_idx + 1, segments, seg_props,
+			branch_rms, mut cur_props, mut cur_idx, cur_idx_active, mut undo, mut cur_indices,
+			mut vtypes, obj_flags)
+		rollback_spread_props(mut cur_props, mut cur_idx, cur_idx_active, mut undo, mark)
+		return cur_idx_active
+	}
+	if seg.has_empty {
+		cur_idx_active = c.expand_obj_lit_segments_dfs(seg_idx + 1, segments, seg_props,
+			branch_rms, mut cur_props, mut cur_idx, cur_idx_active, mut undo, mut cur_indices,
+			mut vtypes, obj_flags)
+	}
+	for bi in 0 .. seg.len {
+		rm := branch_rms[seg.start + bi]
+		mark := undo.len
+		idx_mark := cur_indices.len
+		for spi in 0 .. rm.props_len {
+			sp_prop := *c.store.props.get(rm.props_start + spi)
+			cur_idx_active = c.apply_spread_prop_with_undo(mut cur_props, mut cur_idx,
+				cur_idx_active, mut undo, sp_prop)
+		}
+		for si in 0 .. rm.indices_len {
+			cur_indices << c.store.index_at(rm.indices_start + si)
+		}
+		cur_idx_active = c.expand_obj_lit_segments_dfs(seg_idx + 1, segments, seg_props,
+			branch_rms, mut cur_props, mut cur_idx, cur_idx_active, mut undo, mut cur_indices,
+			mut vtypes, obj_flags)
+		unsafe {
+			cur_indices.len = idx_mark
+		}
+		rollback_spread_props(mut cur_props, mut cur_idx, cur_idx_active, mut undo, mark)
+	}
+	return cur_idx_active
+}
+
+@[noinline]
+fn (mut c Checker) free_obj_lit_complex_state(mut st ObjLitComplexState) {
+	if st.prop_idx_active {
+		st.prop_idx.free()
+	}
+	unsafe {
+		st.props.free()
+		st.segments.free()
+		st.seg_props.free()
+		st.seg_union_members.free()
+		st.spread_indexes.free()
+		st.generic_spreads.free()
 	}
 }
 
 @[noinline]
-fn (mut c Checker) finalize_obj_lit_variants_slow(mut st ObjLitComplexState, obj_flags ObjectFlags) mem.TypeId {
-	if st.variants.len > 1 {
-		mut all_atom_map := mem.new_flat_map_u32(16)
-		mut all_atoms := []mem.AtomId{cap: 16}
-		mut atom_counts := []int{cap: 16}
-		for vp in st.variants {
-			for vpi in vp {
-				if idx1 := all_atom_map.get(u32(vpi.name_atom)) {
-					atom_counts[int(idx1 - 1)]++
-				} else {
-					all_atoms << vpi.name_atom
-					atom_counts << 1
-					all_atom_map.set(u32(vpi.name_atom), u32(all_atoms.len))
-				}
-			}
-		}
-		mut has_empty_variant := false
-		for vp in st.variants {
-			if vp.len <= st.props.len {
-				has_empty_variant = true
-				break
-			}
-		}
-		if has_empty_variant || c.exact_optional_property_types() {
-			mut merged_props := []PropertyInfo{cap: all_atoms.len}
-			for ai, atom in all_atoms {
-				mut found_first := false
-				mut first_pi := PropertyInfo{}
-				mut pt_parts := []mem.TypeId{cap: 4}
-				mut any_ro := false
-				mut any_opt := atom_counts[ai] < st.variants.len
-				for vp in st.variants {
-					for vpi in vp {
-						if vpi.name_atom == atom {
-							if !found_first {
-								first_pi = vpi
-								found_first = true
-							}
-							if !arr_contains_type_id(pt_parts, vpi.prop_type) {
-								pt_parts << vpi.prop_type
-							}
-							if vpi.is_readonly() {
-								any_ro = true
-							}
-							if vpi.is_optional() {
-								any_opt = true
-							}
-							break
-						}
-					}
-				}
-				if found_first {
-					merged_ty := if pt_parts.len == 1 {
-						pt_parts[0]
-					} else {
-						c.get_union_type(pt_parts)
-					}
-					mut m_p := c.store.with_prop_types(first_pi, merged_ty, merged_ty)
-					m_p.set_optional(any_opt)
-					m_p.set_readonly(any_ro)
-					merged_props << m_p
-				}
-				unsafe {
-					pt_parts.free()
-				}
-			}
-			res_merged := c.create_anonymous_object_type(merged_props, empty_view[mem.SignatureId](),
-				empty_view[mem.SignatureId](), st.spread_indexes, obj_flags)
-			all_atom_map.free()
-			for mut vp in st.variants {
-				unsafe {
-					vp.free()
-				}
-			}
-			unsafe {
-				merged_props.free()
-				all_atoms.free()
-				atom_counts.free()
-				if st.has_variants {
-					st.variants.free()
-				}
-				st.props.free()
-				st.spread_indexes.free()
-				st.generic_spreads.free()
-			}
-			return res_merged
-		}
-		for mut vp in st.variants {
-			for atom in all_atoms {
-				mut found_a := false
-				for vpi in vp {
-					if vpi.name_atom == atom {
-						found_a = true
-						break
-					}
-				}
-				if !found_a {
-					mut opt_p := new_property_info(atom, c.store.undefined_type)
-					opt_p.set_optional(true)
-					vp << opt_p
-				}
-			}
-		}
-		all_atom_map.free()
-		unsafe {
-			all_atoms.free()
-			atom_counts.free()
-		}
+fn (mut c Checker) finalize_obj_lit_segments_slow(mut st ObjLitComplexState, obj_flags ObjectFlags) mem.TypeId {
+	st.flush_props_segment()
+	mut branch_rms := []&ResolvedMembers{cap: st.seg_union_members.len}
+	for om in st.seg_union_members {
+		branch_rms << c.resolve_structured_type_members(om)
 	}
-	mut vtypes := []mem.TypeId{cap: st.variants.len}
-	for mut vp in st.variants {
-		vtypes << c.create_anonymous_object_type(vp, empty_view[mem.SignatureId](),
-			empty_view[mem.SignatureId](), st.spread_indexes, obj_flags)
-		unsafe {
-			vp.free()
+	mut cur_props := []PropertyInfo{cap: 32}
+	mut cur_idx := mem.FlatMapU32{}
+	mut undo := []ObjLitPropUndo{cap: 64}
+	mut cur_indices := st.spread_indexes.clone()
+	mut vtypes := []mem.TypeId{cap: int(st.variant_product)}
+	mut start_seg := 0
+	mut cur_idx_active := false
+	if st.segments.len > 0 && st.segments[0].kind == .props_group {
+		s0 := st.segments[0]
+		for pi in s0.start .. s0.start + s0.len {
+			cur_idx_active = c.apply_spread_prop_with_undo(mut cur_props, mut cur_idx,
+				cur_idx_active, mut undo, st.seg_props[pi])
 		}
+		unsafe {
+			undo.len = 0
+		}
+		start_seg = 1
+	}
+	cur_idx_active = c.expand_obj_lit_segments_dfs(start_seg, st.segments, st.seg_props,
+		branch_rms, mut cur_props, mut cur_idx, cur_idx_active, mut undo, mut cur_indices,
+		mut vtypes, obj_flags)
+	if cur_idx_active {
+		cur_idx.free()
 	}
 	res_obj := c.get_union_type(vtypes)
 	unsafe {
 		vtypes.free()
-		if st.has_variants {
-			st.variants.free()
-		}
-		st.props.free()
-		st.spread_indexes.free()
+		cur_props.free()
+		undo.free()
+		cur_indices.free()
+		branch_rms.free()
 	}
 	if st.generic_spreads.len > 0 {
 		st.generic_spreads << res_obj
 		res_inter := c.get_intersection_type(st.generic_spreads)
-		unsafe {
-			st.generic_spreads.free()
-		}
+		c.free_obj_lit_complex_state(mut st)
 		return res_inter
 	}
-	unsafe {
-		st.generic_spreads.free()
-	}
+	c.free_obj_lit_complex_state(mut st)
 	return res_obj
 }
 
 @[noinline]
-fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, contextual mem.TypeId, eff_contextual mem.TypeId, preserve_literals bool) mem.TypeId {
+fn (mut c Checker) check_object_literal_complex(obj_node mem.NodeId, prop_nodes []mem.NodeId, contextual mem.TypeId, eff_contextual mem.TypeId, preserve_literals bool) mem.TypeId {
 	mut st := ObjLitComplexState{
-		props:    []PropertyInfo{cap: prop_nodes.len}
-		variants: empty_view[[]PropertyInfo]()
+		props: []PropertyInfo{cap: prop_nodes.len}
 	}
 	for p in prop_nodes {
 		pk := c.sf.kind(p)
@@ -2917,14 +2879,8 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 				if natom != mem.empty_atom_id {
 					pi := make_simple_prop(natom, nil_global_symbol_id, eff_ty, 0, c.sf.file_id,
 						p)
-					if st.variants.len > 0 {
-						for mut vprops in st.variants {
-							c.upsert_property_info_obj(mut vprops, pi)
-						}
-					} else {
-						st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
-							mut st.prop_idx, st.prop_idx_active, pi)
-					}
+					st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
+						mut st.prop_idx, st.prop_idx_active, pi)
 				}
 			}
 			.shorthand_property_assignment {
@@ -2952,14 +2908,8 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 				}
 				pi := make_simple_prop(natom, nil_global_symbol_id, eff_ty, 0, c.sf.file_id,
 					p)
-				if st.variants.len > 0 {
-					for mut vprops in st.variants {
-						c.upsert_property_info_obj(mut vprops, pi)
-					}
-				} else {
-					st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
-						mut st.prop_idx, st.prop_idx_active, pi)
-				}
+				st.prop_idx_active = c.upsert_property_info_obj_indexed(mut st.props,
+					mut st.prop_idx, st.prop_idx_active, pi)
 			}
 			.method_declaration {
 				c.check_obj_lit_method_slow(mut st, p, eff_contextual)
@@ -2968,28 +2918,17 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 				c.check_obj_lit_accessor_slow(mut st, p, pk)
 			}
 			.spread_assignment {
-				c.check_obj_lit_spread_slow(mut st, p, contextual, prop_nodes.len)
+				c.check_obj_lit_spread_slow(mut st, obj_node, p, contextual, prop_nodes.len)
 			}
 			else {}
 		}
 	}
-	if st.prop_idx_active {
-		st.prop_idx.free()
+	if st.has_error_spread {
+		c.free_obj_lit_complex_state(mut st)
+		return c.store.error_type
 	}
 	if st.has_any_spread {
-		for mut vp in st.variants {
-			unsafe {
-				vp.free()
-			}
-		}
-		unsafe {
-			if st.has_variants {
-				st.variants.free()
-			}
-			st.props.free()
-			st.spread_indexes.free()
-			st.generic_spreads.free()
-		}
+		c.free_obj_lit_complex_state(mut st)
 		return c.store.any_type
 	}
 	obj_flags := if st.has_spread {
@@ -2997,8 +2936,12 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 	} else {
 		of_object_literal | of_fresh_literal
 	}
-	if st.variants.len > 0 {
-		return c.finalize_obj_lit_variants_slow(mut st, obj_flags)
+	if st.segments.len > 0 {
+		if st.prop_idx_active {
+			st.prop_idx.free()
+			st.prop_idx_active = false
+		}
+		return c.finalize_obj_lit_segments_slow(mut st, obj_flags)
 	}
 	res_obj := if st.generic_spreads.len > 0 && st.props.len == 0 && st.spread_indexes.len == 0 {
 		if st.generic_spreads.len == 1 {
@@ -3016,14 +2959,7 @@ fn (mut c Checker) check_object_literal_complex(prop_nodes []mem.NodeId, context
 			obj_t
 		}
 	}
-	unsafe {
-		if st.has_variants {
-			st.variants.free()
-		}
-		st.props.free()
-		st.spread_indexes.free()
-		st.generic_spreads.free()
-	}
+	c.free_obj_lit_complex_state(mut st)
 	return res_obj
 }
 
