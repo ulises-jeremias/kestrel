@@ -17,31 +17,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (16-Thread, seconds)",
       caveat:
-        "Preliminary Snapshot at main @ 5f1900f (V 0.5.3 f6e6698, 6.09 MB stripped binary: Held-Out PGO + Clang ThinLTO, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 6/6 default CLI mode (0.60x-0.96x vs ts-rattle), 7/7 --noCheck (0.41x-0.53x), 11/11 vs bun check (up to 3.76x faster), 9/11 vs tsrs --fast (up to 2.05x faster), beats ts-rattle --fast sub-1s on sentry (0.9989s = 0.98x 16-thread / 1.0593s = 0.93x 10-core WIN), and ties vscode on 10-core (1.6952s = 1.00x) with 196 MB lower RSS.",
+        "Preliminary Snapshot at main @ 4d66774 (V 0.5.3 f6e6698, 6.15 MB stripped binary: Held-Out PGO + Clang ThinLTO, -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel wins 6/6 default CLI mode (0.61x-0.96x vs ts-rattle), 7/7 --noCheck (0.38x-0.53x), 11/11 vs bun check (up to 3.85x faster), 9/11 vs tsrs --fast (up to 2.03x faster), beats ts-rattle --fast in BOTH 10-core and 16-thread on sentry (0.90x / 0.94x = 0.9667s) and trpc-server (0.99x / 0.98x = 0.0645s), and hits 1.01x on vscode 10-core with 184 MB lower RSS.",
     },
     gc_mb: {
       unit: "MiB",
       title: "Compiler Memory Used (--extendedDiagnostics, 10-Core)",
       caveat:
-        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-core ABBA). Kestrel --fast beats live ts-rattle on sentry (1,344.0 vs 1,555.1 MiB = 0.86x) and vscode (2,053.4 vs 2,420.1 MiB = 0.85x), with 0 ASan+LSan+alignment-UBSan hits across 5 tested repos.",
+        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-core ABBA). Kestrel --fast beats live ts-rattle on sentry (1,330.3 vs 1,556.6 MiB = 0.85x) and vscode (2,056.7 vs 2,410.6 MiB = 0.85x), with 0 ASan+LSan+alignment-UBSan hits across 5 tested repos.",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (16-Thread, MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host. Kestrel holds #1 Peak RSS vs ts-rattle on sentry (1,441.5 MB 16-thread / 1,400.8 MB 10-core vs 1,628-1,648 MB) and vscode (2,276 MB 16-thread / 2,282 MB 10-core vs 2,479-2,487 MB), and beats tsrs Peak RSS on 10/11 repos.",
+        "Live OS Peak RSS measured alongside ts-rattle, tsrs --fast, and bun check on the same Linux x86-64 host. Kestrel holds #1 Peak RSS vs ts-rattle on sentry (1,441.3 MB 16-thread / 1,396.0 MB 10-core vs 1,628-1,651 MB) and vscode (2,314.5 MB 16-thread / 2,294.6 MB 10-core vs 2,479-2,482 MB), and beats tsrs Peak RSS on 10/11 repos.",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (10-Core, seconds)",
       caveat:
-        "Type-check phase duration from 10-core ABBA. Kestrel --fast beats live ts-rattle Check on sentry (0.651s vs 0.879s) and vscode (1.042s vs 1.199s), and wins Check across all 6 Default CLI Mode repos (sentry 0.60x, vscode 0.85x).",
+        "Type-check phase duration from 10-core ABBA. Kestrel --fast beats live ts-rattle Check on sentry (0.612s vs 0.861s), vscode (1.019s vs 1.199s), and ties trpc-server (0.034s vs 0.034s), while winning Check across all 6 Default CLI Mode repos (sentry 0.61x, vscode 0.85x).",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. typeorm runs 50/50 deterministic at 226 errors, t3-server runs 25/25 spike-free on noeffect, t3-mobile runs 25/25 at 656 errors, and t3-web (791ms) & t3-server (1.33s) continue closing the remaining gap.",
+        "Unique Type entries created during --fast checking. typeorm runs 50/50 deterministic at 226 errors, t3-server runs 25/25 spike-free on noeffect, t3-mobile runs 25/25 deterministic at 644 errors (0 TS2589), and t3-web (0.758s, beating both bun & tsrs) continues closing the remaining gap.",
     },
   };
 
@@ -660,7 +660,7 @@
 
     const cards = [
       { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ on V 0.5.3 f6e6698" },
-      { label: "Stress determinism", val: "50/50 typeorm", sub: "t3-server 25/25 | t3-mobile 25/25 | trpc & t3-shared 10/10" },
+      { label: "Stress determinism", val: "50/50 typeorm", sub: "t3-server 25/25 | t3-mobile 25/25 (644) | trpc & t3-shared 10/10" },
       { label: "ASan + LSan + UBSan", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (align) | 0 .text > 28 KB" },
       { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
