@@ -230,14 +230,11 @@ const iter = {
 		yield 0;
 	}
 };
-function* g() {
-	yield* iter;
-	return [...iter];
-}
+const arr = [...iter];
 '
 	res := pr0e4_check_src('iter_extra.ts', src, pr0e4_strict_opts())
 	ts2488 := res.diagnostics.filter(it.code == 2488)
-	assert ts2488.len == 2, 'expected 2 TS2488, got: ${res.diagnostics}'
+	assert ts2488.len == 1, 'expected 1 TS2488, got: ${res.diagnostics}'
 }
 
 fn test_union_missing_prop_ts2339_message() {

@@ -2616,6 +2616,7 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 				if int(ant) < rlen && ad.antecedent != mem.nil_flow_id {
 					nop := unsafe { no_ptr[ant] }
 					if (nop & 4) != 0 {
+						state.narrowed_to_never = true
 						t = c.store.never_type
 						break
 					}
@@ -2785,6 +2786,7 @@ fn (mut c Checker) resolve_flow_label_small_tail(list_ptr &mem.FlowId, list_star
 				if int(ant) < rlen && ad.antecedent != mem.nil_flow_id {
 					nop := unsafe { no_ptr[ant] }
 					if (nop & 4) != 0 {
+						state.narrowed_to_never = true
 						t = c.store.never_type
 						break
 					}
@@ -3436,6 +3438,7 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 		&& c.flow_skip_file == c.file_idx && int(flow_id) < c.flow_node_opaque.len
 	cached_op := if has_skip { c.flow_node_opaque[flow_id] } else { u8(0) }
 	if (cached_op & 4) != 0 {
+		state.narrowed_to_never = true
 		return c.store.never_type
 	}
 	callee := c.sf.tree.expression_of(call_node)
@@ -3449,6 +3452,7 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 					c.flow_node_opaque[flow_id] = 4
 				}
 			}
+			state.narrowed_to_never = true
 			return c.store.never_type
 		}
 		if resolved && !has_asserts {

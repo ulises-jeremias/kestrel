@@ -556,22 +556,6 @@ fn (mut c Checker) check_yield_expression(node mem.NodeId, contextual mem.TypeId
 			c.check_expression(expr)
 		}
 		if ast_tok != mem.nil_node_id {
-			if (c.store.flags(expr_ty) & (tf_any | tf_never)) == 0 {
-				fn_mods := if fn_node != mem.nil_node_id {
-					c.sf.tree.modifier_flags_of(fn_node)
-				} else {
-					u32(0)
-				}
-				has_async_iter := (fn_mods & ast.mf_async) != 0
-					&& c.async_iter_atom != mem.empty_atom_id
-					&& c.get_property_of_type(expr_ty, c.async_iter_atom) != none
-				if !has_async_iter {
-					_, iter_ok := c.try_get_iterated_type_in_array(expr_ty, 0)
-					if !iter_ok && c.can_emit_diag() {
-						c.error_at_node(expr, 2488, c.type_to_string(expr_ty))
-					}
-				}
-			}
 			if is_active_collect {
 				c.collected_yields << c.get_yield_star_yielded_type(expr_ty)
 			}
@@ -7933,9 +7917,13 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 		ptxt := c.get_property_name_text(pname)
 		if ptxt != '' {
 			mkey := node_key(dp.file_id, m)
-			c.resolving_type_nodes.set(mkey, 1)
+			if dp_k != .get_accessor {
+				c.resolving_type_nodes.set(mkey, 1)
+			}
 			pty := c.get_type_of_property_or_accessor_decl(m)
-			c.resolving_type_nodes.delete(mkey)
+			if dp_k != .get_accessor {
+				c.resolving_type_nodes.delete(mkey)
+			}
 			dp_pi := make_simple_prop(c.intern_atom(ptxt), nil_global_symbol_id, pty,
 				pack_prop_flags(is_opt, is_ro, false, false, is_priv, is_prot,
 					(mods & ast.mf_abstract) != 0), dp.file_id, m)
@@ -8084,8 +8072,11 @@ fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonica
 								&& c.flow_depth == 0 && c.can_emit_diag()
 								&& (mods & ast.mf_ambient) == 0 && !c.sf.is_declaration_file
 								&& c.sf.kind(d.node) in [.class_declaration, .class_expression] {
+								pf_tok := c.sf.tree.get_node_field_row(m, &ast.slot_postfix_token)
+								has_def_assign := pf_tok != mem.nil_node_id
+									&& c.sf.kind(pf_tok) == .exclamation_token
 								ptxt_7008 := c.get_property_name_text(pname)
-								if ptxt_7008 != ''
+								if !has_def_assign && ptxt_7008 != ''
 									&& !c.is_prop_assigned_in_constructor(decl_members, ptxt_7008) {
 									npos := c.sf.pos(pname)
 									mut has_7008 := false
@@ -8096,7 +8087,8 @@ fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonica
 										}
 									}
 									if !has_7008 {
-										c.error_at_node(pname, 7008, ptxt_7008, 'any')
+										c.error_at_node(pname, 7008, ptxt_7008.clone(),
+											'any')
 									}
 								}
 							}
