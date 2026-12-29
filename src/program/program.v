@@ -553,6 +553,46 @@ fn (mut c WorkerModResCache) set_dir_mode(dir string, mode tsmod.ResolutionMode)
 }
 
 @[direct_array_access]
+fn (mut c WorkerModResCache) set_dir_mode_chain(dir string, scope_dir string, mode tsmod.ResolutionMode) {
+	c.set_dir_mode(dir, mode)
+	if scope_dir == '' || dir.len <= scope_dir.len || !dir.starts_with(scope_dir)
+		|| (scope_dir != '/' && dir[scope_dir.len] != `/`) {
+		return
+	}
+	mode_val := u8(mode) + 1
+	mut cur := dir
+	for cur.len > scope_dir.len {
+		last_slash := cur.last_index_u8(`/`)
+		if last_slash < 0 {
+			break
+		}
+		cur = if last_slash == 0 { '/' } else { cur[..last_slash] }
+		if cur.len < scope_dir.len {
+			break
+		}
+		if cur.len > scope_dir.len && scope_dir != '/' && cur[scope_dir.len] != `/` {
+			break
+		}
+		base_tail := if last_slash == 0 {
+			'/'
+		} else {
+			cur[cur.last_index_u8(`/`) + 1..]
+		}
+		if cur != scope_dir
+			&& (base_tail == 'node_modules' || base_tail == '.pnpm' || base_tail == '@types') {
+			break
+		}
+		if c.get_dir_mode(cur) == mode_val {
+			break
+		}
+		c.set_dir_mode(cur, mode)
+		if cur == scope_dir || cur == '/' {
+			break
+		}
+	}
+}
+
+@[direct_array_access]
 fn (mut c WorkerModResCache) rehash(new_cap int) {
 	mut old := unsafe { c.slots }
 	mut next := mem.make_unmanaged_array[WorkerModResSlot](new_cap, new_cap)
@@ -3302,8 +3342,13 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 		if cached_local != 0 {
 			unsafe { tsmod.ResolutionMode(cached_local - 1) }
 		} else {
-			resolved := rmc.get_or_resolve_dir(sf.file_name, file_dir, eff_res, mk, mr)
-			local_res.set_dir_mode(file_dir, resolved)
+			resolved, scope_dir := rmc.get_or_resolve_dir_with_scope(sf.file_name, file_dir,
+				eff_res, mk, mr)
+			if scope_dir != '' {
+				local_res.set_dir_mode_chain(file_dir, scope_dir, resolved)
+			} else {
+				local_res.set_dir_mode(file_dir, resolved)
+			}
 			resolved
 		}
 	}
