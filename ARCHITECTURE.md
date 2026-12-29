@@ -1,0 +1,112 @@
+# Kestrel Architecture
+
+> Applies to `main @ a9751d7` (`2026-12-29`, built on `V 0.5.3 f6e6698+`).
+
+Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in V. It compiles to a single executable with no Node.js or Go runtime and no delegation to `tsc`.
+
+---
+
+## 1. Design Principles
+
+1. **Dense 32-bit Handles over Fat Heap Pointers:** AST nodes, symbols, types, signatures, flow nodes, interned atoms, and source files are referenced by `u32` handle indices (`0` = nil, `1` = empty/sentinel). Hot arena records contain zero V-managed heap pointers, shrinking working-set memory and avoiding GC pointer scans.
+2. **Explicit Unmanaged Memory Ownership:** Performance-critical buffers and tables live in `BumpArena`, `NodeSlabPool`, `FlatMapU32`, `UnmanagedMapU32`, and sharded atomic tables (`SharedMap64`) with deterministic `.free()` / `.reset()` lifecycles. The same codebase builds cleanly under `-gc boehm -d gc_parallel_mark` (development/CI) and `-gc none -d use_jemalloc` (release).
+3. **Frozen Post-Parse Inputs:** Parsed syntax trees (`ast.SourceFileData`) and standard library snapshots (`LibSnapshot`) are frozen immediately after construction. Downstream passes (`binder`, `checker`, `emit`, `lsp`) read shared immutable slabs concurrently without locking, while `emit` allocates synthetic/lowered nodes in a per-emit `EmitContext`.
+4. **Lock-Free Coordination on Shared Hot Paths:** Cross-worker interning and caches (`AtomTable`, `SharedMap64`, `FastSharedPairCache`, `CancelToken`) use raw `[]u64` packed slots (`hash<<32 | id`) with `sync.stdatomic` primitives rather than coarse mutexes.
+5. **Instruction-Cache (L1i) Discipline:** Large multi-branch functions are outlined into focused helpers so no `.text` symbol exceeds `28 KB` and zero V compiler `__v_struct_eq_*` fallback helpers are emitted.
+
+---
+
+## 2. Compilation Pipeline & Package Layout
+
+```mermaid
+flowchart TB
+    CLI["CLI & Program Orchestration\nsrc/cli, src/program, src/main.v\n--noEmit, --build, --watch, LibSnapshot"]
+
+    subgraph Frontend["Lexing, Parsing, Binding & Module Graph"]
+        direction LR
+        SCAN["Scanner (src/scanner)\nFIRST[256] + SWAR/SIMD"] --> PARSE["Parser & AST (src/parser, src/ast)\n32-bit handle tables"] --> BIND["Binder (src/binder)\nSymbols + Control Flow Graph"]
+        MOD["Module Resolver (src/module)\nJSONC, tsconfig, package.json"]
+    end
+
+    subgraph Backend["Type Checking, Emit & Editor Tooling"]
+        direction LR
+        CHECK["Type Checker (src/checker)\nWorker TypeStores, Relater, --fast"] --> EMIT["Emit & Incremental (src/emit)\nJS/JSX, .d.ts, VLQ .map, .tsbuildinfo"]
+        CHECK --> LSP["LSP & Compiler API (src/lsp)\nJSON-RPC --lsp, MessagePack --api"]
+    end
+
+    subgraph Foundation["Shared Foundation"]
+        direction LR
+        MEM["src/mem\nBumpArena, NodeSlabPool, FlatMapU32, SharedMap64, SWAR/SIMD"]
+        DIAG["src/diag\nLineMap, Diagnostic catalog, lib/loc/*.json.gz"]
+        FS["src/fs\nFS interface, OsFS, OverlayFS, tspath, DirCache, Watcher"]
+    end
+
+    CLI --> SCAN
+    CLI --> MOD
+    BIND --> CHECK
+    MOD --> CHECK
+    SCAN -.-> MEM
+    MOD -.-> FS
+    CHECK -.-> DIAG
+```
+
+### Module Responsibilities and Dependency Layering
+
+| Package | Key Files | Responsibilities | Internal Dependencies |
+|---|---|---|---|
+| `src/mem` | `arena.v`, `atom.v`, `flat_map.v`, `handles.v`, `jemalloc_conf.v`, `shared.v`, `simd_scan.v`, `swar.v` | Dense handles, C-heap slabs/arenas, flat open-addressed maps, sharded atomic tables, lock-free `AtomTable`, SWAR/SIMD scanners, `jemalloc` config | None (`vlib` stdlib only) |
+| `src/diag` | `linemap.v`, `catalog.v`, `formatter.v`, `locale.v`, `types.v` | SWAR line/column mapping, 132 generated diagnostic descriptors, `lib/loc/*.json.gz` localization, terminal diagnostic rendering | `mem` |
+| `src/fs` | `vfs.v`, `os_fs.v`, `overlay_fs.v`, `tspath.v`, `watcher.v` | Virtual filesystem abstraction (`FS`), OS/overlay filesystems, TypeScript path canonicalization, directory cache, file watcher | `mem`, `diag` |
+| `src/ast` | `node.v`, `syntax_kind.v`, `ast_tables.v`, `factory.v`, `source_file.v`, `visitor.v` | Generated compact AST node layouts (`tools/gen_ast.v`), node arena (`AstTree`), freeze invariant, AST walker/factory | `mem`, `diag` |
+| `src/scanner` | `scanner.v`, `tables.v`, `unicode.v` | Byte-dispatch + SWAR/SIMD lexical scanning for JS/TS/JSX tokens, comments, strings, templates, JSDoc | `mem`, `diag`, `ast` |
+| `src/parser` | `parser.v`, `parser_expr.v`, `parser_stmt.v`, `parser_types.v`, `parser_jsdoc.v` | Recursive-descent TS, JSX, JSDoc, and JSON parser emitting directly into `AstTree` | `mem`, `diag`, `ast`, `scanner` |
+| `src/binder` | `binder.v`, `bound_file.v`, `symbol.v`, `flow.v`, `nameresolver.v`, `unmanaged_map.v` | Lexical/module symbol tables, merge flags, control-flow graph (`FlowNode`), unmanaged hash maps | `mem`, `diag`, `ast` |
+| `src/module` | `jsonc.v`, `tsconfig.v`, `package_json.v`, `resolver.v`, `specifiers.v`, `options.v` | Pure-V JSONC parser, `tsconfig.json` inheritance, `package.json` `exports`/`imports` cache, TS7 module resolution | `mem`, `diag`, `fs`, `ast`, `scanner`, `parser` |
+| `src/checker` | `checker.v`, `type_store.v`, `relater.v`, `inference.v`, `flow.v`, `jsx.v`, `pool.v`, `fast_check.v`, `binder_merge.v`, `emit_resolver.v` | Type construction/instantiation, structural subtype relation, generic type inference, CFA narrowing, parallel checker pool, `EmitResolver` impl | `mem`, `diag`, `fs`, `ast`, `scanner`, `parser`, `binder`, `module` |
+| `src/emit` | `emitter.v`, `transformers.v`, `transform_*.v`, `printer.v`, `sourcemap.v`, `buildinfo.v`, `resolver.v`, `context.v` | Frozen-AST-safe `EmitContext`, TS/ES/JSX/module/`.d.ts` transformers, pure-V text printer, VLQ source maps, `.tsbuildinfo` | `mem`, `diag`, `fs`, `ast`, `scanner`, `parser`, `binder`, `module` |
+| `src/program` | `program.v`, `lib_snapshot.v`, `build.v`, `watch.v`, `vfs_cache.v`, `jemalloc_purge.v` | Program loader, shared `LibSnapshot` (`lib/*.d.ts`), `--build` composite DAG, `--watch` loop, worker BFS parsing, shared pnpm `package.json` cache | `mem`..`emit` |
+| `src/cli` | `cli.v`, `help.v`, `init.v`, `show_config.v`, `stats.v` | `tsc`-compatible argument parser, `@response` files, `--extendedDiagnostics`, `--init`, `--showConfig` | `mem`..`program` |
+| `src/lsp` | `lsp_server.v`, `api_server.v`, `inproc_api.v`, `snapshot.v`, `features.v`, `handlers.v`, `callback_fs.v`, `jsonrpc.v`, `msgpack.v` | `--lsp --stdio`/`--pipe` JSON-RPC 2.0, `--api` MessagePack RPC, incremental document snapshots with bounded RSS reclamation | `mem`..`program` |
+
+---
+
+## 3. Core Memory & Concurrency Architecture
+
+### Handle Model and Arena Storage (`src/mem`, `src/ast`, `src/checker`)
+- **32-bit Handles (`src/mem/handles.v`):** Compiler records index into contiguous slabs rather than storing raw 64-bit GC pointers. This halves node reference width, improves cache-line density, and lets `AstTree`, `SymbolTablePool`, and `TypeStore` transfer or reclaim memory in bulk.
+- **Unmanaged Containers (`src/mem/arena.v`, `src/mem/flat_map.v`):** `BumpArena` and `NodeSlabPool` allocate aligned chunks from C memory, while `FlatMapU32` and `UnmanagedMapU32` implement power-of-two open-addressed hash tables with zero V-managed heap scans.
+- **Lock-Free Shared Atom & Pair Caches (`src/mem/atom.v`, `src/mem/shared.v`, `src/checker/type_store.v`):**
+  - `AtomTable` interns identifiers across worker threads using sharded lock-free probes.
+  - `FastSharedPairCache` (`sync.stdatomic`) stores packed `(key, value)` slots for cross-worker indexed-access, mapped-type, union-pair, and array-mapper lookups.
+
+### Checking Modes & Parallel Execution (`src/checker/pool.v`, `src/checker/fast_check.v`)
+- **`--singleThreaded`:** Single-worker sequential checking for minimal concurrency variance.
+- **Default CLI Mode:** Parallel parsing/binding plus multi-worker symbol merging and checking with exact `tsc`-compatible diagnostic ordering and work accounting.
+- **`--fast`:** Parallel checker worker pool (`src/checker/pool.v`, `src/checker/fast_check.v`) where each worker owns a dedicated `TypeStore` and local caches (`union`, `type_reference`, `conditional` L1 memos) backed by shared lock-free pair caches and an immutable `ProgramEnv` (`src/checker/binder_merge.v`) merged from bound files.
+- **`--noCheck`:** Executes config resolution, module resolution, file loading, parsing, and binding without running semantic type checking.
+
+### Frozen-AST Emit Boundary (`src/emit/context.v`, `src/emit/resolver.v`)
+- `SourceFileData` is frozen via `AstTree.freeze()` prior to checking/emit.
+- Transformers (`transform_ts.v`, `transform_jsx.v`, `transform_module.v`, `transform_es.v`, `transform_dts.v`) allocate rewritten or synthesized nodes inside a per-emit `EmitContext` (`EmitNodeFactory`), attaching comments, source-map spans, and emit flags in an emit-side metadata table.
+- `src/emit/resolver.v` defines the `EmitResolver` interface implemented by `src/checker/emit_resolver.v` for value-alias elision, `const enum` inlining, and inferred `.d.ts` type serialization, alongside `NoCheckerEmitResolver` for syntax-only emit paths.
+
+---
+
+## 4. Program Loading, Caching & Editor Serving
+
+- **`LibSnapshot` (`src/program/lib_snapshot.v`):** Bundles and caches parsed/bound `lib/lib*.d.ts` state so repeated projects and incremental LSP rebuilds instantiate standard library declarations without re-lexing or re-parsing from scratch.
+- **Sharded Filesystem & `package.json` Sharing (`src/program/vfs_cache.v`, `src/module/package_json.v`):** Combines `ShardedDirCache` directory snapshots with canonical `package.json` sharing across pnpm symlink aliases to avoid redundant syscalls and JSON parsing on monorepos.
+- **Incremental LSP Snapshots (`src/lsp/snapshot.v`):** Edits update only modified `OverlayFS` buffers, invalidate affected dependents, construct a fresh immutable snapshot, and reclaim superseded type/AST state (`0.64 ms/edit` median latency across 60 live `vscode` edits with `+19.03 MiB` total RSS growth).
+- **`jemalloc` Tuning (`src/mem/jemalloc_conf.v`, `src/cli/je_conf.h`, `src/program/jemalloc_purge.v`):** Production `-gc none` binaries link `jemalloc` with explicit `je_malloc_conf` (`narenas:8,dirty_decay_ms:-1,muzzy_decay_ms:-1,thp:always,metadata_thp:always,lg_tcache_max:16`) and controlled arena purging in long-lived server processes.
+
+---
+
+## 5. Cross-Module Invariants
+
+| Contract | Owner | Consumers | Enforced Invariant |
+|---|---|---|---|
+| Frozen AST | `src/ast`, `src/parser` | `binder`, `checker`, `emit`, `lsp` | `SourceFileData` is immutable post-parse; `emit` never mutates source `AstTree` |
+| Pointer-Free Arena Records | `src/mem`, `src/ast`, `src/binder`, `src/checker` | All compiler workers | Hot slab entries hold 32-bit handles/scalars only; zero Boehm false pointers |
+| Checker-Decoupled Emit | `src/emit/resolver.v` | `src/emit`, `src/checker`, `src/program` | `NoCheckerEmitResolver` supports syntax-only emit without instantiating `Checker` |
+| Diagnostics & Exit Codes | `src/diag`, `src/cli` | CLI users, `tools/verify`, `bench/suite` | Exact `--extendedDiagnostics` layout and TypeScript exit codes (`0`..`4`) |
+| Rootless Protocol Separation | `src/lsp` | Editors, `tools/verify/server.py` | `--lsp --stdio`/`--pipe` uses `Content-Length` JSON-RPC 2.0; `--api` uses MessagePack RPC (`--async` uses JSON-RPC) |

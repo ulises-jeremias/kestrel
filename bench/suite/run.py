@@ -282,6 +282,13 @@ def measure(a, binaries: dict, project: str, mode: str, expected, folder: Path, 
                 (folder / f"{project}-expected.txt").write_bytes(f"exit {expected[0]}\n".encode() + expected[1] + expected[2])
                 (folder / f"{project}-{mode}-{name}.txt").write_bytes(f"exit {answer[0]}\n".encode() + answer[1] + answer[2])
             if i >= 0 and not mine["stopped"]:
+                code, out, err = answer
+                used.update(
+                    exit=code,
+                    errors=len(ERROR_RE.findall(out + b"\n" + err)),
+                    stdout_sha256=hashlib.sha256(out).hexdigest(),
+                    stderr_sha256=hashlib.sha256(err).hexdigest(),
+                )
                 mine["runs"].append(used)
     elapsed, busy, own, stolen = (now - then for now, then in zip((time.perf_counter(), *cpu_clock()), before))
     for name, mine in found.items():

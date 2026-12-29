@@ -450,17 +450,26 @@ def run_case(
 
     (_, root_b, steps_b), (_, root_o, steps_o) = results
     diffs: list[str] = []
+    evidence: list[dict] = []
     for idx, (rb, ro) in enumerate(zip(steps_b, steps_o)):
         if rb.code != ro.code:
             diffs.append(f"step {idx}: exit code baseline={rb.code} ours={ro.code}")
+        ob = common.normalize_output(rb.stdout + b"\n" + rb.stderr, root_b)
+        oo = common.normalize_output(ro.stdout + b"\n" + ro.stderr, root_o)
+        db = common.extract_diagnostics(ob)
+        do = common.extract_diagnostics(oo)
+        left, right = collections.Counter(db), collections.Counter(do)
+        evidence.append({
+            "exit": [rb.code, ro.code],
+            "missing": sorted((left - right).elements()),
+            "extra": sorted((right - left).elements()),
+            "baseline_output": hashlib.sha256(ob).hexdigest(),
+            "candidate_output": hashlib.sha256(oo).hexdigest(),
+        })
         if compare_mode == "diagnostics":
-            db = common.extract_diagnostics(rb.stdout + b"\n" + rb.stderr, root_b)
-            do = common.extract_diagnostics(ro.stdout + b"\n" + ro.stderr, root_o)
             if db != do:
                 diffs.append(f"step {idx}: diagnostics differ (base={len(db)}, ours={len(do)})")
         else:
-            ob = common.normalize_output(rb.stdout + b"\n" + rb.stderr, root_b)
-            oo = common.normalize_output(ro.stdout + b"\n" + ro.stderr, root_o)
             if ob != oo:
                 diffs.append(common.format_diff(f"baseline.step{idx}", common.decode_text(ob), f"ours.step{idx}", common.decode_text(oo)))
         if sorted(rb.files.keys()) != sorted(ro.files.keys()):
@@ -471,7 +480,7 @@ def run_case(
                     diffs.append(f"step {idx}: emitted file {k} differs ({len(rb.files[k])}B vs {len(ro.files[k])}B)")
 
     verdict = "same" if not diffs else ("timeout" if any(isinstance(r.code, str) and r.code.startswith("timeout") for r in steps_o) else "different")
-    return {"name": case.name, "verdict": verdict, "diffs": diffs[:10]}
+    return {"name": case.name, "verdict": verdict, "diffs": diffs[:10], "steps": evidence}
 
 
 def gather_cases(args) -> list[Case]:
@@ -545,6 +554,14 @@ def main() -> int:
 
     out_dir = common.WORK_VERIFY / "oracle" / time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "cases": [c.name for c in cases],
+        "compare": args.compare,
+        "seed": args.seed,
+        "baseline_sha256": hashlib.sha256(base_bin.read_bytes()).hexdigest(),
+        "candidate_sha256": hashlib.sha256(ours_bin.read_bytes()).hexdigest(),
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs = [pool.submit(run_case, c, base_bin, ours_bin, args.limit, args.sandbox, args.compare) for c in cases]
