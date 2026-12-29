@@ -1971,8 +1971,45 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	mut kind := u8(0)
 	mut res := false
 	if self.is_os_fs {
+		self.shards[si].scan_mu.lock()
+		self.shards[si].mu.rlock()
+		prev = if can_dir_scan {
+			self.shards[si].kind_.get_with_split_hash(norm, parent.len, full_h)
+		} else {
+			self.shards[si].kind_.get_with_hash(norm, full_h)
+		}
+		if vfs_kind_is_file(prev) {
+			self.shards[si].mu.runlock()
+			self.shards[si].scan_mu.unlock()
+			return !want_dir
+		}
+		if vfs_kind_is_dir(prev) {
+			self.shards[si].mu.runlock()
+			self.shards[si].scan_mu.unlock()
+			return want_dir
+		}
+		if prev == vfs_kind_missing || (prev == vfs_kind_not_file && !want_dir)
+			|| (prev == vfs_kind_not_dir && want_dir) {
+			self.shards[si].mu.runlock()
+			self.shards[si].scan_mu.unlock()
+			return false
+		}
+		if can_dir_scan && prev == 0 {
+			ds2 := self.shards[si].dirs_scanned.get_with_hash(parent, parent_h)
+			if ds2 == 1 || ds2 == 2 {
+				self.shards[si].mu.runlock()
+				self.shards[si].scan_mu.unlock()
+				return false
+			}
+		}
+		self.shards[si].mu.runlock()
 		kind = self.probe_os_kind(norm)
 		res = vfs_kind_matches(kind, want_dir)
+		self.shards[si].mu.lock()
+		self.shards[si].kind_.set_with_hash(norm, full_h, kind)
+		self.shards[si].mu.unlock()
+		self.shards[si].scan_mu.unlock()
+		return res
 	} else if want_dir {
 		res = self.base.directory_exists(path)
 		kind = if res {
@@ -2906,68 +2943,80 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 		self.shards[psi].mu.rlock()
 		mut kind := self.shards[psi].kind_.get_with_split_hash(path, parent_len, full_h)
 		self.shards[psi].mu.runlock()
-		mut probed_kind := u8(0)
 		mut probed_stat := fs.FileStat{}
 		if kind == 0 {
-			mut lst := C.stat{}
-			rc := if unsafe { path.str[path.len] == 0 } {
-				int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&lst), voidptr(i64(0x100))) })
-			} else {
-				linux_newfstatat_nonnul(path, &lst, 0x100)
-			}
-			if rc != 0 {
-				err_no := C.errno
-				if err_no == C.ENOENT || err_no == C.ENOTDIR {
-					miss_key := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
-					self.shards[psi].mu.lock()
-					if self.shards[psi].kind_.get_with_split_hash(miss_key, parent_len, full_h) == 0 {
-						self.shards[psi].kind_.set_with_hash(miss_key, full_h, vfs_kind_missing)
+			self.shards[psi].scan_mu.lock()
+			self.shards[psi].mu.rlock()
+			kind = self.shards[psi].kind_.get_with_split_hash(path, parent_len, full_h)
+			self.shards[psi].mu.runlock()
+			if kind == 0 {
+				mut lst := C.stat{}
+				rc := if unsafe { path.str[path.len] == 0 } {
+					int(unsafe { C.syscall(C.SYS_newfstatat, voidptr(i64(-100)), voidptr(path.str), voidptr(&lst), voidptr(i64(0x100))) })
+				} else {
+					linux_newfstatat_nonnul(path, &lst, 0x100)
+				}
+				if rc != 0 {
+					err_no := C.errno
+					if err_no == C.ENOENT || err_no == C.ENOTDIR {
+						miss_key := if unsafe { path.str[path.len] != 0 } {
+							path.clone()
+						} else {
+							path
+						}
+						self.shards[psi].mu.lock()
+						if self.shards[psi].kind_.get_with_split_hash(miss_key, parent_len,
+							full_h) == 0 {
+							self.shards[psi].kind_.set_with_hash(miss_key, full_h, vfs_kind_missing)
+						}
+						self.shards[psi].mu.unlock()
 					}
-					self.shards[psi].mu.unlock()
+					self.shards[psi].scan_mu.unlock()
+					return none
 				}
-				return none
+				lm := lst.st_mode & os.s_ifmt
+				if lm == os.s_ifdir {
+					kind = vfs_kind_dir
+					probed_stat = fs.FileStat{
+						exists:     true
+						is_dir:     true
+						is_file:    false
+						is_symlink: false
+						size:       u64(lst.st_size)
+						mtime_sec:  i64(lst.st_mtime)
+						mtime_ns:   0
+					}
+				} else if lm == os.s_ifreg {
+					kind = vfs_kind_file
+					probed_stat = fs.FileStat{
+						exists:     true
+						is_dir:     false
+						is_file:    true
+						is_symlink: false
+						size:       u64(lst.st_size)
+						mtime_sec:  i64(lst.st_mtime)
+						mtime_ns:   0
+					}
+				} else if lm == os.s_iflnk {
+					kind = vfs_kind_symlink
+				} else {
+					self.shards[psi].scan_mu.unlock()
+					return none
+				}
+				pk_key := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
+				self.shards[psi].mu.lock()
+				if self.shards[psi].kind_.get_with_split_hash(pk_key, parent_len, full_h) == 0 {
+					self.shards[psi].kind_.set_with_hash(pk_key, full_h, kind)
+				}
+				self.shards[psi].mu.unlock()
 			}
-			lm := lst.st_mode & os.s_ifmt
-			if lm == os.s_ifdir {
-				kind = vfs_kind_dir
-				probed_kind = vfs_kind_dir
-				probed_stat = fs.FileStat{
-					exists:     true
-					is_dir:     true
-					is_file:    false
-					is_symlink: false
-					size:       u64(lst.st_size)
-					mtime_sec:  i64(lst.st_mtime)
-					mtime_ns:   0
-				}
-			} else if lm == os.s_ifreg {
-				kind = vfs_kind_file
-				probed_kind = vfs_kind_file
-				probed_stat = fs.FileStat{
-					exists:     true
-					is_dir:     false
-					is_file:    true
-					is_symlink: false
-					size:       u64(lst.st_size)
-					mtime_sec:  i64(lst.st_mtime)
-					mtime_ns:   0
-				}
-			} else if lm == os.s_iflnk {
-				kind = vfs_kind_symlink
-				probed_kind = vfs_kind_symlink
-			} else {
-				return none
-			}
+			self.shards[psi].scan_mu.unlock()
+		}
+		if kind == vfs_kind_missing {
+			return none
 		}
 
 		key_owned := if unsafe { path.str[path.len] != 0 } { path.clone() } else { path }
-		if probed_kind != 0 {
-			self.shards[psi].mu.lock()
-			if self.shards[psi].kind_.get_with_split_hash(key_owned, parent_len, full_h) == 0 {
-				self.shards[psi].kind_.set_with_hash(key_owned, full_h, probed_kind)
-			}
-			self.shards[psi].mu.unlock()
-		}
 
 		if kind == vfs_kind_file || kind == vfs_kind_dir {
 			mut real_parent := ''

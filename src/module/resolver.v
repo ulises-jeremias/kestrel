@@ -2440,6 +2440,14 @@ fn (mut r ModuleResolver) try_resolve_from_typings_location(module_name string, 
 }
 
 pub fn get_automatic_type_directive_names(options &CompilerOptions, host fs.VFS, current_dir string) []string {
+	return get_automatic_type_directive_names_cached(options, host, current_dir, unsafe { nil })
+}
+
+pub fn (mut r ModuleResolver) get_automatic_type_directive_names(options &CompilerOptions, current_dir string) []string {
+	return get_automatic_type_directive_names_cached(options, r.vfs, current_dir, r.package_json_cache)
+}
+
+fn get_automatic_type_directive_names_cached(options &CompilerOptions, host fs.VFS, current_dir string, pkg_cache &PackageJsonCache) []string {
 	if !options.uses_wildcard_types() {
 		if types := options.types {
 			return types.clone()
@@ -2449,16 +2457,68 @@ pub fn get_automatic_type_directive_names(options &CompilerOptions, host fs.VFS,
 	mut wildcard_matches := []string{}
 	type_roots, _ := options.get_effective_type_roots(current_dir)
 	mut mut_host := unsafe { host }
+	mut pcache := unsafe { pkg_cache }
+	can_dir_cache := !isnil(pcache) && host.use_case_sensitive_file_names()
 	for root in type_roots {
 		if host.directory_exists(root) {
 			entries := mut_host.get_accessible_entries(root)
 			for dir in entries.directories {
 				norm := fs.normalize_path(dir)
-				pkg_json_path := fs.combine_paths(root, norm, 'package.json')
+				pkg_dir := fs.combine_paths(root, norm)
+				pkg_json_path := fs.combine_paths(pkg_dir, 'package.json')
 				mut is_not_needed := false
+				if !isnil(pcache) {
+					if existing := pcache.get_by_dir(pkg_dir) {
+						if pkg_c := existing.contents {
+							is_not_needed = pkg_c.fields.typings.is_null
+						}
+						if !is_not_needed {
+							base := fs.get_base_file_name(norm)
+							if !base.starts_with('.') {
+								wildcard_matches << base
+							}
+						}
+						continue
+					}
+				}
 				if contents := host.read_file(pkg_json_path) {
-					fields, _ := parse_package_json(contents)
+					fields, parseable := parse_package_json_selective(contents)
 					is_not_needed = fields.typings.is_null
+					if !isnil(pcache) {
+						heap_pkg_dir := pkg_dir.clone()
+						entry := &InfoCacheEntry{
+							package_directory: heap_pkg_dir
+							directory_exists:  true
+							dir_state:         2
+							contents:          &PackageJson{
+								fields:    fields
+								parseable: parseable
+							}
+						}
+						if can_dir_cache && pkg_dir.len > 1 && res_is_clean_abs_posix(pkg_dir) {
+							pcache.set_by_dir(heap_pkg_dir, entry)
+						} else {
+							stored := pcache.set(pkg_json_path, entry)
+							if can_dir_cache {
+								pcache.set_by_dir(heap_pkg_dir, stored)
+							}
+						}
+					}
+				} else if !isnil(pcache) {
+					heap_pkg_dir := pkg_dir.clone()
+					miss := &InfoCacheEntry{
+						package_directory: heap_pkg_dir
+						directory_exists:  true
+						dir_state:         2
+					}
+					if can_dir_cache && pkg_dir.len > 1 && res_is_clean_abs_posix(pkg_dir) {
+						pcache.set_by_dir(heap_pkg_dir, miss)
+					} else {
+						pcache.set(pkg_json_path, miss)
+						if can_dir_cache {
+							pcache.set_by_dir(heap_pkg_dir, miss)
+						}
+					}
 				}
 				if !is_not_needed {
 					base := fs.get_base_file_name(norm)
