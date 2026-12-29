@@ -1002,28 +1002,6 @@ fn res_has_impl_ts_file_extension(path string) bool {
 		&& !res_is_declaration_file_name(path)
 }
 
-@[direct_array_access; inline]
-fn split_parent_base(path string) (string, string) {
-	if path == '' || res_has_u8(path, `\\`) || res_has_double_slash(path) {
-		return '', ''
-	}
-	slash := res_last_index_u8(path, `/`)
-	if slash < 0 {
-		return '', ''
-	}
-	base := path[slash + 1..]
-	if base == '' || base == '.' || base == '..' {
-		return '', ''
-	}
-	parent := if slash == 0 { '/' } else { path[..slash] }
-	$if windows {
-		if parent.ends_with(':') {
-			return '', ''
-		}
-	}
-	return parent, base
-}
-
 // split_parent_base_view returns non-owning (parent, base) string views into `path` with zero
 // heap allocation. Callers must NOT pass `parent` to C char* APIs without cloning first.
 @[direct_array_access; inline]
@@ -1628,23 +1606,11 @@ fn (mut r ModuleResolver) cached_realpath(path string) string {
 		}
 	}
 	r.fs_shards[si].mu.runlock()
-	mut v := ''
-	if !r.use_local_fs_cache && path.len > 1 && path[0] == `/` && !res_has_u8(path, `\\`) {
-		parent, base := split_parent_base(path)
-		if parent != '' && base != '' {
-			st := r.vfs.stat(path)
-			if st.exists && !st.is_symlink {
-				real_parent := r.cached_realpath(parent)
-				v = if real_parent == parent {
-					path
-				} else {
-					append_path_segment(real_parent, base)
-				}
-			}
-		}
-	}
-	if v == '' {
-		v = fs.normalize_path(r.vfs.realpath(path))
+	raw_real := r.vfs.realpath(path)
+	v := if res_is_clean_abs_posix(raw_real) {
+		raw_real
+	} else {
+		fs.normalize_path(raw_real)
 	}
 	r.fs_shards[si].mu.lock()
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
@@ -5081,10 +5047,10 @@ fn (mut s ResolutionState) read_peer_deps(pkg_info &InfoCacheEntry) string {
 		peer_probe, ok_peer := stack_join_suffix_ptr(unsafe { &s.probe_ext[0] },
 			resolver_probe_cap, nm_root, name)
 		peer_pkg := if ok_peer {
-			s.get_package_json_info(peer_probe)
+			s.get_package_json_info_worker(peer_probe, s.trace_enabled)
 		} else {
 			tmp := nm_root + name
-			r := s.get_package_json_info(tmp)
+			r := s.get_package_json_info_worker(tmp, s.trace_enabled)
 			unsafe {
 				tmp.free()
 			}

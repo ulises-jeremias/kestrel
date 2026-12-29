@@ -476,6 +476,84 @@ fn (mut m UnmanagedStrU8Map) set_joined_with_dir_idx(dir string, dir_idx u32, ha
 	}
 }
 
+@[direct_array_access]
+fn (mut m UnmanagedStrU8Map) set_symlink_joined_with_dir_idx(dir string, dir_idx u32, has_sep bool, prefix_h u64, prefix_i int, name_ptr &u8, name_len int) {
+	if dir == '' || name_len == 0 || name_len > 65535 || dir_idx == 0 {
+		return
+	}
+	h := hash_joined_bytes_with_prefix_64(prefix_h, prefix_i, dir.str, dir.len, has_sep,
+		name_ptr, name_len)
+	if m.slots.len == 0 {
+		m.rehash(64)
+	} else if m.len >= m.grow {
+		m.rehash(m.slots.len * 2)
+	}
+	eff_dir_len := if has_sep && dir.len > 1 { dir.len - 1 } else { dir.len }
+	full_len := eff_dir_len + (if eff_dir_len == 1 && dir[0] == `/` { 0 } else { 1 }) + name_len
+	mut idx := u32(h) & m.mask
+	for {
+		s := m.slots[idx]
+		if s.hash == 0 {
+			dst := m.arena_alloc_bytes(name_len)
+			unsafe {
+				if name_len <= 24 {
+					for ni in 0 .. name_len {
+						dst[ni] = name_ptr[ni]
+					}
+				} else {
+					C.memcpy(dst, name_ptr, name_len)
+				}
+			}
+			m.slots[idx] = UnmanagedStrSlot{
+				hash:    h
+				ptr:     dst
+				dir_idx: dir_idx
+				len:     u16(name_len)
+				val:     vfs_kind_symlink
+			}
+			m.len++
+			return
+		}
+		if s.hash == h {
+			mut matched := false
+			if s.dir_idx == dir_idx {
+				matched = int(s.len) == name_len
+					&& unsafe { mem.mem_eq_simd(s.ptr, name_ptr, name_len) }
+			} else if s.dir_idx == 0 {
+				if int(s.len) == full_len {
+					unsafe {
+						base := s.ptr
+						if mem.mem_eq_simd(base, dir.str, dir.len) {
+							sep_ok := if has_sep { true } else { base[dir.len] == `/` }
+							if sep_ok {
+								n_off := dir.len + (if has_sep { 0 } else { 1 })
+								matched = mem.mem_eq_simd(base + n_off, name_ptr, name_len)
+							}
+						}
+					}
+				}
+			} else if int(s.len) == name_len {
+				dv := m.dir_views[s.dir_idx - 1]
+				matched = int(dv.len) == eff_dir_len && unsafe {
+					mem.mem_eq_simd(s.ptr, name_ptr, name_len)
+						&& mem.mem_eq_simd(dv.ptr, dir.str, eff_dir_len)
+				}
+			}
+			if matched {
+				m.slots[idx].val = if s.val == vfs_kind_dir {
+					vfs_kind_sym_dir
+				} else if s.val == vfs_kind_file {
+					vfs_kind_sym_file
+				} else {
+					vfs_kind_symlink
+				}
+				return
+			}
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
 @[direct_array_access; inline]
 fn (mut m UnmanagedStrU8Map) set_joined_hashed(dir string, has_sep bool, h u64, name_ptr &u8, name_len int, val u8) {
 	full_len := dir.len + (if has_sep { 0 } else { 1 }) + name_len
@@ -1791,6 +1869,19 @@ fn is_node_modules_probe(norm string) bool {
 	return false
 }
 
+@[direct_array_access; inline]
+fn is_at_types_probe(norm string) bool {
+	if norm.len == 6 {
+		return norm == '@types'
+	}
+	if norm.len > 7 && norm[norm.len - 7] == `/` {
+		unsafe {
+			return C.memcmp(norm.str + norm.len - 6, c'@types', 6) == 0
+		}
+	}
+	return false
+}
+
 fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	mut self := unsafe { c }
 	en := stdatomic.load_u64(&self.enabled) != 0
@@ -1859,7 +1950,8 @@ fn (c &ShardedDirCache) lookup_kind(path string, want_dir bool) bool {
 	self.shards[si].mu.runlock()
 
 	if can_dir_scan && prev == 0 {
-		if !(want_dir && is_node_modules_probe(norm)) && !(!want_dir && is_package_json_probe(norm)) {
+		if !(want_dir && (is_node_modules_probe(norm) || is_at_types_probe(norm)))
+			&& !(!want_dir && is_package_json_probe(norm)) {
 			handled, res := self.scan_and_lookup_kind(parent, norm, si, parent_h, full_h,
 				want_dir)
 			if handled {
@@ -2596,8 +2688,8 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 			}
 			for sn_name in res.symlinks {
 				if sn_name.len > 0 {
-					c.shards[si].kind_.set_joined_with_dir_idx(norm, dir_idx, has_sep,
-						prefix_h, prefix_i, sn_name.str, sn_name.len, vfs_kind_symlink)
+					c.shards[si].kind_.set_symlink_joined_with_dir_idx(norm, dir_idx,
+						has_sep, prefix_h, prefix_i, sn_name.str, sn_name.len)
 				}
 			}
 			c.shards[si].dirs_scanned.set_with_hash(norm, norm_h, 1)
@@ -2924,13 +3016,6 @@ fn (c &ShardedDirCache) resolve_realpath_fast_linux(path string, depth int) ?str
 				mut ex := self.shards[si].ensure_extra()
 				ex.realpath_[key_owned] = res
 				if probed_stat.exists && key_owned !in ex.stat_ {
-					ex.stat_[key_owned] = probed_stat
-				}
-				self.shards[si].mu.unlock()
-			} else if probed_stat.exists {
-				self.shards[si].mu.lock()
-				mut ex := self.shards[si].ensure_extra()
-				if key_owned !in ex.stat_ {
 					ex.stat_[key_owned] = probed_stat
 				}
 				self.shards[si].mu.unlock()
