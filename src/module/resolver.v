@@ -572,9 +572,12 @@ struct TypeRefCacheKey {
 }
 
 const resolver_cache_shards = 64
+const resolver_inflight_shards = 64
+const resolver_inflight_mask = u64(resolver_inflight_shards - 1)
 const dir_listing_shards = 64
 const resolver_probe_cap = 512
 const resolver_dir_buf_cap = 256
+const resolver_lazy_sort_threshold = 12
 
 fn res_entries_push[T](mut arr []T, item T) {
 	$if !gcboehm ? {
@@ -697,10 +700,12 @@ fn ext_code_to_str(code u8) string {
 struct ModuleCacheItem {
 mut:
 	hash               u64
+	ctx_sig            u64
 	containing_dir     string
 	module_name        string
 	redirect_name      string
 	resolved_file_name string
+	fs_gen             u32
 	next               i32 = -1
 	extra_idx          i32 = -1
 	mode               u8
@@ -714,6 +719,54 @@ mut:
 	heads   mem.SwissMapU64[int]
 	entries []ModuleCacheItem
 	extras  []ResolvedModuleExtra
+}
+
+@[heap]
+struct ModInflightSlot {
+mut:
+	hash           u64
+	ctx_sig        u64
+	containing_dir string
+	module_name    string
+	redirect_name  string
+	fs_gen         u32
+	mode           u8
+	waiters        int
+	pending_refs   int
+	sem            &sync.Semaphore = unsafe { nil }
+}
+
+struct ModInflightShard {
+mut:
+	mu         sync.Mutex
+	active     []&ModInflightSlot
+	free_slots []&ModInflightSlot
+}
+
+@[heap]
+struct NonRelInflightSlot {
+mut:
+	hash          u64
+	ctx_sig       u64
+	chain_sig     u64
+	chain_len     int
+	top_nm        string
+	scope_dir     string
+	module_name   string
+	redirect_name string
+	fs_gen        u32
+	mode          u8
+	in_nm         bool
+	waiters       int
+	pending_refs  int
+	sem           &sync.Semaphore = unsafe { nil }
+}
+
+struct NonRelInflightShard {
+mut:
+	mu         sync.Mutex
+	active     []&NonRelInflightSlot
+	free_slots []&NonRelInflightSlot
 }
 
 struct TypeRefCacheItem {
@@ -735,11 +788,13 @@ mut:
 }
 
 struct PkgScopeCacheItem {
-	hash  u64
-	dir   string
-	info  ?&InfoCacheEntry
-	next  i32 = -1
-	found bool
+mut:
+	hash   u64
+	fs_gen u64
+	dir    string
+	info   ?&InfoCacheEntry
+	next   i32 = -1
+	found  bool
 }
 
 struct PkgScopeShard {
@@ -756,7 +811,9 @@ struct NmDirPair {
 }
 
 struct NmChainCacheItem {
+mut:
 	hash       u64
+	fs_gen     u64
 	dir        string
 	chain      []NmDirPair
 	chain_sig  u64
@@ -776,6 +833,7 @@ mut:
 struct NonRelCacheItem {
 mut:
 	hash               u64
+	ctx_sig            u64
 	chain_sig          u64
 	chain_len          int
 	top_nm             string
@@ -783,6 +841,7 @@ mut:
 	module_name        string
 	redirect_name      string
 	resolved_file_name string
+	fs_gen             u32
 	next               i32 = -1
 	extra_idx          i32 = -1
 	mode               u8
@@ -801,6 +860,9 @@ mut:
 
 struct FsCacheEntry {
 mut:
+	dir_gen      u64
+	file_gen     u64
+	real_gen     u64
 	dir_state    u8
 	file_state   u8
 	realpath_set bool
@@ -814,9 +876,13 @@ mut:
 }
 
 struct DirListingEntry {
-	state u8 // 1 = missing dir, 2 = existing dir
-	files []string
-	dirs  []string
+mut:
+	fs_gen       u64
+	state        u8 // 1 = missing dir, 2 = existing dir
+	sorted_files bool
+	sorted_dirs  bool
+	files        []string
+	dirs         []string
 }
 
 struct DirListingShard {
@@ -839,6 +905,22 @@ fn sorted_contains_str(arr []string, target string) bool {
 			lo = mid + 1
 		} else {
 			hi = mid - 1
+		}
+	}
+	return false
+}
+
+@[direct_array_access; inline]
+fn dir_listing_contains(arr []string, sorted bool, target string) bool {
+	if arr.len == 0 {
+		return false
+	}
+	if sorted {
+		return sorted_contains_str(arr, target)
+	}
+	for item in arr {
+		if item == target {
+			return true
 		}
 	}
 	return false
@@ -1159,6 +1241,78 @@ fn hash_module_cache_key(a string, b string, mode int, redir string) u64 {
 }
 
 @[direct_array_access; inline]
+fn hash_module_cache_key_ex(a string, b string, mode int, redir string, ctx_sig u64) u64 {
+	mut h := hash_module_cache_key(a, b, mode, redir)
+	h = mem.hash_u64(h ^ ctx_sig)
+	return h
+}
+
+@[inline]
+fn combine_resolver_ctx_sig(opts_sig u64, cond_sig u64) u64 {
+	return opts_sig ^ mem.hash_u64(cond_sig)
+}
+
+fn compute_resolver_opts_sig(opts &CompilerOptions, typings_location string, extra_extensions []string) u64 {
+	eff_kind := if opts.module_resolution == .classic || opts.module_resolution == .node10 {
+		opts.module_resolution
+	} else {
+		opts.get_module_resolution_kind()
+	}
+	mut h := u64(14695981039346656037)
+	h = mem.hash_u64(h ^ u64(int(eff_kind)))
+	h = mem.hash_u64(h ^ u64(if opts.get_allow_js() { 1 } else { 0 }))
+	h = mem.hash_u64(h ^ u64(if opts.no_dts_resolution == .ts_true { 2 } else { 0 }))
+	h = mem.hash_u64(h ^ u64(if opts.get_resolve_json_module() { 4 } else { 0 }))
+	h = mem.hash_u64(h ^ u64(if opts.preserve_symlinks == .ts_true { 8 } else { 0 }))
+	h = mem.hash_u64(h ^ u64(get_node_resolution_features(opts)))
+	h = fnv_hash64_str(h, opts.base_url)
+	h = fnv_hash64_str(h, opts.paths_base_path)
+	if p := opts.paths {
+		h = mem.hash_u64(h ^ u64(p.entries.len) ^ u64(0x55aa))
+	}
+	if rd := opts.root_dirs {
+		h = mem.hash_u64(h ^ u64(rd.len))
+		for d in rd {
+			h = fnv_hash64_str(h, d)
+		}
+	}
+	if ms := opts.module_suffixes {
+		h = mem.hash_u64(h ^ u64(ms.len) ^ u64(0x33cc))
+		for s in ms {
+			h = fnv_hash64_str(h, s)
+		}
+	}
+	if cc := opts.custom_conditions {
+		h = mem.hash_u64(h ^ u64(cc.len) ^ u64(0x9911))
+		for c in cc {
+			h = fnv_hash64_str(h, c)
+		}
+	}
+	h = fnv_hash64_str(h, typings_location)
+	for ext in extra_extensions {
+		h = fnv_hash64_str(h, ext)
+	}
+	return h
+}
+
+fn compute_resolver_cond_sig(opts &CompilerOptions, resolution_mode ResolutionMode) u64 {
+	eff_kind := if opts.module_resolution == .classic || opts.module_resolution == .node10 {
+		opts.module_resolution
+	} else {
+		opts.get_module_resolution_kind()
+	}
+	if eff_kind == .node10 || eff_kind == .classic {
+		return u64(1)
+	}
+	conds := get_conditions(opts, resolution_mode)
+	mut h := u64(14695981039346656037) ^ u64(conds.len)
+	for c in conds {
+		h = fnv_hash64_str(h, c)
+	}
+	return h
+}
+
+@[direct_array_access; inline]
 fn hash_type_ref_key(a string, b string, mode int, redir string, from_inferred bool) u64 {
 	mut h := hash_module_cache_key(a, b, mode, redir)
 	h ^= if from_inferred { u64(1) } else { u64(2) }
@@ -1207,19 +1361,54 @@ pub mut:
 	vfs                fs.VFS
 	package_json_cache &PackageJsonCache
 mut:
-	use_local_fs_cache  bool
-	mod_shards          []ModuleCacheShard
-	nonrel_shards       []NonRelCacheShard
-	type_shards         []TypeRefCacheShard
-	fs_shards           []FsCacheShard
-	dir_listing_shards  []DirListingShard
-	pkg_scope_shards    []PkgScopeShard
-	nm_chain_shards     []NmChainShard
-	pkg_load_mu         [256]sync.Mutex
-	paths_once_mu       sync.Mutex
-	paths_parsed        bool
-	paths_parsed_atomic u64
-	parsed_patterns     ParsedPatterns
+	use_local_fs_cache     bool
+	single_threaded        bool
+	local_fs_gen           u64  = 1
+	fs_gen_ptr             &u64 = unsafe { nil }
+	unsorted_entries_fn    fn (voidptr, string) fs.AccessibleEntries = unsafe { nil }
+	unsorted_entries_ctx   voidptr = unsafe { nil }
+	base_opts_sig          u64
+	base_cond_sigs         [3]u64
+	base_ctx_sigs          [3]u64
+	mod_shards             []ModuleCacheShard
+	nonrel_shards          []NonRelCacheShard
+	type_shards            []TypeRefCacheShard
+	fs_shards              []FsCacheShard
+	dir_listing_shards     []DirListingShard
+	pkg_scope_shards       []PkgScopeShard
+	nm_chain_shards        []NmChainShard
+	mod_inflight_shards    []ModInflightShard
+	nonrel_inflight_shards []NonRelInflightShard
+	pkg_load_mu            [256]sync.Mutex
+	paths_once_mu          sync.Mutex
+	paths_parsed           bool
+	paths_parsed_atomic    u64
+	parsed_patterns        ParsedPatterns
+}
+
+pub fn (mut r ModuleResolver) set_single_threaded(v bool) {
+	r.single_threaded = v
+}
+
+pub fn (mut r ModuleResolver) set_fs_generation_ptr(p &u64) {
+	r.fs_gen_ptr = unsafe { p }
+}
+
+pub fn (mut r ModuleResolver) bump_fs_generation() {
+	stdatomic.add_u64(&r.local_fs_gen, 1)
+}
+
+@[inline]
+pub fn (r &ModuleResolver) current_fs_generation() u64 {
+	if !isnil(r.fs_gen_ptr) {
+		return stdatomic.load_u64(r.fs_gen_ptr)
+	}
+	return stdatomic.load_u64(&unsafe { r }.local_fs_gen)
+}
+
+pub fn (mut r ModuleResolver) set_unsorted_entries_hook(ctx voidptr, hook fn (voidptr, string) fs.AccessibleEntries) {
+	r.unsorted_entries_ctx = ctx
+	r.unsorted_entries_fn = hook
 }
 
 pub fn new_module_resolver(vfs_in fs.VFS, current_dir string, options CompilerOptions) &ModuleResolver {
@@ -1235,6 +1424,8 @@ fn init_resolver_shards(mut r ModuleResolver, use_local bool) {
 	r.fs_shards = []FsCacheShard{cap: resolver_cache_shards}
 	r.pkg_scope_shards = []PkgScopeShard{cap: resolver_cache_shards}
 	r.nm_chain_shards = []NmChainShard{cap: resolver_cache_shards}
+	r.mod_inflight_shards = []ModInflightShard{cap: resolver_inflight_shards}
+	r.nonrel_inflight_shards = []NonRelInflightShard{cap: resolver_inflight_shards}
 	for _ in 0 .. resolver_cache_shards {
 		r.mod_shards << ModuleCacheShard{}
 		r.nonrel_shards << NonRelCacheShard{}
@@ -1242,6 +1433,10 @@ fn init_resolver_shards(mut r ModuleResolver, use_local bool) {
 		r.fs_shards << FsCacheShard{}
 		r.pkg_scope_shards << PkgScopeShard{}
 		r.nm_chain_shards << NmChainShard{}
+	}
+	for _ in 0 .. resolver_inflight_shards {
+		r.mod_inflight_shards << ModInflightShard{}
+		r.nonrel_inflight_shards << NonRelInflightShard{}
 	}
 	if use_local {
 		r.dir_listing_shards = []DirListingShard{cap: dir_listing_shards}
@@ -1264,7 +1459,15 @@ pub fn new_module_resolver_with_options(vfs_in fs.VFS, current_dir string, optio
 		extra_extensions:              extra_extensions
 		package_json_cache:            pkg_cache
 		use_local_fs_cache:            use_local
+		base_opts_sig:                 compute_resolver_opts_sig(&options, typings_location,
+			extra_extensions)
 	}
+	r.base_cond_sigs[0] = compute_resolver_cond_sig(&options, .none_)
+	r.base_cond_sigs[1] = compute_resolver_cond_sig(&options, .commonjs)
+	r.base_cond_sigs[2] = compute_resolver_cond_sig(&options, .esnext)
+	r.base_ctx_sigs[0] = combine_resolver_ctx_sig(r.base_opts_sig, r.base_cond_sigs[0])
+	r.base_ctx_sigs[1] = combine_resolver_ctx_sig(r.base_opts_sig, r.base_cond_sigs[1])
+	r.base_ctx_sigs[2] = combine_resolver_ctx_sig(r.base_opts_sig, r.base_cond_sigs[2])
 	init_resolver_shards(mut r, use_local)
 	return r
 }
@@ -1441,73 +1644,176 @@ pub fn (mut r ModuleResolver) clear_caches() {
 		r.dir_listing_shards[i].items = map[string]DirListingEntry{}
 		r.dir_listing_shards[i].mu.unlock()
 	}
+	for i in 0 .. r.mod_inflight_shards.len {
+		r.mod_inflight_shards[i].mu.lock()
+		for slot in r.mod_inflight_shards[i].free_slots {
+			if !isnil(slot) && !isnil(slot.sem) {
+				slot.sem.destroy()
+			}
+		}
+		for slot in r.mod_inflight_shards[i].active {
+			if !isnil(slot) && !isnil(slot.sem) {
+				slot.sem.destroy()
+			}
+		}
+		unsafe {
+			r.mod_inflight_shards[i].free_slots.free()
+			r.mod_inflight_shards[i].active.free()
+		}
+		r.mod_inflight_shards[i].free_slots = []&ModInflightSlot{}
+		r.mod_inflight_shards[i].active = []&ModInflightSlot{}
+		r.mod_inflight_shards[i].mu.unlock()
+	}
+	for i in 0 .. r.nonrel_inflight_shards.len {
+		r.nonrel_inflight_shards[i].mu.lock()
+		for slot in r.nonrel_inflight_shards[i].free_slots {
+			if !isnil(slot) && !isnil(slot.sem) {
+				slot.sem.destroy()
+			}
+		}
+		for slot in r.nonrel_inflight_shards[i].active {
+			if !isnil(slot) && !isnil(slot.sem) {
+				slot.sem.destroy()
+			}
+		}
+		unsafe {
+			r.nonrel_inflight_shards[i].free_slots.free()
+			r.nonrel_inflight_shards[i].active.free()
+		}
+		r.nonrel_inflight_shards[i].free_slots = []&NonRelInflightSlot{}
+		r.nonrel_inflight_shards[i].active = []&NonRelInflightSlot{}
+		r.nonrel_inflight_shards[i].mu.unlock()
+	}
 	r.package_json_cache.clear()
 }
 
 fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry {
+	cur_gen := r.current_fs_generation()
 	psi := dir_shard_for_key(parent)
-	r.dir_listing_shards[psi].mu.rlock()
-	if ent := r.dir_listing_shards[psi].items[parent] {
-		r.dir_listing_shards[psi].mu.runlock()
-		return ent
+	if !r.single_threaded {
+		r.dir_listing_shards[psi].mu.rlock()
 	}
-	r.dir_listing_shards[psi].mu.runlock()
+	if ent := r.dir_listing_shards[psi].items[parent] {
+		if ent.fs_gen == cur_gen {
+			if !r.single_threaded {
+				r.dir_listing_shards[psi].mu.runlock()
+			}
+			return ent
+		}
+	}
+	if !r.single_threaded {
+		r.dir_listing_shards[psi].mu.runlock()
+	}
 
 	gp, pbase := split_parent_base_view(parent)
 	if gp != '' && pbase != '' {
 		gsi := dir_shard_for_key(gp)
-		r.dir_listing_shards[gsi].mu.rlock()
+		if !r.single_threaded {
+			r.dir_listing_shards[gsi].mu.rlock()
+		}
 		if gent := r.dir_listing_shards[gsi].items[gp] {
-			missing_in_parent := gent.state == 1 || !sorted_contains_str(gent.dirs, pbase)
-			r.dir_listing_shards[gsi].mu.runlock()
-			if missing_in_parent {
-				miss := DirListingEntry{
-					state: 1
+			if gent.fs_gen == cur_gen {
+				missing_in_parent := gent.state == 1
+					|| !dir_listing_contains(gent.dirs, gent.sorted_dirs, pbase)
+				if !r.single_threaded {
+					r.dir_listing_shards[gsi].mu.runlock()
 				}
-				owned_miss := res_heap_clone(parent)
-				mut inserted := false
-				r.dir_listing_shards[psi].mu.lock()
-				if owned_miss !in r.dir_listing_shards[psi].items {
-					r.dir_listing_shards[psi].items[owned_miss] = miss
-					inserted = true
-				}
-				r.dir_listing_shards[psi].mu.unlock()
-				if !inserted && owned_miss.len > 0 && owned_miss.is_lit == 0 {
-					unsafe {
-						owned_miss.free()
+				if missing_in_parent {
+					miss := DirListingEntry{
+						fs_gen: cur_gen
+						state:  1
 					}
+					owned_miss := res_heap_clone(parent)
+					mut inserted := false
+					if !r.single_threaded {
+						r.dir_listing_shards[psi].mu.lock()
+					}
+					if prev_m := r.dir_listing_shards[psi].items[owned_miss] {
+						if prev_m.fs_gen != cur_gen {
+							r.dir_listing_shards[psi].items[owned_miss] = miss
+						}
+					} else {
+						r.dir_listing_shards[psi].items[owned_miss] = miss
+						inserted = true
+					}
+					if !r.single_threaded {
+						r.dir_listing_shards[psi].mu.unlock()
+					}
+					if !inserted && owned_miss.len > 0 && owned_miss.is_lit == 0 {
+						unsafe {
+							owned_miss.free()
+						}
+					}
+					return miss
 				}
-				return miss
+			} else if !r.single_threaded {
+				r.dir_listing_shards[gsi].mu.runlock()
 			}
-		} else {
+		} else if !r.single_threaded {
 			r.dir_listing_shards[gsi].mu.runlock()
 		}
 	}
 
 	// Ensure NUL-terminated string before calling VFS (which passes char* to libc stat/opendir).
 	owned_parent := res_heap_clone(parent)
-	entries := r.vfs.get_accessible_entries(owned_parent)
+	entries := if !isnil(r.unsorted_entries_fn) {
+		hook := r.unsorted_entries_fn
+		hook(r.unsorted_entries_ctx, owned_parent)
+	} else {
+		r.vfs.get_accessible_entries(owned_parent)
+	}
 	exists := entries.files.len > 0 || entries.directories.len > 0 || entries.symlinks.len > 0
 		|| r.vfs.directory_exists(owned_parent)
+	mut s_files := entries.files.len <= 1
+	mut s_dirs := entries.directories.len <= 1
+	files_arr := if entries.files.len > resolver_lazy_sort_threshold {
+		s_files = true
+		mut f := entries.files.clone()
+		f.sort()
+		f
+	} else {
+		entries.files
+	}
+	dirs_arr := if entries.directories.len > resolver_lazy_sort_threshold {
+		s_dirs = true
+		mut d := entries.directories.clone()
+		d.sort()
+		d
+	} else {
+		entries.directories
+	}
 	loaded := DirListingEntry{
-		state: if exists { u8(2) } else { u8(1) }
-		files: entries.files
-		dirs:  entries.directories
+		fs_gen:       cur_gen
+		state:        if exists { u8(2) } else { u8(1) }
+		sorted_files: s_files
+		sorted_dirs:  s_dirs
+		files:        files_arr
+		dirs:         dirs_arr
 	}
 	mut inserted := false
-	r.dir_listing_shards[psi].mu.lock()
-	if existing := r.dir_listing_shards[psi].items[owned_parent] {
-		r.dir_listing_shards[psi].mu.unlock()
-		if owned_parent.len > 0 && owned_parent.is_lit == 0 {
-			unsafe {
-				owned_parent.free()
-			}
-		}
-		return existing
+	if !r.single_threaded {
+		r.dir_listing_shards[psi].mu.lock()
 	}
-	r.dir_listing_shards[psi].items[owned_parent] = loaded
-	inserted = true
-	r.dir_listing_shards[psi].mu.unlock()
+	if existing := r.dir_listing_shards[psi].items[owned_parent] {
+		if existing.fs_gen == cur_gen {
+			if !r.single_threaded {
+				r.dir_listing_shards[psi].mu.unlock()
+			}
+			if owned_parent.len > 0 && owned_parent.is_lit == 0 {
+				unsafe {
+					owned_parent.free()
+				}
+			}
+			return existing
+		}
+		r.dir_listing_shards[psi].items[owned_parent] = loaded
+	} else {
+		r.dir_listing_shards[psi].items[owned_parent] = loaded
+		inserted = true
+	}
+	if !r.single_threaded {
+		r.dir_listing_shards[psi].mu.unlock()
+	}
 	if !inserted && owned_parent.len > 0 && owned_parent.is_lit == 0 {
 		unsafe {
 			owned_parent.free()
@@ -1521,6 +1827,7 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 	if !r.use_local_fs_cache {
 		return r.vfs.directory_exists(path)
 	}
+	cur_gen := r.current_fs_generation()
 	if r.use_case_sensitive_file_names {
 		trimmed := trim_trailing_sep_view(path)
 		parent, base := split_parent_base_view(trimmed)
@@ -1528,28 +1835,43 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 			&& !parent.ends_with('/@types') {
 			if base == 'node_modules' || base == '@types' {
 				psi := dir_shard_for_key(parent)
-				r.dir_listing_shards[psi].mu.rlock()
-				if ent := r.dir_listing_shards[psi].items[parent] {
-					has_sub := ent.state == 2 && sorted_contains_str(ent.dirs, base)
-					r.dir_listing_shards[psi].mu.runlock()
-					return has_sub
+				if !r.single_threaded {
+					r.dir_listing_shards[psi].mu.rlock()
 				}
-				r.dir_listing_shards[psi].mu.runlock()
+				if ent := r.dir_listing_shards[psi].items[parent] {
+					if ent.fs_gen == cur_gen {
+						has_sub := ent.state == 2
+							&& dir_listing_contains(ent.dirs, ent.sorted_dirs, base)
+						if !r.single_threaded {
+							r.dir_listing_shards[psi].mu.runlock()
+						}
+						return has_sub
+					}
+				}
+				if !r.single_threaded {
+					r.dir_listing_shards[psi].mu.runlock()
+				}
 			} else {
 				ent := r.get_or_load_dir_listing(parent)
-				return ent.state == 2 && sorted_contains_str(ent.dirs, base)
+				return ent.state == 2 && dir_listing_contains(ent.dirs, ent.sorted_dirs, base)
 			}
 		}
 	}
 	si := shard_for_key(path)
-	r.fs_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.rlock()
+	}
 	if entry := r.fs_shards[si].items[path] {
-		if entry.dir_state != 0 {
-			r.fs_shards[si].mu.runlock()
+		if entry.dir_state != 0 && entry.dir_gen == cur_gen {
+			if !r.single_threaded {
+				r.fs_shards[si].mu.runlock()
+			}
 			return entry.dir_state == 2
 		}
 	}
-	r.fs_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.runlock()
+	}
 	owned_path := if path.is_lit != 0 && path.len > 0 && unsafe { path.str[path.len] != 0 } {
 		res_heap_clone(path)
 	} else {
@@ -1563,15 +1885,20 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 			}
 		}
 	}
-	r.fs_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.lock()
+	}
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
+	entry.dir_gen = cur_gen
 	entry.dir_state = if v { u8(2) } else { u8(1) }
 	if path !in r.fs_shards[si].items {
 		r.fs_shards[si].items[res_heap_clone(path)] = entry
 	} else {
 		r.fs_shards[si].items[path] = entry
 	}
-	r.fs_shards[si].mu.unlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.unlock()
+	}
 	return v
 }
 
@@ -1580,23 +1907,30 @@ fn (mut r ModuleResolver) cached_file_exists(path string) bool {
 	if !r.use_local_fs_cache {
 		return r.vfs.file_exists(path)
 	}
+	cur_gen := r.current_fs_generation()
 	if r.use_case_sensitive_file_names {
 		parent, base := split_parent_base_view(path)
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := r.get_or_load_dir_listing(parent)
-			return ent.state == 2 && sorted_contains_str(ent.files, base)
+			return ent.state == 2 && dir_listing_contains(ent.files, ent.sorted_files, base)
 		}
 	}
 	si := shard_for_key(path)
-	r.fs_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.rlock()
+	}
 	if entry := r.fs_shards[si].items[path] {
-		if entry.file_state != 0 {
-			r.fs_shards[si].mu.runlock()
+		if entry.file_state != 0 && entry.file_gen == cur_gen {
+			if !r.single_threaded {
+				r.fs_shards[si].mu.runlock()
+			}
 			return entry.file_state == 2
 		}
 	}
-	r.fs_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.runlock()
+	}
 	owned_path := if path.is_lit != 0 && path.len > 0 && unsafe { path.str[path.len] != 0 } {
 		res_heap_clone(path)
 	} else {
@@ -1610,29 +1944,41 @@ fn (mut r ModuleResolver) cached_file_exists(path string) bool {
 			}
 		}
 	}
-	r.fs_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.lock()
+	}
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
+	entry.file_gen = cur_gen
 	entry.file_state = if v { u8(2) } else { u8(1) }
 	if path !in r.fs_shards[si].items {
 		r.fs_shards[si].items[res_heap_clone(path)] = entry
 	} else {
 		r.fs_shards[si].items[path] = entry
 	}
-	r.fs_shards[si].mu.unlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.unlock()
+	}
 	return v
 }
 
 @[inline]
 fn (mut r ModuleResolver) cached_realpath(path string) string {
+	cur_gen := r.current_fs_generation()
 	si := shard_for_key(path)
-	r.fs_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.rlock()
+	}
 	if entry := r.fs_shards[si].items[path] {
-		if entry.realpath_set {
-			r.fs_shards[si].mu.runlock()
+		if entry.realpath_set && entry.real_gen == cur_gen {
+			if !r.single_threaded {
+				r.fs_shards[si].mu.runlock()
+			}
 			return entry.realpath
 		}
 	}
-	r.fs_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.runlock()
+	}
 	raw_real := r.vfs.realpath(path)
 	norm_real := if res_is_clean_abs_posix(raw_real) {
 		raw_real
@@ -1644,8 +1990,11 @@ fn (mut r ModuleResolver) cached_realpath(path string) string {
 	} else {
 		norm_real
 	}
-	r.fs_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.lock()
+	}
 	mut entry := r.fs_shards[si].items[path] or { FsCacheEntry{} }
+	entry.real_gen = cur_gen
 	entry.realpath_set = true
 	entry.realpath = v
 	if path !in r.fs_shards[si].items {
@@ -1653,7 +2002,9 @@ fn (mut r ModuleResolver) cached_realpath(path string) string {
 	} else {
 		r.fs_shards[si].items[path] = entry
 	}
-	r.fs_shards[si].mu.unlock()
+	if !r.single_threaded {
+		r.fs_shards[si].mu.unlock()
+	}
 	return v
 }
 
@@ -1740,30 +2091,51 @@ fn unpack_resolved_module_fields(resolved_file_name string, ext_code u8, flags u
 }
 
 @[direct_array_access]
-fn (mut r ModuleResolver) get_cached_module_into(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, mut out ResolvedModule) u8 {
+fn (mut r ModuleResolver) get_cached_module_into_ex(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, fs_gen u32, ctx_sig u64, mut out ResolvedModule) u8 {
 	m := int(mode)
-	h := hash_module_cache_key(containing_dir, module_name, m, redirect_name)
+	h := hash_module_cache_key_ex(containing_dir, module_name, m, redirect_name, ctx_sig)
 	si := int(h & u64(resolver_cache_shards - 1))
-	r.mod_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.mod_shards[si].mu.rlock()
+	}
 	mut idx_plus1 := r.mod_shards[si].heads.get_or_default(h, 0)
 	for idx_plus1 != 0 {
 		item := &r.mod_shards[si].entries[idx_plus1 - 1]
-		if item.hash == h && int(item.mode) == m && item.module_name == module_name
+		if item.hash == h && item.fs_gen == fs_gen && item.ctx_sig == ctx_sig
+			&& int(item.mode) == m && item.module_name == module_name
 			&& item.containing_dir == containing_dir && item.redirect_name == redirect_name {
 			if (item.flags & mod_cache_empty) != 0 {
-				r.mod_shards[si].mu.runlock()
+				if !r.single_threaded {
+					r.mod_shards[si].mu.runlock()
+				}
 				clear_resolved_module_if_dirty(mut out)
 				return 1
 			}
 			unpack_resolved_module_fields(item.resolved_file_name, item.ext_code, item.flags,
 				item.extra_idx, r.mod_shards[si].extras, mut out)
-			r.mod_shards[si].mu.runlock()
+			if !r.single_threaded {
+				r.mod_shards[si].mu.runlock()
+			}
 			return 2
 		}
 		idx_plus1 = int(item.next) + 1
 	}
-	r.mod_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.mod_shards[si].mu.runlock()
+	}
 	return 0
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) get_cached_module_into(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, mut out ResolvedModule) u8 {
+	ctx_sig := if int(mode) >= 0 && int(mode) < 3 && redirect_name == '' {
+		r.base_ctx_sigs[int(mode)]
+	} else {
+		combine_resolver_ctx_sig(r.base_opts_sig, compute_resolver_cond_sig(&r.compiler_options,
+			mode))
+	}
+	return r.get_cached_module_into_ex(containing_dir, module_name, mode, redirect_name,
+		u32(r.current_fs_generation()), ctx_sig, mut out)
 }
 
 @[direct_array_access]
@@ -1778,18 +2150,36 @@ pub fn (mut r ModuleResolver) get_cached_module(containing_dir string, module_na
 }
 
 @[direct_array_access]
-fn (mut r ModuleResolver) set_cached_module_ptr(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, val &ResolvedModule) {
+fn (mut r ModuleResolver) set_cached_module_ptr_ex(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, fs_gen u32, ctx_sig u64, val &ResolvedModule) {
 	m := int(mode)
-	h := hash_module_cache_key(containing_dir, module_name, m, redirect_name)
+	h := hash_module_cache_key_ex(containing_dir, module_name, m, redirect_name, ctx_sig)
 	si := int(h & u64(resolver_cache_shards - 1))
-	r.mod_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.mod_shards[si].mu.lock()
+	}
 	head_plus1 := r.mod_shards[si].heads.get_or_default(h, 0)
 	mut cur := head_plus1
 	for cur != 0 {
-		item := &r.mod_shards[si].entries[cur - 1]
-		if item.hash == h && int(item.mode) == m && item.module_name == module_name
-			&& item.containing_dir == containing_dir && item.redirect_name == redirect_name {
-			r.mod_shards[si].mu.unlock()
+		mut item := &r.mod_shards[si].entries[cur - 1]
+		if item.hash == h && item.ctx_sig == ctx_sig && int(item.mode) == m
+			&& item.module_name == module_name && item.containing_dir == containing_dir
+			&& item.redirect_name == redirect_name {
+			if item.fs_gen == fs_gen {
+				if !r.single_threaded {
+					r.mod_shards[si].mu.unlock()
+				}
+				return
+			}
+			mut sh_upd := &r.mod_shards[si]
+			rfn, ec, fl, ex_idx := pack_resolved_module_fields(val, mut sh_upd.extras)
+			item.fs_gen = fs_gen
+			item.resolved_file_name = rfn
+			item.extra_idx = ex_idx
+			item.ext_code = ec
+			item.flags = fl
+			if !r.single_threaded {
+				sh_upd.mu.unlock()
+			}
 			return
 		}
 		cur = int(item.next) + 1
@@ -1799,6 +2189,8 @@ fn (mut r ModuleResolver) set_cached_module_ptr(containing_dir string, module_na
 	rfn, ec, fl, ex_idx := pack_resolved_module_fields(val, mut sh.extras)
 	mut slot := unsafe { res_entries_alloc_slot(mut sh.entries) }
 	slot.hash = h
+	slot.fs_gen = fs_gen
+	slot.ctx_sig = ctx_sig
 	slot.containing_dir = containing_dir.clone()
 	slot.module_name = module_name.clone()
 	slot.redirect_name = redirect_name
@@ -1809,7 +2201,21 @@ fn (mut r ModuleResolver) set_cached_module_ptr(containing_dir string, module_na
 	slot.ext_code = ec
 	slot.flags = fl
 	sh.heads.set(h, new_idx + 1)
-	sh.mu.unlock()
+	if !r.single_threaded {
+		sh.mu.unlock()
+	}
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) set_cached_module_ptr(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, val &ResolvedModule) {
+	ctx_sig := if int(mode) >= 0 && int(mode) < 3 && redirect_name == '' {
+		r.base_ctx_sigs[int(mode)]
+	} else {
+		combine_resolver_ctx_sig(r.base_opts_sig, compute_resolver_cond_sig(&r.compiler_options,
+			mode))
+	}
+	r.set_cached_module_ptr_ex(containing_dir, module_name, mode, redirect_name, u32(r.current_fs_generation()),
+		ctx_sig, val)
 }
 
 @[direct_array_access]
@@ -1831,50 +2237,96 @@ fn hash_nonrel_cache_key(chain_sig u64, chain_len int, scope_dir string, in_nm b
 	return h
 }
 
+@[direct_array_access; inline]
+fn hash_nonrel_cache_key_ex(chain_sig u64, chain_len int, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, ctx_sig u64) u64 {
+	mut h := hash_nonrel_cache_key(chain_sig, chain_len, scope_dir, in_nm, module_name,
+		mode, redirect_name)
+	h = mem.hash_u64(h ^ ctx_sig)
+	return h
+}
+
 @[direct_array_access]
-fn (mut r ModuleResolver) get_cached_nonrel_into(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, mut out ResolvedModule) u8 {
-	h := hash_nonrel_cache_key(chain_sig, chain_len, scope_dir, in_nm, module_name, mode,
-		redirect_name)
+fn (mut r ModuleResolver) get_cached_nonrel_into_ex(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, fs_gen u32, ctx_sig u64, mut out ResolvedModule) u8 {
+	h := hash_nonrel_cache_key_ex(chain_sig, chain_len, scope_dir, in_nm, module_name,
+		mode, redirect_name, ctx_sig)
 	si := int(h & u64(resolver_cache_shards - 1))
-	r.nonrel_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.nonrel_shards[si].mu.rlock()
+	}
 	mut cur := r.nonrel_shards[si].heads.get_or_default(h, 0)
 	for cur != 0 {
 		item := &r.nonrel_shards[si].entries[cur - 1]
-		if item.hash == h && item.chain_sig == chain_sig && item.chain_len == chain_len
+		if item.hash == h && item.fs_gen == fs_gen && item.ctx_sig == ctx_sig
+			&& item.chain_sig == chain_sig && item.chain_len == chain_len
 			&& item.in_nm == in_nm && int(item.mode) == mode && item.module_name == module_name
 			&& item.top_nm == top_nm && item.scope_dir == scope_dir
 			&& item.redirect_name == redirect_name {
 			if (item.flags & mod_cache_empty) != 0 {
-				r.nonrel_shards[si].mu.runlock()
+				if !r.single_threaded {
+					r.nonrel_shards[si].mu.runlock()
+				}
 				clear_resolved_module_if_dirty(mut out)
 				return 1
 			}
 			unpack_resolved_module_fields(item.resolved_file_name, item.ext_code, item.flags,
 				item.extra_idx, r.nonrel_shards[si].extras, mut out)
-			r.nonrel_shards[si].mu.runlock()
+			if !r.single_threaded {
+				r.nonrel_shards[si].mu.runlock()
+			}
 			return 2
 		}
 		cur = int(item.next) + 1
 	}
-	r.nonrel_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.nonrel_shards[si].mu.runlock()
+	}
 	return 0
 }
 
 @[direct_array_access]
-fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, val &ResolvedModule) {
-	h := hash_nonrel_cache_key(chain_sig, chain_len, scope_dir, in_nm, module_name, mode,
-		redirect_name)
+fn (mut r ModuleResolver) get_cached_nonrel_into(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, mut out ResolvedModule) u8 {
+	ctx_sig := if mode >= 0 && mode < 3 && redirect_name == '' {
+		r.base_ctx_sigs[mode]
+	} else {
+		combine_resolver_ctx_sig(r.base_opts_sig, compute_resolver_cond_sig(&r.compiler_options,
+			unsafe { ResolutionMode(mode) }))
+	}
+	return r.get_cached_nonrel_into_ex(chain_sig, chain_len, top_nm, scope_dir, in_nm,
+		module_name, mode, redirect_name, u32(r.current_fs_generation()), ctx_sig, mut out)
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) set_cached_nonrel_ptr_ex(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, fs_gen u32, ctx_sig u64, val &ResolvedModule) {
+	h := hash_nonrel_cache_key_ex(chain_sig, chain_len, scope_dir, in_nm, module_name,
+		mode, redirect_name, ctx_sig)
 	si := int(h & u64(resolver_cache_shards - 1))
-	r.nonrel_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.nonrel_shards[si].mu.lock()
+	}
 	head_plus1 := r.nonrel_shards[si].heads.get_or_default(h, 0)
 	mut cur := head_plus1
 	for cur != 0 {
-		item := &r.nonrel_shards[si].entries[cur - 1]
-		if item.hash == h && item.chain_sig == chain_sig && item.chain_len == chain_len
-			&& item.in_nm == in_nm && int(item.mode) == mode && item.module_name == module_name
-			&& item.top_nm == top_nm && item.scope_dir == scope_dir
-			&& item.redirect_name == redirect_name {
-			r.nonrel_shards[si].mu.unlock()
+		mut item := &r.nonrel_shards[si].entries[cur - 1]
+		if item.hash == h && item.ctx_sig == ctx_sig && item.chain_sig == chain_sig
+			&& item.chain_len == chain_len && item.in_nm == in_nm && int(item.mode) == mode
+			&& item.module_name == module_name && item.top_nm == top_nm
+			&& item.scope_dir == scope_dir && item.redirect_name == redirect_name {
+			if item.fs_gen == fs_gen {
+				if !r.single_threaded {
+					r.nonrel_shards[si].mu.unlock()
+				}
+				return
+			}
+			mut sh_upd := &r.nonrel_shards[si]
+			rfn, ec, fl, ex_idx := pack_resolved_module_fields(val, mut sh_upd.extras)
+			item.fs_gen = fs_gen
+			item.resolved_file_name = rfn
+			item.extra_idx = ex_idx
+			item.ext_code = ec
+			item.flags = fl
+			if !r.single_threaded {
+				sh_upd.mu.unlock()
+			}
 			return
 		}
 		cur = int(item.next) + 1
@@ -1884,6 +2336,8 @@ fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, to
 	rfn, ec, fl, ex_idx := pack_resolved_module_fields(val, mut sh.extras)
 	mut slot := unsafe { res_entries_alloc_slot(mut sh.entries) }
 	slot.hash = h
+	slot.fs_gen = fs_gen
+	slot.ctx_sig = ctx_sig
 	slot.chain_sig = chain_sig
 	slot.chain_len = chain_len
 	slot.top_nm = top_nm
@@ -1898,7 +2352,21 @@ fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, to
 	slot.ext_code = ec
 	slot.flags = fl
 	sh.heads.set(h, new_idx + 1)
-	sh.mu.unlock()
+	if !r.single_threaded {
+		sh.mu.unlock()
+	}
+}
+
+@[direct_array_access]
+fn (mut r ModuleResolver) set_cached_nonrel_ptr(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, val &ResolvedModule) {
+	ctx_sig := if mode >= 0 && mode < 3 && redirect_name == '' {
+		r.base_ctx_sigs[mode]
+	} else {
+		combine_resolver_ctx_sig(r.base_opts_sig, compute_resolver_cond_sig(&r.compiler_options,
+			unsafe { ResolutionMode(mode) }))
+	}
+	r.set_cached_nonrel_ptr_ex(chain_sig, chain_len, top_nm, scope_dir, in_nm, module_name,
+		mode, redirect_name, u32(r.current_fs_generation()), ctx_sig, val)
 }
 
 @[direct_array_access]
@@ -2070,14 +2538,231 @@ pub fn (mut r ModuleResolver) resolve_module_name_into(module_name string, conta
 	return out.is_resolved()
 }
 
+struct ModInflightAcquire {
+	slot     &ModInflightSlot = unsafe { nil }
+	waited   bool
+	cache_ok bool
+}
+
+struct NonRelInflightAcquire {
+	slot      &NonRelInflightSlot = unsafe { nil }
+	waited    bool
+	cache_hit u8
+}
+
+fn (mut r ModuleResolver) acquire_or_wait_mod_inflight(h u64, fs_gen u32, ctx_sig u64, containing_dir string, module_name string, mode ResolutionMode, redirect_name string, mut out ResolvedModule) ModInflightAcquire {
+	msi := int(h & resolver_inflight_mask)
+	m := u8(int(mode))
+	mut sh := &r.mod_inflight_shards[msi]
+	sh.mu.lock()
+	if sh.active.len > 0 {
+		for idx in 0 .. sh.active.len {
+			mut s := sh.active[idx]
+			if s.hash == h && s.fs_gen == fs_gen && s.ctx_sig == ctx_sig && s.mode == m
+				&& s.module_name == module_name && s.containing_dir == containing_dir
+				&& s.redirect_name == redirect_name {
+				if isnil(s.sem) {
+					s.sem = sync.new_semaphore()
+				}
+				s.waiters++
+				s.pending_refs++
+				sem := s.sem
+				sh.mu.unlock()
+				sem.wait()
+				sh.mu.lock()
+				s.pending_refs--
+				if s.pending_refs == 0 {
+					sh.free_slots << s
+				}
+				sh.mu.unlock()
+				hit := r.get_cached_module_into_ex(containing_dir, module_name, mode,
+					redirect_name, fs_gen, ctx_sig, mut out)
+				return ModInflightAcquire{
+					waited:   true
+					cache_ok: hit != 0
+				}
+			}
+		}
+	}
+	mut slot := if sh.free_slots.len > 0 {
+		popped := sh.free_slots[sh.free_slots.len - 1]
+		sh.free_slots.len--
+		popped
+	} else {
+		&ModInflightSlot{}
+	}
+	slot.hash = h
+	slot.fs_gen = fs_gen
+	slot.ctx_sig = ctx_sig
+	slot.containing_dir = containing_dir
+	slot.module_name = module_name
+	slot.redirect_name = redirect_name
+	slot.mode = m
+	slot.waiters = 0
+	slot.pending_refs = 0
+	sh.active << slot
+	sh.mu.unlock()
+	return ModInflightAcquire{
+		slot: slot
+	}
+}
+
+fn (mut r ModuleResolver) complete_mod_inflight(h u64, slot_in &ModInflightSlot) {
+	if isnil(slot_in) {
+		return
+	}
+	mut slot := unsafe { slot_in }
+	msi := int(h & resolver_inflight_mask)
+	mut sh := &r.mod_inflight_shards[msi]
+	sh.mu.lock()
+	for idx, s in sh.active {
+		if s == slot {
+			last := sh.active.len - 1
+			if idx != last {
+				sh.active[idx] = sh.active[last]
+			}
+			sh.active.len--
+			break
+		}
+	}
+	w := slot.waiters
+	sem := slot.sem
+	slot.containing_dir = ''
+	slot.module_name = ''
+	slot.redirect_name = ''
+	if slot.pending_refs == 0 {
+		sh.free_slots << slot
+	}
+	sh.mu.unlock()
+	if w > 0 && !isnil(sem) {
+		for _ in 0 .. w {
+			sem.post()
+		}
+	}
+}
+
+fn (mut r ModuleResolver) acquire_or_wait_nonrel_inflight(h u64, fs_gen u32, ctx_sig u64, chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, mut out ResolvedModule) NonRelInflightAcquire {
+	nrsi := int(h & resolver_inflight_mask)
+	m := u8(mode)
+	mut sh := &r.nonrel_inflight_shards[nrsi]
+	sh.mu.lock()
+	if sh.active.len > 0 {
+		for idx in 0 .. sh.active.len {
+			mut s := sh.active[idx]
+			if s.hash == h && s.fs_gen == fs_gen && s.ctx_sig == ctx_sig
+				&& s.chain_sig == chain_sig && s.chain_len == chain_len && s.in_nm == in_nm
+				&& s.mode == m && s.module_name == module_name && s.top_nm == top_nm
+				&& s.scope_dir == scope_dir && s.redirect_name == redirect_name {
+				if isnil(s.sem) {
+					s.sem = sync.new_semaphore()
+				}
+				s.waiters++
+				s.pending_refs++
+				sem := s.sem
+				sh.mu.unlock()
+				sem.wait()
+				sh.mu.lock()
+				s.pending_refs--
+				if s.pending_refs == 0 {
+					sh.free_slots << s
+				}
+				sh.mu.unlock()
+				hit := r.get_cached_nonrel_into_ex(chain_sig, chain_len, top_nm, scope_dir,
+					in_nm, module_name, mode, redirect_name, fs_gen, ctx_sig, mut out)
+				return NonRelInflightAcquire{
+					waited:    true
+					cache_hit: hit
+				}
+			}
+		}
+	}
+	mut slot := if sh.free_slots.len > 0 {
+		popped := sh.free_slots[sh.free_slots.len - 1]
+		sh.free_slots.len--
+		popped
+	} else {
+		&NonRelInflightSlot{}
+	}
+	slot.hash = h
+	slot.fs_gen = fs_gen
+	slot.ctx_sig = ctx_sig
+	slot.chain_sig = chain_sig
+	slot.chain_len = chain_len
+	slot.top_nm = top_nm
+	slot.scope_dir = scope_dir
+	slot.module_name = module_name
+	slot.redirect_name = redirect_name
+	slot.mode = m
+	slot.in_nm = in_nm
+	slot.waiters = 0
+	slot.pending_refs = 0
+	sh.active << slot
+	sh.mu.unlock()
+	return NonRelInflightAcquire{
+		slot: slot
+	}
+}
+
+fn (mut r ModuleResolver) complete_nonrel_inflight(h u64, slot_in &NonRelInflightSlot) {
+	if isnil(slot_in) {
+		return
+	}
+	mut slot := unsafe { slot_in }
+	nrsi := int(h & resolver_inflight_mask)
+	mut sh := &r.nonrel_inflight_shards[nrsi]
+	sh.mu.lock()
+	for idx, s in sh.active {
+		if s == slot {
+			last := sh.active.len - 1
+			if idx != last {
+				sh.active[idx] = sh.active[last]
+			}
+			sh.active.len--
+			break
+		}
+	}
+	w := slot.waiters
+	sem := slot.sem
+	slot.top_nm = ''
+	slot.scope_dir = ''
+	slot.module_name = ''
+	slot.redirect_name = ''
+	if slot.pending_refs == 0 {
+		sh.free_slots << slot
+	}
+	sh.mu.unlock()
+	if w > 0 && !isnil(sem) {
+		for _ in 0 .. w {
+			sem.post()
+		}
+	}
+}
+
 fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name string, containing_file string, resolution_mode ResolutionMode, redirect ?ResolvedProjectRef, mut out ResolvedModule) []TraceEntry {
 	containing_dir, dir_borrowed := res_dir_view_checked(containing_file)
 	redirect_name := if red := redirect { red.config_name } else { '' }
 	trace_enabled := r.compiler_options.trace_resolution.is_true()
+	opts_ptr := if red := redirect {
+		&red.compiler_options
+	} else {
+		&r.compiler_options
+	}
+	mut cur_fs_gen := u32(r.current_fs_generation())
+	ctx_sig := if redirect == none && int(resolution_mode) >= 0 && int(resolution_mode) < 3 {
+		r.base_ctx_sigs[int(resolution_mode)]
+	} else {
+		opts_sig := if redirect != none {
+			compute_resolver_opts_sig(opts_ptr, r.typings_location, r.extra_extensions)
+		} else {
+			r.base_opts_sig
+		}
+		cond_sig := compute_resolver_cond_sig(opts_ptr, resolution_mode)
+		combine_resolver_ctx_sig(opts_sig, cond_sig)
+	}
 
 	if !trace_enabled {
-		if r.get_cached_module_into(containing_dir, module_name, resolution_mode, redirect_name, mut
-			out) != 0 {
+		if r.get_cached_module_into_ex(containing_dir, module_name, resolution_mode, redirect_name,
+			cur_fs_gen, ctx_sig, mut out) != 0 {
 			res_free_unowned(containing_dir, dir_borrowed)
 			return empty_trace_entries
 		}
@@ -2089,11 +2774,6 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 	mut resolve_json := false
 	mut node_features := 0
 	mut node_conds := []string{}
-	opts_ptr := if red := redirect {
-		&red.compiler_options
-	} else {
-		&r.compiler_options
-	}
 	eff_kind = if opts_ptr.module_resolution == .classic
 		|| opts_ptr.module_resolution == .node10 {
 		opts_ptr.module_resolution
@@ -2111,6 +2791,23 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 	can_nonrel := !trace_enabled && effective_kind != .classic
 		&& r.typings_location == '' && res_is_clean_abs_posix(containing_dir)
 		&& !fs.is_external_module_name_relative(module_name) && !module_name.starts_with('#')
+	mut mod_h := u64(0)
+	mut mod_slot := unsafe { &ModInflightSlot(nil) }
+	if !trace_enabled && !r.single_threaded && !can_nonrel {
+		mod_h = hash_module_cache_key_ex(containing_dir, module_name, int(resolution_mode),
+			redirect_name, ctx_sig)
+		acq := r.acquire_or_wait_mod_inflight(mod_h, cur_fs_gen, ctx_sig, containing_dir,
+			module_name, resolution_mode, redirect_name, mut out)
+		if acq.waited && acq.cache_ok {
+			res_free_unowned(containing_dir, dir_borrowed)
+			return empty_trace_entries
+		}
+		mod_slot = acq.slot
+		if acq.waited && !acq.cache_ok {
+			cur_fs_gen = u32(r.current_fs_generation())
+		}
+	}
+
 	mut nonrel_chain := unsafe { empty_nm_chain }
 	mut has_nonrel_chain := false
 	mut nonrel_chain_sig := u64(0)
@@ -2118,6 +2815,8 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 	mut nonrel_top_nm := ''
 	mut nonrel_scope_dir := ''
 	mut nonrel_in_nm := false
+	mut nr_h := u64(0)
+	mut nr_slot := unsafe { &NonRelInflightSlot(nil) }
 	if can_nonrel {
 		mut has_nm_seg := false
 		nonrel_chain, nonrel_chain_sig, nonrel_top_nm, nonrel_scope_dir, has_nm_seg = r.get_or_build_nm_chain_full(containing_dir)
@@ -2126,14 +2825,39 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 		if nonrel_scope_dir != '' {
 			nonrel_in_nm = allow_js_opt && has_nm_seg
 		}
-		nr_hit := r.get_cached_nonrel_into(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
-			nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name, mut
-			out)
+		nr_h = hash_nonrel_cache_key_ex(nonrel_chain_sig, nonrel_chain_len, nonrel_scope_dir,
+			nonrel_in_nm, module_name, int(resolution_mode), redirect_name, ctx_sig)
+		nr_hit := r.get_cached_nonrel_into_ex(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+			nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name,
+			cur_fs_gen, ctx_sig, mut out)
 		if nr_hit != 0 {
-			r.set_cached_module_ptr(containing_dir, module_name, resolution_mode, redirect_name,
-				if nr_hit == 1 { unsafe { &ResolvedModule(nil) } } else { &out })
+			r.set_cached_module_ptr_ex(containing_dir, module_name, resolution_mode, redirect_name,
+				cur_fs_gen, ctx_sig, if nr_hit == 1 {
+					unsafe { &ResolvedModule(nil) }
+				} else {
+					&out
+				})
 			res_free_unowned(containing_dir, dir_borrowed)
 			return empty_trace_entries
+		}
+		if !r.single_threaded {
+			nr_acq := r.acquire_or_wait_nonrel_inflight(nr_h, cur_fs_gen, ctx_sig, nonrel_chain_sig,
+				nonrel_chain_len, nonrel_top_nm, nonrel_scope_dir, nonrel_in_nm, module_name,
+				int(resolution_mode), redirect_name, mut out)
+			if nr_acq.waited && nr_acq.cache_hit != 0 {
+				r.set_cached_module_ptr_ex(containing_dir, module_name, resolution_mode,
+					redirect_name, cur_fs_gen, ctx_sig, if nr_acq.cache_hit == 1 {
+						unsafe { &ResolvedModule(nil) }
+					} else {
+						&out
+					})
+				res_free_unowned(containing_dir, dir_borrowed)
+				return empty_trace_entries
+			}
+			nr_slot = nr_acq.slot
+			if nr_acq.waited && nr_acq.cache_hit == 0 {
+				cur_fs_gen = u32(r.current_fs_generation())
+			}
 		}
 	}
 	if eff_kind != .node10 && eff_kind != .classic {
@@ -2256,13 +2980,27 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 	if r.typings_location == '' || fs.is_external_module_name_relative(module_name)
 		|| (result.resolved_file_name != '' && (fs.has_ts_file_extension(result.resolved_file_name)
 			|| fs.has_json_file_extension(result.resolved_file_name))) {
-		if can_nonrel {
-			r.set_cached_nonrel_ptr(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
-				nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode), redirect_name,
-				&result)
+		if !trace_enabled {
+			if can_nonrel {
+				r.set_cached_nonrel_ptr_ex(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+					nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode),
+					redirect_name, cur_fs_gen, ctx_sig, &result)
+				r.complete_nonrel_inflight(nr_h, nr_slot)
+			}
+			r.set_cached_module_ptr_ex(containing_dir, module_name, resolution_mode, redirect_name,
+				cur_fs_gen, ctx_sig, &result)
+			if !can_nonrel {
+				r.complete_mod_inflight(mod_h, mod_slot)
+			}
+		} else {
+			if can_nonrel {
+				r.set_cached_nonrel_ptr_ex(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+					nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode),
+					redirect_name, cur_fs_gen, ctx_sig, &result)
+			}
+			r.set_cached_module_ptr_ex(containing_dir, module_name, resolution_mode, redirect_name,
+				cur_fs_gen, ctx_sig, &result)
 		}
-		r.set_cached_module_ptr(containing_dir, module_name, resolution_mode, redirect_name,
-			&result)
 		res_free_unowned(containing_dir, dir_borrowed)
 		if is_empty_unresolved_module(&result) {
 			clear_resolved_module_if_dirty(mut out)
@@ -2274,12 +3012,27 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 
 	final_result := r.try_resolve_from_typings_location(module_name, containing_dir, result,
 		trace_enabled)
-	if can_nonrel {
-		r.set_cached_nonrel_ptr(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm, nonrel_scope_dir,
-			nonrel_in_nm, module_name, int(resolution_mode), redirect_name, &final_result)
+	if !trace_enabled {
+		if can_nonrel {
+			r.set_cached_nonrel_ptr_ex(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+				nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode),
+				redirect_name, cur_fs_gen, ctx_sig, &final_result)
+			r.complete_nonrel_inflight(nr_h, nr_slot)
+		}
+		r.set_cached_module_ptr_ex(containing_dir, module_name, resolution_mode, redirect_name,
+			cur_fs_gen, ctx_sig, &final_result)
+		if !can_nonrel {
+			r.complete_mod_inflight(mod_h, mod_slot)
+		}
+	} else {
+		if can_nonrel {
+			r.set_cached_nonrel_ptr_ex(nonrel_chain_sig, nonrel_chain_len, nonrel_top_nm,
+				nonrel_scope_dir, nonrel_in_nm, module_name, int(resolution_mode),
+				redirect_name, cur_fs_gen, ctx_sig, &final_result)
+		}
+		r.set_cached_module_ptr_ex(containing_dir, module_name, resolution_mode, redirect_name,
+			cur_fs_gen, ctx_sig, &final_result)
 	}
-	r.set_cached_module_ptr(containing_dir, module_name, resolution_mode, redirect_name,
-		&final_result)
 	res_free_unowned(containing_dir, dir_borrowed)
 	if is_empty_unresolved_module(&final_result) {
 		clear_resolved_module_if_dirty(mut out)
@@ -2337,7 +3090,9 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 	h := hash_type_ref_key(containing_dir, type_ref_name, mode_int, redirect_name, from_inferred)
 	si := int(h & u64(resolver_cache_shards - 1))
 	if !trace_enabled {
-		r.type_shards[si].mu.rlock()
+		if !r.single_threaded {
+			r.type_shards[si].mu.rlock()
+		}
 		mut cur := r.type_shards[si].heads.get_or_default(h, 0)
 		for cur != 0 {
 			item := &r.type_shards[si].entries[cur - 1]
@@ -2345,13 +3100,17 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 				&& item.from_inferred == from_inferred && item.type_ref_name == type_ref_name
 				&& item.containing_dir == containing_dir && item.redirect_name == redirect_name {
 				cached := item.val
-				r.type_shards[si].mu.runlock()
+				if !r.single_threaded {
+					r.type_shards[si].mu.runlock()
+				}
 				res_free_unowned(containing_dir, dir_borrowed)
 				return cached, empty_trace_entries
 			}
 			cur = int(item.next) + 1
 		}
-		r.type_shards[si].mu.runlock()
+		if !r.single_threaded {
+			r.type_shards[si].mu.runlock()
+		}
 	}
 
 	type_roots, from_config := opts.get_effective_type_roots(r.current_directory)
@@ -2374,7 +3133,9 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 	}
 
 	res := state.resolve_type_reference_directive(type_roots, from_config, from_inferred)
-	r.type_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.type_shards[si].mu.lock()
+	}
 	head_plus1 := r.type_shards[si].heads.get_or_default(h, 0)
 	new_idx := r.type_shards[si].entries.len
 	res_entries_push(mut r.type_shards[si].entries, TypeRefCacheItem{
@@ -2388,7 +3149,9 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 		from_inferred:  from_inferred
 	})
 	r.type_shards[si].heads.set(h, new_idx + 1)
-	r.type_shards[si].mu.unlock()
+	if !r.single_threaded {
+		r.type_shards[si].mu.unlock()
+	}
 	res_free_unowned(containing_dir, dir_borrowed)
 	return res, state.traces
 }
@@ -2664,6 +3427,7 @@ mut:
 	next_dir_slot                u8
 	ext_probe_buf                [256]u8
 	ext_files                    []string
+	ext_files_sorted             bool
 	ext_stem                     string
 	ext_use_listed               bool
 }
@@ -2709,7 +3473,7 @@ fn (mut s ResolutionState) cached_dir_exists(path string) bool {
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := s.dir_listing_for(parent)
-			return ent.state == 2 && sorted_contains_str(ent.dirs, base)
+			return ent.state == 2 && dir_listing_contains(ent.dirs, ent.sorted_dirs, base)
 		}
 	}
 	return s.resolver.cached_dir_exists(path)
@@ -2722,7 +3486,8 @@ fn (mut s ResolutionState) cached_file_exists(path string) bool {
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
 			ent := s.dir_listing_for(parent)
-			return ent.state == 2 && ent.files.len > 0 && sorted_contains_str(ent.files, base)
+			return ent.state == 2 && ent.files.len > 0
+				&& dir_listing_contains(ent.files, ent.sorted_files, base)
 		}
 	}
 	return s.resolver.cached_file_exists(path)
@@ -3105,16 +3870,21 @@ fn (mut r ModuleResolver) get_cached_pkg_scope(directory string) (bool, ?&InfoCa
 	if r.typings_location != '' || directory == '' {
 		return false, none
 	}
+	cur_gen := r.current_fs_generation()
 	h := hash_str64(directory)
 	si := int(h & u64(resolver_cache_shards - 1))
-	r.pkg_scope_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.pkg_scope_shards[si].mu.rlock()
+	}
 	mut cur := r.pkg_scope_shards[si].heads.get_or_default(h, 0)
 	for cur != 0 {
 		item := &r.pkg_scope_shards[si].entries[cur - 1]
-		if item.hash == h && item.dir == directory {
+		if item.hash == h && item.fs_gen == cur_gen && item.dir == directory {
 			found := item.found
 			info := item.info
-			r.pkg_scope_shards[si].mu.runlock()
+			if !r.single_threaded {
+				r.pkg_scope_shards[si].mu.runlock()
+			}
 			if found {
 				return true, info
 			}
@@ -3122,7 +3892,9 @@ fn (mut r ModuleResolver) get_cached_pkg_scope(directory string) (bool, ?&InfoCa
 		}
 		cur = int(item.next) + 1
 	}
-	r.pkg_scope_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.pkg_scope_shards[si].mu.runlock()
+	}
 	return false, none
 }
 
@@ -3132,16 +3904,21 @@ fn (mut s ResolutionState) get_package_scope_for_path(directory string) ?&InfoCa
 		if directory == '' {
 			return none
 		}
+		cur_gen := s.resolver.current_fs_generation()
 		h := hash_str64(directory)
 		si := int(h & u64(resolver_cache_shards - 1))
-		s.resolver.pkg_scope_shards[si].mu.rlock()
+		if !s.resolver.single_threaded {
+			s.resolver.pkg_scope_shards[si].mu.rlock()
+		}
 		mut cur := s.resolver.pkg_scope_shards[si].heads.get_or_default(h, 0)
 		for cur != 0 {
 			item := &s.resolver.pkg_scope_shards[si].entries[cur - 1]
-			if item.hash == h && item.dir == directory {
+			if item.hash == h && item.fs_gen == cur_gen && item.dir == directory {
 				found := item.found
 				info := item.info
-				s.resolver.pkg_scope_shards[si].mu.runlock()
+				if !s.resolver.single_threaded {
+					s.resolver.pkg_scope_shards[si].mu.runlock()
+				}
 				if found {
 					return info
 				}
@@ -3149,7 +3926,9 @@ fn (mut s ResolutionState) get_package_scope_for_path(directory string) ?&InfoCa
 			}
 			cur = int(item.next) + 1
 		}
-		s.resolver.pkg_scope_shards[si].mu.runlock()
+		if !s.resolver.single_threaded {
+			s.resolver.pkg_scope_shards[si].mu.runlock()
+		}
 
 		mut res := ?&InfoCacheEntry(none)
 		is_container := directory.ends_with('/node_modules') || directory == 'node_modules'
@@ -3166,28 +3945,44 @@ fn (mut s ResolutionState) get_package_scope_for_path(directory string) ?&InfoCa
 			}
 			res_free_unowned(parent, parent_borrowed)
 		}
-		s.resolver.pkg_scope_shards[si].mu.lock()
+		if !s.resolver.single_threaded {
+			s.resolver.pkg_scope_shards[si].mu.lock()
+		}
 		head_plus1 := s.resolver.pkg_scope_shards[si].heads.get_or_default(h, 0)
 		mut c2 := head_plus1
+		has_res := if _ := res { true } else { false }
 		for c2 != 0 {
-			item := &s.resolver.pkg_scope_shards[si].entries[c2 - 1]
+			mut item := &s.resolver.pkg_scope_shards[si].entries[c2 - 1]
 			if item.hash == h && item.dir == directory {
-				s.resolver.pkg_scope_shards[si].mu.unlock()
+				if item.fs_gen == cur_gen {
+					if !s.resolver.single_threaded {
+						s.resolver.pkg_scope_shards[si].mu.unlock()
+					}
+					return res
+				}
+				item.fs_gen = cur_gen
+				item.info = res
+				item.found = has_res
+				if !s.resolver.single_threaded {
+					s.resolver.pkg_scope_shards[si].mu.unlock()
+				}
 				return res
 			}
 			c2 = int(item.next) + 1
 		}
 		new_idx := s.resolver.pkg_scope_shards[si].entries.len
-		has_res := if _ := res { true } else { false }
 		res_entries_push(mut s.resolver.pkg_scope_shards[si].entries, PkgScopeCacheItem{
-			hash:  h
-			dir:   res_heap_clone(directory)
-			info:  res
-			next:  i32(head_plus1 - 1)
-			found: has_res
+			hash:   h
+			fs_gen: cur_gen
+			dir:    res_heap_clone(directory)
+			info:   res
+			next:   i32(head_plus1 - 1)
+			found:  has_res
 		})
 		s.resolver.pkg_scope_shards[si].heads.set(h, new_idx + 1)
-		s.resolver.pkg_scope_shards[si].mu.unlock()
+		if !s.resolver.single_threaded {
+			s.resolver.pkg_scope_shards[si].mu.unlock()
+		}
 		return res
 	}
 	mut dir := directory
@@ -3619,24 +4414,31 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_info(containing_dir string) ([]N
 
 @[direct_array_access]
 fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]NmDirPair, u64, string, string, bool) {
+	cur_gen := r.current_fs_generation()
 	h := hash_str64(containing_dir)
 	si := int(h & u64(resolver_cache_shards - 1))
-	r.nm_chain_shards[si].mu.rlock()
+	if !r.single_threaded {
+		r.nm_chain_shards[si].mu.rlock()
+	}
 	mut cur := r.nm_chain_shards[si].heads.get_or_default(h, 0)
 	for cur != 0 {
 		item := &r.nm_chain_shards[si].entries[cur - 1]
-		if item.hash == h && item.dir == containing_dir {
+		if item.hash == h && item.fs_gen == cur_gen && item.dir == containing_dir {
 			res := item.chain
 			sig := item.chain_sig
 			top := item.top_nm
 			sdir := item.scope_dir
 			hnm := item.has_nm_seg
-			r.nm_chain_shards[si].mu.runlock()
+			if !r.single_threaded {
+				r.nm_chain_shards[si].mu.runlock()
+			}
 			return res, sig, top, sdir, hnm
 		}
 		cur = int(item.next) + 1
 	}
-	r.nm_chain_shards[si].mu.runlock()
+	if !r.single_threaded {
+		r.nm_chain_shards[si].mu.runlock()
+	}
 
 	parent, parent_borrowed := res_dir_view_checked(containing_dir)
 	mut parent_chain := []NmDirPair{}
@@ -3711,44 +4513,61 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]N
 	}
 	has_nm_seg := containing_dir.contains('/node_modules/')
 
-	r.nm_chain_shards[si].mu.lock()
+	if !r.single_threaded {
+		r.nm_chain_shards[si].mu.lock()
+	}
 	head_plus1 := r.nm_chain_shards[si].heads.get_or_default(h, 0)
 	mut c2 := head_plus1
 	for c2 != 0 {
-		item := &r.nm_chain_shards[si].entries[c2 - 1]
+		mut item := &r.nm_chain_shards[si].entries[c2 - 1]
 		if item.hash == h && item.dir == containing_dir {
-			res := item.chain
-			sig := item.chain_sig
-			top := item.top_nm
-			sdir := item.scope_dir
-			hnm := item.has_nm_seg
-			r.nm_chain_shards[si].mu.unlock()
-			if has_local {
-				$if !gcboehm ? {
-					if local_pair.nm_dir.len > 0 && local_pair.nm_dir.is_lit == 0 {
-						unsafe {
-							local_pair.nm_dir.free()
+			if item.fs_gen == cur_gen {
+				res := item.chain
+				sig := item.chain_sig
+				top := item.top_nm
+				sdir := item.scope_dir
+				hnm := item.has_nm_seg
+				if !r.single_threaded {
+					r.nm_chain_shards[si].mu.unlock()
+				}
+				if has_local {
+					$if !gcboehm ? {
+						if local_pair.nm_dir.len > 0 && local_pair.nm_dir.is_lit == 0 {
+							unsafe {
+								local_pair.nm_dir.free()
+							}
 						}
-					}
-					if local_pair.types_dir.len > 0 && local_pair.types_dir.is_lit == 0 {
-						unsafe {
-							local_pair.types_dir.free()
+						if local_pair.types_dir.len > 0 && local_pair.types_dir.is_lit == 0 {
+							unsafe {
+								local_pair.types_dir.free()
+							}
 						}
-					}
-					if chain.cap > 0 {
-						unsafe {
-							chain.free()
+						if chain.cap > 0 {
+							unsafe {
+								chain.free()
+							}
 						}
 					}
 				}
+				return res, sig, top, sdir, hnm
 			}
-			return res, sig, top, sdir, hnm
+			item.fs_gen = cur_gen
+			item.chain = chain
+			item.chain_sig = csig
+			item.top_nm = top_nm
+			item.scope_dir = scope_dir
+			item.has_nm_seg = has_nm_seg
+			if !r.single_threaded {
+				r.nm_chain_shards[si].mu.unlock()
+			}
+			return chain, csig, top_nm, scope_dir, has_nm_seg
 		}
 		c2 = int(item.next) + 1
 	}
 	new_idx := r.nm_chain_shards[si].entries.len
 	res_entries_push(mut r.nm_chain_shards[si].entries, NmChainCacheItem{
 		hash:       h
+		fs_gen:     cur_gen
 		dir:        res_heap_clone(containing_dir)
 		chain:      chain
 		chain_sig:  csig
@@ -3758,7 +4577,9 @@ fn (mut r ModuleResolver) get_or_build_nm_chain_full(containing_dir string) ([]N
 		has_nm_seg: has_nm_seg
 	})
 	r.nm_chain_shards[si].heads.set(h, new_idx + 1)
-	r.nm_chain_shards[si].mu.unlock()
+	if !r.single_threaded {
+		r.nm_chain_shards[si].mu.unlock()
+	}
 	return chain, csig, top_nm, scope_dir, has_nm_seg
 }
 
@@ -4370,13 +5191,16 @@ fn (mut s ResolutionState) try_adding_extensions_checked(extensionless string, e
 				}
 				prev_listed := s.ext_use_listed
 				prev_files := s.ext_files
+				prev_sorted := s.ext_files_sorted
 				prev_stem := s.ext_stem
 				s.ext_use_listed = true
 				s.ext_files = ent.files
+				s.ext_files_sorted = ent.sorted_files
 				s.ext_stem = stem
 				res := s.try_adding_extensions_dispatch(extensionless, exts, orig_ext)
 				s.ext_use_listed = prev_listed
 				s.ext_files = prev_files
+				s.ext_files_sorted = prev_sorted
 				s.ext_stem = prev_stem
 				return res
 			}
@@ -4528,7 +5352,7 @@ fn (mut s ResolutionState) try_extension(ext string, extensionless string, resol
 		probe, ok_probe := stack_join_suffix_ptr(unsafe { &s.ext_probe_buf[0] }, 256,
 			s.ext_stem, ext)
 		if ok_probe {
-			if sorted_contains_str(s.ext_files, probe) {
+			if dir_listing_contains(s.ext_files, s.ext_files_sorted, probe) {
 				return InternalResolved{
 					path:                  extensionless + ext
 					extension:             ext
@@ -4991,9 +5815,13 @@ fn (mut s ResolutionState) get_package_json_info_with_dir_state_ex(pkg_dir strin
 
 fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_dir_exists bool, is_clean_dir bool, can_dir_cache bool, skip_path_cache bool, pj_probe string, ok_pj bool, pkg_json_path_in string) PkgJsonLookup {
 	pj_mu_idx := if pkg_dir.len > 0 { int(hash_str64(pkg_dir) & 255) } else { 0 }
-	s.resolver.pkg_load_mu[pj_mu_idx].lock()
+	if !s.resolver.single_threaded {
+		s.resolver.pkg_load_mu[pj_mu_idx].lock()
+	}
 	defer {
-		s.resolver.pkg_load_mu[pj_mu_idx].unlock()
+		if !s.resolver.single_threaded {
+			s.resolver.pkg_load_mu[pj_mu_idx].unlock()
+		}
 	}
 	if is_clean_dir {
 		if existing := s.resolver.package_json_cache.get_by_dir(pkg_dir) {

@@ -1362,6 +1362,18 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 
 @[noinline]
 fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs fs.VFS, atoms &mem.AtomTable, target_int int, eff_lib_cache &LibSnapshotStore, mut res_mode_cache DirResModeCache, lib_dir string, case_sensitive bool, allow_js bool, is_inc bool, explain bool, is_os_fs bool, drop_no_check_slabs bool, release_ts_text bool, timing_mode u8, initial_queue []PendingFileJob, mut seen_pool UnmanagedStrI32Map, mut parsed_pool ParsedResultPool) {
+	res_mode_cache.single_threaded = true
+	prog.resolver.set_single_threaded(true)
+	if prog.owns_dir_cache && !isnil(prog.dir_cache) {
+		prog.dir_cache.set_single_threaded(true)
+	}
+	defer {
+		res_mode_cache.single_threaded = false
+		prog.resolver.set_single_threaded(false)
+		if prog.owns_dir_cache && !isnil(prog.dir_cache) {
+			prog.dir_cache.set_single_threaded(false)
+		}
+	}
 	mut queue := new_pending_job_queue(initial_queue.len + 256)
 	for qi, j in initial_queue {
 		is_heavy := j.is_lib
@@ -1369,6 +1381,7 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 		queue.push_idx(i32(qi), j.is_lib, is_heavy)
 	}
 	mut local_res := WorkerModResCache{}
+	local_res.reserve_init(if initial_queue.len > 512 { 2048 } else { 512 })
 	mut worker_nc := scanner.acquire_name_cache(atoms)
 	mut klib_scratch := []u8{}
 	mut dyn_remap_buf := []mem.AtomId{}
@@ -1726,6 +1739,11 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 	return t_dfs_done
 }
 
+fn vfs_unsorted_entries_hook(ctx voidptr, path string) fs.AccessibleEntries {
+	mut dc := unsafe { &ShardedDirCache(ctx) }
+	return dc.get_accessible_entries_unsorted(path)
+}
+
 // create_program discovers, parses, binds, and orders all files in a TypeScript program.
 pub fn create_program(opts ProgramOptions) &Program {
 	t_start := time.sys_mono_now()
@@ -1758,7 +1776,11 @@ pub fn create_program(opts ProgramOptions) &Program {
 	} else {
 		mem.new_preseeded_atom_table()
 	}
-	resolver := tsmod.new_module_resolver(eff_fs, cur_dir, opts.options)
+	mut resolver := tsmod.new_module_resolver(eff_fs, cur_dir, opts.options)
+	if !isnil(dir_cache) {
+		resolver.set_fs_generation_ptr(dir_cache.fs_generation_ptr())
+		resolver.set_unsorted_entries_hook(voidptr(dir_cache), vfs_unsorted_entries_hook)
+	}
 	eff_lib_cache := if isnil(opts.lib_cache) {
 		new_lib_snapshot_store('')
 	} else {
@@ -1893,28 +1915,38 @@ pub fn create_program(opts ProgramOptions) &Program {
 	res_mode_cache.free()
 
 	t_bfs_done := time.sys_mono_now()
+	timing_sums := collect_program_timing_sums(&parsed_pool, timing_mode)
 	t_dfs_done := finalize_program_graph_cold(&opts, mut prog, cur_dir, lib_dir_canon,
 		case_sensitive, is_inc, dedup_pkgs, explain, trace_res, owns_dir_cache, mut initial_queue, mut
 		seen_pool, mut parsed_pool)
-	finish_create_program_timings_cold(mut prog, &parsed_pool, t_start, t_init_done,
+	finish_create_program_timings_cold(mut prog, timing_sums, t_start, t_init_done,
 		t_roots_done, t_bfs_done, t_dfs_done, wave_cnt, trace)
 	return prog
 }
 
-@[noinline]
-fn finish_create_program_timings_cold(mut prog Program, parsed_pool &ParsedResultPool, t_start i64, t_init_done i64, t_roots_done i64, t_bfs_done i64, t_dfs_done i64, wave_cnt int, trace bool) {
-	mut total_parse_ns := u64(0)
-	mut total_bind_ns := u64(0)
-	mut total_res_ns := u64(0)
+struct ProgramTimingSums {
+	parse_ns u64
+	bind_ns  u64
+	res_ns   u64
+	read_ns  u64
+	snap_ns  u64
+	mode_ns  u64
+	imp_ns   u64
+	extra_ns u64
+}
+
+fn collect_program_timing_sums(parsed_pool &ParsedResultPool, timing_mode u8) ProgramTimingSums {
+	if timing_mode == 0 {
+		return ProgramTimingSums{}
+	}
+	mut sum_parse := u64(0)
+	mut sum_bind := u64(0)
+	mut sum_res := u64(0)
 	mut total_read_ns := u64(0)
 	mut total_snap_ns := u64(0)
 	mut total_mode_ns := u64(0)
 	mut total_imp_ns := u64(0)
 	mut total_extra_ns := u64(0)
-	bfs_elapsed := u64(t_bfs_done - t_roots_done)
-	mut sum_parse := u64(0)
-	mut sum_bind := u64(0)
-	mut sum_res := u64(0)
 	mut pool := unsafe { parsed_pool }
 	for p_i in 0 .. pool.len {
 		r := pool.slot_ptr(p_i)
@@ -1927,11 +1959,29 @@ fn finish_create_program_timings_cold(mut prog Program, parsed_pool &ParsedResul
 		total_imp_ns += r.imp_ns
 		total_extra_ns += r.extra_ns
 	}
-	total_work := sum_parse + sum_bind + sum_res
+	return ProgramTimingSums{
+		parse_ns: sum_parse
+		bind_ns:  sum_bind
+		res_ns:   sum_res
+		read_ns:  total_read_ns
+		snap_ns:  total_snap_ns
+		mode_ns:  total_mode_ns
+		imp_ns:   total_imp_ns
+		extra_ns: total_extra_ns
+	}
+}
+
+@[noinline]
+fn finish_create_program_timings_cold(mut prog Program, sums ProgramTimingSums, t_start i64, t_init_done i64, t_roots_done i64, t_bfs_done i64, t_dfs_done i64, wave_cnt int, trace bool) {
+	mut total_parse_ns := u64(0)
+	mut total_bind_ns := u64(0)
+	mut total_res_ns := u64(0)
+	bfs_elapsed := u64(t_bfs_done - t_roots_done)
+	total_work := sums.parse_ns + sums.bind_ns + sums.res_ns
 	if total_work > 0 {
-		total_parse_ns = u64(f64(bfs_elapsed) * (f64(sum_parse) / f64(total_work)))
-		total_bind_ns = u64(f64(bfs_elapsed) * (f64(sum_bind) / f64(total_work)))
-		total_res_ns = u64(f64(bfs_elapsed) * (f64(sum_res) / f64(total_work)))
+		total_parse_ns = u64(f64(bfs_elapsed) * (f64(sums.parse_ns) / f64(total_work)))
+		total_bind_ns = u64(f64(bfs_elapsed) * (f64(sums.bind_ns) / f64(total_work)))
+		total_res_ns = u64(f64(bfs_elapsed) * (f64(sums.res_ns) / f64(total_work)))
 	} else {
 		total_parse_ns = bfs_elapsed
 	}
@@ -1939,7 +1989,7 @@ fn finish_create_program_timings_cold(mut prog Program, parsed_pool &ParsedResul
 	prog.stats.bind_time_ns = total_bind_ns
 	t_end := time.sys_mono_now()
 	if trace {
-		eprintln('[TRACE create_program] init=${f64(t_init_done - t_start) / 1e6:.1f}ms roots=${f64(t_roots_done - t_init_done) / 1e6:.1f}ms waves(${wave_cnt})=${f64(t_bfs_done - t_roots_done) / 1e6:.1f}ms (parse=${f64(total_parse_ns) / 1e6:.1f}ms bind=${f64(total_bind_ns) / 1e6:.1f}ms res=${f64(total_res_ns) / 1e6:.1f}ms) [sum: read=${f64(total_read_ns) / 1e6:.1f}ms snap=${f64(total_snap_ns) / 1e6:.1f}ms mode=${f64(total_mode_ns) / 1e6:.1f}ms imp=${f64(total_imp_ns) / 1e6:.1f}ms extra=${f64(total_extra_ns) / 1e6:.1f}ms] dfs=${f64(t_dfs_done - t_bfs_done) / 1e6:.1f}ms post=${f64(t_end - t_dfs_done) / 1e6:.1f}ms total=${f64(t_end - t_start) / 1e6:.1f}ms files=${prog.files.len}')
+		eprintln('[TRACE create_program] init=${f64(t_init_done - t_start) / 1e6:.1f}ms roots=${f64(t_roots_done - t_init_done) / 1e6:.1f}ms waves(${wave_cnt})=${f64(t_bfs_done - t_roots_done) / 1e6:.1f}ms (parse=${f64(total_parse_ns) / 1e6:.1f}ms bind=${f64(total_bind_ns) / 1e6:.1f}ms res=${f64(total_res_ns) / 1e6:.1f}ms) [sum: read=${f64(sums.read_ns) / 1e6:.1f}ms snap=${f64(sums.snap_ns) / 1e6:.1f}ms mode=${f64(sums.mode_ns) / 1e6:.1f}ms imp=${f64(sums.imp_ns) / 1e6:.1f}ms extra=${f64(sums.extra_ns) / 1e6:.1f}ms] dfs=${f64(t_dfs_done - t_bfs_done) / 1e6:.1f}ms post=${f64(t_end - t_dfs_done) / 1e6:.1f}ms total=${f64(t_end - t_start) / 1e6:.1f}ms files=${prog.files.len}')
 	}
 	prog.stats.total_time_ns = t_end - t_start
 }
