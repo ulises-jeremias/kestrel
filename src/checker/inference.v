@@ -892,7 +892,7 @@ fn (mut c Checker) ctx_has_tp_cache_store(mut ctx InferenceContext, ty mem.TypeI
 			if d.kind in [.union, .intersection, .tuple, .type_reference]
 				|| (d.kind in [.object, .interface] && (d.object_flags & of_single_signature_type) == 0
 					&& c.store.get_members_id(ty) != 0) {
-				c.store.set_tp_var_bits(ty, 4)
+				c.store.set_tp_var_bits(ty, 5)
 			}
 		}
 	}
@@ -904,9 +904,9 @@ fn (mut c Checker) ctx_has_tp_bloom_miss_slow(mut ctx InferenceContext, ty_in me
 		if d0.kind in [.union, .intersection, .tuple, .type_reference]
 			|| (d0.kind in [.object, .interface] && (d0.object_flags & of_single_signature_type) == 0
 				&& c.store.get_members_id(ty) != 0) {
-			c.store.set_tp_var_bits(ty, 4)
+			c.store.set_tp_var_bits(ty, 5)
 			if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
-				c.store.set_tp_var_bits(ty_in, 4)
+				c.store.set_tp_var_bits(ty_in, 5)
 			}
 		}
 	} else if d0.kind !in [.object, .interface]
@@ -934,7 +934,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			if cur_d.kind == .type_reference {
 				if cur_d.scalar1 == 0 {
 					if unwrapped_pure_tr {
-						c.store.set_tp_var_bits(ty_in, 4)
+						c.store.set_tp_var_bits(ty_in, 5)
 					}
 					return false
 				}
@@ -955,7 +955,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			nd := c.store.get(ty)
 			if (nd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 				if unwrapped_pure_tr && ty != ty_in {
-					c.store.set_tp_var_bits(ty_in, 4)
+					c.store.set_tp_var_bits(ty_in, 5)
 				}
 				return false
 			}
@@ -968,10 +968,16 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			}
 			if (c.store.known_tp_var_mask_from_data(ty, nd) & 4) != 0 {
 				if unwrapped_pure_tr && ty != ty_in {
-					c.store.set_tp_var_bits(ty_in, 4)
+					c.store.set_tp_var_bits(ty_in, 5)
 				}
 				return false
 			}
+		}
+	}
+	if ty != ty_in {
+		c1 := ctx.has_tp_fast_get(ty)
+		if c1 != 0 {
+			return c1 == 2
 		}
 	}
 	d0 := if ty == ty_in { d_in } else { c.store.get(ty) }
@@ -998,20 +1004,14 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		}
 		if all_const {
 			if !has_any_tp {
-				c.store.set_tp_var_bits(ty, 4)
+				c.store.set_tp_var_bits(ty, 5)
 				if unwrapped_pure_tr && ty != ty_in {
-					c.store.set_tp_var_bits(ty_in, 4)
+					c.store.set_tp_var_bits(ty_in, 5)
 				}
 			} else {
 				ctx.has_tp_fast_set(ty_in, 3)
 			}
 			return false
-		}
-	}
-	if ty != ty_in {
-		c1 := ctx.has_tp_fast_get(ty)
-		if c1 != 0 {
-			return c1 == 2
 		}
 	}
 	if ctx.tp_bloom_mask != 0
@@ -1046,7 +1046,7 @@ fn (mut c Checker) ctx_has_tp_slow_walk(mut ctx InferenceContext, ty_in mem.Type
 		c.ctx_has_tp_cache_store(mut ctx, ty, d0, res, 0)
 		if ty != ty_in && !res && !ctx.tp_seen_any_tp && d_in.kind == .type_reference
 			&& d_in.scalar1 == 1 {
-			c.store.set_tp_var_bits(ty_in, 4)
+			c.store.set_tp_var_bits(ty_in, 5)
 		} else if ty != ty_in && d_in.kind == .type_reference && d_in.scalar1 == 1 {
 			ctx.has_tp_fast_set(ty_in, if res {
 				u8(2)
@@ -1971,9 +1971,9 @@ fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source me
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u32, has_unit_prop bool, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u64, has_unit_prop bool, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	mut need_cnt := if has_prop_tp_mask && !has_unit_prop {
-		bits.ones_count_32(prop_tp_mask)
+		bits.ones_count_64(prop_tp_mask)
 	} else {
 		0
 	}
@@ -1986,7 +1986,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 			}
 			need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
 				|| (if has_prop_tp_mask {
-					(prop_tp_mask & (u32(1) << ti)) != 0
+					(prop_tp_mask & (u64(1) << u32(ti))) != 0
 				} else {
 					c.ctx_has_type_param(mut ctx, tp.prop_type)
 				})
@@ -2008,7 +2008,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 	if has_prop_tp_mask && !has_unit_prop {
 		mut pm := prop_tp_mask
 		for pm != 0 {
-			ti := bits.trailing_zeros_32(pm)
+			ti := bits.trailing_zeros_64(pm)
 			pm &= pm - 1
 			tp := if !isnil(tm_ptr) {
 				unsafe { tm_ptr[ti] }
@@ -2036,7 +2036,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 			}
 			need_check := (has_unit_prop && (c.store.flags(tp.prop_type) & tf_unit) != 0)
 				|| (if has_prop_tp_mask {
-					(prop_tp_mask & (u32(1) << ti)) != 0
+					(prop_tp_mask & (u64(1) << u32(ti))) != 0
 				} else {
 					c.ctx_has_type_param(mut ctx, tp.prop_type)
 				})
@@ -2060,7 +2060,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 					}
 					return true
 				}
-				if !has_prop_tp_mask || (prop_tp_mask & (u32(1) << ti)) != 0 {
+				if !has_prop_tp_mask || (prop_tp_mask & (u64(1) << u32(ti))) != 0 {
 					s_tidx[s_found_cnt] = ti
 					s_props[s_found_cnt] = sp
 					s_found_cnt++
@@ -2241,15 +2241,15 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			lim0)
 		return
 	}
-	if tm.props_len > 4 {
-		if sm_empty := c.store.get_members(source) {
-			if sm_empty.props_len == 0 && sm_empty.indices_len == 0
-				&& sm_empty.call_sigs_len == 0 && sm_empty.ctor_sigs_len == 0 {
-				c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag,
-					cseq0, dseq0, lim0)
-				return
-			}
+	mut cached_sm := unsafe { &ResolvedMembers(nil) }
+	if sm_empty := c.store.get_members(source) {
+		if sm_empty.props_len == 0 && sm_empty.indices_len == 0
+			&& sm_empty.call_sigs_len == 0 && sm_empty.ctor_sigs_len == 0 {
+			c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag,
+				cseq0, dseq0, lim0)
+			return
 		}
+		cached_sm = sm_empty
 	}
 	tm_ptr := if tm.props_len > 0 {
 		c.store.props.view_ptr(tm.props_start, tm.props_len)
@@ -2257,11 +2257,11 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		unsafe { &PropertyInfo(nil) }
 	}
 	mut any_tp := tm.call_sigs_len > 0 || tm.ctor_sigs_len > 0
-	mut prop_tp_mask := u32(0)
+	mut prop_tp_mask := u64(0)
 	mut has_prop_tp_mask := false
 	mut has_unit_prop := false
 	if tm.props_len > 0 {
-		if !any_tp && tm.props_len <= 32 {
+		if !any_tp && tm.props_len <= 64 {
 			has_prop_tp_mask = true
 			for ti in 0 .. tm.props_len {
 				pt := if !isnil(tm_ptr) {
@@ -2281,7 +2281,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 						c.ctx_has_type_param_nonprim(mut ctx, pt, ptd)
 					}) {
 					any_tp = true
-					prop_tp_mask |= u32(1) << ti
+					prop_tp_mask |= u64(1) << u32(ti)
 				}
 			}
 		} else {
@@ -2334,7 +2334,9 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			return
 		}
 	}
-	sm := if sm_hit := c.store.get_members(source) {
+	sm := if !isnil(cached_sm) {
+		cached_sm
+	} else if sm_hit := c.store.get_members(source) {
 		sm_hit
 	} else {
 		c.resolve_members_for_infer_slow(source)
@@ -2357,7 +2359,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		}
 		mut m := prop_tp_mask
 		for m != 0 {
-			ti := bits.trailing_zeros_32(m)
+			ti := bits.trailing_zeros_64(m)
 			m &= m - 1
 			tp := if !isnil(tm_ptr) {
 				unsafe { tm_ptr[ti] }
@@ -4093,17 +4095,39 @@ fn (mut c Checker) infer_from_sig_with_s_ctx(mut ctx InferenceContext, s_call0 m
 	return eff_ssig_id
 }
 
+@[inline]
+fn (mut c Checker) infer_target_slot_has_tp_fast(tp_ty mem.TypeId) bool {
+	if tp_ty == mem.nil_type_id {
+		return false
+	}
+	td := c.store.get(tp_ty)
+	if (td.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (td.object_flags & of_noinfer) != 0 {
+		return false
+	}
+	if td.kind != .type_parameter && (c.store.known_tp_var_mask_from_data(tp_ty, td) & 4) != 0 {
+		return false
+	}
+	return true
+}
+
 @[noinline]
 fn (mut c Checker) infer_from_sig_rest_param(mut ctx InferenceContext, eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, eff_tsig_id mem.SignatureId, eff_tsig &SignatureData, contravariant bool, depth int) {
 	rest_i := int(eff_tsig.params_len) - 1
 	s_len := int(eff_ssig.params_len)
 	fixed_n := if s_len < rest_i { s_len } else { rest_i }
 	for i in 0 .. fixed_n {
-		sp_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(i))
 		tp_ty := c.get_sig_param_type_raw(eff_tsig_id, u32(i))
+		if !c.infer_target_slot_has_tp_fast(tp_ty) {
+			continue
+		}
+		sp_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(i))
 		c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
 	}
 	tp_rest_ty := c.get_sig_param_type_raw(eff_tsig_id, u32(rest_i))
+	if !c.infer_target_slot_has_tp_fast(tp_rest_ty) {
+		return
+	}
 	if s_len == int(eff_tsig.params_len)
 		&& c.store.sig_param_at(eff_ssig.params_start + u32(rest_i)).is_rest {
 		sp_rest_ty := c.get_sig_param_type_raw(eff_ssig_id, u32(rest_i))
@@ -4218,8 +4242,11 @@ fn (mut c Checker) infer_from_sig_prepare_generic_slow(mut ctx InferenceContext,
 
 @[noinline]
 fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.SignatureId, t_call0 mem.SignatureId, contravariant bool, depth int) {
-	ssig := c.store.get_sig(s_call0)
 	tsig := c.store.get_sig(t_call0)
+	if tsig.is_no_free_tv() || (tsig.type_params_len == 0 && (c.store.get_sig_tp_var_bits(t_call0) & 3) == 1) {
+		return
+	}
+	ssig := c.store.get_sig(s_call0)
 	mut eff_ssig_id := s_call0
 	mut eff_tsig_id := t_call0
 	mut used_s_ctx := false
@@ -4248,6 +4275,10 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 		if s_has_rest {
 			s_rest_i := eff_ssig.params_len - 1
 			for i in 0 .. eff_tsig.params_len {
+				tp_ty := c.infer_sig_param_type(eff_tsig, i)
+				if !c.infer_target_slot_has_tp_fast(tp_ty) {
+					continue
+				}
 				sp_ty := if i < s_rest_i {
 					c.infer_sig_param_type(eff_ssig, i)
 				} else {
@@ -4256,7 +4287,6 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 				if sp_ty == mem.nil_type_id {
 					break
 				}
-				tp_ty := c.infer_sig_param_type(eff_tsig, i)
 				// Parameter position flips variance!
 				c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
 			}
@@ -4267,22 +4297,30 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 				eff_tsig.params_len
 			}
 			if n == 1 {
-				c.infer_types(mut ctx, c.infer_sig_param_type(eff_ssig, 0), c.infer_sig_param_type(eff_tsig,
-					0), !contravariant, depth + 1)
+				tp_ty := c.infer_sig_param_type(eff_tsig, 0)
+				if c.infer_target_slot_has_tp_fast(tp_ty) {
+					c.infer_types(mut ctx, c.infer_sig_param_type(eff_ssig, 0), tp_ty,
+						!contravariant, depth + 1)
+				}
 			} else {
 				for i in 0 .. n {
-					sp_ty := c.infer_sig_param_type(eff_ssig, i)
 					tp_ty := c.infer_sig_param_type(eff_tsig, i)
+					if !c.infer_target_slot_has_tp_fast(tp_ty) {
+						continue
+					}
+					sp_ty := c.infer_sig_param_type(eff_ssig, i)
 					// Parameter position flips variance!
 					c.infer_types(mut ctx, sp_ty, tp_ty, !contravariant, depth + 1)
 				}
 			}
 		}
 	}
-	eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
 	t_ret := c.infer_sig_ret_type(eff_tsig_id, eff_tsig)
-	if eff_s_ret != mem.nil_type_id && t_ret != mem.nil_type_id {
-		c.infer_types(mut ctx, eff_s_ret, t_ret, contravariant, depth + 1)
+	if c.infer_target_slot_has_tp_fast(t_ret) {
+		eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+		if eff_s_ret != mem.nil_type_id {
+			c.infer_types(mut ctx, eff_s_ret, t_ret, contravariant, depth + 1)
+		}
 	}
 	if eff_tsig.has_type_predicate() && eff_ssig.has_type_predicate() {
 		c.infer_from_sig_predicate_slow(mut ctx, eff_ssig_id, eff_tsig_id, contravariant,
