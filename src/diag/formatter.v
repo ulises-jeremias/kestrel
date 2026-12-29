@@ -174,13 +174,24 @@ fn trim_right_ws_bounds(text string, start int, end int) int {
 }
 
 fn write_line_replacing_tabs(mut sb strings.Builder, text string, start int, end int) {
-	for i in start .. end {
-		c := text[i]
-		if c == `\t` {
-			sb.write_byte(` `)
-		} else {
-			sb.write_byte(c)
+	mut pos := start
+	for pos < end {
+		tab := mem.find_byte_str_simd(text[..end], pos, `\t`)
+		if tab < 0 || tab >= end {
+			if end > pos {
+				unsafe {
+					sb.write_ptr(&u8(text.str) + pos, end - pos)
+				}
+			}
+			break
 		}
+		if tab > pos {
+			unsafe {
+				sb.write_ptr(&u8(text.str) + pos, tab - pos)
+			}
+		}
+		sb.write_byte(` `)
+		pos = tab + 1
 	}
 }
 

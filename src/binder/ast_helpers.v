@@ -12,7 +12,7 @@ const released_text_fs = fs.OsFS{
 const err_cache_shards = 64
 const err_cache_slots_per_shard = 64
 const err_cache_max_file_bytes = 2 * 1024 * 1024
-const err_cache_shard_max_bytes = 2 * 1024 * 1024
+const err_cache_shard_max_bytes = 4 * 1024 * 1024
 
 struct ErrorFileEntry {
 mut:
@@ -90,6 +90,28 @@ fn err_path_eq(p &u8, s string) bool {
 		return false
 	}
 	return unsafe { C.memcmp(p, s.str, s.len) == 0 }
+}
+
+fn (mut cache ErrorFileCache) skip_trivia_cached_hit(file_name string, expected_len int, pos int) (bool, int) {
+	h := hash_err_path(file_name)
+	sh_idx := int(h & u32(err_cache_shards - 1))
+	mut sh := unsafe { &cache.shards[sh_idx] }
+	mem.spin_lock(&sh.spin_lock)
+	limit := sh.used
+	for i in 0 .. limit {
+		mut e := unsafe { &sh.slots[i] }
+		if e.path_hash == h && e.data_len == expected_len && e.path_len == file_name.len
+			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
+			sh.clock++
+			e.stamp = sh.clock
+			txt := unsafe { tos(e.data_ptr, e.data_len) }
+			res := skip_trivia(txt, pos)
+			mem.spin_unlock(&sh.spin_lock)
+			return true, res
+		}
+	}
+	mem.spin_unlock(&sh.spin_lock)
+	return false, pos
 }
 
 fn (mut cache ErrorFileCache) copy_cached_window(file_name string, expected_len int, start_pos int, want int, mut tc ErrorTextCache) (bool, int) {
@@ -494,6 +516,38 @@ fn skip_trivia_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache)
 		return skip_trivia(txt, pos)
 	}
 	return base + rel
+}
+
+@[inline]
+fn skip_trivia_cached_pos(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) int {
+	if sf.text.len > 0 {
+		return skip_trivia(sf.text, pos)
+	}
+	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && cache.text.len > 0 {
+		return skip_trivia(cache.text, pos)
+	}
+	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && !isnil(cache.win_buf)
+		&& pos >= cache.win_start
+		&& (pos + 256 <= cache.win_start + cache.win_len
+			|| cache.win_start + cache.win_len >= int(sf.text_len_cached)) {
+		win := unsafe { tos(cache.win_buf, cache.win_len) }
+		rel := skip_trivia(win, pos - cache.win_start)
+		if rel < win.len || cache.win_start + win.len >= int(sf.text_len_cached) {
+			return cache.win_start + rel
+		}
+	}
+	if sf.text_len_cached > 0 && int(sf.text_len_cached) <= err_cache_max_file_bytes
+		&& sf.file_name.len > 0 {
+		mut gcache := unsafe { get_err_file_cache() }
+		if !isnil(gcache) {
+			ok_hit, res_pos := gcache.skip_trivia_cached_hit(sf.file_name, int(sf.text_len_cached),
+				pos)
+			if ok_hit {
+				return res_pos
+			}
+		}
+	}
+	return skip_trivia_cached(sf, pos, mut cache)
 }
 
 @[inline]
@@ -991,12 +1045,21 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 				}
 			}
 			.parameter, .named_tuple_member {
-				if cur_k == .named_tuple_member
-					|| sf.tree.get_list_field_row(cur, &ast.slot_modifiers) <= mem.empty_node_list_id {
-					ddd := sf.tree.get_node_field_row(cur, &ast.slot_dot_dot_dot_token)
-					if ddd != mem.nil_node_id { ddd } else { fast_name_of(sf, cur) }
+				if cur_k == .parameter {
+					mods := sf.tree.get_list_field_row(cur, &ast.slot_modifiers)
+					if sf.tree.list_len(mods) > 0 {
+						m0 := sf.tree.list_at(mods, 0)
+						if m0 != mem.nil_node_id {
+							cur = m0
+							continue
+						}
+					}
+				}
+				ddd := sf.tree.get_node_field_row(cur, &ast.slot_dot_dot_dot_token)
+				if ddd != mem.nil_node_id {
+					ddd
 				} else {
-					mem.nil_node_id
+					fast_name_of(sf, cur)
 				}
 			}
 			.shorthand_property_assignment, .property_assignment {
@@ -1018,6 +1081,83 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 			}
 			.union_type, .intersection_type {
 				sf.tree.list_at(sf.tree.get_list_field_row(cur, &ast.slot_types), 0)
+			}
+			.computed_property_name {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) > pos {
+						return int(sf.pos(expr)) - 1
+					}
+				}
+				return -1
+			}
+			.object_binding_pattern, .array_binding_pattern {
+				if clean_no_err {
+					elems := sf.tree.get_list_field_row(cur, &ast.slot_elements)
+					if sf.tree.list_len(elems) > 0 {
+						e0 := sf.tree.list_at(elems, 0)
+						if e0 != mem.nil_node_id && int(sf.pos(e0)) > pos {
+							return int(sf.pos(e0)) - 1
+						}
+					} else if cur_end - pos == 2 {
+						return pos
+					}
+				}
+				return -1
+			}
+			.throw_statement {
+				if clean_no_err {
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) >= pos + 5 {
+						return int(sf.pos(expr)) - 5
+					}
+				}
+				return -1
+			}
+			.jsx_expression {
+				if clean_no_err {
+					ddd := sf.tree.get_node_field_row(cur, &ast.slot_dot_dot_dot_token)
+					if ddd != mem.nil_node_id && int(sf.pos(ddd)) > pos {
+						return int(sf.pos(ddd)) - 1
+					}
+					expr := fast_expr_of(sf, cur)
+					if expr != mem.nil_node_id && int(sf.pos(expr)) > pos {
+						return int(sf.pos(expr)) - 1
+					}
+				}
+				return -1
+			}
+			.jsx_fragment {
+				opening := sf.tree.get_node_field_row(cur, &ast.slot_opening_fragment)
+				if opening != mem.nil_node_id {
+					cur = opening
+					continue
+				}
+				return -1
+			}
+			.jsx_opening_fragment {
+				if clean_no_err && cur_end - pos == 2 {
+					return pos
+				}
+				return -1
+			}
+			.prefix_unary_expression {
+				if clean_no_err {
+					operand := sf.tree.get_node_field_row(cur, &ast.slot_operand)
+					op_kind := unsafe { ast.SyntaxKind(sf.tree.get_field_row(cur, &ast.slot_operator)) }
+					op_len := if op_kind == .plus_plus_token || op_kind == .minus_minus_token {
+						2
+					} else if op_kind == .plus_token || op_kind == .minus_token
+						|| op_kind == .tilde_token || op_kind == .exclamation_token {
+						1
+					} else {
+						0
+					}
+					if op_len > 0 && operand != mem.nil_node_id && int(sf.pos(operand)) >= pos + op_len {
+						return int(sf.pos(operand)) - op_len
+					}
+				}
+				return -1
 			}
 			else {
 				mem.nil_node_id
@@ -1153,7 +1293,7 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 		if fast_pos >= 0 {
 			pos = fast_pos
 		} else {
-			pos = skip_trivia_cached(sf, pos, mut cache)
+			pos = skip_trivia_cached_pos(sf, pos, mut cache)
 		}
 	}
 	return ast.TextRange{
