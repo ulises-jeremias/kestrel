@@ -2,6 +2,7 @@ module checker
 
 import ast
 import binder
+import diag
 import mem
 import scanner
 import sync.stdatomic
@@ -2108,6 +2109,36 @@ struct PropBuf4 {
 	p3 PropertyInfo
 }
 
+@[noinline]
+fn (mut c Checker) get_contextual_type_for_computed_prop(eff_contextual mem.TypeId, name_node mem.NodeId) mem.TypeId {
+	if eff_contextual == mem.nil_type_id || name_node == mem.nil_node_id
+		|| c.sf.kind(name_node) != .computed_property_name {
+		return mem.nil_type_id
+	}
+	expr := c.sf.tree.expression_of(name_node)
+	if expr == mem.nil_node_id {
+		return mem.nil_type_id
+	}
+	ety := c.check_expression(expr)
+	ef := c.store.flags(ety)
+	nn_ctx := c.get_non_nullable_type(eff_contextual)
+	if (ef & tf_number_like) != 0 {
+		if idx_ty := c.get_index_type_of_type_by_kind(nn_ctx, .number) {
+			return idx_ty
+		}
+		if idx_ty := c.get_index_type_of_type_by_kind(nn_ctx, .string) {
+			return idx_ty
+		}
+		return mem.nil_type_id
+	}
+	if (ef & (tf_string_like | tf_any)) != 0 {
+		if idx_ty := c.get_index_type_of_type_by_kind(nn_ctx, .string) {
+			return idx_ty
+		}
+	}
+	return mem.nil_type_id
+}
+
 @[inline]
 fn (mut c Checker) check_simple_obj_prop(p mem.NodeId, eff_contextual mem.TypeId, preserve_literals bool) PropertyInfo {
 	if c.sf.kind(p) == .property_assignment {
@@ -2115,9 +2146,12 @@ fn (mut c Checker) check_simple_obj_prop(p mem.NodeId, eff_contextual mem.TypeId
 		init := c.sf.tree.initializer_of(p)
 		natom := c.resolve_object_prop_name_atom(name_node)
 		mut ctx_prop := mem.nil_type_id
-		if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-			ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
-				natom)
+		if eff_contextual != mem.nil_type_id {
+			ctx_prop = if natom != mem.empty_atom_id {
+				c.get_type_of_property_of_contextual_type_atom(eff_contextual, natom)
+			} else {
+				c.get_contextual_type_for_computed_prop(eff_contextual, name_node)
+			}
 		}
 		val_ty := c.check_expression_with_contextual_type(init, ctx_prop)
 		eff_ty := if ctx_prop != mem.nil_type_id || preserve_literals {
@@ -2133,8 +2167,12 @@ fn (mut c Checker) check_simple_obj_prop(p mem.NodeId, eff_contextual mem.TypeId
 		natom = c.intern_atom(c.sf.tree.identifier_text(name_node))
 	}
 	mut ctx_prop := mem.nil_type_id
-	if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-		ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual, natom)
+	if eff_contextual != mem.nil_type_id {
+		ctx_prop = if natom != mem.empty_atom_id {
+			c.get_type_of_property_of_contextual_type_atom(eff_contextual, natom)
+		} else {
+			c.get_contextual_type_for_computed_prop(eff_contextual, name_node)
+		}
 	}
 	raw_val_ty := c.check_identifier(name_node)
 	val_ty := if ctx_prop != mem.nil_type_id && c.is_callable_param_type(ctx_prop)
@@ -2427,8 +2465,12 @@ fn (mut c Checker) check_obj_lit_method_slow(mut st ObjLitComplexState, p mem.No
 	name_node := c.sf.tree.name_of(p)
 	natom := c.resolve_object_prop_name_atom(name_node)
 	mut ctx_prop := mem.nil_type_id
-	if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-		ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual, natom)
+	if eff_contextual != mem.nil_type_id {
+		ctx_prop = if natom != mem.empty_atom_id {
+			c.get_type_of_property_of_contextual_type_atom(eff_contextual, natom)
+		} else {
+			c.get_contextual_type_for_computed_prop(eff_contextual, name_node)
+		}
 	}
 	mut ctx_params := empty_view[SignatureParam]()
 	mut has_ctx_params := false
@@ -3015,9 +3057,13 @@ fn (mut c Checker) check_object_literal_complex(obj_node mem.NodeId, prop_nodes 
 				init := c.sf.tree.initializer_of(p)
 				natom := c.resolve_object_prop_name_atom(name_node)
 				mut ctx_prop := mem.nil_type_id
-				if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-					ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
-						natom)
+				if eff_contextual != mem.nil_type_id {
+					ctx_prop = if natom != mem.empty_atom_id {
+						c.get_type_of_property_of_contextual_type_atom(eff_contextual,
+							natom)
+					} else {
+						c.get_contextual_type_for_computed_prop(eff_contextual, name_node)
+					}
 				}
 				val_ty := c.check_expression_with_contextual_type(init, ctx_prop)
 				eff_ty := if ctx_prop != mem.nil_type_id || preserve_literals {
@@ -3039,9 +3085,13 @@ fn (mut c Checker) check_object_literal_complex(obj_node mem.NodeId, prop_nodes 
 					natom = c.intern_atom(c.sf.tree.identifier_text(name_node))
 				}
 				mut ctx_prop := mem.nil_type_id
-				if eff_contextual != mem.nil_type_id && natom != mem.empty_atom_id {
-					ctx_prop = c.get_type_of_property_of_contextual_type_atom(eff_contextual,
-						natom)
+				if eff_contextual != mem.nil_type_id {
+					ctx_prop = if natom != mem.empty_atom_id {
+						c.get_type_of_property_of_contextual_type_atom(eff_contextual,
+							natom)
+					} else {
+						c.get_contextual_type_for_computed_prop(eff_contextual, name_node)
+					}
 				}
 				raw_val_ty := c.check_identifier(name_node)
 				val_ty := if ctx_prop != mem.nil_type_id && c.is_callable_param_type(ctx_prop)
@@ -3860,11 +3910,161 @@ fn (mut c Checker) check_element_access(node mem.NodeId) mem.TypeId {
 	}
 	if res == mem.nil_type_id {
 		res = c.resolve_concrete_indexed_access(base_ty, arg_ty, acc_expression_position)
+		if res == c.store.any_type && c.no_implicit_any() && c.can_emit_diag() {
+			c.check_element_access_indexability(node, ev.argument_expression, base_ty,
+				arg_ty)
+		}
 	}
 	if is_opt && c.strict_null_checks() {
 		res = c.get_optional_type(res, true)
 	}
 	return c.get_flow_type_of_reference(node, res, res, mem.nil_node_id)
+}
+
+@[noinline]
+fn (mut c Checker) can_index_single_type_with(obj mem.TypeId, idx mem.TypeId, depth int) bool {
+	if depth > 6 || obj == mem.nil_type_id || idx == mem.nil_type_id {
+		return true
+	}
+	of := c.store.flags(obj)
+	if (of & (tf_any | tf_never | tf_unknown | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
+		|| c.store.kind(obj) == .mapped || c.is_empty_object_type(obj)
+		|| c.type_contains_type_parameter(obj) {
+		return true
+	}
+	if (of & tf_union) != 0 {
+		for m in c.get_union_members(obj) {
+			if !c.can_index_single_type_with(m, idx, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if (of & tf_intersection) != 0 {
+		td := c.store.get(obj)
+		for i in 0 .. td.scalar1 {
+			if c.can_index_single_type_with(c.store.type_list_at(td.scalar0 + i), idx,
+				depth + 1) {
+				return true
+			}
+		}
+	}
+	ixf := c.store.flags(idx)
+	if (ixf & (tf_any | tf_never | tf_intersection | tf_unique_es_symbol)) != 0
+		|| c.store.kind(idx) == .index || c.type_contains_type_parameter(idx) {
+		return true
+	}
+	if (ixf & tf_union) != 0 {
+		for m in c.get_union_members(idx) {
+			if !c.can_index_single_type_with(obj, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if (ixf & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
+		con := c.get_base_constraint_of_type(idx)
+		if con != mem.nil_type_id && con != idx {
+			return c.can_index_single_type_with(obj, con, depth + 1)
+		}
+		return true
+	}
+	if (of & tf_string_like) != 0 && (ixf & (tf_number | tf_number_literal)) != 0 {
+		return true
+	}
+	if c.is_array_type(obj) || c.store.kind(obj) == .tuple {
+		if (ixf & (tf_number | tf_number_literal)) != 0 {
+			return true
+		}
+		if (ixf & tf_string_literal) != 0 {
+			atom := mem.AtomId(c.store.get(idx).scalar0)
+			if atom == c.store.atom_length || c.get_property_of_type(obj, atom) != none {
+				return true
+			}
+			sname := c.atom_text(atom)
+			n := sname.int()
+			if sname == n.str() && n >= 0 {
+				return true
+			}
+			return false
+		}
+		return false
+	}
+	if (ixf & tf_string_literal) != 0 {
+		atom := mem.AtomId(c.store.get(idx).scalar0)
+		if c.get_property_of_type(obj, atom) != none {
+			return true
+		}
+		if c.get_index_type_of_type_by_kind(obj, .string) != none {
+			return true
+		}
+		sname := c.atom_text(atom)
+		n := sname.int()
+		if sname == n.str() && n >= 0 {
+			if c.get_index_type_of_type_by_kind(obj, .number) != none {
+				return true
+			}
+		}
+		return false
+	}
+	if (ixf & tf_number_literal) != 0 {
+		if c.get_property_of_type(obj, c.intern_atom(c.type_to_string(idx))) != none {
+			return true
+		}
+		id_nv := c.store.get(idx).f64_val()
+		n_int := int(id_nv)
+		if id_nv >= 0 && f64(n_int) == id_nv {
+			if c.get_property_of_type(obj, c.intern_atom(n_int.str())) != none {
+				return true
+			}
+		}
+		return c.get_index_type_of_type_by_kind(obj, .number) != none
+			|| c.get_index_type_of_type_by_kind(obj, .string) != none
+	}
+	if (ixf & tf_number) != 0 {
+		return c.get_index_type_of_type_by_kind(obj, .number) != none
+			|| c.get_index_type_of_type_by_kind(obj, .string) != none
+	}
+	if (ixf & tf_string) != 0 {
+		return c.get_index_type_of_type_by_kind(obj, .string) != none
+	}
+	return false
+}
+
+@[noinline]
+fn (mut c Checker) check_element_access_indexability(err_node mem.NodeId, arg_node mem.NodeId, base_ty mem.TypeId, arg_ty mem.TypeId) {
+	if (c.store.flags(base_ty) & (tf_any | tf_never | tf_unknown)) != 0
+		|| (c.store.flags(arg_ty) & (tf_any | tf_never)) != 0 {
+		return
+	}
+	if c.can_index_single_type_with(base_ty, arg_ty, 0) {
+		return
+	}
+	if c.get_index_type_of_type_by_kind(base_ty, .number) != none {
+		c.error_at_node(arg_node, 7015)
+		return
+	}
+	if !c.is_part_worker && !c.should_skip_file_diagnostics(c.sf) {
+		arg_str := c.type_to_string(arg_ty)
+		base_str := c.type_to_string(base_ty)
+		r := binder.get_error_range_for_node(c.sf, err_node)
+		dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
+		mut top_diag := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, r.pos, dlen,
+			7053, arg_str, base_str)
+		af := c.store.flags(arg_ty)
+		if (af & tf_string_literal) != 0 {
+			pname := c.atom_text(mem.AtomId(c.store.get(arg_ty).scalar0))
+			top_diag.message_chain << diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name,
+				r.pos, dlen, 2339, pname, base_str)
+		} else if (af & tf_number_literal) != 0 {
+			top_diag.message_chain << diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name,
+				r.pos, dlen, 2339, arg_str, base_str)
+		} else if (af & (tf_number | tf_string)) != 0 {
+			top_diag.message_chain << diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name,
+				r.pos, dlen, 7054, arg_str, base_str)
+		}
+		c.file_diagnostics << top_diag
+	}
 }
 
 @[noinline]
@@ -4650,6 +4850,9 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			return c.get_union_type_2(truthy_l, rhs_ty)
 		}
 		.question_question_token {
+			if c.can_emit_diag() {
+				c.check_nullish_coalesce_operand_left(bv.left)
+			}
 			nn_l := c.get_non_nullable_type(lhs_ty)
 			if nn_l == lhs_ty && (c.store.flags(lhs_ty) & (tf_any | tf_unknown)) == 0 {
 				return lhs_ty
@@ -4662,6 +4865,10 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			return c.get_union_type_2(nn_l, rhs_ty)
 		}
 		.comma_token {
+			if c.env.options.allow_unreachable_code != .ts_true && c.can_emit_diag()
+				&& c.is_side_effect_free_expr(bv.left) && !c.is_indirect_call_comma(node) {
+				c.error_at_node(bv.left, 2695)
+			}
 			return rhs_ty
 		}
 		else {
@@ -4713,7 +4920,12 @@ fn (mut c Checker) check_assignment_target(lhs mem.NodeId) mem.TypeId {
 		if (c.store.flags(obj_ty) & tf_any) != 0 {
 			return c.store.any_type
 		}
-		return c.resolve_concrete_indexed_access(obj_ty, arg_ty, acc_writing)
+		res := c.resolve_concrete_indexed_access(obj_ty, arg_ty, acc_writing)
+		if res == c.store.any_type && c.no_implicit_any() && c.can_emit_diag() {
+			c.check_element_access_indexability(node, ev.argument_expression, obj_ty,
+				arg_ty)
+		}
+		return res
 	}
 	return c.check_expression(node)
 }
@@ -4850,10 +5062,11 @@ fn (mut c Checker) fresh_props_covered_by_target(src mem.TypeId, tgt mem.TypeId)
 	return true
 }
 
-fn (mut c Checker) check_truthiness_of_condition(node_in mem.NodeId) {
-	if node_in == mem.nil_node_id {
-		return
-	}
+const pred_sem_always = u8(1)
+const pred_sem_never = u8(2)
+const pred_sem_sometimes = u8(3)
+
+fn (mut c Checker) skip_outer_syntax_expr(node_in mem.NodeId) mem.NodeId {
 	mut cur := node_in
 	for cur != mem.nil_node_id {
 		k := c.sf.kind(cur)
@@ -4865,14 +5078,209 @@ fn (mut c Checker) check_truthiness_of_condition(node_in mem.NodeId) {
 		}
 		break
 	}
-	if cur == mem.nil_node_id {
+	return cur
+}
+
+fn (mut c Checker) is_global_undefined_ident(node mem.NodeId) bool {
+	if node == mem.nil_node_id || c.sf.kind(node) != .identifier {
+		return false
+	}
+	if c.sf.tree.identifier_text(node) != 'undefined' {
+		return false
+	}
+	sym := c.get_resolved_symbol(node)
+	return sym == nil_global_symbol_id
+		|| sym == c.env.lookup_global_atom(c.intern_atom('undefined'))
+}
+
+fn (mut c Checker) get_syntactic_truthy_semantics(node_in mem.NodeId) u8 {
+	node := c.skip_outer_syntax_expr(node_in)
+	if node == mem.nil_node_id {
+		return pred_sem_sometimes
+	}
+	match c.sf.kind(node) {
+		.numeric_literal {
+			txt := c.sf.tree.literal_text(node)
+			if txt == '0' || txt == '1' {
+				return pred_sem_sometimes
+			}
+			return pred_sem_always
+		}
+		.array_literal_expression, .arrow_function, .big_int_literal, .class_expression,
+		.function_expression, .jsx_element, .jsx_self_closing_element,
+		.object_literal_expression, .regular_expression_literal {
+			return pred_sem_always
+		}
+		.void_expression, .null_keyword {
+			return pred_sem_never
+		}
+		.string_literal, .no_substitution_template_literal {
+			if c.sf.tree.literal_text(node) != '' {
+				return pred_sem_always
+			}
+			return pred_sem_never
+		}
+		.conditional_expression {
+			wt := c.sf.tree.get_node_field_row(node, &ast.slot_when_true)
+			wf := c.sf.tree.get_node_field_row(node, &ast.slot_when_false)
+			return c.get_syntactic_truthy_semantics(wt) | c.get_syntactic_truthy_semantics(wf)
+		}
+		.identifier {
+			if c.is_global_undefined_ident(node) {
+				return pred_sem_never
+			}
+		}
+		else {}
+	}
+	return pred_sem_sometimes
+}
+
+fn (mut c Checker) get_syntactic_nullishness_semantics(node_in mem.NodeId) u8 {
+	node := c.skip_outer_syntax_expr(node_in)
+	if node == mem.nil_node_id {
+		return pred_sem_sometimes
+	}
+	match c.sf.kind(node) {
+		.await_expression, .call_expression, .tagged_template_expression,
+		.element_access_expression, .meta_property, .new_expression,
+		.property_access_expression, .yield_expression, .this_keyword {
+			return pred_sem_sometimes
+		}
+		.binary_expression {
+			op := c.sf.kind(c.sf.tree.get_node_field_row(node, &ast.slot_operator_token))
+			if op in [.bar_bar_token, .bar_bar_equals_token, .ampersand_ampersand_token,
+				.ampersand_ampersand_equals_token] {
+				return pred_sem_sometimes
+			}
+			if op == .comma_token || op == .equals_token {
+				return c.get_syntactic_nullishness_semantics(c.sf.tree.get_node_field_row(node,
+					&ast.slot_right))
+			}
+			if op == .question_question_token || op == .question_question_equals_token {
+				lsem := c.get_syntactic_nullishness_semantics(c.sf.tree.get_node_field_row(node,
+					&ast.slot_left))
+				mut res := lsem & pred_sem_never
+				if (lsem & pred_sem_always) != 0 {
+					res |= c.get_syntactic_nullishness_semantics(c.sf.tree.get_node_field_row(node,
+						&ast.slot_right))
+				}
+				return res
+			}
+			return pred_sem_never
+		}
+		.conditional_expression {
+			wt := c.sf.tree.get_node_field_row(node, &ast.slot_when_true)
+			wf := c.sf.tree.get_node_field_row(node, &ast.slot_when_false)
+			return c.get_syntactic_nullishness_semantics(wt) | c.get_syntactic_nullishness_semantics(wf)
+		}
+		.null_keyword {
+			return pred_sem_always
+		}
+		.identifier {
+			if c.is_global_undefined_ident(node) {
+				return pred_sem_always
+			}
+			return pred_sem_sometimes
+		}
+		else {}
+	}
+	return pred_sem_never
+}
+
+@[noinline]
+fn (mut c Checker) check_nullish_coalesce_operand_left(left mem.NodeId) {
+	left_target := c.skip_outer_syntax_expr(left)
+	if left_target == mem.nil_node_id {
 		return
 	}
-	ck := c.sf.kind(cur)
-	if ck == .object_literal_expression || ck == .array_literal_expression
-		|| ck == .arrow_function || ck == .function_expression
-		|| ck == .class_expression || ck == .regular_expression_literal {
-		c.error_at_node(node_in, 2872)
+	sem := c.get_syntactic_nullishness_semantics(left_target)
+	if sem != pred_sem_sometimes {
+		if sem == pred_sem_always {
+			c.error_at_node(left_target, 2871)
+		} else {
+			c.error_at_node(left_target, 2869)
+		}
+	}
+}
+
+fn (c &Checker) is_side_effect_free_expr(node_in mem.NodeId) bool {
+	node := binder.skip_parentheses(c.sf, node_in)
+	if node == mem.nil_node_id {
+		return false
+	}
+	match c.sf.kind(node) {
+		.identifier, .string_literal, .regular_expression_literal,
+		.tagged_template_expression, .template_expression, .no_substitution_template_literal,
+		.numeric_literal, .big_int_literal, .true_keyword, .false_keyword, .null_keyword,
+		.undefined_keyword, .function_expression, .class_expression, .arrow_function,
+		.array_literal_expression, .object_literal_expression, .type_of_expression,
+		.non_null_expression, .jsx_self_closing_element, .jsx_element {
+			return true
+		}
+		.conditional_expression {
+			wt := c.sf.tree.get_node_field_row(node, &ast.slot_when_true)
+			wf := c.sf.tree.get_node_field_row(node, &ast.slot_when_false)
+			return c.is_side_effect_free_expr(wt) && c.is_side_effect_free_expr(wf)
+		}
+		.binary_expression {
+			op := c.sf.kind(c.sf.tree.get_node_field_row(node, &ast.slot_operator_token))
+			if ast.is_assignment_operator_kind(op) {
+				return false
+			}
+			l := c.sf.tree.get_node_field_row(node, &ast.slot_left)
+			r := c.sf.tree.get_node_field_row(node, &ast.slot_right)
+			return c.is_side_effect_free_expr(l) && c.is_side_effect_free_expr(r)
+		}
+		.prefix_unary_expression {
+			op := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(node, &ast.slot_operator))) }
+			if op in [.exclamation_token, .plus_token, .minus_token, .tilde_token] {
+				return true
+			}
+		}
+		else {}
+	}
+	return false
+}
+
+fn (c &Checker) is_indirect_call_comma(node mem.NodeId) bool {
+	p := c.sf.tree.parent(node)
+	if p == mem.nil_node_id || c.sf.kind(p) != .parenthesized_expression {
+		return false
+	}
+	left := c.sf.tree.get_node_field_row(node, &ast.slot_left)
+	if left == mem.nil_node_id || c.sf.kind(left) != .numeric_literal
+		|| c.sf.tree.literal_text(left) != '0' {
+		return false
+	}
+	gp := c.sf.tree.parent(p)
+	if gp == mem.nil_node_id {
+		return false
+	}
+	gk := c.sf.kind(gp)
+	is_call := (gk == .call_expression && c.sf.tree.expression_of(gp) == p)
+		|| (gk == .tagged_template_expression
+			&& c.sf.tree.get_node_field_row(gp, &ast.slot_tag) == p)
+	if !is_call {
+		return false
+	}
+	right := c.sf.tree.get_node_field_row(node, &ast.slot_right)
+	rk := c.sf.kind(right)
+	return rk == .property_access_expression || rk == .element_access_expression
+		|| (rk == .identifier && c.sf.tree.identifier_text(right) == 'eval')
+}
+
+@[noinline]
+fn (mut c Checker) check_truthiness_of_condition(node_in mem.NodeId) {
+	if node_in == mem.nil_node_id || !c.can_emit_diag() {
+		return
+	}
+	sem := c.get_syntactic_truthy_semantics(node_in)
+	if sem != pred_sem_sometimes {
+		if sem == pred_sem_always {
+			c.error_at_node(node_in, 2872)
+		} else {
+			c.error_at_node(node_in, 2873)
+		}
 	}
 }
 
