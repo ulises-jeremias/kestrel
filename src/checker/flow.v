@@ -32,11 +32,25 @@ mut:
 	prop_len        int
 	prop_atoms      [8]mem.AtomId
 	extra_atoms     []mem.AtomId
+	flow_arena      mem.ScratchArena
 	dag_gen         u32
 	dag_count       u16
 	dag_overflowed  bool
 	dag_keys        [64]u64
 	dag_vals        [64]mem.TypeId
+}
+
+@[inline]
+fn (mut s FlowAnalysisState) arena_alloc_types(cap int) &mem.TypeId {
+	n := if cap <= 0 { 1 } else { cap }
+	return unsafe { &mem.TypeId(s.flow_arena.alloc_raw(u64(n) * u64(sizeof(mem.TypeId)), 4)) }
+}
+
+pub fn (mut s FlowAnalysisState) free() {
+	unsafe {
+		s.extra_atoms.free()
+	}
+	s.flow_arena.free()
 }
 
 @[direct_array_access; inline]
@@ -425,6 +439,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	res := c.get_type_at_flow_node(eff_flow, mut state)
 	c.flow_depth--
 	c.active_flow_refs.delete(rkey)
+	if _unlikely_(state.flow_arena.used_bytes() > 0) {
+		state.flow_arena.free()
+	}
 	eff_res := if res == mem.nil_type_id { declared_type } else { res }
 	if can_state_cache && c.def_cycle_seq == dseq0 {
 		c.store_flow_state_entry(eff_flow, fs_hash, target_sym, declared_type, state.initial_type,
@@ -2160,17 +2177,23 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	}
 	mut s_parts := [8]mem.TypeId{}
 	mut s_n := 0
-	mut h_parts := if ant_len > 8 { []mem.TypeId{cap: ant_len} } else { empty_view[mem.TypeId]() }
+	h_ptr := if ant_len > 8 {
+		state.arena_alloc_types(ant_len)
+	} else {
+		unsafe { &mem.TypeId(nil) }
+	}
 	mut all_same := true
 	mut first_ty := mem.nil_type_id
 	if (c.store.flags(entry_ty) & tf_never) == 0 {
 		first_ty = entry_ty
 		if ant_len <= 8 {
 			s_parts[0] = entry_ty
-			s_n = 1
 		} else {
-			h_parts << entry_ty
+			unsafe {
+				h_ptr[0] = entry_ty
+			}
 		}
+		s_n = 1
 	}
 	for i := 1; i < ant_len; i++ {
 		t := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, i), mut state)
@@ -2182,10 +2205,12 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 			}
 			if ant_len <= 8 {
 				s_parts[s_n] = t
-				s_n++
 			} else {
-				h_parts << t
+				unsafe {
+					h_ptr[s_n] = t
+				}
 			}
+			s_n++
 		}
 	}
 	state.depth--
@@ -2197,12 +2222,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	} else if ant_len <= 8 {
 		c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 	} else {
-		c.get_union_type(h_parts)
-	}
-	if ant_len > 8 {
-		unsafe {
-			h_parts.free()
-		}
+		c.get_union_type(ptr_view(h_ptr, s_n))
 	}
 	if !state.dag_set(flow_id, res) {
 		c.dag_overflow_set(state.visited_idx, flow_id, res)
@@ -2217,7 +2237,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	return res
 }
 
-@[noinline]
+@[inline]
 fn (mut c Checker) can_short_flow_declared(state &FlowAnalysisState) bool {
 	df := c.store.flags(state.declared_type)
 	if (df & (tf_any | tf_null | tf_undefined)) == 0
@@ -2234,7 +2254,11 @@ fn (mut c Checker) resolve_flow_reduce_label_many(flow_id mem.FlowId, red_len in
 	list_ptr := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
 	mut s_parts := [64]mem.TypeId{}
 	mut s_n := 0
-	mut h_parts := if red_len > 64 { []mem.TypeId{cap: red_len} } else { empty_view[mem.TypeId]() }
+	h_ptr := if red_len > 64 {
+		state.arena_alloc_types(red_len)
+	} else {
+		unsafe { &mem.TypeId(nil) }
+	}
 	mut all_same := true
 	mut first_ty := mem.nil_type_id
 	for i := 0; i < red_len; i++ {
@@ -2242,11 +2266,6 @@ fn (mut c Checker) resolve_flow_reduce_label_many(flow_id mem.FlowId, red_len in
 		t := c.get_type_at_flow_node(ant, mut state)
 		if t == state.declared_type && state.declared_type == state.initial_type
 			&& c.can_short_flow_declared(&state) {
-			if red_len > 64 {
-				unsafe {
-					h_parts.free()
-				}
-			}
 			return t
 		}
 		if (c.store.flags(t) & tf_never) == 0 {
@@ -2257,41 +2276,30 @@ fn (mut c Checker) resolve_flow_reduce_label_many(flow_id mem.FlowId, red_len in
 			}
 			if red_len <= 64 {
 				s_parts[s_n] = t
-				s_n++
 			} else {
-				h_parts << t
+				unsafe {
+					h_ptr[s_n] = t
+				}
 			}
+			s_n++
 		}
 	}
 	if first_ty == mem.nil_type_id {
-		if red_len > 64 {
-			unsafe {
-				h_parts.free()
-			}
-		}
 		return c.store.never_type
 	}
 	if all_same {
-		if red_len > 64 {
-			unsafe {
-				h_parts.free()
-			}
-		}
 		return first_ty
 	}
 	if red_len <= 64 {
 		return c.get_union_type(ptr_view(unsafe { &s_parts[0] }, s_n))
 	}
-	res_r := c.get_union_type(h_parts)
-	unsafe {
-		h_parts.free()
-	}
-	return res_r
+	return c.get_union_type(ptr_view(h_ptr, s_n))
 }
 
 @[direct_array_access; noinline]
 fn (mut c Checker) resolve_flow_label_huge(list_ptr &mem.FlowId, list_start int, ant_len int, mut state FlowAnalysisState) mem.TypeId {
-	mut h_parts := []mem.TypeId{cap: ant_len}
+	h_ptr := state.arena_alloc_types(ant_len)
+	mut h_n := 0
 	mut all_same := true
 	mut first_ty := mem.nil_type_id
 	for i := 0; i < ant_len; i++ {
@@ -2299,9 +2307,6 @@ fn (mut c Checker) resolve_flow_label_huge(list_ptr &mem.FlowId, list_start int,
 		t := c.get_type_at_flow_node(ant, mut state)
 		if t == state.declared_type && state.declared_type == state.initial_type
 			&& c.can_short_flow_declared(&state) {
-			unsafe {
-				h_parts.free()
-			}
 			return t
 		}
 		if (c.store.flags(t) & tf_never) == 0 {
@@ -2310,20 +2315,19 @@ fn (mut c Checker) resolve_flow_label_huge(list_ptr &mem.FlowId, list_start int,
 			} else if t != first_ty {
 				all_same = false
 			}
-			h_parts << t
+			unsafe {
+				h_ptr[h_n] = t
+			}
+			h_n++
 		}
 	}
-	res := if first_ty == mem.nil_type_id {
-		c.store.never_type
-	} else if all_same {
-		first_ty
-	} else {
-		c.get_union_type(h_parts)
+	if first_ty == mem.nil_type_id {
+		return c.store.never_type
 	}
-	unsafe {
-		h_parts.free()
+	if all_same {
+		return first_ty
 	}
-	return res
+	return c.get_union_type(ptr_view(h_ptr, h_n))
 }
 
 @[direct_array_access; noinline]
@@ -2378,11 +2382,18 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 					}
 					break
 				}
+				if (afl & binder.flow_start) != 0 {
+					if ad.node == mem.nil_node_id || state.is_prop_chain
+						|| state.target_sym == nil_global_symbol_id {
+						t = state.initial_type
+					}
+					break
+				}
 				if (afl & binder.flow_array_mutation) != 0 && ad.antecedent != mem.nil_flow_id {
 					ant = ad.antecedent
 					continue
 				}
-				if (afl & binder.flow_start) == 0 && int(ant) < rlen && ad.antecedent != mem.nil_flow_id {
+				if int(ant) < rlen && ad.antecedent != mem.nil_flow_id {
 					nop := unsafe { no_ptr[ant] }
 					if (nop & 4) != 0 {
 						t = c.store.never_type
@@ -2493,11 +2504,18 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 					}
 					break
 				}
+				if (afl & binder.flow_start) != 0 {
+					if ad.node == mem.nil_node_id || state.is_prop_chain
+						|| state.target_sym == nil_global_symbol_id {
+						t = state.initial_type
+					}
+					break
+				}
 				if (afl & binder.flow_array_mutation) != 0 && ad.antecedent != mem.nil_flow_id {
 					ant = ad.antecedent
 					continue
 				}
-				if (afl & binder.flow_start) == 0 && int(ant) < rlen && ad.antecedent != mem.nil_flow_id {
+				if int(ant) < rlen && ad.antecedent != mem.nil_flow_id {
 					nop := unsafe { no_ptr[ant] }
 					if (nop & 4) != 0 {
 						t = c.store.never_type
@@ -5202,10 +5220,10 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 		mut s_mp := [16]mem.TypeId{}
 		mut mpn := 0
 		span_mp := clause_end - clause_start
-		mut h_mp := if span_mp > 16 {
-			[]mem.TypeId{cap: span_mp}
+		h_mp := if span_mp > 16 {
+			state.arena_alloc_types(span_mp)
 		} else {
-			empty_view[mem.TypeId]()
+			unsafe { &mem.TypeId(nil) }
 		}
 		for i in clause_start .. clause_end {
 			if i < 0 || i >= clauses.len {
@@ -5218,15 +5236,21 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 					if (c.store.flags(n) & tf_never) == 0 {
 						if span_mp <= 16 {
 							s_mp[mpn] = n
-							mpn++
 						} else {
-							h_mp << n
+							unsafe {
+								h_mp[mpn] = n
+							}
 						}
+						mpn++
 					}
 				}
 			}
 		}
-		return c.finish_flow_union(unsafe { &s_mp[0] }, mpn, mut h_mp, span_mp > 16)
+		if mpn == 0 {
+			return c.store.never_type
+		}
+		return c.get_union_type(ptr_view(if span_mp <= 16 { unsafe { &s_mp[0] } } else { h_mp },
+			mpn))
 	}
 
 	// `switch (typeof x)`: each case clause narrows by typeof tag
@@ -5257,10 +5281,10 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 			mut s_m := [16]mem.TypeId{}
 			mut mn := 0
 			span_m := clause_end - clause_start
-			mut h_m := if span_m > 16 {
-				[]mem.TypeId{cap: span_m}
+			h_m := if span_m > 16 {
+				state.arena_alloc_types(span_m)
 			} else {
-				empty_view[mem.TypeId]()
+				unsafe { &mem.TypeId(nil) }
 			}
 			for i in clause_start .. clause_end {
 				if i >= 0 && i < clauses.len && c.sf.kind(clauses[i]) == .case_clause {
@@ -5273,16 +5297,22 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 							if (c.store.flags(nt) & tf_never) == 0 {
 								if span_m <= 16 {
 									s_m[mn] = nt
-									mn++
 								} else {
-									h_m << nt
+									unsafe {
+										h_m[mn] = nt
+									}
 								}
+								mn++
 							}
 						}
 					}
 				}
 			}
-			return c.finish_flow_union(unsafe { &s_m[0] }, mn, mut h_m, span_m > 16)
+			if mn == 0 {
+				return c.store.never_type
+			}
+			return c.get_union_type(ptr_view(if span_m <= 16 { unsafe { &s_m[0] } } else { h_m },
+				mn))
 		}
 	}
 
@@ -5368,11 +5398,19 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 					}
 				}
 			} else if !is_array || (c.store.flags(eff_init) & tf_union) != 0 {
-				mut matched := []mem.TypeId{cap: if clause_end > clause_start {
-					clause_end - clause_start
+				span_sw := if clause_end > clause_start { clause_end - clause_start } else { 4 }
+				max_sw := if is_array && (c.store.flags(eff_init) & tf_union) != 0 {
+					span_sw * int(c.store.get(eff_init).scalar1)
 				} else {
-					4
-				}}
+					span_sw
+				}
+				mut s_mat := [16]mem.TypeId{}
+				mut mat_n := 0
+				h_mat := if max_sw > 16 {
+					state.arena_alloc_types(max_sw)
+				} else {
+					unsafe { &mem.TypeId(nil) }
+				}
 				for ci in clause_start .. clause_end {
 					if ci < 0 || ci >= clauses.len {
 						continue
@@ -5386,7 +5424,14 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 								n_part := c.narrow_type_by_discriminant_property(eff_init,
 									sib_disc_prop, ct, true, true)
 								if (c.store.flags(n_part) & tf_never) == 0 {
-									matched << n_part
+									if max_sw <= 16 {
+										s_mat[mat_n] = n_part
+									} else {
+										unsafe {
+											h_mat[mat_n] = n_part
+										}
+									}
+									mat_n++
 								}
 							} else if (c.store.flags(eff_init) & tf_union) != 0 {
 								ud := c.store.get(eff_init)
@@ -5396,7 +5441,14 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 										nv := c.narrow_type_by_value_equality(elem, ct,
 											true, true)
 										if (c.store.flags(nv) & tf_never) == 0 {
-											matched << m
+											if max_sw <= 16 {
+												s_mat[mat_n] = m
+											} else {
+												unsafe {
+													h_mat[mat_n] = m
+												}
+											}
+											mat_n++
 										}
 									}
 								}
@@ -5404,13 +5456,14 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 						}
 					}
 				}
-				narrowed_init = if matched.len == 0 {
+				narrowed_init = if mat_n == 0 {
 					c.store.never_type
 				} else {
-					c.get_union_type(matched)
-				}
-				unsafe {
-					matched.free()
+					c.get_union_type(ptr_view(if max_sw <= 16 {
+						unsafe { &s_mat[0] }
+					} else {
+						h_mat
+					}, mat_n))
 				}
 			}
 			c.active_flow_calls.delete(ckey)

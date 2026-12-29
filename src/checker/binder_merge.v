@@ -393,6 +393,52 @@ pub fn (env &ProgramEnv) decl_arena_chunk_count() int {
 }
 
 @[direct_array_access; inline]
+pub fn (env &ProgramEnv) symbol_decl_first(id GlobalSymbolId) ?SymbolDecl {
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return none
+	}
+	cs := unsafe { &env.symbols[id] }
+	if cs.decl_len == 0 {
+		return none
+	}
+	c_idx := int(cs.decl_start >> 20)
+	off := int(cs.decl_start & 0xfffff)
+	if c_idx >= env.decl_arena.chunks.len {
+		return none
+	}
+	c := env.decl_arena.chunks[c_idx]
+	if off >= c.len {
+		return none
+	}
+	return unsafe { c.data[off] }
+}
+
+@[direct_array_access]
+pub fn (env &ProgramEnv) symbol_decls_into(id GlobalSymbolId, mut out []SymbolDecl) {
+	out.clear()
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return
+	}
+	cs := unsafe { &env.symbols[id] }
+	d_len := int(cs.decl_len)
+	if d_len <= 0 {
+		return
+	}
+	c_idx := int(cs.decl_start >> 20)
+	off := int(cs.decl_start & 0xfffff)
+	if c_idx >= env.decl_arena.chunks.len {
+		return
+	}
+	c := env.decl_arena.chunks[c_idx]
+	if off + d_len > c.len {
+		return
+	}
+	for i in 0 .. d_len {
+		out << unsafe { c.data[off + i] }
+	}
+}
+
+@[direct_array_access; inline]
 pub fn (env &ProgramEnv) symbol_decl_at(id GlobalSymbolId, idx int) ?SymbolDecl {
 	if id == nil_global_symbol_id || int(id) >= env.symbols.len || idx < 0 {
 		return none
@@ -401,11 +447,59 @@ pub fn (env &ProgramEnv) symbol_decl_at(id GlobalSymbolId, idx int) ?SymbolDecl 
 	if u32(idx) >= cs.decl_len {
 		return none
 	}
-	decls := env.decl_arena.get_span(cs.decl_start, cs.decl_len)
-	if idx >= decls.len {
+	c_idx := int(cs.decl_start >> 20)
+	off := int(cs.decl_start & 0xfffff) + idx
+	if c_idx >= env.decl_arena.chunks.len {
 		return none
 	}
-	return unsafe { decls[idx] }
+	c := env.decl_arena.chunks[c_idx]
+	if off >= c.len {
+		return none
+	}
+	return unsafe { c.data[off] }
+}
+
+@[direct_array_access]
+pub fn (env &ProgramEnv) symbol_file_index(id GlobalSymbolId) int {
+	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
+		return -1
+	}
+	cs := unsafe { &env.symbols[id] }
+	if cs.value_file != mem.nil_file_id {
+		return env.file_index(cs.value_file)
+	}
+	gid_u := u32(id)
+	n_files := env.file_sym_base.len
+	if int(gid_u) < env.local_to_global_cap && n_files > 0 {
+		mut lo := 0
+		mut hi := n_files - 1
+		mut ans := -1
+		for lo <= hi {
+			mid := (lo + hi) >> 1
+			if env.file_sym_base[mid] <= gid_u {
+				ans = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if ans >= 0 && gid_u < env.file_sym_base[ans] + env.file_sym_len[ans] {
+			return ans
+		}
+	}
+	if first := env.symbol_decl_first(id) {
+		return env.file_index(first.file_id)
+	}
+	return -1
+}
+
+@[inline]
+pub fn (env &ProgramEnv) symbol_file_id(id GlobalSymbolId) mem.FileId {
+	idx := env.symbol_file_index(id)
+	if idx >= 0 && idx < env.files.len {
+		return env.files[idx].file_id
+	}
+	return mem.nil_file_id
 }
 
 pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
@@ -2053,10 +2147,13 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 			bf_decl_nodes := unsafe { &mem.NodeId(bf.decl_arena.data) }
 			mut sym_ep := unsafe { &env_syms[sym_base + 1] }
 			for s_i in 1 .. sym_n {
-				if (s_i & 3) == 0 && s_i + 8 < sym_n {
+				if (s_i & 1) == 0 && s_i + 6 < sym_n {
 					unsafe {
-						mem.prefetch_read(&bf_syms[s_i + 8])
-						mem.prefetch_write(sym_ep + 8)
+						mem.prefetch_read(&bf_syms[s_i + 6])
+						mem.prefetch_write(sym_ep + 6)
+						if decl_len + 8 < decl_cap {
+							mem.prefetch_write(decl_data + decl_len + 8)
+						}
 					}
 				}
 				lsym_id := mem.SymbolId(s_i)
