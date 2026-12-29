@@ -1623,7 +1623,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 				return unsafe { nil }, 0, 0, false
 			}
 			n1 += nr
-			if head_cap >= 65536 && head_cap - n1 >= 1024 && can_use_single_getdents_for_dir(dir) {
+			if head_cap >= 16384 && head_cap - n1 >= 1024 && can_use_single_getdents_for_dir(dir) {
 				eof = true
 				break
 			}
@@ -2715,7 +2715,11 @@ pub fn (mut c ShardedDirCache) get_accessible_entries(path string) fs.Accessible
 		c.shards[si].dirs_scanned.set_with_hash(norm, norm_h, 2)
 	} else {
 		mut ex := c.shards[si].ensure_extra()
-		ex.entries_[norm] = res
+		if norm !in ex.entries_ {
+			ex.entries_[norm.clone()] = res
+		} else {
+			ex.entries_[norm] = res
+		}
 		if c.is_os_fs && norm != '' && !needs_path_norm(norm)
 			&& c.shards[si].dirs_scanned.get_with_hash(norm, norm_h) == 0 {
 			add_n := res.files.len + res.directories.len + res.symlinks.len

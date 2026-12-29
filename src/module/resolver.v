@@ -1510,8 +1510,19 @@ fn (mut r ModuleResolver) cached_dir_exists(path string) bool {
 		parent, base := split_parent_base_view(trimmed)
 		if parent != '' && base != '' && !parent.ends_with('/node_modules')
 			&& !parent.ends_with('/@types') {
-			ent := r.get_or_load_dir_listing(parent)
-			return ent.state == 2 && sorted_contains_str(ent.dirs, base)
+			if base == 'node_modules' || base == '@types' {
+				psi := dir_shard_for_key(parent)
+				r.dir_listing_shards[psi].mu.rlock()
+				if ent := r.dir_listing_shards[psi].items[parent] {
+					has_sub := ent.state == 2 && sorted_contains_str(ent.dirs, base)
+					r.dir_listing_shards[psi].mu.runlock()
+					return has_sub
+				}
+				r.dir_listing_shards[psi].mu.runlock()
+			} else {
+				ent := r.get_or_load_dir_listing(parent)
+				return ent.state == 2 && sorted_contains_str(ent.dirs, base)
+			}
 		}
 	}
 	si := shard_for_key(path)
