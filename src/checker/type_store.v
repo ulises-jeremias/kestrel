@@ -26,6 +26,8 @@ $if (linux || macos) && !freestanding && !syscalls {
 // ============================================================================
 
 const flat_slab_page_bytes = u64(4096)
+const flat_slab_populate_step = u64(262144)
+const madv_populate_write = 23
 const max_slab_tls_lanes = u32(32)
 const slab_tls_batch = u32(16)
 
@@ -111,6 +113,7 @@ pub mut:
 	reserve_items   u64
 	reserve_bytes   u64
 	committed_bytes u64
+	populated_bytes u64
 	step_bytes      u64
 	thp_chunk_bytes u64
 	lanes           &SlabLane = unsafe { nil }
@@ -119,6 +122,7 @@ pub mut:
 	owns_mmap       bool = true
 	no_mprotect     bool
 	use_thp         bool
+	use_populate    bool
 	// Isolate hot atomic allocation cursor `len` onto its own 64B cache line
 	// so `lock xadd` on `len` never invalidates `committed_items`, `mu`, or adjacent slabs.
 	pad_len_pre  [4]u32
@@ -183,13 +187,13 @@ pub fn new_flat_slab_batched[T](shared bool, batch u32, align_len bool, reserve_
 @[noinline]
 fn new_flat_slab_arena_batched[T](shared bool, arena_ptr voidptr, batch u32, align_len bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, no_mprotect bool) FlatSlab[T] {
 	return new_flat_slab_arena_thp_batched[T](shared, arena_ptr, batch, align_len, reserve_bytes_in,
-		init_bytes_in, step_bytes_in, 0, no_mprotect, false)
+		init_bytes_in, step_bytes_in, 0, no_mprotect, false, false)
 }
 
 @[noinline]
-fn new_flat_slab_arena_thp_batched[T](shared bool, arena_ptr voidptr, batch u32, align_len bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, thp_chunk_in u64, no_mprotect bool, use_thp bool) FlatSlab[T] {
+fn new_flat_slab_arena_thp_batched[T](shared bool, arena_ptr voidptr, batch u32, align_len bool, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, thp_chunk_in u64, no_mprotect bool, use_thp bool, use_populate bool) FlatSlab[T] {
 	mut s := new_flat_slab_arena_thp_init[T](shared, arena_ptr, reserve_bytes_in, init_bytes_in,
-		step_bytes_in, thp_chunk_in, no_mprotect, use_thp)
+		step_bytes_in, thp_chunk_in, no_mprotect, use_thp, use_populate)
 	if s.shared {
 		s.lane_batch = if batch > 0 { batch } else { slab_tls_batch }
 		s.lanes = mem.alloc_noscan_array[SlabLane](int(max_slab_tls_lanes))
@@ -203,11 +207,11 @@ fn new_flat_slab_arena_thp_batched[T](shared bool, arena_ptr voidptr, batch u32,
 @[noinline]
 fn new_flat_slab_arena_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, no_mprotect bool) FlatSlab[T] {
 	return new_flat_slab_arena_thp_init[T](shared, arena_ptr, reserve_bytes_in, init_bytes_in,
-		step_bytes_in, 0, no_mprotect, false)
+		step_bytes_in, 0, no_mprotect, false, false)
 }
 
 @[noinline]
-fn new_flat_slab_arena_thp_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, thp_chunk_in u64, no_mprotect bool, use_thp bool) FlatSlab[T] {
+fn new_flat_slab_arena_thp_init[T](shared bool, arena_ptr voidptr, reserve_bytes_in u64, init_bytes_in u64, step_bytes_in u64, thp_chunk_in u64, no_mprotect bool, use_thp bool, use_populate bool) FlatSlab[T] {
 	if isnil(arena_ptr) {
 		return new_flat_slab_init[T](shared, reserve_bytes_in, init_bytes_in, step_bytes_in)
 	}
@@ -255,11 +259,13 @@ fn new_flat_slab_arena_thp_init[T](shared bool, arena_ptr voidptr, reserve_bytes
 			reserve_items:   reserve_items
 			reserve_bytes:   reserve_bytes
 			committed_bytes: init_bytes
+			populated_bytes: if use_populate { init_bytes } else { u64(0) }
 			step_bytes:      step_bytes
 			thp_chunk_bytes: thp_chunk
 			owns_mmap:       false
 			no_mprotect:     no_mprotect
 			use_thp:         use_thp
+			use_populate:    use_populate
 			len:             1
 		}
 		mem.atomic_store_rel_u64(&s.committed_items, init_items)
@@ -396,9 +402,39 @@ fn (mut s FlatSlab[T]) ensure_committed_locked(need_items u64) {
 				}
 			}
 		}
-		s.committed_bytes = new_bytes
+		mem.atomic_store_rel_u64(&s.committed_bytes, new_bytes)
 	}
 	mem.atomic_store_rel_u64(&s.committed_items, new_bytes / elem_sz)
+}
+
+@[noinline]
+fn (mut s FlatSlab[T]) populate_write_sync(need_bytes u64) {
+	if !s.use_populate || !s.no_mprotect {
+		return
+	}
+	for {
+		old_pop := mem.atomic_load_acq_u64(&s.populated_bytes)
+		if need_bytes <= old_pop {
+			return
+		}
+		committed := mem.atomic_load_acq_u64(&s.committed_bytes)
+		mut new_pop := flat_slab_round_up(need_bytes, flat_slab_populate_step)
+		if new_pop > committed {
+			new_pop = committed
+		}
+		if new_pop <= old_pop {
+			return
+		}
+		if mem.atomic_cas_acq_rel_u64(&s.populated_bytes, old_pop, new_pop) {
+			$if linux && !freestanding && !syscalls {
+				ptr := unsafe { voidptr(&u8(s.base) + old_pop) }
+				unsafe {
+					_ = C.madvise(ptr, uint(new_pop - old_pop), madv_populate_write)
+				}
+			}
+			return
+		}
+	}
 }
 
 @[noinline]
@@ -420,6 +456,12 @@ fn (mut s FlatSlab[T]) alloc_slot_batched_slow(lane_id u32) u32 {
 	need := u64(start) + u64(batch)
 	if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
 		s.ensure_committed_sync(need)
+	}
+	if _unlikely_(s.use_populate) {
+		need_bytes := need * u64(sizeof(T))
+		if need_bytes > mem.atomic_load_acq_u64(&s.populated_bytes) {
+			s.populate_write_sync(need_bytes)
+		}
 	}
 	l.cur = start + 1
 	l.end = start + batch
@@ -543,6 +585,12 @@ pub fn (mut s FlatSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
 			s.ensure_committed_sync(need)
 		}
+		if _unlikely_(s.use_populate) {
+			need_bytes := need * u64(sizeof(T))
+			if need_bytes > mem.atomic_load_acq_u64(&s.populated_bytes) {
+				s.populate_write_sync(need_bytes)
+			}
+		}
 	} else {
 		start = u32(s.len)
 		need := u64(start) + u64(n)
@@ -591,6 +639,12 @@ pub fn (mut s FlatSlab[T]) alloc_zeroed(count int) u32 {
 		need := u64(start) + u64(count)
 		if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
 			s.ensure_committed_sync(need)
+		}
+		if _unlikely_(s.use_populate) {
+			need_bytes := need * u64(sizeof(T))
+			if need_bytes > mem.atomic_load_acq_u64(&s.populated_bytes) {
+				s.populate_write_sync(need_bytes)
+			}
 		}
 		return start
 	}
@@ -658,6 +712,7 @@ pub fn (mut s FlatSlab[T]) free() {
 	}
 	s.committed_items = 0
 	s.committed_bytes = 0
+	s.populated_bytes = 0
 	s.reserve_items = 0
 	s.reserve_bytes = 0
 	s.len = 0
@@ -1703,7 +1758,8 @@ pub fn (st &TypeStore) get_union_property_cached(union_ty mem.TypeId, name_atom 
 	}
 	h := hash_union_prop_key(union_ty, name_atom, without_augment)
 	if st.shared {
-		if id := ups.fast_cache.get(h) {
+		fh := fast_pair_hash(h)
+		if id := ups.fast_cache.get_with_hash(h, fh) {
 			e := ups.entries.get_unchecked(id)
 			if e.union_ty == union_ty && e.name_atom == name_atom
 				&& e.without_augment == without_augment {
@@ -1719,7 +1775,7 @@ pub fn (st &TypeStore) get_union_property_cached(union_ty mem.TypeId, name_atom 
 		id := ups.shared_set.find_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_prop_cb)
 		if id != 0 {
 			mut fc := unsafe { ups.fast_cache }
-			fc.insert_or_get(h, id)
+			_ = fc.insert_or_get_hashed(h, fh, id)
 			return ups.entries.get_unchecked(id).prop
 		}
 		return none
@@ -2116,7 +2172,7 @@ pub mut:
 	index_map                 mem.SwissMapU64[mem.TypeId]
 	shared_index_map          &mem.SharedPairMap = unsafe { nil }
 	indexed_access_map        mem.SwissMapU64[mem.TypeId]
-	shared_indexed_access     &mem.SharedPairMap = unsafe { nil }
+	shared_indexed_access     &FastSharedPairCache = unsafe { nil }
 	indexed_access_ex_map     mem.SwissMapU64[mem.TypeId]
 	shared_indexed_access_ex  &mem.SharedHandleSet = unsafe { nil }
 	string_map_cache          mem.SwissMapU64[mem.TypeId]
@@ -2159,14 +2215,14 @@ pub mut:
 	shared_alias_inst_set     &mem.SharedHandleSet = unsafe { nil }
 	mapped_set                mem.SwissMapU64[mem.TypeId]
 	shared_mapped_set         &mem.SharedHandleSet = unsafe { nil }
-	shared_evaluated_mapped   &mem.SharedPairMap   = unsafe { nil }
-	shared_this_types         &mem.SharedPairMap   = unsafe { nil }
+	shared_evaluated_mapped   &FastSharedPairCache = unsafe { nil }
+	shared_this_types         &FastSharedPairCache = unsafe { nil }
 	fn_type_by_sig            mem.SwissMapU64[mem.TypeId]
 	shared_fn_type_by_sig     &mem.SharedPairMap = unsafe { nil }
 	sig_pred_map              mem.SwissMapU64[u32]
 	shared_sig_pred_map       &mem.SharedPairMap = unsafe { nil }
 	sig_mat_map               mem.SwissMapU64[mem.SignatureId]
-	shared_sig_mat_map        &mem.SharedPairMap = unsafe { nil }
+	shared_sig_mat_map        &FastSharedPairCache = unsafe { nil }
 	resolved_sym_cache        mem.FlatMapU64[u32]
 	shared_resolved_sym_cache &FastSharedPairCache = unsafe { nil }
 	shared_dts_node_types     &FastSharedPairCache = unsafe { nil }
@@ -2225,16 +2281,16 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 }
 
 @[noinline]
-fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_big u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_sm u64, types_batch u32, thp_active u64, no_mprotect bool, use_thp bool) {
+fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_big u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_sm u64, types_batch u32, thp_active u64, no_mprotect bool, use_thp bool, use_populate bool) {
 	st.types = new_flat_slab_arena_thp_batched[TypeData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_types), types_batch, true, res_types, init_active, step_active,
-		thp_active, no_mprotect, use_thp)
+		thp_active, no_mprotect, use_thp, use_populate)
 	st.signatures = new_flat_slab_arena_thp_batched[SignatureData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), 16, true, res_big, init_active, step_active, thp_active,
-		no_mprotect, false)
+		no_mprotect, false, use_populate)
 	st.type_lists = new_flat_slab_arena_thp_init[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), res_big, init_active, step_active, thp_active, no_mprotect,
-		false)
+		false, use_populate)
 	st.sig_lists = new_flat_slab_arena_batched[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), 16, false, res_med, init_active, step_active, no_mprotect)
 	st.tuple_elems = new_flat_slab_arena_init[TupleElementInfo](shared, arena_slab_slice(arena_base,
@@ -2243,7 +2299,7 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
 	st.props = new_flat_slab_arena_thp_batched[PropertyInfo](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), 16, false, res_big, init_active, step_active, thp_active,
-		no_mprotect, use_thp)
+		no_mprotect, use_thp, use_populate)
 	st.prop_extras = new_flat_slab_arena_init[PropWriteExtra](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
 	st.prop_map_bufs = new_flat_slab_arena_init[PropMapBuf](shared, arena_slab_slice(arena_base,
@@ -2257,10 +2313,10 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 }
 
 @[noinline]
-fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_med u64, step_sm u64, thp_active u64, no_mprotect bool) {
+fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_med u64, step_sm u64, thp_active u64, no_mprotect bool, use_populate bool) {
 	st.members = new_flat_slab_arena_thp_batched[ResolvedMembers](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_types), 16, true, res_types, init_active, step_active, thp_active,
-		no_mprotect, false)
+		no_mprotect, false, use_populate)
 	st.members_ids = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
 	st.rm_plain_layouts = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
@@ -2407,15 +2463,34 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		0
 	}
+	n_ix := if is_small {
+		1024
+	} else if is_med_lo {
+		4096
+	} else if is_med {
+		131072
+	} else {
+		524288
+	}
+	n_evmap := if is_small {
+		1024
+	} else if is_med_lo {
+		2048
+	} else if is_med {
+		65536
+	} else {
+		262144
+	}
+	n_this := if is_small || is_med_lo {
+		256
+	} else if is_med {
+		512
+	} else {
+		1024
+	}
+	n_sig_mat := if is_small || is_med_lo || is_med { 128 } else { 256 }
 	st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(16)
 	st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(16)
-	st.shared_indexed_access = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
-		64
-	} else if is_med {
-		64
-	} else {
-		128
-	})
 	st.shared_type_ref_set = mem.new_shared_handle_set(if is_small || is_med_lo {
 		256
 	} else if is_med {
@@ -2425,7 +2500,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	total_cache_bytes := (u64(n_tr1) + u64(n_tr2) + u64(n_fmc) + u64(n_inst) +
 		u64(n_sig_inst) + u64(n_fpu) + u64(n_fpi) + u64(n_fsmp) + u64(n_fmrg) + u64(n_farr) +
-		u64(n_rsym) + u64(n_dts)) * 16
+		u64(n_rsym) + u64(n_dts) + u64(n_ix) + u64(n_evmap) + u64(n_this) + u64(n_sig_mat)) * 16
 	mut cache_base := voidptr(nil)
 	$if (linux || macos) && !freestanding && !syscalls {
 		if total_cache_bytes > 0 {
@@ -2483,32 +2558,22 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(16)
 	st.fast_merged_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fmrg) * 16), n_fmrg, true)
-	st.shared_array_mapper = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
-		128
-	} else if is_med {
-		256
-	} else {
-		2048
-	})
+	st.shared_indexed_access = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_ix) * 16), n_ix, true)
 	st.fast_array_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
-		mut &cache_off, u64(n_farr) * 16), n_farr, false)
+		mut &cache_off, u64(n_farr) * 16), n_farr, true)
 	st.shared_alias_inst_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo || is_med {
 		128
 	} else {
 		512
 	})
 	st.shared_mapped_set = mem.new_shared_handle_set_with_cap(128)
-	st.shared_evaluated_mapped = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo || is_med {
-		128
-	} else {
-		256
-	})
-	st.shared_this_types = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
-		64
-	} else {
-		32
-	})
-	st.shared_sig_mat_map = mem.new_shared_pair_map_with_cap(16)
+	st.shared_evaluated_mapped = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_evmap) * 16), n_evmap, true)
+	st.shared_this_types = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_this) * 16), n_this, true)
+	st.shared_sig_mat_map = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_sig_mat) * 16), n_sig_mat, true)
 	st.shared_resolved_sym_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_rsym) * 16), n_rsym, true)
 	if n_dts > 0 {
@@ -2594,9 +2659,16 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	step_big := u64(65536)
 	step_med := if !is_small && is_shared { u64(65536) } else { u64(16384) }
 	step_sm := u64(16384)
-	types_batch := if !is_small { u32(64) } else { u32(16) }
+	types_batch := if !is_small && size_hint > 220_000 {
+		u32(256)
+	} else if !is_small {
+		u32(64)
+	} else {
+		u32(16)
+	}
 	thp_active := u64(0)
 	use_thp_large := !is_small && !is_med_lo && !is_med
+	use_populate := false
 	mut arena_base := voidptr(nil)
 	mut total_arena_bytes := u64(0)
 	mut no_mprotect := false
@@ -2624,10 +2696,10 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	}
 	init_type_store_slabs_primary(mut st, shared, arena_base, mut &arena_off, res_types,
 		res_big, res_med, res_sm, init_active, step_active, step_big, step_sm, types_batch,
-		thp_active, no_mprotect, use_thp_large)
+		thp_active, no_mprotect, use_thp_large, use_populate)
 	init_type_store_slabs_secondary(mut st, shared, arena_base, mut &arena_off, res_types,
 		res_med, res_sm, init_active, step_active, step_big, step_med, step_sm, thp_active,
-		no_mprotect)
+		no_mprotect, use_populate)
 	if !isnil(arena_base) && arena_off != total_arena_bytes {
 		panic('TypeStore arena size mismatch: ${arena_off} != ${total_arena_bytes}')
 	}
@@ -4387,7 +4459,8 @@ fn (mut st TypeStore) publish_single_call_sig_member_fresh(id mem.TypeId, sig me
 		}
 		if !isnil(st.fast_members_cache) {
 			skey := (u64(sig) * u64(0x94d0_49bb_1331_11eb)) ^ u64(0x51a1_0001)
-			if cached_mid := st.fast_members_cache.get(skey) {
+			fh := fast_pair_hash(skey)
+			if cached_mid := st.fast_members_cache.get_with_hash(skey, fh) {
 				rm := st.members.get_unchecked(cached_mid)
 				if rm.props_len == 0 && rm.call_sigs_len == 1 && rm.ctor_sigs_len == 0
 					&& rm.indices_len == 0 && st.sig_list_at(rm.call_sigs_start) == sig {
@@ -4400,7 +4473,7 @@ fn (mut st TypeStore) publish_single_call_sig_member_fresh(id mem.TypeId, sig me
 			mut rm := unsafe { &st.members.base[mid] }
 			rm.call_sigs_start = cs_st
 			rm.call_sigs_len = 1
-			st.fast_members_cache.insert_or_get(skey, mid)
+			_ = st.fast_members_cache.insert_or_get_hashed(skey, fh, mid)
 			winner := st.set_members_id_if_empty(id, mid)
 			return st.members.get_unchecked(winner)
 		}
@@ -5561,13 +5634,77 @@ fn (mut st TypeStore) create_array_mapper_local(h u64, sources []mem.TypeId, tar
 	return mid
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut st TypeStore) create_array_mapper_slow(h u64, fh u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
 	if !st.shared {
 		return st.create_array_mapper_local(h, sources, targets, n)
 	}
 	if !isnil(st.fast_array_mapper) {
 		st.fast_array_mapper.prefetch_write_hashed(fh)
+		p_st := st.mapper_pairs.alloc_zeroed(n)
+		dst := unsafe { &st.mapper_pairs.base[p_st] }
+		mut mask := if n > 64 { ~u64(0) } else { u64(0) }
+		if n == 2 {
+			s0 := sources[0]
+			s1 := sources[1]
+			mask = tp_mask_bit(s0) | tp_mask_bit(s1)
+			unsafe {
+				dst[0] = MapperPair{
+					source: s0
+					target: targets[0]
+				}
+				dst[1] = MapperPair{
+					source: s1
+					target: targets[1]
+				}
+			}
+		} else if n <= 64 {
+			for i in 0 .. n {
+				s := sources[i]
+				mask |= tp_mask_bit(s)
+				unsafe {
+					dst[i] = MapperPair{
+						source: s
+						target: targets[i]
+					}
+				}
+			}
+		} else {
+			for i in 0 .. n {
+				unsafe {
+					dst[i] = MapperPair{
+						source: sources[i]
+						target: targets[i]
+					}
+				}
+			}
+		}
+		mid := st.mappers.alloc_one_shared(MapperData{
+			kind:         .array
+			val0:         p_st
+			val1:         u32(n)
+			sources_mask: mask
+		})
+		canon := st.fast_array_mapper.insert_or_get_hashed(h, fh, mid)
+		if _likely_(canon == mid) {
+			return MapperId(mid)
+		}
+		md := st.mappers.get_unchecked(canon)
+		if md.kind == .array && md.list_len() == u32(n) {
+			p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+			mut eq := true
+			for i in 0 .. n {
+				pair := unsafe { p_ptr[i] }
+				if pair.source != sources[i] || pair.target != targets[i] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return MapperId(canon)
+			}
+		}
+		return MapperId(mid)
 	}
 	mut ctx := StoreMapperCtx{
 		st:      unsafe { st }
@@ -5575,12 +5712,8 @@ fn (mut st TypeStore) create_array_mapper_slow(h u64, fh u64, sources []mem.Type
 		targets: targets
 		n:       n
 	}
-	res := st.shared_array_mapper.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
-		eq_array_mapper_cb, alloc_array_mapper_cb)
-	if !isnil(st.fast_array_mapper) {
-		st.fast_array_mapper.put_hashed(h, fh, res)
-	}
-	return MapperId(res)
+	return MapperId(st.shared_array_mapper.find_or_insert_ctx(u32(h ^ (h >> 32)),
+		voidptr(&ctx), eq_array_mapper_cb, alloc_array_mapper_cb))
 }
 
 @[direct_array_access; noinline]
@@ -6197,17 +6330,13 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 @[noinline]
 fn (mut st TypeStore) get_union_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ukey u64, fh u64) mem.TypeId {
 	st.fast_pair_union_cache.prefetch_write_hashed(fh)
-	mut h := (u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ukey) * u64(0xbf58_476d_1ce4_e5b9)
-	h ^= h >> 31
 	mut ctx := StoreTypePairCtx{
 		st: unsafe { st }
 		m0: m0
 		m1: m1
 	}
-	res := st.shared_union_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_pair_cb,
-		alloc_union_pair_cb)
-	st.fast_pair_union_cache.put_hashed(ukey, fh, res)
-	return mem.TypeId(res)
+	tid := alloc_union_pair_cb(voidptr(&ctx))
+	return mem.TypeId(st.fast_pair_union_cache.insert_or_get_hashed(ukey, fh, tid))
 }
 
 // get_union_type_pair interns a 2-member union (origin == nil) without constructing a []TypeId slice.
@@ -6555,20 +6684,36 @@ fn (mut st TypeStore) get_indexed_access_type_ex_raw(obj mem.TypeId, idx mem.Typ
 	return tid
 }
 
+@[noinline]
+fn (mut st TypeStore) get_indexed_access_miss_slow(obj mem.TypeId, idx mem.TypeId, key u64, fh u64) mem.TypeId {
+	st.shared_indexed_access.prefetch_write_hashed(fh)
+	tp_bits := st.known_tp_var_mask(obj) & st.known_tp_var_mask(idx) & 5
+	inline_u8 := if (tp_bits & 5) == 5 { tp_bits << 4 } else { u8(0) }
+	tid := st.types.alloc_one_shared(TypeData{
+		flags:    tf_indexed_access
+		kind:     .indexed_access
+		extra_u8: inline_u8
+		type0:    obj
+		type1:    idx
+		scalar0:  0
+	})
+	if tp_bits != 0 && inline_u8 == 0 {
+		st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
+	}
+	return mem.TypeId(st.shared_indexed_access.insert_or_get_hashed(key, fh, tid))
+}
+
 pub fn (mut st TypeStore) get_indexed_access_type_raw(obj mem.TypeId, idx mem.TypeId, access_flags AccessFlags) mem.TypeId {
 	if _unlikely_(access_flags != 0) {
 		return st.get_indexed_access_type_ex_raw(obj, idx, access_flags)
 	}
 	key := (u64(obj) << 32) | u64(idx)
-	if st.shared {
-		mut ctx := StoreIndexedAccessCtx{
-			st:           unsafe { st }
-			obj:          obj
-			idx:          idx
-			access_flags: 0
+	if st.shared && !isnil(st.shared_indexed_access) {
+		fh := fast_pair_hash(key)
+		if cached := st.shared_indexed_access.get_with_hash(key, fh) {
+			return mem.TypeId(cached)
 		}
-		return mem.TypeId(st.shared_indexed_access.reserve_or_get(key, voidptr(&ctx),
-			create_indexed_access_cb))
+		return st.get_indexed_access_miss_slow(obj, idx, key, fh)
 	}
 	if existing := st.indexed_access_map.get(key) {
 		return existing
