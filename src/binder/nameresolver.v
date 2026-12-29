@@ -80,6 +80,13 @@ pub fn (r &NameResolver) resolve(location_in mem.NodeId, name string, meaning Sy
 const nr_kind_has_locals = u8(1) << 0
 const nr_kind_has_match = u8(1) << 1
 const nr_kind_is_func_like = u8(1) << 2
+const nr_kind_skip_scope = u8(1) << 3
+
+@[inline]
+fn is_class_element_kind(k ast.SyntaxKind) bool {
+	return k in [.constructor, .property_declaration, .method_declaration, .get_accessor,
+		.set_accessor, .index_signature, .class_static_block_declaration, .semicolon_class_element]
+}
 
 fn build_nr_scope_kind_table() [ast.syntax_kind_count]u8 {
 	mut tbl := [ast.syntax_kind_count]u8{}
@@ -131,6 +138,8 @@ fn build_nr_scope_kind_table() [ast.syntax_kind_count]u8 {
 	for k in match_kinds {
 		tbl[int(k)] |= nr_kind_has_match
 	}
+	tbl[int(ast.SyntaxKind.decorator)] |= nr_kind_skip_scope
+	tbl[int(ast.SyntaxKind.export_specifier)] |= nr_kind_skip_scope
 	return tbl
 }
 
@@ -148,8 +157,49 @@ fn resolve_atom_match_scope(r &NameResolver, sf &ast.SourceFileData, location me
 			if mod_sym != mem.nil_symbol_id {
 				mod_exports := r.bound.symbols.get(mod_sym).exports
 				if mod_exports != nil_symbol_table_id {
-					if (meaning & sym_module_member) != 0 && name_atom != default_atom {
-						res := r.bound.symbol_tables.get(mod_exports, name_atom)
+					is_ext_or_ambient_mod := is_sf
+						|| ((sf.tree.flags(location) & ast.nf_ambient) != 0
+							&& !is_global_scope_augmentation_atom(sf, location, r.global_atom))
+					mut skip_export_alias := false
+					mut pre_lookup_res := mem.nil_symbol_id
+					mut has_pre_lookup := false
+					if is_ext_or_ambient_mod {
+						if check_default && default_atom != mem.empty_atom_id {
+							def_sym := r.bound.symbol_tables.get(mod_exports, default_atom)
+							if def_sym != mem.nil_symbol_id
+								&& (r.bound.symbols.get(def_sym).flags & meaning) != 0 {
+								local_sym := get_local_symbol_for_export_default(r.bound,
+									def_sym)
+								if local_sym != mem.nil_symbol_id
+									&& r.bound.symbols.get(local_sym).name_atom == name_atom {
+									return def_sym, true
+								}
+							}
+						}
+						if name_atom != default_atom {
+							pre_lookup_res = r.bound.symbol_tables.get(mod_exports, name_atom)
+							has_pre_lookup = true
+							if pre_lookup_res != mem.nil_symbol_id
+								&& r.bound.symbols.get(pre_lookup_res).flags == sym_alias {
+								dcnt := r.bound.decl_count(pre_lookup_res)
+								for di := 0; di < dcnt; di++ {
+									dk := sf.kind(r.bound.decl_at(pre_lookup_res, di))
+									if dk == .export_specifier || dk == .namespace_export
+										|| dk == .namespace_export_declaration {
+										skip_export_alias = true
+										break
+									}
+								}
+							}
+						}
+					}
+					if !skip_export_alias && (meaning & sym_module_member) != 0
+						&& name_atom != default_atom {
+						res := if has_pre_lookup {
+							pre_lookup_res
+						} else {
+							r.bound.symbol_tables.get(mod_exports, name_atom)
+						}
 						if res != mem.nil_symbol_id {
 							sym_flags := r.bound.symbols.get(res).flags
 							if (sym_flags & meaning & sym_module_member) != 0 {
@@ -158,20 +208,6 @@ fn resolve_atom_match_scope(r &NameResolver, sf &ast.SourceFileData, location me
 									&& (sym_flags & sym_type) == 0) {
 									return res, true
 								}
-							}
-						}
-					}
-					if check_default && default_atom != mem.empty_atom_id {
-						def_sym := r.bound.symbol_tables.get(mod_exports, default_atom)
-						if def_sym != mem.nil_symbol_id
-							&& (r.bound.symbols.get(def_sym).flags & meaning) != 0
-							&& (is_sf
-								|| (sf.kind(fast_name_of(sf, location)) == .string_literal
-									&& fast_keyword_kind(sf, location) != .global_keyword)) {
-							local_sym := get_local_symbol_for_export_default(r.bound, def_sym)
-							if local_sym != mem.nil_symbol_id
-								&& r.bound.symbols.get(local_sym).name_atom == name_atom {
-								return def_sym, true
 							}
 						}
 					}
@@ -285,7 +321,7 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 
 		if (kflags & nr_kind_has_locals) != 0 {
 			is_root_sf := lk == .source_file
-			if !(is_root_sf && !r.bound.is_external_module()) {
+			if !(is_root_sf && !r.bound.is_external_or_commonjs_module()) {
 				locals := if is_root_sf {
 					r.bound.locals
 				} else {
@@ -336,6 +372,38 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 					return m_res
 				}
 				break
+			}
+		}
+
+		if (kflags & nr_kind_skip_scope) != 0 {
+			if lk == .decorator {
+				p1 := unsafe { mem.NodeId(words[location + 2]) }
+				if p1 != mem.nil_node_id
+					&& unsafe { ast.SyntaxKind(u16(words[p1] & 0xffff)) } == .parameter {
+					location = p1
+				}
+				p2 := unsafe { mem.NodeId(words[location + 2]) }
+				if p2 != mem.nil_node_id {
+					p2k := unsafe { ast.SyntaxKind(u16(words[p2] & 0xffff)) }
+					if p2k == .class_declaration || is_class_element_kind(p2k) {
+						location = p2
+					}
+				}
+			} else if lk == .export_specifier {
+				if last_location != mem.nil_node_id
+					&& last_location == fast_prop_name_of(sf, location) {
+					named_exps := unsafe { mem.NodeId(words[location + 2]) }
+					if named_exps != mem.nil_node_id {
+						exp_decl := unsafe { mem.NodeId(words[named_exps + 2]) }
+						if exp_decl != mem.nil_node_id
+							&& fast_mod_spec_of(sf, exp_decl) != mem.nil_node_id {
+							exp_parent := unsafe { mem.NodeId(words[exp_decl + 2]) }
+							if exp_parent != mem.nil_node_id {
+								location = exp_parent
+							}
+						}
+					}
+				}
 			}
 		}
 
