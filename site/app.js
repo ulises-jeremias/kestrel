@@ -15,33 +15,33 @@
   const METRIC_INFO = {
     wall_s: {
       unit: "s",
-      title: "End-to-End --fast Wall Time (seconds)",
+      title: "End-to-End --fast Wall Time (16-Worker Unthrottled, seconds)",
       caveat:
-        "Held-Out PGO Build at main @ e1dce3e (V 0.5.3 f6e6698, 6.3 MB stripped binary: Clang ThinLTO + -gc none + jemalloc) ahead of the 24-Round Suite. Kestrel surges vscode +7.0% to 0.83x WIN (1.8506s vs ts-rattle 2.2408s; beats TSRS 1.9860s & bun 2.3718s), wins trpc-server (0.87x) & sentry pass 2 (0.95x; 1.10x primary), takes 6/6 Default CLI wins (0.72x-0.96x), and takes 7/7 --noCheck wins (0.39x-0.53x).",
+        "Held-Out PGO Build at main @ fa91c0d (V 0.5.3 f6e6698, 6.43 MB stripped binary: Clang ThinLTO + -gc none + jemalloc) ahead of the 24-Round Suite. Unthrottled 16-worker ABBA beats prior snapshot on 9/11 repos (vscode 1.6964s / min 1.6303s, sentry 1.1370s, t3-web 0.8045s, t3-server 1.4128s, trpc 0.0663s = 0.99x WIN; beats TSRS on 9/11 and bun on 10/11); on 10-thread cap, trpc-server wins 0.96x (0.0638s), sentry is 1.04x (0.92x RSS), and vscode is 1.06x (0.93x RSS).",
     },
     gc_mb: {
       unit: "MiB",
-      title: "Compiler Memory Used (--extendedDiagnostics)",
+      title: "Compiler Memory Used (--extendedDiagnostics, 10-Thread)",
       caveat:
-        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.87x on vscode (2,094.0 vs 2,411.2 MiB) and 0.91x on sentry (1,415.3 vs 1,556.2 MiB), with clean 0-leak ASan+LSan across 5 repos.",
+        "Compiler Memory used reported by --extendedDiagnostics (KiB converted to MiB, 10-thread ABBA). Kestrel --fast beats live ts-rattle on the two largest codebases: 0.87x on vscode (2,108.6 vs 2,411.7 MiB) and 0.92x on sentry (1,437.2 vs 1,556.0 MiB), with 0-leak ASan+LSan across 5 repos.",
     },
     rss_mb: {
       unit: "MiB",
-      title: "OS Peak RSS (MiB)",
+      title: "OS Peak RSS (16-Worker Unthrottled, MiB)",
       caveat:
-        "Live OS Peak RSS measured alongside ts-rattle, TSRS, and bun on the same Linux x86-64 host. Kestrel beats ts-rattle on vscode (2,177.1 vs 2,485.5 MiB = 0.88x) & sentry (1,439.3 vs 1,617.3 MiB = 0.89x), and beats TSRS Peak RSS on 10/11 repos.",
+        "Live OS Peak RSS measured alongside unthrottled ts-rattle, TSRS, and bun on the same Linux x86-64 host. Kestrel holds #1 Peak RSS vs ts-rattle on sentry (0.94x / 0.92x at 10-thread) & vscode (0.95x / 0.93x at 10-thread, with 182.9K vs 228.8K minflt), and beats TSRS Peak RSS on 10/11 repos.",
     },
     check_s: {
       unit: "s",
-      title: "Type-Check Phase (seconds)",
+      title: "Type-Check Phase (10-Thread, seconds)",
       caveat:
-        "Type-check phase duration. Kestrel --fast beats live ts-rattle Check outright on vscode (1.103s vs 1.471s = 0.75x WIN) and trpc-server (0.033s vs 0.037s), and beats ts-rattle Check across all 6 Default CLI Mode repos.",
+        "Type-check phase duration from 10-thread ABBA. Kestrel --fast beats live ts-rattle Check on vscode (1.042s vs 1.178s = 0.88x WIN) & sentry (0.917s vs 0.941s = 0.97x WIN), ties trpc-server (0.034s vs 0.034s), and beats ts-rattle Check across all 6 Default CLI Mode repos.",
     },
     types: {
       unit: "Types",
       title: "Types Allocated (--extendedDiagnostics)",
       caveat:
-        "Unique Type entries created during --fast checking. t3-mobile is 20/20 deterministic at 656 errors and 538K-639K Types (0 explosions), while t3-web (839.5K) and t3-server (2.12M) remain active optimization targets.",
+        "Unique Type entries created during --fast checking. Zero 19.8M type explosions remain across all 25 t3-mobile runs (24/25 = 656, 1/15 standalone = 659), while t3-web (805.8K) and t3-server (2.14M) remain active optimization targets.",
     },
   };
 
@@ -154,26 +154,32 @@
     const facts = [
       { label: "Files / Lines", val: `${fmtInt(proj.files)} / ${fmtInt(proj.lines)}` },
       {
-        label: "--fast vs ts-rattle",
+        label: "--fast (16-Worker)",
         val: `${k.wall_s.toFixed(4)}s vs ${rattle.wall_s.toFixed(4)}s (${krRatio.toFixed(2)}x)`,
         win: krRatio <= 1.0,
       },
+    ];
+
+    if (proj.c10_cmp) {
+      facts.push({
+        label: "--fast (10-Thread)",
+        val: `${proj.c10_cmp.k_wall_s.toFixed(4)}s vs ${proj.c10_cmp.r_wall_s.toFixed(4)}s (${proj.c10_cmp.ratio.toFixed(2)}x)`,
+        win: proj.c10_cmp.ratio <= 1.0,
+      });
+    }
+
+    facts.push(
       {
         label: "Memory Used",
         val: `${k.gc_mb.toFixed(1)} vs ${rattle.gc_mb.toFixed(1)} MiB (${memRatio.toFixed(2)}x)`,
         win: memRatio < 1.0,
       },
       {
-        label: "Peak RSS",
+        label: "Peak RSS (16w)",
         val: `${k.rss_mb.toFixed(1)} vs ${rattle.rss_mb.toFixed(1)} MiB (${(k.rss_mb / rattle.rss_mb).toFixed(2)}x)`,
         win: k.rss_mb < rattle.rss_mb,
-      },
-      {
-        label: "Check Phase",
-        val: `${k.check_s.toFixed(3)}s vs ${rattle.check_s.toFixed(3)}s`,
-        win: k.check_s <= rattle.check_s,
-      },
-    ];
+      }
+    );
 
     if (proj.default_cmp) {
       facts.push({
@@ -186,6 +192,12 @@
         label: "--noCheck --fast",
         val: `${proj.nocheck_cmp.k_wall_s.toFixed(4)}s (${proj.nocheck_cmp.ratio.toFixed(2)}x)`,
         win: proj.nocheck_cmp.win,
+      });
+    } else {
+      facts.push({
+        label: "Check Phase (10t)",
+        val: `${k.check_s.toFixed(3)}s vs ${rattle.check_s.toFixed(3)}s`,
+        win: k.check_s <= rattle.check_s,
       });
     }
 
@@ -507,7 +519,10 @@
     for (const item of state.data.nocheck_spot_checks) {
       const row = el("div", "nocheck-row");
       row.appendChild(el("span", "nocheck-repo", item.name));
-      row.appendChild(el("span", "nocheck-rss", `${item.k_wall_s.toFixed(4)}s / ${item.k_rss_mb.toFixed(1)}M`));
+      const detailTxt = item.k_rss_mb
+        ? `${item.k_wall_s.toFixed(4)}s / ${item.k_rss_mb.toFixed(1)}M`
+        : `${item.k_wall_s.toFixed(4)}s vs ${item.r_wall_s.toFixed(4)}s`;
+      row.appendChild(el("span", "nocheck-rss", detailTxt));
       row.appendChild(el("span", "nocheck-wall", `${item.ratio.toFixed(2)}x (${item.rss_ratio.toFixed(2)}x RSS)`));
       nocheck.appendChild(row);
     }
@@ -645,9 +660,9 @@
 
     const cards = [
       { label: "Unit & acceptance suites", val: `${v.unit_acceptance_passed} / ${v.unit_acceptance_total}`, sub: "Full src/ + tests/ on V 0.5.3 f6e6698" },
-      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-mobile 20/20=656 (0 spikes) | typeorm=226 | t3-client-rt=387" },
+      { label: "Multi-run determinism", val: `${v.t3_shared_fast_runs}/${v.t3_shared_fast_runs} = ${v.t3_shared_errors} errs`, sub: "t3-mobile 24/25=656 (0 explosions) | trpc=17" },
       { label: "ASan + LeakSanitizer", val: `${v.asan_lsan_hits} hits`, sub: "5/5 real repos clean (detect_leaks=1)" },
-      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact (+1) | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
+      { label: "oracle-500 vs tsc 7.1.2", val: `${v.oracle_same} / ${v.oracle_total}`, sub: `${v.oracle_pct.toFixed(1)}% exact | ${v.oracle_crash} crashes | 0 __v_struct_eq` },
     ];
     for (const c of cards) {
       const box = el("div", "verify-item");
