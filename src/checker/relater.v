@@ -163,16 +163,22 @@ mut:
 	e1 u64
 }
 
+struct RelWorkerArenas {
+mut:
+	arenas [4]mem.ScratchArena
+}
+
 pub struct RelationCache {
 pub:
 	shared bool
 pub mut:
-	local_map    mem.SwissMapU64[u8]
-	shared_map   &FastSharedPairCache = unsafe { nil }
-	overflow_map &FastSharedPairCache = unsafe { nil }
-	var_coord    &SharedVarianceCoord = unsafe { nil }
-	l1_slots     &RelL1Slot           = unsafe { nil }
-	l1_mask      u64
+	local_map         mem.SwissMapU64[u8]
+	shared_map        &FastSharedPairCache = unsafe { nil }
+	overflow_map      &FastSharedPairCache = unsafe { nil }
+	var_coord         &SharedVarianceCoord = unsafe { nil }
+	worker_rel_arenas &RelWorkerArenas     = unsafe { nil }
+	l1_slots          &RelL1Slot           = unsafe { nil }
+	l1_mask           u64
 }
 
 pub fn new_relation_cache(shared bool) RelationCache {
@@ -226,12 +232,46 @@ pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
 	rc.l1_mask = u64(eff_slots - 1)
 }
 
+@[noinline]
+fn (mut rc RelationCache) free_worker_rel_arenas() {
+	if !isnil(rc.worker_rel_arenas) {
+		for i in 0 .. 4 {
+			rc.worker_rel_arenas.arenas[i].free()
+		}
+		mem.free_noscan(rc.worker_rel_arenas)
+		rc.worker_rel_arenas = unsafe { nil }
+	}
+}
+
+@[noinline]
+fn (mut rc RelationCache) init_worker_rel_arena_slow(sidx int) &mem.ScratchArena {
+	if isnil(rc.worker_rel_arenas) {
+		rc.worker_rel_arenas = mem.alloc_noscan_item[RelWorkerArenas]()
+	}
+	if rc.worker_rel_arenas.arenas[sidx].capacity_bytes() == 0 {
+		rc.worker_rel_arenas.arenas[sidx] = mem.new_scratch_arena(8192)
+	}
+	return unsafe { &rc.worker_rel_arenas.arenas[sidx] }
+}
+
+@[inline]
+fn (mut rc RelationCache) acquire_rel_arena(sidx int) &mem.ScratchArena {
+	if _likely_(!isnil(rc.worker_rel_arenas)) {
+		a := unsafe { &rc.worker_rel_arenas.arenas[sidx] }
+		if _likely_(a.capacity_bytes() > 0) {
+			return a
+		}
+	}
+	return rc.init_worker_rel_arena_slow(sidx)
+}
+
 pub fn (mut rc RelationCache) free_l1() {
 	if !isnil(rc.l1_slots) {
 		mem.free_noscan(rc.l1_slots)
 		rc.l1_slots = unsafe { nil }
 		rc.l1_mask = 0
 	}
+	rc.free_worker_rel_arenas()
 }
 
 @[inline; noalloc]
@@ -292,6 +332,15 @@ fn insert_rel_l1_slot(slots &RelL1Slot, l1_idx u64, l1_mask u64, k u64, entry u6
 }
 
 @[inline]
+fn (rc &RelationCache) prefetch_shared_read(k u64) {
+	if !isnil(rc.overflow_map) {
+		rc.overflow_map.prefetch_read(k)
+	} else if !isnil(rc.shared_map) {
+		rc.shared_map.prefetch_read(k)
+	}
+}
+
+@[inline]
 pub fn (rc &RelationCache) get_with_shared(source mem.TypeId, target mem.TypeId, check_shared bool) Ternary {
 	k := rel_key(source, target)
 	if !rc.shared {
@@ -312,6 +361,9 @@ pub fn (rc &RelationCache) get_with_shared(source mem.TypeId, target mem.TypeId,
 				return if tag1 == 1 { Ternary.false_ } else { unsafe { Ternary(tag1) } }
 			}
 			if e1 != 0 && rc.l1_mask >= 1 {
+				if check_shared {
+					rc.prefetch_shared_read(k)
+				}
 				buddy := unsafe { &rc.l1_slots[l1_idx ^ 1] }
 				b0 := buddy.e0
 				if (b0 & rel_l1_key_mask) == k {
@@ -460,6 +512,7 @@ pub fn (mut rc RelationCache) free() {
 	} else {
 		rc.local_map.free()
 	}
+	rc.free_worker_rel_arenas()
 }
 
 const ef_none = u8(0)
@@ -474,6 +527,7 @@ const tf_cacheable_rel = tf_structured_type | tf_conditional | tf_indexed_access
 struct RelationState {
 mut:
 	kind                 RelationKind
+	arena                &mem.ScratchArena = unsafe { nil }
 	source_stack         []mem.TypeId
 	target_stack         []mem.TypeId
 	source_identities    []u64
@@ -575,9 +629,58 @@ fn (s &RelationState) has_maybe_key(k u64) bool {
 	return false
 }
 
+@[inline]
+fn arena_alloc_rel_slice[T](mut a mem.ScratchArena, cap int, init_len int) []T {
+	c := if cap < 16 { 16 } else { cap }
+	ptr := a.alloc_raw(uint(c) * uint(sizeof(T)), 8)
+	return unsafe {
+		array{
+			data:         ptr
+			len:          init_len
+			cap:          c
+			element_size: int(sizeof(T))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
+fn arena_grow_rel_slice[T](mut arr []T, mut a mem.ScratchArena, min_cap int) {
+	mut new_cap := if arr.cap > 0 { arr.cap * 2 } else { 16 }
+	if new_cap < min_cap {
+		new_cap = min_cap
+	}
+	elem_sz := uint(sizeof(T))
+	ptr := a.alloc_raw(uint(new_cap) * elem_sz, 8)
+	if arr.len > 0 && !isnil(arr.data) {
+		unsafe {
+			C.memcpy(ptr, arr.data, uint(arr.len) * elem_sz)
+		}
+	}
+	unsafe {
+		arr = array{
+			data:         ptr
+			len:          arr.len
+			cap:          new_cap
+			element_size: int(elem_sz)
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
 @[noinline]
 fn (mut s RelationState) push_maybe_key_slow(k u64) {
-	s.maybe_keys << k
+	if !isnil(s.arena) {
+		if s.maybe_keys.len >= s.maybe_keys.cap {
+			mut a := unsafe { s.arena }
+			arena_grow_rel_slice[u64](mut s.maybe_keys, mut a, s.maybe_keys.len + 1)
+		}
+		unsafe {
+			(&u64(s.maybe_keys.data))[s.maybe_keys.len] = k
+			s.maybe_keys.len++
+		}
+	} else {
+		s.maybe_keys << k
+	}
 	if s.maybe_set.count() > 0 {
 		s.maybe_set.set(k, 1)
 	} else if s.maybe_keys.len > 48 {
@@ -589,6 +692,22 @@ fn (mut s RelationState) push_maybe_key_slow(k u64) {
 
 @[noinline]
 fn (mut s RelationState) push_stacks_slow(source mem.TypeId, target mem.TypeId) {
+	if !isnil(s.arena) {
+		mut a := unsafe { s.arena }
+		if s.source_stack.len >= s.source_stack.cap {
+			arena_grow_rel_slice[mem.TypeId](mut s.source_stack, mut a, s.source_stack.len + 1)
+		}
+		if s.target_stack.len >= s.target_stack.cap {
+			arena_grow_rel_slice[mem.TypeId](mut s.target_stack, mut a, s.target_stack.len + 1)
+		}
+		unsafe {
+			(&mem.TypeId(s.source_stack.data))[s.source_stack.len] = source
+			s.source_stack.len++
+			(&mem.TypeId(s.target_stack.data))[s.target_stack.len] = target
+			s.target_stack.len++
+		}
+		return
+	}
 	s.source_stack << source
 	s.target_stack << target
 }
@@ -668,9 +787,31 @@ fn (mut s RelationState) reset_for_call_alloc_slow() {
 }
 
 @[inline]
-fn (mut s RelationState) reset_for_call(kind RelationKind, error_node mem.NodeId) {
+fn (mut s RelationState) reset_for_call_with_arena(kind RelationKind, error_node mem.NodeId, arena_ptr &mem.ScratchArena) {
 	s.kind = kind
-	if _likely_(s.source_stack.cap >= max_relation_depth + 4 && s.maybe_keys.cap >= 64
+	if _likely_(!isnil(arena_ptr)) {
+		s.arena = unsafe { arena_ptr }
+		s.arena.reset()
+		s.source_stack = arena_alloc_rel_slice[mem.TypeId](mut s.arena, max_relation_depth + 4,
+			0)
+		s.target_stack = arena_alloc_rel_slice[mem.TypeId](mut s.arena, max_relation_depth + 4,
+			0)
+		s.source_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
+			0)
+		s.target_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
+			0)
+		s.maybe_keys = arena_alloc_rel_slice[u64](mut s.arena, 64, 0)
+		if _unlikely_(s.maybe_set.count() > 0) {
+			big := s.maybe_set.count() > 512
+			s.maybe_set.clear()
+			if big {
+				s.maybe_set.shrink_to_fit()
+			}
+		}
+		if _unlikely_(s.error_args.len > 0) {
+			s.error_args.clear()
+		}
+	} else if _likely_(s.source_stack.cap >= max_relation_depth + 4 && s.maybe_keys.cap >= 64
 		&& s.maybe_set.count() == 0 && s.error_args.len == 0) {
 		unsafe {
 			s.source_stack.len = 0
@@ -883,7 +1024,7 @@ fn (c &Checker) is_deeply_nested_match_slow(st_ty mem.TypeId, sid u64, identity 
 }
 
 @[noinline]
-fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId, mut identities []u64) bool {
+fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId, mut identities []u64, arena_ptr &mem.ScratchArena) bool {
 	target := c.recursion_identity_target(ty)
 	if target == mem.nil_type_id {
 		return false
@@ -892,7 +1033,7 @@ fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId,
 	if (d.flags & tf_intersection) != 0 {
 		for i in 0 .. d.scalar1 {
 			if c.is_deeply_nested_type(c.store.type_list_at(d.scalar0 + i), stack,
-				mut identities) {
+				mut identities, arena_ptr) {
 				return true
 			}
 		}
@@ -902,14 +1043,19 @@ fn (c &Checker) is_deeply_nested_slow_target(ty mem.TypeId, stack &[]mem.TypeId,
 	if identity == 0 {
 		return false
 	}
-	return c.is_deeply_nested_with_identity(identity, stack, mut identities)
+	return c.is_deeply_nested_with_identity(identity, stack, mut identities, arena_ptr)
 }
 
 @[noinline]
-fn ensure_and_zero_identities_slow(mut identities []u64, n int) {
+fn ensure_and_zero_identities_slow(mut identities []u64, arena_ptr &mem.ScratchArena, n int) {
 	old_len := identities.len
 	if n > identities.cap {
-		unsafe { identities.ensure_cap(n) }
+		if !isnil(arena_ptr) {
+			mut ma := unsafe { arena_ptr }
+			arena_grow_rel_slice[u64](mut identities, mut ma, n)
+		} else {
+			unsafe { identities.ensure_cap(n) }
+		}
 	}
 	unsafe {
 		id_ptr := &u64(identities.data)
@@ -921,7 +1067,7 @@ fn ensure_and_zero_identities_slow(mut identities []u64, n int) {
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId, mut identities []u64) bool {
+fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId, mut identities []u64, arena_ptr &mem.ScratchArena) bool {
 	n := stack.len
 	s_ptr := unsafe { &mem.TypeId(stack.data) }
 	if n == 5 {
@@ -939,7 +1085,7 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 				identities.len = n
 			}
 		} else {
-			ensure_and_zero_identities_slow(mut identities, n)
+			ensure_and_zero_identities_slow(mut identities, arena_ptr, n)
 		}
 	}
 	id_ptr := unsafe { &u64(identities.data) }
@@ -982,7 +1128,7 @@ fn (c &Checker) is_deeply_nested_with_identity(identity u64, stack &[]mem.TypeId
 }
 
 @[direct_array_access; noinline]
-fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack &[]mem.TypeId, mut identities []u64) bool {
+fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack &[]mem.TypeId, mut identities []u64, arena_ptr &mem.ScratchArena) bool {
 	if stack.len < 5 || ty == mem.nil_type_id {
 		return false
 	}
@@ -993,9 +1139,9 @@ fn (c &Checker) is_deeply_nested_type(ty mem.TypeId, stack &[]mem.TypeId, mut id
 		if identity == 0 {
 			return false
 		}
-		return c.is_deeply_nested_with_identity(identity, stack, mut identities)
+		return c.is_deeply_nested_with_identity(identity, stack, mut identities, arena_ptr)
 	}
-	return c.is_deeply_nested_slow_target(ty, stack, mut identities)
+	return c.is_deeply_nested_slow_target(ty, stack, mut identities, arena_ptr)
 }
 
 // ============================================================================
@@ -1087,7 +1233,7 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 	if c.rel_scratch_used < c.rel_scratch_pool.len {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call(kind, error_node)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arena(kind, error_node, c.relations[0].acquire_rel_arena(sidx))
 		res = c.relate_types(source, target, mut c.rel_scratch_pool[sidx])
 		state_hit_limit = c.rel_scratch_pool[sidx].hit_limit
 		err_code = c.rel_scratch_pool[sidx].error_code
@@ -1179,7 +1325,8 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	if _likely_(c.rel_scratch_used < c.rel_scratch_pool.len) {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call(.assignable, mem.nil_node_id)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arena(.assignable, mem.nil_node_id,
+			c.relations[0].acquire_rel_arena(sidx))
 		fast_res = if use_direct_slow {
 			c.relate_types_slow(source, target, sd, td, mut c.rel_scratch_pool[sidx])
 		} else {
@@ -1305,7 +1452,7 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	if _likely_(c.rel_scratch_used < c.rel_scratch_pool.len) {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call(kind, mem.nil_node_id)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arena(kind, mem.nil_node_id, c.relations[0].acquire_rel_arena(sidx))
 		fast_res = if use_direct_slow {
 			c.relate_types_slow(source, target, sd, td, mut c.rel_scratch_pool[sidx])
 		} else {
@@ -1431,14 +1578,14 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 		&& ((sd.flags & (tf_type_parameter | tf_conditional | tf_indexed_access | tf_intersection)) != 0
 			|| ((sd.flags & tf_object) != 0 && ((sd.object_flags & of_anonymous) == 0
 				|| (sd.object_flags & (of_tuple | of_reference | of_mapped)) != 0)))
-		&& c.is_deeply_nested_type(source, &state.source_stack, mut state.source_identities) {
+		&& c.is_deeply_nested_type(source, &state.source_stack, mut state.source_identities, state.arena) {
 		state.expanding_flags |= ef_source
 	}
 	if (state.expanding_flags & ef_target) == 0 && state.target_stack.len >= 5
 		&& ((td.flags & (tf_type_parameter | tf_conditional | tf_indexed_access | tf_intersection)) != 0
 			|| ((td.flags & tf_object) != 0 && ((td.object_flags & of_anonymous) == 0
 				|| (td.object_flags & (of_tuple | of_reference | of_mapped)) != 0)))
-		&& c.is_deeply_nested_type(target, &state.target_stack, mut state.target_identities) {
+		&& c.is_deeply_nested_type(target, &state.target_stack, mut state.target_identities, state.arena) {
 		state.expanding_flags |= ef_target
 	}
 
@@ -1902,7 +2049,8 @@ fn (mut c Checker) check_reverse_comparable_slow(source mem.TypeId, target mem.T
 	if c.rel_scratch_used < c.rel_scratch_pool.len {
 		sidx := c.rel_scratch_used
 		c.rel_scratch_used++
-		c.rel_scratch_pool[sidx].reset_for_call(.assignable, mem.nil_node_id)
+		c.rel_scratch_pool[sidx].reset_for_call_with_arena(.assignable, mem.nil_node_id,
+			c.relations[0].acquire_rel_arena(sidx))
 		c.rel_scratch_pool[sidx].depth = depth
 		rev_res := c.relate_types(target, source, mut c.rel_scratch_pool[sidx])
 		c.rel_scratch_used--
@@ -3552,7 +3700,7 @@ fn (mut c Checker) find_base_type_matching(cur_ty mem.TypeId, orig_source mem.Ty
 	mut s_bases := [8]mem.TypeId{}
 	mut s_bn := 0
 	mut h_bases := empty_view[mem.TypeId]()
-	for d in c.env.decl_arena.get_span(sym.decl_start, sym.decl_len) {
+	for d in c.env.symbol_decls(decl_d.symbol) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(d.node, &ast.slot_heritage_clauses)) {
 			tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
@@ -3761,11 +3909,10 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	if td.symbol == nil_global_symbol_id {
 		return 0
 	}
-	sym := c.env.get_symbol_compact(td.symbol)
-	if sym.decl_len == 0 {
+	decls := c.env.symbol_decls(td.symbol)
+	if decls.len == 0 {
 		return 0
 	}
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
 	n := int(arg_len)
 	mut explicit := u64(0x8000000000000000)
 	mut all_explicit := true

@@ -235,43 +235,12 @@ fn cgroup_whole_cpus() ?int {
 	return none
 }
 
-fn detect_physical_cores() int {
-	nr := runtime.nr_cpus()
-	$if linux {
-		if nr > 1 {
-			mut phys := 0
-			for i in 0 .. nr {
-				sib := os.read_file('/sys/devices/system/cpu/cpu${i}/topology/thread_siblings_list') or {
-					''
-				}
-				if sib.len > 0 {
-					trimmed := sib.trim_space()
-					mut end := 0
-					for end < trimmed.len && trimmed[end] >= `0` && trimmed[end] <= `9` {
-						end++
-					}
-					if end > 0 && trimmed[..end].int() == i {
-						phys++
-					}
-				}
-			}
-			if phys > 0 {
-				return phys
-			}
-		}
-	}
-	if nr > 8 {
-		return (nr + 1) / 2
-	}
-	return if nr > 0 { nr } else { 1 }
-}
-
 pub fn effective_fast_cpus() int {
-	phys := detect_physical_cores()
-	mut cpus := if phys > 12 {
-		12
-	} else if phys > 0 {
-		phys
+	nr := runtime.nr_cpus()
+	mut cpus := if nr > 16 {
+		16
+	} else if nr > 0 {
+		nr
 	} else {
 		1
 	}
@@ -284,7 +253,7 @@ pub fn effective_fast_cpus() int {
 	return if cpus < 1 { 1 } else { cpus }
 }
 
-pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_nodes u64, eff_cpus int) int {
+pub fn compute_fast_worker_count_ex(active_files int, non_lib_files int, total_nodes u64, largest_file int, eff_cpus int) int {
 	mut cap_w := if eff_cpus > 16 {
 		16
 	} else if eff_cpus < 1 {
@@ -292,7 +261,7 @@ pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_node
 	} else {
 		eff_cpus
 	}
-	if non_lib_files > 0 {
+	if non_lib_files > 0 && largest_file < 16384 {
 		if non_lib_files <= 64 && total_nodes <= 120_000 && cap_w > 4 {
 			cap_w = 4
 		} else if non_lib_files <= 128 && total_nodes <= 80_000 && cap_w > 4 {
@@ -302,7 +271,7 @@ pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_node
 			cap_w = 6
 		}
 	}
-	least := if active_files <= 16 && total_nodes <= 8000 {
+	least := if active_files <= 16 && total_nodes <= 8000 && largest_file < 16384 {
 		if cap_w < 2 { cap_w } else { 2 }
 	} else if cap_w < 4 {
 		cap_w
@@ -312,7 +281,11 @@ pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_node
 	eff_files := if non_lib_files > 0 { non_lib_files } else { active_files }
 	by_files := (eff_files + 31) / 32
 	by_nodes := int(total_nodes / 5000)
-	filled := if by_files > by_nodes { by_files } else { by_nodes }
+	by_largest := if largest_file >= 16384 { largest_file / 16384 } else { 0 }
+	mut filled := if by_files > by_nodes { by_files } else { by_nodes }
+	if by_largest > filled {
+		filled = by_largest
+	}
 	mut eff_w := if filled < least {
 		least
 	} else if filled > cap_w {
@@ -320,10 +293,15 @@ pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_node
 	} else {
 		filled
 	}
-	if active_files > 0 && eff_w > active_files {
+	if active_files > 0 && eff_w > active_files && largest_file < 16384 {
 		eff_w = active_files
 	}
 	return eff_w
+}
+
+pub fn compute_fast_worker_count(active_files int, non_lib_files int, total_nodes u64, eff_cpus int) int {
+	return compute_fast_worker_count_ex(active_files, non_lib_files, total_nodes, 0,
+		eff_cpus)
 }
 
 pub fn resolve_pool_options(opts tsmod.CompilerOptions, cancel &mem.CancelToken) CheckerPoolOptions {
@@ -384,6 +362,7 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 			mut total_nodes := u64(0)
 			mut active_files := 0
 			mut non_lib_files := 0
+			mut largest_file := 0
 			for sf in env.files {
 				if should_skip_queue_file(env, sf) {
 					continue
@@ -394,10 +373,18 @@ pub fn check_program_with_env(env &ProgramEnv, pool_opts CheckerPoolOptions) Che
 				} else {
 					non_lib_files++
 					total_nodes += sf.node_count
+					flen := if sf.text.len > 0 {
+						sf.text.len
+					} else {
+						int(sf.node_count) * 8
+					}
+					if flen > largest_file {
+						largest_file = flen
+					}
 				}
 			}
-			eff_w = compute_fast_worker_count(active_files, non_lib_files, total_nodes,
-				effective_fast_cpus())
+			eff_w = compute_fast_worker_count_ex(active_files, non_lib_files, total_nodes,
+				largest_file, effective_fast_cpus())
 			if active_files == 0 && env.files.len > 0 {
 				eff_w = 1
 			}

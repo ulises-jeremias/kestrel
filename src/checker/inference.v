@@ -47,6 +47,7 @@ pub struct InferenceContext {
 pub mut:
 	inferences            []InferenceInfo
 	inferences_hi         int
+	arena                 mem.ScratchArena
 	mapper                MapperId
 	erased_mapper         MapperId
 	blocked               bool
@@ -161,19 +162,116 @@ fn (mut ctx InferenceContext) memo_tag_for(c &Checker, contravariant bool, has_p
 	return if mix == 0 { u32(1) } else { mix }
 }
 
+@[inline]
+fn (mut ctx InferenceContext) ensure_arena_ptr() &mem.ScratchArena {
+	if _unlikely_(ctx.arena.capacity_bytes() == 0) {
+		ctx.arena = mem.new_scratch_arena(8192)
+	}
+	return unsafe { &ctx.arena }
+}
+
+@[inline]
+fn inf_arena_push_type_id(mut arr []mem.TypeId, mut a mem.ScratchArena, v mem.TypeId) {
+	if _likely_(arr.len < arr.cap) {
+		unsafe {
+			(&mem.TypeId(arr.data))[arr.len] = v
+			arr.len++
+		}
+		return
+	}
+	mut new_cap := if arr.cap > 0 { arr.cap * 2 } else { 8 }
+	ptr := a.alloc_raw(u64(new_cap) * u64(sizeof(mem.TypeId)), 8)
+	if arr.len > 0 && !isnil(arr.data) {
+		unsafe {
+			C.memcpy(ptr, arr.data, u64(arr.len) * u64(sizeof(mem.TypeId)))
+		}
+	}
+	unsafe {
+		(&mem.TypeId(ptr))[arr.len] = v
+		arr = array{
+			data:         ptr
+			len:          arr.len + 1
+			cap:          new_cap
+			element_size: int(sizeof(mem.TypeId))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
+fn inf_arena_extend_type_ids(mut dst []mem.TypeId, mut a mem.ScratchArena, src []mem.TypeId) {
+	if src.len == 0 {
+		return
+	}
+	need := dst.len + src.len
+	if need > dst.cap {
+		mut new_cap := if dst.cap > 0 { dst.cap * 2 } else { 8 }
+		for new_cap < need {
+			new_cap *= 2
+		}
+		ptr := a.alloc_raw(u64(new_cap) * u64(sizeof(mem.TypeId)), 8)
+		if dst.len > 0 && !isnil(dst.data) {
+			unsafe {
+				C.memcpy(ptr, dst.data, u64(dst.len) * u64(sizeof(mem.TypeId)))
+			}
+		}
+		unsafe {
+			dst = array{
+				data:         ptr
+				len:          dst.len
+				cap:          new_cap
+				element_size: int(sizeof(mem.TypeId))
+				flags:        .noscan_data | .nofree | .nogrow
+			}
+		}
+	}
+	unsafe {
+		C.memcpy(&mem.TypeId(dst.data) + dst.len, src.data, u64(src.len) * u64(sizeof(mem.TypeId)))
+		dst.len += src.len
+	}
+}
+
+@[inline]
+fn inf_arena_push_delta(mut arr []InferMemoDelta, mut a mem.ScratchArena, d InferMemoDelta) {
+	if _likely_(arr.len < arr.cap) {
+		unsafe {
+			(&InferMemoDelta(arr.data))[arr.len] = d
+			arr.len++
+		}
+		return
+	}
+	mut new_cap := if arr.cap > 0 { arr.cap * 2 } else { 32 }
+	ptr := a.alloc_raw(u64(new_cap) * u64(sizeof(InferMemoDelta)), 8)
+	if arr.len > 0 && !isnil(arr.data) {
+		unsafe {
+			C.memcpy(ptr, arr.data, u64(arr.len) * u64(sizeof(InferMemoDelta)))
+		}
+	}
+	unsafe {
+		(&InferMemoDelta(ptr))[arr.len] = d
+		arr = array{
+			data:         ptr
+			len:          arr.len + 1
+			cap:          new_cap
+			element_size: int(sizeof(InferMemoDelta))
+			flags:        .noscan_data | .nofree | .nogrow
+		}
+	}
+}
+
 @[direct_array_access; noinline]
 fn (mut ctx InferenceContext) add_candidate_slow(idx int, cand mem.TypeId, contra bool) {
+	mut a := ctx.ensure_arena_ptr()
 	if contra {
 		if ctx.inferences[idx].contra_candidates.len == 0
 			|| !arr_contains_type_id(ctx.inferences[idx].contra_candidates, cand) {
-			ctx.inferences[idx].contra_candidates << cand
+			inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates, mut a, cand)
 		} else if _unlikely_(ctx.memo_recording) {
 			ctx.memo_ext_hit = true
 		}
 	} else {
 		if ctx.inferences[idx].candidates.len == 0
 			|| !arr_contains_type_id(ctx.inferences[idx].candidates, cand) {
-			ctx.inferences[idx].candidates << cand
+			inf_arena_push_type_id(mut ctx.inferences[idx].candidates, mut a, cand)
 		} else if _unlikely_(ctx.memo_recording) {
 			ctx.memo_ext_hit = true
 		}
@@ -205,9 +303,10 @@ fn (mut ctx InferenceContext) add_candidate(idx int, cand mem.TypeId, contra boo
 
 @[direct_array_access; noinline]
 fn (mut ctx InferenceContext) add_fallback_candidate_slow(idx int, cand mem.TypeId) {
+	mut a := ctx.ensure_arena_ptr()
 	if ctx.inferences[idx].fallback_candidates.len == 0
 		|| !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, cand) {
-		ctx.inferences[idx].fallback_candidates << cand
+		inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates, mut a, cand)
 	} else if _unlikely_(ctx.memo_recording) {
 		ctx.memo_ext_hit = true
 	}
@@ -244,6 +343,7 @@ fn (mut ctx InferenceContext) replay_memo_entry(entry InferMemoEntry) {
 	ctx.has_any_candidate = true
 	start := int(entry.delta_start)
 	end := start + int(entry.delta_len)
+	mut a := ctx.ensure_arena_ptr()
 	for i in start .. end {
 		d := ctx.memo_deltas[i]
 		idx := int(d.tp_idx)
@@ -251,17 +351,20 @@ fn (mut ctx InferenceContext) replay_memo_entry(entry InferMemoEntry) {
 			match d.bucket {
 				0 {
 					if !arr_contains_type_id(ctx.inferences[idx].candidates, d.ty) {
-						ctx.inferences[idx].candidates << d.ty
+						inf_arena_push_type_id(mut ctx.inferences[idx].candidates, mut a,
+							d.ty)
 					}
 				}
 				1 {
 					if !arr_contains_type_id(ctx.inferences[idx].contra_candidates, d.ty) {
-						ctx.inferences[idx].contra_candidates << d.ty
+						inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates,
+							mut a, d.ty)
 					}
 				}
 				else {
 					if !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, d.ty) {
-						ctx.inferences[idx].fallback_candidates << d.ty
+						inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates,
+							mut a, d.ty)
 					}
 				}
 			}
@@ -340,6 +443,7 @@ pub fn (mut ctx InferenceContext) free() {
 		}
 		ctx.inferences.free()
 	}
+	ctx.arena.free()
 }
 
 @[noinline]
@@ -400,6 +504,21 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.visited_neg_small_len = 0
 	ctx.visited_pos_open_cnt = 0
 	ctx.visited_neg_open_cnt = 0
+	ctx.ensure_arena_ptr()
+	reset_arena := !cache_hit || ctx.arena.used_bytes() > 65536
+	if reset_arena {
+		ctx.arena.reset()
+		ctx.memo_deltas = empty_view[InferMemoDelta]()
+		ctx.memo_delta_gen++
+		if ctx.memo_delta_gen == 0 {
+			ctx.memo_delta_gen = 1
+		}
+		for i in 0 .. ctx.inferences.len {
+			ctx.inferences[i].candidates = empty_view[mem.TypeId]()
+			ctx.inferences[i].contra_candidates = empty_view[mem.TypeId]()
+			ctx.inferences[i].fallback_candidates = empty_view[mem.TypeId]()
+		}
+	}
 	if ctx.visited_pos_open.len > 0 {
 		ctx.visited_pos_open_gen++
 		if ctx.visited_pos_open_gen == 0 {
@@ -456,7 +575,9 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 			ctx.memo_gen = 1
 		}
 		if ctx.memo_deltas.len > inf_memo_max_deltas_total / 2 {
-			ctx.memo_deltas.clear()
+			unsafe {
+				ctx.memo_deltas.len = 0
+			}
 			ctx.memo_delta_gen++
 			if ctx.memo_delta_gen == 0 {
 				ctx.memo_delta_gen = 1
@@ -2279,11 +2400,14 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 		total_added += inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len
 	}
 	if total_added > 0 && total_added <= inf_memo_max_deltas_per_walk {
+		mut a := ctx.ensure_arena_ptr()
 		if ctx.memo_entries.len == 0 {
 			ctx.memo_entries = []InferMemoEntry{len: inf_memo_cache_size}
 		}
 		if ctx.memo_deltas.len + total_added > inf_memo_max_deltas_total {
-			ctx.memo_deltas.clear()
+			unsafe {
+				ctx.memo_deltas.len = 0
+			}
 			ctx.memo_gen++
 			if ctx.memo_gen == 0 {
 				ctx.memo_gen = 1
@@ -2297,25 +2421,25 @@ fn (mut c Checker) infer_types_memo_commit_empty_prior(mut ctx InferenceContext,
 		for i in 0 .. n_inf {
 			inf := &ctx.inferences[i]
 			for j in 0 .. inf.candidates.len {
-				ctx.memo_deltas << InferMemoDelta{
+				inf_arena_push_delta(mut ctx.memo_deltas, mut a, InferMemoDelta{
 					tp_idx: u16(i)
 					bucket: 0
 					ty:     inf.candidates[j]
-				}
+				})
 			}
 			for j in 0 .. inf.contra_candidates.len {
-				ctx.memo_deltas << InferMemoDelta{
+				inf_arena_push_delta(mut ctx.memo_deltas, mut a, InferMemoDelta{
 					tp_idx: u16(i)
 					bucket: 1
 					ty:     inf.contra_candidates[j]
-				}
+				})
 			}
 			for j in 0 .. inf.fallback_candidates.len {
-				ctx.memo_deltas << InferMemoDelta{
+				inf_arena_push_delta(mut ctx.memo_deltas, mut a, InferMemoDelta{
 					tp_idx: u16(i)
 					bucket: 2
 					ty:     inf.fallback_candidates[j]
-				}
+				})
 			}
 		}
 		slot := int(inf_memo_slot(source, target))
@@ -2363,11 +2487,14 @@ fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, sourc
 		total_added += (inf.candidates.len - bc) + (inf.contra_candidates.len - bcc) + (inf.fallback_candidates.len - bfc)
 	}
 	if total_added > 0 && total_added <= inf_memo_max_deltas_per_walk {
+		mut a := ctx.ensure_arena_ptr()
 		if ctx.memo_entries.len == 0 {
 			ctx.memo_entries = []InferMemoEntry{len: inf_memo_cache_size}
 		}
 		if ctx.memo_deltas.len + total_added > inf_memo_max_deltas_total {
-			ctx.memo_deltas.clear()
+			unsafe {
+				ctx.memo_deltas.len = 0
+			}
 			ctx.memo_gen++
 			if ctx.memo_gen == 0 {
 				ctx.memo_gen = 1
@@ -2385,25 +2512,25 @@ fn (mut c Checker) infer_types_memo_commit_prior(mut ctx InferenceContext, sourc
 			bfc := int((pk >> 32) & 0xffff)
 			inf := &ctx.inferences[i]
 			for j in bc .. inf.candidates.len {
-				ctx.memo_deltas << InferMemoDelta{
+				inf_arena_push_delta(mut ctx.memo_deltas, mut a, InferMemoDelta{
 					tp_idx: u16(i)
 					bucket: 0
 					ty:     inf.candidates[j]
-				}
+				})
 			}
 			for j in bcc .. inf.contra_candidates.len {
-				ctx.memo_deltas << InferMemoDelta{
+				inf_arena_push_delta(mut ctx.memo_deltas, mut a, InferMemoDelta{
 					tp_idx: u16(i)
 					bucket: 1
 					ty:     inf.contra_candidates[j]
-				}
+				})
 			}
 			for j in bfc .. inf.fallback_candidates.len {
-				ctx.memo_deltas << InferMemoDelta{
+				inf_arena_push_delta(mut ctx.memo_deltas, mut a, InferMemoDelta{
 					tp_idx: u16(i)
 					bucket: 2
 					ty:     inf.fallback_candidates[j]
-				}
+				})
 			}
 		}
 		slot := int(inf_memo_slot(source, target))
@@ -4249,7 +4376,13 @@ fn (mut c Checker) infer_from_base_types(mut ctx InferenceContext, source mem.Ty
 		}
 		return false
 	}
-	decls := c.env.decl_arena.get_span(sym.decl_start, sym.decl_len)
+	decls := c.env.symbol_decls(base_sym_id)
+	if decls.len == 0 {
+		if can_cache {
+			c.record_infer_base_miss_slow(miss_key)
+		}
+		return false
+	}
 	mut mapper_built := false
 	mut src_mapper := nil_mapper_id
 	mut found := false
@@ -5533,8 +5666,10 @@ fn (mut c Checker) infer_ret_ctx_with_defaults(mut ret_ctx InferenceContext, ctx
 					}
 					if unlocked_new {
 						ret_ctx.has_any_candidate = true
+						mut ra := ret_ctx.ensure_arena_ptr()
 						for di in 0 .. def_cnt {
-							ret_ctx.inferences[def_idxs[di]].fallback_candidates << def_vals[di]
+							inf_arena_push_type_id(mut ret_ctx.inferences[def_idxs[di]].fallback_candidates,
+								mut ra, def_vals[di])
 						}
 					}
 				}
@@ -6255,19 +6390,22 @@ fn (mut c Checker) resolve_sig_missing_ret_ctx_slow(type_params []mem.TypeId, ct
 
 @[noinline]
 fn (mut c Checker) resolve_sig_merge_ret_ctx_slow(mut ctx InferenceContext, mut ret_ctx InferenceContext, ret_pooled bool) {
+	mut ca := ctx.ensure_arena_ptr()
 	for idx in 0 .. ctx.inferences.len {
 		if ctx.inferences[idx].candidates.len == 0 && ctx.inferences[idx].contra_candidates.len == 0 {
 			if ret_ctx.inferences[idx].candidates.len > 0
 				|| ret_ctx.inferences[idx].contra_candidates.len > 0 {
 				ctx.has_any_candidate = true
 			}
-			ctx.inferences[idx].candidates << ret_ctx.inferences[idx].candidates
-			ctx.inferences[idx].contra_candidates << ret_ctx.inferences[idx].contra_candidates
+			inf_arena_extend_type_ids(mut ctx.inferences[idx].candidates, mut ca, ret_ctx.inferences[idx].candidates)
+			inf_arena_extend_type_ids(mut ctx.inferences[idx].contra_candidates, mut ca,
+				ret_ctx.inferences[idx].contra_candidates)
 			if ctx.inferences[idx].fallback_candidates.len == 0 {
 				if ret_ctx.inferences[idx].fallback_candidates.len > 0 {
 					ctx.has_any_candidate = true
 				}
-				ctx.inferences[idx].fallback_candidates << ret_ctx.inferences[idx].fallback_candidates
+				inf_arena_extend_type_ids(mut ctx.inferences[idx].fallback_candidates,
+					mut ca, ret_ctx.inferences[idx].fallback_candidates)
 			}
 		}
 	}
@@ -7339,11 +7477,14 @@ fn (mut c Checker) instantiate_generic_arg_to_contextual_sig(arg_ty mem.TypeId, 
 			if missing {
 				mut rctx, rctx_pooled := c.acquire_inference_context_ptr(tps)
 				c.infer_types(mut rctx, csig_ret, asig_ret, false, 0)
+				mut ia := ictx.ensure_arena_ptr()
 				for idx in 0 .. ictx.inferences.len {
 					if ictx.inferences[idx].candidates.len == 0
 						&& ictx.inferences[idx].contra_candidates.len == 0 {
-						ictx.inferences[idx].candidates = rctx.inferences[idx].candidates.clone()
-						ictx.inferences[idx].contra_candidates = rctx.inferences[idx].contra_candidates.clone()
+						inf_arena_extend_type_ids(mut ictx.inferences[idx].candidates,
+							mut ia, rctx.inferences[idx].candidates)
+						inf_arena_extend_type_ids(mut ictx.inferences[idx].contra_candidates,
+							mut ia, rctx.inferences[idx].contra_candidates)
 					}
 				}
 				c.release_inference_context_ptr(mut rctx, rctx_pooled)
