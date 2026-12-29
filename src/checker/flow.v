@@ -124,6 +124,33 @@ fn flow_skip_parens(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
 }
 
 @[direct_array_access; inline]
+fn flow_reference_candidate(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
+	mut cur := node
+	for cur != mem.nil_node_id {
+		k := sf.kind(cur)
+		if k == .parenthesized_expression {
+			cur = sf.tree.expression_of(cur)
+			continue
+		}
+		if k == .binary_expression {
+			op := sf.kind(sf.tree.get_node_field_row(cur, &ast.slot_operator_token))
+			if op == .equals_token || op == .bar_bar_equals_token
+				|| op == .ampersand_ampersand_equals_token
+				|| op == .question_question_equals_token {
+				cur = sf.tree.get_node_field_row(cur, &ast.slot_left)
+				continue
+			}
+			if op == .comma_token {
+				cur = sf.tree.get_node_field_row(cur, &ast.slot_right)
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
+@[direct_array_access; inline]
 fn flow_skip_outer_expr(sf &ast.SourceFileData, node mem.NodeId) mem.NodeId {
 	mut cur := node
 	for cur != mem.nil_node_id {
@@ -3423,7 +3450,7 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 
 @[noinline]
 fn (mut c Checker) narrow_type_by_instanceof_bin(ty mem.TypeId, expr mem.NodeId, assume_true bool, state &FlowAnalysisState) mem.TypeId {
-	left := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_left))
+	left := flow_reference_candidate(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_left))
 	if c.is_matching_reference(left, state) {
 		right := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_right))
 		return c.narrow_type_by_instanceof(ty, right, assume_true)
@@ -3436,7 +3463,7 @@ fn (mut c Checker) narrow_type_by_instanceof_bin(ty mem.TypeId, expr mem.NodeId,
 
 @[noinline]
 fn (mut c Checker) narrow_type_by_in_bin(ty mem.TypeId, expr mem.NodeId, assume_true bool, state &FlowAnalysisState) mem.TypeId {
-	right := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_right))
+	right := flow_reference_candidate(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_right))
 	if c.is_matching_reference(right, state) {
 		left := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_left))
 		return c.narrow_type_by_in_operator(ty, left, assume_true)
@@ -3632,7 +3659,8 @@ fn (mut c Checker) narrow_type_by_optionality_at_node(ty mem.TypeId, expr mem.No
 }
 
 @[noinline]
-fn (mut c Checker) narrow_type_by_truthiness_at_node(ty mem.TypeId, expr mem.NodeId, assume_true bool, mut state FlowAnalysisState) mem.TypeId {
+fn (mut c Checker) narrow_type_by_truthiness_at_node(ty mem.TypeId, expr_in mem.NodeId, assume_true bool, mut state FlowAnalysisState) mem.TypeId {
+	expr := flow_reference_candidate(c.sf, expr_in)
 	if expr == mem.nil_node_id {
 		return ty
 	}
@@ -3677,6 +3705,18 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 		}
 		.binary_expression {
 			op := c.sf.kind(c.sf.tree.get_node_field_row(expr, &ast.slot_operator_token))
+			if op == .equals_token || op == .bar_bar_equals_token
+				|| op == .ampersand_ampersand_equals_token
+				|| op == .question_question_equals_token {
+				left := c.sf.tree.get_node_field_row(expr, &ast.slot_left)
+				right := c.sf.tree.get_node_field_row(expr, &ast.slot_right)
+				t1 := c.narrow_type_by_condition(ty, right, assume_true, mut state)
+				return c.narrow_type_by_truthiness_at_node(t1, left, assume_true, mut state)
+			}
+			if op == .comma_token {
+				right := c.sf.tree.get_node_field_row(expr, &ast.slot_right)
+				return c.narrow_type_by_condition(ty, right, assume_true, mut state)
+			}
 			if op == .ampersand_ampersand_token {
 				if !assume_true {
 					return ty
@@ -3703,8 +3743,10 @@ fn (mut c Checker) narrow_type_by_condition(ty mem.TypeId, expr_in mem.NodeId, a
 			}
 			if op == .equals_equals_equals_token || op == .exclamation_equals_equals_token
 				|| op == .equals_equals_token || op == .exclamation_equals_token {
-				left := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_left))
-				right := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(expr, &ast.slot_right))
+				left := flow_reference_candidate(c.sf, c.sf.tree.get_node_field_row(expr,
+					&ast.slot_left))
+				right := flow_reference_candidate(c.sf, c.sf.tree.get_node_field_row(expr,
+					&ast.slot_right))
 				eq := (op == .equals_equals_equals_token || op == .equals_equals_token)
 				eff_true := if eq { assume_true } else { !assume_true }
 				strict_eq := (op == .equals_equals_equals_token
@@ -3942,7 +3984,7 @@ fn (c &Checker) optional_chain_base_matches(expr_in mem.NodeId, state &FlowAnaly
 fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right mem.NodeId, assume_eq bool, strict_eq bool, state &FlowAnalysisState) mem.TypeId {
 	// typeof x === 'string' (including optional chains `typeof a?.b === 'string'`)
 	if c.sf.kind(left) == .type_of_expression {
-		operand := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(left,
+		operand := flow_reference_candidate(c.sf, c.sf.tree.get_node_field_row(left,
 			&ast.slot_expression))
 		if c.is_matching_reference(operand, state) {
 			rhs_ty := c.check_expression(right)
@@ -3961,7 +4003,7 @@ fn (mut c Checker) narrow_type_by_equality(ty mem.TypeId, left mem.NodeId, right
 		}
 	}
 	if c.sf.kind(right) == .type_of_expression {
-		operand := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(right,
+		operand := flow_reference_candidate(c.sf, c.sf.tree.get_node_field_row(right,
 			&ast.slot_expression))
 		if c.is_matching_reference(operand, state) {
 			lhs_ty := c.check_expression(left)
@@ -5627,7 +5669,7 @@ fn (mut c Checker) narrow_type_by_switch_clause(ty mem.TypeId, switch_stmt mem.N
 	if switch_stmt == mem.nil_node_id || clause_start > clause_end {
 		return ty
 	}
-	sw_expr := flow_skip_parens(c.sf, c.sf.tree.expression_of(switch_stmt))
+	sw_expr := flow_reference_candidate(c.sf, c.sf.tree.expression_of(switch_stmt))
 	case_block := c.sf.tree.get_node_field_row(switch_stmt, &ast.slot_case_block)
 	if case_block == mem.nil_node_id {
 		return ty

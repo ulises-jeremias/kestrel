@@ -281,3 +281,34 @@ export { Lib };
 	], opts, resolved)
 	assert !pr0_flow_has_code(res_ns.diagnostics, 2339), 'unexpected TS2339: ${res_ns.diagnostics}'
 }
+
+fn test_assignment_in_equality_and_condition_narrowing() {
+	src := '
+interface RegExpExecArray { [n: number]: string; }
+interface RegExp { exec(string: string): RegExpExecArray | null; }
+function loopLet(re: RegExp, s: string) {
+	let m;
+	while ((m = re.exec(s)) !== null) {
+		const first: string = m[0];
+		if (!first) break;
+	}
+}
+function truthyAssign(re: RegExp, s: string): string {
+	let m: RegExpExecArray | null = null;
+	if ((m = re.exec(s))) {
+		return m[0];
+	}
+	return "";
+}
+'
+	opts := tsmod.CompilerOptions{
+		strict:             .ts_true
+		strict_null_checks: .ts_true
+		no_implicit_any:    .ts_true
+	}
+	res := pr0_flow_check_files([Pr0SemFlowFile{
+		name: 'assign_narrow.ts'
+		src:  src
+	}], opts, map[u64]mem.FileId{})
+	assert res.diagnostics.len == 0, 'unexpected diagnostics: ${res.diagnostics}'
+}

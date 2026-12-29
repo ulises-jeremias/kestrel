@@ -3864,13 +3864,33 @@ fn (mut c Checker) check_element_access(node mem.NodeId) mem.TypeId {
 	ev := c.sf.tree.as_element_access_expr(node)
 	obj_ty := c.check_expression(ev.expression)
 	arg_ty := c.check_expression(ev.argument_expression)
-	is_opt := ev.question_dot_token != mem.nil_node_id
+	strict_null := c.strict_null_checks()
+	obj_flags := c.store.flags(obj_ty)
 	mut base_ty := obj_ty
-	if is_opt && c.strict_null_checks() {
-		base_ty = c.get_non_nullable_type(obj_ty)
+	mut has_nullable := false
+	mut is_opt_chain := false
+	if strict_null && (obj_flags & (tf_null | tf_undefined | tf_union)) != 0 {
+		non_null := c.get_non_nullable_type(obj_ty)
+		if non_null != obj_ty {
+			has_nullable = true
+			is_opt_chain = ev.question_dot_token != mem.nil_node_id
+				|| c.is_in_optional_chain(ev.expression)
+			if is_opt_chain {
+				base_ty = non_null
+			} else if (c.store.flags(non_null) & tf_never) != 0 {
+				c.report_nullable_property_access(ev.expression, obj_ty)
+				return c.store.error_type
+			} else {
+				c.report_nullable_property_access(ev.expression, obj_ty)
+				base_ty = non_null
+			}
+		}
 	}
 	if (c.store.flags(base_ty) & tf_any) != 0 {
 		return c.store.any_type
+	}
+	if (c.store.flags(base_ty) & tf_never) != 0 {
+		return c.store.never_type
 	}
 	mut res := mem.nil_type_id
 	arg_ex := binder.skip_parentheses(c.sf, ev.argument_expression)
@@ -3915,7 +3935,7 @@ fn (mut c Checker) check_element_access(node mem.NodeId) mem.TypeId {
 				arg_ty)
 		}
 	}
-	if is_opt && c.strict_null_checks() {
+	if is_opt_chain && has_nullable && strict_null {
 		res = c.get_optional_type(res, true)
 	}
 	return c.get_flow_type_of_reference(node, res, res, mem.nil_node_id)
@@ -3929,7 +3949,8 @@ fn (mut c Checker) can_index_single_type_with(obj mem.TypeId, idx mem.TypeId, de
 	of := c.store.flags(obj)
 	if (of & (tf_any | tf_never | tf_unknown | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
 		|| c.store.kind(obj) == .mapped || c.is_empty_object_type(obj)
-		|| c.type_contains_type_parameter(obj) {
+		|| c.type_contains_type_parameter(obj)
+		|| (!c.strict_null_checks() && (of & (tf_null | tf_undefined)) != 0) {
 		return true
 	}
 	if (of & tf_union) != 0 {
@@ -4917,12 +4938,23 @@ fn (mut c Checker) check_assignment_target(lhs mem.NodeId) mem.TypeId {
 		ev := c.sf.tree.as_element_access_expr(node)
 		obj_ty := c.check_expression(ev.expression)
 		arg_ty := c.check_expression(ev.argument_expression)
-		if (c.store.flags(obj_ty) & tf_any) != 0 {
+		mut base_ty := obj_ty
+		if c.strict_null_checks() && (c.store.flags(obj_ty) & (tf_null | tf_undefined | tf_union)) != 0 {
+			non_null := c.get_non_nullable_type(obj_ty)
+			if non_null != obj_ty {
+				c.report_nullable_property_access(ev.expression, obj_ty)
+				if (c.store.flags(non_null) & tf_never) != 0 {
+					return c.store.error_type
+				}
+				base_ty = non_null
+			}
+		}
+		if (c.store.flags(base_ty) & tf_any) != 0 {
 			return c.store.any_type
 		}
-		res := c.resolve_concrete_indexed_access(obj_ty, arg_ty, acc_writing)
+		res := c.resolve_concrete_indexed_access(base_ty, arg_ty, acc_writing)
 		if res == c.store.any_type && c.no_implicit_any() && c.can_emit_diag() {
-			c.check_element_access_indexability(node, ev.argument_expression, obj_ty,
+			c.check_element_access_indexability(node, ev.argument_expression, base_ty,
 				arg_ty)
 		}
 		return res

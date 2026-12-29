@@ -232,3 +232,24 @@ const badIdx = arr[flag];
 	assert has_7054
 	assert has_2339
 }
+
+fn test_element_access_strips_null_before_indexability() {
+	src := '
+interface RegExpExecArray { [n: number]: string; }
+declare const maybeArr: RegExpExecArray | null;
+const badElem: string = maybeArr[0];
+declare const optChain: { items: string[] } | undefined;
+const okOpt = optChain?.items[0];
+'
+	opts := tsmod.CompilerOptions{
+		strict:             .ts_true
+		strict_null_checks: .ts_true
+		no_implicit_any:    .ts_true
+	}
+	res := pr0_expr2_check_files([Pr0SemExpr2File{
+		name: 'nullable_elem.ts'
+		src:  src
+	}], opts)
+	assert pr0_expr2_count_code(res.diagnostics, 18047) == 1
+	assert pr0_expr2_count_code(res.diagnostics, 7053) == 0
+}
