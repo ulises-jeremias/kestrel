@@ -236,7 +236,35 @@ mut:
 @[noinit]
 pub struct SharedHandleSet {
 mut:
-	shards [64]SharedSetShard
+	base_block voidptr = unsafe { nil }
+	shards     [64]SharedSetShard
+}
+
+fn new_shared_handle_set_init(homes u32) &SharedHandleSet {
+	total := int(homes) + shared_tail_slots
+	arr_bytes := uint(32) + uint(total + 1) * uint(sizeof(u64))
+	stride := (arr_bytes + 63) & ~uint(63)
+	base_block := alloc_noscan_zero(uint(shared_shards) * stride)
+	mut s := &SharedHandleSet{
+		base_block: base_block
+	}
+	max_load := u64(homes - (homes >> 2))
+	mask := homes - 1
+	for i in 0 .. shared_shards {
+		mut arr0 := unsafe { &SharedSetArray(&u8(base_block) + uint(i) * stride) }
+		arr0.max_load = max_load
+		arr0.total = total
+		arr0.mask = mask
+		arr0.homes = homes
+		unsafe {
+			arr0.slots_ptr()[total] = set_slot_end
+		}
+		s.shards[i].arrs[0] = arr0
+		s.shards[i].pad0 = 1
+		atomic_store_rlx_i32(&s.shards[i].room, i32(max_load))
+		atomic_store_rel_u64(&s.shards[i].gen, 0)
+	}
+	return s
 }
 
 // new_shared_handle_set creates a 64-shard concurrent handle set sized for `initial_homes_per_shard`.
@@ -246,14 +274,7 @@ pub fn new_shared_handle_set(initial_homes_per_shard int) &SharedHandleSet {
 	for int(homes) < initial_homes_per_shard {
 		homes <<= 1
 	}
-	mut s := &SharedHandleSet{}
-	for i in 0 .. shared_shards {
-		arr0 := new_shared_set_array(homes)
-		s.shards[i].arrs[0] = arr0
-		atomic_store_rlx_i32(&s.shards[i].room, i32(arr0.max_load))
-		atomic_store_rel_u64(&s.shards[i].gen, 0)
-	}
-	return s
+	return new_shared_handle_set_init(homes)
 }
 
 // new_shared_handle_set_with_cap creates a 64-shard concurrent handle set starting as small as 16 homes/shard.
@@ -263,14 +284,7 @@ pub fn new_shared_handle_set_with_cap(initial_shard_cap int) &SharedHandleSet {
 	for int(homes) < initial_shard_cap {
 		homes <<= 1
 	}
-	mut s := &SharedHandleSet{}
-	for i in 0 .. shared_shards {
-		arr0 := new_shared_set_array(homes)
-		s.shards[i].arrs[0] = arr0
-		atomic_store_rlx_i32(&s.shards[i].room, i32(arr0.max_load))
-		atomic_store_rel_u64(&s.shards[i].gen, 0)
-	}
-	return s
+	return new_shared_handle_set_init(homes)
 }
 
 // new_shared_handle_set_total creates a 64-shard concurrent handle set sized for `total_cap`
@@ -352,15 +366,17 @@ fn migrate_set_shard_locked(mut sh SharedSetShard, cur_gen u64, target_homes u32
 	rem_room := i32(new_arr.max_load) - copied
 	atomic_store_rlx_i32(&sh.room, if rem_room > 0 { rem_room } else { i32(0) })
 	atomic_store_rel_u64(&sh.gen, next_gen)
-	if isnil(sh.cold) {
-		sh.cold = alloc_noscan_item[SharedSetShardCold]()
-	}
-	mut cold := sh.cold
-	if cold.retired_count < shared_max_gens {
-		cold.retired_arrays[cold.retired_count] = old_arr
-		cold.retired_count++
-	} else {
-		cold.retired_extra << old_arr
+	if cur_gen > 0 || sh.pad0 == 0 {
+		if isnil(sh.cold) {
+			sh.cold = alloc_noscan_item[SharedSetShardCold]()
+		}
+		mut cold := sh.cold
+		if cold.retired_count < shared_max_gens {
+			cold.retired_arrays[cold.retired_count] = old_arr
+			cold.retired_count++
+		} else {
+			cold.retired_extra << old_arr
+		}
 	}
 }
 
@@ -533,7 +549,6 @@ fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash 
 	mut g := start_g
 	mut idx := start_idx
 	mut candidate := u32(0)
-	m := mix_hash32(hash)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
@@ -565,10 +580,13 @@ fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash 
 				return existing
 			}
 			idx++
+			if (idx & 7) == 0 {
+				C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
+			}
 		}
 		g = atomic_load_acq_u64(&sh.gen)
 		new_arr := unsafe { *(&sh.arrs[0] + int(g)) }
-		idx = int(m & new_arr.mask)
+		idx = int(mix_hash32(hash) & new_arr.mask)
 	}
 	return candidate
 }
@@ -594,17 +612,19 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 			return existing
 		}
 		idx++
+		if (idx & 7) == 0 {
+			C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
+		}
 	}
 	return 0
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, hash u32, start_idx int, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
 	mut sh := unsafe { &s.shards[shard_idx] }
 	mut g := start_g
 	mut idx := start_idx
 	mut candidate := u32(0)
-	m := mix_hash32(hash)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
@@ -636,10 +656,13 @@ fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, h
 				return existing
 			}
 			idx++
+			if (idx & 7) == 0 {
+				C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
+			}
 		}
 		g = atomic_load_acq_u64(&sh.gen)
 		new_arr := unsafe { *(&sh.arrs[0] + int(g)) }
-		idx = int(m & new_arr.mask)
+		idx = int(mix_hash32(hash) & new_arr.mask)
 	}
 	return candidate
 }
@@ -664,6 +687,9 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 			return existing
 		}
 		idx++
+		if (idx & 7) == 0 {
+			C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
+		}
 	}
 	return 0
 }
@@ -775,16 +801,24 @@ pub fn (mut s SharedHandleSet) free() {
 			sh.cold = unsafe { nil }
 		}
 		max_g := int(atomic_load_acq_u64(&sh.gen))
-		for g in 0 .. max_g + 1 {
+		start_g := if !isnil(s.base_block) && sh.pad0 != 0 { 1 } else { 0 }
+		for g in start_g .. max_g + 1 {
 			arr := sh.arrs[g]
 			if unsafe { arr != nil } {
 				free_noscan(arr)
-				sh.arrs[g] = unsafe { nil }
 			}
 		}
+		for g in 0 .. max_g + 1 {
+			sh.arrs[g] = unsafe { nil }
+		}
+		sh.pad0 = 0
 		atomic_store_rlx_i32(&sh.room, 0)
 		atomic_store_rel_u64(&sh.gen, 0)
 		sh.grow_mu.unlock()
+	}
+	if !isnil(s.base_block) {
+		free_noscan(s.base_block)
+		s.base_block = unsafe { nil }
 	}
 }
 
@@ -855,10 +889,38 @@ mut:
 @[noinit]
 pub struct SharedPairMap {
 mut:
+	base_block      voidptr = unsafe { nil }
 	shards          [64]SharedPairShard
 	zero_cell       u64
 	frozen_key_cell u64
 	end_key_cell    u64
+}
+
+fn new_shared_pair_map_init(homes u32) &SharedPairMap {
+	total := int(homes) + shared_tail_slots
+	arr_bytes := uint(32) + uint((total + 1) * 2) * uint(sizeof(u64))
+	stride := (arr_bytes + 63) & ~uint(63)
+	base_block := alloc_noscan_zero(uint(shared_shards) * stride)
+	mut m := &SharedPairMap{
+		base_block: base_block
+	}
+	max_load := u64(homes - (homes >> 2))
+	mask := homes - 1
+	for i in 0 .. shared_shards {
+		mut arr0 := unsafe { &SharedPairArray(&u8(base_block) + uint(i) * stride) }
+		arr0.max_load = max_load
+		arr0.total = total
+		arr0.mask = mask
+		arr0.homes = homes
+		unsafe {
+			arr0.words_ptr()[total * 2] = pair_end_key
+		}
+		m.shards[i].arrs[0] = arr0
+		m.shards[i].pad0 = 1
+		atomic_store_rlx_i32(&m.shards[i].room, i32(max_load))
+		atomic_store_rel_u64(&m.shards[i].gen, 0)
+	}
+	return m
 }
 
 // new_shared_pair_map creates a 64-shard concurrent u64 -> u32 map sized for `initial_homes_per_shard`.
@@ -868,14 +930,7 @@ pub fn new_shared_pair_map(initial_homes_per_shard int) &SharedPairMap {
 	for int(homes) < initial_homes_per_shard {
 		homes <<= 1
 	}
-	mut m := &SharedPairMap{}
-	for i in 0 .. shared_shards {
-		arr0 := new_shared_pair_array(homes)
-		m.shards[i].arrs[0] = arr0
-		atomic_store_rlx_i32(&m.shards[i].room, i32(arr0.max_load))
-		atomic_store_rel_u64(&m.shards[i].gen, 0)
-	}
-	return m
+	return new_shared_pair_map_init(homes)
 }
 
 // new_shared_pair_map_with_cap creates a 64-shard concurrent u64 -> u32 map starting as small as 16 homes/shard.
@@ -885,14 +940,7 @@ pub fn new_shared_pair_map_with_cap(initial_shard_cap int) &SharedPairMap {
 	for int(homes) < initial_shard_cap {
 		homes <<= 1
 	}
-	mut m := &SharedPairMap{}
-	for i in 0 .. shared_shards {
-		arr0 := new_shared_pair_array(homes)
-		m.shards[i].arrs[0] = arr0
-		atomic_store_rlx_i32(&m.shards[i].room, i32(arr0.max_load))
-		atomic_store_rel_u64(&m.shards[i].gen, 0)
-	}
-	return m
+	return new_shared_pair_map_init(homes)
 }
 
 // new_shared_pair_map_total creates a 64-shard concurrent u64 -> u32 map sized for `total_cap`
@@ -995,15 +1043,17 @@ fn migrate_pair_shard_locked(mut sh SharedPairShard, cur_gen u64, target_homes u
 	rem_room := i32(new_arr.max_load) - copied
 	atomic_store_rlx_i32(&sh.room, if rem_room > 0 { rem_room } else { i32(0) })
 	atomic_store_rel_u64(&sh.gen, next_gen)
-	if isnil(sh.cold) {
-		sh.cold = alloc_noscan_item[SharedPairShardCold]()
-	}
-	mut cold := sh.cold
-	if cold.retired_count < shared_max_gens {
-		cold.retired_arrays[cold.retired_count] = old_arr
-		cold.retired_count++
-	} else {
-		cold.retired_extra << old_arr
+	if cur_gen > 0 || sh.pad0 == 0 {
+		if isnil(sh.cold) {
+			sh.cold = alloc_noscan_item[SharedPairShardCold]()
+		}
+		mut cold := sh.cold
+		if cold.retired_count < shared_max_gens {
+			cold.retired_arrays[cold.retired_count] = old_arr
+			cold.retired_count++
+		} else {
+			cold.retired_extra << old_arr
+		}
 	}
 }
 
@@ -1385,16 +1435,24 @@ pub fn (mut m SharedPairMap) free() {
 			sh.cold = unsafe { nil }
 		}
 		max_g := int(atomic_load_acq_u64(&sh.gen))
-		for g in 0 .. max_g + 1 {
+		start_g := if !isnil(m.base_block) && sh.pad0 != 0 { 1 } else { 0 }
+		for g in start_g .. max_g + 1 {
 			arr := sh.arrs[g]
 			if unsafe { arr != nil } {
 				free_noscan(arr)
-				sh.arrs[g] = unsafe { nil }
 			}
 		}
+		for g in 0 .. max_g + 1 {
+			sh.arrs[g] = unsafe { nil }
+		}
+		sh.pad0 = 0
 		atomic_store_rlx_i32(&sh.room, 0)
 		atomic_store_rel_u64(&sh.gen, 0)
 		sh.grow_mu.unlock()
+	}
+	if !isnil(m.base_block) {
+		free_noscan(m.base_block)
+		m.base_block = unsafe { nil }
 	}
 	atomic_store_rel_u64(&m.zero_cell, 0)
 	atomic_store_rel_u64(&m.frozen_key_cell, 0)

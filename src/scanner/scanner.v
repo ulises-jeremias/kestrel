@@ -1527,8 +1527,8 @@ fn (mut s Scanner) scan_ascii_identifier_tail(start int, i_in int) ast.SyntaxKin
 fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64, hi u64, idx int) ast.SyntaxKind {
 	mut a := s.atoms
 	ptr := unsafe { &u8(s.buf.data) + start }
-	h := mem.hash_short_words_32(lo, hi, len)
-	atom := a.intern_ptr_with_hash(ptr, len, h)
+	h, b0, b1 := mem.hash_and_words_short_32(lo, hi, len)
+	a.prefetch_shard_for_hash(h)
 	cidx := u32(u8(lo)) - u32(`a`)
 	kind_u16 := if cidx < 25 && len <= 11
 		&& (kw_len_mask_by_first[cidx] & (u16(1) << u32(len))) != 0 {
@@ -1536,21 +1536,26 @@ fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64
 	} else {
 		u16(ast.SyntaxKind.identifier)
 	}
-	slot := s.name_cache.short[idx]
-	if slot.atom != mem.empty_atom_id {
-		s.name_cache.short[idx ^ 1] = slot
-	}
-	new_slot := mem.ShortNameSlot{
-		lo:   lo
-		hi:   hi
-		atom: atom
-		kind: kind_u16
-		len:  u8(len)
-	}
-	s.name_cache.short[idx] = new_slot
-	if s.name_cache.l0.len == mem.name_cache_l0_slots {
-		l0_idx := idx >> (mem.name_cache_short_bits - mem.name_cache_l0_bits)
-		s.name_cache.l0[l0_idx] = new_slot
+	atom := a.intern_short_words_with_hash(ptr, len, h, b0, b1)
+	unsafe {
+		mut dst := &s.name_cache.short[idx]
+		if dst.atom != mem.empty_atom_id {
+			s.name_cache.short[idx ^ 1] = *dst
+		}
+		dst.lo = lo
+		dst.hi = hi
+		dst.atom = atom
+		dst.kind = kind_u16
+		dst.len = u8(len)
+		if s.name_cache.l0.len == mem.name_cache_l0_slots {
+			l0_idx := idx >> (mem.name_cache_short_bits - mem.name_cache_l0_bits)
+			mut d0 := &s.name_cache.l0[l0_idx]
+			d0.lo = lo
+			d0.hi = hi
+			d0.atom = atom
+			d0.kind = kind_u16
+			d0.len = u8(len)
+		}
 	}
 	kind := unsafe { ast.SyntaxKind(kind_u16) }
 	s.state.token = kind

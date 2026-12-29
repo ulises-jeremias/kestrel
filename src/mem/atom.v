@@ -552,12 +552,12 @@ fn hash_ptr_32_long(ptr &u8, n int) u32 {
 	return u32(mixed ^ (mixed >> 32))
 }
 
-// hash_short_words_32 computes the exact same 32-bit hash as hash_ptr_32 over 1..16 bytes
-// already packed in little-endian u64 registers (unused high bytes zero-masked).
+// hash_and_words_short_32 computes hash_ptr_32 and the exact (b0, b1) comparison words
+// used by find_atom_lockfree_short_words from LE-packed (lo, hi) registers.
 @[ignore_overflow; inline]
-pub fn hash_short_words_32(lo u64, hi u64, n int) u32 {
+pub fn hash_and_words_short_32(lo u64, hi u64, n int) (u32, u64, u64) {
 	if n <= 0 {
-		return 0
+		return 0, 0, 0
 	}
 	k1 := u64(0x2d35_8dcc_aa6c_78a5)
 	k2 := u64(0x8bb8_4b93_962e_acc9)
@@ -581,7 +581,15 @@ pub fn hash_short_words_32(lo u64, hi u64, n int) u32 {
 	}
 	hi2, lo2 := bits.mul_64(a ^ h, b ^ k2)
 	mixed := lo2 ^ hi2
-	return u32(mixed ^ (mixed >> 32))
+	return u32(mixed ^ (mixed >> 32)), a, b
+}
+
+// hash_short_words_32 computes the exact same 32-bit hash as hash_ptr_32 over 1..16 bytes
+// already packed in little-endian u64 registers (unused high bytes zero-masked).
+@[ignore_overflow; inline]
+pub fn hash_short_words_32(lo u64, hi u64, n int) u32 {
+	h, _, _ := hash_and_words_short_32(lo, hi, n)
+	return h
 }
 
 // hash_ptr_32 computes a fast 32-bit hash over `n` bytes starting at `ptr`.
@@ -764,6 +772,62 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 					if mem_eq_simd(cand_ptr, ptr, len) {
 						return aid
 					}
+				}
+			}
+		}
+		idx = (idx + 1) & mask
+	}
+	return empty_atom_id
+}
+
+@[direct_array_access; inline]
+fn (s &AtomShard) find_atom_lockfree_short_words(tbl &AtomSlotTable, len int, hash u32, b0 u64, b1 u64) AtomId {
+	slots := tbl.slots_ptr()
+	mask := tbl.mask
+	preseeded_count := s.preseeded_count
+	mut idx := (hash ^ (hash >> 16)) & mask
+	is_ge8 := len >= 8
+	for {
+		slot := atomic_load_acq_u64(unsafe { &slots[idx] })
+		if slot == 0 {
+			return empty_atom_id
+		}
+		if _likely_(u32(slot >> 32) == hash) {
+			aid := AtomId(u32(slot))
+			mut cand_ptr := unsafe { &u8(nil) }
+			mut cand_len := 0
+			if _unlikely_(aid <= preseeded_count) {
+				wk := unsafe { &well_known_atom_texts[aid] }
+				cand_ptr = wk.str
+				cand_len = wk.len
+			} else {
+				local_idx := aid >> atom_shard_bits
+				seg, off := meta_seg_coords(local_idx)
+				meta := unsafe { &s.meta_segs[seg][off] }
+				cand_ptr = meta.ptr
+				cand_len = int(meta.len)
+			}
+			if _likely_(cand_len == len) {
+				mut eq := false
+				if is_ge8 {
+					mut a0 := u64(0)
+					mut a1 := u64(0)
+					unsafe {
+						C.memcpy(&a0, cand_ptr, 8)
+						C.memcpy(&a1, cand_ptr + len - 8, 8)
+					}
+					eq = ((a0 ^ b0) | (a1 ^ b1)) == 0
+				} else {
+					mut a0 := u32(0)
+					mut a1 := u32(0)
+					unsafe {
+						C.memcpy(&a0, cand_ptr, 4)
+						C.memcpy(&a1, cand_ptr + len - 4, 4)
+					}
+					eq = ((u64(a0) ^ b0) | (u64(a1) ^ b1)) == 0
+				}
+				if eq {
+					return aid
 				}
 			}
 		}
@@ -1173,6 +1237,37 @@ fn (mut t AtomTable) intern_ptr_slow(s_idx int, ptr &u8, len int, hash u32) Atom
 	aid := msh.insert_ptr(s_idx, base_local, ptr, len, hash)
 	C.kestrel_spin_unlock(&msh.spin_lock)
 	return aid
+}
+
+// prefetch_shard_for_hash prefetches the AtomShard metadata cache line for `hash`.
+@[inline]
+pub fn (t &AtomTable) prefetch_shard_for_hash(hash u32) {
+	s_idx := atom_shard_index(hash)
+	C.kestrel_prefetch_read(unsafe { &t.shards[s_idx] })
+}
+
+// intern_short_words_with_hash interns 1..16 bytes at `ptr` using precomputed hash and
+// register comparison words `(b0, b1)` for 4..16 byte identifiers.
+@[inline; noescape: 'ptr'; nonnull: 'ptr']
+pub fn (mut t AtomTable) intern_short_words_with_hash(ptr &u8, len int, hash u32, b0 u64, b1 u64) AtomId {
+	if len <= 0 {
+		return empty_atom_id
+	}
+	s_idx := atom_shard_index(hash)
+	sh := unsafe { &t.shards[s_idx] }
+	tbl_u64 := atomic_load_acq_u64(&sh.cur_slot_table)
+	if _likely_(tbl_u64 != 0) {
+		tbl := unsafe { &AtomSlotTable(voidptr(tbl_u64)) }
+		existing := if _likely_(u32(len - 4) <= u32(12)) {
+			sh.find_atom_lockfree_short_words(tbl, len, hash, b0, b1)
+		} else {
+			sh.find_atom_lockfree_other(tbl, ptr, len, hash)
+		}
+		if _likely_(existing != empty_atom_id) {
+			return existing
+		}
+	}
+	return t.intern_ptr_slow(s_idx, ptr, len, hash)
 }
 
 // intern_ptr_with_hash interns `len` bytes at `ptr` using precomputed `hash`.

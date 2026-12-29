@@ -490,11 +490,11 @@ pub fn skip_spaces_tabs_simd(buf []u8, pos int, end int) int {
 		for i + 32 <= n {
 			v0 := load_u8x16(buf, i)
 			v1 := load_u8x16(buf, i + 16)
-			m0 := v0.ne(ssp).and(v0.ne(stb)).bitmask()
+			m0 := v0.eq(ssp).or(v0.eq(stb)).bitmask() ^ u16(0xffff)
 			if m0 != 0 {
 				return i + bits.trailing_zeros_16(m0)
 			}
-			m1 := v1.ne(ssp).and(v1.ne(stb)).bitmask()
+			m1 := v1.eq(ssp).or(v1.eq(stb)).bitmask() ^ u16(0xffff)
 			if m1 != 0 {
 				return i + 16 + bits.trailing_zeros_16(m1)
 			}
@@ -502,7 +502,7 @@ pub fn skip_spaces_tabs_simd(buf []u8, pos int, end int) int {
 		}
 		for i + 16 <= n {
 			v := load_u8x16(buf, i)
-			m := v.ne(ssp).and(v.ne(stb)).bitmask()
+			m := v.eq(ssp).or(v.eq(stb)).bitmask() ^ u16(0xffff)
 			if m != 0 {
 				return i + bits.trailing_zeros_16(m)
 			}
