@@ -65,9 +65,9 @@ fn w65_check_files(files map[string]string, mode checker.CheckExecutionMode, wor
 	return res
 }
 
-fn test_w65_effective_fast_cpus_physical_cap_and_explicit_override() {
+fn test_w65_effective_fast_cpus_smt_cap_and_explicit_override() {
 	cpus := checker.effective_fast_cpus()
-	assert cpus >= 1 && cpus <= 12
+	assert cpus >= 1 && cpus <= 16
 
 	fast_opts := tsmod.CompilerOptions{
 		fast: .ts_true
