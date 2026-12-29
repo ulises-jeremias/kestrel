@@ -892,6 +892,7 @@ pub fn (mut c Checker) free() {
 		c.flow_visited_pool[i].free()
 		unsafe {
 			c.flow_state_pool[i].extra_atoms.free()
+			c.flow_state_pool[i].flow_arena.free()
 		}
 	}
 	unsafe {
@@ -1381,7 +1382,7 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 	c.part_tracker = unsafe { tracker }
 	stmts := c.sf.statement_nodes()
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
-	if !isnil(tracker) && worker_id >= 0 && tlen >= 65536 && stmts.len >= 12 {
+	if !isnil(tracker) && worker_id >= 0 && tlen >= 12288 && stmts.len >= 4 {
 		mut mt := unsafe { tracker }
 		if mut slot := mt.begin_file_stmts(worker_id, file_idx, stmts) {
 			for {
@@ -2074,10 +2075,11 @@ fn (mut c Checker) check_function_declaration(node mem.NodeId) {
 	if fd.body != mem.nil_node_id && fd.name != mem.nil_node_id {
 		sym_id := c.get_resolved_symbol(node)
 		if sym_id != nil_global_symbol_id {
-			decls := c.env.symbol_decls(sym_id)
-			if decls.len > 1 {
+			decl_cnt := c.env.symbol_decl_count(sym_id)
+			if decl_cnt > 1 {
 				impl_sig := c.get_signature_from_declaration(node)
-				for d in decls {
+				for di in 0 .. decl_cnt {
+					d := c.env.symbol_decl_at(sym_id, di) or { continue }
 					if d.node != node && c.sf.kind(d.node) == .function_declaration {
 						ov_body := c.sf.tree.body_of(d.node)
 						if ov_body == mem.nil_node_id {
@@ -2586,14 +2588,14 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	mut uninitialized_props := []mem.NodeId{}
 	mut did_steal_cls := false
 	if !isnil(c.part_tracker) && c.worker_id >= 0 && !c.is_part_worker
-		&& !c.sf.is_declaration_file && members.len >= 8
-		&& (c.sf.end(node) - c.sf.pos(node)) >= 24576 {
+		&& !c.sf.is_declaration_file && members.len >= 6
+		&& (c.sf.end(node) - c.sf.pos(node)) >= 12288 {
 		mut mt := unsafe { c.part_tracker }
 		if mut cslot := mt.begin_class_members(c.worker_id, c.file_idx, node, base_type,
 			instance_ty, is_abstract, members) {
 			did_steal_cls = true
 			for m in members {
-				if c.sf.kind(m) == .constructor {
+				if c.sf.kind(m) == .constructor && c.sf.tree.body_of(m) != mem.nil_node_id {
 					ctor_node = m
 					break
 				}
@@ -2719,10 +2721,10 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 					}
 				}
 				.constructor {
-					ctor_node = m
 					c.check_parameters(c.sf.tree.parameters_of(m))
 					body := c.sf.tree.body_of(m)
 					if body != mem.nil_node_id {
+						ctor_node = m
 						c.check_function_body(m, body, mem.nil_node_id)
 					}
 				}
