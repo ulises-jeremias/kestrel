@@ -1546,11 +1546,16 @@ fn (mut s Scanner) finish_ascii_identifier_short_miss(start int, len int, lo u64
 	h, b0, b1 := mem.hash_and_words_short_32(lo, hi, len)
 	a.prefetch_shard_for_hash(h)
 	cidx := u32(u8(lo)) - u32(`a`)
-	kind_u16 := if cidx < 25 && len <= 11
-		&& (kw_len_mask_by_first[cidx] & (u16(1) << u32(len))) != 0 {
-		u16(lookup_keyword_words(lo, hi, len))
-	} else {
-		u16(ast.SyntaxKind.identifier)
+	mut kind_u16 := u16(ast.SyntaxKind.identifier)
+	if cidx < 25 && len <= 11 && (kw_len_mask_by_first[cidx] & (u16(1) << u32(len))) != 0 {
+		all_lower := if len <= 8 {
+			((~lo) & (u64(0x6060_6060_6060_6060) >> u64(((8 - len) << 3) & 63))) == 0
+		} else {
+			(((~lo) & u64(0x6060_6060_6060_6060)) | ((~hi) & (u64(0x6060_6060_6060_6060) >> u64(((16 - len) << 3) & 63)))) == 0
+		}
+		if all_lower {
+			kind_u16 = u16(lookup_keyword_words(lo, hi, len))
+		}
 	}
 	atom := a.intern_short_words_with_hash(ptr, len, h, b0, b1)
 	unsafe {

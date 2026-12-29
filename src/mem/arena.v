@@ -1,6 +1,8 @@
 module mem
 
 pub const thp_page_bytes = u64(2 * 1024 * 1024)
+pub const madv_populate_write = 23
+pub const populate_write_min_bytes = u64(256 * 1024)
 
 $if (linux || macos) && !freestanding && !syscalls {
 	#include <sys/mman.h>
@@ -905,7 +907,11 @@ pub fn new_node_slab_pool(initial_words int) NodeSlabPool {
 @[inline]
 pub fn init_node_slab_pool_into(mut p NodeSlabPool, initial_words int) {
 	cap := if initial_words < 64 { 64 } else { initial_words }
-	ptr := unsafe { &u32(alloc_noscan_raw(uint(cap + 8) * 4)) }
+	alloc_bytes := uint(cap + 8) * 4
+	ptr := unsafe { &u32(alloc_noscan_raw(alloc_bytes)) }
+	if _unlikely_(u64(alloc_bytes) >= populate_write_min_bytes) {
+		madvise_populate_write(voidptr(ptr), u64(alloc_bytes))
+	}
 	unsafe {
 		q := &u64(ptr)
 		q[0] = 0
@@ -1256,6 +1262,26 @@ pub fn madvise_hugepage_aligned2m(addr voidptr, len u64) bool {
 			return false
 		}
 		return unsafe { C.madvise(voidptr(start), uint(end - start), C.MADV_HUGEPAGE) == 0 }
+	} $else {
+		return false
+	}
+}
+
+// madvise_populate_write prefaults writable pages strictly inside `[addr, addr + len)`
+// via Linux MADV_POPULATE_WRITE (23) when `len >= 256 KiB` to batch page-table walks.
+@[inline]
+pub fn madvise_populate_write(addr voidptr, len u64) bool {
+	if isnil(addr) || len < populate_write_min_bytes {
+		return false
+	}
+	$if linux && !freestanding && !syscalls {
+		a := u64(addr)
+		start := (a + u64(4095)) & ~u64(4095)
+		end := (a + len) & ~u64(4095)
+		if end <= start {
+			return false
+		}
+		return unsafe { C.madvise(voidptr(start), uint(end - start), madv_populate_write) == 0 }
 	} $else {
 		return false
 	}
