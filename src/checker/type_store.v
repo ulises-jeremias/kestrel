@@ -4,6 +4,7 @@ import math.bits as mbits
 import mem
 import scanner
 import sync
+import time
 
 $if (linux || macos) && !freestanding && !syscalls {
 	#include <pthread.h>
@@ -1447,6 +1448,35 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(h u64, b_idx u64, key u64, va
 	return val
 }
 
+@[inline]
+pub fn (c &FastSharedPairCache) get_and_hash(key u64, mut out_hash &u64) ?u32 {
+	if _unlikely_(isnil(c.slots) || key == 0) {
+		unsafe {
+			*out_hash = 0
+		}
+		return none
+	}
+	h := fast_pair_hash(key)
+	unsafe {
+		*out_hash = h
+	}
+	b_idx := h & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
+	for p in 0 .. 4 {
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
+		if k == key {
+			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
+		}
+		if k == 0 {
+			return none
+		}
+	}
+	if _unlikely_(!c.spill_enabled) {
+		return none
+	}
+	return c.get_spill(h, b_idx, key)
+}
+
 @[noinline]
 pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	if _unlikely_(isnil(c.slots) || key == 0) {
@@ -2159,80 +2189,91 @@ pub mut:
 	empty_object_type  mem.TypeId
 
 	// Interning caches (non-shared uses FlatMapU32/FlatMapU64; shared uses SharedHandleSet/SharedPairMap)
-	str_lit_map               mem.FlatMapU32
-	shared_str_lit_map        &mem.SharedPairMap = unsafe { nil }
-	fresh_str_lit_map         mem.FlatMapU32
-	shared_fresh_str_lit_map  &mem.SharedPairMap = unsafe { nil }
-	num_lit_map               mem.SwissMapU64[mem.TypeId]
-	shared_num_lit_map        &mem.SharedPairMap = unsafe { nil }
-	fresh_num_lit_map         mem.SwissMapU64[mem.TypeId]
-	shared_fresh_num_lit_map  &mem.SharedPairMap = unsafe { nil }
-	bigint_lit_map            mem.SwissMapU64[mem.TypeId]
-	shared_bigint_lit_map     &mem.SharedPairMap = unsafe { nil }
-	index_map                 mem.SwissMapU64[mem.TypeId]
-	shared_index_map          &mem.SharedPairMap = unsafe { nil }
-	indexed_access_map        mem.SwissMapU64[mem.TypeId]
-	shared_indexed_access     &FastSharedPairCache = unsafe { nil }
-	indexed_access_ex_map     mem.SwissMapU64[mem.TypeId]
-	shared_indexed_access_ex  &mem.SharedHandleSet = unsafe { nil }
-	string_map_cache          mem.SwissMapU64[mem.TypeId]
-	shared_string_map         &mem.SharedPairMap = unsafe { nil }
-	substitution_map          mem.SwissMapU64[mem.TypeId]
-	shared_substitution_map   &mem.SharedPairMap = unsafe { nil }
-	instantiated_map          mem.SwissMapU64[mem.TypeId]
-	shared_type_ref_set       &mem.SharedHandleSet = unsafe { nil }
-	shared_single_tr_cache    &FastSharedPairCache = unsafe { nil }
-	shared_pair_tr_cache      &FastSharedPairCache = unsafe { nil }
-	fast_members_cache        &FastSharedPairCache = unsafe { nil }
-	shared_members_set        &mem.SharedHandleSet = unsafe { nil }
-	cycle_temp_cache          mem.SwissMapU64[u32]
-	shared_inst_cache         &FastSharedPairCache = unsafe { nil }
-	shared_sig_inst_cache     &FastSharedPairCache = unsafe { nil }
-	union_set                 mem.SwissMapU64[mem.TypeId]
-	shared_union_set          &mem.SharedHandleSet = unsafe { nil }
-	fast_pair_union_cache     &FastSharedPairCache = unsafe { nil }
-	intersection_set          mem.SwissMapU64[mem.TypeId]
-	shared_intersection_set   &mem.SharedHandleSet = unsafe { nil }
-	fast_pair_isect_cache     &FastSharedPairCache = unsafe { nil }
-	tuple_set                 mem.SwissMapU64[mem.TypeId]
-	shared_tuple_set          &mem.SharedHandleSet = unsafe { nil }
-	members_ids               FlatSlab[u64]
-	rm_plain_layouts          FlatSlab[u64]
-	plain_bit_words           FlatSlab[u64]
-	lazy_members              FlatSlab[LazyMembers]
-	lazy_members_ids          FlatSlab[u64]
-	lazy_prop_types           FlatSlab[u64]
-	simple_mapper_map         mem.SwissMapU64[MapperId]
-	shared_simple_mapper      &mem.SharedPairMap   = unsafe { nil }
-	fast_simple_mapper        &FastSharedPairCache = unsafe { nil }
-	merged_mapper_map         mem.SwissMapU64[MapperId]
-	shared_merged_mapper      &mem.SharedPairMap   = unsafe { nil }
-	fast_merged_mapper        &FastSharedPairCache = unsafe { nil }
-	array_mapper_map          mem.SwissMapU64[MapperId]
-	shared_array_mapper       &mem.SharedHandleSet = unsafe { nil }
-	fast_array_mapper         &FastSharedPairCache = unsafe { nil }
-	alias_inst_map            mem.SwissMapU64[u32]
-	shared_alias_inst_set     &mem.SharedHandleSet = unsafe { nil }
-	mapped_set                mem.SwissMapU64[mem.TypeId]
-	shared_mapped_set         &mem.SharedHandleSet = unsafe { nil }
-	shared_evaluated_mapped   &FastSharedPairCache = unsafe { nil }
-	shared_this_types         &FastSharedPairCache = unsafe { nil }
-	fn_type_by_sig            mem.SwissMapU64[mem.TypeId]
-	shared_fn_type_by_sig     &mem.SharedPairMap = unsafe { nil }
-	sig_pred_map              mem.SwissMapU64[u32]
-	shared_sig_pred_map       &mem.SharedPairMap = unsafe { nil }
-	sig_mat_map               mem.SwissMapU64[mem.SignatureId]
-	shared_sig_mat_map        &FastSharedPairCache = unsafe { nil }
-	resolved_sym_cache        mem.FlatMapU64[u32]
-	shared_resolved_sym_cache &FastSharedPairCache = unsafe { nil }
-	shared_dts_node_types     &FastSharedPairCache = unsafe { nil }
-	union_prop_store          &UnionPropStore      = unsafe { nil }
-	fn_types_by_sig           FlatSlab[u64]
-	tp_var_bits               FlatSlab[u64]
-	sig_tp_var_bits           FlatSlab[u64]
-	has_this_type_bits        FlatSlab[u64]
-	has_this_count            u64
-	has_noinfer_flag          u64
+	str_lit_map                   mem.FlatMapU32
+	shared_str_lit_map            &mem.SharedPairMap = unsafe { nil }
+	fresh_str_lit_map             mem.FlatMapU32
+	shared_fresh_str_lit_map      &mem.SharedPairMap = unsafe { nil }
+	num_lit_map                   mem.SwissMapU64[mem.TypeId]
+	shared_num_lit_map            &mem.SharedPairMap = unsafe { nil }
+	fresh_num_lit_map             mem.SwissMapU64[mem.TypeId]
+	shared_fresh_num_lit_map      &mem.SharedPairMap = unsafe { nil }
+	bigint_lit_map                mem.SwissMapU64[mem.TypeId]
+	shared_bigint_lit_map         &mem.SharedPairMap = unsafe { nil }
+	index_map                     mem.SwissMapU64[mem.TypeId]
+	shared_index_map              &mem.SharedPairMap = unsafe { nil }
+	indexed_access_map            mem.SwissMapU64[mem.TypeId]
+	shared_indexed_access         &FastSharedPairCache = unsafe { nil }
+	indexed_access_ex_map         mem.SwissMapU64[mem.TypeId]
+	shared_indexed_access_ex      &mem.SharedHandleSet = unsafe { nil }
+	string_map_cache              mem.SwissMapU64[mem.TypeId]
+	shared_string_map             &mem.SharedPairMap = unsafe { nil }
+	substitution_map              mem.SwissMapU64[mem.TypeId]
+	shared_substitution_map       &mem.SharedPairMap = unsafe { nil }
+	instantiated_map              mem.SwissMapU64[mem.TypeId]
+	shared_type_ref_set           &mem.SharedHandleSet = unsafe { nil }
+	shared_single_tr_cache        &FastSharedPairCache = unsafe { nil }
+	shared_pair_tr_cache          &FastSharedPairCache = unsafe { nil }
+	fast_members_cache            &FastSharedPairCache = unsafe { nil }
+	shared_members_set            &mem.SharedHandleSet = unsafe { nil }
+	cycle_temp_cache              mem.SwissMapU64[u32]
+	shared_inst_cache             &FastSharedPairCache = unsafe { nil }
+	shared_sig_inst_cache         &FastSharedPairCache = unsafe { nil }
+	union_set                     mem.SwissMapU64[mem.TypeId]
+	shared_union_set              &mem.SharedHandleSet = unsafe { nil }
+	fast_pair_union_cache         &FastSharedPairCache = unsafe { nil }
+	shared_union2_cache           &FastSharedPairCache = unsafe { nil }
+	intersection_set              mem.SwissMapU64[mem.TypeId]
+	shared_intersection_set       &mem.SharedHandleSet = unsafe { nil }
+	fast_pair_isect_cache         &FastSharedPairCache = unsafe { nil }
+	shared_intersect2_cache       &FastSharedPairCache = unsafe { nil }
+	tuple_set                     mem.SwissMapU64[mem.TypeId]
+	shared_tuple_set              &mem.SharedHandleSet = unsafe { nil }
+	members_ids                   FlatSlab[u64]
+	rm_plain_layouts              FlatSlab[u64]
+	plain_bit_words               FlatSlab[u64]
+	lazy_members                  FlatSlab[LazyMembers]
+	lazy_members_ids              FlatSlab[u64]
+	lazy_prop_types               FlatSlab[u64]
+	simple_mapper_map             mem.SwissMapU64[MapperId]
+	shared_simple_mapper          &mem.SharedPairMap   = unsafe { nil }
+	fast_simple_mapper            &FastSharedPairCache = unsafe { nil }
+	merged_mapper_map             mem.SwissMapU64[MapperId]
+	shared_merged_mapper          &mem.SharedPairMap   = unsafe { nil }
+	fast_merged_mapper            &FastSharedPairCache = unsafe { nil }
+	array_mapper_map              mem.SwissMapU64[MapperId]
+	shared_array_mapper           &mem.SharedHandleSet = unsafe { nil }
+	fast_array_mapper             &FastSharedPairCache = unsafe { nil }
+	alias_inst_map                mem.SwissMapU64[u32]
+	shared_alias_inst_set         &mem.SharedHandleSet = unsafe { nil }
+	shared_cond_shadow_set        &mem.SharedHandleSet = unsafe { nil }
+	shared_shadow_meta_map        &FastSharedPairCache = unsafe { nil }
+	cond_work                     &CondWorkTable       = unsafe { nil }
+	shadow_state                  &ShadowRuntimeState  = unsafe { nil }
+	disable_cond_shadow           bool
+	disable_mapped_shadow         bool
+	disable_cond_work             bool
+	disable_selective_shared_inst bool
+	disable_union2_cache          bool
+	mapped_set                    mem.SwissMapU64[mem.TypeId]
+	shared_mapped_set             &mem.SharedHandleSet = unsafe { nil }
+	shared_evaluated_mapped       &FastSharedPairCache = unsafe { nil }
+	shared_this_types             &FastSharedPairCache = unsafe { nil }
+	fn_type_by_sig                mem.SwissMapU64[mem.TypeId]
+	shared_fn_type_by_sig         &mem.SharedPairMap = unsafe { nil }
+	sig_pred_map                  mem.SwissMapU64[u32]
+	shared_sig_pred_map           &mem.SharedPairMap = unsafe { nil }
+	sig_mat_map                   mem.SwissMapU64[mem.SignatureId]
+	shared_sig_mat_map            &FastSharedPairCache = unsafe { nil }
+	resolved_sym_cache            mem.FlatMapU64[u32]
+	shared_resolved_sym_cache     &FastSharedPairCache = unsafe { nil }
+	shared_dts_node_types         &FastSharedPairCache = unsafe { nil }
+	union_prop_store              &UnionPropStore      = unsafe { nil }
+	fn_types_by_sig               FlatSlab[u64]
+	tp_var_bits                   FlatSlab[u64]
+	sig_tp_var_bits               FlatSlab[u64]
+	has_this_type_bits            FlatSlab[u64]
+	has_this_count                u64
+	has_noinfer_flag              u64
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
 	atom_length            mem.AtomId
@@ -2274,6 +2315,277 @@ pub:
 	args_len   u32
 	result     mem.TypeId
 	next       u32
+}
+
+pub struct CondShadowEntry {
+pub:
+	root_ty    mem.TypeId
+	flags_mode u16
+	args_len   u16
+	hash64     u64
+	args_start u32
+	result     mem.TypeId
+	inst_cost  u32
+	next       u32
+}
+
+pub struct ShadowRootMeta {
+pub mut:
+	root_ty      mem.TypeId
+	eligible     u8
+	outer_len    u8
+	infer_len    u8
+	pad0         u8
+	bound_param  mem.TypeId
+	outer_tps    [16]mem.TypeId
+	bound_infers [8]mem.TypeId
+}
+
+pub const worker_shadow_l1_slots = 4096
+pub const worker_shadow_meta_l1_slots = 1024
+
+pub struct WorkerShadowCache {
+pub mut:
+	shadow_l1 [4096]u32
+	meta_l1   [1024]u32
+}
+
+pub struct ShadowRuntimeState {
+pub mut:
+	bloom             [128]u64
+	worker_caches     [64]&WorkerShadowCache
+	cond_shadows      FlatSlab[CondShadowEntry]
+	shadow_root_metas FlatSlab[ShadowRootMeta]
+	cond_shadow_map   mem.SwissMapU64[u32]
+	shadow_meta_map   mem.FlatMapU64[u32]
+}
+
+const cond_work_places = 4096
+const cond_work_words = 2048
+const cond_work_shards = 16
+const cond_work_max_workers = 64
+const cond_work_fact_mask = (u64(1) << 40) - 1
+const cond_work_thread_mask = ((u64(1) << 16) - 1) << 40
+const cond_work_waited_bit = u64(1) << 63
+const cond_work_wait_step_ns = i64(2_000_000)
+const cond_work_longest_wait_ms = i64(50)
+
+struct CondWorkShard {
+mut:
+	mu   C.pthread_mutex_t
+	cond C.pthread_cond_t
+}
+
+@[nocopy]
+pub struct CondWorkTable {
+mut:
+	places      &u64           = unsafe { nil }
+	priv        &u64           = unsafe { nil }
+	shards      &CondWorkShard = unsafe { nil }
+	worker_wait [64]u64
+}
+
+@[inline]
+fn cond_work_swap_u64(ptr &u64, val u64) u64 {
+	mut cur := mem.atomic_load_acq_u64(ptr)
+	for !mem.atomic_cas_acq_rel_u64(ptr, cur, val) {
+		cur = mem.atomic_load_acq_u64(ptr)
+	}
+	return cur
+}
+
+@[inline]
+fn cond_work_fetch_or_u64(ptr &u64, bits u64) u64 {
+	mut cur := mem.atomic_load_acq_u64(ptr)
+	for {
+		if (cur & bits) == bits {
+			return cur
+		}
+		if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | bits) {
+			return cur
+		}
+		cur = mem.atomic_load_acq_u64(ptr)
+	}
+	return cur
+}
+
+pub fn new_cond_work_table() &CondWorkTable {
+	mut places := mem.alloc_noscan_array[u64](cond_work_places)
+	mut priv := mem.alloc_noscan_array[u64](cond_work_words)
+	mut shards := mem.alloc_noscan_array[CondWorkShard](cond_work_shards)
+	unsafe {
+		C.memset(places, 0, u64(cond_work_places) * sizeof(u64))
+		C.memset(priv, 0, u64(cond_work_words) * sizeof(u64))
+		C.memset(shards, 0, u64(cond_work_shards) * sizeof(CondWorkShard))
+		for i in 0 .. cond_work_shards {
+			C.pthread_mutex_init(&shards[i].mu, nil)
+			C.pthread_cond_init(&shards[i].cond, nil)
+		}
+	}
+	return &CondWorkTable{
+		places: places
+		priv:   priv
+		shards: shards
+	}
+}
+
+pub fn (mut t CondWorkTable) free() {
+	if !isnil(t.shards) {
+		unsafe {
+			for i in 0 .. cond_work_shards {
+				C.pthread_cond_destroy(&t.shards[i].cond)
+				C.pthread_mutex_destroy(&t.shards[i].mu)
+			}
+			mem.free_noscan(t.shards)
+			t.shards = nil
+		}
+	}
+	if !isnil(t.places) {
+		unsafe {
+			mem.free_noscan(t.places)
+			t.places = nil
+		}
+	}
+	if !isnil(t.priv) {
+		unsafe {
+			mem.free_noscan(t.priv)
+			t.priv = nil
+		}
+	}
+}
+
+@[inline]
+fn cond_work_slot_idx(fact u64) u64 {
+	return ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & u64(cond_work_places - 1)
+}
+
+@[inline]
+fn (t &CondWorkTable) place_ptr_slot(slot_idx u64) &u64 {
+	return unsafe { t.places + slot_idx }
+}
+
+@[inline]
+fn (t &CondWorkTable) is_private(fact u64) bool {
+	h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
+	widx := (h >> 6) & u64(cond_work_words - 1)
+	bit := u64(1) << (h & 63)
+	return (mem.atomic_load_acq_u64(unsafe { t.priv + widx }) & bit) != 0
+}
+
+@[direct_array_access]
+fn (t &CondWorkTable) is_circle(fact u64, me u64) bool {
+	mut cur_fact := fact
+	for _ in 0 .. cond_work_max_workers {
+		now := mem.atomic_load_acq_u64(t.place_ptr_slot(cond_work_slot_idx(cur_fact)))
+		if (now & cond_work_fact_mask) != cur_fact {
+			return false
+		}
+		holder := now & cond_work_thread_mask
+		if holder == me {
+			return true
+		}
+		hw := int(holder >> 40) - 1
+		if hw < 0 || hw >= cond_work_max_workers {
+			return false
+		}
+		next_fact := mem.atomic_load_acq_u64(unsafe { &t.worker_wait[0] + hw })
+		if next_fact == 0 {
+			return false
+		}
+		cur_fact = next_fact
+	}
+	return true
+}
+
+@[noinline]
+fn (mut t CondWorkTable) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelToken) bool {
+	w := int(me >> 40) - 1
+	if w < 0 || w >= cond_work_max_workers {
+		return false
+	}
+	place_ptr := t.place_ptr_slot(slot_idx)
+	for _ in 0 .. 32 {
+		now := mem.atomic_load_acq_u64(place_ptr)
+		if (now & cond_work_fact_mask) != fact {
+			return !t.is_private(fact)
+				&& mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
+		}
+		if !isnil(cancel) && cancel.is_cancelled() {
+			return false
+		}
+	}
+	shard := unsafe { &t.shards[slot_idx & u64(cond_work_shards - 1)] }
+	ww_ptr := unsafe { &t.worker_wait[0] + w }
+	start_ms := time.ticks()
+	C.pthread_mutex_lock(&shard.mu)
+	mem.atomic_store_rel_u64(ww_ptr, fact)
+	for {
+		now := mem.atomic_load_acq_u64(place_ptr)
+		if (now & cond_work_fact_mask) != fact || (!isnil(cancel) && cancel.is_cancelled())
+			|| (time.ticks() - start_ms) >= cond_work_longest_wait_ms
+			|| t.is_circle(fact, me) {
+			break
+		}
+		if !mem.atomic_cas_acq_rel_u64(place_ptr, now, now | cond_work_waited_bit) {
+			continue
+		}
+		mut ts := C.timespec{}
+		C.clock_gettime(C.CLOCK_REALTIME, &ts)
+		add_ns := ts.tv_nsec + cond_work_wait_step_ns
+		if add_ns >= 1_000_000_000 {
+			ts.tv_sec += add_ns / 1_000_000_000
+			ts.tv_nsec = add_ns % 1_000_000_000
+		} else {
+			ts.tv_nsec = add_ns
+		}
+		C.pthread_cond_timedwait(&shard.cond, &shard.mu, &ts)
+	}
+	mem.atomic_store_rel_u64(ww_ptr, 0)
+	C.pthread_mutex_unlock(&shard.mu)
+	return !t.is_private(fact) && mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
+}
+
+pub fn (mut t CondWorkTable) begin(fact u64, worker_id int, cancel &mem.CancelToken) bool {
+	if worker_id < 0 || worker_id >= cond_work_max_workers || fact == 0
+		|| (fact & ~cond_work_fact_mask) != 0 || t.is_private(fact) {
+		return false
+	}
+	me := u64(worker_id + 1) << 40
+	slot_idx := cond_work_slot_idx(fact)
+	place_ptr := t.place_ptr_slot(slot_idx)
+	if mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me) {
+		return true
+	}
+	now := mem.atomic_load_acq_u64(place_ptr)
+	if (now & cond_work_fact_mask) == fact && (now & cond_work_thread_mask) != me {
+		return t.wait(fact, me, slot_idx, cancel)
+	}
+	return false
+}
+
+@[noinline]
+fn (mut t CondWorkTable) tell_shard(shard_idx u64) {
+	shard := unsafe { &t.shards[shard_idx & u64(cond_work_shards - 1)] }
+	C.pthread_mutex_lock(&shard.mu)
+	C.pthread_cond_broadcast(&shard.cond)
+	C.pthread_mutex_unlock(&shard.mu)
+}
+
+pub fn (mut t CondWorkTable) end(fact u64, is_private bool) {
+	if fact == 0 {
+		return
+	}
+	if is_private {
+		h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
+		widx := (h >> 6) & u64(cond_work_words - 1)
+		bit := u64(1) << (h & 63)
+		cond_work_fetch_or_u64(unsafe { t.priv + widx }, bit)
+	}
+	slot_idx := cond_work_slot_idx(fact)
+	prev := cond_work_swap_u64(t.place_ptr_slot(slot_idx), 0)
+	if (prev & cond_work_waited_bit) != 0 {
+		t.tell_shard(slot_idx)
+	}
 }
 
 pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
@@ -2335,6 +2647,13 @@ fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voi
 		mut arena_off, res_med), res_med, init_active, step_active, no_mprotect)
 	st.alias_insts = new_flat_slab_arena_init[AliasInstData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_big, no_mprotect)
+	if shared {
+		mut ss := st.ensure_shadow_state()
+		ss.cond_shadows = new_flat_slab_arena_init[CondShadowEntry](shared, arena_slab_slice(arena_base,
+			mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_big, no_mprotect)
+		ss.shadow_root_metas = new_flat_slab_arena_init[ShadowRootMeta](shared, arena_slab_slice(arena_base,
+			mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	}
 	st.fn_types_by_sig = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
 	st.tp_var_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
@@ -2489,6 +2808,25 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		1024
 	}
 	n_sig_mat := if is_small || is_med_lo || is_med { 128 } else { 256 }
+	n_u2 := if is_small {
+		4096
+	} else if is_med_lo {
+		8192
+	} else if is_med {
+		16384
+	} else {
+		32768
+	}
+	n_i2 := n_u2
+	n_smeta := if is_small {
+		1024
+	} else if is_med_lo {
+		2048
+	} else if is_med {
+		4096
+	} else {
+		8192
+	}
 	st.shared_str_lit_map = mem.new_shared_pair_map_with_cap(16)
 	st.shared_num_lit_map = mem.new_shared_pair_map_with_cap(16)
 	st.shared_type_ref_set = mem.new_shared_handle_set(if is_small || is_med_lo {
@@ -2499,8 +2837,9 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		2048
 	})
 	total_cache_bytes := (u64(n_tr1) + u64(n_tr2) + u64(n_fmc) + u64(n_inst) +
-		u64(n_sig_inst) + u64(n_fpu) + u64(n_fpi) + u64(n_fsmp) + u64(n_fmrg) + u64(n_farr) +
-		u64(n_rsym) + u64(n_dts) + u64(n_ix) + u64(n_evmap) + u64(n_this) + u64(n_sig_mat)) * 16
+		u64(n_sig_inst) + u64(n_fpu) + u64(n_u2) + u64(n_fpi) + u64(n_i2) + u64(n_fsmp) +
+		u64(n_fmrg) + u64(n_farr) + u64(n_rsym) + u64(n_dts) + u64(n_ix) + u64(n_evmap) +
+		u64(n_this) + u64(n_sig_mat) + u64(n_smeta)) * 16
 	mut cache_base := voidptr(nil)
 	$if (linux || macos) && !freestanding && !syscalls {
 		if total_cache_bytes > 0 {
@@ -2542,6 +2881,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	st.fast_pair_union_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fpu) * 16), n_fpu, true)
+	st.shared_union2_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_u2) * 16), n_u2, true)
 	st.shared_intersection_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
 		128
 	} else if is_med {
@@ -2551,6 +2892,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	st.fast_pair_isect_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fpi) * 16), n_fpi, false)
+	st.shared_intersect2_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_i2) * 16), n_i2, true)
 	st.shared_tuple_set = mem.new_shared_handle_set_with_cap(64)
 	st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(16)
 	st.fast_simple_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
@@ -2579,6 +2922,18 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	if n_dts > 0 {
 		st.shared_dts_node_types = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 			mut &cache_off, u64(n_dts) * 16), n_dts, false)
+	}
+	st.shared_shadow_meta_map = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_smeta) * 16), n_smeta, true)
+	st.shared_cond_shadow_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
+		256
+	} else if is_med {
+		512
+	} else {
+		1024
+	})
+	if !is_small && !is_med_lo {
+		st.cond_work = new_cond_work_table()
 	}
 	if !isnil(cache_base) && cache_off != total_cache_bytes {
 		panic('TypeStore shared cache arena mismatch: ${cache_off} != ${total_cache_bytes}')
@@ -2673,8 +3028,9 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	mut total_arena_bytes := u64(0)
 	mut no_mprotect := false
 	$if (linux || macos) && !freestanding && !syscalls {
+		sm_count := if shared { u64(9) } else { u64(7) }
 		total_req_bytes := u64(2) * res_types + u64(3) * res_big + u64(14) * res_med +
-			u64(7) * res_sm
+			sm_count * res_sm
 		arena_base, total_arena_bytes, no_mprotect = checker_mmap_reserve_rw_aligned2m(total_req_bytes)
 		if isnil(arena_base) {
 			panic('TypeStore arena mmap reserve failed (${total_req_bytes} bytes)')
@@ -5975,6 +6331,31 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 }
 
 @[direct_array_access; inline]
+fn (st &TypeStore) type_list_matches_ptr(start u32, args &mem.TypeId, n int) bool {
+	if _unlikely_(start == 0 || isnil(st.type_lists.base) || n <= 0) {
+		return n == 0
+	}
+	v := unsafe { &st.type_lists.base[start] }
+	unsafe {
+		if n == 1 {
+			return v[0] == u32(args[0])
+		}
+		if n == 2 {
+			return v[0] == u32(args[0]) && v[1] == u32(args[1])
+		}
+		if n == 3 {
+			return v[0] == u32(args[0]) && v[1] == u32(args[1]) && v[2] == u32(args[2])
+		}
+		for i in 0 .. n {
+			if v[i] != u32(args[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@[direct_array_access; inline]
 fn (st &TypeStore) type_list_matches(start u32, items []mem.TypeId) bool {
 	if _unlikely_(start == 0 || isnil(st.type_lists.base)) {
 		return false
@@ -7159,6 +7540,277 @@ pub fn (mut st TypeStore) store_alias_inst(key u64, sym_id GlobalSymbolId, args 
 	return res
 }
 
+struct StoreCondShadowCtx {
+mut:
+	st         &TypeStore  = unsafe { nil }
+	args       &mem.TypeId = unsafe { nil }
+	args_len   int
+	root_ty    mem.TypeId
+	flags_mode u16
+	hash64     u64
+	result     mem.TypeId
+	inst_cost  u32
+}
+
+fn eq_cond_shadow_cb(raw voidptr, id u32) bool {
+	ctx := unsafe { &StoreCondShadowCtx(raw) }
+	ce := ctx.st.shadow_state.cond_shadows.get(id)
+	if ce.hash64 != ctx.hash64 || ce.root_ty != ctx.root_ty || ce.flags_mode != ctx.flags_mode
+		|| ce.args_len != u16(ctx.args_len) {
+		return false
+	}
+	if ctx.args_len == 0 {
+		return true
+	}
+	return ctx.st.type_list_matches_ptr(ce.args_start, ctx.args, ctx.args_len)
+}
+
+fn alloc_cond_shadow_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreCondShadowCtx(raw) }
+	ls, ln := ctx.st.alloc_type_list_raw(ctx.args, ctx.args_len)
+	return ctx.st.shadow_state.cond_shadows.alloc_one(CondShadowEntry{
+		root_ty:    ctx.root_ty
+		flags_mode: ctx.flags_mode
+		args_len:   u16(ln)
+		hash64:     ctx.hash64
+		args_start: ls
+		result:     ctx.result
+		inst_cost:  ctx.inst_cost
+	})
+}
+
+@[inline]
+fn (st &TypeStore) get_shadow_state() &ShadowRuntimeState {
+	return if st.shared {
+		unsafe { &ShadowRuntimeState(voidptr(mem.atomic_load_rlx_u64(&u64(&st.shadow_state)))) }
+	} else {
+		st.shadow_state
+	}
+}
+
+@[inline]
+pub fn (st &TypeStore) get_cond_shadow(id u32) &CondShadowEntry {
+	return st.get_shadow_state().cond_shadows.get(id)
+}
+
+@[inline]
+pub fn (st &TypeStore) get_shadow_root_meta(id u32) &ShadowRootMeta {
+	return st.get_shadow_state().shadow_root_metas.get(id)
+}
+
+@[noinline]
+fn (mut st TypeStore) ensure_shadow_state() &ShadowRuntimeState {
+	cur := if st.shared {
+		unsafe { &ShadowRuntimeState(voidptr(mem.atomic_load_acq_u64(&u64(&st.shadow_state)))) }
+	} else {
+		st.shadow_state
+	}
+	if !isnil(cur) {
+		return cur
+	}
+	fresh := mem.alloc_noscan_array[ShadowRuntimeState](1)
+	unsafe {
+		C.memset(fresh, 0, sizeof(ShadowRuntimeState))
+	}
+	if st.shared {
+		if mem.atomic_cas_acq_rel_u64(unsafe { &u64(&st.shadow_state) }, 0, u64(voidptr(fresh))) {
+			return fresh
+		}
+		mem.free_noscan(fresh)
+		return unsafe { &ShadowRuntimeState(voidptr(mem.atomic_load_acq_u64(&u64(&st.shadow_state)))) }
+	}
+	st.shadow_state = fresh
+	return fresh
+}
+
+@[inline]
+pub fn (st &TypeStore) has_shadow_root_bit(root_ty mem.TypeId) bool {
+	ss := if st.shared {
+		unsafe { &ShadowRuntimeState(voidptr(mem.atomic_load_rlx_u64(&u64(&st.shadow_state)))) }
+	} else {
+		st.shadow_state
+	}
+	if isnil(ss) {
+		return false
+	}
+	h := (u32(root_ty) * u32(0x9e37_79b1)) >> 19
+	widx := int((h >> 6) & 127)
+	bit := u64(1) << (h & 63)
+	w := if st.shared {
+		mem.atomic_load_rlx_u64(&ss.bloom[widx])
+	} else {
+		ss.bloom[widx]
+	}
+	return (w & bit) != 0
+}
+
+@[inline]
+pub fn (mut st TypeStore) set_shadow_root_bit(root_ty mem.TypeId) {
+	mut ss := st.ensure_shadow_state()
+	h := (u32(root_ty) * u32(0x9e37_79b1)) >> 19
+	widx := int((h >> 6) & 127)
+	bit := u64(1) << (h & 63)
+	if st.shared {
+		cond_work_fetch_or_u64(unsafe { &ss.bloom[widx] }, bit)
+	} else {
+		ss.bloom[widx] |= bit
+	}
+}
+
+@[inline]
+pub fn (mut st TypeStore) ensure_worker_shadow_cache(worker_id int) ?&WorkerShadowCache {
+	if worker_id < 0 || worker_id >= 64 {
+		return none
+	}
+	mut ss := st.ensure_shadow_state()
+	mut p := if st.shared {
+		unsafe { &WorkerShadowCache(voidptr(mem.atomic_load_acq_u64(&u64(&ss.worker_caches[worker_id])))) }
+	} else {
+		ss.worker_caches[worker_id]
+	}
+	if isnil(p) {
+		p = mem.alloc_noscan_array[WorkerShadowCache](1)
+		unsafe {
+			C.memset(p, 0, sizeof(WorkerShadowCache))
+		}
+		if st.shared {
+			if !mem.atomic_cas_acq_rel_u64(unsafe { &u64(&ss.worker_caches[worker_id]) },
+				0, u64(voidptr(p))) {
+				mem.free_noscan(p)
+				return unsafe { &WorkerShadowCache(voidptr(mem.atomic_load_acq_u64(&u64(&ss.worker_caches[worker_id])))) }
+			}
+		} else {
+			ss.worker_caches[worker_id] = p
+		}
+	}
+	return p
+}
+
+pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_mode u16, args &mem.TypeId, args_len int) u32 {
+	ss := st.get_shadow_state()
+	if isnil(ss) {
+		return 0
+	}
+	if st.shared {
+		if isnil(st.shared_cond_shadow_set) {
+			return 0
+		}
+		mut ctx := StoreCondShadowCtx{
+			st:         unsafe { st }
+			args:       unsafe { args }
+			args_len:   args_len
+			root_ty:    root_ty
+			flags_mode: flags_mode
+			hash64:     hash64
+		}
+		return st.shared_cond_shadow_set.find_ctx(u32(hash64 ^ (hash64 >> 32)), voidptr(&ctx),
+			eq_cond_shadow_cb)
+	}
+	if ss.cond_shadow_map.count() == 0 {
+		return 0
+	}
+	mut cur := ss.cond_shadow_map.get_or_default(hash64, 0)
+	for cur != 0 {
+		ce := ss.cond_shadows.get(cur)
+		if ce.hash64 == hash64 && ce.root_ty == root_ty && ce.flags_mode == flags_mode
+			&& ce.args_len == u16(args_len) && (args_len == 0
+			|| st.type_list_matches_ptr(ce.args_start, args, args_len)) {
+			return cur
+		}
+		cur = ce.next
+	}
+	return 0
+}
+
+pub fn (mut st TypeStore) store_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_mode u16, args &mem.TypeId, args_len int, res mem.TypeId, inst_cost u32) u32 {
+	mut ss := st.ensure_shadow_state()
+	if st.shared {
+		if isnil(st.shared_cond_shadow_set) {
+			return 0
+		}
+		mut ctx := StoreCondShadowCtx{
+			st:         unsafe { st }
+			args:       unsafe { args }
+			args_len:   args_len
+			root_ty:    root_ty
+			flags_mode: flags_mode
+			hash64:     hash64
+			result:     res
+			inst_cost:  inst_cost
+		}
+		return st.shared_cond_shadow_set.find_or_insert_ctx(u32(hash64 ^ (hash64 >> 32)),
+			voidptr(&ctx), eq_cond_shadow_cb, alloc_cond_shadow_cb)
+	}
+	head := if ss.cond_shadow_map.count() == 0 {
+		u32(0)
+	} else {
+		ss.cond_shadow_map.get_or_default(hash64, 0)
+	}
+	mut cur := head
+	for cur != 0 {
+		ce := ss.cond_shadows.get(cur)
+		if ce.hash64 == hash64 && ce.root_ty == root_ty && ce.flags_mode == flags_mode
+			&& ce.args_len == u16(args_len) && (args_len == 0
+			|| st.type_list_matches_ptr(ce.args_start, args, args_len)) {
+			return cur
+		}
+		cur = ce.next
+	}
+	if ss.cond_shadows.reserve_items == 0 {
+		ss.cond_shadows = new_flat_slab_init[CondShadowEntry](false, 4 * 1024 * 1024,
+			4096, 16384)
+	}
+	ls, ln := st.alloc_type_list_raw(args, args_len)
+	id := ss.cond_shadows.alloc_one(CondShadowEntry{
+		root_ty:    root_ty
+		flags_mode: flags_mode
+		args_len:   u16(ln)
+		hash64:     hash64
+		args_start: ls
+		result:     res
+		inst_cost:  inst_cost
+		next:       head
+	})
+	ss.cond_shadow_map.set(hash64, id)
+	return id
+}
+
+@[inline]
+pub fn (st &TypeStore) lookup_shadow_root_meta(root_ty mem.TypeId) u32 {
+	if st.shared {
+		if !isnil(st.shared_shadow_meta_map) {
+			return st.shared_shadow_meta_map.get(u64(root_ty)) or { u32(0) }
+		}
+		return 0
+	}
+	ss := st.get_shadow_state()
+	if isnil(ss) || ss.shadow_meta_map.count() == 0 {
+		return 0
+	}
+	return ss.shadow_meta_map.get_or_default(u64(root_ty), 0)
+}
+
+pub fn (mut st TypeStore) store_shadow_root_meta(meta ShadowRootMeta) u32 {
+	existing := st.lookup_shadow_root_meta(meta.root_ty)
+	if existing != 0 {
+		return existing
+	}
+	mut ss := st.ensure_shadow_state()
+	if !st.shared && ss.shadow_root_metas.reserve_items == 0 {
+		ss.shadow_root_metas = new_flat_slab_init[ShadowRootMeta](false, 4 * 1024 * 1024,
+			4096, 16384)
+	}
+	id := ss.shadow_root_metas.alloc_one(meta)
+	if st.shared {
+		if !isnil(st.shared_shadow_meta_map) {
+			return st.shared_shadow_meta_map.insert_or_get(u64(meta.root_ty), id)
+		}
+		return id
+	}
+	ss.shadow_meta_map.set(u64(meta.root_ty), id)
+	return id
+}
+
 struct StoreMappedCtx {
 mut:
 	st           &TypeStore = unsafe { nil }
@@ -7328,6 +7980,21 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.fast_pair_union_cache) {
 			st.fast_pair_union_cache.reclaim_retired()
 		}
+		if !isnil(st.shared_union2_cache) {
+			st.shared_union2_cache.reclaim_retired()
+		}
+		if !isnil(st.fast_pair_isect_cache) {
+			st.fast_pair_isect_cache.reclaim_retired()
+		}
+		if !isnil(st.shared_intersect2_cache) {
+			st.shared_intersect2_cache.reclaim_retired()
+		}
+		if !isnil(st.shared_cond_shadow_set) {
+			st.shared_cond_shadow_set.reclaim_retired()
+		}
+		if !isnil(st.shared_shadow_meta_map) {
+			st.shared_shadow_meta_map.reclaim_retired()
+		}
 		if !isnil(st.fast_simple_mapper) {
 			st.fast_simple_mapper.reclaim_retired()
 		}
@@ -7367,6 +8034,29 @@ pub fn (mut st TypeStore) free() {
 	st.mappers.free()
 	st.mapper_pairs.free()
 	st.alias_insts.free()
+	if !isnil(st.shadow_state) {
+		st.shadow_state.cond_shadows.free()
+		st.shadow_state.shadow_root_metas.free()
+		if !st.shared {
+			st.shadow_state.cond_shadow_map.free()
+			st.shadow_state.shadow_meta_map.free()
+		}
+		for wi in 0 .. 64 {
+			if !isnil(st.shadow_state.worker_caches[wi]) {
+				mem.free_noscan(st.shadow_state.worker_caches[wi])
+				st.shadow_state.worker_caches[wi] = unsafe { nil }
+			}
+		}
+		mem.free_noscan(st.shadow_state)
+		st.shadow_state = unsafe { nil }
+	}
+	if !isnil(st.cond_work) {
+		st.cond_work.free()
+		unsafe {
+			free(st.cond_work)
+			st.cond_work = nil
+		}
+	}
 	st.fn_types_by_sig.free()
 	st.tp_var_bits.free()
 	st.sig_tp_var_bits.free()
@@ -7486,6 +8176,11 @@ pub fn (mut st TypeStore) free() {
 				free(st.fast_pair_union_cache)
 				st.fast_pair_union_cache = nil
 			}
+			if !isnil(st.shared_union2_cache) {
+				st.shared_union2_cache.free()
+				free(st.shared_union2_cache)
+				st.shared_union2_cache = nil
+			}
 			if !isnil(st.shared_intersection_set) {
 				st.shared_intersection_set.free()
 				free(st.shared_intersection_set)
@@ -7495,6 +8190,21 @@ pub fn (mut st TypeStore) free() {
 				st.fast_pair_isect_cache.free()
 				free(st.fast_pair_isect_cache)
 				st.fast_pair_isect_cache = nil
+			}
+			if !isnil(st.shared_intersect2_cache) {
+				st.shared_intersect2_cache.free()
+				free(st.shared_intersect2_cache)
+				st.shared_intersect2_cache = nil
+			}
+			if !isnil(st.shared_cond_shadow_set) {
+				st.shared_cond_shadow_set.free()
+				free(st.shared_cond_shadow_set)
+				st.shared_cond_shadow_set = nil
+			}
+			if !isnil(st.shared_shadow_meta_map) {
+				st.shared_shadow_meta_map.free()
+				free(st.shared_shadow_meta_map)
+				st.shared_shadow_meta_map = nil
 			}
 			if !isnil(st.shared_tuple_set) {
 				st.shared_tuple_set.free()
