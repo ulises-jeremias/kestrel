@@ -2099,7 +2099,31 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_obj_unit_mismatch_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_unit_mismatch_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_unit_mask bool, unit_prop_mask u64, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+	if has_unit_mask {
+		mut m := unit_prop_mask
+		for m != 0 {
+			ti := bits.trailing_zeros_64(m)
+			m &= m - 1
+			tp := if !isnil(tm_ptr) {
+				unsafe { tm_ptr[ti] }
+			} else {
+				c.store.prop_at(tm.props_start + ti)
+			}
+			if sp := c.store.find_property_in_members(sm, tp.name_atom) {
+				if (c.store.flags(sp.prop_type) & tf_unit) != 0
+					&& sp.prop_type != tp.prop_type
+					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
+					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
+						ctx.mark_definitely_unrelated(source, target, unrel_tag)
+					}
+					return true
+				}
+			}
+		}
+		return false
+	}
 	for ti in 0 .. tm.props_len {
 		tp := if !isnil(tm_ptr) {
 			unsafe { tm_ptr[ti] }
@@ -2255,8 +2279,11 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	}
 	mut cached_sm := unsafe { &ResolvedMembers(nil) }
 	if sm_empty := c.store.get_members(source) {
-		if sm_empty.props_len == 0 && sm_empty.indices_len == 0
-			&& sm_empty.call_sigs_len == 0 && sm_empty.ctor_sigs_len == 0 {
+		if (sm_empty.props_len == 0 && sm_empty.indices_len == 0
+			&& sm_empty.call_sigs_len == 0 && sm_empty.ctor_sigs_len == 0)
+			|| (sm_empty.props_len == 0 && tm.indices_len == 0
+				&& (sm_empty.call_sigs_len == 0 || tm.call_sigs_len == 0)
+				&& (sm_empty.ctor_sigs_len == 0 || tm.ctor_sigs_len == 0)) {
 			c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag,
 				cseq0, dseq0, lim0)
 			return
@@ -2270,6 +2297,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	}
 	mut any_tp := tm.call_sigs_len > 0 || tm.ctor_sigs_len > 0
 	mut prop_tp_mask := u64(0)
+	mut unit_prop_mask := u64(0)
 	mut has_prop_tp_mask := false
 	mut has_unit_prop := false
 	if tm.props_len > 0 {
@@ -2284,6 +2312,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				ptd := c.store.get(pt)
 				if (ptd.flags & tf_unit) != 0 {
 					has_unit_prop = true
+					unit_prop_mask |= u64(1) << u32(ti)
 				}
 				if (ptd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0
 					&& (c.store.known_tp_var_mask_from_data(pt, ptd) & 4) == 0
@@ -2356,20 +2385,21 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 
 	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
 	if has_unit_prop {
-		if c.infer_obj_unit_mismatch_slow(mut ctx, source, target, sm, tm, tm_ptr, unrel_tag,
-			cseq0, dseq0, lim0) {
+		if c.infer_obj_unit_mismatch_slow(mut ctx, source, target, sm, tm, tm_ptr, has_prop_tp_mask,
+			unit_prop_mask, unrel_tag, cseq0, dseq0, lim0) {
 			return
 		}
 	}
 
 	mut matched_any := false
 	if has_prop_tp_mask {
-		sm_ptr_fast := if sm.props_len > 0 && sm.props_len < 16 {
+		sm_ptr_fast := if sm.props_len > 0 && sm.props_len < 24 {
 			c.store.props.view_ptr(sm.props_start, sm.props_len)
 		} else {
 			unsafe { &PropertyInfo(nil) }
 		}
 		mut m := prop_tp_mask
+		mut next_si := u32(0)
 		for m != 0 {
 			ti := bits.trailing_zeros_64(m)
 			m &= m - 1
@@ -2379,9 +2409,19 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 				c.store.prop_at(tm.props_start + ti)
 			}
 			if !isnil(sm_ptr_fast) {
+				if next_si < sm.props_len
+					&& unsafe { sm_ptr_fast[next_si].name_atom == tp.name_atom } {
+					sp_fast := unsafe { sm_ptr_fast[next_si] }
+					next_si++
+					matched_any = true
+					c.infer_types(mut ctx, sp_fast.prop_type, tp.prop_type, contravariant,
+						depth + 1)
+					continue
+				}
 				for si in 0 .. sm.props_len {
 					sp_fast := unsafe { sm_ptr_fast[si] }
 					if sp_fast.name_atom == tp.name_atom {
+						next_si = si + 1
 						matched_any = true
 						c.infer_types(mut ctx, sp_fast.prop_type, tp.prop_type, contravariant,
 							depth + 1)
@@ -2713,52 +2753,47 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 	}
 	if td.kind == .type_reference && td.scalar1 >= 1 && td.scalar1 <= 4
 		&& (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
-		&& sd.kind == .type_reference && sd.scalar1 == td.scalar1 {
+		&& sd.kind == .type_reference && sd.scalar1 == td.scalar1
+		&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
+		&& (td.type0 == mem.nil_type_id
+			|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
 		if td.scalar1 == 1 {
 			targ0 := c.store.type_list_at(td.scalar0)
 			if c.store.kind(targ0) == .type_parameter {
-				if (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
-					&& (td.type0 == mem.nil_type_id
-						|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
-					idx := ctx.find_param_index(targ0)
-					if idx >= 0 && !ctx.inferences[idx].is_fixed {
-						sarg0 := c.store.type_list_at(sd.scalar0)
-						if !(ctx.skip_identical && sarg0 == targ0) {
-							ctx.add_candidate(idx, sarg0, contravariant)
-						}
+				idx := ctx.find_param_index(targ0)
+				if idx >= 0 && !ctx.inferences[idx].is_fixed {
+					sarg0 := c.store.type_list_at(sd.scalar0)
+					if !(ctx.skip_identical && sarg0 == targ0) {
+						ctx.add_candidate(idx, sarg0, contravariant)
 					}
-					return
 				}
+				return
 			}
 		} else {
-			if (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0))
-				&& (td.type0 == mem.nil_type_id
-					|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0) {
-				mut all_simple := true
+			mut all_simple := true
+			for ti in 0 .. td.scalar1 {
+				tad := c.store.get(c.store.type_list_at(td.scalar0 + ti))
+				if tad.kind != .type_parameter
+					&& (tad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
+					all_simple = false
+					break
+				}
+			}
+			if all_simple {
 				for ti in 0 .. td.scalar1 {
-					tad := c.store.get(c.store.type_list_at(td.scalar0 + ti))
-					if tad.kind != .type_parameter
-						&& (tad.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) == 0 {
-						all_simple = false
-						break
+					targ_i := c.store.type_list_at(td.scalar0 + ti)
+					if c.store.kind(targ_i) != .type_parameter {
+						continue
 					}
-				}
-				if all_simple {
-					for ti in 0 .. td.scalar1 {
-						targ_i := c.store.type_list_at(td.scalar0 + ti)
-						if c.store.kind(targ_i) != .type_parameter {
-							continue
-						}
-						idx := ctx.find_param_index(targ_i)
-						if idx >= 0 && !ctx.inferences[idx].is_fixed {
-							sarg_i := c.store.type_list_at(sd.scalar0 + ti)
-							if !(ctx.skip_identical && sarg_i == targ_i) {
-								ctx.add_candidate(idx, sarg_i, contravariant)
-							}
+					idx := ctx.find_param_index(targ_i)
+					if idx >= 0 && !ctx.inferences[idx].is_fixed {
+						sarg_i := c.store.type_list_at(sd.scalar0 + ti)
+						if !(ctx.skip_identical && sarg_i == targ_i) {
+							ctx.add_candidate(idx, sarg_i, contravariant)
 						}
 					}
-					return
 				}
+				return
 			}
 		}
 	}
@@ -2834,42 +2869,73 @@ fn (mut ctx InferenceContext) flat_visited_spill_insert_slow(mut open []InferVis
 }
 
 @[direct_array_access; noinline]
-fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], small_keys &u64, small_tags &u8, mut small_len &u8, vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
-	if unsafe { *small_len } != 255 {
-		if open.len == 0 {
-			open = []InferVisitedSlot{len: 256}
-			unsafe {
-				*open_gen = 1
+fn grow_open_visited_slots_slow(mut open []InferVisitedSlot, gen u32) {
+	new_len := open.len << 1
+	new_mask := new_len - 1
+	mut next := []InferVisitedSlot{len: new_len}
+	for i in 0 .. open.len {
+		e := open[i]
+		if e.gen == gen {
+			mut idx := int(fast_mix64(e.key)) & new_mask
+			for next[idx].gen == gen {
+				idx = (idx + 1) & new_mask
 			}
-		} else if unsafe { *open_gen } == 0 {
-			unsafe {
-				*open_gen = 1
-			}
+			next[idx] = e
 		}
-		gen := unsafe { *open_gen }
-		n_small := int(unsafe { *small_len })
-		for i in 0 .. n_small {
-			sk := unsafe { small_keys[i] }
-			st := unsafe { small_tags[i] }
-			mut idx := int(fast_mix64(sk) & 255)
-			for open[idx].gen == gen && open[idx].key != sk {
-				idx = (idx + 1) & 255
-			}
-			open[idx] = InferVisitedSlot{
-				key: sk
-				gen: gen
-				tag: st
-			}
-		}
+	}
+	unsafe {
+		open.free()
+		open = next
+	}
+}
+
+@[direct_array_access; noinline]
+fn init_open_visited_slots_slow(mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, small_keys &u64, small_tags &u8, mut small_len &u8) {
+	if open.len == 0 {
+		open = []InferVisitedSlot{len: 512}
 		unsafe {
-			*open_cnt = u16(n_small)
-			*small_len = 255
+			*open_gen = 1
+		}
+	} else if unsafe { *open_gen } == 0 {
+		unsafe {
+			*open_gen = 1
 		}
 	}
 	gen := unsafe { *open_gen }
-	if unsafe { *open_cnt } < 160 {
-		mut idx := int(fast_mix64(vkey) & 255)
-		for _ in 0 .. 24 {
+	mask := open.len - 1
+	n_small := int(unsafe { *small_len })
+	for i in 0 .. n_small {
+		sk := unsafe { small_keys[i] }
+		st := unsafe { small_tags[i] }
+		mut idx := int(fast_mix64(sk)) & mask
+		for open[idx].gen == gen && open[idx].key != sk {
+			idx = (idx + 1) & mask
+		}
+		open[idx] = InferVisitedSlot{
+			key: sk
+			gen: gen
+			tag: st
+		}
+	}
+	unsafe {
+		*open_cnt = u16(n_small)
+		*small_len = 255
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], small_keys &u64, small_tags &u8, mut small_len &u8, vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
+	if _unlikely_(unsafe { *small_len } != 255) {
+		init_open_visited_slots_slow(mut open, mut open_gen, mut open_cnt, small_keys,
+			small_tags, mut small_len)
+	}
+	gen := unsafe { *open_gen }
+	cnt := int(unsafe { *open_cnt })
+	limit := (open.len * 3) >> 2
+	if _likely_(cnt < limit) {
+		mask := open.len - 1
+		mut idx := int(fast_mix64(vkey)) & mask
+		for _ in 0 .. 32 {
 			e := unsafe { &open[idx] }
 			if e.gen != gen {
 				open[idx] = InferVisitedSlot{
@@ -2878,7 +2944,7 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSl
 					tag: write_tag
 				}
 				unsafe {
-					*open_cnt = *open_cnt + 1
+					*open_cnt = u16(cnt + 1)
 				}
 				return true
 			}
@@ -2888,14 +2954,40 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSl
 				}
 				return false
 			}
-			idx = (idx + 1) & 255
+			idx = (idx + 1) & mask
+		}
+	}
+	if cnt != 0xffff && open.len < 4096 {
+		grow_open_visited_slots_slow(mut open, gen)
+		mask := open.len - 1
+		mut idx := int(fast_mix64(vkey)) & mask
+		for {
+			e := unsafe { &open[idx] }
+			if e.gen != gen {
+				open[idx] = InferVisitedSlot{
+					key: vkey
+					gen: gen
+					tag: write_tag
+				}
+				unsafe {
+					*open_cnt = u16(cnt + 1)
+				}
+				return true
+			}
+			if e.key == vkey {
+				if _unlikely_(ctx.memo_recording) && e.tag != ctx.memo_cur_tag {
+					ctx.memo_ext_hit = true
+				}
+				return false
+			}
+			idx = (idx + 1) & mask
 		}
 	}
 	return ctx.flat_visited_spill_insert_slow(mut open, gen, mut open_cnt, mut flat, vkey,
 		write_tag, bit, mut bloom)
 }
 
-@[direct_array_access; noinline]
+@[direct_array_access; inline]
 fn (mut ctx InferenceContext) spill_visited_and_insert_slow(contravariant bool, vkey u64, write_tag u8, bit u64) bool {
 	if contravariant {
 		return ctx.open_visited_insert_slow(mut ctx.visited_neg_open, mut &ctx.visited_neg_open_gen,
@@ -4146,6 +4238,9 @@ fn (mut c Checker) infer_target_slot_kind_fast(ctx &InferenceContext, tp_ty mem.
 	if (c.store.known_tp_var_mask_from_data(tp_ty, td) & 4) != 0 {
 		return false, -1
 	}
+	if ctx.has_tp_fast_get(tp_ty) == 3 {
+		return false, -1
+	}
 	return true, -1
 }
 
@@ -4159,6 +4254,9 @@ fn (mut c Checker) infer_sig_slot_to_target(mut ctx InferenceContext, sp_ty mem.
 			&& !(ctx.skip_identical && sp_ty == tp_ty) {
 			ctx.add_candidate(tp_idx, sp_ty, contravariant)
 		}
+		return
+	}
+	if ctx.skip_identical && sp_ty == tp_ty {
 		return
 	}
 	c.infer_types(mut ctx, sp_ty, tp_ty, contravariant, depth + 1)
@@ -4301,6 +4399,9 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 		return
 	}
 	ssig := c.store.get_sig(s_call0)
+	if s_call0 == t_call0 && ssig.type_params_len == 0 && ctx.skip_identical {
+		return
+	}
 	mut eff_ssig_id := s_call0
 	mut eff_tsig_id := t_call0
 	mut used_s_ctx := false
