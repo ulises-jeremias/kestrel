@@ -1114,39 +1114,31 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 	splat_zero := simd.I8x16{}
 	if old_ctrl != unsafe { nil } {
 		if new_cap >= 256 {
-			mut batch_k := [16]u64{}
-			mut batch_pos := [16]u64{}
-			mut batch_h2 := [16]u8{}
-			mut batch_idx := [16]int{}
 			mut base := 0
 			for base + 16 <= old_cap {
 				if base + 32 <= old_cap {
 					C.kestrel_prefetch_read(unsafe { old_keys + base + 16 })
 				}
 				old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
-				mut live := old_grp.to_i8x16().lt(splat_zero).not().bitmask()
-				mut n := 0
-				for live != 0 {
-					bit := bits.trailing_zeros_16(live)
-					i := base + bit
-					k := unsafe { old_keys[i] }
+				mut live := old_grp.to_i8x16().lt(splat_zero).bitmask() ^ u16(0xffff)
+				mut pf := live
+				for pf != 0 {
+					bit := bits.trailing_zeros_16(pf)
+					k := unsafe { old_keys[base + bit] }
 					h := hash_u64(k)
 					pos := (h >> 7) & new_mask
 					C.kestrel_prefetch_write(unsafe { new_ctrl + pos })
 					C.kestrel_prefetch_write(unsafe { new_keys + pos })
 					C.kestrel_prefetch_write(unsafe { new_vals + pos })
-					batch_k[n] = k
-					batch_pos[n] = pos
-					batch_h2[n] = u8(h & 0x7f)
-					batch_idx[n] = i
-					n++
-					live &= live - 1
+					pf &= pf - 1
 				}
-				for j in 0 .. n {
-					k := batch_k[j]
-					h2 := batch_h2[j]
-					src_i := batch_idx[j]
-					mut pos := batch_pos[j]
+				for live != 0 {
+					bit := bits.trailing_zeros_16(live)
+					i := base + bit
+					k := unsafe { old_keys[i] }
+					h := hash_u64(k)
+					h2 := u8(h & 0x7f)
+					mut pos := (h >> 7) & new_mask
 					mut step := u64(0)
 					for {
 						grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
@@ -1159,7 +1151,7 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 									new_ctrl[new_cap_u64 + target] = h2
 								}
 								new_keys[target] = k
-								new_vals[target] = old_vals[src_i]
+								new_vals[target] = old_vals[i]
 							}
 							new_len++
 							break
@@ -1167,6 +1159,7 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 						step += 16
 						pos = (pos + step) & new_mask
 					}
+					live &= live - 1
 				}
 				base += 16
 			}
@@ -1174,7 +1167,7 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 			mut base := 0
 			for base + 16 <= old_cap {
 				old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
-				mut live := old_grp.to_i8x16().lt(splat_zero).not().bitmask()
+				mut live := old_grp.to_i8x16().lt(splat_zero).bitmask() ^ u16(0xffff)
 				for live != 0 {
 					bit := bits.trailing_zeros_16(live)
 					i := base + bit

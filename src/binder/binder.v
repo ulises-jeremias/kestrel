@@ -3697,11 +3697,17 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 		return
 	}
 	words := b.words
-	base := int(node) + mem.node_header_words
-	mut slot_idx := 0
-	for walk != 0 {
+	if _likely_(walk == 1) {
+		val := unsafe { words[int(node) + mem.node_header_words] }
+		if val != 0 {
+			b.bind_child_with_words(mem.NodeId(val), words)
+		}
+		return
+	}
+	mut wp := unsafe { words + int(node) + mem.node_header_words }
+	for {
 		code := u8(walk & 0xf)
-		val := unsafe { words[base + slot_idx] }
+		val := unsafe { *wp }
 		if val != 0 {
 			// Bitmask 0x36 covers child node walks: walk_node (1), embedded_statement (2),
 			// function_body (4), iteration_body (5).
@@ -3720,7 +3726,10 @@ fn (mut b Binder) bind_each_child_cls(node mem.NodeId, cls u8) {
 			}
 		}
 		walk >>= 4
-		slot_idx++
+		if walk == 0 {
+			break
+		}
+		wp = unsafe { wp + 1 }
 	}
 }
 

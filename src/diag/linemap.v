@@ -458,8 +458,17 @@ pub fn utf16_len_slice(s string, start int, end int) int {
 	if hi <= lo {
 		return 0
 	}
-	// Fast ASCII prefix scan
 	mut i := lo
+	for i < hi && s[i] < 0x80 && ((u64(s.str) + u64(i)) & 7) != 0 {
+		i++
+	}
+	for i + 8 <= hi {
+		w := unsafe { *(&u64(&u8(s.str) + i)) }
+		if (w & mem.swar_highs) != 0 {
+			break
+		}
+		i += 8
+	}
 	for i < hi && s[i] < 0x80 {
 		i++
 	}

@@ -28,32 +28,6 @@ pub mut:
 	init_text_cap   u16
 }
 
-@[inline]
-fn wrap_noscan_metas(ptr voidptr, len int, cap int) []NodeListMeta {
-	a := array{
-		data:         ptr
-		offset:       0
-		len:          len
-		cap:          cap
-		flags:        .nofree | .noscan_data
-		element_size: int(sizeof(NodeListMeta))
-	}
-	return *unsafe { &[]NodeListMeta(&a) }
-}
-
-@[inline]
-fn wrap_noscan_node_ids(ptr voidptr, len int, cap int) []mem.NodeId {
-	a := array{
-		data:         ptr
-		offset:       0
-		len:          len
-		cap:          cap
-		flags:        .nofree | .noscan_data
-		element_size: int(sizeof(mem.NodeId))
-	}
-	return *unsafe { &[]mem.NodeId(&a) }
-}
-
 pub fn new_ast_tree(initial_words int, atoms &mem.AtomTable) AstTree {
 	return new_ast_tree_sized(initial_words, 64, 128, 16, atoms)
 }
@@ -115,31 +89,40 @@ pub fn init_ast_tree_sized_into(mut t AstTree, initial_words int, initial_lists 
 	metas_ptr := unsafe {
 		&NodeListMeta(mem.alloc_noscan_raw(uint(cap_metas) * uint(sizeof(NodeListMeta))))
 	}
-	// Index 0 = nil list, Index 1 = empty list
+	// Index 0 = nil list, Index 1 = empty list (zero start/len/flags, -1 pos/end)
 	unsafe {
-		metas_ptr[0] = NodeListMeta{
-			pos:            -1
-			end:            -1
-			start:          0
-			len:            0
-			modifier_flags: mf_none
-		}
-		metas_ptr[1] = NodeListMeta{
-			pos:            -1
-			end:            -1
-			start:          0
-			len:            0
-			modifier_flags: mf_none
-		}
+		q := &u64(metas_ptr)
+		q[0] = u64(0xffffffff_ffffffff)
+		q[1] = 0
+		q[2] = 0
+		q[3] = u64(0xffffffff_ffffffff)
+		q[4] = 0
+		q[5] = 0
 	}
 	nodes_ptr := unsafe {
 		&mem.NodeId(mem.alloc_noscan_raw(uint(cap_nodes) * uint(sizeof(mem.NodeId))))
 	}
 	eff_atoms := if isnil(atoms) { mem.new_atom_table() } else { unsafe { atoms } }
 	mem.init_node_slab_pool_into(mut t.pool, cap_words)
-	t.list_metas = wrap_noscan_metas(metas_ptr, 2, cap_metas)
-	t.list_nodes = wrap_noscan_node_ids(nodes_ptr, 0, cap_nodes)
-	t.texts = []string{}
+	unsafe {
+		mut am := &array(&t.list_metas)
+		am.data = metas_ptr
+		am.offset = 0
+		am.len = 2
+		am.cap = cap_metas
+		am.element_size = int(sizeof(NodeListMeta))
+		am.flags = .nofree | .noscan_data
+		mut an := &array(&t.list_nodes)
+		an.data = nodes_ptr
+		an.offset = 0
+		an.len = 0
+		an.cap = cap_nodes
+		an.element_size = int(sizeof(mem.NodeId))
+		an.flags = .nofree | .noscan_data
+	}
+	if t.texts.data != unsafe { nil } || t.texts.len != 0 || t.texts.cap != 0 {
+		t.texts = []string{}
+	}
 	t.atoms = eff_atoms
 	t.next_id = 1
 	t.frozen = false

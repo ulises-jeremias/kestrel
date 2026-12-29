@@ -725,6 +725,15 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 		}
 		if _likely_(u32(slot >> 32) == hash) {
 			aid := AtomId(u32(slot))
+			next_slot := atomic_load_rlx_u64(unsafe { &slots[(idx + 1) & mask] })
+			if _unlikely_(next_slot != 0 && u32(next_slot >> 32) == hash) {
+				next_aid := AtomId(u32(next_slot))
+				if next_aid > preseeded_count {
+					nlocal := next_aid >> atom_shard_bits
+					nseg, noff := meta_seg_coords(nlocal)
+					C.kestrel_prefetch_read(unsafe { &s.meta_segs[nseg][noff] })
+				}
+			}
 			mut cand_ptr := unsafe { &u8(nil) }
 			mut cand_len := 0
 			if _unlikely_(aid <= preseeded_count) {
@@ -737,6 +746,7 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 				meta := unsafe { &s.meta_segs[seg][off] }
 				cand_ptr = meta.ptr
 				cand_len = int(meta.len)
+				C.kestrel_prefetch_read(cand_ptr)
 			}
 			if _likely_(cand_len == len) {
 				if is_short {
@@ -747,8 +757,13 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 						&& (len < 3 || unsafe { cand_ptr[2] == ptr[2] }) {
 						return aid
 					}
-				} else if mem_eq_simd(cand_ptr, ptr, len) {
-					return aid
+				} else {
+					if len > 64 {
+						C.kestrel_prefetch_read(unsafe { cand_ptr + 64 })
+					}
+					if mem_eq_simd(cand_ptr, ptr, len) {
+						return aid
+					}
 				}
 			}
 		}

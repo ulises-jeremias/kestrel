@@ -888,7 +888,20 @@ pub fn new_node_slab_pool(initial_words int) NodeSlabPool {
 @[inline]
 pub fn init_node_slab_pool_into(mut p NodeSlabPool, initial_words int) {
 	cap := if initial_words < 64 { 64 } else { initial_words }
-	p.words = make_raw_node_words(cap)
+	ptr := unsafe { &u32(alloc_noscan_raw(uint(cap + 8) * 4)) }
+	unsafe {
+		q := &u64(ptr)
+		q[0] = 0
+		q[1] = 0
+		q[2] = 0
+		mut a := &array(&p.words)
+		a.data = ptr
+		a.offset = 0
+		a.len = node_header_words
+		a.cap = cap
+		a.element_size = 4
+		a.flags = .noscan_data
+	}
 	p.count = 0
 	p.unmanaged = true
 }
@@ -1244,6 +1257,17 @@ mut:
 
 const scratch_chunk_hdr_bytes = u64((sizeof(ScratchChunk) + 15) & ~u64(15))
 
+pub struct ScratchMark {
+	chunk      &ScratchChunk = unsafe { nil }
+	chunk_used u64
+	total_used u64
+}
+
+@[inline; noalloc]
+pub fn (m ScratchMark) used_bytes() u64 {
+	return m.total_used
+}
+
 pub struct ScratchArena {
 mut:
 	head        &ScratchChunk = unsafe { nil }
@@ -1356,6 +1380,47 @@ pub fn (mut a ScratchArena) alloc_zeroed(bytes u64, align u64) voidptr {
 		}
 	}
 	return ptr
+}
+
+@[inline; noalloc]
+pub fn (a &ScratchArena) mark() ScratchMark {
+	if isnil(a.cur) {
+		return ScratchMark{
+			total_used: a.total_used
+		}
+	}
+	return ScratchMark{
+		chunk:      a.cur
+		chunk_used: a.cur.used
+		total_used: a.total_used
+	}
+}
+
+@[inline]
+pub fn (mut a ScratchArena) rewind(m ScratchMark) {
+	if isnil(a.head) {
+		return
+	}
+	if isnil(m.chunk) {
+		if m.total_used == 0 {
+			a.reset()
+		}
+		return
+	}
+	if m.total_used > a.total_used || m.chunk_used > m.chunk.cap {
+		return
+	}
+	mut ch := m.chunk.next
+	for !isnil(ch) {
+		ch.used = 0
+		ch = ch.next
+	}
+	unsafe {
+		mut mc := &ScratchChunk(m.chunk)
+		mc.used = m.chunk_used
+		a.cur = mc
+	}
+	a.total_used = m.total_used
 }
 
 pub fn (mut a ScratchArena) reset() {

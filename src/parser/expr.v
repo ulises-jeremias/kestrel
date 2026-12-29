@@ -380,6 +380,7 @@ fn (mut p Parser) parse_super_expression() mem.NodeId {
 		name, pos, pos, ast.nf_none), pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_left_hand_side_expression_or_higher() mem.NodeId {
 	pos := p.node_pos()
 	expr := if p.token == .import_keyword {
