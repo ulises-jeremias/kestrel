@@ -383,6 +383,9 @@ fn migrate_set_shard_locked(mut sh SharedSetShard, cur_gen u64, target_homes u32
 @[noinline]
 fn (mut s SharedHandleSet) grow_shard(shard_idx int, expected_gen u64) {
 	mut sh := unsafe { &s.shards[shard_idx] }
+	if atomic_load_acq_u64(&sh.gen) != expected_gen {
+		return
+	}
 	sh.grow_mu.lock()
 	cur_gen := atomic_load_acq_u64(&sh.gen)
 	if cur_gen != expected_gen {
@@ -1070,6 +1073,9 @@ fn migrate_pair_shard_locked(mut sh SharedPairShard, cur_gen u64, target_homes u
 @[noinline]
 fn (mut m SharedPairMap) grow_shard(shard_idx int, expected_gen u64) {
 	mut sh := unsafe { &m.shards[shard_idx] }
+	if atomic_load_acq_u64(&sh.gen) != expected_gen {
+		return
+	}
 	sh.grow_mu.lock()
 	cur_gen := atomic_load_acq_u64(&sh.gen)
 	if cur_gen != expected_gen {

@@ -851,25 +851,42 @@ fn zero_node_slots_cold(wp &u32, slot_count int) {
 
 @[inline]
 fn zero_node_slots_inline(wp &u32, slot_count int) {
-	if _likely_(slot_count <= 4) {
-		unsafe {
-			q := &u64(&wp[6])
-			q[0] = 0
-			q[1] = 0
+	unsafe {
+		if slot_count <= 0 {
+			return
 		}
-		return
-	}
-	if slot_count <= 8 {
-		unsafe {
-			q := &u64(&wp[6])
-			q[0] = 0
-			q[1] = 0
-			q[2] = 0
-			q[3] = 0
+		if _likely_(slot_count <= 4) {
+			wp[6] = 0
+			if slot_count >= 2 {
+				wp[7] = 0
+			}
+			if slot_count >= 3 {
+				wp[8] = 0
+			}
+			if slot_count == 4 {
+				wp[9] = 0
+			}
+			return
 		}
-		return
+		if slot_count <= 8 {
+			wp[6] = 0
+			wp[7] = 0
+			wp[8] = 0
+			wp[9] = 0
+			wp[10] = 0
+			if slot_count >= 6 {
+				wp[11] = 0
+			}
+			if slot_count >= 7 {
+				wp[12] = 0
+			}
+			if slot_count == 8 {
+				wp[13] = 0
+			}
+			return
+		}
+		zero_node_slots_cold(wp, slot_count)
 	}
-	zero_node_slots_cold(wp, slot_count)
 }
 
 // new_node_slab_pool allocates an unmanaged C-heap NodeSlabPool.
