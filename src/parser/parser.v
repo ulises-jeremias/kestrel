@@ -1352,14 +1352,25 @@ fn (p &Parser) is_list_terminator(ctx ParsingContext) bool {
 		}
 		.variable_declarations {
 			p.can_parse_semicolon() || p.token == .in_keyword || p.token == .of_keyword
+				|| p.token == .equals_greater_than_token
 		}
-		.argument_expressions, .parameters, .jsdoc_parameters {
+		.argument_expressions {
+			p.token == .close_paren_token || p.token == .semicolon_token
+		}
+		.parameters, .jsdoc_parameters {
 			p.token == .close_paren_token
 		}
 		.array_literal_members, .array_binding_elements, .tuple_element_types {
 			p.token == .close_bracket_token
 		}
-		.type_parameters, .type_arguments {
+		.type_parameters {
+			p.token == .greater_than_token || p.token == .greater_than_greater_than_token
+				|| p.token == .greater_than_greater_than_greater_than_token
+				|| p.token == .greater_than_equals_token || p.token == .open_paren_token
+				|| p.token == .open_brace_token || p.token == .extends_keyword
+				|| p.token == .implements_keyword
+		}
+		.type_arguments {
 			p.token == .greater_than_token || p.token == .greater_than_greater_than_token
 				|| p.token == .greater_than_greater_than_greater_than_token
 				|| p.token == .greater_than_equals_token
@@ -1369,7 +1380,7 @@ fn (p &Parser) is_list_terminator(ctx ParsingContext) bool {
 				|| p.token == .extends_keyword
 		}
 		.heritage_clauses {
-			p.token == .open_brace_token
+			p.token == .open_brace_token || p.token == .close_brace_token
 		}
 		.jsx_attributes {
 			p.token == .greater_than_token || p.token == .slash_token
@@ -1458,6 +1469,12 @@ fn (mut p Parser) is_list_element(ctx ParsingContext, in_error_recovery bool) bo
 		}
 		.import_attributes {
 			p.is_identifier() || ast.is_keyword_kind(p.token) || p.token == .string_literal
+		}
+		.jsx_attributes {
+			p.is_identifier() || ast.is_keyword_kind(p.token) || p.token == .open_brace_token
+		}
+		.jsx_children {
+			true
 		}
 		else {
 			false

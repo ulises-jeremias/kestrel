@@ -807,7 +807,8 @@ fn (mut p Parser) parse_argument_list() mem.NodeListId {
 	mut count := 0
 	scratch_base := p.list_scratch.len
 	for {
-		if p.cancelled || p.token == .close_paren_token || p.token == .end_of_file {
+		if p.cancelled || p.token == .close_paren_token || p.token == .semicolon_token
+			|| p.token == .end_of_file {
 			break
 		}
 		if _likely_(p.token == .identifier || p.token == .dot_dot_dot_token
@@ -841,7 +842,8 @@ fn (mut p Parser) parse_argument_list() mem.NodeListId {
 				p.next_token()
 				continue
 			}
-			if p.token == .close_paren_token || p.token == .end_of_file {
+			if p.token == .close_paren_token || p.token == .semicolon_token
+				|| p.token == .end_of_file {
 				break
 			}
 			p.parse_error_at_current_token(1005, ',')
@@ -1425,7 +1427,14 @@ fn (mut p Parser) parse_decorator() mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.at_token)
 	saved := p.set_context_flag(true, ast.nf_decorator_context)
-	expr := p.parse_left_hand_side_expression_or_higher()
+	expr := if _unlikely_(p.in_context(ast.nf_await_context) && p.token == .await_keyword) {
+		epos := p.node_pos()
+		await_expr := p.parse_missing_identifier(1109, epos)
+		p.next_token()
+		p.parse_call_expression_rest(epos, await_expr)
+	} else {
+		p.parse_left_hand_side_expression_or_higher()
+	}
 	p.context_flags = saved
 	return p.finish_node(p.factory.new_decorator(expr, pos, pos, ast.nf_none), pos)
 }

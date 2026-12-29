@@ -17,8 +17,8 @@ fn (p &Parser) is_start_of_type(in_start_of_parameter bool) bool {
 		.asserts_keyword, .new_keyword, .abstract_keyword, .less_than_token, .open_paren_token,
 		.open_bracket_token, .open_brace_token, .bar_token, .ampersand_token,
 		.string_literal, .numeric_literal, .big_int_literal, .minus_token,
-		.no_substitution_template_literal, .template_head, .true_keyword, .false_keyword,
-		.identifier {
+		.exclamation_token, .no_substitution_template_literal, .template_head, .true_keyword,
+		.false_keyword, .identifier {
 			true
 		}
 		.function_keyword {
@@ -296,7 +296,18 @@ fn (mut p Parser) parse_array_or_indexed_access_type() mem.NodeId {
 	} else {
 		p.parse_non_array_type()
 	}
-	for !p.sc.has_preceding_line_break() && p.token == .open_bracket_token {
+	for !p.sc.has_preceding_line_break() {
+		if p.token == .exclamation_token {
+			p.next_token()
+			id := p.factory.alloc(.jsdoc_non_nullable_type, ast.nb_none, ast.nf_none, pos, pos)
+			p.tree.set_field_row(id, &ast.slot_type, u32(t))
+			p.factory.set_parent_if_needed(t, id)
+			t = p.finish_node(id, pos)
+			continue
+		}
+		if p.token != .open_bracket_token {
+			break
+		}
 		open_pos := p.token_pos()
 		p.next_token()
 		if p.token == .close_bracket_token {
@@ -364,6 +375,14 @@ fn (mut p Parser) parse_non_array_type() mem.NodeId {
 			id := p.factory.alloc(.literal_type, ast.nb_none, ast.nf_none, pos, pos)
 			p.tree.set_field_row(id, &ast.slot_literal, u32(pref))
 			p.factory.set_parent_if_needed(pref, id)
+			return p.finish_node(id, pos)
+		}
+		.exclamation_token {
+			p.next_token()
+			inner := p.parse_type_operator_or_higher()
+			id := p.factory.alloc(.jsdoc_non_nullable_type, ast.nb_none, ast.nf_none, pos, pos)
+			p.tree.set_field_row(id, &ast.slot_type, u32(inner))
+			p.factory.set_parent_if_needed(inner, id)
 			return p.finish_node(id, pos)
 		}
 		.template_head {
