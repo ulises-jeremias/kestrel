@@ -408,6 +408,7 @@ pub mut:
 	in_js_file                      bool
 	skip_flow                       bool
 	suppress_ident_flow             bool
+	pass_mask                       u8
 	not_const_enum_only_modules     []mem.SymbolId
 	module_instance_cache           UnmanagedMapU32
 	module_ancestors                []mem.NodeId
@@ -626,7 +627,11 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	out.assignments = []AssignmentInfo{}
 	out.private_name_classes = unsafe { empty_node_ids }
 	out.decl_arena = unsafe { empty_node_ids }
-	out.lazy_init_mask = bf_lazy_sentinel | bf_atoms_cached
+	out.lazy_init_mask = bf_lazy_sentinel | bf_atoms_cached | bf_map_symbol | (if est_flow_map > 0 {
+		bf_map_flow
+	} else {
+		u16(0)
+	})
 	out.cached_default_atom = cached.default_sym
 	out.cached_global_atom = cached.global_kw
 	out.cached_const_atom = cached.const_kw
@@ -651,6 +656,11 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 		file_is_strict:              file_strict
 		in_js_file:                  sf.is_js()
 		skip_flow:                   skip_flow
+		pass_mask:                   if skip_flow {
+			bkf_passthrough_always | bkf_passthrough_skip_flow
+		} else {
+			bkf_passthrough_always
+		}
 		skip_cjs_indicator:          sf.external_module_indicator != mem.nil_node_id
 			&& sf.external_module_indicator != sf.root
 		has_parse_diags:             sf.parse_diagnostics.len != 0
@@ -967,24 +977,42 @@ fn (mut b Binder) declare_missing_symbol_ex(parent mem.SymbolId, node mem.NodeId
 	return symbol
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
-	k := b.sf.kind(node)
-	is_default_export := parent != mem.nil_symbol_id
-		&& (((k == .function_declaration || k == .class_declaration || k == .interface_declaration)
-			&& has_syntactic_modifier(b.sf, node, ast.mf_default))
-			|| (k == .export_specifier
-				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node),
-					b.cached.default_kw)))
+	words := b.words
+	w0 := unsafe { words[node] }
+	k := unsafe { ast.SyntaxKind(u16(w0 & 0xffff)) }
+	cls := u8((w0 >> 16) & 0xff)
 
 	mut name_atom := mem.empty_atom_id
 	if _unlikely_(is_computed_name) {
 		name_atom = b.ensure_computed_atom()
-	} else if _unlikely_(is_default_export) {
+	} else if _unlikely_(parent != mem.nil_symbol_id
+		&& (k == .function_declaration || k == .class_declaration
+			|| k == .interface_declaration || k == .export_specifier)
+		&& (((k == .function_declaration || k == .class_declaration || k == .interface_declaration)
+			&& has_syntactic_modifier(b.sf, node, ast.mf_default))
+			|| (k == .export_specifier
+				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node),
+					b.cached.default_kw)))) {
 		name_atom = b.cached.default_sym
 		b.bound.lazy_init_mask |= bf_has_default_export
+	} else if _likely_(k != .module_declaration && k != .binary_expression
+		&& k != .call_expression && k != .export_assignment) {
+		name_off := int(ast.slot_name[cls])
+		name := if name_off >= 0 {
+			unsafe { mem.NodeId(words[int(node) + mem.node_header_words + name_off]) }
+		} else {
+			mem.nil_node_id
+		}
+		if _likely_(name != mem.nil_node_id
+			&& unsafe { u16(words[name] & 0xffff) } == u16(ast.SyntaxKind.identifier)) {
+			name_atom = unsafe { mem.AtomId(words[int(name) + mem.node_header_words]) }
+		} else {
+			name_atom = b.get_declaration_name_atom_slow(node)
+		}
 	} else {
-		name_atom = b.get_declaration_name_atom_k(node, k)
+		name_atom = b.get_declaration_name_atom_slow(node)
 	}
 
 	val_decl := if (includes & sym_value) != 0 { node } else { mem.nil_node_id }
@@ -1000,7 +1028,11 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 	symbol, is_new := b.bound.symbol_tables.get_or_insert_new_decl(table, name_atom, mut b.bound.symbols,
 		init_flags, node, parent, val_decl)
 	if _likely_(is_new) {
-		b.bound.set_symbol_nonzero(node, symbol)
+		if _likely_(b.bound.use_unmanaged_maps) {
+			b.bound.u_sym.set_nonzero(u32(node), u32(symbol))
+		} else {
+			b.bound.set_symbol_nonzero(node, symbol)
+		}
 		return symbol
 	}
 	return b.declare_existing_symbol_ex(table, parent, node, k, name_atom, symbol, includes,
@@ -1822,13 +1854,18 @@ fn (mut b Binder) bind_ident_rare_flags(child mem.NodeId, fl ast.NodeFlags) {
 	}
 }
 
+@[noinline]
+fn (mut b Binder) bind_identifier_flow_managed(child mem.NodeId) {
+	b.bound.set_flow_managed(child, b.current_flow)
+}
+
 @[direct_array_access; inline]
 fn (mut b Binder) bind_identifier_child(child mem.NodeId, fl ast.NodeFlags, words &u32) {
 	if !b.skip_flow && !b.suppress_ident_flow && _likely_(b.current_flow != mem.nil_flow_id) {
 		if _likely_(b.bound.use_unmanaged_maps) {
 			b.bound.u_flow.set_nonzero(u32(child), u32(b.current_flow))
 		} else {
-			b.bound.set_flow_managed(child, b.current_flow)
+			b.bind_identifier_flow_managed(child)
 		}
 	}
 	if (fl & (ast.nf_ambient | ast.nf_jsdoc)) == 0 && _likely_(!b.has_parse_diags) {
@@ -1922,12 +1959,7 @@ fn (mut b Binder) bind_non_token(node mem.NodeId, k ast.SyntaxKind, fl ast.NodeF
 			b.suppress_ident_flow = false
 		}
 	}
-	pass_mask := if b.skip_flow {
-		bkf_passthrough_always | bkf_passthrough_skip_flow
-	} else {
-		bkf_passthrough_always
-	}
-	if _likely_((kflags & pass_mask) != 0) {
+	if _likely_((kflags & b.pass_mask) != 0) {
 		mut this_err := (fl & ast.nf_this_node_has_error) != 0
 		saved_err := b.seen_parse_error
 		b.seen_parse_error = false

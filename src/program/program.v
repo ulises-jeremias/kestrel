@@ -313,6 +313,8 @@ struct WorkerModResDir {
 	hash u64
 	off  u32
 	len  u16
+mut:
+	mode u8
 }
 
 // WorkerModResCache is a per-worker unmanaged open-addressed module resolution cache
@@ -501,6 +503,53 @@ fn (mut c WorkerModResCache) intern_dir_idx(dir string) i32 {
 		si = (si + 1) & c.dir_mask
 	}
 	return -1
+}
+
+@[direct_array_access]
+fn (mut c WorkerModResCache) get_dir_mode(dir string) u8 {
+	if dir.len > 65535 {
+		return 0
+	}
+	if c.last_dir_idx >= 0 {
+		d := unsafe { &c.dirs[c.last_dir_idx] }
+		if int(d.len) == dir.len
+			&& (dir.len == 0 || unsafe { mem.mem_eq_simd(&c.key_arena[d.off], dir.str, dir.len) }) {
+			return d.mode
+		}
+	}
+	if c.dir_slots.len == 0 {
+		return 0
+	}
+	dh := hash_dir_bytes(dir)
+	mut si := u32(dh) & c.dir_mask
+	for {
+		idx1 := c.dir_slots[si]
+		if idx1 == 0 {
+			return 0
+		}
+		di := i32(idx1 - 1)
+		d := unsafe { &c.dirs[di] }
+		if d.hash == dh && int(d.len) == dir.len
+			&& (dir.len == 0 || unsafe { mem.mem_eq_simd(&c.key_arena[d.off], dir.str, dir.len) }) {
+			c.last_dir_idx = di
+			return d.mode
+		}
+		si = (si + 1) & c.dir_mask
+	}
+	return 0
+}
+
+@[direct_array_access]
+fn (mut c WorkerModResCache) set_dir_mode(dir string, mode tsmod.ResolutionMode) {
+	if dir.len > 65535 {
+		return
+	}
+	di := c.intern_dir_idx(dir)
+	if di >= 0 {
+		unsafe {
+			c.dirs[di].mode = u8(mode) + 1
+		}
+	}
 }
 
 @[direct_array_access]
@@ -3234,10 +3283,29 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 
 	mk := opts.get_emit_module_kind()
 	mr := opts.get_module_resolution_kind()
+	is_node_res := (int(mk) >= int(tsmod.ModuleKind.node16) && int(mk) <= int(tsmod.ModuleKind.nodenext))
+		|| mr == .node16 || mr == .nodenext
 	res_mode := if job.is_lib {
 		tsmod.ResolutionMode.commonjs
+	} else if has_esm_extension_fast(sf.file_name) {
+		tsmod.ResolutionMode.esnext
+	} else if has_cjs_extension_fast(sf.file_name) {
+		tsmod.ResolutionMode.commonjs
+	} else if !is_node_res {
+		if mk.is_non_node_esm() || mk == .preserve {
+			tsmod.ResolutionMode.esnext
+		} else {
+			tsmod.ResolutionMode.commonjs
+		}
 	} else {
-		rmc.get_or_resolve_dir(sf.file_name, file_dir, eff_res, mk, mr)
+		cached_local := local_res.get_dir_mode(file_dir)
+		if cached_local != 0 {
+			unsafe { tsmod.ResolutionMode(cached_local - 1) }
+		} else {
+			resolved := rmc.get_or_resolve_dir(sf.file_name, file_dir, eff_res, mk, mr)
+			local_res.set_dir_mode(file_dir, resolved)
+			resolved
+		}
 	}
 	if trace_timings {
 		t_mode1 := time.sys_mono_now()
