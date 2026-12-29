@@ -1373,13 +1373,14 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 	mut klib_scratch := []u8{}
 	mut dyn_remap_buf := []mem.AtomId{}
 	read_scratch := unsafe { &u8(mem.alloc_noscan_raw(262145)) }
-	for queue.len > 0 {
+	mut q_head := 0
+	for q_head < queue.len {
 		if !isnil(prog.cancel) && prog.cancel.is_cancelled() {
 			prog.cancelled = true
 			break
 		}
-		queue.len--
-		q_item := queue.at(queue.len)
+		q_item := queue.at(q_head)
+		q_head++
 		p_idx := int(q_item & q_pool_idx_mask)
 		mut r := parsed_pool.slot_ptr(p_idx)
 		process_single_file_job(eff_fs, atoms, &prog.options, target_int, eff_lib_cache,
@@ -1833,7 +1834,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
 		&& prog.options.no_check.is_true()
 		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
-	mut workers := if prog.options.single_threaded.is_true() {
+	mut workers := if prog.options.single_threaded.is_true() || trace_res {
 		1
 	} else {
 		phys := detect_physical_cpu_count()
@@ -4899,34 +4900,36 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	for loc in p.elided_side_effect_locs {
 		res_diag_locs[loc] = true
 	}
-	for d in p.program_diagnostics {
-		if d.file_id != mem.nil_file_id && p.should_skip_type_check_by_id(d.file_id) {
-			continue
-		}
-		all_diags << d
-		if d.category == .error {
-			has_global_or_syntax_error = true
-		}
-		if d.code == 6263 || d.code == 7042 {
-			bind_and_sem_diags << d
-			if d.file_id != mem.nil_file_id {
-				res_diag_locs[(u64(d.file_id) << 32) | u64(u32(d.start))] = true
-			}
-		}
-	}
 	if !has_syntactic {
-		for sf in p.files {
-			for d in sf.jsdoc_diagnostics {
-				all_diags << d
-			}
-		}
-		for i, bf in p.bound_files {
-			if isnil(bf) || p.should_skip_type_check(p.files[i]) {
+		for d in p.program_diagnostics {
+			if d.file_id != mem.nil_file_id && p.should_skip_type_check_by_id(d.file_id) {
 				continue
 			}
-			for d in bf.bind_diagnostics {
-				all_diags << d
+			all_diags << d
+			if d.category == .error {
+				has_global_or_syntax_error = true
+			}
+			if d.code == 6263 || d.code == 7042 {
 				bind_and_sem_diags << d
+				if d.file_id != mem.nil_file_id {
+					res_diag_locs[(u64(d.file_id) << 32) | u64(u32(d.start))] = true
+				}
+			}
+		}
+		if !p.has_option_errors && !p.options.no_check.is_true() {
+			for sf in p.files {
+				for d in sf.jsdoc_diagnostics {
+					all_diags << d
+				}
+			}
+			for i, bf in p.bound_files {
+				if isnil(bf) || p.should_skip_type_check(p.files[i]) {
+					continue
+				}
+				for d in bf.bind_diagnostics {
+					all_diags << d
+					bind_and_sem_diags << d
+				}
 			}
 		}
 	}
