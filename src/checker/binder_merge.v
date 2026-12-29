@@ -1131,6 +1131,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 	// and EdgeKV slices directly — avoiding the pre-count pass over all symbols.
 	n_files := env.bound_files.len
 	mut did_parallel_sym_merge := false
+	mut needs_pass1 := unsafe { &u8(nil) }
 	mut total_members := 0
 	mut total_exports := 0
 	if n_files > 0 && env.unmanaged_symbols {
@@ -1229,14 +1230,18 @@ fn (mut env ProgramEnv) merge_all_files() {
 				wo.edge_init_dir = edge_pre_dir
 			}
 			huge_len := t0_cnt
+			needs_pass1 = unsafe { &u8(mem.alloc_noscan_zero(uint(n_files))) }
+			m_kind := env.options.get_emit_module_kind()
+			is_cjs := m_kind == .commonjs || (int(m_kind) >= int(tsmod.ModuleKind.node16)
+				&& int(m_kind) <= int(tsmod.ModuleKind.nodenext))
 			if use_parallel && n_workers > 1 {
 				mut ths := []thread{cap: n_workers - 1}
 				for wi in 0 .. n_workers - 1 {
 					ths << spawn env.merge_symbols_worker(merge_order, huge_len, heavy_len,
-						n_workers, unsafe { &w_outs[wi] })
+						n_workers, needs_pass1, is_cjs, unsafe { &w_outs[wi] })
 				}
 				env.merge_symbols_worker(merge_order, huge_len, heavy_len, n_workers,
-					unsafe { &w_outs[n_workers - 1] })
+					needs_pass1, is_cjs, unsafe { &w_outs[n_workers - 1] })
 				for th in ths {
 					th.wait()
 				}
@@ -1244,7 +1249,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 					ths.free()
 				}
 			} else {
-				env.merge_symbols_worker(merge_order, huge_len, heavy_len, 1, unsafe { &w_outs[0] })
+				env.merge_symbols_worker(merge_order, huge_len, heavy_len, 1, needs_pass1,
+					is_cjs, unsafe { &w_outs[0] })
 			}
 			for wi in 0 .. n_workers {
 				wo := unsafe { &w_outs[wi] }
@@ -1288,6 +1294,12 @@ fn (mut env ProgramEnv) merge_all_files() {
 	// and merge top-level script globals + ambient modules.
 	mut aug_file_indices := []int{}
 	for f_idx in 0 .. n_files {
+		if did_parallel_sym_merge {
+			p1_tag := unsafe { needs_pass1[f_idx] }
+			if p1_tag == 0 {
+				continue
+			}
+		}
 		bf := env.bound_files[f_idx]
 		if bf.module_augmentations.len > 0 {
 			aug_file_indices << f_idx
@@ -1418,12 +1430,14 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 
 		if bf.symbol != mem.nil_symbol_id {
-			mod_gid := if env.identity_local_to_global && env.global_overrides.count() == 0 {
-				GlobalSymbolId(env.file_sym_base[f_idx] + u32(bf.symbol))
-			} else {
-				env.get_global_by_idx(f_idx, bf.symbol)
+			if !did_parallel_sym_merge || env.global_overrides.count() > 0 {
+				mod_gid := if env.identity_local_to_global && env.global_overrides.count() == 0 {
+					GlobalSymbolId(env.file_sym_base[f_idx] + u32(bf.symbol))
+				} else {
+					env.get_global_by_idx(f_idx, bf.symbol)
+				}
+				env.module_symbols[f_idx] = mod_gid
 			}
-			env.module_symbols[f_idx] = mod_gid
 		}
 
 		// Merge script-file globals into env.globals (zero-alloc direct table scan when small/unmanaged)
@@ -1536,6 +1550,10 @@ fn (mut env ProgramEnv) merge_all_files() {
 	}
 
 	// Pass 2: Merge module augmentations (`declare module "x" { ... }` inside external modules)
+	if !isnil(needs_pass1) {
+		mem.free_noscan(needs_pass1)
+		needs_pass1 = unsafe { nil }
+	}
 	for f_idx in aug_file_indices {
 		bf := env.bound_files[f_idx]
 		sf := env.files[f_idx]
@@ -2129,7 +2147,7 @@ fn (mut env ProgramEnv) merge_huge_file_worker(bf &binder.BoundFile, fid mem.Fil
 }
 
 @[direct_array_access]
-fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, heavy_len int, n_workers int, w_out_ptr &MergeWorkerOutput) {
+fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, heavy_len int, n_workers int, needs_pass1 &u8, is_cjs bool, w_out_ptr &MergeWorkerOutput) {
 	mut w_out := unsafe { w_out_ptr }
 	n := env.bound_files.len
 	env_syms := unsafe { &CompactGlobalSymbol(env.symbols.data) }
@@ -2189,6 +2207,17 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 			unsafe {
 				env_syms[sym_base] = CompactGlobalSymbol{}
 			}
+			if bf.symbol != mem.nil_symbol_id {
+				env.module_symbols[f_idx] = GlobalSymbolId(sym_base + u32(bf.symbol))
+			}
+			is_ext := bf.is_external_module() || (is_cjs && bf.common_js_module_indicator != mem.nil_node_id)
+			if !is_ext || bf.global_exports != binder.nil_symbol_table_id
+				|| bf.ambient_modules.len > 0 || bf.pattern_ambient_modules.len > 0
+				|| bf.module_augmentations.len > 0 {
+				unsafe {
+					needs_pass1[f_idx] = if bf.module_augmentations.len > 0 { u8(2) } else { u8(1) }
+				}
+			}
 			edge_cur.sym_base = sym_base
 			sym_n := bf.symbols.items.len
 			if sym_n < 2 {
@@ -2223,9 +2252,6 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 					unsafe {
 						mem.prefetch_read(&bf_syms[s_i + 6])
 						mem.prefetch_write(sym_ep + 6)
-						if decl_len + 8 < decl_cap {
-							mem.prefetch_write(decl_data + decl_len + 8)
-						}
 					}
 				}
 				lsym_id := mem.SymbolId(s_i)
