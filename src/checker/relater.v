@@ -1268,6 +1268,7 @@ pub fn (mut c Checker) check_type_assignable_to(source mem.TypeId, target mem.Ty
 
 @[noinline]
 fn (mut c Checker) check_rel_unpooled_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, kind RelationKind, error_node mem.NodeId, use_direct_slow bool) (Ternary, bool) {
+	c.rel_scratch_used++
 	mut state := RelationState{
 		kind:           kind
 		error_node:     error_node
@@ -1278,8 +1279,17 @@ fn (mut c Checker) check_rel_unpooled_slow(source mem.TypeId, target mem.TypeId,
 	} else {
 		c.relate_types(source, target, mut state)
 	}
+	c.rel_scratch_used--
 	hit_limit := state.hit_limit
 	state.maybe_set.free()
+	unsafe {
+		state.source_stack.free()
+		state.target_stack.free()
+		state.source_identities.free()
+		state.target_identities.free()
+		state.maybe_keys.free()
+		state.error_args.free()
+	}
 	return res, hit_limit
 }
 
@@ -1323,20 +1333,32 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 		}
 		c.rel_scratch_used--
 	} else {
+		c.rel_scratch_used++
 		mut state := RelationState{
 			kind:           kind
 			error_node:     error_node
 			relation_count: default_relation_budget
 		}
 		res = c.relate_types(source, target, mut state)
+		c.rel_scratch_used--
 		state_hit_limit = state.hit_limit
 		err_code = state.error_code
 		err_src_ty = state.error_src_ty
 		err_tgt_ty = state.error_tgt_ty
 		err_prop_atom = state.error_prop_atom
 		err_override = state.error_node_override
-		err_args = state.error_args
+		if res == .false_ && state.error_args.len > 0 {
+			err_args = state.error_args.clone()
+		}
 		state.maybe_set.free()
+		unsafe {
+			state.source_stack.free()
+			state.target_stack.free()
+			state.source_identities.free()
+			state.target_identities.free()
+			state.maybe_keys.free()
+			state.error_args.free()
+		}
 	}
 	if state_hit_limit {
 		c.rules.note_limit()
@@ -1391,6 +1413,29 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 			return true
 		}
 		if cached == .false_ && error_node == mem.nil_node_id {
+			return false
+		}
+	} else {
+		if (td.flags & tf_any_or_unknown) != 0 || (sd.flags & tf_never) != 0 {
+			return true
+		}
+		if (sd.flags & tf_any) != 0 && (td.flags & tf_never) == 0 {
+			return true
+		}
+		if (sd.flags & tf_unknown) != 0 && td.kind != .indexed_access {
+			if error_node != mem.nil_node_id {
+				return c.report_relation_error_slow(source, target, .assignable, error_node,
+					code, true)
+			}
+			return false
+		}
+		if (sd.flags & tf_intrinsic) != 0 && (td.flags & tf_intrinsic) != 0
+			&& (sd.flags & td.flags) == 0
+			&& (sd.flags & (tf_nullable | tf_undefined | tf_null)) == 0 {
+			if error_node != mem.nil_node_id {
+				return c.report_relation_error_slow(source, target, .assignable, error_node,
+					code, true)
+			}
 			return false
 		}
 	}
@@ -2160,11 +2205,13 @@ fn (mut c Checker) check_reverse_comparable_slow(source mem.TypeId, target mem.T
 		c.rel_scratch_used--
 		return rev_res != .false_
 	}
+	c.rel_scratch_used++
 	mut rev := RelationState{
 		kind:  .assignable
 		depth: depth
 	}
 	rev_res := c.relate_types(target, source, mut rev)
+	c.rel_scratch_used--
 	rev.maybe_set.free()
 	unsafe {
 		rev.source_stack.free()
@@ -3108,7 +3155,12 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 		mem.nil_type_id
 	}
 	eff_cache_src := if alt_lit != mem.nil_type_id { alt_lit } else { source }
-	cached := c.relations[0].get_l1_only(eff_cache_src, target)
+	can_share_src := !is_fresh || alt_lit != mem.nil_type_id
+	cached := if can_share_src {
+		c.relations[0].get(eff_cache_src, target)
+	} else {
+		c.relations[0].get_l1_only(eff_cache_src, target)
+	}
 	if cached != .unknown {
 		return cached
 	}
@@ -3123,13 +3175,23 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 	} else {
 		mem.nil_type_id
 	}
+	plain_cached := c.relations[0].get_l1_only(plain_prim_union_sentinel, target)
+	mut all_plain_prim := plain_cached != .false_
+	need_plain_check := plain_cached == .unknown
 	if !isnil(t_ptr) {
 		n := int(td.scalar1)
 		for i in 0 .. n {
 			m := unsafe { t_ptr[i] }
 			if m == source || m == alt_lit || m == base_prim {
-				c.relations[0].set_l1_only(eff_cache_src, target, .true_)
+				c.relations[0].set_cond(eff_cache_src, target, .true_, can_share_src)
 				return .true_
+			}
+			if need_plain_check && all_plain_prim {
+				md := c.store.types.get_unchecked(u32(m))
+				if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
+					|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
+					all_plain_prim = false
+				}
 			}
 		}
 	} else {
@@ -3137,16 +3199,30 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 			m := c.store.type_list_at(td.scalar0 + i)
 			if m == source || (alt_lit != mem.nil_type_id && m == alt_lit)
 				|| (base_prim != mem.nil_type_id && m == base_prim) {
-				c.relations[0].set_l1_only(eff_cache_src, target, .true_)
+				c.relations[0].set_cond(eff_cache_src, target, .true_, can_share_src)
 				return .true_
+			}
+			if need_plain_check && all_plain_prim {
+				md := c.store.types.get_unchecked(u32(m))
+				if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
+					|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
+					all_plain_prim = false
+				}
 			}
 		}
 	}
-	res := c.relate_union_all_plain_prim_slow(target, td, t_ptr) or { return none }
-	if res == .false_ {
-		c.relations[0].set_l1_only(eff_cache_src, target, .false_)
+	if need_plain_check {
+		c.relations[0].set_l1_only(plain_prim_union_sentinel, target, if all_plain_prim {
+			Ternary.true_
+		} else {
+			Ternary.false_
+		})
 	}
-	return res
+	if !all_plain_prim {
+		return none
+	}
+	c.relations[0].set_l1_only(eff_cache_src, target, .false_)
+	return .false_
 }
 
 @[direct_array_access; noinline]
