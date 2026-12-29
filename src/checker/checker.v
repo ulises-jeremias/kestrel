@@ -480,6 +480,8 @@ pub mut:
 	is_part_worker        bool
 	deferred_check_active bool
 	deferred_check_items  []DeferredCheckItem
+	deferred_buf_pool     [8][]DeferredCheckItem
+	deferred_buf_pool_len int
 	active_deferred_node  mem.NodeId
 	jsx_managed_memo      &JsxManagedMemo = unsafe { nil }
 	union_l1              &UnionL1Slot    = unsafe { nil }
@@ -830,6 +832,9 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		for ii in 0 .. 6 {
 			c.inf_ctx_pool[ii] = InferenceContext{}
 		}
+		for di in 0 .. 8 {
+			c.deferred_buf_pool[di] = []DeferredCheckItem{}
+		}
 		c.inst_l1 = inst_l1_ptr
 		c.inst_l1_mask = if use_l1 { u64(inst_cap - 1) } else { 0 }
 		c.sig_inst_l1 = sig_l1_ptr
@@ -1019,6 +1024,12 @@ pub fn (mut c Checker) free() {
 	for i in 0 .. c.inf_ctx_pool.len {
 		c.inf_ctx_pool[i].free()
 	}
+	for i in 0 .. c.deferred_buf_pool_len {
+		unsafe {
+			c.deferred_buf_pool[i].free()
+		}
+	}
+	c.deferred_buf_pool_len = 0
 	unsafe {
 		c.diagnostics.free()
 		c.file_diagnostics.free()
@@ -1486,38 +1497,73 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 	stmts := c.sf.statement_nodes()
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
 	prev_def_active := c.deferred_check_active
-	prev_def_start := c.deferred_check_items.len
+	prev_def_items := c.deferred_check_items
+	c.deferred_check_items = c.take_deferred_buf()
+	tail_or_parked := !isnil(tracker) && worker_id >= 0 && tracker.is_tail_or_parked()
 	c.deferred_check_active = !isnil(tracker) && worker_id >= 0
-		&& !c.suppress_errors && !c.sf.is_declaration_file && tlen >= 2048
-	if !isnil(tracker) && worker_id >= 0 && tlen >= 4096 && stmts.len >= 2 {
-		mut mt := unsafe { tracker }
-		if mut slot := mt.begin_file_stmts(worker_id, file_idx, stmts) {
-			for {
-				if c.is_cancelled() {
-					break
+		&& !c.suppress_errors && !c.sf.is_declaration_file
+		&& (tlen >= 2048 || (tlen >= 512 && tail_or_parked))
+	can_split_file := !isnil(tracker) && worker_id >= 0 && stmts.len >= 2
+		&& (tlen >= 8192 || (tlen >= 2048 && tail_or_parked))
+	if can_split_file {
+		split_start := c.find_parallel_split_start(stmts, 32, false)
+		for si in 0 .. split_start {
+			if c.is_cancelled() {
+				break
+			}
+			c.check_source_element(stmts[si])
+		}
+		if stmts.len - split_start >= 2 && !c.is_cancelled() {
+			mut mt := unsafe { tracker }
+			rem_stmts := stmts[split_start..]
+			rem_span := c.sf.end(rem_stmts[rem_stmts.len - 1]) - c.sf.pos(rem_stmts[0])
+			if rem_span >= 2048 {
+				if mut slot := mt.begin_file_stmts(worker_id, file_idx, rem_stmts) {
+					for {
+						if c.is_cancelled() {
+							break
+						}
+						si := int(stdatomic.add_u64(&slot.next_stmt, 1) - 1)
+						if si >= rem_stmts.len {
+							break
+						}
+						c.check_source_element(rem_stmts[si])
+						if c.deferred_check_items.len >= 8 && mt.total_workers >= 6 && mt.has_parked_helpers() {
+							c.drain_deferred_check_items(file_idx, worker_id, tracker)
+						}
+					}
+					extra, helper_recheck := mt.end_file_stmts(worker_id)
+					for d in extra {
+						c.file_diagnostics << d
+					}
+					unsafe {
+						extra.free()
+					}
+					if helper_recheck {
+						c.rules.needs_recheck = true
+					}
+				} else {
+					for stmt in rem_stmts {
+						if c.is_cancelled() {
+							break
+						}
+						c.check_source_element(stmt)
+					}
 				}
-				si := int(stdatomic.add_u64(&slot.next_stmt, 1) - 1)
-				if si >= stmts.len {
+			} else {
+				for stmt in rem_stmts {
+					if c.is_cancelled() {
+						break
+					}
+					c.check_source_element(stmt)
+				}
+			}
+		} else {
+			for si in split_start .. stmts.len {
+				if c.is_cancelled() {
 					break
 				}
 				c.check_source_element(stmts[si])
-			}
-			extra, helper_recheck := mt.end_file_stmts(worker_id)
-			for d in extra {
-				c.file_diagnostics << d
-			}
-			unsafe {
-				extra.free()
-			}
-			if helper_recheck {
-				c.rules.needs_recheck = true
-			}
-		} else {
-			for stmt in stmts {
-				if c.is_cancelled() {
-					break
-				}
-				c.check_source_element(stmt)
 			}
 		}
 	} else {
@@ -1531,9 +1577,11 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 			c.check_source_element(stmt)
 		}
 	}
-	if c.deferred_check_items.len > prev_def_start {
-		c.drain_deferred_check_items(file_idx, worker_id, tracker, prev_def_start)
+	if c.deferred_check_items.len > 0 {
+		c.drain_deferred_check_items(file_idx, worker_id, tracker)
 	}
+	c.return_deferred_buf(mut c.deferred_check_items)
+	c.deferred_check_items = prev_def_items
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
 	unsafe {
@@ -1571,27 +1619,40 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 		mt.finish_stolen_stmts(mut slot, empty_checker_diags, false)
 		return
 	}
+	prev_file := c.file_idx
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
 	c.top_inst_start = c.local_inst_count
+	c.ts2589_nil_count = 0
 	c.bf = c.env.bound_files[file_idx]
 	c.file_idx = file_idx
+	c.sync_cur_nr_fast()
 	prev_checking := c.checking_file_idx
 	prev_tracker := c.part_tracker
 	prev_def_active := c.deferred_check_active
-	prev_def_start := c.deferred_check_items.len
+	prev_def_items := c.deferred_check_items
+	prev_in_ret_expr := c.in_return_expr
+	prev_def_node := c.active_deferred_node
+	prev_is_part := c.is_part_worker
+	c.deferred_check_items = c.take_deferred_buf()
 	c.checking_file_idx = file_idx
 	c.part_tracker = unsafe { tracker }
+	c.in_return_expr = false
+	c.active_deferred_node = mem.nil_node_id
+	c.is_part_worker = false
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	tail_or_parked := !isnil(tracker) && c.worker_id >= 0 && tracker.is_tail_or_parked()
 	c.deferred_check_active = !isnil(tracker) && c.worker_id >= 0
-		&& !c.suppress_errors && !c.sf.is_declaration_file && tlen >= 2048
+		&& !c.suppress_errors && !c.sf.is_declaration_file
+		&& (tlen >= 1024 || (tlen >= 512 && tail_or_parked))
 	c.rules.reset_for_file()
 	if prev_checking < 0 && c.flow_depth == 0 {
 		c.reset_per_file_caches()
 	}
 	c.file_diagnostics = []diag.Diagnostic{}
 	stmts := slot.stmts
+	mut mt := unsafe { tracker }
 	for {
 		if c.is_cancelled() {
 			break
@@ -1601,9 +1662,12 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 			break
 		}
 		c.check_source_element(stmts[si])
+		if c.deferred_check_items.len >= 4 && mt.has_parked_helpers() {
+			c.drain_deferred_check_items(file_idx, c.worker_id, tracker)
+		}
 	}
-	if c.deferred_check_items.len > prev_def_start {
-		c.drain_deferred_check_items(file_idx, c.worker_id, tracker, prev_def_start)
+	if c.deferred_check_items.len > 0 {
+		c.drain_deferred_check_items(file_idx, c.worker_id, tracker)
 	}
 	if c.local_inst_count > 0 {
 		if c.store.shared {
@@ -1613,16 +1677,21 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 		}
 		c.local_inst_count = 0
 	}
-	mut mt := unsafe { tracker }
 	mt.finish_stolen_stmts(mut slot, c.file_diagnostics, c.rules.needs_recheck)
 	c.err_text_cache.free()
 	unsafe {
 		c.file_diagnostics.free()
 	}
 	c.file_diagnostics = []diag.Diagnostic{}
+	c.return_deferred_buf(mut c.deferred_check_items)
+	c.deferred_check_items = prev_def_items
+	c.is_part_worker = prev_is_part
+	c.active_deferred_node = prev_def_node
+	c.in_return_expr = prev_in_ret_expr
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
 	c.checking_file_idx = prev_checking
+	c.file_idx = prev_file
 }
 
 @[direct_array_access]
@@ -1814,12 +1883,31 @@ fn (mut c Checker) check_source_element(node mem.NodeId) {
 		}
 		.block, .module_block {
 			stmts := c.sf.tree.list_slice(c.sf.tree.statements_of(node))
-			if _unlikely_(stmts.len >= 12 && !isnil(c.part_tracker) && c.worker_id >= 0
+			if _unlikely_(!isnil(c.part_tracker) && c.worker_id >= 0
 				&& !c.is_part_worker && !c.suppress_errors && !c.sf.is_declaration_file
 				&& c.flow_depth == 0 && c.active_collect_fn == mem.nil_node_id
-				&& (c.sf.end(node) - c.sf.pos(node)) >= 49152) {
-				if c.check_block_statements_parallel(node, mem.nil_node_id, stmts) {
-					return
+				&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+				&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
+				&& c.active_call_exprs.count() == 0 && c.active_fn_expr_nodes.len == 0) {
+				tail_mode := unsafe { c.part_tracker }.is_tail_or_parked()
+				min_stmts := if k == .module_block {
+					12
+				} else if tail_mode {
+					4
+				} else {
+					8
+				}
+				min_span := if k == .module_block {
+					49152
+				} else if tail_mode {
+					2048
+				} else {
+					8192
+				}
+				if stmts.len >= min_stmts && (c.sf.end(node) - c.sf.pos(node)) >= min_span {
+					if c.check_block_statements_parallel(node, mem.nil_node_id, stmts) {
+						return
+					}
 				}
 			}
 			for st in stmts {
@@ -2328,12 +2416,19 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 	is_gen := c.sf.tree.get_node_field_row(fn_node, &ast.slot_asterisk_token) != mem.nil_node_id
 	if c.sf.kind(body) == .block {
 		stmts := c.sf.tree.list_slice(c.sf.tree.statements_of(body))
-		if _unlikely_(stmts.len >= 12 && !isnil(c.part_tracker) && c.worker_id >= 0
+		if _unlikely_(!isnil(c.part_tracker) && c.worker_id >= 0
 			&& !c.is_part_worker && !c.suppress_errors && !c.sf.is_declaration_file
 			&& c.flow_depth == 0 && c.active_collect_fn == mem.nil_node_id
-			&& (c.sf.end(body) - c.sf.pos(body)) >= 16384) {
-			if c.check_block_statements_parallel(body, fn_node, stmts) {
-				return
+			&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+			&& c.resolving_type_nodes.count() == 0 && c.in_progress_props.len == 0
+			&& c.active_call_exprs.count() == 0 && c.active_fn_expr_nodes.len == 0) {
+			tail_mode := unsafe { c.part_tracker }.is_tail_or_parked()
+			min_stmts := if tail_mode { 4 } else { 8 }
+			min_span := if tail_mode { 2048 } else { 8192 }
+			if stmts.len >= min_stmts && (c.sf.end(body) - c.sf.pos(body)) >= min_span {
+				if c.check_block_statements_parallel(body, fn_node, stmts) {
+					return
+				}
 			}
 		}
 		for st in stmts {
@@ -2734,60 +2829,67 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	mut uninitialized_props := []mem.NodeId{}
 	mut did_steal_cls := false
 	if !isnil(c.part_tracker) && c.worker_id >= 0 && !c.is_part_worker
-		&& !c.sf.is_declaration_file && members.len >= 6
-		&& (c.sf.end(node) - c.sf.pos(node)) >= 12288 {
+		&& !c.sf.is_declaration_file {
 		mut mt := unsafe { c.part_tracker }
-		if mut cslot := mt.begin_class_members(c.worker_id, c.file_idx, node, base_type,
-			instance_ty, is_abstract, members) {
-			did_steal_cls = true
-			for m in members {
-				if c.sf.kind(m) == .constructor && c.sf.tree.body_of(m) != mem.nil_node_id {
-					ctor_node = m
-					break
-				}
-			}
-			for {
-				if c.is_cancelled() {
-					break
-				}
-				mi := int(stdatomic.add_u64(&cslot.next_member, 1) - 1)
-				if mi >= members.len {
-					break
-				}
-				m := members[mi]
-				c.check_class_member_item(node, m, members, base_type, is_abstract)
-			}
-			extra, helper_recheck := mt.end_class_members(c.worker_id)
-			for d in extra {
-				c.file_diagnostics << d
-			}
-			unsafe {
-				extra.free()
-			}
-			if helper_recheck {
-				c.rules.needs_recheck = true
-			}
-			if c.strict_property_initialization()
-				&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient) {
+		tail_mode := mt.is_tail_or_parked()
+		min_members := if tail_mode { 4 } else { 6 }
+		min_span := if tail_mode { 4096 } else { 12288 }
+		if members.len >= min_members && (c.sf.end(node) - c.sf.pos(node)) >= min_span {
+			if mut cslot := mt.begin_class_members(c.worker_id, c.file_idx, node, base_type,
+				instance_ty, is_abstract, members) {
+				did_steal_cls = true
 				for m in members {
-					if c.sf.kind(m) != .property_declaration {
-						continue
+					if c.sf.kind(m) == .constructor && c.sf.tree.body_of(m) != mem.nil_node_id {
+						ctor_node = m
+						break
 					}
-					m_mods := c.sf.tree.modifier_flags_of(m)
-					if (m_mods & (ast.mf_static | ast.mf_abstract | ast.mf_ambient)) != 0 {
-						continue
+				}
+				for {
+					if c.is_cancelled() {
+						break
 					}
-					pv := c.sf.tree.as_property_decl(m)
-					if pv.initializer == mem.nil_node_id && pv.postfix_token == mem.nil_node_id {
-						mut p_ty := mem.nil_type_id
-						if pv.type_node != mem.nil_node_id {
-							p_ty = c.get_type_from_type_node(pv.type_node)
+					mi := int(stdatomic.add_u64(&cslot.next_member, 1) - 1)
+					if mi >= members.len {
+						break
+					}
+					m := members[mi]
+					c.check_class_member_item(node, m, members, base_type, is_abstract)
+					if c.deferred_check_items.len >= 8 && mt.total_workers >= 6 && mt.has_parked_helpers() {
+						c.drain_deferred_check_items(c.file_idx, c.worker_id, c.part_tracker)
+					}
+				}
+				extra, helper_recheck := mt.end_class_members(c.worker_id)
+				for d in extra {
+					c.file_diagnostics << d
+				}
+				unsafe {
+					extra.free()
+				}
+				if helper_recheck {
+					c.rules.needs_recheck = true
+				}
+				if c.strict_property_initialization()
+					&& !binder.has_syntactic_modifier(c.sf, node, ast.mf_ambient) {
+					for m in members {
+						if c.sf.kind(m) != .property_declaration {
+							continue
 						}
-						q := c.sf.tree.get_node_field_row(m, &ast.slot_question_token)
-						if q == mem.nil_node_id && p_ty != mem.nil_type_id
-							&& !c.type_includes_undefined_or_void(p_ty)
-							&& (c.store.flags(p_ty) & (tf_any | tf_unknown)) == 0 {
-							uninitialized_props << m
+						m_mods := c.sf.tree.modifier_flags_of(m)
+						if (m_mods & (ast.mf_static | ast.mf_abstract | ast.mf_ambient)) != 0 {
+							continue
+						}
+						pv := c.sf.tree.as_property_decl(m)
+						if pv.initializer == mem.nil_node_id && pv.postfix_token == mem.nil_node_id {
+							mut p_ty := mem.nil_type_id
+							if pv.type_node != mem.nil_node_id {
+								p_ty = c.get_type_from_type_node(pv.type_node)
+							}
+							q := c.sf.tree.get_node_field_row(m, &ast.slot_question_token)
+							if q == mem.nil_node_id && p_ty != mem.nil_type_id
+								&& !c.type_includes_undefined_or_void(p_ty)
+								&& (c.store.flags(p_ty) & (tf_any | tf_unknown)) == 0 {
+								uninitialized_props << m
+							}
 						}
 					}
 				}
@@ -3137,6 +3239,89 @@ fn (mut c Checker) check_class_member_item(node mem.NodeId, m mem.NodeId, member
 	}
 }
 
+@[inline]
+fn (mut c Checker) take_deferred_buf() []DeferredCheckItem {
+	if c.deferred_buf_pool_len > 0 {
+		c.deferred_buf_pool_len--
+		buf := c.deferred_buf_pool[c.deferred_buf_pool_len]
+		c.deferred_buf_pool[c.deferred_buf_pool_len] = []DeferredCheckItem{}
+		return buf
+	}
+	return []DeferredCheckItem{}
+}
+
+@[inline]
+fn (mut c Checker) return_deferred_buf(mut buf []DeferredCheckItem) {
+	buf.clear()
+	if c.deferred_buf_pool_len < 8 {
+		c.deferred_buf_pool[c.deferred_buf_pool_len] = buf
+		c.deferred_buf_pool_len++
+	} else {
+		unsafe {
+			buf.free()
+		}
+	}
+}
+
+@[direct_array_access]
+fn (c &Checker) is_independent_stmt_for_split(stmt mem.NodeId) bool {
+	k := c.sf.kind(stmt)
+	if k == .expression_statement || k == .function_declaration || k == .class_declaration
+		|| k == .interface_declaration || k == .type_alias_declaration
+		|| k == .enum_declaration {
+		return true
+	}
+	if k == .variable_statement {
+		decl_list := c.sf.tree.get_node_field_row(stmt, &ast.slot_declaration_list)
+		if decl_list == mem.nil_node_id {
+			return false
+		}
+		if (c.sf.tree.flags(decl_list) & ast.nf_const) == 0 {
+			return false
+		}
+		decls := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(decl_list, &ast.slot_declarations))
+		if decls.len == 0 {
+			return false
+		}
+		for d in decls {
+			if c.sf.tree.type_of(d) == mem.nil_node_id
+				|| binder.is_binding_pattern(c.sf, c.sf.tree.name_of(d)) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@[direct_array_access]
+fn (c &Checker) find_parallel_split_start(stmts []mem.NodeId, max_scan int, block_mode bool) int {
+	if block_mode {
+		for s in stmts {
+			if c.sf.kind(s) == .variable_statement {
+				decl_list := c.sf.tree.get_node_field_row(s, &ast.slot_declaration_list)
+				if decl_list != mem.nil_node_id && (c.sf.tree.flags(decl_list) & ast.nf_const) == 0 {
+					return stmts.len
+				}
+			}
+		}
+	}
+	if stmts.len <= max_scan {
+		mut last_dep := -1
+		for i, s in stmts {
+			if !c.is_independent_stmt_for_split(s) {
+				last_dep = i
+			}
+		}
+		return last_dep + 1
+	}
+	mut prefix := 0
+	for prefix < stmts.len && !c.is_independent_stmt_for_split(stmts[prefix]) {
+		prefix++
+	}
+	return prefix
+}
+
 @[direct_array_access]
 pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, tracker &FilePartTracker) {
 	if cjob.file_idx < 0 || cjob.file_idx >= c.env.files.len || isnil(cjob.slot) {
@@ -3148,21 +3333,39 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 	prev_checking := c.checking_file_idx
 	prev_tracker := c.part_tracker
 	prev_def_active := c.deferred_check_active
-	prev_def_start := c.deferred_check_items.len
+	prev_def_items := c.deferred_check_items
+	prev_resets := c.inst_budget_resets
+	prev_inst_cnt := c.current_inst_count
+	prev_top_inst := c.top_inst_start
+	prev_ts2589 := c.ts2589_nil_count
+	prev_in_ret := c.in_return_expr
+	prev_def_node := c.active_deferred_node
+	prev_is_part := c.is_part_worker
+	c.deferred_check_items = c.take_deferred_buf()
 	c.file_idx = cjob.file_idx
 	c.checking_file_idx = cjob.file_idx
 	c.sf = c.env.files[cjob.file_idx]
 	c.bf = c.env.bound_files[cjob.file_idx]
+	c.sync_cur_nr_fast()
 	c.part_tracker = unsafe { tracker }
+	c.inst_budget_resets = 0
+	c.current_inst_count = 0
+	c.top_inst_start = c.local_inst_count
+	c.ts2589_nil_count = 0
+	c.in_return_expr = false
+	c.active_deferred_node = mem.nil_node_id
+	c.is_part_worker = false
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	tail_or_parked := !isnil(tracker) && c.worker_id >= 0 && tracker.is_tail_or_parked()
 	c.deferred_check_active = !isnil(tracker) && c.worker_id >= 0 && !c.suppress_errors
-		&& !c.sf.is_declaration_file && tlen >= 2048
+		&& !c.sf.is_declaration_file && (tlen >= 2048 || (tlen >= 512 && tail_or_parked))
 	if c.flow_depth == 0 && (prev_file != cjob.file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
 	}
 	prev_diags := c.file_diagnostics
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
+	mut mt := unsafe { tracker }
 	for {
 		if c.is_cancelled() {
 			break
@@ -3173,23 +3376,35 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 		}
 		m := cjob.members[mi]
 		c.check_class_member_item(cjob.class_node, m, cjob.members, cjob.base_type, cjob.is_abstract)
+		if c.deferred_check_items.len >= 4 && mt.has_parked_helpers() {
+			c.drain_deferred_check_items(cjob.file_idx, c.worker_id, tracker)
+		}
 	}
-	if c.deferred_check_items.len > prev_def_start {
-		c.drain_deferred_check_items(cjob.file_idx, c.worker_id, tracker, prev_def_start)
+	if c.deferred_check_items.len > 0 {
+		c.drain_deferred_check_items(cjob.file_idx, c.worker_id, tracker)
 	}
-	mut mt := unsafe { tracker }
 	mt.finish_stolen_class_members(mut cjob.slot, c.file_diagnostics, c.rules.needs_recheck)
 	unsafe {
 		c.file_diagnostics.free()
 	}
 	c.file_diagnostics = prev_diags
 	c.err_text_cache.free()
+	c.return_deferred_buf(mut c.deferred_check_items)
+	c.deferred_check_items = prev_def_items
+	c.is_part_worker = prev_is_part
+	c.active_deferred_node = prev_def_node
+	c.in_return_expr = prev_in_ret
+	c.ts2589_nil_count = prev_ts2589
+	c.top_inst_start = prev_top_inst
+	c.current_inst_count = prev_inst_cnt
+	c.inst_budget_resets = prev_resets
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
 	c.sf = prev_sf
 	c.bf = prev_bf
 	c.file_idx = prev_file
 	c.checking_file_idx = prev_checking
+	c.sync_cur_nr_fast()
 }
 
 @[inline]
@@ -3239,18 +3454,13 @@ fn (mut c Checker) run_deferred_check_item(item DeferredCheckItem) {
 }
 
 @[noinline]
-fn (mut c Checker) drain_deferred_check_items(file_idx int, worker_id int, tracker &FilePartTracker, start_len int) {
+fn (mut c Checker) drain_deferred_check_items(file_idx int, worker_id int, tracker &FilePartTracker) {
 	mut mt := unsafe { tracker }
-	for c.deferred_check_items.len > start_len {
-		batch_len := c.deferred_check_items.len - start_len
-		mut items := []DeferredCheckItem{cap: batch_len}
-		for i in start_len .. c.deferred_check_items.len {
-			items << c.deferred_check_items[i]
-		}
-		unsafe {
-			c.deferred_check_items.len = start_len
-		}
-		if !isnil(tracker) && worker_id >= 0 && items.len >= 2 {
+	for c.deferred_check_items.len > 0 {
+		mut items := unsafe { c.deferred_check_items }
+		c.deferred_check_items = c.take_deferred_buf()
+		if !isnil(tracker) && worker_id >= 0 && items.len >= 2
+			&& (mt.total_workers >= 6 || mt.has_parked_helpers()) {
 			if mut dslot := mt.begin_deferred_nodes(worker_id, file_idx, items) {
 				for {
 					if c.is_cancelled() {
@@ -3288,9 +3498,7 @@ fn (mut c Checker) drain_deferred_check_items(file_idx int, worker_id int, track
 				c.run_deferred_check_item(it)
 			}
 		}
-		unsafe {
-			items.free()
-		}
+		c.return_deferred_buf(mut items)
 	}
 }
 
@@ -3305,17 +3513,31 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 	prev_checking := c.checking_file_idx
 	prev_tracker := c.part_tracker
 	prev_def_active := c.deferred_check_active
-	prev_def_start := c.deferred_check_items.len
+	prev_def_items := c.deferred_check_items
 	prev_is_part := c.is_part_worker
+	prev_resets := c.inst_budget_resets
+	prev_inst_cnt := c.current_inst_count
+	prev_top_inst := c.top_inst_start
+	prev_ts2589 := c.ts2589_nil_count
+	prev_in_ret := c.in_return_expr
+	prev_def_node := c.active_deferred_node
+	c.deferred_check_items = c.take_deferred_buf()
 	c.file_idx = djob.file_idx
 	c.checking_file_idx = djob.file_idx
 	c.sf = c.env.files[djob.file_idx]
 	c.bf = c.env.bound_files[djob.file_idx]
 	c.sync_cur_nr_fast()
 	c.part_tracker = unsafe { tracker }
+	c.inst_budget_resets = 0
+	c.current_inst_count = 0
+	c.top_inst_start = c.local_inst_count
+	c.ts2589_nil_count = 0
+	c.in_return_expr = false
+	c.active_deferred_node = mem.nil_node_id
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	tail_or_parked := !isnil(tracker) && c.worker_id >= 0 && tracker.is_tail_or_parked()
 	c.deferred_check_active = !isnil(tracker) && c.worker_id >= 0 && !c.suppress_errors
-		&& !c.sf.is_declaration_file && tlen >= 2048
+		&& !c.sf.is_declaration_file && (tlen >= 2048 || (tlen >= 512 && tail_or_parked))
 	c.is_part_worker = false
 	if c.flow_depth == 0 && (prev_file != djob.file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
@@ -3333,8 +3555,8 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 		}
 		c.run_deferred_check_item(djob.items[di])
 	}
-	if c.deferred_check_items.len > prev_def_start {
-		c.drain_deferred_check_items(djob.file_idx, c.worker_id, tracker, prev_def_start)
+	if c.deferred_check_items.len > 0 {
+		c.drain_deferred_check_items(djob.file_idx, c.worker_id, tracker)
 	}
 	mut mt := unsafe { tracker }
 	mt.finish_stolen_deferred_nodes(mut djob.slot, c.file_diagnostics, c.rules.needs_recheck)
@@ -3343,6 +3565,14 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 	}
 	c.file_diagnostics = prev_diags
 	c.err_text_cache.free()
+	c.return_deferred_buf(mut c.deferred_check_items)
+	c.deferred_check_items = prev_def_items
+	c.active_deferred_node = prev_def_node
+	c.in_return_expr = prev_in_ret
+	c.ts2589_nil_count = prev_ts2589
+	c.top_inst_start = prev_top_inst
+	c.current_inst_count = prev_inst_cnt
+	c.inst_budget_resets = prev_resets
 	c.is_part_worker = prev_is_part
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
@@ -3358,6 +3588,21 @@ fn (mut c Checker) check_block_statements_parallel(block_node mem.NodeId, fn_hin
 	if c.active_collect_fn != mem.nil_node_id {
 		return false
 	}
+	split_start := c.find_parallel_split_start(stmts, 64, true)
+	if stmts.len - split_start < 2 {
+		return false
+	}
+	rem_stmts := stmts[split_start..]
+	rem_span := c.sf.end(rem_stmts[rem_stmts.len - 1]) - c.sf.pos(rem_stmts[0])
+	if rem_span < 1024 {
+		return false
+	}
+	for si in 0 .. split_start {
+		if c.is_cancelled() {
+			return true
+		}
+		c.check_source_element(stmts[si])
+	}
 	ctx_fn := if fn_hint != mem.nil_node_id {
 		fn_hint
 	} else {
@@ -3369,16 +3614,19 @@ fn (mut c Checker) check_block_statements_parallel(block_node mem.NodeId, fn_hin
 		mem.nil_type_id
 	}
 	mut mt := unsafe { c.part_tracker }
-	if mut bslot := mt.begin_block_stmts(c.worker_id, c.file_idx, ctx_fn, ctx_ty, stmts) {
+	if mut bslot := mt.begin_block_stmts(c.worker_id, c.file_idx, ctx_fn, ctx_ty, rem_stmts) {
 		for {
 			if c.is_cancelled() {
 				break
 			}
 			si := int(stdatomic.add_u64(&bslot.next_stmt, 1) - 1)
-			if si >= stmts.len {
+			if si >= rem_stmts.len {
 				break
 			}
-			c.check_source_element(stmts[si])
+			c.check_source_element(rem_stmts[si])
+			if c.deferred_check_items.len >= 8 && mt.total_workers >= 6 && mt.has_parked_helpers() {
+				c.drain_deferred_check_items(c.file_idx, c.worker_id, c.part_tracker)
+			}
 		}
 		extra, helper_recheck := mt.end_block_stmts(c.worker_id)
 		for d in extra {
@@ -3392,7 +3640,13 @@ fn (mut c Checker) check_block_statements_parallel(block_node mem.NodeId, fn_hin
 		}
 		return true
 	}
-	return false
+	for st in rem_stmts {
+		if c.is_cancelled() {
+			break
+		}
+		c.check_source_element(st)
+	}
+	return true
 }
 
 @[direct_array_access; noinline]
@@ -3411,16 +3665,31 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 	prev_checking := c.checking_file_idx
 	prev_tracker := c.part_tracker
 	prev_def_active := c.deferred_check_active
-	prev_def_start := c.deferred_check_items.len
+	prev_def_items := c.deferred_check_items
 	prev_in_ret_expr := c.in_return_expr
+	prev_resets := c.inst_budget_resets
+	prev_inst_cnt := c.current_inst_count
+	prev_top_inst := c.top_inst_start
+	prev_ts2589 := c.ts2589_nil_count
+	prev_def_node := c.active_deferred_node
+	prev_is_part := c.is_part_worker
+	c.deferred_check_items = c.take_deferred_buf()
 	c.file_idx = bjob.file_idx
 	c.checking_file_idx = bjob.file_idx
 	c.sf = c.env.files[bjob.file_idx]
 	c.bf = c.env.bound_files[bjob.file_idx]
+	c.sync_cur_nr_fast()
 	c.part_tracker = unsafe { tracker }
+	c.inst_budget_resets = 0
+	c.current_inst_count = 0
+	c.top_inst_start = c.local_inst_count
+	c.ts2589_nil_count = 0
+	c.active_deferred_node = mem.nil_node_id
+	c.is_part_worker = false
 	tlen := if c.sf.text.len > 0 { c.sf.text.len } else { int(c.sf.text_len_cached) }
+	tail_or_parked := !isnil(tracker) && c.worker_id >= 0 && tracker.is_tail_or_parked()
 	c.deferred_check_active = !isnil(tracker) && c.worker_id >= 0 && !c.suppress_errors
-		&& !c.sf.is_declaration_file && tlen >= 2048
+		&& !c.sf.is_declaration_file && (tlen >= 2048 || (tlen >= 512 && tail_or_parked))
 	c.in_return_expr = false
 	if c.flow_depth == 0 && (prev_file != bjob.file_idx || c.flow_ref_cache.count() > 8192) {
 		c.reset_per_file_caches()
@@ -3439,6 +3708,7 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 	prev_diags := c.file_diagnostics
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
+	mut mt := unsafe { tracker }
 	for {
 		if c.is_cancelled() {
 			break
@@ -3448,9 +3718,12 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 			break
 		}
 		c.check_source_element(bjob.stmts[si])
+		if c.deferred_check_items.len >= 8 && mt.total_workers >= 6 && mt.has_parked_helpers() {
+			c.drain_deferred_check_items(bjob.file_idx, c.worker_id, tracker)
+		}
 	}
-	if c.deferred_check_items.len > prev_def_start {
-		c.drain_deferred_check_items(bjob.file_idx, c.worker_id, tracker, prev_def_start)
+	if c.deferred_check_items.len > 0 {
+		c.drain_deferred_check_items(bjob.file_idx, c.worker_id, tracker)
 	}
 	c.deferred_check_active = prev_def_active
 	if c.local_inst_count > 0 {
@@ -3461,7 +3734,6 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 		}
 		c.local_inst_count = 0
 	}
-	mut mt := unsafe { tracker }
 	mt.finish_stolen_block_stmts(mut bjob.slot, c.file_diagnostics, c.rules.needs_recheck)
 	unsafe {
 		c.file_diagnostics.free()
@@ -3475,12 +3747,21 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 	}
 	c.file_diagnostics = prev_diags
 	c.err_text_cache.free()
+	c.return_deferred_buf(mut c.deferred_check_items)
+	c.deferred_check_items = prev_def_items
+	c.is_part_worker = prev_is_part
+	c.active_deferred_node = prev_def_node
+	c.ts2589_nil_count = prev_ts2589
+	c.top_inst_start = prev_top_inst
+	c.current_inst_count = prev_inst_cnt
+	c.inst_budget_resets = prev_resets
 	c.in_return_expr = prev_in_ret_expr
 	c.part_tracker = prev_tracker
 	c.sf = prev_sf
 	c.bf = prev_bf
 	c.file_idx = prev_file
 	c.checking_file_idx = prev_checking
+	c.sync_cur_nr_fast()
 }
 
 fn (c &Checker) is_property_initialized_in_constructor(ctor_node mem.NodeId, prop_name string) bool {
