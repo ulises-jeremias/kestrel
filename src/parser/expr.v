@@ -496,12 +496,20 @@ fn (mut p Parser) record_cjs_require_call(expr mem.NodeId, args mem.NodeListId) 
 fn (mut p Parser) parse_call_arguments_rest(pos i32, expr mem.NodeId, qdot mem.NodeId, targs mem.NodeListId, is_opt bool) mem.NodeId {
 	open_pos := p.token_pos()
 	p.next_token()
-	saved_dec := p.set_context_flag(false, ast.nf_decorator_context)
-	args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
-	p.context_flags = saved_dec
-	p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
-	if _unlikely_(!is_opt && qdot == mem.nil_node_id && targs == mem.nil_node_list_id && p.is_js()) {
-		p.record_cjs_require_call(expr, args)
+	mut args := mem.nil_node_list_id
+	if p.token == .close_paren_token {
+		arg_pos := p.node_pos()
+		args = p.factory.new_empty_node_list(arg_pos, arg_pos)
+		p.next_token()
+	} else {
+		saved_dec := p.set_context_flag(false, ast.nf_decorator_context)
+		args = p.parse_argument_list()
+		p.context_flags = saved_dec
+		p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+		if _unlikely_(!is_opt && qdot == mem.nil_node_id && targs == mem.nil_node_list_id
+			&& p.is_js()) {
+			p.record_cjs_require_call(expr, args)
+		}
 	}
 	flags := if is_opt { ast.nf_optional_chain } else { ast.nf_none }
 	return p.check_js_syntax(p.finish_node(p.factory.new_call_expression(expr, qdot, targs, args,
@@ -660,8 +668,14 @@ fn (mut p Parser) parse_new_expression_or_meta_property() mem.NodeId {
 	if p.token == .open_paren_token {
 		open_pos := p.token_pos()
 		p.next_token()
-		args = p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
-		p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+		if p.token == .close_paren_token {
+			arg_pos := p.node_pos()
+			args = p.factory.new_empty_node_list(arg_pos, arg_pos)
+			p.next_token()
+		} else {
+			args = p.parse_argument_list()
+			p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+		}
 	}
 	return p.check_js_syntax(p.finish_node(p.factory.new_new_expression(expr, targs, args, pos,
 		pos, ast.nf_none), pos))
@@ -720,8 +734,15 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 					mem.nil_node_id, prop_name, pos, pos, ast.nf_none), pos)
 				open_pos := p.token_pos()
 				p.next_token()
-				args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
-				p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+				args := if p.token == .close_paren_token {
+					arg_pos := p.node_pos()
+					p.next_token()
+					p.factory.new_empty_node_list(arg_pos, arg_pos)
+				} else {
+					res := p.parse_argument_list()
+					p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+					res
+				}
 				p.source_flags |= ast.nf_possibly_contains_dynamic_import
 				if p.tree.list_len(args) > 0 {
 					arg0 := p.tree.list_at(args, 0)
@@ -747,8 +768,15 @@ fn (mut p Parser) parse_import_expression_or_meta_property() mem.NodeId {
 	if p.token == .open_paren_token {
 		open_pos := p.token_pos()
 		p.next_token()
-		args := p.parse_delimited_list(.argument_expressions, parse_argument_cb, false)
-		p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+		args := if p.token == .close_paren_token {
+			arg_pos := p.node_pos()
+			p.next_token()
+			p.factory.new_empty_node_list(arg_pos, arg_pos)
+		} else {
+			res := p.parse_argument_list()
+			p.parse_expected_matching(.close_paren_token, .open_paren_token, open_pos)
+			res
+		}
 		if p.tree.list_len(args) > 0 {
 			arg0 := p.tree.list_at(args, 0)
 			if arg0 != mem.nil_node_id && (p.tree.kind(arg0) == .string_literal
@@ -770,17 +798,78 @@ fn (p &Parser) source_keyword_check() ast.SyntaxKind {
 	return .unknown
 }
 
-fn parse_argument_cb(mut p Parser) mem.NodeId {
-	if p.token == .dot_dot_dot_token {
-		pos := p.node_pos()
-		p.next_token()
-		expr := p.parse_assignment_expression_or_higher()
-		id := p.factory.alloc(.spread_element, ast.nb_none, ast.nf_none, pos, pos)
-		p.tree.set_field_row(id, &ast.slot_expression, u32(expr))
-		p.factory.set_parent_if_needed(expr, id)
-		return p.finish_node(id, pos)
+@[noinline]
+fn (mut p Parser) parse_argument_list() mem.NodeListId {
+	pos := p.node_pos()
+	saved := p.parsing_contexts
+	p.set_parsing_context(.argument_expressions, true)
+	mut small := [8]mem.NodeId{}
+	mut count := 0
+	scratch_base := p.list_scratch.len
+	for {
+		if p.cancelled || p.token == .close_paren_token || p.token == .end_of_file {
+			break
+		}
+		if _likely_(p.token == .identifier || p.token == .dot_dot_dot_token
+			|| p.is_start_of_expression()) {
+			before := p.sc.token_start()
+			elem := if _unlikely_(p.token == .dot_dot_dot_token) {
+				epos := p.node_pos()
+				p.next_token()
+				ex := p.parse_assignment_expression_or_higher()
+				id := p.factory.alloc(.spread_element, ast.nb_none, ast.nf_none, epos, epos)
+				p.tree.set_field_row(id, &ast.slot_expression, u32(ex))
+				p.factory.set_parent_if_needed(ex, id)
+				p.finish_node(id, epos)
+			} else {
+				p.parse_assignment_expression_or_higher()
+			}
+			if elem != mem.nil_node_id {
+				if count < 8 {
+					small[count] = elem
+				} else {
+					if count == 8 {
+						for k in 0 .. 8 {
+							p.push_scratch(small[k])
+						}
+					}
+					p.push_scratch(elem)
+				}
+				count++
+			}
+			if p.token == .comma_token {
+				p.next_token()
+				continue
+			}
+			if p.token == .close_paren_token || p.token == .end_of_file {
+				break
+			}
+			p.parse_error_at_current_token(1005, ',')
+			if p.sc.token_start() == before {
+				p.next_token()
+			}
+			continue
+		}
+		if p.abort_parsing_list_or_move_to_next_token(.argument_expressions) {
+			break
+		}
 	}
-	return p.parse_assignment_expression_or_higher()
+	p.parsing_contexts = saved
+	end := i32(p.sc.token_full_start())
+	eff_end := if end < pos { pos } else { end }
+	if count == 0 {
+		return p.factory.new_empty_node_list(pos, eff_end)
+	}
+	if count == 1 {
+		return p.factory.new_node_list_1(small[0], pos, eff_end)
+	}
+	if count <= 8 {
+		return p.factory.new_node_list_ptr(unsafe { &mem.NodeId(small) }, count, pos,
+			eff_end)
+	}
+	res := p.factory.new_node_list_ptr(&p.list_scratch[scratch_base], count, pos, eff_end)
+	p.trim_scratch(scratch_base)
+	return res
 }
 
 @[noinline]

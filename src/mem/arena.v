@@ -1398,7 +1398,17 @@ pub fn (a &ScratchArena) mark() ScratchMark {
 
 @[inline]
 pub fn (mut a ScratchArena) rewind(m ScratchMark) {
-	if isnil(a.head) {
+	if _unlikely_(isnil(a.head)) {
+		return
+	}
+	if _likely_(!isnil(m.chunk) && m.chunk == a.cur) {
+		if _likely_(m.total_used <= a.total_used && m.chunk_used <= m.chunk.cap) {
+			unsafe {
+				mut mc := &ScratchChunk(m.chunk)
+				mc.used = m.chunk_used
+			}
+			a.total_used = m.total_used
+		}
 		return
 	}
 	if isnil(m.chunk) {

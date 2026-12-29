@@ -724,8 +724,12 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 	mask := tbl.mask
 	preseeded_count := s.preseeded_count
 	mut idx := (hash ^ (hash >> 16)) & mask
-	b0 := if len > 0 { unsafe { ptr[0] } } else { u8(0) }
-	is_short := len <= 16
+	is_short := len <= 3
+	tiny_sig := if is_short && len > 0 {
+		unsafe { (u32(ptr[0]) << 16) | (u32(ptr[len >> 1]) << 8) | u32(ptr[len - 1]) }
+	} else {
+		u32(0)
+	}
 	for {
 		slot := atomic_load_acq_u64(unsafe { &slots[idx] })
 		if slot == 0 {
@@ -733,15 +737,6 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 		}
 		if _likely_(u32(slot >> 32) == hash) {
 			aid := AtomId(u32(slot))
-			next_slot := atomic_load_rlx_u64(unsafe { &slots[(idx + 1) & mask] })
-			if _unlikely_(next_slot != 0 && u32(next_slot >> 32) == hash) {
-				next_aid := AtomId(u32(next_slot))
-				if next_aid > preseeded_count {
-					nlocal := next_aid >> atom_shard_bits
-					nseg, noff := meta_seg_coords(nlocal)
-					C.kestrel_prefetch_read(unsafe { &s.meta_segs[nseg][noff] })
-				}
-			}
 			mut cand_ptr := unsafe { &u8(nil) }
 			mut cand_len := 0
 			if _unlikely_(aid <= preseeded_count) {
@@ -754,15 +749,16 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 				meta := unsafe { &s.meta_segs[seg][off] }
 				cand_ptr = meta.ptr
 				cand_len = int(meta.len)
-				C.kestrel_prefetch_read(cand_ptr)
 			}
 			if _likely_(cand_len == len) {
 				if is_short {
 					if _unlikely_(len <= 0) {
 						return aid
 					}
-					if unsafe { cand_ptr[0] } == b0 && (len < 2 || unsafe { cand_ptr[1] == ptr[1] })
-						&& (len < 3 || unsafe { cand_ptr[2] == ptr[2] }) {
+					cand_sig := unsafe {
+						(u32(cand_ptr[0]) << 16) | (u32(cand_ptr[len >> 1]) << 8) | u32(cand_ptr[len - 1])
+					}
+					if cand_sig == tiny_sig {
 						return aid
 					}
 				} else {
@@ -787,6 +783,7 @@ fn (s &AtomShard) find_atom_lockfree_short_words(tbl &AtomSlotTable, len int, ha
 	preseeded_count := s.preseeded_count
 	mut idx := (hash ^ (hash >> 16)) & mask
 	is_ge8 := len >= 8
+	is_ge4 := len >= 4
 	for {
 		slot := atomic_load_acq_u64(unsafe { &slots[idx] })
 		if slot == 0 {
@@ -817,7 +814,7 @@ fn (s &AtomShard) find_atom_lockfree_short_words(tbl &AtomSlotTable, len int, ha
 						C.memcpy(&a1, cand_ptr + len - 8, 8)
 					}
 					eq = ((a0 ^ b0) | (a1 ^ b1)) == 0
-				} else {
+				} else if is_ge4 {
 					mut a0 := u32(0)
 					mut a1 := u32(0)
 					unsafe {
@@ -825,6 +822,10 @@ fn (s &AtomShard) find_atom_lockfree_short_words(tbl &AtomSlotTable, len int, ha
 						C.memcpy(&a1, cand_ptr + len - 4, 4)
 					}
 					eq = ((u64(a0) ^ b0) | (u64(a1) ^ b1)) == 0
+				} else {
+					eq = unsafe {
+						((u64(cand_ptr[0]) << 16) | (u64(cand_ptr[len >> 1]) << 8) | u64(cand_ptr[len - 1])) == b0
+					}
 				}
 				if eq {
 					return aid
@@ -1258,7 +1259,7 @@ pub fn (mut t AtomTable) intern_short_words_with_hash(ptr &u8, len int, hash u32
 	tbl_u64 := atomic_load_acq_u64(&sh.cur_slot_table)
 	if _likely_(tbl_u64 != 0) {
 		tbl := unsafe { &AtomSlotTable(voidptr(tbl_u64)) }
-		existing := if _likely_(u32(len - 4) <= u32(12)) {
+		existing := if _likely_(len <= 16) {
 			sh.find_atom_lockfree_short_words(tbl, len, hash, b0, b1)
 		} else {
 			sh.find_atom_lockfree_other(tbl, ptr, len, hash)

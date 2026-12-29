@@ -873,6 +873,14 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 			return s.scan_ascii_identifier()
 		}
 		s.state.token_atom = mem.empty_atom_id
+		if f == first_quote {
+			s.scan_string(false)
+			s.state.token = .string_literal
+			return .string_literal
+		}
+		if f == first_digit {
+			return s.scan_number()
+		}
 		if f == first_dot {
 			if s.state.pos + 1 < s.end {
 				n1 := s.buf[s.state.pos + 1]
@@ -897,16 +905,19 @@ pub fn (mut s Scanner) scan() ast.SyntaxKind {
 
 @[direct_array_access; noinline]
 fn (mut s Scanner) scan_other() ast.SyntaxKind {
+	mut first_iter := true
 	for {
-		s.state.token_start = s.state.pos
-		if s.state.pos >= s.end {
-			s.state.token = .end_of_file
-			return .end_of_file
+		if !first_iter {
+			s.state.token_start = s.state.pos
+			if s.state.pos >= s.end {
+				s.state.token = .end_of_file
+				return .end_of_file
+			}
 		}
 
 		b := s.buf[s.state.pos]
 		// FIRST[256] dispatch for loop iterations after comment/trivia continue
-		if b < 0x80 {
+		if !first_iter && b < 0x80 {
 			f := first_table[b]
 			if f >= 18 {
 				s.state.pos++
@@ -934,6 +945,7 @@ fn (mut s Scanner) scan_other() ast.SyntaxKind {
 				return .dot_token
 			}
 		}
+		first_iter = false
 
 		match b {
 			`\n`, `\r` {
@@ -1377,8 +1389,7 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		l0_idx := int(h64 >> (64 - mem.name_cache_l0_bits))
 		if _likely_(has_l0) {
 			s0 := unsafe { &s.name_cache.l0[l0_idx] }
-			if _likely_(s0.len == u8(len) && ((s0.lo ^ lo) | (s0.hi ^ hi)) == 0
-				&& s0.atom != mem.empty_atom_id) {
+			if _likely_(s0.len == u8(len) && ((s0.lo ^ lo) | (s0.hi ^ hi)) == 0) {
 				kind := unsafe { ast.SyntaxKind(s0.kind) }
 				s.state.token = kind
 				s.state.token_atom = s0.atom
@@ -1387,8 +1398,7 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		}
 		idx := int(h64 >> (64 - mem.name_cache_short_bits))
 		slot := unsafe { &s.name_cache.short[idx] }
-		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
-			&& slot.atom != mem.empty_atom_id) {
+		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0) {
 			kind := unsafe { ast.SyntaxKind(slot.kind) }
 			s.state.token = kind
 			s.state.token_atom = slot.atom
@@ -1404,8 +1414,7 @@ fn (mut s Scanner) scan_ascii_identifier() ast.SyntaxKind {
 		}
 		// 2-way associative probe in same/adjacent slot to eliminate collision misses
 		alt := unsafe { &s.name_cache.short[idx ^ 1] }
-		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
-			&& alt.atom != mem.empty_atom_id {
+		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0 {
 			return s.hit_ascii_identifier_alt(idx, l0_idx, has_l0)
 		}
 		return s.finish_ascii_identifier_short_miss(start, len, lo, hi, idx)
@@ -1588,16 +1597,14 @@ fn (mut s Scanner) finish_ascii_identifier_any(start int, len int) ast.SyntaxKin
 			int(((lo ^ (hi * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_short_bits))
 		}
 		slot := unsafe { &s.name_cache.short[idx] }
-		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0
-			&& slot.atom != mem.empty_atom_id) {
+		if _likely_(slot.len == u8(len) && ((slot.lo ^ lo) | (slot.hi ^ hi)) == 0) {
 			kind := unsafe { ast.SyntaxKind(slot.kind) }
 			s.state.token = kind
 			s.state.token_atom = slot.atom
 			return kind
 		}
 		alt := unsafe { &s.name_cache.short[idx ^ 1] }
-		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0
-			&& alt.atom != mem.empty_atom_id {
+		if alt.len == u8(len) && ((alt.lo ^ lo) | (alt.hi ^ hi)) == 0 {
 			kind := unsafe { ast.SyntaxKind(alt.kind) }
 			s.state.token = kind
 			s.state.token_atom = alt.atom
@@ -1623,16 +1630,14 @@ fn (mut s Scanner) finish_ascii_identifier_long(start int, len int) ast.SyntaxKi
 		idx := int(((mixed0 ^ (mixed1 * u64(0xc2b2_ae3d_27d4_eb4f))) * u64(0x9e37_79b9_7f4a_7c15)) >> (64 - mem.name_cache_long_bits))
 		slot := unsafe { &s.name_cache.long[idx] }
 		if _likely_(slot.len == u16(len)
-			&& ((slot.w0 ^ w0) | (slot.w1 ^ w1) | (slot.w2 ^ w2) | (slot.w3 ^ w3)) == 0
-			&& slot.atom != mem.empty_atom_id) {
+			&& ((slot.w0 ^ w0) | (slot.w1 ^ w1) | (slot.w2 ^ w2) | (slot.w3 ^ w3)) == 0) {
 			s.state.token = .identifier
 			s.state.token_atom = slot.atom
 			return .identifier
 		}
 		alt := unsafe { &s.name_cache.long[idx ^ 1] }
 		if alt.len == u16(len)
-			&& ((alt.w0 ^ w0) | (alt.w1 ^ w1) | (alt.w2 ^ w2) | (alt.w3 ^ w3)) == 0
-			&& alt.atom != mem.empty_atom_id {
+			&& ((alt.w0 ^ w0) | (alt.w1 ^ w1) | (alt.w2 ^ w2) | (alt.w3 ^ w3)) == 0 {
 			s.state.token = .identifier
 			s.state.token_atom = alt.atom
 			tmp := *slot
