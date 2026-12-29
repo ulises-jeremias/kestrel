@@ -18,6 +18,7 @@ mut:
 	visited_idx     int
 	depth           int
 	target          mem.NodeId
+	target_file     mem.FileId
 	target_sym      GlobalSymbolId
 	decl_container  mem.NodeId
 	entry_flow      mem.FlowId
@@ -293,13 +294,20 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			return declared_type
 		}
 	}
-	if c.flow_depth > 0 && c.active_flow_refs.contains(rkey) {
-		return declared_type
+	if c.flow_depth > 0 {
+		cur_fid := c.sf.file_id
+		for di in 0 .. c.flow_depth {
+			prev := unsafe { &c.flow_state_pool[di] }
+			if prev.target == reference && prev.target_file == cur_fid {
+				return declared_type
+			}
+		}
 	}
 	mut state := unsafe { &c.flow_state_pool[c.flow_depth] }
 	state.visited_idx = c.flow_depth
 	state.depth = 0
 	state.target = reference
+	state.target_file = c.sf.file_id
 	state.target_sym = nil_global_symbol_id
 	state.decl_container = mem.nil_node_id
 	state.entry_flow = flow
@@ -436,11 +444,9 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	if c.flow_visited_pool[state.visited_idx].count() > 0 {
 		c.flow_visited_pool[state.visited_idx].clear()
 	}
-	c.active_flow_refs.set(rkey, 1)
 	c.flow_depth++
 	res := c.get_type_at_flow_node(eff_flow, mut state)
 	c.flow_depth--
-	c.active_flow_refs.delete(rkey)
 	if _unlikely_(state.flow_arena.used_bytes() > 0) {
 		if keep_flow_arena_warm {
 			state.flow_arena.reset()
@@ -1856,10 +1862,6 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	bbit := state.bloom_bit
 	ro_ptr := unsafe { &u8(c.flow_reach_opaque.data) }
 	rb_ptr := unsafe { &u64(c.flow_reach_bloom.data) }
-	if can_node_bloom && can_bloom_skip && int(flow_id) < rlen
-		&& unsafe { ro_ptr[flow_id] } == 0 && (unsafe { rb_ptr[flow_id] } & bbit) == 0 {
-		return state.initial_type
-	}
 	mut hops := 0
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
@@ -1870,19 +1872,24 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	sj_len := c.flow_start_jump.len
 	for flow_id != mem.nil_flow_id && int(flow_id) < flow_len && hops < 256 {
 		hops++
-		if can_node_bloom && int(flow_id) < rlen && unsafe { ro_ptr[flow_id] } == 0
-			&& (unsafe { rb_ptr[flow_id] } & bbit) == 0 {
-			if can_bloom_skip {
-				return state.initial_type
+		if can_node_bloom && int(flow_id) < rlen {
+			ro_v := unsafe { ro_ptr[flow_id] }
+			if ro_v == 2 {
+				return c.store.never_type
 			}
-			if int(flow_id) < sj_len {
-				sj := unsafe { sj_ptr[flow_id] }
-				if sj == u32(flow_id) {
-					break
+			if ro_v == 0 && (unsafe { rb_ptr[flow_id] } & bbit) == 0 {
+				if can_bloom_skip {
+					return state.initial_type
 				}
-				if sj != 0 {
-					flow_id = mem.FlowId(sj)
-					break
+				if int(flow_id) < sj_len {
+					sj := unsafe { sj_ptr[flow_id] }
+					if sj == u32(flow_id) {
+						break
+					}
+					if sj != 0 {
+						flow_id = mem.FlowId(sj)
+						break
+					}
 				}
 			}
 		}
@@ -2187,7 +2194,11 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	}
 	mut s_parts := [8]mem.TypeId{}
 	mut s_n := 0
-	loop_mark := state.flow_arena.mark()
+	loop_mark := if ant_len > 8 {
+		state.flow_arena.mark()
+	} else {
+		mem.ScratchMark{}
+	}
 	h_ptr := if ant_len > 8 {
 		state.arena_alloc_types(ant_len)
 	} else {
@@ -2235,7 +2246,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 	} else {
 		c.get_union_type(ptr_view(h_ptr, s_n))
 	}
-	if _unlikely_(state.flow_arena.used_bytes() > loop_mark.used_bytes()) {
+	if _unlikely_(ant_len > 8 && state.flow_arena.used_bytes() > loop_mark.used_bytes()) {
 		state.flow_arena.rewind(loop_mark)
 	}
 	if !state.dag_set(flow_id, res) {
@@ -2467,6 +2478,11 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 				first_ty = t
 			} else if t != first_ty {
 				all_same = false
+			} else if all_same {
+				continue
+			}
+			if !all_same && s_n > 0 && t == s_parts[s_n - 1] {
+				continue
 			}
 			s_parts[s_n] = t
 			s_n++
@@ -2605,6 +2621,11 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 				first_ty = t
 			} else if t != first_ty {
 				all_same = false
+			} else if all_same {
+				continue
+			}
+			if !all_same && s_n > 0 && t == s_parts[s_n - 1] {
+				continue
 			}
 			s_parts[s_n] = t
 			s_n++
