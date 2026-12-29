@@ -1113,14 +1113,15 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 	mut new_len := 0
 	if old_ctrl != unsafe { nil } {
 		splat_zero := simd.I8x16{}
-		if new_cap >= 4096 {
-			mut base := 0
-			for base + 16 <= old_cap {
-				if base + 32 <= old_cap {
-					C.kestrel_prefetch_read(unsafe { old_keys + base + 16 })
-				}
-				old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
-				mut live := old_grp.to_i8x16().lt(splat_zero).bitmask() ^ u16(0xffff)
+		do_pf := new_cap >= 4096
+		mut base := 0
+		for base + 16 <= old_cap {
+			if do_pf && base + 32 <= old_cap {
+				C.kestrel_prefetch_read(unsafe { old_keys + base + 16 })
+			}
+			old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
+			mut live := old_grp.to_i8x16().lt(splat_zero).bitmask() ^ u16(0xffff)
+			if _unlikely_(do_pf) {
 				mut pf := live
 				for pf != 0 {
 					bit := bits.trailing_zeros_16(pf)
@@ -1132,99 +1133,50 @@ fn (mut m SwissMapU64[V]) rehash(new_cap int) {
 					C.kestrel_prefetch_write(unsafe { new_vals + pos })
 					pf &= pf - 1
 				}
-				for live != 0 {
-					bit := bits.trailing_zeros_16(live)
-					i := base + bit
-					k := unsafe { old_keys[i] }
-					h := hash_u64(k)
-					h2 := u8(h & 0x7f)
-					mut pos := (h >> 7) & new_mask
-					if _likely_(unsafe { new_ctrl[pos] } == swiss_empty) {
+			}
+			for live != 0 {
+				bit := bits.trailing_zeros_16(live)
+				i := base + bit
+				k := unsafe { old_keys[i] }
+				h := hash_u64(k)
+				h2 := u8(h & 0x7f)
+				mut pos := (h >> 7) & new_mask
+				if _likely_(unsafe { new_ctrl[pos] } == swiss_empty) {
+					unsafe {
+						new_ctrl[pos] = h2
+						if _unlikely_(pos < 16) {
+							new_ctrl[new_cap_u64 + pos] = h2
+						}
+						new_keys[pos] = k
+						new_vals[pos] = old_vals[i]
+					}
+					new_len++
+					live &= live - 1
+					continue
+				}
+				mut step := u64(0)
+				for {
+					grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
+					avail := grp.to_i8x16().lt(splat_zero).bitmask()
+					if avail != 0 {
+						target := (pos + u64(bits.trailing_zeros_16(avail))) & new_mask
 						unsafe {
-							new_ctrl[pos] = h2
-							if _unlikely_(pos < 16) {
-								new_ctrl[new_cap_u64 + pos] = h2
+							new_ctrl[target] = h2
+							if _unlikely_(target < 16) {
+								new_ctrl[new_cap_u64 + target] = h2
 							}
-							new_keys[pos] = k
-							new_vals[pos] = old_vals[i]
+							new_keys[target] = k
+							new_vals[target] = old_vals[i]
 						}
 						new_len++
-						live &= live - 1
-						continue
+						break
 					}
-					mut step := u64(0)
-					for {
-						grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
-						avail := grp.to_i8x16().lt(splat_zero).bitmask()
-						if avail != 0 {
-							target := (pos + u64(bits.trailing_zeros_16(avail))) & new_mask
-							unsafe {
-								new_ctrl[target] = h2
-								if _unlikely_(target < 16) {
-									new_ctrl[new_cap_u64 + target] = h2
-								}
-								new_keys[target] = k
-								new_vals[target] = old_vals[i]
-							}
-							new_len++
-							break
-						}
-						step += 16
-						pos = (pos + step) & new_mask
-					}
-					live &= live - 1
+					step += 16
+					pos = (pos + step) & new_mask
 				}
-				base += 16
+				live &= live - 1
 			}
-		} else {
-			mut base := 0
-			for base + 16 <= old_cap {
-				old_grp := load_u8x16_ptr(unsafe { old_ctrl + base })
-				mut live := old_grp.to_i8x16().lt(splat_zero).bitmask() ^ u16(0xffff)
-				for live != 0 {
-					bit := bits.trailing_zeros_16(live)
-					i := base + bit
-					k := unsafe { old_keys[i] }
-					h := hash_u64(k)
-					h2 := u8(h & 0x7f)
-					mut pos := (h >> 7) & new_mask
-					if _likely_(unsafe { new_ctrl[pos] } == swiss_empty) {
-						unsafe {
-							new_ctrl[pos] = h2
-							if _unlikely_(pos < 16) {
-								new_ctrl[new_cap_u64 + pos] = h2
-							}
-							new_keys[pos] = k
-							new_vals[pos] = old_vals[i]
-						}
-						new_len++
-						live &= live - 1
-						continue
-					}
-					mut step := u64(0)
-					for {
-						grp := load_u8x16_ptr(unsafe { new_ctrl + pos })
-						avail := grp.to_i8x16().lt(splat_zero).bitmask()
-						if avail != 0 {
-							target := (pos + u64(bits.trailing_zeros_16(avail))) & new_mask
-							unsafe {
-								new_ctrl[target] = h2
-								if _unlikely_(target < 16) {
-									new_ctrl[new_cap_u64 + target] = h2
-								}
-								new_keys[target] = k
-								new_vals[target] = old_vals[i]
-							}
-							new_len++
-							break
-						}
-						step += 16
-						pos = (pos + step) & new_mask
-					}
-					live &= live - 1
-				}
-				base += 16
-			}
+			base += 16
 		}
 		free_noscan(old_ctrl)
 	}
@@ -1250,7 +1202,7 @@ pub fn (mut m SwissMapU64[V]) reserve(min_entries int) {
 @[inline]
 pub fn (mut m SwissMapU64[V]) set(key u64, val V) {
 	if _unlikely_(m.cap == 0) {
-		m.rehash(16)
+		m.rehash(32)
 	} else if _unlikely_(m.len + m.tombstones >= m.grow) {
 		next_cap := if m.tombstones > m.len { m.cap } else { m.cap * 2 }
 		m.rehash(next_cap)

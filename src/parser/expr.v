@@ -933,6 +933,7 @@ fn (mut p Parser) parse_primary_expression() mem.NodeId {
 	}
 }
 
+@[noinline]
 fn (mut p Parser) parse_parenthesized_expression() mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()
@@ -947,6 +948,7 @@ fn (mut p Parser) parse_parenthesized_expression() mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_array_literal_expression() mem.NodeId {
 	pos := p.node_pos()
 	open_pos := p.token_pos()
@@ -1099,6 +1101,7 @@ fn (mut p Parser) parse_template_literal(is_tagged bool) mem.NodeId {
 	return p.parse_template_expression(is_tagged)
 }
 
+@[noinline]
 fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 	pos := p.node_pos()
 	if !is_tagged && (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
@@ -1165,6 +1168,7 @@ fn (mut p Parser) parse_template_expression(is_tagged bool) mem.NodeId {
 	return p.finish_node(id, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_function_expression(mods mem.NodeListId) mem.NodeId {
 	pos := p.node_pos()
 	p.parse_expected(.function_keyword)
@@ -1194,6 +1198,7 @@ fn (mut p Parser) parse_function_expression(mods mem.NodeListId) mem.NodeId {
 	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
+@[noinline]
 fn (mut p Parser) parse_class_expression(mods mem.NodeListId) mem.NodeId {
 	return p.parse_class_like(.class_expression, p.node_pos(), mods)
 }

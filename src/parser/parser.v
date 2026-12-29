@@ -1280,6 +1280,7 @@ fn (mut p Parser) parse_identifier_name() mem.NodeId {
 	return p.parse_missing_identifier(1003, pos)
 }
 
+@[noinline]
 fn (mut p Parser) parse_private_identifier() mem.NodeId {
 	pos := p.node_pos()
 	if p.token == .private_identifier {

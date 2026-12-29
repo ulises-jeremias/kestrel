@@ -725,10 +725,23 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 	preseeded_count := s.preseeded_count
 	mut idx := (hash ^ (hash >> 16)) & mask
 	is_short := len <= 3
+	is_17_32 := len >= 17 && len <= 32
 	tiny_sig := if is_short && len > 0 {
 		unsafe { (u32(ptr[0]) << 16) | (u32(ptr[len >> 1]) << 8) | u32(ptr[len - 1]) }
 	} else {
 		u32(0)
+	}
+	mut p0 := u64(0)
+	mut p1 := u64(0)
+	mut p2 := u64(0)
+	mut p3 := u64(0)
+	if is_17_32 {
+		unsafe {
+			C.memcpy(&p0, ptr, 8)
+			C.memcpy(&p1, ptr + 8, 8)
+			C.memcpy(&p2, ptr + len - 16, 8)
+			C.memcpy(&p3, ptr + len - 8, 8)
+		}
 	}
 	for {
 		slot := atomic_load_acq_u64(unsafe { &slots[idx] })
@@ -759,6 +772,20 @@ fn (s &AtomShard) find_atom_lockfree_other(tbl &AtomSlotTable, ptr &u8, len int,
 						(u32(cand_ptr[0]) << 16) | (u32(cand_ptr[len >> 1]) << 8) | u32(cand_ptr[len - 1])
 					}
 					if cand_sig == tiny_sig {
+						return aid
+					}
+				} else if is_17_32 {
+					mut a0 := u64(0)
+					mut a1 := u64(0)
+					mut a2 := u64(0)
+					mut a3 := u64(0)
+					unsafe {
+						C.memcpy(&a0, cand_ptr, 8)
+						C.memcpy(&a1, cand_ptr + 8, 8)
+						C.memcpy(&a2, cand_ptr + len - 16, 8)
+						C.memcpy(&a3, cand_ptr + len - 8, 8)
+					}
+					if ((a0 ^ p0) | (a1 ^ p1) | (a2 ^ p2) | (a3 ^ p3)) == 0 {
 						return aid
 					}
 				} else {
@@ -1049,7 +1076,7 @@ fn (mut s AtomShard) alloc_and_publish_atom_at(shard_idx int, cur_tbl &AtomSlotT
 	cur_slots := cur_tbl.slots_ptr()
 	atomic_store_rel_u64(unsafe { &cur_slots[slot_idx] }, packed)
 	c.count++
-	atomic_fetch_add_rlx_u64(&s.published_count, 1)
+	atomic_store_rlx_u64(&s.published_count, atomic_load_rlx_u64(&s.published_count) + 1)
 	return aid
 }
 
