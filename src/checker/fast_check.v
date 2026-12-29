@@ -11,6 +11,7 @@ import time
 fn C.pthread_cond_broadcast(voidptr) i32
 fn C.pthread_cond_signal(voidptr) i32
 fn C.pthread_cond_wait(voidptr, voidptr) i32
+fn C.sched_yield() i32
 
 // ============================================================================
 // FactsInWork: 16-shard non-blocking/micro-timed dedup for heavy exports
@@ -382,14 +383,6 @@ pub fn (q &FileQueue) top_ready_weight() u64 {
 fn (mut q FileQueue) sync_atomics_locked() {
 	stdatomic.store_u64(&q.left_weight_atomic, q.left_weight)
 	stdatomic.store_u64(&q.remaining_atomic, u64(if q.remaining > 0 { q.remaining } else { 0 }))
-	mut top_w := u64(0)
-	if q.ready_heap.len > 0 {
-		top_idx := q.ready_heap[0]
-		if !q.taken[top_idx] {
-			top_w = q.weights[top_idx]
-		}
-	}
-	stdatomic.store_u64(&q.top_ready_w_atomic, top_w)
 }
 
 @[direct_array_access; inline]
@@ -481,9 +474,6 @@ fn is_heavy_generic_import(spec string) bool {
 		|| spec.starts_with('@trpc/') || spec.starts_with('drizzle-orm')
 		|| spec.starts_with('@prisma/') || spec == 'valibot' || spec == 'arktype'
 		|| spec.starts_with('@tanstack/') || spec == 'yup'
-		|| spec.starts_with('@radix-ui/') || spec == 'vitest'
-		|| spec == 'csstype' || spec == 'react-hook-form'
-		|| spec.starts_with('@hookform/')
 }
 
 @[direct_array_access; inline]
@@ -566,9 +556,10 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 				w += u64(16000)
 			} else if sf.file_name.ends_with('.test.ts') || sf.file_name.ends_with('.test.tsx')
 				|| sf.file_name.ends_with('.spec.ts') || sf.file_name.ends_with('.spec.tsx') {
-				w += u64(1600)
+				w += u64(1200)
 			}
-			if sf.file_name.ends_with('.tsx') || sf.file_name.ends_with('.jsx') {
+			if worker_count >= 6
+				&& (sf.file_name.ends_with('.tsx') || sf.file_name.ends_with('.jsx')) {
 				w += u64(sf.node_count >> 2) + u64(400)
 			}
 		}
@@ -1008,26 +999,27 @@ pub mut:
 @[nocopy]
 pub struct FilePartTracker {
 pub mut:
-	slots                []&ActivePartJob
-	active_stmt_jobs     u64
-	sub_slots            []&ActiveClassJob
-	active_class_jobs    u64
-	block_slots          []&ActiveBlockJob
-	active_block_jobs    u64
-	deferred_slots       []&ActiveDeferredJob
-	active_deferred_jobs u64
-	in_flight            &u64        = unsafe { nil }
-	env                  &ProgramEnv = unsafe { nil }
-	queue                &FileQueue  = unsafe { nil }
-	pub_mu               C.pthread_mutex_t
-	pub_cond             C.pthread_cond_t
-	total_workers        u64
-	awake_workers        u64
-	parked_helpers       u64
-	publish_seq          u64
-	all_done             u64
-	tail_offer_threshold u64
-	ewma_cost            [4]u64
+	slots                  []&ActivePartJob
+	active_stmt_jobs       u64
+	sub_slots              []&ActiveClassJob
+	active_class_jobs      u64
+	block_slots            []&ActiveBlockJob
+	active_block_jobs      u64
+	deferred_slots         []&ActiveDeferredJob
+	active_deferred_jobs   u64
+	in_flight              &u64        = unsafe { nil }
+	env                    &ProgramEnv = unsafe { nil }
+	queue                  &FileQueue  = unsafe { nil }
+	pub_mu                 C.pthread_mutex_t
+	pub_cond               C.pthread_cond_t
+	total_workers          u64
+	awake_workers          u64
+	parked_helpers         u64
+	publish_seq            u64
+	all_done               u64
+	tail_offer_threshold   u64
+	active_max_cost_atomic u64
+	ewma_cost              [4]u64
 }
 
 pub fn new_file_part_tracker(worker_count int) &FilePartTracker {
@@ -1091,12 +1083,15 @@ pub fn (t &FilePartTracker) has_parked_helpers() bool {
 
 @[inline]
 pub fn (t &FilePartTracker) is_tail_or_parked() bool {
+	if t.total_workers < 6 {
+		return false
+	}
 	if stdatomic.load_u64(&t.parked_helpers) > 0 {
 		return true
 	}
 	if !isnil(t.queue) {
 		rem_f := t.queue.remaining_files_estimate()
-		if rem_f <= 2 || (t.total_workers >= 6 && rem_f <= int(t.total_workers)) {
+		if rem_f <= int(t.total_workers) {
 			return true
 		}
 	}
@@ -1105,11 +1100,29 @@ pub fn (t &FilePartTracker) is_tail_or_parked() bool {
 
 @[inline]
 fn (mut t FilePartTracker) publish_work() {
-	stdatomic.add_u64(&t.publish_seq, 1)
 	if stdatomic.load_u64(&t.parked_helpers) > 0 {
+		stdatomic.add_u64(&t.publish_seq, 1)
 		C.pthread_mutex_lock(&t.pub_mu)
 		C.pthread_cond_broadcast(&t.pub_cond)
 		C.pthread_mutex_unlock(&t.pub_mu)
+	}
+}
+
+@[inline]
+fn (mut t FilePartTracker) bump_active_max_cost(cost u64) {
+	if t.total_workers >= 6 && cost >= 16384 && cost > stdatomic.load_u64(&t.active_max_cost_atomic) {
+		stdatomic.store_u64(&t.active_max_cost_atomic, cost)
+	}
+}
+
+@[inline]
+fn (mut t FilePartTracker) maybe_clear_active_max_cost() {
+	if t.total_workers >= 6 && stdatomic.load_u64(&t.active_max_cost_atomic) != 0
+		&& stdatomic.load_u64(&t.active_stmt_jobs) == 0
+		&& stdatomic.load_u64(&t.active_class_jobs) == 0
+		&& stdatomic.load_u64(&t.active_block_jobs) == 0
+		&& stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
+		stdatomic.store_u64(&t.active_max_cost_atomic, 0)
 	}
 }
 
@@ -1166,6 +1179,19 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 	if stdatomic.load_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 		return false, last_seq
 	}
+	if stdatomic.load_u64(&t.active_stmt_jobs) > 0
+		|| stdatomic.load_u64(&t.active_class_jobs) > 0
+		|| stdatomic.load_u64(&t.active_block_jobs) > 0
+		|| stdatomic.load_u64(&t.active_deferred_jobs) > 0 {
+		for sp in 0 .. 16 {
+			if t.has_stealable_work_fast() {
+				return true, stdatomic.load_u64(&t.publish_seq)
+			}
+			if (sp & 3) == 3 {
+				C.sched_yield()
+			}
+		}
+	}
 	C.pthread_mutex_lock(&t.pub_mu)
 	for {
 		if stdatomic.load_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
@@ -1218,90 +1244,6 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 }
 
 @[inline]
-fn node_item_cost(env &ProgramEnv, file_idx int, node mem.NodeId, kind u8) u64 {
-	if isnil(env) || file_idx < 0 || file_idx >= env.files.len || node == mem.nil_node_id {
-		return 256
-	}
-	sf := env.files[file_idx]
-	span_i := sf.end(node) - sf.pos(node)
-	mut w := u64(if span_i > 16 { span_i } else { 16 })
-	k := sf.kind(node)
-	if k == .import_declaration || k == .import_equals_declaration || k == .export_declaration
-		|| k == .interface_declaration || k == .type_alias_declaration {
-		w = (w >> 2) + 8
-	} else if k == .jsx_element || k == .jsx_self_closing_element || k == .jsx_fragment {
-		w = (w * 2) + 256
-	} else if k == .function_declaration || k == .method_declaration || k == .constructor
-		|| k == .arrow_function || k == .function_expression || k == .expression_statement
-		|| k == .class_declaration {
-		w = w + (w >> 1) + 64
-	}
-	if sf.file_name.ends_with('.tsx') || sf.file_name.ends_with('.jsx')
-		|| sf.file_name.ends_with('.test.ts') || sf.file_name.ends_with('.test.tsx') {
-		w += w >> 2
-	}
-	if kind == 2 {
-		w += 32
-	}
-	return w
-}
-
-@[direct_array_access]
-fn compute_node_items_cost(env &ProgramEnv, file_idx int, items []mem.NodeId, kind u8) (u64, u64) {
-	n := items.len
-	if n == 0 {
-		return 0, 0
-	}
-	if isnil(env) || file_idx < 0 || file_idx >= env.files.len {
-		tot := u64(n) * 256
-		h2 := u64(n - (n / 2)) * 256
-		return tot, h2
-	}
-	half := n / 2
-	mut tot := u64(0)
-	mut h2 := u64(0)
-	for i in 0 .. n {
-		c := node_item_cost(env, file_idx, items[i], kind)
-		tot += c
-		if i >= half {
-			h2 += c
-		}
-	}
-	return tot, h2
-}
-
-@[direct_array_access]
-fn compute_deferred_items_cost(env &ProgramEnv, file_idx int, items []DeferredCheckItem) (u64, u64) {
-	n := items.len
-	if n == 0 {
-		return 0, 0
-	}
-	if isnil(env) || file_idx < 0 || file_idx >= env.files.len {
-		tot := u64(n) * 512
-		h2 := u64(n - (n / 2)) * 512
-		return tot, h2
-	}
-	half := n / 2
-	mut tot := u64(0)
-	mut h2 := u64(0)
-	for i in 0 .. n {
-		it := items[i]
-		target := if it.body != mem.nil_node_id { it.body } else { it.node }
-		mut c := node_item_cost(env, file_idx, target, 3)
-		if it.kind == 1 {
-			c += (c >> 1) + 256
-		} else if it.kind == 0 {
-			c += (c >> 1) + 128
-		}
-		tot += c
-		if i >= half {
-			h2 += c
-		}
-	}
-	return tot, h2
-}
-
-@[inline]
 fn estimate_slot_rem_cost(total_cost u64, half2_cost u64, total_items u64, cur u64, ewma u64) u64 {
 	if total_items == 0 || cur >= total_items {
 		return 0
@@ -1321,28 +1263,6 @@ fn estimate_slot_rem_cost(total_cost u64, half2_cost u64, total_items u64, cur u
 		rem_raw = (total_items - cur) * 64
 	}
 	return (rem_raw * ewma) >> 10
-}
-
-@[inline]
-fn (mut t FilePartTracker) record_ewma_cost(kind int, total_cost u64, start_ns u64) {
-	if start_ns == 0 || total_cost == 0 {
-		return
-	}
-	now := u64(time.sys_mono_now())
-	if now <= start_ns {
-		return
-	}
-	dt := now - start_ns
-	// Scale nanoseconds per weight unit into fixed-point (1024 = 1 ns/weight)
-	mut obs := (dt << 10) / total_cost
-	if obs < 64 {
-		obs = 64
-	} else if obs > 65536 {
-		obs = 65536
-	}
-	old := stdatomic.load_u64(&t.ewma_cost[kind])
-	next := (old * 7 + obs) >> 3
-	stdatomic.store_u64(&t.ewma_cost[kind], next)
 }
 
 pub fn (mut t FilePartTracker) free_extra_part_slots() {
@@ -1403,7 +1323,15 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 		s.mu.unlock()
 		return none
 	}
-	tot_c, h2_c := compute_node_items_cost(t.env, file_idx, members, 1)
+	mut tot_c := u64(members.len) * 256
+	if !isnil(t.env) && file_idx >= 0 && file_idx < t.env.files.len {
+		sf := t.env.files[file_idx]
+		sp := sf.end(class_node) - sf.pos(class_node)
+		if sp > 0 && u64(sp) > tot_c {
+			tot_c = u64(sp)
+		}
+	}
+	h2_c := tot_c >> 1
 	s.file_idx = file_idx
 	s.class_node = class_node
 	s.base_type = base_type
@@ -1411,7 +1339,6 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 	s.is_abstract = is_abstract
 	s.members = members
 	s.total_members = members.len
-	s.start_ns = u64(time.sys_mono_now())
 	stdatomic.store_u64(&s.next_member, 0)
 	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
 	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
@@ -1423,6 +1350,7 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 	s.helper_recheck = false
 	stdatomic.store_u64(&s.has_work, u64(members.len))
 	stdatomic.add_u64(&t.active_class_jobs, 1)
+	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	if members.len >= 2 {
 		t.publish_work()
@@ -1438,8 +1366,6 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	mut s := t.sub_slots[worker_id]
 	stdatomic.sub_u64(&t.active_class_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	tot_c := stdatomic.load_u64(&s.total_cost_atomic)
-	s_ns := s.start_ns
 	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
@@ -1449,7 +1375,7 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 			s.total_members = 0
 			s.helper_recheck = false
 			s.mu.unlock()
-			t.record_ewma_cost(1, tot_c, s_ns)
+			t.maybe_clear_active_max_cost()
 			return empty_checker_diags, false
 		}
 		s.mu.unlock()
@@ -1490,7 +1416,7 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	recheck := s.helper_recheck
 	s.helper_recheck = false
 	s.mu.unlock()
-	t.record_ewma_cost(1, tot_c, s_ns)
+	t.maybe_clear_active_max_cost()
 	return out, recheck
 }
 
@@ -1593,13 +1519,20 @@ pub fn (mut t FilePartTracker) begin_block_stmts(worker_id int, file_idx int, ct
 		s.mu.unlock()
 		return none
 	}
-	tot_c, h2_c := compute_node_items_cost(t.env, file_idx, stmts, 2)
+	mut tot_c := u64(stmts.len) * 256
+	if !isnil(t.env) && file_idx >= 0 && file_idx < t.env.files.len && stmts.len > 0 {
+		sf := t.env.files[file_idx]
+		sp := sf.end(stmts[stmts.len - 1]) - sf.pos(stmts[0])
+		if sp > 0 && u64(sp) > tot_c {
+			tot_c = u64(sp)
+		}
+	}
+	h2_c := tot_c >> 1
 	s.file_idx = file_idx
 	s.ctx_fn_node = ctx_fn_node
 	s.ctx_fn_ty = ctx_fn_ty
 	s.stmts = stmts
 	s.total_stmts = stmts.len
-	s.start_ns = u64(time.sys_mono_now())
 	stdatomic.store_u64(&s.next_stmt, 0)
 	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
 	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
@@ -1611,6 +1544,7 @@ pub fn (mut t FilePartTracker) begin_block_stmts(worker_id int, file_idx int, ct
 	s.helper_recheck = false
 	stdatomic.store_u64(&s.has_work, u64(stmts.len))
 	stdatomic.add_u64(&t.active_block_jobs, 1)
+	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	if stmts.len >= 2 {
 		t.publish_work()
@@ -1626,8 +1560,6 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	mut s := t.block_slots[worker_id]
 	stdatomic.sub_u64(&t.active_block_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	tot_c := stdatomic.load_u64(&s.total_cost_atomic)
-	s_ns := s.start_ns
 	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
@@ -1637,7 +1569,7 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 			s.total_stmts = 0
 			s.helper_recheck = false
 			s.mu.unlock()
-			t.record_ewma_cost(2, tot_c, s_ns)
+			t.maybe_clear_active_max_cost()
 			return empty_checker_diags, false
 		}
 		s.mu.unlock()
@@ -1678,7 +1610,7 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	recheck := s.helper_recheck
 	s.helper_recheck = false
 	s.mu.unlock()
-	t.record_ewma_cost(2, tot_c, s_ns)
+	t.maybe_clear_active_max_cost()
 	return out, recheck
 }
 
@@ -1810,11 +1742,11 @@ pub fn (mut t FilePartTracker) begin_deferred_nodes(worker_id int, file_idx int,
 		s.mu.unlock()
 		return none
 	}
-	tot_c, h2_c := compute_deferred_items_cost(t.env, file_idx, items)
+	tot_c := u64(items.len) * 512
+	h2_c := tot_c >> 1
 	s.file_idx = file_idx
 	s.items = items
 	s.total_items = items.len
-	s.start_ns = u64(time.sys_mono_now())
 	stdatomic.store_u64(&s.next_idx, 0)
 	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
 	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
@@ -1826,6 +1758,7 @@ pub fn (mut t FilePartTracker) begin_deferred_nodes(worker_id int, file_idx int,
 	s.helper_recheck = false
 	stdatomic.store_u64(&s.has_work, u64(items.len))
 	stdatomic.add_u64(&t.active_deferred_jobs, 1)
+	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	t.publish_work()
 	return s
@@ -1839,8 +1772,6 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 	mut s := t.deferred_slots[worker_id]
 	stdatomic.sub_u64(&t.active_deferred_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	tot_c := stdatomic.load_u64(&s.total_cost_atomic)
-	s_ns := s.start_ns
 	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
@@ -1850,7 +1781,7 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 			s.total_items = 0
 			s.helper_recheck = false
 			s.mu.unlock()
-			t.record_ewma_cost(3, tot_c, s_ns)
+			t.maybe_clear_active_max_cost()
 			return empty_checker_diags, false
 		}
 		s.mu.unlock()
@@ -1896,7 +1827,7 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 	s.total_items = 0
 	s.helper_recheck = false
 	s.mu.unlock()
-	t.record_ewma_cost(3, tot_c, s_ns)
+	t.maybe_clear_active_max_cost()
 	return extra, recheck
 }
 
@@ -1995,11 +1926,18 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 		s.mu.unlock()
 		return none
 	}
-	tot_c, h2_c := compute_node_items_cost(t.env, file_idx, stmts, 0)
+	mut tot_c := u64(stmts.len) * 256
+	if !isnil(t.env) && file_idx >= 0 && file_idx < t.env.files.len && stmts.len > 0 {
+		sf := t.env.files[file_idx]
+		sp := sf.end(stmts[stmts.len - 1]) - sf.pos(stmts[0])
+		if sp > 0 && u64(sp) > tot_c {
+			tot_c = u64(sp)
+		}
+	}
+	h2_c := tot_c >> 1
 	s.file_idx = file_idx
 	s.stmts = stmts
 	s.total_stmts = stmts.len
-	s.start_ns = u64(time.sys_mono_now())
 	stdatomic.store_u64(&s.next_stmt, 0)
 	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
 	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
@@ -2011,6 +1949,7 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 	s.helper_recheck = false
 	stdatomic.store_u64(&s.has_work, u64(stmts.len))
 	stdatomic.add_u64(&t.active_stmt_jobs, 1)
+	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	if stmts.len >= 2 {
 		t.publish_work()
@@ -2046,8 +1985,6 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	mut s := t.slots[worker_id]
 	stdatomic.sub_u64(&t.active_stmt_jobs, 1)
 	stdatomic.store_u64(&s.has_work, 0)
-	tot_c := stdatomic.load_u64(&s.total_cost_atomic)
-	s_ns := s.start_ns
 	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
@@ -2057,7 +1994,7 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 			s.total_stmts = 0
 			s.helper_recheck = false
 			s.mu.unlock()
-			t.record_ewma_cost(0, tot_c, s_ns)
+			t.maybe_clear_active_max_cost()
 			return empty_checker_diags, false
 		}
 		s.mu.unlock()
@@ -2103,7 +2040,7 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	s.total_stmts = 0
 	s.helper_recheck = false
 	s.mu.unlock()
-	t.record_ewma_cost(0, tot_c, s_ns)
+	t.maybe_clear_active_max_cost()
 	return extra, recheck
 }
 
@@ -2476,23 +2413,17 @@ pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight 
 		&& stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
 		return none
 	}
-	// Offer long_part proactively when an active body's predicted remaining cost
-	// (converted from AST byte scale to node_count scale via >> 4) exceeds remaining queue work per worker.
-	// Never divert from FileQueue unless the active slot is genuinely large (>= 16384 cost)
-	// or we are in the final queue tail (remaining_files <= threads * 2).
 	rem_files := if !isnil(t.queue) { t.queue.remaining_files_estimate() } else { 0 }
 	in_tail := rem_files <= int(threads)
-	q_floor := if in_tail {
-		rem_q_cost / threads
+	node_floor := if rem_q_cost > 0 {
+		f := rem_q_cost / (threads * 3)
+		if f > top_q_weight { f } else { top_q_weight }
 	} else {
-		half_q := rem_q_cost >> 1
-		per_w := rem_q_cost / threads
-		if half_q > per_w { half_q } else { per_w }
+		u64(0)
 	}
-	node_floor := if q_floor > top_q_weight * 2 { q_floor } else { top_q_weight * 2 }
 	mut min_ast_score := node_floor << 4
 	if !in_tail {
-		floor_score := if threads < 6 { u64(65536) } else { u64(32768) }
+		floor_score := if threads < 6 { u64(32768) } else { u64(16384) }
 		if min_ast_score < floor_score {
 			min_ast_score = floor_score
 		}
@@ -3301,12 +3232,16 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		if !isnil(s.cancel) && s.cancel.is_cancelled() {
 			break
 		}
-		if !isnil(s.tracker) && s.queue.threads > 1 {
-			rem_q := s.queue.remaining_cost_estimate()
-			top_q := s.queue.top_ready_weight()
-			if mut ljob := s.tracker.try_steal_long_part(rem_q, top_q, s.queue.threads) {
-				run_stolen_work(mut c, mut ljob, mut s, worker_id)
-				continue
+		if !isnil(s.tracker) && s.queue.threads >= 6 {
+			max_c := stdatomic.load_u64(&s.tracker.active_max_cost_atomic)
+			if max_c >= 16384 {
+				rem_q := stdatomic.load_u64(&s.queue.left_weight_atomic)
+				if (max_c >> 4) * s.queue.threads * 3 > rem_q {
+					if mut ljob := s.tracker.try_steal_long_part(rem_q, 0, s.queue.threads) {
+						run_stolen_work(mut c, mut ljob, mut s, worker_id)
+						continue
+					}
+				}
 			}
 		}
 		n_batch := s.queue.next_batch(mut batch)
@@ -3359,6 +3294,24 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.prune_caches(false)
 			}
 		} else if !isnil(s.tracker) && s.queue.threads > 1 {
+			if s.queue.threads < 6 {
+				if mut job := s.tracker.try_steal_stmts() {
+					stdatomic.add_u64(&s.parts_helped, 1)
+					c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
+				} else if mut cjob := s.tracker.try_steal_class_members() {
+					stdatomic.add_u64(&s.parts_helped, 1)
+					c.check_class_members_stolen(mut cjob, s.tracker)
+				} else if mut bjob := s.tracker.try_steal_block_stmts() {
+					stdatomic.add_u64(&s.parts_helped, 1)
+					c.check_block_stmts_stolen(mut bjob, s.tracker)
+				} else if mut djob := s.tracker.try_steal_deferred_nodes() {
+					stdatomic.add_u64(&s.parts_helped, 1)
+					c.check_deferred_nodes_stolen(mut djob, s.tracker)
+				} else {
+					break
+				}
+				continue
+			}
 			if mut wjob := s.tracker.try_steal_best() {
 				run_stolen_work(mut c, mut wjob, mut s, worker_id)
 			} else {
