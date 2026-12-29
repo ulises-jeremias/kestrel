@@ -2387,15 +2387,20 @@ pub fn (mut r ModuleResolver) get_package_scope_for_path(directory string) ?&Inf
 }
 
 pub fn (mut r ModuleResolver) get_default_resolution_mode_for_file(file_name string) ResolutionMode {
+	mode, _ := r.get_default_resolution_mode_and_scope_dir(file_name)
+	return mode
+}
+
+pub fn (mut r ModuleResolver) get_default_resolution_mode_and_scope_dir(file_name string) (ResolutionMode, string) {
 	if fs.file_extension_is(file_name, fs.ext_mjs)
 		|| fs.file_extension_is(file_name, fs.ext_mts)
 		|| fs.file_extension_is(file_name, fs.ext_dmts) {
-		return .esnext
+		return .esnext, ''
 	}
 	if fs.file_extension_is(file_name, fs.ext_cjs)
 		|| fs.file_extension_is(file_name, fs.ext_cts)
 		|| fs.file_extension_is(file_name, fs.ext_dcts) {
-		return .commonjs
+		return .commonjs, ''
 	}
 	mk := r.compiler_options.get_emit_module_kind()
 	mr := r.compiler_options.get_module_resolution_kind()
@@ -2405,19 +2410,21 @@ pub fn (mut r ModuleResolver) get_default_resolution_mode_for_file(file_name str
 		scope_opt := r.get_package_scope_for_path(file_dir)
 		res_free_unowned(file_dir, file_dir_borrowed)
 		if scope := scope_opt {
+			scope_dir := scope.package_directory
 			if pkg := scope.contents {
 				if pkg.fields.pkg_type.value == 'module' {
-					return .esnext
+					return .esnext, scope_dir
 				}
-				return .commonjs
+				return .commonjs, scope_dir
 			}
+			return .commonjs, scope_dir
 		}
-		return .commonjs
+		return .commonjs, ''
 	}
 	if mk.is_non_node_esm() || mk == .preserve {
-		return .esnext
+		return .esnext, ''
 	}
-	return .commonjs
+	return .commonjs, ''
 }
 
 fn (mut r ModuleResolver) try_resolve_from_typings_location(module_name string, containing_dir string, original ResolvedModule, trace_enabled bool) ResolvedModule {

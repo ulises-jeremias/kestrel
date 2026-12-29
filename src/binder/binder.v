@@ -977,6 +977,25 @@ fn (mut b Binder) declare_missing_symbol_ex(parent mem.SymbolId, node mem.NodeId
 	return symbol
 }
 
+@[noinline]
+fn (mut b Binder) resolve_decl_name_atom_cold(parent mem.SymbolId, node mem.NodeId, k ast.SyntaxKind, is_computed_name bool) mem.AtomId {
+	if is_computed_name {
+		return b.ensure_computed_atom()
+	}
+	if parent != mem.nil_symbol_id
+		&& (k == .function_declaration || k == .class_declaration
+			|| k == .interface_declaration || k == .export_specifier)
+		&& (((k == .function_declaration || k == .class_declaration || k == .interface_declaration)
+			&& has_syntactic_modifier(b.sf, node, ast.mf_default))
+			|| (k == .export_specifier
+				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node),
+					b.cached.default_kw))) {
+		b.bound.lazy_init_mask |= bf_has_default_export
+		return b.cached.default_sym
+	}
+	return b.get_declaration_name_atom_slow(node)
+}
+
 @[direct_array_access; noinline]
 fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, node mem.NodeId, includes SymbolFlags, excludes SymbolFlags, is_replaceable_by_method bool, is_computed_name bool) mem.SymbolId {
 	words := b.words
@@ -985,26 +1004,14 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 	cls := u8((w0 >> 16) & 0xff)
 
 	mut name_atom := mem.empty_atom_id
-	if _unlikely_(is_computed_name) {
-		name_atom = b.ensure_computed_atom()
-	} else if _unlikely_(parent != mem.nil_symbol_id
-		&& (k == .function_declaration || k == .class_declaration
-			|| k == .interface_declaration || k == .export_specifier)
-		&& (((k == .function_declaration || k == .class_declaration || k == .interface_declaration)
-			&& has_syntactic_modifier(b.sf, node, ast.mf_default))
-			|| (k == .export_specifier
-				&& module_export_name_is_default_atom(b.sf, fast_name_of(b.sf, node),
-					b.cached.default_kw)))) {
-		name_atom = b.cached.default_sym
-		b.bound.lazy_init_mask |= bf_has_default_export
-	} else if _likely_(k != .module_declaration && k != .binary_expression
-		&& k != .call_expression && k != .export_assignment) {
-		name_off := int(ast.slot_name[cls])
-		name := if name_off >= 0 {
-			unsafe { mem.NodeId(words[int(node) + mem.node_header_words + name_off]) }
-		} else {
-			mem.nil_node_id
-		}
+	name_off := int(ast.slot_name[cls])
+	can_fast_ident := _likely_(!is_computed_name && name_off >= 0
+		&& !(parent != mem.nil_symbol_id && (k == .function_declaration || k == .class_declaration
+			|| k == .interface_declaration || k == .export_specifier))
+		&& k != .module_declaration && k != .binary_expression && k != .call_expression
+		&& k != .export_assignment)
+	if can_fast_ident {
+		name := unsafe { mem.NodeId(words[int(node) + mem.node_header_words + name_off]) }
 		if _likely_(name != mem.nil_node_id
 			&& unsafe { u16(words[name] & 0xffff) } == u16(ast.SyntaxKind.identifier)) {
 			name_atom = unsafe { mem.AtomId(words[int(name) + mem.node_header_words]) }
@@ -1012,7 +1019,7 @@ fn (mut b Binder) declare_symbol_ex(table SymbolTableId, parent mem.SymbolId, no
 			name_atom = b.get_declaration_name_atom_slow(node)
 		}
 	} else {
-		name_atom = b.get_declaration_name_atom_slow(node)
+		name_atom = b.resolve_decl_name_atom_cold(parent, node, k, is_computed_name)
 	}
 
 	val_decl := if (includes & sym_value) != 0 { node } else { mem.nil_node_id }
