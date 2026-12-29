@@ -509,6 +509,8 @@ pub fn bind_source_file_into_uninit_ref(mut out BoundFile, sf &ast.SourceFileDat
 	out.symbol_count = 0
 	out.flow_count = 0
 	out.unreachable_flow = mem.nil_flow_id
+	out.flow_alias_bloom = [4]u64{}
+	out.has_flow_alias_bloom = false
 	out.atom_bloom_ptr = unsafe { nil }
 	out.atom_bloom_mask = 0
 	out.u_local_sym = UnmanagedMapU32{}
@@ -628,6 +630,8 @@ fn bind_source_file_with_atoms_ptr_into_zeroed_ref(mut out BoundFile, sf &ast.So
 	out.cached_default_atom = cached.default_sym
 	out.cached_global_atom = cached.global_kw
 	out.cached_const_atom = cached.const_kw
+	out.flow_alias_bloom = [4]u64{}
+	out.has_flow_alias_bloom = false
 	out.atom_bloom_ptr = unsafe { nil }
 	out.atom_bloom_mask = 0
 	out.u_sym = new_unmanaged_map_u32(est_syms)

@@ -239,3 +239,53 @@ fn test_w68_uninit_ast_tree_texts_and_concurrent_free_post_check_leaf() {
 		}
 	}
 }
+
+fn test_w68_bind_uninit_bound_file_clears_flow_alias_bloom_and_flags() {
+	mut atoms := mem.new_preseeded_atom_table()
+	opts := tsmod.CompilerOptions{}
+
+	// Case 1: no const/binding-element alias — 0xBE-poisoned malloc buffer must yield clean false/zero bloom.
+	mut sf1 := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: '/w68/no_alias.ts'
+		path:      '/w68/no_alias.ts'
+	}, 'export let count: number = 1;\nexport function inc(): number { return count + 1; }\n',
+		.ts, atoms, unsafe { nil })
+	mut bf1 := unsafe { &binder.BoundFile(C.malloc(sizeof(binder.BoundFile))) }
+	unsafe {
+		C.memset(voidptr(bf1), 0xBE, sizeof(binder.BoundFile))
+	}
+	binder.bind_source_file_into_uninit_ref(mut bf1, &sf1, &opts)
+	assert !bf1.has_flow_alias_bloom
+	assert bf1.flow_alias_bloom == [u64(0), 0, 0, 0]!
+	assert !bf1.has_expando_assignments
+	assert !bf1.has_global_aug
+	assert !bf1.unmanaged_decl_arena
+	assert isnil(bf1.atom_bloom_ptr)
+	assert bf1.atom_bloom_mask == 0
+	bf1.free()
+	unsafe {
+		C.free(voidptr(bf1))
+	}
+	sf1.free()
+
+	// Case 2: const alias sets ONLY its atom bit and not stale 0xBE bits.
+	mut sf2 := parser.parse_source_file_with(ast.SourceFileParseOptions{
+		file_name: '/w68/with_alias.ts'
+		path:      '/w68/with_alias.ts'
+	}, 'export const w68AliasSym = 42;\n', .ts, atoms, unsafe { nil })
+	mut bf2 := unsafe { &binder.BoundFile(C.malloc(sizeof(binder.BoundFile))) }
+	unsafe {
+		C.memset(voidptr(bf2), 0xBE, sizeof(binder.BoundFile))
+	}
+	binder.bind_source_file_into_uninit_ref(mut bf2, &sf2, &opts)
+	assert bf2.has_flow_alias_bloom
+	a := atoms.intern('w68AliasSym')
+	mut expected := [u64(0), 0, 0, 0]!
+	expected[(u32(a) >> 6) & 3] |= u64(1) << (u32(a) & 63)
+	assert bf2.flow_alias_bloom == expected
+	bf2.free()
+	unsafe {
+		C.free(voidptr(bf2))
+	}
+	sf2.free()
+}
