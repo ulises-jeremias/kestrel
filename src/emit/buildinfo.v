@@ -367,6 +367,182 @@ pub fn (b &BuildInfo) to_json() string {
 	return unsafe { sb.str_and_free() }
 }
 
+@[noinline]
+fn (p &BuildInfoProgram) write_field_root(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'root')
+	sb.write_u8(`[`)
+	for i, r in p.root {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		r.write_json(mut sb)
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_file_names(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'fileNames')
+	sb.write_u8(`[`)
+	for i, name in p.file_names {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		append_json_string(mut sb, name)
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_file_infos(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'fileInfos')
+	sb.write_u8(`[`)
+	for i, fi in p.file_infos {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		fi.write_json(mut sb)
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_file_ids_list(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'fileIdsList')
+	sb.write_u8(`[`)
+	for i, list in p.file_ids_list {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_u8(`[`)
+		for j, fid in list {
+			if j > 0 {
+				sb.write_u8(`,`)
+			}
+			sb.write_string('${fid}')
+		}
+		sb.write_u8(`]`)
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_referenced_map(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'referencedMap')
+	sb.write_u8(`[`)
+	for i, entry in p.referenced_map {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string('[${entry.file_id},${entry.file_id_list_id}]')
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_semantic_diagnostics(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'semanticDiagnosticsPerFile')
+	sb.write_u8(`[`)
+	for i, sd in p.semantic_diagnostics_per_file {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		if sd.file_id != 0 {
+			sb.write_string('${sd.file_id}')
+		} else if d := sd.diagnostics {
+			d.write_json(mut sb)
+		} else {
+			sb.write_string('0')
+		}
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_emit_diagnostics(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'emitDiagnosticsPerFile')
+	sb.write_u8(`[`)
+	for i, ed in p.emit_diagnostics_per_file {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		ed.write_json(mut sb)
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_change_file_set(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'changeFileSet')
+	sb.write_u8(`[`)
+	for i, fid in p.change_file_set {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string('${fid}')
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_affected_files(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'affectedFilesPendingEmit')
+	sb.write_u8(`[`)
+	for i, pe in p.affected_files_pending_emit {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		if pe.emit_kind == 0 {
+			sb.write_string('${pe.file_id}')
+		} else if pe.emit_kind == file_emit_all_dts {
+			sb.write_string('[${pe.file_id}]')
+		} else {
+			sb.write_string('[${pe.file_id},${pe.emit_kind}]')
+		}
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn (p &BuildInfoProgram) write_field_emit_signatures(mut sb strings.Builder, start_first bool) bool {
+	first := write_key_sep(mut sb, start_first, 'emitSignatures')
+	sb.write_u8(`[`)
+	for i, es in p.emit_signatures {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		if es.signature.len == 0 && !es.no_diff_write && !es.differs_only_in_dts_map
+			&& !es.differs_in_options {
+			sb.write_string('${es.file_id}')
+		} else if es.differs_only_in_dts_map {
+			sb.write_string('[${es.file_id},[]]')
+		} else if es.differs_in_options {
+			sb.write_string('[${es.file_id},[')
+			append_json_string(mut sb, es.signature)
+			sb.write_string(']]')
+		} else if !es.no_diff_write {
+			sb.write_string('[${es.file_id},')
+			append_json_string(mut sb, es.signature)
+			sb.write_u8(`]`)
+		} else {
+			sb.write_string('[${es.file_id},')
+			append_json_string(mut sb, es.signature)
+			sb.write_string(',true]')
+		}
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
 fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first bool) bool {
 	mut first := start_first
 
@@ -376,58 +552,19 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 	}
 
 	if p.root.len > 0 {
-		first = write_key_sep(mut sb, first, 'root')
-		sb.write_u8(`[`)
-		for i, r in p.root {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			r.write_json(mut sb)
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_root(mut sb, first)
 	}
 
 	if p.file_names.len > 0 {
-		first = write_key_sep(mut sb, first, 'fileNames')
-		sb.write_u8(`[`)
-		for i, name in p.file_names {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			append_json_string(mut sb, name)
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_file_names(mut sb, first)
 	}
 
 	if p.file_infos.len > 0 {
-		first = write_key_sep(mut sb, first, 'fileInfos')
-		sb.write_u8(`[`)
-		for i, fi in p.file_infos {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			fi.write_json(mut sb)
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_file_infos(mut sb, first)
 	}
 
 	if p.file_ids_list.len > 0 {
-		first = write_key_sep(mut sb, first, 'fileIdsList')
-		sb.write_u8(`[`)
-		for i, list in p.file_ids_list {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			sb.write_u8(`[`)
-			for j, fid in list {
-				if j > 0 {
-					sb.write_u8(`,`)
-				}
-				sb.write_string('${fid}')
-			}
-			sb.write_u8(`]`)
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_file_ids_list(mut sb, first)
 	}
 
 	if p.options.len > 0 {
@@ -436,75 +573,23 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 	}
 
 	if p.referenced_map.len > 0 {
-		first = write_key_sep(mut sb, first, 'referencedMap')
-		sb.write_u8(`[`)
-		for i, entry in p.referenced_map {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			sb.write_string('[${entry.file_id},${entry.file_id_list_id}]')
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_referenced_map(mut sb, first)
 	}
 
 	if p.semantic_diagnostics_per_file.len > 0 {
-		first = write_key_sep(mut sb, first, 'semanticDiagnosticsPerFile')
-		sb.write_u8(`[`)
-		for i, sd in p.semantic_diagnostics_per_file {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			if sd.file_id != 0 {
-				sb.write_string('${sd.file_id}')
-			} else if d := sd.diagnostics {
-				d.write_json(mut sb)
-			} else {
-				sb.write_string('0')
-			}
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_semantic_diagnostics(mut sb, first)
 	}
 
 	if p.emit_diagnostics_per_file.len > 0 {
-		first = write_key_sep(mut sb, first, 'emitDiagnosticsPerFile')
-		sb.write_u8(`[`)
-		for i, ed in p.emit_diagnostics_per_file {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			ed.write_json(mut sb)
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_emit_diagnostics(mut sb, first)
 	}
 
 	if p.change_file_set.len > 0 {
-		first = write_key_sep(mut sb, first, 'changeFileSet')
-		sb.write_u8(`[`)
-		for i, fid in p.change_file_set {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			sb.write_string('${fid}')
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_change_file_set(mut sb, first)
 	}
 
 	if p.affected_files_pending_emit.len > 0 {
-		first = write_key_sep(mut sb, first, 'affectedFilesPendingEmit')
-		sb.write_u8(`[`)
-		for i, pe in p.affected_files_pending_emit {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			if pe.emit_kind == 0 {
-				sb.write_string('${pe.file_id}')
-			} else if pe.emit_kind == file_emit_all_dts {
-				sb.write_string('[${pe.file_id}]')
-			} else {
-				sb.write_string('[${pe.file_id},${pe.emit_kind}]')
-			}
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_affected_files(mut sb, first)
 	}
 
 	if p.latest_changed_dts_file.len > 0 {
@@ -513,32 +598,7 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 	}
 
 	if p.emit_signatures.len > 0 {
-		first = write_key_sep(mut sb, first, 'emitSignatures')
-		sb.write_u8(`[`)
-		for i, es in p.emit_signatures {
-			if i > 0 {
-				sb.write_u8(`,`)
-			}
-			if es.signature.len == 0 && !es.no_diff_write && !es.differs_only_in_dts_map
-				&& !es.differs_in_options {
-				sb.write_string('${es.file_id}')
-			} else if es.differs_only_in_dts_map {
-				sb.write_string('[${es.file_id},[]]')
-			} else if es.differs_in_options {
-				sb.write_string('[${es.file_id},[')
-				append_json_string(mut sb, es.signature)
-				sb.write_string(']]')
-			} else if !es.no_diff_write {
-				sb.write_string('[${es.file_id},')
-				append_json_string(mut sb, es.signature)
-				sb.write_u8(`]`)
-			} else {
-				sb.write_string('[${es.file_id},')
-				append_json_string(mut sb, es.signature)
-				sb.write_string(',true]')
-			}
-		}
-		sb.write_u8(`]`)
+		first = p.write_field_emit_signatures(mut sb, first)
 	}
 
 	return first

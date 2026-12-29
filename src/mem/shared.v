@@ -244,7 +244,11 @@ fn new_shared_handle_set_init(homes u32) &SharedHandleSet {
 	total := int(homes) + shared_tail_slots
 	arr_bytes := uint(32) + uint(total + 1) * uint(sizeof(u64))
 	stride := (arr_bytes + 63) & ~uint(63)
-	base_block := alloc_noscan_zero(uint(shared_shards) * stride)
+	total_bytes := uint(shared_shards) * stride
+	base_block := alloc_noscan_zero(total_bytes)
+	if _unlikely_(u64(total_bytes) >= populate_write_min_bytes) {
+		madvise_populate_write(base_block, u64(total_bytes))
+	}
 	mut s := &SharedHandleSet{
 		base_block: base_block
 	}
@@ -948,7 +952,11 @@ fn new_shared_pair_map_init(homes u32) &SharedPairMap {
 	total := int(homes) + shared_tail_slots
 	arr_bytes := uint(32) + uint((total + 1) * 2) * uint(sizeof(u64))
 	stride := (arr_bytes + 63) & ~uint(63)
-	base_block := alloc_noscan_zero(uint(shared_shards) * stride)
+	total_bytes := uint(shared_shards) * stride
+	base_block := alloc_noscan_zero(total_bytes)
+	if _unlikely_(u64(total_bytes) >= populate_write_min_bytes) {
+		madvise_populate_write(base_block, u64(total_bytes))
+	}
 	mut m := &SharedPairMap{
 		base_block: base_block
 	}
