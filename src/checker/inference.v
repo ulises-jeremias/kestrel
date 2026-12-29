@@ -135,7 +135,7 @@ const wim_max_deltas = 32768
 const wim_max_keys_u32 = 65536
 const wim_max_deltas_per_walk = 48
 const wim_max_prior_cands = 24
-const wim_min_steps = u32(8)
+const wim_min_steps = u32(3)
 
 struct WorkerInferMemoSlot {
 mut:
@@ -153,11 +153,14 @@ mut:
 
 struct WorkerInferMemo {
 mut:
-	slots        &WorkerInferMemoSlot = unsafe { nil }
-	deltas       []InferMemoDelta
-	key_pool     []u32
-	key_scratch  []u32
-	long_targets [256]u64
+	slots           &WorkerInferMemoSlot = unsafe { nil }
+	deltas          &InferMemoDelta      = unsafe { nil }
+	key_pool        &u32                 = unsafe { nil }
+	deltas_len      u32
+	key_pool_len    u32
+	key_scratch_len u8
+	key_scratch     [128]u32
+	long_targets    [256]u64
 }
 
 fn free_worker_infer_memo(m &WorkerInferMemo) {
@@ -169,20 +172,25 @@ fn free_worker_infer_memo(m &WorkerInferMemo) {
 		mem.free_noscan(mm.slots)
 		mm.slots = unsafe { nil }
 	}
-	unsafe {
-		mm.deltas.free()
-		mm.key_pool.free()
-		mm.key_scratch.free()
-		free(m)
+	if !isnil(mm.deltas) {
+		mem.free_noscan(mm.deltas)
+		mm.deltas = unsafe { nil }
 	}
+	if !isnil(mm.key_pool) {
+		mem.free_noscan(mm.key_pool)
+		mm.key_pool = unsafe { nil }
+	}
+	mem.free_noscan(m)
 }
 
 @[inline]
 fn (mut c Checker) ensure_worker_infer_memo() &WorkerInferMemo {
 	mut wa := c.relations[0].ensure_worker_rel_arenas_ptr()
 	if isnil(wa.infer_memo) {
-		mut m := &WorkerInferMemo{}
+		mut m := mem.alloc_noscan_item[WorkerInferMemo]()
 		m.slots = mem.alloc_noscan_array[WorkerInferMemoSlot](wim_slots)
+		m.deltas = mem.alloc_noscan_array[InferMemoDelta](wim_max_deltas)
+		m.key_pool = mem.alloc_noscan_array[u32](wim_max_keys_u32)
 		wa.infer_memo = m
 	}
 	return wa.infer_memo
@@ -2641,18 +2649,21 @@ fn wim_fixed_mask(ctx &InferenceContext) u32 {
 
 @[direct_array_access; noinline]
 fn wim_build_key(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId, target mem.TypeId, base_meta u32, fixed_mask u32, has_prior bool) (bool, u64) {
-	m.key_scratch.clear()
+	mut klen := 0
 	n_inf := ctx.inferences.len
 	if n_inf > 8 {
-		m.key_scratch << fixed_mask
+		m.key_scratch[klen] = fixed_mask
+		klen++
 	}
 	for i in 0 .. n_inf {
-		m.key_scratch << u32(ctx.inferences[i].type_parameter)
+		m.key_scratch[klen] = u32(ctx.inferences[i].type_parameter)
+		klen++
 	}
 	if fixed_mask != 0 {
 		for i in 0 .. n_inf {
 			if ctx.inferences[i].is_fixed {
-				m.key_scratch << u32(ctx.inferences[i].inferred_type)
+				m.key_scratch[klen] = u32(ctx.inferences[i].inferred_type)
+				klen++
 			}
 		}
 	}
@@ -2661,43 +2672,53 @@ fn wim_build_key(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId
 		for i in 0 .. n_inf {
 			inf := &ctx.inferences[i]
 			tot += inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len
-			if tot > wim_max_prior_cands {
+			if tot > wim_max_prior_cands || klen + 3 + inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len > 120 {
 				return false, 0
 			}
-			m.key_scratch << u32(inf.candidates.len)
+			m.key_scratch[klen] = u32(inf.candidates.len)
+			klen++
 			for t in inf.candidates {
-				m.key_scratch << u32(t)
+				m.key_scratch[klen] = u32(t)
+				klen++
 			}
-			m.key_scratch << u32(inf.contra_candidates.len)
+			m.key_scratch[klen] = u32(inf.contra_candidates.len)
+			klen++
 			for t in inf.contra_candidates {
-				m.key_scratch << u32(t)
+				m.key_scratch[klen] = u32(t)
+				klen++
 			}
-			m.key_scratch << u32(inf.fallback_candidates.len)
+			m.key_scratch[klen] = u32(inf.fallback_candidates.len)
+			klen++
 			for t in inf.fallback_candidates {
-				m.key_scratch << u32(t)
+				m.key_scratch[klen] = u32(t)
+				klen++
 			}
 		}
 	}
+	m.key_scratch_len = u8(klen)
 	mut h := (u64(u32(source)) << 32) | u64(u32(target))
 	h = fast_mix64(h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
-	for kv in m.key_scratch {
-		h = fast_mix64(h ^ u64(kv))
+	for i in 0 .. klen {
+		h = fast_mix64(h ^ u64(m.key_scratch[i]))
 	}
 	return true, h
 }
 
 @[direct_array_access; inline]
 fn (mut ctx InferenceContext) wim_replay_deltas(m &WorkerInferMemo, delta_start u32, delta_len u16) {
-	if delta_len == 0 {
+	if delta_len == 0 || isnil(m.deltas) {
+		return
+	}
+	start := int(delta_start)
+	end := start + int(delta_len)
+	if end > int(m.deltas_len) {
 		return
 	}
 	ctx.memo_param_hit = true
 	ctx.has_any_candidate = true
-	start := int(delta_start)
-	end := start + int(delta_len)
 	mut a := ctx.ensure_arena_ptr()
 	for i in start .. end {
-		d := m.deltas[i]
+		d := unsafe { m.deltas[i] }
 		idx := int(d.tp_idx)
 		if idx < ctx.inferences.len && !ctx.inferences[idx].is_fixed {
 			match d.bucket {
@@ -2773,48 +2794,60 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 			return
 		}
 	}
-	if (use_key_pool && m.key_pool.len + m.key_scratch.len > wim_max_keys_u32)
-		|| m.deltas.len + total_added > wim_max_deltas {
+	ks_len := int(m.key_scratch_len)
+	if (use_key_pool && int(m.key_pool_len) + ks_len > wim_max_keys_u32)
+		|| int(m.deltas_len) + total_added > wim_max_deltas {
+		m.key_pool_len = 0
+		m.deltas_len = 0
 		unsafe {
-			m.key_pool.len = 0
-			m.deltas.len = 0
 			vmemset(m.slots, 0, wim_slots * int(sizeof(WorkerInferMemoSlot)))
 		}
 	}
 	mut k_start := u32(0)
 	mut k_len := u16(0)
 	if use_key_pool {
-		k_start = u32(m.key_pool.len)
-		k_len = u16(m.key_scratch.len)
-		for kv in m.key_scratch {
-			m.key_pool << kv
+		k_start = m.key_pool_len
+		k_len = u16(ks_len)
+		unsafe {
+			C.memcpy(&m.key_pool[int(k_start)], &m.key_scratch[0], u64(ks_len) * u64(sizeof(u32)))
 		}
+		m.key_pool_len += u32(ks_len)
 	}
-	d_start := u32(m.deltas.len)
+	d_start := m.deltas_len
 	if total_added > 0 {
+		mut d_pos := int(d_start)
 		if !has_prior {
 			for i in 0 .. n_inf {
 				inf := &ctx.inferences[i]
 				for cand in inf.candidates {
-					m.deltas << InferMemoDelta{
-						tp_idx: u16(i)
-						bucket: 0
-						ty:     cand
+					unsafe {
+						m.deltas[d_pos] = InferMemoDelta{
+							tp_idx: u16(i)
+							bucket: 0
+							ty:     cand
+						}
 					}
+					d_pos++
 				}
 				for cand in inf.contra_candidates {
-					m.deltas << InferMemoDelta{
-						tp_idx: u16(i)
-						bucket: 1
-						ty:     cand
+					unsafe {
+						m.deltas[d_pos] = InferMemoDelta{
+							tp_idx: u16(i)
+							bucket: 1
+							ty:     cand
+						}
 					}
+					d_pos++
 				}
 				for cand in inf.fallback_candidates {
-					m.deltas << InferMemoDelta{
-						tp_idx: u16(i)
-						bucket: 2
-						ty:     cand
+					unsafe {
+						m.deltas[d_pos] = InferMemoDelta{
+							tp_idx: u16(i)
+							bucket: 2
+							ty:     cand
+						}
 					}
+					d_pos++
 				}
 			}
 		} else {
@@ -2825,28 +2858,38 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 				bfc := int((pk >> 32) & 0xffff)
 				inf := &ctx.inferences[i]
 				for j in bc .. inf.candidates.len {
-					m.deltas << InferMemoDelta{
-						tp_idx: u16(i)
-						bucket: 0
-						ty:     inf.candidates[j]
+					unsafe {
+						m.deltas[d_pos] = InferMemoDelta{
+							tp_idx: u16(i)
+							bucket: 0
+							ty:     inf.candidates[j]
+						}
 					}
+					d_pos++
 				}
 				for j in bcc .. inf.contra_candidates.len {
-					m.deltas << InferMemoDelta{
-						tp_idx: u16(i)
-						bucket: 1
-						ty:     inf.contra_candidates[j]
+					unsafe {
+						m.deltas[d_pos] = InferMemoDelta{
+							tp_idx: u16(i)
+							bucket: 1
+							ty:     inf.contra_candidates[j]
+						}
 					}
+					d_pos++
 				}
 				for j in bfc .. inf.fallback_candidates.len {
-					m.deltas << InferMemoDelta{
-						tp_idx: u16(i)
-						bucket: 2
-						ty:     inf.fallback_candidates[j]
+					unsafe {
+						m.deltas[d_pos] = InferMemoDelta{
+							tp_idx: u16(i)
+							bucket: 2
+							ty:     inf.fallback_candidates[j]
+						}
 					}
+					d_pos++
 				}
 			}
 		}
+		m.deltas_len = u32(d_pos)
 	}
 	max_rd := if ctx.memo_max_depth > 255 { u32(255) } else { u32(ctx.memo_max_depth) }
 	full_meta := base_meta | (if ctx.memo_depth_capped { u32(1) << 7 } else { u32(0) }) | (max_rd << 16) | (u32(depth & 0x0f) << 24)
@@ -2911,12 +2954,15 @@ fn wim_slot_matches(m &WorkerInferMemo, s &WorkerInferMemoSlot, source mem.TypeI
 	if !use_key_pool {
 		return s.key_len == 0 && s.tp0 == tp0 && s.tp1 == tp1
 	}
-	if int(s.key_len) != m.key_scratch.len {
+	if int(s.key_len) != int(m.key_scratch_len) {
 		return false
 	}
 	ks := int(s.key_start)
+	if ks + int(s.key_len) > int(m.key_pool_len) {
+		return false
+	}
 	for i in 0 .. int(s.key_len) {
-		if m.key_pool[ks + i] != m.key_scratch[i] {
+		if unsafe { m.key_pool[ks + i] } != m.key_scratch[i] {
 			return false
 		}
 	}
@@ -3430,7 +3476,7 @@ fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId,
 				idx := ctx.find_param_index(targ0)
 				if idx >= 0 && !ctx.inferences[idx].is_fixed {
 					sarg0 := c.store.type_list_at(sd.scalar0)
-					if !(ctx.skip_identical && sarg0 == targ0) {
+					if sarg0 != c.store.wildcard_type && !(ctx.skip_identical && sarg0 == targ0) {
 						ctx.add_candidate(idx, sarg0, contravariant)
 					}
 				}
@@ -3455,7 +3501,8 @@ fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId,
 					idx := ctx.find_param_index(targ_i)
 					if idx >= 0 && !ctx.inferences[idx].is_fixed {
 						sarg_i := c.store.type_list_at(sd.scalar0 + ti)
-						if !(ctx.skip_identical && sarg_i == targ_i) {
+						if sarg_i != c.store.wildcard_type
+							&& !(ctx.skip_identical && sarg_i == targ_i) {
 							ctx.add_candidate(idx, sarg_i, contravariant)
 						}
 					}
@@ -5837,6 +5884,55 @@ fn (mut c Checker) create_pass2_fixing_mapper(type_params []mem.TypeId, mut ctx 
 	return m
 }
 
+fn (mut c Checker) create_pass2_call_wild_mapper(type_params []mem.TypeId, mut ctx InferenceContext, has_ret_ctx bool, mut ret_ctx InferenceContext) (MapperId, bool) {
+	mut has_unfixed := false
+	if type_params.len <= 8 {
+		mut s_vals := [8]mem.TypeId{}
+		for idx in 0 .. type_params.len {
+			if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0
+				|| ctx.inferences[idx].fallback_candidates.len > 0 {
+				s_vals[idx] = c.get_inferred_type_at(mut ctx, idx)
+			} else if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
+				|| ret_ctx.inferences[idx].contra_candidates.len > 0
+				|| ret_ctx.inferences[idx].fallback_candidates.len > 0) {
+				s_vals[idx] = c.get_inferred_type_at(mut ret_ctx, idx)
+			} else {
+				s_vals[idx] = c.store.wildcard_type
+				has_unfixed = true
+			}
+		}
+		if !has_unfixed {
+			return nil_mapper_id, false
+		}
+		return c.store.create_type_mapper(type_params, ptr_view(unsafe { &s_vals[0] }, type_params.len)), true
+	}
+	mut vals := []mem.TypeId{cap: type_params.len}
+	for idx in 0 .. type_params.len {
+		if ctx.inferences[idx].candidates.len > 0 || ctx.inferences[idx].contra_candidates.len > 0
+			|| ctx.inferences[idx].fallback_candidates.len > 0 {
+			vals << c.get_inferred_type_at(mut ctx, idx)
+		} else if has_ret_ctx && (ret_ctx.inferences[idx].candidates.len > 0
+			|| ret_ctx.inferences[idx].contra_candidates.len > 0
+			|| ret_ctx.inferences[idx].fallback_candidates.len > 0) {
+			vals << c.get_inferred_type_at(mut ret_ctx, idx)
+		} else {
+			vals << c.store.wildcard_type
+			has_unfixed = true
+		}
+	}
+	if !has_unfixed {
+		unsafe {
+			vals.free()
+		}
+		return nil_mapper_id, false
+	}
+	m := c.store.create_type_mapper(type_params, vals)
+	unsafe {
+		vals.free()
+	}
+	return m, true
+}
+
 fn (c &Checker) return_context_preserves_literals(con mem.TypeId) bool {
 	if con == mem.nil_type_id {
 		return false
@@ -7026,6 +7122,9 @@ fn (mut c Checker) run_sig_pass1(call_expr mem.NodeId, sig_id mem.SignatureId, s
 fn (mut c Checker) run_sig_pass2(sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, has_rest bool, report_errors bool, has_ret_ctx bool, mut ret_ctx InferenceContext, mut ctx InferenceContext, mut rs SigResolveBuffers) (bool, bool) {
 	mut mapper1 := nil_mapper_id
 	mut mapper1_built := false
+	mut wild_mapper := nil_mapper_id
+	mut wild_mapper_built := false
+	mut has_wild_unfixed := false
 	mut had_ctx_sensitive := false
 	mut pass2_has_uninferred := false
 	for idx in 0 .. ctx.inferences.len {
@@ -7098,13 +7197,25 @@ fn (mut c Checker) run_sig_pass2(sig_id mem.SignatureId, type_params []mem.TypeI
 		if suppress_p2 {
 			c.suppressed_diag_hit = false
 		}
+		mut call_ctx_p_ty := ctx_p_ty
+		if !is_def_gen && arg_sk2_k == .call_expression && c.ctx_has_type_param(mut ctx, ctx_p_ty)
+			&& c.is_callable_param_type(ctx_p_ty) {
+			if !wild_mapper_built {
+				wild_mapper, has_wild_unfixed = c.create_pass2_call_wild_mapper(type_params,
+					mut ctx, has_ret_ctx, mut ret_ctx)
+				wild_mapper_built = true
+			}
+			if has_wild_unfixed {
+				call_ctx_p_ty = c.instantiate_type(p_ty, wild_mapper)
+			}
+		}
 		arg_ty := if is_def_gen {
-			c.instantiate_generic_arg_to_contextual_sig(rs.pass1_args[i], ctx_p_ty)
+			c.instantiate_generic_arg_to_contextual_sig(rs.pass1_args[i], call_ctx_p_ty)
 		} else {
-			raw_arg_ty := c.check_expression_for_call(arg, ctx_p_ty, !suppress_p2)
-			if c.sf.kind(arg) == .call_expression && c.is_callable_param_type(ctx_p_ty)
+			raw_arg_ty := c.check_expression_for_call(arg, call_ctx_p_ty, !suppress_p2)
+			if c.sf.kind(arg) == .call_expression && c.is_callable_param_type(call_ctx_p_ty)
 				&& c.has_generic_call_signature(raw_arg_ty) {
-				c.instantiate_generic_arg_to_contextual_sig(raw_arg_ty, ctx_p_ty)
+				c.instantiate_generic_arg_to_contextual_sig(raw_arg_ty, call_ctx_p_ty)
 			} else {
 				raw_arg_ty
 			}
@@ -7149,6 +7260,7 @@ fn (mut c Checker) run_sig_pass2(sig_id mem.SignatureId, type_params []mem.TypeI
 			if has_more_ctx {
 				mapper1 = c.create_pass2_fixing_mapper(type_params, mut ctx, has_ret_ctx,
 					mut ret_ctx)
+				wild_mapper_built = false
 			}
 		}
 	}
