@@ -446,6 +446,44 @@ const r2 = idFn(b);
 		ictx.free()
 	}
 
+	// Stress WorkerInferMemo delta pool & slot eviction across fresh InferenceContexts
+	tp2 := store.alloc_raw_type(checker.TypeData{
+		kind:  .type_parameter
+		flags: checker.tf_type_parameter
+	})
+	tp3 := store.alloc_raw_type(checker.TypeData{
+		kind:  .type_parameter
+		flags: checker.tf_type_parameter
+	})
+	for iter in 0 .. 1200 {
+		p_name := atoms.intern('p_${iter}')
+		dyn_tgt := c.create_anonymous_object_type([
+			checker.new_property_info(p_name, tp),
+			checker.new_property_info(atoms.intern('b'), tp2),
+			checker.new_property_info(atoms.intern('c'), tp3),
+			checker.new_property_info(atoms.intern('k'), store.string_type),
+		], []mem.SignatureId{}, []mem.SignatureId{}, []checker.IndexInfo{}, checker.of_anonymous)
+		dyn_src := c.create_anonymous_object_type([
+			checker.new_property_info(p_name, store.number_type),
+			checker.new_property_info(atoms.intern('b'), store.string_type),
+			checker.new_property_info(atoms.intern('c'), store.boolean_type),
+			checker.new_property_info(atoms.intern('k'), store.string_type),
+		], []mem.SignatureId{}, []mem.SignatureId{}, []checker.IndexInfo{}, checker.of_anonymous)
+		for _ in 0 .. 2 {
+			mut ictx := c.create_inference_context([tp, tp2, tp3])
+			c.infer_types(mut ictx, dyn_src, dyn_tgt, false, 0)
+			inferred := c.get_inferred_types(mut ictx)
+			assert inferred.len == 3
+			assert inferred[0] == store.number_type
+			assert inferred[1] == store.string_type
+			assert inferred[2] == store.boolean_type
+			unsafe {
+				inferred.free()
+			}
+			ictx.free()
+		}
+	}
+
 	c.free()
 	unsafe {
 		free(c)
@@ -464,4 +502,61 @@ const r2 = idFn(b);
 		free(sf_ptr)
 	}
 	atoms.free()
+}
+
+fn test_pr2b_pipe_distinct_until_changed_contextual_call_inference() {
+	src := '
+interface Array<T> { push(...items: T[]): number; }
+type Partial<T> = { [P in keyof T]?: T[P] };
+interface Unsubscribable { unsubscribe(): void; }
+interface Observer<TValue, TError> {
+	next: (value: TValue) => void;
+	error: (err: TError) => void;
+	complete: () => void;
+}
+interface Subscribable<TValue, TError> {
+	subscribe(observer: Partial<Observer<TValue, TError>>): Unsubscribable;
+}
+interface Observable<TValue, TError> extends Subscribable<TValue, TError> {
+	pipe<T1, E1>(
+		op1: (source: Subscribable<TValue, TError>) => Subscribable<T1, E1>,
+	): Observable<T1, E1>;
+}
+type MonoTypeOperatorFunction<TValue, TError> = (
+	source: Subscribable<TValue, TError>,
+) => Subscribable<TValue, TError>;
+
+declare function observable<TValue, TError = unknown>(
+	sub: (observer: Observer<TValue, TError>) => void,
+): Observable<TValue, TError>;
+
+declare function distinctUntilChanged<TValue, TError>(
+	compare?: (a: TValue, b: TValue) => boolean,
+): MonoTypeOperatorFunction<TValue, TError>;
+
+declare function distinctUntilDeepChanged<TValue, TError>(): MonoTypeOperatorFunction<TValue, TError>;
+
+function runTests() {
+	const s1 = observable<number, never>((obs) => { obs.next(1); });
+	const results1: number[] = [];
+	const d1 = s1.pipe(distinctUntilChanged());
+	d1.subscribe({ next: (value) => results1.push(value) });
+
+	const s2 = observable<{ a: number; b: { c: string } }, never>((obs) => {
+		obs.next({ a: 1, b: { c: "x" } });
+	});
+	const results2: { a: number; b: { c: string } }[] = [];
+	const d2 = s2.pipe(distinctUntilDeepChanged());
+	d2.subscribe({ next: (value) => results2.push(value) });
+
+	const badResults: string[] = [];
+	d1.subscribe({ next: (value) => badResults.push(value) });
+}
+'
+	res := pr2_assert_mode_parity([Pr2FileSpec{
+		name: 'pipe_ops.ts'
+		src:  src
+	}], pr2_strict_jsx_opts())
+	assert res.diagnostics.len == 1, 'expected exactly 1 TS2345 error on badResults.push(value), got ${res.diagnostics.len}: ${res.diagnostics.map(it.message)}'
+	assert res.diagnostics[0].code == 2345, 'expected TS2345, got ${res.diagnostics[0].code}'
 }
