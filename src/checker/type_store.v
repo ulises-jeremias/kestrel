@@ -1047,7 +1047,6 @@ fn fast_mix64(x u64) u64 {
 pub struct FastSharedPairCache {
 mut:
 	slots          &u64 = unsafe { nil }
-	chunk_states   &u64 = unsafe { nil }
 	bucket_mask    u64
 	spill_enabled  bool = true
 	owns_slots     bool = true
@@ -1072,16 +1071,19 @@ fn alloc_aligned64_u64(count int) (&u64, bool) {
 	return mem.alloc_noscan_array[u64](n), false
 }
 
-fn alloc_aligned64_u64_unzeroed(count int) (&u64, bool) {
+fn alloc_aligned64_u64_mmap(count int) (&u64, bool) {
 	n := if count <= 0 { 1 } else { count }
 	$if (linux || macos) && !freestanding && !syscalls {
 		bytes := uint(n) * uint(sizeof(u64))
-		mut raw := voidptr(nil)
-		if unsafe { C.posix_memalign(&raw, uint(64), bytes) } == 0 && !isnil(raw) {
-			return unsafe { &u64(raw) }, false
+		raw := unsafe {
+			C.mmap(nil, bytes, C.PROT_READ | C.PROT_WRITE, C.MAP_PRIVATE | C.MAP_ANONYMOUS,
+				-1, 0)
+		}
+		if !isnil(raw) && raw != voidptr(C.MAP_FAILED) {
+			return unsafe { &u64(raw) }, true
 		}
 	}
-	return mem.alloc_noscan_array[u64](n), false
+	return alloc_aligned64_u64(n)
 }
 
 pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
@@ -1089,27 +1091,41 @@ pub fn new_fast_shared_pair_cache(pow2_slots int) &FastSharedPairCache {
 		return &FastSharedPairCache{}
 	}
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
-	if eff_slots >= 524_288 {
-		slots, mmap_backed := alloc_aligned64_u64_unzeroed(eff_slots * 2)
-		num_chunks := (eff_slots >> 2) >> 10
-		num_words := (num_chunks + 31) >> 5
-		chunk_states := mem.alloc_noscan_array[u64](if num_words <= 0 { 1 } else { num_words })
-		return &FastSharedPairCache{
-			slots:         slots
-			chunk_states:  chunk_states
-			bucket_mask:   u64((eff_slots >> 2) - 1)
-			spill_enabled: true
-			owns_slots:    true
-			mmap_backed:   mmap_backed
-		}
+	slots, mmap_backed := if eff_slots >= 4096 {
+		alloc_aligned64_u64_mmap(eff_slots * 2)
+	} else {
+		alloc_aligned64_u64(eff_slots * 2)
 	}
-	slots, mmap_backed := alloc_aligned64_u64(eff_slots * 2)
 	return &FastSharedPairCache{
 		slots:         slots
 		bucket_mask:   u64((eff_slots >> 2) - 1)
 		spill_enabled: true
 		owns_slots:    true
 		mmap_backed:   mmap_backed
+	}
+}
+
+fn new_fast_shared_pair_cache_in_slice(slots voidptr, pow2_slots int, overflow_opt bool) &FastSharedPairCache {
+	if pow2_slots <= 0 {
+		return &FastSharedPairCache{
+			overflow_opt: overflow_opt
+		}
+	}
+	if isnil(slots) {
+		return if overflow_opt {
+			new_fast_shared_pair_cache_with_overflow(pow2_slots)
+		} else {
+			new_fast_shared_pair_cache(pow2_slots)
+		}
+	}
+	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
+	return &FastSharedPairCache{
+		slots:         unsafe { &u64(slots) }
+		bucket_mask:   u64((eff_slots >> 2) - 1)
+		spill_enabled: true
+		owns_slots:    false
+		mmap_backed:   false
+		overflow_opt:  overflow_opt
 	}
 }
 
@@ -1126,80 +1142,17 @@ pub fn new_fast_shared_pair_cache_nospill(pow2_slots int) &FastSharedPairCache {
 		}
 	}
 	eff_slots := if pow2_slots < 4 { 4 } else { pow2_slots }
-	if eff_slots >= 524_288 {
-		slots, mmap_backed := alloc_aligned64_u64_unzeroed(eff_slots * 2)
-		num_chunks := (eff_slots >> 2) >> 10
-		num_words := (num_chunks + 31) >> 5
-		chunk_states := mem.alloc_noscan_array[u64](if num_words <= 0 { 1 } else { num_words })
-		return &FastSharedPairCache{
-			slots:         slots
-			chunk_states:  chunk_states
-			bucket_mask:   u64((eff_slots >> 2) - 1)
-			spill_enabled: false
-			owns_slots:    true
-			mmap_backed:   mmap_backed
-		}
+	slots, mmap_backed := if eff_slots >= 4096 {
+		alloc_aligned64_u64_mmap(eff_slots * 2)
+	} else {
+		alloc_aligned64_u64(eff_slots * 2)
 	}
-	slots, mmap_backed := alloc_aligned64_u64(eff_slots * 2)
 	return &FastSharedPairCache{
 		slots:         slots
 		bucket_mask:   u64((eff_slots >> 2) - 1)
 		spill_enabled: false
 		owns_slots:    true
 		mmap_backed:   mmap_backed
-	}
-}
-
-@[noinline]
-fn wait_chunk_ready_slow(chunk_states &u64, chunk u64) {
-	w_ptr := unsafe { &chunk_states[chunk >> 5] }
-	shift := u64((chunk & 31) << 1)
-	for {
-		st := (mem.atomic_load_acq_u64(w_ptr) >> shift) & u64(3)
-		if st == 2 {
-			return
-		}
-	}
-}
-
-@[noinline]
-fn (mut c FastSharedPairCache) ensure_chunk_ready_slow(chunk u64) {
-	w_ptr := unsafe { &c.chunk_states[chunk >> 5] }
-	shift := u64((chunk & 31) << 1)
-	mask := u64(3) << shift
-	for {
-		old_w := mem.atomic_load_acq_u64(w_ptr)
-		st := (old_w >> shift) & u64(3)
-		if st == 2 {
-			return
-		}
-		if st == 0 {
-			if mem.atomic_cas_acq_rel_u64(w_ptr, old_w, old_w | (u64(1) << shift)) {
-				base_slot := chunk << 13
-				unsafe {
-					C.memset(voidptr(&c.slots[base_slot]), 0, 65536)
-				}
-				for {
-					w := mem.atomic_load_rlx_u64(w_ptr)
-					nw := (w & ~mask) | (u64(2) << shift)
-					if mem.atomic_cas_acq_rel_u64(w_ptr, w, nw) {
-						break
-					}
-				}
-				return
-			}
-		}
-	}
-}
-
-@[inline]
-fn (mut c FastSharedPairCache) ensure_chunk_ready(b_idx u64) {
-	if !isnil(c.chunk_states) {
-		chunk := b_idx >> 10
-		st := (mem.atomic_load_acq_u64(unsafe { &c.chunk_states[chunk >> 5] }) >> ((chunk & 31) << 1)) & u64(3)
-		if _unlikely_(st != 2) {
-			c.ensure_chunk_ready_slow(chunk)
-		}
 	}
 }
 
@@ -1283,28 +1236,14 @@ fn (c &FastSharedPairCache) get_spill(h u64, b_idx u64, key u64) ?u32 {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
 		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
-		mut check_b2 := true
-		if !isnil(c.chunk_states) {
-			chunk2 := b2 >> 10
-			st2 := (mem.atomic_load_acq_u64(unsafe { &c.chunk_states[chunk2 >> 5] }) >> ((chunk2 & 31) << 1)) & u64(3)
-			if _unlikely_(st2 != 2) {
-				if st2 == 0 {
-					check_b2 = false
-				} else {
-					wait_chunk_ready_slow(c.chunk_states, chunk2)
-				}
+		s_ptr := unsafe { &c.slots[b2 * 8] }
+		for p in 0 .. 4 {
+			k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
+			if k == key {
+				return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
 			}
-		}
-		if check_b2 {
-			s_ptr := unsafe { &c.slots[b2 * 8] }
-			for p in 0 .. 4 {
-				k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
-				if k == key {
-					return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
-				}
-				if k == 0 {
-					return none
-				}
+			if k == 0 {
+				return none
 			}
 		}
 	}
@@ -1321,16 +1260,6 @@ pub fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	}
 	h := fast_pair_hash(key)
 	b_idx := h & c.bucket_mask
-	if !isnil(c.chunk_states) {
-		chunk := b_idx >> 10
-		st := (mem.atomic_load_acq_u64(unsafe { &c.chunk_states[chunk >> 5] }) >> ((chunk & 31) << 1)) & u64(3)
-		if _unlikely_(st != 2) {
-			if st == 0 {
-				return none
-			}
-			wait_chunk_ready_slow(c.chunk_states, chunk)
-		}
-	}
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
 		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
@@ -1353,16 +1282,6 @@ pub fn (c &FastSharedPairCache) get_with_hash(key u64, h u64) ?u32 {
 		return none
 	}
 	b_idx := h & c.bucket_mask
-	if !isnil(c.chunk_states) {
-		chunk := b_idx >> 10
-		st := (mem.atomic_load_acq_u64(unsafe { &c.chunk_states[chunk >> 5] }) >> ((chunk & 31) << 1)) & u64(3)
-		if _unlikely_(st != 2) {
-			if st == 0 {
-				return none
-			}
-			wait_chunk_ready_slow(c.chunk_states, chunk)
-		}
-	}
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
 		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
@@ -1384,7 +1303,6 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(h u64, b_idx u64, key u64, va
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
 		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
-		c.ensure_chunk_ready(b2)
 		s_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. 4 {
 			k_ptr := unsafe { s_ptr + p }
@@ -1418,7 +1336,6 @@ pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	}
 	h := fast_pair_hash(key)
 	b_idx := h & c.bucket_mask
-	c.ensure_chunk_ready(b_idx)
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
 		k_ptr := unsafe { s_ptr + p }
@@ -1449,7 +1366,6 @@ pub fn (mut c FastSharedPairCache) insert_or_get_hashed(key u64, h u64, val u32)
 		return val
 	}
 	b_idx := h & c.bucket_mask
-	c.ensure_chunk_ready(b_idx)
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
 		k_ptr := unsafe { s_ptr + p }
@@ -1479,7 +1395,6 @@ fn (mut c FastSharedPairCache) put_spill(h u64, b_idx u64, key u64, val u32) {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
 		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
-		c.ensure_chunk_ready(b2)
 		s2_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. 4 {
 			k_ptr := unsafe { s2_ptr + p }
@@ -1510,7 +1425,6 @@ pub fn (mut c FastSharedPairCache) put_hashed(key u64, h u64, val u32) {
 		return
 	}
 	b_idx := h & c.bucket_mask
-	c.ensure_chunk_ready(b_idx)
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
 	for p in 0 .. 4 {
 		k_ptr := unsafe { s_ptr + p }
@@ -1540,33 +1454,12 @@ pub fn (c &FastSharedPairCache) count() u64 {
 	}
 	total_buckets := c.bucket_mask + 1
 	mut n := u64(0)
-	if !isnil(c.chunk_states) {
-		total_chunks := total_buckets >> 10
-		for ch := u64(0); ch < total_chunks; ch++ {
-			st := (mem.atomic_load_acq_u64(unsafe { &c.chunk_states[ch >> 5] }) >> ((ch & 31) << 1)) & u64(3)
-			if st != 2 {
-				continue
-			}
-			b_start := ch << 10
-			b_end := b_start + 1024
-			for b := b_start; b < b_end; b++ {
-				off := b * 8
-				for p in 0 .. 4 {
-					v := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 4 + u64(p)] })
-					if (v & (u64(1) << 32)) != 0 {
-						n++
-					}
-				}
-			}
-		}
-	} else {
-		for b := u64(0); b < total_buckets; b++ {
-			off := b * 8
-			for p in 0 .. 4 {
-				v := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 4 + u64(p)] })
-				if (v & (u64(1) << 32)) != 0 {
-					n++
-				}
+	for b := u64(0); b < total_buckets; b++ {
+		off := b * 8
+		for p in 0 .. 4 {
+			v := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 4 + u64(p)] })
+			if (v & (u64(1) << 32)) != 0 {
+				n++
 			}
 		}
 	}
@@ -1601,10 +1494,6 @@ pub fn (mut c FastSharedPairCache) free() {
 		c.overflow = unsafe { nil }
 	}
 	c.overflow_state = 0
-	if !isnil(c.chunk_states) {
-		mem.free_noscan(c.chunk_states)
-		c.chunk_states = unsafe { nil }
-	}
 	if !isnil(c.slots) {
 		if c.owns_slots {
 			if c.mmap_backed {
@@ -2238,10 +2127,12 @@ pub mut:
 	builtin_arr_map_fn     u64
 	builtin_arr_foreach_fn u64
 
-	// Instantiation counter & single-mmap slab arena
+	// Instantiation counter & single-mmap slab / shared-cache arenas
 	instantiation_count u64
 	arena_base          voidptr = unsafe { nil }
 	arena_reserve_bytes u64
+	shared_caches_base  voidptr = unsafe { nil }
+	shared_caches_bytes u64
 	freed               bool
 }
 
@@ -2475,8 +2366,28 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		2048
 	})
-	st.shared_single_tr_cache = new_fast_shared_pair_cache(n_tr1)
-	st.shared_pair_tr_cache = new_fast_shared_pair_cache(n_tr2)
+	total_cache_bytes := (u64(n_tr1) + u64(n_tr2) + u64(n_fmc) + u64(n_inst) +
+		u64(n_sig_inst) + u64(n_fpu) + u64(n_fpi) + u64(n_fsmp) + u64(n_fmrg) + u64(n_farr) +
+		u64(n_rsym) + u64(n_dts)) * 16
+	mut cache_base := voidptr(nil)
+	$if (linux || macos) && !freestanding && !syscalls {
+		if total_cache_bytes > 0 {
+			raw := unsafe {
+				C.mmap(nil, uint(total_cache_bytes), C.PROT_READ | C.PROT_WRITE,
+					C.MAP_PRIVATE | C.MAP_ANONYMOUS, -1, 0)
+			}
+			if !isnil(raw) && raw != voidptr(C.MAP_FAILED) {
+				cache_base = raw
+				st.shared_caches_base = raw
+				st.shared_caches_bytes = total_cache_bytes
+			}
+		}
+	}
+	mut cache_off := u64(0)
+	st.shared_single_tr_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_tr1) * 16), n_tr1, false)
+	st.shared_pair_tr_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_tr2) * 16), n_tr2, false)
 	st.shared_members_set = mem.new_shared_handle_set(if is_small {
 		64
 	} else if is_med_lo {
@@ -2484,9 +2395,12 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		2048
 	})
-	st.fast_members_cache = new_fast_shared_pair_cache_with_overflow(n_fmc)
-	st.shared_inst_cache = new_fast_shared_pair_cache_with_overflow(n_inst)
-	st.shared_sig_inst_cache = new_fast_shared_pair_cache_with_overflow(n_sig_inst)
+	st.fast_members_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_fmc) * 16), n_fmc, true)
+	st.shared_inst_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_inst) * 16), n_inst, true)
+	st.shared_sig_inst_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_sig_inst) * 16), n_sig_inst, true)
 	st.shared_union_set = mem.new_shared_handle_set(if is_small {
 		64
 	} else if is_med_lo {
@@ -2496,7 +2410,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		2048
 	})
-	st.fast_pair_union_cache = new_fast_shared_pair_cache_with_overflow(n_fpu)
+	st.fast_pair_union_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_fpu) * 16), n_fpu, true)
 	st.shared_intersection_set = mem.new_shared_handle_set_with_cap(if is_small {
 		16
 	} else if is_med_lo {
@@ -2506,7 +2421,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		1024
 	})
-	st.fast_pair_isect_cache = new_fast_shared_pair_cache(n_fpi)
+	st.fast_pair_isect_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_fpi) * 16), n_fpi, false)
 	st.shared_tuple_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
 		16
 	} else {
@@ -2519,7 +2435,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		512
 	})
-	st.fast_simple_mapper = new_fast_shared_pair_cache(n_fsmp)
+	st.fast_simple_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_fsmp) * 16), n_fsmp, false)
 	st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(if is_small || is_med_lo {
 		16
 	} else if is_med {
@@ -2527,7 +2444,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		512
 	})
-	st.fast_merged_mapper = new_fast_shared_pair_cache(n_fmrg)
+	st.fast_merged_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_fmrg) * 16), n_fmrg, false)
 	st.shared_array_mapper = mem.new_shared_handle_set_with_cap(if is_small {
 		16
 	} else if is_med_lo {
@@ -2537,7 +2455,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		2048
 	})
-	st.fast_array_mapper = new_fast_shared_pair_cache(n_farr)
+	st.fast_array_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_farr) * 16), n_farr, false)
 	st.shared_alias_inst_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
 		16
 	} else if is_med {
@@ -2565,9 +2484,14 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		32
 	})
 	st.shared_sig_mat_map = mem.new_shared_pair_map_with_cap(16)
-	st.shared_resolved_sym_cache = new_fast_shared_pair_cache_with_overflow(n_rsym)
+	st.shared_resolved_sym_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_rsym) * 16), n_rsym, true)
 	if n_dts > 0 {
-		st.shared_dts_node_types = new_fast_shared_pair_cache(n_dts)
+		st.shared_dts_node_types = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+			mut &cache_off, u64(n_dts) * 16), n_dts, false)
+	}
+	if !isnil(cache_base) && cache_off != total_cache_bytes {
+		panic('TypeStore shared cache arena mismatch: ${cache_off} != ${total_cache_bytes}')
 	}
 }
 
@@ -7482,6 +7406,17 @@ pub fn (mut st TypeStore) free() {
 				free(st.shared_dts_node_types)
 				st.shared_dts_node_types = nil
 			}
+		}
+		if !isnil(st.shared_caches_base) {
+			$if (linux || macos) && !freestanding && !syscalls {
+				if st.shared_caches_bytes > 0 {
+					unsafe {
+						C.munmap(st.shared_caches_base, uint(st.shared_caches_bytes))
+					}
+				}
+			}
+			st.shared_caches_base = unsafe { nil }
+			st.shared_caches_bytes = 0
 		}
 	} else {
 		st.resolved_sym_cache.free()
