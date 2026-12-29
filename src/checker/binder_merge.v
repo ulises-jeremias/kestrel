@@ -99,6 +99,8 @@ fn (mut a SymbolDeclArena) free() {
 	}
 }
 
+pub const use_inline_dlen1 = false
+
 pub struct CompactGlobalSymbol {
 pub mut:
 	flags         binder.SymbolFlags
@@ -112,6 +114,7 @@ pub mut:
 	parent        GlobalSymbolId
 	export_symbol GlobalSymbolId
 	is_builtin    bool
+	decl_inline   bool
 }
 
 pub struct GlobalSymbolData {
@@ -365,12 +368,59 @@ pub fn (env &ProgramEnv) symbol_name(id GlobalSymbolId) string {
 	return env.atom_text(env.symbols[id].name_atom)
 }
 
+@[direct_array_access]
+pub fn (env &ProgramEnv) file_idx_for_global_sym(id GlobalSymbolId) int {
+	gid_u := u32(id)
+	n_files := env.file_sym_base.len
+	if id == nil_global_symbol_id || !env.identity_local_to_global
+		|| int(gid_u) >= env.local_to_global_cap || n_files == 0 {
+		return -1
+	}
+	mut lo := 0
+	mut hi := n_files - 1
+	mut ans := -1
+	for lo <= hi {
+		mid := (lo + hi) >> 1
+		if env.file_sym_base[mid] <= gid_u {
+			ans = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if ans >= 0 && gid_u < env.file_sym_base[ans] + env.file_sym_len[ans] {
+		return ans
+	}
+	return -1
+}
+
+@[direct_array_access; inline]
+fn (env &ProgramEnv) inline_decl(id GlobalSymbolId, cs &CompactGlobalSymbol) ?SymbolDecl {
+	f_idx := env.file_idx_for_global_sym(id)
+	if f_idx < 0 || f_idx >= env.files.len {
+		return none
+	}
+	fid := env.files[f_idx].file_id
+	local_sym := mem.SymbolId(u32(id) - env.file_sym_base[f_idx])
+	return SymbolDecl{
+		file_id:   fid
+		node:      mem.NodeId(cs.decl_start)
+		local_sym: local_sym
+	}
+}
+
 @[direct_array_access; inline]
 pub fn (env &ProgramEnv) symbol_decls(id GlobalSymbolId) []SymbolDecl {
 	if id == nil_global_symbol_id || int(id) >= env.symbols.len {
 		return unsafe { empty_symbol_decls }
 	}
 	cs := unsafe { &env.symbols[id] }
+	if _unlikely_(cs.decl_inline) {
+		if d0 := env.inline_decl(id, cs) {
+			return [d0]
+		}
+		return unsafe { empty_symbol_decls }
+	}
 	return env.decl_arena.get_span(cs.decl_start, cs.decl_len)
 }
 
@@ -401,6 +451,9 @@ pub fn (env &ProgramEnv) symbol_decl_first(id GlobalSymbolId) ?SymbolDecl {
 	if cs.decl_len == 0 {
 		return none
 	}
+	if cs.decl_inline {
+		return env.inline_decl(id, cs)
+	}
 	c_idx := int(cs.decl_start >> 20)
 	off := int(cs.decl_start & 0xfffff)
 	if c_idx >= env.decl_arena.chunks.len {
@@ -422,6 +475,12 @@ pub fn (env &ProgramEnv) symbol_decls_into(id GlobalSymbolId, mut out []SymbolDe
 	cs := unsafe { &env.symbols[id] }
 	d_len := int(cs.decl_len)
 	if d_len <= 0 {
+		return
+	}
+	if cs.decl_inline {
+		if d0 := env.inline_decl(id, cs) {
+			out << d0
+		}
 		return
 	}
 	c_idx := int(cs.decl_start >> 20)
@@ -447,6 +506,9 @@ pub fn (env &ProgramEnv) symbol_decl_at(id GlobalSymbolId, idx int) ?SymbolDecl 
 	if u32(idx) >= cs.decl_len {
 		return none
 	}
+	if cs.decl_inline {
+		return env.inline_decl(id, cs)
+	}
 	c_idx := int(cs.decl_start >> 20)
 	off := int(cs.decl_start & 0xfffff) + idx
 	if c_idx >= env.decl_arena.chunks.len {
@@ -468,24 +530,9 @@ pub fn (env &ProgramEnv) symbol_file_index(id GlobalSymbolId) int {
 	if cs.value_file != mem.nil_file_id {
 		return env.file_index(cs.value_file)
 	}
-	gid_u := u32(id)
-	n_files := env.file_sym_base.len
-	if int(gid_u) < env.local_to_global_cap && n_files > 0 {
-		mut lo := 0
-		mut hi := n_files - 1
-		mut ans := -1
-		for lo <= hi {
-			mid := (lo + hi) >> 1
-			if env.file_sym_base[mid] <= gid_u {
-				ans = mid
-				lo = mid + 1
-			} else {
-				hi = mid - 1
-			}
-		}
-		if ans >= 0 && gid_u < env.file_sym_base[ans] + env.file_sym_len[ans] {
-			return ans
-		}
+	f_idx := env.file_idx_for_global_sym(id)
+	if f_idx >= 0 {
+		return f_idx
 	}
 	if first := env.symbol_decl_first(id) {
 		return env.file_index(first.file_id)
@@ -508,6 +555,11 @@ pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
 	}
 	cs := unsafe { &env.symbols[id] }
 	sname := env.atom_text(cs.name_atom)
+	decls := if cs.decl_inline {
+		if d0 := env.inline_decl(id, cs) { [d0] } else { unsafe { empty_symbol_decls } }
+	} else {
+		env.decl_arena.get_span(cs.decl_start, cs.decl_len)
+	}
 	return GlobalSymbolData{
 		id:            id
 		flags:         cs.flags
@@ -515,7 +567,7 @@ pub fn (env &ProgramEnv) get_symbol(id GlobalSymbolId) GlobalSymbolData {
 		name:          sname
 		value_file:    cs.value_file
 		value_decl:    cs.value_decl
-		declarations:  env.decl_arena.get_span(cs.decl_start, cs.decl_len)
+		declarations:  decls
 		first_member:  cs.first_member
 		last_member:   0
 		first_export:  cs.first_export
@@ -1412,9 +1464,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 							seen_global_nodes.clear()
 						}
 						if g_sym := env.get_export(agid, glob_kw_atom) {
-							g_decls := env.symbol_decls(g_sym)
-							g_node := if g_decls.len > 0 {
-								g_decls[0].node
+							g_node := if d0 := env.symbol_decl_first(g_sym) {
+								d0.node
 							} else {
 								mem.nil_node_id
 							}
@@ -1424,9 +1475,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 							env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
 						}
 						if g_sym2 := env.get_export(agid, glob_internal_atom) {
-							g_decls2 := env.symbol_decls(g_sym2)
-							g_node2 := if g_decls2.len > 0 {
-								g_decls2[0].node
+							g_node2 := if d0 := env.symbol_decl_first(g_sym2) {
+								d0.node
 							} else {
 								mem.nil_node_id
 							}
@@ -1985,34 +2035,50 @@ fn (mut env ProgramEnv) merge_huge_file_worker(bf &binder.BoundFile, fid mem.Fil
 		lsym := unsafe { &bf_syms[s_i] }
 		d_len := lsym.decl_len
 		mut d_start := u32(0)
+		mut d_inl := false
 		if d_len > 0 {
-			if _unlikely_(isnil(decl_data) || decl_len + int(d_len) > decl_cap) {
-				rem := sym_n - s_i + int(d_len)
-				want := if rem > (1 << 20) { 1 << 20 } else { rem }
-				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(want, decl_c_idx,
-					decl_data, decl_len)
-				decl_len = 0
-				decl_base = decl_c_idx << 20
-			}
-			d_start = decl_base | u32(decl_len)
-			mut decl_dst := unsafe { decl_data + decl_len }
-			decl_len += int(d_len)
-			if _likely_(d_len == 1) {
-				unsafe {
-					*decl_dst = SymbolDecl{
-						file_id:   fid
-						node:      mem.NodeId(lsym.decl_start)
-						local_sym: lsym_id
-					}
-				}
+			if use_inline_dlen1 && _likely_(d_len == 1) {
+				d_start = lsym.decl_start
+				d_inl = true
 			} else {
-				unsafe {
-					src_ptr := bf_decl_nodes + lsym.decl_start
-					for i in 0 .. int(d_len) {
-						decl_dst[i] = SymbolDecl{
+				if _unlikely_(isnil(decl_data) || decl_len + int(d_len) > decl_cap) {
+					rem := if use_inline_dlen1 {
+						int(d_len)
+					} else {
+						sym_n - s_i + int(d_len)
+					}
+					want := if rem > (1 << 20) {
+						1 << 20
+					} else if use_inline_dlen1 && rem < 4096 {
+						4096
+					} else {
+						rem
+					}
+					decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(want, decl_c_idx,
+						decl_data, decl_len)
+					decl_len = 0
+					decl_base = decl_c_idx << 20
+				}
+				d_start = decl_base | u32(decl_len)
+				mut decl_dst := unsafe { decl_data + decl_len }
+				decl_len += int(d_len)
+				if _likely_(d_len == 1) {
+					unsafe {
+						*decl_dst = SymbolDecl{
 							file_id:   fid
-							node:      src_ptr[i]
+							node:      mem.NodeId(lsym.decl_start)
 							local_sym: lsym_id
+						}
+					}
+				} else {
+					unsafe {
+						src_ptr := bf_decl_nodes + lsym.decl_start
+						for i in 0 .. int(d_len) {
+							decl_dst[i] = SymbolDecl{
+								file_id:   fid
+								node:      src_ptr[i]
+								local_sym: lsym_id
+							}
 						}
 					}
 				}
@@ -2049,6 +2115,7 @@ fn (mut env ProgramEnv) merge_huge_file_worker(bf &binder.BoundFile, fid mem.Fil
 				nil_global_symbol_id
 			}
 			sym_ep.is_builtin = false
+			sym_ep.decl_inline = d_inl
 			sym_ep++
 		}
 	}
@@ -2127,13 +2194,18 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 			if sym_n < 2 {
 				continue
 			}
-			file_max_decls := sym_n + bf.decl_arena.len
+			file_max_decls := if use_inline_dlen1 {
+				bf.decl_arena.len
+			} else {
+				sym_n + bf.decl_arena.len
+			}
 			if _unlikely_(file_max_decls > (1 << 20)) {
 				env.merge_huge_file_worker(bf, fid, sym_base, sym_n, &decl_c_idx, &decl_base,
 					&decl_data, &decl_len, &decl_cap, mut w_out, mut edge_cur, env_syms)
 				continue
 			}
-			if _unlikely_(isnil(decl_data) || decl_len + file_max_decls > decl_cap) {
+			if _unlikely_(file_max_decls > 0
+				&& (isnil(decl_data) || decl_len + file_max_decls > decl_cap)) {
 				decl_c_idx, decl_data, decl_cap = env.refill_worker_decls(file_max_decls,
 					decl_c_idx, decl_data, decl_len)
 				decl_len = 0
@@ -2160,7 +2232,11 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 				lsym := unsafe { &bf_syms[s_i] }
 				d_len := lsym.decl_len
 				mut d_start := u32(0)
-				if _likely_(d_len == 1) {
+				mut d_inl := false
+				if use_inline_dlen1 && _likely_(d_len == 1) {
+					d_start = lsym.decl_start
+					d_inl = true
+				} else if _likely_(d_len == 1) {
 					d_start = decl_base | u32(decl_len)
 					unsafe {
 						decl_data[decl_len] = SymbolDecl{
@@ -2215,6 +2291,7 @@ fn (mut env ProgramEnv) merge_symbols_worker(merge_order &int, huge_len int, hea
 						nil_global_symbol_id
 					}
 					sym_ep.is_builtin = false
+					sym_ep.decl_inline = d_inl
 					sym_ep++
 				}
 			}
@@ -2442,9 +2519,8 @@ fn (mut env ProgramEnv) merge_into_global_symbol(atom mem.AtomId, src_gid Global
 			return
 		}
 		env.merge_symbol_data(existing, src_gid, true)
-		src_decls := env.symbol_decls(src_gid)
-		if src_decls.len > 0 {
-			ls := src_decls[0].local_sym
+		if d0 := env.symbol_decl_first(src_gid) {
+			ls := d0.local_sym
 			if ls != mem.nil_symbol_id {
 				env.set_global_by_idx(f_idx, ls, existing)
 			}
@@ -2500,11 +2576,7 @@ fn (env &ProgramEnv) can_symbols_merge(a GlobalSymbolId, b GlobalSymbolId) bool 
 
 fn (mut env ProgramEnv) report_merge_conflict(src_gid GlobalSymbolId) {
 	sym := env.symbols[src_gid]
-	decls := env.symbol_decls(src_gid)
-	if decls.len == 0 {
-		return
-	}
-	d0 := decls[0]
+	d0 := env.symbol_decl_first(src_gid) or { return }
 	sf := env.source_file(d0.file_id)
 	if isnil(sf) {
 		return
@@ -2529,33 +2601,45 @@ fn (mut env ProgramEnv) merge_symbol_data_ex(dst GlobalSymbolId, src GlobalSymbo
 		env.symbols[dst].value_file = env.symbols[src].value_file
 		env.symbols[dst].value_decl = env.symbols[src].value_decl
 	}
-	src_decls := env.decl_arena.get_span(env.symbols[src].decl_start, env.symbols[src].decl_len)
-	if src_decls.len > 0 {
-		old_dst := env.decl_arena.get_span(env.symbols[dst].decl_start, env.symbols[dst].decl_len)
-		m_start, m_len := env.decl_arena.alloc_span(old_dst.len + src_decls.len)
-		merged := env.decl_arena.get_span(m_start, m_len)
-		prepend := prepend_aug_overloads && (dst_flags & (binder.sym_function | binder.sym_method)) != 0
-			&& (src_flags & (binder.sym_function | binder.sym_method)) != 0
-		unsafe {
-			if prepend {
-				C.memcpy(merged.data, src_decls.data, uint(src_decls.len) * sizeof(SymbolDecl))
-				if old_dst.len > 0 {
-					C.memcpy(&SymbolDecl(merged.data) + src_decls.len, old_dst.data, uint(old_dst.len) * sizeof(SymbolDecl))
+	src_cs := env.symbols[src]
+	dst_cs := env.symbols[dst]
+	if src_cs.decl_len > 0 {
+		mut src_buf := []SymbolDecl{cap: int(src_cs.decl_len)}
+		env.symbol_decls_into(src, mut src_buf)
+		mut dst_buf := []SymbolDecl{cap: int(dst_cs.decl_len)}
+		env.symbol_decls_into(dst, mut dst_buf)
+		if src_buf.len > 0 {
+			m_start, m_len := env.decl_arena.alloc_span(dst_buf.len + src_buf.len)
+			merged := env.decl_arena.get_span(m_start, m_len)
+			prepend := prepend_aug_overloads
+				&& (dst_flags & (binder.sym_function | binder.sym_method)) != 0
+				&& (src_flags & (binder.sym_function | binder.sym_method)) != 0
+			unsafe {
+				if prepend {
+					C.memcpy(merged.data, src_buf.data, uint(src_buf.len) * sizeof(SymbolDecl))
+					if dst_buf.len > 0 {
+						C.memcpy(&SymbolDecl(merged.data) + src_buf.len, dst_buf.data, uint(dst_buf.len) * sizeof(SymbolDecl))
+					}
+				} else {
+					if dst_buf.len > 0 {
+						C.memcpy(merged.data, dst_buf.data, uint(dst_buf.len) * sizeof(SymbolDecl))
+					}
+					C.memcpy(&SymbolDecl(merged.data) + dst_buf.len, src_buf.data, uint(src_buf.len) * sizeof(SymbolDecl))
 				}
-			} else {
-				if old_dst.len > 0 {
-					C.memcpy(merged.data, old_dst.data, uint(old_dst.len) * sizeof(SymbolDecl))
+			}
+			env.symbols[dst].decl_start = m_start
+			env.symbols[dst].decl_len = m_len
+			env.symbols[dst].decl_inline = false
+			for d in src_buf {
+				f_idx := env.file_index(d.file_id)
+				if d.local_sym != mem.nil_symbol_id {
+					env.set_global_by_idx(f_idx, d.local_sym, dst)
 				}
-				C.memcpy(&SymbolDecl(merged.data) + old_dst.len, src_decls.data, uint(src_decls.len) * sizeof(SymbolDecl))
 			}
 		}
-		env.symbols[dst].decl_start = m_start
-		env.symbols[dst].decl_len = m_len
-		for d in src_decls {
-			f_idx := env.file_index(d.file_id)
-			if d.local_sym != mem.nil_symbol_id {
-				env.set_global_by_idx(f_idx, d.local_sym, dst)
-			}
+		unsafe {
+			src_buf.free()
+			dst_buf.free()
 		}
 	}
 	mut meid := env.symbols[src].first_member
@@ -2628,11 +2712,7 @@ fn (mut env ProgramEnv) follow_reexport_alias(sym_id GlobalSymbolId) GlobalSymbo
 		if cur == nil_global_symbol_id || (env.symbols[cur].flags & binder.sym_alias) == 0 {
 			return cur
 		}
-		decls := env.symbol_decls(cur)
-		if decls.len == 0 {
-			return cur
-		}
-		d := decls[0]
+		d := env.symbol_decl_first(cur) or { return cur }
 		sf := env.source_file(d.file_id)
 		if isnil(sf) {
 			return cur
@@ -2866,7 +2946,14 @@ fn (mut env ProgramEnv) lookup_module_export_for_merge(mod_gid GlobalSymbolId, e
 			}
 		}
 	}
-	for d in env.symbol_decls(mod_gid) {
+	mut mod_decls := []SymbolDecl{cap: env.symbol_decl_count(mod_gid)}
+	env.symbol_decls_into(mod_gid, mut mod_decls)
+	defer {
+		unsafe {
+			mod_decls.free()
+		}
+	}
+	for d in mod_decls {
 		sf := env.source_file(d.file_id)
 		if isnil(sf) {
 			continue
