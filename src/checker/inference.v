@@ -811,55 +811,6 @@ pub fn (mut c Checker) create_inference_context(type_params []mem.TypeId) Infere
 	}
 }
 
-fn (mut c Checker) acquire_inference_context(type_params []mem.TypeId) InferenceContext {
-	if c.inf_ctx_used < c.inf_ctx_pool.len {
-		mut match_idx := -1
-		limit := if c.inf_ctx_used + 4 < c.inf_ctx_pool.len {
-			c.inf_ctx_used + 4
-		} else {
-			c.inf_ctx_pool.len
-		}
-		for k in c.inf_ctx_used .. limit {
-			cand := &c.inf_ctx_pool[k]
-			if cand.inferences.len == type_params.len && type_params.len > 0 {
-				mut all_eq := true
-				for i, tp in type_params {
-					if cand.inferences[i].type_parameter != tp {
-						all_eq = false
-						break
-					}
-				}
-				if all_eq {
-					match_idx = k
-					break
-				}
-			}
-		}
-		if match_idx > c.inf_ctx_used {
-			tmp := c.inf_ctx_pool[c.inf_ctx_used]
-			c.inf_ctx_pool[c.inf_ctx_used] = c.inf_ctx_pool[match_idx]
-			c.inf_ctx_pool[match_idx] = tmp
-		}
-		mut ctx := c.inf_ctx_pool[c.inf_ctx_used]
-		c.inf_ctx_used++
-		c.init_pooled_inference_context(mut ctx, type_params, match_idx >= 0)
-		return ctx
-	}
-	c.inf_ctx_used++
-	return c.create_inference_context(type_params)
-}
-
-fn (mut c Checker) release_inference_context(mut ctx InferenceContext) {
-	if c.inf_ctx_used > 0 {
-		c.inf_ctx_used--
-		if c.inf_ctx_used < c.inf_ctx_pool.len {
-			c.inf_ctx_pool[c.inf_ctx_used] = ctx
-			return
-		}
-	}
-	ctx.free()
-}
-
 @[direct_array_access; inline; noalloc]
 fn (ctx &InferenceContext) find_param_index(tp mem.TypeId) int {
 	for i in 0 .. ctx.inferences.len {
@@ -975,11 +926,16 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		return c0 == 2
 	}
 	mut ty := ty_in
+	only_single_tr := d_in.kind == .type_reference && d_in.scalar1 == 1
+	mut unwrapped_pure_tr := only_single_tr
 	if d_in.kind == .type_reference || d_in.kind == .evolving_array {
 		for _ in 0 .. 6 {
 			cur_d := if ty == ty_in { d_in } else { c.store.get(ty) }
 			if cur_d.kind == .type_reference {
 				if cur_d.scalar1 == 0 {
+					if unwrapped_pure_tr {
+						c.store.set_tp_var_bits(ty_in, 4)
+					}
 					return false
 				}
 				if cur_d.scalar1 == 1 {
@@ -988,6 +944,7 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 					break
 				}
 			} else if cur_d.kind == .evolving_array {
+				unwrapped_pure_tr = false
 				ty = cur_d.type0
 			} else {
 				break
@@ -997,19 +954,29 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 			}
 			nd := c.store.get(ty)
 			if (nd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+				if unwrapped_pure_tr && ty != ty_in {
+					c.store.set_tp_var_bits(ty_in, 4)
+				}
 				return false
 			}
 			if nd.kind == .type_parameter {
-				return ctx.find_param_index(ty) >= 0
+				hit := ctx.find_param_index(ty) >= 0
+				if ty != ty_in {
+					ctx.has_tp_fast_set(ty_in, if hit { u8(2) } else { u8(3) })
+				}
+				return hit
 			}
 			if (c.store.known_tp_var_mask_from_data(ty, nd) & 4) != 0 {
+				if unwrapped_pure_tr && ty != ty_in {
+					c.store.set_tp_var_bits(ty_in, 4)
+				}
 				return false
 			}
 		}
 	}
 	d0 := if ty == ty_in { d_in } else { c.store.get(ty) }
 	if (d0.kind == .type_reference && d0.scalar1 >= 2 && d0.scalar1 <= 4)
-		|| (d0.kind == .union && d0.scalar1 <= 4) {
+		|| ((d0.kind == .union || d0.kind == .intersection) && d0.scalar1 <= 4) {
 		mut all_const := true
 		mut has_any_tp := false
 		for i in 0 .. d0.scalar1 {
@@ -1032,6 +999,9 @@ fn (mut c Checker) ctx_has_type_param_nonprim(mut ctx InferenceContext, ty_in me
 		if all_const {
 			if !has_any_tp {
 				c.store.set_tp_var_bits(ty, 4)
+				if unwrapped_pure_tr && ty != ty_in {
+					c.store.set_tp_var_bits(ty_in, 4)
+				}
 			} else {
 				ctx.has_tp_fast_set(ty_in, 3)
 			}
@@ -5973,6 +5943,7 @@ fn (mut c Checker) run_sig_pass1(call_expr mem.NodeId, sig_id mem.SignatureId, s
 			|| (has_rest && i >= int(sig_params_len) - 1
 				&& c.param_uses_const_type_param(c.get_sig_param_type_raw(sig_id, sig_params_len - 1),
 					type_params))
+		mut p_known_no_tp := false
 		arg_ty := if !use_const && pre_arg_types.len == args.len
 			&& pre_arg_types[i] != mem.nil_type_id {
 			pre_arg_types[i]
@@ -6003,7 +5974,8 @@ fn (mut c Checker) run_sig_pass1(call_expr mem.NodeId, sig_id mem.SignatureId, s
 			}
 			c.check_object_literal_ex(binder.skip_parentheses(c.sf, arg), ctx_obj_p1, true)
 		} else {
-			mut ctx_p1 := if !c.ctx_has_type_param(mut ctx, p_ty) { p_ty } else { mem.nil_type_id }
+			p_known_no_tp = !c.ctx_has_type_param(mut ctx, p_ty)
+			mut ctx_p1 := if p_known_no_tp { p_ty } else { mem.nil_type_id }
 			if ctx_p1 == mem.nil_type_id && ret_mapper != nil_mapper_id {
 				ctx_p1 = c.get_sig_ret_ctx_mapper_p1_ctx(mut ctx, p_ty, arg, ret_mapper,
 					type_params)
@@ -6027,15 +5999,17 @@ fn (mut c Checker) run_sig_pass1(call_expr mem.NodeId, sig_id mem.SignatureId, s
 			}
 		}
 		rs.pass1_args[i] = arg_ty
-		if c.is_callable_param_type(p_ty) && c.ctx_has_type_param(mut ctx, p_ty)
+		if c.is_callable_param_type(p_ty) && !p_known_no_tp && c.ctx_has_type_param(mut ctx, p_ty)
 			&& c.has_generic_call_signature(arg_ty) {
 			rs.deferred_generic[i] = true
 			rs.had_ctx_sensitive = true
 			continue
 		}
-		ctx.skip_identical = false
-		c.infer_types(mut ctx, arg_ty, p_ty, false, 0)
-		ctx.skip_identical = true
+		if !p_known_no_tp {
+			ctx.skip_identical = false
+			c.infer_types(mut ctx, arg_ty, p_ty, false, 0)
+			ctx.skip_identical = true
+		}
 	}
 	ctx.skip_identical = false
 	c.infer_rest_tuple_arg(mut ctx, sig_id, type_params, args, rs.pass1_args, empty_view[mem.TypeId]())
