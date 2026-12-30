@@ -838,6 +838,15 @@ pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
 // FilePartTracker: Large-file helper splitting for --fast tail latency
 // ============================================================================
 
+pub struct ActiveBytePart {
+pub mut:
+	start_pos i32
+	end_pos   i32
+	active    bool
+	diags     []diag.Diagnostic
+	recheck   bool
+}
+
 pub struct ActivePartJob {
 pub mut:
 	mu                    sync.Mutex
@@ -851,6 +860,7 @@ pub mut:
 	start_pos             i32
 	end_pos               i32
 	helped                bool
+	helper_parts          []ActiveBytePart
 	stmts                 []mem.NodeId
 	total_stmts           int
 	next_stmt             u64
@@ -1706,13 +1716,92 @@ pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len 
 	}
 	mut s := t.slots[worker_id]
 	s.mu.lock()
+	for i in 0 .. s.helper_parts.len {
+		unsafe {
+			s.helper_parts[i].diags.free()
+		}
+	}
+	s.helper_parts.clear()
 	s.file_idx = file_idx
 	s.start_pos = 0
 	s.end_pos = text_len
 	s.helped = false
 	s.total_stmts = 0
+	s.active_helpers = 0
+	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
+	s.helper_recheck = false
 	s.closing = false
 	s.mu.unlock()
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) advance_file_pos(worker_id int, cur_pos i32) {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	if s.file_idx >= 0 && cur_pos > s.start_pos {
+		s.start_pos = if cur_pos < s.end_pos { cur_pos } else { s.end_pos }
+	}
+	s.mu.unlock()
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) advance_stolen_part_pos(part StolenPart, cur_pos i32) bool {
+	if part.slot_idx < 0 || part.slot_idx >= t.slots.len || part.part_idx < 0 {
+		return false
+	}
+	mut s := t.slots[part.slot_idx]
+	s.mu.lock()
+	if s.file_idx != part.file_idx || s.closing || part.part_idx >= s.helper_parts.len {
+		s.mu.unlock()
+		return false
+	}
+	mut hp := unsafe { &s.helper_parts[part.part_idx] }
+	if !hp.active {
+		s.mu.unlock()
+		return false
+	}
+	if cur_pos > hp.start_pos {
+		hp.start_pos = if cur_pos < hp.end_pos { cur_pos } else { hp.end_pos }
+	}
+	keep_going := cur_pos < hp.end_pos
+	s.mu.unlock()
+	return keep_going
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) finish_stolen_part(part StolenPart, diags []diag.Diagnostic, needs_recheck bool) {
+	if part.slot_idx < 0 || part.slot_idx >= t.slots.len || part.part_idx < 0 {
+		return
+	}
+	mut s := t.slots[part.slot_idx]
+	mut completed := false
+	s.mu.lock()
+	if s.file_idx == part.file_idx && part.part_idx < s.helper_parts.len {
+		mut hp := unsafe { &s.helper_parts[part.part_idx] }
+		if hp.active {
+			hp.active = false
+			for d in diags {
+				hp.diags << d
+			}
+			hp.recheck = needs_recheck
+			if !isnil(t.in_flight) && part.file_idx >= 0 {
+				mem.atomic_sub_acq_rel_u64(unsafe { t.in_flight + part.file_idx }, 1)
+			}
+			if s.active_helpers > 0 {
+				s.active_helpers--
+			}
+			completed = true
+		}
+	}
+	s.mu.unlock()
+	if completed && mem.atomic_sub_acq_rel_u64(&s.active_helpers_atomic, 1) == 0 {
+		C.pthread_mutex_lock(&s.done_mu)
+		C.pthread_cond_signal(&s.done_cond)
+		C.pthread_mutex_unlock(&s.done_mu)
+	}
 }
 
 @[direct_array_access]
@@ -1722,10 +1811,97 @@ pub fn (mut t FilePartTracker) end_file(worker_id int) i32 {
 	}
 	mut s := t.slots[worker_id]
 	s.mu.lock()
+	s.closing = true
 	s.file_idx = -1
 	end_p := s.end_pos
+	for i in 0 .. s.helper_parts.len {
+		unsafe {
+			s.helper_parts[i].diags.free()
+		}
+	}
+	s.helper_parts.clear()
+	s.active_helpers = 0
+	s.helper_recheck = false
 	s.mu.unlock()
 	return end_p
+}
+
+// end_file_with_diags waits for active byte-range helpers to finish, merges helper diagnostics
+// deterministically in ascending byte-offset order, and resets the slot.
+@[direct_array_access]
+pub fn (mut t FilePartTracker) end_file_with_diags(worker_id int) (i32, []diag.Diagnostic, bool) {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return -1, []diag.Diagnostic{}, false
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	s.closing = true
+	need_wait := mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
+	s.mu.unlock()
+	if need_wait {
+		for _ in 0 .. 32 {
+			if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
+				break
+			}
+		}
+		if mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
+			C.pthread_mutex_lock(&s.done_mu)
+			for mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
+				C.pthread_cond_wait(&s.done_cond, &s.done_mu)
+			}
+			C.pthread_mutex_unlock(&s.done_mu)
+		}
+	}
+	s.mu.lock()
+	end_p := s.end_pos
+	mut out := []diag.Diagnostic{}
+	mut recheck := false
+	n_parts := s.helper_parts.len
+	if n_parts > 0 {
+		mut order := []int{cap: n_parts}
+		for i in 0 .. n_parts {
+			order << i
+		}
+		// Insertion sort by (start_pos, part_idx) keeps diagnostic merge order deterministic
+		// even when recursively split helper parts finish out of order.
+		for i in 1 .. n_parts {
+			key := order[i]
+			key_pos := s.helper_parts[key].start_pos
+			mut j := i - 1
+			for j >= 0 {
+				prev := order[j]
+				prev_pos := s.helper_parts[prev].start_pos
+				if prev_pos < key_pos || (prev_pos == key_pos && prev < key) {
+					break
+				}
+				order[j + 1] = prev
+				j--
+			}
+			order[j + 1] = key
+		}
+		for pi in order {
+			for d in s.helper_parts[pi].diags {
+				out << d
+			}
+			if s.helper_parts[pi].recheck {
+				recheck = true
+			}
+		}
+		unsafe {
+			order.free()
+		}
+		for i in 0 .. n_parts {
+			unsafe {
+				s.helper_parts[i].diags.free()
+			}
+		}
+		s.helper_parts.clear()
+	}
+	s.file_idx = -1
+	s.active_helpers = 0
+	s.helper_recheck = false
+	s.mu.unlock()
+	return end_p, out, recheck
 }
 
 @[direct_array_access]
@@ -2429,7 +2605,7 @@ pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight 
 	} else if min_ast_score < 4096 {
 		min_ast_score = 4096
 	}
-	allow_stmts := rem_files <= 2 || rem_files <= int(threads)
+	allow_stmts := true
 	mut kind, mut idx, mut score := t.pick_best_work(min_ast_score, true, false, allow_stmts)
 	if idx >= 0 && rem_files > 2 && kind == .stmts && score < 65536 {
 		kind, idx, score = t.pick_best_work(min_ast_score, true, false, false)
@@ -2447,27 +2623,107 @@ pub:
 	file_idx  int
 	start_pos i32
 	end_pos   i32
+	slot_idx  int = -1
+	part_idx  int = -1
 }
 
-pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
-	for mut s in t.slots {
-		s.mu.lock()
-		if s.file_idx >= 0 && !s.helped && s.total_stmts == 0 && (s.end_pos - s.start_pos) >= min_bytes {
-			mid := s.start_pos + (s.end_pos - s.start_pos) / 2
-			orig_end := s.end_pos
-			fidx := s.file_idx
-			s.helped = true
-			if !isnil(t.in_flight) {
-				mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
+@[direct_array_access; inline]
+fn largest_byte_part_locked(s &ActivePartJob) (bool, int, i32, i32, i32) {
+	mut best_owner := true
+	mut best_part_idx := -1
+	mut best_start := s.start_pos
+	mut best_end := s.end_pos
+	mut best_size := if best_end > best_start { best_end - best_start } else { i32(0) }
+	for pi in 0 .. s.helper_parts.len {
+		hp := s.helper_parts[pi]
+		if !hp.active {
+			continue
+		}
+		hsz := if hp.end_pos > hp.start_pos { hp.end_pos - hp.start_pos } else { i32(0) }
+		if hsz > best_size {
+			best_owner = false
+			best_part_idx = pi
+			best_start = hp.start_pos
+			best_end = hp.end_pos
+			best_size = hsz
+		}
+	}
+	return best_owner, best_part_idx, best_start, best_end, best_size
+}
+
+@[direct_array_access]
+fn (mut t FilePartTracker) try_split_slot(si int, eff_min i32) ?StolenPart {
+	mut s := t.slots[si]
+	s.mu.lock()
+	if s.file_idx >= 0 && !s.closing && s.total_stmts == 0 {
+		best_owner, best_part_idx, best_start, best_end, best_size := largest_byte_part_locked(s)
+		if best_size >= eff_min {
+			mid := best_start + best_size / 2
+			if mid > best_start && mid < best_end {
+				if best_owner {
+					s.end_pos = mid
+				} else {
+					s.helper_parts[best_part_idx].end_pos = mid
+				}
+				new_part_idx := s.helper_parts.len
+				s.helper_parts << ActiveBytePart{
+					start_pos: mid
+					end_pos:   best_end
+					active:    true
+				}
+				fidx := s.file_idx
+				s.helped = true
+				s.active_helpers++
+				mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
+				if !isnil(t.in_flight) {
+					mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
+				}
+				s.mu.unlock()
+				return StolenPart{
+					file_idx:  fidx
+					start_pos: mid
+					end_pos:   best_end
+					slot_idx:  si
+					part_idx:  new_part_idx
+				}
 			}
-			s.mu.unlock()
-			return StolenPart{
-				file_idx:  fidx
-				start_pos: mid
-				end_pos:   orig_end
+		}
+	}
+	s.mu.unlock()
+	return none
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
+	eff_min := if min_bytes < 2 { i32(2) } else { min_bytes }
+	// Pick the slot with the largest remaining byte part across owner and active helpers.
+	mut best_slot := -1
+	mut best_slot_size := i32(0)
+	for si in 0 .. t.slots.len {
+		mut s := t.slots[si]
+		s.mu.lock()
+		if s.file_idx >= 0 && !s.closing && s.total_stmts == 0 {
+			_, _, _, _, sz := largest_byte_part_locked(s)
+			if sz >= eff_min && sz > best_slot_size {
+				best_slot = si
+				best_slot_size = sz
 			}
 		}
 		s.mu.unlock()
+	}
+	if best_slot >= 0 {
+		if part := t.try_split_slot(best_slot, eff_min) {
+			return part
+		}
+	}
+	// Fallback scan if the chosen slot shrank concurrently before re-locking.
+	for si in 0 .. t.slots.len {
+		if si == best_slot {
+			continue
+		}
+		if part := t.try_split_slot(si, eff_min) {
+			return part
+		}
 	}
 	return none
 }
@@ -2496,6 +2752,10 @@ pub fn (mut t FilePartTracker) free() {
 		unsafe {
 			C.pthread_cond_destroy(&s.done_cond)
 			C.pthread_mutex_destroy(&s.done_mu)
+			for i in 0 .. s.helper_parts.len {
+				s.helper_parts[i].diags.free()
+			}
+			s.helper_parts.free()
 			s.helper_diags.free()
 		}
 		$if !gcboehm ? {

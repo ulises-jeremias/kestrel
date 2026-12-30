@@ -1,5 +1,6 @@
 module mem
 
+import simd
 import sync
 import sync.stdatomic
 
@@ -654,27 +655,102 @@ fn (s &SharedHandleSet) find_ctx_inner(hash u32, ctx voidptr, eq fn (voidptr, u3
 	m := mix_hash32(hash)
 	shard_idx := shared_shard_of(m)
 	sh := unsafe { &s.shards[shard_idx] }
+	target_h := simd.splat_u32x4(hash)
+	zero4 := simd.U32x4{}
 	mut g := atomic_load_acq_u64(&sh.gen)
 	for {
 		arr := unsafe { *(&sh.arrs[0] + int(g)) }
 		slots := arr.slots_ptr()
+		total := arr.total
 		mut idx := int(m & arr.mask)
-		for {
-			cur := atomic_load_acq_u64(unsafe { &slots[idx] })
-			existing := u32(cur)
-			if _unlikely_(existing == 0) {
-				if cur == set_slot_frozen {
-					g = wait_set_gen_slow(&sh.gen, g)
-					break
+		// Fast scalar probe on home slot (common 1-probe hit/empty path avoids 3 extra loads).
+		c_home := atomic_load_acq_u64(unsafe { &slots[idx] })
+		e_home := u32(c_home)
+		if _unlikely_(e_home == 0) {
+			if c_home == set_slot_frozen {
+				g = wait_set_gen_slow(&sh.gen, g)
+				continue
+			}
+			return 0
+		}
+		if u32(c_home >> 32) == hash && eq(ctx, e_home) {
+			return e_home
+		}
+		idx++
+		// 4-slot SIMD hash filter using Acquire loads (TSan-clean, ARM64-safe).
+		for idx + 4 <= total {
+			c0 := atomic_load_acq_u64(unsafe { &slots[idx] })
+			c1 := atomic_load_acq_u64(unsafe { &slots[idx + 1] })
+			c2 := atomic_load_acq_u64(unsafe { &slots[idx + 2] })
+			c3 := atomic_load_acq_u64(unsafe { &slots[idx + 3] })
+			his := simd.u32x4(u32(c0 >> 32), u32(c1 >> 32), u32(c2 >> 32), u32(c3 >> 32))
+			los := simd.u32x4(u32(c0), u32(c1), u32(c2), u32(c3))
+			if his.eq(target_h).or(los.eq(zero4)).any() {
+				e0 := u32(c0)
+				if e0 == 0 {
+					if c0 == set_slot_frozen {
+						g = wait_set_gen_slow(&sh.gen, g)
+						break
+					}
+					return 0
 				}
-				return 0
+				if u32(c0 >> 32) == hash && eq(ctx, e0) {
+					return e0
+				}
+				e1 := u32(c1)
+				if e1 == 0 {
+					if c1 == set_slot_frozen {
+						g = wait_set_gen_slow(&sh.gen, g)
+						break
+					}
+					return 0
+				}
+				if u32(c1 >> 32) == hash && eq(ctx, e1) {
+					return e1
+				}
+				e2 := u32(c2)
+				if e2 == 0 {
+					if c2 == set_slot_frozen {
+						g = wait_set_gen_slow(&sh.gen, g)
+						break
+					}
+					return 0
+				}
+				if u32(c2 >> 32) == hash && eq(ctx, e2) {
+					return e2
+				}
+				e3 := u32(c3)
+				if e3 == 0 {
+					if c3 == set_slot_frozen {
+						g = wait_set_gen_slow(&sh.gen, g)
+						break
+					}
+					return 0
+				}
+				if u32(c3 >> 32) == hash && eq(ctx, e3) {
+					return e3
+				}
 			}
-			if u32(cur >> 32) == hash && eq(ctx, existing) {
-				return existing
-			}
-			idx++
-			if (idx & 7) == 0 {
+			idx += 4
+			if (idx & 4) == 0 && idx + 8 < total {
 				C.kestrel_prefetch_read(unsafe { &slots[idx + 8] })
+			}
+		}
+		if idx + 4 > total {
+			for idx <= total {
+				cur := atomic_load_acq_u64(unsafe { &slots[idx] })
+				existing := u32(cur)
+				if _unlikely_(existing == 0) {
+					if cur == set_slot_frozen {
+						g = wait_set_gen_slow(&sh.gen, g)
+						break
+					}
+					return 0
+				}
+				if u32(cur >> 32) == hash && eq(ctx, existing) {
+					return existing
+				}
+				idx++
 			}
 		}
 	}
