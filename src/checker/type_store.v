@@ -2668,6 +2668,7 @@ pub mut:
 	shared_simple_mapper          &mem.SharedPairMap   = unsafe { nil }
 	fast_simple_mapper            &FastSharedPairCache = unsafe { nil }
 	simple_mapper_l1              [32]&SimpleMapperL1Slot
+	array_mapper_l1               [32]&SimpleMapperL1Slot
 	merged_mapper_map             mem.SwissMapU64[MapperId]
 	shared_merged_mapper          &mem.SharedPairMap   = unsafe { nil }
 	fast_merged_mapper            &FastSharedPairCache = unsafe { nil }
@@ -2828,6 +2829,7 @@ pub mut:
 }
 
 const simple_mapper_l1_slots = 1024
+const array_mapper_l1_slots = 512
 
 struct SimpleMapperL1Slot {
 mut:
@@ -6820,20 +6822,164 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 }
 
 @[noinline]
-fn (mut st TypeStore) create_array_mapper_local(h u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
-	mut ctx := StoreMapperCtx{
-		st:      unsafe { st }
-		sources: sources
-		targets: targets
-		n:       n
+fn (mut st TypeStore) ensure_array_mapper_l1(lane u32) ?&SimpleMapperL1Slot {
+	if lane >= max_slab_tls_lanes {
+		return none
 	}
-	if existing := st.array_mapper_map.get(h) {
-		if eq_array_mapper_cb(voidptr(&ctx), u32(existing)) {
-			return existing
+	mut p := if st.shared {
+		unsafe { &SimpleMapperL1Slot(voidptr(mem.atomic_load_acq_u64(&u64(&st.array_mapper_l1[lane])))) }
+	} else {
+		st.array_mapper_l1[lane]
+	}
+	if isnil(p) {
+		p = mem.alloc_noscan_array[SimpleMapperL1Slot](array_mapper_l1_slots)
+		unsafe {
+			C.memset(p, 0, u64(array_mapper_l1_slots) * sizeof(SimpleMapperL1Slot))
+		}
+		if st.shared {
+			if !mem.atomic_cas_acq_rel_u64(unsafe { &u64(&st.array_mapper_l1[lane]) },
+				0, u64(voidptr(p))) {
+				mem.free_noscan(p)
+				return unsafe { &SimpleMapperL1Slot(voidptr(mem.atomic_load_acq_u64(&u64(&st.array_mapper_l1[lane])))) }
+			}
+		} else {
+			st.array_mapper_l1[lane] = p
 		}
 	}
-	mid := MapperId(alloc_array_mapper_cb(voidptr(&ctx)))
+	return p
+}
+
+@[inline; unsafe]
+fn (st &TypeStore) array_mapper_l1_ptr(lane u32) &SimpleMapperL1Slot {
+	if _unlikely_(lane >= max_slab_tls_lanes) {
+		return unsafe { &SimpleMapperL1Slot(nil) }
+	}
+	return if st.shared {
+		unsafe { &SimpleMapperL1Slot(voidptr(mem.atomic_load_rlx_u64(&u64(&st.array_mapper_l1[lane])))) }
+	} else {
+		st.array_mapper_l1[lane]
+	}
+}
+
+@[inline]
+fn (mut st TypeStore) array_mapper_l1_put(lane u32, l1_idx int, h u64, mid MapperId) {
+	if mid != nil_mapper_id && lane < max_slab_tls_lanes {
+		if mut l1 := st.ensure_array_mapper_l1(lane) {
+			unsafe {
+				l1[l1_idx] = SimpleMapperL1Slot{
+					key: h
+					mid: u32(mid)
+				}
+			}
+		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut st TypeStore) create_array_mapper_local(h u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
+	lane := checker_slab_lane_id()
+	l1_idx := int(h & u64(array_mapper_l1_slots - 1))
+	l1 := unsafe { st.array_mapper_l1_ptr(lane) }
+	if _likely_(!isnil(l1)) {
+		slot := unsafe { &l1[l1_idx] }
+		if slot.key == h && slot.mid != 0 {
+			md := st.mappers.get_unchecked(slot.mid)
+			if md.kind == .array && md.list_len() == u32(n) {
+				p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+				mut eq := true
+				if n == 2 {
+					diff := unsafe {
+						(u32(p_ptr[0].source) ^ u32(sources[0])) | (u32(p_ptr[0].target) ^ u32(targets[0])) | (u32(p_ptr[1].source) ^ u32(sources[1])) | (u32(p_ptr[1].target) ^ u32(targets[1]))
+					}
+					eq = diff == 0
+				} else if n == 3 {
+					diff := unsafe {
+						(u32(p_ptr[0].source) ^ u32(sources[0])) | (u32(p_ptr[0].target) ^ u32(targets[0])) | (u32(p_ptr[1].source) ^ u32(sources[1])) | (u32(p_ptr[1].target) ^ u32(targets[1])) | (u32(p_ptr[2].source) ^ u32(sources[2])) | (u32(p_ptr[2].target) ^ u32(targets[2]))
+					}
+					eq = diff == 0
+				} else {
+					for i in 0 .. n {
+						pair := unsafe { p_ptr[i] }
+						if pair.source != sources[i] || pair.target != targets[i] {
+							eq = false
+							break
+						}
+					}
+				}
+				if eq {
+					return MapperId(slot.mid)
+				}
+			}
+		}
+	}
+	if st.array_mapper_map.count() > 0 {
+		if existing := st.array_mapper_map.get(h) {
+			md := st.mappers.get_unchecked(u32(existing))
+			if md.kind == .array && md.list_len() == u32(n) {
+				p_ptr := st.mapper_pairs.view_ptr(md.list_start(), u32(n))
+				if !isnil(p_ptr) {
+					mut eq := true
+					for i in 0 .. n {
+						pair := unsafe { p_ptr[i] }
+						if pair.source != sources[i] || pair.target != targets[i] {
+							eq = false
+							break
+						}
+					}
+					if eq {
+						st.array_mapper_l1_put(lane, l1_idx, h, existing)
+						return existing
+					}
+				}
+			}
+		}
+	}
+	p_st := st.mapper_pairs.alloc_zeroed(n)
+	dst := unsafe { &st.mapper_pairs.base[p_st] }
+	mut mask := if n > 64 { ~u64(0) } else { u64(0) }
+	if n == 2 {
+		s0 := sources[0]
+		s1 := sources[1]
+		mask = tp_mask_bit(s0) | tp_mask_bit(s1)
+		unsafe {
+			dst[0] = MapperPair{
+				source: s0
+				target: targets[0]
+			}
+			dst[1] = MapperPair{
+				source: s1
+				target: targets[1]
+			}
+		}
+	} else if n <= 64 {
+		for i in 0 .. n {
+			s := sources[i]
+			mask |= tp_mask_bit(s)
+			unsafe {
+				dst[i] = MapperPair{
+					source: s
+					target: targets[i]
+				}
+			}
+		}
+	} else {
+		for i in 0 .. n {
+			unsafe {
+				dst[i] = MapperPair{
+					source: sources[i]
+					target: targets[i]
+				}
+			}
+		}
+	}
+	mid := MapperId(st.mappers.alloc_one(MapperData{
+		kind:         .array
+		val0:         p_st
+		val1:         u32(n)
+		sources_mask: mask
+	}))
 	st.array_mapper_map.set(h, mid)
+	st.array_mapper_l1_put(lane, l1_idx, h, mid)
 	return mid
 }
 
@@ -9131,6 +9277,10 @@ pub fn (mut st TypeStore) free() {
 		if !isnil(st.simple_mapper_l1[li]) {
 			mem.free_noscan(st.simple_mapper_l1[li])
 			st.simple_mapper_l1[li] = unsafe { nil }
+		}
+		if !isnil(st.array_mapper_l1[li]) {
+			mem.free_noscan(st.array_mapper_l1[li])
+			st.array_mapper_l1[li] = unsafe { nil }
 		}
 	}
 	st.fn_types_by_sig.free()
