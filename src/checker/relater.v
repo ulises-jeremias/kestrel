@@ -191,7 +191,7 @@ mut:
 	raw_bases  [8]mem.TypeId
 }
 
-const rel_pure_l1_slots = 4096
+const rel_pure_l1_slots = 16384
 const rel_pure_l1_bucket_mask = u64((rel_pure_l1_slots >> 1) - 1)
 
 struct RelPureL1Slot {
@@ -364,8 +364,61 @@ fn (c &Checker) rel_pure_l1_get(source mem.TypeId, target mem.TypeId, kind Relat
 		if s1.key0 == k0 && (s1.meta >> 63) != 0 && (s1.meta & 7) == k_kind {
 			return if ((s1.meta >> 62) & 1) != 0 { Ternary.true_ } else { Ternary.false_ }
 		}
+		if (s0.meta >> 63) != 0 && (s1.meta >> 63) != 0 {
+			b2 := b ^ 2
+			s2 := &wa.pure_l1[b2]
+			if s2.key0 == k0 && (s2.meta >> 63) != 0 && (s2.meta & 7) == k_kind {
+				return if ((s2.meta >> 62) & 1) != 0 { Ternary.true_ } else { Ternary.false_ }
+			}
+			s3 := &wa.pure_l1[b2 + 1]
+			if s3.key0 == k0 && (s3.meta >> 63) != 0 && (s3.meta & 7) == k_kind {
+				return if ((s3.meta >> 62) & 1) != 0 { Ternary.true_ } else { Ternary.false_ }
+			}
+		}
 	}
 	return .unknown
+}
+
+@[direct_array_access; inline]
+fn rel_pure_l1_insert(table &RelPureL1Slot, source mem.TypeId, target mem.TypeId, kind RelationKind, ok bool) {
+	k0 := (u64(u32(source)) << 32) | u64(u32(target))
+	k_kind := u64(kind)
+	meta := (u64(1) << 63) | (if ok { u64(1) << 62 } else { u64(0) }) | k_kind
+	h := fast_mix64(k0 ^ (k_kind * u64(0x9e37_79b9_7f4a_7c15)))
+	b := int(h & rel_pure_l1_bucket_mask) << 1
+	unsafe {
+		mut s0 := &table[b]
+		if (s0.meta >> 63) == 0 || (s0.key0 == k0 && (s0.meta & 7) == k_kind) {
+			s0.key0 = k0
+			s0.meta = meta
+			return
+		}
+		mut s1 := &table[b + 1]
+		if (s1.meta >> 63) == 0 || (s1.key0 == k0 && (s1.meta & 7) == k_kind) {
+			s1.key0 = k0
+			s1.meta = meta
+			return
+		}
+		b2 := b ^ 2
+		mut s2 := &table[b2]
+		if (s2.meta >> 63) == 0 || (s2.key0 == k0 && (s2.meta & 7) == k_kind) {
+			s2.key0 = k0
+			s2.meta = meta
+			return
+		}
+		mut s3 := &table[b2 + 1]
+		if (s3.meta >> 63) == 0 || (s3.key0 == k0 && (s3.meta & 7) == k_kind) {
+			s3.key0 = k0
+			s3.meta = meta
+			return
+		}
+		ev := *s1
+		*s1 = *s0
+		s0.key0 = k0
+		s0.meta = meta
+		*s3 = *s2
+		*s2 = ev
+	}
 }
 
 @[direct_array_access; noinline]
@@ -374,56 +427,14 @@ fn (mut c Checker) rel_pure_l1_set_slow(source mem.TypeId, target mem.TypeId, ki
 	if isnil(wa.pure_l1) {
 		wa.pure_l1 = mem.alloc_noscan_array[RelPureL1Slot](rel_pure_l1_slots)
 	}
-	k0 := (u64(u32(source)) << 32) | u64(u32(target))
-	k_kind := u64(kind)
-	meta := (u64(1) << 63) | (if ok { u64(1) << 62 } else { u64(0) }) | k_kind
-	h := fast_mix64(k0 ^ (k_kind * u64(0x9e37_79b9_7f4a_7c15)))
-	b := int(h & rel_pure_l1_bucket_mask) << 1
-	unsafe {
-		mut s0 := &wa.pure_l1[b]
-		if (s0.meta >> 63) == 0 || (s0.key0 == k0 && (s0.meta & 7) == k_kind) {
-			s0.key0 = k0
-			s0.meta = meta
-			return
-		}
-		mut s1 := &wa.pure_l1[b + 1]
-		if (s1.meta >> 63) == 0 || (s1.key0 == k0 && (s1.meta & 7) == k_kind) {
-			s1.key0 = k0
-			s1.meta = meta
-			return
-		}
-		*s1 = *s0
-		s0.key0 = k0
-		s0.meta = meta
-	}
+	rel_pure_l1_insert(wa.pure_l1, source, target, kind, ok)
 }
 
 @[direct_array_access; noinline]
 fn (mut c Checker) rel_pure_l1_set(source mem.TypeId, target mem.TypeId, kind RelationKind, ok bool) {
 	wa := c.relations[0].worker_rel_arenas
 	if !isnil(wa) && !isnil(wa.pure_l1) {
-		k0 := (u64(u32(source)) << 32) | u64(u32(target))
-		k_kind := u64(kind)
-		meta := (u64(1) << 63) | (if ok { u64(1) << 62 } else { u64(0) }) | k_kind
-		h := fast_mix64(k0 ^ (k_kind * u64(0x9e37_79b9_7f4a_7c15)))
-		b := int(h & rel_pure_l1_bucket_mask) << 1
-		unsafe {
-			mut s0 := &wa.pure_l1[b]
-			if (s0.meta >> 63) == 0 || (s0.key0 == k0 && (s0.meta & 7) == k_kind) {
-				s0.key0 = k0
-				s0.meta = meta
-				return
-			}
-			mut s1 := &wa.pure_l1[b + 1]
-			if (s1.meta >> 63) == 0 || (s1.key0 == k0 && (s1.meta & 7) == k_kind) {
-				s1.key0 = k0
-				s1.meta = meta
-				return
-			}
-			*s1 = *s0
-			s0.key0 = k0
-			s0.meta = meta
-		}
+		rel_pure_l1_insert(wa.pure_l1, source, target, kind, ok)
 		return
 	}
 	c.rel_pure_l1_set_slow(source, target, kind, ok)
@@ -655,7 +666,7 @@ pub fn (mut rc RelationCache) set_cond(source mem.TypeId, target mem.TypeId, res
 			enc := u64(if u8(res) == 0 { 1 } else { u8(res) }) << 62
 			skip_shared = insert_rel_l1_slot(rc.l1_slots, l1_idx, rc.l1_mask, k, enc | k)
 		}
-		if share && res == .true_ && !skip_shared {
+		if share && (res == .true_ || res == .false_) && !skip_shared {
 			rc.shared_set_noinline(k, res)
 		}
 		return
@@ -1384,9 +1395,9 @@ fn (c &Checker) recursion_identity_from_target(t mem.TypeId) u64 {
 
 @[inline; noalloc]
 fn can_share_relation(depth int, sd &TypeData, td &TypeData) bool {
-	return depth <= 3
-		&& (sd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-		&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
+	return depth <= 6
+		&& (sd.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0
+		&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0
 		&& ((sd.object_flags | td.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes | of_anonymous)) == 0
 }
 
@@ -1945,6 +1956,12 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 				c.materialize_relation_error_args(err_code, err_src_ty, err_tgt_ty, err_prop_atom)
 			}
 			c.error_at_node(en, err_code, ...final_args)
+			if err_code == 2322 && err_override != mem.nil_node_id
+				&& (sd_u.object_flags & of_fresh_literal) != 0
+				&& (sd_u.object_flags & of_object_literal) != 0
+				&& (td_u.flags & tf_object) != 0 {
+				c.report_extra_fresh_obj_prop_incompat_slow(source, target, err_override)
+			}
 		} else {
 			src_err := c.get_widened_type_for_error_reporting(source, target)
 			src_str := c.type_to_string(src_err)
@@ -2721,7 +2738,15 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			not_resolving := c.resolving_members.count() == 0
 				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
-				c.relations[cache_idx].set_l1_only(source, target, .false_)
+				is_probe_sup := c.suppress_errors && !c.is_part_worker
+				allow_share_false := !had_sig_cyc && !is_probe_sup && !had_skipped_we
+					&& !had_cutoff && !state.hit_limit && state.override_count == 0
+					&& c.rules.cycle_seq == cyc0 && c.rules.limit_seq == lim0
+					&& c.def_cycle_seq == dseq0
+					&& c.resolving_members.count() == 0
+					&& c.resolving_declared_symbols.count() == 0
+					&& can_share_relation(state.depth, sd, td)
+				c.relations[cache_idx].set_cond(source, target, .false_, allow_share_false)
 				c.rel_write_count++
 			}
 		}
@@ -6476,7 +6501,7 @@ fn (mut c Checker) relate_structured_lazy_target_lazy_src_slow(source mem.TypeId
 				}
 			}
 			if !found_sp {
-				if !tp0.is_optional() {
+				if !tp0.is_optional() && !c.is_static_private_id_prop(tp0) {
 					c.report_prop_missing_err_slow(source, target, sd, td, tp0.name_atom,
 						false, mut state)
 					return .false_
@@ -6701,7 +6726,7 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 					lazy_tgt_ok = false
 					break
 				}
-				if !tp0.is_optional() {
+				if !tp0.is_optional() && !c.is_static_private_id_prop(tp0) {
 					c.report_prop_missing_err_slow(source, target, sd, td, tp0.name_atom,
 						false, mut state)
 					return .false_
@@ -6846,7 +6871,7 @@ fn (mut c Checker) relate_structured_lazy_source_slow(source mem.TypeId, target 
 			break
 		}
 		if lres.status == .not_found {
-			if !tp.is_optional() {
+			if !tp.is_optional() && !c.is_static_private_id_prop(*tp) {
 				c.report_prop_missing_err_slow(source, target, sd, td, tp.name_atom, false,
 					mut state)
 				return .false_
@@ -6919,6 +6944,64 @@ fn (mut c Checker) relate_structured_lazy_source_slow(source mem.TypeId, target 
 		return lazy_res
 	}
 	return none
+}
+
+@[inline]
+fn (c &Checker) is_static_private_id_prop(tp PropertyInfo) bool {
+	return tp.is_static() && tp.is_private() && c.atom_text(tp.name_atom).starts_with('#')
+}
+
+@[noinline]
+fn (mut c Checker) report_extra_fresh_obj_prop_incompat_slow(source mem.TypeId, target mem.TypeId, reported_override mem.NodeId) {
+	sm := c.store.get_members(source) or { return }
+	tm := c.store.get_members(target) or { return }
+	exact_opt := c.exact_optional_property_types()
+	strict_null := c.strict_null_checks()
+	td := c.store.types.get_unchecked(u32(target))
+	mut t_this_mapper := nil_mapper_id
+	if td.kind == .interface {
+		if t_this := c.get_this_type_if_present(target) {
+			t_this_mapper = c.store.create_simple_type_mapper(t_this, target)
+		}
+	}
+	for ti in 0 .. tm.props_len {
+		tp := c.store.prop_at(tm.props_start + ti)
+		sp := c.store.find_property_in_members(sm, tp.name_atom) or { continue }
+		sp_dn := c.store.prop_decl_node(sp)
+		if sp_dn == mem.nil_node_id || sp_dn == reported_override
+			|| sp.decl_file() != c.sf.file_id || sp.is_private() || tp.is_private()
+			|| sp.is_protected() || tp.is_protected()
+			|| (sp.is_optional() && !tp.is_optional()) {
+			continue
+		}
+		mut s_prop_ty := sp.prop_type
+		mut t_prop_ty := tp.prop_type
+		if t_this_mapper != nil_mapper_id && (c.store.get_tp_var_bits(t_prop_ty) & 3) != 1 {
+			t_prop_ty = c.instantiate_type(t_prop_ty, t_this_mapper)
+		}
+		sp_opt := sp.is_optional()
+		if sp_opt && strict_null && !exact_opt {
+			s_prop_ty = c.relate_get_optional_type_noinline(s_prop_ty)
+		}
+		if tp.is_optional() && strict_null && !exact_opt
+			&& (sp_opt
+				|| (c.store.flags(s_prop_ty) & (tf_undefined | tf_any | tf_unknown | tf_void | tf_type_variable | tf_union)) != 0
+				|| c.store.kind(s_prop_ty) in [.conditional, .indexed_access]) {
+			t_prop_ty = c.relate_get_optional_type_noinline(t_prop_ty)
+		}
+		if exact_opt && tp.is_optional() && !sp_opt
+			&& c.type_includes_undefined(sp.prop_type)
+			&& !c.type_includes_undefined(tp.prop_type) {
+			continue
+		}
+		if s_prop_ty == t_prop_ty {
+			continue
+		}
+		if !c.is_type_assignable_to(s_prop_ty, t_prop_ty) {
+			s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
+			c.error_at_node(sp_dn, 2322, c.type_to_string(s_err), c.type_to_string(t_prop_ty))
+		}
+	}
 }
 
 @[noinline]
@@ -7523,7 +7606,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			mut p_next := u32(0)
 			for pti in 0 .. tm.props_len {
 				ptp := unsafe { &tm_ptr[pti] }
-				if ptp.is_optional() {
+				if ptp.is_optional() || c.is_static_private_id_prop(*ptp) {
 					continue
 				}
 				mut p_found := false
@@ -7635,6 +7718,9 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					return .false_
 				}
 			} else if !tp.is_optional() {
+				if c.is_static_private_id_prop(*tp) {
+					continue
+				}
 				if sm.has_string_index {
 					if c.relate_types(sm.string_index_ty, tp.prop_type, mut state) == .false_ {
 						return .false_
