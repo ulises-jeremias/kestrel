@@ -4211,34 +4211,38 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 	if drop_no_check {
 		drop_no_check_slabs_for_job(mut res, !opts.pretty.is_true() || release_ts_text,
 			borrowed_text)
-	} else if !compute_hash && !has_file_cache && opts.no_emit.is_true() {
-		can_free_buf := is_os_fs && !used_fallback && !borrowed_text
-		if opts.no_check.is_true() {
+	} else {
+		if !has_file_cache && sf_ptr.is_declaration_file {
 			drop_unused_flow_data(mut bf_ptr)
-			if sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
-				&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
-				&& res.missing_refs.len == 0 {
-				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
-			}
-		} else if sf_ptr.is_declaration_file
-			&& (opts.skip_lib_check.is_true()
-				|| (is_lib && opts.skip_default_lib_check.is_true())) {
-			drop_unused_flow_data(mut bf_ptr)
-			if !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
-				&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
+		}
+		if !compute_hash && !has_file_cache && opts.no_emit.is_true() {
+			can_free_buf := is_os_fs && !used_fallback && !borrowed_text
+			if opts.no_check.is_true() {
+				drop_unused_flow_data(mut bf_ptr)
+				if sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
+					&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
+					&& res.missing_refs.len == 0 {
+					release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
+				}
+			} else if sf_ptr.is_declaration_file
+				&& (opts.skip_lib_check.is_true()
+					|| (is_lib && opts.skip_default_lib_check.is_true())) {
+				if !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
+					&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
+					&& sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
+					&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
+					&& res.missing_refs.len == 0 {
+					release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
+				}
+			} else if release_ts_text && !is_lib
 				&& sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
 				&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
-				&& res.missing_refs.len == 0 {
-				release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
+				&& res.missing_refs.len == 0 && sf_ptr.comment_directives.len == 0
+				&& !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
+				&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
+				&& sf_ptr.ambient_module_names.len == 0 && !has_top_level_module_decl(sf_ptr) {
+				release_text_safely(mut sf_ptr, mut bf_ptr, false, can_free_buf)
 			}
-		} else if release_ts_text && !is_lib
-			&& sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
-			&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
-			&& res.missing_refs.len == 0 && sf_ptr.comment_directives.len == 0
-			&& !bf_ptr.has_global_aug && bf_ptr.module_augmentations.len == 0
-			&& bf_ptr.ambient_modules.len == 0 && sf_ptr.module_augmentations.len == 0
-			&& sf_ptr.ambient_module_names.len == 0 && !has_top_level_module_decl(sf_ptr) {
-			release_text_safely(mut sf_ptr, mut bf_ptr, false, can_free_buf)
 		}
 	}
 	if borrowed_text && sf_ptr.text.len > 0 {
@@ -5111,14 +5115,14 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	if !has_syntactic && !p.options.no_check.is_true() && !p.has_option_errors {
 		if isnil(p.file_cache) {
 			for i, sf in p.files {
-				if p.should_skip_type_check(sf) {
+				if p.should_skip_type_check(sf) || sf.is_declaration_file {
 					mut bf := p.bound_files[i]
 					if !isnil(bf) {
 						drop_unused_flow_data(mut bf)
 					}
 				}
 			}
-			if p.files.len >= 1500 && !isnil(p.resolver) {
+			if p.files.len >= 500 && !isnil(p.resolver) {
 				p.resolver.clear_caches()
 			}
 		}
