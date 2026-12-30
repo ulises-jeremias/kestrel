@@ -99,10 +99,10 @@ struct SnapFlowNode {
 
 pub struct LibSnapshot {
 pub:
-	lib_name               string
-	target                 int
-	src_size               u64
-	src_mtime_sec          i64
+	lib_name      string
+	target        int
+	src_size      u64
+	src_mtime_sec i64
 	// Stores st.st_ino on Linux (0 on non-Linux); field name kept for .klib v7 ABI compatibility.
 	src_mtime_ns           i64
 	text_len               u64
