@@ -1840,7 +1840,8 @@ pub fn (mut st TypeStore) set_union_property_cached(union_ty mem.TypeId, name_at
 		}
 		id := ups.shared_set.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx), eq_union_prop_cb,
 			alloc_union_prop_cb)
-		ups.fast_cache.insert_or_get(h, id)
+		fh := fast_pair_hash(h)
+		_ = ups.fast_cache.insert_or_get_hashed(h, fh, id)
 		return ups.entries.get_unchecked(id).prop
 	}
 	if existing := ups.local_map.get(h) {
@@ -2320,6 +2321,7 @@ pub:
 pub struct CondShadowEntry {
 pub:
 	root_ty    mem.TypeId
+	alias_sym  GlobalSymbolId
 	flags_mode u16
 	args_len   u16
 	hash64     u64
@@ -2343,12 +2345,15 @@ pub mut:
 
 pub const worker_shadow_l1_slots = 4096
 pub const worker_shadow_meta_l1_slots = 1024
+pub const worker_long_cmp_slots = 256
 
 pub struct WorkerShadowCache {
 pub mut:
-	shadow_l1   [4096]u32
-	meta_l1     [1024]u32
-	non_rel_seq u32
+	shadow_l1     [4096]u32
+	meta_l1       [1024]u32
+	long_cmp_keys [256]u64
+	long_cmp_vals [256]i8
+	non_rel_seq   u32
 }
 
 pub struct ShadowRuntimeState {
@@ -3039,7 +3044,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		$if linux {
 			if no_mprotect && total_arena_bytes > 0 {
 				unsafe {
-					_ = C.madvise(arena_base, uint(total_arena_bytes), C.MADV_NOHUGEPAGE)
+					C.madvise(arena_base, uint(total_arena_bytes), C.MADV_NOHUGEPAGE)
 				}
 			}
 		}
@@ -7547,6 +7552,7 @@ mut:
 	args       &mem.TypeId = unsafe { nil }
 	args_len   int
 	root_ty    mem.TypeId
+	alias_sym  GlobalSymbolId
 	flags_mode u16
 	hash64     u64
 	result     mem.TypeId
@@ -7556,7 +7562,8 @@ mut:
 fn eq_cond_shadow_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreCondShadowCtx(raw) }
 	ce := ctx.st.shadow_state.cond_shadows.get(id)
-	if ce.hash64 != ctx.hash64 || ce.root_ty != ctx.root_ty || ce.flags_mode != ctx.flags_mode
+	if ce.hash64 != ctx.hash64 || ce.root_ty != ctx.root_ty
+		|| ce.alias_sym != ctx.alias_sym || ce.flags_mode != ctx.flags_mode
 		|| ce.args_len != u16(ctx.args_len) {
 		return false
 	}
@@ -7571,6 +7578,7 @@ fn alloc_cond_shadow_cb(raw voidptr) u32 {
 	ls, ln := ctx.st.alloc_type_list_raw(ctx.args, ctx.args_len)
 	return ctx.st.shadow_state.cond_shadows.alloc_one(CondShadowEntry{
 		root_ty:    ctx.root_ty
+		alias_sym:  ctx.alias_sym
 		flags_mode: ctx.flags_mode
 		args_len:   u16(ln)
 		hash64:     ctx.hash64
@@ -7703,7 +7711,7 @@ pub fn (st &TypeStore) get_worker_cycle_cache(worker_id int) &WorkerShadowCache 
 	}
 }
 
-pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_mode u16, args &mem.TypeId, args_len int) u32 {
+pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, alias_sym GlobalSymbolId, flags_mode u16, args &mem.TypeId, args_len int) u32 {
 	ss := st.get_shadow_state()
 	if isnil(ss) {
 		return 0
@@ -7717,6 +7725,7 @@ pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_
 			args:       unsafe { args }
 			args_len:   args_len
 			root_ty:    root_ty
+			alias_sym:  alias_sym
 			flags_mode: flags_mode
 			hash64:     hash64
 		}
@@ -7729,8 +7738,8 @@ pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_
 	mut cur := ss.cond_shadow_map.get_or_default(hash64, 0)
 	for cur != 0 {
 		ce := ss.cond_shadows.get(cur)
-		if ce.hash64 == hash64 && ce.root_ty == root_ty && ce.flags_mode == flags_mode
-			&& ce.args_len == u16(args_len) && (args_len == 0
+		if ce.hash64 == hash64 && ce.root_ty == root_ty && ce.alias_sym == alias_sym
+			&& ce.flags_mode == flags_mode && ce.args_len == u16(args_len) && (args_len == 0
 			|| st.type_list_matches_ptr(ce.args_start, args, args_len)) {
 			return cur
 		}
@@ -7739,7 +7748,7 @@ pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_
 	return 0
 }
 
-pub fn (mut st TypeStore) store_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_mode u16, args &mem.TypeId, args_len int, res mem.TypeId, inst_cost u32) u32 {
+pub fn (mut st TypeStore) store_cond_shadow(hash64 u64, root_ty mem.TypeId, alias_sym GlobalSymbolId, flags_mode u16, args &mem.TypeId, args_len int, res mem.TypeId, inst_cost u32) u32 {
 	mut ss := st.ensure_shadow_state()
 	if st.shared {
 		if isnil(st.shared_cond_shadow_set) {
@@ -7750,6 +7759,7 @@ pub fn (mut st TypeStore) store_cond_shadow(hash64 u64, root_ty mem.TypeId, flag
 			args:       unsafe { args }
 			args_len:   args_len
 			root_ty:    root_ty
+			alias_sym:  alias_sym
 			flags_mode: flags_mode
 			hash64:     hash64
 			result:     res
@@ -7766,8 +7776,8 @@ pub fn (mut st TypeStore) store_cond_shadow(hash64 u64, root_ty mem.TypeId, flag
 	mut cur := head
 	for cur != 0 {
 		ce := ss.cond_shadows.get(cur)
-		if ce.hash64 == hash64 && ce.root_ty == root_ty && ce.flags_mode == flags_mode
-			&& ce.args_len == u16(args_len) && (args_len == 0
+		if ce.hash64 == hash64 && ce.root_ty == root_ty && ce.alias_sym == alias_sym
+			&& ce.flags_mode == flags_mode && ce.args_len == u16(args_len) && (args_len == 0
 			|| st.type_list_matches_ptr(ce.args_start, args, args_len)) {
 			return cur
 		}
@@ -7780,6 +7790,7 @@ pub fn (mut st TypeStore) store_cond_shadow(hash64 u64, root_ty mem.TypeId, flag
 	ls, ln := st.alloc_type_list_raw(args, args_len)
 	id := ss.cond_shadows.alloc_one(CondShadowEntry{
 		root_ty:    root_ty
+		alias_sym:  alias_sym
 		flags_mode: flags_mode
 		args_len:   u16(ln)
 		hash64:     hash64
