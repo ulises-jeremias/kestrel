@@ -770,6 +770,9 @@ mut:
 	did_skip_weak_and_excess bool
 	union_split_depth        u8
 	skip_shared_depth    int = -1
+	fail_slots           &u64 = unsafe { nil }
+	fail_mask            u32
+	fail_count           u32
 	override_count       u8
 	override_req_mask    u8
 	override_src_0       mem.TypeId
@@ -1050,6 +1053,112 @@ fn (mut s RelationState) push_maybe_key(k u64) {
 }
 
 @[noinline]
+fn (mut s RelationState) clear_fail_set_slow() {
+	if !isnil(s.fail_slots) && s.fail_mask > 0 {
+		unsafe {
+			C.memset(s.fail_slots, 0, u64(s.fail_mask + 1) * sizeof(u64))
+		}
+	}
+	s.fail_count = 0
+}
+
+@[inline]
+fn (s &RelationState) fail_slot_contains(k u64) bool {
+	if isnil(s.fail_slots) || s.fail_mask == 0 || k == 0 {
+		return false
+	}
+	mask := u64(s.fail_mask)
+	mut idx := fast_mix64(k) & mask
+	for {
+		slot := unsafe { s.fail_slots[idx] }
+		if slot == 0 {
+			return false
+		}
+		if slot == k {
+			return true
+		}
+		idx = (idx + 1) & mask
+	}
+	return false
+}
+
+@[noinline]
+fn (s &RelationState) has_fail_key_slow(source mem.TypeId, target mem.TypeId, skip_we bool) bool {
+	base_k := (u64(u32(source)) << 32) | u64(u32(target))
+	if base_k == 0 {
+		return false
+	}
+	k1 := base_k | (u64(1) << 63)
+	if s.fail_slot_contains(k1) {
+		return true
+	}
+	if !skip_we {
+		return s.fail_slot_contains(base_k)
+	}
+	return false
+}
+
+@[noinline]
+fn (mut s RelationState) add_fail_key_slow(source mem.TypeId, target mem.TypeId, skip_we bool) {
+	if isnil(s.arena) {
+		return
+	}
+	base_k := (u64(u32(source)) << 32) | u64(u32(target))
+	if base_k == 0 {
+		return
+	}
+	k := if skip_we { base_k | (u64(1) << 63) } else { base_k }
+	if isnil(s.fail_slots) {
+		init_cap := u32(256)
+		ptr := s.arena.alloc_zeroed(u64(init_cap) * sizeof(u64), 8)
+		s.fail_slots = unsafe { &u64(ptr) }
+		s.fail_mask = init_cap - 1
+	} else if u64(s.fail_count + 1) * 2 > u64(s.fail_mask) + 1 {
+		old_cap := u64(s.fail_mask) + 1
+		if old_cap >= 65536 {
+			if u64(s.fail_count) * 4 >= old_cap * 3 {
+				return
+			}
+		} else {
+			new_cap := old_cap * 2
+			new_ptr := unsafe { &u64(s.arena.alloc_zeroed(new_cap * sizeof(u64), 8)) }
+			new_mask := new_cap - 1
+			for i in 0 .. old_cap {
+				ek := unsafe { s.fail_slots[i] }
+				if ek == 0 {
+					continue
+				}
+				mut nidx := fast_mix64(ek) & new_mask
+				for unsafe { new_ptr[nidx] } != 0 {
+					nidx = (nidx + 1) & new_mask
+				}
+				unsafe {
+					new_ptr[nidx] = ek
+				}
+			}
+			s.fail_slots = new_ptr
+			s.fail_mask = u32(new_mask)
+		}
+	}
+	mask := u64(s.fail_mask)
+	mut idx := fast_mix64(k) & mask
+	for {
+		slot := unsafe { s.fail_slots[idx] }
+		if slot == k {
+			return
+		}
+		if slot == 0 {
+			unsafe {
+				s.fail_slots[idx] = k
+			}
+			s.fail_count++
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+@[noinline]
 fn (mut s RelationState) reset_for_call_alloc_slow() {
 	if s.source_stack.cap < max_relation_depth + 4 {
 		unsafe {
@@ -1125,6 +1234,12 @@ fn (mut s RelationState) reset_for_call_with_arenas(kind RelationKind, error_nod
 			s.target_identities = arena_alloc_rel_slice[u64](mut s.arena, max_relation_depth + 4,
 				0)
 			s.maybe_keys = arena_alloc_rel_slice[u64](mut s.arena, 64, 0)
+			s.fail_slots = unsafe { nil }
+			s.fail_mask = 0
+			s.fail_count = 0
+		}
+		if _unlikely_(s.fail_count > 0) {
+			s.clear_fail_set_slow()
 		}
 		if _unlikely_(s.maybe_set.count() > 0) {
 			big := s.maybe_set.count() > 512
@@ -2431,6 +2546,16 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	has_ov := state.override_count > 0
 		&& (state.has_override_for(source) || state.has_override_for(target))
 
+	if _likely_(!has_ov && state.override_count == 0)
+		&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
+		if _unlikely_(state.fail_count > 0 && state.error_node == mem.nil_node_id
+			&& (u32(source) | u32(target)) < u32(0x8000_0000)) {
+			if state.has_fail_key_slow(source, target, state.skip_weak_and_excess) {
+				return .false_
+			}
+		}
+	}
+
 	// Check cache: only probe here in slow path when overrides exist (but not for source/target);
 	// normal override_count == 0 hits already returned in relate_types.
 	cache_idx := int(state.kind)
@@ -2513,6 +2638,9 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	cyc0 := c.rules.cycle_seq
 	dseq0 := c.def_cycle_seq
 	did_skip_we0 := state.did_skip_weak_and_excess
+	skip_we0 := state.skip_weak_and_excess
+	exp0 := state.expand_depth
+	us0 := state.union_split_depth
 	state.did_skip_weak_and_excess = false
 	cutoff0 := state.hit_depth_cutoff
 	sig_cyc0 := c.sig_cycle_hit
@@ -2594,6 +2722,16 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 				c.relations[cache_idx].set_l1_only(source, target, .false_)
 				c.rel_write_count++
 			}
+		}
+		if !state.hit_limit && !had_cutoff && !had_sig_cyc && !c.in_variance_probe
+			&& !has_ov && state.override_count == 0 && state.error_node == mem.nil_node_id
+			&& exp0 == 0 && us0 == 0
+			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
+			&& c.rules.cycle_seq == cyc0 && c.rules.limit_seq == lim0
+			&& c.def_cycle_seq == dseq0
+			&& state.relation_count < default_relation_budget - 4
+			&& (u32(source) | u32(target)) < u32(0x8000_0000) {
+			state.add_fail_key_slow(source, target, skip_we0)
 		}
 		state.relation_count--
 		if _likely_(state.maybe_set.count() == 0) {
@@ -4358,6 +4496,7 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 		saved_chain_len := if track_err { state.error_chain.len } else { 0 }
 		prev_ssd := state.skip_shared_depth
 		state.skip_shared_depth = state.depth
+		cutoff0 := state.hit_depth_cutoff
 		n_cx := int(entry.complex_len)
 		for ci in 0 .. n_cx {
 			cm := entry.complex[ci]
@@ -4385,6 +4524,9 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 					}
 				}
 				return r
+			}
+			if state.hit_limit || state.hit_depth_cutoff != cutoff0 {
+				break
 			}
 		}
 		state.skip_shared_depth = prev_ssd
@@ -4511,6 +4653,7 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.Ty
 
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_union_target_disc_match_slow(source mem.TypeId, sd &TypeData, td &TypeData, t_ptr &mem.TypeId, mut state RelationState, mut skip_mask &u64) ?Ternary {
+	cutoff0 := state.hit_depth_cutoff
 	// 1. Matching TypeReference target (e.g. Node<T> / Box<T> in union of TypeReferences)
 	if sd.kind == .type_reference && sd.type0 != mem.nil_type_id {
 		for i in 0 .. td.scalar1 {
@@ -4527,6 +4670,9 @@ fn (mut c Checker) relate_union_target_disc_match_slow(source mem.TypeId, sd &Ty
 				r := c.relate_types(source, m, mut state)
 				if r != .false_ {
 					return r
+				}
+				if state.hit_limit || state.hit_depth_cutoff != cutoff0 {
+					return .false_
 				}
 				if i < 64 {
 					unsafe {
@@ -4584,6 +4730,9 @@ fn (mut c Checker) relate_union_target_disc_match_slow(source mem.TypeId, sd &Ty
 							r := c.relate_types(source, m, mut state)
 							if r != .false_ {
 								return r
+							}
+							if state.hit_limit || state.hit_depth_cutoff != cutoff0 {
+								return .false_
 							}
 							if i < 64 {
 								unsafe {
@@ -4721,6 +4870,7 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 	if td.scalar1 > 4 {
 		state.skip_shared_depth = state.depth
 	}
+	cutoff0 := state.hit_depth_cutoff
 	for i in 0 .. td.scalar1 {
 		if i < 64 && (skip_mask & (u64(1) << u32(i))) != 0 {
 			continue
@@ -4755,6 +4905,9 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 			}
 			return r
 		}
+		if state.hit_limit || state.hit_depth_cutoff != cutoff0 {
+			break
+		}
 	}
 	state.skip_shared_depth = prev_ssd
 	if track_err {
@@ -4766,6 +4919,9 @@ fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target me
 		if _unlikely_(saved_args.len > 0 || state.error_args.len > 0) {
 			state.restore_error_args_slow(saved_args)
 		}
+	}
+	if state.hit_limit || state.hit_depth_cutoff != cutoff0 {
+		return .false_
 	}
 	if (sf & tf_object) != 0 && (sd.object_flags & of_single_signature_type) == 0
 		&& state.depth < 8 && state.union_split_depth < 2
