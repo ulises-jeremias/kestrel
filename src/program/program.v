@@ -235,6 +235,7 @@ mut:
 	ok              bool
 	missing         bool
 	unreadable      bool
+	read_error      bool
 	sf              &ast.SourceFileData = unsafe { nil }
 	bf              &binder.BoundFile   = unsafe { nil }
 	content_hash    string
@@ -1499,6 +1500,9 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 	for mj in dfs_state.missing_roots {
 		prog.program_diagnostics << make_root_file_diag(6053, mj.file_name)
 	}
+	for uj in dfs_state.unreadable_errors {
+		prog.program_diagnostics << make_root_file_diag(5083, uj.file_name)
+	}
 
 	// Sort lib files by TS7 priority and place libs before non-lib files (matching TS7 sortLibs)
 	dfs_state.lib_pool_idxs.sort_with_compare(fn [parsed_pool, lib_dir_canon, case_sensitive] (a &int, b &int) int {
@@ -1685,6 +1689,7 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 		dfs_state.pkg_to_canon.free()
 		dfs_state.redirects.free()
 		dfs_state.missing_roots.free()
+		dfs_state.unreadable_errors.free()
 		dfs_state.missing_seen.free()
 	}
 
@@ -2268,6 +2273,7 @@ mut:
 	record_pre_order    bool
 	pre_order_pool_idxs []int
 	missing_roots       []PendingFileJob
+	unreadable_errors   []PendingFileJob
 	missing_seen        map[string]bool
 }
 
@@ -2305,6 +2311,10 @@ fn collect_dfs_job(job PendingFileJob, mut parsed_pool ParsedResultPool, canon_t
 fn collect_dfs_job_idx(p_idx int, job PendingFileJob, mut parsed_pool ParsedResultPool, canon_to_pool_idx &UnmanagedStrI32Map, lib_dir_canon string, dedup_pkgs bool, owns_atoms bool, mut st DfsCollectState) {
 	mut r := parsed_pool.slot_ptr(p_idx)
 	if r.unreadable {
+		if r.read_error && job.canon_path !in st.missing_seen {
+			st.missing_seen[job.canon_path] = true
+			st.unreadable_errors << job
+		}
 		return
 	}
 	if r.missing {
@@ -4023,7 +4033,7 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 			unsafe {
 				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
-			return 0, '', false
+			return 4, '', false
 		}
 		ft := st.st_mode & os.s_ifmt
 		if ft != os.s_ifreg {
@@ -4053,7 +4063,7 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 			unsafe {
 				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
-			return 0, '', false
+			return 4, '', false
 		}
 		mut total := initial_total
 		if total > 0 && !isnil(scratch) {
@@ -4061,23 +4071,15 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 				vmemcpy(buf, scratch, total)
 			}
 		}
-		for total < sz {
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(buf) + total), voidptr(i64(sz - total))) })
-			if n < 0 {
-				if C.errno == C.EINTR {
-					continue
-				}
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-					free(buf)
-				}
-				return 0, '', false
+		rem, _, read_err := read_fd_into_buf_eintr(fd, unsafe { &u8(buf) + total }, sz - total)
+		if read_err != 0 {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+				free(buf)
 			}
-			if n == 0 {
-				break
-			}
-			total += n
+			return 4, '', false
 		}
+		total += rem
 		unsafe {
 			C.syscall(C.SYS_close, voidptr(i64(fd)))
 		}
@@ -4111,7 +4113,7 @@ fn read_os_source_fast_buf_ex(path string, scratch &u8, scratch_cap int, borrow_
 		if path.len == 0 {
 			return 2, '', false
 		}
-		fd := int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path.str), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+		fd := openat_retry_eintr(path.str, C.O_RDONLY | C.O_CLOEXEC)
 		if fd < 0 {
 			err_no := C.errno
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
@@ -4120,47 +4122,31 @@ fn read_os_source_fast_buf_ex(path string, scratch &u8, scratch_cap int, borrow_
 			if err_no == C.EACCES || err_no == C.EPERM {
 				return 3, '', false
 			}
-			return 0, '', false
+			return 4, '', false
 		}
 		if !isnil(scratch) && scratch_cap > 0 {
-			mut total := 0
-			for total < scratch_cap {
-				n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(scratch + total), voidptr(i64(scratch_cap - total))) })
-				if n < 0 {
-					err_no := C.errno
-					if err_no == C.EINTR {
-						continue
-					}
-					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd)))
-					}
-					if err_no == C.EISDIR {
-						return 2, '', false
-					}
-					return 0, '', false
+			total, hit_eof, read_err := read_fd_into_buf_eintr(fd, scratch, scratch_cap)
+			if read_err != 0 {
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
 				}
-				if n == 0 {
-					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd)))
-					}
-					if borrow_small {
-						s_b, is_b := borrow_scratch_bytes_exact(scratch, total)
-						return 1, s_b, is_b
-					}
-					return 1, decode_scratch_bytes_exact(scratch, total), false
+				if read_err == C.EISDIR {
+					return 2, '', false
 				}
-				total += n
-				// Regular Linux local files < scratch_cap complete in a single read (skipping fstat)
-				if total < scratch_cap {
-					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd)))
-					}
-					if borrow_small {
-						s_b, is_b := borrow_scratch_bytes_exact(scratch, total)
-						return 1, s_b, is_b
-					}
-					return 1, decode_scratch_bytes_exact(scratch, total), false
+				if read_err == C.EACCES || read_err == C.EPERM {
+					return 3, '', false
 				}
+				return 4, '', false
+			}
+			if hit_eof {
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+				}
+				if borrow_small {
+					s_b, is_b := borrow_scratch_bytes_exact(scratch, total)
+					return 1, s_b, is_b
+				}
+				return 1, decode_scratch_bytes_exact(scratch, total), false
 			}
 			return read_os_source_slow_fd(fd, scratch, total)
 		}
@@ -4229,6 +4215,9 @@ fn read_source_fallback_or_vfs(os_status u8, fsys fs.VFS, job &PendingFileJob) (
 		return 1, fallback_minimal_lib_dts, true
 	}
 	if fsys.file_exists(job.file_name) {
+		if os_status == 4 {
+			return 4, '', false
+		}
 		// File exists on disk but is unreadable (e.g. chmod 000 EACCES) -> skip silently matching tsc
 		return 3, '', false
 	}
@@ -4514,6 +4503,11 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 		st_fb, txt_fb, fb_used := read_source_fallback_or_vfs(os_status, fsys, job)
 		if st_fb == 3 {
 			res.unreadable = true
+			return
+		}
+		if st_fb == 4 {
+			res.unreadable = true
+			res.read_error = true
 			return
 		}
 		if st_fb != 1 {

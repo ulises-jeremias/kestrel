@@ -1342,110 +1342,52 @@ pub fn (c &ShardedDirCache) use_case_sensitive_file_names() bool {
 	return c.base.use_case_sensitive_file_names()
 }
 
-struct SingleDentsState {
-mut:
-	val i64
-}
-
-const g_single_dents_state = &SingleDentsState{}
-
-fn mount_is_pseudo_or_sys(mp string) bool {
-	return mp == '/proc' || mp.starts_with('/proc/') || mp == '/sys' || mp.starts_with('/sys/')
-		|| mp == '/dev' || mp.starts_with('/dev/') || mp == '/run' || mp.starts_with('/run/')
-		|| mp == '/boot' || mp.starts_with('/boot/')
-}
-
-fn fstype_is_local_single_dents(ft string) bool {
-	return ft == 'ext4' || ft == 'ext3' || ft == 'ext2' || ft == 'xfs' || ft == 'btrfs'
-		|| ft == 'tmpfs'
-}
-
-@[noinline]
-fn init_single_dents_state() i64 {
+@[inline]
+fn openat_retry_eintr(path &u8, flags int) int {
 	$if linux && !freestanding && !syscalls {
-		fd := int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), c'/proc/self/mounts', voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
-		if fd < 0 {
-			stdatomic.store_i64(&unsafe { g_single_dents_state }.val, 2)
-			return 2
-		}
-		buf := unsafe { &u8(mem.alloc_noscan_raw(32768)) }
-		if isnil(buf) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
+		mut fd := -1
+		for {
+			fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path), voidptr(i64(flags)), voidptr(i64(0))) })
+			if fd >= 0 || C.errno != C.EINTR {
+				return fd
 			}
-			stdatomic.store_i64(&unsafe { g_single_dents_state }.val, 2)
-			return 2
+		}
+		return fd
+	}
+	_ = path
+	_ = flags
+	return -1
+}
+
+// read_fd_into_buf_eintr reads from `fd` into `dst[..cap]`, retrying `EINTR`
+// until EOF (`hit_eof == true`), the buffer is full (`total == cap`), or a
+// non-`EINTR` error occurs (`err_no != 0`).
+pub fn read_fd_into_buf_eintr(fd int, dst &u8, cap int) (int, bool, int) {
+	$if linux && !freestanding && !syscalls {
+		if isnil(dst) || cap <= 0 {
+			return 0, false, 0
 		}
 		mut total := 0
-		for total < 32767 {
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(buf + total), voidptr(i64(32767 - total))) })
+		for total < cap {
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(dst + total), voidptr(i64(cap - total))) })
 			if n < 0 {
-				if C.errno == C.EINTR {
+				err_no := C.errno
+				if err_no == C.EINTR {
 					continue
 				}
-				break
+				return total, false, err_no
 			}
 			if n == 0 {
-				break
+				return total, true, 0
 			}
 			total += n
 		}
-		unsafe {
-			C.syscall(C.SYS_close, voidptr(i64(fd)))
-		}
-		mut res_v := i64(2)
-		if total > 0 && total < 32767 {
-			unsafe {
-				buf[total] = 0
-			}
-			content := unsafe { tos(buf, total) }
-			mut saw_valid_root := false
-			mut all_ok := true
-			for line in content.split_into_lines() {
-				parts := line.fields()
-				if parts.len < 3 {
-					continue
-				}
-				mp := parts[1]
-				ft := parts[2]
-				if mount_is_pseudo_or_sys(mp) {
-					continue
-				}
-				if !fstype_is_local_single_dents(ft) {
-					all_ok = false
-					break
-				}
-				if mp == '/' || mp == '/home' || mp == '/tmp' {
-					saw_valid_root = true
-				}
-			}
-			if all_ok && saw_valid_root {
-				res_v = 1
-			}
-		}
-		unsafe {
-			mem.free_noscan(buf)
-		}
-		stdatomic.store_i64(&unsafe { g_single_dents_state }.val, res_v)
-		return res_v
+		return total, false, 0
 	}
-	return 2
-}
-
-@[inline]
-fn can_use_single_getdents_for_dir(dir string) bool {
-	if dir.len < 2 || dir[0] != `/` {
-		return false
-	}
-	if dir.starts_with('/run') || dir.starts_with('/proc') || dir.starts_with('/sys')
-		|| dir.starts_with('/dev') || dir.starts_with('/boot') {
-		return false
-	}
-	mut v := stdatomic.load_i64(&unsafe { g_single_dents_state }.val)
-	if v == 0 {
-		v = init_single_dents_state()
-	}
-	return v == 1
+	_ = fd
+	_ = dst
+	_ = cap
+	return 0, false, 0
 }
 
 @[noinline]
@@ -1681,19 +1623,17 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 			tls_ptr
 		}
 		mut fd := -1
+		open_flags := C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC
 		unsafe {
 			if dir.str[dir.len] == 0 {
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(dir.str),
-					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+				fd = openat_retry_eintr(dir.str, open_flags)
 			} else if dir.len < 4096 {
 				C.memcpy(head_ptr, dir.str, dir.len)
 				head_ptr[dir.len] = 0
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(head_ptr),
-					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+				fd = openat_retry_eintr(head_ptr, open_flags)
 			} else {
 				dir_z := dir.clone()
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(dir_z.str),
-					voidptr(i64(C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC)), voidptr(i64(0))))
+				fd = openat_retry_eintr(dir_z.str, open_flags)
 				dir_z.free()
 			}
 		}
@@ -1734,10 +1674,6 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 				return unsafe { nil }, 0, 0, false
 			}
 			n1 += nr
-			if head_cap >= 16384 && head_cap - n1 >= 1024 && can_use_single_getdents_for_dir(dir) {
-				eof = true
-				break
-			}
 		}
 		if n1 <= 0 && eof {
 			unsafe {
@@ -2182,19 +2118,17 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 			return '', 0
 		}
 		mut fd := -1
+		open_flags := C.O_RDONLY | C.O_CLOEXEC
 		unsafe {
 			if path.str[path.len] == 0 {
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path.str),
-					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))))
+				fd = openat_retry_eintr(path.str, open_flags)
 			} else if path.len < 4096 {
 				C.memcpy(tls_ptr, path.str, path.len)
 				tls_ptr[path.len] = 0
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(tls_ptr),
-					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))))
+				fd = openat_retry_eintr(tls_ptr, open_flags)
 			} else {
 				pz := path.clone()
-				fd = int(C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(pz.str),
-					voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))))
+				fd = openat_retry_eintr(pz.str, open_flags)
 				pz.free()
 			}
 		}
@@ -2205,35 +2139,21 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 			}
 			return '', 3
 		}
-		mut total := 0
-		for total < 65536 {
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(tls_ptr + total), voidptr(i64(65536 - total))) })
-			if n < 0 {
-				err_no := C.errno
-				if err_no == C.EINTR {
-					continue
-				}
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-				}
-				if err_no == C.EISDIR {
-					return '', 4
-				}
-				return '', 3
+		mut total, hit_eof, read_err := read_fd_into_buf_eintr(fd, tls_ptr, 65536)
+		if read_err != 0 {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
-			if n == 0 {
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-				}
-				return decode_scratch_bytes_exact(tls_ptr, total), 1
+			if read_err == C.EISDIR {
+				return '', 4
 			}
-			total += n
-			if total < 65536 {
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-				}
-				return decode_scratch_bytes_exact(tls_ptr, total), 1
+			return '', 3
+		}
+		if hit_eof {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
+			return decode_scratch_bytes_exact(tls_ptr, total), 1
 		}
 		mut st := C.stat{}
 		if unsafe { C.fstat(fd, &st) } != 0 {
@@ -2269,23 +2189,15 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 		unsafe {
 			vmemcpy(buf, tls_ptr, total)
 		}
-		for total < sz {
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(buf) + total), voidptr(i64(sz - total))) })
-			if n < 0 {
-				if C.errno == C.EINTR {
-					continue
-				}
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-					free(buf)
-				}
-				return '', 2
+		rem, _, slow_err := read_fd_into_buf_eintr(fd, unsafe { &u8(buf) + total }, sz - total)
+		if slow_err != 0 {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+				free(buf)
 			}
-			if n == 0 {
-				break
-			}
-			total += n
+			return '', 3
 		}
+		total += rem
 		unsafe {
 			C.syscall(C.SYS_close, voidptr(i64(fd)))
 		}
