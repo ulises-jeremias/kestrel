@@ -110,9 +110,9 @@ pub fn flush_caller_tcache() bool {
 	return false
 }
 
-// pin_compact_arena binds each worker thread once to one of the first 4 jemalloc
-// arenas (0..3) when narenas > 4 and MALLOC_CONF is unset, cutting per-arena slab
-// and dirty-page fragmentation without hurting multi-thread throughput.
+// pin_compact_arena binds each worker thread once to one of the first 8 jemalloc
+// arenas (0..7) when narenas > 8 and MALLOC_CONF is unset, cutting per-arena slab
+// and dirty-page fragmentation without serializing worker threads onto 4 arenas.
 @[noinline]
 pub fn pin_compact_arena() {
 	$if linux && !freestanding && !syscalls {
@@ -166,9 +166,9 @@ pub fn allocator_mem_stats() (u64, u64, u64) {
 }
 
 fn init() {
-	// Respect explicit MALLOC_CONF overrides; otherwise enable bounded dirty decay (10ms)
-	// and disable muzzy retention (0ms) so freed phase buffers (leaf ASTs, retired shards,
-	// temporary parse/bind slabs) return to the OS before peak RSS without mid-burst churn.
+	// Respect explicit MALLOC_CONF overrides; otherwise enable bounded dirty decay (250ms)
+	// and disable muzzy retention (0ms) so freed phase buffers return to the OS before peak
+	// RSS without 10ms mid-check MADV_DONTNEED + #PF refault churn.
 	$if linux && !freestanding && !syscalls {
 		if !isnil(unsafe { C.getenv(c'MALLOC_CONF') }) {
 			return
@@ -178,12 +178,24 @@ fn init() {
 			mc := unsafe { JeMallctlFn(fptr) }
 			mut narenas := u32(0)
 			mut nsz := uint(sizeof(narenas))
-			if unsafe { mc(c'arenas.narenas', &narenas, &nsz, nil, 0) } == 0 && narenas > 4 {
+			if unsafe { mc(c'arenas.narenas', &narenas, &nsz, nil, 0) } == 0 && narenas > 8 {
 				mut st := unsafe { je_ctl_state }
-				st.compact_cap = 4
+				st.compact_cap = 8
+			}
+			mut cur_d := i64(0)
+			mut cur_m := i64(0)
+			mut dsz := uint(sizeof(cur_d))
+			mut msz := uint(sizeof(cur_m))
+			if unsafe {
+				mc(c'arenas.dirty_decay_ms', &cur_d, &dsz, nil, 0) == 0
+					&& mc(c'arenas.muzzy_decay_ms', &cur_m, &msz, nil, 0) == 0
+					&& cur_d == 250 && cur_m == 0
+			} {
+				pin_compact_arena()
+				return
 			}
 		}
 	}
-	_ = configure_allocator_decay(10, 0)
+	_ = configure_allocator_decay(250, 0)
 	pin_compact_arena()
 }

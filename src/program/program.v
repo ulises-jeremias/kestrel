@@ -542,7 +542,7 @@ fn (mut c WorkerModResCache) get_dir_mode(dir string) u8 {
 	return 0
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut c WorkerModResCache) set_dir_mode(dir string, mode tsmod.ResolutionMode) {
 	if dir.len > 65535 {
 		return
@@ -555,7 +555,7 @@ fn (mut c WorkerModResCache) set_dir_mode(dir string, mode tsmod.ResolutionMode)
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut c WorkerModResCache) set_dir_mode_chain(dir string, scope_dir string, mode tsmod.ResolutionMode) {
 	c.set_dir_mode(dir, mode)
 	if scope_dir == '' || dir.len <= scope_dir.len || !dir.starts_with(scope_dir)
@@ -1704,11 +1704,9 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 	if isnil(opts.file_cache) && !isnil(prog.resolver) {
 		prog.resolver.clear_caches()
 	}
-	if owns_dir_cache && !prog.options.list_files_only.is_true()
-		&& (!prog.options.no_check.is_true() || !prog.options.no_emit.is_true())
-		&& prog.files.len >= 1500 {
-		purge_allocator_pages()
-	}
+	// Defer dirty-page purge until once right after build_program_env + post-merge frees
+	// (before check_program_with_env) to avoid double-purge #PF refaults.
+	_ = owns_dir_cache
 	prog.common_source_dir = compute_common_source_dir(prog.files, &prog.options, cur_dir,
 		case_sensitive)
 	prog.validate_program_options()
@@ -2404,6 +2402,7 @@ fn extract_import_specifier_and_node(sf &ast.SourceFileData, imp_node mem.NodeId
 	return '', mem.nil_node_id
 }
 
+@[noinline]
 fn is_js_require_call_arg(sf &ast.SourceFileData, arg_node mem.NodeId) bool {
 	if !sf.is_js() {
 		return false
@@ -2958,6 +2957,7 @@ fn fast_script_kind_from_file_name(file_name string) ast.ScriptKind {
 	return ast.script_kind_from_file_name(file_name)
 }
 
+@[noinline]
 fn get_jsx_runtime_specifier(sf &ast.SourceFileData, opts &tsmod.CompilerOptions) string {
 	if sf.is_declaration_file {
 		return ''
@@ -3284,6 +3284,7 @@ fn find_first_imported_helper_node(sf &ast.SourceFileData, opts &tsmod.CompilerO
 	return mem.nil_node_id
 }
 
+@[noinline]
 fn populate_triple_slash_and_synthetic_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.CompilerOptions, mut eff_res tsmod.ModuleResolver, res_mode tsmod.ResolutionMode, file_dir string, jsx_spec string, cap_refs int, lib_dir string, case_sensitive bool, allow_js bool, explain_files bool, trace_res bool) {
 	sf := res.sf
 	job := res.job
@@ -3536,7 +3537,7 @@ fn populate_imports_trace_cold(mut res ParsedFileJobResult, opts &tsmod.Compiler
 			continue
 		}
 		imp_mode := if sf.kind(imp_node) == .import_equals_declaration
-			|| is_js_require_call_arg(sf, imp_node) {
+			|| (sf.is_js() && is_js_require_call_arg(sf, imp_node)) {
 			tsmod.ResolutionMode.commonjs
 		} else {
 			res_mode
@@ -3742,7 +3743,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 			continue
 		}
 		imp_mode := if sf.kind(imp_node) == .import_equals_declaration
-			|| is_js_require_call_arg(sf, imp_node) {
+			|| (sf.is_js() && is_js_require_call_arg(sf, imp_node)) {
 			tsmod.ResolutionMode.commonjs
 		} else {
 			res_mode
@@ -5425,7 +5426,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 			&& (!p.options.pretty.is_true() || p.release_cli_no_emit_text) {
 			p.release_non_pretty_source_texts_ex(false, p.release_cli_no_emit_text)
 		}
-		if p.files.len >= 8000 && isnil(p.file_cache) {
+		if isnil(p.file_cache) {
 			purge_allocator_pages()
 		}
 		if os.getenv('KESTREL_TRACE_MEM') != '' {

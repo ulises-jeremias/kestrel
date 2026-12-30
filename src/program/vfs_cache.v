@@ -4041,6 +4041,7 @@ fn (mut c DirResModeCache) get_or_resolve_dir(file_name string, dir string, reso
 	return resolved
 }
 
+@[noinline]
 fn (mut c DirResModeCache) get_or_resolve_dir_with_scope(file_name string, dir string, resolver &tsmod.ModuleResolver, mk tsmod.ModuleKind, mr tsmod.ModuleResolutionKind) (tsmod.ResolutionMode, string) {
 	if has_esm_extension_fast(file_name) {
 		return .esnext, ''

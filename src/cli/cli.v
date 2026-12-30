@@ -376,6 +376,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	return int(status)
 }
 
+@[noinline]
 fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 	t_cli_start := time.sys_mono_now()
 	bcmd := tsmod.parse_build_command_line(raw_args, fsys, cur_dir)
@@ -489,6 +490,7 @@ fn should_be_pretty(opts &tsmod.CompilerOptions, is_tty bool) bool {
 	return is_tty
 }
 
+@[noinline]
 fn try_load_locale(locale_tag string, current_dir string) ?&diag.LocaleCatalog {
 	if locale_tag == '' {
 		return none
@@ -1040,6 +1042,7 @@ fn parse_server_cli_flags(raw_args []string, default_cwd string) ServerCliFlags 
 	return f
 }
 
+@[noinline]
 fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
 	_ = mem.configure_allocator_decay(200, 0)
 	flags := parse_server_cli_flags(raw_args, cur_dir)
@@ -1064,6 +1067,7 @@ fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
 	return lsp.run_lsp_stdio(opts)
 }
 
+@[noinline]
 fn run_api_cli(raw_args []string, cur_dir string, io CliIo) int {
 	_ = mem.configure_allocator_decay(200, 0)
 	flags := parse_server_cli_flags(raw_args, cur_dir)

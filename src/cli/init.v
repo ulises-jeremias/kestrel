@@ -6,6 +6,7 @@ import module as tsmod
 import strings
 
 // write_init_tsconfig generates and writes a new `tsconfig.json` for `--init`.
+@[noinline]
 pub fn write_init_tsconfig(opts &tsmod.CompilerOptions, fsys fs.VFS, current_dir string) (string, ?diag.Diagnostic, int) {
 	target_path := fs.normalize_path(fs.combine_paths(current_dir, 'tsconfig.json'))
 	if fsys.file_exists(target_path) {
