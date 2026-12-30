@@ -20,6 +20,11 @@ $if (linux || macos) && !freestanding && !syscalls {
 	fn C.pthread_setspecific(key C.pthread_key_t, val voidptr) i32
 }
 
+$if (clang || gcc) && !tinyc {
+	fn C.__atomic_load_n(ptr &u32, order int) u32
+	fn C.__atomic_store_n(ptr &u32, val u32, order int)
+}
+
 $if linux && !freestanding && !syscalls {
 	#include <fcntl.h>
 	#include <unistd.h>
@@ -578,7 +583,7 @@ fn (mut s FlatSlab[T]) ensure_committed_locked(need_items u64) {
 		new_bytes = s.reserve_bytes
 	}
 	if new_bytes < need_bytes {
-		panic('FlatSlab virtual reserve exhausted (${need_bytes} > ${s.reserve_bytes})')
+		panic('FlatSlab virtual reserve exhausted (${need_bytes} > ${s.reserve_bytes}, elem=${elem_sz})')
 	}
 	old_bytes := s.committed_bytes
 	if new_bytes > old_bytes {
@@ -1572,37 +1577,67 @@ pub fn (c &FastSharedPairCache) prefetch_write_hashed(fh u64) {
 }
 
 @[inline]
+fn fspc_val_ptr(s_ptr &u64, p int) &u32 {
+	return unsafe { &u32(s_ptr + 5) + p }
+}
+
+@[inline]
 fn fspc_val_word_and_shift(s_ptr &u64, p int) (&u64, int) {
 	return unsafe { s_ptr + 5 + (p >> 1) }, (p & 1) << 5
 }
 
+@[inline]
+fn fspc_load_val_acq_u32(s_ptr &u64, p int) u32 {
+	$if (clang || gcc) && !tinyc {
+		return unsafe { C.__atomic_load_n(fspc_val_ptr(s_ptr, p), 2) }
+	} $else {
+		w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
+		return u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
+	}
+}
+
+@[inline]
+fn fspc_load_val_rlx_u32(s_ptr &u64, p int) u32 {
+	$if (clang || gcc) && !tinyc {
+		return unsafe { C.__atomic_load_n(fspc_val_ptr(s_ptr, p), 0) }
+	} $else {
+		w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
+		return u32(mem.atomic_load_rlx_u64(w_ptr) >> shift)
+	}
+}
+
 @[noinline]
-fn wait_fast_pair_slot_slow_way(w_ptr &u64, shift int) u32 {
-	mut v := u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
+fn wait_fast_pair_slot_slow_way(s_ptr &u64, p int) u32 {
+	mut v := fspc_load_val_acq_u32(s_ptr, p)
 	for v == fspc_val_empty || v == fspc_val_publishing {
-		v = u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
+		v = fspc_load_val_acq_u32(s_ptr, p)
 	}
 	return v - 1
 }
 
 @[inline]
 fn read_fast_pair_slot_way(s_ptr &u64, p int) u32 {
-	w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
-	v := u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
+	v := fspc_load_val_acq_u32(s_ptr, p)
 	if _likely_(v != fspc_val_empty && v != fspc_val_publishing) {
 		return v - 1
 	}
-	return wait_fast_pair_slot_slow_way(w_ptr, shift)
+	return wait_fast_pair_slot_slow_way(s_ptr, p)
 }
 
 @[inline]
 fn write_fast_pair_slot_way(s_ptr &u64, p int, val u32) {
-	w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
-	mask := u64(0xFFFF_FFFF) << shift
-	bits := u64(val + 1) << shift
-	mut cur := mem.atomic_load_rlx_u64(w_ptr)
-	for !mem.atomic_cas_acq_rel_u64(w_ptr, cur, (cur & ~mask) | bits) {
-		cur = mem.atomic_load_rlx_u64(w_ptr)
+	$if (clang || gcc) && !tinyc {
+		unsafe {
+			C.__atomic_store_n(fspc_val_ptr(s_ptr, p), val + 1, 3)
+		}
+	} $else {
+		w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
+		mask := u64(0xFFFF_FFFF) << shift
+		bits := u64(val + 1) << shift
+		mut cur := mem.atomic_load_rlx_u64(w_ptr)
+		for !mem.atomic_cas_acq_rel_u64(w_ptr, cur, (cur & ~mask) | bits) {
+			cur = mem.atomic_load_rlx_u64(w_ptr)
+		}
 	}
 }
 
@@ -1610,7 +1645,6 @@ fn write_fast_pair_slot_way(s_ptr &u64, p int, val u32) {
 fn (c &FastSharedPairCache) get_spill(h u64, b_idx u64, key u64) ?u32 {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
-		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		s_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. fspc_ways {
 			k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
@@ -1693,7 +1727,6 @@ pub fn (c &FastSharedPairCache) get_with_hash(key u64, h u64) ?u32 {
 fn (mut c FastSharedPairCache) insert_or_get_spill(h u64, b_idx u64, key u64, val u32) u32 {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
-		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		s_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. fspc_ways {
 			k_ptr := unsafe { s_ptr + p }
@@ -1726,19 +1759,23 @@ fn (mut c FastSharedPairCache) insert_or_get_slow(h u64, b_idx u64, s_ptr &u64, 
 			return existing
 		}
 	}
-	for p in start_p .. fspc_ways {
+	for p := start_p; p < fspc_ways; p++ {
 		k_ptr := unsafe { s_ptr + p }
-		k := mem.atomic_load_rlx_u64(k_ptr)
-		if k == 0 {
-			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-				write_fast_pair_slot_way(s_ptr, p, val)
-				return val
-			}
-			k2 := mem.atomic_load_rlx_u64(k_ptr)
-			if k2 == key {
+		if p != start_p {
+			k := mem.atomic_load_rlx_u64(k_ptr)
+			if k == key {
 				return read_fast_pair_slot_way(s_ptr, p)
 			}
-		} else if k == key {
+			if k != 0 {
+				continue
+			}
+		}
+		if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
+			write_fast_pair_slot_way(s_ptr, p, val)
+			return val
+		}
+		k2 := mem.atomic_load_rlx_u64(k_ptr)
+		if k2 == key {
 			return read_fast_pair_slot_way(s_ptr, p)
 		}
 	}
@@ -1834,7 +1871,6 @@ pub fn (mut c FastSharedPairCache) insert_or_get_hashed(key u64, h u64, val u32)
 fn (mut c FastSharedPairCache) put_spill(h u64, b_idx u64, key u64, val u32) {
 	if c.bucket_mask != 0 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
-		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		s2_ptr := unsafe { &c.slots[b2 * 8] }
 		for p in 0 .. fspc_ways {
 			k_ptr := unsafe { s2_ptr + p }
@@ -1866,19 +1902,23 @@ fn (mut c FastSharedPairCache) put_hashed_slow(h u64, b_idx u64, s_ptr &u64, sta
 			return
 		}
 	}
-	for p in start_p .. fspc_ways {
+	for p := start_p; p < fspc_ways; p++ {
 		k_ptr := unsafe { s_ptr + p }
-		k := mem.atomic_load_rlx_u64(k_ptr)
-		if k == 0 {
-			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-				write_fast_pair_slot_way(s_ptr, p, val)
+		if p != start_p {
+			k := mem.atomic_load_rlx_u64(k_ptr)
+			if k == key {
 				return
 			}
-			k2 := mem.atomic_load_rlx_u64(k_ptr)
-			if k2 == key {
-				return
+			if k != 0 {
+				continue
 			}
-		} else if k == key {
+		}
+		if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
+			write_fast_pair_slot_way(s_ptr, p, val)
+			return
+		}
+		k2 := mem.atomic_load_rlx_u64(k_ptr)
+		if k2 == key {
 			return
 		}
 	}
@@ -1920,29 +1960,12 @@ pub fn (c &FastSharedPairCache) count() u64 {
 	total_buckets := c.bucket_mask + 1
 	mut n := u64(0)
 	for b := u64(0); b < total_buckets; b++ {
-		off := b * 8
-		w5 := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 5] })
-		w6 := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 6] })
-		w7 := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 7] })
-		v0 := u32(w5)
-		v1 := u32(w5 >> 32)
-		v2 := u32(w6)
-		v3 := u32(w6 >> 32)
-		v4 := u32(w7)
-		if v0 != fspc_val_empty && v0 != fspc_val_publishing {
-			n++
-		}
-		if v1 != fspc_val_empty && v1 != fspc_val_publishing {
-			n++
-		}
-		if v2 != fspc_val_empty && v2 != fspc_val_publishing {
-			n++
-		}
-		if v3 != fspc_val_empty && v3 != fspc_val_publishing {
-			n++
-		}
-		if v4 != fspc_val_empty && v4 != fspc_val_publishing {
-			n++
+		s_ptr := unsafe { &c.slots[b * 8] }
+		for p in 0 .. fspc_ways {
+			v := fspc_load_val_rlx_u32(s_ptr, p)
+			if v != fspc_val_empty && v != fspc_val_publishing {
+				n++
+			}
 		}
 	}
 	if mem.atomic_load_acq_u64(&c.overflow_state) >= 2 && !isnil(c.overflow) {
@@ -2606,6 +2629,9 @@ pub mut:
 	fn_types_by_sig               FlatSlab[u64]
 	tp_var_bits                   FlatSlab[u64]
 	sig_tp_var_bits               FlatSlab[u64]
+	tp_mask_slab                  FlatSlab[u64]
+	sig_tp_mask_slab              FlatSlab[u64]
+	bf_has_mod_bits               FlatSlab[u64]
 	has_this_type_bits            FlatSlab[u64]
 	has_this_count                u64
 	has_noinfer_flag              u64
@@ -3000,6 +3026,12 @@ fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voi
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
 	st.sig_tp_var_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	st.tp_mask_slab = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
+		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	st.sig_tp_mask_slab = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
+		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	st.bf_has_mod_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
+		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
 	st.has_this_type_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
 }
@@ -3116,7 +3148,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	n_evmap := if is_small {
 		1024
 	} else if is_med_lo {
-		2048
+		4096
 	} else if is_med {
 		32768
 	} else if size_hint <= 850_000 {
@@ -3133,16 +3165,9 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		1024
 	}
-	n_sig_mat := if is_small || is_med_lo || is_med { 128 } else { 256 }
-	n_u2 := if is_small {
-		4096
-	} else if is_med_lo {
-		8192
-	} else if is_med {
-		16384
-	} else {
-		32768
-	}
+	n_sig_mat := if is_small || is_med_lo || is_med { 4096 } else { 16384 }
+	// shared_union2_cache / shared_intersect2_cache have zero production callers; keep minimal capacity for unit tests.
+	n_u2 := 256
 	n_i2 := n_u2
 	n_smeta := if is_small {
 		1024
@@ -3301,32 +3326,32 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	is_med := !is_small && !is_med_lo && size_hint > 0 && size_hint <= 600_000
 	mb := u64(1024 * 1024)
 	res_types := if is_small {
-		64 * mb
+		256 * mb
 	} else if shared {
 		1024 * mb
 	} else {
 		256 * mb
 	}
 	res_big := if is_small {
-		64 * mb
+		256 * mb
 	} else if shared {
 		512 * mb
 	} else {
 		128 * mb
 	}
 	res_med := if is_small {
-		32 * mb
+		128 * mb
 	} else if shared {
 		256 * mb
 	} else {
 		64 * mb
 	}
 	res_sm := if is_small {
-		16 * mb
-	} else if shared {
 		64 * mb
+	} else if shared {
+		256 * mb
 	} else {
-		32 * mb
+		64 * mb
 	}
 	is_shared := shared
 	init_active := if !is_small && is_shared { u64(65536) } else { u64(4096) }
@@ -3354,8 +3379,8 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	mut total_arena_bytes := u64(0)
 	mut no_mprotect := false
 	$if (linux || macos) && !freestanding && !syscalls {
-		sm_count := if shared { u64(9) } else { u64(7) }
-		total_req_bytes := u64(2) * res_types + u64(3) * res_big + u64(14) * res_med +
+		sm_count := if shared { u64(10) } else { u64(8) }
+		total_req_bytes := u64(2) * res_types + u64(3) * res_big + u64(16) * res_med +
 			sm_count * res_sm
 		arena_base, total_arena_bytes, no_mprotect = checker_mmap_reserve_rw_aligned2m(total_req_bytes)
 		if isnil(arena_base) {
@@ -5033,6 +5058,17 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 	if _unlikely_(id == mem.nil_signature_id) {
 		return
 	}
+	sig_idx := u64(id)
+	if sig_idx < mem.atomic_load_acq_u64(&st.sig_tp_mask_slab.committed_items) {
+		ptr_m := unsafe { &st.sig_tp_mask_slab.base[sig_idx] }
+		if st.shared {
+			mem.atomic_store_rlx_u64(ptr_m, 0)
+		} else {
+			unsafe {
+				*ptr_m = 0
+			}
+		}
+	}
 	word_idx := u32(id) >> 5
 	clear_mask := u64(0x3) << ((u32(id) & 31) * 2)
 	if st.shared {
@@ -5055,6 +5091,125 @@ pub fn (mut st TypeStore) clear_sig_tp_var_bits(id mem.SignatureId) {
 	}
 	unsafe {
 		st.sig_tp_var_bits.base[word_idx] &= ~clear_mask
+	}
+}
+
+// Persistent wait-free u64 type-parameter masks per TypeId / SignatureId (0 = unset).
+@[inline]
+pub fn (st &TypeStore) get_tp_mask_shared(id mem.TypeId) u64 {
+	if _unlikely_(id == mem.nil_type_id) {
+		return 0
+	}
+	idx := u64(id)
+	if _unlikely_(idx >= mem.atomic_load_acq_u64(&st.tp_mask_slab.committed_items)) {
+		return 0
+	}
+	return mem.atomic_load_rlx_u64(unsafe { &st.tp_mask_slab.base[idx] })
+}
+
+@[noinline]
+pub fn (mut st TypeStore) set_tp_mask_shared(id mem.TypeId, mask u64) {
+	if _unlikely_(id == mem.nil_type_id || mask == 0) {
+		return
+	}
+	idx := u64(id)
+	if _unlikely_(idx >= st.tp_mask_slab.reserve_items) {
+		return
+	}
+	if _unlikely_(idx >= mem.atomic_load_acq_u64(&st.tp_mask_slab.committed_items)) {
+		st.tp_mask_slab.ensure_committed_sync(idx + 1)
+	}
+	ptr := unsafe { &st.tp_mask_slab.base[idx] }
+	if st.shared {
+		if mem.atomic_load_rlx_u64(ptr) == 0 {
+			mem.atomic_store_rlx_u64(ptr, mask)
+		}
+		return
+	}
+	unsafe {
+		*ptr = mask
+	}
+}
+
+@[inline]
+pub fn (st &TypeStore) get_sig_tp_mask_shared(id mem.SignatureId) u64 {
+	if _unlikely_(id == mem.nil_signature_id) {
+		return 0
+	}
+	idx := u64(id)
+	if _unlikely_(idx >= mem.atomic_load_acq_u64(&st.sig_tp_mask_slab.committed_items)) {
+		return 0
+	}
+	return mem.atomic_load_rlx_u64(unsafe { &st.sig_tp_mask_slab.base[idx] })
+}
+
+@[noinline]
+pub fn (mut st TypeStore) set_sig_tp_mask_shared(id mem.SignatureId, mask u64) {
+	if _unlikely_(id == mem.nil_signature_id || mask == 0) {
+		return
+	}
+	idx := u64(id)
+	if _unlikely_(idx >= st.sig_tp_mask_slab.reserve_items) {
+		return
+	}
+	if _unlikely_(idx >= mem.atomic_load_acq_u64(&st.sig_tp_mask_slab.committed_items)) {
+		st.sig_tp_mask_slab.ensure_committed_sync(idx + 1)
+	}
+	ptr := unsafe { &st.sig_tp_mask_slab.base[idx] }
+	if st.shared {
+		if mem.atomic_load_rlx_u64(ptr) == 0 {
+			mem.atomic_store_rlx_u64(ptr, mask)
+		}
+		return
+	}
+	unsafe {
+		*ptr = mask
+	}
+}
+
+// 2-bit per-file_id atomic cache for compute_bf_has_mod_decls (0 = unknown, 1 = false, 2 = true).
+@[inline]
+pub fn (st &TypeStore) get_bf_has_mod_decls_cached(file_id u32) u8 {
+	if _unlikely_(file_id == 0) {
+		return 0
+	}
+	word_idx := u64(file_id >> 5)
+	if _unlikely_(word_idx >= mem.atomic_load_acq_u64(&st.bf_has_mod_bits.committed_items)) {
+		return 0
+	}
+	w := mem.atomic_load_rlx_u64(unsafe { &st.bf_has_mod_bits.base[word_idx] })
+	return u8((w >> ((file_id & 31) << 1)) & 3)
+}
+
+@[noinline]
+pub fn (mut st TypeStore) set_bf_has_mod_decls_cached(file_id u32, has_mod bool) {
+	if _unlikely_(file_id == 0) {
+		return
+	}
+	word_idx := u64(file_id >> 5)
+	if _unlikely_(word_idx >= st.bf_has_mod_bits.reserve_items) {
+		return
+	}
+	if _unlikely_(word_idx >= mem.atomic_load_acq_u64(&st.bf_has_mod_bits.committed_items)) {
+		st.bf_has_mod_bits.ensure_committed_sync(word_idx + 1)
+	}
+	sh := (file_id & 31) << 1
+	mask := u64(3) << sh
+	val := u64(if has_mod { 2 } else { 1 }) << sh
+	ptr := unsafe { &st.bf_has_mod_bits.base[word_idx] }
+	if st.shared {
+		for {
+			cur := mem.atomic_load_acq_u64(ptr)
+			if (cur & mask) != 0 {
+				return
+			}
+			if mem.atomic_cas_acq_rel_u64(ptr, cur, cur | val) {
+				return
+			}
+		}
+	}
+	unsafe {
+		*ptr = (*ptr & ~mask) | val
 	}
 }
 
@@ -8432,6 +8587,9 @@ pub fn (mut st TypeStore) free() {
 	st.fn_types_by_sig.free()
 	st.tp_var_bits.free()
 	st.sig_tp_var_bits.free()
+	st.tp_mask_slab.free()
+	st.sig_tp_mask_slab.free()
+	st.bf_has_mod_bits.free()
 	st.has_this_type_bits.free()
 	if !isnil(st.arena_base) {
 		$if (linux || macos) && !freestanding && !syscalls {
