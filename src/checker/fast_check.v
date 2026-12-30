@@ -5,7 +5,6 @@ import diag
 import mem
 import os
 import sync
-import sync.stdatomic
 import time
 
 fn C.pthread_cond_broadcast(voidptr) i32
@@ -44,26 +43,12 @@ mut:
 
 @[inline]
 fn atomic_swap_u64(ptr &u64, val u64) u64 {
-	mut cur := stdatomic.load_u64(ptr)
-	for !stdatomic.compare_and_swap_u64(ptr, cur, val) {
-		cur = stdatomic.load_u64(ptr)
-	}
-	return cur
+	return mem.atomic_swap_acq_rel_u64(ptr, val)
 }
 
 @[inline]
 fn atomic_fetch_or_u64(ptr &u64, bits u64) u64 {
-	mut cur := stdatomic.load_u64(ptr)
-	for {
-		if (cur & bits) == bits {
-			return cur
-		}
-		if stdatomic.compare_and_swap_u64(ptr, cur, cur | bits) {
-			return cur
-		}
-		cur = stdatomic.load_u64(ptr)
-	}
-	return cur
+	return mem.atomic_fetch_or_acq_rel_u64(ptr, bits)
 }
 
 pub fn new_facts_in_work() &FactsInWork {
@@ -126,14 +111,14 @@ fn (f &FactsInWork) is_private(fact u64) bool {
 	h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
 	widx := (h >> 6) & u64(facts_words - 1)
 	bit := u64(1) << (h & 63)
-	return (stdatomic.load_u64(unsafe { f.priv + widx }) & bit) != 0
+	return (mem.atomic_load_rlx_u64(unsafe { f.priv + widx }) & bit) != 0
 }
 
 @[direct_array_access]
 fn (f &FactsInWork) is_circle(fact u64, me u64) bool {
 	mut cur_fact := fact
 	for _ in 0 .. facts_max_workers {
-		now := stdatomic.load_u64(f.place_ptr_slot(fact_slot_idx(cur_fact)))
+		now := mem.atomic_load_acq_u64(f.place_ptr_slot(fact_slot_idx(cur_fact)))
 		if (now & facts_fact_mask) != cur_fact {
 			return false
 		}
@@ -145,7 +130,7 @@ fn (f &FactsInWork) is_circle(fact u64, me u64) bool {
 		if hw < 0 || hw >= facts_max_workers {
 			return false
 		}
-		next_fact := stdatomic.load_u64(unsafe { &f.worker_wait[0] + hw })
+		next_fact := mem.atomic_load_acq_u64(unsafe { &f.worker_wait[0] + hw })
 		if next_fact == 0 {
 			return false
 		}
@@ -162,10 +147,10 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 	}
 	place_ptr := f.place_ptr_slot(slot_idx)
 	for _ in 0 .. 32 {
-		now := stdatomic.load_u64(place_ptr)
+		now := mem.atomic_load_acq_u64(place_ptr)
 		if (now & facts_fact_mask) != fact {
 			return !f.is_private(fact)
-				&& stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me)
+				&& mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
 		}
 		if !isnil(cancel) && cancel.is_cancelled() {
 			return false
@@ -175,14 +160,14 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 	ww_ptr := unsafe { &f.worker_wait[0] + w }
 	start_ms := time.ticks()
 	C.pthread_mutex_lock(&shard.mu)
-	stdatomic.store_u64(ww_ptr, fact)
+	mem.atomic_store_rel_u64(ww_ptr, fact)
 	for {
-		now := stdatomic.load_u64(place_ptr)
+		now := mem.atomic_load_acq_u64(place_ptr)
 		if (now & facts_fact_mask) != fact || (!isnil(cancel) && cancel.is_cancelled())
 			|| (time.ticks() - start_ms) >= facts_longest_wait_ms || f.is_circle(fact, me) {
 			break
 		}
-		if !stdatomic.compare_and_swap_u64(place_ptr, now, now | facts_waited_bit) {
+		if !mem.atomic_cas_acq_rel_u64(place_ptr, now, now | facts_waited_bit) {
 			continue
 		}
 		mut ts := C.timespec{}
@@ -196,9 +181,9 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 		}
 		C.pthread_cond_timedwait(&shard.cond, &shard.mu, &ts)
 	}
-	stdatomic.store_u64(ww_ptr, 0)
+	mem.atomic_store_rel_u64(ww_ptr, 0)
 	C.pthread_mutex_unlock(&shard.mu)
-	return !f.is_private(fact) && stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me)
+	return !f.is_private(fact) && mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
 }
 
 pub fn (mut f FactsInWork) begin(fact u64, me u64, cancel &mem.CancelToken) bool {
@@ -207,10 +192,10 @@ pub fn (mut f FactsInWork) begin(fact u64, me u64, cancel &mem.CancelToken) bool
 	}
 	slot_idx := fact_slot_idx(fact)
 	place_ptr := f.place_ptr_slot(slot_idx)
-	if stdatomic.compare_and_swap_u64(place_ptr, 0, fact | me) {
+	if mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me) {
 		return true
 	}
-	now := stdatomic.load_u64(place_ptr)
+	now := mem.atomic_load_acq_u64(place_ptr)
 	if (now & facts_fact_mask) == fact && (now & facts_thread_mask) != me {
 		return f.wait(fact, me, slot_idx, cancel)
 	}
@@ -246,7 +231,7 @@ pub fn (mut f FactsInWork) leave(me u64) {
 	mut woke_mask := u32(0)
 	for i in 0 .. facts_places {
 		ptr := unsafe { f.places + i }
-		now := stdatomic.load_u64(ptr)
+		now := mem.atomic_load_acq_u64(ptr)
 		if (now & facts_thread_mask) == me {
 			prev := atomic_swap_u64(ptr, 0)
 			if (prev & facts_waited_bit) != 0 {
@@ -366,23 +351,31 @@ mut:
 
 @[inline]
 pub fn (q &FileQueue) remaining_cost_estimate() u64 {
-	return stdatomic.load_u64(&q.left_weight_atomic)
+	return mem.atomic_load_acq_u64(&q.left_weight_atomic)
 }
 
 @[inline]
 pub fn (q &FileQueue) remaining_files_estimate() int {
-	return int(stdatomic.load_u64(&q.remaining_atomic))
+	return int(mem.atomic_load_acq_u64(&q.remaining_atomic))
 }
 
 @[inline]
 pub fn (q &FileQueue) top_ready_weight() u64 {
-	return stdatomic.load_u64(&q.top_ready_w_atomic)
+	return mem.atomic_load_acq_u64(&q.top_ready_w_atomic)
 }
 
 @[direct_array_access; inline]
 fn (mut q FileQueue) sync_atomics_locked() {
-	stdatomic.store_u64(&q.left_weight_atomic, q.left_weight)
-	stdatomic.store_u64(&q.remaining_atomic, u64(if q.remaining > 0 { q.remaining } else { 0 }))
+	mem.atomic_store_rel_u64(&q.left_weight_atomic, q.left_weight)
+	mem.atomic_store_rel_u64(&q.remaining_atomic, u64(if q.remaining > 0 { q.remaining } else { 0 }))
+	mut top_w := u64(0)
+	if q.ready_heap.len > 0 {
+		top_idx := q.ready_heap[0]
+		if top_idx >= 0 && top_idx < q.weights.len && !q.taken[top_idx] {
+			top_w = q.weights[top_idx]
+		}
+	}
+	mem.atomic_store_rel_u64(&q.top_ready_w_atomic, top_w)
 }
 
 @[direct_array_access; inline]
@@ -1078,7 +1071,7 @@ pub fn (mut t FilePartTracker) set_queue(queue &FileQueue) {
 
 @[inline]
 pub fn (t &FilePartTracker) has_parked_helpers() bool {
-	return stdatomic.load_u64(&t.parked_helpers) > 0
+	return mem.atomic_load_acq_u64(&t.parked_helpers) > 0
 }
 
 @[inline]
@@ -1086,7 +1079,7 @@ pub fn (t &FilePartTracker) is_tail_or_parked() bool {
 	if t.total_workers < 6 {
 		return false
 	}
-	if stdatomic.load_u64(&t.parked_helpers) > 0 {
+	if mem.atomic_load_acq_u64(&t.parked_helpers) > 0 {
 		return true
 	}
 	if !isnil(t.queue) {
@@ -1100,73 +1093,80 @@ pub fn (t &FilePartTracker) is_tail_or_parked() bool {
 
 @[inline]
 fn (mut t FilePartTracker) publish_work() {
-	if stdatomic.load_u64(&t.parked_helpers) > 0 {
-		stdatomic.add_u64(&t.publish_seq, 1)
+	if mem.atomic_load_acq_u64(&t.parked_helpers) > 0 {
+		mem.atomic_add_acq_rel_u64(&t.publish_seq, 1)
 		C.pthread_mutex_lock(&t.pub_mu)
 		C.pthread_cond_broadcast(&t.pub_cond)
 		C.pthread_mutex_unlock(&t.pub_mu)
 	}
 }
 
+pub fn (mut t FilePartTracker) signal_all_done() {
+	C.pthread_mutex_lock(&t.pub_mu)
+	mem.atomic_store_rel_u64(&t.all_done, 1)
+	C.pthread_cond_broadcast(&t.pub_cond)
+	C.pthread_mutex_unlock(&t.pub_mu)
+}
+
 @[inline]
 fn (mut t FilePartTracker) bump_active_max_cost(cost u64) {
-	if t.total_workers >= 6 && cost >= 16384 && cost > stdatomic.load_u64(&t.active_max_cost_atomic) {
-		stdatomic.store_u64(&t.active_max_cost_atomic, cost)
+	if t.total_workers >= 6 && cost >= 16384 && cost > mem.atomic_load_rlx_u64(&t.active_max_cost_atomic) {
+		mem.atomic_store_rlx_u64(&t.active_max_cost_atomic, cost)
 	}
 }
 
 @[inline]
 fn (mut t FilePartTracker) maybe_clear_active_max_cost() {
-	if t.total_workers >= 6 && stdatomic.load_u64(&t.active_max_cost_atomic) != 0
-		&& stdatomic.load_u64(&t.active_stmt_jobs) == 0
-		&& stdatomic.load_u64(&t.active_class_jobs) == 0
-		&& stdatomic.load_u64(&t.active_block_jobs) == 0
-		&& stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
-		stdatomic.store_u64(&t.active_max_cost_atomic, 0)
+	if t.total_workers >= 6 && mem.atomic_load_rlx_u64(&t.active_max_cost_atomic) != 0
+		&& mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_class_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_block_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_deferred_jobs) == 0 {
+		mem.atomic_store_rlx_u64(&t.active_max_cost_atomic, 0)
 	}
 }
 
 @[inline]
 fn (t &FilePartTracker) has_stealable_work_fast() bool {
-	if stdatomic.load_u64(&t.active_stmt_jobs) > 0 {
+	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) > 0 {
 		for s in t.slots {
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw > 0 {
-				cur := stdatomic.load_u64(&s.next_stmt)
-				if hw > cur && (hw - cur >= 2 || (cur >= 1 && stdatomic.load_u64(&s.total_cost_atomic) / hw >= 512)) {
+				cur := mem.atomic_load_rlx_u64(&s.next_stmt)
+				if hw > cur && (hw - cur >= 2 || (cur >= 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / hw >= 512)) {
 					return true
 				}
 			}
 		}
 	}
-	if stdatomic.load_u64(&t.active_class_jobs) > 0 {
+	if mem.atomic_load_acq_u64(&t.active_class_jobs) > 0 {
 		for s in t.sub_slots {
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw > 0 {
-				cur := stdatomic.load_u64(&s.next_member)
-				if hw > cur && (hw - cur >= 2 || (cur >= 1 && stdatomic.load_u64(&s.total_cost_atomic) / hw >= 512)) {
+				cur := mem.atomic_load_rlx_u64(&s.next_member)
+				if hw > cur && (hw - cur >= 2 || (cur >= 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / hw >= 512)) {
 					return true
 				}
 			}
 		}
 	}
-	if stdatomic.load_u64(&t.active_block_jobs) > 0 {
+	if mem.atomic_load_acq_u64(&t.active_block_jobs) > 0 {
 		for s in t.block_slots {
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw > 0 {
-				cur := stdatomic.load_u64(&s.next_stmt)
-				if hw > cur && (hw - cur >= 2 || (cur >= 1 && stdatomic.load_u64(&s.total_cost_atomic) / hw >= 512)) {
+				cur := mem.atomic_load_rlx_u64(&s.next_stmt)
+				if hw > cur && (hw - cur >= 2 || (cur >= 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / hw >= 512)) {
 					return true
 				}
 			}
 		}
 	}
-	if stdatomic.load_u64(&t.active_deferred_jobs) > 0 {
+	if mem.atomic_load_acq_u64(&t.active_deferred_jobs) > 0 {
 		for s in t.deferred_slots {
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw > 0 {
-				cur := stdatomic.load_u64(&s.next_idx)
-				if hw > cur && (hw - cur >= 2 || (cur >= 1 && stdatomic.load_u64(&s.total_cost_atomic) / hw >= 512)) {
+				cur := mem.atomic_load_rlx_u64(&s.next_idx)
+				if hw > cur && (hw - cur >= 2 || (cur >= 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / hw >= 512)) {
 					return true
 				}
 			}
@@ -1176,16 +1176,16 @@ fn (t &FilePartTracker) has_stealable_work_fast() bool {
 }
 
 pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToken) (bool, u64) {
-	if stdatomic.load_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
+	if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 		return false, last_seq
 	}
-	if stdatomic.load_u64(&t.active_stmt_jobs) > 0
-		|| stdatomic.load_u64(&t.active_class_jobs) > 0
-		|| stdatomic.load_u64(&t.active_block_jobs) > 0
-		|| stdatomic.load_u64(&t.active_deferred_jobs) > 0 {
+	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) > 0
+		|| mem.atomic_load_acq_u64(&t.active_class_jobs) > 0
+		|| mem.atomic_load_acq_u64(&t.active_block_jobs) > 0
+		|| mem.atomic_load_acq_u64(&t.active_deferred_jobs) > 0 {
 		for sp in 0 .. 16 {
 			if t.has_stealable_work_fast() {
-				return true, stdatomic.load_u64(&t.publish_seq)
+				return true, mem.atomic_load_acq_u64(&t.publish_seq)
 			}
 			if (sp & 3) == 3 {
 				C.sched_yield()
@@ -1194,21 +1194,21 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 	}
 	C.pthread_mutex_lock(&t.pub_mu)
 	for {
-		if stdatomic.load_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
+		if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 			C.pthread_mutex_unlock(&t.pub_mu)
 			return false, last_seq
 		}
-		stdatomic.add_u64(&t.parked_helpers, 1)
-		cur_seq := stdatomic.load_u64(&t.publish_seq)
+		mem.atomic_add_acq_rel_u64(&t.parked_helpers, 1)
+		cur_seq := mem.atomic_load_acq_u64(&t.publish_seq)
 		if cur_seq != last_seq || t.has_stealable_work_fast() {
-			stdatomic.sub_u64(&t.parked_helpers, 1)
+			mem.atomic_sub_acq_rel_u64(&t.parked_helpers, 1)
 			C.pthread_mutex_unlock(&t.pub_mu)
 			return true, cur_seq
 		}
-		rem_awake := stdatomic.sub_u64(&t.awake_workers, 1)
+		rem_awake := mem.atomic_sub_acq_rel_u64(&t.awake_workers, 1)
 		if rem_awake == 0 {
-			stdatomic.sub_u64(&t.parked_helpers, 1)
-			stdatomic.store_u64(&t.all_done, 1)
+			mem.atomic_sub_acq_rel_u64(&t.parked_helpers, 1)
+			mem.atomic_store_rel_u64(&t.all_done, 1)
 			C.pthread_cond_broadcast(&t.pub_cond)
 			C.pthread_mutex_unlock(&t.pub_mu)
 			return false, cur_seq
@@ -1227,13 +1227,13 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		} else {
 			C.pthread_cond_wait(&t.pub_cond, &t.pub_mu)
 		}
-		stdatomic.add_u64(&t.awake_workers, 1)
-		stdatomic.sub_u64(&t.parked_helpers, 1)
-		if stdatomic.load_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
+		mem.atomic_add_acq_rel_u64(&t.awake_workers, 1)
+		mem.atomic_sub_acq_rel_u64(&t.parked_helpers, 1)
+		if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 			C.pthread_mutex_unlock(&t.pub_mu)
 			return false, cur_seq
 		}
-		new_seq := stdatomic.load_u64(&t.publish_seq)
+		new_seq := mem.atomic_load_acq_u64(&t.publish_seq)
 		if new_seq != cur_seq || t.has_stealable_work_fast() {
 			C.pthread_mutex_unlock(&t.pub_mu)
 			return true, new_seq
@@ -1315,7 +1315,7 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 		return none
 	}
 	mut s := t.sub_slots[worker_id]
-	if stdatomic.load_u64(&s.has_work) != 0 {
+	if mem.atomic_load_acq_u64(&s.has_work) != 0 {
 		return none
 	}
 	s.mu.lock()
@@ -1339,17 +1339,17 @@ pub fn (mut t FilePartTracker) begin_class_members(worker_id int, file_idx int, 
 	s.is_abstract = is_abstract
 	s.members = members
 	s.total_members = members.len
-	stdatomic.store_u64(&s.next_member, 0)
-	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
-	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
+	mem.atomic_store_rel_u64(&s.next_member, 0)
+	mem.atomic_store_rlx_u64(&s.total_cost_atomic, tot_c)
+	mem.atomic_store_rlx_u64(&s.half2_cost_atomic, h2_c)
 	s.active_helpers = 0
-	stdatomic.store_u64(&s.active_helpers_atomic, 0)
+	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
 	s.helper_recheck = false
-	stdatomic.store_u64(&s.has_work, u64(members.len))
-	stdatomic.add_u64(&t.active_class_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, u64(members.len))
+	mem.atomic_add_acq_rel_u64(&t.active_class_jobs, 1)
 	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	if members.len >= 2 {
@@ -1364,9 +1364,9 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 		return []diag.Diagnostic{}, false
 	}
 	mut s := t.sub_slots[worker_id]
-	stdatomic.sub_u64(&t.active_class_jobs, 1)
-	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+	mem.atomic_sub_acq_rel_u64(&t.active_class_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, 0)
+	if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
@@ -1382,21 +1382,21 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	}
 	s.mu.lock()
 	s.closing = true
-	need_wait := stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
+	need_wait := mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
 	s.mu.unlock()
 	if need_wait {
 		for _ in 0 .. 32 {
-			if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+			if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 				break
 			}
 		}
-		if stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+		if mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 			mut prof_pk_t0 := u64(0)
 			$if kestrel_prof ? {
 				prof_pk_t0 = prof_now_ns()
 			}
 			C.pthread_mutex_lock(&s.done_mu)
-			for stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+			for mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 				C.pthread_cond_wait(&s.done_cond, &s.done_mu)
 			}
 			C.pthread_mutex_unlock(&s.done_mu)
@@ -1422,29 +1422,29 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
-	if stdatomic.load_u64(&t.active_class_jobs) == 0 {
+	if mem.atomic_load_acq_u64(&t.active_class_jobs) == 0 {
 		return none
 	}
-	ewma := stdatomic.load_u64(&t.ewma_cost[1])
+	ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[1])
 	mut best_idx := -1
 	mut best_score := u64(0)
 	for i in 0 .. t.sub_slots.len {
 		s := t.sub_slots[i]
-		hw := stdatomic.load_u64(&s.has_work)
+		hw := mem.atomic_load_acq_u64(&s.has_work)
 		if hw == 0 {
 			continue
 		}
-		cur := stdatomic.load_u64(&s.next_member)
+		cur := mem.atomic_load_rlx_u64(&s.next_member)
 		if cur >= hw {
 			continue
 		}
 		rem := hw - cur
-		tc := stdatomic.load_u64(&s.total_cost_atomic)
+		tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 		if rem < 2 && !(cur >= 1 && tc >= 1024) {
 			continue
 		}
-		sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic), hw,
-			cur, ewma)
+		sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
+			hw, cur, ewma)
 		if best_idx < 0 || sc > best_score {
 			best_score = sc
 			best_idx = i
@@ -1455,16 +1455,16 @@ pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
 	}
 	mut s := t.sub_slots[best_idx]
 	s.mu.lock()
-	if s.file_idx < 0 || s.closing || int(stdatomic.load_u64(&s.next_member)) >= s.total_members {
+	if s.file_idx < 0 || s.closing || int(mem.atomic_load_acq_u64(&s.next_member)) >= s.total_members {
 		s.mu.unlock()
 		return none
 	}
 	s.active_helpers++
-	stdatomic.add_u64(&s.active_helpers_atomic, 1)
+	mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
 	s.helped = true
 	fidx := s.file_idx
 	if !isnil(t.in_flight) && fidx >= 0 {
-		stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+		mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 	}
 	cnode := s.class_node
 	bty := s.base_type
@@ -1492,13 +1492,13 @@ pub fn (mut t FilePartTracker) finish_stolen_class_members(mut slot ActiveClassJ
 		slot.helper_recheck = true
 	}
 	if !isnil(t.in_flight) && slot.file_idx >= 0 {
-		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
+		mem.atomic_sub_acq_rel_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
 	}
 	slot.mu.unlock()
-	if stdatomic.sub_u64(&slot.active_helpers_atomic, 1) == 0 {
+	if mem.atomic_sub_acq_rel_u64(&slot.active_helpers_atomic, 1) == 0 {
 		C.pthread_mutex_lock(&slot.done_mu)
 		C.pthread_cond_signal(&slot.done_cond)
 		C.pthread_mutex_unlock(&slot.done_mu)
@@ -1511,7 +1511,7 @@ pub fn (mut t FilePartTracker) begin_block_stmts(worker_id int, file_idx int, ct
 		return none
 	}
 	mut s := t.block_slots[worker_id]
-	if stdatomic.load_u64(&s.has_work) != 0 {
+	if mem.atomic_load_acq_u64(&s.has_work) != 0 {
 		return none
 	}
 	s.mu.lock()
@@ -1533,17 +1533,17 @@ pub fn (mut t FilePartTracker) begin_block_stmts(worker_id int, file_idx int, ct
 	s.ctx_fn_ty = ctx_fn_ty
 	s.stmts = stmts
 	s.total_stmts = stmts.len
-	stdatomic.store_u64(&s.next_stmt, 0)
-	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
-	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
+	mem.atomic_store_rel_u64(&s.next_stmt, 0)
+	mem.atomic_store_rlx_u64(&s.total_cost_atomic, tot_c)
+	mem.atomic_store_rlx_u64(&s.half2_cost_atomic, h2_c)
 	s.active_helpers = 0
-	stdatomic.store_u64(&s.active_helpers_atomic, 0)
+	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
 	s.helper_recheck = false
-	stdatomic.store_u64(&s.has_work, u64(stmts.len))
-	stdatomic.add_u64(&t.active_block_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, u64(stmts.len))
+	mem.atomic_add_acq_rel_u64(&t.active_block_jobs, 1)
 	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	if stmts.len >= 2 {
@@ -1558,9 +1558,9 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 		return []diag.Diagnostic{}, false
 	}
 	mut s := t.block_slots[worker_id]
-	stdatomic.sub_u64(&t.active_block_jobs, 1)
-	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+	mem.atomic_sub_acq_rel_u64(&t.active_block_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, 0)
+	if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
@@ -1576,21 +1576,21 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	}
 	s.mu.lock()
 	s.closing = true
-	need_wait := stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
+	need_wait := mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
 	s.mu.unlock()
 	if need_wait {
 		for _ in 0 .. 32 {
-			if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+			if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 				break
 			}
 		}
-		if stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+		if mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 			mut prof_pk_t0 := u64(0)
 			$if kestrel_prof ? {
 				prof_pk_t0 = prof_now_ns()
 			}
 			C.pthread_mutex_lock(&s.done_mu)
-			for stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+			for mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 				C.pthread_cond_wait(&s.done_cond, &s.done_mu)
 			}
 			C.pthread_mutex_unlock(&s.done_mu)
@@ -1616,29 +1616,29 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_block_stmts() ?StolenBlockJob {
-	if stdatomic.load_u64(&t.active_block_jobs) == 0 {
+	if mem.atomic_load_acq_u64(&t.active_block_jobs) == 0 {
 		return none
 	}
-	ewma := stdatomic.load_u64(&t.ewma_cost[2])
+	ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[2])
 	mut best_idx := -1
 	mut best_score := u64(0)
 	for i in 0 .. t.block_slots.len {
 		s := t.block_slots[i]
-		hw := stdatomic.load_u64(&s.has_work)
+		hw := mem.atomic_load_acq_u64(&s.has_work)
 		if hw == 0 {
 			continue
 		}
-		cur := stdatomic.load_u64(&s.next_stmt)
+		cur := mem.atomic_load_rlx_u64(&s.next_stmt)
 		if cur >= hw {
 			continue
 		}
 		rem := hw - cur
-		tc := stdatomic.load_u64(&s.total_cost_atomic)
+		tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 		if rem < 2 && !(cur >= 1 && tc >= 1024) {
 			continue
 		}
-		sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic), hw,
-			cur, ewma)
+		sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
+			hw, cur, ewma)
 		if best_idx < 0 || sc > best_score {
 			best_score = sc
 			best_idx = i
@@ -1649,16 +1649,16 @@ pub fn (mut t FilePartTracker) try_steal_block_stmts() ?StolenBlockJob {
 	}
 	mut s := t.block_slots[best_idx]
 	s.mu.lock()
-	if s.file_idx < 0 || s.closing || int(stdatomic.load_u64(&s.next_stmt)) >= s.total_stmts {
+	if s.file_idx < 0 || s.closing || int(mem.atomic_load_acq_u64(&s.next_stmt)) >= s.total_stmts {
 		s.mu.unlock()
 		return none
 	}
 	s.active_helpers++
-	stdatomic.add_u64(&s.active_helpers_atomic, 1)
+	mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
 	s.helped = true
 	fidx := s.file_idx
 	if !isnil(t.in_flight) && fidx >= 0 {
-		stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+		mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 	}
 	cfn := s.ctx_fn_node
 	cty := s.ctx_fn_ty
@@ -1682,13 +1682,13 @@ pub fn (mut t FilePartTracker) finish_stolen_block_stmts(mut slot ActiveBlockJob
 		slot.helper_recheck = true
 	}
 	if !isnil(t.in_flight) && slot.file_idx >= 0 {
-		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
+		mem.atomic_sub_acq_rel_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
 	}
 	slot.mu.unlock()
-	if stdatomic.sub_u64(&slot.active_helpers_atomic, 1) == 0 {
+	if mem.atomic_sub_acq_rel_u64(&slot.active_helpers_atomic, 1) == 0 {
 		C.pthread_mutex_lock(&slot.done_mu)
 		C.pthread_cond_signal(&slot.done_cond)
 		C.pthread_mutex_unlock(&slot.done_mu)
@@ -1734,7 +1734,7 @@ pub fn (mut t FilePartTracker) begin_deferred_nodes(worker_id int, file_idx int,
 		return none
 	}
 	mut s := t.deferred_slots[worker_id]
-	if stdatomic.load_u64(&s.has_work) != 0 {
+	if mem.atomic_load_acq_u64(&s.has_work) != 0 {
 		return none
 	}
 	s.mu.lock()
@@ -1747,17 +1747,17 @@ pub fn (mut t FilePartTracker) begin_deferred_nodes(worker_id int, file_idx int,
 	s.file_idx = file_idx
 	s.items = items
 	s.total_items = items.len
-	stdatomic.store_u64(&s.next_idx, 0)
-	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
-	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
+	mem.atomic_store_rel_u64(&s.next_idx, 0)
+	mem.atomic_store_rlx_u64(&s.total_cost_atomic, tot_c)
+	mem.atomic_store_rlx_u64(&s.half2_cost_atomic, h2_c)
 	s.active_helpers = 0
-	stdatomic.store_u64(&s.active_helpers_atomic, 0)
+	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
 	s.helper_recheck = false
-	stdatomic.store_u64(&s.has_work, u64(items.len))
-	stdatomic.add_u64(&t.active_deferred_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, u64(items.len))
+	mem.atomic_add_acq_rel_u64(&t.active_deferred_jobs, 1)
 	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	t.publish_work()
@@ -1770,9 +1770,9 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 		return []diag.Diagnostic{}, false
 	}
 	mut s := t.deferred_slots[worker_id]
-	stdatomic.sub_u64(&t.active_deferred_jobs, 1)
-	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+	mem.atomic_sub_acq_rel_u64(&t.active_deferred_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, 0)
+	if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
@@ -1788,21 +1788,21 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 	}
 	s.mu.lock()
 	s.closing = true
-	need_wait := stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
+	need_wait := mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
 	s.mu.unlock()
 	if need_wait {
 		for _ in 0 .. 32 {
-			if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+			if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 				break
 			}
 		}
-		if stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+		if mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 			mut prof_pk_t0 := u64(0)
 			$if kestrel_prof ? {
 				prof_pk_t0 = prof_now_ns()
 			}
 			C.pthread_mutex_lock(&s.done_mu)
-			for stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+			for mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 				C.pthread_cond_wait(&s.done_cond, &s.done_mu)
 			}
 			C.pthread_mutex_unlock(&s.done_mu)
@@ -1833,29 +1833,29 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_deferred_nodes() ?StolenDeferredJob {
-	if stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
+	if mem.atomic_load_acq_u64(&t.active_deferred_jobs) == 0 {
 		return none
 	}
-	ewma := stdatomic.load_u64(&t.ewma_cost[3])
+	ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[3])
 	mut best_idx := -1
 	mut best_score := u64(0)
 	for i in 0 .. t.deferred_slots.len {
 		s := t.deferred_slots[i]
-		hw := stdatomic.load_u64(&s.has_work)
+		hw := mem.atomic_load_acq_u64(&s.has_work)
 		if hw <= 1 {
 			continue
 		}
-		cur := stdatomic.load_u64(&s.next_idx)
+		cur := mem.atomic_load_rlx_u64(&s.next_idx)
 		if cur >= hw {
 			continue
 		}
 		rem := hw - cur
-		tc := stdatomic.load_u64(&s.total_cost_atomic)
+		tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 		if rem < 2 && !(cur >= 1 && tc >= 1024) {
 			continue
 		}
-		sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic), hw,
-			cur, ewma)
+		sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
+			hw, cur, ewma)
 		if best_idx < 0 || sc > best_score {
 			best_score = sc
 			best_idx = i
@@ -1867,16 +1867,16 @@ pub fn (mut t FilePartTracker) try_steal_deferred_nodes() ?StolenDeferredJob {
 	mut best := t.deferred_slots[best_idx]
 	best.mu.lock()
 	if best.file_idx >= 0 && !best.closing && best.total_items > 0 {
-		cur := int(stdatomic.load_u64(&best.next_idx))
+		cur := int(mem.atomic_load_acq_u64(&best.next_idx))
 		rem := best.total_items - cur
-		if rem >= 2 || (cur >= 1 && rem == 1 && stdatomic.load_u64(&best.total_cost_atomic) >= 1024) {
+		if rem >= 2 || (cur >= 1 && rem == 1 && mem.atomic_load_rlx_u64(&best.total_cost_atomic) >= 1024) {
 			fidx := best.file_idx
 			items := best.items
 			best.active_helpers++
-			stdatomic.add_u64(&best.active_helpers_atomic, 1)
+			mem.atomic_add_acq_rel_u64(&best.active_helpers_atomic, 1)
 			best.helped = true
 			if !isnil(t.in_flight) {
-				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+				mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 			}
 			best.mu.unlock()
 			return StolenDeferredJob{
@@ -1899,13 +1899,13 @@ pub fn (mut t FilePartTracker) finish_stolen_deferred_nodes(mut slot ActiveDefer
 		slot.helper_recheck = true
 	}
 	if !isnil(t.in_flight) && slot.file_idx >= 0 {
-		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
+		mem.atomic_sub_acq_rel_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
 	}
 	slot.mu.unlock()
-	if stdatomic.sub_u64(&slot.active_helpers_atomic, 1) == 0 {
+	if mem.atomic_sub_acq_rel_u64(&slot.active_helpers_atomic, 1) == 0 {
 		C.pthread_mutex_lock(&slot.done_mu)
 		C.pthread_cond_signal(&slot.done_cond)
 		C.pthread_mutex_unlock(&slot.done_mu)
@@ -1918,7 +1918,7 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 		return none
 	}
 	mut s := t.slots[worker_id]
-	if stdatomic.load_u64(&s.has_work) != 0 {
+	if mem.atomic_load_acq_u64(&s.has_work) != 0 {
 		return none
 	}
 	s.mu.lock()
@@ -1938,17 +1938,17 @@ pub fn (mut t FilePartTracker) begin_file_stmts(worker_id int, file_idx int, stm
 	s.file_idx = file_idx
 	s.stmts = stmts
 	s.total_stmts = stmts.len
-	stdatomic.store_u64(&s.next_stmt, 0)
-	stdatomic.store_u64(&s.total_cost_atomic, tot_c)
-	stdatomic.store_u64(&s.half2_cost_atomic, h2_c)
+	mem.atomic_store_rel_u64(&s.next_stmt, 0)
+	mem.atomic_store_rlx_u64(&s.total_cost_atomic, tot_c)
+	mem.atomic_store_rlx_u64(&s.half2_cost_atomic, h2_c)
 	s.active_helpers = 0
-	stdatomic.store_u64(&s.active_helpers_atomic, 0)
+	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
 	s.closing = false
 	s.helped = false
 	s.helper_diags.clear()
 	s.helper_recheck = false
-	stdatomic.store_u64(&s.has_work, u64(stmts.len))
-	stdatomic.add_u64(&t.active_stmt_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, u64(stmts.len))
+	mem.atomic_add_acq_rel_u64(&t.active_stmt_jobs, 1)
 	t.bump_active_max_cost(tot_c)
 	s.mu.unlock()
 	if stmts.len >= 2 {
@@ -1962,7 +1962,7 @@ pub fn (t &FilePartTracker) slot_has_active_stmt_helpers(worker_id int) bool {
 	if worker_id < 0 || worker_id >= t.slots.len {
 		return false
 	}
-	return stdatomic.load_u64(&t.slots[worker_id].active_helpers_atomic) > 0
+	return mem.atomic_load_acq_u64(&t.slots[worker_id].active_helpers_atomic) > 0
 }
 
 @[direct_array_access]
@@ -1971,7 +1971,7 @@ pub fn (mut t FilePartTracker) begin_close_file_stmts(worker_id int) {
 		return
 	}
 	mut s := t.slots[worker_id]
-	stdatomic.store_u64(&s.has_work, 0)
+	mem.atomic_store_rel_u64(&s.has_work, 0)
 	s.mu.lock()
 	s.closing = true
 	s.mu.unlock()
@@ -1983,9 +1983,9 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 		return []diag.Diagnostic{}, false
 	}
 	mut s := t.slots[worker_id]
-	stdatomic.sub_u64(&t.active_stmt_jobs, 1)
-	stdatomic.store_u64(&s.has_work, 0)
-	if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+	mem.atomic_sub_acq_rel_u64(&t.active_stmt_jobs, 1)
+	mem.atomic_store_rel_u64(&s.has_work, 0)
+	if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 		s.mu.lock()
 		if s.active_helpers == 0 && !s.helped {
 			s.closing = true
@@ -2001,21 +2001,21 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	}
 	s.mu.lock()
 	s.closing = true
-	need_wait := stdatomic.load_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
+	need_wait := mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
 	s.mu.unlock()
 	if need_wait {
 		for _ in 0 .. 32 {
-			if stdatomic.load_u64(&s.active_helpers_atomic) == 0 {
+			if mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
 				break
 			}
 		}
-		if stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+		if mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 			mut prof_pk_t0 := u64(0)
 			$if kestrel_prof ? {
 				prof_pk_t0 = prof_now_ns()
 			}
 			C.pthread_mutex_lock(&s.done_mu)
-			for stdatomic.load_u64(&s.active_helpers_atomic) > 0 {
+			for mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 				C.pthread_cond_wait(&s.done_cond, &s.done_mu)
 			}
 			C.pthread_mutex_unlock(&s.done_mu)
@@ -2046,29 +2046,29 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 
 @[direct_array_access]
 pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
-	if stdatomic.load_u64(&t.active_stmt_jobs) == 0 {
+	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0 {
 		return none
 	}
-	ewma := stdatomic.load_u64(&t.ewma_cost[0])
+	ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[0])
 	mut best_idx := -1
 	mut best_score := u64(0)
 	for i in 0 .. t.slots.len {
 		s := t.slots[i]
-		hw := stdatomic.load_u64(&s.has_work)
+		hw := mem.atomic_load_acq_u64(&s.has_work)
 		if hw <= 1 {
 			continue
 		}
-		cur := stdatomic.load_u64(&s.next_stmt)
+		cur := mem.atomic_load_rlx_u64(&s.next_stmt)
 		if cur >= hw {
 			continue
 		}
 		rem := hw - cur
-		tc := stdatomic.load_u64(&s.total_cost_atomic)
+		tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 		if rem < 2 && !(cur >= 1 && tc >= 1024) {
 			continue
 		}
-		sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic), hw,
-			cur, ewma)
+		sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
+			hw, cur, ewma)
 		if best_idx < 0 || sc > best_score {
 			best_score = sc
 			best_idx = i
@@ -2080,16 +2080,16 @@ pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
 	mut best := t.slots[best_idx]
 	best.mu.lock()
 	if best.file_idx >= 0 && !best.closing && best.total_stmts > 0 {
-		cur := int(stdatomic.load_u64(&best.next_stmt))
+		cur := int(mem.atomic_load_acq_u64(&best.next_stmt))
 		rem := best.total_stmts - cur
-		if rem >= 2 || (cur >= 1 && rem == 1 && stdatomic.load_u64(&best.total_cost_atomic) >= 1024) {
+		if rem >= 2 || (cur >= 1 && rem == 1 && mem.atomic_load_rlx_u64(&best.total_cost_atomic) >= 1024) {
 			fidx := best.file_idx
 			stmts := best.stmts
 			best.active_helpers++
-			stdatomic.add_u64(&best.active_helpers_atomic, 1)
+			mem.atomic_add_acq_rel_u64(&best.active_helpers_atomic, 1)
 			best.helped = true
 			if !isnil(t.in_flight) {
-				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+				mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 			}
 			best.mu.unlock()
 			return StolenStmtJob{
@@ -2112,13 +2112,13 @@ pub fn (mut t FilePartTracker) finish_stolen_stmts(mut slot ActivePartJob, diags
 		slot.helper_recheck = true
 	}
 	if !isnil(t.in_flight) && slot.file_idx >= 0 {
-		stdatomic.sub_u64(unsafe { t.in_flight + slot.file_idx }, 1)
+		mem.atomic_sub_acq_rel_u64(unsafe { t.in_flight + slot.file_idx }, 1)
 	}
 	if slot.active_helpers > 0 {
 		slot.active_helpers--
 	}
 	slot.mu.unlock()
-	if stdatomic.sub_u64(&slot.active_helpers_atomic, 1) == 0 {
+	if mem.atomic_sub_acq_rel_u64(&slot.active_helpers_atomic, 1) == 0 {
 		C.pthread_mutex_lock(&slot.done_mu)
 		C.pthread_cond_signal(&slot.done_cond)
 		C.pthread_mutex_unlock(&slot.done_mu)
@@ -2130,27 +2130,27 @@ fn (mut t FilePartTracker) pick_best_work(min_score u64, require_under_subscribe
 	mut best_kind := StealWorkKind.stmts
 	mut best_idx := -1
 	mut best_score := min_score
-	if stdatomic.load_u64(&t.active_deferred_jobs) > 0 {
-		ewma := stdatomic.load_u64(&t.ewma_cost[3])
+	if mem.atomic_load_acq_u64(&t.active_deferred_jobs) > 0 {
+		ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[3])
 		for i in 0 .. t.deferred_slots.len {
 			s := t.deferred_slots[i]
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw <= 1 {
 				continue
 			}
-			cur := stdatomic.load_u64(&s.next_idx)
+			cur := mem.atomic_load_rlx_u64(&s.next_idx)
 			if cur >= hw {
 				continue
 			}
 			rem := hw - cur
-			tc := stdatomic.load_u64(&s.total_cost_atomic)
+			tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 			if rem < 2 && !(allow_single_tail && cur >= 1 && tc / hw >= 512) {
 				continue
 			}
-			if require_under_subscribed && rem <= stdatomic.load_u64(&s.active_helpers_atomic) {
+			if require_under_subscribed && rem <= mem.atomic_load_rlx_u64(&s.active_helpers_atomic) {
 				continue
 			}
-			sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic),
+			sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
 				hw, cur, ewma)
 			if sc > best_score {
 				best_score = sc
@@ -2159,27 +2159,27 @@ fn (mut t FilePartTracker) pick_best_work(min_score u64, require_under_subscribe
 			}
 		}
 	}
-	if stdatomic.load_u64(&t.active_block_jobs) > 0 {
-		ewma := stdatomic.load_u64(&t.ewma_cost[2])
+	if mem.atomic_load_acq_u64(&t.active_block_jobs) > 0 {
+		ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[2])
 		for i in 0 .. t.block_slots.len {
 			s := t.block_slots[i]
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw <= 1 {
 				continue
 			}
-			cur := stdatomic.load_u64(&s.next_stmt)
+			cur := mem.atomic_load_rlx_u64(&s.next_stmt)
 			if cur >= hw {
 				continue
 			}
 			rem := hw - cur
-			tc := stdatomic.load_u64(&s.total_cost_atomic)
+			tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 			if rem < 2 && !(allow_single_tail && cur >= 1 && tc / hw >= 512) {
 				continue
 			}
-			if require_under_subscribed && rem <= stdatomic.load_u64(&s.active_helpers_atomic) {
+			if require_under_subscribed && rem <= mem.atomic_load_rlx_u64(&s.active_helpers_atomic) {
 				continue
 			}
-			sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic),
+			sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
 				hw, cur, ewma)
 			if sc > best_score {
 				best_score = sc
@@ -2188,27 +2188,27 @@ fn (mut t FilePartTracker) pick_best_work(min_score u64, require_under_subscribe
 			}
 		}
 	}
-	if stdatomic.load_u64(&t.active_class_jobs) > 0 {
-		ewma := stdatomic.load_u64(&t.ewma_cost[1])
+	if mem.atomic_load_acq_u64(&t.active_class_jobs) > 0 {
+		ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[1])
 		for i in 0 .. t.sub_slots.len {
 			s := t.sub_slots[i]
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw <= 1 {
 				continue
 			}
-			cur := stdatomic.load_u64(&s.next_member)
+			cur := mem.atomic_load_rlx_u64(&s.next_member)
 			if cur >= hw {
 				continue
 			}
 			rem := hw - cur
-			tc := stdatomic.load_u64(&s.total_cost_atomic)
+			tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 			if rem < 2 && !(allow_single_tail && cur >= 1 && tc / hw >= 512) {
 				continue
 			}
-			if require_under_subscribed && rem <= stdatomic.load_u64(&s.active_helpers_atomic) {
+			if require_under_subscribed && rem <= mem.atomic_load_rlx_u64(&s.active_helpers_atomic) {
 				continue
 			}
-			sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic),
+			sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
 				hw, cur, ewma)
 			if sc > best_score {
 				best_score = sc
@@ -2217,27 +2217,27 @@ fn (mut t FilePartTracker) pick_best_work(min_score u64, require_under_subscribe
 			}
 		}
 	}
-	if allow_stmts && stdatomic.load_u64(&t.active_stmt_jobs) > 0 {
-		ewma := stdatomic.load_u64(&t.ewma_cost[0])
+	if allow_stmts && mem.atomic_load_acq_u64(&t.active_stmt_jobs) > 0 {
+		ewma := mem.atomic_load_rlx_u64(&t.ewma_cost[0])
 		for i in 0 .. t.slots.len {
 			s := t.slots[i]
-			hw := stdatomic.load_u64(&s.has_work)
+			hw := mem.atomic_load_acq_u64(&s.has_work)
 			if hw <= 1 {
 				continue
 			}
-			cur := stdatomic.load_u64(&s.next_stmt)
+			cur := mem.atomic_load_rlx_u64(&s.next_stmt)
 			if cur >= hw {
 				continue
 			}
 			rem := hw - cur
-			tc := stdatomic.load_u64(&s.total_cost_atomic)
+			tc := mem.atomic_load_rlx_u64(&s.total_cost_atomic)
 			if rem < 2 && !(allow_single_tail && cur >= 1 && tc / hw >= 512) {
 				continue
 			}
-			if require_under_subscribed && rem <= stdatomic.load_u64(&s.active_helpers_atomic) {
+			if require_under_subscribed && rem <= mem.atomic_load_rlx_u64(&s.active_helpers_atomic) {
 				continue
 			}
-			sc := estimate_slot_rem_cost(tc, stdatomic.load_u64(&s.half2_cost_atomic),
+			sc := estimate_slot_rem_cost(tc, mem.atomic_load_rlx_u64(&s.half2_cost_atomic),
 				hw, cur, ewma)
 			if sc > best_score {
 				best_score = sc
@@ -2256,16 +2256,16 @@ fn (mut t FilePartTracker) try_claim_work(kind StealWorkKind, idx int) ?StolenWo
 			mut s := t.slots[idx]
 			s.mu.lock()
 			if s.file_idx >= 0 && !s.closing && s.total_stmts > 0 {
-				cur := int(stdatomic.load_u64(&s.next_stmt))
+				cur := int(mem.atomic_load_acq_u64(&s.next_stmt))
 				rem := s.total_stmts - cur
-				if rem >= 2 || (cur >= 1 && rem == 1 && stdatomic.load_u64(&s.total_cost_atomic) / u64(s.total_stmts) >= 512) {
+				if rem >= 2 || (cur >= 1 && rem == 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / u64(s.total_stmts) >= 512) {
 					fidx := s.file_idx
 					stmts := s.stmts
 					s.active_helpers++
-					stdatomic.add_u64(&s.active_helpers_atomic, 1)
+					mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
 					s.helped = true
 					if !isnil(t.in_flight) {
-						stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+						mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 					}
 					s.mu.unlock()
 					return StolenWork{
@@ -2284,15 +2284,15 @@ fn (mut t FilePartTracker) try_claim_work(kind StealWorkKind, idx int) ?StolenWo
 			mut s := t.sub_slots[idx]
 			s.mu.lock()
 			if s.file_idx >= 0 && !s.closing && s.total_members > 0 {
-				cur := int(stdatomic.load_u64(&s.next_member))
+				cur := int(mem.atomic_load_acq_u64(&s.next_member))
 				rem := s.total_members - cur
-				if rem >= 2 || (cur >= 1 && rem == 1 && stdatomic.load_u64(&s.total_cost_atomic) / u64(s.total_members) >= 512) {
+				if rem >= 2 || (cur >= 1 && rem == 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / u64(s.total_members) >= 512) {
 					fidx := s.file_idx
 					if !isnil(t.in_flight) && fidx >= 0 {
-						stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+						mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 					}
 					s.active_helpers++
-					stdatomic.add_u64(&s.active_helpers_atomic, 1)
+					mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
 					s.helped = true
 					cnode := s.class_node
 					bty := s.base_type
@@ -2320,15 +2320,15 @@ fn (mut t FilePartTracker) try_claim_work(kind StealWorkKind, idx int) ?StolenWo
 			mut s := t.block_slots[idx]
 			s.mu.lock()
 			if s.file_idx >= 0 && !s.closing && s.total_stmts > 0 {
-				cur := int(stdatomic.load_u64(&s.next_stmt))
+				cur := int(mem.atomic_load_acq_u64(&s.next_stmt))
 				rem := s.total_stmts - cur
-				if rem >= 2 || (cur >= 1 && rem == 1 && stdatomic.load_u64(&s.total_cost_atomic) / u64(s.total_stmts) >= 512) {
+				if rem >= 2 || (cur >= 1 && rem == 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / u64(s.total_stmts) >= 512) {
 					fidx := s.file_idx
 					if !isnil(t.in_flight) && fidx >= 0 {
-						stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+						mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 					}
 					s.active_helpers++
-					stdatomic.add_u64(&s.active_helpers_atomic, 1)
+					mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
 					s.helped = true
 					cfn := s.ctx_fn_node
 					cty := s.ctx_fn_ty
@@ -2352,16 +2352,16 @@ fn (mut t FilePartTracker) try_claim_work(kind StealWorkKind, idx int) ?StolenWo
 			mut s := t.deferred_slots[idx]
 			s.mu.lock()
 			if s.file_idx >= 0 && !s.closing && s.total_items > 0 {
-				cur := int(stdatomic.load_u64(&s.next_idx))
+				cur := int(mem.atomic_load_acq_u64(&s.next_idx))
 				rem := s.total_items - cur
-				if rem >= 2 || (cur >= 1 && rem == 1 && stdatomic.load_u64(&s.total_cost_atomic) / u64(s.total_items) >= 512) {
+				if rem >= 2 || (cur >= 1 && rem == 1 && mem.atomic_load_rlx_u64(&s.total_cost_atomic) / u64(s.total_items) >= 512) {
 					fidx := s.file_idx
 					items := s.items
 					s.active_helpers++
-					stdatomic.add_u64(&s.active_helpers_atomic, 1)
+					mem.atomic_add_acq_rel_u64(&s.active_helpers_atomic, 1)
 					s.helped = true
 					if !isnil(t.in_flight) {
-						stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+						mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 					}
 					s.mu.unlock()
 					return StolenWork{
@@ -2381,10 +2381,10 @@ fn (mut t FilePartTracker) try_claim_work(kind StealWorkKind, idx int) ?StolenWo
 }
 
 pub fn (mut t FilePartTracker) try_steal_best() ?StolenWork {
-	if stdatomic.load_u64(&t.active_stmt_jobs) == 0
-		&& stdatomic.load_u64(&t.active_class_jobs) == 0
-		&& stdatomic.load_u64(&t.active_block_jobs) == 0
-		&& stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
+	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_class_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_block_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_deferred_jobs) == 0 {
 		return none
 	}
 	for attempt in 0 .. 3 {
@@ -2407,14 +2407,13 @@ pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight 
 	if threads <= 1 {
 		return none
 	}
-	if stdatomic.load_u64(&t.active_stmt_jobs) == 0
-		&& stdatomic.load_u64(&t.active_class_jobs) == 0
-		&& stdatomic.load_u64(&t.active_block_jobs) == 0
-		&& stdatomic.load_u64(&t.active_deferred_jobs) == 0 {
+	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_class_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_block_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_deferred_jobs) == 0 {
 		return none
 	}
 	rem_files := if !isnil(t.queue) { t.queue.remaining_files_estimate() } else { 0 }
-	in_tail := rem_files <= int(threads)
 	node_floor := if rem_q_cost > 0 {
 		f := rem_q_cost / (threads * 3)
 		if f > top_q_weight { f } else { top_q_weight }
@@ -2422,7 +2421,7 @@ pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight 
 		u64(0)
 	}
 	mut min_ast_score := node_floor << 4
-	if !in_tail {
+	if rem_files > 2 {
 		floor_score := if threads < 6 { u64(32768) } else { u64(16384) }
 		if min_ast_score < floor_score {
 			min_ast_score = floor_score
@@ -2430,7 +2429,7 @@ pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight 
 	} else if min_ast_score < 4096 {
 		min_ast_score = 4096
 	}
-	allow_stmts := rem_files <= 2
+	allow_stmts := true
 	kind, idx, score := t.pick_best_work(min_ast_score, true, false, allow_stmts)
 	if idx >= 0 && score > min_ast_score {
 		if w := t.try_claim_work(kind, idx) {
@@ -2456,7 +2455,7 @@ pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
 			fidx := s.file_idx
 			s.helped = true
 			if !isnil(t.in_flight) {
-				stdatomic.add_u64(unsafe { t.in_flight + fidx }, 1)
+				mem.atomic_fetch_add_rlx_u64(unsafe { t.in_flight + fidx }, 1)
 			}
 			s.mu.unlock()
 			return StolenPart{
@@ -2774,7 +2773,7 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 			recheck_indices << i
 		}
 	}
-	parts_helped_val := stdatomic.load_u64(&shared_state.parts_helped)
+	parts_helped_val := mem.atomic_load_rlx_u64(&shared_state.parts_helped)
 	recheck_count := u64(recheck_indices.len)
 	elapsed_shared := u64(time.ticks() - t0)
 	if !pool_opts.skip_teardown || trace_mem {
@@ -2876,6 +2875,151 @@ mut:
 	shared_s &FastWorkerShared
 }
 
+struct SoloRecheckShared {
+	env           &ProgramEnv
+	store         &TypeStore
+	rels          [5]RelationCache
+	sym_cache     &SharedSymbolCache
+	tracker       &FilePartTracker
+	cancel        &mem.CancelToken
+	skip_teardown bool
+}
+
+fn run_solo_recheck_helper(worker_id int, s &SoloRecheckShared) {
+	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
+		s.cancel)
+	c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](1024)
+	c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](512)
+	defer {
+		if !s.skip_teardown {
+			c.free()
+			$if !gcboehm ? {
+				unsafe {
+					free(c)
+				}
+			}
+		}
+	}
+	mut tr := unsafe { s.tracker }
+	mut seen_pub_seq := u64(0)
+	for {
+		if !isnil(s.cancel) && s.cancel.is_cancelled() {
+			break
+		}
+		if mut w := tr.try_steal_best() {
+			mem.ebr_enter_scope()
+			match w.kind {
+				.stmts {
+					c.check_source_file_stolen(w.stmt_job.file_idx, mut w.stmt_job.slot, tr)
+				}
+				.class_members {
+					c.check_class_members_stolen(mut w.class_job, tr)
+				}
+				.block_stmts {
+					c.check_block_stmts_stolen(mut w.block_job, tr)
+				}
+				.deferred_items {
+					c.check_deferred_nodes_stolen(mut w.deferred_job, tr)
+				}
+			}
+			mem.ebr_exit_scope()
+		} else {
+			should_cont, next_seq := tr.park_or_exit(seen_pub_seq, s.cancel)
+			seen_pub_seq = next_seq
+			if !should_cont {
+				break
+			}
+		}
+	}
+}
+
+fn run_fast_recheck_solo_parallel(env &ProgramEnv, cancel &mem.CancelToken, fidx int, mut shared_state FastWorkerShared, has_release bool, sub_w int) bool {
+	sf := env.files[fidx]
+	size_hint := if sf.node_count * 2 > 16384 { sf.node_count * 2 } else { 16384 }
+	mut solo_store := new_type_store_sized(true, env.atoms, size_hint)
+	mut solo_rels := [5]RelationCache{}
+	solo_rels[0] = new_relation_cache_sized(true, 8192)
+	for i in 1 .. 5 {
+		solo_rels[i] = new_relation_cache_sized(true, 512)
+	}
+	mut solo_sym := new_shared_symbol_cache(env.symbols.len)
+	solo_sym.sig_decl_cache = new_fast_shared_pair_cache(4096)
+	union_rings := mem.alloc_noscan_array[UnionCallRing](sub_w)
+	l2_slots := 4096
+	res_l2 := mem.alloc_noscan_array[ResSymL2Slot](sub_w * l2_slots)
+	solo_sym.tags[0] = 0
+	solo_sym.tags[1] = u64(union_rings)
+	solo_sym.tags[2] = u64(sub_w)
+	solo_sym.tags[3] = u64(res_l2)
+	solo_sym.tags[4] = u64(l2_slots)
+	mut solo_tracker := new_file_part_tracker(sub_w)
+	solo_tracker.set_env(env)
+	mut srs := &SoloRecheckShared{
+		env:           unsafe { env }
+		store:         solo_store
+		rels:          solo_rels
+		sym_cache:     solo_sym
+		tracker:       solo_tracker
+		cancel:        unsafe { cancel }
+		skip_teardown: shared_state.skip_teardown
+	}
+	mut threads := []thread{cap: sub_w - 1}
+	for w in 1 .. sub_w {
+		threads << spawn run_solo_recheck_helper(w, srs)
+	}
+	mut owner := new_checker(env, solo_store, solo_rels, solo_sym, .fast, false, 0, cancel)
+	owner.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](1024)
+	owner.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](512)
+	mem.ebr_enter_scope()
+	solo_diags := owner.check_source_file_with_tracker(fidx, 0, solo_tracker)
+	mem.ebr_exit_scope()
+	solo_needs_recheck := owner.rules.needs_recheck
+	solo_tracker.signal_all_done()
+	for th in threads {
+		th.wait()
+	}
+	ok := !solo_needs_recheck && (isnil(cancel) || !cancel.is_cancelled())
+	if ok {
+		shared_state.outcomes[fidx].diags = solo_diags
+		if has_release {
+			shared_state.release_file_resources(fidx)
+		}
+	} else if !shared_state.skip_teardown {
+		unsafe {
+			solo_diags.free()
+		}
+	}
+	if !shared_state.skip_teardown {
+		owner.free()
+		for i in 0 .. 5 {
+			solo_rels[i].free()
+		}
+		solo_store.free()
+		solo_sym.tags[0] = 0
+		solo_sym.tags[1] = 0
+		solo_sym.tags[2] = 0
+		solo_sym.tags[3] = 0
+		solo_sym.tags[4] = 0
+		unsafe {
+			mem.free_noscan(union_rings)
+			mem.free_noscan(res_l2)
+		}
+		solo_sym.free()
+		solo_tracker.free_extra_part_slots()
+		solo_tracker.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(owner)
+				free(solo_store)
+				free(solo_sym)
+				free(solo_tracker)
+				free(srs)
+			}
+		}
+	}
+	return ok
+}
+
 fn run_fast_recheck_worker(rs &RecheckShared) u64 {
 	mut mrs := unsafe { rs }
 	mut rechecked := u64(0)
@@ -2886,7 +3030,7 @@ fn run_fast_recheck_worker(rs &RecheckShared) u64 {
 		if !isnil(mrs.cancel) && mrs.cancel.is_cancelled() {
 			break
 		}
-		idx := int(stdatomic.add_u64(&mrs.next_idx, 1) - 1)
+		idx := int(mem.atomic_add_acq_rel_u64(&mrs.next_idx, 1) - 1)
 		if idx >= mrs.indices.len {
 			break
 		}
@@ -2914,6 +3058,19 @@ fn run_fast_recheck_worker(rs &RecheckShared) u64 {
 
 @[noinline]
 fn run_fast_recheck_pass(env &ProgramEnv, cancel &mem.CancelToken, recheck_indices []int, mut shared_state FastWorkerShared, has_release bool, eff_workers int) u64 {
+	if eff_workers > 1 && recheck_indices.len == 1 {
+		fidx := recheck_indices[0]
+		if fidx >= 0 && fidx < env.files.len && !isnil(env.files[fidx]) {
+			sf := env.files[fidx]
+			if sf.node_count >= 4096 && !sf.is_declaration_file && !should_skip_queue_file(env, sf) {
+				sub_w := if eff_workers < 4 { eff_workers } else { 4 }
+				if run_fast_recheck_solo_parallel(env, cancel, fidx, mut shared_state,
+					has_release, sub_w) {
+					return 1
+				}
+			}
+		}
+	}
 	if eff_workers <= 1 || recheck_indices.len <= 1 {
 		mut rechecked := u64(0)
 		mut iso_rels := [5]RelationCache{}
@@ -3152,7 +3309,7 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 
 @[inline]
 fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, worker_id int) {
-	stdatomic.add_u64(&s.parts_helped, 1)
+	mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 	match w.kind {
 		.stmts {
 			$if kestrel_prof ? {
@@ -3209,14 +3366,14 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			fptr.leave(u64(worker_id + 1) << 40)
 		}
 		if s.trace_mem {
-			stdatomic.add_u64(&s.w_sym_links, c.symbol_links.count())
-			stdatomic.add_u64(&s.w_inst_cache, c.instantiation_cache.count())
-			stdatomic.add_u64(&s.w_sig_cache, c.sig_inst_cache.count())
-			stdatomic.add_u64(&s.w_prop_cache, c.object_prop_cache.count())
-			stdatomic.add_u64(&s.w_node_types, c.fast_node_types.count())
-			stdatomic.add_u64(&s.w_node_checks, c.node_checks.count())
-			stdatomic.add_u64(&s.w_flow_caches, c.flow_ref_cache.count() + c.flow_assign_cache.count() + c.flow_state_entries.len)
-			stdatomic.add_u64(&s.w_other_caches, c.resolved_call_sigs.count() + c.expanded_alias_cache.count() + c.base_constraint_cache.count() + c.evaluated_mapped_types.count() + c.has_tp_cache.count() + c.outer_tp_cache.count() + c.object_has_tp_cache.count() + c.object_free_tp_cache.count())
+			mem.atomic_fetch_add_rlx_u64(&s.w_sym_links, u64(c.symbol_links.count()))
+			mem.atomic_fetch_add_rlx_u64(&s.w_inst_cache, u64(c.instantiation_cache.count()))
+			mem.atomic_fetch_add_rlx_u64(&s.w_sig_cache, u64(c.sig_inst_cache.count()))
+			mem.atomic_fetch_add_rlx_u64(&s.w_prop_cache, u64(c.object_prop_cache.count()))
+			mem.atomic_fetch_add_rlx_u64(&s.w_node_types, u64(c.fast_node_types.count()))
+			mem.atomic_fetch_add_rlx_u64(&s.w_node_checks, u64(c.node_checks.count()))
+			mem.atomic_fetch_add_rlx_u64(&s.w_flow_caches, u64(c.flow_ref_cache.count() + c.flow_assign_cache.count() + c.flow_state_entries.len))
+			mem.atomic_fetch_add_rlx_u64(&s.w_other_caches, u64(c.resolved_call_sigs.count() + c.expanded_alias_cache.count() + c.base_constraint_cache.count() + c.evaluated_mapped_types.count() + c.has_tp_cache.count() + c.outer_tp_cache.count() + c.object_has_tp_cache.count() + c.object_free_tp_cache.count()))
 		}
 		if !s.skip_teardown || (s.queue.threads > 1 && s.env.files.len >= 1000) {
 			c.free()
@@ -3240,11 +3397,12 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			break
 		}
 		if !isnil(s.tracker) && s.queue.threads >= 6 {
-			max_c := stdatomic.load_u64(&s.tracker.active_max_cost_atomic)
+			max_c := mem.atomic_load_rlx_u64(&s.tracker.active_max_cost_atomic)
 			if max_c >= 16384 {
-				rem_q := stdatomic.load_u64(&s.queue.left_weight_atomic)
+				rem_q := mem.atomic_load_acq_u64(&s.queue.left_weight_atomic)
 				if (max_c >> 4) * s.queue.threads * 3 > rem_q {
-					if mut ljob := s.tracker.try_steal_long_part(rem_q, 0, s.queue.threads) {
+					top_w := s.queue.top_ready_weight()
+					if mut ljob := s.tracker.try_steal_long_part(rem_q, top_w, s.queue.threads) {
 						run_stolen_work(mut c, mut ljob, mut s, worker_id)
 						continue
 					}
@@ -3260,7 +3418,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				}
 				fidx := batch[bi]
 				if s.has_release {
-					stdatomic.add_u64(unsafe { s.in_flight + fidx }, 1)
+					mem.atomic_fetch_add_rlx_u64(unsafe { s.in_flight + fidx }, 1)
 				}
 				tr := if s.queue.threads > 1 { s.tracker } else { unsafe { &FilePartTracker(nil) } }
 				mut prof_f_t0 := u64(0)
@@ -3280,7 +3438,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 					needs_recheck: c.rules.needs_recheck
 				}
 				if s.has_release {
-					if stdatomic.sub_u64(unsafe { s.in_flight + fidx }, 1) == 0 {
+					if mem.atomic_sub_acq_rel_u64(unsafe { s.in_flight + fidx }, 1) == 0 {
 						s.release_after_file_settled(fidx)
 					}
 				}
@@ -3288,7 +3446,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			}
 			if done_cnt > 0 {
 				s.queue.done_batch(&batch[0], done_cnt)
-				bd := stdatomic.add_u64(&s.batches_done, 1)
+				bd := mem.atomic_add_acq_rel_u64(&s.batches_done, 1)
 				reclaim_mask := if many_workers { u64(31) } else { u64(63) }
 				if (bd & reclaim_mask) == 0 {
 					s.store.reclaim_retired()
@@ -3304,16 +3462,16 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		} else if !isnil(s.tracker) && s.queue.threads > 1 {
 			if s.queue.threads < 6 {
 				if mut job := s.tracker.try_steal_stmts() {
-					stdatomic.add_u64(&s.parts_helped, 1)
+					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 					c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
 				} else if mut cjob := s.tracker.try_steal_class_members() {
-					stdatomic.add_u64(&s.parts_helped, 1)
+					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 					c.check_class_members_stolen(mut cjob, s.tracker)
 				} else if mut bjob := s.tracker.try_steal_block_stmts() {
-					stdatomic.add_u64(&s.parts_helped, 1)
+					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 					c.check_block_stmts_stolen(mut bjob, s.tracker)
 				} else if mut djob := s.tracker.try_steal_deferred_nodes() {
-					stdatomic.add_u64(&s.parts_helped, 1)
+					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 					c.check_deferred_nodes_stolen(mut djob, s.tracker)
 				} else {
 					break
