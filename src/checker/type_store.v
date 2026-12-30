@@ -2712,6 +2712,7 @@ pub mut:
 
 	// Cached empty ResolvedMembers + invariant builtin atoms/members/fns
 	atom_length            mem.AtomId
+	num_atoms              [128]mem.AtomId
 	util_atom_bloom        u64
 	util_atom_ids          [19]mem.AtomId
 	empty_members_id       u32
@@ -2779,15 +2780,38 @@ pub mut:
 
 pub const worker_shadow_l1_slots = 4096
 pub const worker_shadow_meta_l1_slots = 1024
-pub const worker_long_cmp_slots = 256
+pub const worker_long_cmp_slots = 2048
+pub const worker_alias_inst_l1_slots = 4096
+pub const worker_resolved_idx_l1_slots = 4096
+pub const worker_dist_memo_slots = 4096
+
+pub struct ResolvedIdxL1Slot {
+pub mut:
+	obj mem.TypeId
+	idx mem.TypeId
+	acc u32
+	res mem.TypeId
+}
+
+pub struct DistMemberMemoSlot {
+pub mut:
+	root       u32
+	member     mem.TypeId
+	result     mem.TypeId
+	inst_delta u32
+}
 
 pub struct WorkerShadowCache {
 pub mut:
-	shadow_l1     [4096]u32
-	meta_l1       [1024]u32
-	long_cmp_keys [256]u64
-	long_cmp_vals [256]i8
-	non_rel_seq   u32
+	shadow_l1         [4096]u32
+	meta_l1           [1024]u32
+	long_cmp_keys     [2048]u64
+	long_cmp_vals     [2048]i8
+	alias_inst_l1_k   [4096]u64
+	alias_inst_l1_ids [4096]u32
+	resolved_idx_l1   [4096]ResolvedIdxL1Slot
+	dist_memo         [4096]DistMemberMemoSlot
+	non_rel_seq       u32
 }
 
 pub struct ShadowRuntimeState {
@@ -3044,7 +3068,7 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 		no_mprotect, use_thp, use_populate)
 	st.type_lists = new_flat_slab_arena_thp_init[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), res_big, init_active, step_active, thp_active, no_mprotect,
-		false, use_populate)
+		use_thp, use_populate)
 	st.sig_lists = new_flat_slab_arena_batched[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), 16, false, res_med, init_active, step_active, no_mprotect)
 	st.tuple_elems = new_flat_slab_arena_init[TupleElementInfo](shared, arena_slab_slice(arena_base,
@@ -3588,6 +3612,9 @@ fn (mut st TypeStore) init_intrinsic_types() {
 	st.resolving_type = st.alloc_intrinsic(tf_any, .resolving, of_none)
 	mut a := unsafe { st.atoms }
 	st.atom_length = a.intern('length')
+	for ni in 0 .. 128 {
+		st.num_atoms[ni] = a.intern(ni.str())
+	}
 	util_names := ['Partial', 'Required', 'Readonly', 'Record', 'Pick', 'Omit', 'Exclude', 'Extract',
 		'NonNullable', 'ReturnType', 'InstanceType', 'Parameters', 'ConstructorParameters', 'Awaited',
 		'NoInfer', 'Uppercase', 'Lowercase', 'Capitalize', 'Uncapitalize']!
@@ -8304,6 +8331,102 @@ pub fn (mut st TypeStore) store_alias_inst(key u64, sym_id GlobalSymbolId, args 
 	})
 	st.alias_inst_map.set(key, id)
 	return res
+}
+
+@[inline]
+fn alias_inst_l1_slot(key u64) int {
+	return int(((key * u64(0x9e37_79b9_7f4a_7c15)) >> 52) & u64(worker_alias_inst_l1_slots - 1))
+}
+
+@[inline]
+pub fn (mut st TypeStore) lookup_alias_inst_worker(worker_id int, key u64, sym_id GlobalSymbolId, args []mem.TypeId) ?mem.TypeId {
+	lidx := alias_inst_l1_slot(key)
+	mut wc := if worker_id >= 0 && worker_id < 64 {
+		unsafe { st.get_worker_cycle_cache(worker_id) }
+	} else {
+		unsafe { &WorkerShadowCache(nil) }
+	}
+	if !isnil(wc) && wc.alias_inst_l1_k[lidx] == key {
+		ad_id := wc.alias_inst_l1_ids[lidx]
+		if ad_id != 0 {
+			ad := st.alias_insts.get(ad_id)
+			if ad.sym_id == sym_id && ad.args_len == u32(args.len)
+				&& st.type_list_matches(ad.args_start, args) {
+				return ad.result
+			}
+		}
+	}
+	mut found_id := u32(0)
+	if st.shared {
+		mut ctx := StoreAliasInstCtx{
+			st:     unsafe { st }
+			sym_id: sym_id
+			args:   args
+		}
+		found_id = st.shared_alias_inst_set.find_ctx(u32(key ^ (key >> 32)), voidptr(&ctx),
+			eq_alias_inst_cb)
+	} else {
+		mut cur := st.alias_inst_map.get_or_default(key, 0)
+		for cur != 0 {
+			ad := st.alias_insts.get(cur)
+			if ad.sym_id == sym_id && ad.args_len == u32(args.len)
+				&& st.type_list_matches(ad.args_start, args) {
+				found_id = cur
+				break
+			}
+			cur = ad.next
+		}
+	}
+	if found_id != 0 {
+		if isnil(wc) && worker_id >= 0 && worker_id < 64 {
+			wc = st.ensure_worker_shadow_cache(worker_id) or {
+				unsafe { &WorkerShadowCache(nil) }
+			}
+		}
+		if !isnil(wc) {
+			wc.alias_inst_l1_k[lidx] = key
+			wc.alias_inst_l1_ids[lidx] = found_id
+		}
+		return st.alias_insts.get(found_id).result
+	}
+	return none
+}
+
+@[inline]
+pub fn (mut st TypeStore) store_alias_inst_worker(worker_id int, key u64, sym_id GlobalSymbolId, args []mem.TypeId, res mem.TypeId) mem.TypeId {
+	mut id := u32(0)
+	if st.shared {
+		mut ctx := StoreAliasInstCtx{
+			st:     unsafe { st }
+			sym_id: sym_id
+			args:   args
+			result: res
+		}
+		id = st.shared_alias_inst_set.find_or_insert_ctx(u32(key ^ (key >> 32)),
+			voidptr(&ctx), eq_alias_inst_cb, alloc_alias_inst_cb)
+	} else {
+		head := st.alias_inst_map.get_or_default(key, 0)
+		ls, ln := st.alloc_type_list(args)
+		id = st.alias_insts.alloc_one(AliasInstData{
+			sym_id:     sym_id
+			args_start: ls
+			args_len:   ln
+			result:     res
+			next:       head
+		})
+		st.alias_inst_map.set(key, id)
+	}
+	if id != 0 && worker_id >= 0 && worker_id < 64 {
+		mut wc := st.ensure_worker_shadow_cache(worker_id) or {
+			unsafe { &WorkerShadowCache(nil) }
+		}
+		if !isnil(wc) {
+			lidx := alias_inst_l1_slot(key)
+			wc.alias_inst_l1_k[lidx] = key
+			wc.alias_inst_l1_ids[lidx] = id
+		}
+	}
+	return st.alias_insts.get(id).result
 }
 
 struct StoreCondShadowCtx {
