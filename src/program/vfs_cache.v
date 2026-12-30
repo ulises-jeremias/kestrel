@@ -1342,6 +1342,148 @@ pub fn (c &ShardedDirCache) use_case_sensitive_file_names() bool {
 	return c.base.use_case_sensitive_file_names()
 }
 
+struct SingleLocalIoState {
+mut:
+	val u64
+}
+
+const g_single_local_io_state = &SingleLocalIoState{}
+
+@[inline]
+fn path_is_under_mount(p string, mp string) bool {
+	return p.len >= mp.len && unsafe { C.memcmp(p.str, mp.str, mp.len) == 0 }
+		&& (p.len == mp.len || p[mp.len] == `/`)
+}
+
+@[inline]
+fn is_pseudo_or_sys_path(p string) bool {
+	return path_is_under_mount(p, '/proc') || path_is_under_mount(p, '/sys')
+		|| path_is_under_mount(p, '/dev') || path_is_under_mount(p, '/run')
+		|| path_is_under_mount(p, '/boot')
+}
+
+@[inline]
+fn fstype_is_local_block_or_tmpfs(ft string) bool {
+	return ft == 'ext4' || ft == 'ext3' || ft == 'ext2' || ft == 'xfs' || ft == 'btrfs'
+		|| ft == 'tmpfs'
+}
+
+@[noinline]
+fn init_single_local_io_state() u64 {
+	$if linux && !freestanding && !syscalls {
+		fd := openat_retry_eintr(c'/proc/self/mounts', C.O_RDONLY | C.O_CLOEXEC)
+		if fd < 0 {
+			stdatomic.store_u64(&unsafe { g_single_local_io_state }.val, 2)
+			return 2
+		}
+		buf := unsafe { &u8(mem.alloc_noscan_raw(32768)) }
+		if isnil(buf) {
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			stdatomic.store_u64(&unsafe { g_single_local_io_state }.val, 2)
+			return 2
+		}
+		total, hit_eof, read_err := read_fd_into_buf_eintr(fd, buf, 32767)
+		unsafe {
+			C.syscall(C.SYS_close, voidptr(i64(fd)))
+		}
+		mut res_v := u64(2)
+		if read_err == 0 && hit_eof && total > 0 {
+			unsafe {
+				buf[total] = 0
+			}
+			content := unsafe { tos(buf, total) }
+			mut saw_valid_root := false
+			mut all_ok := true
+			for line in content.split_into_lines() {
+				parts := line.fields()
+				if parts.len < 3 {
+					continue
+				}
+				mp := parts[1]
+				ft := parts[2]
+				if is_pseudo_or_sys_path(mp) {
+					continue
+				}
+				if !fstype_is_local_block_or_tmpfs(ft) {
+					all_ok = false
+					break
+				}
+				if mp == '/' || mp == '/home' || mp == '/tmp' {
+					saw_valid_root = true
+				}
+			}
+			if all_ok && saw_valid_root {
+				res_v = 1
+			}
+		}
+		unsafe {
+			mem.free_noscan(buf)
+		}
+		stdatomic.store_u64(&unsafe { g_single_local_io_state }.val, res_v)
+		return res_v
+	}
+	return 2
+}
+
+// can_use_single_local_io reports whether `path` resides outside pseudo/system/boot mounts
+// on a host whose non-pseudo mounts are all local block/tmpfs filesystems (ext2/3/4, xfs,
+// btrfs, tmpfs), verified once via /proc/self/mounts with read_fd_into_buf_eintr.
+// Callers opening files must pair this with O_NOFOLLOW (falling back to full EOF loop on ELOOP).
+@[inline]
+pub fn can_use_single_local_io(path string) bool {
+	$if linux && !freestanding && !syscalls {
+		if path.len < 2 || path[0] != `/` {
+			return false
+		}
+		// Fast reject /proc, /sys, /dev, /run, /boot without touching the mount cache.
+		c1 := path[1]
+		if (c1 == `p` || c1 == `s` || c1 == `d` || c1 == `r` || c1 == `b`)
+			&& is_pseudo_or_sys_path(path) {
+			return false
+		}
+		mut v := stdatomic.load_u64(&unsafe { g_single_local_io_state }.val)
+		if v == 0 {
+			v = init_single_local_io_state()
+		}
+		return v == 1
+	}
+	_ = path
+	return false
+}
+
+// read_fd_single_or_eintr reads from `fd` into `dst[..cap]`, returning immediately
+// on a short read when `single_read_local` confirms a non-symlink file on a verified
+// local block/tmpfs filesystem (still retrying EINTR and falling back on cap-full reads).
+// Otherwise delegates to read_fd_into_buf_eintr.
+pub fn read_fd_single_or_eintr(fd int, dst &u8, cap int, single_read_local bool) (int, bool, int) {
+	$if linux && !freestanding && !syscalls {
+		if !single_read_local {
+			return read_fd_into_buf_eintr(fd, dst, cap)
+		}
+		if isnil(dst) || cap <= 0 {
+			return 0, false, 0
+		}
+		for {
+			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(dst), voidptr(i64(cap))) })
+			if n < 0 {
+				err_no := C.errno
+				if err_no == C.EINTR {
+					continue
+				}
+				return 0, false, err_no
+			}
+			return n, n < cap, 0
+		}
+	}
+	_ = fd
+	_ = dst
+	_ = cap
+	_ = single_read_local
+	return 0, false, 0
+}
+
 @[inline]
 fn openat_retry_eintr(path &u8, flags int) int {
 	$if linux && !freestanding && !syscalls {
@@ -1649,6 +1791,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 			}
 			return unsafe { nil }, 0, 0, false
 		}
+		single_ok := head_cap >= 16384 && can_use_single_local_io(dir)
 		mut n1 := 0
 		mut eof := false
 		for head_cap - n1 >= 512 {
@@ -1674,6 +1817,10 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 				return unsafe { nil }, 0, 0, false
 			}
 			n1 += nr
+			if single_ok && head_cap - n1 >= 1024 {
+				eof = true
+				break
+			}
 		}
 		if n1 <= 0 && eof {
 			unsafe {
@@ -2110,25 +2257,40 @@ pub fn (c &ShardedDirCache) directory_exists(path string) bool {
 @[noinline]
 fn read_os_file_raw_linux(path string) (string, u8) {
 	$if linux && !freestanding && !syscalls {
-		if path.len == 0 || path.starts_with('/proc/') || path.starts_with('/sys/') {
+		if path.len == 0 || path.starts_with('/proc/') || path.starts_with('/sys/')
+			|| path.starts_with('/dev/') {
 			return '', 0
 		}
 		tls_ptr := fs.get_os_read_tls_scratch()
 		if isnil(tls_ptr) {
 			return '', 0
 		}
+		mut use_single := can_use_single_local_io(path)
 		mut fd := -1
-		open_flags := C.O_RDONLY | C.O_CLOEXEC
+		open_flags_base := C.O_RDONLY | C.O_CLOEXEC
+		open_flags := if use_single { open_flags_base | C.O_NOFOLLOW } else { open_flags_base }
 		unsafe {
 			if path.str[path.len] == 0 {
 				fd = openat_retry_eintr(path.str, open_flags)
+				if fd < 0 && use_single && C.errno == C.ELOOP {
+					use_single = false
+					fd = openat_retry_eintr(path.str, open_flags_base)
+				}
 			} else if path.len < 4096 {
 				C.memcpy(tls_ptr, path.str, path.len)
 				tls_ptr[path.len] = 0
 				fd = openat_retry_eintr(tls_ptr, open_flags)
+				if fd < 0 && use_single && C.errno == C.ELOOP {
+					use_single = false
+					fd = openat_retry_eintr(tls_ptr, open_flags_base)
+				}
 			} else {
 				pz := path.clone()
 				fd = openat_retry_eintr(pz.str, open_flags)
+				if fd < 0 && use_single && C.errno == C.ELOOP {
+					use_single = false
+					fd = openat_retry_eintr(pz.str, open_flags_base)
+				}
 				pz.free()
 			}
 		}
@@ -2139,7 +2301,7 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 			}
 			return '', 3
 		}
-		mut total, hit_eof, read_err := read_fd_into_buf_eintr(fd, tls_ptr, 65536)
+		mut total, hit_eof, read_err := read_fd_single_or_eintr(fd, tls_ptr, 65536, use_single)
 		if read_err != 0 {
 			unsafe {
 				C.syscall(C.SYS_close, voidptr(i64(fd)))
