@@ -599,8 +599,23 @@ fn (mut c Checker) check_postfix_unary_expression(node mem.NodeId) mem.TypeId {
 fn (mut c Checker) check_jsx_or_class_expr_cold(k ast.SyntaxKind, node mem.NodeId) mem.TypeId {
 	match k {
 		.class_expression {
-			c.check_class_declaration(node)
 			sym := c.get_resolved_symbol(node)
+			if sym != nil_global_symbol_id {
+				if active_ctor := c.active_class_ctors.get(u64(sym)) {
+					return active_ctor
+				}
+				if c.class_extends_class_expr(node) {
+					prev_sup := c.suppress_errors
+					prev_hit := c.suppressed_diag_hit
+					c.suppress_errors = true
+					res := c.get_type_of_symbol(sym)
+					c.suppress_errors = prev_sup
+					c.suppressed_diag_hit = prev_hit
+					c.check_class_declaration(node)
+					return res
+				}
+			}
+			c.check_class_declaration(node)
 			if sym != nil_global_symbol_id {
 				return c.get_type_of_symbol(sym)
 			}
@@ -619,6 +634,23 @@ fn (mut c Checker) check_jsx_or_class_expr_cold(k ast.SyntaxKind, node mem.NodeI
 			return c.store.any_type
 		}
 	}
+}
+
+@[noinline]
+fn (c &Checker) class_extends_class_expr(node mem.NodeId) bool {
+	for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_heritage_clauses)) {
+		tok := unsafe { ast.SyntaxKind(u16(c.sf.tree.get_field_row(cl, &ast.slot_token))) }
+		if tok == .extends_keyword {
+			types := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types))
+			if types.len > 0 {
+				expr := binder.skip_parentheses(c.sf, c.sf.tree.expression_of(types[0]))
+				if expr != mem.nil_node_id && c.sf.kind(expr) == .class_expression {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 @[noinline]
@@ -4510,7 +4542,7 @@ fn (mut c Checker) suggested_lib_for_missing_prop(ty mem.TypeId, prop_name strin
 
 @[noinline]
 fn (mut c Checker) report_private_or_missing_prop_error(err_node mem.NodeId, code u32, atom mem.AtomId, prop_name_in string, ty mem.TypeId) {
-	pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+	pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom).clone() }
 	if code == 4111 {
 		c.error_at_node(err_node, 4111, pname)
 	} else if code == 18046 {
@@ -4854,7 +4886,7 @@ fn (mut c Checker) check_element_access_indexability(err_node mem.NodeId, arg_no
 			7053, arg_str, base_str)
 		af := c.store.flags(arg_ty)
 		if (af & tf_string_literal) != 0 {
-			pname := c.atom_text(mem.AtomId(c.store.get(arg_ty).scalar0))
+			pname := c.atom_text(mem.AtomId(c.store.get(arg_ty).scalar0)).clone()
 			top_diag.message_chain << diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name,
 				r.pos, dlen, 2339, pname, base_str)
 		} else if (af & tf_number_literal) != 0 {
@@ -5083,7 +5115,11 @@ fn (mut c Checker) check_call_expression_with_targs(node mem.NodeId, cv ast.Call
 			base_callee = nn
 		}
 	}
+	prev_diags := c.file_diagnostics.len
 	_, mut ret_ty := c.resolve_call(node, base_callee, false, targs, args)
+	if _unlikely_(c.file_diagnostics.len > prev_diags) {
+		c.adjust_not_callable_call_diag(node, cv.expression, base_callee, prev_diags)
+	}
 	if free_targs {
 		unsafe {
 			targs.free()
@@ -5093,6 +5129,42 @@ fn (mut c Checker) check_call_expression_with_targs(node mem.NodeId, cv ast.Call
 		ret_ty = c.get_optional_type(ret_ty, true)
 	}
 	return ret_ty
+}
+
+@[noinline]
+fn (mut c Checker) adjust_not_callable_call_diag(call_node mem.NodeId, callee mem.NodeId, base_callee mem.TypeId, prev_diags int) {
+	if c.flow_depth != 0 || c.suppress_errors || c.file_diagnostics.len <= prev_diags {
+		return
+	}
+	last_i := c.file_diagnostics.len - 1
+	if c.file_diagnostics[last_i].code != 2349 {
+		return
+	}
+	nr := binder.get_error_range_for_node_cached(c.sf, call_node, mut c.err_text_cache)
+	if c.file_diagnostics[last_i].start != nr.pos {
+		return
+	}
+	if c.sf.kind(callee) == .property_access_expression {
+		prop_name := c.sf.tree.name_of(callee)
+		if prop_name != mem.nil_node_id {
+			pr := binder.get_error_range_for_node_cached(c.sf, prop_name, mut c.err_text_cache)
+			c.file_diagnostics[last_i].start = pr.pos
+			c.file_diagnostics[last_i].length = if pr.end > pr.pos {
+				pr.end - pr.pos
+			} else {
+				i32(0)
+			}
+		}
+	}
+	if c.file_diagnostics[last_i].message_chain.len == 0 && base_callee != mem.nil_type_id
+		&& base_callee != c.store.error_type
+		&& (c.store.flags(base_callee) & (tf_union | tf_any | tf_unknown | tf_never)) == 0 {
+		app_ty := c.get_apparent_type(base_callee)
+		disp_ty := if app_ty != mem.nil_type_id { app_ty } else { base_callee }
+		d := c.file_diagnostics[last_i]
+		c.file_diagnostics[last_i].message_chain << diag.new_diagnostic_by_code(d.file_id,
+			d.file_name, d.start, d.length, 2757, c.type_to_string(disp_ty))
+	}
 }
 
 @[noinline]
@@ -5595,7 +5667,12 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 		}
 		if op == .equals_token {
 			if !is_evolving {
-				c.check_type_assignable_to(rhs_ty, lhs_ty, bv.left)
+				prev_diags := c.file_diagnostics.len
+				if !c.check_type_assignable_to(rhs_ty, lhs_ty, bv.left)
+					&& c.file_diagnostics.len > prev_diags {
+					c.maybe_retarget_assign_diag_to_rhs(bv.left, bv.right, rhs_ty, lhs_ty,
+						prev_diags)
+				}
 			}
 			return rhs_ty
 		}
@@ -13764,7 +13841,7 @@ fn (mut c Checker) check_property_used_before_init(base_ty mem.TypeId, atom mem.
 			return
 		}
 	}
-	c.error_at_node(name_node, 2729, c.atom_text(atom))
+	c.error_at_node(name_node, 2729, c.atom_text(atom).clone())
 }
 
 fn (c &Checker) is_prop_assigned_in_constructor(decl_members []mem.NodeId, prop_name string) bool {
@@ -14174,7 +14251,7 @@ fn (mut c Checker) check_single_prop_accessibility(ty mem.TypeId, prop PropertyI
 			}
 			if has_cls_decl && !matches_decl_cls {
 				if c.can_emit_diag() {
-					pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+					pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom).clone() }
 					c.error_at_node(err_node, 2339, pname, c.type_to_string(ty))
 				}
 				return
@@ -14204,7 +14281,7 @@ fn (mut c Checker) check_single_prop_accessibility(ty mem.TypeId, prop PropertyI
 					}
 				}
 			}
-			pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+			pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom).clone() }
 			cls_name := c.class_decl_name_for_diag(df, decl_cls, ty)
 			c.error_at_node(err_node, priv_code, pname, cls_name)
 		}
@@ -14214,7 +14291,7 @@ fn (mut c Checker) check_single_prop_accessibility(ty mem.TypeId, prop PropertyI
 		if enclosing == mem.nil_node_id || decl_cls == mem.nil_node_id
 			|| !c.is_class_decl_derived_from(c.sf.file_id, enclosing, df, decl_cls) {
 			if c.can_emit_diag() {
-				pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+				pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom).clone() }
 				cls_name := c.class_decl_name_for_diag(df, decl_cls, ty)
 				c.error_at_node(err_node, 2445, pname, cls_name)
 			}
@@ -14235,7 +14312,7 @@ fn (mut c Checker) check_single_prop_accessibility(ty mem.TypeId, prop PropertyI
 								pname := if prop_name_in != '' {
 									prop_name_in
 								} else {
-									c.atom_text(atom)
+									c.atom_text(atom).clone()
 								}
 								enc_name := c.class_decl_name_for_diag(c.sf.file_id,
 									enclosing, ty)
@@ -14284,7 +14361,7 @@ fn (mut c Checker) check_union_or_intersection_prop_access_diag(ty mem.TypeId, a
 		return false
 	}
 	f := c.store.flags(ty)
-	pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+	pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom).clone() }
 	if (f & tf_union) != 0 {
 		members := c.get_union_members(ty)
 		mut any_check_needed := false
@@ -14630,5 +14707,75 @@ fn (mut c Checker) check_in_operands_slow(left mem.NodeId, right mem.NodeId, lhs
 	if (rf & (tf_null | tf_undefined)) != 0 && (rf & ~(tf_null | tf_undefined)) == 0 {
 		lbl := if (rf & tf_null) != 0 { 'null' } else { 'undefined' }
 		c.error_at_node(right, 18050, lbl)
+	}
+}
+
+@[noinline]
+fn (mut c Checker) is_or_has_generic_conditional(ty mem.TypeId) bool {
+	f := c.store.flags(ty)
+	if (f & tf_conditional) != 0 {
+		return true
+	}
+	if (f & tf_intersection) != 0 {
+		d := c.store.get(ty)
+		for i in 0 .. d.scalar1 {
+			if c.is_or_has_generic_conditional(c.store.type_list_at(d.scalar0 + i)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@[noinline]
+fn (mut c Checker) has_sig_returning_assignable_to(sigs []mem.SignatureId, target mem.TypeId) bool {
+	for s in sigs {
+		ret_ty := c.get_sig_ret_type(s)
+		if ret_ty != mem.nil_type_id && (c.store.flags(ret_ty) & (tf_any | tf_never)) == 0
+			&& c.is_type_assignable_to(ret_ty, target) {
+			return true
+		}
+	}
+	return false
+}
+
+@[noinline]
+fn (mut c Checker) maybe_retarget_assign_diag_to_rhs(left mem.NodeId, right mem.NodeId, rhs_ty mem.TypeId, lhs_ty mem.TypeId, prev_diags int) {
+	if c.flow_depth != 0 || c.suppress_errors || c.file_diagnostics.len <= prev_diags
+		|| c.rel_scratch_used != 0 || rhs_ty == mem.nil_type_id || lhs_ty == mem.nil_type_id
+		|| rhs_ty == c.store.error_type || lhs_ty == c.store.error_type
+		|| (c.store.flags(rhs_ty) & (tf_any | tf_unknown | tf_never)) != 0
+		|| c.is_or_has_generic_conditional(lhs_ty) {
+		return
+	}
+	last_i := c.file_diagnostics.len - 1
+	d := c.file_diagnostics[last_i]
+	if d.code !in [u32(2322), 2741, 2739, 2740] {
+		return
+	}
+	lr := binder.get_error_range_for_node_cached(c.sf, left, mut c.err_text_cache)
+	if d.start != lr.pos {
+		return
+	}
+	ctors := c.get_construct_signatures_of_type(rhs_ty)
+	mut match_rhs := c.has_sig_returning_assignable_to(ctors, lhs_ty)
+	unsafe {
+		ctors.free()
+	}
+	if !match_rhs {
+		calls := c.get_call_signatures_of_type(rhs_ty)
+		match_rhs = c.has_sig_returning_assignable_to(calls, lhs_ty)
+		unsafe {
+			calls.free()
+		}
+	}
+	if match_rhs {
+		rr := binder.get_error_range_for_node_cached(c.sf, right, mut c.err_text_cache)
+		c.file_diagnostics[last_i].start = rr.pos
+		c.file_diagnostics[last_i].length = if rr.end > rr.pos {
+			rr.end - rr.pos
+		} else {
+			i32(0)
+		}
 	}
 }
