@@ -1,6 +1,7 @@
 module mem
 
 import sync
+import sync.stdatomic
 
 #include "@VMODROOT/src/mem/atomics.h"
 
@@ -66,6 +67,16 @@ fn ebr_exit() {
 }
 
 @[inline; noalloc]
+pub fn ebr_enter_scope() {
+	C.kestrel_ebr_enter(g_ebr_state)
+}
+
+@[inline; noalloc]
+pub fn ebr_exit_scope() {
+	C.kestrel_ebr_exit()
+}
+
+@[inline; noalloc]
 fn ebr_current_epoch() u64 {
 	return C.kestrel_ebr_current_epoch(g_ebr_state)
 }
@@ -98,6 +109,40 @@ pub fn atomic_cas_acq_rel_u64(p &u64, expected u64, desired u64) bool {
 @[inline; noalloc]
 pub fn atomic_fetch_add_rlx_u64(p &u64, delta u64) u64 {
 	return C.kestrel_atomic_fetch_add_rlx_u64(p, delta)
+}
+
+@[inline; noalloc]
+pub fn atomic_add_acq_rel_u64(p &u64, delta u64) u64 {
+	return stdatomic.add_u64(unsafe { p }, int(delta))
+}
+
+@[inline; noalloc]
+pub fn atomic_sub_acq_rel_u64(p &u64, delta u64) u64 {
+	return stdatomic.sub_u64(unsafe { p }, int(delta))
+}
+
+@[inline; noalloc]
+pub fn atomic_swap_acq_rel_u64(p &u64, val u64) u64 {
+	mut cur := atomic_load_acq_u64(p)
+	for !atomic_cas_acq_rel_u64(p, cur, val) {
+		cur = atomic_load_acq_u64(p)
+	}
+	return cur
+}
+
+@[inline; noalloc]
+pub fn atomic_fetch_or_acq_rel_u64(p &u64, bits u64) u64 {
+	mut cur := atomic_load_acq_u64(p)
+	for {
+		if (cur & bits) == bits {
+			return cur
+		}
+		if atomic_cas_acq_rel_u64(p, cur, cur | bits) {
+			return cur
+		}
+		cur = atomic_load_acq_u64(p)
+	}
+	return cur
 }
 
 @[inline; noalloc]
@@ -463,6 +508,14 @@ pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 	return res
 }
 
+@[inline]
+pub fn (s &SharedHandleSet) contains_ebr_held(hash u32, id u32) bool {
+	if id == 0 {
+		return false
+	}
+	return s.contains_inner(hash, id)
+}
+
 @[direct_array_access]
 fn (s &SharedHandleSet) contains_inner(hash u32, id u32) bool {
 	m := mix_hash32(hash)
@@ -504,6 +557,11 @@ pub fn (s &SharedHandleSet) find(hash u32, eq fn (u32) bool) u32 {
 	return res
 }
 
+@[inline]
+pub fn (s &SharedHandleSet) find_ebr_held(hash u32, eq fn (u32) bool) u32 {
+	return s.find_inner(hash, eq)
+}
+
 @[direct_array_access]
 fn (s &SharedHandleSet) find_inner(hash u32, eq fn (u32) bool) u32 {
 	m := mix_hash32(hash)
@@ -543,6 +601,11 @@ pub fn (s &SharedHandleSet) find_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32)
 	res := s.find_ctx_inner(hash, ctx, eq)
 	ebr_exit()
 	return res
+}
+
+@[inline]
+pub fn (s &SharedHandleSet) find_ctx_ebr_held(hash u32, ctx voidptr, eq fn (voidptr, u32) bool) u32 {
+	return s.find_ctx_inner(hash, ctx, eq)
 }
 
 @[direct_array_access]
@@ -587,6 +650,14 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 	res := s.insert_inner(hash, id)
 	ebr_exit()
 	return res
+}
+
+@[inline]
+pub fn (mut s SharedHandleSet) insert_ebr_held(hash u32, id u32) bool {
+	if id == 0 {
+		return false
+	}
+	return s.insert_inner(hash, id)
 }
 
 @[direct_array_access]
@@ -696,6 +767,11 @@ pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_
 	return res
 }
 
+@[inline]
+pub fn (mut s SharedHandleSet) find_or_insert_ebr_held(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
+	return s.find_or_insert_inner(hash, eq, alloc_id)
+}
+
 @[direct_array_access]
 fn (mut s SharedHandleSet) find_or_insert_inner(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
 	m := mix_hash32(hash)
@@ -799,6 +875,11 @@ pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (
 	res := s.find_or_insert_ctx_inner(hash, ctx, eq, alloc_fn)
 	ebr_exit()
 	return res
+}
+
+@[inline]
+pub fn (mut s SharedHandleSet) find_or_insert_ctx_ebr_held(hash u32, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
+	return s.find_or_insert_ctx_inner(hash, ctx, eq, alloc_fn)
 }
 
 @[direct_array_access]
@@ -1375,6 +1456,14 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	return res
 }
 
+@[inline]
+pub fn (m &SharedPairMap) get_ebr_held(key u64) ?u32 {
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		return m.get_special(key)
+	}
+	return m.get_inner(key)
+}
+
 @[direct_array_access]
 fn (m &SharedPairMap) get_inner(key u64) ?u32 {
 	pm := mix_pair64(key)
@@ -1433,6 +1522,14 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	res := m.insert_or_get_inner(key, val)
 	ebr_exit()
 	return res
+}
+
+@[inline]
+pub fn (mut m SharedPairMap) insert_or_get_ebr_held(key u64, val u32) u32 {
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		return m.insert_or_get_special(key, val)
+	}
+	return m.insert_or_get_inner(key, val)
 }
 
 @[direct_array_access]
@@ -1496,6 +1593,14 @@ pub fn (mut m SharedPairMap) get_or_insert(key u64, create fn () u32) u32 {
 	return m.insert_or_get(key, val)
 }
 
+pub fn (mut m SharedPairMap) get_or_insert_ebr_held(key u64, create fn () u32) u32 {
+	if existing := m.get_ebr_held(key) {
+		return existing
+	}
+	val := create()
+	return m.insert_or_get_ebr_held(key, val)
+}
+
 // get_or_insert_ctx is the zero-closure-allocation variant of get_or_insert.
 pub fn (mut m SharedPairMap) get_or_insert_ctx(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
 	if existing := m.get(key) {
@@ -1503,6 +1608,14 @@ pub fn (mut m SharedPairMap) get_or_insert_ctx(key u64, ctx voidptr, create fn (
 	}
 	val := create(ctx)
 	return m.insert_or_get(key, val)
+}
+
+pub fn (mut m SharedPairMap) get_or_insert_ctx_ebr_held(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
+	if existing := m.get_ebr_held(key) {
+		return existing
+	}
+	val := create(ctx)
+	return m.insert_or_get_ebr_held(key, val)
 }
 
 @[noinline]
@@ -1535,6 +1648,14 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 	res := m.reserve_or_get_inner(key, ctx, create)
 	ebr_exit()
 	return res
+}
+
+@[inline]
+pub fn (mut m SharedPairMap) reserve_or_get_ebr_held(key u64, ctx voidptr, create fn (voidptr) u32) u32 {
+	if _unlikely_(key == 0 || key >= pair_frozen_key) {
+		return m.reserve_or_get_special(key, ctx, create)
+	}
+	return m.reserve_or_get_inner(key, ctx, create)
 }
 
 @[direct_array_access]

@@ -235,6 +235,56 @@ fn cgroup_whole_cpus() ?int {
 	return none
 }
 
+fn linux_physical_core_count() ?int {
+	entries := os.ls('/sys/devices/system/cpu') or { return none }
+	mut cores := map[string]bool{}
+	mut siblings := map[string]bool{}
+	for entry in entries {
+		if !entry.starts_with('cpu') || entry.len <= 3 {
+			continue
+		}
+		mut is_num := true
+		for i in 3 .. entry.len {
+			if entry[i] < `0` || entry[i] > `9` {
+				is_num = false
+				break
+			}
+		}
+		if !is_num {
+			continue
+		}
+		base := '/sys/devices/system/cpu/${entry}'
+		if online := os.read_file('${base}/online') {
+			if online.trim_space() == '0' {
+				continue
+			}
+		}
+		if cid := os.read_file('${base}/topology/core_id') {
+			cid_t := cid.trim_space()
+			if cid_t.len > 0 {
+				pkg := (os.read_file('${base}/topology/physical_package_id') or { '0' }).trim_space()
+				cores['${pkg}:${cid_t}'] = true
+				continue
+			}
+		}
+		if sib := os.read_file('${base}/topology/thread_siblings_list') {
+			sib_t := sib.trim_space()
+			if sib_t.len > 0 {
+				siblings[sib_t] = true
+			}
+		}
+	}
+	phys := if cores.len > 0 { cores.len } else { siblings.len }
+	unsafe {
+		cores.free()
+		siblings.free()
+	}
+	if phys > 0 {
+		return phys
+	}
+	return none
+}
+
 pub fn effective_fast_cpus() int {
 	nr := runtime.nr_cpus()
 	mut cpus := if nr > 16 {
@@ -243,6 +293,13 @@ pub fn effective_fast_cpus() int {
 		nr
 	} else {
 		1
+	}
+	$if linux {
+		if phys := linux_physical_core_count() {
+			if phys > 0 && phys < cpus {
+				cpus = phys
+			}
+		}
 	}
 	if cg := cgroup_whole_cpus() {
 		eff_cg := if cg < 1 { 1 } else { cg }
