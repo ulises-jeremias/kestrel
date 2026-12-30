@@ -1285,13 +1285,16 @@ pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
 // FilePartTracker: Large-file helper splitting for --fast tail latency
 // ============================================================================
 
+const byte_part_steal_min_bytes = i32(512)
+
 pub struct ActiveBytePart {
 pub mut:
-	start_pos i32
-	end_pos   i32
-	active    bool
-	diags     []diag.Diagnostic
-	recheck   bool
+	orig_start i32
+	start_pos  i32
+	end_pos    i32
+	active     bool
+	diags      []diag.Diagnostic
+	recheck    bool
 }
 
 pub struct ActivePartJob {
@@ -1300,6 +1303,8 @@ pub mut:
 	done_mu               C.pthread_mutex_t
 	done_cond             C.pthread_cond_t
 	has_work              u64
+	is_byte_slot          bool
+	byte_max_rem          u64
 	total_cost_atomic     u64
 	half2_cost_atomic     u64
 	start_ns              u64
@@ -1451,6 +1456,7 @@ pub struct FilePartTracker {
 pub mut:
 	slots                  []&ActivePartJob
 	active_stmt_jobs       u64
+	active_byte_jobs       u64
 	sub_slots              []&ActiveClassJob
 	active_class_jobs      u64
 	block_slots            []&ActiveBlockJob
@@ -1533,7 +1539,7 @@ pub fn (t &FilePartTracker) has_parked_helpers() bool {
 
 @[inline]
 pub fn (t &FilePartTracker) is_tail_or_parked() bool {
-	if t.total_workers < 6 {
+	if t.total_workers < 2 {
 		return false
 	}
 	if mem.atomic_load_acq_u64(&t.parked_helpers) > 0 {
@@ -1567,15 +1573,16 @@ pub fn (mut t FilePartTracker) signal_all_done() {
 
 @[inline]
 fn (mut t FilePartTracker) bump_active_max_cost(cost u64) {
-	if t.total_workers >= 6 && cost >= 16384 && cost > mem.atomic_load_rlx_u64(&t.active_max_cost_atomic) {
+	if t.total_workers >= 2 && cost >= 16384 && cost > mem.atomic_load_rlx_u64(&t.active_max_cost_atomic) {
 		mem.atomic_store_rlx_u64(&t.active_max_cost_atomic, cost)
 	}
 }
 
 @[inline]
 fn (mut t FilePartTracker) maybe_clear_active_max_cost() {
-	if t.total_workers >= 6 && mem.atomic_load_rlx_u64(&t.active_max_cost_atomic) != 0
+	if t.total_workers >= 2 && mem.atomic_load_rlx_u64(&t.active_max_cost_atomic) != 0
 		&& mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0
+		&& mem.atomic_load_acq_u64(&t.active_byte_jobs) == 0
 		&& mem.atomic_load_acq_u64(&t.active_class_jobs) == 0
 		&& mem.atomic_load_acq_u64(&t.active_block_jobs) == 0
 		&& mem.atomic_load_acq_u64(&t.active_deferred_jobs) == 0 {
@@ -1585,6 +1592,13 @@ fn (mut t FilePartTracker) maybe_clear_active_max_cost() {
 
 @[inline]
 fn (t &FilePartTracker) has_stealable_work_fast() bool {
+	if mem.atomic_load_acq_u64(&t.active_byte_jobs) > 0 {
+		for s in t.slots {
+			if mem.atomic_load_acq_u64(&s.byte_max_rem) >= u64(byte_part_steal_min_bytes) {
+				return true
+			}
+		}
+	}
 	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) > 0 {
 		for s in t.slots {
 			hw := mem.atomic_load_acq_u64(&s.has_work)
@@ -1632,11 +1646,13 @@ fn (t &FilePartTracker) has_stealable_work_fast() bool {
 	return false
 }
 
+@[noinline]
 pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToken) (bool, u64) {
 	if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 		return false, last_seq
 	}
 	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) > 0
+		|| mem.atomic_load_acq_u64(&t.active_byte_jobs) > 0
 		|| mem.atomic_load_acq_u64(&t.active_class_jobs) > 0
 		|| mem.atomic_load_acq_u64(&t.active_block_jobs) > 0
 		|| mem.atomic_load_acq_u64(&t.active_deferred_jobs) > 0 {
@@ -1877,7 +1893,7 @@ pub fn (mut t FilePartTracker) end_class_members(worker_id int) ([]diag.Diagnost
 	return out, recheck
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 pub fn (mut t FilePartTracker) try_steal_class_members() ?StolenClassJob {
 	if mem.atomic_load_acq_u64(&t.active_class_jobs) == 0 {
 		return none
@@ -2071,7 +2087,7 @@ pub fn (mut t FilePartTracker) end_block_stmts(worker_id int) ([]diag.Diagnostic
 	return out, recheck
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 pub fn (mut t FilePartTracker) try_steal_block_stmts() ?StolenBlockJob {
 	if mem.atomic_load_acq_u64(&t.active_block_jobs) == 0 {
 		return none
@@ -2157,8 +2173,53 @@ fn (mut t FilePartTracker) set_in_flight(in_flight &u64) {
 }
 
 @[direct_array_access]
+pub fn (mut t FilePartTracker) begin_byte_part(worker_id int, file_idx int, start_pos i32, end_pos i32) bool {
+	if worker_id < 0 || worker_id >= t.slots.len || end_pos <= start_pos {
+		return false
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	if s.file_idx >= 0 && !s.is_byte_slot {
+		s.mu.unlock()
+		return false
+	}
+	for i in 0 .. s.helper_parts.len {
+		unsafe {
+			s.helper_parts[i].diags.free()
+		}
+	}
+	s.helper_parts.clear()
+	s.file_idx = file_idx
+	s.start_pos = start_pos
+	s.end_pos = end_pos
+	s.helped = false
+	s.total_stmts = 0
+	mem.atomic_store_rel_u64(&s.has_work, 0)
+	s.active_helpers = 0
+	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
+	s.helper_recheck = false
+	s.closing = false
+	span := u64(end_pos - start_pos)
+	if !s.is_byte_slot {
+		s.is_byte_slot = true
+		mem.atomic_add_acq_rel_u64(&t.active_byte_jobs, 1)
+	}
+	mem.atomic_store_rel_u64(&s.byte_max_rem, span)
+	t.bump_active_max_cost(span)
+	s.mu.unlock()
+	if end_pos - start_pos >= byte_part_steal_min_bytes {
+		t.publish_work()
+	}
+	return true
+}
+
+@[direct_array_access]
 pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len i32) {
 	if worker_id < 0 || worker_id >= t.slots.len {
+		return
+	}
+	if text_len > 0 {
+		_ = t.begin_byte_part(worker_id, file_idx, 0, text_len)
 		return
 	}
 	mut s := t.slots[worker_id]
@@ -2174,10 +2235,16 @@ pub fn (mut t FilePartTracker) begin_file(worker_id int, file_idx int, text_len 
 	s.end_pos = text_len
 	s.helped = false
 	s.total_stmts = 0
+	mem.atomic_store_rel_u64(&s.has_work, 0)
 	s.active_helpers = 0
 	mem.atomic_store_rel_u64(&s.active_helpers_atomic, 0)
 	s.helper_recheck = false
 	s.closing = false
+	if !s.is_byte_slot {
+		s.is_byte_slot = true
+		mem.atomic_add_acq_rel_u64(&t.active_byte_jobs, 1)
+	}
+	mem.atomic_store_rel_u64(&s.byte_max_rem, 0)
 	s.mu.unlock()
 }
 
@@ -2190,8 +2257,79 @@ pub fn (mut t FilePartTracker) advance_file_pos(worker_id int, cur_pos i32) {
 	s.mu.lock()
 	if s.file_idx >= 0 && cur_pos > s.start_pos {
 		s.start_pos = if cur_pos < s.end_pos { cur_pos } else { s.end_pos }
+		_, _, _, _, best_sz := largest_byte_part_locked(s)
+		mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
 	}
 	s.mu.unlock()
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) claim_file_stmt_pos(worker_id int, stmt_pos i32, stmt_end i32) bool {
+	if worker_id < 0 || worker_id >= t.slots.len {
+		return false
+	}
+	mut s := t.slots[worker_id]
+	s.mu.lock()
+	if s.file_idx < 0 || s.closing || stmt_pos >= s.end_pos {
+		if s.start_pos < s.end_pos {
+			s.start_pos = s.end_pos
+			_, _, _, _, best_sz := largest_byte_part_locked(s)
+			mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
+		}
+		s.mu.unlock()
+		return false
+	}
+	mut next_start := if stmt_end > stmt_pos { stmt_end } else { stmt_pos + 1 }
+	if next_start > s.end_pos {
+		next_start = s.end_pos
+	}
+	if next_start > s.start_pos {
+		s.start_pos = next_start
+		_, _, _, _, best_sz := largest_byte_part_locked(s)
+		mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
+	}
+	s.mu.unlock()
+	return true
+}
+
+@[direct_array_access]
+pub fn (mut t FilePartTracker) claim_stolen_part_stmt_pos(part StolenPart, stmt_pos i32, stmt_end i32) bool {
+	if part.slot_idx < 0 || part.slot_idx >= t.slots.len || part.part_idx < 0 {
+		return false
+	}
+	mut s := t.slots[part.slot_idx]
+	s.mu.lock()
+	// Do NOT bail on s.closing: once a helper owns [orig_start, end_pos), owner waiting
+	// in end_file_with_diags expects the helper to finish checking its owned range.
+	if s.file_idx != part.file_idx || part.part_idx >= s.helper_parts.len {
+		s.mu.unlock()
+		return false
+	}
+	mut hp := unsafe { &s.helper_parts[part.part_idx] }
+	if !hp.active || stmt_pos >= hp.end_pos {
+		if hp.active && hp.start_pos < hp.end_pos {
+			hp.start_pos = hp.end_pos
+			if !s.closing {
+				_, _, _, _, best_sz := largest_byte_part_locked(s)
+				mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
+			}
+		}
+		s.mu.unlock()
+		return false
+	}
+	mut next_start := if stmt_end > stmt_pos { stmt_end } else { stmt_pos + 1 }
+	if next_start > hp.end_pos {
+		next_start = hp.end_pos
+	}
+	if next_start > hp.start_pos {
+		hp.start_pos = next_start
+		if !s.closing {
+			_, _, _, _, best_sz := largest_byte_part_locked(s)
+			mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
+		}
+	}
+	s.mu.unlock()
+	return true
 }
 
 @[direct_array_access]
@@ -2212,6 +2350,8 @@ pub fn (mut t FilePartTracker) advance_stolen_part_pos(part StolenPart, cur_pos 
 	}
 	if cur_pos > hp.start_pos {
 		hp.start_pos = if cur_pos < hp.end_pos { cur_pos } else { hp.end_pos }
+		_, _, _, _, best_sz := largest_byte_part_locked(s)
+		mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
 	}
 	keep_going := cur_pos < hp.end_pos
 	s.mu.unlock()
@@ -2234,6 +2374,10 @@ pub fn (mut t FilePartTracker) finish_stolen_part(part StolenPart, diags []diag.
 				hp.diags << d
 			}
 			hp.recheck = needs_recheck
+			if !s.closing {
+				_, _, _, _, best_sz := largest_byte_part_locked(s)
+				mem.atomic_store_rel_u64(&s.byte_max_rem, u64(best_sz))
+			}
 			if !isnil(t.in_flight) && part.file_idx >= 0 {
 				mem.atomic_sub_acq_rel_u64(unsafe { t.in_flight + part.file_idx }, 1)
 			}
@@ -2269,7 +2413,13 @@ pub fn (mut t FilePartTracker) end_file(worker_id int) i32 {
 	s.helper_parts.clear()
 	s.active_helpers = 0
 	s.helper_recheck = false
+	mem.atomic_store_rel_u64(&s.byte_max_rem, 0)
+	if s.is_byte_slot {
+		s.is_byte_slot = false
+		mem.atomic_sub_acq_rel_u64(&t.active_byte_jobs, 1)
+	}
 	s.mu.unlock()
+	t.maybe_clear_active_max_cost()
 	return end_p
 }
 
@@ -2283,6 +2433,20 @@ pub fn (mut t FilePartTracker) end_file_with_diags(worker_id int) (i32, []diag.D
 	mut s := t.slots[worker_id]
 	s.mu.lock()
 	s.closing = true
+	mem.atomic_store_rel_u64(&s.byte_max_rem, 0)
+	if !s.helped && s.active_helpers == 0 && mem.atomic_load_acq_u64(&s.active_helpers_atomic) == 0 {
+		end_p := s.end_pos
+		s.file_idx = -1
+		s.active_helpers = 0
+		s.helper_recheck = false
+		if s.is_byte_slot {
+			s.is_byte_slot = false
+			mem.atomic_sub_acq_rel_u64(&t.active_byte_jobs, 1)
+		}
+		s.mu.unlock()
+		t.maybe_clear_active_max_cost()
+		return end_p, []diag.Diagnostic{}, false
+	}
 	need_wait := mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 || s.active_helpers > 0
 	s.mu.unlock()
 	if need_wait {
@@ -2309,15 +2473,15 @@ pub fn (mut t FilePartTracker) end_file_with_diags(worker_id int) (i32, []diag.D
 		for i in 0 .. n_parts {
 			order << i
 		}
-		// Insertion sort by (start_pos, part_idx) keeps diagnostic merge order deterministic
-		// even when recursively split helper parts finish out of order.
+		// Insertion sort by (orig_start, part_idx) keeps diagnostic merge order deterministic
+		// even when recursively split helper parts finish out of order or advance to adjacent ends.
 		for i in 1 .. n_parts {
 			key := order[i]
-			key_pos := s.helper_parts[key].start_pos
+			key_pos := s.helper_parts[key].orig_start
 			mut j := i - 1
 			for j >= 0 {
 				prev := order[j]
-				prev_pos := s.helper_parts[prev].start_pos
+				prev_pos := s.helper_parts[prev].orig_start
 				if prev_pos < key_pos || (prev_pos == key_pos && prev < key) {
 					break
 				}
@@ -2347,7 +2511,12 @@ pub fn (mut t FilePartTracker) end_file_with_diags(worker_id int) (i32, []diag.D
 	s.file_idx = -1
 	s.active_helpers = 0
 	s.helper_recheck = false
+	if s.is_byte_slot {
+		s.is_byte_slot = false
+		mem.atomic_sub_acq_rel_u64(&t.active_byte_jobs, 1)
+	}
 	s.mu.unlock()
+	t.maybe_clear_active_max_cost()
 	return end_p, out, recheck
 }
 
@@ -2454,7 +2623,7 @@ pub fn (mut t FilePartTracker) end_deferred_nodes(worker_id int) ([]diag.Diagnos
 	return extra, recheck
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 pub fn (mut t FilePartTracker) try_steal_deferred_nodes() ?StolenDeferredJob {
 	if mem.atomic_load_acq_u64(&t.active_deferred_jobs) == 0 {
 		return none
@@ -2667,7 +2836,7 @@ pub fn (mut t FilePartTracker) end_file_stmts(worker_id int) ([]diag.Diagnostic,
 	return extra, recheck
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 pub fn (mut t FilePartTracker) try_steal_stmts() ?StolenStmtJob {
 	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0 {
 		return none
@@ -3003,6 +3172,7 @@ fn (mut t FilePartTracker) try_claim_work(kind StealWorkKind, idx int) ?StolenWo
 	return none
 }
 
+@[noinline]
 pub fn (mut t FilePartTracker) try_steal_best() ?StolenWork {
 	if mem.atomic_load_acq_u64(&t.active_stmt_jobs) == 0
 		&& mem.atomic_load_acq_u64(&t.active_class_jobs) == 0
@@ -3026,6 +3196,7 @@ pub fn (mut t FilePartTracker) try_steal_best() ?StolenWork {
 	return none
 }
 
+@[noinline]
 pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight u64, threads u64) ?StolenWork {
 	if threads <= 1 {
 		return none
@@ -3114,10 +3285,13 @@ fn (mut t FilePartTracker) try_split_slot(si int, eff_min i32) ?StolenPart {
 				}
 				new_part_idx := s.helper_parts.len
 				s.helper_parts << ActiveBytePart{
-					start_pos: mid
-					end_pos:   best_end
-					active:    true
+					orig_start: mid
+					start_pos:  mid
+					end_pos:    best_end
+					active:     true
 				}
+				_, _, _, _, new_best_sz := largest_byte_part_locked(s)
+				mem.atomic_store_rel_u64(&s.byte_max_rem, u64(new_best_sz))
 				fidx := s.file_idx
 				s.helped = true
 				s.active_helpers++
@@ -3140,23 +3314,30 @@ fn (mut t FilePartTracker) try_split_slot(si int, eff_min i32) ?StolenPart {
 	return none
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
+	if mem.atomic_load_acq_u64(&t.active_byte_jobs) == 0 {
+		return none
+	}
 	eff_min := if min_bytes < 2 { i32(2) } else { min_bytes }
 	// Pick the slot with the largest remaining byte part across owner and active helpers.
 	mut best_slot := -1
 	mut best_slot_size := i32(0)
 	for si in 0 .. t.slots.len {
-		mut s := t.slots[si]
-		s.mu.lock()
-		if s.file_idx >= 0 && !s.closing && s.total_stmts == 0 {
-			_, _, _, _, sz := largest_byte_part_locked(s)
+		s := t.slots[si]
+		if mem.atomic_load_acq_u64(&s.byte_max_rem) < u64(eff_min) {
+			continue
+		}
+		mut ms := unsafe { s }
+		ms.mu.lock()
+		if ms.file_idx >= 0 && !ms.closing && ms.total_stmts == 0 {
+			_, _, _, _, sz := largest_byte_part_locked(ms)
 			if sz >= eff_min && sz > best_slot_size {
 				best_slot = si
 				best_slot_size = sz
 			}
 		}
-		s.mu.unlock()
+		ms.mu.unlock()
 	}
 	if best_slot >= 0 {
 		if part := t.try_split_slot(best_slot, eff_min) {
@@ -3166,6 +3347,9 @@ pub fn (mut t FilePartTracker) steal_part(min_bytes i32) ?StolenPart {
 	// Fallback scan if the chosen slot shrank concurrently before re-locking.
 	for si in 0 .. t.slots.len {
 		if si == best_slot {
+			continue
+		}
+		if mem.atomic_load_acq_u64(&t.slots[si].byte_max_rem) < u64(eff_min) {
 			continue
 		}
 		if part := t.try_split_slot(si, eff_min) {
@@ -3806,6 +3990,7 @@ fn (mut s FastWorkerShared) release_initial_zero_sccs() {
 	}
 }
 
+@[noinline]
 fn (mut s FastWorkerShared) mark_file_settled(fidx int) {
 	if fidx < 0 {
 		return
@@ -3833,6 +4018,7 @@ fn (mut s FastWorkerShared) release_file_resources(fidx int) {
 	}
 }
 
+@[noinline]
 fn (mut s FastWorkerShared) release_after_file_settled(fidx int) {
 	if s.outcomes[fidx].needs_recheck {
 		return
@@ -4592,7 +4778,7 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 	}
 }
 
-@[inline]
+@[noinline]
 fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, worker_id int) {
 	mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 	mem.ebr_enter_scope()
@@ -4630,6 +4816,19 @@ fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, work
 			c.check_deferred_nodes_stolen(mut w.deferred_job, s.tracker)
 		}
 	}
+	mem.ebr_exit_scope()
+}
+
+@[noinline]
+fn run_stolen_byte_part(mut c Checker, part StolenPart, mut s FastWorkerShared, worker_id int) {
+	mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
+	mem.ebr_enter_scope()
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(worker_id) {
+			pw.steal_stmts_ok++
+		}
+	}
+	c.check_source_file_stolen_part(part, s.tracker)
 	mem.ebr_exit_scope()
 }
 
@@ -4683,7 +4882,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		if !isnil(s.cancel) && s.cancel.is_cancelled() {
 			break
 		}
-		if !isnil(s.tracker) && s.queue.threads >= 6 {
+		if !isnil(s.tracker) && s.queue.threads >= 2 {
 			max_c := mem.atomic_load_rlx_u64(&s.tracker.active_max_cost_atomic)
 			if max_c >= 16384 {
 				rem_q := mem.atomic_load_acq_u64(&s.queue.left_weight_atomic)
@@ -4692,6 +4891,12 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 					if mut ljob := s.tracker.try_steal_long_part(rem_q, top_w, s.queue.threads) {
 						run_stolen_work(mut c, mut ljob, mut s, worker_id)
 						continue
+					}
+					if mem.atomic_load_acq_u64(&s.tracker.active_byte_jobs) > 0 {
+						if part := s.tracker.steal_part(4096) {
+							run_stolen_byte_part(mut c, part, mut s, worker_id)
+							continue
+						}
 					}
 				}
 			}
@@ -4749,34 +4954,10 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				c.prune_caches(false)
 			}
 		} else if !isnil(s.tracker) && s.queue.threads > 1 {
-			if s.queue.threads < 6 {
-				if mut job := s.tracker.try_steal_stmts() {
-					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
-					mem.ebr_enter_scope()
-					c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
-					mem.ebr_exit_scope()
-				} else if mut cjob := s.tracker.try_steal_class_members() {
-					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
-					mem.ebr_enter_scope()
-					c.check_class_members_stolen(mut cjob, s.tracker)
-					mem.ebr_exit_scope()
-				} else if mut bjob := s.tracker.try_steal_block_stmts() {
-					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
-					mem.ebr_enter_scope()
-					c.check_block_stmts_stolen(mut bjob, s.tracker)
-					mem.ebr_exit_scope()
-				} else if mut djob := s.tracker.try_steal_deferred_nodes() {
-					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
-					mem.ebr_enter_scope()
-					c.check_deferred_nodes_stolen(mut djob, s.tracker)
-					mem.ebr_exit_scope()
-				} else {
-					break
-				}
-				continue
-			}
 			if mut wjob := s.tracker.try_steal_best() {
 				run_stolen_work(mut c, mut wjob, mut s, worker_id)
+			} else if part := s.tracker.steal_part(byte_part_steal_min_bytes) {
+				run_stolen_byte_part(mut c, part, mut s, worker_id)
 			} else {
 				$if kestrel_prof ? {
 					if mut pw := prof_worker(worker_id) {
@@ -4800,6 +4981,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 	}
 }
 
+@[noinline]
 fn (mut c Checker) prune_caches(single_threaded bool) {
 	if single_threaded {
 		if c.fast_node_types.count() > 131072 {
@@ -4970,6 +5152,7 @@ fn (mut c Checker) prune_caches_many_workers() {
 	c.prune_caches_many_workers_gen(0)
 }
 
+@[noinline]
 fn (mut c Checker) prune_caches_many_workers_gen(batch_num u64) {
 	// 2-generation rolling eviction: enforce strict per-batch spike caps every batch,
 	// and tighten warm worker caches every 8 batches (~32 files) with backing release
