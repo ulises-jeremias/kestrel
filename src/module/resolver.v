@@ -2149,7 +2149,7 @@ pub fn (mut r ModuleResolver) get_cached_module(containing_dir string, module_na
 	return none
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut r ModuleResolver) set_cached_module_ptr_ex(containing_dir string, module_name string, mode ResolutionMode, redirect_name string, fs_gen u32, ctx_sig u64, val &ResolvedModule) {
 	m := int(mode)
 	h := hash_module_cache_key_ex(containing_dir, module_name, m, redirect_name, ctx_sig)
@@ -2295,7 +2295,7 @@ fn (mut r ModuleResolver) get_cached_nonrel_into(chain_sig u64, chain_len int, t
 		module_name, mode, redirect_name, u32(r.current_fs_generation()), ctx_sig, mut out)
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut r ModuleResolver) set_cached_nonrel_ptr_ex(chain_sig u64, chain_len int, top_nm string, scope_dir string, in_nm bool, module_name string, mode int, redirect_name string, fs_gen u32, ctx_sig u64, val &ResolvedModule) {
 	h := hash_nonrel_cache_key_ex(chain_sig, chain_len, scope_dir, in_nm, module_name,
 		mode, redirect_name, ctx_sig)
@@ -2866,27 +2866,7 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 
 	mut traces := unsafe { empty_trace_entries }
 	if _unlikely_(trace_enabled) {
-		traces = []TraceEntry{cap: 16}
-		traces << TraceEntry{
-			code: 6086 // ======== Resolving module '{0}' from '{1}'. ========
-			args: [module_name, containing_file]
-		}
-		mr_raw := if red := redirect {
-			red.compiler_options.module_resolution
-		} else {
-			r.compiler_options.module_resolution
-		}
-		if mr_raw == .unknown {
-			traces << TraceEntry{
-				code: 6088 // Module resolution kind is not specified, using '{0}'.
-				args: [resolution_kind_trace_name(effective_kind)]
-			}
-		} else {
-			traces << TraceEntry{
-				code: 6087 // Explicitly specified module resolution kind: '{0}'.
-				args: [resolution_kind_trace_name(effective_kind)]
-			}
-		}
+		traces = r.init_module_trace_header(module_name, containing_file, redirect, effective_kind)
 	}
 
 	mut state := ResolutionState{
@@ -2954,25 +2934,7 @@ fn (mut r ModuleResolver) resolve_module_name_with_traces_into(module_name strin
 	}
 
 	if _unlikely_(trace_enabled) {
-		traces << state.traces
-		if result.is_resolved() {
-			if result.package_id.name != '' {
-				traces << TraceEntry{
-					code: 6218
-					args: [module_name, result.resolved_file_name, result.package_id.str()]
-				}
-			} else {
-				traces << TraceEntry{
-					code: 6089
-					args: [module_name, result.resolved_file_name]
-				}
-			}
-		} else {
-			traces << TraceEntry{
-				code: 6090
-				args: [module_name]
-			}
-		}
+		append_module_trace_result(mut traces, state.traces, module_name, &result)
 	}
 
 	if r.typings_location == '' || fs.is_external_module_name_relative(module_name)
@@ -3169,6 +3131,128 @@ pub fn (mut r ModuleResolver) resolve_type_reference_directive(type_ref_name str
 	}
 	res_free_unowned(containing_dir, dir_borrowed)
 	return res, state.traces
+}
+
+@[noinline]
+fn (r &ModuleResolver) init_module_trace_header(module_name string, containing_file string, redirect ?ResolvedProjectRef, effective_kind ModuleResolutionKind) []TraceEntry {
+	mut traces := []TraceEntry{cap: 16}
+	traces << TraceEntry{
+		code: 6086
+		args: [module_name, containing_file]
+	}
+	mr_raw := if red := redirect {
+		red.compiler_options.module_resolution
+	} else {
+		r.compiler_options.module_resolution
+	}
+	if mr_raw == .unknown {
+		traces << TraceEntry{
+			code: 6088
+			args: [resolution_kind_trace_name(effective_kind)]
+		}
+	} else {
+		traces << TraceEntry{
+			code: 6087
+			args: [resolution_kind_trace_name(effective_kind)]
+		}
+	}
+	return traces
+}
+
+@[noinline]
+fn append_module_trace_result(mut traces []TraceEntry, state_traces []TraceEntry, module_name string, result &ResolvedModule) {
+	traces << state_traces
+	if result.is_resolved() {
+		if result.package_id.name != '' {
+			traces << TraceEntry{
+				code: 6218
+				args: [module_name, result.resolved_file_name, result.package_id.str()]
+			}
+		} else {
+			traces << TraceEntry{
+				code: 6089
+				args: [module_name, result.resolved_file_name]
+			}
+		}
+	} else {
+		traces << TraceEntry{
+			code: 6090
+			args: [module_name]
+		}
+	}
+}
+
+struct RawPkgJsonCacheEntry {
+	pkg_dir    string
+	exists     bool
+	dir_exists bool
+}
+
+// collect_package_json_paths returns normalized realpaths of existing and missing package.json
+// lookups recorded in package_json_cache (matching TS7 ensurePackageJsonsForState).
+@[noinline]
+pub fn (mut r ModuleResolver) collect_package_json_paths() ([]string, []string) {
+	mut raw := []RawPkgJsonCacheEntry{}
+	mut seen_dirs := map[string]bool{}
+	for i in 0 .. package_json_cache_shards {
+		r.package_json_cache.shards[i].mu.rlock()
+		for _, item in r.package_json_cache.shards[i].dir_entries {
+			if !isnil(item.entry) && item.entry.package_directory != ''
+				&& item.entry.package_directory !in seen_dirs {
+				seen_dirs[item.entry.package_directory] = true
+				raw << RawPkgJsonCacheEntry{
+					pkg_dir:    item.entry.package_directory
+					exists:     item.entry.exists()
+					dir_exists: item.entry.directory_exists
+				}
+			}
+		}
+		for _, entry in r.package_json_cache.shards[i].cache {
+			if !isnil(entry) && entry.package_directory != ''
+				&& entry.package_directory !in seen_dirs {
+				seen_dirs[entry.package_directory] = true
+				raw << RawPkgJsonCacheEntry{
+					pkg_dir:    entry.package_directory
+					exists:     entry.exists()
+					dir_exists: entry.directory_exists
+				}
+			}
+		}
+		r.package_json_cache.shards[i].mu.runlock()
+	}
+	mut present := []string{}
+	mut missing := []string{}
+	for item in raw {
+		pj := append_path_segment(item.pkg_dir, 'package.json')
+		final_pj := if item.exists || item.dir_exists {
+			fs.normalize_path(r.cached_realpath(pj))
+		} else {
+			pj
+		}
+		if item.exists {
+			present << final_pj
+		} else if final_pj.contains('/node_modules/') {
+			missing << final_pj
+		}
+	}
+	return dedup_sorted_strings(mut present), dedup_sorted_strings(mut missing)
+}
+
+@[noinline]
+fn dedup_sorted_strings(mut arr []string) []string {
+	if arr.len <= 1 {
+		return arr
+	}
+	arr.sort()
+	mut out := []string{cap: arr.len}
+	mut prev := ''
+	for i, s in arr {
+		if i == 0 || s != prev {
+			out << s
+			prev = s
+		}
+	}
+	return out
 }
 
 pub fn (mut r ModuleResolver) get_package_scope_for_path(directory string) ?&InfoCacheEntry {

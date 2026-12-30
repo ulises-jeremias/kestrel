@@ -92,6 +92,8 @@ pub mut:
 	file_names                    []string
 	file_infos                    []BuildInfoFileInfo
 	root                          []BuildInfoRoot
+	package_jsons                 []string
+	missing_package_jsons         []string
 	options                       map[string]json2.Any
 	file_ids_list                 [][]BuildInfoFileId
 	referenced_map                []BuildInfoReferenceMapEntry
@@ -344,6 +346,24 @@ pub fn compiler_options_to_build_info_map(opts &tsmod.CompilerOptions) map[strin
 	if !opts.emit_decorator_metadata.is_unknown() {
 		m['emitDecoratorMetadata'] = json2.Any(opts.emit_decorator_metadata.is_true())
 	}
+	if p := opts.paths {
+		if p.entries.len > 0 {
+			mut pm := map[string]json2.Any{}
+			for entry in p.entries {
+				if subs := entry.substitutions {
+					mut arr := []json2.Any{cap: subs.len}
+					for t in subs {
+						arr << json2.Any(t)
+					}
+					pm[entry.pattern] = json2.Any(arr)
+				}
+			}
+			m['paths'] = json2.Any(pm)
+		}
+	}
+	if opts.paths_base_path.len > 0 {
+		m['pathsBasePath'] = json2.Any(opts.paths_base_path)
+	}
 	return m
 }
 
@@ -376,6 +396,20 @@ fn (p &BuildInfoProgram) write_field_root(mut sb strings.Builder, start_first bo
 			sb.write_u8(`,`)
 		}
 		r.write_json(mut sb)
+	}
+	sb.write_u8(`]`)
+	return first
+}
+
+@[noinline]
+fn write_field_string_array(mut sb strings.Builder, start_first bool, key string, items []string) bool {
+	first := write_key_sep(mut sb, start_first, key)
+	sb.write_u8(`[`)
+	for i, s in items {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		append_json_string(mut sb, s)
 	}
 	sb.write_u8(`]`)
 	return first
@@ -553,6 +587,14 @@ fn (p &BuildInfoProgram) write_fields_json(mut sb strings.Builder, start_first b
 
 	if p.root.len > 0 {
 		first = p.write_field_root(mut sb, first)
+	}
+
+	if p.package_jsons.len > 0 {
+		first = write_field_string_array(mut sb, first, 'packageJsons', p.package_jsons)
+	}
+
+	if p.missing_package_jsons.len > 0 {
+		first = write_field_string_array(mut sb, first, 'missingPackageJsons', p.missing_package_jsons)
 	}
 
 	if p.file_names.len > 0 {
@@ -867,7 +909,8 @@ pub fn parse_build_info(raw_json string) !BuildInfo {
 }
 
 fn has_top_level_build_info_program_fields(obj map[string]json2.Any) bool {
-	return 'fileNames' in obj || 'fileInfos' in obj || 'root' in obj || 'options' in obj
+	return 'fileNames' in obj || 'fileInfos' in obj || 'root' in obj
+		|| 'packageJsons' in obj || 'missingPackageJsons' in obj || 'options' in obj
 		|| 'fileIdsList' in obj || 'referencedMap' in obj
 		|| 'semanticDiagnosticsPerFile' in obj || 'emitDiagnosticsPerFile' in obj
 		|| 'affectedFilesPendingEmit' in obj || 'changeFileSet' in obj
@@ -891,6 +934,16 @@ fn parse_build_info_program(val json2.Any) !BuildInfoProgram {
 	if rt_val := obj['root'] {
 		for item in rt_val.as_array() {
 			p.root << parse_build_info_root(item)
+		}
+	}
+	if pj_val := obj['packageJsons'] {
+		for item in pj_val.as_array() {
+			p.package_jsons << item.str()
+		}
+	}
+	if mpj_val := obj['missingPackageJsons'] {
+		for item in mpj_val.as_array() {
+			p.missing_package_jsons << item.str()
 		}
 	}
 	if opt_val := obj['options'] {

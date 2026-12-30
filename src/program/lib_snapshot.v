@@ -2399,6 +2399,244 @@ fn instantiate_klib_v6_list_only_sf(file_name string, path string, text string, 
 }
 
 @[direct_array_access; noinline]
+fn remap_v6_pool_fallback(mut words []u32, dyn_ident_word_offsets UnalignedBytesView, pre_ident_word_offsets UnalignedBytesView, snap_pre u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId) {
+	for di in 0 .. dyn_ident_word_offsets.len {
+		w_idx := dyn_ident_word_offsets.u32_at(di)
+		words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap, pre_remap,
+			false))
+	}
+	if pre_ident_word_offsets.len > 0 && snap_pre > 0 {
+		for pi in 0 .. pre_ident_word_offsets.len {
+			w_idx := pre_ident_word_offsets.u32_at(pi)
+			words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap, pre_remap,
+				false))
+		}
+	}
+}
+
+@[noinline]
+fn read_v6_sf_tail(mut r BinReader, file_id mem.FileId, file_name string, skip_flows bool) !([]ast.CommentDirective, []ast.Pragma, bool, ast.CheckJsDirective, []diag.Diagnostic) {
+	cdn := int(r.u32()!)
+	mut comment_directives := if !skip_flows && cdn > 0 {
+		[]ast.CommentDirective{cap: cdn}
+	} else {
+		[]ast.CommentDirective{}
+	}
+	if skip_flows {
+		r.need(cdn * 9)!
+		r.pos += cdn * 9
+	} else {
+		for _ in 0 .. cdn {
+			comment_directives << ast.CommentDirective{
+				loc:  ast.TextRange{
+					pos: r.i32()!
+					end: r.i32()!
+				}
+				kind: unsafe { ast.CommentDirectiveKind(r.u8()!) }
+			}
+		}
+	}
+	prn := int(r.u32()!)
+	mut pragmas := if !skip_flows && prn > 0 {
+		[]ast.Pragma{cap: prn}
+	} else {
+		[]ast.Pragma{}
+	}
+	if skip_flows {
+		for _ in 0 .. prn {
+			r.skip_str()!
+			r.need(10)!
+			r.pos += 10
+			pan := int(r.u32()!)
+			for _ in 0 .. pan {
+				r.skip_str()!
+				r.skip_str()!
+				r.need(8)!
+				r.pos += 8
+			}
+		}
+	} else {
+		for _ in 0 .. prn {
+			pname := r.read_str()!
+			ppos := r.i32()!
+			pend := r.i32()!
+			pkind := unsafe { ast.SyntaxKind(r.u16()!) }
+			pan := int(r.u32()!)
+			mut pargs := []ast.PragmaArgument{cap: pan}
+			for _ in 0 .. pan {
+				pargs << ast.PragmaArgument{
+					name:  r.read_str()!
+					value: r.read_str()!
+					range: ast.TextRange{
+						pos: r.i32()!
+						end: r.i32()!
+					}
+				}
+			}
+			pragmas << ast.Pragma{
+				name:  pname
+				args:  pargs
+				range: ast.TextRange{
+					pos: ppos
+					end: pend
+				}
+				kind:  pkind
+			}
+		}
+	}
+	has_check_js := r.bool()!
+	mut check_js := ast.CheckJsDirective{}
+	if has_check_js {
+		check_js = ast.CheckJsDirective{
+			enabled: r.bool()!
+			range:   ast.TextRange{
+				pos: r.i32()!
+				end: r.i32()!
+			}
+		}
+	}
+	parse_diagnostics := r.diags_with_file(file_id, file_name)!
+	return comment_directives, pragmas, has_check_js, check_js, parse_diagnostics
+}
+
+@[noinline]
+fn instantiate_klib_v6_bound_file(mut r BinReader, data []u8, sf &ast.SourceFileData, file_id mem.FileId, file_name string, eff_atoms &mem.AtomTable, snap_pre u32, dyn_remap []mem.AtomId, pre_remap []mem.AtomId, fast_preseed bool, skip_flows bool) !&binder.BoundFile {
+	sym_n := int(r.u32()!)
+	snap_syms_view := r.pod_bytes_view(sym_n, int(sizeof(SnapSymbolData)))!
+
+	flat_decls := r.u32_bytes_view_len()!
+	tbl_lens := r.u32_bytes_view_len()!
+	tbl_keys := r.u32_bytes_view_len()!
+	tbl_vals := r.u32_bytes_view_len()!
+	sym_tables := populate_symbol_tables_unmanaged(tbl_lens, tbl_keys, tbl_vals, snap_pre,
+		dyn_remap, pre_remap, fast_preseed)
+
+	mut pair_counts := [11]u32{}
+	for g in 0 .. 11 {
+		pair_counts[g] = r.u32()!
+	}
+	pf_n := int(r.u32()!)
+	pairs_view := r.pod_bytes_view(pf_n, int(sizeof(SnapshotPair)))!
+
+	fl_n := int(r.u32()!)
+	fl_view := r.pod_bytes_view(fl_n, int(sizeof(SnapFlowNode)))!
+	flows_view := if !skip_flows && fl_n > 0 { fl_view } else { UnalignedBytesView{} }
+
+	mut flat_ants := UnalignedBytesView{}
+	mut flat_reds := UnalignedBytesView{}
+	if skip_flows {
+		ants_n := int(r.u32()!)
+		r.need(ants_n * 4)!
+		r.pos += ants_n * 4
+		reds_n := int(r.u32()!)
+		r.need(reds_n * 4)!
+		r.pos += reds_n * 4
+	} else {
+		flat_ants = r.u32_bytes_view_len()!
+		flat_reds = r.u32_bytes_view_len()!
+	}
+	bind_diagnostics := r.diags_with_file(file_id, file_name)!
+	bf_symbol := r.u32()!
+	bf_locals := binder.SymbolTableId(r.u32()!)
+	bf_global_exports := binder.SymbolTableId(r.u32()!)
+
+	am_info_n := int(r.u32()!)
+	mut ambient_modules := if am_info_n > 0 {
+		[]binder.AmbientModuleInfo{cap: am_info_n}
+	} else {
+		[]binder.AmbientModuleInfo{}
+	}
+	for _ in 0 .. am_info_n {
+		ambient_modules << binder.AmbientModuleInfo{
+			name:   r.read_str()!
+			node:   r.u32()!
+			symbol: r.u32()!
+		}
+	}
+	pam_n := int(r.u32()!)
+	mut pattern_ambient_modules := if pam_n > 0 {
+		[]binder.PatternAmbientModule{cap: pam_n}
+	} else {
+		[]binder.PatternAmbientModule{}
+	}
+	for _ in 0 .. pam_n {
+		pattern_ambient_modules << binder.PatternAmbientModule{
+			pattern: tsmod.Pattern{
+				text:       r.read_str()!
+				star_index: r.i32()!
+			}
+			symbol:  r.u32()!
+		}
+	}
+	bf_module_augmentations := r.u32_arr()!
+	module_export_symbols := r.u32_arr()!
+
+	jt_n := int(r.u32()!)
+	jt_bytes := jt_n * int(sizeof(binder.JSDocThrowsInfo))
+	r.need(jt_bytes)!
+	mut js_doc_throws := []binder.JSDocThrowsInfo{}
+	if !skip_flows && jt_bytes > 0 {
+		jt_ptr := unsafe { malloc_noscan(jt_bytes) }
+		unsafe {
+			C.memcpy(jt_ptr, &data[r.pos], uint(jt_bytes))
+		}
+		jt_arr := unsafe {
+			array{
+				data:         jt_ptr
+				len:          jt_n
+				cap:          jt_n
+				element_size: int(sizeof(binder.JSDocThrowsInfo))
+			}
+		}
+		js_doc_throws = *unsafe { &[]binder.JSDocThrowsInfo(&jt_arr) }
+	}
+	r.pos += jt_bytes
+	bf_ext_mod_indicator := r.u32()!
+	bf_cjs_mod_indicator := r.u32()!
+	has_expando_assignments := r.bool()!
+
+	asgn_n := int(r.u32()!)
+	asgn_bytes := asgn_n * int(sizeof(binder.AssignmentInfo))
+	r.need(asgn_bytes)!
+	mut assignments := []binder.AssignmentInfo{}
+	if !skip_flows && asgn_bytes > 0 {
+		asgn_ptr := unsafe { malloc_noscan(asgn_bytes) }
+		unsafe {
+			C.memcpy(asgn_ptr, &data[r.pos], uint(asgn_bytes))
+		}
+		asgn_arr := unsafe {
+			array{
+				data:         asgn_ptr
+				len:          asgn_n
+				cap:          asgn_n
+				element_size: int(sizeof(binder.AssignmentInfo))
+			}
+		}
+		assignments = *unsafe { &[]binder.AssignmentInfo(&asgn_arr) }
+	}
+	r.pos += asgn_bytes
+	mut private_name_classes := []mem.NodeId{}
+	if skip_flows {
+		pnc_n := int(r.u32()!)
+		r.need(pnc_n * 4)!
+		r.pos += pnc_n * 4
+	} else {
+		private_name_classes = r.u32_arr()!
+	}
+	symbol_count := r.u32()!
+	flow_count := r.u32()!
+	unreachable_flow := r.u32()!
+
+	return build_bound_file_from_parts(sf, eff_atoms, snap_pre, dyn_remap, pre_remap,
+		fast_preseed, snap_syms_view, flat_decls, &sym_tables, &pair_counts, pairs_view,
+		flows_view, flat_ants, flat_reds, bind_diagnostics, bf_symbol, bf_locals, bf_global_exports,
+		ambient_modules, pattern_ambient_modules, bf_module_augmentations, module_export_symbols,
+		js_doc_throws, bf_ext_mod_indicator, bf_cjs_mod_indicator, has_expando_assignments,
+		assignments, private_name_classes, symbol_count, flow_count, unreachable_flow,
+		skip_flows)
+}
+
+@[direct_array_access; noinline]
 fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, text string, atoms &mem.AtomTable, file_id mem.FileId, want_hash bool, skip_flows bool, list_only bool, mut dyn_remap_buf []mem.AtomId) !(&ast.SourceFileData, &binder.BoundFile, string, u32) {
 	mut r := BinReader{
 		data: data
@@ -2534,18 +2772,8 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 				}
 			}
 		} else {
-			for di in 0 .. dyn_ident_word_offsets.len {
-				w_idx := dyn_ident_word_offsets.u32_at(di)
-				words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap,
-					pre_remap, false))
-			}
-			if pre_ident_word_offsets.len > 0 && snap_pre > 0 {
-				for pi in 0 .. pre_ident_word_offsets.len {
-					w_idx := pre_ident_word_offsets.u32_at(pi)
-					words[w_idx] = u32(remap_snap_atom(words[w_idx], snap_pre, dyn_remap,
-						pre_remap, false))
-				}
-			}
+			remap_v6_pool_fallback(mut words, dyn_ident_word_offsets, pre_ident_word_offsets,
+				snap_pre, dyn_remap, pre_remap)
 		}
 	}
 	pool_count := r.u32()!
@@ -2612,86 +2840,8 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 	for _ in 0 .. amn {
 		ambient_module_names << r.read_str()!
 	}
-	cdn := int(r.u32()!)
-	mut comment_directives := if !skip_flows && cdn > 0 {
-		[]ast.CommentDirective{cap: cdn}
-	} else {
-		[]ast.CommentDirective{}
-	}
-	if skip_flows {
-		r.need(cdn * 9)!
-		r.pos += cdn * 9
-	} else {
-		for _ in 0 .. cdn {
-			comment_directives << ast.CommentDirective{
-				loc:  ast.TextRange{
-					pos: r.i32()!
-					end: r.i32()!
-				}
-				kind: unsafe { ast.CommentDirectiveKind(r.u8()!) }
-			}
-		}
-	}
-	prn := int(r.u32()!)
-	mut pragmas := if !skip_flows && prn > 0 {
-		[]ast.Pragma{cap: prn}
-	} else {
-		[]ast.Pragma{}
-	}
-	if skip_flows {
-		for _ in 0 .. prn {
-			r.skip_str()!
-			r.need(10)!
-			r.pos += 10
-			pan := int(r.u32()!)
-			for _ in 0 .. pan {
-				r.skip_str()!
-				r.skip_str()!
-				r.need(8)!
-				r.pos += 8
-			}
-		}
-	} else {
-		for _ in 0 .. prn {
-			pname := r.read_str()!
-			ppos := r.i32()!
-			pend := r.i32()!
-			pkind := unsafe { ast.SyntaxKind(r.u16()!) }
-			pan := int(r.u32()!)
-			mut pargs := []ast.PragmaArgument{cap: pan}
-			for _ in 0 .. pan {
-				pargs << ast.PragmaArgument{
-					name:  r.read_str()!
-					value: r.read_str()!
-					range: ast.TextRange{
-						pos: r.i32()!
-						end: r.i32()!
-					}
-				}
-			}
-			pragmas << ast.Pragma{
-				name:  pname
-				args:  pargs
-				range: ast.TextRange{
-					pos: ppos
-					end: pend
-				}
-				kind:  pkind
-			}
-		}
-	}
-	has_check_js := r.bool()!
-	mut check_js := ast.CheckJsDirective{}
-	if has_check_js {
-		check_js = ast.CheckJsDirective{
-			enabled: r.bool()!
-			range:   ast.TextRange{
-				pos: r.i32()!
-				end: r.i32()!
-			}
-		}
-	}
-	parse_diagnostics := r.diags_with_file(file_id, file_name)!
+	comment_directives, pragmas, has_check_js, check_js, parse_diagnostics := read_v6_sf_tail(mut r,
+		file_id, file_name, skip_flows)!
 
 	mut sf := &ast.SourceFileData{
 		file_id:                    file_id
@@ -2750,140 +2900,8 @@ fn instantiate_klib_v6_direct_ex_buf(data []u8, file_name string, path string, t
 		frozen:                     true
 	}
 
-	// BoundFile POD views straight from mmap buffer (unaligned-safe)
-	sym_n := int(r.u32()!)
-	snap_syms_view := r.pod_bytes_view(sym_n, int(sizeof(SnapSymbolData)))!
-
-	flat_decls := r.u32_bytes_view_len()!
-	tbl_lens := r.u32_bytes_view_len()!
-	tbl_keys := r.u32_bytes_view_len()!
-	tbl_vals := r.u32_bytes_view_len()!
-	sym_tables := populate_symbol_tables_unmanaged(tbl_lens, tbl_keys, tbl_vals, snap_pre,
-		dyn_remap, pre_remap, fast_preseed)
-
-	mut pair_counts := [11]u32{}
-	for g in 0 .. 11 {
-		pair_counts[g] = r.u32()!
-	}
-	pf_n := int(r.u32()!)
-	pairs_view := r.pod_bytes_view(pf_n, int(sizeof(SnapshotPair)))!
-
-	fl_n := int(r.u32()!)
-	fl_view := r.pod_bytes_view(fl_n, int(sizeof(SnapFlowNode)))!
-	flows_view := if !skip_flows && fl_n > 0 { fl_view } else { UnalignedBytesView{} }
-
-	mut flat_ants := UnalignedBytesView{}
-	mut flat_reds := UnalignedBytesView{}
-	if skip_flows {
-		ants_n := int(r.u32()!)
-		r.need(ants_n * 4)!
-		r.pos += ants_n * 4
-		reds_n := int(r.u32()!)
-		r.need(reds_n * 4)!
-		r.pos += reds_n * 4
-	} else {
-		flat_ants = r.u32_bytes_view_len()!
-		flat_reds = r.u32_bytes_view_len()!
-	}
-	bind_diagnostics := r.diags_with_file(file_id, file_name)!
-	bf_symbol := r.u32()!
-	bf_locals := binder.SymbolTableId(r.u32()!)
-	bf_global_exports := binder.SymbolTableId(r.u32()!)
-
-	am_info_n := int(r.u32()!)
-	mut ambient_modules := if am_info_n > 0 {
-		[]binder.AmbientModuleInfo{cap: am_info_n}
-	} else {
-		[]binder.AmbientModuleInfo{}
-	}
-	for _ in 0 .. am_info_n {
-		ambient_modules << binder.AmbientModuleInfo{
-			name:   r.read_str()!
-			node:   r.u32()!
-			symbol: r.u32()!
-		}
-	}
-	pam_n := int(r.u32()!)
-	mut pattern_ambient_modules := if pam_n > 0 {
-		[]binder.PatternAmbientModule{cap: pam_n}
-	} else {
-		[]binder.PatternAmbientModule{}
-	}
-	for _ in 0 .. pam_n {
-		pattern_ambient_modules << binder.PatternAmbientModule{
-			pattern: tsmod.Pattern{
-				text:       r.read_str()!
-				star_index: r.i32()!
-			}
-			symbol:  r.u32()!
-		}
-	}
-	bf_module_augmentations := r.u32_arr()!
-	module_export_symbols := r.u32_arr()!
-
-	jt_n := int(r.u32()!)
-	jt_bytes := jt_n * int(sizeof(binder.JSDocThrowsInfo))
-	r.need(jt_bytes)!
-	mut js_doc_throws := []binder.JSDocThrowsInfo{}
-	if !skip_flows && jt_bytes > 0 {
-		jt_ptr := unsafe { malloc_noscan(jt_bytes) }
-		unsafe {
-			C.memcpy(jt_ptr, &data[r.pos], uint(jt_bytes))
-		}
-		jt_arr := unsafe {
-			array{
-				data:         jt_ptr
-				len:          jt_n
-				cap:          jt_n
-				element_size: int(sizeof(binder.JSDocThrowsInfo))
-			}
-		}
-		js_doc_throws = *unsafe { &[]binder.JSDocThrowsInfo(&jt_arr) }
-	}
-	r.pos += jt_bytes
-	bf_ext_mod_indicator := r.u32()!
-	bf_cjs_mod_indicator := r.u32()!
-	has_expando_assignments := r.bool()!
-
-	asgn_n := int(r.u32()!)
-	asgn_bytes := asgn_n * int(sizeof(binder.AssignmentInfo))
-	r.need(asgn_bytes)!
-	mut assignments := []binder.AssignmentInfo{}
-	if !skip_flows && asgn_bytes > 0 {
-		asgn_ptr := unsafe { malloc_noscan(asgn_bytes) }
-		unsafe {
-			C.memcpy(asgn_ptr, &data[r.pos], uint(asgn_bytes))
-		}
-		asgn_arr := unsafe {
-			array{
-				data:         asgn_ptr
-				len:          asgn_n
-				cap:          asgn_n
-				element_size: int(sizeof(binder.AssignmentInfo))
-			}
-		}
-		assignments = *unsafe { &[]binder.AssignmentInfo(&asgn_arr) }
-	}
-	r.pos += asgn_bytes
-	mut private_name_classes := []mem.NodeId{}
-	if skip_flows {
-		pnc_n := int(r.u32()!)
-		r.need(pnc_n * 4)!
-		r.pos += pnc_n * 4
-	} else {
-		private_name_classes = r.u32_arr()!
-	}
-	symbol_count := r.u32()!
-	flow_count := r.u32()!
-	unreachable_flow := r.u32()!
-
-	bf := build_bound_file_from_parts(sf, eff_atoms, snap_pre, dyn_remap, pre_remap, fast_preseed,
-		snap_syms_view, flat_decls, &sym_tables, &pair_counts, pairs_view, flows_view,
-		flat_ants, flat_reds, bind_diagnostics, bf_symbol, bf_locals, bf_global_exports,
-		ambient_modules, pattern_ambient_modules, bf_module_augmentations, module_export_symbols,
-		js_doc_throws, bf_ext_mod_indicator, bf_cjs_mod_indicator, has_expando_assignments,
-		assignments, private_name_classes, symbol_count, flow_count, unreachable_flow,
-		skip_flows)
+	bf := instantiate_klib_v6_bound_file(mut r, data, sf, file_id, file_name, eff_atoms,
+		snap_pre, dyn_remap, pre_remap, fast_preseed, skip_flows)!
 
 	return sf, bf, content_hash, hdr_line_count
 }

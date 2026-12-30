@@ -951,7 +951,8 @@ fn try_get_module_name_as_node_module(path_obj ModulePath, source_dir string, im
 				} else {
 					''
 				}
-				if rel_file in ['index.d.ts', 'index.js', 'index.ts', 'index.tsx'] {
+				if rel_file == 'index.d.ts' || rel_file == 'index.js' || rel_file == 'index.ts'
+					|| rel_file == 'index.tsx' {
 					found_root = pkg_root_path
 				}
 			} else if pi := pkg_info {

@@ -197,14 +197,15 @@ pub:
 }
 
 struct PendingFileJob {
-	file_name      string
-	canon_path     string
-	is_lib         bool
-	is_root        bool
-	reason         string
-	lib_base       string
-	depth          int
-	package_id_key string
+	file_name       string
+	canon_path      string
+	is_lib          bool
+	is_replaced_lib bool
+	is_root         bool
+	reason          string
+	lib_base        string
+	depth           int
+	package_id_key  string
 mut:
 	pool_idx i32 = -1
 }
@@ -248,6 +249,7 @@ mut:
 	extra_ns        u64
 	next_refs       []ResolvedRefJob
 	missing_refs    []MissingRefDiagInfo
+	diag_dep_canons []string
 	traces          []string
 	no_check_allocs u64
 	no_check_lines  u32
@@ -822,47 +824,51 @@ pub:
 	lib_dir     string
 	options     tsmod.CompilerOptions
 pub mut:
-	fsys                     fs.VFS
-	dir_cache                &ShardedDirCache = unsafe { nil }
-	owns_dir_cache           bool
-	is_os_fs                 bool
-	atoms                    &mem.AtomTable        = unsafe { nil }
-	owns_atoms               bool                  = true
-	file_cache               &ProgramFileCache     = unsafe { nil }
-	resolver                 &tsmod.ModuleResolver = unsafe { nil }
-	lib_cache                &LibSnapshotStore     = unsafe { nil }
-	cancel                   &mem.CancelToken      = unsafe { nil }
-	files                    []&ast.SourceFileData
-	bound_files              []&binder.BoundFile
-	file_by_path             map[string]int // canonical path -> index in files
-	resolved_imports         map[u64]mem.FileId
-	file_origins             []FileOrigin
-	trace_lines              []string
-	config_diagnostics       []diag.Diagnostic
-	project_references       []tsmod.ProjectReference
-	program_diagnostics      []diag.Diagnostic
-	semantic_diagnostics     []diag.Diagnostic
-	emit_diagnostics         []diag.Diagnostic
-	all_diagnostics          []diag.Diagnostic
-	emitted_files            []emit.EmittedFile
-	stats                    ProgramStatistics
-	common_source_dir        string
-	default_lib_files        map[u32]bool
-	root_file_ids            map[u32]bool
-	file_implied_formats     map[u32]tsmod.ResolutionMode
-	file_deps                map[u32][]u32
-	has_option_errors        bool
-	emit_skipped             bool = true
-	outputs_emitted          bool
-	cancelled                bool
-	ignore_incremental_skip  bool
-	cached_no_check_allocs   u64
-	file_hashes              map[string]string
-	dts_signatures           map[u32]string
-	leaf_release_allowed     []bool
-	elided_side_effect_locs  []u64
-	release_cli_no_emit_text bool
-	skip_teardown            bool
+	fsys                      fs.VFS
+	dir_cache                 &ShardedDirCache = unsafe { nil }
+	owns_dir_cache            bool
+	is_os_fs                  bool
+	atoms                     &mem.AtomTable        = unsafe { nil }
+	owns_atoms                bool                  = true
+	file_cache                &ProgramFileCache     = unsafe { nil }
+	resolver                  &tsmod.ModuleResolver = unsafe { nil }
+	lib_cache                 &LibSnapshotStore     = unsafe { nil }
+	cancel                    &mem.CancelToken      = unsafe { nil }
+	files                     []&ast.SourceFileData
+	bound_files               []&binder.BoundFile
+	file_by_path              map[string]int // canonical path -> index in files
+	resolved_imports          map[u64]mem.FileId
+	file_origins              []FileOrigin
+	trace_lines               []string
+	config_diagnostics        []diag.Diagnostic
+	project_references        []tsmod.ProjectReference
+	program_diagnostics       []diag.Diagnostic
+	semantic_diagnostics      []diag.Diagnostic
+	emit_diagnostics          []diag.Diagnostic
+	all_diagnostics           []diag.Diagnostic
+	emitted_files             []emit.EmittedFile
+	stats                     ProgramStatistics
+	common_source_dir         string
+	default_lib_files         map[u32]bool
+	replaced_lib_files        map[u32]bool
+	root_file_ids             map[u32]bool
+	file_implied_formats      map[u32]tsmod.ResolutionMode
+	file_deps                 map[u32][]u32
+	inc_package_jsons         []string
+	inc_missing_package_jsons []string
+	written_dts_files         []string
+	has_option_errors         bool
+	emit_skipped              bool = true
+	outputs_emitted           bool
+	cancelled                 bool
+	ignore_incremental_skip   bool
+	cached_no_check_allocs    u64
+	file_hashes               map[string]string
+	dts_signatures            map[u32]string
+	leaf_release_allowed      []bool
+	elided_side_effect_locs   []u64
+	release_cli_no_emit_text  bool
+	skip_teardown             bool
 }
 
 @[inline]
@@ -1122,7 +1128,7 @@ fn detect_physical_cpu_count() int {
 @[noinline]
 fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_fs fs.VFS, cur_dir string, lib_dir string, is_os_fs bool, case_sensitive bool, allow_js bool, explain bool, trace_res bool, mut seen_pool UnmanagedStrI32Map) []PendingFileJob {
 	mut initial_queue := []PendingFileJob{cap: opts.root_names.len + 128}
-	resolve_json := prog.options.resolve_json_module.is_true()
+	resolve_json := prog.options.get_resolve_json_module()
 	trust_wildcard_roots := opts.literal_file_names_len >= 0 && !isnil(opts.sharded_fs_cache)
 		&& is_os_fs && case_sensitive
 	validate_limit := if trust_wildcard_roots {
@@ -1282,10 +1288,19 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 			lib_files << tsmod.get_default_lib_file_name(&prog.options)
 		}
 		for lf in lib_files {
-			full := if lib_dir != '' {
+			mut is_replaced := false
+			mut full := if lib_dir != '' {
 				join_clean_child(lib_dir, lf)
 			} else {
 				join_clean_child(cur_dir, '__kestrel_builtin_lib__/' + lf)
+			}
+			if prog.options.lib_replacement.is_true() && lf != 'lib.d.ts' {
+				rpath, ok_rep := resolve_replaced_lib_file(lf, &prog.options, mut prog.resolver,
+					cur_dir)
+				if ok_rep {
+					full = rpath
+					is_replaced = true
+				}
 			}
 			canon := if case_sensitive {
 				full
@@ -1295,12 +1310,13 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 			p_slot := i32(initial_queue.len)
 			if seen_pool.insert_if_absent(canon, p_slot) {
 				initial_queue << PendingFileJob{
-					file_name:  full
-					canon_path: canon
-					is_lib:     true
-					lib_base:   lf
-					pool_idx:   p_slot
-					reason:     if explain {
+					file_name:       full
+					canon_path:      canon
+					is_lib:          true
+					is_replaced_lib: is_replaced
+					lib_base:        lf
+					pool_idx:        p_slot
+					reason:          if explain {
 						"Default library for target '${prog.options.get_emit_script_target().str()}'"
 					} else {
 						''
@@ -1462,14 +1478,30 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 
 	// Sort lib files by TS7 priority and place libs before non-lib files (matching TS7 sortLibs)
 	dfs_state.lib_pool_idxs.sort_with_compare(fn [parsed_pool, lib_dir_canon, case_sensitive] (a &int, b &int) int {
-		pa := default_lib_file_priority(parsed_pool.slot_ptr(*a).sf.file_name, lib_dir_canon,
-			case_sensitive)
-		pb := default_lib_file_priority(parsed_pool.slot_ptr(*b).sf.file_name, lib_dir_canon,
-			case_sensitive)
+		sa := parsed_pool.slot_ptr(*a)
+		sb := parsed_pool.slot_ptr(*b)
+		pa := if sa.job.is_replaced_lib {
+			tsmod.lib_map_entries.len + 2
+		} else {
+			default_lib_file_priority(sa.sf.file_name, lib_dir_canon, case_sensitive)
+		}
+		pb := if sb.job.is_replaced_lib {
+			tsmod.lib_map_entries.len + 2
+		} else {
+			default_lib_file_priority(sb.sf.file_name, lib_dir_canon, case_sensitive)
+		}
 		if pa < pb {
 			return -1
 		}
 		if pa > pb {
+			return 1
+		}
+		ia := if sa.job.pool_idx >= 0 { int(sa.job.pool_idx) } else { *a + 1_000_000 }
+		ib := if sb.job.pool_idx >= 0 { int(sb.job.pool_idx) } else { *b + 1_000_000 }
+		if ia < ib {
+			return -1
+		}
+		if ia > ib {
 			return 1
 		}
 		return 0
@@ -1546,6 +1578,9 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 			if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
 				|| sf.file_name.contains('__kestrel_builtin_lib__') {
 				prog.default_lib_files[u32(fid)] = true
+				if r.job.is_replaced_lib {
+					prog.replaced_lib_files[u32(fid)] = true
+				}
 			}
 		}
 		if r.job.is_root && (need_path_maps || collect_incoming) {
@@ -1608,77 +1643,9 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 
 	// Wire resolved_imports map and file_deps using final FileIds
 	mut incoming_by_dst := map[u32][]IncomingImportRef{}
-	need_resolved_imports := !(prog.options.list_files_only.is_true()
-		|| (prog.options.no_check.is_true() && !is_inc && isnil(opts.file_cache)))
-	track_leaf_release := isnil(opts.file_cache) && prog.options.no_emit.is_true() && !is_inc
-		&& !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true()
-	mut importer_counts := if track_leaf_release { []u32{len: prog.files.len} } else { []u32{} }
-	if need_resolved_imports || collect_incoming || is_inc || track_leaf_release {
-		for f_idx, p_idx in ordered_pool_idxs {
-			r := parsed_pool.slot_ptr(p_idx)
-			src_fid := prog.files[f_idx].file_id
-			for rr in r.next_refs {
-				if rr.is_import || rr.is_file_dep {
-					dst_p_idx := if rr.dst_pool_idx >= 0 {
-						int(rr.dst_pool_idx)
-					} else {
-						seen_pool.get_or(rr.job.canon_path, -1)
-					}
-					if dst_p_idx >= 0 {
-						dst_fp1 := pool_to_file_p1[dst_p_idx]
-						if dst_fp1 > 0 {
-							dst_idx := int(dst_fp1) - 1
-							dst_fid := prog.files[dst_idx].file_id
-							if track_leaf_release && dst_idx != f_idx && dst_idx >= 0
-								&& dst_idx < importer_counts.len {
-								importer_counts[dst_idx]++
-							}
-							if need_resolved_imports && rr.imp_node != mem.nil_node_id {
-								key := (u64(src_fid) << 32) | u64(rr.imp_node)
-								prog.resolved_imports[key] = dst_fid
-							}
-							if collect_incoming {
-								incoming_by_dst[u32(dst_fid)] << IncomingImportRef{
-									src_fid:  src_fid
-									imp_node: rr.imp_node
-									imp_pos:  rr.imp_pos
-									imp_len:  rr.imp_len
-								}
-							}
-							if is_inc {
-								prog.file_deps[u32(src_fid)] << u32(dst_fid)
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if track_leaf_release && prog.files.len > 0 {
-		mut leaves := []bool{len: prog.files.len}
-		for i, sf in prog.files {
-			if importer_counts[i] != 0 || sf.is_declaration_file
-				|| u32(sf.file_id) in prog.default_lib_files || sf.module_augmentations.len > 0
-				|| sf.ambient_module_names.len > 0 {
-				continue
-			}
-			if i >= prog.bound_files.len || isnil(prog.bound_files[i]) {
-				continue
-			}
-			bf := prog.bound_files[i]
-			if bf.is_external_module() && !bf.has_global_aug && bf.module_augmentations.len == 0
-				&& bf.ambient_modules.len == 0 && bf.pattern_ambient_modules.len == 0
-				&& bf.global_exports == binder.nil_symbol_table_id {
-				leaves[i] = true
-			}
-		}
-		prog.leaf_release_allowed = leaves
-	}
-	if importer_counts.cap > 0 {
-		unsafe {
-			importer_counts.free()
-		}
-	}
+	collect_inc_arg := collect_incoming
+	prog.wire_program_imports_and_leaves_cold(opts, &ordered_pool_idxs, &seen_pool,
+		&parsed_pool, &pool_to_file_p1, collect_inc_arg, is_inc, mut incoming_by_dst)
 
 	// Free temporary BFS pools promptly to keep peak RSS lean before checking
 	mem.free_unmanaged_array(mut pool_to_file_p1)
@@ -1702,6 +1669,9 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 	prog.stats.lines = total_lines
 	prog.stats.identifiers = total_idents
 	prog.stats.symbols = total_syms
+	if is_inc && prog.options.config_file_path != '' && !isnil(prog.resolver) {
+		prog.inc_package_jsons, prog.inc_missing_package_jsons = prog.resolver.collect_package_json_paths()
+	}
 	if isnil(opts.file_cache) && !isnil(prog.resolver) {
 		prog.resolver.clear_caches()
 	}
@@ -1737,6 +1707,94 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 		}
 	}
 	return t_dfs_done
+}
+
+@[noinline]
+fn (mut prog Program) wire_program_imports_and_leaves_cold(opts &ProgramOptions, ordered_pool_idxs &[]int, seen_pool &UnmanagedStrI32Map, parsed_pool &ParsedResultPool, pool_to_file_p1 &[]i32, collect_incoming bool, is_inc bool, mut incoming_by_dst map[u32][]IncomingImportRef) {
+	need_resolved_imports := !(prog.options.list_files_only.is_true()
+		|| (prog.options.no_check.is_true() && !is_inc && isnil(opts.file_cache)))
+	track_leaf_release := isnil(opts.file_cache) && prog.options.no_emit.is_true() && !is_inc
+		&& !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true()
+	mut importer_counts := if track_leaf_release { []u32{len: prog.files.len} } else { []u32{} }
+	if need_resolved_imports || collect_incoming || is_inc || track_leaf_release {
+		for f_idx, p_idx in *ordered_pool_idxs {
+			r := parsed_pool.slot_ptr(p_idx)
+			src_fid := prog.files[f_idx].file_id
+			for rr in r.next_refs {
+				if rr.is_import || rr.is_file_dep {
+					dst_p_idx := if rr.dst_pool_idx >= 0 {
+						int(rr.dst_pool_idx)
+					} else {
+						seen_pool.get_or(rr.job.canon_path, -1)
+					}
+					if dst_p_idx >= 0 {
+						dst_fp1 := (*pool_to_file_p1)[dst_p_idx]
+						if dst_fp1 > 0 {
+							dst_idx := int(dst_fp1) - 1
+							dst_fid := prog.files[dst_idx].file_id
+							if track_leaf_release && dst_idx != f_idx && dst_idx >= 0
+								&& dst_idx < importer_counts.len {
+								importer_counts[dst_idx]++
+							}
+							if need_resolved_imports && rr.imp_node != mem.nil_node_id {
+								key := (u64(src_fid) << 32) | u64(rr.imp_node)
+								prog.resolved_imports[key] = dst_fid
+							}
+							if collect_incoming {
+								incoming_by_dst[u32(dst_fid)] << IncomingImportRef{
+									src_fid:  src_fid
+									imp_node: rr.imp_node
+									imp_pos:  rr.imp_pos
+									imp_len:  rr.imp_len
+								}
+							}
+							if is_inc {
+								prog.file_deps[u32(src_fid)] << u32(dst_fid)
+							}
+						}
+					}
+				}
+			}
+			if is_inc && r.diag_dep_canons.len > 0 {
+				for dc in r.diag_dep_canons {
+					dst_p_idx := seen_pool.get_or(dc, -1)
+					if dst_p_idx >= 0 {
+						dst_fp1 := (*pool_to_file_p1)[dst_p_idx]
+						if dst_fp1 > 0 {
+							dst_idx := int(dst_fp1) - 1
+							dst_fid := prog.files[dst_idx].file_id
+							prog.file_deps[u32(src_fid)] << u32(dst_fid)
+						}
+					}
+				}
+			}
+		}
+	}
+	if track_leaf_release && prog.files.len > 0 {
+		mut leaves := []bool{len: prog.files.len}
+		for i, sf in prog.files {
+			if importer_counts[i] != 0 || sf.is_declaration_file
+				|| u32(sf.file_id) in prog.default_lib_files || sf.module_augmentations.len > 0
+				|| sf.ambient_module_names.len > 0 {
+				continue
+			}
+			if i >= prog.bound_files.len || isnil(prog.bound_files[i]) {
+				continue
+			}
+			bf := prog.bound_files[i]
+			if bf.is_external_module() && !bf.has_global_aug && bf.module_augmentations.len == 0
+				&& bf.ambient_modules.len == 0 && bf.pattern_ambient_modules.len == 0
+				&& bf.global_exports == binder.nil_symbol_table_id {
+				leaves[i] = true
+			}
+		}
+		prog.leaf_release_allowed = leaves
+	}
+	if importer_counts.cap > 0 {
+		unsafe {
+			importer_counts.free()
+		}
+	}
 }
 
 fn vfs_unsorted_entries_hook(ctx voidptr, path string) fs.AccessibleEntries {
@@ -2958,7 +3016,7 @@ fn emit_side_effect_elided(sf &ast.SourceFileData, spec_node mem.NodeId, mut res
 }
 
 @[noinline]
-fn emit_cached_import_res_diag(sf &ast.SourceFileData, spec_node mem.NodeId, opts &tsmod.CompilerOptions, resolved &tsmod.ResolvedModule, mod_spec string, target_abs string, mut res ParsedFileJobResult) bool {
+fn emit_cached_import_res_diag(sf &ast.SourceFileData, spec_node mem.NodeId, opts &tsmod.CompilerOptions, resolved &tsmod.ResolvedModule, mod_spec string, target_abs string, case_sensitive bool, mut res ParsedFileJobResult) bool {
 	if res_code := tsmod.get_resolution_diagnostic_code(opts, resolved, sf.is_declaration_file) {
 		if res_code == 6263 || res_code == 7042 {
 			sp_rng := binder.get_error_range_for_node(sf, spec_node)
@@ -2968,6 +3026,14 @@ fn emit_cached_import_res_diag(sf &ast.SourceFileData, spec_node mem.NodeId, opt
 				path:  mod_spec
 				path2: target_abs
 				code:  res_code
+			}
+			if target_abs != '' {
+				t_canon := if case_sensitive {
+					target_abs
+				} else {
+					fs.get_canonical_file_name(target_abs, false)
+				}
+				res.diag_dep_canons << t_canon
 			}
 			return true
 		}
@@ -3137,7 +3203,16 @@ fn populate_triple_slash_and_synthetic_refs(mut res ParsedFileJobResult, fsys fs
 				continue
 			}
 			if mapped := tsmod.get_lib_file_name(lref.file_name) {
-				target_abs := join_clean_child(lib_dir, mapped)
+				mut target_abs := join_clean_child(lib_dir, mapped)
+				mut is_rep := false
+				if opts.lib_replacement.is_true() && mapped != 'lib.d.ts' {
+					rpath, ok_rep := resolve_replaced_lib_file(mapped, opts, mut eff_res,
+						eff_res.current_directory)
+					if ok_rep {
+						target_abs = rpath
+						is_rep = true
+					}
+				}
 				target_canon := if case_sensitive {
 					target_abs
 				} else {
@@ -3145,12 +3220,13 @@ fn populate_triple_slash_and_synthetic_refs(mut res ParsedFileJobResult, fsys fs
 				}
 				push_next_ref(mut res, cap_refs, ResolvedRefJob{
 					job: PendingFileJob{
-						file_name:  target_abs
-						canon_path: target_canon
-						is_lib:     true
-						lib_base:   mapped
-						depth:      job.depth
-						reason:     format_import_reason(explain_files, 'Library referenced via',
+						file_name:       target_abs
+						canon_path:      target_canon
+						is_lib:          true
+						is_replaced_lib: is_rep
+						lib_base:        mapped
+						depth:           job.depth
+						reason:          format_import_reason(explain_files, 'Library referenced via',
 							lref.file_name, sf.file_name)
 					}
 				})
@@ -3276,7 +3352,7 @@ fn populate_imports_trace_cold(mut res ParsedFileJobResult, opts &tsmod.Compiler
 				resolved_m.resolved_file_name
 			}
 			if emit_cached_import_res_diag(sf, spec_node, opts, &resolved_m, mod_spec,
-				t_abs, mut res) {
+				t_abs, case_sensitive, mut res) {
 				continue
 			}
 			skip, next_depth := should_elide_or_skip_resolved_module(resolved_m.is_external_library_import,
@@ -3482,7 +3558,7 @@ fn populate_job_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.Compi
 				d_idx := int(cached_entry.diag_idx)
 				if d_idx >= 0 && d_idx < local_res.diag_resolved.len {
 					if emit_cached_import_res_diag(sf, spec_node, opts, &local_res.diag_resolved[d_idx],
-						mod_spec, cached_entry.target_abs, mut res) {
+						mod_spec, cached_entry.target_abs, case_sensitive, mut res) {
 						continue
 					}
 				}
@@ -4914,9 +4990,21 @@ pub fn resolve_build_info_file_path(opts &tsmod.CompilerOptions, current_dir str
 	}
 	if opts.config_file_path != '' {
 		cfg_dir := fs.get_directory_path(opts.config_file_path)
+		if opts.out_dir != '' {
+			if opts.root_dir != '' {
+				cmp_opts := fs.ComparePathsOptions{
+					use_case_sensitive_file_names: true
+					current_directory:             current_dir
+				}
+				cfg_no_ext := fs.remove_any_file_extension(opts.config_file_path)
+				rel := fs.get_relative_path_from_directory(opts.root_dir, cfg_no_ext, cmp_opts)
+				return fs.get_normalized_absolute_path(rel, opts.out_dir) + '.tsbuildinfo'
+			}
+			base := fs.remove_any_file_extension(fs.get_base_file_name(opts.config_file_path))
+			return fs.combine_paths(opts.out_dir, '${base}.tsbuildinfo')
+		}
 		base := fs.remove_any_file_extension(fs.get_base_file_name(opts.config_file_path))
-		out_base := if opts.out_dir != '' { opts.out_dir } else { cfg_dir }
-		return fs.combine_paths(out_base, '${base}.tsbuildinfo')
+		return fs.combine_paths(cfg_dir, '${base}.tsbuildinfo')
 	}
 	return ''
 }
@@ -4956,7 +5044,10 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 				continue
 			}
 			all_diags << d
-			if d.category == .error {
+			is_per_file_res := d.file_id != mem.nil_file_id
+				&& (d.code == 6263 || d.code == 7042 || d.code == 2307 || d.code == 2688
+					|| d.code == 2882)
+			if d.category == .error && !is_per_file_res {
 				has_global_or_syntax_error = true
 			}
 			if d.code == 6263 || d.code == 7042 {
@@ -5288,36 +5379,24 @@ fn (mut p Program) emit_outputs_and_build_info_cold(mut all_diags []diag.Diagnos
 	should_emit := emit_enabled && !p.options.no_emit.is_true() && !p.cancelled
 		&& !(p.options.no_emit_on_error.is_true() && has_error) && !incremental_up_to_date
 
-	mut prev_file_versions := map[string]string{}
-	mut need_changed_dts_sig := false
-	if bi_path != '' && !p.options.get_emit_declarations() {
-		if prev := prev_build_info {
-			if prev_prog := prev.program {
-				need_changed_dts_sig = true
-				bi_dir := fs.get_directory_path(bi_path)
-				case_sensitive := p.fsys.use_case_sensitive_file_names()
-				for i, fname in prev_prog.file_names {
-					if i < prev_prog.file_infos.len {
-						is_lib_name := fs.get_base_file_name(fname).starts_with('lib.')
-							&& !fname.contains('/')
-						abs_fname := if is_lib_name {
-							fname
-						} else {
-							fs.get_normalized_absolute_path(fname, bi_dir)
-						}
-						canon := fs.get_canonical_file_name(fs.normalize_path(abs_fname),
-							case_sensitive)
-						prev_file_versions[canon] = prev_prog.file_infos[i].version
-					}
-				}
-			}
-		}
-	}
+	prev_file_versions, need_changed_dts_sig := p.build_prev_file_versions_for_inc(bi_path,
+		prev_build_info)
 
 	if should_emit {
 		t_emit0 := time.sys_mono_now()
+		plan := p.compute_incremental_emit_plan(bi_path, prev_build_info, bind_and_sem_diags)
+		mut any_need_emit := !plan.active
+		if plan.active {
+			for k in plan.per_file_kind {
+				if k != 0 {
+					any_need_emit = true
+					break
+				}
+			}
+		}
 		mut emit_checker := unsafe { &checker.Checker(nil) }
-		if !isnil(env) && (p.options.get_emit_declarations() || !p.options.no_check.is_true()) {
+		if (any_need_emit || need_changed_dts_sig) && !isnil(env)
+			&& (p.options.get_emit_declarations() || !p.options.no_check.is_true()) {
 			mut empty_rels := [5]checker.RelationCache{}
 			emit_checker = checker.new_checker(env, unsafe { nil }, empty_rels, unsafe { nil },
 				.single_threaded, false, 0, p.cancel)
@@ -5327,7 +5406,7 @@ fn (mut p Program) emit_outputs_and_build_info_cold(mut all_diags []diag.Diagnos
 		sig_opts.declaration_map = .ts_false
 		sig_case_sensitive := p.fsys.use_case_sensitive_file_names()
 
-		for sf in p.files {
+		for fi, sf in p.files {
 			if !isnil(p.cancel) && p.cancel.is_cancelled() {
 				p.cancelled = true
 				break
@@ -5335,76 +5414,22 @@ fn (mut p Program) emit_outputs_and_build_info_cold(mut all_diags []diag.Diagnos
 			if sf.is_declaration_file {
 				continue
 			}
+			file_mask := if plan.active && fi < plan.per_file_kind.len {
+				plan.per_file_kind[fi]
+			} else {
+				emit.file_emit_all
+			}
 			mut resolver_opt := ?emit.EmitResolver(none)
-			if !isnil(emit_checker) {
-				resolver_opt = emit.EmitResolver(checker.new_checker_emit_resolver(emit_checker,
-					sf.file_id))
-			}
-			eres := emit.emit_file(sf, &p.options, resolver_opt, .all, p.common_source_dir)
-			for d in eres.diagnostics {
-				p.emit_diagnostics << d
-				all_diags << d
-			}
-			if !eres.emit_skipped {
-				for ef in eres.emitted_files {
-					out_text := if ef.write_bom && !ef.text.starts_with('\xef\xbb\xbf') {
-						'\xef\xbb\xbf' + ef.text
-					} else {
-						ef.text
-					}
-					if p.options.get_emit_declarations()
-						&& fs.is_declaration_file_name(ef.file_name) {
-						mut sig_buf := strip_dts_source_map_comment(out_text)
-						if eres.diagnostics.len > 0 {
-							for d in eres.diagnostics {
-								sig_buf += '\n(${d.start},${d.length}): ${int(d.category)} ${d.code}: ${d.message}'
-							}
-						}
-						p.dts_signatures[u32(sf.file_id)] = emit.compute_content_hash(sig_buf)
-					}
-					mut write_failed := false
-					mut write_err_msg := ''
-					p.fsys.write_file(ef.file_name, out_text) or {
-						write_failed = true
-						write_err_msg = err.msg()
-					}
-					if !write_failed && out_text.len > 0 {
-						st := p.fsys.stat(ef.file_name)
-						if !st.exists || st.size < u64(out_text.len) {
-							write_failed = true
-							write_err_msg = 'file too large or write truncated'
-						}
-					}
-					if write_failed {
-						err_diag := diag.new_diagnostic_by_code(0, '', 0, 0, 5033,
-							ef.file_name, write_err_msg)
-						p.emit_diagnostics << err_diag
-						all_diags << err_diag
-						continue
-					}
-					p.emitted_files << ef
+			if file_mask != 0 {
+				if !isnil(emit_checker) {
+					resolver_opt = emit.EmitResolver(checker.new_checker_emit_resolver(emit_checker,
+						sf.file_id))
 				}
+				p.emit_single_file_with_plan(sf, resolver_opt, file_mask, &plan, mut all_diags)
 			}
 			if need_changed_dts_sig && u32(sf.file_id) !in p.dts_signatures {
-				canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name),
-					sig_case_sensitive)
-				cur_h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
-				prev_h := prev_file_versions[canon] or { '' }
-				if cur_h != prev_h {
-					sres := emit.emit_file(sf, &sig_opts, resolver_opt, .dts, p.common_source_dir)
-					for ef in sres.emitted_files {
-						if fs.is_declaration_file_name(ef.file_name) {
-							mut sig_buf := strip_dts_source_map_comment(ef.text)
-							if sres.diagnostics.len > 0 {
-								for d in sres.diagnostics {
-									sig_buf += '\n(${d.start},${d.length}): ${int(d.category)} ${d.code}: ${d.message}'
-								}
-							}
-							p.dts_signatures[u32(sf.file_id)] = emit.compute_content_hash(sig_buf)
-							break
-						}
-					}
-				}
+				p.emit_changed_dts_sig_cold(sf, &sig_opts, emit_checker, mut resolver_opt,
+					&prev_file_versions, sig_case_sensitive)
 			}
 		}
 
@@ -5631,6 +5656,642 @@ fn strip_dts_source_map_comment(text string) string {
 	return text
 }
 
+@[noinline]
+fn (p &Program) build_prev_file_versions_for_inc(bi_path string, prev_build_info ?emit.BuildInfo) (map[string]string, bool) {
+	mut prev_file_versions := map[string]string{}
+	mut need_changed_dts_sig := false
+	if bi_path != '' && !p.options.get_emit_declarations() {
+		if prev := prev_build_info {
+			if prev_prog := prev.program {
+				need_changed_dts_sig = true
+				bi_dir := fs.get_directory_path(bi_path)
+				case_sensitive := p.fsys.use_case_sensitive_file_names()
+				for i, fname in prev_prog.file_names {
+					if i < prev_prog.file_infos.len {
+						is_lib_name := fs.get_base_file_name(fname).starts_with('lib.')
+							&& !fname.contains('/')
+						abs_fname := if is_lib_name {
+							fname
+						} else {
+							fs.get_normalized_absolute_path(fname, bi_dir)
+						}
+						canon := fs.get_canonical_file_name(fs.normalize_path(abs_fname),
+							case_sensitive)
+						prev_file_versions[canon] = prev_prog.file_infos[i].version
+					}
+				}
+			}
+		}
+	}
+	return prev_file_versions, need_changed_dts_sig
+}
+
+@[noinline]
+fn (mut p Program) emit_changed_dts_sig_cold(sf &ast.SourceFileData, sig_opts &tsmod.CompilerOptions, emit_checker &checker.Checker, mut resolver_opt ?emit.EmitResolver, prev_file_versions &map[string]string, sig_case_sensitive bool) {
+	canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), sig_case_sensitive)
+	cur_h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
+	prev_h := (*prev_file_versions)[canon] or { '' }
+	if cur_h != prev_h {
+		if resolver_opt == none && !isnil(emit_checker) {
+			resolver_opt = emit.EmitResolver(checker.new_checker_emit_resolver(emit_checker,
+				sf.file_id))
+		}
+		sres := emit.emit_file(sf, sig_opts, resolver_opt, .dts, p.common_source_dir)
+		for ef in sres.emitted_files {
+			if fs.is_declaration_file_name(ef.file_name) {
+				mut sig_buf := strip_dts_source_map_comment(ef.text)
+				if sres.diagnostics.len > 0 {
+					for d in sres.diagnostics {
+						sig_buf += '\n(${d.start},${d.length}): ${int(d.category)} ${d.code}: ${d.message}'
+					}
+				}
+				p.dts_signatures[u32(sf.file_id)] = emit.compute_content_hash(sig_buf)
+				break
+			}
+		}
+	}
+}
+
+@[noinline]
+fn lib_file_name_to_pkg(lib_file_name string) string {
+	components := lib_file_name.split('.')
+	mut pkg := '@typescript/lib-'
+	if components.len > 1 {
+		pkg += components[1]
+	}
+	mut i := 2
+	for i < components.len && components[i] != '' && components[i] != 'd' {
+		if i == 2 {
+			pkg += '/'
+		} else {
+			pkg += '-'
+		}
+		pkg += components[i]
+		i++
+	}
+	return pkg
+}
+
+@[noinline]
+fn resolve_replaced_lib_file(lib_file_name string, opts &tsmod.CompilerOptions, mut res tsmod.ModuleResolver, fallback_dir string) (string, bool) {
+	pkg_name := lib_file_name_to_pkg(lib_file_name)
+	base_dir := if opts.config_file_path != '' {
+		fs.get_directory_path(opts.config_file_path)
+	} else {
+		fallback_dir
+	}
+	resolve_from := join_clean_child(base_dir, '__lib_node_modules_lookup_${lib_file_name}__.ts')
+	rmod, _ := res.resolve_module_name(pkg_name, resolve_from, .commonjs, none)
+	if !rmod.is_resolved() {
+		return '', false
+	}
+	rpath := if needs_path_norm(rmod.resolved_file_name) {
+		fs.normalize_path(rmod.resolved_file_name)
+	} else {
+		rmod.resolved_file_name
+	}
+	return rpath, true
+}
+
+struct IncrementalEmitPlan {
+	active              bool
+	per_file_kind       []emit.FileEmitKind
+	prev_emit_sigs      map[u32]string
+	prev_emit_diff_opts map[u32]bool
+	old_decl_map        bool
+	new_decl_map        bool
+}
+
+const incremental_affect_emit_keys = [
+	'assumeChangesOnlyAffectDirectDependencies',
+	'target',
+	'module',
+	'jsx',
+	'jsxFactory',
+	'jsxFragmentFactory',
+	'strictNullChecks',
+	'customConditions',
+	'allowArbitraryExtensions',
+	'deduplicatePackages',
+	'allowImportingTsExtensions',
+	'paths',
+	'pathsBasePath',
+	'baseUrl',
+	'moduleResolution',
+	'resolveJsonModule',
+	'moduleDetection',
+	'outFile',
+	'outDir',
+	'rootDir',
+	'tsBuildInfoFile',
+	'removeComments',
+	'importHelpers',
+	'downlevelIteration',
+	'verbatimModuleSyntax',
+	'alwaysStrict',
+	'esModuleInterop',
+	'sourceRoot',
+	'mapRoot',
+	'inlineSources',
+	'experimentalDecorators',
+	'emitDecoratorMetadata',
+	'jsxImportSource',
+	'reactNamespace',
+	'emitBOM',
+	'newLine',
+	'stripInternal',
+	'noEmitHelpers',
+	'noEmitOnError',
+	'preserveConstEnums',
+	'declarationDir',
+	'useDefineForClassFields',
+]!
+
+fn json_any_eq_str(v json2.Any) string {
+	return v.json_str()
+}
+
+fn incremental_options_affect_emit(old_opts map[string]json2.Any, new_opts map[string]json2.Any) bool {
+	for k in incremental_affect_emit_keys {
+		has_old := k in old_opts
+		has_new := k in new_opts
+		if has_old != has_new {
+			return true
+		}
+		if has_old {
+			ov := old_opts[k] or { continue }
+			nv := new_opts[k] or { continue }
+			if json_any_eq_str(ov) != json_any_eq_str(nv) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn get_build_info_bool_opt(opts map[string]json2.Any, key string) bool {
+	if v := opts[key] {
+		return v.bool()
+	}
+	return false
+}
+
+fn get_program_file_emit_kind_from_map(opts map[string]json2.Any) emit.FileEmitKind {
+	is_comp := get_build_info_bool_opt(opts, 'composite')
+	is_decl := is_comp || get_build_info_bool_opt(opts, 'declaration')
+	is_decl_only := get_build_info_bool_opt(opts, 'emitDeclarationOnly')
+	mut res := emit.file_emit_js
+	if get_build_info_bool_opt(opts, 'sourceMap') {
+		res |= emit.file_emit_js_map
+	}
+	if get_build_info_bool_opt(opts, 'inlineSourceMap') {
+		res |= emit.file_emit_js_inline_map
+	}
+	if is_decl {
+		res |= emit.file_emit_dts
+	}
+	if get_build_info_bool_opt(opts, 'declarationMap') {
+		res |= emit.file_emit_dts_map
+	}
+	if is_decl_only {
+		res &= emit.file_emit_all_dts
+	}
+	return res
+}
+
+fn get_program_file_emit_kind(opts &tsmod.CompilerOptions) emit.FileEmitKind {
+	mut res := emit.file_emit_js
+	if opts.source_map.is_true() {
+		res |= emit.file_emit_js_map
+	}
+	if opts.inline_source_map.is_true() {
+		res |= emit.file_emit_js_inline_map
+	}
+	if opts.get_emit_declarations() {
+		res |= emit.file_emit_dts
+	}
+	if opts.declaration_map.is_true() {
+		res |= emit.file_emit_dts_map
+	}
+	if opts.emit_declaration_only.is_true() {
+		res &= emit.file_emit_all_dts
+	}
+	return res
+}
+
+fn get_pending_file_emit_kind(old_opts map[string]json2.Any, cur_opts &tsmod.CompilerOptions) emit.FileEmitKind {
+	old_kind := get_program_file_emit_kind_from_map(old_opts)
+	new_kind := get_program_file_emit_kind(cur_opts)
+	if old_kind == new_kind {
+		return emit.file_emit_none
+	}
+	if old_kind == 0 || new_kind == 0 {
+		return new_kind
+	}
+	diff := old_kind ^ new_kind
+	mut res := emit.file_emit_none
+	if (diff & emit.file_emit_all_js) != 0 {
+		res |= new_kind & emit.file_emit_all_js
+	}
+	if (diff & emit.file_emit_dts) != 0 {
+		res |= new_kind & emit.file_emit_all_dts
+	} else if (diff & emit.file_emit_dts_map) != 0 {
+		res |= new_kind & emit.file_emit_dts_map
+	}
+	return res
+}
+
+fn resolve_prev_bi_abs_path(fname string, bi_dir string, lib_dir string, cur_dir string) string {
+	is_bare_lib := !fname.contains('/') && !fname.contains('\\')
+		&& fs.get_base_file_name(fname).starts_with('lib.')
+	if is_bare_lib {
+		if lib_dir != '' {
+			return join_clean_child(lib_dir, fname)
+		}
+		return join_clean_child(cur_dir, '__kestrel_builtin_lib__/' + fname)
+	}
+	return fs.get_normalized_absolute_path(fname, bi_dir)
+}
+
+@[noinline]
+fn (p &Program) collect_inc_option_sem_changes(prev_prog &emit.BuildInfoProgram, prev_canon_to_idx &map[string]int, bind_and_sem_diags &[]diag.Diagnostic, bi_dir string, cmp_opts fs.ComparePathsOptions, case_sensitive bool) (bool, map[u32]bool) {
+	mut diag_changed_fids := map[u32]bool{}
+	mut graph_changed := prev_prog.file_names.len != p.files.len
+		|| prev_prog.package_jsons.len != p.inc_package_jsons.len
+		|| prev_prog.missing_package_jsons.len != p.inc_missing_package_jsons.len
+	if !graph_changed {
+		for i, sf in p.files {
+			fid := u32(i + 1)
+			rel_name := if fid in p.default_lib_files && fid !in p.replaced_lib_files {
+				fs.get_base_file_name(sf.file_name)
+			} else {
+				rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
+			}
+			if prev_prog.file_names[i] != rel_name {
+				graph_changed = true
+				break
+			}
+		}
+	}
+	if !graph_changed {
+		for i, pj in p.inc_package_jsons {
+			if rel_to_build_info(bi_dir, pj, cmp_opts) != prev_prog.package_jsons[i] {
+				graph_changed = true
+				break
+			}
+		}
+	}
+	if !graph_changed {
+		for i, mpj in p.inc_missing_package_jsons {
+			if rel_to_build_info(bi_dir, mpj, cmp_opts) != prev_prog.missing_package_jsons[i] {
+				graph_changed = true
+				break
+			}
+		}
+	}
+	mut prev_sem_by_idx := map[int][]emit.BuildInfoDiagnostic{}
+	for sd in prev_prog.semantic_diagnostics_per_file {
+		if d := sd.diagnostics {
+			if int(d.file_id) > 0 {
+				prev_sem_by_idx[int(d.file_id) - 1] = d.diagnostics
+			}
+		}
+	}
+	cur_sem := p.build_sem_diags_by_file(bind_and_sem_diags)
+	mut cur_sem_by_fid := map[u32][]emit.BuildInfoDiagnostic{}
+	for sd in cur_sem {
+		if d := sd.diagnostics {
+			cur_sem_by_fid[u32(d.file_id)] = d.diagnostics
+		}
+	}
+	for i, sf in p.files {
+		fid := u32(i + 1)
+		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
+		pidx := (*prev_canon_to_idx)[canon] or {
+			diag_changed_fids[fid] = true
+			continue
+		}
+		ods := prev_sem_by_idx[pidx] or { []emit.BuildInfoDiagnostic{} }
+		cds := cur_sem_by_fid[fid] or { []emit.BuildInfoDiagnostic{} }
+		if ods.len != cds.len {
+			diag_changed_fids[fid] = true
+			continue
+		}
+		for di, od in ods {
+			cd := cds[di]
+			if od.code != cd.code || od.pos != cd.pos || od.end != cd.end
+				|| od.message_text != cd.message_text {
+				diag_changed_fids[fid] = true
+				break
+			}
+		}
+	}
+	return graph_changed, diag_changed_fids
+}
+
+@[noinline]
+fn (p &Program) compute_incremental_emit_plan(bi_path string, prev_build_info ?emit.BuildInfo, bind_and_sem_diags &[]diag.Diagnostic) IncrementalEmitPlan {
+	if p.ignore_incremental_skip || bi_path == '' {
+		return IncrementalEmitPlan{}
+	}
+	prev := prev_build_info or { return IncrementalEmitPlan{} }
+	if prev.version != emit.kestrel_compiler_version {
+		return IncrementalEmitPlan{}
+	}
+	prev_prog := prev.program or { return IncrementalEmitPlan{} }
+	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	bi_dir := fs.get_directory_path(bi_path)
+	cmp_opts := fs.ComparePathsOptions{
+		use_case_sensitive_file_names: case_sensitive
+		current_directory:             p.current_dir
+	}
+	cur_opts := build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
+	opts_affect_emit := incremental_options_affect_emit(prev_prog.options, cur_opts)
+	old_decl_map := get_build_info_bool_opt(prev_prog.options, 'declarationMap')
+	new_decl_map := p.options.declaration_map.is_true()
+	cur_full_kind := get_program_file_emit_kind(&p.options)
+	opt_pending_kind := if opts_affect_emit {
+		cur_full_kind
+	} else {
+		get_pending_file_emit_kind(prev_prog.options, &p.options)
+	}
+
+	mut prev_canon_to_idx := map[string]int{}
+	mut prev_esig_by_idx := map[int]emit.BuildInfoEmitSignature{}
+	for es in prev_prog.emit_signatures {
+		if int(es.file_id) > 0 {
+			prev_esig_by_idx[int(es.file_id) - 1] = es
+		}
+	}
+	mut prev_change_idx := map[int]bool{}
+	for cid in prev_prog.change_file_set {
+		if int(cid) > 0 {
+			prev_change_idx[int(cid) - 1] = true
+		}
+	}
+	mut prev_pending_idx := map[int]emit.FileEmitKind{}
+	for pe in prev_prog.affected_files_pending_emit {
+		if int(pe.file_id) > 0 {
+			prev_pending_idx[int(pe.file_id) - 1] = pe.emit_kind
+		}
+	}
+
+	for i, fname in prev_prog.file_names {
+		abs_p := resolve_prev_bi_abs_path(fname, bi_dir, p.lib_dir, p.current_dir)
+		canon := fs.get_canonical_file_name(fs.normalize_path(abs_p), case_sensitive)
+		prev_canon_to_idx[canon] = i
+	}
+
+	graph_changed, diag_changed_fids := p.collect_inc_option_sem_changes(&prev_prog,
+		&prev_canon_to_idx, bind_and_sem_diags, bi_dir, cmp_opts, case_sensitive)
+
+	mut global_changed := graph_changed
+	if !global_changed {
+		for i, _ in prev_prog.file_names {
+			if i >= prev_prog.file_infos.len {
+				continue
+			}
+			pfi := prev_prog.file_infos[i]
+			abs_p := resolve_prev_bi_abs_path(prev_prog.file_names[i], bi_dir, p.lib_dir,
+				p.current_dir)
+			canon := fs.get_canonical_file_name(fs.normalize_path(abs_p), case_sensitive)
+			cur_idx := p.file_by_path[canon] or { -1 }
+			if cur_idx < 0 {
+				if pfi.affects_global_scope {
+					global_changed = true
+					break
+				}
+				continue
+			}
+			if pfi.affects_global_scope && !file_affects_global_scope(p.files[cur_idx]) {
+				global_changed = true
+				break
+			}
+			if i in prev_change_idx && pfi.affects_global_scope {
+				global_changed = true
+				break
+			}
+		}
+	}
+
+	mut per_file := []emit.FileEmitKind{len: p.files.len}
+	mut prev_emit_sigs := map[u32]string{}
+	mut prev_emit_diff_opts := map[u32]bool{}
+	mut changed_fids := []u32{}
+
+	for i, sf in p.files {
+		fid := u32(i + 1)
+		canon := fs.get_canonical_file_name(fs.normalize_path(sf.file_name), case_sensitive)
+		pidx := prev_canon_to_idx[canon] or { -1 }
+		cur_global := file_affects_global_scope(sf)
+		if pidx < 0 || pidx >= prev_prog.file_infos.len {
+			if cur_global {
+				global_changed = true
+			}
+			if !sf.is_declaration_file {
+				per_file[i] = cur_full_kind
+				changed_fids << fid
+			}
+			continue
+		}
+		pfi := prev_prog.file_infos[pidx]
+		if es := prev_esig_by_idx[pidx] {
+			if es.signature != '' {
+				prev_emit_sigs[fid] = es.signature
+			}
+			if es.differs_only_in_dts_map || es.differs_in_options {
+				prev_emit_diff_opts[fid] = true
+			}
+		} else if pfi.signature != '' {
+			prev_emit_sigs[fid] = pfi.signature
+		}
+
+		cur_h := p.file_hashes[canon] or { emit.compute_content_hash(sf.text) }
+		fmt := p.file_implied_formats[fid] or { tsmod.ResolutionMode.commonjs }
+		file_modified := cur_h != pfi.version || cur_global != pfi.affects_global_scope
+			|| fmt != pfi.implied_node_format || pidx in prev_change_idx
+			|| fid in diag_changed_fids
+		if file_modified && cur_global {
+			global_changed = true
+		}
+		if sf.is_declaration_file {
+			continue
+		}
+		if file_modified {
+			per_file[i] = cur_full_kind
+			changed_fids << fid
+		} else if pk := prev_pending_idx[pidx] {
+			per_file[i] = if pk == 0 { cur_full_kind } else { pk }
+		} else {
+			per_file[i] = opt_pending_kind
+		}
+	}
+
+	if global_changed {
+		for i, sf in p.files {
+			if !sf.is_declaration_file {
+				per_file[i] = cur_full_kind
+			}
+		}
+		return IncrementalEmitPlan{
+			active:              true
+			per_file_kind:       per_file
+			prev_emit_sigs:      prev_emit_sigs
+			prev_emit_diff_opts: prev_emit_diff_opts
+			old_decl_map:        old_decl_map
+			new_decl_map:        new_decl_map
+		}
+	}
+
+	// Propagate file changes across reverse dependencies in file_deps
+	if changed_fids.len > 0 {
+		mut rev_deps := map[u32][]u32{}
+		for src_fid, deps in p.file_deps {
+			for d in deps {
+				rev_deps[d] << src_fid
+			}
+		}
+		mut visited := map[u32]bool{}
+		mut queue := changed_fids.clone()
+		for c in changed_fids {
+			visited[c] = true
+		}
+		for qi := 0; qi < queue.len; qi++ {
+			cur := queue[qi]
+			if !p.options.assume_changes_only_affect_direct_dependencies.is_true() || cur in changed_fids {
+				for dep_src in rev_deps[cur] {
+					if dep_src !in visited {
+						visited[dep_src] = true
+						queue << dep_src
+						idx := int(dep_src) - 1
+						if idx >= 0 && idx < per_file.len && !p.files[idx].is_declaration_file {
+							per_file[idx] = cur_full_kind
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// If an unchanged file is missing any expected output on disk, emit that kind
+	for i, sf in p.files {
+		if sf.is_declaration_file || (per_file[i] & cur_full_kind) == cur_full_kind {
+			continue
+		}
+		paths := emit.get_output_paths_for_source_file(sf.file_name, &p.options,
+			p.common_source_dir)
+		if !p.options.emit_declaration_only.is_true() && paths.js_file_path != ''
+			&& !p.fsys.file_exists(paths.js_file_path) {
+			per_file[i] |= emit.file_emit_js
+		}
+		if paths.source_map_file_path != '' && !p.fsys.file_exists(paths.source_map_file_path) {
+			per_file[i] |= emit.file_emit_js_map
+		}
+		if paths.declaration_file_path != ''
+			&& !p.fsys.file_exists(paths.declaration_file_path) {
+			per_file[i] |= emit.file_emit_dts
+		}
+		if paths.declaration_map_file_path != ''
+			&& !p.fsys.file_exists(paths.declaration_map_file_path) {
+			per_file[i] |= emit.file_emit_dts_map
+		}
+	}
+
+	return IncrementalEmitPlan{
+		active:              true
+		per_file_kind:       per_file
+		prev_emit_sigs:      prev_emit_sigs
+		prev_emit_diff_opts: prev_emit_diff_opts
+		old_decl_map:        old_decl_map
+		new_decl_map:        new_decl_map
+	}
+}
+
+fn classify_emitted_file_kind(file_name string) emit.FileEmitKind {
+	if fs.is_declaration_file_name(file_name) {
+		return emit.file_emit_dts
+	}
+	if file_name.ends_with('.map') {
+		base := file_name[..file_name.len - 4]
+		if fs.is_declaration_file_name(base) {
+			return emit.file_emit_dts_map
+		}
+		return emit.file_emit_js_map
+	}
+	return emit.file_emit_js
+}
+
+@[noinline]
+fn (mut p Program) emit_single_file_with_plan(sf &ast.SourceFileData, resolver_opt ?emit.EmitResolver, file_mask emit.FileEmitKind, plan &IncrementalEmitPlan, mut all_diags []diag.Diagnostic) {
+	eres := emit.emit_file(sf, &p.options, resolver_opt, .all, p.common_source_dir)
+	for d in eres.diagnostics {
+		p.emit_diagnostics << d
+		all_diags << d
+	}
+	if eres.emit_skipped {
+		return
+	}
+	fid := u32(sf.file_id)
+	mut skipped_dts := false
+	for ef in eres.emitted_files {
+		fkind := classify_emitted_file_kind(ef.file_name)
+		if (fkind & file_mask) == 0 {
+			continue
+		}
+		if fkind == emit.file_emit_dts_map && skipped_dts {
+			continue
+		}
+		out_text := if ef.write_bom && !ef.text.starts_with('\xef\xbb\xbf') {
+			'\xef\xbb\xbf' + ef.text
+		} else {
+			ef.text
+		}
+		if p.options.get_emit_declarations() && fkind == emit.file_emit_dts {
+			dts_sig_clean := emit.compute_content_hash(strip_dts_source_map_comment(out_text))
+			mut sig_buf := strip_dts_source_map_comment(out_text)
+			if eres.diagnostics.len > 0 {
+				for d in eres.diagnostics {
+					sig_buf += '\n(${d.start},${d.length}): ${int(d.category)} ${d.code}: ${d.message}'
+				}
+			}
+			p.dts_signatures[fid] = emit.compute_content_hash(sig_buf)
+			if p.options.composite.is_true() && plan.active {
+				old_sig := plan.prev_emit_sigs[fid] or { '' }
+				same_map := plan.old_decl_map == plan.new_decl_map && !plan.prev_emit_diff_opts[fid]
+				if old_sig != '' && dts_sig_clean == old_sig && same_map
+					&& p.fsys.file_exists(ef.file_name) {
+					skipped_dts = true
+					continue
+				}
+			}
+		}
+		mut write_failed := false
+		mut write_err_msg := ''
+		p.fsys.write_file(ef.file_name, out_text) or {
+			write_failed = true
+			write_err_msg = err.msg()
+		}
+		if !write_failed && out_text.len > 0 {
+			st := p.fsys.stat(ef.file_name)
+			if !st.exists || st.size < u64(out_text.len) {
+				write_failed = true
+				write_err_msg = 'file too large or write truncated'
+			}
+		}
+		if write_failed {
+			err_diag := diag.new_diagnostic_by_code(0, '', 0, 0, 5033, ef.file_name,
+				write_err_msg)
+			p.emit_diagnostics << err_diag
+			all_diags << err_diag
+			continue
+		}
+		p.emitted_files << ef
+		if fkind == emit.file_emit_dts {
+			p.written_dts_files << ef.file_name
+		}
+	}
+}
+
 fn build_relative_build_info_options(opts &tsmod.CompilerOptions, bi_dir string, cmp_opts fs.ComparePathsOptions) map[string]json2.Any {
 	mut rel_opts := opts.clone()
 	if rel_opts.out_dir != '' {
@@ -5645,6 +6306,9 @@ fn build_relative_build_info_options(opts &tsmod.CompilerOptions, bi_dir string,
 	if rel_opts.ts_build_info_file != '' {
 		rel_opts.ts_build_info_file = rel_to_build_info(bi_dir, rel_opts.ts_build_info_file,
 			cmp_opts)
+	}
+	if rel_opts.paths_base_path != '' {
+		rel_opts.paths_base_path = rel_to_build_info(bi_dir, rel_opts.paths_base_path, cmp_opts)
 	}
 	return emit.compiler_options_to_build_info_map(&rel_opts)
 }
@@ -5711,6 +6375,8 @@ fn (p &Program) build_roots_and_refs() ([]emit.BuildInfoRoot, [][]emit.BuildInfo
 	mut file_ids_list := [][]emit.BuildInfoFileId{}
 	mut referenced_map := []emit.BuildInfoReferenceMapEntry{}
 	mut list_key_to_id := map[string]int{}
+	case_sensitive := p.fsys.use_case_sensitive_file_names()
+	mut ref_keys := []RefSortEntry{cap: p.file_deps.len}
 	for i in 0 .. p.files.len {
 		fid := u32(i + 1)
 		raw_deps := p.file_deps[fid] or { continue }
@@ -5736,23 +6402,41 @@ fn (p &Program) build_roots_and_refs() ([]emit.BuildInfoRoot, [][]emit.BuildInfo
 		if deduped.len == 0 {
 			continue
 		}
-		mut key_parts := []string{cap: deduped.len}
-		for did in deduped {
+		canon := fs.get_canonical_file_name(fs.normalize_path(p.files[i].file_name),
+			case_sensitive)
+		ref_keys << RefSortEntry{
+			canon:   canon
+			fid:     fid
+			deduped: deduped
+		}
+	}
+	if ref_keys.len > 1 {
+		ref_keys.sort(a.canon < b.canon)
+	}
+	for entry in ref_keys {
+		mut key_parts := []string{cap: entry.deduped.len}
+		for did in entry.deduped {
 			key_parts << '${did}'
 		}
 		key := key_parts.join(',')
 		list_id := list_key_to_id[key] or {
 			new_id := file_ids_list.len + 1
-			file_ids_list << deduped
+			file_ids_list << entry.deduped
 			list_key_to_id[key] = new_id
 			new_id
 		}
 		referenced_map << emit.BuildInfoReferenceMapEntry{
-			file_id:         emit.BuildInfoFileId(fid)
+			file_id:         emit.BuildInfoFileId(entry.fid)
 			file_id_list_id: emit.BuildInfoFileIdListId(list_id)
 		}
 	}
 	return roots, file_ids_list, referenced_map
+}
+
+struct RefSortEntry {
+	canon   string
+	fid     u32
+	deduped []emit.BuildInfoFileId
 }
 
 fn (p &Program) can_skip_incremental_emit(bi_path string, prev &emit.BuildInfo, sem_diags_src &[]diag.Diagnostic, has_global_or_syntax_error bool) bool {
@@ -5789,7 +6473,7 @@ fn (p &Program) can_skip_incremental_emit(bi_path string, prev &emit.BuildInfo, 
 
 	for i, sf in p.files {
 		fid := i + 1
-		rel_name := if u32(fid) in p.default_lib_files {
+		rel_name := if u32(fid) in p.default_lib_files && u32(fid) !in p.replaced_lib_files {
 			fs.get_base_file_name(sf.file_name)
 		} else {
 			rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
@@ -5805,6 +6489,21 @@ fn (p &Program) can_skip_incremental_emit(bi_path string, prev &emit.BuildInfo, 
 		}
 		fmt := p.file_implied_formats[u32(fid)] or { tsmod.ResolutionMode.commonjs }
 		if pfi.implied_node_format != fmt {
+			return false
+		}
+	}
+
+	if p.inc_package_jsons.len != prev_prog.package_jsons.len
+		|| p.inc_missing_package_jsons.len != prev_prog.missing_package_jsons.len {
+		return false
+	}
+	for i, pj in p.inc_package_jsons {
+		if rel_to_build_info(bi_dir, pj, cmp_opts) != prev_prog.package_jsons[i] {
+			return false
+		}
+	}
+	for i, mpj in p.inc_missing_package_jsons {
+		if rel_to_build_info(bi_dir, mpj, cmp_opts) != prev_prog.missing_package_jsons[i] {
 			return false
 		}
 	}
@@ -5911,7 +6610,7 @@ fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.Bui
 	}
 	for i, sf in p.files {
 		fid := i + 1
-		rel_name := if u32(fid) in p.default_lib_files {
+		rel_name := if u32(fid) in p.default_lib_files && u32(fid) !in p.replaced_lib_files {
 			fs.get_base_file_name(sf.file_name)
 		} else {
 			rel_to_build_info(bi_dir, sf.file_name, cmp_opts)
@@ -5936,11 +6635,23 @@ fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.Bui
 
 	mut latest_dts := ''
 	if p.options.composite.is_true() {
-		for ef in p.emitted_files {
-			if fs.is_declaration_file_name(ef.file_name) {
-				latest_dts = rel_to_build_info(bi_dir, ef.file_name, cmp_opts)
+		if p.written_dts_files.len > 0 {
+			latest_dts = rel_to_build_info(bi_dir, p.written_dts_files[p.written_dts_files.len - 1],
+				cmp_opts)
+		} else if prev := prev_build_info {
+			if prev_prog := prev.program {
+				latest_dts = prev_prog.latest_changed_dts_file
 			}
 		}
+	}
+
+	mut pkg_jsons := []string{cap: p.inc_package_jsons.len}
+	for pj in p.inc_package_jsons {
+		pkg_jsons << rel_to_build_info(bi_dir, pj, cmp_opts)
+	}
+	mut miss_pkg_jsons := []string{cap: p.inc_missing_package_jsons.len}
+	for mpj in p.inc_missing_package_jsons {
+		miss_pkg_jsons << rel_to_build_info(bi_dir, mpj, cmp_opts)
 	}
 
 	return emit.BuildInfo{
@@ -5949,6 +6660,8 @@ fn (p &Program) build_incremental_info(bi_path string, prev_build_info ?emit.Bui
 			file_names:                    file_names
 			file_infos:                    file_infos
 			root:                          roots
+			package_jsons:                 pkg_jsons
+			missing_package_jsons:         miss_pkg_jsons
 			options:                       build_relative_build_info_options(&p.options, bi_dir, cmp_opts)
 			file_ids_list:                 file_ids_list
 			referenced_map:                referenced_map
@@ -6095,6 +6808,7 @@ pub fn (mut p Program) free() {
 		p.file_by_path.free()
 		p.resolved_imports.free()
 		p.default_lib_files.free()
+		p.replaced_lib_files.free()
 		p.root_file_ids.free()
 		p.file_implied_formats.free()
 		p.file_deps.free()
