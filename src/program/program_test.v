@@ -2322,7 +2322,7 @@ fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
 	}
 	wg.wait()
 
-	// Exercise read_os_source_fast_buf_ex across 64KB..131072 and >131072 fallback paths
+	// Exercise read_os_source_fast_buf_opt across 64KB..131072 and >131072 fallback paths
 	scratch := unsafe { &u8(mem.alloc_noscan_raw(131073)) }
 	defer {
 		unsafe {
@@ -2332,7 +2332,7 @@ fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
 	mid_path := os.join_path(tmp, 'mid_90kb.ts')
 	mid_body := 'export const s = "' + 'a'.repeat(90000) + '";\n'
 	os.write_file(mid_path, mid_body) or { panic(err) }
-	st_mid, txt_mid, b_mid := read_os_source_fast_buf_ex(mid_path, scratch, 131072, true)
+	st_mid, txt_mid, b_mid := read_os_source_fast_buf_opt(mid_path, scratch, 131072, true, false)
 	assert st_mid == 1
 	assert b_mid
 	assert txt_mid == mid_body
@@ -2340,7 +2340,7 @@ fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
 	big_path := os.join_path(tmp, 'big_140kb.ts')
 	big_body := '\xEF\xBB\xBFexport const b = "' + 'z'.repeat(145000) + '";\n'
 	os.write_file(big_path, big_body) or { panic(err) }
-	st_big, txt_big, b_big := read_os_source_fast_buf_ex(big_path, scratch, 131072, true)
+	st_big, txt_big, b_big := read_os_source_fast_buf_opt(big_path, scratch, 131072, true, false)
 	assert st_big == 1
 	assert !b_big
 	assert txt_big == big_body[3..]
@@ -2360,11 +2360,11 @@ fn test_wave47_sharded_concurrent_scan_and_large_scratch_read() {
 	missing_ent := sc.get_accessible_entries(os.join_path(tmp, 'does_not_exist_dir'))
 	assert missing_ent.files.len == 0
 	assert missing_ent.directories.len == 0
-	st_miss, txt_miss, _ := read_os_source_fast_buf_ex(os.join_path(tmp, 'no_such_file.ts'),
-		scratch, 131072, true)
+	st_miss, txt_miss, _ := read_os_source_fast_buf_opt(os.join_path(tmp, 'no_such_file.ts'),
+		scratch, 131072, true, false)
 	assert st_miss == 2
 	assert txt_miss.len == 0
-	st_dir, txt_dir, _ := read_os_source_fast_buf_ex(empty_sub, scratch, 131072, true)
+	st_dir, txt_dir, _ := read_os_source_fast_buf_opt(empty_sub, scratch, 131072, true, false)
 	assert st_dir == 2
 	assert txt_dir.len == 0
 }

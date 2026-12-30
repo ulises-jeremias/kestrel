@@ -4108,12 +4108,22 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 }
 
 @[noinline]
-fn read_os_source_fast_buf_ex(path string, scratch &u8, scratch_cap int, borrow_small bool) (u8, string, bool) {
+fn read_os_source_fast_buf_opt(path string, scratch &u8, scratch_cap int, borrow_small bool, local_reg_file bool) (u8, string, bool) {
 	$if linux && !freestanding && !syscalls {
 		if path.len == 0 {
 			return 2, '', false
 		}
-		fd := openat_retry_eintr(path.str, C.O_RDONLY | C.O_CLOEXEC)
+		mut use_single := local_reg_file
+		open_flags_base := C.O_RDONLY | C.O_CLOEXEC
+		mut fd := openat_retry_eintr(path.str, if use_single {
+			open_flags_base | C.O_NOFOLLOW
+		} else {
+			open_flags_base
+		})
+		if fd < 0 && use_single && C.errno == C.ELOOP {
+			use_single = false
+			fd = openat_retry_eintr(path.str, open_flags_base)
+		}
 		if fd < 0 {
 			err_no := C.errno
 			if err_no == C.ENOENT || err_no == C.ENOTDIR {
@@ -4125,7 +4135,8 @@ fn read_os_source_fast_buf_ex(path string, scratch &u8, scratch_cap int, borrow_
 			return 4, '', false
 		}
 		if !isnil(scratch) && scratch_cap > 0 {
-			total, hit_eof, read_err := read_fd_into_buf_eintr(fd, scratch, scratch_cap)
+			total, hit_eof, read_err := read_fd_single_or_eintr(fd, scratch, scratch_cap,
+				use_single)
 			if read_err != 0 {
 				unsafe {
 					C.syscall(C.SYS_close, voidptr(i64(fd)))
@@ -4496,8 +4507,9 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 		can_borrow := !job.is_lib && !compute_hash && isnil(file_cache) && (drop_no_check
 			|| release_ts_text || (opts.no_emit.is_true() && !opts.pretty.is_true()
 			&& fs.is_declaration_file_name(job.file_name) && opts.skip_lib_check.is_true()))
-		os_status, text, borrowed_text = read_os_source_fast_buf_ex(job.file_name, read_scratch,
-			read_scratch_cap, can_borrow)
+		local_reg := can_use_single_local_io(job.file_name)
+		os_status, text, borrowed_text = read_os_source_fast_buf_opt(job.file_name,
+			read_scratch, read_scratch_cap, can_borrow, local_reg)
 	}
 	if _unlikely_(os_status != 1) {
 		st_fb, txt_fb, fb_used := read_source_fallback_or_vfs(os_status, fsys, job)
