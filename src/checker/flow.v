@@ -404,6 +404,32 @@ fn (mut c Checker) check_ts2454_at_flow_start(flow mem.FlowId, reference mem.Nod
 	}
 }
 
+@[inline]
+fn (mut c Checker) get_flow_target_symbol(reference mem.NodeId, ref_k ast.SyntaxKind) GlobalSymbolId {
+	if ref_k == .identifier && u32(c.sf.file_id) > 0 && u32(c.sf.file_id) < 65536
+		&& u32(reference) > 0 && u32(reference) < 0x1000_0000 {
+		rkey0 := (u64(u32(c.sf.file_id)) << 32) | (u64(u32(reference)) << 4)
+		if c.store.shared {
+			if cached := c.res_sym_l1_get(rkey0) {
+				if cached > 1 {
+					return GlobalSymbolId(cached - 1)
+				}
+			}
+			if cached2 := c.res_sym_l2_get(rkey0) {
+				if cached2 > 1 {
+					c.res_sym_l1_put(rkey0, cached2)
+					return GlobalSymbolId(cached2 - 1)
+				}
+			}
+		} else if cached := c.store.resolved_sym_cache.get(rkey0) {
+			if cached > 1 {
+				return GlobalSymbolId(cached - 1)
+			}
+		}
+	}
+	return c.get_resolved_symbol(reference)
+}
+
 pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared_type mem.TypeId, initial_type mem.TypeId, flow_container mem.NodeId) mem.TypeId {
 	if reference == mem.nil_node_id || isnil(c.bf) || c.flow_depth >= 8
 		|| c.bf.flows.nodes.len <= 1 {
@@ -505,7 +531,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			return declared_type
 		}
 	}
-	target_sym := c.get_resolved_symbol(reference)
+	target_sym := c.get_flow_target_symbol(reference, ref_k)
 	state.target_sym = target_sym
 	state.is_prop_chain = state.prop_len > 1
 	can_state_cache := state.prop_len > 0 && state.prop_len <= 2
@@ -1280,7 +1306,7 @@ fn (mut c Checker) collect_condition_bloom_complex(cond_node mem.NodeId) (u64, b
 					}
 					if !cached_alias_handled {
 						mut init_found := mem.nil_node_id
-						sym := c.get_resolved_symbol(cur)
+						sym := c.get_flow_target_symbol(cur, .identifier)
 						if sym != nil_global_symbol_id {
 							cs := c.env.get_symbol_compact(sym)
 							if (cs.flags & binder.sym_variable) != 0 && cs.decl_len == 1 {
@@ -1429,6 +1455,65 @@ fn (mut c Checker) collect_condition_bloom_complex(cond_node mem.NodeId) (u64, b
 }
 
 @[direct_array_access; noinline]
+fn (mut c Checker) build_tight_cond_alias_bloom() {
+	c.flow_alias_bloom = [4]u64{}
+	c.has_flow_alias_bl = false
+	if !c.bf.has_flow_alias_bloom || c.sf.is_declaration_file {
+		return
+	}
+	n_syms := c.bf.symbols.items.len
+	if n_syms > 4096 {
+		c.flow_alias_bloom[0] = c.bf.flow_alias_bloom[0]
+		c.flow_alias_bloom[1] = c.bf.flow_alias_bloom[1]
+		c.flow_alias_bloom[2] = c.bf.flow_alias_bloom[2]
+		c.flow_alias_bloom[3] = c.bf.flow_alias_bloom[3]
+		c.has_flow_alias_bl = c.bf.has_flow_alias_bloom
+		return
+	}
+	mut has_any := false
+	for si in 1 .. n_syms {
+		s := unsafe { &c.bf.symbols.items[si] }
+		if (s.flags & (binder.sym_variable | binder.sym_alias)) == 0 || s.decl_len != 1 {
+			continue
+		}
+		dn := if s.value_decl != mem.nil_node_id { s.value_decl } else { mem.NodeId(s.decl_start) }
+		if dn == mem.nil_node_id || c.sf.kind(dn) != .variable_declaration {
+			continue
+		}
+		if (binder.get_combined_node_flags(c.sf, dn) & ast.nf_const) == 0 {
+			continue
+		}
+		vd := c.sf.tree.as_variable_decl(dn)
+		if vd.type_node != mem.nil_node_id || vd.initializer == mem.nil_node_id {
+			continue
+		}
+		init_e := flow_skip_parens(c.sf, vd.initializer)
+		ik := c.sf.kind(init_e)
+		if ik != .binary_expression && ik != .prefix_unary_expression && ik != .call_expression {
+			continue
+		}
+		mut eff_a := s.name_atom
+		if eff_a == mem.empty_atom_id {
+			name_n := c.sf.tree.name_of(dn)
+			if name_n == mem.nil_node_id || c.sf.kind(name_n) != .identifier {
+				continue
+			}
+			a := c.sf.tree.identifier_atom(name_n)
+			eff_a = if a != mem.empty_atom_id {
+				a
+			} else {
+				c.intern_atom(c.sf.tree.identifier_text(name_n))
+			}
+		}
+		if eff_a != mem.empty_atom_id {
+			c.flow_alias_bloom[(u32(eff_a) >> 6) & 3] |= u64(1) << (u32(eff_a) & 63)
+			has_any = true
+		}
+	}
+	c.has_flow_alias_bl = has_any
+}
+
+@[direct_array_access; noinline]
 fn (mut c Checker) ensure_flow_skip_index() {
 	if c.flow_skip_file == c.file_idx {
 		return
@@ -1466,11 +1551,7 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		reach_opaque[0] = 0
 		start_jump[0] = 0
 	}
-	c.flow_alias_bloom[0] = c.bf.flow_alias_bloom[0]
-	c.flow_alias_bloom[1] = c.bf.flow_alias_bloom[1]
-	c.flow_alias_bloom[2] = c.bf.flow_alias_bloom[2]
-	c.flow_alias_bloom[3] = c.bf.flow_alias_bloom[3]
-	c.has_flow_alias_bl = c.bf.has_flow_alias_bloom
+	c.build_tight_cond_alias_bloom()
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
 	list_buf_len := c.bf.flows.list_buf.len
@@ -4198,7 +4279,7 @@ fn (mut c Checker) get_const_alias_condition_init(expr mem.NodeId, target_sym Gl
 	}
 	mut resolved_init := mem.nil_node_id
 	mut resolved_sym := nil_global_symbol_id
-	sym := c.get_resolved_symbol(expr)
+	sym := c.get_flow_target_symbol(expr, .identifier)
 	if sym != nil_global_symbol_id && c.env.symbol_decl_count(sym) == 1 {
 		resolved_sym = sym
 		if d0 := c.env.symbol_decl_first(sym) {
