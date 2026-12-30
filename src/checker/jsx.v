@@ -1745,19 +1745,104 @@ fn (mut c Checker) check_jsx_attributes_into(attrs_node mem.NodeId, expected_pro
 			expr := c.sf.tree.expression_of(attr)
 			sp_ty := c.check_expression(expr)
 			spf := c.store.flags(sp_ty)
-			if (spf & tf_any) != 0 {
+			if !c.is_valid_jsx_spread_type(sp_ty, 0) {
+				if c.can_emit_diag() && expr != mem.nil_node_id {
+					c.error_at_node(expr, 2698)
+				}
+				res.has_any_spread = true
+			} else if (spf & tf_any) != 0 {
 				res.has_any_spread = true
 			} else if (spf & (tf_object | tf_intersection)) != 0 {
 				rm := c.resolve_structured_type_members(sp_ty)
 				for spi in 0 .. rm.props_len {
 					append_jsx_prop(mut res, *c.store.props.get(rm.props_start + spi))
 				}
-			} else if (spf & (tf_type_parameter | tf_indexed_access | tf_conditional)) != 0 {
+			} else if (spf & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
 				res.has_any_spread = true
 			}
 		}
 	}
 	return res
+}
+
+fn (c &Checker) is_definitely_falsy_jsx_spread_type(t mem.TypeId) bool {
+	if t == mem.nil_type_id {
+		return false
+	}
+	d := c.store.get(t)
+	if (d.flags & (tf_undefined | tf_null | tf_void | tf_never)) != 0 {
+		return true
+	}
+	if (d.flags & tf_boolean_literal) != 0 {
+		return d.scalar0 == 0
+	}
+	if (d.flags & tf_string_literal) != 0 {
+		return c.atom_text(mem.AtomId(d.scalar0)).len == 0
+	}
+	if (d.flags & tf_number_literal) != 0 {
+		return d.scalar1 == 0 && d.scalar2 == 0
+	}
+	if (d.flags & tf_big_int_literal) != 0 {
+		return c.atom_text(mem.AtomId(d.scalar0)) == '0'
+	}
+	return false
+}
+
+fn (mut c Checker) is_valid_jsx_spread_type(t mem.TypeId, depth int) bool {
+	if t == mem.nil_type_id || t == c.store.error_type || t == c.store.wildcard_type || depth > 8 {
+		return true
+	}
+	d := c.store.get(t)
+	f := d.flags
+	if (f & (tf_any | tf_non_primitive | tf_object)) != 0 {
+		return true
+	}
+	if (f & tf_type_parameter) != 0 {
+		con := d.type0
+		if con == mem.nil_type_id || con == c.store.error_type || con == c.store.wildcard_type {
+			return true
+		}
+		if (c.store.flags(con) & tf_any) != 0 {
+			// Match TS getConstraintFromTypeParameter: explicit non-error `extends any`
+			// resolves to `unknown` as its base constraint, which cannot be spread.
+			return false
+		}
+		return c.is_valid_jsx_spread_type(con, depth + 1)
+	}
+	if (f & tf_instantiable_non_primitive) != 0 {
+		con := c.get_base_constraint_of_type(t)
+		if con == mem.nil_type_id || con == t || con == c.store.error_type {
+			return true
+		}
+		return c.is_valid_jsx_spread_type(con, depth + 1)
+	}
+	if (f & tf_union) != 0 {
+		mut any_non_falsy := false
+		for i in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + i)
+			if c.is_definitely_falsy_jsx_spread_type(m) {
+				continue
+			}
+			any_non_falsy = true
+			if !c.is_valid_jsx_spread_type(m, depth + 1) {
+				return false
+			}
+		}
+		return any_non_falsy
+	}
+	if (f & tf_intersection) != 0 {
+		if d.scalar1 == 0 {
+			return false
+		}
+		for i in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + i)
+			if !c.is_valid_jsx_spread_type(m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 fn (c &Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth int) bool {

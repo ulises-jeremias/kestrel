@@ -1400,6 +1400,20 @@ fn run_single_threaded_bfs_cold(opts &ProgramOptions, mut prog Program, eff_fs f
 		}
 	}
 	mut queue := new_pending_job_queue(initial_queue.len + 256)
+	if prog.options.trace_resolution.is_true() {
+		mr := prog.options.get_module_resolution_kind()
+		if mr == .node16 || mr == .nodenext {
+			for j in initial_queue {
+				if j.is_lib || j.file_name == '' {
+					continue
+				}
+				fdir := fs.get_directory_path(j.file_name)
+				if fdir != '' {
+					_ = prog.resolver.get_package_scope_for_path(fdir)
+				}
+			}
+		}
+	}
 	for qi, j in initial_queue {
 		is_heavy := j.is_lib
 			&& (j.lib_base.starts_with('lib.dom') || j.lib_base.starts_with('lib.webworker'))
@@ -3103,6 +3117,127 @@ fn resolve_and_cache_import_miss(eff_res &tsmod.ModuleResolver, mut local_res Wo
 }
 
 @[noinline]
+fn find_first_imported_helper_node(sf &ast.SourceFileData, opts &tsmod.CompilerOptions) mem.NodeId {
+	target := int(opts.get_emit_script_target())
+	stmts := sf.statement_nodes()
+	if stmts.len == 0 {
+		return mem.nil_node_id
+	}
+	mut stack := []mem.NodeId{cap: stmts.len * 2}
+	defer {
+		unsafe {
+			stack.free()
+		}
+	}
+	for i := stmts.len - 1; i >= 0; i-- {
+		if stmts[i] != mem.nil_node_id {
+			stack << stmts[i]
+		}
+	}
+	mut child_buf := []mem.NodeId{cap: 16}
+	defer {
+		unsafe {
+			child_buf.free()
+		}
+	}
+	for stack.len > 0 {
+		node := stack.pop()
+		if node == mem.nil_node_id {
+			continue
+		}
+		if (sf.tree.flags(node) & ast.nf_ambient) != 0 {
+			continue
+		}
+		k := sf.kind(node)
+		if k in [.interface_declaration, .type_alias_declaration, .type_literal, .type_reference,
+			.mapped_type, .conditional_type, .function_type, .constructor_type] {
+			continue
+		}
+		mod_list := sf.tree.get_list_field_row(node, &ast.slot_modifiers)
+		mflags := if mod_list != mem.nil_node_list_id && mod_list > mem.empty_node_list_id {
+			sf.tree.list_modifier_flags(mod_list)
+		} else {
+			u32(0)
+		}
+		if (mflags & ast.mf_ambient) != 0 {
+			continue
+		}
+		if k == .decorator {
+			return node
+		}
+		if k == .private_identifier && target < int(tsmod.ScriptTarget.es2022) {
+			return node
+		}
+		if k == .spread_assignment && target < int(tsmod.ScriptTarget.es2018) {
+			return node
+		}
+		if k == .variable_declaration_list && (sf.tree.flags(node) & ast.nf_using) != 0
+			&& target < int(tsmod.ScriptTarget.esnext) {
+			return node
+		}
+		if k == .for_of_statement
+			&& sf.tree.get_node_field_row(node, &ast.slot_await_modifier) != mem.nil_node_id
+			&& target < int(tsmod.ScriptTarget.es2018) {
+			return node
+		}
+		if k in [.class_declaration, .class_expression] && target < int(tsmod.ScriptTarget.es2015) {
+			hlist := sf.tree.get_list_field_row(node, &ast.slot_heritage_clauses)
+			if hlist != mem.nil_node_list_id && hlist > mem.empty_node_list_id {
+				for hc in sf.tree.list_slice(hlist) {
+					if sf.tree.kind(hc) == .heritage_clause
+						&& unsafe { ast.SyntaxKind(u16(sf.tree.get_field_row(hc, &ast.slot_token))) } == .extends_keyword {
+						return node
+					}
+				}
+			}
+		}
+		if k in [.function_declaration, .function_expression, .method_declaration, .arrow_function]
+			&& (mflags & ast.mf_async) != 0 {
+			is_gen := sf.tree.get_node_field_row(node, &ast.slot_asterisk_token) != mem.nil_node_id
+			if (is_gen && target < int(tsmod.ScriptTarget.es2018))
+				|| (!is_gen && target < int(tsmod.ScriptTarget.es2017)) {
+				return node
+			}
+		}
+		child_buf.clear()
+		cls := sf.tree.class(node)
+		mut walk := ast.class_walk[cls]
+		mut slot_idx := 0
+		for walk != 0 {
+			code := u8(walk & 0xf)
+			val := sf.tree.slot(node, slot_idx)
+			if val != 0 {
+				if code == ast.walk_node_list || code == ast.walk_modifier_list
+					|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+					list_id := mem.NodeListId(val)
+					if list_id > mem.empty_node_list_id {
+						meta := sf.tree.list_meta(list_id)
+						start := int(meta.start)
+						end := start + int(meta.len)
+						for li in start .. end {
+							ch := sf.tree.list_nodes[li]
+							if ch != mem.nil_node_id {
+								child_buf << ch
+							}
+						}
+					}
+				} else if code != ast.walk_stop {
+					ch := mem.NodeId(val)
+					if ch != mem.nil_node_id {
+						child_buf << ch
+					}
+				}
+			}
+			walk >>= 4
+			slot_idx++
+		}
+		for ci := child_buf.len - 1; ci >= 0; ci-- {
+			stack << child_buf[ci]
+		}
+	}
+	return mem.nil_node_id
+}
+
 fn populate_triple_slash_and_synthetic_refs(mut res ParsedFileJobResult, fsys fs.VFS, opts &tsmod.CompilerOptions, mut eff_res tsmod.ModuleResolver, res_mode tsmod.ResolutionMode, file_dir string, jsx_spec string, cap_refs int, lib_dir string, case_sensitive bool, allow_js bool, explain_files bool, trace_res bool) {
 	sf := res.sf
 	job := res.job
@@ -3285,6 +3420,17 @@ fn populate_triple_slash_and_synthetic_refs(mut res ParsedFileJobResult, fsys fs
 						}
 						is_file_dep: true
 					})
+				}
+			} else if !sf.is_declaration_file && (opts.get_isolated_modules() || is_ext_mod) {
+				helper_node := find_first_imported_helper_node(sf, opts)
+				if helper_node != mem.nil_node_id {
+					h_rng := binder.get_error_range_for_node(sf, helper_node)
+					res.missing_refs << MissingRefDiagInfo{
+						pos:  h_rng.pos
+						len:  h_rng.end - h_rng.pos
+						path: 'tslib'
+						code: 2354
+					}
 				}
 			}
 		}
