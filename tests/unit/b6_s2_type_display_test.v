@@ -211,8 +211,10 @@ tb = ta;
 		src:  src
 	}], b6_default_opts(), .fast, 2)
 	assert b6_diag_codes(res_st) == b6_diag_codes(res_fast)
-	assert b6_diag_codes(res_st) == [2741]
-	assert res_st.diagnostics[0].message.contains("Property 'z' is missing in type 'A' but required in type 'B'")
+	assert b6_diag_codes(res_st) == [2322]
+	assert res_st.diagnostics[0].message_chain.len == 1
+	assert res_st.diagnostics[0].message_chain[0].code == 2741
+	assert res_st.diagnostics[0].message_chain[0].message.contains("Property 'z' is missing in type 'A' but required in type 'B'")
 }
 
 fn test_b6_type_alias_and_multisig_display() {

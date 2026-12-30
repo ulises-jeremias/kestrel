@@ -173,13 +173,14 @@ const inf_base_heritage_slots = 64
 
 struct LargeUnionLitEntry {
 mut:
-	union_ty     mem.TypeId
-	table        &mem.TypeId = unsafe { nil }
-	table_cap    u32
-	mask         u32
-	complex_over bool
-	complex_len  u8
-	complex      [16]mem.TypeId
+	union_ty        mem.TypeId
+	table           &mem.TypeId = unsafe { nil }
+	table_cap       u32
+	mask            u32
+	complex_over    bool
+	complex_len     u8
+	prim_empty_mask u8
+	complex         [16]mem.TypeId
 }
 
 struct InferBaseHeritageEntry {
@@ -725,13 +726,15 @@ const max_relation_cache_entries = u64(2_000_000)
 const tf_cacheable_rel = tf_structured_type | tf_conditional | tf_indexed_access
 
 struct RelErrorFrame {
-	code      u32
-	src_ty    mem.TypeId
-	tgt_ty    mem.TypeId
-	prop_atom mem.AtomId
-	sig_id    mem.SignatureId
-	is_ret    bool
-	is_ctor   bool
+	code          u32
+	src_ty        mem.TypeId
+	tgt_ty        mem.TypeId
+	prop_atom     mem.AtomId
+	sig_id        mem.SignatureId
+	expected_args u32
+	got_args      u32
+	is_ret        bool
+	is_ctor       bool
 }
 
 @[nocopy]
@@ -1648,6 +1651,9 @@ fn (mut c Checker) materialize_relation_frame_args(f RelErrorFrame) []string {
 			c.write_sig_core_to_builder(mut sb, f.sig_id, 0, false)
 			[c.type_to_string(f.src_ty), sb.str()]
 		}
+		2849 {
+			['${f.expected_args}', '${f.got_args}']
+		}
 		else {
 			[c.type_to_string(f.src_ty), c.type_to_string(f.tgt_ty)]
 		}
@@ -1672,6 +1678,14 @@ fn (mut c Checker) push_prop_error_chain(prop_atom mem.AtomId, s_prop_ty mem.Typ
 			prop_atom: prop_atom
 		})
 		return
+	} else if state.error_chain.len == prev_chain_len + 1
+		&& state.error_chain[state.error_chain.len - 1].code == 2849 {
+		s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
+		state.push_error_frame(RelErrorFrame{
+			code:   2322
+			src_ty: s_err
+			tgt_ty: t_prop_ty
+		})
 	}
 	state.push_error_frame(RelErrorFrame{
 		code:      2326
@@ -4037,6 +4051,64 @@ fn (mut c Checker) relate_alias_expansion_slow(source mem.TypeId, target mem.Typ
 }
 
 const plain_prim_union_sentinel = mem.TypeId(0x3fff_fffe)
+const prim_empty_union_sentinel_base = u32(0x3fff_fffa) // +0: str, +1: num, +2: bigint, +3: bool
+
+@[inline]
+fn (c &Checker) prim_empty_obj_isect_bit(md &TypeData) u8 {
+	if md.kind != .intersection || md.scalar1 != 2 {
+		return 0
+	}
+	m_ptr := c.store.type_lists.view_ptr(md.scalar0, 2)
+	m0 := if !isnil(m_ptr) {
+		unsafe { m_ptr[0] }
+	} else {
+		c.store.type_list_at(md.scalar0)
+	}
+	m1 := if !isnil(m_ptr) {
+		unsafe { m_ptr[1] }
+	} else {
+		c.store.type_list_at(md.scalar0 + 1)
+	}
+	d0 := c.store.types.get_unchecked(u32(m0))
+	d1 := c.store.types.get_unchecked(u32(m1))
+	prim := if c.is_known_empty_object_type(m1, d1) {
+		m0
+	} else if c.is_known_empty_object_type(m0, d0) {
+		m1
+	} else {
+		return 0
+	}
+	if prim == c.store.string_type {
+		return 1
+	}
+	if prim == c.store.number_type {
+		return 2
+	}
+	if prim == c.store.big_int_type {
+		return 4
+	}
+	if prim == c.store.boolean_type {
+		return 8
+	}
+	return 0
+}
+
+@[inline]
+fn lit_prim_bit_and_idx(sf TypeFlags) (u8, u32) {
+	if (sf & tf_string_literal) != 0 {
+		return 1, 0
+	}
+	if (sf & tf_number_literal) != 0 {
+		return 2, 1
+	}
+	if (sf & tf_big_int_literal) != 0 {
+		return 4, 2
+	}
+	if (sf & tf_boolean_literal) != 0 {
+		return 8, 3
+	}
+	return 0, 0
+}
 
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_union_all_plain_prim_slow(target mem.TypeId, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
@@ -4141,6 +4213,7 @@ fn (mut c Checker) get_or_build_large_union_lit_entry_slow(target mem.TypeId, td
 	entry.mask = mask
 	entry.complex_over = false
 	entry.complex_len = 0
+	entry.prim_empty_mask = 0
 	for i in 0 .. n {
 		m := if !isnil(t_ptr) {
 			unsafe { t_ptr[i] }
@@ -4164,6 +4237,11 @@ fn (mut c Checker) get_or_build_large_union_lit_entry_slow(target mem.TypeId, td
 		md := c.store.types.get_unchecked(u32(m))
 		if md.kind !in [.intrinsic, .literal, .unique_es_symbol]
 			|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0 {
+			pe_bit := c.prim_empty_obj_isect_bit(md)
+			if pe_bit != 0 {
+				entry.prim_empty_mask |= pe_bit
+				continue
+			}
 			if !entry.complex_over {
 				if int(entry.complex_len) < large_union_lit_max_complex {
 					entry.complex[int(entry.complex_len)] = m
@@ -4244,11 +4322,13 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 		mem.nil_type_id
 	}
 	entry := c.get_or_build_large_union_lit_entry_slow(target, td, t_ptr)
+	prim_bit, _ := lit_prim_bit_and_idx(sf)
 	if large_union_table_contains(entry.table, entry.mask, source)
 		|| (alt_lit != mem.nil_type_id
 			&& large_union_table_contains(entry.table, entry.mask, alt_lit))
 		|| (base_prim != mem.nil_type_id
-			&& large_union_table_contains(entry.table, entry.mask, base_prim)) {
+			&& large_union_table_contains(entry.table, entry.mask, base_prim))
+		|| (prim_bit != 0 && (entry.prim_empty_mask & prim_bit) != 0) {
 		if use_cache && !state.skip_weak_and_excess && !c.in_variance_probe
 			&& !(c.suppress_errors && !c.is_part_worker) {
 			c.relations[0].set_cond(eff_cache_src, target, .true_,
@@ -4352,12 +4432,45 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.Ty
 	} else {
 		mem.nil_type_id
 	}
+	prim_bit, prim_idx := lit_prim_bit_and_idx(sf)
+	check_isect := prim_bit != 0
+		&& (td.scalar2 == 0 || (TypeFlags(td.scalar2) & tf_intersection) != 0)
+	can_l1 := check_isect && td.scalar1 >= 8 && state.kind == .assignable
+		&& c.relations[0].shared && !isnil(c.relations[0].l1_slots) && state.override_count == 0
+	pe_sentinel := if can_l1 {
+		mem.TypeId(prim_empty_union_sentinel_base + prim_idx)
+	} else {
+		mem.nil_type_id
+	}
+	if can_l1 && c.relations[0].get_l1_only(pe_sentinel, target) == .true_ {
+		return .true_
+	}
+	mut all_plain_or_pe := check_isect
 	if !isnil(t_ptr) {
 		n := int(td.scalar1)
 		for i in 0 .. n {
 			m := unsafe { t_ptr[i] }
 			if m == source || m == alt_lit || m == base_prim {
 				return .true_
+			}
+			if check_isect {
+				md := c.store.types.get_unchecked(u32(m))
+				if (md.flags & tf_intersection) != 0 {
+					pe_bit := c.prim_empty_obj_isect_bit(md)
+					if pe_bit == prim_bit {
+						if can_l1 {
+							c.relations[0].set_l1_only(pe_sentinel, target, .true_)
+						}
+						return .true_
+					}
+					if pe_bit == 0 {
+						all_plain_or_pe = false
+					}
+				} else if all_plain_or_pe
+					&& (md.kind !in [.intrinsic, .literal, .unique_es_symbol]
+						|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0) {
+					all_plain_or_pe = false
+				}
 			}
 		}
 	} else {
@@ -4367,9 +4480,29 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.Ty
 				|| (base_prim != mem.nil_type_id && m == base_prim) {
 				return .true_
 			}
+			if check_isect {
+				md := c.store.types.get_unchecked(u32(m))
+				if (md.flags & tf_intersection) != 0 {
+					pe_bit := c.prim_empty_obj_isect_bit(md)
+					if pe_bit == prim_bit {
+						if can_l1 {
+							c.relations[0].set_l1_only(pe_sentinel, target, .true_)
+						}
+						return .true_
+					}
+					if pe_bit == 0 {
+						all_plain_or_pe = false
+					}
+				} else if all_plain_or_pe
+					&& (md.kind !in [.intrinsic, .literal, .unique_es_symbol]
+						|| (md.flags & (tf_any_or_unknown | tf_enum | tf_enum_literal)) != 0) {
+					all_plain_or_pe = false
+				}
+			}
 		}
 	}
-	if (sf & tf_literal) != 0 && is_plain_prim_lit_union(td) {
+	if (sf & tf_literal) != 0
+		&& (is_plain_prim_lit_union(td) || (all_plain_or_pe && (td.flags & tf_enum_literal) == 0)) {
 		return .false_
 	}
 	return c.relate_union_all_plain_prim_slow(target, td, t_ptr)
@@ -4520,7 +4653,8 @@ fn (mut c Checker) relate_union_scan_cache_slow(source mem.TypeId, rel_idx int, 
 fn (mut c Checker) relate_union_target_complex_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	sf := sd.flags
 	t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
-	if (sf & tf_literal) != 0 && (sf & tf_enum_literal) == 0 && state.kind != .comparable {
+	if (sf & tf_literal) != 0 && (sf & tf_enum_literal) == 0 && state.kind != .comparable
+		&& state.kind != .identical {
 		if r_lit := c.relate_union_target_lit_fast(source, target, sd, td, t_ptr,
 			mut state) {
 			return r_lit
@@ -7729,6 +7863,13 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 		t_eff_len, t_has_rest, t_unbounded_rest := c.sig_eff_param_shape(target_id)
 		s_min_args := c.get_sig_min_arg_count(eff_ssig_id)
 		if s_min_args > t_eff_len && !t_unbounded_rest {
+			if state.error_node != mem.nil_node_id && state.error_chain.len == 0 {
+				state.push_error_frame(RelErrorFrame{
+					code:          2849
+					expected_args: s_min_args
+					got_args:      t_eff_len
+				})
+			}
 			state.in_signature = was_in_sig
 			return .false_
 		}
@@ -7736,6 +7877,13 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 			&& c.store.sig_param_at(tsig.params_start + tsig.params_len - 1).is_rest {
 			t_min_eff := c.sig_min_eff_param_len(target_id)
 			if s_min_args > t_min_eff {
+				if state.error_node != mem.nil_node_id && state.error_chain.len == 0 {
+					state.push_error_frame(RelErrorFrame{
+						code:          2849
+						expected_args: s_min_args
+						got_args:      t_min_eff
+					})
+				}
 				state.in_signature = was_in_sig
 				return .false_
 			}
