@@ -77,6 +77,7 @@ pub mut:
 	tp_seen_small_len     int
 	tp_seen_cycle         bool
 	tp_seen_any_tp        bool
+	skip_unrel_seq        u32
 	unrelated_gen         u32
 	visited_pos_buf_idx   i8 = -1
 	visited_neg_buf_idx   i8 = -1
@@ -146,9 +147,10 @@ const wim_max_deltas_per_walk = 48
 const wim_max_prior_cands = 24
 const wim_min_steps = u32(3)
 const wim_visited_pool_cap = 32
-const wim_visited_init_slots = 512
+const wim_visited_init_slots = 128
 const wim_unrelated_slots = 1024
 const wim_unrelated_mask = u32(1023)
+const sw_seen_rotate_limit = u16(2048)
 const wim_call_cache_pool_cap = 8
 const wim_call_cache_init_cap = 32
 const wim_sw_slots = 8
@@ -202,8 +204,9 @@ mut:
 
 struct WorkerUnrelatedSlot {
 mut:
-	key u64
-	tag u64
+	key  u64
+	tag  u64
+	meta u64
 }
 
 struct WorkerCallCacheBuf {
@@ -236,7 +239,9 @@ mut:
 	key_scratch_len     u8
 	key_scratch         [128]u32
 	long_targets        [256]u64
-	sw_seen             [256]u64
+	sw_seen             [2][256]u64
+	sw_seen_active      u8
+	sw_seen_count       u16
 	visited_pool        [32]WorkerVisitedSlotBuf
 	visited_in_use      u32
 	unrelated_slots     &WorkerUnrelatedSlot = unsafe { nil }
@@ -697,9 +702,10 @@ fn (mut c Checker) alloc_unrelated_gen_fast() u32 {
 }
 
 @[direct_array_access; inline]
-fn (c &Checker) unrelated_gen_tag(mut ctx InferenceContext, contravariant bool) u64 {
-	if ctx.unrelated_gen == 0 {
-		ctx.unrelated_gen = 1
+fn (c &Checker) unrelated_gen_tag(mut ctx InferenceContext, contravariant bool) (u64, u64) {
+	if ctx.inferences.len == 0 || c.rules.cycle_seq >= u32(0x4000_0000)
+		|| c.def_cycle_seq >= u32(2048) || c.rules.limit_seq >= u32(2048) {
+		return 0, 0
 	}
 	mut fm := u32(0)
 	limit := if ctx.inferences.len < 8 { ctx.inferences.len } else { 8 }
@@ -708,19 +714,41 @@ fn (c &Checker) unrelated_gen_tag(mut ctx InferenceContext, contravariant bool) 
 			fm |= u32(1) << i
 		}
 	}
-	mut tag := (u64(1) << 63) | (u64(ctx.unrelated_gen) << 32) ^ (u64(c.rules.cycle_seq) << 20) ^ (u64(c.def_cycle_seq) << 12) ^ (u64(c.rules.limit_seq) << 4) ^ (u64(fm) << 2)
+	if ctx.inferences.len > 8 {
+		for i in 8 .. ctx.inferences.len {
+			if ctx.inferences[i].is_fixed {
+				return 0, 0
+			}
+		}
+	}
+	tp_mode := ctx.inferences.len <= 2
+	if !tp_mode && ctx.unrelated_gen == 0 {
+		ctx.unrelated_gen = 1
+	}
+	mut tag := (u64(1) << 63) | (if tp_mode { u64(1) << 62 } else { u64(0) }) | ((u64(c.rules.cycle_seq) & u64(0x3fff_ffff)) << 32) | ((u64(c.def_cycle_seq) & u64(0x7ff)) << 21) | ((u64(c.rules.limit_seq) & u64(0x7ff)) << 10) | (u64(fm & 0xff) << 2)
 	if contravariant {
-		tag ^= u64(1)
+		tag |= u64(1)
 	}
 	if ctx.skip_identical {
-		tag ^= u64(2)
+		tag |= u64(2)
 	}
-	return tag
+	meta := if tp_mode {
+		tp0 := u64(u32(ctx.inferences[0].type_parameter))
+		tp1 := if ctx.inferences.len == 2 {
+			u64(u32(ctx.inferences[1].type_parameter))
+		} else {
+			u64(0)
+		}
+		(tp1 << 32) | tp0
+	} else {
+		u64(ctx.unrelated_gen)
+	}
+	return tag, meta
 }
 
 @[direct_array_access; inline]
-fn (mut c Checker) is_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u64) bool {
-	if _unlikely_(c.relations.len == 0) {
+fn (mut c Checker) is_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u64, meta u64) bool {
+	if tag == 0 || _unlikely_(c.relations.len == 0) {
 		return false
 	}
 	m := c.ensure_worker_infer_memo()
@@ -728,13 +756,13 @@ fn (mut c Checker) is_definitely_unrelated(source mem.TypeId, target mem.TypeId,
 		return false
 	}
 	key := (u64(source) << 32) | u64(target)
-	s := unsafe { &m.unrelated_slots[inf_unrelated_slot(key)] }
-	return s.key == key && s.tag == tag
+	s := unsafe { &m.unrelated_slots[inf_unrelated_slot(key ^ meta)] }
+	return s.key == key && s.tag == tag && s.meta == meta
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) mark_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u64) {
-	if _unlikely_(c.relations.len == 0) {
+fn (mut c Checker) mark_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u64, meta u64) {
+	if tag == 0 || _unlikely_(c.relations.len == 0) {
 		return
 	}
 	m := c.ensure_worker_infer_memo()
@@ -742,9 +770,10 @@ fn (mut c Checker) mark_definitely_unrelated(source mem.TypeId, target mem.TypeI
 		return
 	}
 	key := (u64(source) << 32) | u64(target)
-	mut s := unsafe { &m.unrelated_slots[inf_unrelated_slot(key)] }
+	mut s := unsafe { &m.unrelated_slots[inf_unrelated_slot(key ^ meta)] }
 	s.key = key
 	s.tag = tag
+	s.meta = meta
 }
 
 pub fn (mut ctx InferenceContext) free() {
@@ -1640,9 +1669,17 @@ fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, d &
 		}
 		.mapped {
 			ctx.tp_seen_any_tp = true
-			return c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
+			return (d.alias_sym != 0
+				&& c.ctx_has_tp_worker(mut ctx, mem.TypeId(d.alias_sym), depth + 1))
+				|| c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
 				|| c.ctx_has_tp_worker(mut ctx, d.type2, depth + 1)
 				|| c.ctx_has_tp_worker(mut ctx, d.type3, depth + 1)
+		}
+		.reverse_mapped {
+			ctx.tp_seen_any_tp = true
+			return c.ctx_has_tp_worker(mut ctx, d.type0, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
+				|| c.ctx_has_tp_worker(mut ctx, d.type2, depth + 1)
 		}
 		.object, .interface {
 			if (d.object_flags & of_single_signature_type) != 0 {
@@ -1848,9 +1885,17 @@ fn (mut c Checker) ctx_has_tp_under_mapper(mut ctx InferenceContext, ty mem.Type
 				|| c.ctx_has_tp_under_mapper(mut ctx, d.type3, mapper, depth + 1)
 		}
 		.mapped {
-			return c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
+			return (d.alias_sym != 0
+				&& c.ctx_has_tp_under_mapper(mut ctx, mem.TypeId(d.alias_sym), mapper,
+					depth + 1))
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
 				|| c.ctx_has_tp_under_mapper(mut ctx, d.type2, mapper, depth + 1)
 				|| c.ctx_has_tp_under_mapper(mut ctx, d.type3, mapper, depth + 1)
+		}
+		.reverse_mapped {
+			return c.ctx_has_tp_under_mapper(mut ctx, d.type0, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
+				|| c.ctx_has_tp_under_mapper(mut ctx, d.type2, mapper, depth + 1)
 		}
 		.object, .interface {
 			if !c.object_could_contain_type_vars(ty) {
@@ -2328,7 +2373,7 @@ fn (mut c Checker) infer_types_tuple_to_tuple(mut ctx InferenceContext, sd &Type
 }
 
 @[noinline]
-fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, unrel_tag u64, unrel_meta u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	if (td.object_flags & of_single_signature_type) != 0 {
 		t_sig := mem.SignatureId(td.scalar0)
 		sm := if sm_hit := c.store.get_members(source) {
@@ -2357,7 +2402,7 @@ fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source me
 		if tm.call_sigs_len == 0 {
 			if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 				&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-				c.mark_definitely_unrelated(source, target, unrel_tag)
+				c.mark_definitely_unrelated(source, target, unrel_tag, unrel_meta)
 			}
 			return true
 		}
@@ -2366,7 +2411,7 @@ fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source me
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u64, has_unit_prop bool, contravariant bool, depth int, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u64, has_unit_prop bool, contravariant bool, depth int, unrel_tag u64, unrel_meta u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	mut need_cnt := if has_prop_tp_mask && !has_unit_prop {
 		bits.ones_count_64(prop_tp_mask)
 	} else {
@@ -2451,7 +2496,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
 					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-						c.mark_definitely_unrelated(source, target, unrel_tag)
+						c.mark_definitely_unrelated(source, target, unrel_tag, unrel_meta)
 					}
 					return true
 				}
@@ -2466,6 +2511,9 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 	if !lazy_ok {
 		return false
 	}
+	prev_ph := ctx.memo_param_hit
+	su0 := ctx.skip_unrel_seq
+	ctx.memo_param_hit = false
 	for fi in 0 .. s_found_cnt {
 		ti := s_tidx[fi]
 		tp := if !isnil(tm_ptr) {
@@ -2478,11 +2526,18 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 		}
 		c.infer_types(mut ctx, s_props[fi].prop_type, tp.prop_type, contravariant, depth + 1)
 	}
+	produced_hit := ctx.memo_param_hit
+	ctx.memo_param_hit = prev_ph || produced_hit
+	if !produced_hit && ctx.skip_unrel_seq == su0 && !ctx.tp_seen_cycle && !ctx.blocked
+		&& !ctx.sw_active {
+		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, unrel_meta, cseq0,
+			dseq0, lim0)
+	}
 	return true
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_obj_unit_mismatch_slow(source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_unit_mask bool, unit_prop_mask u64, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_unit_mismatch_slow(source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_unit_mask bool, unit_prop_mask u64, unrel_tag u64, unrel_meta u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	if has_unit_mask {
 		mut m := unit_prop_mask
 		for m != 0 {
@@ -2499,7 +2554,7 @@ fn (mut c Checker) infer_obj_unit_mismatch_slow(source mem.TypeId, target mem.Ty
 					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
 					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-						c.mark_definitely_unrelated(source, target, unrel_tag)
+						c.mark_definitely_unrelated(source, target, unrel_tag, unrel_meta)
 					}
 					return true
 				}
@@ -2520,7 +2575,7 @@ fn (mut c Checker) infer_obj_unit_mismatch_slow(source mem.TypeId, target mem.Ty
 					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
 					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-						c.mark_definitely_unrelated(source, target, unrel_tag)
+						c.mark_definitely_unrelated(source, target, unrel_tag, unrel_meta)
 					}
 					return true
 				}
@@ -2621,10 +2676,10 @@ fn (mut c Checker) infer_obj_indices_and_sigs_slow(mut ctx InferenceContext, sou
 }
 
 @[noinline]
-fn (mut c Checker) mark_infer_obj_unrelated_slow(source mem.TypeId, target mem.TypeId, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) {
-	if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
+fn (mut c Checker) mark_infer_obj_unrelated_slow(source mem.TypeId, target mem.TypeId, unrel_tag u64, unrel_meta u64, cseq0 u32, dseq0 u32, lim0 u32) {
+	if unrel_tag != 0 && c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 		&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-		c.mark_definitely_unrelated(source, target, unrel_tag)
+		c.mark_definitely_unrelated(source, target, unrel_tag, unrel_meta)
 	}
 }
 
@@ -2635,8 +2690,8 @@ fn (mut c Checker) resolve_members_for_infer_slow(ty mem.TypeId) &ResolvedMember
 
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
-	unrel_tag := c.unrelated_gen_tag(mut ctx, contravariant)
-	if c.is_definitely_unrelated(source, target, unrel_tag) {
+	unrel_tag, unrel_meta := c.unrelated_gen_tag(mut ctx, contravariant)
+	if unrel_tag != 0 && c.is_definitely_unrelated(source, target, unrel_tag, unrel_meta) {
 		return
 	}
 	cseq0 := c.rules.cycle_seq
@@ -2645,7 +2700,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	if (td.object_flags & of_single_signature_type) != 0
 		|| (sd.object_flags & of_single_signature_type) != 0 {
 		if c.infer_obj_single_sig_slow(mut ctx, source, target, sd, td, contravariant,
-			depth, unrel_tag, cseq0, dseq0, lim0) {
+			depth, unrel_tag, unrel_meta, cseq0, dseq0, lim0) {
 			return
 		}
 	}
@@ -2656,7 +2711,8 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	}
 	if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
 		&& tm.ctor_sigs_len == 0 {
-		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
+		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, unrel_meta, cseq0,
+			dseq0, lim0)
 		return
 	}
 	mut cached_sm := unsafe { &ResolvedMembers(nil) }
@@ -2666,7 +2722,8 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			|| (sm_empty.props_len == 0 && tm.indices_len == 0
 				&& (sm_empty.call_sigs_len == 0 || tm.call_sigs_len == 0)
 				&& (sm_empty.ctor_sigs_len == 0 || tm.ctor_sigs_len == 0)) {
-			c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
+			c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, unrel_meta, cseq0,
+				dseq0, lim0)
 			return
 		}
 		cached_sm = sm_empty
@@ -2741,7 +2798,8 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		}
 	}
 	if !any_tp {
-		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
+		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, unrel_meta, cseq0,
+			dseq0, lim0)
 		return
 	}
 	if tm.indices_len == 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
@@ -2750,8 +2808,8 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			|| (sd.kind == .object && (sd.object_flags & of_instantiated) != 0
 				&& sd.type0 != mem.nil_type_id && sd.scalar0 != 0)) {
 		if c.infer_obj_lazy_source_slow(mut ctx, source, target, tm, tm_ptr, has_prop_tp_mask,
-			prop_tp_mask, has_unit_prop, contravariant, depth, unrel_tag, cseq0, dseq0,
-			lim0) {
+			prop_tp_mask, has_unit_prop, contravariant, depth, unrel_tag, unrel_meta,
+			cseq0, dseq0, lim0) {
 			return
 		}
 	}
@@ -2766,11 +2824,14 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
 	if has_unit_prop {
 		if c.infer_obj_unit_mismatch_slow(source, target, sm, tm, tm_ptr, has_prop_tp_mask,
-			unit_prop_mask, unrel_tag, cseq0, dseq0, lim0) {
+			unit_prop_mask, unrel_tag, unrel_meta, cseq0, dseq0, lim0) {
 			return
 		}
 	}
 
+	prev_ph := ctx.memo_param_hit
+	su0 := ctx.skip_unrel_seq
+	ctx.memo_param_hit = false
 	mut matched_any := false
 	if has_prop_tp_mask {
 		sm_ptr_fast := if sm.props_len > 0 && sm.props_len < 24 {
@@ -2833,8 +2894,21 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	if tm.indices_len > 0 || (sm.call_sigs_len > 0 && tm.call_sigs_len > 0)
 		|| (sm.ctor_sigs_len > 0 && tm.ctor_sigs_len > 0) {
 		c.infer_obj_indices_and_sigs_slow(mut ctx, source, sm, tm, contravariant, depth)
-	} else if !matched_any {
-		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
+		produced_hit := ctx.memo_param_hit
+		ctx.memo_param_hit = prev_ph || produced_hit
+		if !produced_hit && ctx.skip_unrel_seq == su0 && !ctx.tp_seen_cycle
+			&& !ctx.blocked && !ctx.sw_active {
+			c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, unrel_meta, cseq0,
+				dseq0, lim0)
+		}
+	} else {
+		produced_hit := ctx.memo_param_hit
+		ctx.memo_param_hit = prev_ph || produced_hit
+		if !matched_any || (!produced_hit && ctx.skip_unrel_seq == su0 && !ctx.tp_seen_cycle
+			&& !ctx.blocked && !ctx.sw_active) {
+			c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, unrel_meta, cseq0,
+				dseq0, lim0)
+		}
 	}
 }
 
@@ -3724,6 +3798,15 @@ fn (mut c Checker) sw_run_second_walk(mut m WorkerInferMemo, mut ctx InferenceCo
 	m.sw_walks[sw_idx].stamp = m.sw_stamp
 }
 
+@[noinline]
+fn sw_seen_rotate_slow(mut m WorkerInferMemo) {
+	m.sw_seen_active ^= 1
+	m.sw_seen_count = 0
+	unsafe {
+		vmemset(&m.sw_seen[int(m.sw_seen_active)][0], 0, 256 * int(sizeof(u64)))
+	}
+}
+
 @[direct_array_access; inline]
 fn sw_seen_has_and_set(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId, target mem.TypeId) bool {
 	h := fast_mix64(((u64(u32(source)) << 32) | u64(u32(target))) ^ ctx.tp_sig)
@@ -3731,12 +3814,19 @@ fn sw_seen_has_and_set(mut m WorkerInferMemo, ctx &InferenceContext, source mem.
 	b1 := u64(1) << (h & 63)
 	w2 := (h >> 18) & 255
 	b2 := u64(1) << ((h >> 12) & 63)
-	seen := (m.sw_seen[w1] & b1) != 0 && (m.sw_seen[w2] & b2) != 0
-	if !seen {
-		m.sw_seen[w1] |= b1
-		m.sw_seen[w2] |= b2
+	cur_idx := int(m.sw_seen_active & 1)
+	if (m.sw_seen[cur_idx][w1] & b1) != 0 && (m.sw_seen[cur_idx][w2] & b2) != 0 {
+		return true
 	}
-	return seen
+	prev_idx := cur_idx ^ 1
+	seen_prev := (m.sw_seen[prev_idx][w1] & b1) != 0 && (m.sw_seen[prev_idx][w2] & b2) != 0
+	m.sw_seen[cur_idx][w1] |= b1
+	m.sw_seen[cur_idx][w2] |= b2
+	m.sw_seen_count++
+	if _unlikely_(m.sw_seen_count >= sw_seen_rotate_limit) {
+		sw_seen_rotate_slow(mut m)
+	}
+	return seen_prev
 }
 
 @[direct_array_access; noinline]
@@ -4288,8 +4378,11 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id
 		|| source == c.store.wildcard_type || ctx.blocked || ctx.inferences.len == 0 {
-		if (ctx.memo_recording || ctx.sw_recording) && (depth > 10 || c.infer_depth >= 16) {
-			ctx.memo_depth_capped = true
+		if depth > 10 || c.infer_depth >= 16 {
+			ctx.skip_unrel_seq++
+			if ctx.memo_recording || ctx.sw_recording {
+				ctx.memo_depth_capped = true
+			}
 		}
 		return
 	}
@@ -4479,6 +4572,7 @@ fn (mut ctx InferenceContext) flat_visited_spill_insert_slow(mut open []InferVis
 	if (unsafe { *bloom } & bit) != 0 {
 		prev_v := flat.get_or_default(vkey, 0)
 		if prev_v != 0 {
+			ctx.skip_unrel_seq++
 			if _unlikely_(ctx.memo_cur_tag != 0) && prev_v != ctx.memo_cur_tag {
 				ctx.memo_ext_hit = true
 			}
@@ -4646,6 +4740,7 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut c Checker, mut buf_id
 				return true
 			}
 			if e.key == vkey {
+				ctx.skip_unrel_seq++
 				if _unlikely_(ctx.memo_cur_tag != 0) && e.tag != ctx.memo_cur_tag {
 					ctx.memo_ext_hit = true
 				}
@@ -4672,6 +4767,7 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut c Checker, mut buf_id
 				return true
 			}
 			if e.key == vkey {
+				ctx.skip_unrel_seq++
 				if _unlikely_(ctx.memo_cur_tag != 0) && e.tag != ctx.memo_cur_tag {
 					ctx.memo_ext_hit = true
 				}
@@ -4707,6 +4803,7 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 			if (ctx.visited_neg_few & bit) != 0 {
 				for i in 0 .. int(n) {
 					if ctx.visited_neg_keys[i] == vkey {
+						ctx.skip_unrel_seq++
 						if _unlikely_(ctx.memo_cur_tag != 0)
 							&& ctx.visited_neg_tags[i] != ctx.memo_cur_tag {
 							ctx.memo_ext_hit = true
@@ -4725,6 +4822,7 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 		if n == 6 && (ctx.visited_neg_few & bit) != 0 {
 			for i in 0 .. 6 {
 				if ctx.visited_neg_keys[i] == vkey {
+					ctx.skip_unrel_seq++
 					if _unlikely_(ctx.memo_cur_tag != 0)
 						&& ctx.visited_neg_tags[i] != ctx.memo_cur_tag {
 						ctx.memo_ext_hit = true
@@ -4740,6 +4838,7 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 		if (ctx.visited_pos_few & bit) != 0 {
 			for i in 0 .. int(n) {
 				if ctx.visited_pos_keys[i] == vkey {
+					ctx.skip_unrel_seq++
 					if _unlikely_(ctx.memo_cur_tag != 0)
 						&& ctx.visited_pos_tags[i] != ctx.memo_cur_tag {
 						ctx.memo_ext_hit = true
@@ -4758,6 +4857,7 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 	if n == 6 && (ctx.visited_pos_few & bit) != 0 {
 		for i in 0 .. 6 {
 			if ctx.visited_pos_keys[i] == vkey {
+				ctx.skip_unrel_seq++
 				if _unlikely_(ctx.memo_cur_tag != 0) && ctx.visited_pos_tags[i] != ctx.memo_cur_tag {
 					ctx.memo_ext_hit = true
 				}
@@ -4785,6 +4885,7 @@ fn (mut c Checker) infer_types_slow(mut ctx InferenceContext, source mem.TypeId,
 	if td.kind == .type_reference && td.type0 != mem.nil_type_id
 		&& (c.store.get(td.type0).object_flags & of_alias_target) != 0 {
 		if depth >= 12 {
+			ctx.skip_unrel_seq++
 			if ctx.memo_recording || ctx.sw_recording {
 				ctx.memo_depth_capped = true
 			}
@@ -5556,6 +5657,7 @@ fn (c &Checker) type_references_tp_fast(ty mem.TypeId, target_tp mem.TypeId, dep
 @[noinline]
 fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 20 {
+		ctx.skip_unrel_seq++
 		if ctx.memo_recording || ctx.sw_recording {
 			ctx.memo_depth_capped = true
 		}
@@ -7704,7 +7806,32 @@ fn (mut c Checker) effective_sig_min_arg_count(sig_id mem.SignatureId, explicit_
 	return eff_min
 }
 
+fn (mut c Checker) raw_sig_ret_names_no_ctx_tp(mut ctx InferenceContext, raw_sig_ret mem.TypeId) bool {
+	if raw_sig_ret == mem.nil_type_id || ctx.inferences.len == 0 {
+		return true
+	}
+	d := c.store.get(raw_sig_ret)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return true
+	}
+	if d.kind == .type_parameter {
+		return ctx.find_param_index(raw_sig_ret) < 0
+	}
+	if (c.store.known_tp_var_mask_from_data(raw_sig_ret, d) & 4) != 0 {
+		return true
+	}
+	prev_cycle := ctx.tp_seen_cycle
+	ctx.tp_seen_cycle = false
+	has_tp := c.ctx_has_type_param_nonprim(mut ctx, raw_sig_ret, d)
+	saw_cycle := ctx.tp_seen_cycle
+	ctx.tp_seen_cycle = prev_cycle
+	return !has_tp && !saw_cycle
+}
+
 fn (mut c Checker) infer_ret_ctx_with_defaults(mut ret_ctx InferenceContext, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, type_params []mem.TypeId) {
+	if c.raw_sig_ret_names_no_ctx_tp(mut ret_ctx, raw_sig_ret) {
+		return
+	}
 	ret_ctx.skip_identical = false
 	c.infer_types(mut ret_ctx, ctx_ret, raw_sig_ret, false, 0)
 	mut has_inferred := false
@@ -7896,6 +8023,9 @@ fn (mut c Checker) report_sig_diag_2_types(node mem.NodeId, code u32, t1 mem.Typ
 
 @[noinline]
 fn (mut c Checker) compute_sig_ret_ctx_mapper_ptr(mut ctx InferenceContext, type_params []mem.TypeId, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId) (&InferenceContext, bool, bool, MapperId) {
+	if c.raw_sig_ret_names_no_ctx_tp(mut ctx, raw_sig_ret) {
+		return unsafe { &ctx }, false, false, nil_mapper_id
+	}
 	mut ret_ctx, ret_pooled := c.acquire_inference_context_ptr(type_params)
 	c.infer_ret_ctx_with_defaults(mut ret_ctx, ctx_ret, raw_sig_ret, type_params)
 	mut ret_mapper := nil_mapper_id
@@ -8588,7 +8718,7 @@ fn (mut c Checker) resolve_sig_this_infer_slow(call_expr mem.NodeId, raw_sig_thi
 
 @[noinline]
 fn (mut c Checker) resolve_sig_ctx_ret_setup_slow(sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, has_rest bool, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (&InferenceContext, bool, bool, MapperId) {
-	if !c.ctx_has_type_param(mut ctx, raw_sig_ret) {
+	if c.raw_sig_ret_names_no_ctx_tp(mut ctx, raw_sig_ret) {
 		return unsafe { &ctx }, false, false, nil_mapper_id
 	}
 	mut has_ret_sensitive_arg := false
@@ -8612,6 +8742,9 @@ fn (mut c Checker) resolve_sig_ctx_ret_setup_slow(sig_id mem.SignatureId, type_p
 
 @[noinline]
 fn (mut c Checker) resolve_sig_missing_ret_ctx_slow(type_params []mem.TypeId, ctx_ret mem.TypeId, raw_sig_ret mem.TypeId, mut ctx InferenceContext) (&InferenceContext, bool, bool) {
+	if c.raw_sig_ret_names_no_ctx_tp(mut ctx, raw_sig_ret) {
+		return unsafe { &ctx }, false, false
+	}
 	for info in ctx.inferences {
 		if info.candidates.len == 0 && info.contra_candidates.len == 0
 			&& info.fallback_candidates.len == 0 {
@@ -8786,8 +8919,7 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 		c.resolve_sig_this_infer_slow(call_expr, raw_sig_this, mut ctx)
 	}
 	raw_sig_ret := c.get_sig_ret_type(sig_id)
-	ctx_ret := if raw_sig_ret != mem.nil_type_id
-		&& (c.store.known_tp_var_mask(raw_sig_ret) & 4) == 0 {
+	ctx_ret := if !c.raw_sig_ret_names_no_ctx_tp(mut ctx, raw_sig_ret) {
 		c.get_contextual_type_for_node(call_expr)
 	} else {
 		mem.nil_type_id
