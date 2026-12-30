@@ -1,6 +1,6 @@
 # Kestrel Architecture
 
-> Applies to `main @ fa825af` (`2026-12-30`, built on `V 0.5.3 f6e6698+`).
+> Applies to **`v0.7.7-preview.1`** (`main @ 5a03ab4`, `2026-12-30`, built on `V 0.5.3 f6e6698+`).
 
 Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in V. It compiles to a single executable with no Node.js or Go runtime and no delegation to `tsc`.
 
@@ -12,7 +12,7 @@ Kestrel is a native TypeScript 7.x compiler, incremental build system, and langu
 2. **Explicit Unmanaged Memory Ownership:** Performance-critical buffers and tables live in `BumpArena`, `NodeSlabPool`, `FlatMapU32`, `UnmanagedMapU32`, and sharded atomic tables (`SharedMap64`) with deterministic `.free()` / `.reset()` lifecycles. The same codebase builds cleanly under `-gc boehm -d gc_parallel_mark` (development/CI) and `-gc none -d use_jemalloc` (release).
 3. **Frozen Post-Parse Inputs:** Parsed syntax trees (`ast.SourceFileData`) and standard library snapshots (`LibSnapshot`) are frozen immediately after construction. Downstream passes (`binder`, `checker`, `emit`, `lsp`) read shared immutable slabs concurrently without locking, while `emit` allocates synthetic/lowered nodes in a per-emit `EmitContext`.
 4. **Lock-Free Coordination on Shared Hot Paths:** Cross-worker interning and caches (`AtomTable`, `SharedMap64`, `FastSharedPairCache`, `CancelToken`) use raw `[]u64` packed slots (`hash<<32 | id`) with `sync.stdatomic` primitives rather than coarse mutexes.
-5. **Instruction-Cache (L1i) Discipline:** Large multi-branch functions are outlined into focused helpers to keep hot loops compact and avoid V compiler `__v_struct_eq_*` fallback helpers.
+5. **Instruction-Cache (L1i) Discipline:** Large multi-branch cold paths are outlined into focused helpers to keep hot loops compact and avoid V compiler `__v_struct_eq_*` fallback helpers. Under PGO + ThinLTO at `5a03ab4`, `checker__fast_worker_loop` measures **`6,067 B`** (down from `182,726 B` at `fa825af`), `checker__Checker__resolve_sig_inferred_targs` measures **`6,262 B`** (down from `48,780 B`), and `program__populate_job_refs` dropped out of the top-10 `.text` symbols.
 
 ---
 
@@ -74,15 +74,17 @@ flowchart TB
 
 ### Handle Model and Arena Storage (`src/mem`, `src/ast`, `src/checker`)
 - **32-bit Handles (`src/mem/handles.v`):** Compiler records index into contiguous slabs rather than storing raw 64-bit GC pointers. This halves node reference width, improves cache-line density, and lets `AstTree`, `SymbolTablePool`, and `TypeStore` transfer or reclaim memory in bulk.
+- **Compact 32-Byte `TypeData` & Out-of-Line 16-Byte `TypeExtra` (`src/checker/types.v`):** `TypeData` is packed into **32 bytes** with zero V-managed pointers — **2 types per 64-byte cache line with zero cache-line splits** (shrunk from 48 bytes). Infrequent `.conditional` and `.mapped` overflow fields move out-of-line into a separate **16-byte `TypeExtra`** slab indexed when `type_extra_flag` (`extra_u8` bit 3) is set.
 - **Unmanaged Containers (`src/mem/arena.v`, `src/mem/flat_map.v`):** `BumpArena` and `NodeSlabPool` allocate aligned chunks from C memory, while `FlatMapU32` and `UnmanagedMapU32` implement power-of-two open-addressed hash tables with zero V-managed heap scans.
 - **Lock-Free Shared Atom & Pair Caches (`src/mem/atom.v`, `src/mem/shared.v`, `src/checker/type_store.v`):**
   - `AtomTable` interns identifiers across worker threads using sharded lock-free probes.
   - `FastSharedPairCache` (`sync.stdatomic`) stores packed `(key, value)` slots for cross-worker indexed-access, mapped-type, union-pair, and array-mapper lookups.
 
-### Checking Modes & Parallel Execution (`src/checker/pool.v`, `src/checker/fast_check.v`)
+### Checking Modes & Parallel Execution (`src/checker/pool.v`, `src/checker/fast_check.v`, `src/checker/jsx.v`)
 - **`--singleThreaded`:** Single-worker sequential checking for minimal concurrency variance.
 - **Default CLI Mode:** Parallel parsing/binding plus multi-worker symbol merging and checking with exact `tsc`-compatible diagnostic ordering and work accounting.
 - **`--fast`:** Parallel checker worker pool (`src/checker/pool.v`, `src/checker/fast_check.v`) where each worker owns a dedicated `TypeStore` and local caches (`union`, `type_reference`, `conditional` L1 memos) backed by shared lock-free pair caches and an immutable `ProgramEnv` (`src/checker/binder_merge.v`) merged from bound files.
+- **JSX Library-Managed Attributes (`src/checker/jsx.v`):** Resolves and applies `JSX.LibraryManagedAttributes` via `apply_jsx_library_managed_attributes(...)` across JSX attribute checking paths for accurate React/library prop transformation and default-prop inference.
 - **`--noCheck`:** Executes config resolution, module resolution, file loading, parsing, and binding without running semantic type checking.
 
 ### Frozen-AST Emit Boundary (`src/emit/context.v`, `src/emit/resolver.v`)
@@ -96,8 +98,8 @@ flowchart TB
 
 - **`LibSnapshot` (`src/program/lib_snapshot.v`):** Bundles and caches parsed/bound `lib/lib*.d.ts` state so repeated projects and incremental LSP rebuilds instantiate standard library declarations without re-lexing or re-parsing from scratch.
 - **Sharded Filesystem & `package.json` Sharing (`src/program/vfs_cache.v`, `src/module/package_json.v`):** Combines `ShardedDirCache` directory snapshots with canonical `package.json` sharing across pnpm symlink aliases to avoid redundant syscalls and JSON parsing on monorepos.
-- **Incremental LSP Snapshots (`src/lsp/snapshot.v`):** Edits update only modified `OverlayFS` buffers, invalidate affected dependents, construct a fresh immutable snapshot, and reclaim superseded type/AST state (**`0.59 ms/edit` median latency** across 60 live `vscode` edits with **`+19.02 MiB`** total RSS growth, `0.3171 MiB/edit`, `0` failures).
-- **`jemalloc` Tuning (`src/mem/jemalloc_conf.v`, `src/cli/je_conf.h`, `src/program/jemalloc_purge.v`):** Production `-gc none` binaries link `jemalloc` with explicit `malloc_conf` and `je_malloc_conf` (`narenas:4,dirty_decay_ms:10,muzzy_decay_ms:0,thp:always,metadata_thp:always,lg_tcache_max:15`) plus worker compact-arena pinning (`0..3`) and controlled arena purging in long-lived server processes.
+- **Incremental LSP Snapshots (`src/lsp/snapshot.v`):** Edits update only modified `OverlayFS` buffers, invalidate affected dependents, construct a fresh immutable snapshot, and reclaim superseded type/AST state (on prior baseline `fa825af`, `0.59 ms/edit` median latency across 60 live `vscode` edits with `+19.02 MiB` total RSS growth, `0.3171 MiB/edit`, `0` failures; not re-run at `5a03ab4`).
+- **`jemalloc` Tuning (`src/mem/jemalloc_conf.v`, `src/cli/je_conf.h`, `src/program/jemalloc_purge.v`):** Production `-gc none` binaries link `jemalloc` with explicit `malloc_conf` and `je_malloc_conf` (`narenas:8,dirty_decay_ms:250,muzzy_decay_ms:0,thp:always,metadata_thp:always,lg_tcache_max:15`) plus compact-arena pinning (`0..7` when `narenas > 8`) to cut per-arena slab fragmentation without mid-check `MADV_DONTNEED` / `#PF` refault churn, and controlled arena purging in long-lived server processes.
 
 ---
 
