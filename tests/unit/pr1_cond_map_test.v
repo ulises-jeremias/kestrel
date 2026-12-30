@@ -187,20 +187,21 @@ fn test_pr1_shadow_table_vector_collision_safety_and_toggles() {
 	args_b := [st.number_type, st.string_type]
 	// Force exact same hash64 to verify full-vector comparison rejects false collision hits!
 	forced_hash := u64(0x1234_5678_9abc_def0)
-	id_a := st.store_cond_shadow(forced_hash, tp_t, 0, unsafe { &args_a[0] }, args_a.len,
+	id_a := st.store_cond_shadow(forced_hash, tp_t, 0, 0, unsafe { &args_a[0] }, args_a.len,
 		st.boolean_type, 3)
 	assert id_a != 0
-	assert st.lookup_cond_shadow(forced_hash, tp_t, 0, unsafe { &args_a[0] }, args_a.len) == id_a
-	assert st.lookup_cond_shadow(forced_hash, tp_t, 0, unsafe { &args_b[0] }, args_b.len) == 0
-	assert st.lookup_cond_shadow(forced_hash, tp_t, 1, unsafe { &args_a[0] }, args_a.len) == 0
-	assert st.lookup_cond_shadow(forced_hash, tp_u, 0, unsafe { &args_a[0] }, args_a.len) == 0
+	assert st.lookup_cond_shadow(forced_hash, tp_t, 0, 0, unsafe { &args_a[0] }, args_a.len) == id_a
+	assert st.lookup_cond_shadow(forced_hash, tp_t, 7, 0, unsafe { &args_a[0] }, args_a.len) == 0
+	assert st.lookup_cond_shadow(forced_hash, tp_t, 0, 0, unsafe { &args_b[0] }, args_b.len) == 0
+	assert st.lookup_cond_shadow(forced_hash, tp_t, 0, 1, unsafe { &args_a[0] }, args_a.len) == 0
+	assert st.lookup_cond_shadow(forced_hash, tp_u, 0, 0, unsafe { &args_a[0] }, args_a.len) == 0
 
-	id_b := st.store_cond_shadow(forced_hash, tp_t, 0, unsafe { &args_b[0] }, args_b.len,
+	id_b := st.store_cond_shadow(forced_hash, tp_t, 0, 0, unsafe { &args_b[0] }, args_b.len,
 		st.void_type, 2)
 	assert id_b != 0 && id_b != id_a
-	assert st.get_cond_shadow(st.lookup_cond_shadow(forced_hash, tp_t, 0, unsafe { &args_a[0] },
+	assert st.get_cond_shadow(st.lookup_cond_shadow(forced_hash, tp_t, 0, 0, unsafe { &args_a[0] },
 		args_a.len)).result == st.boolean_type
-	assert st.get_cond_shadow(st.lookup_cond_shadow(forced_hash, tp_t, 0, unsafe { &args_b[0] },
+	assert st.get_cond_shadow(st.lookup_cond_shadow(forced_hash, tp_t, 0, 0, unsafe { &args_b[0] },
 		args_b.len)).result == st.void_type
 
 	// Verify FastSharedPairCache.get_and_hash + insert_or_get + shared_union2_cache/shared_intersect2_cache
