@@ -2696,6 +2696,7 @@ pub mut:
 	resolved_sym_cache            mem.FlatMapU64[u32]
 	shared_resolved_sym_cache     &FastSharedPairCache = unsafe { nil }
 	shared_dts_node_types         &FastSharedPairCache = unsafe { nil }
+	shared_anon_obj_cache         &FastSharedPairCache = unsafe { nil }
 	union_prop_store              &UnionPropStore      = unsafe { nil }
 	fn_types_by_sig               FlatSlab[u64]
 	sig_members_by_sig            FlatSlab[u64]
@@ -3130,8 +3131,10 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		16384
 	} else if is_med_lo || is_med {
 		131072
-	} else {
+	} else if size_hint <= 850_000 {
 		262144
+	} else {
+		524288
 	}
 	n_inst := if is_small || is_med || is_med_lo {
 		if is_med_lo {
@@ -3144,10 +3147,16 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		65536
 	}
-	n_sig_inst := if is_small || is_med {
+	n_sig_inst := if is_small {
 		8192
+	} else if is_med_lo {
+		32768
+	} else if is_med {
+		65536
+	} else if size_hint <= 850_000 {
+		262144
 	} else {
-		16384
+		524288
 	}
 	n_fpu := if is_small {
 		8192
@@ -3188,14 +3197,16 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else if size_hint <= 850_000 {
 		262144
 	} else if size_hint <= 1_200_000 {
-		524288
+		1048576
 	} else {
 		262144
 	}
-	n_rsym := if is_small {
+	n_rsym := if is_small || is_med_lo {
 		131072
-	} else {
+	} else if size_hint <= 1_200_000 {
 		262144
+	} else {
+		524288
 	}
 	n_dts := if size_hint == 0 || size_hint > 32768 {
 		if is_small || is_med_lo {
@@ -3207,6 +3218,15 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		}
 	} else {
 		0
+	}
+	n_anon := if is_small || is_med_lo {
+		16384
+	} else if is_med {
+		65536
+	} else if size_hint <= 850_000 {
+		131072
+	} else {
+		262144
 	}
 	n_ix := if is_small {
 		1024
@@ -3236,10 +3256,12 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		256
 	} else if is_med {
 		512
-	} else {
+	} else if size_hint <= 850_000 {
 		1024
+	} else {
+		8192
 	}
-	n_sig_mat := if is_small || is_med_lo || is_med { 4096 } else { 16384 }
+	n_sig_mat := if is_small || is_med_lo || is_med { 4096 } else { 32768 }
 	// shared_union2_cache / shared_intersect2_cache have zero production callers; keep minimal capacity for unit tests.
 	n_u2 := 256
 	n_i2 := n_u2
@@ -3263,8 +3285,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	})
 	total_cache_bytes := (u64(n_tr1) + u64(n_tr2) + u64(n_fmc) + u64(n_inst) +
 		u64(n_sig_inst) + u64(n_fpu) + u64(n_u2) + u64(n_fpi) + u64(n_i2) + u64(n_fsmp) +
-		u64(n_fmrg) + u64(n_farr) + u64(n_rsym) + u64(n_dts) + u64(n_ix) + u64(n_evmap) +
-		u64(n_this) + u64(n_sig_mat) + u64(n_smeta)) * 16
+		u64(n_fmrg) + u64(n_farr) + u64(n_rsym) + u64(n_dts) + u64(n_anon) + u64(n_ix) +
+		u64(n_evmap) + u64(n_this) + u64(n_sig_mat) + u64(n_smeta)) * 16
 	mut cache_base := voidptr(nil)
 	$if (linux || macos) && !freestanding && !syscalls {
 		if total_cache_bytes > 0 {
@@ -3348,6 +3370,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		st.shared_dts_node_types = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 			mut &cache_off, u64(n_dts) * 16), n_dts, false)
 	}
+	st.shared_anon_obj_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
+		mut &cache_off, u64(n_anon) * 16), n_anon, true)
 	st.shared_shadow_meta_map = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_smeta) * 16), n_smeta, true)
 	st.shared_cond_shadow_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
@@ -5645,6 +5669,53 @@ pub fn (mut st TypeStore) publish_small_props_member(id mem.TypeId, props_ptr &P
 		return st.members.get_unchecked(mid0)
 	}
 	return unsafe { st.publish_small_props_member_fresh(id, props_ptr, props_len) }
+}
+
+struct StoreAnonObjCtx {
+mut:
+	st        &TypeStore = unsafe { nil }
+	mid       u32
+	eff_flags ObjectFlags
+	created   bool
+}
+
+fn create_anon_obj_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreAnonObjCtx(raw) }
+	ctx.created = true
+	tid := ctx.st.alloc_raw_type(TypeData{
+		flags:        tf_object
+		object_flags: ctx.eff_flags
+		kind:         .object
+	})
+	_ = ctx.st.set_members_id_if_empty(tid, ctx.mid)
+	return u32(tid)
+}
+
+@[direct_array_access; unsafe]
+pub fn (mut st TypeStore) get_or_create_anon_obj_raw(eff_flags ObjectFlags, props_ptr &PropertyInfo, props_len int, calls_ptr &mem.SignatureId, calls_len int, ctors_ptr &mem.SignatureId, ctors_len int, idx_ptr &IndexInfo, idx_len int) (mem.TypeId, bool) {
+	mid := unsafe {
+		st.find_or_alloc_members_raw(props_ptr, u32(props_len), calls_ptr, u32(calls_len),
+			ctors_ptr, u32(ctors_len), idx_ptr, u32(idx_len))
+	}
+	if st.shared && !isnil(st.shared_anon_obj_cache) && mid != 0 && props_len <= 16 {
+		key := (u64(mid) << 32) | u64(eff_flags)
+		fh := fast_pair_hash(key)
+		mut ctx := StoreAnonObjCtx{
+			st:        st
+			mid:       mid
+			eff_flags: eff_flags
+		}
+		tid := mem.TypeId(st.shared_anon_obj_cache.reserve_or_get_hashed(key, fh, voidptr(&ctx),
+			create_anon_obj_cb))
+		return tid, ctx.created
+	}
+	tid := st.alloc_raw_type(TypeData{
+		flags:        tf_object
+		object_flags: eff_flags
+		kind:         .object
+	})
+	_ = st.set_members_id_if_empty(tid, mid)
+	return tid, true
 }
 
 pub fn (mut st TypeStore) publish_members_raw(id mem.TypeId, props_ptr &PropertyInfo, props_len int, calls_ptr &mem.SignatureId, calls_len int, ctors_ptr &mem.SignatureId, ctors_len int, idx_ptr &IndexInfo, idx_len int) &ResolvedMembers {
@@ -8693,6 +8764,9 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_resolved_sym_cache) {
 			st.shared_resolved_sym_cache.reclaim_retired()
 		}
+		if !isnil(st.shared_anon_obj_cache) {
+			st.shared_anon_obj_cache.reclaim_retired()
+		}
 	}
 }
 
@@ -8978,6 +9052,11 @@ pub fn (mut st TypeStore) free() {
 				st.shared_dts_node_types.free()
 				free(st.shared_dts_node_types)
 				st.shared_dts_node_types = nil
+			}
+			if !isnil(st.shared_anon_obj_cache) {
+				st.shared_anon_obj_cache.free()
+				free(st.shared_anon_obj_cache)
+				st.shared_anon_obj_cache = nil
 			}
 		}
 		if !isnil(st.shared_caches_base) {

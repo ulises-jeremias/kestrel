@@ -14937,45 +14937,61 @@ fn (mut c Checker) instantiate_object_props_only_worker(ty mem.TypeId, rm &Resol
 			return existing
 		}
 	}
-	inst_obj := c.store.alloc_raw_type(TypeData{
-		flags:        tf_object
-		object_flags: eff_flags
-		kind:         .object
-	})
-	if hit_resolving {
-		c.push_active_inst_update(ikey, inst_obj)
-		for pi in 0 .. rm.props_len {
-			p := if !isnil(vp_ptr) {
-				unsafe { vp_ptr[int(pi)] }
-			} else {
-				c.store.prop_at(rm.props_start + pi)
-			}
-			pt := c.instantiate_elem_with_mask(p.prop_type, mapper, sources_mask)
-			p_wt := c.store.prop_write_type(p)
-			wt := if p_wt == p.prop_type {
-				pt
-			} else {
-				c.instantiate_elem_with_mask(p_wt, mapper, sources_mask)
-			}
-			s_props[int(pi)] = c.store.with_prop_types(p, pt, wt)
+	mut inst_obj := mem.nil_type_id
+	mut created_anon := true
+	if !hit_resolving && c.store.shared {
+		p_ptr := if p_len == 0 {
+			unsafe { &PropertyInfo(nil) }
+		} else {
+			unsafe { &s_props[0] }
 		}
-	}
-	unsafe {
-		p_ptr := if p_len == 0 { &PropertyInfo(nil) } else { &s_props[0] }
-		c.store.publish_members_raw(inst_obj, p_ptr, p_len, &mem.SignatureId(nil), 0,
-			&mem.SignatureId(nil), 0, &IndexInfo(nil), 0)
+		inst_obj, created_anon = unsafe {
+			c.store.get_or_create_anon_obj_raw(eff_flags, p_ptr, p_len, &mem.SignatureId(nil),
+				0, &mem.SignatureId(nil), 0, &IndexInfo(nil), 0)
+		}
+	} else {
+		inst_obj = c.store.alloc_raw_type(TypeData{
+			flags:        tf_object
+			object_flags: eff_flags
+			kind:         .object
+		})
+		if hit_resolving {
+			c.push_active_inst_update(ikey, inst_obj)
+			for pi in 0 .. rm.props_len {
+				p := if !isnil(vp_ptr) {
+					unsafe { vp_ptr[int(pi)] }
+				} else {
+					c.store.prop_at(rm.props_start + pi)
+				}
+				pt := c.instantiate_elem_with_mask(p.prop_type, mapper, sources_mask)
+				p_wt := c.store.prop_write_type(p)
+				wt := if p_wt == p.prop_type {
+					pt
+				} else {
+					c.instantiate_elem_with_mask(p_wt, mapper, sources_mask)
+				}
+				s_props[int(pi)] = c.store.with_prop_types(p, pt, wt)
+			}
+		}
+		unsafe {
+			p_ptr := if p_len == 0 { &PropertyInfo(nil) } else { &s_props[0] }
+			c.store.publish_members_raw(inst_obj, p_ptr, p_len, &mem.SignatureId(nil), 0,
+				&mem.SignatureId(nil), 0, &IndexInfo(nil), 0)
+		}
 	}
 	if !hit_resolving {
-		mut all_conc := true
-		for si in 0 .. p_len {
-			sp := s_props[si]
-			if sp.has_write() || (c.store.known_tp_var_mask(sp.prop_type) & 5) != 5 {
-				all_conc = false
-				break
+		if created_anon {
+			mut all_conc := true
+			for si in 0 .. p_len {
+				sp := s_props[si]
+				if sp.has_write() || (c.store.known_tp_var_mask(sp.prop_type) & 5) != 5 {
+					all_conc = false
+					break
+				}
 			}
-		}
-		if all_conc {
-			c.store.set_tp_var_bits(inst_obj, 5)
+			if all_conc {
+				c.store.set_tp_var_bits(inst_obj, 5)
+			}
 		}
 		if !isnil(ring) {
 			insert_anon_obj_ring(ring, anon_h, inst_obj, eff_flags)
@@ -15145,95 +15161,135 @@ fn (mut c Checker) instantiate_object_members_worker(ty mem.TypeId, rm &Resolved
 			}
 		}
 	}
-	inst_obj := c.store.alloc_raw_type(TypeData{
-		flags:        tf_object
-		object_flags: eff_flags
-		kind:         .object
-	})
-	if hit_resolving {
-		c.push_active_inst_update(ikey, inst_obj)
-		h_props.clear()
-		for pi in 0 .. rm.props_len {
-			p := c.store.prop_at(rm.props_start + pi)
-			pt := c.instantiate_type(p.prop_type, mapper)
-			p_wt := c.store.prop_write_type(p)
-			wt := if p_wt == p.prop_type { pt } else { c.instantiate_type(p_wt, mapper) }
-			pi_out := c.store.with_prop_types(p, pt, wt)
-			if p_len <= 16 {
-				s_props[int(pi)] = pi_out
+	mut inst_obj := mem.nil_type_id
+	mut created_anon := true
+	if !hit_resolving && c.store.shared {
+		unsafe {
+			p_ptr := if p_len == 0 {
+				&PropertyInfo(nil)
+			} else if p_len <= 16 {
+				&s_props[0]
 			} else {
-				h_props << pi_out
+				&h_props[0]
+			}
+			c_ptr := if c_len == 0 {
+				&mem.SignatureId(nil)
+			} else if c_len <= 8 {
+				&s_calls[0]
+			} else {
+				&h_calls[0]
+			}
+			ct_ptr := if ct_len == 0 {
+				&mem.SignatureId(nil)
+			} else if ct_len <= 4 {
+				&s_ctors[0]
+			} else {
+				&h_ctors[0]
+			}
+			ix_ptr := if ix_len == 0 {
+				&IndexInfo(nil)
+			} else if ix_len <= 4 {
+				&s_ixs[0]
+			} else {
+				&h_ixs[0]
+			}
+			inst_obj, created_anon = c.store.get_or_create_anon_obj_raw(eff_flags, p_ptr,
+				p_len, c_ptr, c_len, ct_ptr, ct_len, ix_ptr, ix_len)
+		}
+	} else {
+		inst_obj = c.store.alloc_raw_type(TypeData{
+			flags:        tf_object
+			object_flags: eff_flags
+			kind:         .object
+		})
+		if hit_resolving {
+			c.push_active_inst_update(ikey, inst_obj)
+			h_props.clear()
+			for pi in 0 .. rm.props_len {
+				p := c.store.prop_at(rm.props_start + pi)
+				pt := c.instantiate_type(p.prop_type, mapper)
+				p_wt := c.store.prop_write_type(p)
+				wt := if p_wt == p.prop_type { pt } else { c.instantiate_type(p_wt, mapper) }
+				pi_out := c.store.with_prop_types(p, pt, wt)
+				if p_len <= 16 {
+					s_props[int(pi)] = pi_out
+				} else {
+					h_props << pi_out
+				}
+			}
+			h_calls.clear()
+			for ci in 0 .. rm.call_sigs_len {
+				isig := c.instantiate_signature(c.store.sig_list_at(rm.call_sigs_start + ci),
+					mapper)
+				if c_len <= 8 {
+					s_calls[int(ci)] = isig
+				} else {
+					h_calls << isig
+				}
+			}
+			h_ctors.clear()
+			for ci in 0 .. rm.ctor_sigs_len {
+				isig := c.instantiate_signature(c.store.sig_list_at(rm.ctor_sigs_start + ci),
+					mapper)
+				if ct_len <= 4 {
+					s_ctors[int(ci)] = isig
+				} else {
+					h_ctors << isig
+				}
+			}
+			h_ixs.clear()
+			for ii in 0 .. rm.indices_len {
+				ix := c.store.index_at(rm.indices_start + ii)
+				ix_out := IndexInfo{
+					key_type:    c.instantiate_type(ix.key_type, mapper)
+					value_type:  c.instantiate_type(ix.value_type, mapper)
+					is_readonly: ix.is_readonly
+					decl_file:   ix.decl_file
+					decl_node:   ix.decl_node
+				}
+				if ix_len <= 4 {
+					s_ixs[int(ii)] = ix_out
+				} else {
+					h_ixs << ix_out
+				}
 			}
 		}
-		h_calls.clear()
-		for ci in 0 .. rm.call_sigs_len {
-			isig := c.instantiate_signature(c.store.sig_list_at(rm.call_sigs_start + ci),
-				mapper)
-			if c_len <= 8 {
-				s_calls[int(ci)] = isig
+		unsafe {
+			p_ptr := if p_len == 0 {
+				&PropertyInfo(nil)
+			} else if p_len <= 16 {
+				&s_props[0]
 			} else {
-				h_calls << isig
+				&h_props[0]
 			}
-		}
-		h_ctors.clear()
-		for ci in 0 .. rm.ctor_sigs_len {
-			isig := c.instantiate_signature(c.store.sig_list_at(rm.ctor_sigs_start + ci),
-				mapper)
-			if ct_len <= 4 {
-				s_ctors[int(ci)] = isig
+			c_ptr := if c_len == 0 {
+				&mem.SignatureId(nil)
+			} else if c_len <= 8 {
+				&s_calls[0]
 			} else {
-				h_ctors << isig
+				&h_calls[0]
 			}
-		}
-		h_ixs.clear()
-		for ii in 0 .. rm.indices_len {
-			ix := c.store.index_at(rm.indices_start + ii)
-			ix_out := IndexInfo{
-				key_type:    c.instantiate_type(ix.key_type, mapper)
-				value_type:  c.instantiate_type(ix.value_type, mapper)
-				is_readonly: ix.is_readonly
-				decl_file:   ix.decl_file
-				decl_node:   ix.decl_node
-			}
-			if ix_len <= 4 {
-				s_ixs[int(ii)] = ix_out
+			ct_ptr := if ct_len == 0 {
+				&mem.SignatureId(nil)
+			} else if ct_len <= 4 {
+				&s_ctors[0]
 			} else {
-				h_ixs << ix_out
+				&h_ctors[0]
 			}
+			ix_ptr := if ix_len == 0 {
+				&IndexInfo(nil)
+			} else if ix_len <= 4 {
+				&s_ixs[0]
+			} else {
+				&h_ixs[0]
+			}
+			c.store.publish_members_raw(inst_obj, p_ptr, p_len, c_ptr, c_len, ct_ptr, ct_len,
+				ix_ptr, ix_len)
 		}
 	}
 	unsafe {
-		p_ptr := if p_len == 0 {
-			&PropertyInfo(nil)
-		} else if p_len <= 16 {
-			&s_props[0]
-		} else {
-			&h_props[0]
-		}
-		c_ptr := if c_len == 0 {
-			&mem.SignatureId(nil)
-		} else if c_len <= 8 {
-			&s_calls[0]
-		} else {
-			&h_calls[0]
-		}
-		ct_ptr := if ct_len == 0 {
-			&mem.SignatureId(nil)
-		} else if ct_len <= 4 {
-			&s_ctors[0]
-		} else {
-			&h_ctors[0]
-		}
-		ix_ptr := if ix_len == 0 {
-			&IndexInfo(nil)
-		} else if ix_len <= 4 {
-			&s_ixs[0]
-		} else {
-			&h_ixs[0]
-		}
-		c.store.publish_members_raw(inst_obj, p_ptr, p_len, c_ptr, c_len, ct_ptr, ct_len,
-			ix_ptr, ix_len)
-		if !hit_resolving && p_len <= 64 && c_len <= 16 && ct_len <= 8 && ix_len <= 8 {
+		if !hit_resolving && created_anon && p_len <= 64 && c_len <= 16 && ct_len <= 8
+			&& ix_len <= 8 {
 			mut all_conc := true
 			for si in 0 .. p_len {
 				sp := if p_len <= 16 { s_props[si] } else { h_props[si] }
@@ -20141,9 +20197,10 @@ fn (mut c Checker) create_anonymous_object_type(props []PropertyInfo, calls []me
 		return c.store.get_or_create_function_type(calls[0], obj_flags)
 	}
 	eff_flags := obj_flags | of_members_resolved
-	can_dedup := (obj_flags & ~(of_anonymous | of_from_type_node | of_instantiated | of_members_resolved | of_is_readonly | of_object_literal | of_fresh_literal | of_jsx_attributes)) == 0
-		&& props.len <= 16 && calls.len <= 4 && ctors.len <= 2 && indices.len <= 4
-	ring := if can_dedup { unsafe { c.worker_ring() } } else { unsafe { &UnionCallRing(nil) } }
+	can_dedup_flags := (obj_flags & ~(of_anonymous | of_from_type_node | of_instantiated | of_members_resolved | of_is_readonly | of_object_literal | of_fresh_literal | of_jsx_attributes)) == 0
+	can_ring := can_dedup_flags && props.len <= 16 && calls.len <= 4 && ctors.len <= 2
+		&& indices.len <= 4
+	ring := if can_ring { unsafe { c.worker_ring() } } else { unsafe { &UnionCallRing(nil) } }
 	mut h := u64(0)
 	if !isnil(ring) {
 		h = hash_anon_obj_parts(props, calls, ctors, indices, eff_flags)
@@ -20164,13 +20221,38 @@ fn (mut c Checker) create_anonymous_object_type(props []PropertyInfo, calls []me
 			}
 		}
 	}
-	tid := c.store.alloc_raw_type(TypeData{
-		flags:        tf_object
-		object_flags: eff_flags
-		kind:         .object
-	})
-	c.store.publish_members(tid, props, calls, ctors, indices)
-	if props.len <= 64 && calls.len <= 16 && ctors.len <= 8 && indices.len <= 8 {
+	mut tid := mem.nil_type_id
+	mut created_anon := true
+	if can_dedup_flags && c.store.shared {
+		p_ptr := if props.len > 0 { unsafe { &props[0] } } else { unsafe { &PropertyInfo(nil) } }
+		c_ptr := if calls.len > 0 {
+			unsafe { &calls[0] }
+		} else {
+			unsafe { &mem.SignatureId(nil) }
+		}
+		ct_ptr := if ctors.len > 0 {
+			unsafe { &ctors[0] }
+		} else {
+			unsafe { &mem.SignatureId(nil) }
+		}
+		ix_ptr := if indices.len > 0 {
+			unsafe { &indices[0] }
+		} else {
+			unsafe { &IndexInfo(nil) }
+		}
+		tid, created_anon = unsafe {
+			c.store.get_or_create_anon_obj_raw(eff_flags, p_ptr, props.len, c_ptr, calls.len,
+				ct_ptr, ctors.len, ix_ptr, indices.len)
+		}
+	} else {
+		tid = c.store.alloc_raw_type(TypeData{
+			flags:        tf_object
+			object_flags: eff_flags
+			kind:         .object
+		})
+		c.store.publish_members(tid, props, calls, ctors, indices)
+	}
+	if created_anon && props.len <= 64 && calls.len <= 16 && ctors.len <= 8 && indices.len <= 8 {
 		mut all_conc := true
 		for p in props {
 			if p.has_write() || (c.store.known_tp_var_mask(p.prop_type) & 5) != 5 {

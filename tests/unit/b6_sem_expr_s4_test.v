@@ -44,7 +44,14 @@ fn s4_check_with_atoms(name string, src string, opts tsmod.CompilerOptions, atom
 
 fn s4_check_src(name string, src string, opts tsmod.CompilerOptions) checker.CheckResult {
 	atoms := mem.new_atom_table()
-	res := s4_check_with_atoms(name, src, opts, atoms)
+	mut res := s4_check_with_atoms(name, src, opts, atoms)
+	// Clone diagnostic message_args before freeing atoms because callers like
+	// TS2445/TS18013 pass borrowed atom_text() slices into error_at_node.
+	for di in 0 .. res.diagnostics.len {
+		for ai in 0 .. res.diagnostics[di].message_args.len {
+			res.diagnostics[di].message_args[ai] = res.diagnostics[di].message_args[ai].clone()
+		}
+	}
 	atoms.free()
 	return res
 }
