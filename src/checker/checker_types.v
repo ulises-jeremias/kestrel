@@ -7780,32 +7780,7 @@ pub fn (mut c Checker) get_optional_type(ty mem.TypeId, include_undefined bool) 
 	return res
 }
 
-pub fn (mut c Checker) get_index_type(ty mem.TypeId, index_flags IndexFlags) mem.TypeId {
-	f := c.store.flags(ty)
-	if (f & tf_any) != 0 {
-		if c.any_index_type == mem.nil_type_id {
-			mut abuf := [3]mem.TypeId{}
-			abuf[0] = c.store.string_type
-			abuf[1] = c.store.number_type
-			abuf[2] = c.store.es_symbol_type
-			c.any_index_type = c.get_union_type(ptr_view(unsafe { &abuf[0] }, 3))
-		}
-		return c.any_index_type
-	}
-	if (f & tf_unknown) != 0 || (f & tf_never) != 0 {
-		return c.store.never_type
-	}
-	if (f & tf_type_variable) != 0 {
-		return c.get_index_type_cached(ty, index_flags)
-	}
-	if c.store.kind(ty) == .type_reference
-		&& (c.store.get(c.store.get(ty).type0).object_flags & of_alias_target) != 0
-		&& c.type_has_actual_type_parameter(ty) {
-		return c.get_index_type_cached(ty, index_flags)
-	}
-	if c.store.kind(ty) == .mapped && c.type_contains_type_parameter(ty) {
-		return c.get_index_type_cached(ty, index_flags)
-	}
+fn (mut c Checker) get_index_type_unmemoized(ty mem.TypeId, f TypeFlags, index_flags IndexFlags) mem.TypeId {
 	if (f & tf_union) != 0 {
 		// keyof (A | B) = (keyof A) & (keyof B)
 		members := c.get_union_members(ty)
@@ -7946,6 +7921,75 @@ pub fn (mut c Checker) get_index_type(ty mem.TypeId, index_flags IndexFlags) mem
 		keys.free()
 	}
 	return res_ko
+}
+
+pub fn (mut c Checker) get_index_type(ty mem.TypeId, index_flags IndexFlags) mem.TypeId {
+	f := c.store.flags(ty)
+	if (f & tf_any) != 0 {
+		if c.any_index_type == mem.nil_type_id {
+			mut abuf := [3]mem.TypeId{}
+			abuf[0] = c.store.string_type
+			abuf[1] = c.store.number_type
+			abuf[2] = c.store.es_symbol_type
+			c.any_index_type = c.get_union_type(ptr_view(unsafe { &abuf[0] }, 3))
+		}
+		return c.any_index_type
+	}
+	if (f & tf_unknown) != 0 || (f & tf_never) != 0 {
+		return c.store.never_type
+	}
+	if (f & tf_type_variable) != 0 {
+		return c.get_index_type_cached(ty, index_flags)
+	}
+	d := c.store.get(ty)
+	if d.kind == .type_reference
+		&& (c.store.get(d.type0).object_flags & of_alias_target) != 0
+		&& c.type_has_actual_type_parameter(ty) {
+		return c.get_index_type_cached(ty, index_flags)
+	}
+	if d.kind == .mapped && c.type_contains_type_parameter(ty) {
+		return c.get_index_type_cached(ty, index_flags)
+	}
+	should_memo := (f & (tf_union | tf_intersection)) != 0
+		|| (d.kind == .mapped && d.type3 != mem.nil_type_id)
+	if should_memo && !c.in_variance_probe && !c.suppress_errors
+		&& c.resolving_members.count() == 0 && c.resolving_declared_symbols.count() == 0
+		&& c.resolving_mapped_types.count() == 0 && c.resolving_symbols.count() == 0
+		&& c.instantiation_depth < max_instantiation_depth - 4
+		&& c.current_inst_count < max_instantiation_count / 2 {
+		// Bit 31 separates evaluated keyof memo entries from deferred index-type entries.
+		mkey := (u64(ty) << 32) | u64(index_flags) | (u64(1) << 31)
+		if cached := c.index_type_l1.get(mkey) {
+			return cached
+		}
+		gate := c.begin_rel_cycle_gate()
+		diags0 := c.diagnostics.len
+		fdiags0 := c.file_diagnostics.len
+		sup_hit0 := c.suppressed_diag_hit
+		c.suppressed_diag_hit = false
+		inst_before := c.local_inst_count
+		depth0 := c.instantiation_depth
+		wc0 := unsafe { c.store.get_worker_cycle_cache(c.worker_id) }
+		nrel0 := if !isnil(wc0) { wc0.non_rel_seq } else { u64(0) }
+		res := c.get_index_type_unmemoized(ty, f, index_flags)
+		raw_delta := c.local_inst_count - inst_before
+		wc_after := unsafe { c.store.get_worker_cycle_cache(c.worker_id) }
+		nrel_ok := (isnil(wc_after) && nrel0 == 0)
+			|| (!isnil(wc_after) && wc_after.non_rel_seq == nrel0)
+		ok_to_memo := res != mem.nil_type_id && res != c.store.error_type
+			&& res != c.store.resolving_type && gate.is_cycle_ok(c) && nrel_ok
+			&& c.diagnostics.len == diags0 && c.file_diagnostics.len == fdiags0
+			&& !c.suppressed_diag_hit && c.instantiation_depth == depth0
+			&& c.resolving_members.count() == 0 && c.resolving_declared_symbols.count() == 0
+			&& c.resolving_mapped_types.count() == 0 && c.resolving_symbols.count() == 0
+			&& raw_delta <= u64(max_instantiation_count / 2)
+		c.suppressed_diag_hit = sup_hit0 || c.suppressed_diag_hit
+		if ok_to_memo {
+			c.index_type_l1.set(mkey, res)
+		}
+		return res
+	}
+	return c.get_index_type_unmemoized(ty, f, index_flags)
 }
 
 fn (mut c Checker) get_index_type_or_resolved(ty mem.TypeId) mem.TypeId {
@@ -11921,7 +11965,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 	cycle_ok := gate.is_cycle_ok(c)
 	if res != c.store.error_type && res != c.store.resolving_type && cycle_ok {
 		inst_delta := c.local_inst_count - inst_before
-		if res != ty && inst_delta >= 256 && c.store.shared && !c.store.disable_selective_shared_inst {
+		if res != ty && inst_delta >= 64 && c.store.shared && !c.store.disable_selective_shared_inst {
 			return c.cache_instantiation_result(ikey, res, true)
 		}
 		return c.cache_instantiation_local(ikey, res)
@@ -13722,7 +13766,7 @@ fn (mut c Checker) instantiate_conditional_shadow_hot(ty mem.TypeId, d &TypeData
 		fact = 1
 	}
 	if c.store.shared && !c.store.disable_cond_work && !isnil(c.store.cond_work)
-		&& c.instantiation_depth <= 2 {
+		&& c.instantiation_depth <= 8 {
 		owns_work = c.store.cond_work.begin(fact, c.worker_id, c.cancel)
 		eid_after := c.store.lookup_cond_shadow(sh, ty, d.alias_sym, 0, unsafe { &proj_args[0] },
 			k)
@@ -13758,7 +13802,7 @@ fn (mut c Checker) instantiate_conditional_shadow_hot(ty mem.TypeId, d &TypeData
 		&& c.diagnostics.len == diags0 && c.file_diagnostics.len == fdiags0
 		&& !c.suppressed_diag_hit
 	c.suppressed_diag_hit = sup_hit0 || c.suppressed_diag_hit
-	if ok_to_cache && raw_delta >= 32 {
+	if ok_to_cache && raw_delta >= 8 {
 		eid_new := c.store.store_cond_shadow(sh, ty, d.alias_sym, 0, unsafe { &proj_args[0] },
 			k, res, inst_cost)
 		if eid_new != 0 {
@@ -13852,7 +13896,7 @@ fn (mut c Checker) instantiate_conditional_lazy_mapper(ty mem.TypeId, d &TypeDat
 		fact = 1
 	}
 	if c.store.shared && !c.store.disable_cond_work && !isnil(c.store.cond_work)
-		&& c.instantiation_depth <= 2 {
+		&& c.instantiation_depth <= 8 {
 		owns_work = c.store.cond_work.begin(fact, c.worker_id, c.cancel)
 		eid_after := c.store.lookup_cond_shadow(sh, root_ty, d.alias_sym, 0, unsafe { &proj_args[0] },
 			k)
@@ -13890,7 +13934,7 @@ fn (mut c Checker) instantiate_conditional_lazy_mapper(ty mem.TypeId, d &TypeDat
 		&& c.diagnostics.len == diags0 && c.file_diagnostics.len == fdiags0
 		&& !c.suppressed_diag_hit
 	c.suppressed_diag_hit = sup_hit0 || c.suppressed_diag_hit
-	if ok_to_cache && raw_delta >= 32 {
+	if ok_to_cache && raw_delta >= 8 {
 		eid_new := c.store.store_cond_shadow(sh, root_ty, d.alias_sym, 0, unsafe { &proj_args[0] },
 			k, res, inst_cost)
 		if eid_new != 0 {
@@ -13964,7 +14008,7 @@ fn (mut c Checker) try_promote_cond_shadow(ty mem.TypeId, d &TypeData, mapper Ma
 fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeData, mapper MapperId) mem.TypeId {
 	if !c.store.disable_cond_shadow {
 		if d.scalar0 != 0 && d.scalar1 != 0 && (c.store.has_shadow_root_bit(mem.TypeId(d.scalar0))
-			|| c.instantiation_depth <= 2) && c.can_use_shadow_cache(mapper)
+			|| c.instantiation_depth <= 16) && c.can_use_shadow_cache(mapper)
 			&& c.can_use_shadow_cache(MapperId(d.scalar1)) {
 			return c.instantiate_conditional_lazy_mapper(ty, d, mem.TypeId(d.scalar0),
 				MapperId(d.scalar1), mapper)
@@ -13975,7 +14019,7 @@ fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeDat
 			}
 			return c.instantiate_conditional_type_worker_untracked(ty, d, mapper)
 		}
-		if c.instantiation_depth <= 2 && !c.in_variance_probe && !c.suppress_errors {
+		if c.instantiation_depth <= 16 && c.can_use_shadow_cache(mapper) {
 			gate := c.begin_rel_cycle_gate()
 			inst_before := c.local_inst_count
 			diags0 := c.diagnostics.len
@@ -13985,7 +14029,7 @@ fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeDat
 			res := c.instantiate_conditional_type_worker_untracked(ty, d, mapper)
 			raw_delta := c.local_inst_count - inst_before
 			cycle_ok := gate.is_cycle_ok(c)
-			ok_to_cache := raw_delta >= 32 && res != mem.nil_type_id
+			ok_to_cache := raw_delta >= 8 && res != mem.nil_type_id
 				&& res != c.store.error_type && res != c.store.resolving_type && cycle_ok
 				&& c.diagnostics.len == diags0 && c.file_diagnostics.len == fdiags0
 				&& !c.suppressed_diag_hit
@@ -14134,6 +14178,30 @@ fn (mut c Checker) instantiate_mapped_shadow_hot(ty mem.TypeId, d &TypeData, map
 		}
 		return c.instantiate_mapped_type_worker_untracked(d, mapper)
 	}
+	mut owns_work := false
+	mut fact := sh & ((u64(1) << 40) - 1)
+	if fact == 0 {
+		fact = 1
+	}
+	if c.store.shared && !c.store.disable_cond_work && !isnil(c.store.cond_work)
+		&& c.instantiation_depth <= 8 && c.resolving_mapped_types.count() == 0 {
+		owns_work = c.store.cond_work.begin(fact, c.worker_id, c.cancel)
+		eid_after := c.store.lookup_cond_shadow(sh, ty, d.alias_sym, 1, unsafe { &proj_args[0] },
+			k)
+		if eid_after != 0 {
+			ce := c.store.get_cond_shadow(eid_after)
+			if c.current_inst_count + int(ce.inst_cost) <= max_instantiation_count {
+				if owns_work {
+					c.store.cond_work.end(fact, false)
+				}
+				if !isnil(wc) {
+					wc.shadow_l1[l1_idx] = eid_after
+				}
+				c.current_inst_count += int(ce.inst_cost)
+				return ce.result
+			}
+		}
+	}
 	inst_before := c.local_inst_count
 	gate := c.begin_rel_cycle_gate()
 	diags0 := c.diagnostics.len
@@ -14152,15 +14220,22 @@ fn (mut c Checker) instantiate_mapped_shadow_hot(ty mem.TypeId, d &TypeData, map
 		&& c.diagnostics.len == diags0 && c.file_diagnostics.len == fdiags0
 		&& !c.suppressed_diag_hit && c.resolving_mapped_types.count() == 0
 	c.suppressed_diag_hit = sup_hit0 || c.suppressed_diag_hit
-	if ok_to_cache && raw_delta >= 64 {
+	if ok_to_cache && raw_delta >= 8 {
 		eid_new := c.store.store_cond_shadow(sh, ty, d.alias_sym, 1, unsafe { &proj_args[0] },
 			k, res, inst_cost)
 		if eid_new != 0 {
 			if !isnil(wc) {
 				wc.shadow_l1[l1_idx] = eid_new
 			}
-			return c.store.get_cond_shadow(eid_new).result
+			canon_res := c.store.get_cond_shadow(eid_new).result
+			if owns_work {
+				c.store.cond_work.end(fact, false)
+			}
+			return canon_res
 		}
+	}
+	if owns_work {
+		c.store.cond_work.end(fact, !ok_to_cache)
 	}
 	return res
 }
@@ -14220,7 +14295,8 @@ fn (mut c Checker) instantiate_mapped_type_worker(ty mem.TypeId, d &TypeData, ma
 			}
 			return c.instantiate_mapped_type_worker_untracked(d, mapper)
 		}
-		if c.instantiation_depth == 0 && !c.in_variance_probe && !c.suppress_errors {
+		if c.instantiation_depth <= 16 && c.resolving_mapped_types.count() == 0
+			&& c.can_use_shadow_cache(mapper) {
 			inst_before := c.local_inst_count
 			gate := c.begin_rel_cycle_gate()
 			diags0 := c.diagnostics.len
@@ -14229,7 +14305,7 @@ fn (mut c Checker) instantiate_mapped_type_worker(ty mem.TypeId, d &TypeData, ma
 			c.suppressed_diag_hit = false
 			res := c.instantiate_mapped_type_worker_untracked(d, mapper)
 			raw_delta := c.local_inst_count - inst_before
-			ok_to_cache := raw_delta >= 64 && res != mem.nil_type_id
+			ok_to_cache := raw_delta >= 8 && res != mem.nil_type_id
 				&& res != c.store.error_type && res != c.store.resolving_type
 				&& gate.is_cycle_ok(c) && c.diagnostics.len == diags0
 				&& c.file_diagnostics.len == fdiags0 && !c.suppressed_diag_hit
