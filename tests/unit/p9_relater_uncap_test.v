@@ -135,7 +135,7 @@ fn test_p9_shared_anon_obj_cache_concurrent() {
 				if (i & 1) == 0 { st.string_type } else { st.number_type }, 0, mem.FileId(1),
 				mem.NodeId(200 + i))
 		}
-		expect_same_tid := prop_count <= 24
+		expect_same_tid := true
 		mut out := [4]u32{}
 		mut wg := sync.new_waitgroup()
 		wg.add(4)

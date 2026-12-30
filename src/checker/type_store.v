@@ -5697,11 +5697,7 @@ pub fn (mut st TypeStore) get_or_create_anon_obj_raw(eff_flags ObjectFlags, prop
 		st.find_or_alloc_members_raw(props_ptr, u32(props_len), calls_ptr, u32(calls_len),
 			ctors_ptr, u32(ctors_len), idx_ptr, u32(idx_len))
 	}
-	// Cap at props_len <= 24 (up from 16): captures ~72-76% of t3-server/t3-shared p5+ dedup
-	// savings while avoiding a pre-existing >120s excalidraw relater blowup triggered when
-	// >=3 plen=28 of_anonymous|of_members_resolved variants (p0=angle, mid=8908/8912/8914)
-	// share canonical TypeIds under relate_union_target_complex_slow (skip_shared_depth).
-	if st.shared && !isnil(st.shared_anon_obj_cache) && mid != 0 && props_len <= 24 {
+	if st.shared && !isnil(st.shared_anon_obj_cache) && mid != 0 {
 		key := (u64(mid) << 32) | u64(eff_flags)
 		fh := fast_pair_hash(key)
 		mut ctx := StoreAnonObjCtx{
