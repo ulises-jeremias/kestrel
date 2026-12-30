@@ -12,6 +12,8 @@ pub struct FlowCacheKey {
 }
 
 const this_flow_atom = mem.AtomId(0xffff_fffe)
+const flow_no_is_start = u8(0x10)
+const flow_no_fast_ant = u8(0x20)
 
 struct FlowAnalysisState {
 mut:
@@ -32,6 +34,8 @@ mut:
 	can_memo          bool
 	short_decl_state  u8
 	active_labels     int
+	in_loop_labels    int
+	dag_cycle_hits    u32
 	shared_bloom      u64
 	bloom_bit         u64
 	prop_len          int
@@ -473,6 +477,8 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	state.can_memo = false
 	state.short_decl_state = 0
 	state.active_labels = 0
+	state.in_loop_labels = 0
+	state.dag_cycle_hits = 0
 	state.shared_bloom = 0
 	state.bloom_bit = 0
 	state.dag_count = 0
@@ -1729,6 +1735,62 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			}
 		}
 	}
+	// Repurpose unused start_jump[i] slots on reach_opaque[i] == 1 nodes to cache
+	// their direct antecedent (and transitively path-compress pure unconditional skips),
+	// avoiding 40-byte FlowNode loads in get_type_at_flow_node / skip_flow_antecedent.
+	for i in 1 .. n {
+		if unsafe { reach_opaque[i] } != 1 {
+			continue
+		}
+		fn_d := unsafe { &flow_nodes[i] }
+		fl := fn_d.flags
+		if (fl & binder.flow_start) != 0 {
+			unsafe {
+				node_opaque[i] |= flow_no_is_start
+			}
+			continue
+		}
+		if (fl & (binder.flow_unreachable | binder.flow_reduce_label | binder.flow_loop_label)) != 0 {
+			continue
+		}
+		mut ant := u32(0)
+		if (fl & binder.flow_label) != 0 {
+			if fn_d.list_len == 1 && int(fn_d.list_start) < list_buf_len {
+				ant = u32(unsafe { list_buf[fn_d.list_start] })
+				if ant > 0 && int(ant) < n {
+					unsafe {
+						node_bloom[i] = 0
+						node_opaque[i] = flow_no_fast_ant
+					}
+				} else {
+					ant = 0
+				}
+			}
+		} else {
+			ant = u32(fn_d.antecedent)
+			if ant > 0 && int(ant) < n {
+				unsafe {
+					node_opaque[i] |= flow_no_fast_ant
+				}
+			} else {
+				ant = 0
+			}
+		}
+		if ant > 0 {
+			if int(ant) < i && unsafe { reach_opaque[ant] } == 1
+				&& (unsafe { node_opaque[ant] } & flow_no_fast_ant) != 0
+				&& (unsafe { node_opaque[ant] } & 5) == 0
+				&& unsafe { node_bloom[ant] } == 0 {
+				next_ant := unsafe { start_jump[ant] }
+				if next_ant > 0 && int(next_ant) < n {
+					ant = next_ant
+				}
+			}
+			unsafe {
+				start_jump[i] = ant
+			}
+		}
+	}
 }
 
 @[direct_array_access; noinline]
@@ -2037,7 +2099,11 @@ fn (mut c Checker) dag_overflow_set(visited_idx int, flow_id mem.FlowId, val mem
 fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAnalysisState) mem.TypeId {
 	mut flow_id := flow_id_in
 	flow_len := c.bf.flows.nodes.len
-	if flow_id == mem.nil_flow_id || int(flow_id) >= flow_len || state.depth > 128 {
+	if flow_id == mem.nil_flow_id || int(flow_id) >= flow_len {
+		return state.declared_type
+	}
+	if state.depth > 128 {
+		state.dag_cycle_hits++
 		return state.declared_type
 	}
 	can_node_bloom := state.can_node_bloom
@@ -2074,6 +2140,19 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 						flow_id = mem.FlowId(sj)
 						break
 					}
+				}
+			} else if ro_v == 1 {
+				nop_fast := unsafe { no_ptr[flow_id] }
+				if (nop_fast & flow_no_fast_ant) != 0 {
+					if (nop_fast & 4) != 0 {
+						return c.store.never_type
+					}
+					if (nop_fast & 1) == 0 && (unsafe { nb_ptr[flow_id] } & bbit) == 0 {
+						flow_id = mem.FlowId(unsafe { sj_ptr[flow_id] })
+						continue
+					}
+				} else if (nop_fast & flow_no_is_start) != 0 {
+					break
 				}
 			}
 		}
@@ -2179,7 +2258,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	if (fn_flags & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) == 0 {
 		can_sub_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
 			&& (fn_flags & (binder.flow_condition | binder.flow_switch_clause)) != 0
-			&& state.active_labels == 0
+			&& state.in_loop_labels == 0
 			&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
 		mut sub_hash := u64(0)
 		if can_sub_memo && c.flow_state_entries.len == 2048 {
@@ -2200,11 +2279,12 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		sub_dseq0 := c.def_cycle_seq
 		sub_cseq0 := c.rules.cycle_seq
 		sub_lim0 := c.rules.limit_seq
+		sub_cyc0 := state.dag_cycle_hits
 		state.depth++
 		res_lin := c.get_type_at_flow_node_worker(flow_id, mut state)
 		state.depth--
-		if can_sub_memo && c.def_cycle_seq == sub_dseq0 && c.rules.cycle_seq == sub_cseq0
-			&& c.rules.limit_seq == sub_lim0 {
+		if can_sub_memo && state.dag_cycle_hits == sub_cyc0 && c.def_cycle_seq == sub_dseq0
+			&& c.rules.cycle_seq == sub_cseq0 && c.rules.limit_seq == sub_lim0 {
 			c.save_flow_state_memo(flow_id, sub_hash, &state, res_lin)
 		}
 		return res_lin
@@ -2215,15 +2295,21 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		return state.declared_type
 	}
 	can_lbl_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
-		&& state.active_labels == 0 && (fn_flags & binder.flow_loop_label) == 0
+		&& state.in_loop_labels == 0 && (fn_flags & binder.flow_loop_label) == 0
 		&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
 	sbit := u64(1) << (u32(flow_id) & 63)
 	if (state.shared_bloom & sbit) != 0 {
 		if cached := state.dag_get(flow_id) {
+			if state.in_loop_labels > 0 || (c.store.flags(cached) & tf_never) != 0 {
+				state.dag_cycle_hits++
+			}
 			return cached
 		}
 		if _unlikely_(state.dag_overflowed) {
 			if cached := c.dag_overflow_get(state.visited_idx, flow_id) {
+				if state.in_loop_labels > 0 || (c.store.flags(cached) & tf_never) != 0 {
+					state.dag_cycle_hits++
+				}
 				return cached
 			}
 		}
@@ -2262,6 +2348,7 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	lbl_dseq0 := c.def_cycle_seq
 	lbl_cseq0 := c.rules.cycle_seq
 	lbl_lim0 := c.rules.limit_seq
+	lbl_cyc0 := state.dag_cycle_hits
 	state.active_labels++
 	state.depth++
 	res := c.get_type_at_flow_node_worker(flow_id, mut state)
@@ -2270,8 +2357,8 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 	if !state.dag_set(flow_id, res) {
 		c.dag_overflow_set(state.visited_idx, flow_id, res)
 	}
-	if can_lbl_memo && c.def_cycle_seq == lbl_dseq0 && c.rules.cycle_seq == lbl_cseq0
-		&& c.rules.limit_seq == lbl_lim0 {
+	if can_lbl_memo && state.dag_cycle_hits == lbl_cyc0 && c.def_cycle_seq == lbl_dseq0
+		&& c.rules.cycle_seq == lbl_cseq0 && c.rules.limit_seq == lbl_lim0 {
 		c.save_flow_state_memo(flow_id, lbl_hash, &state, res)
 	}
 	if hops >= 2 && flow_id_in != flow_id
@@ -2352,7 +2439,7 @@ fn (mut c Checker) should_skip_resolved_flow_call(flow_id mem.FlowId, node mem.N
 			if has_bloom_slot {
 				unsafe {
 					c.flow_node_bloom[flow_id] = 0
-					c.flow_node_opaque[flow_id] = 2
+					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
 				}
 			}
 			return true
@@ -2363,7 +2450,7 @@ fn (mut c Checker) should_skip_resolved_flow_call(flow_id mem.FlowId, node mem.N
 
 @[noinline]
 fn (mut c Checker) save_flow_state_memo(flow_id mem.FlowId, h_in u64, state &FlowAnalysisState, res mem.TypeId) {
-	if c.flow_depth == 1 && state.active_labels == 0 && c.active_flow_assigns.count() == 0
+	if c.flow_depth == 1 && state.in_loop_labels == 0 && c.active_flow_assigns.count() == 0
 		&& c.active_flow_calls.count() == 0 {
 		a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
 		h := if h_in != 0 {
@@ -2419,6 +2506,8 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 		c.dag_overflow_set(state.visited_idx, flow_id, c.store.never_type)
 	}
 	state.active_labels++
+	state.in_loop_labels++
+	state.dag_cycle_hits++
 	state.depth++
 	entry_ty := c.get_type_at_flow_node(c.bf.flows.antecedent_at(flow_id, 0), mut state)
 	if !state.dag_set(flow_id, entry_ty) {
@@ -2468,6 +2557,7 @@ fn (mut c Checker) resolve_flow_loop_label(flow_id_in mem.FlowId, flow_id mem.Fl
 		}
 	}
 	state.depth--
+	state.in_loop_labels--
 	state.active_labels--
 	res := if first_ty == mem.nil_type_id {
 		c.store.never_type
@@ -2599,6 +2689,20 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 						continue
 					}
 				}
+			} else if ro_a == 1 {
+				nop_fast := unsafe { no_ptr[ant] }
+				if (nop_fast & flow_no_fast_ant) != 0 {
+					if (nop_fast & 4) != 0 {
+						state.narrowed_to_never = true
+						return ant, c.store.never_type
+					}
+					if (nop_fast & 1) == 0 && (unsafe { nb_ptr[ant] } & bbit) == 0 {
+						ant = mem.FlowId(unsafe { sj_ptr[ant] })
+						continue
+					}
+				} else if (nop_fast & flow_no_is_start) != 0 {
+					break
+				}
 			}
 		}
 		ad := unsafe { &flow_nodes[ant] }
@@ -2609,11 +2713,34 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 		if (afl & (binder.flow_label | binder.flow_reduce_label | binder.flow_shared)) != 0 {
 			if (state.shared_bloom & (u64(1) << (u32(ant) & 63))) != 0 {
 				if cached := state.dag_get(ant) {
+					if state.in_loop_labels > 0 || (c.store.flags(cached) & tf_never) != 0 {
+						state.dag_cycle_hits++
+					}
 					return ant, cached
 				}
 				if _unlikely_(state.dag_overflowed) {
 					if cached := c.dag_overflow_get(state.visited_idx, ant) {
+						if state.in_loop_labels > 0 || (c.store.flags(cached) & tf_never) != 0 {
+							state.dag_cycle_hits++
+						}
 						return ant, cached
+					}
+				}
+			}
+			if can_node_bloom && (afl & binder.flow_start) == 0
+				&& (afl & (binder.flow_reduce_label | binder.flow_loop_label)) == 0
+				&& ad.list_len > 0 && int(ad.list_start) < c.bf.flows.list_buf.len {
+				if ad.list_len == 1 {
+					ant = unsafe { c.bf.flows.list_buf[ad.list_start] }
+					continue
+				}
+				if int(ant) < rlen && unsafe { ro_ptr[ant] } == 0
+					&& (unsafe { rb_ptr[ant] } & bbit) == 0 {
+					ant0 := unsafe { c.bf.flows.list_buf[ad.list_start] }
+					if ant0 != mem.nil_flow_id && int(ant0) < int(ant)
+						&& unsafe { ro_ptr[ant0] } == 0 {
+						ant = ant0
+						continue
 					}
 				}
 			}
@@ -3519,7 +3646,7 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 			if has_skip {
 				ck0 := node_key(c.sf.file_id, call_node)
 				if !c.active_flow_calls.contains(ck0) && !c.active_call_exprs.contains(ck0) {
-					c.flow_node_opaque[flow_id] = 4
+					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 4
 				}
 			}
 			state.narrowed_to_never = true
@@ -3528,7 +3655,7 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 		if resolved && !has_asserts {
 			if has_skip {
 				c.flow_node_bloom[flow_id] = 0
-				c.flow_node_opaque[flow_id] = 2
+				c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
 			}
 			return ant_ty
 		}
@@ -3538,9 +3665,9 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 				cm, cop := c.collect_call_bloom(callee, args)
 				if !cop {
 					c.flow_node_bloom[flow_id] = cm
-					c.flow_node_opaque[flow_id] = 2
+					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
 				} else {
-					c.flow_node_opaque[flow_id] = 3
+					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 3
 				}
 			}
 		}
@@ -3592,7 +3719,7 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 		}
 		if pred_sigs == 0 && has_skip && !c.active_call_exprs.contains(ckey) {
 			c.flow_node_bloom[flow_id] = 0
-			c.flow_node_opaque[flow_id] = 2
+			c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
 		}
 		if pred_sigs > 0 {
 			if pred_sigs == 1 && first_pred_sig != mem.nil_signature_id {
