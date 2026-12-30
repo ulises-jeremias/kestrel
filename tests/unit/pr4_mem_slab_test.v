@@ -236,8 +236,8 @@ fn pr4b_run_check_files(n_files int, mode checker.CheckExecutionMode, workers in
 
 fn test_pr4b_je_conf_and_worker_cache_shrink_parity() {
 	je_hdr := os.read_file('src/cli/je_conf.h') or { panic(err) }
-	assert je_hdr.contains('narenas:4')
-	assert je_hdr.contains('dirty_decay_ms:10')
+	assert je_hdr.contains('narenas:8')
+	assert je_hdr.contains('dirty_decay_ms:250')
 	assert je_hdr.contains('muzzy_decay_ms:0')
 	assert je_hdr.contains('lg_tcache_max:15')
 
