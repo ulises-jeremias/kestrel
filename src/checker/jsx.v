@@ -37,6 +37,41 @@ const jsx_tpl_has_req_prop = u16(32)
 const jsx_tpl_empty_props_ok = u16(64)
 const jsx_tpl_has_children_prop = u16(128)
 
+// Disjoint high-byte prefixes inside SharedSymbolCache.builtin_tp_shards
+// (existing symbol keys have top 32 bits == 0).
+const jsx_l2_tag_comp_props = u64(0x10) << 56
+const jsx_l2_tag_intrinsic = u64(0x11) << 56
+const jsx_l2_tag_managed = u64(0x12) << 56
+const jsx_l2_tag_ctx_prop = u64(0x13) << 56
+const jsx_l2_id_limit = u32(1) << 28
+
+@[inline]
+fn (c &Checker) can_read_jsx_l2() bool {
+	return c.store.shared && !isnil(c.shared_sym_types)
+		&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+		&& c.resolving_type_nodes.count() == 0 && c.instantiation_depth == 0
+		&& c.infer_depth == 0
+}
+
+@[inline]
+fn (c &Checker) jsx_l2_get(key u64) ?u64 {
+	sh := int((key ^ (key >> 17) ^ (key >> 33)) & 15)
+	mut shard := unsafe { &c.shared_sym_types.builtin_tp_shards[sh] }
+	shard.mu.rlock()
+	val := shard.m.get(key)
+	shard.mu.runlock()
+	return val
+}
+
+@[inline]
+fn (mut c Checker) jsx_l2_put(key u64, val u64) {
+	sh := int((key ^ (key >> 17) ^ (key >> 33)) & 15)
+	mut shard := unsafe { &c.shared_sym_types.builtin_tp_shards[sh] }
+	shard.mu.@lock()
+	shard.m.set(key, val)
+	shard.mu.unlock()
+}
+
 struct JsxCompTemplateSlot {
 mut:
 	tag_ty             u32
@@ -828,12 +863,37 @@ fn (mut c Checker) resolve_jsx_intrinsic_props_slow(opening mem.NodeId, closing 
 		if cached := c.jsx_intrinsic_cache.get(ikey) {
 			return cached, true
 		}
+		l2_ok := c.can_read_jsx_l2() && u32(intrinsic_elems) < jsx_l2_id_limit
+			&& u32(atom) < jsx_l2_id_limit
+		l2_key := if l2_ok {
+			jsx_l2_tag_intrinsic | (u64(u32(intrinsic_elems)) << 28) | u64(u32(atom))
+		} else {
+			u64(0)
+		}
+		if l2_ok {
+			if cached_l2 := c.jsx_l2_get(l2_key) {
+				res_l2 := mem.TypeId(u32(cached_l2))
+				c.jsx_intrinsic_cache.set(ikey, res_l2)
+				return res_l2, true
+			}
+		}
+		dseq0 := c.def_cycle_seq
+		cseq0 := c.rules.cycle_seq
+		lseq0 := c.rules.limit_seq
 		if prop := c.get_property_of_type(intrinsic_elems, atom) {
 			c.jsx_intrinsic_cache.set(ikey, prop.prop_type)
+			if l2_ok && !c.suppress_errors && c.def_cycle_seq == dseq0
+				&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
+				c.jsx_l2_put(l2_key, u64(u32(prop.prop_type)))
+			}
 			return prop.prop_type, true
 		}
 		if idx_ty := c.get_jsx_intrinsic_index_type(intrinsic_elems, atom) {
 			c.jsx_intrinsic_cache.set(ikey, idx_ty)
+			if l2_ok && !c.suppress_errors && c.def_cycle_seq == dseq0
+				&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
+				c.jsx_l2_put(l2_key, u64(u32(idx_ty)))
+			}
 			return idx_ty, true
 		}
 		if c.can_emit_diag() {
@@ -912,6 +972,9 @@ fn (mut c Checker) resolve_jsx_component_props_slow_body(tag_name mem.NodeId, ta
 	ctor_sigs := c.get_construct_signatures_of_type(tag_ty)
 	multi_ov := call_sigs.len > 1 || ctor_sigs.len > 1
 	if call_sigs.len > 0 {
+		dseq0 := c.def_cycle_seq
+		cseq0 := c.rules.cycle_seq
+		lseq0 := c.rules.limit_seq
 		mut eff_sig_id := call_sigs[0]
 		sig := c.store.get_sig(call_sigs[0])
 		mut eff_sig := *sig
@@ -931,6 +994,12 @@ fn (mut c Checker) resolve_jsx_component_props_slow_body(tag_name mem.NodeId, ta
 		}
 		if !sfc_has_tp && explicit_targs.len == 0 && props_type != mem.nil_type_id {
 			c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
+			if c.can_read_jsx_l2() && !c.suppress_errors && c.def_cycle_seq == dseq0
+				&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
+				mv_bit := if multi_ov { u64(1) << 32 } else { u64(0) }
+				c.jsx_l2_put(jsx_l2_tag_comp_props | u64(u32(tag_ty)),
+					mv_bit | u64(u32(props_type)))
+			}
 		}
 		return props_type, sfc_sig_id, sfc_has_tp, false, multi_ov, props_type != mem.nil_type_id
 	}
@@ -991,10 +1060,44 @@ fn (mut c Checker) populate_jsx_managed_template_meta(raw_props_type mem.TypeId,
 	}
 	if !sfc_has_tp && raw_props_type != mem.nil_type_id
 		&& (c.store.flags(raw_props_type) & tf_any) == 0 {
+		ia_ty := c.get_jsx_namespace_member_type_idx(3)
+		l2_ok := c.can_read_jsx_l2() && u32(ia_ty) < jsx_l2_id_limit
+			&& u32(raw_props_type) < jsx_l2_id_limit
+		l2_key := if l2_ok {
+			jsx_l2_tag_managed | (u64(u32(ia_ty)) << 28) | u64(u32(raw_props_type))
+		} else {
+			u64(0)
+		}
+		if l2_ok {
+			if cached_l2 := c.jsx_l2_get(l2_key) {
+				target_props := mem.TypeId(u32(cached_l2))
+				saved_flags := u16(cached_l2 >> 32)
+				tm_id := if (saved_flags & jsx_tpl_direct_attrs_ok) != 0 {
+					c.store.get_members_id(target_props)
+				} else {
+					u32(0)
+				}
+				if (saved_flags & jsx_tpl_direct_attrs_ok) == 0 || tm_id != 0 {
+					unsafe {
+						*managed_props_type = target_props
+						*managed_tm_id = tm_id
+					}
+					if ia_ty != mem.nil_type_id {
+						c.jsx_merged_props.set((u64(u32(ia_ty)) << 32) | u64(u32(raw_props_type)),
+							target_props)
+					}
+					return tflags | saved_flags
+				}
+			}
+		}
+		dseq0 := c.def_cycle_seq
+		cseq0 := c.rules.cycle_seq
+		lseq0 := c.rules.limit_seq
 		target_props := c.merge_jsx_intrinsic_attributes(raw_props_type)
 		unsafe {
 			*managed_props_type = target_props
 		}
+		mut meta_flags := u16(0)
 		tpf := c.store.flags(target_props)
 		if (tpf & (tf_object | tf_intersection)) != 0 {
 			tm := c.resolve_structured_type_members(target_props)
@@ -1004,13 +1107,18 @@ fn (mut c Checker) populate_jsx_managed_template_meta(raw_props_type mem.TypeId,
 				unsafe {
 					*managed_tm_id = tm_id
 				}
-				tflags |= jsx_tpl_direct_attrs_ok
+				meta_flags |= jsx_tpl_direct_attrs_ok
 				if tm.has_required_prop {
-					tflags |= jsx_tpl_has_req_prop
+					meta_flags |= jsx_tpl_has_req_prop
 				} else {
-					tflags |= jsx_tpl_empty_props_ok
+					meta_flags |= jsx_tpl_empty_props_ok
 				}
 			}
+		}
+		tflags |= meta_flags
+		if l2_ok && !c.suppress_errors && c.def_cycle_seq == dseq0
+			&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
+			c.jsx_l2_put(l2_key, (u64(meta_flags) << 32) | u64(u32(target_props)))
 		}
 	}
 	return tflags
@@ -1262,6 +1370,21 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 					}
 					props_type = cached_p
 					ok_cache = true
+				} else if c.can_read_jsx_l2() {
+					if cached_l2 := c.jsx_l2_get(jsx_l2_tag_comp_props | u64(u32(tag_ty))) {
+						$if kestrel_prof ? {
+							if mut pw := prof_worker(c.worker_id) {
+								pw.jsx_comp_props_cache_hits++
+							}
+						}
+						props_type = mem.TypeId(u32(cached_l2))
+						multi_ov = (cached_l2 >> 32) != 0
+						c.jsx_comp_props_cache.set(u64(tag_ty), props_type)
+						ok_cache = true
+					} else {
+						props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor, multi_ov, ok_cache = c.resolve_jsx_component_props_slow(tag_name,
+							tag_ty, empty_view[mem.TypeId]())
+					}
 				} else {
 					props_type, sfc_sig_id, sfc_has_tp, sfc_is_ctor, multi_ov, ok_cache = c.resolve_jsx_component_props_slow(tag_name,
 						tag_ty, empty_view[mem.TypeId]())
@@ -1653,11 +1776,35 @@ fn (mut c Checker) get_jsx_attr_ctx_type(expected_props mem.TypeId, atom mem.Ato
 				pw.jsx_attr_ctx_misses++
 			}
 		}
+		l2_ok := c.can_read_jsx_l2() && u32(expected_props) < jsx_l2_id_limit
+			&& u32(atom) < jsx_l2_id_limit
+		l2_key := if l2_ok {
+			jsx_l2_tag_ctx_prop | (u64(u32(expected_props)) << 28) | u64(u32(atom))
+		} else {
+			u64(0)
+		}
+		if l2_ok {
+			if cached_l2 := c.jsx_l2_get(l2_key) {
+				ctx_l2 := mem.TypeId(u32(cached_l2))
+				cslot.props_ty = u32(expected_props)
+				cslot.atom = u32(atom)
+				cslot.ctx_ty = u32(ctx_l2)
+				cslot.hit = 1
+				return ctx_l2
+			}
+		}
+		dseq0 := c.def_cycle_seq
+		cseq0 := c.rules.cycle_seq
+		lseq0 := c.rules.limit_seq
 		ctx_ty := c.get_type_of_property_of_contextual_type_atom(expected_props, atom)
 		cslot.props_ty = u32(expected_props)
 		cslot.atom = u32(atom)
 		cslot.ctx_ty = u32(ctx_ty)
 		cslot.hit = 1
+		if l2_ok && !c.suppress_errors && c.def_cycle_seq == dseq0
+			&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
+			c.jsx_l2_put(l2_key, (u64(1) << 32) | u64(u32(ctx_ty)))
+		}
 		return ctx_ty
 	}
 	return c.get_type_of_property_of_contextual_type_atom(expected_props, atom)
@@ -2397,6 +2544,20 @@ fn (mut c Checker) merge_jsx_intrinsic_attributes(props_ty mem.TypeId) mem.TypeI
 		mkey := (u64(u32(ia)) << 32) | u64(u32(props_ty))
 		if cached := c.jsx_merged_props.get(mkey) {
 			return cached
+		}
+		l2_ok := c.can_read_jsx_l2() && u32(ia) < jsx_l2_id_limit
+			&& u32(props_ty) < jsx_l2_id_limit
+		l2_key := if l2_ok {
+			jsx_l2_tag_managed | (u64(u32(ia)) << 28) | u64(u32(props_ty))
+		} else {
+			u64(0)
+		}
+		if l2_ok {
+			if cached_l2 := c.jsx_l2_get(l2_key) {
+				merged_l2 := mem.TypeId(u32(cached_l2))
+				c.jsx_merged_props.set(mkey, merged_l2)
+				return merged_l2
+			}
 		}
 		mut pbuf := [props_ty, ia]!
 		merged := c.get_intersection_type(ptr_view(unsafe { &pbuf[0] }, 2))
