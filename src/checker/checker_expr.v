@@ -1005,8 +1005,186 @@ fn (mut c Checker) check_identifier_unresolved(node mem.NodeId, atom mem.AtomId)
 		c.error_at_node(node, 18004, name)
 		return c.store.error_type
 	}
-	c.error_at_node(node, 2304, name)
+	c.report_cannot_find_name(node, name)
 	return c.store.error_type
+}
+
+fn spelling_levenshtein_tenths(s1 []rune, s2 []rune, max_val int, mut prev []int, mut curr []int) int {
+	n1 := s1.len
+	n2 := s2.len
+	big := max_val + 1
+	for j := 0; j <= n2; j++ {
+		prev[j] = j * 10
+	}
+	for i := 1; i <= n1; i++ {
+		c1 := s1[i - 1]
+		c1_low := if c1 >= `A` && c1 <= `Z` { c1 + 32 } else { c1 }
+		mut min_j := ((i * 10) - max_val + 9) / 10
+		if min_j < 1 {
+			min_j = 1
+		}
+		mut max_j := ((i * 10) + max_val) / 10
+		if max_j > n2 {
+			max_j = n2
+		}
+		mut col_min := i * 10
+		curr[0] = col_min
+		for j := 1; j < min_j; j++ {
+			curr[j] = big
+		}
+		for j := min_j; j <= max_j; j++ {
+			c2 := s2[j - 1]
+			mut dist := prev[j] + 10
+			if curr[j - 1] + 10 < dist {
+				dist = curr[j - 1] + 10
+			}
+			if c1 == c2 {
+				if prev[j - 1] < dist {
+					dist = prev[j - 1]
+				}
+			} else {
+				c2_low := if c2 >= `A` && c2 <= `Z` { c2 + 32 } else { c2 }
+				sub_cost := if c1_low == c2_low { 1 } else { 20 }
+				if prev[j - 1] + sub_cost < dist {
+					dist = prev[j - 1] + sub_cost
+				}
+			}
+			curr[j] = dist
+			if dist < col_min {
+				col_min = dist
+			}
+		}
+		for j := max_j + 1; j <= n2; j++ {
+			curr[j] = big
+		}
+		if col_min > max_val {
+			return -1
+		}
+		for j := 0; j <= n2; j++ {
+			prev[j] = curr[j]
+		}
+	}
+	res := prev[n2]
+	return if res > max_val { -1 } else { res }
+}
+
+fn spelling_ascii_eq_fold(a string, b string) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		ca := a[i]
+		cb := b[i]
+		la := if ca >= `A` && ca <= `Z` { ca + 32 } else { ca }
+		lb := if cb >= `A` && cb <= `Z` { cb + 32 } else { cb }
+		if la != lb {
+			return false
+		}
+	}
+	return true
+}
+
+@[noinline]
+fn (mut c Checker) get_spelling_suggestion_for_value_name(node mem.NodeId, name string) string {
+	if name == '' || isnil(c.bf) || !c.can_emit_diag() || c.flow_depth != 0 || c.is_part_worker {
+		return ''
+	}
+	name_runes := name.runes()
+	max_len_diff := if int(f64(name_runes.len) * 0.34) > 2 {
+		int(f64(name_runes.len) * 0.34)
+	} else {
+		2
+	}
+	mut best_dist := int(f64(name_runes.len) * 0.4) * 10 + 9
+	mut best_name := ''
+	mut has_best := false
+	max_buf := name_runes.len + max_len_diff + 2
+	mut prev := []int{len: max_buf}
+	mut curr := []int{len: max_buf}
+	mut cur := node
+	for cur != mem.nil_node_id {
+		tbl := c.bf.locals_of(cur)
+		if tbl != binder.nil_symbol_table_id {
+			ks := c.bf.symbol_tables.keys(tbl)
+			for atom in ks {
+				cand := c.atom_text(atom)
+				if cand == '' || cand == name || cand[0] == `"` || cand[0] == 0xfe {
+					continue
+				}
+				sym_id := c.bf.symbol_tables.get(tbl, atom)
+				if sym_id == mem.nil_symbol_id {
+					continue
+				}
+				sflags := c.bf.combined_local_and_export_flags(sym_id)
+				if (sflags & binder.sym_value) == 0 && (sflags & binder.sym_alias) == 0 {
+					continue
+				}
+				if cand.len < 3 && !spelling_ascii_eq_fold(cand, name) {
+					continue
+				}
+				cand_runes := cand.runes()
+				max_l := if cand_runes.len > name_runes.len {
+					cand_runes.len
+				} else {
+					name_runes.len
+				}
+				min_l := if cand_runes.len < name_runes.len {
+					cand_runes.len
+				} else {
+					name_runes.len
+				}
+				if max_l - min_l > max_len_diff {
+					unsafe {
+						cand_runes.free()
+					}
+					continue
+				}
+				d := spelling_levenshtein_tenths(name_runes, cand_runes, best_dist, mut prev,
+					mut curr)
+				unsafe {
+					cand_runes.free()
+				}
+				if d < 0 {
+					continue
+				}
+				if (sflags & binder.sym_value) == 0 {
+					gid := c.current_global_id(sym_id)
+					if gid == nil_global_symbol_id {
+						continue
+					}
+					rsym := c.resolve_alias(gid)
+					if (c.env.symbol_flags(rsym) & binder.sym_value) == 0 {
+						continue
+					}
+				}
+				if d < best_dist || !has_best || (d == best_dist && cand < best_name) {
+					best_dist = d
+					best_name = cand
+					has_best = true
+				}
+			}
+			unsafe {
+				ks.free()
+			}
+		}
+		cur = c.sf.tree.parent(cur)
+	}
+	unsafe {
+		prev.free()
+		curr.free()
+		name_runes.free()
+	}
+	return best_name
+}
+
+@[noinline]
+fn (mut c Checker) report_cannot_find_name(node mem.NodeId, name string) {
+	sug := c.get_spelling_suggestion_for_value_name(node, name)
+	if sug != '' {
+		c.error_at_node(node, 2552, name, sug)
+	} else {
+		c.error_at_node(node, 2304, name)
+	}
 }
 
 @[noinline]
@@ -1102,7 +1280,7 @@ fn (mut c Checker) check_identifier_text_fallback(node mem.NodeId) mem.TypeId {
 			c.error_at_node(node, 18004, name)
 			return c.store.error_type
 		}
-		c.error_at_node(node, 2304, name)
+		c.report_cannot_find_name(node, name)
 		return c.store.error_type
 	}
 	decl_ty := c.get_type_of_symbol(sym_id)
@@ -5475,10 +5653,12 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			}
 			if !c.is_number_like_for_op(lhs_ty) || !c.is_number_like_for_op(rhs_ty) {
 				if c.can_emit_diag() {
-					c.error_at_node(node, 2365, '+', c.type_to_string(lhs_ty),
-						c.type_to_string(rhs_ty))
+					l_disp := c.get_base_type_of_literal_type_for_diag(lhs_ty)
+					r_disp := c.get_base_type_of_literal_type_for_diag(rhs_ty)
+					c.error_at_node(node, 2365, '+', c.type_to_string(l_disp),
+						c.type_to_string(r_disp))
 				}
-				return c.store.any_type
+				return c.store.error_type
 			}
 			return c.store.number_type
 		}
@@ -5584,7 +5764,7 @@ fn (mut c Checker) check_assignment_target(lhs mem.NodeId) mem.TypeId {
 		if sym_id == nil_global_symbol_id {
 			if !c.check_and_report_error_for_missing_prefix(node, c.intern_atom(name),
 				name) {
-				c.error_at_node(node, 2304, name)
+				c.report_cannot_find_name(node, name)
 			}
 			return c.store.error_type
 		}
@@ -5620,7 +5800,11 @@ fn (mut c Checker) check_assignment_target(lhs mem.NodeId) mem.TypeId {
 							pname, true)
 					}
 				}
-				is_ro_prop := prop.is_readonly() || c.is_readonly_get_accessor_prop(prop)
+				is_synth_ctor_proto := pname == 'prototype' && prop.is_static()
+					&& prop.decl_file() == mem.nil_file_id
+					&& c.store.prop_decl_node(prop) == mem.nil_node_id
+				is_ro_prop := !is_synth_ctor_proto
+					&& (prop.is_readonly() || c.is_readonly_get_accessor_prop(prop))
 				if is_ro_prop && !c.is_readonly_assignment_allowed(node, pv.expression) {
 					c.error_at_node(pv.name, 2540, pname)
 				}
@@ -6288,84 +6472,88 @@ fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.Typ
 					}
 				}
 				if all_non_gen && match_sigs.len > 1 {
-					mut max_plen := 0
-					mut any_rest := false
-					for sid in match_sigs {
-						sd := c.store.get_sig(sid)
-						if int(sd.params_len) > max_plen {
-							max_plen = int(sd.params_len)
-						}
-						if (sd.flags & sig_has_rest_parameter) != 0 {
-							any_rest = true
-						}
-					}
-					mut comb_params := []SignatureParam{cap: max_plen}
-					for pi in 0 .. max_plen {
-						mut ptypes := []mem.TypeId{cap: match_sigs.len}
-						mut pname := mem.empty_atom_id
-						mut all_opt := true
-						is_rest_p := any_rest && pi == max_plen - 1
+					if !c.no_implicit_any() {
+						comb_ok = true
+					} else {
+						mut max_plen := 0
+						mut any_rest := false
 						for sid in match_sigs {
 							sd := c.store.get_sig(sid)
-							if pi < int(sd.params_len) {
-								sp := c.store.sig_param_at(sd.params_start + u32(pi))
-								if pname == mem.empty_atom_id {
-									pname = sp.name_atom
-								}
-								if !sp.is_optional {
-									all_opt = false
-								}
-								pt := c.get_sig_param_type_raw(sid, u32(pi))
-								if pt != mem.nil_type_id {
-									ptypes << pt
-								}
-							} else if (sd.flags & sig_has_rest_parameter) != 0
-								&& sd.params_len > 0 {
-								last_p := c.get_sig_param_type_raw(sid, sd.params_len - 1)
-								elem_t := c.unwrap_rest_param_element_type(last_p,
-									pi - (int(sd.params_len) - 1))
-								if elem_t != mem.nil_type_id {
-									ptypes << elem_t
-								}
+							if int(sd.params_len) > max_plen {
+								max_plen = int(sd.params_len)
+							}
+							if (sd.flags & sig_has_rest_parameter) != 0 {
+								any_rest = true
 							}
 						}
-						pty := if ptypes.len > 0 {
-							c.get_union_type(ptypes)
+						mut comb_params := []SignatureParam{cap: max_plen}
+						for pi in 0 .. max_plen {
+							mut ptypes := []mem.TypeId{cap: match_sigs.len}
+							mut pname := mem.empty_atom_id
+							mut all_opt := true
+							is_rest_p := any_rest && pi == max_plen - 1
+							for sid in match_sigs {
+								sd := c.store.get_sig(sid)
+								if pi < int(sd.params_len) {
+									sp := c.store.sig_param_at(sd.params_start + u32(pi))
+									if pname == mem.empty_atom_id {
+										pname = sp.name_atom
+									}
+									if !sp.is_optional {
+										all_opt = false
+									}
+									pt := c.get_sig_param_type_raw(sid, u32(pi))
+									if pt != mem.nil_type_id {
+										ptypes << pt
+									}
+								} else if (sd.flags & sig_has_rest_parameter) != 0
+									&& sd.params_len > 0 {
+									last_p := c.get_sig_param_type_raw(sid, sd.params_len - 1)
+									elem_t := c.unwrap_rest_param_element_type(last_p,
+										pi - (int(sd.params_len) - 1))
+									if elem_t != mem.nil_type_id {
+										ptypes << elem_t
+									}
+								}
+							}
+							pty := if ptypes.len > 0 {
+								c.get_union_type(ptypes)
+							} else {
+								c.store.any_type
+							}
+							unsafe {
+								ptypes.free()
+							}
+							comb_params << SignatureParam{
+								name_atom:   pname
+								param_type:  pty
+								is_optional: all_opt
+								is_rest:     is_rest_p
+							}
+						}
+						mut rtypes := []mem.TypeId{cap: match_sigs.len}
+						for sid in match_sigs {
+							rt := c.unwrap_noinfer_type(c.get_sig_ret_type(sid))
+							if rt != mem.nil_type_id {
+								rtypes << rt
+							}
+						}
+						if rtypes.len > 0 {
+							ctx_ret = c.get_union_type(rtypes)
+						}
+						unsafe {
+							rtypes.free()
+						}
+						if comb_params.len > 0 {
+							ctx_params = unsafe { comb_params }
+							has_ctx_params = true
 						} else {
-							c.store.any_type
+							unsafe {
+								comb_params.free()
+							}
 						}
-						unsafe {
-							ptypes.free()
-						}
-						comb_params << SignatureParam{
-							name_atom:   pname
-							param_type:  pty
-							is_optional: all_opt
-							is_rest:     is_rest_p
-						}
+						comb_ok = true
 					}
-					mut rtypes := []mem.TypeId{cap: match_sigs.len}
-					for sid in match_sigs {
-						rt := c.unwrap_noinfer_type(c.get_sig_ret_type(sid))
-						if rt != mem.nil_type_id {
-							rtypes << rt
-						}
-					}
-					if rtypes.len > 0 {
-						ctx_ret = c.get_union_type(rtypes)
-					}
-					unsafe {
-						rtypes.free()
-					}
-					if comb_params.len > 0 {
-						ctx_params = unsafe { comb_params }
-						has_ctx_params = true
-					} else {
-						unsafe {
-							comb_params.free()
-						}
-					}
-					comb_ok = true
 				}
 				unsafe {
 					match_sigs.free()
@@ -10542,7 +10730,7 @@ fn (mut c Checker) infer_return_type_from_body(fn_node mem.NodeId, body mem.Node
 			mut s_gargs := [3]mem.TypeId{}
 			s_gargs[0] = y_ty
 			s_gargs[1] = r_ty
-			s_gargs[2] = c.store.any_type
+			s_gargs[2] = c.store.unknown_type
 			return c.store.create_type_reference(gtarget, ptr_view(unsafe { &s_gargs[0] },
 				3))
 		}
@@ -10614,7 +10802,7 @@ fn (mut c Checker) finalize_inferred_block_return_type(fn_node mem.NodeId, yield
 			mut s_gargs := [3]mem.TypeId{}
 			s_gargs[0] = y_ty
 			s_gargs[1] = r_ty
-			s_gargs[2] = c.store.any_type
+			s_gargs[2] = c.store.unknown_type
 			return c.store.create_type_reference(gtarget, ptr_view(unsafe { &s_gargs[0] },
 				3))
 		}
@@ -13919,6 +14107,32 @@ fn (mut c Checker) check_single_prop_accessibility(ty mem.TypeId, prop PropertyI
 	}
 	enclosing := binder.get_containing_class(c.sf, err_node)
 	prop_dn := c.store.prop_decl_node(prop)
+	if c.sf.kind(err_node) == .private_identifier && prop.is_static() && vis == 2 {
+		rec_sym := c.store.get(ty).symbol
+		if rec_sym != nil_global_symbol_id {
+			mut has_cls_decl := false
+			mut matches_decl_cls := false
+			for di in 0 .. c.env.symbol_decl_count(rec_sym) {
+				sd := c.env.symbol_decl_at(rec_sym, di) or { continue }
+				dsf := c.env.source_file(sd.file_id)
+				if !isnil(dsf)
+					&& dsf.kind(sd.node) in [.class_declaration, .class_expression] {
+					has_cls_decl = true
+					if sd.file_id == df && sd.node == decl_cls {
+						matches_decl_cls = true
+						break
+					}
+				}
+			}
+			if has_cls_decl && !matches_decl_cls {
+				if c.can_emit_diag() {
+					pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom) }
+					c.error_at_node(err_node, 2339, pname, c.type_to_string(ty))
+				}
+				return
+			}
+		}
+	}
 	if vis == 2 {
 		same_class := enclosing != mem.nil_node_id && df == c.sf.file_id
 			&& ((decl_cls != mem.nil_node_id && enclosing == decl_cls)
@@ -14183,6 +14397,20 @@ fn (mut c Checker) check_yield_star_iterability(expr mem.NodeId, expr_ty mem.Typ
 		code := if is_async { u32(2504) } else { u32(2488) }
 		c.error_at_node(expr, code, c.type_to_string(expr_ty))
 	}
+}
+
+fn (mut c Checker) get_base_type_of_literal_type_for_diag(ty mem.TypeId) mem.TypeId {
+	d := c.store.get(ty)
+	if d.kind == .literal {
+		return match d.literal_kind {
+			.string { c.store.string_type }
+			.number { c.store.number_type }
+			.boolean { c.store.boolean_type }
+			.big_int { c.store.big_int_type }
+			else { ty }
+		}
+	}
+	return ty
 }
 
 @[noinline]
