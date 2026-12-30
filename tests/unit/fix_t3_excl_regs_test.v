@@ -213,5 +213,5 @@ pick(g, e);
 '
 	res := t3ex_check_src('union_collapse.ts', src, t3ex_strict_opts())
 	codes := res.diagnostics.map(it.code)
-	assert codes == [u32(2345)], 'expected single TS2345 on pick(g, e), got ${res.diagnostics}'
+	assert codes == [u32(2741)], 'expected single TS2741 on pick(g, e), got ${res.diagnostics}'
 }

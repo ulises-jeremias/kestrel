@@ -1794,7 +1794,8 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 			return false
 		}
 		has_specific_code := if check_err_code_2322 {
-			err_code != 0 && (code == 2322 || err_code in [u32(2353), 2329, 2618, 2619, 2375])
+			err_code != 0 && (code == 2322 || err_code in [u32(2353), 2329, 2618, 2619, 2375]
+				|| (err_code == 2741 && code == 2345))
 		} else {
 			err_code != 0
 		}

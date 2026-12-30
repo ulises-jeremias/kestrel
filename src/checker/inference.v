@@ -7804,11 +7804,16 @@ fn (mut c Checker) resolve_call_overload_failure_ex(expr mem.NodeId, sigs []mem.
 	}
 	if !c.is_part_worker && !c.should_skip_file_diagnostics(c.sf) {
 		r := binder.get_error_range_for_node(c.sf, err_node)
-		dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
-		mut top_diag := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, r.pos, dlen,
+		mut dpos := r.pos
+		mut dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
+		if has_first_err && first_err.file_id == c.sf.file_id && first_err.code == 2353 {
+			dpos = first_err.start
+			dlen = first_err.length
+		}
+		mut top_diag := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, dpos, dlen,
 			2769)
 		if has_first_err {
-			mut chain_hdr := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, r.pos,
+			mut chain_hdr := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, dpos,
 				dlen, 2770)
 			chain_hdr.message_chain << first_err
 			top_diag.message_chain << chain_hdr
