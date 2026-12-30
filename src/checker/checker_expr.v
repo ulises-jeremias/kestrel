@@ -443,6 +443,61 @@ fn (mut c Checker) check_typeof_expression(node mem.NodeId) mem.TypeId {
 	return c.get_union_type(ptr_view(unsafe { &s_to[0] }, 8))
 }
 
+fn (mut c Checker) is_invalid_await_thenable(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id || ty == c.store.error_type || c.then_atom == mem.empty_atom_id {
+		return false
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_any | tf_unknown | tf_void | tf_undefined | tf_null | tf_never | tf_number | tf_string | tf_boolean | tf_big_int | tf_es_symbol | tf_literal)) != 0 {
+		return false
+	}
+	if (d.flags & tf_union) != 0 {
+		for ui in 0 .. d.scalar1 {
+			if c.is_invalid_await_thenable(c.store.type_list_at(d.scalar0 + ui)) {
+				return true
+			}
+		}
+		return false
+	}
+	prev_sup := c.suppress_errors
+	prev_hit := c.suppressed_diag_hit
+	c.suppress_errors = true
+	mut is_bad := false
+	if prop := c.get_property_of_type(ty, c.then_atom) {
+		sigs := c.get_call_signatures_of_type(prop.prop_type)
+		if sigs.len > 0 {
+			mut has_valid := false
+			for sid in sigs {
+				sig := c.store.get_sig(sid)
+				if sig.params_len == 0 {
+					continue
+				}
+				p0_ty := c.get_non_nullable_type(c.get_sig_param_type_raw(sid, 0))
+				if (c.store.flags(p0_ty) & (tf_any | tf_unknown)) != 0 {
+					has_valid = true
+					break
+				}
+				osigs := c.get_call_signatures_of_type(p0_ty)
+				osig_len := osigs.len
+				unsafe {
+					osigs.free()
+				}
+				if osig_len > 0 {
+					has_valid = true
+					break
+				}
+			}
+			unsafe {
+				sigs.free()
+			}
+			is_bad = !has_valid
+		}
+	}
+	c.suppress_errors = prev_sup
+	c.suppressed_diag_hit = prev_hit
+	return is_bad
+}
+
 @[noinline]
 fn (mut c Checker) check_await_expression(node mem.NodeId, contextual mem.TypeId) mem.TypeId {
 	if c.flow_depth == 0 && !c.is_part_worker && !c.suppress_errors {
@@ -506,7 +561,12 @@ fn (mut c Checker) check_await_expression(node mem.NodeId, contextual mem.TypeId
 	}
 	inner := c.check_expression_with_contextual_type(c.sf.tree.expression_of(node),
 		ctx_await)
-	return c.wrap_for_await_awaited_type(c.unwrap_awaited_type(inner))
+	awaited := c.unwrap_awaited_type(inner)
+	if c.flow_depth == 0 && !c.is_part_worker && !c.suppress_errors
+		&& c.is_invalid_await_thenable(awaited) {
+		c.error_at_node(node, 1320)
+	}
+	return c.wrap_for_await_awaited_type(awaited)
 }
 
 @[noinline]
@@ -1868,8 +1928,25 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 			return contextual
 		}
 	}
-	if nn_ctx != mem.nil_type_id && c.store.kind(nn_ctx) == .tuple {
-		t_elems := c.store.tuple_elem_slice(c.store.get(nn_ctx).scalar0, c.store.get(nn_ctx).scalar1)
+	has_spread := elems.len > 0 && elems.any(c.sf.kind(it) == .spread_element)
+	mut arr_ctx := nn_ctx
+	if has_spread && arr_ctx != mem.nil_type_id && c.store.kind(arr_ctx) == .type_reference {
+		d_ref := c.store.get(arr_ctx)
+		if d_ref.type0 != mem.nil_type_id
+			&& (c.store.get(d_ref.type0).object_flags & of_alias_target) != 0 {
+			prev_sup := c.suppress_errors
+			prev_hit := c.suppressed_diag_hit
+			c.suppress_errors = true
+			exp := c.expand_deferred_alias_type_ref(arr_ctx)
+			c.suppress_errors = prev_sup
+			c.suppressed_diag_hit = prev_hit
+			if exp != mem.nil_type_id && exp != c.store.error_type {
+				arr_ctx = c.get_non_nullable_type(exp)
+			}
+		}
+	}
+	if arr_ctx != mem.nil_type_id && c.store.kind(arr_ctx) == .tuple {
+		t_elems := c.store.tuple_elem_slice(c.store.get(arr_ctx).scalar0, c.store.get(arr_ctx).scalar1)
 		mut out_elems := []TupleElementInfo{cap: elems.len}
 		for i, el in elems {
 			if c.sf.kind(el) == .spread_element {
@@ -1902,14 +1979,21 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 				element_type: c.store.get_regular_type_of_literal_type(et)
 			}
 		}
+		if out_elems.len == 1 && out_elems[0].is_rest && out_elems[0].flags == elem_rest {
+			et_arr := out_elems[0].element_type
+			unsafe {
+				out_elems.free()
+			}
+			return c.create_array_type(et_arr, false)
+		}
 		return c.store.create_tuple_type(out_elems, false, mem.nil_type_id)
 	}
-	if nn_ctx != mem.nil_type_id && (c.store.flags(nn_ctx) & tf_union) != 0
-		&& !elems.any(c.sf.kind(it) == .spread_element) {
-		u_mems := c.get_union_members(nn_ctx)
+	if arr_ctx != mem.nil_type_id && (c.store.flags(arr_ctx) & tf_union) != 0 {
+		u_mems := c.get_union_members(arr_ctx)
 		if elems.len <= 8 && u_mems.len <= 8 {
 			mut s_compat := [8]mem.TypeId{}
 			mut cn := 0
+			mut any_rest := false
 			for um in u_mems {
 				umd := c.store.get(um)
 				if umd.kind == .tuple {
@@ -1922,13 +2006,81 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 							break
 						}
 					}
-					if elems.len >= t_min && (has_r || elems.len <= t_len) {
+					if elems.len >= t_min && (has_r || (!has_spread && elems.len <= t_len)) {
 						s_compat[cn] = um
 						cn++
+						if has_r {
+							any_rest = true
+						}
 					}
 				}
 			}
-			if cn > 0 {
+			if cn > 0 && (!has_spread || any_rest) {
+				if has_spread {
+					mut out_elems := []TupleElementInfo{cap: elems.len}
+					for i, el in elems {
+						if c.sf.kind(el) == .spread_element {
+							sp_expr := c.sf.tree.expression_of(el)
+							sp := c.check_expression(sp_expr)
+							if c.store.kind(sp) == .tuple {
+								for se in c.store.tuple_elem_slice(c.store.get(sp).scalar0,
+									c.store.get(sp).scalar1) {
+									out_elems << se
+								}
+							} else if c.is_array_type(sp) {
+								out_elems << TupleElementInfo{
+									flags:        elem_rest
+									element_type: c.get_element_type_of_array_type(sp)
+									is_rest:      true
+								}
+							} else {
+								_ = c.check_spread_iterated_type_in_array(sp_expr, sp)
+								out_elems << TupleElementInfo{
+									flags:        elem_variadic
+									element_type: sp
+									is_rest:      true
+								}
+							}
+							continue
+						}
+						mut s_cparts := [8]mem.TypeId{}
+						mut cpn := 0
+						for ci in 0 .. cn {
+							tmd := c.store.get(s_compat[ci])
+							if i < int(tmd.scalar1) {
+								s_cparts[cpn] = c.store.tuple_elem_at(tmd.scalar0 + u32(i)).element_type
+								cpn++
+							}
+						}
+						ctx_e := if cpn > 0 {
+							c.get_union_type(ptr_view(unsafe { &s_cparts[0] }, cpn))
+						} else {
+							mem.nil_type_id
+						}
+						et := c.check_expression_with_contextual_type(el, ctx_e)
+						out_elems << TupleElementInfo{
+							flags:        elem_required
+							element_type: if ctx_e != mem.nil_type_id {
+								c.store.get_regular_type_of_literal_type(et)
+							} else {
+								c.get_widened_type(et)
+							}
+						}
+					}
+					if out_elems.len == 1 && out_elems[0].is_rest
+						&& out_elems[0].flags == elem_rest {
+						et_arr := out_elems[0].element_type
+						unsafe {
+							out_elems.free()
+						}
+						return c.create_array_type(et_arr, false)
+					}
+					res_ct := c.store.create_tuple_type(out_elems, false, mem.nil_type_id)
+					unsafe {
+						out_elems.free()
+					}
+					return res_ct
+				}
 				mut s_out := [8]TupleElementInfo{}
 				for i, el in elems {
 					mut s_cparts := [8]mem.TypeId{}
@@ -1960,6 +2112,7 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 			}
 		} else {
 			mut compat_tuples := []mem.TypeId{cap: u_mems.len}
+			mut any_rest := false
 			for um in u_mems {
 				umd := c.store.get(um)
 				if umd.kind == .tuple {
@@ -1972,14 +2125,41 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 							break
 						}
 					}
-					if elems.len >= t_min && (has_r || elems.len <= t_len) {
+					if elems.len >= t_min && (has_r || (!has_spread && elems.len <= t_len)) {
 						compat_tuples << um
+						if has_r {
+							any_rest = true
+						}
 					}
 				}
 			}
-			if compat_tuples.len > 0 {
+			if compat_tuples.len > 0 && (!has_spread || any_rest) {
 				mut out_elems := []TupleElementInfo{cap: elems.len}
 				for i, el in elems {
+					if has_spread && c.sf.kind(el) == .spread_element {
+						sp_expr := c.sf.tree.expression_of(el)
+						sp := c.check_expression(sp_expr)
+						if c.store.kind(sp) == .tuple {
+							for se in c.store.tuple_elem_slice(c.store.get(sp).scalar0,
+								c.store.get(sp).scalar1) {
+								out_elems << se
+							}
+						} else if c.is_array_type(sp) {
+							out_elems << TupleElementInfo{
+								flags:        elem_rest
+								element_type: c.get_element_type_of_array_type(sp)
+								is_rest:      true
+							}
+						} else {
+							_ = c.check_spread_iterated_type_in_array(sp_expr, sp)
+							out_elems << TupleElementInfo{
+								flags:        elem_variadic
+								element_type: sp
+								is_rest:      true
+							}
+						}
+						continue
+					}
 					mut ctx_parts := []mem.TypeId{cap: compat_tuples.len}
 					for tm in compat_tuples {
 						tmd := c.store.get(tm)
@@ -2004,6 +2184,15 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 							c.get_widened_type(et)
 						}
 					}
+				}
+				if out_elems.len == 1 && out_elems[0].is_rest
+					&& out_elems[0].flags == elem_rest {
+					et_arr := out_elems[0].element_type
+					unsafe {
+						out_elems.free()
+						compat_tuples.free()
+					}
+					return c.create_array_type(et_arr, false)
 				}
 				res_ct := c.store.create_tuple_type(out_elems, false, mem.nil_type_id)
 				unsafe {
@@ -4637,13 +4826,19 @@ fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.
 				return c.store.error_type
 			}
 		}
-		// Private/protected access check
-		if (prop.is_private() || prop.is_protected()) && err_node != mem.nil_node_id
-			&& c.flow_depth == 0 && !c.is_part_worker && !c.suppress_errors {
+		// Private/protected access check & conflicting-private intersection reduction to never
+		if err_node != mem.nil_node_id && c.flow_depth == 0 && !c.is_part_worker
+			&& !c.suppress_errors {
 			if (f & tf_intersection) != 0 {
-				_ = c.check_union_or_intersection_prop_access_diag(ty, atom, prop_name_in,
-					err_node, false)
-			} else {
+				if c.check_intersection_conflicting_private_prop(ty, atom, prop_name_in,
+					err_node) {
+					return c.store.error_type
+				}
+				if prop.is_private() || prop.is_protected() {
+					_ = c.check_union_or_intersection_prop_access_diag(ty, atom,
+						prop_name_in, err_node, false)
+				}
+			} else if prop.is_private() || prop.is_protected() {
 				c.check_single_prop_accessibility(ty, prop, atom, err_node, prop_name_in,
 					false)
 			}
@@ -5935,6 +6130,10 @@ fn (mut c Checker) check_assignment_target(lhs mem.NodeId) mem.TypeId {
 			if prop := c.get_property_of_type(obj_ty, patom) {
 				if can_diag {
 					if (c.store.flags(obj_ty) & tf_intersection) != 0 {
+						if c.check_intersection_conflicting_private_prop(obj_ty, patom,
+							pname, pv.name) {
+							return c.store.error_type
+						}
 						_ = c.check_union_or_intersection_prop_access_diag(obj_ty, patom,
 							pname, pv.name, true)
 					} else if prop.is_private() || prop.is_protected()
@@ -14446,6 +14645,66 @@ fn (mut c Checker) union_prop_hidden_by_visibility(members []mem.TypeId, atom me
 }
 
 @[noinline]
+fn (mut c Checker) check_intersection_conflicting_private_prop(ty mem.TypeId, atom mem.AtomId, prop_name_in string, err_node mem.NodeId) bool {
+	if err_node == mem.nil_node_id || c.flow_depth != 0 || c.is_part_worker
+		|| c.suppress_errors || (c.store.flags(ty) & tf_intersection) == 0 {
+		return false
+	}
+	d := c.store.get(ty)
+	mut found_priv := false
+	mut priv_df := mem.nil_file_id
+	mut priv_cls := mem.nil_node_id
+	for i in 0 .. d.scalar1 {
+		m := c.store.type_list_at(d.scalar0 + i)
+		rm := c.store.get_members(m) or { continue }
+		mp := c.store.find_property_in_members(rm, atom) or { continue }
+		if !mp.is_private() {
+			continue
+		}
+		rvis, rdf, rcls := c.resolve_prop_decl_visibility_ex(mp, false)
+		if rvis == 2 {
+			found_priv = true
+			priv_df = rdf
+			priv_cls = rcls
+			break
+		}
+	}
+	if !found_priv {
+		return false
+	}
+	mut found_conflict := false
+	for i in 0 .. d.scalar1 {
+		m := c.store.type_list_at(d.scalar0 + i)
+		rm := c.store.get_members(m) or { continue }
+		mp := c.store.find_property_in_members(rm, atom) or { continue }
+		_, rdf, rcls := c.resolve_prop_decl_visibility_ex(mp, false)
+		if priv_cls == mem.nil_node_id || rcls == mem.nil_node_id || rdf != priv_df
+			|| rcls != priv_cls {
+			found_conflict = true
+			break
+		}
+	}
+	if found_conflict {
+		if c.can_emit_diag() {
+			pname := if prop_name_in != '' { prop_name_in } else { c.atom_text(atom).clone() }
+			prev_len := c.file_diagnostics.len
+			c.error_at_node(err_node, 2339, pname, 'never')
+			if c.file_diagnostics.len > prev_len {
+				last_i := c.file_diagnostics.len - 1
+				if c.file_diagnostics[last_i].code == 2339 {
+					ed := c.file_diagnostics[last_i]
+					c.file_diagnostics[last_i].message_chain << diag.new_diagnostic_by_code(ed.file_id,
+						ed.file_name, ed.start, ed.length, 18032, c.type_to_string(ty),
+						pname)
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@[noinline]
 fn (mut c Checker) check_union_or_intersection_prop_access_diag(ty mem.TypeId, atom mem.AtomId, prop_name_in string, err_node mem.NodeId, is_write bool) bool {
 	if err_node == mem.nil_node_id || c.flow_depth != 0 || c.is_part_worker
 		|| c.suppress_errors {
@@ -14520,6 +14779,9 @@ fn (mut c Checker) check_union_or_intersection_prop_access_diag(ty mem.TypeId, a
 		return false
 	}
 	if (f & tf_intersection) != 0 {
+		if c.check_intersection_conflicting_private_prop(ty, atom, prop_name_in, err_node) {
+			return true
+		}
 		d := c.store.get(ty)
 		mut min_vis := u8(255)
 		mut first_p := PropertyInfo{}
@@ -14748,7 +15010,8 @@ fn (mut c Checker) check_instanceof_operands_slow(left mem.NodeId, right mem.Nod
 		c.error_at_node(left, 2358)
 	}
 	rf := c.store.flags(rhs_ty)
-	if (rf & (tf_any | tf_unknown | tf_never | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
+	if (rf & (tf_any | tf_unknown | tf_never | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0
+		|| (!c.strict_null_checks() && (rf & (tf_null | tf_undefined)) != 0) {
 		return
 	}
 	if c.is_primitive_for_instanceof_lhs(rhs_ty, 0) {

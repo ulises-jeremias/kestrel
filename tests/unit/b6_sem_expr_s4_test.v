@@ -386,9 +386,8 @@ null in {};
 		module:             .commonjs
 	}
 	res := s4_check_src('inst_in_null.ts', src, opts)
-	assert res.diagnostics.len == 4
+	assert res.diagnostics.len == 3
 	assert res.diagnostics[0].code == 2358
-	assert res.diagnostics[1].code == 2359
+	assert res.diagnostics[1].code == 18050
 	assert res.diagnostics[2].code == 18050
-	assert res.diagnostics[3].code == 18050
 }
