@@ -7105,12 +7105,308 @@ fn (mut c Checker) check_index_constraints_for_members(ty mem.TypeId, members []
 // Unused Locals & Parameters (TS6133 / TS6196) — strictly gated on compiler options
 // ============================================================================
 
+struct UnusedAtomSet {
+mut:
+	slots []u32
+	mask  u32
+	len   int
+	grow  int
+}
+
+@[direct_array_access]
+fn (mut s UnusedAtomSet) rehash(new_cap int) {
+	mut old := unsafe { s.slots }
+	mut next := mem.make_unmanaged_array[u32](new_cap, new_cap)
+	s.slots = next
+	s.mask = u32(new_cap - 1)
+	s.grow = new_cap >> 1
+	s.len = 0
+	for i in 0 .. old.len {
+		v := old[i]
+		if v != 0 {
+			mut idx := (v * u32(0x9e3779b1)) & s.mask
+			for s.slots[idx] != 0 {
+				idx = (idx + 1) & s.mask
+			}
+			s.slots[idx] = v
+			s.len++
+		}
+	}
+	if old.cap > 0 {
+		mem.free_unmanaged_array(mut old)
+	}
+}
+
+@[direct_array_access; inline]
+fn (mut s UnusedAtomSet) add(atom mem.AtomId) {
+	v := u32(atom)
+	if v == 0 {
+		return
+	}
+	if s.slots.len == 0 {
+		s.rehash(32)
+	} else if s.len >= s.grow {
+		s.rehash(s.slots.len << 1)
+	}
+	mut idx := (v * u32(0x9e3779b1)) & s.mask
+	for {
+		cur := s.slots[idx]
+		if cur == v {
+			return
+		}
+		if cur == 0 {
+			s.slots[idx] = v
+			s.len++
+			return
+		}
+		idx = (idx + 1) & s.mask
+	}
+}
+
+@[direct_array_access; inline; noalloc]
+fn (s &UnusedAtomSet) has(atom mem.AtomId) bool {
+	if s.len == 0 {
+		return false
+	}
+	v := u32(atom)
+	if v == 0 {
+		return false
+	}
+	mut idx := (v * u32(0x9e3779b1)) & s.mask
+	for {
+		cur := s.slots[idx]
+		if cur == v {
+			return true
+		}
+		if cur == 0 {
+			return false
+		}
+		idx = (idx + 1) & s.mask
+	}
+	return false
+}
+
+fn (mut s UnusedAtomSet) free() {
+	if s.slots.cap > 0 {
+		mem.free_unmanaged_array(mut s.slots)
+	}
+	s.mask = 0
+	s.len = 0
+	s.grow = 0
+}
+
+struct UnusedU64Set {
+mut:
+	slots []u64
+	mask  u32
+	len   int
+	grow  int
+}
+
+@[direct_array_access]
+fn (mut s UnusedU64Set) rehash(new_cap int) {
+	mut old := unsafe { s.slots }
+	mut next := mem.make_unmanaged_array[u64](new_cap, new_cap)
+	s.slots = next
+	s.mask = u32(new_cap - 1)
+	s.grow = new_cap >> 1
+	s.len = 0
+	for i in 0 .. old.len {
+		v := old[i]
+		if v != 0 {
+			mut h := v ^ (v >> 33)
+			h *= u64(0xff51afd7ed558ccd)
+			mut idx := u32(h ^ (h >> 33)) & s.mask
+			for s.slots[idx] != 0 {
+				idx = (idx + 1) & s.mask
+			}
+			s.slots[idx] = v
+			s.len++
+		}
+	}
+	if old.cap > 0 {
+		mem.free_unmanaged_array(mut old)
+	}
+}
+
+@[direct_array_access; inline]
+fn (mut s UnusedU64Set) add(v u64) {
+	if v == 0 {
+		return
+	}
+	if s.slots.len == 0 {
+		s.rehash(16)
+	} else if s.len >= s.grow {
+		s.rehash(s.slots.len << 1)
+	}
+	mut h := v ^ (v >> 33)
+	h *= u64(0xff51afd7ed558ccd)
+	mut idx := u32(h ^ (h >> 33)) & s.mask
+	for {
+		cur := s.slots[idx]
+		if cur == v {
+			return
+		}
+		if cur == 0 {
+			s.slots[idx] = v
+			s.len++
+			return
+		}
+		idx = (idx + 1) & s.mask
+	}
+}
+
+@[direct_array_access; inline; noalloc]
+fn (s &UnusedU64Set) has(v u64) bool {
+	if s.len == 0 || v == 0 {
+		return false
+	}
+	mut h := v ^ (v >> 33)
+	h *= u64(0xff51afd7ed558ccd)
+	mut idx := u32(h ^ (h >> 33)) & s.mask
+	for {
+		cur := s.slots[idx]
+		if cur == v {
+			return true
+		}
+		if cur == 0 {
+			return false
+		}
+		idx = (idx + 1) & s.mask
+	}
+	return false
+}
+
+fn (mut s UnusedU64Set) free() {
+	if s.slots.cap > 0 {
+		mem.free_unmanaged_array(mut s.slots)
+	}
+	s.mask = 0
+	s.len = 0
+	s.grow = 0
+}
+
 struct UnusedCheckState {
 mut:
-	used_syms         map[u64]bool
-	used_priv_members map[string]bool
-	priv_names        map[string]bool
-	exported_syms     map[u64]bool
+	sym_base           u32
+	sym_len            u32
+	used_local         []u8
+	used_ext           UnusedU64Set
+	exp_local          []u8
+	exp_ext            UnusedU64Set
+	cand_atoms         UnusedAtomSet
+	priv_atoms         UnusedAtomSet
+	used_priv_keys     UnusedU64Set
+	priv_non_ident     map[string]bool
+	used_priv_str      map[string]bool
+	has_cand_decls     bool
+	has_priv_names     bool
+	has_non_ident_priv bool
+	check_locals       bool
+	check_params       bool
+}
+
+@[direct_array_access; inline]
+fn (mut st UnusedCheckState) mark_sym_used_id(sym_id GlobalSymbolId) {
+	if sym_id == nil_global_symbol_id {
+		return
+	}
+	id := u32(sym_id)
+	if st.sym_len > 0 && id >= st.sym_base {
+		rel := id - st.sym_base
+		if rel < st.sym_len {
+			st.used_local[rel >> 3] |= u8(1) << u8(rel & 7)
+			return
+		}
+	}
+	st.used_ext.add(u64(id))
+}
+
+@[direct_array_access; inline; noalloc]
+fn (st &UnusedCheckState) is_sym_used(sym_id GlobalSymbolId) bool {
+	if sym_id == nil_global_symbol_id {
+		return false
+	}
+	id := u32(sym_id)
+	if st.sym_len > 0 && id >= st.sym_base {
+		rel := id - st.sym_base
+		if rel < st.sym_len {
+			return (st.used_local[rel >> 3] & (u8(1) << u8(rel & 7))) != 0
+		}
+	}
+	return st.used_ext.has(u64(id))
+}
+
+@[direct_array_access; inline]
+fn (mut st UnusedCheckState) mark_sym_exported(sym_id GlobalSymbolId) {
+	if sym_id == nil_global_symbol_id {
+		return
+	}
+	id := u32(sym_id)
+	if st.sym_len > 0 && id >= st.sym_base {
+		rel := id - st.sym_base
+		if rel < st.sym_len {
+			if st.exp_local.len == 0 {
+				nbytes := int((st.sym_len + 7) >> 3)
+				st.exp_local = mem.make_unmanaged_array[u8](nbytes, nbytes)
+			}
+			st.exp_local[rel >> 3] |= u8(1) << u8(rel & 7)
+			return
+		}
+	}
+	st.exp_ext.add(u64(id))
+}
+
+@[direct_array_access; inline; noalloc]
+fn (st &UnusedCheckState) is_sym_exported(sym_id GlobalSymbolId) bool {
+	if sym_id == nil_global_symbol_id {
+		return false
+	}
+	id := u32(sym_id)
+	if st.sym_len > 0 && id >= st.sym_base {
+		rel := id - st.sym_base
+		if rel < st.sym_len {
+			if st.exp_local.len == 0 {
+				return false
+			}
+			return (st.exp_local[rel >> 3] & (u8(1) << u8(rel & 7))) != 0
+		}
+	}
+	return st.exp_ext.has(u64(id))
+}
+
+@[inline]
+fn (mut st UnusedCheckState) add_cand_name_node(tree &ast.AstTree, nm mem.NodeId) {
+	if nm == mem.nil_node_id {
+		return
+	}
+	if tree.kind(nm) == .identifier {
+		atom := tree.identifier_atom(nm)
+		if atom != mem.empty_atom_id {
+			st.cand_atoms.add(atom)
+			st.has_cand_decls = true
+		}
+	}
+}
+
+fn (mut st UnusedCheckState) free() {
+	if st.used_local.cap > 0 {
+		mem.free_unmanaged_array(mut st.used_local)
+	}
+	if st.exp_local.cap > 0 {
+		mem.free_unmanaged_array(mut st.exp_local)
+	}
+	st.used_ext.free()
+	st.exp_ext.free()
+	st.cand_atoms.free()
+	st.priv_atoms.free()
+	st.used_priv_keys.free()
+	if st.has_non_ident_priv {
+		unsafe {
+			st.priv_non_ident.free()
+			st.used_priv_str.free()
+		}
+	}
 }
 
 @[noinline]
@@ -7118,47 +7414,401 @@ fn (mut c Checker) check_unused_identifiers_in_file() {
 	if c.sf.root == mem.nil_node_id || isnil(c.bf) {
 		return
 	}
-	mut st := UnusedCheckState{}
-	c.collect_priv_member_names(c.sf.root, mut st)
-	c.collect_unused_refs_in_node(c.sf.root, mut st)
+	mut sym_base := u32(0)
+	mut sym_len := u32(0)
+	if c.file_idx >= 0 && c.file_idx < c.env.files.len
+		&& voidptr(c.env.files[c.file_idx]) == voidptr(c.sf)
+		&& c.file_idx < c.env.file_sym_base.len && c.file_idx < c.env.file_sym_len.len {
+		sym_base = c.env.file_sym_base[c.file_idx]
+		sym_len = c.env.file_sym_len[c.file_idx]
+	}
+	mut st := UnusedCheckState{
+		sym_base:     sym_base
+		sym_len:      sym_len
+		check_locals: c.env.options.no_unused_locals == .ts_true
+		check_params: c.env.options.no_unused_parameters == .ts_true
+	}
 	in_ext_mod := binder.is_external_module(c.sf)
-	c.check_unused_in_node(c.sf.root, in_ext_mod, mut st)
-}
-
-fn (mut c Checker) collect_priv_member_names(node mem.NodeId, mut st UnusedCheckState) {
-	if node == mem.nil_node_id {
+	c.collect_unused_decls(c.sf.root, in_ext_mod, mut st)
+	if !st.has_cand_decls && !st.has_priv_names {
+		st.free()
 		return
 	}
-	k := c.sf.kind(node)
-	if k == .class_declaration || k == .class_expression {
-		cd := c.sf.tree.as_class_decl(node)
-		members := c.sf.tree.list_slice(cd.members)
-		for m in members {
-			mk := c.sf.kind(m)
-			if mk == .constructor {
-				for p in c.sf.tree.list_slice(c.sf.tree.parameters_of(m)) {
-					if (c.sf.tree.modifier_flags_of(p) & ast.mf_private) != 0 {
-						pn := c.sf.tree.name_of(p)
-						if pn != mem.nil_node_id {
-							st.priv_names[c.get_property_name_text(pn)] = true
-						}
-					}
-				}
-			} else if mk in [.property_declaration, .method_declaration, .get_accessor, .set_accessor] {
-				mn := c.sf.tree.name_of(m)
-				if mn != mem.nil_node_id && ((c.sf.tree.modifier_flags_of(m) & ast.mf_private) != 0
-					|| c.sf.kind(mn) == .private_identifier) {
-					st.priv_names[c.get_property_name_text(mn)] = true
-				}
+	if st.has_cand_decls && sym_len > 0 {
+		nbytes := int((sym_len + 7) >> 3)
+		st.used_local = mem.make_unmanaged_array[u8](nbytes, nbytes)
+	}
+	if st.has_cand_decls {
+		// Include every local alias symbol name so referencing an exported alias still
+		// marks its resolved target symbol as used via mark_unused_sym_used.
+		for i in 1 .. c.bf.symbols.items.len {
+			sym := unsafe { &c.bf.symbols.items[i] }
+			if (sym.flags & binder.sym_alias) != 0 && sym.name_atom != mem.empty_atom_id {
+				st.cand_atoms.add(sym.name_atom)
 			}
 		}
 	}
-	children := ast.collect_children(&c.sf.tree, node)
-	for ch in children {
-		c.collect_priv_member_names(ch, mut st)
+	c.collect_unused_refs_in_node(c.sf.root, mut st)
+	if st.has_cand_decls || st.has_priv_names {
+		c.check_unused_in_node(c.sf.root, in_ext_mod, mut st)
 	}
-	unsafe {
-		children.free()
+	st.free()
+}
+
+fn (mut c Checker) collect_unused_binding_atoms(pat mem.NodeId, allow_underscore bool, mut st UnusedCheckState) {
+	elems := c.sf.tree.list_slice(c.sf.tree.elements_of(pat))
+	is_obj_pat := c.sf.kind(pat) == .object_binding_pattern
+	for el in elems {
+		nm := c.sf.tree.name_of(el)
+		if nm == mem.nil_node_id {
+			continue
+		}
+		if binder.is_binding_pattern(c.sf, nm) {
+			c.collect_unused_binding_atoms(nm, allow_underscore, mut st)
+			continue
+		}
+		prop_n := c.sf.tree.get_node_field_row(el, &ast.slot_property_name)
+		el_allow_under := allow_underscore || !is_obj_pat || prop_n != mem.nil_node_id
+		if el_allow_under && c.is_unused_underscore_name(nm) {
+			continue
+		}
+		st.add_cand_name_node(&c.sf.tree, nm)
+	}
+}
+
+fn (mut c Checker) collect_unused_decl_list_atoms(decl_list mem.NodeId, allow_under bool, mut st UnusedCheckState) {
+	if decl_list == mem.nil_node_id {
+		return
+	}
+	for d in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(decl_list, &ast.slot_declarations)) {
+		nm := c.sf.tree.name_of(d)
+		if nm == mem.nil_node_id {
+			continue
+		}
+		if binder.is_binding_pattern(c.sf, nm) {
+			c.collect_unused_binding_atoms(nm, allow_under, mut st)
+		} else if !allow_under || !c.is_unused_underscore_name(nm) {
+			st.add_cand_name_node(&c.sf.tree, nm)
+		}
+	}
+}
+
+fn (mut c Checker) collect_unused_tparams_atoms(tparams_list mem.NodeListId, mut st UnusedCheckState) {
+	if !st.check_params || tparams_list <= mem.empty_node_list_id {
+		return
+	}
+	for tp in c.sf.tree.list_slice(tparams_list) {
+		nm := c.sf.tree.name_of(tp)
+		if !c.is_unused_underscore_name(nm) {
+			st.add_cand_name_node(&c.sf.tree, nm)
+		}
+	}
+}
+
+fn (mut c Checker) collect_unused_params_atoms(params_list mem.NodeListId, mut st UnusedCheckState) {
+	if !st.check_params || params_list <= mem.empty_node_list_id {
+		return
+	}
+	for p in c.sf.tree.list_slice(params_list) {
+		p_mods := c.sf.tree.modifier_flags_of(p)
+		if (p_mods & (ast.mf_public | ast.mf_private | ast.mf_protected | ast.mf_readonly)) != 0 {
+			continue
+		}
+		nm := c.sf.tree.name_of(p)
+		if nm == mem.nil_node_id {
+			continue
+		}
+		if binder.is_binding_pattern(c.sf, nm) {
+			c.collect_unused_binding_atoms(nm, true, mut st)
+			continue
+		}
+		if c.is_unused_underscore_name(nm) {
+			continue
+		}
+		if c.sf.kind(nm) == .identifier && c.sf.tree.identifier_text(nm) == 'this' {
+			continue
+		}
+		st.add_cand_name_node(&c.sf.tree, nm)
+	}
+}
+
+fn (mut c Checker) record_priv_member_name(mn mem.NodeId, mut st UnusedCheckState) {
+	if mn == mem.nil_node_id {
+		return
+	}
+	mk := c.sf.kind(mn)
+	if mk == .identifier || mk == .private_identifier {
+		atom := c.sf.tree.identifier_atom(mn)
+		if atom != mem.empty_atom_id {
+			st.priv_atoms.add(atom)
+			st.has_priv_names = true
+		}
+		return
+	}
+	pname := c.get_property_name_text(mn)
+	if pname != '' {
+		st.priv_non_ident[pname] = true
+		st.has_non_ident_priv = true
+		st.has_priv_names = true
+	}
+}
+
+@[direct_array_access]
+fn (mut c Checker) collect_unused_decls(node mem.NodeId, in_local_scope bool, mut st UnusedCheckState) {
+	if node == mem.nil_node_id {
+		return
+	}
+	if (c.sf.tree.flags(node) & ast.nf_ambient) != 0 {
+		return
+	}
+	k := c.sf.kind(node)
+	match k {
+		.import_declaration {
+			if st.check_locals {
+				ic := c.sf.tree.get_node_field_row(node, &ast.slot_import_clause)
+				if ic != mem.nil_node_id {
+					iv := c.sf.tree.as_import_clause(ic)
+					if iv.name != mem.nil_node_id && !c.is_unused_underscore_name(iv.name) {
+						st.add_cand_name_node(&c.sf.tree, iv.name)
+					}
+					if iv.named_bindings != mem.nil_node_id {
+						nbk := c.sf.kind(iv.named_bindings)
+						if nbk == .namespace_import {
+							nm := c.sf.tree.name_of(iv.named_bindings)
+							if !c.is_unused_underscore_name(nm) {
+								st.add_cand_name_node(&c.sf.tree, nm)
+							}
+						} else if nbk == .named_imports {
+							for sp in c.sf.tree.list_slice(c.sf.tree.elements_of(iv.named_bindings)) {
+								nm := c.sf.tree.name_of(sp)
+								if !c.is_unused_underscore_name(nm) {
+									st.add_cand_name_node(&c.sf.tree, nm)
+								}
+							}
+						}
+					}
+				}
+			}
+			return
+		}
+		.import_equals_declaration {
+			if st.check_locals && (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
+				nm := c.sf.tree.name_of(node)
+				if nm != mem.nil_node_id && !c.is_unused_underscore_name(nm) {
+					st.add_cand_name_node(&c.sf.tree, nm)
+				}
+			}
+			return
+		}
+		.variable_statement {
+			if in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
+				dl := c.sf.tree.get_node_field_row(node, &ast.slot_declaration_list)
+				is_using := dl != mem.nil_node_id && (c.sf.tree.flags(dl) & ast.nf_using) != 0
+				c.collect_unused_decl_list_atoms(dl, is_using, mut st)
+			}
+		}
+		.for_statement, .for_in_statement, .for_of_statement {
+			if st.check_locals {
+				init_n := c.sf.tree.initializer_of(node)
+				if init_n != mem.nil_node_id && c.sf.kind(init_n) == .variable_declaration_list {
+					is_using := (c.sf.tree.flags(init_n) & ast.nf_using) != 0
+					c.collect_unused_decl_list_atoms(init_n, k != .for_statement || is_using, mut
+						st)
+				}
+			}
+			cls := c.sf.tree.class(node)
+			mut walk := ast.class_walk[cls]
+			mut slot_idx := 0
+			for walk != 0 {
+				code := u8(walk & 0xf)
+				val := c.sf.tree.slot(node, slot_idx)
+				if val != 0 {
+					if code == ast.walk_node_list || code == ast.walk_modifier_list
+						|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+						list_id := mem.NodeListId(val)
+						if list_id > mem.empty_node_list_id {
+							meta := c.sf.tree.list_meta(list_id)
+							start := int(meta.start)
+							end := start + int(meta.len)
+							for li in start .. end {
+								ch := c.sf.tree.list_nodes[li]
+								if ch != mem.nil_node_id {
+									c.collect_unused_decls(ch, true, mut st)
+								}
+							}
+						}
+					} else if code != ast.walk_stop {
+						c.collect_unused_decls(mem.NodeId(val), true, mut st)
+					}
+				}
+				walk >>= 4
+				slot_idx++
+			}
+			return
+		}
+		.catch_clause, .block, .module_block, .case_block {
+			cls := c.sf.tree.class(node)
+			mut walk := ast.class_walk[cls]
+			mut slot_idx := 0
+			for walk != 0 {
+				code := u8(walk & 0xf)
+				val := c.sf.tree.slot(node, slot_idx)
+				if val != 0 {
+					if code == ast.walk_node_list || code == ast.walk_modifier_list
+						|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+						list_id := mem.NodeListId(val)
+						if list_id > mem.empty_node_list_id {
+							meta := c.sf.tree.list_meta(list_id)
+							start := int(meta.start)
+							end := start + int(meta.len)
+							for li in start .. end {
+								ch := c.sf.tree.list_nodes[li]
+								if ch != mem.nil_node_id {
+									c.collect_unused_decls(ch, true, mut st)
+								}
+							}
+						}
+					} else if code != ast.walk_stop {
+						c.collect_unused_decls(mem.NodeId(val), true, mut st)
+					}
+				}
+				walk >>= 4
+				slot_idx++
+			}
+			return
+		}
+		.module_declaration {
+			if in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
+				nm := c.sf.tree.name_of(node)
+				if nm != mem.nil_node_id && c.sf.kind(nm) == .identifier {
+					st.add_cand_name_node(&c.sf.tree, nm)
+				}
+			}
+			body := c.sf.tree.body_of(node)
+			if body != mem.nil_node_id {
+				c.collect_unused_decls(body, true, mut st)
+			}
+			return
+		}
+		.function_declaration, .function_expression, .arrow_function, .method_declaration,
+		.get_accessor, .set_accessor, .constructor {
+			if k == .function_declaration && in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
+				st.add_cand_name_node(&c.sf.tree, c.sf.tree.name_of(node))
+			}
+			if st.check_params {
+				c.collect_unused_tparams_atoms(c.sf.tree.type_parameters_of(node), mut st)
+			}
+			body := c.sf.tree.body_of(node)
+			if body != mem.nil_node_id {
+				if st.check_params {
+					c.collect_unused_params_atoms(c.sf.tree.parameters_of(node), mut st)
+				}
+				c.collect_unused_decls(body, true, mut st)
+			}
+			return
+		}
+		.class_declaration, .class_expression {
+			if k == .class_declaration && in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
+				st.add_cand_name_node(&c.sf.tree, c.sf.tree.name_of(node))
+			}
+			cd := c.sf.tree.as_class_decl(node)
+			if st.check_params {
+				c.collect_unused_tparams_atoms(cd.type_parameters, mut st)
+			}
+			members := c.sf.tree.list_slice(cd.members)
+			for m in members {
+				mk := c.sf.kind(m)
+				if mk == .constructor {
+					for p in c.sf.tree.list_slice(c.sf.tree.parameters_of(m)) {
+						if (c.sf.tree.modifier_flags_of(p) & ast.mf_private) != 0 {
+							c.record_priv_member_name(c.sf.tree.name_of(p), mut st)
+						}
+					}
+				} else if mk in [.property_declaration, .method_declaration, .get_accessor,
+					.set_accessor] {
+					mn := c.sf.tree.name_of(m)
+					if mn != mem.nil_node_id && ((c.sf.tree.modifier_flags_of(m) & ast.mf_private) != 0
+						|| c.sf.kind(mn) == .private_identifier) {
+						c.record_priv_member_name(mn, mut st)
+					}
+				}
+				c.collect_unused_decls(m, true, mut st)
+			}
+			return
+		}
+		.interface_declaration, .type_alias_declaration, .enum_declaration {
+			if in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
+				st.add_cand_name_node(&c.sf.tree, c.sf.tree.name_of(node))
+			}
+			if k != .enum_declaration && st.check_params {
+				c.collect_unused_tparams_atoms(c.sf.tree.type_parameters_of(node), mut st)
+			}
+			if k == .interface_declaration {
+				id := c.sf.tree.as_interface_decl(node)
+				for m in c.sf.tree.list_slice(id.members) {
+					c.collect_unused_decls(m, true, mut st)
+				}
+			} else if k == .type_alias_declaration {
+				ta := c.sf.tree.as_type_alias_decl(node)
+				c.collect_unused_decls(ta.type_node, true, mut st)
+			}
+			return
+		}
+		.method_signature, .call_signature, .construct_signature, .function_type,
+		.constructor_type {
+			if st.check_params {
+				c.collect_unused_tparams_atoms(c.sf.tree.type_parameters_of(node), mut st)
+			}
+		}
+		.infer_type {
+			if st.check_params {
+				tp := c.sf.tree.get_node_field_row(node, &ast.slot_type_parameter)
+				if tp != mem.nil_node_id {
+					nm := c.sf.tree.name_of(tp)
+					if !c.is_unused_underscore_name(nm) {
+						st.add_cand_name_node(&c.sf.tree, nm)
+					}
+				}
+			}
+			return
+		}
+		else {}
+	}
+	cls := c.sf.tree.class(node)
+	mut walk := ast.class_walk[cls]
+	if walk == 0 {
+		return
+	}
+	mut slot_idx := 0
+	for walk != 0 {
+		code := u8(walk & 0xf)
+		val := c.sf.tree.slot(node, slot_idx)
+		if val != 0 {
+			if code == ast.walk_node_list || code == ast.walk_modifier_list
+				|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+				list_id := mem.NodeListId(val)
+				if list_id > mem.empty_node_list_id {
+					meta := c.sf.tree.list_meta(list_id)
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for li in start .. end {
+						ch := c.sf.tree.list_nodes[li]
+						if ch != mem.nil_node_id {
+							c.collect_unused_decls(ch, in_local_scope, mut st)
+						}
+					}
+				}
+			} else if code != ast.walk_stop {
+				c.collect_unused_decls(mem.NodeId(val), in_local_scope, mut st)
+			}
+		}
+		walk >>= 4
+		slot_idx++
 	}
 }
 
@@ -7166,11 +7816,11 @@ fn (mut c Checker) mark_unused_sym_used(sym_id GlobalSymbolId, mut st UnusedChec
 	if sym_id == nil_global_symbol_id {
 		return
 	}
-	st.used_syms[u64(sym_id)] = true
+	st.mark_sym_used_id(sym_id)
 	if (c.env.symbol_flags(sym_id) & binder.sym_alias) != 0 {
 		resolved := c.resolve_alias(sym_id)
 		if resolved != nil_global_symbol_id {
-			st.used_syms[u64(resolved)] = true
+			st.mark_sym_used_id(resolved)
 		}
 	}
 }
@@ -7179,24 +7829,61 @@ fn (mut c Checker) mark_priv_member_access(expr_node mem.NodeId, name_node mem.N
 	if name_node == mem.nil_node_id {
 		return
 	}
-	pname := c.get_property_name_text(name_node)
-	if pname == '' {
+	nk := c.sf.kind(name_node)
+	is_priv_id := nk == .private_identifier
+	if !st.has_priv_names && !is_priv_id {
 		return
 	}
-	is_priv_id := c.sf.kind(name_node) == .private_identifier
-	if !is_priv_id && !st.priv_names[pname] {
+	if nk == .identifier || is_priv_id {
+		atom := c.sf.tree.identifier_atom(name_node)
+		if atom == mem.empty_atom_id {
+			return
+		}
+		if !is_priv_id && !st.priv_atoms.has(atom) {
+			return
+		}
+		unw := binder.skip_parentheses(c.sf, expr_node)
+		if unw != mem.nil_node_id && c.sf.kind(unw) in [.this_keyword, .super_keyword] {
+			mut cls := binder.get_containing_class(c.sf, expr_node)
+			if is_priv_id {
+				for cls != mem.nil_node_id {
+					st.used_priv_keys.add((u64(cls) << 32) | u64(atom))
+					cls = binder.get_containing_class(c.sf, c.sf.tree.parent(cls))
+				}
+			} else if cls != mem.nil_node_id {
+				st.used_priv_keys.add((u64(cls) << 32) | u64(atom))
+			}
+			return
+		}
+		prev_sup := c.suppress_errors
+		prev_hit := c.suppressed_diag_hit
+		c.suppress_errors = true
+		lhs_ty := c.check_expression(expr_node)
+		c.suppress_errors = prev_sup
+		c.suppressed_diag_hit = prev_hit || c.suppressed_diag_hit
+		if lhs_ty != mem.nil_type_id {
+			lsym := c.store.get(lhs_ty).symbol_id()
+			if lsym != nil_global_symbol_id {
+				cs := c.env.get_symbol_compact(lsym)
+				if cs.value_file == c.sf.file_id && cs.value_decl != mem.nil_node_id {
+					st.used_priv_keys.add((u64(cs.value_decl) << 32) | u64(atom))
+				}
+			}
+		}
+		return
+	}
+	if !st.has_non_ident_priv {
+		return
+	}
+	pname := c.get_property_name_text(name_node)
+	if pname == '' || !st.priv_non_ident[pname] {
 		return
 	}
 	unw := binder.skip_parentheses(c.sf, expr_node)
 	if unw != mem.nil_node_id && c.sf.kind(unw) in [.this_keyword, .super_keyword] {
-		mut cls := binder.get_containing_class(c.sf, expr_node)
-		if is_priv_id {
-			for cls != mem.nil_node_id {
-				st.used_priv_members['${cls}:${pname}'] = true
-				cls = binder.get_containing_class(c.sf, c.sf.tree.parent(cls))
-			}
-		} else if cls != mem.nil_node_id {
-			st.used_priv_members['${cls}:${pname}'] = true
+		cls := binder.get_containing_class(c.sf, expr_node)
+		if cls != mem.nil_node_id {
+			st.used_priv_str['${cls}:${pname}'] = true
 		}
 		return
 	}
@@ -7211,13 +7898,13 @@ fn (mut c Checker) mark_priv_member_access(expr_node mem.NodeId, name_node mem.N
 		if lsym != nil_global_symbol_id {
 			cs := c.env.get_symbol_compact(lsym)
 			if cs.value_file == c.sf.file_id && cs.value_decl != mem.nil_node_id {
-				st.used_priv_members['${cs.value_decl}:${pname}'] = true
+				st.used_priv_str['${cs.value_decl}:${pname}'] = true
 			}
 		}
 	}
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedCheckState) {
 	if node == mem.nil_node_id {
 		return
@@ -7225,9 +7912,9 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 	k := c.sf.kind(node)
 	match k {
 		.identifier {
-			txt := c.sf.tree.identifier_text(node)
-			if txt != '' {
-				sym_id := c.resolve_name(node, txt, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
+			atom := c.sf.tree.identifier_atom(node)
+			if atom != mem.empty_atom_id && st.cand_atoms.has(atom) {
+				sym_id := c.resolve_name_atom(node, atom, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
 				c.mark_unused_sym_used(sym_id, mut st)
 			}
 			return
@@ -7255,7 +7942,9 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 		.property_access_expression {
 			pa := c.sf.tree.as_property_access_expr(node)
 			c.collect_unused_refs_in_node(pa.expression, mut st)
-			c.mark_priv_member_access(pa.expression, pa.name, mut st)
+			if st.has_priv_names || c.sf.kind(pa.name) == .private_identifier {
+				c.mark_priv_member_access(pa.expression, pa.name, mut st)
+			}
 			return
 		}
 		.qualified_name {
@@ -7267,9 +7956,11 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 			tr := c.sf.tree.as_type_reference(node)
 			if tr.type_name != mem.nil_node_id {
 				if c.sf.kind(tr.type_name) == .identifier {
-					txt := c.sf.tree.identifier_text(tr.type_name)
-					sym_id := c.resolve_name(tr.type_name, txt, binder.sym_type | binder.sym_namespace | binder.sym_alias)
-					c.mark_unused_sym_used(sym_id, mut st)
+					atom := c.sf.tree.identifier_atom(tr.type_name)
+					if atom != mem.empty_atom_id && st.cand_atoms.has(atom) {
+						sym_id := c.resolve_name_atom(tr.type_name, atom, binder.sym_type | binder.sym_namespace | binder.sym_alias)
+						c.mark_unused_sym_used(sym_id, mut st)
+					}
 				} else {
 					c.collect_unused_refs_in_node(tr.type_name, mut st)
 				}
@@ -7284,9 +7975,11 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 			en := c.sf.tree.get_node_field_row(node, &ast.slot_expr_name)
 			if en != mem.nil_node_id {
 				if c.sf.kind(en) == .identifier {
-					txt := c.sf.tree.identifier_text(en)
-					sym_id := c.resolve_name(en, txt, binder.sym_value | binder.sym_namespace | binder.sym_alias)
-					c.mark_unused_sym_used(sym_id, mut st)
+					atom := c.sf.tree.identifier_atom(en)
+					if atom != mem.empty_atom_id && st.cand_atoms.has(atom) {
+						sym_id := c.resolve_name_atom(en, atom, binder.sym_value | binder.sym_namespace | binder.sym_alias)
+						c.mark_unused_sym_used(sym_id, mut st)
+					}
 				} else {
 					c.collect_unused_refs_in_node(en, mut st)
 				}
@@ -7299,9 +7992,11 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 		.shorthand_property_assignment {
 			nm := c.sf.tree.name_of(node)
 			if nm != mem.nil_node_id && c.sf.kind(nm) == .identifier {
-				txt := c.sf.tree.identifier_text(nm)
-				sym_id := c.resolve_name(nm, txt, binder.sym_value | binder.sym_alias)
-				c.mark_unused_sym_used(sym_id, mut st)
+				atom := c.sf.tree.identifier_atom(nm)
+				if atom != mem.empty_atom_id && st.cand_atoms.has(atom) {
+					sym_id := c.resolve_name_atom(nm, atom, binder.sym_value | binder.sym_alias)
+					c.mark_unused_sym_used(sym_id, mut st)
+				}
 			}
 			return
 		}
@@ -7332,13 +8027,21 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 					local_name := c.sf.tree.name_of(sp)
 					t_node := if prop_name != mem.nil_node_id { prop_name } else { local_name }
 					if t_node != mem.nil_node_id {
-						tname := c.sf.tree.text_of(t_node)
-						if tname != '' {
-							sym_id := c.resolve_name(sp, tname, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
-							c.mark_unused_sym_used(sym_id, mut st)
-							if sym_id != nil_global_symbol_id {
-								st.exported_syms[u64(sym_id)] = true
+						mut sym_id := nil_global_symbol_id
+						if c.sf.kind(t_node) == .identifier {
+							atom := c.sf.tree.identifier_atom(t_node)
+							if atom != mem.empty_atom_id && st.cand_atoms.has(atom) {
+								sym_id = c.resolve_name_atom(sp, atom, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
 							}
+						} else {
+							tname := c.sf.tree.text_of(t_node)
+							if tname != '' {
+								sym_id = c.resolve_name(sp, tname, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias)
+							}
+						}
+						if sym_id != nil_global_symbol_id {
+							c.mark_unused_sym_used(sym_id, mut st)
+							st.mark_sym_exported(sym_id)
 						}
 					}
 				}
@@ -7351,31 +8054,87 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 		.constructor, .class_declaration, .class_expression, .interface_declaration,
 		.type_alias_declaration, .enum_declaration, .module_declaration, .labeled_statement {
 			nm := c.sf.tree.name_of(node)
-			children := ast.collect_children(&c.sf.tree, node)
-			for ch in children {
-				if ch == nm {
-					if c.sf.kind(ch) == .computed_property_name {
-						c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut st)
-					} else if binder.is_binding_pattern(c.sf, ch) {
-						c.collect_unused_refs_in_node(ch, mut st)
+			cls := c.sf.tree.class(node)
+			mut walk := ast.class_walk[cls]
+			mut slot_idx := 0
+			for walk != 0 {
+				code := u8(walk & 0xf)
+				val := c.sf.tree.slot(node, slot_idx)
+				if val != 0 {
+					if code == ast.walk_node_list || code == ast.walk_modifier_list
+						|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+						list_id := mem.NodeListId(val)
+						if list_id > mem.empty_node_list_id {
+							meta := c.sf.tree.list_meta(list_id)
+							start := int(meta.start)
+							end := start + int(meta.len)
+							for li in start .. end {
+								ch := c.sf.tree.list_nodes[li]
+								if ch == mem.nil_node_id {
+									continue
+								}
+								if ch == nm {
+									if c.sf.kind(ch) == .computed_property_name {
+										c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut
+											st)
+									} else if binder.is_binding_pattern(c.sf, ch) {
+										c.collect_unused_refs_in_node(ch, mut st)
+									}
+									continue
+								}
+								c.collect_unused_refs_in_node(ch, mut st)
+							}
+						}
+					} else if code != ast.walk_stop {
+						ch := mem.NodeId(val)
+						if ch == nm {
+							if c.sf.kind(ch) == .computed_property_name {
+								c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut st)
+							} else if binder.is_binding_pattern(c.sf, ch) {
+								c.collect_unused_refs_in_node(ch, mut st)
+							}
+						} else {
+							c.collect_unused_refs_in_node(ch, mut st)
+						}
 					}
-					continue
 				}
-				c.collect_unused_refs_in_node(ch, mut st)
-			}
-			unsafe {
-				children.free()
+				walk >>= 4
+				slot_idx++
 			}
 			return
 		}
 		else {}
 	}
-	children := ast.collect_children(&c.sf.tree, node)
-	for ch in children {
-		c.collect_unused_refs_in_node(ch, mut st)
+	cls := c.sf.tree.class(node)
+	mut walk := ast.class_walk[cls]
+	if walk == 0 {
+		return
 	}
-	unsafe {
-		children.free()
+	mut slot_idx := 0
+	for walk != 0 {
+		code := u8(walk & 0xf)
+		val := c.sf.tree.slot(node, slot_idx)
+		if val != 0 {
+			if code == ast.walk_node_list || code == ast.walk_modifier_list
+				|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+				list_id := mem.NodeListId(val)
+				if list_id > mem.empty_node_list_id {
+					meta := c.sf.tree.list_meta(list_id)
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for li in start .. end {
+						ch := c.sf.tree.list_nodes[li]
+						if ch != mem.nil_node_id {
+							c.collect_unused_refs_in_node(ch, mut st)
+						}
+					}
+				}
+			} else if code != ast.walk_stop {
+				c.collect_unused_refs_in_node(mem.NodeId(val), mut st)
+			}
+		}
+		walk >>= 4
+		slot_idx++
 	}
 }
 
@@ -7392,7 +8151,7 @@ fn (mut c Checker) is_symbol_unused(decl_node mem.NodeId, st &UnusedCheckState) 
 	if sym_id == nil_global_symbol_id {
 		return false
 	}
-	if st.used_syms[u64(sym_id)] || st.exported_syms[u64(sym_id)] {
+	if st.is_sym_used(sym_id) || st.is_sym_exported(sym_id) {
 		return false
 	}
 	cs := c.env.get_symbol_compact(sym_id)
@@ -7402,8 +8161,17 @@ fn (mut c Checker) is_symbol_unused(decl_node mem.NodeId, st &UnusedCheckState) 
 	return true
 }
 
+fn (mut c Checker) is_priv_member_used(cls_node mem.NodeId, name_node mem.NodeId, pname string, st &UnusedCheckState) bool {
+	nk := c.sf.kind(name_node)
+	if nk == .identifier || nk == .private_identifier {
+		atom := c.sf.tree.identifier_atom(name_node)
+		return st.used_priv_keys.has((u64(cls_node) << 32) | u64(atom))
+	}
+	return st.has_non_ident_priv && st.used_priv_str['${cls_node}:${pname}']
+}
+
 fn (mut c Checker) check_unused_type_params(tparams_list mem.NodeListId, mut st UnusedCheckState) {
-	if c.env.options.no_unused_parameters != .ts_true || tparams_list <= mem.empty_node_list_id {
+	if !st.check_params || tparams_list <= mem.empty_node_list_id {
 		return
 	}
 	tparams := c.sf.tree.list_slice(tparams_list)
@@ -7416,6 +8184,9 @@ fn (mut c Checker) check_unused_type_params(tparams_list mem.NodeListId, mut st 
 		if !c.is_unused_underscore_name(nm) && c.is_symbol_unused(tp, &st) {
 			unused_list << tp
 		}
+	}
+	if unused_list.len == 0 {
+		return
 	}
 	if tparams.len > 1 && unused_list.len == tparams.len {
 		start_pos := c.sf.pos(tparams[0])
@@ -7464,6 +8235,9 @@ fn (mut c Checker) check_unused_binding_pattern(pat mem.NodeId, allow_underscore
 			unused << el
 		}
 	}
+	if unused.len == 0 {
+		return
+	}
 	if checked_cnt > 1 && unused.len == checked_cnt && unused.len == elems.len {
 		c.error_at_node(pat, 6198)
 	} else {
@@ -7478,7 +8252,7 @@ fn (mut c Checker) check_unused_binding_pattern(pat mem.NodeId, allow_underscore
 }
 
 fn (mut c Checker) check_unused_var_decl_list(decl_list mem.NodeId, is_for_in_of bool, is_using bool, mut st UnusedCheckState) {
-	if c.env.options.no_unused_locals != .ts_true || decl_list == mem.nil_node_id {
+	if !st.check_locals || decl_list == mem.nil_node_id {
 		return
 	}
 	decls := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(decl_list, &ast.slot_declarations))
@@ -7509,6 +8283,9 @@ fn (mut c Checker) check_unused_var_decl_list(decl_list mem.NodeId, is_for_in_of
 			all_unused = false
 		}
 	}
+	if unused.len == 0 {
+		return
+	}
 	if decls.len > 1 && all_unused && unused.len == decls.len {
 		c.error_at_node(decl_list, 6199)
 	} else {
@@ -7523,7 +8300,7 @@ fn (mut c Checker) check_unused_var_decl_list(decl_list mem.NodeId, is_for_in_of
 }
 
 fn (mut c Checker) check_unused_params(params_list mem.NodeListId, mut st UnusedCheckState) {
-	if c.env.options.no_unused_parameters != .ts_true || params_list <= mem.empty_node_list_id {
+	if !st.check_params || params_list <= mem.empty_node_list_id {
 		return
 	}
 	params := c.sf.tree.list_slice(params_list)
@@ -7553,7 +8330,7 @@ fn (mut c Checker) check_unused_params(params_list mem.NodeListId, mut st Unused
 }
 
 fn (mut c Checker) check_unused_class_members(cls_node mem.NodeId, members []mem.NodeId, mut st UnusedCheckState) {
-	if c.env.options.no_unused_locals != .ts_true {
+	if !st.check_locals || !st.has_priv_names {
 		return
 	}
 	for m in members {
@@ -7564,7 +8341,7 @@ fn (mut c Checker) check_unused_class_members(cls_node mem.NodeId, members []mem
 					pn := c.sf.tree.name_of(p)
 					if pn != mem.nil_node_id && !binder.is_binding_pattern(c.sf, pn) {
 						pname := c.get_property_name_text(pn)
-						if pname != '' && !st.used_priv_members['${cls_node}:${pname}'] {
+						if pname != '' && !c.is_priv_member_used(cls_node, pn, pname, &st) {
 							c.error_at_node(pn, 6133, pname)
 						}
 					}
@@ -7605,14 +8382,14 @@ fn (mut c Checker) check_unused_class_members(cls_node mem.NodeId, members []mem
 				continue
 			}
 		}
-		if !st.used_priv_members['${cls_node}:${pname}'] {
+		if !c.is_priv_member_used(cls_node, mn, pname, &st) {
 			c.error_at_node(mn, 6133, pname)
 		}
 	}
 }
 
 fn (mut c Checker) check_unused_import_decl(node mem.NodeId, mut st UnusedCheckState) {
-	if c.env.options.no_unused_locals != .ts_true {
+	if !st.check_locals {
 		return
 	}
 	ic := c.sf.tree.get_node_field_row(node, &ast.slot_import_clause)
@@ -7647,6 +8424,9 @@ fn (mut c Checker) check_unused_import_decl(node mem.NodeId, mut st UnusedCheckS
 			}
 		}
 	}
+	if unused.len == 0 {
+		return
+	}
 	if decl_cnt > 1 && unused.len == decl_cnt {
 		c.error_at_node(node, 6192)
 	} else {
@@ -7659,24 +8439,22 @@ fn (mut c Checker) check_unused_import_decl(node mem.NodeId, mut st UnusedCheckS
 	}
 }
 
-@[noinline]
+@[direct_array_access; noinline]
 fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mut st UnusedCheckState) {
 	if node == mem.nil_node_id {
 		return
 	}
-	if (binder.get_combined_node_flags(c.sf, node) & ast.nf_ambient) != 0 {
+	if (c.sf.tree.flags(node) & ast.nf_ambient) != 0 {
 		return
 	}
 	k := c.sf.kind(node)
-	mods := c.sf.tree.modifier_flags_of(node)
-	is_exported := (mods & ast.mf_export) != 0
 	match k {
 		.import_declaration {
 			c.check_unused_import_decl(node, mut st)
 			return
 		}
 		.import_equals_declaration {
-			if c.env.options.no_unused_locals == .ts_true && !is_exported {
+			if st.check_locals && (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				nm := c.sf.tree.name_of(node)
 				if nm != mem.nil_node_id && !c.is_unused_underscore_name(nm)
 					&& c.is_symbol_unused(node, &st) {
@@ -7686,19 +8464,11 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 			return
 		}
 		.variable_statement {
-			if in_local_scope && !is_exported {
+			if in_local_scope && (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				dl := c.sf.tree.get_node_field_row(node, &ast.slot_declaration_list)
 				is_using := dl != mem.nil_node_id && (c.sf.tree.flags(dl) & ast.nf_using) != 0
 				c.check_unused_var_decl_list(dl, false, is_using, mut st)
 			}
-			children := ast.collect_children(&c.sf.tree, node)
-			for ch in children {
-				c.check_unused_in_node(ch, in_local_scope, mut st)
-			}
-			unsafe {
-				children.free()
-			}
-			return
 		}
 		.for_statement, .for_in_statement, .for_of_statement {
 			init_n := c.sf.tree.initializer_of(node)
@@ -7706,27 +8476,70 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 				is_using := (c.sf.tree.flags(init_n) & ast.nf_using) != 0
 				c.check_unused_var_decl_list(init_n, k != .for_statement, is_using, mut st)
 			}
-			children := ast.collect_children(&c.sf.tree, node)
-			for ch in children {
-				c.check_unused_in_node(ch, true, mut st)
-			}
-			unsafe {
-				children.free()
+			cls := c.sf.tree.class(node)
+			mut walk := ast.class_walk[cls]
+			mut slot_idx := 0
+			for walk != 0 {
+				code := u8(walk & 0xf)
+				val := c.sf.tree.slot(node, slot_idx)
+				if val != 0 {
+					if code == ast.walk_node_list || code == ast.walk_modifier_list
+						|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+						list_id := mem.NodeListId(val)
+						if list_id > mem.empty_node_list_id {
+							meta := c.sf.tree.list_meta(list_id)
+							start := int(meta.start)
+							end := start + int(meta.len)
+							for li in start .. end {
+								ch := c.sf.tree.list_nodes[li]
+								if ch != mem.nil_node_id {
+									c.check_unused_in_node(ch, true, mut st)
+								}
+							}
+						}
+					} else if code != ast.walk_stop {
+						c.check_unused_in_node(mem.NodeId(val), true, mut st)
+					}
+				}
+				walk >>= 4
+				slot_idx++
 			}
 			return
 		}
-		.catch_clause {
-			children := ast.collect_children(&c.sf.tree, node)
-			for ch in children {
-				c.check_unused_in_node(ch, true, mut st)
-			}
-			unsafe {
-				children.free()
+		.catch_clause, .block, .module_block, .case_block {
+			cls := c.sf.tree.class(node)
+			mut walk := ast.class_walk[cls]
+			mut slot_idx := 0
+			for walk != 0 {
+				code := u8(walk & 0xf)
+				val := c.sf.tree.slot(node, slot_idx)
+				if val != 0 {
+					if code == ast.walk_node_list || code == ast.walk_modifier_list
+						|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+						list_id := mem.NodeListId(val)
+						if list_id > mem.empty_node_list_id {
+							meta := c.sf.tree.list_meta(list_id)
+							start := int(meta.start)
+							end := start + int(meta.len)
+							for li in start .. end {
+								ch := c.sf.tree.list_nodes[li]
+								if ch != mem.nil_node_id {
+									c.check_unused_in_node(ch, true, mut st)
+								}
+							}
+						}
+					} else if code != ast.walk_stop {
+						c.check_unused_in_node(mem.NodeId(val), true, mut st)
+					}
+				}
+				walk >>= 4
+				slot_idx++
 			}
 			return
 		}
 		.module_declaration {
-			if in_local_scope && !is_exported && c.env.options.no_unused_locals == .ts_true {
+			if in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				nm := c.sf.tree.name_of(node)
 				if nm != mem.nil_node_id && c.sf.kind(nm) == .identifier
 					&& c.is_symbol_unused(node, &st) {
@@ -7741,8 +8554,8 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 		}
 		.function_declaration, .function_expression, .arrow_function, .method_declaration,
 		.get_accessor, .set_accessor, .constructor {
-			if k == .function_declaration && in_local_scope && !is_exported
-				&& c.env.options.no_unused_locals == .ts_true {
+			if k == .function_declaration && in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				nm := c.sf.tree.name_of(node)
 				if nm != mem.nil_node_id && c.is_symbol_unused(node, &st) {
 					sym_id := c.get_resolved_symbol(node)
@@ -7757,24 +8570,30 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 					}
 				}
 			}
-			c.check_unused_type_params(c.sf.tree.type_parameters_of(node), mut st)
+			if st.check_params {
+				c.check_unused_type_params(c.sf.tree.type_parameters_of(node), mut st)
+			}
 			body := c.sf.tree.body_of(node)
 			if body != mem.nil_node_id {
-				c.check_unused_params(c.sf.tree.parameters_of(node), mut st)
+				if st.check_params {
+					c.check_unused_params(c.sf.tree.parameters_of(node), mut st)
+				}
 				c.check_unused_in_node(body, true, mut st)
 			}
 			return
 		}
 		.class_declaration, .class_expression {
-			if k == .class_declaration && in_local_scope && !is_exported
-				&& c.env.options.no_unused_locals == .ts_true {
+			if k == .class_declaration && in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				nm := c.sf.tree.name_of(node)
 				if nm != mem.nil_node_id && c.is_symbol_unused(node, &st) {
 					c.error_at_node(nm, 6196, c.sf.tree.identifier_text(nm))
 				}
 			}
 			cd := c.sf.tree.as_class_decl(node)
-			c.check_unused_type_params(cd.type_parameters, mut st)
+			if st.check_params {
+				c.check_unused_type_params(cd.type_parameters, mut st)
+			}
 			members := c.sf.tree.list_slice(cd.members)
 			c.check_unused_class_members(node, members, mut st)
 			for m in members {
@@ -7783,7 +8602,8 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 			return
 		}
 		.interface_declaration, .type_alias_declaration, .enum_declaration {
-			if in_local_scope && !is_exported && c.env.options.no_unused_locals == .ts_true {
+			if in_local_scope && st.check_locals
+				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				nm := c.sf.tree.name_of(node)
 				if nm != mem.nil_node_id && c.is_symbol_unused(node, &st) {
 					sym_id := c.get_resolved_symbol(node)
@@ -7798,7 +8618,7 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 					}
 				}
 			}
-			if k != .enum_declaration {
+			if k != .enum_declaration && st.check_params {
 				c.check_unused_type_params(c.sf.tree.type_parameters_of(node), mut st)
 			}
 			if k == .interface_declaration {
@@ -7814,44 +8634,54 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 		}
 		.method_signature, .call_signature, .construct_signature, .function_type,
 		.constructor_type {
-			c.check_unused_type_params(c.sf.tree.type_parameters_of(node), mut st)
-			children := ast.collect_children(&c.sf.tree, node)
-			for ch in children {
-				c.check_unused_in_node(ch, in_local_scope, mut st)
+			if st.check_params {
+				c.check_unused_type_params(c.sf.tree.type_parameters_of(node), mut st)
 			}
-			unsafe {
-				children.free()
-			}
-			return
 		}
 		.infer_type {
-			tp := c.sf.tree.get_node_field_row(node, &ast.slot_type_parameter)
-			if tp != mem.nil_node_id && c.env.options.no_unused_parameters == .ts_true {
-				nm := c.sf.tree.name_of(tp)
-				if !c.is_unused_underscore_name(nm) && c.is_symbol_unused(tp, &st) {
-					c.error_at_node(nm, 6196, c.sf.tree.identifier_text(nm))
+			if st.check_params {
+				tp := c.sf.tree.get_node_field_row(node, &ast.slot_type_parameter)
+				if tp != mem.nil_node_id {
+					nm := c.sf.tree.name_of(tp)
+					if !c.is_unused_underscore_name(nm) && c.is_symbol_unused(tp, &st) {
+						c.error_at_node(nm, 6196, c.sf.tree.identifier_text(nm))
+					}
 				}
-			}
-			return
-		}
-		.block, .module_block, .case_block {
-			children := ast.collect_children(&c.sf.tree, node)
-			for ch in children {
-				c.check_unused_in_node(ch, true, mut st)
-			}
-			unsafe {
-				children.free()
 			}
 			return
 		}
 		else {}
 	}
-	children := ast.collect_children(&c.sf.tree, node)
-	for ch in children {
-		c.check_unused_in_node(ch, in_local_scope, mut st)
+	cls := c.sf.tree.class(node)
+	mut walk := ast.class_walk[cls]
+	if walk == 0 {
+		return
 	}
-	unsafe {
-		children.free()
+	mut slot_idx := 0
+	for walk != 0 {
+		code := u8(walk & 0xf)
+		val := c.sf.tree.slot(node, slot_idx)
+		if val != 0 {
+			if code == ast.walk_node_list || code == ast.walk_modifier_list
+				|| code == ast.walk_parameters || code == ast.walk_top_level_statements {
+				list_id := mem.NodeListId(val)
+				if list_id > mem.empty_node_list_id {
+					meta := c.sf.tree.list_meta(list_id)
+					start := int(meta.start)
+					end := start + int(meta.len)
+					for li in start .. end {
+						ch := c.sf.tree.list_nodes[li]
+						if ch != mem.nil_node_id {
+							c.check_unused_in_node(ch, in_local_scope, mut st)
+						}
+					}
+				}
+			} else if code != ast.walk_stop {
+				c.check_unused_in_node(mem.NodeId(val), in_local_scope, mut st)
+			}
+		}
+		walk >>= 4
+		slot_idx++
 	}
 }
 
