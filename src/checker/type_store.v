@@ -2667,6 +2667,7 @@ pub mut:
 	simple_mapper_map             mem.SwissMapU64[MapperId]
 	shared_simple_mapper          &mem.SharedPairMap   = unsafe { nil }
 	fast_simple_mapper            &FastSharedPairCache = unsafe { nil }
+	simple_mapper_l1              [32]&SimpleMapperL1Slot
 	merged_mapper_map             mem.SwissMapU64[MapperId]
 	shared_merged_mapper          &mem.SharedPairMap   = unsafe { nil }
 	fast_merged_mapper            &FastSharedPairCache = unsafe { nil }
@@ -2686,6 +2687,8 @@ pub mut:
 	disable_union2_cache          bool
 	mapped_set                    mem.SwissMapU64[mem.TypeId]
 	shared_mapped_set             &mem.SharedHandleSet = unsafe { nil }
+	cond_set                      mem.SwissMapU64[mem.TypeId]
+	shared_cond_set               &mem.SharedHandleSet = unsafe { nil }
 	shared_evaluated_mapped       &FastSharedPairCache = unsafe { nil }
 	shared_this_types             &FastSharedPairCache = unsafe { nil }
 	fn_type_by_sig                mem.SwissMapU64[mem.TypeId]
@@ -2824,14 +2827,23 @@ pub mut:
 	shadow_meta_map   mem.FlatMapU64[u32]
 }
 
-const cond_work_places = 4096
+const simple_mapper_l1_slots = 1024
+
+struct SimpleMapperL1Slot {
+mut:
+	key u64
+	mid u32
+	pad u32
+}
+
+const cond_work_places = 16384
 const cond_work_words = 2048
 const cond_work_shards = 16
 const cond_work_max_workers = 64
 const cond_work_fact_mask = (u64(1) << 40) - 1
 const cond_work_thread_mask = ((u64(1) << 16) - 1) << 40
 const cond_work_waited_bit = u64(1) << 63
-const cond_work_wait_step_ns = i64(2_000_000)
+const cond_work_wait_step_ns = i64(250_000)
 const cond_work_longest_wait_ms = i64(1000)
 
 struct CondWorkShard {
@@ -3382,9 +3394,16 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	st.shared_alias_inst_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo || is_med {
 		128
 	} else {
-		512
+		2048
 	})
-	st.shared_mapped_set = mem.new_shared_handle_set_with_cap(128)
+	st.shared_mapped_set = mem.new_shared_handle_set_with_cap(512)
+	st.shared_cond_set = mem.new_shared_handle_set_with_cap(if is_small || is_med_lo {
+		256
+	} else if is_med {
+		1024
+	} else {
+		4096
+	})
 	st.shared_evaluated_mapped = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_evmap) * 16), n_evmap, true)
 	st.shared_this_types = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
@@ -3406,7 +3425,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else if is_med {
 		512
 	} else {
-		1024
+		4096
 	})
 	if !is_small && !is_med_lo {
 		st.cond_work = new_cond_work_table()
@@ -3438,6 +3457,7 @@ fn init_type_store_local_caches(mut st TypeStore) {
 	st.array_mapper_map = mem.new_swiss_map_u64[MapperId](64)
 	st.alias_inst_map = mem.new_swiss_map_u64[u32](128)
 	st.mapped_set = mem.new_swiss_map_u64[mem.TypeId](128)
+	st.cond_set = mem.new_swiss_map_u64[mem.TypeId](128)
 	st.fn_type_by_sig = mem.new_swiss_map_u64[mem.TypeId](512)
 	st.sig_pred_map = mem.new_swiss_map_u64[u32](32)
 	st.sig_mat_map = mem.new_swiss_map_u64[mem.SignatureId](32)
@@ -6715,6 +6735,34 @@ fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem
 	return MapperId(mid)
 }
 
+@[noinline]
+fn (mut st TypeStore) ensure_simple_mapper_l1(lane u32) ?&SimpleMapperL1Slot {
+	if lane >= max_slab_tls_lanes {
+		return none
+	}
+	mut p := if st.shared {
+		unsafe { &SimpleMapperL1Slot(voidptr(mem.atomic_load_acq_u64(&u64(&st.simple_mapper_l1[lane])))) }
+	} else {
+		st.simple_mapper_l1[lane]
+	}
+	if isnil(p) {
+		p = mem.alloc_noscan_array[SimpleMapperL1Slot](simple_mapper_l1_slots)
+		unsafe {
+			C.memset(p, 0, u64(simple_mapper_l1_slots) * sizeof(SimpleMapperL1Slot))
+		}
+		if st.shared {
+			if !mem.atomic_cas_acq_rel_u64(unsafe { &u64(&st.simple_mapper_l1[lane]) },
+				0, u64(voidptr(p))) {
+				mem.free_noscan(p)
+				return unsafe { &SimpleMapperL1Slot(voidptr(mem.atomic_load_acq_u64(&u64(&st.simple_mapper_l1[lane])))) }
+			}
+		} else {
+			st.simple_mapper_l1[lane] = p
+		}
+	}
+	return p
+}
+
 @[inline]
 pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.TypeId) MapperId {
 	if src == mem.nil_type_id {
@@ -6725,13 +6773,50 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 		return nil_mapper_id
 	}
 	key := (u64(src) << 32) | u64(eff_tgt)
-	fh := fast_pair_hash(key)
+	l1_idx := int((((key ^ (key >> 32)) * u64(0x9e37_79b9_7f4a_7c15)) >> 54) & u64(simple_mapper_l1_slots - 1))
+	lane := checker_slab_lane_id()
+	if _likely_(lane < max_slab_tls_lanes) {
+		l1 := if st.shared {
+			unsafe { &SimpleMapperL1Slot(voidptr(mem.atomic_load_rlx_u64(&u64(&st.simple_mapper_l1[lane])))) }
+		} else {
+			st.simple_mapper_l1[lane]
+		}
+		if _likely_(!isnil(l1)) {
+			slot := unsafe { &l1[l1_idx] }
+			if slot.key == key && slot.mid != 0 {
+				return MapperId(slot.mid)
+			}
+		}
+	}
+	mut fh := u64(0)
 	if st.shared && !isnil(st.fast_simple_mapper) {
+		fh = fast_pair_hash(key)
 		if existing := st.fast_simple_mapper.get_with_hash(key, fh) {
+			if lane < max_slab_tls_lanes {
+				if mut l1 := st.ensure_simple_mapper_l1(lane) {
+					unsafe {
+						l1[l1_idx] = SimpleMapperL1Slot{
+							key: key
+							mid: existing
+						}
+					}
+				}
+			}
 			return MapperId(existing)
 		}
 	}
-	return st.create_simple_type_mapper_slow(src, eff_tgt, key, fh)
+	mid := st.create_simple_type_mapper_slow(src, eff_tgt, key, fh)
+	if mid != nil_mapper_id && lane < max_slab_tls_lanes {
+		if mut l1 := st.ensure_simple_mapper_l1(lane) {
+			unsafe {
+				l1[l1_idx] = SimpleMapperL1Slot{
+					key: key
+					mid: u32(mid)
+				}
+			}
+		}
+	}
+	return mid
 }
 
 @[noinline]
@@ -8802,6 +8887,66 @@ pub fn (mut st TypeStore) get_mapped_type_raw(object_flags ObjectFlags, alias_sy
 	return tid
 }
 
+struct StoreCondCtx {
+mut:
+	st           &TypeStore = unsafe { nil }
+	check_t      mem.TypeId
+	extends_t    mem.TypeId
+	true_t       mem.TypeId
+	false_t      mem.TypeId
+	store_root   u32
+	store_mapper u32
+}
+
+fn eq_cond_cb(raw voidptr, id u32) bool {
+	ctx := unsafe { &StoreCondCtx(raw) }
+	d := ctx.st.get(mem.TypeId(id))
+	if d.kind != .conditional || d.flags != tf_conditional || d.object_flags != 0
+		|| d.extra_u8 != type_extra_flag || d.type0 != ctx.check_t || d.type1 != ctx.extends_t
+		|| d.scalar0 != ctx.store_root || d.scalar1 != ctx.store_mapper {
+		return false
+	}
+	ex := ctx.st.type_extra_of(d)
+	return ex.type2 == ctx.true_t && ex.type3 == ctx.false_t && ex.alias_sym == 0
+		&& ex.scalar2 == 0
+}
+
+fn alloc_cond_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreCondCtx(raw) }
+	return u32(ctx.st.alloc_conditional_type(ctx.check_t, ctx.extends_t, ctx.true_t,
+		ctx.false_t, ctx.store_root, ctx.store_mapper))
+}
+
+pub fn (mut st TypeStore) get_or_alloc_conditional_type(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId, false_t mem.TypeId, store_root u32, store_mapper u32) mem.TypeId {
+	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(check_t)
+	h = (h ^ u64(extends_t)) * u64(0xbf58_476d_1ce4_e5b9)
+	h = (h ^ u64(true_t)) * u64(0x94d0_49bb_1331_11eb)
+	h = (h ^ u64(false_t)) * u64(0xbf58_476d_1ce4_e5b9)
+	h = (h ^ ((u64(store_root) << 32) | u64(store_mapper))) * u64(0x94d0_49bb_1331_11eb)
+	h ^= h >> 31
+	mut ctx := StoreCondCtx{
+		st:           unsafe { st }
+		check_t:      check_t
+		extends_t:    extends_t
+		true_t:       true_t
+		false_t:      false_t
+		store_root:   store_root
+		store_mapper: store_mapper
+	}
+	if st.shared {
+		return mem.TypeId(st.shared_cond_set.find_or_insert_ctx(u32(h ^ (h >> 32)),
+			voidptr(&ctx), eq_cond_cb, alloc_cond_cb))
+	}
+	if existing := st.cond_set.get(h) {
+		if eq_cond_cb(voidptr(&ctx), u32(existing)) {
+			return existing
+		}
+	}
+	tid := mem.TypeId(alloc_cond_cb(voidptr(&ctx)))
+	st.cond_set.set(h, tid)
+	return tid
+}
+
 // reclaim_retired frees superseded shard buffers across all shared store tables at a quiesced safe-point.
 pub fn (mut st TypeStore) reclaim_retired() {
 	if !st.shared || st.freed {
@@ -8867,6 +9012,9 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		}
 		if !isnil(st.shared_mapped_set) {
 			st.shared_mapped_set.reclaim_retired()
+		}
+		if !isnil(st.shared_cond_set) {
+			st.shared_cond_set.reclaim_retired()
 		}
 		if !isnil(st.shared_sig_pred_map) {
 			st.shared_sig_pred_map.reclaim_retired()
@@ -8977,6 +9125,12 @@ pub fn (mut st TypeStore) free() {
 		unsafe {
 			free(st.cond_work)
 			st.cond_work = nil
+		}
+	}
+	for li in 0 .. int(max_slab_tls_lanes) {
+		if !isnil(st.simple_mapper_l1[li]) {
+			mem.free_noscan(st.simple_mapper_l1[li])
+			st.simple_mapper_l1[li] = unsafe { nil }
 		}
 	}
 	st.fn_types_by_sig.free()
@@ -9177,6 +9331,11 @@ pub fn (mut st TypeStore) free() {
 				free(st.shared_mapped_set)
 				st.shared_mapped_set = nil
 			}
+			if !isnil(st.shared_cond_set) {
+				st.shared_cond_set.free()
+				free(st.shared_cond_set)
+				st.shared_cond_set = nil
+			}
 			if !isnil(st.shared_evaluated_mapped) {
 				st.shared_evaluated_mapped.free()
 				free(st.shared_evaluated_mapped)
@@ -9250,6 +9409,7 @@ pub fn (mut st TypeStore) free() {
 		st.array_mapper_map.free()
 		st.alias_inst_map.free()
 		st.mapped_set.free()
+		st.cond_set.free()
 		st.fn_type_by_sig.free()
 		st.sig_pred_map.free()
 		st.sig_mat_map.free()
