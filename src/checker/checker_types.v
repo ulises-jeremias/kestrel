@@ -6429,6 +6429,138 @@ fn union_member_cmp_cb(a mem.TypeId, b mem.TypeId, ctx voidptr) int {
 	return c.union_member_cmp(a, b)
 }
 
+@[direct_array_access; noinline]
+fn (mut c Checker) merge_two_sorted_unions(u0_id mem.TypeId, u1_id mem.TypeId, total_len int) mem.TypeId {
+	mv0 := c.store.union_members_view(u0_id)
+	mv1 := c.store.union_members_view(u1_id)
+	mut mask := u32(0)
+	for mv in [mv0, mv1] {
+		for m in mv {
+			mf := c.store.flags(m)
+			if (mf & (tf_string | tf_string_literal | tf_template_literal | tf_string_mapping | tf_number | tf_number_literal | tf_boolean | tf_boolean_literal)) != 0 {
+				if (mf & tf_string) != 0 {
+					mask |= 1
+				} else if (mf & (tf_string_literal | tf_template_literal | tf_string_mapping)) != 0 {
+					mask |= 2
+				} else if (mf & tf_number) != 0 {
+					mask |= 4
+				} else if (mf & tf_number_literal) != 0 {
+					mask |= 8
+				} else if (mf & tf_boolean) != 0 {
+					mask |= 16
+				} else {
+					mask |= 32
+				}
+			}
+		}
+	}
+	if (mask & 3) == 3 || (mask & 12) == 12 || (mask & 48) == 48 {
+		return mem.nil_type_id
+	}
+	mut s_buf := [64]mem.TypeId{}
+	mut h_buf := if total_len > 64 {
+		[]mem.TypeId{len: total_len}
+	} else {
+		empty_view[mem.TypeId]()
+	}
+	mut out_ptr := unsafe {
+		if total_len <= 64 { &s_buf[0] } else { &h_buf[0] }
+	}
+	mut out_len := 0
+	mut i0 := 0
+	mut i1 := 0
+	mut prev := mem.nil_type_id
+	mut has_prev := false
+	p0 := unsafe { &mem.TypeId(mv0.data) }
+	p1 := unsafe { &mem.TypeId(mv1.data) }
+	mut has_ka := false
+	mut has_kb := false
+	mut ka := u64(0)
+	mut kb := u64(0)
+	for i0 < mv0.len && i1 < mv1.len {
+		a := unsafe { p0[i0] }
+		b := unsafe { p1[i1] }
+		mut cmp_ab := 0
+		if a != b {
+			if !has_ka {
+				ka = c.union_sort_key(a)
+				has_ka = true
+			}
+			if !has_kb {
+				kb = c.union_sort_key(b)
+				has_kb = true
+			}
+			cmp_ab = if ka < kb {
+				-1
+			} else if ka > kb {
+				1
+			} else {
+				c.union_member_cmp(a, b)
+			}
+		}
+		mut pick := a
+		if cmp_ab <= 0 {
+			i0++
+			has_ka = false
+			if cmp_ab == 0 {
+				i1++
+				has_kb = false
+			}
+		} else {
+			pick = b
+			i1++
+			has_kb = false
+		}
+		if !has_prev || pick != prev {
+			unsafe {
+				out_ptr[out_len] = pick
+			}
+			out_len++
+			prev = pick
+			has_prev = true
+		}
+	}
+	for i0 < mv0.len {
+		pick := unsafe { p0[i0] }
+		i0++
+		if !has_prev || pick != prev {
+			unsafe {
+				out_ptr[out_len] = pick
+			}
+			out_len++
+			prev = pick
+			has_prev = true
+		}
+	}
+	for i1 < mv1.len {
+		pick := unsafe { p1[i1] }
+		i1++
+		if !has_prev || pick != prev {
+			unsafe {
+				out_ptr[out_len] = pick
+			}
+			out_len++
+			prev = pick
+			has_prev = true
+		}
+	}
+	res_m := if out_len == 0 {
+		c.store.never_type
+	} else if out_len == 1 {
+		unsafe { out_ptr[0] }
+	} else if out_len == 2 {
+		c.store.get_union_type_pair(unsafe { out_ptr[0] }, unsafe { out_ptr[1] })
+	} else {
+		c.store.get_union_type_raw(ptr_view(out_ptr, out_len), mem.nil_type_id)
+	}
+	if total_len > 64 {
+		unsafe {
+			h_buf.free()
+		}
+	}
+	return res_m
+}
+
 @[noinline]
 fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 	if types.len >= 2 && types.len <= 32 {
@@ -6443,6 +6575,8 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 		mut has_num_lit_f := false
 		mut has_bool_lit_f := false
 		mut runs_cnt := 0
+		mut u0_id := mem.nil_type_id
+		mut u1_id := mem.nil_type_id
 		for t in types {
 			if t == mem.nil_type_id {
 				continue
@@ -6479,6 +6613,11 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 				all_unions_ok = false
 				break
 			}
+			if runs_cnt == 0 {
+				u0_id = t
+			} else if runs_cnt == 1 {
+				u1_id = t
+			}
 			runs_cnt++
 		}
 		if has_any_fast {
@@ -6486,6 +6625,12 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 		}
 		if has_unknown_fast {
 			return c.store.unknown_type
+		}
+		if all_unions_ok && runs_cnt == 2 && total_len >= 12 {
+			res_m := c.merge_two_sorted_unions(u0_id, u1_id, total_len)
+			if res_m != mem.nil_type_id {
+				return res_m
+			}
 		}
 		if all_unions_ok && runs_cnt >= 2 && total_len >= 12 {
 			mut runs := [32]UnionRunSpan{}
@@ -6938,12 +7083,16 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 	mut lkey := u64(0)
 	mut lidx := 0
 	if can_cache && c.worker_id >= 0 && c.worker_id < 64 {
+		lkey = (u64(u32(lo_id)) << 32) | u64(u32(hi_id))
+		lidx = int(((lkey * u64(0x9e37_79b9_7f4a_7c15)) >> 53) & u64(worker_long_cmp_slots - 2))
 		wc = unsafe { c.store.get_worker_cycle_cache(c.worker_id) }
 		if !isnil(wc) {
-			lkey = (u64(u32(lo_id)) << 32) | u64(u32(hi_id))
-			lidx = int(((lkey * u64(0x9e37_79b9_7f4a_7c15)) >> 53) & u64(worker_long_cmp_slots - 1))
 			if wc.long_cmp_keys[lidx] == lkey && wc.long_cmp_vals[lidx] != 0 {
 				cached := int(wc.long_cmp_vals[lidx]) - 2
+				return if swapped { -cached } else { cached }
+			}
+			if wc.long_cmp_keys[lidx + 1] == lkey && wc.long_cmp_vals[lidx + 1] != 0 {
+				cached := int(wc.long_cmp_vals[lidx + 1]) - 2
 				return if swapped { -cached } else { cached }
 			}
 		}
@@ -6958,11 +7107,54 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 			}
 		}
 		if !isnil(wc) {
-			wc.long_cmp_keys[lidx] = lkey
-			wc.long_cmp_vals[lidx] = i8(res + 2)
+			dst_idx := if wc.long_cmp_keys[lidx] == 0 {
+				lidx
+			} else if wc.long_cmp_keys[lidx + 1] == 0 {
+				lidx + 1
+			} else if ((lkey >> 16) & 1) == 0 {
+				lidx
+			} else {
+				lidx + 1
+			}
+			wc.long_cmp_keys[dst_idx] = lkey
+			wc.long_cmp_vals[dst_idx] = i8(res + 2)
 		}
 	}
 	return if swapped { -res } else { res }
+}
+
+@[noinline]
+fn (c &Checker) union_cmp_type_lists_slow(sa u32, sb u32, n u32, depth int, mut steps &int) int {
+	for i in 0 .. n {
+		ma := c.store.type_list_at(sa + i)
+		mb := c.store.type_list_at(sb + i)
+		if ma != mb {
+			ci := c.union_cmp_struct_slow_counted(ma, mb, depth + 1, mut steps)
+			if ci != 0 {
+				return ci
+			}
+		}
+	}
+	return 0
+}
+
+@[noinline]
+fn (c &Checker) union_cmp_tuple_elems_slow(sa u32, sb u32, n u32, depth int, mut steps &int) int {
+	for i in 0 .. n {
+		ea := c.store.tuple_elem_at(sa + i)
+		eb := c.store.tuple_elem_at(sb + i)
+		if ea.flags != eb.flags {
+			return if ea.flags < eb.flags { -1 } else { 1 }
+		}
+		if ea.element_type != eb.element_type {
+			ci := c.union_cmp_struct_slow_counted(ea.element_type, eb.element_type,
+				depth + 1, mut steps)
+			if ci != 0 {
+				return ci
+			}
+		}
+	}
+	return 0
 }
 
 @[noinline]
@@ -7060,9 +7252,15 @@ fn (c &Checker) union_cmp_struct_slow_counted(a mem.TypeId, b mem.TypeId, depth 
 			if ta.scalar1 != tb.scalar1 {
 				return if ta.scalar1 < tb.scalar1 { -1 } else { 1 }
 			}
-			for i in 0 .. ta.scalar1 {
-				ma := c.store.type_list_at(ta.scalar0 + i)
-				mb := c.store.type_list_at(tb.scalar0 + i)
+			pa := c.store.type_lists.view_ptr(ta.scalar0, ta.scalar1)
+			pb := c.store.type_lists.view_ptr(tb.scalar0, tb.scalar1)
+			if isnil(pa) || isnil(pb) {
+				return c.union_cmp_type_lists_slow(ta.scalar0, tb.scalar0, ta.scalar1,
+					depth, mut steps)
+			}
+			for i in 0 .. int(ta.scalar1) {
+				ma := unsafe { pa[i] }
+				mb := unsafe { pb[i] }
 				if ma != mb {
 					ci := c.union_cmp_struct_slow_counted(ma, mb, depth + 1, mut steps)
 					if ci != 0 {
@@ -7083,9 +7281,15 @@ fn (c &Checker) union_cmp_struct_slow_counted(a mem.TypeId, b mem.TypeId, depth 
 				return if ta.scalar1 < tb.scalar1 { -1 } else { 1 }
 			}
 			if ta.kind in [.union, .intersection, .template_literal] {
-				for i in 0 .. ta.scalar1 {
-					ma := c.store.type_list_at(ta.scalar0 + i)
-					mb := c.store.type_list_at(tb.scalar0 + i)
+				pa := c.store.type_lists.view_ptr(ta.scalar0, ta.scalar1)
+				pb := c.store.type_lists.view_ptr(tb.scalar0, tb.scalar1)
+				if isnil(pa) || isnil(pb) {
+					return c.union_cmp_type_lists_slow(ta.scalar0, tb.scalar0, ta.scalar1,
+						depth, mut steps)
+				}
+				for i in 0 .. int(ta.scalar1) {
+					ma := unsafe { pa[i] }
+					mb := unsafe { pb[i] }
 					if ma != mb {
 						ci := c.union_cmp_struct_slow_counted(ma, mb, depth + 1, mut steps)
 						if ci != 0 {
@@ -7096,9 +7300,15 @@ fn (c &Checker) union_cmp_struct_slow_counted(a mem.TypeId, b mem.TypeId, depth 
 				return 0
 			}
 			if ta.kind == .tuple {
-				for i in 0 .. ta.scalar1 {
-					ea := c.store.tuple_elem_at(ta.scalar0 + i)
-					eb := c.store.tuple_elem_at(tb.scalar0 + i)
+				pa := c.store.tuple_elems.view_ptr(ta.scalar0, ta.scalar1)
+				pb := c.store.tuple_elems.view_ptr(tb.scalar0, tb.scalar1)
+				if isnil(pa) || isnil(pb) {
+					return c.union_cmp_tuple_elems_slow(ta.scalar0, tb.scalar0, ta.scalar1,
+						depth, mut steps)
+				}
+				for i in 0 .. int(ta.scalar1) {
+					ea := unsafe { pa[i] }
+					eb := unsafe { pb[i] }
 					if ea.flags != eb.flags {
 						return if ea.flags < eb.flags { -1 } else { 1 }
 					}
@@ -7113,25 +7323,28 @@ fn (c &Checker) union_cmp_struct_slow_counted(a mem.TypeId, b mem.TypeId, depth 
 				return 0
 			}
 			if ta.kind == .conditional {
+				if ta.type0 != tb.type0 {
+					c0 := c.union_cmp_struct_slow_counted(ta.type0, tb.type0, depth + 1, mut steps)
+					if c0 != 0 {
+						return c0
+					}
+				}
+				if ta.type1 != tb.type1 {
+					c1 := c.union_cmp_struct_slow_counted(ta.type1, tb.type1, depth + 1, mut steps)
+					if c1 != 0 {
+						return c1
+					}
+				}
 				ta_ex := c.store.type_extra_of(ta)
 				tb_ex := c.store.type_extra_of(tb)
-				for k_c in 0 .. 4 {
-					ca := match k_c {
-						0 { ta.type0 }
-						1 { ta.type1 }
-						2 { ta_ex.type2 }
-						else { ta_ex.type3 }
+				if ta_ex.type2 != tb_ex.type2 {
+					c2 := c.union_cmp_struct_slow_counted(ta_ex.type2, tb_ex.type2, depth + 1, mut steps)
+					if c2 != 0 {
+						return c2
 					}
-					cb := match k_c {
-						0 { tb.type0 }
-						1 { tb.type1 }
-						2 { tb_ex.type2 }
-						else { tb_ex.type3 }
-					}
-					ci := c.union_cmp_struct_slow_counted(ca, cb, depth + 1, mut steps)
-					if ci != 0 {
-						return ci
-					}
+				}
+				if ta_ex.type3 != tb_ex.type3 {
+					return c.union_cmp_struct_slow_counted(ta_ex.type3, tb_ex.type3, depth + 1, mut steps)
 				}
 				return 0
 			}
@@ -7273,7 +7486,7 @@ fn (c &Checker) union_member_cmp(a mem.TypeId, b mem.TypeId) int {
 				return if ta.scalar1 < tb.scalar1 { -1 } else { 1 }
 			}
 			if ta.kind == .object && (ta.object_flags & of_single_signature_type) == 0
-				&& ta.type0 == mem.nil_type_id && tb.type0 == mem.nil_type_id {
+				&& ta.type0 == tb.type0 {
 				if ta.object_flags != tb.object_flags {
 					return if ta.object_flags < tb.object_flags { -1 } else { 1 }
 				}
@@ -15750,8 +15963,6 @@ fn (mut c Checker) instantiate_conditional_type_worker_body(ty mem.TypeId, d &Ty
 			return res_tup
 		}
 	}
-	ck_has_tp := c.type_contains_type_parameter(ck)
-	ck_is_any := (c.store.flags(ck) & tf_any) != 0
 	ext_has_outer := c.type_contains_outer_type_parameter(ext)
 	if !ext_has_outer && ck_d.kind == .type_reference && ext_d.kind == .type_reference
 		&& ck_d.type0 != mem.nil_type_id && ck_d.type0 == ext_d.type0
@@ -15763,6 +15974,8 @@ fn (mut c Checker) instantiate_conditional_type_worker_body(ty mem.TypeId, d &Ty
 			return res_fast
 		}
 	}
+	ck_has_tp := c.type_contains_type_parameter(ck)
+	ck_is_any := (c.store.flags(ck) & tf_any) != 0
 	if !ext_has_outer && (ck_has_tp || ck_is_any) && ck_d.kind == .type_reference
 		&& ext_d.kind == .type_reference && c.object_could_contain_type_vars(ext) {
 		res_tr := c.instantiate_conditional_infer_type_ref(d, mapper, ck, ext)
@@ -15789,9 +16002,6 @@ fn (mut c Checker) instantiate_conditional_type_worker_body(ty mem.TypeId, d &Ty
 	}
 	tt := c.instantiate_type(ex.type2, mapper)
 	ft := c.instantiate_type(ex.type3, mapper)
-	if c.store.kind(d.type0) == .type_parameter && (c.store.flags(ck) & tf_never) != 0 {
-		return c.store.never_type
-	}
 	if ck == d.type0 && ext == d.type1 && tt == ex.type2 && ft == ex.type3 {
 		return ty
 	}
