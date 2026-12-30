@@ -2346,8 +2346,9 @@ pub const worker_shadow_meta_l1_slots = 1024
 
 pub struct WorkerShadowCache {
 pub mut:
-	shadow_l1 [4096]u32
-	meta_l1   [1024]u32
+	shadow_l1   [4096]u32
+	meta_l1     [1024]u32
+	non_rel_seq u32
 }
 
 pub struct ShadowRuntimeState {
@@ -2368,7 +2369,7 @@ const cond_work_fact_mask = (u64(1) << 40) - 1
 const cond_work_thread_mask = ((u64(1) << 16) - 1) << 40
 const cond_work_waited_bit = u64(1) << 63
 const cond_work_wait_step_ns = i64(2_000_000)
-const cond_work_longest_wait_ms = i64(50)
+const cond_work_longest_wait_ms = i64(1000)
 
 struct CondWorkShard {
 mut:
@@ -7684,6 +7685,22 @@ pub fn (mut st TypeStore) ensure_worker_shadow_cache(worker_id int) ?&WorkerShad
 		}
 	}
 	return p
+}
+
+@[inline; unsafe]
+pub fn (st &TypeStore) get_worker_cycle_cache(worker_id int) &WorkerShadowCache {
+	if worker_id < 0 || worker_id >= 64 {
+		return unsafe { &WorkerShadowCache(nil) }
+	}
+	ss := st.get_shadow_state()
+	if isnil(ss) {
+		return unsafe { &WorkerShadowCache(nil) }
+	}
+	return if st.shared {
+		unsafe { &WorkerShadowCache(voidptr(mem.atomic_load_rlx_u64(&u64(&ss.worker_caches[worker_id])))) }
+	} else {
+		ss.worker_caches[worker_id]
+	}
 }
 
 pub fn (st &TypeStore) lookup_cond_shadow(hash64 u64, root_ty mem.TypeId, flags_mode u16, args &mem.TypeId, args_len int) u32 {

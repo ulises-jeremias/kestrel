@@ -106,11 +106,31 @@ $if kestrel_prof ? {
 		park_wait_ns                  u64
 		recheck_files_cnt             u64
 		recheck_ns                    u64
+		inst_kind_calls               [24]u64
+		inst_kind_ns                  [24]u64
+		inst_fast_tr_1to3_cnt         u64
+		inst_slow_tr_1to3_cnt         u64
+		inst_union2_cnt               u64
+		inst_disjoint_cnt             u64
+		alias_cache_hits              u64
+		alias_cache_misses            u64
+		alias_cycle_blocked           u64
+		alias_def_cycle_blocked       u64
+		alias_limit_blocked           u64
+		alias_store_ok                u64
+		inst_cycle_blocked            u64
+		inst_blk_rel                  u64
+		inst_blk_rds                  u64
+		inst_blk_rm                   u64
+		inst_blk_rs                   u64
+		inst_blk_nrel                 u64
+		inst_def_cycle_blocked        u64
 		cond_ring                     [prof_inst_ring_mask + 1]ProfInstSeenSlot
 		mapped_ring                   [prof_inst_ring_mask + 1]ProfInstSeenSlot
 		rel_ring                      [prof_rel_ring_mask + 1]u64
 		infer_ring                    [prof_infer_ring_mask + 1]u64
 		attr_slots                    [prof_attr_cap]ProfAttrSlot
+		inst_attr_slots               [prof_attr_cap]ProfAttrSlot
 		cross_samples                 [prof_cross_cap]ProfKeyPair
 		cross_len                     int
 		cache_pad                     [8]u64
@@ -250,6 +270,41 @@ $if kestrel_prof ? {
 		prof_attr_record(mut pw, sym, fid, is_equiv_dup, dt_ns)
 	}
 
+	@[inline]
+	fn prof_inst_attr_record(mut pw ProfWorkerStats, decl_sym GlobalSymbolId, decl_file_u32 u32, is_dup bool, dt_ns u64) {
+		key := (u64(decl_sym) << 32) | u64(decl_file_u32)
+		if key == 0 {
+			return
+		}
+		mut idx := int(prof_mix64(key) & u64(prof_attr_mask))
+		for _ in 0 .. 16 {
+			k := pw.inst_attr_slots[idx].key
+			if k == key || k == 0 {
+				if k == 0 {
+					pw.inst_attr_slots[idx].key = key
+				}
+				pw.inst_attr_slots[idx].calls++
+				if is_dup {
+					pw.inst_attr_slots[idx].equiv_dups++
+				}
+				pw.inst_attr_slots[idx].ns += dt_ns
+				return
+			}
+			idx = (idx + 1) & prof_attr_mask
+		}
+	}
+
+	fn prof_record_inst_slow(c &Checker, d &TypeData, dt_ns u64) {
+		mut pw := prof_worker(c.worker_id) or { return }
+		k := int(d.kind)
+		if k >= 0 && k < 24 {
+			pw.inst_kind_calls[k]++
+			pw.inst_kind_ns[k] += dt_ns
+		}
+		sym, fid := prof_resolve_type_decl_attr(c, d)
+		prof_inst_attr_record(mut pw, sym, fid, false, dt_ns)
+	}
+
 	fn prof_record_mapped(c &Checker, ty_u32 u32, d &TypeData, mapper MapperId, shadow_key u64, dt_ns u64) {
 		mut pw := prof_worker(c.worker_id) or { return }
 		pw.mapped_calls++
@@ -381,6 +436,27 @@ $if kestrel_prof ? {
 			tot.park_wait_ns += w.park_wait_ns
 			tot.recheck_files_cnt += w.recheck_files_cnt
 			tot.recheck_ns += w.recheck_ns
+			tot.inst_fast_tr_1to3_cnt += w.inst_fast_tr_1to3_cnt
+			tot.inst_slow_tr_1to3_cnt += w.inst_slow_tr_1to3_cnt
+			tot.inst_union2_cnt += w.inst_union2_cnt
+			tot.inst_disjoint_cnt += w.inst_disjoint_cnt
+			tot.alias_cache_hits += w.alias_cache_hits
+			tot.alias_cache_misses += w.alias_cache_misses
+			tot.alias_cycle_blocked += w.alias_cycle_blocked
+			tot.alias_def_cycle_blocked += w.alias_def_cycle_blocked
+			tot.alias_limit_blocked += w.alias_limit_blocked
+			tot.alias_store_ok += w.alias_store_ok
+			tot.inst_cycle_blocked += w.inst_cycle_blocked
+			tot.inst_blk_rel += w.inst_blk_rel
+			tot.inst_blk_rds += w.inst_blk_rds
+			tot.inst_blk_rm += w.inst_blk_rm
+			tot.inst_blk_rs += w.inst_blk_rs
+			tot.inst_blk_nrel += w.inst_blk_nrel
+			tot.inst_def_cycle_blocked += w.inst_def_cycle_blocked
+			for ki in 0 .. 24 {
+				tot.inst_kind_calls[ki] += w.inst_kind_calls[ki]
+				tot.inst_kind_ns[ki] += w.inst_kind_ns[ki]
+			}
 		}
 		mut cond_shadow_map := map[u64]u64{}
 		mut mapped_shadow_map := map[u64]u64{}
@@ -485,6 +561,67 @@ $if kestrel_prof ? {
 				'<unknown>'
 			}
 			eprintln('  hot_decl[${i}]: ${sym_name} (${fname}) calls=${s.calls} equiv_dup=${s.equiv_dups} time=${f64(s.ns) / 1e6:.2f}ms')
+		}
+		eprintln('  inst_subpaths: disjoint=${tot.inst_disjoint_cnt} union2=${tot.inst_union2_cnt} tr_1to3_fast=${tot.inst_fast_tr_1to3_cnt} tr_1to3_slow=${tot.inst_slow_tr_1to3_cnt} inst_cyc_blk=${tot.inst_cycle_blocked}(rel=${tot.inst_blk_rel},rds=${tot.inst_blk_rds},rm=${tot.inst_blk_rm},rs=${tot.inst_blk_rs},nrel=${tot.inst_blk_nrel}) inst_dcyc_blk=${tot.inst_def_cycle_blocked}')
+		eprintln('  alias_inst: hit=${tot.alias_cache_hits} miss=${tot.alias_cache_misses} stored=${tot.alias_store_ok} cyc_blk=${tot.alias_cycle_blocked} dcyc_blk=${tot.alias_def_cycle_blocked} lim_blk=${tot.alias_limit_blocked}')
+		kind_names := ['intrinsic', 'literal', 'unique_sym', 'object', 'type_ref', 'interface',
+			'tuple', 'mapped', 'rev_mapped', 'evolving_arr', 'type_param', 'union', 'isect', 'index',
+			'indexed_acc', 'conditional', 'subst', 'tmpl_lit', 'str_map', 'inst_expr']
+		for ki in 0 .. kind_names.len {
+			if tot.inst_kind_calls[ki] > 0 {
+				eprintln('  inst_kind[${kind_names[ki]}]: calls=${tot.inst_kind_calls[ki]} time=${f64(tot.inst_kind_ns[ki]) / 1e6:.2f}ms')
+			}
+		}
+		mut merged_inst_attr := map[u64]ProfAttrSlot{}
+		for wi in 0 .. prof_max_workers {
+			w := &st.workers[wi]
+			for ai in 0 .. prof_attr_cap {
+				slot := w.inst_attr_slots[ai]
+				if slot.key == 0 {
+					continue
+				}
+				if cur := merged_inst_attr[slot.key] {
+					merged_inst_attr[slot.key] = ProfAttrSlot{
+						key:   slot.key
+						calls: cur.calls + slot.calls
+						ns:    cur.ns + slot.ns
+					}
+				} else {
+					merged_inst_attr[slot.key] = slot
+				}
+			}
+		}
+		mut top_inst := []ProfAttrSlot{cap: merged_inst_attr.len}
+		for _, v in merged_inst_attr {
+			top_inst << v
+		}
+		for i := 0; i < top_inst.len && i < 15; i++ {
+			mut best := i
+			for j := i + 1; j < top_inst.len; j++ {
+				if top_inst[j].calls > top_inst[best].calls {
+					best = j
+				}
+			}
+			if best != i {
+				tmp := top_inst[i]
+				top_inst[i] = top_inst[best]
+				top_inst[best] = tmp
+			}
+			s := top_inst[i]
+			sym_id := GlobalSymbolId(s.key >> 32)
+			fid := u32(s.key)
+			sym_name := if sym_id != nil_global_symbol_id && !isnil(env) {
+				env.symbol_name(sym_id)
+			} else {
+				'<anon>'
+			}
+			fname := if fid != 0 && !isnil(env) && int(fid) <= env.files.len {
+				sf := env.files[int(fid) - 1]
+				if !isnil(sf) { sf.file_name } else { '<unknown>' }
+			} else {
+				'<unknown>'
+			}
+			eprintln('  inst_top[${i}]: ${sym_name} (${fname}) calls=${s.calls} time=${f64(s.ns) / 1e6:.2f}ms')
 		}
 	}
 }
