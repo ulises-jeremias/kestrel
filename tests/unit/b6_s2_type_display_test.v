@@ -121,7 +121,7 @@ const badUnion: number = maybeStr;
 	assert msgs.any(it.contains("'typeof Box'"))
 	assert msgs.any(it.contains("'typeof Kind'"))
 	assert msgs.any(it.contains("'typeof NS'"))
-	assert msgs.any(it.contains("'new <T>(v?: T, ...rest: number[]) => T[]'"))
+	assert msgs.any(it.contains("'new <T>(v?: T | undefined, ...rest: number[]) => T[]'"))
 	assert msgs.any(it.contains('\'"ok" | null | undefined\''))
 }
 

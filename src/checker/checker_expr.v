@@ -5,6 +5,7 @@ import binder
 import diag
 import mem
 import scanner
+import strings
 import sync.stdatomic
 
 @[direct_array_access; inline]
@@ -505,7 +506,7 @@ fn (mut c Checker) check_await_expression(node mem.NodeId, contextual mem.TypeId
 	}
 	inner := c.check_expression_with_contextual_type(c.sf.tree.expression_of(node),
 		ctx_await)
-	return c.unwrap_awaited_type(inner)
+	return c.wrap_for_await_awaited_type(c.unwrap_awaited_type(inner))
 }
 
 @[noinline]
@@ -4191,8 +4192,25 @@ fn (mut c Checker) get_property_on_union_atom(ty mem.TypeId, atom mem.AtomId, pr
 						_ = c.get_type_of_property_on_type_atom(m, atom, prop_name_in,
 							err_node, check_index)
 					} else {
+						prev_len := c.file_diagnostics.len
 						c.report_private_or_missing_prop_error(err_node, 2339, atom,
 							prop_name_in, ty)
+						if c.file_diagnostics.len > prev_len {
+							last_i := c.file_diagnostics.len - 1
+							if c.file_diagnostics[last_i].code == 2339
+								&& c.file_diagnostics[last_i].message_chain.len == 0
+								&& m != ty {
+								pname := if prop_name_in != '' {
+									prop_name_in
+								} else {
+									c.atom_text(atom).clone()
+								}
+								d := c.file_diagnostics[last_i]
+								c.file_diagnostics[last_i].message_chain << diag.new_diagnostic_by_code(d.file_id,
+									d.file_name, d.start, d.length, 2339, pname,
+									c.type_to_string(m))
+							}
+						}
 					}
 				}
 				return c.store.error_type
@@ -4273,8 +4291,24 @@ fn (mut c Checker) get_property_on_union_atom(ty mem.TypeId, atom mem.AtomId, pr
 					_ = c.get_type_of_property_on_type_atom(m, atom, prop_name_in, err_node,
 						check_index)
 				} else {
+					prev_len := c.file_diagnostics.len
 					c.report_private_or_missing_prop_error(err_node, 2339, atom, prop_name_in,
 						ty)
+					if c.file_diagnostics.len > prev_len {
+						last_i := c.file_diagnostics.len - 1
+						if c.file_diagnostics[last_i].code == 2339
+							&& c.file_diagnostics[last_i].message_chain.len == 0 && m != ty {
+							pname := if prop_name_in != '' {
+								prop_name_in
+							} else {
+								c.atom_text(atom).clone()
+							}
+							d := c.file_diagnostics[last_i]
+							c.file_diagnostics[last_i].message_chain << diag.new_diagnostic_by_code(d.file_id,
+								d.file_name, d.start, d.length, 2339, pname,
+								c.type_to_string(m))
+						}
+					}
 				}
 			}
 			unsafe {
@@ -14149,7 +14183,27 @@ fn (mut c Checker) class_decl_name_for_diag(df mem.FileId, cls mem.NodeId, fallb
 		if !isnil(psf) {
 			cname := psf.tree.name_of(cls)
 			if cname != mem.nil_node_id && psf.kind(cname) == .identifier {
-				return psf.tree.identifier_text(cname).clone()
+				base := psf.tree.identifier_text(cname).clone()
+				tp_list := psf.tree.type_parameters_of(cls)
+				tlen := psf.tree.list_len(tp_list)
+				if tlen > 0 {
+					mut sb := strings.new_builder(base.len + tlen * 4 + 2)
+					sb.write_string(base)
+					sb.write_u8(`<`)
+					for i in 0 .. tlen {
+						if i > 0 {
+							sb.write_string(', ')
+						}
+						tp := psf.tree.list_at(tp_list, i)
+						tpn := psf.tree.name_of(tp)
+						if tpn != mem.nil_node_id && psf.kind(tpn) == .identifier {
+							sb.write_string(psf.tree.identifier_text(tpn))
+						}
+					}
+					sb.write_u8(`>`)
+					return sb.str()
+				}
+				return base
 			}
 			if psf.kind(cls) == .class_expression {
 				par := binder.walk_up_parenthesized_expressions(psf, psf.tree.parent(cls))
