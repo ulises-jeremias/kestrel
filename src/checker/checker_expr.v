@@ -2018,6 +2018,13 @@ fn (mut c Checker) check_array_literal_ex(node mem.NodeId, contextual mem.TypeId
 	}
 	if elems.len == 0 {
 		if nn_ctx != mem.nil_type_id && c.is_array_type(nn_ctx) {
+			if !c.strict_null_checks() {
+				return nn_ctx
+			}
+			p := binder.walk_up_parenthesized_expressions(c.sf, c.sf.tree.parent(node))
+			if p != mem.nil_node_id && c.sf.kind(p) == .binding_element {
+				return nn_ctx
+			}
 			return c.create_array_type(c.store.never_type, false)
 		}
 		if !c.strict_null_checks() {
@@ -5800,6 +5807,9 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			if (c.store.flags(truthy_l) & tf_never) != 0 {
 				return rhs_ty
 			}
+			if c.is_never_array_type(rhs_ty) && c.union_contains_array_type(truthy_l) {
+				return truthy_l
+			}
 			return c.get_union_type_2(truthy_l, rhs_ty)
 		}
 		.question_question_token {
@@ -5809,6 +5819,9 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			nn_l := c.get_non_nullable_type(lhs_ty)
 			if nn_l == lhs_ty && (c.store.flags(lhs_ty) & (tf_any | tf_unknown)) == 0 {
 				return lhs_ty
+			}
+			if c.is_never_array_type(rhs_ty) && c.union_contains_array_type(nn_l) {
+				return nn_l
 			}
 			if c.is_empty_object_type(rhs_ty) && !c.is_empty_object_type(nn_l)
 				&& (c.store.flags(nn_l) & (tf_object | tf_intersection)) != 0
@@ -5828,6 +5841,27 @@ fn (mut c Checker) check_binary_expression(node mem.NodeId, contextual mem.TypeI
 			return rhs_ty
 		}
 	}
+}
+
+@[inline]
+fn (c &Checker) is_never_array_type(ty mem.TypeId) bool {
+	return c.is_array_type(ty) && !c.is_readonly_array_type(ty)
+		&& (c.store.flags(c.get_element_type_of_array_type(ty)) & tf_never) != 0
+}
+
+fn (c &Checker) union_contains_array_type(ty mem.TypeId) bool {
+	if c.is_array_type(ty) {
+		return true
+	}
+	if (c.store.flags(ty) & tf_union) != 0 {
+		td := c.store.get(ty)
+		for i in 0 .. td.scalar1 {
+			if c.is_array_type(c.store.type_list_at(td.scalar0 + i)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 fn (mut c Checker) check_assignment_target(lhs mem.NodeId) mem.TypeId {

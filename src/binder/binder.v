@@ -2912,27 +2912,25 @@ fn (mut b Binder) bind_variable_declaration_or_binding_element(node mem.NodeId) 
 		}
 		if !b.sf.is_declaration_file && b.sf.kind(name) == .identifier {
 			nk := b.sf.kind(node)
-			if nk == .binding_element {
-				a := b.sf.tree.identifier_atom(name)
-				eff_a := if a != mem.empty_atom_id {
-					a
-				} else {
-					b.intern(b.sf.tree.identifier_text(name))
-				}
-				b.bound.has_flow_alias_bloom = true
-				b.bound.flow_alias_bloom[(u32(eff_a) >> 6) & 3] |= u64(1) << (u32(eff_a) & 63)
-			} else if nk == .variable_declaration
+			if nk == .variable_declaration
 				&& (get_combined_node_flags(b.sf, node) & ast.nf_const) != 0 {
 				vd := b.sf.tree.as_variable_decl(node)
 				if vd.type_node == mem.nil_node_id && vd.initializer != mem.nil_node_id {
-					a := b.sf.tree.identifier_atom(name)
-					eff_a := if a != mem.empty_atom_id {
-						a
-					} else {
-						b.intern(b.sf.tree.identifier_text(name))
+					init_e := skip_parentheses(b.sf, vd.initializer)
+					ik := b.sf.kind(init_e)
+					if ik == .binary_expression || ik == .prefix_unary_expression
+						|| ik == .call_expression {
+						a := b.sf.tree.identifier_atom(name)
+						eff_a := if a != mem.empty_atom_id {
+							a
+						} else {
+							b.intern(b.sf.tree.identifier_text(name))
+						}
+						if eff_a != mem.empty_atom_id {
+							b.bound.has_flow_alias_bloom = true
+							b.bound.flow_alias_bloom[(u32(eff_a) >> 6) & 3] |= u64(1) << (u32(eff_a) & 63)
+						}
 					}
-					b.bound.has_flow_alias_bloom = true
-					b.bound.flow_alias_bloom[(u32(eff_a) >> 6) & 3] |= u64(1) << (u32(eff_a) & 63)
 				}
 			}
 		}
