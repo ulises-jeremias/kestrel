@@ -322,12 +322,11 @@ export function App() {
 			src:  with_el
 		},
 	], p9_strict_jsx_opts(false))
-	// Select bad -> TS2322 ('1 | 2' -> 'string'); Pair currently matches pre-existing
-	// Kestrel behavior (u inferred as unknown in both p and pbad -> TS2365, TS2322).
-	assert res_with_el.diagnostics.len == 3, 'expected 3 errors, got ${res_with_el.diagnostics}'
+	// Select bad -> TS2322 ('1 | 2' -> 'string'); Pair now infers u as number (7),
+	// so p compiles cleanly and pbad reports TS2322 ('7' -> 'string').
+	assert res_with_el.diagnostics.len == 2, 'expected 2 errors, got ${res_with_el.diagnostics}'
 	assert res_with_el.diagnostics[0].code == 2322 && res_with_el.diagnostics[0].message.contains('1 | 2'), 'got ${res_with_el.diagnostics[0]}'
-	assert res_with_el.diagnostics[1].code == 2365, 'got ${res_with_el.diagnostics[1]}'
-	assert res_with_el.diagnostics[2].code == 2322, 'got ${res_with_el.diagnostics[2]}'
+	assert res_with_el.diagnostics[1].code == 2322 && res_with_el.diagnostics[1].message.contains('7'), 'got ${res_with_el.diagnostics[1]}'
 
 	// Case 2: No JSX.Element -> need_inst_sig == true (return type inferred from inst_sig).
 	no_el := '
