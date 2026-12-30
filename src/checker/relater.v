@@ -200,12 +200,48 @@ mut:
 
 struct RelWorkerArenas {
 mut:
-	arenas         [4]mem.ScratchArena
-	temp_arenas    [4]mem.ScratchArena
-	large_unions   &LargeUnionLitEntry     = unsafe { nil }
-	base_heritages &InferBaseHeritageEntry = unsafe { nil }
-	pure_l1        &RelPureL1Slot          = unsafe { nil }
-	infer_memo     &WorkerInferMemo        = unsafe { nil }
+	arenas                 [4]mem.ScratchArena
+	temp_arenas            [4]mem.ScratchArena
+	large_unions           &LargeUnionLitEntry     = unsafe { nil }
+	base_heritages         &InferBaseHeritageEntry = unsafe { nil }
+	pure_l1                &RelPureL1Slot          = unsafe { nil }
+	infer_memo             &WorkerInferMemo        = unsafe { nil }
+	global_obj_bloom       u64
+	global_obj_bloom_ready bool
+	global_obj_checked     bool
+}
+
+@[inline]
+fn (mut c Checker) has_global_object_prop_candidate(atom mem.AtomId) bool {
+	if c.relations.len == 0 {
+		return true
+	}
+	mut wa := c.relations[0].ensure_worker_rel_arenas_ptr()
+	if _unlikely_(!wa.global_obj_bloom_ready) {
+		if c.global_object_ty == mem.nil_type_id {
+			if wa.global_obj_checked {
+				return false
+			}
+			wa.global_obj_checked = true
+			_ = c.get_global_object_property(c.intern_atom('toString'))
+			if c.global_object_ty == mem.nil_type_id {
+				return false
+			}
+		}
+		gm := if hit := c.store.get_members(c.global_object_ty) {
+			hit
+		} else {
+			c.resolve_structured_type_members(c.global_object_ty)
+		}
+		mut bl := u64(0)
+		for gi in 0 .. gm.props_len {
+			pa := c.store.prop_at(gm.props_start + gi).name_atom
+			bl |= u64(1) << (u32(pa) & 63)
+		}
+		wa.global_obj_bloom = bl
+		wa.global_obj_bloom_ready = true
+	}
+	return (wa.global_obj_bloom & (u64(1) << (u32(atom) & 63))) != 0
 }
 
 pub struct RelationCache {
@@ -5808,7 +5844,7 @@ fn (mut c Checker) relate_structured_lazy_target_slow(source mem.TypeId, target 
 			t_base_rm_id, t_base_rm, mut state)
 	}
 	if c.global_object_ty == mem.nil_type_id && td.symbol != nil_global_symbol_id {
-		_ = c.get_global_object_property(c.intern_atom('toString'))
+		_ = c.has_global_object_prop_candidate(mem.empty_atom_id)
 	}
 	if target == c.global_object_ty && (sd.flags & (tf_object | tf_non_primitive)) != 0 {
 		state.skip_weak_and_excess = false
@@ -6534,7 +6570,7 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	}
 
 	if c.global_object_ty == mem.nil_type_id && td.symbol != nil_global_symbol_id {
-		_ = c.get_global_object_property(c.intern_atom('toString'))
+		_ = c.has_global_object_prop_candidate(mem.empty_atom_id)
 	}
 	if target == c.global_object_ty && (sd.flags & (tf_object | tf_non_primitive)) != 0 {
 		state.skip_weak_and_excess = false
@@ -6610,9 +6646,10 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 		mut fn_rm := unsafe { &ResolvedMembers(nil) }
 		fast_same_prop_ok := s_this_mapper == nil_mapper_id && t_this_mapper == nil_mapper_id
 			&& state.override_count == 0
-		if state.error_node == mem.nil_node_id && tm.props_len >= 4 && !isnil(sm_ptr)
-			&& !isnil(tm_ptr) && tm.has_required_prop && !is_comp && !sm.has_string_index
-			&& !has_fn_apparent && (sm.props_len < tm.props_len || use_s_lin) {
+		if state.error_node == mem.nil_node_id && fast_same_prop_ok && tm.props_len >= 2
+			&& !isnil(sm_ptr) && !isnil(tm_ptr) && tm.has_required_prop && !is_comp
+			&& !sm.has_string_index && !has_fn_apparent
+			&& (sm.props_len < tm.props_len || use_s_lin || tm.props_len <= 16) {
 			mut p_next := u32(0)
 			for pti in 0 .. tm.props_len {
 				ptp := unsafe { &tm_ptr[pti] }
@@ -6634,7 +6671,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				} else if _ := c.store.find_property_in_members(sm, ptp.name_atom) {
 					p_found = true
 				}
-				if !p_found && (sd.flags & tf_object) != 0 {
+				if !p_found && (sd.flags & tf_object) != 0
+					&& c.has_global_object_prop_candidate(ptp.name_atom) {
 					if _ := c.get_global_object_property(ptp.name_atom) {
 						if c.global_object_ty != source {
 							p_found = true
@@ -6695,7 +6733,8 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					found_sp = true
 				}
 			}
-			if !found_sp && (sd.flags & tf_object) != 0 {
+			if !found_sp && (sd.flags & tf_object) != 0
+				&& c.has_global_object_prop_candidate(tp.name_atom) {
 				if obj_hit := c.get_global_object_property(tp.name_atom) {
 					if c.global_object_ty != source {
 						sp_buf = obj_hit

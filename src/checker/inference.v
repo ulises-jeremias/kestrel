@@ -77,8 +77,10 @@ pub mut:
 	tp_seen_small_len     int
 	tp_seen_cycle         bool
 	tp_seen_any_tp        bool
-	unrelated_keys        []u64
 	unrelated_gen         u32
+	visited_pos_buf_idx   i8 = -1
+	visited_neg_buf_idx   i8 = -1
+	is_managed            bool
 	memo_entries          []InferMemoEntry
 	memo_deltas           []InferMemoDelta
 	memo_gen              u32
@@ -120,8 +122,6 @@ fn compute_tp_sig(type_params []mem.TypeId) u64 {
 	return (u64(u8(n)) << 56) | (h & u64(0x00ff_ffff_ffff_ffff))
 }
 
-const inf_unrelated_cache_size = 256
-const inf_unrelated_cache_mask = u32(255)
 const inf_memo_cache_size = 256
 const inf_memo_cache_mask = u32(255)
 const inf_memo_min_steps = u32(6)
@@ -136,6 +136,31 @@ const wim_max_keys_u32 = 65536
 const wim_max_deltas_per_walk = 48
 const wim_max_prior_cands = 24
 const wim_min_steps = u32(3)
+const wim_visited_pool_cap = 32
+const wim_visited_init_slots = 512
+const wim_unrelated_slots = 1024
+const wim_unrelated_mask = u32(1023)
+const wim_call_cache_pool_cap = 8
+const wim_call_cache_init_cap = 32
+
+struct WorkerVisitedSlotBuf {
+mut:
+	slots &InferVisitedSlot = unsafe { nil }
+	len   int
+	gen   u32
+}
+
+struct WorkerUnrelatedSlot {
+mut:
+	key u64
+	tag u64
+}
+
+struct WorkerCallCacheBuf {
+mut:
+	ptr &CallArgCacheEntry = unsafe { nil }
+	cap int
+}
 
 struct WorkerInferMemoSlot {
 mut:
@@ -153,14 +178,20 @@ mut:
 
 struct WorkerInferMemo {
 mut:
-	slots           &WorkerInferMemoSlot = unsafe { nil }
-	deltas          &InferMemoDelta      = unsafe { nil }
-	key_pool        &u32                 = unsafe { nil }
-	deltas_len      u32
-	key_pool_len    u32
-	key_scratch_len u8
-	key_scratch     [128]u32
-	long_targets    [256]u64
+	slots               &WorkerInferMemoSlot = unsafe { nil }
+	deltas              &InferMemoDelta      = unsafe { nil }
+	key_pool            &u32                 = unsafe { nil }
+	deltas_len          u32
+	key_pool_len        u32
+	key_scratch_len     u8
+	key_scratch         [128]u32
+	long_targets        [256]u64
+	visited_pool        [32]WorkerVisitedSlotBuf
+	visited_in_use      u32
+	unrelated_slots     &WorkerUnrelatedSlot = unsafe { nil }
+	unrelated_gen_seq   u32
+	call_cache_pool     [8]WorkerCallCacheBuf
+	call_cache_pool_len u8
 }
 
 fn free_worker_infer_memo(m &WorkerInferMemo) {
@@ -180,6 +211,22 @@ fn free_worker_infer_memo(m &WorkerInferMemo) {
 		mem.free_noscan(mm.key_pool)
 		mm.key_pool = unsafe { nil }
 	}
+	for i in 0 .. wim_visited_pool_cap {
+		if !isnil(mm.visited_pool[i].slots) {
+			mem.free_noscan(mm.visited_pool[i].slots)
+			mm.visited_pool[i].slots = unsafe { nil }
+		}
+	}
+	if !isnil(mm.unrelated_slots) {
+		mem.free_noscan(mm.unrelated_slots)
+		mm.unrelated_slots = unsafe { nil }
+	}
+	for i in 0 .. int(mm.call_cache_pool_len) {
+		if !isnil(mm.call_cache_pool[i].ptr) {
+			mem.free_noscan(mm.call_cache_pool[i].ptr)
+			mm.call_cache_pool[i].ptr = unsafe { nil }
+		}
+	}
 	mem.free_noscan(m)
 }
 
@@ -191,6 +238,8 @@ fn (mut c Checker) ensure_worker_infer_memo() &WorkerInferMemo {
 		m.slots = mem.alloc_noscan_array[WorkerInferMemoSlot](wim_slots)
 		m.deltas = mem.alloc_noscan_array[InferMemoDelta](wim_max_deltas)
 		m.key_pool = mem.alloc_noscan_array[u32](wim_max_keys_u32)
+		m.unrelated_slots = mem.alloc_noscan_array[WorkerUnrelatedSlot](wim_unrelated_slots)
+		m.unrelated_gen_seq = 1
 		wa.infer_memo = m
 	}
 	return wa.infer_memo
@@ -534,47 +583,86 @@ fn (mut ctx InferenceContext) replay_memo_entry(entry InferMemoEntry) {
 }
 
 @[direct_array_access; inline]
-fn inf_unrelated_slot(source mem.TypeId, target mem.TypeId) u32 {
-	mut h := u64(source) * u64(0x9e37_79b9_7f4a_7c15) ^ (u64(target) * u64(0xbf58_476d_1ce4_e5b9))
-	h ^= h >> 30
-	return u32(h) & inf_unrelated_cache_mask
-}
-
-@[direct_array_access; inline]
-fn (mut ctx InferenceContext) unrelated_gen_tag(c &Checker, contravariant bool) u32 {
-	if ctx.unrelated_gen == 0 {
-		ctx.unrelated_gen = 1
-	}
-	mut mix := (ctx.unrelated_gen * u32(0x9e37_79b1)) ^ (u32(c.rules.cycle_seq) << 16) ^ (u32(c.def_cycle_seq) << 8) ^ u32(c.rules.limit_seq)
-	if contravariant {
-		mix ^= u32(0x8000_0000)
-	}
-	return if mix == 0 { u32(1) } else { mix }
-}
-
-@[direct_array_access; inline]
-fn (ctx &InferenceContext) is_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u32) bool {
-	if ctx.unrelated_keys.len == 0 {
-		return false
-	}
-	slot2 := int(inf_unrelated_slot(source, target)) << 1
-	key := (u64(source) << 32) | u64(target)
-	return ctx.unrelated_keys[slot2] == key && u32(ctx.unrelated_keys[slot2 + 1]) == tag
+fn inf_unrelated_slot(pair u64) u32 {
+	mut h := pair ^ (pair >> 33)
+	h *= u64(0xff51_afd7_ed55_8ccd)
+	h ^= h >> 33
+	return u32(h) & wim_unrelated_mask
 }
 
 @[noinline]
-fn (mut ctx InferenceContext) init_unrelated_keys_slow() {
-	ctx.unrelated_keys = []u64{len: inf_unrelated_cache_size * 2}
+fn (mut c Checker) reset_unrelated_slots_slow(mut m WorkerInferMemo) u32 {
+	m.unrelated_gen_seq = 1
+	if !isnil(m.unrelated_slots) {
+		unsafe {
+			vmemset(m.unrelated_slots, 0, wim_unrelated_slots * int(sizeof(WorkerUnrelatedSlot)))
+		}
+	}
+	return 1
+}
+
+@[inline]
+fn (mut c Checker) alloc_unrelated_gen_fast() u32 {
+	if _unlikely_(c.relations.len == 0) {
+		return 1
+	}
+	mut m := c.ensure_worker_infer_memo()
+	m.unrelated_gen_seq++
+	if _unlikely_(m.unrelated_gen_seq == 0) {
+		return c.reset_unrelated_slots_slow(mut m)
+	}
+	return m.unrelated_gen_seq
+}
+
+@[direct_array_access; inline]
+fn (c &Checker) unrelated_gen_tag(mut ctx InferenceContext, contravariant bool) u64 {
+	if ctx.unrelated_gen == 0 {
+		ctx.unrelated_gen = 1
+	}
+	mut fm := u32(0)
+	limit := if ctx.inferences.len < 8 { ctx.inferences.len } else { 8 }
+	for i in 0 .. limit {
+		if ctx.inferences[i].is_fixed {
+			fm |= u32(1) << i
+		}
+	}
+	mut tag := (u64(1) << 63) | (u64(ctx.unrelated_gen) << 32) ^ (u64(c.rules.cycle_seq) << 20) ^ (u64(c.def_cycle_seq) << 12) ^ (u64(c.rules.limit_seq) << 4) ^ (u64(fm) << 2)
+	if contravariant {
+		tag ^= u64(1)
+	}
+	if ctx.skip_identical {
+		tag ^= u64(2)
+	}
+	return tag
+}
+
+@[direct_array_access; inline]
+fn (mut c Checker) is_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u64) bool {
+	if _unlikely_(c.relations.len == 0) {
+		return false
+	}
+	m := c.ensure_worker_infer_memo()
+	if isnil(m.unrelated_slots) {
+		return false
+	}
+	key := (u64(source) << 32) | u64(target)
+	s := unsafe { &m.unrelated_slots[inf_unrelated_slot(key)] }
+	return s.key == key && s.tag == tag
 }
 
 @[direct_array_access; noinline]
-fn (mut ctx InferenceContext) mark_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u32) {
-	if ctx.unrelated_keys.len == 0 {
-		ctx.init_unrelated_keys_slow()
+fn (mut c Checker) mark_definitely_unrelated(source mem.TypeId, target mem.TypeId, tag u64) {
+	if _unlikely_(c.relations.len == 0) {
+		return
 	}
-	slot2 := int(inf_unrelated_slot(source, target)) << 1
-	ctx.unrelated_keys[slot2] = (u64(source) << 32) | u64(target)
-	ctx.unrelated_keys[slot2 + 1] = u64(tag)
+	m := c.ensure_worker_infer_memo()
+	if isnil(m.unrelated_slots) {
+		return
+	}
+	key := (u64(source) << 32) | u64(target)
+	mut s := unsafe { &m.unrelated_slots[inf_unrelated_slot(key)] }
+	s.key = key
+	s.tag = tag
 }
 
 pub fn (mut ctx InferenceContext) free() {
@@ -583,10 +671,13 @@ pub fn (mut ctx InferenceContext) free() {
 	ctx.has_tp_cache.free()
 	ctx.tp_seen.free()
 	unsafe {
-		ctx.visited_pos_open.free()
-		ctx.visited_neg_open.free()
+		if ctx.visited_pos_buf_idx < 0 {
+			ctx.visited_pos_open.free()
+		}
+		if ctx.visited_neg_buf_idx < 0 {
+			ctx.visited_neg_open.free()
+		}
 		ctx.has_tp_fast.free()
-		ctx.unrelated_keys.free()
 		ctx.memo_entries.free()
 		ctx.memo_deltas.free()
 		hi := if ctx.inferences_hi > ctx.inferences.len {
@@ -612,10 +703,87 @@ pub fn (mut ctx InferenceContext) free() {
 fn (mut cc CallArgCache) free() {
 	unsafe {
 		for mut e in cc.entries {
-			e.fn_param_types.free()
-			e.diags.free()
+			if e.fn_param_types.cap > 0 {
+				e.fn_param_types.free()
+			}
+			if e.diags.cap > 0 {
+				e.diags.free()
+			}
 		}
 		cc.entries.free()
+	}
+}
+
+@[inline; unsafe]
+fn (mut c Checker) acquire_call_arg_cache(args []mem.NodeId, can_rollback bool) (CallArgCache, &CallArgCacheEntry) {
+	if _unlikely_(c.relations.len == 0) {
+		return CallArgCache{
+			args:         args
+			can_rollback: can_rollback
+		}, unsafe { &CallArgCacheEntry(nil) }
+	}
+	mut m := c.ensure_worker_infer_memo()
+	mut ptr := unsafe { &CallArgCacheEntry(nil) }
+	if m.call_cache_pool_len > 0 {
+		m.call_cache_pool_len--
+		ptr = m.call_cache_pool[m.call_cache_pool_len].ptr
+		m.call_cache_pool[m.call_cache_pool_len].ptr = unsafe { nil }
+	} else {
+		ptr = mem.alloc_noscan_array[CallArgCacheEntry](wim_call_cache_init_cap)
+	}
+	entries := unsafe {
+		array{
+			data:         ptr
+			len:          0
+			cap:          wim_call_cache_init_cap
+			element_size: int(sizeof(CallArgCacheEntry))
+			flags:        .noscan_data | .nofree
+		}
+	}
+	return CallArgCache{
+		args:         args
+		entries:      entries
+		can_rollback: can_rollback
+	}, ptr
+}
+
+@[inline]
+fn (mut c Checker) release_call_arg_cache(mut cc CallArgCache, orig_ptr &CallArgCacheEntry) {
+	if isnil(orig_ptr) {
+		cc.free()
+		return
+	}
+	n := cc.entries.len
+	unsafe {
+		for i in 0 .. n {
+			mut e := &cc.entries[i]
+			if e.fn_param_types.cap > 0 {
+				e.fn_param_types.free()
+			}
+			if e.diags.cap > 0 {
+				e.diags.free()
+			}
+		}
+		if cc.entries.data == orig_ptr {
+			if n > 0 {
+				vmemset(orig_ptr, 0, n * int(sizeof(CallArgCacheEntry)))
+			}
+		} else {
+			cc.entries.free()
+		}
+	}
+	cc.entries = empty_view[CallArgCacheEntry]()
+	mut m := c.ensure_worker_infer_memo()
+	if int(m.call_cache_pool_len) < wim_call_cache_pool_cap {
+		unsafe {
+			m.call_cache_pool[m.call_cache_pool_len] = WorkerCallCacheBuf{
+				ptr: orig_ptr
+				cap: wim_call_cache_init_cap
+			}
+		}
+		m.call_cache_pool_len++
+	} else {
+		mem.free_noscan(orig_ptr)
 	}
 }
 
@@ -634,7 +802,8 @@ pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &I
 	return &InferenceContext{
 		inferences:     infos
 		skip_identical: true
-		unrelated_gen:  1
+		unrelated_gen:  c.alloc_unrelated_gen_fast()
+		is_managed:     true
 		memo_gen:       1
 		memo_delta_gen: 1
 		memo_walk_seq:  255
@@ -666,6 +835,7 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 	ctx.visited_neg_small_len = 0
 	ctx.visited_pos_open_cnt = 0
 	ctx.visited_neg_open_cnt = 0
+	ctx.is_managed = true
 	ctx.ensure_arena_ptr()
 	reset_arena := !cache_hit || ctx.arena.used_bytes() > 65536
 	if reset_arena {
@@ -735,10 +905,7 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 		if _unlikely_(ctx.has_tp_cache.count() > 0) {
 			ctx.has_tp_cache.clear()
 		}
-		ctx.unrelated_gen++
-		if ctx.unrelated_gen == 0 {
-			ctx.unrelated_gen = 1
-		}
+		ctx.unrelated_gen = c.alloc_unrelated_gen_fast()
 		ctx.memo_gen++
 		if ctx.memo_gen == 0 {
 			ctx.memo_gen = 1
@@ -754,7 +921,7 @@ fn (mut c Checker) init_pooled_inference_context(mut ctx InferenceContext, type_
 		}
 	} else {
 		if ctx.unrelated_gen == 0 {
-			ctx.unrelated_gen = 1
+			ctx.unrelated_gen = c.alloc_unrelated_gen_fast()
 		}
 		if ctx.memo_gen == 0 {
 			ctx.memo_gen = 1
@@ -849,7 +1016,32 @@ fn (mut c Checker) acquire_inference_context_ptr(type_params []mem.TypeId) (&Inf
 }
 
 @[noinline]
+fn (mut c Checker) release_visited_bufs_slow(mut ctx InferenceContext) {
+	if c.relations.len > 0 {
+		mut m := c.ensure_worker_infer_memo()
+		if ctx.visited_pos_buf_idx >= 0 {
+			m.visited_in_use &= ~(u32(1) << u32(ctx.visited_pos_buf_idx))
+			ctx.visited_pos_buf_idx = -1
+			ctx.visited_pos_open = empty_view[InferVisitedSlot]()
+		}
+		if ctx.visited_neg_buf_idx >= 0 {
+			m.visited_in_use &= ~(u32(1) << u32(ctx.visited_neg_buf_idx))
+			ctx.visited_neg_buf_idx = -1
+			ctx.visited_neg_open = empty_view[InferVisitedSlot]()
+		}
+	} else {
+		ctx.visited_pos_buf_idx = -1
+		ctx.visited_neg_buf_idx = -1
+		ctx.visited_pos_open = empty_view[InferVisitedSlot]()
+		ctx.visited_neg_open = empty_view[InferVisitedSlot]()
+	}
+}
+
+@[noinline]
 fn (mut c Checker) release_inference_context_ptr_slow(mut ctx InferenceContext, pooled bool) {
+	if ctx.visited_pos_buf_idx >= 0 || ctx.visited_neg_buf_idx >= 0 {
+		c.release_visited_bufs_slow(mut ctx)
+	}
 	if c.inf_ctx_used > 0 {
 		c.inf_ctx_used--
 	}
@@ -876,6 +1068,9 @@ fn (mut c Checker) release_inference_context_ptr_slow(mut ctx InferenceContext, 
 
 @[inline]
 fn (mut c Checker) release_inference_context_ptr(mut ctx InferenceContext, pooled bool) {
+	if _unlikely_(ctx.visited_pos_buf_idx >= 0 || ctx.visited_neg_buf_idx >= 0) {
+		c.release_visited_bufs_slow(mut ctx)
+	}
 	if _likely_(pooled && c.inf_ctx_used > 0 && c.inf_ctx_used <= c.inf_ctx_pool.len
 		&& unsafe { &ctx == &c.inf_ctx_pool[c.inf_ctx_used - 1] }) {
 		c.inf_ctx_used--
@@ -2042,7 +2237,7 @@ fn (mut c Checker) infer_types_tuple_to_tuple(mut ctx InferenceContext, sd &Type
 }
 
 @[noinline]
-fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	if (td.object_flags & of_single_signature_type) != 0 {
 		t_sig := mem.SignatureId(td.scalar0)
 		sm := if sm_hit := c.store.get_members(source) {
@@ -2071,7 +2266,7 @@ fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source me
 		if tm.call_sigs_len == 0 {
 			if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 				&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-				ctx.mark_definitely_unrelated(source, target, unrel_tag)
+				c.mark_definitely_unrelated(source, target, unrel_tag)
 			}
 			return true
 		}
@@ -2080,7 +2275,7 @@ fn (mut c Checker) infer_obj_single_sig_slow(mut ctx InferenceContext, source me
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u64, has_unit_prop bool, contravariant bool, depth int, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_prop_tp_mask bool, prop_tp_mask u64, has_unit_prop bool, contravariant bool, depth int, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	mut need_cnt := if has_prop_tp_mask && !has_unit_prop {
 		bits.ones_count_64(prop_tp_mask)
 	} else {
@@ -2165,7 +2360,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
 					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-						ctx.mark_definitely_unrelated(source, target, unrel_tag)
+						c.mark_definitely_unrelated(source, target, unrel_tag)
 					}
 					return true
 				}
@@ -2196,7 +2391,7 @@ fn (mut c Checker) infer_obj_lazy_source_slow(mut ctx InferenceContext, source m
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_obj_unit_mismatch_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_unit_mask bool, unit_prop_mask u64, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) bool {
+fn (mut c Checker) infer_obj_unit_mismatch_slow(source mem.TypeId, target mem.TypeId, sm &ResolvedMembers, tm &ResolvedMembers, tm_ptr &PropertyInfo, has_unit_mask bool, unit_prop_mask u64, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) bool {
 	if has_unit_mask {
 		mut m := unit_prop_mask
 		for m != 0 {
@@ -2213,7 +2408,7 @@ fn (mut c Checker) infer_obj_unit_mismatch_slow(mut ctx InferenceContext, source
 					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
 					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-						ctx.mark_definitely_unrelated(source, target, unrel_tag)
+						c.mark_definitely_unrelated(source, target, unrel_tag)
 					}
 					return true
 				}
@@ -2234,7 +2429,7 @@ fn (mut c Checker) infer_obj_unit_mismatch_slow(mut ctx InferenceContext, source
 					&& !c.is_type_assignable_to(sp.prop_type, tp.prop_type) {
 					if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 						&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-						ctx.mark_definitely_unrelated(source, target, unrel_tag)
+						c.mark_definitely_unrelated(source, target, unrel_tag)
 					}
 					return true
 				}
@@ -2335,10 +2530,10 @@ fn (mut c Checker) infer_obj_indices_and_sigs_slow(mut ctx InferenceContext, sou
 }
 
 @[noinline]
-fn (mut c Checker) mark_infer_obj_unrelated_slow(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, unrel_tag u32, cseq0 u32, dseq0 u32, lim0 u32) {
+fn (mut c Checker) mark_infer_obj_unrelated_slow(source mem.TypeId, target mem.TypeId, unrel_tag u64, cseq0 u32, dseq0 u32, lim0 u32) {
 	if c.resolving_members.count() == 0 && c.rules.cycle_seq == cseq0
 		&& c.def_cycle_seq == dseq0 && c.rules.limit_seq == lim0 {
-		ctx.mark_definitely_unrelated(source, target, unrel_tag)
+		c.mark_definitely_unrelated(source, target, unrel_tag)
 	}
 }
 
@@ -2349,8 +2544,8 @@ fn (mut c Checker) resolve_members_for_infer_slow(ty mem.TypeId) &ResolvedMember
 
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
-	unrel_tag := ctx.unrelated_gen_tag(c, contravariant)
-	if ctx.is_definitely_unrelated(source, target, unrel_tag) {
+	unrel_tag := c.unrelated_gen_tag(mut ctx, contravariant)
+	if c.is_definitely_unrelated(source, target, unrel_tag) {
 		return
 	}
 	cseq0 := c.rules.cycle_seq
@@ -2370,8 +2565,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 	}
 	if tm.props_len == 0 && tm.indices_len == 0 && tm.call_sigs_len == 0
 		&& tm.ctor_sigs_len == 0 {
-		c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag, cseq0, dseq0,
-			lim0)
+		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
 		return
 	}
 	mut cached_sm := unsafe { &ResolvedMembers(nil) }
@@ -2381,8 +2575,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 			|| (sm_empty.props_len == 0 && tm.indices_len == 0
 				&& (sm_empty.call_sigs_len == 0 || tm.call_sigs_len == 0)
 				&& (sm_empty.ctor_sigs_len == 0 || tm.ctor_sigs_len == 0)) {
-			c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag,
-				cseq0, dseq0, lim0)
+			c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
 			return
 		}
 		cached_sm = sm_empty
@@ -2457,8 +2650,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		}
 	}
 	if !any_tp {
-		c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag, cseq0, dseq0,
-			lim0)
+		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
 		return
 	}
 	if tm.indices_len == 0 && tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0
@@ -2482,7 +2674,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 
 	// Skip mismatched discriminated union branches (e.g. TransformOptional vs Transform)
 	if has_unit_prop {
-		if c.infer_obj_unit_mismatch_slow(mut ctx, source, target, sm, tm, tm_ptr, has_prop_tp_mask,
+		if c.infer_obj_unit_mismatch_slow(source, target, sm, tm, tm_ptr, has_prop_tp_mask,
 			unit_prop_mask, unrel_tag, cseq0, dseq0, lim0) {
 			return
 		}
@@ -2551,8 +2743,7 @@ fn (mut c Checker) infer_types_object_to_object(mut ctx InferenceContext, source
 		|| (sm.ctor_sigs_len > 0 && tm.ctor_sigs_len > 0) {
 		c.infer_obj_indices_and_sigs_slow(mut ctx, source, sm, tm, contravariant, depth)
 	} else if !matched_any {
-		c.mark_infer_obj_unrelated_slow(mut ctx, source, target, unrel_tag, cseq0, dseq0,
-			lim0)
+		c.mark_infer_obj_unrelated_slow(source, target, unrel_tag, cseq0, dseq0, lim0)
 	}
 }
 
@@ -2977,7 +3168,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	}
 	mut m := c.ensure_worker_infer_memo()
 	if !wim_long_target_has(m, target) {
-		if ctx.memo_recording {
+		if ctx.memo_recording || depth > 2 {
 			return false
 		}
 		steps0 := ctx.memo_steps
@@ -3436,7 +3627,16 @@ pub fn (mut c Checker) infer_types(mut ctx InferenceContext, source mem.TypeId, 
 fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, contravariant bool, depth int) {
 	if depth > 10 || c.infer_depth >= 16 || source == mem.nil_type_id || target == mem.nil_type_id
 		|| source == c.store.wildcard_type || ctx.blocked || ctx.inferences.len == 0 {
+		if ctx.memo_recording && (depth > 10 || c.infer_depth >= 16) {
+			ctx.memo_depth_capped = true
+		}
 		return
+	}
+	if ctx.memo_recording && depth >= int(ctx.memo_start_depth) {
+		rd := u8(depth - int(ctx.memo_start_depth))
+		if rd > ctx.memo_max_depth {
+			ctx.memo_max_depth = rd
+		}
 	}
 	if ctx.skip_identical && source == target {
 		return
@@ -3515,7 +3715,8 @@ fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId,
 		if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
 			return
 		}
-		if _unlikely_(depth == 0 && ctx.inferences.len >= 1 && ctx.inferences.len <= 12
+		if _unlikely_(!ctx.memo_recording && depth <= 4 && ctx.inferences.len >= 1
+			&& ctx.inferences.len <= 12
 			&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0) {
 			if c.infer_types_memo_try(mut ctx, source, target, sd, td, contravariant,
 				depth) {
@@ -3588,9 +3789,41 @@ fn (mut ctx InferenceContext) flat_visited_spill_insert_slow(mut open []InferVis
 }
 
 @[direct_array_access; noinline]
-fn grow_open_visited_slots_slow(mut open []InferVisitedSlot, gen u32) {
+fn (mut c Checker) grow_open_visited_slots_slow(mut open []InferVisitedSlot, gen u32, buf_idx i8) {
 	new_len := open.len << 1
 	new_mask := new_len - 1
+	if buf_idx >= 0 && c.relations.len > 0 {
+		mut m := c.ensure_worker_infer_memo()
+		mut b := unsafe { &m.visited_pool[int(buf_idx)] }
+		next_slots := mem.alloc_noscan_array[InferVisitedSlot](new_len)
+		for i in 0 .. open.len {
+			e := open[i]
+			if e.gen == gen {
+				mut idx := int(fast_mix64(e.key)) & new_mask
+				for unsafe { next_slots[idx].gen } == gen {
+					idx = (idx + 1) & new_mask
+				}
+				unsafe {
+					next_slots[idx] = e
+				}
+			}
+		}
+		if !isnil(b.slots) {
+			mem.free_noscan(b.slots)
+		}
+		b.slots = next_slots
+		b.len = new_len
+		open = unsafe {
+			array{
+				data:         b.slots
+				len:          new_len
+				cap:          new_len
+				element_size: int(sizeof(InferVisitedSlot))
+				flags:        .noscan_data | .nofree | .nogrow
+			}
+		}
+		return
+	}
 	mut next := []InferVisitedSlot{len: new_len}
 	for i in 0 .. open.len {
 		e := open[i]
@@ -3609,11 +3842,51 @@ fn grow_open_visited_slots_slow(mut open []InferVisitedSlot, gen u32) {
 }
 
 @[direct_array_access; noinline]
-fn init_open_visited_slots_slow(mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, small_keys &u64, small_tags &u8, mut small_len &u8) {
+fn (mut c Checker) init_open_visited_slots_slow(is_managed bool, mut buf_idx &i8, mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, small_keys &u64, small_tags &u8, mut small_len &u8) {
 	if open.len == 0 {
-		open = []InferVisitedSlot{len: 512}
-		unsafe {
-			*open_gen = 1
+		mut used_pool := false
+		if is_managed && c.relations.len > 0 {
+			mut m := c.ensure_worker_infer_memo()
+			free_mask := ~m.visited_in_use
+			if free_mask != 0 {
+				idx := int(bits.trailing_zeros_32(free_mask))
+				m.visited_in_use |= u32(1) << u32(idx)
+				mut b := unsafe { &m.visited_pool[idx] }
+				if isnil(b.slots) {
+					b.len = wim_visited_init_slots
+					b.slots = mem.alloc_noscan_array[InferVisitedSlot](wim_visited_init_slots)
+					b.gen = 1
+				} else {
+					b.gen++
+					if b.gen == 0 {
+						b.gen = 1
+						unsafe {
+							vmemset(b.slots, 0, b.len * int(sizeof(InferVisitedSlot)))
+						}
+					}
+				}
+				unsafe {
+					*buf_idx = i8(idx)
+					*open_gen = b.gen
+				}
+				open = unsafe {
+					array{
+						data:         b.slots
+						len:          b.len
+						cap:          b.len
+						element_size: int(sizeof(InferVisitedSlot))
+						flags:        .noscan_data | .nofree | .nogrow
+					}
+				}
+				used_pool = true
+			}
+		}
+		if !used_pool {
+			open = []InferVisitedSlot{len: wim_visited_init_slots}
+			unsafe {
+				*buf_idx = -1
+				*open_gen = 1
+			}
 		}
 	} else if unsafe { *open_gen } == 0 {
 		unsafe {
@@ -3643,10 +3916,10 @@ fn init_open_visited_slots_slow(mut open []InferVisitedSlot, mut open_gen &u32, 
 }
 
 @[direct_array_access; noinline]
-fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], small_keys &u64, small_tags &u8, mut small_len &u8, vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
+fn (mut ctx InferenceContext) open_visited_insert_slow(mut c Checker, mut buf_idx &i8, mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], small_keys &u64, small_tags &u8, mut small_len &u8, vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
 	if _unlikely_(unsafe { *small_len } != 255) {
-		init_open_visited_slots_slow(mut open, mut open_gen, mut open_cnt, small_keys,
-			small_tags, mut small_len)
+		c.init_open_visited_slots_slow(ctx.is_managed, mut buf_idx, mut open, mut open_gen,
+			mut open_cnt, small_keys, small_tags, mut small_len)
 	}
 	gen := unsafe { *open_gen }
 	cnt := int(unsafe { *open_cnt })
@@ -3657,12 +3930,12 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSl
 		for _ in 0 .. 32 {
 			e := unsafe { &open[idx] }
 			if e.gen != gen {
-				open[idx] = InferVisitedSlot{
-					key: vkey
-					gen: gen
-					tag: write_tag
-				}
 				unsafe {
+					open[idx] = InferVisitedSlot{
+						key: vkey
+						gen: gen
+						tag: write_tag
+					}
 					*open_cnt = u16(cnt + 1)
 				}
 				return true
@@ -3677,18 +3950,18 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSl
 		}
 	}
 	if cnt != 0xffff && open.len < 4096 {
-		grow_open_visited_slots_slow(mut open, gen)
+		c.grow_open_visited_slots_slow(mut open, gen, unsafe { *buf_idx })
 		mask := open.len - 1
 		mut idx := int(fast_mix64(vkey)) & mask
 		for {
 			e := unsafe { &open[idx] }
 			if e.gen != gen {
-				open[idx] = InferVisitedSlot{
-					key: vkey
-					gen: gen
-					tag: write_tag
-				}
 				unsafe {
+					open[idx] = InferVisitedSlot{
+						key: vkey
+						gen: gen
+						tag: write_tag
+					}
 					*open_cnt = u16(cnt + 1)
 				}
 				return true
@@ -3707,17 +3980,17 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut open []InferVisitedSl
 }
 
 @[direct_array_access; inline]
-fn (mut ctx InferenceContext) spill_visited_and_insert_slow(contravariant bool, vkey u64, write_tag u8, bit u64) bool {
+fn (mut ctx InferenceContext) spill_visited_and_insert_slow(mut c Checker, contravariant bool, vkey u64, write_tag u8, bit u64) bool {
 	if contravariant {
-		return ctx.open_visited_insert_slow(mut ctx.visited_neg_open, mut &ctx.visited_neg_open_gen,
-			mut &ctx.visited_neg_open_cnt, mut &ctx.visited_neg, &ctx.visited_neg_keys[0],
-			&ctx.visited_neg_tags[0], mut &ctx.visited_neg_small_len, vkey, write_tag,
-			bit, mut &ctx.visited_neg_few)
+		return ctx.open_visited_insert_slow(mut c, mut &ctx.visited_neg_buf_idx, mut ctx.visited_neg_open,
+			mut &ctx.visited_neg_open_gen, mut &ctx.visited_neg_open_cnt, mut &ctx.visited_neg,
+			&ctx.visited_neg_keys[0], &ctx.visited_neg_tags[0], mut &ctx.visited_neg_small_len,
+			vkey, write_tag, bit, mut &ctx.visited_neg_few)
 	}
-	return ctx.open_visited_insert_slow(mut ctx.visited_pos_open, mut &ctx.visited_pos_open_gen,
-		mut &ctx.visited_pos_open_cnt, mut &ctx.visited_pos, &ctx.visited_pos_keys[0],
-		&ctx.visited_pos_tags[0], mut &ctx.visited_pos_small_len, vkey, write_tag, bit,
-		mut &ctx.visited_pos_few)
+	return ctx.open_visited_insert_slow(mut c, mut &ctx.visited_pos_buf_idx, mut ctx.visited_pos_open,
+		mut &ctx.visited_pos_open_gen, mut &ctx.visited_pos_open_cnt, mut &ctx.visited_pos,
+		&ctx.visited_pos_keys[0], &ctx.visited_pos_tags[0], mut &ctx.visited_pos_small_len,
+		vkey, write_tag, bit, mut &ctx.visited_pos_few)
 }
 
 @[direct_array_access; noinline]
@@ -3755,7 +4028,7 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 				}
 			}
 		}
-		return ctx.spill_visited_and_insert_slow(true, vkey, write_tag, bit)
+		return ctx.spill_visited_and_insert_slow(mut c, true, vkey, write_tag, bit)
 	}
 	n := ctx.visited_pos_small_len
 	if _likely_(n < 6) {
@@ -3787,7 +4060,7 @@ fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, 
 			}
 		}
 	}
-	return ctx.spill_visited_and_insert_slow(false, vkey, write_tag, bit)
+	return ctx.spill_visited_and_insert_slow(mut c, false, vkey, write_tag, bit)
 }
 
 @[direct_array_access; noinline]
@@ -6167,20 +6440,18 @@ fn (mut c Checker) report_not_callable_call_ex(expr mem.NodeId, callee_type mem.
 
 @[noinline]
 fn (mut c Checker) resolve_single_sig_with_call_cache_ex(expr mem.NodeId, sig_id mem.SignatureId, type_args []mem.TypeId, args []mem.NodeId, init_pre []mem.TypeId) (mem.SignatureId, mem.TypeId, bool) {
-	mut call_cache := CallArgCache{
-		args: args
-	}
+	mut call_cache, cc_buf := unsafe { c.acquire_call_arg_cache(args, true) }
 	prev_cc := c.active_call_cache
 	c.active_call_cache = unsafe { &call_cache }
 	res_sig, ret_ty, ok := c.try_resolve_signature(expr, sig_id, type_args, args, init_pre,
 		true)
 	c.active_call_cache = prev_cc
-	call_cache.free()
+	c.release_call_arg_cache(mut call_cache, cc_buf)
 	return res_sig, ret_ty, ok
 }
 
 @[noinline]
-fn (mut c Checker) resolve_call_overload_failure_ex(expr mem.NodeId, sigs []mem.SignatureId, type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, prev_cc &CallArgCache, mut call_cache CallArgCache) (mem.SignatureId, mem.TypeId) {
+fn (mut c Checker) resolve_call_overload_failure_ex(expr mem.NodeId, sigs []mem.SignatureId, type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, prev_cc &CallArgCache, mut call_cache CallArgCache, cc_buf &CallArgCacheEntry) (mem.SignatureId, mem.TypeId) {
 	err_node := if args.len > 0 && args[0] != mem.nil_node_id { args[0] } else { expr }
 	eff_min_cnt, eff_max_cnt := c.count_expanded_args_bounds(args)
 	mut last_sig := sigs[sigs.len - 1]
@@ -6205,7 +6476,7 @@ fn (mut c Checker) resolve_call_overload_failure_ex(expr mem.NodeId, sigs []mem.
 	_, last_ret, _ := c.try_resolve_signature(expr, last_sig, type_args, args, pre_arg_types,
 		true)
 	c.active_call_cache = unsafe { prev_cc }
-	call_cache.free()
+	c.release_call_arg_cache(mut call_cache, cc_buf)
 	has_first_err := c.file_diagnostics.len > prev_count
 	mut first_err := diag.Diagnostic{}
 	if has_first_err {
@@ -6283,14 +6554,11 @@ fn (mut c Checker) resolve_call_no_cand_overload_failure_slow(expr mem.NodeId, s
 	} else {
 		[]mem.TypeId{len: args.len}
 	}
-	mut call_cache := CallArgCache{
-		args:         args
-		can_rollback: false
-	}
+	mut call_cache, cc_buf := unsafe { c.acquire_call_arg_cache(args, false) }
 	prev_cc := c.active_call_cache
 	c.active_call_cache = unsafe { &call_cache }
 	return c.resolve_call_overload_failure_ex(expr, sigs, type_args, args, pre_arg_types,
-		prev_cc, mut call_cache)
+		prev_cc, mut call_cache, cc_buf)
 }
 
 @[inline]
@@ -6312,19 +6580,19 @@ fn (mut c Checker) resolve_call_single_sig_ex(expr mem.NodeId, sig_id mem.Signat
 }
 
 @[noinline]
-fn (mut c Checker) resolve_call_suppressed_diag_rerun_slow(expr mem.NodeId, sig_id mem.SignatureId, is_new bool, is_super bool, type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, mut call_cache CallArgCache, prev_cc &CallArgCache, prev_strict_ovl bool) (mem.SignatureId, mem.TypeId) {
+fn (mut c Checker) resolve_call_suppressed_diag_rerun_slow(expr mem.NodeId, sig_id mem.SignatureId, is_new bool, is_super bool, type_args []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, mut call_cache CallArgCache, cc_buf &CallArgCacheEntry, prev_cc &CallArgCache, prev_strict_ovl bool) (mem.SignatureId, mem.TypeId) {
 	call_cache.can_rollback = false
 	for mut e in call_cache.entries {
 		if e.suppressed_hit {
 			e.node = mem.nil_node_id
-		} else {
+		} else if e.diags.cap > 0 {
 			e.diags.clear()
 		}
 	}
 	res_sig2, ret_ty2, _ := c.try_resolve_signature(expr, sig_id, type_args, args, pre_arg_types,
 		true)
 	c.active_call_cache = prev_cc
-	call_cache.free()
+	c.release_call_arg_cache(mut call_cache, cc_buf)
 	c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig2)
 	if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
 		c.error_at_node(expr, 2511)
@@ -6419,10 +6687,7 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 		c.resolve_call_multi_precheck_args(sigs, elig_mask, args, init_pre, mut pre_arg_types)
 	}
 
-	mut call_cache := CallArgCache{
-		args:         args
-		can_rollback: cand_count > 1
-	}
+	mut call_cache, cc_buf := unsafe { c.acquire_call_arg_cache(args, cand_count > 1) }
 	prev_cc := c.active_call_cache
 	c.active_call_cache = unsafe { &call_cache }
 	prev_sup := c.suppress_errors
@@ -6468,7 +6733,7 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 				if had_sup && !prev_sup {
 					r_sig2, r_ty2 := c.resolve_call_suppressed_diag_rerun_slow(expr,
 						sig_id, is_new, is_super, type_args, args, pre_arg_types,
-						mut call_cache, prev_cc, prev_strict_ovl)
+						mut call_cache, cc_buf, prev_cc, prev_strict_ovl)
 					if args.len > 16 {
 						unsafe {
 							pre_arg_types.free()
@@ -6477,7 +6742,7 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 					return r_sig2, r_ty2
 				}
 				c.active_call_cache = prev_cc
-				call_cache.free()
+				c.release_call_arg_cache(mut call_cache, cc_buf)
 				c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
 				if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
 					c.error_at_node(expr, 2511)
@@ -6502,14 +6767,21 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 	call_cache.can_rollback = false
 	unsafe {
 		for mut e in call_cache.entries {
-			e.fn_param_types.free()
-			e.diags.free()
+			if e.fn_param_types.cap > 0 {
+				e.fn_param_types.free()
+			}
+			if e.diags.cap > 0 {
+				e.diags.free()
+			}
+		}
+		if call_cache.entries.len > 0 && !isnil(cc_buf) && call_cache.entries.data == cc_buf {
+			vmemset(cc_buf, 0, call_cache.entries.len * int(sizeof(CallArgCacheEntry)))
 		}
 	}
 	call_cache.entries.clear()
 
 	return c.resolve_call_overload_failure_ex(expr, sigs, type_args, args, pre_arg_types,
-		prev_cc, mut call_cache)
+		prev_cc, mut call_cache, cc_buf)
 }
 
 @[noinline]
