@@ -580,8 +580,8 @@ fn test_w57_alloc_members_complex_and_rightsized_inst_caches() {
 			free(st)
 		}
 	}
-	assert st.shared_inst_cache.alloc_bytes() == u64(65536) * 16
-	assert st.shared_sig_inst_cache.alloc_bytes() == u64(32768) * 16
+	assert st.shared_inst_cache.alloc_bytes() == u64(32_768) * 16
+	assert st.shared_sig_inst_cache.alloc_bytes() == u64(262_144) * 16
 
 	sig_call := st.alloc_signature(checker.SignatureData{
 		kind:              .call

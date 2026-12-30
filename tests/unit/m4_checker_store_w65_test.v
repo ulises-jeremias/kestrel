@@ -182,8 +182,8 @@ fn test_w65_union_prop_store_and_huge_inst_cache() {
 		mut atoms := mem.new_atom_table()
 		mut st := checker.new_type_store_sized(is_shared, atoms, 1_000_000)
 		if is_shared {
-			assert st.shared_inst_cache.alloc_bytes() == u64(131_072) * 16
-			assert st.shared_sig_inst_cache.alloc_bytes() == u64(65_536) * 16
+			assert st.shared_inst_cache.alloc_bytes() == u64(65_536) * 16
+			assert st.shared_sig_inst_cache.alloc_bytes() == u64(524_288) * 16
 		}
 		u := st.get_union_type_pair(st.string_type, st.number_type)
 		pa := atoms.intern('toString')
