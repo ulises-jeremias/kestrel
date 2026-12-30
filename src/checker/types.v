@@ -355,7 +355,9 @@ pub type GlobalSymbolId = u32
 
 pub const nil_global_symbol_id = GlobalSymbolId(0)
 
-// Canonical TypeData (48 bytes, zero V pointers)
+pub const type_extra_flag = u8(1) << 3
+
+// Canonical TypeData (32 bytes, zero V pointers; 2 per 64B cache line)
 pub struct TypeData {
 pub mut:
 	flags        TypeFlags
@@ -364,32 +366,38 @@ pub mut:
 	literal_kind LiteralKind
 	intrinsic    IntrinsicKind
 	extra_u8     u8
-	symbol       GlobalSymbolId
-	alias_sym    GlobalSymbolId
+	symbol       GlobalSymbolId // on .conditional and .mapped (has_extra): TypeExtra slab id
 	// Primary structural references (role depends on TypeKind):
-	// - Literal (number): f64 bitcast across (scalar1=low32, scalar2=high32); (string): text_atom in scalar0
+	// - Literal (number): f64 bitcast across (scalar0=low32, scalar1=high32); (string/big_int): text_atom in scalar0; (boolean): 0/1 in scalar0
 	// - UniqueESSymbol: text_atom in scalar0
-	// - Object / TypeReference / Interface / Tuple / Mapped: target in type0, mapper in scalar0
-	// - TypeParameter: constraint in type0, default in type1, target in type2, bits 0..2 = is_infer/is_const/is_this_type in extra_u8
+	// - Object / TypeReference / Interface / Tuple / Mapped: target in type0, mapper in scalar0; Object alias_sym in type1
+	// - TypeParameter: constraint in type0, default in type1, bits 0..2 = is_infer/is_const/is_this_type in extra_u8
+	// - extra_u8 bit 3 (type_extra_flag): TypeExtra allocated in TypeStore.type_extras at index symbol
 	// - extra_u8 bits 4..7: optional immutable inline tp_var_bits ((bits & 0xf) << 4 when (bits & 5) == 5) to avoid side-table CAS/lookup
-	// - Union / Intersection: list_start in scalar0, list_len in scalar1, origin in type0, precomputed member_mask in scalar2
+	// - Union / Intersection: list_start in scalar0, list_len in scalar1, origin in type0, precomputed member_mask in type1
 	// - TemplateLiteral: list_start in scalar0, list_len in scalar1, origin/target in type0
 	// - Index: type0 = keyof target
-	// - IndexedAccess: type0 = object_type, type1 = index_type, scalar0 = access_flags, type2 = constraint
-	// - Conditional: type0 = check_type, type1 = extends_type, type2 = true_type, type3 = false_type, scalar0 = root_id
+	// - IndexedAccess: type0 = object_type, type1 = index_type, scalar0 = access_flags
+	// - Conditional: type0 = check_type, type1 = extends_type, scalar0 = root_id, scalar1 = cond_mapper, extra (type2=true_type, type3=false_type, alias_sym)
 	// - Substitution: type0 = base_type, type1 = constraint
 	// - StringMapping: type0 = type_arg, scalar0 = mapping_kind (0=Upper,1=Lower,2=Cap,3=Uncap)
-	// - ReverseMapped: type0 = source, type1 = mapped_type, type2 = constraint_type
+	// - ReverseMapped: type0 = source, type1 = mapped_type, scalar0 = constraint_type
 	// - EvolvingArray: type0 = element_type
-	// - Tuple: tuple_elem_start in scalar0, list_len in scalar1, type0 = target, scalar2 = (fixed_length<<16)|min_length
-	// - Mapped: type0 = type_param, type1 = template_type, type2 = constraint_type, type3 = name_type, scalar0 = modifiers (readonly/optional), scalar1 = node_id, scalar2 = file_id
+	// - Tuple: tuple_elem_start in scalar0, list_len in scalar1, type0 = target, type1 = (fixed_length<<16)|min_length
+	// - Mapped: type0 = type_param, type1 = template_type, scalar0 = modifiers, scalar1 = node_id, extra (type2=constraint_type, type3=name_type, scalar2=file_id, alias_sym=homomorphic_source)
 	type0   mem.TypeId
 	type1   mem.TypeId
-	type2   mem.TypeId
-	type3   mem.TypeId
 	scalar0 u32
 	scalar1 u32
-	scalar2 u32
+}
+
+// Rare out-of-line tail for .conditional and .mapped types (16 bytes, zero V pointers)
+pub struct TypeExtra {
+pub mut:
+	type2     mem.TypeId
+	type3     mem.TypeId
+	scalar2   u32 // mapped: file_id
+	alias_sym u32 // mapped: mem.TypeId(homomorphic_source); conditional: GlobalSymbolId
 }
 
 @[inline]
@@ -411,15 +419,35 @@ pub fn bits_to_f64(bits u64) f64 {
 }
 
 @[inline]
+pub fn (d &TypeData) has_extra() bool {
+	return (d.extra_u8 & type_extra_flag) != 0
+}
+
+@[inline]
+pub fn (d &TypeData) extra_id() u32 {
+	return if (d.extra_u8 & type_extra_flag) != 0 { d.symbol } else { u32(0) }
+}
+
+@[inline]
+pub fn (d &TypeData) symbol_id() GlobalSymbolId {
+	return if (d.extra_u8 & type_extra_flag) != 0 { nil_global_symbol_id } else { d.symbol }
+}
+
+@[inline]
+pub fn (d &TypeData) object_alias_sym() GlobalSymbolId {
+	return if d.kind == .object { GlobalSymbolId(d.type1) } else { nil_global_symbol_id }
+}
+
+@[inline]
 pub fn (d &TypeData) f64_val() f64 {
-	return bits_to_f64((u64(d.scalar2) << 32) | u64(d.scalar1))
+	return bits_to_f64((u64(d.scalar1) << 32) | u64(d.scalar0))
 }
 
 @[inline]
 pub fn (mut d TypeData) set_f64_val(v f64) {
 	bits := f64_to_bits(v)
-	d.scalar1 = u32(bits)
-	d.scalar2 = u32(bits >> 32)
+	d.scalar0 = u32(bits)
+	d.scalar1 = u32(bits >> 32)
 }
 
 @[inline]
@@ -429,18 +457,18 @@ pub fn (d &TypeData) tuple_elem_start() u32 {
 
 @[inline]
 pub fn (d &TypeData) tuple_min_length() int {
-	return int(d.scalar2 & u32(0xffff))
+	return int(u32(d.type1) & u32(0xffff))
 }
 
 @[inline]
 pub fn (d &TypeData) tuple_fixed_length() int {
-	return int(d.scalar2 >> 16)
+	return int(u32(d.type1) >> 16)
 }
 
 @[inline]
 pub fn (d &TypeData) member_mask() TypeFlags {
 	return if d.kind == .union || d.kind == .intersection {
-		TypeFlags(d.scalar2)
+		TypeFlags(d.type1)
 	} else {
 		d.flags
 	}

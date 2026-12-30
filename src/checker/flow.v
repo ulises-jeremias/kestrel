@@ -5472,10 +5472,11 @@ fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
 			}
 		} else if d.kind == .conditional {
 			if (c.store.flags(d.type0) & tf_union) != 0 {
-				is_exclude := (c.store.flags(d.type2) & tf_never) != 0
-					&& (d.type3 == d.type0 || c.store.kind(d.type3) == .type_parameter)
-				is_extract := (c.store.flags(d.type3) & tf_never) != 0
-					&& (d.type2 == d.type0 || c.store.kind(d.type2) == .type_parameter)
+				ex := c.store.type_extra_of(d)
+				is_exclude := (c.store.flags(ex.type2) & tf_never) != 0
+					&& (ex.type3 == d.type0 || c.store.kind(ex.type3) == .type_parameter)
+				is_extract := (c.store.flags(ex.type3) & tf_never) != 0
+					&& (ex.type2 == d.type0 || c.store.kind(ex.type2) == .type_parameter)
 				if is_exclude || is_extract {
 					ud := c.store.get(d.type0)
 					mut s_parts := [16]mem.TypeId{}

@@ -210,12 +210,13 @@ $if kestrel_prof ? {
 
 	@[inline]
 	fn prof_resolve_type_decl_attr(c &Checker, d &TypeData) (GlobalSymbolId, u32) {
-		mut sym := if d.alias_sym != 0 {
-			GlobalSymbolId(d.alias_sym)
-		} else if d.symbol != nil_global_symbol_id {
-			d.symbol
+		asym := c.store.type_alias_sym_of(d)
+		mut sym := if asym != 0 {
+			asym
+		} else if d.symbol_id() != nil_global_symbol_id {
+			d.symbol_id()
 		} else if u32(d.type0) != 0 {
-			c.store.get(d.type0).symbol
+			c.store.get(d.type0).symbol_id()
 		} else {
 			nil_global_symbol_id
 		}

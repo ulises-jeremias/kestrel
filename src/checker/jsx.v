@@ -2066,7 +2066,7 @@ fn (c &Checker) is_definitely_falsy_jsx_spread_type(t mem.TypeId) bool {
 		return c.atom_text(mem.AtomId(d.scalar0)).len == 0
 	}
 	if (d.flags & tf_number_literal) != 0 {
-		return d.scalar1 == 0 && d.scalar2 == 0
+		return d.scalar0 == 0 && d.scalar1 == 0
 	}
 	if (d.flags & tf_big_int_literal) != 0 {
 		return c.atom_text(mem.AtomId(d.scalar0)) == '0'
@@ -2167,10 +2167,11 @@ fn (c &Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth int) 
 		return true
 	}
 	if d.kind == .conditional {
-		if d.type2 != mem.nil_type_id && c.jsx_type_mentions_param(d.type2, tp, depth + 1) {
+		ex := c.store.type_extra_of(d)
+		if ex.type2 != mem.nil_type_id && c.jsx_type_mentions_param(ex.type2, tp, depth + 1) {
 			return true
 		}
-		if d.type3 != mem.nil_type_id && c.jsx_type_mentions_param(d.type3, tp, depth + 1) {
+		if ex.type3 != mem.nil_type_id && c.jsx_type_mentions_param(ex.type3, tp, depth + 1) {
 			return true
 		}
 	}

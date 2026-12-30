@@ -3353,8 +3353,9 @@ fn (mut c Checker) has_callable_contextual_type(ty mem.TypeId, depth int) bool {
 		return false
 	}
 	if d.kind == .conditional {
-		return c.has_callable_contextual_type(d.type2, depth + 1)
-			|| c.has_callable_contextual_type(d.type3, depth + 1)
+		ex := c.store.type_extra_of(d)
+		return c.has_callable_contextual_type(ex.type2, depth + 1)
+			|| c.has_callable_contextual_type(ex.type3, depth + 1)
 	}
 	if (d.flags & (tf_type_parameter | tf_indexed_access | tf_substitution)) != 0 {
 		con := c.get_base_constraint_of_type(nn)
@@ -3648,7 +3649,7 @@ fn (mut c Checker) check_async_function_return_type(ret_node mem.NodeId) {
 	}
 	d := c.store.get(ret_ty)
 	is_promise_ref := (d.kind == .type_reference && d.type0 != mem.nil_type_id
-		&& c.store.get(d.type0).symbol == promise_gid) || d.symbol == promise_gid
+		&& c.store.get(d.type0).symbol_id() == promise_gid) || d.symbol_id() == promise_gid
 	if !is_promise_ref {
 		aw := c.unwrap_awaited_or_thenable_void(ret_ty)
 		c.error_at_node(ret_node, 1064, c.type_to_string(aw))
@@ -7035,7 +7036,7 @@ fn (mut c Checker) mark_priv_member_access(expr_node mem.NodeId, name_node mem.N
 	c.suppress_errors = prev_sup
 	c.suppressed_diag_hit = prev_hit || c.suppressed_diag_hit
 	if lhs_ty != mem.nil_type_id {
-		lsym := c.store.get(lhs_ty).symbol
+		lsym := c.store.get(lhs_ty).symbol_id()
 		if lsym != nil_global_symbol_id {
 			cs := c.env.get_symbol_compact(lsym)
 			if cs.value_file == c.sf.file_id && cs.value_decl != mem.nil_node_id {

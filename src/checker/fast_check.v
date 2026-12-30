@@ -4767,6 +4767,7 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 	rss_peak := trace_proc_rss_mb()
 	eprintln('[MEM_TRACE] files=${env.files.len} syms=${env.symbols.len} workers=${eff_workers} rss_pre=${rss_pre:.1f}MB rss_peak=${rss_peak:.1f}MB delta_check=${rss_peak - rss_pre:.1f}MB')
 	eprintln('  types:      cnt=${store.types.count()} allocMB=${f64(store.types.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(TypeData)}B)')
+	eprintln('  type_extras: cnt=${store.type_extras.count()} allocMB=${f64(store.type_extras.alloc_bytes()) / 1048576.0:.2f} (elem=${sizeof(TypeExtra)}B)')
 	emit_mem_trace_type_details(store)
 	emit_mem_trace_slab_and_caches(store, rels, shared_state)
 	emit_mem_trace_env_stats(env, store, sym_cache)

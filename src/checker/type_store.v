@@ -2577,6 +2577,7 @@ pub:
 pub mut:
 	atoms          &mem.AtomTable = unsafe { nil }
 	types          FlatSlab[TypeData]
+	type_extras    FlatSlab[TypeExtra]
 	signatures     FlatSlab[SignatureData]
 	type_lists     FlatSlab[u32]
 	sig_lists      FlatSlab[u32]
@@ -3036,6 +3037,8 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 	st.types = new_flat_slab_arena_thp_batched[TypeData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_types), types_batch, true, res_types, init_active, step_active,
 		thp_active, no_mprotect, use_thp, use_populate)
+	st.type_extras = new_flat_slab_arena_init[TypeExtra](shared, arena_slab_slice(arena_base,
+		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
 	st.signatures = new_flat_slab_arena_thp_batched[SignatureData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), 16, true, res_big, init_active, step_active, thp_active,
 		no_mprotect, use_thp, use_populate)
@@ -3477,7 +3480,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	mut total_arena_bytes := u64(0)
 	mut no_mprotect := false
 	$if (linux || macos) && !freestanding && !syscalls {
-		sm_count := if shared { u64(11) } else { u64(9) }
+		sm_count := if shared { u64(12) } else { u64(10) }
 		total_req_bytes := u64(2) * res_types + u64(3) * res_big + u64(16) * res_med +
 			sm_count * res_sm
 		arena_base, total_arena_bytes, no_mprotect = checker_mmap_reserve_rw_aligned2m(total_req_bytes)
@@ -3545,16 +3548,12 @@ fn (mut st TypeStore) init_intrinsic_types() {
 	st.never_type = st.alloc_intrinsic(tf_never, .never, of_none)
 	st.non_primitive_type = st.alloc_intrinsic(tf_non_primitive, .non_primitive, of_none)
 
-	one_bits := f64_to_bits(1.0)
-	zero_bits := f64_to_bits(0.0)
 	st.regular_true_type = mem.TypeId(st.types.alloc_one(TypeData{
 		flags:        tf_boolean_literal
 		kind:         .literal
 		literal_kind: .boolean
 		intrinsic:    .true_lit
 		scalar0:      1
-		scalar1:      u32(one_bits)
-		scalar2:      u32(one_bits >> 32)
 	}))
 	st.regular_false_type = mem.TypeId(st.types.alloc_one(TypeData{
 		flags:        tf_boolean_literal
@@ -3562,8 +3561,6 @@ fn (mut st TypeStore) init_intrinsic_types() {
 		literal_kind: .boolean
 		intrinsic:    .false_lit
 		scalar0:      0
-		scalar1:      u32(zero_bits)
-		scalar2:      u32(zero_bits >> 32)
 	}))
 	st.true_type = mem.TypeId(st.types.alloc_one(TypeData{
 		flags:        tf_boolean_literal
@@ -3572,8 +3569,6 @@ fn (mut st TypeStore) init_intrinsic_types() {
 		literal_kind: .boolean
 		intrinsic:    .true_lit
 		scalar0:      1
-		scalar1:      u32(one_bits)
-		scalar2:      u32(one_bits >> 32)
 		type0:        st.regular_true_type
 	}))
 	st.false_type = mem.TypeId(st.types.alloc_one(TypeData{
@@ -3583,8 +3578,6 @@ fn (mut st TypeStore) init_intrinsic_types() {
 		literal_kind: .boolean
 		intrinsic:    .false_lit
 		scalar0:      0
-		scalar1:      u32(zero_bits)
-		scalar2:      u32(zero_bits >> 32)
 		type0:        st.regular_false_type
 	}))
 
@@ -3605,6 +3598,7 @@ fn (mut st TypeStore) init_intrinsic_types() {
 		util_bloom |= u64(1) << (u32(ua) & 63)
 	}
 	st.util_atom_bloom = util_bloom
+	_ = st.type_extras.alloc_one(TypeExtra{})
 	st.empty_members_id = st.members.alloc_one(ResolvedMembers{})
 	st.empty_object_type = st.alloc_raw_type(TypeData{
 		flags:        tf_object
@@ -3620,6 +3614,40 @@ fn (mut st TypeStore) init_intrinsic_types() {
 @[inline]
 pub fn (st &TypeStore) get(id mem.TypeId) &TypeData {
 	return st.types.get(u32(id))
+}
+
+@[inline]
+pub fn (st &TypeStore) type_extra_of(d &TypeData) &TypeExtra {
+	eid := if d.has_extra() { d.symbol } else { u32(0) }
+	return st.type_extras.get(eid)
+}
+
+@[inline]
+pub fn (st &TypeStore) type_alias_sym_of(d &TypeData) GlobalSymbolId {
+	if d.has_extra() {
+		return GlobalSymbolId(st.type_extras.get(d.symbol).alias_sym)
+	}
+	if d.kind == .object {
+		return GlobalSymbolId(d.type1)
+	}
+	return nil_global_symbol_id
+}
+
+pub fn (mut st TypeStore) alloc_conditional_type(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId, false_t mem.TypeId, store_root u32, store_mapper u32) mem.TypeId {
+	eid := st.type_extras.alloc_one(TypeExtra{
+		type2: true_t
+		type3: false_t
+	})
+	return mem.TypeId(st.types.alloc_one(TypeData{
+		flags:    tf_conditional
+		kind:     .conditional
+		extra_u8: type_extra_flag
+		symbol:   eid
+		type0:    check_t
+		type1:    extends_t
+		scalar0:  store_root
+		scalar1:  store_mapper
+	}))
 }
 
 @[inline]
@@ -5924,8 +5952,8 @@ fn create_num_lit_cb(raw voidptr) u32 {
 			object_flags: of_fresh_literal
 			kind:         .literal
 			literal_kind: .number
-			scalar1:      u32(bits)
-			scalar2:      u32(bits >> 32)
+			scalar0:      u32(bits)
+			scalar1:      u32(bits >> 32)
 			type0:        ctx.reg
 		})
 	}
@@ -5933,8 +5961,8 @@ fn create_num_lit_cb(raw voidptr) u32 {
 		flags:        tf_number_literal
 		kind:         .literal
 		literal_kind: .number
-		scalar1:      u32(bits)
-		scalar2:      u32(bits >> 32)
+		scalar0:      u32(bits)
+		scalar1:      u32(bits >> 32)
 	})
 }
 
@@ -5978,8 +6006,8 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 			object_flags: of_fresh_literal
 			kind:         .literal
 			literal_kind: .number
-			scalar1:      u32(bits)
-			scalar2:      u32(bits >> 32)
+			scalar0:      u32(bits)
+			scalar1:      u32(bits >> 32)
 			type0:        reg
 		}))
 		st.fresh_num_lit_map.set(key, tid)
@@ -5992,8 +6020,8 @@ pub fn (mut st TypeStore) get_number_literal_type(val f64, fresh bool) mem.TypeI
 		flags:        tf_number_literal
 		kind:         .literal
 		literal_kind: .number
-		scalar1:      u32(bits)
-		scalar2:      u32(bits >> 32)
+		scalar0:      u32(bits)
+		scalar1:      u32(bits >> 32)
 	}))
 	st.num_lit_map.set(key, tid)
 	return tid
@@ -7212,9 +7240,9 @@ fn alloc_union_cb(raw voidptr) u32 {
 		kind:         .union
 		extra_u8:     inline_u8
 		type0:        ctx.origin
+		type1:        mem.TypeId(mm)
 		scalar0:      ls
 		scalar1:      ln
-		scalar2:      u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -7268,9 +7296,9 @@ fn alloc_intersection_cb(raw voidptr) u32 {
 		flags:    tf_intersection
 		kind:     .intersection
 		extra_u8: inline_u8
+		type1:    mem.TypeId(mm)
 		scalar0:  ls
 		scalar1:  ln
-		scalar2:  u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -7312,9 +7340,9 @@ fn (mut st TypeStore) get_union_type_raw_local(members []mem.TypeId, origin mem.
 		kind:         .union
 		extra_u8:     inline_u8
 		type0:        origin
+		type1:        mem.TypeId(mm)
 		scalar0:      ls
 		scalar1:      ln
-		scalar2:      u32(mm)
 	}))
 	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
@@ -7397,9 +7425,9 @@ fn alloc_union_pair_cb(raw voidptr) u32 {
 		kind:         .union
 		extra_u8:     inline_u8
 		type0:        mem.nil_type_id
+		type1:        mem.TypeId(mm)
 		scalar0:      ls
 		scalar1:      ln
-		scalar2:      u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -7436,9 +7464,9 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 		flags:    tf_intersection
 		kind:     .intersection
 		extra_u8: inline_u8
+		type1:    mem.TypeId(mm)
 		scalar0:  ls
 		scalar1:  ln
-		scalar2:  u32(mm)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -7540,9 +7568,9 @@ fn (mut st TypeStore) get_intersection_type_raw_local(members []mem.TypeId, h u6
 		flags:    tf_intersection
 		kind:     .intersection
 		extra_u8: inline_u8
+		type1:    mem.TypeId(mm)
 		scalar0:  ls
 		scalar1:  ln
-		scalar2:  u32(mm)
 	}))
 	if tp_bits != 0 && inline_u8 == 0 {
 		st.set_tp_var_bits(tid, tp_bits)
@@ -7995,9 +8023,9 @@ fn alloc_tuple_cb(raw voidptr) u32 {
 		kind:         .tuple
 		extra_u8:     inline_u8
 		type0:        ctx.target
+		type1:        mem.TypeId((ctx.fixed_len << 16) | (ctx.min_len & 0xffff))
 		scalar0:      es
 		scalar1:      tl
-		scalar2:      (ctx.fixed_len << 16) | (ctx.min_len & 0xffff)
 	})
 	if tp_bits != 0 && inline_u8 == 0 {
 		ctx.st.set_tp_var_bits(mem.TypeId(tid), tp_bits)
@@ -8588,26 +8616,33 @@ mut:
 fn eq_mapped_cb(raw voidptr, id u32) bool {
 	ctx := unsafe { &StoreMappedCtx(raw) }
 	d := ctx.st.get(mem.TypeId(id))
-	return d.kind == .mapped && d.object_flags == ctx.object_flags && d.alias_sym == ctx.alias_sym
-		&& d.type0 == ctx.type0 && d.type1 == ctx.type1 && d.type2 == ctx.type2
-		&& d.type3 == ctx.type3 && d.scalar0 == ctx.scalar0 && d.scalar1 == ctx.scalar1
-		&& d.scalar2 == ctx.scalar2
+	if d.kind != .mapped || d.object_flags != ctx.object_flags || d.type0 != ctx.type0
+		|| d.type1 != ctx.type1 || d.scalar0 != ctx.scalar0 || d.scalar1 != ctx.scalar1 {
+		return false
+	}
+	ex := ctx.st.type_extra_of(d)
+	return ex.alias_sym == u32(ctx.alias_sym) && ex.type2 == ctx.type2 && ex.type3 == ctx.type3
+		&& ex.scalar2 == ctx.scalar2
 }
 
 fn alloc_mapped_cb(raw voidptr) u32 {
 	mut ctx := unsafe { &StoreMappedCtx(raw) }
+	eid := ctx.st.type_extras.alloc_one(TypeExtra{
+		type2:     ctx.type2
+		type3:     ctx.type3
+		scalar2:   ctx.scalar2
+		alias_sym: u32(ctx.alias_sym)
+	})
 	return ctx.st.types.alloc_one(TypeData{
 		flags:        tf_object
 		object_flags: ctx.object_flags
 		kind:         .mapped
-		alias_sym:    ctx.alias_sym
+		extra_u8:     type_extra_flag
+		symbol:       eid
 		type0:        ctx.type0
 		type1:        ctx.type1
-		type2:        ctx.type2
-		type3:        ctx.type3
 		scalar0:      ctx.scalar0
 		scalar1:      ctx.scalar1
-		scalar2:      ctx.scalar2
 	})
 }
 
@@ -8776,6 +8811,7 @@ pub fn (mut st TypeStore) free() {
 	}
 	st.freed = true
 	st.types.free()
+	st.type_extras.free()
 	st.signatures.free()
 	st.type_lists.free()
 	st.sig_lists.free()

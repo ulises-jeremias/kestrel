@@ -361,7 +361,8 @@ fn test_wave5_probe_repros() {
 
 fn assert_sizeof_checker_structs() {
 	assert sizeof(PropertyInfo) == 20
-	assert sizeof(TypeData) == 48
+	assert sizeof(TypeData) == 32
+	assert sizeof(TypeExtra) == 16
 	assert sizeof(SignatureData) <= 56
 }
 
