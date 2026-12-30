@@ -558,11 +558,27 @@ fn (mut c Checker) bf_has_mod_decls_cached(ring &UnionCallRing) bool {
 			if bits != 0 {
 				return bits == 2
 			}
+			shared_b := c.store.get_bf_has_mod_decls_cached(fid_u)
+			if shared_b != 0 {
+				mut pw := &ring.bf_has_mod_bits[0] + widx
+				*pw |= (u64(shared_b) << sh)
+				return shared_b == 2
+			}
 			hm := c.compute_bf_has_mod_decls()
+			c.store.set_bf_has_mod_decls_cached(fid_u, hm)
 			mut pw := &ring.bf_has_mod_bits[0] + widx
 			*pw |= (u64(if hm { 2 } else { 1 }) << sh)
 			return hm
 		}
+	}
+	if fid_u > 0 {
+		shared_b := c.store.get_bf_has_mod_decls_cached(fid_u)
+		if shared_b != 0 {
+			return shared_b == 2
+		}
+		hm := c.compute_bf_has_mod_decls()
+		c.store.set_bf_has_mod_decls_cached(fid_u, hm)
+		return hm
 	}
 	return c.compute_bf_has_mod_decls()
 }
@@ -9913,12 +9929,9 @@ fn (c &Checker) compute_type_tp_mask_ring(ty mem.TypeId, depth int, ring &UnionC
 	if (tv & 3) == 1 {
 		return u64(0), true
 	}
-	if !isnil(ring) {
-		idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & tp_mask_cache_mask
-		slot := unsafe { &ring.tp_mask_slots[idx] }
-		if slot.flag == 1 && slot.ty == u32(ty) {
-			return slot.mask, true
-		}
+	pm_cached := c.store.get_tp_mask_shared(ty)
+	if pm_cached != 0 {
+		return pm_cached, true
 	}
 	if d.kind == .interface {
 		if (d.object_flags & of_anonymous) == 0 && c.interface_is_top_level(d.symbol) {
@@ -10116,16 +10129,13 @@ fn (c &Checker) compute_type_tp_mask_ring(ty mem.TypeId, depth int, ring &UnionC
 		}
 	}
 	if exact {
-		if res_mask == 0 && (tv & 1) == 0 {
-			mut st := unsafe { c.store }
-			st.set_tp_var_bits(ty, 1)
-		}
-		if !isnil(ring) {
-			idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & tp_mask_cache_mask
-			mut slot := unsafe { &ring.tp_mask_slots[idx] }
-			slot.ty = u32(ty)
-			slot.flag = 1
-			slot.mask = res_mask
+		mut st := unsafe { c.store }
+		if res_mask == 0 {
+			if (tv & 1) == 0 {
+				st.set_tp_var_bits(ty, 1)
+			}
+		} else {
+			st.set_tp_mask_shared(ty, res_mask)
 		}
 	}
 	return res_mask, exact
@@ -10148,6 +10158,10 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 	sig := c.store.get_sig(sig_id)
 	if sig.is_no_free_tv() || ((c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 && sig.type_params_len == 0) {
 		return u64(0), true
+	}
+	sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
+	if sm_cached != 0 {
+		return sm_cached, true
 	}
 	ring := unsafe { c.worker_ring() }
 	if !isnil(ring) {
@@ -10244,12 +10258,14 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 		}
 	}
 	if exact {
-		if acc == 0 && !sig.is_lazy_shell() && sig.type_params_len == 0
-			&& (c.store.get_sig_tp_var_bits(sig_id) & 1) == 0 {
-			mut st := unsafe { c.store }
-			st.set_sig_tp_var_bits(sig_id, 1)
-		}
-		if !isnil(ring) {
+		mut st := unsafe { c.store }
+		if acc != 0 {
+			st.set_sig_tp_mask_shared(sig_id, acc)
+		} else if !sig.is_lazy_shell() && sig.type_params_len == 0 {
+			if (c.store.get_sig_tp_var_bits(sig_id) & 1) == 0 {
+				st.set_sig_tp_var_bits(sig_id, 1)
+			}
+		} else if !isnil(ring) {
 			idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
 			mut slot := unsafe { &ring.sig_tp_mask_slots[idx] }
 			slot.ty = u32(sig_id)
@@ -11819,16 +11835,12 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 		return ty
 	}
 	if sources_mask != ~u64(0) {
-		ring := unsafe { c.worker_ring() }
-		if !isnil(ring) {
-			idx := ((u64(u32(ty)) * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & tp_mask_cache_mask
-			slot := unsafe { &ring.tp_mask_slots[idx] }
-			if slot.flag == 1 && slot.ty == u32(ty) && (slot.mask & sources_mask) == 0 {
-				if !isnil(c.inst_l1) {
-					inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
-				}
-				return ty
+		pm := c.store.get_tp_mask_shared(ty)
+		if pm != 0 && (pm & sources_mask) == 0 {
+			if !isnil(c.inst_l1) {
+				inst_l1_put(c.inst_l1, c.inst_l1_mask, ikey, u32(ty))
 			}
+			return ty
 		}
 	}
 	if cached := c.instantiation_cache.get(ikey) {
@@ -12954,32 +12966,53 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 	mut use_tag_memo := false
 	root_ty := if d.scalar0 != 0 { d.scalar0 } else { u32(ty) }
 	if members.len >= 8 && d.type3 == c.store.never_type && !has_other_tps
-		&& other_n == 1 && c.store.kind(d.type1) == .type_reference {
-		ext_orig_d := c.store.get(d.type1)
-		if ext_orig_d.type0 != mem.nil_type_id && ext_orig_d.scalar1 > 0
-			&& (c.store.get(ext_orig_d.type0).object_flags & of_alias_target) == 0 {
-			ext_tr_target = ext_orig_d.type0
-			ext_target_sym = c.store.get(ext_orig_d.type0).symbol
-			orig_tag_tp := other_tps[0]
-			mapped_tag := c.store.map_type_param(mapper, orig_tag_tp)
-			if (c.store.flags(mapped_tag) & (tf_string_literal | tf_number_literal)) != 0 {
-				for ai in 0 .. int(ext_orig_d.scalar1) {
-					at := c.store.type_list_at(ext_orig_d.scalar0 + u32(ai))
-					if at == orig_tag_tp {
-						tag_arg_idx = ai
-						loop_tag = mapped_tag
-						use_tag_memo = true
+		&& other_n >= 1 && c.store.kind(d.type1) == .type_reference {
+		mut orig_tag_tp := other_tps[0]
+		mut tag_tp_ok := other_n == 1
+		if other_n > 1 {
+			ext_mask := c.get_type_tp_mask(d.type1)
+			mut ext_other_cnt := 0
+			for oi in 0 .. other_n {
+				otp := other_tps[oi]
+				if ext_mask != ~u64(0) && (ext_mask & (u64(1) << (u32(otp) & 63))) == 0 {
+					continue
+				}
+				if c.type_could_reference_any_tp(d.type1, unsafe { &otp }, 1, 0) {
+					orig_tag_tp = otp
+					ext_other_cnt++
+					if ext_other_cnt > 1 {
 						break
 					}
-					at_d := c.store.get(at)
-					if at != ck_orig && at_d.kind == .type_parameter
-						&& (at_d.extra_u8 & 1) != 0 {
-						con_t := c.get_constraint_of_type_parameter(at)
-						if con_t == orig_tag_tp {
+				}
+			}
+			tag_tp_ok = ext_other_cnt == 1
+		}
+		if tag_tp_ok {
+			ext_orig_d := c.store.get(d.type1)
+			if ext_orig_d.type0 != mem.nil_type_id && ext_orig_d.scalar1 > 0
+				&& (c.store.get(ext_orig_d.type0).object_flags & of_alias_target) == 0 {
+				ext_tr_target = ext_orig_d.type0
+				ext_target_sym = c.store.get(ext_orig_d.type0).symbol
+				mapped_tag := c.store.map_type_param(mapper, orig_tag_tp)
+				if (c.store.flags(mapped_tag) & (tf_string_literal | tf_number_literal)) != 0 {
+					for ai in 0 .. int(ext_orig_d.scalar1) {
+						at := c.store.type_list_at(ext_orig_d.scalar0 + u32(ai))
+						if at == orig_tag_tp {
 							tag_arg_idx = ai
 							loop_tag = mapped_tag
 							use_tag_memo = true
 							break
+						}
+						at_d := c.store.get(at)
+						if at != ck_orig && at_d.kind == .type_parameter
+							&& (at_d.extra_u8 & 1) != 0 {
+							con_t := c.get_constraint_of_type_parameter(at)
+							if con_t == orig_tag_tp {
+								tag_arg_idx = ai
+								loop_tag = mapped_tag
+								use_tag_memo = true
+								break
+							}
 						}
 					}
 				}
@@ -14163,8 +14196,7 @@ fn (mut c Checker) try_promote_cond_shadow(ty mem.TypeId, d &TypeData, mapper Ma
 @[noinline]
 fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeData, mapper MapperId) mem.TypeId {
 	if !c.store.disable_cond_shadow {
-		if d.scalar0 != 0 && d.scalar1 != 0 && (c.store.has_shadow_root_bit(mem.TypeId(d.scalar0))
-			|| c.instantiation_depth <= 16) && c.can_use_shadow_cache(mapper)
+		if d.scalar0 != 0 && d.scalar1 != 0 && c.can_use_shadow_cache(mapper)
 			&& c.can_use_shadow_cache(MapperId(d.scalar1)) {
 			return c.instantiate_conditional_lazy_mapper(ty, d, mem.TypeId(d.scalar0),
 				MapperId(d.scalar1), mapper)
@@ -15754,6 +15786,14 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		return sig_id
 	}
 	if sources_mask != ~u64(0) {
+		sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
+		if sm_cached != 0 && (sm_cached & sources_mask) == 0 {
+			if !isnil(c.sig_inst_l1) {
+				inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
+			}
+			c.sig_inst_cache.set(skey, sig_id)
+			return sig_id
+		}
 		ring := unsafe { c.worker_ring() }
 		if !isnil(ring) {
 			idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
