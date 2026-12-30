@@ -6,11 +6,144 @@ import strings
 const atom_shard_bits = 7
 const atom_shard_count = 1 << atom_shard_bits
 const atom_shard_mask = u32(atom_shard_count - 1)
-const atom_chunk_size = 65536
+const atom_chunk_size = 16384
 const atom_meta_segs = 20
 const atom_max_chunks = 28
 const atom_max_slot_gens = 30
-const atom_preseed_base_local = u32(5) // local_idx >= 5 => AtomId >= 320 (> 256)
+const atom_preseed_base_local = u32(5) // local_idx >= 5 => AtomId >= 640 (> 384 > 256)
+const ascii_num_atom_base = u32(257)
+const ascii_num_atom_end = u32(257 + 128) // 385 (< 640 dynamic floor)
+
+const ascii_num_atom_texts = [
+	'0',
+	'1',
+	'2',
+	'3',
+	'4',
+	'5',
+	'6',
+	'7',
+	'8',
+	'9',
+	'10',
+	'11',
+	'12',
+	'13',
+	'14',
+	'15',
+	'16',
+	'17',
+	'18',
+	'19',
+	'20',
+	'21',
+	'22',
+	'23',
+	'24',
+	'25',
+	'26',
+	'27',
+	'28',
+	'29',
+	'30',
+	'31',
+	'32',
+	'33',
+	'34',
+	'35',
+	'36',
+	'37',
+	'38',
+	'39',
+	'40',
+	'41',
+	'42',
+	'43',
+	'44',
+	'45',
+	'46',
+	'47',
+	'48',
+	'49',
+	'50',
+	'51',
+	'52',
+	'53',
+	'54',
+	'55',
+	'56',
+	'57',
+	'58',
+	'59',
+	'60',
+	'61',
+	'62',
+	'63',
+	'64',
+	'65',
+	'66',
+	'67',
+	'68',
+	'69',
+	'70',
+	'71',
+	'72',
+	'73',
+	'74',
+	'75',
+	'76',
+	'77',
+	'78',
+	'79',
+	'80',
+	'81',
+	'82',
+	'83',
+	'84',
+	'85',
+	'86',
+	'87',
+	'88',
+	'89',
+	'90',
+	'91',
+	'92',
+	'93',
+	'94',
+	'95',
+	'96',
+	'97',
+	'98',
+	'99',
+	'100',
+	'101',
+	'102',
+	'103',
+	'104',
+	'105',
+	'106',
+	'107',
+	'108',
+	'109',
+	'110',
+	'111',
+	'112',
+	'113',
+	'114',
+	'115',
+	'116',
+	'117',
+	'118',
+	'119',
+	'120',
+	'121',
+	'122',
+	'123',
+	'124',
+	'125',
+	'126',
+	'127',
+]!
 
 // Well-known TypeScript / JavaScript / DOM identifiers reserved at fixed AtomId 1..N (<= 256)
 // when AtomTable.preseed_well_known_atoms() or new_preseeded_atom_table() is opted into.
@@ -1027,12 +1160,10 @@ fn (mut s AtomShard) alloc_and_publish_atom_at(shard_idx int, cur_tbl &AtomSlotT
 			1024
 		} else if c.chunk_count == 1 {
 			4096
-		} else if c.chunk_count == 2 {
-			16384
-		} else if c.chunk_count < 8 {
+		} else if c.chunk_count < 4 {
 			atom_chunk_size
 		} else {
-			sh := c.chunk_count - 8
+			sh := c.chunk_count - 3
 			atom_chunk_size << (if sh > 6 { 6 } else { sh })
 		}
 		cap := if need > base_cap { need } else { base_cap }
@@ -1158,11 +1289,73 @@ pub fn (mut t AtomTable) intern_bytes(data []u8) AtomId {
 	return t.intern_ptr(unsafe { &u8(data.data) }, data.len)
 }
 
+@[inline; noalloc; noescape: 'ptr'; nonnull: 'ptr']
+fn try_ascii_num_atom(ptr &u8, len int) AtomId {
+	if len > 0 && len <= 3 {
+		c0 := unsafe { ptr[0] }
+		if u32(c0 - `0`) <= 9 {
+			if len == 1 {
+				return AtomId(ascii_num_atom_base + u32(c0 - `0`))
+			}
+			if c0 != `0` {
+				c1 := unsafe { ptr[1] }
+				if u32(c1 - `0`) <= 9 {
+					if len == 2 {
+						return AtomId(ascii_num_atom_base + u32(c0 - `0`) * 10 + u32(c1 - `0`))
+					}
+					if c0 == `1` {
+						c2 := unsafe { ptr[2] }
+						v := 100 + int(c1 - `0`) * 10 + int(c2 - `0`)
+						if u32(c2 - `0`) <= 9 && v <= 127 {
+							return AtomId(ascii_num_atom_base + u32(v))
+						}
+					}
+				}
+			}
+		}
+	}
+	return empty_atom_id
+}
+
+@[inline; noalloc]
+fn try_ascii_num_atom_words(len int, b0 u64) AtomId {
+	c0 := u8(b0 >> 16)
+	if u32(c0 - `0`) <= 9 {
+		if len == 1 {
+			return AtomId(ascii_num_atom_base + u32(c0 - `0`))
+		}
+		if c0 != `0` {
+			if len == 2 {
+				c1 := u8(b0 & 0xff)
+				if u32(c1 - `0`) <= 9 {
+					return AtomId(ascii_num_atom_base + u32(c0 - `0`) * 10 + u32(c1 - `0`))
+				}
+			} else if len == 3 && c0 == `1` {
+				c1 := u8((b0 >> 8) & 0xff)
+				c2 := u8(b0 & 0xff)
+				if u32(c1 - `0`) <= 9 && u32(c2 - `0`) <= 9 {
+					v := 100 + int(c1 - `0`) * 10 + int(c2 - `0`)
+					if v <= 127 {
+						return AtomId(ascii_num_atom_base + u32(v))
+					}
+				}
+			}
+		}
+	}
+	return empty_atom_id
+}
+
 // intern_ptr interns `len` bytes starting at `ptr` and returns its AtomId.
 @[inline; noescape: 'ptr'; nonnull: 'ptr']
 pub fn (mut t AtomTable) intern_ptr(ptr &u8, len int) AtomId {
 	if len <= 0 {
 		return empty_atom_id
+	}
+	if t.preseeded_count > 0 && len <= 3 {
+		aid := try_ascii_num_atom(ptr, len)
+		if aid != empty_atom_id {
+			return aid
+		}
 	}
 	h := hash_ptr_32(ptr, len)
 	return t.intern_ptr_with_hash(ptr, len, h)
@@ -1290,6 +1483,12 @@ pub fn (mut t AtomTable) intern_short_words_with_hash(ptr &u8, len int, hash u32
 	if len <= 0 {
 		return empty_atom_id
 	}
+	if len <= 3 && t.preseeded_count > 0 {
+		aid := try_ascii_num_atom_words(len, b0)
+		if aid != empty_atom_id {
+			return aid
+		}
+	}
 	s_idx := atom_shard_index(hash)
 	sh := unsafe { &t.shards[s_idx] }
 	tbl_u64 := atomic_load_acq_u64(&sh.cur_slot_table)
@@ -1312,6 +1511,12 @@ pub fn (mut t AtomTable) intern_short_words_with_hash(ptr &u8, len int, hash u32
 pub fn (mut t AtomTable) intern_ptr_with_hash(ptr &u8, len int, hash u32) AtomId {
 	if len <= 0 {
 		return empty_atom_id
+	}
+	if len <= 3 && t.preseeded_count > 0 {
+		aid := try_ascii_num_atom(ptr, len)
+		if aid != empty_atom_id {
+			return aid
+		}
 	}
 	s_idx := atom_shard_index(hash)
 	sh := unsafe { &t.shards[s_idx] }
@@ -1349,6 +1554,12 @@ pub fn (mut t AtomTable) get_ptr(ptr &u8, len int) ?AtomId {
 	if len <= 0 {
 		return empty_atom_id
 	}
+	if len <= 3 && t.preseeded_count > 0 {
+		aid := try_ascii_num_atom(ptr, len)
+		if aid != empty_atom_id {
+			return aid
+		}
+	}
 	h := hash_ptr_32(ptr, len)
 	s_idx := atom_shard_index(h)
 	sh := unsafe { &t.shards[s_idx] }
@@ -1369,11 +1580,17 @@ pub fn (mut t AtomTable) get_ptr(ptr &u8, len int) ?AtomId {
 // Lock-free via release/acquire published_meta_len + immutable meta segments & byte chunks.
 @[direct_array_access]
 pub fn (t &AtomTable) text(id AtomId) string {
-	if id <= t.preseeded_count {
-		if id == empty_atom_id {
-			return ''
+	if id < ascii_num_atom_end && t.preseeded_count > 0 {
+		if id <= t.preseeded_count {
+			if id == empty_atom_id {
+				return ''
+			}
+			return well_known_atom_texts[id]
 		}
-		return well_known_atom_texts[id]
+		if id >= ascii_num_atom_base {
+			return ascii_num_atom_texts[id - ascii_num_atom_base]
+		}
+		return ''
 	}
 	s_idx := int(id & atom_shard_mask)
 	local_idx := id >> atom_shard_bits
@@ -1400,11 +1617,17 @@ pub fn (t &AtomTable) text(id AtomId) string {
 // Valid only while this AtomTable remains alive (must NOT outlive AtomTable.free()).
 @[direct_array_access; inline]
 pub fn (t &AtomTable) text_view(id AtomId) string {
-	if id <= t.preseeded_count {
-		if id == empty_atom_id {
-			return ''
+	if id < ascii_num_atom_end && t.preseeded_count > 0 {
+		if id <= t.preseeded_count {
+			if id == empty_atom_id {
+				return ''
+			}
+			return well_known_atom_texts[id]
 		}
-		return well_known_atom_texts[id]
+		if id >= ascii_num_atom_base {
+			return ascii_num_atom_texts[id - ascii_num_atom_base]
+		}
+		return ''
 	}
 	s_idx := int(id & atom_shard_mask)
 	local_idx := id >> atom_shard_bits
@@ -1459,9 +1682,16 @@ pub fn (t &AtomTable) equals_ptr(id AtomId, ptr &u8, len int) bool {
 	if id == empty_atom_id {
 		return len == 0
 	}
-	if id <= t.preseeded_count {
-		wk := well_known_atom_texts[id]
-		return wk.len == len && mem_eq_ptr(unsafe { &u8(wk.str) }, ptr, len)
+	if id < ascii_num_atom_end && t.preseeded_count > 0 {
+		if id <= t.preseeded_count {
+			wk := well_known_atom_texts[id]
+			return wk.len == len && mem_eq_ptr(unsafe { &u8(wk.str) }, ptr, len)
+		}
+		if id >= ascii_num_atom_base {
+			nk := ascii_num_atom_texts[id - ascii_num_atom_base]
+			return nk.len == len && mem_eq_ptr(unsafe { &u8(nk.str) }, ptr, len)
+		}
+		return false
 	}
 	s_idx := int(id & atom_shard_mask)
 	local_idx := id >> atom_shard_bits
@@ -1481,11 +1711,18 @@ pub fn (t &AtomTable) equals_ptr(id AtomId, ptr &u8, len int) bool {
 // hash_of returns the stored 32-bit hash of atom `id` lock-free.
 @[direct_array_access; inline]
 pub fn (t &AtomTable) hash_of(id AtomId) u32 {
-	if id <= t.preseeded_count {
-		if id == empty_atom_id {
-			return 0
+	if id < ascii_num_atom_end && t.preseeded_count > 0 {
+		if id <= t.preseeded_count {
+			if id == empty_atom_id {
+				return 0
+			}
+			return hash_string_32(well_known_atom_texts[id])
 		}
-		return hash_string_32(well_known_atom_texts[id])
+		if id >= ascii_num_atom_base {
+			nk := ascii_num_atom_texts[id - ascii_num_atom_base]
+			return hash_string_32(nk)
+		}
+		return 0
 	}
 	s_idx := int(id & atom_shard_mask)
 	local_idx := id >> atom_shard_bits
@@ -1505,11 +1742,17 @@ pub fn (t &AtomTable) hash_of(id AtomId) u32 {
 // len_of returns the byte length of atom `id` lock-free.
 @[direct_array_access; inline]
 pub fn (t &AtomTable) len_of(id AtomId) int {
-	if id <= t.preseeded_count {
-		if id == empty_atom_id {
-			return 0
+	if id < ascii_num_atom_end && t.preseeded_count > 0 {
+		if id <= t.preseeded_count {
+			if id == empty_atom_id {
+				return 0
+			}
+			return well_known_atom_texts[id].len
 		}
-		return well_known_atom_texts[id].len
+		if id >= ascii_num_atom_base {
+			return ascii_num_atom_texts[id - ascii_num_atom_base].len
+		}
+		return 0
 	}
 	s_idx := int(id & atom_shard_mask)
 	local_idx := id >> atom_shard_bits

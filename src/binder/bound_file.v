@@ -987,7 +987,7 @@ pub fn (mut b BoundFile) freeze() {
 			b.u_local_sym.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_next_container) != 0 {
-			b.u_next_cont.shrink_to_fit_readonly_floor(16)
+			b.u_next_cont.shrink_to_fit_readonly_floor(8)
 		}
 		if (b.lazy_init_mask & bf_map_end_flow) != 0 {
 			b.u_end_flow.shrink_to_fit_readonly_floor(8)
