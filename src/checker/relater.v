@@ -4928,6 +4928,9 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	prev_unm := c.variance_unmeasurable
 	prev_sig_depth := c.sig_rel_depth
 	prev_sig_cycle := c.sig_cycle_hit
+	cseq0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
+	lim0 := c.rules.limit_seq
 	c.sig_cycle_hit = false
 	for i in 0 .. n {
 		if ((packed >> u32(i * 4)) & u64(0xf)) != 0 {
@@ -5000,7 +5003,10 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		c.type_variances.delete(u64(target_type))
 		return 0
 	}
-	if !isnil(vc) && n <= 7 && !probe_sig_cycle && prev_sig_depth == 0 {
+	var_clean := !probe_sig_cycle && c.rules.cycle_seq == cseq0 && c.def_cycle_seq == dseq0
+		&& c.rules.limit_seq == lim0 && c.resolving_members.count() == 0
+		&& c.resolving_symbols.count() == 0 && c.resolving_type_nodes.count() == 0
+	if !isnil(vc) && n <= 7 && var_clean && prev_sig_depth == 0 {
 		mut mvc := unsafe { vc }
 		mvc.publish(target_type, packed)
 	}
@@ -5008,7 +5014,11 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		mut mvc := unsafe { vc }
 		mvc.end(target_type)
 	}
-	c.type_variances.set(u64(target_type), packed)
+	if var_clean {
+		c.type_variances.set(u64(target_type), packed)
+	} else {
+		c.type_variances.delete(u64(target_type))
+	}
 	return packed
 }
 
