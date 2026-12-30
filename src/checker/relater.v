@@ -1341,12 +1341,14 @@ fn (c &Checker) recursion_identity_target(ty mem.TypeId) mem.TypeId {
 			cur = d.type0
 			continue
 		}
-		if (d.object_flags & (of_instantiated | of_mapped)) == (of_instantiated | of_mapped)
-			&& d.type2 != mem.nil_type_id {
-			td := c.store.types.get_unchecked(u32(d.type2))
-			if td.symbol != nil_global_symbol_id || (td.flags & tf_intersection) != 0 {
-				cur = d.type2
-				continue
+		if (d.object_flags & (of_instantiated | of_mapped)) == (of_instantiated | of_mapped) {
+			ex := c.store.type_extra_of(d)
+			if ex.type2 != mem.nil_type_id {
+				td := c.store.types.get_unchecked(u32(ex.type2))
+				if td.symbol_id() != nil_global_symbol_id || (td.flags & tf_intersection) != 0 {
+					cur = ex.type2
+					continue
+				}
 			}
 		}
 		break
@@ -2943,10 +2945,12 @@ fn (mut c Checker) relate_identical(source mem.TypeId, target mem.TypeId, sd &Ty
 		return .true_
 	}
 	if sd.kind == .conditional && td.kind == .conditional {
+		s_ex := c.store.type_extra_of(sd)
+		t_ex := c.store.type_extra_of(td)
 		if c.relate_types(sd.type0, td.type0, mut state) != .false_
 			&& c.relate_types(sd.type1, td.type1, mut state) != .false_
-			&& c.relate_types(sd.type2, td.type2, mut state) != .false_
-			&& c.relate_types(sd.type3, td.type3, mut state) != .false_ {
+			&& c.relate_types(s_ex.type2, t_ex.type2, mut state) != .false_
+			&& c.relate_types(s_ex.type3, t_ex.type3, mut state) != .false_ {
 			return .true_
 		}
 		return .false_
@@ -3169,11 +3173,15 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		}
 	}
 	if sd.kind == .conditional {
-		if td.kind == .conditional && c.is_type_identical_to(sd.type0, td.type0)
-			&& c.is_type_identical_to(sd.type1, td.type1)
-			&& c.relate_types(sd.type2, td.type2, mut state) != .false_
-			&& c.relate_types(sd.type3, td.type3, mut state) != .false_ {
-			return .true_
+		s_ex := c.store.type_extra_of(sd)
+		if td.kind == .conditional {
+			t_ex := c.store.type_extra_of(td)
+			if c.is_type_identical_to(sd.type0, td.type0)
+				&& c.is_type_identical_to(sd.type1, td.type1)
+				&& c.relate_types(s_ex.type2, t_ex.type2, mut state) != .false_
+				&& c.relate_types(s_ex.type3, t_ex.type3, mut state) != .false_ {
+				return .true_
+			}
 		}
 		resolved := c.get_simplified_conditional_type(source)
 		if resolved != source && resolved != mem.nil_type_id {
@@ -3195,8 +3203,8 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		if state.kind == .assignable && state.depth < 16 {
 			saved_err := state.error_node
 			state.error_node = mem.nil_node_id
-			mut t_branch := sd.type2
-			if sd.type2 == sd.type0 {
+			mut t_branch := s_ex.type2
+			if s_ex.type2 == sd.type0 {
 				mut ibuf := [2]mem.TypeId{}
 				ibuf[0] = sd.type0
 				ibuf[1] = sd.type1
@@ -3256,7 +3264,7 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 				}
 				ip_buf.free()
 			}
-			mut f_branch := sd.type3
+			mut f_branch := s_ex.type3
 			if (c.store.flags(t_branch) & tf_any) != 0 && (c.store.flags(f_branch) & tf_any) == 0 {
 				t_branch = c.store.never_type
 			} else if (c.store.flags(f_branch) & tf_any) != 0
@@ -3291,17 +3299,19 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 			return .false_
 		}
 		if state.kind == .assignable && c.store.kind(td.type0) != .type_parameter
-			&& !c.object_could_contain_type_vars(td.type1)
-			&& td.type2 != mem.nil_type_id && td.type3 != mem.nil_type_id && state.depth < 16 {
-			saved_err := state.error_node
-			saved_ovr := state.error_node_override
-			state.error_node = mem.nil_node_id
-			ok2 := c.relate_types(source, td.type2, mut state) != .false_
-			ok3 := ok2 && c.relate_types(source, td.type3, mut state) != .false_
-			state.error_node = saved_err
-			state.error_node_override = saved_ovr
-			if ok3 {
-				return .true_
+			&& !c.object_could_contain_type_vars(td.type1) && state.depth < 16 {
+			t_ex := c.store.type_extra_of(td)
+			if t_ex.type2 != mem.nil_type_id && t_ex.type3 != mem.nil_type_id {
+				saved_err := state.error_node
+				saved_ovr := state.error_node_override
+				state.error_node = mem.nil_node_id
+				ok2 := c.relate_types(source, t_ex.type2, mut state) != .false_
+				ok3 := ok2 && c.relate_types(source, t_ex.type3, mut state) != .false_
+				state.error_node = saved_err
+				state.error_node_override = saved_ovr
+				if ok3 {
+					return .true_
+				}
 			}
 		}
 		if state.kind == .comparable {
@@ -3313,10 +3323,12 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		}
 	}
 	if sd.kind == .conditional && td.kind == .conditional {
+		s_ex := c.store.type_extra_of(sd)
+		t_ex := c.store.type_extra_of(td)
 		if c.is_type_identical_to(sd.type0, td.type0)
 			&& c.is_type_identical_to(sd.type1, td.type1)
-			&& c.relate_types(sd.type2, td.type2, mut state) != .false_
-			&& c.relate_types(sd.type3, td.type3, mut state) != .false_ {
+			&& c.relate_types(s_ex.type2, t_ex.type2, mut state) != .false_
+			&& c.relate_types(s_ex.type3, t_ex.type3, mut state) != .false_ {
 			return .true_
 		}
 	}
@@ -3481,17 +3493,19 @@ fn (mut c Checker) relate_mapped_types_slow(source mem.TypeId, target mem.TypeId
 		} else {
 			0
 		}
-		if s_rank <= t_rank && sd.type2 != mem.nil_type_id && td.type2 != mem.nil_type_id
+		s_ex := c.store.type_extra_of(sd)
+		t_ex := c.store.type_extra_of(td)
+		if s_rank <= t_rank && s_ex.type2 != mem.nil_type_id && t_ex.type2 != mem.nil_type_id
 			&& sd.type1 != mem.nil_type_id && td.type1 != mem.nil_type_id
 			&& sd.type0 != mem.nil_type_id && td.type0 != mem.nil_type_id {
-			if c.relate_types(td.type2, sd.type2, mut state) != .false_ {
+			if c.relate_types(t_ex.type2, s_ex.type2, mut state) != .false_ {
 				mp := c.store.create_simple_type_mapper(sd.type0, td.type0)
-				s_name := if sd.type3 != mem.nil_type_id {
-					c.instantiate_type(sd.type3, mp)
+				s_name := if s_ex.type3 != mem.nil_type_id {
+					c.instantiate_type(s_ex.type3, mp)
 				} else {
 					mem.nil_type_id
 				}
-				if s_name == td.type3 {
+				if s_name == t_ex.type3 {
 					s_tmpl := c.instantiate_type(sd.type1, mp)
 					return c.relate_types(s_tmpl, td.type1, mut state)
 				}
@@ -3504,8 +3518,9 @@ fn (mut c Checker) relate_mapped_types_slow(source mem.TypeId, target mem.TypeId
 		if ev_t != target && ev_t != mem.nil_type_id {
 			return c.relate_types(source, ev_t, mut state)
 		}
-		if td.type3 == mem.nil_type_id && (td.scalar0 & 8) == 0 && state.expand_depth < 16 {
-			t_con_d := c.store.types.get_unchecked(u32(td.type2))
+		t_ex := c.store.type_extra_of(td)
+		if t_ex.type3 == mem.nil_type_id && (td.scalar0 & 8) == 0 && state.expand_depth < 16 {
+			t_con_d := c.store.types.get_unchecked(u32(t_ex.type2))
 			if t_con_d.kind == .index && t_con_d.type0 != mem.nil_type_id
 				&& t_con_d.type0 != target {
 				t_src := t_con_d.type0
@@ -3555,9 +3570,10 @@ fn (mut c Checker) relate_mapped_types_slow(source mem.TypeId, target mem.TypeId
 				return r
 			}
 		}
-		if state.kind != .identical && sd.type3 == mem.nil_type_id && (sd.scalar0 & 4) == 0
+		s_ex := c.store.type_extra_of(sd)
+		if state.kind != .identical && s_ex.type3 == mem.nil_type_id && (sd.scalar0 & 4) == 0
 			&& state.expand_depth < 16 {
-			s_con_d := c.store.types.get_unchecked(u32(sd.type2))
+			s_con_d := c.store.types.get_unchecked(u32(s_ex.type2))
 			if s_con_d.kind == .index && s_con_d.type0 != mem.nil_type_id
 				&& s_con_d.type0 != source {
 				s_src := s_con_d.type0
@@ -4251,8 +4267,8 @@ fn lit_prim_bit_and_idx(sf TypeFlags) (u8, u32) {
 
 @[direct_array_access; noinline]
 fn (mut c Checker) relate_union_all_plain_prim_slow(target mem.TypeId, td &TypeData, t_ptr &mem.TypeId) ?Ternary {
-	if (td.flags & tf_enum_literal) == 0 && td.scalar2 != 0
-		&& (TypeFlags(td.scalar2) & (tf_any_or_unknown | tf_enum | tf_enum_literal | tf_object | tf_union | tf_intersection | tf_instantiable | tf_non_primitive)) == 0 {
+	if (td.flags & tf_enum_literal) == 0 && td.type1 != mem.nil_type_id
+		&& (TypeFlags(td.type1) & (tf_any_or_unknown | tf_enum | tf_enum_literal | tf_object | tf_union | tf_intersection | tf_instantiable | tf_non_primitive)) == 0 {
 		return .false_
 	}
 	has_l1 := td.scalar1 >= 8 && c.relations[0].shared && !isnil(c.relations[0].l1_slots)
@@ -4396,8 +4412,8 @@ fn (mut c Checker) get_or_build_large_union_lit_entry_slow(target mem.TypeId, td
 
 @[inline]
 fn is_plain_prim_lit_union(td &TypeData) bool {
-	return (td.flags & tf_enum_literal) == 0 && td.scalar2 != 0
-		&& (TypeFlags(td.scalar2) & (tf_any_or_unknown | tf_enum | tf_enum_literal | tf_object | tf_union | tf_intersection | tf_instantiable | tf_non_primitive)) == 0
+	return (td.flags & tf_enum_literal) == 0 && td.type1 != mem.nil_type_id
+		&& (TypeFlags(td.type1) & (tf_any_or_unknown | tf_enum | tf_enum_literal | tf_object | tf_union | tf_intersection | tf_instantiable | tf_non_primitive)) == 0
 }
 
 @[inline]
@@ -4414,7 +4430,7 @@ fn plain_lit_union_disjoint(td &TypeData, sf TypeFlags) bool {
 	} else {
 		tf_boolean_or_literal
 	}
-	return (TypeFlags(td.scalar2) & need) == 0
+	return (TypeFlags(td.type1) & need) == 0
 }
 
 @[direct_array_access; noinline]
@@ -4443,8 +4459,8 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 			return cached
 		}
 	}
-	has_prim_mask := (td.flags & tf_enum_literal) != 0 || td.scalar2 == 0
-		|| (TypeFlags(td.scalar2) & (tf_string | tf_number | tf_big_int | tf_boolean)) != 0
+	has_prim_mask := (td.flags & tf_enum_literal) != 0 || td.type1 == mem.nil_type_id
+		|| (TypeFlags(td.type1) & (tf_string | tf_number | tf_big_int | tf_boolean)) != 0
 	base_prim := if has_prim_mask {
 		if (sf & tf_string_literal) != 0 {
 			c.store.string_type
@@ -4577,7 +4593,7 @@ fn (mut c Checker) relate_union_target_lit_fast(source mem.TypeId, target mem.Ty
 	}
 	prim_bit, prim_idx := lit_prim_bit_and_idx(sf)
 	check_isect := prim_bit != 0
-		&& (td.scalar2 == 0 || (TypeFlags(td.scalar2) & tf_intersection) != 0)
+		&& (td.type1 == mem.nil_type_id || (TypeFlags(td.type1) & tf_intersection) != 0)
 	can_l1 := check_isect && td.scalar1 >= 8 && state.kind == .assignable
 		&& c.relations[0].shared && !isnil(c.relations[0].l1_slots) && state.override_count == 0
 	pe_sentinel := if can_l1 {

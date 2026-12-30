@@ -4157,11 +4157,11 @@ fn (mut c Checker) get_property_on_union_atom(ty mem.TypeId, atom mem.AtomId, pr
 					}
 					d_m := c.store.get(m)
 					mut blocked_const_enum := false
-					if d_m.symbol != nil_global_symbol_id {
-						sflags := c.env.symbol_flags(d_m.symbol)
+					if d_m.symbol_id() != nil_global_symbol_id {
+						sflags := c.env.symbol_flags(d_m.symbol_id())
 						if (sflags & binder.sym_const_enum) != 0
 							&& (sflags & binder.sym_regular_enum) == 0
-							&& c.env.get_export(d_m.symbol, atom) == none {
+							&& c.env.get_export(d_m.symbol_id(), atom) == none {
 							blocked_const_enum = true
 						}
 					}
@@ -4256,11 +4256,11 @@ fn (mut c Checker) get_property_on_union_atom(ty mem.TypeId, atom mem.AtomId, pr
 				}
 				d_m := c.store.get(m)
 				mut blocked_const_enum := false
-				if d_m.symbol != nil_global_symbol_id {
-					sflags := c.env.symbol_flags(d_m.symbol)
+				if d_m.symbol_id() != nil_global_symbol_id {
+					sflags := c.env.symbol_flags(d_m.symbol_id())
 					if (sflags & binder.sym_const_enum) != 0
 						&& (sflags & binder.sym_regular_enum) == 0
-						&& c.env.get_export(d_m.symbol, atom) == none {
+						&& c.env.get_export(d_m.symbol_id(), atom) == none {
 						blocked_const_enum = true
 					}
 				}
@@ -4626,10 +4626,10 @@ fn (mut c Checker) get_type_of_property_on_type_atom(ty_in mem.TypeId, atom mem.
 
 	if prop := c.get_property_of_type(ty, atom) {
 		d_ty := c.store.get(ty)
-		if d_ty.symbol != nil_global_symbol_id {
-			sflags := c.env.symbol_flags(d_ty.symbol)
+		if d_ty.symbol_id() != nil_global_symbol_id {
+			sflags := c.env.symbol_flags(d_ty.symbol_id())
 			if (sflags & binder.sym_const_enum) != 0 && (sflags & binder.sym_regular_enum) == 0
-				&& c.env.get_export(d_ty.symbol, atom) == none {
+				&& c.env.get_export(d_ty.symbol_id(), atom) == none {
 				if err_node != mem.nil_node_id && c.can_emit_diag() {
 					c.report_private_or_missing_prop_error(err_node, 2339, atom, prop_name_in,
 						ty)
@@ -7533,11 +7533,12 @@ fn (mut c Checker) resolve_mapped_members_slow(ty mem.TypeId, d &TypeData) &Reso
 		return c.resolve_structured_type_members(ev)
 	}
 	// Preserve known properties for unevaluated homomorphic mapped types (e.g. Partial<Foo<T>>, Partial<T extends Base>)
-	con_d := c.store.get(d.type2)
+	ex := c.store.type_extra_of(d)
+	con_d := c.store.get(ex.type2)
 	hom_src := if con_d.kind == .index {
 		con_d.type0
-	} else if d.alias_sym != 0 {
-		mem.TypeId(d.alias_sym)
+	} else if ex.alias_sym != 0 {
+		mem.TypeId(ex.alias_sym)
 	} else {
 		mem.nil_type_id
 	}
@@ -7547,7 +7548,7 @@ fn (mut c Checker) resolve_mapped_members_slow(ty mem.TypeId, d &TypeData) &Reso
 	} else {
 		hom_src
 	}
-	if eff_src != mem.nil_type_id && d.type3 == mem.nil_type_id
+	if eff_src != mem.nil_type_id && ex.type3 == mem.nil_type_id
 		&& (c.store.flags(eff_src) & tf_type_parameter) == 0 {
 		c.resolving_members.set(u64(ty), 1)
 		src_rm := c.resolve_structured_type_members(eff_src)
@@ -7590,8 +7591,8 @@ fn (mut c Checker) resolve_mapped_members_slow(ty mem.TypeId, d &TypeData) &Reso
 		}
 		return res_m
 	}
-	if d.symbol != nil_global_symbol_id {
-		if active_ctor := c.active_class_ctors.get(u64(d.symbol)) {
+	if d.symbol_id() != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(d.symbol_id())) {
 			if active_ctor == ty {
 				c.def_cycle_seq++
 				c.rules.note_cycle()
@@ -7634,7 +7635,7 @@ fn (mut c Checker) resolve_intersection_members_slow(ty mem.TypeId, d &TypeData)
 			m
 		}
 		mut m_this_mapper := nil_mapper_id
-		if c.store.get(m_decl).symbol != nil_global_symbol_id {
+		if c.store.get(m_decl).symbol_id() != nil_global_symbol_id {
 			if m_this := c.get_this_type_if_present(m_decl) {
 				if m_this != ty {
 					m_this_mapper = c.store.create_simple_type_mapper(m_this, ty)
@@ -7891,12 +7892,13 @@ fn (mut c Checker) resolve_conditional_members_slow(ty mem.TypeId, d &TypeData) 
 	if c.resolving_members.contains(u64(ty)) || c.resolving_members.count() >= 12 {
 		return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
 	}
-	if d.type2 != mem.nil_type_id && d.type3 != mem.nil_type_id {
+	ex := c.store.type_extra_of(d)
+	if ex.type2 != mem.nil_type_id && ex.type3 != mem.nil_type_id {
 		limit0 := c.rules.limit_seq
 		cycle0 := c.rules.cycle_seq
 		dseq0 := c.def_cycle_seq
 		c.resolving_members.set(u64(ty), 1)
-		upper := c.get_union_type_2(d.type2, d.type3)
+		upper := c.get_union_type_2(ex.type2, ex.type3)
 		rm := c.resolve_structured_type_members(upper)
 		c.resolving_members.delete(u64(ty))
 		if c.store.get_members(upper) != none && c.rules.limit_seq == limit0
@@ -7905,8 +7907,8 @@ fn (mut c Checker) resolve_conditional_members_slow(ty mem.TypeId, d &TypeData) 
 		}
 		return rm
 	}
-	if d.symbol != nil_global_symbol_id {
-		if active_ctor := c.active_class_ctors.get(u64(d.symbol)) {
+	if d.symbol_id() != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(d.symbol_id())) {
 			if active_ctor == ty {
 				c.def_cycle_seq++
 				c.rules.note_cycle()
@@ -8102,8 +8104,8 @@ fn (mut c Checker) resolve_object_members_slow(ty mem.TypeId, d &TypeData) &Reso
 		}
 		return c.store.members.get(res_mid)
 	}
-	if d.symbol != nil_global_symbol_id {
-		if active_ctor := c.active_class_ctors.get(u64(d.symbol)) {
+	if d.symbol_id() != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(d.symbol_id())) {
 			if active_ctor == ty {
 				c.def_cycle_seq++
 				c.rules.note_cycle()
@@ -11999,9 +12001,10 @@ fn (mut c Checker) get_property_of_conditional_ex(ty mem.TypeId, d_head &TypeDat
 		} else {
 			c.resolving_members.delete(u64(ty))
 		}
-		if d_head.type2 != mem.nil_type_id && d_head.type3 != mem.nil_type_id {
+		ex := c.store.type_extra_of(d_head)
+		if ex.type2 != mem.nil_type_id && ex.type3 != mem.nil_type_id {
 			c.resolving_members.set(u64(ty), 1)
-			upper := c.get_union_type_2(d_head.type2, d_head.type3)
+			upper := c.get_union_type_2(ex.type2, ex.type3)
 			res := c.get_property_of_type_ex_depth(upper, atom, mem.nil_type_id, depth + 1)
 			c.resolving_members.delete(u64(ty))
 			return res
