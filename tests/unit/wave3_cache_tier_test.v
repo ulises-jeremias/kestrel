@@ -112,8 +112,8 @@ fn test_w3c_shared_anon_obj_cache_dedup_and_flags_isolation() {
 	assert !created_fresh2
 	assert fresh_tid2 == fresh_tid
 
-	// props_len > 24 intentionally bypasses shared_anon_obj_cache (avoids excalidraw
-	// intersection-order blowup) while still sharing canonical members_id.
+	// props_len > 24 now also deduplicates in shared_anon_obj_cache (canonical TypeId
+	// and canonical members_id) once multi-union object distribution is bounded.
 	mut big_props := []checker.PropertyInfo{cap: 25}
 	for i in 0 .. 25 {
 		big_props << checker.PropertyInfo{
@@ -129,8 +129,8 @@ fn test_w3c_shared_anon_obj_cache_dedup_and_flags_isolation() {
 		st.get_or_create_anon_obj_raw(reg_flags, &big_props[0], big_props.len,
 			&mem.SignatureId(nil), 0, &mem.SignatureId(nil), 0, &checker.IndexInfo(nil), 0)
 	}
-	assert bc1 && bc2
-	assert bt1 != bt2
+	assert bc1 && !bc2
+	assert bt1 == bt2
 	assert st.get_members_id(bt1) == st.get_members_id(bt2)
 	unsafe {
 		big_props.free()

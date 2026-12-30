@@ -94,7 +94,7 @@ fn test_p8_shared_anon_obj_cache_24_and_40_concurrent() {
 				if (i & 1) == 0 { st.string_type } else { st.number_type }, 0, mem.FileId(1),
 				mem.NodeId(100 + i))
 		}
-		expect_same_tid := prop_count <= 24
+		expect_same_tid := true
 		mut out := [4]u32{}
 		mut wg := sync.new_waitgroup()
 		wg.add(4)
@@ -349,4 +349,74 @@ export const ok2: Boxes = { value: 2 };
 	})
 	assert res_st.diagnostics.len == 0
 	assert res_fast.diagnostics.len == 0
+}
+
+fn test_p10_multi_union_object_intersection_no_explosion() {
+	mut atoms := mem.new_atom_table()
+	defer {
+		atoms.free()
+	}
+	_, mut st, mut c, _ := p8_make_checker(atoms, true)
+	flags := checker.of_anonymous | checker.of_members_resolved
+
+	// Two 6-member wide object unions (union_prod=36): MUST NOT distribute to 36 members,
+	// avoiding 36x40 = 1,440 / 36x28 = 1,008 blowup when later intersected with a wide union.
+	mut u1_m := []mem.TypeId{cap: 6}
+	mut u2_m := []mem.TypeId{cap: 6}
+	for i in 0 .. 6 {
+		u1_m << p8_make_anon_obj(mut st, atoms, 'p10_a_${i}', 28,
+			st.get_string_literal_type('a_${i}', false), flags)
+		u2_m << p8_make_anon_obj(mut st, atoms, 'p10_b_${i}', 28,
+			st.get_string_literal_type('b_${i}', false), flags)
+	}
+	u1 := c.get_union_type(u1_m)
+	u2 := c.get_union_type(u2_m)
+	ix66 := c.get_intersection_type_2(u1, u2)
+	d66 := st.get(ix66)
+	assert d66.kind == .intersection && d66.scalar1 == 2
+
+	// Intersecting (u1 & u2) with a 14-member union also stays a flat intersection (union_prod=504).
+	mut u14_m := []mem.TypeId{cap: 14}
+	for i in 0 .. 14 {
+		u14_m << p8_make_anon_obj(mut st, atoms, 'p10_t_${i}', 2,
+			st.get_number_literal_type(f64(i), false), flags)
+	}
+	u14 := c.get_union_type(u14_m)
+	ix_all := c.get_intersection_type_2(u14, ix66)
+	assert st.get(ix_all).kind == .intersection && st.get(ix_all).scalar1 == 3
+
+	// Two 5-member primitive literal unions (union_prod=25) DO still distribute and collapse.
+	mut p1_m := []mem.TypeId{cap: 5}
+	mut p2_m := []mem.TypeId{cap: 5}
+	for i in 0 .. 5 {
+		p1_m << st.get_string_literal_type('s_${i}', false)
+		p2_m << st.get_string_literal_type('s_${i + 3}', false)
+	}
+	p_ix := c.get_intersection_type_2(c.get_union_type(p1_m), c.get_union_type(p2_m))
+	dp := st.get(p_ix)
+	assert dp.kind == .union && dp.scalar1 == 2
+
+	// Two 3-member object unions (union_prod=9 <= 16) still distribute.
+	s_ix := c.get_intersection_type_2(c.get_union_type(u1_m[..3]), c.get_union_type(u2_m[..3]))
+	ds := st.get(s_ix)
+	assert ds.kind == .union && ds.scalar1 == 9
+
+	// Single 20-member object union intersected with one object (union_count=1, prod=20 <= 64) still distributes.
+	mut u20_m := []mem.TypeId{cap: 20}
+	for i in 0 .. 20 {
+		u20_m << p8_make_anon_obj(mut st, atoms, 'p10_u20_${i}', 2,
+			st.get_number_literal_type(f64(i), false), flags)
+	}
+	one_obj := p8_make_anon_obj(mut st, atoms, 'p10_one', 2, st.string_type, flags)
+	d20 := st.get(c.get_intersection_type_2(c.get_union_type(u20_m), one_obj))
+	assert d20.kind == .union && d20.scalar1 == 20
+
+	unsafe {
+		u1_m.free()
+		u2_m.free()
+		u14_m.free()
+		p1_m.free()
+		p2_m.free()
+		u20_m.free()
+	}
 }

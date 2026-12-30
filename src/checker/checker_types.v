@@ -7781,6 +7781,7 @@ fn (mut c Checker) get_intersection_type_large_spill(types []mem.TypeId) mem.Typ
 	mut flat := []mem.TypeId{cap: cap_hint}
 	mut seen_map := mem.new_flat_map_u64[u8](cap_hint * 2)
 	mut union_prod := u64(1)
+	mut union_count := 0
 	mut first_union_idx := -1
 	mut all_flags := u32(0)
 	for t in types {
@@ -7817,6 +7818,7 @@ fn (mut c Checker) get_intersection_type_large_spill(types []mem.TypeId) mem.Typ
 						if first_union_idx < 0 {
 							first_union_idx = flat.len
 						}
+						union_count++
 						if union_prod <= 64 {
 							union_prod *= u64(c.store.get(m).scalar1)
 						}
@@ -7831,6 +7833,7 @@ fn (mut c Checker) get_intersection_type_large_spill(types []mem.TypeId) mem.Typ
 				if first_union_idx < 0 {
 					first_union_idx = flat.len
 				}
+				union_count++
 				if union_prod <= 64 {
 					union_prod *= u64(c.store.get(t).scalar1)
 				}
@@ -7852,7 +7855,8 @@ fn (mut c Checker) get_intersection_type_large_spill(types []mem.TypeId) mem.Typ
 		}
 		return r0
 	}
-	if first_union_idx >= 0 && union_prod <= 64 {
+	if first_union_idx >= 0
+		&& c.can_distribute_intersection_unions(flat, union_count, union_prod) {
 		res_u := c.distribute_intersection_heap(flat, first_union_idx)
 		unsafe {
 			flat.free()
@@ -8005,6 +8009,7 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 	mut s_len := 0
 	mut all_flags := u32(0)
 	mut union_prod := u64(1)
+	mut union_count := 0
 	mut first_union_idx := -1
 	for t in types {
 		if t == mem.nil_type_id {
@@ -8037,6 +8042,7 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 						if first_union_idx < 0 {
 							first_union_idx = s_len
 						}
+						union_count++
 						if union_prod <= 64 {
 							union_prod *= u64(c.store.get(m).scalar1)
 						}
@@ -8071,6 +8077,7 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 					if first_union_idx < 0 {
 						first_union_idx = s_len
 					}
+					union_count++
 					if union_prod <= 64 {
 						union_prod *= u64(c.store.get(m).scalar1)
 					}
@@ -8098,6 +8105,7 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 			if first_union_idx < 0 {
 				first_union_idx = s_len
 			}
+			union_count++
 			if union_prod <= 64 {
 				union_prod *= u64(c.store.get(t).scalar1)
 			}
@@ -8111,7 +8119,9 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 	if s_len == 1 {
 		return s_flat[0]
 	}
-	if first_union_idx >= 0 && union_prod <= 64 {
+	if first_union_idx >= 0
+		&& c.can_distribute_intersection_unions(ptr_view(unsafe { &s_flat[0] }, s_len),
+			union_count, union_prod) {
 		return c.distribute_intersection_heap(ptr_view(unsafe { &s_flat[0] }, s_len),
 			first_union_idx)
 	}
@@ -8234,6 +8244,36 @@ fn (mut c Checker) get_intersection_type_heap(types []mem.TypeId) mem.TypeId {
 			s_len - 1)
 	}
 	return c.store.get_intersection_type_raw(flat_v)
+}
+
+// Avoid distributing multi-union intersections with non-primitive members when the
+// cross product exceeds 16: a 6x6 intersection of wide object unions produces a
+// 36-member flat union, and later instantiating T & U_36 for a 28- or 40-member
+// union T distributes T across all 36 branches (1,008 / 1,440 members).
+// Multi-union products in 17..64 still distribute when every union member is
+// primitive/literal/nullish so disjoint literals collapse to never.
+@[direct_array_access; inline]
+fn (c &Checker) can_distribute_intersection_unions(flat []mem.TypeId, union_count int, union_prod u64) bool {
+	if union_prod > 64 {
+		return false
+	}
+	if union_count <= 1 || union_prod <= 16 {
+		return true
+	}
+	prim_mask := tf_primitive | tf_enum_literal
+	for m in flat {
+		if (c.store.flags(m) & tf_union) == 0 {
+			continue
+		}
+		d := c.store.get(m)
+		for i in 0 .. d.scalar1 {
+			um := c.store.type_list_at(d.scalar0 + i)
+			if (c.store.flags(um) & ~prim_mask) != 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 @[noinline]
