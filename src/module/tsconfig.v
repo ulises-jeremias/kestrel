@@ -1823,6 +1823,92 @@ fn default_type_acquisition_for_config(config_file_name string) TypeAcquisition 
 }
 
 @[noinline]
+fn merge_extended_configs_recursive(own_opts CompilerOptions, root JsonValue, canon_path string, norm_base string, extended_paths []string, host fs.VFS, current_dir string, mut resolution_stack []string, ext_cache ?&ExtendedConfigCache, mut errors []diag.Diagnostic) (CompilerOptions, JsonValue, []string) {
+	mut out_raw := root
+	mut extended_files := []string{}
+	resolution_stack << canon_path
+	defer {
+		resolution_stack.pop()
+	}
+	mut base_opts := CompilerOptions{}
+	mut inherited_include := ?JsonValue(none)
+	mut inherited_exclude := ?JsonValue(none)
+	mut inherited_files := ?JsonValue(none)
+	mut inherited_cos := ?bool(none)
+
+	for ext_path in extended_paths {
+		ext_opts, ext_raw, ext_srcs, ext_errs := load_extended_config(ext_path, host,
+			current_dir, mut resolution_stack, ext_cache)
+		errors << ext_errs
+		for sf in ext_srcs {
+			if sf !in extended_files {
+				extended_files << sf
+			}
+		}
+		if ext_path !in extended_files {
+			extended_files << ext_path
+		}
+		if ext_raw.kind == .object_kind {
+			ext_dir := fs.get_directory_path(ext_path)
+			cmp_opts := fs.ComparePathsOptions{
+				use_case_sensitive_file_names: host.use_case_sensitive_file_names()
+				current_directory:             norm_base
+			}
+			rel_diff := fs.convert_to_relative_path(ext_dir, cmp_opts)
+			if !out_raw.has('include') {
+				if inc := ext_raw.get('include') {
+					if inc.kind == .array_kind {
+						inherited_include = rebase_path_array(inc, rel_diff)
+					}
+				}
+			}
+			if !out_raw.has('exclude') {
+				if exc := ext_raw.get('exclude') {
+					if exc.kind == .array_kind {
+						inherited_exclude = rebase_path_array(exc, rel_diff)
+					}
+				}
+			}
+			if !out_raw.has('files') {
+				if fls := ext_raw.get('files') {
+					if fls.kind == .array_kind {
+						inherited_files = rebase_path_array(fls, rel_diff)
+					}
+				}
+			}
+			if !out_raw.has('compileOnSave') {
+				if cos := ext_raw.get('compileOnSave') {
+					if cos.kind == .bool_kind {
+						inherited_cos = cos.bool_val
+					}
+				}
+			}
+		}
+		ext_co_raw := ext_raw.get('compilerOptions') or { JsonValue{} }
+		merge_compiler_options(mut base_opts, &ext_opts, ext_co_raw)
+	}
+
+	if ii := inherited_include {
+		out_raw.set_prop('include', ii)
+	}
+	if ie := inherited_exclude {
+		out_raw.set_prop('exclude', ie)
+	}
+	if ifl := inherited_files {
+		out_raw.set_prop('files', ifl)
+	}
+	if icos := inherited_cos {
+		out_raw.set_prop('compileOnSave', JsonValue{
+			kind:     .bool_kind
+			bool_val: icos
+		})
+	}
+	own_co_raw := root.get('compilerOptions') or { JsonValue{} }
+	merge_compiler_options(mut base_opts, &own_opts, own_co_raw)
+	return base_opts, out_raw, extended_files
+}
+
+@[noinline]
 fn parse_config_recursive(root JsonValue, config_file_name string, base_path string, host fs.VFS, current_dir string, mut resolution_stack []string, ext_cache ?&ExtendedConfigCache) (CompilerOptions, TypeAcquisition, WatchOptions, JsonValue, []string, []diag.Diagnostic) {
 	norm_base := fs.normalize_slashes(base_path)
 	canon_path := fs.to_path(config_file_name, current_dir, host.use_case_sensitive_file_names())
@@ -1846,86 +1932,9 @@ fn parse_config_recursive(root JsonValue, config_file_name string, base_path str
 	mut extended_files := []string{}
 
 	if extended_paths.len > 0 {
-		resolution_stack << canon_path
-		defer {
-			resolution_stack.pop()
-		}
-		mut base_opts := CompilerOptions{}
-		mut inherited_include := ?JsonValue(none)
-		mut inherited_exclude := ?JsonValue(none)
-		mut inherited_files := ?JsonValue(none)
-		mut inherited_cos := ?bool(none)
-
-		for ext_path in extended_paths {
-			ext_opts, ext_raw, ext_srcs, ext_errs := load_extended_config(ext_path, host,
-				current_dir, mut resolution_stack, ext_cache)
-			errors << ext_errs
-			for sf in ext_srcs {
-				if sf !in extended_files {
-					extended_files << sf
-				}
-			}
-			if ext_path !in extended_files {
-				extended_files << ext_path
-			}
-			if ext_raw.kind == .object_kind {
-				ext_dir := fs.get_directory_path(ext_path)
-				cmp_opts := fs.ComparePathsOptions{
-					use_case_sensitive_file_names: host.use_case_sensitive_file_names()
-					current_directory:             norm_base
-				}
-				rel_diff := fs.convert_to_relative_path(ext_dir, cmp_opts)
-				if !out_raw.has('include') {
-					if inc := ext_raw.get('include') {
-						if inc.kind == .array_kind {
-							inherited_include = rebase_path_array(inc, rel_diff)
-						}
-					}
-				}
-				if !out_raw.has('exclude') {
-					if exc := ext_raw.get('exclude') {
-						if exc.kind == .array_kind {
-							inherited_exclude = rebase_path_array(exc, rel_diff)
-						}
-					}
-				}
-				if !out_raw.has('files') {
-					if fls := ext_raw.get('files') {
-						if fls.kind == .array_kind {
-							inherited_files = rebase_path_array(fls, rel_diff)
-						}
-					}
-				}
-				if !out_raw.has('compileOnSave') {
-					if cos := ext_raw.get('compileOnSave') {
-						if cos.kind == .bool_kind {
-							inherited_cos = cos.bool_val
-						}
-					}
-				}
-			}
-			ext_co_raw := ext_raw.get('compilerOptions') or { JsonValue{} }
-			merge_compiler_options(mut base_opts, &ext_opts, ext_co_raw)
-		}
-
-		if ii := inherited_include {
-			out_raw.set_prop('include', ii)
-		}
-		if ie := inherited_exclude {
-			out_raw.set_prop('exclude', ie)
-		}
-		if ifl := inherited_files {
-			out_raw.set_prop('files', ifl)
-		}
-		if icos := inherited_cos {
-			out_raw.set_prop('compileOnSave', JsonValue{
-				kind:     .bool_kind
-				bool_val: icos
-			})
-		}
-		own_co_raw := root.get('compilerOptions') or { JsonValue{} }
-		merge_compiler_options(mut base_opts, &own_opts, own_co_raw)
-		own_opts = base_opts
+		own_opts, out_raw, extended_files = merge_extended_configs_recursive(own_opts,
+			root, canon_path, norm_base, extended_paths, host, current_dir, mut resolution_stack,
+			ext_cache, mut errors)
 	}
 
 	return own_opts, own_ta, own_watch, out_raw, extended_files, errors

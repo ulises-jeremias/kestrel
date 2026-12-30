@@ -432,7 +432,7 @@ fn (mut p JsoncParser) skip_trivia() {
 	}
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut p JsoncParser) parse_value() JsonValue {
 	p.skip_trivia()
 	if p.pos >= p.n {
@@ -1139,7 +1139,7 @@ fn (mut p JsoncParser) skip_strict_number() bool {
 	return true
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut p JsoncParser) skip_strict_value() bool {
 	if !p.skip_strict_trivia() || p.pos >= p.n {
 		return false
@@ -1272,7 +1272,7 @@ fn (mut p JsoncParser) skip_strict_value() bool {
 	return false
 }
 
-@[direct_array_access]
+@[direct_array_access; noinline]
 fn (mut p JsoncParser) parse_expected_string_fast() (ExpectedString, bool) {
 	if !p.skip_strict_trivia() || p.pos >= p.n {
 		return ExpectedString{}, false
@@ -1300,6 +1300,77 @@ fn (mut p JsoncParser) parse_expected_string_fast() (ExpectedString, bool) {
 		free_json_value(mut v)
 	}
 	return es, true
+}
+
+@[noinline]
+fn (mut p JsoncParser) parse_pkg_json_key_kind_escaped() (int, bool) {
+	key_str := p.parse_string()
+	if p.diags.len > 0 {
+		return 0, false
+	}
+	kind := match key_str {
+		'name' { 1 }
+		'version' { 2 }
+		'type' { 3 }
+		'tsconfig' { 4 }
+		'main' { 5 }
+		'module' { 6 }
+		'types' { 7 }
+		'typings' { 8 }
+		'sideEffects' { 9 }
+		'typesVersions' { 10 }
+		'imports' { 11 }
+		'exports' { 12 }
+		'peerDependencies' { 13 }
+		else { 0 }
+	}
+	return kind, true
+}
+
+@[noinline]
+fn (mut p JsoncParser) parse_pkg_json_complex_field(key_kind int, mut fields PackageJsonFields) bool {
+	if !p.skip_strict_trivia() || p.pos >= p.n {
+		return false
+	}
+	mut v := p.parse_value()
+	if p.diags.len > 0 {
+		free_json_value(mut v)
+		return false
+	}
+	match key_kind {
+		9 {
+			fields.side_effects = v
+		}
+		10 {
+			fields.types_versions = v
+		}
+		11 {
+			fields.imports = v
+		}
+		12 {
+			fields.exports = v
+		}
+		13 {
+			fields.peer_dependencies = parse_expected_string_map(v)
+			if v.kind == .object_kind {
+				for i in 0 .. v.properties.len {
+					if v.properties[i].value.kind != .string_kind {
+						if v.properties[i].key.len > 0 {
+							unsafe { v.properties[i].key.free() }
+						}
+						free_json_value(mut v.properties[i].value)
+					}
+				}
+				if v.properties.cap > 0 {
+					unsafe { v.properties.free() }
+				}
+			} else {
+				free_json_value(mut v)
+			}
+		}
+		else {}
+	}
+	return true
 }
 
 // parse_package_json_selective parses only the PackageJson fields used during
@@ -1349,7 +1420,6 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 			return PackageJsonFields{}, false
 		}
 		mut key_kind := 0
-		mut key_str := ''
 		ks := p.pos + 1
 		ke := mem.find_json_special_simd(p.buf, ks)
 		if ke < 0 || p.buf[ke] < 0x20 {
@@ -1386,129 +1456,37 @@ pub fn parse_package_json_selective(text string) (PackageJsonFields, bool) {
 				key_kind = 13
 			}
 		} else {
-			key_str = p.parse_string()
-			if p.diags.len > 0 {
+			kk, ok_k := p.parse_pkg_json_key_kind_escaped()
+			if !ok_k {
 				return PackageJsonFields{}, false
 			}
-			key_kind = match key_str {
-				'name' { 1 }
-				'version' { 2 }
-				'type' { 3 }
-				'tsconfig' { 4 }
-				'main' { 5 }
-				'module' { 6 }
-				'types' { 7 }
-				'typings' { 8 }
-				'sideEffects' { 9 }
-				'typesVersions' { 10 }
-				'imports' { 11 }
-				'exports' { 12 }
-				'peerDependencies' { 13 }
-				else { 0 }
-			}
+			key_kind = kk
 		}
 		if !p.skip_strict_trivia() || p.pos >= p.n || p.buf[p.pos] != `:` {
 			return PackageJsonFields{}, false
 		}
 		p.pos++
-		match key_kind {
-			0 {
-				if !p.skip_strict_value() {
-					return PackageJsonFields{}, false
-				}
+		if key_kind == 0 {
+			if !p.skip_strict_value() {
+				return PackageJsonFields{}, false
 			}
-			1 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.name = es
+		} else if key_kind <= 8 {
+			es, ok := p.parse_expected_string_fast()
+			if !ok {
+				return PackageJsonFields{}, false
 			}
-			2 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.version = es
+			match key_kind {
+				1 { fields.name = es }
+				2 { fields.version = es }
+				3 { fields.pkg_type = es }
+				4 { fields.tsconfig = es }
+				5 { fields.main = es }
+				6 { fields.module_field = es }
+				7 { fields.types = es }
+				else { fields.typings = es }
 			}
-			3 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.pkg_type = es
-			}
-			4 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.tsconfig = es
-			}
-			5 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.main = es
-			}
-			6 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.module_field = es
-			}
-			7 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.types = es
-			}
-			8 {
-				es, ok := p.parse_expected_string_fast()
-				if !ok {
-					return PackageJsonFields{}, false
-				}
-				fields.typings = es
-			}
-			9, 10, 11, 12, 13 {
-				if !p.skip_strict_trivia() || p.pos >= p.n {
-					return PackageJsonFields{}, false
-				}
-				mut v := p.parse_value()
-				if p.diags.len > 0 {
-					free_json_value(mut v)
-					return PackageJsonFields{}, false
-				}
-				match key_kind {
-					9 { fields.side_effects = v }
-					10 { fields.types_versions = v }
-					11 { fields.imports = v }
-					12 { fields.exports = v }
-					13 {
-						fields.peer_dependencies = parse_expected_string_map(v)
-						if v.kind == .object_kind {
-							for i in 0 .. v.properties.len {
-								if v.properties[i].value.kind != .string_kind {
-									if v.properties[i].key.len > 0 {
-										unsafe { v.properties[i].key.free() }
-									}
-									free_json_value(mut v.properties[i].value)
-								}
-							}
-							if v.properties.cap > 0 {
-								unsafe { v.properties.free() }
-							}
-						} else {
-							free_json_value(mut v)
-						}
-					}
-					else {}
-				}
-			}
-			else {}
+		} else if !p.parse_pkg_json_complex_field(key_kind, mut fields) {
+			return PackageJsonFields{}, false
 		}
 		if !p.skip_strict_trivia() || p.pos >= p.n {
 			return PackageJsonFields{}, false

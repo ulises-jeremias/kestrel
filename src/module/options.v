@@ -3004,651 +3004,550 @@ struct ExplicitNullSet {
 	items map[string]bool
 }
 
-// merge_compiler_options merges source into target, respecting explicit nulls in raw_compiler_options.
-pub fn merge_compiler_options(mut target CompilerOptions, source &CompilerOptions, raw_compiler_options JsonValue) {
-	mut has_nulls := false
-	mut explicit_nulls := ExplicitNullSet{}
-	if raw_compiler_options.kind == .object_kind {
-		for prop in raw_compiler_options.properties {
-			if prop.value.kind == .null_kind {
-				has_nulls = true
-				break
-			}
-		}
-		if has_nulls {
-			mut local_nulls := map[string]bool{}
-			for prop in raw_compiler_options.properties {
-				if prop.value.kind == .null_kind {
-					local_nulls[prop.key] = true
-				}
-			}
-			explicit_nulls = ExplicitNullSet{
-				items: local_nulls
-			}
-		}
-	}
-
-	if has_nulls && explicit_nulls.items['allowJs'] {
-		target.allow_js = .unknown
-	} else if source.allow_js != .unknown {
+@[noinline]
+fn merge_compiler_options_part1(mut target CompilerOptions, source &CompilerOptions) {
+	if source.allow_js != .unknown {
 		target.allow_js = source.allow_js
 	}
-	if has_nulls && explicit_nulls.items['allowArbitraryExtensions'] {
-		target.allow_arbitrary_extensions = .unknown
-	} else if source.allow_arbitrary_extensions != .unknown {
+	if source.allow_arbitrary_extensions != .unknown {
 		target.allow_arbitrary_extensions = source.allow_arbitrary_extensions
 	}
-	if has_nulls && explicit_nulls.items['allowImportingTsExtensions'] {
-		target.allow_importing_ts_extensions = .unknown
-	} else if source.allow_importing_ts_extensions != .unknown {
+	if source.allow_importing_ts_extensions != .unknown {
 		target.allow_importing_ts_extensions = source.allow_importing_ts_extensions
 	}
-	if has_nulls && explicit_nulls.items['allowNonTsExtensions'] {
-		target.allow_non_ts_extensions = .unknown
-	} else if source.allow_non_ts_extensions != .unknown {
+	if source.allow_non_ts_extensions != .unknown {
 		target.allow_non_ts_extensions = source.allow_non_ts_extensions
 	}
-	if has_nulls && explicit_nulls.items['allowSyntheticDefaultImports'] {
-		target.allow_synthetic_default_imports = .unknown
-	} else if source.allow_synthetic_default_imports != .unknown {
+	if source.allow_synthetic_default_imports != .unknown {
 		target.allow_synthetic_default_imports = source.allow_synthetic_default_imports
 	}
-	if has_nulls && explicit_nulls.items['allowUmdGlobalAccess'] {
-		target.allow_umd_global_access = .unknown
-	} else if source.allow_umd_global_access != .unknown {
+	if source.allow_umd_global_access != .unknown {
 		target.allow_umd_global_access = source.allow_umd_global_access
 	}
-	if has_nulls && explicit_nulls.items['allowUnreachableCode'] {
-		target.allow_unreachable_code = .unknown
-	} else if source.allow_unreachable_code != .unknown {
+	if source.allow_unreachable_code != .unknown {
 		target.allow_unreachable_code = source.allow_unreachable_code
 	}
-	if has_nulls && explicit_nulls.items['allowUnusedLabels'] {
-		target.allow_unused_labels = .unknown
-	} else if source.allow_unused_labels != .unknown {
+	if source.allow_unused_labels != .unknown {
 		target.allow_unused_labels = source.allow_unused_labels
 	}
-	if has_nulls && explicit_nulls.items['alwaysStrict'] {
-		target.always_strict = .unknown
-	} else if source.always_strict != .unknown {
+	if source.always_strict != .unknown {
 		target.always_strict = source.always_strict
 	}
-	if has_nulls && explicit_nulls.items['assumeChangesOnlyAffectDirectDependencies'] {
-		target.assume_changes_only_affect_direct_dependencies = .unknown
-	} else if source.assume_changes_only_affect_direct_dependencies != .unknown {
+	if source.assume_changes_only_affect_direct_dependencies != .unknown {
 		target.assume_changes_only_affect_direct_dependencies = source.assume_changes_only_affect_direct_dependencies
 	}
-	if has_nulls && explicit_nulls.items['baseUrl'] {
-		target.base_url = ''
-	} else if source.base_url != '' {
+	if source.base_url != '' {
 		target.base_url = source.base_url
 	}
-	if has_nulls && explicit_nulls.items['build'] {
-		target.build = .unknown
-	} else if source.build != .unknown {
+	if source.build != .unknown {
 		target.build = source.build
 	}
-	if has_nulls && explicit_nulls.items['checkJs'] {
-		target.check_js = .unknown
-	} else if source.check_js != .unknown {
+	if source.check_js != .unknown {
 		target.check_js = source.check_js
 	}
-	if has_nulls && explicit_nulls.items['customConditions'] {
-		target.custom_conditions = none
-	} else if cc := source.custom_conditions {
+	if cc := source.custom_conditions {
 		target.custom_conditions = cc.clone()
 	}
-	if has_nulls && explicit_nulls.items['composite'] {
-		target.composite = .unknown
-	} else if source.composite != .unknown {
+	if source.composite != .unknown {
 		target.composite = source.composite
 	}
-	if has_nulls && explicit_nulls.items['declaration'] {
-		target.declaration = .unknown
-	} else if source.declaration != .unknown {
+	if source.declaration != .unknown {
 		target.declaration = source.declaration
 	}
-	if has_nulls && explicit_nulls.items['declarationDir'] {
-		target.declaration_dir = ''
-	} else if source.declaration_dir != '' {
+	if source.declaration_dir != '' {
 		target.declaration_dir = source.declaration_dir
 	}
-	if has_nulls && explicit_nulls.items['declarationMap'] {
-		target.declaration_map = .unknown
-	} else if source.declaration_map != .unknown {
+	if source.declaration_map != .unknown {
 		target.declaration_map = source.declaration_map
 	}
-	if has_nulls && explicit_nulls.items['deduplicatePackages'] {
-		target.deduplicate_packages = .unknown
-	} else if source.deduplicate_packages != .unknown {
+	if source.deduplicate_packages != .unknown {
 		target.deduplicate_packages = source.deduplicate_packages
 	}
-	if has_nulls && explicit_nulls.items['diagnostics'] {
-		target.diagnostics = .unknown
-	} else if source.diagnostics != .unknown {
+	if source.diagnostics != .unknown {
 		target.diagnostics = source.diagnostics
 	}
-	if has_nulls && explicit_nulls.items['disableDynamicImportExtensionRewriting'] {
-		target.disable_dynamic_import_extension_rewriting = .unknown
-	} else if source.disable_dynamic_import_extension_rewriting != .unknown {
+	if source.disable_dynamic_import_extension_rewriting != .unknown {
 		target.disable_dynamic_import_extension_rewriting = source.disable_dynamic_import_extension_rewriting
 	}
-	if has_nulls && explicit_nulls.items['disableReferencedProjectLoad'] {
-		target.disable_referenced_project_load = .unknown
-	} else if source.disable_referenced_project_load != .unknown {
+	if source.disable_referenced_project_load != .unknown {
 		target.disable_referenced_project_load = source.disable_referenced_project_load
 	}
-	if has_nulls && explicit_nulls.items['disableSizeLimit'] {
-		target.disable_size_limit = .unknown
-	} else if source.disable_size_limit != .unknown {
+	if source.disable_size_limit != .unknown {
 		target.disable_size_limit = source.disable_size_limit
 	}
-	if has_nulls && explicit_nulls.items['disableSolutionSearching'] {
-		target.disable_solution_searching = .unknown
-	} else if source.disable_solution_searching != .unknown {
+	if source.disable_solution_searching != .unknown {
 		target.disable_solution_searching = source.disable_solution_searching
 	}
-	if has_nulls && explicit_nulls.items['disableSourceOfProjectReferenceRedirect'] {
-		target.disable_source_of_project_reference_redirect = .unknown
-	} else if source.disable_source_of_project_reference_redirect != .unknown {
+	if source.disable_source_of_project_reference_redirect != .unknown {
 		target.disable_source_of_project_reference_redirect = source.disable_source_of_project_reference_redirect
 	}
-	if has_nulls && explicit_nulls.items['downlevelIteration'] {
-		target.downlevel_iteration = .unknown
-	} else if source.downlevel_iteration != .unknown {
+	if source.downlevel_iteration != .unknown {
 		target.downlevel_iteration = source.downlevel_iteration
 	}
-	if has_nulls && explicit_nulls.items['emitBOM'] {
-		target.emit_bom = .unknown
-	} else if source.emit_bom != .unknown {
+	if source.emit_bom != .unknown {
 		target.emit_bom = source.emit_bom
 	}
-	if has_nulls && explicit_nulls.items['emitDeclarationOnly'] {
-		target.emit_declaration_only = .unknown
-	} else if source.emit_declaration_only != .unknown {
+	if source.emit_declaration_only != .unknown {
 		target.emit_declaration_only = source.emit_declaration_only
 	}
-	if has_nulls && explicit_nulls.items['emitDecoratorMetadata'] {
-		target.emit_decorator_metadata = .unknown
-	} else if source.emit_decorator_metadata != .unknown {
+	if source.emit_decorator_metadata != .unknown {
 		target.emit_decorator_metadata = source.emit_decorator_metadata
 	}
-	if has_nulls && explicit_nulls.items['erasableSyntaxOnly'] {
-		target.erasable_syntax_only = .unknown
-	} else if source.erasable_syntax_only != .unknown {
+	if source.erasable_syntax_only != .unknown {
 		target.erasable_syntax_only = source.erasable_syntax_only
 	}
-	if has_nulls && explicit_nulls.items['esModuleInterop'] {
-		target.es_module_interop = .unknown
-	} else if source.es_module_interop != .unknown {
+	if source.es_module_interop != .unknown {
 		target.es_module_interop = source.es_module_interop
 	}
-	if has_nulls && explicit_nulls.items['exactOptionalPropertyTypes'] {
-		target.exact_optional_property_types = .unknown
-	} else if source.exact_optional_property_types != .unknown {
+	if source.exact_optional_property_types != .unknown {
 		target.exact_optional_property_types = source.exact_optional_property_types
 	}
-	if has_nulls && explicit_nulls.items['experimentalDecorators'] {
-		target.experimental_decorators = .unknown
-	} else if source.experimental_decorators != .unknown {
+	if source.experimental_decorators != .unknown {
 		target.experimental_decorators = source.experimental_decorators
 	}
-	if has_nulls && explicit_nulls.items['explainFiles'] {
-		target.explain_files = .unknown
-	} else if source.explain_files != .unknown {
+	if source.explain_files != .unknown {
 		target.explain_files = source.explain_files
 	}
-	if has_nulls && explicit_nulls.items['extendedDiagnostics'] {
-		target.extended_diagnostics = .unknown
-	} else if source.extended_diagnostics != .unknown {
+	if source.extended_diagnostics != .unknown {
 		target.extended_diagnostics = source.extended_diagnostics
 	}
-	if has_nulls && explicit_nulls.items['fast'] {
-		target.fast = .unknown
-	} else if source.fast != .unknown {
+	if source.fast != .unknown {
 		target.fast = source.fast
 	}
-	if has_nulls && explicit_nulls.items['forceConsistentCasingInFileNames'] {
-		target.force_consistent_casing_in_file_names = .unknown
-	} else if source.force_consistent_casing_in_file_names != .unknown {
+	if source.force_consistent_casing_in_file_names != .unknown {
 		target.force_consistent_casing_in_file_names = source.force_consistent_casing_in_file_names
 	}
-	if has_nulls && explicit_nulls.items['generateCpuProfile'] {
-		target.generate_cpu_profile = ''
-	} else if source.generate_cpu_profile != '' {
+	if source.generate_cpu_profile != '' {
 		target.generate_cpu_profile = source.generate_cpu_profile
 	}
-	if has_nulls && explicit_nulls.items['generateTrace'] {
-		target.generate_trace = ''
-	} else if source.generate_trace != '' {
+	if source.generate_trace != '' {
 		target.generate_trace = source.generate_trace
 	}
-	if has_nulls && explicit_nulls.items['ignoreDeprecations'] {
-		target.ignore_deprecations = ''
-	} else if source.ignore_deprecations != '' {
+	if source.ignore_deprecations != '' {
 		target.ignore_deprecations = source.ignore_deprecations
 	}
-	if has_nulls && explicit_nulls.items['importHelpers'] {
-		target.import_helpers = .unknown
-	} else if source.import_helpers != .unknown {
+	if source.import_helpers != .unknown {
 		target.import_helpers = source.import_helpers
 	}
-	if has_nulls && explicit_nulls.items['incremental'] {
-		target.incremental = .unknown
-	} else if source.incremental != .unknown {
+	if source.incremental != .unknown {
 		target.incremental = source.incremental
 	}
-	if has_nulls && explicit_nulls.items['inlineSourceMap'] {
-		target.inline_source_map = .unknown
-	} else if source.inline_source_map != .unknown {
+	if source.inline_source_map != .unknown {
 		target.inline_source_map = source.inline_source_map
 	}
-	if has_nulls && explicit_nulls.items['inlineSources'] {
-		target.inline_sources = .unknown
-	} else if source.inline_sources != .unknown {
+	if source.inline_sources != .unknown {
 		target.inline_sources = source.inline_sources
 	}
-	if has_nulls && explicit_nulls.items['isolatedDeclarations'] {
-		target.isolated_declarations = .unknown
-	} else if source.isolated_declarations != .unknown {
+	if source.isolated_declarations != .unknown {
 		target.isolated_declarations = source.isolated_declarations
 	}
-	if has_nulls && explicit_nulls.items['isolatedModules'] {
-		target.isolated_modules = .unknown
-	} else if source.isolated_modules != .unknown {
+	if source.isolated_modules != .unknown {
 		target.isolated_modules = source.isolated_modules
 	}
-	if has_nulls && explicit_nulls.items['jsx'] {
-		target.jsx = .none_
-	} else if source.jsx != .none_ {
+	if source.jsx != .none_ {
 		target.jsx = source.jsx
 	}
-	if has_nulls && explicit_nulls.items['jsxFactory'] {
-		target.jsx_factory = ''
-	} else if source.jsx_factory != '' {
+	if source.jsx_factory != '' {
 		target.jsx_factory = source.jsx_factory
 	}
-	if has_nulls && explicit_nulls.items['jsxFragmentFactory'] {
-		target.jsx_fragment_factory = ''
-	} else if source.jsx_fragment_factory != '' {
+	if source.jsx_fragment_factory != '' {
 		target.jsx_fragment_factory = source.jsx_fragment_factory
 	}
-	if has_nulls && explicit_nulls.items['jsxImportSource'] {
-		target.jsx_import_source = ''
-	} else if source.jsx_import_source != '' {
+	if source.jsx_import_source != '' {
 		target.jsx_import_source = source.jsx_import_source
 	}
-	if has_nulls && explicit_nulls.items['lib'] {
-		target.lib = none
-	} else if lib := source.lib {
+}
+
+@[noinline]
+fn merge_compiler_options_part2(mut target CompilerOptions, source &CompilerOptions) {
+	if lib := source.lib {
 		target.lib = lib.clone()
 	}
-	if has_nulls && explicit_nulls.items['libReplacement'] {
-		target.lib_replacement = .unknown
-	} else if source.lib_replacement != .unknown {
+	if source.lib_replacement != .unknown {
 		target.lib_replacement = source.lib_replacement
 	}
-	if has_nulls && explicit_nulls.items['listEmittedFiles'] {
-		target.list_emitted_files = .unknown
-	} else if source.list_emitted_files != .unknown {
+	if source.list_emitted_files != .unknown {
 		target.list_emitted_files = source.list_emitted_files
 	}
-	if has_nulls && explicit_nulls.items['listFiles'] {
-		target.list_files = .unknown
-	} else if source.list_files != .unknown {
+	if source.list_files != .unknown {
 		target.list_files = source.list_files
 	}
-	if has_nulls && explicit_nulls.items['locale'] {
-		target.locale = ''
-	} else if source.locale != '' {
+	if source.locale != '' {
 		target.locale = source.locale
 	}
-	if has_nulls && explicit_nulls.items['mapRoot'] {
-		target.map_root = ''
-	} else if source.map_root != '' {
+	if source.map_root != '' {
 		target.map_root = source.map_root
 	}
-	if has_nulls && explicit_nulls.items['maxNodeModuleJsDepth'] {
-		target.max_node_module_js_depth = none
-	} else if d := source.max_node_module_js_depth {
+	if d := source.max_node_module_js_depth {
 		target.max_node_module_js_depth = d
 	}
-	if has_nulls && explicit_nulls.items['module'] {
-		target.module = .none_
-	} else if source.module != .none_ {
+	if source.module != .none_ {
 		target.module = source.module
 	}
-	if has_nulls && explicit_nulls.items['moduleDetection'] {
-		target.module_detection = .none_
-	} else if source.module_detection != .none_ {
+	if source.module_detection != .none_ {
 		target.module_detection = source.module_detection
 	}
-	if has_nulls && explicit_nulls.items['moduleResolution'] {
-		target.module_resolution = .unknown
-	} else if source.module_resolution != .unknown {
+	if source.module_resolution != .unknown {
 		target.module_resolution = source.module_resolution
 	}
-	if has_nulls && explicit_nulls.items['moduleSuffixes'] {
-		target.module_suffixes = none
-	} else if ms := source.module_suffixes {
+	if ms := source.module_suffixes {
 		target.module_suffixes = ms.clone()
 	}
-	if has_nulls && explicit_nulls.items['newLine'] {
-		target.new_line = .none_
-	} else if source.new_line != .none_ {
+	if source.new_line != .none_ {
 		target.new_line = source.new_line
 	}
-	if has_nulls && explicit_nulls.items['noCheck'] {
-		target.no_check = .unknown
-	} else if source.no_check != .unknown {
+	if source.no_check != .unknown {
 		target.no_check = source.no_check
 	}
-	if has_nulls && explicit_nulls.items['noDtsResolution'] {
-		target.no_dts_resolution = .unknown
-	} else if source.no_dts_resolution != .unknown {
+	if source.no_dts_resolution != .unknown {
 		target.no_dts_resolution = source.no_dts_resolution
 	}
-	if has_nulls && explicit_nulls.items['noEmit'] {
-		target.no_emit = .unknown
-	} else if source.no_emit != .unknown {
+	if source.no_emit != .unknown {
 		target.no_emit = source.no_emit
 	}
-	if has_nulls && explicit_nulls.items['noEmitForJsFiles'] {
-		target.no_emit_for_js_files = .unknown
-	} else if source.no_emit_for_js_files != .unknown {
+	if source.no_emit_for_js_files != .unknown {
 		target.no_emit_for_js_files = source.no_emit_for_js_files
 	}
-	if has_nulls && explicit_nulls.items['noEmitHelpers'] {
-		target.no_emit_helpers = .unknown
-	} else if source.no_emit_helpers != .unknown {
+	if source.no_emit_helpers != .unknown {
 		target.no_emit_helpers = source.no_emit_helpers
 	}
-	if has_nulls && explicit_nulls.items['noEmitOnError'] {
-		target.no_emit_on_error = .unknown
-	} else if source.no_emit_on_error != .unknown {
+	if source.no_emit_on_error != .unknown {
 		target.no_emit_on_error = source.no_emit_on_error
 	}
-	if has_nulls && explicit_nulls.items['noErrorTruncation'] {
-		target.no_error_truncation = .unknown
-	} else if source.no_error_truncation != .unknown {
+	if source.no_error_truncation != .unknown {
 		target.no_error_truncation = source.no_error_truncation
 	}
-	if has_nulls && explicit_nulls.items['noFallthroughCasesInSwitch'] {
-		target.no_fallthrough_cases_in_switch = .unknown
-	} else if source.no_fallthrough_cases_in_switch != .unknown {
+	if source.no_fallthrough_cases_in_switch != .unknown {
 		target.no_fallthrough_cases_in_switch = source.no_fallthrough_cases_in_switch
 	}
-	if has_nulls && explicit_nulls.items['noImplicitAny'] {
-		target.no_implicit_any = .unknown
-	} else if source.no_implicit_any != .unknown {
+	if source.no_implicit_any != .unknown {
 		target.no_implicit_any = source.no_implicit_any
 	}
-	if has_nulls && explicit_nulls.items['noImplicitOverride'] {
-		target.no_implicit_override = .unknown
-	} else if source.no_implicit_override != .unknown {
+	if source.no_implicit_override != .unknown {
 		target.no_implicit_override = source.no_implicit_override
 	}
-	if has_nulls && explicit_nulls.items['noImplicitReturns'] {
-		target.no_implicit_returns = .unknown
-	} else if source.no_implicit_returns != .unknown {
+	if source.no_implicit_returns != .unknown {
 		target.no_implicit_returns = source.no_implicit_returns
 	}
-	if has_nulls && explicit_nulls.items['noImplicitThis'] {
-		target.no_implicit_this = .unknown
-	} else if source.no_implicit_this != .unknown {
+	if source.no_implicit_this != .unknown {
 		target.no_implicit_this = source.no_implicit_this
 	}
-	if has_nulls && explicit_nulls.items['noLib'] {
-		target.no_lib = .unknown
-	} else if source.no_lib != .unknown {
+	if source.no_lib != .unknown {
 		target.no_lib = source.no_lib
 	}
-	if has_nulls && explicit_nulls.items['noPropertyAccessFromIndexSignature'] {
-		target.no_property_access_from_index_signature = .unknown
-	} else if source.no_property_access_from_index_signature != .unknown {
+	if source.no_property_access_from_index_signature != .unknown {
 		target.no_property_access_from_index_signature = source.no_property_access_from_index_signature
 	}
-	if has_nulls && explicit_nulls.items['noResolve'] {
-		target.no_resolve = .unknown
-	} else if source.no_resolve != .unknown {
+	if source.no_resolve != .unknown {
 		target.no_resolve = source.no_resolve
 	}
-	if has_nulls && explicit_nulls.items['noUncheckedIndexedAccess'] {
-		target.no_unchecked_indexed_access = .unknown
-	} else if source.no_unchecked_indexed_access != .unknown {
+	if source.no_unchecked_indexed_access != .unknown {
 		target.no_unchecked_indexed_access = source.no_unchecked_indexed_access
 	}
-	if has_nulls && explicit_nulls.items['noUncheckedSideEffectImports'] {
-		target.no_unchecked_side_effect_imports = .unknown
-	} else if source.no_unchecked_side_effect_imports != .unknown {
+	if source.no_unchecked_side_effect_imports != .unknown {
 		target.no_unchecked_side_effect_imports = source.no_unchecked_side_effect_imports
 	}
-	if has_nulls && explicit_nulls.items['noUnusedLocals'] {
-		target.no_unused_locals = .unknown
-	} else if source.no_unused_locals != .unknown {
+	if source.no_unused_locals != .unknown {
 		target.no_unused_locals = source.no_unused_locals
 	}
-	if has_nulls && explicit_nulls.items['noUnusedParameters'] {
-		target.no_unused_parameters = .unknown
-	} else if source.no_unused_parameters != .unknown {
+	if source.no_unused_parameters != .unknown {
 		target.no_unused_parameters = source.no_unused_parameters
 	}
-	if has_nulls && explicit_nulls.items['outDir'] {
-		target.out_dir = ''
-	} else if source.out_dir != '' {
+	if source.out_dir != '' {
 		target.out_dir = source.out_dir
 	}
-	if has_nulls && explicit_nulls.items['outFile'] {
-		target.out_file = ''
-	} else if source.out_file != '' {
+	if source.out_file != '' {
 		target.out_file = source.out_file
 	}
-	if has_nulls && explicit_nulls.items['paths'] {
-		target.paths = none
-		target.paths_base_path = ''
-	} else if p := source.paths {
+	if p := source.paths {
 		target.paths = p.clone()
 		if source.paths_base_path != '' {
 			target.paths_base_path = source.paths_base_path
 		}
 	}
-	if has_nulls && explicit_nulls.items['plugins'] {
-		target.plugins = none
-	} else if pl := source.plugins {
+	if pl := source.plugins {
 		target.plugins = pl.clone()
 	}
-	if has_nulls && explicit_nulls.items['pprofDir'] {
-		target.pprof_dir = ''
-	} else if source.pprof_dir != '' {
+	if source.pprof_dir != '' {
 		target.pprof_dir = source.pprof_dir
 	}
-	if has_nulls && explicit_nulls.items['preserveConstEnums'] {
-		target.preserve_const_enums = .unknown
-	} else if source.preserve_const_enums != .unknown {
+	if source.preserve_const_enums != .unknown {
 		target.preserve_const_enums = source.preserve_const_enums
 	}
-	if has_nulls && explicit_nulls.items['preserveSymlinks'] {
-		target.preserve_symlinks = .unknown
-	} else if source.preserve_symlinks != .unknown {
+	if source.preserve_symlinks != .unknown {
 		target.preserve_symlinks = source.preserve_symlinks
 	}
-	if has_nulls && explicit_nulls.items['preserveWatchOutput'] {
-		target.preserve_watch_output = .unknown
-	} else if source.preserve_watch_output != .unknown {
+	if source.preserve_watch_output != .unknown {
 		target.preserve_watch_output = source.preserve_watch_output
 	}
-	if has_nulls && explicit_nulls.items['pretty'] {
-		target.pretty = .unknown
-	} else if source.pretty != .unknown {
+	if source.pretty != .unknown {
 		target.pretty = source.pretty
 	}
-	if has_nulls && explicit_nulls.items['project'] {
-		target.project = ''
-	} else if source.project != '' {
+	if source.project != '' {
 		target.project = source.project
 	}
-	if has_nulls && explicit_nulls.items['quiet'] {
-		target.quiet = .unknown
-	} else if source.quiet != .unknown {
+	if source.quiet != .unknown {
 		target.quiet = source.quiet
 	}
-	if has_nulls && explicit_nulls.items['reactNamespace'] {
-		target.react_namespace = ''
-	} else if source.react_namespace != '' {
+	if source.react_namespace != '' {
 		target.react_namespace = source.react_namespace
 	}
-	if has_nulls && explicit_nulls.items['removeComments'] {
-		target.remove_comments = .unknown
-	} else if source.remove_comments != .unknown {
+	if source.remove_comments != .unknown {
 		target.remove_comments = source.remove_comments
 	}
-	if has_nulls && explicit_nulls.items['resolveJsonModule'] {
-		target.resolve_json_module = .unknown
-	} else if source.resolve_json_module != .unknown {
+	if source.resolve_json_module != .unknown {
 		target.resolve_json_module = source.resolve_json_module
 	}
-	if has_nulls && explicit_nulls.items['resolvePackageJsonExports'] {
-		target.resolve_package_json_exports = .unknown
-	} else if source.resolve_package_json_exports != .unknown {
+	if source.resolve_package_json_exports != .unknown {
 		target.resolve_package_json_exports = source.resolve_package_json_exports
 	}
-	if has_nulls && explicit_nulls.items['resolvePackageJsonImports'] {
-		target.resolve_package_json_imports = .unknown
-	} else if source.resolve_package_json_imports != .unknown {
+	if source.resolve_package_json_imports != .unknown {
 		target.resolve_package_json_imports = source.resolve_package_json_imports
 	}
-	if has_nulls && explicit_nulls.items['rewriteRelativeImportExtensions'] {
-		target.rewrite_relative_import_extensions = .unknown
-	} else if source.rewrite_relative_import_extensions != .unknown {
+	if source.rewrite_relative_import_extensions != .unknown {
 		target.rewrite_relative_import_extensions = source.rewrite_relative_import_extensions
 	}
-	if has_nulls && explicit_nulls.items['rootDir'] {
-		target.root_dir = ''
-	} else if source.root_dir != '' {
+	if source.root_dir != '' {
 		target.root_dir = source.root_dir
 	}
-	if has_nulls && explicit_nulls.items['rootDirs'] {
-		target.root_dirs = none
-	} else if rd := source.root_dirs {
+	if rd := source.root_dirs {
 		target.root_dirs = rd.clone()
 	}
-	if has_nulls && explicit_nulls.items['singleThreaded'] {
-		target.single_threaded = .unknown
-	} else if source.single_threaded != .unknown {
+	if source.single_threaded != .unknown {
 		target.single_threaded = source.single_threaded
 	}
-	if has_nulls && explicit_nulls.items['skipDefaultLibCheck'] {
-		target.skip_default_lib_check = .unknown
-	} else if source.skip_default_lib_check != .unknown {
+	if source.skip_default_lib_check != .unknown {
 		target.skip_default_lib_check = source.skip_default_lib_check
 	}
-	if has_nulls && explicit_nulls.items['skipLibCheck'] {
-		target.skip_lib_check = .unknown
-	} else if source.skip_lib_check != .unknown {
+	if source.skip_lib_check != .unknown {
 		target.skip_lib_check = source.skip_lib_check
 	}
-	if has_nulls && explicit_nulls.items['sourceMap'] {
-		target.source_map = .unknown
-	} else if source.source_map != .unknown {
+	if source.source_map != .unknown {
 		target.source_map = source.source_map
 	}
-	if has_nulls && explicit_nulls.items['sourceRoot'] {
-		target.source_root = ''
-	} else if source.source_root != '' {
+	if source.source_root != '' {
 		target.source_root = source.source_root
 	}
-	if has_nulls && explicit_nulls.items['stableTypeOrdering'] {
-		target.stable_type_ordering = .unknown
-	} else if source.stable_type_ordering != .unknown {
+	if source.stable_type_ordering != .unknown {
 		target.stable_type_ordering = source.stable_type_ordering
 	}
-	if has_nulls && explicit_nulls.items['strict'] {
-		target.strict = .unknown
-	} else if source.strict != .unknown {
+	if source.strict != .unknown {
 		target.strict = source.strict
 	}
-	if has_nulls && explicit_nulls.items['strictBindCallApply'] {
-		target.strict_bind_call_apply = .unknown
-	} else if source.strict_bind_call_apply != .unknown {
+	if source.strict_bind_call_apply != .unknown {
 		target.strict_bind_call_apply = source.strict_bind_call_apply
 	}
-	if has_nulls && explicit_nulls.items['strictBuiltinIteratorReturn'] {
-		target.strict_builtin_iterator_return = .unknown
-	} else if source.strict_builtin_iterator_return != .unknown {
+	if source.strict_builtin_iterator_return != .unknown {
 		target.strict_builtin_iterator_return = source.strict_builtin_iterator_return
 	}
-	if has_nulls && explicit_nulls.items['strictFunctionTypes'] {
-		target.strict_function_types = .unknown
-	} else if source.strict_function_types != .unknown {
+	if source.strict_function_types != .unknown {
 		target.strict_function_types = source.strict_function_types
 	}
-	if has_nulls && explicit_nulls.items['strictNullChecks'] {
-		target.strict_null_checks = .unknown
-	} else if source.strict_null_checks != .unknown {
+	if source.strict_null_checks != .unknown {
 		target.strict_null_checks = source.strict_null_checks
 	}
-	if has_nulls && explicit_nulls.items['strictPropertyInitialization'] {
-		target.strict_property_initialization = .unknown
-	} else if source.strict_property_initialization != .unknown {
+	if source.strict_property_initialization != .unknown {
 		target.strict_property_initialization = source.strict_property_initialization
 	}
-	if has_nulls && explicit_nulls.items['stripInternal'] {
-		target.strip_internal = .unknown
-	} else if source.strip_internal != .unknown {
+	if source.strip_internal != .unknown {
 		target.strip_internal = source.strip_internal
 	}
-	if has_nulls && explicit_nulls.items['suppressOutputPathCheck'] {
-		target.suppress_output_path_check = .unknown
-	} else if source.suppress_output_path_check != .unknown {
+	if source.suppress_output_path_check != .unknown {
 		target.suppress_output_path_check = source.suppress_output_path_check
 	}
-	if has_nulls && explicit_nulls.items['target'] {
-		target.target = .none_
-	} else if source.target != .none_ {
+	if source.target != .none_ {
 		target.target = source.target
 	}
-	if has_nulls && explicit_nulls.items['traceResolution'] {
-		target.trace_resolution = .unknown
-	} else if source.trace_resolution != .unknown {
+	if source.trace_resolution != .unknown {
 		target.trace_resolution = source.trace_resolution
 	}
-	if has_nulls && explicit_nulls.items['tsBuildInfoFile'] {
-		target.ts_build_info_file = ''
-	} else if source.ts_build_info_file != '' {
+	if source.ts_build_info_file != '' {
 		target.ts_build_info_file = source.ts_build_info_file
 	}
-	if has_nulls && explicit_nulls.items['typeRoots'] {
-		target.type_roots = none
-	} else if tr := source.type_roots {
+	if tr := source.type_roots {
 		target.type_roots = tr.clone()
 	}
-	if has_nulls && explicit_nulls.items['types'] {
-		target.types = none
-	} else if ty := source.types {
+	if ty := source.types {
 		target.types = ty.clone()
 	}
-	if has_nulls && explicit_nulls.items['useDefineForClassFields'] {
-		target.use_define_for_class_fields = .unknown
-	} else if source.use_define_for_class_fields != .unknown {
+	if source.use_define_for_class_fields != .unknown {
 		target.use_define_for_class_fields = source.use_define_for_class_fields
 	}
-	if has_nulls && explicit_nulls.items['useUnknownInCatchVariables'] {
-		target.use_unknown_in_catch_variables = .unknown
-	} else if source.use_unknown_in_catch_variables != .unknown {
+	if source.use_unknown_in_catch_variables != .unknown {
 		target.use_unknown_in_catch_variables = source.use_unknown_in_catch_variables
 	}
-	if has_nulls && explicit_nulls.items['verbatimModuleSyntax'] {
-		target.verbatim_module_syntax = .unknown
-	} else if source.verbatim_module_syntax != .unknown {
+	if source.verbatim_module_syntax != .unknown {
 		target.verbatim_module_syntax = source.verbatim_module_syntax
 	}
-	if has_nulls && explicit_nulls.items['checkers'] {
-		target.checkers = none
-	} else if ch := source.checkers {
+	if ch := source.checkers {
 		target.checkers = ch
 	}
 	if source.config_file_path != '' {
 		target.config_file_path = source.config_file_path
+	}
+}
+
+@[noinline]
+fn reset_explicit_null_compiler_options(mut target CompilerOptions, raw_compiler_options JsonValue) {
+	for prop in raw_compiler_options.properties {
+		if prop.value.kind != .null_kind {
+			continue
+		}
+		match prop.key {
+			'allowJs' { target.allow_js = .unknown }
+			'allowArbitraryExtensions' { target.allow_arbitrary_extensions = .unknown }
+			'allowImportingTsExtensions' { target.allow_importing_ts_extensions = .unknown }
+			'allowNonTsExtensions' { target.allow_non_ts_extensions = .unknown }
+			'allowSyntheticDefaultImports' { target.allow_synthetic_default_imports = .unknown }
+			'allowUmdGlobalAccess' { target.allow_umd_global_access = .unknown }
+			'allowUnreachableCode' { target.allow_unreachable_code = .unknown }
+			'allowUnusedLabels' { target.allow_unused_labels = .unknown }
+			'alwaysStrict' { target.always_strict = .unknown }
+			'assumeChangesOnlyAffectDirectDependencies' {
+				target.assume_changes_only_affect_direct_dependencies = .unknown
+			}
+			'baseUrl' { target.base_url = '' }
+			'build' { target.build = .unknown }
+			'checkJs' { target.check_js = .unknown }
+			'customConditions' { target.custom_conditions = none }
+			'composite' { target.composite = .unknown }
+			'declaration' { target.declaration = .unknown }
+			'declarationDir' { target.declaration_dir = '' }
+			'declarationMap' { target.declaration_map = .unknown }
+			'deduplicatePackages' { target.deduplicate_packages = .unknown }
+			'diagnostics' { target.diagnostics = .unknown }
+			'disableDynamicImportExtensionRewriting' {
+				target.disable_dynamic_import_extension_rewriting = .unknown
+			}
+			'disableReferencedProjectLoad' { target.disable_referenced_project_load = .unknown }
+			'disableSizeLimit' { target.disable_size_limit = .unknown }
+			'disableSolutionSearching' { target.disable_solution_searching = .unknown }
+			'disableSourceOfProjectReferenceRedirect' {
+				target.disable_source_of_project_reference_redirect = .unknown
+			}
+			'downlevelIteration' { target.downlevel_iteration = .unknown }
+			'emitBOM' { target.emit_bom = .unknown }
+			'emitDeclarationOnly' { target.emit_declaration_only = .unknown }
+			'emitDecoratorMetadata' { target.emit_decorator_metadata = .unknown }
+			'erasableSyntaxOnly' { target.erasable_syntax_only = .unknown }
+			'esModuleInterop' { target.es_module_interop = .unknown }
+			'exactOptionalPropertyTypes' { target.exact_optional_property_types = .unknown }
+			'experimentalDecorators' { target.experimental_decorators = .unknown }
+			'explainFiles' { target.explain_files = .unknown }
+			'extendedDiagnostics' { target.extended_diagnostics = .unknown }
+			'fast' { target.fast = .unknown }
+			'forceConsistentCasingInFileNames' {
+				target.force_consistent_casing_in_file_names = .unknown
+			}
+			'generateCpuProfile' { target.generate_cpu_profile = '' }
+			'generateTrace' { target.generate_trace = '' }
+			'ignoreDeprecations' { target.ignore_deprecations = '' }
+			'importHelpers' { target.import_helpers = .unknown }
+			'incremental' { target.incremental = .unknown }
+			'inlineSourceMap' { target.inline_source_map = .unknown }
+			'inlineSources' { target.inline_sources = .unknown }
+			'isolatedDeclarations' { target.isolated_declarations = .unknown }
+			'isolatedModules' { target.isolated_modules = .unknown }
+			'jsx' { target.jsx = .none_ }
+			'jsxFactory' { target.jsx_factory = '' }
+			'jsxFragmentFactory' { target.jsx_fragment_factory = '' }
+			'jsxImportSource' { target.jsx_import_source = '' }
+			'lib' { target.lib = none }
+			'libReplacement' { target.lib_replacement = .unknown }
+			'listEmittedFiles' { target.list_emitted_files = .unknown }
+			'listFiles' { target.list_files = .unknown }
+			'locale' { target.locale = '' }
+			'mapRoot' { target.map_root = '' }
+			'maxNodeModuleJsDepth' { target.max_node_module_js_depth = none }
+			'module' { target.module = .none_ }
+			'moduleDetection' { target.module_detection = .none_ }
+			'moduleResolution' { target.module_resolution = .unknown }
+			'moduleSuffixes' { target.module_suffixes = none }
+			'newLine' { target.new_line = .none_ }
+			'noCheck' { target.no_check = .unknown }
+			'noDtsResolution' { target.no_dts_resolution = .unknown }
+			'noEmit' { target.no_emit = .unknown }
+			'noEmitForJsFiles' { target.no_emit_for_js_files = .unknown }
+			'noEmitHelpers' { target.no_emit_helpers = .unknown }
+			'noEmitOnError' { target.no_emit_on_error = .unknown }
+			'noErrorTruncation' { target.no_error_truncation = .unknown }
+			'noFallthroughCasesInSwitch' { target.no_fallthrough_cases_in_switch = .unknown }
+			'noImplicitAny' { target.no_implicit_any = .unknown }
+			'noImplicitOverride' { target.no_implicit_override = .unknown }
+			'noImplicitReturns' { target.no_implicit_returns = .unknown }
+			'noImplicitThis' { target.no_implicit_this = .unknown }
+			'noLib' { target.no_lib = .unknown }
+			'noPropertyAccessFromIndexSignature' {
+				target.no_property_access_from_index_signature = .unknown
+			}
+			'noResolve' { target.no_resolve = .unknown }
+			'noUncheckedIndexedAccess' { target.no_unchecked_indexed_access = .unknown }
+			'noUncheckedSideEffectImports' { target.no_unchecked_side_effect_imports = .unknown }
+			'noUnusedLocals' { target.no_unused_locals = .unknown }
+			'noUnusedParameters' { target.no_unused_parameters = .unknown }
+			'outDir' { target.out_dir = '' }
+			'outFile' { target.out_file = '' }
+			'paths' {
+				target.paths = none
+				target.paths_base_path = ''
+			}
+			'plugins' { target.plugins = none }
+			'pprofDir' { target.pprof_dir = '' }
+			'preserveConstEnums' { target.preserve_const_enums = .unknown }
+			'preserveSymlinks' { target.preserve_symlinks = .unknown }
+			'preserveWatchOutput' { target.preserve_watch_output = .unknown }
+			'pretty' { target.pretty = .unknown }
+			'project' { target.project = '' }
+			'quiet' { target.quiet = .unknown }
+			'reactNamespace' { target.react_namespace = '' }
+			'removeComments' { target.remove_comments = .unknown }
+			'resolveJsonModule' { target.resolve_json_module = .unknown }
+			'resolvePackageJsonExports' { target.resolve_package_json_exports = .unknown }
+			'resolvePackageJsonImports' { target.resolve_package_json_imports = .unknown }
+			'rewriteRelativeImportExtensions' {
+				target.rewrite_relative_import_extensions = .unknown
+			}
+			'rootDir' { target.root_dir = '' }
+			'rootDirs' { target.root_dirs = none }
+			'singleThreaded' { target.single_threaded = .unknown }
+			'skipDefaultLibCheck' { target.skip_default_lib_check = .unknown }
+			'skipLibCheck' { target.skip_lib_check = .unknown }
+			'sourceMap' { target.source_map = .unknown }
+			'sourceRoot' { target.source_root = '' }
+			'stableTypeOrdering' { target.stable_type_ordering = .unknown }
+			'strict' { target.strict = .unknown }
+			'strictBindCallApply' { target.strict_bind_call_apply = .unknown }
+			'strictBuiltinIteratorReturn' { target.strict_builtin_iterator_return = .unknown }
+			'strictFunctionTypes' { target.strict_function_types = .unknown }
+			'strictNullChecks' { target.strict_null_checks = .unknown }
+			'strictPropertyInitialization' { target.strict_property_initialization = .unknown }
+			'stripInternal' { target.strip_internal = .unknown }
+			'suppressOutputPathCheck' { target.suppress_output_path_check = .unknown }
+			'target' { target.target = .none_ }
+			'traceResolution' { target.trace_resolution = .unknown }
+			'tsBuildInfoFile' { target.ts_build_info_file = '' }
+			'typeRoots' { target.type_roots = none }
+			'types' { target.types = none }
+			'useDefineForClassFields' { target.use_define_for_class_fields = .unknown }
+			'useUnknownInCatchVariables' { target.use_unknown_in_catch_variables = .unknown }
+			'verbatimModuleSyntax' { target.verbatim_module_syntax = .unknown }
+			'checkers' { target.checkers = none }
+			else {}
+		}
+	}
+}
+
+// merge_compiler_options merges source into target, respecting explicit nulls in raw_compiler_options.
+pub fn merge_compiler_options(mut target CompilerOptions, source &CompilerOptions, raw_compiler_options JsonValue) {
+	merge_compiler_options_part1(mut target, source)
+	merge_compiler_options_part2(mut target, source)
+	if raw_compiler_options.kind == .object_kind {
+		for prop in raw_compiler_options.properties {
+			if prop.value.kind == .null_kind {
+				reset_explicit_null_compiler_options(mut target, raw_compiler_options)
+				break
+			}
+		}
 	}
 }
 
