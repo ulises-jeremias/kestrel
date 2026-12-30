@@ -10796,11 +10796,8 @@ fn (mut c Checker) begin_rel_cycle_gate() RelCycleGate {
 
 @[inline]
 fn (g RelCycleGate) is_cycle_ok(c &Checker) bool {
-	if c.rules.limit_seq != g.lim0 || c.def_cycle_seq != g.dseq0 {
-		return false
-	}
-	return c.rules.cycle_seq == g.seq0
-		|| (g.ok0 && unsafe { g.wc.non_rel_seq } == g.nrel0)
+	return c.rules.limit_seq == g.lim0 && c.def_cycle_seq == g.dseq0
+		&& c.rules.cycle_seq == g.seq0
 }
 
 @[inline]
