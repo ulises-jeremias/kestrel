@@ -1503,11 +1503,11 @@ fn (mut c Checker) compute_type_of_symbol(sym_id GlobalSymbolId) mem.TypeId {
 					&& c.rel_scratch_used == 0 {
 					pub_ty := mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types,
 						sym_id, u32(fn_ty)))
-					c.store.cond_work.end(fw_key, true)
+					c.store.cond_work.end(fw_key, false)
 					return pub_ty
 				}
 				if owns {
-					c.store.cond_work.end(fw_key, false)
+					c.store.cond_work.end(fw_key, true)
 				}
 				return fn_ty
 			}
@@ -9703,8 +9703,8 @@ fn (mut c Checker) get_conditional_type_with_root(check_t mem.TypeId, extends_t 
 		store_root = u32(root_ty)
 		store_mapper = u32(cond_mapper)
 	}
-	return c.store.alloc_conditional_type(check_t, extends_t, true_t, false_t, store_root,
-		store_mapper)
+	return c.store.get_or_alloc_conditional_type(check_t, extends_t, true_t, false_t,
+		store_root, store_mapper)
 }
 
 struct TpVisitSet {
@@ -11852,24 +11852,38 @@ fn (mut c Checker) evaluate_conditional_type(check_t mem.TypeId, extends_t mem.T
 	mut have_res := false
 	// Collect any `infer R` type parameters inside `extends_t`
 	if c.object_could_contain_type_vars(extends_t) {
-		mut ip_buf := InferParamsBuf{}
-		c.collect_infer_type_params_buf(extends_t, mut ip_buf)
-		if ip_buf.len > 0 {
-			infer_params := ip_buf.view()
-			mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(infer_params)
-			c.infer_types(mut inf_ctx, check_t, extends_t, false, 0)
-			mapper := c.compute_inferred_mapper(mut inf_ctx)
-			c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
-			ip_buf.free()
-			inst_extends := c.instantiate_type(extends_t, mapper)
-			if c.is_type_assignable_to(check_t, inst_extends) {
-				out_res = c.instantiate_type(true_t, mapper)
-			} else {
-				out_res = false_t
+		ck_d := c.store.get(check_t)
+		ext_d := c.store.get(extends_t)
+		if !c.type_contains_outer_type_parameter(extends_t) && ck_d.kind == .type_reference
+			&& ext_d.kind == .type_reference && ck_d.type0 != mem.nil_type_id
+			&& ck_d.type0 == ext_d.type0 && ck_d.scalar1 == ext_d.scalar1 && ck_d.scalar1 > 0 {
+			res_fast := c.try_fast_type_ref_infer_conditional(ck_d, ext_d, true_t, false_t,
+				nil_mapper_id)
+			if res_fast != mem.nil_type_id {
+				out_res = res_fast
+				have_res = true
 			}
-			have_res = true
-		} else {
-			ip_buf.free()
+		}
+		if !have_res {
+			mut ip_buf := InferParamsBuf{}
+			c.collect_infer_type_params_buf(extends_t, mut ip_buf)
+			if ip_buf.len > 0 {
+				infer_params := ip_buf.view()
+				mut inf_ctx, inf_pooled := c.acquire_inference_context_ptr(infer_params)
+				c.infer_types(mut inf_ctx, check_t, extends_t, false, 0)
+				mapper := c.compute_inferred_mapper(mut inf_ctx)
+				c.release_inference_context_ptr(mut inf_ctx, inf_pooled)
+				ip_buf.free()
+				inst_extends := c.instantiate_type(extends_t, mapper)
+				if c.is_type_assignable_to(check_t, inst_extends) {
+					out_res = c.instantiate_type(true_t, mapper)
+				} else {
+					out_res = false_t
+				}
+				have_res = true
+			} else {
+				ip_buf.free()
+			}
 		}
 	}
 	if !have_res {
@@ -14776,6 +14790,148 @@ fn (mut c Checker) instantiate_conditional_tuple_infer(d &TypeData, mapper Mappe
 }
 
 @[noinline]
+fn (mut c Checker) try_fast_type_ref_infer_conditional(ck_d &TypeData, ext_d &TypeData, true_t mem.TypeId, false_t mem.TypeId, outer_mapper MapperId) mem.TypeId {
+	if c.in_variance_probe || ck_d.kind != .type_reference || ext_d.kind != .type_reference {
+		return mem.nil_type_id
+	}
+	target := ck_d.type0
+	n := int(ck_d.scalar1)
+	if target == mem.nil_type_id || target != ext_d.type0 || n <= 0 || n > 15
+		|| int(ext_d.scalar1) != n {
+		return mem.nil_type_id
+	}
+	tgt_d := c.store.get(target)
+	if (tgt_d.object_flags & of_alias_target) != 0 || tgt_d.kind !in [.interface, .object] {
+		return mem.nil_type_id
+	}
+	mut has_rm := false
+	mut rm := ResolvedMembers{}
+	if got_rm := c.store.get_members(target) {
+		rm = got_rm
+		has_rm = true
+	}
+	mut tp_list_loaded := false
+	mut tp_list := empty_view[mem.TypeId]()
+	// Pass 1: exact literal mismatch on a non-infer arg backed by a direct required bare-TP property.
+	if has_rm && rm.props_len > 0 {
+		for i in 0 .. n {
+			ca := c.store.type_list_at(ck_d.scalar0 + u32(i))
+			ea := c.store.type_list_at(ext_d.scalar0 + u32(i))
+			cf := c.store.flags(ca)
+			ef := c.store.flags(ea)
+			if c.tag_memo_tag_ok(ca, cf) && c.tag_memo_tag_ok(ea, ef) {
+				ca_r := c.store.get_regular_type_of_literal_type(ca)
+				ea_r := c.store.get_regular_type_of_literal_type(ea)
+				if c.tag_memo_tags_distinct(ca_r, ea_r) {
+					if !tp_list_loaded {
+						tp_list = c.get_type_parameters_of_type(target)
+						tp_list_loaded = true
+					}
+					if tp_list.len == n {
+						tpi := tp_list[i]
+						for pi in 0 .. rm.props_len {
+							prop := c.store.prop_at(rm.props_start + pi)
+							if !prop.is_optional() && prop.prop_type == tpi {
+								return if outer_mapper != nil_mapper_id {
+									c.instantiate_type(false_t, outer_mapper)
+								} else {
+									false_t
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Pass 2: every arg is either a distinct unconstrained bare infer TP or an exact-matching invariant type.
+	mut sources := [15]mem.TypeId{}
+	mut targets := [15]mem.TypeId{}
+	mut inf_pos := [15]u8{}
+	mut m := 0
+	for i in 0 .. n {
+		ca := c.store.type_list_at(ck_d.scalar0 + u32(i))
+		ea := c.store.type_list_at(ext_d.scalar0 + u32(i))
+		if ca == mem.nil_type_id || ca == c.store.error_type || ca == c.store.resolving_type
+			|| ea == mem.nil_type_id || ea == c.store.error_type || ea == c.store.resolving_type {
+			return mem.nil_type_id
+		}
+		ed := c.store.get(ea)
+		if ed.kind == .type_parameter && (ed.extra_u8 & 1) != 0 && (ed.extra_u8 & 2) == 0 {
+			if c.get_constraint_of_type_parameter(ea) != mem.nil_type_id {
+				return mem.nil_type_id
+			}
+			for si in 0 .. m {
+				if sources[si] == ea {
+					return mem.nil_type_id
+				}
+			}
+			sources[m] = ea
+			targets[m] = ca
+			inf_pos[m] = u8(i)
+			m++
+			continue
+		}
+		if ea != ca || c.object_could_contain_type_vars(ea) {
+			return mem.nil_type_id
+		}
+	}
+	if m == 0 {
+		return mem.nil_type_id
+	}
+	// Verify each inferred position actually participates in `target` (reject phantom/unmeasurable TPs).
+	mut need_var := false
+	mut pos_ok := [15]bool{}
+	if has_rm && rm.props_len > 0 {
+		if !tp_list_loaded {
+			tp_list = c.get_type_parameters_of_type(target)
+			tp_list_loaded = true
+		}
+		if tp_list.len == n {
+			for si in 0 .. m {
+				tpi := tp_list[int(inf_pos[si])]
+				for pi in 0 .. rm.props_len {
+					if c.store.prop_at(rm.props_start + pi).prop_type == tpi {
+						pos_ok[si] = true
+						break
+					}
+				}
+				if !pos_ok[si] {
+					need_var = true
+				}
+			}
+		} else {
+			need_var = true
+		}
+	} else {
+		need_var = true
+	}
+	if need_var {
+		packed := c.type_variances.get(u64(target)) or { return mem.nil_type_id }
+		if packed == 0 || (packed & u64(0x4000000000000000)) != 0 {
+			return mem.nil_type_id
+		}
+		for si in 0 .. m {
+			if pos_ok[si] {
+				continue
+			}
+			vv := (packed >> u32(int(inf_pos[si]) * 4)) & u64(0xf)
+			if vv != 1 && vv != 2 && vv != 3 {
+				return mem.nil_type_id
+			}
+		}
+	}
+	inf_mapper := c.store.create_type_mapper(ptr_view(unsafe { &sources[0] }, m),
+		ptr_view(unsafe { &targets[0] }, m))
+	comb := if outer_mapper != nil_mapper_id {
+		c.store.combine_type_mappers(inf_mapper, outer_mapper)
+	} else {
+		inf_mapper
+	}
+	return c.instantiate_type(true_t, comb)
+}
+
+@[noinline]
 fn (mut c Checker) instantiate_conditional_infer_type_ref(d &TypeData, mapper MapperId, ck mem.TypeId, ext mem.TypeId) mem.TypeId {
 	ck_t := c.store.get(ck).type0
 	ext_t := c.store.get(ext).type0
@@ -15311,7 +15467,7 @@ fn (mut c Checker) instantiate_conditional_shadow_hot(ty mem.TypeId, d &TypeData
 		}
 	}
 	if owns_work {
-		c.store.cond_work.end(fact, !ok_to_cache)
+		c.store.cond_work.end(fact, true)
 	}
 	return res
 }
@@ -15445,7 +15601,7 @@ fn (mut c Checker) instantiate_conditional_lazy_mapper(ty mem.TypeId, d &TypeDat
 		}
 	}
 	if owns_work {
-		c.store.cond_work.end(fact, !ok_to_cache)
+		c.store.cond_work.end(fact, true)
 	}
 	return res
 }
@@ -15513,10 +15669,6 @@ fn (mut c Checker) instantiate_conditional_type_worker(ty mem.TypeId, d &TypeDat
 				return c.instantiate_conditional_shadow_hot(ty, d, mapper)
 			}
 			return c.instantiate_conditional_type_worker_untracked(ty, d, mapper)
-		}
-		if c.instantiation_depth <= 8 && c.can_use_shadow_cache(mapper) && c.store.shared
-			&& !c.store.disable_cond_work && !isnil(c.store.cond_work) {
-			return c.instantiate_conditional_shadow_hot(ty, d, mapper)
 		}
 		if c.instantiation_depth <= 16 && c.can_use_shadow_cache(mapper) {
 			gate := c.begin_rel_cycle_gate()
@@ -15601,6 +15753,16 @@ fn (mut c Checker) instantiate_conditional_type_worker_body(ty mem.TypeId, d &Ty
 	ck_has_tp := c.type_contains_type_parameter(ck)
 	ck_is_any := (c.store.flags(ck) & tf_any) != 0
 	ext_has_outer := c.type_contains_outer_type_parameter(ext)
+	if !ext_has_outer && ck_d.kind == .type_reference && ext_d.kind == .type_reference
+		&& ck_d.type0 != mem.nil_type_id && ck_d.type0 == ext_d.type0
+		&& ck_d.scalar1 == ext_d.scalar1 && ck_d.scalar1 > 0
+		&& c.object_could_contain_type_vars(ext) {
+		res_fast := c.try_fast_type_ref_infer_conditional(ck_d, ext_d, ex.type2, ex.type3,
+			mapper)
+		if res_fast != mem.nil_type_id {
+			return res_fast
+		}
+	}
 	if !ext_has_outer && (ck_has_tp || ck_is_any) && ck_d.kind == .type_reference
 		&& ext_d.kind == .type_reference && c.object_could_contain_type_vars(ext) {
 		res_tr := c.instantiate_conditional_infer_type_ref(d, mapper, ck, ext)
@@ -15755,7 +15917,7 @@ fn (mut c Checker) instantiate_mapped_shadow_hot(ty mem.TypeId, d &TypeData, map
 		}
 	}
 	if owns_work {
-		c.store.cond_work.end(fact, !ok_to_cache)
+		c.store.cond_work.end(fact, true)
 	}
 	return res
 }

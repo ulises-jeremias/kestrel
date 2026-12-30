@@ -4042,7 +4042,7 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 	rel0_cap := if size_hint > 0 && size_hint <= 180_000 {
 		32768
 	} else if size_hint > 0 && size_hint <= 600_000 {
-		65536
+		131072
 	} else {
 		262144
 	}
@@ -4734,7 +4734,7 @@ fn emit_mem_trace_slab_and_caches(store &TypeStore, rels [5]RelationCache, share
 		rel_bytes += rels[ri].shared_map.alloc_bytes()
 	}
 	eprintln('  fast_pair_caches_MB=${f64(fast_caches_bytes) / 1048576.0:.2f} (inst=${store.shared_inst_cache.count()} sig_inst=${store.shared_sig_inst_cache.count()} rsym=${store.shared_resolved_sym_cache.count()} dts=${store.shared_dts_node_types_count()}) rel_caches_MB=${f64(rel_bytes) / 1048576.0:.2f}')
-	eprintln('  shared_sets: type_ref=${store.shared_type_ref_set.count()} members=${store.shared_members_set.count()} union=${store.shared_union_set.count()} isect=${store.shared_intersection_set.count()} tuple=${store.shared_tuple_set.count()} alias=${store.shared_alias_inst_set.count()} mapped=${store.shared_mapped_set.count()}')
+	eprintln('  shared_sets: type_ref=${store.shared_type_ref_set.count()} members=${store.shared_members_set.count()} union=${store.shared_union_set.count()} isect=${store.shared_intersection_set.count()} tuple=${store.shared_tuple_set.count()} alias=${store.shared_alias_inst_set.count()} mapped=${store.shared_mapped_set.count()} cond=${store.shared_cond_set.count()}')
 	fn_cnt := if !isnil(store.shared_fn_type_by_sig) {
 		store.shared_fn_type_by_sig.count()
 	} else {
