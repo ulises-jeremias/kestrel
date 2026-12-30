@@ -1906,6 +1906,12 @@ pub fn (mut c Checker) check_source_file_stolen_part(part StolenPart, tracker &F
 		return
 	}
 	prev_file := c.file_idx
+	prev_sf := c.sf
+	prev_bf := c.bf
+	prev_resets := c.inst_budget_resets
+	prev_inst_cnt := c.current_inst_count
+	prev_top_inst := c.top_inst_start
+	prev_ts2589 := c.ts2589_nil_count
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
@@ -1988,7 +1994,14 @@ pub fn (mut c Checker) check_source_file_stolen_part(part StolenPart, tracker &F
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
 	c.checking_file_idx = prev_checking
+	c.ts2589_nil_count = prev_ts2589
+	c.top_inst_start = prev_top_inst
+	c.current_inst_count = prev_inst_cnt
+	c.inst_budget_resets = prev_resets
+	c.sf = prev_sf
+	c.bf = prev_bf
 	c.file_idx = prev_file
+	c.sync_cur_nr_fast()
 }
 
 @[direct_array_access]
@@ -1999,6 +2012,12 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 		return
 	}
 	prev_file := c.file_idx
+	prev_sf := c.sf
+	prev_bf := c.bf
+	prev_resets := c.inst_budget_resets
+	prev_inst_cnt := c.current_inst_count
+	prev_top_inst := c.top_inst_start
+	prev_ts2589 := c.ts2589_nil_count
 	c.sf = c.env.files[file_idx]
 	c.inst_budget_resets = 0
 	c.current_inst_count = 0
@@ -2065,7 +2084,14 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
 	c.checking_file_idx = prev_checking
+	c.ts2589_nil_count = prev_ts2589
+	c.top_inst_start = prev_top_inst
+	c.current_inst_count = prev_inst_cnt
+	c.inst_budget_resets = prev_resets
+	c.sf = prev_sf
+	c.bf = prev_bf
 	c.file_idx = prev_file
+	c.sync_cur_nr_fast()
 }
 
 @[direct_array_access]
@@ -2390,14 +2416,17 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 	}
 	mut declared_ty := mem.nil_type_id
 	if v.type_node != mem.nil_node_id {
+		decl_lim0 := c.rules.limit_seq
 		c.check_type_node_grammar_and_params(v.type_node)
 		declared_ty = c.get_type_from_type_node(v.type_node)
 		if !binder.is_binding_pattern(c.sf, v.name) {
-			c.set_resolved_type_for_decl(v.name, declared_ty)
+			c.set_resolved_type_for_decl_guarded(v.name, declared_ty,
+				c.rules.limit_seq == decl_lim0)
 		}
 	}
 
 	if v.initializer != mem.nil_node_id {
+		init_lim0 := c.rules.limit_seq
 		init_unw := binder.skip_parentheses(c.sf, v.initializer)
 		if c.sf.kind(init_unw) in [.as_expression, .satisfies_expression, .type_assertion_expression] {
 			c.check_type_node_grammar_and_params(c.sf.tree.type_of(init_unw))
@@ -2444,7 +2473,7 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 					eff = c.create_array_type(c.store.any_type, false)
 				}
 			}
-			c.set_resolved_type_for_decl(v.name, eff)
+			c.set_resolved_type_for_decl_guarded(v.name, eff, c.rules.limit_seq == init_lim0)
 		}
 		if is_using {
 			// Check Symbol.dispose / Symbol.asyncDispose compatibility if lib defines Disposable
@@ -5506,9 +5535,16 @@ fn (c &Checker) is_isolated_decl_trivial_expr(expr mem.NodeId) bool {
 }
 
 fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeId) {
+	c.set_resolved_type_for_decl_guarded(name_node, ty, true)
+}
+
+fn (mut c Checker) set_resolved_type_for_decl_guarded(name_node mem.NodeId, ty mem.TypeId, allow_shared bool) {
 	if name_node == mem.nil_node_id || ty == mem.nil_type_id {
 		return
 	}
+	cyc0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
+	lim0 := c.rules.limit_seq
 	sym_id := c.get_resolved_symbol(name_node)
 	if sym_id != nil_global_symbol_id {
 		mut eff_ty := ty
@@ -5548,8 +5584,13 @@ fn (mut c Checker) set_resolved_type_for_decl(name_node mem.NodeId, ty mem.TypeI
 		mut links := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
 		links.resolved_type = eff_ty
 		c.symbol_links.set(u64(sym_id), links)
-		if !isnil(c.shared_sym_types) && !c.is_part_worker && int(sym_id) < c.shared_sym_types.len
+		if allow_shared && !isnil(c.shared_sym_types) && !c.is_part_worker
+			&& !c.suppress_errors && !c.in_variance_probe
+			&& int(sym_id) < c.shared_sym_types.len
 			&& eff_ty != c.store.error_type && eff_ty != c.store.any_type
+			&& eff_ty != c.store.resolving_type
+			&& c.rules.cycle_seq == cyc0 && c.def_cycle_seq == dseq0
+			&& c.rules.limit_seq == lim0
 			&& c.resolving_symbols.count() == 0 && c.resolving_declared_symbols.count() == 0
 			&& c.resolving_members.count() == 0 && sym.decl_len <= 1 {
 			c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types, sym_id, u64(eff_ty))
