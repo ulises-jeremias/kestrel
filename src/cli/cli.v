@@ -844,7 +844,7 @@ fn has_fatal_config_error(errs []diag.Diagnostic) bool {
 		if d.category != .error {
 			continue
 		}
-		if d.code == 5083 || d.code == 5092 || d.code == 18002 || d.code == 18003 {
+		if d.code == 5083 || d.code == 5092 || d.code == 6053 || d.code == 18002 || d.code == 18003 {
 			return true
 		}
 	}
