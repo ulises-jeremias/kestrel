@@ -20,6 +20,15 @@ $if (linux || macos) && !freestanding && !syscalls {
 	fn C.pthread_setspecific(key C.pthread_key_t, val voidptr) i32
 }
 
+$if linux && !freestanding && !syscalls {
+	#include <fcntl.h>
+	#include <unistd.h>
+
+	fn C.open(&char, i32, ...int) i32
+	fn C.read(int, voidptr, u32) int
+	fn C.close(int) int
+}
+
 // ============================================================================
 // FlatSlab[T]: Contiguous mmap virtual-reserved arena with on-demand mprotect.
 // Base address is fixed for lifetime: get(id) is a single base[id] load with
@@ -29,8 +38,190 @@ $if (linux || macos) && !freestanding && !syscalls {
 const flat_slab_page_bytes = u64(4096)
 const flat_slab_populate_step = u64(262144)
 const madv_populate_write = 23
+const thp_min_free_bytes = u64(64 * 1024 * 1024)
 const max_slab_tls_lanes = u32(32)
 const slab_tls_batch = u32(16)
+
+// thp_parse_selected_mode extracts the active bracketed token from sysfs THP files
+// (e.g., "madvise" from "always [madvise] never").
+pub fn thp_parse_selected_mode(text string) string {
+	mut start := -1
+	for i := 0; i < text.len; i++ {
+		ch := text[i]
+		if ch == `[` {
+			start = i + 1
+		} else if ch == `]` && start >= 0 {
+			return text[start..i]
+		}
+	}
+	return ''
+}
+
+// thp_parse_buddyinfo_free_huge_bytes sums free bytes in blocks of 2 MiB (order >= 9)
+// across all zones in Linux /proc/buddyinfo without allocating.
+pub fn thp_parse_buddyinfo_free_huge_bytes(text string) ?u64 {
+	mut total := u64(0)
+	mut saw_any := false
+	mut pos := 0
+	for pos < text.len {
+		mut line_end := pos
+		for line_end < text.len && text[line_end] != `\n` {
+			line_end++
+		}
+		mut i := pos
+		mut tok_idx := 0
+		for i < line_end {
+			for i < line_end && (text[i] == ` ` || text[i] == `\t` || text[i] == `\r`) {
+				i++
+			}
+			if i >= line_end {
+				break
+			}
+			tok_start := i
+			for i < line_end && text[i] != ` ` && text[i] != `\t` && text[i] != `\r` {
+				i++
+			}
+			if tok_idx >= 13 {
+				mut count := u64(0)
+				for j := tok_start; j < i; j++ {
+					ch := text[j]
+					if ch < `0` || ch > `9` {
+						return none
+					}
+					count = count * 10 + u64(ch - `0`)
+				}
+				order := tok_idx - 4
+				if order >= 52 {
+					return none
+				}
+				total += count << (order + 12)
+				saw_any = true
+			}
+			tok_idx++
+		}
+		pos = line_end + 1
+	}
+	if !saw_any {
+		return none
+	}
+	return total
+}
+
+fn thp_parse_page_reporting_blocks_huge(text string) bool {
+	mut i := 0
+	mut end := text.len
+	for i < end && (text[i] == ` ` || text[i] == `\t` || text[i] == `\n` || text[i] == `\r`) {
+		i++
+	}
+	for end > i
+		&& (text[end - 1] == ` ` || text[end - 1] == `\t` || text[end - 1] == `\n`
+		|| text[end - 1] == `\r`) {
+		end--
+	}
+	if i >= end {
+		return false
+	}
+	if text[i] == `-` {
+		return false
+	}
+	mut order := u32(0)
+	for j := i; j < end; j++ {
+		ch := text[j]
+		if ch < `0` || ch > `9` {
+			return false
+		}
+		order = order * 10 + u32(ch - `0`)
+	}
+	return order <= 9
+}
+
+// thp_policy_allows_hugepage decides whether advising MADV_HUGEPAGE for `req_bytes`
+// is safe without risking direct-compaction stalls or VM balloon thrashing.
+pub fn thp_policy_allows_hugepage(enabled_text string, defrag_text string, page_reporting_text string, free_bytes u64, req_bytes u64) bool {
+	en := thp_parse_selected_mode(enabled_text)
+	if en != 'madvise' && en != 'always' {
+		return false
+	}
+	if page_reporting_text.len > 0 && thp_parse_page_reporting_blocks_huge(page_reporting_text) {
+		return false
+	}
+	df := thp_parse_selected_mode(defrag_text)
+	if df == 'always' || df == 'madvise' || df == 'defer+madvise' {
+		return free_bytes >= thp_min_free_bytes && (free_bytes - thp_min_free_bytes) >= req_bytes
+	}
+	return true
+}
+
+fn thp_read_small_file(path string, buf &u8, cap int) int {
+	$if linux && !freestanding && !syscalls {
+		fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_CLOEXEC) }
+		if fd < 0 {
+			return -1
+		}
+		mut len := 0
+		for len < cap {
+			n := unsafe { C.read(fd, voidptr(buf + len), u32(cap - len)) }
+			if n > 0 {
+				len += n
+			} else if n == 0 {
+				break
+			} else {
+				unsafe {
+					_ = C.close(fd)
+				}
+				return -1
+			}
+		}
+		unsafe {
+			_ = C.close(fd)
+		}
+		if len >= cap {
+			return -1
+		}
+		return len
+	} $else {
+		return -1
+	}
+}
+
+// thp_guard_allows_hugepage reads Linux sysfs THP settings and /proc/buddyinfo
+// into stack buffers (zero heap allocation) before allowing MADV_HUGEPAGE.
+pub fn thp_guard_allows_hugepage(req_bytes u64) bool {
+	$if linux && !freestanding && !syscalls {
+		mut en_buf := [128]u8{}
+		en_len := thp_read_small_file('/sys/kernel/mm/transparent_hugepage/enabled', &en_buf[0],
+			en_buf.len)
+		if en_len <= 0 {
+			return false
+		}
+		mut df_buf := [128]u8{}
+		df_len := thp_read_small_file('/sys/kernel/mm/transparent_hugepage/defrag', &df_buf[0],
+			df_buf.len)
+		if df_len <= 0 {
+			return false
+		}
+		en_str := unsafe { tos(&en_buf[0], en_len) }
+		df_str := unsafe { tos(&df_buf[0], df_len) }
+		mut pr_buf := [128]u8{}
+		pr_len := thp_read_small_file('/sys/module/page_reporting/parameters/page_reporting_order',
+			&pr_buf[0], pr_buf.len)
+		pr_str := if pr_len > 0 { unsafe { tos(&pr_buf[0], pr_len) } } else { '' }
+		df := thp_parse_selected_mode(df_str)
+		mut free_bytes := u64(0)
+		if df == 'always' || df == 'madvise' || df == 'defer+madvise' {
+			mut bi_buf := [16384]u8{}
+			bi_len := thp_read_small_file('/proc/buddyinfo', &bi_buf[0], bi_buf.len)
+			if bi_len <= 0 {
+				return false
+			}
+			bi_str := unsafe { tos(&bi_buf[0], bi_len) }
+			free_bytes = thp_parse_buddyinfo_free_huge_bytes(bi_str) or { return false }
+		}
+		return thp_policy_allows_hugepage(en_str, df_str, pr_str, free_bytes, req_bytes)
+	} $else {
+		return false
+	}
+}
 
 struct SlabLane {
 mut:
@@ -249,8 +440,13 @@ fn new_flat_slab_arena_thp_init[T](shared bool, arena_ptr voidptr, reserve_bytes
 				panic('FlatSlab arena initial mprotect failed')
 			}
 		}
-		if use_thp && thp_chunk > 0 {
-			_ = mem.madvise_hugepage_aligned2m(arena_ptr, init_bytes)
+		mut eff_use_thp := use_thp && thp_chunk > 0
+		if eff_use_thp {
+			if thp_guard_allows_hugepage(init_bytes) {
+				_ = mem.madvise_hugepage_aligned2m(arena_ptr, init_bytes)
+			} else {
+				eff_use_thp = false
+			}
 		}
 		init_items := init_bytes / elem_sz
 		reserve_items := reserve_bytes / elem_sz
@@ -265,7 +461,7 @@ fn new_flat_slab_arena_thp_init[T](shared bool, arena_ptr voidptr, reserve_bytes
 			thp_chunk_bytes: thp_chunk
 			owns_mmap:       false
 			no_mprotect:     no_mprotect
-			use_thp:         use_thp
+			use_thp:         eff_use_thp
 			use_populate:    use_populate
 			len:             1
 		}
@@ -398,8 +594,20 @@ fn (mut s FlatSlab[T]) ensure_committed_locked(need_items u64) {
 				old_2m := old_bytes & ~(mem.thp_page_bytes - 1)
 				new_2m := new_bytes & ~(mem.thp_page_bytes - 1)
 				if new_2m > old_2m {
-					_ = mem.madvise_hugepage_aligned2m(unsafe { voidptr(&u8(s.base) + old_2m) },
-						new_2m - old_2m)
+					chunk := new_2m - old_2m
+					chunk_ptr := unsafe { voidptr(&u8(s.base) + old_2m) }
+					if thp_guard_allows_hugepage(chunk) {
+						_ = mem.madvise_hugepage_aligned2m(chunk_ptr, chunk)
+					} else {
+						$if linux {
+							if !s.no_mprotect {
+								unsafe {
+									_ = C.madvise(chunk_ptr, uint(chunk), C.MADV_NOHUGEPAGE)
+								}
+							}
+						}
+						s.use_thp = false
+					}
 				}
 			}
 		}
@@ -1160,8 +1368,16 @@ fn fast_mix64(x u64) u64 {
 	return h
 }
 
-// Fixed-capacity lock-free write-once 4-probe interleaved atomic pair cache with optional 1-bucket spill.
+// Fixed-capacity lock-free write-once 5-way cache-line-aligned atomic pair cache
+// (5 x u64 keys + 5 x u32 packed values + 4B pad = 64B bucket) with optional 1-bucket spill.
 // Never grows, never locks, never tears reads, and is freed in O(1).
+// Values < 0xFFFF_FFFD are stored as (val + 1); 0 marks empty/unpublished,
+// 0xFFFF_FFFE is reserved as publishing sentinel, and >= 0xFFFF_FFFD falls back to SharedPairMap.
+const fspc_ways = 5
+const fspc_val_empty = u32(0)
+const fspc_val_publishing = u32(0xFFFF_FFFE)
+const fspc_val_overflow = u32(0xFFFF_FFFD)
+
 @[nocopy]
 pub struct FastSharedPairCache {
 mut:
@@ -1279,7 +1495,7 @@ pub fn new_fast_shared_pair_cache_nospill(pow2_slots int) &FastSharedPairCache {
 fn (mut c FastSharedPairCache) ensure_overflow() &mem.SharedPairMap {
 	for {
 		st := mem.atomic_load_acq_u64(&c.overflow_state)
-		if st == 2 {
+		if st >= 2 {
 			return unsafe { &mem.SharedPairMap(c.overflow) }
 		}
 		if st == 0 && mem.atomic_cas_acq_rel_u64(&c.overflow_state, 0, 1) {
@@ -1290,6 +1506,29 @@ fn (mut c FastSharedPairCache) ensure_overflow() &mem.SharedPairMap {
 		}
 	}
 	return unsafe { &mem.SharedPairMap(c.overflow) }
+}
+
+@[noinline]
+fn (mut c FastSharedPairCache) insert_val_overflow(key u64, val u32) u32 {
+	mut ov := c.ensure_overflow()
+	for {
+		st := mem.atomic_load_acq_u64(&c.overflow_state)
+		if st == 3 {
+			break
+		}
+		if mem.atomic_cas_acq_rel_u64(&c.overflow_state, 2, 3) {
+			break
+		}
+	}
+	return ov.insert_or_get(key, val)
+}
+
+@[noinline]
+fn (c &FastSharedPairCache) get_overflow_only(key u64) ?u32 {
+	if mem.atomic_load_acq_u64(&c.overflow_state) == 3 {
+		return unsafe { &mem.SharedPairMap(c.overflow) }.get(key)
+	}
+	return none
 }
 
 @[inline]
@@ -1332,22 +1571,39 @@ pub fn (c &FastSharedPairCache) prefetch_write_hashed(fh u64) {
 	}
 }
 
+@[inline]
+fn fspc_val_word_and_shift(s_ptr &u64, p int) (&u64, int) {
+	return unsafe { s_ptr + 5 + (p >> 1) }, (p & 1) << 5
+}
+
 @[noinline]
-fn wait_fast_pair_slot_slow(v_ptr &u64) u32 {
-	mut v := mem.atomic_load_acq_u64(v_ptr)
-	for (v & (u64(1) << 32)) == 0 {
-		v = mem.atomic_load_acq_u64(v_ptr)
+fn wait_fast_pair_slot_slow_way(w_ptr &u64, shift int) u32 {
+	mut v := u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
+	for v == fspc_val_empty || v == fspc_val_publishing {
+		v = u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
 	}
-	return u32(v)
+	return v - 1
 }
 
 @[inline]
-fn read_fast_pair_slot(v_ptr &u64) u32 {
-	v := mem.atomic_load_acq_u64(v_ptr)
-	if _likely_((v & (u64(1) << 32)) != 0) {
-		return u32(v)
+fn read_fast_pair_slot_way(s_ptr &u64, p int) u32 {
+	w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
+	v := u32(mem.atomic_load_acq_u64(w_ptr) >> shift)
+	if _likely_(v != fspc_val_empty && v != fspc_val_publishing) {
+		return v - 1
 	}
-	return wait_fast_pair_slot_slow(v_ptr)
+	return wait_fast_pair_slot_slow_way(w_ptr, shift)
+}
+
+@[inline]
+fn write_fast_pair_slot_way(s_ptr &u64, p int, val u32) {
+	w_ptr, shift := fspc_val_word_and_shift(s_ptr, p)
+	mask := u64(0xFFFF_FFFF) << shift
+	bits := u64(val + 1) << shift
+	mut cur := mem.atomic_load_rlx_u64(w_ptr)
+	for !mem.atomic_cas_acq_rel_u64(w_ptr, cur, (cur & ~mask) | bits) {
+		cur = mem.atomic_load_rlx_u64(w_ptr)
+	}
 }
 
 @[noinline]
@@ -1356,17 +1612,21 @@ fn (c &FastSharedPairCache) get_spill(h u64, b_idx u64, key u64) ?u32 {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
 		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		s_ptr := unsafe { &c.slots[b2 * 8] }
-		for p in 0 .. 4 {
+		for p in 0 .. fspc_ways {
 			k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
 			if k == key {
-				return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
+				return read_fast_pair_slot_way(s_ptr, p)
 			}
 			if k == 0 {
+				if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+					return c.get_overflow_only(key)
+				}
 				return none
 			}
 		}
 	}
-	if _unlikely_(c.overflow_opt && mem.atomic_load_acq_u64(&c.overflow_state) == 2) {
+	st := mem.atomic_load_acq_u64(&c.overflow_state)
+	if _unlikely_(st >= 2 && (c.overflow_opt || st == 3)) {
 		return unsafe { &mem.SharedPairMap(c.overflow) }.get(key)
 	}
 	return none
@@ -1380,16 +1640,22 @@ pub fn (c &FastSharedPairCache) get(key u64) ?u32 {
 	h := fast_pair_hash(key)
 	b_idx := h & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
-	for p in 0 .. 4 {
+	for p in 0 .. fspc_ways {
 		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
 		if k == key {
-			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
+			return read_fast_pair_slot_way(s_ptr, p)
 		}
 		if k == 0 {
+			if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+				return c.get_overflow_only(key)
+			}
 			return none
 		}
 	}
 	if _unlikely_(!c.spill_enabled) {
+		if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+			return c.get_overflow_only(key)
+		}
 		return none
 	}
 	return c.get_spill(h, b_idx, key)
@@ -1402,16 +1668,22 @@ pub fn (c &FastSharedPairCache) get_with_hash(key u64, h u64) ?u32 {
 	}
 	b_idx := h & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
-	for p in 0 .. 4 {
+	for p in 0 .. fspc_ways {
 		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
 		if k == key {
-			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
+			return read_fast_pair_slot_way(s_ptr, p)
 		}
 		if k == 0 {
+			if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+				return c.get_overflow_only(key)
+			}
 			return none
 		}
 	}
 	if _unlikely_(!c.spill_enabled) {
+		if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+			return c.get_overflow_only(key)
+		}
 		return none
 	}
 	return c.get_spill(h, b_idx, key)
@@ -1423,21 +1695,20 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(h u64, b_idx u64, key u64, va
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
 		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		s_ptr := unsafe { &c.slots[b2 * 8] }
-		for p in 0 .. 4 {
+		for p in 0 .. fspc_ways {
 			k_ptr := unsafe { s_ptr + p }
-			v_ptr := unsafe { s_ptr + 4 + p }
 			k := mem.atomic_load_rlx_u64(k_ptr)
 			if k == 0 {
 				if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-					mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
+					write_fast_pair_slot_way(s_ptr, p, val)
 					return val
 				}
 				k2 := mem.atomic_load_rlx_u64(k_ptr)
 				if k2 == key {
-					return read_fast_pair_slot(v_ptr)
+					return read_fast_pair_slot_way(s_ptr, p)
 				}
 			} else if k == key {
-				return read_fast_pair_slot(v_ptr)
+				return read_fast_pair_slot_way(s_ptr, p)
 			}
 		}
 	}
@@ -1446,6 +1717,35 @@ fn (mut c FastSharedPairCache) insert_or_get_spill(h u64, b_idx u64, key u64, va
 		return ov.insert_or_get(key, val)
 	}
 	return val
+}
+
+@[noinline]
+fn (mut c FastSharedPairCache) insert_or_get_slow(h u64, b_idx u64, s_ptr &u64, start_p int, key u64, val u32) u32 {
+	if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+		if existing := c.get_overflow_only(key) {
+			return existing
+		}
+	}
+	for p in start_p .. fspc_ways {
+		k_ptr := unsafe { s_ptr + p }
+		k := mem.atomic_load_rlx_u64(k_ptr)
+		if k == 0 {
+			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
+				write_fast_pair_slot_way(s_ptr, p, val)
+				return val
+			}
+			k2 := mem.atomic_load_rlx_u64(k_ptr)
+			if k2 == key {
+				return read_fast_pair_slot_way(s_ptr, p)
+			}
+		} else if k == key {
+			return read_fast_pair_slot_way(s_ptr, p)
+		}
+	}
+	if _unlikely_(!c.spill_enabled) {
+		return val
+	}
+	return c.insert_or_get_spill(h, b_idx, key, val)
 }
 
 @[inline]
@@ -1462,50 +1762,49 @@ pub fn (c &FastSharedPairCache) get_and_hash(key u64, mut out_hash &u64) ?u32 {
 	}
 	b_idx := h & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
-	for p in 0 .. 4 {
+	for p in 0 .. fspc_ways {
 		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
 		if k == key {
-			return read_fast_pair_slot(unsafe { s_ptr + 4 + p })
+			return read_fast_pair_slot_way(s_ptr, p)
 		}
 		if k == 0 {
+			if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+				return c.get_overflow_only(key)
+			}
 			return none
 		}
 	}
 	if _unlikely_(!c.spill_enabled) {
+		if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+			return c.get_overflow_only(key)
+		}
 		return none
 	}
 	return c.get_spill(h, b_idx, key)
 }
 
-@[noinline]
+@[inline]
 pub fn (mut c FastSharedPairCache) insert_or_get(key u64, val u32) u32 {
 	if _unlikely_(isnil(c.slots) || key == 0) {
 		return val
 	}
+	if _unlikely_(val >= fspc_val_overflow) {
+		return c.insert_val_overflow(key, val)
+	}
 	h := fast_pair_hash(key)
 	b_idx := h & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
-	for p in 0 .. 4 {
-		k_ptr := unsafe { s_ptr + p }
-		v_ptr := unsafe { s_ptr + 4 + p }
-		k := mem.atomic_load_rlx_u64(k_ptr)
+	// Inline read-only hit probe before falling into the slow CAS publish path.
+	for p in 0 .. fspc_ways {
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
+		if k == key {
+			return read_fast_pair_slot_way(s_ptr, p)
+		}
 		if k == 0 {
-			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
-				return val
-			}
-			k2 := mem.atomic_load_rlx_u64(k_ptr)
-			if k2 == key {
-				return read_fast_pair_slot(v_ptr)
-			}
-		} else if k == key {
-			return read_fast_pair_slot(v_ptr)
+			return c.insert_or_get_slow(h, b_idx, s_ptr, p, key, val)
 		}
 	}
-	if _unlikely_(!c.spill_enabled) {
-		return val
-	}
-	return c.insert_or_get_spill(h, b_idx, key, val)
+	return c.insert_or_get_slow(h, b_idx, s_ptr, fspc_ways, key, val)
 }
 
 @[inline]
@@ -1513,29 +1812,22 @@ pub fn (mut c FastSharedPairCache) insert_or_get_hashed(key u64, h u64, val u32)
 	if _unlikely_(isnil(c.slots) || key == 0) {
 		return val
 	}
+	if _unlikely_(val >= fspc_val_overflow) {
+		return c.insert_val_overflow(key, val)
+	}
 	b_idx := h & c.bucket_mask
 	s_ptr := unsafe { &c.slots[b_idx * 8] }
-	for p in 0 .. 4 {
-		k_ptr := unsafe { s_ptr + p }
-		v_ptr := unsafe { s_ptr + 4 + p }
-		k := mem.atomic_load_rlx_u64(k_ptr)
+	// Inline read-only hit probe before falling into the slow CAS publish path.
+	for p in 0 .. fspc_ways {
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
+		if k == key {
+			return read_fast_pair_slot_way(s_ptr, p)
+		}
 		if k == 0 {
-			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-				mem.atomic_store_rel_u64(v_ptr, (u64(1) << 32) | u64(val))
-				return val
-			}
-			k2 := mem.atomic_load_rlx_u64(k_ptr)
-			if k2 == key {
-				return read_fast_pair_slot(v_ptr)
-			}
-		} else if k == key {
-			return read_fast_pair_slot(v_ptr)
+			return c.insert_or_get_slow(h, b_idx, s_ptr, p, key, val)
 		}
 	}
-	if _unlikely_(!c.spill_enabled) {
-		return val
-	}
-	return c.insert_or_get_spill(h, b_idx, key, val)
+	return c.insert_or_get_slow(h, b_idx, s_ptr, fspc_ways, key, val)
 }
 
 @[noinline]
@@ -1544,12 +1836,12 @@ fn (mut c FastSharedPairCache) put_spill(h u64, b_idx u64, key u64, val u32) {
 		b2 := (b_idx ^ ((((h >> 32) & 63) << 1) | 1)) & c.bucket_mask
 		mem.prefetch_read(unsafe { voidptr(&c.slots[b2 * 8]) })
 		s2_ptr := unsafe { &c.slots[b2 * 8] }
-		for p in 0 .. 4 {
+		for p in 0 .. fspc_ways {
 			k_ptr := unsafe { s2_ptr + p }
 			k := mem.atomic_load_rlx_u64(k_ptr)
 			if k == 0 {
 				if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-					mem.atomic_store_rel_u64(unsafe { s2_ptr + 4 + p }, (u64(1) << 32) | u64(val))
+					write_fast_pair_slot_way(s2_ptr, p, val)
 					return
 				}
 				k2 := mem.atomic_load_rlx_u64(k_ptr)
@@ -1567,19 +1859,19 @@ fn (mut c FastSharedPairCache) put_spill(h u64, b_idx u64, key u64, val u32) {
 	}
 }
 
-@[inline]
-pub fn (mut c FastSharedPairCache) put_hashed(key u64, h u64, val u32) {
-	if _unlikely_(isnil(c.slots) || key == 0) {
-		return
+@[noinline]
+fn (mut c FastSharedPairCache) put_hashed_slow(h u64, b_idx u64, s_ptr &u64, start_p int, key u64, val u32) {
+	if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+		if _ := c.get_overflow_only(key) {
+			return
+		}
 	}
-	b_idx := h & c.bucket_mask
-	s_ptr := unsafe { &c.slots[b_idx * 8] }
-	for p in 0 .. 4 {
+	for p in start_p .. fspc_ways {
 		k_ptr := unsafe { s_ptr + p }
 		k := mem.atomic_load_rlx_u64(k_ptr)
 		if k == 0 {
 			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
-				mem.atomic_store_rel_u64(unsafe { s_ptr + 4 + p }, (u64(1) << 32) | u64(val))
+				write_fast_pair_slot_way(s_ptr, p, val)
 				return
 			}
 			k2 := mem.atomic_load_rlx_u64(k_ptr)
@@ -1596,6 +1888,31 @@ pub fn (mut c FastSharedPairCache) put_hashed(key u64, h u64, val u32) {
 	c.put_spill(h, b_idx, key, val)
 }
 
+@[inline]
+pub fn (mut c FastSharedPairCache) put_hashed(key u64, h u64, val u32) {
+	if _unlikely_(isnil(c.slots) || key == 0) {
+		return
+	}
+	if _unlikely_(val >= fspc_val_overflow) {
+		_ = c.insert_val_overflow(key, val)
+		return
+	}
+	b_idx := h & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
+	// Inline read-only hit probe before falling into the slow CAS publish path.
+	for p in 0 .. fspc_ways {
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
+		if k == key {
+			return
+		}
+		if k == 0 {
+			c.put_hashed_slow(h, b_idx, s_ptr, p, key, val)
+			return
+		}
+	}
+	c.put_hashed_slow(h, b_idx, s_ptr, fspc_ways, key, val)
+}
+
 pub fn (c &FastSharedPairCache) count() u64 {
 	if isnil(c.slots) {
 		return 0
@@ -1604,14 +1921,31 @@ pub fn (c &FastSharedPairCache) count() u64 {
 	mut n := u64(0)
 	for b := u64(0); b < total_buckets; b++ {
 		off := b * 8
-		for p in 0 .. 4 {
-			v := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 4 + u64(p)] })
-			if (v & (u64(1) << 32)) != 0 {
-				n++
-			}
+		w5 := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 5] })
+		w6 := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 6] })
+		w7 := mem.atomic_load_rlx_u64(unsafe { &c.slots[off + 7] })
+		v0 := u32(w5)
+		v1 := u32(w5 >> 32)
+		v2 := u32(w6)
+		v3 := u32(w6 >> 32)
+		v4 := u32(w7)
+		if v0 != fspc_val_empty && v0 != fspc_val_publishing {
+			n++
+		}
+		if v1 != fspc_val_empty && v1 != fspc_val_publishing {
+			n++
+		}
+		if v2 != fspc_val_empty && v2 != fspc_val_publishing {
+			n++
+		}
+		if v3 != fspc_val_empty && v3 != fspc_val_publishing {
+			n++
+		}
+		if v4 != fspc_val_empty && v4 != fspc_val_publishing {
+			n++
 		}
 	}
-	if c.overflow_opt && mem.atomic_load_acq_u64(&c.overflow_state) == 2 && !isnil(c.overflow) {
+	if mem.atomic_load_acq_u64(&c.overflow_state) >= 2 && !isnil(c.overflow) {
 		n += u64(unsafe { &mem.SharedPairMap(c.overflow) }.count())
 	}
 	return n
@@ -1626,7 +1960,7 @@ pub fn (c &FastSharedPairCache) alloc_bytes() u64 {
 }
 
 pub fn (mut c FastSharedPairCache) reclaim_retired() {
-	if mem.atomic_load_acq_u64(&c.overflow_state) == 2 && !isnil(c.overflow) {
+	if mem.atomic_load_acq_u64(&c.overflow_state) >= 2 && !isnil(c.overflow) {
 		mut ov := unsafe { &mem.SharedPairMap(c.overflow) }
 		ov.reclaim_retired()
 	}
@@ -2605,7 +2939,7 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 		thp_active, no_mprotect, use_thp, use_populate)
 	st.signatures = new_flat_slab_arena_thp_batched[SignatureData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), 16, true, res_big, init_active, step_active, thp_active,
-		no_mprotect, false, use_populate)
+		no_mprotect, use_thp, use_populate)
 	st.type_lists = new_flat_slab_arena_thp_init[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), res_big, init_active, step_active, thp_active, no_mprotect,
 		false, use_populate)
@@ -2631,10 +2965,10 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 }
 
 @[noinline]
-fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_med u64, step_sm u64, thp_active u64, no_mprotect bool, use_populate bool) {
+fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_med u64, step_sm u64, thp_active u64, no_mprotect bool, use_thp bool, use_populate bool) {
 	st.members = new_flat_slab_arena_thp_batched[ResolvedMembers](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_types), 16, true, res_types, init_active, step_active, thp_active,
-		no_mprotect, false, use_populate)
+		no_mprotect, use_thp, use_populate)
 	st.members_ids = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
 	st.rm_plain_layouts = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
@@ -2672,12 +3006,12 @@ fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voi
 
 @[noinline]
 fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool, is_med_lo bool, is_med bool) {
+	// Right-sized for 5-way 64B cache lines (+25% ways per bucket) with SharedPairMap overflow.
+	// Preserves existing per-tier test contracts while removing the xl 107.14 MiB spike.
 	n_tr1 := if is_small || is_med_lo || is_med {
 		65536
-	} else if size_hint <= 850_000 {
-		131072
 	} else {
-		262144
+		131072
 	}
 	n_tr2 := if is_small || is_med_lo || is_med {
 		65536
@@ -2688,72 +3022,56 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	}
 	n_fmc := if is_small {
 		16384
-	} else if is_med_lo {
+	} else if is_med_lo || is_med {
 		131072
-	} else if is_med {
+	} else {
 		262144
-	} else if size_hint <= 850_000 {
-		524288
-	} else {
-		1048576
 	}
-	n_inst := if is_small {
-		16384
-	} else if is_med_lo || is_med {
+	n_inst := if is_small || is_med || is_med_lo {
+		if is_med_lo {
+			32768
+		} else {
+			16384
+		}
+	} else if size_hint <= 850_000 {
 		32768
-	} else if size_hint <= 850_000 {
-		65536
 	} else {
-		131072
+		65536
 	}
-	n_sig_inst := if is_small {
+	n_sig_inst := if is_small || is_med {
 		8192
-	} else if is_med_lo || is_med {
-		16384
-	} else if size_hint <= 850_000 {
-		32768
 	} else {
-		65536
+		16384
 	}
 	n_fpu := if is_small {
 		8192
-	} else if is_med_lo {
-		65536
-	} else if is_med {
-		131072
-	} else if size_hint <= 850_000 {
-		262144
-	} else {
-		524288
-	}
-	n_fpi := if is_small {
-		32768
 	} else if is_med_lo || is_med {
 		65536
 	} else {
 		131072
+	}
+	n_fpi := if is_small {
+		32768
+	} else {
+		65536
 	}
 	n_fsmp := if is_small || is_med_lo {
 		65536
 	} else if is_med {
 		131072
-	} else if size_hint <= 850_000 {
-		524288
 	} else if size_hint <= 1_200_000 {
-		1048576
-	} else {
 		524288
+	} else {
+		262144
 	}
 	n_fmrg := if is_small {
 		16384
 	} else if is_med_lo {
 		32768
-	} else if is_med {
+	} else if is_med || size_hint <= 850_000 {
 		65536
-	} else if size_hint <= 850_000 {
-		131072
 	} else {
-		262144
+		131072
 	}
 	n_farr := if is_small {
 		32768
@@ -2764,23 +3082,19 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else if size_hint <= 850_000 {
 		262144
 	} else if size_hint <= 1_200_000 {
-		1048576
-	} else {
 		524288
+	} else {
+		262144
 	}
 	n_rsym := if is_small {
 		131072
-	} else if is_med_lo {
-		262144
-	} else if is_med {
-		524288
 	} else {
-		1048576
+		262144
 	}
 	n_dts := if size_hint == 0 || size_hint > 32768 {
 		if is_small || is_med_lo {
 			131072
-		} else if is_med {
+		} else if is_med || size_hint > 850_000 {
 			262144
 		} else {
 			524288
@@ -2793,18 +3107,24 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else if is_med_lo {
 		4096
 	} else if is_med {
-		131072
+		65536
+	} else if size_hint <= 1_200_000 {
+		262144
 	} else {
-		524288
+		131072
 	}
 	n_evmap := if is_small {
 		1024
 	} else if is_med_lo {
 		2048
 	} else if is_med {
-		65536
-	} else {
+		32768
+	} else if size_hint <= 850_000 {
+		131072
+	} else if size_hint <= 1_200_000 {
 		262144
+	} else {
+		131072
 	}
 	n_this := if is_small || is_med_lo {
 		256
@@ -3027,8 +3347,8 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	} else {
 		u32(16)
 	}
-	thp_active := u64(0)
-	use_thp_large := !is_small && !is_med_lo && !is_med
+	use_thp_large := size_hint > 600_000
+	thp_active := if use_thp_large { mem.thp_page_bytes } else { u64(0) }
 	use_populate := false
 	mut arena_base := voidptr(nil)
 	mut total_arena_bytes := u64(0)
@@ -3043,6 +3363,8 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		}
 		$if linux {
 			if no_mprotect && total_arena_bytes > 0 {
+				// Default the entire reserved arena to 4 KiB pages so small/sparse slabs
+				// never inflate RSS; primary dense slabs opt into guarded 2 MiB THP below.
 				unsafe {
 					C.madvise(arena_base, uint(total_arena_bytes), C.MADV_NOHUGEPAGE)
 				}
@@ -3061,7 +3383,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		thp_active, no_mprotect, use_thp_large, use_populate)
 	init_type_store_slabs_secondary(mut st, shared, arena_base, mut &arena_off, res_types,
 		res_med, res_sm, init_active, step_active, step_big, step_med, step_sm, thp_active,
-		no_mprotect, use_populate)
+		no_mprotect, use_thp_large, use_populate)
 	if !isnil(arena_base) && arena_off != total_arena_bytes {
 		panic('TypeStore arena size mismatch: ${arena_off} != ${total_arena_bytes}')
 	}
@@ -6336,8 +6658,37 @@ pub fn (st &TypeStore) map_type_param(mapper MapperId, tp mem.TypeId) mem.TypeId
 	return tp
 }
 
+@[inline]
+fn type_ids_eq_simd4(a &u32, b &u32, n int) bool {
+	// Precondition: n >= 4 (byte_len >= 16), sizeof(mem.TypeId) == sizeof(u32) == 4.
+	ab := unsafe { &u8(a) }
+	bb := unsafe { &u8(b) }
+	if n == 4 {
+		return mem.load_u8x16_ptr(ab).eq(mem.load_u8x16_ptr(bb)).all()
+	}
+	byte_len := n << 2
+	if byte_len <= 32 {
+		a0 := mem.load_u8x16_ptr(ab)
+		b0 := mem.load_u8x16_ptr(bb)
+		a1 := mem.load_u8x16_ptr(unsafe { ab + byte_len - 16 })
+		b1 := mem.load_u8x16_ptr(unsafe { bb + byte_len - 16 })
+		return a0.eq(b0).and(a1.eq(b1)).all()
+	}
+	mut off := 0
+	for off + 16 <= byte_len {
+		if !mem.load_u8x16_ptr(unsafe { ab + off }).eq(mem.load_u8x16_ptr(unsafe { bb + off })).all() {
+			return false
+		}
+		off += 16
+	}
+	if off < byte_len {
+		return mem.load_u8x16_ptr(unsafe { ab + byte_len - 16 }).eq(mem.load_u8x16_ptr(unsafe { bb + byte_len - 16 })).all()
+	}
+	return true
+}
+
 @[direct_array_access; inline]
-fn (st &TypeStore) type_list_matches_ptr(start u32, args &mem.TypeId, n int) bool {
+pub fn (st &TypeStore) type_list_matches_ptr(start u32, args &mem.TypeId, n int) bool {
 	if _unlikely_(start == 0 || isnil(st.type_lists.base) || n <= 0) {
 		return n == 0
 	}
@@ -6352,39 +6703,32 @@ fn (st &TypeStore) type_list_matches_ptr(start u32, args &mem.TypeId, n int) boo
 		if n == 3 {
 			return v[0] == u32(args[0]) && v[1] == u32(args[1]) && v[2] == u32(args[2])
 		}
-		for i in 0 .. n {
-			if v[i] != u32(args[i]) {
-				return false
-			}
-		}
+		return type_ids_eq_simd4(v, &u32(args), n)
 	}
-	return true
 }
 
 @[direct_array_access; inline]
-fn (st &TypeStore) type_list_matches(start u32, items []mem.TypeId) bool {
+pub fn (st &TypeStore) type_list_matches(start u32, items []mem.TypeId) bool {
 	if _unlikely_(start == 0 || isnil(st.type_lists.base)) {
 		return false
 	}
 	v := unsafe { &st.type_lists.base[start] }
+	n := items.len
 	unsafe {
-		if items.len == 2 {
+		if n <= 0 {
+			return true
+		}
+		if n == 1 {
+			return v[0] == u32(items[0])
+		}
+		if n == 2 {
 			return v[0] == u32(items[0]) && v[1] == u32(items[1])
 		}
-		if items.len == 3 {
+		if n == 3 {
 			return v[0] == u32(items[0]) && v[1] == u32(items[1]) && v[2] == u32(items[2])
 		}
-		if items.len == 4 {
-			return v[0] == u32(items[0]) && v[1] == u32(items[1]) && v[2] == u32(items[2])
-				&& v[3] == u32(items[3])
-		}
-		for i in 0 .. items.len {
-			if v[i] != u32(items[i]) {
-				return false
-			}
-		}
+		return type_ids_eq_simd4(v, &u32(&items[0]), n)
 	}
-	return true
 }
 
 @[direct_array_access]
