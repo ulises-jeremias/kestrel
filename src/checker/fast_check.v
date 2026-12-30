@@ -347,6 +347,19 @@ mut:
 	left_weight_atomic u64
 	remaining_atomic   u64
 	top_ready_w_atomic u64
+	top_down           bool
+	scc_of_file        []int
+	scc_member_offs    []int
+	scc_members        []int
+	scc_edge_offs      []int
+	scc_out_edges      []int
+	scc_open_in_deg    []int
+	scc_active_rem     []int
+	scc_cascaded       []bool
+	ready_pushed       []bool
+	cascade_stack      []int
+	bu_rel             bool
+	rel_ready_heap     []int
 }
 
 @[inline]
@@ -365,11 +378,85 @@ pub fn (q &FileQueue) top_ready_weight() u64 {
 }
 
 @[direct_array_access; inline]
+fn (mut q FileQueue) rel_push(idx int) {
+	q.rel_ready_heap << idx
+	mut pos := q.rel_ready_heap.len - 1
+	rank := q.weight_rank[idx]
+	for pos > 0 {
+		parent := (pos - 1) >> 1
+		p_idx := q.rel_ready_heap[parent]
+		if q.weight_rank[p_idx] <= rank {
+			break
+		}
+		q.rel_ready_heap[pos] = p_idx
+		pos = parent
+	}
+	q.rel_ready_heap[pos] = idx
+}
+
+@[direct_array_access; inline]
+fn (mut q FileQueue) rel_pop() int {
+	n := q.rel_ready_heap.len
+	if n == 0 {
+		return -1
+	}
+	top := q.rel_ready_heap[0]
+	last := q.rel_ready_heap[n - 1]
+	q.rel_ready_heap.delete_last()
+	m := q.rel_ready_heap.len
+	if m > 0 {
+		mut pos := 0
+		l_rank := q.weight_rank[last]
+		for {
+			left := (pos * 2) + 1
+			if left >= m {
+				break
+			}
+			mut best := left
+			mut b_rank := q.weight_rank[q.rel_ready_heap[left]]
+			right := left + 1
+			if right < m {
+				r_rank := q.weight_rank[q.rel_ready_heap[right]]
+				if r_rank < b_rank {
+					best = right
+					b_rank = r_rank
+				}
+			}
+			if l_rank <= b_rank {
+				break
+			}
+			q.rel_ready_heap[pos] = q.rel_ready_heap[best]
+			pos = best
+		}
+		q.rel_ready_heap[pos] = last
+	}
+	return top
+}
+
+@[direct_array_access; inline]
+fn (mut q FileQueue) push_bu_ready(idx int) {
+	if q.bu_rel && idx >= 0 && idx < q.scc_of_file.len {
+		u := q.scc_of_file[idx]
+		if u >= 0 && u < q.scc_open_in_deg.len && q.scc_open_in_deg[u] == 0
+			&& !q.scc_cascaded[u] {
+			q.rel_push(idx)
+			return
+		}
+	}
+	q.ready_push(idx)
+}
+
+@[direct_array_access; inline]
 fn (mut q FileQueue) sync_atomics_locked() {
 	mem.atomic_store_rel_u64(&q.left_weight_atomic, q.left_weight)
 	mem.atomic_store_rel_u64(&q.remaining_atomic, u64(if q.remaining > 0 { q.remaining } else { 0 }))
 	mut top_w := u64(0)
-	if q.ready_heap.len > 0 {
+	if q.rel_ready_heap.len > 0 {
+		top_idx := q.rel_ready_heap[0]
+		if top_idx >= 0 && top_idx < q.weights.len && !q.taken[top_idx] {
+			top_w = q.weights[top_idx]
+		}
+	} else if q.ready_heap.len > 0 {
 		top_idx := q.ready_heap[0]
 		if top_idx >= 0 && top_idx < q.weights.len && !q.taken[top_idx] {
 			top_w = q.weights[top_idx]
@@ -460,6 +547,48 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 	return q
 }
 
+pub fn new_file_queue_with_plan(env &ProgramEnv, worker_count int, scc_plan &SccReleasePlan) &FileQueue {
+	return new_file_queue_for_plan(env, worker_count, scc_plan)
+}
+
+@[direct_array_access]
+fn (mut q FileQueue) unblock_scc_locked(start_u int) {
+	if !q.top_down || start_u < 0 || start_u >= q.scc_open_in_deg.len {
+		return
+	}
+	q.cascade_stack.clear()
+	q.cascade_stack << start_u
+	for q.cascade_stack.len > 0 {
+		u := q.cascade_stack.pop()
+		if u < 0 || u >= q.scc_open_in_deg.len || q.scc_open_in_deg[u] != 0 {
+			continue
+		}
+		m_start := q.scc_member_offs[u]
+		m_end := q.scc_member_offs[u + 1]
+		for mi := m_start; mi < m_end; mi++ {
+			fi := q.scc_members[mi]
+			if fi >= 0 && fi < q.taken.len && !q.taken[fi] && !q.ready_pushed[fi] {
+				q.ready_pushed[fi] = true
+				q.ready_push(fi)
+			}
+		}
+		if q.scc_active_rem[u] == 0 && !q.scc_cascaded[u] {
+			q.scc_cascaded[u] = true
+			e_start := q.scc_edge_offs[u]
+			e_end := q.scc_edge_offs[u + 1]
+			for ei := e_start; ei < e_end; ei++ {
+				v := q.scc_out_edges[ei]
+				if v >= 0 && v < q.scc_open_in_deg.len && q.scc_open_in_deg[v] > 0 {
+					q.scc_open_in_deg[v]--
+					if q.scc_open_in_deg[v] == 0 {
+						q.cascade_stack << v
+					}
+				}
+			}
+		}
+	}
+}
+
 @[inline]
 fn is_heavy_generic_import(spec string) bool {
 	return spec == 'zod' || spec.starts_with('zod/') || spec == 'effect'
@@ -491,7 +620,13 @@ mut:
 
 @[direct_array_access]
 fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
+	return new_file_queue_for_plan(env, worker_count, unsafe { &SccReleasePlan(nil) })
+}
+
+@[direct_array_access]
+fn new_file_queue_for_plan(env &ProgramEnv, worker_count int, scc_plan &SccReleasePlan) &FileQueue {
 	n := env.files.len
+	has_plan := !isnil(scc_plan) && scc_plan.file_count == n && scc_plan.scc_count > 0
 	mut weights := []u64{len: n}
 	mut imports := [][]int{len: n}
 	mut importers := [][]int{len: n}
@@ -537,7 +672,8 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 				}
 				target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
 				t_idx := env.file_index(target_fid)
-				if t_idx >= 0 && t_idx != i && !skipped[t_idx] && !queue_has_int(imports[i], t_idx) {
+				if t_idx >= 0 && t_idx != i && !skipped[t_idx]
+					&& !queue_has_int(imports[i], t_idx) {
 					imports[i] << t_idx
 					importers[t_idx] << i
 				}
@@ -563,7 +699,8 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 	for i in 0 .. n {
 		if is_heavy[i] {
 			for imp_idx in importers[i] {
-				if !is_heavy[imp_idx] && !skipped[imp_idx] && !env.files[imp_idx].is_declaration_file {
+				if !is_heavy[imp_idx] && !skipped[imp_idx]
+					&& !env.files[imp_idx].is_declaration_file {
 					is_heavy[imp_idx] = true
 					weights[imp_idx] += u64(4000)
 					left += u64(4000)
@@ -637,13 +774,227 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 			lib_users.free()
 		}
 	}
+	// Choose release-aware scheduling strategy when a Tarjan-SCC plan is present:
+	// - Low heavy-generic ratio (<25%): top-down SCC unpinned-first releases AST/BoundFile
+	//   continuously from the first files onward without blowing up TypeStore.
+	// - High heavy-generic ratio (>=25%): bottom-up post-order DFS with immediate-release
+	//   priority keeps dependency exports cached before importers while freeing finished
+	//   subtrees promptly.
+	mut heavy_count := 0
+	if has_plan {
+		for idx in active_indices {
+			if is_heavy[idx] {
+				heavy_count++
+			}
+		}
+	}
+	use_top_down := has_plan && active_remaining > 0 && heavy_count * 4 < active_remaining
+	use_bu_rel := has_plan && active_remaining > 0 && !use_top_down
+
+	if !use_top_down {
+		mut scc_trans_pinned := []bool{}
+		mut scc_open_in_deg := []int{}
+		mut scc_cascaded := []bool{}
+		mut scc_of_file := []int{}
+		mut weight_rank := []int{len: n}
+
+		active_indices.sort_with_compare(fn [weights] (a &int, b &int) int {
+			wa := weights[*a]
+			wb := weights[*b]
+			if wa > wb {
+				return -1
+			}
+			if wa < wb {
+				return 1
+			}
+			return if *a < *b { -1 } else { 1 }
+		})
+
+		if use_bu_rel {
+			scc_cnt := scc_plan.scc_count
+			scc_of_file = scc_plan.scc_of_file.clone()
+			scc_trans_pinned = []bool{len: scc_cnt}
+			scc_open_in_deg = []int{len: scc_cnt}
+			scc_cascaded = []bool{len: scc_cnt}
+			mut pin_stack := []int{}
+			for u in 0 .. scc_cnt {
+				scc_open_in_deg[u] = int(scc_plan.scc_in_deg[u])
+				if scc_plan.scc_pinned[u] {
+					scc_trans_pinned[u] = true
+					scc_cascaded[u] = true
+					pin_stack << u
+				}
+			}
+			for pin_stack.len > 0 {
+				cur := pin_stack.pop()
+				eb0 := scc_plan.scc_edge_offs[cur]
+				eb1 := scc_plan.scc_edge_offs[cur + 1]
+				for ei := eb0; ei < eb1; ei++ {
+					v := scc_plan.scc_out_edges[ei]
+					if v >= 0 && v < scc_cnt && !scc_trans_pinned[v] {
+						scc_trans_pinned[v] = true
+						scc_cascaded[v] = true
+						pin_stack << v
+					}
+				}
+			}
+			unsafe {
+				pin_stack.free()
+			}
+			// Post-order DFS seeded from unpinned in_deg==0 roots (heaviest first) so
+			// dependency cones stay hot in cache and release immediately upon root finish.
+			mut roots := []int{cap: active_remaining}
+			for idx in active_indices {
+				u := scc_of_file[idx]
+				if u >= 0 && u < scc_cnt && !scc_trans_pinned[u] && scc_open_in_deg[u] == 0 {
+					roots << idx
+				}
+			}
+			for idx in active_indices {
+				u := scc_of_file[idx]
+				if !(u >= 0 && u < scc_cnt && !scc_trans_pinned[u] && scc_open_in_deg[u] == 0) {
+					roots << idx
+				}
+			}
+			mut visited := []bool{len: n}
+			mut post_order := []int{cap: active_remaining}
+			mut dfs_node := []int{cap: 128}
+			mut dfs_edge := []int{cap: 128}
+			for r in roots {
+				if visited[r] {
+					continue
+				}
+				visited[r] = true
+				dfs_node << r
+				dfs_edge << 0
+				for dfs_node.len > 0 {
+					top := dfs_node.len - 1
+					v := dfs_node[top]
+					ei := dfs_edge[top]
+					if ei < imports[v].len {
+						dfs_edge[top] = ei + 1
+						w := imports[v][ei]
+						if w >= 0 && w < n && !visited[w] && !skipped[w] {
+							visited[w] = true
+							dfs_node << w
+							dfs_edge << 0
+						}
+					} else {
+						dfs_node.delete_last()
+						dfs_edge.delete_last()
+						post_order << v
+					}
+				}
+			}
+			for r, idx in post_order {
+				weight_rank[idx] = r
+			}
+			unsafe {
+				roots.free()
+				visited.free()
+				post_order.free()
+				dfs_node.free()
+				dfs_edge.free()
+				scc_trans_pinned.free()
+			}
+		} else {
+			for r, idx in active_indices {
+				weight_rank[idx] = r
+			}
+		}
+
+		unsafe {
+			for i in 0 .. n {
+				imports[i].free()
+			}
+			imports.free()
+			skipped.free()
+			is_heavy.free()
+		}
+
+		mut q := &FileQueue{
+			weights:         weights
+			importers:       importers
+			open_imports:    open_imports
+			taken:           taken
+			in_order:        in_order
+			by_weight:       active_indices
+			weight_rank:     weight_rank
+			ready_heap:      []int{cap: active_remaining + 1}
+			remaining:       active_remaining
+			left_weight:     left
+			threads:         u64(if worker_count > 0 { worker_count } else { 1 })
+			bu_rel:          use_bu_rel
+			scc_of_file:     scc_of_file
+			scc_open_in_deg: scc_open_in_deg
+			scc_cascaded:    scc_cascaded
+			rel_ready_heap:  if use_bu_rel {
+				[]int{cap: active_remaining + 1}
+			} else {
+				[]int{}
+			}
+		}
+		for idx in active_indices {
+			if q.open_imports[idx] == 0 {
+				if use_bu_rel {
+					q.push_bu_ready(idx)
+				} else {
+					q.ready_push(idx)
+				}
+			}
+		}
+		q.sync_atomics_locked()
+		return q
+	}
+
 	unsafe {
 		for i in 0 .. n {
 			imports[i].free()
+			importers[i].free()
 		}
 		imports.free()
+		importers.free()
 		skipped.free()
 		is_heavy.free()
+	}
+	// Top-down SCC unpinned-first priority queue (no per-file importer lists retained).
+	scc_cnt := scc_plan.scc_count
+	mut scc_of_file := scc_plan.scc_of_file.clone()
+	mut scc_member_offs := scc_plan.scc_member_offs.clone()
+	mut scc_members := scc_plan.scc_members.clone()
+	mut scc_edge_offs := scc_plan.scc_edge_offs.clone()
+	mut scc_out_edges := scc_plan.scc_out_edges.clone()
+	mut scc_open_in_deg := []int{len: scc_cnt}
+	mut scc_active_rem := []int{len: scc_cnt}
+	mut scc_trans_pinned := []bool{len: scc_cnt}
+	mut pin_stack := []int{}
+	for u in 0 .. scc_cnt {
+		scc_open_in_deg[u] = int(scc_plan.scc_in_deg[u])
+		if scc_plan.scc_pinned[u] {
+			scc_trans_pinned[u] = true
+			pin_stack << u
+		}
+	}
+	for pin_stack.len > 0 {
+		cur := pin_stack.pop()
+		eb0 := scc_edge_offs[cur]
+		eb1 := scc_edge_offs[cur + 1]
+		for ei := eb0; ei < eb1; ei++ {
+			v := scc_out_edges[ei]
+			if v >= 0 && v < scc_cnt && !scc_trans_pinned[v] {
+				scc_trans_pinned[v] = true
+				pin_stack << v
+			}
+		}
+	}
+	unsafe {
+		pin_stack.free()
+	}
+	for idx in active_indices {
+		u := scc_of_file[idx]
+		if u >= 0 && u < scc_cnt {
+			scc_active_rem[u]++
+		}
 	}
 
 	active_indices.sort_with_compare(fn [weights] (a &int, b &int) int {
@@ -657,28 +1008,60 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 		}
 		return if *a < *b { -1 } else { 1 }
 	})
-
+	mut ranked_indices := active_indices.clone()
+	ranked_indices.sort_with_compare(fn [scc_of_file, scc_trans_pinned, weights, scc_cnt] (a &int, b &int) int {
+		ua := scc_of_file[*a]
+		ub := scc_of_file[*b]
+		pa := ua >= 0 && ua < scc_cnt && scc_trans_pinned[ua]
+		pb := ub >= 0 && ub < scc_cnt && scc_trans_pinned[ub]
+		if pa != pb {
+			return if !pa { -1 } else { 1 }
+		}
+		wa := weights[*a]
+		wb := weights[*b]
+		if wa > wb {
+			return -1
+		}
+		if wa < wb {
+			return 1
+		}
+		return if *a < *b { -1 } else { 1 }
+	})
 	mut weight_rank := []int{len: n}
-	for r, idx in active_indices {
+	for r, idx in ranked_indices {
 		weight_rank[idx] = r
+	}
+	unsafe {
+		ranked_indices.free()
+		scc_trans_pinned.free()
 	}
 
 	mut q := &FileQueue{
-		weights:      weights
-		importers:    importers
-		open_imports: open_imports
-		taken:        taken
-		in_order:     in_order
-		by_weight:    active_indices
-		weight_rank:  weight_rank
-		ready_heap:   []int{cap: active_remaining + 1}
-		remaining:    active_remaining
-		left_weight:  left
-		threads:      u64(if worker_count > 0 { worker_count } else { 1 })
+		weights:         weights
+		open_imports:    open_imports
+		taken:           taken
+		in_order:        in_order
+		by_weight:       active_indices
+		weight_rank:     weight_rank
+		ready_heap:      []int{cap: active_remaining + 1}
+		remaining:       active_remaining
+		left_weight:     left
+		threads:         u64(if worker_count > 0 { worker_count } else { 1 })
+		top_down:        true
+		scc_of_file:     scc_of_file
+		scc_member_offs: scc_member_offs
+		scc_members:     scc_members
+		scc_edge_offs:   scc_edge_offs
+		scc_out_edges:   scc_out_edges
+		scc_open_in_deg: scc_open_in_deg
+		scc_active_rem:  scc_active_rem
+		scc_cascaded:    []bool{len: scc_cnt}
+		ready_pushed:    []bool{len: n}
+		cascade_stack:   []int{cap: 64}
 	}
-	for idx in active_indices {
-		if q.open_imports[idx] == 0 {
-			q.ready_push(idx)
+	for u in 0 .. scc_cnt {
+		if q.scc_open_in_deg[u] == 0 {
+			q.unblock_scc_locked(u)
 		}
 	}
 	q.sync_atomics_locked()
@@ -704,7 +1087,7 @@ fn (mut q FileQueue) pop_one_locked() int {
 	}
 	mut chosen := -1
 	for {
-		cand := q.ready_pop()
+		cand := if q.rel_ready_heap.len > 0 { q.rel_pop() } else { q.ready_pop() }
 		if cand < 0 {
 			break
 		}
@@ -782,6 +1165,24 @@ pub fn (mut q FileQueue) next_batch(mut out [4]int) int {
 }
 
 pub fn (mut q FileQueue) done(file_idx int) {
+	if q.top_down {
+		if file_idx < 0 || file_idx >= q.scc_of_file.len {
+			return
+		}
+		q.mu.lock()
+		defer {
+			q.mu.unlock()
+		}
+		u := q.scc_of_file[file_idx]
+		if u >= 0 && u < q.scc_active_rem.len && q.scc_active_rem[u] > 0 {
+			q.scc_active_rem[u]--
+			if q.scc_active_rem[u] == 0 {
+				q.unblock_scc_locked(u)
+			}
+		}
+		q.sync_atomics_locked()
+		return
+	}
 	if file_idx < 0 || file_idx >= q.importers.len || q.importers[file_idx].len == 0 {
 		return
 	}
@@ -793,7 +1194,11 @@ pub fn (mut q FileQueue) done(file_idx int) {
 		if !q.taken[imp_idx] && q.open_imports[imp_idx] > 0 {
 			q.open_imports[imp_idx]--
 			if q.open_imports[imp_idx] == 0 {
-				q.ready_push(imp_idx)
+				if q.bu_rel {
+					q.push_bu_ready(imp_idx)
+				} else {
+					q.ready_push(imp_idx)
+				}
 			}
 		}
 	}
@@ -802,6 +1207,30 @@ pub fn (mut q FileQueue) done(file_idx int) {
 
 @[direct_array_access]
 pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
+	if q.top_down {
+		if count <= 0 {
+			return
+		}
+		q.mu.lock()
+		defer {
+			q.mu.unlock()
+		}
+		for i in 0 .. count {
+			fidx := unsafe { fidxs[i] }
+			if fidx < 0 || fidx >= q.scc_of_file.len {
+				continue
+			}
+			u := q.scc_of_file[fidx]
+			if u >= 0 && u < q.scc_active_rem.len && q.scc_active_rem[u] > 0 {
+				q.scc_active_rem[u]--
+				if q.scc_active_rem[u] == 0 {
+					q.unblock_scc_locked(u)
+				}
+			}
+		}
+		q.sync_atomics_locked()
+		return
+	}
 	mut need_lock := false
 	for i in 0 .. count {
 		fidx := unsafe { fidxs[i] }
@@ -826,7 +1255,11 @@ pub fn (mut q FileQueue) done_batch(fidxs &int, count int) {
 			if !q.taken[imp_idx] && q.open_imports[imp_idx] > 0 {
 				q.open_imports[imp_idx]--
 				if q.open_imports[imp_idx] == 0 {
-					q.ready_push(imp_idx)
+					if q.bu_rel {
+						q.push_bu_ready(imp_idx)
+					} else {
+						q.ready_push(imp_idx)
+					}
 				}
 			}
 		}
@@ -2741,6 +3174,25 @@ pub fn (mut q FileQueue) free() {
 		q.by_weight.free()
 		q.weight_rank.free()
 		q.ready_heap.free()
+		if q.top_down {
+			q.scc_of_file.free()
+			q.scc_member_offs.free()
+			q.scc_members.free()
+			q.scc_edge_offs.free()
+			q.scc_out_edges.free()
+			q.scc_open_in_deg.free()
+			q.scc_active_rem.free()
+			q.scc_cascaded.free()
+			q.ready_pushed.free()
+			q.cascade_stack.free()
+		} else if q.bu_rel {
+			q.scc_of_file.free()
+			q.scc_open_in_deg.free()
+			q.scc_cascaded.free()
+			if q.rel_ready_heap.cap > 0 {
+				q.rel_ready_heap.free()
+			}
+		}
 	}
 }
 
@@ -2873,19 +3325,6 @@ fn new_scc_plan_registry() &SccPlanRegistry {
 }
 
 const g_scc_plan_registry = new_scc_plan_registry()
-
-@[inline; noalloc]
-fn atomic_sub_u64_full(ptr &u64, delta u64) u64 {
-	mut cur := mem.atomic_load_acq_u64(ptr)
-	for {
-		next := cur - delta
-		if mem.atomic_cas_acq_rel_u64(ptr, cur, next) {
-			return next
-		}
-		cur = mem.atomic_load_acq_u64(ptr)
-	}
-	return 0
-}
 
 @[inline; noalloc]
 fn try_claim_bit_u64(bits &u64, idx int) bool {
@@ -3319,7 +3758,7 @@ fn (mut s FastWorkerShared) cascade_release_scc_roots(roots []int) {
 		e_end := plan.scc_edge_offs[cur + 1]
 		for ei in e_start .. e_end {
 			v := plan.scc_out_edges[ei]
-			if atomic_sub_u64_full(unsafe { plan.scc_state + v }, u64(1) << 32) == 0 {
+			if mem.atomic_sub_acq_rel_u64(unsafe { plan.scc_state + v }, u64(1) << 32) == 0 {
 				stack << v
 			}
 		}
@@ -3366,7 +3805,7 @@ fn (mut s FastWorkerShared) mark_file_settled(fidx int) {
 		if u < 0 || u >= plan.scc_count {
 			return
 		}
-		if atomic_sub_u64_full(unsafe { plan.scc_state + u }, u64(1)) == 0 {
+		if mem.atomic_sub_acq_rel_u64(unsafe { plan.scc_state + u }, u64(1)) == 0 {
 			s.cascade_release_scc(u)
 		}
 		return
@@ -3459,7 +3898,7 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 	}
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
 	has_release := has_leaf_release || has_scc_plan
-	queue := new_file_queue_internal(env, eff_workers)
+	queue := new_file_queue_for_plan(env, eff_workers, scc_plan)
 	mut tracker := new_file_part_tracker(eff_workers)
 	tracker.set_env(env)
 	tracker.set_queue(queue)

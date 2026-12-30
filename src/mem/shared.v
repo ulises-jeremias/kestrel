@@ -145,7 +145,15 @@ pub fn atomic_add_acq_rel_u64(p &u64, delta u64) u64 {
 
 @[inline; noalloc]
 pub fn atomic_sub_acq_rel_u64(p &u64, delta u64) u64 {
-	return stdatomic.sub_u64(unsafe { p }, int(delta))
+	mut cur := atomic_load_acq_u64(p)
+	for {
+		next := cur - delta
+		if atomic_cas_acq_rel_u64(p, cur, next) {
+			return next
+		}
+		cur = atomic_load_acq_u64(p)
+	}
+	return 0
 }
 
 @[inline; noalloc]
