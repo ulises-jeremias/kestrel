@@ -11,7 +11,7 @@ pub const max_structural_depth = 50
 pub const max_relation_depth = 100
 
 const rel_l1_key_mask = u64(0x3fff_ffff_ffff_ffff)
-const var_coord_slots = 512
+const var_coord_slots = 2048
 const var_coord_shards = 4
 const var_coord_key_mask = u64(0x0000_00ff_ffff_ffff)
 const var_coord_waited_bit = u64(1) << 63
@@ -2997,6 +2997,19 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		if resolved != source && resolved != mem.nil_type_id {
 			return c.relate_types(resolved, target, mut state)
 		}
+		if c.in_variance_probe
+			&& (c.type_contains_variance_marker(sd.type0, 0)
+				|| c.type_contains_variance_marker(sd.type1, 0)) {
+			c.variance_unmeasurable = true
+			return .false_
+		}
+		if state.kind == .comparable {
+			con := c.get_base_constraint_of_type(source)
+			if con != mem.nil_type_id && con != source
+				&& c.relate_types(con, target, mut state) != .false_ {
+				return .true_
+			}
+		}
 		if state.kind == .assignable && state.depth < 16 {
 			saved_err := state.error_node
 			state.error_node = mem.nil_node_id
@@ -3088,6 +3101,12 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		resolved := c.get_simplified_conditional_type(target)
 		if resolved != target && resolved != mem.nil_type_id {
 			return c.relate_types(source, resolved, mut state)
+		}
+		if c.in_variance_probe
+			&& (c.type_contains_variance_marker(td.type0, 0)
+				|| c.type_contains_variance_marker(td.type1, 0)) {
+			c.variance_unmeasurable = true
+			return .false_
 		}
 		if state.kind == .assignable && c.store.kind(td.type0) != .type_parameter
 			&& !c.object_could_contain_type_vars(td.type1)

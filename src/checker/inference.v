@@ -4949,6 +4949,14 @@ fn (mut c Checker) infer_types_slow(mut ctx InferenceContext, source mem.TypeId,
 	}
 
 	if (sd.flags & tf_union) != 0 {
+		mut track_u := false
+		mut prev_lens := [16]int{}
+		if !contravariant && sd.scalar1 > 1 && ctx.inferences.len > 0 && ctx.inferences.len <= 16 {
+			track_u = true
+			for idx in 0 .. ctx.inferences.len {
+				prev_lens[idx] = ctx.inferences[idx].candidates.len
+			}
+		}
 		u_ptr := c.store.type_lists.view_ptr(sd.scalar0, sd.scalar1)
 		if !isnil(u_ptr) {
 			for si in 0 .. int(sd.scalar1) {
@@ -4958,6 +4966,22 @@ fn (mut c Checker) infer_types_slow(mut ctx InferenceContext, source mem.TypeId,
 			for si in 0 .. sd.scalar1 {
 				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + si), target,
 					contravariant, depth + 1)
+			}
+		}
+		if track_u {
+			for idx in 0 .. ctx.inferences.len {
+				p_len := prev_lens[idx]
+				cur_len := ctx.inferences[idx].candidates.len
+				if cur_len > p_len + 1 {
+					slice := unsafe { ctx.inferences[idx].candidates[p_len..cur_len] }
+					u_cand := c.get_union_type(slice)
+					if u_cand != mem.nil_type_id && p_len < ctx.inferences[idx].candidates.len {
+						ctx.inferences[idx].candidates[p_len] = u_cand
+						unsafe {
+							ctx.inferences[idx].candidates.len = p_len + 1
+						}
+					}
+				}
 			}
 		}
 		return
@@ -5002,6 +5026,38 @@ fn (mut c Checker) infer_types_slow(mut ctx InferenceContext, source mem.TypeId,
 		mut elem_target := c.get_element_type_of_array_type(target)
 		if elem_target == mem.nil_type_id || (elem_target == c.store.any_type && td.kind == .type_reference && td.scalar1 >= 1) {
 			elem_target = c.store.type_list_at(td.scalar0)
+		}
+		if sd.scalar1 > 1 && c.store.kind(elem_target) == .type_parameter
+			&& ctx.find_param_index(elem_target) >= 0 {
+			u_ty := if sd.scalar1 <= 8 {
+				mut e_buf := [8]mem.TypeId{}
+				for i in 0 .. sd.scalar1 {
+					se := c.store.tuple_elem_at(sd.scalar0 + i)
+					e_buf[i] = if se.is_rest {
+						c.get_iterated_type(se.element_type)
+					} else {
+						se.element_type
+					}
+				}
+				c.get_union_type(ptr_view(unsafe { &e_buf[0] }, int(sd.scalar1)))
+			} else {
+				mut elem_tys := []mem.TypeId{cap: int(sd.scalar1)}
+				for i in 0 .. sd.scalar1 {
+					se := c.store.tuple_elem_at(sd.scalar0 + i)
+					elem_tys << if se.is_rest {
+						c.get_iterated_type(se.element_type)
+					} else {
+						se.element_type
+					}
+				}
+				u_h := c.get_union_type(elem_tys)
+				unsafe {
+					elem_tys.free()
+				}
+				u_h
+			}
+			c.infer_types(mut ctx, u_ty, elem_target, contravariant, depth + 1)
+			return
 		}
 		for i in 0 .. sd.scalar1 {
 			se := c.store.tuple_elem_at(sd.scalar0 + i)
@@ -6773,6 +6829,7 @@ fn (mut c Checker) compute_inferred_mapper(mut ctx InferenceContext) MapperId {
 	return ctx.mapper
 }
 
+@[noinline]
 fn (mut c Checker) fill_inferred_types_into(mut ctx InferenceContext, mut result []mem.TypeId) {
 	c.infer_depth++
 	n_inf := ctx.inferences.len
@@ -8160,6 +8217,7 @@ fn (mut c Checker) effective_sig_min_arg_count(sig_id mem.SignatureId, explicit_
 	return eff_min
 }
 
+@[noinline]
 fn (mut c Checker) raw_sig_ret_names_no_ctx_tp(mut ctx InferenceContext, raw_sig_ret mem.TypeId) bool {
 	if raw_sig_ret == mem.nil_type_id || ctx.inferences.len == 0 {
 		return true
@@ -8725,14 +8783,16 @@ fn (mut c Checker) run_sig_pass2(sig_id mem.SignatureId, type_params []mem.TypeI
 		if report_errors && !pass2_has_uninferred && is_fn_arg2 && c.ctx_has_type_param(mut ctx, p_ty) {
 			for inf in ctx.inferences {
 				if !inf.is_fixed && inf.candidates.len > 0 {
-					mut all_nullish := true
+					mut all_nullish_or_empty_arr := true
 					for ccand in inf.candidates {
-						if (c.store.flags(ccand) & (tf_nullable | tf_void)) == 0 {
-							all_nullish = false
+						if (c.store.flags(ccand) & (tf_nullable | tf_void)) == 0
+							&& !(c.is_array_type(ccand)
+								&& (c.store.flags(c.get_element_type_of_array_type(ccand)) & tf_never) != 0) {
+							all_nullish_or_empty_arr = false
 							break
 						}
 					}
-					if all_nullish {
+					if all_nullish_or_empty_arr {
 						has_nullable_p1_cand = true
 						break
 					}
@@ -8756,8 +8816,8 @@ fn (mut c Checker) run_sig_pass2(sig_id mem.SignatureId, type_params []mem.TypeI
 				call_ctx_p_ty = c.instantiate_type(p_ty, wild_mapper)
 			}
 		}
-		if !is_def_gen && c.fn_has_unannotated_param(arg_sk2) {
-			c.fix_referenced_type_params_for_fn_arg(p_ty, type_params, mut ctx)
+		if !is_def_gen {
+			c.fix_referenced_type_params_for_fn_arg(arg_sk2, p_ty, type_params, mut ctx)
 		}
 		arg_ty := if is_def_gen {
 			c.instantiate_generic_arg_to_contextual_sig(rs.pass1_args[i], call_ctx_p_ty)
@@ -8863,7 +8923,7 @@ fn (mut c Checker) check_sig_this_and_args_final(call_expr mem.NodeId, sig_id me
 		if c.sf.kind(arg) == .spread_element {
 			sp_expr := c.sf.tree.expression_of(arg)
 			sp_ty := c.check_expression(sp_expr)
-			if !c.is_iterable_or_array(sp_ty) && (c.store.flags(sp_ty) & tf_any) == 0 {
+			if !c.is_spreadable_type(sp_ty) {
 				if report_errors {
 					in_rest_pos := has_rest && arg_pos >= int(c.store.get_sig(sig_id).params_len) - 1
 					if in_rest_pos {
@@ -9379,6 +9439,14 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 	if has_ret_ctx {
 		c.resolve_sig_merge_ret_ctx_slow(mut ctx, mut ret_ctx, ret_pooled)
 	}
+	r_sig, r_ty, r_ok := c.resolve_sig_finalize_no_pass2(call_expr, sig_id, type_params,
+		args, pre_arg_types, has_rest, report_errors, mut ctx, ctx_pooled, &rs)
+	rs.free_heap(args.len)
+	return r_sig, r_ty, r_ok
+}
+
+@[noinline]
+fn (mut c Checker) resolve_sig_finalize_no_pass2(call_expr mem.NodeId, sig_id mem.SignatureId, type_params []mem.TypeId, args []mem.NodeId, pre_arg_types []mem.TypeId, has_rest bool, report_errors bool, mut ctx InferenceContext, ctx_pooled bool, rs &SigResolveBuffers) (mem.SignatureId, mem.TypeId, bool) {
 	mut inf_buf := [8]mem.TypeId{}
 	mut inferred := if type_params.len <= 8 {
 		ptr_view(unsafe { &inf_buf[0] }, type_params.len)
@@ -9403,7 +9471,6 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 				inferred.free()
 			}
 		}
-		rs.free_heap(args.len)
 		return sig_id, if report_errors {
 			c.get_sig_ret_type(sig_id)
 		} else {
@@ -9422,10 +9489,8 @@ fn (mut c Checker) resolve_sig_inferred_targs(call_expr mem.NodeId, sig_id mem.S
 	} else {
 		inst_sig_id = c.instantiate_signature(sig_id, mapper)
 	}
-	r_sig, r_ty, r_ok := c.check_sig_this_and_args_final(call_expr, sig_id, inst_sig_id,
-		defer_sig_inst, mapper, args, pre_arg_types, has_rest, report_errors, &rs, true)
-	rs.free_heap(args.len)
-	return r_sig, r_ty, r_ok
+	return c.check_sig_this_and_args_final(call_expr, sig_id, inst_sig_id, defer_sig_inst,
+		mapper, args, pre_arg_types, has_rest, report_errors, rs, true)
 }
 
 @[noinline]
@@ -9506,6 +9571,7 @@ fn (mut c Checker) try_resolve_signature(call_expr mem.NodeId, sig_id mem.Signat
 		args, pre_arg_types, has_rest, report_errors, &empty_rs, false)
 }
 
+@[noinline]
 fn (mut c Checker) has_tuple_rest_inst(sig_id mem.SignatureId, mapper MapperId) bool {
 	sig := c.store.get_sig(sig_id)
 	if (sig.flags & sig_has_rest_parameter) == 0 || sig.params_len == 0 {
@@ -10916,31 +10982,28 @@ fn (mut c Checker) callable_type_accepts_param_count_depth(ty mem.TypeId, req_pa
 	return true
 }
 
-fn (c &Checker) fn_has_unannotated_param(node mem.NodeId) bool {
-	if node == mem.nil_node_id {
+fn (mut c Checker) is_spreadable_type(ty mem.TypeId) bool {
+	if ty == mem.nil_type_id {
 		return false
 	}
-	k := c.sf.kind(node)
-	if k != .arrow_function && k != .function_expression {
-		return false
+	d := c.store.get(ty)
+	if (d.flags & tf_any) != 0 {
+		return true
 	}
-	p_list := c.sf.tree.parameters_of(node)
-	p_len := c.sf.tree.list_len(p_list)
-	for i in 0 .. p_len {
-		p := c.sf.tree.list_at(p_list, i)
-		if c.sf.tree.type_of(p) == mem.nil_node_id {
-			return true
+	if (d.flags & tf_union) != 0 && d.scalar1 > 0 {
+		for ui in u32(0) .. d.scalar1 {
+			if !c.is_spreadable_type(c.store.type_list_at(d.scalar0 + ui)) {
+				return false
+			}
 		}
+		return true
 	}
-	return false
+	return c.is_iterable_or_array(ty)
 }
 
-fn (mut c Checker) param_references_tp_for_fix(ty mem.TypeId, tp mem.TypeId) bool {
+fn (mut c Checker) unannotated_param_references_tp_for_fix(p_list mem.NodeListId, p_len int, ty mem.TypeId, tp mem.TypeId) bool {
 	if ty == mem.nil_type_id || tp == mem.nil_type_id {
 		return false
-	}
-	if ty == tp {
-		return true
 	}
 	d := c.store.get(ty)
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
@@ -10951,30 +11014,53 @@ fn (mut c Checker) param_references_tp_for_fix(ty mem.TypeId, tp mem.TypeId) boo
 		sigs := c.get_call_signatures_of_type(ty)
 		for sid in sigs {
 			sig := c.store.get_sig(sid)
-			for pi in u32(0) .. sig.params_len {
-				if c.type_references_tp_fast(c.get_sig_param_type_raw(sid, pi), tp, 0) {
+			has_rest := (sig.flags & sig_has_rest_parameter) != 0
+			for i in 0 .. p_len {
+				p := c.sf.tree.list_at(p_list, i)
+				if c.sf.tree.type_of(p) != mem.nil_node_id {
+					continue
+				}
+				pt := c.get_param_type_for_sig_id_arg(sid, i, has_rest)
+				if pt != mem.nil_type_id && c.type_references_tp_fast(pt, tp, 0) {
 					return true
 				}
-			}
-			if c.type_references_tp_fast(c.get_sig_ret_type(sid), tp, 0) {
-				return true
 			}
 		}
 		return false
 	}
 	if (d.flags & (tf_union | tf_intersection)) != 0 {
 		for ui in u32(0) .. d.scalar1 {
-			if c.param_references_tp_for_fix(c.store.type_list_at(d.scalar0 + ui), tp) {
+			if c.unannotated_param_references_tp_for_fix(p_list, p_len,
+				c.store.type_list_at(d.scalar0 + ui), tp) {
 				return true
 			}
 		}
 		return false
 	}
-	return c.type_references_tp_fast(ty, tp, 0)
+	return false
 }
 
-fn (mut c Checker) fix_referenced_type_params_for_fn_arg(p_ty mem.TypeId, type_params []mem.TypeId, mut ctx InferenceContext) {
-	if p_ty == mem.nil_type_id {
+fn (mut c Checker) fix_referenced_type_params_for_fn_arg(arg_node mem.NodeId, p_ty mem.TypeId, type_params []mem.TypeId, mut ctx InferenceContext) {
+	if arg_node == mem.nil_node_id || p_ty == mem.nil_type_id {
+		return
+	}
+	k := c.sf.kind(arg_node)
+	if k != .arrow_function && k != .function_expression {
+		return
+	}
+	p_list := c.sf.tree.parameters_of(arg_node)
+	p_len := c.sf.tree.list_len(p_list)
+	if p_len == 0 {
+		return
+	}
+	mut has_unannotated := false
+	for i in 0 .. p_len {
+		if c.sf.tree.type_of(c.sf.tree.list_at(p_list, i)) == mem.nil_node_id {
+			has_unannotated = true
+			break
+		}
+	}
+	if !has_unannotated {
 		return
 	}
 	for idx in 0 .. type_params.len {
@@ -10984,7 +11070,7 @@ fn (mut c Checker) fix_referenced_type_params_for_fn_arg(p_ty mem.TypeId, type_p
 		if ctx.inferences[idx].candidates.len == 0 && ctx.inferences[idx].contra_candidates.len == 0 {
 			continue
 		}
-		if !c.param_references_tp_for_fix(p_ty, type_params[idx]) {
+		if !c.unannotated_param_references_tp_for_fix(p_list, p_len, p_ty, type_params[idx]) {
 			continue
 		}
 		val := c.get_inferred_type_at(mut ctx, idx)
@@ -11003,6 +11089,9 @@ fn (mut c Checker) elaborate_object_literal_arg_error(obj_node mem.NodeId, arg_t
 		return false
 	}
 	if c.is_type_assignable_to(arg_ty, target_ty) {
+		return false
+	}
+	if c.has_exact_optional_unassignable_prop(arg_ty, target_ty) {
 		return false
 	}
 	target_rm := c.resolve_structured_type_members(target_ty)
