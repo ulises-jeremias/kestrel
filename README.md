@@ -71,7 +71,7 @@ flowchart TB
 ### Prerequisites
 
 - [V `0.5.3` (`f6e6698`+)](https://vlang.io)
-- A C compiler (`gcc` or `clang`) for native codegen
+- A C compiler (`clang` or `gcc`) and `jemalloc` for native release builds
 - Linux `x86_64` (current CI target in `.github/workflows/ci.yml`)
 
 ### Build from source
@@ -84,8 +84,10 @@ mkdir -p build
 # Development build (matches CI)
 v build -d gc_parallel_mark -o build/kestrel src/
 
-# Production build
-v -prod -cc gcc -d gc_parallel_mark -o build/kestrel src/
+# Production build (Clang ThinLTO + jemalloc)
+v -prod -cc clang -no-prod-options -no-bounds-checking -gc none \
+  -d use_jemalloc -cflags "-O3 -flto=thin" -ldflags "-Wl,-plugin-opt,jobs=2 -ljemalloc" \
+  -o build/kestrel src/
 ```
 
 ### CLI usage
@@ -156,7 +158,7 @@ python3 tools/verify/server.py --lsp build/kestrel
 Benchmark harnesses and statistical rules live under `bench/`:
 
 - `bench/micro/` holds pure-V microbenchmarks (`atomics`, `simd_swar`, `gc_arena`).
-- `bench/suite/run.py` runs 24+ counterbalanced timed rounds against a baseline with paired ratios and exact sign-test confidence intervals.
+- `bench/suite/run.py` runs counterbalanced timed rounds against a baseline with paired ratios and exact sign-test confidence intervals.
 - `bench/suite/others.py` compares multiple TypeScript implementations (`tsc 7.1.2`, `bun 1.5.0`, `tsrs 7.1.0`, `ts-rust`, `tsgo`).
 - `bench/methodology.md` documents quiet-host rules, diagnostic equivalence checks, and A/A noise calibration (`python3 bench/suite/run.py --aa --runs 12`).
 - `bench/scoreboard.md` tracks the 11-project benchmark corpus (`vscode`, `sentry`, `playwright`, `typeorm`, `excalidraw`, `trpc-server`, `t3-server`, `t3-web`, `t3-mobile`, `t3-client-runtime`, `t3-shared`).
@@ -165,14 +167,18 @@ See [bench/README.md](bench/README.md) for runner commands.
 
 ## Project status
 
-Kestrel is in active development (`main @ a9751d7` · `2026-12-29`, `V 0.5.3 f6e6698`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
+Kestrel is in active development (`main @ fa825af` · `2026-12-30`, `V 0.5.3 f6e6698`), targeting full TypeScript 7.x compatibility and native multi-core throughput.
 
-Verified current state (`6.20 MB` stripped native `-gc none` + `jemalloc` binary built with Held-Out PGO + Clang ThinLTO):
-- **Unit, sanitizer, and parity checks:** `268/268` unit and acceptance suites pass on `V 0.5.3 f6e6698`, ASan + LSan + full alignment UBSan reports `0` hits across 5 real repositories (`trpc-server`, `t3-shared`, `t3-mobile`, `typeorm`, `excalidraw`), `oracle-500` reaches `312/500` (`62.4%`, `0` crashes, `0` timeouts), `t3-mobile` passes `25/25` (`644` errors, `0` `TS2589`), `trpc-server` passes `10/10` (`17`), `t3-shared` passes `10/10` (`0`), `t3-server` `noeffect` runs `25/25` without explosions (`2/25` hit `1` `TS2589`), and `typeorm` runs `50/50 rc=2` (`1/25` `226 vs 228` variance under 10-core throttling).
-- **Full 33-cell matrix (`default` `8/11` wins, `--noCheck` `7/7` wins, `--singleThreaded` `3/11` wins, & `--fast`):** `default` mode wins `8/11` vs `ts-rattle` (`sentry 0.64x`, `t3-client-runtime 0.70x`, `t3-shared 0.78x`, `playwright 0.79x`, `trpc-server 0.84x`, `t3-mobile 0.89x`, `vscode 0.95x`, `typeorm 0.98x`); `--noCheck --fast` wins `7/7` (`0.42x–0.62x`, `vscode` at `0.20x` RSS); `--singleThreaded` wins `3/11` (`sentry 0.76x`, `typeorm 0.91x`, `trpc-server 0.95x`) and reaches `1.09x–1.11x` on `t3-web`/`excalidraw`; and `--fast` wins on `trpc-server` (`0.95x` 10-core / `0.98x` 16-thread) and `vscode` 10-core (`0.66x` under host page pressure) with `#1` Peak RSS on `sentry` (`1,368M–1,426M`) and `vscode` (`2,226M–2,283M`).
-- **Competitor comparisons (`vs bun check` & `tsrs --fast`):** Beats `bun check` in wall-clock on `10/11` repos and clean exit on `11/11` (`sentry 3.36x` where `bun` exits `rc=1` and skips errors on `9/11` repos; `bun` RSS sits `1.21x–1.88x` lower as an active memory stretch target) and beats `tsrs --fast` on `8/11`–`9/11` (`t3-client-runtime 1.69x`, `sentry 1.53x`, `t3-mobile 1.51x`, `t3-web 1.28x`, `vscode 1.17x`).
-- **LSP, L1i footprint & ecosystem:** `0.59 ms/edit` median incremental LSP latency and `+19.02 MiB` (`0.3171 MiB/edit`) over 60 live edits (`0` failures), `0` `.text` symbols over `28 KB` (`emit__BuildInfoProgram__write_fields_json` cut `-96.3%` to `554 B`, `merge_symbols_worker` eliminated from Top 15 CPU across all 4 profiled repos, `0` `__v_struct_eq_*` helpers), PR `#1` (`@diiviocity` SIMD scans) merged, and `11/11` upstream `vlang/v` fixes landed (`#37714`, `#37715`, `#37716`).
-- Full 24-round counterbalanced quiet-host benchmark results (`bench/scoreboard.md`) are run via `bench/suite/`; live interactive benchmark comparisons, phase breakdowns, and upstream `vlang/v` tracking are published on the [Kestrel telemetry showcase](https://ulises-jeremias.github.io/kestrel/).
+Verified snapshot (`6.98 MB` stripped native `-gc none` + `jemalloc` binary compiled with Clang ThinLTO and profile-guided optimization trained on a separate 7-repo corpus; plain ThinLTO stripped binary is `6.16 MB`):
+- **`--fast --noCheck` (11/11 wins):** Wins **`11/11`** on wall time (**`0.517x` geomean**, `0.442x–0.564x`) and **`11/11`** on Peak RSS (**`0.369x` geomean**, `0.183x–0.508x`) against `ts-rattle` (`7.2.0-dev.20261208.1`).
+- **`default` mode (11 repos):** Wins **`11/11`** on Peak RSS (**`0.764x` geomean**) and **`6/11`** on wall time (**`0.978x` geomean**: `sentry 0.693x`, `t3-client-runtime 0.797x`, `t3-mobile 0.808x`, `t3-shared 0.852x`, `playwright 0.871x`, `trpc-server 0.984x`) against `ts-rattle`; wins **`5/11`** on wall time (**`1.006x` geomean**) against `Bun 1.5.0` and beats `Bun 1.5.0` on Peak RSS on `sentry` (`1,119.1` vs `1,128.7 MiB`).
+- **`--fast` mode (11 repos):** Wins **`7/11`** on Peak RSS (**`0.946x` geomean**: `vscode 1,698.6 vs 2,463.1 MiB`, `sentry 1,142.8 vs 1,603.4 MiB`, `t3-web 698.0 vs 745.1 MiB`, `t3-server 1,116.9 vs 1,122.5 MiB`, `t3-mobile 476.1 vs 523.2 MiB`, `playwright 317.8 vs 321.3 MiB`, `t3-client-runtime 298.0 vs 309.0 MiB`) and beats `ts-rattle` on wall time on `sentry` (**`0.986x`**, `1.1042s vs 1.1194s`). Profile-guided optimization beats plain ThinLTO on **`11/11`** repos (`0.933x` geomean, `+3.0%` to `+9.2%`).
+- **`--singleThreaded` mode (11 repos):** Wins `2/11` on wall time (`sentry 0.852x`, `trpc-server 0.912x`) and `5/11` on Peak RSS (`1.026x` geomean).
+- **Conformance, correctness & LSP:** `oracle-500` differential suite against `tsc 7.1.2` reaches **`448/500` (`89.6%`, `0` crashes, `0` timeouts)**, `trpc-server` reports **`0` errors** across all 3 modes (matching `ts-rattle` and `Bun 1.5.0`), ASan reports **`0` hits** on `trpc-server --fast`, `excalidraw --singleThreaded`, and `typeUsedAsValueError.ts --strict false`, and the 60-edit `vscode` incremental LSP smoke test measures **`0.59 ms/edit` median** and **`+19.02 MiB`** total RSS growth (`0.3171 MiB/edit`, `0` failures).
+- **Known remaining gaps:** `--fast` wall time trails `ts-rattle` on `t3-server` (`1.821x`), `excalidraw` (`1.700x`), `t3-web` (`1.683x`), `t3-shared` (`1.459x`), `t3-client-runtime` (`1.346x`), and `typeorm` (`1.307x`). Current `t3code` packages emit Effect `ServiceMap.Key` `TS2345` errors (`t3-shared: 102`, `t3-client-runtime: 1,091`, `t3-mobile: 1,164`, `t3-web: 2,059`, `t3-server: 3,854`), `excalidraw` reports `653–669` errors, parallel error counts show minor variance across runs on several repos, and `zod --fast` hit a `FlatSlab` virtual reserve panic during profile training.
+- **Ecosystem:** PR `#1` (`@diiviocity` SIMD scans) merged, and `11/11` upstream `vlang/v` issues and `2` direct PRs have landed in `V 0.5.3 f6e6698` (`#37714`, `#37715`, `#37716`).
+
+Interactive benchmark comparisons, phase breakdowns, and upstream `vlang/v` tracking are published on the [Kestrel telemetry showcase](https://ulises-jeremias.github.io/kestrel/).
 
 ## Upstream provenance and license
 
