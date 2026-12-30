@@ -249,6 +249,15 @@ static inline void kestrel_ebr_exit(void) {
 	}
 }
 
+static inline bool kestrel_ebr_is_pinned(void) {
+	KestrelEbrSlot* sl = kestrel_ebr_tls_slot;
+	return sl != NULL && sl->depth > 0u;
+}
+
+static inline bool kestrel_ebr_is_supported(void) {
+	return true;
+}
+
 static _Thread_local uint8_t kestrel_arena_pinned = 0;
 
 static inline bool kestrel_claim_thread_arena_pin(void) {
@@ -298,6 +307,8 @@ static inline KestrelEbrState* kestrel_ebr_alloc_state(void) {
 }
 static inline bool kestrel_ebr_enter(KestrelEbrState* st) { (void)st; return false; }
 static inline void kestrel_ebr_exit(void) {}
+static inline bool kestrel_ebr_is_pinned(void) { return false; }
+static inline bool kestrel_ebr_is_supported(void) { return false; }
 static inline bool kestrel_claim_thread_arena_pin(void) { return false; }
 static inline uint64_t kestrel_ebr_current_epoch(KestrelEbrState* st) {
 	return st ? st->global_epoch : 1ULL;

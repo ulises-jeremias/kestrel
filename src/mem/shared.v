@@ -54,7 +54,33 @@ fn C.kestrel_ebr_current_epoch(st &C.KestrelEbrState) u64
 @[noalloc]
 fn C.kestrel_ebr_quiesce(st &C.KestrelEbrState, out_cur_epoch &u64) u64
 
+@[noalloc]
+fn C.kestrel_ebr_is_pinned() bool
+
+@[noalloc]
+fn C.kestrel_ebr_is_supported() bool
+
 const g_ebr_state = unsafe { C.kestrel_ebr_alloc_state() }
+
+@[inline; noalloc]
+pub fn ebr_is_pinned() bool {
+	return C.kestrel_ebr_is_pinned()
+}
+
+@[inline; noalloc]
+pub fn ebr_is_supported() bool {
+	return C.kestrel_ebr_is_supported()
+}
+
+@[noalloc; noinline]
+fn ebr_enter_slow() {
+	C.kestrel_ebr_enter(g_ebr_state)
+}
+
+@[noalloc; noinline]
+fn ebr_exit_slow() {
+	C.kestrel_ebr_exit()
+}
 
 @[inline; noalloc]
 fn ebr_enter() {
@@ -502,9 +528,14 @@ pub fn (s &SharedHandleSet) contains(hash u32, id u32) bool {
 	if id == 0 {
 		return false
 	}
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := s.contains_inner(hash, id)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -551,9 +582,14 @@ fn (s &SharedHandleSet) contains_inner(hash u32, id u32) bool {
 // find performs a lock-free lookup matching hash and eq(existing_id). Returns 0 if absent.
 @[inline]
 pub fn (s &SharedHandleSet) find(hash u32, eq fn (u32) bool) u32 {
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := s.find_inner(hash, eq)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -597,9 +633,14 @@ fn (s &SharedHandleSet) find_inner(hash u32, eq fn (u32) bool) u32 {
 // find_ctx performs a zero-allocation lock-free lookup using a caller context pointer.
 @[inline]
 pub fn (s &SharedHandleSet) find_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool) u32 {
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := s.find_ctx_inner(hash, ctx, eq)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -646,9 +687,14 @@ pub fn (mut s SharedHandleSet) insert(hash u32, id u32) bool {
 	if id == 0 {
 		return false
 	}
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := s.insert_inner(hash, id)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -761,9 +807,14 @@ fn (mut s SharedHandleSet) find_or_insert_slow(shard_idx int, start_g u64, hash 
 // Only calls alloc_id() when hitting an empty slot (speculative-avoidance).
 @[inline]
 pub fn (mut s SharedHandleSet) find_or_insert(hash u32, eq fn (u32) bool, alloc_id fn () u32) u32 {
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := s.find_or_insert_inner(hash, eq, alloc_id)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -871,9 +922,14 @@ fn (mut s SharedHandleSet) find_or_insert_ctx_slow(shard_idx int, start_g u64, h
 // find_or_insert_ctx is the zero-closure-allocation variant of find_or_insert.
 @[inline]
 pub fn (mut s SharedHandleSet) find_or_insert_ctx(hash u32, ctx voidptr, eq fn (voidptr, u32) bool, alloc_fn fn (voidptr) u32) u32 {
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := s.find_or_insert_ctx_inner(hash, ctx, eq, alloc_fn)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -1450,9 +1506,14 @@ pub fn (m &SharedPairMap) get(key u64) ?u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		return m.get_special(key)
 	}
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := m.get_inner(key)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -1518,9 +1579,14 @@ pub fn (mut m SharedPairMap) insert_or_get(key u64, val u32) u32 {
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		return m.insert_or_get_special(key, val)
 	}
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := m.insert_or_get_inner(key, val)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 
@@ -1644,9 +1710,14 @@ pub fn (mut m SharedPairMap) reserve_or_get(key u64, ctx voidptr, create fn (voi
 	if _unlikely_(key == 0 || key >= pair_frozen_key) {
 		return m.reserve_or_get_special(key, ctx, create)
 	}
-	ebr_enter()
+	pinned := ebr_is_pinned()
+	if _unlikely_(!pinned) {
+		ebr_enter_slow()
+	}
 	res := m.reserve_or_get_inner(key, ctx, create)
-	ebr_exit()
+	if _unlikely_(!pinned) {
+		ebr_exit_slow()
+	}
 	return res
 }
 

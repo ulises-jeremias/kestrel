@@ -238,7 +238,7 @@ fn test_pr3b_physical_core_cap_and_explicit_override() {
 fn test_pr3b_long_part_unlocks_above_rem_files_2_and_top_ready_weight() {
 	mut big := strings.new_builder(32768)
 	big.write_string('// big file\n')
-	for i in 0 .. 220 {
+	for i in 0 .. 720 {
 		big.write_string('export function fn_${i}(x: number): number { const a = x + ${i}; const b = a * 2; return b - 1; }\n')
 	}
 	mut files := [Pr3bFile{
@@ -335,4 +335,167 @@ fn test_pr3b_lone_large_recheck_straggler_parity() {
 		return res
 	}()
 	assert pr3b_diag_sigs(fast_res.diagnostics) == pr3b_diag_sigs(st_res.diagnostics)
+}
+
+fn test_pr3b_long_part_sub_threshold_stmts_does_not_mask_other_work() {
+	mut files := []Pr3bFile{cap: 7}
+	for i in 0 .. 7 {
+		files << Pr3bFile{
+			name: 'f_${i}.ts'
+			src:  'export const v_${i}: number = ${i};\n'
+		}
+	}
+	mut env, mut sfs, mut bfs, mut atoms := pr3b_build_env(files, tsmod.CompilerOptions{
+		no_lib: .ts_true
+	})
+	mut queue := checker.new_file_queue(env, 8)
+	_ = queue.next() or {
+		assert false
+		return
+	}
+	assert queue.remaining_files_estimate() == 6
+
+	// Leave tracker.env nil so begin_file_stmts uses stmts.len * 256 deterministically.
+	mut tracker := checker.new_file_part_tracker(8)
+	tracker.set_queue(queue)
+	mut stmts := []mem.NodeId{cap: 160}
+	for i in 0 .. 160 {
+		stmts << mem.NodeId(i + 1)
+	}
+	_ = tracker.begin_file_stmts(0, 0, stmts) or {
+		assert false
+		return
+	}
+	mut d_items := []checker.DeferredCheckItem{cap: 60}
+	for i in 0 .. 60 {
+		d_items << checker.DeferredCheckItem{
+			node: mem.NodeId(i + 1)
+			kind: 1
+		}
+	}
+	_ = tracker.begin_deferred_nodes(1, 1, d_items) or {
+		assert false
+		return
+	}
+	// stmts score = 40960 (< 65536), deferred score = 30720 (> min_ast_score 16384).
+	// Rejecting the sub-threshold stmts job must still steal the deferred job.
+	mut stolen := tracker.try_steal_long_part(queue.remaining_cost_estimate(), queue.top_ready_weight(),
+		8) or {
+		assert false, 'expected deferred_items steal instead of masking by sub-65536 stmts'
+		return
+	}
+	assert stolen.kind == .deferred_items
+	tracker.finish_stolen_deferred_nodes(mut stolen.deferred_job.slot, [], false)
+	_, _ = tracker.end_deferred_nodes(1)
+	_, _ = tracker.end_file_stmts(0)
+	tracker.free_extra_part_slots()
+	tracker.free()
+	queue.free()
+	$if !gcboehm ? {
+		unsafe {
+			free(tracker)
+			free(queue)
+		}
+	}
+	pr3b_free_env(mut env, mut sfs, mut bfs, mut atoms)
+}
+
+fn pr3b_ebr_unpinned_stress_worker(tid int, mut shared_ctx EbrStressShared) {
+	for i in 0 .. 1600 {
+		k := u64(i + 1) | (u64(tid + 100) << 32)
+		expected_v := u32((i + 1) * 11 + tid)
+		got := shared_ctx.pair_map.insert_or_get(k, expected_v)
+		if got != expected_v {
+			mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+		}
+		if got2 := shared_ctx.pair_map.get(k) {
+			if got2 != expected_v {
+				mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+			}
+		} else {
+			mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+		}
+		h_val := u32((tid + 100) * 1600 + i + 100)
+		hs := h_val * u32(0x9e3779b9)
+		ctx_ptr := unsafe { voidptr(u64(h_val)) }
+		if shared_ctx.handle_set.find_or_insert_ctx(hs, ctx_ptr, pr3b_ebr_eq_id, pr3b_ebr_alloc_id) != h_val {
+			mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+		}
+		if !shared_ctx.handle_set.contains(hs, h_val) {
+			mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+		}
+		if shared_ctx.handle_set.find_ctx(hs, ctx_ptr, pr3b_ebr_eq_id) != h_val {
+			mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+		}
+		if shared_ctx.pair_map.reserve_or_get(k + u64(1 << 49), ctx_ptr, pr3b_ebr_create_pair) != h_val {
+			mem.atomic_fetch_add_rlx_u64(&shared_ctx.failures, 1)
+		}
+		if (i & 255) == 255 {
+			shared_ctx.pair_map.reclaim_retired()
+			shared_ctx.handle_set.reclaim_retired()
+		}
+	}
+}
+
+fn test_pr3b_ebr_is_pinned_nesting_and_lookup_skip() {
+	mut pm := mem.new_shared_pair_map_total(64)
+	mut hs := mem.new_shared_handle_set_total(64)
+	supported := mem.ebr_is_supported()
+	if supported {
+		assert !mem.ebr_is_pinned()
+	}
+	mem.ebr_enter_scope()
+	if supported {
+		assert mem.ebr_is_pinned()
+	} else {
+		assert !mem.ebr_is_pinned()
+	}
+	// Nested scope preserves pin until outermost exit
+	mem.ebr_enter_scope()
+	assert pm.insert_or_get(101, 42) == 42
+	assert (pm.get(101) or { 0 }) == 42
+	ctx_ptr := unsafe { voidptr(u64(77)) }
+	assert hs.insert(0x1234, 77)
+	assert hs.contains(0x1234, 77)
+	assert hs.find_ctx(0x1234, ctx_ptr, pr3b_ebr_eq_id) == 77
+	if supported {
+		assert mem.ebr_is_pinned()
+	}
+	mem.ebr_exit_scope()
+	if supported {
+		assert mem.ebr_is_pinned()
+	}
+	mem.ebr_exit_scope()
+	if supported {
+		assert !mem.ebr_is_pinned()
+	}
+	// Direct unpinned lookups and writes across concurrent table growth & reclaim remain safe.
+	assert (pm.get(101) or { 0 }) == 42
+	assert hs.contains(0x1234, 77)
+	mut shared_ctx := &EbrStressShared{
+		pair_map:   pm
+		handle_set: hs
+	}
+	mut threads := []thread{cap: 4}
+	for tid in 0 .. 2 {
+		threads << spawn pr3b_ebr_stress_worker(tid, mut shared_ctx)
+		threads << spawn pr3b_ebr_unpinned_stress_worker(tid, mut shared_ctx)
+	}
+	for th in threads {
+		th.wait()
+	}
+	pm.reclaim_retired()
+	hs.reclaim_retired()
+	assert shared_ctx.failures == 0
+	assert pm.count() == 1 + 2 * 2400 * 2 + 2 * 1600 * 2
+	assert hs.count() == 1 + 2 * 2400 + 2 * 1600
+	pm.free()
+	hs.free()
+	$if !gcboehm ? {
+		unsafe {
+			free(pm)
+			free(hs)
+			free(shared_ctx)
+		}
+	}
 }

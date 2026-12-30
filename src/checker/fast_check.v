@@ -2429,8 +2429,11 @@ pub fn (mut t FilePartTracker) try_steal_long_part(rem_q_cost u64, top_q_weight 
 	} else if min_ast_score < 4096 {
 		min_ast_score = 4096
 	}
-	allow_stmts := true
-	kind, idx, score := t.pick_best_work(min_ast_score, true, false, allow_stmts)
+	allow_stmts := rem_files <= 2 || rem_files <= int(threads)
+	mut kind, mut idx, mut score := t.pick_best_work(min_ast_score, true, false, allow_stmts)
+	if idx >= 0 && rem_files > 2 && kind == .stmts && score < 65536 {
+		kind, idx, score = t.pick_best_work(min_ast_score, true, false, false)
+	}
 	if idx >= 0 && score > min_ast_score {
 		if w := t.try_claim_work(kind, idx) {
 			return w
@@ -3310,6 +3313,7 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 @[inline]
 fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, worker_id int) {
 	mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
+	mem.ebr_enter_scope()
 	match w.kind {
 		.stmts {
 			$if kestrel_prof ? {
@@ -3344,6 +3348,7 @@ fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, work
 			c.check_deferred_nodes_stolen(mut w.deferred_job, s.tracker)
 		}
 	}
+	mem.ebr_exit_scope()
 }
 
 fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
@@ -3412,6 +3417,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		n_batch := s.queue.next_batch(mut batch)
 		if n_batch > 0 {
 			mut done_cnt := 0
+			mem.ebr_enter_scope()
 			for bi in 0 .. n_batch {
 				if !isnil(s.cancel) && s.cancel.is_cancelled() {
 					break
@@ -3444,6 +3450,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				}
 				done_cnt++
 			}
+			mem.ebr_exit_scope()
 			if done_cnt > 0 {
 				s.queue.done_batch(&batch[0], done_cnt)
 				bd := mem.atomic_add_acq_rel_u64(&s.batches_done, 1)
@@ -3463,16 +3470,24 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 			if s.queue.threads < 6 {
 				if mut job := s.tracker.try_steal_stmts() {
 					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
+					mem.ebr_enter_scope()
 					c.check_source_file_stolen(job.file_idx, mut job.slot, s.tracker)
+					mem.ebr_exit_scope()
 				} else if mut cjob := s.tracker.try_steal_class_members() {
 					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
+					mem.ebr_enter_scope()
 					c.check_class_members_stolen(mut cjob, s.tracker)
+					mem.ebr_exit_scope()
 				} else if mut bjob := s.tracker.try_steal_block_stmts() {
 					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
+					mem.ebr_enter_scope()
 					c.check_block_stmts_stolen(mut bjob, s.tracker)
+					mem.ebr_exit_scope()
 				} else if mut djob := s.tracker.try_steal_deferred_nodes() {
 					mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
+					mem.ebr_enter_scope()
 					c.check_deferred_nodes_stolen(mut djob, s.tracker)
+					mem.ebr_exit_scope()
 				} else {
 					break
 				}
