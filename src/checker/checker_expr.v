@@ -8796,9 +8796,12 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	mut rm_fw_claimed := false
 	mut rm_fw_ptr := unsafe { &FactsInWork(nil) }
 	rm_fact := u64(ty) | (u64(1) << 38)
+	rm_count := c.resolving_members.count()
+	want_rm_fw := (rm_count == 0 && (own_props_cap >= 8 || sym_decls.len >= 2 || has_heritage_rm))
+		|| (rm_count > 0 && rm_count <= 4 && (own_props_cap >= 16 || sym_decls.len >= 2))
 	if c.store.shared && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
-		&& c.worker_id >= 0 && c.worker_id < 64 && c.resolving_members.count() == 0
-		&& !c.is_part_worker && (own_props_cap >= 8 || sym_decls.len >= 2 || has_heritage_rm) {
+		&& c.worker_id >= 0 && c.worker_id < 64 && !c.is_part_worker && !c.in_variance_probe
+		&& want_rm_fw {
 		rm_fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
 		rm_fw_claimed = rm_fw_ptr.begin(rm_fact, u64(c.worker_id + 1) << 40, c.cancel)
 		mid2 := c.store.get_members_id(ty)
@@ -8943,9 +8946,24 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	mut res_rm := unsafe { &ResolvedMembers(nil) }
 	if has_unshared_tp || c.rules.limit_seq != limit0
 		|| (incomplete_base && c.resolving_members.count() > 0) {
-		res_rm = c.store.alloc_temp_members_for_cycle_full(props, calls, ctors, indices)
-		if rm_fw_claimed {
-			rm_fw_ptr.end(rm_fact, true)
+		if !has_unshared_tp {
+			existing_mid := c.store.get_members_id(ty)
+			if existing_mid != 0 {
+				res_rm = c.store.members.get(existing_mid)
+				if rm_fw_claimed {
+					rm_fw_ptr.end(rm_fact, false)
+				}
+			} else {
+				res_rm = c.store.alloc_temp_members_for_cycle_full(props, calls, ctors, indices)
+				if rm_fw_claimed {
+					rm_fw_ptr.end(rm_fact, c.rules.limit_seq != limit0)
+				}
+			}
+		} else {
+			res_rm = c.store.alloc_temp_members_for_cycle_full(props, calls, ctors, indices)
+			if rm_fw_claimed {
+				rm_fw_ptr.end(rm_fact, true)
+			}
 		}
 	} else {
 		res_rm = c.store.publish_members(ty, props, calls, ctors, indices)
@@ -9214,9 +9232,11 @@ fn (mut c Checker) get_type_of_property_or_accessor_decl(node mem.NodeId) mem.Ty
 		if body != mem.nil_node_id {
 			gkey := node_key(c.sf.file_id, node)
 			if !c.resolving_type_nodes.contains(gkey) {
+				get_prev_sup := c.suppress_errors
 				can_share_get_ret := c.store.shared && !c.sf.is_declaration_file
 					&& !isnil(c.shared_sig_decl_cache)
-					&& !(c.suppress_errors && !c.is_part_worker)
+					&& !(get_prev_sup && !c.is_part_worker)
+					&& !c.in_variance_probe
 					&& c.contextual_type_stack.count() == 0
 					&& c.active_fn_expr_nodes.len == 0
 					&& u32(node) > 0 && u32(node) < 0x4000_0000
@@ -9241,7 +9261,8 @@ fn (mut c Checker) get_type_of_property_or_accessor_decl(node mem.NodeId) mem.Ty
 				mut get_fw_claimed := false
 				mut get_fw_ptr := unsafe { &FactsInWork(nil) }
 				mut get_fact := u64(0)
-				if can_share_get_ret && (c.sf.end(node) - c.sf.pos(node)) >= 128
+				if can_share_get_ret && !get_prev_sup && c.resolving_declared_symbols.count() == 0
+					&& (c.sf.end(node) - c.sf.pos(node)) >= 128
 					&& !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
 					&& c.worker_id >= 0 && c.worker_id < 64 && u32(c.sf.file_id) < 32768
 					&& u32(node) < 0x400000 && c.resolving_members.count() == 0 {
@@ -9272,9 +9293,11 @@ fn (mut c Checker) get_type_of_property_or_accessor_decl(node mem.NodeId) mem.Ty
 				c.suppressed_diag_hit = prev_hit || c.suppressed_diag_hit
 				c.resolving_type_nodes.delete(gkey)
 				mut get_did_publish := false
-				if can_share_get_ret && c.rules.limit_seq == get_lim0
+				if can_share_get_ret && !get_prev_sup && !c.in_variance_probe
+					&& c.resolving_declared_symbols.count() == 0
+					&& c.rules.limit_seq == get_lim0
 					&& c.def_cycle_seq == get_dseq0 && c.rules.cycle_seq == get_cseq0
-					&& ret_ty != mem.nil_type_id
+					&& ret_ty != mem.nil_type_id && ret_ty != c.store.resolving_type
 					&& c.type_safe_for_shared_dts_depth(ret_ty, 0) {
 					ret_ty = mem.TypeId(c.shared_sig_decl_cache.insert_or_get(get_ret_kkey,
 						u32(ret_ty)))
@@ -10161,15 +10184,19 @@ fn (c &Checker) is_context_free_sig_decl(decl mem.NodeId) bool {
 fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_params []SignatureParam, ctx_ret mem.TypeId, skip_body_ret bool) mem.SignatureId {
 	can_cache_local := ctx_params.len == 0 && ctx_ret == mem.nil_type_id && !skip_body_ret
 		&& u32(decl) > 0 && u32(decl) < 0x4000_0000
+	has_no_body := c.sf.tree.body_of(decl) == mem.nil_node_id
 	can_share_dts := can_cache_local && c.store.shared && c.sf.is_declaration_file
-		&& !isnil(c.store.shared_dts_node_types) && c.sf.tree.body_of(decl) == mem.nil_node_id
+		&& !isnil(c.store.shared_dts_node_types) && has_no_body
 	is_probe_suppress := c.suppress_errors && !c.is_part_worker
+	is_ctx_free_env := c.contextual_type_stack.count() == 0 && c.active_fn_expr_nodes.len == 0
+	is_bodyless_ctx_free := has_no_body
+		&& (c.sf.kind(decl) in [.method_signature, .call_signature, .construct_signature]
+			|| !c.has_untyped_param_init(decl))
 	can_read_sig_decl := can_cache_local && c.store.shared && !c.sf.is_declaration_file
 		&& !isnil(c.shared_sig_decl_cache) && !is_probe_suppress
-		&& c.contextual_type_stack.count() == 0 && c.active_fn_expr_nodes.len == 0
+		&& (is_ctx_free_env || is_bodyless_ctx_free)
 		&& c.is_context_free_sig_decl(decl)
-	has_explicit_ret_or_nobody := c.sf.tree.type_of(decl) != mem.nil_node_id
-		|| c.sf.tree.body_of(decl) == mem.nil_node_id
+	has_explicit_ret_or_nobody := c.sf.tree.type_of(decl) != mem.nil_node_id || has_no_body
 	can_share_sig_decl := can_read_sig_decl
 		&& (!c.is_part_worker || has_explicit_ret_or_nobody)
 	sig_cache_node := mem.NodeId(u32(decl) | u32(0x4000_0000))
@@ -10199,15 +10226,28 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 	mut sig_fw_claimed := false
 	mut sig_fw_ptr := unsafe { &FactsInWork(nil) }
 	mut sig_fact := u64(0)
-	if can_share_sig_decl && c.sf.tree.body_of(decl) != mem.nil_node_id
+	can_fw_dts := can_share_dts && (c.sf.end(decl) - c.sf.pos(decl)) >= 256
+	can_fw_src := can_share_sig_decl && !has_no_body
 		&& c.sf.tree.type_of(decl) == mem.nil_node_id && (c.sf.end(decl) - c.sf.pos(decl)) >= 256
+	if (can_fw_dts || can_fw_src) && (!can_fw_src || (!c.suppress_errors && c.resolving_declared_symbols.count() == 0))
+		&& !c.in_variance_probe && c.resolving_members.count() == 0
 		&& !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0 && c.worker_id >= 0
-		&& c.worker_id < 64 && u32(c.sf.file_id) < 65536 && u32(decl) < 0x400000
-		&& c.resolving_members.count() == 0 {
+		&& c.worker_id < 64 && u32(c.sf.file_id) < 65536 && u32(decl) < 0x400000 {
 		sig_fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
 		sig_fact = (u64(3) << 38) | (u64(u32(c.sf.file_id) & 0xffff) << 22) | u64(u32(decl) & 0x3fffff)
 		sig_fw_claimed = sig_fw_ptr.begin(sig_fact, u64(c.worker_id + 1) << 40, c.cancel)
-		if sc_u32_2 := c.shared_sig_decl_cache.get(sig_kkey) {
+		if can_share_dts {
+			if dts_sig_ty2 := c.store.get_dts_node_type(c.sf.file_id, sig_cache_node) {
+				dts_sig2 := mem.SignatureId(u32(dts_sig_ty2))
+				if c.sig_matches_worker_for_shared_dts_depth(dts_sig2, 0) {
+					if sig_fw_claimed {
+						sig_fw_ptr.end(sig_fact, false)
+					}
+					c.fast_node_types.set(sig_kkey, dts_sig_ty2)
+					return dts_sig2
+				}
+			}
+		} else if sc_u32_2 := c.shared_sig_decl_cache.get(sig_kkey) {
 			sc_sig2 := mem.SignatureId(sc_u32_2)
 			if c.sig_matches_worker_for_shared_dts_depth(sc_sig2, 0) {
 				if sig_fw_claimed {
@@ -10224,18 +10264,23 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 	mut final_sig := c.build_signature_from_declaration_worker(decl, ctx_params, ctx_ret,
 		skip_body_ret)
 	mut sig_did_publish := false
+	can_publish_sig_clean := !c.suppress_errors && !c.in_variance_probe
+		&& c.resolving_declared_symbols.count() == 0
 	if can_cache_local && c.rules.limit_seq == n_lim0 && c.def_cycle_seq == n_dseq0
 		&& c.rules.cycle_seq == n_cseq0 {
-		if can_share_dts && c.sig_safe_for_shared_dts_depth(final_sig, 0) {
+		if can_share_dts && !c.in_variance_probe
+			&& c.sig_safe_for_shared_dts_depth(final_sig, 0) {
 			winner_ty := c.store.insert_dts_node_type(c.sf.file_id, sig_cache_node, mem.TypeId(final_sig))
 			final_sig = mem.SignatureId(u32(winner_ty))
 			c.fast_node_types.set(sig_kkey, winner_ty)
-		} else if can_share_sig_decl && c.sig_safe_for_shared_dts_depth(final_sig, 0) {
+			sig_did_publish = true
+		} else if can_share_sig_decl && can_publish_sig_clean
+			&& c.sig_safe_for_shared_dts_depth(final_sig, 0) {
 			winner_u32 := c.shared_sig_decl_cache.insert_or_get(sig_kkey, u32(final_sig))
 			final_sig = mem.SignatureId(winner_u32)
 			c.fast_node_types.set(sig_kkey, mem.TypeId(winner_u32))
 			sig_did_publish = true
-		} else if !c.suppress_errors {
+		} else if !c.suppress_errors && !c.in_variance_probe {
 			c.fast_node_types.set(sig_kkey, mem.TypeId(final_sig))
 		}
 	}
@@ -10468,7 +10513,9 @@ fn (mut c Checker) build_signature_from_declaration_worker(decl mem.NodeId, ctx_
 				mut ret_fw_claimed := false
 				mut ret_fw_ptr := unsafe { &FactsInWork(nil) }
 				mut ret_fact := u64(0)
-				if can_share_sig_ret && (c.sf.end(decl) - c.sf.pos(decl)) >= 128
+				if can_share_sig_ret && !c.suppress_errors && !c.in_variance_probe
+					&& c.resolving_declared_symbols.count() == 0
+					&& (c.sf.end(decl) - c.sf.pos(decl)) >= 128
 					&& !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0
 					&& c.worker_id >= 0 && c.worker_id < 64 && u32(c.sf.file_id) < 32768
 					&& u32(decl) < 0x400000 && c.resolving_members.count() == 0 {
@@ -10496,6 +10543,9 @@ fn (mut c Checker) build_signature_from_declaration_worker(decl mem.NodeId, ctx_
 					ret_ty = c.infer_return_type_from_body(decl, body, ctx_ret)
 					mut ret_did_publish := false
 					if can_share_sig_ret && (!c.is_part_worker || c.sf.kind(body) == .block)
+						&& !c.suppress_errors && !c.in_variance_probe
+						&& c.resolving_declared_symbols.count() == 0
+						&& ret_ty != mem.nil_type_id && ret_ty != c.store.resolving_type
 						&& c.rules.limit_seq == ret_lim0 && c.def_cycle_seq == ret_dseq0
 						&& c.rules.cycle_seq == ret_cseq0
 						&& c.type_safe_for_shared_dts_depth(ret_ty, 0) {
