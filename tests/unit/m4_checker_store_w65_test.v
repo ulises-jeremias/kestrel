@@ -37,7 +37,7 @@ fn test_w65_2m_aligned_arena_and_thp_slabs() {
 		assert (u64(st_big.type_lists.base) & (mem.thp_page_bytes - 1)) == 0
 		assert (u64(st_big.props.base) & (mem.thp_page_bytes - 1)) == 0
 		assert (u64(st_big.members.base) & (mem.thp_page_bytes - 1)) == 0
-		assert st_big.types.committed_bytes == 65536
+		assert st_big.types.committed_bytes == mem.thp_page_bytes
 		assert st_big.types.step_bytes == 524_288
 		// Grow past initial 2 MiB (43690 TypeData items * 48B = 2,097,120B)
 		for _ in 0 .. 45000 {

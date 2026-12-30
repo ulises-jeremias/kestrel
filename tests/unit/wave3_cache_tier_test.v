@@ -112,10 +112,10 @@ fn test_w3c_shared_anon_obj_cache_dedup_and_flags_isolation() {
 	assert !created_fresh2
 	assert fresh_tid2 == fresh_tid
 
-	// props_len > 16 intentionally bypasses shared_anon_obj_cache (avoids excalidraw
+	// props_len > 24 intentionally bypasses shared_anon_obj_cache (avoids excalidraw
 	// intersection-order blowup) while still sharing canonical members_id.
-	mut big_props := []checker.PropertyInfo{cap: 17}
-	for i in 0 .. 17 {
+	mut big_props := []checker.PropertyInfo{cap: 25}
+	for i in 0 .. 25 {
 		big_props << checker.PropertyInfo{
 			name_atom: atoms.intern('p${i}')
 			prop_type: st.number_type

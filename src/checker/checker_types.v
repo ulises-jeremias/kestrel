@@ -21639,8 +21639,16 @@ fn (mut c Checker) write_object_to_builder(mut sb strings.Builder, ty mem.TypeId
 		sym := c.env.get_symbol_compact(d.symbol)
 		if (sym.flags & (binder.sym_class | binder.sym_enum | binder.sym_value_module | binder.sym_namespace_module)) != 0
 			&& (sym.flags & binder.sym_type_alias) == 0 {
-			sb.write_string('typeof ')
-			sb.write_string(c.format_symbol_display_name(d.symbol))
+			name := c.format_symbol_display_name(d.symbol)
+			if (sym.flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0
+				&& name.len >= 2 && name[0] == `"` && name[name.len - 1] == `"` {
+				sb.write_string('typeof import(')
+				sb.write_string(name)
+				sb.write_u8(`)`)
+			} else {
+				sb.write_string('typeof ')
+				sb.write_string(name)
+			}
 			return
 		}
 	}
