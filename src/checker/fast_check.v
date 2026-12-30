@@ -2816,7 +2816,432 @@ mut:
 	clear_leaf_text      bool
 	has_release          bool
 	skip_teardown        bool
-	in_flight            &u64 = unsafe { nil }
+	in_flight            &u64            = unsafe { nil }
+	scc_plan             &SccReleasePlan = unsafe { nil }
+}
+
+// ============================================================================
+// Tarjan-SCC Condensed DAG Progressive Release
+// ============================================================================
+
+@[nocopy]
+pub struct SccReleasePlan {
+pub mut:
+	file_count           int
+	scc_count            int
+	pinned_scc_count     int
+	eligible_file_count  int
+	scc_of_file          []int
+	releasable_file      []bool
+	scc_member_offs      []int
+	scc_members          []int
+	scc_edge_offs        []int
+	scc_out_edges        []int
+	scc_in_deg           []u32
+	scc_pinned           []bool
+	scc_state            &u64 = unsafe { nil }
+	file_settled_emitted &u64 = unsafe { nil }
+	file_released        &u64 = unsafe { nil }
+	released_count       u64
+	released_non_leaf    u64
+}
+
+struct SccPlanRegEntry {
+mut:
+	env_key u64
+	plan    voidptr
+}
+
+struct SccPlanRegistry {
+mut:
+	mu      C.pthread_mutex_t
+	count   u64
+	entries &SccPlanRegEntry = unsafe { nil }
+	cap     int
+}
+
+fn new_scc_plan_registry() &SccPlanRegistry {
+	init_cap := 64
+	mut r := &SccPlanRegistry{
+		entries: mem.alloc_noscan_array[SccPlanRegEntry](init_cap)
+		cap:     init_cap
+	}
+	unsafe {
+		C.pthread_mutex_init(&r.mu, nil)
+	}
+	return r
+}
+
+const g_scc_plan_registry = new_scc_plan_registry()
+
+@[inline; noalloc]
+fn atomic_sub_u64_full(ptr &u64, delta u64) u64 {
+	mut cur := mem.atomic_load_acq_u64(ptr)
+	for {
+		next := cur - delta
+		if mem.atomic_cas_acq_rel_u64(ptr, cur, next) {
+			return next
+		}
+		cur = mem.atomic_load_acq_u64(ptr)
+	}
+	return 0
+}
+
+@[inline; noalloc]
+fn try_claim_bit_u64(bits &u64, idx int) bool {
+	word_ptr := unsafe { bits + (idx >> 6) }
+	mask := u64(1) << u64(idx & 63)
+	return (mem.atomic_fetch_or_acq_rel_u64(word_ptr, mask) & mask) == 0
+}
+
+// register_scc_release_plan associates a Tarjan-SCC release plan with `env`
+// for consumption by the immediately following fast-check run on `env`.
+pub fn register_scc_release_plan(env &ProgramEnv, plan &SccReleasePlan) {
+	if isnil(env) || isnil(plan) {
+		return
+	}
+	key := u64(voidptr(env))
+	mut reg := unsafe { g_scc_plan_registry }
+	unsafe { C.pthread_mutex_lock(&reg.mu) }
+	for i in 0 .. reg.cap {
+		if unsafe { reg.entries[i].env_key == key } {
+			unsafe {
+				reg.entries[i].plan = voidptr(plan)
+			}
+			unsafe { C.pthread_mutex_unlock(&reg.mu) }
+			return
+		}
+	}
+	for i in 0 .. reg.cap {
+		if unsafe { reg.entries[i].env_key == 0 } {
+			unsafe {
+				reg.entries[i].env_key = key
+				reg.entries[i].plan = voidptr(plan)
+			}
+			mem.atomic_add_acq_rel_u64(&reg.count, 1)
+			unsafe { C.pthread_mutex_unlock(&reg.mu) }
+			return
+		}
+	}
+	old_cap := reg.cap
+	new_cap := old_cap * 2
+	mut next_entries := mem.alloc_noscan_array[SccPlanRegEntry](new_cap)
+	unsafe {
+		C.memcpy(next_entries, reg.entries, u64(old_cap) * sizeof(SccPlanRegEntry))
+		mem.free_noscan(reg.entries)
+		reg.entries = next_entries
+		reg.cap = new_cap
+		reg.entries[old_cap].env_key = key
+		reg.entries[old_cap].plan = voidptr(plan)
+	}
+	mem.atomic_add_acq_rel_u64(&reg.count, 1)
+	unsafe { C.pthread_mutex_unlock(&reg.mu) }
+}
+
+fn take_scc_release_plan(env &ProgramEnv) ?&SccReleasePlan {
+	if isnil(env) || mem.atomic_load_acq_u64(&g_scc_plan_registry.count) == 0 {
+		return none
+	}
+	key := u64(voidptr(env))
+	mut reg := unsafe { g_scc_plan_registry }
+	unsafe { C.pthread_mutex_lock(&reg.mu) }
+	for i in 0 .. reg.cap {
+		if unsafe { reg.entries[i].env_key == key } {
+			ptr := unsafe { reg.entries[i].plan }
+			unsafe {
+				reg.entries[i].env_key = 0
+				reg.entries[i].plan = nil
+			}
+			mem.atomic_sub_acq_rel_u64(&reg.count, 1)
+			unsafe { C.pthread_mutex_unlock(&reg.mu) }
+			if isnil(ptr) {
+				return none
+			}
+			return unsafe { &SccReleasePlan(ptr) }
+		}
+	}
+	unsafe { C.pthread_mutex_unlock(&reg.mu) }
+	return none
+}
+
+// clear_scc_release_plan removes any unconsumed plan registered for `env`.
+// Returns true if an unconsumed plan was removed (caller retains ownership).
+pub fn clear_scc_release_plan(env &ProgramEnv) bool {
+	if _ := take_scc_release_plan(env) {
+		return true
+	}
+	return false
+}
+
+// build_scc_release_plan runs iterative O(V+E) Tarjan SCC condensation over the
+// forward import graph (edge_offs/edge_dsts, where u -> v means u imports/depends on v).
+@[direct_array_access]
+pub fn build_scc_release_plan(file_count int, edge_offs []int, edge_dsts []int, releasable_file []bool, global_emitter []bool) &SccReleasePlan {
+	if file_count <= 0 || edge_offs.len < file_count + 1 {
+		return &SccReleasePlan{}
+	}
+	n := file_count
+	mut next_index := 0
+	mut cur_scc := 0
+	mut index_arr := []int{len: n, init: -1}
+	mut lowlink := []int{len: n}
+	mut on_stack := []bool{len: n}
+	mut scc_of_file := []int{len: n, init: -1}
+	mut tarjan_stack := []int{cap: n}
+	mut call_node := []int{cap: 64}
+	mut call_edge := []int{cap: 64}
+
+	for root in 0 .. n {
+		if index_arr[root] != -1 {
+			continue
+		}
+		index_arr[root] = next_index
+		lowlink[root] = next_index
+		next_index++
+		tarjan_stack << root
+		on_stack[root] = true
+		call_node << root
+		call_edge << edge_offs[root]
+
+		for call_node.len > 0 {
+			top := call_node.len - 1
+			v := call_node[top]
+			ei := call_edge[top]
+			e_end := edge_offs[v + 1]
+			if ei < e_end {
+				call_edge[top] = ei + 1
+				w := edge_dsts[ei]
+				if w < 0 || w >= n || w == v {
+					continue
+				}
+				if index_arr[w] == -1 {
+					index_arr[w] = next_index
+					lowlink[w] = next_index
+					next_index++
+					tarjan_stack << w
+					on_stack[w] = true
+					call_node << w
+					call_edge << edge_offs[w]
+				} else if on_stack[w] && index_arr[w] < lowlink[v] {
+					lowlink[v] = index_arr[w]
+				}
+			} else {
+				call_node.delete_last()
+				call_edge.delete_last()
+				if lowlink[v] == index_arr[v] {
+					for {
+						w := tarjan_stack.pop()
+						on_stack[w] = false
+						scc_of_file[w] = cur_scc
+						if w == v {
+							break
+						}
+					}
+					cur_scc++
+				}
+				if call_node.len > 0 {
+					parent := call_node[call_node.len - 1]
+					if lowlink[v] < lowlink[parent] {
+						lowlink[parent] = lowlink[v]
+					}
+				}
+			}
+		}
+	}
+	unsafe {
+		index_arr.free()
+		lowlink.free()
+		on_stack.free()
+		tarjan_stack.free()
+		call_node.free()
+		call_edge.free()
+	}
+
+	scc_cnt := cur_scc
+	mut scc_sizes := []int{len: scc_cnt}
+	mut rel_copy := []bool{len: n}
+	mut eligible_cnt := 0
+	mut scc_pinned := []bool{len: scc_cnt}
+	mut pinned_cnt := 0
+	for fi in 0 .. n {
+		u := scc_of_file[fi]
+		scc_sizes[u]++
+		if fi < releasable_file.len && releasable_file[fi] {
+			rel_copy[fi] = true
+			eligible_cnt++
+		}
+		if fi < global_emitter.len && global_emitter[fi] && !scc_pinned[u] {
+			scc_pinned[u] = true
+			pinned_cnt++
+		}
+	}
+	mut scc_member_offs := []int{len: scc_cnt + 1}
+	mut member_write := []int{len: scc_cnt}
+	for u in 0 .. scc_cnt {
+		scc_member_offs[u + 1] = scc_member_offs[u] + scc_sizes[u]
+		member_write[u] = scc_member_offs[u]
+	}
+	mut scc_members := []int{len: n}
+	for fi in 0 .. n {
+		u := scc_of_file[fi]
+		pos := member_write[u]
+		scc_members[pos] = fi
+		member_write[u] = pos + 1
+	}
+	unsafe {
+		scc_sizes.free()
+		member_write.free()
+	}
+
+	mut scc_edge_offs := []int{len: scc_cnt + 1}
+	mut scc_out_edges := []int{cap: if edge_dsts.len < scc_cnt { edge_dsts.len } else { scc_cnt }}
+	mut scc_in_deg := []u32{len: scc_cnt}
+	mut seen_stamp := []int{len: scc_cnt}
+	for u in 0 .. scc_cnt {
+		scc_edge_offs[u] = scc_out_edges.len
+		stamp := u + 1
+		m_start := scc_member_offs[u]
+		m_end := scc_member_offs[u + 1]
+		for mi in m_start .. m_end {
+			fi := scc_members[mi]
+			e_start := edge_offs[fi]
+			e_end := edge_offs[fi + 1]
+			for ei in e_start .. e_end {
+				dst_fi := edge_dsts[ei]
+				if dst_fi < 0 || dst_fi >= n {
+					continue
+				}
+				v := scc_of_file[dst_fi]
+				if v != u && seen_stamp[v] != stamp {
+					seen_stamp[v] = stamp
+					scc_out_edges << v
+					scc_in_deg[v]++
+				}
+			}
+		}
+	}
+	scc_edge_offs[scc_cnt] = scc_out_edges.len
+	unsafe {
+		seen_stamp.free()
+	}
+
+	return &SccReleasePlan{
+		file_count:          n
+		scc_count:           scc_cnt
+		pinned_scc_count:    pinned_cnt
+		eligible_file_count: eligible_cnt
+		scc_of_file:         scc_of_file
+		releasable_file:     rel_copy
+		scc_member_offs:     scc_member_offs
+		scc_members:         scc_members
+		scc_edge_offs:       scc_edge_offs
+		scc_out_edges:       scc_out_edges
+		scc_in_deg:          scc_in_deg
+		scc_pinned:          scc_pinned
+	}
+}
+
+fn (mut p SccReleasePlan) free_runtime() {
+	unsafe {
+		if !isnil(p.scc_state) {
+			mem.free_noscan(p.scc_state)
+			p.scc_state = nil
+		}
+		if !isnil(p.file_settled_emitted) {
+			mem.free_noscan(p.file_settled_emitted)
+			p.file_settled_emitted = nil
+		}
+		if !isnil(p.file_released) {
+			mem.free_noscan(p.file_released)
+			p.file_released = nil
+		}
+	}
+}
+
+@[direct_array_access]
+fn (mut p SccReleasePlan) init_runtime(env &ProgramEnv) {
+	p.free_runtime()
+	p.released_count = 0
+	p.released_non_leaf = 0
+	if p.scc_count <= 0 || p.file_count <= 0 {
+		return
+	}
+	p.scc_state = mem.alloc_noscan_array[u64](p.scc_count)
+	words := (p.file_count + 63) >> 6
+	p.file_settled_emitted = mem.alloc_noscan_array[u64](words)
+	p.file_released = mem.alloc_noscan_array[u64](words)
+	for u in 0 .. p.scc_count {
+		mut unsettled := u64(0)
+		if p.scc_pinned[u] {
+			unsettled = 1
+		} else {
+			m_start := p.scc_member_offs[u]
+			m_end := p.scc_member_offs[u + 1]
+			for mi in m_start .. m_end {
+				fi := p.scc_members[mi]
+				if fi >= 0 && fi < env.files.len && !isnil(env.files[fi])
+					&& !should_skip_queue_file(env, env.files[fi]) {
+					unsettled++
+				}
+			}
+		}
+		unsafe {
+			p.scc_state[u] = (u64(p.scc_in_deg[u]) << 32) | unsettled
+		}
+	}
+}
+
+pub fn (p &SccReleasePlan) is_file_released(fidx int) bool {
+	if isnil(p) || isnil(p.file_released) || fidx < 0 || fidx >= p.file_count {
+		return false
+	}
+	word := mem.atomic_load_acq_u64(unsafe { p.file_released + (fidx >> 6) })
+	return (word & (u64(1) << u64(fidx & 63))) != 0
+}
+
+pub fn (mut p SccReleasePlan) free() {
+	if isnil(p) {
+		return
+	}
+	p.free_runtime()
+	unsafe {
+		if p.scc_of_file.cap > 0 {
+			p.scc_of_file.free()
+			p.scc_of_file = []int{}
+		}
+		if p.releasable_file.cap > 0 {
+			p.releasable_file.free()
+			p.releasable_file = []bool{}
+		}
+		if p.scc_member_offs.cap > 0 {
+			p.scc_member_offs.free()
+			p.scc_member_offs = []int{}
+		}
+		if p.scc_members.cap > 0 {
+			p.scc_members.free()
+			p.scc_members = []int{}
+		}
+		if p.scc_edge_offs.cap > 0 {
+			p.scc_edge_offs.free()
+			p.scc_edge_offs = []int{}
+		}
+		if p.scc_out_edges.cap > 0 {
+			p.scc_out_edges.free()
+			p.scc_out_edges = []int{}
+		}
+		if p.scc_in_deg.cap > 0 {
+			p.scc_in_deg.free()
+			p.scc_in_deg = []u32{}
+		}
+		if p.scc_pinned.cap > 0 {
+			p.scc_pinned.free()
+			p.scc_pinned = []bool{}
+		}
+	}
+	p.file_count = 0
+	p.scc_count = 0
+	p.pinned_scc_count = 0
+	p.eligible_file_count = 0
 }
 
 fn is_flow_release_eligible(env &ProgramEnv, i int) bool {
@@ -2859,6 +3284,96 @@ fn release_file_flows_in_env(env &ProgramEnv, fi int) {
 	}
 }
 
+@[direct_array_access]
+fn (mut s FastWorkerShared) cascade_release_scc_roots(roots []int) {
+	if isnil(s.scc_plan) || roots.len == 0 {
+		return
+	}
+	mut plan := s.scc_plan
+	mut stack := roots.clone()
+	defer {
+		unsafe {
+			stack.free()
+		}
+	}
+	for stack.len > 0 {
+		cur := stack.pop()
+		if cur < 0 || cur >= plan.scc_count || plan.scc_pinned[cur] {
+			continue
+		}
+		m_start := plan.scc_member_offs[cur]
+		m_end := plan.scc_member_offs[cur + 1]
+		for mi in m_start .. m_end {
+			fi := plan.scc_members[mi]
+			if fi >= 0 && fi < plan.file_count && plan.releasable_file[fi]
+				&& try_claim_bit_u64(plan.file_released, fi) {
+				release_checked_file_in_env(s.env, fi, s.clear_leaf_text)
+				mem.atomic_fetch_add_rlx_u64(&plan.released_count, 1)
+				is_leaf := fi < s.leaf_release_allowed.len && s.leaf_release_allowed[fi]
+				if !is_leaf {
+					mem.atomic_fetch_add_rlx_u64(&plan.released_non_leaf, 1)
+				}
+			}
+		}
+		e_start := plan.scc_edge_offs[cur]
+		e_end := plan.scc_edge_offs[cur + 1]
+		for ei in e_start .. e_end {
+			v := plan.scc_out_edges[ei]
+			if atomic_sub_u64_full(unsafe { plan.scc_state + v }, u64(1) << 32) == 0 {
+				stack << v
+			}
+		}
+	}
+}
+
+fn (mut s FastWorkerShared) cascade_release_scc(start_u int) {
+	mut roots := [start_u]
+	s.cascade_release_scc_roots(roots)
+	unsafe {
+		roots.free()
+	}
+}
+
+fn (mut s FastWorkerShared) release_initial_zero_sccs() {
+	if isnil(s.scc_plan) {
+		return
+	}
+	plan := s.scc_plan
+	mut roots := []int{}
+	for u in 0 .. plan.scc_count {
+		if !plan.scc_pinned[u] && mem.atomic_load_acq_u64(unsafe { plan.scc_state + u }) == 0 {
+			roots << u
+		}
+	}
+	if roots.len > 0 {
+		s.cascade_release_scc_roots(roots)
+	}
+	unsafe {
+		roots.free()
+	}
+}
+
+fn (mut s FastWorkerShared) mark_file_settled(fidx int) {
+	if fidx < 0 {
+		return
+	}
+	if !isnil(s.scc_plan) {
+		mut plan := s.scc_plan
+		if fidx >= plan.file_count || !try_claim_bit_u64(plan.file_settled_emitted, fidx) {
+			return
+		}
+		u := plan.scc_of_file[fidx]
+		if u < 0 || u >= plan.scc_count {
+			return
+		}
+		if atomic_sub_u64_full(unsafe { plan.scc_state + u }, u64(1)) == 0 {
+			s.cascade_release_scc(u)
+		}
+		return
+	}
+	s.release_file_resources(fidx)
+}
+
 fn (mut s FastWorkerShared) release_file_resources(fidx int) {
 	if fidx < s.leaf_release_allowed.len && s.leaf_release_allowed[fidx] {
 		release_checked_file_in_env(s.env, fidx, s.clear_leaf_text)
@@ -2869,7 +3384,7 @@ fn (mut s FastWorkerShared) release_after_file_settled(fidx int) {
 	if s.outcomes[fidx].needs_recheck {
 		return
 	}
-	s.release_file_resources(fidx)
+	s.mark_file_settled(fidx)
 }
 
 pub fn run_fast_check(env &ProgramEnv, worker_count int, cancel &mem.CancelToken) CheckResult {
@@ -2928,8 +3443,22 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 	sym_cache.tags[2] = u64(eff_workers)
 	sym_cache.tags[3] = u64(res_sym_l2_ptr)
 	sym_cache.tags[4] = u64(l2_slots)
+	mut scc_plan := take_scc_release_plan(env) or { unsafe { &SccReleasePlan(nil) } }
+	has_scc_plan := !isnil(scc_plan) && scc_plan.file_count == n && scc_plan.scc_count > 0
+	if !isnil(scc_plan) && !has_scc_plan {
+		scc_plan.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(scc_plan)
+			}
+		}
+		scc_plan = unsafe { nil }
+	}
+	if has_scc_plan {
+		scc_plan.init_runtime(env)
+	}
 	has_leaf_release := pool_opts.leaf_release_allowed.len == n
-	has_release := has_leaf_release
+	has_release := has_leaf_release || has_scc_plan
 	queue := new_file_queue_internal(env, eff_workers)
 	mut tracker := new_file_part_tracker(eff_workers)
 	tracker.set_env(env)
@@ -2953,6 +3482,7 @@ fn setup_fast_check_shared(env &ProgramEnv, eff_workers int, pool_opts CheckerPo
 		has_release:          has_release
 		skip_teardown:        pool_opts.skip_teardown
 		in_flight:            in_flight
+		scc_plan:             scc_plan
 	}
 	return shared_state, facts, union_rings_ptr, res_sym_l2_ptr, in_flight, has_release
 }
@@ -3013,6 +3543,9 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	has_flow_release := pool_opts.release_flows_after_check
 	mut shared_state, mut facts, union_rings_ptr, res_sym_l2_ptr, in_flight, has_release := setup_fast_check_shared(env,
 		eff_workers, pool_opts, trace_mem)
+	if !isnil(shared_state.scc_plan) {
+		shared_state.release_initial_zero_sccs()
+	}
 
 	if eff_workers == 1 {
 		fast_worker_loop(0, mut shared_state)
@@ -3080,12 +3613,39 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	}
 	_ = prof_types_cnt
 	_ = prof_inst_cnt
+	if trace_mem && !isnil(shared_state.scc_plan) {
+		p := shared_state.scc_plan
+		rel_tot := mem.atomic_load_acq_u64(&p.released_count)
+		rel_nl := mem.atomic_load_acq_u64(&p.released_non_leaf)
+		mut leaf_cnt := 0
+		for b in pool_opts.leaf_release_allowed {
+			if b {
+				leaf_cnt++
+			}
+		}
+		elig_nl := if p.eligible_file_count > leaf_cnt {
+			p.eligible_file_count - leaf_cnt
+		} else {
+			0
+		}
+		eprintln('[TARJAN_SCC] files=${p.file_count} sccs=${p.scc_count} pinned_sccs=${p.pinned_scc_count} eligible_non_leaf=${elig_nl} released_total=${rel_tot} released_leaf=${rel_tot - rel_nl} released_non_leaf=${rel_nl}')
+	}
 	if has_flow_release {
-		release_all_eligible_flows(env, n, has_leaf_release, pool_opts.leaf_release_allowed)
+		release_all_eligible_flows(env, n, has_leaf_release, pool_opts.leaf_release_allowed,
+			shared_state.scc_plan)
 	}
 
 	all_diags := collect_fast_check_diags(env, n, mut shared_state)
 	if !pool_opts.skip_teardown {
+		if !isnil(shared_state.scc_plan) {
+			shared_state.scc_plan.free()
+			$if !gcboehm ? {
+				unsafe {
+					free(shared_state.scc_plan)
+				}
+			}
+			shared_state.scc_plan = unsafe { nil }
+		}
 		unsafe {
 			shared_state.outcomes.free()
 			recheck_indices.free()
@@ -3116,8 +3676,11 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 }
 
 @[noinline]
-fn release_all_eligible_flows(env &ProgramEnv, n int, has_leaf_release bool, leaf_release_allowed []bool) {
+fn release_all_eligible_flows(env &ProgramEnv, n int, has_leaf_release bool, leaf_release_allowed []bool, scc_plan &SccReleasePlan) {
 	for i in 0 .. n {
+		if !isnil(scc_plan) && scc_plan.is_file_released(i) {
+			continue
+		}
 		if has_leaf_release && leaf_release_allowed[i] {
 			continue
 		}
@@ -3245,7 +3808,7 @@ fn run_fast_recheck_solo_parallel(env &ProgramEnv, cancel &mem.CancelToken, fidx
 	if ok {
 		shared_state.outcomes[fidx].diags = solo_diags
 		if has_release {
-			shared_state.release_file_resources(fidx)
+			shared_state.mark_file_settled(fidx)
 		}
 	} else if !shared_state.skip_teardown {
 		unsafe {
@@ -3300,7 +3863,7 @@ fn run_fast_recheck_worker(rs &RecheckShared) u64 {
 		fidx := mrs.indices[idx]
 		mrs.shared_s.outcomes[fidx].diags = iso.check_source_file(fidx)
 		if mrs.has_release {
-			mrs.shared_s.release_file_resources(fidx)
+			mrs.shared_s.mark_file_settled(fidx)
 		}
 		rechecked++
 	}
@@ -3345,7 +3908,7 @@ fn run_fast_recheck_pass(env &ProgramEnv, cancel &mem.CancelToken, recheck_indic
 			}
 			shared_state.outcomes[fidx].diags = iso.check_source_file(fidx)
 			if has_release {
-				shared_state.release_file_resources(fidx)
+				shared_state.mark_file_settled(fidx)
 			}
 			rechecked++
 		}
@@ -3568,6 +4131,12 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 	emit_mem_trace_type_details(store)
 	emit_mem_trace_slab_and_caches(store, rels, shared_state)
 	emit_mem_trace_env_stats(env, store, sym_cache)
+	if !isnil(shared_state.scc_plan) {
+		p := shared_state.scc_plan
+		rel_tot := mem.atomic_load_acq_u64(&p.released_count)
+		rel_nl := mem.atomic_load_acq_u64(&p.released_non_leaf)
+		eprintln('  [TARJAN_SCC_MID] sccs=${p.scc_count} pinned=${p.pinned_scc_count} eligible=${p.eligible_file_count} released_total=${rel_tot} released_non_leaf=${rel_nl}')
+	}
 }
 
 @[inline]

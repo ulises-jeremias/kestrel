@@ -866,6 +866,7 @@ pub mut:
 	file_hashes               map[string]string
 	dts_signatures            map[u32]string
 	leaf_release_allowed      []bool
+	scc_release_plan          &checker.SccReleasePlan = unsafe { nil }
 	elided_side_effect_locs   []u64
 	release_cli_no_emit_text  bool
 	skip_teardown             bool
@@ -1738,9 +1739,17 @@ fn (mut prog Program) wire_program_imports_and_leaves_cold(opts &ProgramOptions,
 		|| (prog.options.no_check.is_true() && !is_inc && isnil(opts.file_cache)))
 	track_leaf_release := isnil(opts.file_cache) && prog.options.no_emit.is_true() && !is_inc
 		&& !prog.options.list_files_only.is_true() && !prog.options.no_check.is_true()
-	mut importer_counts := if track_leaf_release { []u32{len: prog.files.len} } else { []u32{} }
+	n_files := prog.files.len
+	mut importer_counts := if track_leaf_release { []u32{len: n_files} } else { []u32{} }
+	mut edge_offs := if track_leaf_release { []int{len: n_files + 1} } else { []int{} }
+	mut edge_dsts := if track_leaf_release { []int{cap: n_files * 2} } else { []int{} }
+	mut seen_stamp := if track_leaf_release { []int{len: n_files} } else { []int{} }
 	if need_resolved_imports || collect_incoming || is_inc || track_leaf_release {
 		for f_idx, p_idx in *ordered_pool_idxs {
+			if track_leaf_release && f_idx < n_files {
+				edge_offs[f_idx] = edge_dsts.len
+			}
+			stamp := f_idx + 1
 			r := parsed_pool.slot_ptr(p_idx)
 			src_fid := prog.files[f_idx].file_id
 			for rr in r.next_refs {
@@ -1756,8 +1765,10 @@ fn (mut prog Program) wire_program_imports_and_leaves_cold(opts &ProgramOptions,
 							dst_idx := int(dst_fp1) - 1
 							dst_fid := prog.files[dst_idx].file_id
 							if track_leaf_release && dst_idx != f_idx && dst_idx >= 0
-								&& dst_idx < importer_counts.len {
+								&& dst_idx < n_files && seen_stamp[dst_idx] != stamp {
+								seen_stamp[dst_idx] = stamp
 								importer_counts[dst_idx]++
+								edge_dsts << dst_idx
 							}
 							if need_resolved_imports && rr.imp_node != mem.nil_node_id {
 								key := (u64(src_fid) << 32) | u64(rr.imp_node)
@@ -1792,30 +1803,55 @@ fn (mut prog Program) wire_program_imports_and_leaves_cold(opts &ProgramOptions,
 				}
 			}
 		}
+		if track_leaf_release {
+			edge_offs[n_files] = edge_dsts.len
+		}
 	}
-	if track_leaf_release && prog.files.len > 0 {
-		mut leaves := []bool{len: prog.files.len}
+	if track_leaf_release && n_files > 0 {
+		mut leaves := []bool{len: n_files}
+		mut releasable := []bool{len: n_files}
+		mut global_emitter := []bool{len: n_files}
 		for i, sf in prog.files {
-			if importer_counts[i] != 0 || sf.is_declaration_file
-				|| u32(sf.file_id) in prog.default_lib_files || sf.module_augmentations.len > 0
-				|| sf.ambient_module_names.len > 0 {
-				continue
+			has_bf := i < prog.bound_files.len && !isnil(prog.bound_files[i])
+			mut is_global := u32(sf.file_id) in prog.default_lib_files
+				|| sf.module_augmentations.len > 0 || sf.ambient_module_names.len > 0 || !has_bf
+			if has_bf {
+				bf := prog.bound_files[i]
+				if !bf.is_external_module() || bf.has_global_aug
+					|| bf.module_augmentations.len > 0 || bf.ambient_modules.len > 0
+					|| bf.pattern_ambient_modules.len > 0
+					|| bf.global_exports != binder.nil_symbol_table_id {
+					is_global = true
+				}
 			}
-			if i >= prog.bound_files.len || isnil(prog.bound_files[i]) {
-				continue
-			}
-			bf := prog.bound_files[i]
-			if bf.is_external_module() && !bf.has_global_aug && bf.module_augmentations.len == 0
-				&& bf.ambient_modules.len == 0 && bf.pattern_ambient_modules.len == 0
-				&& bf.global_exports == binder.nil_symbol_table_id {
-				leaves[i] = true
+			global_emitter[i] = is_global
+			if !sf.is_declaration_file && !is_global {
+				releasable[i] = true
+				if importer_counts[i] == 0 {
+					leaves[i] = true
+				}
 			}
 		}
 		prog.leaf_release_allowed = leaves
-	}
-	if importer_counts.cap > 0 {
+		prog.scc_release_plan = checker.build_scc_release_plan(n_files, edge_offs, edge_dsts,
+			releasable, global_emitter)
 		unsafe {
+			releasable.free()
+			global_emitter.free()
+		}
+	}
+	unsafe {
+		if importer_counts.cap > 0 {
 			importer_counts.free()
+		}
+		if edge_offs.cap > 0 {
+			edge_offs.free()
+		}
+		if edge_dsts.cap > 0 {
+			edge_dsts.free()
+		}
+		if seen_stamp.cap > 0 {
+			seen_stamp.free()
 		}
 	}
 }
@@ -5394,8 +5430,15 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 				&& (!p.options.pretty.is_true() || p.release_cli_no_emit_text)
 			pool_opts.skip_teardown = p.skip_teardown
 		}
+		has_scc := no_emit_only && !isnil(p.scc_release_plan)
+		if has_scc {
+			checker.register_scc_release_plan(env, p.scc_release_plan)
+		}
 		t_chk0 := time.sys_mono_now()
 		check_res = checker.check_program_with_env(env, pool_opts)
+		if has_scc && !checker.clear_scc_release_plan(env) {
+			p.scc_release_plan = unsafe { nil }
+		}
 		chk_ns := time.sys_mono_now() - t_chk0
 		t_chk_ns = chk_ns
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
@@ -6954,6 +6997,13 @@ pub fn (mut p Program) free() {
 		if p.leaf_release_allowed.cap > 0 {
 			p.leaf_release_allowed.free()
 			p.leaf_release_allowed = []bool{}
+		}
+		if !isnil(p.scc_release_plan) {
+			p.scc_release_plan.free()
+			$if !gcboehm ? {
+				free(p.scc_release_plan)
+			}
+			p.scc_release_plan = unsafe { nil }
 		}
 		if p.elided_side_effect_locs.cap > 0 {
 			p.elided_side_effect_locs.free()
