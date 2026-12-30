@@ -752,6 +752,7 @@ mut:
 	expanding_flags      u8
 	relation_count       int = default_relation_budget
 	hit_limit            bool
+	hit_depth_cutoff     bool
 	error_reason         string
 	error_code           u32
 	error_src_ty         mem.TypeId
@@ -761,9 +762,10 @@ mut:
 	error_chain          []RelErrorFrame
 	error_node           mem.NodeId
 	error_node_override  mem.NodeId
-	in_signature         bool
-	skip_weak_and_excess bool
-	union_split_depth    u8
+	in_signature             bool
+	skip_weak_and_excess     bool
+	did_skip_weak_and_excess bool
+	union_split_depth        u8
 	skip_shared_depth    int = -1
 	override_count       u8
 	override_req_mask    u8
@@ -1152,6 +1154,7 @@ fn (mut s RelationState) reset_for_call_with_arenas(kind RelationKind, error_nod
 	s.maybe_bloom = 0
 	s.relation_count = default_relation_budget
 	s.hit_limit = false
+	s.hit_depth_cutoff = false
 	s.error_reason = ''
 	s.error_code = 0
 	s.error_src_ty = mem.nil_type_id
@@ -1161,15 +1164,17 @@ fn (mut s RelationState) reset_for_call_with_arenas(kind RelationKind, error_nod
 	s.error_node_override = mem.nil_node_id
 	s.in_signature = false
 	s.skip_weak_and_excess = false
+	s.did_skip_weak_and_excess = false
 	s.union_split_depth = 0
 	s.skip_shared_depth = -1
 	s.override_count = 0
 }
 
 @[direct_array_access]
-fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, mut c Checker, cache_idx int) {
-	can_cache := mark_succeeded && !s.hit_limit && s.depth <= 12 && s.override_count == 0
-		&& c.rel_write_count < max_relation_cache_entries
+fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool, allow_share bool, mut c Checker, cache_idx int) {
+	can_cache := mark_succeeded && !s.hit_limit && !s.hit_depth_cutoff
+		&& !s.did_skip_weak_and_excess && s.depth <= 12 && s.override_count == 0
+		&& !c.in_variance_probe && c.rel_write_count < max_relation_cache_entries
 	has_maybe_set := s.maybe_set.count() > 0
 	if maybe_start == 0 && has_maybe_set {
 		s.maybe_set.clear()
@@ -1185,12 +1190,15 @@ fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool,
 			msd := c.store.types.get_unchecked(u32(ms))
 			mtd := c.store.types.get_unchecked(u32(mt))
 			if (msd.flags & tf_cacheable_rel) != 0 && (mtd.flags & tf_cacheable_rel) != 0 {
-				promote := (i - maybe_start) <= 3
-					&& (msd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-					&& (mtd.flags & (tf_object | tf_union | tf_intersection | tf_conditional)) != 0
-					&& ((msd.object_flags | mtd.object_flags) & (of_fresh_literal | of_object_literal | of_array_literal | of_jsx_attributes)) == 0
-					&& ((i - maybe_start) >= 1
-						|| ((msd.object_flags | mtd.object_flags) & of_anonymous) == 0)
+				not_res := c.resolving_members.count() == 0
+					|| !c.any_resolving_rel_member_slow(ms, mt, msd, mtd)
+				if !not_res {
+					continue
+				}
+				promote := allow_share && (i - maybe_start) <= 3
+					&& c.resolving_members.count() == 0
+					&& c.resolving_declared_symbols.count() == 0
+					&& can_share_relation(s.depth, msd, mtd)
 				if promote {
 					c.relations[cache_idx].set(ms, mt, .true_)
 				} else {
@@ -1929,7 +1937,8 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 		}
 		return false
 	}
-	if can_pure_l1 && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
+	if can_pure_l1 && !c.in_variance_probe && !(c.suppress_errors && !c.is_part_worker)
+		&& c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
 		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0 {
 		if fast_res == .true_ {
 			c.rel_pure_l1_set(source, target, .assignable, true)
@@ -2333,7 +2342,8 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 		_ = prof_rel_t0
 		return false
 	}
-	if can_pure_l1 && c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
+	if can_pure_l1 && !c.in_variance_probe && !(c.suppress_errors && !c.is_part_worker)
+		&& c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
 		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0 {
 		if fast_res == .true_ {
 			c.rel_pure_l1_set(source, target, kind, true)
@@ -2414,7 +2424,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 		cached := c.get_rel_with_override_slow(cache_idx, source, target,
 			can_share_relation(state.depth, sd, td))
 		if cached == .true_
-			|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.error_chain.len > 0 || state.depth >= 8)) {
+			|| (cached == .false_ && !state.skip_weak_and_excess && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.error_chain.len > 0 || state.depth >= 8)) {
 			return cached
 		}
 	}
@@ -2447,6 +2457,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 		return .maybe
 	}
 	if state.depth >= max_relation_depth {
+		state.hit_depth_cutoff = true
 		return .maybe
 	}
 
@@ -2486,11 +2497,22 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
 	dseq0 := c.def_cycle_seq
+	did_skip_we0 := state.did_skip_weak_and_excess
+	state.did_skip_weak_and_excess = false
+	cutoff0 := state.hit_depth_cutoff
+	sig_cyc0 := c.sig_cycle_hit
+	c.sig_cycle_hit = false
 	res := if state.expanding_flags == ef_both {
+		state.hit_depth_cutoff = true
 		Ternary.maybe
 	} else {
 		c.relate_types_worker(source, target, sd, td, mut state)
 	}
+	had_sig_cyc := c.sig_cycle_hit
+	c.sig_cycle_hit = sig_cyc0 || had_sig_cyc
+	had_cutoff := state.hit_depth_cutoff != cutoff0
+	had_skipped_we := state.did_skip_weak_and_excess
+	state.did_skip_weak_and_excess = did_skip_we0 || had_skipped_we
 	if _likely_(state.source_stack.len == sd_len + 1 && state.target_stack.len == td_len + 1) {
 		unsafe {
 			state.source_stack.len = sd_len
@@ -2510,16 +2532,22 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	state.maybe_bloom = prev_maybe_bloom
 
 	if res != .false_ {
-		if (res == .true_ || state.depth == 0) && !state.hit_limit && state.depth <= 12
+		is_probe_sup := c.suppress_errors && !c.is_part_worker
+		if (res == .true_ || state.depth == 0) && !state.hit_limit && !had_cutoff
+			&& !had_skipped_we && !c.in_variance_probe && state.depth <= 12
 			&& state.override_count == 0 && c.rel_write_count < max_relation_cache_entries
 			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
 			not_resolving := c.resolving_members.count() == 0
 				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
+				allow_share := res == .true_ && !had_sig_cyc && !is_probe_sup
+					&& c.rules.cycle_seq == cyc0
+					&& c.resolving_members.count() == 0
+					&& c.resolving_declared_symbols.count() == 0
+					&& can_share_relation(state.depth, sd, td)
 				if _likely_(state.maybe_set.count() == 0 && state.maybe_keys.len == maybe_start + 1) {
 					if (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
-						c.relations[cache_idx].set_cond(source, target, .true_,
-							can_share_relation(state.depth, sd, td))
+						c.relations[cache_idx].set_cond(source, target, .true_, allow_share)
 						c.rel_write_count++
 						state.relation_count--
 					}
@@ -2528,7 +2556,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 					}
 					return res
 				}
-				state.reset_maybe_stack(maybe_start, true, mut c, cache_idx)
+				state.reset_maybe_stack(maybe_start, true, allow_share, mut c, cache_idx)
 				return res
 			}
 		}
@@ -2537,11 +2565,12 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 				state.maybe_keys.len = maybe_start
 			}
 		} else {
-			state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
+			state.reset_maybe_stack(maybe_start, false, false, mut c, cache_idx)
 		}
 	} else {
-		if !state.hit_limit && !has_ov && state.depth <= 12
-			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
+		if !state.hit_limit && !had_cutoff && !c.in_variance_probe && !has_ov
+			&& state.depth <= 12 && (sd.flags & tf_cacheable_rel) != 0
+			&& (td.flags & tf_cacheable_rel) != 0
 			&& c.rel_write_count < max_relation_cache_entries && c.rules.cycle_seq == cyc0
 			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
 			not_resolving := c.resolving_members.count() == 0
@@ -2557,7 +2586,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 				state.maybe_keys.len = maybe_start
 			}
 		} else {
-			state.reset_maybe_stack(maybe_start, false, mut c, cache_idx)
+			state.reset_maybe_stack(maybe_start, false, false, mut c, cache_idx)
 		}
 	}
 	return res
@@ -2608,7 +2637,7 @@ fn (mut c Checker) relate_types(source_in mem.TypeId, target_in mem.TypeId, mut 
 			cached := c.relations[int(state.kind)].get_with_shared(source_in, target_in,
 				check_shared)
 			if cached == .true_
-				|| (cached == .false_ && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.error_chain.len > 0 || state.depth >= 8)) {
+				|| (cached == .false_ && !state.skip_weak_and_excess && (state.error_node == mem.nil_node_id || state.error_code != 0 || state.error_chain.len > 0 || state.depth >= 8)) {
 				return cached
 			}
 		}
@@ -3438,29 +3467,102 @@ fn (mut c Checker) relate_derived_base_type_slow(source mem.TypeId, target mem.T
 	return none
 }
 
+@[inline]
+fn (c &Checker) is_known_empty_object_type(ty mem.TypeId, d &TypeData) bool {
+	if ty == c.store.empty_object_type {
+		return true
+	}
+	if (d.flags & tf_object) == 0 || (d.object_flags & of_single_signature_type) != 0 {
+		return false
+	}
+	if rm := c.store.get_members(ty) {
+		return rm.props_len == 0 && rm.call_sigs_len == 0 && rm.ctor_sigs_len == 0
+			&& rm.indices_len == 0
+	}
+	return false
+}
+
 @[noinline]
 fn (mut c Checker) relate_intersection_target_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, mut state RelationState) Ternary {
 	sf := sd.flags
 	t_ptr := c.store.type_lists.view_ptr(td.scalar0, td.scalar1)
 	mut has_complex_member := false
 	mut all_obj_members := true
+	mut has_empty_obj := false
+	mut has_non_empty_obj := false
+	mut all_non_empty_are_prim := true
 	for i in 0 .. td.scalar1 {
 		m := if !isnil(t_ptr) {
 			unsafe { t_ptr[i] }
 		} else {
 			c.store.type_list_at(td.scalar0 + i)
 		}
-		mf := c.store.flags(m)
+		md := c.store.types.get_unchecked(u32(m))
+		mf := md.flags
 		if (mf & (tf_union | tf_type_parameter | tf_conditional | tf_indexed_access | tf_any | tf_unknown)) != 0 {
 			has_complex_member = true
 			all_obj_members = false
+			all_non_empty_are_prim = false
 			break
 		}
-		if (mf & tf_object) == 0 {
+		if (mf & tf_object) != 0 {
+			if c.is_known_empty_object_type(m, md) {
+				has_empty_obj = true
+			} else {
+				has_non_empty_obj = true
+				all_non_empty_are_prim = false
+			}
+		} else {
 			all_obj_members = false
+			if (mf & (tf_string | tf_number | tf_big_int | tf_boolean | tf_es_symbol | tf_string_literal | tf_number_literal | tf_big_int_literal | tf_boolean_literal | tf_unique_es_symbol)) == 0
+				|| (mf & (tf_intersection | tf_instantiable | tf_nullable | tf_void | tf_never)) != 0 {
+				all_non_empty_are_prim = false
+			}
 		}
 	}
-	if all_obj_members && !state.skip_weak_and_excess
+	if !has_complex_member && has_empty_obj {
+		if all_obj_members && !has_non_empty_obj {
+			if (sf & (tf_undefined | tf_null | tf_void)) != 0 && c.strict_null_checks() {
+				return .false_
+			}
+			if (sf & (tf_nullable | tf_void | tf_instantiable | tf_unknown)) == 0 {
+				return .true_
+			}
+		} else if all_non_empty_are_prim {
+			if (sf & (tf_undefined | tf_null | tf_void)) != 0 && c.strict_null_checks() {
+				return .false_
+			}
+			if (sf & tf_primitive) != 0 && (sf & (tf_undefined | tf_null | tf_void)) == 0 {
+				mut all_ok := Ternary.true_
+				for i in 0 .. td.scalar1 {
+					m := if !isnil(t_ptr) {
+						unsafe { t_ptr[i] }
+					} else {
+						c.store.type_list_at(td.scalar0 + i)
+					}
+					md := c.store.types.get_unchecked(u32(m))
+					if c.is_known_empty_object_type(m, md) {
+						continue
+					}
+					r := c.relate_types(source, m, mut state)
+					if r == .false_ {
+						return .false_
+					}
+					if r == .maybe {
+						all_ok = .maybe
+					}
+				}
+				return all_ok
+			}
+			if state.kind != .comparable && (sf & tf_object) != 0 && (sf & tf_instantiable) == 0
+				&& (sd.kind == .object || sd.kind == .interface || sd.kind == .tuple)
+				&& (sd.object_flags & (of_alias_target | of_mapped | of_reverse_mapped)) == 0 {
+				return .false_
+			}
+		}
+	}
+	mut checked_target_we := false
+	if all_obj_members && has_non_empty_obj && !state.skip_weak_and_excess
 		&& (sf & tf_primitive) != 0 && (sf & (tf_undefined | tf_null | tf_void)) == 0 {
 		boxed := c.get_apparent_type(source)
 		if boxed != source && boxed != mem.nil_type_id {
@@ -3472,9 +3574,10 @@ fn (mut c Checker) relate_intersection_target_slow(source mem.TypeId, target mem
 				sm, tm, sm_ptr, tm_ptr, mut state) {
 				return .false_
 			}
+			checked_target_we = true
 		}
 	}
-	if !has_complex_member && (sf & tf_object) != 0
+	if !has_complex_member && has_non_empty_obj && (sf & tf_object) != 0
 		&& (sd.object_flags & of_single_signature_type) == 0 {
 		tm := c.resolve_structured_type_members(target)
 		if !state.skip_weak_and_excess {
@@ -3490,6 +3593,7 @@ fn (mut c Checker) relate_intersection_target_slow(source mem.TypeId, target mem
 					return .false_
 				}
 			}
+			checked_target_we = true
 		}
 		if tm.indices_len > 0 && tm.props_len > 0 && tm.call_sigs_len == 0
 			&& tm.ctor_sigs_len == 0 {
@@ -3497,17 +3601,28 @@ fn (mut c Checker) relate_intersection_target_slow(source mem.TypeId, target mem
 		}
 	}
 	saved_skip := state.skip_weak_and_excess
+	saved_did_skip := state.did_skip_weak_and_excess
+	mut any_m_skipped_we := false
 	mut all_ok := Ternary.true_
 	for i in 0 .. td.scalar1 {
 		state.skip_weak_and_excess = true
+		state.did_skip_weak_and_excess = false
 		m := if !isnil(t_ptr) {
 			unsafe { t_ptr[i] }
 		} else {
 			c.store.type_list_at(td.scalar0 + i)
 		}
 		r := c.relate_types(source, m, mut state)
+		if state.did_skip_weak_and_excess {
+			any_m_skipped_we = true
+		}
 		if r == .false_ {
 			state.skip_weak_and_excess = saved_skip
+			state.did_skip_weak_and_excess = if checked_target_we {
+				saved_did_skip
+			} else {
+				saved_did_skip || any_m_skipped_we
+			}
 			return .false_
 		}
 		if r == .maybe {
@@ -3515,6 +3630,11 @@ fn (mut c Checker) relate_intersection_target_slow(source mem.TypeId, target mem
 		}
 	}
 	state.skip_weak_and_excess = saved_skip
+	state.did_skip_weak_and_excess = if checked_target_we {
+		saved_did_skip
+	} else {
+		saved_did_skip || any_m_skipped_we
+	}
 	return all_ok
 }
 
@@ -4129,8 +4249,11 @@ fn (mut c Checker) relate_union_target_lit_large_l1_slow(source mem.TypeId, targ
 			&& large_union_table_contains(entry.table, entry.mask, alt_lit))
 		|| (base_prim != mem.nil_type_id
 			&& large_union_table_contains(entry.table, entry.mask, base_prim)) {
-		if use_cache {
-			c.relations[0].set_cond(eff_cache_src, target, .true_, can_share_src)
+		if use_cache && !state.skip_weak_and_excess && !c.in_variance_probe
+			&& !(c.suppress_errors && !c.is_part_worker) {
+			c.relations[0].set_cond(eff_cache_src, target, .true_,
+				can_share_src && c.resolving_members.count() == 0
+					&& c.resolving_declared_symbols.count() == 0)
 		}
 		return .true_
 	}
@@ -5244,12 +5367,13 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 			}
 		}
 
+		probe_sig_depth := if !prev_probe && prev_sig_depth >= 2 { 1 } else { prev_sig_depth }
 		c.in_variance_probe = true
 		c.variance_unmeasurable = false
-		c.sig_rel_depth = prev_sig_depth
+		c.sig_rel_depth = probe_sig_depth
 		cov := c.is_type_assignable_to(t_sub, t_super)
 		contra := if !c.variance_unmeasurable {
-			c.sig_rel_depth = prev_sig_depth
+			c.sig_rel_depth = probe_sig_depth
 			c.is_type_assignable_to(t_super, t_sub)
 		} else {
 			false
@@ -5258,7 +5382,7 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		if c.variance_unmeasurable {
 			v = 6
 		} else if cov && contra {
-			c.sig_rel_depth = prev_sig_depth
+			c.sig_rel_depth = probe_sig_depth
 			v = if c.is_type_assignable_to(t_other, t_super) { u64(5) } else { u64(4) }
 		} else if cov {
 			v = 1
@@ -7032,10 +7156,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 	tm_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
 
 	// 1. Weak type detection & excess property checks
-	if !state.skip_weak_and_excess && ((sd.object_flags & of_fresh_literal) != 0
+	need_we := (sd.object_flags & of_fresh_literal) != 0
 		|| (!tm.has_required_prop && tm.props_len > 0 && sm.props_len > 0
-			&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0)) {
-		if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, sm_ptr, tm_ptr,
+			&& tm.call_sigs_len == 0 && tm.ctor_sigs_len == 0 && tm.indices_len == 0)
+	if need_we {
+		if state.skip_weak_and_excess {
+			state.did_skip_weak_and_excess = true
+		} else if !c.check_weak_and_excess_properties(source, target, sd, sm, tm, sm_ptr, tm_ptr,
 			mut state) {
 			return .false_
 		}
@@ -7375,7 +7502,8 @@ fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem
 		c.sig_cycle_hit = true
 		return .maybe
 	}
-	can_cache := state.kind == .assignable && !state.hit_limit
+	can_cache := state.kind == .assignable && !state.hit_limit && !state.hit_depth_cutoff
+		&& !c.in_variance_probe
 	if can_cache {
 		if cv := c.sig_rel_cache.get(sig_pair) {
 			t_cv := unsafe { Ternary(cv) }
@@ -7395,7 +7523,8 @@ fn (mut c Checker) relate_signatures_ex(source_id mem.SignatureId, target_id mem
 	had_sig_cycle := c.sig_cycle_hit
 	c.sig_cycle_hit = prev_sig_cycle || had_sig_cycle
 	if can_cache && !had_sig_cycle && res != .maybe && !state.hit_limit
-		&& state.maybe_keys.len <= maybe_len0 && c.sig_rel_cache.count() < 100000 {
+		&& !state.hit_depth_cutoff && state.maybe_keys.len <= maybe_len0
+		&& c.sig_rel_cache.count() < 100000 {
 		c.sig_rel_cache.set(sig_pair, u8(res))
 	}
 	return res
