@@ -110,8 +110,8 @@ export class C {
 	atoms.free()
 }
 
-fn test_b4_cli_missing_extends_ts6053_aborts_before_file_check() {
-	tmp := os.join_path(os.temp_dir(), 'kestrel_b4_ts6053_${os.getpid()}')
+fn test_b4_cli_missing_extends_ts5083_continues_to_file_check() {
+	tmp := os.join_path(os.temp_dir(), 'kestrel_b4_ts5083_${os.getpid()}')
 	os.rmdir_all(tmp) or {}
 	defer {
 		os.rmdir_all(tmp) or {}
@@ -143,8 +143,8 @@ fn test_b4_cli_missing_extends_ts6053_aborts_before_file_check() {
 	out_str := unsafe { out_buf.str_and_free() }
 	err_str := unsafe { err_buf.str_and_free() }
 	assert rc != 0
-	assert out_str.contains('TS6053')
-	assert !out_str.contains('TS2322')
+	assert out_str.contains('error TS5083:')
+	assert out_str.contains('TS2322')
 	assert err_str == ''
 }
 

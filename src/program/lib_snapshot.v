@@ -1426,84 +1426,43 @@ fn build_lib_snapshot(lib_name string, text string, content_hash string, target 
 	is_lazy := (bf.lazy_init_mask & binder.bf_lazy_sentinel) != 0
 	mut pairs_flat := []SnapshotPair{cap: node_ids.len}
 	mut pair_counts := [11]u32{}
-	if bf.use_unmanaged_maps {
-		pair_counts[0] = append_unmanaged_node_pairs(node_ids, &bf.u_sym, mut pairs_flat)
-		pair_counts[1] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_local_symbol) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_local_sym, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[2] = append_unmanaged_node_pairs(node_ids, &bf.u_locals, mut pairs_flat)
-		pair_counts[3] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_next_container) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_next_cont, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[4] = append_unmanaged_node_pairs(node_ids, &bf.u_flow, mut pairs_flat)
-		pair_counts[5] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_end_flow) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_end_flow, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[6] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_return_flow) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_ret_flow, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[7] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_fallthrough_flow) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_fall_flow, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[8] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_added_flags) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_add_flags, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[9] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_cleared_flags) != 0 {
-			append_unmanaged_node_pairs(node_ids, &bf.u_clr_flags, mut pairs_flat)
-		} else {
-			u32(0)
-		}
+	pair_counts[0] = append_unmanaged_node_pairs(node_ids, &bf.u_sym, mut pairs_flat)
+	pair_counts[1] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_local_symbol) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_local_sym, mut pairs_flat)
 	} else {
-		pair_counts[0] = append_node_pairs(node_ids, &bf.node_to_symbol, mut pairs_flat)
-		pair_counts[1] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_local_symbol) != 0 {
-			append_node_pairs(node_ids, &bf.node_to_local_symbol, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[2] = append_node_pairs(node_ids, &bf.node_to_locals, mut pairs_flat)
-		pair_counts[3] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_next_container) != 0 {
-			append_node_pairs(node_ids, &bf.node_to_next_container, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[4] = append_node_pairs(node_ids, &bf.node_to_flow, mut pairs_flat)
-		pair_counts[5] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_end_flow) != 0 {
-			append_node_pairs(node_ids, &bf.node_to_end_flow, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[6] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_return_flow) != 0 {
-			append_node_pairs(node_ids, &bf.node_to_return_flow, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[7] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_fallthrough_flow) != 0 {
-			append_node_pairs(node_ids, &bf.node_to_fallthrough_flow, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[8] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_added_flags) != 0 {
-			append_node_pairs(node_ids, &bf.added_node_flags, mut pairs_flat)
-		} else {
-			u32(0)
-		}
-		pair_counts[9] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_cleared_flags) != 0 {
-			append_node_pairs(node_ids, &bf.cleared_node_flags, mut pairs_flat)
-		} else {
-			u32(0)
-		}
+		u32(0)
+	}
+	pair_counts[2] = append_unmanaged_node_pairs(node_ids, &bf.u_locals, mut pairs_flat)
+	pair_counts[3] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_next_container) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_next_cont, mut pairs_flat)
+	} else {
+		u32(0)
+	}
+	pair_counts[4] = append_unmanaged_node_pairs(node_ids, &bf.u_flow, mut pairs_flat)
+	pair_counts[5] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_end_flow) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_end_flow, mut pairs_flat)
+	} else {
+		u32(0)
+	}
+	pair_counts[6] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_return_flow) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_ret_flow, mut pairs_flat)
+	} else {
+		u32(0)
+	}
+	pair_counts[7] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_fallthrough_flow) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_fall_flow, mut pairs_flat)
+	} else {
+		u32(0)
+	}
+	pair_counts[8] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_added_flags) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_add_flags, mut pairs_flat)
+	} else {
+		u32(0)
+	}
+	pair_counts[9] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_cleared_flags) != 0 {
+		append_unmanaged_node_pairs(node_ids, &bf.u_clr_flags, mut pairs_flat)
+	} else {
+		u32(0)
 	}
 	pair_counts[10] = if !is_lazy || (bf.lazy_init_mask & binder.bf_map_jsdoc_throws) != 0 {
 		append_node_pairs(node_ids, &bf.node_to_jsdoc_throws, mut pairs_flat)

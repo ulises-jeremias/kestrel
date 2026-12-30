@@ -2205,11 +2205,11 @@ fn resolve_extends_path(raw_ext string, host fs.VFS, base_path string, config_fi
 		mut cand := fs.get_normalized_absolute_path(ext, base_path)
 		if !host.file_exists(cand) && !cand.ends_with(fs.ext_json) {
 			cand += fs.ext_json
-		}
-		if !host.file_exists(cand) {
-			errors << diag.new_diagnostic_by_code(0, config_file_name, pos, end - pos,
-				6053, raw_ext)
-			return none
+			if !host.file_exists(cand) {
+				errors << diag.new_diagnostic_by_code(0, config_file_name, pos, end - pos,
+					6053, ext)
+				return none
+			}
 		}
 		return cand
 	}

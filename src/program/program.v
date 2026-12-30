@@ -1368,8 +1368,17 @@ fn collect_initial_jobs_for_program(opts &ProgramOptions, mut prog Program, eff_
 					}
 				}
 			} else if has_explicit_types {
-				prog.program_diagnostics << diag.new_diagnostic_by_code(0, '', 0, 0, 2688,
+				reason_code := if !prog.options.uses_wildcard_types() {
+					u32(1417)
+				} else {
+					u32(1420)
+				}
+				mut d2688 := diag.new_diagnostic_by_code(0, '', 0, 0, 2688, tname)
+				mut chain := diag.new_diagnostic_by_code(0, '', 0, 0, 1430)
+				chain.message_chain << diag.new_diagnostic_by_code(0, '', 0, 0, reason_code,
 					tname)
+				d2688.message_chain << chain
+				prog.program_diagnostics << d2688
 			}
 		}
 	}
@@ -4892,44 +4901,16 @@ fn release_text_safely(mut sf ast.SourceFileData, mut bf binder.BoundFile, free_
 
 fn drop_unused_flow_data(mut bf binder.BoundFile) {
 	bf.flows.free()
-	if bf.use_unmanaged_maps {
-		bf.u_local_sym.free()
-		bf.u_next_cont.free()
-		bf.u_flow.free()
-		bf.u_end_flow.free()
-		bf.u_ret_flow.free()
-		bf.u_fall_flow.free()
-		bf.u_add_flags.free()
-		bf.u_clr_flags.free()
-	} else {
-		is_lazy := (bf.lazy_init_mask & binder.bf_lazy_sentinel) != 0
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_local_symbol) != 0 {
-			bf.node_to_local_symbol.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_next_container) != 0 {
-			bf.node_to_next_container.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_flow) != 0 {
-			bf.node_to_flow.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_end_flow) != 0 {
-			bf.node_to_end_flow.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_return_flow) != 0 {
-			bf.node_to_return_flow.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_fallthrough_flow) != 0 {
-			bf.node_to_fallthrough_flow.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_added_flags) != 0 {
-			bf.added_node_flags.free()
-		}
-		if !is_lazy || (bf.lazy_init_mask & binder.bf_map_cleared_flags) != 0 {
-			bf.cleared_node_flags.free()
-		}
-		if is_lazy {
-			bf.lazy_init_mask &= ~(binder.bf_map_local_symbol | binder.bf_map_next_container | binder.bf_map_flow | binder.bf_map_end_flow | binder.bf_map_return_flow | binder.bf_map_fallthrough_flow | binder.bf_map_added_flags | binder.bf_map_cleared_flags)
-		}
+	bf.u_local_sym.free()
+	bf.u_next_cont.free()
+	bf.u_flow.free()
+	bf.u_end_flow.free()
+	bf.u_ret_flow.free()
+	bf.u_fall_flow.free()
+	bf.u_add_flags.free()
+	bf.u_clr_flags.free()
+	if (bf.lazy_init_mask & binder.bf_lazy_sentinel) != 0 {
+		bf.lazy_init_mask &= ~(binder.bf_map_local_symbol | binder.bf_map_next_container | binder.bf_map_flow | binder.bf_map_end_flow | binder.bf_map_return_flow | binder.bf_map_fallthrough_flow | binder.bf_map_added_flags | binder.bf_map_cleared_flags)
 	}
 	unsafe {
 		if bf.js_doc_throws.cap > 0 {
@@ -5020,6 +5001,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	// Collect config + syntactic diagnostics (matching TS7 GetDiagnosticsOfAnyProgram)
 	mut all_diags := p.config_diagnostics.clone()
 	mut has_global_or_syntax_error := p.has_option_errors || has_error_diag_in_list(p.config_diagnostics)
+	mut has_global_program_error := p.has_option_errors
 	mut has_syntactic := false
 	for sf in p.files {
 		for d in sf.parse_diagnostics {
@@ -5053,6 +5035,9 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 					|| d.code == 2882)
 			if d.category == .error && !is_per_file_res {
 				has_global_or_syntax_error = true
+			}
+			if d.category == .error && d.file_id == mem.nil_file_id && d.code != 6307 {
+				has_global_program_error = true
 			}
 			if d.code == 6263 || d.code == 7042 {
 				bind_and_sem_diags << d
@@ -5112,7 +5097,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 	mut t_chk_ns := i64(0)
 	no_emit_only := bi_path == '' && isnil(p.file_cache)
 		&& (!emit_enabled || p.options.no_emit.is_true())
-	if !has_syntactic && !p.options.no_check.is_true() && !p.has_option_errors {
+	if !has_syntactic && !p.options.no_check.is_true() && !has_global_program_error {
 		if isnil(p.file_cache) {
 			for i, sf in p.files {
 				if p.should_skip_type_check(sf) || sf.is_declaration_file {
