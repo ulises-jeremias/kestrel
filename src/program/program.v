@@ -4167,16 +4167,19 @@ fn read_os_source_fast_buf_opt(path string, scratch &u8, scratch_cap int, borrow
 }
 
 @[noinline]
-fn handle_lib_fast_snapshot_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, drop_no_check bool, want_diag_times bool, trace_timings bool, mut res ParsedFileJobResult) bool {
+fn handle_lib_fast_snapshot_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.CompilerOptions, target int, lib_cache &LibSnapshotStore, resolver &tsmod.ModuleResolver, res_mode_cache &DirResModeCache, mut local_res WorkerModResCache, mut klib_scratch []u8, mut dyn_remap_buf []mem.AtomId, lib_dir string, case_sensitive bool, allow_js bool, compute_hash bool, explain_files bool, drop_no_check bool, release_ts_text bool, want_diag_times bool, trace_timings bool, mut res ParsedFileJobResult) bool {
 	if dyn_remap_buf.cap == 0 {
 		dyn_remap_buf = mem.make_unmanaged_array_raw[mem.AtomId](512, 0)
 	}
 	job := &res.job
 	t0 := if want_diag_times { time.sys_mono_now() } else { i64(0) }
 	mut lc := unsafe { lib_cache }
+	// Skip eager disk reads of lib*.d.ts on .klib hits whenever hashes aren't needed and
+	// either lib checking is skipped (libs are never emitted) or the CLI caller lazy-loads
+	// diagnostic snippets from disk (release_ts_text == true).
 	skip_lib_text := !compute_hash && (opts.list_files_only.is_true() || opts.no_check.is_true()
-		|| (opts.no_emit.is_true() && (opts.skip_lib_check.is_true()
-			|| opts.skip_default_lib_check.is_true())))
+		|| opts.skip_lib_check.is_true() || opts.skip_default_lib_check.is_true()
+		|| release_ts_text)
 		&& fs.is_declaration_file_name(job.file_name)
 	skip_lib_flows := opts.list_files_only.is_true() || opts.no_check.is_true()
 		|| opts.skip_lib_check.is_true() || opts.skip_default_lib_check.is_true()
@@ -4492,8 +4495,8 @@ fn process_single_file_job(fsys fs.VFS, atoms &mem.AtomTable, opts &tsmod.Compil
 	if _unlikely_(job.is_lib && is_os_fs && !isnil(lib_cache)) {
 		if handle_lib_fast_snapshot_job(fsys, atoms, opts, target, lib_cache, resolver,
 			res_mode_cache, mut local_res, mut klib_scratch, mut dyn_remap_buf, lib_dir,
-			case_sensitive, allow_js, compute_hash, explain_files, drop_no_check, want_diag_times,
-			trace_timings, mut res) {
+			case_sensitive, allow_js, compute_hash, explain_files, drop_no_check, release_ts_text,
+			want_diag_times, trace_timings, mut res) {
 			return
 		}
 	}
