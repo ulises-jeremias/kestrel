@@ -103,6 +103,7 @@ pub:
 	target                 int
 	src_size               u64
 	src_mtime_sec          i64
+	// Stores st.st_ino on Linux (0 on non-Linux); field name kept for .klib v7 ABI compatibility.
 	src_mtime_ns           i64
 	text_len               u64
 	hash0                  u64
@@ -304,6 +305,8 @@ fn snapshot_disk_path_v6(cache_dir string, lib_name string, target int) string {
 	return '${cache_dir}/${safe_name}.${target}.v${klib_version}.klib'
 }
 
+// stat_os_lib_file returns (ok, st_size, st_mtime_sec, st_ino_on_linux).
+// Note: the 4th slot holds st.st_ino on Linux (0 elsewhere), not st_mtim.tv_nsec.
 fn stat_os_lib_file(path string) (bool, u64, i64, i64) {
 	if path == '' {
 		return false, 0, 0, 0
@@ -461,7 +464,9 @@ fn write_u64_le_at(mut data []u8, off int, v u64) {
 	}
 }
 
-fn check_klib_v6_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i64) bool {
+// check_klib_v6_stat matches (target, st_size, st_mtime_sec, mtime_ns_or_ino).
+// On Linux, slot 4 carries st.st_ino (0 on non-Linux) matching stat_os_lib_file.
+fn check_klib_v6_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns_or_ino i64) bool {
 	if data.len < 40 {
 		return false
 	}
@@ -484,9 +489,9 @@ fn check_klib_v6_stat(data []u8, target int, size u64, mtime_sec i64, mtime_ns i
 	htarget := r.i32() or { return false }
 	hsize := r.u64() or { return false }
 	hmsec := i64(r.u64() or { return false })
-	hmnsec := i64(r.u64() or { return false })
+	hino := i64(r.u64() or { return false })
 	return htarget == target && hsize != 0 && hsize == size && hmsec == mtime_sec
-		&& hmnsec == mtime_ns
+		&& hino == mtime_ns_or_ino
 }
 
 // try_instantiate_fast checks `(file_size, mtime_sec, mtime_ns)` on disk against `.klib` v6
@@ -542,7 +547,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 	if !s.enabled {
 		return none
 	}
-	stat_ok, st_size, st_msec, st_mnsec := stat_os_lib_file(file_name)
+	stat_ok, st_size, st_msec, st_ino := stat_os_lib_file(file_name)
 	if !stat_ok || st_size == 0 {
 		return none
 	}
@@ -552,7 +557,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 		snap := s.cache[key] or { unsafe { nil } }
 		s.mu.runlock()
 		if !isnil(snap) && snap.src_size == st_size && snap.src_mtime_sec == st_msec
-			&& snap.src_mtime_ns == st_mnsec {
+			&& snap.src_mtime_ns == st_ino {
 			text := if skip_text && !want_hash {
 				''
 			} else {
@@ -579,65 +584,79 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 	$if linux && !freestanding && !syscalls {
 		if !s.keep_in_memory {
 			mut fd := -1
+			mut use_single := false
+			open_flags_base := C.O_RDONLY | C.O_CLOEXEC
 			ensure_klib_scratch(mut scratch, 4096, 4096)
 			if format_klib_disk_path_buf(s.cache_dir, lib_name, target, unsafe { &u8(scratch.data) },
 				scratch.cap) {
-				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), scratch.data, voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+				use_single = can_use_single_local_io(s.cache_dir)
+				fd = openat_retry_eintr(unsafe { &u8(scratch.data) }, if use_single {
+					open_flags_base | C.O_NOFOLLOW
+				} else {
+					open_flags_base
+				})
+				if fd < 0 && use_single && C.errno == C.ELOOP {
+					use_single = false
+					fd = openat_retry_eintr(unsafe { &u8(scratch.data) }, open_flags_base)
+				}
 			} else {
 				disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
-				fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(disk_path.str), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+				use_single = can_use_single_local_io(disk_path)
+				fd = openat_retry_eintr(disk_path.str, if use_single {
+					open_flags_base | C.O_NOFOLLOW
+				} else {
+					open_flags_base
+				})
+				if fd < 0 && use_single && C.errno == C.ELOOP {
+					use_single = false
+					fd = openat_retry_eintr(disk_path.str, open_flags_base)
+				}
 			}
 			if fd < 0 {
 				return none
 			}
 			if list_only && !want_hash {
-				mut got0 := 0
-				for got0 < 4096 {
-					nr := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(scratch.data) + got0), voidptr(i64(4096 - got0))) })
-					if nr < 0 {
-						if C.errno == C.EINTR {
-							continue
-						}
-						break
-					}
-					if nr == 0 {
-						break
-					}
-					got0 += nr
-				}
-				if got0 > 40 {
+				got0, _, read_err0 := read_fd_single_or_eintr(fd, unsafe { &u8(scratch.data) },
+					4096, use_single)
+				if read_err0 != 0 || got0 <= 40 {
 					unsafe {
-						scratch.len = got0
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
 					}
-					if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_mnsec) {
-						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
-						}
-						return none
+					return none
+				}
+				unsafe {
+					scratch.len = got0
+				}
+				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_ino) {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
 					}
-					if sf0, bf0, _, lcnt0 := instantiate_klib_v6_direct_ex_buf(scratch,
-						file_name, path, '', atoms, file_id, false, skip_flows, true,
+					return none
+				}
+				if sf0, bf0, _, lcnt0 := instantiate_klib_v6_direct_ex_buf(scratch,
+					file_name, path, '', atoms, file_id, false, skip_flows, true,
+					mut dyn_remap_buf) {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+					}
+					return sf0, bf0, '', '', lcnt0
+				}
+				if got0 < 4096 {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+					}
+					if sf1, bf1, _, lcnt1 := instantiate_klib_v6_direct_ex_buf(scratch,
+						file_name, path, '', atoms, file_id, false, skip_flows, false,
 						mut dyn_remap_buf) {
-						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
-						}
-						return sf0, bf0, '', '', lcnt0
+						return sf1, bf1, '', '', lcnt1
 					}
-					if got0 < 4096 {
-						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
-						}
-						if sf1, bf1, _, lcnt1 := instantiate_klib_v6_direct_ex_buf(scratch,
-							file_name, path, '', atoms, file_id, false, skip_flows, false,
-							mut dyn_remap_buf) {
-							return sf1, bf1, '', '', lcnt1
-						}
-						return none
-					}
+					return none
 				}
 			}
-			if !list_only && (lib_name.starts_with('lib.dom') || lib_name.starts_with('lib.webworker')
-				|| lib_name.starts_with('lib.es5')) {
+			// Guard fstat+mmap by .d.ts st_size > 32 KiB to skip wasted fstat on tiny sibling libs
+			// (e.g. lib.dom.iterable.d.ts); fstat is still required for the .klib mmap length itself.
+			if !list_only && st_size > 32 * 1024 && (lib_name.starts_with('lib.dom')
+				|| lib_name.starts_with('lib.webworker') || lib_name.starts_with('lib.es5')) {
 				mut kst := C.stat{}
 				if unsafe { C.fstat(fd, &kst) } == 0 && (kst.st_mode & os.s_ifmt) == os.s_ifreg
 					&& kst.st_size > 256 * 1024 {
@@ -659,7 +678,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 						}
 					}
 					view_bytes := *unsafe { &[]u8(&view) }
-					if !check_klib_v6_stat(view_bytes, target, st_size, st_msec, st_mnsec) {
+					if !check_klib_v6_stat(view_bytes, target, st_size, st_msec, st_ino) {
 						unsafe {
 							C.munmap(mptr, uint(ksz))
 						}
@@ -696,26 +715,9 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 			}
 			read_cap := 262144
 			ensure_klib_scratch(mut scratch, read_cap, read_cap)
-			mut got := 0
-			for got < read_cap {
-				nr := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&u8(scratch.data) + got), voidptr(i64(read_cap - got))) })
-				if nr < 0 {
-					if C.errno == C.EINTR {
-						continue
-					}
-					got = -1
-					break
-				}
-				if nr == 0 {
-					break
-				}
-				got += nr
-				// Regular local .klib cache files < read_cap complete in one read
-				if got < read_cap {
-					break
-				}
-			}
-			if got < 0 {
+			got, _, read_err := read_fd_single_or_eintr(fd, unsafe { &u8(scratch.data) },
+				read_cap, use_single)
+			if read_err != 0 {
 				unsafe {
 					C.syscall(C.SYS_close, voidptr(i64(fd)))
 				}
@@ -731,7 +733,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 				unsafe {
 					scratch.len = got
 				}
-				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_mnsec) {
+				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_ino) {
 					return none
 				}
 				text := if skip_text && !want_hash {
@@ -790,7 +792,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 						scratch.len = ksz
 					}
 				}
-				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_mnsec) {
+				if !check_klib_v6_stat(scratch, target, st_size, st_msec, st_ino) {
 					return none
 				}
 				text := if skip_text && !want_hash {
@@ -826,7 +828,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 					}
 				}
 				view_bytes := *unsafe { &[]u8(&view) }
-				if !check_klib_v6_stat(view_bytes, target, st_size, st_msec, st_mnsec) {
+				if !check_klib_v6_stat(view_bytes, target, st_size, st_msec, st_ino) {
 					unsafe {
 						C.munmap(mptr, uint(ksz))
 					}
@@ -869,7 +871,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 	disk_path := snapshot_disk_path_v6(s.cache_dir, lib_name, target)
 	if mut mp := os.mmap_open(disk_path, .read_only) {
 		view := unsafe { mp.bytes() }
-		if !check_klib_v6_stat(view, target, st_size, st_msec, st_mnsec) {
+		if !check_klib_v6_stat(view, target, st_size, st_msec, st_ino) {
 			mp.close()
 			return none
 		}
@@ -905,7 +907,7 @@ fn (mut s LibSnapshotStore) try_instantiate_fast_ex_buf_with_lines(lib_name stri
 		s.mu.lock()
 		if existing := s.cache[key] {
 			if existing.src_size == st_size && existing.src_mtime_sec == st_msec
-				&& existing.src_mtime_ns == st_mnsec {
+				&& existing.src_mtime_ns == st_ino {
 				snap = existing
 			} else {
 				s.cache[key] = snap
