@@ -11558,5 +11558,8 @@ fn (mut c Checker) get_contextual_element_type(arr_ctx_in mem.TypeId, idx int) m
 	if c.is_array_type(arr_ctx) {
 		return c.get_element_type_of_array_type(arr_ctx)
 	}
+	if c.is_iterable_like_type_ref(arr_ctx) && d.scalar1 >= 1 {
+		return c.store.type_list_at(d.scalar0)
+	}
 	return mem.nil_type_id
 }
