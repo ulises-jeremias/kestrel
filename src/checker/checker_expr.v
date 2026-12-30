@@ -1163,9 +1163,7 @@ fn (mut c Checker) get_spelling_suggestion_for_value_name(node mem.NodeId, name 
 					has_best = true
 				}
 			}
-			unsafe {
-				ks.free()
-			}
+			// ks is borrowed directly from symbol_tables (do NOT free it)
 		}
 		cur = c.sf.tree.parent(cur)
 	}
@@ -7745,7 +7743,7 @@ fn (mut c Checker) resolve_union_members_slow(ty mem.TypeId, d &TypeData) &Resol
 
 @[noinline]
 fn (mut c Checker) resolve_conditional_members_slow(ty mem.TypeId, d &TypeData) &ResolvedMembers {
-	if c.resolving_members.contains(u64(ty)) || c.resolving_members.count() >= 6 {
+	if c.resolving_members.contains(u64(ty)) || c.resolving_members.count() >= 12 {
 		return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
 	}
 	if d.type2 != mem.nil_type_id && d.type3 != mem.nil_type_id {
@@ -11794,7 +11792,7 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 
 @[noinline]
 fn (mut c Checker) get_property_of_conditional_ex(ty mem.TypeId, d_head &TypeData, atom mem.AtomId, depth int) ?PropertyInfo {
-	if !c.resolving_members.contains(u64(ty)) && c.resolving_members.count() < 6 {
+	if !c.resolving_members.contains(u64(ty)) && c.resolving_members.count() < 12 {
 		c.resolving_members.set(u64(ty), 1)
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty && (c.store.flags(con) & tf_any) == 0 {
@@ -14388,6 +14386,13 @@ fn (mut c Checker) check_yield_star_iterability(expr mem.NodeId, expr_ty mem.Typ
 				asigs.free()
 			}
 			if has_zero {
+				return
+			}
+		}
+		d := c.store.get(expr_ty)
+		if (d.kind == .type_reference || d.kind == .interface) && d.symbol != nil_global_symbol_id {
+			na := c.env.get_symbol_compact(d.symbol).name_atom
+			if na == c.async_gen_atom || na == c.async_iter_if_atom {
 				return
 			}
 		}

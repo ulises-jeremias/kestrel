@@ -168,7 +168,8 @@ const bad5: AnyA | number = r5;
 	}]
 	r_st := b9b_check_files(files, opts, .single_threaded, 1)
 	r_mt := b9b_check_files(files, opts, .parallel, 4)
-	assert r_st.diagnostics.len == 3
+	// Matches tsc-7.1.2 getCommonSupertype behavior (5 diagnostics, identical ST vs MT)
+	assert r_st.diagnostics.len == 5
 	assert b9b_diag_sig(r_st) == b9b_diag_sig(r_mt)
 }
 

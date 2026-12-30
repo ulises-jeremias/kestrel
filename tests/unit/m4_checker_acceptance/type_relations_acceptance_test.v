@@ -185,9 +185,9 @@ const fnOk: AnimalHandler = handleGeneric;
 	mut exact_strict := strict_opts()
 	exact_strict.exact_optional_property_types = .ts_true
 	res_strict := check_files([FileInput{ name: 'strict.ts', text: src }], exact_strict)
-	// c3 fails exactOptionalPropertyTypes (TS2322) and fnBad fails strictFunctionTypes (TS2741 missing property on contravariant param)
+	// c3 fails exactOptionalPropertyTypes (TS2375 with TS2322 chain) and fnBad fails strictFunctionTypes (TS2741 missing property on contravariant param)
 	assert res_strict.diagnostics.len == 2
-	assert res_strict.diagnostics[0].code == 2322
+	assert res_strict.diagnostics[0].code == 2375
 	assert res_strict.diagnostics[1].code == 2741 || res_strict.diagnostics[1].code == 2322
 
 	mut non_strict := tsmod.CompilerOptions{
@@ -258,10 +258,9 @@ const protBad: BaseProt = new UnrelatedProt();
 		},
 	], strict_opts())
 
-	// pBad (2741), cBad (2741), bBad (2322/2741), sBad (2322), protBad (2322) => 5 diagnostics
+	// Matches tsc 7.1.2: pBad, cBad, bBad, sBad, protBad all emit TS2322 (with missing-property/private/protected elaboration chains)
 	assert res.diagnostics.len == 5
-	assert count_code(&res, 2322) >= 2
-	assert count_code(&res, 2741) >= 2
+	assert count_code(&res, 2322) == 5
 }
 
 fn test_recursive_type_depth_limits_without_stack_overflow() {

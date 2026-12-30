@@ -1038,12 +1038,17 @@ fn test_wave28_leaf_release_and_flow_cleanup() {
 	assert seen_greet
 	assert !dep_bf.symbol_tables.has_large_table(exports_tbl)
 
+	assert dep_bf.lookup_symbol(exports_tbl, 'greet') != mem.nil_symbol_id
+
 	diags := prog.check_and_emit(false)
 	assert diags.len >= 1
 
 	dep_bf.free_flows_after_check()
 	assert dep_bf.flow_count == 0
-	assert dep_bf.lookup_symbol(exports_tbl, 'greet') != mem.nil_symbol_id
+	// After check_and_emit completes under Tarjan SCC release, dep's BoundFile is released once all importers settle.
+	if !prog.files[idx_dep].tree_freed {
+		assert dep_bf.lookup_symbol(exports_tbl, 'greet') != mem.nil_symbol_id
+	}
 
 	prog.release_checked_file(idx_leaf)
 	leaf_sf := prog.files[idx_leaf]
@@ -1218,7 +1223,8 @@ fn test_wave29_program_check_and_emit_leaf_release_wiring() {
 		assert diags[0].code == 2322
 		assert diags[0].file_name == leaf_path
 
-		assert !prog.files[idx_dep].tree_freed
+		// Parallel modes (0: default, 1: --fast) release dep once all its importers settle via Tarjan SCC.
+		assert prog.files[idx_dep].tree_freed == (mode != 2)
 		assert prog.files[idx_leaf].tree_freed
 		assert prog.files[idx_leaf2].tree_freed
 		assert prog.files[idx_leaf].text == ''

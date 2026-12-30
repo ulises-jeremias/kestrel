@@ -548,7 +548,11 @@ pub fn new_file_queue(env &ProgramEnv, worker_count int) &FileQueue {
 }
 
 pub fn new_file_queue_with_plan(env &ProgramEnv, worker_count int, scc_plan &SccReleasePlan) &FileQueue {
-	return new_file_queue_for_plan(env, worker_count, scc_plan)
+	return new_file_queue_for_plan_mode(env, worker_count, scc_plan, false)
+}
+
+pub fn new_file_queue_with_top_down_for_test(env &ProgramEnv, worker_count int, scc_plan &SccReleasePlan) &FileQueue {
+	return new_file_queue_for_plan_mode(env, worker_count, scc_plan, true)
 }
 
 @[direct_array_access]
@@ -625,6 +629,11 @@ fn new_file_queue_internal(env &ProgramEnv, worker_count int) &FileQueue {
 
 @[direct_array_access]
 fn new_file_queue_for_plan(env &ProgramEnv, worker_count int, scc_plan &SccReleasePlan) &FileQueue {
+	return new_file_queue_for_plan_mode(env, worker_count, scc_plan, false)
+}
+
+@[direct_array_access]
+fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &SccReleasePlan, force_top_down bool) &FileQueue {
 	n := env.files.len
 	has_plan := !isnil(scc_plan) && scc_plan.file_count == n && scc_plan.scc_count > 0
 	mut weights := []u64{len: n}
@@ -788,7 +797,12 @@ fn new_file_queue_for_plan(env &ProgramEnv, worker_count int, scc_plan &SccRelea
 			}
 		}
 	}
-	use_top_down := has_plan && active_remaining > 0 && heavy_count * 4 < active_remaining
+	// Use top-down SCC order only for large low-generic repos (>=2000 active files, <6.25% heavy-generic)
+	// where AST/BoundFile memory dominates Peak RSS (e.g. vscode). Smaller or tightly-typed repos
+	// (e.g. excalidraw, t3-server, t3-web) use bottom-up DFS + immediate-release priority to preserve
+	// dependency export memoization and avoid recursive top-down member-resolution blowups.
+	use_top_down := has_plan && ((force_top_down && active_remaining > 0)
+		|| (active_remaining >= 2000 && heavy_count * 16 < active_remaining))
 	use_bu_rel := has_plan && active_remaining > 0 && !use_top_down
 
 	if !use_top_down {

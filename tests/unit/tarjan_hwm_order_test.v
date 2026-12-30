@@ -169,7 +169,7 @@ fn test_tarjan_hwm_top_down_linear_chain() {
 		false,
 		false,
 	])
-	mut q := checker.new_file_queue_with_plan(env, 4, plan)
+	mut q := checker.new_file_queue_with_top_down_for_test(env, 4, plan)
 
 	first := q.next() or { -1 }
 	assert first == 2 // a.ts (root importer) runs first to release immediately
@@ -216,7 +216,7 @@ fn test_tarjan_hwm_top_down_skips_dts_bridge_and_condenses_cycle() {
 	})
 	mut plan := checker.build_scc_release_plan(5, edge_offs, edge_dsts, [true, true, true, false,
 		true], [false, false, false, false, false])
-	mut q := checker.new_file_queue_with_plan(env, 4, plan)
+	mut q := checker.new_file_queue_with_top_down_for_test(env, 4, plan)
 
 	first := q.next() or { -1 }
 	assert first == 4 // a.ts runs first
@@ -267,7 +267,7 @@ fn test_tarjan_hwm_top_down_defers_transitively_pinned_sccs() {
 		true,
 		false,
 	])
-	mut q := checker.new_file_queue_with_plan(env, 4, plan)
+	mut q := checker.new_file_queue_with_top_down_for_test(env, 4, plan)
 
 	first := q.next() or { -1 }
 	assert first == 2 // unpinned app.ts runs ahead of heavier pinned g.ts and shared.ts

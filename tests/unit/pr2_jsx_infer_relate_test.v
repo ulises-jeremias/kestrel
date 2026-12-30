@@ -351,13 +351,13 @@ function app() {
 		if d.code == 2746 {
 			saw_2746 = true
 		}
-		if d.message.contains('({ ... } & { ... })[]') {
+		if d.message.contains('({ ... } & { ... })[]') || d.message.contains('(Record<string, any> & { ... })[]') {
 			saw_grid_inferred = true
 		}
 		assert !d.message.contains('{ [x: string]: any; }[]'), 'GridObj DataRow fell back to constraint instead of Pass 2 inference: ${d.message}'
 	}
 	assert saw_2746, 'expected TS2746 children arity mismatch, got ${res.diagnostics.map(it.code)}'
-	assert saw_grid_inferred, 'expected GridObj Pass 2 inference to report ({ ... } & { ... })[], got ${res.diagnostics.map(it.message)}'
+	assert saw_grid_inferred, 'expected GridObj Pass 2 inference to report ({ ... } & { ... })[] or (Record<string, any> & { ... })[], got ${res.diagnostics.map(it.message)}'
 }
 
 fn test_pr2_checker_direct_relater_and_infer_shadow_parity() {

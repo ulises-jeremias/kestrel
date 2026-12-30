@@ -81,7 +81,7 @@ const weakBad: WeakOpts = { unrelated: 1 };
 		},
 	], opts)
 	assert has_code(res, 2353)
-	assert has_code(res, 2322)
+	assert has_code(res, 2375)
 	assert has_code(res, 2559)
 }
 

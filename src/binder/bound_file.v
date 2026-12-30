@@ -873,6 +873,8 @@ pub fn (mut b BoundFile) free_unmanaged() {
 	b.symbols.free_unmanaged_with_arena(arena_start, arena_end)
 	b.symbol_tables.free_unmanaged()
 	b.flows.free_unmanaged()
+	b.flow_count = 0
+	b.unreachable_flow = mem.nil_flow_id
 	b.u_sym.free()
 	b.u_local_sym.free()
 	b.u_locals.free()
@@ -905,6 +907,8 @@ pub fn (mut b BoundFile) free() {
 	b.symbols.free_with_arena(arena_start, arena_end)
 	b.symbol_tables.free()
 	b.flows.free()
+	b.flow_count = 0
+	b.unreachable_flow = mem.nil_flow_id
 	is_lazy := (b.lazy_init_mask & bf_lazy_sentinel) != 0
 	b.u_sym.free()
 	b.u_local_sym.free()
