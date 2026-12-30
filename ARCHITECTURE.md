@@ -1,6 +1,6 @@
 # Kestrel Architecture
 
-> Applies to `main @ a9751d7` (`2026-12-29`, built on `V 0.5.3 f6e6698+`).
+> Applies to `main @ fa825af` (`2026-12-30`, built on `V 0.5.3 f6e6698+`).
 
 Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in V. It compiles to a single executable with no Node.js or Go runtime and no delegation to `tsc`.
 
@@ -12,7 +12,7 @@ Kestrel is a native TypeScript 7.x compiler, incremental build system, and langu
 2. **Explicit Unmanaged Memory Ownership:** Performance-critical buffers and tables live in `BumpArena`, `NodeSlabPool`, `FlatMapU32`, `UnmanagedMapU32`, and sharded atomic tables (`SharedMap64`) with deterministic `.free()` / `.reset()` lifecycles. The same codebase builds cleanly under `-gc boehm -d gc_parallel_mark` (development/CI) and `-gc none -d use_jemalloc` (release).
 3. **Frozen Post-Parse Inputs:** Parsed syntax trees (`ast.SourceFileData`) and standard library snapshots (`LibSnapshot`) are frozen immediately after construction. Downstream passes (`binder`, `checker`, `emit`, `lsp`) read shared immutable slabs concurrently without locking, while `emit` allocates synthetic/lowered nodes in a per-emit `EmitContext`.
 4. **Lock-Free Coordination on Shared Hot Paths:** Cross-worker interning and caches (`AtomTable`, `SharedMap64`, `FastSharedPairCache`, `CancelToken`) use raw `[]u64` packed slots (`hash<<32 | id`) with `sync.stdatomic` primitives rather than coarse mutexes.
-5. **Instruction-Cache (L1i) Discipline:** Large multi-branch functions are outlined into focused helpers so no `.text` symbol exceeds `28 KB` and zero V compiler `__v_struct_eq_*` fallback helpers are emitted.
+5. **Instruction-Cache (L1i) Discipline:** Large multi-branch functions are outlined into focused helpers to keep hot loops compact and avoid V compiler `__v_struct_eq_*` fallback helpers.
 
 ---
 
@@ -96,8 +96,8 @@ flowchart TB
 
 - **`LibSnapshot` (`src/program/lib_snapshot.v`):** Bundles and caches parsed/bound `lib/lib*.d.ts` state so repeated projects and incremental LSP rebuilds instantiate standard library declarations without re-lexing or re-parsing from scratch.
 - **Sharded Filesystem & `package.json` Sharing (`src/program/vfs_cache.v`, `src/module/package_json.v`):** Combines `ShardedDirCache` directory snapshots with canonical `package.json` sharing across pnpm symlink aliases to avoid redundant syscalls and JSON parsing on monorepos.
-- **Incremental LSP Snapshots (`src/lsp/snapshot.v`):** Edits update only modified `OverlayFS` buffers, invalidate affected dependents, construct a fresh immutable snapshot, and reclaim superseded type/AST state (`0.64 ms/edit` median latency across 60 live `vscode` edits with `+19.03 MiB` total RSS growth).
-- **`jemalloc` Tuning (`src/mem/jemalloc_conf.v`, `src/cli/je_conf.h`, `src/program/jemalloc_purge.v`):** Production `-gc none` binaries link `jemalloc` with explicit `je_malloc_conf` (`narenas:8,dirty_decay_ms:-1,muzzy_decay_ms:-1,thp:always,metadata_thp:always,lg_tcache_max:16`) and controlled arena purging in long-lived server processes.
+- **Incremental LSP Snapshots (`src/lsp/snapshot.v`):** Edits update only modified `OverlayFS` buffers, invalidate affected dependents, construct a fresh immutable snapshot, and reclaim superseded type/AST state (**`0.59 ms/edit` median latency** across 60 live `vscode` edits with **`+19.02 MiB`** total RSS growth, `0.3171 MiB/edit`, `0` failures).
+- **`jemalloc` Tuning (`src/mem/jemalloc_conf.v`, `src/cli/je_conf.h`, `src/program/jemalloc_purge.v`):** Production `-gc none` binaries link `jemalloc` with explicit `malloc_conf` and `je_malloc_conf` (`narenas:4,dirty_decay_ms:10,muzzy_decay_ms:0,thp:always,metadata_thp:always,lg_tcache_max:15`) plus worker compact-arena pinning (`0..3`) and controlled arena purging in long-lived server processes.
 
 ---
 
