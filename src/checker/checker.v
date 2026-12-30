@@ -3015,8 +3015,8 @@ fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
 	}
 }
 
-fn (mut c Checker) has_callable_contextual_type(ty mem.TypeId) bool {
-	if ty == mem.nil_type_id {
+fn (mut c Checker) has_callable_contextual_type(ty mem.TypeId, depth int) bool {
+	if ty == mem.nil_type_id || depth >= 8 {
 		return false
 	}
 	nn := c.get_non_nullable_type(ty)
@@ -3026,11 +3026,30 @@ fn (mut c Checker) has_callable_contextual_type(ty mem.TypeId) bool {
 	}
 	if (d.flags & tf_union) != 0 {
 		for ui in 0 .. d.scalar1 {
-			if c.has_callable_contextual_type(c.store.type_list_at(d.scalar0 + ui)) {
+			if c.has_callable_contextual_type(c.store.type_list_at(d.scalar0 + ui), depth + 1) {
 				return true
 			}
 		}
 		return false
+	}
+	if (d.flags & tf_intersection) != 0 {
+		for ii in 0 .. d.scalar1 {
+			if c.has_callable_contextual_type(c.store.type_list_at(d.scalar0 + ii), depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if d.kind == .conditional {
+		return c.has_callable_contextual_type(d.type2, depth + 1)
+			|| c.has_callable_contextual_type(d.type3, depth + 1)
+	}
+	if (d.flags & (tf_type_parameter | tf_indexed_access | tf_substitution)) != 0 {
+		con := c.get_base_constraint_of_type(nn)
+		if con != mem.nil_type_id && con != nn {
+			return c.has_callable_contextual_type(con, depth + 1)
+		}
+		return true
 	}
 	sigs := c.get_call_signatures_of_type(nn)
 	has_sig := sigs.len > 0
@@ -3047,7 +3066,19 @@ fn (mut c Checker) has_contextual_parameter_type(param mem.NodeId) bool {
 	}
 	pk := c.sf.kind(parent)
 	if pk == .arrow_function || pk == .function_expression {
-		return c.has_callable_contextual_type(c.get_contextual_type_for_node(parent))
+		ctx_ty := c.get_contextual_type_for_node(parent)
+		if ctx_ty == mem.nil_type_id {
+			return false
+		}
+		// Only enforce callable contextual type on direct assignment/declaration sites until
+		// call-argument (strictBindCallApply/overloads) and mapped-property contextual types
+		// stop passing placeholder `any`/overload-1 types from checker_expr.v/inference.v.
+		gp := c.sf.tree.parent(parent)
+		if gp != mem.nil_node_id
+			&& c.sf.kind(gp) in [.binary_expression, .variable_declaration, .property_declaration] {
+			return c.has_callable_contextual_type(ctx_ty, 0)
+		}
+		return true
 	}
 	if pk == .method_declaration {
 		return c.contextual_type_stack.contains(u64(parent))
@@ -3681,8 +3712,12 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 		for prop_decl in uninitialized_props {
 			pname := c.sf.tree.name_of(prop_decl)
 			init_key := c.get_property_name_text(pname)
-			if init_key == '' || !c.is_property_initialized_in_constructor(ctor_node, init_key) {
-				disp_txt := c.format_prop_init_name(pname)
+			disp_txt := c.format_prop_init_name(pname)
+			initialized := (init_key != '' && c.is_property_initialized_in_constructor(ctor_node,
+				init_key))
+				|| (disp_txt != '' && disp_txt != init_key
+					&& c.is_property_initialized_in_constructor(ctor_node, disp_txt))
+			if !initialized {
 				c.error_at_node(pname, 2564, disp_txt)
 			}
 		}
@@ -4364,6 +4399,15 @@ fn (c &Checker) block_contains_this_property_assignment(node mem.NodeId, prop_na
 				if c.sf.kind(recv) == .this_keyword
 					&& c.sf.tree.text_of(c.sf.tree.name_of(left)) == prop_name {
 					return true
+				}
+			} else if c.sf.kind(left) == .element_access_expression {
+				recv := c.sf.tree.expression_of(left)
+				if c.sf.kind(recv) == .this_keyword {
+					arg := binder.skip_parentheses(c.sf, c.sf.tree.get_node_field_row(left,
+						&ast.slot_argument_expression))
+					if arg != mem.nil_node_id && '[${c.sf.tree.text_of(arg)}]' == prop_name {
+						return true
+					}
 				}
 			}
 		}
@@ -7376,16 +7420,21 @@ fn (mut c Checker) check_grammar_decorators(node mem.NodeId, parent mem.NodeId, 
 		if c.sf.kind(m) == .decorator {
 			dexpr := c.sf.tree.expression_of(m)
 			if dexpr != mem.nil_node_id {
-				dty := c.check_expression(dexpr)
+				outer_async := c.is_decorator_outer_async(m)
+				c.check_decorator_await(dexpr, outer_async)
+				unw := binder.skip_parentheses(c.sf, dexpr)
 				if legacy && c.sf.kind(node) in [.class_declaration, .class_expression]
-					&& dty != mem.nil_type_id && dty != c.store.error_type
-					&& (c.store.flags(dty) & (tf_any | tf_unknown)) == 0 {
-					sigs := c.get_call_signatures_of_type(dty)
-					if sigs.len == 0 {
-						c.emit_decorator_not_callable(dexpr, 1238, dty)
-					} else {
-						unsafe {
-							sigs.free()
+					&& c.sf.kind(unw) != .call_expression {
+					dty := c.check_expression(dexpr)
+					if dty != mem.nil_type_id && dty != c.store.error_type
+						&& (c.store.flags(dty) & (tf_any | tf_unknown)) == 0 {
+						sigs := c.get_call_signatures_of_type(dty)
+						if sigs.len == 0 {
+							c.emit_decorator_not_callable(dexpr, 1238, dty)
+						} else {
+							unsafe {
+								sigs.free()
+							}
 						}
 					}
 				}
@@ -7393,6 +7442,47 @@ fn (mut c Checker) check_grammar_decorators(node mem.NodeId, parent mem.NodeId, 
 		}
 	}
 	return false
+}
+
+fn (c &Checker) is_decorator_outer_async(dec_node mem.NodeId) bool {
+	mut cur := c.sf.tree.parent(dec_node)
+	for cur != mem.nil_node_id && c.sf.kind(cur) in [.parameter, .method_declaration,
+		.property_declaration, .get_accessor, .set_accessor, .class_declaration,
+		.class_expression] {
+		cur = c.sf.tree.parent(cur)
+	}
+	for cur != mem.nil_node_id {
+		ck := c.sf.kind(cur)
+		if ast.is_function_like_kind(ck) {
+			return (c.sf.tree.modifier_flags_of(cur) & ast.mf_async) != 0
+		}
+		if ck == .source_file {
+			return c.sf.external_module_indicator != mem.nil_node_id
+		}
+		cur = c.sf.tree.parent(cur)
+	}
+	return false
+}
+
+fn (mut c Checker) check_decorator_await(node mem.NodeId, outer_async bool) {
+	if node == mem.nil_node_id || outer_async {
+		return
+	}
+	k := c.sf.kind(node)
+	if ast.is_function_like_kind(k) || k == .class_declaration || k == .class_expression
+		|| ast.is_type_node_kind(k) {
+		return
+	}
+	if k == .await_expression {
+		c.error_at_node(node, 1308)
+	}
+	children := ast.collect_children(c.sf.tree, node)
+	for child in children {
+		c.check_decorator_await(child, outer_async)
+	}
+	unsafe {
+		children.free()
+	}
 }
 
 fn (c &Checker) is_entity_name_expression_node(expr mem.NodeId) bool {

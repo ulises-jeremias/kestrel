@@ -165,12 +165,17 @@ fn test_sa_ts2564_name_kinds_and_formatting() {
 		SaFile{
 			name: 'a.ts'
 			src:  'declare const s: string;
+declare const sym: unique symbol;
 class C {
   0: number;
   "3": number;
   [0]: number;
   // comment before computed name
   [s]: number;
+  [sym]: string;
+  constructor() {
+    this[sym] = "ok";
+  }
 }
 '
 		},
