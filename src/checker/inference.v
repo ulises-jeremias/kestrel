@@ -139,10 +139,10 @@ const inf_memo_overflow_min_steps = u32(12)
 const inf_memo_max_deltas_per_walk = 32
 const inf_memo_max_deltas_total = 8192
 
-const wim_slots = 2048
+const wim_slots = 4096
 const wim_bucket_mask = u64((wim_slots >> 1) - 1)
-const wim_max_deltas = 32768
-const wim_max_keys_u32 = 65536
+const wim_max_deltas = 65536
+const wim_max_keys_u32 = 131072
 const wim_max_deltas_per_walk = 48
 const wim_max_prior_cands = 24
 const wim_min_steps = u32(3)
@@ -6352,10 +6352,45 @@ fn (mut c Checker) sig_has_any_ctx_tp(mut ctx InferenceContext, sig_id mem.Signa
 }
 
 @[noinline]
+fn (mut c Checker) infer_try_mark_sig_no_free_tv(sig_id mem.SignatureId, sig &SignatureData) {
+	if sig.type_params_len != 0 || sig.has_type_predicate() || sig.is_lazy_shell()
+		|| sig.resolved_ret_type == mem.nil_type_id
+		|| !c.store.is_sig_concrete_type(sig.resolved_ret_type)
+		|| !c.store.is_sig_concrete_type(sig.this_param_type) {
+		return
+	}
+	for pi in u32(0) .. sig.params_len {
+		pt := c.store.sig_param_at(sig.params_start + pi).param_type
+		if pt == mem.nil_type_id || !c.store.is_sig_concrete_type(pt) {
+			return
+		}
+	}
+	c.store.set_sig_tp_var_bits(sig_id, 1)
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.SignatureId, t_call0 mem.SignatureId, contravariant bool, depth int) {
 	tsig := c.store.get_sig(t_call0)
-	if tsig.is_no_free_tv() || (tsig.type_params_len == 0 && (c.store.get_sig_tp_var_bits(t_call0) & 3) == 1) {
+	if tsig.is_no_free_tv() {
 		return
+	}
+	t_tv_bits := c.store.get_sig_tp_var_bits(t_call0) & 3
+	if t_tv_bits == 1 {
+		if tsig.type_params_len == 0 {
+			return
+		}
+		if tsig.type_params_len <= 8 {
+			mut has_own := false
+			for ti in u32(0) .. tsig.type_params_len {
+				if ctx.find_param_index(c.store.type_list_at(tsig.type_params_start + ti)) >= 0 {
+					has_own = true
+					break
+				}
+			}
+			if !has_own {
+				return
+			}
+		}
 	}
 	ssig := c.store.get_sig(s_call0)
 	if s_call0 == t_call0 && ssig.type_params_len == 0 && ctx.skip_identical {
@@ -6367,6 +6402,9 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	}
 	if (ssig.type_params_len > 0 || tsig.type_params_len > 0)
 		&& !c.sig_has_any_ctx_tp(mut ctx, t_call0, tsig) {
+		if t_tv_bits == 0 && tsig.type_params_len == 0 {
+			c.infer_try_mark_sig_no_free_tv(t_call0, tsig)
+		}
 		return
 	}
 	mut eff_ssig_id := s_call0
@@ -6388,6 +6426,9 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	}
 	t_has_rest := eff_tsig.params_len > 0
 		&& c.store.sig_param_at(eff_tsig.params_start + eff_tsig.params_len - 1).is_rest
+	mut all_slots_skipped := !used_s_ctx && eff_tsig_id == t_call0 && t_tv_bits == 0
+		&& eff_tsig.type_params_len == 0 && !t_has_rest && !eff_tsig.has_type_predicate()
+		&& !eff_tsig.is_lazy_shell()
 	if t_has_rest {
 		c.infer_from_sig_rest_param(mut ctx, eff_ssig_id, eff_ssig, eff_tsig_id, eff_tsig,
 			contravariant, depth)
@@ -6395,6 +6436,7 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 		s_has_rest := eff_ssig.params_len > 0
 			&& c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
 		if s_has_rest {
+			all_slots_skipped = false
 			s_rest_i := eff_ssig.params_len - 1
 			for i in 0 .. eff_tsig.params_len {
 				tp_ty := c.infer_sig_param_type(eff_tsig, i)
@@ -6416,6 +6458,7 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 			}
 		} else {
 			n := if eff_ssig.params_len < eff_tsig.params_len {
+				all_slots_skipped = false
 				eff_ssig.params_len
 			} else {
 				eff_tsig.params_len
@@ -6424,6 +6467,7 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 				tp_ty := c.infer_sig_param_type(eff_tsig, 0)
 				need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
 				if need_inf {
+					all_slots_skipped = false
 					sp_ty := c.infer_sig_param_type(eff_ssig, 0)
 					c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
 						depth)
@@ -6435,6 +6479,7 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 					if !need_inf {
 						continue
 					}
+					all_slots_skipped = false
 					sp_ty := c.infer_sig_param_type(eff_ssig, i)
 					// Parameter position flips variance!
 					c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
@@ -6446,9 +6491,13 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	t_ret := c.infer_sig_ret_type(eff_tsig_id, eff_tsig)
 	need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
 	if need_ret {
+		all_slots_skipped = false
 		eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
 		c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
 			depth)
+	}
+	if all_slots_skipped {
+		c.infer_try_mark_sig_no_free_tv(t_call0, eff_tsig)
 	}
 	if eff_tsig.has_type_predicate() && eff_ssig.has_type_predicate() {
 		c.infer_from_sig_predicate_slow(mut ctx, eff_ssig_id, eff_tsig_id, contravariant,
