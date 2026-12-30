@@ -260,9 +260,12 @@ fn test_shared_cache_arena_tiers_right_sized() {
 
 	mut st_xl := checker.new_type_store_sized(true, atoms, 979_000)
 	assert st_xl.fast_simple_mapper.alloc_bytes() == u64(524_288) * 16
-	assert st_xl.fast_array_mapper.alloc_bytes() == u64(524_288) * 16
+	assert st_xl.fast_array_mapper.alloc_bytes() == u64(1_048_576) * 16
 	assert st_xl.shared_resolved_sym_cache.alloc_bytes() == u64(262_144) * 16
 	assert st_xl.shared_dts_node_types_bytes() == u64(262_144) * 16
+	assert st_xl.shared_sig_inst_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_xl.fast_members_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_xl.shared_anon_obj_cache.alloc_bytes() == u64(262_144) * 16
 	st_xl.free()
 	unsafe {
 		free(st_xl)
@@ -272,7 +275,10 @@ fn test_shared_cache_arena_tiers_right_sized() {
 	assert st_xxl.shared_pair_tr_cache.alloc_bytes() == u64(131_072) * 16
 	assert st_xxl.fast_simple_mapper.alloc_bytes() == u64(262_144) * 16
 	assert st_xxl.fast_array_mapper.alloc_bytes() == u64(262_144) * 16
-	assert st_xxl.shared_resolved_sym_cache.alloc_bytes() == u64(262_144) * 16
+	assert st_xxl.shared_resolved_sym_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_xxl.shared_sig_inst_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_xxl.fast_members_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_xxl.shared_anon_obj_cache.alloc_bytes() == u64(262_144) * 16
 	st_xxl.free()
 	unsafe {
 		free(st_xxl)
