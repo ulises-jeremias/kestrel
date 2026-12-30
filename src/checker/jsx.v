@@ -2188,8 +2188,7 @@ fn (mut c Checker) compute_jsx_namespace_symbol() GlobalSymbolId {
 			if jid := c.env.get_export(amb, jsx_atom) {
 				return c.resolve_alias(jid)
 			}
-			exp_eq_atom := c.intern_atom('export=')
-			if eq := c.env.get_export(amb, exp_eq_atom) {
+			if eq := c.env.get_export(amb, c.export_eq_atom) {
 				req := c.resolve_alias(eq)
 				if jid := c.env.get_export(req, jsx_atom) {
 					return c.resolve_alias(jid)

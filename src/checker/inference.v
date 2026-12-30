@@ -5392,6 +5392,41 @@ fn (mut c Checker) infer_from_sig_prepare_generic_slow(mut ctx InferenceContext,
 	return eff_ssig_id, eff_tsig_id, used_s_ctx, true
 }
 
+@[inline]
+fn (mut c Checker) sig_has_any_ctx_tp(mut ctx InferenceContext, sig_id mem.SignatureId, sig &SignatureData) bool {
+	if sig.type_params_len > 0 {
+		for ti in u32(0) .. sig.type_params_len {
+			tp := c.store.type_list_at(sig.type_params_start + ti)
+			con := c.get_constraint_of_type_parameter(tp)
+			if con != mem.nil_type_id && con != tp && c.ctx_has_type_param(mut ctx, con) {
+				return true
+			}
+		}
+	}
+	if sig.this_param_type != mem.nil_type_id && c.ctx_has_type_param(mut ctx, sig.this_param_type) {
+		return true
+	}
+	if sig.resolved_ret_type != mem.nil_type_id {
+		ret_ty := c.infer_sig_ret_type(sig_id, sig)
+		if ret_ty != mem.nil_type_id && c.ctx_has_type_param(mut ctx, ret_ty) {
+			return true
+		}
+	}
+	for i in u32(0) .. sig.params_len {
+		pty := c.infer_sig_param_type(sig, i)
+		if pty != mem.nil_type_id && c.ctx_has_type_param(mut ctx, pty) {
+			return true
+		}
+	}
+	if sig.has_type_predicate() {
+		tpred := c.get_sig_predicate(sig_id)
+		if tpred.target_type != mem.nil_type_id && c.ctx_has_type_param(mut ctx, tpred.target_type) {
+			return true
+		}
+	}
+	return false
+}
+
 @[noinline]
 fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.SignatureId, t_call0 mem.SignatureId, contravariant bool, depth int) {
 	tsig := c.store.get_sig(t_call0)
@@ -5400,6 +5435,14 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	}
 	ssig := c.store.get_sig(s_call0)
 	if s_call0 == t_call0 && ssig.type_params_len == 0 && ctx.skip_identical {
+		return
+	}
+	if ssig.type_params_len > 0 && tsig.type_params_len > 0
+		&& ssig.type_params_len != tsig.type_params_len {
+		return
+	}
+	if (ssig.type_params_len > 0 || tsig.type_params_len > 0)
+		&& !c.sig_has_any_ctx_tp(mut ctx, t_call0, tsig) {
 		return
 	}
 	mut eff_ssig_id := s_call0
