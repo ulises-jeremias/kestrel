@@ -1004,7 +1004,7 @@ pub fn (mut c Checker) free() {
 			c.const_alias_cache = unsafe { nil }
 		}
 		if !isnil(c.jsx_managed_memo) {
-			mem.free_noscan(c.jsx_managed_memo)
+			free_jsx_managed_memo(c.jsx_managed_memo)
 			c.jsx_managed_memo = unsafe { nil }
 		}
 		if !isnil(c.union_l1) {
