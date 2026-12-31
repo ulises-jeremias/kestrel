@@ -1020,7 +1020,8 @@ fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId
 		p.trim_scratch(scratch_base)
 		pl
 	}
-	p.parse_expected_matching(.close_bracket_token, .open_bracket_token, open_pos)
+	closed_bracket := p.parse_expected_matching(.close_bracket_token, .open_bracket_token,
+		open_pos)
 	type_node := p.parse_type_annotation()
 	p.parse_type_member_semicolon()
 	id := p.factory.alloc(.index_signature, ast.nb_none, ast.nf_none, pos, pos)
@@ -1030,6 +1031,26 @@ fn (mut p Parser) parse_index_signature_declaration(pos i32, mods mem.NodeListId
 	p.factory.set_list_parents(mods, id)
 	p.factory.set_list_parents(params, id)
 	p.factory.set_parent_if_needed(type_node, id)
+	if count != 1 && closed_bracket && p.speculative_depth == 0 {
+		mut err_start := if int(pos) >= 0 { p.skip_trivia_pos(int(pos)) } else { 0 }
+		mut err_end := int(p.sc.token_full_start())
+		if count > 1 {
+			first_param := small[0]
+			name_node := p.tree.name_of(first_param)
+			err_node := if name_node != mem.nil_node_id { name_node } else { first_param }
+			if err_node != mem.nil_node_id {
+				err_pos := int(p.tree.pos(err_node))
+				if err_pos >= 0 {
+					err_start = p.skip_trivia_pos(err_pos)
+					err_end = int(p.tree.end(err_node))
+				}
+			}
+		}
+		err_len := if err_end > err_start { err_end - err_start } else { 0 }
+		saved_err := p.has_parse_error
+		p.parse_error_at(err_start, err_len, 1096)
+		p.has_parse_error = saved_err
+	}
 	return p.check_js_syntax(p.finish_node(id, pos))
 }
 
