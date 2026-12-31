@@ -718,31 +718,31 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	mut rels := [5]RelationCache{}
 	if mode == .fast && !alone && shared_relations[0].shared {
 		rels = shared_relations
-		rels[0].init_l1(if is_tiny_prog {
-			512
-		} else if is_small_prog {
-			2048
-		} else {
-			8192
-		})
-		rels[1].init_l1(if is_tiny_prog {
-			128
-		} else if is_small_prog {
-			256
-		} else {
-			512
-		})
-		if !is_tiny_prog {
-			rels[2].init_l1(if is_small_prog { 128 } else { 512 })
-			rels[3].init_l1(if is_small_prog { 64 } else { 512 })
-			rels[4].init_l1(if is_small_prog { 64 } else { 512 })
-		}
 	} else {
 		for i in 0 .. 5 {
 			rels[i] = new_relation_cache(false)
 		}
 	}
-	use_l1 := mode == .fast && !alone && eff_store.shared
+	rels[0].init_l1(if is_tiny_prog {
+		512
+	} else if is_small_prog {
+		2048
+	} else {
+		8192
+	})
+	rels[1].init_l1(if is_tiny_prog {
+		128
+	} else if is_small_prog {
+		256
+	} else {
+		512
+	})
+	if !is_tiny_prog {
+		rels[2].init_l1(if is_small_prog { 128 } else { 512 })
+		rels[3].init_l1(if is_small_prog { 64 } else { 512 })
+		rels[4].init_l1(if is_small_prog { 64 } else { 512 })
+	}
+	use_l1 := true
 	inst_cap := if is_tiny_prog {
 		1024
 	} else if is_small_prog {
@@ -770,7 +770,8 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	} else {
 		8192
 	}
-	res_sym_l1_ptr := if use_l1 {
+	use_res_sym_l1 := use_l1 && eff_store.shared
+	res_sym_l1_ptr := if use_res_sym_l1 {
 		mem.alloc_noscan_array[ResSymL1Slot](res_sym_l1_cap)
 	} else {
 		unsafe { nil }
@@ -848,7 +849,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		c.sig_inst_l1 = sig_l1_ptr
 		c.sig_inst_l1_mask = if use_l1 { u64(sig_cap - 1) } else { 0 }
 		c.res_sym_l1 = res_sym_l1_ptr
-		c.res_sym_l1_mask = if use_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
+		c.res_sym_l1_mask = if use_res_sym_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
 	} $else {
 		c = &Checker{
 			worker_id:              worker_id
@@ -871,7 +872,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			sig_inst_l1:            sig_l1_ptr
 			sig_inst_l1_mask:       if use_l1 { u64(sig_cap - 1) } else { 0 }
 			res_sym_l1:             res_sym_l1_ptr
-			res_sym_l1_mask:        if use_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
+			res_sym_l1_mask:        if use_res_sym_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
 		}
 	}
 	c.init_builtin_atoms(env)
@@ -3923,10 +3924,14 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 		mem.nil_type_id
 	}
 
-	// Check `implements` clauses (TS2420)
-	if instance_ty != mem.nil_type_id {
+	members := c.sf.tree.list_slice(cd.members)
+	// Check `implements` clauses (member-level TS2416, fallback TS2420)
+	if instance_ty != mem.nil_type_id && c.can_emit_diag() {
 		for imp in implemented_types {
-			if (c.store.flags(imp) & tf_any) == 0 {
+			if (c.store.flags(imp) & tf_any) != 0 || c.is_type_assignable_to(instance_ty, imp) {
+				continue
+			}
+			if !c.report_implements_member_errors(members, instance_ty, imp) {
 				c.check_type_assignable_to_with_code(instance_ty, imp,
 					if cd.name != mem.nil_node_id { cd.name } else { node }, 2420)
 			}
@@ -3937,7 +3942,6 @@ fn (mut c Checker) check_class_declaration(node mem.NodeId) {
 	}
 
 	// Check members: property initializers, methods, accessors, constructors, override, strictPropertyInitialization
-	members := c.sf.tree.list_slice(cd.members)
 	mut ctor_node := mem.nil_node_id
 	mut uninitialized_props := []mem.NodeId{}
 	mut did_steal_cls := false
@@ -6338,6 +6342,141 @@ fn (mut c Checker) check_interface_duplicate_members(members []mem.NodeId) {
 }
 
 @[noinline]
+fn (mut c Checker) report_member_assignability_error(mn mem.NodeId, mtxt string, derived_name string, base_name string, src_ty mem.TypeId, tgt_ty mem.TypeId) {
+	if !c.can_emit_diag() {
+		return
+	}
+	prev_diags := c.file_diagnostics.len
+	c.check_type_assignable_to(src_ty, tgt_ty, mn)
+	if c.file_diagnostics.len > prev_diags {
+		mut sub_chain := []diag.Diagnostic{cap: c.file_diagnostics.len - prev_diags}
+		for di in prev_diags .. c.file_diagnostics.len {
+			sub_chain << c.file_diagnostics[di]
+		}
+		unsafe {
+			c.file_diagnostics.len = prev_diags
+		}
+		r := binder.get_error_range_for_node_cached(c.sf, mn, mut c.err_text_cache)
+		dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
+		mut top := diag.new_diagnostic_by_code(c.sf.file_id, c.sf.file_name, r.pos, dlen, 2416,
+			mtxt, derived_name, base_name)
+		top.message_chain = sub_chain
+		c.file_diagnostics << top
+	} else {
+		c.error_at_node(mn, 2416, mtxt, derived_name, base_name)
+	}
+}
+
+fn (mut c Checker) get_implements_this_mapper(imp_ty mem.TypeId, instance_ty mem.TypeId) (mem.TypeId, MapperId) {
+	imp_d := c.store.types.get_unchecked(u32(imp_ty))
+	if imp_d.kind == .type_reference && imp_d.type0 != mem.nil_type_id {
+		if base_this := c.get_this_type_if_present(imp_d.type0) {
+			if base_this != instance_ty {
+				tp_list := c.get_type_parameters_of_type(imp_d.type0)
+				raw_args := c.store.type_list_slice(imp_d.scalar0, imp_d.scalar1)
+				base_raw := if raw_args.len > tp_list.len {
+					raw_args[..tp_list.len]
+				} else {
+					raw_args
+				}
+				eff_args := c.pad_type_arguments_with_defaults(tp_list, base_raw)
+				mut tps := []mem.TypeId{cap: tp_list.len + 1}
+				mut args := []mem.TypeId{cap: tp_list.len + 1}
+				for i in 0 .. tp_list.len {
+					tps << tp_list[i]
+					args << eff_args[i]
+				}
+				tps << base_this
+				args << instance_ty
+				mapper := c.store.create_type_mapper(tps, args)
+				unsafe {
+					if eff_args.data != base_raw.data {
+						eff_args.free()
+					}
+					tps.free()
+					args.free()
+				}
+				return imp_d.type0, mapper
+			}
+		}
+	}
+	return mem.nil_type_id, nil_mapper_id
+}
+
+fn (mut c Checker) report_implements_member_errors(members []mem.NodeId, instance_ty mem.TypeId, imp_ty mem.TypeId) bool {
+	if c.sf.is_declaration_file {
+		return false
+	}
+	mut base_this := mem.nil_type_id
+	if t := c.get_this_type_if_present(imp_ty) {
+		base_this = t
+	}
+	this_mapper := if base_this != mem.nil_type_id && base_this != instance_ty {
+		c.store.create_simple_type_mapper(base_this, instance_ty)
+	} else {
+		nil_mapper_id
+	}
+	mut ref_mapper_init := false
+	mut ref_decl := mem.nil_type_id
+	mut ref_mapper := nil_mapper_id
+	mut derived_name := ''
+	mut base_name := ''
+	mut issued := false
+	for m in members {
+		mk := c.sf.kind(m)
+		m_mods := c.sf.tree.modifier_flags_of(m)
+		if (m_mods & ast.mf_static) != 0 || mk == .constructor
+			|| mk == .class_static_block_declaration || mk == .index_signature
+			|| mk == .semicolon_class_element {
+			continue
+		}
+		mn := c.sf.tree.name_of(m)
+		if mn == mem.nil_node_id || c.sf.kind(mn) == .private_identifier {
+			continue
+		}
+		mtxt := c.get_property_name_text(mn)
+		if mtxt == '' {
+			continue
+		}
+		atom := c.intern_atom(mtxt)
+		if bp := c.get_property_of_type(imp_ty, atom) {
+			if dp := c.get_property_of_type(instance_ty, atom) {
+				if !bp.is_private() && !dp.is_private() && bp.is_protected() == dp.is_protected() {
+					bp_ty := if this_mapper != nil_mapper_id
+						&& (c.store.get_tp_var_bits(bp.prop_type) & 3) != 1 {
+						c.instantiate_type(bp.prop_type, this_mapper)
+					} else {
+						bp.prop_type
+					}
+					if !c.is_type_assignable_to(dp.prop_type, bp_ty) {
+						if !ref_mapper_init {
+							ref_mapper_init = true
+							ref_decl, ref_mapper = c.get_implements_this_mapper(imp_ty,
+								instance_ty)
+						}
+						if ref_mapper != nil_mapper_id {
+							if raw_bp := c.get_property_of_type(ref_decl, atom) {
+								raw_bp_ty := c.instantiate_type(raw_bp.prop_type, ref_mapper)
+								if c.is_type_assignable_to(dp.prop_type, raw_bp_ty) {
+									continue
+								}
+							}
+						}
+						if derived_name == '' {
+							derived_name = c.type_to_string(instance_ty)
+							base_name = c.type_to_string(imp_ty)
+						}
+						c.report_member_assignability_error(mn, mtxt, derived_name, base_name,
+							dp.prop_type, bp_ty)
+						issued = true
+					}
+				}
+			}
+		}
+	}
+	return issued
+}
+
 fn (mut c Checker) check_class_heritage_and_overrides(node mem.NodeId, cd ast.ClassDeclView, members []mem.NodeId, base_type mem.TypeId, instance_ty mem.TypeId, static_ty mem.TypeId, is_abstract bool) {
 	if base_type == mem.nil_type_id
 		|| (c.store.flags(base_type) & (tf_any | tf_null | tf_undefined | tf_void | tf_never | tf_unknown | tf_string_like | tf_number_like | tf_big_int_like | tf_boolean_like | tf_es_symbol_like)) != 0 {
@@ -6412,29 +6551,8 @@ fn (mut c Checker) check_class_heritage_and_overrides(node mem.NodeId, cd ast.Cl
 							base_name = c.type_to_string(base_type)
 							has_base_name = true
 						}
-						if c.can_emit_diag() {
-							prev_diags := c.file_diagnostics.len
-							c.check_type_assignable_to(dp.prop_type, bp.prop_type, mn)
-							if c.file_diagnostics.len > prev_diags {
-								mut sub_chain := []diag.Diagnostic{cap: c.file_diagnostics.len - prev_diags}
-								for di in prev_diags .. c.file_diagnostics.len {
-									sub_chain << c.file_diagnostics[di]
-								}
-								unsafe {
-									c.file_diagnostics.len = prev_diags
-								}
-								r := binder.get_error_range_for_node_cached(c.sf, mn,
-									mut c.err_text_cache)
-								dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
-								mut top := diag.new_diagnostic_by_code(c.sf.file_id,
-									c.sf.file_name, r.pos, dlen, 2416, mtxt, derived_name,
-									base_name)
-								top.message_chain = sub_chain
-								c.file_diagnostics << top
-							} else {
-								c.error_at_node(mn, 2416, mtxt, derived_name, base_name)
-							}
-						}
+						c.report_member_assignability_error(mn, mtxt, derived_name, base_name,
+							dp.prop_type, bp.prop_type)
 						issued_member_error = true
 					}
 				}
