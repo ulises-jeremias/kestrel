@@ -878,16 +878,8 @@ pub fn (mut s FlatSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 		}
 		return start, n
 	}
-	if uint(count) * sizeof(T) <= 2048 {
-		for i in 0 .. count {
-			unsafe {
-				dst[i] = ptr[i]
-			}
-		}
-	} else {
-		unsafe {
-			C.memcpy(dst, ptr, uint(count) * sizeof(T))
-		}
+	unsafe {
+		C.memcpy(dst, ptr, uint(count) * sizeof(T))
 	}
 	return start, n
 }
@@ -3226,9 +3218,9 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	}
 	n_fmc := if is_small {
 		16384
-	} else if is_med_lo || is_med {
+	} else if is_med_lo {
 		131072
-	} else if size_hint <= 850_000 {
+	} else if is_med || size_hint <= 850_000 {
 		262144
 	} else {
 		524288
@@ -3322,6 +3314,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		65536
 	} else if size_hint <= 850_000 {
 		131072
+	} else if size_hint <= 1_200_000 {
+		524288
 	} else {
 		262144
 	}
@@ -7148,6 +7142,24 @@ fn alloc_array_mapper_shared_cb(raw voidptr) u32 {
 	return mid
 }
 
+@[noinline]
+fn (mut st TypeStore) ensure_shared_array_mapper() &mem.SharedHandleSet {
+	cur := unsafe { &mem.SharedHandleSet(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_array_mapper)))) }
+	if !isnil(cur) {
+		return cur
+	}
+	fresh := mem.new_shared_handle_set_with_cap(16)
+	if mem.atomic_cas_acq_rel_u64(unsafe { &u64(&st.shared_array_mapper) }, 0,
+		u64(voidptr(fresh))) {
+		return fresh
+	}
+	fresh.free()
+	unsafe {
+		free(fresh)
+	}
+	return unsafe { &mem.SharedHandleSet(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_array_mapper)))) }
+}
+
 @[direct_array_access; noinline]
 fn (mut st TypeStore) create_array_mapper_slow(h u64, fh u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
 	if !st.shared {
@@ -7159,32 +7171,43 @@ fn (mut st TypeStore) create_array_mapper_slow(h u64, fh u64, sources []mem.Type
 		targets: targets
 		n:       n
 	}
+	mut res := nil_mapper_id
 	if !isnil(st.fast_array_mapper) {
 		st.fast_array_mapper.prefetch_write_hashed(fh)
 		canon := st.fast_array_mapper.reserve_or_get_hashed(h, fh, voidptr(&ctx),
 			alloc_array_mapper_shared_cb)
 		if _likely_(ctx.created_id == canon) {
-			return MapperId(canon)
-		}
-		md := st.mappers.get_unchecked(canon)
-		if md.kind == .array && md.list_len() == u32(n) {
-			p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
-			mut eq := true
-			for i in 0 .. n {
-				pair := unsafe { p_ptr[i] }
-				if pair.source != sources[i] || pair.target != targets[i] {
-					eq = false
-					break
+			res = MapperId(canon)
+		} else {
+			md := st.mappers.get_unchecked(canon)
+			mut eq := false
+			if md.kind == .array && md.list_len() == u32(n) {
+				p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+				eq = true
+				for i in 0 .. n {
+					pair := unsafe { p_ptr[i] }
+					if pair.source != sources[i] || pair.target != targets[i] {
+						eq = false
+						break
+					}
 				}
 			}
 			if eq {
-				return MapperId(canon)
+				res = MapperId(canon)
+			} else {
+				mut sam := st.ensure_shared_array_mapper()
+				res = MapperId(sam.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+					eq_array_mapper_cb, alloc_array_mapper_cb))
 			}
 		}
-		return MapperId(alloc_array_mapper_shared_cb(voidptr(&ctx)))
+	} else {
+		mut sam := st.ensure_shared_array_mapper()
+		res = MapperId(sam.find_or_insert_ctx(u32(h ^ (h >> 32)), voidptr(&ctx),
+			eq_array_mapper_cb, alloc_array_mapper_cb))
 	}
-	return MapperId(st.shared_array_mapper.find_or_insert_ctx(u32(h ^ (h >> 32)),
-		voidptr(&ctx), eq_array_mapper_cb, alloc_array_mapper_cb))
+	st.array_mapper_l1_put(checker_slab_lane_id(), int(h & u64(array_mapper_l1_slots - 1)),
+		h, res)
+	return res
 }
 
 @[direct_array_access; noinline]
@@ -7213,22 +7236,48 @@ fn (mut st TypeStore) create_type_mapper_many(sources []mem.TypeId, targets []me
 		h ^= u64(0x9e37_79b9_7f4a_7c15)
 	}
 	mut fh := u64(0)
-	if st.shared && !isnil(st.fast_array_mapper) {
-		fh = fast_pair_hash(h)
-		if existing := st.fast_array_mapper.get_with_hash(h, fh) {
-			md := st.mappers.get_unchecked(existing)
-			if md.kind == .array && md.list_len() == u32(n) {
-				mut match_all := true
-				p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
-				for i in 0 .. n {
-					pair := unsafe { p_ptr[i] }
-					if pair.source != sources[i] || pair.target != targets[i] {
-						match_all = false
-						break
+	if st.shared {
+		lane := checker_slab_lane_id()
+		l1_idx := int(h & u64(array_mapper_l1_slots - 1))
+		l1 := unsafe { st.array_mapper_l1_ptr(lane) }
+		if _likely_(!isnil(l1)) {
+			slot := unsafe { &l1[l1_idx] }
+			if slot.key == h && slot.mid != 0 {
+				md := st.mappers.get_unchecked(slot.mid)
+				if md.kind == .array && md.list_len() == u32(n) {
+					mut match_all := true
+					p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+					for i in 0 .. n {
+						pair := unsafe { p_ptr[i] }
+						if pair.source != sources[i] || pair.target != targets[i] {
+							match_all = false
+							break
+						}
+					}
+					if match_all {
+						return MapperId(slot.mid)
 					}
 				}
-				if match_all {
-					return MapperId(existing)
+			}
+		}
+		if !isnil(st.fast_array_mapper) {
+			fh = fast_pair_hash(h)
+			if existing := st.fast_array_mapper.get_with_hash(h, fh) {
+				md := st.mappers.get_unchecked(existing)
+				if md.kind == .array && md.list_len() == u32(n) {
+					mut match_all := true
+					p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+					for i in 0 .. n {
+						pair := unsafe { p_ptr[i] }
+						if pair.source != sources[i] || pair.target != targets[i] {
+							match_all = false
+							break
+						}
+					}
+					if match_all {
+						st.array_mapper_l1_put(lane, l1_idx, h, MapperId(existing))
+						return MapperId(existing)
+					}
 				}
 			}
 		}
@@ -7267,17 +7316,38 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 			h ^= u64(0x9e37_79b9_7f4a_7c15)
 		}
 		mut fh := u64(0)
-		if st.shared && !isnil(st.fast_array_mapper) {
-			fh = fast_pair_hash(h)
-			if existing := st.fast_array_mapper.get_with_hash(h, fh) {
-				md := st.mappers.get_unchecked(existing)
-				if md.kind == .array && md.list_len() == 2 {
-					p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
-					diff := unsafe {
-						(u32(p_ptr[0].source) ^ u32(s0)) | (u32(p_ptr[0].target) ^ u32(t0)) | (u32(p_ptr[1].source) ^ u32(s1)) | (u32(p_ptr[1].target) ^ u32(t1))
+		if st.shared {
+			lane := checker_slab_lane_id()
+			l1_idx := int(h & u64(array_mapper_l1_slots - 1))
+			l1 := unsafe { st.array_mapper_l1_ptr(lane) }
+			if _likely_(!isnil(l1)) {
+				slot := unsafe { &l1[l1_idx] }
+				if slot.key == h && slot.mid != 0 {
+					md := st.mappers.get_unchecked(slot.mid)
+					if md.kind == .array && md.list_len() == 2 {
+						p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+						diff := unsafe {
+							(u32(p_ptr[0].source) ^ u32(s0)) | (u32(p_ptr[0].target) ^ u32(t0)) | (u32(p_ptr[1].source) ^ u32(s1)) | (u32(p_ptr[1].target) ^ u32(t1))
+						}
+						if diff == 0 {
+							return MapperId(slot.mid)
+						}
 					}
-					if diff == 0 {
-						return MapperId(existing)
+				}
+			}
+			if !isnil(st.fast_array_mapper) {
+				fh = fast_pair_hash(h)
+				if existing := st.fast_array_mapper.get_with_hash(h, fh) {
+					md := st.mappers.get_unchecked(existing)
+					if md.kind == .array && md.list_len() == 2 {
+						p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+						diff := unsafe {
+							(u32(p_ptr[0].source) ^ u32(s0)) | (u32(p_ptr[0].target) ^ u32(t0)) | (u32(p_ptr[1].source) ^ u32(s1)) | (u32(p_ptr[1].target) ^ u32(t1))
+						}
+						if diff == 0 {
+							st.array_mapper_l1_put(lane, l1_idx, h, MapperId(existing))
+							return MapperId(existing)
+						}
 					}
 				}
 			}
@@ -7319,17 +7389,38 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 			h ^= u64(0x9e37_79b9_7f4a_7c15)
 		}
 		mut fh := u64(0)
-		if st.shared && !isnil(st.fast_array_mapper) {
-			fh = fast_pair_hash(h)
-			if existing := st.fast_array_mapper.get_with_hash(h, fh) {
-				md := st.mappers.get_unchecked(existing)
-				if md.kind == .array && md.list_len() == 3 {
-					p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
-					diff := unsafe {
-						(u32(p_ptr[0].source) ^ u32(s0)) | (u32(p_ptr[0].target) ^ u32(t0)) | (u32(p_ptr[1].source) ^ u32(s1)) | (u32(p_ptr[1].target) ^ u32(t1)) | (u32(p_ptr[2].source) ^ u32(s2)) | (u32(p_ptr[2].target) ^ u32(t2))
+		if st.shared {
+			lane := checker_slab_lane_id()
+			l1_idx := int(h & u64(array_mapper_l1_slots - 1))
+			l1 := unsafe { st.array_mapper_l1_ptr(lane) }
+			if _likely_(!isnil(l1)) {
+				slot := unsafe { &l1[l1_idx] }
+				if slot.key == h && slot.mid != 0 {
+					md := st.mappers.get_unchecked(slot.mid)
+					if md.kind == .array && md.list_len() == 3 {
+						p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+						diff := unsafe {
+							(u32(p_ptr[0].source) ^ u32(s0)) | (u32(p_ptr[0].target) ^ u32(t0)) | (u32(p_ptr[1].source) ^ u32(s1)) | (u32(p_ptr[1].target) ^ u32(t1)) | (u32(p_ptr[2].source) ^ u32(s2)) | (u32(p_ptr[2].target) ^ u32(t2))
+						}
+						if diff == 0 {
+							return MapperId(slot.mid)
+						}
 					}
-					if diff == 0 {
-						return MapperId(existing)
+				}
+			}
+			if !isnil(st.fast_array_mapper) {
+				fh = fast_pair_hash(h)
+				if existing := st.fast_array_mapper.get_with_hash(h, fh) {
+					md := st.mappers.get_unchecked(existing)
+					if md.kind == .array && md.list_len() == 3 {
+						p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+						diff := unsafe {
+							(u32(p_ptr[0].source) ^ u32(s0)) | (u32(p_ptr[0].target) ^ u32(t0)) | (u32(p_ptr[1].source) ^ u32(s1)) | (u32(p_ptr[1].target) ^ u32(t1)) | (u32(p_ptr[2].source) ^ u32(s2)) | (u32(p_ptr[2].target) ^ u32(t2))
+						}
+						if diff == 0 {
+							st.array_mapper_l1_put(lane, l1_idx, h, MapperId(existing))
+							return MapperId(existing)
+						}
 					}
 				}
 			}
