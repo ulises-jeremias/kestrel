@@ -19942,11 +19942,44 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 			return mem.SignatureId(thit)
 		}
 	}
+	if c.store.shared {
+		c.store.shared_sig_inst_cache.prefetch_read(tkey)
+	}
 	if cached := c.sig_inst_cache.get(tkey) {
-		if !isnil(c.sig_inst_l1) {
-			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, tkey, u32(cached))
+		mut final_cached := cached
+		if c.store.shared && cached != target_id && !c.suppress_errors && !c.in_variance_probe {
+			m_id := u32(tkey)
+			if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+				ring := unsafe { c.worker_ring() }
+				if isnil(ring)
+					|| !test_and_set_ring_bit(unsafe { &ring.promoted_sig_bits[0] },
+						promoted_sig_mask, tkey) {
+					canon := mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(tkey,
+						u32(cached)))
+					if canon != cached {
+						final_cached = canon
+						c.sig_inst_cache.set(tkey, canon)
+					}
+				}
+			}
 		}
-		return cached
+		if !isnil(c.sig_inst_l1) {
+			inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, tkey, u32(final_cached))
+		}
+		return final_cached
+	}
+	if c.store.shared && !c.suppress_errors && !c.in_variance_probe {
+		m_id := u32(tkey)
+		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+			if shared_cached := c.store.shared_sig_inst_cache.get(tkey) {
+				ring := unsafe { c.worker_ring() }
+				if !isnil(ring) {
+					_ = test_and_set_ring_bit(unsafe { &ring.promoted_sig_bits[0] },
+						promoted_sig_mask, tkey)
+				}
+				return c.cache_sig_inst_result(tkey, mem.SignatureId(shared_cached), false)
+			}
+		}
 	}
 	mut eff_comp := comp
 	if c.store.mappers.get(u32(comp)).kind in [.array, .merged] {

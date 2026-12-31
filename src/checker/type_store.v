@@ -3206,8 +3206,10 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	// Preserves existing per-tier test contracts while removing the xl 107.14 MiB spike.
 	n_tr1 := if is_small || is_med_lo || is_med {
 		65536
-	} else {
+	} else if size_hint <= 850_000 {
 		131072
+	} else {
+		262144
 	}
 	n_tr2 := if is_small || is_med_lo || is_med {
 		65536
@@ -3225,13 +3227,9 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else {
 		524288
 	}
-	n_inst := if is_small || is_med || is_med_lo {
-		if is_med_lo {
-			32768
-		} else {
-			16384
-		}
-	} else if size_hint <= 850_000 {
+	n_inst := if is_small {
+		16384
+	} else if is_med_lo || is_med || size_hint <= 850_000 {
 		32768
 	} else {
 		65536
@@ -3275,7 +3273,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	} else if is_med || size_hint <= 850_000 {
 		65536
 	} else {
-		131072
+		262144
 	}
 	n_farr := if is_small {
 		32768
