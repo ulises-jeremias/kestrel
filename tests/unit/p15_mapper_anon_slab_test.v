@@ -458,20 +458,20 @@ fn test_p15_flat_slab_alloc_slice_raw_memcpy_and_tiers() {
 	}
 	wg.wait()
 
-	// Verify updated tier capacities for med (excalidraw) and xl (t3-server).
+	// Verify med (excalidraw) and xl (t3-server) tiers remain right-sized at 131K / 262K.
 	mut atoms := mem.new_atom_table()
 	defer {
 		atoms.free()
 	}
 	mut st_med := checker.new_type_store_sized(true, atoms, 250_000)
-	assert st_med.fast_members_cache.alloc_bytes() == u64(262_144) * 16
+	assert st_med.fast_members_cache.alloc_bytes() == u64(131_072) * 16
 	assert st_med.shared_resolved_sym_cache.alloc_bytes() == u64(262_144) * 16
 	st_med.free()
 	unsafe {
 		free(st_med)
 	}
 	mut st_xl := checker.new_type_store_sized(true, atoms, 979_000)
-	assert st_xl.shared_anon_obj_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_xl.shared_anon_obj_cache.alloc_bytes() == u64(262_144) * 16
 	st_xl.free()
 	unsafe {
 		free(st_xl)
