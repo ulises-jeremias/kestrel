@@ -787,15 +787,32 @@ pub fn (mut s FlatSlab[T]) alloc_slice(vals []T) (u32, u32) {
 }
 
 @[direct_array_access; noinline]
-pub fn (mut s FlatSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
-	if count <= 0 || isnil(ptr) {
-		return 0, 0
+fn (mut s FlatSlab[T]) alloc_slice_unbatched_slow(count int) u32 {
+	start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(count)))
+	need := u64(start) + u64(count)
+	if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
+		s.ensure_committed_sync(need)
 	}
+	if _unlikely_(s.use_populate) {
+		need_bytes := need * u64(sizeof(T))
+		if need_bytes > mem.atomic_load_acq_u64(&s.populated_bytes) {
+			s.populate_write_sync(need_bytes)
+		}
+	}
+	return start
+}
+
+@[direct_array_access; noinline]
+fn (mut s FlatSlab[T]) alloc_slice_batched_slow(lane_id u32, count int) u32 {
+	mut l := unsafe { &s.lanes[lane_id] }
 	n := u32(count)
-	mut start := u32(0)
-	if s.shared {
-		start = u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(count)))
-		need := u64(start) + u64(n)
+	batch := s.lane_batch
+	// Grab a fresh lane batch when the slice fits comfortably inside it
+	// (<= batch/2, or <= batch when little lane slack remains); otherwise
+	// allocate directly from s.len so we do not discard usable lane slack.
+	if n <= (batch >> 1) || (n <= batch && (l.end - l.cur) < (batch >> 2)) {
+		start := u32(mem.atomic_fetch_add_rlx_u64(&s.len, u64(batch)))
+		need := u64(start) + u64(batch)
 		if _unlikely_(need > mem.atomic_load_acq_u64(&s.committed_items)) {
 			s.ensure_committed_sync(need)
 		}
@@ -804,6 +821,38 @@ pub fn (mut s FlatSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
 			if need_bytes > mem.atomic_load_acq_u64(&s.populated_bytes) {
 				s.populate_write_sync(need_bytes)
 			}
+		}
+		l.cur = start + n
+		l.end = start + batch
+		return start
+	}
+	return s.alloc_slice_unbatched_slow(count)
+}
+
+@[direct_array_access; noinline]
+pub fn (mut s FlatSlab[T]) alloc_slice_raw(ptr &T, count int) (u32, u32) {
+	if count <= 0 || isnil(ptr) {
+		return 0, 0
+	}
+	n := u32(count)
+	mut start := u32(0)
+	if s.shared {
+		if !isnil(s.lanes) {
+			lane_id := checker_slab_lane_id()
+			if _likely_(lane_id < max_slab_tls_lanes) {
+				mut l := unsafe { &s.lanes[lane_id] }
+				cur := l.cur
+				if _likely_(l.end - cur >= n) {
+					l.cur = cur + n
+					start = cur
+				} else {
+					start = s.alloc_slice_batched_slow(lane_id, count)
+				}
+			} else {
+				start = s.alloc_slice_unbatched_slow(count)
+			}
+		} else {
+			start = s.alloc_slice_unbatched_slow(count)
 		}
 	} else {
 		start = u32(s.len)
@@ -2784,7 +2833,7 @@ pub mut:
 
 pub const worker_shadow_l1_slots = 4096
 pub const worker_shadow_meta_l1_slots = 1024
-pub const worker_long_cmp_slots = 2048
+pub const worker_long_cmp_slots = 16384
 pub const worker_alias_inst_l1_slots = 4096
 pub const worker_resolved_idx_l1_slots = 4096
 pub const worker_dist_memo_slots = 4096
@@ -2809,8 +2858,8 @@ pub struct WorkerShadowCache {
 pub mut:
 	shadow_l1         [4096]u32
 	meta_l1           [1024]u32
-	long_cmp_keys     [2048]u64
-	long_cmp_vals     [2048]i8
+	long_cmp_keys     [16384]u64
+	long_cmp_vals     [16384]i8
 	alias_inst_l1_k   [4096]u64
 	alias_inst_l1_ids [4096]u32
 	resolved_idx_l1   [4096]ResolvedIdxL1Slot
@@ -3089,9 +3138,16 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
 	st.sig_params = new_flat_slab_arena_init[SignatureParam](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
+	props_batch := if types_batch >= 256 {
+		u32(256)
+	} else if types_batch >= 64 {
+		u32(128)
+	} else {
+		u32(64)
+	}
 	st.props = new_flat_slab_arena_thp_batched[PropertyInfo](shared, arena_slab_slice(arena_base,
-		mut arena_off, res_big), 16, false, res_big, init_active, step_active, thp_active,
-		no_mprotect, use_thp, use_populate)
+		mut arena_off, res_big), props_batch, false, res_big, init_active, step_active,
+		thp_active, no_mprotect, use_thp, use_populate)
 	st.prop_extras = new_flat_slab_arena_init[PropWriteExtra](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
 	st.prop_map_bufs = new_flat_slab_arena_init[PropMapBuf](shared, arena_slab_slice(arena_base,

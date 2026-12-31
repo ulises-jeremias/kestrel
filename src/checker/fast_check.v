@@ -285,6 +285,8 @@ pub const promoted_inst_words = 2048
 pub const promoted_inst_mask = u64((2048 * 64) - 1)
 pub const promoted_sig_words = 1024
 pub const promoted_sig_mask = u64((1024 * 64) - 1)
+pub const promoted_rsym_words = 1024
+pub const promoted_rsym_mask = u64((1024 * 64) - 1)
 pub const bf_has_mod_words = 512
 
 pub struct AnonObjSlot {
@@ -301,12 +303,17 @@ pub mut:
 	cur_bf_atom_bloom_ptr voidptr
 	cur_bf_atom_bloom_ok  bool
 	cur_bf_bloom_lookups  u32
+	xbf_atom_bloom        [8]u64
+	xbf_atom_bloom_ptr    voidptr
+	xbf_atom_bloom_ok     bool
+	xbf_bloom_lookups     u32
 	slots                 [union_ring_slots]UnionCallSlot
 	tp_mask_slots         [tp_mask_cache_slots]TpMaskSlot
 	sig_tp_mask_slots     [sig_tp_mask_cache_slots]TpMaskSlot
 	anon_obj_slots        [anon_obj_cache_slots]AnonObjSlot
 	promoted_inst_bits    [promoted_inst_words]u64
 	promoted_sig_bits     [promoted_sig_words]u64
+	promoted_rsym_bits    [promoted_rsym_words]u64
 }
 
 // ============================================================================
