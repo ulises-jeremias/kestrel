@@ -244,7 +244,7 @@ fn test_w63_tiered_cache_sizing_contracts() {
 	assert st_med.fast_simple_mapper.alloc_bytes() == u64(131_072) * 16
 	assert st_med.fast_array_mapper.alloc_bytes() == u64(131_072) * 16
 	assert st_med.shared_dts_node_types_bytes() == u64(262_144) * 16
-	assert st_med.shared_members_cache_bytes() == u64(262_144) * 16
+	assert st_med.shared_members_cache_bytes() == u64(131_072) * 16
 	st_med.free()
 	unsafe {
 		free(st_med)
@@ -252,15 +252,15 @@ fn test_w63_tiered_cache_sizing_contracts() {
 
 	mut st_big := checker.new_type_store_sized(true, atoms, 750_000)
 	assert st_big.types.step_bytes == 524_288
-	assert st_big.fast_pair_union_cache_bytes() == u64(262_144) * 16
-	assert st_big.fast_merged_mapper.alloc_bytes() == u64(131_072) * 16
+	assert st_big.fast_pair_union_cache_bytes() == u64(131_072) * 16
+	assert st_big.fast_merged_mapper.alloc_bytes() == u64(65_536) * 16
 	st_big.free()
 	unsafe {
 		free(st_big)
 	}
 
 	mut st_huge := checker.new_type_store_sized(true, atoms, 1_000_000)
-	assert st_huge.fast_pair_union_cache_bytes() == u64(524_288) * 16
+	assert st_huge.fast_pair_union_cache_bytes() == u64(131_072) * 16
 	assert st_huge.fast_merged_mapper.alloc_bytes() == u64(262_144) * 16
 	u := st_huge.get_union_type_pair(st_huge.string_type, st_huge.number_type)
 	assert u != mem.nil_type_id

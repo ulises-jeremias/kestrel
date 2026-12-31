@@ -84,11 +84,20 @@ static inline int32_t kestrel_atomic_fetch_sub_rlx_i32(int32_t* p, int32_t delta
 static inline void kestrel_prefetch_read(const void* p) {
 	__builtin_prefetch(p, 0, 1);
 }
+static inline void kestrel_cpu_pause(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
 static inline void kestrel_prefetch_write(const void* p) {
 	__builtin_prefetch(p, 1, 1);
 }
 #else
 #include <stdatomic.h>
+static inline void kestrel_cpu_pause(void) {
+}
 static inline void kestrel_prefetch_read(const void* p) {
 	(void)p;
 }

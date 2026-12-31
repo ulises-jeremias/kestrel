@@ -1651,6 +1651,7 @@ fn fspc_load_val_rlx_u32(s_ptr &u64, p int) u32 {
 fn wait_fast_pair_slot_slow_way(s_ptr &u64, p int) u32 {
 	mut v := fspc_load_val_acq_u32(s_ptr, p)
 	for v == fspc_val_empty || v == fspc_val_publishing {
+		mem.cpu_pause()
 		v = fspc_load_val_acq_u32(s_ptr, p)
 	}
 	return v - 1
@@ -2706,12 +2707,10 @@ pub mut:
 	lazy_members_ids              FlatSlab[u64]
 	lazy_prop_types               FlatSlab[u64]
 	simple_mapper_map             mem.SwissMapU64[MapperId]
-	shared_simple_mapper          &mem.SharedPairMap   = unsafe { nil }
 	fast_simple_mapper            &FastSharedPairCache = unsafe { nil }
 	simple_mapper_l1              [32]&SimpleMapperL1Slot
 	array_mapper_l1               [32]&SimpleMapperL1Slot
 	merged_mapper_map             mem.SwissMapU64[MapperId]
-	shared_merged_mapper          &mem.SharedPairMap   = unsafe { nil }
 	fast_merged_mapper            &FastSharedPairCache = unsafe { nil }
 	array_mapper_map              mem.SwissMapU64[MapperId]
 	shared_array_mapper           &mem.SharedHandleSet = unsafe { nil }
@@ -3429,10 +3428,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	st.shared_intersect2_cache = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_i2) * 16), n_i2, true)
 	st.shared_tuple_set = mem.new_shared_handle_set_with_cap(64)
-	st.shared_simple_mapper = mem.new_shared_pair_map_with_cap(16)
 	st.fast_simple_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fsmp) * 16), n_fsmp, true)
-	st.shared_merged_mapper = mem.new_shared_pair_map_with_cap(16)
 	st.fast_merged_mapper = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
 		mut &cache_off, u64(n_fmrg) * 16), n_fmrg, true)
 	st.shared_indexed_access = new_fast_shared_pair_cache_in_slice(arena_slab_slice(cache_base,
@@ -9288,12 +9285,6 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_members_set) {
 			st.shared_members_set.reclaim_retired()
 		}
-		if !isnil(st.shared_simple_mapper) {
-			st.shared_simple_mapper.reclaim_retired()
-		}
-		if !isnil(st.shared_merged_mapper) {
-			st.shared_merged_mapper.reclaim_retired()
-		}
 		if !isnil(st.shared_array_mapper) {
 			st.shared_array_mapper.reclaim_retired()
 		}
@@ -9585,20 +9576,10 @@ pub fn (mut st TypeStore) free() {
 				free(st.shared_tuple_set)
 				st.shared_tuple_set = nil
 			}
-			if !isnil(st.shared_simple_mapper) {
-				st.shared_simple_mapper.free()
-				free(st.shared_simple_mapper)
-				st.shared_simple_mapper = nil
-			}
 			if !isnil(st.fast_simple_mapper) {
 				st.fast_simple_mapper.free()
 				free(st.fast_simple_mapper)
 				st.fast_simple_mapper = nil
-			}
-			if !isnil(st.shared_merged_mapper) {
-				st.shared_merged_mapper.free()
-				free(st.shared_merged_mapper)
-				st.shared_merged_mapper = nil
 			}
 			if !isnil(st.fast_merged_mapper) {
 				st.fast_merged_mapper.free()

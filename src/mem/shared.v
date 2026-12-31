@@ -45,6 +45,9 @@ fn C.kestrel_spin_lock(p &u32)
 @[noalloc]
 fn C.kestrel_spin_unlock(p &u32)
 
+@[noalloc]
+fn C.kestrel_cpu_pause()
+
 struct C.KestrelEbrState {}
 
 fn C.kestrel_ebr_alloc_state() &C.KestrelEbrState
@@ -117,6 +120,11 @@ fn ebr_current_epoch() u64 {
 @[inline; noalloc]
 pub fn atomic_load_acq_u64(p &u64) u64 {
 	return C.kestrel_atomic_load_acq_u64(p)
+}
+
+@[inline; noalloc]
+pub fn cpu_pause() {
+	C.kestrel_cpu_pause()
 }
 
 @[inline; noalloc]
