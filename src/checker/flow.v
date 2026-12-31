@@ -781,7 +781,13 @@ fn (mut c Checker) fill_reference_chain(node_in mem.NodeId, mut state FlowAnalys
 				part = c.intern_atom(c.sf.tree.literal_text(arg))
 				cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
 			} else {
-				return false
+				ua := c.find_unique_symbol_flow_atom(arg)
+				if ua != mem.empty_atom_id {
+					part = ua
+					cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
+				} else {
+					return false
+				}
 			}
 		} else {
 			return false
@@ -905,6 +911,9 @@ fn (c &Checker) is_matching_reference_slow(expr mem.NodeId, state &FlowAnalysisS
 				}
 				idx--
 				cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
+			} else if c.match_unique_symbol_flow_atom(arg, state.prop_at(idx)) {
+				idx--
+				cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
 			} else {
 				return false
 			}
@@ -936,6 +945,89 @@ fn (c &Checker) is_destructured_binding_symbol(sym_id GlobalSymbolId) bool {
 	return c.sf.kind(d0.node) == .binding_element
 }
 
+@[noinline]
+fn (c &Checker) find_unique_symbol_flow_id(arg mem.NodeId) GlobalSymbolId {
+	if arg == mem.nil_node_id || c.sf.kind(arg) != .identifier || isnil(c.bf) {
+		return nil_global_symbol_id
+	}
+	mut sym_id := nil_global_symbol_id
+	lsym := c.bf.symbol_of(arg)
+	if lsym != mem.nil_symbol_id {
+		sym_id = c.current_global_id(lsym)
+	} else if u32(c.sf.file_id) < 65536 && u32(arg) < 0x1000_0000 {
+		base_key := (u64(u32(c.sf.file_id)) << 32) | (u64(u32(arg)) << 4)
+		for tag in [u64(3), u64(1)] {
+			rkey := base_key | tag
+			if c.store.shared {
+				if cached := c.res_sym_l1_get(rkey) {
+					sym_id = GlobalSymbolId(cached - 1)
+				} else if !isnil(c.store.shared_resolved_sym_cache) {
+					if sc := c.store.shared_resolved_sym_cache.get(rkey) {
+						sym_id = GlobalSymbolId(sc - 1)
+					}
+				}
+			} else if cached := c.store.resolved_sym_cache.get(rkey) {
+				sym_id = GlobalSymbolId(cached - 1)
+			}
+			if sym_id != nil_global_symbol_id {
+				break
+			}
+		}
+		if sym_id == nil_global_symbol_id {
+			atom := c.sf.tree.identifier_atom(arg)
+			if atom != mem.empty_atom_id {
+				if voidptr(c.cur_nr.bound) == voidptr(c.bf) {
+					local_sym := c.cur_nr.resolve_atom(arg, atom,
+						binder.sym_value | binder.sym_alias)
+					if local_sym != mem.nil_symbol_id {
+						sym_id = c.current_global_id(local_sym)
+					}
+				}
+				if sym_id == nil_global_symbol_id {
+					ggid := c.env.lookup_global_atom(atom)
+					if ggid != nil_global_symbol_id
+						&& (c.env.symbol_flags(ggid) & (binder.sym_value | binder.sym_alias)) != 0 {
+						sym_id = ggid
+					}
+				}
+			}
+		}
+	}
+	if sym_id == nil_global_symbol_id {
+		return nil_global_symbol_id
+	}
+	mut sym_ty := mem.nil_type_id
+	if links := c.symbol_links.get(u64(sym_id)) {
+		sym_ty = links.resolved_type
+	}
+	if sym_ty == mem.nil_type_id && !isnil(c.shared_sym_types) {
+		sym_ty = mem.TypeId(c.shared_sym_types.load_slot(c.shared_sym_types.resolved_types,
+			sym_id))
+	}
+	if sym_ty == mem.nil_type_id || (c.store.flags(sym_ty) & tf_unique_es_symbol) == 0 {
+		return nil_global_symbol_id
+	}
+	return c.store.get(sym_ty).symbol
+}
+
+@[inline]
+fn (mut c Checker) find_unique_symbol_flow_atom(arg mem.NodeId) mem.AtomId {
+	usym := c.find_unique_symbol_flow_id(arg)
+	if usym == nil_global_symbol_id {
+		return mem.empty_atom_id
+	}
+	return c.find_atom('__usym_${usym}')
+}
+
+@[inline]
+fn (c &Checker) match_unique_symbol_flow_atom(arg mem.NodeId, target_atom mem.AtomId) bool {
+	usym := c.find_unique_symbol_flow_id(arg)
+	if usym == nil_global_symbol_id {
+		return false
+	}
+	return c.atom_text(target_atom) == '__usym_${usym}'
+}
+
 @[direct_array_access]
 fn (mut c Checker) extract_root_atom_for_flow(expr_in mem.NodeId) (mem.AtomId, bool) {
 	mut cur := flow_skip_parens(c.sf, expr_in)
@@ -958,7 +1050,8 @@ fn (mut c Checker) extract_root_atom_for_flow(expr_in mem.NodeId) (mem.AtomId, b
 		}
 		if k == .element_access_expression {
 			arg := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(cur, &ast.slot_argument_expression))
-			if !binder.is_string_or_numeric_literal_like(c.sf, arg) {
+			if !binder.is_string_or_numeric_literal_like(c.sf, arg)
+				&& c.find_unique_symbol_flow_id(arg) == nil_global_symbol_id {
 				return mem.empty_atom_id, true
 			}
 			cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
@@ -1002,7 +1095,9 @@ fn (mut c Checker) collect_simple_bloom_root(node_in mem.NodeId) (u64, bool) {
 		if k == .element_access_expression {
 			arg := flow_skip_parens(c.sf, c.sf.tree.get_node_field_row(cur,
 				&ast.slot_argument_expression))
-			if arg == mem.nil_node_id || !binder.is_string_or_numeric_literal_like(c.sf, arg) {
+			if arg == mem.nil_node_id
+				|| (!binder.is_string_or_numeric_literal_like(c.sf, arg)
+					&& c.find_unique_symbol_flow_id(arg) == nil_global_symbol_id) {
 				return 0, false
 			}
 			cur = flow_skip_parens(c.sf, c.sf.tree.expression_of(cur))
