@@ -7810,6 +7810,19 @@ fn (mut c Checker) constraint_preserves_literals_depth(con mem.TypeId, depth int
 		return false
 	}
 	if (cf & (tf_object | tf_intersection)) != 0 {
+		cd := c.store.get(con)
+		if (cd.kind == .type_reference && cd.type0 != mem.nil_type_id
+			&& (c.store.get(cd.type0).object_flags & of_alias_target) != 0)
+			|| (cd.kind == .interface && (cd.object_flags & of_alias_target) != 0) {
+			if cd.kind == .type_reference && c.is_deferred_cond_or_indexed_alias(cd.type0) {
+				return true
+			}
+			exp := c.expand_deferred_alias_type_ref(con)
+			if exp != mem.nil_type_id && exp != con {
+				return c.constraint_preserves_literals_depth(exp, depth + 1)
+			}
+			return false
+		}
 		return c.object_constraint_has_literal_prop(con, depth + 1)
 	}
 	return false
