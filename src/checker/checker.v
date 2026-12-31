@@ -413,6 +413,9 @@ pub mut:
 	jsx_member_atoms           [5]mem.AtomId
 	global_object_ty           mem.TypeId
 	global_function_ty         mem.TypeId
+	augment_obj_bloom          [4]u64
+	augment_fn_bloom           [4]u64
+	augment_all_bloom          [4]u64
 	global_function_call_sig   mem.SignatureId
 	fn_prop_atoms_init         bool
 	fn_prop_atoms              [7]mem.AtomId
@@ -454,6 +457,7 @@ pub mut:
 	function_sym_gid           GlobalSymbolId
 	arg_atoms                  [8]mem.AtomId
 	object_prop_ready          bool
+	augment_fn_ready           bool
 	owns_store                 bool
 	current_inst_count         int
 	inst_budget_resets         int
