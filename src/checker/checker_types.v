@@ -231,8 +231,9 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	share_cross_file := rkey != 0
 		&& (c.file_idx != c.checking_file_idx || c.sf.is_declaration_file)
 		&& !is_global_only_id
+	rsym_h := if share_cross_file { fast_pair_hash(rkey) } else { u64(0) }
 	if share_cross_file {
-		if sc := c.store.shared_resolved_sym_cache.get(rkey) {
+		if sc := c.store.shared_resolved_sym_cache.get_with_hash(rkey, rsym_h) {
 			c.res_sym_l1_put(rkey, sc)
 			if !isnil(l2_base) {
 				mut l2_s0 := unsafe { &l2_base[l2_idx] }
@@ -271,7 +272,8 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 		if share_cross_file && (res_gid != nil_global_symbol_id || k != .identifier)
 			&& !(k == .identifier && res_gid != nil_global_symbol_id
 				&& (c.env.symbol_flags(res_gid) & binder.sym_type_parameter) != 0) {
-			val = c.store.shared_resolved_sym_cache.insert_or_get(rkey, val)
+			val = c.store.shared_resolved_sym_cache.insert_or_get_hashed(rkey, rsym_h,
+				val)
 		}
 		c.res_sym_l1_put(rkey, val)
 		if !isnil(l2_base) {
@@ -2213,12 +2215,18 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 			if c.resolving_declared_symbols.contains(u64(sym_id)) {
 				c.note_non_rel_cycle()
 				if c.store.shared {
+					cur_re := c.resolving_declared_symbols.get_or_default(u64(sym_id),
+						1)
+					if cur_re < 255 {
+						c.resolving_declared_symbols.set(u64(sym_id), cur_re + 1)
+					}
 					c.def_cycle_seq++
 				}
 			}
 			return links.declared_type
 		}
 	}
+	in_self_reentry := c.resolving_declared_symbols.contains(u64(sym_id))
 	mut is_const := u8(0)
 	if d0 := c.env.symbol_decl_first(sym_id) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
@@ -2233,7 +2241,11 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 	}
 	// Allocate lazily on recursive F-bounded re-entry so non-F-bounded type parameters
 	// are immutable prior to CAS publication and never leak split TypeIds.
-	if c.resolving_declared_symbols.contains(u64(sym_id)) {
+	if in_self_reentry {
+		cur_re := c.resolving_declared_symbols.get_or_default(u64(sym_id), 1)
+		if cur_re < 255 {
+			c.resolving_declared_symbols.set(u64(sym_id), cur_re + 1)
+		}
 		c.def_cycle_seq++
 		c.rules.note_cycle()
 		mut re_def := mem.nil_type_id
@@ -2299,9 +2311,13 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 			break
 		}
 	}
+	self_reentries := int(c.resolving_declared_symbols.get_or_default(u64(sym_id), 1)) - 1
 	c.resolving_declared_symbols.delete(u64(sym_id))
+	only_self_reentry := self_reentries >= 0 && self_reentries < 254
+		&& (c.def_cycle_seq - dseq0) == u32(self_reentries)
 	cycle_tainted := con == c.store.resolving_type || def == c.store.resolving_type
-		|| (c.def_cycle_seq != dseq0 && c.resolving_declared_symbols.count() > 0)
+		|| (c.def_cycle_seq != dseq0 && c.resolving_declared_symbols.count() > 0
+		&& !only_self_reentry)
 	mut tid := mem.nil_type_id
 	if existing := c.symbol_links.get(u64(sym_id)) {
 		if existing.declared_type != mem.nil_type_id {
@@ -2320,9 +2336,17 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 		})
 	}
 	mut final_tid := tid
-	if !isnil(c.shared_sym_types) && !cycle_tainted && c.rules.limit_seq == lim0 {
-		final_tid = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.declared_types,
-			sym_id, u64(tid)))
+	if !isnil(c.shared_sym_types) {
+		if !cycle_tainted && c.rules.limit_seq == lim0 {
+			final_tid = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.declared_types,
+				sym_id, u64(tid)))
+		} else {
+			winner := c.shared_sym_types.load_slot(c.shared_sym_types.declared_types,
+				sym_id)
+			if winner != 0 {
+				final_tid = mem.TypeId(winner)
+			}
+		}
 	}
 	mut wlinks := c.symbol_links.get_or_default(u64(sym_id), SymbolLinks{})
 	wlinks.declared_type = final_tid
@@ -18040,6 +18064,11 @@ fn (mut c Checker) cache_sig_inst_result(skey u64, res mem.SignatureId, publish_
 		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
 			final_res = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(skey,
 				u32(res)))
+			ring := unsafe { c.worker_ring() }
+			if !isnil(ring) {
+				_ = test_and_set_ring_bit(unsafe { &ring.promoted_sig_bits[0] },
+					promoted_sig_mask, skey)
+			}
 		}
 	}
 	c.sig_inst_cache.set(skey, final_res)
@@ -18218,6 +18247,11 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 	}
 	if c.store.shared {
 		if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
+			ring := unsafe { c.worker_ring() }
+			if !isnil(ring) {
+				_ = test_and_set_ring_bit(unsafe { &ring.promoted_sig_bits[0] },
+					promoted_sig_mask, skey)
+			}
 			return c.cache_sig_inst_result(skey, mem.SignatureId(shared_cached), false)
 		}
 	}
@@ -18346,8 +18380,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 	c.instantiation_depth++
 	c.push_active_sig_inst(skey, sig_id, sig_reentry)
 	if sig0.is_lazy_shell() {
-		return c.instantiate_lazy_shell_signature(sig_id, sig0, mapper, skey, sig_reentry,
-			seq0, lim0)
+		return c.instantiate_lazy_shell_signature(sig_id, sig0, mapper, skey, sig_reentry)
 	}
 	if sig0.type_params_len == 0
 		&& ((sig0.flags & sig_has_rest_parameter) == 0 || !c.has_tuple_rest_inst_ex(sig_id, mapper)) {
@@ -18374,14 +18407,15 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 			target:            sig_id
 			mapper:            mapper
 		})
-		return c.cache_sig_inst_result(skey, shell_id, c.rules.cycle_seq == seq0
-			&& c.rules.limit_seq == lim0)
+		// Defer publishing cheap lazy shells until reused (promoted via promoted_sig_bits),
+		// avoiding cold cross-core RFOs and overflow spills in shared_sig_inst_cache.
+		return c.cache_sig_inst_result(skey, shell_id, false)
 	}
 	return c.instantiate_signature_slow(sig_id, sig0, mapper, skey, sig_reentry, seq0, lim0)
 }
 
 @[noinline]
-fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0 &SignatureData, mapper MapperId, skey u64, sig_reentry u8, seq0 u32, lim0 u32) mem.SignatureId {
+fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0 &SignatureData, mapper MapperId, skey u64, sig_reentry u8) mem.SignatureId {
 	base_sig := c.store.get_sig(sig0.target)
 	if sig0.type_params_len == 0 || sig0.type_params_start == base_sig.type_params_start {
 		comp := c.compose_sequential_mapper(sig0.mapper, mapper)
@@ -18401,12 +18435,10 @@ fn (mut c Checker) instantiate_lazy_shell_signature(sig_id mem.SignatureId, sig0
 			} else {
 				c.instantiate_signature(sig0.target, comp)
 			}
-			return c.cache_sig_inst_result(skey, composed, c.rules.cycle_seq == seq0
-				&& c.rules.limit_seq == lim0 && composed != sig_id)
+			return c.cache_sig_inst_result(skey, composed, false)
 		}
 	} else if sig0.type_params_len <= 8 {
-		return c.instantiate_lazy_shell_rem_tps(sig_id, *sig0, mapper, skey, sig_reentry,
-			seq0, lim0)
+		return c.instantiate_lazy_shell_rem_tps(sig_id, *sig0, mapper, skey, sig_reentry)
 	}
 	mat_sig_id := c.materialize_signature(sig_id)
 	c.instantiation_depth--
@@ -18478,7 +18510,7 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 }
 
 @[noinline]
-fn (mut c Checker) instantiate_lazy_shell_rem_tps(sig_id mem.SignatureId, sig0 SignatureData, mapper MapperId, skey u64, sig_reentry u8, seq0 u32, lim0 u32) mem.SignatureId {
+fn (mut c Checker) instantiate_lazy_shell_rem_tps(sig_id mem.SignatureId, sig0 SignatureData, mapper MapperId, skey u64, sig_reentry u8) mem.SignatureId {
 	mut sh_rem_tps := [8]mem.TypeId{}
 	mut sh_rem_len := 0
 	mut sh_tp_old := [8]mem.TypeId{}
@@ -18590,8 +18622,7 @@ fn (mut c Checker) instantiate_lazy_shell_rem_tps(sig_id mem.SignatureId, sig0 S
 			target:            sig0.target
 			mapper:            comp
 		})
-		return c.cache_sig_inst_result(skey, shell_id, c.rules.cycle_seq == seq0
-			&& c.rules.limit_seq == lim0)
+		return c.cache_sig_inst_result(skey, shell_id, false)
 	}
 	mat_sig_id := c.materialize_signature(sig_id)
 	c.instantiation_depth--
@@ -18756,8 +18787,7 @@ fn (mut c Checker) instantiate_signature_slow(sig_id mem.SignatureId, sig Signat
 			target:            sig_id
 			mapper:            eff_mapper
 		})
-		return c.cache_sig_inst_result(skey, shell_id, c.rules.cycle_seq == seq0
-			&& c.rules.limit_seq == lim0)
+		return c.cache_sig_inst_result(skey, shell_id, false)
 	}
 	mut stack_params := [8]SignatureParam{}
 	mut heap_params := []SignatureParam{}
