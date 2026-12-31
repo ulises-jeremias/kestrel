@@ -2416,7 +2416,9 @@ pub fn is_global_scope_augmentation(sf &ast.SourceFileData, node mem.NodeId) boo
 				return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
 					&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
 			}
-			if sf.text.len == 0 && name_pos - npos <= 8 {
+			if sf.text.len == 0 {
+				// Warm .klib snapshots drop sf.text; match binder_merge.v (71747d5) so leading
+				// trivia before `declare global` does not fail a byte-distance heuristic.
 				return true
 			}
 		}
@@ -2445,7 +2447,7 @@ pub fn is_global_scope_augmentation_atom(sf &ast.SourceFileData, node mem.NodeId
 					return !range_contains_ascii(sf.text, npos, name_pos, 'namespace')
 						&& !range_contains_ascii(sf.text, npos, name_pos, 'module')
 				}
-				if sf.text.len == 0 && name_pos - npos <= 8 {
+				if sf.text.len == 0 {
 					return true
 				}
 			}

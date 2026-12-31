@@ -313,7 +313,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 
 	print_diagnostics(diags, prog, cur_dir, fsys, eff_pretty, io)
 	if eff_pretty {
-		summary := format_pretty_error_summary(diags, cur_dir, fsys.use_case_sensitive_file_names())
+		summary := format_pretty_error_summary(diags, prog, cur_dir, fsys)
 		if summary != '' {
 			io.write_out(summary)
 		}
@@ -435,7 +435,8 @@ fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 
 	print_diagnostics(res.diagnostics, unsafe { nil }, cur_dir, fsys, pretty, io)
 	if pretty {
-		summary := format_pretty_error_summary(res.diagnostics, cur_dir, fsys.use_case_sensitive_file_names())
+		summary := format_pretty_error_summary(res.diagnostics, unsafe { nil }, cur_dir,
+			fsys)
 		if summary != '' {
 			io.write_out(summary)
 		}
@@ -676,29 +677,202 @@ fn print_diagnostics(diags []diag.Diagnostic, prog &program.Program, current_dir
 	}
 }
 
-fn format_pretty_error_summary(diags []diag.Diagnostic, current_dir string, case_sensitive bool) string {
+struct PrettyFileErrorGroup {
+	first diag.Diagnostic
+mut:
+	count int
+}
+
+fn pretty_summary_eq_ignore_ascii_prefix(file_name string, prefix string) bool {
+	if file_name.len < prefix.len {
+		return false
+	}
+	for i in 0 .. prefix.len {
+		mut a := file_name[i]
+		mut b := prefix[i]
+		if a >= `A` && a <= `Z` {
+			a += 32
+		}
+		if b >= `A` && b <= `Z` {
+			b += 32
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+fn pretty_summary_display_path(file_name string, current_dir string, case_sensitive bool) string {
+	if current_dir == '' || file_name == '' {
+		return file_name
+	}
+	has_slash := current_dir[current_dir.len - 1] == `/`
+	prefix_len := if has_slash { current_dir.len } else { current_dir.len + 1 }
+	if file_name.len <= prefix_len {
+		return file_name
+	}
+	matches := if case_sensitive {
+		file_name.starts_with(current_dir)
+	} else {
+		pretty_summary_eq_ignore_ascii_prefix(file_name, current_dir)
+	}
+	if matches && (has_slash || file_name[current_dir.len] == `/`) {
+		return file_name[prefix_len..]
+	}
+	return file_name
+}
+
+fn pretty_summary_error_line(d diag.Diagnostic, prog &program.Program, fsys fs.VFS) int {
+	if d.file_name == '' {
+		return 0
+	}
+	if !isnil(prog) {
+		if d.file_id != 0 {
+			idx := int(d.file_id) - 1
+			if idx >= 0 && idx < prog.files.len {
+				sf := prog.files[idx]
+				if sf.line_map.line_starts.len > 0 {
+					return sf.line_map.line_of_position(int(d.start))
+				}
+			}
+		}
+		if sf := prog.get_source_file(d.file_name) {
+			if sf.line_map.line_starts.len > 0 {
+				return sf.line_map.line_of_position(int(d.start))
+			}
+		}
+	}
+	is_os := fsys is fs.OsFS
+	read_opt := if is_os {
+		program.read_os_file_direct(d.file_name)
+	} else {
+		fsys.read_file(d.file_name)
+	}
+	if txt := read_opt {
+		if txt.len > 0 {
+			mut lm := diag.new_line_map(txt)
+			line := lm.line_of_position(int(d.start))
+			$if !gcboehm ? {
+				unsafe {
+					lm.line_starts.free()
+					if is_os {
+						txt.free()
+					}
+				}
+			}
+			return line
+		}
+	}
+	return 0
+}
+
+fn pretty_summary_file_location(d diag.Diagnostic, prog &program.Program, current_dir string, fsys fs.VFS, case_sensitive bool) string {
+	display := pretty_summary_display_path(d.file_name, current_dir, case_sensitive)
+	line := pretty_summary_error_line(d, prog, fsys)
+	return '${display}\x1b[90m:${line + 1}\x1b[0m'
+}
+
+fn format_pretty_error_summary(diags []diag.Diagnostic, prog &program.Program, current_dir string, fsys fs.VFS) string {
+	case_sensitive := fsys.use_case_sensitive_file_names()
 	mut total := 0
-	mut files := map[string]bool{}
+	mut global_errors := 0
+	mut groups := []PrettyFileErrorGroup{}
+	mut group_idx := map[string]int{}
 	for d in diags {
 		if d.category != .error {
 			continue
 		}
 		total++
-		if d.file_name != '' {
-			files[fs.get_canonical_file_name(d.file_name, case_sensitive)] = true
+		if d.file_name == '' {
+			global_errors++
+			continue
+		}
+		key := fs.get_canonical_file_name(d.file_name, case_sensitive)
+		if idx := group_idx[key] {
+			groups[idx].count++
+		} else {
+			group_idx[key] = groups.len
+			groups << PrettyFileErrorGroup{
+				first: d
+				count: 1
+			}
+		}
+	}
+	$if !gcboehm ? {
+		unsafe {
+			group_idx.free()
 		}
 	}
 	if total == 0 {
 		return ''
 	}
-	if total == 1 && files.len <= 1 {
-		return '\nFound 1 error.\n'
+	if groups.len > 1 {
+		groups.sort_with_compare(fn (a &PrettyFileErrorGroup, b &PrettyFileErrorGroup) int {
+			if a.first.file_name < b.first.file_name {
+				return -1
+			}
+			if a.first.file_name > b.first.file_name {
+				return 1
+			}
+			return 0
+		})
 	}
-	if files.len == 1 {
-		return '\nFound ${total} errors in the same file.\n'
+	if total == 1 {
+		if global_errors > 0 || groups.len == 0 {
+			return '\n\nFound 1 error.\n\n'
+		}
+		loc := pretty_summary_file_location(groups[0].first, prog, current_dir, fsys,
+			case_sensitive)
+		return '\n\nFound 1 error in ${loc}\n\n'
 	}
-	_ = current_dir
-	return '\nFound ${total} errors in ${files.len} files.\n'
+	if groups.len == 0 {
+		return '\n\nFound ${total} errors.\n\n'
+	}
+	if groups.len == 1 {
+		loc := pretty_summary_file_location(groups[0].first, prog, current_dir, fsys,
+			case_sensitive)
+		return '\n\nFound ${total} errors in the same file, starting at: ${loc}\n\n'
+	}
+	mut max_errors := 0
+	for g in groups {
+		if g.count > max_errors {
+			max_errors = g.count
+		}
+	}
+	header_row := 'Errors  Files'
+	left_heading_len := 'Errors'.len
+	count_width := max_errors.str().len
+	left_padding_goal := if count_width > left_heading_len {
+		count_width
+	} else {
+		left_heading_len
+	}
+	header_padding := if count_width > left_heading_len {
+		count_width - left_heading_len
+	} else {
+		0
+	}
+	mut sb := strings.new_builder(96 + groups.len * 48)
+	sb.write_string('\n\nFound ${total} errors in ${groups.len} files.\n\n')
+	for _ in 0 .. header_padding {
+		sb.write_u8(` `)
+	}
+	sb.write_string(header_row)
+	sb.write_u8(`\n`)
+	for g in groups {
+		cnt_str := g.count.str()
+		for _ in 0 .. (left_padding_goal - cnt_str.len) {
+			sb.write_u8(` `)
+		}
+		sb.write_string(cnt_str)
+		sb.write_string('  ')
+		sb.write_string(pretty_summary_file_location(g.first, prog, current_dir, fsys,
+			case_sensitive))
+		sb.write_u8(`\n`)
+	}
+	sb.write_u8(`\n`)
+	return unsafe { sb.str_and_free() }
 }
 
 // Signal cancel hook for --watch CLI sessions

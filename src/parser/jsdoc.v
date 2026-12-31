@@ -402,13 +402,34 @@ fn (mut p Parser) parse_jsdoc_parameter_or_property_tag(kind ast.SyntaxKind, pos
 	mut type_expr := p.parse_jsdoc_type_expression_if_present()
 	is_name_first := type_expr == mem.nil_node_id
 	mut is_bracketed := false
+	mut bracket_name_start := i32(0)
 	if p.token == .open_bracket_token {
 		is_bracketed = true
 		p.next_jsdoc_token()
+		bracket_name_start = i32(p.sc.token_start())
 	}
-	name := p.parse_jsdoc_entity_name()
+	mut name := p.parse_jsdoc_entity_name()
 	if is_bracketed {
-		// Skip non-identifier segments (e.g. `[data-test-name]` or `[x = default]`) until `]`
+		// Capture full bracketed non-identifier names (e.g. `[data-test-name]`, `[props-like]`)
+		// before `=` or `]`, then skip any optional default value (`[x = default]`) until `]`.
+		mut bracket_name_end := bracket_name_start
+		mut has_non_ident_segment := false
+		for p.token != .close_bracket_token && p.token != .equals_token
+			&& p.token != .end_of_file && p.token != .new_line_trivia && p.token != .at_token {
+			if p.token == .asterisk_token && p.sc.token_end() < comment_end
+				&& p.source_text[p.sc.token_end()] == `/` {
+				break
+			}
+			has_non_ident_segment = true
+			bracket_name_end = i32(p.sc.token_end())
+			p.next_jsdoc_token()
+		}
+		if has_non_ident_segment && bracket_name_end > bracket_name_start {
+			full_name := p.source_text[int(bracket_name_start)..int(bracket_name_end)]
+			name = p.finish_node_with_end(p.factory.new_identifier_str(full_name,
+				bracket_name_start, bracket_name_end, ast.nf_jsdoc), bracket_name_start,
+				bracket_name_end)
+		}
 		for p.token != .close_bracket_token && p.token != .end_of_file
 			&& p.token != .new_line_trivia && p.token != .at_token {
 			if p.token == .asterisk_token && p.sc.token_end() < comment_end
