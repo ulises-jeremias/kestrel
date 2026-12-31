@@ -8260,23 +8260,28 @@ fn (mut c Checker) resolve_conditional_members_slow(ty mem.TypeId, d &TypeData) 
 	if c.resolving_members.contains(u64(ty)) || c.resolving_members.count() >= 12 {
 		return c.store.alloc_temp_members_for_cycle(empty_view[PropertyInfo]())
 	}
-	ex := c.store.type_extra_of(d)
-	if ex.type2 != mem.nil_type_id && ex.type3 != mem.nil_type_id {
-		limit0 := c.rules.limit_seq
-		cycle0 := c.rules.cycle_seq
-		dseq0 := c.def_cycle_seq
-		c.resolving_members.set(u64(ty), 1)
-		upper := c.get_union_type_2(ex.type2, ex.type3)
-		rm := c.resolve_structured_type_members(upper)
-		c.resolving_members.delete(u64(ty))
-		if c.store.get_members(upper) != none && c.rules.limit_seq == limit0
-			&& c.rules.cycle_seq == cycle0 && c.def_cycle_seq == dseq0 {
-			return c.store.alias_members(ty, c.store.get_members_id(upper))
+	sym_id := d.symbol_id()
+	limit0 := c.rules.limit_seq
+	cycle0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
+	c.resolving_members.set(u64(ty), 1)
+	true_t := c.cond_true_type(ty)
+	if true_t != mem.nil_type_id {
+		false_t := c.cond_false_type(ty)
+		if false_t != mem.nil_type_id {
+			upper := c.get_union_type_2(true_t, false_t)
+			rm := c.resolve_structured_type_members(upper)
+			c.resolving_members.delete(u64(ty))
+			if c.store.get_members(upper) != none && c.rules.limit_seq == limit0
+				&& c.rules.cycle_seq == cycle0 && c.def_cycle_seq == dseq0 {
+				return c.store.alias_members(ty, c.store.get_members_id(upper))
+			}
+			return rm
 		}
-		return rm
 	}
-	if d.symbol_id() != nil_global_symbol_id {
-		if active_ctor := c.active_class_ctors.get(u64(d.symbol_id())) {
+	c.resolving_members.delete(u64(ty))
+	if sym_id != nil_global_symbol_id {
+		if active_ctor := c.active_class_ctors.get(u64(sym_id)) {
 			if active_ctor == ty {
 				c.def_cycle_seq++
 				c.rules.note_cycle()
@@ -12816,27 +12821,29 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 }
 
 @[noinline]
-fn (mut c Checker) get_property_of_conditional_ex(ty mem.TypeId, d_head &TypeData, atom mem.AtomId, depth int) ?PropertyInfo {
+fn (mut c Checker) get_property_of_conditional_ex(ty mem.TypeId, _ &TypeData, atom mem.AtomId, depth int) ?PropertyInfo {
 	if !c.resolving_members.contains(u64(ty)) && c.resolving_members.count() < 12 {
 		c.resolving_members.set(u64(ty), 1)
 		con := c.get_base_constraint_of_type(ty)
 		if con != mem.nil_type_id && con != ty && (c.store.flags(con) & tf_any) == 0 {
 			res := c.get_property_of_type_ex_depth(con, atom, mem.nil_type_id, depth + 1)
-			c.resolving_members.delete(u64(ty))
 			if res != none {
+				c.resolving_members.delete(u64(ty))
 				return res
 			}
-		} else {
-			c.resolving_members.delete(u64(ty))
 		}
-		ex := c.store.type_extra_of(d_head)
-		if ex.type2 != mem.nil_type_id && ex.type3 != mem.nil_type_id {
-			c.resolving_members.set(u64(ty), 1)
-			upper := c.get_union_type_2(ex.type2, ex.type3)
-			res := c.get_property_of_type_ex_depth(upper, atom, mem.nil_type_id, depth + 1)
-			c.resolving_members.delete(u64(ty))
-			return res
+		true_t := c.cond_true_type(ty)
+		if true_t != mem.nil_type_id {
+			false_t := c.cond_false_type(ty)
+			if false_t != mem.nil_type_id {
+				upper := c.get_union_type_2(true_t, false_t)
+				res := c.get_property_of_type_ex_depth(upper, atom, mem.nil_type_id,
+					depth + 1)
+				c.resolving_members.delete(u64(ty))
+				return res
+			}
 		}
+		c.resolving_members.delete(u64(ty))
 	}
 	return none
 }
