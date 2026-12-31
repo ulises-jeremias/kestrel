@@ -10682,6 +10682,13 @@ fn (mut c Checker) get_conditional_type_with_root(check_t mem.TypeId, extends_t 
 			cond_mapper)
 		return c.evaluate_conditional_type(check_t, extends_t, eff_true_t, eff_false_t)
 	}
+	if c.cond_check_definitely_false(check_t, extends_t) {
+		eff_false_t := c.resolve_rooted_cond_branch(false_t, false, is_rooted, root_ty,
+			cond_mapper)
+		if eff_false_t != mem.nil_type_id {
+			return eff_false_t
+		}
+	}
 	if !c.type_contains_outer_type_parameter(extends_t)
 		&& c.is_single_call_sig_object(check_t)
 		&& c.is_single_call_sig_object(extends_t)
@@ -11708,6 +11715,179 @@ fn (mut c Checker) type_contains_outer_tp_depth(ty mem.TypeId, depth int, mut hi
 	return res
 }
 
+fn concrete_scalar_domain(f TypeFlags) u8 {
+	if (f & (tf_string | tf_string_literal)) != 0 {
+		return 1
+	}
+	if (f & (tf_number | tf_number_literal)) != 0 {
+		return 2
+	}
+	if (f & (tf_big_int | tf_big_int_literal)) != 0 {
+		return 3
+	}
+	if (f & (tf_boolean | tf_boolean_literal)) != 0 {
+		return 4
+	}
+	if (f & (tf_es_symbol | tf_unique_es_symbol)) != 0 {
+		return 5
+	}
+	if (f & tf_null) != 0 {
+		return 6
+	}
+	if (f & tf_undefined) != 0 {
+		return 7
+	}
+	if (f & tf_void) != 0 {
+		return 8
+	}
+	return 0
+}
+
+// concrete_prop_types_incompatible returns true only when src is definitely NOT
+// assignable to tgt for any instantiation of outer type parameters.
+fn (mut c Checker) concrete_prop_types_incompatible(src mem.TypeId, tgt mem.TypeId, depth int) bool {
+	if src == mem.nil_type_id || tgt == mem.nil_type_id || src == tgt || depth > 4 {
+		return false
+	}
+	sf := c.store.flags(src)
+	tf := c.store.flags(tgt)
+	if (sf & (tf_any | tf_never | tf_type_parameter | tf_conditional | tf_indexed_access | tf_substitution | tf_enum_literal | tf_enum)) != 0
+		|| (tf & (tf_any | tf_unknown | tf_type_parameter | tf_conditional | tf_indexed_access | tf_substitution | tf_enum_literal | tf_enum)) != 0 {
+		return false
+	}
+	if (sf & tf_union) != 0 {
+		sd := c.store.get(src)
+		if sd.scalar1 == 0 || sd.scalar1 > 16 {
+			return false
+		}
+		for i in 0 .. sd.scalar1 {
+			if c.concrete_prop_types_incompatible(c.store.type_list_at(sd.scalar0 + i),
+				tgt, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if (tf & tf_union) != 0 {
+		td := c.store.get(tgt)
+		if td.scalar1 == 0 || td.scalar1 > 16 {
+			return false
+		}
+		for i in 0 .. td.scalar1 {
+			if !c.concrete_prop_types_incompatible(src, c.store.type_list_at(td.scalar0 + i),
+				depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	unit_mask := tf_string_literal | tf_number_literal | tf_big_int_literal | tf_boolean_literal | tf_unique_es_symbol
+	prim_mask := tf_string | tf_number | tf_big_int | tf_boolean | tf_es_symbol | tf_null | tf_undefined | tf_void
+	if (tf & tf_never) != 0 {
+		if !c.strict_null_checks() && (sf & (tf_null | tf_undefined)) != 0 {
+			return false
+		}
+		return (sf & (unit_mask | prim_mask)) != 0
+	}
+	if (sf & (unit_mask | prim_mask)) == 0 || (tf & (unit_mask | prim_mask)) == 0 {
+		return false
+	}
+	if !c.strict_null_checks() && (sf & (tf_null | tf_undefined)) != 0 {
+		return false
+	}
+	if (sf & unit_mask) != 0 && (tf & unit_mask) != 0 {
+		return c.store.get_regular_type_of_literal_type(src) != c.store.get_regular_type_of_literal_type(tgt)
+	}
+	s_dom := concrete_scalar_domain(sf)
+	t_dom := concrete_scalar_domain(tf)
+	if s_dom == 0 || t_dom == 0 {
+		return false
+	}
+	if s_dom == t_dom {
+		return (sf & unit_mask) == 0 && (tf & unit_mask) != 0
+	}
+	if (sf & tf_undefined) != 0 && (tf & tf_void) != 0 {
+		return false
+	}
+	if (sf & tf_void) != 0 && (tf & tf_undefined) != 0 {
+		return c.strict_null_checks()
+	}
+	return true
+}
+
+fn (mut c Checker) cond_obj_definitely_false_single(cm &ResolvedMembers, target mem.TypeId) bool {
+	if target == mem.nil_type_id || cm.props_len == 0 || cm.props_len > 32 {
+		return false
+	}
+	td := c.store.get(target)
+	if td.kind != .object || (td.flags & (tf_any | tf_unknown | tf_type_parameter)) != 0
+		|| (td.object_flags & (of_alias_target | of_single_signature_type)) != 0 {
+		return false
+	}
+	mut tm := &ResolvedMembers(unsafe { nil })
+	if existing := c.store.get_members(target) {
+		tm = existing
+	} else if (td.object_flags & of_anonymous) != 0 && !c.resolving_members.contains(u64(target))
+		&& c.resolving_members.count() < 16 {
+		tm = c.resolve_structured_type_members(target)
+	}
+	if isnil(tm) || tm.props_len == 0 || tm.props_len > 16 {
+		return false
+	}
+	for ei in 0 .. tm.props_len {
+		ep := c.store.prop_at(tm.props_start + ei)
+		if ep.is_optional() || ep.prop_type == mem.nil_type_id {
+			continue
+		}
+		for ci in 0 .. cm.props_len {
+			cp := c.store.prop_at(cm.props_start + ci)
+			if cp.name_atom != ep.name_atom {
+				continue
+			}
+			if c.concrete_prop_types_incompatible(cp.prop_type, ep.prop_type, 0) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// cond_check_definitely_false returns true when an object check_t (which may
+// still hold free type parameters in other properties) has a concrete required
+// property that is incompatible with extends_t under every instantiation.
+fn (mut c Checker) cond_check_definitely_false(check_t mem.TypeId, extends_t mem.TypeId) bool {
+	if c.in_variance_probe || check_t == mem.nil_type_id || extends_t == mem.nil_type_id {
+		return false
+	}
+	cd := c.store.get(check_t)
+	if cd.kind != .object || (cd.flags & tf_object) == 0
+		|| (cd.flags & (tf_any | tf_never | tf_type_parameter)) != 0
+		|| (cd.object_flags & (of_alias_target | of_single_signature_type)) != 0 {
+		return false
+	}
+	if c.object_could_contain_type_vars(extends_t) {
+		return false
+	}
+	cm := c.store.get_members(check_t) or { return false }
+	if cm.props_len == 0 || cm.props_len > 32 {
+		return false
+	}
+	ed := c.store.get(extends_t)
+	if (ed.flags & tf_union) != 0 {
+		if ed.scalar1 == 0 || ed.scalar1 > 16 {
+			return false
+		}
+		for i in 0 .. ed.scalar1 {
+			if !c.cond_obj_definitely_false_single(cm, c.store.type_list_at(ed.scalar0 + i)) {
+				return false
+			}
+		}
+		return true
+	}
+	return c.cond_obj_definitely_false_single(cm, extends_t)
+}
+
 fn (mut c Checker) get_simplified_conditional_type(ty mem.TypeId) mem.TypeId {
 	d := c.store.get(ty)
 	if d.kind != .conditional {
@@ -11725,6 +11905,12 @@ fn (mut c Checker) get_simplified_conditional_type(ty mem.TypeId) mem.TypeId {
 			return ty
 		}
 		return c.evaluate_conditional_type(ck, ext, tt, ft)
+	}
+	if c.cond_check_definitely_false(ck, ext) {
+		ft := c.cond_false_type(ty)
+		if ft != mem.nil_type_id {
+			return ft
+		}
 	}
 	if !c.type_contains_outer_type_parameter(ext)
 		&& c.is_single_call_sig_object(ck)
@@ -16582,6 +16768,26 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 							nil_mapper_id)
 					}
 				}
+			}
+		} else if c.cond_check_definitely_false(m, ext) {
+			res_m = if ft_is_ck {
+				m
+			} else if ft_hoisted != mem.nil_type_id {
+				ft_hoisted
+			} else {
+				if simple_m == nil_mapper_id {
+					simple_m = c.store.create_simple_type_mapper(ck_orig, m)
+				}
+				eff_m := if ft_only_ck {
+					simple_m
+				} else {
+					if sub_mapper == nil_mapper_id {
+						sub_mapper = c.store.combine_type_mappers(simple_m, mapper)
+					}
+					sub_mapper
+				}
+				c.instantiate_cond_branch_with_tmpl(ty, false, f_tmpl, f_tm, eff_m,
+					nil_mapper_id)
 			}
 		} else {
 			if simple_m == nil_mapper_id {
