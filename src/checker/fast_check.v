@@ -717,6 +717,8 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 			}
 		}
 	}
+	// Keep lib-user weighting capped at 800 active files (raising to 2000 regressed
+	// t3-web and t3-server in both --fast and default by skewing heavy-generic DFS order).
 	if active_remaining > 1 && active_remaining <= 800 && n > 0 {
 		mut lib_users := []LibUsers{len: n}
 		mut seen_stamp := []int{len: n}
@@ -1094,20 +1096,44 @@ pub fn (mut q FileQueue) next() ?int {
 	return chosen
 }
 
+// Minimum active queue size before allowing out-of-order straggler-first steals
+// (mirrors setup_fast_check_shared's n >= 200 threshold; avoids tiny-repo contention
+// and skips trpc-server's 108-file queue where out-of-order steals expose a pre-existing
+// conditional-type race on @types/node EventEmitter Key<K, T>).
+const straggler_first_min_files = 200
+
 @[direct_array_access; inline]
 fn (mut q FileQueue) pop_one_locked() int {
 	if q.remaining <= 0 {
 		return -1
 	}
 	mut chosen := -1
-	for {
-		cand := if q.rel_ready_heap.len > 0 { q.rel_pop() } else { q.ready_pop() }
-		if cand < 0 {
-			break
+	// Straggler-first selection (matching ts-rattle file_queue.rs:103-112):
+	// skip when using top-down SCC release order (preserves AST/BoundFile HWM on
+	// large low-generic repos like vscode) or small queues below straggler_first_min_files.
+	if !q.top_down && q.by_weight.len >= straggler_first_min_files
+		&& q.by_weight.len > int(q.threads) * 2 {
+		for q.weight_cursor < q.by_weight.len && q.taken[q.by_weight[q.weight_cursor]] {
+			q.weight_cursor++
 		}
-		if !q.taken[cand] {
-			chosen = cand
-			break
+		if q.weight_cursor < q.by_weight.len {
+			heaviest := q.by_weight[q.weight_cursor]
+			if q.weights[heaviest] * q.threads * 3 >= q.left_weight {
+				chosen = heaviest
+				q.weight_cursor++
+			}
+		}
+	}
+	if chosen < 0 {
+		for {
+			cand := if q.rel_ready_heap.len > 0 { q.rel_pop() } else { q.ready_pop() }
+			if cand < 0 {
+				break
+			}
+			if !q.taken[cand] {
+				chosen = cand
+				break
+			}
 		}
 	}
 	if chosen < 0 {
@@ -4833,13 +4859,13 @@ fn run_stolen_byte_part(mut c Checker, part StolenPart, mut s FastWorkerShared, 
 	mem.ebr_exit_scope()
 }
 
-fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
+@[noinline]
+fn fast_worker_init_checker(mut s FastWorkerShared, worker_id int, many_workers bool) &Checker {
 	// `union_rings_ptr` and `res_sym_l2_ptr` are freshly allocated via `C.calloc`
 	// (`mem.alloc_noscan_array`) per run, so OS demand-zeroing already guarantees
 	// zeroed pages without touching every cache page upfront.
 	mut c := new_checker(s.env, s.store, s.rels, s.sym_cache, .fast, false, worker_id,
 		s.cancel)
-	many_workers := !isnil(s.sym_cache) && s.sym_cache.tags[2] >= 6
 	if s.env.files.len >= 1500 && !many_workers {
 		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](4096)
 		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](2048)
@@ -4847,29 +4873,52 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](1024)
 		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](512)
 	}
-	defer {
-		if !isnil(s.sym_cache) && s.sym_cache.tags[0] != 0 {
-			mut fptr := unsafe { &FactsInWork(voidptr(s.sym_cache.tags[0])) }
-			fptr.leave(u64(worker_id + 1) << 40)
-		}
-		if s.trace_mem {
-			mem.atomic_fetch_add_rlx_u64(&s.w_sym_links, u64(c.symbol_links.count()))
-			mem.atomic_fetch_add_rlx_u64(&s.w_inst_cache, u64(c.instantiation_cache.count()))
-			mem.atomic_fetch_add_rlx_u64(&s.w_sig_cache, u64(c.sig_inst_cache.count()))
-			mem.atomic_fetch_add_rlx_u64(&s.w_prop_cache, u64(c.object_prop_cache.count()))
-			mem.atomic_fetch_add_rlx_u64(&s.w_node_types, u64(c.fast_node_types.count()))
-			mem.atomic_fetch_add_rlx_u64(&s.w_node_checks, u64(c.node_checks.count()))
-			mem.atomic_fetch_add_rlx_u64(&s.w_flow_caches, u64(c.flow_ref_cache.count() + c.flow_assign_cache.count() + c.flow_state_entries.len))
-			mem.atomic_fetch_add_rlx_u64(&s.w_other_caches, u64(c.resolved_call_sigs.count() + c.expanded_alias_cache.count() + c.base_constraint_cache.count() + c.evaluated_mapped_types.count() + c.has_tp_cache.count() + c.outer_tp_cache.count() + c.object_has_tp_cache.count() + c.object_free_tp_cache.count()))
-		}
-		if !s.skip_teardown || (s.queue.threads > 1 && s.env.files.len >= 1000) {
-			c.free()
-			$if !gcboehm ? {
-				unsafe {
-					free(c)
-				}
+	return c
+}
+
+@[noinline]
+fn fast_worker_free_checker(mut s FastWorkerShared, c &Checker, worker_id int) {
+	mut mc := unsafe { c }
+	if !isnil(s.sym_cache) && s.sym_cache.tags[0] != 0 {
+		mut fptr := unsafe { &FactsInWork(voidptr(s.sym_cache.tags[0])) }
+		fptr.leave(u64(worker_id + 1) << 40)
+	}
+	if s.trace_mem {
+		mem.atomic_fetch_add_rlx_u64(&s.w_sym_links, u64(mc.symbol_links.count()))
+		mem.atomic_fetch_add_rlx_u64(&s.w_inst_cache, u64(mc.instantiation_cache.count()))
+		mem.atomic_fetch_add_rlx_u64(&s.w_sig_cache, u64(mc.sig_inst_cache.count()))
+		mem.atomic_fetch_add_rlx_u64(&s.w_prop_cache, u64(mc.object_prop_cache.count()))
+		mem.atomic_fetch_add_rlx_u64(&s.w_node_types, u64(mc.fast_node_types.count()))
+		mem.atomic_fetch_add_rlx_u64(&s.w_node_checks, u64(mc.node_checks.count()))
+		mem.atomic_fetch_add_rlx_u64(&s.w_flow_caches, u64(mc.flow_ref_cache.count() + mc.flow_assign_cache.count() + mc.flow_state_entries.len))
+		mem.atomic_fetch_add_rlx_u64(&s.w_other_caches, u64(mc.resolved_call_sigs.count() + mc.expanded_alias_cache.count() + mc.base_constraint_cache.count() + mc.evaluated_mapped_types.count() + mc.has_tp_cache.count() + mc.outer_tp_cache.count() + mc.object_has_tp_cache.count() + mc.object_free_tp_cache.count()))
+	}
+	if !s.skip_teardown || (s.queue.threads > 1 && s.env.files.len >= 1000) {
+		mc.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(mc)
 			}
 		}
+	}
+}
+
+@[noinline]
+fn fast_worker_check_file(mut c Checker, fidx int, worker_id int, tr &FilePartTracker) []diag.Diagnostic {
+	return c.check_source_file_with_tracker(fidx, worker_id, tr)
+}
+
+@[noinline]
+fn fast_worker_reclaim_retired(mut s FastWorkerShared) {
+	s.store.reclaim_retired()
+	s.sym_cache.reclaim_retired()
+}
+
+fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
+	many_workers := !isnil(s.sym_cache) && s.sym_cache.tags[2] >= 6
+	mut c := fast_worker_init_checker(mut s, worker_id, many_workers)
+	defer {
+		fast_worker_free_checker(mut s, c, worker_id)
 	}
 	$if kestrel_prof ? {
 		if mut pw := prof_worker(worker_id) {
@@ -4919,7 +4968,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				$if kestrel_prof ? {
 					prof_f_t0 = prof_now_ns()
 				}
-				diags := c.check_source_file_with_tracker(fidx, worker_id, tr)
+				diags := fast_worker_check_file(mut c, fidx, worker_id, tr)
 				$if kestrel_prof ? {
 					if mut pw := prof_worker(worker_id) {
 						pw.worker_files_checked++
@@ -4944,8 +4993,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				bd := mem.atomic_add_acq_rel_u64(&s.batches_done, 1)
 				reclaim_mask := if many_workers { u64(31) } else { u64(63) }
 				if (bd & reclaim_mask) == 0 {
-					s.store.reclaim_retired()
-					s.sym_cache.reclaim_retired()
+					fast_worker_reclaim_retired(mut s)
 				}
 			}
 			if many_workers {
