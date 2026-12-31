@@ -94,21 +94,21 @@ mut:
 
 struct JsxInferMemoSlot {
 mut:
+	key_hash        u64
+	uninferred_mask u64
 	raw_props_type  u32
 	sfc_sig_id      u32
 	obj_flags       u32
 	jsx_opts_bits   u32
-	key_hash        u64
+	opt_mask        u32
+	props_type      u32
+	mapper          u32
+	inferred        [8]u32
 	props_start     u16
 	props_len       u8
 	tp_len          u8
 	valid           u8
 	is_projected    u8
-	opt_mask        u32
-	props_type      u32
-	mapper          u32
-	uninferred_mask u64
-	inferred        [8]u32
 }
 
 struct JsxLmaMemoSlot {
@@ -151,12 +151,12 @@ fn (mut c Checker) jsx_l2_put(key u64, val u64) {
 
 struct JsxCompTemplateSlot {
 mut:
+	targs_hash         u64
 	tag_ty             u32
 	targ0              u32
 	targ1              u32
 	targ2              u32
 	targ3              u32
-	targs_hash         u64
 	jsx_ns_sym         u32
 	jsx_opts_bits      u32
 	raw_props_type     u32
@@ -165,8 +165,8 @@ mut:
 	sfc_sig_id         u32
 	children_prop_atom u32
 	result_type        u32
-	ta_len             u8
 	flags              u16
+	ta_len             u8
 }
 
 struct JsxIntrinsicTemplateSlot {
@@ -183,23 +183,29 @@ mut:
 	flags              u16
 }
 
+pub struct JsxGenericInferMemo {
+mut:
+	infer_plans           [64]JsxInferPlanSlot
+	plan_atoms            [2048]u32
+	plan_direct_props     [512]JsxPlanPropEntry
+	infer_memo            [128]JsxInferMemoSlot
+	infer_memo_props      [1024]u64
+	plan_atoms_used       u32
+	plan_direct_used      u32
+	infer_memo_props_used u32
+	plan_gen              u32
+}
+
 pub struct JsxManagedMemo {
 mut:
-	ctx_props             [2048]JsxCtxPropSlot
-	attr_pass             [1024]JsxAttrPassSlot
-	attr_accept           [1024]JsxAttrAcceptSlot
-	comp_templates        [4096]JsxCompTemplateSlot
-	intrinsic_templates   [512]JsxIntrinsicTemplateSlot
-	lma_memo              [2048]JsxLmaMemoSlot
-	tag_managed_memo      [1024]u64
-	infer_plans           [256]JsxInferPlanSlot
-	plan_atoms            [8192]u32
-	plan_atoms_used       u32
-	plan_direct_props     [2048]JsxPlanPropEntry
-	plan_direct_used      u32
-	infer_memo            [512]JsxInferMemoSlot
-	infer_memo_props      [4096]u64
-	infer_memo_props_used u32
+	ctx_props           [2048]JsxCtxPropSlot
+	attr_pass           [1024]JsxAttrPassSlot
+	attr_accept         [1024]JsxAttrAcceptSlot
+	comp_templates      [4096]JsxCompTemplateSlot
+	intrinsic_templates [512]JsxIntrinsicTemplateSlot
+	lma_memo            [2048]JsxLmaMemoSlot
+	tag_managed_memo    [1024]u64
+	generic_infer       &JsxGenericInferMemo = unsafe { nil }
 }
 
 @[inline]
@@ -264,6 +270,30 @@ fn (mut c Checker) ensure_jsx_managed_memo() &JsxManagedMemo {
 		c.jsx_managed_memo = mem.alloc_noscan_array[JsxManagedMemo](1)
 	}
 	return c.jsx_managed_memo
+}
+
+@[inline]
+fn (mut jm JsxManagedMemo) ensure_generic_infer() &JsxGenericInferMemo {
+	if isnil(jm.generic_infer) {
+		jm.generic_infer = mem.alloc_noscan_array[JsxGenericInferMemo](1)
+	}
+	return jm.generic_infer
+}
+
+pub fn (jm &JsxManagedMemo) has_generic_infer() bool {
+	return !isnil(jm) && !isnil(jm.generic_infer)
+}
+
+pub fn free_jsx_managed_memo(m &JsxManagedMemo) {
+	if isnil(m) {
+		return
+	}
+	mut mm := unsafe { m }
+	if !isnil(mm.generic_infer) {
+		mem.free_noscan(mm.generic_infer)
+		mm.generic_infer = unsafe { nil }
+	}
+	mem.free_noscan(m)
 }
 
 @[inline]
@@ -698,7 +728,17 @@ fn (mut c Checker) jsx_maybe_release_visited_bufs(mut ctx InferenceContext) {
 }
 
 @[inline]
-fn jsx_atom_in_plan(jm &JsxManagedMemo, plan &JsxInferPlanSlot, atom u32) bool {
+fn jsx_plan_still_valid(gm &JsxGenericInferMemo, pidx int, plan_gen u32, rp_u32 u32, sig_u32 u32, jsx_opts u32) bool {
+	if isnil(gm) || pidx < 0 || gm.plan_gen != plan_gen {
+		return false
+	}
+	slot := unsafe { &gm.infer_plans[pidx] }
+	return (slot.flags & jsx_plan_usable) != 0 && slot.raw_props_type == rp_u32
+		&& slot.sfc_sig_id == sig_u32 && slot.jsx_opts_bits == jsx_opts
+}
+
+@[inline]
+fn jsx_atom_in_plan(gm &JsxGenericInferMemo, plan &JsxInferPlanSlot, atom u32) bool {
 	if plan.tp_atoms_len == 0 {
 		return false
 	}
@@ -709,7 +749,7 @@ fn jsx_atom_in_plan(jm &JsxManagedMemo, plan &JsxInferPlanSlot, atom u32) bool {
 	n := int(plan.tp_atoms_len)
 	if n <= 8 {
 		for i in 0 .. n {
-			if unsafe { jm.plan_atoms[start + i] } == atom {
+			if unsafe { gm.plan_atoms[start + i] } == atom {
 				return true
 			}
 		}
@@ -719,7 +759,7 @@ fn jsx_atom_in_plan(jm &JsxManagedMemo, plan &JsxInferPlanSlot, atom u32) bool {
 	mut hi := n - 1
 	for lo <= hi {
 		mid := (lo + hi) >> 1
-		v := unsafe { jm.plan_atoms[start + mid] }
+		v := unsafe { gm.plan_atoms[start + mid] }
 		if v == atom {
 			return true
 		}
@@ -913,17 +953,16 @@ fn (mut c Checker) jsx_plan_collect_branch(ty mem.TypeId, tp_bloom u64, mut inf_
 }
 
 @[inline]
-fn (mut c Checker) get_or_build_jsx_infer_plan(raw_props_type mem.TypeId, sfc_sig_id mem.SignatureId, tp_list []mem.TypeId, tp_bloom u64, jsx_opts u32) int {
+fn (mut c Checker) get_or_build_jsx_infer_plan(mut gm JsxGenericInferMemo, raw_props_type mem.TypeId, sfc_sig_id mem.SignatureId, tp_list []mem.TypeId, tp_bloom u64, jsx_opts u32) int {
 	if tp_list.len == 0 || tp_list.len > 64 || raw_props_type == mem.nil_type_id
 		|| !c.can_read_jsx_infer_memo() {
 		return -1
 	}
-	mut jm := c.ensure_jsx_managed_memo()
 	rp_u32 := u32(raw_props_type)
 	sig_u32 := u32(sfc_sig_id)
 	h := (u64(rp_u32) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(sig_u32) * u64(0xbf58_476d_1ce4_e5b9)) ^ (u64(jsx_opts) * u64(0x94d0_49bb_1331_11eb))
-	pidx := int((h >> 56) & 255)
-	mut slot := unsafe { &jm.infer_plans[pidx] }
+	pidx := int((h >> 58) & 63)
+	mut slot := unsafe { &gm.infer_plans[pidx] }
 	if (slot.flags & jsx_plan_valid) != 0 && slot.raw_props_type == rp_u32
 		&& slot.sfc_sig_id == sig_u32 && slot.jsx_opts_bits == jsx_opts {
 		return pidx
@@ -970,23 +1009,24 @@ fn (mut c Checker) get_or_build_jsx_infer_plan(raw_props_type mem.TypeId, sfc_si
 	mut direct_start := u16(0)
 	mut direct_len := u16(0)
 	if usable {
-		if int(jm.plan_atoms_used) + atoms.len > jm.plan_atoms.len
+		if int(gm.plan_atoms_used) + atoms.len > gm.plan_atoms.len
 			|| (direct_ok && !is_union && !has_unit
-				&& int(jm.plan_direct_used) + direct.len > jm.plan_direct_props.len) {
+				&& int(gm.plan_direct_used) + direct.len > gm.plan_direct_props.len) {
 			unsafe {
-				vmemset(&jm.infer_plans[0], 0, jm.infer_plans.len * int(sizeof(JsxInferPlanSlot)))
+				vmemset(&gm.infer_plans[0], 0, gm.infer_plans.len * int(sizeof(JsxInferPlanSlot)))
 			}
-			jm.plan_atoms_used = 0
-			jm.plan_direct_used = 0
-			slot = unsafe { &jm.infer_plans[pidx] }
+			gm.plan_atoms_used = 0
+			gm.plan_direct_used = 0
+			gm.plan_gen++
+			slot = unsafe { &gm.infer_plans[pidx] }
 		}
 		jsx_sort_u32(mut atoms)
-		atoms_start = u16(jm.plan_atoms_used)
+		atoms_start = u16(gm.plan_atoms_used)
 		atoms_len = u16(atoms.len)
 		for i, a in atoms {
-			jm.plan_atoms[int(atoms_start) + i] = a
+			gm.plan_atoms[int(atoms_start) + i] = a
 		}
-		jm.plan_atoms_used += u32(atoms.len)
+		gm.plan_atoms_used += u32(atoms.len)
 		flags |= jsx_plan_usable | jsx_plan_all_atoms
 		if is_union {
 			flags |= jsx_plan_is_union
@@ -995,12 +1035,12 @@ fn (mut c Checker) get_or_build_jsx_infer_plan(raw_props_type mem.TypeId, sfc_si
 			flags |= jsx_plan_has_unit_props
 		}
 		if direct_ok && !is_union && !has_unit && direct.len > 0 {
-			direct_start = u16(jm.plan_direct_used)
+			direct_start = u16(gm.plan_direct_used)
 			direct_len = u16(direct.len)
 			for i, dp in direct {
-				jm.plan_direct_props[int(direct_start) + i] = dp
+				gm.plan_direct_props[int(direct_start) + i] = dp
 			}
-			jm.plan_direct_used += u32(direct.len)
+			gm.plan_direct_used += u32(direct.len)
 			flags |= jsx_plan_direct_ok
 		}
 	}
@@ -1073,16 +1113,16 @@ fn jsx_infer_memo_hash(rp u32, sig u32, obj_flags u32, opts u32, is_proj u8, opt
 }
 
 @[inline]
-fn (jm &JsxManagedMemo) jsx_infer_memo_lookup(h u64, rp u32, sig u32, obj_flags u32, opts u32, is_proj u8, opt_mask u32, pairs []u64) int {
-	idx := int((h >> 55) & 511)
-	slot := unsafe { &jm.infer_memo[idx] }
+fn (gm &JsxGenericInferMemo) jsx_infer_memo_lookup(h u64, rp u32, sig u32, obj_flags u32, opts u32, is_proj u8, opt_mask u32, pairs []u64) int {
+	idx := int((h >> 57) & 127)
+	slot := unsafe { &gm.infer_memo[idx] }
 	if slot.valid == 1 && slot.key_hash == h && slot.raw_props_type == rp
 		&& slot.sfc_sig_id == sig && slot.obj_flags == obj_flags
 		&& slot.jsx_opts_bits == opts && slot.is_projected == is_proj
 		&& slot.opt_mask == opt_mask && int(slot.props_len) == pairs.len {
 		base := int(slot.props_start)
 		for i, pk in pairs {
-			if unsafe { jm.infer_memo_props[base + i] } != pk {
+			if unsafe { gm.infer_memo_props[base + i] } != pk {
 				return -1
 			}
 		}
@@ -1092,23 +1132,23 @@ fn (jm &JsxManagedMemo) jsx_infer_memo_lookup(h u64, rp u32, sig u32, obj_flags 
 }
 
 @[inline]
-fn (mut jm JsxManagedMemo) jsx_infer_memo_store(h u64, rp u32, sig u32, obj_flags u32, opts u32, is_proj u8, opt_mask u32, pairs []u64, props_type mem.TypeId, mapper MapperId, uninferred_mask u64, cur_inferred []mem.TypeId) {
+fn (mut gm JsxGenericInferMemo) jsx_infer_memo_store(h u64, rp u32, sig u32, obj_flags u32, opts u32, is_proj u8, opt_mask u32, pairs []u64, props_type mem.TypeId, mapper MapperId, uninferred_mask u64, cur_inferred []mem.TypeId) {
 	if pairs.len > 32 || cur_inferred.len == 0 || cur_inferred.len > 8 {
 		return
 	}
-	if int(jm.infer_memo_props_used) + pairs.len > jm.infer_memo_props.len {
+	if int(gm.infer_memo_props_used) + pairs.len > gm.infer_memo_props.len {
 		unsafe {
-			vmemset(&jm.infer_memo[0], 0, jm.infer_memo.len * int(sizeof(JsxInferMemoSlot)))
+			vmemset(&gm.infer_memo[0], 0, gm.infer_memo.len * int(sizeof(JsxInferMemoSlot)))
 		}
-		jm.infer_memo_props_used = 0
+		gm.infer_memo_props_used = 0
 	}
-	idx := int((h >> 55) & 511)
-	pstart := u16(jm.infer_memo_props_used)
+	idx := int((h >> 57) & 127)
+	pstart := u16(gm.infer_memo_props_used)
 	for i, pk in pairs {
-		jm.infer_memo_props[int(pstart) + i] = pk
+		gm.infer_memo_props[int(pstart) + i] = pk
 	}
-	jm.infer_memo_props_used += u32(pairs.len)
-	mut slot := unsafe { &jm.infer_memo[idx] }
+	gm.infer_memo_props_used += u32(pairs.len)
+	mut slot := unsafe { &gm.infer_memo[idx] }
 	slot.raw_props_type = rp
 	slot.sfc_sig_id = sig
 	slot.obj_flags = obj_flags
@@ -1139,11 +1179,11 @@ fn jsx_find_first_prop(props []PropertyInfo, atom mem.AtomId) int {
 }
 
 @[inline]
-fn (mut c Checker) jsx_infer_direct_props(mut inf_ctx InferenceContext, props []PropertyInfo, jm &JsxManagedMemo, plan &JsxInferPlanSlot) {
+fn (mut c Checker) jsx_infer_direct_props(mut inf_ctx InferenceContext, props []PropertyInfo, gm &JsxGenericInferMemo, plan &JsxInferPlanSlot) {
 	dstart := int(plan.direct_start)
 	dn := int(plan.direct_len)
 	for di in 0 .. dn {
-		dp := unsafe { jm.plan_direct_props[dstart + di] }
+		dp := unsafe { gm.plan_direct_props[dstart + di] }
 		si := jsx_find_first_prop(props, mem.AtomId(dp.atom))
 		if si >= 0 {
 			sp := props[si]
@@ -1155,17 +1195,17 @@ fn (mut c Checker) jsx_infer_direct_props(mut inf_ctx InferenceContext, props []
 }
 
 @[inline]
-fn (mut c Checker) jsx_build_memo_key_props(props []PropertyInfo, jm &JsxManagedMemo, plan &JsxInferPlanSlot, is_proj bool, mut pairs_buf &u64, max_n int) (int, u32) {
+fn (mut c Checker) jsx_build_memo_key_props(props []PropertyInfo, gm &JsxGenericInferMemo, plan &JsxInferPlanSlot, is_proj bool, mut pairs_buf &u64, max_n int) (int, u32) {
 	mut n := 0
 	mut opt_mask := u32(0)
 	if is_proj {
 		dstart := int(plan.direct_start)
 		dn := int(plan.direct_len)
 		for di in 0 .. dn {
-			dp := unsafe { jm.plan_direct_props[dstart + di] }
+			dp := unsafe { gm.plan_direct_props[dstart + di] }
 			mut dup := false
 			for pj in 0 .. di {
-				if unsafe { jm.plan_direct_props[dstart + pj].atom } == dp.atom {
+				if unsafe { gm.plan_direct_props[dstart + pj].atom } == dp.atom {
 					dup = true
 					break
 				}
@@ -1229,16 +1269,23 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	can_read_memo := c.can_read_jsx_infer_memo() && tp_list.len > 0 && tp_list.len <= 64
 	can_write_memo := c.can_memo_jsx_lma() && tp_list.len > 0 && tp_list.len <= 8
 	jsx_opts := c.jsx_options_bits()
-	mut jm := unsafe { &JsxManagedMemo(nil) }
+	mut gm := unsafe { &JsxGenericInferMemo(nil) }
 	mut plan := unsafe { &JsxInferPlanSlot(nil) }
+	mut plan_idx := -1
+	mut plan_gen := u32(0)
 	mut plan_usable := false
 	mut plan_direct := false
+	rp_u32 := u32(raw_props_type)
+	sig_u32 := u32(sfc_sig_id)
 	if can_read_memo {
-		jm = c.ensure_jsx_managed_memo()
-		pidx := c.get_or_build_jsx_infer_plan(raw_props_type, sfc_sig_id, tp_list, tp_bloom,
-			jsx_opts)
+		gm = c.ensure_jsx_managed_memo().ensure_generic_infer()
+		plan_gen = gm.plan_gen
+		pidx := c.get_or_build_jsx_infer_plan(mut gm, raw_props_type, sfc_sig_id, tp_list,
+			tp_bloom, jsx_opts)
 		if pidx >= 0 {
-			plan = unsafe { &jm.infer_plans[pidx] }
+			plan_idx = pidx
+			plan_gen = gm.plan_gen
+			plan = unsafe { &gm.infer_plans[pidx] }
 			if (plan.flags & jsx_plan_usable) != 0 {
 				plan_usable = true
 				plan_direct = (plan.flags & jsx_plan_direct_ok) != 0 && !attr_res.has_spread
@@ -1263,7 +1310,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	if plan_usable && tp_list.len <= 8 && (plan.flags & jsx_plan_all_atoms) != 0 {
 		mut any_tp_prop := false
 		for sp in attr_res.props {
-			if jsx_atom_in_plan(jm, plan, u32(sp.name_atom)) {
+			if jsx_atom_in_plan(gm, plan, u32(sp.name_atom)) {
 				any_tp_prop = true
 				break
 			}
@@ -1297,17 +1344,17 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	mut memo_diag0 := 0
 	if !pass1_done && can_read_memo && tp_list.len <= 8 && !attr_res.has_spread {
 		memo_is_proj = plan_direct
-		memo_key_len, memo_opt_mask = c.jsx_build_memo_key_props(attr_res.props, jm, plan,
+		memo_key_len, memo_opt_mask = c.jsx_build_memo_key_props(attr_res.props, gm, plan,
 			memo_is_proj, mut unsafe { &memo_key_buf[0] }, 16)
 		if memo_key_len >= 0 {
 			pairs := ptr_view(unsafe { &memo_key_buf[0] }, memo_key_len)
 			is_proj_u8 := if memo_is_proj { u8(1) } else { u8(0) }
 			memo_hash = jsx_infer_memo_hash(u32(raw_props_type), u32(sfc_sig_id),
 				u32(obj_flags), jsx_opts, is_proj_u8, memo_opt_mask, pairs)
-			midx := jm.jsx_infer_memo_lookup(memo_hash, u32(raw_props_type), u32(sfc_sig_id),
+			midx := gm.jsx_infer_memo_lookup(memo_hash, u32(raw_props_type), u32(sfc_sig_id),
 				u32(obj_flags), jsx_opts, is_proj_u8, memo_opt_mask, pairs)
 			if midx >= 0 {
-				mhit := unsafe { &jm.infer_memo[midx] }
+				mhit := unsafe { &gm.infer_memo[midx] }
 				if int(mhit.tp_len) == tp_list.len {
 					for ti in 0 .. tp_list.len {
 						cur_inferred[ti] = mem.TypeId(mhit.inferred[ti])
@@ -1331,8 +1378,10 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	if !pass1_done {
 		inf_ctx, inf_pooled = c.acquire_inference_context_ptr(tp_list)
 		have_inf_ctx = true
-		if plan_direct {
-			c.jsx_infer_direct_props(mut inf_ctx, attr_res.props, jm, plan)
+		if plan_direct && jsx_plan_still_valid(gm, plan_idx, plan_gen, rp_u32, sig_u32,
+			jsx_opts) && (unsafe { &gm.infer_plans[plan_idx] }.flags & jsx_plan_direct_ok) != 0 {
+			c.jsx_infer_direct_props(mut inf_ctx, attr_res.props, gm,
+				unsafe { &gm.infer_plans[plan_idx] })
 		} else {
 			if provided_obj == mem.nil_type_id {
 				provided_obj = c.create_anonymous_object_type(attr_res.props,
@@ -1370,7 +1419,7 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 			&& c.resolving_type_nodes.count() == 0 {
 			pairs := ptr_view(unsafe { &memo_key_buf[0] }, memo_key_len)
 			is_proj_u8 := if memo_is_proj { u8(1) } else { u8(0) }
-			jm.jsx_infer_memo_store(memo_hash, u32(raw_props_type), u32(sfc_sig_id),
+			gm.jsx_infer_memo_store(memo_hash, u32(raw_props_type), u32(sfc_sig_id),
 				u32(obj_flags), jsx_opts, is_proj_u8, memo_opt_mask, pairs, props_type,
 				mapper, uninferred_mask, cur_inferred)
 		}
@@ -1467,7 +1516,12 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 					c.intern_atom(c.get_jsx_tag_name_text(name_node))
 				}
 				if plan_usable && (plan.flags & jsx_plan_all_atoms) != 0 {
-					if jsx_atom_in_plan(jm, plan, u32(atom)) {
+					if !jsx_plan_still_valid(gm, plan_idx, plan_gen, rp_u32, sig_u32,
+						jsx_opts) {
+						skipped_mentions_tp = true
+						break
+					}
+					if jsx_atom_in_plan(gm, plan, u32(atom)) {
 						skipped_mentions_tp = true
 						break
 					}
@@ -1502,8 +1556,9 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 	if deferred_child_expr != mem.nil_node_id {
 		if children_atom == mem.empty_atom_id {
 			ch_mentions_tp = true
-		} else if plan_usable && (plan.flags & jsx_plan_all_atoms) != 0 {
-			ch_mentions_tp = jsx_atom_in_plan(jm, plan, u32(children_atom))
+		} else if plan_usable && jsx_plan_still_valid(gm, plan_idx, plan_gen, rp_u32, sig_u32,
+			jsx_opts) && (plan.flags & jsx_plan_all_atoms) != 0 {
+			ch_mentions_tp = jsx_atom_in_plan(gm, plan, u32(children_atom))
 		} else if raw_props_has_tp {
 			raw_ch_ty := c.get_jsx_attr_ctx_type(raw_props_type, children_atom)
 			if raw_ch_ty == mem.nil_type_id {
@@ -1555,8 +1610,10 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 			} else {
 				c.init_pooled_inference_context(mut inf_ctx, tp_list, true)
 			}
-			if plan_direct {
-				c.jsx_infer_direct_props(mut inf_ctx, attr_res.props, jm, plan)
+			if plan_direct && jsx_plan_still_valid(gm, plan_idx, plan_gen, rp_u32, sig_u32,
+				jsx_opts) && (unsafe { &gm.infer_plans[plan_idx] }.flags & jsx_plan_direct_ok) != 0 {
+				c.jsx_infer_direct_props(mut inf_ctx, attr_res.props, gm,
+					unsafe { &gm.infer_plans[plan_idx] })
 			} else {
 				provided_obj = c.create_anonymous_object_type(attr_res.props,
 					empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
@@ -1652,8 +1709,10 @@ fn (mut c Checker) infer_generic_jsx_component(attrs_node mem.NodeId, sfc_sig_id
 		} else {
 			c.init_pooled_inference_context(mut inf_ctx, tp_list, true)
 		}
-		if plan_direct {
-			c.jsx_infer_direct_props(mut inf_ctx, attr_res.props, jm, plan)
+		if plan_direct && jsx_plan_still_valid(gm, plan_idx, plan_gen, rp_u32, sig_u32,
+			jsx_opts) && (unsafe { &gm.infer_plans[plan_idx] }.flags & jsx_plan_direct_ok) != 0 {
+			c.jsx_infer_direct_props(mut inf_ctx, attr_res.props, gm,
+				unsafe { &gm.infer_plans[plan_idx] })
 		} else {
 			if provided_obj_dirty || provided_obj == mem.nil_type_id {
 				provided_obj = c.create_anonymous_object_type(attr_res.props,
