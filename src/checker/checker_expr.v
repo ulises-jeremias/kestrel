@@ -618,16 +618,22 @@ fn (mut c Checker) check_yield_expression(node mem.NodeId, contextual mem.TypeId
 			c.check_expression(expr)
 		}
 		if ast_tok != mem.nil_node_id {
+			is_async := fn_node != mem.nil_node_id && binder.is_async_function(c.sf, fn_node)
 			if c.flow_depth == 0 && !c.is_part_worker && !c.suppress_errors {
-				c.check_yield_star_iterability(expr, expr_ty, fn_node != mem.nil_node_id
-					&& binder.is_async_function(c.sf, fn_node))
+				y_ty, r_ty := c.check_and_get_yield_star_types(expr, expr_ty, is_active_collect,
+					is_async)
+				if is_active_collect {
+					c.collected_yields << y_ty
+				}
+				return r_ty
 			}
 			if is_active_collect {
-				y_ty, r_ty := c.get_yield_star_types(expr_ty)
+				y_ty, r_ty := c.get_yield_star_types_ex(expr_ty, true, true, is_async, 0)
 				c.collected_yields << y_ty
 				return r_ty
 			}
-			return c.get_yield_star_return_type(expr_ty)
+			_, r_ty := c.get_yield_star_types_ex(expr_ty, false, true, is_async, 0)
+			return r_ty
 		}
 		if is_active_collect {
 			c.collected_yields << c.get_widened_type(expr_ty)
@@ -1831,20 +1837,39 @@ fn (mut c Checker) try_get_iterated_type_in_array(sp mem.TypeId, depth int) (mem
 				break
 			}
 		}
+		unsafe {
+			csigs.free()
+		}
 		if zero_sig != mem.nil_signature_id {
 			iter_obj := c.get_sig_ret_type(zero_sig)
 			if iter_obj == mem.nil_type_id || (c.store.flags(iter_obj) & tf_any) != 0 {
 				return c.store.any_type, true
 			}
-			if next_prop := c.get_property_of_type(iter_obj, c.intern_atom('next')) {
+			next_atom := if c.next_atom != mem.empty_atom_id {
+				c.next_atom
+			} else {
+				c.intern_atom('next')
+			}
+			if next_prop := c.get_property_of_type(iter_obj, next_atom) {
 				nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
 				if nsigs.len > 0 {
 					next_ret := c.get_sig_ret_type(nsigs[0])
+					unsafe {
+						nsigs.free()
+					}
 					if next_ret == mem.nil_type_id || (c.store.flags(next_ret) & tf_any) != 0 {
 						return c.store.any_type, true
 					}
-					done_atom := c.intern_atom('done')
-					val_atom := c.intern_atom('value')
+					done_atom := if c.done_atom != mem.empty_atom_id {
+						c.done_atom
+					} else {
+						c.intern_atom('done')
+					}
+					val_atom := if c.value_atom != mem.empty_atom_id {
+						c.value_atom
+					} else {
+						c.intern_atom('value')
+					}
 					if (c.store.flags(next_ret) & tf_union) != 0 {
 						umems := c.get_union_members(next_ret)
 						mut vtypes := []mem.TypeId{cap: umems.len}
@@ -1873,6 +1898,9 @@ fn (mut c Checker) try_get_iterated_type_in_array(sp mem.TypeId, depth int) (mem
 						return vp.prop_type, true
 					}
 					return c.store.any_type, true
+				}
+				unsafe {
+					nsigs.free()
 				}
 			}
 			return c.store.any_type, false
@@ -11751,7 +11779,7 @@ fn (mut c Checker) infer_return_type_from_body(fn_node mem.NodeId, body mem.Node
 	if is_gen {
 		mut yield_types := []mem.TypeId{}
 		mut ret_types := []mem.TypeId{}
-		c.collect_yield_types(body, mut yield_types)
+		c.collect_yield_types(body, is_async, mut yield_types)
 		c.collect_return_types(body, mut ret_types)
 		y_ty := if yield_types.len > 0 {
 			c.get_best_common_type(yield_types)
@@ -12095,11 +12123,183 @@ fn (mut c Checker) unwrap_generator_return_type(ty mem.TypeId, is_async bool) me
 	return ty
 }
 
-pub fn (mut c Checker) get_yield_star_types(expr_ty mem.TypeId) (mem.TypeId, mem.TypeId) {
-	return c.get_yield_star_types_ex(expr_ty, true, true, 0)
+// Bits 24..30 of c.index_type_l1 keys are unused by IndexFlags (bits 0..1) and keyof memo (bit 31).
+const yield_star_memo_tag = u64(0x5a00_0000)
+const yield_star_memo_ret = u64(1) << 0
+const yield_star_memo_async = u64(1) << 1
+const yield_star_memo_ok = u64(1) << 2
+
+@[inline]
+fn yield_star_memo_key(expr_ty mem.TypeId, is_async bool, sub u64) u64 {
+	return (u64(expr_ty) << 32) | yield_star_memo_tag | sub
+		| (if is_async { yield_star_memo_async } else { u64(0) })
 }
 
-fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want_r bool, depth int) (mem.TypeId, mem.TypeId) {
+@[inline]
+fn (c &Checker) can_memo_yield_star(expr_ty mem.TypeId) bool {
+	return !c.suppress_errors && !c.in_strict_overload_pass && c.flow_depth == 0
+		&& c.instantiation_depth == 0 && c.resolving_members.count() == 0
+		&& c.resolving_tr_props_len == 0 && c.in_progress_props.len == 0
+		&& c.resolving_declared_symbols.count() == 0
+		&& c.resolving_type_nodes.count() == 0 && c.resolving_symbols.count() == 0
+		&& c.resolving_lazy_props.count() == 0 && c.active_instantiations.count() == 0
+		&& c.active_sig_insts.count() == 0
+		&& (c.store.flags(expr_ty) & tf_union) == 0
+}
+
+@[inline]
+fn (c &Checker) is_builtin_sync_iterable_name(na mem.AtomId) bool {
+	if na == c.gen_atom {
+		return true
+	}
+	sname := c.atom_text(na)
+	return sname in ['Set', 'SetIterator', 'MapIterator', 'ArrayIterator', 'Iterable',
+		'IterableIterator', 'Map']
+}
+
+fn (mut c Checker) match_yield_star_builtin_ref(expr_ty mem.TypeId, d &TypeData, need_y_in bool, need_r_in bool) (bool, mem.TypeId, mem.TypeId, bool, bool) {
+	if d.kind == .type_reference && d.type0 != mem.nil_type_id && d.scalar1 >= 1 {
+		t_sym := c.store.get(d.type0).symbol
+		if t_sym != nil_global_symbol_id {
+			na := c.env.get_symbol_compact(t_sym).name_atom
+			if na == c.gen_atom || na == c.async_gen_atom || na == c.iter_if_atom
+				|| na == c.async_iter_if_atom || na == c.iter_obj_atom {
+				mut y_ty := expr_ty
+				mut r_ty := c.store.any_type
+				mut need_y := need_y_in
+				mut need_r := need_r_in
+				if need_y {
+					y_ty = c.store.type_list_at(d.scalar0)
+					need_y = false
+				}
+				if need_r && d.scalar1 >= 2 {
+					r_ty = c.store.type_list_at(d.scalar0 + 1)
+					need_r = false
+				}
+				return true, y_ty, r_ty, need_y, need_r
+			}
+		}
+	}
+	return false, expr_ty, c.store.any_type, need_y_in, need_r_in
+}
+
+fn (mut c Checker) extract_yield_star_from_next_sig(ns0 mem.SignatureId, y_in mem.TypeId, r_in mem.TypeId, need_y bool, need_r_in bool) (mem.TypeId, mem.TypeId, bool, bool) {
+	mut y_ty := y_in
+	mut r_ty := r_in
+	mut need_r := need_r_in
+	mut rem_y := need_y
+	res_ty := c.unwrap_awaited_type(c.get_sig_ret_type(ns0))
+	if (c.store.flags(res_ty) & tf_union) != 0 {
+		rd := c.store.get(res_ty)
+		mut s_y := [8]mem.TypeId{}
+		mut s_y_n := 0
+		mut h_y := if rem_y && rd.scalar1 > 8 {
+			[]mem.TypeId{cap: int(rd.scalar1)}
+		} else {
+			empty_view[mem.TypeId]()
+		}
+		for ui in 0 .. rd.scalar1 {
+			m := c.store.type_list_at(rd.scalar0 + ui)
+			mut is_done_true := false
+			if dp := c.get_property_of_type(m, c.done_atom) {
+				is_done_true = dp.prop_type == c.store.true_type
+					|| dp.prop_type == c.store.regular_true_type
+			}
+			if is_done_true {
+				if need_r {
+					if vp := c.get_property_of_type(m, c.value_atom) {
+						r_ty = vp.prop_type
+						need_r = false
+						if !rem_y {
+							break
+						}
+					}
+				}
+			} else if rem_y {
+				if vp := c.get_property_of_type(m, c.value_atom) {
+					if rd.scalar1 <= 8 {
+						s_y[s_y_n] = vp.prop_type
+						s_y_n++
+					} else {
+						h_y << vp.prop_type
+					}
+				}
+			}
+		}
+		if rem_y {
+			if rd.scalar1 <= 8 {
+				if s_y_n > 0 {
+					y_ty = c.get_union_type(ptr_view(unsafe { &s_y[0] }, s_y_n))
+					rem_y = false
+				}
+			} else {
+				if h_y.len > 0 {
+					y_ty = c.get_union_type(h_y)
+					rem_y = false
+				}
+				unsafe {
+					h_y.free()
+				}
+			}
+		}
+	}
+	return y_ty, r_ty, rem_y, need_r
+}
+
+pub fn (mut c Checker) get_yield_star_types(expr_ty mem.TypeId) (mem.TypeId, mem.TypeId) {
+	return c.get_yield_star_types_ex(expr_ty, true, true, true, 0)
+}
+
+fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want_r bool, is_async bool, depth int) (mem.TypeId, mem.TypeId) {
+	if expr_ty == mem.nil_type_id || (c.store.flags(expr_ty) & tf_any) != 0 {
+		return c.store.any_type, c.store.any_type
+	}
+	if depth > 16 {
+		return expr_ty, c.store.any_type
+	}
+	mut y_ty := expr_ty
+	mut r_ty := c.store.any_type
+	mut need_y := want_y
+	mut need_r := want_r
+	use_memo := depth == 0 && c.can_memo_yield_star(expr_ty)
+	if use_memo {
+		if need_y {
+			if cy := c.index_type_l1.get(yield_star_memo_key(expr_ty, is_async, 0)) {
+				y_ty = cy
+				need_y = false
+			}
+		}
+		if need_r {
+			if cr := c.index_type_l1.get(yield_star_memo_key(expr_ty, is_async, yield_star_memo_ret)) {
+				r_ty = cr
+				need_r = false
+			}
+		}
+		if !need_y && !need_r {
+			return y_ty, r_ty
+		}
+	}
+	orig_need_y := need_y
+	orig_need_r := need_r
+	ry, rr := c.get_yield_star_types_inner(expr_ty, need_y, need_r, is_async, is_async, true,
+		false, mem.nil_signature_id, depth)
+	if orig_need_y {
+		y_ty = ry
+		if use_memo {
+			c.index_type_l1.set(yield_star_memo_key(expr_ty, is_async, 0), y_ty)
+		}
+	}
+	if orig_need_r {
+		r_ty = rr
+		if use_memo {
+			c.index_type_l1.set(yield_star_memo_key(expr_ty, is_async, yield_star_memo_ret),
+				r_ty)
+		}
+	}
+	return y_ty, r_ty
+}
+
+fn (mut c Checker) get_yield_star_types_inner(expr_ty mem.TypeId, want_y bool, want_r bool, is_async bool, try_async bool, try_iter bool, pre_next_checked bool, pre_next_sig mem.SignatureId, depth int) (mem.TypeId, mem.TypeId) {
 	if expr_ty == mem.nil_type_id || (c.store.flags(expr_ty) & tf_any) != 0 {
 		return c.store.any_type, c.store.any_type
 	}
@@ -12111,33 +12311,35 @@ fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want
 	mut need_y := want_y
 	mut need_r := want_r
 	d := c.store.get(expr_ty)
-	if d.kind == .type_reference && d.type0 != mem.nil_type_id && d.scalar1 >= 1 {
-		t_sym := c.store.get(d.type0).symbol
-		if t_sym != nil_global_symbol_id {
-			na := c.env.get_symbol_compact(t_sym).name_atom
-			if na == c.gen_atom || na == c.async_gen_atom || na == c.iter_if_atom
-				|| na == c.async_iter_if_atom || na == c.iter_obj_atom {
-				if need_y {
-					y_ty = c.store.type_list_at(d.scalar0)
-					need_y = false
-				}
-				if need_r && d.scalar1 >= 2 {
-					r_ty = c.store.type_list_at(d.scalar0 + 1)
-					need_r = false
-				}
-				if !need_y && !need_r {
-					return y_ty, r_ty
-				}
-			}
+	matched, my, mr, m_ny, m_nr := c.match_yield_star_builtin_ref(expr_ty, d, need_y, need_r)
+	if matched {
+		if need_y {
+			y_ty = my
+		}
+		if need_r {
+			r_ty = mr
+		}
+		need_y = m_ny
+		need_r = m_nr
+		if !need_y && !need_r {
+			return y_ty, r_ty
 		}
 	}
-	for iter_atom in [c.async_iter_atom, c.iter_atom]! {
+	mut atoms := [2]mem.AtomId{}
+	mut atoms_len := 0
+	if try_async && c.async_iter_atom != mem.empty_atom_id {
+		atoms[atoms_len] = c.async_iter_atom
+		atoms_len++
+	}
+	if try_iter && c.iter_atom != mem.empty_atom_id {
+		atoms[atoms_len] = c.iter_atom
+		atoms_len++
+	}
+	for ai in 0 .. atoms_len {
 		if !need_y && !need_r {
 			break
 		}
-		if iter_atom == mem.empty_atom_id {
-			continue
-		}
+		iter_atom := atoms[ai]
 		if prop := c.get_property_of_type(expr_ty, iter_atom) {
 			csigs := c.get_call_signatures_of_type(prop.prop_type)
 			mut zero_sig := mem.nil_signature_id
@@ -12157,13 +12359,15 @@ fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want
 				&& zero_sig == first_sig {
 				gen_ty := c.get_sig_ret_type(zero_sig)
 				if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
-					return c.get_yield_star_types_ex(gen_ty, true, true, depth + 1)
+					return c.get_yield_star_types_inner(gen_ty, true, true, is_async, is_async,
+						true, false, mem.nil_signature_id, depth + 1)
 				}
 			} else {
 				if zero_sig != mem.nil_signature_id {
 					gen_ty := c.get_sig_ret_type(zero_sig)
 					if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
-						ry, _ := c.get_yield_star_types_ex(gen_ty, true, false, depth + 1)
+						ry, _ := c.get_yield_star_types_inner(gen_ty, true, false, is_async,
+							is_async, true, false, mem.nil_signature_id, depth + 1)
 						y_ty = ry
 						need_y = false
 						if !need_r {
@@ -12174,7 +12378,8 @@ fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want
 				if first_sig != mem.nil_signature_id {
 					gen_r_ty := c.get_sig_ret_type(first_sig)
 					if gen_r_ty != expr_ty && gen_r_ty != mem.nil_type_id {
-						_, rr := c.get_yield_star_types_ex(gen_r_ty, false, true, depth + 1)
+						_, rr := c.get_yield_star_types_inner(gen_r_ty, false, true, is_async,
+							is_async, true, false, mem.nil_signature_id, depth + 1)
 						r_ty = rr
 						need_r = false
 						if !need_y {
@@ -12185,70 +12390,26 @@ fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want
 			}
 		}
 	}
-	if (need_y || need_r) && c.next_atom != mem.empty_atom_id {
-		if next_prop := c.get_property_of_type(expr_ty, c.next_atom) {
-			nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
-			if nsigs.len > 0 {
-				ns0 := nsigs[0]
-				unsafe {
-					nsigs.free()
-				}
-				res_ty := c.unwrap_awaited_type(c.get_sig_ret_type(ns0))
-				if (c.store.flags(res_ty) & tf_union) != 0 {
-					rd := c.store.get(res_ty)
-					mut s_y := [8]mem.TypeId{}
-					mut s_y_n := 0
-					mut h_y := if need_y && rd.scalar1 > 8 {
-						[]mem.TypeId{cap: int(rd.scalar1)}
-					} else {
-						empty_view[mem.TypeId]()
+	if need_y || need_r {
+		if pre_next_checked {
+			if pre_next_sig != mem.nil_signature_id {
+				y_ty, r_ty, _, _ = c.extract_yield_star_from_next_sig(pre_next_sig, y_ty, r_ty,
+					need_y, need_r)
+			}
+		} else if c.next_atom != mem.empty_atom_id {
+			if next_prop := c.get_property_of_type(expr_ty, c.next_atom) {
+				nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
+				if nsigs.len > 0 {
+					ns0 := nsigs[0]
+					unsafe {
+						nsigs.free()
 					}
-					for ui in 0 .. rd.scalar1 {
-						m := c.store.type_list_at(rd.scalar0 + ui)
-						mut is_done_true := false
-						if dp := c.get_property_of_type(m, c.done_atom) {
-							is_done_true = dp.prop_type == c.store.true_type
-								|| dp.prop_type == c.store.regular_true_type
-						}
-						if is_done_true {
-							if need_r {
-								if vp := c.get_property_of_type(m, c.value_atom) {
-									r_ty = vp.prop_type
-									need_r = false
-									if !need_y {
-										break
-									}
-								}
-							}
-						} else if need_y {
-							if vp := c.get_property_of_type(m, c.value_atom) {
-								if rd.scalar1 <= 8 {
-									s_y[s_y_n] = vp.prop_type
-									s_y_n++
-								} else {
-									h_y << vp.prop_type
-								}
-							}
-						}
+					y_ty, r_ty, _, _ = c.extract_yield_star_from_next_sig(ns0, y_ty, r_ty, need_y,
+						need_r)
+				} else {
+					unsafe {
+						nsigs.free()
 					}
-					if need_y {
-						if rd.scalar1 <= 8 {
-							if s_y_n > 0 {
-								y_ty = c.get_union_type(ptr_view(unsafe { &s_y[0] }, s_y_n))
-							}
-						} else {
-							if h_y.len > 0 {
-								y_ty = c.get_union_type(h_y)
-							}
-							unsafe {
-								h_y.free()
-							}
-						}
-					}
-				}
-			} else {
-				unsafe {
-					nsigs.free()
 				}
 			}
 		}
@@ -12256,12 +12417,273 @@ fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want
 	return y_ty, r_ty
 }
 
+@[noinline]
+fn (mut c Checker) check_and_get_yield_star_types(expr mem.NodeId, expr_ty mem.TypeId, want_y bool, is_async bool) (mem.TypeId, mem.TypeId) {
+	if expr_ty == mem.nil_type_id {
+		return c.store.any_type, c.store.any_type
+	}
+	ef := c.store.flags(expr_ty)
+	if (ef & tf_any) != 0 {
+		return c.store.any_type, c.store.any_type
+	}
+	if expr_ty == c.store.error_type || (ef & tf_never) != 0 {
+		return c.get_yield_star_types_ex(expr_ty, want_y, true, is_async, 0)
+	}
+	use_memo := c.can_memo_yield_star(expr_ty)
+	mut y_ty := expr_ty
+	mut r_ty := c.store.any_type
+	mut need_y := want_y
+	mut need_r := true
+	mut iter_ok := false
+	mut ok_cached := false
+	if use_memo {
+		if cok := c.index_type_l1.get(yield_star_memo_key(expr_ty, is_async, yield_star_memo_ok)) {
+			iter_ok = cok == mem.TypeId(2)
+			ok_cached = true
+		}
+		if need_y {
+			if cy := c.index_type_l1.get(yield_star_memo_key(expr_ty, is_async, 0)) {
+				y_ty = cy
+				need_y = false
+			}
+		}
+		if need_r {
+			if cr := c.index_type_l1.get(yield_star_memo_key(expr_ty, is_async, yield_star_memo_ret)) {
+				r_ty = cr
+				need_r = false
+			}
+		}
+		if ok_cached && !need_y && !need_r {
+			if !iter_ok && expr != mem.nil_node_id && c.can_emit_diag() {
+				code := if is_async { u32(2504) } else { u32(2488) }
+				c.error_at_node(expr, code, c.type_to_string(expr_ty))
+			}
+			return y_ty, r_ty
+		}
+	}
+	orig_need_y := need_y
+	orig_need_r := need_r
+	mut need_try_async := is_async && c.async_iter_atom != mem.empty_atom_id
+	mut need_try_iter := true
+	d := c.store.get(expr_ty)
+	if !ok_cached {
+		if need_try_async {
+			need_try_async = false
+			if aprop := c.get_property_of_type(expr_ty, c.async_iter_atom) {
+				if (c.store.flags(aprop.prop_type) & tf_any) != 0 {
+					iter_ok = true
+				} else {
+					asigs := c.get_call_signatures_of_type(aprop.prop_type)
+					mut a_zero_sig := mem.nil_signature_id
+					for cs in asigs {
+						if c.store.get_sig(cs).min_arg_count == 0 {
+							a_zero_sig = cs
+							break
+						}
+					}
+					a_first_sig := if asigs.len > 0 { asigs[0] } else { mem.nil_signature_id }
+					unsafe {
+						asigs.free()
+					}
+					if a_zero_sig != mem.nil_signature_id {
+						iter_ok = true
+					}
+					y_sig := if need_y { a_zero_sig } else { mem.nil_signature_id }
+					r_sig := if need_r { a_first_sig } else { mem.nil_signature_id }
+					if y_sig != mem.nil_signature_id && r_sig != mem.nil_signature_id
+						&& y_sig == r_sig {
+						gen_ty := c.get_sig_ret_type(y_sig)
+						if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
+							ry, rr := c.get_yield_star_types_inner(gen_ty, true, true, is_async,
+								is_async, true, false, mem.nil_signature_id, 1)
+							y_ty = ry
+							r_ty = rr
+							need_y = false
+							need_r = false
+						}
+					} else {
+						if y_sig != mem.nil_signature_id {
+							gen_ty := c.get_sig_ret_type(y_sig)
+							if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
+								ry, _ := c.get_yield_star_types_inner(gen_ty, true, false,
+									is_async, is_async, true, false, mem.nil_signature_id, 1)
+								y_ty = ry
+								need_y = false
+							}
+						}
+						if r_sig != mem.nil_signature_id {
+							gen_r_ty := c.get_sig_ret_type(r_sig)
+							if gen_r_ty != expr_ty && gen_r_ty != mem.nil_type_id {
+								_, rr := c.get_yield_star_types_inner(gen_r_ty, false, true,
+									is_async, is_async, true, false, mem.nil_signature_id, 1)
+								r_ty = rr
+								need_r = false
+							}
+						}
+					}
+				}
+			} else if (d.kind == .type_reference || d.kind == .interface)
+				&& d.symbol != nil_global_symbol_id {
+				na := c.env.get_symbol_compact(d.symbol).name_atom
+				if na == c.async_gen_atom || na == c.async_iter_if_atom {
+					iter_ok = true
+				}
+			}
+		}
+		if need_y || need_r {
+			matched, my, mr, m_ny, m_nr := c.match_yield_star_builtin_ref(expr_ty, d, need_y,
+				need_r)
+			if matched {
+				if need_y {
+					y_ty = my
+				}
+				if need_r {
+					r_ty = mr
+				}
+				need_y = m_ny
+				need_r = m_nr
+			}
+		}
+		if !iter_ok {
+			if c.is_array_type(expr_ty) || d.kind == .tuple || (ef & tf_string_like) != 0 {
+				iter_ok = true
+			} else if d.kind == .type_reference && d.type0 != mem.nil_type_id {
+				sym_id := c.store.get(d.type0).symbol
+				if sym_id != nil_global_symbol_id {
+					na := c.env.get_symbol_compact(sym_id).name_atom
+					if c.is_builtin_sync_iterable_name(na) {
+						iter_ok = true
+					}
+				}
+			}
+		}
+		if !iter_ok && (ef & (tf_union | tf_type_parameter)) != 0 {
+			_, ok := c.try_get_iterated_type_in_array(expr_ty, 0)
+			iter_ok = ok
+		} else if !iter_ok {
+			need_try_iter = false
+			if c.iter_atom != mem.empty_atom_id {
+				if prop := c.get_property_of_type(expr_ty, c.iter_atom) {
+					csigs := c.get_call_signatures_of_type(prop.prop_type)
+					mut iter_zero_sig := mem.nil_signature_id
+					for cs in csigs {
+						if c.store.get_sig(cs).min_arg_count == 0 {
+							iter_zero_sig = cs
+							break
+						}
+					}
+					first_sig := if need_r && csigs.len > 0 {
+						csigs[0]
+					} else {
+						mem.nil_signature_id
+					}
+					unsafe {
+						csigs.free()
+					}
+					mut iter_obj := mem.nil_type_id
+					mut pre_next_checked := false
+					mut pre_next_sig := mem.nil_signature_id
+					if iter_zero_sig != mem.nil_signature_id {
+						iter_obj = c.get_sig_ret_type(iter_zero_sig)
+						if iter_obj == mem.nil_type_id
+							|| (c.store.flags(iter_obj) & tf_any) != 0 {
+							iter_ok = true
+						} else if c.next_atom != mem.empty_atom_id {
+							pre_next_checked = true
+							if next_prop := c.get_property_of_type(iter_obj, c.next_atom) {
+								nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
+								if nsigs.len > 0 {
+									pre_next_sig = nsigs[0]
+									iter_ok = true
+								}
+								unsafe {
+									nsigs.free()
+								}
+							}
+						}
+					}
+					if need_y || need_r {
+						y_sig := if need_y { iter_zero_sig } else { mem.nil_signature_id }
+						if y_sig != mem.nil_signature_id && first_sig != mem.nil_signature_id
+							&& y_sig == first_sig {
+							if iter_obj != expr_ty && iter_obj != mem.nil_type_id {
+								ry, rr := c.get_yield_star_types_inner(iter_obj, true, true,
+									is_async, is_async, true, pre_next_checked, pre_next_sig, 1)
+								y_ty = ry
+								r_ty = rr
+								need_y = false
+								need_r = false
+							}
+						} else {
+							if y_sig != mem.nil_signature_id && iter_obj != expr_ty
+								&& iter_obj != mem.nil_type_id {
+								ry, _ := c.get_yield_star_types_inner(iter_obj, true, false,
+									is_async, is_async, true, pre_next_checked, pre_next_sig, 1)
+								y_ty = ry
+								need_y = false
+							}
+							if need_r && first_sig != mem.nil_signature_id {
+								if first_sig == iter_zero_sig {
+									if iter_obj != expr_ty && iter_obj != mem.nil_type_id {
+										_, rr := c.get_yield_star_types_inner(iter_obj, false,
+											true, is_async, is_async, true, pre_next_checked,
+											pre_next_sig, 1)
+										r_ty = rr
+										need_r = false
+									}
+								} else {
+									gen_r_ty := c.get_sig_ret_type(first_sig)
+									if gen_r_ty != expr_ty && gen_r_ty != mem.nil_type_id {
+										_, rr := c.get_yield_star_types_inner(gen_r_ty, false,
+											true, is_async, is_async, true, false,
+											mem.nil_signature_id, 1)
+										r_ty = rr
+										need_r = false
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if use_memo {
+			c.index_type_l1.set(yield_star_memo_key(expr_ty, is_async, yield_star_memo_ok),
+				if iter_ok { mem.TypeId(2) } else { mem.TypeId(1) })
+		}
+	}
+	if !iter_ok && expr != mem.nil_node_id && c.can_emit_diag() {
+		code := if is_async { u32(2504) } else { u32(2488) }
+		c.error_at_node(expr, code, c.type_to_string(expr_ty))
+	}
+	if need_y || need_r {
+		ry, rr := c.get_yield_star_types_inner(expr_ty, need_y, need_r, is_async, need_try_async,
+			need_try_iter, false, mem.nil_signature_id, 0)
+		if need_y {
+			y_ty = ry
+		}
+		if need_r {
+			r_ty = rr
+		}
+	}
+	if use_memo {
+		if orig_need_y {
+			c.index_type_l1.set(yield_star_memo_key(expr_ty, is_async, 0), y_ty)
+		}
+		if orig_need_r {
+			c.index_type_l1.set(yield_star_memo_key(expr_ty, is_async, yield_star_memo_ret),
+				r_ty)
+		}
+	}
+	return y_ty, r_ty
+}
+
 pub fn (mut c Checker) get_yield_star_yielded_type(expr_ty mem.TypeId) mem.TypeId {
-	y_ty, _ := c.get_yield_star_types_ex(expr_ty, true, false, 0)
+	y_ty, _ := c.get_yield_star_types_ex(expr_ty, true, false, true, 0)
 	return y_ty
 }
 
-fn (mut c Checker) collect_yield_types(node mem.NodeId, mut out []mem.TypeId) {
+fn (mut c Checker) collect_yield_types(node mem.NodeId, is_async bool, mut out []mem.TypeId) {
 	if node == mem.nil_node_id {
 		return
 	}
@@ -12272,7 +12694,8 @@ fn (mut c Checker) collect_yield_types(node mem.NodeId, mut out []mem.TypeId) {
 		if expr != mem.nil_node_id {
 			expr_ty := c.check_expression(expr)
 			if ast_tok != mem.nil_node_id {
-				out << c.get_yield_star_yielded_type(expr_ty)
+				y_ty, _ := c.get_yield_star_types_ex(expr_ty, true, false, is_async, 0)
+				out << y_ty
 			} else {
 				out << c.get_widened_type(expr_ty)
 			}
@@ -12287,76 +12710,87 @@ fn (mut c Checker) collect_yield_types(node mem.NodeId, mut out []mem.TypeId) {
 	match k {
 		.block {
 			for st in c.sf.tree.list_slice(c.sf.tree.statements_of(node)) {
-				c.collect_yield_types(st, mut out)
+				c.collect_yield_types(st, is_async, mut out)
 			}
 		}
 		.expression_statement, .return_statement, .parenthesized_expression, .await_expression,
 		.as_expression, .satisfies_expression, .non_null_expression {
-			c.collect_yield_types(c.sf.tree.expression_of(node), mut out)
+			c.collect_yield_types(c.sf.tree.expression_of(node), is_async, mut out)
 		}
 		.variable_statement {
 			dl := c.sf.tree.get_node_field_row(node, &ast.slot_declaration_list)
-			c.collect_yield_types(dl, mut out)
+			c.collect_yield_types(dl, is_async, mut out)
 		}
 		.variable_declaration_list {
 			for d in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_declarations)) {
-				c.collect_yield_types(c.sf.tree.initializer_of(d), mut out)
+				c.collect_yield_types(c.sf.tree.initializer_of(d), is_async, mut out)
 			}
 		}
 		.if_statement {
-			c.collect_yield_types(c.sf.tree.expression_of(node), mut out)
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_then_statement), mut out)
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_else_statement), mut out)
+			c.collect_yield_types(c.sf.tree.expression_of(node), is_async, mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_then_statement),
+				is_async, mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_else_statement),
+				is_async, mut out)
 		}
 		.try_statement {
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_try_block), mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_try_block),
+				is_async, mut out)
 			cc := c.sf.tree.get_node_field_row(node, &ast.slot_catch_clause)
 			if cc != mem.nil_node_id {
-				c.collect_yield_types(c.sf.tree.get_node_field_row(cc, &ast.slot_block), mut out)
+				c.collect_yield_types(c.sf.tree.get_node_field_row(cc, &ast.slot_block), is_async,
+					mut out)
 			}
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_finally_block), mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_finally_block),
+				is_async, mut out)
 		}
 		.for_statement, .for_in_statement, .for_of_statement, .while_statement, .do_statement,
 		.labeled_statement {
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_statement), mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_statement),
+				is_async, mut out)
 		}
 		.switch_statement {
 			cb := c.sf.tree.get_node_field_row(node, &ast.slot_case_block)
 			if cb != mem.nil_node_id {
 				for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cb, &ast.slot_clauses)) {
 					for st in c.sf.tree.list_slice(c.sf.tree.statements_of(cl)) {
-						c.collect_yield_types(st, mut out)
+						c.collect_yield_types(st, is_async, mut out)
 					}
 				}
 			}
 		}
 		.binary_expression {
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_left), mut out)
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_right), mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_left), is_async,
+				mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_right), is_async,
+				mut out)
 		}
 		.call_expression {
-			c.collect_yield_types(c.sf.tree.expression_of(node), mut out)
+			c.collect_yield_types(c.sf.tree.expression_of(node), is_async, mut out)
 			for arg in c.sf.tree.list_slice(c.sf.tree.arguments_of(node)) {
-				c.collect_yield_types(arg, mut out)
+				c.collect_yield_types(arg, is_async, mut out)
 			}
 		}
 		.conditional_expression {
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_condition), mut out)
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_when_true), mut out)
-			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_when_false), mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_condition),
+				is_async, mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_when_true),
+				is_async, mut out)
+			c.collect_yield_types(c.sf.tree.get_node_field_row(node, &ast.slot_when_false),
+				is_async, mut out)
 		}
 		.array_literal_expression {
 			for el in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(node, &ast.slot_elements)) {
-				c.collect_yield_types(el, mut out)
+				c.collect_yield_types(el, is_async, mut out)
 			}
 		}
 		.object_literal_expression {
 			for prop in c.sf.tree.list_slice(c.sf.tree.properties_of(node)) {
 				pk := c.sf.kind(prop)
 				if pk == .property_assignment {
-					c.collect_yield_types(c.sf.tree.initializer_of(prop), mut out)
+					c.collect_yield_types(c.sf.tree.initializer_of(prop), is_async, mut out)
 				} else if pk == .spread_assignment {
-					c.collect_yield_types(c.sf.tree.expression_of(prop), mut out)
+					c.collect_yield_types(c.sf.tree.expression_of(prop), is_async, mut out)
 				}
 			}
 		}
@@ -12365,7 +12799,7 @@ fn (mut c Checker) collect_yield_types(node mem.NodeId, mut out []mem.TypeId) {
 }
 
 pub fn (mut c Checker) get_yield_star_return_type(expr_ty mem.TypeId) mem.TypeId {
-	_, r_ty := c.get_yield_star_types_ex(expr_ty, false, true, 0)
+	_, r_ty := c.get_yield_star_types_ex(expr_ty, false, true, true, 0)
 	return r_ty
 }
 
@@ -12921,8 +13355,14 @@ fn (mut c Checker) get_property_of_array_type_ex(ty mem.TypeId, d_head &TypeData
 			p_wt := c.store.prop_write_type(p)
 			wt := if p_wt == p.prop_type { pt } else { c.instantiate_type(p_wt, mapper) }
 			inst_p := c.store.with_prop_types(p, pt, wt)
+			if !c.store.has_this_type(target) {
+				return inst_p
+			}
 			eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 			return c.instantiate_this_in_prop_to(ty, eff_this, inst_p)
+		}
+		if !c.store.has_this_type(target) {
+			return p
 		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 		return c.instantiate_this_in_prop_to(ty, eff_this, p)
@@ -13008,6 +13448,14 @@ fn (mut c Checker) get_property_unmaterialized_lazy_slow(ty mem.TypeId, d_head &
 				}
 			} else {
 				p := c.lazy_prop_from_cache_entry(atom, cached)
+				if (f & tf_intersection) == 0
+					&& !c.store.has_this_type(if d_head.kind == .type_reference {
+						d_head.type0
+					} else {
+						ty
+					}) {
+					return true, p
+				}
 				eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 				return true, c.instantiate_this_in_prop_to(ty, eff_this, p)
 			}
@@ -13017,6 +13465,14 @@ fn (mut c Checker) get_property_unmaterialized_lazy_slow(ty mem.TypeId, d_head &
 	lres := c.try_get_property_of_type_lazy_depth(ty, atom, depth + 1, mut fb)
 	fb.free()
 	if lres.status == .found {
+		if (f & tf_intersection) == 0
+			&& !c.store.has_this_type(if d_head.kind == .type_reference {
+				d_head.type0
+			} else {
+				ty
+			}) {
+			return true, lres.prop
+		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
 		return true, c.instantiate_this_in_prop_to(ty, eff_this, lres.prop)
 	}
@@ -13155,11 +13611,11 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 					return prop
 				}
 				if (f & tf_intersection) == 0
-					&& ((c.store.shared && !c.store.has_this_type(if is_plain_tr {
+					&& !c.store.has_this_type(if is_plain_tr {
 						d_head.type0
 					} else {
 						ty
-					})) || (!c.store.shared && c.this_types.count() == 0)) {
+					}) {
 					return prop
 				}
 				eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
@@ -13311,11 +13767,11 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 			return prop
 		}
 		if (f & tf_intersection) == 0
-			&& ((c.store.shared && !c.store.has_this_type(if d_head.kind == .type_reference {
+			&& !c.store.has_this_type(if d_head.kind == .type_reference {
 				d_head.type0
 			} else {
 				ty
-			})) || (!c.store.shared && c.this_types.count() == 0)) {
+			}) {
 			return prop
 		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
@@ -14813,19 +15269,35 @@ fn (mut c Checker) instantiate_this_in_prop(recv_ty mem.TypeId, prop PropertyInf
 
 @[noinline]
 fn (mut c Checker) instantiate_this_in_prop_to(src_ty mem.TypeId, target_ty mem.TypeId, prop PropertyInfo) PropertyInfo {
-	if (c.store.get_tp_var_bits(prop.prop_type) & 3) == 1
-		&& c.store.prop_write_type(prop) == prop.prop_type {
-		return prop
+	sd := c.store.get(src_ty)
+	is_isect := (sd.flags & tf_intersection) != 0
+	if !is_isect {
+		src_decl := if sd.kind == .type_reference { sd.type0 } else { src_ty }
+		if src_decl == mem.nil_type_id
+			|| (c.store.get(src_decl).object_flags & of_class_or_interface) == 0
+			|| !c.store.has_this_type(src_decl) {
+			return prop
+		}
 	}
-	if (c.store.flags(src_ty) & tf_intersection) != 0 {
-		id := c.store.get(src_ty)
+	if prop.prop_type != mem.nil_type_id {
+		pd := c.store.get(prop.prop_type)
+		ib := pd.extra_u8 >> 4
+		tv := if ib != 0 { ib } else { c.store.get_tp_var_bits_side(prop.prop_type) }
+		if (tv & 3) == 1 && c.store.prop_write_type(prop) == prop.prop_type {
+			return prop
+		}
+	}
+	if is_isect {
 		mut cur := prop
-		for mi in 0 .. id.scalar1 {
-			m := c.store.type_list_at(id.scalar0 + mi)
+		for mi in 0 .. sd.scalar1 {
+			m := c.store.type_list_at(sd.scalar0 + mi)
 			m_decl := if c.store.kind(m) == .type_reference {
 				c.store.get(m).type0
 			} else {
 				m
+			}
+			if !c.store.has_this_type(m_decl) {
+				continue
 			}
 			if this_tp := c.get_this_type_if_present(m_decl) {
 				if target_ty != this_tp {
@@ -14839,16 +15311,7 @@ fn (mut c Checker) instantiate_this_in_prop_to(src_ty mem.TypeId, target_ty mem.
 		}
 		return cur
 	}
-	src_decl := if c.store.kind(src_ty) == .type_reference {
-		c.store.get(src_ty).type0
-	} else {
-		src_ty
-	}
-	if src_decl == mem.nil_type_id
-		|| (c.store.get(src_decl).object_flags & of_class_or_interface) == 0
-		|| (c.store.shared && !c.store.has_this_type(src_decl)) {
-		return prop
-	}
+	src_decl := if sd.kind == .type_reference { sd.type0 } else { src_ty }
 	if this_tp := c.get_this_type_if_present(src_decl) {
 		if target_ty != this_tp {
 			mapper := c.store.create_simple_type_mapper(this_tp, target_ty)
@@ -15724,43 +16187,7 @@ fn (mut c Checker) check_yield_star_iterability(expr mem.NodeId, expr_ty mem.Typ
 		|| c.is_part_worker || c.suppress_errors {
 		return
 	}
-	ef := c.store.flags(expr_ty)
-	if expr_ty == c.store.error_type || (ef & (tf_any | tf_never)) != 0 {
-		return
-	}
-	if is_async && c.async_iter_atom != mem.empty_atom_id {
-		if aprop := c.get_property_of_type(expr_ty, c.async_iter_atom) {
-			if (c.store.flags(aprop.prop_type) & tf_any) != 0 {
-				return
-			}
-			asigs := c.get_call_signatures_of_type(aprop.prop_type)
-			mut has_zero := false
-			for s in asigs {
-				if c.store.get_sig(s).min_arg_count == 0 {
-					has_zero = true
-					break
-				}
-			}
-			unsafe {
-				asigs.free()
-			}
-			if has_zero {
-				return
-			}
-		}
-		d := c.store.get(expr_ty)
-		if (d.kind == .type_reference || d.kind == .interface) && d.symbol != nil_global_symbol_id {
-			na := c.env.get_symbol_compact(d.symbol).name_atom
-			if na == c.async_gen_atom || na == c.async_iter_if_atom {
-				return
-			}
-		}
-	}
-	_, ok := c.try_get_iterated_type_in_array(expr_ty, 0)
-	if !ok && c.can_emit_diag() {
-		code := if is_async { u32(2504) } else { u32(2488) }
-		c.error_at_node(expr, code, c.type_to_string(expr_ty))
-	}
+	_, _ = c.check_and_get_yield_star_types(expr, expr_ty, false, is_async)
 }
 
 fn (mut c Checker) get_base_type_of_literal_type_for_diag(ty mem.TypeId) mem.TypeId {
