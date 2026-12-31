@@ -104,7 +104,9 @@ def stage_binary(path: Path, name: str, staging_root: Path | None = None) -> Pat
     if loc_src.exists() and not loc_dst.exists():
         shutil.copytree(loc_src, loc_dst)
     bin_dst = root / path.name
-    if not bin_dst.exists() or bin_dst.stat().st_size != path.stat().st_size:
+    src_stat = path.stat()
+    dst_stat = bin_dst.stat() if bin_dst.exists() else None
+    if dst_stat is None or dst_stat.st_size != src_stat.st_size or dst_stat.st_mtime_ns != src_stat.st_mtime_ns:
         shutil.copy2(path, bin_dst)
         bin_dst.chmod(0o755)
     return bin_dst
