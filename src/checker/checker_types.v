@@ -687,7 +687,12 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 		}
 	}
 	if !skip_local {
-		local_sym := c.cur_nr.resolve_atom(location, atom, meaning)
+		mut local_sym := c.cur_nr.resolve_atom(location, atom, meaning)
+		if local_sym == mem.nil_symbol_id
+			&& _unlikely_(c.sf.is_js() && location != mem.nil_node_id
+				&& c.is_inside_jsdoc_node(location)) {
+			local_sym = c.cur_nr.resolve_atom(c.sf.root, atom, meaning)
+		}
 		if local_sym != mem.nil_symbol_id {
 			gid := c.current_global_id(local_sym)
 			if gid != nil_global_symbol_id {
@@ -1874,7 +1879,15 @@ fn (mut c Checker) compute_type_of_value_decl(decl mem.NodeId) mem.TypeId {
 	dk := c.sf.kind(decl)
 	if dk == .variable_declaration || dk == .parameter || dk == .property_declaration
 		|| dk == .property_signature {
-		t_node := c.sf.tree.type_of(decl)
+		mut t_node := c.sf.tree.type_of(decl)
+		mut jsdoc_is_opt := false
+		if t_node == mem.nil_node_id && _unlikely_(c.sf.is_js()) {
+			if dk == .variable_declaration {
+				t_node = c.get_jsdoc_type_node_for_var(decl)
+			} else if dk == .parameter {
+				t_node, jsdoc_is_opt = c.get_jsdoc_param_type_info(c.sf.tree.parent(decl), decl)
+			}
+		}
 		if t_node != mem.nil_node_id {
 			computed = c.get_type_from_type_node(t_node)
 		} else {
@@ -1919,7 +1932,7 @@ fn (mut c Checker) compute_type_of_value_decl(decl mem.NodeId) mem.TypeId {
 		}
 		if dk == .parameter && c.strict_null_checks() {
 			pv := c.sf.tree.as_parameter_decl(decl)
-			if pv.question_token != mem.nil_node_id {
+			if pv.question_token != mem.nil_node_id || jsdoc_is_opt {
 				computed = c.get_optional_type(computed, true)
 			}
 		}
@@ -2181,7 +2194,8 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 			for di in 0 .. ta_cnt {
 				dm := c.env.symbol_decl_at(sym_id, di) or { continue }
 				dsf := c.env.source_file(dm.file_id)
-				if !isnil(dsf) && dsf.kind(dm.node) == .type_alias_declaration {
+				if !isnil(dsf)
+					&& dsf.kind(dm.node) in [.type_alias_declaration, .js_type_alias_declaration] {
 					tp_nodes := dsf.tree.list_slice(dsf.tree.type_parameters_of(dm.node))
 					for tpn in tp_nodes {
 						prev_sf_t, prev_bf_t, prev_idx_t := c.enter_file(dm.file_id)
@@ -2406,6 +2420,443 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 	return final_tid
 }
 
+@[inline]
+fn (c &Checker) is_inside_jsdoc_node(node mem.NodeId) bool {
+	if (c.sf.tree.flags(node) & ast.nf_jsdoc) != 0 {
+		return true
+	}
+	mut cur := c.sf.tree.parent(node)
+	for cur != mem.nil_node_id {
+		ck := c.sf.kind(cur)
+		if ck == .jsdoc {
+			return true
+		}
+		if ck == .source_file {
+			return false
+		}
+		cur = c.sf.tree.parent(cur)
+	}
+	return false
+}
+
+@[inline]
+fn is_type_alias_like_kind(k ast.SyntaxKind) bool {
+	return k == .type_alias_declaration || k == .js_type_alias_declaration
+		|| k == .jsdoc_typedef_tag
+}
+
+@[inline]
+fn (c &Checker) type_alias_type_node(node mem.NodeId) mem.NodeId {
+	if c.sf.kind(node) == .jsdoc_typedef_tag {
+		te := c.sf.tree.get_node_field_row(node, &ast.slot_type_expression)
+		return if te != mem.nil_node_id { c.sf.tree.type_of(te) } else { mem.nil_node_id }
+	}
+	return c.sf.tree.type_of(node)
+}
+
+fn (mut c Checker) ensure_js_jsdoc_spans() {
+	if c.js_jsdoc_spans_file == int(c.sf.file_id) {
+		return
+	}
+	c.js_jsdoc_spans_file = int(c.sf.file_id)
+	c.js_jsdoc_spans.clear()
+	total_words := u32(c.sf.tree.pool.words.len)
+	mut nid := u32(mem.node_header_words)
+	for nid < total_words {
+		id := mem.NodeId(nid)
+		if c.sf.kind(id) == .jsdoc {
+			key := (u64(u32(c.sf.pos(id))) << 32) | u64(u32(c.sf.end(id)))
+			c.js_jsdoc_spans.set(key, id)
+		}
+		cls := int(c.sf.tree.class(id))
+		if cls >= ast.class_slots.len {
+			break
+		}
+		nid += u32(mem.node_header_words + int(ast.class_slots[cls]))
+	}
+}
+
+fn (c &Checker) host_has_jsdoc(node mem.NodeId) bool {
+	if node == mem.nil_node_id {
+		return false
+	}
+	if c.sf.jsdoc_cache.len > 0 && u32(node) in c.sf.jsdoc_cache {
+		return true
+	}
+	return c.sf.text.len > 0 && (c.sf.tree.flags(node) & ast.nf_has_jsdoc) != 0
+}
+
+// fill_jsdoc_nodes_for_host reads attached `.jsdoc` nodes from `sf.jsdoc_cache` when available,
+// or falls back to span-matching `.jsdoc` AST nodes in `sf.text` leading trivia when
+// `program.v` has already released `sf.jsdoc_cache` before checking.
+fn (mut c Checker) fill_jsdoc_nodes_for_host(host mem.NodeId, mut buf [8]mem.NodeId) int {
+	if host == mem.nil_node_id || !c.sf.is_js() {
+		return 0
+	}
+	if c.sf.jsdoc_cache.len > 0 {
+		if jds := c.sf.jsdoc_cache[u32(host)] {
+			mut n := 0
+			for jd in jds {
+				if n < buf.len {
+					buf[n] = jd
+					n++
+				}
+			}
+			return n
+		}
+		return 0
+	}
+	if (c.sf.tree.flags(host) & ast.nf_has_jsdoc) == 0 || c.sf.text.len == 0 {
+		return 0
+	}
+	c.ensure_js_jsdoc_spans()
+	if c.js_jsdoc_spans.count() == 0 {
+		return 0
+	}
+	text := c.sf.text
+	mut s := int(c.sf.pos(host))
+	mut nend := int(c.sf.end(host))
+	if s < 0 {
+		s = 0
+	}
+	if nend > text.len {
+		nend = text.len
+	}
+	mut n := 0
+	for s < nend {
+		ch := text[s]
+		if ch == ` ` || ch == `\t` || ch == `\n` || ch == `\r` {
+			s++
+			continue
+		}
+		if ch == `/` && s + 1 < nend && text[s + 1] == `/` {
+			s += 2
+			for s < nend && text[s] != `\n` {
+				s++
+			}
+			continue
+		}
+		if ch == `/` && s + 1 < nend && text[s + 1] == `*` {
+			is_jsdoc := s + 2 < nend && text[s + 2] == `*`
+				&& (s + 3 >= nend || text[s + 3] != `/`)
+			close_rel := text[s + 2..nend].index('*/') or { break }
+			cend := s + 2 + close_rel + 2
+			if is_jsdoc {
+				key := (u64(u32(s)) << 32) | u64(u32(cend))
+				if jd := c.js_jsdoc_spans.get(key) {
+					if n < buf.len {
+						buf[n] = jd
+						n++
+					}
+				}
+			}
+			s = cend
+			continue
+		}
+		break
+	}
+	return n
+}
+
+fn (mut c Checker) find_jsdoc_node_for_typedef(decl mem.NodeId) mem.NodeId {
+	dk := c.sf.kind(decl)
+	if dk == .jsdoc_typedef_tag {
+		p := c.sf.tree.parent(decl)
+		return if p != mem.nil_node_id && c.sf.kind(p) == .jsdoc { p } else { mem.nil_node_id }
+	}
+	if dk == .js_type_alias_declaration {
+		mut buf := [8]mem.NodeId{}
+		n := c.fill_jsdoc_nodes_for_host(decl, mut buf)
+		dpos := c.sf.pos(decl)
+		dend := c.sf.end(decl)
+		for i in 0 .. n {
+			jd := buf[i]
+			tags := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(jd, &ast.slot_tags))
+			for tag in tags {
+				if c.sf.kind(tag) == .jsdoc_typedef_tag && c.sf.pos(tag) == dpos
+					&& c.sf.end(tag) == dend {
+					return jd
+				}
+			}
+		}
+	}
+	return mem.nil_node_id
+}
+
+fn (c &Checker) is_jsdoc_object_type_node(node mem.NodeId) bool {
+	if node == mem.nil_node_id {
+		return false
+	}
+	nk := c.sf.kind(node)
+	if nk == .object_keyword {
+		return true
+	}
+	if nk == .type_reference {
+		tr := c.sf.tree.as_type_reference(node)
+		if (tr.type_arguments == mem.empty_node_list_id
+			|| c.sf.tree.list_len(tr.type_arguments) == 0)
+			&& tr.type_name != mem.nil_node_id
+			&& c.sf.kind(tr.type_name) == .identifier
+			&& c.sf.tree.identifier_text(tr.type_name) == 'Object' {
+			return true
+		}
+	}
+	return false
+}
+
+fn (c &Checker) is_jsdoc_typedef_object_or_array(t_node mem.NodeId) (bool, bool) {
+	if t_node == mem.nil_node_id {
+		return true, false
+	}
+	if c.is_jsdoc_object_type_node(t_node) {
+		return true, false
+	}
+	if c.sf.kind(t_node) == .array_type {
+		elem := c.sf.tree.get_node_field_row(t_node, &ast.slot_element_type)
+		if c.is_jsdoc_object_type_node(elem) {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+@[noinline]
+fn (mut c Checker) try_get_jsdoc_typedef_object_type(decl mem.NodeId, t_node mem.NodeId, sym_id GlobalSymbolId) mem.TypeId {
+	if !c.sf.is_js() {
+		return mem.nil_type_id
+	}
+	is_obj, is_arr := c.is_jsdoc_typedef_object_or_array(t_node)
+	if !is_obj {
+		return mem.nil_type_id
+	}
+	jd_node := c.find_jsdoc_node_for_typedef(decl)
+	if jd_node == mem.nil_node_id {
+		return mem.nil_type_id
+	}
+	tags := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(jd_node, &ast.slot_tags))
+	dk := c.sf.kind(decl)
+	dpos := c.sf.pos(decl)
+	dend := c.sf.end(decl)
+	mut collecting := false
+	mut props := []PropertyInfo{}
+	mut prop_idx := mem.FlatMapU32{}
+	mut prop_idx_active := false
+	for tag in tags {
+		tk := c.sf.kind(tag)
+		if !collecting {
+			if tk == .jsdoc_typedef_tag
+				&& (tag == decl || (dk == .js_type_alias_declaration
+					&& c.sf.pos(tag) == dpos && c.sf.end(tag) == dend)) {
+				collecting = true
+			}
+			continue
+		}
+		if tk == .jsdoc_typedef_tag || tk == .jsdoc_callback_tag {
+			break
+		}
+		if tk != .jsdoc_property_tag {
+			continue
+		}
+		pname_node := c.sf.tree.name_of(tag)
+		if pname_node == mem.nil_node_id || c.sf.kind(pname_node) == .qualified_name {
+			continue
+		}
+		ptxt := c.sf.tree.text_of(pname_node)
+		if ptxt == '' {
+			continue
+		}
+		pte := c.sf.tree.get_node_field_row(tag, &ast.slot_type_expression)
+		mut p_type_node := if pte != mem.nil_node_id {
+			c.sf.tree.type_of(pte)
+		} else {
+			mem.nil_node_id
+		}
+		mut is_opt := (c.sf.tree.bits(tag) & ast.nb_is_bracketed) != 0
+		if p_type_node != mem.nil_node_id && c.sf.kind(p_type_node) == .jsdoc_optional_type {
+			is_opt = true
+			p_type_node = c.sf.tree.type_of(p_type_node)
+		}
+		pty := if p_type_node != mem.nil_node_id {
+			c.get_type_from_type_node(p_type_node)
+		} else {
+			c.store.any_type
+		}
+		prop_idx_active = c.upsert_property_info_indexed(mut props, mut prop_idx,
+			prop_idx_active, make_simple_prop(c.intern_atom(ptxt), nil_global_symbol_id, pty,
+				pack_prop_flags(is_opt, false, false, false, false, false, false),
+				c.sf.file_id, tag), false)
+	}
+	if prop_idx_active {
+		prop_idx.free()
+	}
+	if props.len == 0 {
+		unsafe {
+			props.free()
+		}
+		return mem.nil_type_id
+	}
+	obj_ty := c.create_anonymous_object_type(props, empty_view[mem.SignatureId](),
+		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_anonymous)
+	unsafe {
+		props.free()
+	}
+	if is_arr {
+		return c.create_array_type(obj_ty, false)
+	}
+	return c.wrap_object_type_with_alias(obj_ty, sym_id, empty_view[mem.TypeId](), true)
+}
+
+fn (c &Checker) jsdoc_host_for_var_decl(decl mem.NodeId) mem.NodeId {
+	if decl == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	if c.host_has_jsdoc(decl) {
+		return decl
+	}
+	dl := c.sf.tree.parent(decl)
+	if dl != mem.nil_node_id && c.sf.kind(dl) == .variable_declaration_list
+		&& c.sf.tree.list_len(c.sf.tree.get_list_field_row(dl, &ast.slot_declarations)) == 1 {
+		vs := c.sf.tree.parent(dl)
+		if vs != mem.nil_node_id && c.sf.kind(vs) == .variable_statement
+			&& c.host_has_jsdoc(vs) {
+			return vs
+		}
+	}
+	return mem.nil_node_id
+}
+
+fn (c &Checker) jsdoc_host_for_fn(fn_node mem.NodeId) mem.NodeId {
+	if fn_node == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	if c.host_has_jsdoc(fn_node) {
+		return fn_node
+	}
+	fk := c.sf.kind(fn_node)
+	if fk == .function_expression || fk == .arrow_function {
+		p := c.sf.tree.parent(fn_node)
+		if p != mem.nil_node_id && c.sf.kind(p) == .variable_declaration {
+			return c.jsdoc_host_for_var_decl(p)
+		}
+	}
+	return mem.nil_node_id
+}
+
+@[noinline]
+fn (mut c Checker) get_jsdoc_type_node_for_var(decl mem.NodeId) mem.NodeId {
+	if !c.sf.is_js() {
+		return mem.nil_node_id
+	}
+	host := c.jsdoc_host_for_var_decl(decl)
+	if host == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	mut buf := [8]mem.NodeId{}
+	n := c.fill_jsdoc_nodes_for_host(host, mut buf)
+	mut res := mem.nil_node_id
+	for i in 0 .. n {
+		jd := buf[i]
+		tags := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(jd, &ast.slot_tags))
+		for tag in tags {
+			if c.sf.kind(tag) == .jsdoc_type_tag {
+				te := c.sf.tree.get_node_field_row(tag, &ast.slot_type_expression)
+				if te != mem.nil_node_id {
+					tn := c.sf.tree.type_of(te)
+					if tn != mem.nil_node_id {
+						res = tn
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
+@[noinline]
+fn (mut c Checker) get_jsdoc_param_type_info(fn_node mem.NodeId, param_node mem.NodeId) (mem.NodeId, bool) {
+	if !c.sf.is_js() || fn_node == mem.nil_node_id || param_node == mem.nil_node_id {
+		return mem.nil_node_id, false
+	}
+	p_name := c.sf.tree.name_of(param_node)
+	if p_name == mem.nil_node_id || c.sf.kind(p_name) != .identifier {
+		return mem.nil_node_id, false
+	}
+	pname_txt := c.sf.tree.identifier_text(p_name)
+	if pname_txt == '' {
+		return mem.nil_node_id, false
+	}
+	host := c.jsdoc_host_for_fn(fn_node)
+	if host == mem.nil_node_id {
+		return mem.nil_node_id, false
+	}
+	mut buf := [8]mem.NodeId{}
+	n := c.fill_jsdoc_nodes_for_host(host, mut buf)
+	mut res_node := mem.nil_node_id
+	mut res_opt := false
+	for i in 0 .. n {
+		jd := buf[i]
+		tags := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(jd, &ast.slot_tags))
+		for tag in tags {
+			if c.sf.kind(tag) != .jsdoc_parameter_tag {
+				continue
+			}
+			tname := c.sf.tree.name_of(tag)
+			if tname == mem.nil_node_id || c.sf.kind(tname) == .qualified_name
+				|| c.sf.tree.text_of(tname) != pname_txt {
+				continue
+			}
+			te := c.sf.tree.get_node_field_row(tag, &ast.slot_type_expression)
+			if te == mem.nil_node_id {
+				continue
+			}
+			mut ty_n := c.sf.tree.type_of(te)
+			if ty_n == mem.nil_node_id {
+				continue
+			}
+			mut is_opt := (c.sf.tree.bits(tag) & ast.nb_is_bracketed) != 0
+			if c.sf.kind(ty_n) == .jsdoc_optional_type {
+				is_opt = true
+				ty_n = c.sf.tree.type_of(ty_n)
+			}
+			if ty_n != mem.nil_node_id {
+				res_node = ty_n
+				res_opt = is_opt
+			}
+		}
+	}
+	return res_node, res_opt
+}
+
+@[noinline]
+fn (mut c Checker) get_jsdoc_return_type_node(fn_node mem.NodeId) mem.NodeId {
+	if !c.sf.is_js() || fn_node == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	host := c.jsdoc_host_for_fn(fn_node)
+	if host == mem.nil_node_id {
+		return mem.nil_node_id
+	}
+	mut buf := [8]mem.NodeId{}
+	n := c.fill_jsdoc_nodes_for_host(host, mut buf)
+	mut res := mem.nil_node_id
+	for i in 0 .. n {
+		jd := buf[i]
+		tags := c.sf.tree.list_slice(c.sf.tree.get_list_field_row(jd, &ast.slot_tags))
+		for tag in tags {
+			if c.sf.kind(tag) == .jsdoc_return_tag {
+				te := c.sf.tree.get_node_field_row(tag, &ast.slot_type_expression)
+				if te != mem.nil_node_id {
+					tn := c.sf.tree.type_of(te)
+					if tn != mem.nil_node_id {
+						res = tn
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
 fn (c &Checker) find_type_declaration(sym GlobalSymbolData, want_class bool) ?SymbolDecl {
 	for dm in sym.declarations {
 		dsf := c.env.source_file(dm.file_id)
@@ -2417,7 +2868,8 @@ fn (c &Checker) find_type_declaration(sym GlobalSymbolData, want_class bool) ?Sy
 			return dm
 		}
 		if !want_class
-			&& dk in [.interface_declaration, .class_declaration, .type_alias_declaration] {
+			&& (dk == .interface_declaration || dk == .class_declaration
+				|| is_type_alias_like_kind(dk)) {
 			return dm
 		}
 	}
@@ -2426,7 +2878,9 @@ fn (c &Checker) find_type_declaration(sym GlobalSymbolData, want_class bool) ?Sy
 		if isnil(dsf) {
 			continue
 		}
-		if dsf.kind(dm.node) in [.interface_declaration, .class_declaration, .type_alias_declaration] {
+		dk := dsf.kind(dm.node)
+		if dk == .interface_declaration || dk == .class_declaration
+			|| is_type_alias_like_kind(dk) {
 			return dm
 		}
 	}
@@ -2442,7 +2896,7 @@ fn (c &Checker) find_type_alias_declaration(sym GlobalSymbolData) ?SymbolDecl {
 		if isnil(dsf) {
 			continue
 		}
-		if dsf.kind(dm.node) == .type_alias_declaration {
+		if is_type_alias_like_kind(dsf.kind(dm.node)) {
 			return dm
 		}
 	}
@@ -2460,7 +2914,7 @@ fn (c &Checker) find_type_alias_declaration_compact(sym_id GlobalSymbolId) ?Symb
 		if isnil(dsf) {
 			continue
 		}
-		if dsf.kind(dm.node) == .type_alias_declaration {
+		if is_type_alias_like_kind(dsf.kind(dm.node)) {
 			return dm
 		}
 	}
@@ -2473,7 +2927,14 @@ fn (mut c Checker) get_declared_type_of_type_alias(sym_id GlobalSymbolId) mem.Ty
 	defer {
 		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
-	t_node := c.sf.tree.type_of(d0.node)
+	dk := c.sf.kind(d0.node)
+	t_node := c.type_alias_type_node(d0.node)
+	if _unlikely_(c.sf.is_js() && (dk == .jsdoc_typedef_tag || dk == .js_type_alias_declaration)) {
+		jd_obj_ty := c.try_get_jsdoc_typedef_object_type(d0.node, t_node, sym_id)
+		if jd_obj_ty != mem.nil_type_id {
+			return jd_obj_ty
+		}
+	}
 	if t_node == mem.nil_node_id {
 		return c.store.any_type
 	}
@@ -2491,9 +2952,14 @@ fn (mut c Checker) get_declared_type_of_type_alias(sym_id GlobalSymbolId) mem.Ty
 		return c.store.error_type
 	}
 	if ty != c.store.error_type {
-		ta := c.sf.tree.as_type_alias_decl(d0.node)
-		if ta.type_parameters == mem.empty_node_list_id
-			|| c.sf.tree.list_len(ta.type_parameters) == 0 {
+		has_tps := if dk == .jsdoc_typedef_tag {
+			false
+		} else {
+			ta := c.sf.tree.as_type_alias_decl(d0.node)
+			ta.type_parameters != mem.empty_node_list_id
+				&& c.sf.tree.list_len(ta.type_parameters) > 0
+		}
+		if !has_tps {
 			mut is_plain_alias_ref := false
 			if c.sf.kind(t_node) == .type_reference {
 				tr_d := c.sf.tree.as_type_reference(t_node)
@@ -4159,8 +4625,30 @@ fn (mut c Checker) get_type_from_type_node_worker(node mem.NodeId) mem.TypeId {
 		.import_type {
 			return c.get_type_from_import_type_node(node)
 		}
-		.const_keyword {
+		.const_keyword, .jsdoc_all_type {
 			return c.store.any_type
+		}
+		.jsdoc_optional_type {
+			inner := c.get_type_from_type_node(c.sf.tree.type_of(node))
+			return c.get_optional_type(inner, true)
+		}
+		.jsdoc_nullable_type {
+			inner_node := c.sf.tree.type_of(node)
+			if inner_node == mem.nil_node_id {
+				return c.store.any_type
+			}
+			inner := c.get_type_from_type_node(inner_node)
+			return if c.strict_null_checks() {
+				c.get_union_type_2(inner, c.store.null_type)
+			} else {
+				inner
+			}
+		}
+		.jsdoc_non_nullable_type {
+			return c.get_type_from_type_node(c.sf.tree.type_of(node))
+		}
+		.jsdoc_variadic_type {
+			return c.create_array_type(c.get_type_from_type_node(c.sf.tree.type_of(node)), false)
 		}
 		else {
 			return c.store.any_type
@@ -4534,7 +5022,7 @@ fn (mut c Checker) fill_merged_decl_tp_defaults(resolved_sym GlobalSymbolId, tp_
 		dsf := c.env.source_file(dm.file_id)
 		if !isnil(dsf)
 			&& dsf.kind(dm.node) !in [.interface_declaration, .class_declaration,
-				.type_alias_declaration] {
+				.type_alias_declaration, .js_type_alias_declaration, .jsdoc_typedef_tag] {
 			continue
 		}
 		d_tps := c.get_type_parameters_of_declaration_in_file(dm.file_id, dm.node)
@@ -4761,7 +5249,8 @@ fn (c &Checker) is_nested_structural_type_ref(node mem.NodeId) bool {
 		if k == .type_reference {
 			return true
 		}
-		if k == .type_alias_declaration || k == .source_file {
+		if k == .type_alias_declaration || k == .js_type_alias_declaration
+			|| k == .jsdoc_typedef_tag || k == .source_file {
 			return false
 		}
 		cur = c.sf.tree.parent(cur)
@@ -4777,7 +5266,7 @@ fn (mut c Checker) instantiate_generic_type_alias(resolved_sym GlobalSymbolId, t
 	for di in 0 .. decl_cnt {
 		dm := c.env.symbol_decl_at(resolved_sym, di) or { continue }
 		dsf := c.env.source_file(dm.file_id)
-		if !isnil(dsf) && dsf.kind(dm.node) == .type_alias_declaration {
+		if !isnil(dsf) && is_type_alias_like_kind(dsf.kind(dm.node)) {
 			d0 = dm
 			has_d0 = true
 			break
@@ -5232,7 +5721,7 @@ fn (mut c Checker) expand_mapped_alias_type_ref(ty mem.TypeId) mem.TypeId {
 	}
 	d0 := c.find_type_alias_declaration_compact(td.symbol) or { return ty }
 	prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
-	t_node := c.sf.tree.type_of(d0.node)
+	t_node := c.type_alias_type_node(d0.node)
 	is_mapped := t_node != mem.nil_node_id && c.sf.kind(t_node) == .mapped_type
 	c.restore_file(prev_sf, prev_bf, prev_idx)
 	if !is_mapped {
@@ -5269,7 +5758,7 @@ fn (mut c Checker) is_deferred_cond_or_indexed_alias(target_ty mem.TypeId) bool 
 	}
 	if d0 := c.find_type_alias_declaration_compact(td.symbol) {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
-		t_node := c.sf.tree.type_of(d0.node)
+		t_node := c.type_alias_type_node(d0.node)
 		res := t_node != mem.nil_node_id
 			&& c.sf.kind(t_node) in [.conditional_type, .indexed_access_type]
 		c.restore_file(prev_sf, prev_bf, prev_idx)
@@ -14908,7 +15397,7 @@ fn (mut c Checker) instantiate_type_reference_alias(asym GlobalSymbolId, sym &Co
 		for di in 0 .. decl_cnt {
 			dm := c.env.symbol_decl_at(asym, di) or { continue }
 			dsf := c.env.source_file(dm.file_id)
-			if !isnil(dsf) && dsf.kind(dm.node) == .type_alias_declaration {
+			if !isnil(dsf) && is_type_alias_like_kind(dsf.kind(dm.node)) {
 				d0 = dm
 				break
 			}
