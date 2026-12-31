@@ -234,6 +234,11 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	rsym_h := if share_cross_file { fast_pair_hash(rkey) } else { u64(0) }
 	if share_cross_file {
 		if sc := c.store.shared_resolved_sym_cache.get_with_hash(rkey, rsym_h) {
+			ring := unsafe { c.worker_ring() }
+			if !isnil(ring) {
+				_ = test_and_set_ring_bit(unsafe { &ring.promoted_rsym_bits[0] },
+					promoted_rsym_mask, rkey)
+			}
 			c.res_sym_l1_put(rkey, sc)
 			if !isnil(l2_base) {
 				mut l2_s0 := unsafe { &l2_base[l2_idx] }
@@ -272,8 +277,13 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 		if share_cross_file && (res_gid != nil_global_symbol_id || k != .identifier)
 			&& !(k == .identifier && res_gid != nil_global_symbol_id
 				&& (c.env.symbol_flags(res_gid) & binder.sym_type_parameter) != 0) {
-			val = c.store.shared_resolved_sym_cache.insert_or_get_hashed(rkey, rsym_h,
-				val)
+			ring := unsafe { c.worker_ring() }
+			if isnil(ring)
+				|| test_and_set_ring_bit(unsafe { &ring.promoted_rsym_bits[0] },
+					promoted_rsym_mask, rkey) {
+				val = c.store.shared_resolved_sym_cache.insert_or_get_hashed(rkey, rsym_h,
+					val)
+			}
 		}
 		c.res_sym_l1_put(rkey, val)
 		if !isnil(l2_base) {
@@ -500,30 +510,54 @@ fn bf_atom_bloom_test(bloom &u64, atom mem.AtomId) bool {
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) init_cur_bf_bloom(mut ring UnionCallRing) {
-	ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
-	if isnil(c.bf) || c.bf.has_expando_assignments || c.bf.symbols.items.len < 24
-		|| c.bf.symbols.items.len > 384 {
-		ring.cur_bf_atom_bloom_ok = false
-		ring.cur_bf_bloom_lookups = 0
-		return
+fn fill_bf_atom_bloom(bf &binder.BoundFile, bloom &u64) bool {
+	if isnil(bf) || bf.has_expando_assignments || bf.symbols.items.len < 24
+		|| bf.symbols.items.len > 384 {
+		return false
 	}
 	unsafe {
-		C.memset(&ring.cur_bf_atom_bloom[0], 0, 64)
+		C.memset(bloom, 0, 64)
 	}
-	for si in 1 .. c.bf.symbols.items.len {
-		a := c.bf.symbols.items[si].name_atom
+	for si in 1 .. bf.symbols.items.len {
+		a := bf.symbols.items[si].name_atom
 		if a == mem.empty_atom_id {
 			continue
 		}
 		h := u64(u32(a)) * u64(0x9e37_79b9_7f4a_7c15)
 		b1 := (h >> 55) & 511
 		b2 := (h >> 46) & 511
-		ring.cur_bf_atom_bloom[b1 >> 6] |= u64(1) << (b1 & 63)
-		ring.cur_bf_atom_bloom[b2 >> 6] |= u64(1) << (b2 & 63)
+		unsafe {
+			mut p1 := bloom + (b1 >> 6)
+			*p1 |= u64(1) << (b1 & 63)
+			mut p2 := bloom + (b2 >> 6)
+			*p2 |= u64(1) << (b2 & 63)
+		}
+	}
+	return true
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) init_cur_bf_bloom(mut ring UnionCallRing) {
+	ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
+	if !fill_bf_atom_bloom(c.bf, unsafe { &ring.cur_bf_atom_bloom[0] }) {
+		ring.cur_bf_atom_bloom_ok = false
+		ring.cur_bf_bloom_lookups = 0
+		return
 	}
 	ring.cur_bf_atom_bloom_ok = true
 	ring.cur_bf_bloom_lookups = 2
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) init_xbf_bloom(mut ring UnionCallRing) {
+	ring.xbf_atom_bloom_ptr = voidptr(c.bf)
+	if !fill_bf_atom_bloom(c.bf, unsafe { &ring.xbf_atom_bloom[0] }) {
+		ring.xbf_atom_bloom_ok = false
+		ring.xbf_bloom_lookups = 0
+		return
+	}
+	ring.xbf_atom_bloom_ok = true
+	ring.xbf_bloom_lookups = 2
 }
 
 @[noinline]
@@ -618,19 +652,37 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 	} else {
 		ring = unsafe { c.worker_ring() }
 		if !isnil(ring) {
-			if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
-				if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
+			if c.file_idx == c.checking_file_idx || c.checking_file_idx < 0 {
+				if ring.cur_bf_atom_bloom_ptr != voidptr(c.bf) {
 					ring.cur_bf_atom_bloom_ptr = voidptr(c.bf)
 					ring.cur_bf_atom_bloom_ok = false
 					ring.cur_bf_bloom_lookups = 1
+				} else if ring.cur_bf_atom_bloom_ok {
+					if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+						&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+						skip_local = true
+					}
+				} else if ring.cur_bf_bloom_lookups == 1 {
+					c.init_cur_bf_bloom(mut ring)
 				}
-			} else if ring.cur_bf_atom_bloom_ok {
+			} else if ring.cur_bf_atom_bloom_ptr == voidptr(c.bf) {
+				if ring.cur_bf_atom_bloom_ok {
+					if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
+						&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+						skip_local = true
+					}
+				}
+			} else if ring.xbf_atom_bloom_ptr != voidptr(c.bf) {
+				ring.xbf_atom_bloom_ptr = voidptr(c.bf)
+				ring.xbf_atom_bloom_ok = false
+				ring.xbf_bloom_lookups = 1
+			} else if ring.xbf_atom_bloom_ok {
 				if atom != c.cur_nr.const_atom && atom != c.cur_nr.default_atom
-					&& !bf_atom_bloom_test(unsafe { &ring.cur_bf_atom_bloom[0] }, atom) {
+					&& !bf_atom_bloom_test(unsafe { &ring.xbf_atom_bloom[0] }, atom) {
 					skip_local = true
 				}
-			} else if ring.cur_bf_bloom_lookups == 1 {
-				c.init_cur_bf_bloom(mut ring)
+			} else if ring.xbf_bloom_lookups == 1 {
+				c.init_xbf_bloom(mut ring)
 			}
 		}
 	}
@@ -7277,7 +7329,7 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 	mut lidx := 0
 	if can_cache && c.worker_id >= 0 && c.worker_id < 64 {
 		lkey = (u64(u32(lo_id)) << 32) | u64(u32(hi_id))
-		lidx = int(((lkey * u64(0x9e37_79b9_7f4a_7c15)) >> 53) & u64(worker_long_cmp_slots - 2))
+		lidx = int(((lkey * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & u64(worker_long_cmp_slots - 2))
 		wc = unsafe { c.store.get_worker_cycle_cache(c.worker_id) }
 		if !isnil(wc) {
 			if wc.long_cmp_keys[lidx] == lkey && wc.long_cmp_vals[lidx] != 0 {
@@ -7292,7 +7344,7 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 	}
 	mut steps := 0
 	res := c.union_cmp_struct_slow_counted(lo_id, hi_id, 0, mut &steps)
-	if steps > 12 && can_cache && c.worker_id >= 0 && c.worker_id < 64 {
+	if steps > 4 && can_cache && c.worker_id >= 0 && c.worker_id < 64 {
 		if isnil(wc) {
 			mut st := unsafe { c.store }
 			wc = st.ensure_worker_shadow_cache(c.worker_id) or {
@@ -14984,8 +15036,9 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 		&& c.worker_id < 64 && c.resolving_members.count() == 0
 		&& c.resolving_declared_symbols.count() == 0 && c.resolving_symbols.count() == 0
 		&& c.resolving_mapped_types.count() == 0
-	if members.len >= 8 && ex.type3 == c.store.never_type && !has_other_tps
-		&& other_n >= 1 && c.store.kind(d.type1) == .type_reference {
+	if members.len >= 4 && ex.type3 == c.store.never_type && !has_other_tps
+		&& other_n >= 1 && !c.in_variance_probe && c.instantiation_depth < 90
+		&& c.store.kind(d.type1) == .type_reference {
 		mut orig_tag_tp := other_tps[0]
 		mut tag_tp_ok := other_n == 1
 		if other_n > 1 {
