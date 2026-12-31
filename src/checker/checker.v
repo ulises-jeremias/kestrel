@@ -3343,6 +3343,37 @@ fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
 	}
 }
 
+fn (mut c Checker) cond_branch_has_callable_contextual_type(d &TypeData, is_true bool, depth int) bool {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		// Unresolved rooted lazy conditional: stay conservative to avoid false TS7006.
+		return d.scalar0 != 0 && d.scalar1 != 0
+	}
+	if tm == nil_mapper_id {
+		return c.has_callable_contextual_type(tmpl, depth)
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		return c.has_callable_contextual_type(c.store.map_type_param(tm, tmpl), depth)
+	}
+	if c.has_callable_contextual_type(tmpl, depth) {
+		return true
+	}
+	if !c.type_contains_type_parameter(tmpl) {
+		return false
+	}
+	mut tbuf := [16]mem.TypeId{}
+	n := c.extract_mapper_targets(tm, unsafe { &tbuf[0] }, 0, 0)
+	if n < 0 {
+		return true
+	}
+	for i in 0 .. n {
+		if c.has_callable_contextual_type(tbuf[i], depth) {
+			return true
+		}
+	}
+	return false
+}
+
 fn (mut c Checker) has_callable_contextual_type(ty mem.TypeId, depth int) bool {
 	if ty == mem.nil_type_id || depth >= 8 {
 		return false
@@ -3369,9 +3400,8 @@ fn (mut c Checker) has_callable_contextual_type(ty mem.TypeId, depth int) bool {
 		return false
 	}
 	if d.kind == .conditional {
-		ex := c.store.type_extra_of(d)
-		return c.has_callable_contextual_type(ex.type2, depth + 1)
-			|| c.has_callable_contextual_type(ex.type3, depth + 1)
+		return c.cond_branch_has_callable_contextual_type(d, true, depth + 1)
+			|| c.cond_branch_has_callable_contextual_type(d, false, depth + 1)
 	}
 	if (d.flags & (tf_type_parameter | tf_indexed_access | tf_substitution)) != 0 {
 		con := c.get_base_constraint_of_type(nn)

@@ -5554,6 +5554,20 @@ fn (mut c Checker) narrow_type_by_value_equality(ty mem.TypeId, val_ty mem.TypeI
 	return ty
 }
 
+fn (c &Checker) cond_tmpl_is_self_or_tp(tmpl mem.TypeId, tm MapperId, check_ty mem.TypeId) bool {
+	if tmpl == mem.nil_type_id {
+		return false
+	}
+	if tm == nil_mapper_id {
+		return tmpl == check_ty || c.store.kind(tmpl) == .type_parameter
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		mapped := c.store.map_type_param(tm, tmpl)
+		return mapped == check_ty || c.store.kind(mapped) == .type_parameter
+	}
+	return false
+}
+
 fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
 	mut cur := ty_in
 	for _ in 0 .. 4 {
@@ -5567,11 +5581,12 @@ fn (mut c Checker) resolve_flow_expandable_union(ty_in mem.TypeId) mem.TypeId {
 			}
 		} else if d.kind == .conditional {
 			if (c.store.flags(d.type0) & tf_union) != 0 {
-				ex := c.store.type_extra_of(d)
-				is_exclude := (c.store.flags(ex.type2) & tf_never) != 0
-					&& (ex.type3 == d.type0 || c.store.kind(ex.type3) == .type_parameter)
-				is_extract := (c.store.flags(ex.type3) & tf_never) != 0
-					&& (ex.type2 == d.type0 || c.store.kind(ex.type2) == .type_parameter)
+				t_tmpl, t_tm := c.store.cond_branch_uninst_template(d, true)
+				f_tmpl, f_tm := c.store.cond_branch_uninst_template(d, false)
+				is_exclude := c.cond_tmpl_is_never(t_tmpl, t_tm)
+					&& c.cond_tmpl_is_self_or_tp(f_tmpl, f_tm, d.type0)
+				is_extract := c.cond_tmpl_is_never(f_tmpl, f_tm)
+					&& c.cond_tmpl_is_self_or_tp(t_tmpl, t_tm, d.type0)
 				if is_exclude || is_extract {
 					ud := c.store.get(d.type0)
 					mut s_parts := [16]mem.TypeId{}
