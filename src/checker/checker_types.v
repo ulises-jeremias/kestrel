@@ -16707,6 +16707,37 @@ fn (mut c Checker) instantiate_object_type_worker(ty mem.TypeId, d &TypeData, ma
 	return ty
 }
 
+@[inline]
+fn narrow_merged_mapper_by_mask(st &TypeStore, mapper MapperId, md_in &MapperData, rmask u64) (MapperId, &MapperData) {
+	if rmask == 0 {
+		return nil_mapper_id, md_in
+	}
+	mut cur := mapper
+	mut cur_md := unsafe { md_in }
+	for _ in 0 .. 6 {
+		if cur_md.kind() != .merged {
+			break
+		}
+		m1 := cur_md.mapper1()
+		m2 := cur_md.mapper2()
+		k1 := (st.mapper_sources_mask(m1) & rmask) != 0
+		k2 := (st.mapper_sources_mask(m2) & rmask) != 0
+		if !k1 && !k2 {
+			return nil_mapper_id, cur_md
+		}
+		if !k1 {
+			cur = m2
+			cur_md = st.mappers.get(u32(cur))
+		} else if !k2 {
+			cur = m1
+			cur_md = st.mappers.get(u32(cur))
+		} else {
+			break
+		}
+	}
+	return cur, cur_md
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) prune_object_mapper(ty mem.TypeId, rm &ResolvedMembers, mapper MapperId) MapperId {
 	md := c.store.mappers.get(u32(mapper))
@@ -16716,16 +16747,36 @@ fn (mut c Checker) prune_object_mapper(ty mem.TypeId, rm &ResolvedMembers, mappe
 	if rm.props_len > 12 || rm.call_sigs_len > 6 || rm.ctor_sigs_len > 4 || rm.indices_len > 4 {
 		return mapper
 	}
-	mut tps := [16]mem.TypeId{}
-	mut vals := [16]mem.TypeId{}
-	mut n := 0
-	if !append_mapper_pairs(c.store, mapper, unsafe { &tps[0] }, unsafe { &vals[0] },
-		mut &n, 0) || n <= 1 {
-		return mapper
-	}
 	rmask := c.get_type_tp_mask(ty)
 	if rmask == 0 {
 		return nil_mapper_id
+	}
+	if (md.sources_mask & rmask) == 0 {
+		return nil_mapper_id
+	}
+	cur, cur_md := narrow_merged_mapper_by_mask(c.store, mapper, md, rmask)
+	if cur == nil_mapper_id {
+		return nil_mapper_id
+	}
+	if cur != mapper && cur_md.kind() !in [.array, .merged] {
+		return cur
+	}
+	if cur_md.kind() == .array {
+		ln := cur_md.list_len()
+		if ln == 0 {
+			return nil_mapper_id
+		}
+		if ln == 1 {
+			return cur
+		}
+	}
+	mut tps := [16]mem.TypeId{}
+	mut vals := [16]mem.TypeId{}
+	mut n := 0
+	mut seen_mask := u64(0)
+	if !append_mapper_pairs(c.store, cur, unsafe { &tps[0] }, unsafe { &vals[0] },
+		mut &n, mut &seen_mask, 0) || n <= 1 {
+		return cur
 	}
 	mut kept_tps := [16]mem.TypeId{}
 	mut kept_vals := [16]mem.TypeId{}
@@ -16742,7 +16793,7 @@ fn (mut c Checker) prune_object_mapper(ty mem.TypeId, rm &ResolvedMembers, mappe
 		return nil_mapper_id
 	}
 	if kept_n == n {
-		return mapper
+		return cur
 	}
 	return c.store.create_type_mapper(ptr_view(unsafe { &kept_tps[0] }, kept_n), ptr_view(unsafe { &kept_vals[0] },
 		kept_n))
@@ -19424,16 +19475,22 @@ fn (mut c Checker) instantiate_object_members_worker(ty mem.TypeId, rm &Resolved
 	return inst_obj
 }
 
-fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.TypeId, mut out_len &int, depth int) bool {
+@[direct_array_access]
+fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.TypeId, mut out_len &int, mut seen_mask &u64, depth int) bool {
 	if depth > 6 || m == nil_mapper_id {
 		return false
 	}
 	md := st.mappers.get(u32(m))
 	if md.kind() == .simple {
 		src := md.source()
-		for j in 0 .. *out_len {
-			if unsafe { tps[j] } == src {
-				return true
+		// Modulo-64 bit guard: exact skip when unset for all TypeIds (including >= 64);
+		// collisions/duplicates fall through to the exact linear scan.
+		tp_bit := u64(1) << (u32(src) & 63)
+		if (*seen_mask & tp_bit) != 0 {
+			for j in 0 .. *out_len {
+				if unsafe { tps[j] } == src {
+					return true
+				}
 			}
 		}
 		if *out_len >= 16 {
@@ -19445,19 +19502,56 @@ fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.Typ
 			t_arr[*out_len] = src
 			v_arr[*out_len] = md.target()
 			*out_len = *out_len + 1
+			*seen_mask = *seen_mask | tp_bit
 		}
 		return true
 	}
 	if md.kind() == .array {
 		ln := md.list_len()
+		if ln == 0 {
+			return true
+		}
 		st_i := md.list_start()
+		p_ptr := st.mapper_pairs.view_ptr(st_i, ln)
+		if !isnil(p_ptr) {
+			for i in 0 .. ln {
+				pair := unsafe { p_ptr[i] }
+				tp_bit := u64(1) << (u32(pair.source) & 63)
+				mut seen := false
+				if (*seen_mask & tp_bit) != 0 {
+					for j in 0 .. *out_len {
+						if unsafe { tps[j] } == pair.source {
+							seen = true
+							break
+						}
+					}
+				}
+				if !seen {
+					if *out_len >= 16 {
+						return false
+					}
+					unsafe {
+						t_arr := &mem.TypeId(voidptr(tps))
+						v_arr := &mem.TypeId(voidptr(vals))
+						t_arr[*out_len] = pair.source
+						v_arr[*out_len] = pair.target
+						*out_len = *out_len + 1
+						*seen_mask = *seen_mask | tp_bit
+					}
+				}
+			}
+			return true
+		}
 		for i in 0 .. ln {
 			pair := st.mapper_pairs.get(st_i + i)
+			tp_bit := u64(1) << (u32(pair.source) & 63)
 			mut seen := false
-			for j in 0 .. *out_len {
-				if unsafe { tps[j] } == pair.source {
-					seen = true
-					break
+			if (*seen_mask & tp_bit) != 0 {
+				for j in 0 .. *out_len {
+					if unsafe { tps[j] } == pair.source {
+						seen = true
+						break
+					}
 				}
 			}
 			if !seen {
@@ -19470,16 +19564,39 @@ fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.Typ
 					t_arr[*out_len] = pair.source
 					v_arr[*out_len] = pair.target
 					*out_len = *out_len + 1
+					*seen_mask = *seen_mask | tp_bit
 				}
 			}
 		}
 		return true
 	}
 	if md.kind() == .merged {
-		return append_mapper_pairs(st, md.mapper1(), tps, vals, mut out_len, depth + 1)
-			&& append_mapper_pairs(st, md.mapper2(), tps, vals, mut out_len, depth + 1)
+		return append_mapper_pairs(st, md.mapper1(), tps, vals, mut out_len, mut seen_mask,
+			depth + 1)
+			&& append_mapper_pairs(st, md.mapper2(), tps, vals, mut out_len, mut seen_mask,
+				depth + 1)
 	}
 	return false
+}
+
+@[inline]
+fn (c &Checker) target_disjoint_from_mask(v mem.TypeId, mask2 u64) bool {
+	if mask2 == 0 {
+		return true
+	}
+	vd := c.store.get(v)
+	if (vd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return true
+	}
+	if vd.kind == .type_parameter {
+		return mask2 != ~u64(0) && (mask2 & (u64(1) << (u32(v) & 63))) == 0
+	}
+	ib := vd.extra_u8 >> 4
+	tv := if ib != 0 { ib } else { c.store.get_tp_var_bits(v) }
+	if (tv & 3) == 1 {
+		return true
+	}
+	return mask2 != ~u64(0) && !c.type_could_reference_tp_mask(v, mask2, 0)
 }
 
 @[direct_array_access; noinline]
@@ -19517,6 +19634,55 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 		return c.store.create_type_mapper(ptr_view(unsafe { &t2[0] }, 2), ptr_view(unsafe { &v2[0] },
 			2))
 	}
+	if md1.kind() == .array && md2.kind() == .simple {
+		mask1 := md1.sources_mask
+		mask2 := md2.sources_mask
+		if mask1 != ~u64(0) && mask2 != ~u64(0) && (mask1 & mask2) == 0 {
+			n1 := int(md1.list_len())
+			if n1 == 0 {
+				return m2
+			}
+			if n1 >= 16 {
+				return nil_mapper_id
+			}
+			p_ptr := c.store.mapper_pairs.view_ptr(md1.list_start(), u32(n1))
+			mut tps := [16]mem.TypeId{}
+			mut vals := [16]mem.TypeId{}
+			mut all_disjoint := true
+			if !isnil(p_ptr) {
+				for i in 0 .. n1 {
+					pair := unsafe { p_ptr[i] }
+					if !c.target_disjoint_from_mask(pair.target, mask2) {
+						all_disjoint = false
+						break
+					}
+					tps[i] = pair.source
+					vals[i] = pair.target
+				}
+			} else {
+				for i in 0 .. n1 {
+					pair := c.store.mapper_pairs.get(md1.list_start() + u32(i))
+					if !c.target_disjoint_from_mask(pair.target, mask2) {
+						all_disjoint = false
+						break
+					}
+					tps[i] = pair.source
+					vals[i] = pair.target
+				}
+			}
+			if all_disjoint {
+				s2 := md2.source()
+				t2 := md2.target()
+				if t2 == s2 {
+					return m1
+				}
+				tps[n1] = s2
+				vals[n1] = t2
+				return c.store.create_type_mapper(ptr_view(unsafe { &tps[0] }, n1 + 1),
+					ptr_view(unsafe { &vals[0] }, n1 + 1))
+			}
+		}
+	}
 	if md1.kind() !in [.simple, .array, .merged] || md2.kind() !in [.simple, .array, .merged] {
 		return nil_mapper_id
 	}
@@ -19528,9 +19694,12 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 	mut tps := [16]mem.TypeId{}
 	mut vals := [16]mem.TypeId{}
 	mut len := 0
+	mut seen_mask := u64(0)
 	if md1.kind() == .simple {
-		tps[0] = md1.source()
+		s1 := md1.source()
+		tps[0] = s1
 		vals[0] = md1.target()
+		seen_mask = tp_mask_bit(s1)
 		len = 1
 	} else if md1.kind() == .array {
 		n1 := int(md1.list_len())
@@ -19546,6 +19715,7 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 				pair := unsafe { p_ptr[i] }
 				tps[i] = pair.source
 				vals[i] = pair.target
+				seen_mask |= tp_mask_bit(pair.source)
 			}
 			len = n1
 		} else {
@@ -19553,11 +19723,12 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 				pair := c.store.mapper_pairs.get(md1.list_start() + u32(i))
 				tps[i] = pair.source
 				vals[i] = pair.target
+				seen_mask |= tp_mask_bit(pair.source)
 			}
 			len = n1
 		}
 	} else if !append_mapper_pairs(c.store, m1, unsafe { &tps[0] }, unsafe { &vals[0] },
-		mut &len, 0) {
+		mut &len, mut &seen_mask, 0) {
 		return nil_mapper_id
 	}
 	n1 := len
@@ -19565,16 +19736,11 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 		return m2
 	}
 	mut any_changed := false
-	mask1 := md1.sources_mask
 	mask2 := md2.sources_mask
 	if mask2 != 0 {
 		for i in 0 .. n1 {
 			vi := vals[i]
-			vbits := c.store.get_tp_var_bits(vi)
-			if (vbits & 3) == 1 {
-				continue
-			}
-			if mask2 != ~u64(0) && !c.type_could_reference_tp_mask(vi, mask2, 0) {
+			if c.target_disjoint_from_mask(vi, mask2) {
 				continue
 			}
 			nv := if c.store.kind(vi) == .type_parameter {
@@ -19589,9 +19755,10 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 		}
 	}
 	if md2.kind() == .simple {
+		s2 := md2.source()
+		s2_bit := tp_mask_bit(s2)
 		mut seen := false
-		if (mask1 & mask2) != 0 || mask1 == ~u64(0) || mask2 == ~u64(0) {
-			s2 := md2.source()
+		if (seen_mask & s2_bit) != 0 {
 			for j in 0 .. len {
 				if tps[j] == s2 {
 					seen = true
@@ -19603,12 +19770,12 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 			if len >= 16 {
 				return nil_mapper_id
 			}
-			tps[len] = md2.source()
+			tps[len] = s2
 			vals[len] = md2.target()
 			len++
 		}
 	} else if !append_mapper_pairs(c.store, m2, unsafe { &tps[0] }, unsafe { &vals[0] },
-		mut &len, 0) {
+		mut &len, mut &seen_mask, 0) {
 		return nil_mapper_id
 	}
 	if !any_changed && len == n1 {
@@ -20138,6 +20305,100 @@ fn (mut c Checker) cache_sig_inst_result(skey u64, res mem.SignatureId, publish_
 	return final_res
 }
 
+@[direct_array_access]
+fn (c &Checker) collect_mapper_bound_tps_concrete(m MapperId, tps &mem.TypeId, mut out_len &int, mut seen_mask &u64, depth int) bool {
+	if depth > 6 || m == nil_mapper_id {
+		return false
+	}
+	md := c.store.mappers.get(u32(m))
+	nil_tp_ptr := &mem.TypeId(unsafe { nil })
+	match md.kind() {
+		.simple {
+			src := md.source()
+			tp_bit := u64(1) << (u32(src) & 63)
+			if (*seen_mask & tp_bit) != 0 && tp_in_slice(tps, *out_len, src) {
+				return true
+			}
+			tgt := md.target()
+			if !c.store.is_known_no_free_tv(tgt)
+				&& !c.type_has_no_free_vars_except(tgt, nil_tp_ptr, 0, 0) {
+				return false
+			}
+			if *out_len >= 16 {
+				return false
+			}
+			unsafe {
+				t_arr := &mem.TypeId(voidptr(tps))
+				t_arr[*out_len] = src
+				*out_len = *out_len + 1
+				*seen_mask = *seen_mask | tp_bit
+			}
+			return true
+		}
+		.array {
+			ln := md.list_len()
+			if ln == 0 {
+				return true
+			}
+			st_i := md.list_start()
+			p_ptr := c.store.mapper_pairs.view_ptr(st_i, ln)
+			if !isnil(p_ptr) {
+				for i in 0 .. ln {
+					pair := unsafe { p_ptr[i] }
+					tp_bit := u64(1) << (u32(pair.source) & 63)
+					if (*seen_mask & tp_bit) != 0 && tp_in_slice(tps, *out_len, pair.source) {
+						continue
+					}
+					if !c.store.is_known_no_free_tv(pair.target)
+						&& !c.type_has_no_free_vars_except(pair.target, nil_tp_ptr, 0, 0) {
+						return false
+					}
+					if *out_len >= 16 {
+						return false
+					}
+					unsafe {
+						t_arr := &mem.TypeId(voidptr(tps))
+						t_arr[*out_len] = pair.source
+						*out_len = *out_len + 1
+						*seen_mask = *seen_mask | tp_bit
+					}
+				}
+				return true
+			}
+			for i in 0 .. ln {
+				pair := c.store.mapper_pairs.get(st_i + i)
+				tp_bit := u64(1) << (u32(pair.source) & 63)
+				if (*seen_mask & tp_bit) != 0 && tp_in_slice(tps, *out_len, pair.source) {
+					continue
+				}
+				if !c.store.is_known_no_free_tv(pair.target)
+					&& !c.type_has_no_free_vars_except(pair.target, nil_tp_ptr, 0, 0) {
+					return false
+				}
+				if *out_len >= 16 {
+					return false
+				}
+				unsafe {
+					t_arr := &mem.TypeId(voidptr(tps))
+					t_arr[*out_len] = pair.source
+					*out_len = *out_len + 1
+					*seen_mask = *seen_mask | tp_bit
+				}
+			}
+			return true
+		}
+		.merged {
+			return c.collect_mapper_bound_tps_concrete(md.mapper1(), tps, mut out_len,
+				mut seen_mask, depth + 1)
+				&& c.collect_mapper_bound_tps_concrete(md.mapper2(), tps, mut out_len,
+					mut seen_mask, depth + 1)
+		}
+		.function {
+			return false
+		}
+	}
+}
+
 @[noinline]
 fn (mut c Checker) stamp_lazy_shell_tp_var_bits(sig_id mem.SignatureId, sig0 &SignatureData) u8 {
 	if sig0.type_params_len != 0 || sig0.mapper == nil_mapper_id {
@@ -20153,22 +20414,14 @@ fn (mut c Checker) stamp_lazy_shell_tp_var_bits(sig_id mem.SignatureId, sig0 &Si
 		return 1
 	}
 	mut tps := [16]mem.TypeId{}
-	mut vals := [16]mem.TypeId{}
 	mut n := 0
-	if !append_mapper_pairs(c.store, sig0.mapper, unsafe { &tps[0] }, unsafe { &vals[0] },
-		mut &n, 0) {
+	mut seen_mask := u64(0)
+	if !c.collect_mapper_bound_tps_concrete(sig0.mapper, unsafe { &tps[0] }, mut &n,
+		mut &seen_mask, 0) {
 		c.store.set_sig_tp_var_bits(sig_id, 3)
 		return 3
 	}
 	nil_tp_ptr := &mem.TypeId(unsafe { nil })
-	for i in 0 .. n {
-		vi := vals[i]
-		if !c.store.is_known_no_free_tv(vi)
-			&& !c.type_has_no_free_vars_except(vi, nil_tp_ptr, 0, 0) {
-			c.store.set_sig_tp_var_bits(sig_id, 3)
-			return 3
-		}
-	}
 	tp_ptr := if n > 0 { unsafe { &tps[0] } } else { nil_tp_ptr }
 	if !c.type_has_no_free_vars_except(base_sig.resolved_ret_type, tp_ptr, n, 0)
 		|| !c.type_has_no_free_vars_except(base_sig.this_param_type, tp_ptr, n, 0) {
@@ -20217,12 +20470,36 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 
 @[noinline]
 fn (mut c Checker) try_prune_sig_mapper(mapper MapperId, sm u64) (MapperId, bool) {
+	if sm == 0 {
+		return nil_mapper_id, true
+	}
+	md := c.store.mappers.get(u32(mapper))
+	if (md.sources_mask & sm) == 0 {
+		return nil_mapper_id, true
+	}
+	cur, cur_md := narrow_merged_mapper_by_mask(c.store, mapper, md, sm)
+	if cur == nil_mapper_id {
+		return nil_mapper_id, true
+	}
+	if cur != mapper && cur_md.kind() !in [.array, .merged] {
+		return cur, true
+	}
+	if cur_md.kind() == .array {
+		ln := cur_md.list_len()
+		if ln == 0 {
+			return nil_mapper_id, true
+		}
+		if ln == 1 {
+			return cur, cur != mapper
+		}
+	}
 	mut tps := [16]mem.TypeId{}
 	mut vals := [16]mem.TypeId{}
 	mut n := 0
-	if !append_mapper_pairs(c.store, mapper, unsafe { &tps[0] }, unsafe { &vals[0] },
-		mut &n, 0) || n <= 1 {
-		return mapper, false
+	mut seen_mask := u64(0)
+	if !append_mapper_pairs(c.store, cur, unsafe { &tps[0] }, unsafe { &vals[0] },
+		mut &n, mut &seen_mask, 0) || n <= 1 {
+		return cur, cur != mapper
 	}
 	mut kept_tps := [16]mem.TypeId{}
 	mut kept_vals := [16]mem.TypeId{}
@@ -20236,7 +20513,7 @@ fn (mut c Checker) try_prune_sig_mapper(mapper MapperId, sm u64) (MapperId, bool
 		}
 	}
 	if kept_n == n {
-		return mapper, false
+		return cur, cur != mapper
 	}
 	if kept_n == 0 {
 		return nil_mapper_id, true
