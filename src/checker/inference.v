@@ -157,6 +157,15 @@ const wim_sw_slots = 8
 const wim_sw_max_visits = 4096
 const wim_sw_max_calls = 16384
 const sw_gen_step = u32(1) << 20
+const wim_ctx_prop_buckets = 512
+const wim_ctx_prop_bucket_mask = u64(wim_ctx_prop_buckets - 1)
+const wim_ctx_prop_slots = wim_ctx_prop_buckets * 2 // 1024 slots * 16B = 16KB (lazy)
+
+struct CtxPropCacheEntry {
+mut:
+	key u64
+	val u32 // 0 = empty, 1 = nil_type_id, else u32(TypeId) + 1
+}
 
 struct SwVisit {
 mut:
@@ -246,6 +255,7 @@ mut:
 	visited_in_use      u32
 	unrelated_slots     &WorkerUnrelatedSlot = unsafe { nil }
 	unrelated_gen_seq   u32
+	ctx_prop_slots      &CtxPropCacheEntry   = unsafe { nil }
 	call_cache_pool     [8]WorkerCallCacheBuf
 	call_cache_pool_len u8
 	sw_walks            [8]SwLastWalk
@@ -284,6 +294,10 @@ fn free_worker_infer_memo(m &WorkerInferMemo) {
 	if !isnil(mm.unrelated_slots) {
 		mem.free_noscan(mm.unrelated_slots)
 		mm.unrelated_slots = unsafe { nil }
+	}
+	if !isnil(mm.ctx_prop_slots) {
+		mem.free_noscan(mm.ctx_prop_slots)
+		mm.ctx_prop_slots = unsafe { nil }
 	}
 	for i in 0 .. int(mm.call_cache_pool_len) {
 		if !isnil(mm.call_cache_pool[i].ptr) {
@@ -3213,31 +3227,71 @@ fn wim_fixed_mask(ctx &InferenceContext) u32 {
 	return fm
 }
 
-@[inline]
-fn wim_hash_no_prior_no_fixed_le4(source mem.TypeId, target mem.TypeId, base_meta u32, tp0 mem.TypeId, tp1 mem.TypeId, tp2 mem.TypeId, tp3 mem.TypeId, n_inf int) u64 {
+@[direct_array_access; inline]
+fn wim_hash_no_prior_no_fixed_le8(ctx &InferenceContext, source mem.TypeId, target mem.TypeId, base_meta u32, n_inf int) u64 {
 	mut h := (u64(u32(source)) << 32) | u64(u32(target))
 	h = fast_mix64(h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
-	if n_inf >= 1 {
-		h = fast_mix64(h ^ u64(u32(tp0)))
-	}
-	if n_inf >= 2 {
-		h = fast_mix64(h ^ u64(u32(tp1)))
-	}
-	if n_inf >= 3 {
-		h = fast_mix64(h ^ u64(u32(tp2)))
-	}
-	if n_inf >= 4 {
-		h = fast_mix64(h ^ u64(u32(tp3)))
+	for i in 0 .. n_inf {
+		h = fast_mix64(h ^ u64(u32(ctx.inferences[i].type_parameter)))
 	}
 	return h
+}
+
+@[direct_array_access; noinline]
+fn wim_append_prior_key(mut m WorkerInferMemo, ctx &InferenceContext, start_klen int, start_h u64) (bool, u64) {
+	mut klen := start_klen
+	mut h := start_h
+	mut tot := 0
+	n_inf := ctx.inferences.len
+	for i in 0 .. n_inf {
+		inf := &ctx.inferences[i]
+		c_len := inf.candidates.len
+		cc_len := inf.contra_candidates.len
+		fc_len := inf.fallback_candidates.len
+		added := c_len + cc_len + fc_len
+		tot += added
+		if tot > wim_max_prior_cands || klen + 3 + added > 120 {
+			return false, 0
+		}
+		m.key_scratch[klen] = u32(c_len)
+		h = fast_mix64(h ^ u64(u32(c_len)))
+		klen++
+		for t in inf.candidates {
+			v := u32(t)
+			m.key_scratch[klen] = v
+			h = fast_mix64(h ^ u64(v))
+			klen++
+		}
+		m.key_scratch[klen] = u32(cc_len)
+		h = fast_mix64(h ^ u64(u32(cc_len)))
+		klen++
+		for t in inf.contra_candidates {
+			v := u32(t)
+			m.key_scratch[klen] = v
+			h = fast_mix64(h ^ u64(v))
+			klen++
+		}
+		m.key_scratch[klen] = u32(fc_len)
+		h = fast_mix64(h ^ u64(u32(fc_len)))
+		klen++
+		for t in inf.fallback_candidates {
+			v := u32(t)
+			m.key_scratch[klen] = v
+			h = fast_mix64(h ^ u64(v))
+			klen++
+		}
+	}
+	m.key_scratch_len = u8(klen)
+	return true, h
 }
 
 @[direct_array_access; noinline]
 fn wim_build_key(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId, target mem.TypeId, base_meta u32, fixed_mask u32, has_prior bool) (bool, u64) {
 	mut klen := 0
 	n_inf := ctx.inferences.len
+	seed_meta := base_meta & ~(u32(1) << 6)
 	mut h := (u64(u32(source)) << 32) | u64(u32(target))
-	h = fast_mix64(h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
+	h = fast_mix64(h ^ (u64(seed_meta) * u64(0x9e37_79b9_7f4a_7c15)))
 	if n_inf > 8 {
 		m.key_scratch[klen] = fixed_mask
 		h = fast_mix64(h ^ u64(fixed_mask))
@@ -3260,44 +3314,7 @@ fn wim_build_key(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId
 		}
 	}
 	if has_prior {
-		mut tot := 0
-		for i in 0 .. n_inf {
-			inf := &ctx.inferences[i]
-			tot += inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len
-			if tot > wim_max_prior_cands || klen + 3 + inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len > 120 {
-				return false, 0
-			}
-			cl := u32(inf.candidates.len)
-			m.key_scratch[klen] = cl
-			h = fast_mix64(h ^ u64(cl))
-			klen++
-			for t in inf.candidates {
-				v := u32(t)
-				m.key_scratch[klen] = v
-				h = fast_mix64(h ^ u64(v))
-				klen++
-			}
-			ccl := u32(inf.contra_candidates.len)
-			m.key_scratch[klen] = ccl
-			h = fast_mix64(h ^ u64(ccl))
-			klen++
-			for t in inf.contra_candidates {
-				v := u32(t)
-				m.key_scratch[klen] = v
-				h = fast_mix64(h ^ u64(v))
-				klen++
-			}
-			fcl := u32(inf.fallback_candidates.len)
-			m.key_scratch[klen] = fcl
-			h = fast_mix64(h ^ u64(fcl))
-			klen++
-			for t in inf.fallback_candidates {
-				v := u32(t)
-				m.key_scratch[klen] = v
-				h = fast_mix64(h ^ u64(v))
-				klen++
-			}
-		}
+		return wim_append_prior_key(mut m, ctx, klen, h)
 	}
 	m.key_scratch_len = u8(klen)
 	return true, h
@@ -3388,13 +3405,9 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 			tp1 := if n_inf >= 2 { ctx.inferences[1].type_parameter } else { mem.nil_type_id }
 			commit_hash = fast_mix64(((u64(u32(source)) << 32) | u64(u32(target))) ^ (u64(commit_meta) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(tp0)) * u64(0xbf58_476d_1ce4_e5b9)) ^ u64(u32(tp1)))
 		} else if has_prior {
-			if fixed_mask == 0 && n_inf <= 4 {
-				tp0 := ctx.inferences[0].type_parameter
-				tp1 := if n_inf >= 2 { ctx.inferences[1].type_parameter } else { mem.nil_type_id }
-				tp2 := if n_inf >= 3 { ctx.inferences[2].type_parameter } else { mem.nil_type_id }
-				tp3 := if n_inf >= 4 { ctx.inferences[3].type_parameter } else { mem.nil_type_id }
-				commit_hash = wim_hash_no_prior_no_fixed_le4(source, target, commit_meta,
-					tp0, tp1, tp2, tp3, n_inf)
+			if fixed_mask == 0 && n_inf <= 8 {
+				commit_hash = wim_hash_no_prior_no_fixed_le8(ctx, source, target, commit_meta,
+					n_inf)
 			} else {
 				ok_b, bh := wim_build_key(mut m, ctx, source, target, commit_meta, fixed_mask,
 					false)
@@ -3405,7 +3418,7 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 			}
 		}
 	}
-	direct_commit_le4 := commit_use_pool && !commit_has_prior && fixed_mask == 0 && n_inf <= 4
+	direct_commit_le8 := commit_use_pool && !commit_has_prior && fixed_mask == 0 && n_inf <= 8
 	mut total_added := 0
 	if param_hit {
 		if !commit_has_prior {
@@ -3427,7 +3440,7 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 			return
 		}
 	}
-	ks_len := if direct_commit_le4 { n_inf } else { int(m.key_scratch_len) }
+	ks_len := if direct_commit_le8 { n_inf } else { int(m.key_scratch_len) }
 	if (commit_use_pool && int(m.key_pool_len) + ks_len > wim_max_keys_u32)
 		|| int(m.deltas_len) + total_added > wim_max_deltas {
 		m.key_pool_len = 0
@@ -3441,7 +3454,7 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 	if commit_use_pool {
 		k_start = m.key_pool_len
 		k_len = u16(ks_len)
-		if direct_commit_le4 {
+		if direct_commit_le8 {
 			for i in 0 .. n_inf {
 				unsafe {
 					m.key_pool[int(k_start) + i] = u32(ctx.inferences[i].type_parameter)
@@ -4181,16 +4194,15 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	// 1. Check BLIND WorkerInferMemo key first (no prior_cands; handles !param_hit walks even when tot > 24).
 	blind_meta := base_meta & ~(u32(1) << 6)
 	blind_use_pool := fixed_mask != 0 || n_inf > 2
-	blind_direct_le4 := blind_use_pool && fixed_mask == 0 && n_inf <= 4
+	blind_direct_le8 := blind_use_pool && fixed_mask == 0 && n_inf <= 8
+	blind_prefix_built := blind_use_pool && !blind_direct_le8
 	mut blind_hash := u64(0)
 	mut ok_bk := true
 	if !blind_use_pool {
 		blind_hash = fast_mix64(((u64(u32(source)) << 32) | u64(u32(target))) ^ (u64(blind_meta) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(tp0)) * u64(0xbf58_476d_1ce4_e5b9)) ^ u64(u32(tp1)))
-	} else if blind_direct_le4 {
-		tp2 := if n_inf >= 3 { ctx.inferences[2].type_parameter } else { mem.nil_type_id }
-		tp3 := if n_inf >= 4 { ctx.inferences[3].type_parameter } else { mem.nil_type_id }
-		blind_hash = wim_hash_no_prior_no_fixed_le4(source, target, blind_meta, tp0, tp1,
-			tp2, tp3, n_inf)
+	} else if blind_direct_le8 {
+		blind_hash = wim_hash_no_prior_no_fixed_le8(ctx, source, target, blind_meta,
+			n_inf)
 	} else {
 		ok_bk, blind_hash = wim_build_key(mut m, ctx, source, target, blind_meta, fixed_mask,
 			false)
@@ -4200,7 +4212,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 		unsafe {
 			bs0 := &m.slots[bb]
 			bs1 := &m.slots[bb + 1]
-			if blind_direct_le4 {
+			if blind_direct_le8 {
 				if (!has_prior || bs0.delta_len == 0)
 					&& wim_slot_matches_tp_pool(m, bs0, ctx, source, target, blind_hash,
 					blind_meta, n_inf, depth) {
@@ -4267,8 +4279,15 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	mut ok_k := ok_bk
 	use_key_pool := has_prior || blind_use_pool
 	if has_prior {
-		ok_k, key_hash = wim_build_key(mut m, ctx, source, target, base_meta, fixed_mask,
-			true)
+		if blind_prefix_built {
+			if ok_bk {
+				ok_k, key_hash = wim_append_prior_key(mut m, ctx, int(m.key_scratch_len),
+					blind_hash)
+			}
+		} else {
+			ok_k, key_hash = wim_build_key(mut m, ctx, source, target, base_meta, fixed_mask,
+				true)
+		}
 		if ok_k {
 			b := int(fast_mix64(key_hash) & wim_bucket_mask) << 1
 			unsafe {
@@ -4349,7 +4368,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	diag0 := c.file_diagnostics.len
 	sup0 := c.suppressed_diag_hit
 
-	if ok_k && use_key_pool && (has_prior || !blind_direct_le4) {
+	if ok_k && use_key_pool && (has_prior || !blind_direct_le8) {
 		c.infer_types_after_memo_saving_key(mut m, mut ctx, source, target, sd, td,
 			contravariant, depth)
 	} else {
@@ -4877,9 +4896,26 @@ fn (mut c Checker) infer_types_dispatch(mut ctx InferenceContext, source mem.Typ
 				|| (c.store.get(td.type0).object_flags & (of_alias_target | of_noinfer)) == 0)
 			&& (sd.type0 == td.type0 || c.same_target_symbol(sd.type0, td.type0)) {
 			n := if sd.scalar1 < td.scalar1 { sd.scalar1 } else { td.scalar1 }
-			for i in 0 .. n {
-				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + i), c.store.type_list_at(td.scalar0 + i),
+			if n == 0 {
+				return
+			}
+			if n == 1 {
+				c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0), c.store.type_list_at(td.scalar0),
 					contravariant, depth + 1)
+				return
+			}
+			s_ptr := c.store.type_lists.view_ptr(sd.scalar0, n)
+			t_ptr := c.store.type_lists.view_ptr(td.scalar0, n)
+			if !isnil(s_ptr) && !isnil(t_ptr) {
+				for i in 0 .. int(n) {
+					c.infer_types(mut ctx, unsafe { s_ptr[i] }, unsafe { t_ptr[i] },
+						contravariant, depth + 1)
+				}
+			} else {
+				for i in 0 .. n {
+					c.infer_types(mut ctx, c.store.type_list_at(sd.scalar0 + i), c.store.type_list_at(td.scalar0 + i),
+						contravariant, depth + 1)
+				}
 			}
 			return
 		}
@@ -12210,52 +12246,165 @@ fn (mut c Checker) get_type_of_property_of_contextual_type(ctx_ty mem.TypeId, pr
 	return c.get_type_of_property_of_contextual_type_atom(ctx_ty, atom)
 }
 
-fn (mut c Checker) get_type_of_property_of_contextual_type_atom(ctx_ty_in mem.TypeId, atom mem.AtomId) mem.TypeId {
-	ctx_ty := c.unwrap_noinfer_type(ctx_ty_in)
-	d := c.store.get(ctx_ty)
-	if (d.flags & tf_union) != 0 {
-		n_u := int(d.scalar1)
-		if n_u <= 8 {
-			mut s_parts := [8]mem.TypeId{}
-			mut pn := 0
-			for i in 0 .. d.scalar1 {
-				m := c.store.type_list_at(d.scalar0 + i)
-				pt := c.get_type_of_property_of_contextual_type_atom(m, atom)
-				if pt != mem.nil_type_id {
+@[direct_array_access; noinline]
+fn (mut c Checker) wim_ctx_prop_store(cache_key u64, res mem.TypeId) {
+	if u32(res) == u32(0xffff_ffff) {
+		return
+	}
+	mut m := c.ensure_worker_infer_memo()
+	if isnil(m.ctx_prop_slots) {
+		m.ctx_prop_slots = mem.alloc_noscan_array[CtxPropCacheEntry](wim_ctx_prop_slots)
+	}
+	b := int(fast_mix64(cache_key) & wim_ctx_prop_bucket_mask) << 1
+	entry := CtxPropCacheEntry{
+		key: cache_key
+		val: u32(res) + 1
+	}
+	unsafe {
+		mut s0 := &m.ctx_prop_slots[b]
+		if s0.val == 0 || s0.key == cache_key {
+			*s0 = entry
+		} else {
+			mut s1 := &m.ctx_prop_slots[b + 1]
+			if s1.val == 0 || s1.key == cache_key {
+				*s1 = entry
+			} else {
+				*s1 = *s0
+				*s0 = entry
+			}
+		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) get_type_of_property_of_contextual_union(list_start u32, list_len u32, atom mem.AtomId) mem.TypeId {
+	n_u := int(list_len)
+	u_ptr := c.store.type_lists.view_ptr(list_start, list_len)
+	if n_u <= 8 {
+		mut s_parts := [8]mem.TypeId{}
+		mut pn := 0
+		for i in 0 .. n_u {
+			mt := if !isnil(u_ptr) {
+				unsafe { u_ptr[i] }
+			} else {
+				c.store.type_list_at(list_start + u32(i))
+			}
+			pt := c.get_type_of_property_of_contextual_type_atom(mt, atom)
+			if pt != mem.nil_type_id {
+				mut dup := false
+				for j in 0 .. pn {
+					if s_parts[j] == pt {
+						dup = true
+						break
+					}
+				}
+				if !dup {
 					s_parts[pn] = pt
 					pn++
 				}
 			}
-			if pn > 0 {
-				return c.get_union_type(ptr_view(unsafe { &s_parts[0] }, pn))
-			}
+		}
+		if pn == 0 {
 			return mem.nil_type_id
 		}
-		mut parts := []mem.TypeId{cap: n_u}
-		for i in 0 .. d.scalar1 {
-			m := c.store.type_list_at(d.scalar0 + i)
-			pt := c.get_type_of_property_of_contextual_type_atom(m, atom)
-			if pt != mem.nil_type_id {
-				parts << pt
-			}
+		if pn == 1 {
+			return s_parts[0]
 		}
-		if parts.len > 0 {
-			res_pt := c.get_union_type(parts)
-			unsafe {
-				parts.free()
-			}
-			return res_pt
+		if pn == 2 {
+			return c.get_union_type_2(s_parts[0], s_parts[1])
 		}
-		unsafe {
-			parts.free()
+		return c.get_union_type(ptr_view(unsafe { &s_parts[0] }, pn))
+	}
+	mut parts := []mem.TypeId{cap: n_u}
+	for i in 0 .. n_u {
+		mt := if !isnil(u_ptr) {
+			unsafe { u_ptr[i] }
+		} else {
+			c.store.type_list_at(list_start + u32(i))
 		}
+		pt := c.get_type_of_property_of_contextual_type_atom(mt, atom)
+		if pt != mem.nil_type_id && !arr_contains_type_id(parts, pt) {
+			parts << pt
+		}
+	}
+	res_pt := if parts.len == 0 {
+		mem.nil_type_id
+	} else if parts.len == 1 {
+		parts[0]
+	} else if parts.len == 2 {
+		c.get_union_type_2(parts[0], parts[1])
+	} else {
+		c.get_union_type(parts)
+	}
+	unsafe {
+		parts.free()
+	}
+	return res_pt
+}
+
+fn (mut c Checker) get_type_of_property_of_contextual_type_atom(ctx_ty_in mem.TypeId, atom mem.AtomId) mem.TypeId {
+	ctx_ty := c.unwrap_noinfer_type(ctx_ty_in)
+	d := c.store.get(ctx_ty)
+	if (d.flags & (tf_undefined | tf_null | tf_void | tf_never)) != 0 {
 		return mem.nil_type_id
+	}
+	if (d.flags & tf_union) != 0 {
+		list_start := d.scalar0
+		list_len := d.scalar1
+		if list_len == 0 {
+			return mem.nil_type_id
+		}
+		can_cache := c.relations.len > 0 && c.in_progress_props.len == 0
+			&& c.resolving_tr_props_len == 0 && c.resolving_members.count() == 0
+		cache_key := (u64(u32(ctx_ty)) << 32) | u64(u32(atom))
+		if can_cache {
+			wa := c.relations[0].ensure_worker_rel_arenas_ptr()
+			m := wa.infer_memo
+			if !isnil(m) && !isnil(m.ctx_prop_slots) {
+				b := int(fast_mix64(cache_key) & wim_ctx_prop_bucket_mask) << 1
+				unsafe {
+					s0 := &m.ctx_prop_slots[b]
+					if s0.val != 0 && s0.key == cache_key {
+						return mem.TypeId(s0.val - 1)
+					}
+					s1 := &m.ctx_prop_slots[b + 1]
+					if s1.val != 0 && s1.key == cache_key {
+						return mem.TypeId(s1.val - 1)
+					}
+				}
+			}
+			if cached := c.lazy_prop_map.get(cache_key) {
+				if cached != 0xffff_ffff {
+					res := c.lazy_prop_from_cache_entry(atom, cached).prop_type
+					c.wim_ctx_prop_store(cache_key, res)
+					return res
+				}
+			}
+			if c.store.shared && list_len >= 3 {
+				if sp := c.store.get_union_property_cached(ctx_ty, atom, false) {
+					res := sp.prop_type
+					c.wim_ctx_prop_store(cache_key, res)
+					return res
+				}
+			}
+		}
+		seq0 := c.rules.cycle_seq
+		lim0 := c.rules.limit_seq
+		dseq0 := c.def_cycle_seq
+		res := c.get_type_of_property_of_contextual_union(list_start, list_len, atom)
+		if can_cache && c.resolving_members.count() == 0 && c.rules.cycle_seq == seq0
+			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+			c.wim_ctx_prop_store(cache_key, res)
+		}
+		return res
 	}
 	if p := c.get_property_of_type(ctx_ty, atom) {
 		return p.prop_type
 	}
-	if idx_ty := c.get_index_type_of_type_by_kind(ctx_ty, .string) {
-		return idx_ty
+	if (d.flags & (tf_object | tf_intersection | tf_type_parameter)) != 0 {
+		if idx_ty := c.get_index_type_of_type_by_kind(ctx_ty, .string) {
+			return idx_ty
+		}
 	}
 	return mem.nil_type_id
 }
@@ -12312,7 +12461,7 @@ pub fn wim_key_parity_check_for_test() bool {
 	m.key_pool = unsafe { &pool[0] }
 	source := mem.TypeId(101)
 	target := mem.TypeId(202)
-	for n_inf in 0 .. 7 {
+	for n_inf in 0 .. 11 {
 		mut ctx := InferenceContext{
 			inferences: []InferenceInfo{len: n_inf}
 		}
@@ -12329,16 +12478,13 @@ pub fn wim_key_parity_check_for_test() bool {
 		for i in 0 .. int(m.key_scratch_len) {
 			ref_h = fast_mix64(ref_h ^ u64(m.key_scratch[i]))
 		}
-		if h_slow != ref_h || int(m.key_scratch_len) != n_inf {
+		expected_blind_len := n_inf + (if n_inf > 8 { 1 } else { 0 })
+		if h_slow != ref_h || int(m.key_scratch_len) != expected_blind_len {
 			return false
 		}
-		if n_inf <= 4 {
-			tp0 := if n_inf >= 1 { ctx.inferences[0].type_parameter } else { mem.nil_type_id }
-			tp1 := if n_inf >= 2 { ctx.inferences[1].type_parameter } else { mem.nil_type_id }
-			tp2 := if n_inf >= 3 { ctx.inferences[2].type_parameter } else { mem.nil_type_id }
-			tp3 := if n_inf >= 4 { ctx.inferences[3].type_parameter } else { mem.nil_type_id }
-			h_fast := wim_hash_no_prior_no_fixed_le4(source, target, base_meta, tp0,
-				tp1, tp2, tp3, n_inf)
+		if n_inf <= 8 {
+			h_fast := wim_hash_no_prior_no_fixed_le8(&ctx, source, target, base_meta,
+				n_inf)
 			if h_fast != h_slow || h_fast != ref_h {
 				return false
 			}
@@ -12375,22 +12521,73 @@ pub fn wim_key_parity_check_for_test() bool {
 		if n_inf > 0 {
 			ctx.inferences[0].is_fixed = true
 			ctx.inferences[0].inferred_type = mem.TypeId(555 + n_inf)
+			if n_inf > 9 {
+				ctx.inferences[9].is_fixed = true
+				ctx.inferences[9].inferred_type = mem.TypeId(666 + n_inf)
+			}
 			ctx.inferences[0].candidates = [mem.TypeId(700 + n_inf)]
 			ctx.inferences[0].contra_candidates = [mem.TypeId(800 + n_inf)]
 			ctx.inferences[0].fallback_candidates = [mem.TypeId(900 + n_inf)]
 			fm := wim_fixed_mask(&ctx)
-			meta_p := base_meta | (u32(1) << 6) | ((fm & 0xff) << 8)
+			blind_meta_f := base_meta | ((fm & 0xff) << 8)
+			meta_p := blind_meta_f | (u32(1) << 6)
+			// Verify blind prefix + wim_append_prior_key matches full wim_build_key(..., true).
+			ok_b, h_b := wim_build_key(mut m, &ctx, source, target, blind_meta_f, fm,
+				false)
+			if !ok_b {
+				return false
+			}
+			ok_ap, h_ap := wim_append_prior_key(mut m, &ctx, int(m.key_scratch_len), h_b)
+			if !ok_ap {
+				return false
+			}
+			ap_len := int(m.key_scratch_len)
+			mut ap_copy := [128]u32{}
+			for i in 0 .. ap_len {
+				ap_copy[i] = m.key_scratch[i]
+			}
 			ok_p, h_p := wim_build_key(mut m, &ctx, source, target, meta_p, fm, true)
 			if !ok_p {
 				return false
 			}
+			if h_ap != h_p || ap_len != int(m.key_scratch_len) {
+				return false
+			}
+			for i in 0 .. ap_len {
+				if ap_copy[i] != m.key_scratch[i] {
+					return false
+				}
+			}
 			mut ref_p := (u64(u32(source)) << 32) | u64(u32(target))
-			ref_p = fast_mix64(ref_p ^ (u64(meta_p) * u64(0x9e37_79b9_7f4a_7c15)))
+			ref_p = fast_mix64(ref_p ^ (u64(blind_meta_f) * u64(0x9e37_79b9_7f4a_7c15)))
 			for i in 0 .. int(m.key_scratch_len) {
 				ref_p = fast_mix64(ref_p ^ u64(m.key_scratch[i]))
 			}
 			if h_p != ref_p {
 				return false
+			}
+			if n_inf == 10 {
+				// Overflow past wim_max_prior_cands must return false cleanly.
+				mut big := []mem.TypeId{len: wim_max_prior_cands + 1}
+				for i in 0 .. big.len {
+					big[i] = mem.TypeId(2000 + i)
+				}
+				ctx.inferences[0].candidates = big
+				ok_ob, h_ob := wim_build_key(mut m, &ctx, source, target, blind_meta_f,
+					fm, false)
+				if !ok_ob {
+					return false
+				}
+				saved_blen := m.key_scratch_len
+				ok_ov, h_ov := wim_append_prior_key(mut m, &ctx, int(saved_blen), h_ob)
+				if ok_ov || h_ov != 0 || m.key_scratch_len != saved_blen {
+					return false
+				}
+				ok_ov2, h_ov2 := wim_build_key(mut m, &ctx, source, target, meta_p, fm,
+					true)
+				if ok_ov2 || h_ov2 != 0 {
+					return false
+				}
 			}
 		}
 	}
