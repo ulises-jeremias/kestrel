@@ -4429,7 +4429,7 @@ fn cleanup_post_job_cold(opts &tsmod.CompilerOptions, is_lib bool, is_os_fs bool
 					&& res.missing_refs.len == 0 {
 					release_text_safely(mut sf_ptr, mut bf_ptr, true, can_free_buf)
 				}
-			} else if release_ts_text && !is_lib
+			} else if release_ts_text && !is_lib && !sf_ptr.is_js()
 				&& sf_ptr.parse_diagnostics.len == 0 && sf_ptr.js_diagnostics.len == 0
 				&& sf_ptr.jsdoc_diagnostics.len == 0 && bf_ptr.bind_diagnostics.len == 0
 				&& res.missing_refs.len == 0 && sf_ptr.comment_directives.len == 0
@@ -6926,7 +6926,7 @@ fn (mut p Program) release_non_pretty_source_texts_ex(include_comment_directives
 		return
 	}
 	for i, mut sf in p.files {
-		if sf.text.len == 0 {
+		if sf.text.len == 0 || sf.is_js() {
 			continue
 		}
 		if !include_comment_directives && sf.comment_directives.len > 0 {
