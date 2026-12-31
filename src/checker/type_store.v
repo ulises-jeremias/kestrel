@@ -3755,6 +3755,63 @@ pub fn (mut st TypeStore) alloc_conditional_type(check_t mem.TypeId, extends_t m
 	}))
 }
 
+// cond_branch_raw returns the currently stored raw branch TypeId (true_type or false_type)
+// on a conditional type via an acquire load, or nil_type_id if unset or non-conditional.
+@[inline]
+pub fn (st &TypeStore) cond_branch_raw(d &TypeData, is_true bool) mem.TypeId {
+	eid := d.extra_id()
+	if d.kind != .conditional || eid == 0 {
+		return mem.nil_type_id
+	}
+	ex := st.type_extras.get(eid)
+	field_ptr := if is_true { unsafe { &u32(&ex.type2) } } else { unsafe { &u32(&ex.type3) } }
+	return mem.TypeId(mem.atomic_load_acq_u32(field_ptr))
+}
+
+// cond_branch_uninst_template returns (raw, nil_mapper_id) when the branch is already populated.
+// Otherwise it inspects root_ty := TypeId(d.scalar0) (verifying root_ty != 0, root_ty != self,
+// d.scalar1 != 0, root is .conditional, and root's branch is populated) and returns
+// (root_branch, MapperId(d.scalar1)) without allocating.
+pub fn (st &TypeStore) cond_branch_uninst_template(d &TypeData, is_true bool) (mem.TypeId, MapperId) {
+	raw := st.cond_branch_raw(d, is_true)
+	if raw != mem.nil_type_id {
+		return raw, nil_mapper_id
+	}
+	root_ty := mem.TypeId(d.scalar0)
+	if root_ty == mem.nil_type_id || d.scalar1 == 0 {
+		return mem.nil_type_id, nil_mapper_id
+	}
+	root_d := st.get(root_ty)
+	if unsafe { voidptr(root_d) == voidptr(d) } || root_d.kind != .conditional {
+		return mem.nil_type_id, nil_mapper_id
+	}
+	root_raw := st.cond_branch_raw(root_d, is_true)
+	if root_raw == mem.nil_type_id {
+		return mem.nil_type_id, nil_mapper_id
+	}
+	return root_raw, MapperId(d.scalar1)
+}
+
+// cond_branch_cas publishes a lazily materialized branch via monotonic 0 -> val CAS
+// and returns either val (if this caller won) or the existing winning TypeId.
+@[inline]
+pub fn (st &TypeStore) cond_branch_cas(tid mem.TypeId, is_true bool, val mem.TypeId) mem.TypeId {
+	d := st.get(tid)
+	eid := d.extra_id()
+	if d.kind != .conditional || eid == 0 {
+		return mem.nil_type_id
+	}
+	ex := unsafe { &TypeExtra(st.type_extras.get(eid)) }
+	field_ptr := if is_true { unsafe { &u32(&ex.type2) } } else { unsafe { &u32(&ex.type3) } }
+	if val == mem.nil_type_id {
+		return mem.TypeId(mem.atomic_load_acq_u32(field_ptr))
+	}
+	if mem.atomic_cas_acq_rel_u32(field_ptr, 0, u32(val)) {
+		return val
+	}
+	return mem.TypeId(mem.atomic_load_acq_u32(field_ptr))
+}
+
 @[inline]
 pub fn (st &TypeStore) prefetch_type(id mem.TypeId) {
 	if !isnil(st.types.base) && u64(id) < mem.atomic_load_rlx_u64(&st.types.committed_items) {
@@ -9098,6 +9155,7 @@ mut:
 	false_t      mem.TypeId
 	store_root   u32
 	store_mapper u32
+	is_rooted    bool
 }
 
 fn eq_cond_cb(raw voidptr, id u32) bool {
@@ -9109,8 +9167,16 @@ fn eq_cond_cb(raw voidptr, id u32) bool {
 		return false
 	}
 	ex := ctx.st.type_extra_of(d)
-	return ex.type2 == ctx.true_t && ex.type3 == ctx.false_t && ex.alias_sym == 0
-		&& ex.scalar2 == 0
+	if ex.alias_sym != 0 || ex.scalar2 != 0 {
+		return false
+	}
+	// Rooted conditionals with a non-function mapper are uniquely identified by
+	// (check_t, extends_t, store_root, store_mapper); skip reading ex.type2/ex.type3
+	// so concurrent lazy CAS writes cannot affect dedup or race under TSan.
+	if ctx.is_rooted {
+		return true
+	}
+	return ex.type2 == ctx.true_t && ex.type3 == ctx.false_t
 }
 
 fn alloc_cond_cb(raw voidptr) u32 {
@@ -9120,10 +9186,14 @@ fn alloc_cond_cb(raw voidptr) u32 {
 }
 
 pub fn (mut st TypeStore) get_or_alloc_conditional_type(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId, false_t mem.TypeId, store_root u32, store_mapper u32) mem.TypeId {
+	is_rooted := store_root != 0 && store_mapper != 0
+		&& st.mappers.get(store_mapper).kind != .function
 	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(check_t)
 	h = (h ^ u64(extends_t)) * u64(0xbf58_476d_1ce4_e5b9)
-	h = (h ^ u64(true_t)) * u64(0x94d0_49bb_1331_11eb)
-	h = (h ^ u64(false_t)) * u64(0xbf58_476d_1ce4_e5b9)
+	if !is_rooted {
+		h = (h ^ u64(true_t)) * u64(0x94d0_49bb_1331_11eb)
+		h = (h ^ u64(false_t)) * u64(0xbf58_476d_1ce4_e5b9)
+	}
 	h = (h ^ ((u64(store_root) << 32) | u64(store_mapper))) * u64(0x94d0_49bb_1331_11eb)
 	h ^= h >> 31
 	mut ctx := StoreCondCtx{
@@ -9134,6 +9204,7 @@ pub fn (mut st TypeStore) get_or_alloc_conditional_type(check_t mem.TypeId, exte
 		false_t:      false_t
 		store_root:   store_root
 		store_mapper: store_mapper
+		is_rooted:    is_rooted
 	}
 	if st.shared {
 		return mem.TypeId(st.shared_cond_set.find_or_insert_ctx(u32(h ^ (h >> 32)),
