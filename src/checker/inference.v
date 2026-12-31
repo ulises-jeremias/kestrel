@@ -3875,12 +3875,12 @@ fn sw_seen_has_and_set(mut m WorkerInferMemo, ctx &InferenceContext, source mem.
 @[direct_array_access; noinline]
 fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) bool {
 	if c.resolving_members.count() > 0 || c.infer_depth >= 16 || ctx.inferences.len == 0
-		|| ctx.inferences.len > 12 {
+		|| ctx.inferences.len > 15 {
 		return false
 	}
 	mut m := c.ensure_worker_infer_memo()
 	if !wim_long_target_has(m, target) {
-		if ctx.memo_recording || ctx.sw_recording || depth > 2 {
+		if ctx.memo_recording || ctx.sw_recording || depth > 4 {
 			return false
 		}
 		steps0 := ctx.memo_steps
@@ -4016,7 +4016,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 			pw.infer_memo_misses++
 		}
 	}
-	mut base_packed := [12]u64{}
+	mut base_packed := [15]u64{}
 	if ok_k && has_prior {
 		for i in 0 .. n_inf {
 			inf := &ctx.inferences[i]
@@ -7915,7 +7915,7 @@ fn (mut c Checker) resolve_call_overload_failure_ex(expr mem.NodeId, sigs []mem.
 		c.file_diagnostics.trim(trim_at)
 	}
 	if !c.is_part_worker && !c.should_skip_file_diagnostics(c.sf) {
-		r := binder.get_error_range_for_node(c.sf, err_node)
+		r := binder.get_error_range_for_node_cached(c.sf, err_node, mut c.err_text_cache)
 		mut dpos := r.pos
 		mut dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
 		if has_first_err && first_err.file_id == c.sf.file_id && first_err.code == 2353 {
@@ -8148,6 +8148,19 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 					|| (!has_rest0 && eff_arg_min > int(sd0.params_len)) {
 					continue
 				}
+			}
+			mut dup_sig := false
+			for pi in 0 .. s_idx {
+				if pi < 64 && (elig_mask & (u64(1) << u32(pi))) == 0 {
+					continue
+				}
+				if sigs[pi] == sig_id {
+					dup_sig = true
+					break
+				}
+			}
+			if dup_sig {
+				continue
 			}
 			diag_mark := c.file_diagnostics.len
 			c.suppressed_diag_hit = false
@@ -9235,7 +9248,8 @@ fn (mut c Checker) check_sig_this_and_args_final(call_expr mem.NodeId, sig_id me
 				if arg_unw_k == .arrow_function {
 					body_n := c.sf.tree.body_of(arg_unw)
 					if body_n != mem.nil_node_id && c.sf.kind(body_n) != .block {
-						br := binder.get_error_range_for_node(c.sf, body_n)
+						br := binder.get_error_range_for_node_cached(c.sf, body_n,
+							mut c.err_text_cache)
 						lo := if c.file_diagnostics.len > 16 {
 							c.file_diagnostics.len - 16
 						} else {

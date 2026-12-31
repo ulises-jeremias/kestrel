@@ -7383,6 +7383,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 		}
 		mut same_as_ty := true
 		mut has_instantiable := false
+		mut kept_target := false
 		// Align union narrowing with typescript-go getNarrowedTypeWorker (flow.go:886-953):
 		// match directly related constituents by strict-subtype/subtype first, return immediately
 		// when non-never, and only intersect instantiable constituents as a fallback.
@@ -7424,8 +7425,12 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 				}
 				if orig_m == target || exp_m == target || in_target_union {
 					nm = orig_m
+					if orig_m == target || exp_m == target {
+						kept_target = true
+					}
 				} else if (exp_mf & (tf_any | tf_unknown)) != 0 {
 					nm = target
+					kept_target = true
 				} else if !c.flow_types_definitely_disjoint(exp_m, target) {
 					if c.is_flow_strict_or_subtype(exp_m, target) {
 						nm = if (exp_mf & (tf_object | tf_intersection)) != 0 {
@@ -7435,6 +7440,7 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 						}
 					} else if c.is_flow_strict_or_subtype(target, exp_m) {
 						nm = target
+						kept_target = true
 					}
 				}
 			} else {
@@ -7460,6 +7466,40 @@ fn (mut c Checker) narrow_type_by_assignability_depth(ty mem.TypeId, target mem.
 			}
 		}
 		mut total_k := if td.scalar1 <= 16 { kn } else { heap_k.len }
+		if assume_true && kept_target && total_k > 1
+			&& (c.store.flags(target) & (tf_any | tf_unknown)) == 0 {
+			if td.scalar1 <= 16 {
+				mut w := 0
+				for ri in 0 .. kn {
+					km := stack_k[ri]
+					if km != target && !c.flow_maybe_instantiable(km)
+						&& c.is_flow_strict_or_subtype(km, target) {
+						same_as_ty = false
+						continue
+					}
+					stack_k[w] = km
+					w++
+				}
+				kn = w
+				total_k = w
+			} else {
+				mut w := 0
+				for ri in 0 .. heap_k.len {
+					km := heap_k[ri]
+					if km != target && !c.flow_maybe_instantiable(km)
+						&& c.is_flow_strict_or_subtype(km, target) {
+						same_as_ty = false
+						continue
+					}
+					heap_k[w] = km
+					w++
+				}
+				unsafe {
+					heap_k.len = w
+				}
+				total_k = w
+			}
+		}
 		if total_k == 0 && assume_true && has_instantiable {
 			for i in 0 .. td.scalar1 {
 				m := c.store.type_list_at(td.scalar0 + i)
@@ -7871,25 +7911,59 @@ fn (mut c Checker) get_non_nullable_type_depth(ty mem.TypeId, depth int) mem.Typ
 	}
 	if (f & tf_union) != 0 {
 		td := c.store.get(ty)
+		n := int(td.scalar1)
 		mut s_kept := [16]mem.TypeId{}
 		mut kn := 0
-		mut h_kept := if td.scalar1 > 16 {
-			[]mem.TypeId{cap: int(td.scalar1)}
-		} else {
-			empty_view[mem.TypeId]()
-		}
-		for i in 0 .. td.scalar1 {
-			m := c.store.type_list_at(td.scalar0 + i)
+		mut h_kept := empty_view[mem.TypeId]()
+		mut dropped := false
+		for i in 0 .. n {
+			m := c.store.type_list_at(td.scalar0 + u32(i))
 			if (c.store.flags(m) & (tf_undefined | tf_null | tf_void)) == 0 {
-				if td.scalar1 <= 16 {
+				if n <= 16 {
 					s_kept[kn] = m
 					kn++
-				} else {
+				} else if dropped {
 					h_kept << m
+				}
+			} else if !dropped {
+				dropped = true
+				if n > 16 {
+					h_kept = []mem.TypeId{cap: n - 1}
+					for j in 0 .. i {
+						h_kept << c.store.type_list_at(td.scalar0 + u32(j))
+					}
 				}
 			}
 		}
-		return c.finish_flow_union(unsafe { &s_kept[0] }, kn, mut h_kept, td.scalar1 > 16)
+		if !dropped {
+			return ty
+		}
+		if n <= 16 {
+			if kn == 0 {
+				return c.store.never_type
+			}
+			if kn == 1 {
+				return s_kept[0]
+			}
+			if kn == 2 {
+				return c.store.get_union_type_pair(s_kept[0], s_kept[1])
+			}
+			return c.store.get_union_type_raw(ptr_view(unsafe { &s_kept[0] }, kn),
+				mem.nil_type_id)
+		}
+		res := if h_kept.len == 0 {
+			c.store.never_type
+		} else if h_kept.len == 1 {
+			h_kept[0]
+		} else if h_kept.len == 2 {
+			c.store.get_union_type_pair(h_kept[0], h_kept[1])
+		} else {
+			c.store.get_union_type_raw(h_kept, mem.nil_type_id)
+		}
+		unsafe {
+			h_kept.free()
+		}
+		return res
 	}
 	if (f & (tf_undefined | tf_null)) != 0 {
 		return c.store.never_type

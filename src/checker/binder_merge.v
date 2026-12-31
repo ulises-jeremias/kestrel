@@ -1642,6 +1642,7 @@ fn (mut env ProgramEnv) resolve_merged_alias_exports_pass2(file_indices []int) {
 	// Pass 2a: check alias-vs-local declaration conflicts (TS2484 / TS2440) before mutating target flags,
 	// checking both the direct alias target and resolved target so file order doesn't hide intermediate augmentations.
 	mut decls := []SymbolDecl{cap: 4}
+	mut err_cache := binder.ErrorTextCache{}
 	for gid in gids {
 		decls.clear()
 		env.symbol_decls_into(gid, mut decls)
@@ -1678,7 +1679,7 @@ fn (mut env ProgramEnv) resolve_merged_alias_exports_pass2(file_indices []int) {
 					u8(0)
 				})
 				if (t_meanings & excluded) != 0 {
-					r := binder.get_error_range_for_node(sf, d.node)
+					r := binder.get_error_range_for_node_cached(sf, d.node, mut err_cache)
 					code := if dk == .export_specifier { u32(2484) } else { u32(2440) }
 					env.merge_diagnostics << diag.new_diagnostic_by_code(sf.file_id,
 						sf.file_name, r.pos, r.end - r.pos, code,
@@ -1687,6 +1688,7 @@ fn (mut env ProgramEnv) resolve_merged_alias_exports_pass2(file_indices []int) {
 			}
 		}
 	}
+	err_cache.free()
 	unsafe {
 		decls.free()
 	}
@@ -1972,7 +1974,8 @@ fn (mut env ProgramEnv) merge_module_augmentations_pass2(aug_file_indices []int)
 			if aug_gid == nil_global_symbol_id {
 				continue
 			}
-			if is_global_aug_node(sf, aug_node) {
+			if is_global_aug_node(sf, aug_node)
+				|| (sf.kind(name_node) == .identifier && sf.tree.identifier_text(name_node) == 'global') {
 				env.merge_global_augmentation_block(f_idx, sf, bf, aug_node, aug_gid)
 				continue
 			}
@@ -3054,7 +3057,9 @@ fn (mut env ProgramEnv) report_merge_conflict(src_gid GlobalSymbolId) {
 	if isnil(sf) {
 		return
 	}
-	r := binder.get_error_range_for_node(sf, d0.node)
+	mut err_cache := binder.ErrorTextCache{}
+	r := binder.get_error_range_for_node_cached(sf, d0.node, mut err_cache)
+	err_cache.free()
 	env.merge_diagnostics << diag.new_diagnostic_by_code(sf.file_id, sf.file_name, r.pos,
 		r.end - r.pos, 2300, env.atom_text(sym.name_atom))
 }
@@ -4017,7 +4022,8 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid_for_augs(aug_file_indices []int)
 			if mod_name.len == 0 || mod_name[0] == `.` || mod_name[0] == `/` {
 				continue
 			}
-			if is_global_aug_node(sf, aug_node) {
+			if is_global_aug_node(sf, aug_node)
+				|| (sf.kind(name_node) == .identifier && sf.tree.identifier_text(name_node) == 'global') {
 				continue
 			}
 			if env.resolved_import_nodes.contains((u64(sf.file_id) << 32) | u64(name_node))
