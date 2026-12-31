@@ -2437,7 +2437,14 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 			c.check_expression(v.initializer)
 		}
 		if declared_ty != mem.nil_type_id {
-			c.check_type_assignable_to(init_ty, declared_ty, v.name)
+			init_unw_el := binder.skip_parentheses(c.sf, v.initializer)
+			if c.sf.kind(init_unw_el) == .array_literal_expression
+				&& !c.suppress_errors && c.can_emit_diag()
+				&& c.elaborate_var_array_literal_error(init_unw_el, init_ty, declared_ty) {
+				// Element-level diagnostics emitted.
+			} else {
+				c.check_type_assignable_to(init_ty, declared_ty, v.name)
+			}
 		} else {
 			mut eff := if is_const {
 				c.get_regular_type_of_object_literal(c.get_regular_type_of_const_init(init_ty))
@@ -3592,6 +3599,110 @@ fn (mut c Checker) check_subsequent_var_declaration(decl mem.NodeId, name_node m
 	}
 }
 
+@[noinline]
+fn (mut c Checker) elaborate_var_array_literal_error(arr_node mem.NodeId, init_ty mem.TypeId, target_ty mem.TypeId) bool {
+	if arr_node == mem.nil_node_id || init_ty == mem.nil_type_id || target_ty == mem.nil_type_id
+		|| init_ty == target_ty || init_ty == c.store.error_type
+		|| target_ty == c.store.error_type {
+		return false
+	}
+	td := c.store.get(target_ty)
+	if (td.flags & (tf_primitive | tf_never | tf_any | tf_unknown | tf_conditional | tf_type_parameter | tf_union)) != 0 {
+		return false
+	}
+	if (td.flags & tf_intersection) != 0 {
+		for i in 0 .. td.scalar1 {
+			if (c.store.flags(c.store.type_list_at(td.scalar0 + i)) & tf_conditional) != 0 {
+				return false
+			}
+		}
+	}
+	if c.is_type_assignable_to(init_ty, target_ty) {
+		return false
+	}
+	is_tup_tgt := td.kind == .tuple
+	is_arr_tgt := !is_tup_tgt && c.is_array_type(target_ty)
+	if !is_tup_tgt && !is_arr_tgt {
+		return false
+	}
+	elems := c.sf.tree.list_slice(c.sf.tree.elements_of(arr_node))
+	if elems.len == 0 {
+		return false
+	}
+	for el in elems {
+		if c.sf.kind(el) == .spread_element {
+			return false
+		}
+	}
+	init_d := c.store.get(init_ty)
+	init_is_tup := init_d.kind == .tuple
+	mut elaborated := false
+	if is_tup_tgt {
+		t_elems := c.store.tuple_elem_slice(td.scalar0, td.scalar1)
+		for i, el in elems {
+			if c.sf.kind(el) == .omitted_expression || i >= t_elems.len {
+				continue
+			}
+			tgt_e := t_elems[i].element_type
+			mut src_e := if init_is_tup && i < int(init_d.scalar1) {
+				c.store.tuple_elem_at(init_d.scalar0 + u32(i)).element_type
+			} else {
+				prev_sup := c.suppress_errors
+				prev_hit := c.suppressed_diag_hit
+				c.suppress_errors = true
+				et := c.check_expression_with_contextual_type(el, tgt_e)
+				c.suppress_errors = prev_sup
+				c.suppressed_diag_hit = prev_hit
+				et
+			}
+			if (c.store.flags(src_e) & tf_literal) != 0 {
+				src_e = if c.is_literal_of_contextual_type(src_e, tgt_e) {
+					c.store.get_regular_type_of_literal_type(src_e)
+				} else {
+					c.get_base_type_of_literal_type_for_diag(src_e)
+				}
+			}
+			if !c.is_type_assignable_to(src_e, tgt_e) {
+				c.check_type_assignable_to(src_e, tgt_e, el)
+				elaborated = true
+			}
+		}
+		return elaborated
+	}
+	elem_target := c.get_element_type_of_array_type(target_ty)
+	if elem_target == mem.nil_type_id || (c.store.flags(elem_target) & (tf_any | tf_unknown)) != 0 {
+		return false
+	}
+	for i, el in elems {
+		if c.sf.kind(el) == .omitted_expression {
+			continue
+		}
+		mut src_e := if init_is_tup && i < int(init_d.scalar1) {
+			c.store.tuple_elem_at(init_d.scalar0 + u32(i)).element_type
+		} else {
+			prev_sup := c.suppress_errors
+			prev_hit := c.suppressed_diag_hit
+			c.suppress_errors = true
+			et := c.check_expression_with_contextual_type(el, elem_target)
+			c.suppress_errors = prev_sup
+			c.suppressed_diag_hit = prev_hit
+			et
+		}
+		if (c.store.flags(src_e) & tf_literal) != 0 {
+			src_e = if c.is_literal_of_contextual_type(src_e, elem_target) {
+				c.store.get_regular_type_of_literal_type(src_e)
+			} else {
+				c.get_base_type_of_literal_type_for_diag(src_e)
+			}
+		}
+		if !c.is_type_assignable_to(src_e, elem_target) {
+			c.check_type_assignable_to(src_e, elem_target, el)
+			elaborated = true
+		}
+	}
+	return elaborated
+}
+
 fn (mut c Checker) is_non_promise_thenable(ty mem.TypeId) bool {
 	if ty == mem.nil_type_id || ty == c.store.error_type || c.then_atom == mem.empty_atom_id {
 		return false
@@ -3613,27 +3724,31 @@ fn (mut c Checker) is_non_promise_thenable(ty mem.TypeId) bool {
 		if sigs.len == 0 {
 			return false
 		}
-		sig0_id := sigs[0]
-		sig0 := c.store.get_sig(sig0_id)
+		mut has_valid := false
+		for sid in sigs {
+			sig := c.store.get_sig(sid)
+			if sig.params_len == 0 {
+				continue
+			}
+			p0_ty := c.get_non_nullable_type(c.get_sig_param_type_raw(sid, 0))
+			if (c.store.flags(p0_ty) & (tf_any | tf_unknown)) != 0 {
+				has_valid = true
+				break
+			}
+			osigs := c.get_call_signatures_of_type(p0_ty)
+			osig_len := osigs.len
+			unsafe {
+				osigs.free()
+			}
+			if osig_len > 0 {
+				has_valid = true
+				break
+			}
+		}
 		unsafe {
 			sigs.free()
 		}
-		if sig0.params_len == 0 {
-			return true
-		}
-		p0_ty := c.get_non_nullable_type(c.get_sig_param_type_raw(sig0_id, 0))
-		if (c.store.flags(p0_ty) & (tf_any | tf_unknown)) != 0 {
-			return false
-		}
-		osigs := c.get_call_signatures_of_type(p0_ty)
-		if osigs.len == 0 {
-			return true
-		}
-		osig0 := c.store.get_sig(osigs[0])
-		unsafe {
-			osigs.free()
-		}
-		return osig0.params_len == 0
+		return !has_valid
 	}
 	return false
 }
@@ -4794,12 +4909,14 @@ fn (mut c Checker) check_interface_declaration(node mem.NodeId) {
 	id := c.sf.tree.as_interface_decl(node)
 	c.check_type_parameters(id.type_parameters)
 	mut base_types := []mem.TypeId{}
+	mut base_nodes := []mem.NodeId{}
 	if id.heritage_clauses > mem.empty_node_list_id {
 		for cl in c.sf.tree.list_slice(id.heritage_clauses) {
 			for ht in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cl, &ast.slot_types)) {
 				bty := c.get_type_from_heritage_clause_element(ht)
 				if bty != mem.nil_type_id {
 					base_types << bty
+					base_nodes << ht
 				}
 			}
 		}
@@ -4840,8 +4957,12 @@ fn (mut c Checker) check_interface_declaration(node mem.NodeId) {
 			}
 			if iface_ty != mem.nil_type_id {
 				err_n := if id.name != mem.nil_node_id { id.name } else { node }
-				for bty in base_types {
+				for bi, bty in base_types {
 					if (c.store.flags(bty) & tf_any) == 0 && bty != c.store.error_type {
+						if c.is_invalid_generic_remapped_base(bty) {
+							c.error_at_node(base_nodes[bi], 2312)
+							continue
+						}
 						if !c.is_type_assignable_to(iface_ty, bty) {
 							if base_types.len > 1 && members.len == 0 {
 								irm := c.resolve_structured_type_members(iface_ty)
@@ -4869,7 +4990,27 @@ fn (mut c Checker) check_interface_declaration(node mem.NodeId) {
 	}
 	unsafe {
 		base_types.free()
+		base_nodes.free()
 	}
+}
+
+@[noinline]
+fn (mut c Checker) is_invalid_generic_remapped_base(bty mem.TypeId) bool {
+	mut eff := bty
+	d0 := c.store.get(bty)
+	if d0.kind == .type_reference && d0.type0 != mem.nil_type_id
+		&& (c.store.get(d0.type0).object_flags & of_alias_target) != 0 {
+		exp := c.expand_deferred_alias_type_ref(bty)
+		if exp != mem.nil_type_id && exp != bty {
+			eff = exp
+		}
+	}
+	ed := c.store.get(eff)
+	if ed.kind != .mapped {
+		return false
+	}
+	ex := c.store.type_extra_of(ed)
+	return ex.type3 != mem.nil_type_id && c.type_contains_type_parameter(ex.type3)
 }
 
 @[noinline]
